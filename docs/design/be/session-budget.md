@@ -8,15 +8,15 @@
 
 事件持久化后汇总费用，达到预算时，在同一数据库事务内锁定会话、核对预算仍与计量时一致，记录 `budget_reached_at` 并追加 `session.usage` 和带 `budget_reached` 原因的空闲事件。写入失败会整体回滚并向上返回错误，允许事件桥重试；已提交的触顶转换不重复生成事件。提交后同时发布 SSE 并将生成事件交给 Webhook 队列。单会话与单线程读取在汇总费用失败时返回错误，不再以缓存费用伪装最新结果。输入边界仅接受工具结算和中断事件。此机制为请求完成后的检查，不保证当前请求费用不超过预算。
 
-迁移 `00096_session_budget.sql` 添加预算字段；`00097_usage_records.sql`、`00098_llm_model_prices.sql`、`00099_model_price_catalog.sql` 添加计费表。随后 `00168_remove_model_price_catalog.sql` 删除当前价格目录表，保留账本及历史请求快照。前四个迁移均位于 main 的 `00095_unified_llm_models.sql` 之后，避免已升级 main 的数据库因缺失较低编号迁移而启动失败。预算字段参与 `session.updated`、会话 SQL 更新和部署执行配置的变化检测，确保仅修改预算时不会被无变化保护跳过；会话用量与统计沿用主分支的活动时间投影，预算列与投影列一起扫描。
+迁移 `00096_session_budget.sql` 添加预算字段；`00097_usage_records.sql`、`00098_llm_model_prices.sql`、`00099_model_price_catalog.sql` 添加计费表。当前标价改读文件，旧价格目录表及数据保留到滚动发布和回滚窗口结束。四个迁移均位于 main 的 `00095_unified_llm_models.sql` 之后，避免已升级 main 的数据库因缺失较低编号迁移而启动失败。预算字段参与 `session.updated`、会话 SQL 更新和部署执行配置的变化检测，确保仅修改预算时不会被无变化保护跳过；会话用量与统计沿用主分支的活动时间投影，预算列与投影列一起扫描。
 
 ## 数据库升级与旧分支开发库
 
-从 main 升级可直接执行正常启动迁移，不需要允许乱序迁移或修改 Goose 历史。`TestBudgetMigrationsUpgradeFromMainPostgres` 在隔离 PostgreSQL schema 中分别准备版本 95、99 和当前 main 版本 167 的基线，再调用生产迁移入口两次，验证各自缺少的迁移仅执行一次并升级至版本 170、预算字段与历史计费表齐全、当前目录表已删除、原会话保留，以及主分支的 Worker Claims、Provider Backend 和 Provider Slug、组织级 Provider 和统一 `models` 字段仍然存在。
+从 main 升级可直接执行正常启动迁移，不需要允许乱序迁移或修改 Goose 历史。`TestBudgetMigrationsUpgradeFromMainPostgres` 在隔离 PostgreSQL schema 中分别准备版本 95、99 和当前 main 版本 167 的基线，再调用生产迁移入口两次，验证各自缺少的迁移仅执行一次并升级至版本 170、预算字段与历史计费表齐全、旧目录数据仍可读取、原会话保留，以及主分支的 Worker Claims、Provider Backend 和 Provider Slug、组织级 Provider 和统一 `models` 字段仍然存在。
 
 曾运行本 PR 旧版本的开发数据库不属于这条升级路径：旧预算与计费迁移曾使用 77–79，价格目录曾使用 80、83 或 84，随后又占用过与 main 冲突的 87–90。Goose 只记录版本号，不识别文件改名；这类库可能重复建表，也可能因旧编号占用了主分支版本而跳过线程指标、活动投影、文件实例或 Provider Slug 等迁移。仅为建表增加 `IF NOT EXISTS` 不能修复迁移历史。
 
-若开发库已按旧版 PR 执行 147–149，也要先备份并核对 Goose 历史，再升级到当前版本。当前 main 的 147–149 属于飞书渠道迁移，PR 的标价目录、费用账本和 Responses 迁移现位于 168–170。
+若开发库已按旧版 PR 执行 147–149，也要先备份并核对 Goose 历史，再升级到当前版本。当前 main 的 147–149 属于飞书渠道迁移，PR 的费用账本和 Responses 迁移位于 169–170。
 
 对于可丢弃的分支测试库，应停止使用该库的服务，确认数据库地址并按需备份，然后创建一个全新的独立测试数据库，将测试配置指向新库，再执行正常迁移和种子初始化。验证通过后再决定是否删除旧库；不要重置共享或生产数据库。需要保留数据的旧分支库应先备份，在副本中逐项核对实际表结构和 Goose 历史，制定专门的数据迁移方案；不能直接删除或批量改写 `goose_db_version`。本 PR 不自动改写这类库的历史。
 
@@ -42,7 +42,7 @@
 
 提高或移除预算后，输入接纳以当前 `budget_reached_at` 为准，旧线程 idle 事件中的 `budget_reached` 不再单独阻止消息。前端同样使用重新读取的预算与累计费用判断是否触顶，保留工具待确认状态的限制。
 
-DSH Brain 的 Messages、Chat Completions 和 Responses 共用模型代理。只有模型请求在转发前被 OMA 的预算门禁拒绝时，Brain 才保留当前步骤和已序列化的请求。等待期间，Brain 持当前 Worker 凭据，通过 `HEAD /v2/sessions/{code_session_id}/budget` 查询状态。提高或移除预算后，它重新提交同一请求，由后端在 Session 行锁内再次检查预算。预算查询遇到临时连接失败时，Brain 继续等待。当因预算暂停的线程重新开始模型请求时，服务端在同一事务中恢复该线程的运行状态并写入请求开始事件，即使其他线程已使会话进入运行状态。工具结果和用户输入保留在原回合中。
+DSH Brain 的 Messages、Chat Completions 和 Responses 共用模型代理。Brain 刷新会话上下文时读取预算和标价，由模型代理统一执行预算检查。模型请求在转发前被 OMA 的预算门禁拒绝时，Brain 保留当前步骤和已序列化的请求。等待期间，Brain 持当前 Worker 凭据，通过 `HEAD /v2/sessions/{code_session_id}/budget` 查询状态。提高或移除预算后，它重新提交同一请求，由后端在 Session 行锁内再次检查预算。预算查询遇到临时连接失败时，Brain 继续等待。当因预算暂停的线程重新开始模型请求时，服务端在同一事务中恢复该线程的运行状态并写入请求开始事件，即使其他线程已使会话进入运行状态。工具结果和用户输入保留在原回合中。
 
 等待可以取消，期间占用一个 Brain 执行槽位。若 Brain 在等待时退出，未完成的输入沿用现有的中断恢复逻辑。滚动升级时先更新所有 API 副本，再更新 Brain。沙箱内独立运行的 Claude Code Worker 沿用自身的错误处理。
 

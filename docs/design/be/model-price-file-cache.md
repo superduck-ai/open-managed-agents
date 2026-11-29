@@ -146,7 +146,7 @@ Brain 在调用前读到的价格是当前参考快照，不保证和随后请�
 1. 将 `internal/pricing` 对 `internal/db` 的目录类型依赖移出，OpenRouter 与 Narrows 解析器均改为输出独立目录类型，共用文件读写、内存索引与后台刷新能力；`internal/billing` 继续负责纯计算。
 2. 将工作区供应商解析与公共价格匹配组装在资源／服务层，通过价格读取依赖注入预算校验、模型请求、普通 API 计量和 Workbench。移除 `DB.BillingCalculator()` 中的目录读取职责，避免只改会话入口而遗漏其他入口。
 3. `main.go` 用本地加载和受 context 管理的后台任务替换同步网络拉取；配置、示例部署与停机逻辑同步调整。
-4. 确认 OpenRouter 和 Narrows 均已切换到文件后，删除目录表的运行时 Mapper 和 CRUD。遵守已有 migration 不改写的规则：新增迁移移除不再使用的 `model_price_catalog`；旧手工价格表的数据清理不附带进行。保留 `usage_records` 与请求快照。切换前先准备包含两个来源的有效文件，避免已有预算会话冷启动缺价。
+4. 确认 OpenRouter 和 Narrows 均已切换到文件后，删除目录表的运行时 Mapper 和 CRUD。保留 `model_price_catalog` 和原有数据，供滚动发布期间的旧副本与回滚版本读取。回滚窗口结束后再单独迁移清理旧目录表。保留 `usage_records` 与请求快照。切换前先准备包含两个来源的有效文件，避免已有预算会话冷启动缺价。
 5. `internal/codesessions` 的会话上下文增加 `billing`；`oma-brain-dsh` 更新协议解析、运行时模型信息和预算暂停／恢复处理。
 6. 更新 PR 中会话预算、分析成本及 Brain 设计文档，消除“数据库目录”“仅启动同步”和 Narrows 描述的矛盾。
 

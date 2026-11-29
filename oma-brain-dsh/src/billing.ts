@@ -1,5 +1,3 @@
-import { LlmError } from "@deepseek-ai/dsh-llm";
-
 type CostAmount = { amount: string; currency: "USD" };
 type Rates = Record<"input" | "output" | "cache_read" | "cache_write" | "cache_write_5m" | "cache_write_1h", string | null>;
 
@@ -49,8 +47,4 @@ export function sessionBilling(value: unknown): SessionBilling | undefined {
 
 function validAmount(value: CostAmount | undefined): boolean {
   return !!value && value.currency === "USD" && typeof value.amount === "string" && /^(0|[1-9][0-9]*)$/.test(value.amount);
-}
-
-export function checkSessionBudget(billing: SessionBilling | undefined): void {
-  if (billing?.budget_reached) throw new LlmError("Session budget reached. Increase or remove the budget to continue.", "SESSION_BUDGET_REACHED");
 }

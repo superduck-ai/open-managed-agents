@@ -75,6 +75,11 @@ func TestBudgetMigrationsUpgradeFromMainPostgres(t *testing.T) {
 			if baselineVersion <= 99 {
 				assertMigrationColumnNullable(t, ctx, database, "llm_providers", "workspace_uuid", "YES")
 			}
+			if baselineVersion >= 99 {
+				if _, err := database.ExecContext(ctx, `INSERT INTO model_price_catalog (source, model, price, original) VALUES ('openrouter', 'example/model', '{"source_model":"example/model"}', '{}')`); err != nil {
+					t.Fatalf("写入旧标价目录：%v", err)
+				}
+			}
 			seedEnvironmentWorkMigrationSessions(t, ctx, database)
 			for range 2 {
 				if err := runGooseMigrations(ctx, database); err != nil {
@@ -96,15 +101,17 @@ func TestBudgetMigrationsUpgradeFromMainPostgres(t *testing.T) {
 			assertMigrationColumnExists(t, ctx, database, "llm_providers", "workspace_uuid", false)
 			assertMigrationColumnNullable(t, ctx, database, "llm_providers", "secret_workspace_uuid", "YES")
 			assertMigrationColumnExists(t, ctx, database, "llm_providers", "model_ids", false)
-			for _, table := range []string{"usage_records", "llm_model_prices"} {
+			for _, table := range []string{"usage_records", "llm_model_prices", "model_price_catalog"} {
 				var exists bool
 				if err := database.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil || !exists {
 					t.Fatalf("升级后缺少表 %s：%v", table, err)
 				}
 			}
-			var catalogExists bool
-			if err := database.QueryRowContext(ctx, `SELECT to_regclass('model_price_catalog') IS NOT NULL`).Scan(&catalogExists); err != nil || catalogExists {
-				t.Fatalf("标价目录表未移除: %v", err)
+			if baselineVersion >= 99 {
+				var model, sourceModel string
+				if err := database.QueryRowContext(ctx, `SELECT model, price->>'source_model' FROM model_price_catalog WHERE source = 'openrouter' AND model = 'example/model'`).Scan(&model, &sourceModel); err != nil || model != "example/model" || sourceModel != model {
+					t.Fatalf("升级后无法读取原标价：%q/%q：%v", model, sourceModel, err)
+				}
 			}
 			var sessions int
 			if err := database.QueryRowContext(ctx, `SELECT count(*) FROM sessions WHERE external_id IN ('sesn_migration_work_active','sesn_migration_work_deleted') AND budget IS NULL AND budget_reached_at IS NULL AND budget_removed_at IS NULL`).Scan(&sessions); err != nil || sessions != 2 {

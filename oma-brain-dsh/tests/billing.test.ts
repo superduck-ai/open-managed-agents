@@ -1,7 +1,7 @@
 import { billingError } from "../src/llm-ai-sdk/stream.ts";
 import { describe, expect, test } from "bun:test";
 import { LlmError } from "@deepseek-ai/dsh-llm";
-import { checkSessionBudget, sessionBilling } from "../src/billing.ts";
+import { sessionBilling } from "../src/billing.ts";
 import { completionOutput, turnOutcome } from "../src/ccrv2/session-output.ts";
 
 const amount = (value: string) => ({ amount: value, currency: "USD" });
@@ -20,10 +20,6 @@ describe("会话预算与价格", () => {
   test("拒绝错误金额和损坏价格", () => {
     expect(() => sessionBilling({ ...context(), usage: amount("-1") })).toThrow();
     expect(() => sessionBilling({ ...context(), pricing: { model: {} } })).toThrow();
-  });
-  test("预算触顶停止请求，更新预算后可以继续", () => {
-    expect(() => checkSessionBudget(sessionBilling({ ...context(), budget_reached: true }))).toThrow(LlmError);
-    expect(() => checkSessionBudget(sessionBilling(context()))).not.toThrow();
   });
   test("识别两种不可自动重试的后端错误", () => {
     for (const code of ["session_budget_reached", "model_price_unavailable"])

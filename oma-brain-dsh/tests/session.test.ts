@@ -341,34 +341,49 @@ describe("original dsh loop over CCRv2", () => {
     expect(session.abort.signal.aborted).toBe(false);
   });
 
-  test("上下文提前暂停且提高或移除预算后恢复", async () => {
-    for (const remove of [false, true]) {
-      const b = backend();
-      const route = b.route.bind(b);
-      let reached = true;
-      const money = (amount: string) => ({ amount, currency: "USD" });
-      b.route = async (request) => {
-        const response = await route(request);
-        if (new URL(request.url).pathname !== `/v2/sessions/${b.a.session_id}`) return response;
-        const body = await response.json() as Payload;
-        body.session_context.billing = {
-          budget: !reached && remove ? null : { type: "limit", max_list_cost: money(reached ? "1" : "100") },
-          usage: money("1"), remaining: !reached && remove ? null : money(reached ? "0" : "99"),
-          budget_reached: reached, observed_at: new Date().toISOString(), pricing: {}, calculation_policy: "server_authoritative",
-        };
-        return Response.json(body);
+  test("上下文报告预算触顶时保留原输入，等待模型代理恢复", async () => {
+    const b = backend();
+    b.modelScript = [textEvents("resumed")];
+    const route = b.route.bind(b);
+    const sessionPath = `/v2/sessions/${b.a.session_id}`;
+    const probed = Promise.withResolvers<void>();
+    const releaseBudget = Promise.withResolvers<void>();
+    let available = false;
+    const money = (amount: string) => ({ amount, currency: "USD" });
+    b.route = async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === `${sessionPath}/budget` && request.method === "HEAD") {
+        probed.resolve();
+        await releaseBudget.promise;
+        return new Response(null, { status: 204, headers: { "X-Oma-Session-Budget": "available" } });
+      }
+      if (path === "/v1/messages" && !available)
+        return new Response(null, { status: 400, headers: { "X-Oma-Session-Budget": "reached" } });
+      const response = await route(request);
+      if (path !== sessionPath) return response;
+      const body: Payload = await response.json();
+      body.session_context.billing = {
+        budget: { type: "limit", max_list_cost: money("1") }, usage: money("1"), remaining: money("0"),
+        budget_reached: true, observed_at: new Date().toISOString(), pricing: {}, calculation_policy: "server_authoritative",
       };
-      const { session, api } = await open(b);
-      await session.receive("preflight_pause", { message: { content: "hi" } });
+      return Response.json(body);
+    };
+    const { session, api } = await open(b);
+    const turn = session.receive("budget_wait", { message: { content: "hi" } });
+    try {
+      const phase = await Promise.race([probed.promise.then(() => "waiting"), turn.then(() => "finished")]);
+      expect(phase).toBe("waiting");
       expect(b.requests).toHaveLength(0);
-      expect(b.publicLog.has("preflight_pause_failed_result")).toBe(false);
+      expect(b.timeline.some((event) => event.type === "input.ack")).toBe(false);
       expect(api.assignment(b.a.session_id).launch.billing?.budget_reached).toBe(true);
-      reached = false;
-      await session.receive("preflight_resume", { message: { content: "continue" } });
-      expect(b.requests).toHaveLength(1);
-      expect(b.publicLog.get("preflight_resume_result")?.is_error).toBe(false);
-      expect(api.assignment(b.a.session_id).launch.billing?.budget_reached).toBe(false);
+    } finally {
+      available = true;
+      releaseBudget.resolve();
+      await turn;
     }
+    expect(b.requests).toHaveLength(1);
+    expect(b.publicLog.get("budget_wait_result")?.is_error).toBe(false);
+    expect(b.timeline.filter((event) => event.type === "input.ack")).toEqual([{ type: "input.ack", inputId: "budget_wait" }]);
   });
 
   test("预算门禁不重试、不发布失败结果，恢复后接受新输入", async () => {

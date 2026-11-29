@@ -341,6 +341,74 @@ describe("original dsh loop over CCRv2", () => {
     expect(session.abort.signal.aborted).toBe(false);
   });
 
+  test("上下文报告预算触顶时保留原输入，等待模型代理恢复", async () => {
+    const b = backend();
+    b.modelScript = [textEvents("resumed")];
+    const route = b.route.bind(b);
+    const sessionPath = `/v2/sessions/${b.a.session_id}`;
+    const probed = Promise.withResolvers<void>();
+    const releaseBudget = Promise.withResolvers<void>();
+    let available = false;
+    const money = (amount: string) => ({ amount, currency: "USD" });
+    b.route = async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === `${sessionPath}/budget` && request.method === "HEAD") {
+        probed.resolve();
+        await releaseBudget.promise;
+        return new Response(null, { status: 204, headers: { "X-Oma-Session-Budget": "available" } });
+      }
+      if (path === "/v1/messages" && !available)
+        return new Response(null, { status: 400, headers: { "X-Oma-Session-Budget": "reached" } });
+      const response = await route(request);
+      if (path !== sessionPath) return response;
+      const body: Payload = await response.json();
+      body.session_context.billing = {
+        budget: { type: "limit", max_list_cost: money("1") }, usage: money("1"), remaining: money("0"),
+        budget_reached: true, observed_at: new Date().toISOString(), pricing: {}, calculation_policy: "server_authoritative",
+      };
+      return Response.json(body);
+    };
+    const { session, api } = await open(b);
+    const turn = session.receive("budget_wait", { message: { content: "hi" } });
+    try {
+      const phase = await Promise.race([probed.promise.then(() => "waiting"), turn.then(() => "finished")]);
+      expect(phase).toBe("waiting");
+      expect(b.requests).toHaveLength(0);
+      expect(b.timeline.some((event) => event.type === "input.ack")).toBe(false);
+      expect(api.assignment(b.a.session_id).launch.billing?.budget_reached).toBe(true);
+    } finally {
+      available = true;
+      releaseBudget.resolve();
+      await turn;
+    }
+    expect(b.requests).toHaveLength(1);
+    expect(b.publicLog.get("budget_wait_result")?.is_error).toBe(false);
+    expect(b.timeline.filter((event) => event.type === "input.ack")).toEqual([{ type: "input.ack", inputId: "budget_wait" }]);
+  });
+
+  test("预算门禁不重试、不发布失败结果，恢复后接受新输入", async () => {
+    const b = backend();
+    const route = b.route.bind(b);
+    let paused = true;
+    let attempts = 0;
+    b.route = async (request) => {
+      if (new URL(request.url).pathname === "/v1/messages" && paused) {
+        attempts++;
+        return Response.json({ error: { type: "invalid_request_error", code: "session_budget_reached", message: "budget reached" } }, { status: 400 });
+      }
+      return route(request);
+    };
+    const { session } = await open(b);
+    await session.receive("budget_pause", { message: { content: "hi" } });
+    expect(attempts).toBe(1);
+    expect(b.publicLog.has("budget_pause_failed_result")).toBe(false);
+    expect(b.publicLog.has("budget_pause_result")).toBe(false);
+    expect(session.receivedInputIds.has("budget_pause")).toBe(true);
+    paused = false;
+    await session.receive("budget_resume", { message: { content: "continue" } });
+    expect(b.publicLog.get("budget_resume_result")?.is_error).toBe(false);
+  });
+
   test("provider HTTP 402 publishes a safe quota error before ACK and a later turn can recover", async () => {
     const b = backend();
     const route = b.route.bind(b);

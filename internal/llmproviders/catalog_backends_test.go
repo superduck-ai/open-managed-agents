@@ -9,7 +9,7 @@ import (
 )
 
 func TestModelBackendsRejectUnsupportedBackend(t *testing.T) {
-	_, err := NewCatalog([]db.LLMProvider{{Slug: "oma", APIBackend: "unsupported", Models: db.LLMModels{{ID: "kimi-k2.5"}}}}).RuntimeModels()
+	_, err := NewCatalog([]db.LLMProvider{{Slug: "oma", APIBackend: "unsupported", Models: db.LLMModels{{ID: "kimi-k2.5"}}}}).RuntimeModels(nil)
 	if !errors.Is(err, ErrBackendMismatch) {
 		t.Fatalf("err = %v, want ErrBackendMismatch", err)
 	}
@@ -19,7 +19,7 @@ func TestModelBackendsKeyQualifiedAndUnambiguousLegacyIDs(t *testing.T) {
 	backends, err := NewCatalog([]db.LLMProvider{
 		{Slug: "oma", APIBackend: ChatCompletions, Models: db.LLMModels{{ID: "kimi-k2.5"}, {ID: "deepseek-ai/deepseek-v4.1-flash"}}},
 		{Slug: "default", APIBackend: Messages, Models: db.LLMModels{{ID: "kimi-k2.5"}, {ID: "glm-5"}}},
-	}).RuntimeModels()
+	}).RuntimeModels(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

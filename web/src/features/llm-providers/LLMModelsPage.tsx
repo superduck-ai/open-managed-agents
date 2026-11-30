@@ -25,6 +25,7 @@ import {
   syncOrganizationLLMProvider,
   persistOrganizationLLMProvider,
   listProviderPresets,
+  listModelCapabilities,
   type LLMProvider,
   type LLMProviderInput,
 } from './api';
@@ -79,6 +80,12 @@ function OrganizationModelsPage() {
     queryKey: presetsKey,
     queryFn: () => listProviderPresets(orgUuid ?? ''),
     enabled: canCreate && formOpen && !editing,
+    retry: false,
+  });
+  const capabilitiesQuery = useQuery({
+    queryKey: ['console', 'llm-model-capabilities', orgUuid],
+    queryFn: () => listModelCapabilities(orgUuid ?? ''),
+    enabled: Boolean(orgUuid) && formOpen,
     retry: false,
   });
   const providers = organizationQuery.data ?? [];
@@ -256,6 +263,7 @@ function OrganizationModelsPage() {
       {formOpen ? (
         <ProviderFormDialog
           presetCatalog={presetsQuery.data}
+          modelCapabilities={capabilitiesQuery.data?.models}
           presetError={presetsQuery.error ? readableError(presetsQuery.error, msg) : undefined}
           onReloadPresets={() => void presetsQuery.refetch()}
           provider={editing}

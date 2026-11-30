@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 
 	"github.com/go-chi/chi/v5"
@@ -52,8 +53,9 @@ type llmProviderResponse struct {
 	Scope       string                      `json:"scope,omitempty"`
 }
 
-func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, presetsFile string) {
+func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, presetsFile string, capabilities *modelcaps.Store) {
 	registerConsoleLLMProviderPresets(r, presetsFile)
+	registerConsoleLLMModelCapabilities(r, capabilities)
 	client := llmproviders.NewHTTPClient(15 * time.Second)
 	r.Route("/llm_provider", func(r chi.Router) {
 		r.Get("/", getConsoleOrganizationLLMProvider(database))

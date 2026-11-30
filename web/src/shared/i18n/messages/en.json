@@ -2697,6 +2697,7 @@
   "llmModels.inputModalities": "Input types",
   "llmModels.modality.text": "Text",
   "llmModels.modality.image": "Image",
+  "llmModels.useRecommendedModalities": "Use recommended",
   "llmModels.modelCatalog": "Model catalog",
   "llmModels.fetchChangedEndpoint": "Enter an API key to fetch models after changing the endpoint or protocol.",
   "llmModels.providerIdRequired": "Provider ID is required.",

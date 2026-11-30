@@ -29,6 +29,20 @@ type LLMProviderPreset struct {
 }
 
 type LLMPresetModel struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+type llmProviderPresetDocument struct {
+	Order      int                      `json:"order,omitzero"`
+	ID         string                   `json:"id"`
+	Name       string                   `json:"name"`
+	APIBackend string                   `json:"api_backend"`
+	BaseURL    string                   `json:"base_url"`
+	Models     []llmPresetModelDocument `json:"models"`
+}
+
+type llmPresetModelDocument struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name,omitempty"`
 	ContextWindow   *int     `json:"context_window,omitzero"`
@@ -37,8 +51,8 @@ type LLMPresetModel struct {
 }
 
 type llmProviderPresetsFile struct {
-	Version   int                 `json:"version"`
-	Providers []LLMProviderPreset `json:"providers"`
+	Version   int                         `json:"version"`
+	Providers []llmProviderPresetDocument `json:"providers"`
 }
 
 func decodeLLMProviderPresets(data []byte) ([]LLMProviderPreset, error) {
@@ -49,19 +63,39 @@ func decodeLLMProviderPresets(data []byte) ([]LLMProviderPreset, error) {
 	if file.Version != 1 || file.Providers == nil {
 		return nil, errors.New("llm_provider_presets_file requires version 1 and a providers array")
 	}
+	providers := make([]LLMProviderPreset, 0, len(file.Providers))
 	seen := make(map[string]bool)
-	for index := range file.Providers {
-		preset := &file.Providers[index]
-		if err := normalizeLLMProviderPreset(preset); err != nil {
+	for index, document := range file.Providers {
+		preset, err := presetFromDocument(document)
+		if err == nil {
+			err = normalizeLLMProviderPreset(&preset)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("llm_provider_presets_file.providers[%d]: %w", index, err)
 		}
 		if seen[preset.ID] {
 			return nil, fmt.Errorf("llm_provider_presets_file.providers[%d]: duplicate provider id", index)
 		}
 		seen[preset.ID] = true
+		providers = append(providers, preset)
 	}
-	slices.SortStableFunc(file.Providers, func(left, right LLMProviderPreset) int { return cmp.Compare(left.Order, right.Order) })
-	return file.Providers, nil
+	slices.SortStableFunc(providers, func(left, right LLMProviderPreset) int { return cmp.Compare(left.Order, right.Order) })
+	return providers, nil
+}
+
+func presetFromDocument(document llmProviderPresetDocument) (LLMProviderPreset, error) {
+	preset := LLMProviderPreset{Order: document.Order, ID: document.ID, Name: document.Name, APIBackend: document.APIBackend, BaseURL: document.BaseURL}
+	if document.Models == nil {
+		return preset, nil
+	}
+	preset.Models = make([]LLMPresetModel, 0, len(document.Models))
+	for index, model := range document.Models {
+		if err := validateLegacyPresetCapabilities(model); err != nil {
+			return LLMProviderPreset{}, fmt.Errorf("models[%d]: %w", index, err)
+		}
+		preset.Models = append(preset.Models, LLMPresetModel{ID: model.ID, Name: model.Name})
+	}
+	return preset, nil
 }
 
 func normalizeLLMProviderPreset(preset *LLMProviderPreset) error {
@@ -109,6 +143,10 @@ func validateLLMPresetModel(model LLMPresetModel) error {
 	if model.ID == "" || utf8.RuneCountInString(model.ID) > 255 || utf8.RuneCountInString(model.Name) > 100 {
 		return errors.New("model id must contain 1 to 255 characters and name at most 100 characters")
 	}
+	return nil
+}
+
+func validateLegacyPresetCapabilities(model llmPresetModelDocument) error {
 	for _, value := range []*int{model.ContextWindow, model.MaxOutputTokens} {
 		if value != nil && (*value <= 0 || *value > 9007199254740991) {
 			return errors.New("model token limits must be positive safe integers")

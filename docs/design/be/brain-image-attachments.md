@@ -75,7 +75,7 @@ Pending 登记先持久化；上传在事务外进行，有 30 秒超时，上�
 | max_pixels | 1048576 | 像素面积 |
 | tokens_per_megapixel | 1600 | 估算视觉 token / 百万像素 |
 
-目录值需是 0 至 33554432 的整数；这些缺省值是平台保守策略，不是上游能力或计费保证。视觉模型必须显式声明 input_modalities 包含 image，否则 DSH 投影为文本占位；Read 与适配器计价均以未声明 image 为不支持图片。
+目录值需是 0 至 33554432 的整数；这些缺省值是平台保守策略，不是上游能力或计费保证。视觉模型必须声明 input_modalities 包含 image，否则 DSH 投影为文本占位；该声明可来自 Provider 模型条目，也可在条目未设置时由[模型能力目录](model-capabilities-catalog.md)按模型 ID 补齐；Read 与适配器计价均以未声明 image 为不支持图片。
 
 适配器先按张数决定是否卸载，再使用 DSH readImageRequest 按面积和长边生成变体。字节预算调用 requiredImageOffload，representation=base64，因此预算转换为 base64 后的字节。计量使用同一尺寸策略；文本模型和 offloaded 图片只计实际占位文本。
 

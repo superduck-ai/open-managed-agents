@@ -33,6 +33,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/invitations"
 	"github.com/superduck-ai/open-managed-agents/internal/listeners"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
 	"github.com/superduck-ai/open-managed-agents/internal/platformadmin"
 	"github.com/superduck-ai/open-managed-agents/internal/platformauth"
@@ -100,6 +101,12 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("start diagnostics: %w", err)
 	}
 	defer func() { _ = closeDiagnostics() }()
+
+	modelCapabilities, err := modelcaps.NewStore(cfg.LLMModelCapabilitiesFile, logger.With("component", "model_capabilities"))
+	if err != nil {
+		return fmt.Errorf("load model capabilities: %w", err)
+	}
+	defer modelCapabilities.Start(ctx)()
 
 	database, err := db.Open(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
@@ -259,6 +266,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		ToolCallContext:        ctx,
 		EvaluationRunner:       evaluationRunner,
 		Prices:                 prices,
+		ModelCapabilities:      modelCapabilities,
 		SessionPorts:           sessionPortSettings,
 		SessionPortRegistry:    sessionPorts.Registry,
 		SessionPortRouter:      sessionPorts.Router,

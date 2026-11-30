@@ -33,7 +33,7 @@ export function providerForm(
                 imageInput: model.image_input,
                 name: model.name ?? '',
                 maxOutputTokens: String(model.max_output_tokens ?? ''),
-                inputModalities: model.input_modalities ?? ['text'],
+                inputModalities: model.input_modalities,
                 contextWindow: String(model.context_window ?? ''),
               }))
             : [newModelDraft()],
@@ -50,11 +50,7 @@ export function providerForm(
 
 function hasModelParameters(model: ProviderModelDraft): boolean {
   return Boolean(
-    model.name.trim() ||
-    model.contextWindow.trim() ||
-    model.maxOutputTokens.trim() ||
-    model.inputModalities.length !== 1 ||
-    model.inputModalities[0] !== 'text',
+    model.name.trim() || model.contextWindow.trim() || model.maxOutputTokens.trim() || model.inputModalities,
   );
 }
 
@@ -99,7 +95,7 @@ export function providerFormInput(
         ...(model.name.trim() ? { name: model.name.trim() } : {}),
         ...(model.contextWindow.trim() ? { context_window: parseContextWindow(model.contextWindow)! } : {}),
         ...(model.maxOutputTokens.trim() ? { max_output_tokens: parseContextWindow(model.maxOutputTokens)! } : {}),
-        input_modalities: model.inputModalities,
+        ...(model.inputModalities ? { input_modalities: model.inputModalities } : {}),
         ...(model.imageInput ? { image_input: model.imageInput } : {}),
       })),
   };

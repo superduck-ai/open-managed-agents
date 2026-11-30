@@ -17,6 +17,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
@@ -40,6 +41,7 @@ type Service struct {
 	workerEventAcks        workerevents.AckStore
 	workerEventObjects     storage.ObjectStore
 	billing                *billing.Calculator
+	modelCapabilities      *modelcaps.Store
 	attachments            SessionAttachmentStore
 	attachmentFiles        sessionAttachmentFiles
 	attachmentHTTP         *http.Client
@@ -127,6 +129,14 @@ func (s *Service) WithSandboxTimeoutExtender(extender SandboxTimeoutExtender, ti
 	}
 	s.sandboxTimeoutExtender = extender
 	s.sandboxTimeout = timeout
+	return s
+}
+
+func (s *Service) WithModelCapabilities(capabilities *modelcaps.Store) *Service {
+	if s == nil {
+		return s
+	}
+	s.modelCapabilities = capabilities
 	return s
 }
 

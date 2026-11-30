@@ -12,5 +12,5 @@ func (s *Service) modelCatalog(ctx context.Context, session db.CodeSession) (map
 	if err != nil {
 		return nil, err
 	}
-	return catalog.RuntimeModels()
+	return catalog.RuntimeModels(s.modelCapabilities)
 }

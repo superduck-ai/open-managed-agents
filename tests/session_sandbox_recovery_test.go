@@ -82,8 +82,13 @@ func TestSessionEventsReportIdleSandboxResumeFailure(t *testing.T) {
 			t.Fatalf("stored inputs = %d, want %d", count, want)
 		}
 		history := listSessionEvents(t, app, session.ID, "types[]=user.message", defaultTestKey)
-		if len(history.Data) != 0 {
-			t.Fatalf("pending input in history: %s", history.Data)
+		if len(history.Data) != want {
+			t.Fatalf("pending inputs in history = %d, want %d: %s", len(history.Data), want, history.Data)
+		}
+		for _, raw := range history.Data {
+			if sessionInputProcessedAt(t, raw) != "" {
+				t.Fatalf("failed delivery confirmed input in history: %s", raw)
+			}
 		}
 	}
 	assertPending(1)

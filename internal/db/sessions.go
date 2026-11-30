@@ -196,6 +196,7 @@ type ListSessionsPageParams struct {
 
 type ListSessionEventsPageParams struct {
 	UseEventWriteOrder bool
+	ExcludePending     bool
 	WorkspaceUUID      string
 	SessionExternalID  string
 	ThreadExternalID   string
@@ -911,20 +912,18 @@ func (d *DB) ListSessionEventsPage(ctx context.Context, params ListSessionEvents
 		params.Limit = 20
 	}
 	mapper := NewSessionEventMapper(d.mapperDB)
+	var cursor *sessionEventCursorRow
 	if params.Cursor != nil {
-		exists, err := mapper.CursorExists(ctx, params.WorkspaceUUID, params.SessionExternalID, params.Cursor.ExternalID)
+		foundCursor, found, err := mapper.FindCursor(ctx, params.WorkspaceUUID, params.SessionExternalID, params.Cursor.ExternalID)
 		if err != nil {
 			return nil, false, err
 		}
-		if !exists {
+		if !found {
 			return nil, false, ErrInvalidCursor
 		}
+		cursor = &foundCursor
 	}
-	listPage := mapper.ListPage
-	if params.UseEventWriteOrder {
-		listPage = mapper.ListPageByWriteOrder
-	}
-	rows, err := listPage(ctx, sessionEventPageParameters(params))
+	rows, err := listSessionEventRows(ctx, mapper, params, cursor)
 	if err != nil {
 		return nil, false, err
 	}
@@ -934,6 +933,111 @@ func (d *DB) ListSessionEventsPage(ctx context.Context, params ListSessionEvents
 		events = events[:params.Limit]
 	}
 	return events, hasMore, nil
+}
+
+func listSessionEventRows(ctx context.Context, mapper SessionEventMapper, params ListSessionEventsPageParams, cursor *sessionEventCursorRow) ([]sessionEventRow, error) {
+	base := sessionEventPageParameters(params)
+	if params.UseEventWriteOrder {
+		if cursor != nil {
+			base.CursorID = cursor.ID
+		}
+		return mapper.ListPageByWriteOrder(ctx, base)
+	}
+	if params.ExcludePending {
+		return listReplayProcessedEventRows(ctx, mapper, base, cursor)
+	}
+	hasTimeFilter := params.CreatedAtGT != nil || params.CreatedAtGTE != nil || params.CreatedAtLT != nil || params.CreatedAtLTE != nil
+	if hasTimeFilter {
+		return listProcessedEventRows(ctx, mapper, base, cursor)
+	}
+	if cursor == nil {
+		return mapper.ListPage(ctx, base)
+	}
+	if base.Descending {
+		return listSessionEventRowsDesc(ctx, mapper, base, *cursor)
+	}
+	return listSessionEventRowsAsc(ctx, mapper, base, *cursor)
+}
+
+func listReplayProcessedEventRows(ctx context.Context, mapper SessionEventMapper, base sessionEventPageMapperParams, cursor *sessionEventCursorRow) ([]sessionEventRow, error) {
+	base.ProcessedOnly = true
+	if cursor != nil {
+		anchor := cursor.ProcessedAt
+		if anchor == nil {
+			createdAt := cursor.CreatedAt
+			anchor = &createdAt
+		}
+		base.CursorID, base.CursorProcessedAt = cursor.ID, anchor
+	}
+	return mapper.ListPage(ctx, base)
+}
+
+func listProcessedEventRows(ctx context.Context, mapper SessionEventMapper, base sessionEventPageMapperParams, cursor *sessionEventCursorRow) ([]sessionEventRow, error) {
+	base.ProcessedOnly = true
+	if cursor != nil {
+		if cursor.ProcessedAt == nil {
+			if !base.Descending {
+				return nil, nil
+			}
+			return mapper.ListPage(ctx, base)
+		}
+		base.CursorID, base.CursorProcessedAt = cursor.ID, cursor.ProcessedAt
+	}
+	return mapper.ListPage(ctx, base)
+}
+
+func listSessionEventRowsAsc(ctx context.Context, mapper SessionEventMapper, base sessionEventPageMapperParams, cursor sessionEventCursorRow) ([]sessionEventRow, error) {
+	if cursor.ProcessedAt == nil {
+		base.PendingOnly, base.CursorID = true, cursor.ID
+		return mapper.ListPage(ctx, base)
+	}
+	processed := base
+	processed.ProcessedOnly, processed.CursorID, processed.CursorProcessedAt = true, cursor.ID, cursor.ProcessedAt
+	rows, err := mapper.ListPage(ctx, processed)
+	if err != nil || len(rows) >= base.FetchLimit {
+		return rows, err
+	}
+	pending := base
+	pending.PendingOnly, pending.FetchLimit = true, base.FetchLimit-len(rows)
+	tail, err := mapper.ListPage(ctx, pending)
+	return append(rows, tail...), err
+}
+
+func listSessionEventRowsDesc(ctx context.Context, mapper SessionEventMapper, base sessionEventPageMapperParams, cursor sessionEventCursorRow) ([]sessionEventRow, error) {
+	if cursor.ProcessedAt != nil {
+		base.ProcessedOnly, base.CursorID, base.CursorProcessedAt = true, cursor.ID, cursor.ProcessedAt
+		return mapper.ListPage(ctx, base)
+	}
+	pending := base
+	pending.PendingOnly, pending.CursorID = true, cursor.ID
+	rows, err := mapper.ListPage(ctx, pending)
+	if err != nil || len(rows) >= base.FetchLimit {
+		return rows, err
+	}
+	processed := base
+	processed.ProcessedOnly = true
+	tail, err := mapper.ListPage(ctx, processed)
+	if err != nil {
+		return nil, err
+	}
+	return appendUniqueSessionEventRows(rows, tail, base.FetchLimit), nil
+}
+
+func appendUniqueSessionEventRows(head, tail []sessionEventRow, limit int) []sessionEventRow {
+	seen := make(map[string]struct{}, len(head))
+	for _, row := range head {
+		seen[row.UUID] = struct{}{}
+	}
+	for _, row := range tail {
+		if _, exists := seen[row.UUID]; exists {
+			continue
+		}
+		head = append(head, row)
+		if len(head) >= limit {
+			break
+		}
+	}
+	return head
 }
 
 func (d *DB) ChildSessionToolUseIDs(ctx context.Context, workspaceUUID string, sessionExternalID string, toolUseIDs []string) (map[string]struct{}, error) {

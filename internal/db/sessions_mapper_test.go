@@ -214,13 +214,14 @@ func TestSessionTableMappersBuildDynamicPages(t *testing.T) {
 
 	eventBound := buildSessionEventMapperListPage(yourbatis.DialectPostgres, sessionEventPageMapperParams{
 		WorkspaceUUID: "workspace-uuid", SessionExternalID: "ses_test", PrimaryOnly: true,
-		FetchLimit: 21, Cursor: &SessionEventPageCursor{ExternalID: "event-id"},
+		FetchLimit: 21, ProcessedOnly: true, CursorID: 10, CursorProcessedAt: &now,
 		Types: []string{"message", "result"},
 	})
 	assertMapperSQLContains(t, eventBound, "parent_thread_uuid IS NULL")
 	assertMapperSQLContains(t, eventBound, "event_type IN ( $5 , $6 )")
-	assertMapperSQLContains(t, eventBound, "AND (session_events.processed_at, id) > ( SELECT COALESCE(session_events.processed_at, session_events.created_at)")
-	assertMapperSQLContains(t, eventBound, "ORDER BY session_events.processed_at ASC, id ASC")
+	assertMapperSQLContains(t, eventBound, "AND processed_at IS NOT NULL")
+	assertMapperSQLContains(t, eventBound, "AND (session_events.processed_at, id) > ($7, $8)")
+	assertMapperSQLContains(t, eventBound, "ORDER BY session_events.processed_at ASC NULLS LAST, id ASC")
 
 	toolUseBound := buildSessionEventMapperChildSessionToolUseIDs(
 		yourbatis.DialectPostgres,
@@ -264,22 +265,41 @@ func TestSessionEventMapperFindAssistantEchoKeys(t *testing.T) {
 }
 
 func TestProcessedSessionEventPage(t *testing.T) {
-	params := sessionEventPageMapperParams{
-		WorkspaceUUID: "workspace", SessionExternalID: "session", FetchLimit: 2,
-		Cursor: &SessionEventPageCursor{ExternalID: "event"},
-	}
+	now := time.Now().UTC()
 	for _, descending := range []bool{false, true} {
-		params.Descending = descending
-		bound := buildSessionEventMapperListPage(yourbatis.DialectPostgres, params)
-		order, comparison := "ASC", ">"
+		order, comparison := "ASC NULLS LAST, id ASC", ">"
 		if descending {
-			order, comparison = "DESC", "<"
+			order, comparison = "DESC NULLS FIRST, id DESC", "<"
 		}
 		assertMapperBuilderContract(t, mapperBuilderContract{
-			statement: sessionEventMapperListPageStatement, bound: bound,
+			statement: sessionEventMapperListPageStatement,
+			bound: buildSessionEventMapperListPage(yourbatis.DialectPostgres, sessionEventPageMapperParams{
+				WorkspaceUUID: "workspace", SessionExternalID: "session", FetchLimit: 2, Descending: descending,
+			}),
 			wantID: "SessionEventMapper.ListPage", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.WorkspaceUUID", "params.SessionExternalID", "params.Cursor.ExternalID", "params.FetchLimit"},
-			wantSQLFragments:  []string{"AND processed_at IS NOT NULL", "AND (session_events.processed_at, id) " + comparison, "ORDER BY session_events.processed_at " + order + ", id " + order},
+			wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.FetchLimit"},
+			wantSQLFragments:  []string{"ORDER BY session_events.processed_at " + order},
+			wantSQLAbsent:     []string{"processed_at IS NOT NULL", "processed_at IS NULL"},
+		})
+		assertMapperBuilderContract(t, mapperBuilderContract{
+			statement: sessionEventMapperListPageStatement,
+			bound: buildSessionEventMapperListPage(yourbatis.DialectPostgres, sessionEventPageMapperParams{
+				WorkspaceUUID: "workspace", SessionExternalID: "session", FetchLimit: 2, Descending: descending,
+				ProcessedOnly: true, CursorID: 10, CursorProcessedAt: &now,
+			}),
+			wantID: "SessionEventMapper.ListPage", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.CursorProcessedAt", "params.CursorID", "params.FetchLimit"},
+			wantSQLFragments:  []string{"AND processed_at IS NOT NULL", "AND (session_events.processed_at, id) " + comparison + " ($3, $4)", "ORDER BY session_events.processed_at " + order},
+		})
+		assertMapperBuilderContract(t, mapperBuilderContract{
+			statement: sessionEventMapperListPageStatement,
+			bound: buildSessionEventMapperListPage(yourbatis.DialectPostgres, sessionEventPageMapperParams{
+				WorkspaceUUID: "workspace", SessionExternalID: "session", FetchLimit: 2, Descending: descending,
+				PendingOnly: true, CursorID: 10,
+			}),
+			wantID: "SessionEventMapper.ListPage", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.CursorID", "params.FetchLimit"},
+			wantSQLFragments:  []string{"AND processed_at IS NULL", "AND id " + comparison + " $3", "ORDER BY session_events.processed_at " + order},
 		})
 	}
 }
@@ -287,14 +307,14 @@ func TestProcessedSessionEventPage(t *testing.T) {
 func TestSessionEventMapperCreatedAtParametersFilterProcessingTime(t *testing.T) {
 	now := time.Now().UTC()
 	bound := buildSessionEventMapperListPage(yourbatis.DialectPostgres, sessionEventPageMapperParams{
-		WorkspaceUUID: "workspace", SessionExternalID: "session", FetchLimit: 20,
+		WorkspaceUUID: "workspace", SessionExternalID: "session", FetchLimit: 20, ProcessedOnly: true,
 		CreatedAtGT: &now, CreatedAtGTE: &now, CreatedAtLT: &now, CreatedAtLTE: &now,
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionEventMapperListPageStatement, bound: bound,
 		wantID: "SessionEventMapper.ListPage", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.CreatedAtGT", "params.CreatedAtGTE", "params.CreatedAtLT", "params.CreatedAtLTE", "params.FetchLimit"},
-		wantSQLFragments:  []string{"processed_at > $3", "processed_at >= $4", "processed_at < $5", "processed_at <= $6"},
+		wantSQLFragments:  []string{"AND processed_at IS NOT NULL", "processed_at > $3", "processed_at >= $4", "processed_at < $5", "processed_at <= $6"},
 	})
 }
 
@@ -332,13 +352,13 @@ func TestSessionTableMappersPropagateExecutionErrors(t *testing.T) {
 	}
 }
 
-func TestSessionEventCursorExistsMapper(t *testing.T) {
+func TestSessionEventFindCursorMapper(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: sessionEventMapperCursorExistsStatement,
-		bound:     buildSessionEventMapperCursorExists(yourbatis.DialectPostgres, "workspace", "session", "event"),
-		wantID:    "SessionEventMapper.CursorExists", wantKind: yourbatis.StatementSelect,
+		statement: sessionEventMapperFindCursorStatement,
+		bound:     buildSessionEventMapperFindCursor(yourbatis.DialectPostgres, "workspace", "session", "event"),
+		wantID:    "SessionEventMapper.FindCursor", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"workspaceUUID", "sessionExternalID", "eventExternalID"},
-		wantSQLFragments:  []string{"SELECT EXISTS", "workspace_uuid = $1", "session_external_id = $2", "external_id = $3"},
+		wantSQLFragments:  []string{"SELECT id, processed_at, created_at", "workspace_uuid = $1", "session_external_id = $2", "external_id = $3"},
 	})
 }
 
@@ -376,19 +396,18 @@ func TestSessionEventQueueMapperContracts(t *testing.T) {
 
 func TestHarnessEventPageUsesInsertionOrderForCursorAndOrdering(t *testing.T) {
 	params := sessionEventPageMapperParams{
-		WorkspaceUUID: "workspace", SessionExternalID: "session", FetchLimit: 2,
-		Cursor: &SessionEventPageCursor{ExternalID: "input"},
+		WorkspaceUUID: "workspace", SessionExternalID: "session", FetchLimit: 2, CursorID: 10,
 	}
 	bound := buildSessionEventMapperListPageByWriteOrder(yourbatis.DialectPostgres, params)
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionEventMapperListPageByWriteOrderStatement, bound: bound,
 		wantID: "SessionEventMapper.ListPageByWriteOrder", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.WorkspaceUUID", "params.SessionExternalID", "params.Cursor.ExternalID", "params.FetchLimit"},
-		wantSQLFragments:  []string{"AND processed_at IS NOT NULL", "AND id > ( SELECT id FROM session_events", "workspace_uuid = $3 AND session_external_id = $4 AND external_id = $5", "ORDER BY id ASC LIMIT $6"},
+		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.CursorID", "params.FetchLimit"},
+		wantSQLFragments:  []string{"AND processed_at IS NOT NULL", "AND id > $3", "ORDER BY id ASC LIMIT $4"},
 		wantSQLAbsent:     []string{"COALESCE("},
 	})
 	params.Descending = true
 	bound = buildSessionEventMapperListPageByWriteOrder(yourbatis.DialectPostgres, params)
-	assertMapperSQLContains(t, bound, "AND id < ( SELECT id FROM session_events")
-	assertMapperSQLContains(t, bound, "ORDER BY id DESC LIMIT $6")
+	assertMapperSQLContains(t, bound, "AND id < $3")
+	assertMapperSQLContains(t, bound, "ORDER BY id DESC LIMIT $4")
 }

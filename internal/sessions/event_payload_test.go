@@ -104,3 +104,21 @@ func TestHarnessInputUsesSameReceivedTimeInHistoryAndStream(t *testing.T) {
 		t.Fatalf("wrong received or processed timestamp: %+v, %v", payload, err)
 	}
 }
+
+func TestSessionUpdatedEventPreservesMicrosecondProcessedAt(t *testing.T) {
+	event, err := (&Handler{}).sessionUpdatedEvent(db.Session{
+		UUID: "session-uuid", ExternalID: "sesn_test", OrganizationUUID: "org-uuid", WorkspaceUUID: "ws-uuid",
+	}, map[string]any{"title": "Generated Title"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		ProcessedAt string `json:"processed_at"`
+	}
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.ProcessedAt != formatEventTime(event.ProcessedAt) {
+		t.Fatalf("payload processed_at = %q, want %q", payload.ProcessedAt, formatEventTime(event.ProcessedAt))
+	}
+}

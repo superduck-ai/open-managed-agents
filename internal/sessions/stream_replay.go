@@ -24,7 +24,8 @@ func (h *Handler) loadStreamReplay(ctx context.Context, workspaceUUID, sessionID
 	}
 	params := db.ListSessionEventsPageParams{
 		WorkspaceUUID: workspaceUUID, SessionExternalID: sessionID,
-		ThreadExternalID: connection.threadID, Limit: 1000, Order: "asc", UseEventWriteOrder: connection.cloudHarness,
+		ThreadExternalID: connection.threadID, Limit: 1000, Order: "asc",
+		UseEventWriteOrder: connection.cloudHarness, ExcludePending: !connection.cloudHarness,
 		Cursor: &db.SessionEventPageCursor{ExternalID: cursorID},
 	}
 	var replay []sessionStreamEvent

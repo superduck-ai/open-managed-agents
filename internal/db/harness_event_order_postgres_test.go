@@ -184,13 +184,33 @@ func TestHarnessQueuedInputHistoryFollowsProcessingOrderPostgres(t *testing.T) {
 	}
 	params.Cursor = &SessionEventPageCursor{ExternalID: toolResult.ExternalID}
 	last, more, err := store.ListSessionEventsPage(ctx, params)
-	if err != nil || more || len(last) != 1 || last[0].UUID != reply.UUID {
-		t.Fatalf("pending input in history: %+v, more=%t, err=%v", last, more, err)
+	if err != nil || more || len(last) != 2 || last[0].UUID != reply.UUID || last[1].UUID != queued.UUID || !last[1].ProcessedAt.IsZero() {
+		t.Fatalf("second ascending page with pending tail = %+v, more=%t, err=%v", last, more, err)
 	}
 	params.Cursor = &SessionEventPageCursor{ExternalID: "sevt_history_queued"}
-	legacy, _, err := store.ListSessionEventsPage(ctx, params)
-	if err != nil || len(legacy) != 2 || legacy[0].UUID != toolResult.UUID || legacy[1].UUID != reply.UUID {
-		t.Fatalf("page from legacy pending cursor = %+v, err=%v", legacy, err)
+	afterQueued, more, err := store.ListSessionEventsPage(ctx, params)
+	if err != nil || more || len(afterQueued) != 0 {
+		t.Fatalf("page after pending tail = %+v, more=%t, err=%v", afterQueued, more, err)
+	}
+	descParams := ListSessionEventsPageParams{
+		WorkspaceUUID: ref.WorkspaceUUID, SessionExternalID: harnessControlSessionID,
+		Order: "desc", Limit: 2, Types: []string{"user.message", "agent.tool_result", "agent.message"},
+	}
+	descHead, more, err := store.ListSessionEventsPage(ctx, descParams)
+	if err != nil || !more || len(descHead) != 2 || descHead[0].UUID != queued.UUID || !descHead[0].ProcessedAt.IsZero() || descHead[1].UUID != reply.UUID {
+		t.Fatalf("first descending page with pending head = %+v, more=%t, err=%v", descHead, more, err)
+	}
+	descParams.Cursor = &SessionEventPageCursor{ExternalID: "sevt_history_queued"}
+	descAfterQueued, more, err := store.ListSessionEventsPage(ctx, descParams)
+	if err != nil || !more || len(descAfterQueued) != 2 || descAfterQueued[0].UUID != reply.UUID || descAfterQueued[1].UUID != toolResult.UUID {
+		t.Fatalf("descending page after pending cursor = %+v, more=%t, err=%v", descAfterQueued, more, err)
+	}
+	filtered, more, err := store.ListSessionEventsPage(ctx, ListSessionEventsPageParams{
+		WorkspaceUUID: ref.WorkspaceUUID, SessionExternalID: harnessControlSessionID,
+		Order: "asc", Limit: 10, CreatedAtGTE: &base, Types: []string{"user.message", "agent.tool_result", "agent.message"},
+	})
+	if err != nil || more || len(filtered) != 3 || filtered[0].UUID != ref.UUID || filtered[1].UUID != toolResult.UUID || filtered[2].UUID != reply.UUID {
+		t.Fatalf("time-filtered page included pending event = %+v, more=%t, err=%v", filtered, more, err)
 	}
 	next, err := store.ClaimHarnessTurn(ctx, queued, HarnessTurnDelivery{}, "queued-hash", time.Now().Add(time.Minute))
 	if err != nil {
@@ -216,6 +236,33 @@ func TestHarnessQueuedInputHistoryFollowsProcessingOrderPostgres(t *testing.T) {
 				t.Fatalf("history changed the queued message times: %+v", event)
 			}
 			params.Cursor = &SessionEventPageCursor{ExternalID: event.ExternalID}
+		}
+	}
+}
+
+func TestHarnessMultiplePendingEventsPaginationPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	ref := claim.Lease.Ref
+	queuedA := appendHarnessTestInput(t, store, ref.SessionUUID, harnessControlSessionID, "sevt_pending_a")
+	queuedB := appendHarnessTestInput(t, store, ref.SessionUUID, harnessControlSessionID, "sevt_pending_b")
+	for _, order := range []string{"asc", "desc"} {
+		want := []string{ref.UUID, queuedA.UUID, queuedB.UUID}
+		if order == "desc" {
+			slices.Reverse(want)
+		}
+		var cursor *SessionEventPageCursor
+		for i, id := range want {
+			events, more, err := store.ListSessionEventsPage(ctx, ListSessionEventsPageParams{
+				WorkspaceUUID: ref.WorkspaceUUID, SessionExternalID: harnessControlSessionID,
+				Order: order, Limit: 1, Cursor: cursor, Types: []string{"user.message"},
+			})
+			if err != nil || len(events) != 1 || events[0].UUID != id || more != (i < len(want)-1) {
+				t.Fatalf("%s page %d = %+v, want %s, more=%t, err=%v", order, i, events, id, more, err)
+			}
+			if (id == queuedA.UUID || id == queuedB.UUID) && !events[0].ProcessedAt.IsZero() {
+				t.Fatalf("pending event unexpectedly processed: %+v", events[0])
+			}
+			cursor = &SessionEventPageCursor{ExternalID: events[0].ExternalID}
 		}
 	}
 }

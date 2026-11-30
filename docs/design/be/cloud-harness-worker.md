@@ -171,16 +171,16 @@ flowchart TD
 
 ## 排队输入与公开历史
 
-CMA 允许在普通 `running` 状态下继续提交 `user.message`。服务端按接收顺序处理输入，排队期间 `processed_at` 为 `null`。List Events 按 `processed_at` 排序，默认升序。公开文档没有明确承诺排队输入从哪一刻起可查，也没有指定空时间戳在列表中的位置。[Events and streaming](https://platform.claude.com/docs/en/managed-agents/events-and-streaming) · [List Events](https://platform.claude.com/docs/en/api/beta/sessions/events/list)
+CMA 允许在创建会话时提交 `initial_events`，也允许在普通 `running` 状态下继续提交 `user.message`。服务端按接收顺序处理输入，排队期间 `processed_at` 为 `null`。List Events 按 `processed_at` 排序，默认升序。[Events and streaming](https://platform.claude.com/docs/en/managed-agents/events-and-streaming) · [List Events](https://platform.claude.com/docs/en/api/beta/sessions/events/list)
 
-OMA 在接收事务中写入 `session_events` 和 `harness_inputs`。以 A 执行 Bash 时收到 B 为例：
+OMA 在接收事务中写入 `session_events` 和 `harness_inputs`。以创建会话时的 `initial_events` 或 A 执行 Bash 时收到 B 为例：
 
 | 查询时点 | 实时 SSE | Session 和 Thread 的 List Events |
 | --- | --- | --- |
-| B 已接受，仍在排队 | B 的接收回执带原事件 ID 和 `processed_at: null`。 | 只返回已确认事件；刷新页面也看不到 B。 |
-| A 的工具和回复已完成，B 开始处理 | 服务端用同一事件 ID 发布 B 的确认。 | 原 B 记录取得处理时间后首次出现在历史中，排在处理时间更早的 A 工具结果和回复之后。 |
+| B 已接受，仍在排队 | B 的接收回执带原事件 ID 和 `processed_at: null`。 | 立即可见且带 `processed_at: null`；升序排在所有已确认事件之后（按写入 `id` 升序），降序排在所有已确认事件之前（按写入 `id` 降序）。 |
+| A 的工具和回复已完成，B 开始处理 | 服务端用同一事件 ID 发布 B 的确认。 | 原 B 记录取得处理时间，排在处理时间更早的 A 工具结果和回复之后。 |
 
-历史按 `(processed_at, id)` 分页，同时间以写入顺序打破平局，降序时两项一起反向。时间范围筛选仍比较 `processed_at`。新分页游标只来自已确认事件。升级前签发的游标若指向仍在排队的输入，读取下一页时沿用其接收时间作为旧边界。每次查询使用当时已确认的记录。
+历史按 `(processed_at ASC NULLS LAST, id ASC)` 分页，降序按 `(processed_at DESC NULLS FIRST, id DESC)` 分页，同时间以写入顺序打破平局；现有 B-tree 索引 `session_events_processed_order_idx` 直接满足两种方向。带游标翻页时先通过 `FindCursor` 解析锚点的 `(id, processed_at)`，再按已确认段（`processed_at IS NOT NULL`）与排队段（`processed_at IS NULL`）分段做索引定位（降序跨段时按 `id` 去重，避免并发确认导致重复行）。`created_at[gt|gte|lt|lte]` 时间范围筛选仍只比较非空 `processed_at`。
 
 实时 SSE 和输入投递仍可按 ID 查到待处理记录。对照实时 SSE 和最终历史时，按事件 ID 合并接收与确认版本，在确认出现的位置比较已处理事件。
 

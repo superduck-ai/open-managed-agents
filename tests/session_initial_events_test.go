@@ -94,18 +94,13 @@ func TestSessionInitialEvents(t *testing.T) {
 		}
 		session := createSession(t, app, string(raw))
 		defer cleanupSession(t, app, session.ID)
-		record := mustSessionRecord(t, app, session.ID)
-		result, err := app.pool.Exec(t.Context(), `UPDATE session_events SET processed_at = now()
-			WHERE workspace_uuid = $1 AND session_uuid = $2 AND event_type = 'user.message' AND processed_at IS NULL`, record.WorkspaceUUID, record.UUID)
-		if err != nil || result.RowsAffected() != 1 {
-			t.Fatalf("confirm large input: %v, %v", result, err)
-		}
 		history := listSessionEvents(t, app, session.ID, "", defaultTestKey)
 		found := false
 		for _, event := range history.Data {
 			var payload struct {
-				Type    string `json:"type"`
-				Content []struct {
+				Type        string  `json:"type"`
+				ProcessedAt *string `json:"processed_at"`
+				Content     []struct {
 					Text string `json:"text"`
 				} `json:"content"`
 			}
@@ -114,6 +109,9 @@ func TestSessionInitialEvents(t *testing.T) {
 			}
 			if payload.Type == "user.message" {
 				found = true
+				if payload.ProcessedAt != nil {
+					t.Fatalf("initial message processed_at = %v, want nil", *payload.ProcessedAt)
+				}
 				if len(payload.Content) != 1 || payload.Content[0].Text != text {
 					t.Fatal("large payload changed")
 				}

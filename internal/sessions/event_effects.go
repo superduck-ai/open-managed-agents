@@ -34,12 +34,12 @@ func (h *Handler) sessionUpdatedEvent(session db.Session, fields map[string]any)
 	if err != nil {
 		return db.SessionEvent{}, err
 	}
-	now := time.Now().UTC()
+	now := eventTime(time.Now())
 	if metadata, ok := fields["metadata"].(map[string]any); ok && len(metadata) == 0 {
 		delete(fields, "metadata")
 	}
 	fields["id"] = eventID
-	fields["processed_at"] = now.Format(time.RFC3339)
+	fields["processed_at"] = formatEventTime(now)
 	fields["type"] = "session.updated"
 	payload, err := httpapi.MarshalRaw(fields)
 	if err != nil {

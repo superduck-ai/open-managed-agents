@@ -95,12 +95,11 @@
           AND deleted_at IS NULL
     </select>
 
-    <select id="CursorExists" result="scalar" resultType="bool">
-        SELECT EXISTS (
-            SELECT 1 FROM session_events
-            WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
-              AND external_id = #{eventExternalID}
-        )
+    <select id="FindCursor" result="optional" resultType="sessionEventCursorRow">
+        SELECT id, processed_at, created_at
+        FROM session_events
+        WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
+          AND external_id = #{eventExternalID}
     </select>
 
     <select id="FindLatestTurnStart" result="optional" resultType="sessionEventRow">
@@ -130,11 +129,10 @@
         ORDER BY id DESC LIMIT 1
     </select>
 
-    <sql id="pageFilters">
+    <sql id="pageBaseFilters">
         workspace_uuid = #{params.WorkspaceUUID}
         AND session_external_id = #{params.SessionExternalID}
         AND deleted_at IS NULL
-        AND processed_at IS NOT NULL
         <if test="params.ThreadExternalID != ''">
             AND thread_external_id = #{params.ThreadExternalID}
         </if>
@@ -153,6 +151,9 @@
             AND event_type IN
             <foreach collection="params.Types" item="eventType" open="(" separator="," close=")">#{eventType}</foreach>
         </if>
+    </sql>
+
+    <sql id="pageTimeFilters">
         <if test="params.CreatedAtGT != nil">AND processed_at &gt; #{params.CreatedAtGT}</if>
         <if test="params.CreatedAtGTE != nil">AND processed_at &gt;= #{params.CreatedAtGTE}</if>
         <if test="params.CreatedAtLT != nil">AND processed_at &lt; #{params.CreatedAtLT}</if>
@@ -163,20 +164,27 @@
         SELECT <include refid="columns"/>
         FROM session_events
         <where>
-            <include refid="pageFilters"/>
-            <if test="params.Cursor != nil">
-                AND (session_events.processed_at, id)
-                <choose><when test="params.Descending">&lt;</when><otherwise>&gt;</otherwise></choose>
-                (
-                    SELECT COALESCE(session_events.processed_at, session_events.created_at), id FROM session_events
-                    WHERE workspace_uuid = #{params.WorkspaceUUID}
-                    AND session_external_id = #{params.SessionExternalID}
-                    AND external_id = #{params.Cursor.ExternalID}
-                )
+            <include refid="pageBaseFilters"/>
+            <if test="params.ProcessedOnly">
+                AND processed_at IS NOT NULL
+                <include refid="pageTimeFilters"/>
+                <if test="params.CursorProcessedAt != nil">
+                    AND (session_events.processed_at, id)
+                    <choose><when test="params.Descending">&lt;</when><otherwise>&gt;</otherwise></choose>
+                    (#{params.CursorProcessedAt}, #{params.CursorID})
+                </if>
+            </if>
+            <if test="params.PendingOnly">
+                AND processed_at IS NULL
+                <if test="params.CursorID != 0">
+                    AND id
+                    <choose><when test="params.Descending">&lt;</when><otherwise>&gt;</otherwise></choose>
+                    #{params.CursorID}
+                </if>
             </if>
         </where>
         ORDER BY session_events.processed_at
-        <choose><when test="params.Descending">DESC, id DESC</when><otherwise>ASC, id ASC</otherwise></choose>
+        <choose><when test="params.Descending">DESC NULLS FIRST, id DESC</when><otherwise>ASC NULLS LAST, id ASC</otherwise></choose>
         LIMIT #{params.FetchLimit}
     </select>
 
@@ -184,15 +192,12 @@
         SELECT <include refid="columns"/>
         FROM session_events
         <where>
-            <include refid="pageFilters"/>
-            <if test="params.Cursor != nil">
+            <include refid="pageBaseFilters"/>
+            AND processed_at IS NOT NULL
+            <include refid="pageTimeFilters"/>
+            <if test="params.CursorID != 0">
                 AND id <choose><when test="params.Descending">&lt;</when><otherwise>&gt;</otherwise></choose>
-                (
-                    SELECT id FROM session_events
-                    WHERE workspace_uuid = #{params.WorkspaceUUID}
-                    AND session_external_id = #{params.SessionExternalID}
-                    AND external_id = #{params.Cursor.ExternalID}
-                )
+                #{params.CursorID}
             </if>
         </where>
         ORDER BY id <choose><when test="params.Descending">DESC</when><otherwise>ASC</otherwise></choose>

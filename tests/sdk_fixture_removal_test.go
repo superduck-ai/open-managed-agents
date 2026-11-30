@@ -120,8 +120,8 @@ func TestFormerSDKIdentitySessionEventsPersistAndMatchPublicStream(t *testing.T)
 		t.Fatal("missing persisted event ID")
 	}
 	history := listSessionEvents(t, app, session.ID, "types[]=user.message", formerSDKKey)
-	if len(history.Data) != 0 {
-		t.Fatalf("pending input in history: %+v", history)
+	if len(history.Data) != 1 || decode(history.Data[0])["processed_at"] != nil || !reflect.DeepEqual(decode(history.Data[0]), expected) {
+		t.Fatalf("pending input in history = %+v, want %+v", history, expected)
 	}
 	consumePublicInput(t, app, code, epoch, expected["id"].(string))
 	history = listSessionEvents(t, app, session.ID, "types[]=user.message", formerSDKKey)

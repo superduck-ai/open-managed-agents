@@ -42,13 +42,22 @@ type sessionEventWriteParams struct {
 	CreatedAt         time.Time
 }
 
+type sessionEventCursorRow struct {
+	ID          int64      `db:"id"`
+	ProcessedAt *time.Time `db:"processed_at"`
+	CreatedAt   time.Time  `db:"created_at"`
+}
+
 type sessionEventPageMapperParams struct {
 	WorkspaceUUID     string
 	SessionExternalID string
 	ThreadExternalID  string
 	PrimaryOnly       bool
 	FetchLimit        int
-	Cursor            *SessionEventPageCursor
+	CursorID          int64
+	CursorProcessedAt *time.Time
+	ProcessedOnly     bool
+	PendingOnly       bool
 	Descending        bool
 	Types             []string
 	CreatedAtGT       *time.Time
@@ -57,7 +66,6 @@ type sessionEventPageMapperParams struct {
 	CreatedAtLTE      *time.Time
 }
 
-// SessionEventMapper contains queries whose primary table is session_events.
 type SessionEventMapper interface {
 	BeginTitleEnqueue(ctx context.Context) error
 	RollbackTitleEnqueue(ctx context.Context) error
@@ -67,7 +75,7 @@ type SessionEventMapper interface {
 	HasAcceptedToolControl(ctx context.Context, workspaceUUID, sessionExternalID, publicID, historyID string) (bool, error)
 	MarkInputProcessed(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string, processedAt time.Time) (sessionEventRow, bool, error)
 	HasInputBlockingIdle(ctx context.Context, workspaceUUID, sessionExternalID, threadID string, at time.Time) (bool, error)
-	CursorExists(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string) (bool, error)
+	FindCursor(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string) (sessionEventCursorRow, bool, error)
 	FindLatestTurnStart(ctx context.Context, workspaceUUID, sessionExternalID, threadID string) (sessionEventRow, bool, error)
 	FindLatestStatus(ctx context.Context, workspaceUUID, sessionExternalID, threadID string) (sessionEventRow, bool, error)
 	Insert(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, error)

@@ -1,0 +1,85 @@
+---
+title: "飞书 CLI 接入"
+description: "在 OMA 会话中使用飞书 CLI，以授权用户的身份访问飞书资源。"
+---
+
+飞书 CLI（`lark-cli`）让智能体以授权用户的身份读取飞书文档、查询日历或执行已授权的写入操作。网页会话、手动部署和飞书渠道都可以使用 CLI。通过机器人发起任务时，渠道负责收发消息，CLI 调用使用挂载凭据的授权账号。渠道机器人与 CLI 的 OAuth 应用可以使用不同的 App ID。机器人配置见[消息渠道接入](/docs/zh/message-channels#飞书接入)。
+
+## 添加 ENV OAuth 凭据
+
+在目标工作区打开 **凭据保险库**，选择或创建一个保险库，点击 **添加凭据**，类型选择 **ENV OAuth**。
+
+### 使用已配置的飞书服务方
+
+如果平台管理员已经配置了可用的飞书 OAuth 服务方，直接在 **OAuth 服务方** 中选择它。确认该服务方具备任务所需的用户权限，并向管理员确认对应的 App ID，供运行环境使用。变量名填写 `LARKSUITE_CLI_USER_ACCESS_TOKEN`，网络选择 **受限**，允许的主机填写 `open.feishu.cn`。
+
+### 使用自己的飞书应用
+
+如果要使用自己的 OAuth 应用，在 **OAuth 服务方** 中选择 **自定义 OAuth 服务方**，打开 OMA 的配置表单。飞书 App ID 和 App Secret 来自[飞书开放平台开发者后台](https://open.feishu.cn/app)。有企业自建应用时可以复用，需要新应用时在飞书开发者后台创建。
+
+在飞书应用中开通任务所需的用户身份权限，在 **开发配置 → 安全设置** 中登记实际 OMA 控制台的重定向 URL，例如 `https://oma.example.com/oauth/vault/env-success`。将授权账号纳入应用可用范围并发布应用版本。需要自动刷新时，开通并请求 `offline_access`。参阅[飞书访问凭证文档](https://open.feishu.cn/document/server-docs/api-call-guide/calling-process/get-access-token?lang=zh-CN)和[令牌刷新说明](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/authentication-management/access-token/refresh-user-access-token-v3)。
+
+回到 OMA，填写自定义服务方和凭据字段。
+
+| 字段 | 填写内容 |
+| --- | --- |
+| 名称 | 便于识别的名称，例如「飞书 CLI」 |
+| 授权端点 | `https://accounts.feishu.cn/open-apis/authen/v1/authorize` |
+| 令牌端点 | `https://open.feishu.cn/open-apis/authen/v2/oauth/token` |
+| Scope | 以空格分隔所需的用户权限，例如 `docx:document:readonly offline_access` |
+| 客户端 ID | 飞书应用的 App ID |
+| 客户端密钥 | 飞书应用的 App Secret |
+| 变量名 | `LARKSUITE_CLI_USER_ACCESS_TOKEN` |
+| 网络 | 选择 **受限**，允许的主机填 `open.feishu.cn` |
+
+自定义服务方配置随这条凭据保存。
+
+### 完成授权
+
+点击 **连接** 打开飞书授权页，用计划让智能体代表的飞书账号确认授权。回到 OMA 后确认凭据已出现在列表中。沙盒收到环境变量的占位符，OMA 会在发往允许主机的 HTTPS 请求头中替换为真实令牌。
+
+工作区保险库可由有权限的工作区调用者挂载。挂载后，智能体能在已授权的范围内代表该飞书账号操作。需要让飞书私聊用户分别授权时，参阅[渠道的私聊配对授权](/docs/zh/message-channels#私聊自助配对)。
+
+## 配置运行环境
+
+在目标工作区编辑会话实际使用的[云运行环境](/docs/zh/environments)。
+
+1. 在 **软件包** 中添加 npm 包 `@larksuite/cli`，可填写 `@larksuite/cli@版本号` 固定已验证的版本。参阅[飞书 CLI 官方仓库](https://github.com/larksuite/cli)。
+2. 在 **环境变量** 中设置 `LARKSUITE_CLI_APP_ID`，值为 ENV OAuth 凭据所用飞书应用的 App ID。保持 `LARKSUITE_CLI_BRAND` 未设置，使用 CLI 默认的飞书站点。
+3. 如果环境网络为 **受限**，将 `open.feishu.cn` 加入允许的主机，并允许访问 npm 包源。OMA 部署需要启用 HTTPS 出站代理的凭据替换（CONNECT MITM）。
+
+## 挂载到会话入口
+
+在实际使用的入口选择已配置的运行环境，并挂载包含飞书凭据的保险库。
+
+| 会话入口 | 挂载位置 |
+| --- | --- |
+| 网页会话 | 在 **创建会话** 时选中对应的凭据保险库。 |
+| 手动部署 | 在部署的 **资源** 中挂载保险库，保存后点击 **立即运行**。 |
+| 飞书渠道 | 编辑渠道默认资源，挂载保险库。保存后在机器人私聊发送 `/new`，再发一条任务消息创建新会话。 |
+
+在智能体提示词中约定，访问飞书资源时使用 `lark-cli` 并显式指定 `--as user`。飞书渠道会自动送达当前会话的回复。需要通过 CLI 主动发消息或修改内容时，按用户指定的目标操作。
+
+## 验证接入
+
+从实际入口创建一个新会话，确认所用的智能体版本、运行环境和保险库。让智能体在会话沙盒中执行以下命令，确认 CLI 已安装、环境变量已注入，并核对返回的姓名是否对应授权账号。
+
+```bash
+set -e
+lark-cli --version
+test -n "${LARKSUITE_CLI_APP_ID:-}"
+test -n "${LARKSUITE_CLI_USER_ACCESS_TOKEN:-}"
+lark-cli api GET /open-apis/authen/v1/user_info --as user --jq '.data.name // .name'
+```
+
+然后让智能体读取一项已授权的目标资源，例如指定的飞书文档。需要验收写入时，使用已明确授权的目标执行一次写入并读回结果。使用飞书渠道时，在同一私聊确认收到回复，并在对应的 OMA 会话中核对 CLI 调用结果。
+
+## 排查问题
+
+| 现象 | 检查项 |
+| --- | --- |
+| `lark-cli` 找不到 | 检查新会话使用的运行环境、npm 包安装结果和包源连通性。 |
+| 飞书授权页面报回调错误 | 检查开发者后台登记的重定向 URL 是否与当前控制台的协议、域名和 `/oauth/vault/env-success` 路径一致，同时核对应用发布状态与账号可用范围。 |
+| 找不到 App ID 或令牌变量 | 检查运行环境中的 App ID，以及新会话是否挂载了包含 `LARKSUITE_CLI_USER_ACCESS_TOKEN` 的保险库。 |
+| 变量已注入，但 API 鉴权失败 | 核对环境与凭据使用的 App ID、授权账号、`open.feishu.cn` 是否在允许范围内，以及部署是否启用了 HTTPS 出站凭据替换。凭据失效时，在保险库中重新授权。 |
+| API 提示缺少权限，或无法访问资源 | 根据报错检查用户身份 Scope 和授权账号对目标资源的实际权限。需要新增 Scope 时，在飞书应用中开通并发布，更新凭据的 Scope 后重新授权，再从新会话复验。 |

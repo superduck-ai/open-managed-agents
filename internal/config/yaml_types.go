@@ -65,6 +65,7 @@ type yamlConfig struct {
 	Vault                    VaultConfig                `yaml:"vault"`
 	Bootstrap                yamlBootstrapConfig        `yaml:"bootstrap"`
 	Pricing                  PricingConfig              `yaml:"pricing"`
+	RuntimeCost              RuntimeCostConfig          `yaml:"runtime_cost"`
 }
 
 // Legacy flat fields exist only at the YAML boundary. All consumers use Local.
@@ -202,7 +203,8 @@ func newYAMLConfig() yamlConfig {
 			FailureDisableAfter: defaults.TelemetryExport.FailureDisableAfter,
 			AllowInsecure:       defaults.TelemetryExport.AllowInsecure,
 		},
-		Vault: defaults.Vault,
+		Vault:       defaults.Vault,
+		RuntimeCost: defaults.RuntimeCost,
 		Bootstrap: yamlBootstrapConfig{
 			WorkspaceName:       defaults.Bootstrap.WorkspaceName,
 			OrganizationName:    defaults.Bootstrap.OrganizationName,
@@ -271,7 +273,8 @@ func (input yamlConfig) resolve() Config {
 			FailureDisableAfter: input.TelemetryExport.FailureDisableAfter,
 			AllowInsecure:       input.TelemetryExport.AllowInsecure,
 		},
-		Vault: input.Vault,
+		Vault:       input.Vault,
+		RuntimeCost: input.RuntimeCost,
 		Bootstrap: BootstrapConfig{
 			WorkspaceName:       input.Bootstrap.WorkspaceName,
 			OrganizationName:    input.Bootstrap.OrganizationName,

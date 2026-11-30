@@ -324,9 +324,9 @@ func modelRequestBilling(calculator *billing.Calculator, model string, usage Mod
 			counters.CacheCreationInputTokens = counters.CacheWrite5mTokens + counters.CacheWrite1hTokens
 		}
 	}
-	cents, priced := calculator.BudgetRequestCents(model, counters)
+	amount, priced := calculator.BudgetRequestAmount(model, counters)
 	if !priced {
 		return nil
 	}
-	return map[string]string{"list_cost": strconv.FormatInt(cents, 10), "currency": "USD"}
+	return map[string]string{"list_cost": amount, "currency": "USD"}
 }

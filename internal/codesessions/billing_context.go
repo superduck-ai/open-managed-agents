@@ -3,6 +3,7 @@ package codesessions
 import (
 	"context"
 	"encoding/json/v2"
+	"math/big"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
@@ -55,7 +56,7 @@ func (s *Service) billingContext(ctx context.Context, record db.CodeSession) (*r
 }
 
 func makeRuntimeBilling(session db.Session, totals db.SessionUsageTotals, models []string, calculator *billing.Calculator) (*runtimeBilling, error) {
-	cost := billing.TotalListCostCents(totals.ListCostCents, totals.WebSearchRequests, totals.ActiveSeconds)
+	cost := sessionListCostCents(totals)
 	result := &runtimeBilling{
 		Usage:         billing.CostAmount{Amount: cost, Currency: billing.CurrencyUSD},
 		BudgetReached: session.BudgetReachedAt != nil,
@@ -76,4 +77,14 @@ func makeRuntimeBilling(session db.Session, totals db.SessionUsageTotals, models
 		}
 	}
 	return result, nil
+}
+
+func sessionListCostCents(totals db.SessionUsageTotals) int64 {
+	if totals.ListCostUSD != "" {
+		spent, ok := new(big.Rat).SetString(totals.ListCostUSD)
+		if ok && spent.Sign() >= 0 {
+			return billing.DollarsToCents(spent)
+		}
+	}
+	return billing.TotalListCostCents(totals.ListCostCents, totals.WebSearchRequests, totals.ActiveSeconds)
 }

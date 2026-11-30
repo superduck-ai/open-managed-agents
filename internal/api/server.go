@@ -415,6 +415,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterOrganizationOnboardingRoutes(r)
 			platformapi.RegisterOrganizationExperienceRoutes(r)
 			platformapi.RegisterOrganizationBillingRoutes(r)
+			platformapi.RegisterOrganizationRuntimeCostRoutes(r, s.db)
 			platformapi.RegisterOrganizationUsageRoutes(r, s.db)
 			platformapi.RegisterWorkspaceOverviewRoute(r, s.db)
 			platformapi.RegisterOrganizationProxyRoutes(r, s.db, s.vaultSecrets, s.billing, s.logger.With("component", "console_metering"))

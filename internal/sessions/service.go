@@ -494,6 +494,13 @@ func (h *Handler) applyBudgetUpdate(r *http.Request, next *db.Session, raw json.
 	if err := h.codeSessions.Billing().ValidateSnapshot(r.Context(), next.OrganizationUUID, next.WorkspaceUUID, next.AgentSnapshot); err != nil {
 		return invalidRequest(err)
 	}
+	totals, err := h.db.SumSessionUsageTotals(r.Context(), next.WorkspaceUUID, next.ExternalID)
+	if err != nil {
+		return internalError("Could not update session", fmt.Errorf("sum session usage: %w", err))
+	}
+	if sessionCostReached(totals, budget.MaxListCost.Amount) {
+		return invalidRequest(errors.New("budget.max_list_cost must be greater than the session's consumed list cost"))
+	}
 	encoded, err := httpapi.MarshalRaw(budget)
 	if err != nil {
 		return invalidRequest(err)

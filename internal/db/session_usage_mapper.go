@@ -1,6 +1,8 @@
 package db
 
-import "context"
+import (
+	"context"
+)
 
 //go:generate go tool sqlmapgen -dir $PWD -mapper SessionUsageMapper -sql ./session_usage_mapper.xml -out ./session_usage_mapper.sqlmap.gen.go -dialect postgres
 
@@ -15,6 +17,26 @@ type sessionUsageTotalsRow struct {
 	WebSearchRequests        int64 `db:"web_search_requests"`
 }
 
+type webSearchDayRow struct {
+	Day      string `db:"day"`
+	Name     string `db:"name"`
+	CNY      string `db:"cny"`
+	Per      string `db:"per"`
+	Exchange string `db:"exchange"`
+	Searches int64  `db:"searches"`
+}
+
+type toolPriceCountRow struct {
+	CNY      string `db:"cny"`
+	Per      string `db:"per"`
+	Exchange string `db:"exchange"`
+	Searches int64  `db:"searches"`
+}
+
+type sessionModelPayloadRow struct {
+	Payload []byte `db:"payload"`
+}
+
 type sessionUsageTotalsParams struct {
 	WorkspaceUUID     string
 	SessionExternalID string
@@ -24,6 +46,10 @@ type sessionUsageTotalsParams struct {
 type SessionUsageMapper interface {
 	SumUsageTotals(ctx context.Context, params sessionUsageTotalsParams) (sessionUsageTotalsRow, bool, error)
 	SumActiveSeconds(ctx context.Context, params sessionUsageTotalsParams) (float64, error)
+	SumModelRequestMilliseconds(ctx context.Context, params sessionUsageTotalsParams) (int64, error)
+	CountWebSearches(ctx context.Context, query UsageQuery) ([]webSearchDayRow, error)
+	ListSessionToolPrices(ctx context.Context, params sessionUsageTotalsParams) ([]toolPriceCountRow, error)
+	ListSessionModelPayloads(ctx context.Context, params sessionUsageTotalsParams) ([]sessionModelPayloadRow, error)
 }
 
 func usageTotalsParams(workspaceUUID, sessionExternalID, threadExternalID string) sessionUsageTotalsParams {

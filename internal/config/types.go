@@ -46,6 +46,7 @@ type Config struct {
 	Vault                    VaultConfig                `yaml:"vault"`
 	Bootstrap                BootstrapConfig            `yaml:"bootstrap"`
 	Pricing                  PricingConfig              `yaml:"pricing"`
+	RuntimeCost              RuntimeCostConfig          `yaml:"runtime_cost"`
 
 	defaultOptionalConfigFile string `yaml:"-"`
 }
@@ -131,6 +132,10 @@ type DecryptOnlyKeyConfig struct {
 	Version int64  `yaml:"version"`
 	Kek     string `yaml:"kek"`
 	KekFile string `yaml:"kek_file"`
+}
+
+type RuntimeCostConfig struct {
+	USDPerHour string `yaml:"usd_per_hour"`
 }
 
 type ServerConfig struct {

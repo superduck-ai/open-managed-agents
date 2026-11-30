@@ -680,6 +680,12 @@ const settingsWorkspaceWebhooksRoute = createRoute({
   component: WorkspaceWebhooksPage,
 });
 
+const settingsCostRoute = createRoute({
+  getParentRoute: () => consoleRoute,
+  path: 'settings/cost',
+  component: OrganizationSettingsPage,
+});
+
 const settingsWorkspaceTelemetryRoute = createRoute({
   getParentRoute: () => consoleRoute,
   path: 'settings/workspaces/$workspaceId/telemetry',
@@ -827,6 +833,7 @@ const routeTree = rootRoute.addChildren([
       settingsOrganizationLLMRoute,
       settingsWorkspaceWebhooksRoute,
       settingsWorkspaceTelemetryRoute,
+      settingsCostRoute,
       settingsFallbackRoute,
       settingsServiceAccountsRoute,
       settingsMembersRoute,

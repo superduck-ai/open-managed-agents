@@ -231,6 +231,8 @@
                   "docs/zh/sessions",
                   "docs/zh/session-operations",
                   "docs/zh/events-and-streaming",
+                  "docs/zh/budgets",
+                  "docs/zh/pricing",
                   "docs/zh/webhooks",
                   "docs/zh/vaults"
                 ]
@@ -587,6 +589,8 @@
                   "docs/en/sessions",
                   "docs/en/session-operations",
                   "docs/en/events-and-streaming",
+                  "docs/en/budgets",
+                  "docs/en/pricing",
                   "docs/en/webhooks",
                   "docs/en/vaults"
                 ]

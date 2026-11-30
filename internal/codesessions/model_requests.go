@@ -226,11 +226,13 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 			if err != nil {
 				return err
 			}
-			if tools >= db.HarnessMaxToolCalls {
+			if harnessToolLimitExceeded(tools, len(result.ToolUses)) {
 				result.ErrorType = "invalid_response"
 			}
 		}
-		if result.ErrorType == "" && len(result.ToolUses) == 1 && result.ToolUses[0].Name == sessioncontract.HarnessAskUserQuestion {
+		if result.ErrorType == "" && slices.ContainsFunc(result.ToolUses, func(tool ModelRequestToolUse) bool {
+			return tool.Name == sessioncontract.HarnessAskUserQuestion
+		}) {
 			policies, err := s.currentRuntimeToolsets(ctx, request.codeSession, "")
 			if err != nil {
 				return err
@@ -286,6 +288,10 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 	}
 	payloads = append(payloads, tools...)
 	return s.publishModelRequestEvent(ctx, request, event, payloads, completion)
+}
+
+func harnessToolLimitExceeded(existing, incoming int) bool {
+	return existing+incoming > db.HarnessMaxToolCalls
 }
 
 func modelRequestPublicTools(result ModelRequestResult) []ModelRequestToolUse {
@@ -420,9 +426,13 @@ func modelRequestBilling(calculator *billing.Calculator, model string, usage Mod
 func harnessAssistantMessage(result ModelRequestResult) harness.AssistantMessage {
 	var completion harness.AssistantMessage
 	separator := "\n"
-	if len(result.ToolUses) == 1 {
-		call := result.ToolUses[0]
-		completion.Call = harness.ToolCall{ID: harness.ToolCallID(call.ID), Name: call.Name, Arguments: string(call.Input)}
+	if len(result.ToolUses) > 0 {
+		completion.Calls = make([]harness.ToolCall, 0, len(result.ToolUses))
+		for _, call := range result.ToolUses {
+			completion.Calls = append(completion.Calls, harness.ToolCall{
+				ID: harness.ToolCallID(call.ID), Name: call.Name, Arguments: string(call.Input),
+			})
+		}
 		separator = ""
 	}
 	var text []string
@@ -448,20 +458,26 @@ func HarnessModelWork(subagent bool) harness.ModelWork {
 func harnessModelTransition(request *ModelRequest, result ModelRequestResult) (harness.Transition, error) {
 	message := harnessAssistantMessage(result)
 	transition := harness.Transition{Messages: []harness.Message{message}}
-	call := message.Call
+	calls := message.Calls
+	hasChoice := slices.ContainsFunc(calls, func(call harness.ToolCall) bool {
+		return call.Name == sessioncontract.HarnessAskUserQuestion
+	})
+	validCalls := len(calls) > 0 && !slices.ContainsFunc(calls, func(call harness.ToolCall) bool {
+		return call.ID == "" || call.Name == ""
+	})
 	switch result.harnessNext {
 	case HarnessModelDone:
-		if call == (harness.ToolCall{}) && message.Text != "" {
+		if len(calls) == 0 && message.Text != "" {
 			return transition, nil
 		}
 	case HarnessModelTool:
-		if call.ID != "" && call.Name != "" && call.Name != sessioncontract.HarnessAskUserQuestion {
-			transition.Pending = harness.ToolWork{Call: call}
+		if validCalls && !hasChoice {
+			transition.Pending = harness.ToolWork{Calls: calls}
 			return transition, nil
 		}
 	case HarnessModelUserChoice:
-		if call.ID != "" && request.toolThreadID == "" && call.Name == sessioncontract.HarnessAskUserQuestion {
-			transition.Pending = harness.UserChoiceWork{Call: call}
+		if validCalls && request.toolThreadID == "" && hasChoice {
+			transition.Pending = harness.UserChoiceWork{Calls: calls}
 			return transition, nil
 		}
 	}

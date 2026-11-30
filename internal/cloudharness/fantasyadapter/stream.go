@@ -11,7 +11,7 @@ import (
 
 func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks) (harness.ModelCompleted, error) {
 	var text strings.Builder
-	var tool toolInput
+	var tools toolInputs
 	var finish *fantasy.StreamPart
 	reasoning := make(map[string]fantasy.ReasoningContent)
 	for part := range stream {
@@ -47,16 +47,19 @@ func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks) (
 				}
 			}
 		case fantasy.StreamPartTypeToolInputStart:
-			err = tool.start(part.ID, part.ToolCallName)
+			if part.ProviderExecuted {
+				return harness.ModelCompleted{}, errors.New("harness supports client tool calls only")
+			}
+			err = tools.start(part.ID, part.ToolCallName)
 		case fantasy.StreamPartTypeToolInputDelta:
-			err = tool.delta(part.ID, part.Delta)
+			err = tools.delta(part.ID, part.Delta)
 		case fantasy.StreamPartTypeToolInputEnd:
-			err = tool.end(part.ID)
+			err = tools.end(part.ID)
 		case fantasy.StreamPartTypeToolCall:
 			if part.ProviderExecuted {
-				return harness.ModelCompleted{}, errors.New("harness supports one client tool call per completion")
+				return harness.ModelCompleted{}, errors.New("harness supports client tool calls only")
 			}
-			err = tool.confirm(harness.ToolCall{
+			err = tools.confirm(harness.ToolCall{
 				ID:        harness.ToolCallID(part.ID),
 				Name:      part.ToolCallName,
 				Arguments: part.ToolCallInput,
@@ -76,23 +79,23 @@ func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks) (
 	if finish == nil {
 		return harness.ModelCompleted{}, errors.New("model stream ended without a finish reason")
 	}
-	if err := validateFinish(finish.FinishReason, &tool); err != nil {
+	if err := validateFinish(finish.FinishReason, &tools); err != nil {
 		return harness.ModelCompleted{}, err
 	}
 	return harness.ModelCompleted{
-		Message: harness.AssistantMessage{Text: text.String(), Call: tool.call},
+		Message: harness.AssistantMessage{Text: text.String(), Calls: tools.calls()},
 		Usage:   fantasyUsage(finish.Usage),
 	}, nil
 }
 
-func validateFinish(reason fantasy.FinishReason, tool *toolInput) error {
+func validateFinish(reason fantasy.FinishReason, tools *toolInputs) error {
 	switch reason {
 	case fantasy.FinishReasonStop:
-		if tool.call.ID != "" {
+		if tools.anyStarted() {
 			return errors.New("model stopped with a tool call")
 		}
 	case fantasy.FinishReasonToolCalls:
-		if !tool.confirmed {
+		if !tools.allConfirmed() {
 			return errors.New("incomplete tool call in model stream")
 		}
 	default:

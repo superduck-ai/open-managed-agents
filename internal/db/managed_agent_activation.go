@@ -32,7 +32,9 @@ func (d *DB) WithManagedAgentActivationTx(
 }
 
 func (tx ManagedAgentActivationTx) ListUnpublishedHarnessInputs(ctx context.Context, session Session) ([]HarnessInput, error) {
-	return decodeHarnessInputs(tx.harnessInputMapper.ListUnpublishedForSession(ctx, harnessInputRef(session, "")))
+	ref := harnessInputRef(session, "")
+	rows, err := tx.harnessInputMapper.ListUnpublishedForSession(ctx, ref)
+	return decodeHarnessSessionInputs(ref, rows, err)
 }
 
 func (tx ManagedAgentActivationTx) MarkHarnessUserInputPublished(ctx context.Context, ref HarnessTurnRef) error {

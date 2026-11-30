@@ -64,6 +64,15 @@ func (r harnessInputRow) input() (HarnessInput, error) {
 	return input, err
 }
 
+func (r harnessSessionInputRow) input(scope HarnessTurnRef) (HarnessInput, error) {
+	input := HarnessInput{
+		Ref:   HarnessTurnRef{UUID: r.InputUUID, SessionUUID: r.SessionUUID, OrganizationUUID: scope.OrganizationUUID, WorkspaceUUID: scope.WorkspaceUUID},
+		State: r.State, PublishedAt: r.PublishedAt,
+	}
+	err := json.Unmarshal(r.InputMessage, &input.Message)
+	return input, err
+}
+
 func decodeHarnessInputs(rows []harnessInputRow, err error) ([]HarnessInput, error) {
 	if err != nil {
 		return nil, err
@@ -78,12 +87,26 @@ func decodeHarnessInputs(rows []harnessInputRow, err error) ([]HarnessInput, err
 	return inputs, nil
 }
 
+func decodeHarnessSessionInputs(scope HarnessTurnRef, rows []harnessSessionInputRow, err error) ([]HarnessInput, error) {
+	if err != nil {
+		return nil, err
+	}
+	inputs := make([]HarnessInput, len(rows))
+	for i, row := range rows {
+		inputs[i], err = row.input(scope)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return inputs, nil
+}
+
 func (d *DB) FindHarnessInput(ctx context.Context, ref HarnessTurnRef) (HarnessInput, bool, error) {
 	row, found, err := NewHarnessInputMapper(d.mapperDB).Find(ctx, ref)
 	if err != nil || !found {
 		return HarnessInput{}, found, err
 	}
-	input, err := row.input()
+	input, err := row.input(ref)
 	return input, true, err
 }
 

@@ -44,7 +44,7 @@ func TestHarnessThreadStateRoundTripPostgres(t *testing.T) {
 	var legacyColumns int
 	err := database.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
 		WHERE table_schema = current_schema() AND (table_name, column_name) IN
-			(('harness_thread_state', 'active_subscriptions'), ('harness_thread_hierarchy', 'is_subscription_event'))`).Scan(&legacyColumns)
+			(('harness_thread_state', 'active_subscriptions'), ('harness_thread_state', 'organization_uuid'), ('harness_thread_state', 'workspace_uuid'), ('harness_thread_hierarchy', 'is_subscription_event'), ('harness_thread_hierarchy', 'organization_uuid'), ('harness_thread_hierarchy', 'workspace_uuid'))`).Scan(&legacyColumns)
 	if err != nil || legacyColumns != 0 {
 		t.Fatalf("legacy subscription columns = %d, %v", legacyColumns, err)
 	}

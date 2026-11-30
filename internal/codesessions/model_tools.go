@@ -18,6 +18,7 @@ func (s *Service) modelToolUsePayloads(ctx context.Context, request *ModelReques
 		return nil, err
 	}
 	var payloads []json.RawMessage
+	var approvalIDs []harness.ToolCallID
 	for _, tool := range tools {
 		if request.toolThreadID != "" && isDelegationTool(tool.Name) {
 			continue
@@ -27,9 +28,7 @@ func (s *Service) modelToolUsePayloads(ctx context.Context, request *ModelReques
 			return nil, err
 		}
 		if completion != nil && harnessToolAsks(request, tool, permission) {
-			if pending, ok := completion.Pending.(harness.ToolWork); ok {
-				completion.Pending = harness.ApprovalWork{Call: pending.Call}
-			}
+			approvalIDs = append(approvalIDs, harness.ToolCallID(tool.ID))
 		}
 		event, err := modelToolUsePayload(request, tool, identity, permission, external, at)
 		if err != nil {
@@ -37,6 +36,15 @@ func (s *Service) modelToolUsePayloads(ctx context.Context, request *ModelReques
 		}
 		if len(event) > 0 {
 			payloads = append(payloads, event)
+		}
+	}
+	if completion != nil && len(approvalIDs) > 0 {
+		switch pending := completion.Pending.(type) {
+		case harness.ToolWork:
+			completion.Pending = harness.ApprovalWork{Calls: pending.Calls, ApprovalIDs: approvalIDs}
+		case harness.UserChoiceWork:
+			pending.ApprovalIDs = approvalIDs
+			completion.Pending = pending
 		}
 	}
 	return payloads, nil

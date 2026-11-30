@@ -60,10 +60,13 @@ func (s *AgentSystem) Step(ctx context.Context, inputs []StepInput, observer Thr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if s.task != nil && (len(inputs) != 1 || deferQueue != nil) {
-		return nil, fmt.Errorf("%w: expected one claimed task", ErrUnexpectedInput)
+	if s.task != nil && (len(inputs) == 0 || deferQueue != nil) {
+		return nil, fmt.Errorf("%w: expected claimed task inputs", ErrUnexpectedInput)
 	}
 	threads := s.groupStepInputs(inputs)
+	if s.task != nil && len(threads) != 1 {
+		return nil, fmt.Errorf("%w: claimed task inputs must belong to one thread", ErrUnexpectedInput)
+	}
 	if deferQueue != nil {
 		defer func() {
 			err = errors.Join(err, restoreDeferred(context.WithoutCancel(ctx), threads, deferQueue))

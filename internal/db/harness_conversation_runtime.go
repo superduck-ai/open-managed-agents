@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -14,8 +15,8 @@ func harnessRootKey(ref HarnessTurnRef) harnessThreadKey {
 	return harnessThreadKey{Scope: ref.conversationScope(), UUID: ref.SessionUUID}
 }
 
-func (r harnessTurnRow) historyKey() harnessThreadKey {
-	key := harnessRootKey(r.reference())
+func (r harnessTurnRow) historyKey(scope HarnessTurnRef) harnessThreadKey {
+	key := harnessRootKey(r.reference(scope))
 	if r.SubagentThreadUUID != nil {
 		key.UUID = *r.SubagentThreadUUID
 	}
@@ -40,80 +41,151 @@ func (t HarnessTool) conversationCall() harness.ToolCall {
 	return harness.ToolCall{ID: harness.ToolCallID(t.CallID), Name: t.Name, Arguments: string(t.Arguments)}
 }
 
-func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor, sessionID string, turn harnessTurnRow, completion HarnessModelCompletion) (HarnessTool, error) {
-	var call harness.ToolCall
+func harnessPendingCalls(completion HarnessModelCompletion) ([]harness.ToolCall, []harness.ToolCallID, error) {
 	switch pending := completion.Pending.(type) {
 	case nil:
+		if len(completion.Message.Calls) != 0 {
+			return nil, nil, ErrInvalidState
+		}
+		return nil, nil, nil
 	case harness.ToolWork:
-		call = pending.Call
+		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, completion.Message.Calls) {
+			return nil, nil, ErrInvalidState
+		}
+		return pending.Calls, nil, nil
 	case harness.ApprovalWork:
-		call = pending.Call
+		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, completion.Message.Calls) {
+			return nil, nil, ErrInvalidState
+		}
+		approvalIDs := pending.ApprovalIDs
+		if len(approvalIDs) == 0 {
+			approvalIDs = make([]harness.ToolCallID, 0, len(pending.Calls))
+			for _, call := range pending.Calls {
+				approvalIDs = append(approvalIDs, call.ID)
+			}
+		}
+		return pending.Calls, approvalIDs, nil
 	case harness.UserChoiceWork:
-		call = pending.Call
+		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, completion.Message.Calls) {
+			return nil, nil, ErrInvalidState
+		}
+		return pending.Calls, pending.ApprovalIDs, nil
 	default:
-		return HarnessTool{}, ErrInvalidState
+		return nil, nil, ErrInvalidState
 	}
-	if call != completion.Message.Call || (completion.Pending != nil && (call.ID == "" || call.Name == "")) {
-		return HarnessTool{}, ErrInvalidState
-	}
-	historyTurnUUID := turn.historyTurnUUID()
-	key := turn.historyKey()
-	state, err := lockHarnessThreadState(ctx, executor, key)
-	if err != nil {
-		return HarnessTool{}, err
-	}
-	input, err := harnessCompletionInput(ctx, executor, sessionID, turn, completion.UserText)
-	if err != nil {
-		return HarnessTool{}, err
-	}
-	messageID := fmt.Sprintf("transition:%s:%d:0", key.UUID, state.Version+1)
-	messages := []harness.MessageWithID{input, {ID: messageID, Message: completion.Message}}
-	if err := appendHarnessTransition(ctx, executor, key, &historyTurnUUID, state, messages); err != nil {
-		return HarnessTool{}, err
-	}
-	if completion.Pending == nil {
-		return HarnessTool{}, nil
-	}
-	tool := HarnessTool{UUID: uuid.NewString(), CallID: string(call.ID), Name: call.Name,
-		Arguments: json.RawMessage(call.Arguments)}
-	err = requireHarnessLease(NewCloudHarnessMapper(executor).AttachTool(ctx, harnessToolRecord{
-		Key: key, MessageID: messageID, TurnUUID: turn.UUID, ToolUUID: tool.UUID,
-	}))
-	return tool, err
 }
 
-func harnessCompletionInput(ctx context.Context, executor yourbatis.Executor, sessionID string, turn harnessTurnRow, userText string) (harness.MessageWithID, error) {
+func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor, sessionID string, scope HarnessTurnRef, turn harnessTurnRow, completion HarnessModelCompletion) ([]HarnessTool, error) {
+	calls, approvalIDs, err := harnessPendingCalls(completion)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[harness.ToolCallID]struct{}, len(calls))
+	for _, call := range calls {
+		if call.ID == "" || call.Name == "" {
+			return nil, ErrInvalidState
+		}
+		if _, duplicate := seen[call.ID]; duplicate {
+			return nil, ErrInvalidState
+		}
+		seen[call.ID] = struct{}{}
+	}
+	ref := turn.reference(scope)
+	historyTurnUUID := turn.historyTurnUUID()
+	key := turn.historyKey(scope)
+	state, err := lockHarnessThreadState(ctx, executor, key)
+	if err != nil {
+		return nil, err
+	}
+	if len(calls) > 0 {
+		existingTools, err := NewCloudHarnessMapper(executor).CountExecutionTools(ctx, ref, turn.DelegationToolUUID)
+		if err != nil {
+			return nil, err
+		}
+		if existingTools+len(calls) > HarnessMaxToolCalls {
+			return nil, ErrInvalidState
+		}
+	}
+	inputs, err := harnessCompletionInputs(ctx, executor, sessionID, ref, turn, completion.UserText)
+	if err != nil {
+		return nil, err
+	}
+	messageID := fmt.Sprintf("transition:%s:%d:0", key.UUID, state.Version+1)
+	messages := append(inputs, harness.MessageWithID{ID: messageID, Message: completion.Message})
+	if err := appendHarnessTransition(ctx, executor, key, &historyTurnUUID, state, messages); err != nil {
+		return nil, err
+	}
+	if len(calls) == 0 {
+		return nil, nil
+	}
+	mapper := NewCloudHarnessMapper(executor)
+	tools := make([]HarnessTool, 0, len(calls))
+	for index, call := range calls {
+		tool := HarnessTool{
+			MessageID:        messageID,
+			CallIndex:        index,
+			ApprovalRequired: slices.Contains(approvalIDs, call.ID),
+			UUID:             uuid.NewString(),
+			CallID:           string(call.ID),
+			Name:             call.Name,
+			Arguments:        json.RawMessage(call.Arguments),
+		}
+		if err := requireHarnessLease(mapper.InsertTool(ctx, harnessToolInsertParams{
+			Key:               key,
+			ExecutionTurnUUID: turn.UUID,
+			TurnUUID:          historyTurnUUID,
+			MessageID:         messageID,
+			CallIndex:         index,
+			ToolUUID:          tool.UUID,
+			CallID:            tool.CallID,
+			Name:              tool.Name,
+			Arguments:         call.Arguments,
+			ApprovalRequired:  tool.ApprovalRequired,
+		})); err != nil {
+			return nil, err
+		}
+		tools = append(tools, tool)
+	}
+	return tools, nil
+}
+
+func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, sessionID string, ref HarnessTurnRef, turn harnessTurnRow, userText string) ([]harness.MessageWithID, error) {
 	switch turn.TaskKind {
 	case "":
 		if userText != "" {
-			return harness.MessageWithID{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: userText}}, nil
+			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: userText}}}, nil
 		}
 	case HarnessSubagentTask:
 		if turn.DelegationToolUUID != nil {
-			prompt, err := loadHarnessDelegationPrompt(ctx, executor, turn.reference(), sessionID, *turn.DelegationToolUUID)
-			return harness.MessageWithID{ID: *turn.DelegationToolUUID, Message: harness.UserMessage{Text: prompt}}, err
+			prompt, err := loadHarnessDelegationPrompt(ctx, executor, ref, sessionID, *turn.DelegationToolUUID)
+			return []harness.MessageWithID{{ID: *turn.DelegationToolUUID, Message: harness.UserMessage{Text: prompt}}}, err
 		}
 	case HarnessModelTask:
-		tool, err := harnessHistoryTool(ctx, NewCloudHarnessMapper(executor), turn)
+		batch, err := harnessHistoryToolBatch(ctx, NewCloudHarnessMapper(executor), ref, turn)
 		if err != nil {
-			return harness.MessageWithID{}, err
+			return nil, err
 		}
-		if tool.Result != nil {
-			return harnessHistoryToolResult(tool), nil
+		results := make([]harness.MessageWithID, 0, len(batch))
+		for _, tool := range batch {
+			if tool.Result == nil {
+				return nil, ErrInvalidState
+			}
+			results = append(results, harnessHistoryToolResult(tool))
 		}
+		return results, nil
 	}
-	return harness.MessageWithID{}, ErrInvalidState
+	return nil, ErrInvalidState
 }
 
-func harnessHistoryTool(ctx context.Context, mapper CloudHarnessMapper, turn harnessTurnRow) (harnessToolRow, error) {
+func harnessHistoryToolBatch(ctx context.Context, mapper CloudHarnessMapper, ref HarnessTurnRef, turn harnessTurnRow) ([]harnessToolRow, error) {
 	if turn.ToolUUID == nil {
-		return harnessToolRow{}, ErrInvalidState
+		return nil, ErrInvalidState
 	}
-	tool, found, err := mapper.FindTool(ctx, turn.reference(), *turn.ToolUUID)
-	if err == nil && !found {
+	batch, err := mapper.ListToolBatch(ctx, ref, *turn.ToolUUID)
+	if err == nil && len(batch) == 0 {
 		err = ErrInvalidState
 	}
-	return tool, err
+	return batch, err
 }
 
 func harnessHistoryToolResult(tool harnessToolRow) harness.MessageWithID {
@@ -121,21 +193,26 @@ func harnessHistoryToolResult(tool harnessToolRow) harness.MessageWithID {
 		Message: harness.ToolResult{CallID: harness.ToolCallID(tool.CallID), Text: *tool.Result, Failed: tool.Failed}}
 }
 
-func settleFailedHarnessHistory(ctx context.Context, executor yourbatis.Executor, turn harnessTurnRow) error {
-	key := turn.historyKey()
+func settleFailedHarnessHistory(ctx context.Context, executor yourbatis.Executor, scope HarnessTurnRef, turn harnessTurnRow) error {
+	ref := turn.reference(scope)
+	key := turn.historyKey(scope)
 	state, err := lockHarnessThreadState(ctx, executor, key)
 	if err != nil {
 		return err
 	}
 	if turn.TaskKind == HarnessModelTask {
-		tool, err := harnessHistoryTool(ctx, NewCloudHarnessMapper(executor), turn)
+		batch, err := harnessHistoryToolBatch(ctx, NewCloudHarnessMapper(executor), ref, turn)
 		if err != nil {
 			return err
 		}
-		if tool.Result == nil {
-			return ErrInvalidState
+		results := make([]harness.MessageWithID, 0, len(batch))
+		for _, tool := range batch {
+			if tool.Result == nil {
+				return ErrInvalidState
+			}
+			results = append(results, harnessHistoryToolResult(tool))
 		}
-		return appendHarnessTransition(ctx, executor, key, new(turn.historyTurnUUID()), state, []harness.MessageWithID{harnessHistoryToolResult(tool)})
+		return appendHarnessTransition(ctx, executor, key, new(turn.historyTurnUUID()), state, results)
 	}
 	if err := discardUnvalidatedHarnessHistory(ctx, NewHarnessConversationMapper(executor), key, turn.historyTurnUUID(), &state); err != nil {
 		return err

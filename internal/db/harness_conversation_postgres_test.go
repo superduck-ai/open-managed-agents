@@ -5,7 +5,7 @@ package db
 import (
 	"errors"
 	"os"
-	"slices"
+	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
@@ -14,7 +14,13 @@ import (
 )
 
 func TestHarnessConversationStorePostgres(t *testing.T) {
-	ctx, _, database := newCodeSessionClaimTestStore(t)
+	ctx, sqlDB, database := newCodeSessionClaimTestStore(t)
+	var legacyTenantColumns int
+	if err := sqlDB.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name IN ('harness_conversation_history', 'harness_compaction_summaries', 'harness_thread_hierarchy')
+		AND column_name IN ('organization_uuid', 'workspace_uuid')`).Scan(&legacyTenantColumns); err != nil || legacyTenantColumns != 0 {
+		t.Fatalf("legacy tenant columns on harness conversation tables = %d, %v", legacyTenantColumns, err)
+	}
 	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: uuid.NewString()}
 	lease := HarnessTurnLease{Ref: ref}
 	store := database.HarnessConversation(lease)
@@ -26,7 +32,7 @@ func TestHarnessConversationStorePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	foreign := lease
-	foreign.Ref.WorkspaceUUID = uuid.NewString()
+	foreign.Ref.SessionUUID = uuid.NewString()
 	other := database.HarnessConversation(foreign)
 	if found, err := other.ThreadExists(ctx, root); err != nil || found {
 		t.Fatalf("tenant scope leaked thread: %v, %v", found, err)
@@ -39,7 +45,7 @@ func TestHarnessConversationStorePostgres(t *testing.T) {
 	}
 	store = database.HarnessConversation(lease)
 	history, err := store.LoadHistoryUpTo(ctx, root, nil, new(int64(2)))
-	if err != nil || !slices.Equal(history, []harness.Message{first, second}) {
+	if err != nil || !reflect.DeepEqual(history, []harness.Message{first, second}) {
 		t.Fatalf("saved history = %+v, %v", history, err)
 	}
 	if found, err := store.HasMessageID(ctx, root, "first"); err != nil || !found {
@@ -54,6 +60,9 @@ func TestHarnessConversationStorePostgres(t *testing.T) {
 	if err := store.SaveCompactionSummary(ctx, root, "later summary", 2); err != nil {
 		t.Fatal(err)
 	}
+	if summary, err := other.LoadLatestCompactionSummaryUpTo(ctx, root, nil); err != nil || summary != nil {
+		t.Fatalf("tenant scope leaked compaction summary: %+v, %v", summary, err)
+	}
 	child, err := store.SpawnThread(ctx, root, "spawn", harness.SpawnContext{InheritUpTo: new(int64(1))})
 	if err != nil {
 		t.Fatal(err)
@@ -63,7 +72,7 @@ func TestHarnessConversationStorePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	history, cutoff, prefix, err := store.LoadHistoryWithAncestors(ctx, child)
-	if err != nil || cutoff != nil || prefix != 1 || !slices.Equal(history, []harness.Message{harnessSummaryMessage("prefix"), leaf}) {
+	if err != nil || cutoff != nil || prefix != 1 || !reflect.DeepEqual(history, []harness.Message{harnessSummaryMessage("prefix"), leaf}) {
 		t.Fatalf("ancestor history = %+v, %v, %d, %v", history, cutoff, prefix, err)
 	}
 	info, err := store.GetThreadParentInfo(ctx, child)
@@ -98,9 +107,13 @@ func TestHarnessExecutionStorageMigrationPostgres(t *testing.T) {
 	thread := harness.ThreadID(sessionUUID)
 	conversation := store.HarnessConversation(HarnessTurnLease{Ref: ref})
 	existing := harness.MessageWithID{ID: "already_saved", Message: harness.UserMessage{Text: "existing history"}}
-	if err := conversation.AppendMessages(ctx, thread, []harness.MessageWithID{existing}); err != nil {
-		t.Fatal(err)
-	}
+	execClaimTest(t, ctx, database, `INSERT INTO harness_thread_hierarchy
+		(organization_uuid, workspace_uuid, session_uuid, thread_uuid, root_thread_uuid, message_count)
+		VALUES ($1, $2, $3, $3, $3, 1)`, ref.OrganizationUUID, ref.WorkspaceUUID, ref.SessionUUID)
+	execClaimTest(t, ctx, database, `INSERT INTO harness_conversation_history
+		(organization_uuid, workspace_uuid, session_uuid, thread_uuid, message_seq, message_id, message_data)
+		VALUES ($1, $2, $3, $3, 1, $4, '{"kind":"user","text":"existing history"}')`,
+		ref.OrganizationUUID, ref.WorkspaceUUID, ref.SessionUUID, existing.ID)
 	if _, err := migrations.UpTo(ctx, 174); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +139,7 @@ func TestHarnessExecutionStorageMigrationPostgres(t *testing.T) {
 		t.Fatalf("old execution checkpoint was carried forward: %v", err)
 	}
 	history, err := conversation.LoadHistoryUpTo(ctx, thread, nil, nil)
-	if err != nil || !slices.Equal(history, []harness.Message{existing.Message}) {
+	if err != nil || !reflect.DeepEqual(history, []harness.Message{existing.Message}) {
 		t.Fatalf("existing history = %+v, %v", history, err)
 	}
 }
@@ -157,13 +170,32 @@ func TestHarnessConversationHistoryColumnsMigrationPostgres(t *testing.T) {
 	if err != nil || oldColumns != 0 {
 		t.Fatalf("legacy history columns = %d, %v", oldColumns, err)
 	}
-	store := (&DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}).HarnessConversation(HarnessTurnLease{Ref: HarnessTurnRef{
-		OrganizationUUID: scope.OrganizationUUID, WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: scope.SessionUUID,
-	}})
-	history, err := store.LoadHistoryUpTo(ctx, harness.ThreadID(scope.SessionUUID), nil, nil)
+	rows, err := database.QueryContext(ctx, `SELECT message_data FROM harness_conversation_history
+		WHERE organization_uuid = $1 AND workspace_uuid = $2 AND session_uuid = $3 AND thread_uuid = $3
+		ORDER BY message_seq ASC`,
+		scope.OrganizationUUID, scope.WorkspaceUUID, scope.SessionUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var history []harness.Message
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		message, err := decodeHarnessMessage(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		history = append(history, message)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
 	expected := []harness.Message{harness.UserMessage{Text: "first"}, harness.AssistantMessage{Text: "second"}}
-	if err != nil || !slices.Equal(history, expected) {
-		t.Fatalf("history after migration = %+v, %v", history, err)
+	if !reflect.DeepEqual(history, expected) {
+		t.Fatalf("history after migration = %+v, want %+v", history, expected)
 	}
 
 	if _, err := migrations.DownTo(ctx, 169); err != nil {
@@ -218,7 +250,7 @@ func TestHarnessConversationThreadAndSummaryMigrationPostgres(t *testing.T) {
 	}
 	history, _, prefix, err := store.LoadHistoryWithAncestors(ctx, child)
 	want := []harness.Message{harnessSummaryMessage("prefix"), harness.UserMessage{Text: "leaf"}}
-	if err != nil || prefix != 1 || !slices.Equal(history, want) {
+	if err != nil || prefix != 1 || !reflect.DeepEqual(history, want) {
 		t.Fatalf("ancestor history after migration = %+v, %d, %v", history, prefix, err)
 	}
 

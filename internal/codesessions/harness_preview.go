@@ -166,7 +166,7 @@ func harnessTextResult(request *ModelRequest, result ModelRequestResult) ModelRe
 	preview.finished = true
 	content, thinking := harnessModelContent(request, result.Messages)
 	hasTools := len(result.ToolUseIDs) > 0 || len(result.ToolUses) > 0
-	if result.ErrorType == "" && ((hasTools && !validHarnessTool(result)) || (!hasTools && len(content) == 0)) {
+	if result.ErrorType == "" && ((hasTools && !validHarnessTools(result)) || (!hasTools && len(content) == 0)) {
 		result.ErrorType = "invalid_response"
 	}
 	result.Messages = nil
@@ -213,20 +213,30 @@ func harnessModelContent(request *ModelRequest, messages []ModelRequestMessage) 
 	return slices.Concat(content, remaining), thinking
 }
 
-func validHarnessTool(result ModelRequestResult) bool {
-	if len(result.ToolUses) != 1 || len(result.ToolUseIDs) != 1 {
+func validHarnessTools(result ModelRequestResult) bool {
+	if len(result.ToolUses) == 0 || len(result.ToolUses) != len(result.ToolUseIDs) {
 		return false
 	}
-	tool := result.ToolUses[0]
-	if tool.ID == "" || tool.ID != result.ToolUseIDs[0] || tool.InputRejected ||
-		len(tool.Input) > 32<<10 || len(tool.Input) == 0 || tool.Input[0] != '{' || !json.Valid(tool.Input) {
-		return false
+	seen := make(map[string]struct{}, len(result.ToolUses))
+	for index, tool := range result.ToolUses {
+		if tool.ID == "" || tool.ID != result.ToolUseIDs[index] || tool.InputRejected ||
+			len(tool.Input) > 32<<10 || len(tool.Input) == 0 || tool.Input[0] != '{' || !json.Valid(tool.Input) {
+			return false
+		}
+		if _, duplicate := seen[tool.ID]; duplicate {
+			return false
+		}
+		seen[tool.ID] = struct{}{}
+		switch tool.Name {
+		case sessioncontract.HarnessAskUserQuestion:
+			if _, err := sessioncontract.ParseHarnessChoiceQuestion(tool.Input); err != nil {
+				return false
+			}
+		default:
+			if !isHarnessDelegationTool(tool.Name) && !isSandboxToolName(managedAgentToolName(tool.Name)) {
+				return false
+			}
+		}
 	}
-	switch tool.Name {
-	case sessioncontract.HarnessAskUserQuestion:
-		_, err := sessioncontract.ParseHarnessChoiceQuestion(tool.Input)
-		return err == nil
-	default:
-		return isHarnessDelegationTool(tool.Name) || isSandboxToolName(managedAgentToolName(tool.Name))
-	}
+	return true
 }

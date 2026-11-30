@@ -17,12 +17,20 @@ type harnessInputRow struct {
 	PublishedAt      *time.Time `db:"published_at"`
 }
 
+type harnessSessionInputRow struct {
+	InputUUID    string     `db:"input_uuid"`
+	SessionUUID  string     `db:"session_uuid"`
+	InputMessage []byte     `db:"input_message"`
+	State        string     `db:"state"`
+	PublishedAt  *time.Time `db:"published_at"`
+}
+
 type HarnessInputMapper interface {
 	Insert(ctx context.Context, ref HarnessTurnRef, inputMessage string, createdAt time.Time) error
-	Find(ctx context.Context, ref HarnessTurnRef) (harnessInputRow, bool, error)
+	Find(ctx context.Context, ref HarnessTurnRef) (harnessSessionInputRow, bool, error)
 	FindFirstPendingInput(ctx context.Context, ref HarnessTurnRef) (string, bool, error)
 	ListUnpublished(ctx context.Context, limit int) ([]harnessInputRow, error)
-	ListUnpublishedForSession(ctx context.Context, ref HarnessTurnRef) ([]harnessInputRow, error)
+	ListUnpublishedForSession(ctx context.Context, ref HarnessTurnRef) ([]harnessSessionInputRow, error)
 	MarkPublished(ctx context.Context, ref HarnessTurnRef) error
 	SetQueuedState(ctx context.Context, ref HarnessTurnRef, state string) (int64, error)
 	DeleteBySession(ctx context.Context, ref HarnessTurnRef) error

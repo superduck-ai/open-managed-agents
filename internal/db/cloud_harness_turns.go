@@ -64,8 +64,8 @@ type HarnessModelCompletion struct {
 	UserText string
 }
 
-func (r harnessTurnRow) reference() HarnessTurnRef {
-	return HarnessTurnRef{UUID: r.UUID, OrganizationUUID: r.OrganizationUUID, WorkspaceUUID: r.WorkspaceUUID, SessionUUID: r.SessionUUID}
+func (r harnessTurnRow) reference(scope HarnessTurnRef) HarnessTurnRef {
+	return HarnessTurnRef{UUID: r.UUID, OrganizationUUID: scope.OrganizationUUID, WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: r.SessionUUID}
 }
 
 func (r harnessTurnRow) active() bool {
@@ -124,7 +124,7 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	if row.ResumeInputUUID != nil && delivery.InputUUID != *row.ResumeInputUUID {
 		return HarnessTurnClaim{}, ErrInvalidState
 	}
-	task := row.task()
+	task := row.task(ref)
 	if task.UUID != delivery.TaskUUID {
 		return HarnessTurnClaim{Task: task, Superseded: true}, nil
 	}
@@ -160,7 +160,7 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	if row.DelegationToolUUID != nil {
 		lease.DelegationToolUUID = *row.DelegationToolUUID
 	}
-	subagent, err := harnessSubagentThread(ctx, executor, row)
+	subagent, err := harnessSubagentThread(ctx, executor, ref, row)
 	if err != nil {
 		return HarnessTurnClaim{}, err
 	}
@@ -301,16 +301,16 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 		if completion == nil {
 			return nil, ErrInvalidState
 		}
-		tool, err := recordHarnessModelHistory(ctx, executor, session.ExternalID, row, *completion)
+		tools, err := recordHarnessModelHistory(ctx, executor, session.ExternalID, ref, row, *completion)
 		if err != nil {
 			return nil, err
 		}
 		switch completion.Pending.(type) {
 		case harness.UserChoiceWork, harness.ApprovalWork:
-			waiting, err := parkHarnessChoiceTx(ctx, executor, session, lease, row, tool, batch.Events)
+			waiting, err := parkHarnessChoiceTx(ctx, executor, session, codeSession, lease, row, tools, batch.Events)
 			return append(batch.Events, waiting...), err
 		case harness.ToolWork:
-			return batch.Events, checkpointHarnessTool(ctx, mapper, lease, row, tool, "pending")
+			return batch.Events, checkpointHarnessTool(ctx, mapper, lease, row, tools[0], "pending")
 		}
 	}
 	if row.SubagentThreadUUID != nil && (phase == HarnessModelEnd || row.Attempts >= HarnessModelAttempts) {
@@ -346,7 +346,7 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		}
 		result.State, stopReason = "completed", "end_turn"
 	} else if row.Attempts >= HarnessModelAttempts {
-		if err := settleFailedHarnessHistory(ctx, executor, row); err != nil {
+		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
 			return nil, err
 		}
 		result.State, stopReason = "failed", "retries_exhausted"

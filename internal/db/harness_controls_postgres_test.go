@@ -50,11 +50,11 @@ func completeHarnessControlModel(t *testing.T, store *DB, claim HarnessTurnClaim
 		t.Fatal(err)
 	}
 	call := tool.conversationCall()
-	var pending harness.Work = harness.ToolWork{Call: call}
+	var pending harness.Work = harness.ToolWork{Calls: []harness.ToolCall{call}}
 	if tool.Name == sessioncontract.HarnessAskUserQuestion {
-		pending = harness.UserChoiceWork{Call: call}
+		pending = harness.UserChoiceWork{Calls: []harness.ToolCall{call}}
 	}
-	completion := &HarnessModelCompletion{Message: harness.AssistantMessage{Call: call}, Pending: pending}
+	completion := &HarnessModelCompletion{Message: harness.AssistantMessage{Calls: []harness.ToolCall{call}}, Pending: pending}
 	if claim.Task.Kind == "" {
 		completion.UserText = "Start"
 	}
@@ -71,7 +71,7 @@ func TestHarnessChoiceWaitAndResumePostgres(t *testing.T) {
 	state := store.HarnessState(HarnessTurnLease{Ref: ref})
 	thread := harness.ThreadID(ref.SessionUUID)
 	now := time.Now().UTC()
-	asked := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_asked", EventType: "agent.custom_tool_use", CreatedAt: now, ProcessedAt: now,
+	asked := SessionEvent{UUID: uuid.NewString(), ExternalID: maevents.ToolUseEventID(claim.CodeSession.ExternalID, "toolu_pick", ""), EventType: "agent.custom_tool_use", CreatedAt: now, ProcessedAt: now,
 		Payload: json.RawMessage(`{"name":"AskUserQuestion","input":{}}`)}
 	emitted := completeHarnessControlModel(t, store, claim, HarnessTool{
 		CallID: "toolu_pick", Name: sessioncontract.HarnessAskUserQuestion,
@@ -95,11 +95,11 @@ func TestHarnessChoiceWaitAndResumePostgres(t *testing.T) {
 
 	answer := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_answer", EventType: "user.custom_tool_result", CreatedAt: now.Add(time.Second),
 		ProcessedAt: now.Add(time.Second), ToolUseID: &asked.ExternalID,
-		Payload: json.RawMessage(`{"custom_tool_use_id":"sevt_asked","content":[{"type":"text","text":"Red"}]}`)}
+		Payload: json.RawMessage(fmt.Sprintf(`{"custom_tool_use_id":%q,"content":[{"type":"text","text":"Red"}]}`, asked.ExternalID))}
 	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{answer}, nil, nil, nil); !errors.Is(err, ErrSessionInputConflict) {
 		t.Fatalf("invalid option: %v", err)
 	}
-	answer.Payload = json.RawMessage(`{"custom_tool_use_id":"sevt_asked","content":[{"type":"text","text":"{\"answers\":[{\"id\":\"color\",\"selected\":[\"Blue\"]}]}"}]}`)
+	answer.Payload = json.RawMessage(fmt.Sprintf(`{"custom_tool_use_id":%q,"content":[{"type":"text","text":"{\"answers\":[{\"id\":\"color\",\"selected\":[\"Blue\"]}]}"}]}`, asked.ExternalID))
 	changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{answer}, nil, nil, nil)
 	if err != nil || !slices.ContainsFunc(changes.Events, func(event SessionEvent) bool { return event.EventType == "session.status_running" }) {
 		t.Fatalf("accept answer: %+v, %v", changes.Events, err)
@@ -221,7 +221,7 @@ func TestHarnessApprovalWaitAndResumePostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			stored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{use}, &HarnessModelCompletion{
-				UserText: "Start", Message: harness.AssistantMessage{Call: call}, Pending: harness.ApprovalWork{Call: call}})
+				UserText: "Start", Message: harness.AssistantMessage{Calls: []harness.ToolCall{call}}, Pending: harness.ApprovalWork{Calls: []harness.ToolCall{call}, ApprovalIDs: []harness.ToolCallID{call.ID}}})
 			if err != nil || !slices.ContainsFunc(stored, func(e SessionEvent) bool { return e.EventType == "session.status_idle" }) {
 				t.Fatalf("park: %v, %v", stored, err)
 			}
@@ -265,5 +265,132 @@ func TestHarnessApprovalWaitAndResumePostgres(t *testing.T) {
 				t.Fatalf("decision: %+v, %v", tool, err)
 			}
 		})
+	}
+}
+
+func TestHarnessMultiToolApprovalsAndChoicesPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	ref := claim.Lease.Ref
+	now := time.Now().UTC()
+	readCall := harness.ToolCall{ID: "toolu_read", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`}
+	bashCall := harness.ToolCall{ID: "toolu_bash", Name: "Bash", Arguments: `{"command":"echo ok"}`}
+	askCall := harness.ToolCall{ID: "toolu_ask", Name: sessioncontract.HarnessAskUserQuestion,
+		Arguments: `{"questions":[{"id":"env","question":"Target env?","options":[{"label":"Staging"},{"label":"Prod"}]}]}`}
+	bashUseID := maevents.ToolUseEventID(claim.CodeSession.ExternalID, string(bashCall.ID), "")
+	askUseID := maevents.ToolUseEventID(claim.CodeSession.ExternalID, string(askCall.ID), "")
+	events := []SessionEvent{
+		{UUID: uuid.NewString(), ExternalID: maevents.ToolUseEventID(claim.CodeSession.ExternalID, string(readCall.ID), ""), EventType: "agent.tool_use", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"name":"read","evaluated_permission":"allow"}`)},
+		{UUID: uuid.NewString(), ExternalID: bashUseID, EventType: "agent.tool_use", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"name":"bash","evaluated_permission":"ask"}`)},
+		{UUID: uuid.NewString(), ExternalID: askUseID, EventType: "agent.custom_tool_use", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"name":"AskUserQuestion","input":{}}`)},
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, events, &HarnessModelCompletion{
+		UserText: "Start",
+		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{readCall, bashCall, askCall}},
+		Pending:  harness.UserChoiceWork{Calls: []harness.ToolCall{readCall, bashCall, askCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(stored, func(event SessionEvent) bool {
+		var status sessionStatusPayload
+		return event.EventType == "session.status_idle" && json.Unmarshal(event.Payload, &status) == nil &&
+			status.StopReason != nil && status.StopReason.Type == "requires_action" &&
+			slices.Contains(status.StopReason.EventIDs, bashUseID) && slices.Contains(status.StopReason.EventIDs, askUseID)
+	}) {
+		t.Fatalf("missing multi-tool requires_action event IDs: %+v", stored)
+	}
+
+	confirm := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_confirm_bash", EventType: "user.tool_confirmation",
+		CreatedAt: now.Add(time.Second), ToolUseID: &bashUseID,
+		Payload: json.RawMessage(fmt.Sprintf(`{"result":"deny","tool_use_id":%q,"deny_message":"Skip bash"}`, bashUseID))}
+	firstChange, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{confirm}, nil, nil, nil)
+	if err != nil || slices.ContainsFunc(firstChange.Events, func(e SessionEvent) bool { return e.EventType == "session.status_running" }) {
+		t.Fatalf("resumed before question was answered: %+v, %v", firstChange.Events, err)
+	}
+	if _, state, err := store.HarnessTurnTask(ctx, ref); err != nil || state != HarnessWaitingChoice {
+		t.Fatalf("state after partial resolution = %q, %v", state, err)
+	}
+
+	answer := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_answer_env", EventType: "user.custom_tool_result",
+		CreatedAt: now.Add(2 * time.Second), ProcessedAt: now.Add(2 * time.Second), ToolUseID: &askUseID,
+		Payload: json.RawMessage(fmt.Sprintf(`{"custom_tool_use_id":%q,"content":[{"type":"text","text":"Staging"}]}`, askUseID))}
+	secondChange, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{answer}, nil, nil, nil)
+	if err != nil || !slices.ContainsFunc(secondChange.Events, func(e SessionEvent) bool { return e.EventType == "session.status_running" }) {
+		t.Fatalf("did not resume after final action: %+v, %v", secondChange.Events, err)
+	}
+	resumeRef := ref
+	resumeRef.UUID = answer.UUID
+	next, found, err := store.HarnessResumeWork(ctx, resumeRef, HarnessChoiceResponse)
+	if err != nil || !found || next.Kind != HarnessToolTask {
+		t.Fatalf("resumed task = %+v, %t, %v", next, found, err)
+	}
+	readClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: answer.UUID, TaskUUID: next.UUID, ToolUUID: next.ToolUUID, Kind: next.Kind}, "read-hash", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTool, err := store.ActiveHarnessTool(ctx, ref, readClaim.Task.UUID, readClaim.Lease.Epoch)
+	if err != nil || readTool.CallID != string(readCall.ID) {
+		t.Fatalf("first resumed tool = %+v, %v", readTool, err)
+	}
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, readClaim.Lease, readTool.UUID, sessioncontract.HarnessToolResult{Text: "file-a"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	bashTask, _, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil || bashTask.Kind != HarnessToolTask {
+		t.Fatalf("second tool task = %+v, %v", bashTask, err)
+	}
+	bashClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: answer.UUID, TaskUUID: bashTask.UUID, ToolUUID: bashTask.ToolUUID, Kind: bashTask.Kind}, "bash-hash", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bashTool, err := store.ActiveHarnessTool(ctx, ref, bashClaim.Task.UUID, bashClaim.Lease.Epoch)
+	if err != nil || bashTool.CallID != string(bashCall.ID) || bashTool.Decision != "deny" || bashTool.DenyMessage != "Skip bash" {
+		t.Fatalf("second resumed tool = %+v, %v", bashTool, err)
+	}
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, bashClaim.Lease, bashTool.UUID, sessioncontract.HarnessToolResult{Text: "Skip bash", Failed: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	modelTask, _, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil || modelTask.Kind != HarnessModelTask {
+		t.Fatalf("expected model continuation after skipping already-answered choice: %+v, %v", modelTask, err)
+	}
+}
+
+func TestHarnessMissingApprovalEventRollsBackPostgres(t *testing.T) {
+	ctx, database, store, claim := newHarnessControlTurn(t)
+	ref := claim.Lease.Ref
+	now := time.Now().UTC()
+	readCall := harness.ToolCall{ID: "toolu_read_only", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`}
+	bashCall := harness.ToolCall{ID: "toolu_bash_missing", Name: "Bash", Arguments: `{"command":"rm -rf /tmp/x"}`}
+	readEvent := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: maevents.ToolUseEventID(claim.CodeSession.ExternalID, string(readCall.ID), ""),
+		EventType: "agent.tool_use", CreatedAt: now, ProcessedAt: now,
+		Payload: json.RawMessage(`{"name":"read","evaluated_permission":"allow"}`),
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{readEvent}, &HarnessModelCompletion{
+		UserText: "Start",
+		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{readCall, bashCall}},
+		Pending:  harness.ApprovalWork{Calls: []harness.ToolCall{readCall, bashCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
+	})
+	if !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("missing approval event error = %v, want ErrInvalidState", err)
+	}
+	state, err := store.HarnessTurnState(ctx, ref)
+	if err != nil || state != "running" {
+		t.Fatalf("turn state after rollback = %q, %v", state, err)
+	}
+	history, err := store.HarnessConversation(claim.Lease).LoadHistoryUpTo(ctx, harness.ThreadID(ref.SessionUUID), nil, nil)
+	if err != nil || len(history) != 0 {
+		t.Fatalf("history after rollback = %+v, %v", history, err)
+	}
+	var toolRows int
+	if err := database.QueryRowContext(ctx, `SELECT count(*) FROM harness_tool_calls WHERE session_uuid = $1`, ref.SessionUUID).Scan(&toolRows); err != nil || toolRows != 0 {
+		t.Fatalf("tool rows after rollback = %d, %v", toolRows, err)
 	}
 }

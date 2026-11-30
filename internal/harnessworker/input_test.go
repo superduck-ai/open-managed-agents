@@ -146,10 +146,10 @@ func TestHarnessJetStreamCarriesInputsAndWakeups(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := takeTestDelivery(t, queue, ref.UUID)
-	step, count, err := (&Worker{}).modelInput(ctx, db.HarnessTurnClaim{InputEventUUID: ref.UUID}, text)
-	if err != nil || text.Kind != userInputKind || count != 0 || step.DedupID != ref.UUID ||
-		step.Message.GroupID != input.GroupID || step.Message.Content != input.Content || string(step.Message.Metadata) != string(input.Metadata) {
-		t.Fatalf("user delivery kind = %q, tool count = %d, error = %v", text.Kind, count, err)
+	steps, count, err := (&Worker{}).modelInputs(ctx, db.HarnessTurnClaim{InputEventUUID: ref.UUID}, text)
+	if err != nil || text.Kind != userInputKind || count != 0 || len(steps) != 1 || steps[0].DedupID != ref.UUID ||
+		steps[0].Message.GroupID != input.GroupID || steps[0].Message.Content != input.Content || string(steps[0].Message.Metadata) != string(input.Metadata) {
+		t.Fatalf("user delivery kind = %q, tool count = %d, steps = %+v, error = %v", text.Kind, count, steps, err)
 	}
 	for _, wake := range []struct {
 		kind    string

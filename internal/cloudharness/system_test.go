@@ -3,6 +3,7 @@ package cloudharness
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -39,7 +40,7 @@ func TestClaimedStepStopsWhenModelCommitFails(t *testing.T) {
 	system := NewClaimedAgentSystem(ClaimedTask{
 		Work: ModelWork{AutoExecuteTools: true},
 		CompleteModel: func(context.Context) (ModelCompleted, error) {
-			return ModelCompleted{Message: AssistantMessage{Call: call}}, nil
+			return ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{call}}}, nil
 		},
 		CommitModel: func(context.Context, Transition) error { return commitErr },
 		DispatchTool: func(context.Context, ToolWork) error {
@@ -55,13 +56,13 @@ func TestClaimedStepStopsWhenModelCommitFails(t *testing.T) {
 
 func TestClaimedStepCommitsModelBeforeSeparateToolTask(t *testing.T) {
 	call := ToolCall{ID: "call", Name: "read", Arguments: "{}"}
-	message := AssistantMessage{Call: call}
+	message := AssistantMessage{Calls: []ToolCall{call}}
 	var next Work
 	var execution []string
 	dispatch := func(_ context.Context, work ToolWork) error {
 		execution = append(execution, "dispatch")
-		if work.Call != call {
-			t.Errorf("dispatched call = %+v, want %+v", work.Call, call)
+		if !slices.Equal(work.Calls, []ToolCall{call}) {
+			t.Errorf("dispatched calls = %+v, want %+v", work.Calls, []ToolCall{call})
 		}
 		return nil
 	}
@@ -74,7 +75,7 @@ func TestClaimedStepCommitsModelBeforeSeparateToolTask(t *testing.T) {
 		CommitModel: func(_ context.Context, transition Transition) error {
 			execution = append(execution, "commit")
 			next = transition.Pending
-			if !slices.Equal(transition.Messages, []Message{message}) {
+			if !reflect.DeepEqual(transition.Messages, []Message{message}) {
 				t.Errorf("committed messages = %+v", transition.Messages)
 			}
 			return nil
@@ -95,11 +96,12 @@ func TestClaimedStepCommitsModelBeforeSeparateToolTask(t *testing.T) {
 	}
 }
 
-func TestClaimedStepResumesFromMatchingToolResult(t *testing.T) {
-	call := ToolCall{ID: "current", Name: "read", Arguments: "{}"}
+func TestClaimedStepResumesFromMatchingToolResults(t *testing.T) {
+	first := ToolCall{ID: "first", Name: "read", Arguments: "{}"}
+	second := ToolCall{ID: "second", Name: "grep", Arguments: "{}"}
 	calls, commits := 0, 0
 	system := NewClaimedAgentSystem(ClaimedTask{
-		Work: ToolWork{Call: call},
+		Work: ToolWork{Calls: []ToolCall{first, second}},
 		CompleteModel: func(context.Context) (ModelCompleted, error) {
 			calls++
 			return ModelCompleted{Message: AssistantMessage{Text: "done"}}, nil
@@ -109,13 +111,21 @@ func TestClaimedStepResumesFromMatchingToolResult(t *testing.T) {
 			return nil
 		},
 	})
-	stale := inputFor("thread", "old:result", ToolResult{CallID: "old"})
-	if _, err := system.Step(t.Context(), []StepInput{stale}, nil, nil); !errors.Is(err, ErrUnexpectedInput) || calls != 0 || commits != 0 {
-		t.Fatalf("stale result: model calls = %d, commits = %d, error = %v", calls, commits, err)
+	for _, invalid := range [][]StepInput{
+		{inputFor("thread", "old:result", ToolResult{CallID: "old"})},
+		{inputFor("thread", "first:result", ToolResult{CallID: first.ID})},
+		{inputFor("thread", "dup-1", ToolResult{CallID: first.ID}), inputFor("thread", "dup-2", ToolResult{CallID: first.ID})},
+	} {
+		if _, err := system.Step(t.Context(), invalid, nil, nil); !errors.Is(err, ErrUnexpectedInput) || calls != 0 || commits != 0 {
+			t.Fatalf("invalid results %+v: model calls = %d, commits = %d, error = %v", invalid, calls, commits, err)
+		}
 	}
-	result := inputFor("thread", "current:result", ToolResult{CallID: call.ID})
-	if _, err := system.Step(t.Context(), []StepInput{result}, nil, nil); err != nil || calls != 1 || commits != 1 {
-		t.Fatalf("current result: model calls = %d, commits = %d, error = %v", calls, commits, err)
+	results := []StepInput{
+		inputFor("thread", "first:result", ToolResult{CallID: first.ID}),
+		inputFor("thread", "second:result", ToolResult{CallID: second.ID}),
+	}
+	if _, err := system.Step(t.Context(), results, nil, nil); err != nil || calls != 1 || commits != 1 {
+		t.Fatalf("current results: model calls = %d, commits = %d, error = %v", calls, commits, err)
 	}
 }
 
@@ -125,11 +135,11 @@ func TestAgentSystemReemitsPendingApprovalWhenResumed(t *testing.T) {
 	call := ToolCall{ID: "call", Name: "add"}
 	if err := store.AppendMessages(ctx, "thread", []MessageWithID{
 		{ID: "input", Message: UserMessage{Text: "original"}},
-		{ID: "call", Message: AssistantMessage{Call: call}},
+		{ID: "call", Message: AssistantMessage{Calls: []ToolCall{call}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	store.setPending("thread", ApprovalWork{Call: call})
+	store.setPending("thread", ApprovalWork{Calls: []ToolCall{call}, ApprovalIDs: []ToolCallID{call.ID}})
 	want := []AgentEvent{{Kind: ToolApprovalRequested, Call: call}}
 	for _, input := range []StepInput{
 		inputFor("thread", "input", UserMessage{Text: "replayed"}),
@@ -162,10 +172,10 @@ func TestAgentSystemRetriesToolDeliveryWithoutExecutingAgain(t *testing.T) {
 	call := ToolCall{ID: "call", Name: "add", Arguments: "{}"}
 	model := modelFunc(func(_ context.Context, history []Message) (ModelCompleted, error) {
 		if len(history) == 1 {
-			return ModelCompleted{Message: AssistantMessage{Call: call}}, nil
+			return ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{call}}}, nil
 		}
-		want := []Message{UserMessage{Text: "calculate"}, AssistantMessage{Call: call}, ToolResult{CallID: call.ID, Text: "42"}}
-		if !slices.Equal(history, want) {
+		want := []Message{UserMessage{Text: "calculate"}, AssistantMessage{Calls: []ToolCall{call}}, ToolResult{CallID: call.ID, Text: "42"}}
+		if !reflect.DeepEqual(history, want) {
 			return ModelCompleted{}, errors.New("model received unexpected history")
 		}
 		return ModelCompleted{Message: AssistantMessage{Text: "42"}}, nil
@@ -203,6 +213,77 @@ func TestAgentSystemRetriesToolDeliveryWithoutExecutingAgain(t *testing.T) {
 	}
 }
 
+func TestAgentSystemRunsMultipleToolsAndWaitsForAllResults(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryStore()
+	queue := &MemoryInputQueue{}
+	first := ToolCall{ID: "call-1", Name: "read", Arguments: `{"file":"a"}`}
+	second := ToolCall{ID: "call-2", Name: "read", Arguments: `{"file":"b"}`}
+	var executed []ToolCallID
+	tools := toolFunc(func(_ context.Context, call ToolCall) ToolResult {
+		executed = append(executed, call.ID)
+		return ToolResult{CallID: call.ID, Text: "contents:" + string(call.ID)}
+	})
+	model := modelFunc(func(_ context.Context, history []Message) (ModelCompleted, error) {
+		if len(history) == 1 {
+			return ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{first, second}}}, nil
+		}
+		want := []Message{
+			UserMessage{Text: "read both"},
+			AssistantMessage{Calls: []ToolCall{first, second}},
+			ToolResult{CallID: first.ID, Text: "contents:call-1"},
+			ToolResult{CallID: second.ID, Text: "contents:call-2"},
+		}
+		if !reflect.DeepEqual(history, want) {
+			return ModelCompleted{}, errors.New("model did not receive ordered multi-tool results")
+		}
+		return ModelCompleted{Message: AssistantMessage{Text: "done"}}, nil
+	})
+	system := NewAgentSystem(store, model, tools, queue)
+	if _, err := system.Step(ctx, []StepInput{inputFor("thread", "user", UserMessage{Text: "read both"})}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := system.Step(ctx, []StepInput{inputFor("thread", "approve-1", Approval{CallID: first.ID, Granted: true})}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(executed) != 0 {
+		t.Fatalf("executed before second approval: %v", executed)
+	}
+	if _, err := system.Step(ctx, []StepInput{inputFor("thread", "approve-2", Approval{CallID: second.ID, Granted: true})}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(executed, []ToolCallID{first.ID, second.ID}) {
+		t.Fatalf("executed tools = %v", executed)
+	}
+	var queued []StepInput
+	if err := queue.DeliverPending(ctx, 1, func(_ context.Context, inputs []StepInput) error {
+		queued = append(queued, inputs...)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(queued) != 2 {
+		t.Fatalf("queued results = %#v, want 2", queued)
+	}
+	firstOutcome, err := system.Step(ctx, []StepInput{queued[1]}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := firstOutcome[0].Outcome.(Skipped); !ok {
+		t.Fatalf("first result outcome = %#v, want Skipped", firstOutcome[0].Outcome)
+	}
+	secondOutcome, err := system.Step(ctx, []StepInput{queued[0]}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := secondOutcome[0].Outcome.(Completed); !ok {
+		t.Fatalf("second result outcome = %#v, want Completed", secondOutcome[0].Outcome)
+	}
+	if len(executed) != 2 {
+		t.Fatalf("tools executed again on partial result: %v", executed)
+	}
+}
+
 func TestAgentSystemBatchesByThreadAndWaitsForOtherThreads(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
@@ -219,10 +300,10 @@ func TestAgentSystemBatchesByThreadAndWaitsForOtherThreads(t *testing.T) {
 		case <-ctx.Done():
 			return ModelCompleted{}, ctx.Err()
 		}
-		if slices.Equal(history, []Message{UserMessage{Text: "error"}}) {
+		if reflect.DeepEqual(history, []Message{UserMessage{Text: "error"}}) {
 			return ModelCompleted{}, modelError
 		}
-		if !slices.Equal(history, []Message{UserMessage{Text: "first"}, UserMessage{Text: "last"}}) {
+		if !reflect.DeepEqual(history, []Message{UserMessage{Text: "first"}, UserMessage{Text: "last"}}) {
 			return ModelCompleted{}, errors.New("thread inputs were not folded in arrival order")
 		}
 		return ModelCompleted{Message: AssistantMessage{Text: "done"}}, nil
@@ -240,7 +321,7 @@ func TestAgentSystemBatchesByThreadAndWaitsForOtherThreads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(history) != 3 || history[2] != (AssistantMessage{Text: "done"}) {
+	if len(history) != 3 || !reflect.DeepEqual(history[2], AssistantMessage{Text: "done"}) {
 		t.Fatalf("other thread did not commit: %#v", history)
 	}
 }
@@ -252,15 +333,15 @@ func TestAgentSystemDefersSyntheticInputUntilApprovalSettles(t *testing.T) {
 	call := ToolCall{ID: "call", Name: "add"}
 	if err := store.AppendMessages(ctx, "thread", []MessageWithID{
 		{ID: "prior-user", Message: UserMessage{Text: "original"}},
-		{ID: "call", Message: AssistantMessage{Call: call}},
+		{ID: "call", Message: AssistantMessage{Calls: []ToolCall{call}}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	store.setPending("thread", ApprovalWork{Call: call})
+	store.setPending("thread", ApprovalWork{Calls: []ToolCall{call}, ApprovalIDs: []ToolCallID{call.ID}})
 	modelError := errors.New("model unavailable with deferred input")
 	attempts := 0
 	model := modelFunc(func(_ context.Context, history []Message) (ModelCompleted, error) {
-		if len(history) != 4 || history[3] != (UserMessage{Text: "deferred"}) {
+		if len(history) != 4 || !reflect.DeepEqual(history[3], UserMessage{Text: "deferred"}) {
 			return ModelCompleted{}, errors.New("deferred input did not follow approval")
 		}
 		attempts++
@@ -345,7 +426,7 @@ func TestAgentSystemAppendsInputAndOutputOnlyAfterModelSucceeds(t *testing.T) {
 	}
 
 	model := modelFunc(func(_ context.Context, history []Message) (ModelCompleted, error) {
-		if !slices.Equal(history, []Message{user}) {
+		if !reflect.DeepEqual(history, []Message{user}) {
 			return ModelCompleted{}, errors.New("retried model must see the input exactly once")
 		}
 		return ModelCompleted{Message: answer}, nil
@@ -355,7 +436,7 @@ func TestAgentSystemAppendsInputAndOutputOnlyAfterModelSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	history, err = store.LoadHistoryUpTo(ctx, "thread", nil, nil)
-	if err != nil || !slices.Equal(history, []Message{user, answer}) {
+	if err != nil || !reflect.DeepEqual(history, []Message{user, answer}) {
 		t.Fatalf("committed history = %+v, %v", history, err)
 	}
 }

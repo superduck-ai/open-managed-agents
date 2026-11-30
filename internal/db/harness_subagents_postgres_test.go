@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -128,7 +129,7 @@ func verifyHarnessFollowupFailure(t *testing.T, ctx context.Context, store *DB, 
 		t.Fatalf("missing parent error result: %+v, %v", row, err)
 	}
 	history, err := store.HarnessConversation(next.Lease).LoadHistoryUpTo(ctx, thread, nil, nil)
-	if err != nil || len(history) != 4 || history[len(history)-1] != (harness.AssistantMessage{Text: "Found a README."}) {
+	if err != nil || len(history) != 4 || !reflect.DeepEqual(history[len(history)-1], harness.AssistantMessage{Text: "Found a README."}) {
 		t.Fatalf("failed follow-up changed the existing child history: %+v, %v", history, err)
 	}
 }
@@ -208,7 +209,44 @@ func TestHarnessSubagentInheritsOnlySettledParentHistoryPostgres(t *testing.T) {
 	}
 	history, _, prefix, err := store.HarnessConversation(child.Lease).LoadHistoryWithAncestors(ctx, harness.ThreadID(child.Subagent.UUID))
 	want := []harness.Message{harness.UserMessage{Text: "Start"}}
-	if err != nil || prefix != 1 || !slices.Equal(history, want) {
+	if err != nil || prefix != 1 || !reflect.DeepEqual(history, want) {
 		t.Fatalf("history must include only parent history before the outstanding call: %+v, %d, %v", history, prefix, err)
+	}
+}
+
+func TestHarnessSubagentAdvancesToNextToolInBatchPostgres(t *testing.T) {
+	ctx, _, store, parent := newHarnessControlTurn(t)
+	ref := parent.Lease.Ref
+	delegateCall := harness.ToolCall{ID: "toolu_delegate", Name: "subagent", Arguments: `{"description":"Research","prompt":"Inspect"}`}
+	readCall := harness.ToolCall{ID: "toolu_read", Name: "Read", Arguments: `{"file_path":"/tmp/x"}`}
+	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		UserText: "Delegate and read",
+		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{delegateCall, readCall}},
+		Pending:  harness.ToolWork{Calls: []harness.ToolCall{delegateCall, readCall}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	toolClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	delegateTool, err := store.ActiveHarnessTool(ctx, ref, toolClaim.Task.UUID, toolClaim.Lease.Epoch)
+	if err != nil || delegateTool.CallID != string(delegateCall.ID) {
+		t.Fatalf("delegate tool = %+v, %v", delegateTool, err)
+	}
+	if _, err := store.StartHarnessSubagent(ctx, toolClaim.Lease, toolClaim.CodeSession, delegateTool, HarnessDelegation{
+		AgentSnapshot: json.RawMessage(`{"type":"inline","name":"Research"}`), Prompt: "Inspect",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	child := claimHarnessSubagentTask(t, store, ref, HarnessSubagentTask)
+	finishHarnessSubagentModel(t, store, child, "Child report.")
+	nextToolClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	if nextToolClaim.Subagent != nil {
+		t.Fatalf("expected parent tool task after subagent, got child %+v", nextToolClaim.Subagent)
+	}
+	siblingTool, err := store.ActiveHarnessTool(ctx, ref, nextToolClaim.Task.UUID, nextToolClaim.Lease.Epoch)
+	if err != nil || siblingTool.CallID != string(readCall.ID) {
+		t.Fatalf("sibling tool = %+v, %v", siblingTool, err)
 	}
 }

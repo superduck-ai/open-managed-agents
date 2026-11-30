@@ -49,3 +49,17 @@ func TestCompletedToolDoesNotResurrectClearedOrMalformedPermission(t *testing.T)
 		t.Fatal("malformed request accepted")
 	}
 }
+
+func TestPendingToolProviderCallID(t *testing.T) {
+	raw := []byte(`{"managed_agent_tool_permission_request:sevt_a":{"public_event_id":"sevt_a","request_id":"req_a","provider_tool_use_id":"toolu_a"}}`)
+	if got, err := PendingToolProviderCallID(raw, "code", "primary", "primary", "missing"); err != nil || got != "" {
+		t.Fatalf("missing ID = %q, %v", got, err)
+	}
+	if got, err := PendingToolProviderCallID(raw, "code", "primary", "primary", "sevt_a"); err != nil || got != "toolu_a" {
+		t.Fatalf("public ID = %q, %v", got, err)
+	}
+	derived := ToolUseEventID("code", "toolu_a", "")
+	if got, err := PendingToolProviderCallID(raw, "code", "primary", "primary", derived); err != nil || got != "toolu_a" {
+		t.Fatalf("derived ID = %q, %v", got, err)
+	}
+}

@@ -18,10 +18,13 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 		Text string `json:"text"`
 	}
 	type modelRequest struct {
-		Model     string      `json:"model"`
-		MaxTokens int64       `json:"max_tokens"`
-		System    []textBlock `json:"system"`
-		Messages  []struct {
+		Model      string      `json:"model"`
+		MaxTokens  int64       `json:"max_tokens"`
+		System     []textBlock `json:"system"`
+		ToolChoice *struct {
+			DisableParallelToolUse *bool `json:"disable_parallel_tool_use"`
+		} `json:"tool_choice"`
+		Messages []struct {
 			Role    string      `json:"role"`
 			Content []textBlock `json:"content"`
 		} `json:"messages"`
@@ -53,9 +56,13 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "Run the test."},
-		cloudharness.AssistantMessage{Call: cloudharness.ToolCall{ID: "toolu_test", Name: "Bash", Arguments: `{"command":"go test"}`}},
-		cloudharness.ToolResult{CallID: "toolu_test", Text: "passed"},
+		cloudharness.UserMessage{Text: "Run the tests."},
+		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{
+			{ID: "toolu_test_1", Name: "Bash", Arguments: `{"command":"go test ./a"}`},
+			{ID: "toolu_test_2", Name: "Bash", Arguments: `{"command":"go test ./b"}`},
+		}},
+		cloudharness.ToolResult{CallID: "toolu_test_1", Text: "passed a"},
+		cloudharness.ToolResult{CallID: "toolu_test_2", Text: "passed b"},
 	}
 	if _, err := model.Complete(t.Context(), history); err == nil {
 		t.Fatal("expected the mock gateway to reject the captured request")
@@ -69,17 +76,23 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 	if request.Model != "selected/test" || request.MaxTokens != 8192 {
 		t.Fatalf("request model = %q, max_tokens = %d, want selected/test and 8192", request.Model, request.MaxTokens)
 	}
+	if request.ToolChoice != nil && request.ToolChoice.DisableParallelToolUse != nil && *request.ToolChoice.DisableParallelToolUse {
+		t.Fatalf("parallel tool use was disabled: %+v", request.ToolChoice)
+	}
 	if len(request.System) != 1 || !strings.Contains(request.System[0].Text, "# Agent instructions\n\nWork carefully.") ||
 		strings.Contains(request.System[0].Text, "<system-reminder>") {
 		t.Fatalf("unexpected system prompt: %+v", request.System)
 	}
-	if len(request.Messages) != 3 || len(request.Messages[0].Content) != 1 || request.Messages[0].Content[0].Text != "Run the test." {
+	if len(request.Messages) != 3 || len(request.Messages[0].Content) != 1 || request.Messages[0].Content[0].Text != "Run the tests." {
 		t.Fatalf("user message changed: %+v", request.Messages)
 	}
+	if len(request.Messages[1].Content) != 2 || request.Messages[1].Content[0].Type != "tool_use" || request.Messages[1].Content[1].Type != "tool_use" {
+		t.Fatalf("assistant message did not include both tool calls: %+v", request.Messages[1])
+	}
 	next := request.Messages[2]
-	if next.Role != "user" || len(next.Content) != 2 || next.Content[0].Type != "tool_result" ||
-		next.Content[1].Type != "text" || !strings.HasPrefix(next.Content[1].Text, "<system-reminder>\n") ||
-		!strings.Contains(next.Content[1].Text, "+08:00[Asia/Shanghai]") || !strings.Contains(next.Content[1].Text, "Browser time zone for this request: unavailable") {
-		t.Fatalf("unexpected tool result or reminder: %+v", next)
+	if next.Role != "user" || len(next.Content) != 3 || next.Content[0].Type != "tool_result" || next.Content[1].Type != "tool_result" ||
+		next.Content[2].Type != "text" || !strings.HasPrefix(next.Content[2].Text, "<system-reminder>\n") ||
+		!strings.Contains(next.Content[2].Text, "+08:00[Asia/Shanghai]") || !strings.Contains(next.Content[2].Text, "Browser time zone for this request: unavailable") {
+		t.Fatalf("unexpected tool results or reminder: %+v", next)
 	}
 }

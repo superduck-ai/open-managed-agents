@@ -12,46 +12,107 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
-func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, row harnessTurnRow, tool HarnessTool, events []SessionEvent) ([]SessionEvent, error) {
-	eventType := "agent.tool_use"
-	if tool.Name == sessioncontract.HarnessAskUserQuestion {
-		eventType = "agent.custom_tool_use"
-	}
-	index := slices.IndexFunc(events, func(event SessionEvent) bool { return event.EventType == eventType })
-	if index < 0 {
+type harnessBlockingTool struct {
+	tool  HarnessTool
+	event SessionEvent
+}
+
+func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, tools []HarnessTool, events []SessionEvent) ([]SessionEvent, error) {
+	if len(tools) == 0 {
 		return nil, ErrInvalidState
 	}
-	event := events[index]
-	if tool.Name == sessioncontract.HarnessAskUserQuestion {
-		if err := saveHarnessQuestion(ctx, executor, session, lease, tool, event); err != nil {
-			return nil, err
-		}
-	}
-	if err := checkpointHarnessTool(ctx, NewCloudHarnessMapper(executor), lease, row, tool, HarnessWaitingChoice); err != nil {
+	blocking, err := matchBlockingTools(codeSession.ExternalID, tools, events)
+	if err != nil {
 		return nil, err
 	}
-	if err := setHarnessChoiceMetadata(ctx, executor, session, tool, event); err != nil {
+	if err := saveHarnessQuestions(ctx, executor, session, lease, blocking); err != nil {
 		return nil, err
 	}
-	payload, err := json.Marshal(sessionStatusPayload{StopReason: &sessionStopReason{Type: "requires_action", EventIDs: []string{event.ExternalID}}})
+	if err := checkpointHarnessTool(ctx, NewCloudHarnessMapper(executor), lease, row, tools[0], HarnessWaitingChoice); err != nil {
+		return nil, err
+	}
+	if err := setHarnessChoiceMetadata(ctx, executor, session, blocking); err != nil {
+		return nil, err
+	}
+	eventIDs := make([]string, 0, len(blocking))
+	for _, entry := range blocking {
+		eventIDs = append(eventIDs, entry.event.ExternalID)
+	}
+	first := blocking[0].event
+	payload, err := json.Marshal(sessionStatusPayload{StopReason: &sessionStopReason{Type: "requires_action", EventIDs: eventIDs}})
 	if err != nil {
 		return nil, err
 	}
 	batch, err := insertSessionHistoryTx(ctx, executor, session, []SessionEvent{{
-		UUID: uuid.NewString(), ExternalID: derivedStatusEventID(event.ExternalID, "session.status_idle"),
-		EventType: "session.status_idle", Payload: payload, CreatedAt: event.CreatedAt, ProcessedAt: event.CreatedAt,
+		UUID: uuid.NewString(), ExternalID: derivedStatusEventID(first.ExternalID, "session.status_idle"),
+		EventType: "session.status_idle", Payload: payload, CreatedAt: first.CreatedAt, ProcessedAt: first.CreatedAt,
 	}})
 	return batch.Events, err
 }
 
-func saveHarnessQuestion(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, tool HarnessTool, event SessionEvent) error {
-	question, err := sessioncontract.ParseHarnessChoiceQuestion(tool.Arguments)
-	if err != nil {
-		return err
+func matchBlockingTools(codeSessionID string, tools []HarnessTool, events []SessionEvent) ([]harnessBlockingTool, error) {
+	if codeSessionID == "" {
+		return nil, ErrInvalidState
 	}
-	options := make([]string, 0, len(question.Options))
-	for _, option := range question.Options {
-		options = append(options, option.Label)
+	used := make([]bool, len(events))
+	var blocking []harnessBlockingTool
+	for _, tool := range tools {
+		if tool.Name != sessioncontract.HarnessAskUserQuestion && !tool.ApprovalRequired {
+			continue
+		}
+		if tool.CallID == "" {
+			return nil, ErrInvalidState
+		}
+		eventType := "agent.tool_use"
+		if tool.Name == sessioncontract.HarnessAskUserQuestion {
+			eventType = "agent.custom_tool_use"
+		}
+		expectedID := maevents.ToolUseEventID(codeSessionID, tool.CallID, "")
+		index := findBlockingEvent(events, used, eventType, expectedID)
+		if index < 0 {
+			return nil, ErrInvalidState
+		}
+		used[index] = true
+		blocking = append(blocking, harnessBlockingTool{tool: tool, event: events[index]})
+	}
+	if len(blocking) == 0 {
+		return nil, ErrInvalidState
+	}
+	return blocking, nil
+}
+
+func findBlockingEvent(events []SessionEvent, used []bool, eventType, expectedID string) int {
+	for index, event := range events {
+		if !used[index] && event.EventType == eventType && event.ExternalID == expectedID {
+			return index
+		}
+	}
+	return -1
+}
+
+func saveHarnessQuestions(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, blocking []harnessBlockingTool) error {
+	var choices []harness.UserChoice
+	for _, entry := range blocking {
+		if entry.tool.Name != sessioncontract.HarnessAskUserQuestion {
+			continue
+		}
+		question, err := sessioncontract.ParseHarnessChoiceQuestion(entry.tool.Arguments)
+		if err != nil {
+			return err
+		}
+		options := make([]string, 0, len(question.Options))
+		for _, option := range question.Options {
+			options = append(options, option.Label)
+		}
+		choices = append(choices, harness.UserChoice{
+			ID:          harness.ChoiceID(entry.event.ExternalID),
+			Prompt:      question.Question,
+			Choices:     options,
+			ResponseURL: "/v1/sessions/" + session.ExternalID + "/events",
+		})
+	}
+	if len(choices) == 0 {
+		return nil
 	}
 	key := harnessRootKey(lease.Ref)
 	state, err := lockHarnessThreadState(ctx, executor, key)
@@ -61,11 +122,11 @@ func saveHarnessQuestion(ctx context.Context, executor yourbatis.Executor, sessi
 	if len(state.Choices) != 0 {
 		return ErrInvalidState
 	}
-	state.Choices = []harness.UserChoice{{ID: harness.ChoiceID(event.ExternalID), Prompt: question.Question, Choices: options, ResponseURL: "/v1/sessions/" + session.ExternalID + "/events"}}
+	state.Choices = choices
 	return saveHarnessState(ctx, NewHarnessStateMapper(executor), key, state)
 }
 
-func setHarnessChoiceMetadata(ctx context.Context, executor yourbatis.Executor, session Session, tool HarnessTool, event SessionEvent) error {
+func setHarnessChoiceMetadata(ctx context.Context, executor yourbatis.Executor, session Session, blocking []harnessBlockingTool) error {
 	workers := NewCodeSessionMapper(executor)
 	worker, found, err := workers.LockLatestInputState(ctx, session.WorkspaceUUID, session.UUID)
 	if err != nil {
@@ -79,9 +140,13 @@ func setHarnessChoiceMetadata(ctx context.Context, executor yourbatis.Executor, 
 		RequestID     string `json:"request_id"`
 		ToolUseID     string `json:"provider_tool_use_id"`
 	}
-	patch, err := json.Marshal(map[string]request{
-		maevents.ToolPermissionRequestMetadataKey + ":" + event.ExternalID: {PublicEventID: event.ExternalID, RequestID: event.UUID, ToolUseID: tool.CallID},
-	})
+	entries := make(map[string]request, len(blocking))
+	for _, entry := range blocking {
+		entries[maevents.ToolPermissionRequestMetadataKey+":"+entry.event.ExternalID] = request{
+			PublicEventID: entry.event.ExternalID, RequestID: entry.event.UUID, ToolUseID: entry.tool.CallID,
+		}
+	}
+	patch, err := json.Marshal(entries)
 	if err != nil {
 		return err
 	}
@@ -100,46 +165,50 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	if err != nil {
 		return nil, err
 	}
-	if !found || row.ToolUUID == nil {
+	if !found || row.ToolUUID == nil || event.ToolUseID == nil {
 		return nil, ErrSessionToolUseNotPending
 	}
-	ref = row.reference()
-	tool, found, err := mapper.FindTool(ctx, ref, *row.ToolUUID)
+	ref = row.reference(ref)
+	batch, err := mapper.ListToolBatch(ctx, ref, *row.ToolUUID)
 	if err != nil {
 		return nil, err
 	}
-	if !found || event.ToolUseID == nil {
+	providerCallID, err := maevents.PendingToolProviderCallID(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, primary.ExternalID, *event.ToolUseID)
+	if err != nil {
+		return nil, err
+	}
+	index := slices.IndexFunc(batch, func(item harnessToolRow) bool { return item.CallID == providerCallID })
+	if providerCallID == "" || index < 0 {
 		return nil, ErrSessionToolUseNotPending
 	}
 	if event.EventType == "user.tool_confirmation" {
-		if tool.Name == sessioncontract.HarnessAskUserQuestion || maevents.ToolUseEventID(worker.ExternalID, tool.CallID, "") != *event.ToolUseID {
-			return nil, ErrSessionToolUseNotPending
-		}
-		var confirmation struct {
-			Result      string `json:"result"`
-			DenyMessage string `json:"deny_message"`
-		}
-		if json.Unmarshal(event.Payload, &confirmation) != nil || (confirmation.Result != "allow" && confirmation.Result != "deny") {
-			return nil, ErrSessionInputConflict
-		}
-		if confirmation.Result != "deny" {
-			confirmation.DenyMessage = ""
-		}
-		if err := requireHarnessLease(mapper.ResumeApproval(ctx, ref, event.UUID, confirmation.Result, confirmation.DenyMessage)); err != nil {
+		if err := applyHarnessConfirmation(ctx, mapper, ref, &batch[index], &event); err != nil {
 			return nil, err
 		}
-		event.ProcessedAt = event.CreatedAt
-	} else if err := finishHarnessQuestion(ctx, executor, mapper, ref, tool, event); err != nil {
+	} else if err := finishHarnessQuestion(ctx, executor, mapper, ref, &batch[index], event); err != nil {
 		return nil, err
 	}
+	stillWaiting := slices.ContainsFunc(batch, func(item harnessToolRow) bool { return item.awaitsUserAction() })
 	metadata, err := maevents.SettlePendingToolRequest(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, primary.ExternalID, *event.ToolUseID)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := NewCodeSessionMapper(executor).UpdateWorkerToolMetadata(ctx, session.WorkspaceUUID, worker.ExternalID, metadata, true); err != nil {
+	if _, err := NewCodeSessionMapper(executor).UpdateWorkerToolMetadata(ctx, session.WorkspaceUUID, worker.ExternalID, metadata, !stillWaiting); err != nil {
 		return nil, err
 	}
 	worker.WorkerExternalMetadata = metadata
+	if stillWaiting {
+		return []SessionEvent{event}, nil
+	}
+	nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(batch, batch[len(batch)-1].UUID)
+	if nextKind == HarnessModelTask {
+		nextTaskUUID = event.UUID
+	}
+	if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
+		Ref: ref, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: event.UUID,
+	})); err != nil {
+		return nil, err
+	}
 	running := event
 	running.UUID = uuid.NewString()
 	running.EventType = "session.status_running"
@@ -149,25 +218,51 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	return append(status, event), err
 }
 
+func applyHarnessConfirmation(ctx context.Context, mapper CloudHarnessMapper, ref HarnessTurnRef, tool *harnessToolRow, event *SessionEvent) error {
+	if tool.Name == sessioncontract.HarnessAskUserQuestion || !tool.ApprovalRequired || tool.Decision != "" || tool.Result != nil {
+		return ErrSessionToolUseNotPending
+	}
+	var confirmation struct {
+		Result      string `json:"result"`
+		DenyMessage string `json:"deny_message"`
+	}
+	if json.Unmarshal(event.Payload, &confirmation) != nil || (confirmation.Result != "allow" && confirmation.Result != "deny") {
+		return ErrSessionInputConflict
+	}
+	if confirmation.Result != "deny" {
+		confirmation.DenyMessage = ""
+	}
+	if err := requireHarnessLease(mapper.DecideTool(ctx, harnessToolDecisionParams{
+		Ref: ref, ToolUUID: tool.UUID, Decision: confirmation.Result, DenyMessage: confirmation.DenyMessage,
+	})); err != nil {
+		return err
+	}
+	tool.Decision = confirmation.Result
+	tool.DenyMessage = confirmation.DenyMessage
+	event.ProcessedAt = event.CreatedAt
+	return nil
+}
+
 func clearHarnessChoice(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, choiceID string) error {
 	key := harnessRootKey(ref)
 	state, err := lockHarnessThreadState(ctx, executor, key)
 	if err != nil {
 		return err
 	}
-	if len(state.Choices) != 1 || string(state.Choices[0].ID) != choiceID {
+	index := slices.IndexFunc(state.Choices, func(choice harness.UserChoice) bool { return string(choice.ID) == choiceID })
+	if index < 0 {
 		return ErrSessionToolUseNotPending
 	}
-	state.Choices = nil
+	state.Choices = slices.Delete(state.Choices, index, index+1)
 	return saveHarnessState(ctx, NewHarnessStateMapper(executor), key, state)
 }
 
-func finishHarnessQuestion(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, ref HarnessTurnRef, tool harnessToolRow, event SessionEvent) error {
+func finishHarnessQuestion(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, ref HarnessTurnRef, tool *harnessToolRow, event SessionEvent) error {
 	answer, err := sessioncontract.ParseHarnessChoiceResponse(event.Payload)
 	if err != nil {
 		return err
 	}
-	if tool.Name != sessioncontract.HarnessAskUserQuestion {
+	if tool.Name != sessioncontract.HarnessAskUserQuestion || tool.Result != nil {
 		return ErrSessionToolUseNotPending
 	}
 	question, err := sessioncontract.ParseHarnessChoiceQuestion(tool.Arguments)
@@ -185,8 +280,7 @@ func finishHarnessQuestion(ctx context.Context, executor yourbatis.Executor, map
 	})); err != nil {
 		return err
 	}
-	if err := requireHarnessLease(mapper.ResumeChoice(ctx, ref, event.UUID)); err != nil {
-		return err
-	}
+	tool.Result = &answer.Text
+	tool.Failed = answer.Failed
 	return nil
 }

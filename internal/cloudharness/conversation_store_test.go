@@ -2,7 +2,7 @@ package cloudharness
 
 import (
 	"errors"
-	"slices"
+	"reflect"
 	"testing"
 )
 
@@ -17,7 +17,7 @@ func TestMemoryConversationHistoryBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(history, []Message{UserMessage{Text: "second"}}) {
+	if !reflect.DeepEqual(history, []Message{UserMessage{Text: "second"}}) {
 		t.Fatalf("unexpected history %#v", history)
 	}
 }
@@ -44,7 +44,7 @@ func TestMemoryConversationHistoryWithAncestors(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Message{summaryMessage("visible"), UserMessage{Text: "included"}, UserMessage{Text: "child"}}
-	if compacted != nil || prefix != 2 || !slices.Equal(history, want) {
+	if compacted != nil || prefix != 2 || !reflect.DeepEqual(history, want) {
 		t.Fatalf("history=%#v compacted=%v prefix=%d, want %#v with prefix 2", history, compacted, prefix, want)
 	}
 }
@@ -66,7 +66,7 @@ func TestMemoryConversationFreshBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if compacted != nil || prefix != 1 || !slices.Equal(history, []Message{UserMessage{Text: "fresh"}}) {
+	if compacted != nil || prefix != 1 || !reflect.DeepEqual(history, []Message{UserMessage{Text: "fresh"}}) {
 		t.Fatalf("history=%#v compacted=%v prefix=%d, want fresh parent history", history, compacted, prefix)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"slices"
 )
 
 var ErrUnexpectedInput = errors.New("input does not match the pending work")
@@ -17,17 +18,76 @@ type ModelWork struct {
 	AutoExecuteTools bool
 	UserChoiceTool   string
 }
-type ApprovalWork struct{ Call ToolCall }
-type UserChoiceWork struct{ Call ToolCall }
+
+type ApprovalWork struct {
+	Calls       []ToolCall
+	ApprovalIDs []ToolCallID
+	Approved    []ToolCall
+	Results     []ToolResult
+}
+
+type UserChoiceWork struct {
+	Calls       []ToolCall
+	ApprovalIDs []ToolCallID
+}
+
 type ToolWork struct {
-	Call   ToolCall
-	Result ToolResult
+	Calls      []ToolCall
+	Executed   []ToolResult
+	Received   []ToolResult
+	Dispatched bool
 }
 
 func (ModelWork) pendingWork()      {}
 func (ApprovalWork) pendingWork()   {}
 func (UserChoiceWork) pendingWork() {}
 func (ToolWork) pendingWork()       {}
+
+func (w ApprovalWork) pendingCalls() []ToolCall {
+	var pending []ToolCall
+	for _, call := range w.Calls {
+		if len(w.ApprovalIDs) > 0 && !slices.Contains(w.ApprovalIDs, call.ID) {
+			continue
+		}
+		if hasCall(w.Approved, call.ID) || hasResult(w.Results, call.ID) {
+			continue
+		}
+		pending = append(pending, call)
+	}
+	return pending
+}
+
+func (w ToolWork) unresolvedCalls() []ToolCall {
+	var unresolved []ToolCall
+	for _, call := range w.Calls {
+		if !hasResult(w.Received, call.ID) {
+			unresolved = append(unresolved, call)
+		}
+	}
+	return unresolved
+}
+
+func hasCall(calls []ToolCall, id ToolCallID) bool {
+	return slices.ContainsFunc(calls, func(call ToolCall) bool { return call.ID == id })
+}
+
+func hasResult(results []ToolResult, id ToolCallID) bool {
+	return slices.ContainsFunc(results, func(result ToolResult) bool { return result.CallID == id })
+}
+
+func orderedResults(calls []ToolCall, results []ToolResult) []Message {
+	byID := make(map[ToolCallID]ToolResult, len(results))
+	for _, result := range results {
+		byID[result.CallID] = result
+	}
+	messages := make([]Message, 0, len(calls))
+	for _, call := range calls {
+		if result, ok := byID[call.ID]; ok {
+			messages = append(messages, result)
+		}
+	}
+	return messages
+}
 
 type Transition struct {
 	Pending  Work
@@ -87,7 +147,12 @@ func (t *threadExecution) step(ctx context.Context, notify func(ThreadID, AgentE
 	}
 	switch work := pending.(type) {
 	case ApprovalWork:
-		notify(t.id, AgentEvent{Kind: ToolApprovalRequested, Call: work.Call})
+		if t.system.task == nil {
+			t.system.memory.setPending(t.id, work)
+		}
+		for _, call := range work.pendingCalls() {
+			notify(t.id, AgentEvent{Kind: ToolApprovalRequested, Call: call})
+		}
 	case ToolWork:
 		if _, completed := outcome.(Completed); completed && t.system.task != nil {
 			return outcome, nil
@@ -101,7 +166,7 @@ func (t *threadExecution) step(ctx context.Context, notify func(ThreadID, AgentE
 
 func (t *threadExecution) prepareInputs(ctx context.Context) (Work, error) {
 	if t.system.task != nil {
-		return t.prepareClaimedInput(t.inputs[0].Message.Content)
+		return t.prepareClaimedInputs()
 	}
 	pending := t.pending
 	for _, input := range t.inputs {
@@ -120,25 +185,39 @@ func (t *threadExecution) prepareInputs(ctx context.Context) (Work, error) {
 	return pending, nil
 }
 
-func (t *threadExecution) prepareClaimedInput(input Input) (Work, error) {
-	switch event := input.(type) {
-	case ResumeThread:
-		switch t.pending.(type) {
-		case ModelWork, ToolWork:
-			return t.pending, nil
-		default:
-			return nil, fmt.Errorf("%w: unsupported claimed work %T", ErrUnexpectedInput, t.pending)
-		}
-	case UserMessage:
-		if event.Text != "" {
-			return t.system.task.ModelPolicy, nil
-		}
-	case ToolResult:
-		if matchesToolResult(t.pending, event.CallID) {
-			return t.system.task.ModelPolicy, nil
+func (t *threadExecution) prepareClaimedInputs() (Work, error) {
+	if len(t.inputs) == 1 {
+		switch event := t.inputs[0].Message.Content.(type) {
+		case ResumeThread:
+			switch t.pending.(type) {
+			case ModelWork, ToolWork:
+				return t.pending, nil
+			default:
+				return nil, fmt.Errorf("%w: unsupported claimed work %T", ErrUnexpectedInput, t.pending)
+			}
+		case UserMessage:
+			if event.Text != "" {
+				return t.system.task.ModelPolicy, nil
+			}
+			return nil, fmt.Errorf("%w: %T while waiting on %T", ErrUnexpectedInput, event, t.pending)
 		}
 	}
-	return nil, fmt.Errorf("%w: %T while waiting on %T", ErrUnexpectedInput, input, t.pending)
+	work, waiting := t.pending.(ToolWork)
+	if !waiting || len(work.Calls) == 0 || len(t.inputs) != len(work.Calls) {
+		return nil, fmt.Errorf("%w: %T while waiting on %T", ErrUnexpectedInput, t.inputs[0].Message.Content, t.pending)
+	}
+	matched := make(map[ToolCallID]struct{}, len(work.Calls))
+	for _, input := range t.inputs {
+		result, ok := input.Message.Content.(ToolResult)
+		if !ok || !hasCall(work.Calls, result.CallID) {
+			return nil, fmt.Errorf("%w: %T while waiting on %T", ErrUnexpectedInput, input.Message.Content, t.pending)
+		}
+		if _, duplicate := matched[result.CallID]; duplicate {
+			return nil, fmt.Errorf("%w: duplicate tool result %q", ErrUnexpectedInput, result.CallID)
+		}
+		matched[result.CallID] = struct{}{}
+	}
+	return t.system.task.ModelPolicy, nil
 }
 
 func (t *threadExecution) storeInputMetadata(ctx context.Context, message InputMessage) error {
@@ -182,25 +261,20 @@ func (t *threadExecution) prepareInput(ctx context.Context, pending Work, input 
 		if content.Text == "" {
 			return nil, fmt.Errorf("%w: %T while waiting on %T", ErrUnexpectedInput, content, pending)
 		}
-		if callID, waiting := waitingForCall(pending); waiting && callID != "" {
-			messages = append(messages, ToolResult{CallID: callID, Text: "The user interrupted this call.", Failed: true})
-		}
+		messages = append(messages, interruptedToolResults(pending)...)
 		messages = append(messages, content)
 	case Approval:
-		work, waiting := pending.(ApprovalWork)
-		if !waiting || content.CallID != work.Call.ID {
+		var handled bool
+		next, messages, handled = applyApprovalInput(pending, content)
+		if !handled {
 			return pending, nil
-		}
-		if content.Granted {
-			next = ToolWork{Call: work.Call}
-		} else {
-			messages = append(messages, ToolResult{CallID: work.Call.ID, Text: "The user denied this call.", Failed: true})
 		}
 	case ToolResult:
-		if !matchesToolResult(pending, content.CallID) {
+		var handled bool
+		next, messages, handled = applyToolResultInput(pending, content)
+		if !handled {
 			return pending, nil
 		}
-		messages = append(messages, content)
 	default:
 		return nil, fmt.Errorf("%w: unsupported batch input %T", ErrUnexpectedInput, content)
 	}
@@ -211,9 +285,68 @@ func (t *threadExecution) prepareInput(ctx context.Context, pending Work, input 
 	return next, nil
 }
 
-func matchesToolResult(pending Work, callID ToolCallID) bool {
+func interruptedToolResults(pending Work) []Message {
+	switch work := pending.(type) {
+	case ApprovalWork:
+		results := slices.Clone(work.Results)
+		for _, call := range work.Calls {
+			if !hasResult(results, call.ID) {
+				results = append(results, ToolResult{CallID: call.ID, Text: "The user interrupted this call.", Failed: true})
+			}
+		}
+		return orderedResults(work.Calls, results)
+	case ToolWork:
+		results := slices.Clone(work.Received)
+		for _, call := range work.Calls {
+			if !hasResult(results, call.ID) {
+				results = append(results, ToolResult{CallID: call.ID, Text: "The user interrupted this call.", Failed: true})
+			}
+		}
+		return orderedResults(work.Calls, results)
+	default:
+		return nil
+	}
+}
+
+func applyApprovalInput(pending Work, approval Approval) (Work, []Message, bool) {
+	work, waiting := pending.(ApprovalWork)
+	if !waiting {
+		return pending, nil, false
+	}
+	pendingCalls := work.pendingCalls()
+	index := slices.IndexFunc(pendingCalls, func(call ToolCall) bool { return call.ID == approval.CallID })
+	if index < 0 {
+		return pending, nil, false
+	}
+	call := pendingCalls[index]
+	work.Approved = slices.Clone(work.Approved)
+	work.Results = slices.Clone(work.Results)
+	if approval.Granted {
+		work.Approved = append(work.Approved, call)
+	} else {
+		work.Results = append(work.Results, ToolResult{CallID: call.ID, Text: "The user denied this call.", Failed: true})
+	}
+	if len(work.pendingCalls()) > 0 {
+		return work, nil, true
+	}
+	for _, item := range work.Calls {
+		if !hasResult(work.Results, item.ID) {
+			return ToolWork{Calls: slices.Clone(work.Calls), Received: work.Results}, nil, true
+		}
+	}
+	return ModelWork{}, orderedResults(work.Calls, work.Results), true
+}
+
+func applyToolResultInput(pending Work, result ToolResult) (Work, []Message, bool) {
 	work, waiting := pending.(ToolWork)
-	return waiting && callID == work.Call.ID
+	if !waiting || !hasCall(work.Calls, result.CallID) || hasResult(work.Received, result.CallID) {
+		return pending, nil, false
+	}
+	work.Received = append(slices.Clone(work.Received), result)
+	if len(work.unresolvedCalls()) > 0 {
+		return work, nil, true
+	}
+	return ModelWork{}, orderedResults(work.Calls, work.Received), true
 }
 
 func (t *threadExecution) stageMessages(messages []Message, inputID string) {
@@ -286,17 +419,36 @@ func (t *threadExecution) commitModel(ctx context.Context, work ModelWork, messa
 
 func modelTransition(work ModelWork, message AssistantMessage) (Transition, error) {
 	transition := Transition{Messages: []Message{message}}
-	call := message.Call
+	if len(message.Calls) == 0 {
+		if message.Text == "" {
+			return Transition{}, fmt.Errorf("%w: incomplete model response", ErrUnexpectedInput)
+		}
+		return transition, nil
+	}
+	seen := make(map[ToolCallID]struct{}, len(message.Calls))
+	hasChoice := false
+	ids := make([]ToolCallID, 0, len(message.Calls))
+	for _, call := range message.Calls {
+		if call.ID == "" || call.Name == "" {
+			return Transition{}, fmt.Errorf("%w: incomplete model response", ErrUnexpectedInput)
+		}
+		if _, duplicate := seen[call.ID]; duplicate {
+			return Transition{}, fmt.Errorf("%w: duplicate tool call %q", ErrUnexpectedInput, call.ID)
+		}
+		seen[call.ID] = struct{}{}
+		ids = append(ids, call.ID)
+		if work.UserChoiceTool != "" && call.Name == work.UserChoiceTool {
+			hasChoice = true
+		}
+	}
+	calls := slices.Clone(message.Calls)
 	switch {
-	case call == (ToolCall{}) && message.Text != "":
-	case call.ID == "" || call.Name == "":
-		return Transition{}, fmt.Errorf("%w: incomplete model response", ErrUnexpectedInput)
-	case call.Name == work.UserChoiceTool:
-		transition.Pending = UserChoiceWork{Call: call}
+	case hasChoice:
+		transition.Pending = UserChoiceWork{Calls: calls}
 	case work.AutoExecuteTools:
-		transition.Pending = ToolWork{Call: call}
+		transition.Pending = ToolWork{Calls: calls}
 	default:
-		transition.Pending = ApprovalWork{Call: call}
+		transition.Pending = ApprovalWork{Calls: calls, ApprovalIDs: ids}
 	}
 	return transition, nil
 }
@@ -306,27 +458,43 @@ func (t *threadExecution) dispatchTool(ctx context.Context, work ToolWork, notif
 		if t.system.task.DispatchTool == nil {
 			return errors.New("claimed tool task requires dispatch")
 		}
-		notify(t.id, AgentEvent{Kind: ToolExecutionStarted, Call: work.Call})
+		for _, call := range work.Calls {
+			notify(t.id, AgentEvent{Kind: ToolExecutionStarted, Call: call})
+		}
 		return t.system.task.DispatchTool(ctx, work)
 	}
 	t.system.memory.setPending(t.id, work)
+	if work.Dispatched {
+		return nil
+	}
 	if t.system.Sender() == nil {
 		return errors.New("input sender is required for tool results")
 	}
-	if work.Result.CallID == "" {
+	for _, call := range work.Calls {
+		if hasResult(work.Received, call.ID) || hasResult(work.Executed, call.ID) {
+			continue
+		}
 		if t.system.tools == nil {
 			return errors.New("tool executor is required for pending tool work")
 		}
-		notify(t.id, AgentEvent{Kind: ToolExecutionStarted, Call: work.Call})
-		work.Result = t.system.tools.Execute(ctx, work.Call)
-		if work.Result.CallID != work.Call.ID {
-			return fmt.Errorf("%w: tool result %q does not match call %q", ErrUnexpectedInput, work.Result.CallID, work.Call.ID)
+		notify(t.id, AgentEvent{Kind: ToolExecutionStarted, Call: call})
+		result := t.system.tools.Execute(ctx, call)
+		if result.CallID != call.ID {
+			return fmt.Errorf("%w: tool result %q does not match call %q", ErrUnexpectedInput, result.CallID, call.ID)
 		}
+		work.Executed = append(work.Executed, result)
 		t.system.memory.setPending(t.id, work)
 	}
-	message := InputMessage{GroupID: t.id, Content: work.Result}
-	if err := t.system.Sender().SendToInputQueue(ctx, message, "tool-result:"+string(work.Call.ID)); err != nil {
-		return fmt.Errorf("send tool result: %w", err)
+	for _, result := range work.Executed {
+		if hasResult(work.Received, result.CallID) {
+			continue
+		}
+		message := InputMessage{GroupID: t.id, Content: result}
+		if err := t.system.Sender().SendToInputQueue(ctx, message, "tool-result:"+string(result.CallID)); err != nil {
+			return fmt.Errorf("send tool result: %w", err)
+		}
 	}
+	work.Dispatched = true
+	t.system.memory.setPending(t.id, work)
 	return nil
 }

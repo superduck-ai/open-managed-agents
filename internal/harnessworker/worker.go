@@ -174,9 +174,9 @@ func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, tok
 			threadID = claim.Subagent.UUID
 		}
 		return stepClaimedTask(ctx, cloudharness.ClaimedTask{
-			Work: cloudharness.ToolWork{Call: cloudharness.ToolCall{
+			Work: cloudharness.ToolWork{Calls: []cloudharness.ToolCall{{
 				ID: cloudharness.ToolCallID(tool.CallID), Name: tool.Name, Arguments: string(tool.Arguments),
-			}},
+			}}},
 			DispatchTool: func(ctx context.Context, _ cloudharness.ToolWork) error {
 				return w.executeTool(ctx, claim, token)
 			},
@@ -187,9 +187,9 @@ func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, tok
 	return w.executeTextTurn(ctx, claim, token, delivery)
 }
 
-func stepClaimedTask(ctx context.Context, task cloudharness.ClaimedTask, input cloudharness.StepInput) error {
+func stepClaimedTask(ctx context.Context, task cloudharness.ClaimedTask, inputs ...cloudharness.StepInput) error {
 	system := cloudharness.NewClaimedAgentSystem(task)
-	_, err := system.Step(ctx, []cloudharness.StepInput{input}, nil, nil)
+	_, err := system.Step(ctx, inputs, nil, nil)
 	return err
 }
 

@@ -19,8 +19,8 @@ type ToolResultReady struct{}
 type ResumeThread struct{}
 
 type AssistantMessage struct {
-	Text string
-	Call ToolCall
+	Text  string
+	Calls []ToolCall
 }
 
 type ToolCall struct {

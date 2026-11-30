@@ -7,7 +7,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -41,7 +40,7 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 		stopped, err := cancelQueuedHarnessInputTx(ctx, executor, *session)
 		return append(events, stopped...), err
 	}
-	child, err := harnessSubagentThread(ctx, executor, row)
+	child, err := harnessSubagentThread(ctx, executor, harnessInputRef(*session, ""), row)
 	if err != nil {
 		return nil, err
 	}
@@ -68,7 +67,7 @@ func cancelQueuedHarnessInputTx(ctx context.Context, executor yourbatis.Executor
 
 func interruptHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, row harnessTurnRow, child *SessionThread, childOnly bool, at time.Time) ([]SessionEvent, error) {
 	mapper := NewCloudHarnessMapper(executor)
-	ref := row.reference()
+	ref := row.reference(harnessInputRef(session, ""))
 	var code CodeSession
 	if row.WorkerEpoch != 0 {
 		record, err := NewCodeSessionMapper(executor).FindLatestBySessionExternalID(ctx, session.WorkspaceUUID, session.ExternalID)
@@ -77,19 +76,19 @@ func interruptHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, se
 		}
 		code = record.session()
 	}
-	if err := cancelHarnessSandboxTask(ctx, executor, row, code, child); err != nil {
+	if err := cancelHarnessSandboxTask(ctx, executor, ref, row, code, child); err != nil {
 		return nil, err
 	}
 	events, err := harnessCancelledModelEvents(ctx, executor, session, primary, code, row, child, at)
 	if err != nil {
 		return nil, err
 	}
-	if err := stopHarnessHistory(ctx, executor, row); err != nil {
+	if err := stopHarnessHistory(ctx, executor, ref, row); err != nil {
 		return nil, err
 	}
 	params := harnessInterruptParams{Ref: ref, State: HarnessInterrupted}
 	if child != nil {
-		childEvents, err := finishInterruptedDelegation(ctx, executor, primary, code, row, *child, at, &params, childOnly)
+		childEvents, err := finishInterruptedDelegation(ctx, executor, ref, primary, code, row, *child, at, &params, childOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -117,13 +116,13 @@ func interruptHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, se
 	return append(batch.Events, final...), err
 }
 
-func finishInterruptedDelegation(ctx context.Context, executor yourbatis.Executor, primary SessionThread, code CodeSession, row harnessTurnRow, child SessionThread, at time.Time, params *harnessInterruptParams, childOnly bool) ([]SessionEvent, error) {
+func finishInterruptedDelegation(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, primary SessionThread, code CodeSession, row harnessTurnRow, child SessionThread, at time.Time, params *harnessInterruptParams, childOnly bool) ([]SessionEvent, error) {
 	if row.DelegationToolUUID == nil {
 		return nil, ErrInvalidState
 	}
 	const report = "The user interrupted the subagent."
 	mapper := NewCloudHarnessMapper(executor)
-	tool, found, err := mapper.FindTool(ctx, row.reference(), *row.DelegationToolUUID)
+	tool, found, err := mapper.FindTool(ctx, ref, *row.DelegationToolUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -132,16 +131,21 @@ func finishInterruptedDelegation(ctx context.Context, executor yourbatis.Executo
 	}
 	result := harnessSubagentResultText(child.ExternalID, report)
 	if err := requireHarnessLease(mapper.FinishTool(ctx, harnessToolResultParams{
-		Ref: row.reference(), ToolUUID: tool.UUID, Text: result, Failed: true,
+		Ref: ref, ToolUUID: tool.UUID, Text: result, Failed: true,
 	})); err != nil {
 		return nil, err
 	}
 	if childOnly {
-		params.State, params.TaskUUID, params.ToolUUID, params.Kind = "pending", new(uuid.NewString()), &tool.UUID, HarnessModelTask
+		toolBatch, err := mapper.ListToolBatch(ctx, ref, tool.UUID)
+		if err != nil {
+			return nil, err
+		}
+		nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(toolBatch, tool.UUID)
+		params.State, params.TaskUUID, params.ToolUUID, params.Kind = "pending", &nextTaskUUID, &nextToolUUID, nextKind
 	} else {
 		row.SubagentThreadUUID, row.DelegationToolUUID, row.ToolUUID = nil, nil, &tool.UUID
 		row.TaskKind = HarnessModelTask
-		if err := stopHarnessHistory(ctx, executor, row); err != nil {
+		if err := stopHarnessHistory(ctx, executor, ref, row); err != nil {
 			return nil, err
 		}
 	}
@@ -160,8 +164,8 @@ func clearHarnessInterruptChoices(ctx context.Context, executor yourbatis.Execut
 	return nil
 }
 
-func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, row harnessTurnRow) error {
-	key := row.historyKey()
+func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, row harnessTurnRow) error {
+	key := row.historyKey(ref)
 	conversation := NewHarnessConversationMapper(executor)
 	state, err := lockHarnessThreadState(ctx, executor, key)
 	if errors.Is(err, ErrNotFound) {
@@ -176,11 +180,11 @@ func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, row ha
 		return err
 	}
 	if row.TaskKind == HarnessToolTask || row.TaskKind == HarnessModelTask {
-		result, err := stopHarnessPendingTool(ctx, NewCloudHarnessMapper(executor), row)
+		results, err := stopHarnessPendingTools(ctx, NewCloudHarnessMapper(executor), ref, row)
 		if err != nil {
 			return err
 		}
-		state.MessageCount, err = appendHarnessMessages(ctx, conversation, key, &historyTurnUUID, state.MessageCount, []harness.MessageWithID{result})
+		state.MessageCount, err = appendHarnessMessages(ctx, conversation, key, &historyTurnUUID, state.MessageCount, results)
 		if err != nil {
 			return err
 		}
@@ -189,23 +193,27 @@ func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, row ha
 	return saveHarnessTransition(ctx, executor, key, state)
 }
 
-func stopHarnessPendingTool(ctx context.Context, mapper CloudHarnessMapper, row harnessTurnRow) (harness.MessageWithID, error) {
-	tool, err := harnessHistoryTool(ctx, mapper, row)
+func stopHarnessPendingTools(ctx context.Context, mapper CloudHarnessMapper, ref HarnessTurnRef, row harnessTurnRow) ([]harness.MessageWithID, error) {
+	batch, err := harnessHistoryToolBatch(ctx, mapper, ref, row)
 	if err != nil {
-		return harness.MessageWithID{}, err
+		return nil, err
 	}
-	if tool.Result == nil {
-		tool.Result, tool.Failed = new(harnessInterruptedToolText), true
-		if err := requireHarnessLease(mapper.FinishTool(ctx, harnessToolResultParams{
-			Ref: row.reference(), ToolUUID: tool.UUID, Text: *tool.Result, Failed: true,
-		})); err != nil {
-			return harness.MessageWithID{}, err
+	results := make([]harness.MessageWithID, 0, len(batch))
+	for _, tool := range batch {
+		if tool.Result == nil {
+			tool.Result, tool.Failed = new(harnessInterruptedToolText), true
+			if err := requireHarnessLease(mapper.FinishTool(ctx, harnessToolResultParams{
+				Ref: ref, ToolUUID: tool.UUID, Text: *tool.Result, Failed: true,
+			})); err != nil {
+				return nil, err
+			}
 		}
+		results = append(results, harnessHistoryToolResult(tool))
 	}
-	return harnessHistoryToolResult(tool), nil
+	return results, nil
 }
 
-func cancelHarnessSandboxTask(ctx context.Context, executor yourbatis.Executor, row harnessTurnRow, code CodeSession, child *SessionThread) error {
+func cancelHarnessSandboxTask(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, row harnessTurnRow, code CodeSession, child *SessionThread) error {
 	if row.TaskKind != HarnessToolTask || row.ToolUUID == nil || code.Status != "active" {
 		return nil
 	}
@@ -214,7 +222,7 @@ func cancelHarnessSandboxTask(ctx context.Context, executor yourbatis.Executor, 
 		threadID = child.ExternalID
 	}
 	_, err := cancelSandboxToolCallTx(ctx, NewSandboxToolCallMapper(executor), SandboxToolCallScope{
-		OrganizationUUID: row.OrganizationUUID, WorkspaceUUID: row.WorkspaceUUID, CodeSessionID: code.ExternalID,
+		OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID, CodeSessionID: code.ExternalID,
 		ThreadID: threadID, CallID: *row.ToolUUID, WorkerEpoch: code.CurrentWorkerEpoch,
 	})
 	return err

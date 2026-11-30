@@ -55,7 +55,7 @@ const (
 type HarnessModelFinal struct {
 	Facts  HarnessModelFacts   `json:"facts"`
 	Blocks []HarnessModelBlock `json:"blocks,omitempty"`
-	Call   harness.ToolCall    `json:"call,omitzero"`
+	Calls  []harness.ToolCall  `json:"calls,omitempty"`
 	Next   HarnessModelNext    `json:"next,omitempty"`
 }
 
@@ -179,10 +179,14 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		UpstreamRequestID: f.Facts.UpstreamRequestID, ErrorType: f.Facts.ErrorType,
 		harnessNext: f.Next,
 	}
-	if f.Call.ID != "" {
-		id := string(f.Call.ID)
-		result.ToolUseIDs = []string{id}
-		result.ToolUses = []ModelRequestToolUse{{ID: id, Name: f.Call.Name, Input: json.RawMessage(f.Call.Arguments)}}
+	if len(f.Calls) > 0 {
+		result.ToolUseIDs = make([]string, 0, len(f.Calls))
+		result.ToolUses = make([]ModelRequestToolUse, 0, len(f.Calls))
+		for _, call := range f.Calls {
+			id := string(call.ID)
+			result.ToolUseIDs = append(result.ToolUseIDs, id)
+			result.ToolUses = append(result.ToolUses, ModelRequestToolUse{ID: id, Name: call.Name, Input: json.RawMessage(call.Arguments)})
+		}
 	}
 	for _, block := range f.Blocks {
 		message := ModelRequestMessage{Type: "agent.message", Content: []ModelRequestContent{{Type: "text", Text: &block.Text}}}

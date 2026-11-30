@@ -45,6 +45,9 @@ func (d *DB) ParkHarnessTool(ctx context.Context, lease HarnessTurnLease, toolUU
 }
 
 type HarnessTool struct {
+	MessageID          string
+	CallIndex          int
+	ApprovalRequired   bool
 	DenyMessage        string
 	Decision           string
 	UUID               string
@@ -56,8 +59,8 @@ type HarnessTool struct {
 	DelegationToolUUID *string
 }
 
-func (r harnessTurnRow) task() HarnessTask {
-	task := HarnessTask{Ref: r.reference(), Kind: r.TaskKind}
+func (r harnessTurnRow) task(scope HarnessTurnRef) HarnessTask {
+	task := HarnessTask{Ref: r.reference(scope), Kind: r.TaskKind}
 	if r.TaskUUID != nil && r.ToolUUID != nil {
 		task.UUID, task.ToolUUID = *r.TaskUUID, *r.ToolUUID
 	}
@@ -65,7 +68,36 @@ func (r harnessTurnRow) task() HarnessTask {
 }
 
 func (r harnessToolRow) tool() HarnessTool {
-	return HarnessTool{UUID: r.UUID, CallID: r.CallID, Name: r.Name, Arguments: r.Arguments, Result: r.Result, Failed: r.Failed, DelegationToolUUID: r.DelegationToolUUID}
+	return HarnessTool{
+		MessageID:          r.MessageID,
+		CallIndex:          r.CallIndex,
+		ApprovalRequired:   r.ApprovalRequired,
+		Decision:           r.Decision,
+		DenyMessage:        r.DenyMessage,
+		UUID:               r.UUID,
+		CallID:             r.CallID,
+		Name:               r.Name,
+		Arguments:          r.Arguments,
+		Result:             r.Result,
+		Failed:             r.Failed,
+		DelegationToolUUID: r.DelegationToolUUID,
+	}
+}
+
+func (r harnessToolRow) awaitsUserAction() bool {
+	if r.Result != nil {
+		return false
+	}
+	return r.Name == sessioncontract.HarnessAskUserQuestion || (r.ApprovalRequired && r.Decision == "")
+}
+
+func nextBatchTask(batch []harnessToolRow, fallbackToolUUID string) (taskUUID, toolUUID, kind string) {
+	for _, item := range batch {
+		if item.Result == nil {
+			return item.UUID, item.UUID, HarnessToolTask
+		}
+	}
+	return uuid.NewString(), fallbackToolUUID, HarnessModelTask
 }
 
 func (d *DB) HarnessTurnTask(ctx context.Context, ref HarnessTurnRef) (HarnessTask, string, error) {
@@ -73,7 +105,7 @@ func (d *DB) HarnessTurnTask(ctx context.Context, ref HarnessTurnRef) (HarnessTa
 	if err == nil && !found {
 		err = ErrNotFound
 	}
-	return row.task(), row.State, err
+	return row.task(ref), row.State, err
 }
 
 func (d *DB) ActiveHarnessTool(ctx context.Context, ref HarnessTurnRef, taskUUID string, epoch int64) (HarnessTool, error) {
@@ -82,7 +114,7 @@ func (d *DB) ActiveHarnessTool(ctx context.Context, ref HarnessTurnRef, taskUUID
 	if err != nil {
 		return HarnessTool{}, err
 	}
-	task := row.task()
+	task := row.task(ref)
 	if !found || row.WorkerEpoch != epoch || row.State != "running" || task.UUID != taskUUID || task.Kind != HarnessToolTask {
 		return HarnessTool{}, ErrNotFound
 	}
@@ -90,10 +122,7 @@ func (d *DB) ActiveHarnessTool(ctx context.Context, ref HarnessTurnRef, taskUUID
 	if err == nil && !found {
 		err = ErrNotFound
 	}
-	active := tool.tool()
-	active.Decision = row.Decision
-	active.DenyMessage = row.DenyMessage
-	return active, err
+	return tool.tool(), err
 }
 
 func (d *DB) ListHarnessTools(ctx context.Context, ref HarnessTurnRef) ([]HarnessTool, error) {
@@ -151,7 +180,7 @@ func finishHarnessToolTx(ctx context.Context, mapper CloudHarnessMapper, lease H
 	if err != nil {
 		return err
 	}
-	task := row.task()
+	task := row.task(lease.Ref)
 	if !found || task.UUID != taskUUID || task.Kind != HarnessToolTask || row.WorkerEpoch != lease.Epoch {
 		return ErrWorkerEpochMismatch
 	}
@@ -160,8 +189,13 @@ func finishHarnessToolTx(ctx context.Context, mapper CloudHarnessMapper, lease H
 	})); err != nil {
 		return err
 	}
+	batch, err := mapper.ListToolBatch(ctx, lease.Ref, task.ToolUUID)
+	if err != nil {
+		return err
+	}
+	nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(batch, task.ToolUUID)
 	return advanceHarnessTask(ctx, mapper, harnessTaskParams{
-		Lease: lease, TaskUUID: uuid.NewString(), ToolUUID: task.ToolUUID, Kind: HarnessModelTask, State: "pending",
+		Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: "pending",
 		SubagentThreadUUID: row.SubagentThreadUUID, DelegationToolUUID: row.DelegationToolUUID,
 	})
 }

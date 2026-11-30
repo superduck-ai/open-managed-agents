@@ -150,7 +150,7 @@ func TestHarnessChoiceToolUsesExistingQuestionEvent(t *testing.T) {
 	}
 	tool := ModelRequestToolUse{ID: "pick", Name: sessioncontract.HarnessAskUserQuestion,
 		Input: json.RawMessage(`{"questions":[{"id":"color","question":"Pick a color","options":[{"label":"Blue"},{"label":"Green"}]}]}`)}
-	if !validHarnessTool(ModelRequestResult{ToolUses: []ModelRequestToolUse{tool}, ToolUseIDs: []string{tool.ID}}) {
+	if !validHarnessTools(ModelRequestResult{ToolUses: []ModelRequestToolUse{tool}, ToolUseIDs: []string{tool.ID}}) {
 		t.Fatal("valid question was rejected")
 	}
 	request := &ModelRequest{CodeSessionID: "cse_test", harnessLease: &db.HarnessTurnLease{}}

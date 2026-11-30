@@ -6,7 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"slices"
+	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -44,7 +45,7 @@ func TestHarnessToolTaskCheckpointPostgres(t *testing.T) {
 	}
 	spec := HarnessTool{CallID: "toolu_read", Name: "Read", Arguments: json.RawMessage(`{"file_path":"/tmp/example"}`)}
 	requestedCall := spec.conversationCall()
-	completion := &HarnessModelCompletion{Message: harness.AssistantMessage{Call: requestedCall}, Pending: harness.ToolWork{Call: requestedCall}, UserText: user.Text}
+	completion := &HarnessModelCompletion{Message: harness.AssistantMessage{Calls: []harness.ToolCall{requestedCall}}, Pending: harness.ToolWork{Calls: []harness.ToolCall{requestedCall}}, UserText: user.Text}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, completion); err != nil {
 		t.Fatal(err)
 	}
@@ -121,9 +122,9 @@ func TestHarnessToolTaskCheckpointPostgres(t *testing.T) {
 	}
 	history, err := store.HarnessConversation(next.Lease).LoadHistoryUpTo(ctx, thread, nil, nil)
 	want := []harness.Message{
-		user, harness.AssistantMessage{Call: spec.conversationCall()}, toolInput, harness.AssistantMessage{Text: "done"},
+		user, harness.AssistantMessage{Calls: []harness.ToolCall{spec.conversationCall()}}, toolInput, harness.AssistantMessage{Text: "done"},
 	}
-	if err != nil || !slices.Equal(history, want) {
+	if err != nil || !reflect.DeepEqual(history, want) {
 		t.Fatalf("recovered history = %+v, %v", history, err)
 	}
 
@@ -144,8 +145,128 @@ func TestHarnessRetryAfterToolRetainsCurrentTurnPostgres(t *testing.T) {
 	model := claimHarnessSubagentTask(t, store, ref, HarnessModelTask)
 	output := harness.ToolResult{CallID: harness.ToolCallID(tool.CallID), Text: result.Text}
 	verifyHarnessFailedTurn(t, store, model, thread, []harness.Message{
-		harness.UserMessage{Text: "Start"}, harness.AssistantMessage{Call: tool.conversationCall()}, output,
+		harness.UserMessage{Text: "Start"}, harness.AssistantMessage{Calls: []harness.ToolCall{tool.conversationCall()}}, output,
 	})
+}
+
+func TestHarnessMultiToolBatchCheckpointPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	thread := harness.ThreadID(ref.SessionUUID)
+	firstCall := harness.ToolCall{ID: "toolu_a", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`}
+	secondCall := harness.ToolCall{ID: "toolu_b", Name: "Read", Arguments: `{"file_path":"/tmp/b"}`}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	completion := &HarnessModelCompletion{
+		UserText: "Read both",
+		Message:  harness.AssistantMessage{Text: "Reading.", Calls: []harness.ToolCall{firstCall, secondCall}},
+		Pending:  harness.ToolWork{Calls: []harness.ToolCall{firstCall, secondCall}},
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, completion); err != nil {
+		t.Fatal(err)
+	}
+	firstClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	firstTool, err := store.ActiveHarnessTool(ctx, ref, firstClaim.Task.UUID, firstClaim.Lease.Epoch)
+	if err != nil || firstTool.CallID != string(firstCall.ID) {
+		t.Fatalf("first active tool = %+v, %v", firstTool, err)
+	}
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, firstClaim.Lease, firstTool.UUID, sessioncontract.HarnessToolResult{Text: "alpha"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	secondClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	secondTool, err := store.ActiveHarnessTool(ctx, ref, secondClaim.Task.UUID, secondClaim.Lease.Epoch)
+	if err != nil || secondTool.CallID != string(secondCall.ID) {
+		t.Fatalf("second active tool = %+v, %v", secondTool, err)
+	}
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, secondClaim.Lease, secondTool.UUID, sessioncontract.HarnessToolResult{Text: "beta", Failed: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	modelClaim := claimHarnessSubagentTask(t, store, ref, HarnessModelTask)
+	if count, err := store.HarnessExecutionToolCount(ctx, modelClaim.Lease); err != nil || count != 2 {
+		t.Fatalf("execution tool count = %d, %v", count, err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, modelClaim.Lease, modelClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	reply := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_multi_done", EventType: "agent.message", CreatedAt: now, ProcessedAt: now,
+		Payload: json.RawMessage(`{"content":[{"type":"text","text":"both done"}]}`)}
+	if _, err := store.RecordHarnessModelEvents(ctx, modelClaim.Lease, modelClaim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{Message: harness.AssistantMessage{Text: "both done"}}); err != nil {
+		t.Fatal(err)
+	}
+	history, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryUpTo(ctx, thread, nil, nil)
+	want := []harness.Message{
+		harness.UserMessage{Text: "Read both"},
+		harness.AssistantMessage{Text: "Reading.", Calls: []harness.ToolCall{firstCall, secondCall}},
+		harness.ToolResult{CallID: firstCall.ID, Text: "alpha"},
+		harness.ToolResult{CallID: secondCall.ID, Text: "beta", Failed: true},
+		harness.AssistantMessage{Text: "both done"},
+	}
+	if err != nil || !reflect.DeepEqual(history, want) {
+		t.Fatalf("multi-tool history = %+v, %v", history, err)
+	}
+}
+
+func TestHarnessMultiToolBatchEnforcesMaxToolLimitPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	firstBatch := make([]harness.ToolCall, 0, HarnessMaxToolCalls-1)
+	for index := range HarnessMaxToolCalls - 1 {
+		firstBatch = append(firstBatch, harness.ToolCall{
+			ID:        harness.ToolCallID(fmt.Sprintf("toolu_init_%d", index)),
+			Name:      "Read",
+			Arguments: `{"file_path":"/tmp/a"}`,
+		})
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		UserText: "Run batch",
+		Message:  harness.AssistantMessage{Calls: firstBatch},
+		Pending:  harness.ToolWork{Calls: firstBatch},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for range firstBatch {
+		toolClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+		if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, toolClaim.Lease, toolClaim.Task.ToolUUID, sessioncontract.HarnessToolResult{Text: "ok"}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modelClaim := claimHarnessSubagentTask(t, store, ref, HarnessModelTask)
+	if _, err := store.RecordHarnessModelEvents(ctx, modelClaim.Lease, modelClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	oversized := make([]harness.ToolCall, 0, 4)
+	for index := range 4 {
+		oversized = append(oversized, harness.ToolCall{
+			ID:        harness.ToolCallID(fmt.Sprintf("toolu_over_%d", index)),
+			Name:      "Read",
+			Arguments: `{"file_path":"/tmp/b"}`,
+		})
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, modelClaim.Lease, modelClaim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		Message: harness.AssistantMessage{Calls: oversized},
+		Pending: harness.ToolWork{Calls: oversized},
+	}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("oversized tool batch error = %v, want ErrInvalidState", err)
+	}
+	if count, err := store.HarnessExecutionToolCount(ctx, modelClaim.Lease); err != nil || count != HarnessMaxToolCalls-1 {
+		t.Fatalf("tool count after rejected batch = %d, %v", count, err)
+	}
+	finalCall := []harness.ToolCall{{ID: "toolu_final", Name: "Read", Arguments: `{"file_path":"/tmp/c"}`}}
+	if _, err := store.RecordHarnessModelEvents(ctx, modelClaim.Lease, modelClaim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		Message: harness.AssistantMessage{Calls: finalCall},
+		Pending: harness.ToolWork{Calls: finalCall},
+	}); err != nil {
+		t.Fatalf("final tool within limit failed: %v", err)
+	}
+	finalClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	if count, err := store.HarnessExecutionToolCount(ctx, finalClaim.Lease); err != nil || count != HarnessMaxToolCalls {
+		t.Fatalf("tool count after final tool = %d, %v", count, err)
+	}
 }
 
 func verifyHarnessFailedTurn(t *testing.T, store *DB, claim HarnessTurnClaim, thread harness.ThreadID, want []harness.Message) {
@@ -174,7 +295,7 @@ func verifyHarnessFailedTurn(t *testing.T, store *DB, claim HarnessTurnClaim, th
 	}
 	conversation := store.HarnessConversation(claim.Lease)
 	history, err := conversation.LoadHistoryUpTo(ctx, thread, nil, nil)
-	if err != nil || !slices.Equal(history, want) {
+	if err != nil || !reflect.DeepEqual(history, want) {
 		t.Fatalf("failed turn changed prior history: %+v, %v", history, err)
 	}
 }

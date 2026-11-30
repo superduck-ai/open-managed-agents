@@ -21,33 +21,69 @@ type sandboxToolReply struct {
 	State string `json:"state"`
 }
 
-func (w *Worker) loadContinuation(ctx context.Context, task db.HarnessTask) (modelContinuation, error) {
+type toolBatchResult struct {
+	ToolUUID string
+	Result   cloudharness.ToolResult
+}
+
+type toolBatchContinuation struct {
+	Results   []toolBatchResult
+	ToolCount int
+}
+
+func (w *Worker) loadContinuation(ctx context.Context, task db.HarnessTask) (toolBatchContinuation, error) {
 	tools, err := w.database.ListHarnessTools(ctx, task.Ref)
 	if err != nil {
-		return modelContinuation{}, err
+		return toolBatchContinuation{}, err
 	}
 	return continuationFromTools(task.ToolUUID, tools)
 }
 
-func continuationFromTools(toolUUID string, tools []db.HarnessTool) (modelContinuation, error) {
+func continuationFromTools(toolUUID string, tools []db.HarnessTool) (toolBatchContinuation, error) {
 	index := slices.IndexFunc(tools, func(tool db.HarnessTool) bool { return tool.UUID == toolUUID })
-	if index < 0 || tools[index].Result == nil {
-		return modelContinuation{}, errors.New("harness tool result is missing")
+	if index < 0 {
+		return toolBatchContinuation{}, errors.New("harness tool result is missing")
 	}
-	tool := tools[index]
-	return modelContinuation{
-		Result: cloudharness.ToolResult{CallID: cloudharness.ToolCallID(tool.CallID), Text: *tool.Result, Failed: tool.Failed},
-		ToolCount: len(slices.DeleteFunc(slices.Clone(tools), func(other db.HarnessTool) bool {
-			return delegationID(other) != delegationID(tool)
-		})),
-	}, nil
+	anchor := tools[index]
+	scope := delegationID(anchor)
+	var batch []db.HarnessTool
+	toolCount := 0
+	for _, tool := range tools {
+		if delegationID(tool) != scope {
+			continue
+		}
+		toolCount++
+		if anchor.MessageID != "" {
+			if tool.MessageID == anchor.MessageID {
+				batch = append(batch, tool)
+			}
+		} else if tool.UUID == anchor.UUID {
+			batch = append(batch, tool)
+		}
+	}
+	slices.SortFunc(batch, func(a, b db.HarnessTool) int { return a.CallIndex - b.CallIndex })
+	results := make([]toolBatchResult, 0, len(batch))
+	for _, tool := range batch {
+		if tool.Result == nil {
+			return toolBatchContinuation{}, errors.New("harness tool result is missing")
+		}
+		results = append(results, toolBatchResult{
+			ToolUUID: tool.UUID,
+			Result:   cloudharness.ToolResult{CallID: cloudharness.ToolCallID(tool.CallID), Text: *tool.Result, Failed: tool.Failed},
+		})
+	}
+	return toolBatchContinuation{Results: results, ToolCount: toolCount}, nil
 }
 
-func (c modelContinuation) stepInput(sessionUUID, toolUUID string) cloudharness.StepInput {
-	return cloudharness.StepInput{
-		Message: cloudharness.InputMessage{GroupID: cloudharness.ThreadID(sessionUUID), Content: c.Result},
-		DedupID: toolUUID + ":result",
+func (c toolBatchContinuation) stepInputs(threadID string) []cloudharness.StepInput {
+	inputs := make([]cloudharness.StepInput, 0, len(c.Results))
+	for _, item := range c.Results {
+		inputs = append(inputs, cloudharness.StepInput{
+			Message: cloudharness.InputMessage{GroupID: cloudharness.ThreadID(threadID), Content: item.Result},
+			DedupID: item.ToolUUID + ":result",
+		})
 	}
+	return inputs
 }
 
 func delegationID(tool db.HarnessTool) string {

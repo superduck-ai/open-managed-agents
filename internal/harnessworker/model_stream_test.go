@@ -93,11 +93,11 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 	result := cloudharness.ToolResult{CallID: call.ID, Text: "bin\netc\nusr"}
 	history := []cloudharness.Message{
 		cloudharness.UserMessage{Text: "List the root directory."},
-		cloudharness.AssistantMessage{Call: call},
+		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{call}},
 		result,
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: result}}
-	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, history, input); err != nil {
+	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, history, []cloudharness.StepInput{input}); err != nil {
 		t.Fatal(err)
 	}
 	received := <-frames
@@ -114,5 +114,76 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 		!slices.Equal(final.Blocks, []codesessions.HarnessModelBlock{{Index: 0, Thinking: true}, {Index: 1, Text: "answer"}}) ||
 		strings.Contains(string(encoded), "private") {
 		t.Fatalf("unexpected final stream result: %s, %v", encoded, err)
+	}
+}
+
+func TestHarnessWorkerStreamsMultipleToolCalls(t *testing.T) {
+	facts := codesessions.HarnessModelFacts{EndedAt: time.Date(2026, 11, 25, 2, 0, 0, 0, time.UTC)}
+	raw, err := json.Marshal(facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := make(chan []codesessions.HarnessModelFrame, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get(sessioncontract.HarnessModelStreamHeader)
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []struct {
+			name string
+			data string
+		}{
+			{"message_start", `{"type":"message_start","message":{"id":"msg_multi","type":"message","role":"assistant","content":[],"model":"test","usage":{"input_tokens":3,"output_tokens":0}}}`},
+			{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Read","input":{}}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"/tmp/a\"}"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+			{"content_block_start", `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_2","name":"Read","input":{}}}`},
+			{"content_block_delta", `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"/tmp/b\"}"}}`},
+			{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":8}}`},
+			{"message_stop", `{"type":"message_stop"}`},
+		} {
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data)
+		}
+		_, _ = fmt.Fprintf(w, "\n%s%s %s\n\n", sessioncontract.HarnessModelFactsComment, key, base64.RawURLEncoding.EncodeToString(raw))
+	})
+	mux.HandleFunc("/v1/code/sessions/test/worker/events", func(w http.ResponseWriter, r *http.Request) {
+		decoder := json.NewDecoder(r.Body)
+		var received []codesessions.HarnessModelFrame
+		for {
+			var frame codesessions.HarnessModelFrame
+			if err := decoder.Decode(&frame); err != nil {
+				if err != io.EOF {
+					t.Error(err)
+				}
+				break
+			}
+			received = append(received, frame)
+		}
+		frames <- received
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	worker := Worker{apiURL: server.URL}
+	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
+	catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "default", Models: db.LLMModels{{ID: "test"}}}})
+	config, err := resolveModelConfig(claim, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := cloudharness.UserMessage{Text: "Read both."}
+	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
+	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}); err != nil {
+		t.Fatal(err)
+	}
+	received := <-frames
+	final := received[len(received)-1].Result
+	want := []cloudharness.ToolCall{
+		{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`},
+		{ID: "toolu_2", Name: "Read", Arguments: `{"file_path":"/tmp/b"}`},
+	}
+	if final == nil || final.Next != codesessions.HarnessModelTool || !slices.Equal(final.Calls, want) {
+		t.Fatalf("multi-tool final = %+v, want calls %+v", final, want)
 	}
 }

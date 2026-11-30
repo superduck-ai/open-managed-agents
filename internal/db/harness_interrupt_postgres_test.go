@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 func TestHarnessInterruptFirstQueuedInputPostgres(t *testing.T) {
@@ -149,6 +150,40 @@ func TestHarnessSessionStopCancelsChildSandboxToolPostgres(t *testing.T) {
 	}
 	if result, ok := history[2].(harness.ToolResult); !ok || !result.Failed {
 		t.Fatalf("root conversation has a dangling tool call: %+v", history)
+	}
+}
+
+func TestHarnessInterruptMidMultiToolBatchPostgres(t *testing.T) {
+	ctx, _, store, parent := newHarnessControlTurn(t)
+	ref := parent.Lease.Ref
+	firstCall := harness.ToolCall{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/1"}`}
+	secondCall := harness.ToolCall{ID: "toolu_2", Name: "Read", Arguments: `{"file_path":"/tmp/2"}`}
+	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		UserText: "Read both",
+		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{firstCall, secondCall}},
+		Pending:  harness.ToolWork{Calls: []harness.ToolCall{firstCall, secondCall}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	firstClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, firstClaim.Lease, firstClaim.Task.UUID, sessioncontract.HarnessToolResult{Text: "first-ok"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{newHarnessInterruptTestEvent(nil)}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	history, err := store.HarnessConversation(parent.Lease).LoadHistoryUpTo(ctx, harness.ThreadID(ref.SessionUUID), nil, nil)
+	if err != nil || len(history) != 4 {
+		t.Fatalf("interrupted multi-tool history = %+v, %v", history, err)
+	}
+	firstRes, ok1 := history[2].(harness.ToolResult)
+	secondRes, ok2 := history[3].(harness.ToolResult)
+	if !ok1 || !ok2 || firstRes.CallID != firstCall.ID || firstRes.Failed || firstRes.Text != "first-ok" ||
+		secondRes.CallID != secondCall.ID || !secondRes.Failed {
+		t.Fatalf("unexpected interrupted batch results: %+v, %+v", history[2], history[3])
 	}
 }
 

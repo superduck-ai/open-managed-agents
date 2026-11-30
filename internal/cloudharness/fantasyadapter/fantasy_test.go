@@ -3,6 +3,7 @@ package fantasyadapter
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -17,20 +18,34 @@ func TestCollectFantasyStreamRejectsTruncatedToolTurn(t *testing.T) {
 		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonLength},
 	}}
 	message, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Add two numbers."}})
-	if err == nil || err.Error() != `unexpected model stream finish reason "length"` || message.Message.Call.ID != "" {
-		t.Fatalf("got call %#v and error %v for truncated turn", message.Message.Call, err)
+	if err == nil || err.Error() != `unexpected model stream finish reason "length"` || len(message.Message.Calls) != 0 {
+		t.Fatalf("got calls %#v and error %v for truncated turn", message.Message.Calls, err)
 	}
 }
 
-func TestFantasyStreamRejectsMultipleToolCalls(t *testing.T) {
+func TestFantasyStreamRejectsDuplicateToolCallIDs(t *testing.T) {
 	model := &stepTestModel{parts: []fantasy.StreamPart{
-		{Type: fantasy.StreamPartTypeToolCall, ID: "one", ToolCallName: "add", ToolCallInput: "{}"},
-		{Type: fantasy.StreamPartTypeToolCall, ID: "two", ToolCallName: "add", ToolCallInput: "{}"},
+		{Type: fantasy.StreamPartTypeToolCall, ID: "dup", ToolCallName: "add", ToolCallInput: "{}"},
+		{Type: fantasy.StreamPartTypeToolCall, ID: "dup", ToolCallName: "add", ToolCallInput: "{}"},
 		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 	}}
 	result, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Call add."}})
-	if err == nil || err.Error() != "harness supports one client tool call per completion" || result.Message.Call.ID != "" {
-		t.Fatalf("multiple tool calls = %+v, %v", result.Message.Call, err)
+	if err == nil || err.Error() != "duplicate tool call ID in model stream" || len(result.Message.Calls) != 0 {
+		t.Fatalf("duplicate tool calls = %+v, %v", result.Message.Calls, err)
+	}
+}
+
+func TestFantasyStreamRejectsUnconfirmedToolInMultiCallTurn(t *testing.T) {
+	model := &stepTestModel{parts: []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeToolInputStart, ID: "one", ToolCallName: "add"},
+		{Type: fantasy.StreamPartTypeToolInputEnd, ID: "one"},
+		{Type: fantasy.StreamPartTypeToolCall, ID: "one", ToolCallName: "add", ToolCallInput: "{}"},
+		{Type: fantasy.StreamPartTypeToolInputStart, ID: "two", ToolCallName: "add"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
+	}}
+	result, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Call add."}})
+	if err == nil || err.Error() != "incomplete tool call in model stream" || len(result.Message.Calls) != 0 {
+		t.Fatalf("unconfirmed multi-tool calls = %+v, %v", result.Message.Calls, err)
 	}
 }
 
@@ -63,20 +78,59 @@ func (m *stepTestModel) Stream(_ context.Context, call fantasy.Call) (fantasy.St
 	return slices.Values(m.parts), nil
 }
 
-func TestFantasyStreamYieldsToolForHarnessScheduling(t *testing.T) {
+func TestFantasyStreamYieldsMultipleToolsInOrder(t *testing.T) {
 	model := &stepTestModel{parts: []fantasy.StreamPart{
-		{Type: fantasy.StreamPartTypeToolInputStart, ID: "toolu_test", ToolCallName: "add"},
-		{Type: fantasy.StreamPartTypeToolInputDelta, ID: "toolu_test", Delta: `{"number":`},
-		{Type: fantasy.StreamPartTypeToolInputDelta, ID: "toolu_test", Delta: "2}"},
-		{Type: fantasy.StreamPartTypeToolInputEnd, ID: "toolu_test"},
-		{Type: fantasy.StreamPartTypeToolCall, ID: "toolu_test", ToolCallName: "add", ToolCallInput: `{ "number": 2 }`},
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "Reading both files."},
+		{Type: fantasy.StreamPartTypeToolInputStart, ID: "toolu_1", ToolCallName: "Read"},
+		{Type: fantasy.StreamPartTypeToolInputDelta, ID: "toolu_1", Delta: `{"file_path":"/tmp/a"}`},
+		{Type: fantasy.StreamPartTypeToolInputEnd, ID: "toolu_1"},
+		{Type: fantasy.StreamPartTypeToolCall, ID: "toolu_1", ToolCallName: "Read", ToolCallInput: `{ "file_path": "/tmp/a" }`},
+		{Type: fantasy.StreamPartTypeToolInputStart, ID: "toolu_2", ToolCallName: "Read"},
+		{Type: fantasy.StreamPartTypeToolInputEnd, ID: "toolu_2"},
+		{Type: fantasy.StreamPartTypeToolCall, ID: "toolu_2", ToolCallName: "Read", ToolCallInput: `{"file_path":"/tmp/b"}`},
 		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 	}}
-	definition := fantasy.FunctionTool{Name: "add"}
-	completion, err := NewModel(model, []fantasy.Tool{definition}).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Add two numbers."}})
-	if err != nil || len(model.calls) != 1 || len(model.calls[0].Tools) != 1 ||
-		completion.Message.Call != (harness.ToolCall{ID: "toolu_test", Name: "add", Arguments: `{"number":2}`}) {
-		t.Fatalf("model did not return the tool for external dispatch: %+v, %v", completion, err)
+	definition := fantasy.FunctionTool{Name: "Read"}
+	completion, err := NewModel(model, []fantasy.Tool{definition}).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Read both."}})
+	want := []harness.ToolCall{
+		{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`},
+		{ID: "toolu_2", Name: "Read", Arguments: `{"file_path":"/tmp/b"}`},
+	}
+	if err != nil || len(model.calls) != 1 || completion.Message.Text != "Reading both files." || !slices.Equal(completion.Message.Calls, want) {
+		t.Fatalf("multi-tool completion = %+v, %v", completion, err)
+	}
+}
+
+func TestFantasyPromptSerializesMultipleToolCallsAndResults(t *testing.T) {
+	model := &stepTestModel{parts: []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "done"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop},
+	}}
+	calls := []harness.ToolCall{
+		{ID: "one", Name: "Read", Arguments: `{"file_path":"a"}`},
+		{ID: "two", Name: "Read", Arguments: `{"file_path":"b"}`},
+	}
+	history := []harness.Message{
+		harness.UserMessage{Text: "Read both."},
+		harness.AssistantMessage{Text: "Sure.", Calls: calls},
+		harness.ToolResult{CallID: "one", Text: "alpha"},
+		harness.ToolResult{CallID: "two", Text: "beta"},
+	}
+	if _, err := NewModel(model, nil).Complete(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	prompt := model.calls[0].Prompt
+	wantAssistant := fantasy.Message{
+		Role: fantasy.MessageRoleAssistant,
+		Content: []fantasy.MessagePart{
+			fantasy.TextPart{Text: "Sure."},
+			fantasy.ToolCallPart{ToolCallID: "one", ToolName: "Read", Input: `{"file_path":"a"}`},
+			fantasy.ToolCallPart{ToolCallID: "two", ToolName: "Read", Input: `{"file_path":"b"}`},
+		},
+	}
+	if len(prompt) != 4 || !reflect.DeepEqual(prompt[1], wantAssistant) ||
+		prompt[2].Role != fantasy.MessageRoleTool || prompt[3].Role != fantasy.MessageRoleTool {
+		t.Fatalf("serialized prompt = %#v", prompt)
 	}
 }
 
@@ -88,8 +142,8 @@ func TestFantasyStreamUsesFinalToolArgumentsWithoutDeltas(t *testing.T) {
 		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
 	}}
 	result, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Call add."}})
-	if err != nil || result.Message.Call.Arguments != "{}" {
-		t.Fatalf("tool call with no input deltas = %+v, %v", result.Message.Call, err)
+	if err != nil || len(result.Message.Calls) != 1 || result.Message.Calls[0].Arguments != "{}" {
+		t.Fatalf("tool call with no input deltas = %+v, %v", result.Message.Calls, err)
 	}
 }
 

@@ -40,17 +40,33 @@ func ResolvePendingToolEventID(raw []byte, codeSessionID, primaryID, threadID, e
 }
 
 func PendingToolEventReferences(raw []byte, codeSessionID, primaryID, threadID, eventID string) ([]string, error) {
+	request, historyID, found, err := findPendingToolRequest(raw, codeSessionID, primaryID, threadID, eventID)
+	if err != nil || !found {
+		return nil, err
+	}
+	return []string{request.PublicEventID, historyID}, nil
+}
+
+func PendingToolProviderCallID(raw []byte, codeSessionID, primaryID, threadID, eventID string) (string, error) {
+	request, _, found, err := findPendingToolRequest(raw, codeSessionID, primaryID, threadID, eventID)
+	if err != nil || !found {
+		return "", err
+	}
+	return request.ToolUseID, nil
+}
+
+func findPendingToolRequest(raw []byte, codeSessionID, primaryID, threadID, eventID string) (toolPermissionRequestMetadata, string, bool, error) {
 	requests, err := pendingToolRequests(raw, primaryID, threadID)
 	if err != nil {
-		return nil, err
+		return toolPermissionRequestMetadata{}, "", false, err
 	}
 	for _, request := range requests {
 		historyID := ToolUseEventID(codeSessionID, request.ToolUseID, request.SessionThreadID)
 		if request.PublicEventID == eventID || historyID == eventID {
-			return []string{request.PublicEventID, historyID}, nil
+			return request, historyID, true, nil
 		}
 	}
-	return nil, nil
+	return toolPermissionRequestMetadata{}, "", false, nil
 }
 
 func pendingToolRequests(raw []byte, primaryID, threadID string) ([]toolPermissionRequestMetadata, error) {

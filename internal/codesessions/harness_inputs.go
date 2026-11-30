@@ -3,6 +3,7 @@ package codesessions
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -71,9 +72,13 @@ func (s *Service) WithHarnessInputSender(factory HarnessInputSenderFactory) *Ser
 }
 
 func (s *Service) publishHarnessInputs(ctx context.Context, session db.Session, events []db.SessionEvent) error {
+	resumed := slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.status_running" })
 	for _, event := range events {
 		switch event.EventType {
 		case "user.custom_tool_result", "user.tool_confirmation":
+			if !resumed {
+				continue
+			}
 			if s.harnessInputs == nil {
 				return workerEventUnavailable(errors.New("harness input sender is unavailable"))
 			}

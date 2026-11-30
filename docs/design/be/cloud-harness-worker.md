@@ -62,35 +62,36 @@ OMA 对应的并发边界是一条投递。直接执行 `oma-harness-worker` 时
 
 ## 会话持久化
 
-`HarnessConversationStore` 对照 Infinity 原版 Aurora DSQL 的 `DsqlConversationStore`，实现 `ConversationStore`。独立的 `HarnessStateStore` 实现 `StateStore`，提供元数据和待选项的持久化。两者使用同一个 PG 连接池、租户范围和回合租约。四张表都按组织、工作区、会话和线程隔离。
+`HarnessConversationStore` 对照 Infinity 原版 Aurora DSQL 的 `DsqlConversationStore`，实现 `ConversationStore`。独立的 `HarnessStateStore` 实现 `StateStore`，提供元数据和待选项的持久化。两者使用同一个 PG 连接池和回合租约。外部入口校验 `session` 后，内部 Harness 子表均直接按 `session_uuid` 和线程单表读写（仅后台跨会话扫描唤醒/未发布输入时关联 `sessions`）。
 
-- `harness_conversation_history` 按线程和 `message_seq` 保存有序模型消息，用行内 `id` 作为主键，按线程内稳定的 `message_id` 去重。消息用序列化 JSON 文本保存，工具内容中的转义字符可原样往返。
+- `harness_conversation_history` 按 `(session_uuid, thread_uuid, message_seq)` 保存有序模型消息，用行内 `id` 作为主键，按 `(session_uuid, thread_uuid, message_id)` 去重。消息用序列化 JSON 文本保存，助手消息以 `calls` 数组保存一条回复中的多个工具调用并兼容历史单调用 `call` 字段，工具内容中的转义字符可原样往返。
+- `harness_tool_calls` 按 `session_uuid`、线程、助手消息 `message_id` 与 `call_index` 保存每条工具调用的稳定 `tool_uuid`、原始 `call_id`、工具名、参数、审批状态（`approval_required`、`decision`、`deny_message`）以及最终结果（`result_text`、`result_failed`）。
 - `harness_thread_hierarchy` 用 `thread_uuid` 标识线程。`root_thread_uuid` 和 `parent_thread_uuid` 引用这个标识，`spawn_message_seq` 记录子线程可继承的父线程消息上限。线程行同时保存触发工具 ID、线程标志和该线程的 `message_count`。
-- `harness_compaction_summaries` 用行内 `id` 作主键，按线程和 `up_to_seq` 保存摘要。`up_to_seq` 是该摘要覆盖的最后一个消息序号。读取历史时支持祖先截止位置、fresh-context 边界和摘要后的消息。调度器尚未自动触发上下文压缩。
-- `harness_thread_state` 按线程保存运行状态，使用与 Infinity DynamoDB 一致的 `metadata` 和 `pending_user_choices`。`version` 用于生成助手历史的消息标识。元数据存于根线程。
+- `harness_compaction_summaries` 用行内 `id` 作主键，按 `(session_uuid, thread_uuid, up_to_seq)` 保存摘要。`up_to_seq` 是该摘要覆盖的最后一个消息序号。读取历史时支持祖先截止位置、fresh-context 边界和摘要后的消息。调度器尚未自动触发上下文压缩。
+- `harness_thread_state` 按 `(session_uuid, thread_uuid)` 保存运行状态，使用与 Infinity DynamoDB 一致的 `metadata` 和 `pending_user_choices`。`version` 用于生成助手历史的消息标识。元数据存于根线程。
 
-Worker 在持有租约时读取已提交的历史，并按稳定的消息 ID 将尚未写入的输入合入模型请求。模型网关成功提交时，从内部输入记录读取正文，在一个事务内追加本次输入和助手消息、写入公开事件并推进执行阶段。线程行锁保护历史去重和消息计数。Session 删除时清理对应的四张表。公开 API、SSE 与 Webhook 从 `session_events` 的公共事件字段读取。执行检查点只供 Worker 和网关使用。
+Worker 在持有租约时读取已提交的历史，并按稳定的消息 ID 将尚未写入的输入合入模型请求。模型网关成功提交时，从内部输入记录读取正文，在一个事务内追加本次输入和助手消息、写入公开事件和批次工具记录并推进执行阶段。线程行锁保护历史去重和消息计数。Session 删除时清理对应的会话持久化表。公开 API、SSE 与 Webhook 从 `session_events` 的公共事件字段读取。执行检查点只供 Worker 和网关使用。
 
-输入在模型成功前可由原 NATS 投递、已保存的工具结果或子线程委派事件重新构造。模型失败且仍可重试时，Worker 归还原投递，下一次领取时重建同一步。模型成功时，历史键使用原输入事件 UUID、`<tool_uuid>:result` 或委派工具 UUID。用户选择回答只保存工具结果和唤醒引用，等续跑的模型成功后再追加到模型历史。回合中断或模型耗尽重试时，提交可用的工具结果以闭合已提交的工具调用。若没有结果且回合被中断，使用中断结果。兼容升级前已写入的暂存输入，回滚时按当前线程及 `turn_uuid` 清除尚无助手结果的历史。
+输入在模型成功前可由原 NATS 投递、已保存的工具结果批次或子线程委派事件重新构造。模型失败且仍可重试时，Worker 归还原投递，下一次领取时重建同一步。模型成功时，历史键使用原输入事件 UUID、各工具的 `<tool_uuid>:result` 或委派工具 UUID。用户选择回答只保存对应工具结果和唤醒引用，等续跑的模型成功后再与同批次其他工具结果按调用顺序一起追加到模型历史。回合中断或模型耗尽重试时，提交当前批次全部可用的工具结果以闭合已提交的多个工具调用；若批次中仍有未完成调用且回合被中断，为每个未完成调用写入中断结果。兼容升级前已写入的暂存输入，回滚时按当前线程及 `turn_uuid` 清除尚无助手结果的历史。
 
 | StateStore 字段 | 写入时机 |
 | --- | --- |
 | `metadata` | Worker 收到可处理的输入后，将其中的可选元数据写入根线程。缺省元数据沿用根线程现有值。 |
-| `pending_user_choices` | 模型请求用户选择时写入，提交回答或拒绝时移除，并在同一事务里保存工具结果和恢复输入引用。 |
+| `pending_user_choices` | 模型请求用户选择时写入，提交回答或拒绝时按对应 ID 移除，所有待处理项完成后在同一事务里保存恢复输入引用。 |
 
 迁移 `00172` 删除原有 `state_data`，新状态表从空表开始。迁移会清空原列中的执行检查点、去重 ID、元数据、订阅和待选项。会话历史表和消息计数继续保存已有历史。
 
-迁移 `00174` 删除 `cloud_harness_turns` 和 `cloud_harness_tools`。迁移 `00175` 在 `harness_thread_state` 增加执行字段，并删除 `session_events.harness_execution`。旧执行检查点不迁移。公开事件与会话历史继续保留。迁移 `00176` 删除线程级 `processed_message_ids`。迁移 `00177` 删除持久化的 `pending`。迁移 `00179` 删除 Agent 订阅状态 `harness_thread_state.active_subscriptions` 和 `harness_thread_hierarchy.is_subscription_event`。
+迁移 `00174` 删除 `cloud_harness_turns` 和 `cloud_harness_tools`。迁移 `00175` 在 `harness_thread_state` 增加执行字段，并删除 `session_events.harness_execution`。旧执行检查点不迁移。公开事件与会话历史继续保留。迁移 `00176` 删除线程级 `processed_message_ids`。迁移 `00177` 删除持久化的 `pending`。迁移 `00179` 删除 Agent 订阅状态 `harness_thread_state.active_subscriptions` 和 `harness_thread_hierarchy.is_subscription_event`。迁移 `00180` 新增 `harness_tool_calls` 以支持单条助手消息内的多工具调用批次，并移除 `harness_conversation_history` 上的旧单工具执行列（不迁移旧单工具执行数据）。迁移 `00181` 移除 `harness_thread_state` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束收敛为 `(session_uuid, thread_uuid)`。迁移 `00182` 移除 `harness_conversation_history` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束与索引收敛为基于 `(session_uuid, thread_uuid)`。迁移 `00183` 移除 `harness_compaction_summaries` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束收敛为 `(session_uuid, thread_uuid, up_to_seq)`。迁移 `00184` 移除 `harness_thread_hierarchy` 上的 `organization_uuid` 和 `workspace_uuid` 列，索引收敛为 `(session_uuid)`；所有 Harness 子表的单会话读写均直接按 `session_uuid` 单表访问。
 
 ## 工具执行
 
-Cloud Harness 与 Brain 共用 Bash、Read、Write、Edit、Grep、Glob 的工具定义及沙箱执行队列。根线程向模型提供已启用的沙箱工具。评估为 ask 的结构化调用在同一事务内保存参数、登记待确认的公开事件并进入 requires_action。匹配的 user.tool_confirmation 恢复原工具任务。allow 只授权该次调用，提交沙箱前再次检查当前策略；deny 将可选的 deny_message 作为失败工具结果返回模型。子线程继续只提供父子策略都允许自动执行的工具。沙箱按需创建。沙箱身份要求 Session 运行时和 Code Session 的 transport 都为 `cloud_harness`，并且沙箱仍绑定到同一租户的活动 Environment Work。沙箱 Manager 需要支持工具领取协议。本地镜像仍带 `0.1.0` 时，可通过 `environment_runner.manager_artifact` 安装与沙箱架构匹配的 `0.1.1` 或更新构件。外部 MCP、宿主工具和图片工具结果尚未接入。
+Cloud Harness 与 Brain 共用 Bash、Read、Write、Edit、Grep、Glob 的工具定义及沙箱执行队列。根线程向模型提供已启用的沙箱工具。单条助手消息可以包含多个 `tool_use`（工具调用 ID 在同条消息内必须唯一）。如果批次内存在评估为 `ask` 的结构化调用或 `AskUserQuestion`，网关在同一事务内保存全部工具记录、为所有阻塞项登记待确认的公开事件，并发出包含全部阻塞 `event_ids` 的 `requires_action`。用户可分次或同批提交对应的 `user.tool_confirmation` 与 `user.custom_tool_result`；每个确认分别记录在对应工具行上，`allow` 只授权该次调用并在提交沙箱前再次检查当前策略，`deny` 将可选的 `deny_message` 作为失败工具结果返回模型。仅当批次内所有阻塞项都已处理后，会话才转回 `running` 并按调用顺序执行剩余未完成的工具（若全部阻塞项均已取得结果则直接续跑模型）。子线程继续只提供父子策略都允许自动执行的工具。沙箱按需创建。沙箱身份要求 Session 运行时和 Code Session 的 transport 都为 `cloud_harness`，并且沙箱仍绑定到同一租户的活动 Environment Work。沙箱 Manager 需要支持工具领取协议。本地镜像仍带 `0.1.0` 时，可通过 `environment_runner.manager_artifact` 安装与沙箱架构匹配的 `0.1.1` 或更新构件。外部 MCP、宿主工具和图片工具结果尚未接入。
 
-模型每次最多请求一个工具。网关将工具 UUID 关联到对应的助手历史行。工具名、原始调用 ID、参数和调用前文字从该历史消息读取。在模型结果事务内，关联历史行并将回合推进到工具阶段。当前 Worker 用稳定的工具 UUID 提交或取回同一条沙箱调用。沙箱结果未知时，向模型返回失败结果。重投复用原沙箱调用。
+模型请求不再设置 `disable_parallel_tool_use`。模型完成时，网关在同一个事务内写入助手历史行与对应批次的全部 `harness_tool_calls` 记录，并将回合推进到首个待执行工具（或 `waiting_choice`）。当前 Worker 用每个调用各自稳定的工具 UUID 依次执行批次中的工具，单次工具结算后若同批次还有未完成工具则直接推进到下一个工具任务，直到批次全部完成后再进入下一次模型调用。沙箱结果未知时，向模型返回失败结果。重投按当前检查点复用原沙箱调用，不会重复执行已完成的前序工具。
 
-沙箱调用提交后给现有等待接口最多 1 秒。已完成的调用由当前 Worker 保存结果并触发下一次模型调用。超时未完成时，PG 持久化 `waiting_tool` 和恢复输入 UUID、撤销租约，Worker 确认并结束当前投递。API 的输入维护循环每秒检查已结算的沙箱调用，等待 JetStream PubAck 后清除待发布标记。沙箱在挂起之前完成时，查询同样能发现终态。维护循环也负责补发已提交的选择响应。
+沙箱调用提交后给现有等待接口最多 1 秒。已完成的调用由当前 Worker 保存结果并推进同批次下一个工具或下一次模型调用。超时未完成时，PG 持久化 `waiting_tool` 和恢复输入 UUID、撤销租约，Worker 确认并结束当前投递。API 的输入维护循环每秒检查已结算的沙箱调用，等待 JetStream PubAck 后清除待发布标记。沙箱在挂起之前完成时，查询同样能发现终态。维护循环也负责补发已提交的选择响应。
 
-恢复 Worker 从 PostgreSQL 读取当前阶段和工具结果，将 `ToolResult` 合入下一次模型请求。公开工具结果及模型续跑引用在同一事务提交。模型成功时，以稳定的工具结果 ID 把结果和助手消息一起写入历史。模型继续执行后，唤醒输入仍能定位当前回合及最新阶段。每个主回合及每次子线程委派最多执行 16 次工具。
+恢复 Worker 从 PostgreSQL 读取当前阶段和该助手消息批次的全部工具结果，按原调用顺序将所有 `ToolResult` 合入下一次模型请求（由 Fantasy 归并到同一条 Anthropic `user` 消息的 `tool_result` 块中）。公开工具结果及下一阶段引用在同一事务提交。模型成功时，以各工具稳定的 `<tool_uuid>:result` 标识把批次全部结果和新的助手消息一起写入历史。模型继续执行后，唤醒输入仍能定位当前回合及最新阶段。每个主回合及每次子线程委派在已执行工具数达到 16 后不再提供工具。
 
 Harness 在沙箱结果适配层沿用 DSH Brain 的 Bash 输出规则。执行成功、stderr 为空且文本块与 `structuredContent` 一致时，公开 `agent.tool_result` 和下一次模型请求共用原样 stdout，包括末尾换行和空输出。失败、stderr、截断或摘要不一致时，保留沙箱返回的诊断文本。
 

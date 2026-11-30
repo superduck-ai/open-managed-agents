@@ -275,6 +275,9 @@ func (s *HarnessConversationStore) LoadLatestCompactionSummaryUpTo(ctx context.C
 func deleteHarnessConversation(ctx context.Context, executor yourbatis.Executor, session Session) error {
 	mapper := NewHarnessConversationMapper(executor)
 	scope := harnessConversationScope{OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID}
+	if err := NewCloudHarnessMapper(executor).DeleteToolCalls(ctx, scope); err != nil {
+		return err
+	}
 	if err := mapper.DeleteHistory(ctx, scope); err != nil {
 		return err
 	}

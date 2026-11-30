@@ -107,10 +107,12 @@ func fantasyMessage(message harness.Message) (fantasy.Message, error) {
 		if value.Text != "" {
 			parts = append(parts, fantasy.TextPart{Text: value.Text})
 		}
-		if value.Call.ID != "" {
-			parts = append(parts, fantasy.ToolCallPart{
-				ToolCallID: string(value.Call.ID), ToolName: value.Call.Name, Input: value.Call.Arguments,
-			})
+		for _, call := range value.Calls {
+			if call.ID != "" {
+				parts = append(parts, fantasy.ToolCallPart{
+					ToolCallID: string(call.ID), ToolName: call.Name, Input: call.Arguments,
+				})
+			}
 		}
 		return fantasy.Message{Role: fantasy.MessageRoleAssistant, Content: parts}, nil
 	case harness.ToolResult:

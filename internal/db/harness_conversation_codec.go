@@ -11,6 +11,7 @@ type harnessMessageData struct {
 	Kind   string             `json:"kind"`
 	Text   string             `json:"text,omitempty"`
 	Call   harness.ToolCall   `json:"call,omitzero"`
+	Calls  []harness.ToolCall `json:"calls,omitempty"`
 	CallID harness.ToolCallID `json:"call_id,omitempty"`
 	Failed bool               `json:"failed,omitempty"`
 }
@@ -21,7 +22,7 @@ func encodeHarnessMessage(message harness.Message) (string, error) {
 	case harness.UserMessage:
 		data = harnessMessageData{Kind: "user", Text: value.Text}
 	case harness.AssistantMessage:
-		data = harnessMessageData{Kind: "assistant", Text: value.Text, Call: value.Call}
+		data = harnessMessageData{Kind: "assistant", Text: value.Text, Calls: value.Calls}
 	case harness.ToolResult:
 		data = harnessMessageData{Kind: "tool_result", CallID: value.CallID, Text: value.Text, Failed: value.Failed}
 	default:
@@ -40,7 +41,11 @@ func decodeHarnessMessage(raw string) (harness.Message, error) {
 	case "user":
 		return harness.UserMessage{Text: data.Text}, nil
 	case "assistant":
-		return harness.AssistantMessage{Text: data.Text, Call: data.Call}, nil
+		calls := data.Calls
+		if len(calls) == 0 && data.Call != (harness.ToolCall{}) {
+			calls = []harness.ToolCall{data.Call}
+		}
+		return harness.AssistantMessage{Text: data.Text, Calls: calls}, nil
 	case "tool_result":
 		return harness.ToolResult{CallID: data.CallID, Text: data.Text, Failed: data.Failed}, nil
 	default:

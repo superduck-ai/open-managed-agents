@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync"
 )
 
@@ -40,10 +39,7 @@ func (t *threadExecution) filterDeferrable(ctx context.Context, queue DeferQueue
 	if queue == nil {
 		return t.inputs, nil
 	}
-	callID, waiting := waitingForCall(t.pending)
-	if !waiting || slices.ContainsFunc(t.inputs, func(input StepInput) bool {
-		return !t.isProcessed(input.DedupID) && settlesCall(input.Message, t.pending, callID)
-	}) {
+	if !waitingForCalls(t.pending) || t.inputsSettlePending() {
 		deferred, err := queue.Drain(ctx, t.id)
 		t.deferred = deferred
 		return append(t.inputs, deferred...), err
@@ -80,30 +76,42 @@ func restoreDeferred(ctx context.Context, threads []*threadExecution, queue Defe
 	return restoreErr
 }
 
-func waitingForCall(work Work) (ToolCallID, bool) {
+func waitingForCalls(work Work) bool {
 	switch value := work.(type) {
 	case ApprovalWork:
-		return value.Call.ID, true
+		return len(value.pendingCalls()) > 0
 	case ToolWork:
-		return value.Call.ID, true
+		return len(value.unresolvedCalls()) > 0
 	default:
-		return "", false
+		return false
 	}
 }
 
-func settlesCall(message InputMessage, work Work, callID ToolCallID) bool {
-	if message.Synthetic {
-		return false
+func (t *threadExecution) inputsSettlePending() bool {
+	pending := t.pending
+	for _, input := range t.inputs {
+		if input.Message.Synthetic || t.isProcessed(input.DedupID) {
+			continue
+		}
+		switch value := input.Message.Content.(type) {
+		case UserMessage:
+			if value.Text != "" {
+				return true
+			}
+		case Approval:
+			next, _, handled := applyApprovalInput(pending, value)
+			if handled {
+				pending = next
+			}
+		case ToolResult:
+			next, _, handled := applyToolResultInput(pending, value)
+			if handled {
+				pending = next
+			}
+		}
+		if _, ready := pending.(ModelWork); ready {
+			return true
+		}
 	}
-	switch value := message.Content.(type) {
-	case UserMessage:
-		return value.Text != ""
-	case Approval:
-		_, waiting := work.(ApprovalWork)
-		return waiting && !value.Granted && value.CallID == callID
-	case ToolResult:
-		return matchesToolResult(work, value.CallID)
-	default:
-		return false
-	}
+	return false
 }

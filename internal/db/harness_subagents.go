@@ -31,14 +31,14 @@ func (d *DB) HarnessSubagent(ctx context.Context, lease HarnessTurnLease) (*Sess
 	if !found || row.State != "running" || row.WorkerEpoch != lease.Epoch {
 		return nil, ErrWorkerEpochMismatch
 	}
-	return harnessSubagentThread(ctx, d.mapperDB, row)
+	return harnessSubagentThread(ctx, d.mapperDB, lease.Ref, row)
 }
 
-func harnessSubagentThread(ctx context.Context, executor yourbatis.Executor, row harnessTurnRow) (*SessionThread, error) {
+func harnessSubagentThread(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, row harnessTurnRow) (*SessionThread, error) {
 	if row.SubagentThreadUUID == nil {
 		return nil, nil
 	}
-	thread, err := NewSessionThreadMapper(executor).FindByUUID(ctx, row.OrganizationUUID, row.WorkspaceUUID, row.SessionUUID, *row.SubagentThreadUUID)
+	thread, err := NewSessionThreadMapper(executor).FindByUUID(ctx, ref.OrganizationUUID, ref.WorkspaceUUID, row.SessionUUID, *row.SubagentThreadUUID)
 	if err != nil {
 		return nil, mapNoRows(err)
 	}
@@ -64,7 +64,7 @@ func (d *DB) StartHarnessSubagent(ctx context.Context, lease HarnessTurnLease, c
 			return err
 		}
 		if !found || row.State != "running" || row.WorkerEpoch != lease.Epoch || row.TaskKind != HarnessToolTask ||
-			row.task().UUID != tool.UUID || row.SubagentThreadUUID != nil {
+			row.task(lease.Ref).UUID != tool.UUID || row.SubagentThreadUUID != nil {
 			return ErrWorkerEpochMismatch
 		}
 		events, err = startHarnessSubagentTx(ctx, executor, session, lease, tool, delegation)
@@ -187,7 +187,7 @@ func harnessDelegationSpawnContext(ctx context.Context, executor yourbatis.Execu
 }
 
 func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, completion *HarnessModelCompletion) ([]SessionEvent, error) {
-	child, err := harnessSubagentThread(ctx, executor, row)
+	child, err := harnessSubagentThread(ctx, executor, lease.Ref, row)
 	if err != nil || child == nil || row.DelegationToolUUID == nil {
 		return nil, errors.Join(err, ErrInvalidState)
 	}
@@ -205,7 +205,7 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 	}
 	report, reason := "The subagent exhausted its model retries.", "retries_exhausted"
 	if completion == nil {
-		if err := settleFailedHarnessHistory(ctx, executor, row); err != nil {
+		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
 			return nil, err
 		}
 	} else {
@@ -217,8 +217,13 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 	})); err != nil {
 		return nil, err
 	}
+	toolBatch, err := mapper.ListToolBatch(ctx, lease.Ref, tool.UUID)
+	if err != nil {
+		return nil, err
+	}
+	nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(toolBatch, tool.UUID)
 	if err := advanceHarnessTask(ctx, mapper, harnessTaskParams{
-		Lease: lease, TaskUUID: uuid.NewString(), ToolUUID: tool.UUID, Kind: HarnessModelTask, State: "pending",
+		Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: "pending",
 	}); err != nil {
 		return nil, err
 	}

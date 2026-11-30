@@ -16,12 +16,12 @@ import (
 
 func TestHarnessInputQueuePublicationPostgres(t *testing.T) {
 	ctx, database, store, ref := newHarnessControlInput(t)
-	wrongTenant := ref
-	wrongTenant.WorkspaceUUID = uuid.NewString()
-	if _, found, err := store.FindHarnessInput(ctx, wrongTenant); err != nil || found {
-		t.Fatalf("lookup crossed the workspace boundary: %t, %v", found, err)
+	otherSession := ref
+	otherSession.SessionUUID = uuid.NewString()
+	if _, found, err := store.FindHarnessInput(ctx, otherSession); err != nil || found {
+		t.Fatalf("lookup crossed the session boundary: %t, %v", found, err)
 	}
-	if err := store.MarkHarnessUserInputPublished(ctx, wrongTenant); err != nil {
+	if err := store.MarkHarnessUserInputPublished(ctx, otherSession); err != nil {
 		t.Fatal(err)
 	}
 	execClaimTest(t, ctx, database, `UPDATE code_sessions SET status = 'initializing' WHERE session_uuid = $1`, ref.SessionUUID)

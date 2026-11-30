@@ -15,7 +15,7 @@ type HarnessWake struct {
 
 func (d *DB) HarnessResumeWork(ctx context.Context, ref HarnessTurnRef, kind string) (HarnessTask, bool, error) {
 	row, found, err := NewCloudHarnessMapper(d.mapperDB).FindResumeWork(ctx, ref, kind)
-	return row.task(), found, err
+	return row.task(ref), found, err
 }
 
 func (d *DB) ListReadyHarnessInputs(ctx context.Context, limit int) ([]HarnessWake, error) {

@@ -9,8 +9,6 @@ import (
 
 type harnessTurnRow struct {
 	UUID               string  `db:"uuid"`
-	OrganizationUUID   string  `db:"organization_uuid"`
-	WorkspaceUUID      string  `db:"workspace_uuid"`
 	SessionUUID        string  `db:"session_uuid"`
 	InputEventUUID     string  `db:"input_event_uuid"`
 	State              string  `db:"state"`
@@ -21,8 +19,6 @@ type harnessTurnRow struct {
 	TaskKind           string  `db:"task_kind"`
 	SubagentThreadUUID *string `db:"subagent_thread_uuid"`
 	DelegationToolUUID *string `db:"delegation_tool_uuid"`
-	DenyMessage        string  `db:"deny_message"`
-	Decision           string  `db:"decision"`
 	ResumeInputUUID    *string `db:"resume_input_uuid"`
 }
 
@@ -62,9 +58,14 @@ type harnessFinishParams struct {
 
 type harnessToolRow struct {
 	UUID               string  `db:"uuid"`
+	MessageID          string  `db:"message_id"`
+	CallIndex          int     `db:"call_index"`
 	CallID             string  `db:"call_id"`
 	Name               string  `db:"tool_name"`
 	Arguments          []byte  `db:"arguments"`
+	ApprovalRequired   bool    `db:"approval_required"`
+	Decision           string  `db:"decision"`
+	DenyMessage        string  `db:"deny_message"`
 	Result             *string `db:"result_text"`
 	Failed             bool    `db:"result_failed"`
 	DelegationToolUUID *string `db:"delegation_tool_uuid"`
@@ -80,11 +81,32 @@ type harnessTaskParams struct {
 	DelegationToolUUID *string
 }
 
-type harnessToolRecord struct {
-	Key       harnessThreadKey
-	MessageID string
-	TurnUUID  string
+type harnessToolInsertParams struct {
+	Key               harnessThreadKey
+	ExecutionTurnUUID string
+	TurnUUID          string
+	MessageID         string
+	CallIndex         int
+	ToolUUID          string
+	CallID            string
+	Name              string
+	Arguments         string
+	ApprovalRequired  bool
+}
+
+type harnessToolDecisionParams struct {
+	Ref         HarnessTurnRef
+	ToolUUID    string
+	Decision    string
+	DenyMessage string
+}
+
+type harnessResumeWaitingParams struct {
+	Ref       HarnessTurnRef
+	TaskUUID  string
 	ToolUUID  string
+	Kind      string
+	InputUUID string
 }
 
 type harnessToolResultParams struct {
@@ -102,8 +124,7 @@ type CloudHarnessMapper interface {
 	LockCurrentTurn(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	LockWaitingChoice(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	FindResumeWork(ctx context.Context, ref HarnessTurnRef, kind string) (harnessTurnRow, bool, error)
-	ResumeApproval(ctx context.Context, ref HarnessTurnRef, inputUUID, decision, denyMessage string) (int64, error)
-	ResumeChoice(ctx context.Context, ref HarnessTurnRef, taskUUID string) (int64, error)
+	ResumeWaitingTools(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
 	ParkTool(ctx context.Context, params harnessLeaseParams, toolUUID string) (int64, error)
 	ListReadyInputs(ctx context.Context, limit int) ([]harnessWakeRow, error)
 	MarkInputPublished(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
@@ -116,10 +137,13 @@ type CloudHarnessMapper interface {
 	StartModel(ctx context.Context, lease HarnessTurnLease) (int64, error)
 	LockModelLease(ctx context.Context, lease HarnessTurnLease) (int64, error)
 	Finish(ctx context.Context, params harnessFinishParams) (int64, error)
-	AttachTool(ctx context.Context, params harnessToolRecord) (int64, error)
+	InsertTool(ctx context.Context, params harnessToolInsertParams) (int64, error)
 	FindTool(ctx context.Context, ref HarnessTurnRef, toolUUID string) (harnessToolRow, bool, error)
 	ListTools(ctx context.Context, ref HarnessTurnRef) ([]harnessToolRow, error)
+	ListToolBatch(ctx context.Context, ref HarnessTurnRef, toolUUID string) ([]harnessToolRow, error)
 	CountExecutionTools(ctx context.Context, ref HarnessTurnRef, delegationToolUUID *string) (int, error)
+	DecideTool(ctx context.Context, params harnessToolDecisionParams) (int64, error)
 	FinishTool(ctx context.Context, params harnessToolResultParams) (int64, error)
 	AdvanceTask(ctx context.Context, params harnessTaskParams) (int64, error)
+	DeleteToolCalls(ctx context.Context, scope harnessConversationScope) error
 }

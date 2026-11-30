@@ -47,7 +47,7 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 		{Slug: "other", Models: db.LLMModels{{ID: "test", MaxOutputTokens: new(2048)}}},
 		{Slug: "selected", Models: db.LLMModels{{ID: "test", MaxOutputTokens: new(8192)}}},
 	})
-	config, err := resolveModelConfig(claim, catalog)
+	config, err := resolveModelConfig(claim, nil, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}

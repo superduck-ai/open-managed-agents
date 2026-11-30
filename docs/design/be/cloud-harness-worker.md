@@ -89,7 +89,7 @@ Cloud Harness 与 Brain 共用 Bash、Read、Write、Edit、Grep、Glob 的工�
 
 模型请求不再设置 `disable_parallel_tool_use`。模型完成时，网关在同一个事务内写入助手历史行与对应批次的全部 `harness_tool_calls` 记录，并将回合推进到首个待执行工具（或 `waiting_choice`）。当前 Worker 用每个调用各自稳定的工具 UUID 依次执行批次中的工具，单次工具结算后若同批次还有未完成工具则直接推进到下一个工具任务，直到批次全部完成后再进入下一次模型调用。沙箱结果未知时，向模型返回失败结果。重投按当前检查点复用原沙箱调用，不会重复执行已完成的前序工具。
 
-沙箱调用提交后给现有等待接口最多 1 秒。已完成的调用由当前 Worker 保存结果并推进同批次下一个工具或下一次模型调用。超时未完成时，PG 持久化 `waiting_tool` 和恢复输入 UUID、撤销租约，Worker 确认并结束当前投递。API 的输入维护循环每秒检查已结算的沙箱调用，等待 JetStream PubAck 后清除待发布标记。沙箱在挂起之前完成时，查询同样能发现终态。维护循环也负责补发已提交的选择响应。
+沙箱调用提交后给现有等待接口最多 1 秒。已完成的调用由当前 Worker 保存结果并推进同批次下一个工具或下一次模型调用。超时未完成时，PG 持久化 `waiting_tool` 和恢复输入 UUID、撤销租约，Worker 确认并结束当前投递。沙箱调用进入终态时，API 立即唤醒输入维护循环检查已结算的沙箱调用，等待 JetStream PubAck 后清除待发布标记；维护循环仍保留每秒定时扫描作为兜底，用于处理在挂起之前完成的竞态、瞬时发布失败重试以及已提交的选择响应补发。
 
 恢复 Worker 从 PostgreSQL 读取当前阶段和该助手消息批次的全部工具结果，按原调用顺序将所有 `ToolResult` 合入下一次模型请求（由 Fantasy 归并到同一条 Anthropic `user` 消息的 `tool_result` 块中）。公开工具结果及下一阶段引用在同一事务提交。模型成功时，以各工具稳定的 `<tool_uuid>:result` 标识把批次全部结果和新的助手消息一起写入历史。模型继续执行后，唤醒输入仍能定位当前回合及最新阶段。每个主回合及每次子线程委派在已执行工具数达到 16 后不再提供工具。
 
@@ -119,6 +119,15 @@ sequenceDiagram
         W->>N: 确认结果输入
     end
 ```
+
+## Skill 加载与 `skill` 工具
+
+Cloud Harness 对齐 DSH Brain 的 Skill 发现、策略校验与按需加载逻辑，并直接复用 Session 启动时已固定的 Filestore `/skills` 不可变快照与只读挂载（详见 [Managed Agent Skills Runtime](managed-agent-skills-runtime.md)）：
+
+- **工具暴露边界**：仅当当前执行线程（根 Session 或子线程）的 `AgentSnapshot` 配置了至少一个 skill 时，才向模型暴露 `skill` 工具；无 skill 时隐藏该工具、跳过目录请求，并在系统提示词中显式声明 `## Skills unavailable`（提示模型本会话未配置 skill 且不要搜索文件系统）。inline 子 Agent 继承父 Agent 的 `skills[]`，预定义子 Agent 使用自身快照中的 `skills[]`。`skill` 工具计入单回合 `HarnessMaxToolCalls = 16` 上限，不触发审批，也不发布公开的 `agent.tool_use` 与 `agent.tool_result` 事件。
+- **目录发现与持久化去重**：Worker 在普通模型步骤前通过租约鉴权的 `GET /v2/ccr-sessions/{code_session_id}/harness/turns/{turn_uuid}/skills` 读取当前线程可见的 skill 元数据与 `SKILL.md` YAML frontmatter（不含正文，不创建沙箱）。严格校验 kebab-case 名称、`/root/.claude/skills/<dir>/SKILL.md` 路径、重复 key、重名与 `disable-model-invocation` / `user-invocable` 布尔策略（拒绝不支持的 camelCase 变体字段）。过滤可被模型调用的条目后计算 SHA-256 摘要，并与当前可见对话历史中的最新 `skill-catalog` 消息比对；首次发现、目录读取失败降级为 `incomplete` 后恢复、上下文压缩后、或 `fresh_context: false` 子线程切换技能集时，向模型追加 `<system-reminder>` / `<available_skills>` 目录消息，并在 `worker/events` 完成帧中通过 `injected_messages` 与本步历史同事务写入 `harness_conversation_history`（`UserMessage.Source` 持久化在 `message_data` JSON 中，无需数据库迁移）。
+- **用户显式 `/<name>` 触发**：仅对根线程直接用户消息扫描空格边界的 `/<name>` 令牌（子线程委派、工具续跑、压缩续跑不扫描）；命中当前目录且 `user-invocable = true` 的 skill（包括 `disable-model-invocation: true`）时，通过 `?directory=<dir>` 加载完整 `SKILL.md` 并将渲染后的 `<skill_content>` 作为 `skill-invocation` 消息紧跟在目录之后注入。未知名称或 `user-invocable: false` 保持普通文本。
+- **`skill` 工具执行**：提交 `skill` 工具任务时网关直接返回 `succeeded`，跳过 `sandbox_tool_calls` 与沙箱创建；结算阶段服务端按当前租约线程快照读取目标 `SKILL.md`，校验 `model-invocable` 与名称一致性后按 Filestore 原文渲染 `<skill_content>`（包含 `/root/.claude/skills/<dir>` 资源基路径提示，不套用 64 KiB 沙箱输出截断）并写入 `harness_tool_calls`。附属参考文件由模型按需调用 `Read`/`Bash` 在沙箱只读挂载中读取。
 
 ## 用户选择
 

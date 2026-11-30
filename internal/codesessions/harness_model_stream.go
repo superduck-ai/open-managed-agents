@@ -53,14 +53,21 @@ const (
 	HarnessModelCompacted  HarnessModelNext = "compacted"
 )
 
+type HarnessInjectedMessage struct {
+	ID     string                     `json:"id"`
+	Text   string                     `json:"text"`
+	Source *harness.UserMessageSource `json:"source"`
+}
+
 type HarnessModelFinal struct {
-	Facts               HarnessModelFacts   `json:"facts"`
-	Blocks              []HarnessModelBlock `json:"blocks,omitempty"`
-	Calls               []harness.ToolCall  `json:"calls,omitempty"`
-	Next                HarnessModelNext    `json:"next,omitempty"`
-	Compact             bool                `json:"compact,omitempty"`
-	PreCompactionTokens int64               `json:"pre_compaction_tokens,omitempty"`
-	Summary             string              `json:"summary,omitempty"`
+	Facts               HarnessModelFacts        `json:"facts"`
+	Blocks              []HarnessModelBlock      `json:"blocks,omitempty"`
+	Calls               []harness.ToolCall       `json:"calls,omitempty"`
+	InjectedMessages    []HarnessInjectedMessage `json:"injected_messages,omitempty"`
+	Next                HarnessModelNext         `json:"next,omitempty"`
+	Compact             bool                     `json:"compact,omitempty"`
+	PreCompactionTokens int64                    `json:"pre_compaction_tokens,omitempty"`
+	Summary             string                   `json:"summary,omitempty"`
 }
 
 func (h *Handler) handleHarnessModelStream(w http.ResponseWriter, r *http.Request) {
@@ -197,6 +204,15 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		harnessCompact:             f.Compact,
 		harnessPreCompactionTokens: f.PreCompactionTokens,
 		harnessCompactionSummary:   f.Summary,
+	}
+	if len(f.InjectedMessages) > 0 {
+		result.harnessInjectedMessages = make([]harness.MessageWithID, 0, len(f.InjectedMessages))
+		for _, injected := range f.InjectedMessages {
+			result.harnessInjectedMessages = append(result.harnessInjectedMessages, harness.MessageWithID{
+				ID:      injected.ID,
+				Message: harness.UserMessage{Text: injected.Text, Source: injected.Source},
+			})
+		}
 	}
 	if len(f.Calls) > 0 {
 		result.ToolUseIDs = make([]string, 0, len(f.Calls))

@@ -13,7 +13,7 @@ func TestHarnessModelConfigurationRejectsMalformedSnapshots(t *testing.T) {
 		{CodeSession: db.CodeSession{Metadata: json.RawMessage(`{"config":{"append_system_prompt":42}}`)}},
 		{CodeSession: db.CodeSession{Metadata: json.RawMessage(`{}`)}, Subagent: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":""}`)}},
 	} {
-		if model, prompt, err := HarnessModelConfiguration(claim); err == nil || model != "" || prompt != "" {
+		if model, prompt, err := HarnessModelConfiguration(claim, nil); err == nil || model != "" || prompt != "" {
 			t.Fatalf("invalid configuration returned model %q, prompt %q, error %v", model, prompt, err)
 		}
 	}
@@ -31,6 +31,7 @@ func TestHarnessModelConfigurationLayers(t *testing.T) {
 		}}`)}
 	for _, tt := range []struct {
 		name      string
+		root      json.RawMessage
 		child     *db.SessionThread
 		model     string
 		platform  string
@@ -38,27 +39,28 @@ func TestHarnessModelConfigurationLayers(t *testing.T) {
 		omissions []string
 	}{
 		{
-			name: "root", model: "main-model", platform: "# Platform rules",
+			name: "root", root: json.RawMessage(`{"skills":[{"type":"custom","skill_id":"skill_pdf"}]}`),
+			model: "main-model", platform: "# Platform rules",
 			role:      "# Agent instructions\n\n  Root {{agent}} instructions.",
-			omissions: []string{"# Subagent rules", "Subagents are disabled for this session."},
+			omissions: []string{"# Subagent rules", "Subagents are disabled for this session.", "## Skills unavailable"},
 		},
 		{
 			name:  "specialist",
 			child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"researcher","model":{"id":"child-model"},"system":"Inspect files."}`)},
 			model: "child-model", platform: "# Subagent rules\n\nYou are subagent researcher.",
 			role:      "# Specialist instructions\n\nInspect files.",
-			omissions: []string{"# Agent instructions", "Root {{agent}} instructions.", "## Delegating to subagents", "AskUserQuestion"},
+			omissions: []string{"# Agent instructions", "Root {{agent}} instructions.", "## Delegating to subagents", "AskUserQuestion", "skills listed in the session catalog"},
 		},
 		{
 			name:  "inline",
-			child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"inspect","system":"  "}`)},
+			child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"inspect","system":"  ","skills":[{"type":"custom","skill_id":"skill_pdf"}]}`)},
 			model: "main-model", platform: "# Subagent rules\n\nYou are subagent inspect.",
-			omissions: []string{"# Agent instructions", "# Specialist instructions", "## Delegating to subagents"},
+			omissions: []string{"# Agent instructions", "# Specialist instructions", "## Delegating to subagents", "## Skills unavailable"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			claim := db.HarnessTurnClaim{CodeSession: code, Subagent: tt.child}
-			model, prompt, err := HarnessModelConfiguration(claim)
+			model, prompt, err := HarnessModelConfiguration(claim, tt.root)
 			if err != nil || model != tt.model {
 				t.Fatalf("got model %q, want %q, error %v", model, tt.model, err)
 			}
@@ -82,15 +84,21 @@ func TestHarnessModelConfigurationLayers(t *testing.T) {
 			if tt.child == nil && (!strings.Contains(prompt, "## Delegating to subagents") || !strings.Contains(prompt, "You cannot define inline agents.")) {
 				t.Fatal("root prompt lacks predefined-only delegation guidance")
 			}
+			if tt.name == "specialist" && !strings.Contains(prompt, "## Skills unavailable") {
+				t.Fatal("skill-less specialist prompt lacks unavailable skills guidance")
+			}
 		})
 	}
 }
 
 func TestHarnessModelConfigurationWithLegacyInstructionsAndDelegationDisabled(t *testing.T) {
 	claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Metadata: json.RawMessage(`{"config":{"custom_system_prompt":"Legacy instructions"}}`)}}
-	_, prompt, err := HarnessModelConfiguration(claim)
+	_, prompt, err := HarnessModelConfiguration(claim, json.RawMessage(`{"skills":[]}`))
 	if err != nil || !strings.Contains(prompt, "# Agent instructions\n\nLegacy instructions") ||
-		!strings.Contains(prompt, "Subagents are disabled for this session.") || strings.Contains(prompt, "## Delegating to subagents") {
+		!strings.Contains(prompt, "Subagents are disabled for this session.") ||
+		!strings.Contains(prompt, "## Skills unavailable") ||
+		strings.Contains(prompt, "## Delegating to subagents") ||
+		strings.Contains(prompt, "skills listed in the session catalog") {
 		t.Fatalf("unexpected legacy session prompt: %q, %v", prompt, err)
 	}
 }

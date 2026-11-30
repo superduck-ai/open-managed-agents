@@ -28,6 +28,7 @@ type Handler struct {
 	prepareEnvOAuth           func(context.Context, db.VaultCredential) error
 	resolveEnvOAuthCredential func(context.Context, db.VaultCredential) (vaults.EnvOAuthProviderSnapshot, error)
 	toolCallNotifications     *nats.Conn
+	harnessWake               chan struct{}
 	cfg                       config.Config
 	db                        *db.DB
 	service                   *Service
@@ -91,6 +92,7 @@ func NewHandler(cfg config.Config, service *Service, sandboxTimeoutExtender Sand
 	}
 	logger = logging.LoggerOrDefault(logger)
 	handler := &Handler{
+		harnessWake:            make(chan struct{}, 1),
 		cfg:                    cfg,
 		db:                     service.db,
 		service:                service,

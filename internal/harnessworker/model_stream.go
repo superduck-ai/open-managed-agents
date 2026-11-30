@@ -130,9 +130,10 @@ func (s *workerModelStream) finish(final codesessions.HarnessModelFinal) error {
 	return s.encoder.Encode(codesessions.HarnessModelFrame{Type: codesessions.HarnessModelFinish, Result: &final})
 }
 
-func (s *workerModelStream) commit(facts codesessions.HarnessModelFacts, transition cloudharness.Transition, compact bool, preCompactionTokens int64) error {
+func (s *workerModelStream) commit(facts codesessions.HarnessModelFacts, transition cloudharness.Transition, injected []codesessions.HarnessInjectedMessage, compact bool, preCompactionTokens int64) error {
 	final := codesessions.HarnessModelFinal{
 		Facts:               facts,
+		InjectedMessages:    injected,
 		Compact:             compact,
 		PreCompactionTokens: preCompactionTokens,
 	}
@@ -214,7 +215,7 @@ func (e *workerEventStream) finishAndWait(final codesessions.HarnessModelFinal) 
 	return errors.Join(finishErr, <-e.done)
 }
 
-func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, token string, config modelConfig, tools []fantasy.Tool, history []cloudharness.Message, inputs []cloudharness.StepInput) error {
+func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, token string, config modelConfig, tools []fantasy.Tool, history []cloudharness.Message, inputs []cloudharness.StepInput, injected []codesessions.HarnessInjectedMessage) error {
 	events := w.startModelEventStream(ctx, claim, token)
 	defer events.close()
 
@@ -263,7 +264,7 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 		},
 		CommitModel: func(_ context.Context, transition cloudharness.Transition) error {
 			finalized = true
-			finishErr := events.stream.commit(facts, transition, compact, preCompactionTokens)
+			finishErr := events.stream.commit(facts, transition, injected, compact, preCompactionTokens)
 			_ = events.writer.Close()
 			return errors.Join(finishErr, <-events.done)
 		},

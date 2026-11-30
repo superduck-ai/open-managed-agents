@@ -10,7 +10,28 @@ type Input interface {
 	stepInput()
 }
 
-type UserMessage struct{ Text string }
+const (
+	MessageSourceSkillCatalog    = "skill-catalog"
+	MessageSourceSkillInvocation = "skill-invocation"
+)
+
+type SkillCatalogEntry struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+type UserMessageSource struct {
+	Kind       string              `json:"kind"`
+	Name       string              `json:"name,omitempty"`
+	Update     bool                `json:"update,omitempty"`
+	Incomplete bool                `json:"incomplete,omitempty"`
+	Entries    []SkillCatalogEntry `json:"entries,omitempty"`
+}
+
+type UserMessage struct {
+	Text   string
+	Source *UserMessageSource
+}
 
 type ChoiceResponse struct{}
 

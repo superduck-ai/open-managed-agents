@@ -232,6 +232,7 @@ func validHarnessTools(result ModelRequestResult) bool {
 			if _, err := sessioncontract.ParseHarnessChoiceQuestion(tool.Input); err != nil {
 				return false
 			}
+		case sessioncontract.HarnessSkillTool:
 		default:
 			if !isHarnessDelegationTool(tool.Name) && !isSandboxToolName(managedAgentToolName(tool.Name)) {
 				return false

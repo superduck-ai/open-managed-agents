@@ -54,13 +54,28 @@ func HarnessExecutionTools(session db.Session, claim db.HarnessTurnClaim) ([]san
 		if err != nil {
 			return nil, err
 		}
-		return slices.DeleteFunc(childTools, func(tool sandboxtools.Definition) bool {
+		tools := slices.DeleteFunc(childTools, func(tool sandboxtools.Definition) bool {
 			return !slices.ContainsFunc(parentTools, func(parent sandboxtools.Definition) bool { return parent.Name == tool.Name })
-		}), nil
+		})
+		hasSkills, err := AgentSnapshotHasSkills(claim.Subagent.AgentSnapshot)
+		if err != nil {
+			return nil, err
+		}
+		if hasSkills {
+			tools = append(tools, HarnessSkillToolDefinition())
+		}
+		return tools, nil
 	}
 	tools, err := HarnessModelTools(session)
 	if err != nil {
 		return nil, err
+	}
+	hasSkills, err := AgentSnapshotHasSkills(session.AgentSnapshot)
+	if err != nil {
+		return nil, err
+	}
+	if hasSkills {
+		tools = append(tools, HarnessSkillToolDefinition())
 	}
 	config, err := harnessSubagentConfig(claim.CodeSession)
 	if err != nil || config == nil {
@@ -159,6 +174,7 @@ func harnessInlineSnapshot(parent json.RawMessage, name string) (json.RawMessage
 		Name   string          `json:"name"`
 		Model  json.RawMessage `json:"model"`
 		Tools  json.RawMessage `json:"tools"`
+		Skills json.RawMessage `json:"skills,omitempty"`
 		System string          `json:"system"`
 	}
 	if err := json.Unmarshal(parent, &snapshot); err != nil {

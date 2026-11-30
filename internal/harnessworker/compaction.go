@@ -35,7 +35,11 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return fmt.Errorf("load harness model catalog: %w", err)
 	}
-	modelCfg, err := resolveModelConfig(claim, catalog)
+	session, err := w.loadHarnessSession(ctx, claim.Lease.Ref)
+	if err != nil {
+		return err
+	}
+	modelCfg, err := resolveModelConfig(claim, session.AgentSnapshot, catalog)
 	if err != nil {
 		return err
 	}

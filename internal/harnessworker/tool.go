@@ -93,15 +93,18 @@ func delegationID(tool db.HarnessTool) string {
 	return *tool.DelegationToolUUID
 }
 
-func (w *Worker) modelTools(ctx context.Context, claim db.HarnessTurnClaim) ([]fantasy.Tool, error) {
-	ref := claim.Lease.Ref
+func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) (db.Session, error) {
 	session, found, err := w.database.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
 	if err != nil {
-		return nil, err
+		return db.Session{}, err
 	}
 	if !found || session.OrganizationUUID != ref.OrganizationUUID {
-		return nil, db.ErrNotFound
+		return db.Session{}, db.ErrNotFound
 	}
+	return session, nil
+}
+
+func (w *Worker) modelTools(session db.Session, claim db.HarnessTurnClaim) ([]fantasy.Tool, error) {
 	allowed, err := codesessions.HarnessExecutionTools(session, claim)
 	if err != nil {
 		return nil, err

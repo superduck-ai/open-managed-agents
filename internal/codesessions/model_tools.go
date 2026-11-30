@@ -3,14 +3,18 @@ package codesessions
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 func (s *Service) modelToolUsePayloads(ctx context.Context, request *ModelRequest, tools []ModelRequestToolUse, at time.Time, completion *harness.Transition) ([]json.RawMessage, error) {
-	if len(tools) == 0 {
+	if !slices.ContainsFunc(tools, func(tool ModelRequestToolUse) bool {
+		return tool.Name != sessioncontract.HarnessSkillTool
+	}) {
 		return nil, nil
 	}
 	external, err := s.selfHostedCodeSession(ctx, request.CodeSessionID)
@@ -20,6 +24,9 @@ func (s *Service) modelToolUsePayloads(ctx context.Context, request *ModelReques
 	var payloads []json.RawMessage
 	var approvalIDs []harness.ToolCallID
 	for _, tool := range tools {
+		if tool.Name == sessioncontract.HarnessSkillTool {
+			continue
+		}
 		if request.toolThreadID != "" && isDelegationTool(tool.Name) {
 			continue
 		}

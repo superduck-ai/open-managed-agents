@@ -12,18 +12,36 @@ import (
 
 type HarnessInputSenderFactory func(db.Session) cloudharness.InputSender
 
+func (h *Handler) triggerHarnessWake() {
+	if h.harnessWake == nil {
+		return
+	}
+	select {
+	case h.harnessWake <- struct{}{}:
+	default:
+	}
+}
+
 func (h *Handler) RunHarnessInputMaintenance(ctx context.Context) {
 	if h.service.harnessInputs == nil {
 		return
 	}
-	ticker := time.NewTicker(time.Second)
+	h.runHarnessInputMaintenance(ctx, time.Second, h.publishReadyHarnessInputs, h.publishUnpublishedHarnessInputs)
+}
+
+func (h *Handler) runHarnessInputMaintenance(ctx context.Context, interval time.Duration, publishReady, publishUnpublished func(context.Context) error) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-h.harnessWake:
+			if err := publishReady(ctx); err != nil {
+				h.logger.WarnContext(ctx, "harness input publication failed", "error", err)
+			}
 		case <-ticker.C:
-			if err := errors.Join(h.publishReadyHarnessInputs(ctx), h.publishUnpublishedHarnessInputs(ctx)); err != nil {
+			if err := errors.Join(publishReady(ctx), publishUnpublished(ctx)); err != nil {
 				h.logger.WarnContext(ctx, "harness input publication failed", "error", err)
 			}
 		}

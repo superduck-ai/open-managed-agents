@@ -34,3 +34,31 @@ func TestHarnessConversationCodecRoundTripsMultipleCallsAndLegacySingleCall(t *t
 		t.Fatalf("legacy decode = %#v, %v, want %#v", gotLegacy, err, wantLegacy)
 	}
 }
+
+func TestHarnessConversationCodecRoundTripsUserMessageSource(t *testing.T) {
+	cases := []harness.UserMessage{
+		{Text: "plain input"},
+		{
+			Text: "<system-reminder>\n<available_skills>\n- `pdf`: Read PDF\n</available_skills>\n</system-reminder>",
+			Source: &harness.UserMessageSource{
+				Kind:    harness.MessageSourceSkillCatalog,
+				Update:  true,
+				Entries: []harness.SkillCatalogEntry{{Name: "pdf", Description: "Read PDF"}},
+			},
+		},
+		{
+			Text:   "<skill_content name=\"pdf\">body</skill_content>",
+			Source: &harness.UserMessageSource{Kind: harness.MessageSourceSkillInvocation, Name: "pdf"},
+		},
+	}
+	for _, original := range cases {
+		encoded, err := encodeHarnessMessage(original)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := decodeHarnessMessage(encoded)
+		if err != nil || !reflect.DeepEqual(decoded, original) {
+			t.Fatalf("round-trip = %#v, %v, want %#v", decoded, err, original)
+		}
+	}
+}

@@ -15,6 +15,7 @@ const HarnessInputMaxBytes = 512 << 10
 const HarnessToolResultMaxBytes = 64 << 10
 
 const HarnessAskUserQuestion = "AskUserQuestion"
+const HarnessSkillTool = "skill"
 
 type HarnessToolResult struct {
 	Text   string `json:"text"`

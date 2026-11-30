@@ -64,6 +64,7 @@ type ModelRequestResult struct {
 	UpstreamRequestID          string
 	ErrorType                  string
 	harnessNext                HarnessModelNext
+	harnessInjectedMessages    []harness.MessageWithID
 	harnessCompact             bool
 	harnessPreCompactionTokens int64
 	harnessCompactionSummary   string
@@ -234,6 +235,9 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 				commit = &db.HarnessModelCompletion{CompactionSummary: result.harnessCompactionSummary}
 			}
 		} else {
+			if err := validateHarnessInjectedMessages(result.harnessInjectedMessages); err != nil {
+				return err
+			}
 			if err := s.validateHarnessModelTools(ctx, request, &result); err != nil {
 				return err
 			}
@@ -273,6 +277,7 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 		commit = &db.HarnessModelCompletion{
 			Message:             assistant,
 			Pending:             completion.Pending,
+			InjectedMessages:    result.harnessInjectedMessages,
 			Compact:             result.harnessCompact,
 			PreCompactionTokens: result.harnessPreCompactionTokens,
 		}
@@ -319,6 +324,50 @@ func (s *Service) validateHarnessModelTools(ctx context.Context, request *ModelR
 		return isHarnessDelegationTool(tool.Name) || tool.Name == sessioncontract.HarnessAskUserQuestion
 	}) {
 		result.ErrorType = "invalid_response"
+	}
+	if result.ErrorType == "" && slices.ContainsFunc(result.ToolUses, func(tool ModelRequestToolUse) bool {
+		return tool.Name == sessioncontract.HarnessSkillTool
+	}) {
+		hasSkills, err := s.harnessRequestHasSkills(ctx, request)
+		if err != nil {
+			return err
+		}
+		if !hasSkills {
+			result.ErrorType = "invalid_response"
+		}
+	}
+	return nil
+}
+
+func (s *Service) harnessRequestHasSkills(ctx context.Context, request *ModelRequest) (bool, error) {
+	if request.harnessLease == nil {
+		return false, nil
+	}
+	snapshot, _, err := harnessThreadAgentSnapshot(ctx, s.db, *request.harnessLease)
+	if err != nil {
+		return false, err
+	}
+	return AgentSnapshotHasSkills(snapshot)
+}
+
+func validateHarnessInjectedMessages(messages []harness.MessageWithID) error {
+	for _, entry := range messages {
+		if entry.ID == "" {
+			return fmt.Errorf("%w: injected message requires an id", ErrProtocol)
+		}
+		user, ok := entry.Message.(harness.UserMessage)
+		if !ok || user.Text == "" || user.Source == nil {
+			return fmt.Errorf("%w: injected message requires user text and source", ErrProtocol)
+		}
+		switch user.Source.Kind {
+		case harness.MessageSourceSkillCatalog:
+		case harness.MessageSourceSkillInvocation:
+			if !IsHarnessSkillName(user.Source.Name) {
+				return fmt.Errorf("%w: invalid injected skill invocation name", ErrProtocol)
+			}
+		default:
+			return fmt.Errorf("%w: unsupported injected message source", ErrProtocol)
+		}
 	}
 	return nil
 }

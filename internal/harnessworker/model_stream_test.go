@@ -85,7 +85,7 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
 		CodeSession: db.CodeSession{ExternalID: "test", Model: "test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
 	catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "default", Models: db.LLMModels{{ID: "test"}}}})
-	config, err := resolveModelConfig(claim, catalog)
+	config, err := resolveModelConfig(claim, nil, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 		result,
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: result}}
-	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, history, []cloudharness.StepInput{input}); err != nil {
+	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, history, []cloudharness.StepInput{input}, nil); err != nil {
 		t.Fatal(err)
 	}
 	received := <-frames
@@ -168,13 +168,13 @@ func TestHarnessWorkerStreamsMultipleToolCalls(t *testing.T) {
 	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
 		CodeSession: db.CodeSession{ExternalID: "test", Model: "test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
 	catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "default", Models: db.LLMModels{{ID: "test"}}}})
-	config, err := resolveModelConfig(claim, catalog)
+	config, err := resolveModelConfig(claim, nil, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
 	user := cloudharness.UserMessage{Text: "Read both."}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
-	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}); err != nil {
+	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil); err != nil {
 		t.Fatal(err)
 	}
 	received := <-frames

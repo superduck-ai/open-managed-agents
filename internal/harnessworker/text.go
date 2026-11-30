@@ -2,6 +2,7 @@ package harnessworker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -31,16 +32,20 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 			return err
 		}
 	}
+	session, err := w.loadHarnessSession(ctx, claim.Lease.Ref)
+	if err != nil {
+		return err
+	}
 	var available []fantasy.Tool
 	if toolCount < db.HarnessMaxToolCalls {
-		available, err = w.modelTools(ctx, claim)
+		available, err = w.modelTools(session, claim)
 		if err != nil {
 			return err
 		}
 	}
 	conversation := w.database.HarnessConversation(claim.Lease)
 	threadID := inputs[0].Message.GroupID
-	history, _, _, err := conversation.LoadHistoryWithAncestors(ctx, threadID)
+	history, summaryUpTo, _, err := conversation.LoadHistoryWithAncestors(ctx, threadID)
 	if err != nil {
 		return err
 	}
@@ -57,15 +62,30 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 			history = append(history, message)
 		}
 	}
+	injected, err := w.prepareSkillInjections(ctx, session, claim, token, history, summaryUpTo, inputs)
+	if err != nil {
+		return err
+	}
+	var pendingInjected []codesessions.HarnessInjectedMessage
+	for _, item := range injected {
+		present, err := conversation.HasMessageID(ctx, threadID, item.ID)
+		if err != nil {
+			return err
+		}
+		if !present {
+			history = append(history, cloudharness.UserMessage{Text: item.Text, Source: item.Source})
+			pendingInjected = append(pendingInjected, item)
+		}
+	}
 	catalog, err := llmproviders.LoadCatalog(ctx, w.database, claim.Lease.Ref.OrganizationUUID)
 	if err != nil {
 		return fmt.Errorf("load harness model catalog: %w", err)
 	}
-	model, err := resolveModelConfig(claim, catalog)
+	model, err := resolveModelConfig(claim, session.AgentSnapshot, catalog)
 	if err != nil {
 		return err
 	}
-	return w.runModelStream(ctx, claim, token, model, available, history, inputs)
+	return w.runModelStream(ctx, claim, token, model, available, history, inputs, pendingInjected)
 }
 
 func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, delivery deliveryEnvelope) ([]cloudharness.StepInput, int, error) {
@@ -126,8 +146,8 @@ type modelConfig struct {
 	contextWindow   int64
 }
 
-func resolveModelConfig(claim db.HarnessTurnClaim, catalog llmproviders.Catalog) (modelConfig, error) {
-	modelID, prompt, err := codesessions.HarnessModelConfiguration(claim)
+func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage, catalog llmproviders.Catalog) (modelConfig, error) {
+	modelID, prompt, err := codesessions.HarnessModelConfiguration(claim, rootSnapshot)
 	if err != nil {
 		return modelConfig{}, err
 	}

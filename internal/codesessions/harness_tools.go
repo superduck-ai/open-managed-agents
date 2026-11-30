@@ -167,7 +167,7 @@ func (h *Handler) handleHarnessToolSubmit(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	if isHarnessDelegationTool(tool.Name) {
+	if isHarnessDelegationTool(tool.Name) || tool.Name == sessioncontract.HarnessSkillTool {
 		writeToolCallJSON(w, http.StatusOK, struct {
 			State string `json:"state"`
 		}{State: "succeeded"})
@@ -237,6 +237,13 @@ func (h *Handler) completeHarnessTool(ctx context.Context, scope db.SandboxToolC
 		return db.ErrNotFound
 	}
 	var result sessioncontract.HarnessToolResult
+	if tool.Name == sessioncontract.HarnessSkillTool {
+		result, err = h.harnessSkillOutcome(ctx, code, lease, tool)
+		if err != nil {
+			return err
+		}
+		return sink.PublishHarnessToolResult(ctx, code, lease, tool.UUID, result, nil)
+	}
 	if isHarnessDelegationTool(tool.Name) {
 		var started bool
 		result, started, err = h.harnessDelegationOutcome(ctx, code, lease, tool)

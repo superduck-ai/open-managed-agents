@@ -2,6 +2,7 @@ package codesessions
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"testing"
@@ -128,5 +129,62 @@ func TestToolCallNotificationsTargetOnlyInterestedWaiters(t *testing.T) {
 	}
 	if subjects[0] != "oma.cs.code.calls" || subjects[1] != "oma.tc.call.done" {
 		t.Fatalf("subjects=%v", subjects)
+	}
+}
+
+func TestNotifyToolCallTriggersHarnessWakeOnlyForTerminalStates(t *testing.T) {
+	handler := &Handler{harnessWake: make(chan struct{}, 1), logger: slog.New(slog.DiscardHandler)}
+	for _, state := range []string{"pending", "dispatched", "running", "cancel_requested", "finalizing"} {
+		handler.notifyToolCall(db.SandboxToolCall{UUID: "call", CodeSessionUUID: "code", State: state})
+		select {
+		case <-handler.harnessWake:
+			t.Fatalf("non-terminal state %q triggered harness wake", state)
+		default:
+		}
+	}
+	for _, state := range []string{"succeeded", "failed", "cancelled", "expired", "lost"} {
+		handler.notifyToolCall(db.SandboxToolCall{UUID: "call", CodeSessionUUID: "code", State: state})
+		handler.notifyToolCall(db.SandboxToolCall{UUID: "call-2", CodeSessionUUID: "code", State: state})
+		select {
+		case <-handler.harnessWake:
+		default:
+			t.Fatalf("terminal state %q did not trigger harness wake", state)
+		}
+	}
+}
+
+func TestRunHarnessInputMaintenanceWakesImmediatelyOnToolCompletion(t *testing.T) {
+	handler := &Handler{harnessWake: make(chan struct{}, 1), logger: slog.New(slog.DiscardHandler)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ready := make(chan struct{}, 2)
+	unpublished := make(chan struct{}, 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.runHarnessInputMaintenance(ctx, time.Hour, func(context.Context) error {
+			ready <- struct{}{}
+			return nil
+		}, func(context.Context) error {
+			unpublished <- struct{}{}
+			return nil
+		})
+	}()
+	handler.notifyToolCall(db.SandboxToolCall{UUID: "call", CodeSessionUUID: "code", State: "succeeded"})
+	select {
+	case <-ready:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("harness maintenance did not wake immediately after tool completion")
+	}
+	select {
+	case <-unpublished:
+		t.Fatal("tool completion wake unexpectedly scanned unpublished user inputs")
+	default:
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("harness maintenance did not exit after cancellation")
 	}
 }

@@ -121,17 +121,23 @@ func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.C
 	if !found || session.OrganizationUUID != lease.Ref.OrganizationUUID {
 		return db.ErrNotFound
 	}
-	events, err := h.sessionEventsFromCodeSessionPayload(ctx, session, codeSession.ExternalID, payload, time.Now().UTC())
-	if err != nil {
-		return err
-	}
-	events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)
-	if err != nil {
-		return err
+	var events []db.SessionEvent
+	if len(payload) > 0 {
+		events, err = h.sessionEventsFromCodeSessionPayload(ctx, session, codeSession.ExternalID, payload, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)
+		if err != nil {
+			return err
+		}
 	}
 	events, err = h.db.FinishHarnessTool(ctx, session.ExternalID, lease, taskUUID, result, events)
 	if err != nil {
 		return err
+	}
+	if len(events) == 0 {
+		return nil
 	}
 	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
 	if err != nil {

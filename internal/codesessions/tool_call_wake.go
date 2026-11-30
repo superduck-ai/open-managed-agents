@@ -57,6 +57,9 @@ func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time
 }
 
 func (h *Handler) notifyToolCall(call db.SandboxToolCall) {
+	if toolCallDone(call.State) {
+		h.triggerHarnessWake()
+	}
 	if h.toolCallNotifications == nil {
 		return
 	}

@@ -62,6 +62,7 @@ type HarnessModelCompletion struct {
 	Message             harness.AssistantMessage
 	Pending             harness.Work
 	UserText            string
+	InjectedMessages    []harness.MessageWithID
 	Compact             bool
 	PreCompactionTokens int64
 	CompactionSummary   string

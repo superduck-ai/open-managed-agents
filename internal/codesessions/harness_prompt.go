@@ -22,13 +22,14 @@ type harnessSystemPromptData struct {
 	SubagentName      string
 	DelegationEnabled bool
 	InlineAgents      bool
+	SkillsEnabled     bool
 	Environment       string
 	Instructions      string
 	WorkDir           string
 	MemoryCatalog     string
 }
 
-func HarnessModelConfiguration(claim db.HarnessTurnClaim) (string, string, error) {
+func HarnessModelConfiguration(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage) (string, string, error) {
 	var metadata struct {
 		Config managedAgentRuntimeConfigSchema `json:"config"`
 	}
@@ -38,9 +39,18 @@ func HarnessModelConfiguration(claim db.HarnessTurnClaim) (string, string, error
 	}
 	config := metadata.Config
 	model, instructions := code.Model, cmp.Or(config.SystemPrompt, config.CustomSystemPrompt)
+	skillsEnabled := len(config.RuntimeSkills) > 0
+	if claim.Subagent == nil && len(rootSnapshot) > 0 {
+		var err error
+		skillsEnabled, err = AgentSnapshotHasSkills(rootSnapshot)
+		if err != nil {
+			return "", "", err
+		}
+	}
 	data := harnessSystemPromptData{
 		DelegationEnabled: config.Subagents != nil,
 		InlineAgents:      config.Subagents != nil && config.Subagents.InlineAgents,
+		SkillsEnabled:     skillsEnabled,
 		Environment:       strings.TrimSpace(config.AppendSystemPrompt),
 		WorkDir:           code.WorkDir,
 		MemoryCatalog:     strings.TrimSpace(config.MemoryCatalogPrompt),
@@ -54,8 +64,13 @@ func HarnessModelConfiguration(claim db.HarnessTurnClaim) (string, string, error
 		if err != nil {
 			return "", "", err
 		}
+		childSkills, err := AgentSnapshotHasSkills(claim.Subagent.AgentSnapshot)
+		if err != nil {
+			return "", "", err
+		}
 		model, instructions = cmp.Or(definition.Model, model), definition.SystemPrompt
 		data.SubagentName = definition.Name
+		data.SkillsEnabled = childSkills
 	}
 	data.Instructions = strings.TrimRightFunc(instructions, unicode.IsSpace)
 	prompt, err := renderHarnessPrompt("harness_system.md.tpl", data)

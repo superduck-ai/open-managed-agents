@@ -71,6 +71,8 @@ flowchart LR
 
 Brain 每个 Agent 独立注册 OMA provider 和 DSH consumer。目录读取失败作为不完整发现重试；正文读取失败作为工具失败返回。YAML frontmatter 的调用策略由 provider 解析，consumer 强制执行模型与用户入口策略。同一 Agent 下出现相同名称时拒绝建立可调用目录，不按顺序静默选择。版本固定、只读挂载和对象保留规则不变。原生 `skill` 加载调用与结果仅保留在 DSH 历史，不投影为公开 `agent_toolset_20260401` 的工具结果；附属文件的真实 Read/Bash 等公开调用与结果仍正常保留。会话目录与 Skill 正文结果进入 DSH 历史，恢复与压缩后的目录重建由原生 consumer 处理。具体提示词规则见 [Agent 系统提示词](agent-system-prompt.md)。
 
+Cloud Harness 复用同一套 `sessionSkillDocuments` 读取与快照边界：Worker 通过租约鉴权的 `GET /v2/ccr-sessions/{code_session_id}/harness/turns/{turn_uuid}/skills` 完成目录发现与用户显式 `/<name>` 加载，服务端在工具结算阶段直接读取 Filestore 原文执行 `skill` 工具调用并按同一规则隐藏公开工具事件，详见 [云端 Harness Worker](cloud-harness-worker.md)。
+
 ## 虚拟目录合同
 
 Filestore 对外呈现的是 archive 成员，而不是 zip 文件本身：

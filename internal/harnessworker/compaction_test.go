@@ -24,7 +24,7 @@ func TestResolveModelConfigReadsContextWindow(t *testing.T) {
 	catalog := llmproviders.NewCatalog([]db.LLMProvider{
 		{Slug: "selected", Models: db.LLMModels{{ID: "test", ContextWindow: new(128_000), MaxOutputTokens: new(8192)}}},
 	})
-	cfg, err := resolveModelConfig(claim, catalog)
+	cfg, err := resolveModelConfig(claim, nil, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func TestResolveModelConfigReadsContextWindow(t *testing.T) {
 	defaultCatalog := llmproviders.NewCatalog([]db.LLMProvider{
 		{Slug: "selected", Models: db.LLMModels{{ID: "test"}}},
 	})
-	defaultCfg, err := resolveModelConfig(claim, defaultCatalog)
+	defaultCfg, err := resolveModelConfig(claim, nil, defaultCatalog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestRunModelStreamFlagsAutoCompactionFromUsageAndFallback(t *testing.T) {
 			cfg := modelConfig{id: "test", prompt: "Work.", maxOutputTokens: 1024, contextWindow: tc.contextWindow}
 			msg := cloudharness.UserMessage{Text: tc.historyText}
 			input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: msg}}
-			if err := worker.runModelStream(t.Context(), claim, "tok", cfg, nil, []cloudharness.Message{msg}, []cloudharness.StepInput{input}); err != nil {
+			if err := worker.runModelStream(t.Context(), claim, "tok", cfg, nil, []cloudharness.Message{msg}, []cloudharness.StepInput{input}, nil); err != nil {
 				t.Fatal(err)
 			}
 			received := <-frames

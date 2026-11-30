@@ -589,10 +589,11 @@ func (h *Handler) renewSandboxTimeout(ctx context.Context, sandbox db.Environmen
 	if sandbox.ProviderSandboxID == nil || strings.TrimSpace(*sandbox.ProviderSandboxID) == "" {
 		return errors.New("active sandbox is missing provider sandbox id")
 	}
+	renewedAt := time.Now()
 	if err := h.sandboxTimeoutExtender.SetTimeout(ctx, *sandbox.ProviderSandboxID, h.cfg.E2B.SandboxTimeout); err != nil {
 		return fmt.Errorf("set provider sandbox timeout: %w", err)
 	}
-	h.sandboxRenewals.record(*sandbox.ProviderSandboxID, time.Now(), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+	h.sandboxRenewals.record(*sandbox.ProviderSandboxID, renewedAt, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
 	return nil
 }
 

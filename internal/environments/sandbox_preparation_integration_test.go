@@ -188,7 +188,7 @@ func TestSandboxPreparationDoesNotRenewTerminalOwners(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := runner.renewSandboxPreparation(t.Context(), record, work, "preparation-fixture", provider.ttl)
+			err := runner.checkSandboxPreparation(t.Context(), record, work, "preparation-fixture")
 			if !errors.Is(err, db.ErrInvalidState) || provider.renewals != 0 {
 				t.Fatalf("terminal owner renewed: error=%v renewals=%d", err, provider.renewals)
 			}
@@ -298,7 +298,7 @@ func TestSandboxPreparationExpiredAttemptIsRetired(t *testing.T) {
 	}
 	provider := &preparationTestProvider{ttl: time.Minute, expires: time.Now().Add(time.Minute)}
 	runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil)}
-	_, err := runner.EnsureSessionSandbox(t.Context(), db.CodeSession{ExternalID: "cse_preparation", OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID, EnvironmentExternalID: work.EnvironmentExternalID, SessionUUID: work.SessionUUID})
+	_, _, err := runner.EnsureSessionSandbox(t.Context(), db.CodeSession{ExternalID: "cse_preparation", OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID, EnvironmentExternalID: work.EnvironmentExternalID, SessionUUID: work.SessionUUID})
 	if !errors.Is(err, db.ErrInvalidState) {
 		t.Fatalf("expired attempt: %v", err)
 	}
@@ -308,5 +308,59 @@ func TestSandboxPreparationExpiredAttemptIsRetired(t *testing.T) {
 	}
 	if state != "failed" || provider.renewals != 0 {
 		t.Fatalf("expired creating attempt kept alive: state=%s renewals=%d", state, provider.renewals)
+	}
+}
+
+func TestEnsureSessionSandboxDoesNotRenewCreatedSandbox(t *testing.T) {
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	scope := "organization"
+	if _, err := database.CreateEnvironment(t.Context(), db.Environment{UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID, OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID, CreatedByAPIKeyUUID: uuid.NewV4().String(), Name: "preparation", Config: []byte(`{}`), Metadata: []byte(`{}`), Scope: &scope, Provider: "e2b", ResolvedTemplate: "fixture", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	provider := &preparationTestProvider{ttl: time.Minute}
+	cfg := config.Config{}
+	cfg.E2B.SandboxTimeout = provider.ttl
+	runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
+	sandbox, timeoutAt, err := runner.EnsureSessionSandbox(t.Context(), db.CodeSession{ExternalID: "cse_preparation", OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID, EnvironmentExternalID: work.EnvironmentExternalID, SessionUUID: work.SessionUUID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.mu.Lock()
+	defer provider.mu.Unlock()
+	if provider.renewals != 0 || !timeoutAt.Equal(sandbox.CreatedAt) || sandbox.State != "running" {
+		t.Fatalf("created sandbox renewals=%d timeoutAt=%s createdAt=%s state=%s", provider.renewals, timeoutAt, sandbox.CreatedAt, sandbox.State)
+	}
+}
+
+func TestSandboxPreparationInitialCheckRenewsOnlyAfterRenewalWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		age      time.Duration
+		renewals int
+	}{
+		{name: "fresh", renewals: 0},
+		{name: "stale", age: 30 * time.Second, renewals: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := preparationTestDatabase(t)
+			work := preparationTestWork(t, database)
+			provider := &preparationTestProvider{ttl: time.Minute, expires: time.Now().Add(time.Minute)}
+			cfg := config.Config{}
+			cfg.E2B.SandboxTimeout = provider.ttl
+			runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
+			record := preparationTestSandbox(t, database, work)
+			record.CreatedAt = time.Now().Add(-tc.age)
+			_, stop, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop()
+			provider.mu.Lock()
+			defer provider.mu.Unlock()
+			if provider.renewals != tc.renewals {
+				t.Fatalf("initial renewals = %d, want %d", provider.renewals, tc.renewals)
+			}
+		})
 	}
 }

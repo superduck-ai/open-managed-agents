@@ -349,29 +349,12 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 		*work = updatedWork
 	}
 
-	proceed, err := r.prepareSandboxManagerAndPackages(ctx, run, env, record, work, providerSandboxID, preinstalled, preparation != nil)
+	proceed, err := r.prepareSandboxRuntime(ctx, runtimeCtx, run, env, record, work, providerSandboxID, preinstalled, preparation)
 	if err != nil {
 		return true, err
 	}
 	if !proceed {
 		return true, nil
-	}
-
-	// Cloud Session Managed Agent 使用五个固定 Filestore 挂载，外加本次
-	// attach 的 memory store。必须等 rclone ready 且 MEMORY.md 写好后才能
-	// 继续，确保 Claude 启动时 uploads、outputs、transcripts、tool_results、
-	// skills 和记忆目录已经可用。
-	ctx = run.begin(ctx, "filestore")
-	if preparation != nil {
-		rcloneLaunch, err := r.prepareRcloneFilestoreLaunch(ctx, preparation.Session, record.UUID, preparation.MemoryMounts)
-		if err != nil {
-			r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
-			return true, fmt.Errorf("prepare rclone-filestore launch: %w", err)
-		}
-		if err := r.startManagedAgentSessionFilesystem(ctx, runtimeCtx, providerSandboxID, rcloneLaunch); err != nil {
-			r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
-			return true, err
-		}
 	}
 
 	ctx = run.begin(ctx, "mark_running")
@@ -430,15 +413,15 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 	})
 }
 
-func (r *Runner) prepareSandboxManagerAndPackages(
-	ctx context.Context,
+func (r *Runner) prepareSandboxRuntime(
+	ctx, runtimeCtx context.Context,
 	run *runnerRun,
 	env db.Environment,
 	record db.EnvironmentSandbox,
 	work *db.EnvironmentWork,
 	providerSandboxID string,
 	preinstalled bool,
-	managed bool,
+	preparation *managedAgentLaunchPreparation,
 ) (bool, error) {
 	manifest, provision, err := buildPackageManifest(env.Config)
 	if err != nil {
@@ -447,19 +430,49 @@ func (r *Runner) prepareSandboxManagerAndPackages(
 		return false, err
 	}
 	provisionPackages := provision && !preinstalled
-	if r.managerArtifacts != nil && (managed || provisionPackages) {
-		ctx = run.begin(ctx, "manager_install")
-		if err := r.installEnvironmentManager(ctx, providerSandboxID); err != nil {
-			r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
-			return false, err
-		}
+	stages := []runnerStage{{name: "packages", run: func(ctx context.Context) error {
+		r.persistPackageSources(ctx, providerSandboxID)
+		return nil
+	}}}
+	if r.managerArtifacts != nil && (preparation != nil || provisionPackages) {
+		stages = append(stages, runnerStage{name: "manager_install", run: func(ctx context.Context) error {
+			return r.installEnvironmentManager(ctx, providerSandboxID)
+		}})
 	}
-	ctx = run.begin(ctx, "packages")
-	r.persistPackageSources(ctx, providerSandboxID)
+	mountFilesystem := func(ctx context.Context) error {
+		if preparation == nil {
+			return nil
+		}
+		return r.prepareSessionFilesystem(ctx, runtimeCtx, record, providerSandboxID, preparation)
+	}
+	if !provisionPackages {
+		stages = append(stages, runnerStage{name: "filestore", run: mountFilesystem})
+	}
+	if err := run.parallel(ctx, stages); err != nil {
+		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
+		return false, err
+	}
 	if !provisionPackages {
 		return true, nil
 	}
-	return r.provisionCreatedSandboxPackages(ctx, record, work, providerSandboxID, manifest)
+	ctx = run.begin(ctx, "package_provision")
+	if proceed, err := r.provisionCreatedSandboxPackages(ctx, record, work, providerSandboxID, manifest); err != nil || !proceed {
+		return proceed, err
+	}
+	ctx = run.begin(ctx, "filestore")
+	if err := mountFilesystem(ctx); err != nil {
+		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
+		return false, err
+	}
+	return true, nil
+}
+
+func (r *Runner) prepareSessionFilesystem(ctx, runtimeCtx context.Context, record db.EnvironmentSandbox, providerSandboxID string, preparation *managedAgentLaunchPreparation) error {
+	rcloneLaunch, err := r.prepareRcloneFilestoreLaunch(ctx, preparation.Session, record.UUID, preparation.MemoryMounts)
+	if err != nil {
+		return fmt.Errorf("prepare rclone-filestore launch: %w", err)
+	}
+	return r.startManagedAgentSessionFilesystem(ctx, runtimeCtx, providerSandboxID, rcloneLaunch)
 }
 
 func (r *Runner) markSandboxRunningAfterFilesystem(ctx context.Context, record db.EnvironmentSandbox, providerSandboxID string, managed bool) error {
@@ -469,6 +482,8 @@ func (r *Runner) markSandboxRunningAfterFilesystem(ctx context.Context, record d
 	return r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "running", &providerSandboxID, nil, nil)
 }
 
+const sandboxToolCallReadyPollInterval = 50 * time.Millisecond
+
 func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, record db.EnvironmentSandbox, providerSandboxID string) error {
 	if r.cfg.EnvironmentRunner.AgentMode != "brain" {
 		return nil
@@ -476,7 +491,7 @@ func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, re
 	ctx = run.begin(ctx, "sandbox_tool_calls_ready")
 	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(sandboxToolCallReadyPollInterval)
 	defer ticker.Stop()
 	for {
 		ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)

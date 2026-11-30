@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
 const (
@@ -44,7 +45,7 @@ type RuntimeModel struct {
 	APIBackend string `json:"api_backend"`
 }
 
-func (c Catalog) RuntimeModels() (map[string]RuntimeModel, error) {
+func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]RuntimeModel, error) {
 	for _, provider := range c.providers {
 		if !ValidBackend(provider.APIBackend) {
 			return nil, ErrBackendMismatch
@@ -57,13 +58,36 @@ func (c Catalog) RuntimeModels() (map[string]RuntimeModel, error) {
 		}
 	}
 	models := make(map[string]RuntimeModel)
+	resolved := make(map[[2]string]RuntimeModel)
 	for _, id := range ids {
 		selected, err := c.Lookup(id)
 		if err != nil {
 			continue
 		}
-		index := slices.IndexFunc(selected.Provider.Models, func(model db.LLMModel) bool { return model.ID == selected.UpstreamModelID })
-		models[id] = RuntimeModel{LLMModel: selected.Provider.Models[index], APIBackend: selected.Provider.APIBackend}
+		key := [2]string{selected.Provider.Slug, selected.UpstreamModelID}
+		runtime, ok := resolved[key]
+		if !ok {
+			index := slices.IndexFunc(selected.Provider.Models, func(model db.LLMModel) bool { return model.ID == selected.UpstreamModelID })
+			model := withCatalogCapabilities(selected.Provider.Models[index], capabilities)
+			runtime = RuntimeModel{LLMModel: model, APIBackend: selected.Provider.APIBackend}
+			resolved[key] = runtime
+		}
+		models[id] = runtime
 	}
 	return models, nil
+}
+
+func withCatalogCapabilities(model db.LLMModel, capabilities *modelcaps.Store) db.LLMModel {
+	recommended, ok := capabilities.Lookup(model.ID)
+	if !ok {
+		return model
+	}
+	if model.ContextWindow == nil && model.MaxOutputTokens == nil {
+		model.ContextWindow = recommended.ContextWindow
+		model.MaxOutputTokens = recommended.MaxOutputTokens
+	}
+	if model.InputModalities == nil {
+		model.InputModalities = recommended.InputModalities
+	}
+	return model
 }

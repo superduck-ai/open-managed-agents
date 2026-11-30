@@ -16,35 +16,36 @@ type ChannelsConfig struct {
 }
 
 type Config struct {
-	BrainImageAttachments  BrainImageAttachmentConfig `yaml:"brain_image_attachments"`
-	Channels               ChannelsConfig             `yaml:"channels"`
-	LLMProviderPresetsFile string                     `yaml:"llm_provider_presets_file"`
-	OptionalConfigFile     string                     `yaml:"optional_config_file,omitempty"`
-	WebTools               WebToolsConfig             `yaml:"web_tools"`
-	EnvironmentPackages    EnvironmentPackageConfig   `yaml:"environment_packages"`
-	EnvironmentPrebuilds   EnvironmentPrebuildConfig  `yaml:"environment_prebuilds"`
-	TranscriptArchive      TranscriptArchiveConfig    `yaml:"transcript_archive"`
-	Env                    string                     `yaml:"env"`
-	Server                 ServerConfig               `yaml:"server"`
-	Database               DatabaseConfig             `yaml:"database"`
-	Redis                  RedisConfig                `yaml:"redis"`
-	NATS                   NATSConfig                 `yaml:"nats"`
-	Auth                   AuthConfig                 `yaml:"auth"`
-	Tunnel                 TunnelConfig               `yaml:"tunnel"`
-	Storage                StorageConfig              `yaml:"storage"`
-	Batch                  BatchConfig                `yaml:"batch"`
-	SandboxLifecycle       SandboxLifecycleConfig     `yaml:"sandbox_lifecycle"`
-	SessionPorts           SessionPortsConfig         `yaml:"session_ports"`
-	E2B                    E2BConfig                  `yaml:"e2b"`
-	EnvironmentRunner      EnvironmentRunnerConfig    `yaml:"environment_runner"`
-	CodeSession            CodeSessionConfig          `yaml:"code_session"`
-	Observability          ObservabilityConfig        `yaml:"observability"`
-	Telemetry              TelemetryConfig            `yaml:"telemetry"`
-	Webhook                WebhookConfig              `yaml:"webhook"`
-	TelemetryExport        TelemetryExportConfig      `yaml:"telemetry_export"`
-	Vault                  VaultConfig                `yaml:"vault"`
-	Bootstrap              BootstrapConfig            `yaml:"bootstrap"`
-	Pricing                PricingConfig              `yaml:"pricing"`
+	BrainImageAttachments    BrainImageAttachmentConfig `yaml:"brain_image_attachments"`
+	Channels                 ChannelsConfig             `yaml:"channels"`
+	LLMProviderPresetsFile   string                     `yaml:"llm_provider_presets_file"`
+	LLMModelCapabilitiesFile string                     `yaml:"llm_model_capabilities_file"`
+	OptionalConfigFile       string                     `yaml:"optional_config_file,omitempty"`
+	WebTools                 WebToolsConfig             `yaml:"web_tools"`
+	EnvironmentPackages      EnvironmentPackageConfig   `yaml:"environment_packages"`
+	EnvironmentPrebuilds     EnvironmentPrebuildConfig  `yaml:"environment_prebuilds"`
+	TranscriptArchive        TranscriptArchiveConfig    `yaml:"transcript_archive"`
+	Env                      string                     `yaml:"env"`
+	Server                   ServerConfig               `yaml:"server"`
+	Database                 DatabaseConfig             `yaml:"database"`
+	Redis                    RedisConfig                `yaml:"redis"`
+	NATS                     NATSConfig                 `yaml:"nats"`
+	Auth                     AuthConfig                 `yaml:"auth"`
+	Tunnel                   TunnelConfig               `yaml:"tunnel"`
+	Storage                  StorageConfig              `yaml:"storage"`
+	Batch                    BatchConfig                `yaml:"batch"`
+	SandboxLifecycle         SandboxLifecycleConfig     `yaml:"sandbox_lifecycle"`
+	SessionPorts             SessionPortsConfig         `yaml:"session_ports"`
+	E2B                      E2BConfig                  `yaml:"e2b"`
+	EnvironmentRunner        EnvironmentRunnerConfig    `yaml:"environment_runner"`
+	CodeSession              CodeSessionConfig          `yaml:"code_session"`
+	Observability            ObservabilityConfig        `yaml:"observability"`
+	Telemetry                TelemetryConfig            `yaml:"telemetry"`
+	Webhook                  WebhookConfig              `yaml:"webhook"`
+	TelemetryExport          TelemetryExportConfig      `yaml:"telemetry_export"`
+	Vault                    VaultConfig                `yaml:"vault"`
+	Bootstrap                BootstrapConfig            `yaml:"bootstrap"`
+	Pricing                  PricingConfig              `yaml:"pricing"`
 
 	defaultOptionalConfigFile string `yaml:"-"`
 }

@@ -40,6 +40,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/mcpservers"
 	memoryapi "github.com/superduck-ai/open-managed-agents/internal/memory"
 	messagesapi "github.com/superduck-ai/open-managed-agents/internal/messages"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	modelsapi "github.com/superduck-ai/open-managed-agents/internal/models"
 	"github.com/superduck-ai/open-managed-agents/internal/observability"
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
@@ -71,6 +72,7 @@ type Server struct {
 	platformAccess       *platformadmin.Service
 	invitationJobs       *river.Client[*sql.Tx]
 	billing              *billing.Calculator
+	modelCapabilities    *modelcaps.Store
 	workspaceAccess      *workspaceaccess.Service
 	cfg                  config.Config
 	db                   *db.DB
@@ -118,6 +120,7 @@ type ServerDeps struct {
 	InvitationJobs         *river.Client[*sql.Tx]
 	EvaluationRunner       *evaluationsapi.TaskRunner
 	Prices                 *pricing.Store
+	ModelCapabilities      *modelcaps.Store
 	SandboxProvisioner     codesessions.SandboxProvisioner
 	Prebuilds              *environments.Prebuilds
 	SandboxLifecycle       *environments.SandboxLifecycle
@@ -177,6 +180,7 @@ func NewServer(deps ServerDeps) *Server {
 	billingCalculator.ResponseCosts = optionalConfig.Pricing.ResponseCosts
 	codeSessionService := codesessions.NewServiceWithCredentials(deps.DB, deps.CodeSessionCredentials, codeSessionLogger).
 		WithSandboxProvisioner(deps.SandboxProvisioner).
+		WithModelCapabilities(deps.ModelCapabilities).
 		WithWorkerEventBroker(deps.WorkerEventBroker).
 		WithWorkerEventState(workerEventAcks, deps.ObjectStore).
 		WithBilling(billingCalculator).
@@ -223,6 +227,7 @@ func NewServer(deps ServerDeps) *Server {
 		envOAuthProviders:    envOAuthProviders,
 		invitationJobs:       deps.InvitationJobs,
 		billing:              billingCalculator,
+		modelCapabilities:    deps.ModelCapabilities,
 		workspaceAccess:      workspaceaccess.New(deps.DB),
 		cfg:                  deps.Config,
 		db:                   deps.DB,
@@ -433,7 +438,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterConsoleOrganizationWorkspaceRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAdminRequestRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAPIKeyRoutes(r, s.db, s.logger.With("component", "console_api_keys"))
-			platformapi.RegisterConsoleLLMProviderRoutes(r, s.db, s.vaultSecrets, s.cfg.LLMProviderPresetsFile)
+			platformapi.RegisterConsoleLLMProviderRoutes(r, s.db, s.vaultSecrets, s.cfg.LLMProviderPresetsFile, s.modelCapabilities)
 			platformapi.RegisterConsoleOrganizationMemberRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationInviteRoutes(r, s.db, invitations.NewMailer(s.cfg.Auth, s.db, s.logger.With("component", "invitation_mail")))
 			platformapi.RegisterConsoleWorkspaceMemberRoutes(r, s.db)

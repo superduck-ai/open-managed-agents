@@ -2697,6 +2697,7 @@
   "llmModels.inputModalities": "输入类型",
   "llmModels.modality.text": "文本",
   "llmModels.modality.image": "图片",
+  "llmModels.useRecommendedModalities": "使用推荐值",
   "llmModels.modelCatalog": "模型目录",
   "llmModels.fetchChangedEndpoint": "修改地址或协议后，请填写 API Key 再获取模型。",
   "llmModels.providerIdRequired": "请填写 Provider ID。",

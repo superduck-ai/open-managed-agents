@@ -440,8 +440,8 @@ describe('LLM models page', () => {
     let dialog = screen.getByRole('dialog', { name: 'Edit provider' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
     for (const [name, hint] of [
-      ['Context window 1', '256K'],
-      ['Maximum output tokens 1', '32K'],
+      ['Context window 1', '262144'],
+      ['Maximum output tokens 1', '32768'],
     ]) {
       const input = within(dialog).getByLabelText(name!) as HTMLInputElement;
       expect(input.value).toBe('');
@@ -450,12 +450,60 @@ describe('LLM models page', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     const body = api.requests.findLast((request) => request.method === 'PUT')?.body;
-    expect(body?.models).toEqual([{ id: 'shared-model', input_modalities: ['text'] }]);
+    expect(body?.models).toEqual([{ id: 'shared-model' }]);
     fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
     dialog = screen.getByRole('dialog', { name: 'Edit provider' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
     expect((within(dialog).getByLabelText('Context window 1') as HTMLInputElement).value).toBe('');
     expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).value).toBe('');
+  });
+
+  test('follows catalog capabilities until input types are chosen explicitly', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const api = mockProvidersApi([], { organizationProvider: organizationProvider() });
+    renderPage('en', 'admin', 'organization');
+    fireEvent.click(await screen.findByRole('button', { name: 'Organization default', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
+    const image = () => within(dialog).getByRole('checkbox', { name: 'Image' });
+    expect(image().getAttribute('aria-checked')).toBe('false');
+    fireEvent.change(within(dialog).getByLabelText('Model ID 1'), { target: { value: 'glm-5.3' } });
+    await waitFor(() =>
+      expect((within(dialog).getByLabelText('Context window 1') as HTMLInputElement).placeholder).toBe('1M'),
+    );
+    expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).placeholder).toBe('131072');
+    fireEvent.change(within(dialog).getByLabelText('Context window 1'), { target: { value: '128000' } });
+    expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).placeholder).toBe('32768');
+    fireEvent.change(within(dialog).getByLabelText('Context window 1'), { target: { value: '' } });
+    expect(image().getAttribute('aria-checked')).toBe('true');
+    expect(within(dialog).queryByRole('button', { name: 'Use recommended' })).toBeNull();
+    fireEvent.click(image());
+    expect(image().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Use recommended' }));
+    expect(image().getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.requests.findLast((request) => request.method === 'PUT')?.body?.models).toEqual([{ id: 'glm-5.3' }]);
+  });
+
+  test('saves input types chosen against the catalog recommendation', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const api = mockProvidersApi([], { organizationProvider: organizationProvider() });
+    renderPage('en', 'admin', 'organization');
+    fireEvent.click(await screen.findByRole('button', { name: 'Organization default', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
+    fireEvent.change(within(dialog).getByLabelText('Model ID 1'), { target: { value: 'glm-5.3' } });
+    const image = within(dialog).getByRole('checkbox', { name: 'Image' });
+    await waitFor(() => expect(image.getAttribute('aria-checked')).toBe('true'));
+    fireEvent.click(image);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.requests.findLast((request) => request.method === 'PUT')?.body?.models).toEqual([
+      { id: 'glm-5.3', input_modalities: ['text'] },
+    ]);
   });
 
   test('starts with collapsed directories in both provider views without writing configuration', async () => {
@@ -1433,6 +1481,13 @@ function mockProvidersApi(
     requests.push({ url, method, body });
 
     if (url.endsWith('/llm_provider_presets') && method === 'GET') return jsonResponse({ providers: [] });
+    if (url.endsWith('/llm_model_capabilities') && method === 'GET') {
+      return jsonResponse({
+        models: [
+          { id: 'glm-5.3', context_window: 1000000, max_output_tokens: 131072, input_modalities: ['text', 'image'] },
+        ],
+      });
+    }
     const targetProviders = organizations;
     const setProviders = (next: LLMProvider[]) => {
       organizations = next;

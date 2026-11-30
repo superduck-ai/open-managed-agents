@@ -256,6 +256,7 @@ func resolveConfigPaths(cfg *Config, configDir string) error {
 		value *string
 	}{
 		{name: "llm_provider_presets_file", value: &cfg.LLMProviderPresetsFile},
+		{name: "llm_model_capabilities_file", value: &cfg.LLMModelCapabilitiesFile},
 		{name: "optional_config_file", value: &cfg.OptionalConfigFile},
 		{name: "pricing.snapshot_file", value: &cfg.Pricing.SnapshotFile},
 		{name: "environment_runner.claude_path", value: &cfg.EnvironmentRunner.ClaudePath},

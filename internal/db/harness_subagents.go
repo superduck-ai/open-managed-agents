@@ -221,10 +221,7 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 	if err != nil {
 		return nil, err
 	}
-	nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(toolBatch, tool.UUID)
-	if err := advanceHarnessTask(ctx, mapper, harnessTaskParams{
-		Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: "pending",
-	}); err != nil {
+	if err := finishToolBatchTx(ctx, executor, mapper, lease, row, toolBatch, tool.UUID, true); err != nil {
 		return nil, err
 	}
 	events, err := harnessSubagentReportEvents(code, primaryRow.thread(), *child, tool, report, result, reason, time.Now().UTC())

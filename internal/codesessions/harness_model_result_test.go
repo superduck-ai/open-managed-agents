@@ -1,8 +1,11 @@
 package codesessions
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -122,4 +125,71 @@ func TestHarnessToolLimitIncludesIncomingBatch(t *testing.T) {
 			t.Fatalf("harnessToolLimitExceeded(%d, %d) = %t, want %t", tc.existing, tc.incoming, got, tc.exceeded)
 		}
 	}
+}
+
+func TestHarnessSummaryPromptMatchesCrushSections(t *testing.T) {
+	prompt, err := HarnessSummaryPrompt()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, section := range []string{"## Current State", "## Files & Changes", "## Technical Context", "## Strategy & Approach", "## Exact Next Steps"} {
+		if !strings.Contains(prompt, section) {
+			t.Fatalf("summary prompt missing section %q", section)
+		}
+	}
+	if got := HarnessSummaryUserPrompt(); got != "Provide a detailed summary of our conversation above." {
+		t.Fatalf("summary user prompt = %q", got)
+	}
+}
+
+func TestHarnessCompactionEndModelRequestSuppressesPublicOutput(t *testing.T) {
+	var captured *db.HarnessModelCompletion
+	var capturedEvents []json.RawMessage
+	sink := &capturingHarnessCompactionSink{
+		onPublish: func(events []json.RawMessage, commit *db.HarnessModelCompletion) {
+			capturedEvents = events
+			captured = commit
+		},
+	}
+	service := &Service{sink: sink}
+	request := &ModelRequest{
+		StartID:              "sevt_start",
+		CodeSessionID:        "cse_test",
+		ThreadID:             "sthr_primary",
+		Model:                "claude-sonnet-4-6",
+		SuppressPublicOutput: true,
+		harnessCompaction:    true,
+		harnessLease:         &db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}, Epoch: 1},
+	}
+	err := service.EndModelRequest(t.Context(), request, ModelRequestResult{
+		EndedAt:                  time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC),
+		harnessNext:              HarnessModelCompacted,
+		harnessCompactionSummary: "## Current State\nDone.",
+		Messages:                 []ModelRequestMessage{{ID: "m1", Type: "agent.message"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if captured == nil || captured.CompactionSummary != "## Current State\nDone." {
+		t.Fatalf("captured compaction commit = %+v", captured)
+	}
+	if len(capturedEvents) != 1 || !strings.Contains(string(capturedEvents[0]), `"span.model_request_end"`) {
+		t.Fatalf("compaction leaked non-span public events: %s", capturedEvents)
+	}
+	if err := service.EndModelRequest(t.Context(), request, ModelRequestResult{
+		EndedAt:     time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC),
+		harnessNext: HarnessModelDone,
+	}); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("expected ErrProtocol for mismatched compaction action, got %v", err)
+	}
+}
+
+type capturingHarnessCompactionSink struct {
+	recordingWorkerStreamSink
+	onPublish func([]json.RawMessage, *db.HarnessModelCompletion)
+}
+
+func (s *capturingHarnessCompactionSink) PublishHarnessModelEvents(_ context.Context, _ db.CodeSession, _ db.HarnessTurnLease, _ db.HarnessModelPhase, events []json.RawMessage, commit *db.HarnessModelCompletion) error {
+	s.onPublish(events, commit)
+	return nil
 }

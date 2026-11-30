@@ -31,6 +31,7 @@ type ModelRequest struct {
 	toolThreadID         string
 	harnessLease         *db.HarnessTurnLease
 	harnessPreview       harnessModelPreview
+	harnessCompaction    bool
 }
 
 // ModelRequestUsage is cumulative within one provider response, never a turn total.
@@ -54,15 +55,18 @@ type ModelRequestCacheUsage struct {
 }
 
 type ModelRequestResult struct {
-	Messages          []ModelRequestMessage
-	ToolUseIDs        []string
-	ToolUses          []ModelRequestToolUse
-	EndedAt           time.Time
-	Usage             ModelRequestUsage
-	EventIDs          []string
-	UpstreamRequestID string
-	ErrorType         string
-	harnessNext       HarnessModelNext
+	Messages                   []ModelRequestMessage
+	ToolUseIDs                 []string
+	ToolUses                   []ModelRequestToolUse
+	EndedAt                    time.Time
+	Usage                      ModelRequestUsage
+	EventIDs                   []string
+	UpstreamRequestID          string
+	ErrorType                  string
+	harnessNext                HarnessModelNext
+	harnessCompact             bool
+	harnessPreCompactionTokens int64
+	harnessCompactionSummary   string
 }
 
 type ModelRequestToolUse struct {
@@ -220,39 +224,27 @@ func modelMessagePayload(request *ModelRequest, message ModelRequestMessage, pro
 
 func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, result ModelRequestResult) error {
 	var completion *harness.Transition
+	var commit *db.HarnessModelCompletion
 	if request.harnessLease != nil {
-		if result.ErrorType == "" && len(result.ToolUses) > 0 {
-			tools, err := s.db.HarnessExecutionToolCount(ctx, *request.harnessLease)
-			if err != nil {
+		if request.harnessCompaction {
+			if result.ErrorType == "" {
+				if result.harnessNext != HarnessModelCompacted || result.harnessCompactionSummary == "" {
+					return fmt.Errorf("%w: compaction action requires a summary", ErrProtocol)
+				}
+				commit = &db.HarnessModelCompletion{CompactionSummary: result.harnessCompactionSummary}
+			}
+		} else {
+			if err := s.validateHarnessModelTools(ctx, request, &result); err != nil {
 				return err
 			}
-			if harnessToolLimitExceeded(tools, len(result.ToolUses)) {
-				result.ErrorType = "invalid_response"
+			result = harnessTextResult(request, result)
+			if result.ErrorType == "" {
+				transition, err := harnessModelTransition(request, result)
+				if err != nil {
+					return err
+				}
+				completion = &transition
 			}
-		}
-		if result.ErrorType == "" && slices.ContainsFunc(result.ToolUses, func(tool ModelRequestToolUse) bool {
-			return tool.Name == sessioncontract.HarnessAskUserQuestion
-		}) {
-			policies, err := s.currentRuntimeToolsets(ctx, request.codeSession, "")
-			if err != nil {
-				return err
-			}
-			if resolveAgentToolPermission(policies, "ask_user_question") == resolvedToolPermissionDeny {
-				result.ErrorType = "invalid_response"
-			}
-		}
-		if request.toolThreadID != "" && slices.ContainsFunc(result.ToolUses, func(tool ModelRequestToolUse) bool {
-			return isHarnessDelegationTool(tool.Name) || tool.Name == sessioncontract.HarnessAskUserQuestion
-		}) {
-			result.ErrorType = "invalid_response"
-		}
-		result = harnessTextResult(request, result)
-		if result.ErrorType == "" {
-			transition, err := harnessModelTransition(request, result)
-			if err != nil {
-				return err
-			}
-			completion = &transition
 		}
 	}
 	if request.SuppressPublicOutput {
@@ -273,6 +265,18 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 	if err != nil {
 		return err
 	}
+	if completion != nil {
+		assistant, ok := completion.Messages[0].(harness.AssistantMessage)
+		if !ok {
+			return db.ErrInvalidState
+		}
+		commit = &db.HarnessModelCompletion{
+			Message:             assistant,
+			Pending:             completion.Pending,
+			Compact:             result.harnessCompact,
+			PreCompactionTokens: result.harnessPreCompactionTokens,
+		}
+	}
 	payloads := make([]json.RawMessage, 0, len(result.Messages)+len(tools)+1)
 	if result.ErrorType == "" {
 		for _, message := range result.Messages {
@@ -287,7 +291,36 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 		}
 	}
 	payloads = append(payloads, tools...)
-	return s.publishModelRequestEvent(ctx, request, event, payloads, completion)
+	return s.publishModelRequestEvent(ctx, request, event, payloads, commit)
+}
+
+func (s *Service) validateHarnessModelTools(ctx context.Context, request *ModelRequest, result *ModelRequestResult) error {
+	if result.ErrorType == "" && len(result.ToolUses) > 0 {
+		tools, err := s.db.HarnessExecutionToolCount(ctx, *request.harnessLease)
+		if err != nil {
+			return err
+		}
+		if harnessToolLimitExceeded(tools, len(result.ToolUses)) {
+			result.ErrorType = "invalid_response"
+		}
+	}
+	if result.ErrorType == "" && slices.ContainsFunc(result.ToolUses, func(tool ModelRequestToolUse) bool {
+		return tool.Name == sessioncontract.HarnessAskUserQuestion
+	}) {
+		policies, err := s.currentRuntimeToolsets(ctx, request.codeSession, "")
+		if err != nil {
+			return err
+		}
+		if resolveAgentToolPermission(policies, "ask_user_question") == resolvedToolPermissionDeny {
+			result.ErrorType = "invalid_response"
+		}
+	}
+	if request.toolThreadID != "" && slices.ContainsFunc(result.ToolUses, func(tool ModelRequestToolUse) bool {
+		return isHarnessDelegationTool(tool.Name) || tool.Name == sessioncontract.HarnessAskUserQuestion
+	}) {
+		result.ErrorType = "invalid_response"
+	}
+	return nil
 }
 
 func harnessToolLimitExceeded(existing, incoming int) bool {
@@ -310,7 +343,7 @@ func modelRequestPublicTools(result ModelRequestResult) []ModelRequestToolUse {
 	return rejected
 }
 
-func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRequest, event modelRequestEvent, preceding []json.RawMessage, completion *harness.Transition) error {
+func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRequest, event modelRequestEvent, preceding []json.RawMessage, completion *db.HarnessModelCompletion) error {
 	event.OwnerThreadID, event.Model = request.ThreadID, request.Model
 	event.RequestID = request.StartID
 	payload, err := jsonv2.Marshal(event)
@@ -335,7 +368,7 @@ func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRe
 }
 
 type harnessModelEventSink interface {
-	PublishHarnessModelEvents(context.Context, db.CodeSession, db.HarnessTurnLease, db.HarnessModelPhase, []json.RawMessage, *harness.Transition) error
+	PublishHarnessModelEvents(context.Context, db.CodeSession, db.HarnessTurnLease, db.HarnessModelPhase, []json.RawMessage, *db.HarnessModelCompletion) error
 }
 
 func (s *Service) modelRequestThread(ctx context.Context, codeSession db.CodeSession, agentID string) (string, error) {

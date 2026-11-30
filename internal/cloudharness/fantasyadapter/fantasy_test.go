@@ -180,3 +180,25 @@ func TestFantasyStreamPreservesTextAndReasoningCallbacks(t *testing.T) {
 		t.Fatalf("callback events = %q, want %q", events, want)
 	}
 }
+
+func TestFantasyStreamMapsCacheCreationAndAllowsMaxTokensWhenConfigured(t *testing.T) {
+	model := &stepTestModel{parts: []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "partial summary"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonLength, Usage: fantasy.Usage{
+			InputTokens: 100, OutputTokens: 50, CacheReadTokens: 200, CacheCreationTokens: 300,
+		}},
+	}}
+	if _, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Summarize."}}); err == nil {
+		t.Fatal("expected FinishReasonLength to fail without AllowMaxTokens")
+	}
+	if model.calls[0].ToolChoice != nil {
+		t.Fatalf("tool choice without tools = %#v, want nil", model.calls[0].ToolChoice)
+	}
+	result, err := NewModel(model, nil).WithAllowMaxTokens(true).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Summarize."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Message.Text != "partial summary" || result.Usage == nil || result.Usage.CacheCreationTokens != 300 || result.Usage.CachedInputTokens != 200 {
+		t.Fatalf("unexpected max-tokens completion = %+v", result)
+	}
+}

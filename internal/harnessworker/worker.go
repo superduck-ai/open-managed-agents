@@ -164,6 +164,9 @@ func terminal(state string) bool {
 }
 
 func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) error {
+	if claim.Task.Kind == db.HarnessCompactionTask {
+		return w.executeCompaction(ctx, claim, token)
+	}
 	if claim.Task.Kind == db.HarnessToolTask {
 		tool, err := w.database.ActiveHarnessTool(ctx, claim.Lease.Ref, claim.Task.UUID, claim.Lease.Epoch)
 		if err != nil {

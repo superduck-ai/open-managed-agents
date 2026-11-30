@@ -201,13 +201,24 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 		return []SessionEvent{event}, nil
 	}
 	nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(batch, batch[len(batch)-1].UUID)
-	if nextKind == HarnessModelTask {
-		nextTaskUUID = event.UUID
-	}
-	if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
-		Ref: ref, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: event.UUID,
-	})); err != nil {
-		return nil, err
+	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact(false) {
+		if err := appendToolBatchResultsTx(ctx, executor, harnessRootKey(ref), row.UUID, batch); err != nil {
+			return nil, err
+		}
+		if err := requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
+			Ref: ref, TaskUUID: event.UUID, InputUUID: event.UUID,
+		})); err != nil {
+			return nil, err
+		}
+	} else {
+		if nextKind == HarnessModelTask {
+			nextTaskUUID = event.UUID
+		}
+		if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
+			Ref: ref, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: event.UUID,
+		})); err != nil {
+			return nil, err
+		}
 	}
 	running := event
 	running.UUID = uuid.NewString()
@@ -215,7 +226,7 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	running.ExternalID = derivedStatusEventID(event.ExternalID, running.EventType)
 	running.Payload = nil
 	status, err := sessionStatusEventsTx(ctx, executor, session, primary, worker, running)
-	return append(status, event), err
+	return append([]SessionEvent{event}, status...), err
 }
 
 func applyHarnessConfirmation(ctx context.Context, mapper CloudHarnessMapper, ref HarnessTurnRef, tool *harnessToolRow, event *SessionEvent) error {

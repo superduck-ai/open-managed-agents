@@ -189,6 +189,32 @@ func TestHarnessSubagentLegacyDeliveryValidation(t *testing.T) {
 	}
 }
 
+func TestHarnessJetStreamCarriesMaxSizeUserInput(t *testing.T) {
+	ctx := t.Context()
+	queue := harnessTestQueue(t)
+	ref := testDeliveryRef()
+	session := db.Session{UUID: ref.SessionUUID, OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID}
+	thread := cloudharness.ThreadID(ref.SessionUUID)
+	sender := queue.InputSender(session)
+	maxText := strings.Repeat("<tag>&", sessioncontract.HarnessInputMaxBytes/6)
+	maxText += strings.Repeat("a", sessioncontract.HarnessInputMaxBytes-len(maxText))
+	if err := sender.SendToInputQueue(ctx, cloudharness.InputMessage{
+		GroupID: thread, Content: cloudharness.UserMessage{Text: maxText},
+	}, ref.UUID); err != nil {
+		t.Fatalf("max-size input rejected: %v", err)
+	}
+	got := takeTestDelivery(t, queue, ref.UUID)
+	if got.Input == nil || got.Input.Text != maxText {
+		t.Fatalf("decoded input length = %d, want %d", len(got.Input.Text), len(maxText))
+	}
+	oversized := cloudharness.InputMessage{
+		GroupID: thread, Content: cloudharness.UserMessage{Text: maxText + "x"},
+	}
+	if err := sender.SendToInputQueue(ctx, oversized, uuid.NewString()); err == nil {
+		t.Fatal("oversized user input was accepted")
+	}
+}
+
 func takeTestDelivery(t *testing.T, queue *Queue, wantID string) deliveryEnvelope {
 	t.Helper()
 	message, err := queue.fetchOne(t.Context(), time.Second)

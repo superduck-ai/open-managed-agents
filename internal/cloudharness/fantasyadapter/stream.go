@@ -9,7 +9,7 @@ import (
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
 
-func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks) (harness.ModelCompleted, error) {
+func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks, allowMaxTokens bool) (harness.ModelCompleted, error) {
 	var text strings.Builder
 	var tools toolInputs
 	var finish *fantasy.StreamPart
@@ -79,7 +79,7 @@ func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks) (
 	if finish == nil {
 		return harness.ModelCompleted{}, errors.New("model stream ended without a finish reason")
 	}
-	if err := validateFinish(finish.FinishReason, &tools); err != nil {
+	if err := validateFinish(finish.FinishReason, &tools, allowMaxTokens); err != nil {
 		return harness.ModelCompleted{}, err
 	}
 	return harness.ModelCompleted{
@@ -88,11 +88,15 @@ func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks) (
 	}, nil
 }
 
-func validateFinish(reason fantasy.FinishReason, tools *toolInputs) error {
+func validateFinish(reason fantasy.FinishReason, tools *toolInputs, allowMaxTokens bool) error {
 	switch reason {
 	case fantasy.FinishReasonStop:
 		if tools.anyStarted() {
 			return errors.New("model stopped with a tool call")
+		}
+	case fantasy.FinishReasonLength:
+		if !allowMaxTokens || tools.anyStarted() {
+			return fmt.Errorf("unexpected model stream finish reason %q", reason)
 		}
 	case fantasy.FinishReasonToolCalls:
 		if !tools.allConfirmed() {

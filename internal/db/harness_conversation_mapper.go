@@ -40,6 +40,7 @@ type HarnessConversationMapper interface {
 	CloseThread(ctx context.Context, key harnessThreadKey) error
 	MarkCompaction(ctx context.Context, key harnessThreadKey) error
 	LoadMessages(ctx context.Context, key harnessThreadKey, startFrom, upTo *int64) ([]string, error)
+	FindMessageByID(ctx context.Context, key harnessThreadKey, messageID string) (string, bool, error)
 	HasMessageID(ctx context.Context, key harnessThreadKey, messageID string) (bool, error)
 	ListTurnMessages(ctx context.Context, key harnessThreadKey, turnUUID string) ([]string, error)
 	AppendMessages(ctx context.Context, key harnessThreadKey, turnUUID *string, messageID, data string, messageSeq int64) (int64, error)

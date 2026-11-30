@@ -9,7 +9,15 @@
         execution->>'task_kind' AS task_kind,
         execution->>'subagent_thread_uuid' AS subagent_thread_uuid,
         execution->>'delegation_tool_uuid' AS delegation_tool_uuid,
-        execution->>'resume_input_uuid' AS resume_input_uuid
+        execution->>'resume_input_uuid' AS resume_input_uuid,
+        COALESCE(CAST(execution->>'compact_after_tools' AS boolean), false) AS compact_after_tools,
+        COALESCE(CAST(execution->>'pre_compaction_tokens' AS bigint), 0) AS pre_compaction_tokens,
+        COALESCE(CAST(execution->>'compactions' AS integer), 0) AS compactions,
+        COALESCE(CAST(execution->>'subagent_compact_after_tools' AS boolean), false) AS subagent_compact_after_tools,
+        COALESCE(CAST(execution->>'subagent_pre_compaction_tokens' AS bigint), 0) AS subagent_pre_compaction_tokens,
+        COALESCE(CAST(execution->>'subagent_compactions' AS integer), 0) AS subagent_compactions,
+        COALESCE(CAST(execution->>'compact_continue' AS boolean), false) AS compact_continue,
+        COALESCE(execution->>'compaction_report', '') AS compaction_report
     </sql>
     <sql id="turnColumns">
         execution_input_uuid AS uuid, session_uuid,
@@ -49,12 +57,15 @@
         UPDATE harness_thread_state
         SET execution =
             CASE WHEN CAST(#{params.State} AS text) = 'interrupted'
-                THEN execution - 'wake_pending'
-                ELSE execution END
+                THEN execution - ARRAY['wake_pending', 'compact_after_tools', 'pre_compaction_tokens', 'compactions', 'subagent_compact_after_tools', 'subagent_pre_compaction_tokens', 'subagent_compactions', 'compact_continue', 'compaction_report']
+                ELSE execution - ARRAY['subagent_compact_after_tools', 'subagent_pre_compaction_tokens', 'subagent_compactions', 'compact_continue', 'compaction_report'] END
             || jsonb_build_object(
             'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
             'task_kind', CAST(#{params.Kind} AS text), 'lease_until', NULL, 'model_started_at', NULL, 'attempts', 0,
             'subagent_thread_uuid', NULL, 'delegation_tool_uuid', NULL)
+            <if test="params.Kind == 'compaction'">
+            || CAST('{"compact_continue":true,"compact_after_tools":false}' AS jsonb)
+            </if>
         WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = session_uuid
           AND execution_input_uuid = #{params.Ref.UUID}
           AND execution->>'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool')
@@ -103,6 +114,18 @@
         SET execution = execution || jsonb_build_object(
             'state', 'pending', 'task_kind', CAST(#{params.Kind} AS text),
             'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
+            'resume_input_uuid', CAST(#{params.InputUUID} AS text), 'resume_input_kind', 'choice_response', 'wake_pending', true)
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = session_uuid
+          AND execution_input_uuid = #{params.Ref.UUID}
+          AND execution->>'state' = 'waiting_choice'
+    </update>
+
+    <update id="ResumeWaitingCompaction" result="rows">
+        UPDATE harness_thread_state
+        SET execution = execution || jsonb_build_object(
+            'state', 'pending', 'task_kind', 'compaction',
+            'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', NULL,
+            'compact_after_tools', false, 'compact_continue', true,
             'resume_input_uuid', CAST(#{params.InputUUID} AS text), 'resume_input_kind', 'choice_response', 'wake_pending', true)
         WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = session_uuid
           AND execution_input_uuid = #{params.Ref.UUID}
@@ -279,11 +302,65 @@
     </update>
     <update id="AdvanceTask" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution || jsonb_build_object(
+        SET execution = execution
+            <if test="params.SubagentThreadUUID == nil || params.Kind == 'subagent'">
+            - ARRAY['subagent_compact_after_tools', 'subagent_pre_compaction_tokens', 'subagent_compactions', 'compaction_report']
+            </if>
+            || jsonb_build_object(
             'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
             'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text), 'lease_until', NULL,
             'attempts', 0, 'subagent_thread_uuid', CAST(#{params.SubagentThreadUUID} AS text),
             'delegation_tool_uuid', CAST(#{params.DelegationToolUUID} AS text))
+        WHERE <include refid="paramsLease"/>
+    </update>
+    <update id="MarkCompactAfterTools" result="rows">
+        UPDATE harness_thread_state
+        SET execution = execution ||
+            <if test="params.Subagent">
+                jsonb_build_object('subagent_compact_after_tools', true, 'subagent_pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
+            </if>
+            <if test="!params.Subagent">
+                jsonb_build_object('compact_after_tools', true, 'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
+            </if>
+        WHERE <include refid="paramsLease"/>
+    </update>
+    <update id="StartCompaction" result="rows">
+        UPDATE harness_thread_state
+        SET execution = execution
+            <if test="!params.Subagent">
+            - ARRAY['subagent_compact_after_tools', 'subagent_pre_compaction_tokens', 'subagent_compactions']
+            </if>
+            || jsonb_build_object(
+            'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
+            'tool_uuid', NULL, 'task_kind', 'compaction', 'lease_until', NULL, 'attempts', 0,
+            'compact_continue', CAST(#{params.CompactContinue} AS boolean),
+            'compaction_report', CAST(#{params.Report,sensitive=true} AS text),
+            'subagent_thread_uuid', CAST(#{params.SubagentThreadUUID} AS text),
+            'delegation_tool_uuid', CAST(#{params.DelegationToolUUID} AS text))
+            ||
+            <if test="params.Subagent">
+                jsonb_build_object('subagent_compact_after_tools', false, 'subagent_pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
+            </if>
+            <if test="!params.Subagent">
+                jsonb_build_object('compact_after_tools', false, 'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
+            </if>
+        WHERE <include refid="paramsLease"/>
+    </update>
+    <update id="AdvanceCompactionContinue" result="rows">
+        UPDATE harness_thread_state
+        SET execution = execution - ARRAY['compact_continue', 'compaction_report']
+            || jsonb_build_object(
+            'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
+            'tool_uuid', NULL, 'task_kind', 'compaction_continue', 'lease_until', NULL, 'attempts', 0,
+            'subagent_thread_uuid', CAST(#{params.SubagentThreadUUID} AS text),
+            'delegation_tool_uuid', CAST(#{params.DelegationToolUUID} AS text))
+            ||
+            <if test="params.Subagent">
+                jsonb_build_object('subagent_pre_compaction_tokens', 0, 'subagent_compactions', COALESCE(CAST(execution->>'subagent_compactions' AS integer), 0) + 1)
+            </if>
+            <if test="!params.Subagent">
+                jsonb_build_object('pre_compaction_tokens', 0, 'compactions', COALESCE(CAST(execution->>'compactions' AS integer), 0) + 1)
+            </if>
         WHERE <include refid="paramsLease"/>
     </update>
     <delete id="DeleteToolCalls" result="exec">

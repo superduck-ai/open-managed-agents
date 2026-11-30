@@ -71,6 +71,14 @@ func HarnessTimeReminder(now time.Time) (string, error) {
 	return renderHarnessPrompt("harness_time_reminder.md.tpl", data)
 }
 
+func HarnessSummaryPrompt() (string, error) {
+	return renderHarnessPrompt("harness_summary.md.tpl", nil)
+}
+
+func HarnessSummaryUserPrompt() string {
+	return "Provide a detailed summary of our conversation above."
+}
+
 func renderHarnessPrompt(name string, data any) (string, error) {
 	var prompt strings.Builder
 	if err := harnessPromptTemplates.ExecuteTemplate(&prompt, name, data); err != nil {

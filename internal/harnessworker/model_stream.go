@@ -120,9 +120,8 @@ func (s *workerModelStream) observe(kind, id, delta string) error {
 	return s.encoder.Encode(frame)
 }
 
-func (s *workerModelStream) finish(facts codesessions.HarnessModelFacts, calls []cloudharness.ToolCall, next codesessions.HarnessModelNext) error {
-	final := codesessions.HarnessModelFinal{Facts: facts, Calls: calls, Next: next}
-	if facts.ErrorType == "" {
+func (s *workerModelStream) finish(final codesessions.HarnessModelFinal) error {
+	if final.Facts.ErrorType == "" && final.Next != codesessions.HarnessModelCompacted {
 		for _, block := range s.blocks {
 			final.Blocks = append(final.Blocks, codesessions.HarnessModelBlock{Index: block.index, Thinking: block.thinking, Text: block.text.String()})
 		}
@@ -131,34 +130,44 @@ func (s *workerModelStream) finish(facts codesessions.HarnessModelFacts, calls [
 	return s.encoder.Encode(codesessions.HarnessModelFrame{Type: codesessions.HarnessModelFinish, Result: &final})
 }
 
-func (s *workerModelStream) commit(facts codesessions.HarnessModelFacts, transition cloudharness.Transition) error {
+func (s *workerModelStream) commit(facts codesessions.HarnessModelFacts, transition cloudharness.Transition, compact bool, preCompactionTokens int64) error {
+	final := codesessions.HarnessModelFinal{
+		Facts:               facts,
+		Compact:             compact,
+		PreCompactionTokens: preCompactionTokens,
+	}
 	switch work := transition.Pending.(type) {
 	case nil:
-		return s.finish(facts, nil, codesessions.HarnessModelDone)
+		final.Next = codesessions.HarnessModelDone
 	case cloudharness.ToolWork:
-		return s.finish(facts, work.Calls, codesessions.HarnessModelTool)
+		final.Calls, final.Next = work.Calls, codesessions.HarnessModelTool
 	case cloudharness.UserChoiceWork:
-		return s.finish(facts, work.Calls, codesessions.HarnessModelUserChoice)
+		final.Calls, final.Next = work.Calls, codesessions.HarnessModelUserChoice
 	default:
 		return fmt.Errorf("unsupported model transition to %T", transition.Pending)
 	}
+	return s.finish(final)
 }
 
-func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, token string, config modelConfig, tools []fantasy.Tool, history []cloudharness.Message, inputs []cloudharness.StepInput) error {
+type workerEventStream struct {
+	client       *http.Client
+	capture      *modelFactsTransport
+	stream       workerModelStream
+	writer       *io.PipeWriter
+	done         chan error
+	cancelEvents context.CancelFunc
+	stopAfter    func() bool
+}
+
+func (w *Worker) startModelEventStream(ctx context.Context, claim db.HarnessTurnClaim, token string) *workerEventStream {
 	client := llmproviders.NewHTTPClient(0)
 	digest := sha256.Sum256([]byte(token))
 	capture := &modelFactsTransport{base: client.Transport, key: "1:" + hex.EncodeToString(digest[:])}
 	client.Transport = capture
-	model, err := w.model(ctx, claim.Lease.Ref.UUID, token, config, tools, client)
-	if err != nil {
-		return err
-	}
 
 	reader, writer := io.Pipe()
-	defer writer.Close()
 	eventsCtx, cancelEvents := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancelEvents()
-	stop := context.AfterFunc(ctx, func() {
+	stopAfter := context.AfterFunc(ctx, func() {
 		timer := time.NewTimer(settleTimeout)
 		defer timer.Stop()
 		select {
@@ -167,8 +176,6 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 		case <-eventsCtx.Done():
 		}
 	})
-	defer stop()
-
 	done := make(chan error, 1)
 	go func() {
 		err := w.sendModelStream(eventsCtx, claim, token, reader)
@@ -184,42 +191,81 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 		opened = true
 		return stream.encoder.Encode(codesessions.HarnessModelFrame{Type: codesessions.HarnessModelOpen})
 	}
+	return &workerEventStream{
+		client:       client,
+		capture:      capture,
+		stream:       stream,
+		writer:       writer,
+		done:         done,
+		cancelEvents: cancelEvents,
+		stopAfter:    stopAfter,
+	}
+}
+
+func (e *workerEventStream) close() {
+	_ = e.writer.Close()
+	e.stopAfter()
+	e.cancelEvents()
+}
+
+func (e *workerEventStream) finishAndWait(final codesessions.HarnessModelFinal) error {
+	finishErr := e.stream.finish(final)
+	_ = e.writer.Close()
+	return errors.Join(finishErr, <-e.done)
+}
+
+func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, token string, config modelConfig, tools []fantasy.Tool, history []cloudharness.Message, inputs []cloudharness.StepInput) error {
+	events := w.startModelEventStream(ctx, claim, token)
+	defer events.close()
+
+	model, reminder, err := w.model(ctx, claim.Lease.Ref.UUID, token, config, tools, events.client)
+	if err != nil {
+		return errors.Join(err, events.writer.Close(), <-events.done)
+	}
 	model = model.WithStreamCallbacks(fantasyadapter.StreamCallbacks{
 		OnTextDelta: func(id, text string) error {
-			return stream.observe(codesessions.HarnessTextDelta, id, text)
+			return events.stream.observe(codesessions.HarnessTextDelta, id, text)
 		},
 		OnReasoningStart: func(id string, _ fantasy.ReasoningContent) error {
-			return stream.observe(codesessions.HarnessThinkingStart, id, "")
+			return events.stream.observe(codesessions.HarnessThinkingStart, id, "")
 		},
 		OnReasoningEnd: func(id string, _ fantasy.ReasoningContent) error {
-			return stream.observe(codesessions.HarnessThinkingEnd, id, "")
+			return events.stream.observe(codesessions.HarnessThinkingEnd, id, "")
 		},
 	})
 	var facts codesessions.HarnessModelFacts
+	var compact bool
+	var preCompactionTokens int64
 	attempted, finalized := false, false
+	estimatedInput := cloudharness.EstimatePromptTokens(config.prompt, history, reminder)
 	task := cloudharness.ClaimedTask{
 		ModelPolicy: codesessions.HarnessModelWork(claim.Subagent != nil),
 		CompleteModel: func(ctx context.Context) (cloudharness.ModelCompleted, error) {
 			attempted = true
 			result, modelErr := model.Complete(ctx, history)
 			var factsErr error
-			facts, factsErr = capture.facts()
+			facts, factsErr = events.capture.facts()
 			if factsErr != nil {
 				facts = codesessions.HarnessModelFacts{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}
 			}
-			if err := errors.Join(modelErr, capture.open(), factsErr); err != nil {
+			if err := errors.Join(modelErr, events.capture.open(), factsErr); err != nil {
 				return cloudharness.ModelCompleted{}, err
 			}
 			if facts.ErrorType != "" {
 				return cloudharness.ModelCompleted{}, fmt.Errorf("model gateway reported %s", facts.ErrorType)
 			}
+			usedTokens := stepUsedTokens(facts.Usage, result.Usage, estimatedInput, cloudharness.EstimateAssistantTokens(result.Message))
+			if cloudharness.ShouldAutoCompact(config.contextWindow, usedTokens) {
+				compact = true
+				preCompactionTokens = usedTokens
+			}
 			return result, nil
 		},
 		CommitModel: func(_ context.Context, transition cloudharness.Transition) error {
 			finalized = true
-			finishErr := stream.commit(facts, transition)
-			_ = writer.Close()
-			return errors.Join(finishErr, <-done)
+			finishErr := events.stream.commit(facts, transition, compact, preCompactionTokens)
+			_ = events.writer.Close()
+			return errors.Join(finishErr, <-events.done)
 		},
 	}
 	if len(inputs) > 0 {
@@ -240,10 +286,11 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 			if facts.ErrorType == "" {
 				facts.ErrorType = "invalid_response"
 			}
-			finishErr = stream.finish(facts, nil, "")
+			finishErr = events.finishAndWait(codesessions.HarnessModelFinal{Facts: facts})
+		} else {
+			_ = events.writer.Close()
+			finishErr = <-events.done
 		}
-		_ = writer.Close()
-		finishErr = errors.Join(finishErr, <-done)
 	}
 	if err := errors.Join(stepErr, finishErr); err != nil {
 		return fmt.Errorf("harness model stream: %w", err)

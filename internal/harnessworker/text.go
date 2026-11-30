@@ -80,6 +80,29 @@ func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, del
 			}}, 0, err
 		}
 	}
+	if claim.Task.Kind == db.HarnessCompactionContinueTask {
+		var prompt string
+		var err error
+		if claim.Subagent != nil {
+			prompt, err = w.database.HarnessDelegationPrompt(ctx, claim.Lease, claim.CodeSession.SessionExternalID)
+		} else {
+			prompt, err = w.database.HarnessOriginalUserPrompt(ctx, claim.Lease)
+		}
+		if err != nil {
+			return nil, 0, err
+		}
+		toolCount, err := w.database.HarnessExecutionToolCount(ctx, claim.Lease)
+		if err != nil {
+			return nil, 0, err
+		}
+		return []cloudharness.StepInput{{
+			Message: cloudharness.InputMessage{
+				GroupID: cloudharness.ThreadID(threadID),
+				Content: cloudharness.UserMessage{Text: cloudharness.CompactionContinuationPrompt(prompt)},
+			},
+			DedupID: claim.Task.UUID + ":continue",
+		}}, toolCount, nil
+	}
 	if claim.Task.Kind == db.HarnessModelTask {
 		continuation, err := w.loadContinuation(ctx, claim.Task)
 		if err != nil {
@@ -91,12 +114,16 @@ func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, del
 	return []cloudharness.StepInput{input}, 0, err
 }
 
-const defaultMaxOutputTokens = 16 * 1024
+const (
+	defaultMaxOutputTokens = 16 * 1024
+	defaultContextWindow   = 262_144
+)
 
 type modelConfig struct {
 	id              string
 	prompt          string
 	maxOutputTokens int64
+	contextWindow   int64
 }
 
 func resolveModelConfig(claim db.HarnessTurnClaim, catalog llmproviders.Catalog) (modelConfig, error) {
@@ -108,32 +135,52 @@ func resolveModelConfig(claim db.HarnessTurnClaim, catalog llmproviders.Catalog)
 	if err != nil {
 		return modelConfig{}, fmt.Errorf("resolve harness session model: %w", err)
 	}
-	config := modelConfig{id: selected.QualifiedModelID(), prompt: prompt, maxOutputTokens: defaultMaxOutputTokens}
+	config := modelConfig{
+		id:              selected.QualifiedModelID(),
+		prompt:          prompt,
+		maxOutputTokens: defaultMaxOutputTokens,
+		contextWindow:   defaultContextWindow,
+	}
 	if limit := selected.Definition().MaxOutputTokens; limit != nil {
 		config.maxOutputTokens = int64(*limit)
+	}
+	if window := selected.Definition().ContextWindow; window != nil {
+		config.contextWindow = int64(*window)
 	}
 	return config, nil
 }
 
-func (w *Worker) model(ctx context.Context, turnID, token string, config modelConfig, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, error) {
+func (w *Worker) languageModel(ctx context.Context, turnID, token, purpose, modelID string, client *http.Client) (fantasy.LanguageModel, error) {
+	headers := map[string]string{sessioncontract.HarnessTurnHeader: turnID}
+	if purpose != "" {
+		headers["X-OMA-Model-Purpose"] = purpose
+	}
 	provider, err := anthropic.New(
 		anthropic.WithBaseURL(w.apiURL), anthropic.WithAPIKey(token),
 		anthropic.WithHTTPClient(client),
-		anthropic.WithHeaders(map[string]string{sessioncontract.HarnessTurnHeader: turnID}),
+		anthropic.WithHeaders(headers),
 	)
 	if err != nil {
 		return nil, errors.New("configure harness model provider")
 	}
-	model, err := provider.LanguageModel(ctx, config.id)
+	model, err := provider.LanguageModel(ctx, modelID)
 	if err != nil {
 		return nil, errors.New("configure harness session model")
 	}
+	return model, nil
+}
+
+func (w *Worker) model(ctx context.Context, turnID, token string, config modelConfig, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, string, error) {
+	model, err := w.languageModel(ctx, turnID, token, "", config.id, client)
+	if err != nil {
+		return nil, "", err
+	}
 	reminder, err := codesessions.HarnessTimeReminder(time.Now())
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	return fantasyadapter.NewModel(model, tools).
 		WithSystemPrompt(config.prompt).
 		WithRuntimeReminder(reminder).
-		WithMaxOutputTokens(&config.maxOutputTokens), nil
+		WithMaxOutputTokens(&config.maxOutputTokens), reminder, nil
 }

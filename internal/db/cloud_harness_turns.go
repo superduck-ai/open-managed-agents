@@ -59,9 +59,12 @@ const (
 )
 
 type HarnessModelCompletion struct {
-	Message  harness.AssistantMessage
-	Pending  harness.Work
-	UserText string
+	Message             harness.AssistantMessage
+	Pending             harness.Work
+	UserText            string
+	Compact             bool
+	PreCompactionTokens int64
+	CompactionSummary   string
 }
 
 func (r harnessTurnRow) reference(scope HarnessTurnRef) HarnessTurnRef {
@@ -297,20 +300,16 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 	if phase == HarnessModelStart || phase == HarnessModelThinking {
 		return append(confirmed, batch.Events...), nil
 	}
+	if row.TaskKind == HarnessCompactionTask {
+		return completeHarnessCompactionTx(ctx, executor, session, codeSession, lease, row, phase, batch.Events, completion)
+	}
 	if phase == HarnessModelEnd {
 		if completion == nil {
 			return nil, ErrInvalidState
 		}
-		tools, err := recordHarnessModelHistory(ctx, executor, session.ExternalID, ref, row, *completion)
-		if err != nil {
-			return nil, err
-		}
-		switch completion.Pending.(type) {
-		case harness.UserChoiceWork, harness.ApprovalWork:
-			waiting, err := parkHarnessChoiceTx(ctx, executor, session, codeSession, lease, row, tools, batch.Events)
-			return append(batch.Events, waiting...), err
-		case harness.ToolWork:
-			return batch.Events, checkpointHarnessTool(ctx, mapper, lease, row, tools[0], "pending")
+		handled, resultEvents, err := recordHarnessModelEndTx(ctx, executor, session, codeSession, lease, row, batch.Events, *completion)
+		if err != nil || handled {
+			return resultEvents, err
 		}
 	}
 	if row.SubagentThreadUUID != nil && (phase == HarnessModelEnd || row.Attempts >= HarnessModelAttempts) {
@@ -318,6 +317,58 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 		return append(batch.Events, extra...), err
 	}
 	return finishHarnessEventsTx(ctx, executor, session, lease, row, phase, batch.Events)
+}
+
+func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, stored []SessionEvent, completion HarnessModelCompletion) (bool, []SessionEvent, error) {
+	tools, err := recordHarnessModelHistory(ctx, executor, session.ExternalID, lease.Ref, row, completion)
+	if err != nil {
+		return false, nil, err
+	}
+	mapper := NewCloudHarnessMapper(executor)
+	shouldCompact := completion.Compact && row.canAutoCompact(false)
+	switch completion.Pending.(type) {
+	case harness.UserChoiceWork, harness.ApprovalWork:
+		if err := markHarnessCompactAfterToolsTx(ctx, mapper, lease, row, shouldCompact, completion.PreCompactionTokens); err != nil {
+			return false, nil, err
+		}
+		waiting, err := parkHarnessChoiceTx(ctx, executor, session, codeSession, lease, row, tools, stored)
+		return true, append(stored, waiting...), err
+	case harness.ToolWork:
+		if err := markHarnessCompactAfterToolsTx(ctx, mapper, lease, row, shouldCompact, completion.PreCompactionTokens); err != nil {
+			return false, nil, err
+		}
+		return true, stored, checkpointHarnessTool(ctx, mapper, lease, row, tools[0], "pending")
+	}
+	if !shouldCompact {
+		return false, nil, nil
+	}
+	if row.SubagentThreadUUID == nil && !slices.ContainsFunc(stored, func(event SessionEvent) bool { return event.EventType == "agent.message" }) {
+		return false, nil, ErrInvalidState
+	}
+	report := ""
+	if row.SubagentThreadUUID != nil {
+		report = completion.Message.Text
+	}
+	err = startHarnessCompactionTx(ctx, mapper, harnessStartCompactionParams{
+		Lease:               lease,
+		TaskUUID:            uuid.NewString(),
+		CompactContinue:     false,
+		PreCompactionTokens: completion.PreCompactionTokens,
+		Report:              report,
+		Subagent:            row.SubagentThreadUUID != nil,
+		SubagentThreadUUID:  row.SubagentThreadUUID,
+		DelegationToolUUID:  row.DelegationToolUUID,
+	})
+	return true, stored, err
+}
+
+func markHarnessCompactAfterToolsTx(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, row harnessTurnRow, shouldCompact bool, tokens int64) error {
+	if !shouldCompact {
+		return nil
+	}
+	return requireHarnessLease(mapper.MarkCompactAfterTools(ctx, harnessCompactionMarkParams{
+		Lease: lease, Subagent: row.SubagentThreadUUID != nil, PreCompactionTokens: tokens,
+	}))
 }
 
 func confirmHarnessModelInputTx(ctx context.Context, executor yourbatis.Executor, session Session, row harnessTurnRow, events []SessionEvent) ([]SessionEvent, error) {

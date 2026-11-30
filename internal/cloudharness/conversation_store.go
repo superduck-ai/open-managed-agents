@@ -93,8 +93,8 @@ func (s *MemoryStore) ancestorHistory(threadID ThreadID) []Message {
 	return history
 }
 
-func summaryMessage(summary string) AssistantMessage {
-	return AssistantMessage{Text: "[Compacted conversation summary]\n" + summary}
+func summaryMessage(summary string) UserMessage {
+	return UserMessage{Text: "[Compacted conversation summary]\n" + summary}
 }
 
 func (s *MemoryStore) hasMessageID(threadID ThreadID, id string) bool {

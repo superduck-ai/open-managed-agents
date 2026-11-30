@@ -205,3 +205,54 @@ func TestHarnessInterruptTurnBindings(t *testing.T) {
 		wantSQLFragments:  []string{"'lease_until', NULL", "'subagent_thread_uuid', NULL", "execution->>'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool')"},
 	})
 }
+
+func TestHarnessCompactionBindings(t *testing.T) {
+	ref := HarnessTurnRef{UUID: "turn", OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session"}
+	lease := HarnessTurnLease{Ref: ref, CodeSessionUUID: "code", Epoch: 9}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperMarkCompactAfterToolsStatement,
+		bound:     buildCloudHarnessMapperMarkCompactAfterTools(yourbatis.DialectPostgres, harnessCompactionMarkParams{Lease: lease, Subagent: false, PreCompactionTokens: 90_000}),
+		wantID:    "CloudHarnessMapper.MarkCompactAfterTools", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.PreCompactionTokens", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSQLFragments:  []string{"'compact_after_tools', true", "'pre_compaction_tokens', CAST($1 AS bigint)"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperMarkCompactAfterToolsStatement,
+		bound:     buildCloudHarnessMapperMarkCompactAfterTools(yourbatis.DialectPostgres, harnessCompactionMarkParams{Lease: lease, Subagent: true, PreCompactionTokens: 80_000}),
+		wantID:    "CloudHarnessMapper.MarkCompactAfterTools", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.PreCompactionTokens", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSQLFragments:  []string{"'subagent_compact_after_tools', true", "'subagent_pre_compaction_tokens', CAST($1 AS bigint)"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperStartCompactionStatement,
+		bound: buildCloudHarnessMapperStartCompaction(yourbatis.DialectPostgres, harnessStartCompactionParams{
+			Lease: lease, TaskUUID: "cmp-task", CompactContinue: false, PreCompactionTokens: 100_000, Report: "secret report",
+			Subagent: true, SubagentThreadUUID: new("child"), DelegationToolUUID: new("delegate"),
+		}),
+		wantID:                     "CloudHarnessMapper.StartCompaction",
+		wantKind:                   yourbatis.StatementUpdate,
+		wantArgumentNames:          []string{"params.TaskUUID", "params.CompactContinue", "params.Report", "params.SubagentThreadUUID", "params.DelegationToolUUID", "params.PreCompactionTokens", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSensitiveArgumentNames: []string{"params.Report"},
+		wantSQLFragments:           []string{"'task_kind', 'compaction'", "'tool_uuid', NULL", "'subagent_compact_after_tools', false"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperAdvanceCompactionContinueStatement,
+		bound: buildCloudHarnessMapperAdvanceCompactionContinue(yourbatis.DialectPostgres, harnessCompactionContinueParams{
+			Lease: lease, TaskUUID: "cont-task", Subagent: false,
+		}),
+		wantID:            "CloudHarnessMapper.AdvanceCompactionContinue",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.TaskUUID", "params.SubagentThreadUUID", "params.DelegationToolUUID", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSQLFragments:  []string{"'task_kind', 'compaction_continue'", "'tool_uuid', NULL", "'compactions'"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperResumeWaitingCompactionStatement,
+		bound: buildCloudHarnessMapperResumeWaitingCompaction(yourbatis.DialectPostgres, harnessResumeWaitingParams{
+			Ref: ref, TaskUUID: "cmp-resume", InputUUID: "answer",
+		}),
+		wantID:            "CloudHarnessMapper.ResumeWaitingCompaction",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.TaskUUID", "params.InputUUID", "params.Ref.SessionUUID", "params.Ref.UUID"},
+		wantSQLFragments:  []string{"'task_kind', 'compaction'", "'tool_uuid', NULL", "'compact_continue', true", "execution->>'state' = 'waiting_choice'"},
+	})
+}

@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 )
@@ -25,7 +24,7 @@ type recordingHarnessModelSink struct {
 	err    error
 }
 
-func (s *recordingHarnessModelSink) PublishHarnessModelEvents(_ context.Context, _ db.CodeSession, _ db.HarnessTurnLease, phase db.HarnessModelPhase, events []json.RawMessage, _ *harness.Transition) error {
+func (s *recordingHarnessModelSink) PublishHarnessModelEvents(_ context.Context, _ db.CodeSession, _ db.HarnessTurnLease, phase db.HarnessModelPhase, events []json.RawMessage, _ *db.HarnessModelCompletion) error {
 	if s.err != nil {
 		return s.err
 	}

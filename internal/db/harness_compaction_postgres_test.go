@@ -1,0 +1,319 @@
+//go:build integration
+
+package db
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+)
+
+func claimNextHarnessTask(t *testing.T, store *DB, ref HarnessTurnRef, wantKind string) HarnessTurnClaim {
+	t.Helper()
+	ctx := t.Context()
+	task, state, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state != "pending" || task.Kind != wantKind {
+		t.Fatalf("turn task = %+v state=%q, want pending %q", task, state, wantKind)
+	}
+	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
+		TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind,
+	}, "hash-"+task.UUID, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return claim
+}
+
+func TestHarnessCompactionAfterFinalTextPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	now := time.Now().UTC()
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	reply := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_reply_1", EventType: "agent.message",
+		Payload:   json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"Final reply"}]}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	events, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
+		Message:             harness.AssistantMessage{Text: "Final reply"},
+		UserText:            "Original question",
+		Compact:             true,
+		PreCompactionTokens: 165_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(events, func(e SessionEvent) bool { return e.EventType == "session.status_idle" }) {
+		t.Fatalf("turn became idle before compaction finished: %+v", events)
+	}
+
+	compactionClaim := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+	if kind, err := store.HarnessTurnTaskKind(ctx, compactionClaim.Lease); err != nil || kind != HarnessCompactionTask {
+		t.Fatalf("HarnessTurnTaskKind = %q, %v", kind, err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, compactionClaim.Lease, compactionClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	endSpan := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_cmp_end", EventType: "span.model_request_end",
+		Payload: json.RawMessage(`{"type":"span.model_request_end"}`), CreatedAt: now, ProcessedAt: now,
+	}
+	compactedEvents, err := store.RecordHarnessModelEvents(ctx, compactionClaim.Lease, compactionClaim.CodeSession, HarnessModelEnd, []SessionEvent{endSpan}, &HarnessModelCompletion{
+		CompactionSummary: "## Current State\nAnswered original question.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compactedFound, idleFound bool
+	for _, event := range compactedEvents {
+		if event.EventType == "agent.thread_context_compacted" {
+			compactedFound = true
+			var payload struct {
+				PreCompactionTokens int64 `json:"pre_compaction_tokens"`
+			}
+			if err := json.Unmarshal(event.Payload, &payload); err != nil || payload.PreCompactionTokens != 165_000 {
+				t.Fatalf("compacted event payload = %s, err = %v", event.Payload, err)
+			}
+			if strings.Contains(string(event.Payload), "Answered original question") {
+				t.Fatalf("compacted event leaked summary text: %s", event.Payload)
+			}
+		}
+		if event.EventType == "session.status_idle" {
+			idleFound = true
+		}
+	}
+	if !compactedFound || !idleFound {
+		t.Fatalf("missing compacted/idle events: compacted=%t idle=%t events=%+v", compactedFound, idleFound, compactedEvents)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != "completed" {
+		t.Fatalf("final turn state = %q, %v", state, err)
+	}
+	history, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	if err != nil || cutoff == nil || *cutoff != 2 || len(history) != 1 {
+		t.Fatalf("post-compaction history = %#v cutoff=%v err=%v", history, cutoff, err)
+	}
+	user, ok := history[0].(harness.UserMessage)
+	if !ok || !strings.Contains(user.Text, "Answered original question.") {
+		t.Fatalf("expected UserMessage summary, got %#v", history[0])
+	}
+}
+
+func TestHarnessCompactionAfterToolBatchAndContinuePostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	now := time.Now().UTC()
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	call := harness.ToolCall{ID: "toolu_1", Name: "Bash", Arguments: `{"command":"echo hi"}`}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		Message:             harness.AssistantMessage{Calls: []harness.ToolCall{call}},
+		Pending:             harness.ToolWork{Calls: []harness.ToolCall{call}},
+		UserText:            "Run echo hi and explain",
+		Compact:             true,
+		PreCompactionTokens: 170_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	toolClaim := claimNextHarnessTask(t, store, ref, HarnessToolTask)
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, toolClaim.Lease, toolClaim.Task.UUID, sessioncontract.HarnessToolResult{Text: "hi\n"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	compactionClaim := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+	preHistory, _, _, err := store.HarnessConversation(compactionClaim.Lease).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	if err != nil || len(preHistory) != 3 {
+		t.Fatalf("expected closed tool result before compaction, got %#v (%v)", preHistory, err)
+	}
+	if _, ok := preHistory[2].(harness.ToolResult); !ok {
+		t.Fatalf("last message before compaction = %#v, want ToolResult", preHistory[2])
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, compactionClaim.Lease, compactionClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, compactionClaim.Lease, compactionClaim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		CompactionSummary: "## Current State\nRan echo hi and got hi.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	continueClaim := claimNextHarnessTask(t, store, ref, HarnessCompactionContinueTask)
+	originalPrompt, err := store.HarnessOriginalUserPrompt(ctx, continueClaim.Lease)
+	if err != nil || originalPrompt != "Run echo hi and explain" {
+		t.Fatalf("HarnessOriginalUserPrompt = %q, %v", originalPrompt, err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, continueClaim.Lease, continueClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	finalMsg := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_after_cmp", EventType: "agent.message",
+		Payload:   json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"Output was hi."}]}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, continueClaim.Lease, continueClaim.CodeSession, HarnessModelEnd, []SessionEvent{finalMsg}, &HarnessModelCompletion{
+		Message: harness.AssistantMessage{Text: "Output was hi."},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != "completed" {
+		t.Fatalf("turn state after continuation = %q, %v", state, err)
+	}
+	postHistory, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	if err != nil || cutoff == nil || *cutoff != 3 || len(postHistory) != 3 {
+		t.Fatalf("post-continuation history = %#v cutoff=%v err=%v", postHistory, cutoff, err)
+	}
+	contUser, ok := postHistory[1].(harness.UserMessage)
+	if !ok || !strings.Contains(contUser.Text, "Run echo hi and explain") {
+		t.Fatalf("missing continuation prompt in history: %#v", postHistory[1])
+	}
+}
+
+func TestHarnessSubagentCompactionPreservesReportPostgres(t *testing.T) {
+	ctx, _, store, parent := newHarnessControlTurn(t)
+	ref := parent.Lease.Ref
+	completeHarnessControlModel(t, store, parent, HarnessTool{
+		CallID: "toolu_delegate", Name: "subagent", Arguments: json.RawMessage(`{"description":"Worker","prompt":"Inspect repo"}`),
+	})
+	toolClaim := claimNextHarnessTask(t, store, ref, HarnessToolTask)
+	tool, err := store.ActiveHarnessTool(ctx, ref, toolClaim.Task.UUID, toolClaim.Lease.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartHarnessSubagent(ctx, toolClaim.Lease, toolClaim.CodeSession, tool, HarnessDelegation{
+		AgentSnapshot: json.RawMessage(`{"type":"inline","name":"Worker"}`), Prompt: "Inspect repo",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	child := claimNextHarnessTask(t, store, ref, HarnessSubagentTask)
+	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		Message:             harness.AssistantMessage{Text: "Exact child findings."},
+		Compact:             true,
+		PreCompactionTokens: 110_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	childCompact := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+	if childCompact.Subagent == nil || childCompact.Subagent.UUID != child.Subagent.UUID {
+		t.Fatalf("subagent compaction lost child thread: %+v", childCompact.Subagent)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, childCompact.Lease, childCompact.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	events, err := store.RecordHarnessModelEvents(ctx, childCompact.Lease, childCompact.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		CompactionSummary: "## Current State\nChild summarized.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(events, func(e SessionEvent) bool {
+		return e.EventType == "agent.thread_context_compacted" && e.ThreadExternalID != nil && *e.ThreadExternalID == child.Subagent.ExternalID
+	}) {
+		t.Fatalf("missing child thread compacted event: %+v", events)
+	}
+	row, found, err := NewCloudHarnessMapper(store.mapperDB).FindTool(ctx, ref, tool.UUID)
+	if err != nil || !found || row.Result == nil || !strings.Contains(*row.Result, "Exact child findings.") || strings.Contains(*row.Result, "Child summarized.") {
+		t.Fatalf("parent received wrong child report: %+v, %v", row, err)
+	}
+	parentResume := claimNextHarnessTask(t, store, ref, HarnessModelTask)
+	if parentResume.Subagent != nil {
+		t.Fatalf("parent did not resume after child compaction: %+v", parentResume.Subagent)
+	}
+	childHistory, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(child.Subagent.UUID))
+	if err != nil || cutoff == nil || *cutoff != 2 || len(childHistory) != 1 {
+		t.Fatalf("child history after compaction = %#v cutoff=%v err=%v", childHistory, cutoff, err)
+	}
+}
+
+func TestHarnessCompactionRetriesExhaustedFailsTurnPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	now := time.Now().UTC()
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	reply := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_reply_fail", EventType: "agent.message",
+		Payload:   json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"Reply"}]}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
+		Message: harness.AssistantMessage{Text: "Reply"}, UserText: "Hi", Compact: true, PreCompactionTokens: 160_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var lastEvents []SessionEvent
+	for range HarnessModelAttempts {
+		cmp := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+		if _, err := store.RecordHarnessModelEvents(ctx, cmp.Lease, cmp.CodeSession, HarnessModelStart, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		lastEvents, err = store.RecordHarnessModelEvents(ctx, cmp.Lease, cmp.CodeSession, HarnessModelError, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != "failed" {
+		t.Fatalf("exhausted compaction turn state = %q, %v", state, err)
+	}
+	if slices.ContainsFunc(lastEvents, func(e SessionEvent) bool { return e.EventType == "agent.thread_context_compacted" }) {
+		t.Fatalf("failed compaction emitted compacted event: %+v", lastEvents)
+	}
+	history, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	if err != nil || cutoff != nil || len(history) != 2 {
+		t.Fatalf("failed compaction corrupted history = %#v cutoff=%v err=%v", history, cutoff, err)
+	}
+}
+
+func TestHarnessCompactionInterruptDoesNotPersistSummaryPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	now := time.Now().UTC()
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	reply := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_reply_int", EventType: "agent.message",
+		Payload:   json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"Reply"}]}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
+		Message: harness.AssistantMessage{Text: "Reply"}, UserText: "Hi", Compact: true, PreCompactionTokens: 160_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cmp := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+	if _, err := store.RecordHarnessModelEvents(ctx, cmp.Lease, cmp.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	interrupt := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_interrupt_cmp", EventType: "user.interrupt",
+		Payload: json.RawMessage(`{"type":"user.interrupt"}`), CreatedAt: now.Add(time.Second), ProcessedAt: now.Add(time.Second),
+	}
+	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{interrupt}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != HarnessInterrupted {
+		t.Fatalf("interrupted compaction state = %q, %v", state, err)
+	}
+	history, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	if err != nil || cutoff != nil || len(history) != 2 {
+		t.Fatalf("interrupted compaction altered history = %#v cutoff=%v err=%v", history, cutoff, err)
+	}
+}

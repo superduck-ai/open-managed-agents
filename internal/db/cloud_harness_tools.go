@@ -12,13 +12,16 @@ import (
 )
 
 const (
-	HarnessToolTask      = "tool"
-	HarnessModelTask     = "model"
-	HarnessSubagentTask  = "subagent"
-	HarnessMaxToolCalls  = 16
-	HarnessWaitingChoice = "waiting_choice"
-	HarnessWaitingTool   = "waiting_tool"
-	HarnessInterrupted   = "interrupted"
+	HarnessToolTask               = "tool"
+	HarnessModelTask              = "model"
+	HarnessSubagentTask           = "subagent"
+	HarnessCompactionTask         = "compaction"
+	HarnessCompactionContinueTask = "compaction_continue"
+	HarnessMaxToolCalls           = 16
+	HarnessMaxCompactions         = 3
+	HarnessWaitingChoice          = "waiting_choice"
+	HarnessWaitingTool            = "waiting_tool"
+	HarnessInterrupted            = "interrupted"
 )
 
 type HarnessTask struct {
@@ -61,8 +64,11 @@ type HarnessTool struct {
 
 func (r harnessTurnRow) task(scope HarnessTurnRef) HarnessTask {
 	task := HarnessTask{Ref: r.reference(scope), Kind: r.TaskKind}
-	if r.TaskUUID != nil && r.ToolUUID != nil {
-		task.UUID, task.ToolUUID = *r.TaskUUID, *r.ToolUUID
+	if r.TaskUUID != nil {
+		task.UUID = *r.TaskUUID
+	}
+	if r.ToolUUID != nil {
+		task.ToolUUID = *r.ToolUUID
 	}
 	return task
 }
@@ -165,7 +171,7 @@ func (d *DB) FinishHarnessTool(ctx context.Context, sessionID string, lease Harn
 			return err
 		}
 		mapper := NewCloudHarnessMapper(executor)
-		if err := finishHarnessToolTx(ctx, mapper, lease, taskUUID, result); err != nil {
+		if err := finishHarnessToolTx(ctx, executor, mapper, lease, taskUUID, result); err != nil {
 			return err
 		}
 		batch, err := insertSessionHistoryTx(ctx, executor, session, events)
@@ -175,7 +181,7 @@ func (d *DB) FinishHarnessTool(ctx context.Context, sessionID string, lease Harn
 	return stored, err
 }
 
-func finishHarnessToolTx(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, taskUUID string, result sessioncontract.HarnessToolResult) error {
+func finishHarnessToolTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, lease HarnessTurnLease, taskUUID string, result sessioncontract.HarnessToolResult) error {
 	row, found, err := mapper.Lock(ctx, lease.Ref)
 	if err != nil {
 		return err
@@ -193,11 +199,7 @@ func finishHarnessToolTx(ctx context.Context, mapper CloudHarnessMapper, lease H
 	if err != nil {
 		return err
 	}
-	nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(batch, task.ToolUUID)
-	return advanceHarnessTask(ctx, mapper, harnessTaskParams{
-		Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: "pending",
-		SubagentThreadUUID: row.SubagentThreadUUID, DelegationToolUUID: row.DelegationToolUUID,
-	})
+	return finishToolBatchTx(ctx, executor, mapper, lease, row, batch, task.ToolUUID, false)
 }
 
 func (d *DB) HarnessExecutionToolCount(ctx context.Context, lease HarnessTurnLease) (int, error) {

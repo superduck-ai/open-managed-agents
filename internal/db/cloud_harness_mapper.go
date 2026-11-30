@@ -8,18 +8,26 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper CloudHarnessMapper -sql ./cloud_harness_mapper.xml -out ./cloud_harness_mapper.sqlmap.gen.go -dialect postgres
 
 type harnessTurnRow struct {
-	UUID               string  `db:"uuid"`
-	SessionUUID        string  `db:"session_uuid"`
-	InputEventUUID     string  `db:"input_event_uuid"`
-	State              string  `db:"state"`
-	WorkerEpoch        int64   `db:"worker_epoch"`
-	Attempts           int     `db:"attempts"`
-	TaskUUID           *string `db:"task_uuid"`
-	ToolUUID           *string `db:"tool_uuid"`
-	TaskKind           string  `db:"task_kind"`
-	SubagentThreadUUID *string `db:"subagent_thread_uuid"`
-	DelegationToolUUID *string `db:"delegation_tool_uuid"`
-	ResumeInputUUID    *string `db:"resume_input_uuid"`
+	UUID                        string  `db:"uuid"`
+	SessionUUID                 string  `db:"session_uuid"`
+	InputEventUUID              string  `db:"input_event_uuid"`
+	State                       string  `db:"state"`
+	WorkerEpoch                 int64   `db:"worker_epoch"`
+	Attempts                    int     `db:"attempts"`
+	TaskUUID                    *string `db:"task_uuid"`
+	ToolUUID                    *string `db:"tool_uuid"`
+	TaskKind                    string  `db:"task_kind"`
+	SubagentThreadUUID          *string `db:"subagent_thread_uuid"`
+	DelegationToolUUID          *string `db:"delegation_tool_uuid"`
+	ResumeInputUUID             *string `db:"resume_input_uuid"`
+	CompactAfterTools           bool    `db:"compact_after_tools"`
+	PreCompactionTokens         int64   `db:"pre_compaction_tokens"`
+	Compactions                 int     `db:"compactions"`
+	SubagentCompactAfterTools   bool    `db:"subagent_compact_after_tools"`
+	SubagentPreCompactionTokens int64   `db:"subagent_pre_compaction_tokens"`
+	SubagentCompactions         int     `db:"subagent_compactions"`
+	CompactContinue             bool    `db:"compact_continue"`
+	CompactionReport            string  `db:"compaction_report"`
 }
 
 type harnessWakeRow struct {
@@ -116,6 +124,31 @@ type harnessToolResultParams struct {
 	Failed   bool
 }
 
+type harnessCompactionMarkParams struct {
+	Lease               HarnessTurnLease
+	Subagent            bool
+	PreCompactionTokens int64
+}
+
+type harnessStartCompactionParams struct {
+	Lease               HarnessTurnLease
+	TaskUUID            string
+	CompactContinue     bool
+	PreCompactionTokens int64
+	Report              string
+	Subagent            bool
+	SubagentThreadUUID  *string
+	DelegationToolUUID  *string
+}
+
+type harnessCompactionContinueParams struct {
+	Lease              HarnessTurnLease
+	TaskUUID           string
+	Subagent           bool
+	SubagentThreadUUID *string
+	DelegationToolUUID *string
+}
+
 type CloudHarnessMapper interface {
 	CreateForInput(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, error)
 	InterruptTurn(ctx context.Context, params harnessInterruptParams) (int64, error)
@@ -125,6 +158,7 @@ type CloudHarnessMapper interface {
 	LockWaitingChoice(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	FindResumeWork(ctx context.Context, ref HarnessTurnRef, kind string) (harnessTurnRow, bool, error)
 	ResumeWaitingTools(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
+	ResumeWaitingCompaction(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
 	ParkTool(ctx context.Context, params harnessLeaseParams, toolUUID string) (int64, error)
 	ListReadyInputs(ctx context.Context, limit int) ([]harnessWakeRow, error)
 	MarkInputPublished(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
@@ -145,5 +179,8 @@ type CloudHarnessMapper interface {
 	DecideTool(ctx context.Context, params harnessToolDecisionParams) (int64, error)
 	FinishTool(ctx context.Context, params harnessToolResultParams) (int64, error)
 	AdvanceTask(ctx context.Context, params harnessTaskParams) (int64, error)
+	MarkCompactAfterTools(ctx context.Context, params harnessCompactionMarkParams) (int64, error)
+	StartCompaction(ctx context.Context, params harnessStartCompactionParams) (int64, error)
+	AdvanceCompactionContinue(ctx context.Context, params harnessCompactionContinueParams) (int64, error)
 	DeleteToolCalls(ctx context.Context, scope harnessConversationScope) error
 }

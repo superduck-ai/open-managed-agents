@@ -243,8 +243,14 @@ func TestHarnessApprovalWaitAndResumePostgres(t *testing.T) {
 				t.Fatal("accepted unrelated confirmation")
 			}
 			confirmation.ToolUseID = &use.ExternalID
-			if err := appendConfirmation(); err != nil {
+			confirmedChanges, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{confirmation}, nil, nil, nil)
+			if err != nil {
 				t.Fatal(err)
+			}
+			confirmIdx := slices.IndexFunc(confirmedChanges.Events, func(e SessionEvent) bool { return e.EventType == "user.tool_confirmation" })
+			runningIdx := slices.IndexFunc(confirmedChanges.Events, func(e SessionEvent) bool { return e.EventType == "session.status_running" })
+			if confirmIdx < 0 || runningIdx < 0 || confirmIdx > runningIdx {
+				t.Fatalf("confirmation must precede session.status_running: %+v", confirmedChanges.Events)
 			}
 			if err := appendConfirmation(); err == nil {
 				t.Fatal("accepted duplicate confirmation")
@@ -318,8 +324,10 @@ func TestHarnessMultiToolApprovalsAndChoicesPostgres(t *testing.T) {
 		CreatedAt: now.Add(2 * time.Second), ProcessedAt: now.Add(2 * time.Second), ToolUseID: &askUseID,
 		Payload: json.RawMessage(fmt.Sprintf(`{"custom_tool_use_id":%q,"content":[{"type":"text","text":"Staging"}]}`, askUseID))}
 	secondChange, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{answer}, nil, nil, nil)
-	if err != nil || !slices.ContainsFunc(secondChange.Events, func(e SessionEvent) bool { return e.EventType == "session.status_running" }) {
-		t.Fatalf("did not resume after final action: %+v, %v", secondChange.Events, err)
+	answerIdx := slices.IndexFunc(secondChange.Events, func(e SessionEvent) bool { return e.EventType == "user.custom_tool_result" })
+	runningIdx := slices.IndexFunc(secondChange.Events, func(e SessionEvent) bool { return e.EventType == "session.status_running" })
+	if err != nil || answerIdx < 0 || runningIdx < 0 || answerIdx > runningIdx {
+		t.Fatalf("final action must precede session.status_running: %+v, %v", secondChange.Events, err)
 	}
 	resumeRef := ref
 	resumeRef.UUID = answer.UUID

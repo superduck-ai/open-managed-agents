@@ -173,6 +173,24 @@ func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, s
 			results = append(results, harnessHistoryToolResult(tool))
 		}
 		return results, nil
+	case HarnessCompactionContinueTask:
+		if turn.TaskUUID == nil {
+			return nil, ErrInvalidState
+		}
+		var prompt string
+		var err error
+		if turn.DelegationToolUUID != nil {
+			prompt, err = loadHarnessDelegationPrompt(ctx, executor, ref, sessionID, *turn.DelegationToolUUID)
+		} else {
+			prompt, err = loadHarnessOriginalUserPrompt(ctx, executor, ref, turn.InputEventUUID)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []harness.MessageWithID{{
+			ID:      *turn.TaskUUID + ":continue",
+			Message: harness.UserMessage{Text: harness.CompactionContinuationPrompt(prompt)},
+		}}, nil
 	}
 	return nil, ErrInvalidState
 }
@@ -194,6 +212,9 @@ func harnessHistoryToolResult(tool harnessToolRow) harness.MessageWithID {
 }
 
 func settleFailedHarnessHistory(ctx context.Context, executor yourbatis.Executor, scope HarnessTurnRef, turn harnessTurnRow) error {
+	if turn.TaskKind == HarnessCompactionTask {
+		return nil
+	}
 	ref := turn.reference(scope)
 	key := turn.historyKey(scope)
 	state, err := lockHarnessThreadState(ctx, executor, key)

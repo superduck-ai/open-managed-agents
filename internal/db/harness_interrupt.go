@@ -141,7 +141,14 @@ func finishInterruptedDelegation(ctx context.Context, executor yourbatis.Executo
 			return nil, err
 		}
 		nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(toolBatch, tool.UUID)
-		params.State, params.TaskUUID, params.ToolUUID, params.Kind = "pending", &nextTaskUUID, &nextToolUUID, nextKind
+		if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact(true) {
+			if err := appendToolBatchResultsTx(ctx, executor, harnessRootKey(ref), row.UUID, toolBatch); err != nil {
+				return nil, err
+			}
+			params.State, params.TaskUUID, params.ToolUUID, params.Kind = "pending", &nextTaskUUID, nil, HarnessCompactionTask
+		} else {
+			params.State, params.TaskUUID, params.ToolUUID, params.Kind = "pending", &nextTaskUUID, &nextToolUUID, nextKind
+		}
 	} else {
 		row.SubagentThreadUUID, row.DelegationToolUUID, row.ToolUUID = nil, nil, &tool.UUID
 		row.TaskKind = HarnessModelTask
@@ -255,6 +262,10 @@ func harnessCancelledModelEvents(ctx context.Context, executor yourbatis.Executo
 	if err := json.Unmarshal(start.Payload, &original); err != nil {
 		return nil, err
 	}
+	var eventIDs []string
+	if row.TaskKind != HarnessCompactionTask {
+		eventIDs = []string{maevents.StablePublicEventID(code.ExternalID, startID+":message")}
+	}
 	payload := struct {
 		ID        string `json:"id"`
 		Type      string `json:"type"`
@@ -265,9 +276,9 @@ func harnessCancelledModelEvents(ctx context.Context, executor yourbatis.Executo
 		Error     struct {
 			Type string `json:"type"`
 		} `json:"error"`
-		EventIDs []string `json:"event_ids"`
+		EventIDs []string `json:"event_ids,omitempty"`
 	}{ID: eventID, Type: "span.model_request_end", StartID: startID, RequestID: startID, Model: original.Model, IsError: true,
-		EventIDs: []string{maevents.StablePublicEventID(code.ExternalID, startID+":message")}}
+		EventIDs: eventIDs}
 	payload.Error.Type = "cancelled"
 	event, err := newHarnessSubagentEvent(eventID, payload.Type, &owner, payload, at)
 	return []SessionEvent{event}, err

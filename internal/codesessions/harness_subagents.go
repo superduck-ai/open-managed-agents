@@ -122,13 +122,13 @@ func (h *Handler) buildHarnessDelegation(ctx context.Context, code db.CodeSessio
 	if name == "send_message" {
 		id, prompt := strings.TrimSpace(args.AgentID), strings.TrimSpace(args.Message)
 		if id == "" || !validHarnessDelegationPrompt(prompt) {
-			return db.HarnessDelegation{}, "Provide a subagent ID and a nonempty message of at most 16 KiB.", nil
+			return db.HarnessDelegation{}, "Provide a subagent ID and a nonempty message of at most 512 KiB.", nil
 		}
 		return db.HarnessDelegation{ThreadID: id, Prompt: prompt}, "", nil
 	}
 	description, prompt := strings.TrimSpace(args.Description), strings.TrimSpace(args.Prompt)
 	if description == "" || len(description) > 256 || !validHarnessDelegationPrompt(prompt) {
-		return db.HarnessDelegation{}, "Provide a short description and a nonempty task of at most 16 KiB.", nil
+		return db.HarnessDelegation{}, "Provide a short description and a nonempty task of at most 512 KiB.", nil
 	}
 	inherit := args.FreshContext != nil && !*args.FreshContext
 	if preset := strings.TrimSpace(args.Preset); preset != "" {

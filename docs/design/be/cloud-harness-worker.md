@@ -42,7 +42,7 @@ sequenceDiagram
 
 Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目录与 Memory 目录的顺序组装 system 文本。每次模型请求另附当前时间提醒。每次模型请求按实际选中的模型查询所属组织的模型目录。首轮、工具续跑和子 Agent 请求都将配置的 `max_output_tokens` 传给 Fantasy。模型未配置该字段时使用 16,384 token。规则按 Harness 的工具与线程能力调整，详见 [Agent 分层系统提示词](agent-system-prompt.md)。
 
-版本 4 的新投递包括用户文本、选择响应引用和沙箱工具结果引用。各类投递都带组织、工作区和会话范围。用户输入的 `Nats-Msg-Id` 使用公开事件 UUID，选择响应用 `choice_response:<event_uuid>`，异步工具完成用 `tool_result:<tool_uuid>`。
+版本 4 的新投递包括用户文本、选择响应引用和沙箱工具结果引用。各类投递都带组织、工作区和会话范围。用户输入的 `Nats-Msg-Id` 使用公开事件 UUID，选择响应用 `choice_response:<event_uuid>`，异步工具完成用 `tool_result:<tool_uuid>`。单条输入事件及子 Agent 委派提示词上限为 512 KiB（超过 32 KiB 持久化阈值时自动经 `event_payload_blobs` 外置并在入队前还原），对应 `OMA_HARNESS_TASKS` JetStream 单消息上限为 1 MiB。
 
 Session API 在同一个事务中写入公开用户事件和内部输入。Session 激活时持有 Session 与 Code Session 行锁，从内部队列读取待发布的输入，取得所有 PubAck 后切换到 active。active Session 的 Events API 在提交后立即尝试通过 `InputSender` 投递。发布失败时返回 503，客户端使用相同的 `Idempotency-Key` 重试，服务端复用原事件 UUID。Harness 输入维护循环也会补发 active Session 已提交但未记录 PubAck 的输入，包括进程在提交和投递之间退出的情况。
 
@@ -67,7 +67,7 @@ OMA 对应的并发边界是一条投递。直接执行 `oma-harness-worker` 时
 - `harness_conversation_history` 按 `(session_uuid, thread_uuid, message_seq)` 保存有序模型消息，用行内 `id` 作为主键，按 `(session_uuid, thread_uuid, message_id)` 去重。消息用序列化 JSON 文本保存，助手消息以 `calls` 数组保存一条回复中的多个工具调用并兼容历史单调用 `call` 字段，工具内容中的转义字符可原样往返。
 - `harness_tool_calls` 按 `session_uuid`、线程、助手消息 `message_id` 与 `call_index` 保存每条工具调用的稳定 `tool_uuid`、原始 `call_id`、工具名、参数、审批状态（`approval_required`、`decision`、`deny_message`）以及最终结果（`result_text`、`result_failed`）。
 - `harness_thread_hierarchy` 用 `thread_uuid` 标识线程。`root_thread_uuid` 和 `parent_thread_uuid` 引用这个标识，`spawn_message_seq` 记录子线程可继承的父线程消息上限。线程行同时保存触发工具 ID、线程标志和该线程的 `message_count`。
-- `harness_compaction_summaries` 用行内 `id` 作主键，按 `(session_uuid, thread_uuid, up_to_seq)` 保存摘要。`up_to_seq` 是该摘要覆盖的最后一个消息序号。读取历史时支持祖先截止位置、fresh-context 边界和摘要后的消息。调度器尚未自动触发上下文压缩。
+- `harness_compaction_summaries` 用行内 `id` 作主键，按 `(session_uuid, thread_uuid, up_to_seq)` 保存摘要。`up_to_seq` 是该摘要覆盖的最后一个消息序号。读取历史时将最新摘要作为 `UserMessage` 置于上下文起点，并支持祖先截止位置、fresh-context 边界和摘要后的增量消息。
 - `harness_thread_state` 按 `(session_uuid, thread_uuid)` 保存运行状态，使用与 Infinity DynamoDB 一致的 `metadata` 和 `pending_user_choices`。`version` 用于生成助手历史的消息标识。元数据存于根线程。
 
 Worker 在持有租约时读取已提交的历史，并按稳定的消息 ID 将尚未写入的输入合入模型请求。模型网关成功提交时，从内部输入记录读取正文，在一个事务内追加本次输入和助手消息、写入公开事件和批次工具记录并推进执行阶段。线程行锁保护历史去重和消息计数。Session 删除时清理对应的会话持久化表。公开 API、SSE 与 Webhook 从 `session_events` 的公共事件字段读取。执行检查点只供 Worker 和网关使用。
@@ -81,7 +81,7 @@ Worker 在持有租约时读取已提交的历史，并按稳定的消息 ID 将
 
 迁移 `00172` 删除原有 `state_data`，新状态表从空表开始。迁移会清空原列中的执行检查点、去重 ID、元数据、订阅和待选项。会话历史表和消息计数继续保存已有历史。
 
-迁移 `00174` 删除 `cloud_harness_turns` 和 `cloud_harness_tools`。迁移 `00175` 在 `harness_thread_state` 增加执行字段，并删除 `session_events.harness_execution`。旧执行检查点不迁移。公开事件与会话历史继续保留。迁移 `00176` 删除线程级 `processed_message_ids`。迁移 `00177` 删除持久化的 `pending`。迁移 `00179` 删除 Agent 订阅状态 `harness_thread_state.active_subscriptions` 和 `harness_thread_hierarchy.is_subscription_event`。迁移 `00180` 新增 `harness_tool_calls` 以支持单条助手消息内的多工具调用批次，并移除 `harness_conversation_history` 上的旧单工具执行列（不迁移旧单工具执行数据）。迁移 `00181` 移除 `harness_thread_state` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束收敛为 `(session_uuid, thread_uuid)`。迁移 `00182` 移除 `harness_conversation_history` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束与索引收敛为基于 `(session_uuid, thread_uuid)`。迁移 `00183` 移除 `harness_compaction_summaries` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束收敛为 `(session_uuid, thread_uuid, up_to_seq)`。迁移 `00184` 移除 `harness_thread_hierarchy` 上的 `organization_uuid` 和 `workspace_uuid` 列，索引收敛为 `(session_uuid)`；所有 Harness 子表的单会话读写均直接按 `session_uuid` 单表访问。
+迁移 `00174` 删除 `cloud_harness_turns` 和 `cloud_harness_tools`。迁移 `00175` 在 `harness_thread_state` 增加执行字段，并删除 `session_events.harness_execution`。旧执行检查点不迁移。公开事件与会话历史继续保留。迁移 `00176` 删除线程级 `processed_message_ids`。迁移 `00177` 删除持久化的 `pending`。迁移 `00179` 删除 Agent 订阅状态 `harness_thread_state.active_subscriptions` 和 `harness_thread_hierarchy.is_subscription_event`。迁移 `00180` 新增 `harness_tool_calls` 以支持单条助手消息内的多工具调用批次，并移除 `harness_conversation_history` 上的旧单工具执行列（不迁移旧单工具执行数据）。迁移 `00181` 移除 `harness_thread_state` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束收敛为 `(session_uuid, thread_uuid)`。迁移 `00182` 移除 `harness_conversation_history` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束与索引收敛为基于 `(session_uuid, thread_uuid)`。迁移 `00183` 移除 `harness_compaction_summaries` 上的 `organization_uuid` 和 `workspace_uuid` 列，唯一约束收敛为 `(session_uuid, thread_uuid, up_to_seq)`。迁移 `00184` 移除 `harness_thread_hierarchy` 上的 `organization_uuid` 和 `workspace_uuid` 列，索引收敛为 `(session_uuid)`；所有 Harness 子表的单会话读写均直接按 `session_uuid` 单表访问。迁移 `00185` 扩展 `harness_thread_state` 的 `harness_thread_execution_check` 约束，允许 `task_kind` 为 `compaction` 与 `compaction_continue`（`task_uuid` 非空且 `tool_uuid` 为空）。
 
 ## 工具执行
 
@@ -137,6 +137,27 @@ Harness 读取 Code Session 已固定的 `subagents` 配置，遵守 inline 开�
 根线程执行检查点中的 `subagent_thread_uuid` 和 `delegation_tool_uuid` 决定当前租约的执行线程和报告目标。子工具通过对应的助手历史行关联委派。旧投递重放时，Worker 按 PG 中的当前阶段继续，避免重复创建子线程或回填报告。子线程的模型预览、模型事件及工具事件都进入对应 Session Thread 事件流。委派和报告按现有规则在父子线程各留一个事件副本。
 
 普通测试覆盖工具策略、预定义 Agent 选择和子任务输入。定向 PostgreSQL 回归覆盖旧租约拒绝、上下文隔离、沙箱任务检查点、报告回传、继续原线程和重试耗尽。
+
+## 上下文压缩
+
+Cloud Harness 默认启用自动上下文压缩，触发策略与摘要模板对齐 Crush：
+
+- **触发阈值**：每次普通模型请求完成后，Worker 读取当前线程所用模型的 `context_window`（未配置时默认 262,144，与 Brain 默认值一致），以网关返回的 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens + output_tokens` 作为上下文占用（上游返回全零用量时回退到基于本次提示词与回复字符数的近似估算）。当 `context_window > 200,000` 时保留 `20,000` token 缓冲，否则保留 `20%`；剩余空间小于等于阈值时标记需要压缩。单回合（及单次子线程委派）自动压缩次数上限为 3 次，防止循环压缩。
+- **纯文本结束触发**：本步没有待执行工具时，事务先提交公开 `agent.message` 与对话历史，暂不发布 `session.status_idle`，直接推进到 `task_kind = compaction`（`compact_continue = false`）。压缩完成后同事务写入 `harness_compaction_summaries`、发布 `agent.thread_context_compacted`（携带 `pre_compaction_tokens` 且不暴露摘要正文），随后结算回合（根线程发布 `session.status_idle`，子线程使用压缩前保留的原始报告回报父线程）。
+- **工具调用中途触发**：本步产生工具调用或用户选择时，事务先记录待压缩标记并正常执行完整工具批次。批次全部工具结算后，事务将全部工具结果写入 `harness_conversation_history` 以闭合工具调用，再推进到 `task_kind = compaction`（`compact_continue = true`）。压缩提交成功后推进到 `task_kind = compaction_continue`，Worker 以原始用户请求（或子线程委派任务）构造续跑提示在压缩后的新上下文中继续执行。
+- **摘要模型调用与失败语义**：`compaction` 任务使用当前线程模型、无工具、无时间提醒，沿用当前线程的 `system` 提示词（保留 Agent 级规则并复用前缀 KV Cache），将 `templates/harness_summary.md.tpl` 附于末尾用户摘要指令中，允许 `max_tokens` 截断产出非空摘要。请求携带 `X-OMA-Model-Purpose: compaction`，网关和 `worker/events` 通道抑制公开消息与思考预览，保留 `span.model_request_start/end` 与计费。压缩失败沿用 3 次重试上限；重试耗尽或被中断时不写入摘要、不破坏已有历史，并按普通失败/中断语义结算当前回合或子线程。
+
+```mermaid
+flowchart TD
+    M["普通模型请求完成"] --> C{"剩余上下文 <= 阈值?"}
+    C -- 否 --> N["按既有路径结束或执行工具"]
+    C -- 是 --> T{"是否包含工具调用?"}
+    T -- 否 --> S1["提交历史与回复 -> compaction (continue=false)"]
+    S1 --> D1["写摘要 + agent.thread_context_compacted -> 结束回合/回报父线程"]
+    T -- 是 --> S2["标记待压缩 -> 执行完整工具批次"]
+    S2 --> S3["闭合全部工具结果到历史 -> compaction (continue=true)"]
+    S3 --> D2["写摘要 + agent.thread_context_compacted -> compaction_continue 续跑"]
+```
 
 ## 停止执行
 

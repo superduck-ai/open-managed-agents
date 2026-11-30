@@ -103,6 +103,13 @@ func TestHarnessRecordedMessageBindings(t *testing.T) {
 		wantSQLFragments:  []string{"FROM harness_conversation_history", "thread_uuid = $2", "message_id = $3"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: harnessConversationMapperFindMessageByIDStatement,
+		bound:     buildHarnessConversationMapperFindMessageByID(yourbatis.DialectPostgres, key, "message"),
+		wantID:    "HarnessConversationMapper.FindMessageByID", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID", "messageID"},
+		wantSQLFragments:  []string{"SELECT message_data FROM harness_conversation_history", "thread_uuid = $2", "message_id = $3"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessConversationMapperListTurnMessagesStatement,
 		bound:     buildHarnessConversationMapperListTurnMessages(yourbatis.DialectPostgres, key, "turn"),
 		wantID:    "HarnessConversationMapper.ListTurnMessages", wantKind: yourbatis.StatementSelect,

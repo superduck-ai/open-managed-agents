@@ -1,6 +1,7 @@
 package harnessworker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,12 +16,15 @@ import (
 )
 
 const (
-	legacyTextVersion  = 2
-	legacyTaskVersion  = 3
-	deliveryVersion    = 4
-	userInputKind      = "user_input"
-	choiceResponseKind = db.HarnessChoiceResponse
-	toolResultKind     = db.HarnessToolResult
+	legacyTextVersion      = 2
+	legacyTaskVersion      = 3
+	deliveryVersion        = 4
+	userInputKind          = "user_input"
+	choiceResponseKind     = db.HarnessChoiceResponse
+	toolResultKind         = db.HarnessToolResult
+	natsErrDupInProcess    = jetstream.ErrorCode(10158)
+	publishDupRetryAttempt = 4
+	publishDupRetryDelay   = 50 * time.Millisecond
 )
 
 type deliveryEnvelope struct {
@@ -80,7 +84,7 @@ func publishDelivery(ctx context.Context, js jetstream.JetStream, envelope deliv
 	if err := envelope.validate(); err != nil {
 		return err
 	}
-	payload, err := json.Marshal(envelope)
+	payload, err := marshalDelivery(envelope)
 	if err != nil {
 		return err
 	}
@@ -90,8 +94,33 @@ func publishDelivery(ctx context.Context, js jetstream.JetStream, envelope deliv
 	if kind := envelope.resumeKind(); kind != "" {
 		messageID = kind + ":" + messageID
 	}
-	_, err = js.Publish(ctx, taskSubject, payload, jetstream.WithMsgID(messageID))
+	for attempt := range publishDupRetryAttempt {
+		_, err = js.Publish(ctx, taskSubject, payload, jetstream.WithMsgID(messageID))
+		if !isDuplicateInProcessError(err) || attempt == publishDupRetryAttempt-1 {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(publishDupRetryDelay):
+		}
+	}
 	return err
+}
+
+func isDuplicateInProcessError(err error) bool {
+	apiErr, ok := errors.AsType[*jetstream.APIError](err)
+	return ok && apiErr.ErrorCode == natsErrDupInProcess
+}
+
+func marshalDelivery(envelope deliveryEnvelope) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(envelope); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
 }
 
 func decodeDelivery(data []byte) (deliveryEnvelope, error) {

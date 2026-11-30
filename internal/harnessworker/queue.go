@@ -13,7 +13,7 @@ const (
 	streamName             = "OMA_HARNESS_TASKS"
 	taskSubject            = "oma.harness.task.v1"
 	consumerName           = "oma_harness"
-	maxDeliveryMessageSize = 512 << 10
+	maxDeliveryMessageSize = 1 << 20
 )
 
 type Queue struct {

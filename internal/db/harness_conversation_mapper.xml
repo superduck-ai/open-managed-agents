@@ -38,6 +38,9 @@
         <if test="upTo != nil">AND message_seq &lt;= #{upTo}</if>
         ORDER BY message_seq
     </select>
+    <select id="FindMessageByID" result="optional" resultType="string">
+        SELECT message_data FROM harness_conversation_history WHERE <include refid="thread"/> AND message_id = #{messageID}
+    </select>
     <select id="HasMessageID" result="scalar">
         SELECT EXISTS (
             SELECT 1 FROM harness_conversation_history WHERE <include refid="thread"/> AND message_id = #{messageID}

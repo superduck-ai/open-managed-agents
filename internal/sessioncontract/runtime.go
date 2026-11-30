@@ -11,7 +11,7 @@ const CloudHarnessRuntime = "cloud_harness"
 const HarnessTurnHeader = "X-Oma-Harness-Turn"
 const HarnessModelStreamHeader = "X-Oma-Harness-Model-Stream"
 const HarnessModelFactsComment = ": oma-harness-model-facts "
-const HarnessInputMaxBytes = 16 << 10
+const HarnessInputMaxBytes = 512 << 10
 const HarnessToolResultMaxBytes = 64 << 10
 
 const HarnessAskUserQuestion = "AskUserQuestion"

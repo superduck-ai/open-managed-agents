@@ -79,6 +79,6 @@ func (s *HarnessConversationStore) ancestorCompaction(ctx context.Context, ances
 	return nil, nil, ancestors, nil
 }
 
-func harnessSummaryMessage(summary string) harness.AssistantMessage {
-	return harness.AssistantMessage{Text: "[Compacted conversation summary]\n" + summary}
+func harnessSummaryMessage(summary string) harness.UserMessage {
+	return harness.UserMessage{Text: "[Compacted conversation summary]\n" + summary}
 }

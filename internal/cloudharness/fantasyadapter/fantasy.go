@@ -17,6 +17,7 @@ type FantasyModel struct {
 	maxOutputTokens *int64
 	providerOptions fantasy.ProviderOptions
 	callbacks       StreamCallbacks
+	allowMaxTokens  bool
 }
 
 type StreamCallbacks struct {
@@ -59,6 +60,12 @@ func (m *FantasyModel) WithStreamCallbacks(callbacks StreamCallbacks) *FantasyMo
 	return &model
 }
 
+func (m *FantasyModel) WithAllowMaxTokens(allow bool) *FantasyModel {
+	model := *m
+	model.allowMaxTokens = allow
+	return &model
+}
+
 func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) (harness.ModelCompleted, error) {
 	prompt := make(fantasy.Prompt, 0, len(history)+2)
 	if m.systemPrompt != "" {
@@ -82,17 +89,21 @@ func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) 
 	default:
 		return harness.ModelCompleted{}, &fantasy.Error{Title: "invalid argument", Message: "prompt can't be empty when the last message is not a user or tool message"}
 	}
+	var toolChoice *fantasy.ToolChoice
+	if len(m.tools) > 0 {
+		toolChoice = new(fantasy.ToolChoiceAuto)
+	}
 	stream, err := m.model.Stream(ctx, fantasy.Call{
 		Prompt:          prompt,
 		MaxOutputTokens: m.maxOutputTokens,
 		Tools:           m.tools,
-		ToolChoice:      new(fantasy.ToolChoiceAuto),
+		ToolChoice:      toolChoice,
 		ProviderOptions: m.providerOptions,
 	})
 	if err != nil {
 		return harness.ModelCompleted{}, err
 	}
-	return readModelStream(stream, m.callbacks)
+	return readModelStream(stream, m.callbacks, m.allowMaxTokens)
 }
 
 func fantasyMessage(message harness.Message) (fantasy.Message, error) {
@@ -134,9 +145,10 @@ func fantasyUsage(value fantasy.Usage) *harness.Usage {
 		return nil
 	}
 	return &harness.Usage{
-		InputTokens:       value.InputTokens,
-		OutputTokens:      value.OutputTokens,
-		TotalTokens:       value.TotalTokens,
-		CachedInputTokens: value.CacheReadTokens,
+		InputTokens:         value.InputTokens,
+		OutputTokens:        value.OutputTokens,
+		TotalTokens:         value.TotalTokens,
+		CachedInputTokens:   value.CacheReadTokens,
+		CacheCreationTokens: value.CacheCreationTokens,
 	}
 }

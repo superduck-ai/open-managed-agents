@@ -6,7 +6,6 @@ import (
 	"errors"
 	"time"
 
-	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -30,7 +29,7 @@ func validateHarnessInputs(session db.Session, events []db.SessionEvent) error {
 	}
 	for _, event := range events {
 		if len(event.Payload) > sessioncontract.HarnessInputMaxBytes {
-			return errors.New("cloud harness accepts input events up to 16 KiB")
+			return errors.New("cloud harness accepts input events up to 512 KiB")
 		}
 		var err error
 		switch event.EventType {
@@ -50,7 +49,7 @@ func validateHarnessInputs(session db.Session, events []db.SessionEvent) error {
 	return nil
 }
 
-func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.CodeSession, lease db.HarnessTurnLease, phase db.HarnessModelPhase, payloads []json.RawMessage, completion *harness.Transition) error {
+func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.CodeSession, lease db.HarnessTurnLease, phase db.HarnessModelPhase, payloads []json.RawMessage, completion *db.HarnessModelCompletion) error {
 	session, found, err := h.db.GetSessionByUUID(ctx, lease.Ref.WorkspaceUUID, lease.Ref.SessionUUID)
 	if err != nil {
 		return err
@@ -74,7 +73,15 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 			return err
 		}
 	}
+	events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)
+	if err != nil {
+		return err
+	}
 	events, err = h.db.RecordHarnessModelEvents(ctx, lease, codeSession, phase, events, committed)
+	if err != nil {
+		return err
+	}
+	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
 	if err != nil {
 		return err
 	}
@@ -83,18 +90,13 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 }
 
-func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurnRef, transition harness.Transition) (*db.HarnessModelCompletion, error) {
-	if len(transition.Messages) != 1 {
-		return nil, db.ErrInvalidState
+func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurnRef, completion db.HarnessModelCompletion) (*db.HarnessModelCompletion, error) {
+	if completion.CompactionSummary != "" {
+		return &completion, nil
 	}
-	message, ok := transition.Messages[0].(harness.AssistantMessage)
-	if !ok {
-		return nil, db.ErrInvalidState
-	}
-	completion := &db.HarnessModelCompletion{Message: message, Pending: transition.Pending}
 	task, _, err := h.db.HarnessTurnTask(ctx, ref)
 	if err != nil || task.Kind != "" {
-		return completion, err
+		return &completion, err
 	}
 	input, found, err := h.db.FindHarnessInput(ctx, ref)
 	if err != nil {
@@ -108,7 +110,7 @@ func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurn
 		return nil, err
 	}
 	completion.UserText = inputMessage.Text
-	return completion, nil
+	return &completion, nil
 }
 
 func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.CodeSession, lease db.HarnessTurnLease, taskUUID string, result sessioncontract.HarnessToolResult, payload json.RawMessage) error {
@@ -123,7 +125,15 @@ func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.C
 	if err != nil {
 		return err
 	}
+	events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)
+	if err != nil {
+		return err
+	}
 	events, err = h.db.FinishHarnessTool(ctx, session.ExternalID, lease, taskUUID, result, events)
+	if err != nil {
+		return err
+	}
+	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
 	if err != nil {
 		return err
 	}
@@ -134,6 +144,10 @@ func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.C
 
 func (h *Handler) PublishHarnessDelegation(ctx context.Context, code db.CodeSession, lease db.HarnessTurnLease, tool db.HarnessTool, delegation db.HarnessDelegation) error {
 	events, err := h.db.StartHarnessSubagent(ctx, lease, code, tool, delegation)
+	if err != nil {
+		return err
+	}
+	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
 	if err != nil {
 		return err
 	}

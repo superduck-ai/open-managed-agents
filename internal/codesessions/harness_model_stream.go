@@ -50,13 +50,17 @@ const (
 	HarnessModelDone       HarnessModelNext = "done"
 	HarnessModelTool       HarnessModelNext = "tool"
 	HarnessModelUserChoice HarnessModelNext = "user_choice"
+	HarnessModelCompacted  HarnessModelNext = "compacted"
 )
 
 type HarnessModelFinal struct {
-	Facts  HarnessModelFacts   `json:"facts"`
-	Blocks []HarnessModelBlock `json:"blocks,omitempty"`
-	Calls  []harness.ToolCall  `json:"calls,omitempty"`
-	Next   HarnessModelNext    `json:"next,omitempty"`
+	Facts               HarnessModelFacts   `json:"facts"`
+	Blocks              []HarnessModelBlock `json:"blocks,omitempty"`
+	Calls               []harness.ToolCall  `json:"calls,omitempty"`
+	Next                HarnessModelNext    `json:"next,omitempty"`
+	Compact             bool                `json:"compact,omitempty"`
+	PreCompactionTokens int64               `json:"pre_compaction_tokens,omitempty"`
+	Summary             string              `json:"summary,omitempty"`
 }
 
 func (h *Handler) handleHarnessModelStream(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +141,19 @@ func (s *Service) resumeHarnessModelRequest(ctx context.Context, lease db.Harnes
 	if err := json.Unmarshal(start.Payload, &event); err != nil {
 		return nil, err
 	}
-	return s.modelRequest(ctx, code, "", event.Model, &lease)
+	request, err := s.modelRequest(ctx, code, "", event.Model, &lease)
+	if err != nil {
+		return nil, err
+	}
+	taskKind, err := s.db.HarnessTurnTaskKind(ctx, lease)
+	if err != nil {
+		return nil, err
+	}
+	if taskKind == db.HarnessCompactionTask {
+		request.SuppressPublicOutput = true
+		request.harnessCompaction = true
+	}
+	return request, nil
 }
 
 func (s *Service) applyHarnessModelFrame(ctx context.Context, request *ModelRequest, frame HarnessModelFrame) error {
@@ -177,7 +193,10 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 	result := ModelRequestResult{
 		EndedAt: f.Facts.EndedAt, Usage: f.Facts.Usage,
 		UpstreamRequestID: f.Facts.UpstreamRequestID, ErrorType: f.Facts.ErrorType,
-		harnessNext: f.Next,
+		harnessNext:                f.Next,
+		harnessCompact:             f.Compact,
+		harnessPreCompactionTokens: f.PreCompactionTokens,
+		harnessCompactionSummary:   f.Summary,
 	}
 	if len(f.Calls) > 0 {
 		result.ToolUseIDs = make([]string, 0, len(f.Calls))

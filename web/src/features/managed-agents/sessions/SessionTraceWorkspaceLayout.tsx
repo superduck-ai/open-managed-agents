@@ -37,12 +37,14 @@ export function SessionTraceWorkspaceLayout({
   primary,
   inspector,
   inspectorOpen,
+  initiallyShowInspector = false,
   onInspectorCollapse,
   resizeLabel,
 }: {
   primary: ReactNode;
   inspector: ReactNode;
   inspectorOpen: boolean;
+  initiallyShowInspector?: boolean;
   onInspectorCollapse?: () => void;
   resizeLabel: string;
 }) {
@@ -57,12 +59,15 @@ export function SessionTraceWorkspaceLayout({
   // treating an unknown `0px` as compact would briefly inert the transcript
   // and steal focus before the real container breakpoint is known.
   const compact = containerWidth > 0 && containerWidth < sessionTraceDualPaneMinWidth;
-  const previousCompactRef = useRef(false);
+  const previousCompactRef = useRef<boolean | null>(null);
   useLayoutEffect(() => {
-    const enteringCompact = compact && !previousCompactRef.current;
+    if (containerWidth <= 0) return;
+    const previousCompact = previousCompactRef.current;
     previousCompactRef.current = compact;
-    if (enteringCompact) onInspectorCollapse?.();
-  }, [compact, onInspectorCollapse]);
+    if (compact && (previousCompact === false || (previousCompact === null && !initiallyShowInspector))) {
+      onInspectorCollapse?.();
+    }
+  }, [compact, containerWidth, initiallyShowInspector, onInspectorCollapse]);
   const compactInspectorOpen = compact && inspectorOpen;
   const splitInspectorOpen = inspectorOpen && !compact;
   const maximumInspectorWidth = Math.round(sessionTraceInspectorMaximumWidth(containerWidth, viewportWidth));
@@ -134,10 +139,12 @@ export function SessionTraceWorkspaceLayout({
           </div>
         </ResizablePanel>
         <ResizableHandle
+          withHandle
           aria-label={resizeLabel}
           disabled={!splitInspectorOpen}
           hidden={!splitInspectorOpen}
-          className="session-trace-resize-handle cursor-col-resize bg-transparent"
+          className="group/resize session-trace-resize-handle z-20 -mr-1 w-2 cursor-col-resize bg-transparent after:bg-transparent hover:after:bg-transparent data-[separator=active]:after:bg-transparent data-[separator=hover]:after:bg-transparent"
+          handleClassName="h-6 w-[3px] rounded-full border-0 bg-muted-foreground/25 p-0 shadow-none transition-all duration-150 ease-out motion-reduce:transition-none [&_svg]:hidden group-hover/resize:h-9 group-hover/resize:w-1 group-hover/resize:bg-muted-foreground/60 group-data-[separator=active]/resize:h-11 group-data-[separator=active]/resize:w-1 group-data-[separator=active]/resize:bg-foreground/80"
           onPointerDown={() => {
             userResizingInspectorRef.current = true;
           }}
@@ -189,6 +196,6 @@ function sessionTraceInspectorViewportClassName(compact: boolean, inspectorOpen:
   return clsx(
     'h-full min-h-0 min-w-0 overflow-hidden',
     !inspectorOpen && 'hidden',
-    compact && inspectorOpen && 'absolute inset-0 z-20 bg-card',
+    compact && inspectorOpen ? 'absolute inset-1.5 z-20' : 'p-1.5 pl-0',
   );
 }

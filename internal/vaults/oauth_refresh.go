@@ -136,6 +136,9 @@ func (i *Injector) finishFailedMCPOAuthExchange(
 		return token, current, nil
 	}
 	if permanentOAuthRefreshFailure(exchangeErr) && ctx.Err() == nil {
+		if err := store.ClearVaultCredentialSecret(ctx, *current); err != nil {
+			return "", nil, errors.Join(exchangeErr, err)
+		}
 		i.enqueueRefreshFailure(ctx, *current)
 	}
 	return "", nil, exchangeErr
@@ -295,6 +298,7 @@ func exchangeMCPOAuthRefresh(
 	nextAuth := mcpOAuthCredentialAuth{
 		Type:                   credentialAuthTypeMCPOAuth,
 		MCPServerURL:           publicAuth.MCPServerURL,
+		OAuthServiceURL:        publicAuth.OAuthServiceURL,
 		ClientCredentialSource: source,
 		ExpiresAt:              resolveExpiresAtAfterRefresh(now, publicAuth.ExpiresAt, token.ExpiresIn),
 		Refresh:                &nextRefresh,

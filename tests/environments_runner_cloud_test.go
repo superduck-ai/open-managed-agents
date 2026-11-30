@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"slices"
@@ -35,7 +36,6 @@ func TestEnvironmentRunnerLaunchesManagedAgentCloudSession(t *testing.T) {
 		t.Fatalf("load config: %v", err)
 	}
 	cfg.CodeSession.SandboxAPIBaseURL = "http://code-session-sandbox.example.test"
-	cfg.EnvironmentRunner.ManagerPath = "/usr/local/bin/environment-manager"
 	cfg.EnvironmentRunner.ClaudePath = "/opt/claude-code/bin/claude"
 	cfg.E2B.Template = "fake-template"
 	store := newFakeStore("runner-cloud-bucket")
@@ -579,7 +579,6 @@ func runPackageEnvironment(t *testing.T, testCase packageRunnerCase) (*recording
 		t.Fatalf("load config: %v", err)
 	}
 	cfg.CodeSession.SandboxAPIBaseURL = "http://code-session-sandbox.example.test"
-	cfg.EnvironmentRunner.ManagerPath = "/usr/local/bin/environment-manager"
 	cfg.EnvironmentRunner.ClaudePath = "/opt/claude-code/bin/claude"
 	cfg.EnvironmentRunner.PackageProvisionTimeout = cfgPackageProvisionTimeoutForTest
 	cfg.E2B.Template = "fake-template"
@@ -767,7 +766,6 @@ func TestEnvironmentRunnerRevokesCodeSessionWhenManagerStartFails(t *testing.T) 
 		t.Fatalf("load config: %v", err)
 	}
 	cfg.CodeSession.SandboxAPIBaseURL = "http://code-session-sandbox.example.test"
-	cfg.EnvironmentRunner.ManagerPath = "/usr/local/bin/environment-manager"
 	cfg.EnvironmentRunner.ClaudePath = "/opt/claude-code/bin/claude"
 	cfg.E2B.Template = "fake-template"
 
@@ -831,7 +829,6 @@ func TestEnvironmentRunnerInstallsManagedAgentCustomSkill(t *testing.T) {
 		t.Fatalf("load config: %v", err)
 	}
 	cfg.CodeSession.SandboxAPIBaseURL = "http://code-session-sandbox.example.test"
-	cfg.EnvironmentRunner.ManagerPath = "/usr/local/bin/environment-manager"
 	cfg.EnvironmentRunner.ClaudePath = "/opt/claude-code/bin/claude"
 	cfg.E2B.Template = "fake-template"
 
@@ -927,7 +924,7 @@ func TestEnvironmentRunnerInstallsManagedAgentCustomSkill(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load skill session runtime: %v", err)
 	}
-	queued, err := app.db.ScheduleEnvironmentSandboxRecoveryForCodeSession(ctx, codeSession.ExternalID, provider.sandboxID, errors.New("sandbox removed"))
+	queued, err := app.db.ScheduleEnvironmentSandboxRecoveryForCodeSession(ctx, codeSession.ExternalID, provider.sandboxID, errors.New("sandbox removed"), "")
 	if err != nil || !queued {
 		t.Fatalf("queue skill session recovery = (%t, %v)", queued, err)
 	}
@@ -954,7 +951,6 @@ func TestEnvironmentRunnerProjectsSkillsWithoutDownloadingArchives(t *testing.T)
 		t.Fatalf("load config: %v", err)
 	}
 	cfg.CodeSession.SandboxAPIBaseURL = "http://code-session-sandbox.example.test"
-	cfg.EnvironmentRunner.ManagerPath = "/usr/local/bin/environment-manager"
 	cfg.EnvironmentRunner.ClaudePath = "/opt/claude-code/bin/claude"
 	cfg.E2B.Template = "fake-template"
 
@@ -1039,7 +1035,6 @@ func TestEnvironmentRunnerResolvesLimitedNetworkWithManagedAgentMCPHosts(t *test
 		t.Fatalf("load config: %v", err)
 	}
 	cfg.CodeSession.SandboxAPIBaseURL = "http://code-session-sandbox.example.test"
-	cfg.EnvironmentRunner.ManagerPath = "/usr/local/bin/environment-manager"
 	cfg.EnvironmentRunner.ClaudePath = "/opt/claude-code/bin/claude"
 	cfg.E2B.Template = "fake-template"
 
@@ -1130,7 +1125,6 @@ func TestEnvironmentRunnerClearsStaleMCPHosts(t *testing.T) {
 				t.Fatalf("load config: %v", err)
 			}
 			cfg.CodeSession.SandboxAPIBaseURL = "http://code-session-sandbox.example.test"
-			cfg.EnvironmentRunner.ManagerPath = "/usr/local/bin/environment-manager"
 			cfg.EnvironmentRunner.ClaudePath = "/opt/claude-code/bin/claude"
 			cfg.E2B.Template = "fake-template"
 
@@ -1218,7 +1212,6 @@ func TestEnvironmentRunnerDoesNotCreateCodeSessionWhenResolveFails(t *testing.T)
 		t.Fatalf("load config: %v", err)
 	}
 	cfg.CodeSession.SandboxAPIBaseURL = "http://code-session-sandbox.example.test"
-	cfg.EnvironmentRunner.ManagerPath = "/usr/local/bin/environment-manager"
 	cfg.EnvironmentRunner.ClaudePath = "/opt/claude-code/bin/claude"
 	cfg.E2B.Template = "fake-template"
 
@@ -1376,9 +1369,21 @@ func (p *recordingRunnerProvider) Create(_ context.Context, _ db.Environment, wo
 	return e2bruntime.Sandbox{ID: p.sandboxID}, nil
 }
 
+func (p *recordingRunnerProvider) SetTimeout(context.Context, string, time.Duration) error {
+	return nil
+}
+
 func (p *recordingRunnerProvider) Kill(_ context.Context, sandboxID string) error {
 	p.kills = append(p.kills, sandboxID)
 	return nil
+}
+
+func (p *recordingRunnerProvider) WriteFileFrom(ctx context.Context, sandboxID, path string, reader io.Reader) error {
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return err
+	}
+	return p.WriteFile(ctx, sandboxID, path, data)
 }
 
 func (p *recordingRunnerProvider) WriteFile(_ context.Context, sandboxID, path string, data []byte) error {

@@ -2,6 +2,8 @@ package codesessions
 
 import (
 	"context"
+	"github.com/nats-io/nats.go"
+	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -16,23 +18,30 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 	"github.com/superduck-ai/open-managed-agents/internal/webhooks"
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
+	"golang.org/x/sync/singleflight"
 )
 
 // Handler 是 code-session 的 HTTP transport 边界。
 // 它持有协议相关的鉴权、代理连接和日志状态；业务状态与业务编排统一委托给 Service。
 type Handler struct {
-	cfg                    config.Config
-	db                     *db.DB
-	service                *Service
-	logger                 *slog.Logger
-	errorAdapter           *httpapi.ErrorAdapter
-	sandboxTimeoutExtender SandboxTimeoutExtender
-	sandboxRenewals        sandboxRenewals
-	upstreamProxy          upstreamProxyRuntime
-	mcpProxyTransport      http.RoundTripper
-	wrapMCPVaultTransport  mcpProxyTransportWrapper
-	mitmEgress             *vaults.MITMEgress
-	tunnelInvoker          TunnelInvoker
+	oauthCredentials          OAuthCredentialWaiter
+	prepareEnvOAuth           func(context.Context, db.VaultCredential) error
+	resolveEnvOAuthCredential func(context.Context, db.VaultCredential) (vaults.EnvOAuthProviderSnapshot, error)
+	toolCallNotifications     *nats.Conn
+	cfg                       config.Config
+	db                        *db.DB
+	service                   *Service
+	logger                    *slog.Logger
+	errorAdapter              *httpapi.ErrorAdapter
+	sandboxTimeoutExtender    SandboxTimeoutExtender
+	sandboxRenewals           sandboxRenewals
+	sandboxEnsures            singleflight.Group
+	upstreamProxy             upstreamProxyRuntime
+	mcpProxyTransport         http.RoundTripper
+	wrapMCPVaultTransport     mcpProxyTransportWrapper
+	mitmEgress                *vaults.MITMEgress
+	envOAuthProviders         vaults.EnvOAuthProviderDirectory
+	tunnelInvoker             TunnelInvoker
 	// 策略加载函数在生产环境读取数据库，测试可替换为 fixture。
 	loadUpstreamPolicyContext func(ctx context.Context, identity upstreamProxyIdentity) (upstreamProxyPolicyContext, error)
 	loadMCPPolicyContext      func(ctx context.Context, identity upstreamProxyIdentity) (mcpProxyPolicyContext, error)
@@ -44,6 +53,7 @@ type Handler struct {
 	traceAdmission            *otlpAdmission
 	brainClaims               BrainClaimAuthenticator
 	webTools                  *webtools.Client
+	imageAttachments          *brainattachments.Handler
 }
 
 // TunnelInvoker is implemented by the Tunnel DataPlane. Named Runtime Gateway
@@ -117,7 +127,9 @@ func (h *Handler) WithVaultSecrets(secretSvc *secrets.Service, refreshLease vaul
 		return h
 	}
 	injector := vaults.NewInjector(h.db, secretSvc, h.logger).
-		WithPlatformOAuthClients(h.cfg.Vault.PlatformOAuthClients).WithWebhooks(webhookEnqueuer)
+		WithPlatformOAuthClients(h.cfg.Vault.PlatformOAuthClients).
+		WithEnvOAuthProviders(h.envOAuthProviders).
+		WithWebhooks(webhookEnqueuer)
 	if refreshLease != nil {
 		injector = injector.WithRefreshLease(refreshLease)
 	}
@@ -132,6 +144,18 @@ func (h *Handler) WithVaultSecrets(secretSvc *secrets.Service, refreshLease vaul
 		)
 	}
 	h.mitmEgress = vaults.NewMITMEgress(h.db, secretSvc, h.logger, injector)
+	h.prepareEnvOAuth = injector.PrepareEnvOAuthCredential
+	h.resolveEnvOAuthCredential = func(ctx context.Context, credential db.VaultCredential) (vaults.EnvOAuthProviderSnapshot, error) {
+		return vaults.ResolveEnvOAuthCredentialProvider(ctx, secretSvc, credential, h.envOAuthProviders)
+	}
+	return h
+}
+
+func (h *Handler) WithEnvOAuthProviders(providers vaults.EnvOAuthProviderDirectory) *Handler {
+	if h == nil {
+		return nil
+	}
+	h.envOAuthProviders = providers
 	return h
 }
 

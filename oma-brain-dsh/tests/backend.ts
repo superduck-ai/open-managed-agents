@@ -84,12 +84,19 @@ export function toolEvents(command = "original", callId = "call_1"): Payload[] {
 }
 
 export class Backend {
+  skillDocuments: Payload[] = [];
   readonly a = assignment();
   readonly privateLog = new Map<string, Payload>();
   readonly privateAgentIds = new Map<string, string>();
   readonly publicLog = new Map<string, Payload>();
   readonly requests: Payload[] = [];
+  readonly imageObjects = new Map<string, { data: Uint8Array; mediaType: string }>();
+  readonly messageImages = new Map<string, { data: Uint8Array; mediaType: string }>();
+  imageStatus?: number;
+  imageReads = 0;
   readonly timeline: Payload[] = [];
+  loseToolCalls(): void {for(const call of this.toolCallResults.values()) if(call.state==="running") call.state="lost";}
+  readonly toolCallResults = new Map<string, { state: string; result?: Payload; promise?: Promise<Payload> }>();
   readonly executions: Payload[] = [];
   readonly mcpMethods: string[] = [];
   readonly delivered = new Map<string, Payload>();
@@ -142,7 +149,7 @@ export class Backend {
                   Array.isArray(value) ? value.join(",") : value!,
                 ]),
             ),
-            body: incoming.method === "GET" ? undefined : Buffer.concat(chunks),
+            body: incoming.method === "GET" || incoming.method === "HEAD" ? undefined : Buffer.concat(chunks),
           },
         );
         const response = await this.route(request);
@@ -202,7 +209,29 @@ export class Backend {
   async route(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const path = url.pathname;
-    const body: Payload = request.method === "GET" ? {} : await request.json();
+    if (path.startsWith(`/v1/code/sessions/${this.a.session_id}/worker/image-attachments/`)) {
+      if (request.headers.get("Authorization") !== `Bearer ${this.a.ingress_token}`) return new Response(null, { status: 401 });
+      if (request.headers.get("X-Worker-Epoch") !== String(this.a.worker_epoch)) return new Response(null, { status: 409 });
+      if (this.imageStatus) return new Response(null, { status: this.imageStatus });
+      const digest = path.split("/").at(-1)!;
+      if (request.method === "PUT") {
+        const data = new Uint8Array(await request.arrayBuffer());
+        if (new Bun.CryptoHasher("sha256").update(data).digest("hex") !== digest) return new Response(null, { status: 400 });
+        this.imageObjects.set(digest, { data, mediaType: request.headers.get("content-type")! });
+        return new Response(null, { status: 201 });
+      }
+      if (request.method === "GET") this.imageReads++;
+      const object = this.imageObjects.get(digest);
+      return object ? new Response(request.method === "HEAD" ? null : new Uint8Array(object.data).buffer,
+        { headers: { "content-type": object.mediaType, "content-length": String(object.data.byteLength) } }) : new Response(null, { status: 404 });
+    }
+    if (path.startsWith(`/v1/code/sessions/${this.a.session_id}/worker/message-attachments/`)) {
+      if (this.imageStatus) return new Response(null, { status: this.imageStatus });
+      const id = path.split("/").at(-2)!;
+      const image = this.messageImages.get(id);
+      return image ? new Response(new Uint8Array(image.data).buffer, { headers: { "content-type": image.mediaType } }) : new Response(null, { status: 404 });
+    }
+    const body: Payload = request.method === "GET" || request.method === "HEAD" ? {} : await request.json();
     const json = (data: unknown, status = 200) =>
       Response.json(data, { status });
     if (path === `/v1/code/sessions/${this.a.session_id}/worker/otlp/v1/logs`) {
@@ -224,6 +253,10 @@ export class Backend {
       this.registrations++;
       this.timeline.push({ type: "worker.register" });
       return json({ worker_epoch: String(this.a.worker_epoch), observability_enabled: this.a.observability_enabled === true });
+    }
+    if (path === `/v2/sessions/${this.a.session_id}/skills`) {
+      const directory = new URL(request.url).searchParams.get("directory");
+      return json({ skills: this.skillDocuments.filter(skill => !directory || skill.path.split("/").at(-2) === directory) });
     }
     if (path === `/v2/sessions/${this.a.session_id}`) return json({session_context: {
       runtime_tools: this.a.launch.tools, mcp_config: this.a.external_mcp_config ?? {},
@@ -248,6 +281,30 @@ export class Backend {
           .join(""),
         { headers: { "Content-Type": "text/event-stream" } },
       );
+    }
+    const toolCallPath = path.match(/\/threads\/([^/]+)\/tool-calls(?:\/([^/]+))?(\/cancel)?$/);
+    if (toolCallPath) {
+      const threadId=decodeURIComponent(toolCallPath[1]!);
+      const callId=decodeURIComponent(toolCallPath[2] ?? body.call_id);
+      const key=threadId+"/"+callId;
+      if (request.method==="POST" && !toolCallPath[2]) {
+        if (!this.toolCallResults.has(key)) {
+          const params={name:body.tool,arguments:body.input};
+          if (this.rejectTool?.(params)) return json({error:{message:"tool rejected"}},413);
+          if (!this.sandboxCount) {this.sandboxCount++;this.timeline.push({type:"sandbox.prepare"});}
+          this.executions.push(params);this.timeline.push({type:"tool.dispatch",...params});
+          const call:{state:string;result?:Payload;promise?:Promise<Payload>}={state:"running"};
+          this.toolCallResults.set(key,call);
+          if (!this.hangTool) call.promise=Promise.resolve<Payload>(this.onTool ? this.onTool(params):{content:[{type:"text",text:"actual stdout\n"}]}).then(result=>{if(call.state!=="cancelled"){call.result=result;call.state=result.isError?"failed":"succeeded";}return result;}).catch(()=>{call.state="lost";return {isError:true,content:[{type:"text",text:"sandbox lost"}]};});
+        }
+        return json(this.toolCallResults.get(key));
+      }
+      const call=this.toolCallResults.get(key);
+      if (!call) return json({error:{message:"missing call"}},404);
+      if (toolCallPath[3]) {await this.onCancel?.({requestId:callId});call.state="cancelled";return json(call);}
+      if (call.promise && call.state==="running") await Promise.race([call.promise,new Promise(resolve=>setTimeout(resolve,20))]);
+      else if (call.state==="running") await new Promise(resolve=>setTimeout(resolve,20));
+      return json(call);
     }
     if (path === "/sandbox/mcp" || path === `/v2/ccr-sessions/${this.a.session_id}/sandbox/mcp`) {
       if (request.method === "GET") return new Response(null, { status: 405 });
@@ -363,7 +420,7 @@ export class Backend {
               public_event_id: event.payload.request_id, request_id: event.payload.request_id,
               provider_tool_use_id: event.payload.request.tool_use_id,
             };
-            const delegation = ["list_agents", "send_to_agent", "archive_agent"].includes(event.payload.request.tool_name);
+            const delegation = ["list_agents", "subagent", "send_message", "interrupt_agent"].includes(event.payload.request.tool_name);
             await (delegation && this.onDelegationApproval ? this.onDelegationApproval : this.onApproval)?.(event.payload);
           }
         }

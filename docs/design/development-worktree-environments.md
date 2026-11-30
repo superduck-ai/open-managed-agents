@@ -174,8 +174,8 @@ flowchart TD
 
 启用环境隔离后：
 
-- 只停止已记录且属于当前 worktree 的实例，再探测新端口；记录中的端口被其他 worktree 或进程占用时拒绝停止对方。
-- 重启脚本只停止确认属于当前 worktree 的服务；无法确认归属时明确报错。
+- 只停止已记录且属于当前 worktree 的实例，再探测新端口；记录中的端口被其他 worktree 或进程占用时保留对方进程，继续探测空闲端口并更新 runtime 与 alias，不因旧端口记录失效而中断重启。
+- 重启脚本只停止确认属于当前 worktree 的服务；无法确认旧监听进程归属时保留该进程，并继续探测空闲端口。
 - 临时 `PORT`、`API_PORT`、`OMA_API_URL` 等值与绑定配置冲突时，报错，不静默选择其中一个。
 - DSH 显式接收当前环境的 API 地址和 claim token，避免 `.env` 中的默认地址覆盖它们。
 - 如果配置了 diagnostics 固定监听端口，也需要单独检查冲突。
@@ -223,22 +223,23 @@ Compose 的 init-envd 与 e2b-local 使用生成的 `stack.env` 中的 `OMA_E2B_
 
 ```text
 组织：OMA Local
+├── model providers
 └── 用户：test@oma.ai，组织管理员
     ├── default，默认 workspace
     │   ├── default-key-1
-    │   ├── default-key-2
-    │   └── model providers
+    │   └── default-key-2
     └── secondary，普通 workspace
         ├── secondary-key-1
-        ├── secondary-key-2
-        └── model providers
+        └── secondary-key-2
 ```
 
 - `test@oma.ai` 可以访问两个 workspace，并作为四个 API key 的创建人。
 - 普通 workspace 建立对应成员关系；默认 workspace 遵循现有权限规则。
 - 新环境只有上述测试账号和四个初始化 API key，不额外创建 `admin@example.local` 或第五个默认 key。
 - 登录继续沿用现有邮箱验证码流程，不增加密码登录或新的鉴权绕过。
-- 已有数据库不自动删除历史账号、workspace 或 key；无法安全复用时报告冲突。
+- 已有数据库不自动删除历史账号、workspace 或 key；无法安全复用时报告冲突。显式 `--update` 检测到已登记组织缺失时，将旧 state 和 credentials 以 0600 权限备份至生成 secrets 目录的 `update-recovery.json`，先按配置用户邮箱与组织名查找恢复候选。唯一候选必须拥有 admin 用户，复用该组织、用户和名称及默认标记一致的 workspace，只补齐缺失 workspace；多个候选或非 admin 候选时报错，不创建更多同名组织。无候选时才分配新组织和用户。API key、environment 和 provider 重新登记并轮换本地 API key；环境绑定、基础设施端口、固定密钥与 Brain token 保留，仅显式 `--update` 允许上述候选复用，不删除数据库残留资源。新的 pending 身份在写库前持久化，失败后重跑沿用该身份。
+
+开发身份事务支持已存在的组织与用户，按组织范围和 external ID/UUID 验证 workspace，拒绝身份冲突及归档记录，并原子补齐缺失 workspace。回归包括缺失 workspace 的补齐与重复执行、恢复候选歧义和非管理员拒绝。
 
 当前基础 seed 会创建并更新默认用户和资源。启用开发初始化模式后，必须调整其调用关系，使其与文件初始化使用一致的数据来源，防止后续重启把测试用户改回原默认账号。未启用此模式时保留原行为。
 
@@ -283,6 +284,8 @@ workspaces:
 model_providers_file: /home/you/.oma-dev/model-providers.yaml
 ```
 
+调试独立的本地沙箱提供方时，可在 `dev-init.yaml` 显式填写 `local_e2b_api_url`，例如 `http://127.0.0.1:43268`。生成配置和标准重启会把 E2B 的 `api_url`、`sandbox_url` 同时指向该地址，保留本地端口查询协议以及其他服务的端口。独立提供方由使用者启动和维护，开发环境仍保留原 Compose 基础设施。未设置时继续使用本环境 Compose 的 E2B 端口；地址在初始化文件入口校验，不接受凭据、查询参数或片段。
+
 `ref` 是初始化配置内的稳定引用，与显示名称分开。API key 的引用在所属 workspace 内唯一。数据库资源继续使用 UUID 和现有 external ID 机制，引用与实际 ID 的映射保存在环境状态中。
 
 组织初始化不假设现有数据库具备组织 external ID 字段，也不按名称自动接管无归属记录。新环境创建后登记组织 UUID；已有默认组织只能经过明确的归属校验后复用。
@@ -318,16 +321,32 @@ providers:
 
 - 支持现有 `messages` 和 `chat_completions` backend。
 - 默认开发配置直接使用 `api_key`。解析器仍支持 `api_key_env` 和 `api_key_file`，三者必须三选一。
-- 两个 workspace 分别创建 provider 记录，使用同一组文件定义；作用域保持 workspace 专属。
-- 文件中的 `slug` 是新建记录的候选值，省略时使用 `default`。分配时检查整个组织（含组织级及其他 workspace 的连接），冲突时依次尝试 `-2`、`-3` 等后缀，并将结果限制在 32 字符内。例如同一个 `compatible` 定义在两个 workspace 中可以分别得到 `compatible` 和 `compatible-2`；模型引用使用数据库中的实际 slug。
+- 每个文件定义在组织中创建一条 provider，两个 workspace 使用同一组织模型目录。新连接的 `created_by_account_uuid` 为 NULL，表示系统创建。
+- 文件中的 `slug` 是新建记录的候选值，省略时使用 `default`。分配时检查整个组织，冲突时依次尝试 `-2`、`-3` 等后缀，并将结果限制在 32 字符内。模型引用使用数据库中的实际 slug。
 - 重跑优先按状态登记的 external ID 查找，保留实际 slug，不重分配或改写模型引用。旧状态没有 `input_slug` 时，首次重跑沿用数据库身份和迁移后的 slug，并登记当前文件的候选值；之后修改该值会报错，包括 `--update`。已登记记录删除后报错，不按同名连接替换。
-- 创建已提交但 provider 阶段状态尚未保存时，仅按所属 workspace 内唯一的名称恢复身份；同名多条记录时报错，避免接管错误连接。已有登记不受同名显示名称影响。
-- `--update` 继续更新原记录的地址、协议、模型列表与密钥，保留 UUID、external ID、slug 和 workspace；未指定时拒绝覆盖差异。
+- 创建已提交但 provider 阶段状态尚未保存时，仅按组织内唯一的名称恢复身份；同名多条记录时报错，避免接管错误连接。已有登记不受同名显示名称影响。
+- `--update` 继续更新原记录的地址、协议、模型列表与密钥，保留 UUID、external ID、slug 和密钥绑定；未指定时拒绝覆盖差异。
+- 旧状态中的多个 workspace 登记按每条 external ID 继续管理，同一文件定义的全部登记在 `--update` 时一起更新。重新保存的 provider 状态只包含名称、external ID 和 input_slug。历史密钥绑定随原记录保留。
 - provider 密钥经现有 secrets 服务加密后写入当前环境数据库。
 - 模型列表以文件为准，初始化时不自动访问上游同步模型。
+- Provider 输入支持二选一的 `model_ids` 和 `models`，不能同时提供。`models` 为带 `id` 的对象列表，可配置 `name`、`context_window`、`max_output_tokens`、`input_modalities` 和 `image_input`。嵌套字段继续严格校验，未知字段、null、重复模型、非法能力或容量会在资源协调前拒绝。能力校验与 Console 使用同一实现。
+- `model_ids` 更新保留仍存在模型的已有元数据；显式 `models` 是该模型列表及其元数据的完整声明，省略的可选能力使用默认语义。元数据单独变化也必须指定 `--update`，重复应用保持幂等，不改变 Provider 身份。部署输入应写全需要固定的容量和图片限制。
+
+模型能力声明示例，替代同一 Provider 下的 `model_ids`：
+
+```yaml
+models:
+  - id: deepseek-flash
+    input_modalities: [text, image]
+    context_window: 262144
+    max_output_tokens: 32768
+    image_input:
+      max_images: 20
+      max_long_edge: 2048
+```
 - 保留现有 URL 校验和模型数量限制；不同 provider 可使用相同上游模型 ID，通过 `<slug>/<model_id>` 区分。
 - 显式 `slug` 遵守现有格式校验且在文件内唯一。
-- 文件中的 provider 名称作为所属 workspace 内的初始化引用；修改名称视为新增，旧记录不自动删除。
+- 文件中的 provider 名称作为所属组织内的初始化引用；修改名称视为新增，旧记录不自动删除。
 - 密钥是否一致不能通过 last4 判断，应通过现有 secrets 服务解密后在内存比较。
 
 现有 HTTP handler 中的校验和密钥封装应整理到共享业务层，由页面操作和初始化共同调用，避免维护两套业务规则。
@@ -367,10 +386,10 @@ MITM 默认开启。`just dev-init` 首次生成 `.run/config.yaml` 时显式写
 | 未登记资源发生名称或身份冲突   | 报错，不自动接管                   |
 | 文件移除某项资源               | 保留数据库资源                     |
 | API key 已撤销或过期           | 报告状态，不自动恢复               |
-| 已登记用户或 workspace 被删除  | 报告冲突，不自动复活               |
+| 已登记用户或 workspace 被删除  | 普通初始化报告冲突；`--update` 在组织缺失时检查并复用唯一候选 |
 | 重复或并发初始化               | 加锁，避免创建副本                 |
 
-`--update` 保留资源 UUID 和 external ID，只更新已登记资源的可修改配置。身份冲突继续报错，不自动迁移组织归属、不删除资源，也不隐式轮换客户端 API key。
+`--update` 保留资源 UUID 和 external ID，只更新已登记资源的可修改配置。身份冲突继续报错，不自动迁移组织归属、不删除资源。组织缺失时，显式 `--update` 按上述恢复流程轮换客户端 API key，并在终端提示。
 
 四个客户端 API key 和 Brain claim token 使用安全随机值，不从邮箱或环境名称推导。数据库中的客户端 API key 沿用哈希存储。
 
@@ -409,13 +428,13 @@ flowchart TD
     Migration --> Identity[创建组织 用户 workspace 和成员关系]
     Identity --> Keys[创建四个客户端 API key]
     Keys --> Environments[按 workspace 初始化无限制网络的 default 环境]
-    Environments --> Providers[按 workspace 初始化 model providers]
+    Environments --> Providers[按组织初始化 model providers]
     Providers --> Complete[保存映射与完成状态 输出地址和凭据路径]
 ```
 
 使用小型 Go CLI 负责配置解析、初始化和状态查询，Shell 脚本只作为入口及进程管理层。不额外要求安装 `yq`、`psql` 或 `mc`。
 
-组织、用户、workspace、成员关系和 API key 的关联数据库写入保持事务一致。provider 按 workspace 逐个写入，沿用现有 slug 唯一约束。整个初始化跨数据库、文件和对象存储，采用可恢复阶段，不宣称全局事务。
+组织、用户、workspace、成员关系和 API key 的关联数据库写入保持事务一致。provider 按组织输入定义逐个写入，旧状态的多条登记分别恢复，沿用组织内 slug 唯一约束。整个初始化跨数据库、文件和对象存储，采用可恢复阶段，不宣称全局事务。
 
 API key 创建必须同时维护 Console 展示记录和实际鉴权记录，复用现有业务语义。不能只插入鉴权表导致页面不可见，或只插入展示表导致 key 无法使用。
 
@@ -594,7 +613,7 @@ flowchart TD
 
 后端绑定环境在停止旧实例前完成二进制构建；`start-locked` 使用机器本地 flock，从端口探测、配置写入、alias 注册一直保护到 lsof 确认该后端 PID 实际监听。通过继承的 FD 3 通知锁持有者释放锁，随后继续等待前台服务退出。不同 worktree 可以并行编译，但端口分配与开始监听串行执行。Herdr panel 与后台监听进程的归属均以 Git worktree 顶层目录精确匹配，嵌套 linked worktree 不作为当前仓库处理。Brain token 读取失败或为空时在启动前报错。
 
-Provider 回归通过 `TestAPIKeyRecoveryPostgreSQL` 在隔离 PostgreSQL 上验证双 workspace 的组织内唯一 slug、部分创建已提交后的重试、状态重载、旧状态及迁移后 slug 保留、显式更新与模型引用解析，以及同名歧义和已登记记录删除时的拒绝。`TestNextProviderSlug` 覆盖候选分配和长度边界。
+Provider 回归通过 `TestAPIKeyRecoveryPostgreSQL` 在隔离 PostgreSQL 上验证双 workspace 共享的组织目录、旧多条登记全部保留、部分创建已提交后的重试、状态重载、旧状态及迁移后 slug 保留、显式更新与模型引用解析，以及同名歧义和已登记记录删除时的拒绝。`TestNextProviderSlug` 覆盖候选分配和长度边界。
 
 ## 本地 OpenObserve
 
@@ -611,3 +630,5 @@ Compose 返回成功后，在同一栈锁内按项目标签重新列出全部容
 若旧版本漏清理的 profile 资源与新绑定 UUID 冲突，保持归属拒绝，不自动接管或改写 UUID。恢复时应先核对残留资源的旧 UUID、worktree 路径和 Compose 项目，显式清理确认属于旧环境的资源，再使用当前绑定重试回收。
 
 普通单测使用模拟 Docker 覆盖全部 profile 参数、容器/卷/网络单独或同时残留、资源列表失败、Compose 报告项目不存在但仍有资源，以及失败保留状态后重试成功。该测试不删除真实开发环境资源。
+
+同一次初始化流程中，组织缺失恢复完成身份预留及 state/credentials 持久化后，后续身份准备阶段复用该结果，不重复写入这两个文件。失败的准备不会标记完成，允许重试。此状态只存在于本次运行，不跨进程缓存。

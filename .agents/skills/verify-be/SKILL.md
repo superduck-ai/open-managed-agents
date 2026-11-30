@@ -26,6 +26,7 @@ Use this workflow when implementing or fixing Deployment/River, Memory/Filestore
 | Deployment Run creation, scheduled Worker, River state/retry, occurrence idempotency or restart recovery | All four `deployment` scenarios below |
 | Memory/Filestore mounts, mutation, token scope, cross-session lifetime or cleanup | All six `memory` scenarios below; run `memory doctor mounts` for FUSE preflight |
 | Brain Memory catalog discovery, permission or sandbox MCP reads | `chat.brain-memory`; read [Memory](features/memory.md) |
+| Resuming a budget-paused Brain task after raising or removing its cap | `chat.brain-budget`; read [Brain](features/brain.md#会话预算恢复) |
 | Transcript archive/export/restore/delete, compaction boundary, pending cleanup or object integrity | All five `transcript` scenarios below |
 | Files API, file metadata, workspace authorization, storage or cleanup | `files.lifecycle`, `files.isolation`, `files.invalid`, `files.storage`, `files.attachments`, `files.platform`, `files.recovery`, `files.exhaustion`, `files.generated`, `files.performance` |
 | Tool permissions or confirmation | `chat.tools` |
@@ -158,3 +159,9 @@ Scenario deadlines default to 3m for roundtrip/tools/instances, 5m for reliabili
 Memory deadlines default to 3m for portable scenarios and 8m for `mounts`.
 
 CLI migration: `verify-chat run chat.roundtrip` is replaced by `verify-be chat roundtrip`. There are no aliases for the old command. Move local Worker settings to `.verify-be.local.json`. Reports and resource labels now use `verify-be`; old evidence remains where it was generated. Root `doctor` checks only common dependencies.
+
+## Explicit vision scenario
+
+`chat brain-images` and `chat brain-tools` are the exceptions to scripted upstream models. Set `VERIFY_BE_VISION_PROVIDERS` to an explicit private model-providers.yaml file and `VERIFY_BE_VISION_MODEL` to a model declared by exactly one provider in that file. Run `chat doctor brain-images` first. It verifies message images and real Worker Read with a real vision model; see [Brain image coverage](features/brain.md#真实视觉模型与图片). Other scenarios never use these credentials. Include `chat roundtrip` as the chat smoke regression.
+
+`chat brain-tools` uses a real text model for Write/Edit/Read/Grep/Glob/Bash. Set `VERIFY_BE_MODEL_PROVIDERS` and `VERIFY_BE_MODEL`, then run `chat doctor brain-tools` and `chat brain-tools`. Read the Brain feature map. Other scenarios continue using scripted upstream models. Never treat the model answer alone as proof; this scenario also checks sandbox bytes and persisted call states.

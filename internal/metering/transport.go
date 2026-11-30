@@ -3,6 +3,7 @@ package metering
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -55,7 +56,10 @@ func (t *Transport) RoundTrip(request *http.Request) (*http.Response, error) {
 	}
 	request = request.Clone(request.Context())
 	request.Header.Del("Accept-Encoding")
-	observer := &observation{}
+	observer := &observation{responses: strings.HasSuffix(request.URL.Path, "/responses"), rule: calculator.ResponseCost(record.Model)}
+	if strings.HasSuffix(request.URL.Path, "/chat/completions") {
+		observer.chat = &chatObservation{}
+	}
 	finish := sync.OnceFunc(func() { t.finish(request.Context(), record, observer) })
 	response, err := t.Base.RoundTrip(request)
 	if err != nil {
@@ -63,7 +67,8 @@ func (t *Transport) RoundTrip(request *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	observer.streaming = strings.Contains(response.Header.Get("Content-Type"), "text/event-stream")
-	observer.failed = response.StatusCode < 200 || response.StatusCode >= 300
+	observer.httpError = response.StatusCode < 200 || response.StatusCode >= 300
+	observer.failed = observer.httpError
 	response.Body = &observedBody{ReadCloser: response.Body, observer: observer, finish: finish}
 	return response, nil
 }
@@ -116,6 +121,10 @@ func (t *Transport) finish(ctx context.Context, record db.UsageRecord, observer 
 	if cents, ok := calculator.ModelRequestCents(record.Model, tokens); ok && observer.usage.InputTokens != nil {
 		record.ModelCents = new(cents)
 	}
+	if observer.cost != nil {
+		record.ModelCents = new(observer.cost.USDCents)
+		record.ProviderCost, _ = json.Marshal(observer.cost)
+	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	for {
@@ -142,7 +151,11 @@ func (b *observedBody) Read(data []byte) (int, error) {
 	n, err := b.ReadCloser.Read(data)
 	b.observer.write(data[:n])
 	if err != nil {
-		if err != io.EOF {
+		b.observer.eof = errors.Is(err, io.EOF)
+		if !b.observer.eof {
+			if b.observer.chat != nil {
+				b.observer.end()
+			}
 			b.observer.failed = true
 		}
 		b.finish()

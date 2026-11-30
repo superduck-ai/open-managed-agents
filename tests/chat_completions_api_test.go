@@ -26,7 +26,7 @@ func TestLLMProviderAPIBackendConfiguration(t *testing.T) {
 	app := newPayloadIntegrationApp(t, newFakeStore("chat-config"))
 	cookies := app.platformLoginCookies(t, "chat-config@example.com")
 	path := "/api/console/organizations/" + loadDefaultOrganizationUUID(t, app) + "/workspaces/default/llm_providers"
-	for _, backend := range []string{"responses", "", "unknown"} {
+	for _, backend := range []string{"unsupported", "", "unknown"} {
 		body := fmt.Sprintf(`{"name":"invalid","base_url":%q,"api_key":"server-key","api_backend":%q}`, upstream.URL, backend)
 		for _, suffix := range []string{"", "/preview_models"} {
 			payload := body
@@ -46,7 +46,7 @@ func TestLLMProviderAPIBackendConfiguration(t *testing.T) {
 	if created["api_backend"] != llmproviders.ChatCompletions {
 		t.Fatalf("created=%v", created)
 	}
-	provider, err := app.db.GetLLMProvider(t.Context(), loadDefaultOrganizationUUID(t, app), getDefaultDBIDs(t, app.pool).WorkspaceUUID, created["id"].(string))
+	provider, err := app.db.GetLLMProvider(t.Context(), loadDefaultOrganizationUUID(t, app), created["id"].(string))
 	if err != nil || provider.APIBackend != llmproviders.ChatCompletions {
 		t.Fatalf("stored backend=%q err=%v", provider.APIBackend, err)
 	}
@@ -63,11 +63,11 @@ func TestLLMProviderAPIBackendConfiguration(t *testing.T) {
 	if response.StatusCode != http.StatusOK || updated["api_backend"] != llmproviders.ChatCompletions {
 		t.Fatalf("update=%v", updated)
 	}
-	resolved, err := llmproviders.Resolve(t.Context(), app.db, app.vaultSecrets, provider.OrganizationUUID, provider.WorkspaceUUID, "chat-model")
+	resolved, err := llmproviders.Resolve(t.Context(), app.db, app.vaultSecrets, provider.OrganizationUUID, "chat-model")
 	if err != nil || resolved.APIBackend != llmproviders.ChatCompletions {
 		t.Fatalf("resolved backend=%q err=%v", resolved.APIBackend, err)
 	}
-	defaults, err := app.db.ListLLMProviders(t.Context(), provider.OrganizationUUID, provider.WorkspaceUUID)
+	defaults, err := app.db.ListLLMProviders(t.Context(), provider.OrganizationUUID)
 	if err != nil || defaults[0].APIBackend != llmproviders.Messages {
 		t.Fatalf("legacy backend default missing: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestBrainChatCompletionsProxyLifecycle(t *testing.T) {
 		}
 		return res
 	}
-	for _, token := range []string{defaultTestKey, credential.Token} {
+	for _, token := range []string{credential.Token} {
 		response := request(token, "")
 		_ = response.Body.Close()
 		if response.StatusCode != http.StatusForbidden && response.StatusCode != http.StatusUnauthorized {
@@ -207,8 +207,8 @@ func TestBrainChatCompletionsProxyLifecycle(t *testing.T) {
 					count++
 				}
 			}
-			if count != 0 {
-				t.Fatalf("proxy published Brain replies=%d", count)
+			if count != 1 {
+				t.Fatalf("proxy reply count=%d, want 1", count)
 			}
 		}
 	}

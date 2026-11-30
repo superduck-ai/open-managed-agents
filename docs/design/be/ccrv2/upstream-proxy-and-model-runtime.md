@@ -118,7 +118,7 @@ Claude worker 与 upstream proxy 端点由长生命周期的 `codesessions.Handl
 
 1. workspace API key、platform `sessionKey` cookie 按原鉴权链处理；lifecycle-bound code-session token 只在此 `POST` 路径被接受。
 2. code-session token 按 hash 查询，且 code session 必须 active、public session 未 terminated、`worker_lease_expires_at > now()`；失败返回 `401 authentication_error`。
-3. 请求体通过 `http.MaxBytesReader` 限制为 32 MiB；只偷看顶层 `model` 后按当前 workspace 精确解析 Provider，剩余请求体继续流式转发。模型未配置返回 `400`，workspace 无 Provider 返回 `503`。
+3. 请求体通过 `http.MaxBytesReader` 限制为 32 MiB；只偷看顶层 `model` 后按当前组织模型目录精确解析 Provider，剩余请求体继续流式转发。模型未配置返回 `400`，组织无 Provider 返回 `503`。
 4. 目标为该 Provider 的 `{base_url}/v1/messages`；请求 body 原样转发，不改写模型 ID。
 5. 删除下游 `Authorization`、`X-Api-Key` 和所有 hop-by-hop headers。
 6. 解密 Provider Key，并设置为上游 `X-Api-Key`；Key 不进入 sandbox。
@@ -204,6 +204,21 @@ MITM 模式当前只协商 HTTP/1.1：
 7. 当前不记录请求/响应 header 或 body。后续策略引擎可以在解密后的 handler 边界按 method/path/header 决策，但必须单独定义脱敏、审计和凭证注入规则。
 
 不兼容边界：只接受 HTTP/2 的客户端、证书固定（certificate pinning）以及客户端证书认证（mTLS）目标可能失败。此类域名后续应增加显式 pass-through 策略，而不是降低上游证书校验强度。
+
+## 出站公共 Session Header
+
+OMA 在普通 HTTP 代理、HTTPS MITM 代理以及直连 MCP HTTP 转发中，统一设置 `X-OMA-Session-ID`。直连 MCP 在 HTTP ReverseProxy 的 Rewrite 出口写入该值，晚于逐跳 Header 清理，不改变 Tunnel 分发行为。值来自已验证 session-ingress 凭证的 `PublicSessionID`，与创建 Session API 返回的公共 ID 一致，不使用内部 Code Session ID，也不使用 MCP 协议的 `Mcp-Session-Id`。
+
+该 Header 对这些出口已授权放行的目标统一生效，无新增开关、目标配置或 Vault 绑定。服务端覆盖调用方提供的同名值，并在清理 `Connection` 指定的逐跳 Header 后写入，避免客户端伪造或移除公共 Session 标识。现有目标授权、凭据注入与租户校验继续生效。
+
+业务后端先验证双方已有的服务间凭据，再按接入业务和公共 Session ID 查找用户映射并执行业务权限判断。Session Header 仅提供会话关联，不是用户登录凭据；OMA 不据此实现用户认证、Token 刷新或新的身份平台。
+
+上述覆盖保证仅适用于普通 HTTP、开启 MITM 的 HTTPS 和直连 MCP 出口。MCP Tunnel 及其 OAuth discovery 不在本次改动范围内，无需修改或升级 tunnel-client。关闭 MITM 时，HTTPS CONNECT 仅透传加密字节，无法注入、覆盖或移除该 Header；调用方可以在自己的 TLS 请求中携带任意同名值。绕过 OMA 代理的直连请求、独立模型代理和不属于上述会话出口的 HTTP 请求不在此合同内。业务接收方必须确认请求来自履行该覆盖合同的受信出口，不能仅凭 Header 存在或连接经过 CONNECT 代理，就把它当作 OMA 已验证的会话关联。
+
+回归测试覆盖 HTTP、HTTPS MITM 和直连 MCP HTTP 的公共 ID 传递、客户端同名多值覆盖及 `Connection` 指定同名 Header 的处理。
+
+`TestEgressPublicSessionHeader` 使用真实数据库关系、Session 创建 API、签名凭证和 HTTP/WebSocket 入口，由独立 HTTP 接收端验证两个会话并发发起的 HTTP/MCP GET、POST、DELETE 请求。覆盖无同名 Header 与伪造多值两种输入、业务认证头与 MCP 协议 Session 保持、代理凭证剥离和请求 body/path/query 保持。`TestMCPProxySessionHeaderPreservesStreaming` 在上游完成响应前读取第一条 SSE，验证 Header 注入不会导致流式缓冲。
+
 
 ## 网络安全边界
 
@@ -310,7 +325,7 @@ Go 官方 module proxy 对较大的 module zip（例如 `github.com/aws/aws-sdk-
 
 Brain 的 sandbox 启动请求携带独立的 sandbox session-ingress JWT、use_code_sessions、会话 ID 和 relay 开关。该 JWT 使用 `role=sandbox`、`sandbox_uuid` 和签名的 Code Session/租户身份，不携带 worker epoch。懒启动和预热均在具体 Sandbox 记录建立后签发，不旋转已有 Brain owner 的凭据。认证只经 Manager stdin 传递，不进入命令行或文件。
 
-Brain owner 领取会推进 worker epoch，而沙箱、relay 与文件系统可以跨 owner 复用，因此沙箱凭据绑定沙箱生命周期。代理握手和 Git commit 签名逐次通过 Yourbatis 校验 Code Session active、公共 Session 未删除/终止、Work active、租户及父子 UUID 一致、transport 为 `claim`，且指定 Sandbox 有 provider ID、处于 creating/running。creating 仅用于 Manager 初始化期间的 source 出站。Sandbox 进入 stopping/stopped/failed 后，新请求立即拒绝；替换沙箱获得不同 UUID，不能复用旧凭据。普通 worker 的 ingress JWT 验证不校验 epoch，执行授权仍校验当前 epoch；sandbox JWT 不可用于 worker 注册、心跳、事件投递、沙箱 MCP 网关或模型接口。
+Brain owner 领取会推进 worker epoch，而沙箱、relay 与文件系统可以跨 owner 复用，因此沙箱凭据绑定沙箱生命周期。代理握手和 Git commit 签名逐次通过 Yourbatis 校验 Code Session active、公共 Session 未删除/终止、Work active、租户及父子 UUID 一致、transport 为 `claim`，且指定 Sandbox 有 provider ID、处于 creating/running。creating 用于 Manager 初始化期间的 source 出站和工具领取就绪登记。工具领取、事件与结果入口也使用 sandbox JWT，实际领取要求 running。Sandbox 进入 stopping/stopped/failed 后，新请求立即拒绝；替换沙箱获得不同 UUID，不能复用旧凭据。普通 worker 的 ingress JWT 验证不校验 epoch，执行授权仍校验当前 epoch；sandbox JWT 不可用于 worker 注册、心跳、事件投递或模型接口。
 
 升级前已存活的 Brain Manager 仍持有旧 worker JWT，需要重启 Manager 并经 stdin 注入该沙箱的新凭据一次；之后 Brain owner 变更不需要重新签发或重启 relay。Claude 模式继续使用与其进程生命周期一致的 worker JWT。
 

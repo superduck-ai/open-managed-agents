@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { useMemo, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { SettingsShell } from '../../app/layout/ConsoleLayout';
+import { ConsoleShell } from '../../app/layout/ConsoleLayout';
 import { AuthContext, type AuthContextValue } from '../../shared/auth/context';
 import { I18nProvider } from '../../shared/i18n';
 import { ThemeProvider } from '../../shared/theme/ThemeProvider';
 import { defaultWorkspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
-import { resetTestDom } from '../../test/setup';
+import { resetTestDom, setTestViewport } from '../../test/setup';
 import { AppearanceSettingsPage, ProfileSettingsPage, settingsSectionFromPath } from './feature-pages';
 
 const testingLibrary = await import('@testing-library/react');
@@ -23,10 +23,10 @@ describe('Settings feature pages', () => {
       'profile',
       'appearance',
       'organization',
-      'llm',
       'members',
       'workspaces',
       'cost',
+      'telemetry',
       'api-keys',
     ]) {
       expect(settingsSectionFromPath(`/settings/${section}`)).toBe(section);
@@ -73,17 +73,14 @@ describe('Settings feature pages', () => {
     expect(container.querySelector('.surface-card')).toBeNull();
   });
 
-  test('organization navigation includes LLM configuration and cost', () => {
+  test('organization navigation only expands its selected category', () => {
     resetTestDom('https://oma.duck.ai/settings/organization');
     renderSettingsFeature('/settings/organization', <div>Organization form</div>);
     const nav = screen.getByRole('navigation', { name: 'Settings navigation' });
     expect(Array.from(nav.querySelectorAll('a')).map((link) => link.getAttribute('href'))).toEqual([
-      '/settings/organization',
-      '/settings/llm',
       '/settings/members',
       '/settings/workspaces',
-      '/settings/cost',
-      '/settings/telemetry',
+      '/settings/organization',
     ]);
   });
 });
@@ -93,20 +90,23 @@ function renderSettingsFeature(
   children: ReactNode,
   options: { withThemeProvider?: boolean } = {},
 ) {
+  setTestViewport(1280, 900);
   const tree = (
     <SettingsFeatureHarness>
-      <SettingsShell
+      <ConsoleShell
         currentPath={currentPath}
         account={{
           uuid: 'acct_test',
           email_address: 'ada@example.com',
           display_name: 'Ada Lovelace',
+          effectiveOrganizationUuid: 'org_test',
+          permissions: ['organization:manage', 'members:manage', 'members:view'],
           memberships: [{ organization: { uuid: 'org_test', name: 'default' }, role: 'admin' }],
         }}
         onLogout={() => undefined}
       >
         {children}
-      </SettingsShell>
+      </ConsoleShell>
     </SettingsFeatureHarness>
   );
 
@@ -125,6 +125,8 @@ function SettingsFeatureHarness({ children }: { children: ReactNode }) {
         uuid: 'acct_test',
         email_address: 'ada@example.com',
         display_name: 'Ada Lovelace',
+        effectiveOrganizationUuid: 'org_test',
+        permissions: ['organization:manage', 'members:manage', 'members:view'],
         memberships: [{ organization: { uuid: 'org_test', name: 'default' }, role: 'admin' }],
       },
       status: 'authenticated',
@@ -157,3 +159,30 @@ function SettingsFeatureHarness({ children }: { children: ReactNode }) {
     </QueryClientProvider>
   );
 }
+
+test('非成员平台来源的个人资料展示服务器当前组织和有效角色', () => {
+  resetTestDom('https://oma.duck.ai/settings/profile');
+  render(
+    <I18nProvider initialLocale="zh-CN">
+      <AuthContext.Provider
+        value={{
+          account: { uuid: 'stable-account', email_address: 'admin@example.com', memberships: [] },
+          organizationAccess: {
+            source: 'platform_admin',
+            organization: { uuid: 'target', name: '目标组织' },
+            organization_role: 'admin',
+            workspace_role: 'workspace_admin',
+          },
+          status: 'authenticated',
+          refresh: async () => undefined,
+          logout: async () => {},
+        }}
+      >
+        <ProfileSettingsPage />
+      </AuthContext.Provider>
+    </I18nProvider>,
+  );
+  expect(screen.getByDisplayValue('目标组织')).toBeTruthy();
+  expect(screen.getByDisplayValue('管理员')).toBeTruthy();
+  expect(screen.getByDisplayValue('stable-account')).toBeTruthy();
+});

@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import type { ImageInput, InputModality } from './api';
 import { ChevronDown, Download, Loader2, Plus, X } from 'lucide-react';
 import { useI18n } from '../../shared/i18n';
 import { Button } from '../../shared/ui/button';
@@ -6,18 +7,20 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../share
 import { Field, FieldLabel, FieldDescription } from '../../shared/ui/field';
 import { Checkbox } from '../../shared/ui/checkbox';
 import { Input } from '../../shared/ui/input';
+import { formatTokenHint, recommendedCapabilities, type ModelCapabilityIndex } from './model-capabilities';
 
 export type ProviderModelDraft = {
+  imageInput?: ImageInput;
   key: string;
   id: string;
   name: string;
   contextWindow: string;
   maxOutputTokens: string;
-  inputModalities: ('text' | 'image')[];
+  inputModalities?: InputModality[];
 };
 
 export function newModelDraft(id = ''): ProviderModelDraft {
-  return { key: crypto.randomUUID(), id, name: '', contextWindow: '', maxOutputTokens: '', inputModalities: ['text'] };
+  return { key: crypto.randomUUID(), id, name: '', contextWindow: '', maxOutputTokens: '' };
 }
 
 export function parseContextWindow(text: string): number | undefined {
@@ -30,12 +33,14 @@ export function parseContextWindow(text: string): number | undefined {
 
 export function ProviderModelsEditor({
   models,
+  capabilities,
   selection,
   discovering,
   onChange,
   onFetch,
 }: {
   models: ProviderModelDraft[];
+  capabilities?: ModelCapabilityIndex;
   selection?: ReactNode;
   discovering: boolean;
   onChange: (models: ProviderModelDraft[]) => void;
@@ -108,58 +113,12 @@ export function ProviderModelsEditor({
                 </div>
               </div>
               <CollapsibleContent>
-                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <Field>
-                    <FieldLabel htmlFor={`model-context-window-${index}`} className="font-normal text-muted-foreground">
-                      {msg('llmModels.contextWindow', 'Context window')}
-                    </FieldLabel>
-                    <Input
-                      id={`model-context-window-${index}`}
-                      value={model.contextWindow}
-                      onChange={(event) => patch(index, { contextWindow: event.target.value })}
-                      aria-label={`${msg('llmModels.contextWindow', 'Context window')} ${index + 1}`}
-                      placeholder="256K"
-                    />
-                  </Field>
-                  <Field>
-                    <FieldLabel htmlFor={`model-output-${index}`} className="font-normal text-muted-foreground">
-                      {msg('llmModels.maxOutputTokens', 'Maximum output tokens')}
-                    </FieldLabel>
-                    <Input
-                      id={`model-output-${index}`}
-                      value={model.maxOutputTokens}
-                      onChange={(event) => patch(index, { maxOutputTokens: event.target.value })}
-                      aria-label={`${msg('llmModels.maxOutputTokens', 'Maximum output tokens')} ${index + 1}`}
-                      placeholder="32K"
-                    />
-                  </Field>
-                </div>
-                <Field className="mt-3">
-                  <FieldLabel className="font-normal text-muted-foreground">
-                    {msg('llmModels.inputModalities', 'Input types')}
-                  </FieldLabel>
-                  <div className="flex gap-5">
-                    {(['text', 'image'] as const).map((modality) => (
-                      <div key={modality} className="flex items-center gap-2">
-                        <Checkbox
-                          id={`model-${modality}-${index}`}
-                          checked={model.inputModalities.includes(modality)}
-                          disabled={model.inputModalities.length === 1 && model.inputModalities.includes(modality)}
-                          onCheckedChange={(checked) =>
-                            patch(index, {
-                              inputModalities: (['text', 'image'] as const).filter((value) =>
-                                value === modality ? checked : model.inputModalities.includes(value),
-                              ),
-                            })
-                          }
-                        />
-                        <FieldLabel htmlFor={`model-${modality}-${index}`} className="font-normal">
-                          {msg(`llmModels.modality.${modality}`, modality)}
-                        </FieldLabel>
-                      </div>
-                    ))}
-                  </div>
-                </Field>
+                <ModelParameters
+                  model={model}
+                  index={index}
+                  capabilities={capabilities}
+                  onChange={(value) => patch(index, value)}
+                />
               </CollapsibleContent>
             </Collapsible>
           ))}
@@ -176,5 +135,88 @@ export function ProviderModelsEditor({
         </Button>
       </div>
     </Field>
+  );
+}
+
+function ModelParameters({
+  model,
+  index,
+  capabilities,
+  onChange,
+}: {
+  model: ProviderModelDraft;
+  index: number;
+  capabilities?: ModelCapabilityIndex;
+  onChange: (value: Partial<ProviderModelDraft>) => void;
+}) {
+  const { msg } = useI18n();
+  const recommended = recommendedCapabilities(
+    capabilities,
+    model.id,
+    Boolean(model.contextWindow.trim() || model.maxOutputTokens.trim()),
+  );
+  const modalities = model.inputModalities ?? recommended.inputModalities;
+  return (
+    <>
+      <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field>
+          <FieldLabel htmlFor={`model-context-window-${index}`} className="font-normal text-muted-foreground">
+            {msg('llmModels.contextWindow', 'Context window')}
+          </FieldLabel>
+          <Input
+            id={`model-context-window-${index}`}
+            value={model.contextWindow}
+            onChange={(event) => onChange({ contextWindow: event.target.value })}
+            aria-label={`${msg('llmModels.contextWindow', 'Context window')} ${index + 1}`}
+            placeholder={formatTokenHint(recommended.contextWindow)}
+          />
+        </Field>
+        <Field>
+          <FieldLabel htmlFor={`model-output-${index}`} className="font-normal text-muted-foreground">
+            {msg('llmModels.maxOutputTokens', 'Maximum output tokens')}
+          </FieldLabel>
+          <Input
+            id={`model-output-${index}`}
+            value={model.maxOutputTokens}
+            onChange={(event) => onChange({ maxOutputTokens: event.target.value })}
+            aria-label={`${msg('llmModels.maxOutputTokens', 'Maximum output tokens')} ${index + 1}`}
+            placeholder={formatTokenHint(recommended.maxOutputTokens)}
+          />
+        </Field>
+      </div>
+      <Field className="mt-3">
+        <div className="flex min-h-7 items-center justify-between gap-2">
+          <FieldLabel className="font-normal text-muted-foreground">
+            {msg('llmModels.inputModalities', 'Input types')}
+          </FieldLabel>
+          {model.inputModalities ? (
+            <Button type="button" variant="ghost" size="xs" onClick={() => onChange({ inputModalities: undefined })}>
+              {msg('llmModels.useRecommendedModalities', 'Use recommended')}
+            </Button>
+          ) : null}
+        </div>
+        <div className="flex gap-5">
+          {(['text', 'image'] as const).map((modality) => (
+            <div key={modality} className="flex items-center gap-2">
+              <Checkbox
+                id={`model-${modality}-${index}`}
+                checked={modalities.includes(modality)}
+                disabled={modalities.length === 1 && modalities.includes(modality)}
+                onCheckedChange={(checked) =>
+                  onChange({
+                    inputModalities: (['text', 'image'] as const).filter((value) =>
+                      value === modality ? checked : modalities.includes(value),
+                    ),
+                  })
+                }
+              />
+              <FieldLabel htmlFor={`model-${modality}-${index}`} className="font-normal">
+                {msg(`llmModels.modality.${modality}`, modality)}
+              </FieldLabel>
+            </div>
+          ))}
+        </div>
+      </Field>
+    </>
   );
 }

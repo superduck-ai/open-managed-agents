@@ -11,6 +11,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"os"
 	"path"
 	"regexp"
 	"sort"
@@ -38,10 +39,24 @@ type skillPackage struct {
 }
 
 func readSkillPackage(w http.ResponseWriter, r *http.Request, maxBytes int64) (skillPackage, error) {
-	allowRoot := !hasSkillsBeta(r)
-	if allowRoot {
+	allowRoot := !hasSkillsBeta(r) || isConsoleSkillRequest(r)
+	if allowRoot && !isConsoleSkillRequest(r) {
 		maxBytes = 30 * 1024 * 1024
 	}
+	pkg, err := readSkillPackageOptions(w, r, maxBytes, allowRoot)
+	if err != nil || !isConsoleSkillRequest(r) {
+		return pkg, err
+	}
+	if _, err := systemPackageDTO(pkg); err != nil {
+		if errors.Is(err, errSkillPreviewTooLarge) {
+			return skillPackage{}, packageError{Status: http.StatusRequestEntityTooLarge, Message: "SKILL.md exceeds 256 KiB preview limit"}
+		}
+		return skillPackage{}, err
+	}
+	return pkg, nil
+}
+
+func readSkillPackageOptions(w http.ResponseWriter, r *http.Request, maxBytes int64, allowRoot bool) (skillPackage, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+1024*1024)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -119,12 +134,18 @@ func skillPackageFromArchive(data []byte, maxBytes int64, allowRoot bool) (skill
 		return skillPackage{}, packageError{Status: http.StatusBadRequest, Message: "Skill package archive is not a valid zip file"}
 	}
 
+	if len(reader.File) > 4096 {
+		return skillPackage{}, packageError{Status: http.StatusBadRequest, Message: "Skill package contains too many entries"}
+	}
 	var files []normalizedSkillFile
 	var total int64
 	for _, file := range reader.File {
 		name := strings.ReplaceAll(file.Name, "\\", "/")
 		if shouldSkipArchiveEntry(name) || file.FileInfo().IsDir() {
 			continue
+		}
+		if file.Mode()&os.ModeType != 0 {
+			return skillPackage{}, packageError{Status: http.StatusBadRequest, Message: "Skill package cannot contain symbolic links or special files"}
 		}
 		normalized, _, err := validateArchivePath(name, allowRoot)
 		if err != nil {

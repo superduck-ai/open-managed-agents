@@ -10,6 +10,9 @@ import (
 	"time"
 	"uuid"
 
+	"github.com/go-chi/chi/v5"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
@@ -19,9 +22,9 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
+	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
-
-	"github.com/go-chi/chi/v5"
 )
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
@@ -33,88 +36,127 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return invalidSessionCreateBody(err)
 	}
+	created, err := h.createFromBody(r, principal, *body)
+	if err != nil {
+		return err
+	}
+	response, err := h.responseFromSession(r, created, true)
+	if err != nil {
+		return internalError("Could not create session", fmt.Errorf("load session %q response: %w", created.ExternalID, err))
+	}
+	trace.SpanFromContext(r.Context()).SetAttributes(telemetry.AttrSessionID.String(created.ExternalID))
+	httpapi.WriteJSON(w, http.StatusOK, response)
+	return nil
+}
 
+// CreateChannelSession 使用原生持久化路径，仅接受服务内已解析的渠道身份绑定。
+func (h *Handler) CreateChannelSession(ctx context.Context, principal auth.Principal, payload []byte, binding db.InsertSessionIdentityParams) (string, error) {
+	var body sessionCreateRequest
+	if err := json.Unmarshal(payload, &body); err != nil {
+		return "", invalidSessionCreateBody(err)
+	}
+	request, err := http.NewRequestWithContext(auth.WithPrincipal(ctx, principal), http.MethodPost, "/v1/sessions", nil)
+	if err != nil {
+		return "", err
+	}
+	body.identityBinding = &binding
+	created, err := h.createFromBody(request, principal, body)
+	return created.ExternalID, err
+}
+
+func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body sessionCreateRequest) (db.Session, error) {
+	identityUUID, err := h.requestedSessionIdentity(r.Context(), principal, body.IdentityID)
+	if err != nil {
+		return db.Session{}, err
+	}
+	if identityUUID != "" && body.identityBinding == nil {
+		body.identityBinding = &db.InsertSessionIdentityParams{IdentityUUID: identityUUID, ScopeKind: "console", ScopeKey: "console"}
+	}
 	agent, snapshot, err := h.resolveAgent(r, principal, body.Agent)
 	if err != nil {
-		return invalidRequest(err)
+		return db.Session{}, invalidRequest(err)
 	}
 	environmentID, err := parseRequiredRawString(body.EnvironmentID, "environment_id")
 	if err != nil {
-		return invalidRequest(err)
+		return db.Session{}, invalidRequest(err)
 	}
 	env, err := h.db.GetEnvironment(r.Context(), principal.WorkspaceUUID, environmentID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return environmentNotFound(environmentID, err)
+			return db.Session{}, environmentNotFound(environmentID, err)
 		}
-		return internalError("Could not create session", fmt.Errorf("get environment %q for session: %w", environmentID, err))
+		return db.Session{}, internalError("Could not create session", fmt.Errorf("get environment %q for session: %w", environmentID, err))
 	}
 	if env.ArchivedAt != nil {
-		return invalidRequest(errors.New("environment must not be archived"))
+		return db.Session{}, invalidRequest(errors.New("environment must not be archived"))
 	}
 	if err := webtools.ValidateSession(env.Config, snapshot); err != nil {
-		return invalidRequest(err)
+		return db.Session{}, invalidRequest(err)
 	}
 	if err := networkpolicy.ValidateSessionMCPHosts(env.Config, snapshot); err != nil {
-		return invalidRequest(err)
+		return db.Session{}, invalidRequest(err)
+	}
+	if err := skillsapi.NewRuntimeResolver(h.db).ValidateAgentSnapshot(r.Context(), principal.WorkspaceUUID, snapshot); err != nil {
+		return db.Session{}, mapSkillReferenceValidationError(err)
 	}
 	metadata, err := httpapi.NormalizeMetadata(rawOrDefault(body.Metadata, `{}`), validateMetadataEntries)
 	if err != nil {
-		return invalidRequest(err)
+		return db.Session{}, invalidRequest(err)
 	}
 	title, err := nullableStringOrMissing(body.Title, "title")
 	if err != nil {
-		return invalidRequest(err)
+		return db.Session{}, invalidRequest(err)
 	}
 	vaultIDs, err := h.normalizeVaultIDs(r, principal, rawOrDefault(body.VaultIDs, `[]`))
 	if err != nil {
-		return mapVaultBindingError(err)
+		return db.Session{}, mapVaultBindingError(err)
 	}
 	sessionBudgetRaw, err := h.prepareCreateBudget(r.Context(), principal, snapshot, body.Budget)
 	if err != nil {
-		return err
+		return db.Session{}, err
 	}
 
 	sessionID, err := ids.New("sesn_")
 	if err != nil {
-		return internalError("Could not generate session ID", fmt.Errorf("generate session ID: %w", err))
+		return db.Session{}, internalError("Could not generate session ID", fmt.Errorf("generate session ID: %w", err))
 	}
 	threadID, err := ids.New("sthr_")
 	if err != nil {
-		return internalError("Could not generate thread ID", fmt.Errorf("generate thread ID: %w", err))
+		return db.Session{}, internalError("Could not generate thread ID", fmt.Errorf("generate thread ID: %w", err))
 	}
 	workID, err := ids.New("work_")
 	if err != nil {
-		return internalError("Could not generate work ID", fmt.Errorf("generate work ID: %w", err))
+		return db.Session{}, internalError("Could not generate work ID", fmt.Errorf("generate work ID: %w", err))
 	}
 	now := time.Now().UTC()
 	resources, err := h.resourcesFromCreate(r, principal, sessionID, body.Resources, now)
 	if err != nil {
-		return mapResourceBuildError(err)
+		return db.Session{}, mapResourceBuildError(err)
 	}
 	if err := validateEnvironmentSessionResources(env, resources); err != nil {
-		return err
+		return db.Session{}, err
 	}
 	var workSecret *string
 	if selfHostedMemoryCredentialRequired(env, resources) {
 		secret, secretErr := auth.NewWorkSecret(auth.WorkTokenScope{WorkspaceUUID: principal.WorkspaceUUID, EnvironmentID: env.ExternalID, WorkID: workID})
 		if secretErr != nil {
-			return internalError("Could not create work credential", secretErr)
+			return db.Session{}, internalError("Could not create work credential", secretErr)
 		}
 		workSecret = &secret
 	}
 	resourceInputs, err := sessionResourceWriteInputs(resources)
 	if err != nil {
-		return mapResourceBuildError(err)
+		return db.Session{}, mapResourceBuildError(err)
 	}
 	input := db.CreateSessionInput{
+		IdentityBinding: body.identityBinding,
 		Session: db.Session{
 			UUID:                  uuid.NewV4().String(),
 			ExternalID:            sessionID,
 			OrganizationUUID:      principal.OrganizationUUID,
 			WorkspaceUUID:         principal.WorkspaceUUID,
 			CreatedByAPIKeyUUID:   principal.APIKeyUUID,
-			RuntimeUserUUID:       principal.UserUUID,
+			RuntimeUserUUID:       principal.RuntimeUserUUID(),
 			EnvironmentUUID:       env.UUID,
 			EnvironmentExternalID: env.ExternalID,
 			AgentUUID:             agent.UUID,
@@ -146,6 +188,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 		},
 		Resources: resourceInputs,
 		Work: db.EnvironmentWork{
+			TraceParent:           telemetry.TraceParent(r.Context()),
 			UUID:                  uuid.NewV4().String(),
 			ExternalID:            workID,
 			OrganizationUUID:      principal.OrganizationUUID,
@@ -161,36 +204,31 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	}
 	events, err := normalizeSessionInitialEvents(&input.Session, body.InitialEvents, now)
 	if err != nil {
-		return invalidRequest(err)
+		return db.Session{}, invalidRequest(err)
 	}
 	attachTraceContext(r, events)
 	prepared, err := h.eventPayloads.PreparePublic(r.Context(), principal.OrganizationUUID, principal.WorkspaceUUID, events)
 	if err != nil {
-		return internalError("Could not prepare initial events", err)
+		return db.Session{}, internalError("Could not prepare initial events", err)
 	}
-	created, _, _, _, persisted, err := h.db.CreateSessionWithEvents(r.Context(), input, prepared)
+	created, _, _, _, persisted, err := h.db.CreateSessionWithEvents(r.Context(), input, prepared, h.enqueueTitle)
 	if err != nil {
-		if mapped, ok := mapFileResourcePersistenceError(err); ok {
-			return mapped
+		if mapped, ok := mapSessionCreateError(err); ok {
+			return db.Session{}, mapped
 		}
-		return internalError("Could not create session", fmt.Errorf("create session %q: %w", sessionID, err))
+		return db.Session{}, internalError("Could not create session", fmt.Errorf("create session %q: %w", sessionID, err))
 	}
 	if len(events) == 0 {
 		h.enqueuePrincipalWebhook(r.Context(), principal, "session.status_idled", created.ExternalID, nil, created.CreatedAt)
 	} else {
 		persisted, err = eventpayload.RestoreCreatedPublic(persisted, events)
 		if err != nil {
-			return internalError("Could not create session", fmt.Errorf("restore session %q events: %w", sessionID, err))
+			return db.Session{}, internalError("Could not create session", fmt.Errorf("restore session %q events: %w", sessionID, err))
 		}
 		h.publishSessionEvents(r.Context(), persisted)
 		h.enqueueWebhooksForSessionEvents(r.Context(), created.WorkspaceUUID, created.ExternalID, persisted)
 	}
-	response, err := h.responseFromSession(r, created, true)
-	if err != nil {
-		return internalError("Could not create session", fmt.Errorf("load session %q response: %w", sessionID, err))
-	}
-	httpapi.WriteJSON(w, http.StatusOK, response)
-	return nil
+	return created, nil
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
@@ -296,82 +334,22 @@ func (h *Handler) updateRoute(w http.ResponseWriter, r *http.Request) error {
 	}
 	sessionID := chi.URLParam(r, "session_id")
 
-	current, found, err := h.db.GetSession(r.Context(), principal.WorkspaceUUID, sessionID)
-	if err != nil {
-		return mapSessionLoadError(err, sessionID)
-	}
-	if !found {
-		return mapSessionLoadError(db.ErrNotFound, sessionID)
-	}
-	if current.ArchivedAt != nil || current.Status != "idle" {
-		return invalidRequest(errors.New("session must be idle and unarchived to update"))
-	}
 	body, err := httpapi.DecodeObjectBodyAs[sessionMutationRequest](w, r, maxSessionBodySize)
 	if err != nil {
 		return invalidRequest(err)
 	}
-	if len(body.VaultIDs) > 0 {
-		return invalidRequest(errors.New("vault_ids updates are not supported"))
-	}
-	next := current
-	if len(body.Title) > 0 {
-		next.Title, err = nullableStringFromRaw(body.Title, "title")
-		if err != nil {
-			return invalidRequest(err)
+	var updated db.Session
+	for range 3 {
+		updated, err = h.updateSession(r, principal, sessionID, body)
+		if !errors.Is(err, db.ErrSessionUpdateConflict) {
+			break
 		}
 	}
-	if len(body.Metadata) > 0 {
-		next.Metadata, err = httpapi.PatchMetadata(next.Metadata, body.Metadata, validateMetadataEntries)
-		if err != nil {
-			return invalidRequest(err)
+	if err != nil {
+		if errors.Is(err, db.ErrSessionUpdateConflict) {
+			return sessionUpdateConflict(err)
 		}
-	}
-	if len(body.Agent) > 0 {
-		next.AgentSnapshot, err = patchSessionAgent(next.AgentSnapshot, body.Agent)
-		if err != nil {
-			return invalidRequest(err)
-		}
-		env, err := h.db.GetEnvironment(r.Context(), current.WorkspaceUUID, current.EnvironmentExternalID)
-		if err != nil {
-			if errors.Is(err, db.ErrNotFound) {
-				return environmentNotFound(current.EnvironmentExternalID, err)
-			}
-			return internalError("Could not update session", fmt.Errorf("get environment: %w", err))
-		}
-		if err := webtools.ValidateSession(env.Config, next.AgentSnapshot); err != nil {
-			return invalidRequest(err)
-		}
-	}
-	if len(body.Budget) > 0 {
-		if err := h.applyBudgetUpdate(r, &next, body.Budget); err != nil {
-			return err
-		}
-	}
-	// An agent-only patch must not smuggle an unpriced model into a session
-	// that still carries a budget: unpriced requests accrue no cost, so the
-	// budget would silently never trigger.
-	if len(body.Agent) > 0 && len(next.Budget) > 0 {
-		if err := h.codeSessions.Billing().ValidateSnapshot(r.Context(), next.OrganizationUUID, next.WorkspaceUUID, next.AgentSnapshot); err != nil {
-			return invalidRequest(err)
-		}
-	}
-	updated := current
-	var changed bool
-	if len(changedSessionFields(current, next)) > 0 {
-		next.UpdatedAt = time.Now().UTC()
-		updated, changed, err = h.db.UpdateSession(r.Context(), principal.WorkspaceUUID, sessionID, next)
-		if err != nil {
-			return mapSessionLoadError(err, sessionID)
-		}
-		if fields := changedSessionFields(current, updated); changed && len(fields) > 0 {
-			event, err := h.sessionUpdatedEvent(updated, fields)
-			if err == nil {
-				h.appendAndBroadcastInternal(r, updated.ExternalID, []db.SessionEvent{event})
-			}
-		}
-	}
-	if changed {
-		h.enqueuePrincipalWebhook(r.Context(), principal, "session.updated", updated.ExternalID, nil, updated.UpdatedAt)
+		return err
 	}
 	response, err := h.responseFromSession(r, updated, true)
 	if err != nil {
@@ -379,6 +357,108 @@ func (h *Handler) updateRoute(w http.ResponseWriter, r *http.Request) error {
 	}
 	httpapi.WriteJSON(w, http.StatusOK, response)
 	return nil
+}
+
+func (h *Handler) updateSession(r *http.Request, principal auth.Principal, sessionID string, body *sessionMutationRequest) (db.Session, error) {
+	ctx := r.Context()
+	current, found, err := h.db.GetSession(ctx, principal.WorkspaceUUID, sessionID)
+	if err != nil {
+		return db.Session{}, mapSessionLoadError(err, sessionID)
+	}
+	if !found {
+		return db.Session{}, mapSessionLoadError(db.ErrNotFound, sessionID)
+	}
+	next, err := h.patchSession(r, current, body)
+	if err != nil {
+		return db.Session{}, err
+	}
+	var replacementLimit int64
+	if len(body.Budget) != 0 {
+		replacementLimit, _ = sessionBudgetAmount(next)
+	}
+	fields := changedSessionFields(current, next)
+	if len(fields) == 0 {
+		if err := h.db.CheckSessionBudget(ctx, current, replacementLimit); err != nil {
+			return db.Session{}, mapSessionLoadError(err, sessionID)
+		}
+		return current, nil
+	}
+	event, err := h.sessionUpdatedEvent(next, fields)
+	if err != nil {
+		return db.Session{}, internalError("Could not build session update event", err)
+	}
+	events := []db.SessionEvent{event}
+	prepared, err := h.eventPayloads.PreparePublic(ctx, current.OrganizationUUID, current.WorkspaceUUID, events)
+	if err != nil {
+		return db.Session{}, internalError("Could not prepare session update event", err)
+	}
+	updated, stored, err := h.db.UpdateSession(ctx, next, prepared[0], replacementLimit)
+	if errors.Is(err, db.ErrSessionUpdateConflict) {
+		return db.Session{}, err
+	}
+	if err != nil {
+		return db.Session{}, mapSessionLoadError(err, sessionID)
+	}
+	stored.Payload = event.Payload
+	h.publishSessionEvents(ctx, []db.SessionEvent{stored})
+	h.enqueuePrincipalWebhook(ctx, principal, stored.EventType, updated.ExternalID, nil, updated.UpdatedAt)
+	return updated, nil
+}
+
+func (h *Handler) patchSession(r *http.Request, current db.Session, body *sessionMutationRequest) (db.Session, error) {
+	if current.ArchivedAt != nil || current.Status == "terminated" {
+		return db.Session{}, invalidRequest(errSessionUpdateInactive)
+	}
+	if len(body.Agent) > 0 && current.Status != "idle" {
+		return db.Session{}, invalidRequest(errSessionAgentUpdateRequiresIdle)
+	}
+	if len(body.VaultIDs) > 0 {
+		return db.Session{}, invalidRequest(errSessionVaultUpdateUnsupported)
+	}
+	if len(body.EnvironmentID) > 0 || len(body.Resources) > 0 {
+		return db.Session{}, invalidRequest(errSessionUpdateCreateOnly)
+	}
+	next := current
+	var err error
+	if len(body.Title) > 0 {
+		next.Title, err = sessionUpdateTitle(body.Title)
+		if err != nil {
+			return db.Session{}, invalidRequest(err)
+		}
+	}
+	if len(body.Metadata) > 0 {
+		next.Metadata, err = httpapi.PatchMetadata(next.Metadata, body.Metadata, validateMetadataEntries)
+		if err != nil {
+			return db.Session{}, invalidRequest(err)
+		}
+	}
+	if len(body.Agent) > 0 {
+		next.AgentSnapshot, err = patchSessionAgent(next.AgentSnapshot, body.Agent)
+		if err != nil {
+			return db.Session{}, invalidRequest(err)
+		}
+		env, err := h.db.GetEnvironment(r.Context(), current.WorkspaceUUID, current.EnvironmentExternalID)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				return db.Session{}, environmentNotFound(current.EnvironmentExternalID, err)
+			}
+			return db.Session{}, internalError("Could not update session", fmt.Errorf("get environment: %w", err))
+		}
+		if err := webtools.ValidateSession(env.Config, next.AgentSnapshot); err != nil {
+			return db.Session{}, invalidRequest(err)
+		}
+	}
+	if len(body.Budget) > 0 {
+		if err := h.applyBudgetUpdate(r, &next, body.Budget); err != nil {
+			return db.Session{}, err
+		}
+	}
+	if len(body.Agent) > 0 && len(next.Budget) > 0 {
+		if err := h.codeSessions.Billing().ValidateSnapshot(r.Context(), next.OrganizationUUID, next.WorkspaceUUID, next.AgentSnapshot); err != nil {
+			return db.Session{}, invalidRequest(err)
+		}
+	}
+	return next, nil
 }
 
 // applyBudgetUpdate mutates next per the session budget update contract: a
@@ -437,22 +517,30 @@ func (h *Handler) archiveRoute(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	sessionID := chi.URLParam(r, "session_id")
-	removal, changed, err := h.db.ArchiveSession(r.Context(), principal.WorkspaceUUID, sessionID)
+	archived, err := h.archiveSession(r.Context(), principal, sessionID)
 	if err != nil {
 		return mapSessionLoadError(err, sessionID)
 	}
-	h.finishSessionRemoval(r.Context(), removal)
-	archived := removal.Session
-	if changed && len(removal.StatusEvents) == 0 {
-		h.enqueuePrincipalWebhook(r.Context(), principal, "session.status_terminated", archived.ExternalID, nil, *archived.ArchivedAt)
-	}
-	h.enqueueSessionSandboxReclaims(r.Context(), archived)
 	response, err := h.responseFromSession(r, archived, true)
 	if err != nil {
 		return internalError("Could not archive session", fmt.Errorf("load archived session %q response: %w", sessionID, err))
 	}
 	httpapi.WriteJSON(w, http.StatusOK, response)
 	return nil
+}
+
+func (h *Handler) archiveSession(ctx context.Context, principal auth.Principal, sessionID string) (db.Session, error) {
+	removal, changed, err := h.db.ArchiveSession(ctx, principal.WorkspaceUUID, sessionID)
+	if err != nil {
+		return db.Session{}, err
+	}
+	h.finishSessionRemoval(ctx, removal)
+	archived := removal.Session
+	if changed && len(removal.StatusEvents) == 0 {
+		h.enqueuePrincipalWebhook(ctx, principal, "session.status_terminated", archived.ExternalID, nil, *archived.ArchivedAt)
+	}
+	h.enqueueSessionSandboxReclaims(ctx, archived)
+	return archived, nil
 }
 
 func (h *Handler) deleteRoute(w http.ResponseWriter, r *http.Request) error {
@@ -614,7 +702,7 @@ func (h *Handler) listEvents(w http.ResponseWriter, r *http.Request, sessionID, 
 	}
 	var nextPage *string
 	if hasMore && len(records) > 0 {
-		value := encodeEventCursor(records[len(records)-1], order)
+		value := EncodeEventCursor(records[len(records)-1].ExternalID, order)
 		nextPage = &value
 	}
 	httpapi.WriteJSON(w, http.StatusOK, pageResponse[json.RawMessage]{Data: data, NextPage: nextPage})
@@ -639,16 +727,42 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 	if err != nil {
 		return err
 	}
+	request, err := sessionInputRequest(r.Header.Get("Idempotency-Key"), body.Events)
+	if err != nil {
+		return invalidRequest(err)
+	}
+	if request != nil {
+		changes, found, err := h.eventPayloads.FindSessionInputRequest(r.Context(), session, *request)
+		if err != nil {
+			return mapSessionLoadError(err, sessionID)
+		}
+		if found {
+			return h.deliverSessionInputChanges(w, r, session, changes, request)
+		}
+	}
+	if h.admitExecution != nil && eventBatchStartsRound(inputs) {
+		if err := h.admitExecution(r.Context(), session.OrganizationUUID, session.WorkspaceUUID, session.ExternalID, true); err != nil {
+			return err
+		}
+	}
 	if session.BudgetReachedAt != nil {
 		inputs, err = filterEventsAtBudgetCap(inputs)
 		if err != nil {
 			return err
 		}
 		if len(inputs) == 0 {
+			if request != nil {
+				changes, err := h.eventPayloads.AppendSessionInputRequest(r.Context(), session.WorkspaceUUID, session.ExternalID, nil, nil, *request)
+				if err != nil {
+					return mapSessionLoadError(err, sessionID)
+				}
+				return h.deliverSessionInputChanges(w, r, session, changes, request)
+			}
 			httpapi.WriteJSON(w, http.StatusOK, sendEventsResponse{Data: []json.RawMessage{}})
 			return nil
 		}
 	}
+	annotateSessionInputShape(r.Context(), inputs)
 	now := time.Now().UTC()
 	events := make([]db.SessionEvent, 0, len(inputs))
 	var outcomesChanged bool
@@ -656,6 +770,7 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 	for _, raw := range inputs {
 		event, outcomes, changed, err := normalizeInputEvent(normalizedSession, raw, now)
 		if err != nil {
+			recordSessionEventsRejected(r.Context(), "invalid")
 			return invalidRequest(err)
 		}
 		if changed {
@@ -672,32 +787,15 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 	if outcomesChanged {
 		outcomeEvaluations = normalizedSession.OutcomeEvaluations
 	}
-	changes, err := h.eventPayloads.AppendSessionEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, events, outcomeEvaluations)
+	changes, err := h.eventPayloads.AppendSessionUserEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, events, outcomeEvaluations, request, h.enqueueTitle)
 	if err != nil {
+		recordSessionEventsRejected(r.Context(), sessionEventRejectionReason(err))
 		if errors.Is(err, db.ErrInvalidState) {
 			return invalidRequest(errors.New("archived sessions do not accept new events"))
 		}
 		return mapSessionLoadError(err, sessionID)
 	}
-	h.codeSessions.PurgeWorkerEvents(r.Context(), changes.RetiredCodeSessionIDs)
-	created := changes.Events
-	h.publishSessionEvents(r.Context(), created)
-	h.enqueueWebhooksForSessionEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, created)
-	if h.codeSessions != nil {
-		if err := h.codeSessions.QueuePublicSessionEvents(r.Context(), session, changes.WorkerInputEvents()); err != nil {
-			h.logger.ErrorContext(r.Context(), "queue session events for code session", "session_id", session.ExternalID, "error", err)
-			return queueCodeSessionEventsError(err)
-		}
-	}
-
-	data := make([]json.RawMessage, 0, len(created))
-	for _, event := range created {
-		if allowedPublicEventType(event.EventType) {
-			data = append(data, sessionEventPayload(event))
-		}
-	}
-	httpapi.WriteJSON(w, http.StatusOK, sendEventsResponse{Data: data})
-	return nil
+	return h.deliverSessionInputChanges(w, r, session, changes, request)
 }
 
 func (h *Handler) addResourceRoute(w http.ResponseWriter, r *http.Request) error {

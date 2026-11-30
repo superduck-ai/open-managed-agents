@@ -35,31 +35,37 @@ func (o optional[T]) valueOr(fallback T) T {
 }
 
 type yamlConfig struct {
-	ChannelBridge          ChannelBridgeConfig       `yaml:"channel_bridge"`
-	LLMProviderPresetsFile string                    `yaml:"llm_provider_presets_file"`
-	WebTools               WebToolsConfig            `yaml:"web_tools"`
-	EnvironmentPackages    EnvironmentPackageConfig  `yaml:"environment_packages"`
-	EnvironmentPrebuilds   EnvironmentPrebuildConfig `yaml:"environment_prebuilds"`
-	TranscriptArchive      TranscriptArchiveConfig   `yaml:"transcript_archive"`
-	Env                    string                    `yaml:"env"`
-	Server                 ServerConfig              `yaml:"server"`
-	Database               yamlDatabaseConfig        `yaml:"database"`
-	Redis                  RedisConfig               `yaml:"redis"`
-	NATS                   yamlNATSConfig            `yaml:"nats"`
-	Auth                   AuthConfig                `yaml:"auth"`
-	Tunnel                 TunnelConfig              `yaml:"tunnel"`
-	Storage                StorageConfig             `yaml:"storage"`
-	Batch                  BatchConfig               `yaml:"batch"`
-	SandboxLifecycle       SandboxLifecycleConfig    `yaml:"sandbox_lifecycle"`
-	E2B                    E2BConfig                 `yaml:"e2b"`
-	EnvironmentRunner      EnvironmentRunnerConfig   `yaml:"environment_runner"`
-	CodeSession            yamlCodeSessionConfig     `yaml:"code_session"`
-	Observability          ObservabilityConfig       `yaml:"observability"`
-	Webhook                yamlWebhookConfig         `yaml:"webhook"`
-	TelemetryExport        yamlWebhookConfig         `yaml:"telemetry_export"`
-	Vault                  VaultConfig               `yaml:"vault"`
-	Bootstrap              yamlBootstrapConfig       `yaml:"bootstrap"`
-	RuntimeCost            RuntimeCostConfig         `yaml:"runtime_cost"`
+	BrainImageAttachments    BrainImageAttachmentConfig `yaml:"brain_image_attachments"`
+	Channels                 ChannelsConfig             `yaml:"channels"`
+	LLMProviderPresetsFile   string                     `yaml:"llm_provider_presets_file"`
+	LLMModelCapabilitiesFile string                     `yaml:"llm_model_capabilities_file"`
+	OptionalConfigFile       string                     `yaml:"optional_config_file"`
+	WebTools                 WebToolsConfig             `yaml:"web_tools"`
+	EnvironmentPackages      EnvironmentPackageConfig   `yaml:"environment_packages"`
+	EnvironmentPrebuilds     EnvironmentPrebuildConfig  `yaml:"environment_prebuilds"`
+	TranscriptArchive        TranscriptArchiveConfig    `yaml:"transcript_archive"`
+	Env                      string                     `yaml:"env"`
+	Server                   ServerConfig               `yaml:"server"`
+	Database                 yamlDatabaseConfig         `yaml:"database"`
+	Redis                    RedisConfig                `yaml:"redis"`
+	NATS                     yamlNATSConfig             `yaml:"nats"`
+	Auth                     AuthConfig                 `yaml:"auth"`
+	Tunnel                   TunnelConfig               `yaml:"tunnel"`
+	Storage                  StorageConfig              `yaml:"storage"`
+	Batch                    BatchConfig                `yaml:"batch"`
+	SandboxLifecycle         SandboxLifecycleConfig     `yaml:"sandbox_lifecycle"`
+	SessionPorts             SessionPortsConfig         `yaml:"session_ports"`
+	E2B                      E2BConfig                  `yaml:"e2b"`
+	EnvironmentRunner        EnvironmentRunnerConfig    `yaml:"environment_runner"`
+	CodeSession              yamlCodeSessionConfig      `yaml:"code_session"`
+	Observability            ObservabilityConfig        `yaml:"observability"`
+	Telemetry                TelemetryConfig            `yaml:"telemetry"`
+	Webhook                  yamlWebhookConfig          `yaml:"webhook"`
+	TelemetryExport          yamlWebhookConfig          `yaml:"telemetry_export"`
+	Vault                    VaultConfig                `yaml:"vault"`
+	Bootstrap                yamlBootstrapConfig        `yaml:"bootstrap"`
+	Pricing                  PricingConfig              `yaml:"pricing"`
+	RuntimeCost              RuntimeCostConfig          `yaml:"runtime_cost"`
 }
 
 // Legacy flat fields exist only at the YAML boundary. All consumers use Local.
@@ -146,11 +152,11 @@ type yamlBootstrapConfig struct {
 func newYAMLConfig() yamlConfig {
 	defaults := defaultConfig()
 	return yamlConfig{
-		ChannelBridge: defaults.ChannelBridge,
-		Env:           defaults.Env,
-		Server:        defaults.Server,
-		Database:      yamlDatabaseConfig{URL: defaults.Database.URL},
-		Redis:         defaults.Redis,
+		Channels: defaults.Channels,
+		Env:      defaults.Env,
+		Server:   defaults.Server,
+		Database: yamlDatabaseConfig{URL: defaults.Database.URL},
+		Redis:    defaults.Redis,
 		NATS: yamlNATSConfig{
 			WorkerEventStream:     defaults.NATS.WorkerEventStream,
 			WebhookStream:         defaults.NATS.WebhookStream,
@@ -159,17 +165,20 @@ func newYAMLConfig() yamlConfig {
 			ConnectTimeout:        defaults.NATS.ConnectTimeout,
 			DrainTimeout:          defaults.NATS.DrainTimeout,
 		},
-		WebTools:             defaults.WebTools,
-		Auth:                 defaults.Auth,
-		Tunnel:               defaults.Tunnel,
-		Storage:              defaults.Storage,
-		Batch:                defaults.Batch,
-		E2B:                  defaults.E2B,
-		EnvironmentPrebuilds: defaults.EnvironmentPrebuilds,
-		EnvironmentPackages:  defaults.EnvironmentPackages,
-		TranscriptArchive:    defaults.TranscriptArchive,
-		SandboxLifecycle:     defaults.SandboxLifecycle,
-		EnvironmentRunner:    defaults.EnvironmentRunner,
+		WebTools:              defaults.WebTools,
+		Auth:                  defaults.Auth,
+		Tunnel:                defaults.Tunnel,
+		Storage:               defaults.Storage,
+		BrainImageAttachments: defaults.BrainImageAttachments,
+		Batch:                 defaults.Batch,
+		E2B:                   defaults.E2B,
+		EnvironmentPrebuilds:  defaults.EnvironmentPrebuilds,
+		EnvironmentPackages:   defaults.EnvironmentPackages,
+		TranscriptArchive:     defaults.TranscriptArchive,
+		SandboxLifecycle:      defaults.SandboxLifecycle,
+		SessionPorts:          defaults.SessionPorts,
+		EnvironmentRunner:     defaults.EnvironmentRunner,
+		Pricing:               defaults.Pricing,
 		CodeSession: yamlCodeSessionConfig{
 			SandboxAPIBaseURL:                  defaults.CodeSession.SandboxAPIBaseURL,
 			JWTSigningPrivateKeyFile:           defaults.CodeSession.JWTSigningPrivateKeyFile,
@@ -179,6 +188,7 @@ func newYAMLConfig() yamlConfig {
 			BrainClaimTokenFile:                defaults.CodeSession.BrainClaimTokenFile,
 		},
 		Observability: defaults.Observability,
+		Telemetry:     defaults.Telemetry,
 		Webhook: yamlWebhookConfig{
 			Concurrency:         defaults.Webhook.Concurrency,
 			Timeout:             defaults.Webhook.Timeout,
@@ -209,12 +219,14 @@ func newYAMLConfig() yamlConfig {
 
 func (input yamlConfig) resolve() Config {
 	cfg := Config{
-		ChannelBridge:          input.ChannelBridge,
-		LLMProviderPresetsFile: input.LLMProviderPresetsFile,
-		Env:                    input.Env,
-		Server:                 input.Server,
-		Database:               DatabaseConfig{URL: input.Database.URL},
-		Redis:                  input.Redis,
+		Channels:                 input.Channels,
+		LLMProviderPresetsFile:   input.LLMProviderPresetsFile,
+		LLMModelCapabilitiesFile: input.LLMModelCapabilitiesFile,
+		OptionalConfigFile:       input.OptionalConfigFile,
+		Env:                      input.Env,
+		Server:                   input.Server,
+		Database:                 DatabaseConfig{URL: input.Database.URL},
+		Redis:                    input.Redis,
 		NATS: NATSConfig{
 			WorkerEventStream:     input.NATS.WorkerEventStream,
 			WebhookStream:         input.NATS.WebhookStream,
@@ -223,17 +235,20 @@ func (input yamlConfig) resolve() Config {
 			ConnectTimeout:        input.NATS.ConnectTimeout,
 			DrainTimeout:          input.NATS.DrainTimeout,
 		},
-		WebTools:             input.WebTools,
-		Auth:                 input.Auth,
-		Tunnel:               input.Tunnel,
-		Storage:              input.Storage,
-		Batch:                input.Batch,
-		E2B:                  input.E2B,
-		EnvironmentPrebuilds: input.EnvironmentPrebuilds,
-		EnvironmentPackages:  input.EnvironmentPackages,
-		TranscriptArchive:    input.TranscriptArchive,
-		SandboxLifecycle:     input.SandboxLifecycle,
-		EnvironmentRunner:    input.EnvironmentRunner,
+		WebTools:              input.WebTools,
+		Auth:                  input.Auth,
+		Tunnel:                input.Tunnel,
+		Storage:               input.Storage,
+		BrainImageAttachments: input.BrainImageAttachments,
+		Batch:                 input.Batch,
+		E2B:                   input.E2B,
+		EnvironmentPrebuilds:  input.EnvironmentPrebuilds,
+		EnvironmentPackages:   input.EnvironmentPackages,
+		TranscriptArchive:     input.TranscriptArchive,
+		SandboxLifecycle:      input.SandboxLifecycle,
+		SessionPorts:          input.SessionPorts,
+		EnvironmentRunner:     input.EnvironmentRunner,
+		Pricing:               input.Pricing,
 		CodeSession: CodeSessionConfig{
 			SandboxAPIBaseURL:                  input.CodeSession.SandboxAPIBaseURL,
 			JWTSigningPrivateKeyFile:           input.CodeSession.JWTSigningPrivateKeyFile,
@@ -243,6 +258,7 @@ func (input yamlConfig) resolve() Config {
 			BrainClaimTokenFile:                input.CodeSession.BrainClaimTokenFile,
 		},
 		Observability: input.Observability,
+		Telemetry:     input.Telemetry,
 		Webhook: WebhookConfig{
 			Concurrency:         input.Webhook.Concurrency,
 			Timeout:             input.Webhook.Timeout,

@@ -13,6 +13,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpnames"
+	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 )
 
 type resolvedToolPermission string
@@ -32,6 +33,7 @@ type toolIdentity struct {
 }
 
 type toolPermissionRequest struct {
+	RequestedAt     time.Time      `json:"requested_at,omitzero"`
 	PublicEventID   string         `json:"public_event_id"`
 	EventType       string         `json:"event_type"`
 	ToolName        string         `json:"tool_name"`
@@ -44,6 +46,9 @@ type toolPermissionRequest struct {
 func (s *Service) handleToolPermissionRequest(ctx context.Context, codeSessionID string, workerEpoch int64, payload *workerControlRequestPayload, meta EventMetadata) error {
 	if s == nil {
 		return nil
+	}
+	if payload.Request.Subtype == "request_oauth" {
+		return s.handleOAuthRequest(ctx, codeSessionID, workerEpoch, payload, meta)
 	}
 	toolName := firstNonEmpty(payload.Request.ToolName, payload.ToolName)
 	threadID := workerOutputSessionThreadID(payload)
@@ -70,11 +75,12 @@ func (s *Service) handleToolPermissionRequest(ctx context.Context, codeSessionID
 	if payload.Request.ToolAvailable != nil && !*payload.Request.ToolAvailable {
 		permission = resolvedToolPermissionDeny
 	}
-	s.logger.InfoContext(ctx, "resolved tool permission", "code_session_id", codeSessionID, "tool_name", toolName, "tool_kind", identity.Kind, "server_name", identity.ServerName, "normalized_tool_name", identity.ToolName, "permission", permission)
+	s.logger.DebugContext(ctx, "resolved tool permission", "code_session_id", codeSessionID, "tool_name", toolName, "tool_kind", identity.Kind, "server_name", identity.ServerName, "normalized_tool_name", identity.ToolName, "permission", permission)
 	request, payloads, err := toolPermissionPublicPayloads(codeSessionID, payload, meta, identity, permission)
 	if err != nil {
 		return err
 	}
+	observeToolPermissionDecision(ctx, codeSessionID, toolName, permission, identity)
 	if len(payloads) == 0 {
 		return nil
 	}
@@ -128,6 +134,9 @@ func toolPermissionRequestFromWorkerEvent(payload *workerControlRequestPayload, 
 }
 
 func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID string, claudeToolName string, threadID string) (resolvedToolPermission, toolIdentity, error) {
+	if !s.builtinTools().available(claudeToolName) {
+		return resolvedToolPermissionDeny, parseClaudeToolIdentity(claudeToolName), nil
+	}
 	codeSession, found, err := s.db.GetCodeSession(ctx, codeSessionID)
 	if err != nil {
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), err
@@ -269,6 +278,8 @@ func managedAgentToolName(claudeToolName string) string {
 		return "web_fetch"
 	case "websearch", "web_search":
 		return "web_search"
+	case sessionports.ToolName:
+		return sessionports.ToolName
 	default:
 		return ""
 	}
@@ -303,15 +314,19 @@ func resolveAgentToolPermission(tools []toolPermissionToolset, toolName string) 
 		if config, ok := findToolConfig(toolset.Configs, toolName); ok {
 			return permissionFromToolConfig(config, "always_allow")
 		}
-		if toolName == "ask_user_question" {
+		if explicitOnlyAgentTool(toolName) {
 			return resolvedToolPermissionDeny
 		}
 		return permissionFromToolConfig(toolset.DefaultConfig, "always_allow")
 	}
-	if toolName == "ask_user_question" {
+	if explicitOnlyAgentTool(toolName) {
 		return resolvedToolPermissionDeny
 	}
 	return resolvedToolPermissionAllow
+}
+
+func explicitOnlyAgentTool(toolName string) bool {
+	return toolName == "ask_user_question"
 }
 
 func permissionFromToolConfig(config mcpToolDeclaration, fallbackPolicy string) resolvedToolPermission {
@@ -392,7 +407,7 @@ func (s *Service) queueControlResponseForToolConfirmation(ctx context.Context, c
 	request, err := toolPermissionRequestFromMetadata(codeSession.WorkerExternalMetadata, codeSession.ExternalID, toolUseID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return false, db.ErrSessionInputConflict
+			return false, db.ErrSessionToolUseNotPending
 		}
 		return false, err
 	}
@@ -417,7 +432,7 @@ func (s *Service) queueControlResponseForToolConfirmation(ctx context.Context, c
 		if err != nil {
 			return false, err
 		}
-		return true, s.publishControlResponse(ctx, codeSession.ExternalID, codeSession.CurrentWorkerEpoch, ack, "self-hosted-tool-confirmation", "external-confirmation:"+event.ExternalID, "")
+		return true, s.publishControlResponse(ctx, codeSession.ExternalID, codeSession.CurrentWorkerEpoch, ack, "self-hosted-tool-confirmation", "external-confirmation:"+event.ExternalID, "", false)
 	}
 	denyMessage := stringField(payload, "deny_message")
 	sessionThreadID := firstNonEmpty(toolPermissionSessionThreadID(payload), request.SessionThreadID)
@@ -444,6 +459,7 @@ func (s *Service) persistToolPermissionRequest(ctx context.Context, codeSessionI
 		}
 		workerEpoch = codeSession.CurrentWorkerEpoch
 	}
+	request.RequestedAt = time.Now().UTC()
 	metadata, err := marshalRaw(map[string]any{toolPermissionRequestMetadataKey(request.PublicEventID): request})
 	if err != nil {
 		return err
@@ -508,6 +524,14 @@ func (s *Service) queueControlResponseForCustomToolResult(ctx context.Context, c
 	if request.EventType != "agent.custom_tool_use" {
 		return false, nil
 	}
+	if request.ToolName == "RequestOAuth" {
+		if err := s.sink.ProcessCodeSessionInputs(ctx, codeSession, codeSession.CurrentWorkerEpoch, []string{event.ExternalID}); err != nil {
+			return true, err
+		}
+	}
+	if sandboxOAuthRequest(request) {
+		return true, s.publishToolHandoff(ctx, codeSession, request.PublicEventID, true, func(db.CodeSession) error { return nil })
+	}
 	if payload.IsError && len(payload.Content) == 0 {
 		payload.Content = []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}}
 	}
@@ -529,6 +553,7 @@ func (s *Service) respondToToolPermissionRequest(ctx context.Context, codeSessio
 	if request.RequestID == "" {
 		return nil
 	}
+	observeToolPermissionResponse(ctx, codeSessionID, behavior, source, request.RequestedAt)
 	if request.Input == nil {
 		request.Input = map[string]any{}
 	}
@@ -582,7 +607,7 @@ func (s *Service) sendToolDecision(ctx context.Context, codeSessionID string, wo
 	if inputEventID != "" {
 		completedToolID = request.PublicEventID
 	}
-	return s.publishControlResponse(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID)
+	return s.publishControlResponse(ctx, codeSessionID, workerEpoch, payload, source, "control-response:"+request.RequestID, completedToolID, request.ToolName == "RequestOAuth")
 }
 
 // controlResponseUUID preserves the UUIDv5 output previously produced with the
@@ -656,6 +681,9 @@ func toolCallPublicPayload(codeSessionID string, request toolPermissionRequest, 
 		if permission == resolvedToolPermissionAllow {
 			toolPayload["evaluation"] = map[string]string{"type": "always_allow"}
 		}
+		if !identity.Automatic && permission == resolvedToolPermissionAsk {
+			toolPayload["evaluation"] = map[string]string{"type": "always_ask"}
+		}
 		if identity.Automatic && permission == resolvedToolPermissionAsk {
 			toolPayload["evaluation"] = map[string]any{"type": "auto", "evaluated_permission": map[string]string{"type": "ask", "reason_code": "indeterminate"}}
 		}
@@ -671,6 +699,9 @@ func toolCallPublicPayload(codeSessionID string, request toolPermissionRequest, 
 }
 
 func toolPermissionPublicIdentity(toolName string, identity toolIdentity) (string, string) {
+	if identity.Kind == "oauth" {
+		return "agent.custom_tool_use", "RequestOAuth"
+	}
 	if identity.Kind == "agent_toolset" && identity.ToolName == "ask_user_question" {
 		return "agent.custom_tool_use", "AskUserQuestion"
 	}

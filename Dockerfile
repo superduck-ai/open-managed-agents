@@ -22,7 +22,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 RUN ./scripts/generate-go.sh
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /oma-server .
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /oma-server ./cmd/oma-server
 
 # ---- 前端构建 (Bun) ---------------------------------------------------------
 FROM ${REGISTRY}/node:22 AS web-builder
@@ -46,15 +46,10 @@ COPY --from=go-builder /oma-server /usr/local/bin/oma-server
 # 前端产物（Caddy 通过 compose volume 挂载使用）
 COPY --from=web-builder /web/dist /web-dist
 
-# 运行时资产说明：
-# - assets/skills/public: 当前仓库无内置 skills，服务启动时会优雅降级（log "disabled"）。
-#   后续若添加 skills，需在 Dockerfile 中增加 COPY assets/skills/public 。
-# - environment-manager: 默认路径 /usr/local/bin/environment-manager，本镜像未包含。
-#   在 docker-compose 部署中由 e2b-local 提供；如不使用 e2b-local，
-#   请通过 YAML 的 environment_runner.manager_path 指向外部二进制。
 
 RUN useradd --no-create-home --shell /bin/false oma \
-    && chown -R oma:oma /web-dist
+    && mkdir -p /etc/open-managed-agents/data \
+    && chown -R oma:oma /web-dist /etc/open-managed-agents/data
 USER oma
 
 EXPOSE 8080

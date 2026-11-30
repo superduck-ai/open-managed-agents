@@ -1,10 +1,12 @@
+import { documentationHref } from '../../../shared/documentation';
 import { useQuery } from '@tanstack/react-query';
 import { Check, ChevronDown, ExternalLink, X } from 'lucide-react';
-import { useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { AuthContext } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
-import { listWorkspaceMCPServers } from '../../../shared/api/workspaceMCPServers';
+import { listAllWorkspaceMCPServers } from '../../../shared/api/workspaceMCPServers';
 import { cn } from '../../../shared/lib/utils';
+import { skillSourceLabel } from '../../../shared/lib/skill-source';
 import { Badge } from '../../../shared/ui/badge';
 import { Button } from '../../../shared/ui/button';
 import {
@@ -34,6 +36,7 @@ export function AgentConfigRenderedEditor({
   workspaceId,
   draft,
   modelOptions,
+  viewSwitcher,
   onPendingTunnelChange,
   tunnelSelectionResetKey,
   compact,
@@ -43,12 +46,14 @@ export function AgentConfigRenderedEditor({
   workspaceId: string;
   draft: CreateAgentInput;
   modelOptions: AgentModelOption[];
+  viewSwitcher?: ReactNode;
   onPendingTunnelChange?: (pending: boolean) => void;
   tunnelSelectionResetKey?: number;
   compact?: boolean;
   onChange: (next: CreateAgentInput) => void;
 }) {
-  const { msg } = useI18n();
+  const { locale, msg } = useI18n();
+  const systemPromptId = useId();
   const presentation = renderedEditorPresentation(compact === true);
   const csrfToken = useContext(AuthContext)?.csrfToken;
   const skillsQuery = useQuery({
@@ -90,7 +95,7 @@ export function AgentConfigRenderedEditor({
   const skillPickerOptions = skillOptions.map((skill) => ({
     id: skill.id,
     label: skill.displayTitle,
-    description: `${skill.id}  ${skill.source}`,
+    description: `${skillSourceLabel(skill.source, msg) ?? skill.source}  ${skill.id}`,
     disabled: selectedSkills.length >= 20 && !selectedSkills.some((reference) => reference.skill_id === skill.id),
   }));
   const mcpServers = [
@@ -147,14 +152,20 @@ export function AgentConfigRenderedEditor({
               onChange={(event) => onChange({ ...draft, description: event.target.value || null })}
             />
           </label>
-          <label className="grid gap-2 text-sm font-medium">
-            <span>{msg('managedAgents.agents.createDialog.optionalSystemPrompt', 'System prompt (optional)')}</span>
+          <div className="grid gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor={systemPromptId} className="text-sm font-medium">
+                {msg('managedAgents.agents.createDialog.optionalSystemPrompt', 'System prompt (optional)')}
+              </label>
+              {viewSwitcher}
+            </div>
             <Textarea
+              id={systemPromptId}
               className={presentation.system}
               value={draft.system ?? ''}
               onChange={(event) => onChange({ ...draft, system: event.target.value || null })}
             />
-          </label>
+          </div>
         </div>
       </CreateDialogSection>
 
@@ -173,7 +184,7 @@ export function AgentConfigRenderedEditor({
           'managedAgents.agents.createDialog.multiagentDescription',
           'Subagents this agent can hand work to.',
         )}
-        learnMore="https://platform.claude.com/docs/en/managed-agents/multiagent-orchestration"
+        learnMore={documentationHref('multiagent-orchestration', locale)}
       >
         <SubagentsEditor draft={draft} workspaceId={workspaceId} orgUuid={orgUuid} onChange={onChange} />
       </CreateDialogSection>
@@ -189,12 +200,17 @@ export function AgentConfigRenderedEditor({
           'managedAgents.agents.createDialog.skillsDescription',
           'Packaged instructions and scripts this agent loads when it needs them.',
         )}
-        learnMore="https://platform.claude.com/docs/en/agents-and-tools/agent-skills/overview"
+        learnMore={documentationHref('skills', locale)}
       >
         <SelectedPills
           items={selectedSkills.map((reference) => {
             const skill = skillOptions.find((candidate) => candidate.id === reference.skill_id);
-            return { id: reference.skill_id, label: skill?.displayTitle || reference.skill_id };
+            const label = skill?.displayTitle
+              ? skill.displayTitle
+              : skillsQuery.isSuccess
+                ? `${reference.skill_id} (${msg('managedAgents.agents.detail.skillUnavailableBadge', 'Unavailable')})`
+                : reference.skill_id;
+            return { id: reference.skill_id, label };
           })}
           onRemove={(id) => {
             const skill = skillOptions.find((candidate) => candidate.id === id);
@@ -237,7 +253,7 @@ export function AgentConfigRenderedEditor({
           'managedAgents.agents.createDialog.toolsDescription',
           'Everything this agent can call: built-in tools, MCP servers, and existing custom tools.',
         )}
-        learnMore="https://platform.claude.com/docs/en/managed-agents/tools"
+        learnMore={documentationHref('tools', locale)}
       >
         <CreateDialogToolsEditor
           draft={draft}
@@ -439,25 +455,6 @@ function skillCreateHref(workspaceId: string) {
 
 function mcpServerCreateHref(workspaceId: string) {
   return `/workspaces/${encodeURIComponent(workspaceId || 'default')}/mcp-servers/new`;
-}
-
-async function listAllWorkspaceMCPServers(orgUuid: string, workspaceId: string) {
-  const data = [];
-  let page: string | undefined;
-  const seenPages = new Set<string>();
-  while (true) {
-    const response = await listWorkspaceMCPServers(orgUuid, workspaceId, { page });
-    data.push(...response.data);
-    const nextPage = response.next_page || undefined;
-    if (!nextPage) {
-      return { data, next_page: null };
-    }
-    if (seenPages.has(nextPage)) {
-      throw new Error('MCP Servers pagination returned a repeated cursor.');
-    }
-    seenPages.add(nextPage);
-    page = nextPage;
-  }
 }
 
 function openInNewTab(path: string) {

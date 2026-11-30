@@ -1,37 +1,60 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test';
 import { useMemo, useState, type ReactNode } from 'react';
-import { resetTestDom } from '../../test/setup';
+import { resetTestDom, setTestViewport } from '../../test/setup';
 import type { AuthAccount } from '../../shared/auth/api';
 import { I18nProvider, type Locale } from '../../shared/i18n';
 import { defaultWorkspace, type CreateWorkspaceInput, type Workspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
-import { consoleNavigation } from './navigation';
 
 const testingLibrary = await import('@testing-library/react');
-const { ConsoleShell, SettingsShell } = await import('./ConsoleLayout');
+const { ConsoleShell } = await import('./ConsoleLayout');
 
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
 
+function clearManagementHistory() {
+  for (const key of Object.keys(window.sessionStorage)) {
+    if (key.startsWith('oma.workspace-management.return:')) window.sessionStorage.removeItem(key);
+  }
+  for (const key of Object.keys(window.localStorage)) {
+    if (key.startsWith('oma.workspace-management.last-page:')) window.localStorage.removeItem(key);
+  }
+}
+
+const defaultViewport = { width: window.innerWidth, height: window.innerHeight };
+beforeEach(() => {
+  clearManagementHistory();
+  window.sessionStorage.clear();
+  setTestViewport(1280, 900);
+});
 afterEach(() => {
   cleanup();
+  clearManagementHistory();
+  setTestViewport(defaultViewport.width, defaultViewport.height);
 });
 
 describe('ConsoleShell', () => {
-  test.each([
-    ['en', 'User', 'Default'],
-    ['zh-CN', '用户', '默认'],
-  ] as const)('用户角色在 %s 显示正确名称', (locale, label, workspaceName) => {
-    resetTestDom('https://oma.duck.ai/dashboard');
+  test.each(['en', 'zh-CN'] as const)('账号区在 %s 显示用户名和当前组织，不显示角色与工作区', (locale) => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
     renderWithWorkspaces(
-      <ConsoleShell currentPath="/dashboard" account={testAccount('user')} onLogout={() => undefined}>
+      <ConsoleShell
+        currentPath="/workspaces/default/llm-models"
+        account={testAccount('user')}
+        onLogout={() => undefined}
+      >
         <div>Dashboard content</div>
       </ConsoleShell>,
       { locale, effectiveRole: 'workspace_user' },
     );
-    const account = screen.getByRole('button', { name: /test/i });
-    expect(within(account).getByText(label)).toBeTruthy();
-    expect(within(account).getByText(workspaceName)).toBeTruthy();
-    expect(account.textContent).not.toContain('·');
+    expect(
+      screen
+        .getByRole('link', { name: locale === 'zh-CN' ? '文档' : 'Documentation', exact: true })
+        .getAttribute('href'),
+    ).toBe(`https://oma.mintlifysite.com/docs/${locale === 'zh-CN' ? 'zh' : 'en'}/overview`);
+    const subtitle = locale === 'zh-CN' ? '组织：org_test' : 'Org: org_test';
+    const account = screen.getByRole('button', { name: `test ${subtitle}` });
+    expect(within(account).getByText('test')).toBeTruthy();
+    expect(within(account).getByText(subtitle)).toBeTruthy();
+    expect(account.querySelector('.text-xs')?.textContent).toBe(subtitle);
   });
 
   test.each(['/settings/workspaces/default/mcp-tunnels', '/settings/workspaces/default/mcp-tunnels/tunnel_test'])(
@@ -55,92 +78,77 @@ describe('ConsoleShell', () => {
     },
   );
 
-  test('renders the complete Open Managed Agents sidebar', () => {
-    resetTestDom('https://oma.duck.ai/dashboard');
+  test.each([
+    { locale: 'en', resources: 'Resources', skills: 'Skills', channels: 'Channels' },
+    { locale: 'zh-CN', resources: '资源', skills: '技能', channels: '渠道' },
+  ] as const)(
+    'keeps channels after skills in expanded and compact $locale resources',
+    async ({ locale, resources, skills, channels }) => {
+      const path = '/workspaces/default/channels';
+      resetTestDom(`https://oma.duck.ai${path}`);
+      renderWithWorkspaces(
+        <ConsoleShell currentPath={path} account={testAccount()} onLogout={() => undefined}>
+          <div>Channels content</div>
+        </ConsoleShell>,
+        { locale },
+      );
+      expect(screen.queryByRole('link', { name: channels, exact: true })).toBeNull();
+      const group = screen.getByRole('button', { name: resources, exact: true });
+      expect(group.getAttribute('aria-expanded')).toBe('false');
+      expect(group.hasAttribute('data-active')).toBe(true);
+      fireEvent.click(group);
+      const link = screen.getByRole('link', { name: channels, exact: true });
+      expect(link.getAttribute('href')).toBe(path);
+      expect(link.getAttribute('aria-current')).toBe('page');
+      expect(link.closest('li')?.previousElementSibling?.textContent).toBe(skills);
+      await act(async () => setTestViewport(950, 850));
+      await waitFor(() =>
+        expect(document.querySelector('[data-sidebar-state]')?.getAttribute('data-sidebar-state')).toBe('collapsed'),
+      );
+      fireEvent.click(screen.getByRole('button', { name: resources, exact: true }));
+      const compactLink = await screen.findByRole('menuitem', { name: channels, exact: true });
+      expect(compactLink.getAttribute('href')).toBe(path);
+      const names = screen.getAllByRole('menuitem').map((item) => item.textContent);
+      expect(names[names.indexOf(skills) + 1]).toBe(channels);
+    },
+  );
+
+  test('uses the full-width console layout for workspace channels', () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/channels');
     renderWithWorkspaces(
-      <ConsoleShell currentPath="/dashboard" account={testAccount()} onLogout={() => undefined}>
-        <div>Dashboard content</div>
+      <ConsoleShell
+        currentPath="/workspaces/default/channels"
+        account={{ uuid: 'acct_test', email_address: 'test@example.com', display_name: 'test' }}
+        onLogout={() => undefined}
+      >
+        <div>Channels content</div>
       </ConsoleShell>,
     );
 
-    expect(getWorkspaceMenuButton(/Default/i)).toBeTruthy();
-    expect(screen.getByText('Dashboard')).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'LLM models' }).getAttribute('href')).toBe(
-      '/workspaces/default/llm-models',
-    );
-    expect(screen.getByRole('link', { name: 'API keys' }).getAttribute('href')).toBe(
-      '/settings/workspaces/default/keys',
-    );
-    expect(screen.getByText('Build')).toBeTruthy();
-    expect(screen.getByText('Managed Agents')).toBeTruthy();
-    expect(screen.getByText('Analytics')).toBeTruthy();
-    expect(screen.queryByText('Claude Code')).toBeNull();
-    expect(screen.queryByRole('link', { name: 'Workbench' })).toBeNull();
-    expect(screen.queryByRole('link', { name: 'Batches' })).toBeNull();
-    expect(screen.getByText('Workspace settings')).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Managed Agents' }).getAttribute('aria-expanded')).toBe('true');
-    expect(screen.getByRole('button', { name: 'Build' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.getByRole('button', { name: 'Analytics' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.getByRole('button', { name: 'Workspace settings' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByRole('link', { name: 'Files' })).toBeNull();
-    expect(screen.queryByRole('link', { name: 'Caching' })).toBeNull();
-    expect(screen.queryByRole('link', { name: /MCP tunnels/i })).toBeNull();
-    expect(screen.getByRole('link', { name: 'Documentation' }).getAttribute('href')).toBe(
-      'https://oma.mintlifysite.com/',
-    );
-    expect(screen.getByText('Deployments')).toBeTruthy();
-    expect(screen.queryByText('New')).toBeNull();
-    expect(screen.getByRole('link', { name: 'Quickstart' }).getAttribute('href')).toBe(
-      '/workspaces/default/agent-quickstart',
-    );
-    expect(screen.queryByRole('link', { name: /Playground/i })).toBeNull();
-    expect(screen.queryByRole('link', { name: /Dreams/i })).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Build' }));
-    expect(screen.getByRole('link', { name: 'Files' }).getAttribute('href')).toBe('/workspaces/default/files');
-    expect(screen.getByRole('link', { name: 'Skills' }).getAttribute('href')).toBe('/workspaces/default/skills');
-    expect(screen.getByRole('link', { name: 'MCP Servers' }).getAttribute('href')).toBe(
-      '/workspaces/default/mcp-servers',
-    );
-    expect(screen.queryByRole('link', { name: 'Workbench' })).toBeNull();
-    expect(screen.queryByRole('link', { name: 'Batches' })).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Analytics' }));
-    expect(screen.getByRole('link', { name: 'Caching' }).getAttribute('href')).toBe('/usage/cache');
-    expect(screen.getByRole('link', { name: 'Rate limits' }).getAttribute('href')).toBe('/usage/limits');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Workspace settings' }));
-    expect(screen.getByRole('link', { name: /MCP tunnels/i }).getAttribute('href')).toBe(
-      '/settings/workspaces/default/mcp-tunnels',
-    );
-    expect(screen.getAllByRole('link', { name: 'API keys' }).map((link) => link.getAttribute('href'))).toEqual([
-      '/settings/workspaces/default/keys',
-      '/settings/workspaces/default/keys',
-    ]);
-    for (const name of ['Limits', 'Service accounts', 'Privacy controls', 'Security']) {
-      expect(screen.queryByRole('link', { name })).toBeNull();
-    }
-    expect(screen.getByText('Preview')).toBeTruthy();
-    const managedAgents = consoleNavigation.find((item) => item.type === 'group' && item.label === 'Managed Agents');
-    const manage = consoleNavigation.find((item) => item.type === 'group' && item.label === 'Workspace settings');
-    expect(managedAgents?.type === 'group' && managedAgents.children.some((item) => item.href === '/mcp-tunnels')).toBe(
-      false,
-    );
-    expect(manage?.type === 'group' && manage.children.some((item) => item.href === '/mcp-tunnels')).toBe(true);
-    const build = consoleNavigation.find((item) => item.type === 'group' && item.label === 'Build');
-    const claudeCode = consoleNavigation.find((item) => item.type === 'group' && item.label === 'Claude Code');
-    expect(build?.type === 'group' && build.children.some((item) => item.href === '/workbench' && item.hidden)).toBe(
-      true,
-    );
-    expect(build?.type === 'group' && build.children.some((item) => item.href === '/batches' && item.hidden)).toBe(
-      true,
-    );
-    expect(claudeCode?.type === 'group' && claudeCode.hidden).toBe(true);
-    expect(screen.queryByRole('link', { name: 'Tags' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Feedback' })).toBeNull();
+    const contentContainer = screen.getByText('Channels content').parentElement;
+    expect(contentContainer?.classList.contains('lg:px-8')).toBe(true);
+    expect(contentContainer?.classList.contains('max-w-[928px]')).toBe(false);
   });
 
-  test('does not expand Build for a sidebar-hidden workbench route', () => {
+  test('marks the current primary page and retains full navigation labels', () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/environments');
+    renderWithWorkspaces(
+      <ConsoleShell currentPath="/workspaces/default/environments" account={testAccount()} onLogout={() => undefined}>
+        <div>Environment content</div>
+      </ConsoleShell>,
+    );
+    const current = screen.getByRole('link', { name: 'Environments', exact: true });
+    expect(current.getAttribute('aria-current')).toBe('page');
+    expect(current.getAttribute('title')).toBe('Environments');
+    expect(screen.getByRole('link', { name: 'Overview', exact: true }).hasAttribute('aria-current')).toBe(false);
+    const workspaceIcon = getWorkspaceMenuButton(/Default/i).querySelector('svg');
+    expect(workspaceIcon?.innerHTML).not.toBe(
+      screen.getByRole('button', { name: 'Resources' }).querySelector('svg')?.innerHTML,
+    );
+    expect(workspaceIcon?.style.color).toBe('var(--violet-9)');
+  });
+
+  test('keeps hidden workbench out of the expanded resource directory', () => {
     resetTestDom('https://oma.duck.ai/workbench');
     renderWithWorkspaces(
       <ConsoleShell currentPath="/workbench" account={testAccount()} onLogout={() => undefined}>
@@ -148,12 +156,14 @@ describe('ConsoleShell', () => {
       </ConsoleShell>,
     );
 
-    expect(screen.getByRole('button', { name: 'Build' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByRole('link', { name: 'Files' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Resources' }).getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
+    expect(screen.getByRole('button', { name: 'Resources' }).getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('link', { name: 'Files' })).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'Workbench' })).toBeNull();
   });
 
-  test('expands the sidebar group that contains the current route', () => {
+  test('starts resource routes collapsed and opens them on request', () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/files');
     renderWithWorkspaces(
       <ConsoleShell currentPath="/workspaces/default/files" account={testAccount()} onLogout={() => undefined}>
@@ -163,17 +173,18 @@ describe('ConsoleShell', () => {
 
     expect(screen.queryByRole('link', { name: 'Workbench' })).toBeNull();
     expect(screen.queryByRole('link', { name: 'Batches' })).toBeNull();
-    expect(screen.getByRole('button', { name: 'Analytics' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.getByRole('button', { name: 'Build' }).getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('button', { name: 'Resources' }).getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
+    expect(screen.getByRole('button', { name: 'Resources' }).getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByRole('link', { name: 'Files' }).getAttribute('href')).toBe('/workspaces/default/files');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Build' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
 
-    expect(screen.getByRole('button', { name: 'Build' }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByRole('button', { name: 'Resources' }).getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByRole('link', { name: 'Files' })).toBeNull();
   });
 
-  test('expands a collapsed group after navigation enters its route', () => {
+  test('keeps resources collapsed when navigation enters a resource route', () => {
     resetTestDom('https://oma.duck.ai/dashboard');
 
     function FilesRouteHarness() {
@@ -191,27 +202,17 @@ describe('ConsoleShell', () => {
     }
 
     renderWithWorkspaces(<FilesRouteHarness />);
-
-    expect(screen.getByRole('button', { name: 'Build' }).getAttribute('aria-expanded')).toBe('false');
+    expect(screen.getByRole('button', { name: 'Resources' }).getAttribute('aria-expanded')).toBe('false');
     expect(screen.queryByRole('link', { name: 'Files' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Open files' }));
 
-    expect(screen.getByRole('button', { name: 'Build' }).getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByRole('button', { name: 'Resources' }).getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
+    expect(screen.getByRole('button', { name: 'Resources' }).getAttribute('aria-expanded')).toBe('true');
     expect(screen.getByRole('link', { name: 'Files' })).toBeTruthy();
     expect(screen.queryByRole('link', { name: 'Workbench' })).toBeNull();
     expect(screen.queryByRole('link', { name: 'Batches' })).toBeNull();
-  });
-
-  test('用户可见 LLM 模型导航', () => {
-    resetTestDom('https://oma.duck.ai/dashboard');
-    renderWithWorkspaces(
-      <ConsoleShell currentPath="/dashboard" account={testAccount('user')} onLogout={() => undefined}>
-        <div>Dashboard content</div>
-      </ConsoleShell>,
-    );
-
-    expect(screen.getByRole('link', { name: 'LLM models' })).toBeTruthy();
   });
 
   test('keeps the workspace selector outside the sidebar scroll area', () => {
@@ -251,210 +252,6 @@ describe('ConsoleShell', () => {
     expect(content?.className).not.toContain('max-w-[928px]');
   });
 
-  test.each([
-    {
-      Shell: ConsoleShell,
-      path: '/dashboard',
-      locale: 'en' as const,
-      collapseLabel: 'Collapse',
-      expandLabel: 'Expand',
-    },
-    {
-      Shell: SettingsShell,
-      path: '/settings/organization',
-      locale: 'zh-CN' as const,
-      collapseLabel: '收起',
-      expandLabel: '展开',
-    },
-  ])('toggles the sidebar beside OMA on $path', ({ Shell, path, locale, collapseLabel, expandLabel }) => {
-    resetTestDom(`https://oma.duck.ai${path}`);
-    const navigate = mock(async () => undefined);
-    renderWithWorkspaces(
-      <Shell currentPath={path} account={testAccount()} onLogout={() => undefined} onNavigate={navigate}>
-        <div>Sidebar toggle content</div>
-      </Shell>,
-      { locale },
-    );
-
-    const sidebar = document.querySelector('[data-slot="sidebar"]');
-    const brand = screen.getByRole('link', { name: 'Open Managed Agents' });
-    const trigger = screen.getByRole('button', { name: collapseLabel });
-    expect(trigger.parentElement).toBe(brand.parentElement);
-    expect(trigger.getAttribute('aria-expanded')).toBe('true');
-
-    fireEvent.click(trigger);
-
-    expect(sidebar?.getAttribute('data-state')).toBe('collapsed');
-    const expand = screen.getByRole('button', { name: expandLabel });
-    expect(expand.getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByRole('link', { name: 'Open Managed Agents' })).toBeNull();
-    expect(expand.parentElement?.querySelectorAll('button').length).toBe(1);
-    expect(expand.parentElement?.querySelector('img')).toBeNull();
-    expect(document.cookie).toContain('sidebar_state=false');
-    expect(navigate).not.toHaveBeenCalled();
-
-    fireEvent.click(expand);
-
-    expect(sidebar?.getAttribute('data-state')).toBe('expanded');
-    expect(screen.getByRole('button', { name: collapseLabel }).getAttribute('aria-expanded')).toBe('true');
-    expect(document.cookie).toContain('sidebar_state=true');
-
-    fireEvent.click(screen.getByRole('link', { name: 'Open Managed Agents' }));
-
-    expect(navigate).toHaveBeenCalledWith('/dashboard');
-    expect(sidebar?.getAttribute('data-state')).toBe('expanded');
-  });
-
-  test('collapses and expands the desktop sidebar from the sidebar rail', () => {
-    resetTestDom('https://oma.duck.ai/dashboard');
-    renderWithWorkspaces(
-      <ConsoleShell
-        currentPath="/dashboard"
-        account={{ uuid: 'acct_test', email_address: 'test@example.com', display_name: 'test' }}
-        onLogout={() => undefined}
-      >
-        <div>Dashboard content</div>
-      </ConsoleShell>,
-    );
-
-    const sidebar = document.querySelector('[data-slot="sidebar"]');
-    const main = screen.getByText('Dashboard content').closest('main');
-
-    expect(sidebar?.getAttribute('data-state')).toBe('expanded');
-    expect(sidebar?.getAttribute('data-collapsible')).toBe('');
-    expect(main?.getAttribute('data-slot')).toBe('sidebar-inset');
-
-    const sidebarRail = screen.getByRole('button', { name: 'Toggle Sidebar' });
-
-    fireEvent.click(sidebarRail);
-
-    expect(sidebar?.getAttribute('data-state')).toBe('collapsed');
-    expect(sidebar?.getAttribute('data-collapsible')).toBe('icon');
-    expect(screen.getByRole('button', { name: 'Build' }).getAttribute('aria-expanded')).toBe('false');
-    expect(screen.queryByRole('link', { name: 'Agents' })).toBeNull();
-
-    fireEvent.click(sidebarRail);
-
-    expect(sidebar?.getAttribute('data-state')).toBe('expanded');
-    expect(sidebar?.getAttribute('data-collapsible')).toBe('');
-    expect(screen.getByRole('link', { name: 'Agents' })).toBeTruthy();
-    expect(screen.queryByRole('link', { name: 'Files' })).toBeNull();
-  });
-
-  test('preserves the desktop sidebar state when entering a session detail route', () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
-
-    function SessionRouteHarness() {
-      const [currentPath, setCurrentPath] = useState('/workspaces/default/sessions');
-      return (
-        <>
-          <button type="button" onClick={() => setCurrentPath('/workspaces/default/sessions/sesn_one123456')}>
-            Open session
-          </button>
-          <ConsoleShell
-            currentPath={currentPath}
-            account={{ uuid: 'acct_test', email_address: 'test@example.com', display_name: 'test' }}
-            onLogout={() => undefined}
-          >
-            <div>Session content</div>
-          </ConsoleShell>
-        </>
-      );
-    }
-
-    renderWithWorkspaces(<SessionRouteHarness />);
-
-    const sidebar = document.querySelector('[data-slot="sidebar"]');
-    const sessionsMain = screen.getByText('Session content').closest('main');
-    expect(sessionsMain?.classList.contains('session-route-theme')).toBe(false);
-    expect(sidebar?.getAttribute('data-state')).toBe('expanded');
-    expect(sidebar?.getAttribute('data-collapsible')).toBe('');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle Sidebar' }));
-    expect(sidebar?.getAttribute('data-state')).toBe('collapsed');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Open session' }));
-
-    expect(sidebar?.getAttribute('data-state')).toBe('collapsed');
-    expect(sidebar?.getAttribute('data-collapsible')).toBe('icon');
-    const sessionMain = screen.getByText('Session content').closest('main');
-    const workspaceShell = screen.getByText('Session content').parentElement;
-    expect(sessionMain?.classList.contains('h-svh')).toBe(true);
-    expect(sessionMain?.classList.contains('min-h-0')).toBe(true);
-    expect(sessionMain?.classList.contains('overflow-hidden')).toBe(true);
-    expect(sessionMain?.classList.contains('session-route-theme')).toBe(true);
-    expect(workspaceShell?.hasAttribute('data-session-workspace-shell')).toBe(true);
-    expect(workspaceShell?.classList.contains('flex-1')).toBe(true);
-    expect(workspaceShell?.classList.contains('min-h-0')).toBe(true);
-    expect(workspaceShell?.classList.contains('overflow-hidden')).toBe(true);
-    expect(workspaceShell?.classList.contains('px-4')).toBe(false);
-    expect(workspaceShell?.classList.contains('lg:px-8')).toBe(false);
-    expect(screen.queryByRole('link', { name: 'Sessions' })).toBeNull();
-  });
-
-  test('restores the desktop sidebar state after the console shell remounts', () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
-    const account = { uuid: 'acct_test', email_address: 'test@example.com', display_name: 'test' };
-    const listView = renderWithWorkspaces(
-      <ConsoleShell currentPath="/workspaces/default/sessions" account={account} onLogout={() => undefined}>
-        <div>Sessions list</div>
-      </ConsoleShell>,
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: 'Toggle Sidebar' }));
-    expect(document.querySelector('[data-slot="sidebar"]')?.getAttribute('data-state')).toBe('collapsed');
-    expect(document.cookie).toContain('sidebar_state=false');
-
-    listView.unmount();
-    renderWithWorkspaces(
-      <ConsoleShell
-        currentPath="/workspaces/default/sessions/sesn_one123456"
-        account={account}
-        onLogout={() => undefined}
-      >
-        <div>Session detail</div>
-      </ConsoleShell>,
-    );
-
-    expect(document.querySelector('[data-slot="sidebar"]')?.getAttribute('data-state')).toBe('collapsed');
-    expect(screen.getByText('Session detail').closest('main')?.classList.contains('h-svh')).toBe(true);
-  });
-
-  test('keeps document scrolling for non-session console routes', () => {
-    resetTestDom('https://oma.duck.ai/dashboard');
-    renderWithWorkspaces(
-      <ConsoleShell currentPath="/dashboard" account={testAccount()} onLogout={() => undefined}>
-        <div>Dashboard content</div>
-      </ConsoleShell>,
-    );
-
-    const main = screen.getByText('Dashboard content').closest('main');
-    expect(main?.classList.contains('min-h-screen')).toBe(true);
-    expect(main?.classList.contains('h-svh')).toBe(false);
-    expect(main?.classList.contains('overflow-hidden')).toBe(false);
-    expect(main?.classList.contains('session-route-theme')).toBe(false);
-    expect(screen.getByText('Dashboard content').parentElement?.hasAttribute('data-session-workspace-shell')).toBe(
-      false,
-    );
-  });
-
-  test('localizes the desktop sidebar rail for Chinese users', () => {
-    resetTestDom('https://oma.duck.ai/dashboard');
-    renderWithWorkspaces(
-      <ConsoleShell
-        currentPath="/dashboard"
-        account={{ uuid: 'acct_test', email_address: 'test@example.com', display_name: 'test' }}
-        onLogout={() => undefined}
-      >
-        <div>Dashboard content</div>
-      </ConsoleShell>,
-      { locale: 'zh-CN' },
-    );
-
-    expect(screen.getByRole('button', { name: '切换侧边栏' })).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Toggle Sidebar' })).toBeNull();
-  });
-
   test('uses client navigation for sidebar links when available', () => {
     resetTestDom('https://oma.duck.ai/dashboard');
     const navigate = mock(async () => undefined);
@@ -470,7 +267,7 @@ describe('ConsoleShell', () => {
       </ConsoleShell>,
     );
 
-    fireEvent.click(screen.getByRole('link', { name: 'Dashboard' }));
+    fireEvent.click(screen.getByRole('link', { name: 'Overview' }));
 
     expect(navigate).toHaveBeenCalledWith('/dashboard');
   });
@@ -490,7 +287,7 @@ describe('ConsoleShell', () => {
       </ConsoleShell>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Build' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Resources' }));
     fireEvent.click(screen.getByRole('link', { name: 'Files' }));
 
     expect(navigate).toHaveBeenCalledWith('/workspaces/default/files');
@@ -515,8 +312,8 @@ describe('ConsoleShell', () => {
     const menu = screen.getAllByRole('menu')[0];
     expect(menu.closest('[data-sidebar-state]')).toBeNull();
     expect(screen.queryByRole('menuitemradio', { name: /Default API plan/i })).toBeNull();
-    expect(screen.getByRole('menuitem', { name: 'Organization settings' })).toBeTruthy();
-    expect(screen.getByRole('menuitem', { name: 'Profile' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'Organization settings' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: 'Profile' })).toBeNull();
     expect(screen.getByRole('menuitemradio', { name: 'System' })).toBeTruthy();
     expect(screen.getByRole('menuitemradio', { name: 'Light' })).toBeTruthy();
     expect(screen.getByRole('menuitemradio', { name: 'Dark' })).toBeTruthy();
@@ -554,6 +351,8 @@ describe('ConsoleShell', () => {
 
     expect(screen.getByRole('menu', { name: 'Language' })).toBeTruthy();
     expect(screen.getByRole('menuitemradio', { name: 'English' }).getAttribute('aria-checked')).toBe('true');
+    expect(screen.getByRole('menuitemradio', { name: '简体中文' })).toBeTruthy();
+    expect(screen.queryByRole('menuitemradio', { name: 'Simplified Chinese' })).toBeNull();
   });
 
   test('closes the account menu when clicking outside', async () => {
@@ -570,37 +369,40 @@ describe('ConsoleShell', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: /test/i }));
-    expect(screen.getByText('Organization settings')).toBeTruthy();
+    expect(screen.getByText('Log out')).toBeTruthy();
 
     fireEvent.pointerDown(document.body);
 
-    await waitFor(() => expect(screen.queryByText('Organization settings')).toBeNull());
+    await waitFor(() => expect(screen.queryByText('Log out')).toBeNull());
   });
 
   test('renders migrated shell text in Chinese and switches language from the account menu', () => {
     resetTestDom('https://oma.duck.ai/dashboard');
-    renderWithWorkspaces(
-      <ConsoleShell
-        currentPath="/dashboard"
-        account={{ uuid: 'acct_test', email_address: 'test@example.com', display_name: 'test' }}
-        onLogout={() => undefined}
-      >
-        <div>Dashboard content</div>
-      </ConsoleShell>,
-      { locale: 'zh-CN' },
-    );
+    function Harness() {
+      const [path, setPath] = useState('/dashboard');
+      return (
+        <ConsoleShell
+          currentPath={path}
+          account={{ uuid: 'acct_test', email_address: 'test@example.com', display_name: 'test' }}
+          onLogout={() => undefined}
+          onNavigate={async (next) => setPath(next)}
+        >
+          <div>Dashboard content</div>
+        </ConsoleShell>
+      );
+    }
+    renderWithWorkspaces(<Harness />, { locale: 'zh-CN' });
 
     expect(document.documentElement.lang).toBe('zh-CN');
-    expect(screen.getByText('仪表盘')).toBeTruthy();
-    expect(screen.getByText('API 密钥')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: '工作区设置' }));
-    expect(screen.getAllByRole('link', { name: 'API 密钥' })[1].getAttribute('href')).toBe(
+    expect(screen.getByText('概览')).toBeTruthy();
+    expect(screen.getByText('资源')).toBeTruthy();
+    fireEvent.click(screen.getByRole('link', { name: '设置' }));
+    expect(screen.getByRole('link', { name: 'API 密钥' }).getAttribute('href')).toBe(
       '/settings/workspaces/default/keys',
     );
-    expect(screen.getByText('构建')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: /test/i }));
-    expect(screen.getByText('组织设置')).toBeTruthy();
+    expect(screen.queryByText('组织设置')).toBeNull();
     expect(screen.getByText('退出登录')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('menuitem', { name: '语言' }));
@@ -608,7 +410,7 @@ describe('ConsoleShell', () => {
 
     expect(document.documentElement.lang).toBe('en');
     expect(window.localStorage.getItem('oma.locale')).toBe('en');
-    expect(screen.getByText('Dashboard')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'LLM models' })).toBeTruthy();
   });
 
   test('opens the workspace selector with labeled workspace items and create action', async () => {
@@ -656,7 +458,7 @@ describe('ConsoleShell', () => {
     await waitFor(() => expect(screen.queryByRole('menuitem', { name: /Default/i })).toBeNull());
   });
 
-  test('selects a workspace and updates the account subtitle', async () => {
+  test('切换工作区不改变账号区的当前组织', async () => {
     resetTestDom('https://oma.duck.ai/dashboard');
 
     renderWithWorkspaces(
@@ -682,11 +484,11 @@ describe('ConsoleShell', () => {
       fireEvent.click(screen.getByRole('button', { name: /test/i }));
     });
     const account = screen.getByRole('button', { name: /test/i });
-    expect(within(account).getByText('Member')).toBeTruthy();
-    expect(within(account).getByText('foo')).toBeTruthy();
+    expect(within(account).getByText('Org: org_test')).toBeTruthy();
+    expect(within(account).queryByText('foo')).toBeNull();
   });
 
-  test('shows the role for the active organization instead of the first membership', () => {
+  test('账号区显示当前组织而不是首个成员组织', () => {
     resetTestDom('https://oma.duck.ai/dashboard');
 
     renderWithWorkspaces(
@@ -708,8 +510,8 @@ describe('ConsoleShell', () => {
     );
 
     const account = screen.getByRole('button', { name: /test/i });
-    expect(within(account).getByText('Admin')).toBeTruthy();
-    expect(within(account).getByText('Default')).toBeTruthy();
+    expect(within(account).getByText('Org: org_test')).toBeTruthy();
+    expect(within(account).queryByText('org_other')).toBeNull();
   });
 
   test('uses client navigation when selecting a workspace on managed routes', async () => {
@@ -871,6 +673,7 @@ function testAccount(role = 'admin'): AuthAccount {
 function renderWithWorkspaces(
   children: ReactNode,
   options: {
+    initialWorkspaceId?: string;
     createWorkspace?: (input: CreateWorkspaceInput) => Promise<Workspace>;
     locale?: Locale;
     effectiveRole?: string;
@@ -879,6 +682,7 @@ function renderWithWorkspaces(
 ) {
   const tree = (
     <WorkspaceHarness
+      initialWorkspaceId={options.initialWorkspaceId}
       createWorkspace={options.createWorkspace}
       canManageWorkspaces={options.canManageWorkspaces}
       effectiveRole={options.effectiveRole}
@@ -891,11 +695,13 @@ function renderWithWorkspaces(
 
 function WorkspaceHarness({
   children,
+  initialWorkspaceId = defaultWorkspace.id,
   createWorkspace,
   canManageWorkspaces = true,
   effectiveRole,
 }: {
   children: ReactNode;
+  initialWorkspaceId?: string;
   createWorkspace?: (input: CreateWorkspaceInput) => Promise<Workspace>;
   canManageWorkspaces?: boolean;
   effectiveRole?: string;
@@ -910,7 +716,7 @@ function WorkspaceHarness({
       color: '#9B87F5',
     },
   ]);
-  const [activeWorkspaceId, setActiveWorkspaceId] = useState(defaultWorkspace.id);
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState(initialWorkspaceId);
   const activeWorkspace = workspaces.find((workspace) => workspace.id === activeWorkspaceId) ?? defaultWorkspace;
 
   const value = useMemo<WorkspaceContextValue>(
@@ -959,7 +765,6 @@ test.each([
     </ConsoleShell>,
   );
   const container = screen.getByText('Quickstart route content').parentElement;
-  expect(container?.classList.contains('flex-1')).toBe(true);
-  expect(container?.classList.contains('overflow-hidden')).toBe(true);
-  expect(container?.parentElement?.classList.contains('h-dvh')).toBe(true);
+  expect(container?.classList.contains('console-quickstart-content')).toBe(true);
+  expect(container?.parentElement?.classList.contains('console-quickstart-inset')).toBe(true);
 });

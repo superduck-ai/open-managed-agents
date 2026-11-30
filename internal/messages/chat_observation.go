@@ -25,6 +25,7 @@ type chatChunk struct {
 type chatChoice struct {
 	Index        int       `json:"index"`
 	Delta        chatDelta `json:"delta"`
+	Message      chatDelta `json:"message"`
 	FinishReason string    `json:"finish_reason"`
 }
 
@@ -121,13 +122,19 @@ func (o *responseObservation) mergeChatUsage(usage *chatUsage) {
 }
 
 func (c *chatObservation) observeDelta(o *responseObservation, delta chatDelta) {
+	contentBytes := o.contentBytes
+	defer func() {
+		if o.contentBytes > contentBytes {
+			o.markFirstToken()
+		}
+	}()
 	if reasoning := firstChatReasoning(delta); reasoning != "" {
 		c.block(o, "thinking", "thinking")
-		if o.thinkingPublished == nil {
-			o.thinkingPublished = make(map[int]bool)
+		if o.thinkingStarted == nil {
+			o.thinkingStarted = make(map[int]bool)
 		}
-		if o.publishThinking != nil && !o.thinkingPublished[c.blockIndices["thinking"]] {
-			o.thinkingPublished[c.blockIndices["thinking"]] = o.publishThinking(o.messageID, c.blockIndices["thinking"])
+		if o.publishThinking != nil && !o.thinkingStarted[c.blockIndices["thinking"]] {
+			o.thinkingStarted[c.blockIndices["thinking"]] = o.publishThinking(o.messageID, c.blockIndices["thinking"])
 		}
 		o.contentBytes += len(reasoning)
 	}
@@ -205,7 +212,7 @@ func (c *chatObservation) index(key string) int {
 }
 
 func (c *chatObservation) complete(o *responseObservation) {
-	if o.messageID == "" || len(o.blocks) == 0 || len(c.pendingTools) > 0 || !validChatFinish(c.finishReason, o.blocks) {
+	if o.messageID == "" || len(c.pendingTools) > 0 || !validChatFinish(c.finishReason, o.blocks) {
 		o.malformed = true
 		return
 	}
@@ -221,9 +228,12 @@ func (c *chatObservation) complete(o *responseObservation) {
 			o.result.ToolUseIDs = append(o.result.ToolUseIDs, block.ID)
 		}
 	}
+	o.stopReason = chatStopReasons[c.finishReason]
 	o.complete = true
 	o.result.EndedAt = time.Now().UTC().Truncate(time.Microsecond)
 }
+
+var chatStopReasons = map[string]string{"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens"}
 
 func validChatFinish(reason string, blocks map[int]*responseContentBlock) bool {
 	hasTools := false
@@ -247,4 +257,25 @@ func firstChatReasoning(delta chatDelta) string {
 		}
 	}
 	return ""
+}
+
+func (c *chatObservation) nonStream(o *responseObservation, data []byte) {
+	var chunk chatChunk
+	if json.Unmarshal(data, &chunk) != nil || len(chunk.Choices) != 1 {
+		o.malformed = true
+		return
+	}
+	for i := range chunk.Choices[0].Message.ToolCalls {
+		chunk.Choices[0].Message.ToolCalls[i].Index = i
+	}
+	chunk.Choices[0].Delta = chunk.Choices[0].Message
+	raw, err := json.Marshal(chunk)
+	if err != nil {
+		o.malformed = true
+		return
+	}
+	c.observe(o, raw)
+	if !o.malformed {
+		c.complete(o)
+	}
 }

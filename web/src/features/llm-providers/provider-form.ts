@@ -30,9 +30,10 @@ export function providerForm(
           provider.models.length > 0
             ? provider.models.map((model) => ({
                 ...newModelDraft(model.id),
+                imageInput: model.image_input,
                 name: model.name ?? '',
                 maxOutputTokens: String(model.max_output_tokens ?? ''),
-                inputModalities: model.input_modalities ?? ['text'],
+                inputModalities: model.input_modalities,
                 contextWindow: String(model.context_window ?? ''),
               }))
             : [newModelDraft()],
@@ -49,11 +50,7 @@ export function providerForm(
 
 function hasModelParameters(model: ProviderModelDraft): boolean {
   return Boolean(
-    model.name.trim() ||
-    model.contextWindow.trim() ||
-    model.maxOutputTokens.trim() ||
-    model.inputModalities.length !== 1 ||
-    model.inputModalities[0] !== 'text',
+    model.name.trim() || model.contextWindow.trim() || model.maxOutputTokens.trim() || model.inputModalities,
   );
 }
 
@@ -98,7 +95,8 @@ export function providerFormInput(
         ...(model.name.trim() ? { name: model.name.trim() } : {}),
         ...(model.contextWindow.trim() ? { context_window: parseContextWindow(model.contextWindow)! } : {}),
         ...(model.maxOutputTokens.trim() ? { max_output_tokens: parseContextWindow(model.maxOutputTokens)! } : {}),
-        input_modalities: model.inputModalities,
+        ...(model.inputModalities ? { input_modalities: model.inputModalities } : {}),
+        ...(model.imageInput ? { image_input: model.imageInput } : {}),
       })),
   };
   if (form.apiKey.trim()) {
@@ -134,10 +132,12 @@ export function providerBaseURL(value: string): string {
   return value
     .trim()
     .replace(/\/+$/, '')
-    .replace(/\/v1(?:\/messages|\/chat\/completions)?$/, '');
+    .replace(/\/v1(?:\/messages|\/chat\/completions|\/responses)?$/, '');
 }
 
 export function providerRequestURL(value: string, backend: APIBackend): string {
   const base = providerBaseURL(value);
-  return base ? `${base}${backend === 'messages' ? '/v1/messages' : '/v1/chat/completions'}` : '';
+  return base
+    ? `${base}${backend === 'messages' ? '/v1/messages' : backend === 'responses' ? '/v1/responses' : '/v1/chat/completions'}`
+    : '';
 }

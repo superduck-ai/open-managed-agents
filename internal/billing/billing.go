@@ -10,6 +10,7 @@ package billing
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"sort"
 	"strconv"
@@ -19,6 +20,9 @@ import (
 
 const (
 	CurrencyUSD = "USD"
+
+	WebSearchCentsPerRequest = 1
+	ActiveTimeCentsPerHour   = 8
 )
 
 // Budget is a parsed session/deployment budget:
@@ -101,6 +105,7 @@ func ParseCentsAmount(value string) (int64, error) {
 
 // ModelPrice 保存每百万 Token 的原币价格和美元换算快照。
 type ModelPrice struct {
+	FetchedAt      time.Time       `json:"fetched_at,omitzero" yaml:"-"`
 	SourceCurrency string          `json:"source_currency,omitempty" yaml:"-"`
 	ExchangeRate   string          `json:"exchange_rate,omitempty" yaml:"-"`
 	Source         string          `json:"source,omitempty" yaml:"-"`
@@ -114,8 +119,9 @@ type ModelPrice struct {
 
 // Calculator prices model requests from configured list prices.
 type Calculator struct {
-	loader PriceLoader
-	Models map[string]ModelPrice
+	ResponseCosts map[string]ResponseCostRule
+	loader        PriceLoader
+	Models        map[string]ModelPrice
 }
 
 // NewCalculator builds a calculator from configuration prices keyed by model
@@ -220,6 +226,15 @@ func (c *Calculator) modelRequestCents(model string, usage TokenUsage, fillMissi
 		rates = rates.fillMissingCacheRates()
 	}
 	return rates.cost(usage, price.ExchangeRate)
+}
+
+func MeteringCents(webSearchRequests int64, activeSeconds float64) int64 {
+	activeCents := int64(math.Round(activeSeconds / 3600 * ActiveTimeCentsPerHour))
+	return webSearchRequests*WebSearchCentsPerRequest + activeCents
+}
+
+func TotalListCostCents(modelCents, webSearchRequests int64, activeSeconds float64) int64 {
+	return modelCents + MeteringCents(webSearchRequests, activeSeconds)
 }
 
 func (r Rates) fillMissingCacheRates() Rates {

@@ -4,6 +4,15 @@
 
 仓库使用统一、可复现的本地提交门禁和 CI 门禁，使本地开发与 Pull Request CI 对格式、文件卫生和 Go 静态分析保持相同判断。
 
+## Amp Orb 环境
+
+- `.agents/setup` 准备可复用的 Orb 快照：按根模块与 lint 工具模块中较高的 Go 版本安装工具链，固定 Bun `1.4.4`（支持 Brain 的 v2 lockfile）和 just `1.59.0`，缺少 uv 时安装 `0.11.19`。工具安装到 `/usr/local/bin` 可访问的位置，非交互 login shell 与受管服务无需额外激活开发 shell。
+- setup 使用两个 Bun frozen lockfile，下载两个 Go module 的依赖，准备仓库固定的 pre-commit 环境，调用已有 `scripts/generate-go.sh --cached`，并预热应用与 golangci-lint 的 Go 编译缓存。每一步输出耗时；重复执行复用包管理器和生成器已有缓存，不另建依赖指纹。
+- 未配置 `core.hooksPath` 时安装仓库 hook；已有自定义 hook 路径时保留它，只准备 pre-commit 环境，并提示提交前显式执行 `./scripts/pre-commit.sh run`。不要为安装 pre-commit 清除 Orb 的身份或其他自定义 hooks。
+- `.agents/resume` 仅检查工具可用性，不安装依赖、不执行测试、不启动服务。缺少工具时明确提示重新运行 setup。
+- setup 不运行 `just dev-init`，不创建或复制用户凭证，不初始化数据库或开发租户。默认 Go 单测使用进程内依赖，无需 PostgreSQL、Redis、NATS 或 MinIO daemon。完整运行环境仍按开发指南显式初始化；真实集成与 verify-be 的授权和隔离要求不变。
+- 精确匹配的项目快照可跳过 setup；过期快照重跑 setup 并复用已安装依赖。生命周期脚本需要进入项目默认分支后，才对后续新 Orb 生效。`.amp/portals/*` 为本地生成文件，不纳入版本控制。
+
 ## Pre-commit 门禁
 
 - `.pre-commit-config.yaml` 固定通用 hook 版本，并排除由上游流程生成的 quickstart 请求文件。
@@ -16,7 +25,7 @@
 ## 配置与执行
 
 - yourbatis 根据 `internal/db/*.xml` 生成的 `*.sqlmap.gen.go` 不提交；`scripts/generate-go.sh` 是统一生成入口。无参数调用会先删除 `internal/db` 下已有的 `*.sqlmap.gen.go`，再执行 `go generate ./internal/db`，避免已删除 Mapper 留下的 ignored 生成文件继续参与编译。Go lint、死代码、复杂度、测试、CI 和 Docker 构建继续使用该全量入口。
-- 开发重启使用 `scripts/generate-go.sh --cached`，由重启脚本调用一次；`just server` 和 `just restart-server` 不再另设生成前置步骤。检查通过后才停止旧服务，因此生成失败时旧服务继续运行。其他 Go 业务代码的编译仍由 `go run .` 完成。
+- 开发重启使用 `scripts/generate-go.sh --cached`，由重启脚本调用一次；`just server` 和 `just restart-server` 不再另设生成前置步骤。检查通过后才停止旧服务，因此生成失败时旧服务继续运行。其他 Go 业务代码的编译仍由 `go run ./cmd/oma-server` 完成。
 - `cmd/generate-go` 只依赖 Go 标准库。缓存输入包含 DB 包非测试、非 Mapper 生成的 Go 源码和 XML、DB 与生成器的本地传递依赖源码、模块文件、workspace 配置、生成入口源码及稳定的 Go 构建环境。通过 `go list -deps -e -json` 发现依赖；无法解析时全量生成且不保存缓存。摘要包含路径和内容，能识别新增、删除和保留原修改时间的修改。
 - 缓存同时保存 `internal/db` 下全部 `*.sqlmap.gen.go` 的路径与内容摘要。产物缺失、修改或出现多余文件时缓存失效，先清空全部旧产物再全量生成。缓存保存在当前 worktree 的 ignored 路径 `tmp/go-generation/cache.json`，不跨 worktree 共享。成功的全量生成也可以建立缓存。
 - 两种模式均通过操作系统文件锁串行执行；生成子进程继承锁，即使父进程被强制终止，也不会在旧生成进程退出前允许另一个任务生成。进程退出后锁自动释放。开始重建前删除旧缓存；仅生成成功且前后输入摘要一致时原子保存新缓存。收到中断或终止信号时停止生成子进程组。生成失败、中断、依赖解析失败或生成期间输入变化都不会留下有效缓存。使用 `GOFLAGS` 指定 `-overlay` 或 `-modfile` 时保守地禁用缓存，继续全量生成。

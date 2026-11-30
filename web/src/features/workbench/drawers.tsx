@@ -1,3 +1,4 @@
+import { documentationHref } from '../../shared/documentation';
 import { Alert, AlertDescription, AlertTitle } from '@/shared/ui/alert';
 import { useI18n } from '../../shared/i18n';
 import {
@@ -16,7 +17,7 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import { Dispatch, SetStateAction, useEffect, useMemo, useRef, useState } from 'react';
+import { ComponentProps, Dispatch, SetStateAction, useEffect, useMemo, useRef, useState } from 'react';
 import clsx from 'clsx';
 import { Button } from '@/shared/ui/button';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/shared/ui/collapsible';
@@ -82,6 +83,52 @@ function firstSliderValue(value: number | readonly number[]) {
   return Array.isArray(value) ? (value[0] ?? 0) : value;
 }
 
+function NumericInput({
+  value,
+  normalize,
+  onCommit,
+  ...props
+}: Omit<ComponentProps<typeof Input>, 'type' | 'value' | 'onChange' | 'onBlur'> & {
+  value: number;
+  normalize: (raw: string) => number;
+  onCommit: (next: number) => void;
+}) {
+  const [draftText, setDraftText] = useState<string | null>(null);
+  const committedValue = useRef(value);
+
+  useEffect(() => {
+    if (value !== committedValue.current) {
+      committedValue.current = value;
+      setDraftText(null);
+    }
+  }, [value]);
+
+  return (
+    <Input
+      {...props}
+      type="number"
+      value={draftText ?? String(value)}
+      onChange={(event) => {
+        const raw = event.currentTarget.value;
+        setDraftText(raw);
+        if (raw.trim() === '') return;
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed) && normalize(raw) === parsed) {
+          committedValue.current = parsed;
+          onCommit(parsed);
+        }
+      }}
+      onBlur={() => {
+        if (draftText === null) return;
+        const normalized = normalize(draftText);
+        committedValue.current = normalized;
+        onCommit(normalized);
+        setDraftText(null);
+      }}
+    />
+  );
+}
+
 export function ModelDrawer({
   draft,
   models,
@@ -95,7 +142,7 @@ export function ModelDrawer({
   onRun: () => void;
   isRunning: boolean;
 }) {
-  const { msg } = useI18n();
+  const { locale, msg } = useI18n();
   const effortOptions = thinkingEffortOptions.map((option) => ({
     ...option,
     label: msg(`workbench.effort.${option.value}`, option.label),
@@ -258,14 +305,14 @@ export function ModelDrawer({
               <Info className="size-3.5" aria-hidden />
             </Button>
           </div>
-          <Input
-            type="number"
+          <NumericInput
+            aria-label={msg('workbench.maxTokens', 'Max tokens')}
             min={1}
             max={WORKBENCH_MAX_TOKENS}
             step={1}
             value={draft.max_tokens_to_sample}
-            onChange={(event) => {
-              const value = Math.max(1, Number(event.currentTarget.value) || 1);
+            normalize={(raw) => Math.max(1, Number(raw) || 1)}
+            onCommit={(value) => {
               setDraft((current) => ({
                 ...current,
                 max_tokens_to_sample: value,
@@ -334,14 +381,14 @@ export function ModelDrawer({
                   <Info className="size-3.5" aria-hidden />
                 </Button>
               </div>
-              <Input
-                type="number"
+              <NumericInput
+                aria-label={msg('workbench.budgetTokens', 'Budget tokens')}
                 min={MIN_THINKING_BUDGET_TOKENS}
                 max={MAX_THINKING_BUDGET_TOKENS}
                 step={1}
                 value={currentBudgetTokens}
-                onChange={(event) => {
-                  const value = clampThinkingBudgetTokens(event.currentTarget.value);
+                normalize={clampThinkingBudgetTokens}
+                onCommit={(value) => {
                   setDraft((current) => ({
                     ...current,
                     thinking: { ...current.thinking, type: 'enabled', budget_tokens: value },
@@ -408,7 +455,7 @@ export function ModelDrawer({
 
       <a
         className="workbench-model-api-link"
-        href="https://docs.claude.com/en/api/messages"
+        href={documentationHref('api/messages/create-a-message', locale)}
         target="_blank"
         rel="noreferrer"
       >
@@ -600,7 +647,7 @@ export function ToolsDrawer({
   isRunning: boolean;
   canRun: boolean;
 }) {
-  const { msg } = useI18n();
+  const { locale, msg } = useI18n();
   const restrictionOptions = webSearchRestrictionOptions.map((option) => ({
     ...option,
     label: msg(`workbench.searchRestriction.${option.value}`, option.label),
@@ -713,11 +760,7 @@ export function ToolsDrawer({
         <div className="workbench-tools-empty">
           <h3>{msg('workbench.toolsEmpty', 'No tools defined')}</h3>
           <p>
-            <a
-              href="https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/overview"
-              target="_blank"
-              rel="noreferrer"
-            >
+            <a href={documentationHref('api/messages/create-a-message', locale)} target="_blank" rel="noreferrer">
               {msg('workbench.learnMore', 'Learn more')}
             </a>
           </p>
@@ -876,13 +919,12 @@ export function ToolsDrawer({
             onChange={(checked) => setWebSearchTool((current) => ({ ...current, maxUsesEnabled: checked }))}
           />
           {webSearchTool.maxUsesEnabled ? (
-            <Input
+            <NumericInput
               aria-label={msg('workbench.webSearchMaxUses', 'Web search max uses')}
-              type="number"
               min={1}
               value={webSearchTool.maxUses}
-              onChange={(event) => {
-                const value = Math.max(1, Number(event.currentTarget.value) || 1);
+              normalize={(raw) => Math.max(1, Number(raw) || 1)}
+              onCommit={(value) => {
                 setWebSearchTool((current) => ({ ...current, maxUses: value }));
               }}
               className="bg-secondary"
@@ -1053,7 +1095,7 @@ export function ExamplesDrawer({
   isRunning: boolean;
   canRun: boolean;
 }) {
-  const { msg } = useI18n();
+  const { locale, msg } = useI18n();
   const canAdd = Boolean(variables.every((name) => values[name]?.trim()) && idealOutput.trim());
   const isEditing = Boolean(editingExampleId);
 
@@ -1063,11 +1105,7 @@ export function ExamplesDrawer({
         <div className="workbench-examples-empty">
           <h3>{msg('workbench.examplesEmpty', 'No examples defined')}</h3>
           <p>
-            <a
-              href="https://docs.anthropic.com/en/docs/build-with-claude/prompt-engineering/multishot-prompting"
-              target="_blank"
-              rel="noreferrer"
-            >
+            <a href={documentationHref('api/messages/create-a-message', locale)} target="_blank" rel="noreferrer">
               {msg('workbench.learnMore', 'Learn more')}
             </a>
           </p>

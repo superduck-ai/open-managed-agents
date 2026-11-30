@@ -1,4 +1,8 @@
 llm_provider_presets_file: ""
+llm_model_capabilities_file: ""
+# 可选运行配置文件，默认读取主配置目录下的 optional/optional.yaml。
+# 默认文件缺失时静默使用默认行为。显式文件缺失或文件无效时记录警告并继续启动。
+optional_config_file: ""
 
 # Open Managed Agents complete process-configuration reference.
 #
@@ -19,6 +23,16 @@ database:
   url: postgresql://claude:123456@localhost:5432/claude_api?sslmode=disable
   # Derived default: true for dev and false for prod.
   auto_migrate: true
+
+pricing:
+  # Relative paths resolve from the config file directory. The process user must be able
+  # to create and atomically replace this file; otherwise prices are never published and
+  # budgeted model requests fail with 503 model_price_unavailable.
+  snapshot_file: ./data/model-prices.json
+  # Read-only instances reload snapshot_file instead of fetching the upstream catalogs.
+  read_only: false
+  refresh_interval: 6h
+  reload_interval: 30s
 
 redis:
   url: redis://localhost:6379
@@ -45,11 +59,11 @@ nats:
     replicas: 3
     max_msg_size: 1048576
 
-# Optional. Omit the entire auth.smtp block to accept any non-empty verification
-# code without sending email. Configure every SMTP field together for real email.
+# Optional. Configure SMTP, Feishu, or both; all configured senders are used.
+# Omit both to accept any non-empty verification code without sending messages.
 auth:
   allowed_email_domains: []
-  # 邀请邮件按钮使用的控制台 HTTPS origin；未配置时只创建站内邀请。
+  # 邀请通知使用的控制台 HTTPS origin；未配置时只创建站内邀请。
   console_url: ""
   smtp:
     # Required host:port. Surrounding whitespace is removed during loading.
@@ -59,6 +73,11 @@ auth:
     # Required. The verification-code HMAC key is derived from this password,
     # so there is no separate email-login secret to configure.
     password: replace-me
+  feishu:
+    # Enterprise app with bot capability and message sending permission.
+    app_id: ""
+    # Required together with app_id. Used for code HMAC only without SMTP.
+    app_secret: ""
 
 tunnel:
   # Stable externally reachable OMA origin used in canonical MCP URLs and to
@@ -127,7 +146,22 @@ environment_runner:
   enabled: true
   concurrency: 2
   package_provision_timeout: 2m
-  manager_path: /usr/local/bin/environment-manager
+  # Optional environment-manager build selected for each new or replacement sandbox
+  # before packages and task-run, so Manager upgrades do not require a new image.
+  # Set either path (file on the API host, re-read when replaced) or url (sha256 required).
+  # url is preloaded in the background at startup; launches wait for that download if
+  # it is still running, and a failed download is retried by the next launch.
+  # The binary is uploaded to /opt/env-runner/<sha256>/environment-manager,
+  # verified, then /usr/local/bin/environment-manager is atomically switched to that binary.
+  # The original /opt/env-runner/environment-manager is preserved.
+  # Leave both empty to use the image binary.
+  # Set version to reuse an existing Manager with an equal or newer semantic version;
+  # without version, upload the artifact on every installation.
+  manager_artifact:
+    path: ""
+    url: ""
+    sha256: ""
+    version: ""
   claude_path: /opt/claude-code/bin/claude
   agent_mode: ""
   brain_sandbox_prewarm: false
@@ -272,6 +306,9 @@ vault:
   # Deployment-owned OAuth clients for vault MCP OAuth enrollment. Exact
   # mcp_server_url match only. BYO client_id on vault-auth/start overrides.
   # Inline client_secret is accepted for local/dev; do not commit secrets.
+  oauth_service_bindings:
+    - service_url: "https://bridge.example.com"
+      credential_target_url: "https://open.feishu.cn/open-apis"
   platform_oauth_clients:
     - mcp_server_url: "https://api.githubcopilot.com/mcp/"
       client_id: "Iv23liEXAMPLE"
@@ -294,6 +331,38 @@ sandbox_lifecycle:
   enabled: true
   dry_run: true
   idle_timeout: 24h
+
+# External access to HTTP ports inside cloud Session sandboxes via
+# session port URLs {port}-{label}.{domain_suffix}, where {port}-{label} is one DNS label.
+# Empty domain_suffix disables the feature:
+# GET /v1/sessions/{id}/ports/{port} returns 404 and sandboxes do not receive TUNNEL_ENABLED.
+# domain_suffix must be a hostname separate from the console (local: preview.localhost).
+session_ports:
+  domain_suffix: ""
+  # File holding 32 random bytes in base64. Required in prod; dev uses an
+  # ephemeral key when empty. Rotating it invalidates every issued address.
+  # Relative paths resolve against this config file's directory; ~ expands.
+  label_key_file: ""
+  # Scheme and port written into returned URLs; url_port 0 omits the port.
+  url_scheme: https
+  url_port: 0
+  # Cross-instance forwarding. Set both (multi-replica) or neither (single instance).
+  # internal_listen_addr serves the signed internal forwarding endpoint and must not be
+  # exposed through the ingress. internal_advertise_addr is written into the Redis owner
+  # record so other replicas can dial it; ${ENV} expands, e.g. "${POD_IP}:38090" with
+  # POD_IP from the Kubernetes downward API (status.podIP). Requires label_key_file.
+  internal_listen_addr: ""
+  internal_advertise_addr: ""
+  wake_timeout: 30s
+  keepalive_interval: 20s
+  response_idle_timeout: 5m
+  max_request_body_bytes: 16777216
+  max_concurrent_requests: 64
+  max_websockets: 32
+  # 49983 (envd) and the effective environment_runner.sandbox_mcp_port
+  # (3001 when unset) are always blocked.
+  blocked_ports: []
+  strip_cookie_names: [sessionKey, lastActiveOrg]
 
 environment_packages:
   npm:
@@ -373,10 +442,35 @@ transcript_archive:
 runtime_cost:
   usd_per_hour: "0.01652866"
 
-# 飞书渠道桥接服务；令牌仅用于 OMA 到桥接服务的内部调用。
-channel_bridge:
-  url: ""
-  token: ""
+telemetry:
+  enabled: false
+  service_name: oma-server
+  otlp:
+    base_url: http://openobserve:5080 # 只写协议、主机与端口，不带路径、query 或 fragment
+    organization: oma
+    username: ""
+    password: "" # 敏感值：OpenObserve 写入账号密码
+    traces_stream: oma_server
+    logs_stream: oma_server
+    timeout: 10s
+  traces:
+    enabled: true
+  metrics:
+    enabled: true # 同时导出 Go 运行时指标（go.goroutine.count、go.memory.*、go.schedule.duration 等）
+    export_interval: 30s
+  logs:
+    enabled: true
+    level: info # console 与 OTLP 日志共用的最低级别；设为 debug 可看到 2xx 访问日志
+  state_metrics:
+    interval: 60s
+    stale_running_after: 10m
+    stuck_starting_after: 10m
+
+channels:
+  oma_url: ""
 web_tools:
   search_provider: ""
   providers: {}
+
+brain_image_attachments:
+  max_object_bytes: 4194304

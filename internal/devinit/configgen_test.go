@@ -57,7 +57,7 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 	if err := os.WriteFile(presetPath, []byte(`{"version":1,"providers":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	contents += "\nllm_provider_presets_file: ./providers.json\n"
+	contents += "\nllm_provider_presets_file: ./providers.json\noptional_config_file: ./optional.yaml\n"
 	if err := os.WriteFile(baseConfigPath, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +119,9 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 	cfg, err := config.Load()
 	if err != nil {
 		t.Fatalf("generated config must load: %v\n%s", err, generated)
+	}
+	if cfg.OptionalConfigFile != filepath.Join(configDir, "optional.yaml") {
+		t.Errorf("OptionalConfigFile = %q", cfg.OptionalConfigFile)
 	}
 	for name, path := range map[string]string{"brain-claim-token": cfg.CodeSession.BrainClaimTokenFile, "code-session-jwt-ed25519.pem": cfg.CodeSession.JWTSigningPrivateKeyFile, "upstream-proxy-ca-key.pem": cfg.CodeSession.UpstreamProxyCAKeyFile} {
 		if path != filepath.Join(layout.SecretsDir, name) {
@@ -185,6 +188,18 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 	}
 	if custom.E2B.APIKey != base.E2B.APIKey || custom.E2B.Template != base.E2B.Template {
 		t.Fatal("generated config lost explicit sandbox credentials or template")
+	}
+
+	spec.LocalE2BAPIURL = "http://127.0.0.1:43268"
+	if err := GenerateConfig(baseConfigPath, layout, base, spec, state, runtime); err != nil {
+		t.Fatal(err)
+	}
+	overridden, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if overridden.E2B.APIURL != spec.LocalE2BAPIURL || overridden.E2B.SandboxURL != spec.LocalE2BAPIURL || overridden.Server.Addr != cfg.Server.Addr {
+		t.Fatalf("独立提供方地址必须覆盖两个 E2B 端点并保留后端端口: api=%s sandbox=%s server=%s", overridden.E2B.APIURL, overridden.E2B.SandboxURL, overridden.Server.Addr)
 	}
 
 	state.Runtime = &runtime

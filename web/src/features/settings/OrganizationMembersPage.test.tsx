@@ -2,7 +2,7 @@ import '../../test/setup';
 import { QueryClient, QueryClientProvider, onlineManager } from '@tanstack/react-query';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { useMemo, type ReactNode } from 'react';
-import { SettingsShell } from '../../app/layout/ConsoleLayout';
+import { ConsoleShell } from '../../app/layout/ConsoleLayout';
 import { AuthContext, type AuthContextValue } from '../../shared/auth/context';
 import { I18nProvider } from '../../shared/i18n';
 import { defaultWorkspace } from '../../shared/workspaces/api';
@@ -282,18 +282,20 @@ describe('Organization members settings', () => {
 
     render(
       <OrganizationMembersHarness>
-        <SettingsShell
+        <ConsoleShell
           currentPath="/settings/members"
           account={{
             uuid: 'acct_test',
             email_address: 'test@example.com',
             display_name: 'test',
+            effectiveOrganizationUuid: 'org_test',
+            permissions: ['organization:manage', 'members:manage', 'members:view'],
             memberships: [{ organization: { uuid: 'org_test', name: 'default' }, role: 'admin' }],
           }}
           onLogout={() => undefined}
         >
           <OrganizationMembersPage />
-        </SettingsShell>
+        </ConsoleShell>
       </OrganizationMembersHarness>,
     );
 
@@ -302,7 +304,7 @@ describe('Organization members settings', () => {
         .getAllByRole('button', { name: /Default/i })
         .some((button) => button.getAttribute('aria-label') === 'Default'),
     ).toBe(true);
-    expect(screen.getByText('Organization settings')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Organization management' })).toBeTruthy();
     expect(await screen.findByRole('heading', { name: 'Members' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Invite' })).toBeTruthy();
 
@@ -446,9 +448,9 @@ describe('Organization members settings', () => {
       <QueryClientProvider client={queryClient}>
         <AuthContext.Provider value={authValue}>
           <WorkspaceContext.Provider value={workspaceValue}>
-            <SettingsShell currentPath="/settings/members" account={authValue.account} onLogout={() => undefined}>
+            <>
               <OrganizationMembersPage />
-            </SettingsShell>
+            </>
           </WorkspaceContext.Provider>
         </AuthContext.Provider>
       </QueryClientProvider>,
@@ -463,11 +465,13 @@ describe('Organization members settings', () => {
 function OrganizationMembersHarness({
   children,
   organizationName = 'default',
+  platform = false,
   permissions = ['members:view', 'members:manage'],
   queryClient: suppliedQueryClient,
 }: {
   children: ReactNode;
   organizationName?: string;
+  platform?: boolean;
   permissions?: string[];
   queryClient?: QueryClient;
 }) {
@@ -483,14 +487,23 @@ function OrganizationMembersHarness({
         email_address: 'test@example.com',
         display_name: 'test',
         permissions,
-        memberships: [{ organization: { uuid: 'org_test', name: organizationName }, role: 'admin' }],
+        effectiveOrganizationUuid: 'org_test',
+        memberships: platform ? [] : [{ organization: { uuid: 'org_test', name: organizationName }, role: 'admin' }],
       },
+      organizationAccess: platform
+        ? {
+            source: 'platform_admin',
+            organization: { uuid: 'org_test', name: organizationName },
+            organization_role: 'admin',
+            workspace_role: 'workspace_admin',
+          }
+        : null,
       status: 'authenticated',
       csrfToken: 'csrf_test',
       refresh: async () => ({ account: { uuid: 'acct_test', email_address: 'test@example.com' } }),
       logout: async () => undefined,
     }),
-    [organizationName, permissions],
+    [organizationName, permissions, platform],
   );
   const workspaceValue = useMemo<WorkspaceContextValue>(
     () => ({
@@ -679,3 +692,18 @@ function jsonResponse(body: unknown, status = 200) {
     },
   });
 }
+
+test('平台来源成员目录的移除提示使用目标组织名称而不伪造成员', async () => {
+  resetTestDom('https://oma.duck.ai/settings/members');
+  mockMembersApi();
+  render(
+    <I18nProvider initialLocale="en">
+      <OrganizationMembersHarness platform organizationName="目标组织">
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>
+    </I18nProvider>,
+  );
+  fireEvent.click(await screen.findByRole('button', { name: 'More actions for Ada Lovelace' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove member' }));
+  expect((await screen.findByRole('alertdialog', { name: 'Remove member?' })).textContent).toContain('目标组织');
+});

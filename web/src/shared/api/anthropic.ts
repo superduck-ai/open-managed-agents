@@ -215,8 +215,17 @@ export const anthropicApi = {
 
 export const anthropicBetaApi = {
   files: {
-    download(fileId: string, workspaceId?: string) {
-      return sdkCall(() => getAnthropicClient().beta.files.download(fileId, {}, requestOptions(workspaceId)));
+    download(fileId: string, workspaceId?: string, signal?: AbortSignal) {
+      return sdkCall(() =>
+        getAnthropicClient().beta.files.download(
+          fileId,
+          {},
+          {
+            ...requestOptions(workspaceId),
+            signal: signal ? AbortSignal.any([signal, getScopeSignal()]) : getScopeSignal(),
+          },
+        ),
+      );
     },
     list<T>(params: Record<string, unknown>, workspaceId?: string, signal?: AbortSignal) {
       return sdkPage<T>(() =>
@@ -307,6 +316,54 @@ export const anthropicBetaApi = {
           getAnthropicClient().beta.skills.versions.delete(version, { skill_id: skillId }, requestOptions(workspaceId)),
         ) as Promise<T>;
       },
+    },
+  },
+  channels: {
+    authorization<T>(workspaceId: string, id?: string, body?: { name: string }) {
+      return sdkCall(() =>
+        getAnthropicClient().request<T>({
+          path: `/v1/channels/authorizations${id ? `/${encodeURIComponent(id)}` : ''}`,
+          method: body ? 'post' : 'get',
+          query: { beta: true },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+          ...(body ? { body } : {}),
+        }),
+      );
+    },
+    checkCredentials(workspaceId: string, body: { app_id: string; app_secret: string }) {
+      return sdkCall(() =>
+        getAnthropicClient().request<{ ok: boolean }>({
+          path: '/v1/channels/credentials/check',
+          method: 'post',
+          query: { beta: true },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+          body,
+        }),
+      );
+    },
+    qr<T>(workspaceId: string, channelId: string, agentId?: string) {
+      return sdkCall(() =>
+        getAnthropicClient().request<T>({
+          path: `/v1/channels/${encodeURIComponent(channelId)}/qr`,
+          method: 'get',
+          query: { beta: true, ...(agentId ? { agent_id: agentId } : {}) },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+        }),
+      );
+    },
+    list<T>(workspaceId: string) {
+      return sdkCall(() =>
+        getAnthropicClient().request<T>({
+          path: '/v1/channels',
+          method: 'get',
+          query: { beta: true },
+          headers: { ...anthropicRequestHeaders({ workspaceId }), 'anthropic-beta': 'managed-agents-2026-04-01' },
+          signal: getScopeSignal(),
+        }),
+      );
     },
   },
   agents: {

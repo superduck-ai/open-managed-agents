@@ -9,7 +9,21 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
+	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
 )
+
+var ErrStreamReset = errors.New("session stream interrupted; replay required")
+var ErrStreamHeartbeat = errors.New("session stream heartbeat due")
+
+var errSessionUpdateInactive = errors.New("session must be non-terminated and unarchived to update")
+var errSessionAgentUpdateRequiresIdle = errors.New("session must be idle to update the agent")
+var errSessionUpdateTitleLength = errors.New("title must contain between 1 and 500 characters")
+var errSessionVaultUpdateUnsupported = errors.New("vault_ids updates are not supported")
+var errSessionUpdateCreateOnly = errors.New("environment_id and resources cannot be changed by a session update")
+
+func sessionUpdateConflict(err error) error {
+	return apperr.New(apperr.Conflict, "session changed during update; retry the request", err)
+}
 
 var errSessionAgentUpdateObjectRequired = errors.New("agent update must be an object")
 var errSessionAgentUpdateUnsupportedFields = errors.New("only tools and mcp_servers can be updated in an existing session")
@@ -34,6 +48,10 @@ func queueCodeSessionEventsError(cause error) error {
 		return cause
 	}
 	return internalError("Could not queue events for the code session worker", cause)
+}
+
+func invalidSessionPort(port string) error {
+	return apperr.New(apperr.InvalidArgument, "port must be an integer between 1 and 65535 that is not reserved: "+port, nil)
 }
 
 func sessionRouteNotFound() error {
@@ -115,13 +133,29 @@ func mapSessionLoadError(err error, sessionID string) error {
 	if errors.Is(err, db.ErrSessionToolConfirmationInvalid) {
 		return invalidRequest(err)
 	}
-	if errors.Is(err, db.ErrSessionInputPaused) {
+	if errors.Is(err, db.ErrSessionInputPaused) || errors.Is(err, db.ErrSessionBudgetNotRaised) {
 		return invalidRequest(err)
 	}
 	if errors.Is(err, db.ErrSessionInputConflict) {
 		return apperr.New(apperr.Conflict, "Session cannot accept this input now", err)
 	}
+	if errors.Is(err, db.ErrSessionInputRequestConflict) {
+		return apperr.New(apperr.Conflict, "Idempotency-Key was already used with different events", err)
+	}
 	return internalError("Session operation failed", fmt.Errorf("session %q operation: %w", sessionID, err))
+}
+
+func mapSessionCreateError(err error) (error, bool) {
+	if mapped, ok := mapFileResourcePersistenceError(err); ok {
+		return mapped, true
+	}
+	if errors.Is(err, db.ErrConsoleIdentityNotFound) {
+		return apperr.New(apperr.NotFound, "执行身份不存在", err), true
+	}
+	if errors.Is(err, db.ErrConsoleIdentityDisabled) {
+		return apperr.New(apperr.Conflict, "Identity 已停用，不能创建新的执行", err), true
+	}
+	return nil, false
 }
 
 func mapFileResourcePersistenceError(err error) (error, bool) {
@@ -210,4 +244,33 @@ func mapVaultBindingError(err error) error {
 		return err
 	}
 	return invalidRequest(err)
+}
+
+func mapSkillReferenceValidationError(err error) error {
+	if errors.Is(err, skillsapi.ErrInvalidSkillReference) {
+		return invalidRequest(err)
+	}
+	return internalError("Could not validate Session Skill references", fmt.Errorf("validate Session Skill references: %w", err))
+}
+
+func oauthWaitCancelled() error { return apperr.New(apperr.Conflict, "OAuth 等待已取消", nil) }
+
+func oauthAuthorizationIncomplete() error {
+	return apperr.New(apperr.Conflict, "OAuth 授权未完成", nil)
+}
+
+func oauthAuthorizationUnconfirmed() error {
+	return apperr.New(apperr.Conflict, "OAuth 授权未确认", nil)
+}
+
+func oauthCredentialNotReady() error {
+	return apperr.New(apperr.Conflict, "OAuth 凭据未就绪", nil)
+}
+
+func oauthBoundToEnvironmentCredential() error {
+	return apperr.New(apperr.Conflict, "当前变量已绑定普通环境凭据", nil)
+}
+
+func oauthBoundToDifferentProvider() error {
+	return apperr.New(apperr.Conflict, "当前变量已绑定其他 OAuth 连接", nil)
 }

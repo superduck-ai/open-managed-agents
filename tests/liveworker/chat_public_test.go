@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http/httputil"
 	"net/url"
 	"os"
@@ -30,7 +31,8 @@ type chatDockerProvider struct {
 	created            atomic.Int32
 	failNext           atomic.Bool
 	failMemoryMarkdown atomic.Bool
-	publishMCP         bool
+	managerUploads     atomic.Int32
+	prepare            func(context.Context, string) error
 }
 
 func (p *chatDockerProvider) Resolve(env db.Environment, work *db.EnvironmentWork) (e2bruntime.Resolution, error) {
@@ -47,16 +49,25 @@ func (p *chatDockerProvider) Create(ctx context.Context, _ db.Environment, _ *db
 		_ = p.Kill(cleanupCtx, name)
 	})
 	args := []string{"run", "-d", "--rm", "--pull=never", "--name", name, "--label", "oma.verify-be.run=" + os.Getenv("VERIFY_BE_RUN_ID"), "--cap-add", "SYS_ADMIN", "--device", "/dev/fuse", "--security-opt", "apparmor=unconfined", "--add-host", "host.docker.internal:host-gateway"}
-	if p.publishMCP {
-		args = append(args, "-p", "127.0.0.1::3001")
-	}
 	args = append(args, "--entrypoint", "sleep", p.image, "infinity")
 	err := exec.CommandContext(ctx, "docker", args...).Run()
+	if err == nil && p.prepare != nil {
+		err = p.prepare(ctx, name)
+	}
 	return e2bruntime.Sandbox{ID: name}, err
 }
 func (p *chatDockerProvider) Kill(ctx context.Context, id string) error {
 	return exec.CommandContext(ctx, "docker", "rm", "-f", id).Run()
 }
+func (p *chatDockerProvider) WriteFileFrom(ctx context.Context, sandboxID, path string, reader io.Reader) error {
+	p.managerUploads.Add(1)
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return err
+	}
+	return p.WriteFile(ctx, sandboxID, path, data)
+}
+
 func (p *chatDockerProvider) WriteFile(ctx context.Context, id, path string, data []byte) error {
 	if path == "/mnt/memory/MEMORY.md" && p.failMemoryMarkdown.Swap(false) {
 		return errors.New("injected memory mount setup failure")
@@ -109,10 +120,13 @@ func TestChatPublicStart(t *testing.T) {
 	var calls atomic.Int32
 	model := chatModelFixture(t, previewSeen, &calls, false)
 	configureChatModel(t, e, model.URL)
+	verifyPublicManagerArtifactRejection(t, e)
+	verifyPublicManagerVersions(t)
+	configureChatModel(t, e, model.URL)
 	provider, stopRunner := startPublicRunner(t, e)
 	defer stopRunner()
 	provider.failNext.Store(true)
-	failed := createPublicChat(t, e)
+	failed := createPublicChatWithTitle(t, e, "")
 	waitRealWorker(t, "failed work settled by background runner", func() bool {
 		work, err := e.database.GetLatestEnvironmentWorkForSession(t.Context(), e.key.WorkspaceUUID.String(), e.environment.ExternalID, failed.session.UUID)
 		requireOK(t, err)
@@ -132,25 +146,45 @@ func TestChatPublicStart(t *testing.T) {
 
 func createPublicChat(t *testing.T, e *liveEnv) *liveSession {
 	t.Helper()
+	return createPublicChatWithTitle(t, e, "Chat verification")
+}
+
+func createPublicChatWithTitle(t *testing.T, e *liveEnv, title string) *liveSession {
+	t.Helper()
+	return createPublicChatWithBudget(t, e, title, nil)
+}
+
+func createPublicChatWithBudget(t *testing.T, e *liveEnv, title string, budget any) *liveSession {
+	t.Helper()
 	var session struct {
 		ID string `json:"id"`
 	}
-	requireOK(t, json.Unmarshal(e.request(t, "POST", "/v1/sessions", e.apiKey, map[string]string{"agent": e.agent.ExternalID, "environment_id": e.environment.ExternalID}, 200), &session))
+	body := map[string]any{"agent": e.agent.ExternalID, "environment_id": e.environment.ExternalID}
+	if budget != nil {
+		body["budget"] = budget
+	}
+	if title != "" {
+		body["title"] = title
+	}
+	requireOK(t, json.Unmarshal(e.request(t, "POST", "/v1/sessions", e.apiKey, body, 200), &session))
 	t.Cleanup(func() {
 		e.requestContext(context.Background(), t, "POST", "/v1/sessions/"+session.ID+"/archive", e.apiKey, nil, 200)
 		e.requestContext(context.Background(), t, "DELETE", "/v1/sessions/"+session.ID, e.apiKey, nil, 200)
 	})
 	record, _, err := e.database.GetSession(t.Context(), e.key.WorkspaceUUID.String(), session.ID)
 	requireOK(t, err)
-	if record.Title != nil {
+	if title == "" && record.Title != nil {
 		t.Fatalf("new session title = %q, want nil", *record.Title)
+	}
+	if title != "" && (record.Title == nil || *record.Title != title) {
+		t.Fatalf("new session did not keep explicit title %q", title)
 	}
 	return &liveSession{env: e, session: record}
 }
 
 func verifyPublicTurn(t *testing.T, e *liveEnv, previewSeen chan struct{}) {
 	t.Helper()
-	f := createPublicChat(t, e)
+	f := createPublicChatWithTitle(t, e, "")
 	ctx, cancel := context.WithTimeout(t.Context(), chatTimeout(t, 90*time.Second))
 	defer cancel()
 	events, closeStream := connectChatStream(t, ctx, f)
@@ -184,7 +218,7 @@ func registerPublicSandboxCleanup(t *testing.T, e *liveEnv, f *liveSession) {
 	})
 }
 
-func startPublicRunner(t *testing.T, e *liveEnv) (*chatDockerProvider, func()) {
+func startPublicRunner(t *testing.T, e *liveEnv, configure ...func(*config.Config, *chatDockerProvider)) (*chatDockerProvider, func()) {
 	t.Helper()
 	cfg, err := config.Load()
 	requireOK(t, err)
@@ -195,6 +229,10 @@ func startPublicRunner(t *testing.T, e *liveEnv) (*chatDockerProvider, func()) {
 	provider := &chatDockerProvider{name: "oma-public-" + os.Getenv("VERIFY_BE_RUN_ID"), image: os.Getenv("OMA_WORKER_CONTROL_IMAGE"), t: t}
 	cfg.EnvironmentRunner.Enabled = true
 	cfg.EnvironmentRunner.Concurrency = 2
+	configurePublicManagerArtifact(t, &cfg)
+	for _, apply := range configure {
+		apply(&cfg, provider)
+	}
 	credentials, err := filestore.NewTokenCredentials(cfg)
 	requireOK(t, err)
 	runner, err := environments.NewRunner(environments.RunnerDependencies{DB: e.database, Provider: provider, Config: cfg, CodeSessions: e.service, Skills: skillsapi.NewRuntimeResolver(e.database), FilestoreTokens: credentials})

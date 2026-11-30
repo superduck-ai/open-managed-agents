@@ -6,7 +6,9 @@ The application entry creates a Cordis Context and loads the OMA host plugin. Th
 
 ## Run
 
-Requires Bun 1.3 or newer and an OMA backend exposing the claim and CCRv2 contracts below. The pinned dsh version is `0.2.1-alpha.2`, with Cordis `4.0.5-alpha.1`.
+Requires Bun 1.3 or newer and an OMA backend exposing the claim and CCRv2 contracts below. The pinned dsh version is `0.2.2-alpha.2`, with Cordis `4.0.6-alpha.1`.
+
+The matching upstream release is [`dsh-v0.2.2-alpha.2`](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-alpha.2). Development references are pinned to commit `f3803c96974ad4a94195fb97e5c637e9c2a3afe3`; see the [runtime compatibility baseline](../docs/design/be/brain-runtime.md#dsh-版本与文档基准). This alpha requires the native tool executor plugin and agent-owned model selection; it is not a drop-in dependency bump. Upgrade Brain and the console trajectory packages together, using exact versions and both Bun lockfiles. Historical reports under `verification/` retain their original runtime versions.
 
 ```sh
 bun install --frozen-lockfile
@@ -136,7 +138,7 @@ The `OmaSandboxProvider` entry is `src/oma-sandbox/index.ts`. The OMA host loads
 
 Model requests use the Vercel AI SDK provider layer only: `@ai-sdk/anthropic` for Anthropic Messages and `@ai-sdk/openai-compatible` for OpenAI Chat Completions, both pinned and called through `doStream`. The protocol translation lives in `src/llm-ai-sdk/`, a DSH plugin (`name`, `inject: ["llm"]`, `apply`) that depends only on `@ai-sdk/*` and `@deepseek-ai/*`: it converts DSH history into the SDK prompt, maps SDK stream parts to DSH chunks, classifies errors and adds DSH attribution headers. OMA loads it with `providers: ["oma"]` and supplies `omaModelOptions` (`src/model.ts`, `src/model-provider.ts`), which selects the backend, binds the root or child session's model token, restricts HTTP requests to the Go proxy, maintains CCRv2 response identity and converts legacy pi-ai replay signatures. The SDK owns SSE parsing, protocol encoding and streamed tool-argument accumulation in linear time. No SDK retries run, ambient provider credentials are unused, and Provider keys remain in Go. Histories keep the `oma-messages-v1` and `oma-chat-completions-v1` replay formats. Both backends default to 32768 output tokens. Per-model `max_output_tokens` overrides this default, and an explicit per-call `maxTokens` takes precedence for ordinary requests. Compaction requests additionally enforce the selected model output limit. Chat also sends the selected `max_completion_tokens` cap when no explicit limit is configured.
 
-The sandbox provider uses the same official `@modelcontextprotocol/client` SDK as `dsh-mcp-client` for initialization, protocol negotiation, request IDs, session headers, JSON/SSE responses, cancellation and stream cleanup. The complete DSH MCP plugin cannot replace this provider directly: it connects and discovers/registers tools on activation, while this host initializes only after tool approval and exposes its fixed sandbox tools through `ToolExecution`. One SDK connection belongs to each root provider, is shared by its children, and closes when that provider is disposed. `src/sse.ts` parses worker SSE streams; the AI SDK providers and MCP SDK own their respective SSE parsing.
+The sandbox provider uses the same official `@modelcontextprotocol/client` SDK as `dsh-mcp-client` for initialization, protocol negotiation, request IDs, session headers, JSON/SSE responses, cancellation and stream cleanup. The complete DSH MCP plugin cannot replace this provider directly: it connects and discovers/registers tools on activation, while this host initializes only after tool approval and exposes its fixed sandbox tools through `ToolExecution`. One SDK connection belongs to each root provider, is shared by its children, and closes when that provider is disposed. Initialization is shared but not bound to the first caller's signal: an interrupted caller stops waiting while the handshake continues for the others. A failed handshake is not cached; the provider discards that client and transport, and the next sandbox call initializes a fresh connection. `src/sse.ts` parses worker SSE streams; the AI SDK providers and MCP SDK own their respective SSE parsing.
 
 The `SandboxTools` entry is `src/sandbox-tools/index.ts`. It injects the existing `sandboxExecutor` and binds a separate execution bridge for each agent. It registers built-in Bash, Read, Write, Edit, Grep and Glob definitions from `definitions.ts`, with a fresh schema copy for every plugin instance. Each definition delegates execution to `ToolExecution`. The plugin preserves the inherited-tool restriction and per-thread concurrency policy, and its registrations are removed when its fiber or agent is disposed. Archiving a child leaves the shared provider available to the root and other children. Updating the sandbox wire contract requires updating the built-in definitions; startup does not call `tools/list`. `tests/sandbox-contract.test.ts` compares these definitions with a real sandbox server's `tools/list` when `OMA_RUST_MCP_URL` is set.
 
@@ -263,18 +265,17 @@ Idle children count toward the limit. Each child has a separate native dsh log
 and conversation history, and shares the parent's sandbox, model credential and
 approval channel. No additional worker lease is claimed.
 
-The primary agent receives three local tools:
+The primary agent receives four local tools:
 
-- `list_agents` lists predefined specialists and retained threads.
-- `send_to_agent` creates a child and waits for its report. Pass `thread_id` on a
-  later call to continue the same child's conversation.
-- `archive_agent` archives an idle child, rejects future messages to it and
-  frees its place under the limit. Its stored history remains available.
+- `subagent` creates a child and returns its DSH UUID before the report arrives.
+- `send_message` steers a running child or continues an idle child using `agent_id` and `message`.
+- `list_agents` lists retained children.
+- `interrupt_agent` stops a child using `agent_id`.
 
-For an inline agent, call `send_to_agent` with `name`, `system_prompt` and
-`message`. Inline agents inherit the parent's model and sandbox tools. For a
-predefined specialist, use `agent_name` and `message`. A follow-up accepts only
-`thread_id` and `message`.
+For an inline agent, call `subagent` with `description` and `prompt`. The initial
+prompt also defines its system instructions. Inline agents inherit the parent's
+model and sandbox tools. For a predefined specialist, also pass the advertised
+`agent_preset` ID. Archiving uses the OMA session API and retains stored history.
 
 The host's optional `launch.subagents` configuration defines specialists:
 
@@ -322,11 +323,11 @@ that child; the primary receives the failed delegation tool result and can
 continue. Closing or losing the parent lease cancels and disposes all children.
 
 Independent delegations run in parallel when the model emits multiple
-`send_to_agent` calls in one response. The dsh tool pool allows up to 25
-concurrent coordination calls. Each call waits for its child's report, so the
-primary continues after the batch settles; this does not detach background
-turns. A retained child accepts only one active turn, reserved before any
-awaited setup. Read, Glob and Grep can overlap within each thread. Bash, Write
+`subagent` calls in one response. Each call returns a child ID immediately.
+Reports arrive separately. When only waiting remains, the primary ends its turn;
+the host joins children and DSH resumes the primary with their reports.
+A retained child accepts follow-up messages through `send_message`.
+Read, Glob and Grep can overlap within each thread. Bash, Write
 and Edit wait for preceding calls and finish before subsequent calls start.
 Shared filesystem writes across threads must be coordinated by the agent.
 

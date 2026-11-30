@@ -40,6 +40,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/platformauth"
 	"github.com/superduck-ai/open-managed-agents/internal/platformsession"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 	"github.com/superduck-ai/open-managed-agents/internal/riverjobs"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	localkeys "github.com/superduck-ai/open-managed-agents/internal/secrets/local"
@@ -56,6 +57,7 @@ const defaultTestKey = config.DefaultAPIKey
 const onePixelGIFBase64 = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=="
 
 type testApp struct {
+	prices               *pricing.Store
 	webhookQueue         *webhooks.Queue
 	webhookStream        jetstream.Stream
 	cfg                  config.Config
@@ -1204,7 +1206,9 @@ func newTestAppWithSecrets(t *testing.T, override *config.Config, store storage.
 	if err != nil {
 		t.Fatal(err)
 	}
+	prices := pricing.NewStore(config.PricingConfig{SnapshotFile: t.TempDir() + "/prices.json"}, logger)
 	server := httptest.NewServer(api.NewServer(api.ServerDeps{
+		Prices:                 prices,
 		Config:                 cfg,
 		DB:                     database,
 		Deployments:            deploymentStore,
@@ -1221,6 +1225,7 @@ func newTestAppWithSecrets(t *testing.T, override *config.Config, store storage.
 		VaultSecrets:           vaultSecrets,
 	}))
 	app := &testApp{
+		prices:       prices,
 		webhookQueue: webhookQueue, webhookStream: webhookStream,
 		cfg:                  cfg,
 		db:                   database,
@@ -1279,7 +1284,7 @@ func seedTestLLMProviderForWorkspace(
 	if err != nil {
 		t.Fatalf("generate test LLM provider ID: %v", err)
 	}
-	existing, err := app.db.ListLLMProviders(context.Background(), organizationUUID, workspaceUUID)
+	existing, err := app.db.ListLLMProviders(context.Background(), organizationUUID)
 	if err != nil {
 		t.Fatalf("list test LLM providers: %v", err)
 	}
@@ -1289,17 +1294,17 @@ func seedTestLLMProviderForWorkspace(
 	}
 	now := time.Now().UTC()
 	provider := db.LLMProvider{
-		UUID:             uuid.NewV4().String(),
-		ExternalID:       externalID,
-		OrganizationUUID: organizationUUID,
-		WorkspaceUUID:    workspaceUUID,
-		Name:             name,
-		Slug:             llmproviders.NextDefaultSlug(slugs),
-		BaseURL:          baseURL,
-		APIKeyLast4:      apiKey[len(apiKey)-4:],
-		Models:           db.LLMModels{}.WithIDs(modelIDs),
-		CreatedAt:        now,
-		UpdatedAt:        now,
+		UUID:                uuid.NewV4().String(),
+		ExternalID:          externalID,
+		OrganizationUUID:    organizationUUID,
+		SecretWorkspaceUUID: workspaceUUID,
+		Name:                name,
+		Slug:                llmproviders.NextDefaultSlug(slugs),
+		BaseURL:             baseURL,
+		APIKeyLast4:         apiKey[len(apiKey)-4:],
+		Models:              db.LLMModels{}.WithIDs(modelIDs),
+		CreatedAt:           now,
+		UpdatedAt:           now,
 	}
 	plaintext := []byte(apiKey)
 	envelope, err := app.vaultSecrets.Seal(context.Background(), llmproviders.SecretBinding(provider), plaintext)
@@ -1318,24 +1323,15 @@ func seedTestLLMProviderForWorkspace(
 func clearTestLLMProviders(t *testing.T, app *testApp) {
 	t.Helper()
 	ids := getDefaultDBIDs(t, app.pool)
-	providers, err := app.db.ListLLMProviders(context.Background(), ids.OrganizationUUID, ids.WorkspaceUUID)
+	providers, err := app.db.ListLLMProviders(context.Background(), ids.OrganizationUUID)
 	if err != nil {
 		t.Fatalf("list test LLM providers: %v", err)
 	}
 	for _, provider := range providers {
 		if err := app.db.DeleteLLMProvider(
-			context.Background(), ids.OrganizationUUID, ids.WorkspaceUUID, provider.ExternalID,
+			context.Background(), ids.OrganizationUUID, provider.ExternalID,
 		); err != nil {
 			t.Fatalf("delete test LLM provider %s: %v", provider.ExternalID, err)
-		}
-	}
-	organizations, err := app.db.ListLLMProviders(t.Context(), ids.OrganizationUUID, "")
-	if err != nil {
-		t.Fatalf("list organization LLM providers: %v", err)
-	}
-	for _, organization := range organizations {
-		if err := app.db.DeleteLLMProvider(t.Context(), ids.OrganizationUUID, "", organization.ExternalID); err != nil {
-			t.Fatalf("delete organization LLM provider: %v", err)
 		}
 	}
 

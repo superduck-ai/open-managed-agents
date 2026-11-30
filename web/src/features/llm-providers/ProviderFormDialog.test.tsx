@@ -9,6 +9,8 @@ afterEach(cleanup);
 const provider: LLMProvider = {
   id: 'llmp_sample',
   type: 'llm_provider',
+  created_by: { account_uuid: 'acct_test', name: 'Test creator' },
+  can_manage: true,
   name: 'Research provider',
   slug: 'research',
   api_backend: 'messages',
@@ -81,7 +83,7 @@ test('keeps provider edits after failure and disables dismiss controls while sav
   expect(screen.getByText('Closed 0')).toBeTruthy();
   rejectSave(new Error('Sample save failed'));
   expect(await within(dialog).findByText('Sample save failed')).toBeTruthy();
-  expect(document.activeElement).toBe(within(dialog).getByRole('alert'));
+  await waitFor(() => expect(document.activeElement).toBe(within(dialog).getByRole('alert')));
   expect(within(dialog).getByLabelText('Display name')).toHaveProperty('value', 'Updated research');
   fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -119,7 +121,7 @@ test('keeps a successfully saved provider draft mounted until its exit completes
   await waitFor(() => expect(screen.getByText('Closed 1')).toBeTruthy());
 });
 
-test('editing preserves an existing display name and clearing it saves the Provider ID', async () => {
+test('editing preserves an existing display name and clearing it stays empty while saving the Provider ID', async () => {
   let savedName = '';
   render(
     <I18nProvider initialLocale="en">
@@ -136,9 +138,15 @@ test('editing preserves an existing display name and clearing it saves the Provi
       />
     </I18nProvider>,
   );
-  expect(screen.getByLabelText('Display name')).toHaveProperty('value', provider.name);
-  fireEvent.change(screen.getByLabelText('Display name'), { target: { value: '' } });
-  expect(screen.getByLabelText('Display name')).toHaveProperty('value', provider.slug);
+  const name = screen.getByLabelText('Display name');
+  expect(name).toHaveProperty('value', provider.name);
+  fireEvent.change(name, { target: { value: '' } });
+  expect(name).toHaveProperty('value', '');
+  expect(name.getAttribute('placeholder')).toBe(provider.slug);
+  fireEvent.change(name, { target: { value: 'Renamed provider' } });
+  expect(name).toHaveProperty('value', 'Renamed provider');
+  fireEvent.change(name, { target: { value: '' } });
+  expect(name).toHaveProperty('value', '');
   fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
   await waitFor(() => expect(savedName).toBe(provider.slug));
 });

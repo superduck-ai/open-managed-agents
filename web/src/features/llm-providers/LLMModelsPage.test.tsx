@@ -6,7 +6,7 @@ import {
   createRoute,
   createRouter,
 } from '@tanstack/react-router';
-import { afterEach, describe, expect, mock, test } from 'bun:test';
+import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { useEffect, type ReactNode } from 'react';
 import { AuthContext, type AuthContextValue } from '../../shared/auth/context';
 import { I18nProvider } from '../../shared/i18n';
@@ -19,7 +19,7 @@ import { LLMModelsPage } from './LLMModelsPage';
 import type { LLMProvider } from './api';
 
 const testingLibrary = await import('@testing-library/react');
-const { cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
+const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
 
 const originalFetch = globalThis.fetch;
 
@@ -32,6 +32,211 @@ afterEach(() => {
 });
 
 describe('LLM models page', () => {
+  test('late model check does not return to the previous workspace', async () => {
+    const returnTo = '/workspaces/default/agent-quickstart?mode=api';
+    resetTestDom(`https://oma.duck.ai/settings/llm?returnTo=${encodeURIComponent(returnTo)}`);
+    mockProvidersApi();
+    const baseFetch = globalThis.fetch;
+    let resolveModels!: (response: Response) => void;
+    const modelsResponse = new Promise<Response>((resolve) => {
+      resolveModels = resolve;
+    });
+    let modelReads = 0;
+    globalThis.fetch = (async (input, init) => {
+      if (String(input).includes('/v1/models')) {
+        modelReads++;
+        return modelsResponse;
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+    const assign = spyOn(window.location, 'assign').mockImplementation(() => undefined);
+    try {
+      const view = renderPage();
+      await screen.findByText('No providers yet');
+      await createProvider('Setup', 'https://model.example.test', 'test-key', ['test-model']);
+      await waitFor(() => expect(modelReads).toBe(1));
+      view.switchScope('org_test', 'other');
+      await act(async () => {
+        resolveModels(jsonResponse({ data: [{ id: 'test-model' }], has_more: false }));
+      });
+      expect(assign).not.toHaveBeenCalled();
+    } finally {
+      assign.mockRestore();
+    }
+  });
+
+  test('workspace switch preserves drafts and the shared catalog while organization switch resets them', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const api = mockProvidersApi([], { organizationProvider: organizationProvider() });
+    const view = renderPage('en', 'user');
+    fireEvent.click(await screen.findByRole('button', { name: 'Add provider', exact: true }));
+    fireEvent.click(screen.getByRole('tab', { name: 'Custom model API' }));
+    fireEvent.change(screen.getByLabelText('Provider ID'), { target: { value: 'unsaved' } });
+    const reads = api.requests.filter((request) => request.url.endsWith('/llm_providers')).length;
+    view.switchScope('org_test', 'other');
+    expect(screen.getByLabelText('Provider ID')).toHaveProperty('value', 'unsaved');
+    expect(api.requests.filter((request) => request.url.endsWith('/llm_providers'))).toHaveLength(reads);
+    view.switchScope('different-org', 'other');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await waitFor(() =>
+      expect(
+        api.requests.some((request) => request.url === '/api/console/organizations/different-org/llm_providers'),
+      ).toBe(true),
+    );
+  });
+
+  test.each(['user', 'admin'])('server denies management of another creator even for client role %s', async (role) => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const provider = {
+      ...organizationProvider(),
+      created_by: { account_uuid: 'other', name: 'Alice' },
+      can_manage: false,
+    };
+    const api = mockProvidersApi(['new-model'], { organizationProvider: provider });
+    renderPage('en', role);
+    fireEvent.click(await screen.findByRole('button', { name: provider.name, exact: true }));
+    expect(screen.getByText('Created by Alice')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
+    fireEvent.change(screen.getByLabelText('Search models'), { target: { value: 'new-model' } });
+    expect(screen.queryByRole('button', { name: /Add new-model/ })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh model list' }));
+    await waitFor(() => expect(api.requests.filter((request) => request.method === 'GET')).toHaveLength(2));
+    expect(api.requests.every((request) => request.method === 'GET' && !request.url.includes('/workspaces/'))).toBe(
+      true,
+    );
+    expect(screen.getByRole('button', { name: 'Add provider' })).toBeTruthy();
+    expect(screen.queryByRole('navigation', { name: 'Model scope' })).toBeNull();
+  });
+
+  test.each([null, { account_uuid: 'deleted', name: '' }])(
+    'displays explicit missing creator labels',
+    async (creator) => {
+      resetTestDom('https://oma.duck.ai/settings/llm');
+      mockProvidersApi([], {
+        organizationProvider: { ...organizationProvider(), created_by: creator, can_manage: false },
+      });
+      renderPage('en', 'user');
+      expect(
+        await screen.findByText(creator ? 'Created by Unavailable user' : 'Created by Legacy / system configuration'),
+      ).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Organization default', exact: true }));
+      expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+    },
+  );
+
+  test.each(['owner', 'organization administrator'])('%s can manage according to server permission', async (actor) => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const provider = {
+      ...organizationProvider(),
+      created_by: actor === 'owner' ? { account_uuid: 'acct_test', name: 'Me' } : null,
+      can_manage: true,
+    };
+    mockProvidersApi([], { organizationProvider: provider });
+    renderPage('en', actor === 'owner' ? 'user' : 'admin');
+    fireEvent.click(await screen.findByRole('button', { name: provider.name, exact: true }));
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeTruthy();
+  });
+
+  test('refresh synchronizes only manageable connections and refetches the shared list', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const mine = { ...organizationProvider(), id: 'mine', slug: 'mine', name: 'Mine' };
+    const other = { ...organizationProvider(), id: 'other', slug: 'other', name: 'Other', can_manage: false };
+    const api = mockProvidersApi(['new-model'], { organizationProviders: [mine, other] });
+    renderPage('en', 'user');
+    await screen.findByRole('button', { name: 'Mine', exact: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh model list' }));
+    await waitFor(() => expect(api.requests.filter((request) => request.method === 'GET')).toHaveLength(2));
+    expect(api.requests.filter((request) => request.method === 'POST').map((request) => request.url)).toEqual([
+      '/api/console/organizations/org_test/llm_providers/mine/models/sync',
+    ]);
+  });
+
+  test.each(['create', 'edit', 'cancel-create', 'remount-create'])(
+    'invalidates a pending quickstart return after reopening the provider form: %s',
+    async (action) => {
+      const returnTo = '/workspaces/default/agent-quickstart?mode=api';
+      resetTestDom(`https://oma.duck.ai/workspaces/default/llm-models?returnTo=${encodeURIComponent(returnTo)}`);
+      mockProvidersApi();
+      const baseFetch = globalThis.fetch;
+      let resolveModels: ((response: Response) => void) | undefined;
+      const modelsResponse = new Promise<Response>((resolve) => {
+        resolveModels = resolve;
+      });
+      let modelReads = 0;
+      globalThis.fetch = (async (input, init) => {
+        if (String(input).includes('/v1/models')) {
+          modelReads++;
+          return modelsResponse;
+        }
+        return baseFetch(input, init);
+      }) as typeof fetch;
+      const assign = spyOn(window.location, 'assign').mockImplementation(() => undefined);
+      try {
+        renderPage();
+        await screen.findByText('No providers yet');
+        await createProvider('Setup', 'https://model.example.test', 'test-key', ['test-model']);
+        await waitFor(() => expect(modelReads).toBe(1));
+        if (action === 'remount-create') {
+          cleanup();
+          renderPage();
+          await screen.findByRole('button', { name: 'Add provider', exact: true });
+        }
+        if (action === 'edit') {
+          fireEvent.click(screen.getByRole('button', { name: 'Setup', exact: true }));
+          fireEvent.click(await screen.findByRole('button', { name: 'Edit', exact: true }));
+        } else {
+          fireEvent.click(screen.getByRole('button', { name: 'Add provider', exact: true }));
+          fireEvent.click(screen.getByRole('tab', { name: 'Custom model API' }));
+        }
+        const dialog = screen.getByRole('dialog', { name: action === 'edit' ? 'Edit provider' : 'Add provider' });
+        const name = within(dialog).getByLabelText('Display name');
+        fireEvent.change(name, { target: { value: 'Unsaved provider draft' } });
+        if (action === 'cancel-create') {
+          fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel', exact: true }));
+          await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+        }
+        await act(async () => {
+          resolveModels!(jsonResponse({ data: [{ id: 'test-model' }], has_more: false }));
+        });
+        expect(assign).not.toHaveBeenCalled();
+        if (action !== 'cancel-create') {
+          expect(screen.getByRole('dialog')).toBe(dialog);
+          expect(name).toHaveProperty('value', 'Unsaved provider draft');
+        }
+      } finally {
+        assign.mockRestore();
+      }
+    },
+  );
+
+  test.each([false, true])('quickstart setup returns only after usable models exist: %s', async (available) => {
+    const returnTo = '/workspaces/default/agent-quickstart?mode=api';
+    resetTestDom(`https://oma.duck.ai/workspaces/default/llm-models?returnTo=${encodeURIComponent(returnTo)}`);
+    mockProvidersApi();
+    const baseFetch = globalThis.fetch;
+    let modelReads = 0;
+    globalThis.fetch = (async (input, init) => {
+      if (String(input).includes('/v1/models')) {
+        modelReads++;
+        return jsonResponse({ data: available ? [{ id: 'test-model' }] : [], has_more: false });
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+    const assign = spyOn(window.location, 'assign').mockImplementation(() => undefined);
+    try {
+      renderPage();
+      await screen.findByText('No providers yet');
+      await createProvider('Setup', 'https://model.example.test', 'test-key', ['test-model']);
+      await waitFor(() => expect(modelReads).toBe(1));
+      if (available) expect(assign).toHaveBeenCalledWith(returnTo);
+      else expect(assign).not.toHaveBeenCalled();
+    } finally {
+      assign.mockRestore();
+    }
+  });
+
   test.each(['context', 'output', 'image', 'whitespace'])(
     'rejects a model row with %s settings and no Model ID',
     async (setting) => {
@@ -148,7 +353,6 @@ describe('LLM models page', () => {
       );
       const provider = organizationProvider();
       if (scope === 'workspace') {
-        provider.scope = undefined;
         provider.id = 'workspace-provider';
         provider.name = 'Workspace gateway';
         provider.slug = 'gateway';
@@ -236,8 +440,8 @@ describe('LLM models page', () => {
     let dialog = screen.getByRole('dialog', { name: 'Edit provider' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
     for (const [name, hint] of [
-      ['Context window 1', '256K'],
-      ['Maximum output tokens 1', '32K'],
+      ['Context window 1', '262144'],
+      ['Maximum output tokens 1', '32768'],
     ]) {
       const input = within(dialog).getByLabelText(name!) as HTMLInputElement;
       expect(input.value).toBe('');
@@ -246,12 +450,60 @@ describe('LLM models page', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     const body = api.requests.findLast((request) => request.method === 'PUT')?.body;
-    expect(body?.models).toEqual([{ id: 'shared-model', input_modalities: ['text'] }]);
+    expect(body?.models).toEqual([{ id: 'shared-model' }]);
     fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
     dialog = screen.getByRole('dialog', { name: 'Edit provider' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
     expect((within(dialog).getByLabelText('Context window 1') as HTMLInputElement).value).toBe('');
     expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).value).toBe('');
+  });
+
+  test('follows catalog capabilities until input types are chosen explicitly', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const api = mockProvidersApi([], { organizationProvider: organizationProvider() });
+    renderPage('en', 'admin', 'organization');
+    fireEvent.click(await screen.findByRole('button', { name: 'Organization default', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
+    const image = () => within(dialog).getByRole('checkbox', { name: 'Image' });
+    expect(image().getAttribute('aria-checked')).toBe('false');
+    fireEvent.change(within(dialog).getByLabelText('Model ID 1'), { target: { value: 'glm-5.3' } });
+    await waitFor(() =>
+      expect((within(dialog).getByLabelText('Context window 1') as HTMLInputElement).placeholder).toBe('1M'),
+    );
+    expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).placeholder).toBe('131072');
+    fireEvent.change(within(dialog).getByLabelText('Context window 1'), { target: { value: '128000' } });
+    expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).placeholder).toBe('32768');
+    fireEvent.change(within(dialog).getByLabelText('Context window 1'), { target: { value: '' } });
+    expect(image().getAttribute('aria-checked')).toBe('true');
+    expect(within(dialog).queryByRole('button', { name: 'Use recommended' })).toBeNull();
+    fireEvent.click(image());
+    expect(image().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Use recommended' }));
+    expect(image().getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.requests.findLast((request) => request.method === 'PUT')?.body?.models).toEqual([{ id: 'glm-5.3' }]);
+  });
+
+  test('saves input types chosen against the catalog recommendation', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const api = mockProvidersApi([], { organizationProvider: organizationProvider() });
+    renderPage('en', 'admin', 'organization');
+    fireEvent.click(await screen.findByRole('button', { name: 'Organization default', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
+    fireEvent.change(within(dialog).getByLabelText('Model ID 1'), { target: { value: 'glm-5.3' } });
+    const image = within(dialog).getByRole('checkbox', { name: 'Image' });
+    await waitFor(() => expect(image.getAttribute('aria-checked')).toBe('true'));
+    fireEvent.click(image);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.requests.findLast((request) => request.method === 'PUT')?.body?.models).toEqual([
+      { id: 'glm-5.3', input_modalities: ['text'] },
+    ]);
   });
 
   test('starts with collapsed directories in both provider views without writing configuration', async () => {
@@ -334,18 +586,6 @@ describe('LLM models page', () => {
     expect(trigger().getAttribute('aria-expanded')).toBe('true');
   });
 
-  test('workspace all-provider groups identify inherited organization models as read-only', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
-    mockProvidersApi([], { organizationProvider: organizationProvider() });
-    renderPage();
-    const group = await screen.findByTestId('llm-provider-group-provider_organization');
-    expect(
-      within(group).getByText('Organization models are read-only here. Manage them in organization LLM configuration.'),
-    ).toBeTruthy();
-    expect(within(group).queryByRole('button', { name: 'Edit' })).toBeNull();
-    expect(within(group).queryByRole('button', { name: 'Delete' })).toBeNull();
-  });
-
   test.each([
     {
       locale: 'en' as const,
@@ -386,55 +626,17 @@ describe('LLM models page', () => {
     },
   );
 
-  test.each([
-    {
-      locale: 'en' as const,
-      remove: 'Delete',
-      description:
-        'This removes this provider for every workspace. Workspace providers remain available. Models referenced through this organization provider will stop working.',
-    },
-    {
-      locale: 'zh-CN' as const,
-      remove: '删除',
-      description:
-        '这会从所有工作区移除此组织 Provider。工作区 Provider 仍可使用；通过该组织 Provider 引用的模型将不再可用。',
-    },
-  ])('explains the organization deletion scope in $locale', async ({ locale, remove, description }) => {
-    resetTestDom('https://oma.duck.ai/settings/llm');
-    mockProvidersApi([], { organizationProvider: organizationProvider() });
-    renderPage(locale, 'admin', 'organization');
-    fireEvent.click(await screen.findByRole('button', { name: 'Organization default' }));
-    fireEvent.click(screen.getByRole('button', { name: remove }));
-    const dialog = await screen.findByRole('alertdialog');
-    expect(within(dialog).getByText(description)).toBeTruthy();
-  });
-
-  test('organization members can read defaults without management controls', async () => {
+  test('organization members can edit and delete defaults', async () => {
     resetTestDom('https://oma.duck.ai/settings/llm');
     const api = mockProvidersApi([], { organizationProvider: organizationProvider() });
     renderPage('en', 'user', 'organization');
     fireEvent.click(await screen.findByRole('button', { name: 'Organization default models' }));
     expect(await screen.findByText('organization/shared-model')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Organization default' }));
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh model list' }));
-    await waitFor(() => expect(api.requests.length).toBeGreaterThan(1));
-    expect(api.requests.every((request) => request.method === 'GET')).toBe(true);
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Add provider' })).toBeTruthy();
     expect(api.requests.every((request) => !request.url.includes('/workspaces/'))).toBe(true);
-  });
-
-  test('workspace administrators view organization defaults without editing them', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
-    mockProvidersApi([], { organizationProvider: organizationProvider() });
-    renderPage();
-    fireEvent.click(await screen.findByRole('button', { name: 'Organization default models' }));
-    expect(await screen.findByText('organization/shared-model')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Organization default' }));
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
-    fireEvent.change(screen.getByLabelText('Search models'), { target: { value: 'new-model' } });
-    expect(screen.queryByRole('button', { name: /Add new-model/ })).toBeNull();
   });
 
   test('creates an organization default using organization preview and persistence endpoints', async () => {
@@ -487,9 +689,7 @@ describe('LLM models page', () => {
     renderPage('zh-CN', 'user');
 
     expect(await screen.findByText('无权限访问')).toBeTruthy();
-    expect(
-      screen.getByText('你没有权限查看此工作区的模型。工作区成员可以只读查看目录，只有组织管理员可以管理供应商。'),
-    ).toBeTruthy();
+    expect(screen.getByText('你没有权限查看此组织的模型。')).toBeTruthy();
     expect(screen.queryByText('请求失败，请重试。')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByRole('button', { name: '添加 Provider' })).toBeNull();
@@ -508,11 +708,7 @@ describe('LLM models page', () => {
     renderPage();
 
     expect(await screen.findByText('Access denied')).toBeTruthy();
-    expect(
-      screen.getByText(
-        'You do not have permission to view models in this workspace. Workspace members can view the catalog read-only, and only organization administrators can manage providers.',
-      ),
-    ).toBeTruthy();
+    expect(screen.getByText('You do not have permission to view models in this organization.')).toBeTruthy();
     expect(screen.queryByText('Request failed. Please try again.')).toBeNull();
   });
 
@@ -532,23 +728,25 @@ describe('LLM models page', () => {
     expect(screen.queryByText('Access denied')).toBeNull();
   });
 
-  test('用户可以读取模型目录但不能新增供应商', async () => {
+  test('用户可以新增供应商', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
     const api = mockProvidersApi();
     renderPage('en', 'user');
     await screen.findByText('No providers yet');
-    expect(screen.queryByRole('button', { name: 'Add provider' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Add provider' })).toBeTruthy();
     expect(api.requests.length).toBeGreaterThan(0);
     expect(api.requests.every((request) => request.method === 'GET')).toBe(true);
   });
 
-  test('用户可筛选全部模型且刷新不会触发同步', async () => {
+  test('用户可筛选、同步和删除供应商', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
     const api = mockProvidersApi([], {
       initialProviders: [
         {
           api_backend: 'messages',
           type: 'llm_provider',
+          created_by: { account_uuid: 'acct_test', name: 'Test creator' },
+          can_manage: true,
           id: 'provider_readonly',
           slug: 'readonly',
           name: 'Read gateway',
@@ -566,66 +764,91 @@ describe('LLM models page', () => {
     await screen.findByText('readonly/model-one');
     expect(screen.getByText('readonly/model-two')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Read gateway' }));
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Add provider' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Add provider' })).toBeTruthy();
     fireEvent.change(screen.getByLabelText('Search models'), { target: { value: 'new-model' } });
-    expect(screen.queryByRole('button', { name: /Add new-model/ })).toBeNull();
+    expect(screen.getByRole('button', { name: /Add new-model/ })).toBeTruthy();
     const reads = api.requests.length;
     fireEvent.click(screen.getByRole('button', { name: 'Refresh model list' }));
     await waitFor(() => expect(api.requests.length).toBeGreaterThan(reads));
-    expect(api.requests.every((request) => request.method === 'GET')).toBe(true);
-  });
-
-  test('creates and edits a Chat Completions provider and discovers using its backend', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
-    const api = mockProvidersApi(['chat-model']);
-    renderPage();
-    await screen.findByText('No providers yet');
-    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
-    const dialog = screen.getByRole('dialog', { name: 'Add provider' });
-    fireEvent.click(within(dialog).getByRole('tab', { name: 'Custom model API' }));
-    fireEvent.click(within(dialog).getByRole('combobox', { name: 'API backend' }));
-    const option = await screen.findByRole('option', { name: 'OpenAI Chat Completions' });
-    fireEvent.pointerDown(option);
-    fireEvent.mouseDown(option);
-    fireEvent.pointerUp(option);
-    fireEvent.mouseUp(option);
-    fireEvent.click(option);
-    expect(within(dialog).getByText('—')).toBeTruthy();
-    expect(within(dialog).getByText('Chat Completions is supported in brain mode only.')).toBeTruthy();
-    expect(screen.queryByRole('option', { name: 'Responses' })).toBeNull();
-    fireEvent.change(within(dialog).getByLabelText('Provider ID'), { target: { value: 'chat-gateway' } });
-    fireEvent.change(within(dialog).getByLabelText('Display name'), { target: { value: 'Chat Gateway' } });
-    fireEvent.change(within(dialog).getByLabelText('Base URL'), {
-      target: { value: 'https://chat.example.com/v1/chat/completions' },
-    });
-    fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'chat-key' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Get available models' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
     await waitFor(() =>
-      expect((within(dialog).getByRole('textbox', { name: 'Model ID 1' }) as HTMLInputElement).value).toBe(
-        'chat-model',
+      expect(api.requests.some((request) => request.method === 'POST' && request.url.includes('/models/sync'))).toBe(
+        true,
       ),
     );
-    expect(api.requests.find((request) => request.url.endsWith('/preview_models'))?.body?.api_backend).toBe(
-      'chat_completions',
-    );
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-    await screen.findByRole('button', { name: 'Chat Gateway models' });
-    expect(
-      api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body
-        ?.api_backend,
-    ).toBe('chat_completions');
-    fireEvent.click(screen.getByRole('button', { name: 'Chat Gateway' }));
+  });
+
+  for (const [backend, label, path] of [
+    ['messages', 'Anthropic Messages', 'messages'],
+    ['chat_completions', 'OpenAI Chat Completions', 'chat/completions'],
+  ] as const) {
+    test(`creates and edits a ${label} provider and discovers using its backend`, async () => {
+      resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
+      const api = mockProvidersApi(['chat-model']);
+      renderPage();
+      await screen.findByText('No providers yet');
+      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      const dialog = screen.getByRole('dialog', { name: 'Add provider' });
+      fireEvent.click(within(dialog).getByRole('tab', { name: 'Custom model API' }));
+      fireEvent.click(within(dialog).getByRole('combobox', { name: 'API backend' }));
+      expect(screen.queryByRole('option', { name: 'OpenAI Responses' })).toBeNull();
+      const option = await screen.findByRole('option', { name: label });
+      fireEvent.pointerDown(option);
+      fireEvent.mouseDown(option);
+      fireEvent.pointerUp(option);
+      fireEvent.mouseUp(option);
+      fireEvent.click(option);
+      expect(within(dialog).getByText('—')).toBeTruthy();
+      fireEvent.change(within(dialog).getByLabelText('Provider ID'), { target: { value: 'chat-gateway' } });
+      fireEvent.change(within(dialog).getByLabelText('Display name'), { target: { value: 'Chat Gateway' } });
+      fireEvent.change(within(dialog).getByLabelText('Base URL'), {
+        target: { value: `https://chat.example.com/v1/${path}` },
+      });
+      fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'chat-key' } });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Get available models' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
+      await waitFor(() =>
+        expect((within(dialog).getByRole('textbox', { name: 'Model ID 1' }) as HTMLInputElement).value).toBe(
+          'chat-model',
+        ),
+      );
+      expect(api.requests.find((request) => request.url.endsWith('/preview_models'))?.body?.api_backend).toBe(backend);
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+      await screen.findByRole('button', { name: 'Chat Gateway models' });
+      expect(
+        api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body
+          ?.api_backend,
+      ).toBe(backend);
+      fireEvent.click(screen.getByRole('button', { name: 'Chat Gateway' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+      const editDialog = screen.getByRole('dialog', { name: 'Edit provider' });
+      expect(within(editDialog).getByRole('combobox', { name: 'API backend' }).textContent).toContain(label);
+      fireEvent.click(within(editDialog).getByRole('button', { name: 'Save' }));
+      await waitFor(() =>
+        expect(api.requests.find((request) => request.method === 'PUT')?.body?.api_backend).toBe(backend),
+      );
+    });
+  }
+
+  test('preserves an existing Responses provider without offering Responses as an option', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const provider = { ...organizationProvider(), api_backend: 'responses' as const };
+    const api = mockProvidersApi([], { organizationProvider: provider });
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: provider.name, exact: true }));
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    const editDialog = screen.getByRole('dialog', { name: 'Edit provider' });
-    expect(within(editDialog).getByRole('combobox', { name: 'API backend' }).textContent).toContain(
-      'OpenAI Chat Completions',
-    );
-    fireEvent.click(within(editDialog).getByRole('button', { name: 'Save' }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider' });
+    const backend = within(dialog).getByRole('combobox', { name: 'API backend' });
+    expect(backend.textContent).toContain('OpenAI Responses');
+    fireEvent.click(backend);
+    expect(await screen.findByRole('option', { name: 'Anthropic Messages' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'OpenAI Chat Completions' })).toBeTruthy();
+    expect(screen.queryByRole('option', { name: 'OpenAI Responses' })).toBeNull();
+    fireEvent.keyDown(screen.getByPlaceholderText('Search options...'), { key: 'Escape' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
     await waitFor(() =>
-      expect(api.requests.find((request) => request.method === 'PUT')?.body?.api_backend).toBe('chat_completions'),
+      expect(api.requests.find((request) => request.method === 'PUT')?.body?.api_backend).toBe('responses'),
     );
   });
 
@@ -1086,7 +1309,6 @@ for (const role of ['admin', 'user'] as const) {
     globalThis.fetch = mock(async (input, init) => {
       const url = String(input);
       methods.push(init?.method ?? 'GET');
-      if (url.endsWith('/llm_providers') && !url.includes('/workspaces/')) return jsonResponse([]);
       if (url.endsWith('/llm_providers')) {
         catalogAttempts++;
         return catalogAttempts === 1
@@ -1103,7 +1325,7 @@ for (const role of ['admin', 'user'] as const) {
     expect(screen.queryByRole('alert')).toBeNull();
     expect(catalogAttempts).toBe(2);
     expect(methods.every((method) => method === 'GET')).toBe(true);
-    if (role === 'user') expect(screen.queryByRole('button', { name: 'Add provider', exact: true })).toBeNull();
+    if (role === 'user') expect(screen.getByRole('button', { name: 'Add provider', exact: true })).toBeTruthy();
   });
 }
 
@@ -1122,9 +1344,7 @@ for (const scope of ['workspace', 'organization'] as const) {
     });
     const api = mockProvidersApi(
       [],
-      scope === 'organization'
-        ? { organizationProvider: { ...provider, scope: 'organization' } }
-        : { initialProviders: [provider] },
+      scope === 'organization' ? { organizationProvider: { ...provider } } : { initialProviders: [provider] },
     );
     const fetchApi = globalThis.fetch;
     let written = false;
@@ -1173,12 +1393,14 @@ function TestRouter({ children }: { children: ReactNode }) {
   return <RouterContextProvider router={router}>{children}</RouterContextProvider>;
 }
 
-function renderPage(locale: Locale = 'en', role = 'admin', scope: 'workspace' | 'organization' = 'workspace') {
+function renderPage(locale: Locale = 'en', role = 'admin', _scope: 'workspace' | 'organization' = 'workspace') {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   const authValue: AuthContextValue = {
     account: {
       uuid: 'acct_test',
       email_address: 'test@example.com',
+      effectiveOrganizationUuid: 'org_test',
+      permissions: role === 'admin' ? ['organization:manage', 'members:manage'] : [],
       memberships: [{ role, organization: { uuid: 'org_test' } }],
     },
     status: 'authenticated',
@@ -1197,20 +1419,33 @@ function renderPage(locale: Locale = 'en', role = 'admin', scope: 'workspace' | 
     createWorkspace: async () => defaultWorkspace,
     refreshWorkspaces: async () => undefined,
   };
-  return render(
+  const page = (workspaceValue: WorkspaceContextValue) => (
     <TestRouter>
       <I18nProvider initialLocale={locale}>
         <AuthContext.Provider value={authValue}>
           <WorkspaceContext.Provider value={workspaceValue}>
             <QueryClientProvider client={queryClient}>
               <Toaster closeButton toastOptions={{ closeButtonAriaLabel: 'Close' }} />
-              <LLMModelsPage scope={scope} />
+              <LLMModelsPage />
             </QueryClientProvider>
           </WorkspaceContext.Provider>
         </AuthContext.Provider>
       </I18nProvider>
-    </TestRouter>,
+    </TestRouter>
   );
+  const view = render(page(workspaceValue));
+  return {
+    ...view,
+    switchScope: (orgUuid: string, activeWorkspaceId: string) =>
+      view.rerender(
+        page({
+          ...workspaceValue,
+          orgUuid,
+          activeWorkspaceId,
+          activeWorkspace: { ...defaultWorkspace, id: activeWorkspaceId },
+        }),
+      ),
+  };
 }
 
 type RecordedRequest = { url: string; method: string; body?: Record<string, unknown> };
@@ -1233,9 +1468,10 @@ function mockProvidersApi(
     updateGate?: Promise<void>;
   } = {},
 ) {
-  let providers: LLMProvider[] = options.initialProviders ?? [];
-  let organizations =
-    options.organizationProviders ?? (options.organizationProvider ? [options.organizationProvider] : []);
+  let organizations = [
+    ...(options.initialProviders ?? []),
+    ...(options.organizationProviders ?? (options.organizationProvider ? [options.organizationProvider] : [])),
+  ];
   let nextID = 1;
   const requests: RecordedRequest[] = [];
   globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1245,11 +1481,16 @@ function mockProvidersApi(
     requests.push({ url, method, body });
 
     if (url.endsWith('/llm_provider_presets') && method === 'GET') return jsonResponse({ providers: [] });
-    const organizationRequest = !url.includes('/workspaces/');
-    const targetProviders = organizationRequest ? organizations : providers;
+    if (url.endsWith('/llm_model_capabilities') && method === 'GET') {
+      return jsonResponse({
+        models: [
+          { id: 'glm-5.3', context_window: 1000000, max_output_tokens: 131072, input_modalities: ['text', 'image'] },
+        ],
+      });
+    }
+    const targetProviders = organizations;
     const setProviders = (next: LLMProvider[]) => {
-      if (organizationRequest) organizations = next.map((provider) => ({ ...provider, scope: 'organization' }));
-      else providers = next;
+      organizations = next;
     };
     if ((url.endsWith('/preview_models') || url.endsWith('/models/preview')) && method === 'POST') {
       if (options.previewStatus && options.previewStatus >= 400) {
@@ -1306,10 +1547,17 @@ function providerFromBody(id: string, body?: Record<string, unknown>, existingLa
   const apiKey = typeof body?.api_key === 'string' ? body.api_key : '';
   return {
     type: 'llm_provider',
+    created_by: { account_uuid: 'acct_test', name: 'Test creator' },
+    can_manage: true,
     id,
     name: String(body?.name ?? ''),
     slug: typeof body?.slug === 'string' ? body.slug : 'default',
-    api_backend: body?.api_backend === 'chat_completions' ? 'chat_completions' : 'messages',
+    api_backend:
+      body?.api_backend === 'responses'
+        ? 'responses'
+        : body?.api_backend === 'chat_completions'
+          ? 'chat_completions'
+          : 'messages',
     base_url: String(body?.base_url ?? ''),
     has_api_key: Boolean(apiKey || existingLast4),
     api_key_last4: apiKey ? apiKey.slice(-4) : existingLast4,
@@ -1346,7 +1594,6 @@ function organizationProvider(): LLMProvider {
       api_key: 'organization-key',
       models: [{ id: 'shared-model' }],
     }),
-    scope: 'organization',
   };
 }
 
@@ -1379,32 +1626,6 @@ test('organization can add multiple providers and edits and deletes target only 
   expect(api.requests.findLast((request) => request.method === 'DELETE')?.url).toEndWith('/llm_providers/org-deepseek');
 });
 
-test('workspace combines multiple shared providers with local providers and keeps every shared connection read-only', async () => {
-  resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
-  const organizations = ['kimi', 'deepseek'].map((slug) => ({
-    ...organizationProvider(),
-    id: `org-${slug}`,
-    name: slug,
-    slug,
-  }));
-  const local = providerFromBody('local-provider', {
-    name: 'Local gateway',
-    slug: 'local',
-    base_url: 'https://local.test',
-    models: [{ id: 'shared-model' }],
-  });
-  mockProvidersApi([], { organizationProviders: organizations, initialProviders: [local] });
-  renderPage();
-  await screen.findByRole('button', { name: 'Local gateway', exact: true });
-  for (const provider of organizations) {
-    fireEvent.click(await screen.findByRole('button', { name: provider.name, exact: true }));
-    expect(screen.queryByRole('button', { name: 'Edit', exact: true })).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Delete', exact: true })).toBeNull();
-  }
-  fireEvent.click(screen.getByRole('button', { name: 'Local gateway', exact: true }));
-  expect(screen.getByRole('button', { name: 'Edit', exact: true })).toBeTruthy();
-});
-
 for (const scope of ['organization', 'workspace'] as const) {
   test(`creates a ${scope} provider without requiring a separate display name`, async () => {
     resetTestDom(
@@ -1425,8 +1646,6 @@ for (const scope of ['organization', 'workspace'] as const) {
         true,
       ),
     );
-    expect(api.requests.find((request) => request.method === 'POST')?.url.includes('/workspaces/')).toBe(
-      scope === 'workspace',
-    );
+    expect(api.requests.find((request) => request.method === 'POST')?.url.includes('/workspaces/')).toBe(false);
   });
 }

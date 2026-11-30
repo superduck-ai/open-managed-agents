@@ -32,6 +32,7 @@ func Load() (Config, error) {
 	for i, domain := range cfg.Auth.AllowedEmailDomains {
 		cfg.Auth.AllowedEmailDomains[i] = strings.ToLower(strings.TrimSpace(domain))
 	}
+	cfg.Auth.Feishu.AppID = strings.TrimSpace(cfg.Auth.Feishu.AppID)
 	cfg.Auth.SMTP.Addr = strings.TrimSpace(cfg.Auth.SMTP.Addr)
 	cfg.Auth.SMTP.Username = strings.TrimSpace(cfg.Auth.SMTP.Username)
 	cfg.Auth.ConsoleURL = strings.TrimSpace(cfg.Auth.ConsoleURL)
@@ -43,9 +44,21 @@ func Load() (Config, error) {
 	cfg.E2B.Template = strings.TrimSpace(cfg.E2B.Template)
 	cfg.RuntimeCost.USDPerHour = strings.TrimSpace(cfg.RuntimeCost.USDPerHour)
 
+	cfg.Telemetry.OTLP.BaseURL = strings.TrimSpace(cfg.Telemetry.OTLP.BaseURL)
+	cfg.Telemetry.OTLP.Organization = strings.TrimSpace(cfg.Telemetry.OTLP.Organization)
+	cfg.Telemetry.OTLP.Username = strings.TrimSpace(cfg.Telemetry.OTLP.Username)
+	cfg.Telemetry.ServiceName = strings.TrimSpace(cfg.Telemetry.ServiceName)
+	cfg.Telemetry.Logs.Level = strings.TrimSpace(cfg.Telemetry.Logs.Level)
+	cfg.Telemetry.OTLP.TracesStream = strings.TrimSpace(cfg.Telemetry.OTLP.TracesStream)
+	cfg.Telemetry.OTLP.LogsStream = strings.TrimSpace(cfg.Telemetry.OTLP.LogsStream)
+
 	normalizeEnvironmentPrebuildConfig(&cfg.EnvironmentPrebuilds)
+	normalizeEnvironmentManagerArtifact(&cfg.EnvironmentRunner.ManagerArtifact)
 
 	if err := resolveConfigPaths(&cfg, configFileDirectory(configPath)); err != nil {
+		return Config{}, err
+	}
+	if err := resolveSessionPortsAddresses(&cfg); err != nil {
 		return Config{}, err
 	}
 	_, err = ReadLLMProviderPresetCatalog(cfg.LLMProviderPresetsFile)
@@ -56,6 +69,28 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+func validateStorageConfig(storage StorageConfig) error {
+	if strings.TrimSpace(storage.Type) == "" {
+		return errors.New("storage.type is required")
+	}
+	if storage.Type != StorageTypeS3 {
+		return fmt.Errorf("storage.type must be %q", StorageTypeS3)
+	}
+	if strings.TrimSpace(storage.S3.Endpoint) == "" {
+		return errors.New("storage.s3.endpoint is required")
+	}
+	if strings.TrimSpace(storage.S3.Bucket) == "" {
+		return errors.New("storage.s3.bucket is required")
+	}
+	if strings.TrimSpace(storage.S3.Region) == "" {
+		return errors.New("storage.s3.region is required")
+	}
+	if strings.TrimSpace(storage.S3.AccessKeyID) == "" || strings.TrimSpace(storage.S3.SecretAccessKey) == "" {
+		return errors.New("storage.s3.access_key_id and storage.s3.secret_access_key are required")
+	}
+	return nil
 }
 
 func validate(cfg Config) error {
@@ -95,25 +130,13 @@ func validate(cfg Config) error {
 	if err := validateEnvironmentPackageConfig(cfg.EnvironmentPackages); err != nil {
 		return err
 	}
-	if strings.TrimSpace(cfg.Storage.Type) == "" {
-		return errors.New("storage.type is required")
-	}
-	if cfg.Storage.Type != StorageTypeS3 {
-		return fmt.Errorf("storage.type must be %q", StorageTypeS3)
-	}
-	if strings.TrimSpace(cfg.Storage.S3.Endpoint) == "" {
-		return errors.New("storage.s3.endpoint is required")
-	}
-	if strings.TrimSpace(cfg.Storage.S3.Bucket) == "" {
-		return errors.New("storage.s3.bucket is required")
-	}
-	if strings.TrimSpace(cfg.Storage.S3.Region) == "" {
-		return errors.New("storage.s3.region is required")
-	}
-	if strings.TrimSpace(cfg.Storage.S3.AccessKeyID) == "" || strings.TrimSpace(cfg.Storage.S3.SecretAccessKey) == "" {
-		return errors.New("storage.s3.access_key_id and storage.s3.secret_access_key are required")
+	if err := validateStorageConfig(cfg.Storage); err != nil {
+		return err
 	}
 	if err := validatePositiveValues(cfg); err != nil {
+		return err
+	}
+	if err := validatePricing(cfg.Pricing); err != nil {
 		return err
 	}
 	if err := ValidateTranscriptArchive(cfg.TranscriptArchive); err != nil {
@@ -128,13 +151,25 @@ func validate(cfg Config) error {
 	if err := ValidateMasterKey(cfg.Vault.MasterKey); err != nil {
 		return err
 	}
+	if err := validateTelemetryConfig(cfg.Telemetry); err != nil {
+		return err
+	}
+	if err := validateSessionPorts(cfg.Env, cfg.SessionPorts); err != nil {
+		return err
+	}
 	if err := validateCodeSessionSandboxAPIBaseURL(cfg.Env, cfg.CodeSession); err != nil {
+		return err
+	}
+	if err := validateOAuthServiceBindings(cfg.Vault.OAuthServiceBindings); err != nil {
 		return err
 	}
 	if err := validatePlatformOAuthClients(cfg.Vault.PlatformOAuthClients); err != nil {
 		return err
 	}
 	if err := validateGitSSHtoHTTPSHosts(cfg.EnvironmentRunner.GitSSHtoHTTPSHosts); err != nil {
+		return err
+	}
+	if err := validateEnvironmentManagerArtifact(cfg.EnvironmentRunner.ManagerArtifact); err != nil {
 		return err
 	}
 	return validateCodeSessionUpstreamProxyMITMConfig(cfg.CodeSession)
@@ -208,6 +243,9 @@ func validateAuthConfig(environment string, cfg AuthConfig) error {
 		default:
 			return errors.New("auth.console_url must be an HTTP(S) origin without userinfo, path, query or fragment")
 		}
+	}
+	if (cfg.Feishu.AppID != "" || cfg.Feishu.AppSecret != "") && (cfg.Feishu.AppID == "" || strings.TrimSpace(cfg.Feishu.AppSecret) == "") {
+		return errors.New("auth.feishu.app_id and auth.feishu.app_secret must be configured together")
 	}
 	if cfg.SMTP.Addr == "" && cfg.SMTP.Username == "" && cfg.SMTP.Password == "" {
 		return nil
@@ -344,16 +382,21 @@ func validateTunnelDomainSuffix(value string) error {
 	if value == "" {
 		return errors.New("tunnel.domain_suffix is required")
 	}
+	return validateLowercaseDNSName("tunnel.domain_suffix", value)
+}
+
+func validateLowercaseDNSName(field, value string) error {
+	invalid := fmt.Errorf("%s must be a lowercase DNS name", field)
 	if value != strings.ToLower(value) || strings.TrimSpace(value) != value || len(value) > 253 {
-		return errors.New("tunnel.domain_suffix must be a lowercase DNS name")
+		return invalid
 	}
 	for _, label := range strings.Split(value, ".") {
 		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return errors.New("tunnel.domain_suffix must be a lowercase DNS name")
+			return invalid
 		}
 		for _, char := range label {
 			if (char < 'a' || char > 'z') && (char < '0' || char > '9') && char != '-' {
-				return errors.New("tunnel.domain_suffix must be a lowercase DNS name")
+				return invalid
 			}
 		}
 	}
@@ -490,6 +533,7 @@ func validatePositiveValues(cfg Config) error {
 		name  string
 		valid bool
 	}{
+		{name: "brain_image_attachments.max_object_bytes", valid: cfg.BrainImageAttachments.MaxObjectBytes > 0 && cfg.BrainImageAttachments.MaxObjectBytes <= 4<<20},
 		{name: "storage.max_file_bytes", valid: cfg.Storage.MaxFileBytes > 0},
 		{name: "nats.connect_timeout", valid: cfg.NATS.ConnectTimeout > 0},
 		{name: "nats.drain_timeout", valid: cfg.NATS.DrainTimeout > 0},

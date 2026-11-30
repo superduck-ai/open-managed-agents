@@ -1,3 +1,11 @@
+import {
+  dataTableCheckboxColumnClassName,
+  dataTableIdColumnClassName,
+  dataTableMetaColumnClassName,
+  dataTableNumericColumnClassName,
+  dataTablePrimaryColumnClassName,
+  dataTableTimeColumnClassName,
+} from '../../../shared/ui/data-table-interactions';
 import { Bot } from 'lucide-react';
 import { type ReactNode } from 'react';
 import { relativeTime } from '../agents/AgentsResourcePage';
@@ -22,7 +30,7 @@ import {
   type VaultApiResponse,
   type VaultCredentialApiResponse,
 } from '../types';
-import { formatBytes, objectRecord, sectionPathSegment, titleCase } from '../utils';
+import { errorMessage, formatBytes, objectRecord, sectionPathSegment, titleCase } from '../utils';
 import { resourceFormValues } from './git-resource';
 import { entityBudgetDisplay, entityBudgetUsdInput } from './budget';
 
@@ -326,8 +334,11 @@ export function initialFormValues(
   section: ManagedEntitySection,
   entity?: ManagedEntityApiResponse,
 ): ManagedEntityFormValues {
+  const budgetUsd = entityBudgetUsdInput(entity);
   return {
-    name: entity ? entityDisplayName(section, entity) : '',
+    ...(entity?.type === 'session'
+      ? { name: entity.title ?? '', originalSessionTitle: entity.title ?? null }
+      : { name: entity ? entityDisplayName(section, entity) : '' }),
     description: entityDescription(entity),
     agentId: entity ? entityAgentId(entity) : '',
     environmentId: entity && 'environment_id' in entity ? entity.environment_id : '',
@@ -336,8 +347,8 @@ export function initialFormValues(
     cronExpression: entity ? entityCronExpression(entity) : '0 9 * * 1-5',
     timezone: entity ? entityTimezone(entity) : localTimezone(),
     vaultIds: entity ? entityVaultIds(entity) : [],
-    budgetUsd: entityBudgetUsdInput(entity),
-    budgetChanged: false,
+    budgetUsd,
+    originalBudgetUsd: budgetUsd,
     ...resourceFormValues(entity && 'resources' in entity ? entity.resources : []),
   };
 }
@@ -703,17 +714,30 @@ export function parseAllowedHostsText(text: string): string[] {
 
 export function credentialEnvHostsMissing(values: CredentialFormValues): boolean {
   return (
-    values.authType === 'environment_variable' &&
+    (values.authType === 'environment_variable' || values.authType === 'env_oauth') &&
     values.networkType === 'limited' &&
     parseAllowedHostsText(values.allowedHostsText).length === 0
   );
+}
+
+export function envOAuthProviderDefaults(provider: {
+  default_secret_name: string;
+  default_allowed_hosts: string[] | null;
+}): {
+  secretName: string;
+  allowedHostsText: string;
+} {
+  return {
+    secretName: provider.default_secret_name,
+    allowedHostsText: provider.default_allowed_hosts?.join('\n') ?? '',
+  };
 }
 
 export function credentialEnvInjectionMissing(values: CredentialFormValues): boolean {
   return values.authType === 'environment_variable' && !values.injectHeader && !values.injectBody;
 }
 
-function credentialNetworkingBody(values: CredentialFormValues) {
+export function credentialNetworkingBody(values: CredentialFormValues) {
   if (values.networkType === 'limited') {
     return {
       type: 'limited' as const,
@@ -842,6 +866,10 @@ export function emptyCredentialFormValues(): CredentialFormValues {
     refreshAuthType: 'none',
     oauthClientId: '',
     oauthClientSecret: '',
+    envOAuthProviderId: '',
+    envOAuthCustomProvider: null,
+    envOAuthClientSecretSaved: false,
+    envOAuthManualToken: '',
   };
 }
 
@@ -859,6 +887,13 @@ export function patchCredentialFormValues(
   patch: Partial<CredentialFormValues>,
 ): CredentialFormValues {
   const next = { ...current, ...patch };
+  if (patch.authType !== undefined && patch.authType !== current.authType) {
+    next.oauthClientId = '';
+    next.oauthClientSecret = '';
+    next.envOAuthCustomProvider = null;
+    next.envOAuthProviderId = '';
+    next.envOAuthClientSecretSaved = false;
+  }
   if (next.token.trim()) {
     return next;
   }
@@ -866,7 +901,7 @@ export function patchCredentialFormValues(
 }
 
 export function parseCredentialAuthType(value: string): CredentialFormValues['authType'] {
-  if (value === 'environment_variable' || value === 'mcp_oauth' || value === 'static_bearer') {
+  if (value === 'environment_variable' || value === 'mcp_oauth' || value === 'static_bearer' || value === 'env_oauth') {
     return value;
   }
   return '';
@@ -899,10 +934,22 @@ export function credentialDisplayName(values: CredentialFormValues): string {
   if (values.authType === 'environment_variable') {
     return 'Environment variable';
   }
+  if (values.authType === 'env_oauth') {
+    return values.secretName.trim() || 'ENV OAuth credential';
+  }
   if (values.authType === 'static_bearer') {
     return 'Static bearer credential';
   }
   return 'Credential';
+}
+
+export function credentialCustomOAuthProvider(values: CredentialFormValues) {
+  if (values.envOAuthProviderId !== 'custom:inline' || !values.envOAuthCustomProvider) return undefined;
+  return {
+    ...values.envOAuthCustomProvider,
+    client_id: values.oauthClientId.trim(),
+    client_secret: values.oauthClientSecret.trim(),
+  };
 }
 
 export function credentialFormValues(credential?: VaultCredentialApiResponse): CredentialFormValues {
@@ -911,14 +958,20 @@ export function credentialFormValues(credential?: VaultCredentialApiResponse): C
   }
   const auth = objectRecord(credential.auth);
   const authType = parseExistingCredentialAuthType(typeof auth.type === 'string' ? auth.type : '');
-  const networking = authType === 'environment_variable' ? credentialNetworkingFromAuth(auth) : null;
-  const injection = authType === 'environment_variable' ? credentialInjectionLocationFromAuth(auth) : null;
+  const envBased = authType === 'environment_variable' || authType === 'env_oauth';
+  const networking = envBased ? credentialNetworkingFromAuth(auth) : null;
+  const injection = envBased ? credentialInjectionLocationFromAuth(auth) : null;
+  const customProvider = auth.custom_provider as CredentialFormValues['envOAuthCustomProvider'];
   return {
     ...emptyCredentialFormValues(),
     displayName: credential.display_name || '',
     authType,
     mcpServerUrl: typeof auth.mcp_server_url === 'string' ? auth.mcp_server_url : '',
     secretName: typeof auth.secret_name === 'string' ? auth.secret_name : '',
+    envOAuthProviderId: typeof auth.provider === 'string' ? auth.provider : '',
+    envOAuthClientSecretSaved: auth.has_client_secret === true,
+    envOAuthCustomProvider: customProvider ?? null,
+    oauthClientId: customProvider?.client_id ?? '',
     ...(networking ?? {}),
     ...(injection ?? {}),
   };
@@ -973,6 +1026,24 @@ export function credentialAuthBody(values: CredentialFormValues, mode: 'create' 
     }
     return body;
   }
+  if (values.authType === 'env_oauth') {
+    const accessToken = values.envOAuthManualToken.trim();
+    const body: Record<string, unknown> = {
+      type: 'env_oauth',
+      networking: credentialNetworkingBody(values),
+    };
+    if (mode === 'create') {
+      body.provider = values.envOAuthProviderId;
+      body.secret_name = values.secretName.trim();
+    }
+    const customProvider = credentialCustomOAuthProvider(values);
+    if (customProvider) body.custom_provider = customProvider;
+    if (accessToken) {
+      body.access_token = accessToken;
+      if (mode === 'update') body.expires_at = null;
+    }
+    return body;
+  }
   if (values.authType === 'mcp_oauth') {
     const accessToken = values.token.trim();
     const refresh = mode === 'create' ? credentialRefreshBody(values) : undefined;
@@ -992,6 +1063,10 @@ export function credentialAuthBody(values: CredentialFormValues, mode: 'create' 
     body.token = token;
   }
   return body;
+}
+
+function credentialEnvOAuthReady(values: CredentialFormValues): boolean {
+  return Boolean(values.envOAuthProviderId) && !credentialEnvHostsMissing(values) && Boolean(values.secretName.trim());
 }
 
 function credentialRefreshComplete(values: CredentialFormValues) {
@@ -1020,6 +1095,9 @@ export function credentialFormReady(values: CredentialFormValues, mode: 'create'
       return true;
     }
     return Boolean(values.secretName.trim() && values.secretValue.trim());
+  }
+  if (values.authType === 'env_oauth') {
+    return credentialEnvOAuthReady(values);
   }
   if (values.authType === 'static_bearer') {
     // Edit: token optional for the same sealed-secret reason (matches main canSubmit).
@@ -1054,6 +1132,9 @@ export function credentialAuthTypeLabel(authType: string, msg?: I18nMsg) {
     return msg
       ? msg('managedAgents.credentialVaults.credentialDialog.environmentVariable', 'Environment variable')
       : 'Environment variable';
+  }
+  if (authType === 'env_oauth') {
+    return msg ? msg('managedAgents.credentialVaults.credentialDialog.envOAuth', 'ENV OAuth') : 'ENV OAuth';
   }
   if (authType === 'mcp_oauth') {
     return msg ? msg('managedAgents.credentialVaults.credentialDialog.mcpOAuth', 'MCP OAuth') : 'MCP OAuth';
@@ -1208,6 +1289,15 @@ export function vaultCreatedAbsoluteLabel(
 }
 
 /** Map platform vault OAuth error_code wire values to localized user copy. */
+export function vaultOAuthStartErrorMessage(error: unknown, msg: I18nMsg): string {
+  const code =
+    error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code ?? '') : '';
+  if (code && code !== 'request_failed') {
+    return vaultOAuthErrorMessage(code, msg);
+  }
+  return errorMessage(error);
+}
+
 export function vaultOAuthErrorMessage(errorCode: string, msg: I18nMsg): string {
   switch (errorCode.trim()) {
     case 'already_exists':
@@ -1225,10 +1315,50 @@ export function vaultOAuthErrorMessage(errorCode: string, msg: I18nMsg): string 
         'managedAgents.credentialVaults.credentialDialog.oauthError.tokenExchangeFailed',
         'OAuth token exchange failed. Try connecting again.',
       );
+    case 'credential_save_failed':
+      return msg(
+        'managedAgents.credentialVaults.credentialDialog.envOAuthError.saveFailed',
+        'Could not save the credential. Start authorization again.',
+      );
+    case 'credential_limit_exceeded':
+      return msg(
+        'managedAgents.credentialVaults.credentialDialog.envOAuthError.limitExceeded',
+        'The vault credential limit has been reached. Remove a credential and authorize again.',
+      );
+    case 'credential_version_conflict':
+      return msg(
+        'managedAgents.credentialVaults.credentialDialog.envOAuthError.versionConflict',
+        'The credential changed. Refresh the list and authorize again.',
+      );
+    case 'credential_unavailable':
+      return msg(
+        'managedAgents.credentialVaults.credentialDialog.envOAuthError.unavailable',
+        'The vault or credential is no longer available. Refresh the list.',
+      );
     case 'verification_request_failed':
       return msg(
         'managedAgents.credentialVaults.credentialDialog.oauthError.verificationFailed',
         'OAuth verification failed. Check the MCP server URL and try again.',
+      );
+    case 'platform_oauth_provider_unavailable':
+      return msg(
+        'managedAgents.credentialVaults.credentialDialog.envOAuthError.providerUnavailable',
+        'This OAuth provider is unavailable. Contact a platform administrator or try again later.',
+      );
+    case 'flow_in_progress':
+      return msg(
+        'managedAgents.credentialVaults.credentialDialog.envOAuthError.flowInProgress',
+        'This authorization is already being completed in another window.',
+      );
+    case 'invalid_request':
+      return msg(
+        'managedAgents.credentialVaults.credentialDialog.envOAuthError.invalidRequest',
+        'The authorization request was rejected. Check the credential details and try again.',
+      );
+    case 'credential_key_conflict':
+      return msg(
+        'managedAgents.credentialVaults.credentialDialog.envOAuthError.credentialKeyConflict',
+        'A credential with this variable name already exists in the vault.',
       );
     default:
       return msg(
@@ -1238,40 +1368,21 @@ export function vaultOAuthErrorMessage(errorCode: string, msg: I18nMsg): string 
   }
 }
 
-export function columnWidth(section: ManagedEntitySection, column: string) {
+export function columnWidth(_section: ManagedEntitySection, column: string) {
   if (!column) {
-    return 'w-[48px]';
-  }
-  if (section === 'sessions') {
-    switch (column) {
-      case 'ID':
-        return 'w-[180px]';
-      case 'Status':
-        return 'w-[130px]';
-      case 'Agent':
-        return 'w-[160px]';
-      case 'Tokens in / out':
-        return 'w-[140px]';
-      case 'Cost':
-        return 'w-[130px]';
-      case 'Created':
-        return 'w-[160px]';
-    }
+    return dataTableCheckboxColumnClassName;
   }
   if (column === 'ID') {
-    return 'w-[190px]';
+    return dataTableIdColumnClassName;
   }
-  if (column === 'Status') {
-    return 'w-[120px]';
+  if (column === 'Name') {
+    return dataTablePrimaryColumnClassName;
+  }
+  if (column === 'Tokens in / out' || column === 'Cost') {
+    return dataTableNumericColumnClassName;
   }
   if (column === 'Created' || column === 'Updated at') {
-    return 'w-[150px]';
+    return dataTableTimeColumnClassName;
   }
-  if (section === 'deployments' && column === 'Agent') {
-    return 'w-[220px]';
-  }
-  if (column === 'Type' || column === 'Trigger') {
-    return 'w-[120px]';
-  }
-  return '';
+  return dataTableMetaColumnClassName;
 }

@@ -33,11 +33,13 @@ function GitInputField({ label, error, ...props }: ComponentProps<typeof Input> 
 export function GitRepositoryFields({
   resource,
   index,
+  tokenConfigured = false,
   onChange,
   onRemove,
 }: {
   resource: GitRepositoryResourceFormValue;
   index: number;
+  tokenConfigured?: boolean;
   onChange: (resource: GitRepositoryResourceFormValue) => void;
   onRemove: () => void;
 }) {
@@ -74,13 +76,13 @@ export function GitRepositoryFields({
           type="url"
           required
           value={resource.url}
-          placeholder="https://github.com/owner/repo"
+          placeholder="https://github.com/owner/repo.git"
           onChange={(event) => patch({ url: event.target.value })}
           error={
             resource.url && !gitResourceURLValid(resource.url)
               ? msg(
                   'managedAgents.git.urlError',
-                  'Enter an HTTPS repository URL without credentials, query parameters, or a fragment.',
+                  'Enter an HTTPS repository URL ending in .git without credentials, query parameters, or a fragment.',
                 )
               : undefined
           }
@@ -90,7 +92,9 @@ export function GitRepositoryFields({
           type="password"
           autoComplete="new-password"
           value={resource.authorizationToken}
-          placeholder="ghp_xxxxxxxxxxxxxxxxxxxx"
+          placeholder={
+            tokenConfigured ? msg('managedAgents.git.keepToken', '已配置，留空保持不变') : 'ghp_xxxxxxxxxxxxxxxxxxxx'
+          }
           maxLength={8192}
           onChange={(event) => patch({ authorizationToken: event.target.value })}
         />

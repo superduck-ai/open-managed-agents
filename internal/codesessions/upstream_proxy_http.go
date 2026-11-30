@@ -11,6 +11,8 @@ import (
 	"golang.org/x/net/websocket"
 )
 
+const sessionIDHeader = "X-OMA-Session-ID"
+
 func (h *Handler) serveUpstreamProxyHTTP(connection *websocket.Conn, identity upstreamProxyIdentity, token string, first []byte) {
 	stream := newUpstreamProxyChunkConn(connection)
 	stream.readBuffer = first
@@ -36,6 +38,11 @@ func (h *Handler) forwardUpstreamProxyHTTP(w http.ResponseWriter, request *http.
 	}
 	if request.Method == http.MethodConnect || request.URL.Scheme != "http" || request.URL.Host == "" || !strings.EqualFold(request.Host, request.URL.Host) {
 		http.Error(w, "Invalid HTTP proxy target", http.StatusBadRequest)
+		return
+	}
+	if request.URL.Host == "oma.internal" && request.URL.Path == "/oauth" && request.URL.RawQuery == "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+		h.handleSandboxOAuth(w, request)
 		return
 	}
 	policy, err := h.loadUpstreamPolicyContext(request.Context(), identity)
@@ -74,6 +81,7 @@ func (h *Handler) forwardUpstreamProxyHTTP(w http.ResponseWriter, request *http.
 		Rewrite: func(proxyRequest *httputil.ProxyRequest) {
 			proxyRequest.Out.Header.Del("Proxy-Authorization")
 			proxyRequest.Out.Header.Del("Proxy-Connection")
+			proxyRequest.Out.Header.Set(sessionIDHeader, identity.publicSessionID)
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			http.Error(w, "HTTP proxy request failed", http.StatusBadGateway)

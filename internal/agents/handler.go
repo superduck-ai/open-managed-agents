@@ -25,13 +25,16 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpnames"
+	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 
 	"github.com/go-chi/chi/v5"
 )
 
 const (
-	maxAgentBodySize = 4 << 20
+	maxAgentBodySize                         = 4 << 20
+	maxQuickstartPackageMetadataBytes        = 1 << 20
+	quickstartEnvironmentPackagesMetadataKey = "quickstart_environment_packages"
 )
 
 var (
@@ -827,7 +830,7 @@ func (h *Handler) normalizeConfiguredModel(
 	if err != nil {
 		return normalizedAgentModel{}, err
 	}
-	canonicalID, err := llmproviders.CanonicalModelID(ctx, h.db, organizationUUID, workspaceUUID, model.ID)
+	canonicalID, err := llmproviders.CanonicalModelID(ctx, h.db, organizationUUID, model.ID)
 	if errors.Is(err, llmproviders.ErrModelNotConfigured) {
 		return normalizedAgentModel{}, fmt.Errorf("model %q is not configured for this workspace", model.ID)
 	}
@@ -902,6 +905,12 @@ func validateMetadata(metadata map[string]string) error {
 	for key, value := range metadata {
 		if key == "" || len(key) > 64 {
 			return errors.New("metadata keys must be between 1 and 64 characters")
+		}
+		if key == quickstartEnvironmentPackagesMetadataKey {
+			if len(value) > maxQuickstartPackageMetadataBytes {
+				return errors.New("quickstart_environment_packages metadata must be at most 1048576 bytes")
+			}
+			continue
 		}
 		if len(value) > 512 {
 			return errors.New("metadata values must be at most 512 characters")
@@ -1050,7 +1059,7 @@ func normalizeAgentToolConfigs(value any, defaultPolicy string) ([]map[string]an
 	}
 	allowed := map[string]struct{}{
 		"ask_user_question": {}, "bash": {}, "edit": {}, "glob": {}, "grep": {},
-		"read": {}, "web_fetch": {}, "web_search": {}, "write": {},
+		"read": {}, "web_fetch": {}, "web_search": {}, "write": {}, sessionports.ToolName: {},
 	}
 	normalized := make([]map[string]any, 0, len(configs))
 	seen := map[string]struct{}{}
@@ -1071,7 +1080,7 @@ func normalizeAgentToolConfigs(value any, defaultPolicy string) ([]map[string]an
 		if err != nil {
 			return nil, err
 		}
-		entry := map[string]any{"enabled": enabled, "name": name, "permission_policy": policy}
+		entry := map[string]any{"enabled": enabled, "name": name, "type": name, "permission_policy": policy}
 		if name == "web_search" || name == "web_fetch" {
 			raw, err := json.Marshal(config)
 			if err != nil {
@@ -1092,6 +1101,7 @@ func normalizeAgentToolConfigs(value any, defaultPolicy string) ([]map[string]an
 		normalized = append(normalized, map[string]any{
 			"enabled":           false,
 			"name":              "ask_user_question",
+			"type":              "ask_user_question",
 			"permission_policy": map[string]string{"type": "always_allow"},
 		})
 	}

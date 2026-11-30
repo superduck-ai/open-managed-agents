@@ -16,7 +16,7 @@ import { defaultWorkspace, type Workspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
 import { consoleResourceListLimit } from '../../shared/console-list';
 import { resetTestDom } from '../../test/setup';
-import { BatchesPage, DashboardPage, FilesPage, SkillDetailPage, SkillsPage } from './DashboardPage';
+import { BatchesPage, DashboardPage, FilesPage, SkillsPage } from './DashboardPage';
 
 const testingLibrary = await import('@testing-library/react');
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
@@ -37,72 +37,91 @@ afterEach(() => {
 });
 
 describe('Dashboard i18n', () => {
-  test.each(['en', 'zh-CN'] as const)(
-    'prioritizes workspace resource links instead of static financial and model examples in %s',
-    (locale) => {
-      resetTestDom('https://oma.duck.ai/dashboard');
-      renderDashboardPage(<DashboardPage section="dashboard" />, { id: 'wrkspc_team', name: 'Team' }, locale);
-      for (const [label, path] of [
-        [locale === 'en' ? /^Agents/ : /^智能体/, 'agents'],
-        [locale === 'en' ? /^Sessions/ : /^会话/, 'sessions'],
-        [locale === 'en' ? /^LLM models/ : /^LLM 模型/, 'llm-models'],
-        [locale === 'en' ? /^Environments/ : /^环境/, 'environments'],
-        [locale === 'en' ? /^Credential vaults/ : /^凭据保险库/, 'vaults'],
-      ] as const) {
-        expect(screen.getByRole('link', { name: label }).getAttribute('href')).toBe(`/workspaces/wrkspc_team/${path}`);
-      }
-      expect(
-        screen.getByRole('link', { name: locale === 'en' ? 'Create agent' : '创建智能体' }).getAttribute('href'),
-      ).toBe('/workspaces/wrkspc_team/agents/new');
-      expect(screen.getByText('Team')).toBeTruthy();
-      expect(screen.queryByText('Fable 5')).toBeNull();
-      expect(screen.queryByText('$1.00')).toBeNull();
-      expect(screen.queryByText(/\$500/)).toBeNull();
-      expect(screen.queryByText(locale === 'en' ? 'Credit balance' : '信用余额')).toBeNull();
-      expect(screen.queryByText(locale === 'en' ? 'Example models' : '模型示例')).toBeNull();
-    },
-  );
-
-  test('renders dashboard and playground chrome in Chinese', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default');
-    const dashboard = renderDashboardPage(<DashboardPage section="dashboard" />, undefined, 'zh-CN');
-
-    await waitFor(() => expect(document.documentElement.lang).toBe('zh-CN'));
-    expect(screen.getByRole('heading', { name: '概览' })).toBeTruthy();
-    expect(screen.getByText('默认')).toBeTruthy();
-    expect(screen.queryByText('Default')).toBeNull();
-    const getApiKey = screen.getByRole('link', { name: '获取 API 密钥' });
-    expect(getApiKey.getAttribute('href')).toBe('/settings/workspaces/default/keys');
-    expect(getApiKey.dataset.slot).toBe('button');
-    const docsLink = screen.getByRole('link', { name: '查看文档' });
-    expect(docsLink.getAttribute('href')).toBe('https://oma.mintlifysite.com/docs/zh/overview');
-    expect(screen.getByRole('link', { name: '创建智能体' }).dataset.slot).toBe('button');
-    expect(screen.getByRole('heading', { name: '智能体' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: '会话' })).toBeTruthy();
-    expect(screen.getByRole('heading', { name: '工作区资源' })).toBeTruthy();
-
-    dashboard.unmount();
-
-    renderDashboardPage(<DashboardPage section="playground" />, undefined, 'zh-CN');
-
-    expect(screen.getByRole('heading', { name: 'Playground' })).toBeTruthy();
-    expect(screen.getByText('Playground 尚未接入模型服务。')).toBeTruthy();
-    expect(screen.queryByRole('combobox')).toBeNull();
-    expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.queryByRole('button', { name: '发送' })).toBeNull();
-    expect(screen.getByRole('link', { name: '打开工作台' }).getAttribute('href')).toBe('/workbench');
+  test.each(['en', 'zh-CN'] as const)('loads scoped overview data and localized links in %s', async (locale) => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    const requests = mockOverview();
+    renderDashboardPage(<DashboardPage section="dashboard" />, { id: 'wrkspc_team', name: 'Team' }, locale);
+    expect(
+      await screen.findByRole('heading', { name: locale === 'en' ? 'Agent activity' : '智能体运行情况' }),
+    ).toBeTruthy();
+    expect(screen.getByText('Team')).toBeTruthy();
+    expect(screen.getByRole('link', { name: locale === 'en' ? 'Sessions' : '会话数' }).getAttribute('href')).toBe(
+      '/workspaces/wrkspc_team/sessions',
+    );
+    expect(screen.getByRole('link', { name: locale === 'en' ? 'Skills' : '技能' }).getAttribute('href')).toBe(
+      `https://oma.mintlifysite.com/docs/${locale === 'en' ? 'en' : 'zh'}/skills`,
+    );
+    expect(requests[0]?.url).toContain('/api/organizations/org_test_uuid/workspaces/wrkspc_team/overview?');
+    expect(requests[0]?.workspace).toBe('wrkspc_team');
+    expect(screen.queryByRole('dialog')).toBeNull();
+    const table = screen.getByRole('table');
+    expect(within(table).getByText('1').closest('button')).toBeNull();
   });
 
-  test('links the English dashboard to the corresponding OMA documentation pages', () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default');
-    renderDashboardPage(<DashboardPage section="dashboard" />);
+  test('shows unavailable data on failure and retries the real query', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    let calls = 0;
+    mockOverview(() => (++calls === 1 ? new Response('{}', { status: 500 }) : overviewFixture()));
+    renderDashboardPage(<DashboardPage section="dashboard" />, undefined, 'zh-CN');
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.queryByRole('table')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    expect(await screen.findByRole('table')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 
-    expect(screen.getByRole('link', { name: 'Explore docs' }).getAttribute('href')).toBe(
-      'https://oma.mintlifysite.com/docs/en/overview',
+  test('does not suggest creating a first agent when agents exist outside the period', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    mockOverview(() => ({
+      ...overviewFixture(),
+      agent_count: 1,
+      session_count: 0,
+      failed_session_count: 0,
+      active_agent_count: 0,
+      daily: [],
+      agents: [],
+    }));
+    renderDashboardPage(<DashboardPage section="dashboard" />, undefined, 'zh-CN');
+    expect(await screen.findByRole('heading', { name: '当前时段暂无运行记录' })).toBeTruthy();
+    expect(screen.queryByText('创建你的第一个智能体')).toBeNull();
+    expect(screen.getByRole('link', { name: '查看智能体' }).getAttribute('href')).toBe('/workspaces/default/agents');
+  });
+
+  test('collapses empty session activity chart into a compact strip during cold start', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    mockOverview(() => ({
+      ...overviewFixture(),
+      agent_count: 0,
+      session_count: 0,
+      failed_session_count: 0,
+      active_agent_count: 0,
+      daily: [],
+      agents: [],
+    }));
+    renderDashboardPage(<DashboardPage section="dashboard" />, undefined, 'zh-CN');
+    expect(await screen.findByText('创建你的第一个智能体')).toBeTruthy();
+    const activitySection = screen.getByRole('region', { name: '会话趋势' });
+    expect(activitySection.textContent).toContain('暂无会话数据');
+    expect(screen.queryByLabelText('趋势智能体')).toBeNull();
+  });
+
+  test('replaces data when the workspace changes', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+    const requests = mockOverview();
+    const view = renderDashboardPage(<DashboardPage section="dashboard" />);
+    await screen.findByRole('table');
+    view.rerenderWorkspace({ id: 'wrkspc_other', name: 'Other' });
+    await waitFor(() =>
+      expect(requests.some((request) => request.url.includes('/workspaces/wrkspc_other/overview?'))).toBe(true),
     );
-    expect(screen.getByRole('link', { name: /^LLM models/ }).getAttribute('href')).toBe(
-      '/workspaces/default/llm-models',
-    );
+    expect(screen.getByText('Other')).toBeTruthy();
+  });
+
+  test('renders disconnected playground chrome in Chinese', () => {
+    resetTestDom('https://oma.duck.ai/playground');
+    renderDashboardPage(<DashboardPage section="playground" />, undefined, 'zh-CN');
+    expect(screen.getByRole('heading', { name: 'Playground' })).toBeTruthy();
+    expect(screen.queryByRole('textbox')).toBeNull();
   });
 
   test('renders files, skills, and batches empty states in Chinese', async () => {
@@ -136,9 +155,8 @@ describe('Dashboard i18n', () => {
     const skills = renderSkillsPage(undefined, 'zh-CN');
 
     expect(await screen.findByRole('heading', { name: '技能' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: '创建技能' })).toBeTruthy();
-    expect(screen.getByRole('region', { name: '技能列表' })).toBeTruthy();
-    expect(await screen.findByText('还没有技能')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '导入技能' })).toBeTruthy();
+    expect(await screen.findByText('没有匹配的技能')).toBeTruthy();
     expect(screen.queryByRole('columnheader', { name: 'ID' })).toBeNull();
 
     skills.unmount();
@@ -229,17 +247,7 @@ describe('Dashboard i18n', () => {
     expect(api.requests[0]?.headers.get('x-workspace-id')).toBe(defaultWorkspace.id);
   });
 
-  test('uses shared cards for available dashboard resources and an empty state for disconnected usage', () => {
-    resetTestDom('https://oma.duck.ai/dashboard');
-    const dashboard = renderDashboardPage(<DashboardPage section="dashboard" />);
-
-    for (const label of ['Agents', 'LLM models']) {
-      const card = screen.getByText(label).closest('[data-slot="card"]') as HTMLElement | null;
-      expect(card).toBeTruthy();
-      expect(card?.className.includes('surface-card')).toBe(false);
-    }
-
-    dashboard.unmount();
+  test('uses an empty state for disconnected usage', () => {
     resetTestDom('https://oma.duck.ai/claude-code/usage');
     renderDashboardPage(<DashboardPage section="claude-code-usage" />);
 
@@ -492,7 +500,7 @@ describe('Files page', () => {
       expect(screen.getByText(heading)).toBeTruthy();
     }
     expect(screen.getByText('321 B')).toBeTruthy();
-    expect(screen.getByText('file_...23456789')).toBeTruthy();
+    expect(screen.getByText('file_abc123456789')).toBeTruthy();
     expect(screen.queryByRole('link', { name: /View Docs/i })).toBeNull();
     expect(screen.queryByText('Copy the template below to upload your first file:')).toBeNull();
 
@@ -708,853 +716,304 @@ describe('Files page', () => {
 });
 
 describe('Skills page', () => {
-  for (const kind of ['skill', 'version'] as const) {
-    test(`protects pending ${kind} deletion and preserves the failed confirmation through cancellation`, async () => {
-      resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-      const skill = {
-        id: 'skill_confirm',
-        type: 'skill',
-        display_title: 'Research delete target',
-        latest_version: '1',
-        source: 'custom',
-        created_at: '2026-10-25T00:00:00Z',
-        updated_at: '2026-10-25T00:00:00Z',
-      };
-      mockSkillsApi((url) =>
-        url.includes('/versions?')
-          ? {
-              data: [
-                {
-                  id: 'version_confirm',
-                  type: 'skill_version',
-                  skill_id: skill.id,
-                  version: '1',
-                  name: skill.display_title,
-                  directory: 'research',
-                  description: 'Research notes',
-                  created_at: skill.created_at,
-                },
-              ],
-              has_more: false,
-            }
-          : url.includes('/skill_confirm?')
-            ? skill
-            : { data: [skill], has_more: false },
-      );
-      const fetchApi = globalThis.fetch;
-      let deleteCalls = 0;
-      let finishDelete: (response: Response) => void = () => {};
-      globalThis.fetch = ((input, init) => {
-        if (init?.method === 'DELETE') {
-          deleteCalls++;
-          return new Promise<Response>((resolve) => {
-            finishDelete = resolve;
-          });
-        }
-        return fetchApi(input, init);
-      }) as typeof fetch;
-      if (kind === 'version') {
-        renderSkillDetailPage(skill.id);
-        fireEvent.click(await screen.findByRole('button', { name: 'Delete version 1', exact: true }));
-      } else {
-        renderSkillsPage();
-        fireEvent.click(await screen.findByRole('button', { name: 'Actions', exact: true }));
-        fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete', exact: true }));
-      }
-      const dialog = await screen.findByRole('alertdialog', {
-        name: kind === 'skill' ? 'Delete skill?' : 'Delete version?',
-      });
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Delete', exact: true }));
-      await waitFor(() => expect(deleteCalls).toBe(1));
-      expect(within(dialog).getByRole('button', { name: 'Cancel', exact: true })).toHaveProperty('disabled', true);
-      fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
-      expect(screen.getByRole('alertdialog')).toBe(dialog);
-      await act(async () =>
-        finishDelete(Response.json({ error: { message: 'Delete could not complete' } }, { status: 503 })),
-      );
-      await within(dialog).findByText('Delete could not complete');
-      expect(document.activeElement).toBe(within(dialog).getByRole('alert'));
-      expect(within(dialog).getByText(kind === 'skill' ? skill.display_title : '1', { exact: true })).toBeTruthy();
-      fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel', exact: true }));
-      expect(dialog.hasAttribute('data-closed')).toBe(true);
-      expect(dialog.textContent).toContain('Delete could not complete');
-      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-      expect(deleteCalls).toBe(1);
+  const custom = {
+    id: 'skill_demo',
+    type: 'skill',
+    display_title: 'Research notes',
+    latest_version: '1',
+    source: 'custom',
+    icon_key: 'blocks',
+    description: 'Research reports and notes',
+    created_at: '2026-11-01T00:00:00Z',
+    updated_at: '2026-11-01T00:00:00Z',
+  };
+  const builtin = { ...custom, id: 'docx', display_title: 'Word documents', source: 'anthropic' };
+  const catalog = { data: [builtin, custom], total_count: 2, counts: { all: 2, builtin: 1, custom: 1 } };
+  function fixture() {
+    return mockSkillsApi((url) => {
+      if (url.startsWith('/api/console/') && url.includes('/skills?')) return catalog;
+      throw new Error(`Unexpected request: ${url}`);
     });
   }
-
-  test('renders skills in the platform list shape and opens the query-param drawer', async () => {
+  test('failed deletion keeps the confirmation and prevents duplicate submissions', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const clipboardWrite = mock(async (_value: string) => undefined);
-    Object.defineProperty(globalThis.navigator, 'clipboard', {
-      value: { writeText: clipboardWrite },
-      configurable: true,
-    });
-    const requests = mockSkillsApi((url) => {
-      if (url === '/v1/skills/skill_emoji?beta=true') {
-        return {
-          id: 'skill_emoji',
-          type: 'skill',
-          display_title: 'emoji-translator',
-          latest_version: '20260708',
-          source: 'custom',
-          created_at: new Date(Date.now() - 120_000).toISOString(),
-          updated_at: new Date(Date.now() - 60_000).toISOString(),
-        };
-      }
-      if (url === '/v1/skills/skill_emoji/versions?beta=true&limit=50') {
-        return {
-          data: [
-            {
-              id: 'skillver_emoji',
-              type: 'skill_version',
-              description: 'This skill should be used when the user asks to turn this into emojis.',
-              directory: 'emoji-translator',
-              name: 'emoji-translator',
-              skill_id: 'skill_emoji',
-              version: '20260708',
-              created_at: new Date(Date.now() - 60_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      if (url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}`) {
-        return {
-          data: [
-            {
-              id: 'skill_emoji',
-              type: 'skill',
-              display_title: 'emoji-translator',
-              latest_version: '20260708',
-              source: 'custom',
-              created_at: new Date(Date.now() - 120_000).toISOString(),
-              updated_at: new Date(Date.now() - 60_000).toISOString(),
-            },
-            {
-              id: 'xlsx',
-              type: 'skill',
-              display_title: 'xlsx',
-              latest_version: '20260203',
-              source: 'anthropic',
-              created_at: new Date(Date.now() - 240_000).toISOString(),
-              updated_at: new Date(Date.now() - 240_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
-
+    fixture();
+    const fetchApi = globalThis.fetch;
+    let finish: (response: Response) => void = () => {};
+    let calls = 0;
+    globalThis.fetch = ((input, init) =>
+      init?.method === 'DELETE'
+        ? (calls++,
+          new Promise<Response>((resolve) => {
+            finish = resolve;
+          }))
+        : fetchApi(input, init)) as typeof fetch;
     renderSkillsPage();
-
-    expect(await screen.findByRole('heading', { name: 'Skills' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: /Create skill/i })).toBeTruthy();
-    expect(await screen.findByRole('columnheader', { name: 'ID' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'Name' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'Source' })).toBeTruthy();
-    expect(screen.getByRole('columnheader', { name: 'Latest version' })).toBeTruthy();
-    expect(await screen.findByText('emoji-translator')).toBeTruthy();
-    expect(screen.getAllByText('xlsx').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('Custom')).toBeTruthy();
-    expect(screen.getByText('Anthropic')).toBeTruthy();
-    expect(screen.getByText('Jul 8, 2026')).toBeTruthy();
-    expect(screen.getByText('Feb 3, 2026')).toBeTruthy();
-    expect(screen.getAllByRole('button', { name: 'Actions' })).toHaveLength(1);
-    expect(requests[0]?.url).toBe(`/v1/skills?beta=true&limit=${consoleResourceListLimit}`);
-    expect(requests[0]?.headers.get('anthropic-beta')).toBe('skills-2025-10-02');
-    expect(requests[0]?.headers.get('x-workspace-id')).toBe('default');
-
-    const copyButton = screen.getByRole('button', { name: 'Copy skill_emoji' });
-    fireEvent.mouseEnter(copyButton);
-    expect(screen.queryByText('Copy')).toBeNull();
-    fireEvent.click(copyButton);
-
-    await waitFor(() => expect(clipboardWrite).toHaveBeenCalledWith('skill_emoji'));
-    expect(new URL(window.location.href).searchParams.get('skill')).toBeNull();
-
-    fireEvent.click(screen.getByText('emoji-translator'));
-
-    expect(
-      await screen.findByText('This skill should be used when the user asks to turn this into emojis.'),
-    ).toBeTruthy();
-    expect(new URL(window.location.href).searchParams.get('skill')).toBe('skill_emoji');
-    expect(
-      requests.find((request) => request.url === '/v1/skills/skill_emoji?beta=true')?.headers.get('x-workspace-id'),
-    ).toBe('default');
-    expect(
-      requests
-        .find((request) => request.url === '/v1/skills/skill_emoji/versions?beta=true&limit=50')
-        ?.headers.get('x-workspace-id'),
-    ).toBe('default');
-  });
-
-  test('refetches skills when the active workspace changes', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const requests = mockSkillsApi((_url, headers) => {
-      const workspaceId = headers.get('x-workspace-id');
-      const skillId = workspaceId === 'wrkspc_alt' ? 'alt-skill' : 'default-skill';
-      return {
-        data: [
-          {
-            id: skillId,
-            type: 'skill',
-            display_title: skillId,
-            latest_version: '20260708',
-            source: 'custom',
-            created_at: new Date(Date.now() - 120_000).toISOString(),
-            updated_at: new Date(Date.now() - 120_000).toISOString(),
-          },
-        ],
-        has_more: false,
-        next_page: null,
-      };
-    });
-
-    const rendered = renderSkillsPage({ id: 'default', name: 'Default' });
-
-    expect((await screen.findAllByText('default-skill')).length).toBeGreaterThanOrEqual(1);
-
-    window.history.pushState(null, '', 'https://oma.duck.ai/workspaces/wrkspc_alt/skills');
-    rendered.rerenderWorkspace({ id: 'wrkspc_alt', name: 'Alt' });
-
-    expect((await screen.findAllByText('alt-skill')).length).toBeGreaterThanOrEqual(1);
-    expect(screen.queryByText('default-skill')).toBeNull();
-    expect(requests.map((request) => request.headers.get('x-workspace-id'))).toContain('default');
-    expect(requests.map((request) => request.headers.get('x-workspace-id'))).toContain('wrkspc_alt');
-  });
-
-  test('uses the next_page cursor when moving to the next skills page', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const requests = mockSkillsApi((url) => {
-      if (url.includes('page=cursor_two')) {
-        return {
-          data: [
-            {
-              id: 'product-self-knowledge',
-              type: 'skill',
-              display_title: 'product-self-knowledge',
-              latest_version: '20260622',
-              source: 'anthropic',
-              created_at: new Date(Date.now() - 240_000).toISOString(),
-              updated_at: new Date(Date.now() - 240_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      return {
-        data: [
-          {
-            id: 'frontend-design',
-            type: 'skill',
-            display_title: 'frontend-design',
-            latest_version: '20260203',
-            source: 'anthropic',
-            created_at: new Date(Date.now() - 120_000).toISOString(),
-            updated_at: new Date(Date.now() - 120_000).toISOString(),
-          },
-        ],
-        has_more: true,
-        next_page: 'cursor_two',
-      };
-    });
-
-    renderSkillsPage();
-
-    expect((await screen.findAllByText('frontend-design')).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByLabelText('Page 1')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
-
-    expect((await screen.findAllByText('product-self-knowledge')).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByLabelText('Page 2')).toBeTruthy();
-    expect(
-      requests.some(
-        (request) => request.url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}&page=cursor_two`,
-      ),
-    ).toBe(true);
-    expect((screen.getByRole('button', { name: 'Previous page' }) as HTMLButtonElement).disabled).toBe(false);
-
-    fireEvent.click(screen.getByRole('button', { name: 'Previous page' }));
-
-    expect((await screen.findAllByText('frontend-design')).length).toBeGreaterThanOrEqual(1);
-    await waitFor(() => expect(screen.queryAllByText('product-self-knowledge')).toHaveLength(0));
-    expect((screen.getByRole('button', { name: 'Previous page' }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  test('disables skills next pagination without a next_page cursor', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const requests = mockSkillsApi(() => ({
-      data: [
-        {
-          id: 'frontend-design',
-          type: 'skill',
-          display_title: 'frontend-design',
-          latest_version: '20260203',
-          source: 'anthropic',
-          created_at: new Date(Date.now() - 120_000).toISOString(),
-          updated_at: new Date(Date.now() - 120_000).toISOString(),
-        },
-      ],
-      has_more: true,
-      next_page: null,
-    }));
-
-    renderSkillsPage();
-
-    expect((await screen.findAllByText('frontend-design')).length).toBeGreaterThanOrEqual(1);
-    const next = screen.getByRole('button', { name: 'Next page' }) as HTMLButtonElement;
-    expect(next.disabled).toBe(true);
-    expect((screen.getByRole('button', { name: 'Previous page' }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.click(next);
-    expect(requests).toHaveLength(1);
-  });
-
-  test('blocks dismissal during a skill upload and keeps the selection after failure', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    mockSkillsApi(() => ({ data: [], has_more: false, next_page: null }));
-    const mockedFetch = globalThis.fetch;
-    let uploadCalls = 0;
-    let finishRequest: (response: Response) => void = () => {};
-    globalThis.fetch = (input, init) =>
-      init?.method === 'POST'
-        ? new Promise<Response>((resolve) => {
-            uploadCalls++;
-            finishRequest = resolve;
-          })
-        : mockedFetch(input, init);
-    renderSkillsPage();
-    fireEvent.click(await screen.findByRole('button', { name: 'Create skill' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Create skill' });
-    const file = new File(['example archive bytes'], 'research.zip', { type: 'application/zip' });
-    fireEvent.change(dialog.querySelector('input[type="file"]')!, { target: { files: [file] } });
-    await within(dialog).findByText('research.zip');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Create skill', exact: true }));
-    await waitFor(() =>
-      expect(within(dialog).getByRole('button', { name: 'Close' }).hasAttribute('disabled')).toBe(true),
-    );
-    expect(within(dialog).getByRole('button', { name: 'Cancel' }).hasAttribute('disabled')).toBe(true);
-    expect(within(dialog).getByRole('button', { name: 'Remove upload' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.click(await screen.findByRole('button', { name: 'More actions for Research notes' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Delete skill', exact: true }));
+    const dialog = await screen.findByRole('alertdialog', { name: 'Delete skill?' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete', exact: true }));
+    await waitFor(() => expect(calls).toBe(1));
     fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
-    expect(screen.getByRole('dialog')).toBe(dialog);
-    finishRequest(Response.json({ error: { type: 'api_error', message: 'Example upload failed' } }, { status: 500 }));
-    await within(dialog).findByText('Example upload failed');
-    expect(within(dialog).getByText('research.zip')).toBeTruthy();
-    expect(within(dialog).getByRole('button', { name: 'Create skill', exact: true })).toHaveProperty('disabled', false);
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Create skill', exact: true }));
-    await waitFor(() => expect(uploadCalls).toBe(2));
-    finishRequest(Response.json({ error: { type: 'api_error', message: 'Second upload failed' } }, { status: 500 }));
-    await within(dialog).findByText('Second upload failed');
+    expect(screen.getByRole('alertdialog')).toBe(dialog);
+    await act(async () => finish(Response.json({ error: { message: 'Delete failed' } }, { status: 503 })));
+    expect(await within(dialog).findByText('Delete failed')).toBeTruthy();
     expect(document.activeElement).toBe(within(dialog).getByRole('alert'));
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    fireEvent.click(screen.getByRole('button', { name: 'Create skill' }));
-    expect(within(await screen.findByRole('dialog')).queryByText('research.zip')).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+    expect(calls).toBe(1);
   });
-
-  test('keeps a selected update package through cancellation and clears it before reopening', async () => {
+  test('cards keep built-ins read-only and expose update, download, icon and delete for custom skills', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    mockSkillsApi(() => ({
-      data: [
-        {
-          id: 'skill_cancel',
-          type: 'skill',
-          display_title: 'Research',
-          latest_version: '1',
-          source: 'custom',
-          created_at: '2026-10-25T00:00:00Z',
-          updated_at: '2026-10-25T00:00:00Z',
-        },
-      ],
-      has_more: false,
-    }));
+    fixture();
     renderSkillsPage();
-    fireEvent.click(await screen.findByRole('button', { name: 'Actions', exact: true }));
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Update', exact: true }));
-    const dialog = await screen.findByRole('dialog');
-    fireEvent.change(dialog.querySelector('input[type="file"]')!, {
-      target: { files: [new File(['zip bytes'], 'research.zip', { type: 'application/zip' })] },
-    });
-    await within(dialog).findByText('research.zip');
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel', exact: true }));
-    expect(dialog.hasAttribute('data-closed')).toBe(true);
-    expect(dialog.textContent).toContain('research.zip');
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    fireEvent.click(screen.getByRole('button', { name: 'Actions', exact: true }));
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'Update', exact: true }));
-    expect(within(await screen.findByRole('dialog')).queryByText('research.zip')).toBeNull();
+    expect(await screen.findByRole('button', { name: 'Word documents', exact: true })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'More actions for Word documents' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'More actions for Research notes' }));
+    expect(await screen.findByRole('menuitem', { name: 'Update skill', exact: true })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Change icon' })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Download skill', exact: true })).toBeTruthy();
+    expect(screen.getByRole('menuitem', { name: 'Delete skill', exact: true })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: /Copy|Version/ })).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
-
-  test('retries a failed version directory without showing a false empty description', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/skills/skill_versions');
-    let attempts = 0;
-    const skill = {
-      id: 'skill_versions',
-      type: 'skill',
-      display_title: 'Research',
-      latest_version: '1',
-      source: 'custom',
-      created_at: '2026-10-25T00:00:00Z',
-      updated_at: '2026-10-25T00:00:00Z',
-    };
-    const requests = mockSkillsApi((url) => {
-      if (url.includes('/versions?')) {
-        attempts++;
-        return attempts === 1
-          ? Response.json({ error: { message: 'Version directory unavailable' } }, { status: 503 })
-          : {
-              data: [
-                {
-                  id: 'version_1',
-                  type: 'skill_version',
-                  skill_id: skill.id,
-                  version: '1',
-                  name: 'Research',
-                  directory: 'research',
-                  description: 'Recovered version description',
-                  created_at: skill.created_at,
-                },
-              ],
-              has_more: false,
-            };
-      }
-      return url.includes('/skill_versions?') ? skill : { data: [skill], has_more: false };
-    });
-    renderSkillDetailPage(skill.id);
-    await screen.findByText('Version directory unavailable');
-    expect(screen.queryByText('No description provided.')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Close', exact: true })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry', exact: true }));
-    await screen.findByText('Recovered version description');
-    expect(attempts).toBe(2);
-    expect(requests.every((request) => request.method === 'GET')).toBe(true);
-  });
-
-  test('creates a skill from a single archive upload', async () => {
+  test('search and source filters reach the scoped catalog API and reset pagination', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const requests = mockSkillsApi((url) => {
-      if (url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}`) {
-        return { data: [], has_more: false, next_page: null };
-      }
-      if (url === '/v1/skills?beta=true') {
-        return {
-          id: 'skill_created',
-          display_title: 'emoji-translator',
-          latest_version: '20260708',
-          source: 'custom',
-          created_at: new Date(Date.now() - 10_000).toISOString(),
-          updated_at: new Date(Date.now() - 10_000).toISOString(),
-        };
-      }
-      if (url === '/v1/skills/skill_created?beta=true') {
-        return {
-          id: 'skill_created',
-          type: 'skill',
-          display_title: 'emoji-translator',
-          latest_version: '20260708',
-          source: 'custom',
-          created_at: new Date(Date.now() - 120_000).toISOString(),
-        };
-      }
-      if (url === '/v1/skills/skill_created/versions?beta=true&limit=50') {
-        return {
-          data: [
-            {
-              id: 'skillver_created',
-              type: 'skill_version',
-              description: 'created description',
-              directory: 'emoji-translator',
-              name: 'emoji-translator',
-              skill_id: 'skill_created',
-              version: '20260708',
-              created_at: new Date(Date.now() - 10_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
-
+    const requests = fixture();
     renderSkillsPage();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Create skill' }));
-    expect(await screen.findByText('Drag and drop a .zip, .skill file, or directory to upload')).toBeTruthy();
-    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-    const file = new File(['zip bytes'], 'emoji-translator.zip', { type: 'application/zip' });
-
-    fireEvent.change(input, { target: { files: [file] } });
-    expect(await screen.findByText('emoji-translator.zip')).toBeTruthy();
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Create skill' }));
-
-    await waitFor(() =>
-      expect(requests.some((request) => request.method === 'POST' && request.url === '/v1/skills?beta=true')).toBe(
-        true,
-      ),
-    );
-    const post = requests.find((request) => request.method === 'POST' && request.url === '/v1/skills?beta=true');
-    expect(post?.headers.get('x-workspace-id')).toBe('default');
-    const body = post?.body as FormData;
-    expect(body.get('display_title')).toBe('emoji-translator');
-    expect((body.get('files[]') as File).name).toBe('emoji-translator.zip');
-    await waitFor(() => expect(screen.queryByText('emoji-translator.zip')).toBeNull());
-    expect(new URL(window.location.href).searchParams.get('skill')).toBe('skill_created');
-  });
-
-  test('surfaces duplicate create errors without posting a new version', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const requests = mockSkillsApi((url) => {
-      if (url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}`) {
-        return {
-          data: [
-            {
-              id: 'skill_emoji',
-              type: 'skill',
-              display_title: 'emoji-translator',
-              latest_version: '20260708',
-              source: 'custom',
-              created_at: new Date(Date.now() - 120_000).toISOString(),
-              updated_at: new Date(Date.now() - 120_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      if (url === '/v1/skills?beta=true') {
-        return new Response(
-          JSON.stringify({
-            error: {
-              message:
-                'A custom skill named "emoji-translator" already exists. Use Update from that skill\'s actions menu to upload a new version.',
-              type: 'invalid_request_error',
-            },
-            type: 'error',
-          }),
-          {
-            status: 400,
-            headers: { 'Content-Type': 'application/json' },
-          },
-        );
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
-
-    renderSkillsPage();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Create skill' }));
-    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-    const file = new File(['zip bytes'], 'emoji-translator.zip', { type: 'application/zip' });
-
-    fireEvent.change(input, { target: { files: [file] } });
-    expect(await screen.findByText('emoji-translator.zip')).toBeTruthy();
-    expect(screen.queryByText(/already exists/)).toBeNull();
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Create skill' }));
-
-    await waitFor(() =>
-      expect(requests.some((request) => request.method === 'POST' && request.url === '/v1/skills?beta=true')).toBe(
-        true,
-      ),
-    );
-    expect(
-      requests.some(
-        (request) => request.method === 'POST' && request.url === '/v1/skills/skill_emoji/versions?beta=true',
-      ),
-    ).toBe(false);
-    const post = requests.find((request) => request.method === 'POST' && request.url === '/v1/skills?beta=true');
-    const body = post?.body as FormData;
-    expect(body.get('display_title')).toBe('emoji-translator');
-    expect((body.get('files[]') as File).name).toBe('emoji-translator.zip');
-    expect(await screen.findByText(/A custom skill named "emoji-translator" already exists/)).toBeTruthy();
-    expect(screen.getByText('emoji-translator.zip')).toBeTruthy();
-    expect(new URL(window.location.href).searchParams.get('skill')).toBeNull();
-  });
-
-  test('blocks empty skill archive uploads before posting', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const requests = mockSkillsApi((url) => {
-      if (url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}`) {
-        return {
-          data: [],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
-
-    renderSkillsPage();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Create skill' }));
-    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-    const file = new File([], 'emoji-translator.zip', { type: 'application/zip' });
-
-    fireEvent.change(input, { target: { files: [file] } });
-
-    expect(await screen.findByText('Skill package files cannot be empty.')).toBeTruthy();
-    expect(
-      (within(screen.getByRole('dialog')).getByRole('button', { name: 'Create skill' }) as HTMLButtonElement).disabled,
-    ).toBe(true);
-    expect(requests.some((request) => request.method === 'POST' && request.url === '/v1/skills?beta=true')).toBe(false);
-  });
-
-  test('updates a custom skill from the action menu', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const requests = mockSkillsApi((url) => {
-      if (url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}`) {
-        return {
-          data: [
-            {
-              id: 'skill_emoji',
-              type: 'skill',
-              display_title: 'emoji-translator',
-              latest_version: '20260708',
-              source: 'custom',
-              created_at: new Date(Date.now() - 120_000).toISOString(),
-              updated_at: new Date(Date.now() - 120_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      if (url === '/v1/skills/skill_emoji/versions?beta=true') {
-        return {
-          id: 'skillver_emoji_2',
-          type: 'skill_version',
-          description: 'updated',
-          directory: 'emoji-translator',
-          name: 'emoji-translator',
-          skill_id: 'skill_emoji',
-          version: '20260709',
-          created_at: new Date(Date.now() - 10_000).toISOString(),
-        };
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
-
-    renderSkillsPage();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Actions' }));
-    fireEvent.click(await screen.findByText('Update'));
-    expect(await screen.findByText('Update Skill')).toBeTruthy();
-    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
-    const file = new File(['zip bytes'], 'emoji-translator.zip', { type: 'application/zip' });
-    fireEvent.change(input, { target: { files: [file] } });
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Update' }));
-
+    fireEvent.click(await screen.findByRole('tab', { name: 'Custom 1' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Search skills' }), { target: { value: 'report' } });
     await waitFor(() =>
       expect(
         requests.some(
-          (request) => request.method === 'POST' && request.url === '/v1/skills/skill_emoji/versions?beta=true',
+          (request) =>
+            request.url.includes('source=custom') &&
+            request.url.includes('query=report') &&
+            request.url.includes('offset=0'),
         ),
       ).toBe(true),
     );
-    await waitFor(() => expect(screen.queryByText('Update Skill')).toBeNull());
-    expect(screen.queryByText('emoji-translator.zip')).toBeNull();
+  });
+  test('keeps cards while paging and searching, and cancels superseded searches', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
+    const pending: Array<{ signal?: AbortSignal | null; finish: (response: Response) => void }> = [];
+    globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const params = new URL(String(input), window.location.origin).searchParams;
+      if (params.get('offset') === '0' && !params.get('query')) return Response.json({ ...catalog, total_count: 24 });
+      return new Promise<Response>((finish) => pending.push({ signal: init?.signal, finish }));
+    }) as typeof fetch;
+    renderSkillsPage();
+    await screen.findByRole('button', { name: custom.display_title, exact: true });
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() => expect(pending).toHaveLength(1));
+    expect(screen.getByRole('button', { name: custom.display_title, exact: true })).toBeTruthy();
+    expect(screen.queryByText('Loading skills...')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty('disabled', true);
+    await act(async () => pending[0].finish(Response.json({ ...catalog, total_count: 24 })));
+    const search = screen.getByRole('textbox', { name: 'Search skills' });
+    fireEvent.change(search, { target: { value: 'first' } });
+    await waitFor(() => expect(pending).toHaveLength(2));
+    expect(screen.getByRole('button', { name: custom.display_title, exact: true })).toBeTruthy();
+    fireEvent.change(search, { target: { value: 'second' } });
+    await waitFor(() => expect(pending).toHaveLength(3));
+    expect(pending[1].signal?.aborted).toBe(true);
+    await act(async () => pending[2].finish(Response.json({ ...catalog, data: [], total_count: 0 })));
+    expect(await screen.findByText('No matching skills')).toBeTruthy();
+    await act(async () => pending[1].finish(Response.json(catalog)));
+    expect(screen.queryByRole('button', { name: custom.display_title, exact: true })).toBeNull();
   });
 
-  test('deletes a custom skill atomically from the skill endpoint', async () => {
+  test('does not retain cards from the previous workspace while the new catalog loads', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/skills');
-    const requests = mockSkillsApi((url) => {
-      if (url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}`) {
-        return {
-          data: [
-            {
-              id: 'skill_emoji',
-              type: 'skill',
-              display_title: 'emoji-translator',
-              latest_version: '20260708',
-              source: 'custom',
-              created_at: new Date(Date.now() - 120_000).toISOString(),
-              updated_at: new Date(Date.now() - 120_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      if (url === '/v1/skills/skill_emoji?beta=true') {
-        return { id: 'skill_emoji', type: 'skill_deleted' };
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
+    let finish!: (response: Response) => void;
+    globalThis.fetch = mock(async (input: RequestInfo | URL) =>
+      String(input).includes('/workspaces/default/')
+        ? Response.json(catalog)
+        : new Promise<Response>((resolve) => {
+            finish = resolve;
+          }),
+    ) as typeof fetch;
+    const view = renderSkillsPage();
+    await screen.findByRole('button', { name: custom.display_title, exact: true });
+    window.history.pushState(null, '', 'https://oma.duck.ai/workspaces/wrkspc_other/skills');
+    view.rerenderWorkspace({ id: 'wrkspc_other', name: 'Other' });
+    await waitFor(() => expect(finish).toBeDefined());
+    expect(screen.queryByRole('button', { name: custom.display_title, exact: true })).toBeNull();
+    expect(screen.getByText('Loading skills...')).toBeTruthy();
+    await act(async () => finish(Response.json({ ...catalog, data: [], total_count: 0 })));
+    expect(await screen.findByText('No matching skills')).toBeTruthy();
+  });
 
+  test('clicking a card opens details through console preview without version mutations', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
+    fixture();
     renderSkillsPage();
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Actions' }));
-    fireEvent.click(await screen.findByText('Delete'));
-    expect(await screen.findByRole('alertdialog', { name: 'Delete skill?' })).toBeTruthy();
-    const deleteButtons = screen.getAllByRole('button', { name: 'Delete' });
-    fireEvent.click(deleteButtons[deleteButtons.length - 1]);
-
-    await waitFor(() =>
-      expect(
-        requests.some((request) => request.method === 'DELETE' && request.url === '/v1/skills/skill_emoji?beta=true'),
-      ).toBe(true),
-    );
-    const deleteOrder = requests.map((request) => (request.method === 'DELETE' ? request.url : '')).filter(Boolean);
-    expect(deleteOrder).toEqual(['/v1/skills/skill_emoji?beta=true']);
+    fireEvent.click(await screen.findByRole('button', { name: 'Research notes', exact: true }));
+    const drawer = await screen.findByRole('dialog', { name: 'Research notes' });
+    expect(within(drawer).getByRole('heading', { name: 'Research notes' })).toBeTruthy();
+    expect(await within(drawer).findByText('Research reports and notes')).toBeTruthy();
+    expect(new URL(window.location.href).searchParams.get('skill')).toBe(custom.id);
+    expect(screen.queryByRole('button', { name: /Delete version/ })).toBeNull();
+  });
+  test('router history restores skill selection and preserves other search parameters', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/skills?view=compact');
+    fixture();
+    const view = renderSkillsPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'Research notes', exact: true }));
+    expect(await screen.findByRole('dialog', { name: 'Research notes' })).toBeTruthy();
+    expect(new URL(window.location.href).searchParams.get('view')).toBe('compact');
+    await act(async () => view.router.history.back());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Research notes' })).toBeNull());
+    expect(new URL(window.location.href).searchParams.get('skill')).toBeNull();
+    await act(async () => view.router.history.forward());
+    expect(await screen.findByRole('dialog', { name: 'Research notes' })).toBeTruthy();
+    expect(new URL(window.location.href).searchParams.get('view')).toBe('compact');
+  });
+  test('closing a directly linked skill removes only its search parameter', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/skills?skill=skill_demo&view=compact');
+    fixture();
+    renderSkillsPage();
+    expect(await screen.findByRole('dialog', { name: 'Research notes' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close', exact: true }));
+    await waitFor(() => expect(new URL(window.location.href).searchParams.get('skill')).toBeNull());
+    expect(new URL(window.location.href).searchParams.get('view')).toBe('compact');
+    expect(window.location.pathname).toBe('/workspaces/default/skills');
+  });
+  test('updating uses the same two-step import and writes to the existing skill', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/skills');
+    const requests = fixture();
+    const fetchApi = globalThis.fetch;
+    globalThis.fetch = ((input, init) =>
+      String(input).endsWith('/inspect')
+        ? Promise.resolve(Response.json({ name: 'research' }))
+        : init?.method === 'POST'
+          ? Promise.resolve(Response.json({ id: 'version2', skill_id: custom.id }))
+          : fetchApi(input, init)) as typeof fetch;
+    renderSkillsPage();
+    fireEvent.click(await screen.findByRole('button', { name: 'More actions for Research notes' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Update skill', exact: true }));
+    fireEvent.change(screen.getByLabelText('Choose skill package'), {
+      target: { files: [new File(['zip'], 'research.zip')] },
+    });
+    expect(await screen.findByText('Checked')).toBeTruthy();
+    expect(screen.queryByLabelText(/Version/)).toBeNull();
+    expect(screen.getByLabelText('Skill name for research.zip')).toHaveProperty('disabled', true);
+    fireEvent.click(screen.getByRole('button', { name: 'Update', exact: true }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Update skill' })).toBeNull());
+    expect(requests.some((request) => request.url.includes('/skills?'))).toBe(true);
   });
 });
 
 describe('Skill detail page', () => {
   test('renders the selected skill in the query-param drawer', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/skills/frontend-design');
-    const requests = mockSkillsApi((url) => {
-      if (url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}`) {
-        return {
-          data: [
-            {
-              id: 'frontend-design',
-              type: 'skill',
-              display_title: 'frontend-design',
-              latest_version: '20260708',
-              source: 'anthropic',
-              created_at: new Date(Date.now() - 360_000).toISOString(),
-              updated_at: new Date(Date.now() - 120_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      if (url === '/v1/skills/frontend-design?beta=true') {
-        return {
+    const requests = mockSkillsApi(
+      (url) => {
+        if (url.startsWith('/api/console/') && url.includes('/skills?')) {
+          return {
+            data: [
+              {
+                id: 'frontend-design',
+                type: 'skill',
+                display_title: 'frontend-design',
+                latest_version: '20260708',
+                source: 'anthropic',
+                created_at: new Date(Date.now() - 360_000).toISOString(),
+                updated_at: new Date(Date.now() - 120_000).toISOString(),
+              },
+            ],
+            total_count: 1,
+            counts: { all: 1, builtin: 1, custom: 0 },
+          };
+        }
+        throw new Error(`Unexpected request: ${url}`);
+      },
+      () =>
+        Response.json({
           id: 'frontend-design',
-          type: 'skill',
           display_title: 'frontend-design',
-          latest_version: '20260708',
           source: 'anthropic',
-          created_at: new Date(Date.now() - 360_000).toISOString(),
+          description: 'v2 description',
+          latest_version: '20260708',
           updated_at: new Date(Date.now() - 120_000).toISOString(),
-        };
-      }
-      if (url === '/v1/skills/frontend-design/versions?beta=true&limit=50') {
-        return {
-          data: [
-            {
-              id: 'skillver_frontend-design-1',
-              type: 'skill_version',
-              description: 'v1 description',
-              directory: 'frontend-design',
-              name: 'frontend-design',
-              skill_id: 'frontend-design',
-              version: '20260707',
-              created_at: new Date(Date.now() - 360_000).toISOString(),
-            },
-            {
-              id: 'skillver_frontend-design-2',
-              type: 'skill_version',
-              description: 'v2 description',
-              directory: 'frontend-design',
-              name: 'frontend-design v2',
-              skill_id: 'frontend-design',
-              version: '20260708',
-              created_at: new Date(Date.now() - 120_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
+          files: ['demo/SKILL.md', 'demo/references/guide.md'],
+          skill_md: '# Skill instructions\n\nUse the skill.',
+        }),
+    );
 
     renderSkillDetailPage('frontend-design');
 
     expect(await screen.findByText('v2 description')).toBeTruthy();
-    expect(screen.getByText('Latest')).toBeTruthy();
+    expect(await screen.findByText(/^# Skill instructions/)).toBeTruthy();
+    const directory = screen.getByRole('navigation', { name: 'Files' });
+    expect(within(directory).getByRole('button', { name: 'demo' }).getAttribute('aria-expanded')).toBe('true');
+    expect(within(directory).getByRole('button', { name: 'SKILL.md' })).toBeTruthy();
+    expect(directory.textContent).not.toContain('guide.md');
+    fireEvent.click(within(directory).getByRole('button', { name: 'references' }));
+    expect(directory.textContent).toContain('guide.md');
     expect(new URL(window.location.href).searchParams.get('skill')).toBe('frontend-design');
-    expect(
-      requests.find((request) => request.url === '/v1/skills/frontend-design?beta=true')?.headers.get('x-workspace-id'),
-    ).toBe('default');
-    expect(
-      requests
-        .find((request) => request.url === '/v1/skills/frontend-design/versions?beta=true&limit=50')
-        ?.headers.get('x-workspace-id'),
-    ).toBe('default');
+    expect(requests.some((request) => request.url.includes('/skills/frontend-design/versions/latest/preview'))).toBe(
+      true,
+    );
+    expect(requests.some((request) => request.url.startsWith('/v1/skills/'))).toBe(false);
   });
 
   test('renders the standardized skill detail error alert and retries successfully', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/skills/frontend-design');
-    let attempt = 0;
-    const requests = mockSkillsApi((url) => {
-      if (url === `/v1/skills?beta=true&limit=${consoleResourceListLimit}`) {
-        return {
-          data: [
-            {
-              id: 'frontend-design',
-              type: 'skill',
-              display_title: 'frontend-design',
-              latest_version: '2',
-              source: 'anthropic',
-              created_at: new Date(Date.now() - 360_000).toISOString(),
-              updated_at: new Date(Date.now() - 120_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      if (url === '/v1/skills/frontend-design?beta=true') {
-        attempt += 1;
-        if (attempt === 1) {
-          return new Response(
-            JSON.stringify({ error: { type: 'api_error', message: 'Skill metadata is unavailable.' } }),
-            {
-              status: 503,
-              headers: { 'Content-Type': 'application/json' },
-            },
-          );
+    let contentAttempt = 0;
+    const requests = mockSkillsApi(
+      (url) => {
+        if (url.startsWith('/api/console/') && url.includes('/skills?')) {
+          return {
+            data: [
+              {
+                id: 'frontend-design',
+                type: 'skill',
+                display_title: 'frontend-design',
+                latest_version: '2',
+                source: 'anthropic',
+                created_at: new Date(Date.now() - 360_000).toISOString(),
+                updated_at: new Date(Date.now() - 120_000).toISOString(),
+              },
+            ],
+            total_count: 1,
+            counts: { all: 1, builtin: 1, custom: 0 },
+          };
         }
-        return {
-          id: 'frontend-design',
-          type: 'skill',
-          display_title: 'frontend-design',
-          latest_version: '2',
-          source: 'anthropic',
-          created_at: new Date(Date.now() - 360_000).toISOString(),
-          updated_at: new Date(Date.now() - 120_000).toISOString(),
-        };
-      }
-      if (url === '/v1/skills/frontend-design/versions?beta=true&limit=50') {
-        return {
-          data: [
-            {
-              id: 'skillver_frontend-design-2',
-              type: 'skill_version',
+        throw new Error(`Unexpected request: ${url}`);
+      },
+      () => {
+        contentAttempt += 1;
+        return contentAttempt === 1
+          ? Response.json({ error: { message: 'Skill detail is unavailable.' } }, { status: 503 })
+          : Response.json({
+              id: 'frontend-design',
+              display_title: 'frontend-design',
+              source: 'anthropic',
               description: 'Recovered description',
-              directory: 'frontend-design',
-              name: 'frontend-design v2',
-              skill_id: 'frontend-design',
-              version: '2',
-              created_at: new Date(Date.now() - 120_000).toISOString(),
-            },
-          ],
-          has_more: false,
-          next_page: null,
-        };
-      }
-      throw new Error(`Unexpected request: ${url}`);
-    });
+              latest_version: '2',
+              updated_at: new Date(Date.now() - 120_000).toISOString(),
+              files: ['demo/SKILL.md'],
+              skill_md: '# Recovered instructions',
+            });
+      },
+    );
 
     renderSkillDetailPage('frontend-design');
 
     expect(await screen.findByRole('alert')).toBeTruthy();
     expect(screen.getByText('Skill could not be loaded.')).toBeTruthy();
-    expect(screen.getByText('Skill metadata is unavailable.')).toBeTruthy();
+    expect(screen.getByText('Skill detail is unavailable.')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
     expect(await screen.findByText('Recovered description')).toBeTruthy();
-    expect(screen.queryByText('Skill metadata is unavailable.')).toBeNull();
-    expect(requests.filter((request) => request.url === '/v1/skills/frontend-design?beta=true')).toHaveLength(2);
+    expect(screen.queryByText('Skill detail is unavailable.')).toBeNull();
+    expect(await screen.findByText('# Recovered instructions')).toBeTruthy();
+    expect(contentAttempt).toBe(2);
+    expect(
+      requests.filter((request) => request.url.includes('/skills/frontend-design/versions/latest/preview')),
+    ).toHaveLength(2);
   });
 });
 
@@ -1864,11 +1323,21 @@ function renderBatchesPage(workspace?: Partial<Workspace>, locale?: Locale) {
 }
 
 function renderSkillsPage(workspace?: Partial<Workspace>, locale?: Locale) {
+  setConsoleRequestContext({
+    organizationUuid: 'org_test_uuid',
+    workspaceId: workspace?.id || 'default',
+    csrfToken: 'csrf_test',
+  });
   return renderDashboardPage(<SkillsPage />, workspace, locale);
 }
 
 function renderSkillDetailPage(skillId: string, workspace?: Partial<Workspace>, locale?: Locale) {
-  return renderDashboardPage(<SkillDetailPage skillId={skillId} />, workspace, locale);
+  setConsoleRequestContext({
+    organizationUuid: 'org_test_uuid',
+    workspaceId: workspace?.id || 'default',
+    csrfToken: 'csrf_test',
+  });
+  return renderDashboardPage(<SkillsPage initialSkillId={skillId} />, workspace, locale);
 }
 
 function mockWebhooksList() {
@@ -1959,6 +1428,7 @@ function renderDashboardPage(
   const rendered = render(renderWithWorkspace(workspace));
   return {
     ...rendered,
+    router,
     rerenderWorkspace: (nextWorkspace?: Partial<Workspace>) => rendered.rerender(renderWithWorkspace(nextWorkspace)),
   };
 }
@@ -2035,13 +1505,26 @@ function mockFilesList(handler: (url: string, headers: Headers, method: string, 
   return requests;
 }
 
-function mockSkillsApi(handler: (url: string, headers: Headers) => unknown) {
+function mockSkillsApi(handler: (url: string, headers: Headers) => unknown, preview?: () => Response) {
   const requests: Array<{ url: string; method: string; headers: Headers; body?: BodyInit | null }> = [];
   globalThis.fetch = mock(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
     const headers = new Headers(init?.headers);
     requests.push({ url, method, headers, body: init?.body });
+    if (url.startsWith('/api/console/') && url.endsWith('/preview')) {
+      if (preview) return preview();
+      return Response.json({
+        id: 'skill_demo',
+        display_title: 'Research notes',
+        source: 'custom',
+        description: 'Research reports and notes',
+        latest_version: '1',
+        updated_at: '2026-11-01T00:00:00Z',
+        files: ['demo/SKILL.md', 'demo/references/guide.md'],
+        skill_md: '# Skill instructions\n\nUse the skill.',
+      });
+    }
     const result = handler(url, headers);
     if (result instanceof Response) {
       return result;
@@ -2176,4 +1659,39 @@ function restoreObjectUrl() {
   } else {
     delete (URL as unknown as Record<string, unknown>).revokeObjectURL;
   }
+}
+
+function overviewFixture() {
+  return {
+    start_time: '2026-10-31T00:00:00Z',
+    end_time: '2026-11-06T12:00:00Z',
+    timezone: 'UTC',
+    agent_count: 2,
+    session_count: 9,
+    failed_session_count: 1,
+    active_agent_count: 1,
+    daily: [{ date: '2026-11-06', agent_id: 'agent_a', session_count: 9 }],
+    agents: [
+      {
+        agent_id: 'agent_a',
+        name: 'Research',
+        session_count: 9,
+        failed_session_count: 1,
+        last_run_at: '2026-11-06T10:00:00Z',
+      },
+    ],
+  };
+}
+
+function mockOverview(handler: () => unknown = overviewFixture) {
+  const requests: { url: string; workspace: string | null }[] = [];
+  globalThis.fetch = mock(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    requests.push({ url, workspace: new Headers(init?.headers).get('x-workspace-id') });
+    const result = handler();
+    return result instanceof Response
+      ? result
+      : new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+  return requests;
 }

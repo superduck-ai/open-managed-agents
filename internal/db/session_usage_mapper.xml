@@ -47,6 +47,18 @@
         </if>
     </select>
 
+    <select id="SumActiveSeconds" result="scalar">
+        SELECT COALESCE((
+            SELECT CAST(oma_session_activity_metrics(
+                s.workspace_uuid, s.uuid, NULLIF(#{params.ThreadExternalID}, ''), NOW()
+            )->>'active_seconds' AS double precision)
+            FROM sessions s
+            WHERE s.workspace_uuid = #{params.WorkspaceUUID}
+            AND s.external_id = #{params.SessionExternalID}
+            AND s.deleted_at IS NULL
+        ), 0)
+    </select>
+
     <select id="SumModelRequestMilliseconds" result="scalar">
         SELECT COALESCE(SUM(GREATEST(CAST(ROUND(EXTRACT(EPOCH FROM (e.created_at - s.created_at)) * 1000) AS bigint), 0)), 0)
         FROM session_events e

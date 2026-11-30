@@ -89,35 +89,44 @@ func validateConfigFile(path string) error {
 }
 
 func loadYAMLConfig(path string) (Config, error) {
+	input := newYAMLConfig()
+	if err := readYAMLConfig(path, &input); err != nil {
+		return Config{}, err
+	}
+	cfg := input.resolve()
+	cfg.defaultOptionalConfigFile = filepath.Join(configFileDirectory(path), "optional", "optional.yaml")
+	return cfg, nil
+}
+
+func readYAMLConfig[T any](path string, input *T) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return Config{}, fmt.Errorf("read config file %q: %w", path, err)
+		return fmt.Errorf("read config file %q: %w", path, err)
 	}
-	input := newYAMLConfig()
 	if len(bytes.TrimSpace(data)) == 0 {
-		return input.resolve(), nil
+		return nil
 	}
 
 	decoder := yaml.NewDecoder(bytes.NewReader(data))
 	var document yaml.Node
 	if err := decoder.Decode(&document); err != nil {
-		return Config{}, fmt.Errorf("decode config file %q: %w", path, err)
+		return fmt.Errorf("decode config file %q: %w", path, err)
 	}
 	var extraDocument yaml.Node
 	if err := decoder.Decode(&extraDocument); !errors.Is(err, io.EOF) {
 		if err != nil {
-			return Config{}, fmt.Errorf("decode config file %q: %w", path, err)
+			return fmt.Errorf("decode config file %q: %w", path, err)
 		}
-		return Config{}, fmt.Errorf("decode config file %q: multiple YAML documents are not supported", path)
+		return fmt.Errorf("decode config file %q: multiple YAML documents are not supported", path)
 	}
 
-	if err := validateYAMLNode(&document, reflect.TypeFor[yamlConfig](), nil); err != nil {
-		return Config{}, fmt.Errorf("inspect config file %q: %w", path, err)
+	if err := validateYAMLNode(&document, reflect.TypeFor[T](), nil); err != nil {
+		return fmt.Errorf("inspect config file %q: %w", path, err)
 	}
-	if err := document.Decode(&input); err != nil {
-		return Config{}, fmt.Errorf("decode config file %q: %w", path, err)
+	if err := document.Decode(input); err != nil {
+		return fmt.Errorf("decode config file %q: %w", path, err)
 	}
-	return input.resolve(), nil
+	return nil
 }
 
 // validateYAMLNode preserves strict unknown-field and null rejection before
@@ -247,11 +256,15 @@ func resolveConfigPaths(cfg *Config, configDir string) error {
 		value *string
 	}{
 		{name: "llm_provider_presets_file", value: &cfg.LLMProviderPresetsFile},
-		{name: "environment_runner.manager_path", value: &cfg.EnvironmentRunner.ManagerPath},
+		{name: "llm_model_capabilities_file", value: &cfg.LLMModelCapabilitiesFile},
+		{name: "optional_config_file", value: &cfg.OptionalConfigFile},
+		{name: "pricing.snapshot_file", value: &cfg.Pricing.SnapshotFile},
 		{name: "environment_runner.claude_path", value: &cfg.EnvironmentRunner.ClaudePath},
+		{name: "environment_runner.manager_artifact.path", value: &cfg.EnvironmentRunner.ManagerArtifact.Path},
 		{name: "code_session.jwt_signing_private_key_file", value: &cfg.CodeSession.JWTSigningPrivateKeyFile},
 		{name: "code_session.upstream_proxy_ca_key_file", value: &cfg.CodeSession.UpstreamProxyCAKeyFile},
 		{name: "code_session.brain_claim_token_file", value: &cfg.CodeSession.BrainClaimTokenFile},
+		{name: "session_ports.label_key_file", value: &cfg.SessionPorts.LabelKeyFile},
 	}
 	if v := cfg.Vault.MasterKey.HashicorpVault; v != nil {
 		paths = append(paths, struct {
@@ -293,6 +306,18 @@ func resolveConfigPaths(cfg *Config, configDir string) error {
 	return nil
 }
 
+func resolveSessionPortsAddresses(cfg *Config) error {
+	if cfg.SessionPorts.InternalAdvertiseAddr == "" {
+		return nil
+	}
+	expanded, err := expandEnvironment(strings.TrimSpace(cfg.SessionPorts.InternalAdvertiseAddr), "session_ports.internal_advertise_addr")
+	if err != nil {
+		return err
+	}
+	cfg.SessionPorts.InternalAdvertiseAddr = expanded
+	return nil
+}
+
 func expandConfiguredPath(value, name string) (string, error) {
 	expanded := strings.TrimSpace(value)
 	if expanded == "~" || strings.HasPrefix(expanded, "~/") {
@@ -309,8 +334,12 @@ func expandConfiguredPath(value, name string) (string, error) {
 		return "", fmt.Errorf("expand %s: user-specific home paths are not supported: %q", name, value)
 	}
 
+	return expandEnvironment(expanded, name)
+}
+
+func expandEnvironment(value, name string) (string, error) {
 	missing := ""
-	expanded = os.Expand(expanded, func(key string) string {
+	expanded := os.Expand(value, func(key string) string {
 		resolved, ok := os.LookupEnv(key)
 		if !ok && missing == "" {
 			missing = key

@@ -4,16 +4,15 @@ import (
 	"cmp"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 	"uuid"
 
-	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 
 	"github.com/go-chi/chi/v5"
@@ -31,24 +30,32 @@ type llmProviderRequest struct {
 	ModelIDs   []string     `json:"model_ids"`
 }
 
-type llmProviderResponse struct {
-	Models      db.LLMModels `json:"models"`
-	APIBackend  string       `json:"api_backend"`
-	Type        string       `json:"type"`
-	ID          string       `json:"id"`
-	Name        string       `json:"name"`
-	Slug        string       `json:"slug"`
-	BaseURL     string       `json:"base_url"`
-	HasAPIKey   bool         `json:"has_api_key"`
-	APIKeyLast4 string       `json:"api_key_last4"`
-	ModelIDs    []string     `json:"model_ids"`
-	CreatedAt   string       `json:"created_at"`
-	UpdatedAt   string       `json:"updated_at"`
-	Scope       string       `json:"scope,omitempty"`
+type llmProviderCreatorResponse struct {
+	AccountUUID string `json:"account_uuid"`
+	Name        string `json:"name"`
 }
 
-func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, presetsFile string) {
-	registerConsoleLLMProviderPresets(r, database, presetsFile)
+type llmProviderResponse struct {
+	CreatedBy   *llmProviderCreatorResponse `json:"created_by"`
+	CanManage   bool                        `json:"can_manage"`
+	Models      db.LLMModels                `json:"models"`
+	APIBackend  string                      `json:"api_backend"`
+	Type        string                      `json:"type"`
+	ID          string                      `json:"id"`
+	Name        string                      `json:"name"`
+	Slug        string                      `json:"slug"`
+	BaseURL     string                      `json:"base_url"`
+	HasAPIKey   bool                        `json:"has_api_key"`
+	APIKeyLast4 string                      `json:"api_key_last4"`
+	ModelIDs    []string                    `json:"model_ids"`
+	CreatedAt   string                      `json:"created_at"`
+	UpdatedAt   string                      `json:"updated_at"`
+	Scope       string                      `json:"scope,omitempty"`
+}
+
+func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, presetsFile string, capabilities *modelcaps.Store) {
+	registerConsoleLLMProviderPresets(r, presetsFile)
+	registerConsoleLLMModelCapabilities(r, capabilities)
 	client := llmproviders.NewHTTPClient(15 * time.Second)
 	r.Route("/llm_provider", func(r chi.Router) {
 		r.Get("/", getConsoleOrganizationLLMProvider(database))
@@ -80,18 +87,18 @@ func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretServi
 
 func listConsoleLLMProviders(database *db.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		orgUUID, scope, ok := llmProviderScope(w, r, database)
+		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
 			return
 		}
-		providers, err := database.ListLLMProviders(r.Context(), orgUUID, scope.UUID)
+		providers, err := database.ListLLMProviders(r.Context(), orgUUID)
 		if err != nil {
 			internalError(w, "failed to list LLM providers")
 			return
 		}
 		response := make([]llmProviderResponse, 0, len(providers))
 		for _, provider := range providers {
-			response = append(response, formatLLMProvider(provider))
+			response = append(response, formatLLMProvider(provider, actor))
 		}
 		writeJSON(w, http.StatusOK, response)
 	}
@@ -99,8 +106,11 @@ func listConsoleLLMProviders(database *db.DB) http.HandlerFunc {
 
 func createConsoleLLMProvider(database *db.DB, secretService *secrets.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		orgUUID, scope, ok := llmProviderScope(w, r, database)
+		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
+			return
+		}
+		if !authorizeLLMProviderCreation(w, actor) {
 			return
 		}
 		body, ok := decodeLLMProviderRequest(w, r)
@@ -127,18 +137,18 @@ func createConsoleLLMProvider(database *db.DB, secretService *secrets.Service) h
 		}
 		now := time.Now().UTC()
 		provider := db.LLMProvider{
-			UUID:             uuid.New().String(),
-			ExternalID:       externalID,
-			OrganizationUUID: orgUUID,
-			WorkspaceUUID:    scope.UUID,
-			APIBackend:       llmProviderBackend(body.APIBackend, llmproviders.Messages),
-			Name:             name,
-			Slug:             slug,
-			BaseURL:          baseURL,
-			APIKeyLast4:      lastFour(apiKey),
-			Models:           models,
-			CreatedAt:        now,
-			UpdatedAt:        now,
+			UUID:                 uuid.New().String(),
+			ExternalID:           externalID,
+			OrganizationUUID:     orgUUID,
+			CreatedByAccountUUID: actor.accountUUID,
+			APIBackend:           llmProviderBackend(body.APIBackend, llmproviders.Messages),
+			Name:                 name,
+			Slug:                 slug,
+			BaseURL:              baseURL,
+			APIKeyLast4:          lastFour(apiKey),
+			Models:               models,
+			CreatedAt:            now,
+			UpdatedAt:            now,
 		}
 		if !sealLLMProviderAPIKey(w, r, secretService, &provider, apiKey) {
 			return
@@ -156,24 +166,27 @@ func createConsoleLLMProvider(database *db.DB, secretService *secrets.Service) h
 			internalError(w, "failed to create LLM provider")
 			return
 		}
-		writeJSON(w, http.StatusCreated, formatLLMProvider(created))
+		writeJSON(w, http.StatusCreated, formatLLMProvider(created, actor))
 	}
 }
 
 func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		orgUUID, scope, ok := llmProviderScope(w, r, database)
+		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
 			return
 		}
 		externalID := strings.TrimSpace(chi.URLParam(r, "providerId"))
-		current, err := database.GetLLMProvider(r.Context(), orgUUID, scope.UUID, externalID)
+		current, err := database.GetLLMProvider(r.Context(), orgUUID, externalID)
 		if errors.Is(err, db.ErrNotFound) {
 			writeLLMProviderError(w, http.StatusNotFound, llmProviderCodeNotFound, "LLM provider not found")
 			return
 		}
 		if err != nil {
 			internalError(w, "failed to load LLM provider")
+			return
+		}
+		if !authorizeLLMProviderManagement(w, actor, current) {
 			return
 		}
 		body, ok := decodeLLMProviderRequest(w, r)
@@ -212,22 +225,29 @@ func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service) h
 			internalError(w, "failed to update LLM provider")
 			return
 		}
-		writeJSON(w, http.StatusOK, formatLLMProvider(updated))
+		writeJSON(w, http.StatusOK, formatLLMProvider(updated, actor))
 	}
 }
 
 func deleteConsoleLLMProvider(database *db.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		orgUUID, scope, ok := llmProviderScope(w, r, database)
+		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
 			return
 		}
-		err := database.DeleteLLMProvider(
-			r.Context(),
-			orgUUID,
-			scope.UUID,
-			strings.TrimSpace(chi.URLParam(r, "providerId")),
-		)
+		provider, err := database.GetLLMProvider(r.Context(), orgUUID, strings.TrimSpace(chi.URLParam(r, "providerId")))
+		if errors.Is(err, db.ErrNotFound) {
+			writeLLMProviderError(w, http.StatusNotFound, llmProviderCodeNotFound, "LLM provider not found")
+			return
+		}
+		if err != nil {
+			internalError(w, "failed to load LLM provider")
+			return
+		}
+		if !authorizeLLMProviderManagement(w, actor, provider) {
+			return
+		}
+		err = database.DeleteLLMProvider(r.Context(), orgUUID, provider.ExternalID)
 		if errors.Is(err, db.ErrNotFound) {
 			writeLLMProviderError(w, http.StatusNotFound, llmProviderCodeNotFound, "LLM provider not found")
 			return
@@ -238,42 +258,6 @@ func deleteConsoleLLMProvider(database *db.DB) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
-}
-
-func llmProviderScope(w http.ResponseWriter, r *http.Request, database *db.DB) (string, WorkspaceScope, bool) {
-	orgUUID, ok := visibleOrgUUID(w, r)
-	if !ok {
-		return "", WorkspaceScope{}, false
-	}
-	if chi.URLParam(r, "workspaceId") == "" {
-		if r.Method != http.MethodGet && !requireLLMProviderAdministrator(w, r, database, orgUUID) {
-			return "", WorkspaceScope{}, false
-		}
-		return orgUUID, WorkspaceScope{}, true
-	}
-	scope, ok := consoleWorkspaceScopeFromRequest(w, r, database, orgUUID)
-	if !ok || (r.Method != http.MethodGet && !requireLLMProviderAdministrator(w, r, database, orgUUID)) {
-		return "", WorkspaceScope{}, false
-	}
-	return orgUUID, scope, true
-}
-
-func requireLLMProviderAdministrator(w http.ResponseWriter, r *http.Request, database *db.DB, orgUUID string) bool {
-	principal, ok := auth.PrincipalFromContext(r.Context())
-	if !ok || principal.UserExternalID == "" {
-		writeLLMProviderPermissionDenied(w)
-		return false
-	}
-	user, err := database.GetAdminUser(r.Context(), orgUUID, principal.UserExternalID)
-	if errors.Is(err, db.ErrNotFound) || (err == nil && !strings.EqualFold(user.Role, "admin")) {
-		writeLLMProviderPermissionDenied(w)
-		return false
-	}
-	if err != nil {
-		internalError(w, "failed to authorize LLM provider management")
-		return false
-	}
-	return true
 }
 
 func decodeLLMProviderRequest(w http.ResponseWriter, r *http.Request) (llmProviderRequest, bool) {
@@ -289,18 +273,8 @@ func decodeLLMProviderRequest(w http.ResponseWriter, r *http.Request) (llmProvid
 	for index := range body.Models {
 		model := &body.Models[index]
 		model.Name = strings.TrimSpace(model.Name)
-		if utf8.RuneCountInString(model.Name) > 100 {
-			writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeConfigurationInvalid, "model name must contain at most 100 characters")
-			return llmProviderRequest{}, false
-		}
-		for _, value := range []*int{model.ContextWindow, model.MaxOutputTokens} {
-			if value != nil && (*value <= 0 || *value > 9007199254740991) {
-				writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeConfigurationInvalid, "model capacities must be positive safe integers")
-				return llmProviderRequest{}, false
-			}
-		}
-		if !validModelModalities(model.InputModalities) {
-			writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeConfigurationInvalid, "model inputs must be a nonempty set of text/image")
+		if err := llmproviders.ValidateModelMetadata(*model); err != nil {
+			writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeConfigurationInvalid, err.Error())
 			return llmProviderRequest{}, false
 		}
 	}
@@ -379,7 +353,7 @@ func newLLMProviderSlug(
 		}
 		return slug, true
 	}
-	providers, err := database.ListOrganizationLLMProviders(r.Context(), organizationUUID)
+	providers, err := database.ListLLMProviders(r.Context(), organizationUUID)
 	if err != nil {
 		internalError(w, "failed to list LLM providers")
 		return "", false
@@ -407,7 +381,7 @@ func sealLLMProviderAPIKey(w http.ResponseWriter, r *http.Request, secretService
 	return true
 }
 
-func formatLLMProvider(provider db.LLMProvider) llmProviderResponse {
+func formatLLMProvider(provider db.LLMProvider, actor consoleLLMProviderActor) llmProviderResponse {
 	response := llmProviderResponse{
 		APIBackend:  provider.APIBackend,
 		Type:        "llm_provider",
@@ -422,8 +396,10 @@ func formatLLMProvider(provider db.LLMProvider) llmProviderResponse {
 		CreatedAt:   provider.CreatedAt.UTC().Format(time.RFC3339Nano),
 		UpdatedAt:   provider.UpdatedAt.UTC().Format(time.RFC3339Nano),
 	}
-	if provider.WorkspaceUUID == "" {
-		response.Scope = "organization"
+	response.Scope = "organization"
+	response.CanManage = actor.canManage(provider)
+	if provider.CreatedByAccountUUID != "" {
+		response.CreatedBy = &llmProviderCreatorResponse{AccountUUID: provider.CreatedByAccountUUID, Name: provider.CreatedByName}
 	}
 	return response
 }
@@ -441,19 +417,4 @@ func llmProviderBackend(value *string, fallback string) string {
 		return *value
 	}
 	return fallback
-}
-
-func validModelModalities(values []string) bool {
-	if values == nil {
-		return true
-	}
-	if len(values) == 0 || len(values) > 2 {
-		return false
-	}
-	for i, value := range values {
-		if (value != "text" && value != "image") || slices.Contains(values[:i], value) {
-			return false
-		}
-	}
-	return true
 }

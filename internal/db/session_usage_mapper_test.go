@@ -35,3 +35,14 @@ func TestSetUsageListCostKeepsRuntime(t *testing.T) {
 		t.Fatalf("usage = %s", raw)
 	}
 }
+
+func TestSessionUsageActivityUsesScopedThreadStatusUnion(t *testing.T) {
+	params := sessionUsageTotalsParams{WorkspaceUUID: "workspace", SessionExternalID: "session", ThreadExternalID: "thread"}
+	bound := buildSessionUsageMapperSumActiveSeconds(yourbatis.DialectPostgres, params)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionUsageMapperSumActiveSecondsStatement, bound: bound,
+		wantID: "SessionUsageMapper.SumActiveSeconds", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"params.ThreadExternalID", "params.WorkspaceUUID", "params.SessionExternalID"},
+		wantSQLFragments:  []string{"oma_session_activity_metrics(", "NULLIF($1, '')", "s.workspace_uuid = $2", "s.external_id = $3", "s.deleted_at IS NULL"},
+	})
+}

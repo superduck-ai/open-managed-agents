@@ -1,3 +1,4 @@
+import { sessionBilling } from "./billing.ts";
 import type { Context } from "@deepseek-ai/cordis";
 import { OmaApi } from "./api.ts";
 import { externalMcpFetch } from "./external-mcp/proxy.ts";
@@ -8,8 +9,12 @@ import { childSystemPrompt, rootSystemPrompt } from "./prompt/assemble.ts";
 import * as LlmAiSdk from "./llm-ai-sdk/index.ts";
 import { omaModelOptions } from "./model.ts";
 import { configureOmaModel } from "./model-configs.ts";
+import { SandboxCalls } from "./oma-sandbox/client.ts";
+import { recoverSandboxCalls } from "./oma-sandbox/recovery.ts";
 import { WebClient } from "./web-tools/client.ts";
-import * as WebTools from "./web-tools/index.ts";
+import { PortUrlClient } from "./port-tools/client.ts";
+import * as HostTools from "./host-tools.ts";
+import * as Skills from "./skills/index.ts";
 
 /** Bind OMA credentials and launch metadata before opening the protocol bridge. */
 export function createOmaSession(
@@ -23,6 +28,9 @@ export function createOmaSession(
   return ctx.ccrv2.createSession({
     id: assignment.session_id,
     provider,
+    recoverSandboxCalls: (id, signal, mcp, threadId, recovery) => recoverSandboxCalls(
+      ctx, new SandboxCalls(api, assignment.session_id), id, signal, threadId, recovery, mcp,
+    ),
     configureModel: call => configureOmaModel(assignment, provider, call),
     model: assignment.launch.model,
     workDir: assignment.launch.work_dir,
@@ -43,6 +51,8 @@ export function createOmaSession(
         assignment.ingress_token, "GET", undefined, threadId ? { "X-OMA-Session-Thread-ID": threadId } : undefined, signal);
       const models = response.session_context?.models;
       validateModels(models);
+      const billing = sessionBilling(response.session_context?.billing);
+      assignment.launch.billing = billing;
       const permissions = response.session_context?.runtime_tool_permissions;
       validateToolPermissions(permissions);
       assignment.launch.models = models;
@@ -55,13 +65,19 @@ export function createOmaSession(
         adapter: omaModelOptions(api, scope.get("attachments"), () => assignment.session_id) });
       await scope.plugin(OmaSandboxProvider, { api, sessionId: assignment.session_id });
     },
-    setupTools: async (scope, bridge, tools, threadId, permissions) =>
-      scope.plugin(WebTools, { client: new WebClient(api, assignment.session_id, scope.get("sandboxExecutor"), threadId), bridge, tools, permissions }),
+    setupTools: async (scope, bridge, tools, threadId, permissions) => {
+      await scope.plugin(Skills, { api, sessionId: assignment.session_id, threadId, workDir: assignment.launch.work_dir });
+      return scope.plugin(HostTools, {
+        web: new WebClient(api, assignment.session_id, scope.get("sandboxExecutor"), threadId),
+        ports: new PortUrlClient(api, assignment.session_id, threadId), bridge, tools, permissions,
+      });
+    },
     subagents: assignment.launch.subagents,
     modelMessageID: (id) => api.modelResponses.get(id),
+    modelRequestID: (id) => api.modelRequestIDs.get(id),
     bindThread: (id) => {
       api.modelSessions.set(id, assignment.session_id);
-      return () => { api.modelSessions.delete(id); api.modelResponses.delete(id); };
+      return () => { api.modelSessions.delete(id); api.modelResponses.delete(id); api.modelRequestIDs.delete(id); };
     },
   });
 }

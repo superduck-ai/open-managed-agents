@@ -1,6 +1,6 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "luma",
+  "theme": "aspen",
   "name": "Open Managed Agents",
   "description": "Open-source, self-hosted infrastructure for managed AI agents.",
   "colors": {
@@ -21,6 +21,26 @@
     "dark": "/logo/dark.svg"
   },
   "redirects": [
+    {
+      "source": "/docs/zh/api/channels",
+      "destination": "/docs/zh/api/channels/list-channels",
+      "permanent": true
+    },
+    {
+      "source": "/docs/zh/api/identities",
+      "destination": "/docs/zh/api/identities/list-identities",
+      "permanent": true
+    },
+    {
+      "source": "/docs/en/api/channels",
+      "destination": "/docs/en/api/channels/list-channels",
+      "permanent": true
+    },
+    {
+      "source": "/docs/en/api/identities",
+      "destination": "/docs/en/api/identities/list-identities",
+      "permanent": true
+    },
     {
       "source": "/zh/docs/:slug*",
       "destination": "/docs/zh/:slug*",
@@ -214,8 +234,13 @@
                   "docs/zh/budgets",
                   "docs/zh/pricing",
                   "docs/zh/webhooks",
-                  "docs/zh/define-outcomes",
                   "docs/zh/vaults"
+                ]
+              },
+              {
+                "group": "集成智能体",
+                "pages": [
+                  "docs/zh/message-channels"
                 ]
               },
               {
@@ -422,6 +447,33 @@
                     ]
                   },
                   {
+                    "group": "渠道",
+                    "pages": [
+                      "GET /v1/channels",
+                      "GET /v1/agents/{agent_id}/channels",
+                      "POST /v1/agents/{agent_id}/channels",
+                      "POST /v1/agents/{agent_id}/channels/{channel_id}",
+                      "GET /v1/agents/{agent_id}/channels/{channel_id}/check",
+                      "POST /v1/channels/authorizations",
+                      "GET /v1/channels/authorizations/{authorization_id}",
+                      "POST /v1/channels/credentials/check",
+                      "GET /v1/channel_pairings",
+                      "GET /v1/channel_pairings/{pairing_id}",
+                      "DELETE /v1/channel_pairings/{pairing_id}"
+                    ]
+                  },
+                  {
+                    "group": "身份",
+                    "pages": [
+                      "GET /v1/identities",
+                      "GET /v1/identities/{identity_id}",
+                      "GET /v1/identities/stats",
+                      "GET /v1/identities/{identity_id}/agents",
+                      "POST /v1/identities/{identity_id}/enable",
+                      "POST /v1/identities/{identity_id}/disable"
+                    ]
+                  },
+                  {
                     "group": "密钥库",
                     "pages": [
                       "POST /v1/vaults",
@@ -540,8 +592,13 @@
                   "docs/en/budgets",
                   "docs/en/pricing",
                   "docs/en/webhooks",
-                  "docs/en/define-outcomes",
                   "docs/en/vaults"
+                ]
+              },
+              {
+                "group": "Integrate agents",
+                "pages": [
+                  "docs/en/message-channels"
                 ]
               },
               {
@@ -745,6 +802,33 @@
                     "pages": [
                       "GET /v1/deployment_runs",
                       "GET /v1/deployment_runs/{deployment_run_id}"
+                    ]
+                  },
+                  {
+                    "group": "Channels",
+                    "pages": [
+                      "GET /v1/channels",
+                      "GET /v1/agents/{agent_id}/channels",
+                      "POST /v1/agents/{agent_id}/channels",
+                      "POST /v1/agents/{agent_id}/channels/{channel_id}",
+                      "GET /v1/agents/{agent_id}/channels/{channel_id}/check",
+                      "POST /v1/channels/authorizations",
+                      "GET /v1/channels/authorizations/{authorization_id}",
+                      "POST /v1/channels/credentials/check",
+                      "GET /v1/channel_pairings",
+                      "GET /v1/channel_pairings/{pairing_id}",
+                      "DELETE /v1/channel_pairings/{pairing_id}"
+                    ]
+                  },
+                  {
+                    "group": "Identities",
+                    "pages": [
+                      "GET /v1/identities",
+                      "GET /v1/identities/{identity_id}",
+                      "GET /v1/identities/stats",
+                      "GET /v1/identities/{identity_id}/agents",
+                      "POST /v1/identities/{identity_id}/enable",
+                      "POST /v1/identities/{identity_id}/disable"
                     ]
                   },
                   {

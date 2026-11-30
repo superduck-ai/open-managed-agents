@@ -75,7 +75,6 @@ describe("original dsh loop over CCRv2", () => {
 
   test("invalid mixed input publishes a failed terminal result without model work and allows the next turn", async () => {
     for (const invalid of [
-      { type: "image", source: { type: "base64", media_type: "image/png", data: "not an image" } },
       { type: "document", source: { type: "text", media_type: "text/plain", data: 42 } },
     ]) {
       const b = backend();
@@ -149,18 +148,20 @@ describe("original dsh loop over CCRv2", () => {
     expect(b.publicLog.get("image_input_result")?.is_error).toBe(false);
   });
 
-  test("image file and url references reach the Messages request without inline bytes", async () => {
+  test("private image references become native images without legacy reference blocks", async () => {
     const b = backend();
     b.modelScript = [textEvents("seen")];
     const { session } = await open(b);
+    b.a.launch.models!["test-model"]!.input_modalities = ["text", "image"];
+    b.messageImages.set("file_attachment", { data: new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC", "base64")), mediaType: "image/png" });
     const content = [
       { type: "image", source: { type: "file", file_id: "file_attachment" } },
-      { type: "image", source: { type: "url", url: "https://example.com/cat.png" } },
     ];
     await session.receive("image_refs", { content });
     const requestContent = b.requests[0]!.messages.find((m: Payload) => m.role === "user").content;
     expect(requestContent).toHaveLength(content.length + 1);
-    expect(requestContent.slice(0, content.length).map((block: Payload) => ({ type: block.type, source: block.source }))).toEqual(content);
+    expect(requestContent[0].type).toBe("image");
+    expect(requestContent[0].source.type).toBe("base64");
     expect(requestContent[content.length].text).toStartWith("\n\n<system-reminder>\n");
     expect(requestContent[content.length].text).toContain("Time sampled while preparing turn");
     expect(requestContent.at(-1).text).toEndWith("\n</system-reminder>\n\n");
@@ -206,7 +207,9 @@ describe("original dsh loop over CCRv2", () => {
     ]);
     const replay = session.pendingEvents;
     expect(replay).toEqual([]);
-    expect(b.timeline.filter((event) => event.type === "event_start" && event.event.id === messages[0]!.id)).toHaveLength(0);
+    expect(b.timeline.filter((event) => event.type === "event_start" && event.event.id === messages[0]!.id)).toHaveLength(1);
+    expect(b.timeline.findIndex(event => event.type === "event_start" && event.event.id === messages[0]!.id))
+      .toBeLessThan(b.timeline.findIndex(event => event.type === "event_start" && event.event.id === messages[1]!.id));
     for (const message of messages.slice(1)) {
       expect(message.id).toMatch(/^sevt_[a-f0-9]{32}$/);
       expect(b.timeline.filter((event) => event.type === "event_start" && event.event.id === message.id)).toHaveLength(1);
@@ -265,14 +268,13 @@ describe("original dsh loop over CCRv2", () => {
     expect(b.publicLog.get("stdout_result")?.is_error).toBe(false);
   });
 
-  test("an unreachable sandbox gateway records a known Bash failure without blocking the session", async () => {
+  test("a denied tool submission records a known Bash failure and allows another turn", async () => {
     const b = backend();
     b.modelScript = [toolEvents(), textEvents("gateway unavailable"), textEvents("next turn")];
     const { session } = await open(b, (async (input, init) => {
       const request = new Request(input, init);
-      if (request.method === "POST" && new URL(request.url).pathname.endsWith("/sandbox/mcp")
-        && ((await request.clone().json()) as Payload).method === "tools/call")
-        return fetch("http://127.0.0.1:1/mcp", { method: "POST", body: "{}" });
+      if (request.method === "POST" && new URL(request.url).pathname.endsWith("/tool-calls"))
+        return Response.json({error:{message:"Tool denied"}},{status:403});
       return fetch(request);
     }) as typeof fetch);
     b.onApproval = async (p) => {
@@ -286,7 +288,7 @@ describe("original dsh loop over CCRv2", () => {
     const result = b.requests[1]!.messages.flatMap((m: Payload) => m.content)
       .find((block: Payload) => block.type === "tool_result");
     expect(result.is_error).toBe(true);
-    expect(JSON.stringify(result.content)).toContain("OMA sandbox gateway is unreachable");
+    expect(JSON.stringify(result.content)).toContain("Sandbox tool call rejected with HTTP 403");
     await session.receive("after_gateway_down", { message: { content: "continue" } });
     expect(b.requests).toHaveLength(3);
   });
@@ -335,8 +337,76 @@ describe("original dsh loop over CCRv2", () => {
     release.resolve();
     expect(await draining).toBe(true);
     await turn;
-    expect(nativeOutcomes(session).call_1).toEqual({ text: "drained\n", failed: false });
+    expect((await nativeOutcomes(session)).call_1).toEqual({ text: "drained\n", failed: false });
     expect(session.abort.signal.aborted).toBe(false);
+  });
+
+  test("上下文报告预算触顶时保留原输入，等待模型代理恢复", async () => {
+    const b = backend();
+    b.modelScript = [textEvents("resumed")];
+    const route = b.route.bind(b);
+    const sessionPath = `/v2/sessions/${b.a.session_id}`;
+    const probed = Promise.withResolvers<void>();
+    const releaseBudget = Promise.withResolvers<void>();
+    let available = false;
+    const money = (amount: string) => ({ amount, currency: "USD" });
+    b.route = async (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === `${sessionPath}/budget` && request.method === "HEAD") {
+        probed.resolve();
+        await releaseBudget.promise;
+        return new Response(null, { status: 204, headers: { "X-Oma-Session-Budget": "available" } });
+      }
+      if (path === "/v1/messages" && !available)
+        return new Response(null, { status: 400, headers: { "X-Oma-Session-Budget": "reached" } });
+      const response = await route(request);
+      if (path !== sessionPath) return response;
+      const body: Payload = await response.json();
+      body.session_context.billing = {
+        budget: { type: "limit", max_list_cost: money("1") }, usage: money("1"), remaining: money("0"),
+        budget_reached: true, observed_at: new Date().toISOString(), pricing: {}, calculation_policy: "server_authoritative",
+      };
+      return Response.json(body);
+    };
+    const { session, api } = await open(b);
+    const turn = session.receive("budget_wait", { message: { content: "hi" } });
+    try {
+      const phase = await Promise.race([probed.promise.then(() => "waiting"), turn.then(() => "finished")]);
+      expect(phase).toBe("waiting");
+      expect(b.requests).toHaveLength(0);
+      expect(b.timeline.some((event) => event.type === "input.ack")).toBe(false);
+      expect(api.assignment(b.a.session_id).launch.billing?.budget_reached).toBe(true);
+    } finally {
+      available = true;
+      releaseBudget.resolve();
+      await turn;
+    }
+    expect(b.requests).toHaveLength(1);
+    expect(b.publicLog.get("budget_wait_result")?.is_error).toBe(false);
+    expect(b.timeline.filter((event) => event.type === "input.ack")).toEqual([{ type: "input.ack", inputId: "budget_wait" }]);
+  });
+
+  test("预算门禁不重试、不发布失败结果，恢复后接受新输入", async () => {
+    const b = backend();
+    const route = b.route.bind(b);
+    let paused = true;
+    let attempts = 0;
+    b.route = async (request) => {
+      if (new URL(request.url).pathname === "/v1/messages" && paused) {
+        attempts++;
+        return Response.json({ error: { type: "invalid_request_error", code: "session_budget_reached", message: "budget reached" } }, { status: 400 });
+      }
+      return route(request);
+    };
+    const { session } = await open(b);
+    await session.receive("budget_pause", { message: { content: "hi" } });
+    expect(attempts).toBe(1);
+    expect(b.publicLog.has("budget_pause_failed_result")).toBe(false);
+    expect(b.publicLog.has("budget_pause_result")).toBe(false);
+    expect(session.receivedInputIds.has("budget_pause")).toBe(true);
+    paused = false;
+    await session.receive("budget_resume", { message: { content: "continue" } });
+    expect(b.publicLog.get("budget_resume_result")?.is_error).toBe(false);
   });
 
   test("provider HTTP 402 publishes a safe quota error before ACK and a later turn can recover", async () => {
@@ -851,7 +921,7 @@ describe("original dsh loop over CCRv2", () => {
     expect(b.executions).toEqual([
       { name: "bash", arguments: { command: "approved" } },
     ]);
-    expect(b.mcpMethods).toEqual(["initialize", "notifications/initialized", "tools/call"]);
+    expect(b.executions).toHaveLength(1);
     expect(JSON.stringify(b.requests[1]!.messages)).toContain("approved");
     expect([...b.publicLog.values()].filter((event) => event.type === "system.message"))
       .toMatchObject([{ content: [{ text: 'Approved Bash arguments: {"command":"approved"}' }] }]);

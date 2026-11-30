@@ -8,6 +8,16 @@ afterEach(() => {
   setConsoleRequestContext({});
 });
 
+test('删除接口接受204空响应，200空响应仍作为异常', async () => {
+  const client = new PlatformAdminClient(() => {});
+  globalThis.fetch = mock(async () => new Response(null, { status: 200 })) as typeof fetch;
+  await expect(client.request('/skills/demo', { method: 'DELETE' })).rejects.toMatchObject({
+    code: 'invalid_response',
+  });
+  globalThis.fetch = mock(async () => new Response(null, { status: 204 })) as typeof fetch;
+  expect(await client.request<void>('/skills/demo', { method: 'DELETE' })).toBeUndefined();
+});
+
 test('无法解析的403不误判授权，401通知全局登出', async () => {
   const globalFailures: number[] = [];
   const dispose = onApiAuthFailure((status) => globalFailures.push(status));
@@ -76,3 +86,50 @@ for (const code of ['platform_access_denied', 'verified_login_required', 'invali
     expect(client.csrfToken).toBe(accessDenied ? '' : 'current-token');
   });
 }
+
+test('系统技能 ZIP 使用 multipart 并保留平台 CSRF', async () => {
+  let captured: RequestInit | undefined;
+  globalThis.fetch = mock(async (_url: RequestInfo | URL, options?: RequestInit) => {
+    captured = options;
+    return Response.json({ name: 'demo' });
+  }) as unknown as typeof fetch;
+  const client = new PlatformAdminClient(() => {});
+  client.setCSRFToken('platform-token');
+  const body = new FormData();
+  body.append('files[]', new Blob(['test']), 'demo.zip');
+  await client.request('/skills/inspect', { method: 'POST', body });
+  expect(captured?.body).toBe(body);
+  expect(new Headers(captured?.headers).has('Content-Type')).toBe(false);
+  expect(new Headers(captured?.headers).get('X-CSRF-Token')).toBe('platform-token');
+});
+
+test('调用方在读取响应体期间取消后，迟到401不能清除新会话', async () => {
+  let finish!: () => void;
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      finish = () => {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ error: { code: 'authentication_error' } })));
+        controller.close();
+      };
+    },
+  });
+  globalThis.fetch = mock(async () => new Response(body, { status: 401 })) as typeof fetch;
+  const denied = mock();
+  const client = new PlatformAdminClient(denied);
+  client.setCSRFToken('current-session');
+  const failures: number[] = [];
+  const dispose = onApiAuthFailure((status) => failures.push(status));
+  try {
+    const controller = new AbortController();
+    const pending = client.request('/organizations', { signal: controller.signal });
+    await Promise.resolve();
+    controller.abort();
+    finish();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(denied).not.toHaveBeenCalled();
+    expect(failures).toEqual([]);
+    expect(client.csrfToken).toBe('current-session');
+  } finally {
+    dispose();
+  }
+});

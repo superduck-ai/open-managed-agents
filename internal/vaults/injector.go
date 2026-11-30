@@ -30,7 +30,7 @@ type credentialStore interface {
 	GetWorkspaceIdentifiers(context.Context, string) (db.WorkspaceIdentifiers, error)
 	UpdateVaultCredential(ctx context.Context, workspaceUUID, vaultExternalID, credentialExternalID string, next db.VaultCredential) (db.VaultCredential, error)
 	GetVaultCredential(ctx context.Context, workspaceUUID, vaultExternalID, credentialExternalID string) (db.VaultCredential, error)
-	GetCodeSessionVaultIDs(ctx context.Context, codeSessionExternalID, organizationUUID, workspaceUUID string) ([]string, error)
+	GetCodeSessionCredentialScope(ctx context.Context, codeSessionExternalID, organizationUUID, workspaceUUID string) (db.CredentialScope, error)
 	ListActiveVaultCredentialsForVaultIDs(ctx context.Context, workspaceUUID string, vaultExternalIDs []string) ([]db.VaultCredential, error)
 }
 
@@ -45,6 +45,8 @@ type Injector struct {
 	now                  func() time.Time
 	refreshLease         OAuthRefreshLease
 	platformOAuthClients []config.PlatformOAuthClientConfig
+	envOAuthProviders    EnvOAuthProviderResolver
+	envOAuthTokens       *envOAuthTokenResolver
 }
 
 func NewInjector(database *db.DB, secretSvc *secrets.Service, logger *slog.Logger) *Injector {
@@ -52,12 +54,14 @@ func NewInjector(database *db.DB, secretSvc *secrets.Service, logger *slog.Logge
 	if database != nil {
 		store = database
 	}
-	return &Injector{
+	injector := &Injector{
 		store:        store,
 		secretSvc:    secretSvc,
 		logger:       logging.LoggerOrDefault(logger),
 		refreshLease: newMemoryOAuthRefreshLease(),
 	}
+	injector.envOAuthTokens = newEnvOAuthTokenResolver(store, secretSvc, injector.logger, injector.refreshLease)
+	return injector
 }
 
 // WithWebhooks supplies the existing resource event enqueuer for permanent refresh failures.
@@ -73,7 +77,35 @@ func (i *Injector) WithRefreshLease(lease OAuthRefreshLease) *Injector {
 		return i
 	}
 	i.refreshLease = lease
+	if i.envOAuthTokens != nil {
+		i.envOAuthTokens.refreshLease = lease
+	}
 	return i
+}
+
+// WithEnvOAuthProviders supplies the provider registry used to refresh
+// env_oauth access tokens and to render placeholder substitution.
+func (i *Injector) WithEnvOAuthProviders(providers EnvOAuthProviderResolver) *Injector {
+	if i == nil {
+		return nil
+	}
+	i.envOAuthProviders = providers
+	if i.envOAuthTokens != nil {
+		i.envOAuthTokens.withProviders(providers)
+	}
+	return i
+}
+
+func (i *Injector) envOAuthTokenResolver() *envOAuthTokenResolver {
+	if i == nil {
+		return nil
+	}
+	return i.envOAuthTokens
+}
+
+func (i *Injector) PrepareEnvOAuthCredential(ctx context.Context, credential db.VaultCredential) error {
+	_, err := i.envOAuthTokens.resolve(ctx, &credential)
+	return err
 }
 
 // WithPlatformOAuthClients supplies vault.platform_oauth_clients so mcp_oauth
@@ -110,14 +142,16 @@ func (i *Injector) clock() time.Time {
 }
 
 type resolvedInjection struct {
-	token      string
-	planCredID string
-	authType   string
+	managedAuthorization bool
+	token                string
+	planCredID           string
+	authType             string
 }
 
 // injectionPlan is the vault_ids-ordered match set for one outbound MCP URL.
 // Loaded once per RoundTrip; walk/401 retries reuse it without re-querying.
 type injectionPlan struct {
+	scope       db.CredentialScope
 	matches     []*db.VaultCredential
 	hostCovered bool
 }
@@ -251,6 +285,9 @@ func (t *injectingRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 				continue
 			}
 		}
+		if result.managedAuthorization {
+			return nil, injectionRejected(ErrCredentialAuthorizationManaged)
+		}
 		excluded[credID] = struct{}{}
 	}
 }
@@ -263,14 +300,14 @@ func (i *Injector) loadInjectionPlan(
 	requestURL *url.URL,
 	mcpEndpoint bool,
 ) (injectionPlan, error) {
-	vaultIDs, err := i.store.GetCodeSessionVaultIDs(ctx, codeSessionExternalID, organizationUUID, workspaceUUID)
+	scope, err := i.store.GetCodeSessionCredentialScope(ctx, codeSessionExternalID, organizationUUID, workspaceUUID)
 	if err != nil {
 		return injectionPlan{}, injectionRejected(fmt.Errorf("load vault_ids: %w", err))
 	}
-	if len(vaultIDs) == 0 {
+	if len(scope.VaultIDs) == 0 {
 		return injectionPlan{}, nil
 	}
-	credentials, err := i.store.ListActiveVaultCredentialsForVaultIDs(ctx, workspaceUUID, vaultIDs)
+	credentials, err := i.store.ListActiveVaultCredentialsForVaultIDs(ctx, workspaceUUID, scope.VaultIDs)
 	if err != nil {
 		return injectionPlan{}, injectionRejected(fmt.Errorf("load credentials: %w", err))
 	}
@@ -278,11 +315,12 @@ func (i *Injector) loadInjectionPlan(
 	if mcpEndpoint {
 		match = listMCPInjectableMatches
 	}
+	credentials = SelectCredentialBindings(scope, credentials)
 	matches, hostCovered, err := match(requestURL, credentials)
 	if err != nil {
 		return injectionPlan{}, injectionRejected(fmt.Errorf("match credentials: %w", err))
 	}
-	return injectionPlan{matches: matches, hostCovered: hostCovered}, nil
+	return injectionPlan{matches: matches, hostCovered: hostCovered, scope: scope}, nil
 }
 
 func (i *Injector) resolveFromPlan(
@@ -299,11 +337,18 @@ func (i *Injector) resolveFromPlan(
 		_, force := forceRefresh[cred.ExternalID]
 		result, err := i.resolveInjectableToken(ctx, cred, force)
 		if err != nil {
+			if plan.scope.PinBindings {
+				if cred.VaultExternalID != plan.scope.OAuthVaultID && errors.Is(err, ErrMCPOAuthReauthorizationRequired) {
+					return nil, injectionRejected(ErrCredentialAuthorizationManaged)
+				}
+				return nil, injectionRejected(err)
+			}
 			failure = errors.Join(failure, err)
 			i.logger.WarnContext(ctx, "skip injectable vault credential", "credential_id", cred.ExternalID, "auth_type", cred.AuthType, "error", err)
 			continue
 		}
 		result.planCredID = cred.ExternalID
+		result.managedAuthorization = plan.scope.PinBindings && cred.VaultExternalID != plan.scope.OAuthVaultID
 		result.authType = cred.AuthType
 		return result, nil
 	}

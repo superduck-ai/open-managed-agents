@@ -12,6 +12,7 @@ const (
 	credentialAuthTypeMCPOAuth            credentialAuthType = "mcp_oauth"
 	credentialAuthTypeStaticBearer        credentialAuthType = "static_bearer"
 	credentialAuthTypeEnvironmentVariable credentialAuthType = "environment_variable"
+	credentialAuthTypeEnvOAuth            credentialAuthType = "env_oauth"
 )
 
 // credentialAuth is the public, non-secret auth configuration stored in the
@@ -26,6 +27,7 @@ type credentialAuthVariant interface {
 }
 
 type mcpOAuthCredentialAuth struct {
+	OAuthServiceURL        string             `json:"oauth_service_url,omitempty"`
 	Type                   credentialAuthType `json:"type"`
 	MCPServerURL           string             `json:"mcp_server_url"`
 	ClientCredentialSource string             `json:"client_credential_source,omitempty"`
@@ -64,6 +66,22 @@ type environmentVariableCredentialAuth struct {
 
 func (*environmentVariableCredentialAuth) credentialAuthVariant() {}
 
+type envOAuthCredentialAuth struct {
+	HasClientSecret   bool                        `json:"has_client_secret"`
+	CustomProvider    *EnvOAuthProviderDefinition `json:"custom_provider,omitempty"`
+	Type              credentialAuthType          `json:"type"`
+	Provider          string                      `json:"provider"`
+	SecretName        string                      `json:"secret_name"`
+	Placeholder       string                      `json:"placeholder"`
+	Networking        credentialAuthNetworking    `json:"networking"`
+	InjectionLocation credentialInjectionLocation `json:"injection_location"`
+	ExpiresAt         *string                     `json:"expires_at,omitempty"`
+	Scope             *string                     `json:"scope,omitempty"`
+	HasRefreshToken   bool                        `json:"has_refresh_token"`
+}
+
+func (*envOAuthCredentialAuth) credentialAuthVariant() {}
+
 type credentialAuthNetworking struct {
 	Type         string    `json:"type"`
 	AllowedHosts *[]string `json:"allowed_hosts,omitempty"`
@@ -85,6 +103,8 @@ func (a *credentialAuth) UnmarshalJSON(data []byte) error {
 		value = &staticBearerCredentialAuth{}
 	case credentialAuthTypeEnvironmentVariable:
 		value = &environmentVariableCredentialAuth{}
+	case credentialAuthTypeEnvOAuth:
+		value = &envOAuthCredentialAuth{}
 	case "":
 		return errors.New("auth.type is required")
 	default:

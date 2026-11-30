@@ -8,6 +8,8 @@ Session 详情页同时承担继续对话和检查运行上下文两个职责。
 
 Sessions 列表点击「创建会话」并提交成功后，直接进入刚创建的 Session 详情：`/workspaces/{workspaceId}/sessions/{sessionId}?interactive=true`，聚焦消息输入框。Session 列表创建和编辑、Agent 列表/快速查看/详情发起对话统一经 `ManagedEntityDialog` 分发到 `SessionCreateDialog`，由同一组件管理表单状态、校验与引用加载。弹窗使用 Session 专属 shadcn Dialog，桌面宽度 640px，以单列依次展示 Title、Agent、Environment、Vault 和 Resources；Header/Footer 固定，字段区在窄屏或内容增多时独立滚动。Footer 以留白衔接字段区，不添加横贯弹窗的分隔线；Session 创建弹窗内输入框/选择器统一为 40px、高度与圆角一致，采用 popover 背景和轻量焦点环，禁用态使用 muted 令牌。适配样式仅作用于 `.session-create-dialog`，不覆盖其他功能弹窗。Title 最长 500 字符，Agent/Environment 字段提供管理入口；从 Agent 发起时使用只读引用，凭据库统一采用添加按钮、搜索弹层和可移除标签，集合变化后重置授权确认；引用资源加载失败可重试。提交期间禁用字段、取消和关闭，in-flight ref 阻止同帧重复提交；创建 payload 合同不变。创建失败时留在列表和对话框里显示错误；编辑已有 Session 仍停在列表。不改变列表分页或侧边栏折叠。
 
+创建会话和部署表单共用的环境、凭据库、记忆存储引用选项，在表单挂载以及返回浏览器标签页时重新读取，即使缓存仍在全局 15 秒新鲜期内也刷新。这样从管理入口在其他标签页创建资源后，返回原表单即可选择新资源；后台刷新保留当前表单草稿和已选值。回归用例覆盖跨标签页返回以及缓存仍新鲜时重新打开表单。
+
 ## 创建、快速查看与标识符
 
 - 2026-10-13 提供的 `session.har` 中，`2nzfpvkf-rq47.js` 的 `ClippedId` 使用 CSS 裁剪，`CopyableId` 的点击和键盘处理始终向剪贴板传入原始 ID，并通过 Tooltip 与勾选反馈复制结果。`4264g0ol0a34b.js` 使用 `RowEndQuickview` / `SessionSlideOverContent` 展示侧边预览；新建成功后导航到带 `interactive=true` 的 Session 页面。HAR 仅用于核对这些交互，不提交原文件或其中的请求、凭据和账户数据。
@@ -25,9 +27,9 @@ Sessions 列表点击「创建会话」并提交成功后，直接进入刚创�
 
 ## 页面结构
 
-宽屏标题区将名称、状态、Agent、Environment、Vault、耗时、费用和更新时间放在同一摘要行；除状态外，摘要使用图标与间距组织轻量文本元信息，不使用中点分隔，不使用连续描边 Badge。操作菜单位于右侧。较窄宽度按下述降级规则换成标题行与元信息行。摘要下方依次是转录搜索、线程时间轴和 Viewer；主栏固定展示转录，不提供事件类型筛选或 Debug 视图切换。
+标题区将全站统一的 `font-sans` 标题、状态徽章以及 Agent、Environment、Vault、耗时、费用和更新时间等轻量文本元信息（`24px` 紧凑行高、`12px` 字号、图标与间距对齐，不使用中点分隔，不使用连续描边 Badge）放在同一摘要行展示；标题优先截断以保持单行，必要时支持隐藏滚动条的横向滚动。操作菜单位于第一行实用工具栏右侧。摘要下方依次是转录搜索、线程时间轴和 Viewer；主栏固定展示转录，不提供事件类型筛选或 Debug 视图切换。
 
-Session 画布占满 `SidebarInset` 的全部剩余宽度，不设置页面级 `max-width`，Shell 也不再额外占用横向 padding，避免超宽屏出现与 Viewer 无关的对称空白。Breadcrumb、标题摘要和筛选工具条共用由 Session 画布容器宽度驱动的响应式内部内容轨：窄屏 `16px`、中等宽度 `24px`、桌面 `32px`；Claude 的 Minimap 例外地固定使用 `32px` 外层 gutter。Viewer 与它们共享同一画布边界但不额外添加左右边框。Transcript 正文、Action Card 和 Composer 继续由各自的 `720px` 内容轨限制阅读宽度；Inspector 继续使用独立宽度规则。顶部 Header 按 Claude 的层级分成两行：Breadcrumb 与 Actions 共用第一条 utility row，标题、状态和摘要位于第二行；容器小于 `768px` 时 Actions 才移至 Breadcrumb 下方。`1280px` 后显示 Created/Tokens，`1536px` 后标题与摘要横排并显示 Environment/Resources/Vaults。标题与状态优先保持单行；空间不足时摘要元信息移至标题下方，并按语义优先保留 Agent、Cost 和 Duration。操作按钮保持独立，不得覆盖标题或元信息。
+Session 画布占满 `SidebarInset` 的全部剩余宽度，不设置页面级 `max-width`，Shell 也不再额外占用横向 padding，避免超宽屏出现与 Viewer 无关的对称空白。Breadcrumb、标题摘要和筛选工具条共用由 Session 画布容器宽度驱动的响应式内部内容轨：窄屏 `16px`、中等宽度 `24px`、桌面 `32px`；Claude 的 Minimap 例外地固定使用 `32px` 外层 gutter。Viewer 与它们共享同一画布边界但不额外添加左右边框。Transcript 正文、Action Card 和 Composer 继续由各自的 `720px` 内容轨限制阅读宽度；Inspector 继续使用独立宽度规则。顶部 Header 分成两层：Breadcrumb 与 Actions 共用第一条 utility row（容器小于 `768px` 时 Actions 才移至 Breadcrumb 下方）；第二层为单行标题、状态与摘要元信息行。`1280px` 后显示 Created/Tokens，`1536px` 后继续显示 Environment/Resources/Vaults 等完整摘要项。标题与状态以及元信息芯片保持同一行排列；空间受限时标题优先截断且不折行。操作按钮保持独立，不得覆盖标题或元信息。
 
 转录工具条保持单行，桌面高度约 `44px`。左侧只保留 Search，搜索框由 Viewer 容器宽度响应：容器小于 `640px` 时为 `176px`，达到 `640px` 后固定为 `224px`；右侧 Copy/Inspector 操作固定可见，单一搜索控件不创建横向滚动轨道。`Copy all` 始终复制当前 Lane 的完整转录，不受搜索结果过滤影响。原始事件浏览统一放在 Inspector 的 Events 页签；主 Transcript 不展示 `All events`、事件类型或 Debug 控件。Inspector Events 无条件挂载共享 Base UI Combobox 触发器：初始显示 `All events` 且 popup 关闭，点击后提供搜索、`Transcript events` 和 wire event types 多选；没有 wire event type 时也不禁用入口。Minimap 内部使用 Claude 的 `8px` 顶部、约 `28px` 主/活动 Lane、`20px` 非活动 Lane、`6px` Lane 间距和 `4px` 底部节奏；多 Lane 布局始终预留一个展开子 Lane 的高度，切换活动 Lane 只能改变内部行高分配，不得改变 viewport 高度或向下挤压 Viewer。viewport 用 `-3px` inline margin 配合 `3px` padding 保护 tick outline，并在多 Lane 纵向滚动时使用 `16px` 底部渐隐。初次加载事件时先显示同尺寸的 shadcn Skeleton，加载完成后原位替换 Minimap；没有可展示事件时不保留空白轨道。`1×` 时只允许纵向滚动并隐藏横向 overflow，轨道使用默认光标；放大后才启用双向滚动，并以 grab/grabbing 光标提示可按住鼠标水平平移。拖动只改变 Minimap viewport 的 `scrollLeft`，不触发事件 seek；位移小于 `4px` 的 pointer 手势仍按点击事件处理。触控板/滚轮横向滚动与鼠标拖动必须共存，两种状态都隐藏原生 scrollbar。Minimap 支持 `1×–4×`、每步 `0.25×` 的缩放；内容足够高时可在 `100px` 最小高度与 `min(内容高度, 60vh)` 最大高度之间纵向调整，默认不超过 `280px`，键盘 ArrowUp/ArrowDown 每次调整 `16px`。所有 Lane 共用同一条时间映射，同一时间发生的跨 Lane 事件必须横向对齐；该几何映射不得改变后端事件数组或转录展示顺序。短事件绘制宽度至少为 `3px`。多 Lane 左侧使用可淡出的 sticky Lane 名称；sent/received 可以可靠配对时使用两端事件位置绘制贝塞尔连接线，尚未收到对应事件时只在已知目标 Lane 上绘制临时连接，目标 Lane 缺失时不猜测。连续至少 `30s` 的 idle 区间使用约 `11px` 固定宽度参与共享时间映射，并以 Lane 背景 window 表达，不再渲染斜纹 idle tick；长时间空闲不得挤压下一轮 turn 的可见宽度。时间线支持 Left/`k`、Right/`j`、Home、End 定位。Minimap hover 详情通过 `document.body` portal 使用 fixed 定位，避免被 viewport 的纵向 overflow 裁剪。进行中的 model bracket 从 `span.model_request_start` 起标记为 open tick，并按当前时间每 `250ms` 增长；时间轴至少保留 `10s` 的可视时间域。open tick 使用约 `2s` 周期的轻量透明度脉冲，并在 `prefers-reduced-motion: reduce` 下禁用。收到 `span.model_request_end` 后使用精确 inference duration，若结束 span 尚未进入 SSE 缓存，则先用紧邻的 idle/status 边界冻结临时时长，历史事件补齐后不得产生宽度跳变。
 
@@ -70,7 +72,7 @@ Viewer 包含两个区域：
 
 Inspector 的默认宽度为 `480px`，最小宽度为 `360px`，最大不超过容器宽度的 `70%`。容器达到 `1056px` 时使用可拖拽双栏，拖动宽度保留在当前 Viewer 实例中；小于阈值时 Inspector 覆盖 Viewer 内容，关闭后恢复原转录滚动位置。所有 Inspector 页签必须约束自身最小宽度和横向溢出，长事件预览不能反向撑宽控制台主区。
 
-Inspector header 与 tab 控件共用 `32px` 总高度。外壳始终使用 panel surface 和 `overflow-hidden`；普通页签各自只使用一个 Base UI ScrollArea。Tab list 可以在极窄宽度下横向移动，隐藏原生 scrollbar，并将活动 tab 自动滚入视图。每个 tab 使用带 `inspector` query 的真实链接：普通点击只切换 Base UI tab，modifier click 保留浏览器新窗口/新标签行为，刷新后恢复合法页签。关闭 Inspector 时，若焦点原本位于 Inspector 内，则转移到重新打开入口；从该入口打开后焦点转移到关闭按钮。Inspector header 只保留页签和关闭按钮，不提供额外的 Full height/More 状态。
+Inspector 采用紧凑悬浮圆角卡片形态：承载槽上、右、下仅保留 `6px` 同心微留白以尽量占满界面（左侧与拖拽槽紧贴，窄屏覆盖保留四周 `6px` 留白）；双栏分界不渲染通高割裂线或带框按钮，仅在卡片左侧保留极简的 `3px × 24px` 微型圆角短条作为拖拽把手，悬停与拖拽时轻微延展至 `4px × 36px` / `44px` 并适度提亮，兼具小巧视觉占用与明确拖拽反馈。卡片自身使用 `rounded-xl`、细边框、轻量 `var(--shadow-raised)` 阴影和 `200ms` 弹性弹出动效（`prefers-reduced-motion: reduce` 下关闭）。Inspector 头部外框使用 `36px` 高度（`px-1.5`），tab 控件保留 `32px` 高度；内容摘要使用紧凑 `5.5rem` 标签列宽以释放完整 ID 展示空间。外壳始终使用 panel surface 和 `overflow-hidden`；普通页签各自只使用一个 Base UI ScrollArea。Tab list 可以在极窄宽度下横向移动，隐藏原生 scrollbar，并将活动 tab 自动滚入视图。每个 tab 使用带 `inspector` query 的真实链接：普通点击只切换 Base UI tab，modifier click 保留浏览器新窗口/新标签行为，刷新后恢复合法页签。关闭 Inspector 时，若焦点原本位于 Inspector 内，则转移到重新打开入口；从该入口打开后焦点转移到关闭按钮。Inspector header 只保留页签和关闭按钮，不提供额外的 Full height/More 状态。
 
 检查器的受控字体、语义颜色、结构边界与键盘焦点遵循[前端设计规范](../design-system.md)，保留原有圆角与必要动效。工具统计与图表提示按当前语言显示，不使用中点分隔；耗时指标使用“工具总耗时 / 执行耗时 / 等待确认”表达时长。结果环与图例使用相同的成功、警告、失败令牌。状态标签提升至可读尺寸，运行/停止中的图标保留旋转，并在减少动态效果时静止。
 
@@ -85,7 +87,7 @@ Inspector header 与 tab 控件共用 `32px` 总高度。外壳始终使用 pane
 3. **Tools**：展示 Name、Permission、Calls、Failed、p50，并提供工具搜索和 `All threads / Current agent / Current thread` Scope；`Current agent` 只按 Lane 的既有 `group` 归属筛选，不按名称猜测。配置工具按 Built-in、Custom 和 MCP Server 分组，未出现在当前 Agent 配置中的实际调用单列为 `Called, not configured`；只有主 Agent 配置可用时才展示其 `Configured on`。默认 detail 是带 `64×64` CSS conic-gradient 结果环的 Overview；Failed 非零时同时展示失败率，Failed/Denied 为零时使用国际化 `none`，Completed 始终保留数字。选择工具后展示调用表，调用行与转录的选择和悬浮状态联动，清除选择后回到 Overview。调用表仅在存在审批时展示 Waited，仅在当前 Scope 跨多个线程时展示 Thread。p50 仅统计已完成或失败的调用，优先使用有效的执行耗时（包括明确的 `0`），缺失或无效时才使用确认（若有）或调用至结果事件的时间差，与调用表保持一致。Total time in tools、Execution time 和 Waiting for approval 对同一线程内重叠的调用区间做并集合并，不重复累计同一 Tool Batch 中的并行墙钟时间；不同线程分别累计。
 4. **Resources**：提供常驻资源筛选，按 Path/Size 展示 Session 挂载资源（File 用挂载路径与文件元数据；Memory Store 用快照 `name`/`memory_store_id`，Size 为 `—`）。可通过 `+ Resource → File` 挂载已有文件；Memory Store 在创建 Session/Deployment 表单中挂载，Inspector 只读展示。当前产品不展示 GitHub Repository 入口。
 5. **Threads**：展示有真实数据来源的 Thread、Status、Context；在后端提供线程级费用前不展示 Cost 占位列。detail 始终绑定 active thread，不提供本地关闭态。detail 显示 Agent、Model、Effort 和 `140px`、step-after area 的 Context usage 图；图上 model-request point hover 与 Transcript/Events 使用同一个 event ID 联动。单时间点只显示一个 X 轴标签，短会话显示秒，避免重复时间标签叠加。
-6. **Trajectory**：一个 OMA Session 只有一条轨迹，跟随会话页当前泳道 `activeLane`：主线程泳道（lane 0）显示该 Session 的 code session，子 agent 泳道显示对应 `sthr_*` 线程，切换泳道、线程 tab 跳转或 minimap 选择时同步切换；不再出现轨迹列表、返回按钮或 `cse_*`。从 OpenObserve 查询 DSH 原生 Session v4 事件，直接使用 Harness 的 ConversationNodeAssembler 和 TrajectoryView 渲染。主线程存在多个 code session 时以“运行”选择器按时间切换，默认最新一段；首次返回的分段会被固定，后续轮询不会因新分段出现而跳段。详情按 seq 增量刷新，只追加服务端已通过连续性和冲突校验的事件；连续三次请求失败后暂停自动查询，保留已加载内容并允许手动重试。缺少工作区时展示占位，查询错误使用不含存储产品名的提示。实现边界和验收见 [DSH 可观测性](../../be/ccrv2/dsh-observability.md)。
+6. **Trajectory**：一个 OMA Session 只有一条轨迹，跟随会话页当前泳道 `activeLane`：主线程泳道（lane 0）显示该 Session 的 code session，子 agent 泳道显示对应线程（历史 `sthr_*` 或 DSH 标准 UUID），切换泳道、线程 tab 跳转或 minimap 选择时同步切换；不再出现轨迹列表、返回按钮或 `cse_*`。从 OpenObserve 查询 DSH 原生 Session v4 事件，直接使用 Harness 的 ConversationNodeAssembler 和 TrajectoryView 渲染。主线程存在多个 code session 时以“运行”选择器按时间切换，默认最新一段；首次返回的分段会被固定，后续轮询不会因新分段出现而跳段。详情按 seq 增量刷新，只追加服务端已通过连续性和冲突校验的事件；连续三次请求失败后暂停自动查询，保留已加载内容并允许手动重试。缺少工作区时展示占位，查询错误使用不含存储产品名的提示。实现边界和验收见 [DSH 可观测性](../../be/ccrv2/dsh-observability.md)。
 
 事件详情标题栏按“事件类型与标题”和“ID、相对时间与关闭操作”两组组织，空间不足时自然换行；为标题保留可读宽度，常见事件类型不做多余截断，长类型通过原有提示提供全值。复制按钮的可访问名称包含完整事件ID并按当前语言显示，视觉摘要不改变复制值。标题栏、消息时间及状态标签遵循规范最小字号，中点分隔改由间距组织。Raw/Deltas 在中文显示为“原始数据 / 增量帧”，缺少当前标签页实时帧时继续禁用增量视图，并以本地化提示说明；不从历史伪造帧。event_start 的预览只展示内部原始事件类型，不重复起始前缀。
 
@@ -95,16 +97,30 @@ Events、Tools、Threads 共用 list 最小 `120px`、detail 默认 `360px` 的�
 
 ## 数据来源
 
-| 区域          | 数据来源                                            | 说明                                                                                                |
-| ------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| 标题摘要      | Session retrieve + events                           | 状态、引用、用量、时间与实时状态                                                                    |
-| 转录与 Events | Session/Thread events + SSE                         | 保留现有缓存、补帧、lane 和实时状态机                                                               |
-| Session       | Session retrieve + Agent/Environment/Vault retrieve | 只读取关联实体名称和固定版本信息                                                                    |
-| Tools         | 原始事件 + Agent retrieve                           | 聚合配置工具、权限、调用、失败和耗时                                                                |
+| 区域          | 数据来源                                            | 说明                                                                                                         |
+| ------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| 标题摘要      | Session retrieve + events                           | 状态、引用、用量、时间与实时状态                                                                             |
+| 转录与 Events | Session/Thread events + SSE                         | 保留现有缓存、补帧、lane 和实时状态机                                                                        |
+| Session       | Session retrieve + Agent/Environment/Vault retrieve | 只读取关联实体名称和固定版本信息                                                                             |
+| Tools         | 原始事件 + Agent retrieve                           | 聚合配置工具、权限、调用、失败和耗时                                                                         |
 | Resources     | Session retrieve + File metadata                    | 挂载关系来自 Session；File 名称/大小/下载权限按 `file_id` 获取；Memory Store 用快照 `name`/`memory_store_id` |
-| Threads       | Session threads + thread events + Agent retrieve    | 聚合线程状态、模型用量和 context 阶梯点                                                             |
+| Threads       | Session threads + thread events + Agent retrieve    | 聚合线程状态、模型用量和 context 阶梯点                                                                      |
 
-主会话的转录末尾显示「输出文件」卡片，文件名、类型和大小来自 Files API；整个卡片可点击下载，显示下载状态，并通过共享下载 hook 处理错误。输出区使用圆角容器、柔和底色、淡色轮廓和内边距与消息正文区分，内部下载卡片使用背景色形成层次，适配明暗主题。卡片位于消息滚动容器内，位于输入框上方；关闭 Inspector 后仍可见，窄屏自动变为单列。没有可下载输出时不渲染空占位。输出属于整个 Session，子线程和消息搜索视图不展示该汇总，避免把 Session 文件误认为某个子线程的产物或搜索命中。
+主会话的转录末尾显示「输出文件」卡片，文件名、类型和大小来自 Files API；可预览类型点击卡片主体打开预览、右侧图标下载，其余类型整个卡片可点击下载，显示下载状态，并通过共享下载 hook 处理错误。输出区使用圆角容器、柔和底色、淡色轮廓和内边距与消息正文区分，内部下载卡片使用背景色形成层次，适配明暗主题。卡片位于消息滚动容器内，位于输入框上方；关闭 Inspector 后仍可见，窄屏自动变为单列。没有可下载输出时不渲染空占位。输出属于整个 Session，子线程和消息搜索视图不展示该汇总，避免把 Session 文件误认为某个子线程的产物或搜索命中。
+
+输出文件预览完全在前端完成，不新增后端接口：打开预览时复用 Files download 取回 Blob，在右侧 Sheet 中渲染，头部保留下载按钮。渲染方式只按文件扩展名决定，不使用沙箱上报的 `mime_type`；超过上限或不支持的类型（含 PPTX、XLS）保持直接下载。预览状态由 `SessionOutputFiles` 的上下文持有，整个 Session 同时只有一个预览，列表刷新不会关闭已打开的预览；消息正文中指向可预览输出文件的链接同样打开预览，其余文件链接保持下载。预览面板不使用遮罩，对话保持可读，默认宽度沿用共享 Sheet（约为视口的 46%），头部提供放大/还原切换、下载，以及文本类内容的复制；卡片图标按类型区分，可预览卡片悬停或聚焦时显示预览图标。关闭预览会取消尚未完成的内容请求。
+
+| 类型       | 扩展名                                                  | 渲染                                                                           | 上限                 |
+| ---------- | ------------------------------------------------------- | ------------------------------------------------------------------------------ | -------------------- |
+| 代码与文本 | `py`、`js`、`ts`、`json`、`yaml`、`sh`、`txt`、`log` 等 | 复用转录的 `SyntaxCodeBlock`                                                   | 1 MB                 |
+| Markdown   | `md`、`markdown`                                        | 复用 `MarkdownTranscriptContent`                                               | 1 MB                 |
+| 表格       | `csv`、`tsv`、`xlsx`                                    | 共享 `Table`；XLSX 多 sheet 用 `Tabs`；每张表最多 1000 行、50 列并提示总行列数 | CSV 1 MB、XLSX 10 MB |
+| Word       | `docx`                                                  | `mammoth` 转 HTML 后以对象 URL 载入 `sandbox=""` 的 iframe                     | 10 MB                |
+| HTML       | `html`、`htm`                                           | 以对象 URL 载入 `sandbox="allow-scripts"` 的 iframe                            | 5 MB                 |
+| PDF        | `pdf`                                                   | Blob 类型强制为 `application/pdf` 后由 iframe 加载对象 URL                     | 20 MB                |
+| 图片       | `png`、`jpg`、`jpeg`、`gif`、`webp`、`svg`              | `<img>` 加载对象 URL，Blob 类型按扩展名强制                                    | 20 MB                |
+
+Agent 生成的 HTML 与 DOCX 转换结果属于不可信内容，只在不带 `allow-same-origin` 的沙箱 iframe 中渲染，文档为不透明源，无法读取控制台的 Cookie、存储或 DOM；iframe 与图片均设置 `referrerpolicy="no-referrer"`，且内容来自 `blob:` URL，预览文档读不到控制台页面地址，子资源请求也不携带它；`sessionKey` 为 `SameSite=Lax`，沙箱内发往控制台的请求不携带登录态。浏览器不在沙箱 iframe 中渲染 PDF，因此 PDF 依靠强制 Blob 类型保证只被当作 PDF 解析。`mammoth` 与 `read-excel-file` 通过动态 `import()` 按需加载。PDF 由浏览器内置查看器承载，没有 HTML sandbox，其中的链接、表单等交互取决于浏览器查看器自身的限制。图片无法解码时显示加载失败提示并保留下载入口。已知限制：焦点进入 HTML 预览的 iframe 后，按键不会传到控制台页面，Esc 无法关闭面板，需使用关闭按钮或点击遮罩；CSV 行列上限只裁剪展示结果，解析仍是全量；DOCX 与 XLSX 在主线程解压解析，只限制压缩后的文件大小，未限制解压后体积；HTML 以对象 URL 加载，相对路径的 CSS、脚本和图片无法解析，仅自包含或引用外部 CDN 的单文件 HTML 可正常显示。
 
 输出列表直接调用 `GET /v1/files?scope_id={session_id}&beta=true`，同时携带 Files 与 `managed-agents-2026-04-01` beta 请求头，读取完整分页并只显示 `downloadable=true` 的文件；按 file ID 去重。Session `resources[]` 的输出摘要存在数量上限，因此卡片不依赖资源摘要是否包含某个输出文件。Files 列表和文件元数据缓存按 workspace/session 或 workspace/file ID/资源版本隔离；作用域切换取消旧请求，列表结果也会填充 Inspector 使用的元数据缓存。分页游标缺失或重复会终止读取并展示可重试错误。
 
@@ -128,7 +144,7 @@ flowchart LR
 
 - `Enter` 发送，`Shift+Enter` 换行；输入法合成中和键盘长按不得触发发送。
 - Composer 使用 shadcn InputGroup 和语义化 form：空状态高 `56px`、圆角 `22px`、单行起步并按内容增长至 `160px`；Send 是 submit，Stop 是普通 button。输入框使用柔和的语义底色区分区域，移除常驻描边和聚焦投影，仅在聚焦时显示低对比度的 `1px` 焦点环。附件标签使用无描边的浅底色和 `8px` 圆角，文件图标与移除按钮弱化为次级文字色；浅色、深色和窄屏保持同样的轻量层级。
-- 通过附件按钮选择多个本地文件，可移除待发送附件，也允许仅附件发送。发送时依次上传到 Files API，再调用 Session resources add 挂载到 `/attachments/{随机 ID}/{文件名}`；每个文件路径独立，同名文件不会相互覆盖。上传名与挂载名统一替换控制字符（Unicode Cc）、路径分隔符和上传接口禁止的文件名字符，空名及点路径使用 `file`；保留原始附件标签、文件内容、类型和修改时间。未挂载附件重试时重新计算合法挂载路径，也可修复已有上传 metadata 的非法路径，继续复用 file ID。消息文本附带 `/mnt/session/uploads/attachments/{随机 ID}/{文件名}`，让 Agent 通过工具读取文件，不改变 `user.message` 文本事件合同。挂载成功后刷新资源及 Files 选择缓存。上传、挂载或发送失败时保留文本与附件；重试复用已成功上传的 file ID 和已完成的挂载，避免重复操作。切换 workspace/session 后清空当前输入状态。
+- 通过附件按钮选择多个本地文件，可移除待发送附件，也允许仅附件发送。发送时依次上传到 Files API，受支持图片以 image/file_id 内容块发送；普通文件再调用 Session resources add 挂载到 `/attachments/{随机 ID}/{文件名}`；每个文件路径独立，同名文件不会相互覆盖。上传名与挂载名统一替换控制字符（Unicode Cc）、路径分隔符和上传接口禁止的文件名字符，空名及点路径使用 `file`；保留原始附件标签、文件内容、类型和修改时间。未挂载附件重试时重新计算合法挂载路径，也可修复已有上传 metadata 的非法路径，继续复用 file ID。普通文件的消息文本附带 `/mnt/session/uploads/attachments/{随机 ID}/{文件名}`，让 Agent 通过工具读取文件；图片作为独立内容块直接进入视觉请求。挂载成功后刷新资源及 Files 选择缓存。上传、挂载或发送失败时保留文本与附件；重试复用已成功上传的 file ID 和已完成的挂载，避免重复操作。切换 workspace/session 后清空当前输入状态。
 - 无文本且无附件、发送中、已归档、已终止或已删除的 Session 不能发送；只有 idle 或初始 queued Session 可提交新消息。运行期间保留输入框草稿，但 Send 和 Enter 不发请求；草稿只在当前页面内存中，刷新后丢失。本次不增加客户端待发队列或自动重发。
 - running、queued 或 rescheduled Session 显示停止按钮，并通过既有 `user.interrupt` 合同停止。
 - `user.interrupt` 是控制事件，在用户消息命名空间分类之前归为状态，不生成 User 气泡或原始 JSON 正文。对话中的中断提示在请求未处理或本轮尚未回到 idle 时显示「正在停止」，已处理且观察到同一执行范围的 idle 后显示中性的方形图标、「已停止」与「已由用户停止」。停止请求成功仅表示已提交中断，Composer 保持停止按钮禁用，直到服务端确认 Session 不再运行；请求失败恢复重试，草稿不清空。
@@ -168,6 +184,10 @@ stateDiagram-v2
 
 ## 附件与资源验收
 
+- Inspector Events 的 Raw JSON 直接使用完整事件，每条原始事件对应一条 Debug 详情，不经过 Transcript 的文本、Thinking、工具内容块拆分。图片、文档和混合内容必须原样保留，复制按钮与详情显示同一完整内容。`SessionTracePanel.test.tsx` 覆盖用户图片/文档和 Agent 混合内容的原始详情；浏览器验收使用真实 history 样本复现修复前的图片块丢失，并确认修复后 Raw JSON 保留 `image.source.file_id`。
+- 事件缓存不能把 `processed_at` 当作内容版本号。同 ID、同处理时间的完整事件内容发生变化时，history 与 SSE 合并都在原位置替换整条记录，包括图片块、元数据的补齐和删除；不逐字段拼接旧内容。未处理事件或流式占位不能覆盖已处理记录。结构相同的重复事件保留原缓存引用，JSON 对象字段顺序不影响比较。`api.test.ts` 覆盖缓存替换、重复内容、正式记录保护及主/子线程 history 刷新补回图片。
+- Composer 上传附件后，按 Files 返回的 `mime_type` 将 PNG、JPEG、WebP、GIF 作为 `image.source = {type: "file", file_id}` 与用户文本一起发送。图片不添加 Session resource，也不把沙箱路径加入消息；仅图片消息省略文本块。服务端沿用消息图片物化、投递和 Brain attachment 链路。普通文件继续挂载并把运行时路径加入文本，混合附件同时包含路径文本和图片块。发送失败时保留已上传 metadata，重试不重复上传图片。
+- 图片回归覆盖四种 MIME、无沙箱挂载、发送失败重用上传结果、仅图片与图片/普通文件混合发送。
 - `SessionMessageComposer.test.tsx` 覆盖上传/挂载/发送失败后的恢复、多附件、同名文件隔离、仅附件发送、移除附件和重复提交保护。
 - `sessionAttachments.test.ts` 覆盖 C0/C1/DEL 控制字符、空名与点路径、上传名和挂载名一致、原始附件与内容保留，以及已有上传 metadata 的非法挂载路径恢复；资源刷新测试验证非资源字段变化保留 Session 对象、资源内容变化仍能同步。
 - `useSessionResourceRefresh.test.tsx` 覆盖运行期发现输出文件、idle 时立即刷新、刷新失败保留旧列表、重试和 workspace 切换的旧响应隔离。
@@ -180,10 +200,10 @@ stateDiagram-v2
 用户提供的 `platform.claude.com.har` 中，`0hb36q-3rvz8d.js` 与 `1vfc34t0k8rxd.js` 包含 `useListSessionFiles`、`sessionFilesQueryKey` 和 `useDownloadFileForWorkspace`：通过 `scope_id` 查询文件、按组织/工作区/会话缓存、传入 abort signal，并使用 Files SDK 下载 Blob、保留文件名和延后回收对象 URL。本实现参考这些数据流与交互行为，使用项目自身的 shadcn 组件和语义令牌。HAR 未包含完整的聊天末尾文件卡片组件，不能据此声称与 Claude 的该组件逐像素一致；HAR、原始 JS 和请求凭据不纳入仓库。
 
 - `api.test.ts` 覆盖带 session scope 的全分页请求、beta/workspace/cookie/abort signal，以及循环游标终止。
+- `sessionFilePreviewModel.test.ts` 覆盖预览类型判定、大小上限、分隔文本解析、行列截断和 Blob 类型强制；`SessionOutputFiles.test.tsx` 另覆盖不支持类型保持下载、预览加载失败、表格预览与关闭、HTML 沙箱与 referrer 属性、关闭时取消请求、列表刷新保留预览。
 - `SessionOutputFiles.test.tsx` 覆盖上传文件排除、输出 ID 去重、无输出占位、错误重试与旧卡片保留、作用域切换取消、运行期与 idle 刷新、下载失败恢复及重复点击保护。
 - `SessionDetailPage.scroll.test.tsx` 覆盖文件卡片独立位于所属回复下方、关闭 Inspector 后可下载，以及搜索/子线程作用域切换。
 - 对 React Query 轮询与组件验证，先通过 `bun test --preload ./src/test/setup.ts ...` 初始化 DOM，避免 Query Core 在其他纯工具测试先加载时被缓存为 server mode。
-
 
 ### 按回复展示输出文件
 
@@ -200,7 +220,6 @@ stateDiagram-v2
 
 `SessionTranscriptView.test.tsx` 验证两轮之间文件留存、流式时隐藏以及结束后归位；`SessionOutputFiles.test.tsx` 验证最新优先与展开/收起；`sessionOutputModel.test.ts` 和 `SessionTranscriptContent.test.tsx` 验证同名路径隔离、编码路径、别名及正文链接下载。
 
-
 ### 短视口与浏览器缩放
 
 当视口高度不超过600px时，会话工作区外壳允许纵向滚动，内部保留640px的最小布局高度，避免页头、时间线及检查器挤压消息输入区。正常高度继续保持事件区独立滚动。验收应使用Chrome原生100%和200%缩放，核对输入框及发送按钮完整可达，不能仅用DPR或窄视口替代。
@@ -212,7 +231,6 @@ stateDiagram-v2
 ## 快速查看页头
 
 会话快速查看页头保留会话标题和完整 ID，重复说明“无需离开列表”的内容仅供辅助技术读取，不占用可见页头空间。关闭、退出过渡及焦点恢复仍由现有 Sheet 生命周期控制。
-
 
 ## 快速查看与详情的状态文案一致性
 
@@ -241,7 +259,6 @@ Inspector详情正文和ScrollArea内容均受面板宽度约束，长事件JSON
 上下文用量图仅有一个数据点时直接显示标记，不能依赖悬停才能看见已有用量；继续使用真实事件时间，不补造时间跨度。多点路径、悬停联动和事件选择合同保持。session-inspector-details-review-2026-10-26记录15组隔离样本；单点补充修复后4组线程截图已重采，事件JSON已滚动到末尾，整页仍待联合验收。
 
 Inspector内嵌Traces时，外层ScrollArea内容宽度约束在面板内，不能由稠密表格的最小宽度撑开。筛选、时间范围和刷新在面板内换行，表格保留局部横向滚动；节点详情继续复用共享TraceDetailView与SpanDetailPanel，不创建独立版本。session-traces-joined-review-2026-10-26记录8组完整Inspector隔离对比及节点/末列观察；状态搜索、Escape焦点恢复、详情关闭与返回列表已复核。样本仅使用模拟GET，不证明真实链路采集或后端验收。
-
 
 ### 窄屏默认面板
 

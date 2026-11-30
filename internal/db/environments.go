@@ -24,6 +24,8 @@ type Environment struct {
 	Scope               *string
 	Provider            string
 	ResolvedTemplate    string
+	ResolvedBuildJobID  *int64
+	ResolvedPackages    json.RawMessage
 	BuildJobID          *int64
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
@@ -56,6 +58,8 @@ type EnvironmentKey struct {
 }
 
 type EnvironmentWork struct {
+	QueuedAt              *time.Time
+	TraceParent           string
 	UUID                  string
 	ExternalID            string
 	OrganizationUUID      string
@@ -389,13 +393,14 @@ func (d *DB) StopEnvironmentWork(ctx context.Context, workspaceUUID string, envi
 	return row.work(), mapNoRows(err)
 }
 
-func (d *DB) RequeueEnvironmentWorkIfRecoverable(ctx context.Context, work EnvironmentWork, retryAt time.Time) (bool, error) {
+func (d *DB) RequeueEnvironmentWorkIfRecoverable(ctx context.Context, work EnvironmentWork, retryAt time.Time, allowInitial bool) (bool, error) {
 	mapper := NewEnvironmentWorkMapper(d.mapperDB)
 	rowsAffected, err := mapper.RequeueIfRecoverable(ctx, environmentWorkRecoveryRetryParams{
 		OrganizationUUID: work.OrganizationUUID,
 		WorkspaceUUID:    work.WorkspaceUUID,
 		EnvironmentUUID:  work.EnvironmentUUID,
 		WorkUUID:         work.UUID,
+		AllowInitial:     allowInitial,
 		RetryAt:          retryAt,
 	})
 	return rowsAffected == 1, err
@@ -545,6 +550,7 @@ func (d *DB) ScheduleEnvironmentSandboxRecoveryForCodeSession(
 	codeSessionExternalID string,
 	providerSandboxID string,
 	cause error,
+	traceParent string,
 ) (bool, error) {
 	lastError := "provider sandbox not found"
 	if cause != nil {
@@ -555,6 +561,7 @@ func (d *DB) ScheduleEnvironmentSandboxRecoveryForCodeSession(
 		CodeSessionExternalID: codeSessionExternalID,
 		ProviderSandboxID:     providerSandboxID,
 		LastError:             lastError,
+		TraceParent:           nullableString(traceParent),
 	})
 	if err != nil {
 		return false, err
@@ -592,6 +599,7 @@ func environmentWriteParamsFrom(env Environment) environmentWriteParams {
 		Name: env.Name, Description: env.Description,
 		Config: agentJSONArg(env.Config), Metadata: agentJSONArg(env.Metadata),
 		BuildJobID: env.BuildJobID, Scope: env.Scope, Provider: env.Provider, ResolvedTemplate: env.ResolvedTemplate,
+		ResolvedBuildJobID: env.ResolvedBuildJobID, ResolvedPackages: agentJSONArg(env.ResolvedPackages),
 		CreatedAt: env.CreatedAt, UpdatedAt: env.UpdatedAt,
 	}
 }
@@ -611,6 +619,7 @@ func environmentWorkWriteParamsFrom(work EnvironmentWork) environmentWorkWritePa
 		EnvironmentExternalID: work.EnvironmentExternalID,
 		SessionUUID:           work.SessionUUID, Metadata: agentJSONArg(work.Metadata),
 		Secret: work.Secret, State: work.State, CreatedAt: work.CreatedAt,
+		TraceParent: nullableString(work.TraceParent),
 	}
 }
 
@@ -655,7 +664,9 @@ func (r environmentMapperRow) environment() Environment {
 		WorkspaceUUID: r.WorkspaceUUID, CreatedByAPIKeyUUID: stringFromNullable(r.CreatedByAPIKeyUUID),
 		Name: r.Name, Description: r.Description, Config: bytes.Clone(r.Config), Metadata: bytes.Clone(r.Metadata),
 		BuildJobID: r.BuildJobID, Scope: r.Scope, Provider: r.Provider, ResolvedTemplate: r.ResolvedTemplate,
-		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, ArchivedAt: r.ArchivedAt, DeletedAt: r.DeletedAt,
+		ResolvedBuildJobID: r.ResolvedBuildJobID, ResolvedPackages: bytes.Clone(r.ResolvedPackages),
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
+		ArchivedAt: r.ArchivedAt, DeletedAt: r.DeletedAt,
 	}
 }
 
@@ -668,7 +679,12 @@ func (r environmentKeyMapperRow) key() EnvironmentKey {
 }
 
 func (r environmentWorkMapperRow) work() EnvironmentWork {
+	var traceParent string
+	if r.TraceParent != nil {
+		traceParent = *r.TraceParent
+	}
 	return EnvironmentWork{
+		QueuedAt: r.QueuedAt, TraceParent: traceParent,
 		UUID: r.UUID, ExternalID: r.ExternalID, OrganizationUUID: r.OrganizationUUID,
 		WorkspaceUUID: r.WorkspaceUUID, EnvironmentUUID: r.EnvironmentUUID,
 		EnvironmentExternalID: r.EnvironmentExternalID,

@@ -35,9 +35,9 @@ function textChunk(text = "answer", finish: string | null = "stop"): Payload {
 }
 
 test("Chat adapter reports HTTP errors without retrying the OMA model request", async () => {
-  for (const [status, code] of [[401, "AUTH"], [403, "AUTH"], [429, "RATE_LIMIT"], [503, "SERVER"]] as const) {
+  for (const [status, code] of [[401, "AUTH"], [403, "AUTH"], [429, "RATE_LIMIT"], [503, "SERVER"], [400, "SESSION_BUDGET_REACHED"], [503, "MODEL_PRICE_UNAVAILABLE"]] as const) {
     let requests = 0;
-    const api = new OmaApi("http://model.test", (async (_input, _init) => { requests++; return Response.json({ error: { message: "denied" } }, { status }); }) as typeof fetch);
+    const api = new OmaApi("http://model.test", (async (_input, _init) => { requests++; return Response.json({ error: { code: code.toLowerCase(), message: "denied" } }, { status }); }) as typeof fetch);
     const a = assignment(); a.launch.models = { "chat-model": { id: "chat-model", api_backend: "chat_completions" } }; api.assignments.set(a.session_id, a);
     await expect(collect(new AiSdkAdapter(omaModelOptions(api)).stream(options(a.session_id)))).rejects.toMatchObject({ code, message: "denied" });
     expect(requests).toBe(1);
@@ -142,9 +142,8 @@ test("Chat adapter sends tool history and retains OMA event identity after repla
   const assembler = new BlockAssembler(); for (const chunk of await collect(adapter.stream(request))) assembler.push(chunk);
   const saved = assembler.message({ provider: "oma", model: "chat-model", replayState: assembler.replayState });
   expect(saved.source.replayState).toMatchObject({ blocks: [{ index: 0 }, { index: 1 }] });
-  const first = assistantMessages(a.session_id, "fallback", saved)[0]!;
-  expect(first.model_request_start_id).toBe("span_chat");
-  expect(assistantMessages(a.session_id, "other", saved)[0]!.id).toBe(first.id);
+  expect(saved.source.replayState).toMatchObject({ response: { requestID: "span_chat", messageID: "chat_1" } });
+  expect(assistantMessages(a.session_id, "fallback", saved)).toMatchObject([{ type: "agent.message", model_request_start_id: expect.any(String) }]);
   const body = await requests[0]!.json();
   expect(body).toMatchObject({ model: "chat-model", stream: true, max_completion_tokens: 100, temperature: 0.5,
     tools: [{ type: "function", function: { name: "Bash" } }] });
@@ -224,4 +223,19 @@ test("Chat adapter numbers a tool when its name arrives, matching the Go observe
     { type: "block-start", index: 0, blockType: "text" }, { type: "block-start", index: 1, blockType: "tool-call" },
   ]);
   expect(chunks).toContainEqual({ type: "block-end", index: 1, block: { type: "tool-call", id: ToolCallId("call_1"), name: "Bash", arguments: '{"a":1}' } });
+});
+
+test("Chat adapter preserves text then thinking then text even when the SDK reuses block IDs", async () => {
+  const { a, adapter } = setup([
+    textChunk("first", null),
+    { id: "chat_1", choices: [{ index: 0, delta: { reasoning_content: "think" } }] },
+    textChunk("last"), "[DONE]",
+  ]);
+  const chunks = await collect(adapter.stream(options(a.session_id)));
+  expect(chunks.filter(chunk => chunk.type === "block-end").map(chunk => chunk.block.type)).toEqual(["text", "reasoning", "text"]);
+  const assembler = new BlockAssembler();
+  for (const chunk of chunks) assembler.push(chunk);
+  expect(assembler.message({ provider: "oma", model: "chat-model" }).content).toEqual([
+    { type: "text", text: "first" }, { type: "reasoning", text: "think" }, { type: "text", text: "last" },
+  ]);
 });

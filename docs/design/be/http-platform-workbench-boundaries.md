@@ -31,7 +31,7 @@
   - 服务 service API 和 platform `/v1`；不替代管理后台的 organization-scoped platform proxy，也不负责入口鉴权。
 - `internal/workbench`
   - 承载 Workbench HTTP route registration、prompt/revision/evaluation/KV 业务流，以及上游 Anthropic 代理调用。
-  - 只通过 `RegisterOrgWorkbenchRoutes` 暴露路由挂载入口给 `internal/api`；入口接收数据库和 Vault service，按请求 workspace 与真实模型 ID 解析 Provider。
+  - 只通过 `RegisterOrgWorkbenchRoutes` 暴露路由挂载入口给 `internal/api`；入口接收数据库和 Vault service，按请求组织与真实模型 ID 解析 Provider，工作区继续限定资源和客户端鉴权范围。
 - `internal/codesessions`
   - `Handler` 是 code-session 的 HTTP/协议边界，负责 chi 路由注册、请求鉴权、CCR worker ingress、upstream proxy、MITM CA 生命周期与 OTLP 文件日志锁。
   - `Service` 是可跨入口复用的业务边界，只依赖数据库并负责编排 code-session 创建、事件队列、worker 输出映射、tool permission 与公开 session 事件发布。
@@ -44,6 +44,7 @@
 - `registerVersionedAPIRoutes` 统一挂载 `/v1`、`/v2`；`/v1` 通用资源只注册一次，并由凭据感知中间件选择 service API key 或 platform session 鉴权链。
 - `/v1/sessions` 及其子路由直接进入 Session 资源处理；`?beta=true` 可继续使用，但不是访问前提。API key 和平台会话仍经过上述鉴权链。
 - `/v1/agents`、Agent 子路由及 `/v1/agents:search` 不校验 `beta` 查询参数；省略参数、`beta=true` 和 `beta=false` 均直接进入对应资源处理。鉴权、请求体校验和版本冲突规则继续适用。Agent API 普通回归覆盖无查询参数的创建、更新、读取、归档、列表、版本和搜索，以及旧参数兼容。
+- `/v1/environments`、`/v1/memory_stores`、`/v1/vaults` 及其子路由接受省略 `beta` 查询参数和 `anthropic-beta` 请求头的调用，也兼容继续发送这些字段的客户端。各路由按原有规则校验凭据和请求内容。
 - `/v1` platform privacy consent 路由从 `platformapi` 注册；code-session worker、ingress 与 upstream proxy 路由由 `codesessions.Handler` 注册，并在 handler 内执行专用鉴权。
 - `/v1/messages` 进入通用凭据感知中间件；code-session Messages token 只在 service auth 的这个 `POST` 路径被接受。
 - `registerPlatformConsoleRoutes` 将 `/api`、`/auth`、`/oauth`、`/web-api` 的平台 console 路由直接注册到根 chi router，不再通过成对的精确路径和 wildcard handler 转发到第二个 router。
@@ -97,4 +98,10 @@ flowchart LR
 
 若全量测试失败，应先区分是否来自既有 platform-host 分流/会话恢复问题，避免把行为修复混入包边界迁移。
 
-Workbench 上游测试必须覆盖 workspace Provider 解析、真实模型 ID 原样使用，以及未配置 Provider 时失败关闭。
+Workbench 上游测试必须覆盖 organization Provider 解析、真实模型 ID 原样使用，以及未配置 Provider 时失败关闭。
+
+## 平台管理员目标组织访问（2026-10-28）
+
+Console 目标头平台来源由请求 Principal 表达，资源层仍验证路径组织与真实工作区归属。Bootstrap 返回 organization_access 与有效权限，账号和 memberships 保持真实身份。SSE/下载/同源受保护图片传播请求头并随 scope 取消，后台 client 与外部资源不传播目标头。
+
+完整权限及进入/退出合同见 [平台超级管理员设计](../platform-super-admin.md)。

@@ -45,6 +45,13 @@ func TestProxyMessagesHeadersAllowOnlyProtocolHeaders(t *testing.T) {
 	}
 }
 
+func TestProxyMessagesHeadersDefaultMissingAnthropicVersion(t *testing.T) {
+	headers := proxyMessagesHeaders(http.Header{"Content-Type": {"application/json"}}, "server-provider-key")
+	if headers.Get("Anthropic-Version") != "2023-06-01" {
+		t.Fatalf("Anthropic-Version = %q, want default", headers.Get("Anthropic-Version"))
+	}
+}
+
 func TestProxyMessagesModelUsesRealIDUnchanged(t *testing.T) {
 	modelID, err := proxyMessagesModel([]byte(`{"model":"kimi-k2.5","max_tokens":16}`))
 	if err != nil {
@@ -146,5 +153,31 @@ func TestProxyProviderErrorDistinguishesMissingProviderFromLoadFailure(t *testin
 				t.Fatalf("status=%d body=%#v", recorder.Code, response)
 			}
 		})
+	}
+}
+
+func TestProxyChatHeadersExcludeBrowserAndMessagesCredentials(t *testing.T) {
+	headers := proxyModelHeaders(http.Header{
+		"Cookie":            {"sessionKey=browser"},
+		"Authorization":     {"Bearer browser"},
+		"Anthropic-Version": {"2023-06-01"},
+		"Anthropic-Beta":    {"private-beta"},
+		"X-Csrf-Token":      {"browser"},
+		"Content-Type":      {"application/json"},
+	}, llmproviders.Upstream{APIBackend: llmproviders.ChatCompletions, APIKey: "provider-key"})
+	if headers.Get("Authorization") != "Bearer provider-key" || headers.Get("Content-Type") != "application/json" || len(headers) != 2 {
+		t.Fatalf("outbound chat headers = %#v", headers)
+	}
+}
+
+func TestProxyChatRequiresOrganizationAuthentication(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "/api/organizations/org_test/proxy/v1/chat/completions", nil)
+	routeContext := chi.NewRouteContext()
+	routeContext.URLParams.Add("orgUuid", "org_test")
+	request = request.WithContext(context.WithValue(request.Context(), chi.RouteCtxKey, routeContext))
+	recorder := httptest.NewRecorder()
+	handleProxyModel(nil, nil, http.DefaultClient, llmproviders.ChatCompletions)(recorder, request)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want hidden organization", recorder.Code)
 	}
 }

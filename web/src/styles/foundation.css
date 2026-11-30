@@ -2,11 +2,11 @@
 
 @theme inline {
   --font-sans:
-    'Geist Variable', Geist, 'Anthropic Sans Variable', 'Anthropic Sans', ui-sans-serif, system-ui, -apple-system,
-    BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    'Geist Variable', Geist, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica,
+    Arial, sans-serif;
   --font-mono:
-    'Geist Mono Variable', 'Geist Mono', 'Anthropic Mono Variable', 'Anthropic Mono', 'SF Mono', ui-monospace,
-    SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+    'Geist Mono Variable', 'Geist Mono', 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    'Liberation Mono', 'Courier New', monospace;
   --ease-snappy-out: cubic-bezier(0.175, 0.885, 0.32, 1.1);
 
   --color-popover-foreground: var(--popover-foreground);
@@ -343,14 +343,14 @@
 }
 
 html {
-  min-width: 320px;
+  min-width: 0;
   background: var(--background);
   color-scheme: var(--color-scheme);
 }
 
 body {
   margin: 0;
-  min-width: 320px;
+  min-width: 0;
   min-height: 100vh;
   background: var(--background);
   color: var(--foreground);
@@ -489,4 +489,12 @@ input[type='search'][data-custom-clear]::-webkit-search-cancel-button {
 .managed-resource-field:focus-visible {
   outline: none;
   box-shadow: none;
+}
+
+code,
+pre,
+kbd,
+samp,
+.font-mono {
+  font-variant-ligatures: none;
 }

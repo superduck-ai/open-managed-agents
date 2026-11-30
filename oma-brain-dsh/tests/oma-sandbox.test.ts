@@ -1,129 +1,15 @@
+import { runSubagent, subagentScripts } from "./subagent-tools.ts";
 import { expect, test } from "bun:test";
 import { Context } from "@deepseek-ai/cordis";
-import { ToolCallId } from "@deepseek-ai/dsh-llm";
 import { OmaApi } from "../src/api.ts";
 import { createOmaSession } from "../src/oma-session.ts";
 import { mountOma } from "../src/plugin.ts";
 import * as OmaSandboxProvider from "../src/oma-sandbox/index.ts";
-import { SandboxMcp, sandboxCallTimeoutMs } from "../src/oma-sandbox/client.ts";
+import { SandboxCalls, sandboxCallTimeoutMs } from "../src/oma-sandbox/client.ts";
 import * as SandboxTools from "../src/sandbox-tools/index.ts";
 import { sandboxToolDefinitions } from "../src/sandbox-tools/definitions.ts";
 import { assignment, Backend, textEvents, toolEvents } from "./backend.ts";
 import type { Payload } from "../src/json.ts";
-
-test("sandbox call timeout outlasts the requested Bash timeout", () => {
-  const tools = sandboxToolDefinitions();
-  const bash = tools.find((tool) => tool.name === "Bash")!;
-  const read = tools.find((tool) => tool.name === "Read")!;
-  expect(sandboxCallTimeoutMs(bash, { command: "true", timeout: 600 })).toBe(665_000);
-  expect(sandboxCallTimeoutMs(bash, { command: "true", timeout: 3600 })).toBe(665_000);
-  expect(sandboxCallTimeoutMs(bash, { command: "true", timeout: 300 })).toBe(365_000);
-  expect(sandboxCallTimeoutMs(bash, { command: "true" })).toBe(185_000);
-  expect(sandboxCallTimeoutMs(bash, { command: "true", timeout: "900" })).toBe(185_000);
-  expect(sandboxCallTimeoutMs(read, { file_path: "/tmp/a", timeout: 600 })).toBe(185_000);
-});
-
-test("a silent Bash call outlives Bun's default socket idle timeout", async () => {
-  const child = Bun.spawn([process.execPath, "tests/sandbox-idle-worker.ts"], {
-    env: { ...process.env, BUN_CONFIG_HTTP_IDLE_TIMEOUT: "2", TEST_TOOL_DELAY_MS: "9000" },
-    stdout: "pipe", stderr: "pipe",
-  });
-  const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-  expect(code).toBe(0);
-  expect(JSON.parse(output.trim().split("\n").at(-1)!)).toEqual({ ok: true, result: { content: [{ type: "text", text: "finished" }] } });
-}, 30_000);
-
-test("sandbox tool calls disable Bun's socket idle timeout and bound the request by the call timeout", async () => {
-  const idleTimeouts: unknown[] = [];
-  const deadlines: AbortSignal[] = [];
-  const api = new OmaApi("http://oma.test", (async (input: RequestInfo | URL, init?: RequestInit & { timeout?: unknown }) => {
-    const request = new Request(input, init);
-    const body = request.method === "POST" ? await request.json() as Payload : {};
-    if (body.method === "server/discover") return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } }, { status: 404 });
-    if (body.method === "initialize") return Response.json({ jsonrpc: "2.0", id: body.id, result: {
-      protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "sandbox", version: "1" },
-    } });
-    if (body.method !== "tools/call") return new Response(null, { status: 202 });
-    idleTimeouts.push(init?.timeout);
-    if (init?.signal) deadlines.push(init.signal);
-    return Response.json({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "ok" }] } });
-  }) as typeof fetch);
-  const a = assignment(); api.assignments.set(a.session_id, a);
-  const executor = new SandboxMcp(api, a.session_id);
-  const tools = sandboxToolDefinitions();
-  try {
-    await executor.call(tools.find((tool) => tool.name === "Bash")!, { command: "true", timeout: 600 }, new AbortController().signal);
-    await executor.call(tools.find((tool) => tool.name === "Read")!, { file_path: "/tmp/a" }, new AbortController().signal);
-    expect(idleTimeouts).toEqual([false, false]);
-    expect(deadlines).toHaveLength(2);
-    expect(deadlines.every((signal) => !signal.aborted)).toBe(true);
-  } finally { await executor.close(); }
-});
-
-test("OMA providers isolate roots, initialize lazily and retain separate MCP sessions", async () => {
-  const ctx = new Context();
-  const requests: { id: string; method: string; mcpSession: string | null }[] = [];
-  const api = new OmaApi("http://sandbox.test", (async (input, init) => {
-    const request = new Request(input, init);
-    const path = new URL(request.url).pathname;
-    const id = path.split("/")[1]!;
-    if (request.method === "GET") return new Response(null, { status: 405 });
-    const body = await request.json() as Record<string, any>;
-    const method = body.method;
-    if (method === "server/discover") return Response.json({ jsonrpc: "2.0", id: body.id, error: { code: -32601, message: "Method not found" } }, { status: 404 });
-    requests.push({ id, method, mcpSession: request.headers.get("Mcp-Session-Id") });
-    expect(request.headers.get("Authorization")).toBe(`Bearer mcp_${id}`);
-    expect(request.headers.has("X-OMA-MCP-Client-ID")).toBe(false);
-    expect(request.headers.has("X-Brain-Epoch")).toBe(false);
-    if (method === "notifications/initialized") return new Response(null, { status: 202 });
-    return Response.json({
-      jsonrpc: "2.0", id: body.id,
-      result: method === "initialize"
-        ? { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "test", version: "1" } }
-        : { content: [{ type: "text", text: id }] },
-    }, { headers: { "Mcp-Session-Id": `mcp_${id}` } });
-  }) as typeof fetch);
-  const a = assignment();
-  const b = assignment();
-  for (const value of [a, b]) {
-    value.mcp_config = { mcpServers: { sandbox: { type: "http", url: `http://sandbox.test/${value.session_id}/mcp`, headers: { Authorization: `Bearer mcp_${value.session_id}` } } } };
-    api.assignments.set(value.session_id, value);
-  }
-  const scopeA = ctx.isolate("sandboxExecutor");
-  const scopeB = ctx.isolate("sandboxExecutor");
-  try {
-    const providerA = await scopeA.plugin(OmaSandboxProvider, { api, sessionId: a.session_id });
-    await scopeB.plugin(OmaSandboxProvider, { api, sessionId: b.session_id });
-    const executorA = scopeA.get("sandboxExecutor")!;
-    const executorB = scopeB.get("sandboxExecutor")!;
-    expect(executorA).toBeDefined();
-    expect(executorB).not.toBe(executorA);
-    expect(ctx.get("sandboxExecutor")).toBeUndefined();
-    expect(requests).toHaveLength(0);
-    const tool = sandboxToolDefinitions().find((tool) => tool.name === "Bash")!;
-    const signal = new AbortController().signal;
-    for (const executor of [executorA, executorB, executorA]) {
-      await executor.provision!(signal);
-      await executor.call(tool, { command: "pwd" }, signal);
-    }
-    await providerA.dispose();
-    expect(scopeA.get("sandboxExecutor")).toBeUndefined();
-    expect(scopeB.get("sandboxExecutor")).toBe(executorB);
-    await executorB.provision!(signal);
-    await executorB.call(tool, { command: "still available" }, signal);
-    for (const value of [a, b]) {
-      const calls = requests.filter((entry) => entry.id === value.session_id);
-      expect(calls.map((entry) => entry.method)).toEqual([
-        "initialize", "notifications/initialized", "tools/call", "tools/call",
-      ]);
-      expect(calls.filter((entry) => entry.method === "tools/call").every(
-        (entry) => entry.mcpSession === `mcp_${value.session_id}`,
-      )).toBe(true);
-    }
-  } finally {
-    await ctx.fiber.dispose();
-  }
-});
 
 async function fixture(tools?: string[]) {
   const b = new Backend();
@@ -149,7 +35,7 @@ async function fixture(tools?: string[]) {
   };
 }
 
-test("children share the root provider and archiving a child preserves its executor and MCP connection", async () => {
+test("DSH child disposal preserves the root executor", async () => {
   const f = await fixture();
   try {
     await f.session.open();
@@ -157,26 +43,19 @@ test("children share the root provider and archiving a child preserves its execu
     expect(f.b.mcpMethods).toEqual([]);
     const provider = f.providers()[0]!;
     const executor = provider.ctx.get("sandboxExecutor");
-    f.b.modelScript = [toolEvents("child", "child_call"), textEvents("child report")];
-    const report = JSON.parse(await f.session.subagents.send({
-      name: "child", system_prompt: "Inspect files", message: "Inspect the workspace",
-    }, new AbortController().signal));
+    subagentScripts(f.b, [textEvents("received child report")], [toolEvents("child", "child_call"), textEvents("child report")]);
+    const report = await runSubagent(f.session, "subagent", { description: "child", prompt: ["Inspect files", "Inspect the workspace"].filter(Boolean).join("\n") });
     expect(report.report).toBe("child report");
+    await f.session.subagents.wait();
+    await f.session.agent.whenIdle();
     expect(f.providers()).toEqual([provider]);
-    expect(f.consumers()).toHaveLength(2);
-    for (const consumer of f.consumers()) expect(consumer.ctx.get("sandboxExecutor")).toBe(executor);
-    const agent = f.session.agent;
-    const archived = await agent.ctx.tools.execute({
-      callId: ToolCallId("archive_child"), name: "archive_agent", arguments: { thread_id: report.thread_id },
-      agent, signal: new AbortController().signal,
-    });
-    expect(archived.isError).toBe(false);
     expect(f.consumers()).toHaveLength(1);
     expect(provider.ctx.get("sandboxExecutor")).toBe(executor);
+    f.b.onModel = undefined;
     f.b.modelScript = [toolEvents("parent", "parent_call"), textEvents("done")];
     await f.session.receive("parent_input", { content: "Continue" });
     expect(f.b.executions.map((call) => call.arguments.command)).toEqual(["child", "parent"]);
-    expect(f.b.mcpMethods).toEqual(["initialize", "notifications/initialized", "tools/call", "tools/call"]);
+    expect(f.b.executions).toHaveLength(2);
     await f.session.close();
     expect(f.providers()).toHaveLength(0);
     expect(f.consumers()).toHaveLength(0);
@@ -219,8 +98,7 @@ test("root close keeps the provider alive until a child's tool result checkpoint
       await persist(id, ...args);
     };
     f.b.modelScript = [toolEvents("child", "draining_call"), textEvents("done")];
-    settled = f.session.subagents.send({ name: "child", system_prompt: "Test", message: "Run" },
-      new AbortController().signal).catch(() => {});
+    settled = runSubagent(f.session, "subagent", { description: "child", prompt: ["Test", "Run"].filter(Boolean).join("\n") }).catch(() => {});
     await writing.promise;
     let closed = false;
     const closing = f.session.close().then(() => { closed = true; });
@@ -237,25 +115,6 @@ test("root close keeps the provider alive until a child's tool result checkpoint
     await f.close();
   }
 });
-
-test("provider rejects absent, ambiguous or local-command MCP configuration", async () => {
-  const { sandboxEndpoint } = await import("../src/oma-sandbox/config.ts");
-  for (const config of [{}, { mcpServers: { other: { type: "http", url: "https://other.test/mcp" } } },
-    { mcpServers: { sandbox: { command: "sh" } } },
-    { mcpServers: { sandbox: { type: "http", url: "file:///tmp/mcp" } } }]) {
-    expect(() => sandboxEndpoint(config)).toThrow();
-  }
-});
-
-test("server-relative MCP configuration resolves against the OMA API origin", async () => {
-  const { sandboxEndpoint } = await import("../src/oma-sandbox/config.ts");
-  const endpoint = sandboxEndpoint({ mcpServers: { sandbox: {
-    type: "http", url: "/v2/ccr-sessions/session/sandbox/mcp", headers: { Authorization: "Bearer session" },
-  } } }, "https://oma.example");
-  expect(endpoint.url).toBe("https://oma.example/v2/ccr-sessions/session/sandbox/mcp");
-  expect(endpoint.headers).toEqual({ Authorization: "Bearer session" });
-});
-
 
 test.each(["user.interrupt", "control_request"])("confirmed %s ends as end_turn and permits another turn in the same session", async (type) => {
   const f = await fixture();
@@ -293,7 +152,7 @@ test("root model requests expose only the session's enabled sandbox tools", asyn
       await f.session.receive("allowlist_input", { content: "Inspect available tools" });
       expect(f.b.requests).toHaveLength(1);
       expect((f.b.requests[0]!.tools ?? []).map((tool: { name: string }) => tool.name))
-        .toEqual([...tools, "archive_agent", "list_agents", "send_to_agent"].sort());
+        .toEqual([...tools, "interrupt_agent", "list_agents", "send_message", "skill", "subagent"].sort());
       expect(f.b.sandboxCount).toBe(0);
       expect(f.b.mcpMethods).toEqual([]);
     } finally { await f.close(); }
@@ -320,4 +179,71 @@ test("sandbox Bash projection preserves model and public tool output", async () 
     expect(results).toHaveLength(1);
     expect(results[0]!.content).toEqual([{ type: "text", text: stdout }]);
   } finally { await f.close(); }
+});
+
+test("a lost sandbox call becomes a model-visible tool error and the turn continues", async () => {
+  const f = await fixture(["Bash"]);
+  let executions = 0;
+  f.b.onTool = async () => { executions++; throw new Error("sandbox retired"); };
+  try {
+    await f.session.open();
+    f.b.modelScript = [toolEvents("touch marker", "lost-bash"), textEvents("checked state")];
+    await f.session.receive("lost", { content: "Run Bash" });
+    expect(executions).toBe(1);
+    expect(f.b.requests).toHaveLength(2);
+    const request = JSON.stringify(f.b.requests[1]!.messages);
+    expect(request).toContain("Remote tool outcome is unknown");
+    const results = [...f.b.publicLog.values()].flatMap(event => event.message?.content ?? [])
+      .filter(block => block.type === "tool_result" && block.tool_use_id === "lost-bash");
+    expect(results).toHaveLength(1);
+    expect(results[0]!.is_error).toBe(true);
+    expect([...f.b.publicLog.values()].filter(event => event.type === "session.error")).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+test("submission response loss reuses the native call identity", async () => {
+ const bodies:Payload[]=[];
+ let polls=0;
+ const api=new OmaApi("http://oma.test",Object.assign(async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const request=new Request(input,init);
+  if(request.method==="POST"){
+   bodies.push(await request.json());
+   if(bodies.length===1)throw new Error("response lost after commit");
+   return Response.json({state:"running"});
+  }
+  polls++;
+  return Response.json(polls===1?{state:"running"}:{state:"succeeded",result:{content:[{type:"text",text:"saved"}]}});
+ },{preconnect:fetch.preconnect}));
+ const a=assignment();api.assignments.set(a.session_id,a);
+ const executor=new SandboxCalls(api,a.session_id);
+ const tool=sandboxToolDefinitions().find(tool=>tool.name==="Write")!;
+ expect(await executor.call(tool,{file_path:"/tmp/a",content:"x"},new AbortController().signal,"child","native-call")).toMatchObject({content:[{text:"saved"}]});
+ expect(bodies.map(body=>body.call_id)).toEqual(["native-call","native-call"]);
+ expect(polls).toBe(2);
+});
+
+test("user cancellation retains output confirmed by the sandbox",async()=>{
+ const abort=new AbortController();let cancelled=false;
+ const api=new OmaApi("http://oma.test",Object.assign(async(input:RequestInfo|URL,init?:RequestInit)=>{
+  const request=new Request(input,init);
+  if(request.url.endsWith("/cancel")){cancelled=true;return Response.json({state:"cancel_requested"});}
+  if(request.method==="POST")return Response.json({state:"running"});
+  if(!cancelled){abort.abort({kind:"user"});throw abort.signal.reason;}
+  return Response.json({state:"cancelled",result:{isError:true,content:[{type:"text",text:"partial output"}]}});
+ },{preconnect:fetch.preconnect}));
+ const a=assignment();api.assignments.set(a.session_id,a);
+ const executor=new SandboxCalls(api,a.session_id);
+ const tool=sandboxToolDefinitions().find(tool=>tool.name==="Bash")!;
+ expect(await executor.call(tool,{command:"long"},abort.signal,undefined,"native-cancel")).toMatchObject({isError:true,content:[{text:"partial output"}]});
+ expect(cancelled).toBe(true);
+});
+
+
+test("call deadlines leave time for Bash background handoff and process exit", () => {
+  const tools = sandboxToolDefinitions();
+  const bash = tools.find(tool => tool.name === "Bash")!;
+  expect(sandboxCallTimeoutMs(bash, { timeout: 1, on_timeout: "background" })).toBe(31_000);
+  expect(sandboxCallTimeoutMs(bash, { timeout: 900 })).toBe(630_000);
+  expect(sandboxCallTimeoutMs(bash, {})).toBe(150_000);
+  expect(sandboxCallTimeoutMs(tools.find(tool => tool.name === "Read")!, {})).toBe(180_000);
 });

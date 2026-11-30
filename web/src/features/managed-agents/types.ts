@@ -62,7 +62,7 @@ export type AgentPageResponse = {
   total_count?: number;
 };
 
-export type AgentDetailTab = 'config' | 'sessions' | 'deployments' | 'observability' | 'channels';
+export type AgentDetailTab = 'config' | 'sessions' | 'deployments' | 'observability';
 
 export type AgentDetailVersionFilter = number | null;
 
@@ -249,6 +249,20 @@ export type VaultCredentialApiResponse = {
   vault_id: string;
 };
 
+export type EnvOAuthProviderApiResponse = {
+  enabled: boolean;
+  logo_url?: string;
+  configured: boolean;
+  id: string;
+  name: string;
+  builtin: boolean;
+  authorize_endpoint: string;
+  token_endpoint: string;
+  scope: string;
+  default_secret_name: string;
+  default_allowed_hosts: string[] | null;
+};
+
 export type MemoryApiResponse = {
   id: string;
   content?: string | null;
@@ -343,6 +357,9 @@ export type SessionThreadApiResponse = {
   type: string;
   updated_at?: string;
 };
+
+export type SessionMessageContentBlock =
+  { type: 'text'; text: string } | { type: 'image'; source: { type: 'file'; file_id: string } };
 
 export type QuickstartSessionEvent = Record<string, unknown>;
 
@@ -571,6 +588,7 @@ export type MemoryAttachFormValue = {
 };
 
 export type ManagedEntityFormValues = {
+  originalSessionTitle?: string | null;
   name: string;
   description: string;
   agentId: string;
@@ -587,7 +605,7 @@ export type ManagedEntityFormValues = {
   resourcesChanged: boolean;
   /** Budget cap in USD dollars as typed; empty string means no budget. */
   budgetUsd: string;
-  budgetChanged: boolean;
+  originalBudgetUsd: string;
 };
 
 export type GitRepositoryResourceFormValue = {
@@ -606,6 +624,7 @@ export type SessionFileResourceFormValue = {
 export type EntityOption = {
   id: string;
   label: string;
+  icon?: ReactNode;
   secondary?: string;
   /** Absolute created timestamp for vault pickers (CMA-aligned). */
   createdAt?: string;
@@ -669,10 +688,19 @@ export type AgentEditConfig = z.infer<typeof agentEditConfigSchema>;
 
 export type CredentialTokenEndpointAuthType = 'none' | 'client_secret_post' | 'client_secret_basic';
 
+export type CustomOAuthProvider = {
+  name: string;
+  authorize_endpoint: string;
+  token_endpoint: string;
+  scope: string;
+  client_id?: string;
+  client_secret?: string;
+};
+
 export type CredentialFormValues = {
   displayName: string;
   /** Empty until the user picks a type in the create dialog (CMA progressive form). */
-  authType: '' | 'static_bearer' | 'environment_variable' | 'mcp_oauth';
+  authType: '' | 'static_bearer' | 'environment_variable' | 'mcp_oauth' | 'env_oauth';
   mcpServerUrl: string;
   token: string;
   secretName: string;
@@ -689,6 +717,10 @@ export type CredentialFormValues = {
   refreshAuthType: CredentialTokenEndpointAuthType;
   oauthClientId: string;
   oauthClientSecret: string;
+  envOAuthProviderId: string;
+  envOAuthCustomProvider: CustomOAuthProvider | null;
+  envOAuthClientSecretSaved: boolean;
+  envOAuthManualToken: string;
 };
 
 export type MemoryFormValues = {
@@ -736,6 +768,7 @@ export type EventsTabProps = {
   hasFilter: boolean;
   hoveredEventId: string | null;
   inspector: ReactNode;
+  initiallyShowInspector?: boolean;
   inspectorOpen: boolean;
   isMultiAgent: boolean;
   lanes: SessionDetailLane[];

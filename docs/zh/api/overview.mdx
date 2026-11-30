@@ -13,7 +13,7 @@ http://localhost:38080
 
 ## 前置条件
 
-调用前需要一个可访问的 OMA 部署和工作区 API 密钥。智能体执行还需要 PostgreSQL、S3 兼容对象存储和可用的环境运行器。推理前需在工作区的 **LLM 模型** 页面添加 Provider 及其真实模型 ID。
+调用前需要一个可访问的 OMA 部署和工作区 API 密钥。智能体执行还需要 PostgreSQL、S3 兼容对象存储和可用的环境运行器。推理前需在组织的 **LLM 模型** 页面（`/settings/llm`）添加 Provider 及其真实模型 ID，组织内所有工作区共享此目录。
 
 ## 第一个请求
 
@@ -71,7 +71,7 @@ const client = new Anthropic({
 
 <CardGroup cols={2}>
   <Card title="模型" href="/docs/zh/api/models/list-models">
-    查询当前工作区公开的模型 ID。
+    查询当前组织公开的模型 ID。
   </Card>
   <Card title="消息" href="/docs/zh/api/messages/create-a-message">
     发送模型请求，并通过其下的批处理接口执行大规模异步任务。
@@ -109,7 +109,7 @@ API 参考按资源归属组织：批处理位于消息下，worker 位于环境
 
 ## 响应和追踪
 
-成功响应使用 JSON。服务会在响应头和错误体中返回 `request-id`，用于关联服务端日志。
+普通资源的成功响应通常使用 JSON；会话事件流使用 SSE，批处理结果使用 JSONL，文件下载返回文件内容。OMA 生成的标准错误通常包含 `request_id`，响应头中的 `request-id` 可用于关联日志；模型上游透传响应和文件存储协议可能使用不同格式。
 
 ```json
 {

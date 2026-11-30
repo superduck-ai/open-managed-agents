@@ -10,6 +10,7 @@ import (
 
 // RegisterV1Routes 在已经挂载到 /v1 的 chi router 中注册 code-session 资源。
 func (h *Handler) RegisterV1Routes(router chi.Router) {
+	h.registerToolCallRoutes(router)
 	h.registerRuntimeRoutes(router)
 	h.registerCodeSessionRoutes(router)
 	h.registerBrainClaimRoutes(router)
@@ -22,14 +23,23 @@ func (h *Handler) RegisterV1Routes(router chi.Router) {
 func (h *Handler) RegisterV2Routes(router chi.Router) {
 	h.registerSessionIngressRoutes(router)
 	router.Get("/sessions/{code_session_id}", h.handleSessionContext)
+	router.Head("/sessions/{code_session_id}/budget", h.handleSessionBudget)
+	router.Get("/sessions/{code_session_id}/skills", h.handleSessionSkills)
 	router.Handle("/ccr-sessions/{code_session_id}/mcp", http.HandlerFunc(h.handleMCPProxy))
-	router.Post("/ccr-sessions/{code_session_id}/sandbox/mcp", h.handleSandboxMCP)
+	router.Route("/ccr-sessions/{code_session_id}/threads/{thread_id}/tool-calls", func(r chi.Router) {
+		r.Post("/", h.handleToolCallSubmit)
+		r.Get("/{call_id}", h.handleToolCallWait)
+		r.Post("/{call_id}/cancel", h.handleToolCallCancel)
+		r.Post("/{call_id}/oauth-credential", h.handleToolOAuthCredential)
+	})
 	router.Post("/ccr-sessions/{code_session_id}/web/search", h.handleWebSearch)
 	router.Post("/ccr-sessions/{code_session_id}/web/fetch", h.handleWebFetch)
+	router.Post("/ccr-sessions/{code_session_id}/port-url", h.handlePortURL)
 	router.Handle("/ccr-sessions/{code_session_id}/mcp/*", http.HandlerFunc(h.handleNamedMCPProxy))
 }
 
 func (h *Handler) registerRuntimeRoutes(router chi.Router) {
+	router.Post("/code/sandbox/oauth", h.handleSandboxOAuth)
 	router.Route("/code/upstreamproxy", func(router chi.Router) {
 		router.Get("/ca-cert", h.handleUpstreamProxyCACertificate)
 		router.Get("/ws", h.handleUpstreamProxyWebSocket)
@@ -48,6 +58,9 @@ func (h *Handler) registerCodeSessionRoutes(router chi.Router) {
 		sessionRouter.MethodNotAllowed(handleRemovedCodeSessionPoll)
 		sessionRouter.Post("/sign-commit", h.errorAdapter.Wrap(h.handleSignCommit))
 		sessionRouter.Route("/worker", func(workerRouter chi.Router) {
+			if h.imageAttachments != nil {
+				h.imageAttachments.RegisterRoutes(workerRouter)
+			}
 			workerRouter.Get("/", h.handleGetCodeSessionWorker)
 			workerRouter.Get("/subagent-threads/{thread_id}", h.handleGetCodeSessionSubagentThread)
 			workerRouter.Put("/", h.handlePutCodeSessionWorker)

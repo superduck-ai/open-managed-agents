@@ -22,9 +22,15 @@ func RegisterOrganizationProxyRoutes(r chi.Router, database *db.DB, secretServic
 	client := llmproviders.NewHTTPClient(0)
 	client.Transport = &metering.Transport{Base: client.Transport, Store: database, Calculator: calculator, Source: "api", Logger: logger}
 	r.Post("/proxy/v1/messages", handleProxyMessages(database, secretService, client))
+	r.Post("/proxy/v1/chat/completions", handleProxyModel(database, secretService, client, llmproviders.ChatCompletions))
+	r.Post("/proxy/v1/responses", handleProxyModel(database, secretService, client, llmproviders.Responses))
 }
 
 func handleProxyMessages(database *db.DB, secretService *secrets.Service, client *http.Client) http.HandlerFunc {
+	return handleProxyModel(database, secretService, client, llmproviders.Messages)
+}
+
+func handleProxyModel(database *db.DB, secretService *secrets.Service, client *http.Client, backend string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := visibleOrgUUID(w, r); !ok {
 			return
@@ -42,8 +48,7 @@ func handleProxyMessages(database *db.DB, secretService *secrets.Service, client
 		r.Body = http.MaxBytesReader(w, r.Body, llmproviders.MaxMessagesRequestBodyBytes)
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 				writeProxyRequestTooLarge(w)
 				return
 			}
@@ -60,14 +65,13 @@ func handleProxyMessages(database *db.DB, secretService *secrets.Service, client
 			database,
 			secretService,
 			principal.OrganizationUUID,
-			principal.WorkspaceUUID,
 			modelID,
 		)
 		if err != nil {
 			writeProxyProviderError(w, err)
 			return
 		}
-		if err := upstream.RequireBackend(llmproviders.Messages); err != nil {
+		if err := upstream.RequireBackend(backend); err != nil {
 			writeProxyProviderError(w, err)
 			return
 		}
@@ -76,7 +80,14 @@ func handleProxyMessages(database *db.DB, secretService *secrets.Service, client
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_request_error", "message": err.Error()})
 			return
 		}
-		targetURL, err := llmproviders.Endpoint(upstream.BaseURL, "/v1/messages", "")
+		endpoint := "/v1/messages"
+		if backend == llmproviders.ChatCompletions {
+			endpoint = "/v1/chat/completions"
+		}
+		if backend == llmproviders.Responses {
+			endpoint = "/v1/responses"
+		}
+		targetURL, err := llmproviders.Endpoint(upstream.BaseURL, endpoint, "")
 		if err != nil {
 			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "proxy_error", "message": "LLM provider is unavailable"})
 			return
@@ -87,7 +98,7 @@ func handleProxyMessages(database *db.DB, secretService *secrets.Service, client
 			return
 		}
 		upstreamReq.ContentLength = int64(len(body))
-		upstreamReq.Header = proxyMessagesHeaders(r.Header, upstream.APIKey)
+		upstreamReq.Header = proxyModelHeaders(r.Header, upstream)
 
 		upstreamRes, err := client.Do(upstreamReq)
 		if err != nil {
@@ -131,6 +142,14 @@ func writeProxyRequestTooLarge(w http.ResponseWriter) {
 	})
 }
 
+func proxyModelHeaders(source http.Header, upstream llmproviders.Upstream) http.Header {
+	headers := proxyMessagesHeaders(source, upstream.APIKey)
+	if upstream.APIBackend == llmproviders.ChatCompletions || upstream.APIBackend == llmproviders.Responses {
+		upstream.ApplyHeaders(headers)
+	}
+	return headers
+}
+
 func proxyMessagesHeaders(source http.Header, apiKey string) http.Header {
 	headers := make(http.Header)
 	for _, name := range []string{"Accept", "Content-Type", "Anthropic-Version", "Anthropic-Beta"} {
@@ -138,6 +157,7 @@ func proxyMessagesHeaders(source http.Header, apiKey string) http.Header {
 			headers.Add(name, value)
 		}
 	}
+	llmproviders.ApplyDefaultAnthropicVersion(headers)
 	llmproviders.ApplyAPIKey(headers, apiKey)
 	return headers
 }

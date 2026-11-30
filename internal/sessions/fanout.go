@@ -35,6 +35,10 @@ type codeSessionStreamFanout struct {
 }
 
 func (h *Handler) publishSessionEvents(ctx context.Context, events []db.SessionEvent) {
+	h.observeSessionOutcomeEvents(ctx, events)
+	if h.eventObserver != nil && len(events) > 0 {
+		h.eventObserver.ObserveSessionEvents(ctx, events)
+	}
 	if len(events) == 0 {
 		return
 	}
@@ -53,6 +57,7 @@ func (h *Handler) publishSessionEvents(ctx context.Context, events []db.SessionE
 		payload := payloads[sessionID]
 		if err := h.publishFanout(ctx, sessionID, sessionfanout.KindSessionEvents, payload); err != nil {
 			h.logger.WarnContext(ctx, "publish session events fanout", "session_id", sessionID, "event_count", len(payload.Events), "error", err)
+			sessionMetrics.Get().fanoutPublishFailures.Add(ctx, 1)
 		}
 	}
 }
@@ -97,7 +102,7 @@ func (h *Handler) receiveFanout(ctx context.Context, _ string, envelope sessionf
 			h.logger.WarnContext(ctx, "discard code session stream fanout", "error", err)
 			return
 		}
-		event, emit := nativeStreamPreview(payload)
+		event, emit := messageStreamPreview(payload)
 		if !emit {
 			event, emit = h.previews.convert(payload)
 		}

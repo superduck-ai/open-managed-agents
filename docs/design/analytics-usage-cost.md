@@ -193,13 +193,13 @@ flowchart LR
 
 成本页工作区路径仅提供初始筛选，允许在页面切换其他授权工作区或全部工作区；显式 URL 工作区参数优先于路径，空值表示全部，刷新后保持选择。切换工作区清除模型、API Key 与会话下钻条件。用量图纵轴使用本地化紧凑数字并预留刻度宽度，悬浮提示保留完整精度，避免长数字被裁切。
 
-## 数据库来源标价与缓存 TTL
+## 文件来源标价与缓存 TTL
 
-价格由服务端从 OpenRouter `https://openrouter.ai/api/v1/models` 获取，启动时同步到全局公开价格目录 `model_price_catalog`。Narrows 网关（`narrows-gateway.test.seewo.com`）使用独立的 `https://narrows.seewo.com/pricing/api/rules` 目录，固定以 1 USD = 7.2 CNY 换算；缺失 Narrows 价格时不回退至 OpenRouter。用户无需填写、选择或保存价格；原手工标价弹窗、参考价接口、YAML 导入接口均已移除。旧 `llm_model_prices` 表保留历史数据，但不参与新请求计费。
+价格由服务端从 OpenRouter `https://openrouter.ai/api/v1/models` 获取，由后台周期刷新到 `pricing.snapshot_file` 指定的 JSON 文件，热路径读取内存快照。Provider slug 为 `narrows` 的 AI 网关（`default` 暂时兼容映射到同一价格源）使用独立的 `https://narrows.seewo.com/pricing/api/rules` 目录，固定以 1 USD = 7.2 CNY 换算；组织默认 Provider 固定使用 `organization` slug，BaseURL 主机名精确等于 `narrows-gateway.test.seewo.com` 时也使用 Narrows；端口和路径不影响匹配。其余组织 Provider 使用 OpenRouter。缺失 Narrows 价格时不回退至 OpenRouter。用户无需填写、选择或保存价格；原手工标价弹窗、参考价接口、YAML 导入接口均已移除。旧 `llm_model_prices` 表保留历史数据，但不参与新请求计费。
 
-同步保留原始 pricing JSON、转换后的 USD/百万 Token 价格及价格内容摘要版本。HTTP 超时 15 秒、响应最多 8 MiB；成功解析后事务替换目录。同步失败保留上次成功数据并记录告警，不把未知价当成零，不回退到 YAML 或手工标价。当前在服务启动时更新，不增加定时任务或管理页面。
+刷新保留原始 pricing JSON、每百万 Token 原币单价及价格内容摘要版本；Narrows 结算时按固定汇率换算为 USD。HTTP 超时 15 秒、响应最多 8 MiB；成功解析及校验后原子替换 JSON 文件，再切换内存快照。刷新失败保留上次成功数据并记录告警，不把未知价当成零，不回退到 YAML 或手工标价。两个来源独立周期刷新，不阻塞 HTTP 启动，不增加管理页面。
 
-运行时计费只读数据库；各工作区只为已配置的供应商模型匹配价格。完整模型 ID 优先；无厂商前缀的短 ID 仅在目录中唯一匹配时使用，忽略 `~` 路由别名作为短名称候选。不同日期、版本、batch/free 变体不做模糊映射。缺价模型不能创建预算会话；无预算请求仍记录用量并标为未定价。
+运行时计费只读数据库；只为当前组织已配置的供应商模型匹配价格。完整模型 ID 优先；无厂商前缀的短 ID 仅在目录中唯一匹配时使用，忽略 `~` 路由别名作为短名称候选。不同日期、版本、batch/free 变体不做模糊映射。缺价模型不能创建预算会话；无预算请求仍记录用量并标为未定价。
 
 输入、输出、缓存读取、通用缓存写入、5 分钟写入、1 小时写入使用独立价格。Anthropic 的 `input_cache_write` 映射到 5 分钟，`input_cache_write_1h` 映射到 1 小时；其他模型通用缓存写入不推断时长。来源 `-1` 表示未知价而非免费。0 为明确免费，缺字段保持未知。
 
@@ -213,7 +213,7 @@ flowchart LR
 
 ### 最小实现收敛
 
-模型请求只查询当前工作区中请求模型对应的目录候选，保留完整 ID 优先及短名唯一匹配规则，不加载整个 OpenRouter 目录，也不新增内存缓存。预算校验仅查询工作区配置的模型候选。所有新请求统一通过 Rates 精确计费，移除旧浮点价格字段和 YAML 标价配置；历史请求直接汇总已保存金额，不重新定价。报表移除未使用的分组和分页响应，页面筛选、价格快照、逐请求舍入及双 TTL 计费不变。
+模型请求只查询当前组织中请求模型对应的目录候选，保留完整 ID 优先及短名唯一匹配规则，不加载整个 OpenRouter 目录，也不新增内存缓存。预算校验仅查询组织配置的模型候选。所有新请求统一通过 Rates 精确计费，移除旧浮点价格字段和 YAML 标价配置；历史请求直接汇总已保存金额，不重新定价。报表移除未使用的分组和分页响应，页面筛选、价格快照、逐请求舍入及双 TTL 计费不变。
 
 ### 多模型计费验收
 
@@ -225,7 +225,7 @@ flowchart LR
 
 ### Narrows 价格与换汇
 
-启动时分别同步两个来源，任一来源失败均保留该来源的旧目录。Narrows 仅精确匹配模型 ID；当前已接入的网关域名使用 Narrows 价格，其他现有 Provider 保持 OpenRouter 参考价策略。OpenRouter 也可作为模型调用供应商，但获取价格目录不等于配置了调用凭据。
+后台分别周期刷新两个来源，任一来源失败均保留该来源的旧目录。Narrows 仅精确匹配模型 ID；工作区按 `narrows` / `default` slug 选择 Narrows，组织默认 Provider 按上述精确主机名兼容规则选择，其余 Provider 保持 OpenRouter 参考价策略。OpenRouter 也可作为模型调用供应商，但获取价格目录不等于配置了调用凭据。
 
 价格快照保存原币每百万 Token 单价、`source_currency=CNY`、`exchange_rate=7.2`、来源模型及包含汇率的版本摘要。所有用量项先按原币有理数求和，再除以汇率，最后一次四舍五入为美元美分；不先舍入换算后的单价。历史金额与在途快照不重新计价。
 
@@ -235,14 +235,26 @@ Narrows 解析回归使用合成规则验证固定汇率、分档上下界及无
 
 ### 供应商模型身份
 
-计费使用已解析的 `provider-slug/upstream-model` 身份，目录匹配仍使用供应商原始模型 ID。普通 API、控制台代理和 Workbench 将已选模型身份放入请求 context，发送上游的 JSON 保留上游模型 ID；同名模型不会覆盖其他供应商的价格。旧的未限定模型名仅在工作区中唯一时保留兼容匹配，限定模型名优先。
+计费使用已解析的 `provider-slug/upstream-model` 身份，目录匹配仍使用供应商原始模型 ID。普通 API、控制台代理和 Workbench 将已选模型身份放入请求 context，发送上游的 JSON 保留上游模型 ID；同名模型不会覆盖其他供应商的价格。旧的未限定模型名仅在组织中唯一时保留兼容匹配，限定模型名优先。
 
 用量和成本的模型筛选项合并账本中已有的模型值与当前供应商目录的限定模型名，再排序去重。配置中的模型不再以短名额外加入选项，避免与精确匹配的账本查询不一致；历史账本中的短名仍原样保留并可筛选。
 
-Chat Completions 当前仅允许 Brain 模型凭据及流式调用，由现有 `chatObservation` 将普通输入、缓存输入和输出转成会话模型请求用量，随后通过会话结束事件入账。通用计量 Transport 跳过这类请求，避免重复计费；没有新增普通凭据的 Chat Completions 能力。
+公开 `/v1/chat/completions` 入口仅允许 Brain 模型凭据及流式调用，由现有 `chatObservation` 将普通输入、缓存输入和输出转成会话模型请求用量，随后通过会话结束事件入账。通用计量 Transport 按主体判断：没有 Principal 或 `CodeSessionExternalID` 非空时直接透传，后者由会话事件计量以避免重复；其他组织 API 主体进入通用计量，并按上游路径选择 Chat 或 Messages 观察器。组织 Console 的 Chat Completions 代理及其主体计量见下节。
 
 ### 组织模型与预算兜底的边界
 
-模型筛选目录同时包含工作区与组织 Provider 的限定模型 ID。计费匹配遵循实际路由的优先级：工作区裸名优先、工作区同名歧义不回退、组织默认只在工作区没有对应模型时生效。
+模型筛选目录包含当前组织全部 Provider 的限定模型 ID，组织内所有工作区共享此目录。计费匹配遵循实际路由：限定模型优先，裸模型名只有在组织内唯一时才解析，歧义时拒绝，不回退到其他连接。费用记录和预算仍归属发起请求的工作区。
 
 Managed Agents 的预算事件允许对缺失的缓存单价兜底，但分析账本使用请求快照严格计价，与普通 API、Workbench 保持一致；缺单价仍计入未定价请求。大事件外置后的摘要必须保留模型身份、价格快照和错误标记，供事务内账本写入使用。旧事件缺少价格快照时保留其已记录金额，不按当前价格重算。
+
+当前价格目录使用文件，数据库保留旧目录表及数据供滚动发布和回滚时读取，同时保留账本与请求价格快照。多实例文件共享、失败退避及 Brain 读取协议见 [标价文件缓存](be/model-price-file-cache.md)。
+
+## Console Chat Completions 计量
+
+组织 Console 的 `/proxy/v1/chat/completions` 与 Messages 共用 `metering.Transport`、请求尝试 ID、价格快照与入账流程。Transport 按实际上游 URL 的 `/chat/completions` 路径后缀选择 Chat 观察器，兼容 Provider Base URL 的路径前缀；Messages 继续使用原观察器，不靠响应 JSON 字段猜测协议，不转换或改写上游响应。
+
+Chat 非流式响应和流式 usage 尾帧采用同一分项：`completion_tokens` 为输出，`prompt_tokens_details.cached_tokens` 为缓存读取，非缓存输入为 `prompt_tokens - cached_tokens`。缺失字段保持未知，零值保留为已确认零；负数或缓存数超过输入数视为畸形响应。仍沿用同一请求美分舍入和价格快照，已确认的部分消费可计入，但 `complete` 必须为 false，不能把缺失 usage 补成完整零消费。
+
+SSE 按空行分隔完整事件，支持 CRLF、多行 data 和任意读取分片。finish reason 不提前结束观察，继续读取 usage 尾帧；`[DONE]` 是终止标记而非 JSON，只有已观察到的 choices 均正常结束才确认完成。有效 finish 后的正常 EOF 兼容已有 Brain Chat 合同；断流、解析错误、provider error、未结束 choice、未完整尾帧或提前关闭不构成完整成功。无论终止方式，只有输入与输出 usage 完整时才将入账记录标为 complete；错误前已确认的 usage 不丢弃。
+
+Builder Chat 调用方必须发送 `stream_options: { include_usage: true }`，由前端协议请求及断言配套整合；Messages 请求无此字段。供应商即使不返回 usage 也继续透明返回内容，但计量明确不完整，不凭文本估算消费。本次普通回归覆盖 JSON、usage 尾帧、DONE/EOF、分片、多行、错误、取消式提前关闭、缺失/真实零/非法用量、费用和字节透传；未执行真实供应商或数据库集成验收。

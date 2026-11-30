@@ -55,7 +55,10 @@ func GenerateConfig(baseConfigPath string, layout Layout, base config.Config, sp
 		return err
 	}
 	setMappingValue(root, "storage", "s3", "endpoint", endpoint)
-	e2bURL := "http://127.0.0.1:" + strconv.Itoa(runtime.E2BPort)
+	e2bURL := spec.LocalE2BAPIURL
+	if e2bURL == "" {
+		e2bURL = "http://127.0.0.1:" + strconv.Itoa(runtime.E2BPort)
+	}
 	setMappingValue(root, "e2b", "api_url", e2bURL)
 	setMappingValue(root, "e2b", "sandbox_url", e2bURL)
 	setMappingValue(root, "e2b", "local_service_host", "127.0.0.1")
@@ -117,6 +120,8 @@ func defaultWorkspaceState(state State) (WorkspaceState, error) {
 // the base config into the generated document as an absolute path.
 func absolutizeConfigPaths(root *yaml.Node, base config.Config) {
 	setPathIfPresent(root, []string{"llm_provider_presets_file"}, base.LLMProviderPresetsFile)
+	setPathIfPresent(root, []string{"llm_model_capabilities_file"}, base.LLMModelCapabilitiesFile)
+	setPathIfPresent(root, []string{"optional_config_file"}, base.OptionalConfigFile)
 	setPathIfPresent(root, []string{"code_session", "jwt_signing_private_key_file"}, base.CodeSession.JWTSigningPrivateKeyFile)
 	setPathIfPresent(root, []string{"code_session", "upstream_proxy_ca_key_file"}, base.CodeSession.UpstreamProxyCAKeyFile)
 	setPathIfPresent(root, []string{"code_session", "brain_claim_token_file"}, base.CodeSession.BrainClaimTokenFile)

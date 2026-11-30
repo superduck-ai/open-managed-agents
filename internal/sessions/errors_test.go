@@ -19,6 +19,7 @@ func TestMapSessionLoadError(t *testing.T) {
 		{name: "terminated interrupt target", cause: db.ErrSessionInterruptTargetInvalid, kind: apperr.InvalidArgument, message: "interrupt target is terminated or invalid"},
 		{name: "non-ask confirmation", cause: db.ErrSessionToolConfirmationInvalid, kind: apperr.InvalidArgument, message: "tool confirmation requires a pending ask event"},
 		{name: "input state conflict", cause: db.ErrSessionInputConflict, kind: apperr.Conflict, message: "Session cannot accept this input now"},
+		{name: "请求标识冲突", cause: db.ErrSessionInputRequestConflict, kind: apperr.Conflict, message: "Idempotency-Key was already used with different events"},
 		{name: "not found", cause: db.ErrNotFound, kind: apperr.NotFound, message: "Session not found: session_test"},
 		{name: "invalid state", cause: db.ErrInvalidState, kind: apperr.InvalidArgument, message: "session state does not allow this operation"},
 		{name: "file path conflict", cause: db.ErrFilestorePathExists, kind: apperr.Conflict, message: "File resource mount_path conflicts with the session filesystem"},
@@ -66,5 +67,27 @@ func TestMapMemoryAttachError(t *testing.T) {
 				t.Fatalf("error = (%v, %q), want (%v, %q)", appErr.Kind, appErr.PublicMessage, apperr.InvalidArgument, test.message)
 			}
 		})
+	}
+}
+
+func TestMapSessionCreateErrorKeepsIdentityRaceOutOfInternal(t *testing.T) {
+	disabled, ok := mapSessionCreateError(db.ErrConsoleIdentityDisabled)
+	if !ok {
+		t.Fatal("disabled identity was not mapped")
+	}
+	appErr, ok := errors.AsType[*apperr.Error](disabled)
+	if !ok || appErr.Kind != apperr.Conflict {
+		t.Fatalf("disabled identity error = %v", disabled)
+	}
+	missing, ok := mapSessionCreateError(db.ErrConsoleIdentityNotFound)
+	if !ok {
+		t.Fatal("missing identity was not mapped")
+	}
+	appErr, ok = errors.AsType[*apperr.Error](missing)
+	if !ok || appErr.Kind != apperr.NotFound {
+		t.Fatalf("missing identity error = %v", missing)
+	}
+	if _, ok := mapSessionCreateError(db.ErrPreconditionFailed); ok {
+		t.Fatal("unrelated precondition was mapped as an identity error")
 	}
 }

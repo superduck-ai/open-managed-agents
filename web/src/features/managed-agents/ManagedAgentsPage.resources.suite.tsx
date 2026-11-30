@@ -42,7 +42,7 @@ function appendRowPastPage<T>(rows: T[], create: (index: number, hidden: boolean
 
 async function confirmFirstRowAction(menuName: string, confirmName: string) {
   fireEvent.click(screen.getAllByRole('button', { name: 'More actions' })[0]);
-  fireEvent.click(screen.getByRole('menuitem', { name: menuName }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: menuName }));
   const dialog = await screen.findByRole('alertdialog');
   fireEvent.click(within(dialog).getByRole('button', { name: confirmName }));
 }
@@ -379,7 +379,14 @@ export function registerManagedAgentsResourceTests() {
     expect(sessionsLink.getAttribute('href')).toBe('/workspaces/default/sessions');
     expect(sessionsLink.querySelector('svg')).toBeNull();
     expect(breadcrumb.querySelector('[data-slot="breadcrumb-page"]')?.textContent).toBe('sesn_one123456');
-    expect(screen.getByRole('heading', { name: 'Session one' })).toBeTruthy();
+    const sessionHeading = screen.getByRole('heading', { name: 'Session one' });
+    expect(sessionHeading).toBeTruthy();
+    expect(sessionHeading.className).toContain('font-sans');
+    expect(sessionHeading.className).not.toContain('font-serif');
+    const headerSummary = within(sessionHeader).getByTestId('session-header-summary');
+    expect(headerSummary.className).toContain('items-center');
+    expect(headerSummary.className).toContain('overflow-x-auto');
+    expect(headerSummary.className).not.toContain('flex-wrap');
     expect(screen.getByRole('button', { name: 'Actions' }).className).toContain('h-8');
     const statusPill = await waitFor(() => within(sessionHeader).getByText('Idle'));
     expect(statusPill.dataset.slot).toBe('badge');
@@ -860,7 +867,7 @@ export function registerManagedAgentsResourceTests() {
     expect(bashToolCells[2]?.textContent).toBe('2');
     expect(bashToolCells[3]?.textContent).toBe('0');
     expect(bashToolCells[4]?.textContent).toBe('4.0s');
-    expect(inspector.textContent).toContain('10 tools, 5 used, 6 calls');
+    expect(inspector.textContent).toContain('11 tools, 5 used, 6 calls');
     expect(within(inspector).getByText('Overview')).toBeTruthy();
     expect(within(inspector).getByText('Total time in tools')).toBeTruthy();
 
@@ -1931,7 +1938,7 @@ export function registerManagedAgentsResourceTests() {
     expect(screen.getByRole('link', { name: '凭据保险库' })).toBeTruthy();
     expect(screen.getAllByRole('button', { name: '添加凭据' }).length).toBeGreaterThan(0);
     await screen.findByText('Vault credential one');
-    expect(screen.getByPlaceholderText('按 ID 查找凭据')).toBeTruthy();
+    expect(screen.getByPlaceholderText('按名称或 ID 查找凭据')).toBeTruthy();
     expect(screen.getByRole('columnheader', { name: '认证' })).toBeTruthy();
     expect(screen.queryByRole('heading', { name: '概览' })).toBeNull();
     expect(screen.queryByText('供关联此保险库的 Agent 使用的凭据。')).toBeNull();
@@ -1949,7 +1956,7 @@ export function registerManagedAgentsResourceTests() {
     expect(within(header).getByRole('button', { name: 'Add credential' })).toBeTruthy();
     expect(screen.queryByRole('heading', { name: 'Overview' })).toBeNull();
     await screen.findByText('Vault credential one');
-    expect(screen.getByPlaceholderText('Find credential by ID')).toBeTruthy();
+    expect(screen.getByPlaceholderText('Find credential by name or ID')).toBeTruthy();
     expect(screen.queryByRole('combobox', { name: 'Status All' })).toBeNull();
     expect(screen.getByRole('columnheader', { name: 'Auth' })).toBeTruthy();
     expect(screen.getByRole('columnheader', { name: 'Updated' })).toBeTruthy();
@@ -2210,7 +2217,7 @@ export function registerManagedAgentsResourceTests() {
   test('removes a draft file resource before creating a session', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -2245,7 +2252,7 @@ export function registerManagedAgentsResourceTests() {
   test('adds a memory store from the same resource menu as files', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -2278,7 +2285,7 @@ export function registerManagedAgentsResourceTests() {
         updated_at: now,
       });
     }
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -2323,7 +2330,7 @@ export function registerManagedAgentsResourceTests() {
       }
       return baseFetch(input, init);
     }) as typeof fetch;
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByRole('heading', { name: 'Sessions' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -2348,10 +2355,16 @@ export function registerManagedAgentsResourceTests() {
       title: hidden ? 'Session beyond first page' : `Session page ${index}`,
     }));
     const remote = api.resources.sessions.at(-1)!;
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
     await screen.findByText('Session one');
     const headers = screen.getAllByRole('columnheader').map((header) => header.textContent);
     expect(headers.slice(0, 7)).toEqual(['ID', 'Name', 'Status', 'Agent', 'Cost', 'Tokens in / out', 'Created']);
+    const table = screen.getByTestId('session-list-table');
+    expect(table.className).toContain('table-auto');
+    const columnHeaders = screen.getAllByRole('columnheader');
+    expect(columnHeaders[4].className).toContain('pl-4');
+    expect(columnHeaders[5].className).toContain('pl-4');
+    expect(columnHeaders[6].className).toContain('pl-6');
     expect(screen.queryByText(remote.title)).toBeNull();
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: remote.id } });
     await screen.findByText(remote.title);
@@ -2365,7 +2378,7 @@ export function registerManagedAgentsResourceTests() {
   test('keeps SVG controls and portaled actions out of the session row preview', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
     const row = (await screen.findByText('Session one')).closest('tr')!;
     const agentIcon = row.querySelector('a[href*="/agents/"] svg')!;
     agentIcon.closest('a')!.addEventListener('click', (event) => event.preventDefault());
@@ -2380,10 +2393,132 @@ export function registerManagedAgentsResourceTests() {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Edit session' }));
     const dialog = await screen.findByRole('dialog', { name: 'Edit session' });
     expect(screen.queryByRole('dialog', { name: 'Session one' })).toBeNull();
-    await waitFor(() =>
-      expect(within(dialog).getByRole('combobox', { name: 'Agent' }).textContent).toContain('Option agent'),
-    );
+    expect(within(dialog).queryByRole('combobox')).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: 'Add resource' })).toBeNull();
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+  });
+
+  test('shows attached vaults as read-only when editing a session and omits vault_ids from the update', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    renderManagedAgentsPage('sessions');
+    const row = (await screen.findByText('Session one')).closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit session' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edit session' });
+    expect(await within(dialog).findByText('Vault one')).toBeTruthy();
+    expect(within(dialog).queryByRole('combobox', { name: /Credential vaults/ })).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: 'Add vault' })).toBeNull();
+    expect(within(dialog).queryByRole('button', { name: 'Remove Vault one' })).toBeNull();
+    expect(within(dialog).queryByRole('checkbox')).toBeNull();
+    fireEvent.click(within(dialog).getByRole('button', { name: "Why vaults can't be changed" }));
+    expect(
+      await screen.findByText(
+        "Vaults are attached when the session is created and can't be changed afterward. Create a new session to use a different vault.",
+      ),
+    ).toBeTruthy();
+    fireEvent.change(within(dialog).getByLabelText(/Title/), { target: { value: 'Renamed session' } });
+    await waitFor(() =>
+      expect((within(dialog).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false),
+    );
+    await act(async () => fireEvent.submit(dialog.querySelector('form')!));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const updateRequest = api.requests.find(
+      (request) => request.method === 'POST' && request.url.startsWith('/v1/sessions/sesn_one123456'),
+    );
+    expect(updateRequest?.body).toEqual({ title: 'Renamed session' });
+  });
+
+  test.each([
+    { title: 'Session one', field: /Title/, value: '', expected: { title: null } },
+    { title: 'Before emoji', field: /Title/, value: '🐥'.repeat(300), expected: { title: '🐥'.repeat(300) } },
+    { title: '  Existing title  ', field: /Budget/, value: '', expected: { budget: null } },
+    {
+      title: '',
+      field: /Budget/,
+      value: '5',
+      expected: { budget: { type: 'limit', max_list_cost: { amount: '500', currency: 'USD' } } },
+    },
+  ])('submits only the edited field on a session with title "$title"', async ({ title, field, value, expected }) => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    Object.assign(api.resources.sessions[0], {
+      title,
+      budget: { type: 'limit', max_list_cost: { amount: '1000', currency: 'USD' } },
+      resources: [{ type: 'github_repository', url: 'https://github.com/org/repo' }],
+    });
+    renderManagedAgentsPage('sessions');
+    fireEvent.click(await screen.findByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Edit session' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edit session' });
+    expect((within(dialog).getByLabelText(/Title/) as HTMLInputElement).value).toBe(title);
+    expect((within(dialog).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText(field), { target: { value } });
+    await act(async () => fireEvent.submit(dialog.querySelector('form')!));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const request = api.requests.find(
+      ({ method, url }) => method === 'POST' && url.startsWith('/v1/sessions/sesn_one123456'),
+    );
+    expect(request?.body).toEqual(expected);
+  });
+
+  test('renaming a session omits a budget restored to its original amount', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    api.resources.sessions[0].budget = { type: 'limit', max_list_cost: { amount: '1000', currency: 'USD' } };
+    renderManagedAgentsPage('sessions');
+    const row = (await screen.findByText('Session one')).closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Edit session' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Edit session' });
+    const budget = within(dialog).getByLabelText(/Budget/);
+    fireEvent.change(budget, { target: { value: '8' } });
+    fireEvent.change(budget, { target: { value: '10.00' } });
+    expect((within(dialog).getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(within(dialog).getByLabelText(/Title/), { target: { value: 'New title' } });
+    await act(async () => fireEvent.submit(dialog.querySelector('form')!));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    const request = api.requests.find(({ method, url }) => method === 'POST' && url.startsWith('/v1/sessions/'));
+    expect(request?.body).toEqual({ title: 'New title' });
+  });
+
+  test.each([
+    ['agent update must be an object', '会话创建后，只能修改 Agent 的工具和 MCP 服务器配置。'],
+    ['session must be idle to update the agent', '请在会话空闲时修改 Agent 配置。'],
+  ])('keeps the title draft and localizes a rejected session edit in Chinese: %s', async (detail, translated) => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    mockManagedResourceApi();
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      if (requestUrl(input).includes('/v1/sessions/sesn_one123456?') && requestMethod(input, init) === 'POST') {
+        return Promise.resolve(
+          Response.json({ error: { type: 'invalid_request_error', message: detail } }, { status: 400 }),
+        );
+      }
+      return baseFetch(input, init);
+    };
+    renderManagedAgentsPage('sessions', 'zh-CN');
+    const row = (await screen.findByText('Session one')).closest('tr')!;
+    fireEvent.click(within(row).getByRole('button', { name: '更多操作' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: '编辑会话' }));
+    const dialog = await screen.findByRole('dialog', { name: '编辑会话' });
+    const title = within(dialog).getByLabelText(/标题/);
+    fireEvent.change(title, { target: { value: '新标题' } });
+    await act(async () => fireEvent.submit(dialog.querySelector('form')!));
+    expect(await within(dialog).findByText(translated)).toBeTruthy();
+    expect(within(dialog).queryByText(detail)).toBeNull();
+    expect(within(dialog).getByDisplayValue('新标题')).toBeTruthy();
+  });
+
+  test('disables editing on a terminated session before archival', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
+    const api = mockManagedResourceApi();
+    api.resources.sessions[0].status = 'terminated';
+    renderManagedAgentsPage('sessions');
+    fireEvent.click(await screen.findByRole('combobox', { name: 'Status Active' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Terminated' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'More actions' }));
+    expect((await screen.findByRole('menuitem', { name: 'Edit session' })).getAttribute('aria-disabled')).toBe('true');
   });
 
   test('synchronizes exact session ID results after editing, archiving, and deleting', async () => {
@@ -2397,7 +2532,7 @@ export function registerManagedAgentsResourceTests() {
       title: hidden ? 'Remote mutation session' : `Session mutation ${index}`,
     }));
     const remote = api.resources.sessions.at(-1)!;
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
     await screen.findByText('Session one');
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: remote.id } });
     await screen.findByText(remote.title);
@@ -2433,7 +2568,7 @@ export function registerManagedAgentsResourceTests() {
   test('resets the session list filters from an empty search result', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
     await screen.findByText('Session one');
     fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'no matching title' } });
     expect(screen.getByText('No matching sessions')).toBeTruthy();
@@ -2458,7 +2593,12 @@ export function registerManagedAgentsResourceTests() {
         false,
       ),
     );
-    expect(within(dialog).getByLabelText(/Title/).getAttribute('maxlength')).toBe('500');
+    const titleInput = within(dialog).getByLabelText(/Title/);
+    expect(titleInput.getAttribute('maxlength')).toBeNull();
+    fireEvent.change(titleInput, { target: { value: '🐥'.repeat(501) } });
+    expect(titleInput.getAttribute('aria-invalid')).toBe('true');
+    expect((within(dialog).getByRole('button', { name: 'Create session' }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(titleInput, { target: { value: '🐥'.repeat(300) } });
     expect(
       within(dialog)
         .getByRole('link', { name: /Manage environments/ })
@@ -2478,7 +2618,7 @@ export function registerManagedAgentsResourceTests() {
   test('previews a session in a sheet and opens its conversation without changing the list on preview', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
     await screen.findByText('Session one');
     fireEvent.click(screen.getAllByRole('button', { name: 'Quick view' })[0]);
     const preview = await screen.findByRole('dialog', { name: 'Session one' });
@@ -2499,7 +2639,7 @@ export function registerManagedAgentsResourceTests() {
   test('opens the created session detail after the list create succeeds', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByRole('heading', { name: 'Sessions' })).toBeTruthy();
     expect(await screen.findByText('Session one')).toBeTruthy();
@@ -2521,7 +2661,7 @@ export function registerManagedAgentsResourceTests() {
   test('creates a session with selected agent and environment references', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -2604,7 +2744,7 @@ export function registerManagedAgentsResourceTests() {
   test('creates a session with CMA-style vault picker and credential summary', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -2654,7 +2794,7 @@ export function registerManagedAgentsResourceTests() {
   test('resets vault authorization when the selected vault set changes', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -2791,7 +2931,7 @@ export function registerManagedAgentsResourceTests() {
   test('blocks session submit when memory instructions exceed 4096 code points', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -2811,7 +2951,7 @@ export function registerManagedAgentsResourceTests() {
   test('creates a session with a read/write memory store and instructions', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Create session' }));
@@ -3174,7 +3314,7 @@ export function registerManagedAgentsResourceTests() {
       vault_ids: [],
     });
 
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'Created All time' })).toBeTruthy();
@@ -3288,7 +3428,7 @@ export function registerManagedAgentsResourceTests() {
       title: hidden ? 'Session overflow' : `Session extra ${index}`,
       status: 'idle',
     }));
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     expect(screen.queryByText('Session overflow')).toBeNull();
@@ -3307,7 +3447,7 @@ export function registerManagedAgentsResourceTests() {
       title: hidden ? 'Session overflow' : `Session extra ${index}`,
       status: 'idle',
     }));
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
@@ -3321,7 +3461,7 @@ export function registerManagedAgentsResourceTests() {
   test('keeps a successful session delete when the refill request fails', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions');
     const api = mockManagedResourceApi();
-    render(<ManagedAgentsPage section="sessions" />);
+    renderManagedAgentsPage('sessions');
 
     expect(await screen.findByText('Session one')).toBeTruthy();
     api.resources.failSessionList = true;
@@ -3756,14 +3896,14 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByText('Deployment one')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Run deployment' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Run deployment' }));
 
     await waitFor(() =>
       expect(api.requests.some((request) => request.url === '/v1/deployments/dep_one123456/run?beta=true')).toBe(true),
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Pause deployment' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Pause deployment' }));
 
     await waitFor(() =>
       expect(api.requests.some((request) => request.url === '/v1/deployments/dep_one123456/pause?beta=true')).toBe(

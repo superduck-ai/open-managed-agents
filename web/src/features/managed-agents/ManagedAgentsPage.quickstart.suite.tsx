@@ -38,7 +38,7 @@ export function registerManagedAgentsQuickstartTests() {
     expect(within(emptyState).queryByRole('alert')).toBeNull();
   });
 
-  test('does not send non-administrators from quickstart to model configuration', async () => {
+  test('allows non-administrators from quickstart to model configuration', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
     mockAgentsApi([], { modelsNotConfigured: true });
     render(
@@ -52,8 +52,8 @@ export function registerManagedAgentsQuickstartTests() {
     );
 
     const emptyState = await screen.findByTestId('llm-provider-required');
-    expect(emptyState.textContent).toContain('Contact your organization administrator to configure a model.');
-    expect(within(emptyState).queryByRole('button', { name: 'Configure models' })).toBeNull();
+    expect(emptyState.textContent).toContain('Configure a model to get started.');
+    expect(within(emptyState).getByRole('button', { name: 'Configure models' })).toBeTruthy();
   });
 
   test('keeps quickstart model loading failures distinct from the provider empty state', async () => {
@@ -82,7 +82,7 @@ export function registerManagedAgentsQuickstartTests() {
 
     expect(await screen.findByRole('heading', { name: '智能体' })).toBeTruthy();
     expect(screen.queryByText('创建和管理自主智能体。')).toBeNull();
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: '创建智能体' })[0]).toBeTruthy();
     expect(screen.getByPlaceholderText('按名称或精确 ID 搜索')).toBeTruthy();
     expect(screen.getByRole('combobox', { name: /创建时间\s+全部时间/ })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: /状态\s+活跃/ })).toBeTruthy();
@@ -93,7 +93,7 @@ export function registerManagedAgentsQuickstartTests() {
     expect(screen.getByRole('option', { name: '全部' })).toBeTruthy();
     fireEvent.click(screen.getByRole('combobox', { name: /状态\s+活跃/, hidden: true }));
     expect(await screen.findByText('暂无 Agent')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '创建智能体' })).toBeTruthy();
+    expect(screen.getAllByRole('button', { name: '创建智能体' }).length).toBeGreaterThanOrEqual(2);
     expect(api.requests[0]?.headers['x-workspace-id']).toBe('default');
   });
 
@@ -104,7 +104,7 @@ export function registerManagedAgentsQuickstartTests() {
 
     await waitFor(() => expect(document.documentElement.lang).toBe('zh-CN'));
 
-    fireEvent.click(screen.getByRole('button', { name: '创建智能体' }));
+    fireEvent.click(screen.getAllByRole('button', { name: '创建智能体' })[0]);
 
     const dialog = screen.getByRole('main', { name: '创建智能体' });
     fireEvent.click(within(dialog).getByRole('tab', { name: '模板' }));
@@ -159,6 +159,7 @@ function quickstartAuth(role: string): AuthContextValue {
     account: {
       uuid: 'acct_managed_agents_test',
       email_address: 'managed-agents-test@example.com',
+      effectiveOrganizationUuid: 'org_test',
       memberships: [{ role, organization: { uuid: 'org_test' } }],
     },
     status: 'authenticated',

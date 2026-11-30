@@ -2,98 +2,84 @@
 
 ## 产品边界
 
-Agent 详情增加“渠道”页，首期提供飞书 IM 连接管理。参考 Qoder 模板渠道的创建表单：名称（最多 40 字）、不可变的开放/配对模式、扫码/凭据绑定，以及思考过程、工具调用和话题归属开关。控制台每个 Agent 最多 5 个机器人，API 创建数量单独展示。支持编辑、启停、删除、配对批准/拒绝/撤销。
+工作区渠道列表、三步创建/编辑向导和详情页是渠道管理入口。智能体详情不提供独立渠道页。当前仅接通飞书，其他渠道类型展示为暂未开放。共享渠道编排与飞书适配器分离，后续渠道复用同一套 OMA 会话、事件和文件能力。
 
-开放模式允许消息进入；配对模式要求单聊用户或群聊分别获批，应用创建者不绕过配对。群聊仍必须明确 @ 本机器人。关闭话题归属时整个群复用会话；开启时按话题隔离；私聊始终不创建话题。现有非受管 bridge profile 保留原策略。
+名称最多 40 字。支持手工凭据和飞书授权、启停、删除、配对批准/拒绝/撤销、思考过程与工具调用展示、话题回复策略、固定智能体版本、执行环境与资源挂载。控制台和 API 不限制每个智能体的渠道数量。
+
+开放模式允许消息进入；配对模式要求单聊用户或群聊分别获批，应用创建者不绕过配对。群聊必须明确 @ 本机器人。「身份与回复」可分别选择群聊和单聊的回复方式。单聊默认在主会话回复，选用话题回复后每条主窗口新任务建立独立话题，话题内追问沿用原会话。
 
 ## 服务边界
 
 ```mermaid
 sequenceDiagram
   participant U as 渠道页面
-  participant O as OMA Go 服务
-  participant B as lark-coding-agent-bridge
-  participant F as 飞书
-  U->>O: 已登录用户的渠道操作 + 工作区 + CSRF
-  O->>O: 验证 Agent 所属工作区、归档状态
-  O->>B: 服务令牌 + 可信组织/工作区/Agent
-  B->>B: 持久化渠道、复用 Supervisor 与加密密钥库
-  B->>F: 扫码注册或凭据校验、长连接
-  F->>B: 用户消息
-  B->>B: 配对授权 + 群聊 @ 策略
-  B->>O: 现有 OMA 会话/事件协议
-  O-->>B: 会话事件
-  B-->>F: 既有卡片与最终回复
+  participant C as OMA 渠道服务
+  participant F as 飞书适配器
+  participant S as OMA 会话服务
+  U->>C: 工作区鉴权与渠道配置
+  C->>C: 校验目标与加密保存凭据
+  C->>F: 协调已启用渠道
+  F->>C: 入站消息与附件
+  C->>C: 配对与消息幂等交接
+  C->>S: 提交原生会话输入
+  S-->>C: 内部事件订阅与历史补读
+  C->>F: 卡片内容与交付意图
+  F-->>U: 飞书卡片与文件
 ```
 
-Go 是控制台的唯一后端入口。新增 `internal/channels` 资源，通过已有 Agent Mapper 查验租户归属，不新增业务 SQL。渠道运行数据由 bridge 的配置持久化层管理，OMA 数据库不保存飞书 App Secret。bridge 的 `managed-channels.json` 使用文件锁与原子写入，保存渠道、配对和软删除状态；`config.json` 保存加密密钥引用；App Secret 存入 profile 私有目录的既有 `secrets.enc`。运行目录须使用持久卷，首期部署一个 bridge 控制面实例，不支持跨主机共享本地文件作为高可用数据库。
+Go 是控制台唯一后端入口。`internal/channels` 通过现有 Mapper 验证组织、工作区和智能体归属。渠道、配对、工作区运行凭据、输入交接及平台交付关联持久化在 OMA 数据库中，敏感凭据使用已有信封加密。列表和更新响应不回显 App Secret 或 Git 访问令牌。
 
-每次 API 调用先验证 Agent 归属；浏览器不能选择桥接地址、服务令牌或 OMA 运行凭据。bridge 的管理接口只接受独立 Bearer 令牌，拒绝 Origin 和 UI Cookie 鉴权。跨主机连接应由受信私网及 TLS 保护。工作区运行凭据由部署者分别配置，必须属于相应组织和工作区，不使用全局默认密钥回退。
+渠道和网页 SSE 共用 OMA 内部会话订阅及历史补读链路；同进程渠道不经过 HTTP/SSE，也不按秒轮询会话历史。模型与工具记录以 OMA 为准，渠道仅保存外部输入、会话、事件位置和平台交付的关联。慢消费者不能阻塞公共事件分发。后端合同见 [原生渠道运行时](../be/feishu-channel-runtime.md)、[输入交接](../be/channel-input-handoff.md)及[输入幂等](../be/session-input-idempotency.md)。
 
-## API
+## API 与权限
 
-在现有 `/v1/agents/{agent_id}` 下增加以下路径，与主线 Agent API 一致，不要求 `beta=true`（保留旧参数兼容），复用现有平台会话/API key 鉴权和工作区访问边界：
+智能体渠道路径挂在 `/v1/agents/{agent_id}/channels` 下，不要求 `beta=true`。工作区级列表、授权及凭据校验位于 `/v1/channels`。浏览器 Cookie 变更请求必须携带合法的 `X-CSRF-Token`；API Key 调用不要求 Cookie 或 CSRF。
 
-渠道资源在进入桥接服务前校验平台 Cookie 会话的变更请求，缺失或错误的 `X-CSRF-Token` 返回 403，且不修改渠道。读取不要求 CSRF；合法 API key 调用继续使用凭据鉴权，不要求 Cookie 或 CSRF。该校验只约束渠道资源，不改变其他 `/v1` 资源的鉴权合同。
+工作区 API Key 可以调用渠道列表、创建、更新和连接检查，工作区列表、扫码授权、凭据校验，以及 `/v1/channel_pairings` 的查询和解除绑定。渠道删除、执行环境读写、渠道内旧配对审批，以及渠道二维码 `/qr` 与 `/qr_sessions`，只接受平台登录会话。工作区 API Key 访问这些路径返回 HTTP 404 和 `not_found_error`。这是相对原先这些路径同时接受 API Key 的收窄；公开合同以 `openapi/oma.zh.json` 与 `openapi/oma.en.json` 为准，两者保持同一组路径，不包含这些控制台路径。
 
-| 路径                                           | 方法          | 行为                                |
-| ---------------------------------------------- | ------------- | ----------------------------------- |
-| `/channels`                                    | GET / POST    | 列表 / 创建                         |
-| `/channels/{channel_id}`                       | POST / DELETE | 修改 / 停止并软删除                 |
-| `/channels/{channel_id}/qr`                    | POST / GET    | 创建或复用有效二维码 / 查询扫码状态 |
-| `/channels/{channel_id}/pairings`              | GET           | 配对申请及已批准项                  |
-| `/channels/{channel_id}/pairings/{pairing_id}` | POST          | `status: approved/rejected`         |
+| 路径 | 方法 | 行为 |
+| --- | --- | --- |
+| `/v1/channels` | GET | 工作区列表，API Key 可调用 |
+| `/v1/channels/authorizations` | POST | 发起工作区飞书授权，API Key 可调用 |
+| `/v1/channels/authorizations/{authorization_id}` | GET | 查询授权状态，API Key 可调用 |
+| `/v1/channels/credentials/check` | POST | 验证应用凭据，不返回平台令牌，API Key 可调用 |
+| `/v1/channels/{channel_id}/qr` | GET / POST | 控制台查询或发起渠道授权 |
+| `/v1/channels/{channel_id}/qr_sessions` | POST | 控制台发起扫码会话 |
+| `/v1/channels/{channel_id}/qr_sessions/{qr_id}` | GET | 控制台查询扫码会话 |
+| `/v1/agents/{agent_id}/channels` | GET / POST | 智能体列表与创建，API Key 可调用 |
+| `/v1/agents/{agent_id}/channels/settings` | GET / POST | 控制台读取与保存执行环境 |
+| `/v1/agents/{agent_id}/channels/{channel_id}` | POST | 更新渠道，API Key 可调用 |
+| `/v1/agents/{agent_id}/channels/{channel_id}` | DELETE | 控制台停止并软删除 |
+| `/v1/agents/{agent_id}/channels/{channel_id}/check` | GET | 连接、凭据及配置预检，API Key 可调用 |
+| `/v1/agents/{agent_id}/channels/{channel_id}/pairings` | GET | 控制台查看旧配对申请与已批准项 |
+| `/v1/agents/{agent_id}/channels/{channel_id}/pairings/{pairing_id}` | POST | 控制台批准、拒绝或撤销旧配对 |
+| `/v1/channel_pairings` | GET | 查询范围配对，API Key 可调用 |
+| `/v1/channel_pairings/{pairing_id}` | GET / DELETE | 查询或按当前修订号解除绑定，API Key 可调用 |
 
-创建参数为 `name`、`mode: open/pairing`、可选 `app_id/app_secret`、`enabled`、`include_thinking`、`include_tool_calls`、`reply_in_thread`。无凭据时先保存未绑定记录。二维码状态为 pending/bound/expired/error；过期或被替代的注册结果不再绑定。中途关闭弹窗保留基础配置，可以继续绑定。密钥不会在列表、更新响应、配对结果中回显；编辑时留空保留原密钥。
+创建后渠道模式与智能体不可由编辑向导切换。未绑定记录可先保存，绑定和启用状态分离。删除保留已有 OMA 会话。连接检查不等同于模型执行、沙箱就绪、资源实际读取或 Git 检出验证。
 
-配对申请以单聊用户或群聊去重，最多保留 1000 项，不保存聊天正文。拒绝后可在控制台重新批准。启停状态与绑定状态分离，只有已绑定且启用的 profile 才启动。连接启动失败保留配置并显示“连接失败”，可编辑重试或重新启用。删除停止运行并移除活跃 profile，历史 OMA 会话保留。
+## 向导与资源
 
-## 部署
+向导依次配置渠道应用、渠道策略和 MA 策略。第一步未完成接入时禁止进入后续步骤；已绑定渠道编辑时密钥留空保留，切换应用 ID 则必须提供新密钥。应用凭据页链接、验证结果和完整表单文案均走中英文 catalogs。
 
-本功能涉及两个 checkout：OMA 与 `lark-coding-agent-bridge`；必须同时部署本次对应版本。
+执行环境必须显式选择，限定当前工作区可用目标。`agent_version: null` 表示新会话使用最新版本，固定版本仅用于后续新会话。默认 Memory、多个 Vault、多个文件和多个 Git 资源复用 OMA 原生资源合同；资源变化后的新输入使用匹配配置的会话，已有会话历史继续保留。
 
-1. 在 bridge 仓库执行 `pnpm install --frozen-lockfile && pnpm build`。
-2. 设置 `LARK_CHANNEL_HOME` 为独立、持久化目录；设置 `OMA_CHANNEL_BRIDGE_TOKEN` 为随机服务令牌。
-3. 在该目录创建权限为 0600 的 `managed-channel-workspaces.json`。键使用 OMA 的组织 UUID/工作区 UUID，不使用展示名称或 external ID：
+文件选择器提交 File ID 和可选挂载路径，运行时路径位于 `/mnt/session/uploads/`。Git 支持 HTTPS 地址、可选令牌、分支或完整提交 SHA、`/workspace/` 下路径；读取只返回 `tokenConfigured`。保留原配置保存时不丢失服务端令牌。渠道不额外设置附件数量、单文件或整批总大小预算，也不新增这类配置；平台格式和上传约束由飞书适配器处理。
 
-```json
-{
-  "组织UUID/工作区UUID": {
-    "baseUrl": "http://oma-server:38080",
-    "apiKey": "${OMA_WORKSPACE_API_KEY}",
-    "environmentId": "env_已存在的执行环境"
-  }
-}
-```
+底部操作栏随表单内容排列，不固定覆盖资源字段或“添加资源”按钮。多项资源通过页面滚动编辑，取消不落库，保存后详情与再次编辑必须回显相同配置。
 
-4. 通过部署环境注入该工作区的 `OMA_WORKSPACE_API_KEY`；多个工作区分别使用不同环境变量及独立密钥。执行环境须可用且属于同一工作区。运行 `node dist/managed-channels.js`。默认监听 `127.0.0.1:39100`，可用 `OMA_CHANNEL_BRIDGE_HOST`、`OMA_CHANNEL_BRIDGE_PORT` 调整。该入口也支持既有密钥读取协议。
-5. 在 OMA 配置中添加：
+## 运行身份与授权
 
-```yaml
-channel_bridge:
-  url: http://127.0.0.1:39100
-  token: 与桥接服务完全一致的服务令牌
-```
+工作区运行凭据按组织、工作区关联，使用已有事务和加密能力创建、复用。停用或归档后不自动签发新 Key 绕过停用；原文不返回浏览器。仅停用或删除渠道不依赖运行凭据恢复，配对审批不触发凭据重签。
 
-6. 重启 OMA，进入 Agent → 渠道 → 创建机器人。扫码授权由本人在飞书完成；配置凭据需应用已启用机器人、消息接收订阅和相应权限。
+飞书授权独立于智能体：第一步发起工作区授权，完成后第三步提交目标智能体、环境及授权 ID。设备码和凭据不以明文落盘或进入 API 响应。外部领取结果未知时不盲目重放，用户可核对飞书应用后手动填写凭据。凭据解密故障应恢复正确的密钥材料或受控备份；不得清空关联表或自动重签绕过。
 
-未配置 bridge 时页面展示服务不可用，不伪造已连接状态。真实应用创建和消息验收由用户明确授权后执行；本地验收不改变线上部署。
+## 部署与验证
 
-## 验证
+渠道运行时内置于 OMA，不再部署外置 `lark-channel`。未创建渠道时不建立飞书连接；需要回环 API 地址时使用 `channels.oma_url`，否则由 `server.addr` 推导。旧 bridge 配置仅保留解析兼容。飞书应用需启用机器人、消息接收订阅、卡片回调和对应权限。
 
-- Go：渠道请求的未认证、跨工作区、归档禁写、可信范围转发及浏览器 Cookie 隔离。
-- bridge：跨工作区/Agent 隔离、不可切换模式、并发配额、配对申请去重、批准/撤销、删除、创建者不绕过配对、群聊 @ 与话题策略。
-- 前端：服务错误、凭据提交、模式和话题开关、工作区及 CSRF 请求头；构建、格式、命名、复杂度和重复预算。
-- 真实飞书验收需已授权的测试应用：扫码完成、私聊与群聊、配对前后、话题开关、启停及服务重启恢复。
+验收分别核对页面操作、保存响应、刷新回显和真实会话/平台交付，不能只以成功保存或显示已连接判断通过。原始证据保留在独立本机验收记录，不纳入公开仓库。已验证范围与剩余项见 [迁移验证记录](../be/channel-migration-validation.md)。
 
-## 本地实测范围
+工作区渠道列表首次加载返回 503时，页面展示普通「暂无渠道」空态，不显示错误告警。后台刷新失败时保留已有渠道并提示错误，避免丢失已读取的数据。列表对 503 和 4xx 不自动重试，其他错误最多重试一次，保留错误说明和手动重试入口；原有 15 秒刷新继续用于恢复服务后的数据更新。首次加载使用真实表头与三行骨架占位，不再显示整块空框。此降级仅作用于列表展示，不改变 API 错误合同、渠道创建和详情行为，不伪造已连接状态。真实应用创建和消息验收由用户明确授权后执行；本地验收不改变线上部署。
 
-已在开发 checkout 完成真实飞书扫码、4 条私聊消息收发、中文连续对话和 bridge 重启恢复；多条消息复用同一 OMA 会话。旧沙箱流式预览与最终正文 ID 不同导致的卡片重复，已在 bridge 中修复并实测确认。
-
-控制台采用飞书分组框，内部每个机器人一张独立卡片，桌面每行 4 张，窄屏为双列或单列。渠道标签与其他智能体标签一致，删除操作放在更多菜单中并保留确认。
-
-上述飞书实测基于开发 checkout，不代表本分支适配最新主线后再次完成全链路验证。群聊、配对及话题开关未做真实飞书验收。本 PR 不包含 bridge 仓库变更，部署前必须准备对应版本的桥接控制面。
-
-飞书分组使用飞书官网的品牌图标（来源：https://www.feishu.cn/favicon.ico），作为本地静态资源随前端打包。
-
-渠道界面文案（含状态、表单校验和无障碍标签）复用现有 i18n catalogs，支持中英文切换；测试覆盖英文表单及校验提示，并锁定二维码与配对请求的上游路径及方法。
+创建向导标题为「创建渠道」。底栏按钮统一右对齐：创建模式第1–2步主按钮为「下一步」，第3步为「保存配置」；编辑模式第1–2步另提供次要「保存配置」按钮，第3步使用主保存按钮。保存仍要求全部必填配置有效。

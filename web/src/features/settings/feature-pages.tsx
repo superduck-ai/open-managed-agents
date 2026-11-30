@@ -1,6 +1,8 @@
 import { useMemo } from 'react';
 import { accountRoleLabel } from '../../shared/permissions/roles';
+import { currentOrganizationName } from '../../shared/navigation/settings-navigation';
 import { useAuth } from '../../shared/auth/context';
+import type { AuthAccount, OrganizationAccess } from '../../shared/auth/api';
 import { useI18n, useLocale, localeLabels, type Locale } from '../../shared/i18n';
 import { themeModes, useTheme, type ThemeMode } from '../../shared/theme/context';
 import { Field, FieldLabel } from '../../shared/ui/field';
@@ -12,7 +14,6 @@ export const settingsSections = [
   'profile',
   'appearance',
   'organization',
-  'llm',
   'members',
   'workspaces',
   'cost',
@@ -27,20 +28,17 @@ export function settingsSectionFromPath(pathname: string): SettingsPageSection {
 }
 
 export function ProfileSettingsPage() {
-  const { account } = useAuth();
+  const { account, organizationAccess } = useAuth();
   const { msg } = useI18n();
-  const membership = account?.memberships?.[0];
   const displayName =
     account?.display_name ||
     account?.full_name ||
     account?.email_address?.split('@')[0] ||
     msg('settings.profile.unknownName', 'Unknown user');
-  const organizationName =
-    membership?.organization?.name || msg('settings.profile.unknownOrganization', 'Unknown organization');
-  const role = accountRoleLabel(membership?.role, msg);
+  const { name: organizationName, role } = profileOrganization(account, organizationAccess, msg);
 
   return (
-    <section className="mx-auto w-full max-w-3xl" data-testid="settings-profile-page">
+    <section className="w-full max-w-3xl" data-testid="settings-profile-page">
       <ResourcePageHeader title={msg('nav.profile', 'Profile')} contentGap="content" />
       <div className="grid gap-6 sm:grid-cols-2">
         <ReadonlyField label={msg('settings.profile.displayName', 'Display name')} value={displayName} />
@@ -54,6 +52,19 @@ export function ProfileSettingsPage() {
       </div>
     </section>
   );
+}
+
+function profileOrganization(
+  account: AuthAccount | null,
+  access: OrganizationAccess | null | undefined,
+  msg: ReturnType<typeof useI18n>['msg'],
+) {
+  const membership = account?.memberships?.[0];
+  return {
+    name:
+      currentOrganizationName(account, access) || msg('settings.profile.unknownOrganization', 'Unknown organization'),
+    role: accountRoleLabel(access?.organization_role ?? membership?.role, msg),
+  };
 }
 
 export function AppearanceSettingsPage() {
@@ -79,7 +90,7 @@ export function AppearanceSettingsPage() {
   );
 
   return (
-    <section className="mx-auto w-full max-w-3xl" data-testid="settings-appearance-page">
+    <section className="w-full max-w-3xl" data-testid="settings-appearance-page">
       <ResourcePageHeader title={msg('nav.appearance', 'Appearance')} contentGap="content" />
       <div className="max-w-md space-y-6">
         <Field className="gap-2">

@@ -139,7 +139,10 @@ type codeSessionNetworkPolicyContextRow struct {
 }
 
 type codeSessionVaultIDsRow struct {
-	VaultIDs []byte `db:"vault_ids"`
+	VaultIDs     []byte `db:"vault_ids"`
+	OAuthVaultID string `db:"oauth_vault_id"`
+	PinBindings  bool   `db:"pin_bindings"`
+	VaultsActive bool   `db:"vaults_active"`
 }
 
 type codeSessionWorkerLeaseRow struct {
@@ -178,6 +181,7 @@ type CodeSessionMapper interface {
 	FindNetworkPolicyContext(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionNetworkPolicyContextRow, error)
 	FindVaultIDs(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionVaultIDsRow, bool, error)
 	FindByExternalID(ctx context.Context, codeSessionExternalID string) (codeSessionRow, bool, error)
+	FindScopedByExternalID(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionRow, bool, error)
 	FindActiveForEnvironmentWork(ctx context.Context, organizationUUID, workspaceUUID, environmentUUID, sessionUUID string) ([]codeSessionRow, error)
 	FindLatestBySessionExternalID(ctx context.Context, workspaceUUID, sessionExternalID string) (codeSessionRow, error)
 	ListSegmentsBySessionExternalID(ctx context.Context, workspaceUUID, sessionExternalID string) ([]codeSessionSegmentRow, error)
@@ -198,6 +202,7 @@ type CodeSessionMapper interface {
 	CountActiveIngressWorkerEpoch(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string, workerEpoch int64) (int64, error)
 	CountActiveSandbox(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID, sandboxUUID string) (int64, error)
 	RotateCredentials(ctx context.Context, params rotateCodeSessionCredentialsParams) (int64, error)
+	TerminateLaunch(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string, workerEpoch int64) (int64, error)
 	TerminateByExternalID(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (int64, error)
 }
 

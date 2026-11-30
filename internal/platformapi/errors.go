@@ -10,6 +10,7 @@ import (
 )
 
 var errConsoleOrganizationAdminRequired = errors.New("organization administrator required")
+var errConsoleAPIKeyCreatorUnavailable = errors.New("API key creator resolver unavailable")
 
 func validateConsoleOrganizationAdminRole(role string) error {
 	if role != "admin" {
@@ -89,9 +90,21 @@ func writeUsageScopeConflict(w http.ResponseWriter) {
 }
 
 func writeLLMProviderBackendError(w http.ResponseWriter) {
-	writeLLMProviderError(w, http.StatusBadRequest, "api_backend_invalid", "api_backend must be messages or chat_completions")
+	writeLLMProviderError(w, http.StatusBadRequest, "api_backend_invalid", "api_backend must be messages, chat_completions or responses")
 }
 
 func trajectoryWorkspaceRequired() error {
 	return apperr.New(apperr.InvalidArgument, "workspace is required", nil)
+}
+
+func invalidOverviewQuery(w http.ResponseWriter) {
+	writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_overview_query", "message": "days must be 7 or 30 and timezone must be a valid IANA timezone"})
+}
+
+func writeLLMProviderManagementDenied(w http.ResponseWriter) {
+	writeLLMProviderError(w, http.StatusForbidden, "llm_provider_management_denied", "Only the creator or an organization administrator can manage this LLM provider.")
+}
+
+func writeLLMProviderCreatorRequired(w http.ResponseWriter) {
+	writeLLMProviderError(w, http.StatusForbidden, "llm_provider_creator_required", "An authenticated account is required to create an LLM provider.")
 }

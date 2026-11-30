@@ -20,8 +20,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
-// requestHeadersToRemove 包含 hop-by-hop header、调用方凭证和不可由 sandbox 伪造的租户 header。
 var requestHeadersToRemove = map[string]struct{}{
+	"X-Oma-Model-Purpose": {},
 	"Authorization":       {},
 	"Connection":          {},
 	"Cookie":              {},
@@ -31,6 +31,8 @@ var requestHeadersToRemove = map[string]struct{}{
 	"Proxy-Authorization": {},
 	"Proxy-Connection":    {},
 	"Te":                  {},
+	"Traceparent":         {},
+	"Tracestate":          {},
 	"Trailer":             {},
 	"Transfer-Encoding":   {},
 	"Upgrade":             {},
@@ -41,15 +43,16 @@ var requestHeadersToRemove = map[string]struct{}{
 
 // responseHeadersToRemove 防止把仅对上游连接有效的 hop-by-hop header 返回给客户端。
 var responseHeadersToRemove = map[string]struct{}{
-	"Connection":          {},
-	"Keep-Alive":          {},
-	"Proxy-Authenticate":  {},
-	"Proxy-Authorization": {},
-	"Proxy-Connection":    {},
-	"Te":                  {},
-	"Trailer":             {},
-	"Transfer-Encoding":   {},
-	"Upgrade":             {},
+	codesessions.SessionBudgetHeader: {},
+	"Connection":                     {},
+	"Keep-Alive":                     {},
+	"Proxy-Authenticate":             {},
+	"Proxy-Authorization":            {},
+	"Proxy-Connection":               {},
+	"Te":                             {},
+	"Trailer":                        {},
+	"Transfer-Encoding":              {},
+	"Upgrade":                        {},
 }
 
 // Handler 校验顶层 model 后按原样转发请求体。
@@ -112,20 +115,24 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, backend string)
 		h.database,
 		h.secrets,
 		principal.OrganizationUUID,
-		principal.WorkspaceUUID,
 		modelID,
 	)
 	if err != nil {
 		h.writeProviderError(w, r, err)
 		return
 	}
+	call := startModelCall(r.Context(), principal, modelID)
+	defer call.end()
+	r = r.WithContext(call.ctx)
 	if err := upstream.RequireBackend(backend); err != nil {
+		call.failBeforeProxy("backend_mismatch")
 		httpapi.WriteError(w, r, backendMismatchError())
 		return
 	}
 	if backend == llmproviders.Messages {
 		resolvedBody, fileErr := h.managedFileReferences(r.Context(), principal, body)
 		if fileErr != nil {
+			call.failBeforeProxy("file_reference")
 			httpapi.WriteError(w, r, fileErr)
 			return
 		}
@@ -134,10 +141,14 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, backend string)
 	path := "/v1/messages"
 	if backend == llmproviders.ChatCompletions {
 		if err := validateChatRequest(body); err != nil {
+			call.failBeforeProxy("invalid_request")
 			httpapi.WriteError(w, r, invalidRequestError(err))
 			return
 		}
 		path = "/v1/chat/completions"
+	}
+	if backend == llmproviders.Responses {
+		path = "/v1/responses"
 	}
 	body, err = llmproviders.ReplaceRequestModel(body, upstream.ModelID)
 	if err != nil {
@@ -146,12 +157,14 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, backend string)
 	}
 	target, err := llmproviders.Endpoint(upstream.BaseURL, path, r.URL.RawQuery)
 	if err != nil {
+		call.failBeforeProxy("build_request")
 		h.logger.ErrorContext(r.Context(), "build messages upstream endpoint", "error", err)
 		httpapi.WriteError(w, r, upstreamUnavailableError())
 		return
 	}
 	upstreamRequest, err := http.NewRequestWithContext(metering.WithModel(r.Context(), upstream.QualifiedModelID), http.MethodPost, target, bytes.NewReader(body))
 	if err != nil {
+		call.failBeforeProxy("build_request")
 		h.logger.ErrorContext(r.Context(), "build messages upstream request", "error", err)
 		httpapi.WriteError(w, r, upstreamUnavailableError())
 		return
@@ -159,22 +172,29 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, backend string)
 	upstreamRequest.ContentLength = int64(len(body))
 	// 先清除客户端鉴权和租户 header，再注入只存在于 OMA 服务端的真实上游 key。
 	upstreamRequest.Header = sanitizedRequestHeaders(r.Header)
-	if backend == llmproviders.ChatCompletions {
+	if backend == llmproviders.ChatCompletions || backend == llmproviders.Responses {
 		upstream.ApplyHeaders(upstreamRequest.Header)
 	} else {
 		llmproviders.ApplyAPIKey(upstreamRequest.Header, upstream.APIKey)
 	}
 	request, err := h.beginModelRequest(r, principal, upstream.QualifiedModelID)
 	if err != nil {
-		if errors.Is(err, db.ErrSessionBudgetReached) {
+		switch {
+		case errors.Is(err, db.ErrSessionBudgetReached):
+			call.failBeforeProxy("budget_reached")
 			w.Header().Set("X-Should-Retry", "false")
-		} else {
+			w.Header().Set(codesessions.SessionBudgetHeader, "reached")
+		case errors.Is(err, codesessions.ErrModelPriceUnavailable):
+			call.failBeforeProxy("model_price_unavailable")
+			w.Header().Set("X-Should-Retry", "false")
+		default:
+			call.failBeforeProxy("begin_model_request")
 			h.logger.ErrorContext(r.Context(), "start model request", "error", err)
 		}
 		httpapi.WriteError(w, r, modelRequestStartError(err))
 		return
 	}
-	h.proxyModelRequest(w, r, upstreamRequest, request)
+	h.proxyModelRequest(w, r, upstreamRequest, request, call)
 }
 
 func (h *Handler) writeProviderError(w http.ResponseWriter, r *http.Request, err error) {

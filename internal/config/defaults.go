@@ -6,7 +6,8 @@ const DefaultE2BTemplate = "managed-agent-sandbox"
 
 func defaultConfig() Config {
 	cfg := Config{
-		CodeSession: CodeSessionConfig{UpstreamProxyMITMEnabled: true},
+		BrainImageAttachments: BrainImageAttachmentConfig{MaxObjectBytes: 4 << 20},
+		CodeSession:           CodeSessionConfig{UpstreamProxyMITMEnabled: true},
 		EnvironmentPrebuilds: EnvironmentPrebuildConfig{
 			Timeout: time.Hour,
 			Template: TemplateBuildConfig{
@@ -52,8 +53,10 @@ func defaultConfig() Config {
 			JobLeaseHeartbeatInterval: 30 * time.Second,
 			ExpirySweepInterval:       5 * time.Minute,
 		},
+		Pricing:           PricingConfig{SnapshotFile: "./data/model-prices.json", RefreshInterval: 6 * time.Hour, ReloadInterval: 30 * time.Second},
 		TranscriptArchive: TranscriptArchiveConfig{DryRun: true, TerminalSweepEnabled: true, TerminalDwell: 24 * time.Hour, ArchiveMinAge: 168 * time.Hour, SoftDeleteWindow: 336 * time.Hour, TargetSegmentRawBytes: 8388608, DeleteBatchRows: 500, MaxRowsPerJob: 50000},
 		SandboxLifecycle:  SandboxLifecycleConfig{Enabled: true, DryRun: true, IdleTimeout: 24 * time.Hour},
+		SessionPorts:      defaultSessionPortsConfig(),
 		E2B: E2BConfig{
 			Template:       DefaultE2BTemplate,
 			RequestTimeout: 60 * time.Second,
@@ -63,7 +66,6 @@ func defaultConfig() Config {
 			Enabled:                 true,
 			Concurrency:             2,
 			PackageProvisionTimeout: 2 * time.Minute,
-			ManagerPath:             "/usr/local/bin/environment-manager",
 			ClaudePath:              "/opt/claude-code/bin/claude",
 		},
 		Observability: ObservabilityConfig{
@@ -81,6 +83,14 @@ func defaultConfig() Config {
 					Timeout: 15 * time.Second,
 				},
 			},
+		},
+		Telemetry: TelemetryConfig{
+			ServiceName:  "oma-server",
+			OTLP:         TelemetryOTLPConfig{BaseURL: "http://openobserve:5080", Organization: "oma", TracesStream: "oma_server", LogsStream: "oma_server", Timeout: 10 * time.Second},
+			Traces:       TelemetryTracesConfig{Enabled: true},
+			Metrics:      TelemetryMetricsConfig{Enabled: true, ExportInterval: 30 * time.Second},
+			Logs:         TelemetryLogsConfig{Enabled: true, Level: "info"},
+			StateMetrics: TelemetryStateMetricsConfig{Interval: time.Minute, StaleRunningAfter: 10 * time.Minute, StuckStartingAfter: 10 * time.Minute},
 		},
 		Webhook: WebhookConfig{
 			Concurrency:         10,

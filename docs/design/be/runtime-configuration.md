@@ -23,7 +23,9 @@ flowchart LR
 可选字段的代码默认值 < config/config.yaml
 ```
 
-未设置 `CONFIG_FILE` 时，`config.Load` 从当前目录向上查找 `config/config.yaml`，最多查找到 `go.mod` 所在目录。设置 `CONFIG_FILE` 后只读取指定文件；未找到配置文件、路径不存在、不是普通文件或内容无效时都拒绝启动。
+未设置 `CONFIG_FILE` 时，`config.Load` 从当前目录向上查找 `config/config.yaml`，最多查找到 `go.mod` 所在目录。设置 `CONFIG_FILE` 后以指定文件作为主配置；未找到主配置文件、路径不存在、不是普通文件或内容无效时都拒绝启动。
+
+HTTP 服务组装时默认读取主配置目录下的 `optional/optional.yaml`，目前支持 `pricing.response_costs`。`optional_config_file` 可覆盖默认路径，相对路径以主配置目录为基准。默认文件缺失时直接使用默认行为；显式文件缺失、文件不可读或校验失败时记录警告后使用默认行为。可选文件使用单独的配置结构，不参与主配置合并。部署示例见[供应商实际费用](session-budget.md#供应商实际费用)。
 
 `env`、`server.addr`、`database.url`、`redis.url`、`nats.url`、`storage.type` 以及 S3 endpoint、bucket、region 和静态凭证属于部署必填项，不提供代码默认值。Batch、Webhook、Environment Runner、NATS 连接/排空超时和容量限制等运行策略继续使用稳定代码默认值，因此正常启动无需在最小 YAML 中逐项配置。
 
@@ -53,7 +55,7 @@ Session SSE fanout 固定使用 Core NATS，不再提供 Redis Pub/Sub 实现或
 
 YAML 使用严格字段解析，未知字段、显式 `null`、类型错误和多文档输入均视为配置错误。加载器只把 YAML 字节解析成一次节点树：先按私有 YAML 输入类型检查节点树，再从同一棵树解码并与代码默认值合并，最后处理路径和跨字段校验。
 
-`auth.smtp` 可以完全省略，此时服务不发送邮件并接受任意非空验证码，同时记录安全警告。需要真实认证的部署必须完整配置 SMTP；部分配置会拒绝启动。SMTP 配置在加载边界修剪 `addr` 和 `username` 的首尾空白；`addr` 必须同时包含非空 host 和 port，`username` 必须是邮箱地址。密码保持 YAML 原值，不做静默修剪。
+`auth.smtp` 与同级的 `auth.feishu` 均可选，配置一种即启用一种，同时配置则并行发送验证码与邀请通知，不需要 type 或备用策略。两者都省略时服务不发送通知并接受任意非空验证码，同时记录安全警告。需要真实认证的部署至少完整配置一种；部分配置会拒绝启动。`auth.feishu` 只包含 `app_id` 和 `app_secret`，App ID 在加载边界修剪首尾空白，App Secret 保留 YAML 原值。SMTP 配置在加载边界修剪 `addr` 和 `username` 的首尾空白；`addr` 必须同时包含非空 host 和 port，`username` 必须是邮箱地址。密码保持 YAML 原值，不做静默修剪。
 
 需要区分“未配置”和“显式配置为 `false` 或空列表”的字段，在私有 YAML 输入类型中使用 `optional[T]`。输入模型解析完成后再转换为不含指针和 Optional 的运行时 `Config`。这样 presence 是字段类型的一部分，不依赖字符串路径集合；新增派生默认值时必须显式建模，并由 YAML 输入与运行时配置字段合同测试防止两种类型发生字段漂移。
 
@@ -61,7 +63,7 @@ YAML 使用严格字段解析，未知字段、显式 `null`、类型错误和�
 
 `config.Config` 只表示可以由 YAML 加载、校验和复现的数据，不持有 logger、数据库连接、对象存储 client 或其他进程内对象。`*slog.Logger` 属于运行时依赖：可执行程序通过 `internal/logging` 创建根 logger 后，通过 `api.ServerDeps` 和组件构造函数显式注入。HTTP Server 组装层从根 logger 派生带稳定 `component` 字段的子 logger，各 handler、service、enqueuer 和 worker 保存并使用自己的 logger；数据库入口同样接收 `component=database` logger，并交给持久化 runtime 持有。构造边界通过 `logging.LoggerOrDefault` 统一兼容 nil，组件内部不再读取全局默认 logger。HTTP access middleware 同样使用归一化后的 `component=http` logger 并始终安装；nil 只表示回落到 `slog.Default()`，不用于隐式关闭 access log。
 
-稳定依赖按生命周期归属组件，而不是在每次调用中机械透传。例如 webhook 入队由 `webhooks.Enqueuer` 持有数据库、Webhook 配置和 `component=webhooks` logger，sessions、deployments 与 vaults 只依赖其入队能力；Workbench 路由组持有数据库、Vault service 和 logger，并按请求 workspace 读取 Provider；delivery、batch、object cleanup 和 filestore cleanup 的数据库、对象存储、配置、循环状态与 logger 则由各自 Worker 持有。Worker 的 `RunOnce` 类方法只接收 `context.Context`、worker ID、当前时间等单次执行数据，测试也通过构造 Worker 调用这些方法，不再重复传入稳定依赖。叶子 helper 不接受 logger，应该返回结果或 error，由拥有请求或任务上下文的组件记录。数据库连接和静态组件 logger 不放入请求 context；request context 只承载取消信号、deadline、认证 principal、request ID、trace 等请求域数据。
+稳定依赖按生命周期归属组件，而不是在每次调用中机械透传。例如 webhook 入队由 `webhooks.Enqueuer` 持有数据库、Webhook 配置和 `component=webhooks` logger，sessions、deployments 与 vaults 只依赖其入队能力；Workbench 路由组持有数据库、Vault service 和 logger，并按请求组织读取 Provider；delivery、batch、object cleanup 和 filestore cleanup 的数据库、对象存储、配置、循环状态与 logger 则由各自 Worker 持有。Worker 的 `RunOnce` 类方法只接收 `context.Context`、worker ID、当前时间等单次执行数据，测试也通过构造 Worker 调用这些方法，不再重复传入稳定依赖。叶子 helper 不接受 logger，应该返回结果或 error，由拥有请求或任务上下文的组件记录。数据库连接和静态组件 logger 不放入请求 context；request context 只承载取消信号、deadline、认证 principal、request ID、trace 等请求域数据。
 
 ```mermaid
 flowchart LR
@@ -96,11 +98,12 @@ Docker Compose 同样只挂载一份完整 YAML，不再通过 `.env` 插值业�
 | `S3_ENDPOINT` / `S3_BUCKET` / `S3_REGION`                           | `storage.s3.endpoint` / `bucket` / `region`                                | 同时设置 `storage.type: s3`                                                       |
 | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` / `S3_FORCE_PATH_STYLE` | `storage.s3.access_key_id` / `secret_access_key` / `force_path_style`      | `force_path_style` 省略时默认 `true`                                              |
 | `MAX_FILE_BYTES` / `WORKSPACE_STORAGE_LIMIT_BYTES`                  | `storage.max_file_bytes` / `storage.workspace_limit_bytes`                 | 迁移非默认容量限制                                                                |
-| `ANTHROPIC_UPSTREAM_BASE_URL` / `ANTHROPIC_UPSTREAM_API_KEY`        | 无                                                                         | 已删除；启动后在控制台按 workspace 配置 Provider                                  |
+| `ANTHROPIC_UPSTREAM_BASE_URL` / `ANTHROPIC_UPSTREAM_API_KEY`        | 无                                                                         | 已删除；启动后在控制台按组织配置 Provider                                  |
 | `BATCH_*`                                                           | `batch.*`                                                                  | 后缀转为小写 snake case，例如 `BATCH_UPSTREAM_TIMEOUT` → `batch.upstream_timeout` |
 | `E2B_*`                                                             | `e2b.*`                                                                    | 后缀保持小写 snake case；包括连接、debug、template 和 timeout 字段                |
 | `ENVIRONMENT_RUNNER_ENABLED` / `ENVIRONMENT_RUNNER_CONCURRENCY`     | `environment_runner.enabled` / `concurrency`                               | 仅在覆盖代码默认值时配置                                                          |
-| `ENVIRONMENT_MANAGER_PATH` / `CLAUDE_PATH` | `environment_runner.manager_path` / `claude_path` | 路径可使用 YAML 路径展开语法 |
+| `ENVIRONMENT_MANAGER_PATH` | 无 | Manager 入口固定为 `/usr/local/bin/environment-manager`，已移除路径配置 |
+| `CLAUDE_PATH` | `environment_runner.claude_path` | 路径可使用 YAML 路径展开语法 |
 | `CLAUDE_AGENT_VERSION` | 无 | 已删除；Claude Code 版本由 Environment 镜像决定 |
 | `CODE_SESSION_SANDBOX_API_BASE_URL`                                 | `code_session.sandbox_api_base_url`                                        | 必须是 sandbox 实际可达地址，不从监听地址推导                                     |
 | `CODE_SESSION_JWT_SIGNING_KEY_FILE`                                 | `code_session.jwt_signing_private_key_file`                                | 字段改名；生产环境必须指向稳定只读私钥                                            |
@@ -117,7 +120,7 @@ Docker Compose 同样只挂载一份完整 YAML，不再通过 `.env` 插值业�
 
 1. 保留旧 `.env` 的安全备份，不要提交到 Git。
 2. 复制 `config/config.example.yaml`，迁移实际覆盖值，并将运行配置权限限制为部署用户可读。
-3. 使用 `CONFIG_FILE=/absolute/path/config.yaml go run .` 或等价部署命令验证新版本，再切换流量。
+3. 使用 `CONFIG_FILE=/absolute/path/config.yaml go run ./cmd/oma-server` 或等价部署命令验证新版本，再切换流量。
 4. 验证完成后从部署系统移除旧业务环境变量，避免形成两份看似有效的配置来源。
 
 需要回滚时，停止新版本，重新部署仍支持 `.env` 的旧二进制或镜像，并恢复升级前的环境变量与启动方式。仅删除 YAML 不能让当前版本回退到 `.env`。
@@ -132,10 +135,11 @@ Docker Compose 同样只挂载一份完整 YAML，不再通过 `.env` 插值业�
 
 以下 YAML 字段属于本地路径：
 
-- `environment_runner.manager_path`
+- `environment_runner.manager_artifact.path`
 - `environment_runner.claude_path`
 - `code_session.jwt_signing_private_key_file`
 - `code_session.upstream_proxy_ca_key_file`
+- `optional_config_file`
 
 这些字段支持 `${VAR}`、`$VAR` 和 `~/` 展开。引用不存在的路径展开变量会拒绝启动，避免把错误路径静默解析为空。相对路径（包括代码默认路径）以必需的 YAML 文件所在目录为基准。
 
@@ -194,6 +198,7 @@ Cloud Session 的固定 Filestore 挂载也使用 `code_session.sandbox_api_base
 | `EnvironmentRunnerConfig` | `environment_runner` | Environment runner 并发及 Claude 运行命令                                                |
 | `CodeSessionConfig`       | `code_session`       | Code session ingress、sandbox 回调 URL、JWT 和上游代理安全配置                           |
 | `ObservabilityConfig`     | `observability`      | DSH 原生事件、OpenObserve ingestion/query 连接与 OTLP logs ingress |
+| `TelemetryConfig` | `telemetry` | 服务端 OTel 导出，见[服务端业务可观测性](server-observability.md) |
 | `WebhookConfig`           | `webhook`            | Webhook 投递 worker 开关、超时、重试、失败窗口和地址策略                                           |
 | `TelemetryExportConfig`   | `telemetry_export`   | OTel 导出投递 worker 开关、并发、超时、重试、失败窗口和开发用地址策略；队列为 `nats.telemetry_export_stream` |
 | `BootstrapConfig`         | `bootstrap`          | 本地默认身份和需要 seed 的 API keys                                                      |
@@ -215,7 +220,7 @@ Cloud Session 的固定 Filestore 挂载也使用 `code_session.sandbox_api_base
 ## 兼容与安全合同
 
 - `CONFIG_FILE` 只选择 YAML 文件；业务环境变量不参与配置合并。
-- LLM Provider 是数据库中的 workspace 业务数据，不属于 `config.Config`。进程 YAML 不再包含 `anthropic_upstream`。
+- LLM Provider 是数据库中的组织业务数据，不属于 `config.Config`。进程 YAML 不再包含 `anthropic_upstream`。
 - Provider 可以有多个，每个包含不可变 slug、base URL、Vault 信封加密 Key 和上游模型 ID 列表；对外模型 ID 为 `{slug}/{upstream_model_id}`，转发前替换回上游 ID，不做别名或默认回退（见 [messages-proxy](messages-proxy.md)）。
 - Environment Runner 直接使用 Agent Snapshot 保存的完整模型 ID。`environment-manager` v0 仍把该值投射为 Claude Code 所需的 `ANTHROPIC_MODEL`、`ANTHROPIC_DEFAULT_OPUS_MODEL`、`ANTHROPIC_DEFAULT_SONNET_MODEL` 和 `ANTHROPIC_DEFAULT_HAIKU_MODEL`；Provider Key 不进入 sandbox。
 - 数据库配置不接受独立的管理员 URL 或管理员凭证；启动回退只能使用 `database.url` 派生的 maintenance DB 连接和当前系统用户候选。
@@ -249,4 +254,4 @@ just duplicates
 just complexity
 ```
 
-供应商模板目录由可选的 `llm_provider_presets_file` 独立 JSON 提供，属于部署共享默认值；它不包含凭据，也不会覆盖数据库中的 Provider 实例。未配置时使用内置目录。控制台只读此目录，不提供默认模型回写接口；发现和编辑的模型仅保存到当前组织或工作区的 Provider 实例。显式配置的目录文件无需写权限；具体格式与部署要求见配置文档。
+供应商模板目录由可选的 `llm_provider_presets_file` 独立 JSON 提供，属于部署共享默认值；它不包含凭据，也不会覆盖数据库中的 Provider 实例。未配置时使用内置目录。控制台只读此目录，不提供默认模型回写接口；发现和编辑的模型仅保存到当前组织的 Provider 实例。显式配置的目录文件无需写权限；具体格式与部署要求见配置文档。

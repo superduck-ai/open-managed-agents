@@ -42,6 +42,9 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	if err != nil {
 		return sessionEventBatchResult{}, err
 	}
+	if err := rejectAcceptedToolControlsTx(ctx, executor, session, primary, worker, activeInputs); err != nil {
+		return sessionEventBatchResult{}, err
+	}
 	result := sessionEventBatchResult{Events: make([]SessionEvent, 0, len(events)+2)}
 	for _, event := range events {
 		settled := settledInterrupts[event.ExternalID] || idleSessionInterrupt(primary, worker, event)
@@ -183,10 +186,52 @@ func sessionEventBatchTx(ctx context.Context, executor yourbatis.Executor, sessi
 	if err := settleCompletedToolRequestTx(ctx, executor, session, primary, worker, event); err != nil {
 		return nil, err
 	}
+	if event.EventType == "span.model_request_start" && session.Status != "terminated" && worker.WorkerStatus == "running" {
+		return resumeBudgetedModelStepTx(ctx, executor, session, primary, worker, event)
+	}
 	if maevents.CategoryFor(event.EventType) == maevents.CategorySessionStatus || maevents.CategoryFor(event.EventType) == maevents.CategoryThreadStatus {
 		return sessionStatusEventsTx(ctx, executor, session, primary, worker, event)
 	}
 	return []SessionEvent{event}, nil
+}
+
+func resumeBudgetedModelStepTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent) ([]SessionEvent, error) {
+	if session.BudgetReachedAt != nil || (len(session.Budget) == 0 && session.BudgetRemovedAt == nil) {
+		return []SessionEvent{event}, nil
+	}
+	threadID := primary.ExternalID
+	if event.ThreadExternalID != nil {
+		threadID = *event.ThreadExternalID
+	}
+	if threadID == primary.ExternalID && primary.Status != "idle" {
+		return []SessionEvent{event}, nil
+	}
+	previous, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, threadID)
+	if err != nil {
+		return nil, err
+	}
+	if !found || previous.EventType != "session.thread_status_idle" {
+		return []SessionEvent{event}, nil
+	}
+	var status sessionStatusPayload
+	if err := jsonv2.Unmarshal(previous.Payload, &status); err != nil {
+		return nil, err
+	}
+	if status.StopReason == nil || status.StopReason.Type != "budget_reached" {
+		return []SessionEvent{event}, nil
+	}
+	running := SessionEvent{
+		ExternalID:     derivedStatusEventID(event.ExternalID, "session.thread_status_running"),
+		EventType:      "session.thread_status_running",
+		StatusThreadID: threadID,
+		CreatedAt:      event.CreatedAt,
+		ProcessedAt:    event.ProcessedAt,
+	}
+	batch, err := sessionStatusEventsTx(ctx, executor, session, primary, worker, running)
+	if err != nil {
+		return nil, err
+	}
+	return append(batch, event), nil
 }
 
 func idleSessionInterrupt(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) bool {
@@ -240,7 +285,7 @@ func validateSessionInputBatch(primary SessionThread, worker codeSessionInputSta
 				if event.EventType == "user.tool_confirmation" && event.ThreadExternalID == nil {
 					return "", ErrSessionToolConfirmationInvalid
 				}
-				return "", ErrSessionInputConflict
+				return "", ErrSessionToolUseNotPending
 			}
 		case "user.tool_result":
 			accepted, err := sessionToolResultInputAccepted(primary, worker, event)
@@ -293,6 +338,12 @@ func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Execut
 func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (SessionEvent, bool, error) {
 	if event.EventType == "span.model_request_start" && session.BudgetReachedAt != nil {
 		return SessionEvent{}, false, ErrSessionBudgetReached
+	}
+	if session.BudgetReachedAt != nil {
+		allowed, err := budgetAllowsStatus(primary, event)
+		if err != nil || !allowed {
+			return SessionEvent{}, false, err
+		}
 	}
 	write, err := shouldWriteSessionStatus(ctx, executor, *session, primary, event)
 	if err != nil || !write {

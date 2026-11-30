@@ -10,9 +10,12 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivermigrate"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 )
+
+const SoftStopTimeout = 10 * time.Second
 
 func Migrate(ctx context.Context, database *db.DB, logger *slog.Logger) error {
 	migrator, err := rivermigrate.New(riverdatabasesql.New(database.SQLDB()), &rivermigrate.Config{Schema: "public", Logger: logging.LoggerOrDefault(logger)})
@@ -28,11 +31,16 @@ func NewClient(database *db.DB, logger *slog.Logger, workers *river.Workers, que
 		riverdatabasesql.NewWithPgxListener(database.SQLDB(), database.ListenerPool()),
 		&river.Config{
 			Schema:              "public",
+			Middleware:          []rivertype.Middleware{&telemetryMiddleware{}},
 			Workers:             workers,
 			Queues:              queues,
-			Logger:              logging.LoggerOrDefault(logger),
+			Logger:              riverClientLogger(logger),
 			JobTimeout:          2 * time.Minute,
-			SoftStopTimeout:     10 * time.Second,
+			SoftStopTimeout:     SoftStopTimeout,
 			DurablePeriodicJobs: river.DurablePeriodicJobsConfig{Enabled: true},
 		})
+}
+
+func riverClientLogger(logger *slog.Logger) *slog.Logger {
+	return slog.New(logging.NewLevelHandler(logging.LoggerOrDefault(logger).Handler(), slog.LevelWarn))
 }

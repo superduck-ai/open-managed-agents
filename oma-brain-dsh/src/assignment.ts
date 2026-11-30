@@ -1,12 +1,17 @@
+import { MAX_MESSAGES_REQUEST_BODY_BYTES } from "./model-defaults.ts";
 import type { CcrSubagentConfig } from "./ccrv2/contracts.ts";
 import type { ToolPermissions } from "./runtime/contracts.ts";
+import { sessionBilling, type SessionBilling } from "./billing.ts";
 import { sandboxToolDefinitions } from "./sandbox-tools/definitions.ts";
-import { sandboxEndpoint } from "./oma-sandbox/config.ts";
 import { webToolDefinitions } from "./web-tools/definitions.ts";
+import { portToolDefinition } from "./port-tools/definitions.ts";
+
+import type { ImageInput } from "./llm-ai-sdk/images.ts";
 
 export type ModelConfig = {
+  image_input?: ImageInput;
   id: string;
-  api_backend: "messages" | "chat_completions";
+  api_backend: "messages" | "chat_completions" | "responses";
   context_window?: number;
   max_output_tokens?: number;
   input_modalities?: ("text" | "image")[];
@@ -20,9 +25,11 @@ export interface Assignment {
   worker_epoch: number;
   ingress_token: string;
   model_token: string;
+  trace_parent?: string;
   mcp_config: unknown;
   external_mcp_config?: unknown;
   launch: {
+    billing?: SessionBilling;
     version: number;
     model: string;
     models?: Record<string, ModelConfig>;
@@ -52,17 +59,17 @@ export function validateAssignment(a: Assignment): void {
   }
   if (!Number.isSafeInteger(a.worker_epoch) || a.worker_epoch <= 0)
     throw new Error("Invalid assignment epoch");
-  sandboxEndpoint(a.mcp_config);
   if (![1, 2].includes(a.launch.version))
     throw new Error("Unsupported launch version");
   if (!a.launch.model || !a.launch.work_dir.startsWith("/"))
     throw new Error("Invalid launch model or work directory");
   validateModels(a.launch.models);
-  const tools = new Set([...sandboxToolDefinitions(), ...webToolDefinitions()].map((tool) => tool.name));
-  tools.add("ask_user_question");
+  const childTools = new Set([...sandboxToolDefinitions(), ...webToolDefinitions(), portToolDefinition()].map((tool) => tool.name));
+  childTools.add("ask_user_question");
   if (!Array.isArray(a.launch.tools)
-    || a.launch.tools.some((name) => !tools.has(name)))
+    || a.launch.tools.some((name) => !childTools.has(name)))
     throw new Error("Invalid launch tools");
+  sessionBilling(a.launch.billing);
   validateToolPermissions(a.launch.tool_permissions);
   const config = a.launch.subagents;
   if (config) {
@@ -76,7 +83,7 @@ export function validateAssignment(a: Assignment): void {
         || typeof agent.description !== "string" || typeof agent.systemPrompt !== "string"
         || (agent.model !== undefined && (typeof agent.model !== "string" || !agent.model))
         || (agent.tools !== undefined && (!Array.isArray(agent.tools)
-          || agent.tools.some((name) => !tools.has(name)))))
+          || agent.tools.some((name) => !childTools.has(name)))))
         throw new Error("Invalid subagent definition");
       names.add(agent.name);
     }
@@ -102,13 +109,16 @@ export function validateModels(value: unknown): asserts value is Record<string, 
       Array.isArray(model) ||
       typeof model.id !== "string" ||
       !model.id ||
-      !["messages", "chat_completions"].includes(model.api_backend)
+      !["messages", "chat_completions", "responses"].includes(model.api_backend)
     )
       throw new Error("Invalid model catalog");
     for (const capacity of [model.context_window, model.max_output_tokens]) {
       if (capacity !== undefined && (!Number.isSafeInteger(capacity) || capacity <= 0))
         throw new Error("Invalid model capacity");
     }
+    if (model.image_input !== undefined && (!model.image_input || typeof model.image_input !== "object" || Array.isArray(model.image_input)
+      || Object.values(model.image_input).some(value => !Number.isSafeInteger(value) || (value as number) < 0 || (value as number) > MAX_MESSAGES_REQUEST_BODY_BYTES)))
+      throw new Error("Invalid image input limits");
     const inputs = model.input_modalities;
     if (
       inputs !== undefined &&

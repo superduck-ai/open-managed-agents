@@ -31,6 +31,8 @@
     </update>
     <select id="ListMembers" resultType="PlatformAdminMember">
         SELECT uuid, email, name, role FROM users WHERE organization_uuid = #{params.OrganizationUUID} AND deleted_at IS NULL
+        <if test="params.Query != ''">AND (name ILIKE '%' || #{params.Query} || '%' OR email ILIKE '%' || #{params.Query} || '%')</if>
+        <if test="params.Role != ''">AND role = #{params.Role}</if>
         <if test="params.After != ''">AND uuid &gt; #{params.After}</if>
         ORDER BY uuid LIMIT #{params.Limit}
     </select>
@@ -42,6 +44,11 @@
     </select>
     <select id="FindMember" resultType="PlatformAdminMember">
         SELECT uuid, email, name, role FROM users WHERE organization_uuid = #{organizationUUID} AND uuid = #{memberUUID} AND deleted_at IS NULL
+    </select>
+    <select id="FindWorkspaceOrganization" result="scalar" resultType="string">
+        SELECT w.organization_uuid FROM workspaces w
+        JOIN organizations o ON o.uuid = w.organization_uuid
+        WHERE w.external_id = #{externalID} AND w.external_id &lt;&gt; 'default' AND w.archived_at IS NULL
     </select>
     <select id="FindMemberByEmail" resultType="PlatformAdminMember">
         SELECT uuid, email, name, role FROM users WHERE organization_uuid = #{organizationUUID} AND lower(email) = lower(#{email}) AND deleted_at IS NULL

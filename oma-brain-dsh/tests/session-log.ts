@@ -1,9 +1,14 @@
 import { SessionId } from "@deepseek-ai/dsh-session";
 import type { CcrSession } from "../src/ccrv2/session.ts";
 
-export function nativeOutcomes(session: CcrSession, threadId = session.id): Record<string, { text: string; failed: boolean }> {
+export async function nativeOutcomes(session: CcrSession, threadId = session.id): Promise<Record<string, { text: string; failed: boolean }>> {
   const outcomes: Record<string, { text: string; failed: boolean }> = {};
-  for (const event of session.ctx.sessions.get(SessionId(threadId))?.snapshotEvents() ?? []) {
+  let events = session.ctx.sessions.get(SessionId(threadId))?.snapshotEvents();
+  if (!events) {
+    const handle = await session.ctx.sessionPersistence.open(SessionId(threadId), "read");
+    try { events = (await handle.read()).events; } finally { await handle.close(); }
+  }
+  for (const event of events) {
     if (event.type !== "tool/result" || event.surfaceOp !== "append") continue;
     outcomes[event.data.message.toolCallId] = {
       text: event.data.message.content.filter((block) => block.type === "text").map((block) => block.text).join("\n"),
@@ -13,7 +18,7 @@ export function nativeOutcomes(session: CcrSession, threadId = session.id): Reco
   return outcomes;
 }
 
-export async function seedInterruptedTool(session: CcrSession, inputId: string, callId = "uncertain") {
+export async function seedInterruptedTool(session: CcrSession, inputId: string, callId = "uncertain", tool = { name: "Bash", arguments: '{"command":"write"}' }, dispatched = true) {
   const { createMessage, ToolCallId } = await import("@deepseek-ai/dsh-llm");
   session.inputId = inputId;
   session.agent.session.append("turn/start", { turn: 1 });
@@ -26,9 +31,9 @@ export async function seedInterruptedTool(session: CcrSession, inputId: string, 
   session.agent.session.append("assistant/message", {
     turn: 1, step: 1, stream: [],
     message: createMessage({ role: "assistant", source: { kind: "model", provider: "oma", model: "test-model" },
-      content: [{ type: "tool-call", id: ToolCallId(callId), name: "Bash", arguments: '{"command":"write"}' }] }),
+      content: [{ type: "tool-call", id: ToolCallId(callId), ...tool }] }),
   }, { surfaceOp: "append" });
-  session.agent.session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId(callId), name: "Bash", arguments: '{"command":"write"}' });
+  if (dispatched) session.agent.session.append("tool/call", { turn: 1, step: 1, callId: ToolCallId(callId), ...tool });
   await session.runtime.flushLog();
 }
 

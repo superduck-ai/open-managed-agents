@@ -1,3 +1,4 @@
+import { productIcons } from '@/shared/icons/product-icons';
 import { useDialogDismissal } from '../../../shared/hooks/use-dialog-dismissal';
 import { useI18n } from '../../../shared/i18n';
 import { Alert, AlertDescription } from '../../../shared/ui/alert';
@@ -26,11 +27,12 @@ import {
 import { Input } from '../../../shared/ui/input';
 import { Label } from '../../../shared/ui/label';
 import { ResourceListState } from '../../../shared/ui/resource-list-state';
+import { ResourceStatusBadge } from '../../../shared/ui/resource-status-badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '../../../shared/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../../shared/ui/table';
 import { Textarea } from '../../../shared/ui/textarea';
 import clsx from 'clsx';
-import { AlertCircle, Archive, ArrowUpRight, Bot, Plus, Search, Trash2, TriangleAlert, X } from 'lucide-react';
+import { AlertCircle, Archive, ArrowUpRight, Plus, Search, Trash2, TriangleAlert, X } from 'lucide-react';
 import { type FormEvent, type ReactNode, useId, useState } from 'react';
 import { compactAgentId } from '../agents/AgentsResourcePage';
 import { entityKindLabel, resourceEmptyBody, resourceEmptyTitle } from '../labels';
@@ -256,25 +258,30 @@ export function DeploymentFieldHeader({
   optional = false,
   manageHref,
   manageLabel,
+  accessory,
 }: {
   id: string;
   label: string;
   optional?: boolean;
   manageHref?: string;
   manageLabel?: string;
+  accessory?: ReactNode;
 }) {
   const { msg } = useI18n();
 
   return (
     <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
-      <Label htmlFor={id} className="text-sm font-medium leading-5 text-foreground">
-        {label}{' '}
-        {optional ? (
-          <span className="font-normal text-muted-foreground">
-            {msg('managedAgents.common.optionalParen', '(optional)')}
-          </span>
-        ) : null}
-      </Label>
+      <div className="flex min-w-0 items-center gap-1">
+        <Label htmlFor={id} className="text-sm font-medium leading-5 text-foreground">
+          {label}{' '}
+          {optional ? (
+            <span className="font-normal text-muted-foreground">
+              {msg('managedAgents.common.optionalParen', '(optional)')}
+            </span>
+          ) : null}
+        </Label>
+        {accessory}
+      </div>
       {manageHref && manageLabel ? (
         <a
           href={manageHref}
@@ -633,7 +640,10 @@ export function ManagedSelectField({
       >
         <SelectTrigger id={id} className="mt-2 h-10 w-full min-w-0">
           <SelectValue className={value ? 'text-foreground' : 'text-muted-foreground'}>
-            {selected?.label ?? placeholder}
+            <span className="flex min-w-0 items-center gap-2">
+              {selected?.icon}
+              <span className="truncate">{selected?.label ?? placeholder}</span>
+            </span>
           </SelectValue>
         </SelectTrigger>
         <SelectContent alignItemWithTrigger={false}>
@@ -642,7 +652,8 @@ export function ManagedSelectField({
           </SelectItem>
           {options.map((option) => (
             <SelectItem key={option.id} value={option.id} label={option.label}>
-              {option.label}
+              {option.icon}
+              <span className="truncate">{option.label}</span>
             </SelectItem>
           ))}
         </SelectContent>
@@ -795,12 +806,6 @@ export function AgentSelectionCheckbox({
       checked={checked}
       indeterminate={indeterminate}
       disabled={disabled}
-      className={clsx(
-        'size-5 rounded-[5px] border-border bg-transparent hover:border-border',
-        'data-checked:border-primary data-checked:bg-primary data-checked:text-primary-foreground',
-        'data-indeterminate:border-primary data-indeterminate:bg-primary data-indeterminate:text-primary-foreground',
-        disabled && 'cursor-not-allowed opacity-40',
-      )}
       onCheckedChange={() => onClick()}
     />
   );
@@ -826,16 +831,25 @@ export function AgentsEmptyState({
   trueEmpty,
   truncated,
   onReset,
+  onCreate,
 }: {
   trueEmpty: boolean;
   truncated?: boolean;
   onReset: () => void;
+  onCreate?: () => void;
 }) {
   const { msg } = useI18n();
   const filtered = !trueEmpty;
+  const actionLabel =
+    filtered && !truncated
+      ? msg('managedAgents.filters.resetFilters', 'Reset filters')
+      : trueEmpty && onCreate
+        ? msg('managedAgents.agents.createLabel', 'Create agent')
+        : undefined;
+  const onAction = filtered && !truncated ? onReset : trueEmpty ? onCreate : undefined;
   return (
     <AgentsListState
-      icon={trueEmpty ? Bot : Search}
+      icon={trueEmpty ? productIcons.agents : Search}
       title={
         trueEmpty
           ? msg('managedAgents.agents.emptyTitle', 'No agents yet')
@@ -851,8 +865,8 @@ export function AgentsEmptyState({
             ? msg('managedAgents.agents.emptyBody', 'Create an agent to start building managed workflows.')
             : msg('managedAgents.agents.noFilteredResultsBody', 'Try a different search or reset the filters.')
       }
-      actionLabel={filtered && !truncated ? msg('managedAgents.filters.resetFilters', 'Reset filters') : undefined}
-      onAction={filtered && !truncated ? onReset : undefined}
+      actionLabel={actionLabel}
+      onAction={onAction}
     />
   );
 }
@@ -935,17 +949,7 @@ export function AgentStatusBadge({ archived }: { archived: boolean }) {
 }
 
 export function StatusPill({ children, tone = 'neutral' }: { children: ReactNode; tone?: 'neutral' | 'success' }) {
-  return (
-    <Badge
-      variant="secondary"
-      className={clsx(
-        'h-6 rounded-md px-2 text-xs font-medium',
-        tone === 'success' ? 'status-success' : 'text-secondary-foreground',
-      )}
-    >
-      {children}
-    </Badge>
-  );
+  return <ResourceStatusBadge tone={tone}>{children}</ResourceStatusBadge>;
 }
 
 export function CompactChip({ icon: Icon, children }: { icon: IconComponent; children: ReactNode }) {

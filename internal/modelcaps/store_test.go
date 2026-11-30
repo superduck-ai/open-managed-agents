@@ -1,0 +1,180 @@
+package modelcaps
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDecodeCatalogRejectsInvalidCatalogs(t *testing.T) {
+	cases := map[string]string{
+		"version":                `{"version":2,"models":[]}`,
+		"missing models":         `{"version":1}`,
+		"unknown member":         `{"version":1,"models":[{"id":"a","max_tokens":1}]}`,
+		"empty id":               `{"version":1,"models":[{"id":""}]}`,
+		"padded id":              `{"version":1,"models":[{"id":" a"}]}`,
+		"duplicate id":           `{"version":1,"models":[{"id":"a"},{"id":"a"}]}`,
+		"zero context":           `{"version":1,"models":[{"id":"a","context_window":0}]}`,
+		"negative output":        `{"version":1,"models":[{"id":"a","max_output_tokens":-1}]}`,
+		"unsafe integer":         `{"version":1,"models":[{"id":"a","context_window":9007199254740992}]}`,
+		"output without context": `{"version":1,"models":[{"id":"a","max_output_tokens":4096}]}`,
+		"output not below":       `{"version":1,"models":[{"id":"a","context_window":1000,"max_output_tokens":1000}]}`,
+		"empty modalities":       `{"version":1,"models":[{"id":"a","input_modalities":[]}]}`,
+		"unknown modality":       `{"version":1,"models":[{"id":"a","input_modalities":["audio"]}]}`,
+		"duplicate modality":     `{"version":1,"models":[{"id":"a","input_modalities":["text","text"]}]}`,
+		"malformed json":         `{"version":1,"models":[`,
+		"string token limits":    `{"version":1,"models":[{"id":"a","context_window":"1000"}]}`,
+		"null context":           `{"version":1,"models":[{"id":"a","context_window":null}]}`,
+		"null output":            `{"version":1,"models":[{"id":"a","max_output_tokens":null}]}`,
+		"null modalities":        `{"version":1,"models":[{"id":"a","input_modalities":null}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeCatalog([]byte(body)); err == nil {
+				t.Fatal("decodeCatalog() error = nil")
+			}
+		})
+	}
+}
+
+func TestDecodeCatalogAcceptsPartialEntries(t *testing.T) {
+	models, err := decodeCatalog([]byte(`{"version":1,"models":[{"id":"a","context_window":64000},{"id":"b","input_modalities":["image","text"]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 || *models[0].ContextWindow != 64000 || models[0].MaxOutputTokens != nil || len(models[1].InputModalities) != 2 {
+		t.Fatalf("models = %#v", models)
+	}
+}
+
+func TestNewStoreFailsForMissingOrInvalidFile(t *testing.T) {
+	directory := t.TempDir()
+	if _, err := NewStore(filepath.Join(directory, "missing.json"), nil); err == nil {
+		t.Fatal("missing file error = nil")
+	}
+	invalid := writeCatalog(t, directory, `{"version":1,"models":[{"id":"a","context_window":-1}]}`)
+	if _, err := NewStore(invalid, nil); err == nil {
+		t.Fatal("invalid file error = nil")
+	}
+}
+
+func TestReloadKeepsLastValidCatalogOnFailure(t *testing.T) {
+	directory := t.TempDir()
+	path := writeCatalog(t, directory, `{"version":1,"models":[{"id":"gateway-model","context_window":64000}]}`)
+	store, err := NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCatalog(t, directory, `{"version":1,"models":[{"id":"gateway-model","context_window":0}]}`)
+	if _, err := store.reload(); err == nil {
+		t.Fatal("invalid reload error = nil")
+	}
+	assertContextWindow(t, store, "gateway-model", 64000)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.reload(); err == nil {
+		t.Fatal("missing reload error = nil")
+	}
+	assertContextWindow(t, store, "gateway-model", 64000)
+}
+
+func TestReloadKeepsLastValidCatalogWhenUpdatedToNull(t *testing.T) {
+	directory := t.TempDir()
+	path := writeCatalog(t, directory, `{"version":1,"models":[{"id":"gateway-model","context_window":64000}]}`)
+	store, err := NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeCatalog(t, directory, `{"version":1,"models":[{"id":"gateway-model","context_window":null}]}`)
+	if _, err := store.reload(); err == nil {
+		t.Fatal("null reload error = nil")
+	}
+	assertContextWindow(t, store, "gateway-model", 64000)
+}
+
+func TestReloadAppliesUpdatedFile(t *testing.T) {
+	directory := t.TempDir()
+	path := writeCatalog(t, directory, `{"version":1,"models":[{"id":"gateway-model","context_window":64000}]}`)
+	store, err := NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := store.reload(); err != nil || changed {
+		t.Fatalf("unchanged reload = %v, %v", changed, err)
+	}
+	writeCatalog(t, directory, `{"version":1,"models":[{"id":"gateway-model","context_window":128000}]}`)
+	if changed, err := store.reload(); err != nil || !changed {
+		t.Fatalf("changed reload = %v, %v", changed, err)
+	}
+	assertContextWindow(t, store, "gateway-model", 128000)
+}
+
+func TestUnconfiguredStoreHasNoCapabilities(t *testing.T) {
+	store, err := NewStore("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.Lookup("glm-5.3"); ok {
+		t.Fatal("unconfigured lookup ok = true")
+	}
+	if models := store.Models(); len(models) != 0 {
+		t.Fatalf("models = %v", models)
+	}
+	store.Start(t.Context())()
+	var missing *Store
+	if _, ok := missing.Lookup("glm-5.3"); ok || len(missing.Models()) != 0 {
+		t.Fatal("nil store returned capabilities")
+	}
+	missing.Start(t.Context())()
+}
+
+func TestExampleCatalogIsValid(t *testing.T) {
+	store, err := NewStore(filepath.Join("..", "..", "config", "model-capabilities.example.json"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capabilities, ok := store.Lookup("glm-5.3")
+	if !ok || *capabilities.ContextWindow != 1000000 || *capabilities.MaxOutputTokens != 131072 || strings.Join(capabilities.InputModalities, ",") != "text" {
+		t.Fatalf("glm-5.3 = %#v, %v", capabilities, ok)
+	}
+	if _, ok := store.Lookup("glm/glm-5.3"); ok {
+		t.Fatal("qualified model IDs must not match")
+	}
+}
+
+func TestLookupReturnsIndependentCopies(t *testing.T) {
+	path := writeCatalog(t, t.TempDir(), `{"version":1,"models":[{"id":"vision","context_window":64000,"input_modalities":["text","image"]}]}`)
+	store, err := NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, _ := store.Lookup("vision")
+	*first.ContextWindow = 1
+	first.InputModalities[0] = "changed"
+	listed := store.Models()
+	*listed[0].ContextWindow = 2
+	assertContextWindow(t, store, "vision", 64000)
+	second, _ := store.Lookup("vision")
+	if second.InputModalities[0] != "text" {
+		t.Fatalf("modalities = %v", second.InputModalities)
+	}
+}
+
+func writeCatalog(t *testing.T, directory, body string) string {
+	t.Helper()
+	path := filepath.Join(directory, "model-capabilities.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func assertContextWindow(t *testing.T, store *Store, modelID string, want int) {
+	t.Helper()
+	capabilities, ok := store.Lookup(modelID)
+	if !ok || capabilities.ContextWindow == nil || *capabilities.ContextWindow != want {
+		t.Fatalf("%s context window = %#v, %v; want %d", modelID, capabilities.ContextWindow, ok, want)
+	}
+}

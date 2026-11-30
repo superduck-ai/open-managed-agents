@@ -33,7 +33,7 @@ flowchart LR
 
 ## 2. 采集和传输
 
-Brain 使用 `@deepseek-ai/dsh-session-telemetry` 的 `SessionTelemetryCoordinator`（`capture: live`、`includeHistory: true`）订阅原生事件与历史，再交给 `@deepseek-ai/dsh-otel` 的 `SessionLogReporter`。DSH 固定 `0.2.1-alpha.2`；上游 `session-telemetry-otel` 只有 `FEEDBACK_ONLY`、`DISABLED`，因此复用其采集与 transport 自行组装，上游支持持续上报后可替换，数据和 UI 不变。每个根 code session 一个 exporter；子 Session 沿 `parentSession` 找到根 assignment，保留自己的 Session ID、header 和 seq。
+Brain 使用 `@deepseek-ai/dsh-session-telemetry` 的 `SessionTelemetryCoordinator`（`capture: live`、`includeHistory: true`）订阅原生事件与历史，再交给 `@deepseek-ai/dsh-otel` 的 `SessionLogReporter`。DSH 固定 `0.2.2-alpha.2`，OTLP instrumentation scope 的版本读取已安装的 `dsh-session/package.json`，与模块及独立二进制内的依赖一致；上游 `session-telemetry-otel` 只有 `FEEDBACK_ONLY`、`DISABLED`，因此复用其采集与 transport 自行组装，上游支持持续上报后可替换，数据和 UI 不变。每个根 code session 一个 exporter；子 Session 沿 `parentSession` 找到根 assignment，保留自己的 Session ID、header 和 seq。
 
 Worker register 返回 `observability_enabled`，关闭时不创建 exporter。上报入口：
 
@@ -80,13 +80,15 @@ Token 口径：`oma-brain-dsh/src/llm-ai-sdk/stream.ts` 输出 `inputTokens` 为
 - `GET /api/organizations/{organization_id}/observability/trajectories`：按当前 workspace 以 `oma_session_id` 聚合，可带 `agent_id`、`session_id`、`start_time`、`end_time`、`offset`、`sort=recent|duration|errors`。默认最近一个月，最大一年，每页最多 50 条，返回 `items` 与 `next_offset`（无下一页为 null）。OpenObserve 只返回 Session ID 与首末事件时间，服务端再批量从 PostgreSQL 补全标题、Agent/版本、状态与子 agent 线程数，已删除或不存在的 Session 直接丢弃，因此单页可能少于 50 条。
 - `GET /api/organizations/{organization_id}/observability/trajectories/{session_id}`：可带 `thread_id`、`segment`、`after_seq`（默认 -1）。每页最多 500 条，返回原生 `header`、`events`、`next_seq`、`has_more`、`segment` 与 `segments`（该泳道全部分段，按创建时间升序）。详情从存储起点查询，避免时间窗口截断 Session 前缀。
 
-泳道映射：未带 `thread_id` 或为主线程时取该 Session 全部未删除 code session（`cse_*`），默认最新一段；子 agent 线程的原生 Session 即线程 ID（`sthr_*`），只有一段。活动 code session 终止后再次调度会新建 code session，因此主线程可能有多段。Session、线程或分段不属于当前 workspace 时返回同一个 404，不查询存储；存储查询同时带 `oma_session_id` 条件。
+泳道映射：未带 `thread_id` 或为主线程时取该 Session 全部未删除 code session（`cse_*`），默认最新一段；子 agent 线程的原生 Session 即线程 ID（历史 `sthr_*` 或 DSH 标准 UUID），只有一段。活动 code session 终止后再次调度会新建 code session，因此主线程可能有多段。Session、线程或分段不属于当前 workspace 时返回同一个 404，不查询存储；存储查询同时带 `oma_session_id` 条件。
 
 所有 SQL 强制带服务端 organization/workspace，Session 与 Agent 过滤先做本地存在性检查；stream 名限定为 SQL identifier，外部值转义；查询与写入凭据分离，响应 no-store，搜索响应上限 16MiB。
 
 ### 5.2 去重与连续性
 
-查询按 `dsh_session_id + CAST(dsh_event_seq AS BIGINT)` 分组，用 `ARRAY_AGG(DISTINCT ...)` 返回候选；多个候选时以 UseNumber 解析比较，字段顺序或空白不同视为等价，真正差异返回 409 conflict。保留第一份原始 JSON，不重新序列化。单次查询最多 501 个序号，用于输出 500 条及 `has_more`。序号缺口返回 503 history gap，客户端只追加服务端接受的事件。错误合同集中在 `internal/observability/errors.go`。
+查询按 `dsh_session_id + CAST(dsh_event_seq AS BIGINT)` 分组，用 `ARRAY_AGG(DISTINCT ...)` 返回候选；多个候选时以 UseNumber 解析比较，字段顺序或空白不同视为等价，真正差异返回 409 conflict。保留第一份原始 JSON，不重新序列化。
+
+重新领取时 Brain 以 `includeHistory: true` 重放历史，写入端不去重，因此同一序号会有多份记录。内存中新建的 Session header 省略可选的 `delegationDepth`，从 JSONL 恢复的 header 则总是带该字段（持久化写入 `delegationDepth ?? 0`），两者在首次领取与重新领取后的重放间不同。比较 header 前把缺失的 `delegationDepth` 视为 `0`；其他字段（`cwd`、`parentSession`、`origin`、`agentPreset`、`isSeeded`）在恢复时原样保留，不做归一化。显式不同的深度（例如 `0` 与 `1`）和 event content 的任何差异仍返回 409。已写入的混合数据无需迁移即可读取。单次查询最多 501 个序号，用于输出 500 条及 `has_more`。序号缺口返回 503 history gap，客户端只追加服务端接受的事件。错误合同集中在 `internal/observability/errors.go`。
 
 ### 5.3 UI
 
@@ -115,7 +117,7 @@ Vite 插件将发布包的客户端 factory 转为静态 ESM 引用（不使用 
 
 口径：
 
-- 交互只算主线程（`cse_*`）turn，子 agent 的 turn 在子 agent tab；取消和崩溃中断单列，不计入错误。
+- 交互只算主线程（`cse_*`）turn，子 agent 的 turn 在子 agent tab；取消和崩溃中断单列，不计入错误。子线程同时识别历史 `sthr_*` 和 DSH 标准 UUID；turn 趋势、耗时与 token 聚合使用相同判定。
 - 同一会话 `(turn, step)` 相同的多次模型请求计为重试；缺少 turn 或 step 的请求视为独立请求。
 - 聚合先按 `(dsh_session_id, turn)`、`(dsh_session_id, seq)` 或 `(dsh_session_id, call_id)` 去重配对。已删除会话在保留期内仍计入聚合（OpenObserve 无法按删除状态过滤），会话选择器排除它们。
 - 不提供会话失败率、估算成本（无价格来源）和看板内轨迹。
@@ -154,7 +156,7 @@ flowchart LR
 
 ## 7. 测试与验收
 
-- **普通单测**：OTLP 单次改写、数字精确脱敏、结构化属性与 token 解析（负数、缺失、非整数）、泳道映射与 404、已删除会话过滤、分页 offset、等价重放与冲突、缺口、组织可见性、exporter 关闭与 assignment 替换；看板目录校验、SQL 渲染与租户条件、上一周期拆分、回看、分桶、补零与 `trend`；轮询的失败预算、恢复与取消。
+- **普通单测**：OTLP 单次改写、数字精确脱敏、结构化属性与 token 解析（负数、缺失、非整数）、泳道映射与 404、已删除会话过滤、分页 offset、等价重放与冲突（含缺失与 `0` 等价、不同 `delegationDepth` 冲突）、缺口、组织可见性、exporter 关闭与 assignment 替换；看板目录校验、SQL 渲染与租户条件、上一周期拆分、回看、分桶、补零与 `trend`；轮询的失败预算、恢复与取消。
 - **前端**：各 tab 的加载/空/错误状态、会话选择器、时间表达式解析、平移/缩小、URL 状态、非法范围、查看面板与 `Esc`、CSV 生成。拖选与十字线依赖真实布局，在浏览器中验证。`web/tests/trajectory.html` 仅用于 Vite 开发预览，不进入自动回归与生产构建。
 - **真实验收**：`just verify-be chat doctor brain-observability` 与 `just verify-be chat brain-observability`（需 `OMA_BRAIN_BINARY`）以真实 Brain、OMA、PostgreSQL/Redis/NATS 与 OpenObserve 运行，上游模型固定脚本。阶段覆盖公开消息往返、原生事件与私有 `dsh_log` 一致、跨租户隔离、子 agent 泳道与按 Session 聚合、四个看板 tab 的聚合、已删除会话不可见，以及 OTel 导出（见 [DSH OTel 导出](dsh-otel-export.md)）。不覆盖 retention、长期断网与生产负载。
 

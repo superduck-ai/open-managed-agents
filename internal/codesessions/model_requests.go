@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
@@ -16,13 +17,15 @@ import (
 
 // ModelRequest owns one proxy attempt. Each worker retry gets a new span.
 type ModelRequest struct {
-	calculator    *billing.Calculator
-	StartID       string
-	CodeSessionID string
-	ThreadID      string
-	Model         string
-	codeSession   db.CodeSession
-	toolThreadID  string
+	calculator           *billing.Calculator
+	SuppressPublicOutput bool
+	StartID              string
+	CodeSessionID        string
+	ThreadID             string
+	Model                string
+	codeSession          db.CodeSession
+	toolThreadID         string
+	ResponseCost         *billing.ResponseCostRule
 }
 
 // ModelRequestUsage is cumulative within one provider response, never a turn total.
@@ -46,6 +49,7 @@ type ModelRequestCacheUsage struct {
 }
 
 type ModelRequestResult struct {
+	ProviderCost      *billing.ProviderCost
 	Messages          []ModelRequestMessage
 	ToolUseIDs        []string
 	ToolUses          []ModelRequestToolUse
@@ -77,22 +81,23 @@ type ModelRequestContent struct {
 }
 
 type modelRequestEvent struct {
-	PriceSnapshot     *billing.ModelPrice `json:"_model_price,omitzero"`
-	Billing           map[string]string   `json:"billing,omitempty"`
-	IsError           *bool               `json:"is_error,omitzero"`
-	ToolUseIDs        []string            `json:"tool_use_ids,omitempty"`
-	ID                string              `json:"id"`
-	Type              string              `json:"type"`
-	OwnerThreadID     string              `json:"_owner_session_thread_id,omitempty"`
-	Model             string              `json:"model"`
-	RequestID         string              `json:"request_id"`
-	CreatedAt         time.Time           `json:"created_at"`
-	ProcessedAt       time.Time           `json:"processed_at"`
-	StartID           string              `json:"model_request_start_id,omitempty"`
-	Usage             *ModelRequestUsage  `json:"model_usage,omitzero"`
-	EventIDs          []string            `json:"event_ids,omitempty"`
-	UpstreamRequestID string              `json:"upstream_request_id,omitempty"`
-	Error             *modelRequestError  `json:"error,omitzero"`
+	ProviderCost      *billing.ProviderCost `json:"_provider_cost,omitzero"`
+	PriceSnapshot     *billing.ModelPrice   `json:"_model_price,omitzero"`
+	Billing           map[string]string     `json:"billing,omitempty"`
+	IsError           *bool                 `json:"is_error,omitzero"`
+	ToolUseIDs        []string              `json:"tool_use_ids,omitempty"`
+	ID                string                `json:"id"`
+	Type              string                `json:"type"`
+	OwnerThreadID     string                `json:"_owner_session_thread_id,omitempty"`
+	Model             string                `json:"model"`
+	RequestID         string                `json:"request_id"`
+	CreatedAt         time.Time             `json:"created_at"`
+	ProcessedAt       time.Time             `json:"processed_at"`
+	StartID           string                `json:"model_request_start_id,omitempty"`
+	Usage             *ModelRequestUsage    `json:"model_usage,omitzero"`
+	EventIDs          []string              `json:"event_ids,omitempty"`
+	UpstreamRequestID string                `json:"upstream_request_id,omitempty"`
+	Error             *modelRequestError    `json:"error,omitzero"`
 }
 
 type modelRequestError struct {
@@ -119,7 +124,20 @@ func (s *Service) BeginModelRequest(ctx context.Context, workspaceID, sessionID,
 	if err != nil {
 		return nil, err
 	}
-	request := &ModelRequest{calculator: calculator, StartID: startID, CodeSessionID: codeSessionID, ThreadID: threadID, Model: model, codeSession: codeSession}
+	publicSession, found, err := s.db.GetSession(ctx, workspaceID, sessionID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, db.ErrNotFound
+	}
+	if publicSession.BudgetReachedAt != nil {
+		return nil, db.ErrSessionBudgetReached
+	}
+	if len(publicSession.Budget) > 0 && !calculator.HasModel(model) {
+		return nil, ErrModelPriceUnavailable
+	}
+	request := &ModelRequest{ResponseCost: calculator.ResponseCost(model), calculator: calculator, StartID: startID, CodeSessionID: codeSessionID, ThreadID: threadID, Model: model, codeSession: codeSession}
 	if agentID != "" {
 		request.toolThreadID = threadID
 	}
@@ -132,7 +150,7 @@ func (s *Service) BeginModelRequest(ctx context.Context, workspaceID, sessionID,
 }
 
 func (s *Service) StartModelThinking(ctx context.Context, request *ModelRequest, messageID string, index int) error {
-	if usesBrainClaimTransport(request.codeSession) {
+	if request.SuppressPublicOutput || usesBrainClaimTransport(request.codeSession) {
 		return nil
 	}
 	message := ModelRequestMessage{ID: maevents.StableAssistantEventID(request.CodeSessionID, messageID, index, "agent.thinking"), Type: "agent.thinking"}
@@ -148,11 +166,7 @@ func (s *Service) StartModelThinking(ctx context.Context, request *ModelRequest,
 		CodeSessionID: request.CodeSessionID, WorkspaceUUID: request.codeSession.WorkspaceUUID,
 		SessionExternalID: request.codeSession.SessionExternalID,
 	}, request.codeSession.CurrentWorkerEpoch, raw)
-	payload, err := modelMessagePayload(request, message, time.Now().UTC().Truncate(time.Microsecond))
-	if err != nil {
-		return err
-	}
-	return s.sink.PublishCodeSessionEvents(ctx, request.codeSession, []json.RawMessage{payload})
+	return nil
 }
 
 func modelMessagePayload(request *ModelRequest, message ModelRequestMessage, processedAt time.Time) (json.RawMessage, error) {
@@ -168,9 +182,11 @@ func modelMessagePayload(request *ModelRequest, message ModelRequestMessage, pro
 }
 
 func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, result ModelRequestResult) error {
-	if usesBrainClaimTransport(request.codeSession) {
+	if request.SuppressPublicOutput {
 		result.Messages = nil
 		result.EventIDs = nil
+		result.ToolUses = nil
+		result.ToolUseIDs = nil
 	}
 	event := modelRequestEvent{ID: request.StartID + "_end", Type: "span.model_request_end", StartID: request.StartID,
 		CreatedAt: result.EndedAt, ProcessedAt: result.EndedAt, IsError: new(result.ErrorType != "" && result.ErrorType != "observation_limit"), Usage: &result.Usage, EventIDs: result.EventIDs, ToolUseIDs: result.ToolUseIDs, UpstreamRequestID: result.UpstreamRequestID}
@@ -178,6 +194,10 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 		event.Error = &modelRequestError{Type: result.ErrorType}
 	}
 	event.Billing = modelRequestBilling(request.calculator, request.Model, result.Usage)
+	if result.ProviderCost != nil {
+		event.ProviderCost = result.ProviderCost
+		event.Billing = map[string]string{"list_cost": strconv.FormatInt(result.ProviderCost.USDCents, 10), "currency": "USD", "source": "provider"}
+	}
 	event.PriceSnapshot = request.calculator.PriceSnapshot(request.Model)
 	tools, err := s.modelToolUsePayloads(ctx, request, modelRequestPublicTools(result), result.EndedAt)
 	if err != nil {
@@ -285,6 +305,9 @@ func (s *Service) subagentThreadMappings(ctx context.Context, codeSession db.Cod
 }
 
 func modelRequestBilling(calculator *billing.Calculator, model string, usage ModelRequestUsage) map[string]string {
+	if usage.InputTokens == nil || usage.OutputTokens == nil {
+		return nil
+	}
 	counters := billing.TokenUsage{}
 	for _, field := range []struct{ target, value *int64 }{
 		{&counters.InputTokens, usage.InputTokens}, {&counters.OutputTokens, usage.OutputTokens},

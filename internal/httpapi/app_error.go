@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -44,10 +45,23 @@ func (a *ErrorAdapter) Write(w http.ResponseWriter, r *http.Request, err error) 
 	if mapping.status >= http.StatusInternalServerError {
 		a.log(r, mapping.kind, err)
 	}
-	WriteError(w, r, NewError(mapping.status, mapping.errorType, appErr.PublicMessage))
+	response := NewError(mapping.status, mapping.errorType, appErr.PublicMessage)
+	response.Code = appErr.Code
+	WriteError(w, r, response)
 }
 
 func (a *ErrorAdapter) log(r *http.Request, kind string, err error) {
+	if ClientGone(r) && errors.Is(err, context.Canceled) {
+		a.logger.InfoContext(
+			r.Context(),
+			"http request canceled by client",
+			"request_id", RequestID(r.Context()),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"error_kind", kind,
+		)
+		return
+	}
 	a.logger.ErrorContext(
 		r.Context(),
 		"http request failed",
@@ -97,6 +111,8 @@ func errorMappingFor(err *apperr.Error) (errorMapping, bool) {
 		return errorMapping{http.StatusInternalServerError, "api_error", "internal"}, true
 	case apperr.Unavailable:
 		return errorMapping{http.StatusServiceUnavailable, "api_error", "unavailable"}, true
+	case apperr.Gone:
+		return errorMapping{http.StatusGone, "invalid_request_error", "gone"}, true
 	case apperr.Overloaded:
 		return errorMapping{529, "overloaded_error", "overloaded"}, true
 	default:

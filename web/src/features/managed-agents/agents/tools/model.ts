@@ -41,6 +41,7 @@ export type McpDirectoryServer = {
   url?: string;
   iconUrl?: string;
   toolNames: string[];
+  authless?: boolean;
   source?: 'directory' | 'tunnel';
   group?: string;
   tunnel?: {
@@ -65,6 +66,7 @@ export const BUILT_IN_AGENT_TOOLSETS: Record<string, BuiltInAgentTool[]> = {
     { name: 'web_fetch', description: 'Fetch URL content' },
     { name: 'web_search', description: 'Search the web and return sources' },
     { name: 'ask_user_question', description: 'Ask the user a structured question' },
+    { name: 'get_port_url', description: 'Get the session port URL for a sandbox port' },
   ],
 };
 
@@ -77,6 +79,7 @@ const BUILT_IN_TOOL_DESCRIPTION_KEYS: Record<string, string> = {
   ask_user_question: 'managedAgents.agents.createDialog.builtInTool.askUserQuestion',
   bash: 'managedAgents.agents.createDialog.builtInTool.bash',
   edit: 'managedAgents.agents.createDialog.builtInTool.edit',
+  get_port_url: 'managedAgents.agents.createDialog.builtInTool.getPortUrl',
   glob: 'managedAgents.agents.createDialog.builtInTool.glob',
   grep: 'managedAgents.agents.createDialog.builtInTool.grep',
   read: 'managedAgents.agents.createDialog.builtInTool.read',
@@ -86,6 +89,12 @@ const BUILT_IN_TOOL_DESCRIPTION_KEYS: Record<string, string> = {
 };
 
 const CURRENT_BUILT_IN_TOOLSET = 'agent_toolset_20260401';
+
+const EXPLICIT_ONLY_BUILT_IN_TOOLS = new Set(['ask_user_question']);
+
+export function isExplicitOnlyBuiltInTool(name: string) {
+  return EXPLICIT_ONLY_BUILT_IN_TOOLS.has(name);
+}
 
 const FALLBACK_MCP_SERVERS: McpDirectoryServer[] = [
   {
@@ -383,6 +392,7 @@ export function normalizeMcpDirectoryServers(payload: unknown): McpDirectoryServ
       {
         slug,
         displayName,
+        authless: directoryAuthless(remote),
         ...(url ? { url } : {}),
         iconUrl: optionalStringValue(server.icon_url) ?? optionalStringValue(server.iconUrl),
         toolNames: rawToolNames.filter((name): name is string => typeof name === 'string' && Boolean(name)),
@@ -408,7 +418,7 @@ function toolPermissionForName(
   if (override) {
     return effectiveToolPermission(override, fallback);
   }
-  if (allowLegacyToolName && toolName === 'ask_user_question') {
+  if (allowLegacyToolName && isExplicitOnlyBuiltInTool(toolName)) {
     return 'always_deny';
   }
   return effectiveToolPermission(optionalRecordValue(toolset.default_config), fallback);
@@ -486,4 +496,8 @@ function stringValue(value: unknown) {
 
 function optionalStringValue(value: unknown) {
   return typeof value === 'string' && value ? value : undefined;
+}
+
+function directoryAuthless(remote: Record<string, unknown>) {
+  return typeof remote.is_authless === 'boolean' ? remote.is_authless : undefined;
 }

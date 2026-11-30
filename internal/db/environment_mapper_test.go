@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -30,7 +31,7 @@ func TestEnvironmentMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{
 				"params.UUID", "params.ExternalID", "params.OrganizationUUID", "params.WorkspaceUUID",
 				"params.CreatedByAPIKeyUUID", "params.Name", "params.Description", "params.Config", "params.Metadata",
-				"params.Scope", "params.Provider", "params.ResolvedTemplate", "params.BuildJobID", "params.CreatedAt", "params.CreatedAt",
+				"params.Scope", "params.Provider", "params.ResolvedTemplate", "params.ResolvedBuildJobID", "params.ResolvedPackages", "params.BuildJobID", "params.CreatedAt", "params.CreatedAt",
 			},
 			wantSensitiveArgumentNames: []string{"params.Config", "params.Metadata"},
 			wantSQLFragments:           []string{"INSERT INTO environments", "CAST($8 AS jsonb)", "RETURNING"},
@@ -53,13 +54,14 @@ func TestEnvironmentMapperBuilderContracts(t *testing.T) {
 			wantID:    "EnvironmentMapper.UpdateByExternalID", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
 				"params.Name", "params.Description", "params.Config", "params.Metadata", "params.Scope",
-				"params.ResolvedTemplate", "params.BuildJobID", "params.UpdatedAt", "params.WorkspaceUUID", "params.ExternalID",
-				"params.Name", "params.Description", "params.Config", "params.Metadata", "params.Scope", "params.ResolvedTemplate", "params.BuildJobID",
+				"params.ResolvedTemplate", "params.ResolvedBuildJobID", "params.ResolvedPackages", "params.BuildJobID", "params.UpdatedAt", "params.WorkspaceUUID", "params.ExternalID",
+				"params.Name", "params.Description", "params.Config", "params.Metadata", "params.Scope", "params.ResolvedTemplate", "params.ResolvedBuildJobID", "params.ResolvedPackages", "params.BuildJobID",
 			},
 			wantSensitiveArgumentNames: []string{"params.Config", "params.Metadata", "params.Config", "params.Metadata"},
-			wantSQLFragments: []string{"UPDATE environments", "workspace_uuid = $9", "RETURNING",
-				"name IS DISTINCT FROM $11", "description IS DISTINCT FROM $12", "config IS DISTINCT FROM CAST($13 AS jsonb)",
-				"metadata IS DISTINCT FROM CAST($14 AS jsonb)", "scope IS DISTINCT FROM $15", "resolved_template IS DISTINCT FROM $16", "build_job_id IS DISTINCT FROM $17"},
+			wantSQLFragments: []string{"UPDATE environments", "resolved_build_job_id = $7", "resolved_packages = CAST($8 AS jsonb)", "workspace_uuid = $11", "RETURNING",
+				"name IS DISTINCT FROM $13", "description IS DISTINCT FROM $14", "config IS DISTINCT FROM CAST($15 AS jsonb)",
+				"metadata IS DISTINCT FROM CAST($16 AS jsonb)", "scope IS DISTINCT FROM $17", "resolved_template IS DISTINCT FROM $18",
+				"resolved_build_job_id IS DISTINCT FROM $19", "resolved_packages IS DISTINCT FROM CAST($20 AS jsonb)", "build_job_id IS DISTINCT FROM $21"},
 		}},
 		{"archive", mapperBuilderContract{
 			statement: environmentMapperArchiveByExternalIDStatement,
@@ -194,13 +196,13 @@ func TestEnvironmentWorkMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{
 				"params.UUID", "params.ExternalID", "params.OrganizationUUID", "params.WorkspaceUUID",
 				"params.EnvironmentUUID", "params.EnvironmentExternalID", "params.SessionUUID", "params.Metadata",
-				"params.Secret", "params.State", "params.CreatedAt", "params.CreatedAt",
+				"params.Secret", "params.State", "params.CreatedAt", "params.CreatedAt", "params.CreatedAt", "params.TraceParent",
 				"params.OrganizationUUID", "params.WorkspaceUUID", "params.EnvironmentUUID", "params.SessionUUID",
 			},
 			wantSensitiveArgumentNames: []string{"params.Metadata", "params.Secret"},
 			wantSQLFragments: []string{
 				"WITH changed AS", "INSERT INTO environment_work", "session_uuid", "CAST($8 AS jsonb)",
-				"FROM sessions source_session", "source_session.uuid = $16", "RETURNING", "JOIN sessions session",
+				"FROM sessions source_session", "source_session.uuid = $18", "RETURNING", "JOIN sessions session",
 			},
 		}},
 		{"count active", mapperBuilderContract{
@@ -271,12 +273,13 @@ func TestEnvironmentWorkMapperBuilderContracts(t *testing.T) {
 			bound:     buildEnvironmentWorkMapperRequeueIfRecoverable(yourbatis.DialectPostgres, recoveryParams),
 			wantID:    "EnvironmentWorkMapper.RequeueIfRecoverable", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
-				"params.RetryAt", "params.OrganizationUUID", "params.WorkspaceUUID",
-				"params.EnvironmentUUID", "params.WorkUUID",
+				"params.RetryAt", "params.RetryAt", "params.OrganizationUUID", "params.WorkspaceUUID",
+				"params.EnvironmentUUID", "params.WorkUUID", "params.AllowInitial",
 			},
 			wantSQLFragments: []string{
-				"state = 'queued'", "claim_expires_at = $1", "state IN ('starting', 'active')",
+				"state = 'queued'", "queued_at = $1", "claim_expires_at = $2", "state IN ('starting', 'active')",
 				"EXISTS", "code_session.session_uuid = environment_work.session_uuid",
+				"session.status != 'terminated'", "session.archived_at IS NULL", "session.deleted_at IS NULL",
 			},
 		}},
 		{"heartbeat", mapperBuilderContract{
@@ -382,7 +385,7 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantID:   "EnvironmentSandboxMapper.ScheduleRecoveryForCodeSession",
 			wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
-				"params.ProviderSandboxID", "params.CodeSessionExternalID", "params.LastError",
+				"params.ProviderSandboxID", "params.CodeSessionExternalID", "params.LastError", "params.TraceParent",
 			},
 			wantSensitiveArgumentNames: []string{"params.LastError"},
 			wantSQLFragments: []string{
@@ -443,7 +446,7 @@ func TestEnvironmentMapperResultSemantics(t *testing.T) {
 
 	t.Run("scan error", func(t *testing.T) {
 		row := environmentMapperTestRow()
-		row[13] = "not-a-time"
+		row[slices.Index(environmentMapperTestColumns(), "created_at")] = "not-a-time"
 		executor := newMapperTestExecutor(t, mapperTestResponse{
 			columns: environmentMapperTestColumns(), rows: [][]driver.Value{row},
 		})
@@ -551,7 +554,7 @@ func environmentSandboxMapperTestWriteParams(now time.Time) environmentSandboxWr
 func environmentMapperTestColumns() []string {
 	return []string{
 		"uuid", "external_id", "organization_uuid", "workspace_uuid", "created_by_api_key_uuid",
-		"name", "description", "config", "metadata", "scope", "provider", "resolved_template", "build_job_id",
+		"name", "description", "config", "metadata", "scope", "provider", "resolved_template", "resolved_build_job_id", "resolved_packages", "build_job_id",
 		"created_at", "updated_at", "archived_at", "deleted_at",
 	}
 }
@@ -561,7 +564,7 @@ func environmentMapperTestRow() []driver.Value {
 	return []driver.Value{
 		"00000000-0000-4000-8000-000000000001", "env_test", "00000000-0000-4000-8000-000000000002",
 		"00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000004",
-		"test", "description", []byte(`{}`), []byte(`{}`), nil, "local", "default", nil, now, now, nil, nil,
+		"test", "description", []byte(`{}`), []byte(`{}`), nil, "local", "default", nil, nil, nil, now, now, nil, nil,
 	}
 }
 
@@ -570,7 +573,7 @@ func environmentWorkMapperTestColumns() []string {
 		"uuid", "external_id", "organization_uuid", "workspace_uuid", "environment_uuid",
 		"environment_external_id", "session_uuid", "session_external_id", "metadata", "secret", "state", "claimed_by_worker_id",
 		"claim_expires_at", "acknowledged_at", "started_at", "latest_heartbeat_at", "heartbeat_ttl_seconds",
-		"stop_requested_at", "stopped_at", "created_at", "updated_at", "deleted_at",
+		"stop_requested_at", "stopped_at", "created_at", "updated_at", "deleted_at", "queued_at", "trace_parent",
 	}
 }
 
@@ -579,14 +582,14 @@ func environmentWorkMapperTestRow() []driver.Value {
 	return []driver.Value{
 		"00000000-0000-4000-8000-000000000004", "work_test", "00000000-0000-4000-8000-000000000001",
 		"00000000-0000-4000-8000-000000000002", "00000000-0000-4000-8000-000000000003", "env_test",
-		"00000000-0000-4000-8000-000000000006", "ses_test", []byte(`{}`), "secret", "queued", nil, nil, nil, nil, nil, nil, nil, nil, now, now, nil,
+		"00000000-0000-4000-8000-000000000006", "ses_test", []byte(`{}`), "secret", "queued", nil, nil, nil, nil, nil, nil, nil, nil, now, now, nil, nil, nil,
 	}
 }
 
 func TestEnvironmentPrebuildMapperContracts(t *testing.T) {
 	for _, contract := range []mapperBuilderContract{
 		{statement: environmentMapperLockByUUIDStatement, bound: buildEnvironmentMapperLockByUUID(yourbatis.DialectPostgres, "workspace", "environment"), wantID: "EnvironmentMapper.LockByUUID", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"workspaceUUID", "environmentUUID"}, wantSQLFragments: []string{"workspace_uuid = $1", "uuid = $2", "deleted_at IS NULL", "FOR UPDATE"}},
-		{statement: environmentMapperResolvePrebuildStatement, bound: buildEnvironmentMapperResolvePrebuild(yourbatis.DialectPostgres, "workspace", "environment", 42, "template"), wantID: "EnvironmentMapper.ResolvePrebuild", wantKind: yourbatis.StatementUpdate, wantArgumentNames: []string{"template", "workspaceUUID", "environmentUUID", "jobID"}, wantSQLFragments: []string{"resolved_template = $1", "workspace_uuid = $2", "uuid = $3", "build_job_id = $4", "deleted_at IS NULL"}},
+		{statement: environmentMapperResolvePrebuildStatement, bound: buildEnvironmentMapperResolvePrebuild(yourbatis.DialectPostgres, "workspace", "environment", 42, "template", []byte(`{"type":"packages"}`)), wantID: "EnvironmentMapper.ResolvePrebuild", wantKind: yourbatis.StatementUpdate, wantArgumentNames: []string{"template", "jobID", "packages", "workspaceUUID", "environmentUUID", "jobID"}, wantSQLFragments: []string{"resolved_template = $1", "resolved_build_job_id = $2", "resolved_packages = CAST($3 AS jsonb)", "workspace_uuid = $4", "uuid = $5", "build_job_id = $6", "deleted_at IS NULL"}},
 	} {
 		t.Run(contract.wantID, func(t *testing.T) { assertMapperBuilderContract(t, contract) })
 	}

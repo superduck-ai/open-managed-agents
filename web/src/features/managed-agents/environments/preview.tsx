@@ -1,3 +1,4 @@
+import { documentationHref } from '../../../shared/documentation';
 import { ArrowUpRight, ChevronDown, ChevronUp, Cloud, Monitor, X } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { useFormatters, useI18n } from '../../../shared/i18n';
@@ -66,7 +67,7 @@ export function EnvironmentPreview({
         initialFocus={popup}
         showOverlay={false}
         showCloseButton={false}
-        className="environment-preview pointer-events-none inset-y-2 right-2 h-[calc(100dvh-16px)] w-[calc(100%-16px)] gap-0 border-0 bg-transparent shadow-none ring-0 sm:max-w-[calc(100%-32px)]"
+        className="environment-preview pointer-events-none gap-0 border-0 bg-transparent shadow-none ring-0 sm:max-w-none"
       >
         <ResizablePanelGroup orientation="horizontal" className="pointer-events-none min-h-0">
           <ResizablePanel minSize={0} />
@@ -175,7 +176,7 @@ export function EnvironmentPreview({
 }
 
 function EnvironmentApi({ entity }: { entity: EnvironmentApiResponse }) {
-  const { msg } = useI18n();
+  const { locale, msg } = useI18n();
   const json = JSON.stringify(entity, null, 2);
 
   return (
@@ -184,7 +185,7 @@ function EnvironmentApi({ entity }: { entity: EnvironmentApiResponse }) {
         <span className="rounded bg-[var(--success-bg)] px-1 py-0.5 text-success">GET</span>
         <code>/v1/environments/{'{id}'}</code>
         <a
-          href="https://platform.claude.com/docs/en/api/beta/environments/retrieve"
+          href={documentationHref('api/environments/get-environment', locale)}
           target="_blank"
           rel="noreferrer"
           className="ml-auto inline-flex items-center gap-1 text-muted-foreground"
@@ -210,7 +211,7 @@ function EnvironmentApi({ entity }: { entity: EnvironmentApiResponse }) {
   );
 }
 
-function EnvironmentSummary({ entity }: { entity: EnvironmentApiResponse }) {
+export function EnvironmentSummary({ entity }: { entity: EnvironmentApiResponse }) {
   const { msg } = useI18n();
   const format = useFormatters();
   const values = environmentFormValues(entity);

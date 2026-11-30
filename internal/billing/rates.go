@@ -85,7 +85,7 @@ func (r Rates) cents(u TokenUsage, exchangeRate string) (*big.Rat, bool) {
 
 type PriceLoader func(context.Context, string, string, []string) (map[string]ModelPrice, error)
 
-func NewDatabaseCalculator(loader PriceLoader) *Calculator { return &Calculator{loader: loader} }
+func NewScopedCalculator(loader PriceLoader) *Calculator { return &Calculator{loader: loader} }
 
 func (c *Calculator) Scope(ctx context.Context, org, workspace string, models ...string) (*Calculator, error) {
 	if c == nil || c.loader == nil {
@@ -95,7 +95,9 @@ func (c *Calculator) Scope(ctx context.Context, org, workspace string, models ..
 	if err != nil {
 		return nil, err
 	}
-	return NewCalculator(prices), nil
+	scoped := NewCalculator(prices)
+	scoped.ResponseCosts = c.ResponseCosts
+	return scoped, nil
 }
 
 func (c *Calculator) ValidateSnapshot(ctx context.Context, org, workspace string, snapshot json.RawMessage) error {

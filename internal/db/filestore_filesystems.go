@@ -28,6 +28,7 @@ func (d *DB) ResolveFilestoreTokenScope(
 	workspaceTaggedID string,
 	resolvedWorkspaceTaggedID string,
 	filesystemID string,
+	sandboxUUID string,
 ) (FilestoreTokenScope, error) {
 	// 查询末尾两列同时取回当前安全策略：组织 taints 来自 settings JSON，
 	// CMEK 状态则由工作区是否配置 external_key_id 推导，供鉴权层校验 JWT 快照。
@@ -41,6 +42,7 @@ func (d *DB) ResolveFilestoreTokenScope(
 		strings.TrimSpace(resolvedWorkspaceTaggedID),
 		strings.TrimSpace(filesystemID),
 		tryParseDBUUIDIdentifierString(filesystemID),
+		sandboxUUID,
 	)
 	return filestoreTokenScopeFromMapperRow(row, found, err)
 }
@@ -279,7 +281,7 @@ func (d *DB) GetFilestoreFilesystem(ctx context.Context, workspaceUUID string, e
 // GetFilestoreFilesystemBySession 返回 public session 唯一拥有的活动文件系统。
 // Code session 是可重建的执行实例，不参与文件系统归属判断。
 func (d *DB) GetFilestoreFilesystemBySession(ctx context.Context, workspaceUUID string, sessionExternalID string) (FilestoreFilesystem, error) {
-	mapper := NewFilestoreFilesystemMapper(d.mapperDB)
+	mapper := NewFilestoreFilesystemMapper(d.readExecutor(ctx))
 	row, found, err := mapper.FindFilesystemBySessionExternalID(
 		ctx,
 		workspaceUUID,

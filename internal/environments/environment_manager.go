@@ -12,10 +12,10 @@ import (
 )
 
 const (
-	defaultEnvironmentManagerPath = "/usr/local/bin/environment-manager"
-	defaultClaudePath             = "/opt/claude-code/bin/claude"
-	defaultEnvironmentWorkDir     = "/home/user"
-	launcherSettingsPath          = "/root/.claude/launcher-settings.json"
+	environmentManagerPath    = "/usr/local/bin/environment-manager"
+	defaultClaudePath         = "/opt/claude-code/bin/claude"
+	defaultEnvironmentWorkDir = "/home/user"
+	launcherSettingsPath      = "/root/.claude/launcher-settings.json"
 )
 
 func managedAgentSessionConfig(
@@ -76,14 +76,14 @@ func managedAgentSessionConfig(
 	}
 	if len(mcpSource.Multiagent) > 0 && string(mcpSource.Multiagent) != "null" {
 		body["multiagent"] = mcpSource.Multiagent
-		directories := make(map[string]string, len(runtimeSkills))
-		for _, skill := range runtimeSkills {
-			prefix := skill.Source + ":" + skill.SkillID + ":"
-			directories[prefix+skill.Version] = skill.Directory
-			directories[prefix+skill.RequestedVersion] = skill.Directory
-		}
-		body["skill_directories"] = directories
 	}
+	directories := make(map[string]string, len(runtimeSkills))
+	for _, skill := range runtimeSkills {
+		prefix := skill.Source + ":" + skill.SkillID + ":"
+		directories[prefix+skill.Version] = skill.Directory
+		directories[prefix+skill.RequestedVersion] = skill.Directory
+	}
+	body["skill_directories"] = directories
 	if len(session.VaultIDs) > 0 {
 		body["vault_ids"] = session.VaultIDs
 	}
@@ -231,18 +231,17 @@ func codeSessionSandboxAPIBaseURL(cfg config.Config) string {
 	return strings.TrimRight(strings.TrimSpace(cfg.CodeSession.SandboxAPIBaseURL), "/")
 }
 
-func buildEnvironmentManagerCommand(codeSessionID string, cfg config.Config, payload []byte) environmentManagerCommand {
+func environmentManagerShellCommand(codeSessionID string, cfg config.Config) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
 	baseDir := path.Join("/tmp/claude-code-sessions", safeSessionID)
 	logPath := path.Join(baseDir, "environment-manager.log")
-	managerPath := firstNonEmpty(strings.TrimSpace(cfg.EnvironmentRunner.ManagerPath), defaultEnvironmentManagerPath)
 	claudePath := firstNonEmpty(strings.TrimSpace(cfg.EnvironmentRunner.ClaudePath), defaultClaudePath)
 	extraGitConfig := configuredGitSSHtoHTTPSEntries(cfg.EnvironmentRunner.GitSSHtoHTTPSHosts)
 	gitConfigCount := environmentManagerBuiltInGitConfigCount + len(extraGitConfig)
 	commandParts := []string{
 		"set -eu",
 		"mkdir -p " + shellQuote(baseDir),
-		"if [ ! -x " + shellQuote(managerPath) + " ]; then printf '%s\\n' " + shellQuote("environment-manager binary missing or not executable: "+managerPath) + " >&2; exit 1; fi",
+		"if [ ! -x " + shellQuote(environmentManagerPath) + " ]; then printf '%s\\n' " + shellQuote("environment-manager binary missing or not executable: "+environmentManagerPath) + " >&2; exit 1; fi",
 		"export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-1}",
 		"export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-1}",
 		"export CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH=${CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH:-0}",
@@ -262,13 +261,16 @@ func buildEnvironmentManagerCommand(codeSessionID string, cfg config.Config, pay
 	} else {
 		commandParts = append(commandParts, "if [ ! -x "+shellQuote(claudePath)+" ]; then printf '%s\\n' "+shellQuote("Claude binary missing or not executable: "+claudePath)+" >&2; exit 1; fi")
 	}
+	if cfg.SessionPorts.Enabled() {
+		commandParts = append(commandParts, "export TUNNEL_ENABLED=true")
+	}
 	commandParts = append(commandParts, gitConfigExportLinesFrom(environmentManagerBuiltInGitConfigCount, extraGitConfig)...)
 	commandParts = append(commandParts,
 		"export GIT_EDITOR=true",
 		"export GIT_SSL_CAINFO=/root/.ccr/ca-bundle.crt",
 		"export GIT_TERMINAL_PROMPT=0",
 		// E2B 负责把该命令作为后台进程启动；payload 通过进程 stdin 发送，不进入命令行或沙箱文件系统。
-		"exec "+shellQuote(managerPath)+
+		"exec "+shellQuote(environmentManagerPath)+
 			" task-run"+
 			" --session "+shellQuote(codeSessionID)+
 			" --session-mode resume-cached"+
@@ -276,10 +278,7 @@ func buildEnvironmentManagerCommand(codeSessionID string, cfg config.Config, pay
 			" --claude-path "+shellQuote(claudePath)+
 			" > "+shellQuote(logPath)+" 2>&1",
 	)
-	return environmentManagerCommand{
-		Payload:      append([]byte(nil), payload...),
-		ShellCommand: strings.Join(commandParts, "\n"),
-	}
+	return strings.Join(commandParts, "\n")
 }
 
 func stringFromMap(values map[string]any, key string) string {

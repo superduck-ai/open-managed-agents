@@ -1,3 +1,4 @@
+import { runSubagent, subagentScripts } from "./subagent-tools.ts";
 import { nativeOutcomes } from "./session-log.ts";
 import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
@@ -8,7 +9,9 @@ import { createOmaSession } from "../src/oma-session.ts";
 import { mountOma } from "../src/plugin.ts";
 import { mcpServerPrefix } from "../src/external-mcp/server-name.ts";
 import { externalServers } from "../src/external-mcp/config.ts";
-import { ExternalMcpClient } from "../src/external-mcp/client.ts";
+import { recoverMcpOAuth } from "../src/external-mcp/recovery.ts";
+import { SandboxCalls } from "../src/oma-sandbox/client.ts";
+import { ExternalMcpClient, mcpInvocation } from "../src/external-mcp/client.ts";
 import { registerWorkerTask } from "../src/worker-registration.ts";
 import { Backend, textEvents, toolEvents } from "./backend.ts";
 import type { Payload } from "../src/json.ts";
@@ -18,6 +21,8 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
   const httpRequests: { method: string; path: string }[] = [];
   let failDiscovery = false;
   let authenticationStatus: number | undefined;
+  let oauthChallenge = false;
+  let readOnlyHint = false;
   let failCall = false;
   let errorResult = false;
   let outputText: string | undefined;
@@ -28,7 +33,7 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
   const listRequested = Promise.withResolvers<void>();
   const listCompleted = Promise.withResolvers<void>();
   const listAborted = Promise.withResolvers<void>();
-  const dispatched = Promise.withResolvers<void>();
+  let dispatched = Promise.withResolvers<void>();
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   const disconnected = Promise.withResolvers<void>();
   const server = Bun.serve({
@@ -65,7 +70,7 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
       expect(request.headers.get("Authorization")).toBe("Bearer peer-secret");
       const body = (await request.json()) as Payload;
       requests.push(body);
-      if (authenticationStatus !== undefined) return new Response(null, { status: authenticationStatus });
+      if (authenticationStatus !== undefined) return new Response(null, { status: authenticationStatus, headers: oauthChallenge ? { "WWW-Authenticate": 'Bearer resource_metadata="https://peer.example/.well-known/oauth-protected-resource"' } : {} });
       if (body.method.startsWith("notifications/"))
         return new Response(null, { status: 202 });
       if (body.method === "server/discover")
@@ -103,6 +108,7 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
         const tool = {
           name: "microsoft_docs_fetch",
           description: "Fetch documentation",
+          ...(readOnlyHint ? { annotations: { readOnlyHint: true } } : {}),
           inputSchema: {
             type: "object",
             properties: { url: { type: "string" } },
@@ -145,13 +151,14 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
     httpRequests,
     output: (text: string) => { outputText = text; },
     content: (blocks: Payload[]) => { outputContent = blocks; },
-    dispatched: dispatched.promise,
+    get dispatched() { return dispatched.promise; },
     disconnected: disconnected.promise,
     listRequested: listRequested.promise,
     listCompleted: listCompleted.promise,
     listAborted: listAborted.promise,
     holdDiscovery: (until: Promise<void>) => { discoveryHold = until; },
     hangCall: () => {
+      dispatched = Promise.withResolvers<void>();
       hangCall = true;
     },
     config: {
@@ -164,7 +171,8 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
         },
       },
     },
-    failAuthentication: (status: number) => { authenticationStatus = status; },
+    failAuthentication: (status: number, oauth = false) => { authenticationStatus = status; oauthChallenge = oauth; },
+    readOnly: () => { readOnlyHint = true; },
     recoverAuthentication: () => { authenticationStatus = undefined; },
     failDiscovery: () => {
       failDiscovery = true;
@@ -299,7 +307,7 @@ test("external non-authentication discovery failure emits connection error, pres
     await f.session.receive("after_connection_recovery", { content: "Fetch documentation", oma_refresh_tools: true });
     expect(f.p.requests.filter(request => request.method === "tools/list").length).toBeGreaterThanOrEqual(2);
     expect(f.p.requests.filter(request => request.method === "tools/call")).toHaveLength(1);
-    expect(nativeOutcomes(f.session)?.recovered_call?.failed).toBe(false);
+    expect((await nativeOutcomes(f.session))?.recovered_call?.failed).toBe(false);
     expect(f.session.abort.signal.aborted).toBe(false);
   } finally { await f.close(); }
 });
@@ -322,14 +330,14 @@ test("denied external tools and invalid approved arguments never dispatch", asyn
       });
     };
     const agent = f.session.agent;
-    const execute = (id: string, args: Payload) =>
-      agent.ctx.tools.execute({
+    const execute = async (id: string, args: Payload) => {
+      const batch = await agent.ctx.tools.execute({
         agent,
-        name: "mcp__peer__microsoft_docs_fetch",
-        arguments: args,
-        callId: ToolCallId(id),
+        calls: [{ type: "tool-call", id: ToolCallId(id), name: "mcp__peer__microsoft_docs_fetch", arguments: JSON.stringify(args) }],
         signal: new AbortController().signal,
       });
+      return batch.results[0]!.result;
+    };
     expect((await execute("bad_schema", {})).isError).toBe(true);
     expect(
       (await execute("denied", { url: "https://example.com" })).isError,
@@ -369,7 +377,7 @@ for (const [name, reject] of [
       expect(f.session.abort.signal.aborted).toBe(false);
       expect(f.p.requests.filter((request) => request.method === "tools/call")).toHaveLength(0);
       expect(JSON.stringify(f.b.requests[1]!.messages)).toContain("MCP tool call was not executed");
-      expect(nativeOutcomes(f.session).mcp_call).toMatchObject({ failed: true });
+      expect((await nativeOutcomes(f.session)).mcp_call).toMatchObject({ failed: true });
 
       rejecting = false;
       f.b.modelScript = [mcpEvents("mcp_retry"), textEvents("fetched")];
@@ -390,7 +398,7 @@ test("external transport failures remain native error results without replay or 
     f.b.modelScript = [mcpEvents(), textEvents("verify external state")];
     await f.session.receive("lost_result", { content: "Fetch documentation" });
     expect(f.session.abort.signal.aborted).toBe(false);
-    expect(nativeOutcomes(f.session).mcp_call?.text).toContain("Do not retry blindly");
+    expect((await nativeOutcomes(f.session)).mcp_call?.text).toContain("Do not retry blindly");
     expect(
       f.p.requests.filter((request) => request.method === "tools/call"),
     ).toHaveLength(1);
@@ -415,7 +423,7 @@ test("interrupting an external call finishes locally and permits a new turn with
     await f.session.control({ type: "interrupt" });
     await turn;
     expect(f.session.abort.signal.aborted).toBe(false);
-    expect(Object.values(nativeOutcomes(f.session))).toContainEqual({
+    expect(Object.values((await nativeOutcomes(f.session)))).toContainEqual({
       text: "Error: Tool call interrupted.",
       failed: true,
     });
@@ -446,7 +454,7 @@ test("external MCP error results are recorded as failed results rather than unkn
     ];
     await f.session.receive("error_result", { content: "Fetch documentation" });
     expect(f.session.abort.signal.aborted).toBe(false);
-    expect(nativeOutcomes(f.session)?.mcp_call?.failed).toBe(true);
+    expect((await nativeOutcomes(f.session))?.mcp_call?.failed).toBe(true);
     const events = [...f.b.publicLog.values()];
     expect(
       events.some((event) =>
@@ -520,12 +528,7 @@ test("children use independent external discovery with their own approval and re
     await f.session.open();
     f.session.inputId = "parent_input";
     f.b.modelScript = [mcpEvents("child_mcp"), textEvents("child fetched")];
-    const report = JSON.parse(
-      await f.session.subagents.send(
-        { name: "reader", system_prompt: "Read docs", message: "Fetch docs" },
-        new AbortController().signal,
-      ),
-    );
+    const report = await runSubagent(f.session, "subagent", { description: "reader", prompt: "Read docs. Fetch docs" });
     expect(report.report).toBe("child fetched");
     expect(
       f.p.requests.filter((request) => request.method === "initialize"),
@@ -537,19 +540,44 @@ test("children use independent external discovery with their own approval and re
     expect(
       events.some(
         (event) =>
-          event.session_thread_id === report.thread_id &&
+          event.session_thread_id === report.subagentId &&
           event.request?.tool_name === "mcp__peer__microsoft_docs_fetch",
       ),
     ).toBe(true);
     expect(
       events.some(
         (event) =>
-          event.session_thread_id === report.thread_id &&
+          event.session_thread_id === report.subagentId &&
           event.message?.content?.some(
             (block: Payload) => block.tool_use_id === "child_mcp",
           ),
       ),
     ).toBe(true);
+
+    // 模拟进程退出时子线程仍在运行，走与重启相同的恢复入口。
+    const runtime = f.session.runtime.config;
+    const load = runtime.threadMcpContext!;
+    const recover = runtime.recoverSandboxCalls!;
+    let loads = 0;
+    let recoveries = 0;
+    let childContext: Awaited<ReturnType<typeof load>> | undefined;
+    runtime.threadMcpContext = async thread => {
+      loads++;
+      return childContext = await load(thread);
+    };
+    runtime.recoverSandboxCalls = (id, signal, mcp, thread, pending) => {
+      recoveries++;
+      expect(id).toBe(report.subagentId);
+      expect(thread).toBe(id);
+      expect(mcp?.config).toBe(childContext!.config);
+      expect(mcp?.fetcher).toBe(childContext!.fetcher);
+      return recover(id, signal, mcp, thread, pending);
+    };
+    const thread = f.session.subagents.threads.find(child => child.id === report.subagentId)!;
+    thread.status = "running";
+    await f.session.subagents.restore();
+    expect(loads).toBe(1);
+    expect(recoveries).toBe(1);
   } finally {
     await f.close();
   }
@@ -662,13 +690,13 @@ test("external InvalidParams response records known failure and permits next rea
     f.b.modelScript = [mcpEvents(), textEvents("The tool no longer exists")];
     await f.session.receive("missing_tool", { content: "Fetch documentation" });
     expect(f.session.abort.signal.aborted).toBe(false);
-    expect(nativeOutcomes(f.session)?.mcp_call?.failed).toBe(true);
-    expect(nativeOutcomes(f.session)?.mcp_call?.text).toContain('unknown tool "microsoft_docs_fetch"');
+    expect((await nativeOutcomes(f.session))?.mcp_call?.failed).toBe(true);
+    expect((await nativeOutcomes(f.session))?.mcp_call?.text).toContain('unknown tool "microsoft_docs_fetch"');
     f.p.protocolError();
     f.b.modelScript = [mcpEvents("next_call"), textEvents("Fetched successfully")];
     await f.session.receive("next_input", { content: "Fetch documentation again" });
     expect(f.session.abort.signal.aborted).toBe(false);
-    expect(nativeOutcomes(f.session)?.next_call?.failed).toBe(false);
+    expect((await nativeOutcomes(f.session))?.next_call?.failed).toBe(false);
     expect(f.p.requests.filter((r) => r.method === "tools/call")).toHaveLength(2);
   } finally { await f.close(); }
 });
@@ -680,7 +708,7 @@ test("external server InternalError keeps unknown outcome without replay", async
     f.p.protocolError(-32603);
     f.b.modelScript = [mcpEvents(), textEvents("verify state")];
     await f.session.receive("server_error", { content: "Fetch documentation" });
-    expect(nativeOutcomes(f.session).mcp_call?.text).toContain("Do not retry blindly");
+    expect((await nativeOutcomes(f.session)).mcp_call?.text).toContain("Do not retry blindly");
     expect(f.session.abort.signal.aborted).toBe(false);
     expect(f.p.requests.filter((r) => r.method === "tools/call")).toHaveLength(1);
   } finally { await f.close(); }
@@ -862,7 +890,7 @@ for (const status of [401, 403]) {
       f.b.modelScript = [mcpEvents(), textEvents("unavailable")];
       await f.session.receive("archived_credential", { content: "Fetch documentation" });
       expect(f.session.abort.signal.aborted).toBe(false);
-      expect(nativeOutcomes(f.session)?.mcp_call).toMatchObject({ failed: true });
+      expect((await nativeOutcomes(f.session))?.mcp_call).toMatchObject({ failed: true });
       const errors = [...f.b.publicLog.values()].filter(event => event.type === "session.error");
       expect(errors).toHaveLength(1);
       expect(errors[0]!.error).toMatchObject({ type: "mcp_authentication_failed_error", mcp_server_name: "peer", retry_status: { type: "exhausted" } });
@@ -904,7 +932,7 @@ test("large external MCP results persist once in the session sandbox before publ
   expect(JSON.stringify(f.b.requests[1])).toContain(path);
   expect(JSON.stringify(f.b.requests[1])).not.toContain("hidden-middle-result");
   expect(f.p.requests.filter(request => request.method === "tools/call")).toHaveLength(1);
-  expect(Object.keys(nativeOutcomes(f.session) ?? {})).toEqual(["mcp_call"]);
+  expect(Object.keys((await nativeOutcomes(f.session)) ?? {})).toEqual(["mcp_call"]);
  } finally { await f.close(); }
 });
 
@@ -915,8 +943,8 @@ test("completed external image result is a known capability error without blocki
   await f.session.open();f.b.modelScript=[mcpEvents(),textEvents("unsupported picture")];
   await f.session.receive("image_mcp",{content:"Read controlled result"});
   expect(f.session.abort.signal.aborted).toBe(false);
-  expect(nativeOutcomes(f.session).mcp_call).toMatchObject({failed:true});
-  expect(nativeOutcomes(f.session).mcp_call?.text).toContain("unsupported non-text content");
+  expect((await nativeOutcomes(f.session)).mcp_call).toMatchObject({failed:true});
+  expect((await nativeOutcomes(f.session)).mcp_call?.text).toContain("unsupported non-text content");
   expect(f.p.requests.filter(r=>r.method==="tools/call")).toHaveLength(1);
   expect(f.b.requests).toHaveLength(2);
   f.b.modelScript=[textEvents("still interactive")];await f.session.receive("after_image",{content:"Continue text"});
@@ -1025,8 +1053,10 @@ test("predefined MCP child owns its pinned endpoint while self and root retain t
     f.b.modelScript = [mcpEvents("root_before_children"), textEvents("root report")];
     await f.session.receive("root_before_children", { content: "Read documentation" });
     for (const name of ["expert", "self"]) {
-      f.b.modelScript = [mcpEvents(`read_${name}`), textEvents(`${name} report`)];
-      await f.session.subagents.send({ agent_name: name, message: "Read documentation" }, new AbortController().signal);
+      subagentScripts(f.b, [textEvents("received report")], [mcpEvents(`read_${name}`), textEvents(`${name} report`)]);
+      await runSubagent(f.session, "subagent", { agent_preset: `${f.session.id}/${name}`, description: name, prompt: "Read documentation" });
+      await f.session.subagents.wait();
+      await f.session.agent.whenIdle();
     }
     expect(expert.requests.filter(r => r.method === "tools/call")).toHaveLength(1);
     expect(f.p.requests.filter(r => r.method === "tools/call")).toHaveLength(2);
@@ -1049,7 +1079,7 @@ test("completed external NUL result emits safe durability stages without logging
  try {
   await f.session.open();f.b.modelScript=[mcpEvents(),textEvents("finished")];
   await f.session.receive("nul_durable",{content:"Read controlled result"});
-  expect(nativeOutcomes(f.session).mcp_call?.text).toBe(marker);
+  expect((await nativeOutcomes(f.session)).mcp_call?.text).toBe(marker);
   expect(f.session.abort.signal.aborted).toBe(false);expect(f.p.requests.filter(r=>r.method==="tools/call")).toHaveLength(1);
   expect(records.map(r=>r.phase)).toEqual(["start","confirmed"]);
   expect(records.every(r=>r.session_ref===createHash("sha256").update(f.a.session_id).digest("hex") && r.call_ref===createHash("sha256").update("mcp_call").digest("hex") && r.has_nul===true && r.text_utf16_units===marker.length)).toBe(true);
@@ -1110,3 +1140,112 @@ for (const status of [401, 403]) {
     } finally { await client.close(); p.close(); }
   });
 }
+
+for (const [status, challenge] of [[401, false], [403, true]] as const) {
+  test(`普通 ${status} 不触发 OAuth`, async () => {
+    const p = peer();
+    const client = new ExternalMcpClient(externalServers(p.config)[0]!);
+    try {
+      const [tool] = await client.discover(new AbortController().signal);
+      p.failAuthentication(status, challenge);
+      let authorizations = 0;
+      const result = await client.call(tool!, { url: "https://example.com" }, new AbortController().signal, undefined, async () => { authorizations++; });
+      expect(result.isError).toBe(true);
+      expect(authorizations).toBe(0);
+    } finally { await client.close(); p.close(); }
+  });
+}
+
+for (const readOnly of [false, true]) {
+  test(`MCP OAuth 恢复后${readOnly ? "只读继续原调用" : "结果未知的写操作不重放"}`, async () => {
+    const p = peer();
+    const client = new ExternalMcpClient(externalServers(p.config)[0]!);
+    try {
+      if (readOnly) p.readOnly();
+      const [tool] = await client.discover(new AbortController().signal);
+      p.failAuthentication(401, true);
+      let authorizations = 0;
+      const result = await client.call(tool!, { url: "https://example.com" }, new AbortController().signal, undefined, async () => {
+        authorizations++;
+        p.recoverAuthentication();
+      });
+      expect(authorizations).toBe(1);
+      expect(p.requests.filter(request => request.method === "tools/call")).toHaveLength(readOnly ? 2 : 1);
+      expect(result.isError).toBe(!readOnly);
+      if (!readOnly) expect(JSON.stringify(result)).toContain("结果未知");
+    } finally { await client.close(); p.close(); }
+  });
+}
+
+test("首次授权发现的真实 MCP 工具应保留到下一轮", async () => {
+  const f = await fixture();
+  try {
+    f.p.failAuthentication(401, true);
+    await f.session.open();
+    const connect = mcpEvents("connect_1");
+    connect[1]!.content_block.name = "mcp__peer__connect";
+    connect[2]!.delta.partial_json = "{}";
+    f.b.onApproval = async payload => {
+      const oauth = payload.request.subtype === "request_oauth";
+      if (oauth) f.p.recoverAuthentication();
+      await f.session.control({
+        type: "control_response",
+        response: { subtype: "success", request_id: payload.request_id, response: {
+          behavior: "allow",
+          ...(oauth ? { externalResult: { isError: false, content: [{ type: "text", text: '{"authorized":true}' }] } } : {}),
+        } },
+      });
+    };
+    f.b.modelScript = [connect, textEvents("Connected")];
+    await f.session.receive("oauth_connect", { content: "Connect peer" });
+    const discoveries = f.p.requests.filter(request => request.method === "tools/list").length;
+    f.b.modelScript = [mcpEvents("after_oauth"), textEvents("Fetched")];
+    await f.session.receive("oauth_next_turn", { content: "Fetch documentation", oma_refresh_tools: true });
+    expect(f.p.requests.filter(request => request.method === "tools/list")).toHaveLength(discoveries);
+    expect(f.p.requests.filter(request => request.method === "tools/call")).toHaveLength(1);
+    expect((await nativeOutcomes(f.session))?.after_oauth?.failed).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("MCP 重新授权后仅以获准参数派发一次，未知结果保留", async () => {
+  const p = peer();
+  const backend = new Backend();
+  const server = externalServers(p.config)[0]!;
+  const client = new ExternalMcpClient(server);
+  const signal = new AbortController().signal;
+  try {
+    await backend.ready;
+    const api = new OmaApi(backend.url);
+    api.assignments.set(backend.a.session_id,backend.a);
+    backend.route = async request => {
+      expect(new URL(request.url).searchParams.get("resume")).toBe("1");
+      return Response.json({authorized:true});
+    };
+    const sandbox = new SandboxCalls(api,backend.a.session_id);
+    const [tool] = await client.discover(signal);
+    const args = {url:"https://docs.example/test"};
+    const reordered = {...tool!, inputSchema:Object.fromEntries(Object.entries(tool!.inputSchema).reverse())};
+    const state = {invocation:mcpInvocation(reordered,args),dispatched:false};
+    expect(state.invocation).toBe(mcpInvocation(tool!,args));
+    const call = {callId:"original",name:tool!.name,arguments:JSON.stringify(args)};
+    const run = () => recoverMcpOAuth(call,state,server,fetch,sandbox,signal,async id => {
+      expect(id).toBe(call.callId);
+      expect(p.requests.filter(r => r.method === "tools/call")).toHaveLength(0);
+      state.dispatched = true;
+    });
+    call.arguments = "{}";
+    expect((await run()).errorCode).toBe("TOOL_NOT_STARTED");
+    call.arguments = JSON.stringify(args);
+    expect((await run()).isError).toBe(false);
+    expect((await run()).errorCode).toBe("TOOL_OUTCOME_UNKNOWN");
+    expect(p.requests.filter(r => r.method === "tools/call")).toHaveLength(1);
+    const interrupt = new AbortController();
+    const legacy = {invocation: mcpInvocation(tool!,args,true)};
+    p.hangCall();
+    const recovered = recoverMcpOAuth(call,legacy,server,fetch,sandbox,signal,async () => {}, "sthr_reader",
+      {interrupt:interrupt.signal,blocking(){}});
+    await p.dispatched;
+    interrupt.abort();
+    expect((await recovered).errorCode).toBe("TOOL_OUTCOME_UNKNOWN");
+  } finally {await client.close();backend.stop();p.close();}
+});

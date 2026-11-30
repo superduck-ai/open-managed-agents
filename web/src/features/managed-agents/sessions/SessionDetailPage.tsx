@@ -2,6 +2,7 @@ import { budgetErrorMessage } from '../resources/budget-errors';
 import { useSessionBudgetSync } from './useSessionBudgetSync';
 import { FollowSentSessionMessage } from './FollowSentSessionMessage';
 import { useQueryClient } from '@tanstack/react-query';
+import { useLocation } from '@tanstack/react-router';
 import { useFormatters, useI18n } from '../../../shared/i18n';
 import { Button } from '../../../shared/ui/button';
 import {
@@ -50,6 +51,7 @@ import {
   type SessionToolConfirmationInput,
   type ToolCallEntry,
 } from '../types';
+import { channelSessionsBackHref } from './sessionReturn';
 import { copyText, errorMessage, managedEntityListHref } from '../utils';
 import { Archive, ArrowDown, ChevronDown, Copy, PanelRightOpen, RotateCcw, X } from 'lucide-react';
 import {
@@ -62,6 +64,7 @@ import {
   useState,
 } from 'react';
 import { SessionDetailDeltaFramesContext, useSessionDetailEventData } from './sessionDetailData';
+import { useSessionTitleSync } from './useSessionTitleSync';
 import {
   buildSessionDetailLaneState,
   buildSessionDetailSummary,
@@ -98,7 +101,6 @@ import {
 import {
   buildSessionEventEntries,
   hasWallClockMs,
-  sessionCanonicalDisplayEvent,
   sessionEventTimestamp,
   sessionEventType,
   latestRequiresActionEventIDs,
@@ -114,7 +116,8 @@ import {
   writeSessionInspectorUrlState,
 } from './sessionInspectorModel';
 import { SessionHeaderSummary } from './SessionHeaderSummary';
-import { interruptedSessionModelRequestIds, latestSessionIdlePresentationState } from './sessionExecutionState';
+import { latestSessionIdlePresentationState } from './sessionExecutionState';
+import { buildSessionEntriesByLane } from './sessionLaneEntries';
 import { SessionMessageComposer } from './SessionMessageComposer';
 import { SessionStartState } from './SessionStartState';
 import { SessionOutputFiles } from './SessionOutputFiles';
@@ -200,25 +203,41 @@ function SessionBudgetBannerSection({
   return <SessionBudgetBanner state={budget} busy={busy} onChangeBudget={onChangeBudget} />;
 }
 
+function sessionDetailChrome({
+  workspaceId,
+  search,
+  sessionsHref,
+  sessionsLabel,
+  channelLabel,
+  sessionsBackLabel,
+}: {
+  workspaceId: string;
+  search: string;
+  sessionsHref: string;
+  sessionsLabel: string;
+  channelLabel: string;
+  sessionsBackLabel: string;
+}) {
+  const channelBackHref = channelSessionsBackHref(search, workspaceId);
+  if (!channelBackHref) {
+    return { listHref: sessionsHref, listLabel: sessionsLabel, backLabel: sessionsBackLabel };
+  }
+  return { listHref: channelBackHref, listLabel: channelLabel, backLabel: channelLabel };
+}
+
 function SessionNotFound({
   sessionId,
   listHref,
+  backLabel,
   loadError,
 }: {
   sessionId: string;
   listHref: string;
+  backLabel: string;
   loadError: string | null;
 }) {
-  const { msg } = useI18n();
   const copy = useResourceMissingCopy(loadError, 'session', sessionId);
-  return (
-    <ResourceNotFound
-      title={copy.title}
-      sentence={copy.sentence}
-      backHref={listHref}
-      backLabel={msg('managedAgents.sessions.detail.backToList', 'Back to sessions')}
-    />
-  );
+  return <ResourceNotFound title={copy.title} sentence={copy.sentence} backHref={listHref} backLabel={backLabel} />;
 }
 
 export function SessionDetailPage({ config, sessionId }: { config: ResourceConfig; sessionId: string }) {
@@ -226,8 +245,15 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   const { activeWorkspaceId } = useWorkspace();
   const { msg } = useI18n();
   const formatters = useFormatters();
-  const listHref = managedEntityListHref(activeWorkspaceId, 'sessions');
-  const listLabel = resourceTitle(config, msg);
+  const location = useLocation();
+  const { listHref, listLabel, backLabel } = sessionDetailChrome({
+    workspaceId: activeWorkspaceId,
+    search: location.searchStr,
+    sessionsHref: managedEntityListHref(activeWorkspaceId, 'sessions'),
+    sessionsLabel: resourceTitle(config, msg),
+    channelLabel: msg('managedAgents.channels.sessionMgmt', '会话管理'),
+    sessionsBackLabel: msg('managedAgents.sessions.detail.backToList', 'Back to sessions'),
+  });
   const [session, setSession] = useState<SessionApiResponse | null>(null);
   const [threads, setThreads] = useState<SessionThreadApiResponse[]>([]);
   const [loading, setLoading] = useState(true);
@@ -322,6 +348,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   useEffect(() => {
     let active = true;
     setLoading(true);
+    setSession(null);
     setLoadError(null);
     setMetadataError(null);
     setThreads([]);
@@ -416,6 +443,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     refreshKey: refreshKey + eventRefreshKey,
   });
   const events = eventData.events;
+  useSessionTitleSync(session, events, activeWorkspaceId, setSession, sessionId);
   const { budget, budgetReached } = useSessionBudgetSync(session, events, activeWorkspaceId, mutationError, setSession);
   const eventsLoading = eventData.loading || eventData.childLoading;
   const eventError = eventData.error;
@@ -461,23 +489,10 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     () => buildSessionEventsByLane(lanes, events, laneIdByThreadId),
     [events, laneIdByThreadId, lanes],
   );
-  const entriesByLaneId = useMemo(() => {
-    const interruptionEvents = events
-      .map(sessionCanonicalDisplayEvent)
-      .sort((left, right) => sessionEventTimestamp(left) - sessionEventTimestamp(right));
-    const interruptedModelRequestIds = interruptedSessionModelRequestIds(interruptionEvents);
-    const nextEntriesByLaneId = new Map<string, SessionEventListEntry[]>();
-    lanes.forEach((lane) => {
-      nextEntriesByLaneId.set(
-        lane.id,
-        buildSessionEventEntries(eventsByLaneId.get(lane.id) ?? [], 'transcript', traceStartMs, msg, {
-          platformTranscriptFiltering: true,
-          interruptedModelRequestIds,
-        }),
-      );
-    });
-    return nextEntriesByLaneId;
-  }, [events, eventsByLaneId, lanes, msg, traceStartMs]);
+  const entriesByLaneId = useMemo(
+    () => buildSessionEntriesByLane(lanes, events, eventsByLaneId, traceStartMs, msg),
+    [events, eventsByLaneId, lanes, msg, traceStartMs],
+  );
   const entries = useMemo(() => entriesByLaneId.get(activeLane) ?? [], [activeLane, entriesByLaneId]);
   const openModelRequest = useMemo(
     () => latestOpenModelRequest(eventsByLaneId.get(activeLane) ?? []),
@@ -690,7 +705,10 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     if (!session) return;
     await applyBudgetChange(session, usd, {
       workspaceId: activeWorkspaceId,
-      onUpdated: setSession,
+      onUpdated: (updated) =>
+        setSession((current) =>
+          current?.id === updated.id ? { ...current, usage: updated.usage, budget: updated.budget } : current,
+        ),
       onError: setMutationError,
       onBusyChange: (busy) => setBusyAction(busy ? 'budget' : null),
       toastFor: (cents) => budgetToastMessage(cents, msg),
@@ -710,7 +728,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
   }
 
   if (!session || loadError || !summary) {
-    return <SessionNotFound sessionId={sessionId} listHref={listHref} loadError={loadError} />;
+    return <SessionNotFound sessionId={sessionId} listHref={listHref} backLabel={backLabel} loadError={loadError} />;
   }
 
   const archived = Boolean(session.archived_at);
@@ -751,7 +769,12 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
             <ManagedDetailBreadcrumb
               listHref={listHref}
               listLabel={listLabel}
-              currentLabel={<ResourceIdButton value={session.id} className="max-w-[min(24rem,65vw)]" />}
+              currentLabel={
+                <ResourceIdButton
+                  value={session.id}
+                  className="h-6 min-h-0 max-w-[min(24rem,65vw)] gap-1 rounded-md px-1.5 py-0 text-muted-foreground hover:bg-muted/60 hover:text-foreground [&_svg]:size-3"
+                />
+              }
               currentClassName="min-w-0"
               className="min-w-0"
             />
@@ -929,6 +952,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
                   workspaceId={activeWorkspaceId}
                 />
               }
+              initiallyShowInspector={inspectorTab !== 'session'}
               inspectorOpen={inspectorOpen}
               isMultiAgent={isMultiAgent}
               lanes={lanes}
@@ -1041,6 +1065,7 @@ export function EventsTab({
   hasFilter,
   hoveredEventId,
   inspector,
+  initiallyShowInspector,
   inspectorOpen,
   isMultiAgent,
   lanes,
@@ -1190,6 +1215,7 @@ export function EventsTab({
         data-testid="session-trace-shell"
       >
         <SessionTraceWorkspaceLayout
+          initiallyShowInspector={initiallyShowInspector}
           inspectorOpen={inspectorOpen}
           onInspectorCollapse={onCloseInspector}
           resizeLabel={msg('managedAgents.sessions.trace.resizeInspector', 'Resize event inspector')}

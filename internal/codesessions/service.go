@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -16,14 +17,18 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
+	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 	"github.com/superduck-ai/open-managed-agents/internal/workerevents"
 )
 
 // Service 封装会被 sessions、environment runner 与 code-session HTTP handler 共同复用的业务能力。
 // 它不持有 HTTP 鉴权、代理连接或日志状态，因而可以安全地注入非 HTTP 调用方。
 type Service struct {
+	skillReader            SessionSkillReader
 	sandboxProvisioner     SandboxProvisioner
 	eventPayloads          *eventpayload.Store
 	db                     *db.DB
@@ -36,7 +41,12 @@ type Service struct {
 	workerEventAcks        workerevents.AckStore
 	workerEventObjects     storage.ObjectStore
 	billing                *billing.Calculator
+	modelCapabilities      *modelcaps.Store
 	attachments            SessionAttachmentStore
+	attachmentFiles        sessionAttachmentFiles
+	attachmentHTTP         *http.Client
+	attachmentMaxBytes     int64
+	sessionPorts           *sessionports.Settings
 }
 
 func (s *Service) PurgeWorkerEvents(ctx context.Context, codeSessionIDs []string) {
@@ -83,8 +93,10 @@ func NewServiceWithCredentials(database *db.DB, credentials *SessionCredentials,
 	logger = logging.LoggerOrDefault(logger)
 	broker := workerevents.NewMemory()
 	return &Service{
-		eventPayloads: eventpayload.New(database, nil),
-		db:            database, credentials: credentials, logger: logger,
+		eventPayloads:   eventpayload.New(database, nil),
+		attachmentFiles: database,
+		attachmentHTTP:  newMessageImageHTTPClient(),
+		db:              database, credentials: credentials, logger: logger,
 		workerEvents: broker, workerEventAcks: workerevents.NewMemoryAcknowledgementStore(),
 	}
 }
@@ -117,6 +129,14 @@ func (s *Service) WithSandboxTimeoutExtender(extender SandboxTimeoutExtender, ti
 	}
 	s.sandboxTimeoutExtender = extender
 	s.sandboxTimeout = timeout
+	return s
+}
+
+func (s *Service) WithModelCapabilities(capabilities *modelcaps.Store) *Service {
+	if s == nil {
+		return s
+	}
+	s.modelCapabilities = capabilities
 	return s
 }
 
@@ -185,6 +205,7 @@ func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Sessi
 		return nil
 	}
 	if len(payloads) > 0 {
+		s.observeInputWorkerAvailability(ctx, codeSession, len(payloads), time.Now())
 		if err := s.QueueRawPublicSessionEvents(ctx, codeSession, payloads); err != nil {
 			return err
 		}
@@ -193,28 +214,46 @@ func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Sessi
 }
 
 func (s *Service) resumeSandboxForCodeSession(ctx context.Context, codeSession db.CodeSession) error {
-	if s.sandboxTimeoutExtender == nil || usesBrainClaimTransport(codeSession) {
-		return nil
+	ctx, span := telemetry.Start(ctx, "oma.sandbox.resume", telemetry.AttrCodeSessionID.String(codeSession.ExternalID), telemetry.AttrSessionID.String(codeSession.SessionExternalID))
+	outcome, err := s.resumeSandbox(ctx, codeSession)
+	if err != nil {
+		outcome = telemetry.OutcomeError
+	}
+	span.SetAttributes(telemetry.AttrOutcome.String(outcome))
+	telemetry.SetErrorStatus(span, err)
+	span.End()
+	return err
+}
+
+func (s *Service) resumeSandbox(ctx context.Context, codeSession db.CodeSession) (string, error) {
+	if s.sandboxTimeoutExtender == nil {
+		return "disabled", nil
+	}
+	if usesBrainClaimTransport(codeSession) {
+		return "brain_claim", nil
 	}
 
 	external, err := s.selfHostedCodeSession(ctx, codeSession.ExternalID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if external {
-		return nil
+		return "self_hosted", nil
 	}
 
 	sandbox, err := s.db.GetResumableEnvironmentSandboxForCodeSession(ctx, codeSession.ExternalID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			_, err = s.db.ScheduleEnvironmentSandboxRecoveryForCodeSession(ctx, codeSession.ExternalID, "", nil)
-			return err
+			scheduled, err := s.db.ScheduleEnvironmentSandboxRecoveryForCodeSession(ctx, codeSession.ExternalID, "", nil, telemetry.TraceParent(ctx))
+			if err == nil && !scheduled {
+				return "no_sandbox", nil
+			}
+			return "recovery_requested", err
 		}
-		return err
+		return "", err
 	}
 	if sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID == "" {
-		return nil
+		return "no_provider_id", nil
 	}
 	providerSandboxID := *sandbox.ProviderSandboxID
 	err = s.sandboxTimeoutExtender.SetTimeout(ctx, providerSandboxID, s.sandboxTimeout)
@@ -227,19 +266,20 @@ func (s *Service) resumeSandboxForCodeSession(ctx context.Context, codeSession d
 			providerSandboxID,
 			codeSessionWorkerLeaseTTL,
 		)
-		return err
+		return "extended", err
 	}
 	if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-		return err
+		return "", err
 	}
 	scheduled, scheduleErr := s.db.ScheduleEnvironmentSandboxRecoveryForCodeSession(
 		ctx,
 		codeSession.ExternalID,
 		providerSandboxID,
 		err,
+		telemetry.TraceParent(ctx),
 	)
 	if scheduleErr != nil {
-		return fmt.Errorf("schedule replacement sandbox: %w", scheduleErr)
+		return "", fmt.Errorf("schedule replacement sandbox: %w", scheduleErr)
 	}
 	if scheduled {
 		s.logger.InfoContext(
@@ -249,7 +289,7 @@ func (s *Service) resumeSandboxForCodeSession(ctx context.Context, codeSession d
 			"provider_sandbox_id", providerSandboxID,
 		)
 	}
-	return nil
+	return "recovery_scheduled", nil
 }
 
 func (s *Service) QueueRawPublicSessionEvents(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error {
@@ -267,7 +307,7 @@ func (s *Service) QueueRawPublicSessionEvents(ctx context.Context, codeSession d
 		}
 		batch.events = append(batch.events, prepared)
 	}
-	return s.db.WithLockedActiveCodeSession(ctx, codeSession.ExternalID, "", func(db.CodeSession) error {
+	return s.db.WithLockedActiveCodeSession(ctx, codeSession.ExternalID, "", nil, func(db.CodeSession) error {
 		return batch.publish(ctx)
 	})
 }
@@ -314,7 +354,8 @@ func (s *Service) AppendWorkerOutputEventsForEpoch(ctx context.Context, route Co
 		return db.ErrWorkerEpochMismatch
 	}
 	now := time.Now().UTC()
-	prepared, err := prepareWorkerOutputEvents(codeSessionID, events, now)
+	prepared, eventTypes, err := prepareWorkerOutputEvents(codeSessionID, events, now)
+	annotateWorkerEventBatch(ctx, len(events), eventTypes)
 	if err != nil {
 		return err
 	}
@@ -355,25 +396,37 @@ func (preparedStreamAction) implPreparedWorkerOutputEvent()    {}
 func (preparedControlAction) implPreparedWorkerOutputEvent()   {}
 func (preparedPublicAction) implPreparedWorkerOutputEvent()    {}
 
-func prepareWorkerOutputEvents(codeSessionID string, events []workerOutputEvent, now time.Time) ([]preparedWorkerOutputEvent, error) {
+func prepareWorkerOutputEvents(codeSessionID string, events []workerOutputEvent, now time.Time) ([]preparedWorkerOutputEvent, []string, error) {
 	prepared := make([]preparedWorkerOutputEvent, 0, len(events))
+	eventTypes := make([]string, 0, len(events))
 	for i, event := range events {
-		output, err := prepareWorkerOutputEvent(codeSessionID, event, now)
+		header, err := decodeWorkerPayloadHeader(event.Payload)
+		if err == nil {
+			eventTypes = append(eventTypes, header.Type)
+		}
+		var output preparedWorkerOutputEvent
+		if err == nil {
+			output, err = prepareDecodedWorkerOutputEvent(codeSessionID, header, event, now)
+		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: events[%d]: %v", ErrProtocol, i, err)
+			return nil, eventTypes, fmt.Errorf("%w: events[%d]: %v", ErrProtocol, i, err)
 		}
 		prepared = append(prepared, output)
 	}
-	return prepared, nil
+	return prepared, eventTypes, nil
 }
 
 func prepareWorkerOutputEvent(codeSessionID string, input workerOutputEvent, now time.Time) (preparedWorkerOutputEvent, error) {
-	if codeSessionID == "" {
-		return nil, ErrProtocol
-	}
 	header, err := decodeWorkerPayloadHeader(input.Payload)
 	if err != nil {
 		return nil, err
+	}
+	return prepareDecodedWorkerOutputEvent(codeSessionID, header, input, now)
+}
+
+func prepareDecodedWorkerOutputEvent(codeSessionID string, header workerPayloadHeader, input workerOutputEvent, now time.Time) (preparedWorkerOutputEvent, error) {
+	if codeSessionID == "" {
+		return nil, ErrProtocol
 	}
 	if header.Type == "keep_alive" {
 		return preparedKeepAliveAction{}, nil
@@ -418,7 +471,7 @@ func prepareWorkerControlAction(payload json.RawMessage, meta EventMetadata) (pr
 	if err != nil {
 		return nil, errors.New("payload is an invalid control_request")
 	}
-	if controlRequest.Request.Subtype != "can_use_tool" {
+	if controlRequest.Request.Subtype != "can_use_tool" && controlRequest.Request.Subtype != "request_oauth" {
 		return preparedNoopAction{}, nil
 	}
 	return preparedControlAction{
@@ -562,6 +615,9 @@ func (s *Service) reconcileSubagentEvents(ctx context.Context, codeSessionID str
 }
 
 func (s *Service) publishSubagentInternalEvents(ctx context.Context, codeSession db.CodeSession) error {
+	if usesBrainClaimTransport(codeSession) {
+		return nil
+	}
 	threadByAgent, err := s.subagentThreadMappings(ctx, codeSession)
 	if err != nil || len(threadByAgent) == 0 {
 		return err

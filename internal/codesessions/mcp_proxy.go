@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/http/httputil"
 	"net/url"
 	"strings"
@@ -436,6 +437,7 @@ func (h *Handler) serveMCPProxy(w http.ResponseWriter, r *http.Request, target *
 			request.Out = traceConnection(request.Out, &connected)
 			request.Out.URL = &upstreamURL
 			request.Out.Host = target.Host
+			request.Out.Header.Set(sessionIDHeader, claims.PublicSessionID)
 		},
 		ModifyResponse: func(response *http.Response) error {
 			response.Header.Del(mcpNotForwardedHeader)
@@ -518,4 +520,9 @@ func newMCPProxyTransport(disableSSRFProtection bool) http.RoundTripper {
 		return dialer.DialContext(ctx, "tcp", resolved)
 	}
 	return transport
+}
+
+func traceConnection(request *http.Request, connected *atomic.Bool) *http.Request {
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+	return request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
 }

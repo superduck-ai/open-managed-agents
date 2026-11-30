@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "models": [
+    { "id": "deepseek-flash", "context_window": 1000000, "max_output_tokens": 384000, "input_modalities": ["text", "image"] },
+    { "id": "deepseek-v4-pro", "context_window": 1000000, "max_output_tokens": 384000, "input_modalities": ["text"] },
+    { "id": "kimi-for-coding", "context_window": 1048576, "max_output_tokens": 32768, "input_modalities": ["text", "image"] },
+    { "id": "kimi-for-coding-highspeed", "context_window": 262144, "max_output_tokens": 32768, "input_modalities": ["text", "image"] },
+    { "id": "glm-5.3", "context_window": 1000000, "max_output_tokens": 131072, "input_modalities": ["text"] },
+    { "id": "glm-5.3-flash", "context_window": 1000000, "max_output_tokens": 131072, "input_modalities": ["text", "image"] },
+    { "id": "MiniMax-M3", "context_window": 1000000, "max_output_tokens": 512000, "input_modalities": ["text", "image"] },
+    { "id": "MiniMax-M2.7", "context_window": 204800, "input_modalities": ["text"] },
+    { "id": "MiniMax-M2.7-highspeed", "context_window": 204800, "input_modalities": ["text"] }
+  ]
+}

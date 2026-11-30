@@ -61,7 +61,7 @@ export async function consoleApi<T>(path: string, options: RequestOptions = {}):
   const headers = new Headers(options.headers);
   headers.set('Accept', 'application/json');
 
-  if (options.body && !headers.has('Content-Type')) {
+  if (options.body && !(options.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
   applyConsoleRequestContext(headers, options.context);
@@ -164,6 +164,7 @@ export function webhooksRequestHeaders(headers?: HeadersInit) {
 }
 
 function applyConsoleRequestContext(headers: Headers, context: ConsoleRequestContext = consoleRequestContext) {
+  if (context.csrfToken && !headers.has('X-CSRF-Token')) headers.set('X-CSRF-Token', context.csrfToken);
   if (context.organizationUuid && !headers.has('X-Organization-UUID')) {
     headers.set('X-Organization-UUID', context.organizationUuid);
   }
@@ -225,6 +226,9 @@ async function toApiError(response: Response): Promise<ApiError> {
     }
     if (typeof payload.code === 'string') {
       code = payload.code;
+    }
+    if (typeof payload.error_code === 'string') {
+      code = payload.error_code;
     }
     if (typeof payload.message === 'string') {
       message = payload.message;

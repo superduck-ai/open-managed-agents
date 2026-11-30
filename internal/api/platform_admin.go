@@ -12,7 +12,7 @@ import (
 )
 
 func (s *Server) registerPlatformAccountRoutes(router chi.Router) {
-	service := platformadmin.New(s.db, s.logger.With("component", "platform_access"))
+	service := s.platformAccess
 	platformapi.RegisterPlatformAccountRoutes(router, s.db, func(ctx context.Context, session platformsession.Session) (platformapi.PlatformAccess, error) {
 		access := platformadmin.Permissions(false)
 		if s.platformAuth.VerifiedLoginEnabled() && session.VerifiedLogin() {
@@ -39,5 +39,8 @@ func (s *Server) registerPlatformAdminRoutes(router chi.Router) {
 		}
 		return session, nil
 	}
-	router.Mount("/api/platform-admin", platformadmin.NewHandler(service, loader, s.platformAuth.VerifiedLoginEnabled()).Routes())
+	oauthProviders := platformadmin.NewOAuthProviderService(s.db, s.vaultSecrets, s.logger.With("component", "platform_oauth_providers")).WithEnvironment(s.cfg.Env)
+	router.Mount("/api/platform-admin", platformadmin.NewHandler(service, loader, s.platformAuth.VerifiedLoginEnabled()).
+		WithOAuthProviders(oauthProviders).
+		Routes(s.skills.AdminRoutes()))
 }

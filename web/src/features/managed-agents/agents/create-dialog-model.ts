@@ -12,6 +12,7 @@ import {
   BUILT_IN_AGENT_TOOLSETS,
   aggregateToolPermissions,
   effectiveToolPermission,
+  isExplicitOnlyBuiltInTool,
   type McpDirectoryServer,
   type ToolPermissionState,
 } from './tools/model';
@@ -89,6 +90,7 @@ const builtInToolNameSchema = z.enum([
   'ask_user_question',
   'bash',
   'edit',
+  'get_port_url',
   'glob',
   'grep',
   'read',
@@ -100,6 +102,7 @@ const builtInToolNameSchema = z.enum([
 const builtInToolConfigSchema = permissionConfigSchema
   .extend({
     name: builtInToolNameSchema,
+    type: z.string().optional(),
     allowed_domains: z.array(z.string()).min(1).max(64).nullable().optional(),
     blocked_domains: z.array(z.string()).min(1).max(64).nullable().optional(),
     max_content_tokens: z.number().int().positive().nullable().optional(),
@@ -184,6 +187,20 @@ const customToolSchema = z
 
 const toolSchema = z.discriminatedUnion('type', [builtInToolsetSchema, mcpToolsetSchema, customToolSchema]);
 
+export const environmentPackagesMetadataKey = 'quickstart_environment_packages';
+const metadataSchema = z.record(z.string().min(1), z.string()).superRefine((metadata, context) => {
+  const entries = Object.entries(metadata);
+  if (entries.length > 16) context.addIssue({ code: 'custom', message: 'Metadata must contain at most 16 keys.' });
+  for (const [key, value] of entries) {
+    const size = new TextEncoder().encode(value).length;
+    const limit = key === environmentPackagesMetadataKey ? 1 << 20 : 512;
+    if (new TextEncoder().encode(key).length > 64)
+      context.addIssue({ code: 'custom', message: 'Metadata keys must be at most 64 bytes.', path: [key] });
+    if (size > limit)
+      context.addIssue({ code: 'custom', message: `Metadata value must be at most ${limit} bytes.`, path: [key] });
+  }
+});
+
 export const createAgentDraftSchema = z
   .object({
     name: z.string().trim().min(1, 'Name is required.'),
@@ -193,10 +210,7 @@ export const createAgentDraftSchema = z
     mcp_servers: z.array(mcpServerSchema).max(20),
     tools: z.array(toolSchema),
     skills: z.array(skillSchema).max(20),
-    metadata: z
-      .record(z.string().min(1).max(64), z.string().max(512))
-      .refine((metadata) => Object.keys(metadata).length <= 16, 'Metadata must contain at most 16 keys.')
-      .optional(),
+    metadata: metadataSchema.optional(),
     multiagent: multiagentSchema.nullable().optional(),
   })
   .strict()
@@ -395,12 +409,21 @@ export function toolsetPermission(
   fallback: EditablePermission,
 ): ToolPermissionState {
   const defaultPermission = effectiveToolPermission(toRecord(toolset.default_config) ?? undefined, fallback);
-  const configs = Array.isArray(toolset.configs) ? toolset.configs : [];
-  const permissions = names.map((name) => {
-    const override = configs.map(toRecord).find((config) => config?.name === name);
-    return effectiveToolPermission(override ?? undefined, defaultPermission);
-  });
+  const permissions = names.map((name) => toolsetToolPermission(toolset, name, defaultPermission));
   return aggregateToolPermissions(permissions, defaultPermission);
+}
+
+export function toolsetToolPermission(
+  toolset: Record<string, unknown>,
+  name: string,
+  defaultPermission: EditablePermission,
+): EditablePermission {
+  const configs = Array.isArray(toolset.configs) ? toolset.configs : [];
+  const override = configs.map(toRecord).find((config) => config?.name === name);
+  if (!override && toolset.type === 'agent_toolset_20260401' && isExplicitOnlyBuiltInTool(name)) {
+    return 'always_deny';
+  }
+  return effectiveToolPermission(override ?? undefined, defaultPermission);
 }
 
 export function setToolsetPermission(

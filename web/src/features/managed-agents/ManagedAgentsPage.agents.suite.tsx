@@ -49,7 +49,7 @@ export function registerManagedAgentsAgentsTests() {
     expect(within(emptyState).queryByRole('alert')).toBeNull();
   });
 
-  test('does not send non-administrators from agent creation to model configuration', async () => {
+  test('allows non-administrators from agent creation to model configuration', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/agents');
     mockAgentsApi([], { modelsNotConfigured: true });
     render(
@@ -65,8 +65,8 @@ export function registerManagedAgentsAgentsTests() {
     const emptyState = await within(screen.getByRole('main', { name: 'Create agent' })).findByTestId(
       'llm-provider-required',
     );
-    expect(emptyState.textContent).toContain('Contact your organization administrator to configure a model.');
-    expect(within(emptyState).queryByRole('button', { name: 'Configure models' })).toBeNull();
+    expect(emptyState.textContent).toContain('Configure a model to get started.');
+    expect(within(emptyState).getByRole('button', { name: 'Configure models' })).toBeTruthy();
   });
 
   test('does not mark the create dialog busy after model configuration loading fails', async () => {
@@ -321,7 +321,7 @@ export function registerManagedAgentsAgentsTests() {
     );
 
     expect(await screen.findByText('No agents yet')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Create agent' })[0]);
     const dialog = screen.getByRole('main', { name: 'Create agent' });
     expandAgentCreateSections(dialog);
 
@@ -357,6 +357,7 @@ export function registerManagedAgentsAgentsTests() {
     const proxyRequest = api.requests.find(
       (request) => request.url === '/api/organizations/org_test/proxy/v1/messages',
     );
+    expect(proxyRequest?.headers['anthropic-version']).toBe('2023-06-01');
     expect(proxyRequest?.body?.tool_choice).toEqual({
       type: 'tool',
       name: 'build_agent_config',
@@ -493,6 +494,7 @@ export function registerManagedAgentsAgentsTests() {
       ],
       {
         skills: [
+          { id: 'system_skill', displayTitle: 'System skill', latestVersion: '1', source: 'anthropic' },
           {
             id: 'skill_reporting',
             displayTitle: 'Reporting skill',
@@ -531,6 +533,9 @@ export function registerManagedAgentsAgentsTests() {
     expect(await within(dialog).findByText('Helper agent')).toBeTruthy();
 
     fireEvent.click(within(dialog).getByRole('combobox', { name: 'Add skill' }));
+    const systemSkillOption = await screen.findByRole('option', { name: /System skill/ });
+    expect(systemSkillOption.textContent).toContain('System built-in');
+    expect(systemSkillOption.textContent).not.toContain('anthropic');
     fireEvent.click(await screen.findByRole('option', { name: /Reporting skill/ }));
     expect(within(dialog).getByText('Reporting skill')).toBeTruthy();
 
@@ -1018,6 +1023,7 @@ export function registerManagedAgentsAgentsTests() {
     expandAgentCreateSections(dialog);
     fireEvent.click(within(dialog).getByRole('checkbox', { name: 'Subagents' }));
     fireEvent.click(await within(dialog).findByRole('combobox', { name: 'Add agent' }));
+    expect(await screen.findByRole('option', { name: /Candidate 99/ })).toBeTruthy();
     expect(screen.queryByRole('option', { name: /Remote helper/ })).toBeNull();
 
     fireEvent.change(screen.getByPlaceholderText('Search agents by name or exact ID'), {
@@ -1142,7 +1148,7 @@ export function registerManagedAgentsAgentsTests() {
     expect(within(skillsCard).getByText('reporting').closest('code')).toBeTruthy();
     expect(within(skillsCard).getByText('v2026-07-01')).toBeTruthy();
     expect(within(skillsCard).queryByText('Update available (v20260708)')).toBeNull();
-    expect(within(skillsCard).getAllByText('Anthropic').length).toBeGreaterThan(0);
+    expect(within(skillsCard).getAllByText('System built-in').length).toBeGreaterThan(0);
     expect(within(skillsCard).getAllByText('Custom').length).toBeGreaterThan(0);
     const triageHoverTarget = screen
       .getByText('Customer triage')
@@ -1155,14 +1161,14 @@ export function registerManagedAgentsAgentsTests() {
     expect(screen.getByText('Agent version')).toBeTruthy();
     expect(screen.getByText('2026-07-01')).toBeTruthy();
     expect(screen.getByText('Resolved')).toBeTruthy();
-    expect(screen.getAllByText('Anthropic').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('System built-in').length).toBeGreaterThan(0);
     fireEvent.click(triageHoverTarget);
     await waitFor(() => expect(screen.queryByText('Source')).toBeNull());
     expect(screen.queryByRole('columnheader', { name: 'Skill' })).toBeNull();
     expect(api.requests.some((request) => request.url === '/v1/skills/triage?beta=true')).toBe(true);
     expect(api.requests.some((request) => request.url === '/v1/skills/reporting?beta=true')).toBe(true);
     expect(screen.queryByText('No skills configured.')).toBeNull();
-    const permissionsButton = screen.getByRole('button', { name: /Tool permissions\s+9/ });
+    const permissionsButton = screen.getByRole('button', { name: /Tool permissions\s+10/ });
     expect(permissionsButton).toBeTruthy();
     expect(permissionsButton.querySelector('[data-slot="badge"]')?.getAttribute('data-slot')).toBe('badge');
     fireEvent.click(permissionsButton);
@@ -1273,7 +1279,7 @@ export function registerManagedAgentsAgentsTests() {
 
     const builtInCard = cards[0];
     expect(within(builtInCard).getByText('Custom')).toBeTruthy();
-    fireEvent.click(within(builtInCard).getByRole('button', { name: /Tool permissions\s+9/ }));
+    fireEvent.click(within(builtInCard).getByRole('button', { name: /Tool permissions\s+10/ }));
     const bashRow = within(builtInCard).getByText('bash').parentElement!;
     expect(within(bashRow).getByText('Always deny')).toBeTruthy();
     expect(within(builtInCard).getAllByText('Always allow').length).toBeGreaterThan(0);
@@ -2400,6 +2406,39 @@ export function registerManagedAgentsAgentsTests() {
     expect(await screen.findByText('First agent')).toBeTruthy();
   });
 
+  test('keeps agents pagination visible when a later page has zero rows', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/agents');
+    const api = mockAgentsApi(
+      Array.from({ length: consoleResourceListLimit + 1 }, (_, index) => ({
+        id: `agent_${index}`,
+        name: index === 0 ? 'First agent' : `Agent ${index + 1}`,
+      })),
+    );
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('/v1/agents?') && url.includes('page=next_cursor')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ data: [], next_page: null, total_count: consoleResourceListLimit }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
+      return baseFetch(input, init);
+    };
+    render(<ManagedAgentsPage section="agents" />);
+
+    expect(await screen.findByText('First agent')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+
+    expect(await screen.findByText('No agents yet')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Previous page' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Previous page' }));
+    expect(await screen.findByText('First agent')).toBeTruthy();
+    expect(api.requests.length).toBeGreaterThan(0);
+  });
+
   test('shows a clear button after typing in the agents search field', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/agents');
     const api = mockAgentsApi([
@@ -2548,7 +2587,7 @@ export function registerManagedAgentsAgentsTests() {
     render(<ManagedAgentsPage section="agents" />);
 
     expect(await screen.findByText('No agents yet')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Create agent' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Create agent' })[0]);
     expect(screen.getByRole('main', { name: 'Create agent' })).toBeTruthy();
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(Boolean(screen.queryByRole('main', { name: 'Create agent' }))).toBe(true);
@@ -2741,6 +2780,7 @@ function managedAgentsAuth(role: string): AuthContextValue {
     account: {
       uuid: 'acct_managed_agents_test',
       email_address: 'managed-agents-test@example.com',
+      effectiveOrganizationUuid: 'org_test',
       memberships: [{ role, organization: { uuid: 'org_test' } }],
     },
     status: 'authenticated',

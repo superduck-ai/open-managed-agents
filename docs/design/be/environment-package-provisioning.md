@@ -56,7 +56,7 @@ Cargo 不改变镜像的 `registry.default`，不自动查找私有源或回退�
 
 临时目录由 `mktemp -d` 创建，npmrc、Cargo TOML、Cargo 包装命令与 gemrc 在同一安装进程中使用，通过 EXIT 和信号 trap 清理；成功、失败与信号退出均保留 Manager 的 stdin、stdout、stderr 和退出码合同。原 npm 配置依次读取非空的 `NPM_CONFIG_USERCONFIG`、`npm_config_userconfig`，仅在 `HOME` 非空时回退到 `$HOME/.npmrc`；均未指定时直接使用临时配置。安装命令中的 ENV 与临时配置仅作用于对应进程，不写 Dockerfile ENV，也不留下包装命令。
 
-安装完成后，同一份软件源还会写入 Sandbox 内各管理器的生效配置，使 Agent 在会话中自行执行的 `npm install`、`pip install` 等也走部署配置的源（例如私有制品仓库的代理源）：
+同一份软件源还会写入 Sandbox 内各管理器的生效配置，使 Agent 在会话中自行执行的 `npm install`、`pip install` 等也走部署配置的源（例如私有制品仓库的代理源）：
 
 | 管理器 | 写入位置 | 方式 |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Cargo 不改变镜像的 `registry.default`，不自动查找私有源或回退�
 | cargo | `${CARGO_HOME:-$HOME/.cargo}/config.toml` | 追加带标记的 `[registries.<name>]` 块 |
 | gem | `GEMRC` 的最后一项，否则 `~/.gemrc` | 替换 `:sources:` |
 
-写入脚本以标记块实现幂等，重复执行只替换 OMA 写入的部分。预构建在软件包安装之后、`init_script` 之前执行该脚本，因此初始化脚本同样使用这些源；未使用预构建模板的 Sandbox 由 Runner 在安装软件包前执行一次，失败只记录告警，不阻止 Session 启动。已完成的预构建模板保留构建时的源配置，修改 `environment_packages` 后需重新预构建才会更新。缺少 `python3` 或 `ruby` 时跳过对应管理器并输出提示。部署 YAML 不包含认证；认证由镜像原配置或流水线私密配置提供。整份 `environment_packages` 计入预构建 provider key，源变更会改变标识；已完成模板仍按既有合同复用。
+写入脚本以标记块实现幂等，重复执行只替换 OMA 写入的部分。预构建在软件包安装之后、`init_script` 之前执行该脚本，因此初始化脚本同样使用这些源。每次创建 Sandbox 时，Runner 都按当前部署配置在安装软件包前执行一次，包括使用已完成预构建模板的 Sandbox；失败只记录告警，不阻止 Session 启动，此时沿用镜像或模板中的旧值。写入脚本按 `set -eu` 执行，中途失败时前面的管理器可能已经写入，后面的没有写入。运行期以平台配置为准：模板内构建时写入的源只服务于构建与 `init_script`，修改 `environment_packages` 后新建的 Sandbox 立即使用新源，无需重新预构建；平台源只覆盖 OMA 写入的这些文件中的同名项，会话里设置的环境变量（如 `NPM_CONFIG_REGISTRY`、`PIP_INDEX_URL`）、项目级 `.npmrc` 以及指向其他文件的 `GEMRC` 仍优先于平台源。对仍在配置中的管理器，运行期配置文件与按当前配置计算的 `RegistryHosts()` 出站授权保持一致。该写入不会清除旧值：从 `environment_packages` 删除某个管理器的源或清空全部源后，新建的 Sandbox 仍保留模板或镜像中以前写入的值，此时运行期配置可能与 `RegistryHosts()` 不一致。已成功的模板不提供强制重建，需修改该环境的软件包触发新构建，或新建环境；基础镜像自带的源不会因重新构建而清除。恢复已暂停的 Sandbox 时也不会重新写入，沿用暂停前的值。缺少 `python3` 或 `ruby` 时跳过对应管理器并输出提示。部署 YAML 不包含认证；认证由镜像原配置或流水线私密配置提供。整份 `environment_packages` 计入预构建 provider key，源变更会改变标识；已完成模板仍按既有合同复用。
 
 所有管理器的 URL 抽取并规范化 host，经 `RegistryHosts()` 去重后，在 Environment 的 `allow_package_managers: true` 下纳入 Sandbox AllowOut 与 CONNECT host 策略；关闭时仍需显式 `allowed_hosts`。完成 Environment 授权后，只有配置过的精确 host、443 端口、RFC1918 / ULA / CGNAT 地址可获得自动私网例外。loopback、link-local、metadata 地址仍拒绝，包括 CGNAT 与 ULA 内的已知 metadata 地址。DNS 只解析一次，随后拨号已校验 IP。MCP proxy 与其他使用 `PublicAddress` 的服务不继承此例外。
 
@@ -115,11 +115,21 @@ flowchart TD
 
 模板绑定遵循以下规则：
 
-- 仅修改名称、描述、网络或环境变量时保留原构建；清空软件包时解除绑定并恢复基础模板。
+- 构建规格由 `packages`、`init_script`、`resources` 组成，任何一项有实质变化都重新入队预构建；仅修改名称、描述、网络或环境变量时保留当前构建与模板。同一包管理器内只调换顺序不算变化，比较时按排序后的列表判断，保存的配置保持用户原样；增删条目或改动版本写法（如 `pkg==1.0`）仍视为变化。三项全部清空时不构建，解除绑定并恢复配置默认模板。
+- 保存配置时，同一包管理器内不允许同一个包名出现多次（重复条目或不同版本都返回 400 `invalid_request_error`，错误文案给出包名），否则调换顺序会改变最终安装的版本。包名按包管理器解析：apt 截至 `=` 或 `/`（保留 `:arch`），pip 截至版本约束、extras、`;`、`@` 或空白并按 PEP 503 规范化（小写，`-_.` 连续段合并为 `-`），npm 截至版本前的 `@`（保留 `@scope/`），gem 截至 `:`，cargo 与 go 截至 `@`；含 `://` 的 URL 形式以整串比较（pip 的 `name @ url` 取 `name`）。校验只在写路径执行，存量配置中已有的重复条目在读取、构建和启动期安装时不报错。
 - 不带 `config` 的更新不解析已存配置，也不协调预构建，因此名称、描述等字段仍可在旧配置中的软件包格式无效时更新。带 `config` 的更新必须产生有效的新配置；若旧软件包无法解析，则将其视为变化，允许有效配置修复旧数据并解除旧任务绑定。
-- 已成功的模板继续复用，不因构建开关、基础镜像或服务商设置变化而重建。新建环境、修改软件包及显式重试使用当前配置。
-- Runner 通过 `build_job_id != nil && resolved_template != ""` 选择已完成模板并跳过启动时安装；待构建或失败时使用当前基础模板并临时安装。配置了 `init_script` 或 `resources` 的环境没有启动期降级，模板未就绪时 Runner 以 `errEnvironmentTemplateNotReady` 拒绝创建 Sandbox。
+- 已成功的模板继续复用，不因构建开关、基础镜像或服务商设置变化而重建。新建环境、修改构建规格及显式重试使用当前配置。
+- `resolved_template` 表示新 Sandbox 使用的模板，`resolved_build_job_id` 记录产出该模板的 River job（为空表示不是预构建模板），`resolved_packages` 记录该模板安装的软件包，`build_job_id` 表示当前配置对应的最新构建。`resolved_packages` 只保存规范化后的 `packages` 对象（`type` 与六个包管理器列表齐全，没有软件包时各列表为空，保留用户顺序），为空表示来源未知。入队时把同一格式写入 River args 的 `packages`；构建成功时 `ResolvePrebuild` 在 `build_job_id` 仍等于该 job 的条件下，把模板、job ID 与 args 中的软件包原子写入，不读取环境当前配置。因此只有最新构建能切换模板，被取代的构建即使远端成功也不会写回。
+- Runner 按模板来源选择模板，不再因模板未就绪拒绝创建 Sandbox：
+  - `current`：`resolved_build_job_id == build_job_id`，使用当前配置的构建产物并跳过启动期安装。
+  - `previous`：`resolved_build_job_id` 非空但不等于 `build_job_id`（重建进行中、失败、被取消或被取代），且 `resolved_packages` 与当前配置的 `packages` 相同（与 `sameBuildSpec` 相同的比较规则，忽略同一包管理器内的顺序）。使用上一次成功构建的模板并跳过启动期安装；`init_script` 与 `resources` 沿用旧模板中的内容。
+  - `default`：从未成功构建（`template_fallback=not_built`）；或上一次成功模板的软件包与当前配置不同（`packages_changed`）；或 `resolved_packages` 为空（`packages_unknown`，例如部署窗口内由旧版本入队、新版本写回的构建）。使用配置默认模板（`e2b.template`，为空时 `DefaultE2BTemplate`），有 `packages` 时按当前完整清单启动期安装；`init_script` 与 `resources` 不生效。不在旧模板上补装新清单，因为旧模板里已安装的版本可能导致 apt 降级失败（exit 100），被删除的包也会残留。
+- 修改构建规格时，预构建已启用且有成功模板，就保留模板、job ID 与 `resolved_packages`，直至新构建成功；入队时只有没有成功模板的环境才清空 `resolved_template`，使运行时跟随当前配置默认模板。预构建关闭或环境已归档时，规格变化解除绑定，回到配置默认模板。
+- 迁移 `00166_environment_resolved_build_job.sql` 新增两列，并对已绑定模板的行（`build_job_id` 与 `resolved_template` 都非空）回填 `resolved_build_job_id = build_job_id`，以及按上述规范化格式从 `config->'packages'` 回填 `resolved_packages`（缺失或非数组的列表写成 `[]`）。这些行在迁移时处于当前构建状态，当前配置的软件包就是模板中的软件包。
+- 滚动升级兼容集中在 `withLegacyResolution`：部署窗口内旧版本实例绑定构建时只写 `resolved_template`，留下 `build_job_id` 与 `resolved_template` 非空而 `resolved_build_job_id` 为空的行。新代码不会写出这种组合，因此把它视为当前构建，避免这些环境的会话退回默认模板；下一次协调写入时补齐 `resolved_build_job_id = build_job_id` 与 `resolved_packages`。
+- 预构建状态接口：`ready` 只由环境行上的模板来源判断（`current`）。环境与 River job 分两次读取，若 job 已有模板而环境读取时尚未绑定，接口返回 `running` 且 `can_start=false`，下次轮询即为 `ready`。状态接口不返回新会话使用哪个模板。
 - 没有关联任务的环境继续使用基础模板与启动期安装；保存包含 `config` 的更新时，按当前 E2B 配置刷新基础模板，手动开始预构建后才建立任务关联。
+- 可观测性：Runner span 记录 `oma.environment.template_source`（`current`、`previous`、`default`），退回默认模板时另记 `oma.environment.template_fallback`；使用默认模板而配置了 `init_script` 或 `resources` 时记录 Warn 日志 `environment template spec not applied`，属性包含 `environment_id`、`workspace_id`、`work_id`、`session_id`、`template`、`template_source` 与 `template_fallback`。
 - River 清理任务记录不影响成功模板，因此 `build_job_id` 不设外键；详情过期后不再返回 job ID、时间或日志。
 
 ### 模板规格：初始化脚本、资源与环境变量
@@ -136,11 +146,11 @@ Cloud Environment 的 `config` 在 `packages` 之外接受三个字段，构成�
 }
 ```
 
-| 字段 | 生效位置 | 是否触发重建 | 模板未就绪时 |
+| 字段 | 生效位置 | 是否触发重建 | 当前构建未完成时 |
 | --- | --- | --- | --- |
-| `packages` | Dockerfile `RUN`，按 apt → cargo → gem → go → npm → pip | 是 | 启动期安装 |
-| `init_script` | 软件包之后追加 `RUN ["bash","-eo","pipefail","-c", script]`，以 root 在 `/home/user` 执行，脚本作为 JSON 数据传入 | 是 | 拒绝启动 |
-| `resources` | CubeSandbox 模板的 `cpu`（毫核）、`memory`（MiB）、`writableLayerSize`（`disk` GiB） | 是 | 拒绝启动 |
+| `packages` | Dockerfile `RUN`，按 apt → cargo → gem → go → npm → pip | 是（同一包管理器内调换顺序除外） | 与上次成功模板相同则沿用；不同或从未成功时用默认模板并启动期安装 |
+| `init_script` | 软件包之后追加 `RUN ["bash","-eo","pipefail","-c", script]`，以 root 在 `/home/user` 执行，脚本作为 JSON 数据传入 | 是 | 沿用上次成功模板中的旧脚本产物；退回默认模板时不生效 |
+| `resources` | CubeSandbox 模板的 `cpu`（毫核）、`memory`（MiB）、`writableLayerSize`（`disk` GiB） | 是 | 沿用上次成功模板的规格；退回默认模板时使用默认规格 |
 | `environment` | 创建 Sandbox 时的 `envVars`，与平台注入变量同名时平台值优先 | 否 | 直接生效 |
 
 校验在 HTTP 边界完成，Runner 与预构建解码时重复校验以防数据库被直接改写：
@@ -161,7 +171,20 @@ flowchart LR
     NeedImage -->|是| Image["镜像阶段：Dockerfile → 镜像"]
     NeedImage -->|否| Template["模板阶段：基础镜像 + 资源"]
     Image --> Template
-    Template --> Bind["绑定 resolved_template"]
+    Template --> Bind["绑定 resolved_template、resolved_build_job_id 与 resolved_packages"]
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> Default: 新建或从未构建成功
+    Default --> Current: 构建成功
+    Current --> Previous: 修改构建规格
+    Previous --> Current: 最新构建成功
+    Previous --> Previous: 构建失败、取消、被取代或再次修改（packages 不变）
+    Previous --> Default: packages 与旧模板不同（Runner 选择时）
+    Default --> Default: 构建失败或再次修改
+    Current --> Default: 清空构建规格或关闭预构建后修改
+    Previous --> Default: 清空构建规格或关闭预构建后修改
 ```
 
 ### 配置与服务商合同
@@ -184,7 +207,7 @@ CPU 单位为毫核，内存单位为 MiB；CPU/内存为 `0` 时由集群选择
 
 已保存环境的详情页在配置表单下方展示工作队列，通过 `GET /v1/environments/{id}/work` 加载工作项 ID、状态、创建时间和更新时间，并提供加载提示、空状态及错误提示；归档环境仍可查看。新建环境页面仅显示配置表单。
 
-API 沿用 `/v1/environments` 的鉴权和 `beta=true` 要求，返回 `build` 对象。`job_id` 全程使用十进制字符串，避免 JavaScript 大整数精度丢失。
+API 沿用 `/v1/environments` 的鉴权，返回 `build` 对象。`beta` 查询参数和 `anthropic-beta` 请求头均可省略。`job_id` 全程使用十进制字符串，避免 JavaScript 大整数精度丢失。
 开始或取消操作在读取环境后仍会于事务中重新加锁；如果环境在两次读取之间被删除，返回环境不存在的 404。
 
 | 路由（相对于 `/v1/environments`） | 行为 |
@@ -201,7 +224,7 @@ API 沿用 `/v1/environments` 的鉴权和 `beta=true` 要求，返回 `build` �
 ### 验证
 
 ```bash
-go test ./internal/config ./internal/environments ./internal/db -run 'Test(BuildHTTP|LoadEnvironmentPrebuild|Prebuild|EnvironmentMapper|BuildPackage|NormalizePackages|ValidatePackage|ProvisionPackages)' -count=1
+go test ./internal/config ./internal/environments ./internal/db -run 'Test(BuildHTTP|LoadEnvironmentPrebuild|Prebuild|EnvironmentMapper|BuildPackage|NormalizePackages|ValidatePackage|ProvisionPackages|PersistPackageSources)' -count=1
 go test ./internal/runtime/e2bruntime -count=1
 go test ./internal/environments -run TestRegistryProvisioningInstallsFromLocalRegistry -count=1 -v
 ```

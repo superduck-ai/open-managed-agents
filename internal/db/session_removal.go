@@ -26,9 +26,11 @@ func (c SessionEventChanges) WorkerInputEvents() []SessionEvent {
 }
 
 type SessionRemoval struct {
-	Session        Session
-	CodeSessionIDs []string
-	StatusEvents   []SessionEvent
+	Session            Session
+	SessionRetired     bool
+	ArchivedThreadUUID string
+	CodeSessionIDs     []string
+	StatusEvents       []SessionEvent
 }
 
 func prepareSessionRemovalTx(ctx context.Context, executor yourbatis.Executor, workspaceUUID, sessionID string, archive bool) (SessionRemoval, error) {
@@ -73,6 +75,7 @@ func (d *DB) retireSessionWorkersTx(ctx context.Context, executor yourbatis.Exec
 		return err
 	}
 	removal.CodeSessionIDs = ids
+	removal.SessionRetired = true
 	return nil
 }
 

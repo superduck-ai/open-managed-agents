@@ -77,7 +77,6 @@ func (w *Worker) runDelivery(ctx context.Context, message jetstream.Msg, loop *d
 
 func nextWork(delivery db.HarnessTurnDelivery, task db.HarnessTask) db.HarnessTurnDelivery {
 	delivery.TaskUUID, delivery.ToolUUID, delivery.Kind = task.UUID, task.ToolUUID, task.Kind
-	delivery.LegacyInput = false
 	return delivery
 }
 
@@ -160,7 +159,7 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 
 func terminal(state string) bool {
 	return state == "completed" || state == "failed" || state == db.HarnessWaitingChoice ||
-		state == db.HarnessWaitingTool || state == db.HarnessInterrupted
+		state == db.HarnessWaitingTool || state == db.HarnessWaitingSubagent || state == db.HarnessInterrupted
 }
 
 func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) error {
@@ -172,10 +171,7 @@ func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, tok
 		if err != nil {
 			return err
 		}
-		threadID := claim.Lease.Ref.SessionUUID
-		if claim.Subagent != nil {
-			threadID = claim.Subagent.UUID
-		}
+		threadID := claim.Lease.Ref.EffectiveThreadUUID()
 		return stepClaimedTask(ctx, cloudharness.ClaimedTask{
 			Work: cloudharness.ToolWork{Calls: []cloudharness.ToolCall{{
 				ID: cloudharness.ToolCallID(tool.CallID), Name: tool.Name, Arguments: string(tool.Arguments),

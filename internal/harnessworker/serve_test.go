@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
@@ -46,7 +47,7 @@ func TestHarnessLoopCountsOnlyClaimedDeliveries(t *testing.T) {
 	}
 }
 
-func TestHarnessServerKeepsOnePullOpen(t *testing.T) {
+func TestHarnessServerKeepsOnePullOpenPerChannel(t *testing.T) {
 	queue := harnessTestQueue(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -63,33 +64,47 @@ func TestHarnessServerKeepsOnePullOpen(t *testing.T) {
 
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
-	polling := 0
-	for polling < 5 {
+	turnsPolling, resumesPolling := 0, 0
+	for turnsPolling < 5 || resumesPolling < 5 {
 		select {
 		case <-ctx.Done():
-			t.Fatal("worker did not poll the consumer")
+			t.Fatal("worker did not poll both consumers")
 		case <-ticker.C:
 		}
-		info, err := queue.consumer.Info(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if info.NumWaiting > 1 {
-			t.Fatalf("worker opened %d pull requests while idle", info.NumWaiting)
-		}
-		if info.NumWaiting == 1 {
-			polling++
+		for _, check := range []struct {
+			name     string
+			consumer jetstream.Consumer
+			count    *int
+		}{
+			{"turns", queue.turns, &turnsPolling},
+			{"resumes", queue.resumes, &resumesPolling},
+		} {
+			info, err := check.consumer.Info(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.NumWaiting > 1 {
+				t.Fatalf("worker opened %d pull requests on %s while idle", info.NumWaiting, check.name)
+			}
+			if info.NumWaiting == 1 {
+				*check.count++
+			}
 		}
 	}
 }
 
-func TestHarnessConsumerStartsAllDeliveriesBeforeAnyFinish(t *testing.T) {
+func TestHarnessConsumerStartsAllDeliveriesAcrossChannelsBeforeAnyFinish(t *testing.T) {
 	queue := harnessTestQueue(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	const deliveryCount = 8
-	for range deliveryCount {
-		if _, err := queue.js.Publish(ctx, taskSubject, []byte("input")); err != nil {
+	const perChannel = 4
+	const deliveryCount = perChannel * 2
+	for range perChannel {
+		sessionID := uuid.NewString()
+		if _, err := queue.js.Publish(ctx, turnSubject(sessionID, sessionID), []byte("turn")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := queue.js.Publish(ctx, resumeSubject(sessionID, sessionID), []byte("resume")); err != nil {
 			t.Fatal(err)
 		}
 	}

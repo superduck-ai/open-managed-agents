@@ -1,10 +1,15 @@
 package sessions
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -25,5 +30,44 @@ func TestValidateHarnessInputsSizeLimit(t *testing.T) {
 	err := validateHarnessInputs(session, []db.SessionEvent{oversizedEvent})
 	if err == nil || !strings.Contains(err.Error(), "512 KiB") {
 		t.Fatalf("oversized input err = %v, want 512 KiB error", err)
+	}
+}
+
+func TestFinishSessionRemovalPurgesHarnessOnlyWhenSessionRetired(t *testing.T) {
+	credentials, err := codesessions.NewSessionCredentials(config.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var purgedSessions []string
+	var purgedThreads []string
+	codeService := codesessions.NewServiceWithCredentials(nil, credentials, slog.New(slog.DiscardHandler)).
+		WithHarnessSessionPurger(func(_ context.Context, sessionUUID string) error {
+			purgedSessions = append(purgedSessions, sessionUUID)
+			return nil
+		}).
+		WithHarnessThreadPurger(func(_ context.Context, sessionUUID, threadUUID string) error {
+			purgedThreads = append(purgedThreads, sessionUUID+":"+threadUUID)
+			return nil
+		})
+	handler := &Handler{codeSessions: codeService, logger: slog.New(slog.DiscardHandler)}
+	session := db.Session{
+		UUID:             uuid.NewString(),
+		ExternalID:       "sesn_harness_purge",
+		WorkspaceUUID:    uuid.NewString(),
+		ExecutionRuntime: sessioncontract.CloudHarnessRuntime,
+	}
+	childThreadUUID := uuid.NewString()
+
+	handler.finishSessionRemoval(t.Context(), db.SessionRemoval{Session: session, SessionRetired: false, ArchivedThreadUUID: childThreadUUID})
+	if len(purgedSessions) != 0 {
+		t.Fatalf("archiving a non-retiring thread purged harness session: %v", purgedSessions)
+	}
+	if len(purgedThreads) != 1 || purgedThreads[0] != session.UUID+":"+childThreadUUID {
+		t.Fatalf("archiving child thread purge = %v, want [%s:%s]", purgedThreads, session.UUID, childThreadUUID)
+	}
+
+	handler.finishSessionRemoval(t.Context(), db.SessionRemoval{Session: session, SessionRetired: true})
+	if len(purgedSessions) != 1 || purgedSessions[0] != session.UUID {
+		t.Fatalf("retiring session purge = %v, want [%s]", purgedSessions, session.UUID)
 	}
 }

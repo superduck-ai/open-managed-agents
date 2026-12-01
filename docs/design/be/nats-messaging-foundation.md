@@ -7,7 +7,7 @@ preview 使用 Core NATS Pub/Sub；Code Session worker 入站事件使用同一�
 和业务 service 不建立独立连接池。
 Brain 领取长轮询通过同一连接订阅 Core NATS `oma.brain.work.available`，派发时发布无数据通知唤醒各实例；通知可丢失，任务归属以 PostgreSQL 领取状态为准，不使用 JetStream stream（见 [Brain Worker 领取](brain-worker-claim.md)）。
 
-云端 Harness 使用 `OMA_HARNESS_TASKS` JetStream WorkQueue，主题为 `oma.harness.task.v1`，共享 durable pull consumer 为 `oma_harness`。版本 4 的新投递包含租户和会话范围、投递类型，以及用户文本、选择响应引用或异步工具结果引用。普通模型与工具步骤在处理同一输入的 Worker 中推进。沙箱结果留在 PostgreSQL，异步结果消息携带稳定的调用 UUID。发布者等待 PubAck，Worker 在回合结算或挂起后确认当前投递。详见 [云端 Harness Worker](cloud-harness-worker.md)。
+云端 Harness 使用两条独立 JetStream WorkQueue：`OMA_HARNESS_TURNS`（主题 `oma.harness.turns.v1.>`，共享 durable pull consumer `oma_harness_turns`）和 `OMA_HARNESS_RESUMES`（主题 `oma.harness.resumes.v1.>`，共享 durable pull consumer `oma_harness_resumes`）。单会话/子线程按 `oma.harness.{turns,resumes}.v1.<session_uuid>.<thread_uuid>` 动态路由。版本 5 的新投递包含租户、会话与线程范围、投递类型，以及用户文本、选择响应引用（`choice_response`）、异步工具结果引用（`tool_result`）或子 Agent 回流引用（`subagent_result`）。PostgreSQL `harness_turns` 按 `(session_uuid, thread_uuid)` 维持单在途队头闸门，各线程（含根线程与并行子线程）在 `harness_thread_state` 持有独立执行租约与 `worker_epoch`；普通模型与工具步骤在处理同一投递的 Worker 中推进，挂起（`waiting_choice` / `waiting_tool` / `waiting_subagent`）或终态后立即确认投递，会话删除/终止时按 `<session_uuid>.>` 清空两路残留消息，归档空闲子线程时仅按 `<session_uuid>.<thread_uuid>` 清空该子线程消息。详见 [云端 Harness Worker](cloud-harness-worker.md)。
 
 HTTP 退出时，组装层通过 `httpapi.WithStreamShutdown` 向请求传入进程退出通知。
 Session SSE 与 Worker SSE 在资源入口使用 `httpapi.StreamContext` 派生流 context，

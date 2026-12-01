@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -36,6 +37,15 @@ func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Requ
 		recordAcceptedSessionEvents(r.Context(), changes.Events)
 		h.publishSessionEvents(r.Context(), changes.Events)
 		h.enqueueWebhooksForSessionEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, changes.Events)
+		if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
+			if slices.ContainsFunc(changes.Events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) {
+				h.codeSessions.TriggerHarnessTurnDispatch()
+			}
+			if slices.ContainsFunc(changes.Events, func(event db.SessionEvent) bool { return event.EventType == "session.thread_status_idle" }) {
+				h.codeSessions.TriggerHarnessWake()
+				h.codeSessions.TriggerHarnessTurnDispatch()
+			}
+		}
 	}
 	if !changes.InputHandoffCompleted {
 		if err := queueSessionInputChanges(r.Context(), session, changes, h.codeSessions.QueuePublicSessionEvents); err != nil {

@@ -47,6 +47,10 @@ type Service struct {
 	attachmentMaxBytes     int64
 	sessionPorts           *sessionports.Settings
 	harnessInputs          HarnessInputSenderFactory
+	harnessSessionPurger   func(context.Context, string) error
+	harnessThreadPurger    func(context.Context, string, string) error
+	harnessWake            chan struct{}
+	harnessTurnWake        chan struct{}
 }
 
 func (s *Service) PurgeWorkerEvents(ctx context.Context, codeSessionIDs []string) {
@@ -98,6 +102,7 @@ func NewServiceWithCredentials(database *db.DB, credentials *SessionCredentials,
 		attachmentHTTP:  newMessageImageHTTPClient(),
 		db:              database, credentials: credentials, logger: logger,
 		workerEvents: broker, workerEventAcks: workerevents.NewMemoryAcknowledgementStore(),
+		harnessWake: make(chan struct{}, 1), harnessTurnWake: make(chan struct{}, 1),
 	}
 }
 
@@ -165,7 +170,7 @@ func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Sessi
 		return nil
 	}
 	if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
-		return s.publishHarnessInputs(ctx, session, events)
+		return s.publishHarnessTurns(ctx, session, events)
 	}
 	payloads := make([]json.RawMessage, 0, len(events))
 	queued := false

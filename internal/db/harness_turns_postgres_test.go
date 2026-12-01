@@ -1,0 +1,205 @@
+//go:build integration
+
+package db
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/yourbatis"
+)
+
+func TestHarnessTurnQueueDispatchGateAndTerminalCleanupPostgres(t *testing.T) {
+	ctx, database, store, first := newHarnessControlInput(t)
+	otherSession := first
+	otherSession.SessionUUID = uuid.NewString()
+	otherSession.ThreadUUID = otherSession.SessionUUID
+	if _, found, err := store.FindHarnessTurn(ctx, otherSession); err != nil || found {
+		t.Fatalf("lookup crossed the session boundary: %t, %v", found, err)
+	}
+	if err := store.MarkHarnessTurnPublished(ctx, otherSession); err != nil {
+		t.Fatal(err)
+	}
+
+	second := appendHarnessTestInput(t, store, first.SessionUUID, harnessControlSessionID, "sevt_harness_second")
+
+	execClaimTest(t, ctx, database, `UPDATE code_sessions SET status = 'initializing' WHERE session_uuid = $1`, first.SessionUUID)
+	if pending, err := store.ListDispatchableHarnessTurns(ctx, 64); err != nil || len(pending) != 0 {
+		t.Fatalf("background publisher selected an initializing session: %d, %v", len(pending), err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE code_sessions SET status = 'active' WHERE session_uuid = $1`, first.SessionUUID)
+
+	pending, err := store.ListDispatchableHarnessTurns(ctx, 64)
+	if err != nil || len(pending) != 1 || pending[0].Ref != first || pending[0].Message.Text != "read" || !pending[0].PendingPublication() {
+		t.Fatalf("dispatch gate did not select only head turn: %+v, %v", pending, err)
+	}
+	if _, found, err := store.FindDispatchableHarnessTurn(ctx, second); err != nil || found {
+		t.Fatalf("second queued turn bypassed head gate: %t, %v", found, err)
+	}
+	head, found, err := store.FindDispatchableHarnessTurn(ctx, first)
+	if err != nil || !found || head.Ref != first {
+		t.Fatalf("head turn not dispatchable: %+v, %t, %v", head, found, err)
+	}
+	if err := store.MarkHarnessTurnPublished(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	turn, found, err := store.FindHarnessTurn(ctx, first)
+	if err != nil || !found || turn.State != harnessTurnQueued || turn.PublishedAt == nil {
+		t.Fatalf("publication changed queue membership: %+v, %t, %v", turn, found, err)
+	}
+	if pending, err := store.ListDispatchableHarnessTurns(ctx, 64); err != nil || len(pending) != 0 {
+		t.Fatalf("second turn became dispatchable before head turn settled: %+v, %v", pending, err)
+	}
+
+	subThread := uuid.NewString()
+	subRef := HarnessTurnRef{
+		UUID:             uuid.NewString(),
+		OrganizationUUID: first.OrganizationUUID,
+		WorkspaceUUID:    first.WorkspaceUUID,
+		SessionUUID:      first.SessionUUID,
+		ThreadUUID:       subThread,
+	}
+	if err := NewHarnessTurnMapper(store.mapperDB).Insert(ctx, harnessTurnInsertParams{
+		Ref:                subRef,
+		ParentTurnUUID:     &first.UUID,
+		DelegationToolUUID: &subRef.UUID,
+		InputMessage:       `{"text":"subagent work"}`,
+		CreatedAt:          time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if subPending, err := store.ListDispatchableHarnessTurns(ctx, 64); err != nil || len(subPending) != 1 || subPending[0].Ref != subRef {
+		t.Fatalf("child thread turn should be independently dispatchable: %+v, %v", subPending, err)
+	}
+	if err := NewHarnessTurnMapper(store.mapperDB).Delete(ctx, subRef); err != nil {
+		t.Fatal(err)
+	}
+
+	claim, err := store.ClaimHarnessTurn(ctx, first, HarnessTurnDelivery{}, "claimed", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn, found, err = store.FindHarnessTurn(ctx, first)
+	if err != nil || !found || turn.State != harnessTurnClaimed {
+		t.Fatalf("claim did not advance queue state: %q, %t, %v", turn.State, found, err)
+	}
+	if pending, err := store.ListDispatchableHarnessTurns(ctx, 64); err != nil || len(pending) != 0 {
+		t.Fatalf("second turn became dispatchable while first turn is running: %+v, %v", pending, err)
+	}
+
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	reply := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_harness_reply", EventType: "agent.message",
+		CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"content":[{"type":"text","text":"done"}]}`),
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
+		UserText: "read", Message: harness.AssistantMessage{Text: "done"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := store.FindHarnessTurn(ctx, first); err != nil || found {
+		t.Fatalf("completed turn was not removed from harness_turns: %t, %v", found, err)
+	}
+	nextPending, err := store.ListDispatchableHarnessTurns(ctx, 64)
+	if err != nil || len(nextPending) != 1 || nextPending[0].Ref != second {
+		t.Fatalf("second turn did not become dispatchable after first turn completed: %+v, %v", nextPending, err)
+	}
+}
+
+func TestHarnessArchiveChildThreadDoesNotRetireSessionOrClearRootTurnPostgres(t *testing.T) {
+	ctx, database, store, rootTurn := newHarnessControlInput(t)
+	if err := store.MarkHarnessTurnPublished(ctx, rootTurn); err != nil {
+		t.Fatal(err)
+	}
+	var primaryUUID string
+	if err := database.QueryRowContext(ctx, `SELECT uuid FROM session_threads WHERE external_id = 'sthr_harness'`).Scan(&primaryUUID); err != nil {
+		t.Fatal(err)
+	}
+	execClaimTest(t, ctx, database, `INSERT INTO session_threads (external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, parent_thread_uuid, agent_snapshot, status)
+	    VALUES ('sthr_harness_child', $1, $2, $3, $4, $5, '{}', 'idle')`,
+		rootTurn.OrganizationUUID, rootTurn.WorkspaceUUID, rootTurn.SessionUUID, harnessControlSessionID, primaryUUID)
+
+	for attempt := range 2 {
+		_, removal, _, err := store.ArchiveSessionThread(ctx, rootTurn.WorkspaceUUID, harnessControlSessionID, "sthr_harness_child")
+		if err != nil {
+			t.Fatalf("attempt %d archive child thread: %v", attempt, err)
+		}
+		if removal.SessionRetired {
+			t.Fatalf("attempt %d archiving child thread unexpectedly retired whole session", attempt)
+		}
+	}
+	turn, found, err := store.FindHarnessTurn(ctx, rootTurn)
+	if err != nil || !found || turn.State != harnessTurnQueued || turn.PublishedAt == nil {
+		t.Fatalf("root published turn lost after child thread archive: %+v, %t, %v", turn, found, err)
+	}
+	if _, err := store.ClaimHarnessTurn(ctx, rootTurn, HarnessTurnDelivery{}, "claim-after-child-archive", time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("root turn could not be claimed after child thread archive: %v", err)
+	}
+}
+
+func TestHarnessTurnQueueRollbackPostgres(t *testing.T) {
+	ctx, _, store, baseline := newHarnessControlInput(t)
+	ref := baseline
+	ref.UUID = uuid.NewString()
+	event := SessionEvent{
+		UUID: ref.UUID, ExternalID: "sevt_rolled_back", EventType: "user.message", CreatedAt: time.Now().UTC(),
+		Payload: json.RawMessage(`{"content":[{"type":"text","text":"rollback"}]}`),
+	}
+	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{event, event}, nil, nil, nil); err == nil {
+		t.Fatal("duplicate event did not fail its transaction")
+	}
+	if _, found, err := store.FindHarnessTurn(ctx, ref); err != nil || found {
+		t.Fatalf("rolled-back event left an internal turn: %t, %v", found, err)
+	}
+	if _, err := store.GetSessionEvent(ctx, ref.WorkspaceUUID, harnessControlSessionID, event.ExternalID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("rolled-back event appeared in history: %v", err)
+	}
+}
+
+func TestHarnessTurnQueueMigrationPostgres(t *testing.T) {
+	url := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
+	}
+	ctx, database, provider := newIsolatedMigrationTestDatabase(t, url)
+	if _, err := provider.UpTo(ctx, 177); err != nil {
+		t.Fatal(err)
+	}
+	seedClaimCodeSession(t, ctx, database, 1, sessioncontract.CloudHarnessRuntime, "running")
+	sessionUUID := "53000000-0000-0000-0001-000000000001"
+	execClaimTest(t, ctx, database, `UPDATE sessions SET execution_runtime = 'cloud_harness' WHERE uuid = $1`, sessionUUID)
+	active := seedHarnessToolInput(t, database, sessionUUID, harnessControlSessionID, "sevt_old_active")
+	active.ThreadUUID = sessionUUID
+	queued := seedHarnessToolInput(t, database, sessionUUID, harnessControlSessionID, "sevt_old_queued")
+	queued.ThreadUUID = sessionUUID
+	execClaimTest(t, ctx, database, `UPDATE session_events SET processed_at = now() WHERE uuid = $1`, active.UUID)
+	execClaimTest(t, ctx, database, `INSERT INTO harness_thread_state (organization_uuid, workspace_uuid, session_uuid, thread_uuid, execution_input_uuid, execution)
+	    VALUES ($1, $2, $3, $3, $4, '{"state":"pending","worker_epoch":0,"attempts":0,"task_kind":""}')`,
+		active.OrganizationUUID, active.WorkspaceUUID, sessionUUID, active.UUID)
+	if _, err := provider.UpTo(ctx, 187); err != nil {
+		t.Fatal(err)
+	}
+	store := &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
+	for _, check := range []struct {
+		ref   HarnessTurnRef
+		state string
+	}{{active, harnessTurnClaimed}, {queued, harnessTurnQueued}} {
+		turn, found, err := store.FindHarnessTurn(ctx, check.ref)
+		if err != nil || !found || turn.State != check.state || turn.Ref.ThreadUUID != sessionUUID {
+			t.Fatalf("migration turn %s = %+v, %t, %v", check.ref.UUID, turn, found, err)
+		}
+		message, err := sessioncontract.ParseHarnessUserInput(turn.Message.LegacyEvent)
+		if err != nil || message.Text != "read" {
+			t.Fatalf("migration lost turn text: %v", err)
+		}
+	}
+}

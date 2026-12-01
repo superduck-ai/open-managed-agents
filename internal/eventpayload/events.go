@@ -85,20 +85,20 @@ func (s *Store) RestorePublic(ctx context.Context, event db.SessionEvent) (db.Se
 	return event, nil
 }
 
-func (s *Store) RestoreHarnessInput(ctx context.Context, input db.HarnessInput) (db.HarnessInputMessage, error) {
-	message := input.Message
+func (s *Store) RestoreHarnessTurn(ctx context.Context, turn db.HarnessTurn) (db.HarnessTurnMessage, error) {
+	message := turn.Message
 	if message.PayloadBlobUUID == nil && len(message.LegacyEvent) == 0 {
 		return message, nil
 	}
-	payload, err := s.restore(ctx, input.Ref.WorkspaceUUID, message.LegacyEvent, message.PayloadBlobUUID)
+	payload, err := s.restore(ctx, turn.Ref.WorkspaceUUID, message.LegacyEvent, message.PayloadBlobUUID)
 	if err != nil {
-		return db.HarnessInputMessage{}, err
+		return db.HarnessTurnMessage{}, err
 	}
 	user, err := sessioncontract.ParseHarnessUserInput(payload)
 	if err != nil {
-		return db.HarnessInputMessage{}, err
+		return db.HarnessTurnMessage{}, err
 	}
-	return db.HarnessInputMessage{Text: user.Text, Metadata: user.Metadata}, nil
+	return db.HarnessTurnMessage{Text: user.Text, Metadata: user.Metadata}, nil
 }
 
 func assistantEchoKey(raw json.RawMessage, eventType string) (requestID, source, key string, err error) {

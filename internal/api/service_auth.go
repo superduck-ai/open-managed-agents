@@ -215,6 +215,8 @@ func principalFromCodeSessionCredential(codeSession db.CodeSessionCredentialCont
 		AgentVersion:            codeSession.AgentVersion,
 		ExecutionRuntime:        codeSession.ExecutionRuntime,
 		WorkerEpoch:             codeSession.WorkerEpoch,
+		HarnessThreadUUID:       codeSession.HarnessThreadUUID,
+		HarnessTurnUUID:         codeSession.HarnessTurnUUID,
 	}
 }
 

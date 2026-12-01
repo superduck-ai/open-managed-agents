@@ -310,7 +310,7 @@ func (d *DB) CreateSessionWithEvents(ctx context.Context, input CreateSessionInp
 		}
 		created = batch.Events
 		for _, event := range created {
-			if err := enqueueHarnessInputTx(ctx, NewHarnessInputMapper(executor), session, event); err != nil {
+			if err := enqueueHarnessTurnTx(ctx, NewHarnessTurnMapper(executor), session, event); err != nil {
 				return err
 			}
 		}
@@ -520,7 +520,7 @@ func (d *DB) DeleteSession(ctx context.Context, workspaceUUID string, externalID
 			return err
 		}
 		if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
-			if err := NewHarnessInputMapper(executor).DeleteBySession(ctx, harnessInputRef(session, "")); err != nil {
+			if err := NewHarnessTurnMapper(executor).DeleteBySession(ctx, harnessTurnRef(session, "")); err != nil {
 				return err
 			}
 			return deleteHarnessConversation(ctx, executor, session)
@@ -679,6 +679,14 @@ func (d *DB) ArchiveSessionThread(ctx context.Context, workspaceUUID string, ses
 			}
 			if result.SessionTerminated {
 				if err := d.retireSessionWorkersTx(ctx, executor, &removal); err != nil {
+					return err
+				}
+			}
+		}
+		if thread.ParentThreadUUID != nil {
+			removal.ArchivedThreadUUID = thread.UUID
+			if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
+				if err := NewHarnessTurnMapper(executor).DeleteByThread(ctx, session.UUID, thread.UUID); err != nil {
 					return err
 				}
 			}

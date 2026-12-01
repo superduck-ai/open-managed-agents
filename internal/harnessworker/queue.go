@@ -3,6 +3,7 @@ package harnessworker
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -10,15 +11,40 @@ import (
 )
 
 const (
-	streamName             = "OMA_HARNESS_TASKS"
-	taskSubject            = "oma.harness.task.v1"
-	consumerName           = "oma_harness"
+	TurnsStreamName        = "OMA_HARNESS_TURNS"
+	TurnsConsumerName      = "oma_harness_turns"
+	ResumesStreamName      = "OMA_HARNESS_RESUMES"
+	ResumesConsumerName    = "oma_harness_resumes"
+	turnsSubjectPrefix     = "oma.harness.turns.v1."
+	resumesSubjectPrefix   = "oma.harness.resumes.v1."
+	turnsWildcardSubject   = turnsSubjectPrefix + ">"
+	resumesWildcardSubject = resumesSubjectPrefix + ">"
 	maxDeliveryMessageSize = 1 << 20
 )
 
 type Queue struct {
-	js       jetstream.JetStream
-	consumer jetstream.Consumer
+	js      jetstream.JetStream
+	turns   jetstream.Consumer
+	resumes jetstream.Consumer
+}
+
+type channelSpec struct {
+	stream   string
+	subject  string
+	consumer string
+}
+
+var (
+	turnsChannelSpec   = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, consumer: TurnsConsumerName}
+	resumesChannelSpec = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, consumer: ResumesConsumerName}
+)
+
+func turnSubject(sessionUUID, threadUUID string) string {
+	return turnsSubjectPrefix + sessionUUID + "." + threadUUID
+}
+
+func resumeSubject(sessionUUID, threadUUID string) string {
+	return resumesSubjectPrefix + sessionUUID + "." + threadUUID
 }
 
 func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue, error) {
@@ -26,22 +52,30 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
-	_, err = js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name: streamName, Subjects: []string{taskSubject}, Retention: jetstream.WorkQueuePolicy,
+	turns, err := provisionChannel(ctx, js, turnsChannelSpec, replicas)
+	if err != nil {
+		return nil, err
+	}
+	resumes, err := provisionChannel(ctx, js, resumesChannelSpec, replicas)
+	if err != nil {
+		return nil, err
+	}
+	return &Queue{js: js, turns: turns, resumes: resumes}, nil
+}
+
+func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelSpec, replicas int) (jetstream.Consumer, error) {
+	_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+		Name: spec.stream, Subjects: []string{spec.subject}, Retention: jetstream.WorkQueuePolicy,
 		Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, Replicas: replicas,
 		MaxBytes: 64 << 20, MaxMsgSize: maxDeliveryMessageSize, Duplicates: time.Hour,
 	})
 	if err != nil {
 		return nil, err
 	}
-	consumer, err := js.CreateOrUpdateConsumer(ctx, streamName, jetstream.ConsumerConfig{
-		Durable: consumerName, FilterSubject: taskSubject, AckPolicy: jetstream.AckExplicitPolicy,
+	return js.CreateOrUpdateConsumer(ctx, spec.stream, jetstream.ConsumerConfig{
+		Durable: spec.consumer, FilterSubject: spec.subject, AckPolicy: jetstream.AckExplicitPolicy,
 		AckWait: 45 * time.Second, MaxRequestBatch: 1, MaxDeliver: -1,
 	})
-	if err != nil {
-		return nil, err
-	}
-	return &Queue{js: js, consumer: consumer}, nil
 }
 
 func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
@@ -49,17 +83,61 @@ func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
-	consumer, err := js.Consumer(ctx, streamName, consumerName)
+	turns, err := js.Consumer(ctx, TurnsStreamName, TurnsConsumerName)
 	if err != nil {
 		return nil, err
 	}
-	return &Queue{js: js, consumer: consumer}, nil
+	resumes, err := js.Consumer(ctx, ResumesStreamName, ResumesConsumerName)
+	if err != nil {
+		return nil, err
+	}
+	return &Queue{js: js, turns: turns, resumes: resumes}, nil
 }
 
-func (q *Queue) fetchOne(ctx context.Context, wait time.Duration) (jetstream.Msg, error) {
+func (q *Queue) PurgeSession(ctx context.Context, sessionUUID string) error {
+	if q == nil || sessionUUID == "" {
+		return nil
+	}
+	return q.purgeTargets(ctx,
+		purgeTarget{TurnsStreamName, turnsSubjectPrefix + sessionUUID + ".>"},
+		purgeTarget{ResumesStreamName, resumesSubjectPrefix + sessionUUID + ".>"},
+	)
+}
+
+func (q *Queue) PurgeThread(ctx context.Context, sessionUUID, threadUUID string) error {
+	if q == nil || sessionUUID == "" || threadUUID == "" {
+		return nil
+	}
+	return q.purgeTargets(ctx,
+		purgeTarget{TurnsStreamName, turnSubject(sessionUUID, threadUUID)},
+		purgeTarget{ResumesStreamName, resumeSubject(sessionUUID, threadUUID)},
+	)
+}
+
+type purgeTarget struct {
+	stream  string
+	subject string
+}
+
+func (q *Queue) purgeTargets(ctx context.Context, targets ...purgeTarget) error {
+	var purgeErr error
+	for _, target := range targets {
+		stream, err := q.js.Stream(ctx, target.stream)
+		if err != nil {
+			purgeErr = errors.Join(purgeErr, err)
+			continue
+		}
+		if err := stream.Purge(ctx, jetstream.WithPurgeSubject(target.subject)); err != nil {
+			purgeErr = errors.Join(purgeErr, err)
+		}
+	}
+	return purgeErr
+}
+
+func fetchConsumer(ctx context.Context, consumer jetstream.Consumer, wait time.Duration) (jetstream.Msg, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	batch, err := q.consumer.Fetch(1, jetstream.FetchContext(waitCtx))
+	batch, err := consumer.Fetch(1, jetstream.FetchContext(waitCtx))
 	if err != nil {
 		return nil, err
 	}
@@ -70,4 +148,61 @@ func (q *Queue) fetchOne(ctx context.Context, wait time.Duration) (jetstream.Msg
 		return nil, nil
 	}
 	return nil, batch.Error()
+}
+
+func fetchConsumerNoWait(consumer jetstream.Consumer) (jetstream.Msg, error) {
+	batch, err := consumer.FetchNoWait(1)
+	if err != nil {
+		return nil, err
+	}
+	if message, ok := <-batch.Messages(); ok {
+		return message, nil
+	}
+	return nil, batch.Error()
+}
+
+func (q *Queue) fetchOne(ctx context.Context, wait time.Duration) (jetstream.Msg, error) {
+	for _, consumer := range []jetstream.Consumer{q.resumes, q.turns} {
+		message, err := fetchConsumerNoWait(consumer)
+		if err != nil || message != nil {
+			return message, err
+		}
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	type fetchResult struct {
+		message jetstream.Msg
+		err     error
+	}
+	results := make(chan fetchResult, 2)
+	var wg sync.WaitGroup
+	for _, consumer := range []jetstream.Consumer{q.resumes, q.turns} {
+		wg.Go(func() {
+			message, err := fetchConsumer(waitCtx, consumer, wait)
+			results <- fetchResult{message: message, err: err}
+		})
+	}
+	var winner jetstream.Msg
+	var firstErr error
+	for range 2 {
+		res := <-results
+		if res.message != nil {
+			if winner == nil {
+				winner = res.message
+				cancel()
+			} else {
+				_ = res.message.Nak()
+			}
+		} else if res.err != nil && firstErr == nil && !errors.Is(res.err, context.Canceled) {
+			firstErr = res.err
+		}
+	}
+	wg.Wait()
+	if winner != nil {
+		return winner, nil
+	}
+	if errors.Is(ctx.Err(), context.Canceled) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, ctx.Err()
+	}
+	return nil, firstErr
 }

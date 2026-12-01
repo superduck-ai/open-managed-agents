@@ -21,7 +21,7 @@ DSH 新建子线程时，必须先发布并确认 session.thread_created，让�
 
 ## Cloud Harness 执行
 
-Cloud Harness 使用同一份固定的 `subagents` 配置和 Session Thread 事件。父回合的 Worker 在同一输入内推进子线程。沙箱工具异步完成时，JetStream 投递工具结果引用以恢复当前执行。子线程提交最终报告后，Worker 继续父线程。初次委派支持独立上下文或按安全截止点继承，`send_message` 在同一子线程继续。任务顺序、权限和恢复规则见 [云端 Harness Worker](cloud-harness-worker.md#子-agent-委派)。
+Cloud Harness 使用同一份固定的 `subagents` 配置和 Session Thread 事件。父线程委派时向 `harness_turns` 写入独立子线程轮次并发布到 `OMA_HARNESS_TURNS`（`oma.harness.turns.v1.<session_uuid>.<child_thread_uuid>`）；同批次无其他未启动工具时父线程挂起为 `waiting_subagent` 并释放租约。每个子线程持有独立的 `harness_thread_state` 租约与 `worker_epoch`，可跨 Worker 并行执行并在等待沙箱工具时通过 `OMA_HARNESS_RESUMES` 恢复；所有同批次子线程返回报告或被中断后，通过 `subagent_result` 唤醒父线程继续。初次委派支持独立上下文或按安全截止点继承，`send_message` 在同一子线程继续。任务顺序、权限、并发和恢复规则见 [云端 Harness Worker](cloud-harness-worker.md#子-agent-委派)。
 
 ## 线程消息的归属与对端
 

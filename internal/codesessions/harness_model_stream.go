@@ -83,9 +83,14 @@ func (h *Handler) handleHarnessModelStream(w http.ResponseWriter, r *http.Reques
 		h.errorAdapter.Write(w, r, toolCallInputError(err))
 		return
 	}
+	if credential.HarnessTurnUUID != "" && credential.HarnessTurnUUID != turn.String() {
+		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(db.ErrWorkerEpochMismatch))
+		return
+	}
 	lease := db.HarnessTurnLease{
 		Ref: db.HarnessTurnRef{UUID: turn.String(), OrganizationUUID: credential.OrganizationUUID,
-			WorkspaceUUID: credential.WorkspaceUUID, SessionUUID: credential.PublicSessionUUID},
+			WorkspaceUUID: credential.WorkspaceUUID, SessionUUID: credential.PublicSessionUUID,
+			ThreadUUID: credential.HarnessThreadUUID},
 		CodeSessionUUID: credential.CodeSessionUUID, Epoch: credential.WorkerEpoch,
 	}
 	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxIngressBodySize))

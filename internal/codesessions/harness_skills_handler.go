@@ -50,11 +50,16 @@ func (h *Handler) harnessSkillRequestScope(w http.ResponseWriter, r *http.Reques
 		h.errorAdapter.Write(w, r, toolCallInputError(err))
 		return db.CodeSession{}, nil, "", false
 	}
+	if credential.HarnessTurnUUID != "" && credential.HarnessTurnUUID != turn.String() {
+		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(db.ErrWorkerEpochMismatch))
+		return db.CodeSession{}, nil, "", false
+	}
 	ref := db.HarnessTurnRef{
 		UUID:             turn.String(),
 		OrganizationUUID: credential.OrganizationUUID,
 		WorkspaceUUID:    credential.WorkspaceUUID,
 		SessionUUID:      credential.PublicSessionUUID,
+		ThreadUUID:       credential.HarnessThreadUUID,
 	}
 	lease := db.HarnessTurnLease{Ref: ref, CodeSessionUUID: credential.CodeSessionUUID, Epoch: credential.WorkerEpoch}
 	code, found, err := h.db.GetScopedCodeSession(r.Context(), ref.OrganizationUUID, ref.WorkspaceUUID, credential.CodeSessionExternalID)

@@ -37,6 +37,8 @@ type ChoiceResponse struct{}
 
 type ToolResultReady struct{}
 
+type SubagentResultReady struct{}
+
 type ResumeThread struct{}
 
 type AssistantMessage struct {
@@ -65,8 +67,9 @@ func (UserMessage) conversationMessage()      {}
 func (AssistantMessage) conversationMessage() {}
 func (ToolResult) conversationMessage()       {}
 
-func (ChoiceResponse) stepInput()  {}
-func (ToolResultReady) stepInput() {}
+func (ChoiceResponse) stepInput()      {}
+func (ToolResultReady) stepInput()     {}
+func (SubagentResultReady) stepInput() {}
 
 func (UserMessage) stepInput()  {}
 func (ResumeThread) stepInput() {}

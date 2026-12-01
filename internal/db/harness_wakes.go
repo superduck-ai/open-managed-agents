@@ -5,6 +5,7 @@ import "context"
 const (
 	HarnessChoiceResponse = "choice_response"
 	HarnessToolResult     = "tool_result"
+	HarnessSubagentResult = "subagent_result"
 )
 
 type HarnessWake struct {
@@ -14,6 +15,7 @@ type HarnessWake struct {
 }
 
 func (d *DB) HarnessResumeWork(ctx context.Context, ref HarnessTurnRef, kind string) (HarnessTask, bool, error) {
+	ref = ref.normalized()
 	row, found, err := NewCloudHarnessMapper(d.mapperDB).FindResumeWork(ctx, ref, kind)
 	return row.task(ref), found, err
 }
@@ -26,7 +28,13 @@ func (d *DB) ListReadyHarnessInputs(ctx context.Context, limit int) ([]HarnessWa
 	inputs := make([]HarnessWake, 0, len(rows))
 	for _, row := range rows {
 		inputs = append(inputs, HarnessWake{
-			Turn:      HarnessTurnRef{UUID: row.UUID, OrganizationUUID: row.OrganizationUUID, WorkspaceUUID: row.WorkspaceUUID, SessionUUID: row.SessionUUID},
+			Turn: HarnessTurnRef{
+				UUID:             row.UUID,
+				OrganizationUUID: row.OrganizationUUID,
+				WorkspaceUUID:    row.WorkspaceUUID,
+				SessionUUID:      row.SessionUUID,
+				ThreadUUID:       row.ThreadUUID,
+			},
 			InputUUID: row.ResumeInputUUID, Kind: row.Kind,
 		})
 	}
@@ -34,5 +42,5 @@ func (d *DB) ListReadyHarnessInputs(ctx context.Context, limit int) ([]HarnessWa
 }
 
 func (d *DB) MarkHarnessInputPublished(ctx context.Context, input HarnessWake) error {
-	return NewCloudHarnessMapper(d.mapperDB).MarkInputPublished(ctx, input.Turn, input.InputUUID)
+	return NewCloudHarnessMapper(d.mapperDB).MarkInputPublished(ctx, input.Turn.normalized(), input.InputUUID)
 }

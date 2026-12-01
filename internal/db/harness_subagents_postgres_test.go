@@ -45,7 +45,10 @@ func TestHarnessSubagentDelegatesAndResumesPostgres(t *testing.T) {
 	if _, err := store.StartHarnessSubagent(ctx, toolClaim.Lease, toolClaim.CodeSession, tool, delegation); !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("replayed activation created another thread: %v", err)
 	}
-	child := claimHarnessSubagentTask(t, store, ref, HarnessSubagentTask)
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != HarnessWaitingSubagent {
+		t.Fatalf("parent state = %q, want %q: %v", state, HarnessWaitingSubagent, err)
+	}
+	child := claimDispatchedChildTurn(t, store, tool.UUID)
 	if child.Subagent == nil || child.Subagent.Status != "running" || child.Subagent.ParentThreadUUID == nil || child.InputEventUUID != tool.UUID {
 		t.Fatalf("missing scoped child thread: %+v", child.Subagent)
 	}
@@ -61,15 +64,34 @@ func TestHarnessSubagentDelegatesAndResumesPostgres(t *testing.T) {
 	}
 	childInputTool := HarnessTool{CallID: "toolu_child_read", Name: "Read", Arguments: json.RawMessage(`{"file_path":"/tmp/example"}`)}
 	completeHarnessControlModel(t, store, child, childInputTool)
-	childTool := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	childTool := claimHarnessSubagentTask(t, store, child.Lease.Ref, HarnessToolTask)
 	if childTool.Subagent == nil || childTool.Subagent.UUID != child.Subagent.UUID {
 		t.Fatalf("child lost its thread on tool handoff: %+v", childTool.Subagent)
 	}
-	outcome := sessioncontract.HarnessToolResult{Text: "project files"}
-	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, childTool.Lease, childTool.Task.UUID, outcome, nil); err != nil {
+	scope := SandboxToolCallScope{
+		OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID, CodeSessionID: childTool.CodeSession.ExternalID,
+		ThreadID: child.Subagent.ExternalID, CallID: childTool.Task.ToolUUID, WorkerEpoch: childTool.Lease.Epoch,
+	}
+	if _, err := store.SubmitSandboxToolCall(ctx, SandboxToolCallSubmission{
+		Scope: scope, Tool: "read", Input: []byte(`{"file_path":"/tmp/example"}`), QueueTimeout: time.Minute, Timeout: time.Minute,
+	}); err != nil {
 		t.Fatal(err)
 	}
-	resumed := claimHarnessSubagentTask(t, store, ref, HarnessModelTask)
+	if err := store.ParkHarnessTool(ctx, childTool.Lease, childTool.Task.ToolUUID); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessWaitingTool {
+		t.Fatalf("child parked state = %q, want %q: %v", state, HarnessWaitingTool, err)
+	}
+	if _, err := store.CancelSandboxToolCall(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	childToolResumed := claimReadyWake(t, store, child.Lease.Ref, HarnessToolResult, HarnessToolTask)
+	outcome := sessioncontract.HarnessToolResult{Text: "project files"}
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, childToolResumed.Lease, childToolResumed.Task.UUID, outcome, nil); err != nil {
+		t.Fatal(err)
+	}
+	resumed := claimHarnessSubagentTaskWithInput(t, store, child.Lease.Ref, HarnessModelTask, childTool.Task.ToolUUID)
 	if resumed.Subagent == nil || resumed.Subagent.UUID != child.Subagent.UUID {
 		t.Fatalf("child lost its thread after tool: %+v", resumed.Subagent)
 	}
@@ -78,7 +100,10 @@ func TestHarnessSubagentDelegatesAndResumesPostgres(t *testing.T) {
 	}
 	reports := finishHarnessSubagentModel(t, store, resumed, "Found a README.")
 	assertHarnessCoordinationEvents(t, reports, "agent.thread_message_received", "agent.thread_message_sent", child.Subagent.ExternalID)
-	parentResume := claimHarnessSubagentTask(t, store, ref, HarnessModelTask)
+	if _, found, err := store.FindHarnessTurn(ctx, child.Lease.Ref); err != nil || found {
+		t.Fatalf("completed child turn was not removed from harness_turns: %t, %v", found, err)
+	}
+	parentResume := claimReadyWake(t, store, ref, HarnessSubagentResult, HarnessModelTask)
 	if parentResume.Subagent != nil || parentResume.Task.ToolUUID != tool.UUID {
 		t.Fatalf("parent did not resume its own tool call: %+v", parentResume)
 	}
@@ -89,14 +114,14 @@ func TestHarnessSubagentDelegatesAndResumesPostgres(t *testing.T) {
 	if err != nil || !found || row.Result == nil || !strings.Contains(*row.Result, "Found a README.") || row.Failed {
 		t.Fatalf("parent tool result: %+v, %v", row, err)
 	}
-	verifyHarnessFollowupFailure(t, ctx, store, parentResume, *child.Subagent, thread)
+	verifyHarnessFollowupFailure(t, ctx, store, parentResume, *child.Subagent, thread, tool.UUID)
 }
 
-func verifyHarnessFollowupFailure(t *testing.T, ctx context.Context, store *DB, parent HarnessTurnClaim, child SessionThread, thread harness.ThreadID) {
+func verifyHarnessFollowupFailure(t *testing.T, ctx context.Context, store *DB, parent HarnessTurnClaim, child SessionThread, thread harness.ThreadID, resumeInputUUID string) {
 	t.Helper()
 	ref := parent.Lease.Ref
 	completeHarnessControlModel(t, store, parent, HarnessTool{CallID: "toolu_followup", Name: "send_message", Arguments: json.RawMessage(`{}`)})
-	followup := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	followup := claimHarnessSubagentTaskWithInput(t, store, ref, HarnessToolTask, resumeInputUUID)
 	tool, err := store.ActiveHarnessTool(ctx, ref, followup.Task.UUID, followup.Lease.Epoch)
 	if err != nil {
 		t.Fatal(err)
@@ -108,10 +133,18 @@ func verifyHarnessFollowupFailure(t *testing.T, ctx context.Context, store *DB, 
 	if slices.ContainsFunc(events, func(event SessionEvent) bool { return event.EventType == "session.thread_created" }) {
 		t.Fatal("follow-up created another thread")
 	}
-	for range HarnessModelAttempts {
-		next := claimHarnessSubagentTask(t, store, ref, HarnessSubagentTask)
-		if next.Subagent == nil || next.Subagent.UUID != child.UUID {
-			t.Fatalf("follow-up changed threads: %+v", next.Subagent)
+	childClaim := claimDispatchedChildTurn(t, store, tool.UUID)
+	if childClaim.Subagent == nil || childClaim.Subagent.UUID != child.UUID {
+		t.Fatalf("follow-up changed threads: %+v", childClaim.Subagent)
+	}
+	for attempt := range HarnessModelAttempts {
+		next := childClaim
+		if attempt > 0 {
+			var err error
+			next, err = store.ClaimHarnessTurn(ctx, childClaim.Lease.Ref, HarnessTurnDelivery{}, "retry-"+uuid.NewString(), time.Now().Add(time.Minute))
+			if err != nil || next.State != "running" {
+				t.Fatalf("retry child attempt %d: %+v, %v", attempt, next, err)
+			}
 		}
 		if _, err := store.RecordHarnessModelEvents(ctx, next.Lease, next.CodeSession, HarnessModelStart, nil, nil); err != nil {
 			t.Fatal(err)
@@ -120,7 +153,7 @@ func verifyHarnessFollowupFailure(t *testing.T, ctx context.Context, store *DB, 
 			t.Fatal(err)
 		}
 	}
-	next := claimHarnessSubagentTask(t, store, ref, HarnessModelTask)
+	next := claimReadyWake(t, store, ref, HarnessSubagentResult, HarnessModelTask)
 	if next.Subagent != nil || next.Task.ToolUUID != tool.UUID {
 		t.Fatalf("child failure did not resume parent: %+v", next)
 	}
@@ -134,14 +167,158 @@ func verifyHarnessFollowupFailure(t *testing.T, ctx context.Context, store *DB, 
 	}
 }
 
+func TestHarnessParallelSubagentsFanInAndIndependentLeasesPostgres(t *testing.T) {
+	ctx, database, store, parent := newHarnessControlTurn(t)
+	execClaimTest(t, ctx, database, `INSERT INTO organizations (uuid, name) VALUES ($1, 'Claim Org') ON CONFLICT DO NOTHING`, claimTestOrganization)
+	execClaimTest(t, ctx, database, `INSERT INTO workspaces (uuid, external_id, organization_uuid, name) VALUES ($1, 'ws_claim', $2, 'Claim Workspace') ON CONFLICT DO NOTHING`, claimTestWorkspace, claimTestOrganization)
+	ref := parent.Lease.Ref
+	callA := harness.ToolCall{ID: "toolu_sub_a", Name: "subagent", Arguments: `{"description":"Alpha","prompt":"Inspect A"}`}
+	callB := harness.ToolCall{ID: "toolu_sub_b", Name: "subagent", Arguments: `{"description":"Beta","prompt":"Inspect B"}`}
+	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		UserText: "Run two subagents",
+		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{callA, callB}},
+		Pending:  harness.ToolWork{Calls: []harness.ToolCall{callA, callB}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	claimA := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	toolA, err := store.ActiveHarnessTool(ctx, ref, claimA.Task.UUID, claimA.Lease.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartHarnessSubagent(ctx, claimA.Lease, claimA.CodeSession, toolA, HarnessDelegation{
+		AgentSnapshot: json.RawMessage(`{"type":"inline","name":"Alpha"}`), Prompt: "Inspect A",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claimB := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	toolB, err := store.ActiveHarnessTool(ctx, ref, claimB.Task.UUID, claimB.Lease.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartHarnessSubagent(ctx, claimB.Lease, claimB.CodeSession, toolB, HarnessDelegation{
+		AgentSnapshot: json.RawMessage(`{"type":"inline","name":"Beta"}`), Prompt: "Inspect B",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != HarnessWaitingSubagent {
+		t.Fatalf("parent state = %q, want %q: %v", state, HarnessWaitingSubagent, err)
+	}
+
+	tokenHashA := "child-lease-hash-a-" + uuid.NewString()
+	tokenHashB := "child-lease-hash-b-" + uuid.NewString()
+	childA := claimDispatchedChildTurnWithHash(t, store, toolA.UUID, tokenHashA)
+	childB := claimDispatchedChildTurnWithHash(t, store, toolB.UUID, tokenHashB)
+	credA, err := store.GetCodeSessionByOAuthAccessTokenHash(ctx, tokenHashA)
+	if err != nil || credA.HarnessThreadUUID != childA.Subagent.UUID || credA.HarnessTurnUUID != toolA.UUID || credA.WorkerEpoch != childA.Lease.Epoch {
+		t.Fatalf("child A lease credential = %+v, %v", credA, err)
+	}
+	credB, err := store.GetCodeSessionByOAuthAccessTokenHash(ctx, tokenHashB)
+	if err != nil || credB.HarnessThreadUUID != childB.Subagent.UUID || credB.HarnessTurnUUID != toolB.UUID || credB.WorkerEpoch != childB.Lease.Epoch {
+		t.Fatalf("child B lease credential = %+v, %v", credB, err)
+	}
+
+	finishHarnessSubagentModel(t, store, childA, "Report A")
+	if _, err := store.GetCodeSessionByOAuthAccessTokenHash(ctx, tokenHashA); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("completed child A lease token remained valid: %v", err)
+	}
+	if _, err := store.GetCodeSessionByOAuthAccessTokenHash(ctx, tokenHashB); err != nil {
+		t.Fatalf("completing child A revoked child B lease token: %v", err)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != HarnessWaitingSubagent {
+		t.Fatalf("parent woke before second subagent finished: %q, %v", state, err)
+	}
+	if wakes, err := store.ListReadyHarnessInputs(ctx, 64); err != nil || len(wakes) != 0 {
+		t.Fatalf("unexpected early parent wake: %+v, %v", wakes, err)
+	}
+
+	finishHarnessSubagentModel(t, store, childB, "Report B")
+	parentResume := claimReadyWake(t, store, ref, HarnessSubagentResult, HarnessModelTask)
+	if parentResume.Subagent != nil {
+		t.Fatalf("expected root parent claim, got child %+v", parentResume.Subagent)
+	}
+	tools, err := store.ListHarnessTools(ctx, ref)
+	if err != nil || len(tools) != 2 || tools[0].Result == nil || tools[1].Result == nil {
+		t.Fatalf("parent batch results incomplete: %+v, %v", tools, err)
+	}
+}
+
+func claimDispatchedChildTurn(t *testing.T, store *DB, toolUUID string) HarnessTurnClaim {
+	t.Helper()
+	return claimDispatchedChildTurnWithHash(t, store, toolUUID, "child-hash-"+uuid.NewString())
+}
+
+func claimDispatchedChildTurnWithHash(t *testing.T, store *DB, toolUUID, tokenHash string) HarnessTurnClaim {
+	t.Helper()
+	ctx := t.Context()
+	turns, err := store.ListDispatchableHarnessTurns(ctx, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, turn := range turns {
+		if turn.Ref.UUID == toolUUID && turn.Ref.ThreadUUID != turn.Ref.SessionUUID {
+			if err := store.MarkHarnessTurnPublished(ctx, turn.Ref); err != nil {
+				t.Fatal(err)
+			}
+			claim, err := store.ClaimHarnessTurn(ctx, turn.Ref, HarnessTurnDelivery{}, tokenHash, time.Now().Add(time.Minute))
+			if err != nil || claim.State != "running" {
+				t.Fatalf("claim child turn %+v: %+v, %v", turn.Ref, claim, err)
+			}
+			return claim
+		}
+	}
+	t.Fatalf("no dispatchable child turn found for tool %s in %+v", toolUUID, turns)
+	return HarnessTurnClaim{}
+}
+
+func claimReadyWake(t *testing.T, store *DB, targetRef HarnessTurnRef, wakeKind, wantTaskKind string) HarnessTurnClaim {
+	t.Helper()
+	ctx := t.Context()
+	wakes, err := store.ListReadyHarnessInputs(ctx, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wake := range wakes {
+		if wake.Turn.SessionUUID == targetRef.SessionUUID && wake.Turn.EffectiveThreadUUID() == targetRef.EffectiveThreadUUID() && wake.Kind == wakeKind {
+			if err := store.MarkHarnessInputPublished(ctx, wake); err != nil {
+				t.Fatal(err)
+			}
+			resumeRef := wake.Turn
+			resumeRef.UUID = wake.InputUUID
+			task, found, err := store.HarnessResumeWork(ctx, resumeRef, wakeKind)
+			if err != nil || !found || task.Kind != wantTaskKind {
+				t.Fatalf("HarnessResumeWork = %+v, %t, %v (want %s)", task, found, err, wantTaskKind)
+			}
+			claim, err := store.ClaimHarnessTurn(ctx, task.Ref, HarnessTurnDelivery{
+				InputUUID: wake.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind,
+			}, "resume-"+uuid.NewString(), time.Now().Add(time.Minute))
+			if err != nil || claim.State != "running" {
+				t.Fatalf("claim resumed turn: %+v, %v", claim, err)
+			}
+			return claim
+		}
+	}
+	t.Fatalf("no ready %s wake found for %+v in %+v", wakeKind, targetRef, wakes)
+	return HarnessTurnClaim{}
+}
+
 func claimHarnessSubagentTask(t *testing.T, store *DB, ref HarnessTurnRef, kind string) HarnessTurnClaim {
+	t.Helper()
+	return claimHarnessSubagentTaskWithInput(t, store, ref, kind, "")
+}
+
+func claimHarnessSubagentTaskWithInput(t *testing.T, store *DB, ref HarnessTurnRef, kind, inputUUID string) HarnessTurnClaim {
 	t.Helper()
 	ctx := t.Context()
 	task, _, err := store.HarnessTurnTask(ctx, ref)
 	if err != nil || task.Kind != kind {
 		t.Fatalf("current task = %+v, want %s: %v", task, kind, err)
 	}
-	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, uuid.NewString(), time.Now().Add(time.Minute))
+	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: inputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, uuid.NewString(), time.Now().Add(time.Minute))
 	if err != nil || claim.State != "running" {
 		t.Fatalf("claim task %s: %+v, %v", task.UUID, claim, err)
 	}
@@ -203,7 +380,7 @@ func TestHarnessSubagentInheritsOnlySettledParentHistoryPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child := claimHarnessSubagentTask(t, store, ref, HarnessSubagentTask)
+	child := claimDispatchedChildTurn(t, store, tool.UUID)
 	if child.Subagent == nil {
 		t.Fatal("child execution thread is missing")
 	}
@@ -239,14 +416,24 @@ func TestHarnessSubagentAdvancesToNextToolInBatchPostgres(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	child := claimHarnessSubagentTask(t, store, ref, HarnessSubagentTask)
-	finishHarnessSubagentModel(t, store, child, "Child report.")
 	nextToolClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
 	if nextToolClaim.Subagent != nil {
-		t.Fatalf("expected parent tool task after subagent, got child %+v", nextToolClaim.Subagent)
+		t.Fatalf("expected parent tool task concurrently with subagent, got child %+v", nextToolClaim.Subagent)
 	}
 	siblingTool, err := store.ActiveHarnessTool(ctx, ref, nextToolClaim.Task.UUID, nextToolClaim.Lease.Epoch)
 	if err != nil || siblingTool.CallID != string(readCall.ID) {
 		t.Fatalf("sibling tool = %+v, %v", siblingTool, err)
+	}
+	child := claimDispatchedChildTurn(t, store, delegateTool.UUID)
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, nextToolClaim.Lease, nextToolClaim.Task.UUID, sessioncontract.HarnessToolResult{Text: "file-data"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != HarnessWaitingSubagent {
+		t.Fatalf("parent state after sibling finished while child still running = %q, want %q: %v", state, HarnessWaitingSubagent, err)
+	}
+	finishHarnessSubagentModel(t, store, child, "Child report.")
+	parentResume := claimReadyWake(t, store, ref, HarnessSubagentResult, HarnessModelTask)
+	if parentResume.Subagent != nil {
+		t.Fatalf("expected parent resume after child report, got %+v", parentResume.Subagent)
 	}
 }

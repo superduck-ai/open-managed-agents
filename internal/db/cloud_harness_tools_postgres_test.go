@@ -68,7 +68,7 @@ func TestHarnessToolTaskCheckpointPostgres(t *testing.T) {
 		}
 	}
 	call, err := store.ClaimHarnessTurn(ctx, ref, toolDelivery, "tool-hash", until)
-	if err != nil || len(call.LegacyInput) != 0 {
+	if err != nil {
 		t.Fatalf("claim tool delivery = %+v, %v", call.Task, err)
 	}
 	if _, err := store.ActiveHarnessTool(ctx, ref, call.Task.UUID, initial.Lease.Epoch); !errors.Is(err, ErrNotFound) {
@@ -92,7 +92,7 @@ func TestHarnessToolTaskCheckpointPostgres(t *testing.T) {
 	}
 	modelDelivery := HarnessTurnDelivery{TaskUUID: staleTool.Task.UUID, ToolUUID: tool.UUID, Kind: HarnessModelTask}
 	continuation, err := store.ClaimHarnessTurn(ctx, ref, modelDelivery, "next-model-hash", until)
-	if err != nil || len(continuation.LegacyInput) != 0 {
+	if err != nil {
 		t.Fatalf("claim model delivery = %+v, %v", continuation.Task, err)
 	}
 	tools, err := store.ListHarnessTools(ctx, ref)
@@ -310,7 +310,7 @@ func seedHarnessToolInput(t *testing.T, database *sql.DB, sessionUUID, sessionID
 
 func appendHarnessTestInput(t *testing.T, store *DB, sessionUUID, sessionID, eventID string) HarnessTurnRef {
 	t.Helper()
-	ref := HarnessTurnRef{UUID: uuid.NewString(), OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: sessionUUID}
+	ref := HarnessTurnRef{UUID: uuid.NewString(), OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: sessionUUID, ThreadUUID: sessionUUID}
 	if _, err := store.AppendSessionUserEvents(t.Context(), ref.WorkspaceUUID, sessionID, []SessionEvent{{
 		UUID: ref.UUID, ExternalID: eventID, EventType: "user.message", CreatedAt: time.Now().UTC(),
 		Payload: json.RawMessage(`{"content":[{"type":"text","text":"read"}]}`),

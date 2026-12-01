@@ -21,28 +21,43 @@ type HarnessTurnRef struct {
 	OrganizationUUID string `json:"organization_uuid"`
 	WorkspaceUUID    string `json:"workspace_uuid"`
 	SessionUUID      string `json:"session_uuid"`
+	ThreadUUID       string `json:"thread_uuid,omitempty"`
+}
+
+func (r HarnessTurnRef) EffectiveThreadUUID() string {
+	if r.ThreadUUID != "" {
+		return r.ThreadUUID
+	}
+	return r.SessionUUID
+}
+
+func (r HarnessTurnRef) normalized() HarnessTurnRef {
+	r.ThreadUUID = r.EffectiveThreadUUID()
+	return r
 }
 
 type HarnessTurnLease struct {
-	Ref                HarnessTurnRef
-	CodeSessionUUID    string
-	Epoch              int64
-	DelegationToolUUID string
+	Ref             HarnessTurnRef
+	CodeSessionUUID string
+	Epoch           int64
+}
+
+func (l HarnessTurnLease) normalized() HarnessTurnLease {
+	l.Ref = l.Ref.normalized()
+	return l
 }
 
 type HarnessTurnDelivery struct {
-	InputUUID   string
-	TaskUUID    string
-	ToolUUID    string
-	Kind        string
-	LegacyInput bool
+	InputUUID string
+	TaskUUID  string
+	ToolUUID  string
+	Kind      string
 }
 
 type HarnessTurnClaim struct {
 	Lease          HarnessTurnLease
 	CodeSession    CodeSession
 	State          string
-	LegacyInput    json.RawMessage
 	InputEventUUID string
 	Subagent       *SessionThread
 	Task           HarnessTask
@@ -68,13 +83,27 @@ type HarnessModelCompletion struct {
 	CompactionSummary   string
 }
 
+func (r harnessTurnRow) isChild() bool {
+	return r.ThreadUUID != r.SessionUUID
+}
+
 func (r harnessTurnRow) reference(scope HarnessTurnRef) HarnessTurnRef {
-	return HarnessTurnRef{UUID: r.UUID, OrganizationUUID: scope.OrganizationUUID, WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: r.SessionUUID}
+	threadUUID := r.ThreadUUID
+	if threadUUID == "" {
+		threadUUID = scope.EffectiveThreadUUID()
+	}
+	return HarnessTurnRef{
+		UUID:             r.UUID,
+		OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID:    scope.WorkspaceUUID,
+		SessionUUID:      r.SessionUUID,
+		ThreadUUID:       threadUUID,
+	}
 }
 
 func (r harnessTurnRow) active() bool {
 	switch r.State {
-	case "pending", "running", HarnessWaitingChoice, HarnessWaitingTool:
+	case "pending", "running", HarnessWaitingChoice, HarnessWaitingTool, HarnessWaitingSubagent:
 		return true
 	default:
 		return false
@@ -82,7 +111,7 @@ func (r harnessTurnRow) active() bool {
 }
 
 func (d *DB) HarnessTurnState(ctx context.Context, ref HarnessTurnRef) (string, error) {
-	turn, found, err := NewCloudHarnessMapper(d.mapperDB).Find(ctx, ref)
+	turn, found, err := NewCloudHarnessMapper(d.mapperDB).Find(ctx, ref.normalized())
 	if err == nil && !found {
 		err = ErrNotFound
 	}
@@ -90,6 +119,7 @@ func (d *DB) HarnessTurnState(ctx context.Context, ref HarnessTurnRef) (string, 
 }
 
 func (d *DB) ClaimHarnessTurn(ctx context.Context, ref HarnessTurnRef, delivery HarnessTurnDelivery, tokenHash string, leaseUntil time.Time) (HarnessTurnClaim, error) {
+	ref = ref.normalized()
 	session, found, err := d.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
 	if err != nil {
 		return HarnessTurnClaim{}, err
@@ -118,11 +148,11 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		return HarnessTurnClaim{}, err
 	}
 	mapper := NewCloudHarnessMapper(executor)
-	row, err := lockHarnessDelivery(ctx, mapper, NewHarnessInputMapper(executor), ref, delivery)
+	row, err := lockHarnessDelivery(ctx, mapper, NewHarnessTurnMapper(executor), ref.normalized(), delivery)
 	if err != nil {
 		return HarnessTurnClaim{}, err
 	}
-	if row.State == "completed" || row.State == "failed" || row.State == HarnessWaitingChoice || row.State == HarnessInterrupted {
+	if row.State == "completed" || row.State == "failed" || row.State == HarnessWaitingChoice || row.State == HarnessWaitingSubagent || row.State == HarnessInterrupted {
 		return HarnessTurnClaim{State: row.State}, nil
 	}
 	if row.ResumeInputUUID != nil && delivery.InputUUID != *row.ResumeInputUUID {
@@ -143,14 +173,6 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	if err != nil {
 		return HarnessTurnClaim{}, err
 	}
-	var legacyInput json.RawMessage
-	if delivery.LegacyInput {
-		input, err := NewSessionEventMapper(executor).FindByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID, row.InputEventUUID)
-		if err != nil {
-			return HarnessTurnClaim{}, mapNoRows(err)
-		}
-		legacyInput = input.Payload
-	}
 	epoch, err := mapper.GrantModelLease(ctx, harnessClaimParams{
 		Ref: ref, CodeSessionUUID: code.UUID, TokenHash: tokenHash, LeaseUntil: leaseUntil,
 	})
@@ -161,9 +183,6 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		return HarnessTurnClaim{}, err
 	}
 	lease := HarnessTurnLease{Ref: ref, CodeSessionUUID: code.UUID, Epoch: epoch}
-	if row.DelegationToolUUID != nil {
-		lease.DelegationToolUUID = *row.DelegationToolUUID
-	}
 	subagent, err := harnessSubagentThread(ctx, executor, ref, row)
 	if err != nil {
 		return HarnessTurnClaim{}, err
@@ -175,10 +194,10 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	if _, err := NewHarnessConversationMapper(executor).EnsureRoot(ctx, harnessRootKey(ref)); err != nil {
 		return HarnessTurnClaim{}, err
 	}
-	return HarnessTurnClaim{Lease: lease, CodeSession: code.session(), State: "running", LegacyInput: legacyInput, InputEventUUID: row.historyInputID(), Subagent: subagent, Task: task}, nil
+	return HarnessTurnClaim{Lease: lease, CodeSession: code.session(), State: "running", InputEventUUID: row.historyInputID(), Subagent: subagent, Task: task}, nil
 }
 
-func lockHarnessDelivery(ctx context.Context, mapper CloudHarnessMapper, inputs HarnessInputMapper, ref HarnessTurnRef, delivery HarnessTurnDelivery) (harnessTurnRow, error) {
+func lockHarnessDelivery(ctx context.Context, mapper CloudHarnessMapper, turns HarnessTurnMapper, ref HarnessTurnRef, delivery HarnessTurnDelivery) (harnessTurnRow, error) {
 	current, found, err := mapper.LockCurrentTurn(ctx, ref)
 	if err != nil || found && current.UUID == ref.UUID {
 		return current, err
@@ -187,7 +206,7 @@ func lockHarnessDelivery(ctx context.Context, mapper CloudHarnessMapper, inputs 
 		return harnessTurnRow{}, ErrNotFound
 	}
 	if !current.active() {
-		first, pending, err := inputs.FindFirstPendingInput(ctx, ref)
+		first, pending, err := turns.FindFirstPending(ctx, ref)
 		if err != nil {
 			return harnessTurnRow{}, err
 		}
@@ -199,14 +218,14 @@ func lockHarnessDelivery(ctx context.Context, mapper CloudHarnessMapper, inputs 
 			if err != nil {
 				return harnessTurnRow{}, mapNoRows(err)
 			}
-			return row, requireHarnessLease(inputs.SetQueuedState(ctx, ref, harnessInputClaimed))
+			return row, requireHarnessLease(turns.SetQueuedState(ctx, ref, harnessTurnClaimed))
 		}
 	}
-	input, found, err := inputs.Find(ctx, ref)
+	turn, found, err := turns.Find(ctx, ref)
 	if err != nil {
 		return harnessTurnRow{}, err
 	}
-	if found && input.State == harnessInputQueued {
+	if found && turn.State == harnessTurnQueued {
 		return harnessTurnRow{}, ErrWorkerEpochMismatch
 	}
 	return harnessTurnRow{}, ErrNotFound
@@ -218,6 +237,7 @@ func harnessSessionMatches(session Session, ref HarnessTurnRef) bool {
 }
 
 func (d *DB) RenewHarnessTurn(ctx context.Context, lease HarnessTurnLease, leaseUntil time.Time) error {
+	lease = lease.normalized()
 	params := harnessLeaseParams{Lease: lease, LeaseUntil: leaseUntil}
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewCloudHarnessMapper(executor)
@@ -229,6 +249,7 @@ func (d *DB) RenewHarnessTurn(ctx context.Context, lease HarnessTurnLease, lease
 }
 
 func (d *DB) ReleaseHarnessTurn(ctx context.Context, lease HarnessTurnLease) error {
+	lease = lease.normalized()
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewCloudHarnessMapper(executor)
 		if err := mapper.RevokeModelLease(ctx, lease); err != nil {
@@ -246,6 +267,7 @@ func requireHarnessLease(count int64, err error) error {
 }
 
 func (d *DB) RecordHarnessModelEvents(ctx context.Context, lease HarnessTurnLease, codeSession CodeSession, phase HarnessModelPhase, events []SessionEvent, completion *HarnessModelCompletion) ([]SessionEvent, error) {
+	lease = lease.normalized()
 	var stored []SessionEvent
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		var txErr error
@@ -288,7 +310,7 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 	}
 
 	var confirmed []SessionEvent
-	if phase == HarnessModelStart && row.TaskKind == "" {
+	if phase == HarnessModelStart && row.TaskKind == "" && !row.isChild() {
 		confirmed, err = confirmHarnessModelInputTx(ctx, executor, session, row, events)
 		if err != nil {
 			return nil, err
@@ -313,7 +335,7 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 			return resultEvents, err
 		}
 	}
-	if row.SubagentThreadUUID != nil && (phase == HarnessModelEnd || row.Attempts >= HarnessModelAttempts) {
+	if row.isChild() && (phase == HarnessModelEnd || row.Attempts >= HarnessModelAttempts) {
 		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, completion)
 		return append(batch.Events, extra...), err
 	}
@@ -326,28 +348,31 @@ func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, s
 		return false, nil, err
 	}
 	mapper := NewCloudHarnessMapper(executor)
-	shouldCompact := completion.Compact && row.canAutoCompact(false)
+	shouldCompact := completion.Compact && row.canAutoCompact()
 	switch completion.Pending.(type) {
 	case harness.UserChoiceWork, harness.ApprovalWork:
-		if err := markHarnessCompactAfterToolsTx(ctx, mapper, lease, row, shouldCompact, completion.PreCompactionTokens); err != nil {
+		if row.isChild() {
+			return false, nil, ErrInvalidState
+		}
+		if err := markHarnessCompactAfterToolsTx(ctx, mapper, lease, shouldCompact, completion.PreCompactionTokens); err != nil {
 			return false, nil, err
 		}
-		waiting, err := parkHarnessChoiceTx(ctx, executor, session, codeSession, lease, row, tools, stored)
+		waiting, err := parkHarnessChoiceTx(ctx, executor, session, codeSession, lease, tools, stored)
 		return true, append(stored, waiting...), err
 	case harness.ToolWork:
-		if err := markHarnessCompactAfterToolsTx(ctx, mapper, lease, row, shouldCompact, completion.PreCompactionTokens); err != nil {
+		if err := markHarnessCompactAfterToolsTx(ctx, mapper, lease, shouldCompact, completion.PreCompactionTokens); err != nil {
 			return false, nil, err
 		}
-		return true, stored, checkpointHarnessTool(ctx, mapper, lease, row, tools[0], "pending")
+		return true, stored, checkpointHarnessTool(ctx, mapper, lease, tools[0], "pending")
 	}
 	if !shouldCompact {
 		return false, nil, nil
 	}
-	if row.SubagentThreadUUID == nil && !slices.ContainsFunc(stored, func(event SessionEvent) bool { return event.EventType == "agent.message" }) {
+	if !row.isChild() && !slices.ContainsFunc(stored, func(event SessionEvent) bool { return event.EventType == "agent.message" }) {
 		return false, nil, ErrInvalidState
 	}
 	report := ""
-	if row.SubagentThreadUUID != nil {
+	if row.isChild() {
 		report = completion.Message.Text
 	}
 	err = startHarnessCompactionTx(ctx, mapper, harnessStartCompactionParams{
@@ -356,19 +381,16 @@ func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, s
 		CompactContinue:     false,
 		PreCompactionTokens: completion.PreCompactionTokens,
 		Report:              report,
-		Subagent:            row.SubagentThreadUUID != nil,
-		SubagentThreadUUID:  row.SubagentThreadUUID,
-		DelegationToolUUID:  row.DelegationToolUUID,
 	})
 	return true, stored, err
 }
 
-func markHarnessCompactAfterToolsTx(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, row harnessTurnRow, shouldCompact bool, tokens int64) error {
+func markHarnessCompactAfterToolsTx(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, shouldCompact bool, tokens int64) error {
 	if !shouldCompact {
 		return nil
 	}
 	return requireHarnessLease(mapper.MarkCompactAfterTools(ctx, harnessCompactionMarkParams{
-		Lease: lease, Subagent: row.SubagentThreadUUID != nil, PreCompactionTokens: tokens,
+		Lease: lease, PreCompactionTokens: tokens,
 	}))
 }
 
@@ -412,13 +434,16 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	if stopReason == "" {
 		return stored, nil
 	}
-	settled, err := settleHarnessInputTx(ctx, executor, session, row.InputEventUUID, stopReason)
+	settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, stopReason)
 	return append(stored, settled...), err
 }
 
-func settleHarnessInputTx(ctx context.Context, executor yourbatis.Executor, session Session, inputUUID, stopReason string) ([]SessionEvent, error) {
+func settleHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, turnUUID, stopReason string) ([]SessionEvent, error) {
+	if err := NewHarnessTurnMapper(executor).Delete(ctx, harnessTurnRef(session, turnUUID)); err != nil {
+		return nil, err
+	}
 	mapper := NewSessionEventMapper(executor)
-	input, err := mapper.FindByUUID(ctx, session.WorkspaceUUID, session.UUID, inputUUID)
+	input, err := mapper.FindByUUID(ctx, session.WorkspaceUUID, session.UUID, turnUUID)
 	if err != nil {
 		return nil, err
 	}

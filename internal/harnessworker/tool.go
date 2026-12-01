@@ -45,14 +45,8 @@ func continuationFromTools(toolUUID string, tools []db.HarnessTool) (toolBatchCo
 		return toolBatchContinuation{}, errors.New("harness tool result is missing")
 	}
 	anchor := tools[index]
-	scope := delegationID(anchor)
 	var batch []db.HarnessTool
-	toolCount := 0
 	for _, tool := range tools {
-		if delegationID(tool) != scope {
-			continue
-		}
-		toolCount++
 		if anchor.MessageID != "" {
 			if tool.MessageID == anchor.MessageID {
 				batch = append(batch, tool)
@@ -72,7 +66,7 @@ func continuationFromTools(toolUUID string, tools []db.HarnessTool) (toolBatchCo
 			Result:   cloudharness.ToolResult{CallID: cloudharness.ToolCallID(tool.CallID), Text: *tool.Result, Failed: tool.Failed},
 		})
 	}
-	return toolBatchContinuation{Results: results, ToolCount: toolCount}, nil
+	return toolBatchContinuation{Results: results, ToolCount: len(tools)}, nil
 }
 
 func (c toolBatchContinuation) stepInputs(threadID string) []cloudharness.StepInput {
@@ -84,13 +78,6 @@ func (c toolBatchContinuation) stepInputs(threadID string) []cloudharness.StepIn
 		})
 	}
 	return inputs
-}
-
-func delegationID(tool db.HarnessTool) string {
-	if tool.DelegationToolUUID == nil {
-		return ""
-	}
-	return *tool.DelegationToolUUID
 }
 
 func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) (db.Session, error) {

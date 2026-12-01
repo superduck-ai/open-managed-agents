@@ -22,6 +22,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 	"github.com/superduck-ai/open-managed-agents/internal/workerevents"
 )
 
@@ -257,9 +258,8 @@ func (b *archivePurgeBroker) PurgeSession(ctx context.Context, id string) error 
 	return b.Broker.PurgeSession(ctx, id)
 }
 
-func newSessionCleanupFixture(t *testing.T) *sessionCleanupFixture {
+func sessionCleanupNATS(t *testing.T) *nats.Conn {
 	t.Helper()
-	app := newPayloadIntegrationApp(t, newFakeStore("archive-consumers"))
 	srv, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir(), NoLog: true})
 	if err != nil {
 		t.Fatal(err)
@@ -274,6 +274,13 @@ func newSessionCleanupFixture(t *testing.T) *sessionCleanupFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(connection.Close)
+	return connection
+}
+
+func newSessionCleanupFixture(t *testing.T) *sessionCleanupFixture {
+	t.Helper()
+	app := newPayloadIntegrationApp(t, newFakeStore("archive-consumers"))
+	connection := sessionCleanupNATS(t)
 	broker, err := workerevents.NewJetStream(t.Context(), connection, config.WorkerEventStreamConfig{ConsumerInactiveThreshold: 5 * time.Minute, Replicas: 1, MaxBytes: 1 << 24, MaxMsgSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -476,6 +483,97 @@ func TestSessionRetirementReclaimsLateSubscriptions(t *testing.T) {
 	}
 }
 
+func createIdleChildThread(t *testing.T, app *testApp, primary db.SessionThread) db.SessionThread {
+	t.Helper()
+	child := primary
+	child.UUID = uuid.NewV4().String()
+	child.ExternalID = "sthread_child"
+	child.ParentThreadUUID = &primary.UUID
+	child.ParentThreadExternalID = &primary.ExternalID
+	child.Status = "idle"
+	child, err := app.db.CreateSessionThreadIfAbsent(t.Context(), child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return child
+}
+
+func TestChildThreadArchiveKeepsPublishedHarnessTurn(t *testing.T) {
+	ctx := t.Context()
+	app := newPayloadIntegrationApp(t, newFakeStore("archive-harness-turn"))
+	conn := sessionCleanupNATS(t)
+	queue, err := harnessworker.Provision(ctx, conn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := app.cfg
+	cfg.EnvironmentRunner.CloudHarness = true
+	app.server.Close()
+	app.server = httptest.NewServer(api.NewServer(api.ServerDeps{
+		Config: cfg, DB: app.db, ObjectStore: app.store, CodeSessionCredentials: app.credentials,
+		HarnessInputSender: queue.InputSender, HarnessSessionPurger: queue.PurgeSession,
+	}))
+	app.baseURL = app.server.URL
+	app.client = app.server.Client()
+
+	agent := createAgent(t, app, `{"model":"claude-opus-4-6","name":"archive-harness-turn"}`)
+	env := createEnvironment(t, app, `{"name":"archive-harness-turn","config":{"type":"cloud"}}`)
+	session := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(env.ID)+`}`)
+	primary, found, err := app.db.GetPrimarySessionThread(ctx, defaultWorkspaceUUID(t, app), session.ID)
+	if err != nil || !found {
+		t.Fatalf("load primary thread: found=%t err=%v", found, err)
+	}
+	child := createIdleChildThread(t, app, primary)
+	environment, err := app.db.GetEnvironment(ctx, primary.WorkspaceUUID, env.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = app.db.CreateCodeSession(ctx, db.CreateCodeSessionInput{
+		ExternalID: "cse_archive", OrganizationUUID: primary.OrganizationUUID, WorkspaceUUID: primary.WorkspaceUUID,
+		SessionUUID: primary.SessionUUID, SessionExternalID: session.ID, EnvironmentUUID: environment.UUID,
+		EnvironmentExternalID: env.ID, Status: "active", Metadata: []byte(`{"config":{"worker_transport":"cloud_harness"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendSessionEvents(t, app, session.ID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"pending root turn"}]}]}`, defaultTestKey)
+	var turnUUID string
+	if err := app.pool.QueryRow(ctx, `SELECT turn_uuid FROM harness_turns WHERE session_uuid = $1 AND state = 'queued' AND published_at IS NOT NULL`, primary.SessionUUID).Scan(&turnUUID); err != nil {
+		t.Fatalf("load published root turn: %v", err)
+	}
+
+	archiveSessionThread(t, app, session.ID, child.ExternalID)
+	archiveSessionThread(t, app, session.ID, child.ExternalID)
+	js, err := jetstream.New(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := js.Consumer(ctx, harnessworker.TurnsStreamName, harnessworker.TurnsConsumerName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := consumer.FetchNoWait(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, ok := <-batch.Messages()
+	if !ok {
+		t.Fatalf("root turn missing after child archive: %v", batch.Error())
+	}
+	if got := msg.Headers().Get(nats.MsgIdHdr); got != turnUUID {
+		t.Fatalf("delivered turn %q, want %q", got, turnUUID)
+	}
+	deleteSession(t, app, session.ID)
+	stream, err := js.Stream(ctx, harnessworker.TurnsStreamName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil || info.State.Msgs != 0 {
+		t.Fatalf("whole-session deletion retained root turn: info=%+v err=%v", info, err)
+	}
+}
+
 func TestChildThreadArchiveKeepsSessionConsumers(t *testing.T) {
 	f := newSessionCleanupFixture(t)
 	worker, epoch := newPayloadIntegrationSession(t, f.app)
@@ -483,16 +581,7 @@ func TestChildThreadArchiveKeepsSessionConsumers(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("primary: %v", err)
 	}
-	child := primary
-	child.UUID = uuid.NewV4().String()
-	child.ExternalID = "sthread_child"
-	child.ParentThreadUUID = &primary.UUID
-	child.ParentThreadExternalID = &primary.ExternalID
-	child.Status = "idle"
-	child, err = f.app.db.CreateSessionThreadIfAbsent(t.Context(), child)
-	if err != nil {
-		t.Fatal(err)
-	}
+	child := createIdleChildThread(t, f.app, primary)
 	f.seedConsumer(t, worker.ExternalID)
 	if _, _, _, err := f.app.db.ArchiveSessionThread(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID, child.ExternalID); err != nil {
 		t.Fatal(err)

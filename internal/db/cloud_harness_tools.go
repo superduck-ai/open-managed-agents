@@ -21,6 +21,7 @@ const (
 	HarnessMaxCompactions         = 3
 	HarnessWaitingChoice          = "waiting_choice"
 	HarnessWaitingTool            = "waiting_tool"
+	HarnessWaitingSubagent        = "waiting_subagent"
 	HarnessInterrupted            = "interrupted"
 )
 
@@ -32,6 +33,7 @@ type HarnessTask struct {
 }
 
 func (d *DB) ParkHarnessTool(ctx context.Context, lease HarnessTurnLease, toolUUID string) error {
+	lease = lease.normalized()
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewCloudHarnessMapper(executor)
 		if _, err := mapper.LockModelLease(ctx, lease); err != nil {
@@ -59,7 +61,7 @@ type HarnessTool struct {
 	Arguments          json.RawMessage
 	Result             *string
 	Failed             bool
-	DelegationToolUUID *string
+	SubagentThreadUUID *string
 }
 
 func (r harnessTurnRow) task(scope HarnessTurnRef) HarnessTask {
@@ -86,7 +88,7 @@ func (r harnessToolRow) tool() HarnessTool {
 		Arguments:          r.Arguments,
 		Result:             r.Result,
 		Failed:             r.Failed,
-		DelegationToolUUID: r.DelegationToolUUID,
+		SubagentThreadUUID: r.SubagentThreadUUID,
 	}
 }
 
@@ -97,16 +99,28 @@ func (r harnessToolRow) awaitsUserAction() bool {
 	return r.Name == sessioncontract.HarnessAskUserQuestion || (r.ApprovalRequired && r.Decision == "")
 }
 
-func nextBatchTask(batch []harnessToolRow, fallbackToolUUID string) (taskUUID, toolUUID, kind string) {
-	for _, item := range batch {
-		if item.Result == nil {
-			return item.UUID, item.UUID, HarnessToolTask
+func nextBatchTask(batch []harnessToolRow, fallbackToolUUID string) (taskUUID, toolUUID, kind, state string) {
+	var waitingSubagent *harnessToolRow
+	for index := range batch {
+		item := &batch[index]
+		if item.Result != nil {
+			continue
+		}
+		if item.SubagentThreadUUID == nil {
+			return item.UUID, item.UUID, HarnessToolTask, "pending"
+		}
+		if waitingSubagent == nil {
+			waitingSubagent = item
 		}
 	}
-	return uuid.NewString(), fallbackToolUUID, HarnessModelTask
+	if waitingSubagent != nil {
+		return waitingSubagent.UUID, waitingSubagent.UUID, HarnessSubagentTask, HarnessWaitingSubagent
+	}
+	return uuid.NewString(), fallbackToolUUID, HarnessModelTask, "pending"
 }
 
 func (d *DB) HarnessTurnTask(ctx context.Context, ref HarnessTurnRef) (HarnessTask, string, error) {
+	ref = ref.normalized()
 	row, found, err := NewCloudHarnessMapper(d.mapperDB).Find(ctx, ref)
 	if err == nil && !found {
 		err = ErrNotFound
@@ -115,6 +129,7 @@ func (d *DB) HarnessTurnTask(ctx context.Context, ref HarnessTurnRef) (HarnessTa
 }
 
 func (d *DB) ActiveHarnessTool(ctx context.Context, ref HarnessTurnRef, taskUUID string, epoch int64) (HarnessTool, error) {
+	ref = ref.normalized()
 	mapper := NewCloudHarnessMapper(d.mapperDB)
 	row, found, err := mapper.Find(ctx, ref)
 	if err != nil {
@@ -132,7 +147,7 @@ func (d *DB) ActiveHarnessTool(ctx context.Context, ref HarnessTurnRef, taskUUID
 }
 
 func (d *DB) ListHarnessTools(ctx context.Context, ref HarnessTurnRef) ([]HarnessTool, error) {
-	rows, err := NewCloudHarnessMapper(d.mapperDB).ListTools(ctx, ref)
+	rows, err := NewCloudHarnessMapper(d.mapperDB).ListTools(ctx, ref.normalized())
 	if err != nil {
 		return nil, err
 	}
@@ -143,10 +158,9 @@ func (d *DB) ListHarnessTools(ctx context.Context, ref HarnessTurnRef) ([]Harnes
 	return result, nil
 }
 
-func checkpointHarnessTool(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, row harnessTurnRow, tool HarnessTool, state string) error {
+func checkpointHarnessTool(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, tool HarnessTool, state string) error {
 	return advanceHarnessTask(ctx, mapper, harnessTaskParams{
 		Lease: lease, TaskUUID: tool.UUID, ToolUUID: tool.UUID, Kind: HarnessToolTask, State: state,
-		SubagentThreadUUID: row.SubagentThreadUUID, DelegationToolUUID: row.DelegationToolUUID,
 	})
 }
 
@@ -158,6 +172,7 @@ func advanceHarnessTask(ctx context.Context, mapper CloudHarnessMapper, params h
 }
 
 func (d *DB) FinishHarnessTool(ctx context.Context, sessionID string, lease HarnessTurnLease, taskUUID string, result sessioncontract.HarnessToolResult, events []SessionEvent) ([]SessionEvent, error) {
+	lease = lease.normalized()
 	var stored []SessionEvent
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		session, err := lockSessionForEvents(ctx, NewSessionMapper(executor), lease.Ref.WorkspaceUUID, sessionID)
@@ -199,10 +214,11 @@ func finishHarnessToolTx(ctx context.Context, executor yourbatis.Executor, mappe
 	if err != nil {
 		return err
 	}
-	return finishToolBatchTx(ctx, executor, mapper, lease, row, batch, task.ToolUUID, false)
+	return finishToolBatchTx(ctx, executor, mapper, lease, row, batch, task.ToolUUID)
 }
 
 func (d *DB) HarnessExecutionToolCount(ctx context.Context, lease HarnessTurnLease) (int, error) {
+	lease = lease.normalized()
 	mapper := NewCloudHarnessMapper(d.mapperDB)
 	row, found, err := mapper.Find(ctx, lease.Ref)
 	if err != nil {
@@ -211,5 +227,5 @@ func (d *DB) HarnessExecutionToolCount(ctx context.Context, lease HarnessTurnLea
 	if !found || row.WorkerEpoch != lease.Epoch || row.State != "running" {
 		return 0, ErrWorkerEpochMismatch
 	}
-	return mapper.CountExecutionTools(ctx, lease.Ref, row.DelegationToolUUID)
+	return mapper.CountExecutionTools(ctx, lease.Ref)
 }

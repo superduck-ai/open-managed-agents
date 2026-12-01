@@ -16,36 +16,27 @@ import (
 )
 
 const (
-	legacyTextVersion      = 2
-	legacyTaskVersion      = 3
-	deliveryVersion        = 4
+	deliveryVersion        = 5
 	userInputKind          = "user_input"
 	choiceResponseKind     = db.HarnessChoiceResponse
 	toolResultKind         = db.HarnessToolResult
+	subagentResultKind     = db.HarnessSubagentResult
 	natsErrDupInProcess    = jetstream.ErrorCode(10158)
 	publishDupRetryAttempt = 4
 	publishDupRetryDelay   = 50 * time.Millisecond
 )
 
 type deliveryEnvelope struct {
-	Version      int                `json:"version"`
-	Turn         db.HarnessTurnRef  `json:"turn"`
-	Kind         string             `json:"kind,omitempty"`
-	TaskUUID     string             `json:"task_uuid,omitempty"`
-	ToolUUID     string             `json:"tool_uuid,omitempty"`
-	Input        *textInput         `json:"input,omitempty"`
-	Continuation *modelContinuation `json:"continuation,omitempty"`
+	Version int               `json:"version"`
+	Turn    db.HarnessTurnRef `json:"turn"`
+	Kind    string            `json:"kind,omitempty"`
+	Input   *textInput        `json:"input,omitempty"`
 }
 
 type textInput struct {
 	GroupID  cloudharness.ThreadID `json:"group_id"`
 	Text     string                `json:"text"`
 	Metadata json.RawMessage       `json:"metadata,omitempty"`
-}
-
-type modelContinuation struct {
-	Result    cloudharness.ToolResult `json:"result"`
-	ToolCount int                     `json:"tool_count"`
 }
 
 type natsInputSender struct {
@@ -55,16 +46,21 @@ type natsInputSender struct {
 
 func (q *Queue) InputSender(session db.Session) cloudharness.InputSender {
 	return natsInputSender{js: q.js, scope: db.HarnessTurnRef{
-		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID,
+		OrganizationUUID: session.OrganizationUUID,
+		WorkspaceUUID:    session.WorkspaceUUID,
+		SessionUUID:      session.UUID,
+		ThreadUUID:       session.UUID,
 	}}
 }
 
 func (s natsInputSender) SendToInputQueue(ctx context.Context, message cloudharness.InputMessage, dedupID string) error {
 	ref := s.scope
 	ref.UUID = dedupID
-	if message.Synthetic || message.GroupID != cloudharness.ThreadID(ref.SessionUUID) {
+	threadUUID := string(message.GroupID)
+	if message.Synthetic || !canonicalUUID(threadUUID) {
 		return errors.New("invalid harness input group or origin")
 	}
+	ref.ThreadUUID = threadUUID
 	envelope := deliveryEnvelope{Version: deliveryVersion, Turn: ref}
 	switch content := message.Content.(type) {
 	case cloudharness.UserMessage:
@@ -74,6 +70,8 @@ func (s natsInputSender) SendToInputQueue(ctx context.Context, message cloudharn
 		envelope.Kind = choiceResponseKind
 	case cloudharness.ToolResultReady:
 		envelope.Kind = toolResultKind
+	case cloudharness.SubagentResultReady:
+		envelope.Kind = subagentResultKind
 	default:
 		return errors.New("unsupported harness NATS input")
 	}
@@ -90,12 +88,14 @@ func publishDelivery(ctx context.Context, js jetstream.JetStream, envelope deliv
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	subject := turnSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
 	messageID := envelope.Turn.UUID
 	if kind := envelope.resumeKind(); kind != "" {
+		subject = resumeSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
 		messageID = kind + ":" + messageID
 	}
 	for attempt := range publishDupRetryAttempt {
-		_, err = js.Publish(ctx, taskSubject, payload, jetstream.WithMsgID(messageID))
+		_, err = js.Publish(ctx, subject, payload, jetstream.WithMsgID(messageID))
 		if !isDuplicateInProcessError(err) || attempt == publishDupRetryAttempt-1 {
 			return err
 		}
@@ -133,70 +133,25 @@ func decodeDelivery(data []byte) (deliveryEnvelope, error) {
 
 func (e deliveryEnvelope) validate() error {
 	ref := e.Turn
-	for _, id := range []string{ref.UUID, ref.OrganizationUUID, ref.WorkspaceUUID, ref.SessionUUID} {
+	for _, id := range []string{ref.UUID, ref.OrganizationUUID, ref.WorkspaceUUID, ref.SessionUUID, ref.ThreadUUID} {
 		if !canonicalUUID(id) {
 			return errors.New("invalid harness delivery scope")
 		}
 	}
-	if e.Version == deliveryVersion {
-		return e.validateTask()
-	}
-	if e.Kind != "" || e.ToolUUID != "" || e.Continuation != nil {
-		return errors.New("unexpected fields on legacy harness delivery")
-	}
-	switch e.Version {
-	case 1:
-		if e.Input != nil || e.TaskUUID != "" {
-			return errors.New("invalid legacy harness input")
-		}
-	case legacyTextVersion:
-		if e.TaskUUID != "" || !e.validText() {
-			return errors.New("invalid harness text input")
-		}
-	case legacyTaskVersion:
-		if !canonicalUUID(e.TaskUUID) || e.Input != nil {
-			return errors.New("invalid harness task")
-		}
-	default:
+	if e.Version != deliveryVersion {
 		return fmt.Errorf("unsupported harness input version %d", e.Version)
 	}
-	return nil
-}
-
-func (e deliveryEnvelope) validateTask() error {
-	if e.resumeKind() != "" && e.TaskUUID == "" && e.ToolUUID == "" && e.Input == nil && e.Continuation == nil {
+	if e.resumeKind() != "" && e.Input == nil {
 		return nil
 	}
-	if e.Kind == userInputKind {
-		if e.TaskUUID != "" || e.ToolUUID != "" || e.Continuation != nil || !e.validText() {
-			return errors.New("invalid harness user input delivery")
-		}
+	if e.Kind == userInputKind && e.validText() {
 		return nil
 	}
-	if !canonicalUUID(e.TaskUUID) || !canonicalUUID(e.ToolUUID) || e.Input != nil {
-		return errors.New("invalid harness task reference")
-	}
-	switch e.Kind {
-	case db.HarnessSubagentTask:
-		if e.Continuation == nil && e.TaskUUID != e.ToolUUID {
-			return nil
-		}
-	case db.HarnessToolTask:
-		if e.TaskUUID == e.ToolUUID && e.Continuation == nil {
-			return nil
-		}
-	case db.HarnessModelTask:
-		if e.Continuation != nil && e.Continuation.Result.CallID != "" &&
-			len(e.Continuation.Result.Text) <= sessioncontract.HarnessToolResultMaxBytes &&
-			e.Continuation.ToolCount > 0 && e.Continuation.ToolCount <= db.HarnessMaxToolCalls {
-			return nil
-		}
-	}
-	return errors.New("invalid harness task delivery")
+	return errors.New("invalid harness turn delivery")
 }
 
 func (e deliveryEnvelope) validText() bool {
-	return e.Input != nil && e.Input.GroupID == cloudharness.ThreadID(e.Turn.SessionUUID) &&
+	return e.Input != nil && e.Input.GroupID == cloudharness.ThreadID(e.Turn.ThreadUUID) &&
 		len(e.Input.Text) > 0 && len(e.Input.Text) <= sessioncontract.HarnessInputMaxBytes
 }
 
@@ -210,29 +165,28 @@ func (e deliveryEnvelope) claim() db.HarnessTurnDelivery {
 	if kind == userInputKind {
 		kind = ""
 	}
-	return db.HarnessTurnDelivery{InputUUID: e.Turn.UUID, TaskUUID: e.TaskUUID, ToolUUID: e.ToolUUID, Kind: kind, LegacyInput: e.Version == 1}
+	return db.HarnessTurnDelivery{InputUUID: e.Turn.UUID, Kind: kind}
 }
 
 func (e deliveryEnvelope) resumeKind() string {
 	switch e.Kind {
-	case choiceResponseKind, toolResultKind:
+	case choiceResponseKind, toolResultKind, subagentResultKind:
 		return e.Kind
 	default:
 		return ""
 	}
 }
 
-func (e deliveryEnvelope) stepInput(legacy json.RawMessage, dedupID string) (cloudharness.StepInput, error) {
-	text := e.Input
-	if text == nil {
-		value, err := sessioncontract.ParseHarnessUserInput(legacy)
-		if err != nil {
-			return cloudharness.StepInput{}, err
-		}
-		text = &textInput{GroupID: cloudharness.ThreadID(e.Turn.SessionUUID), Text: value.Text, Metadata: value.Metadata}
+func (e deliveryEnvelope) stepInput(dedupID string) (cloudharness.StepInput, error) {
+	if e.Input == nil {
+		return cloudharness.StepInput{}, errors.New("missing harness turn input")
 	}
 	return cloudharness.StepInput{
-		Message: cloudharness.InputMessage{GroupID: text.GroupID, Content: cloudharness.UserMessage{Text: text.Text}, Metadata: text.Metadata},
+		Message: cloudharness.InputMessage{
+			GroupID:  e.Input.GroupID,
+			Content:  cloudharness.UserMessage{Text: e.Input.Text},
+			Metadata: e.Input.Metadata,
+		},
 		DedupID: dedupID,
 	}, nil
 }

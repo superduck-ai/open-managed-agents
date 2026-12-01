@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -23,21 +24,29 @@ func (w *Worker) Serve(ctx context.Context, wait, timeout time.Duration) {
 
 func (w *Worker) consume(ctx context.Context, wait time.Duration, handle func(context.Context, int, jetstream.Msg)) {
 	var deliveries sync.WaitGroup
+	var nextID atomic.Int64
 	defer deliveries.Wait()
-	for deliveryID := 1; ctx.Err() == nil; deliveryID++ {
-		message := w.nextDelivery(ctx, wait)
-		if message == nil {
-			return
-		}
-		deliveries.Go(func() {
-			handle(ctx, deliveryID, message)
+	var pollers sync.WaitGroup
+	for _, consumer := range []jetstream.Consumer{w.queue.resumes, w.queue.turns} {
+		pollers.Go(func() {
+			for ctx.Err() == nil {
+				message := w.nextDelivery(ctx, consumer, wait)
+				if message == nil {
+					return
+				}
+				deliveryID := int(nextID.Add(1))
+				deliveries.Go(func() {
+					handle(ctx, deliveryID, message)
+				})
+			}
 		})
 	}
+	pollers.Wait()
 }
 
-func (w *Worker) nextDelivery(ctx context.Context, wait time.Duration) jetstream.Msg {
+func (w *Worker) nextDelivery(ctx context.Context, consumer jetstream.Consumer, wait time.Duration) jetstream.Msg {
 	for ctx.Err() == nil {
-		message, err := w.queue.fetchOne(ctx, wait)
+		message, err := fetchConsumer(ctx, consumer, wait)
 		if message != nil {
 			return message
 		}

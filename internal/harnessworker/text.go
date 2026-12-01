@@ -89,17 +89,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 }
 
 func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, delivery deliveryEnvelope) ([]cloudharness.StepInput, int, error) {
-	threadID := delivery.Turn.SessionUUID
-	if claim.Subagent != nil {
-		threadID = claim.Subagent.UUID
-		if claim.Task.Kind == db.HarnessSubagentTask {
-			prompt, err := w.database.HarnessDelegationPrompt(ctx, claim.Lease, claim.CodeSession.SessionExternalID)
-			return []cloudharness.StepInput{{
-				Message: cloudharness.InputMessage{GroupID: cloudharness.ThreadID(threadID), Content: cloudharness.UserMessage{Text: prompt}},
-				DedupID: claim.Lease.DelegationToolUUID,
-			}}, 0, err
-		}
-	}
+	threadID := claim.Lease.Ref.EffectiveThreadUUID()
 	if claim.Task.Kind == db.HarnessCompactionContinueTask {
 		var prompt string
 		var err error
@@ -130,7 +120,7 @@ func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, del
 		}
 		return continuation.stepInputs(threadID), continuation.ToolCount, nil
 	}
-	input, err := delivery.stepInput(claim.LegacyInput, claim.InputEventUUID)
+	input, err := delivery.stepInput(claim.InputEventUUID)
 	return []cloudharness.StepInput{input}, 0, err
 }
 

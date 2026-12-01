@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="HarnessTurnMapper">
+    <sql id="sessionColumns">
+        turn_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid, input_message, state, published_at
+    </sql>
+    <sql id="qualifiedSessionColumns">
+        t.turn_uuid, t.session_uuid, t.thread_uuid, t.parent_turn_uuid, t.delegation_tool_uuid, t.input_message, t.state, t.published_at
+    </sql>
+    <sql id="dispatchableCondition">
+        t.state = 'queued' AND t.published_at IS NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM harness_turns earlier
+              WHERE earlier.session_uuid = t.session_uuid
+                AND earlier.thread_uuid = t.thread_uuid
+                AND earlier.state = 'queued'
+                AND earlier.id &lt; t.id
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM harness_thread_state st
+              WHERE st.session_uuid = t.session_uuid
+                AND st.thread_uuid = t.thread_uuid
+                AND st.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent')
+          )
+    </sql>
+    <insert id="Insert" result="exec">
+        INSERT INTO harness_turns (turn_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid, input_message, created_at)
+        VALUES (#{params.Ref.UUID}, #{params.Ref.SessionUUID}, #{params.Ref.ThreadUUID}, #{params.ParentTurnUUID}, #{params.DelegationToolUUID}, #{params.InputMessage,sensitive=true}, #{params.CreatedAt})
+    </insert>
+    <select id="Find" result="optional" resultType="harnessSessionTurnRow">
+        SELECT <include refid="sessionColumns"/>
+        FROM harness_turns
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID}
+    </select>
+    <select id="FindFirstPending" result="optional" resultType="string">
+        SELECT turn_uuid
+        FROM harness_turns
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND state = 'queued'
+        ORDER BY id LIMIT 1
+    </select>
+    <select id="FindDispatchable" result="optional" resultType="harnessSessionTurnRow">
+        SELECT <include refid="qualifiedSessionColumns"/>
+        FROM harness_turns t
+        WHERE t.session_uuid = #{ref.SessionUUID}
+          AND t.thread_uuid = #{ref.ThreadUUID}
+          AND t.turn_uuid = #{ref.UUID}
+          AND <include refid="dispatchableCondition"/>
+    </select>
+    <select id="ListDispatchable" resultType="harnessTurnQueueRow">
+        SELECT t.turn_uuid, t.session_uuid, t.thread_uuid, s.organization_uuid, s.workspace_uuid,
+            t.parent_turn_uuid, t.delegation_tool_uuid, t.input_message, t.state, t.published_at
+        FROM harness_turns t JOIN sessions s ON s.uuid = t.session_uuid
+        WHERE <include refid="dispatchableCondition"/>
+          AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
+          AND (
+              SELECT c.status FROM code_sessions c
+              WHERE c.session_uuid = s.uuid AND c.workspace_uuid = s.workspace_uuid
+                AND c.organization_uuid = s.organization_uuid AND c.deleted_at IS NULL
+              ORDER BY c.created_at DESC, c.uuid DESC LIMIT 1
+          ) = 'active'
+        ORDER BY t.id LIMIT #{limit}
+    </select>
+    <select id="ListDispatchableForSession" resultType="harnessSessionTurnRow">
+        SELECT <include refid="qualifiedSessionColumns"/>
+        FROM harness_turns t
+        WHERE t.session_uuid = #{ref.SessionUUID}
+          AND <include refid="dispatchableCondition"/>
+        ORDER BY t.id
+    </select>
+    <select id="ListQueuedChildren" resultType="harnessSessionTurnRow">
+        SELECT <include refid="sessionColumns"/>
+        FROM harness_turns
+        WHERE session_uuid = #{sessionUUID} AND thread_uuid &lt;&gt; session_uuid AND state = 'queued'
+        ORDER BY id
+        FOR UPDATE
+    </select>
+    <update id="MarkPublished" result="exec">
+        UPDATE harness_turns SET published_at = now()
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND published_at IS NULL
+    </update>
+    <update id="SetQueuedState" result="rows">
+        UPDATE harness_turns SET state = #{state}
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND state = 'queued'
+    </update>
+    <delete id="Delete" result="exec">
+        DELETE FROM harness_turns
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID}
+    </delete>
+    <delete id="DeleteQueued" result="rows">
+        DELETE FROM harness_turns
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND state = 'queued'
+    </delete>
+    <delete id="DeleteByThread" result="exec">
+        DELETE FROM harness_turns WHERE session_uuid = #{sessionUUID} AND thread_uuid = #{threadUUID}
+    </delete>
+    <delete id="DeleteBySession" result="exec">
+        DELETE FROM harness_turns WHERE session_uuid = #{ref.SessionUUID}
+    </delete>
+</mapper>

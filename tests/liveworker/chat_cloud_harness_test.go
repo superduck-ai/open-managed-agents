@@ -71,15 +71,6 @@ func TestCloudHarnessText(t *testing.T) {
 	if _, err := database.HarnessTurnState(ctx, initialRef); !errors.Is(err, db.ErrNotFound) {
 		t.Fatalf("initial input created a turn before consumption: %v", err)
 	}
-	input, delivery := retryHarnessPublish(t, ctx, f, queue, plainStream)
-	ref := assertHarnessInputDelivery(t, f, delivery.Data, delivery.Header, "verification code I gave you")
-	if _, err := database.ClaimHarnessTurn(ctx, ref, db.HarnessTurnDelivery{}, "test hash", time.Now().Add(time.Minute)); !errors.Is(err, db.ErrWorkerEpochMismatch) {
-		t.Fatalf("later input could claim before the initial input: %v", err)
-	}
-	if _, err := database.HarnessTurnState(ctx, ref); !errors.Is(err, db.ErrNotFound) {
-		t.Fatalf("rejected claim left a turn behind: %v", err)
-	}
-	t.Log("direct publish failed with 503 and the same input was published using its original idempotency key")
 
 	runHarnessWorker(t, ctx, worker, e.url, "harness turn acknowledged")
 	first := receiveHarnessReply(t, ctx, stream, true)
@@ -91,6 +82,32 @@ func TestCloudHarnessText(t *testing.T) {
 	}
 	t.Log("session and primary-thread previews reconciled with the same reply received by a non-opt-in subscriber")
 
+	input, delivery := retryHarnessPublish(t, ctx, f, queue, tasks, plainStream)
+	assertHarnessInputDelivery(t, f, delivery.Data, delivery.Header, "verification code I gave you")
+	t.Log("direct publish failed with 503 on dispatchable head and the same input was published using its original idempotency key")
+
+	const queuedText = "Reply with only DONE."
+	queuedInput := submitHarnessChat(t, ctx, f, uuid.NewString(), queuedText, http.StatusOK)
+	queuedEvent, err := database.GetSessionEvent(ctx, f.session.WorkspaceUUID, f.session.ExternalID, queuedInput)
+	requireOK(t, err)
+	queuedRef := db.HarnessTurnRef{
+		UUID:             queuedEvent.UUID,
+		OrganizationUUID: f.session.OrganizationUUID,
+		WorkspaceUUID:    f.session.WorkspaceUUID,
+		SessionUUID:      f.session.UUID,
+		ThreadUUID:       f.session.UUID,
+	}
+	if unexpected, err := tasks.NextMsg(200 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+		t.Fatalf("non-head queued input was published prematurely: msg=%v err=%v", unexpected, err)
+	}
+	if _, err := database.ClaimHarnessTurn(ctx, queuedRef, db.HarnessTurnDelivery{}, "test hash", time.Now().Add(time.Minute)); !errors.Is(err, db.ErrWorkerEpochMismatch) {
+		t.Fatalf("later input could claim before the head turn: %v", err)
+	}
+	if _, err := database.HarnessTurnState(ctx, queuedRef); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("rejected claim left a turn behind: %v", err)
+	}
+	t.Log("non-head input stayed queued in PostgreSQL without premature NATS publish")
+
 	unavailable := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
@@ -100,13 +117,22 @@ func TestCloudHarnessText(t *testing.T) {
 	second := receiveHarnessReply(t, ctx, stream, true)
 	assertHarnessReply(t, second, marker)
 	t.Log("JetStream redelivered the second turn and a new Worker recovered the verification code")
-	_, err = queue.Publish(ctx, delivery.Subject, delivery.Data)
+
+	queuedDelivery, err := tasks.NextMsgWithContext(ctx)
+	requireOK(t, err)
+	assertHarnessInputDelivery(t, f, queuedDelivery.Data, queuedDelivery.Header, queuedText)
+	runHarnessWorker(t, ctx, worker, e.url, "harness turn acknowledged")
+	third := receiveHarnessReply(t, ctx, stream, true)
+	assertHarnessReply(t, third, "DONE")
+	t.Log("settling the second turn automatically dispatched and completed the queued third turn")
+
+	_, err = queue.Publish(ctx, queuedDelivery.Subject, queuedDelivery.Data)
 	requireOK(t, err)
 	runHarnessWorker(t, ctx, worker, e.url, "harness settled delivery acknowledged")
-	assertHarnessHistory(t, f, input, first, second)
-	assertHarnessThreadHistory(t, f, primary.ExternalID)
+	assertHarnessHistory(t, f, input, queuedInput, first, second, third)
+	assertHarnessThreadHistory(t, f, primary.ExternalID, 3)
 	runHarnessWorker(t, ctx, worker, e.url, "no harness input available", "-wait=1s")
-	t.Log("both replies appear once in history and the pull consumer is empty")
+	t.Log("all replies appear once in history and the pull consumer is empty")
 }
 
 func receiveHarnessReply(t *testing.T, ctx context.Context, events <-chan chatEvent, wantsPreview bool) chatEvent {
@@ -182,9 +208,9 @@ func receiveHarnessReply(t *testing.T, ctx context.Context, events <-chan chatEv
 	}
 }
 
-func retryHarnessPublish(t *testing.T, ctx context.Context, f *liveSession, queue jetstream.JetStream, receipts <-chan chatEvent) (string, *jetstream.RawStreamMsg) {
+func retryHarnessPublish(t *testing.T, ctx context.Context, f *liveSession, queue jetstream.JetStream, tasks *nats.Subscription, receipts <-chan chatEvent) (string, *jetstream.RawStreamMsg) {
 	t.Helper()
-	stream, err := queue.Stream(ctx, "OMA_HARNESS_TASKS")
+	stream, err := queue.Stream(ctx, "OMA_HARNESS_TURNS")
 	requireOK(t, err)
 	info, err := stream.Info(ctx)
 	requireOK(t, err)
@@ -208,16 +234,26 @@ func retryHarnessPublish(t *testing.T, ctx context.Context, f *liveSession, queu
 		t.Fatalf("missing pending receipt for input after 503: %s", receipt.ID)
 	}
 	accepted := receipt.ID
+	foundPending := false
 	for _, event := range chatHistory(t, f) {
 		if event.ID == accepted {
-			t.Fatalf("pending input %s appeared in history", accepted)
+			if event.Processed != nil {
+				t.Fatalf("pending input %s appeared as processed in history", accepted)
+			}
+			foundPending = true
 		}
+	}
+	if !foundPending {
+		t.Fatalf("pending input %s missing from history", accepted)
 	}
 	restore()
 	if id := submitHarnessChat(t, ctx, f, key, text, http.StatusOK); id != accepted {
 		t.Fatalf("retry returned input %q, expected %q", id, accepted)
 	}
-	delivery, err := stream.GetLastMsgForSubject(ctx, "oma.harness.task.v1")
+	published, err := tasks.NextMsgWithContext(ctx)
+	requireOK(t, err)
+	assertHarnessInputDelivery(t, f, published.Data, published.Header, text)
+	delivery, err := stream.GetLastMsgForSubject(ctx, "oma.harness.turns.v1."+f.session.UUID+"."+f.session.UUID)
 	requireOK(t, err)
 	return accepted, delivery
 }
@@ -268,8 +304,8 @@ func assertHarnessInputDelivery(t *testing.T, f *liveSession, body []byte, heade
 	}
 	requireOK(t, json.Unmarshal(body, &envelope))
 	ref := envelope.Turn
-	if envelope.Version != 4 || envelope.Kind != "user_input" || envelope.Input.GroupID != f.session.UUID || ref.SessionUUID != f.session.UUID ||
-		ref.WorkspaceUUID != f.session.WorkspaceUUID || ref.OrganizationUUID != f.session.OrganizationUUID ||
+	if envelope.Version != 5 || envelope.Kind != "user_input" || envelope.Input.GroupID != f.session.UUID || ref.SessionUUID != f.session.UUID ||
+		ref.ThreadUUID != f.session.UUID || ref.WorkspaceUUID != f.session.WorkspaceUUID || ref.OrganizationUUID != f.session.OrganizationUUID ||
 		ref.UUID != header.Get(jetstream.MsgIDHeader) || !strings.Contains(envelope.Input.Text, text) {
 		t.Fatalf("unexpected NATS input: %+v", envelope)
 	}
@@ -283,7 +319,7 @@ func watchHarnessTestQueue(t *testing.T, url string) (jetstream.JetStream, *nats
 	t.Cleanup(connection.Close)
 	queue, err := jetstream.New(connection)
 	requireOK(t, err)
-	tasks, err := connection.SubscribeSync("oma.harness.task.v1")
+	tasks, err := connection.SubscribeSync("oma.harness.turns.v1.>")
 	requireOK(t, err)
 	requireOK(t, connection.FlushTimeout(5*time.Second))
 	return queue, tasks
@@ -378,10 +414,10 @@ func assertHarnessReply(t *testing.T, event chatEvent, want string) {
 	}
 }
 
-func assertHarnessHistory(t *testing.T, f *liveSession, input string, first, second chatEvent) {
+func assertHarnessHistory(t *testing.T, f *liveSession, secondInput, thirdInput string, first, second, third chatEvent) {
 	t.Helper()
-	if first.ID == second.ID {
-		t.Fatal("both answers have the same ID")
+	if first.ID == second.ID || second.ID == third.ID || first.ID == third.ID {
+		t.Fatal("answers share duplicate IDs")
 	}
 	var answers []string
 	var starts, ends, inputs int
@@ -393,7 +429,7 @@ func assertHarnessHistory(t *testing.T, f *liveSession, input string, first, sec
 		case "agent.message":
 			answers = append(answers, event.ID)
 		case "user.message":
-			if event.Processed == nil || (inputs == 1 && event.ID != input) {
+			if event.Processed == nil || (inputs == 1 && event.ID != secondInput) || (inputs == 2 && event.ID != thirdInput) {
 				t.Fatalf("unexpected input history event %s", event.ID)
 			}
 			inputs++
@@ -405,12 +441,12 @@ func assertHarnessHistory(t *testing.T, f *liveSession, input string, first, sec
 			idle = event.StopReason.Type == "end_turn"
 		}
 	}
-	if !slices.Equal(answers, []string{first.ID, second.ID}) || inputs != 2 || starts != 2 || ends != 2 || !idle {
+	if !slices.Equal(answers, []string{first.ID, second.ID, third.ID}) || inputs != 3 || starts != 3 || ends != 3 || !idle {
 		t.Fatalf("unexpected history: answers=%v inputs=%d starts=%d ends=%d idle=%t", answers, inputs, starts, ends, idle)
 	}
 }
 
-func assertHarnessThreadHistory(t *testing.T, f *liveSession, threadID string) {
+func assertHarnessThreadHistory(t *testing.T, f *liveSession, threadID string, wantReplies int) {
 	t.Helper()
 	var history struct {
 		Data []chatEvent `json:"data"`
@@ -426,7 +462,7 @@ func assertHarnessThreadHistory(t *testing.T, f *liveSession, threadID string) {
 			answers++
 		}
 	}
-	if answers != 2 {
-		t.Fatalf("thread history contains %d replies, want 2", answers)
+	if answers != wantReplies {
+		t.Fatalf("thread history contains %d replies, want %d", answers, wantReplies)
 	}
 }

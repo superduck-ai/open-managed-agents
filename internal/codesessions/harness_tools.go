@@ -136,9 +136,14 @@ func (h *Handler) harnessToolScope(w http.ResponseWriter, r *http.Request) (db.S
 		h.errorAdapter.Write(w, r, toolCallInputError(nil))
 		return db.SandboxToolCallScope{}, db.HarnessTool{}, db.HarnessTurnLease{}, false
 	}
+	if credential.HarnessTurnUUID != "" && credential.HarnessTurnUUID != turn.String() {
+		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(db.ErrWorkerEpochMismatch))
+		return db.SandboxToolCallScope{}, db.HarnessTool{}, db.HarnessTurnLease{}, false
+	}
 	ref := db.HarnessTurnRef{
 		UUID: turn.String(), OrganizationUUID: credential.OrganizationUUID,
 		WorkspaceUUID: credential.WorkspaceUUID, SessionUUID: credential.PublicSessionUUID,
+		ThreadUUID: credential.HarnessThreadUUID,
 	}
 	tool, err := h.db.ActiveHarnessTool(r.Context(), ref, task.String(), credential.WorkerEpoch)
 	if err != nil {

@@ -10,19 +10,12 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
-func (r harnessTurnRow) compactionTarget(forParent bool) (isSubagent bool, pending bool, tokens int64, count int) {
-	if !forParent && r.SubagentThreadUUID != nil {
-		return true, r.SubagentCompactAfterTools, r.SubagentPreCompactionTokens, r.SubagentCompactions
-	}
-	return false, r.CompactAfterTools, r.PreCompactionTokens, r.Compactions
-}
-
-func (r harnessTurnRow) canAutoCompact(forParent bool) bool {
-	_, _, _, count := r.compactionTarget(forParent)
-	return count < HarnessMaxCompactions
+func (r harnessTurnRow) canAutoCompact() bool {
+	return r.Compactions < HarnessMaxCompactions
 }
 
 func (d *DB) HarnessTurnTaskKind(ctx context.Context, lease HarnessTurnLease) (string, error) {
+	lease = lease.normalized()
 	row, found, err := NewCloudHarnessMapper(d.mapperDB).Find(ctx, lease.Ref)
 	if err != nil {
 		return "", err
@@ -34,6 +27,7 @@ func (d *DB) HarnessTurnTaskKind(ctx context.Context, lease HarnessTurnLease) (s
 }
 
 func (d *DB) HarnessOriginalUserPrompt(ctx context.Context, lease HarnessTurnLease) (string, error) {
+	lease = lease.normalized()
 	row, found, err := NewCloudHarnessMapper(d.mapperDB).Find(ctx, lease.Ref)
 	if err != nil {
 		return "", err
@@ -78,38 +72,21 @@ func appendToolBatchResultsTx(ctx context.Context, executor yourbatis.Executor, 
 	return appendHarnessTransition(ctx, executor, key, &turnUUID, state, results)
 }
 
-func finishToolBatchTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, lease HarnessTurnLease, row harnessTurnRow, batch []harnessToolRow, fallbackToolUUID string, forParent bool) error {
-	var subagentThread, delegationTool *string
-	if !forParent {
-		subagentThread, delegationTool = row.SubagentThreadUUID, row.DelegationToolUUID
-	}
-	nextTaskUUID, nextToolUUID, nextKind := nextBatchTask(batch, fallbackToolUUID)
-	if nextKind == HarnessModelTask {
-		isSubagent, pending, tokens, count := row.compactionTarget(forParent)
-		if pending && count < HarnessMaxCompactions {
-			key := harnessRootKey(lease.Ref)
-			historyTurnUUID := row.UUID
-			if isSubagent {
-				key.UUID = *row.SubagentThreadUUID
-				historyTurnUUID = *row.DelegationToolUUID
-			}
-			if err := appendToolBatchResultsTx(ctx, executor, key, historyTurnUUID, batch); err != nil {
-				return err
-			}
-			return startHarnessCompactionTx(ctx, mapper, harnessStartCompactionParams{
-				Lease:               lease,
-				TaskUUID:            uuid.NewString(),
-				CompactContinue:     true,
-				PreCompactionTokens: tokens,
-				Subagent:            isSubagent,
-				SubagentThreadUUID:  subagentThread,
-				DelegationToolUUID:  delegationTool,
-			})
+func finishToolBatchTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, lease HarnessTurnLease, row harnessTurnRow, batch []harnessToolRow, fallbackToolUUID string) error {
+	nextTaskUUID, nextToolUUID, nextKind, nextState := nextBatchTask(batch, fallbackToolUUID)
+	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
+		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(lease.Ref), row.UUID, batch); err != nil {
+			return err
 		}
+		return startHarnessCompactionTx(ctx, mapper, harnessStartCompactionParams{
+			Lease:               lease,
+			TaskUUID:            uuid.NewString(),
+			CompactContinue:     true,
+			PreCompactionTokens: row.PreCompactionTokens,
+		})
 	}
 	return advanceHarnessTask(ctx, mapper, harnessTaskParams{
-		Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: "pending",
-		SubagentThreadUUID: subagentThread, DelegationToolUUID: delegationTool,
+		Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: nextState,
 	})
 }
 
@@ -129,7 +106,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 			}
 			return stored, mapper.RevokeModelLease(ctx, lease)
 		}
-		if row.SubagentThreadUUID != nil {
+		if row.isChild() {
 			extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, nil)
 			return append(stored, extra...), err
 		}
@@ -139,7 +116,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 		if err := mapper.RevokeModelLease(ctx, lease); err != nil {
 			return nil, err
 		}
-		settled, err := settleHarnessInputTx(ctx, executor, session, row.InputEventUUID, "retries_exhausted")
+		settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, "retries_exhausted")
 		return append(stored, settled...), err
 	}
 	if completion == nil || completion.CompactionSummary == "" || row.TaskUUID == nil {
@@ -161,20 +138,16 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 		return nil, err
 	}
 	stored = append(stored, compacted...)
-	isSubagent := row.SubagentThreadUUID != nil
 	if row.CompactContinue {
 		if err := requireHarnessLease(mapper.AdvanceCompactionContinue(ctx, harnessCompactionContinueParams{
-			Lease:              lease,
-			TaskUUID:           uuid.NewString(),
-			Subagent:           isSubagent,
-			SubagentThreadUUID: row.SubagentThreadUUID,
-			DelegationToolUUID: row.DelegationToolUUID,
+			Lease:    lease,
+			TaskUUID: uuid.NewString(),
 		})); err != nil {
 			return nil, err
 		}
 		return stored, mapper.RevokeModelLease(ctx, lease)
 	}
-	if isSubagent {
+	if row.isChild() {
 		report := &HarnessModelCompletion{Message: harness.AssistantMessage{Text: row.CompactionReport}}
 		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, report)
 		return append(stored, extra...), err
@@ -185,7 +158,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 	if err := mapper.RevokeModelLease(ctx, lease); err != nil {
 		return nil, err
 	}
-	settled, err := settleHarnessInputTx(ctx, executor, session, row.InputEventUUID, "end_turn")
+	settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, "end_turn")
 	return append(stored, settled...), err
 }
 
@@ -194,7 +167,6 @@ func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Execu
 	if err != nil {
 		return nil, err
 	}
-	_, _, tokens, _ := row.compactionTarget(false)
 	eventID := derivedStatusEventID(*row.TaskUUID, "agent.thread_context_compacted")
 	payload := struct {
 		ID                  string `json:"id"`
@@ -203,7 +175,7 @@ func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Execu
 	}{
 		ID:                  eventID,
 		Type:                "agent.thread_context_compacted",
-		PreCompactionTokens: tokens,
+		PreCompactionTokens: row.PreCompactionTokens,
 	}
 	data, err := json.Marshal(payload)
 	if err != nil {
@@ -222,7 +194,7 @@ func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Execu
 }
 
 func harnessCompactedThreadExternalID(ctx context.Context, executor yourbatis.Executor, session Session, ref HarnessTurnRef, row harnessTurnRow) (string, error) {
-	if row.SubagentThreadUUID != nil {
+	if row.isChild() {
 		child, err := harnessSubagentThread(ctx, executor, ref, row)
 		if err != nil || child == nil {
 			return "", err

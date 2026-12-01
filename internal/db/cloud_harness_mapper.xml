@@ -7,34 +7,31 @@
         execution->>'task_uuid' AS task_uuid,
         execution->>'tool_uuid' AS tool_uuid,
         execution->>'task_kind' AS task_kind,
-        execution->>'subagent_thread_uuid' AS subagent_thread_uuid,
+        execution->>'parent_turn_uuid' AS parent_turn_uuid,
         execution->>'delegation_tool_uuid' AS delegation_tool_uuid,
         execution->>'resume_input_uuid' AS resume_input_uuid,
         COALESCE(CAST(execution->>'compact_after_tools' AS boolean), false) AS compact_after_tools,
         COALESCE(CAST(execution->>'pre_compaction_tokens' AS bigint), 0) AS pre_compaction_tokens,
         COALESCE(CAST(execution->>'compactions' AS integer), 0) AS compactions,
-        COALESCE(CAST(execution->>'subagent_compact_after_tools' AS boolean), false) AS subagent_compact_after_tools,
-        COALESCE(CAST(execution->>'subagent_pre_compaction_tokens' AS bigint), 0) AS subagent_pre_compaction_tokens,
-        COALESCE(CAST(execution->>'subagent_compactions' AS integer), 0) AS subagent_compactions,
         COALESCE(CAST(execution->>'compact_continue' AS boolean), false) AS compact_continue,
         COALESCE(execution->>'compaction_report', '') AS compaction_report
     </sql>
     <sql id="turnColumns">
-        execution_input_uuid AS uuid, session_uuid,
+        execution_input_uuid AS uuid, session_uuid, thread_uuid,
         <include refid="turnExecutionColumns"/>
     </sql>
     <sql id="scopedRef">
-        session_uuid = #{ref.SessionUUID} AND thread_uuid = session_uuid
+        session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
         AND execution_input_uuid = #{ref.UUID}
     </sql>
     <sql id="scopedLease">
-        session_uuid = #{lease.Ref.SessionUUID} AND thread_uuid = session_uuid
+        session_uuid = #{lease.Ref.SessionUUID} AND thread_uuid = #{lease.Ref.ThreadUUID}
         AND execution_input_uuid = #{lease.Ref.UUID}
         AND CAST(execution->>'worker_epoch' AS bigint) = #{lease.Epoch}
         AND execution->>'state' = 'running' AND CAST(execution->>'lease_until' AS timestamptz) &gt; NOW()
     </sql>
     <sql id="paramsLease">
-        session_uuid = #{params.Lease.Ref.SessionUUID} AND thread_uuid = session_uuid
+        session_uuid = #{params.Lease.Ref.SessionUUID} AND thread_uuid = #{params.Lease.Ref.ThreadUUID}
         AND execution_input_uuid = #{params.Lease.Ref.UUID}
         AND CAST(execution->>'worker_epoch' AS bigint) = #{params.Lease.Epoch}
         AND execution->>'state' = 'running' AND CAST(execution->>'lease_until' AS timestamptz) &gt; NOW()
@@ -42,10 +39,16 @@
     <insert id="CreateForInput" result="returning" resultType="harnessTurnRow">
         INSERT INTO harness_thread_state AS t (
             session_uuid, thread_uuid, execution_input_uuid, execution)
-        SELECT session_uuid, session_uuid, input_uuid,
-            jsonb_build_object('state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '')
-        FROM harness_inputs
-        WHERE session_uuid = #{ref.SessionUUID} AND input_uuid = #{ref.UUID} AND state = 'queued'
+        SELECT session_uuid, thread_uuid, turn_uuid,
+            CASE WHEN thread_uuid = session_uuid THEN
+                jsonb_build_object('state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '')
+            ELSE
+                jsonb_build_object(
+                    'state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '',
+                    'parent_turn_uuid', parent_turn_uuid, 'delegation_tool_uuid', delegation_tool_uuid)
+            END
+        FROM harness_turns
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND state = 'queued'
         ON CONFLICT (session_uuid, thread_uuid)
         DO UPDATE SET execution_input_uuid = EXCLUDED.execution_input_uuid, execution = EXCLUDED.execution
         WHERE t.execution_input_uuid IS DISTINCT FROM EXCLUDED.execution_input_uuid
@@ -55,20 +58,16 @@
 
     <update id="InterruptTurn" result="rows">
         UPDATE harness_thread_state
-        SET execution =
-            CASE WHEN CAST(#{params.State} AS text) = 'interrupted'
-                THEN execution - ARRAY['wake_pending', 'compact_after_tools', 'pre_compaction_tokens', 'compactions', 'subagent_compact_after_tools', 'subagent_pre_compaction_tokens', 'subagent_compactions', 'compact_continue', 'compaction_report']
-                ELSE execution - ARRAY['subagent_compact_after_tools', 'subagent_pre_compaction_tokens', 'subagent_compactions', 'compact_continue', 'compaction_report'] END
-            || jsonb_build_object(
-            'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
-            'task_kind', CAST(#{params.Kind} AS text), 'lease_until', NULL, 'model_started_at', NULL, 'attempts', 0,
-            'subagent_thread_uuid', NULL, 'delegation_tool_uuid', NULL)
-            <if test="params.Kind == 'compaction'">
-            || CAST('{"compact_continue":true,"compact_after_tools":false}' AS jsonb)
-            </if>
-        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = session_uuid
+        SET lease_token_hash = NULL, lease_expires_at = NULL,
+            execution = execution
+                - ARRAY['wake_pending', 'compact_after_tools', 'pre_compaction_tokens', 'compactions', 'compact_continue', 'compaction_report']
+                || jsonb_build_object(
+                    'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
+                    'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text),
+                    'lease_until', NULL, 'model_started_at', NULL, 'attempts', 0)
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Ref.UUID}
-          AND execution->>'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool')
+          AND execution->>'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent')
     </update>
 
     <select id="Find" resultType="harnessTurnRow" result="optional">
@@ -87,15 +86,25 @@
     <select id="LockCurrentTurn" resultType="harnessTurnRow" result="optional">
         SELECT <include refid="turnColumns"/>
         FROM harness_thread_state
-        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = session_uuid
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
           AND execution_input_uuid IS NOT NULL
+        FOR UPDATE
+    </select>
+
+    <select id="ListActiveChildTurns" resultType="harnessTurnRow">
+        SELECT <include refid="turnColumns"/>
+        FROM harness_thread_state
+        WHERE session_uuid = #{sessionUUID} AND thread_uuid &lt;&gt; session_uuid
+          AND execution_input_uuid IS NOT NULL
+          AND execution->>'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent')
+        ORDER BY id
         FOR UPDATE
     </select>
 
     <select id="LockWaitingChoice" resultType="harnessTurnRow" result="optional">
         SELECT <include refid="turnColumns"/>
         FROM harness_thread_state
-        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = session_uuid
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
           AND execution->>'state' = 'waiting_choice'
         FOR UPDATE
     </select>
@@ -103,7 +112,7 @@
     <select id="FindResumeWork" resultType="harnessTurnRow" result="optional">
         SELECT <include refid="turnColumns"/>
         FROM harness_thread_state
-        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = session_uuid
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
           AND execution->>'resume_input_uuid' = #{ref.UUID}
           AND execution->>'resume_input_kind' = #{kind}
           AND execution->>'state' IN ('pending', 'running', 'waiting_tool')
@@ -114,10 +123,11 @@
         SET execution = execution || jsonb_build_object(
             'state', 'pending', 'task_kind', CAST(#{params.Kind} AS text),
             'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
-            'resume_input_uuid', CAST(#{params.InputUUID} AS text), 'resume_input_kind', 'choice_response', 'wake_pending', true)
-        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = session_uuid
+            'resume_input_uuid', CAST(#{params.InputUUID} AS text),
+            'resume_input_kind', CAST(#{params.ResumeKind} AS text), 'wake_pending', true)
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Ref.UUID}
-          AND execution->>'state' = 'waiting_choice'
+          AND execution->>'state' = #{params.FromState}
     </update>
 
     <update id="ResumeWaitingCompaction" result="rows">
@@ -126,10 +136,11 @@
             'state', 'pending', 'task_kind', 'compaction',
             'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', NULL,
             'compact_after_tools', false, 'compact_continue', true,
-            'resume_input_uuid', CAST(#{params.InputUUID} AS text), 'resume_input_kind', 'choice_response', 'wake_pending', true)
-        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = session_uuid
+            'resume_input_uuid', CAST(#{params.InputUUID} AS text),
+            'resume_input_kind', CAST(#{params.ResumeKind} AS text), 'wake_pending', true)
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Ref.UUID}
-          AND execution->>'state' = 'waiting_choice'
+          AND execution->>'state' = #{params.FromState}
     </update>
 
     <update id="ParkTool" result="rows">
@@ -142,7 +153,7 @@
     </update>
 
     <select id="ListReadyInputs" resultType="harnessWakeRow">
-        SELECT t.execution_input_uuid AS uuid, s.organization_uuid, s.workspace_uuid, t.session_uuid,
+        SELECT t.execution_input_uuid AS uuid, s.organization_uuid, s.workspace_uuid, t.session_uuid, t.thread_uuid,
             t.execution->>'resume_input_uuid' AS resume_input_uuid,
             t.execution->>'resume_input_kind' AS resume_input_kind
         FROM harness_thread_state t
@@ -170,14 +181,23 @@
     </update>
 
     <update id="GrantModelLease" result="returning" resultType="int64">
-        UPDATE code_sessions
-        SET oauth_access_token_hash = #{params.TokenHash,sensitive=true}, current_worker_epoch = current_worker_epoch + 1,
-            worker_lease_expires_at = #{params.LeaseUntil}, updated_at = NOW()
-        WHERE uuid = #{params.CodeSessionUUID} AND organization_uuid = #{params.Ref.OrganizationUUID}
-          AND workspace_uuid = #{params.Ref.WorkspaceUUID} AND session_uuid = #{params.Ref.SessionUUID}
-          AND status = 'active' AND deleted_at IS NULL
-          AND (worker_lease_expires_at IS NULL OR worker_lease_expires_at &lt;= NOW())
-        RETURNING current_worker_epoch
+        UPDATE harness_thread_state
+        SET lease_token_hash = #{params.TokenHash,sensitive=true},
+            worker_epoch = worker_epoch + 1,
+            lease_expires_at = #{params.LeaseUntil}
+        WHERE session_uuid = #{params.Ref.SessionUUID}
+          AND thread_uuid = #{params.Ref.ThreadUUID}
+          AND execution_input_uuid = #{params.Ref.UUID}
+          AND (lease_expires_at IS NULL OR lease_expires_at &lt;= NOW())
+          AND EXISTS (
+              SELECT 1 FROM code_sessions cs
+              WHERE cs.uuid = #{params.CodeSessionUUID}
+                AND cs.organization_uuid = #{params.Ref.OrganizationUUID}
+                AND cs.workspace_uuid = #{params.Ref.WorkspaceUUID}
+                AND cs.session_uuid = #{params.Ref.SessionUUID}
+                AND cs.status = 'active' AND cs.deleted_at IS NULL
+          )
+        RETURNING worker_epoch
     </update>
 
     <update id="Claim" result="rows">
@@ -186,7 +206,7 @@
             'state', 'running', 'worker_epoch', CAST(#{params.Lease.Epoch} AS bigint),
             'lease_until', CAST(#{params.LeaseUntil} AS timestamptz), 'model_started_at', NULL,
             'attempts', CAST(execution->>'attempts' AS integer) + 1)
-        WHERE session_uuid = #{params.Lease.Ref.SessionUUID} AND thread_uuid = session_uuid
+        WHERE session_uuid = #{params.Lease.Ref.SessionUUID} AND thread_uuid = #{params.Lease.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Lease.Ref.UUID}
           AND (execution->>'state' IN ('pending', 'waiting_tool') OR
             (execution->>'state' = 'running' AND CAST(execution->>'lease_until' AS timestamptz) &lt;= NOW()))
@@ -199,18 +219,29 @@
     </update>
 
     <update id="RenewModelLease" result="rows">
-        UPDATE code_sessions SET worker_lease_expires_at = #{params.LeaseUntil}
-        WHERE uuid = #{params.Lease.CodeSessionUUID} AND organization_uuid = #{params.Lease.Ref.OrganizationUUID}
-          AND workspace_uuid = #{params.Lease.Ref.WorkspaceUUID} AND session_uuid = #{params.Lease.Ref.SessionUUID}
-          AND current_worker_epoch = #{params.Lease.Epoch} AND worker_lease_expires_at &gt; NOW()
-          AND status = 'active' AND deleted_at IS NULL
+        UPDATE harness_thread_state
+        SET lease_expires_at = #{params.LeaseUntil}
+        WHERE session_uuid = #{params.Lease.Ref.SessionUUID}
+          AND thread_uuid = #{params.Lease.Ref.ThreadUUID}
+          AND execution_input_uuid = #{params.Lease.Ref.UUID}
+          AND worker_epoch = #{params.Lease.Epoch}
+          AND lease_expires_at &gt; NOW()
+          AND EXISTS (
+              SELECT 1 FROM code_sessions cs
+              WHERE cs.uuid = #{params.Lease.CodeSessionUUID}
+                AND cs.organization_uuid = #{params.Lease.Ref.OrganizationUUID}
+                AND cs.workspace_uuid = #{params.Lease.Ref.WorkspaceUUID}
+                AND cs.session_uuid = #{params.Lease.Ref.SessionUUID}
+                AND cs.status = 'active' AND cs.deleted_at IS NULL
+          )
     </update>
 
     <update id="RevokeModelLease" result="exec">
-        UPDATE code_sessions SET worker_lease_expires_at = NULL
-        WHERE uuid = #{lease.CodeSessionUUID} AND organization_uuid = #{lease.Ref.OrganizationUUID}
-          AND workspace_uuid = #{lease.Ref.WorkspaceUUID} AND session_uuid = #{lease.Ref.SessionUUID}
-          AND current_worker_epoch = #{lease.Epoch}
+        UPDATE harness_thread_state
+        SET lease_token_hash = NULL, lease_expires_at = NULL
+        WHERE session_uuid = #{lease.Ref.SessionUUID}
+          AND thread_uuid = #{lease.Ref.ThreadUUID}
+          AND worker_epoch = #{lease.Epoch}
     </update>
 
     <update id="ReleaseTurn" result="rows">
@@ -227,12 +258,20 @@
     </update>
 
     <select id="LockModelLease" result="scalar" resultType="int64">
-        SELECT current_worker_epoch FROM code_sessions
-        WHERE uuid = #{lease.CodeSessionUUID} AND organization_uuid = #{lease.Ref.OrganizationUUID}
-          AND workspace_uuid = #{lease.Ref.WorkspaceUUID} AND session_uuid = #{lease.Ref.SessionUUID}
-          AND current_worker_epoch = #{lease.Epoch} AND worker_lease_expires_at &gt; NOW()
-          AND status = 'active' AND deleted_at IS NULL
-        FOR UPDATE
+        SELECT hts.worker_epoch
+        FROM harness_thread_state hts
+        JOIN code_sessions cs
+          ON cs.uuid = #{lease.CodeSessionUUID}
+         AND cs.organization_uuid = #{lease.Ref.OrganizationUUID}
+         AND cs.workspace_uuid = #{lease.Ref.WorkspaceUUID}
+         AND cs.session_uuid = hts.session_uuid
+        WHERE hts.session_uuid = #{lease.Ref.SessionUUID}
+          AND hts.thread_uuid = #{lease.Ref.ThreadUUID}
+          AND hts.execution_input_uuid = #{lease.Ref.UUID}
+          AND hts.worker_epoch = #{lease.Epoch}
+          AND hts.lease_expires_at &gt; NOW()
+          AND cs.status = 'active' AND cs.deleted_at IS NULL
+        FOR UPDATE OF hts
     </select>
 
     <update id="Finish" result="rows">
@@ -245,11 +284,11 @@
     <sql id="toolColumns">
         tc.uuid, tc.message_id, tc.call_index, tc.call_id, tc.tool_name, tc.arguments,
         tc.approval_required, tc.decision, tc.deny_message,
-        tc.result_text, tc.result_failed,
-        NULLIF(tc.turn_uuid, tc.execution_turn_uuid) AS delegation_tool_uuid
+        tc.result_text, tc.result_failed, tc.subagent_thread_uuid
     </sql>
     <sql id="scopedTool">
-        tc.session_uuid = #{ref.SessionUUID} AND tc.execution_turn_uuid = #{ref.UUID}
+        tc.session_uuid = #{ref.SessionUUID} AND tc.thread_uuid = #{ref.ThreadUUID}
+        AND tc.execution_turn_uuid = #{ref.UUID}
     </sql>
     <insert id="InsertTool" result="rows">
         INSERT INTO harness_tool_calls (
@@ -278,89 +317,70 @@
          AND anchor.execution_turn_uuid = tc.execution_turn_uuid
          AND anchor.thread_uuid = tc.thread_uuid
          AND anchor.message_id = tc.message_id
-        WHERE anchor.session_uuid = #{ref.SessionUUID} AND anchor.execution_turn_uuid = #{ref.UUID}
-          AND anchor.uuid = #{toolUUID}
+        WHERE anchor.session_uuid = #{ref.SessionUUID} AND anchor.thread_uuid = #{ref.ThreadUUID}
+          AND anchor.execution_turn_uuid = #{ref.UUID} AND anchor.uuid = #{toolUUID}
         ORDER BY tc.call_index
     </select>
     <select id="CountExecutionTools" result="scalar">
         SELECT COUNT(*) FROM harness_tool_calls tc
         WHERE <include refid="scopedTool"/>
-          <if test="delegationToolUUID != nil">AND tc.turn_uuid = #{delegationToolUUID}</if>
-          <if test="delegationToolUUID == nil">AND tc.turn_uuid = tc.execution_turn_uuid</if>
     </select>
     <update id="DecideTool" result="rows">
         UPDATE harness_tool_calls
         SET decision = #{params.Decision}, deny_message = #{params.DenyMessage,sensitive=true}
-        WHERE session_uuid = #{params.Ref.SessionUUID} AND execution_turn_uuid = #{params.Ref.UUID}
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
+          AND execution_turn_uuid = #{params.Ref.UUID}
           AND uuid = #{params.ToolUUID} AND approval_required = true AND decision = '' AND result_text IS NULL
+    </update>
+    <update id="MarkToolDelegated" result="rows">
+        UPDATE harness_tool_calls
+        SET subagent_thread_uuid = #{subagentThreadUUID}
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
+          AND execution_turn_uuid = #{ref.UUID}
+          AND uuid = #{toolUUID} AND subagent_thread_uuid IS NULL AND result_text IS NULL
     </update>
     <update id="FinishTool" result="rows">
         UPDATE harness_tool_calls
         SET result_text = #{params.Text,sensitive=true}, result_failed = #{params.Failed}
-        WHERE session_uuid = #{params.Ref.SessionUUID} AND execution_turn_uuid = #{params.Ref.UUID}
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
+          AND execution_turn_uuid = #{params.Ref.UUID}
           AND uuid = #{params.ToolUUID} AND result_text IS NULL
     </update>
     <update id="AdvanceTask" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution
-            <if test="params.SubagentThreadUUID == nil || params.Kind == 'subagent'">
-            - ARRAY['subagent_compact_after_tools', 'subagent_pre_compaction_tokens', 'subagent_compactions', 'compaction_report']
-            </if>
+        SET execution = execution - 'compaction_report'
             || jsonb_build_object(
-            'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
-            'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text), 'lease_until', NULL,
-            'attempts', 0, 'subagent_thread_uuid', CAST(#{params.SubagentThreadUUID} AS text),
-            'delegation_tool_uuid', CAST(#{params.DelegationToolUUID} AS text))
+                'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
+                'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text),
+                'lease_until', NULL, 'attempts', 0)
         WHERE <include refid="paramsLease"/>
     </update>
     <update id="MarkCompactAfterTools" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution ||
-            <if test="params.Subagent">
-                jsonb_build_object('subagent_compact_after_tools', true, 'subagent_pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
-            </if>
-            <if test="!params.Subagent">
-                jsonb_build_object('compact_after_tools', true, 'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
-            </if>
+        SET execution = execution || jsonb_build_object(
+            'compact_after_tools', true,
+            'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
         WHERE <include refid="paramsLease"/>
     </update>
     <update id="StartCompaction" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution
-            <if test="!params.Subagent">
-            - ARRAY['subagent_compact_after_tools', 'subagent_pre_compaction_tokens', 'subagent_compactions']
-            </if>
-            || jsonb_build_object(
+        SET execution = execution || jsonb_build_object(
             'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
             'tool_uuid', NULL, 'task_kind', 'compaction', 'lease_until', NULL, 'attempts', 0,
             'compact_continue', CAST(#{params.CompactContinue} AS boolean),
             'compaction_report', CAST(#{params.Report,sensitive=true} AS text),
-            'subagent_thread_uuid', CAST(#{params.SubagentThreadUUID} AS text),
-            'delegation_tool_uuid', CAST(#{params.DelegationToolUUID} AS text))
-            ||
-            <if test="params.Subagent">
-                jsonb_build_object('subagent_compact_after_tools', false, 'subagent_pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
-            </if>
-            <if test="!params.Subagent">
-                jsonb_build_object('compact_after_tools', false, 'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
-            </if>
+            'compact_after_tools', false,
+            'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
         WHERE <include refid="paramsLease"/>
     </update>
     <update id="AdvanceCompactionContinue" result="rows">
         UPDATE harness_thread_state
         SET execution = execution - ARRAY['compact_continue', 'compaction_report']
             || jsonb_build_object(
-            'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
-            'tool_uuid', NULL, 'task_kind', 'compaction_continue', 'lease_until', NULL, 'attempts', 0,
-            'subagent_thread_uuid', CAST(#{params.SubagentThreadUUID} AS text),
-            'delegation_tool_uuid', CAST(#{params.DelegationToolUUID} AS text))
-            ||
-            <if test="params.Subagent">
-                jsonb_build_object('subagent_pre_compaction_tokens', 0, 'subagent_compactions', COALESCE(CAST(execution->>'subagent_compactions' AS integer), 0) + 1)
-            </if>
-            <if test="!params.Subagent">
-                jsonb_build_object('pre_compaction_tokens', 0, 'compactions', COALESCE(CAST(execution->>'compactions' AS integer), 0) + 1)
-            </if>
+                'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
+                'tool_uuid', NULL, 'task_kind', 'compaction_continue', 'lease_until', NULL, 'attempts', 0,
+                'pre_compaction_tokens', 0,
+                'compactions', COALESCE(CAST(execution->>'compactions' AS integer), 0) + 1)
         WHERE <include refid="paramsLease"/>
     </update>
     <delete id="DeleteToolCalls" result="exec">

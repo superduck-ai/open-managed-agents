@@ -132,6 +132,24 @@ type codeSessionCredentialContextRow struct {
 	WorkerEpoch             int64  `db:"worker_epoch"`
 }
 
+type harnessLeaseCredentialRow struct {
+	CodeSessionUUID         string `db:"code_session_uuid"`
+	CodeSessionExternalID   string `db:"code_session_external_id"`
+	OrganizationUUID        string `db:"organization_uuid"`
+	WorkspaceUUID           string `db:"workspace_uuid"`
+	WorkspaceExternalID     string `db:"workspace_external_id"`
+	PublicSessionUUID       string `db:"public_session_uuid"`
+	PublicSessionExternalID string `db:"public_session_external_id"`
+	AgentUUID               string `db:"agent_uuid"`
+	AgentExternalID         string `db:"agent_external_id"`
+	AgentVersion            int    `db:"agent_version"`
+	AccountEmail            string `db:"account_email"`
+	ExecutionRuntime        string `db:"execution_runtime"`
+	WorkerEpoch             int64  `db:"worker_epoch"`
+	HarnessThreadUUID       string `db:"harness_thread_uuid"`
+	HarnessTurnUUID         string `db:"harness_turn_uuid"`
+}
+
 type codeSessionNetworkPolicyContextRow struct {
 	OrganizationUUID      string `db:"organization_uuid"`
 	WorkspaceUUID         string `db:"workspace_uuid"`
@@ -179,6 +197,7 @@ type CodeSessionMapper interface {
 	ResetIdleSinceForSession(ctx context.Context, organizationUUID, workspaceUUID, sessionUUID string, newTurn bool) error
 	Insert(ctx context.Context, params createCodeSessionParams) (codeSessionRow, error)
 	FindCredentialByOAuthAccessTokenHash(ctx context.Context, tokenHash string) (codeSessionCredentialContextRow, error)
+	FindCredentialByHarnessLeaseTokenHash(ctx context.Context, tokenHash string) (harnessLeaseCredentialRow, error)
 	FindCredentialForIssue(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionCredentialContextRow, error)
 	FindNetworkPolicyContext(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionNetworkPolicyContextRow, error)
 	FindVaultIDs(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionVaultIDsRow, bool, error)
@@ -262,5 +281,25 @@ func (r codeSessionCredentialContextRow) context() CodeSessionCredentialContext 
 		AccountEmail:            r.AccountEmail,
 		ExecutionRuntime:        r.ExecutionRuntime,
 		WorkerEpoch:             r.WorkerEpoch,
+	}
+}
+
+func (r harnessLeaseCredentialRow) context() CodeSessionCredentialContext {
+	return CodeSessionCredentialContext{
+		CodeSessionUUID:         r.CodeSessionUUID,
+		CodeSessionExternalID:   r.CodeSessionExternalID,
+		OrganizationUUID:        r.OrganizationUUID,
+		WorkspaceUUID:           r.WorkspaceUUID,
+		WorkspaceExternalID:     r.WorkspaceExternalID,
+		PublicSessionUUID:       r.PublicSessionUUID,
+		PublicSessionExternalID: r.PublicSessionExternalID,
+		AgentUUID:               r.AgentUUID,
+		AgentExternalID:         r.AgentExternalID,
+		AgentVersion:            r.AgentVersion,
+		AccountEmail:            r.AccountEmail,
+		ExecutionRuntime:        r.ExecutionRuntime,
+		WorkerEpoch:             r.WorkerEpoch,
+		HarnessThreadUUID:       r.HarnessThreadUUID,
+		HarnessTurnUUID:         r.HarnessTurnUUID,
 	}
 }

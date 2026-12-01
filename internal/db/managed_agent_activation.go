@@ -6,17 +6,13 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
-// ManagedAgentActivationTx exposes the resource-scoped SQL operations used by
-// the code-session service while it publishes and activates startup events.
 type ManagedAgentActivationTx struct {
 	codeSessionMapper  CodeSessionMapper
 	sessionMapper      SessionMapper
 	sessionEventMapper SessionEventMapper
-	harnessInputMapper HarnessInputMapper
+	harnessTurnMapper  HarnessTurnMapper
 }
 
-// WithManagedAgentActivationTx owns the database transaction lifecycle while
-// leaving activation ordering and business decisions to the code-session service.
 func (d *DB) WithManagedAgentActivationTx(
 	ctx context.Context,
 	fn func(ManagedAgentActivationTx) error,
@@ -26,19 +22,19 @@ func (d *DB) WithManagedAgentActivationTx(
 			codeSessionMapper:  NewCodeSessionMapper(executor),
 			sessionMapper:      NewSessionMapper(executor),
 			sessionEventMapper: NewSessionEventMapper(executor),
-			harnessInputMapper: NewHarnessInputMapper(executor),
+			harnessTurnMapper:  NewHarnessTurnMapper(executor),
 		})
 	})
 }
 
-func (tx ManagedAgentActivationTx) ListUnpublishedHarnessInputs(ctx context.Context, session Session) ([]HarnessInput, error) {
-	ref := harnessInputRef(session, "")
-	rows, err := tx.harnessInputMapper.ListUnpublishedForSession(ctx, ref)
-	return decodeHarnessSessionInputs(ref, rows, err)
+func (tx ManagedAgentActivationTx) ListDispatchableHarnessTurns(ctx context.Context, session Session) ([]HarnessTurn, error) {
+	ref := harnessTurnRef(session, "")
+	rows, err := tx.harnessTurnMapper.ListDispatchableForSession(ctx, ref)
+	return decodeHarnessSessionTurns(ref, rows, err)
 }
 
-func (tx ManagedAgentActivationTx) MarkHarnessUserInputPublished(ctx context.Context, ref HarnessTurnRef) error {
-	return tx.harnessInputMapper.MarkPublished(ctx, ref)
+func (tx ManagedAgentActivationTx) MarkHarnessTurnPublished(ctx context.Context, ref HarnessTurnRef) error {
+	return tx.harnessTurnMapper.MarkPublished(ctx, ref.normalized())
 }
 
 // WithLockedActiveCodeSession serializes direct JetStream publication with

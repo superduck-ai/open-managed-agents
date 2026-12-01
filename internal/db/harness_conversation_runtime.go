@@ -16,24 +16,14 @@ func harnessRootKey(ref HarnessTurnRef) harnessThreadKey {
 }
 
 func (r harnessTurnRow) historyKey(scope HarnessTurnRef) harnessThreadKey {
-	key := harnessRootKey(r.reference(scope))
-	if r.SubagentThreadUUID != nil {
-		key.UUID = *r.SubagentThreadUUID
-	}
-	return key
+	return harnessThreadKey{Scope: scope.conversationScope(), UUID: r.ThreadUUID}
 }
 
 func (r harnessTurnRow) historyInputID() string {
-	if r.DelegationToolUUID != nil {
-		return *r.DelegationToolUUID
-	}
 	return r.InputEventUUID
 }
 
 func (r harnessTurnRow) historyTurnUUID() string {
-	if r.DelegationToolUUID != nil {
-		return *r.DelegationToolUUID
-	}
 	return r.UUID
 }
 
@@ -98,7 +88,7 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 		return nil, err
 	}
 	if len(calls) > 0 {
-		existingTools, err := NewCloudHarnessMapper(executor).CountExecutionTools(ctx, ref, turn.DelegationToolUUID)
+		existingTools, err := NewCloudHarnessMapper(executor).CountExecutionTools(ctx, ref)
 		if err != nil {
 			return nil, err
 		}
@@ -158,10 +148,9 @@ func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, s
 		if userText != "" {
 			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: userText}}}, nil
 		}
-	case HarnessSubagentTask:
-		if turn.DelegationToolUUID != nil {
+		if turn.isChild() && turn.DelegationToolUUID != nil {
 			prompt, err := loadHarnessDelegationPrompt(ctx, executor, ref, sessionID, *turn.DelegationToolUUID)
-			return []harness.MessageWithID{{ID: *turn.DelegationToolUUID, Message: harness.UserMessage{Text: prompt}}}, err
+			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: prompt}}}, err
 		}
 	case HarnessModelTask:
 		batch, err := harnessHistoryToolBatch(ctx, NewCloudHarnessMapper(executor), ref, turn)
@@ -182,7 +171,7 @@ func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, s
 		}
 		var prompt string
 		var err error
-		if turn.DelegationToolUUID != nil {
+		if turn.isChild() && turn.DelegationToolUUID != nil {
 			prompt, err = loadHarnessDelegationPrompt(ctx, executor, ref, sessionID, *turn.DelegationToolUUID)
 		} else {
 			prompt, err = loadHarnessOriginalUserPrompt(ctx, executor, ref, turn.InputEventUUID)

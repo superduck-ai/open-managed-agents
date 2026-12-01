@@ -8,26 +8,24 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper CloudHarnessMapper -sql ./cloud_harness_mapper.xml -out ./cloud_harness_mapper.sqlmap.gen.go -dialect postgres
 
 type harnessTurnRow struct {
-	UUID                        string  `db:"uuid"`
-	SessionUUID                 string  `db:"session_uuid"`
-	InputEventUUID              string  `db:"input_event_uuid"`
-	State                       string  `db:"state"`
-	WorkerEpoch                 int64   `db:"worker_epoch"`
-	Attempts                    int     `db:"attempts"`
-	TaskUUID                    *string `db:"task_uuid"`
-	ToolUUID                    *string `db:"tool_uuid"`
-	TaskKind                    string  `db:"task_kind"`
-	SubagentThreadUUID          *string `db:"subagent_thread_uuid"`
-	DelegationToolUUID          *string `db:"delegation_tool_uuid"`
-	ResumeInputUUID             *string `db:"resume_input_uuid"`
-	CompactAfterTools           bool    `db:"compact_after_tools"`
-	PreCompactionTokens         int64   `db:"pre_compaction_tokens"`
-	Compactions                 int     `db:"compactions"`
-	SubagentCompactAfterTools   bool    `db:"subagent_compact_after_tools"`
-	SubagentPreCompactionTokens int64   `db:"subagent_pre_compaction_tokens"`
-	SubagentCompactions         int     `db:"subagent_compactions"`
-	CompactContinue             bool    `db:"compact_continue"`
-	CompactionReport            string  `db:"compaction_report"`
+	UUID                string  `db:"uuid"`
+	SessionUUID         string  `db:"session_uuid"`
+	ThreadUUID          string  `db:"thread_uuid"`
+	InputEventUUID      string  `db:"input_event_uuid"`
+	State               string  `db:"state"`
+	WorkerEpoch         int64   `db:"worker_epoch"`
+	Attempts            int     `db:"attempts"`
+	TaskUUID            *string `db:"task_uuid"`
+	ToolUUID            *string `db:"tool_uuid"`
+	TaskKind            string  `db:"task_kind"`
+	ParentTurnUUID      *string `db:"parent_turn_uuid"`
+	DelegationToolUUID  *string `db:"delegation_tool_uuid"`
+	ResumeInputUUID     *string `db:"resume_input_uuid"`
+	CompactAfterTools   bool    `db:"compact_after_tools"`
+	PreCompactionTokens int64   `db:"pre_compaction_tokens"`
+	Compactions         int     `db:"compactions"`
+	CompactContinue     bool    `db:"compact_continue"`
+	CompactionReport    string  `db:"compaction_report"`
 }
 
 type harnessWakeRow struct {
@@ -35,6 +33,7 @@ type harnessWakeRow struct {
 	OrganizationUUID string `db:"organization_uuid"`
 	WorkspaceUUID    string `db:"workspace_uuid"`
 	SessionUUID      string `db:"session_uuid"`
+	ThreadUUID       string `db:"thread_uuid"`
 	ResumeInputUUID  string `db:"resume_input_uuid"`
 	Kind             string `db:"resume_input_kind"`
 }
@@ -76,17 +75,15 @@ type harnessToolRow struct {
 	DenyMessage        string  `db:"deny_message"`
 	Result             *string `db:"result_text"`
 	Failed             bool    `db:"result_failed"`
-	DelegationToolUUID *string `db:"delegation_tool_uuid"`
+	SubagentThreadUUID *string `db:"subagent_thread_uuid"`
 }
 
 type harnessTaskParams struct {
-	Lease              HarnessTurnLease
-	TaskUUID           string
-	ToolUUID           string
-	Kind               string
-	State              string
-	SubagentThreadUUID *string
-	DelegationToolUUID *string
+	Lease    HarnessTurnLease
+	TaskUUID string
+	ToolUUID string
+	Kind     string
+	State    string
 }
 
 type harnessToolInsertParams struct {
@@ -110,11 +107,13 @@ type harnessToolDecisionParams struct {
 }
 
 type harnessResumeWaitingParams struct {
-	Ref       HarnessTurnRef
-	TaskUUID  string
-	ToolUUID  string
-	Kind      string
-	InputUUID string
+	Ref        HarnessTurnRef
+	FromState  string
+	ResumeKind string
+	TaskUUID   string
+	ToolUUID   string
+	Kind       string
+	InputUUID  string
 }
 
 type harnessToolResultParams struct {
@@ -126,7 +125,6 @@ type harnessToolResultParams struct {
 
 type harnessCompactionMarkParams struct {
 	Lease               HarnessTurnLease
-	Subagent            bool
 	PreCompactionTokens int64
 }
 
@@ -136,17 +134,11 @@ type harnessStartCompactionParams struct {
 	CompactContinue     bool
 	PreCompactionTokens int64
 	Report              string
-	Subagent            bool
-	SubagentThreadUUID  *string
-	DelegationToolUUID  *string
 }
 
 type harnessCompactionContinueParams struct {
-	Lease              HarnessTurnLease
-	TaskUUID           string
-	Subagent           bool
-	SubagentThreadUUID *string
-	DelegationToolUUID *string
+	Lease    HarnessTurnLease
+	TaskUUID string
 }
 
 type CloudHarnessMapper interface {
@@ -155,6 +147,7 @@ type CloudHarnessMapper interface {
 	Find(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	Lock(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	LockCurrentTurn(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
+	ListActiveChildTurns(ctx context.Context, sessionUUID string) ([]harnessTurnRow, error)
 	LockWaitingChoice(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	FindResumeWork(ctx context.Context, ref HarnessTurnRef, kind string) (harnessTurnRow, bool, error)
 	ResumeWaitingTools(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
@@ -175,8 +168,9 @@ type CloudHarnessMapper interface {
 	FindTool(ctx context.Context, ref HarnessTurnRef, toolUUID string) (harnessToolRow, bool, error)
 	ListTools(ctx context.Context, ref HarnessTurnRef) ([]harnessToolRow, error)
 	ListToolBatch(ctx context.Context, ref HarnessTurnRef, toolUUID string) ([]harnessToolRow, error)
-	CountExecutionTools(ctx context.Context, ref HarnessTurnRef, delegationToolUUID *string) (int, error)
+	CountExecutionTools(ctx context.Context, ref HarnessTurnRef) (int, error)
 	DecideTool(ctx context.Context, params harnessToolDecisionParams) (int64, error)
+	MarkToolDelegated(ctx context.Context, ref HarnessTurnRef, toolUUID, subagentThreadUUID string) (int64, error)
 	FinishTool(ctx context.Context, params harnessToolResultParams) (int64, error)
 	AdvanceTask(ctx context.Context, params harnessTaskParams) (int64, error)
 	MarkCompactAfterTools(ctx context.Context, params harnessCompactionMarkParams) (int64, error)

@@ -580,6 +580,13 @@ func (h *Handler) enqueueSessionSandboxReclaims(ctx context.Context, session db.
 
 func (h *Handler) finishSessionRemoval(ctx context.Context, removal db.SessionRemoval) {
 	h.codeSessions.PurgeWorkerEvents(ctx, removal.CodeSessionIDs)
+	if removal.Session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
+		if removal.SessionRetired {
+			h.codeSessions.PurgeHarnessSession(ctx, removal.Session.UUID)
+		} else if removal.ArchivedThreadUUID != "" {
+			h.codeSessions.PurgeHarnessThread(ctx, removal.Session.UUID, removal.ArchivedThreadUUID)
+		}
+	}
 	h.publishSessionEvents(ctx, removal.StatusEvents)
 	h.enqueueWebhooksForSessionEvents(ctx, removal.Session.WorkspaceUUID, removal.Session.ExternalID, removal.StatusEvents)
 }

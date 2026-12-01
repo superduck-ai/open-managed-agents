@@ -142,7 +142,7 @@ func (s *Service) beginModelRequest(ctx context.Context, workspaceID, sessionID,
 }
 
 func (s *Service) modelRequest(ctx context.Context, codeSession db.CodeSession, agentID, model string, lease *db.HarnessTurnLease) (*ModelRequest, error) {
-	if lease != nil && (codeSession.UUID != lease.CodeSessionUUID || codeSession.CurrentWorkerEpoch != lease.Epoch ||
+	if lease != nil && (codeSession.UUID != lease.CodeSessionUUID ||
 		codeSession.OrganizationUUID != lease.Ref.OrganizationUUID || codeSession.SessionUUID != lease.Ref.SessionUUID) {
 		return nil, db.ErrWorkerEpochMismatch
 	}

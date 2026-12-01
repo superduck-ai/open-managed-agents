@@ -1,0 +1,153 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+)
+
+const (
+	harnessTurnQueued  = "queued"
+	harnessTurnClaimed = "claimed"
+)
+
+type HarnessTurnMessage struct {
+	Text            string          `json:"text,omitempty"`
+	Metadata        json.RawMessage `json:"metadata,omitempty"`
+	PayloadBlobUUID *string         `json:"payload_blob_uuid,omitempty"`
+	LegacyEvent     json.RawMessage `json:"legacy_event,omitempty"`
+}
+
+type HarnessTurn struct {
+	Ref         HarnessTurnRef
+	Message     HarnessTurnMessage
+	State       string
+	PublishedAt *time.Time
+}
+
+func (t HarnessTurn) PendingPublication() bool {
+	return t.State == harnessTurnQueued && t.PublishedAt == nil
+}
+
+func harnessTurnRef(session Session, turnUUID string) HarnessTurnRef {
+	return HarnessTurnRef{
+		UUID:             turnUUID,
+		OrganizationUUID: session.OrganizationUUID,
+		WorkspaceUUID:    session.WorkspaceUUID,
+		SessionUUID:      session.UUID,
+		ThreadUUID:       session.UUID,
+	}
+}
+
+func enqueueHarnessTurnTx(ctx context.Context, mapper HarnessTurnMapper, session Session, event SessionEvent) error {
+	if session.ExecutionRuntime != sessioncontract.CloudHarnessRuntime || event.EventType != "user.message" {
+		return nil
+	}
+	message := HarnessTurnMessage{PayloadBlobUUID: event.PayloadBlobUUID}
+	if event.PayloadBlobUUID == nil {
+		input, err := sessioncontract.ParseHarnessUserInput(event.Payload)
+		if err != nil {
+			return err
+		}
+		message.Text, message.Metadata = input.Text, input.Metadata
+	}
+	raw, err := json.Marshal(message)
+	if err != nil {
+		return err
+	}
+	return mapper.Insert(ctx, harnessTurnInsertParams{
+		Ref:          harnessTurnRef(session, event.UUID),
+		InputMessage: string(raw),
+		CreatedAt:    event.CreatedAt,
+	})
+}
+
+func (r harnessTurnQueueRow) turn() (HarnessTurn, error) {
+	turn := HarnessTurn{
+		Ref: HarnessTurnRef{
+			UUID:             r.TurnUUID,
+			SessionUUID:      r.SessionUUID,
+			ThreadUUID:       r.ThreadUUID,
+			OrganizationUUID: r.OrganizationUUID,
+			WorkspaceUUID:    r.WorkspaceUUID,
+		},
+		State:       r.State,
+		PublishedAt: r.PublishedAt,
+	}
+	err := json.Unmarshal(r.InputMessage, &turn.Message)
+	return turn, err
+}
+
+func (r harnessSessionTurnRow) turn(scope HarnessTurnRef) (HarnessTurn, error) {
+	turn := HarnessTurn{
+		Ref: HarnessTurnRef{
+			UUID:             r.TurnUUID,
+			SessionUUID:      r.SessionUUID,
+			ThreadUUID:       r.ThreadUUID,
+			OrganizationUUID: scope.OrganizationUUID,
+			WorkspaceUUID:    scope.WorkspaceUUID,
+		},
+		State:       r.State,
+		PublishedAt: r.PublishedAt,
+	}
+	err := json.Unmarshal(r.InputMessage, &turn.Message)
+	return turn, err
+}
+
+func decodeHarnessTurns(rows []harnessTurnQueueRow, err error) ([]HarnessTurn, error) {
+	if err != nil {
+		return nil, err
+	}
+	turns := make([]HarnessTurn, len(rows))
+	for i, row := range rows {
+		turns[i], err = row.turn()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return turns, nil
+}
+
+func decodeHarnessSessionTurns(scope HarnessTurnRef, rows []harnessSessionTurnRow, err error) ([]HarnessTurn, error) {
+	if err != nil {
+		return nil, err
+	}
+	turns := make([]HarnessTurn, len(rows))
+	for i, row := range rows {
+		turns[i], err = row.turn(scope)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return turns, nil
+}
+
+func (d *DB) FindHarnessTurn(ctx context.Context, ref HarnessTurnRef) (HarnessTurn, bool, error) {
+	ref = ref.normalized()
+	row, found, err := NewHarnessTurnMapper(d.mapperDB).Find(ctx, ref)
+	if err != nil || !found {
+		return HarnessTurn{}, found, err
+	}
+	turn, err := row.turn(ref)
+	return turn, true, err
+}
+
+func (d *DB) FindDispatchableHarnessTurn(ctx context.Context, ref HarnessTurnRef) (HarnessTurn, bool, error) {
+	ref = ref.normalized()
+	row, found, err := NewHarnessTurnMapper(d.mapperDB).FindDispatchable(ctx, ref)
+	if err != nil || !found {
+		return HarnessTurn{}, found, err
+	}
+	turn, err := row.turn(ref)
+	return turn, true, err
+}
+
+func (d *DB) ListDispatchableHarnessTurns(ctx context.Context, limit int) ([]HarnessTurn, error) {
+	return decodeHarnessTurns(NewHarnessTurnMapper(d.mapperDB).ListDispatchable(ctx, limit))
+}
+
+func (d *DB) MarkHarnessTurnPublished(ctx context.Context, ref HarnessTurnRef) error {
+	return NewHarnessTurnMapper(d.mapperDB).MarkPublished(ctx, ref.normalized())
+}

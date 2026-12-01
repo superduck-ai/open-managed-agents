@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -81,6 +82,13 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 	if err != nil {
 		return err
 	}
+	if slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) {
+		h.codeSessions.TriggerHarnessTurnDispatch()
+	}
+	if slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.thread_status_idle" }) {
+		h.codeSessions.TriggerHarnessWake()
+		h.codeSessions.TriggerHarnessTurnDispatch()
+	}
 	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
 	if err != nil {
 		return err
@@ -98,14 +106,14 @@ func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurn
 	if err != nil || task.Kind != "" {
 		return &completion, err
 	}
-	input, found, err := h.db.FindHarnessInput(ctx, ref)
+	turn, found, err := h.db.FindHarnessTurn(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
 		return nil, db.ErrNotFound
 	}
-	inputMessage, err := h.eventPayloads.RestoreHarnessInput(ctx, input)
+	inputMessage, err := h.eventPayloads.RestoreHarnessTurn(ctx, turn)
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +161,7 @@ func (h *Handler) PublishHarnessDelegation(ctx context.Context, code db.CodeSess
 	if err != nil {
 		return err
 	}
+	h.codeSessions.TriggerHarnessTurnDispatch()
 	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
 	if err != nil {
 		return err

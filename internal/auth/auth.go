@@ -57,6 +57,8 @@ type Principal struct {
 	AgentVersion            int
 	ExecutionRuntime        string
 	WorkerEpoch             int64
+	HarnessThreadUUID       string
+	HarnessTurnUUID         string
 }
 
 func HashSecret(secret string) string {

@@ -1,0 +1,220 @@
+package codesessions
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+)
+
+type HarnessInputSenderFactory func(db.Session) cloudharness.InputSender
+
+func signalWake(ch chan struct{}) {
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) TriggerHarnessWake() {
+	if s == nil {
+		return
+	}
+	signalWake(s.harnessWake)
+}
+
+func (s *Service) TriggerHarnessTurnDispatch() {
+	if s == nil {
+		return
+	}
+	signalWake(s.harnessTurnWake)
+}
+
+func (s *Service) WithHarnessInputSender(factory HarnessInputSenderFactory) *Service {
+	s.harnessInputs = factory
+	return s
+}
+
+func (s *Service) WithHarnessSessionPurger(purge func(context.Context, string) error) *Service {
+	s.harnessSessionPurger = purge
+	return s
+}
+
+func (s *Service) WithHarnessThreadPurger(purge func(context.Context, string, string) error) *Service {
+	s.harnessThreadPurger = purge
+	return s
+}
+
+func (s *Service) PurgeHarnessSession(ctx context.Context, sessionUUID string) {
+	if s == nil || s.harnessSessionPurger == nil || sessionUUID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.harnessSessionPurger(ctx, sessionUUID); err != nil {
+		s.logger.WarnContext(ctx, "purge harness session subjects", "session_uuid", sessionUUID, "error", err)
+	}
+}
+
+func (s *Service) PurgeHarnessThread(ctx context.Context, sessionUUID, threadUUID string) {
+	if s == nil || s.harnessThreadPurger == nil || sessionUUID == "" || threadUUID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := s.harnessThreadPurger(ctx, sessionUUID, threadUUID); err != nil {
+		s.logger.WarnContext(ctx, "purge harness thread subjects", "session_uuid", sessionUUID, "thread_uuid", threadUUID, "error", err)
+	}
+}
+
+func (h *Handler) RunHarnessTurnMaintenance(ctx context.Context) {
+	if h.service.harnessInputs == nil {
+		return
+	}
+	h.runHarnessTurnMaintenance(ctx, time.Second, h.publishReadyHarnessResumes, h.publishDispatchableHarnessTurns)
+}
+
+func (h *Handler) runHarnessTurnMaintenance(ctx context.Context, interval time.Duration, publishReady, publishDispatchable func(context.Context) error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	var resumeWake, turnWake chan struct{}
+	if h.service != nil {
+		resumeWake = h.service.harnessWake
+		turnWake = h.service.harnessTurnWake
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-resumeWake:
+			if err := publishReady(ctx); err != nil {
+				h.logger.WarnContext(ctx, "harness resume publication failed", "error", err)
+			}
+		case <-turnWake:
+			if err := publishDispatchable(ctx); err != nil {
+				h.logger.WarnContext(ctx, "harness turn publication failed", "error", err)
+			}
+		case <-ticker.C:
+			if err := errors.Join(publishReady(ctx), publishDispatchable(ctx)); err != nil {
+				h.logger.WarnContext(ctx, "harness turn publication failed", "error", err)
+			}
+		}
+	}
+}
+
+func (h *Handler) publishReadyHarnessResumes(ctx context.Context) error {
+	inputs, err := h.db.ListReadyHarnessInputs(ctx, 64)
+	if err != nil {
+		return err
+	}
+	var publishErr error
+	for _, input := range inputs {
+		if err := h.publishHarnessWake(ctx, input); err != nil {
+			publishErr = errors.Join(publishErr, err)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return publishErr
+}
+
+func (h *Handler) publishHarnessWake(ctx context.Context, input db.HarnessWake) error {
+	var content cloudharness.Input
+	switch input.Kind {
+	case db.HarnessChoiceResponse:
+		content = cloudharness.ChoiceResponse{}
+	case db.HarnessToolResult:
+		content = cloudharness.ToolResultReady{}
+	case db.HarnessSubagentResult:
+		content = cloudharness.SubagentResultReady{}
+	default:
+		return db.ErrInvalidState
+	}
+	ref := input.Turn
+	session := db.Session{UUID: ref.SessionUUID, WorkspaceUUID: ref.WorkspaceUUID, OrganizationUUID: ref.OrganizationUUID}
+	message := cloudharness.InputMessage{GroupID: cloudharness.ThreadID(ref.EffectiveThreadUUID()), Content: content}
+	if err := h.service.harnessInputs(session).SendToInputQueue(ctx, message, input.InputUUID); err != nil {
+		return err
+	}
+	return h.db.MarkHarnessInputPublished(ctx, input)
+}
+
+func (s *Service) publishHarnessTurns(ctx context.Context, session db.Session, events []db.SessionEvent) error {
+	resumed := slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.status_running" })
+	for _, event := range events {
+		switch event.EventType {
+		case "user.custom_tool_result", "user.tool_confirmation":
+			if !resumed {
+				continue
+			}
+			if s.harnessInputs == nil {
+				return workerEventUnavailable(errors.New("harness input sender is unavailable"))
+			}
+			message := cloudharness.InputMessage{GroupID: cloudharness.ThreadID(session.UUID), Content: cloudharness.ChoiceResponse{}}
+			if err := s.harnessInputs(session).SendToInputQueue(ctx, message, event.UUID); err != nil {
+				return workerEventUnavailable(err)
+			}
+		case "user.message":
+			ref := db.HarnessTurnRef{
+				UUID:             event.UUID,
+				SessionUUID:      session.UUID,
+				ThreadUUID:       session.UUID,
+				OrganizationUUID: session.OrganizationUUID,
+				WorkspaceUUID:    session.WorkspaceUUID,
+			}
+			turn, found, err := s.db.FindDispatchableHarnessTurn(ctx, ref)
+			if err != nil {
+				return err
+			}
+			if found && turn.PendingPublication() {
+				if err := s.publishHarnessTurn(ctx, turn, s.db.MarkHarnessTurnPublished); err != nil {
+					return workerEventUnavailable(err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (h *Handler) publishDispatchableHarnessTurns(ctx context.Context) error {
+	turns, err := h.db.ListDispatchableHarnessTurns(ctx, 64)
+	if err != nil {
+		return err
+	}
+	var publishErr error
+	for _, turn := range turns {
+		publishErr = errors.Join(publishErr, h.service.publishHarnessTurn(ctx, turn, h.db.MarkHarnessTurnPublished))
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return publishErr
+}
+
+func (s *Service) publishHarnessTurn(ctx context.Context, turn db.HarnessTurn, markPublished func(context.Context, db.HarnessTurnRef) error) error {
+	if s.harnessInputs == nil {
+		return errors.New("harness input sender is unavailable")
+	}
+	message, err := s.eventPayloads.RestoreHarnessTurn(ctx, turn)
+	if err != nil {
+		return err
+	}
+	ref := turn.Ref
+	session := db.Session{UUID: ref.SessionUUID, WorkspaceUUID: ref.WorkspaceUUID, OrganizationUUID: ref.OrganizationUUID}
+	inputMessage := cloudharness.InputMessage{
+		GroupID:  cloudharness.ThreadID(ref.EffectiveThreadUUID()),
+		Content:  cloudharness.UserMessage{Text: message.Text},
+		Metadata: message.Metadata,
+	}
+	if err := s.harnessInputs(session).SendToInputQueue(ctx, inputMessage, ref.UUID); err != nil {
+		return err
+	}
+	return markPublished(ctx, ref)
+}

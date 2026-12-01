@@ -107,7 +107,7 @@ func (h *Handler) harnessDelegationOutcome(ctx context.Context, code db.CodeSess
 	if err != nil {
 		return sessioncontract.HarnessToolResult{}, false, err
 	}
-	if config == nil || tool.DelegationToolUUID != nil {
+	if config == nil || lease.Ref.EffectiveThreadUUID() != lease.Ref.SessionUUID {
 		return failedHarnessDelegation("Subagent delegation is disabled for this thread."), false, nil
 	}
 	if tool.Name == "list_agents" {

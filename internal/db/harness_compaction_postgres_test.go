@@ -196,7 +196,7 @@ func TestHarnessSubagentCompactionPreservesReportPostgres(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	child := claimNextHarnessTask(t, store, ref, HarnessSubagentTask)
+	child := claimDispatchedChildTurn(t, store, tool.UUID)
 	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelStart, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestHarnessSubagentCompactionPreservesReportPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	childCompact := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+	childCompact := claimNextHarnessTask(t, store, child.Lease.Ref, HarnessCompactionTask)
 	if childCompact.Subagent == nil || childCompact.Subagent.UUID != child.Subagent.UUID {
 		t.Fatalf("subagent compaction lost child thread: %+v", childCompact.Subagent)
 	}
@@ -230,7 +230,7 @@ func TestHarnessSubagentCompactionPreservesReportPostgres(t *testing.T) {
 	if err != nil || !found || row.Result == nil || !strings.Contains(*row.Result, "Exact child findings.") || strings.Contains(*row.Result, "Child summarized.") {
 		t.Fatalf("parent received wrong child report: %+v, %v", row, err)
 	}
-	parentResume := claimNextHarnessTask(t, store, ref, HarnessModelTask)
+	parentResume := claimReadyWake(t, store, ref, HarnessSubagentResult, HarnessModelTask)
 	if parentResume.Subagent != nil {
 		t.Fatalf("parent did not resume after child compaction: %+v", parentResume.Subagent)
 	}

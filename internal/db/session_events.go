@@ -79,7 +79,7 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 				return sessionEventBatchResult{}, err
 			}
 			if write.Inserted {
-				if err := enqueueHarnessInputTx(ctx, NewHarnessInputMapper(executor), session, write.Event); err != nil {
+				if err := enqueueHarnessTurnTx(ctx, NewHarnessTurnMapper(executor), session, write.Event); err != nil {
 					return sessionEventBatchResult{}, err
 				}
 				result.Events = append(result.Events, write.Event)

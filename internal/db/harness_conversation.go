@@ -24,7 +24,7 @@ type harnessStore struct {
 var _ harness.ConversationStore = (*HarnessConversationStore)(nil)
 
 func (d *DB) HarnessConversation(lease HarnessTurnLease) *HarnessConversationStore {
-	return &HarnessConversationStore{harnessStore: harnessStore{database: d, lease: lease}}
+	return &HarnessConversationStore{harnessStore: harnessStore{database: d, lease: lease.normalized()}}
 }
 
 func (r HarnessTurnRef) conversationScope() harnessConversationScope {
@@ -38,9 +38,6 @@ func (s *harnessStore) key(threadID harness.ThreadID) harnessThreadKey {
 func (s *harnessStore) turnUUID() *string {
 	if s.lease.Epoch == 0 {
 		return nil
-	}
-	if s.lease.DelegationToolUUID != "" {
-		return &s.lease.DelegationToolUUID
 	}
 	return &s.lease.Ref.UUID
 }

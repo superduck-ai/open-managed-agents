@@ -1,0 +1,56 @@
+package db
+
+import (
+	"context"
+	"time"
+)
+
+//go:generate go tool sqlmapgen -dir $PWD -mapper HarnessTurnMapper -sql ./harness_turn_mapper.xml -out ./harness_turn_mapper.sqlmap.gen.go -dialect postgres
+
+type harnessTurnInsertParams struct {
+	Ref                HarnessTurnRef
+	ParentTurnUUID     *string
+	DelegationToolUUID *string
+	InputMessage       string
+	CreatedAt          time.Time
+}
+
+type harnessTurnQueueRow struct {
+	TurnUUID           string     `db:"turn_uuid"`
+	SessionUUID        string     `db:"session_uuid"`
+	ThreadUUID         string     `db:"thread_uuid"`
+	OrganizationUUID   string     `db:"organization_uuid"`
+	WorkspaceUUID      string     `db:"workspace_uuid"`
+	ParentTurnUUID     *string    `db:"parent_turn_uuid"`
+	DelegationToolUUID *string    `db:"delegation_tool_uuid"`
+	InputMessage       []byte     `db:"input_message"`
+	State              string     `db:"state"`
+	PublishedAt        *time.Time `db:"published_at"`
+}
+
+type harnessSessionTurnRow struct {
+	TurnUUID           string     `db:"turn_uuid"`
+	SessionUUID        string     `db:"session_uuid"`
+	ThreadUUID         string     `db:"thread_uuid"`
+	ParentTurnUUID     *string    `db:"parent_turn_uuid"`
+	DelegationToolUUID *string    `db:"delegation_tool_uuid"`
+	InputMessage       []byte     `db:"input_message"`
+	State              string     `db:"state"`
+	PublishedAt        *time.Time `db:"published_at"`
+}
+
+type HarnessTurnMapper interface {
+	Insert(ctx context.Context, params harnessTurnInsertParams) error
+	Find(ctx context.Context, ref HarnessTurnRef) (harnessSessionTurnRow, bool, error)
+	FindFirstPending(ctx context.Context, ref HarnessTurnRef) (string, bool, error)
+	FindDispatchable(ctx context.Context, ref HarnessTurnRef) (harnessSessionTurnRow, bool, error)
+	ListDispatchable(ctx context.Context, limit int) ([]harnessTurnQueueRow, error)
+	ListDispatchableForSession(ctx context.Context, ref HarnessTurnRef) ([]harnessSessionTurnRow, error)
+	ListQueuedChildren(ctx context.Context, sessionUUID string) ([]harnessSessionTurnRow, error)
+	MarkPublished(ctx context.Context, ref HarnessTurnRef) error
+	SetQueuedState(ctx context.Context, ref HarnessTurnRef, state string) (int64, error)
+	Delete(ctx context.Context, ref HarnessTurnRef) error
+	DeleteQueued(ctx context.Context, ref HarnessTurnRef) (int64, error)
+	DeleteByThread(ctx context.Context, sessionUUID, threadUUID string) error
+	DeleteBySession(ctx context.Context, ref HarnessTurnRef) error
+}

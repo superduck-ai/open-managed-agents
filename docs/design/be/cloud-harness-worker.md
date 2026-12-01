@@ -42,13 +42,18 @@ sequenceDiagram
 
 Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目录与 Memory 目录的顺序组装 system 文本。每次模型请求另附当前时间提醒。每次模型请求按实际选中的模型查询所属组织的模型目录。首轮、工具续跑和子 Agent 请求都将配置的 `max_output_tokens` 传给 Fantasy。模型未配置该字段时使用 16,384 token。规则按 Harness 的工具与线程能力调整，详见 [Agent 分层系统提示词](agent-system-prompt.md)。
 
-版本 4 的新投递包括用户文本、选择响应引用和沙箱工具结果引用。各类投递都带组织、工作区和会话范围。用户输入的 `Nats-Msg-Id` 使用公开事件 UUID，选择响应用 `choice_response:<event_uuid>`，异步工具完成用 `tool_result:<tool_uuid>`。单条输入事件及子 Agent 委派提示词上限为 512 KiB（超过 32 KiB 持久化阈值时自动经 `event_payload_blobs` 外置并在入队前还原），对应 `OMA_HARNESS_TASKS` JetStream 单消息上限为 1 MiB。
+版本 5 的新投递拆分为两个独立 JetStream WorkQueue Stream，均使用按 `(session_uuid, thread_uuid)` 组织的动态 Subject 与单个通配符共享 durable pull consumer：
 
-Session API 在同一个事务中写入公开用户事件和内部输入。Session 激活时持有 Session 与 Code Session 行锁，从内部队列读取待发布的输入，取得所有 PubAck 后切换到 active。active Session 的 Events API 在提交后立即尝试通过 `InputSender` 投递。发布失败时返回 503，客户端使用相同的 `Idempotency-Key` 重试，服务端复用原事件 UUID。Harness 输入维护循环也会补发 active Session 已提交但未记录 PubAck 的输入，包括进程在提交和投递之间退出的情况。
+- **`OMA_HARNESS_TURNS`**（`oma.harness.turns.v1.<session_uuid>.<thread_uuid>`，共享 consumer `oma_harness_turns` 过滤 `oma.harness.turns.v1.>`）：承载新会话轮次（`user_input`，包括根线程用户输入与子线程委派轮次）；`Nats-Msg-Id` 为 `turn_uuid`（根线程为 `user.message` UUID，子线程为 `delegation_tool_uuid`）。
+- **`OMA_HARNESS_RESUMES`**（`oma.harness.resumes.v1.<session_uuid>.<thread_uuid>`，共享 consumer `oma_harness_resumes` 过滤 `oma.harness.resumes.v1.>`）：承载选择/审批响应（`choice_response:<event_uuid>`）、异步工具完成（`tool_result:<tool_uuid>`）和子 Agent 批次回流（`subagent_result:<delegation_tool_uuid>`）恢复引用。
 
-Worker 领取时锁定 `harness_thread_state` 的根线程回合。`execution_input_uuid` 指向原始输入，`execution` 记录回合状态、当前阶段、租约、重试次数和恢复输入的身份。当前回合未结束时，后续输入延迟重试。没有活跃回合时，Worker 只为 `harness_inputs` 的队首创建回合，并在同一事务中将输入转为 `claimed`。领取时增加 worker epoch，有效租约内才允许确认输入和开始模型请求。
+各类投递都带组织、工作区、会话与线程范围。单条输入事件及子 Agent 委派提示词上限为 512 KiB（超过 32 KiB 持久化阈值时自动经 `event_payload_blobs` 外置并在入队前还原），对应两条 Stream 单消息上限均为 1 MiB。
 
-`harness_inputs` 通过 `session_uuid` 关联会话，并复用公开事件 UUID 作为 `input_uuid` 和 JetStream 去重键。新输入的 `input_message` 保存正文和可选 metadata，外置内容沿用已有对象引用。队列按数据库内部 `id` 排序，PubAck 更新 `published_at`，领取前取消将状态改为 `cancelled`。已取消的输入重复投递时直接确认。迁移 `00178` 将现有待领取和活跃回合的输入带入内部队列。删除会话时清理对应输入。
+Session API 在同一个事务中写入公开用户事件和内部 `harness_turns` 记录（子线程委派时在同一事务写入 `harness_turns` 并记录 `parent_turn_uuid` 与 `delegation_tool_uuid`）。`harness_turns` 按 `(session_uuid, thread_uuid)` 充当单在途队头闸门：只有当前线程无活跃回合（不含 `pending`、`running`、`waiting_choice`、`waiting_tool`、`waiting_subagent`）且本条为该线程队首未发布记录时，才发布到 `OMA_HARNESS_TURNS` 并记录 `published_at`。Session 激活时持有 Session 与 Code Session 行锁，只发布各线程的队首待派发回合，取得 PubAck 后切换到 active。active Session 的 Events API 在提交后检查新记录是否满足队头闸门；满足时立即发布并等待 PubAck（发布失败返回 503，客户端复用 `Idempotency-Key` 重试），前面已有活跃或排队回合时直接落库返回、不提前发往 NATS。当活跃回合进入终态（`completed`、`failed`、`interrupted`）或在排队阶段被取消时，事务原子删除对应 `harness_turns` 行，并立即触发维护循环派发同线程下一条队首回合；1 秒维护循环同时兜底补发崩溃遗漏的队首回合与待恢复唤醒。
+
+Worker 领取时锁定 `harness_thread_state` 对应 `(session_uuid, thread_uuid)` 的线程回合。`execution_input_uuid` 指向当前线程轮次 ID，`execution` 记录回合状态、当前阶段、租约、重试次数和恢复输入的身份（子线程同时携带 `parent_turn_uuid` 与 `delegation_tool_uuid`）。没有活跃回合时，Worker 只为该线程 `harness_turns` 的队首创建回合，并在同一事务中将记录转为 `claimed`。迁移 `00187` 将 Cloud Harness 执行租约下沉到 `harness_thread_state`（`lease_token_hash`、`lease_expires_at`、`worker_epoch`），领取时递增该线程独立的 `worker_epoch` 并签发仅绑定 `(session_uuid, thread_uuid, turn_uuid, worker_epoch)` 的短期 Bearer Token，不再争用 `code_sessions` 单租约；有效租约内才允许确认输入、发起模型请求、提交事件流、读取技能与调用沙箱工具。
+
+`harness_turns` 通过 `(session_uuid, thread_uuid)` 关联会话与线程，复用公开事件 UUID（或子线程 `delegation_tool_uuid`）作为 `turn_uuid` 和 JetStream 去重键。`input_message` 保存正文和可选 metadata，外置内容沿用已有对象引用。队列按数据库内部 `id` 排序，PubAck 更新 `published_at`，状态为 `queued` 或 `claimed`；领取前取消或回合终态结算时直接删除对应行，保持热表极薄。已取消或已结算的重复投递查不到记录时由 Worker 直接确认。迁移 `00178` 最初建立 `harness_inputs`，迁移 `00186` 将其重命名为 `harness_turns`、补充 `thread_uuid` 列并清理已取消/已终态历史行，迁移 `00187` 增加 `parent_turn_uuid` / `delegation_tool_uuid` 与按线程租约列并放开子线程 `harness_thread_execution_check`。删除会话时同步清理 `harness_turns`。归档或删除整个会话，或归档最后一个存活线程使会话终止时，按 `oma.harness.{turns,resumes}.v1.<session_uuid>.>` 清空该会话的 JetStream 残留消息；归档空闲子线程时仅删除该子线程的 `harness_turns` 行并按 `oma.harness.{turns,resumes}.v1.<session_uuid>.<thread_uuid>` 清空该子线程残留消息，只要会话仍然存活，根线程和其他线程已发布的 Turns 与 Resumes 都能继续消费。
 
 服务端接受输入时返回并实时发布 `processed_at=null` 的接收回执。Worker 发起首个模型请求时，模型网关在现有启动事务中为同一条用户事件写入 `processed_at` 并记录模型开始。两条事件共用本次启动时间，提交后按用户输入确认、模型开始的顺序发布。模型重试沿用首次确认时间。
 
@@ -56,7 +61,7 @@ Worker 领取时锁定 `harness_thread_state` 的根线程回合。`execution_in
 
 Infinity 的 AWS 部署使用 SQS FIFO，按线程设置 MessageGroupId，默认每次 Lambda 调用接收一条投递。不同消息组可并行调用。同一批含多个线程时，Infinity 的 `AgentSystem::step` 按线程分组，并发执行各组，等待全部结束。
 
-OMA 对应的并发边界是一条投递。直接执行 `oma-harness-worker` 时，进程处理一条投递后退出。常驻模式 `-serve` 从 JetStream 逐条拉取，每收到一条就启动独立处理。每次只发起一个拉取请求，未确认投递数由 JetStream consumer 的 `MaxAckPending` 控制。每条投递独立执行步骤、续租、确认或归还投递。PostgreSQL 的队首检查和执行租约保证同一 Session 串行，不同 Session 可以同时运行。停机信号停止拉取、取消进行中的调用并等待各投递结算后关闭连接。
+OMA 对应的并发边界是一条投递。直接执行 `oma-harness-worker` 时，进程从 `OMA_HARNESS_RESUMES`（优先）或 `OMA_HARNESS_TURNS` 领取一条投递后退出。常驻模式 `-serve` 同时在两个通道各自维持一个拉取循环，每收到一条就启动独立处理。每个通道空闲时只发起一个拉取请求，未确认投递数由各自 JetStream consumer 的 `MaxAckPending` 控制。每条投递独立执行步骤、续租、确认或归还投递。PostgreSQL 的按线程单在途队头闸门与执行租约保证同一线程串行，不同会话和不同线程可以同时运行。停机信号停止拉取、取消进行中的调用并等待各投递结算后关闭连接。
 
 等待用户选择或长时间执行的沙箱工具时，处理循环确认本次投递并释放执行容量，下一条外部结果输入恢复原回合。常驻模式记录当前已领取的投递数，同一投递连续执行模型和工具步骤时只计一次。
 
@@ -141,11 +146,33 @@ Harness 读取 Code Session 已固定的 `subagents` 配置，遵守 inline 开�
 
 线程创建沿用 Infinity 的 `SpawnContext` 语义。默认创建独立上下文，父 Agent 通过 `prompt` 显式交代任务与授权限制。显式设置 `fresh_context: false` 时，子线程只继承到未结算委派调用之前的父线程历史。续聊始终使用原子线程的历史。线程关系和模型历史分别保存在 `session_threads` 和 `harness_thread_hierarchy` / `harness_conversation_history`。
 
-父线程提交委派工具调用后，当前 Worker 在同一个 PG 事务里登记或恢复子线程，并写入公开委派消息。子线程首个模型结果提交时一起写入委派输入。一个 Session 共享一把执行租约。Worker 使用当前输入继续执行子线程，直到等待沙箱结果或生成最终报告。报告写入子线程历史，也作为父调用的工具结果保存。子模型耗尽重试时，父调用得到失败结果，父回合可以继续。并行子线程和中间报告留给后续调度扩展。
+父线程提交委派工具调用后，当前 Worker 在同一个 PG 事务里登记或恢复子线程、在父工具行记录 `subagent_thread_uuid`、向 `harness_turns` 写入独立子线程轮次（`turn_uuid = delegation_tool_uuid`）并写入公开委派消息；提交后立即唤醒派发循环将子轮次发布到 `oma.harness.turns.v1.<session_uuid>.<child_thread_uuid>`。若同批次还有其他未启动的委派或普通工具，父线程继续推进并可与已派发子线程并行执行；当批次内所有未完成工具均已委派为在途子线程时，父线程进入 `waiting_subagent`、撤销父租约，父 Worker 确认当前投递并释放容量。
 
-根线程执行检查点中的 `subagent_thread_uuid` 和 `delegation_tool_uuid` 决定当前租约的执行线程和报告目标。子工具通过对应的助手历史行关联委派。旧投递重放时，Worker 按 PG 中的当前阶段继续，避免重复创建子线程或回填报告。子线程的模型预览、模型事件及工具事件都进入对应 Session Thread 事件流。委派和报告按现有规则在父子线程各留一个事件副本。
+每个子线程拥有独立的 `harness_thread_state` 执行行、独立租约与 `worker_epoch`、独立工具配额（16 次）和独立上下文压缩状态（3 次上限），可由任意 Worker 并行领取执行、挂起等待沙箱工具并通过 `OMA_HARNESS_RESUMES`（`tool_result`）恢复。子线程产出最终报告、压缩后完结或重试耗尽时，在同一事务内结算自身回合、删除子线程 `harness_turns` 行、写入子线程报告和父工具结果；仅当父线程处于 `waiting_subagent` 且该批次全部工具都已取得结果时，事务才将父线程置回 `pending` 并设置 `resume_input_kind = 'subagent_result'` 与 `wake_pending = true`，随后唤醒维护循环向 `oma.harness.resumes.v1.<session_uuid>.<root_thread_uuid>` 发布回流恢复消息。子线程的模型预览、模型事件及工具事件均进入对应 Session Thread 事件流；委派和报告按现有规则在父子线程各留一个事件副本。
 
-普通测试覆盖工具策略、预定义 Agent 选择和子任务输入。定向 PostgreSQL 回归覆盖旧租约拒绝、上下文隔离、沙箱任务检查点、报告回传、继续原线程和重试耗尽。
+```mermaid
+sequenceDiagram
+    participant P as 父线程 Worker
+    participant D as PostgreSQL
+    participant T as OMA_HARNESS_TURNS
+    participant C as 子线程 Worker
+    participant R as OMA_HARNESS_RESUMES
+    P->>D: StartHarnessSubagent（写 child harness_turns，标记 subagent_thread_uuid）
+    alt 批次内已无未启动工具
+        D-->>P: 父线程转入 waiting_subagent 并撤销父租约
+        P->>T: DoubleAck 释放容量
+    else 批次内仍有其他工具/委派
+        D-->>P: 父线程继续执行同批下一个工具
+    end
+    D->>T: 发布子线程 Turn（oma.harness.turns.v1.<session>.<child>）
+    T->>C: 独立 Worker 领取子线程租约并执行（可独立 waiting_tool/压缩）
+    C->>D: 结算子线程、写父工具结果；若父批次全部完成则置 wake_pending
+    C->>T: DoubleAck 子线程投递
+    D->>R: 发布 subagent_result（oma.harness.resumes.v1.<session>.<root>）
+    R->>P: 任意 Worker 领取父线程新租约并携带全部工具结果继续模型调用
+```
+
+普通测试覆盖工具策略、预定义 Agent 选择、子线程路由与单线程清理。定向 PostgreSQL 回归覆盖旧租约拒绝、上下文隔离、子线程独立领取/沙箱工具挂起恢复、多子线程并行执行与 fan-in 唤醒、同批混合工具并发、报告回传、继续原线程、压缩保护、单子线程中断恢复父线程及主线程中断级联停止。
 
 ## 上下文压缩
 
@@ -170,9 +197,9 @@ flowchart TD
 
 ## 停止执行
 
-控制台的停止按钮通过 Session Events API 提交 `user.interrupt`，从根线程状态定位并结算当前回合。请求指定子线程的 `session_thread_id` 时，只停止该子线程，父模型收到中断工具结果后继续。省略线程 ID 或指定主线程时，停止整个当前回合，包括它的活跃子线程。如果还没有活跃回合，则取消第一条待领取的用户输入。待答问卷随回合中断清除。
+控制台的停止按钮通过 Session Events API 提交 `user.interrupt`。请求指定子线程的 `session_thread_id` 时，直接定位并停止该子线程的活跃或已排队委派轮次，释放其租约与 `harness_turns` 行，向父工具写入中断错误结果；若父线程处于 `waiting_subagent` 且该批次全部工具已结算，则通过 `subagent_result` 唤醒父线程继续。省略线程 ID 或指定主线程时，先级联停止该会话下所有活跃及排队子线程，再停止主线程当前回合（并闭合包含已委派子线程在内的批次工具历史）；如果主线程没有活跃回合，则取消第一条待领取的用户输入。待答问卷随回合中断清除。
 
-中断事务撤销当前租约，结算已打开的模型请求和待处理的工具调用，并写入空闲事件。被中断的会话和线程在公开事件中使用 `stop_reason.type=end_turn`。被停止的回合在 Harness 内部记为 `interrupted`，被中断的子线程委派向父线程返回 `is_error=true`。Worker 在下一次续租失败时取消模型请求。排队的沙箱调用直接取消，运行中的调用由现有沙箱取消协议停止。子线程中断后父线程按 PG 检查点恢复。当前输入仍在处理时由同一 Worker 继续。子线程已因沙箱工具挂起时，API 发布已挂起的恢复输入，唤醒 Worker 继续父线程。重复停止已经空闲的子线程不会推进父任务。已停止的子线程可以通过 `send_message` 接受新任务。
+中断事务撤销对应线程租约，结算已打开的模型请求和待处理的工具调用，并写入空闲事件。被中断的会话和线程在公开事件中使用 `stop_reason.type=end_turn`。被停止的回合在 Harness 内部记为 `interrupted`，被中断的子线程委派向父线程返回 `is_error=true`。Worker 在下一次续租失败时取消模型请求。排队的沙箱调用直接取消，运行中的调用由现有沙箱取消协议停止。单子线程被中断后，API 立即触发唤醒循环向 `OMA_HARNESS_RESUMES` 发布 `subagent_result`，由任意 Worker 恢复父线程；重复停止已经空闲的子线程不会推进父任务。已停止的子线程可以通过 `send_message` 接受新任务。
 
 ```json
 {"events":[{"type":"user.interrupt","session_thread_id":"sthr_..."}]}
@@ -182,7 +209,7 @@ flowchart TD
 
 CMA 允许在创建会话时提交 `initial_events`，也允许在普通 `running` 状态下继续提交 `user.message`。服务端按接收顺序处理输入，排队期间 `processed_at` 为 `null`。List Events 按 `processed_at` 排序，默认升序。[Events and streaming](https://platform.claude.com/docs/en/managed-agents/events-and-streaming) · [List Events](https://platform.claude.com/docs/en/api/beta/sessions/events/list)
 
-OMA 在接收事务中写入 `session_events` 和 `harness_inputs`。以创建会话时的 `initial_events` 或 A 执行 Bash 时收到 B 为例：
+OMA 在接收事务中写入 `session_events` 和 `harness_turns`。以创建会话时的 `initial_events` 或 A 执行 Bash 时收到 B 为例：
 
 | 查询时点 | 实时 SSE | Session 和 Thread 的 List Events |
 | --- | --- | --- |
@@ -214,7 +241,7 @@ go build -o /tmp/oma-harness-worker ./cmd/oma-harness-worker
 CONFIG_FILE=/absolute/path/config.yaml /tmp/oma-harness-worker -api-url http://127.0.0.1:18080
 ```
 
-定向真实验证使用隔离 JetStream 和空的测试 Workspace，并从本机供应商文件选择一个 Messages 模型。测试验证激活期输入包含正文，制造一次发布失败并用原幂等键恢复，还会验证较晚输入无法抢先领取。Session 和主 Thread 的预览应与同一个最终回复对齐，未开启预览的连接直接收到最终回复。第二轮验证网关故障后的重投和会话恢复。最后重放已结算输入，并核对 Session 和 Thread 的历史事件。
+定向真实验证使用隔离 JetStream 和空的测试 Workspace，并从本机供应商文件选择一个 Messages 模型。测试先消费激活期首轮输入并验证 Session 和主 Thread 预览与最终回复对齐，随后在空闲可派发队首上制造一次发布失败（503）并用原幂等键重试成功，再在队首未消费时提交后续输入验证非队首直接落库排队、不提前发布且无法抢先领取。第二轮验证网关故障后的重投和会话恢复，结算后自动派发并完成第三轮排队输入。最后重放已结算投递，并核对 Session 和 Thread 的历史事件。
 
 ```sh
 CONFIG_FILE=/absolute/path/config.yaml \

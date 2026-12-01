@@ -83,12 +83,17 @@ func (h *Handler) beginModelRequest(r *http.Request, principal auth.Principal, m
 	}
 	if principal.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
 		id, err := uuid.Parse(r.Header.Get(sessioncontract.HarnessTurnHeader))
-		if err != nil {
+		if err != nil || (principal.HarnessTurnUUID != "" && principal.HarnessTurnUUID != id.String()) {
 			return nil, db.ErrWorkerEpochMismatch
 		}
 		lease := db.HarnessTurnLease{
-			Ref: db.HarnessTurnRef{UUID: id.String(), OrganizationUUID: principal.OrganizationUUID,
-				WorkspaceUUID: principal.WorkspaceUUID, SessionUUID: principal.PublicSessionUUID},
+			Ref: db.HarnessTurnRef{
+				UUID:             id.String(),
+				OrganizationUUID: principal.OrganizationUUID,
+				WorkspaceUUID:    principal.WorkspaceUUID,
+				SessionUUID:      principal.PublicSessionUUID,
+				ThreadUUID:       principal.HarnessThreadUUID,
+			},
 			CodeSessionUUID: principal.CodeSessionUUID, Epoch: principal.WorkerEpoch,
 		}
 		return h.codeSessions.BeginHarnessModelRequest(r.Context(), lease, principal.PublicSessionExternalID, principal.CodeSessionExternalID, model)

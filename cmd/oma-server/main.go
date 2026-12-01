@@ -125,12 +125,16 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	defer drainNATS(natsConnection, logger)
 	var harnessInputSender codesessions.HarnessInputSenderFactory
+	var harnessSessionPurger func(context.Context, string) error
+	var harnessThreadPurger func(context.Context, string, string) error
 	if cfg.EnvironmentRunner.CloudHarness {
 		harnessQueue, err := harnessworker.Provision(ctx, natsConnection, cfg.NATS.WorkerEventStream.Replicas)
 		if err != nil {
 			return fmt.Errorf("configure harness task stream: %w", err)
 		}
 		harnessInputSender = harnessQueue.InputSender
+		harnessSessionPurger = harnessQueue.PurgeSession
+		harnessThreadPurger = harnessQueue.PurgeThread
 	}
 	sessionEventBus, err := sessionfanout.NewNATS(ctx, natsConnection, logger.With("component", "session_event_bus"))
 	if err != nil {
@@ -294,6 +298,8 @@ func run(bootstrap *slog.Logger) (err error) {
 		SessionEventBus:        sessionEventBus,
 		WorkerEventBroker:      workerEventBroker,
 		HarnessInputSender:     harnessInputSender,
+		HarnessSessionPurger:   harnessSessionPurger,
+		HarnessThreadPurger:    harnessThreadPurger,
 		TunnelBroker:           tunnelBroker,
 		TunnelPresence:         tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
 		WorkerEventAcks:        workerEventAcks,
@@ -426,10 +432,19 @@ func startStateMetrics(ctx context.Context, cfg config.Config, database *db.DB, 
 	if !cfg.Telemetry.StateMetricsActive() {
 		return func() {}, nil
 	}
+	streams := []string{workerevents.StreamName, webhooks.StreamName, tunnels.CommandStreamName, telemetryexport.StreamName}
+	consumers := []statemetrics.ConsumerTarget{{Stream: webhooks.StreamName, Consumer: webhooks.DeliveryConsumerName}}
+	if cfg.EnvironmentRunner.CloudHarness {
+		streams = append(streams, harnessworker.TurnsStreamName, harnessworker.ResumesStreamName)
+		consumers = append(consumers,
+			statemetrics.ConsumerTarget{Stream: harnessworker.TurnsStreamName, Consumer: harnessworker.TurnsConsumerName},
+			statemetrics.ConsumerTarget{Stream: harnessworker.ResumesStreamName, Consumer: harnessworker.ResumesConsumerName},
+		)
+	}
 	reporter, err := statemetrics.New(statemetrics.Dependencies{
 		DB: database, NATS: natsConnection, Config: cfg.Telemetry.StateMetrics,
-		Streams:   []string{workerevents.StreamName, webhooks.StreamName, tunnels.CommandStreamName, telemetryexport.StreamName},
-		Consumers: []statemetrics.ConsumerTarget{{Stream: webhooks.StreamName, Consumer: webhooks.DeliveryConsumerName}},
+		Streams:   streams,
+		Consumers: consumers,
 		Logger:    logger.With("component", "state_metrics"),
 	})
 	if err != nil {

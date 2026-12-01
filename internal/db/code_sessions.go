@@ -81,6 +81,8 @@ type CodeSessionCredentialContext struct {
 	AccountEmail            string
 	ExecutionRuntime        string
 	WorkerEpoch             int64
+	HarnessThreadUUID       string
+	HarnessTurnUUID         string
 }
 
 // CodeSessionNetworkPolicyContext 是 upstream proxy 每次 CONNECT 授权所需的
@@ -264,16 +266,23 @@ func (tx ManagedAgentActivationTx) ActivateCodeSession(
 
 // GetCodeSessionByOAuthAccessTokenHash 只返回 session 与 CCR worker lease 仍存活的凭证上下文。
 func (d *DB) GetCodeSessionByOAuthAccessTokenHash(ctx context.Context, tokenHash string) (CodeSessionCredentialContext, error) {
-	// 调用方只传 SHA-256 hash，明文 OAuth-compatible token 不进入数据库边界。
+	hash := strings.TrimSpace(tokenHash)
 	mapper := NewCodeSessionMapper(d.mapperDB)
-	row, err := mapper.FindCredentialByOAuthAccessTokenHash(ctx, strings.TrimSpace(tokenHash))
+	row, err := mapper.FindCredentialByOAuthAccessTokenHash(ctx, hash)
+	if err == nil {
+		return row.context(), nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return CodeSessionCredentialContext{}, err
+	}
+	harnessRow, err := mapper.FindCredentialByHarnessLeaseTokenHash(ctx, hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CodeSessionCredentialContext{}, ErrNotFound
 	}
 	if err != nil {
 		return CodeSessionCredentialContext{}, err
 	}
-	return row.context(), nil
+	return harnessRow.context(), nil
 }
 
 // GetCodeSessionCredentialContextForIssue 用于初始 session-ingress JWT 签发，并将查询绑定到预期租户。

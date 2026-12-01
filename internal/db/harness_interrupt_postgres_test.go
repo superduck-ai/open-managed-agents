@@ -29,8 +29,8 @@ func TestHarnessInterruptFirstQueuedInputPostgres(t *testing.T) {
 	}
 	requireInterruptEndTurn(t, changes.Events, "session.status_idle", "")
 	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", "sthr_harness")
-	if input, found, err := store.FindHarnessInput(ctx, first); err != nil || !found || input.State != harnessInputCancelled {
-		t.Fatalf("first queued input was not cancelled: %q, %t, %v", input.State, found, err)
+	if turn, found, err := store.FindHarnessTurn(ctx, first); err != nil || found {
+		t.Fatalf("first queued turn was not removed on interrupt: %+v, %t, %v", turn, found, err)
 	}
 	if _, err := store.HarnessTurnState(ctx, first); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("queued cancellation created a turn: %v", err)
@@ -50,7 +50,7 @@ func TestHarnessInterruptSubagentResumesParentPostgres(t *testing.T) {
 	if child.Subagent == nil {
 		t.Fatal("subagent checkpoint has no thread")
 	}
-	startID := maevents.HarnessModelRequestID(child.CodeSession.ExternalID, ref.UUID, child.Lease.Epoch)
+	startID := maevents.HarnessModelRequestID(child.CodeSession.ExternalID, child.Lease.Ref.UUID, child.Lease.Epoch)
 	now := time.Now().UTC()
 	start := SessionEvent{UUID: uuid.NewString(), ExternalID: startID, EventType: "span.model_request_start",
 		CreatedAt: now, ProcessedAt: now, ThreadExternalID: &child.Subagent.ExternalID, Payload: json.RawMessage(`{"model":"model"}`)}
@@ -82,18 +82,15 @@ func TestHarnessInterruptSubagentResumesParentPostgres(t *testing.T) {
 	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{Message: harness.AssistantMessage{Text: "late"}}); !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("old child worker could commit after stop: %v", err)
 	}
-	recovered, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
-		TaskUUID: child.Task.UUID, ToolUUID: child.Task.ToolUUID, Kind: child.Task.Kind,
-	}, "stale-delivery", time.Now().Add(time.Minute))
-	if err != nil || !recovered.Superseded || recovered.Task.Kind != HarnessModelTask || recovered.Task.ToolUUID != child.Task.ToolUUID {
-		t.Fatalf("replayed child delivery cannot hand off to the parent: %+v, %v", recovered, err)
+	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessInterrupted {
+		t.Fatalf("interrupted child state = %q, %v", state, err)
 	}
 	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{newHarnessInterruptTestEvent(&child.Subagent.ExternalID)}, nil, nil, nil); err != nil {
 		t.Fatalf("repeated child stop should be a no-op: %v", err)
 	}
-	next := claimHarnessSubagentTask(t, store, ref, HarnessModelTask)
-	if next.Subagent != nil || next.Task.UUID != recovered.Task.UUID {
-		t.Fatalf("child stop changed the parent continuation: %+v", next)
+	next := claimReadyWake(t, store, ref, HarnessSubagentResult, HarnessModelTask)
+	if next.Subagent != nil || next.Task.ToolUUID != child.Lease.Ref.UUID {
+		t.Fatalf("child stop did not wake parent continuation: %+v", next)
 	}
 	tool, found, err := NewCloudHarnessMapper(store.mapperDB).FindTool(ctx, ref, next.Task.ToolUUID)
 	if err != nil || !found || !tool.Failed || tool.Result == nil {
@@ -109,7 +106,7 @@ func TestHarnessSessionStopCancelsChildSandboxToolPostgres(t *testing.T) {
 		t.Fatal("subagent checkpoint has no thread")
 	}
 	completeHarnessControlModel(t, store, child, HarnessTool{CallID: "child-read", Name: "Read", Arguments: json.RawMessage(`{}`)})
-	activeTool := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	activeTool := claimHarnessSubagentTask(t, store, child.Lease.Ref, HarnessToolTask)
 	scope := SandboxToolCallScope{
 		OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID, CodeSessionID: activeTool.CodeSession.ExternalID,
 		ThreadID: child.Subagent.ExternalID, CallID: activeTool.Task.ToolUUID, WorkerEpoch: activeTool.Lease.Epoch,
@@ -223,7 +220,7 @@ func startInterruptTestSubagent(t *testing.T, store *DB, parent HarnessTurnClaim
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return claimHarnessSubagentTask(t, store, ref, HarnessSubagentTask)
+	return claimDispatchedChildTurn(t, store, tool.UUID)
 }
 
 func newHarnessInterruptTestEvent(threadID *string) SessionEvent {

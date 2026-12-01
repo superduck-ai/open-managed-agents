@@ -136,6 +136,8 @@ type ServerDeps struct {
 	SessionEventBus        sessionfanout.EventBus
 	WorkerEventBroker      workerevents.Broker
 	HarnessInputSender     codesessions.HarnessInputSenderFactory
+	HarnessSessionPurger   func(context.Context, string) error
+	HarnessThreadPurger    func(context.Context, string, string) error
 	TunnelBroker           *tunnelsapi.Broker
 	TunnelPresence         *tunnelsapi.ConnectorPresence
 	WorkerEventAcks        workerevents.AckStore
@@ -171,6 +173,8 @@ func NewServer(deps ServerDeps) *Server {
 		WithSandboxProvisioner(deps.SandboxProvisioner).
 		WithWorkerEventBroker(deps.WorkerEventBroker).
 		WithHarnessInputSender(deps.HarnessInputSender).
+		WithHarnessSessionPurger(deps.HarnessSessionPurger).
+		WithHarnessThreadPurger(deps.HarnessThreadPurger).
 		WithWorkerEventState(workerEventAcks, deps.ObjectStore).
 		WithBilling(billingCalculator).
 		WithSandboxTimeoutExtender(deps.SandboxTimeoutExtender, deps.Config.E2B.SandboxTimeout)
@@ -286,7 +290,7 @@ func NewServer(deps ServerDeps) *Server {
 	s.registerPlatformConsoleRoutes(router, workbenchLogger, mcpCatalogHandler, mcpServerHandler, evaluationHandler)
 	if deps.ToolCallContext != nil {
 		go s.codeSessions.RunToolCallMaintenance(deps.ToolCallContext)
-		go s.codeSessions.RunHarnessInputMaintenance(deps.ToolCallContext)
+		go s.codeSessions.RunHarnessTurnMaintenance(deps.ToolCallContext)
 	}
 	s.router = router
 	return s

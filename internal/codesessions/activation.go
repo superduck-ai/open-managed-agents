@@ -63,12 +63,12 @@ func (s *Service) activateHarnessSession(ctx context.Context, codeSession db.Cod
 		if _, err := tx.LockInitializingCodeSession(ctx, codeSession.WorkspaceUUID, codeSession.UUID); err != nil {
 			return err
 		}
-		inputs, err := tx.ListUnpublishedHarnessInputs(ctx, session)
+		turns, err := tx.ListDispatchableHarnessTurns(ctx, session)
 		if err != nil {
 			return err
 		}
-		for _, input := range inputs {
-			if err := s.publishHarnessUserInput(ctx, input, tx.MarkHarnessUserInputPublished); err != nil {
+		for _, turn := range turns {
+			if err := s.publishHarnessTurn(ctx, turn, tx.MarkHarnessTurnPublished); err != nil {
 				return err
 			}
 		}

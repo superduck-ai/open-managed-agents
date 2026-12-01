@@ -133,11 +133,12 @@ func TestToolCallNotificationsTargetOnlyInterestedWaiters(t *testing.T) {
 }
 
 func TestNotifyToolCallTriggersHarnessWakeOnlyForTerminalStates(t *testing.T) {
-	handler := &Handler{harnessWake: make(chan struct{}, 1), logger: slog.New(slog.DiscardHandler)}
+	service := &Service{harnessWake: make(chan struct{}, 1)}
+	handler := &Handler{service: service, logger: slog.New(slog.DiscardHandler)}
 	for _, state := range []string{"pending", "dispatched", "running", "cancel_requested", "finalizing"} {
 		handler.notifyToolCall(db.SandboxToolCall{UUID: "call", CodeSessionUUID: "code", State: state})
 		select {
-		case <-handler.harnessWake:
+		case <-service.harnessWake:
 			t.Fatalf("non-terminal state %q triggered harness wake", state)
 		default:
 		}
@@ -146,27 +147,28 @@ func TestNotifyToolCallTriggersHarnessWakeOnlyForTerminalStates(t *testing.T) {
 		handler.notifyToolCall(db.SandboxToolCall{UUID: "call", CodeSessionUUID: "code", State: state})
 		handler.notifyToolCall(db.SandboxToolCall{UUID: "call-2", CodeSessionUUID: "code", State: state})
 		select {
-		case <-handler.harnessWake:
+		case <-service.harnessWake:
 		default:
 			t.Fatalf("terminal state %q did not trigger harness wake", state)
 		}
 	}
 }
 
-func TestRunHarnessInputMaintenanceWakesImmediatelyOnToolCompletion(t *testing.T) {
-	handler := &Handler{harnessWake: make(chan struct{}, 1), logger: slog.New(slog.DiscardHandler)}
+func TestRunHarnessTurnMaintenanceWakesImmediatelyOnToolCompletionAndTurnSettlement(t *testing.T) {
+	service := &Service{harnessWake: make(chan struct{}, 1), harnessTurnWake: make(chan struct{}, 1)}
+	handler := &Handler{service: service, logger: slog.New(slog.DiscardHandler)}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ready := make(chan struct{}, 2)
-	unpublished := make(chan struct{}, 2)
+	dispatchable := make(chan struct{}, 2)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handler.runHarnessInputMaintenance(ctx, time.Hour, func(context.Context) error {
+		handler.runHarnessTurnMaintenance(ctx, time.Hour, func(context.Context) error {
 			ready <- struct{}{}
 			return nil
 		}, func(context.Context) error {
-			unpublished <- struct{}{}
+			dispatchable <- struct{}{}
 			return nil
 		})
 	}()
@@ -177,9 +179,15 @@ func TestRunHarnessInputMaintenanceWakesImmediatelyOnToolCompletion(t *testing.T
 		t.Fatal("harness maintenance did not wake immediately after tool completion")
 	}
 	select {
-	case <-unpublished:
-		t.Fatal("tool completion wake unexpectedly scanned unpublished user inputs")
+	case <-dispatchable:
+		t.Fatal("tool completion wake unexpectedly scanned dispatchable turns")
 	default:
+	}
+	service.TriggerHarnessTurnDispatch()
+	select {
+	case <-dispatchable:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("harness maintenance did not wake immediately after turn settlement")
 	}
 	cancel()
 	select {

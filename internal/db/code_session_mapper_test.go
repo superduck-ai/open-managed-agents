@@ -91,6 +91,16 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantSensitiveArgumentNames: []string{"tokenHash"},
 			wantSQLFragments:           []string{"JOIN sessions", "oauth_access_token_hash = $1", "worker_lease_expires_at > NOW()"},
 		}},
+		{"harness lease credential lookup", mapperBuilderContract{
+			statement: codeSessionMapperFindCredentialByHarnessLeaseTokenHashStatement,
+			bound: buildCodeSessionMapperFindCredentialByHarnessLeaseTokenHash(
+				yourbatis.DialectPostgres, tokenHash,
+			),
+			wantID: "CodeSessionMapper.FindCredentialByHarnessLeaseTokenHash", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames:          []string{"tokenHash"},
+			wantSensitiveArgumentNames: []string{"tokenHash"},
+			wantSQLFragments:           []string{"FROM harness_thread_state hts", "hts.lease_token_hash = $1", "hts.lease_expires_at > NOW()", "hts.thread_uuid AS harness_thread_uuid"},
+		}},
 		{"find active for environment work", mapperBuilderContract{
 			statement: codeSessionMapperFindActiveForEnvironmentWorkStatement,
 			bound: buildCodeSessionMapperFindActiveForEnvironmentWork(

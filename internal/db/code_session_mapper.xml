@@ -118,6 +118,52 @@
           AND cs.worker_lease_expires_at &gt; NOW()
     </select>
 
+    <select id="FindCredentialByHarnessLeaseTokenHash" resultType="harnessLeaseCredentialRow">
+        SELECT
+            cs.uuid AS code_session_uuid,
+            cs.external_id AS code_session_external_id,
+            cs.organization_uuid AS organization_uuid,
+            cs.workspace_uuid AS workspace_uuid,
+            w.external_id AS workspace_external_id,
+            s.uuid AS public_session_uuid,
+            s.external_id AS public_session_external_id,
+            s.agent_uuid AS agent_uuid,
+            s.agent_external_id,
+            s.agent_version,
+            COALESCE(u.email, '') AS account_email,
+            s.execution_runtime AS execution_runtime,
+            hts.worker_epoch AS worker_epoch,
+            hts.thread_uuid AS harness_thread_uuid,
+            hts.execution_input_uuid AS harness_turn_uuid
+        FROM harness_thread_state hts
+        JOIN sessions s ON s.uuid = hts.session_uuid
+            AND s.deleted_at IS NULL
+        JOIN workspaces w ON w.uuid = s.workspace_uuid
+            AND w.organization_uuid = s.organization_uuid
+        JOIN LATERAL (
+            SELECT c.*
+            FROM code_sessions c
+            WHERE c.session_uuid = s.uuid
+              AND c.workspace_uuid = s.workspace_uuid
+              AND c.organization_uuid = s.organization_uuid
+              AND c.deleted_at IS NULL
+            ORDER BY c.created_at DESC, c.uuid DESC
+            LIMIT 1
+        ) cs ON true
+        LEFT JOIN api_keys ak ON ak.uuid = s.created_by_api_key_uuid
+            AND ak.workspace_uuid = w.uuid
+        LEFT JOIN users u ON u.uuid = CASE WHEN s.metadata->>'_oma_runtime_user_uuid' IS NULL THEN COALESCE(ak.runtime_user_uuid, ak.created_by_user_uuid) ELSE CASE WHEN s.metadata->>'_oma_runtime_user_uuid' ~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' THEN CAST(s.metadata->>'_oma_runtime_user_uuid' AS uuid) END END
+            AND (s.metadata->>'_oma_runtime_user_uuid' IS NOT NULL OR ak.runtime_user_uuid IS NOT NULL OR u.organization_uuid = cs.organization_uuid)
+            AND u.deleted_at IS NULL
+        WHERE hts.lease_token_hash = #{tokenHash,sensitive=true}
+          AND hts.lease_expires_at &gt; NOW()
+          AND hts.execution_input_uuid IS NOT NULL
+          AND hts.execution-&gt;&gt;'state' = 'running'
+          AND cs.status = 'active'
+          AND s.status &lt;&gt; 'terminated'
+          AND s.execution_runtime = 'cloud_harness'
+    </select>
+
     <select id="FindCredentialForIssue" resultType="codeSessionCredentialContextRow">
         SELECT
         <include refid="credentialColumns"/>

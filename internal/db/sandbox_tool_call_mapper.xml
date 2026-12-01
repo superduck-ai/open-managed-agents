@@ -39,7 +39,17 @@
  SELECT cs.uuid AS uuid FROM code_sessions cs
  JOIN sessions s ON s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid AND s.workspace_uuid = cs.workspace_uuid
  WHERE cs.organization_uuid = #{scope.OrganizationUUID} AND cs.workspace_uuid = #{scope.WorkspaceUUID}
- AND cs.external_id = #{scope.CodeSessionID} AND cs.current_worker_epoch = #{scope.WorkerEpoch}
+ AND cs.external_id = #{scope.CodeSessionID}
+ AND (
+     (s.execution_runtime &lt;&gt; 'cloud_harness' AND cs.current_worker_epoch = #{scope.WorkerEpoch})
+     OR (s.execution_runtime = 'cloud_harness' AND EXISTS (
+         SELECT 1 FROM harness_thread_state hts
+         LEFT JOIN session_threads st ON st.uuid = hts.thread_uuid AND st.session_uuid = s.uuid
+         WHERE hts.session_uuid = s.uuid
+           AND hts.worker_epoch = #{scope.WorkerEpoch}
+           AND ((#{scope.ThreadID} = 'root' AND hts.thread_uuid = s.uuid) OR st.external_id = #{scope.ThreadID})
+     ))
+ )
  AND cs.status = 'active' AND cs.deleted_at IS NULL AND s.deleted_at IS NULL AND s.status &lt;&gt; 'terminated'
  FOR SHARE OF cs
  </select>

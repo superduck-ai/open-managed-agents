@@ -3,6 +3,7 @@ import { anthropicBetaApi } from '../../../shared/api/anthropic';
 import { ExternalLink, Eye, EyeOff } from 'lucide-react';
 import { useState } from 'react';
 import { Button, ButtonLink } from '../../../shared/ui/button';
+import { Checkbox } from '../../../shared/ui/checkbox';
 import { Input } from '../../../shared/ui/input';
 import { Label } from '../../../shared/ui/label';
 import { errorMessage } from '../utils';
@@ -56,7 +57,7 @@ export function ChannelCredentials({
           value={value.app_id ?? ''}
           onChange={(event) => {
             setVerifyMessage(null);
-            onChange({ ...value, app_id: event.target.value });
+            onChange({ ...value, app_id: event.target.value, empty_menu_draft: false });
           }}
           placeholder={msg('managedAgents.channels.appIdLabel', '应用 ID')}
         />
@@ -118,6 +119,16 @@ export function ChannelCredentials({
             ? msg('managedAgents.channels.processing', '处理中…')
             : msg('managedAgents.channels.verifySecret', '验证 App Secret')}
         </Button>
+        <div className="flex items-center gap-2">
+          <Checkbox
+            id="channel-empty-menu-draft"
+            checked={value.empty_menu_draft ?? false}
+            onCheckedChange={(checked) => onChange({ ...value, empty_menu_draft: checked === true })}
+          />
+          <Label htmlFor="channel-empty-menu-draft">
+            {msg('managedAgents.channels.emptyMenuDraft', '此应用尚无版本，且未配置过机器人菜单')}
+          </Label>
+        </div>
         {verifyMessage ? (
           <p
             role={verifyMessage.ok ? 'status' : 'alert'}

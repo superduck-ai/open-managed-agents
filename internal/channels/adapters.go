@@ -25,9 +25,10 @@ func adapterConfig(worker *channelWorker, secret string) contracts.AdapterConfig
 }
 
 type Dependencies struct {
-	Adapters         map[string]contracts.AdapterFactory
-	Registrar        contracts.Registrar
-	TokenURL         string
-	ValidAppID       func(string) bool
-	CheckCredentials func(context.Context, *http.Client, string, string, string) (bool, error)
+	Adapters          map[string]contracts.AdapterFactory
+	Registrar         contracts.Registrar
+	EnsureDefaultMenu contracts.MenuSetup
+	TokenURL          string
+	ValidAppID        func(string) bool
+	CheckCredentials  func(context.Context, *http.Client, string, string, string) (bool, error)
 }

@@ -77,11 +77,15 @@ App Secret 使用 `secrets.Service` 以渠道为 AAD 封装，跨渠道或跨工
 
 扫码授权和跳转授权共用飞书官方 Go SDK（`scene/registration`）的同一条设备码流程，前端既能把 `url` 渲染成二维码，也能直接打开该链接：
 
-1. `POST /v1/channels/authorizations` 先落库一条 `channel_registrations` 记录，再在后台调用 SDK `RegisterApp`：传入 `Source=open-managed-agents`、`AppPreset.Name=渠道名`，并用 `Addons` 预置应用身份和用户身份权限、接收消息事件（`im.message.receive_v1`）及卡片交互回调（`card.action.trigger`）。权限申请清单见[消息渠道接入](/docs/zh/message-channels#手动接入)，实际开通状态以飞书后台为准。
+1. `POST /v1/channels/authorizations` 先落库一条 `channel_registrations` 记录，再在后台调用 SDK `RegisterApp`：传入 `Source=open-managed-agents`、`AppPreset.Name=渠道名`，并用 `Addons` 预置应用身份和用户身份权限、接收消息事件（`im.message.receive_v1`）、菜单事件（`application.bot.menu_v6`）及卡片交互回调（`card.action.trigger`）。权限申请清单见[消息渠道接入](/docs/zh/message-channels#手动接入)，实际开通状态以飞书后台为准。
 2. SDK 的 `OnQRCode` 回调把确认地址与过期时间写回记录并唤醒请求，HTTP 响应因此能同步拿到 `url`；`OnStatusChange` 同步 `slow_down` 后的轮询间隔。
 3. SDK 在本进程内完成后续轮询与 Lark 域名切换；成功、拒绝（`access_denied`）、过期（`expired_token`）分别落为 `bound` / `denied` / `expired`，其他失败落 `unknown`。
 4. 渠道向导里的扫码入口用 `GET /v1/channels/{channel_id}/qr`（工作区级，只需渠道 ID），授权成功后直接把应用凭据绑定到该渠道并启动运行时；过期或拒绝后再次请求会重新发起。
 5. 创建/更新渠道时携带 `authorization_id` 表示复用已完成的工作区授权，OMA 直接从授权记录里取应用凭据绑定渠道。
+
+正式渠道成功绑定后，授权 ID、直接扫码和手动凭据入口都会配置应用级菜单。服务用应用自己的身份读取最新版本的机器人能力，保留菜单结构，追加中文事件菜单「新建会话」（`chat_new`）。新注册应用按需补订阅菜单事件，手动绑定保留原应用的事件接收方式，并在缺少订阅时提示开发者配置长连接。已存在的同事件菜单可直接复用。凭据校验、绑定冲突和普通渠道编辑不会触发配置。手动接入时，已有应用由开发者发布菜单所在版本。OMA 创建的应用会自动提交发布，由飞书决定是否需要审批。
+
+尚无版本的手动应用需要确认草稿菜单为空，或先创建首个版本供读取。菜单配置失败时保留渠道绑定，记录应用、渠道和错误。创建或更新渠道的响应可携带 `menu_setup_message`，提示发布或重新保存凭据。
 
 进度落在 `channel_registrations`（`owner` 记录发起实例、`heartbeat_at` 随 SDK 轮询刷新），所有状态写入都是 `WHERE phase = 'waiting'` 的条件更新：多实例轮询同一记录时，别的实例不会把刚完成的终态覆盖回 `waiting`；没有本地任务的实例看到心跳仍然新鲜就继续返回 `pending`，只有心跳超过 45 秒才算任务丢失并落 `unknown`。进程重启或实例下线导致的 `unknown` 需要重新发起；同一渠道已有的过期/拒绝/未知记录会先删除再重建，不会撞唯一索引。渠道删除会取消对应的扫码任务。
 

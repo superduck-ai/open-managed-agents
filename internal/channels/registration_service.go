@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 )
@@ -232,6 +233,7 @@ func (s *localService) applyChannelCredentials(ctx context.Context, channel db.C
 		return unavailable(err)
 	}
 	s.reconcile(ctx, updated)
+	s.configureBoundMenu(ctx, updated, contracts.MenuSetupOptions{CreatedByRegistration: true})
 	return nil
 }
 

@@ -3768,6 +3768,7 @@
   "managedAgents.channels.verifySecret": "Verify App Secret",
   "managedAgents.channels.verifySecretOk": "App secret verified",
   "managedAgents.channels.verifySecretFail": "App secret verification failed",
+  "managedAgents.channels.emptyMenuDraft": "This app has no versions and its bot menu is empty",
   "managedAgents.channels.appSecretPlaceholder": "App Secret",
   "managedAgents.channels.columnActions": "Actions",
   "managedAgents.channels.details": "Details",

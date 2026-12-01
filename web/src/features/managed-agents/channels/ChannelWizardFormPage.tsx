@@ -1,3 +1,4 @@
+import { toast } from '../../../shared/ui/sonner';
 import { gitResourceBody, resourceFormValues } from '../resources/git-resource';
 import { sessionFileResourcePayload } from '../sessions/file-resource-form';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -217,6 +218,7 @@ export function ChannelWizardFormPage({
         environment_id: value.environmentId,
         ...(binding === 'qr' && authorization ? { authorization_id: authorization.id } : {}),
       });
+      if (next.menu_setup_message) toast.message(next.menu_setup_message);
       setSaved(next);
       queryClient.setQueryData(['channel-wizard', workspaceId, targetAgentId, next.id], {
         channel: next,
@@ -421,6 +423,7 @@ function channelPayload(value: WizardValue, binding: string) {
     include_tool_calls: value.include_tool_calls,
     reply_in_thread: value.reply_in_thread,
     direct_reply_in_thread: value.direct_reply_in_thread ?? false,
+    ...(binding === 'credentials' && appSecret && value.empty_menu_draft ? { empty_menu_draft: true } : {}),
     ...(binding === 'credentials' && appSecret ? { app_id: appId, app_secret: appSecret } : {}),
   };
 }

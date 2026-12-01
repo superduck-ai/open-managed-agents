@@ -191,7 +191,11 @@ test('手动凭据在第一步输入，扫码入口不打开新窗口', async ()
   fireEvent.click(credentials);
   expect(credentials.getAttribute('aria-checked')).toBe('true');
   expect(authorization.getAttribute('aria-checked')).toBe('false');
+  const emptyDraft = screen.getByRole('checkbox', { name: '此应用尚无版本，且未配置过机器人菜单' });
+  fireEvent.click(emptyDraft);
+  await waitFor(() => expect(emptyDraft.getAttribute('aria-checked')).toBe('true'));
   fireEvent.change(screen.getByPlaceholderText('应用 ID'), { target: { value: 'cli_manual' } });
+  expect(emptyDraft.getAttribute('aria-checked')).toBe('false');
   fireEvent.change(screen.getByPlaceholderText('应用密钥'), { target: { value: 'manual-secret' } });
   expect(screen.getByRole('button', { name: '下一步' }).hasAttribute('disabled')).toBe(false);
   expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull();

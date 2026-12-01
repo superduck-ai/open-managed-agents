@@ -3764,6 +3764,7 @@
   "managedAgents.channels.identityBot": "Bot",
   "managedAgents.channels.identityUser": "User",
   "managedAgents.channels.appSecret": "应用密钥",
+  "managedAgents.channels.emptyMenuDraft": "此应用尚无版本，且未配置过机器人菜单",
   "managedAgents.channels.appSecretPlaceholder": "应用密钥",
   "managedAgents.channels.columnActions": "操作",
   "managedAgents.channels.details": "详情",

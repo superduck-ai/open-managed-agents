@@ -19,6 +19,7 @@ import {
   type WizardStep,
   type WizardValue,
 } from './ChannelWizardForm';
+import { menuSetupMessage } from './menuSetupMessage';
 import { channelTargetsReady, channelWizardStepReady, wizardStepAllowed } from './channelInput';
 import { useChannelResources } from './channelResources';
 import { useChannelAuthorization } from './useChannelAuthorization';
@@ -106,7 +107,8 @@ export function ChannelWizardFormPage({
   onNavigate: (href: string) => void;
   title: string;
 }) {
-  const { msg } = useI18n();
+  const i18n = useI18n();
+  const { msg } = i18n;
   const queryClient = useQueryClient();
   const [step, setStep] = useState<WizardStep>(1);
   const [binding, setBinding] = useState(initialChannel?.binding_status === 'bound' ? 'credentials' : 'qr');
@@ -161,20 +163,18 @@ export function ChannelWizardFormPage({
         const page = await channelApi<{ data: Channel[] }>(targetAgentId, workspaceId);
         if (controller.signal.aborted) return;
         const channel = page.data.find((item) => item.id === saved.id);
-        if (channel?.binding_status === 'bound') {
+        const next = await anthropicBetaApi.channels.qr<ChannelQr>(workspaceId, saved.id, targetAgentId);
+        if (controller.signal.aborted) return;
+        if (next.status === 'bound') {
+          if (channel?.binding_status !== 'bound') return;
           setSaved(channel);
           setValue((current) => ({ ...current, app_id: channel.app_id ?? '', app_secret: '' }));
-          setQr((current) => (current ? { ...current, status: 'bound' } : null));
-          setPollError('');
+          if (next.menu_setup_message) toast.message(menuSetupMessage(next.menu_setup_message, i18n));
           void queryClient.invalidateQueries({ queryKey: ['workspace-channels', workspaceId] });
           void queryClient.invalidateQueries({ queryKey: ['channel-detail', workspaceId, targetAgentId, saved.id] });
-          return;
         }
-        const next = await anthropicBetaApi.channels.qr<ChannelQr>(workspaceId, saved.id, targetAgentId);
-        if (!controller.signal.aborted) {
-          setQr(next);
-          setPollError('');
-        }
+        setQr(next);
+        setPollError('');
       } catch (err) {
         if (!controller.signal.aborted) setPollError(errorMessage(err));
       } finally {
@@ -187,7 +187,7 @@ export function ChannelWizardFormPage({
       controller.abort();
       window.clearInterval(timer);
     };
-  }, [saved, targetAgentId, workspaceId, queryClient, authorizationId, binding, qrStatus, setQr]);
+  }, [saved, targetAgentId, workspaceId, queryClient, authorizationId, binding, qrStatus, setQr, i18n]);
 
   const agents = useMemo(() => agentsQuery.data ?? [], [agentsQuery.data]);
   const environments = useMemo(() => environmentsQuery.data ?? [], [environmentsQuery.data]);
@@ -218,7 +218,7 @@ export function ChannelWizardFormPage({
         environment_id: value.environmentId,
         ...(binding === 'qr' && authorization ? { authorization_id: authorization.id } : {}),
       });
-      if (next.menu_setup_message) toast.message(next.menu_setup_message);
+      if (next.menu_setup_message) toast.message(menuSetupMessage(next.menu_setup_message, i18n));
       setSaved(next);
       queryClient.setQueryData(['channel-wizard', workspaceId, targetAgentId, next.id], {
         channel: next,

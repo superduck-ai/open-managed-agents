@@ -94,6 +94,15 @@ func (f *fakeLocalStore) GetChannelRecord(context.Context, string, string, strin
 	return f.records[0], nil
 }
 
+func (f *fakeLocalStore) GetChannelRecordByID(_ context.Context, org, workspace, id string) (db.ChannelRecord, error) {
+	for _, channel := range f.records {
+		if channel.OrganizationUUID == org && channel.WorkspaceUUID == workspace && channel.ExternalID == id {
+			return channel, nil
+		}
+	}
+	return db.ChannelRecord{}, db.ErrNotFound
+}
+
 func (f *fakeLocalStore) UpdateChannelRecord(_ context.Context, input db.ChannelRecordUpdate) (db.ChannelRecord, error) {
 	if f.updateErr != nil {
 		return db.ChannelRecord{}, f.updateErr
@@ -221,7 +230,14 @@ func (f *fakeRegistrationStore) GetChannelRegistration(_ context.Context, organi
 	return record, nil
 }
 
-func (f *fakeRegistrationStore) GetChannelQrRegistration(context.Context, string) (db.ChannelRegistrationRecord, error) {
+func (f *fakeRegistrationStore) GetChannelQrRegistration(_ context.Context, channelID string) (db.ChannelRegistrationRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, record := range f.records {
+		if record.Kind == registrationKindQR && record.ChannelExternalID == channelID {
+			return record, nil
+		}
+	}
 	return db.ChannelRegistrationRecord{}, db.ErrNotFound
 }
 
@@ -248,6 +264,7 @@ func (f *fakeRegistrationStore) TransitionChannelRegistration(_ context.Context,
 	if !ok || record.Phase != registrationPhaseWaiting {
 		return db.ChannelRegistrationRecord{}, db.ErrNotFound
 	}
+	record.MenuSetupMessage = update.MenuSetupMessage
 	record.Phase = update.Phase
 	record.URL = update.URL
 	record.ExpiresAt = update.ExpiresAt
@@ -795,8 +812,18 @@ func TestDefaultMenuAfterChannelBinding(t *testing.T) {
 	if _, err := service.create(t.Context(), principal, "agent_a", channelMutation{Name: new("授权"), AuthorizationID: new(record.ExternalID)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := service.applyChannelCredentials(t.Context(), channel, "cli_menu", "secret"); err != nil {
-		t.Fatal(err)
+	service.ensureDefaultMenu = func(_ context.Context, _, _ string, options contracts.MenuSetupOptions) (string, error) {
+		calls = append(calls, options)
+		return "请重新保存凭据", errors.New("权限不足")
+	}
+	qr := db.ChannelRegistrationRecord{ExternalID: "chrq_menu", ChannelExternalID: channel.ExternalID, OrganizationUUID: "org", WorkspaceUUID: "ws", Kind: registrationKindQR, Phase: registrationPhaseWaiting}
+	registrations.records[qr.ExternalID] = qr
+	service.completeRegistration(t.Context(), qr, "cli_menu", "secret")
+	store.records[0].BindingStatus = registrationPhaseBound
+	store.records[0].AppID = "cli_menu"
+	polled, err := service.qrStatus(t.Context(), principal, channel.ExternalID)
+	if err != nil || polled["status"] != "bound" || polled["menu_setup_message"] != "渠道已绑定。请重新保存凭据" {
+		t.Fatalf("扫码绑定轮询没有返回菜单结果：%v / %v", polled, err)
 	}
 	want := []contracts.MenuSetupOptions{{EmptyDraft: true}, {EmptyDraft: true}, {CreatedByRegistration: true}, {CreatedByRegistration: true}}
 	if !slices.Equal(calls, want) {

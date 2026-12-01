@@ -150,3 +150,32 @@ func TestCreateChannelRecordPostgres(t *testing.T) {
 	})
 
 }
+
+func TestChannelRegistrationMenuNoticePostgres(t *testing.T) {
+	address := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if address == "" {
+		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
+	}
+	ctx, database, migrations := newIsolatedMigrationTestDatabase(t, address)
+	if _, err := migrations.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
+	input := ChannelRegistrationInput{ExternalID: "chrq_menu", Kind: "qr", OrganizationUUID: "cc000000-0000-4000-8000-000000000001", WorkspaceUUID: "cc000000-0000-4000-8000-000000000002", ChannelExternalID: "chnl_menu", Domain: "feishu", Phase: "waiting"}
+	record, err := store.CreateChannelRegistration(ctx, input)
+	if err != nil || record.MenuSetupMessage != "" {
+		t.Fatalf("新扫码记录：%+v / %v", record, err)
+	}
+	update := ChannelRegistrationUpdate{ExternalID: input.ExternalID, OrganizationUUID: input.OrganizationUUID, WorkspaceUUID: input.OrganizationUUID, Phase: "bound", Domain: "feishu", MenuSetupMessage: "请发布应用版本"}
+	if _, err := store.TransitionChannelRegistration(ctx, update); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("跨工作区更新：%v", err)
+	}
+	update.WorkspaceUUID = input.WorkspaceUUID
+	if _, err := store.TransitionChannelRegistration(ctx, update); err != nil {
+		t.Fatal(err)
+	}
+	polled, err := store.GetChannelQrRegistration(ctx, input.ChannelExternalID)
+	if err != nil || polled.Phase != "bound" || polled.MenuSetupMessage != update.MenuSetupMessage {
+		t.Fatalf("读取扫码结果：%+v / %v", polled, err)
+	}
+}

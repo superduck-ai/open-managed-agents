@@ -8,6 +8,7 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper ChannelRegistrationMapper -sql ./channel_registrations_mapper.xml -out ./channel_registrations_mapper.sqlmap.gen.go -dialect postgres
 
 type ChannelRegistrationRecord struct {
+	MenuSetupMessage   string    `db:"menu_setup_message"`
 	ExternalID         string    `db:"external_id"`
 	Kind               string    `db:"kind"`
 	OrganizationUUID   string    `db:"organization_uuid"`
@@ -49,6 +50,9 @@ type ChannelRegistrationInput struct {
 }
 
 type ChannelRegistrationUpdate struct {
+	OrganizationUUID   string
+	WorkspaceUUID      string
+	MenuSetupMessage   string
 	ExternalID         string
 	Phase              string
 	URL                string
@@ -91,6 +95,9 @@ type insertChannelRegistrationParams struct {
 }
 
 type updateChannelRegistrationParams struct {
+	OrganizationUUID   string
+	WorkspaceUUID      string
+	MenuSetupMessage   string
 	Owner              string
 	ExternalID         string
 	Phase              string

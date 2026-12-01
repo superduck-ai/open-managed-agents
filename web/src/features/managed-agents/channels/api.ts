@@ -60,6 +60,7 @@ export interface Pairing {
   status: 'pending' | 'approved' | 'rejected';
 }
 export interface ChannelQr {
+  menu_setup_message?: string;
   status: 'pending' | 'bound' | 'expired' | 'error' | 'unknown';
   url: string;
   expires_at: string;

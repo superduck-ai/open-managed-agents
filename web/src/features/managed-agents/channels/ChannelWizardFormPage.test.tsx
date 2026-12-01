@@ -193,6 +193,9 @@ test('手动凭据在第一步输入，扫码入口不打开新窗口', async ()
   expect(authorization.getAttribute('aria-checked')).toBe('false');
   const emptyDraft = screen.getByRole('checkbox', { name: '此应用尚无版本，且未配置过机器人菜单' });
   fireEvent.click(emptyDraft);
+  expect(emptyDraft.getAttribute('aria-checked')).toBe('false');
+  fireEvent.change(screen.getByPlaceholderText('应用密钥'), { target: { value: 'test-secret' } });
+  fireEvent.click(emptyDraft);
   await waitFor(() => expect(emptyDraft.getAttribute('aria-checked')).toBe('true'));
   fireEvent.change(screen.getByPlaceholderText('应用 ID'), { target: { value: 'cli_manual' } });
   expect(emptyDraft.getAttribute('aria-checked')).toBe('false');
@@ -217,6 +220,7 @@ test('已有未绑定渠道在短暂断网后继续同步完整绑定状态', as
   let attempts = 0;
   globalThis.fetch = (async (input) => {
     const url = String(input).split('?')[0];
+    if (url.endsWith('/qr')) return Response.json({ status: 'bound', url: '', expires_at: '' });
     if (url.endsWith('/channels')) {
       attempts += 1;
       if (attempts === 1) throw new TypeError('暂时断网');
@@ -231,6 +235,47 @@ test('已有未绑定渠道在短暂断网后继续同步完整绑定状态', as
   expect(screen.queryByRole('alert')).toBeNull();
   fireEvent.click(screen.getByRole('radio', { name: '手动输入' }));
   expect(screen.getByDisplayValue('cli_resumed')).toBeTruthy();
+});
+
+test('旧渠道绑定后等待菜单配置完成，再按英文界面提示重试', async () => {
+  resetTestDom('/');
+  const { toast } = await import('../../../shared/ui/sonner');
+  const notice = spyOn(toast, 'message').mockReturnValue('notice');
+  let tick: (() => void) | undefined;
+  spyOn(window, 'setInterval').mockImplementation((callback) => {
+    tick = callback as () => void;
+    return 1;
+  });
+  spyOn(window, 'clearInterval').mockImplementation(() => undefined);
+  let pending = true;
+  let polls = 0;
+  globalThis.fetch = (async (input) => {
+    const url = String(input).split('?')[0];
+    if (url.endsWith('/channels'))
+      return Response.json({ data: [{ ...channel, binding_status: 'bound', app_id: 'cli_test' }] });
+    if (url.endsWith('/qr')) {
+      polls++;
+      return Response.json(
+        pending
+          ? { status: 'pending', url: authorizationUrl }
+          : {
+              status: 'bound',
+              menu_setup_message: '渠道已绑定。飞书保存机器人菜单失败（99991672），请检查应用管理权限和版本状态',
+            },
+      );
+    }
+    return Response.json(targets(url));
+  }) as typeof fetch;
+  mount(channel, { ...initialValue, agentId: 'agent-test', environmentId: 'env-test' }, undefined, 'en');
+  await waitFor(() => expect(polls).toBeGreaterThan(0));
+  expect(notice).not.toHaveBeenCalled();
+  pending = false;
+  tick!();
+  await waitFor(() =>
+    expect(notice).toHaveBeenCalledWith(
+      'Channel bound. Feishu menu setup failed (code 99991672). Check the app management permissions and version status, then save the credentials again.',
+    ),
+  );
 });
 
 test('编辑回显默认资源，并可分别切回不挂载后保存', async () => {

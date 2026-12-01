@@ -85,7 +85,11 @@ export function ChannelCredentials({
             value={value.app_secret ?? ''}
             onChange={(event) => {
               setVerifyMessage(null);
-              onChange({ ...value, app_secret: event.target.value });
+              onChange({
+                ...value,
+                app_secret: event.target.value,
+                empty_menu_draft: Boolean(event.target.value.trim()) && value.empty_menu_draft,
+              });
             }}
             placeholder={
               bound
@@ -122,6 +126,7 @@ export function ChannelCredentials({
         <div className="flex items-center gap-2">
           <Checkbox
             id="channel-empty-menu-draft"
+            disabled={!value.app_secret?.trim()}
             checked={value.empty_menu_draft ?? false}
             onCheckedChange={(checked) => onChange({ ...value, empty_menu_draft: checked === true })}
           />

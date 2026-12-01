@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 )
@@ -61,12 +62,25 @@ func (s *localService) qrStatus(ctx context.Context, principal auth.Principal, c
 	if err != nil {
 		return nil, unavailable(err)
 	}
-	if channel.BindingStatus == registrationPhaseBound {
-		return qrBoundView(), nil
-	}
 	record, err := s.store.GetChannelQrRegistration(ctx, channelID)
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
 		return nil, unavailable(err)
+	}
+	if channel.BindingStatus == registrationPhaseBound {
+		if err == nil && record.Phase == registrationPhaseWaiting {
+			record, err = s.settleRegistration(ctx, record)
+			if err != nil {
+				return nil, err
+			}
+			if record.Phase == registrationPhaseWaiting {
+				return qrView(record), nil
+			}
+		}
+		view := qrBoundView()
+		if record.AppID == channel.AppID && record.MenuSetupMessage != "" {
+			view["menu_setup_message"] = record.MenuSetupMessage
+		}
+		return view, nil
 	}
 	if errors.Is(err, db.ErrNotFound) || record.Phase == "expired" || record.Phase == "denied" || record.Phase == "unknown" {
 		if err == nil {
@@ -163,13 +177,17 @@ func (s *localService) completeRegistration(ctx context.Context, record db.Chann
 		return
 	}
 	if record.Kind == registrationKindQR {
-		if err := s.bindQrChannel(ctx, record, appID, appSecret); err != nil {
+		notice, err := s.bindQrChannel(ctx, record, appID, appSecret)
+		if err != nil {
 			s.logger.WarnContext(ctx, "bind channel qr credentials", "registration_id", record.ExternalID, "error", err)
 			s.saveRegistrationPhase(ctx, record, "unknown")
 			return
 		}
-		if err := s.store.DeleteChannelRegistration(ctx, record.ExternalID); err != nil {
-			s.logger.WarnContext(ctx, "delete channel qr registration", "registration_id", record.ExternalID, "error", err)
+		record.MenuSetupMessage = notice
+		record.AppID = appID
+		record.URL = ""
+		if _, err := s.saveRegistrationPhase(ctx, record, registrationPhaseBound); err != nil {
+			s.logger.WarnContext(ctx, "complete channel qr registration", "registration_id", record.ExternalID, "error", err)
 		}
 		return
 	}
@@ -191,24 +209,24 @@ func (s *localService) completeRegistration(ctx context.Context, record db.Chann
 	}
 }
 
-func (s *localService) bindQrChannel(ctx context.Context, record db.ChannelRegistrationRecord, appID, appSecret string) error {
+func (s *localService) bindQrChannel(ctx context.Context, record db.ChannelRegistrationRecord, appID, appSecret string) (string, error) {
 	channel, err := s.store.GetChannelRecordByID(ctx, record.OrganizationUUID, record.WorkspaceUUID, record.ChannelExternalID)
 	if errors.Is(err, db.ErrNotFound) {
-		return channelNotFound()
+		return "", channelNotFound()
 	}
 	if err != nil {
-		return unavailable(err)
+		return "", unavailable(err)
 	}
 	return s.applyChannelCredentials(ctx, channel, appID, appSecret)
 }
 
-func (s *localService) applyChannelCredentials(ctx context.Context, channel db.ChannelRecord, appID, appSecret string) error {
+func (s *localService) applyChannelCredentials(ctx context.Context, channel db.ChannelRecord, appID, appSecret string) (string, error) {
 	if s.cipher == nil {
-		return unavailable(errors.New("secrets service is not configured"))
+		return "", unavailable(errors.New("secrets service is not configured"))
 	}
 	envelope, err := sealChannelSecret(ctx, s.cipher, channel, appSecret)
 	if err != nil {
-		return unavailable(err)
+		return "", unavailable(err)
 	}
 	channel.AppID = appID
 	channel.AppSecretEnvelope = envelope
@@ -229,10 +247,10 @@ func (s *localService) applyChannelCredentials(ctx context.Context, channel db.C
 		GitTokenEnvelope:  channel.GitTokenEnvelope,
 	})
 	if err != nil {
-		return unavailable(err)
+		return "", unavailable(err)
 	}
 	s.reconcile(ctx, updated)
-	return nil
+	return s.configureBoundMenu(ctx, updated, contracts.MenuSetupOptions{CreatedByRegistration: true}), nil
 }
 
 func (s *localService) applyAuthorization(ctx context.Context, principal auth.Principal, record *db.ChannelRecord, authorizationID string) error {
@@ -302,6 +320,9 @@ func (s *localService) saveRegistrationPhase(ctx context.Context, record db.Chan
 
 func registrationUpdate(record db.ChannelRegistrationRecord, deviceCode *string) db.ChannelRegistrationUpdate {
 	return db.ChannelRegistrationUpdate{
+		OrganizationUUID:   record.OrganizationUUID,
+		WorkspaceUUID:      record.WorkspaceUUID,
+		MenuSetupMessage:   record.MenuSetupMessage,
 		ExternalID:         record.ExternalID,
 		Phase:              record.Phase,
 		URL:                record.URL,

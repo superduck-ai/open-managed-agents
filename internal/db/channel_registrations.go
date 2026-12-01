@@ -53,6 +53,9 @@ func (d *DB) UpdateChannelRegistration(ctx context.Context, params ChannelRegist
 
 func (d *DB) TransitionChannelRegistration(ctx context.Context, params ChannelRegistrationUpdate) (ChannelRegistrationRecord, error) {
 	record, err := NewChannelRegistrationMapper(d.mapperDB).TransitionRegistration(ctx, updateChannelRegistrationParams{
+		OrganizationUUID:   params.OrganizationUUID,
+		WorkspaceUUID:      params.WorkspaceUUID,
+		MenuSetupMessage:   params.MenuSetupMessage,
 		ExternalID:         params.ExternalID,
 		Phase:              params.Phase,
 		URL:                params.URL,

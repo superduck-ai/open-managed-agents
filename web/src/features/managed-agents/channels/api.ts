@@ -7,6 +7,7 @@ export type ChannelResource =
   { type: 'file'; file_id: string; mount_path?: string } | (ChannelGitRepository & { type: 'github_repository' });
 
 export interface Channel {
+  menu_setup_message?: string;
   pairing_oauth_provider?: string;
   resources?: ChannelResource[];
   agent_version?: number | null;
@@ -34,6 +35,7 @@ export interface Channel {
   entry_closed?: boolean;
 }
 export interface ChannelInput {
+  empty_menu_draft?: boolean;
   pairing_oauth_provider?: string;
   resources?: ChannelResource[];
   agent_version?: number | null;
@@ -58,6 +60,7 @@ export interface Pairing {
   status: 'pending' | 'approved' | 'rejected';
 }
 export interface ChannelQr {
+  menu_setup_message?: string;
   status: 'pending' | 'bound' | 'expired' | 'error' | 'unknown';
   url: string;
   expires_at: string;

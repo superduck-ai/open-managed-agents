@@ -199,11 +199,12 @@ func NewServer(deps ServerDeps) *Server {
 	filestoreHandler := filestoreapi.NewHandler(deps.Config, filestoreService, componentLogger("filestore"))
 	channelLogger := componentLogger("channels")
 	channelService := channels.NewService(deps.Config, deps.DB, channelLogger, deps.VaultSecrets, channels.Dependencies{
-		Adapters:         map[string]channelcontracts.AdapterFactory{"feishu": feishu.New},
-		Registrar:        feishu.Registrar{},
-		TokenURL:         feishu.TokenURL,
-		ValidAppID:       feishu.ValidAppID,
-		CheckCredentials: feishu.MatchCredentials,
+		Adapters:          map[string]channelcontracts.AdapterFactory{"feishu": feishu.New},
+		Registrar:         feishu.Registrar{},
+		TokenURL:          feishu.TokenURL,
+		ValidAppID:        feishu.ValidAppID,
+		CheckCredentials:  feishu.MatchCredentials,
+		EnsureDefaultMenu: feishu.EnsureNewSessionMenu,
 	})
 	identityService := identities.NewService(deps.DB, componentLogger("identities"))
 	if deps.InvitationJobs != nil {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -72,24 +73,34 @@ func (f *fakeLocalStore) CreateChannelRecord(_ context.Context, input db.Channel
 		return db.ChannelRecord{}, f.createErr
 	}
 	return db.ChannelRecord{
-		ExternalID:       input.ExternalID,
-		OrganizationUUID: input.OrganizationUUID,
-		WorkspaceUUID:    input.WorkspaceUUID,
-		AgentExternalID:  input.AgentExternalID,
-		Name:             input.Name,
-		ChannelType:      input.ChannelType,
-		Mode:             input.Mode,
-		Enabled:          input.Enabled,
-		BindingStatus:    input.BindingStatus,
-		AppID:            input.AppID,
-		Mounts:           input.Mounts,
-		GitTokenEnvelope: input.GitTokenEnvelope,
-		CreatedAt:        time.Now(),
+		ExternalID:        input.ExternalID,
+		OrganizationUUID:  input.OrganizationUUID,
+		WorkspaceUUID:     input.WorkspaceUUID,
+		AgentExternalID:   input.AgentExternalID,
+		Name:              input.Name,
+		ChannelType:       input.ChannelType,
+		Mode:              input.Mode,
+		Enabled:           input.Enabled,
+		BindingStatus:     input.BindingStatus,
+		AppID:             input.AppID,
+		AppSecretEnvelope: input.AppSecretEnvelope,
+		Mounts:            input.Mounts,
+		GitTokenEnvelope:  input.GitTokenEnvelope,
+		CreatedAt:         time.Now(),
 	}, nil
 }
 
 func (f *fakeLocalStore) GetChannelRecord(context.Context, string, string, string, string) (db.ChannelRecord, error) {
 	return f.records[0], nil
+}
+
+func (f *fakeLocalStore) GetChannelRecordByID(_ context.Context, org, workspace, id string) (db.ChannelRecord, error) {
+	for _, channel := range f.records {
+		if channel.OrganizationUUID == org && channel.WorkspaceUUID == workspace && channel.ExternalID == id {
+			return channel, nil
+		}
+	}
+	return db.ChannelRecord{}, db.ErrNotFound
 }
 
 func (f *fakeLocalStore) UpdateChannelRecord(_ context.Context, input db.ChannelRecordUpdate) (db.ChannelRecord, error) {
@@ -98,6 +109,7 @@ func (f *fakeLocalStore) UpdateChannelRecord(_ context.Context, input db.Channel
 	}
 	record := f.records[0]
 	record.Name = input.Name
+	record.AppID, record.AppSecretEnvelope, record.BindingStatus = input.AppID, input.AppSecretEnvelope, input.BindingStatus
 	return record, nil
 }
 
@@ -218,7 +230,14 @@ func (f *fakeRegistrationStore) GetChannelRegistration(_ context.Context, organi
 	return record, nil
 }
 
-func (f *fakeRegistrationStore) GetChannelQrRegistration(context.Context, string) (db.ChannelRegistrationRecord, error) {
+func (f *fakeRegistrationStore) GetChannelQrRegistration(_ context.Context, channelID string) (db.ChannelRegistrationRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, record := range f.records {
+		if record.Kind == registrationKindQR && record.ChannelExternalID == channelID {
+			return record, nil
+		}
+	}
 	return db.ChannelRegistrationRecord{}, db.ErrNotFound
 }
 
@@ -245,6 +264,7 @@ func (f *fakeRegistrationStore) TransitionChannelRegistration(_ context.Context,
 	if !ok || record.Phase != registrationPhaseWaiting {
 		return db.ChannelRegistrationRecord{}, db.ErrNotFound
 	}
+	record.MenuSetupMessage = update.MenuSetupMessage
 	record.Phase = update.Phase
 	record.URL = update.URL
 	record.ExpiresAt = update.ExpiresAt
@@ -749,5 +769,64 @@ func TestChannelFileLimitComesFromNativeStorage(t *testing.T) {
 	service := NewService(cfg, nil, nil, nil, testDependencies())
 	if service.supervisor.fileMaxBytes != cfg.Storage.MaxFileBytes {
 		t.Fatal("渠道必须复用OMA已有文件大小配置")
+	}
+}
+
+func TestDefaultMenuAfterChannelBinding(t *testing.T) {
+	principal := auth.Principal{OrganizationUUID: "org", WorkspaceUUID: "ws"}
+	channel := db.ChannelRecord{ExternalID: "chnl_menu", OrganizationUUID: "org", WorkspaceUUID: "ws", AgentExternalID: "agent_a", Mode: "open"}
+	store := &fakeLocalStore{agent: db.Agent{ExternalID: "agent_a"}, records: []db.ChannelRecord{channel}}
+	registrations := &fakeRegistrationStore{localStore: store, records: map[string]db.ChannelRegistrationRecord{}}
+	service := testLocalService(registrations, testCipher(t), nil, nil)
+	service.checkCredentials = func(context.Context, *http.Client, string, string, string) (bool, error) { return true, nil }
+	var calls []contracts.MenuSetupOptions
+	service.ensureDefaultMenu = func(_ context.Context, appID, secret string, options contracts.MenuSetupOptions) (string, error) {
+		if appID != "cli_menu" || secret != "secret" {
+			t.Fatal("绑定凭据传递错误")
+		}
+		calls = append(calls, options)
+		return "菜单已保存", nil
+	}
+	input := channelMutation{Name: new("验收"), AppID: new("cli_menu"), AppSecret: new("secret"), EmptyMenuDraft: true}
+	store.createErr = db.ErrChannelAppAlreadyBound
+	if _, err := service.create(t.Context(), principal, "agent_a", input); err == nil || len(calls) != 0 {
+		t.Fatal("渠道绑定冲突时不应写菜单")
+	}
+	store.createErr = nil
+	view, err := service.create(t.Context(), principal, "agent_a", input)
+	if err != nil || view["menu_setup_message"] != "菜单已保存" {
+		t.Fatalf("手动创建 %v %v", view, err)
+	}
+	if _, err := service.update(t.Context(), principal, "agent_a", channel.ExternalID, channelMutation{Name: new("改名")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.update(t.Context(), principal, "agent_a", channel.ExternalID, input); err != nil {
+		t.Fatal(err)
+	}
+	record := db.ChannelRegistrationRecord{ExternalID: "chra_menu", OrganizationUUID: "org", WorkspaceUUID: "ws", Kind: registrationKindAuth, Phase: registrationPhaseBound, AppID: "cli_menu"}
+	record.AppSecretEnvelope, err = sealRuntimeSecret(t.Context(), service.cipher, "org", "ws", registrationVault, record.ExternalID, "secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registrations.records[record.ExternalID] = record
+	if _, err := service.create(t.Context(), principal, "agent_a", channelMutation{Name: new("授权"), AuthorizationID: new(record.ExternalID)}); err != nil {
+		t.Fatal(err)
+	}
+	service.ensureDefaultMenu = func(_ context.Context, _, _ string, options contracts.MenuSetupOptions) (string, error) {
+		calls = append(calls, options)
+		return "请重新保存凭据", errors.New("权限不足")
+	}
+	qr := db.ChannelRegistrationRecord{ExternalID: "chrq_menu", ChannelExternalID: channel.ExternalID, OrganizationUUID: "org", WorkspaceUUID: "ws", Kind: registrationKindQR, Phase: registrationPhaseWaiting}
+	registrations.records[qr.ExternalID] = qr
+	service.completeRegistration(t.Context(), qr, "cli_menu", "secret")
+	store.records[0].BindingStatus = registrationPhaseBound
+	store.records[0].AppID = "cli_menu"
+	polled, err := service.qrStatus(t.Context(), principal, channel.ExternalID)
+	if err != nil || polled["status"] != "bound" || polled["menu_setup_message"] != "渠道已绑定。请重新保存凭据" {
+		t.Fatalf("扫码绑定轮询没有返回菜单结果：%v / %v", polled, err)
+	}
+	want := []contracts.MenuSetupOptions{{EmptyDraft: true}, {EmptyDraft: true}, {CreatedByRegistration: true}, {CreatedByRegistration: true}}
+	if !slices.Equal(calls, want) {
+		t.Fatalf("菜单调用 = %+v", calls)
 	}
 }

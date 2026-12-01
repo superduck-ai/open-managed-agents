@@ -71,6 +71,7 @@ In **Channels → New channel**, choose **Feishu**, then scan and confirm the au
        "tenant": [
          "application:app_slash_command:read",
          "application:app_slash_command:write",
+         "application:application:patch",
          "application:application:self_manage",
          "application:bot.basic_info:read",
          "application:bot.menu:write",
@@ -133,6 +134,10 @@ A Feishu App ID can be bound to only one undeleted channel in the entire OMA ins
 When you create or edit a channel and another channel already holds that App ID, the API returns HTTP 409 with error type `conflict_error` and error code `channel_app_already_bound`. The console shows "This app is already bound to another channel. Use a different app." on the channel form. To use the App ID for another channel, delete the channel that holds it first, or use a different Feishu app. See [Errors](/docs/en/api/errors) for the error structure.
 
 ### Add the new-session menu
+
+OMA adds **新建会话** (“New session”) when you bind a Feishu app using a QR code, an authorization, or app credentials. It reuses an existing `chat_new` action and preserves existing links and submenus. The app needs the `application:application:self_manage` and `application:application:patch` permissions.
+
+OMA submits a release for apps it registers. For a manually bound app, enable the required permissions, subscribe to the menu event if prompted, and publish the menu from Feishu. If the app has no version, select the empty-draft option only after confirming that its draft has no custom menus. To keep an existing draft menu, create the first version in Feishu and save the credentials again.
 
 In the Feishu developer console, add **New session** under **Bot → Bot custom menu**, set the response action to **Push event**, and use `chat_new` as the event ID. In **Events and callbacks → Event configuration**, subscribe to the bot custom menu event `application.bot.menu_v6` over the long connection, then release an app version. Scanning to bind a new app subscribes to this event as well.
 

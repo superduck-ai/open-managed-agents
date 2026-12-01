@@ -103,7 +103,7 @@ func (f *Adapter) receiveMenuEvent(ctx context.Context, event *larkapplication.P
 		return nil
 	}
 	menu := event.Event
-	if menu == nil || menu.EventKey == nil || *menu.EventKey != "chat_new" || menu.Operator == nil || menu.Operator.OperatorId == nil {
+	if menu == nil || menu.EventKey == nil || *menu.EventKey != newSessionEventKey || menu.Operator == nil || menu.Operator.OperatorId == nil {
 		return nil
 	}
 	openID := menu.Operator.OperatorId.OpenId

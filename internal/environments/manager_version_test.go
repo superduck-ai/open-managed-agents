@@ -50,7 +50,7 @@ func TestInstallEnvironmentManagerUpgradesUnusableOrOlderVersion(t *testing.T) {
 			}}
 			runner := managerArtifactTestRunner(t, provider, config.EnvironmentManagerArtifactConfig{Path: writeManagerArtifactFile(t, data), Version: "0.10.0"})
 			err := runner.installEnvironmentManager(t.Context(), "sandbox")
-			if err != nil || len(provider.writes) != 1 || len(provider.commands) != 4 {
+			if err != nil || len(provider.writes) != 1 || len(provider.commands) != 3 {
 				t.Fatalf("error=%v writes=%d commands=%v", err, len(provider.writes), provider.commands)
 			}
 		})

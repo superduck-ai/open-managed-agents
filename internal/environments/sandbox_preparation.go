@@ -19,8 +19,18 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 	if ttl <= 0 {
 		ttl = 30 * time.Second
 	}
+	leaseStarted := false
 	leaseCtx, stopLease, err := keepSandboxPreparationLease(preparationCtx, ttl, func(renewCtx context.Context) error {
-		return r.renewSandboxPreparation(renewCtx, record, work, providerID, ttl)
+		if err := r.checkSandboxPreparation(renewCtx, record, work, providerID); err != nil {
+			return err
+		}
+		if !leaseStarted {
+			leaseStarted = true
+			if time.Since(record.CreatedAt) < ttl/3 {
+				return nil
+			}
+		}
+		return r.provider.SetTimeout(renewCtx, providerID, ttl)
 	})
 	if err != nil {
 		cancelPreparation()
@@ -29,7 +39,7 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 	return leaseCtx, func() { stopLease(); cancelPreparation() }, nil
 }
 
-func (r *Runner) renewSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string, ttl time.Duration) error {
+func (r *Runner) checkSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) error {
 	current, err := r.db.GetEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID)
 	if err != nil {
 		return err
@@ -51,7 +61,7 @@ func (r *Runner) renewSandboxPreparation(ctx context.Context, record db.Environm
 	if !found || sandbox.UUID != record.UUID || (sandbox.State != "creating" && sandbox.State != "running") || sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID != providerID {
 		return db.ErrInvalidState
 	}
-	return r.provider.SetTimeout(ctx, providerID, ttl)
+	return nil
 }
 
 func keepSandboxPreparationLease(ctx context.Context, ttl time.Duration, renew func(context.Context) error) (context.Context, func(), error) {

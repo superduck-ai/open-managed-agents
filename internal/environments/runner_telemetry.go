@@ -2,11 +2,13 @@ package environments
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
@@ -38,15 +40,14 @@ var runnerMetrics = telemetry.NewInstruments(func(meter metric.Meter) runnerInst
 })
 
 type runnerRun struct {
-	span           trace.Span
-	sessionID      string
-	startedAt      time.Time
-	recovered      bool
-	trigger        string
-	endRun         func(error)
-	stage          string
-	endStage       func(error)
-	stageStartedAt time.Time
+	span      trace.Span
+	sessionID string
+	startedAt time.Time
+	recovered bool
+	trigger   string
+	endRun    func(error)
+	stage     string
+	endStage  func(error)
 }
 
 func startRunnerRun(ctx context.Context, work db.EnvironmentWork) (context.Context, *runnerRun) {
@@ -98,17 +99,60 @@ func runnerRunAttributes(work db.EnvironmentWork, trigger string) []attribute.Ke
 }
 
 func (r *runnerRun) begin(ctx context.Context, stage string) context.Context {
-	r.closeStage(ctx, nil)
+	r.closeStage(nil)
+	ctx, r.endStage = r.startStage(ctx, stage)
+	r.stage = stage
+	return ctx
+}
+
+func (r *runnerRun) startStage(ctx context.Context, stage string) (context.Context, func(error)) {
 	ctx, span := telemetry.Start(trace.ContextWithSpan(ctx, r.span), "oma.runner."+stage,
 		telemetry.AttrStage.String(stage),
 		telemetry.AttrSessionID.String(r.sessionID),
 	)
-	r.stage, r.stageStartedAt = stage, time.Now()
-	r.endStage = func(err error) {
+	startedAt := time.Now()
+	return ctx, func(err error) {
+		runnerMetrics.Get().stageDuration.Record(ctx, time.Since(startedAt).Seconds(), metric.WithAttributes(
+			telemetry.AttrRunnerTrigger.String(r.trigger), telemetry.AttrStage.String(stage), telemetry.AttrOutcome.String(telemetry.Outcome(err))))
 		telemetry.SetErrorStatus(span, err)
 		span.End()
 	}
-	return ctx
+}
+
+type runnerStage struct {
+	name string
+	run  func(context.Context) error
+}
+
+type runnerStageError struct {
+	stage string
+	err   error
+}
+
+func (e runnerStageError) Error() string {
+	return e.err.Error()
+}
+
+func (r *runnerRun) parallel(ctx context.Context, stages []runnerStage) error {
+	r.closeStage(nil)
+	group, groupCtx := errgroup.WithContext(ctx)
+	for _, stage := range stages {
+		group.Go(func() error {
+			stageCtx, end := r.startStage(groupCtx, stage.name)
+			err := stage.run(stageCtx)
+			end(err)
+			if err != nil {
+				return runnerStageError{stage: stage.name, err: err}
+			}
+			return nil
+		})
+	}
+	var failed runnerStageError
+	if errors.As(group.Wait(), &failed) {
+		r.stage = failed.stage
+		return failed.err
+	}
+	return nil
 }
 
 func (r *runnerRun) markTemplateSource(choice templateChoice) {
@@ -128,7 +172,7 @@ func (r *runnerRun) markRecovered(recovered bool) {
 
 func (r *runnerRun) end(ctx context.Context, err error) {
 	failedStage := r.stage
-	r.closeStage(ctx, err)
+	r.closeStage(err)
 	if err != nil {
 		r.span.SetAttributes(telemetry.AttrStage.String(failedStage))
 	}
@@ -141,12 +185,10 @@ func (r *runnerRun) end(ctx context.Context, err error) {
 	r.endRun(err)
 }
 
-func (r *runnerRun) closeStage(ctx context.Context, err error) {
+func (r *runnerRun) closeStage(err error) {
 	if r.endStage == nil {
 		return
 	}
-	runnerMetrics.Get().stageDuration.Record(ctx, time.Since(r.stageStartedAt).Seconds(), metric.WithAttributes(
-		telemetry.AttrRunnerTrigger.String(r.trigger), telemetry.AttrStage.String(r.stage), telemetry.AttrOutcome.String(telemetry.Outcome(err))))
 	r.endStage(err)
 	r.endStage = nil
 }

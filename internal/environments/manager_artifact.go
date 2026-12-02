@@ -358,15 +358,14 @@ func (r *Runner) installEnvironmentManager(ctx context.Context, sandboxID string
 	if err != nil {
 		return err
 	}
+	command := managerArtifactLinkCommand(target, environmentManagerPath)
 	if !reusable {
 		if err := r.provider.WriteFileFrom(ctx, sandboxID, target+".partial", artifact.File); err != nil {
 			return r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_upload", errEnvironmentManagerInstall, err)
 		}
-		if err := r.runSandboxCommand(ctx, sandboxID, managerArtifactActivateCommand(target, artifact.SHA256, r.managerArtifacts.cfg.Version), managerArtifactActivateLimit); err != nil {
-			return r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_activate", errEnvironmentManagerInstall, err)
-		}
+		command = managerArtifactActivateCommand(target, artifact.SHA256, r.managerArtifacts.cfg.Version) + "\n" + command
 	}
-	if err := r.runSandboxCommand(ctx, sandboxID, managerArtifactLinkCommand(target, environmentManagerPath), managerArtifactActivateLimit); err != nil {
+	if err := r.runSandboxCommand(ctx, sandboxID, command, managerArtifactActivateLimit); err != nil {
 		return r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_activate", errEnvironmentManagerInstall, err)
 	}
 	r.logger.InfoContext(ctx, "environment manager artifact installed", "sandbox_id", sandboxID, "manager_sha256", artifact.SHA256, "size_bytes", artifact.Size)

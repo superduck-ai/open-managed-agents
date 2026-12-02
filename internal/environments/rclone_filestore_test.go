@@ -59,8 +59,8 @@ func TestBuildRcloneMultimountConfig(t *testing.T) {
 }
 
 func TestRcloneReadyProbeContract(t *testing.T) {
-	if rcloneReadyPollInterval != 200*time.Millisecond {
-		t.Fatalf("rcloneReadyPollInterval = %s, want 200ms", rcloneReadyPollInterval)
+	if rcloneReadyPollInterval != 50*time.Millisecond {
+		t.Fatalf("rcloneReadyPollInterval = %s, want 50ms", rcloneReadyPollInterval)
 	}
 	if rcloneReadyTimeout != 20*time.Second {
 		t.Fatalf("rcloneReadyTimeout = %s, want 20s", rcloneReadyTimeout)

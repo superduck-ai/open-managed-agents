@@ -18,22 +18,24 @@ import (
 )
 
 type sessionInstruments struct {
-	eventsAccepted        metric.Int64Counter
-	eventsRejected        metric.Int64Counter
-	handoffFailures       metric.Int64Counter
-	inputQueueWait        metric.Float64Histogram
-	sseSubscribersDropped metric.Int64Counter
-	fanoutPublishFailures metric.Int64Counter
+	eventsAccepted          metric.Int64Counter
+	eventsRejected          metric.Int64Counter
+	handoffFailures         metric.Int64Counter
+	inputQueueWait          metric.Float64Histogram
+	sseSubscribersDropped   metric.Int64Counter
+	ssePreviewEventsDropped metric.Int64Counter
+	fanoutPublishFailures   metric.Int64Counter
 }
 
 var sessionMetrics = telemetry.NewInstruments(func(meter metric.Meter) sessionInstruments {
 	return sessionInstruments{
-		eventsAccepted:        telemetry.Counter(meter, "oma.session.events.accepted", "{event}", "Session events accepted"),
-		eventsRejected:        telemetry.Counter(meter, "oma.session.events.rejected", "{request}", "Session event requests rejected"),
-		handoffFailures:       telemetry.Counter(meter, "oma.session.handoff.failures", "{failure}", "Session handoff failures"),
-		inputQueueWait:        telemetry.Histogram(meter, "oma.session.input.queue_wait", "s", "Session input wait before worker processing", telemetry.LongWaitBuckets()),
-		sseSubscribersDropped: telemetry.Counter(meter, "oma.sse.subscribers.dropped", "{subscriber}", "SSE subscribers dropped"),
-		fanoutPublishFailures: telemetry.Counter(meter, "oma.fanout.publish.failures", "{failure}", "Fanout publication failures"),
+		eventsAccepted:          telemetry.Counter(meter, "oma.session.events.accepted", "{event}", "Session events accepted"),
+		eventsRejected:          telemetry.Counter(meter, "oma.session.events.rejected", "{request}", "Session event requests rejected"),
+		handoffFailures:         telemetry.Counter(meter, "oma.session.handoff.failures", "{failure}", "Session handoff failures"),
+		inputQueueWait:          telemetry.Histogram(meter, "oma.session.input.queue_wait", "s", "Session input wait before worker processing", telemetry.LongWaitBuckets()),
+		sseSubscribersDropped:   telemetry.Counter(meter, "oma.sse.subscribers.dropped", "{subscriber}", "SSE subscribers dropped"),
+		ssePreviewEventsDropped: telemetry.Counter(meter, "oma.sse.preview_events.dropped", "{event}", "SSE preview events dropped under backpressure"),
+		fanoutPublishFailures:   telemetry.Counter(meter, "oma.fanout.publish.failures", "{failure}", "Fanout publication failures"),
 	}
 })
 

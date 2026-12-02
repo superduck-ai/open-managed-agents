@@ -1,9 +1,68 @@
 package codesessions
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/config"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
+
+type countingSandboxTimeoutExtender struct {
+	calls   atomic.Int32
+	lastID  string
+	lastTTL time.Duration
+}
+
+func (e *countingSandboxTimeoutExtender) SetTimeout(_ context.Context, sandboxID string, timeout time.Duration) error {
+	e.calls.Add(1)
+	e.lastID = sandboxID
+	e.lastTTL = timeout
+	return nil
+}
+
+func TestShouldRenewToolCallSandbox(t *testing.T) {
+	cases := []struct {
+		event string
+		state string
+		want  bool
+	}{
+		{"started", "running", true},
+		{"heartbeat", "running", true},
+		{"heartbeat", "cancel_requested", true},
+		{"reject", "pending", false},
+		{"started", "succeeded", false},
+		{"heartbeat", "failed", false},
+		{"heartbeat", "cancelled", false},
+		{"heartbeat", "expired", false},
+		{"heartbeat", "lost", false},
+	}
+	for _, tc := range cases {
+		if got := shouldRenewToolCallSandbox(tc.event, tc.state); got != tc.want {
+			t.Fatalf("shouldRenewToolCallSandbox(%q, %q) = %t, want %t", tc.event, tc.state, got, tc.want)
+		}
+	}
+}
+
+func TestRenewStaleSandboxTimeoutThrottlesWithinWindow(t *testing.T) {
+	extender := &countingSandboxTimeoutExtender{}
+	cfg := config.Config{}
+	cfg.E2B.SandboxTimeout = 30 * time.Second
+	handler := &Handler{cfg: cfg, sandboxTimeoutExtender: extender}
+	providerID := "sbx_active"
+	sandbox := db.EnvironmentSandbox{UUID: "sandbox-uuid", ProviderSandboxID: &providerID}
+	if err := handler.renewStaleSandboxTimeout(t.Context(), sandbox); err != nil {
+		t.Fatal(err)
+	}
+	if err := handler.renewStaleSandboxTimeout(t.Context(), sandbox); err != nil {
+		t.Fatal(err)
+	}
+	if extender.calls.Load() != 1 || extender.lastID != providerID || extender.lastTTL != 30*time.Second {
+		t.Fatalf("calls=%d id=%q ttl=%s", extender.calls.Load(), extender.lastID, extender.lastTTL)
+	}
+}
 
 func TestSandboxRenewalsRequireRenewalOutsideWindow(t *testing.T) {
 	var renewals sandboxRenewals

@@ -133,6 +133,8 @@ type SessionResourceMemoryStore struct {
 
 type SessionEvent struct {
 	threadStatusMirror bool
+	CrossPostedCopy    bool
+	TargetThreadUUID   string
 	StatusThreadID     string
 	UsageIncrement     *SessionUsageIncrement
 	PayloadBlobUUID    *string

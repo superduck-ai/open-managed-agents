@@ -316,13 +316,15 @@ func harnessSubagentResultText(threadID, report string) string {
 }
 
 type harnessThreadMessage struct {
-	ID         string              `json:"id"`
-	Type       string              `json:"type"`
-	ThreadID   string              `json:"session_thread_id"`
-	To         string              `json:"to_session_thread_id,omitempty"`
-	From       string              `json:"from_session_thread_id,omitempty"`
-	OriginalID string              `json:"original_event_id,omitempty"`
-	Content    []harnessThreadText `json:"content"`
+	ID            string              `json:"id"`
+	Type          string              `json:"type"`
+	ThreadID      string              `json:"session_thread_id"`
+	To            string              `json:"to_session_thread_id,omitempty"`
+	ToAgentName   string              `json:"to_agent_name,omitempty"`
+	From          string              `json:"from_session_thread_id,omitempty"`
+	FromAgentName string              `json:"from_agent_name,omitempty"`
+	OriginalID    string              `json:"original_event_id,omitempty"`
+	Content       []harnessThreadText `json:"content"`
 }
 
 type harnessThreadText struct {
@@ -331,15 +333,23 @@ type harnessThreadText struct {
 }
 
 func harnessThreadMessages(primary, child SessionThread, id, text string, fromChild bool, at time.Time) ([]SessionEvent, error) {
+	primaryName, err := threadAgentName(primary.AgentSnapshot)
+	if err != nil {
+		return nil, err
+	}
+	childName, err := threadAgentName(child.AgentSnapshot)
+	if err != nil {
+		return nil, err
+	}
 	content := []harnessThreadText{{Type: "text", Text: strings.ReplaceAll(text, "\x00", "")}}
 	main := harnessThreadMessage{ID: id, ThreadID: primary.ExternalID, Content: content}
 	mirror := harnessThreadMessage{ID: derivedStatusEventID(id, "child"), ThreadID: child.ExternalID, OriginalID: id, Content: content}
 	if fromChild {
-		main.Type, main.From = "agent.thread_message_received", child.ExternalID
-		mirror.Type, mirror.To = "agent.thread_message_sent", primary.ExternalID
+		main.Type, main.From, main.FromAgentName = "agent.thread_message_received", child.ExternalID, childName
+		mirror.Type, mirror.To, mirror.ToAgentName = "agent.thread_message_sent", primary.ExternalID, primaryName
 	} else {
-		main.Type, main.To = "agent.thread_message_sent", child.ExternalID
-		mirror.Type, mirror.From = "agent.thread_message_received", primary.ExternalID
+		main.Type, main.To, main.ToAgentName = "agent.thread_message_sent", child.ExternalID, childName
+		mirror.Type, mirror.From, mirror.FromAgentName = "agent.thread_message_received", primary.ExternalID, primaryName
 	}
 	parentEvent, err := newHarnessSubagentEvent(main.ID, main.Type, &primary.ExternalID, main, at)
 	if err != nil {
@@ -352,14 +362,20 @@ func harnessThreadMessages(primary, child SessionThread, id, text string, fromCh
 func harnessDelegationEvents(primary, child SessionThread, id, prompt string, created bool, at time.Time) ([]SessionEvent, error) {
 	var events []SessionEvent
 	if created {
+		childName, err := threadAgentName(child.AgentSnapshot)
+		if err != nil {
+			return nil, err
+		}
 		eventID := derivedStatusEventID(id, "created")
 		payload := struct {
-			ID       string          `json:"id"`
-			Type     string          `json:"type"`
-			ThreadID string          `json:"session_thread_id"`
-			ParentID string          `json:"parent_session_thread_id"`
-			Agent    json.RawMessage `json:"agent"`
-		}{eventID, "session.thread_created", child.ExternalID, primary.ExternalID, child.AgentSnapshot}
+			ID            string          `json:"id"`
+			Type          string          `json:"type"`
+			ThreadID      string          `json:"session_thread_id"`
+			AgentName     string          `json:"agent_name,omitempty"`
+			ParentID      string          `json:"parent_session_thread_id"`
+			WorkflowRunID *string         `json:"workflow_run_id"`
+			Agent         json.RawMessage `json:"agent"`
+		}{eventID, "session.thread_created", child.ExternalID, childName, primary.ExternalID, nil, child.AgentSnapshot}
 		event, err := newHarnessSubagentEvent(eventID, payload.Type, &primary.ExternalID, payload, at)
 		if err != nil {
 			return nil, err

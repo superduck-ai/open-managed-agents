@@ -165,6 +165,20 @@ func TestHarnessSkillToolVisibilityAndInlineInheritance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var inlineParsed struct {
+		MCPServers []any `json:"mcp_servers"`
+	}
+	if err := json.Unmarshal(inlineSnapshot, &inlineParsed); err != nil || inlineParsed.MCPServers == nil || len(inlineParsed.MCPServers) != 0 {
+		t.Fatalf("inline subagent missing default empty mcp_servers: %s, %v", inlineSnapshot, err)
+	}
+	withMCP, err := harnessInlineSnapshot(json.RawMessage(`{"model":{"id":"m"},"tools":[],"mcp_servers":[{"type":"url","name":"srv","url":"https://example.com"}]}`), "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inlineParsed.MCPServers = nil
+	if err := json.Unmarshal(withMCP, &inlineParsed); err != nil || len(inlineParsed.MCPServers) != 1 {
+		t.Fatalf("inline subagent did not inherit parent mcp_servers: %s, %v", withMCP, err)
+	}
 	inherited, err := AgentSnapshotHasSkills(inlineSnapshot)
 	if err != nil || !inherited {
 		t.Fatalf("inline subagent did not inherit parent skills: %s, %v", inlineSnapshot, err)

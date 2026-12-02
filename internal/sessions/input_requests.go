@@ -64,7 +64,7 @@ func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Requ
 	}
 	data := make([]json.RawMessage, 0, len(changes.Events))
 	for _, event := range changes.Events {
-		if allowedPublicEventType(event.EventType) {
+		if allowedPublicEventType(event.EventType) && !event.CrossPostedCopy {
 			data = append(data, sessionEventPayloadForResponse(event, "", session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime))
 		}
 	}

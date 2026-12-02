@@ -2,6 +2,7 @@ package codesessions
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -193,7 +194,7 @@ func (s *Service) publishHarnessTurns(ctx context.Context, session db.Session, e
 			if s.harnessInputs == nil {
 				return workerEventUnavailable(errors.New("harness input sender is unavailable"))
 			}
-			threadUUID, err := s.harnessChoiceThreadUUID(ctx, session, event)
+			threadUUID, err := s.harnessChoiceThreadUUID(ctx, session, event, events)
 			if err != nil {
 				return err
 			}
@@ -223,16 +224,45 @@ func (s *Service) publishHarnessTurns(ctx context.Context, session db.Session, e
 	return nil
 }
 
-func (s *Service) harnessChoiceThreadUUID(ctx context.Context, session db.Session, event db.SessionEvent) (string, error) {
-	if event.ThreadExternalID == nil || *event.ThreadExternalID == "" || s.db == nil {
+func (s *Service) harnessChoiceThreadUUID(ctx context.Context, session db.Session, event db.SessionEvent, batch []db.SessionEvent) (string, error) {
+	if event.TargetThreadUUID != "" {
+		return event.TargetThreadUUID, nil
+	}
+	if s.db == nil {
 		return session.UUID, nil
 	}
-	thread, err := s.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, *event.ThreadExternalID)
-	if err != nil {
-		return "", err
+	if event.ThreadExternalID != nil && *event.ThreadExternalID != "" {
+		thread, err := s.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, *event.ThreadExternalID)
+		if err != nil {
+			return "", err
+		}
+		if thread.ParentThreadUUID != nil {
+			return thread.UUID, nil
+		}
 	}
-	if thread.ParentThreadUUID != nil {
-		return thread.UUID, nil
+	for _, candidate := range batch {
+		if candidate.EventType != "session.thread_status_running" {
+			continue
+		}
+		threadID := candidate.StatusThreadID
+		if threadID == "" && len(candidate.Payload) > 0 {
+			var status struct {
+				SessionThreadID string `json:"session_thread_id"`
+			}
+			if json.Unmarshal(candidate.Payload, &status) == nil {
+				threadID = status.SessionThreadID
+			}
+		}
+		if threadID == "" {
+			continue
+		}
+		thread, err := s.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, threadID)
+		if err != nil {
+			return "", err
+		}
+		if thread.ParentThreadUUID != nil {
+			return thread.UUID, nil
+		}
 	}
 	return session.UUID, nil
 }

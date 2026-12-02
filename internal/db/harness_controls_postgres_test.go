@@ -461,7 +461,12 @@ func TestHarnessSubagentApprovalCrossPostAndResumePostgres(t *testing.T) {
 		t.Fatalf("subagent confirmation without session_thread_id failed: %v", err)
 	}
 	if !slices.ContainsFunc(changes.Events, func(event SessionEvent) bool {
-		return event.EventType == "user.tool_confirmation" && event.ThreadExternalID != nil && *event.ThreadExternalID == child.Subagent.ExternalID
+		return event.EventType == "user.tool_confirmation" && !event.CrossPostedCopy && event.ExternalID == confirm.ExternalID && event.TargetThreadUUID == child.Subagent.UUID && event.ThreadExternalID != nil && *event.ThreadExternalID != child.Subagent.ExternalID
+	}) {
+		t.Fatalf("confirmation missing primary thread copy: %+v", changes.Events)
+	}
+	if !slices.ContainsFunc(changes.Events, func(event SessionEvent) bool {
+		return event.EventType == "user.tool_confirmation" && event.CrossPostedCopy && event.ExternalID != confirm.ExternalID && event.ThreadExternalID != nil && *event.ThreadExternalID == child.Subagent.ExternalID
 	}) {
 		t.Fatalf("confirmation was not routed to child thread %s: %+v", child.Subagent.ExternalID, changes.Events)
 	}

@@ -205,13 +205,15 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 		return nil, ErrSessionToolUseNotPending
 	}
 	ref := harnessTurnRef(session, "")
+	targetThread := primary
 	isChild := targetThreadID != primary.ExternalID
 	if isChild {
 		threadRow, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, targetThreadID)
 		if err != nil {
 			return nil, mapNoRows(err)
 		}
-		ref.ThreadUUID = threadRow.UUID
+		targetThread = threadRow.thread()
+		ref.ThreadUUID = targetThread.UUID
 	}
 	mapper := NewCloudHarnessMapper(executor)
 	row, found, err := mapper.LockWaitingChoice(ctx, ref)
@@ -238,7 +240,11 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 		return nil, err
 	}
 	if isChild {
-		event.ThreadExternalID = &targetThreadID
+		event.TargetThreadUUID = targetThread.UUID
+	}
+	choiceEvents, err := harnessChoiceEventCopies(event, primary, targetThread)
+	if err != nil {
+		return nil, err
 	}
 	stillWaiting := slices.ContainsFunc(batch, func(item harnessToolRow) bool { return item.awaitsUserAction() })
 	metadata, err := maevents.SettlePendingToolRequest(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, targetThreadID, *event.ToolUseID)
@@ -254,7 +260,7 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	worker.WorkerExternalMetadata = metadata
 	if stillWaiting {
-		return []SessionEvent{event}, nil
+		return choiceEvents, nil
 	}
 	nextTaskUUID, nextToolUUID, nextKind, _ := nextBatchTask(batch, batch[len(batch)-1].UUID)
 	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
@@ -290,7 +296,54 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 		running.ExternalID = derivedStatusEventID(event.ExternalID, running.EventType)
 	}
 	status, err := sessionStatusEventsTx(ctx, executor, session, primary, worker, running)
-	return append([]SessionEvent{event}, status...), err
+	return append(choiceEvents, status...), err
+}
+
+func harnessChoiceEventCopies(event SessionEvent, primary, target SessionThread) ([]SessionEvent, error) {
+	if target.ExternalID == primary.ExternalID {
+		return []SessionEvent{event}, nil
+	}
+	destination, label := target, "thread"
+	if event.ThreadExternalID != nil && *event.ThreadExternalID == target.ExternalID {
+		destination, label = primary, "primary"
+	}
+	mirror, err := harnessChoiceEventCopy(event, destination, label)
+	if err != nil {
+		return nil, err
+	}
+	return []SessionEvent{event, mirror}, nil
+}
+
+func harnessChoiceEventCopy(event SessionEvent, destination SessionThread, label string) (SessionEvent, error) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(event.Payload, &payload); err != nil {
+		return SessionEvent{}, err
+	}
+	mirror := event
+	mirror.CrossPostedCopy = true
+	mirror.TargetThreadUUID = ""
+	mirror.UUID = uuid.NewString()
+	mirror.ExternalID = derivedStatusEventID(event.ExternalID, label)
+	mirror.ThreadExternalID = &destination.ExternalID
+	mirror.ThreadUUID = &destination.UUID
+	rawID, err := json.Marshal(mirror.ExternalID)
+	if err != nil {
+		return SessionEvent{}, err
+	}
+	payload["id"] = rawID
+	if _, hasThread := payload["session_thread_id"]; hasThread {
+		rawThread, err := json.Marshal(destination.ExternalID)
+		if err != nil {
+			return SessionEvent{}, err
+		}
+		payload["session_thread_id"] = rawThread
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return SessionEvent{}, err
+	}
+	mirror.Payload = raw
+	return mirror, nil
 }
 
 func applyHarnessConfirmation(ctx context.Context, mapper CloudHarnessMapper, ref HarnessTurnRef, tool *harnessToolRow, event *SessionEvent) error {

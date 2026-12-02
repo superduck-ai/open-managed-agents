@@ -62,6 +62,9 @@ func findSessionInputRequest(ctx context.Context, executor yourbatis.Executor, s
 func saveSessionInputRequest(ctx context.Context, executor yourbatis.Executor, session Session, request SessionInputRequest, changes SessionEventChanges) error {
 	ids := make([]string, 0, len(changes.Events))
 	for _, event := range changes.Events {
+		if event.CrossPostedCopy {
+			continue
+		}
 		ids = append(ids, event.ExternalID)
 	}
 	events, err := json.Marshal(ids)

@@ -118,8 +118,11 @@ func (h *Handler) harnessDelegationOutcome(ctx context.Context, code db.CodeSess
 		return sessioncontract.HarnessToolResult{}, false, db.ErrInvalidState
 	}
 	err = sink.PublishHarnessDelegation(ctx, code, lease, tool, delegation)
-	if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrSessionInputConflict) {
-		return failedHarnessDelegation("The subagent thread is unavailable."), false, nil
+	if errors.Is(err, db.ErrNotFound) {
+		return failedHarnessDelegation("Unknown subagent thread."), false, nil
+	}
+	if errors.Is(err, db.ErrSessionInputConflict) {
+		return failedHarnessDelegation("The subagent thread is running or archived."), false, nil
 	}
 	return sessioncontract.HarnessToolResult{}, err == nil, err
 }
@@ -167,15 +170,19 @@ func (h *Handler) buildHarnessDelegation(ctx context.Context, code db.CodeSessio
 
 func harnessInlineSnapshot(parent json.RawMessage, name string) (json.RawMessage, error) {
 	var snapshot struct {
-		Type   string          `json:"type"`
-		Name   string          `json:"name"`
-		Model  json.RawMessage `json:"model"`
-		Tools  json.RawMessage `json:"tools"`
-		Skills json.RawMessage `json:"skills,omitempty"`
-		System string          `json:"system"`
+		Type       string          `json:"type"`
+		Name       string          `json:"name"`
+		Model      json.RawMessage `json:"model"`
+		Tools      json.RawMessage `json:"tools"`
+		MCPServers json.RawMessage `json:"mcp_servers"`
+		Skills     json.RawMessage `json:"skills,omitempty"`
+		System     string          `json:"system"`
 	}
 	if err := json.Unmarshal(parent, &snapshot); err != nil {
 		return nil, err
+	}
+	if len(snapshot.MCPServers) == 0 {
+		snapshot.MCPServers = json.RawMessage(`[]`)
 	}
 	snapshot.Type, snapshot.Name, snapshot.System = "inline", name, ""
 	return json.Marshal(snapshot)

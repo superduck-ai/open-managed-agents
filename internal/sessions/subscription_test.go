@@ -87,7 +87,8 @@ func TestInternalSubscriptionSlowConsumerDoesNotBlockOthers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	started := time.Now()
-	for i := range 1024 {
+	total := subscriberQueueCap + 256
+	for i := range total {
 		h.streams.broadcastEvent(sessionStreamEvent{WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true, ExternalID: fmt.Sprintf("event_%d", i), EventType: "agent.message"})
 		if _, err := fast.Receive(ctx); err != nil {
 			t.Fatalf("慢订阅影响了正常订阅: %v", err)
@@ -102,7 +103,7 @@ func TestInternalSubscriptionSlowConsumerDoesNotBlockOthers(t *testing.T) {
 			t.Fatalf("慢订阅未按已有策略断开: %v", err)
 		}
 	}
-	t.Logf("阻塞一个消费者时正常订阅交付1024条，耗时%s", time.Since(started))
+	t.Logf("阻塞一个消费者时正常订阅交付%d条，耗时%s", total, time.Since(started))
 }
 
 func TestInternalSubscriptionSignalsGapAndReleasesOnCancel(t *testing.T) {
@@ -225,5 +226,145 @@ func TestInternalSubscriptionServicesMaintenanceDuringReplay(t *testing.T) {
 	event, err := sub.Receive(t.Context())
 	if err != nil || event.ExternalID != "queued" {
 		t.Fatalf("维护信号不能吞掉补读事件: %+v %v", event, err)
+	}
+}
+
+func TestInternalSubscriptionDropsPreviewDeltasUnderBackpressure(t *testing.T) {
+	h := &Handler{eventBus: sessionfanout.NewLocal(), streams: newStreamHub()}
+	threadID := "sthr_child"
+	sub, err := h.subscribeSession(t.Context(), db.Session{WorkspaceUUID: "workspace", ExternalID: "session"}, newStreamConnection(threadID, false, map[string]struct{}{"agent.message": {}}), StreamOptions{ThreadID: threadID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	sub.replayed = true
+	broadcast := func(event sessionStreamEvent) {
+		event.WorkspaceUUID = "workspace"
+		event.SessionExternalID = "session"
+		event.ThreadExternalID = &threadID
+		h.streams.broadcastEvent(event)
+	}
+	broadcast(sessionStreamEvent{ExternalID: "req_1", EventType: "span.model_request_start"})
+	broadcast(sessionStreamEvent{
+		ExternalID:      "msg_1",
+		EventType:       "event_start",
+		ModelRequestID:  "req_1",
+		PreviewSequence: 1,
+		Payload:         json.RawMessage(`{"type":"event_start","event":{"id":"msg_1","type":"agent.message"},"session_thread_id":"sthr_child"}`),
+	})
+	totalDeltas := subscriberQueueCap + 300
+	for i := range totalDeltas {
+		broadcast(sessionStreamEvent{
+			ExternalID:      "msg_1",
+			EventType:       "event_delta",
+			ModelRequestID:  "req_1",
+			PreviewSequence: uint64(i + 2),
+			Payload:         json.RawMessage(`{"type":"event_delta","event_id":"msg_1","session_thread_id":"sthr_child","delta":{"type":"content_delta","index":0,"content":{"type":"text","text":"x"}}}`),
+		})
+	}
+	broadcast(sessionStreamEvent{ExternalID: "msg_1", EventType: "agent.message", Payload: json.RawMessage(`{"id":"msg_1","type":"agent.message"}`)})
+	broadcast(sessionStreamEvent{ExternalID: "req_1_end", EventType: "span.model_request_end", Payload: json.RawMessage(`{"id":"req_1_end","event_ids":["msg_1"]}`)})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var deltas int
+	var sawFinal, sawEnd bool
+	for !sawEnd {
+		got, err := sub.Receive(ctx)
+		if err != nil {
+			t.Fatalf("unexpected receive error under preview backpressure: %v", err)
+		}
+		switch got.EventType {
+		case "event_delta":
+			deltas++
+		case "agent.message":
+			if got.ExternalID == "msg_1" {
+				sawFinal = true
+			}
+		case "span.model_request_end":
+			if got.ExternalID == "req_1_end" {
+				sawEnd = true
+			}
+		}
+	}
+	if !sawFinal || !sawEnd {
+		t.Fatalf("missing authoritative events: sawFinal=%t sawEnd=%t", sawFinal, sawEnd)
+	}
+	if deltas == 0 || deltas >= totalDeltas {
+		t.Fatalf("expected prefix deltas to arrive and excess deltas to drop: deltas=%d total=%d", deltas, totalDeltas)
+	}
+
+	broadcast(sessionStreamEvent{ExternalID: "req_2", EventType: "span.model_request_start"})
+	broadcast(sessionStreamEvent{
+		ExternalID:      "msg_2",
+		EventType:       "event_start",
+		ModelRequestID:  "req_2",
+		PreviewSequence: 1,
+		Payload:         json.RawMessage(`{"type":"event_start","event":{"id":"msg_2","type":"agent.message"},"session_thread_id":"sthr_child"}`),
+	})
+	broadcast(sessionStreamEvent{
+		ExternalID:      "msg_2",
+		EventType:       "event_delta",
+		ModelRequestID:  "req_2",
+		PreviewSequence: 2,
+		Payload:         json.RawMessage(`{"type":"event_delta","event_id":"msg_2","session_thread_id":"sthr_child","delta":{"type":"content_delta","index":0,"content":{"type":"text","text":"ok"}}}`),
+	})
+	for _, wantType := range []string{"span.model_request_start", "event_start", "event_delta"} {
+		got, err := sub.Receive(ctx)
+		if err != nil || got.EventType != wantType {
+			t.Fatalf("next request preview recovery failed: got=(%s, %v) want=%s", got.EventType, err, wantType)
+		}
+	}
+}
+
+func TestInternalSubscriptionPreFiltersThreadAndDeltaTypes(t *testing.T) {
+	h := &Handler{eventBus: sessionfanout.NewLocal(), streams: newStreamHub()}
+	childA := "sthr_a"
+	childB := "sthr_b"
+	sub, err := h.subscribeSession(t.Context(), db.Session{WorkspaceUUID: "workspace", ExternalID: "session"}, newStreamConnection(childA, false, nil), StreamOptions{ThreadID: childA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	sub.replayed = true
+	for i := range subscriberQueueCap + 200 {
+		h.streams.broadcastEvent(sessionStreamEvent{
+			WorkspaceUUID:     "workspace",
+			SessionExternalID: "session",
+			ThreadExternalID:  &childB,
+			ExternalID:        fmt.Sprintf("other_%d", i),
+			EventType:         "agent.message",
+		})
+		h.streams.broadcastEvent(sessionStreamEvent{
+			WorkspaceUUID:     "workspace",
+			SessionExternalID: "session",
+			ThreadExternalID:  &childA,
+			ExternalID:        "preview_a",
+			EventType:         "event_delta",
+			Payload:           json.RawMessage(`{"type":"event_delta","event_id":"preview_a"}`),
+		})
+	}
+	h.streams.broadcastEvent(sessionStreamEvent{
+		WorkspaceUUID:     "workspace",
+		SessionExternalID: "session",
+		ThreadExternalID:  &childA,
+		ExternalID:        "msg_a",
+		EventType:         "agent.message",
+	})
+	h.streams.broadcastEvent(sessionStreamEvent{
+		WorkspaceUUID:     "workspace",
+		SessionExternalID: "session",
+		PrimaryThread:     true,
+		ExternalID:        "deleted_1",
+		EventType:         "session.deleted",
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	got, err := sub.Receive(ctx)
+	if err != nil || got.ExternalID != "msg_a" {
+		t.Fatalf("expected own thread authoritative event, got (%+v, %v)", got, err)
+	}
+	if _, err := sub.Receive(ctx); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected io.EOF on session.deleted, got %v", err)
 	}
 }

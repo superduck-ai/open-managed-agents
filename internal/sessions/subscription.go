@@ -70,7 +70,11 @@ func (h *Handler) subscribeSession(ctx context.Context, session db.Session, conn
 	connection.cloudHarness = session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime
 	cursorID := options.AfterEventID
 	ctx, cancel := context.WithCancel(ctx)
-	id, deliveries := h.streams.subscribe(session.WorkspaceUUID, session.ExternalID)
+	id, deliveries := h.streams.subscribeFiltered(session.WorkspaceUUID, session.ExternalID, streamSubscriberFilter{
+		threadID:      connection.threadID,
+		primaryThread: connection.primaryThread,
+		deltaTypes:    connection.streamDeltaTypes,
+	})
 	if err := h.eventBus.Subscribe(ctx, session.ExternalID); err != nil {
 		h.streams.unsubscribe(id)
 		cancel()

@@ -271,27 +271,35 @@ func statusStopReason(status string, reason *sessionStopReason, pending []string
 	return reason
 }
 
+func threadAgentName(snapshot json.RawMessage) (string, error) {
+	if len(snapshot) == 0 {
+		return "", nil
+	}
+	var agent struct {
+		Name        string `json:"name"`
+		DisplayName string `json:"display_name"`
+	}
+	if err := jsonv2.Unmarshal(snapshot, &agent); err != nil {
+		return "", err
+	}
+	if agent.Name != "" {
+		return agent.Name, nil
+	}
+	return agent.DisplayName, nil
+}
+
 func newSessionStatusEvent(source SessionEvent, eventType string, thread SessionThread, reason *sessionStopReason) (SessionEvent, error) {
 	eventID := source.ExternalID
 	if eventType != source.EventType {
 		eventID = derivedStatusEventID(source.ExternalID, eventType)
 	}
-	type statusAgent struct {
-		Name        string `json:"name"`
-		DisplayName string `json:"display_name"`
-	}
-	var agent statusAgent
-	if len(thread.AgentSnapshot) > 0 {
-		if err := jsonv2.Unmarshal(thread.AgentSnapshot, &agent); err != nil {
-			return SessionEvent{}, err
-		}
-	}
-	if agent.Name == "" {
-		agent.Name = agent.DisplayName
+	agentName, err := threadAgentName(thread.AgentSnapshot)
+	if err != nil {
+		return SessionEvent{}, err
 	}
 	payload, err := jsonv2.Marshal(sessionStatusPayload{
 		ID: eventID, Type: eventType, ProcessedAt: source.ProcessedAt,
-		SessionThreadID: thread.ExternalID, AgentName: agent.Name, StopReason: reason,
+		SessionThreadID: thread.ExternalID, AgentName: agentName, StopReason: reason,
 	})
 	if err != nil {
 		return SessionEvent{}, err

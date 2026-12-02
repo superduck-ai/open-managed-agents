@@ -16,15 +16,27 @@ import (
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 )
 
+const (
+	subscriberQueueCap   = 1024
+	previewDropWatermark = 512
+)
+
 type streamHub struct {
 	mu          sync.Mutex
 	nextSubID   int64
 	subscribers map[int64]*subscriber
 }
 
+type streamSubscriberFilter struct {
+	threadID      string
+	primaryThread bool
+	deltaTypes    map[string]struct{}
+}
+
 type subscriber struct {
 	workspaceUUID string
 	sessionID     string
+	filter        *streamSubscriberFilter
 	ch            chan streamDelivery
 }
 
@@ -60,14 +72,23 @@ func newStreamHub() *streamHub {
 }
 
 func (h *streamHub) subscribe(workspaceUUID, sessionID string) (int64, <-chan streamDelivery) {
+	return h.subscribeWithFilter(workspaceUUID, sessionID, nil)
+}
+
+func (h *streamHub) subscribeFiltered(workspaceUUID, sessionID string, filter streamSubscriberFilter) (int64, <-chan streamDelivery) {
+	return h.subscribeWithFilter(workspaceUUID, sessionID, &filter)
+}
+
+func (h *streamHub) subscribeWithFilter(workspaceUUID, sessionID string, filter *streamSubscriberFilter) (int64, <-chan streamDelivery) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.nextSubID++
 	id := h.nextSubID
-	ch := make(chan streamDelivery, 256)
+	ch := make(chan streamDelivery, subscriberQueueCap)
 	h.subscribers[id] = &subscriber{
 		workspaceUUID: workspaceUUID,
 		sessionID:     sessionID,
+		filter:        filter,
 		ch:            ch,
 	}
 	return id, ch
@@ -96,6 +117,9 @@ func (h *streamHub) broadcastToSession(workspaceUUID, sessionID string, delivery
 		if sub.workspaceUUID != workspaceUUID || sub.sessionID != sessionID {
 			continue
 		}
+		if !sub.acceptsDelivery(delivery) {
+			continue
+		}
 		h.enqueue(id, sub, delivery)
 	}
 }
@@ -111,10 +135,56 @@ func (h *streamHub) resetSession(sessionID string) {
 	}
 }
 
+func (s *subscriber) acceptsDelivery(delivery streamDelivery) bool {
+	if s.filter == nil {
+		return true
+	}
+	eventDelivery, ok := delivery.(sessionEventDelivery)
+	if !ok {
+		return true
+	}
+	event := eventDelivery.event
+	if event.EventType == "session.deleted" {
+		return true
+	}
+	if event.PrimaryThread {
+		if !s.filter.primaryThread {
+			return false
+		}
+	} else if event.ThreadExternalID == nil || *event.ThreadExternalID != s.filter.threadID {
+		return false
+	}
+	if !maevents.IsStreamDelta(event.EventType) {
+		return true
+	}
+	if len(s.filter.deltaTypes) == 0 {
+		return false
+	}
+	if event.EventType == previewEventStart {
+		previewType, _ := streamPreviewTarget(event)
+		_, accepted := s.filter.deltaTypes[previewType]
+		return accepted
+	}
+	return true
+}
+
+func isPreviewDelivery(delivery streamDelivery) bool {
+	eventDelivery, ok := delivery.(sessionEventDelivery)
+	return ok && maevents.IsStreamDelta(eventDelivery.event.EventType)
+}
+
 func (h *streamHub) enqueue(id int64, sub *subscriber, delivery streamDelivery) {
+	if isPreviewDelivery(delivery) && len(sub.ch) >= previewDropWatermark {
+		sessionMetrics.Get().ssePreviewEventsDropped.Add(context.Background(), 1)
+		return
+	}
 	select {
 	case sub.ch <- delivery:
 	default:
+		if isPreviewDelivery(delivery) {
+			sessionMetrics.Get().ssePreviewEventsDropped.Add(context.Background(), 1)
+			return
+		}
 		sessionMetrics.Get().sseSubscribersDropped.Add(context.Background(), 1)
 		delete(h.subscribers, id)
 		close(sub.ch)

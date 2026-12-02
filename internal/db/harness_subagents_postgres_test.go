@@ -52,6 +52,24 @@ func TestHarnessSubagentDelegatesAndResumesPostgres(t *testing.T) {
 	if child.Subagent == nil || child.Subagent.Status != "running" || child.Subagent.ParentThreadUUID == nil || child.InputEventUUID != tool.UUID {
 		t.Fatalf("missing scoped child thread: %+v", child.Subagent)
 	}
+	var createdChecked bool
+	for _, event := range events {
+		if event.EventType != "session.thread_created" {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		workflowRunID, hasWorkflow := payload["workflow_run_id"]
+		if payload["session_thread_id"] != child.Subagent.ExternalID || payload["agent_name"] != "Research" || !hasWorkflow || workflowRunID != nil {
+			t.Fatalf("unexpected thread_created payload: %+v", payload)
+		}
+		createdChecked = true
+	}
+	if !createdChecked {
+		t.Fatalf("missing session.thread_created event: %+v", events)
+	}
 	assertHarnessCoordinationEvents(t, events, "agent.thread_message_sent", "agent.thread_message_received", child.Subagent.ExternalID)
 	thread := harness.ThreadID(child.Subagent.UUID)
 	conversation := store.HarnessConversation(child.Lease)

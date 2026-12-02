@@ -357,9 +357,36 @@ func (h *Handler) handleToolCallEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	call, err := h.db.ReportSandboxToolCall(r.Context(), db.SandboxToolCallReport{Scope: scope, CallUUID: chi.URLParam(r, "call_uuid"), Attempt: event.Attempt, Event: event.Event})
 	if err == nil {
+		if shouldRenewToolCallSandbox(event.Event, call.State) {
+			h.renewToolCallSandboxTimeout(r.Context(), scope, call.UUID)
+		}
 		h.notifyToolCall(call)
 	}
 	h.finishToolCall(w, r, call, err)
+}
+
+func shouldRenewToolCallSandbox(eventName, state string) bool {
+	return (eventName == "started" || eventName == "heartbeat") && !toolCallDone(state)
+}
+
+func (h *Handler) renewToolCallSandboxTimeout(ctx context.Context, scope db.SandboxToolCallScope, callUUID string) {
+	if h.db == nil || h.sandboxTimeoutExtender == nil {
+		return
+	}
+	sandbox, err := h.db.GetResumableEnvironmentSandboxForCodeSession(ctx, scope.CodeSessionID)
+	if errors.Is(err, db.ErrNotFound) {
+		return
+	}
+	if err != nil {
+		h.logger.WarnContext(ctx, "resolve sandbox for tool call renewal", "code_session_id", scope.CodeSessionID, "sandbox_id", scope.SandboxUUID, "tool_call_id", callUUID, "error", err)
+		return
+	}
+	if sandbox.UUID != scope.SandboxUUID {
+		return
+	}
+	if err := h.renewStaleSandboxTimeout(ctx, sandbox); err != nil {
+		h.logger.WarnContext(ctx, "renew sandbox timeout during tool call", "code_session_id", scope.CodeSessionID, "sandbox_id", scope.SandboxUUID, "tool_call_id", callUUID, "error", err)
+	}
 }
 
 func decodeToolCallRequest(w http.ResponseWriter, r *http.Request, limit int64, value any) error {

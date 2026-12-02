@@ -380,6 +380,7 @@ shutdown 不能写入现有的“Brain worker shut down; its outcome is unknown�
 ## 与沙箱生命周期衔接
 
 - 提交时沿用现有懒加载、唤醒（`SetTimeout`）和 Provider 404 替换逻辑。
+- 工具执行期间，Manager 上报非终态调用的 `started` / `heartbeat` 时，服务端校验上报方仍为该 Code Session 当前活动沙箱后，通过带节流窗口（`e2b.sandbox_timeout / 3`）的 `SetTimeout` 续期沙箱 TTL；空闲 `claims` 长轮询与终态/拒绝上报不触发续期，确保长耗时工具不被 E2B 中途 pause，同时空闲沙箱仍按原 TTL 自动休眠。续期失败仅记 `Warn` 日志而不中断 heartbeat 响应，避免丢失停止指令。
 - Manager 首次领取登记 `environment_sandboxes.tool_call_ready_at`。只有沙箱为 `creating` 且该字段为空时才写入，沙箱 running 后的领取不写 `environment_sandboxes`。Runner 等待该字段后推进 running，完成准备期租约交接。
 - 沙箱进入 stopping、stopped、failed 或被 replacement 取代时，在同一事务把其名下 `dispatched` 调用退回 `pending`，`running` 与 `cancel_requested` 调用写为 `lost`；`pending` 调用保持，由 replacement 领取。
 - idle 回收把存在 `pending`、`dispatched`、`running`、`cancel_requested` 调用的沙箱视为非 idle。

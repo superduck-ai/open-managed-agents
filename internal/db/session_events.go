@@ -368,7 +368,10 @@ func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, sess
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
-	return sessionEventWriteResult{Event: row.event(), Inserted: true, SessionTerminated: terminated}, nil
+	written := row.event()
+	written.CrossPostedCopy = event.CrossPostedCopy
+	written.TargetThreadUUID = event.TargetThreadUUID
+	return sessionEventWriteResult{Event: written, Inserted: true, SessionTerminated: terminated}, nil
 }
 
 func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (sessionEventWriteResult, error) {
@@ -384,7 +387,10 @@ func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Execut
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
-	return sessionEventWriteResult{Event: row.event(), Inserted: true, SessionTerminated: terminated}, nil
+	written := row.event()
+	written.CrossPostedCopy = event.CrossPostedCopy
+	written.TargetThreadUUID = event.TargetThreadUUID
+	return sessionEventWriteResult{Event: written, Inserted: true, SessionTerminated: terminated}, nil
 }
 
 func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (SessionEvent, bool, error) {

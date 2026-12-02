@@ -16,6 +16,7 @@ type SessionEventChanges struct {
 	Events                []SessionEvent
 	SettledInputEventIDs  []string
 	RetiredCodeSessionIDs []string
+	HarnessControlSignals []HarnessControlSignal
 }
 
 func (c SessionEventChanges) WorkerInputEvents() []SessionEvent {

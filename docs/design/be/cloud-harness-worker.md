@@ -90,7 +90,7 @@ Worker 在持有租约时读取已提交的历史，并按稳定的消息 ID 将
 
 ## 工具执行
 
-Cloud Harness 与 Brain 共用 Bash、Read、Write、Edit、Grep、Glob 的工具定义及沙箱执行队列。根线程向模型提供已启用的沙箱工具。单条助手消息可以包含多个 `tool_use`（工具调用 ID 在同条消息内必须唯一）。如果批次内存在评估为 `ask` 的结构化调用或 `AskUserQuestion`，网关在同一事务内保存全部工具记录、为所有阻塞项登记待确认的公开事件，并发出包含全部阻塞 `event_ids` 的 `requires_action`。用户可分次或同批提交对应的 `user.tool_confirmation` 与 `user.custom_tool_result`；每个确认分别记录在对应工具行上，`allow` 只授权该次调用并在提交沙箱前再次检查当前策略，`deny` 将可选的 `deny_message` 作为失败工具结果返回模型。仅当批次内所有阻塞项都已处理后，会话才转回 `running` 并按调用顺序执行剩余未完成的工具（若全部阻塞项均已取得结果则直接续跑模型）。子线程继续只提供父子策略都允许自动执行的工具。沙箱按需创建。沙箱身份要求 Session 运行时和 Code Session 的 transport 都为 `cloud_harness`，并且沙箱仍绑定到同一租户的活动 Environment Work。沙箱 Manager 需要支持工具领取协议。本地镜像仍带 `0.1.0` 时，可通过 `environment_runner.manager_artifact` 安装与沙箱架构匹配的 `0.1.1` 或更新构件。外部 MCP、宿主工具和图片工具结果尚未接入。
+Cloud Harness 与 Brain 共用 Bash、Read、Write、Edit、Grep、Glob 的工具定义及沙箱执行队列。根线程向模型提供已启用的沙箱工具。单条助手消息可以包含多个 `tool_use`（工具调用 ID 在同条消息内必须唯一）。如果批次内存在评估为 `ask` 的结构化调用或 `AskUserQuestion`，网关在同一事务内保存全部工具记录、为所有阻塞项登记待确认的公开事件，并发出包含全部阻塞 `event_ids` 的 `requires_action`。用户可分次或同批提交对应的 `user.tool_confirmation` 与 `user.custom_tool_result`；每个确认分别记录在对应工具行上，`allow` 只授权该次调用并在提交沙箱前再次检查当前策略，`deny` 返回明确拒绝说明（附带可选的 `deny_message`）作为失败工具结果交给模型。仅当批次内所有阻塞项都已处理后，对应线程才转回 `running` 并按调用顺序执行剩余未完成的工具（若全部阻塞项均已取得结果则直接续跑模型）。子线程同样支持 `always_ask` 审批：预定义子 Agent 独立使用自身快照中的工具与权限策略（`inline` 子 Agent 继承父线程快照），子线程触发 `always_ask` 时将 `agent.tool_use` 与带 `requires_action` 的 `session.thread_status_idle` cross-post 到主线程事件流，客户端无需填写 `session_thread_id`、直接提交 `user.tool_confirmation(tool_use_id)` 即可按 `tool_use_id` 路由回对应子线程恢复执行。沙箱按需创建。沙箱身份要求 Session 运行时和 Code Session 的 transport 都为 `cloud_harness`，并且沙箱仍绑定到同一租户的活动 Environment Work。沙箱 Manager 需要支持工具领取协议。本地镜像仍带 `0.1.0` 时，可通过 `environment_runner.manager_artifact` 安装与沙箱架构匹配的 `0.1.1` 或更新构件。外部 MCP、宿主工具和图片工具结果尚未接入。
 
 模型请求不再设置 `disable_parallel_tool_use`。模型完成时，网关在同一个事务内写入助手历史行与对应批次的全部 `harness_tool_calls` 记录，并将回合推进到首个待执行工具（或 `waiting_choice`）。当前 Worker 用每个调用各自稳定的工具 UUID 依次执行批次中的工具，单次工具结算后若同批次还有未完成工具则直接推进到下一个工具任务，直到批次全部完成后再进入下一次模型调用。沙箱结果未知时，向模型返回失败结果。重投按当前检查点复用原沙箱调用，不会重复执行已完成的前序工具。
 
@@ -142,7 +142,7 @@ Agent 显式启用 `ask_user_question` 后，Harness 向模型提供 `AskUserQue
 
 ## 子 Agent 委派
 
-Harness 读取 Code Session 已固定的 `subagents` 配置，遵守 inline 开关和预定义 Agent 名单。主线程可用 `subagent` 创建线程，用 `send_message` 继续同一会话的空闲子线程，用 `list_agents` 查看线程 ID 和状态。预定义子 Agent 使用自身模型和系统提示词。子 Agent 可用的沙箱工具取父子策略的交集，提交工具时网关再次检查权限。子 Agent 的执行限制包括禁止嵌套委派和用户问卷。
+Harness 读取 Code Session 已固定的 `subagents` 配置，遵守 inline 开关和预定义 Agent 名单。主线程可用 `subagent` 创建线程，用 `send_message` 继续同一会话的空闲子线程，用 `list_agents` 查看线程 ID 和状态。预定义子 Agent 使用自身模型、系统提示词和工具权限策略（指定 `agent_preset` 委派时不强制要求 `description`）。`inline` 子 Agent 继承父线程工具策略并在省略 `description` 时使用默认名称。子 Agent 的执行限制包括禁止嵌套委派和用户问卷。
 
 线程创建沿用 Infinity 的 `SpawnContext` 语义。默认创建独立上下文，父 Agent 通过 `prompt` 显式交代任务与授权限制。显式设置 `fresh_context: false` 时，子线程只继承到未结算委派调用之前的父线程历史。续聊始终使用原子线程的历史。线程关系和模型历史分别保存在 `session_threads` 和 `harness_thread_hierarchy` / `harness_conversation_history`。
 
@@ -195,11 +195,42 @@ flowchart TD
     S3 --> D2["写摘要 + agent.thread_context_compacted -> compaction_continue 续跑"]
 ```
 
-## 停止执行
+## 停止执行与带外控制通道（`oma.harness.control.v1`）
 
-控制台的停止按钮通过 Session Events API 提交 `user.interrupt`。请求指定子线程的 `session_thread_id` 时，直接定位并停止该子线程的活跃或已排队委派轮次，释放其租约与 `harness_turns` 行，向父工具写入中断错误结果；若父线程处于 `waiting_subagent` 且该批次全部工具已结算，则通过 `subagent_result` 唤醒父线程继续。省略线程 ID 或指定主线程时，先级联停止该会话下所有活跃及排队子线程，再停止主线程当前回合（并闭合包含已委派子线程在内的批次工具历史）；如果主线程没有活跃回合，则取消第一条待领取的用户输入。待答问卷随回合中断清除。
+控制台的停止按钮通过 Session Events API 提交 `user.interrupt`。请求指定子线程的 `session_thread_id` 时，直接定位并停止该子线程的活跃或已排队委派轮次，释放其租约与 `harness_turns` 行，向父工具写入中断错误结果；若父线程处于 `waiting_subagent` 且该批次全部工具已结算，则通过 `subagent_result` 唤醒父线程继续。省略线程 ID 或指定主线程时，先级联停止该会话下所有活跃及排队子线程，再停止主线程当前回合（并闭合包含已委派子线程在内的批次工具历史）；如果主线程没有活跃回合，则取消第一条待领取的用户输入。待答问卷随回合中断清除，且支持单请求批次 `[user.interrupt, user.message]`（无论会话处于 `running` 或 `requires_action`）在一次事务内完成中断并立即转向新回合。
 
-中断事务撤销对应线程租约，结算已打开的模型请求和待处理的工具调用，并写入空闲事件。被中断的会话和线程在公开事件中使用 `stop_reason.type=end_turn`。被停止的回合在 Harness 内部记为 `interrupted`，被中断的子线程委派向父线程返回 `is_error=true`。Worker 在下一次续租失败时取消模型请求。排队的沙箱调用直接取消，运行中的调用由现有沙箱取消协议停止。单子线程被中断后，API 立即触发唤醒循环向 `OMA_HARNESS_RESUMES` 发布 `subagent_result`，由任意 Worker 恢复父线程；重复停止已经空闲的子线程不会推进父任务。已停止的子线程可以通过 `send_message` 接受新任务。
+中断事务撤销对应线程租约，结算已打开的模型请求和待处理的工具调用，并沿用 `user.interrupt` 的 `processed_at` 写入空闲事件（同批 `[user.interrupt, user.message]` 随后派生的 `session.status_running` 保证 `processed_at` 单调不减，避免 List Events 与 SSE 乱序）。若主线程在中断当前或队首回合后仍有下一条待处理的排队根回合且会话未终止、未触及预算上限，同一事务在 `session.status_idle` 之后立即为该排队回合原子写入 `session.status_running` 与 `session.thread_status_running`，确保排队回合续跑期间 `GET /sessions` 保持 `running` 且完成后正常发出 `session.status_idle`。被中断的会话和线程在公开事件中使用 `stop_reason.type=end_turn`；每个未完成的工具调用（不含隐藏的 `skill`）与被中断的子线程委派均按 CMA 契约产出公开 `agent.tool_result`（`is_error=true`，内容为 `"Tool execution was interrupted before completion. Please retry."`），且被中断的子线程仅发出自身 `session.thread_status_idle(end_turn)`，不再向主线程发送 `agent.thread_message_sent`/`agent.thread_message_received` 汇报。被停止的回合在 Harness 内部记为 `interrupted`。排队的沙箱调用直接取消，运行中的调用由现有沙箱取消协议停止。单子线程被中断后，API 立即触发唤醒循环向 `OMA_HARNESS_RESUMES` 发布 `subagent_result`，由任意 Worker 恢复父线程；重复停止已经空闲的子线程不会推进父任务。已停止的子线程可以通过 `send_message` 接受新任务。
+
+为避免活跃 Worker 在模型流式输出、上下文压缩或工具等待期间必须等到下一次 10 秒心跳续租才发现中断，OMA 在同一全局 NATS 连接上提供 **Core NATS 带外控制通道**（`version = 1`，不落 JetStream Stream；PostgreSQL 状态与 10 秒租约续租仍为最终真相源与兜底）：
+
+- **发布方单消息前缀路由**：
+  - 单线程取消（子线程 `user.interrupt`、归档子线程 `thread_archived`）：发布 1 条消息到 `oma.harness.control.v1.<session_uuid>.<thread_uuid>`，携带 `thread_uuid`（与可选 `turn_uuid`）。
+  - 会话级取消（主线程 `user.interrupt`、会话终止/删除 `session_terminated`、预算触顶 `budget_reached`）：发布 1 条消息到 `oma.harness.control.v1.<session_uuid>.all`（`thread_uuid` 为空）。其中主线程 `user.interrupt` 携带被中断主回合的 `root_turn_uuid`，会话终止/预算触顶的 `root_turn_uuid` 为空表示无条件取消该会话下全部活跃 Worker。
+  - 消息载荷支持 `action = "cancel"`（当前生效）与 `action = "replay"`（协议预留）。
+- **Worker 先订阅后领取（Subscribe-before-Claim）与 `root_turn_uuid` 精准过滤**：
+  - Worker 处理投递时，在调用 `ClaimHarnessTurn` 之前先订阅 `oma.harness.control.v1.<session_uuid>.>` 并 `Flush`，将领取窗口内先到的控制消息缓存在本地。
+  - `ClaimHarnessTurn` 返回后，Worker 将自身 `(session_uuid, thread_uuid, turn_uuid, root_turn_uuid)` 绑定到订阅器（根线程 `root_turn_uuid = turn_uuid`，子线程 `root_turn_uuid = parent_turn_uuid`）。若缓存或后续消息命中（单线程比对 `thread_uuid` 与 `turn_uuid`；`.all` 广播比对 `root_turn_uuid == "" || root_turn_uuid == myRootTurnUUID`），立即取消 `runCtx`，毫秒级中止上游模型 HTTP 流、跳过错误结束帧并快速进入 `settle` 确认投递。
+  - 利用 `root_turn_uuid` 精准隔离：主线程中断仅发 1 条 `.all` 消息即可同时命中主线程与该回合派生的全部并行子线程，且绝不会误杀同一 `[user.interrupt, user.message]` 批次刚启动的新回合 `T2`。
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as OMA API Server
+    participant PG as PostgreSQL
+    participant NATS as Core NATS (control.v1)
+    participant WRoot as Worker (Root T1)
+    participant WChild as Worker (Child C1, parent=T1)
+
+    Note over WRoot,WChild: ClaimHarnessTurn 前已订阅 oma.harness.control.v1.<session>.> 并 Flush
+    Client->>API: POST /events [user.interrupt, user.message(T2)]
+    API->>PG: 事务内中断 T1 + C1、撤销租约、入队 T2
+    API->>NATS: Publish oma.harness.control.v1.<session>.all (action=cancel, root_turn_uuid=T1)
+    par 毫秒级广播并按 root_turn_uuid 过滤
+        NATS-->>WRoot: 匹配 root_turn_uuid=T1 -> cancel(runCtx) -> 中止模型流 -> DoubleAck
+        NATS-->>WChild: 匹配 parent_turn_uuid=T1 -> cancel(runCtx) -> 中止模型流 -> DoubleAck
+    end
+    API->>API: 派发 T2 到 OMA_HARNESS_TURNS (root_turn_uuid=T2，不受 T1 控制消息影响)
+```
 
 ```json
 {"events":[{"type":"user.interrupt","session_thread_id":"sthr_..."}]}
@@ -230,7 +261,7 @@ Cloud Harness 的模型请求必须携带 Worker 事件流标识。Worker 通过
 
 每个 SSE 连接只展示自己收到过开始事件的模型请求。发布失败时停止发送该回复的后续文本片段，接收端发现内部序号缺口也只保留已收到的连续前缀。失败的模型请求通过 `span.model_request_end.event_ids` 关闭对应预览。公开历史只保存最终事件，重新连接后可补拉历史。
 
-本地在 `.run/config.yaml` 启用 Harness 后，从 Herdr 控制分屏执行 `just restart`。后端就绪后，`oma-harness` 分屏启动一个常驻 Worker，`harness-status` 显示它同时处理的投递数。后端已经就绪时，也可以单独执行 `just restart-harness` 在前台启动同一个启动器。
+本地在 `.run/config.yaml` 启用 Harness 后，从 Herdr 控制分屏执行 `just restart`。后端就绪后，`oma-harness-1`、`oma-harness-2`、`oma-harness-3` 三个分屏同时启动常驻 Worker，`harness-status` 显示每个 Worker 进行中的 agent loop 数量及总活跃投递数。后端已经就绪时，也可以单独执行 `just restart-harness` 在前台启动同一个启动器。
 
 `internal/harnessworker` 的普通单测通过嵌入式 JetStream 验证单进程能在任何一条投递完成前启动八条投递，以及空闲时仅保留一个拉取请求。重启脚本回归覆盖同一 PID 下的并发计数和交错阶段。
 

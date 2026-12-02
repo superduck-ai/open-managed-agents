@@ -177,77 +177,138 @@ function activityLabel(activity: WorkerActivity | undefined) {
   return "Processing input";
 }
 
-async function watchWorker(pane: string, root: string) {
+interface WorkerSnapshot {
+  status: string;
+  activeLoops: number | string;
+  numericLoops: number;
+  launcherPid?: number;
+  hasProcess: boolean;
+}
+
+interface WorkerHistory {
+  lastExit: string;
+  lastInput: string;
+}
+
+function inspectWorker(
+  pane: string,
+  root: string,
+  history: WorkerHistory,
+  launcherCommands: Set<string>,
+  workerPath: string,
+): WorkerSnapshot {
+  const processes = foregroundProcesses(pane, root);
+  const launcher = processes?.find((entry) =>
+    launcherCommands.has(entry.cmdline ?? entry.argv?.join(" ") ?? ""),
+  );
+  const worker = processes?.find(
+    (entry) =>
+      entry.argv?.[0] === workerPath ||
+      entry.cmdline === workerPath ||
+      entry.cmdline?.startsWith(workerPath + " "),
+  );
+  const logs = readHerdr([
+    "pane",
+    "read",
+    pane,
+    "--source",
+    "recent-unwrapped",
+    "--lines",
+    "120",
+    "--raw",
+  ]);
+  const summary = summarizeWorkerLogs(logs ?? "");
+  history.lastExit = summary.lastExit ?? history.lastExit;
+  history.lastInput = summary.lastInput ?? history.lastInput;
+  const activity =
+    worker && summary.activity.pid === worker.pid
+      ? summary.activity
+      : undefined;
+  let activeLoops: number | string = "—";
+  if (processes !== undefined) {
+    if (!worker) activeLoops = 0;
+    else activeLoops = activity?.activeLoops ?? "—";
+  }
+  const status =
+    processes === undefined
+      ? "Worker pane unavailable"
+      : worker
+        ? `${logs === undefined ? "Worker logs unavailable" : activityLabel(activity)} · PID ${worker.pid}`
+        : launcher
+          ? "Waiting for a Worker process"
+          : "Launcher stopped";
+  return {
+    status,
+    activeLoops,
+    numericLoops: typeof activeLoops === "number" ? activeLoops : 0,
+    launcherPid: launcher?.pid,
+    hasProcess: Boolean(launcher || worker),
+  };
+}
+
+async function watchWorkers(panes: string[], root: string) {
   const workerPath = root + "/tmp/dev-harness/exe/oma-harness-worker";
   const launcherCommands = new Set([
     "bash ./scripts/restart-harness.sh",
     "bash " + root + "/scripts/restart-harness.sh",
   ]);
-  let lastExit = "—";
-  let lastInput = "—";
+  const histories = panes.map<WorkerHistory>(() => ({
+    lastExit: "—",
+    lastInput: "—",
+  }));
+  let latestExit = "—";
+  let latestInput = "—";
 
   while (true) {
-    const processes = foregroundProcesses(pane, root);
-    const launcher = processes?.find((entry) =>
-      launcherCommands.has(entry.cmdline ?? entry.argv?.join(" ") ?? ""),
-    );
-    const worker = processes?.find(
-      (entry) =>
-        entry.argv?.[0] === workerPath ||
-        entry.cmdline === workerPath ||
-        entry.cmdline?.startsWith(workerPath + " "),
-    );
-    const logs = readHerdr([
-      "pane",
-      "read",
-      pane,
-      "--source",
-      "recent-unwrapped",
-      "--lines",
-      "120",
-      "--raw",
-    ]);
-    const summary = summarizeWorkerLogs(logs ?? "");
-    lastExit = summary.lastExit ?? lastExit;
-    lastInput = summary.lastInput ?? lastInput;
-    const activity =
-      worker && summary.activity.pid === worker.pid
-        ? summary.activity
-        : undefined;
-    let activeLoops: number | string = "—";
-    if (processes !== undefined) {
-      if (!worker) activeLoops = 0;
-      else activeLoops = activity?.activeLoops ?? "—";
-    }
-    const status =
-      processes === undefined
-        ? "Worker pane unavailable"
-        : worker
-          ? `${logs === undefined ? "Worker logs unavailable" : activityLabel(activity)} · PID ${worker.pid}`
-          : launcher
-            ? "Waiting for a Worker process"
-            : "Launcher stopped";
+    const snapshots = panes.map((pane, index) => {
+      const history = histories[index];
+      const prevExit = history.lastExit;
+      const prevInput = history.lastInput;
+      const snapshot = inspectWorker(
+        pane,
+        root,
+        history,
+        launcherCommands,
+        workerPath,
+      );
+      if (history.lastExit !== prevExit) latestExit = history.lastExit;
+      if (history.lastInput !== prevInput) latestInput = history.lastInput;
+      return snapshot;
+    });
     const updated = new Date().toLocaleTimeString("en-GB");
-    const lines = [
-      "Harness Worker status",
-      `Now        ${status}`,
-      `Agent loops ${activeLoops}`,
-      `Last exit  ${lastExit}`,
-      `Last input ${lastInput}`,
-      `Launcher   PID ${launcher?.pid ?? "—"} · ${updated}`,
-    ];
+    const lines =
+      snapshots.length === 1
+        ? [
+            "Harness Worker status",
+            `Now        ${snapshots[0].status}`,
+            `Agent loops ${snapshots[0].activeLoops}`,
+            `Last exit  ${histories[0].lastExit}`,
+            `Last input ${histories[0].lastInput}`,
+            `Launcher   PID ${snapshots[0].launcherPid ?? "—"} · ${updated}`,
+          ]
+        : [
+            `Harness Worker status · Active loops ${snapshots.reduce((sum, item) => sum + item.numericLoops, 0)} · ${updated}`,
+            ...snapshots.map(
+              (item, index) =>
+                `Worker ${index + 1}   loops ${item.activeLoops} · ${item.status} · Launcher ${item.launcherPid ?? "—"}`,
+            ),
+            `Last exit  ${latestExit}`,
+            `Last input ${latestInput}`,
+          ];
     const clearScreen = process.stdout.isTTY ? "\x1b[H\x1b[2J" : "";
     process.stdout.write(clearScreen + lines.join("\n") + "\n");
-    if (!launcher && !worker) return;
+    if (snapshots.every((item) => !item.hasProcess)) return;
     await Bun.sleep(1000);
   }
 }
 
-const [workerPane, worktreeRoot] = process.argv.slice(2);
-if (!workerPane || !worktreeRoot) {
+const args = process.argv.slice(2);
+const worktreeRoot = args.at(-1);
+const workerPanes = args.slice(0, -1);
+if (workerPanes.length === 0 || !worktreeRoot) {
   console.error(
-    "Usage: bun scripts/harness-status.ts <worker-pane> <worktree-root>",
+    "Usage: bun scripts/harness-status.ts <worker-pane...> <worktree-root>",
   );
   process.exit(2);
 }
-await watchWorker(workerPane, worktreeRoot);
+await watchWorkers(workerPanes, worktreeRoot);

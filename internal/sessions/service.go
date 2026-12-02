@@ -582,8 +582,19 @@ func (h *Handler) finishSessionRemoval(ctx context.Context, removal db.SessionRe
 	h.codeSessions.PurgeWorkerEvents(ctx, removal.CodeSessionIDs)
 	if removal.Session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
 		if removal.SessionRetired {
+			h.codeSessions.PublishHarnessControl(ctx, db.HarnessControlSignal{
+				Action:      db.HarnessControlActionCancel,
+				Reason:      db.HarnessControlReasonSessionTerminated,
+				SessionUUID: removal.Session.UUID,
+			})
 			h.codeSessions.PurgeHarnessSession(ctx, removal.Session.UUID)
 		} else if removal.ArchivedThreadUUID != "" {
+			h.codeSessions.PublishHarnessControl(ctx, db.HarnessControlSignal{
+				Action:      db.HarnessControlActionCancel,
+				Reason:      db.HarnessControlReasonThreadArchived,
+				SessionUUID: removal.Session.UUID,
+				ThreadUUID:  removal.ArchivedThreadUUID,
+			})
 			h.codeSessions.PurgeHarnessThread(ctx, removal.Session.UUID, removal.ArchivedThreadUUID)
 		}
 	}

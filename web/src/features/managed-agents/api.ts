@@ -1447,7 +1447,7 @@ export function coalesceSessionCrossPostedToolEvents(events: QuickstartSessionEv
     if (originalId) aliases.set(id, originalId);
     if (primaryId) aliases.set(primaryId, originalId || id);
   });
-  const output: QuickstartSessionEvent[] = [];
+  const output: Array<QuickstartSessionEvent | undefined> = [];
   const indexByKey = new Map<string, number>();
   events.forEach((rawEvent) => {
     const event = sessionEventWithToolIdentity(rawEvent, aliases);
@@ -1461,10 +1461,12 @@ export function coalesceSessionCrossPostedToolEvents(events: QuickstartSessionEv
       indexByKey.set(canonicalKey, output.length);
       output.push(event);
     } else if (aliases.size && sessionEventStringField(rawEvent, 'id') === sessionEventToolUseId(event)) {
-      output[existingIndex] = event;
+      output[existingIndex] = undefined;
+      indexByKey.set(canonicalKey, output.length);
+      output.push(event);
     }
   });
-  return output;
+  return output.filter((event): event is QuickstartSessionEvent => event !== undefined);
 }
 
 function sessionEventWithToolIdentity(event: QuickstartSessionEvent, aliases: Map<string, string>) {

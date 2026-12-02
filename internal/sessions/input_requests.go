@@ -38,6 +38,9 @@ func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Requ
 		h.publishSessionEvents(r.Context(), changes.Events)
 		h.enqueueWebhooksForSessionEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, changes.Events)
 		if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
+			for _, signal := range changes.HarnessControlSignals {
+				h.codeSessions.PublishHarnessControl(r.Context(), signal)
+			}
 			if slices.ContainsFunc(changes.Events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) {
 				h.codeSessions.TriggerHarnessTurnDispatch()
 			}

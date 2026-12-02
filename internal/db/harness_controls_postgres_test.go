@@ -402,3 +402,92 @@ func TestHarnessMissingApprovalEventRollsBackPostgres(t *testing.T) {
 		t.Fatalf("tool rows after rollback = %d, %v", toolRows, err)
 	}
 }
+
+func TestHarnessSubagentApprovalCrossPostAndResumePostgres(t *testing.T) {
+	ctx, _, store, parent := newHarnessControlTurn(t)
+	ref := parent.Lease.Ref
+	child := startInterruptTestSubagent(t, store, parent)
+	if child.Subagent == nil {
+		t.Fatal("subagent checkpoint has no thread")
+	}
+	now := time.Now().UTC()
+	bashCall := harness.ToolCall{ID: "toolu_child_bash", Name: "Bash", Arguments: `{"command":"printf ok"}`}
+	threadEventID := maevents.ToolUseEventID(child.CodeSession.ExternalID, string(bashCall.ID), child.Subagent.ExternalID)
+	primaryEventID := maevents.DerivedPrimarySessionEventID(child.CodeSession.ExternalID, threadEventID, "agent.tool_use")
+	childToolEvent := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: threadEventID, EventType: "agent.tool_use",
+		ThreadExternalID: &child.Subagent.ExternalID, CreatedAt: now, ProcessedAt: now,
+		Payload: json.RawMessage(`{"id":"` + threadEventID + `","type":"agent.tool_use","name":"bash","evaluated_permission":"ask","evaluation":{"type":"always_ask"}}`),
+	}
+	crossPostedEvent := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: primaryEventID, EventType: "agent.tool_use",
+		StatusThreadID: child.Subagent.ExternalID, CreatedAt: now, ProcessedAt: now,
+		Payload: json.RawMessage(`{"id":"` + primaryEventID + `","type":"agent.tool_use","name":"bash","session_thread_id":"` + child.Subagent.ExternalID + `","original_event_id":"` + threadEventID + `","evaluated_permission":"ask","evaluation":{"type":"always_ask"}}`),
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	emitted, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, []SessionEvent{childToolEvent, crossPostedEvent}, &HarnessModelCompletion{
+		UserText: "Run bash",
+		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{bashCall}},
+		Pending:  harness.ApprovalWork{Calls: []harness.ToolCall{bashCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(emitted, func(event SessionEvent) bool {
+		if event.EventType != "session.thread_status_idle" {
+			return false
+		}
+		var status sessionStatusPayload
+		return json.Unmarshal(event.Payload, &status) == nil &&
+			status.SessionThreadID == child.Subagent.ExternalID &&
+			status.StopReason != nil && status.StopReason.Type == "requires_action" &&
+			slices.Equal(status.StopReason.EventIDs, []string{primaryEventID})
+	}) {
+		t.Fatalf("missing child requires_action idle with cross-posted event_id %s: %+v", primaryEventID, emitted)
+	}
+	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessWaitingChoice {
+		t.Fatalf("child state = %q, %v; want waiting_choice", state, err)
+	}
+
+	confirm := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_child_confirm", EventType: "user.tool_confirmation",
+		ToolUseID: new(primaryEventID), CreatedAt: now.Add(time.Second),
+		Payload: json.RawMessage(fmt.Sprintf(`{"type":"user.tool_confirmation","tool_use_id":%q,"result":"allow"}`, primaryEventID)),
+	}
+	changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{confirm}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("subagent confirmation without session_thread_id failed: %v", err)
+	}
+	if !slices.ContainsFunc(changes.Events, func(event SessionEvent) bool {
+		return event.EventType == "user.tool_confirmation" && event.ThreadExternalID != nil && *event.ThreadExternalID == child.Subagent.ExternalID
+	}) {
+		t.Fatalf("confirmation was not routed to child thread %s: %+v", child.Subagent.ExternalID, changes.Events)
+	}
+	if !slices.ContainsFunc(changes.Events, func(event SessionEvent) bool {
+		if event.EventType != "session.thread_status_running" {
+			return false
+		}
+		var status sessionStatusPayload
+		return json.Unmarshal(event.Payload, &status) == nil && status.SessionThreadID == child.Subagent.ExternalID
+	}) {
+		t.Fatalf("child thread did not resume running after confirmation: %+v", changes.Events)
+	}
+	resumeRef := child.Lease.Ref
+	resumeRef.UUID = confirm.UUID
+	next, found, err := store.HarnessResumeWork(ctx, resumeRef, HarnessChoiceResponse)
+	if err != nil || !found || next.Kind != HarnessToolTask {
+		t.Fatalf("child resumed task = %+v, %t, %v", next, found, err)
+	}
+	resumedClaim, err := store.ClaimHarnessTurn(ctx, child.Lease.Ref, HarnessTurnDelivery{
+		InputUUID: confirm.UUID, TaskUUID: next.UUID, ToolUUID: next.ToolUUID, Kind: next.Kind,
+	}, "child-resume-hash", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := store.ActiveHarnessTool(ctx, child.Lease.Ref, resumedClaim.Task.UUID, resumedClaim.Lease.Epoch)
+	if err != nil || tool.CallID != string(bashCall.ID) || tool.Decision != "allow" {
+		t.Fatalf("approved child tool = %+v, %v", tool, err)
+	}
+}

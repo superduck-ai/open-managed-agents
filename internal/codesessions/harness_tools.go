@@ -20,12 +20,16 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
-func HarnessSandboxTools(session db.Session) ([]sandboxtools.Definition, error) {
-	policies, err := runtimeRootToolsets(session.AgentSnapshot)
+func harnessSandboxToolsForSnapshot(snapshot json.RawMessage, includeConfirmation bool) ([]sandboxtools.Definition, error) {
+	policies, err := runtimeRootToolsets(snapshot)
 	if err != nil {
 		return nil, err
 	}
-	return harnessSandboxDefinitions(policies, false)
+	return harnessSandboxDefinitions(policies, includeConfirmation)
+}
+
+func HarnessSandboxTools(session db.Session) ([]sandboxtools.Definition, error) {
+	return harnessSandboxToolsForSnapshot(session.AgentSnapshot, false)
 }
 
 func harnessSandboxDefinitions(policies []toolPermissionToolset, includeConfirmation bool) ([]sandboxtools.Definition, error) {
@@ -101,26 +105,31 @@ func (s *Service) harnessSandboxToolAllowed(ctx context.Context, code db.CodeSes
 	if !isSandboxToolName(name) || code.SessionExternalID == "" {
 		return false, nil
 	}
+	if thread != "" && thread != "root" {
+		child, err := s.db.GetSessionThread(ctx, code.WorkspaceUUID, code.SessionExternalID, thread)
+		if err != nil {
+			return false, err
+		}
+		if child.Status != "running" || child.ArchivedAt != nil || child.ParentThreadUUID == nil {
+			return false, nil
+		}
+		policies, err := runtimeRootToolsets(child.AgentSnapshot)
+		if err != nil {
+			return false, err
+		}
+		enabled := s.builtinTools().runtimeTools(policies)
+		permission := resolveAgentToolPermission(policies, name)
+		return harnessPermissionAllowsExecution(permission, decision) &&
+			slices.ContainsFunc(enabled, func(alias string) bool { return managedAgentToolName(alias) == name }), nil
+	}
 	policies, err := s.currentRuntimeToolsets(ctx, code, "")
 	if err != nil {
 		return false, err
 	}
 	enabled := s.builtinTools().runtimeTools(policies)
 	permission := resolveAgentToolPermission(policies, name)
-	if !harnessPermissionAllowsExecution(permission, decision) ||
-		!slices.ContainsFunc(enabled, func(alias string) bool { return managedAgentToolName(alias) == name }) {
-		return false, nil
-	}
-	if thread == "" || thread == "root" {
-		return true, nil
-	}
-	child, err := s.db.GetSessionThread(ctx, code.WorkspaceUUID, code.SessionExternalID, thread)
-	if err != nil {
-		return false, err
-	}
-	tools, err := HarnessSandboxTools(db.Session{AgentSnapshot: child.AgentSnapshot})
-	return slices.ContainsFunc(tools, func(tool sandboxtools.Definition) bool { return tool.RemoteName == name }) &&
-		child.Status == "running" && child.ArchivedAt == nil && child.ParentThreadUUID != nil, err
+	return harnessPermissionAllowsExecution(permission, decision) &&
+		slices.ContainsFunc(enabled, func(alias string) bool { return managedAgentToolName(alias) == name }), nil
 }
 
 func (h *Handler) harnessToolScope(w http.ResponseWriter, r *http.Request) (db.SandboxToolCallScope, db.HarnessTool, db.HarnessTurnLease, bool) {
@@ -278,9 +287,9 @@ func (h *Handler) completeHarnessTool(ctx context.Context, scope db.SandboxToolC
 
 func (h *Handler) harnessToolOutcome(ctx context.Context, code db.CodeSession, scope db.SandboxToolCallScope, tool db.HarnessTool) (sessioncontract.HarnessToolResult, error) {
 	if tool.Decision == "deny" {
-		message := tool.DenyMessage
-		if message == "" {
-			message = "The user denied this tool call."
+		message := "The user denied this tool call."
+		if tool.DenyMessage != "" {
+			message = "The user denied this tool call: " + tool.DenyMessage
 		}
 		return sessioncontract.HarnessToolResult{Text: message, Failed: true}, nil
 	}

@@ -96,13 +96,12 @@ shell，全部停止后关闭这些旧分屏。未知程序和其他 worktree �
 Harness 模式会在后端下方增加 `harness-status` 分屏。
 每个新分屏最多等待 30 秒进入空闲 shell；初始化期间出现临时前台进程只等待，
 不发送中断，也不提前写入启动命令。脚本先等待后端输出监听成功，再读取生效的
-`environment_runner.cloud_harness` 配置。开启时调用 `just restart-harness` 并使用
-`oma-harness` 分屏，否则调用 `just restart-brain` 并使用 `oma-brain` 分屏。
-Harness 启动器在绑定环境中读取生成配置和当前 portless API alias。它构建一次，启动一个常驻
+`environment_runner.cloud_harness` 配置。开启时将右上执行分屏拆分为 `oma-harness-1`、`oma-harness-2`、`oma-harness-3` 三个分屏，分别调用 `just restart-harness` 启动常驻 Worker；否则调用 `just restart-brain` 并使用 `oma-brain` 分屏。
+Harness 启动器在绑定环境中读取生成配置和当前 portless API alias。它通过临时文件原子构建一次，启动一个常驻
 Worker 进程，并在进程退出后重新启动。Worker 连接数据库并绑定 JetStream consumer 后输出就绪日志。
-Worker 边拉取边执行，不同 Session 的投递可以在同一进程中并行处理。
+Worker 边拉取边执行，不同 Session 的投递可以在同一进程中并行处理，多个 Worker 分屏可同时竞争领取任务。
 脚本等执行服务就绪后启动 Web，每次使用唯一就绪标记。状态分屏在 Web 就绪后启动，
-每秒查询执行分屏。`Agent loops` 显示当前 Worker 已领取、尚未结束的投递数量。同一投递的模型和工具
+每秒查询全部 Worker 执行分屏，展示每个 Worker 当前进行中的 agent loop 数量及总活跃 loop 数。同一投递的模型和工具
 阶段计为一个 loop。等待新投递或已挂起等待外部结果的输入不计入。进程信息不可用或日志无法对应
 当前 Worker 时显示 `—`。面板按处理循环记录最近一条结束输入的阶段、结果和耗时，并单独显示
 上一个 Worker 进程的退出状态与存活时长。

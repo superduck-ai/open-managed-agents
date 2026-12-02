@@ -19,7 +19,7 @@ func TestMatchBlockingToolsRequiresExactEventID(t *testing.T) {
 		{CallID: "toolu_ask", Name: sessioncontract.HarnessAskUserQuestion},
 	}
 
-	matched, err := matchBlockingTools(codeSessionID, tools, []SessionEvent{
+	matched, err := matchBlockingTools(codeSessionID, "", tools, []SessionEvent{
 		{ExternalID: readID, EventType: "agent.tool_use"},
 		{ExternalID: bashID, EventType: "agent.tool_use"},
 		{ExternalID: askID, EventType: "agent.custom_tool_use"},
@@ -32,14 +32,25 @@ func TestMatchBlockingToolsRequiresExactEventID(t *testing.T) {
 		t.Fatalf("matched blocking tools = %+v", matched)
 	}
 
-	_, err = matchBlockingTools(codeSessionID, tools[:2], []SessionEvent{
+	childThreadID := "sthr_child_approval"
+	childBashID := maevents.ToolUseEventID(codeSessionID, "toolu_bash", childThreadID)
+	crossPostedBashID := maevents.DerivedPrimarySessionEventID(codeSessionID, childBashID, "agent.tool_use")
+	childMatched, err := matchBlockingTools(codeSessionID, childThreadID, tools[1:2], []SessionEvent{
+		{ExternalID: childBashID, EventType: "agent.tool_use"},
+		{ExternalID: crossPostedBashID, EventType: "agent.tool_use"},
+	})
+	if err != nil || len(childMatched) != 1 || childMatched[0].event.ExternalID != crossPostedBashID {
+		t.Fatalf("child cross-posted match = %+v, %v", childMatched, err)
+	}
+
+	_, err = matchBlockingTools(codeSessionID, "", tools[:2], []SessionEvent{
 		{ExternalID: readID, EventType: "agent.tool_use"},
 	})
 	if !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("missing approval event error = %v, want ErrInvalidState", err)
 	}
 
-	_, err = matchBlockingTools(codeSessionID, tools[2:], []SessionEvent{
+	_, err = matchBlockingTools(codeSessionID, "", tools[2:], []SessionEvent{
 		{ExternalID: askID, EventType: "agent.tool_use"},
 	})
 	if !errors.Is(err, ErrInvalidState) {

@@ -259,6 +259,9 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 		return nil, ErrInvalidState
 	}
 	result := harnessSubagentResultText(child.ExternalID, report)
+	if reason == HarnessInterrupted {
+		result = report
+	}
 	if err := requireHarnessLease(mapper.FinishTool(ctx, harnessToolResultParams{
 		Ref: parentRef, ToolUUID: tool.UUID, Text: result, Failed: failed,
 	})); err != nil {
@@ -372,9 +375,13 @@ func harnessDelegationEvents(primary, child SessionThread, id, prompt string, cr
 }
 
 func harnessSubagentReportEvents(code CodeSession, primary, child SessionThread, tool harnessToolRow, report, result, reason string, at time.Time) ([]SessionEvent, error) {
-	messages, err := harnessThreadMessages(primary, child, derivedStatusEventID(tool.UUID, "report"), report, true, at)
-	if err != nil {
-		return nil, err
+	var events []SessionEvent
+	if reason != HarnessInterrupted {
+		messages, err := harnessThreadMessages(primary, child, derivedStatusEventID(tool.UUID, "report"), report, true, at)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, messages...)
 	}
 	idle, err := harnessSubagentStatus(child, tool.UUID, "session.thread_status_idle", &sessionStopReason{Type: reason}, at)
 	if err != nil {
@@ -382,14 +389,15 @@ func harnessSubagentReportEvents(code CodeSession, primary, child SessionThread,
 	}
 	id := derivedStatusEventID(tool.UUID, "tool_result")
 	payload := struct {
-		ID        string              `json:"id"`
-		Type      string              `json:"type"`
-		ToolUseID string              `json:"tool_use_id"`
-		Content   []harnessThreadText `json:"content"`
-		IsError   bool                `json:"is_error"`
-	}{id, "agent.tool_result", maevents.ToolUseEventID(code.ExternalID, tool.CallID, ""), []harnessThreadText{{Type: "text", Text: result}}, reason != "end_turn"}
+		ID          string              `json:"id"`
+		Type        string              `json:"type"`
+		ToolUseID   string              `json:"tool_use_id"`
+		Content     []harnessThreadText `json:"content"`
+		IsError     bool                `json:"is_error"`
+		ProcessedAt time.Time           `json:"processed_at"`
+	}{id, "agent.tool_result", maevents.ToolUseEventID(code.ExternalID, tool.CallID, ""), []harnessThreadText{{Type: "text", Text: result}}, reason != "end_turn", at}
 	event, err := newHarnessSubagentEvent(id, payload.Type, &primary.ExternalID, payload, at)
-	return append(messages, idle, event), err
+	return append(events, idle, event), err
 }
 
 func harnessSubagentStatus(child SessionThread, id, kind string, reason *sessionStopReason, at time.Time) (SessionEvent, error) {

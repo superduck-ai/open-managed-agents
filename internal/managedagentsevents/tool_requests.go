@@ -48,11 +48,20 @@ func PendingToolEventReferences(raw []byte, codeSessionID, primaryID, threadID, 
 }
 
 func PendingToolProviderCallID(raw []byte, codeSessionID, primaryID, threadID, eventID string) (string, error) {
+	callID, _, err := PendingToolTarget(raw, codeSessionID, primaryID, threadID, eventID)
+	return callID, err
+}
+
+func PendingToolTarget(raw []byte, codeSessionID, primaryID, threadID, eventID string) (string, string, error) {
 	request, _, found, err := findPendingToolRequest(raw, codeSessionID, primaryID, threadID, eventID)
 	if err != nil || !found {
-		return "", err
+		return "", "", err
 	}
-	return request.ToolUseID, nil
+	owner := request.SessionThreadID
+	if owner == "" {
+		owner = primaryID
+	}
+	return request.ToolUseID, owner, nil
 }
 
 func findPendingToolRequest(raw []byte, codeSessionID, primaryID, threadID, eventID string) (toolPermissionRequestMetadata, string, bool, error) {

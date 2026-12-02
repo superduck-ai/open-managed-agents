@@ -93,6 +93,89 @@ test('legacy child history can link an unannotated primary mirror', () => {
   expect(calls([legacyMirror, child])).toHaveLength(1);
 });
 
+test('child canonical tool_use stays at its child thread position after thinking', () => {
+  const events: QuickstartSessionEvent[] = [
+    {
+      id: 'sevt_thread_created',
+      type: 'session.thread_created',
+      session_thread_id: 'sthr_child',
+      processed_at: '2026-12-02T01:59:23.509Z',
+    },
+    {
+      ...mirror,
+      processed_at: '2026-12-02T01:59:24.367Z',
+    },
+    {
+      id: 'sevt_received',
+      type: 'agent.thread_message_received',
+      session_thread_id: 'sthr_child',
+      from_session_thread_id: 'sthr_primary',
+      content: [{ type: 'text', text: 'run task' }],
+      processed_at: '2026-12-02T01:59:23.509Z',
+    },
+    {
+      id: 'sevt_req_start',
+      type: 'span.model_request_start',
+      session_thread_id: 'sthr_child',
+      processed_at: '2026-12-02T01:59:23.575Z',
+    },
+    {
+      id: 'sevt_thinking',
+      type: 'agent.thinking',
+      session_thread_id: 'sthr_child',
+      model_request_start_id: 'sevt_req_start',
+      processed_at: '2026-12-02T01:59:24.161Z',
+    },
+    {
+      ...child,
+      processed_at: '2026-12-02T01:59:24.367Z',
+    },
+    {
+      id: 'sevt_req_end',
+      type: 'span.model_request_end',
+      session_thread_id: 'sthr_child',
+      model_request_start_id: 'sevt_req_start',
+      event_ids: ['sevt_thinking'],
+      processed_at: '2026-12-02T01:59:24.367Z',
+    },
+    {
+      id: 'sevt_result',
+      type: 'agent.tool_result',
+      session_thread_id: 'sthr_child',
+      tool_use_id: 'sevt_child',
+      is_error: true,
+      content: [{ type: 'text', text: 'Tool execution was interrupted before completion. Please retry.' }],
+      processed_at: '2026-12-02T01:59:25.763Z',
+    },
+  ];
+
+  const merged = mergeSessionEventsById(events);
+  expect(merged.map((event) => event.id)).toEqual([
+    'sevt_thread_created',
+    'sevt_received',
+    'sevt_req_start',
+    'sevt_thinking',
+    'sevt_child',
+    'sevt_req_end',
+    'sevt_result',
+  ]);
+
+  const transcript = buildSessionEventEntries(merged, 'transcript', Date.parse('2026-12-02T01:59:23.509Z'), undefined, {
+    platformTranscriptFiltering: true,
+  });
+  expect(
+    transcript.map((entry) => ({
+      kind: entry.kind,
+      id: entry.kind === 'tool_call' ? entry.event.id : 'traceEntry' in entry ? entry.traceEntry.rawEventId : entry.id,
+    })),
+  ).toEqual([
+    { kind: 'status', id: 'sevt_thread_created' },
+    { kind: 'message', id: 'sevt_received' },
+    { kind: 'message', id: 'sevt_thinking' },
+    { kind: 'tool_call', id: 'sevt_child' },
+  ]);
+});
+
 test('parallel thread approvals survive another thread and parent changing state', () => {
   const events: QuickstartSessionEvent[] = [
     { type: 'session.status_idle', stop_reason: { type: 'requires_action', event_ids: ['main-tool'] } },

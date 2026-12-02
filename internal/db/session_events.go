@@ -5,6 +5,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"slices"
+	"time"
 
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -12,9 +13,10 @@ import (
 )
 
 type sessionEventBatchResult struct {
-	Events               []SessionEvent
-	SettledInputEventIDs []string
-	SessionTerminated    bool
+	Events                []SessionEvent
+	SettledInputEventIDs  []string
+	HarnessControlSignals []HarnessControlSignal
+	SessionTerminated     bool
 }
 
 type sessionEventWriteResult struct {
@@ -40,7 +42,13 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	activeInputs := slices.DeleteFunc(slices.Clone(events), func(event SessionEvent) bool {
 		return settledInterrupts[event.ExternalID] || harnessInterruptEvent(session, event)
 	})
-	acceptedID, err := validateSessionInputBatch(primary, worker, activeInputs)
+	validationPrimary, validationWorker := primary, worker
+	if primaryHarnessInterruptBeforeInputs(session, primary, events) {
+		validationPrimary.Status = "idle"
+		validationWorker.WorkerStatus = "idle"
+		validationWorker.WorkerExternalMetadata = nil
+	}
+	acceptedID, err := validateSessionInputBatch(validationPrimary, validationWorker, activeInputs)
 	if err != nil {
 		return sessionEventBatchResult{}, err
 	}
@@ -48,14 +56,21 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		return sessionEventBatchResult{}, err
 	}
 	result := sessionEventBatchResult{Events: make([]SessionEvent, 0, len(events)+2)}
+	var lastProcessedAt time.Time
 	for _, event := range events {
 		if harnessInterruptEvent(session, event) {
-			stored, err := insertHarnessInterruptTx(ctx, executor, &session, primary, &worker, event)
+			stored, signal, err := insertHarnessInterruptTx(ctx, executor, &session, primary, &worker, event)
 			if err != nil {
 				return sessionEventBatchResult{}, err
 			}
 			result.Events = append(result.Events, stored...)
+			if signal != nil {
+				result.HarnessControlSignals = append(result.HarnessControlSignals, *signal)
+			}
 			for _, next := range stored {
+				if next.ProcessedAt.After(lastProcessedAt) {
+					lastProcessedAt = next.ProcessedAt
+				}
 				trackPrimaryThreadStatus(&primary, next)
 				if status, ok := maevents.SessionStatus(next.EventType); ok {
 					session.Status = status
@@ -69,7 +84,7 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && event.EventType == "user.message" && primary.Status == "idle" {
 			startsTurn = true
 		}
-		batch, err := sessionClientEventBatchTx(ctx, executor, session, primary, &worker, event, startsTurn)
+		batch, err := sessionClientEventBatchTx(ctx, executor, session, primary, &worker, event, startsTurn, lastProcessedAt)
 		if err != nil {
 			return sessionEventBatchResult{}, err
 		}
@@ -79,6 +94,9 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 				return sessionEventBatchResult{}, err
 			}
 			if write.Inserted {
+				if write.Event.ProcessedAt.After(lastProcessedAt) {
+					lastProcessedAt = write.Event.ProcessedAt
+				}
 				if err := enqueueHarnessTurnTx(ctx, NewHarnessTurnMapper(executor), session, write.Event); err != nil {
 					return sessionEventBatchResult{}, err
 				}
@@ -102,18 +120,23 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	return result, nil
 }
 
-func sessionClientEventBatchTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent, startTurn bool) ([]SessionEvent, error) {
+func sessionClientEventBatchTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent, startTurn bool, minProcessedAt time.Time) ([]SessionEvent, error) {
 	if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && (event.EventType == "user.custom_tool_result" || event.EventType == "user.tool_confirmation") {
 		return acceptHarnessChoiceTx(ctx, executor, session, primary, worker, event)
 	}
 	if !startTurn {
 		return sessionEventBatchTx(ctx, executor, session, primary, worker, event)
 	}
+	runningAt := event.CreatedAt
+	if runningAt.Before(minProcessedAt) {
+		runningAt = minProcessedAt
+	}
 	running := event
 	running.EventType = "session.status_running"
 	running.ExternalID = derivedStatusEventID(event.ExternalID, running.EventType)
 	running.Payload = nil
-	running.ProcessedAt = event.CreatedAt
+	running.CreatedAt = runningAt
+	running.ProcessedAt = runningAt
 	batch, err := sessionStatusEventsTx(ctx, executor, session, primary, worker, running)
 	return append(batch, event), err
 }

@@ -23,10 +23,12 @@ func TestHarnessSubagentToolPolicies(t *testing.T) {
 	}) {
 		t.Fatalf("delegation tool is missing or invalid: %+v, %v", tools, err)
 	}
-	claim.Subagent = &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"Research","model":{"id":"specialist"},"system":"Examine files","tools":[{"type":"agent_toolset_20260401","default_config":{"enabled":false},"configs":[{"name":"read","enabled":true},{"name":"bash","enabled":true}]}]}`)}
-	tools, err = HarnessExecutionTools(session, claim)
-	if err != nil || len(tools) != 1 || tools[0].Name != "Read" {
-		t.Fatalf("child tools exceeded the intersection of parent and child tools: %+v, %v", tools, err)
+	claim.Subagent = &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"Research","model":{"id":"specialist"},"system":"Examine files","tools":[{"type":"agent_toolset_20260401","default_config":{"enabled":false},"configs":[{"name":"read","enabled":true},{"name":"bash","enabled":true,"permission_policy":{"type":"always_ask"}},{"name":"ask_user_question","enabled":true}]}]}`)}
+	tools, err = HarnessExecutionTools(db.Session{AgentSnapshot: json.RawMessage(`{"tools":[]}`)}, claim)
+	if err != nil || len(tools) != 2 ||
+		!slices.ContainsFunc(tools, func(tool sandboxtools.Definition) bool { return tool.Name == "Read" }) ||
+		!slices.ContainsFunc(tools, func(tool sandboxtools.Definition) bool { return tool.Name == "Bash" }) {
+		t.Fatalf("predefined subagent tools did not preserve own always_allow and always_ask tools: %+v, %v", tools, err)
 	}
 }
 
@@ -40,9 +42,9 @@ func TestHarnessSubagentPresetValidation(t *testing.T) {
 	if err != nil || failure == "" {
 		t.Fatalf("unknown specialist was accepted: %q, %v", failure, err)
 	}
-	args.Preset, args.FreshContext = "Research", new(false)
+	args = harnessDelegationArgs{Prompt: "Read the project", Preset: "Research", FreshContext: new(false)}
 	delegation, failure, err := handler.buildHarnessDelegation(t.Context(), db.CodeSession{}, config, "subagent", args)
 	if err != nil || failure != "" || !delegation.InheritContext || string(delegation.AgentSnapshot) != `{"name":"Research"}` {
-		t.Fatalf("could not resolve configured specialist: %+v, %q, %v", delegation, failure, err)
+		t.Fatalf("could not resolve configured specialist without description: %+v, %q, %v", delegation, failure, err)
 	}
 }

@@ -23,6 +23,7 @@ const (
 )
 
 type Queue struct {
+	conn    *nats.Conn
 	js      jetstream.JetStream
 	turns   jetstream.Consumer
 	resumes jetstream.Consumer
@@ -60,7 +61,7 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
-	return &Queue{js: js, turns: turns, resumes: resumes}, nil
+	return &Queue{conn: connection, js: js, turns: turns, resumes: resumes}, nil
 }
 
 func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelSpec, replicas int) (jetstream.Consumer, error) {
@@ -91,7 +92,7 @@ func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Queue{js: js, turns: turns, resumes: resumes}, nil
+	return &Queue{conn: connection, js: js, turns: turns, resumes: resumes}, nil
 }
 
 func (q *Queue) PurgeSession(ctx context.Context, sessionUUID string) error {

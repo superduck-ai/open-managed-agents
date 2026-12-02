@@ -164,3 +164,20 @@ func TestHarnessChoiceToolUsesExistingQuestionEvent(t *testing.T) {
 		t.Fatalf("question event was not published: %s, %v", raw, err)
 	}
 }
+
+func TestHarnessToolOutcomeDenied(t *testing.T) {
+	handler := &Handler{}
+	withoutMessage, err := handler.harnessToolOutcome(t.Context(), db.CodeSession{}, db.SandboxToolCallScope{}, db.HarnessTool{
+		Decision: "deny",
+	})
+	if err != nil || !withoutMessage.Failed || withoutMessage.Text != "The user denied this tool call." {
+		t.Fatalf("denied tool without message = %+v, %v", withoutMessage, err)
+	}
+	withMessage, err := handler.harnessToolOutcome(t.Context(), db.CodeSession{}, db.SandboxToolCallScope{}, db.HarnessTool{
+		Decision:    "deny",
+		DenyMessage: "GATING_DONE",
+	})
+	if err != nil || !withMessage.Failed || withMessage.Text != "The user denied this tool call: GATING_DONE" {
+		t.Fatalf("denied tool with message = %+v, %v", withMessage, err)
+	}
+}

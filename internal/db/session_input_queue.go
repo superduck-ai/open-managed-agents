@@ -21,8 +21,13 @@ func rejectPausedSessionInput(ctx context.Context, executor yourbatis.Executor, 
 	if err := json.Unmarshal(status.Payload, &payload); err != nil {
 		return err
 	}
-	if payload.StopReason != nil && (payload.StopReason.Type == "requires_action" || payload.StopReason.Type == "budget_reached" && session.BudgetReachedAt != nil) {
-		return ErrSessionInputPaused
+	if payload.StopReason != nil {
+		if payload.StopReason.Type == "budget_reached" && session.BudgetReachedAt != nil {
+			return ErrSessionInputPaused
+		}
+		if payload.StopReason.Type == "requires_action" && !primaryHarnessInterruptPrecedesMessages(session, primary, events) {
+			return ErrSessionInputPaused
+		}
 	}
 	return nil
 }

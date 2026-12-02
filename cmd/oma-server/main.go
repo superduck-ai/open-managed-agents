@@ -127,6 +127,7 @@ func run(bootstrap *slog.Logger) (err error) {
 	var harnessInputSender codesessions.HarnessInputSenderFactory
 	var harnessSessionPurger func(context.Context, string) error
 	var harnessThreadPurger func(context.Context, string, string) error
+	var harnessControlPublisher func(context.Context, db.HarnessControlSignal) error
 	if cfg.EnvironmentRunner.CloudHarness {
 		harnessQueue, err := harnessworker.Provision(ctx, natsConnection, cfg.NATS.WorkerEventStream.Replicas)
 		if err != nil {
@@ -135,6 +136,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		harnessInputSender = harnessQueue.InputSender
 		harnessSessionPurger = harnessQueue.PurgeSession
 		harnessThreadPurger = harnessQueue.PurgeThread
+		harnessControlPublisher = harnessQueue.PublishControl
 	}
 	sessionEventBus, err := sessionfanout.NewNATS(ctx, natsConnection, logger.With("component", "session_event_bus"))
 	if err != nil {
@@ -268,41 +270,42 @@ func run(bootstrap *slog.Logger) (err error) {
 	defer stopReporter()
 
 	apiServer := api.NewServer(api.ServerDeps{
-		ToolCallNotifications:  natsConnection,
-		ToolCallContext:        ctx,
-		EvaluationRunner:       evaluationRunner,
-		SessionPorts:           sessionPortSettings,
-		SessionPortRegistry:    sessionPorts.Registry,
-		SessionPortRouter:      sessionPorts.Router,
-		InvitationJobs:         jobClient,
-		Prebuilds:              prebuilds,
-		SandboxLifecycle:       lifecycle,
-		Config:                 cfg,
-		DB:                     database,
-		Deployments:            deploymentStore,
-		WebhookEnqueuer:        webhookEnqueuer,
-		TelemetryExporter:      telemetryExporter,
-		ObjectStore:            objectStore,
-		Logger:                 logger,
-		PlatformStore:          platformSessions,
-		PlatformAuth:           platformAuthProvider,
-		CodeSessionCredentials: codeRuntime.credentials,
-		BrainClaims:            codeRuntime.claims,
-		WebTools:               codeRuntime.web,
-		SandboxTimeoutExtender: sandboxProvider,
-		SandboxProvisioner:     environmentRunner,
-		FilestoreCredentials:   filestoreCredentials,
-		FilestoreService:       filestoreService,
-		VaultSecrets:           vaultSecrets,
-		Redis:                  redisClient,
-		SessionEventBus:        sessionEventBus,
-		WorkerEventBroker:      workerEventBroker,
-		HarnessInputSender:     harnessInputSender,
-		HarnessSessionPurger:   harnessSessionPurger,
-		HarnessThreadPurger:    harnessThreadPurger,
-		TunnelBroker:           tunnelBroker,
-		TunnelPresence:         tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
-		WorkerEventAcks:        workerEventAcks,
+		ToolCallNotifications:   natsConnection,
+		ToolCallContext:         ctx,
+		EvaluationRunner:        evaluationRunner,
+		SessionPorts:            sessionPortSettings,
+		SessionPortRegistry:     sessionPorts.Registry,
+		SessionPortRouter:       sessionPorts.Router,
+		InvitationJobs:          jobClient,
+		Prebuilds:               prebuilds,
+		SandboxLifecycle:        lifecycle,
+		Config:                  cfg,
+		DB:                      database,
+		Deployments:             deploymentStore,
+		WebhookEnqueuer:         webhookEnqueuer,
+		TelemetryExporter:       telemetryExporter,
+		ObjectStore:             objectStore,
+		Logger:                  logger,
+		PlatformStore:           platformSessions,
+		PlatformAuth:            platformAuthProvider,
+		CodeSessionCredentials:  codeRuntime.credentials,
+		BrainClaims:             codeRuntime.claims,
+		WebTools:                codeRuntime.web,
+		SandboxTimeoutExtender:  sandboxProvider,
+		SandboxProvisioner:      environmentRunner,
+		FilestoreCredentials:    filestoreCredentials,
+		FilestoreService:        filestoreService,
+		VaultSecrets:            vaultSecrets,
+		Redis:                   redisClient,
+		SessionEventBus:         sessionEventBus,
+		WorkerEventBroker:       workerEventBroker,
+		HarnessInputSender:      harnessInputSender,
+		HarnessSessionPurger:    harnessSessionPurger,
+		HarnessThreadPurger:     harnessThreadPurger,
+		HarnessControlPublisher: harnessControlPublisher,
+		TunnelBroker:            tunnelBroker,
+		TunnelPresence:          tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
+		WorkerEventAcks:         workerEventAcks,
 	})
 	apiServer.RegisterSessionTitleWorker(workers, jobClient)
 	if err := jobClient.Start(ctx); err != nil {

@@ -53,7 +53,10 @@ fi
 WORKER_BINARY="$REPO_ROOT/tmp/dev-harness/exe/oma-harness-worker"
 ./scripts/generate-go.sh --cached
 mkdir -p "$(dirname "$WORKER_BINARY")"
-go build -o "$WORKER_BINARY" ./cmd/oma-harness-worker
+WORKER_BUILD_TMP="$WORKER_BINARY.tmp.$$"
+trap 'rm -f "$WORKER_BUILD_TMP"' EXIT
+go build -o "$WORKER_BUILD_TMP" ./cmd/oma-harness-worker
+mv -f "$WORKER_BUILD_TMP" "$WORKER_BINARY"
 
 WORKER_PID=
 stop_worker() {

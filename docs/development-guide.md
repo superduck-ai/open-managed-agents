@@ -97,9 +97,9 @@ herdr
 just restart
 ```
 
-首次运行会创建 `OMA services` 标签页。左侧为 `oma-server`，右上为执行服务，右下为 Web。后端监听成功后，脚本读取生效配置并启动执行服务，等它就绪后再启动 Web。默认启动 `oma-brain`。在 `.run/config.yaml` 中设置 `environment_runner.cloud_harness: true` 后，执行分屏使用 `oma-harness`。一个常驻 Worker 逐条拉取 JetStream 投递，收到后立即开始处理。同一 Session 的输入按顺序处理，不同 Session 可以并行。左下的 `harness-status` 每秒刷新活跃的 agent loop 数量、最近结束输入的阶段和耗时，以及上一个 Worker 进程的退出状态。
+首次运行会创建 `OMA services` 标签页。左侧为 `oma-server`，右上为执行服务，右下为 Web。后端监听成功后，脚本读取生效配置并启动执行服务，等它就绪后再启动 Web。默认启动 `oma-brain`。在 `.run/config.yaml` 中设置 `environment_runner.cloud_harness: true` 后，右上执行区域拆分为三个并发 Worker 分屏（`oma-harness-1`、`oma-harness-2`、`oma-harness-3`），用于测试多 Worker 竞争拉取与执行 JetStream 投递。每个常驻 Worker 逐条拉取 JetStream 投递，收到后立即开始处理；同一 Session 的输入按顺序处理，不同 Session 可以并行。左下的 `harness-status` 每秒刷新每个 Worker 进行中的 agent loop 数量与汇总、最近结束输入的阶段和耗时，以及上一个 Worker 进程的退出状态。
 
-再次执行 `just restart` 会安全停止并替换当前 Herdr workspace 中属于这个 worktree 的服务和状态分屏。新分屏等待 shell 就绪后才发送启动命令。全部启动成功后切换到服务页，失败原因和最近输出显示在控制分屏。请保留 `oma-server`、`oma-brain` 或 `oma-harness`、`harness-status` 和 `web` 分屏名称，并从单独的控制分屏执行重启。
+再次执行 `just restart` 会安全停止并替换当前 Herdr workspace 中属于这个 worktree 的服务和状态分屏。新分屏等待 shell 就绪后才发送启动命令。全部启动成功后切换到服务页，失败原因和最近输出显示在控制分屏。请保留 `oma-server`、`oma-brain` 或 `oma-harness-1`/`oma-harness-2`/`oma-harness-3`、`harness-status` 和 `web` 分屏名称，并从单独的控制分屏执行重启。
 
 成功后控制分屏会汇总输出可点击地址，例如：
 

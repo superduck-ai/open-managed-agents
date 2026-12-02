@@ -85,6 +85,11 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 	if err != nil {
 		return nil, redeliver(message, err)
 	}
+	watcher, watchErr := w.queue.watchControl(ctx, ref.SessionUUID, w.logger)
+	if watchErr != nil && w.logger != nil {
+		w.logger.WarnContext(ctx, "harness control subscription failed", "session_uuid", ref.SessionUUID, "turn_id", ref.UUID, "error", watchErr)
+	}
+	defer watcher.close()
 	claim, err := w.database.ClaimHarnessTurn(ctx, ref, work, auth.HashAPIKey(token), time.Now().Add(leaseDuration))
 	if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState) {
 		return nil, message.DoubleAck(ctx)
@@ -107,11 +112,21 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 		slog.String("task_kind", cmp.Or(claim.Task.Kind, db.HarnessModelTask)),
 		slog.String("turn_id", claim.Lease.Ref.UUID), slog.String("session_id", claim.CodeSession.SessionExternalID))
 	runCtx, cancel := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go w.heartbeat(runCtx, cancel, claim.Lease, message, done)
-	runErr := w.executeWork(runCtx, claim, token, input)
-	cancel()
-	heartbeatErr := <-done
+	defer cancel()
+	target := controlTarget{
+		sessionUUID:  claim.Lease.Ref.SessionUUID,
+		threadUUID:   claim.Lease.Ref.EffectiveThreadUUID(),
+		turnUUID:     claim.Lease.Ref.UUID,
+		rootTurnUUID: claim.RootTurnUUID(),
+	}
+	var runErr, heartbeatErr error
+	if !watcher.bind(target, cancel) {
+		done := make(chan error, 1)
+		go w.heartbeat(runCtx, cancel, claim.Lease, message, done)
+		runErr = w.executeWork(runCtx, claim, token, input)
+		cancel()
+		heartbeatErr = <-done
+	}
 	return w.settle(ctx, claim, message, errors.Join(runErr, heartbeatErr))
 }
 

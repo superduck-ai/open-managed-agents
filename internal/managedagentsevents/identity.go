@@ -38,3 +38,8 @@ func StablePublicEventID(codeSessionID, seed string) string {
 	sum := sha256.Sum256([]byte(codeSessionID + "\x00public\x00" + seed))
 	return "sevt_" + hex.EncodeToString(sum[:16])
 }
+
+func DerivedPrimarySessionEventID(codeSessionID, eventID, eventType string) string {
+	sum := sha256.Sum256([]byte(codeSessionID + "\x00" + eventID + "\x00" + eventType + "\x00primary"))
+	return "sevt_" + hex.EncodeToString(sum[:16])
+}

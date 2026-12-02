@@ -29,6 +29,11 @@ func TestHarnessInterruptFirstQueuedInputPostgres(t *testing.T) {
 	}
 	requireInterruptEndTurn(t, changes.Events, "session.status_idle", "")
 	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", "sthr_harness")
+	requireSessionStatusOrder(t, changes.Events, "session.status_idle", "session.status_running")
+	session, found, err := store.GetSessionByUUID(ctx, first.WorkspaceUUID, first.SessionUUID)
+	if err != nil || !found || session.Status != "running" {
+		t.Fatalf("session status with queued second turn = %q, found=%t, err=%v", session.Status, found, err)
+	}
 	if turn, found, err := store.FindHarnessTurn(ctx, first); err != nil || found {
 		t.Fatalf("first queued turn was not removed on interrupt: %+v, %t, %v", turn, found, err)
 	}
@@ -50,6 +55,9 @@ func TestHarnessInterruptSubagentResumesParentPostgres(t *testing.T) {
 	if child.Subagent == nil {
 		t.Fatal("subagent checkpoint has no thread")
 	}
+	if child.ParentTurnUUID != ref.UUID || child.RootTurnUUID() != ref.UUID {
+		t.Fatalf("child claim root_turn_uuid = %q/%q, want %q", child.ParentTurnUUID, child.RootTurnUUID(), ref.UUID)
+	}
 	startID := maevents.HarnessModelRequestID(child.CodeSession.ExternalID, child.Lease.Ref.UUID, child.Lease.Epoch)
 	now := time.Now().UTC()
 	start := SessionEvent{UUID: uuid.NewString(), ExternalID: startID, EventType: "span.model_request_start",
@@ -62,15 +70,19 @@ func TestHarnessInterruptSubagentResumesParentPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", child.Subagent.ExternalID)
-	if !slices.ContainsFunc(changes.Events, func(event SessionEvent) bool {
-		var result struct {
-			IsError bool `json:"is_error"`
-		}
-		return event.EventType == "agent.tool_result" && json.Unmarshal(event.Payload, &result) == nil && result.IsError
-	}) {
-		t.Fatal("missing error tool result for interrupted delegation")
+	wantChildSignal := HarnessControlSignal{
+		Action:      HarnessControlActionCancel,
+		Reason:      HarnessControlReasonUserInterrupt,
+		SessionUUID: ref.SessionUUID,
+		ThreadUUID:  child.Subagent.UUID,
+		TurnUUID:    child.Lease.Ref.UUID,
 	}
+	if len(changes.HarnessControlSignals) != 1 || changes.HarnessControlSignals[0] != wantChildSignal {
+		t.Fatalf("child interrupt control signals = %+v, want [%+v]", changes.HarnessControlSignals, wantChildSignal)
+	}
+	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", child.Subagent.ExternalID)
+	requireInterruptedToolResult(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""))
+	requireNoThreadMessageReport(t, changes.Events)
 	if !slices.Contains(changes.SettledInputEventIDs, event.ExternalID) || !slices.ContainsFunc(changes.Events, func(event SessionEvent) bool {
 		return event.ExternalID == startID+"_end" && event.ThreadExternalID != nil && *event.ThreadExternalID == child.Subagent.ExternalID
 	}) {
@@ -124,8 +136,31 @@ func TestHarnessSessionStopCancelsChildSandboxToolPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantPrimarySignal := HarnessControlSignal{
+		Action:       HarnessControlActionCancel,
+		Reason:       HarnessControlReasonUserInterrupt,
+		SessionUUID:  ref.SessionUUID,
+		RootTurnUUID: ref.UUID,
+	}
+	if len(changes.HarnessControlSignals) != 1 || changes.HarnessControlSignals[0] != wantPrimarySignal {
+		t.Fatalf("primary interrupt control signals = %+v, want [%+v]", changes.HarnessControlSignals, wantPrimarySignal)
+	}
 	requireInterruptEndTurn(t, changes.Events, "session.status_idle", "")
 	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", "sthr_harness")
+	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", child.Subagent.ExternalID)
+	childToolResultIdx := requireInterruptedToolResult(t, changes.Events, child.Subagent.ExternalID, maevents.ToolUseEventID(activeTool.CodeSession.ExternalID, "child-read", child.Subagent.ExternalID))
+	childIdleIdx := slices.IndexFunc(changes.Events, func(event SessionEvent) bool {
+		if event.EventType != "session.thread_status_idle" {
+			return false
+		}
+		var status sessionStatusPayload
+		return json.Unmarshal(event.Payload, &status) == nil && status.SessionThreadID == child.Subagent.ExternalID
+	})
+	if childIdleIdx <= childToolResultIdx {
+		t.Fatalf("child tool_result (%d) must precede child thread_status_idle (%d)", childToolResultIdx, childIdleIdx)
+	}
+	requireInterruptedToolResult(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""))
+	requireNoThreadMessageReport(t, changes.Events)
 	state, err := store.HarnessTurnState(ctx, ref)
 	if err != nil || state != HarnessInterrupted {
 		t.Fatalf("root stop should settle the whole turn: %q, %v", state, err)
@@ -169,8 +204,21 @@ func TestHarnessInterruptMidMultiToolBatchPostgres(t *testing.T) {
 	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, firstClaim.Lease, firstClaim.Task.UUID, sessioncontract.HarnessToolResult{Text: "first-ok"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{newHarnessInterruptTestEvent(nil)}, nil, nil, nil); err != nil {
+	changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{newHarnessInterruptTestEvent(nil)}, nil, nil, nil)
+	if err != nil {
 		t.Fatal(err)
+	}
+	requireInterruptedToolResult(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, string(secondCall.ID), ""))
+	if slices.ContainsFunc(changes.Events, func(event SessionEvent) bool {
+		if event.EventType != "agent.tool_result" {
+			return false
+		}
+		var payload struct {
+			ToolUseID string `json:"tool_use_id"`
+		}
+		return json.Unmarshal(event.Payload, &payload) == nil && payload.ToolUseID == maevents.ToolUseEventID(parent.CodeSession.ExternalID, string(firstCall.ID), "")
+	}) {
+		t.Fatal("completed first tool must not receive a duplicate interrupted tool_result")
 	}
 	history, err := store.HarnessConversation(parent.Lease).LoadHistoryUpTo(ctx, harness.ThreadID(ref.SessionUUID), nil, nil)
 	if err != nil || len(history) != 4 {
@@ -181,6 +229,257 @@ func TestHarnessInterruptMidMultiToolBatchPostgres(t *testing.T) {
 	if !ok1 || !ok2 || firstRes.CallID != firstCall.ID || firstRes.Failed || firstRes.Text != "first-ok" ||
 		secondRes.CallID != secondCall.ID || !secondRes.Failed {
 		t.Fatalf("unexpected interrupted batch results: %+v, %+v", history[2], history[3])
+	}
+}
+
+func TestHarnessInterruptAndMessageBatchSteeringPostgres(t *testing.T) {
+	ctx, _, store, parent := newHarnessControlTurn(t)
+	ref := parent.Lease.Ref
+	child := startInterruptTestSubagent(t, store, parent)
+
+	now := time.Now().UTC()
+	nextMsgUUID := uuid.NewString()
+	nextMsg := SessionEvent{
+		UUID:       nextMsgUUID,
+		ExternalID: "sevt_steer_running",
+		EventType:  "user.message",
+		CreatedAt:  now,
+		Payload:    json.RawMessage(`{"type":"user.message","content":[{"type":"text","text":"change direction"}]}`),
+	}
+	changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{newHarnessInterruptTestEvent(nil), nextMsg}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("interrupt+message while running failed: %v", err)
+	}
+	requireInterruptEndTurn(t, changes.Events, "session.status_idle", "")
+	requireSessionStatusOrder(t, changes.Events, "session.status_idle", "session.status_running")
+	requireNonDecreasingProcessedAt(t, changes.Events)
+	historyPage, _, err := store.ListSessionEventsPage(ctx, ListSessionEventsPageParams{
+		ExcludePending:    true,
+		WorkspaceUUID:     ref.WorkspaceUUID,
+		SessionExternalID: harnessControlSessionID,
+		Limit:             100,
+		Order:             "asc",
+	})
+	if err != nil {
+		t.Fatalf("list events after steering batch failed: %v", err)
+	}
+	requireSessionStatusOrder(t, historyPage, "session.status_idle", "session.status_running")
+	wantSignal := HarnessControlSignal{
+		Action:       HarnessControlActionCancel,
+		Reason:       HarnessControlReasonUserInterrupt,
+		SessionUUID:  ref.SessionUUID,
+		RootTurnUUID: ref.UUID,
+	}
+	if len(changes.HarnessControlSignals) != 1 || changes.HarnessControlSignals[0] != wantSignal {
+		t.Fatalf("steering control signals = %+v, want [%+v]", changes.HarnessControlSignals, wantSignal)
+	}
+	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessInterrupted {
+		t.Fatalf("child state after steering batch = %q, %v", state, err)
+	}
+	nextRef := ref
+	nextRef.UUID = nextMsgUUID
+	nextClaim, err := store.ClaimHarnessTurn(ctx, nextRef, HarnessTurnDelivery{}, "steer-hash", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("new turn in steering batch could not be claimed: %v", err)
+	}
+	if nextClaim.RootTurnUUID() != nextMsgUUID || nextClaim.RootTurnUUID() == ref.UUID {
+		t.Fatalf("new turn root_turn_uuid = %q, want %q != %q", nextClaim.RootTurnUUID(), nextMsgUUID, ref.UUID)
+	}
+
+	asked := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  maevents.ToolUseEventID(nextClaim.CodeSession.ExternalID, "toolu_custom_pause", ""),
+		EventType:   "agent.custom_tool_use",
+		CreatedAt:   time.Now().UTC(),
+		ProcessedAt: time.Now().UTC(),
+		Payload:     json.RawMessage(`{"name":"AskUserQuestion","input":{}}`),
+	}
+	completeHarnessControlModel(t, store, nextClaim, HarnessTool{
+		CallID:    "toolu_custom_pause",
+		Name:      sessioncontract.HarnessAskUserQuestion,
+		Arguments: json.RawMessage(`{"questions":[{"id":"q1","question":"Pick one","options":[{"label":"A"},{"label":"B"}]}]}`),
+	}, asked)
+
+	reversedMsg := SessionEvent{
+		UUID:       uuid.NewString(),
+		ExternalID: "sevt_reversed_order",
+		EventType:  "user.message",
+		CreatedAt:  time.Now().UTC(),
+		Payload:    json.RawMessage(`{"type":"user.message","content":[{"type":"text","text":"too early"}]}`),
+	}
+	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{reversedMsg, newHarnessInterruptTestEvent(nil)}, nil, nil, nil); !errors.Is(err, ErrSessionInputPaused) {
+		t.Fatalf("message before interrupt while requires_action = %v, want ErrSessionInputPaused", err)
+	}
+
+	thirdUUID := uuid.NewString()
+	thirdMsg := SessionEvent{
+		UUID:       thirdUUID,
+		ExternalID: "sevt_steer_requires_action",
+		EventType:  "user.message",
+		CreatedAt:  time.Now().UTC(),
+		Payload:    json.RawMessage(`{"type":"user.message","content":[{"type":"text","text":"skip tool and continue"}]}`),
+	}
+	pausedChanges, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{newHarnessInterruptTestEvent(nil), thirdMsg}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("interrupt+message while requires_action failed: %v", err)
+	}
+	if len(pausedChanges.HarnessControlSignals) != 1 || pausedChanges.HarnessControlSignals[0].RootTurnUUID != nextMsgUUID {
+		t.Fatalf("requires_action steering control signals = %+v, want root_turn_uuid=%q", pausedChanges.HarnessControlSignals, nextMsgUUID)
+	}
+	thirdRef := ref
+	thirdRef.UUID = thirdUUID
+	if _, err := store.ClaimHarnessTurn(ctx, thirdRef, HarnessTurnDelivery{}, "third-hash", time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("third turn after requires_action interrupt could not be claimed: %v", err)
+	}
+}
+
+func TestHarnessInterruptActiveWithQueuedTurnLifecyclePostgres(t *testing.T) {
+	ctx, _, store, first := newHarnessControlTurn(t)
+	ref := first.Lease.Ref
+	startID := maevents.HarnessModelRequestID(first.CodeSession.ExternalID, ref.UUID, first.Lease.Epoch)
+	now := time.Now().UTC()
+	start := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  startID,
+		EventType:   "span.model_request_start",
+		CreatedAt:   now,
+		ProcessedAt: now,
+		Payload:     json.RawMessage(`{"model":"model"}`),
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, first.Lease, first.CodeSession, HarnessModelStart, []SessionEvent{start}, nil); err != nil {
+		t.Fatal(err)
+	}
+	second := appendHarnessTestInput(t, store, ref.SessionUUID, harnessControlSessionID, "sevt_queued_after_active")
+	changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{newHarnessInterruptTestEvent(nil)}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireInterruptEndTurn(t, changes.Events, "session.status_idle", "")
+	requireSessionStatusOrder(t, changes.Events, "session.status_idle", "session.status_running")
+	requireNonDecreasingProcessedAt(t, changes.Events)
+	session, found, err := store.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
+	if err != nil || !found || session.Status != "running" {
+		t.Fatalf("session status after interrupting active turn with queued turn = %q, found=%t, err=%v", session.Status, found, err)
+	}
+	secondClaim, err := store.ClaimHarnessTurn(ctx, second, HarnessTurnDelivery{}, "second-active-hash", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatalf("queued turn could not be claimed after interrupt: %v", err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, secondClaim.Lease, secondClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	replyNow := time.Now().UTC()
+	reply := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  "sevt_queued_reply",
+		EventType:   "agent.message",
+		CreatedAt:   replyNow,
+		ProcessedAt: replyNow,
+		Payload:     json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"queued turn ok"}]}`),
+	}
+	finished, err := store.RecordHarnessModelEvents(ctx, secondClaim.Lease, secondClaim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
+		UserText: "queued",
+		Message:  harness.AssistantMessage{Text: "queued turn ok"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireInterruptEndTurn(t, finished, "session.status_idle", "")
+	session, found, err = store.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
+	if err != nil || !found || session.Status != "idle" {
+		t.Fatalf("session status after queued turn completion = %q, found=%t, err=%v", session.Status, found, err)
+	}
+	historyPage, _, err := store.ListSessionEventsPage(ctx, ListSessionEventsPageParams{
+		ExcludePending:    true,
+		WorkspaceUUID:     ref.WorkspaceUUID,
+		SessionExternalID: harnessControlSessionID,
+		Limit:             100,
+		Order:             "asc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idleIdx := slices.IndexFunc(historyPage, func(event SessionEvent) bool { return event.EventType == "session.status_idle" })
+	runningIdx := -1
+	for i := idleIdx + 1; i < len(historyPage); i++ {
+		if historyPage[i].EventType == "session.status_running" {
+			runningIdx = i
+			break
+		}
+	}
+	finalIdleIdx := -1
+	for i := runningIdx + 1; i < len(historyPage); i++ {
+		if historyPage[i].EventType == "session.status_idle" {
+			finalIdleIdx = i
+			break
+		}
+	}
+	if idleIdx < 0 || runningIdx < 0 || finalIdleIdx < 0 {
+		t.Fatalf("expected idle -> running -> idle in history, got indices %d, %d, %d", idleIdx, runningIdx, finalIdleIdx)
+	}
+}
+
+func requireSessionStatusOrder(t *testing.T, events []SessionEvent, firstType, secondType string) {
+	t.Helper()
+	firstIdx := slices.IndexFunc(events, func(event SessionEvent) bool { return event.EventType == firstType })
+	if firstIdx < 0 {
+		t.Fatalf("missing %s in events", firstType)
+	}
+	secondOffset := slices.IndexFunc(events[firstIdx+1:], func(event SessionEvent) bool { return event.EventType == secondType })
+	if secondOffset < 0 {
+		t.Fatalf("missing %s after %s in events", secondType, firstType)
+	}
+}
+
+func requireInterruptedToolResult(t *testing.T, events []SessionEvent, threadID, toolUseID string) int {
+	t.Helper()
+	for i, event := range events {
+		if event.EventType != "agent.tool_result" {
+			continue
+		}
+		if threadID != "" && (event.ThreadExternalID == nil || *event.ThreadExternalID != threadID) {
+			continue
+		}
+		var payload struct {
+			ToolUseID string              `json:"tool_use_id"`
+			IsError   bool                `json:"is_error"`
+			Content   []harnessThreadText `json:"content"`
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.ToolUseID != toolUseID {
+			continue
+		}
+		if !payload.IsError || len(payload.Content) != 1 || payload.Content[0].Text != harnessInterruptedToolText {
+			t.Fatalf("interrupted agent.tool_result for %s = %+v", toolUseID, payload)
+		}
+		return i
+	}
+	t.Fatalf("missing interrupted agent.tool_result on thread %q for tool_use_id %q", threadID, toolUseID)
+	return -1
+}
+
+func requireNoThreadMessageReport(t *testing.T, events []SessionEvent) {
+	t.Helper()
+	for _, event := range events {
+		if event.EventType == "agent.thread_message_sent" || event.EventType == "agent.thread_message_received" {
+			t.Fatalf("interrupted subagent must not emit thread message report: %+v", event)
+		}
+	}
+}
+
+func requireNonDecreasingProcessedAt(t *testing.T, events []SessionEvent) {
+	t.Helper()
+	var prev time.Time
+	for _, event := range events {
+		if event.ProcessedAt.IsZero() {
+			continue
+		}
+		if !prev.IsZero() && event.ProcessedAt.Before(prev) {
+			t.Fatalf("event %s (%s) processed_at %s before previous %s", event.ExternalID, event.EventType, event.ProcessedAt, prev)
+		}
+		prev = event.ProcessedAt
 	}
 }
 

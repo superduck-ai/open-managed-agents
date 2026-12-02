@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -45,18 +44,10 @@ func harnessSubagentConfig(code db.CodeSession) (*RuntimeSubagentConfig, error) 
 
 func HarnessExecutionTools(session db.Session, claim db.HarnessTurnClaim) ([]sandboxtools.Definition, error) {
 	if claim.Subagent != nil {
-		parentTools, err := HarnessSandboxTools(session)
+		tools, err := harnessSandboxToolsForSnapshot(claim.Subagent.AgentSnapshot, true)
 		if err != nil {
 			return nil, err
 		}
-		session.AgentSnapshot = claim.Subagent.AgentSnapshot
-		childTools, err := HarnessSandboxTools(session)
-		if err != nil {
-			return nil, err
-		}
-		tools := slices.DeleteFunc(childTools, func(tool sandboxtools.Definition) bool {
-			return !slices.ContainsFunc(parentTools, func(parent sandboxtools.Definition) bool { return parent.Name == tool.Name })
-		})
 		hasSkills, err := AgentSnapshotHasSkills(claim.Subagent.AgentSnapshot)
 		if err != nil {
 			return nil, err
@@ -96,7 +87,7 @@ func harnessDelegationTools(config *RuntimeSubagentConfig) []sandboxtools.Defini
 		}
 	}
 	return []sandboxtools.Definition{
-		{Name: "subagent", Description: description, InputSchema: json.RawMessage(`{"type":"object","required":["description","prompt"],"properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent_preset":{"type":"string"},"fresh_context":{"type":"boolean","default":true}}}`)},
+		{Name: "subagent", Description: description, InputSchema: json.RawMessage(`{"type":"object","required":["prompt"],"properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent_preset":{"type":"string"},"fresh_context":{"type":"boolean","default":true}}}`)},
 		{Name: "send_message", Description: "Give an existing subagent another task in its original thread and receive its report.", InputSchema: json.RawMessage(`{"type":"object","required":["agent_id","message"],"properties":{"agent_id":{"type":"string"},"message":{"type":"string"}}}`)},
 		{Name: "list_agents", Description: "List the subagent threads in this session with their IDs and status.", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
 	}
@@ -142,8 +133,11 @@ func (h *Handler) buildHarnessDelegation(ctx context.Context, code db.CodeSessio
 		return db.HarnessDelegation{ThreadID: id, Prompt: prompt}, "", nil
 	}
 	description, prompt := strings.TrimSpace(args.Description), strings.TrimSpace(args.Prompt)
-	if description == "" || len(description) > 256 || !validHarnessDelegationPrompt(prompt) {
-		return db.HarnessDelegation{}, "Provide a short description and a nonempty task of at most 512 KiB.", nil
+	if !validHarnessDelegationPrompt(prompt) {
+		return db.HarnessDelegation{}, "Provide a nonempty task of at most 512 KiB.", nil
+	}
+	if len(description) > 256 {
+		return db.HarnessDelegation{}, "Provide a short description of at most 256 bytes.", nil
 	}
 	inherit := args.FreshContext != nil && !*args.FreshContext
 	if preset := strings.TrimSpace(args.Preset); preset != "" {
@@ -156,6 +150,9 @@ func (h *Handler) buildHarnessDelegation(ctx context.Context, code db.CodeSessio
 	}
 	if !config.InlineAgents {
 		return db.HarnessDelegation{}, "Choose a configured agent_preset.", nil
+	}
+	if description == "" {
+		description = "Subagent"
 	}
 	session, found, err := h.db.GetSessionByUUID(ctx, code.WorkspaceUUID, code.SessionUUID)
 	if err != nil {

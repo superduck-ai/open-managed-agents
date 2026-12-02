@@ -16,6 +16,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 func (h *Handler) prepareCreateBudget(ctx context.Context, principal auth.Principal, snapshot, raw json.RawMessage) (json.RawMessage, error) {
@@ -190,6 +191,13 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 		return fmt.Errorf("append budget reached events: %w", err)
 	}
 	h.codeSessions.PurgeWorkerEvents(ctx, created.RetiredCodeSessionIDs)
+	if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && len(created.Events) > 0 {
+		h.codeSessions.PublishHarnessControl(ctx, db.HarnessControlSignal{
+			Action:      db.HarnessControlActionCancel,
+			Reason:      db.HarnessControlReasonBudgetReached,
+			SessionUUID: session.UUID,
+		})
+	}
 	h.publishSessionEvents(ctx, created.Events)
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, created.Events)
 	return nil

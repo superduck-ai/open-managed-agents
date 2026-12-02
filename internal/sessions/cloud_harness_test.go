@@ -40,6 +40,7 @@ func TestFinishSessionRemovalPurgesHarnessOnlyWhenSessionRetired(t *testing.T) {
 	}
 	var purgedSessions []string
 	var purgedThreads []string
+	var controls []db.HarnessControlSignal
 	codeService := codesessions.NewServiceWithCredentials(nil, credentials, slog.New(slog.DiscardHandler)).
 		WithHarnessSessionPurger(func(_ context.Context, sessionUUID string) error {
 			purgedSessions = append(purgedSessions, sessionUUID)
@@ -47,6 +48,10 @@ func TestFinishSessionRemovalPurgesHarnessOnlyWhenSessionRetired(t *testing.T) {
 		}).
 		WithHarnessThreadPurger(func(_ context.Context, sessionUUID, threadUUID string) error {
 			purgedThreads = append(purgedThreads, sessionUUID+":"+threadUUID)
+			return nil
+		}).
+		WithHarnessControlPublisher(func(_ context.Context, signal db.HarnessControlSignal) error {
+			controls = append(controls, signal)
 			return nil
 		})
 	handler := &Handler{codeSessions: codeService, logger: slog.New(slog.DiscardHandler)}
@@ -65,9 +70,26 @@ func TestFinishSessionRemovalPurgesHarnessOnlyWhenSessionRetired(t *testing.T) {
 	if len(purgedThreads) != 1 || purgedThreads[0] != session.UUID+":"+childThreadUUID {
 		t.Fatalf("archiving child thread purge = %v, want [%s:%s]", purgedThreads, session.UUID, childThreadUUID)
 	}
+	wantChildControl := db.HarnessControlSignal{
+		Action:      db.HarnessControlActionCancel,
+		Reason:      db.HarnessControlReasonThreadArchived,
+		SessionUUID: session.UUID,
+		ThreadUUID:  childThreadUUID,
+	}
+	if len(controls) != 1 || controls[0] != wantChildControl {
+		t.Fatalf("archiving child thread control = %+v, want [%+v]", controls, wantChildControl)
+	}
 
 	handler.finishSessionRemoval(t.Context(), db.SessionRemoval{Session: session, SessionRetired: true})
 	if len(purgedSessions) != 1 || purgedSessions[0] != session.UUID {
 		t.Fatalf("retiring session purge = %v, want [%s]", purgedSessions, session.UUID)
+	}
+	wantSessionControl := db.HarnessControlSignal{
+		Action:      db.HarnessControlActionCancel,
+		Reason:      db.HarnessControlReasonSessionTerminated,
+		SessionUUID: session.UUID,
+	}
+	if len(controls) != 2 || controls[1] != wantSessionControl {
+		t.Fatalf("retiring session control = %+v, want second [%+v]", controls, wantSessionControl)
 	}
 }

@@ -17,11 +17,19 @@ type harnessBlockingTool struct {
 	event SessionEvent
 }
 
-func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, tools []HarnessTool, events []SessionEvent) ([]SessionEvent, error) {
+func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, tools []HarnessTool, events []SessionEvent) ([]SessionEvent, error) {
 	if len(tools) == 0 {
 		return nil, ErrInvalidState
 	}
-	blocking, err := matchBlockingTools(codeSession.ExternalID, tools, events)
+	var childThreadID string
+	if row.isChild() {
+		threadRow, err := NewSessionThreadMapper(executor).FindByUUID(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID, row.ThreadUUID)
+		if err != nil {
+			return nil, mapNoRows(err)
+		}
+		childThreadID = threadRow.ExternalID
+	}
+	blocking, err := matchBlockingTools(codeSession.ExternalID, childThreadID, tools, events)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +39,7 @@ func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, sessi
 	if err := checkpointHarnessTool(ctx, NewCloudHarnessMapper(executor), lease, tools[0], HarnessWaitingChoice); err != nil {
 		return nil, err
 	}
-	if err := setHarnessChoiceMetadata(ctx, executor, session, blocking); err != nil {
+	if err := setHarnessChoiceMetadata(ctx, executor, session, childThreadID, blocking); err != nil {
 		return nil, err
 	}
 	eventIDs := make([]string, 0, len(blocking))
@@ -39,6 +47,21 @@ func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, sessi
 		eventIDs = append(eventIDs, entry.event.ExternalID)
 	}
 	first := blocking[0].event
+	if childThreadID != "" {
+		payload, err := json.Marshal(sessionStatusPayload{
+			SessionThreadID: childThreadID,
+			StopReason:      &sessionStopReason{Type: "requires_action", EventIDs: eventIDs},
+		})
+		if err != nil {
+			return nil, err
+		}
+		batch, err := insertSessionHistoryTx(ctx, executor, session, []SessionEvent{{
+			UUID: uuid.NewString(), ExternalID: derivedStatusEventID(first.ExternalID, "session.thread_status_idle"),
+			EventType: "session.thread_status_idle", StatusThreadID: childThreadID, Payload: payload,
+			CreatedAt: first.CreatedAt, ProcessedAt: first.CreatedAt,
+		}})
+		return batch.Events, err
+	}
 	payload, err := json.Marshal(sessionStatusPayload{StopReason: &sessionStopReason{Type: "requires_action", EventIDs: eventIDs}})
 	if err != nil {
 		return nil, err
@@ -50,7 +73,7 @@ func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, sessi
 	return batch.Events, err
 }
 
-func matchBlockingTools(codeSessionID string, tools []HarnessTool, events []SessionEvent) ([]harnessBlockingTool, error) {
+func matchBlockingTools(codeSessionID, childThreadID string, tools []HarnessTool, events []SessionEvent) ([]harnessBlockingTool, error) {
 	if codeSessionID == "" {
 		return nil, ErrInvalidState
 	}
@@ -67,8 +90,15 @@ func matchBlockingTools(codeSessionID string, tools []HarnessTool, events []Sess
 		if tool.Name == sessioncontract.HarnessAskUserQuestion {
 			eventType = "agent.custom_tool_use"
 		}
-		expectedID := maevents.ToolUseEventID(codeSessionID, tool.CallID, "")
-		index := findBlockingEvent(events, used, eventType, expectedID)
+		expectedID := maevents.ToolUseEventID(codeSessionID, tool.CallID, childThreadID)
+		index := -1
+		if childThreadID != "" {
+			primaryID := maevents.DerivedPrimarySessionEventID(codeSessionID, expectedID, eventType)
+			index = findBlockingEvent(events, used, eventType, primaryID)
+		}
+		if index < 0 {
+			index = findBlockingEvent(events, used, eventType, expectedID)
+		}
 		if index < 0 {
 			return nil, ErrInvalidState
 		}
@@ -126,7 +156,7 @@ func saveHarnessQuestions(ctx context.Context, executor yourbatis.Executor, sess
 	return saveHarnessState(ctx, NewHarnessStateMapper(executor), key, state)
 }
 
-func setHarnessChoiceMetadata(ctx context.Context, executor yourbatis.Executor, session Session, blocking []harnessBlockingTool) error {
+func setHarnessChoiceMetadata(ctx context.Context, executor yourbatis.Executor, session Session, childThreadID string, blocking []harnessBlockingTool) error {
 	workers := NewCodeSessionMapper(executor)
 	worker, found, err := workers.LockLatestInputState(ctx, session.WorkspaceUUID, session.UUID)
 	if err != nil {
@@ -136,14 +166,15 @@ func setHarnessChoiceMetadata(ctx context.Context, executor yourbatis.Executor, 
 		return ErrInvalidState
 	}
 	type request struct {
-		PublicEventID string `json:"public_event_id"`
-		RequestID     string `json:"request_id"`
-		ToolUseID     string `json:"provider_tool_use_id"`
+		PublicEventID   string `json:"public_event_id"`
+		RequestID       string `json:"request_id"`
+		ToolUseID       string `json:"provider_tool_use_id"`
+		SessionThreadID string `json:"session_thread_id,omitempty"`
 	}
 	entries := make(map[string]request, len(blocking))
 	for _, entry := range blocking {
 		entries[maevents.ToolPermissionRequestMetadataKey+":"+entry.event.ExternalID] = request{
-			PublicEventID: entry.event.ExternalID, RequestID: entry.event.UUID, ToolUseID: entry.tool.CallID,
+			PublicEventID: entry.event.ExternalID, RequestID: entry.event.UUID, ToolUseID: entry.tool.CallID, SessionThreadID: childThreadID,
 		}
 	}
 	patch, err := json.Marshal(entries)
@@ -159,13 +190,35 @@ func setHarnessChoiceMetadata(ctx context.Context, executor yourbatis.Executor, 
 }
 
 func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent) ([]SessionEvent, error) {
+	if event.ToolUseID == nil {
+		return nil, ErrSessionToolUseNotPending
+	}
+	requestedThreadID := ""
+	if event.ThreadExternalID != nil {
+		requestedThreadID = *event.ThreadExternalID
+	}
+	providerCallID, targetThreadID, err := maevents.PendingToolTarget(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, requestedThreadID, *event.ToolUseID)
+	if err != nil {
+		return nil, err
+	}
+	if providerCallID == "" {
+		return nil, ErrSessionToolUseNotPending
+	}
 	ref := harnessTurnRef(session, "")
+	isChild := targetThreadID != primary.ExternalID
+	if isChild {
+		threadRow, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, targetThreadID)
+		if err != nil {
+			return nil, mapNoRows(err)
+		}
+		ref.ThreadUUID = threadRow.UUID
+	}
 	mapper := NewCloudHarnessMapper(executor)
 	row, found, err := mapper.LockWaitingChoice(ctx, ref)
 	if err != nil {
 		return nil, err
 	}
-	if !found || row.ToolUUID == nil || event.ToolUseID == nil {
+	if !found || row.ToolUUID == nil {
 		return nil, ErrSessionToolUseNotPending
 	}
 	ref = row.reference(ref)
@@ -173,12 +226,8 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	if err != nil {
 		return nil, err
 	}
-	providerCallID, err := maevents.PendingToolProviderCallID(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, primary.ExternalID, *event.ToolUseID)
-	if err != nil {
-		return nil, err
-	}
 	index := slices.IndexFunc(batch, func(item harnessToolRow) bool { return item.CallID == providerCallID })
-	if providerCallID == "" || index < 0 {
+	if index < 0 {
 		return nil, ErrSessionToolUseNotPending
 	}
 	if event.EventType == "user.tool_confirmation" {
@@ -188,12 +237,19 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	} else if err := finishHarnessQuestion(ctx, executor, mapper, ref, &batch[index], event); err != nil {
 		return nil, err
 	}
+	if isChild {
+		event.ThreadExternalID = &targetThreadID
+	}
 	stillWaiting := slices.ContainsFunc(batch, func(item harnessToolRow) bool { return item.awaitsUserAction() })
-	metadata, err := maevents.SettlePendingToolRequest(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, primary.ExternalID, *event.ToolUseID)
+	metadata, err := maevents.SettlePendingToolRequest(worker.WorkerExternalMetadata, worker.ExternalID, primary.ExternalID, targetThreadID, *event.ToolUseID)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := NewCodeSessionMapper(executor).UpdateWorkerToolMetadata(ctx, session.WorkspaceUUID, worker.ExternalID, metadata, !stillWaiting); err != nil {
+	remainingPending, err := maevents.PendingToolEventIDs(metadata, primary.ExternalID, "")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := NewCodeSessionMapper(executor).UpdateWorkerToolMetadata(ctx, session.WorkspaceUUID, worker.ExternalID, metadata, !stillWaiting && len(remainingPending) == 0); err != nil {
 		return nil, err
 	}
 	worker.WorkerExternalMetadata = metadata
@@ -202,7 +258,7 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	nextTaskUUID, nextToolUUID, nextKind, _ := nextBatchTask(batch, batch[len(batch)-1].UUID)
 	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
-		if err := appendToolBatchResultsTx(ctx, executor, harnessRootKey(ref), row.UUID, batch); err != nil {
+		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(ref), row.UUID, batch); err != nil {
 			return nil, err
 		}
 		if err := requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
@@ -223,9 +279,16 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	running := event
 	running.UUID = uuid.NewString()
-	running.EventType = "session.status_running"
-	running.ExternalID = derivedStatusEventID(event.ExternalID, running.EventType)
 	running.Payload = nil
+	if isChild {
+		running.EventType = "session.thread_status_running"
+		running.StatusThreadID = targetThreadID
+		running.ThreadExternalID = nil
+		running.ExternalID = derivedStatusEventID(event.ExternalID, running.EventType)
+	} else {
+		running.EventType = "session.status_running"
+		running.ExternalID = derivedStatusEventID(event.ExternalID, running.EventType)
+	}
 	status, err := sessionStatusEventsTx(ctx, executor, session, primary, worker, running)
 	return append([]SessionEvent{event}, status...), err
 }

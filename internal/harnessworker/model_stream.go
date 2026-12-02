@@ -283,12 +283,15 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 	stepErr := stepClaimedTask(ctx, task, inputs...)
 	var finishErr error
 	if !finalized {
-		if attempted {
+		if attempted && ctx.Err() == nil {
 			if facts.ErrorType == "" {
 				facts.ErrorType = "invalid_response"
 			}
 			finishErr = events.finishAndWait(codesessions.HarnessModelFinal{Facts: facts})
 		} else {
+			if ctx.Err() != nil {
+				events.cancelEvents()
+			}
 			_ = events.writer.Close()
 			finishErr = <-events.done
 		}

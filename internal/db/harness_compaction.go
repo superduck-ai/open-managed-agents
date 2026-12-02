@@ -116,7 +116,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 		if err := mapper.RevokeModelLease(ctx, lease); err != nil {
 			return nil, err
 		}
-		settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, "retries_exhausted")
+		settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, "retries_exhausted", time.Time{})
 		return append(stored, settled...), err
 	}
 	if completion == nil || completion.CompactionSummary == "" || row.TaskUUID == nil {
@@ -158,7 +158,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 	if err := mapper.RevokeModelLease(ctx, lease); err != nil {
 		return nil, err
 	}
-	settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, "end_turn")
+	settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, "end_turn", time.Time{})
 	return append(stored, settled...), err
 }
 

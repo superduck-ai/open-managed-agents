@@ -847,6 +847,7 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 		}
 		changes.Events = result.Events
 		changes.SettledInputEventIDs = result.SettledInputEventIDs
+		changes.HarnessControlSignals = result.HarnessControlSignals
 		if result.SessionTerminated {
 			removal := SessionRemoval{Session: session}
 			if txErr := d.retireSessionWorkersTx(ctx, executor, &removal); txErr != nil {

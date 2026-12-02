@@ -71,6 +71,11 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 		facts = codesessions.HarnessModelFacts{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}
 	}
 	if err := errors.Join(modelErr, events.capture.open(), factsErr); err != nil {
+		if ctx.Err() != nil {
+			events.cancelEvents()
+			_ = events.writer.Close()
+			return fmt.Errorf("harness compaction stream: %w", errors.Join(err, <-events.done))
+		}
 		if facts.ErrorType == "" {
 			facts.ErrorType = "invalid_response"
 		}

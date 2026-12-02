@@ -82,18 +82,23 @@ func publishDelivery(ctx context.Context, js jetstream.JetStream, envelope deliv
 	if err := envelope.validate(); err != nil {
 		return err
 	}
-	payload, err := marshalDelivery(envelope)
+	payload, err := marshalJSONPayload(envelope)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	subject := turnSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
 	messageID := envelope.Turn.UUID
 	if kind := envelope.resumeKind(); kind != "" {
 		subject = resumeSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
 		messageID = kind + ":" + messageID
 	}
+	return publishWithDedup(ctx, js, subject, payload, messageID)
+}
+
+func publishWithDedup(ctx context.Context, js jetstream.JetStream, subject string, payload []byte, messageID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var err error
 	for attempt := range publishDupRetryAttempt {
 		_, err = js.Publish(ctx, subject, payload, jetstream.WithMsgID(messageID))
 		if !isDuplicateInProcessError(err) || attempt == publishDupRetryAttempt-1 {
@@ -113,11 +118,11 @@ func isDuplicateInProcessError(err error) bool {
 	return ok && apiErr.ErrorCode == natsErrDupInProcess
 }
 
-func marshalDelivery(envelope deliveryEnvelope) ([]byte, error) {
+func marshalJSONPayload(value any) ([]byte, error) {
 	var buf bytes.Buffer
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(envelope); err != nil {
+	if err := encoder.Encode(value); err != nil {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil

@@ -260,3 +260,52 @@ func TestHarnessCompactionBindings(t *testing.T) {
 		wantSQLFragments:  []string{"'task_kind', 'compaction'", "'tool_uuid', NULL", "'compact_continue', true", "'resume_input_kind', CAST($3 AS text)", "execution->>'state' = $7"},
 	})
 }
+
+func TestHarnessToolEventMapperBindings(t *testing.T) {
+	ref := HarnessTurnRef{UUID: "turn", OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session", ThreadUUID: "thread"}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperFindCurrentTurnStatement,
+		bound:             buildCloudHarnessMapperFindCurrentTurn(yourbatis.DialectPostgres, ref),
+		wantID:            "CloudHarnessMapper.FindCurrentTurn",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID"},
+		wantSQLFragments:  []string{"FROM harness_thread_state", "session_uuid = $1", "thread_uuid = $2", "resume_input_kind", "wake_pending"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperParkWaitingSubagentStatement,
+		bound: buildCloudHarnessMapperParkWaitingSubagent(yourbatis.DialectPostgres, harnessResumeWaitingParams{
+			Ref: ref, FromState: HarnessWaitingTool, ResumeKind: HarnessToolResult, TaskUUID: "sub-task", ToolUUID: "sub-tool", Kind: HarnessSubagentTask, InputUUID: "tool-1",
+		}),
+		wantID:   "CloudHarnessMapper.ParkWaitingSubagent",
+		wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{
+			"params.Kind", "params.TaskUUID", "params.ToolUUID", "params.InputUUID", "params.ResumeKind",
+			"params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.FromState",
+		},
+		wantSQLFragments: []string{"execution - 'wake_pending'", "'state', 'waiting_subagent'", "execution->>'state' = $9"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperFindToolEventScopeStatement,
+		bound:             buildCloudHarnessMapperFindToolEventScope(yourbatis.DialectPostgres, "org", "workspace", "code", "root"),
+		wantID:            "CloudHarnessMapper.FindToolEventScope",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"threadID", "threadID", "organizationUUID", "workspaceUUID", "codeSessionUUID", "threadID"},
+		wantSQLFragments:  []string{"FROM code_sessions cs", "JOIN sessions s", "s.execution_runtime = 'cloud_harness'", "COALESCE(st.uuid, s.uuid) AS thread_uuid"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxToolCallMapperFindByUUIDStatement,
+		bound:             buildSandboxToolCallMapperFindByUUID(yourbatis.DialectPostgres, "org", "workspace", "call"),
+		wantID:            "SandboxToolCallMapper.FindByUUID",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "callUUID"},
+		wantSQLFragments:  []string{"FROM sandbox_tool_calls", "organization_uuid = $1", "workspace_uuid = $2", "uuid = $3"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         codeSessionMapperFindScopedByUUIDStatement,
+		bound:             buildCodeSessionMapperFindScopedByUUID(yourbatis.DialectPostgres, "org", "workspace", "code"),
+		wantID:            "CodeSessionMapper.FindScopedByUUID",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionUUID"},
+		wantSQLFragments:  []string{"FROM code_sessions", "organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "deleted_at IS NULL"},
+	})
+}

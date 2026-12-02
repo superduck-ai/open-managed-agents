@@ -11,33 +11,41 @@ import (
 )
 
 const (
-	TurnsStreamName        = "OMA_HARNESS_TURNS"
-	TurnsConsumerName      = "oma_harness_turns"
-	ResumesStreamName      = "OMA_HARNESS_RESUMES"
-	ResumesConsumerName    = "oma_harness_resumes"
-	turnsSubjectPrefix     = "oma.harness.turns.v1."
-	resumesSubjectPrefix   = "oma.harness.resumes.v1."
-	turnsWildcardSubject   = turnsSubjectPrefix + ">"
-	resumesWildcardSubject = resumesSubjectPrefix + ">"
-	maxDeliveryMessageSize = 1 << 20
+	TurnsStreamName          = "OMA_HARNESS_TURNS"
+	TurnsConsumerName        = "oma_harness_turns"
+	ResumesStreamName        = "OMA_HARNESS_RESUMES"
+	ResumesConsumerName      = "oma_harness_resumes"
+	ToolEventsStreamName     = "OMA_HARNESS_TOOL_EVENTS"
+	ToolEventsConsumerName   = "oma_harness_tool_events"
+	turnsSubjectPrefix       = "oma.harness.turns.v1."
+	resumesSubjectPrefix     = "oma.harness.resumes.v1."
+	toolEventsSubjectPrefix  = "oma.harness.tool_events.v1."
+	turnsWildcardSubject     = turnsSubjectPrefix + ">"
+	resumesWildcardSubject   = resumesSubjectPrefix + ">"
+	toolEventsTerminalFilter = toolEventsSubjectPrefix + "*.*.*.terminal"
+	maxDeliveryMessageSize   = 1 << 20
+	maxToolEventMessageSize  = 64 << 10
 )
 
 type Queue struct {
-	conn    *nats.Conn
-	js      jetstream.JetStream
-	turns   jetstream.Consumer
-	resumes jetstream.Consumer
+	conn       *nats.Conn
+	js         jetstream.JetStream
+	turns      jetstream.Consumer
+	resumes    jetstream.Consumer
+	toolEvents jetstream.Consumer
 }
 
 type channelSpec struct {
-	stream   string
-	subject  string
-	consumer string
+	stream     string
+	subject    string
+	consumer   string
+	maxMsgSize int32
 }
 
 var (
-	turnsChannelSpec   = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, consumer: TurnsConsumerName}
-	resumesChannelSpec = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, consumer: ResumesConsumerName}
+	turnsChannelSpec      = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, consumer: TurnsConsumerName, maxMsgSize: maxDeliveryMessageSize}
+	resumesChannelSpec    = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, consumer: ResumesConsumerName, maxMsgSize: maxDeliveryMessageSize}
+	toolEventsChannelSpec = channelSpec{stream: ToolEventsStreamName, subject: toolEventsTerminalFilter, consumer: ToolEventsConsumerName, maxMsgSize: maxToolEventMessageSize}
 )
 
 func turnSubject(sessionUUID, threadUUID string) string {
@@ -46,6 +54,10 @@ func turnSubject(sessionUUID, threadUUID string) string {
 
 func resumeSubject(sessionUUID, threadUUID string) string {
 	return resumesSubjectPrefix + sessionUUID + "." + threadUUID
+}
+
+func toolEventSubject(sessionUUID, threadUUID, callUUID, kind string) string {
+	return toolEventsSubjectPrefix + sessionUUID + "." + threadUUID + "." + callUUID + "." + kind
 }
 
 func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue, error) {
@@ -61,14 +73,18 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
-	return &Queue{conn: connection, js: js, turns: turns, resumes: resumes}, nil
+	toolEvents, err := provisionChannel(ctx, js, toolEventsChannelSpec, replicas)
+	if err != nil {
+		return nil, err
+	}
+	return &Queue{conn: connection, js: js, turns: turns, resumes: resumes, toolEvents: toolEvents}, nil
 }
 
 func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelSpec, replicas int) (jetstream.Consumer, error) {
 	_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name: spec.stream, Subjects: []string{spec.subject}, Retention: jetstream.WorkQueuePolicy,
 		Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, Replicas: replicas,
-		MaxBytes: 64 << 20, MaxMsgSize: maxDeliveryMessageSize, Duplicates: time.Hour,
+		MaxBytes: 64 << 20, MaxMsgSize: spec.maxMsgSize, Duplicates: time.Hour,
 	})
 	if err != nil {
 		return nil, err
@@ -102,6 +118,7 @@ func (q *Queue) PurgeSession(ctx context.Context, sessionUUID string) error {
 	return q.purgeTargets(ctx,
 		purgeTarget{TurnsStreamName, turnsSubjectPrefix + sessionUUID + ".>"},
 		purgeTarget{ResumesStreamName, resumesSubjectPrefix + sessionUUID + ".>"},
+		purgeTarget{ToolEventsStreamName, toolEventsSubjectPrefix + sessionUUID + ".>"},
 	)
 }
 
@@ -112,6 +129,7 @@ func (q *Queue) PurgeThread(ctx context.Context, sessionUUID, threadUUID string)
 	return q.purgeTargets(ctx,
 		purgeTarget{TurnsStreamName, turnSubject(sessionUUID, threadUUID)},
 		purgeTarget{ResumesStreamName, resumeSubject(sessionUUID, threadUUID)},
+		purgeTarget{ToolEventsStreamName, toolEventsSubjectPrefix + sessionUUID + "." + threadUUID + ".>"},
 	)
 }
 

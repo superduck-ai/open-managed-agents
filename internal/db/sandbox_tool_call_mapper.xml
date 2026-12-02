@@ -69,6 +69,9 @@
  WHERE <include refid="scope"/> AND code_session_uuid = (SELECT uuid FROM code_sessions WHERE external_id = #{scope.CodeSessionID} AND organization_uuid = #{scope.OrganizationUUID} AND workspace_uuid = #{scope.WorkspaceUUID})
  AND thread_id = #{scope.ThreadID} AND external_id = #{scope.CallID}
  </select>
+ <select id="FindByUUID" result="optional" resultType="sandboxToolCallRow">
+ SELECT <include refid="columns"/> FROM sandbox_tool_calls WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{callUUID}
+ </select>
  <select id="Lock" result="optional" resultType="sandboxToolCallRow">
  SELECT <include refid="columns"/> FROM sandbox_tool_calls WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{callUUID} FOR UPDATE
  </select>

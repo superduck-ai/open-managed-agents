@@ -270,19 +270,23 @@ func (h *Handler) completeHarnessTool(ctx context.Context, scope db.SandboxToolC
 	if err != nil {
 		return err
 	}
-	threadID := scope.ThreadID
-	if threadID == "root" {
-		threadID = ""
-	}
-	payload, err := json.Marshal(harnessToolResultEvent{
-		ID:   stablePublicEventID(scope.CodeSessionID, tool.UUID+":result"),
-		Type: "agent.tool_result", ToolUseID: maevents.ToolUseEventID(scope.CodeSessionID, tool.CallID, threadID), OwnerThreadID: threadID,
-		Content: []ModelRequestContent{{Type: "text", Text: &result.Text}}, IsError: result.Failed, ProcessedAt: time.Now().UTC(),
-	})
+	payload, err := marshalHarnessToolResultPayload(scope.CodeSessionID, scope.ThreadID, tool, result)
 	if err != nil {
 		return err
 	}
 	return sink.PublishHarnessToolResult(ctx, code, lease, tool.UUID, result, payload)
+}
+
+func marshalHarnessToolResultPayload(codeSessionID, scopeThreadID string, tool db.HarnessTool, result sessioncontract.HarnessToolResult) (json.RawMessage, error) {
+	threadID := scopeThreadID
+	if threadID == "root" {
+		threadID = ""
+	}
+	return json.Marshal(harnessToolResultEvent{
+		ID:   stablePublicEventID(codeSessionID, tool.UUID+":result"),
+		Type: "agent.tool_result", ToolUseID: maevents.ToolUseEventID(codeSessionID, tool.CallID, threadID), OwnerThreadID: threadID,
+		Content: []ModelRequestContent{{Type: "text", Text: &result.Text}}, IsError: result.Failed, ProcessedAt: time.Now().UTC(),
+	})
 }
 
 func (h *Handler) harnessToolOutcome(ctx context.Context, code db.CodeSession, scope db.SandboxToolCallScope, tool db.HarnessTool) (sessioncontract.HarnessToolResult, error) {

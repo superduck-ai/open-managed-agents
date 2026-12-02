@@ -56,6 +56,16 @@ func (s *Service) WithHarnessControlPublisher(publish func(context.Context, db.H
 	return s
 }
 
+func (s *Service) WithHarnessToolEventPublisher(publish func(context.Context, db.HarnessToolEvent) error) *Service {
+	s.harnessToolEventPublisher = publish
+	return s
+}
+
+func (s *Service) WithHarnessToolEventConsumer(consume HarnessToolEventConsumer) *Service {
+	s.harnessToolEventConsumer = consume
+	return s
+}
+
 func (s *Service) PublishHarnessControl(ctx context.Context, signal db.HarnessControlSignal) {
 	if s == nil || s.harnessControlPublisher == nil || signal.SessionUUID == "" || signal.Action == "" {
 		return

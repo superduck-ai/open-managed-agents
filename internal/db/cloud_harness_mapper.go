@@ -21,6 +21,8 @@ type harnessTurnRow struct {
 	ParentTurnUUID      *string `db:"parent_turn_uuid"`
 	DelegationToolUUID  *string `db:"delegation_tool_uuid"`
 	ResumeInputUUID     *string `db:"resume_input_uuid"`
+	ResumeInputKind     string  `db:"resume_input_kind"`
+	WakePending         bool    `db:"wake_pending"`
 	CompactAfterTools   bool    `db:"compact_after_tools"`
 	PreCompactionTokens int64   `db:"pre_compaction_tokens"`
 	Compactions         int     `db:"compactions"`
@@ -141,17 +143,27 @@ type harnessCompactionContinueParams struct {
 	TaskUUID string
 }
 
+type harnessToolEventScopeRow struct {
+	SessionUUID           string `db:"session_uuid"`
+	SessionExternalID     string `db:"session_external_id"`
+	CodeSessionExternalID string `db:"code_session_external_id"`
+	ThreadUUID            string `db:"thread_uuid"`
+}
+
 type CloudHarnessMapper interface {
 	CreateForInput(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, error)
 	InterruptTurn(ctx context.Context, params harnessInterruptParams) (int64, error)
 	Find(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
+	FindCurrentTurn(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	Lock(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	LockCurrentTurn(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	ListActiveChildTurns(ctx context.Context, sessionUUID string) ([]harnessTurnRow, error)
 	LockWaitingChoice(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	FindResumeWork(ctx context.Context, ref HarnessTurnRef, kind string) (harnessTurnRow, bool, error)
 	ResumeWaitingTools(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
+	ParkWaitingSubagent(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
 	ResumeWaitingCompaction(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
+	FindToolEventScope(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID, threadID string) (harnessToolEventScopeRow, bool, error)
 	ParkTool(ctx context.Context, params harnessLeaseParams, toolUUID string) (int64, error)
 	ListReadyInputs(ctx context.Context, limit int) ([]harnessWakeRow, error)
 	MarkInputPublished(ctx context.Context, ref HarnessTurnRef, inputUUID string) error

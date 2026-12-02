@@ -42,18 +42,19 @@ sequenceDiagram
 
 Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目录与 Memory 目录的顺序组装 system 文本。每次模型请求另附当前时间提醒。每次模型请求按实际选中的模型查询所属组织的模型目录。首轮、工具续跑和子 Agent 请求都将配置的 `max_output_tokens` 传给 Fantasy。模型未配置该字段时使用 16,384 token。规则按 Harness 的工具与线程能力调整，详见 [Agent 分层系统提示词](agent-system-prompt.md)。
 
-版本 5 的新投递拆分为两个独立 JetStream WorkQueue Stream，均使用按 `(session_uuid, thread_uuid)` 组织的动态 Subject 与单个通配符共享 durable pull consumer：
+版本 5 的新投递与异步工具回传拆分为三个独立 JetStream WorkQueue Stream，均使用按 `(session_uuid, thread_uuid)` 组织的动态 Subject 与单个通配符共享 durable pull consumer：
 
 - **`OMA_HARNESS_TURNS`**（`oma.harness.turns.v1.<session_uuid>.<thread_uuid>`，共享 consumer `oma_harness_turns` 过滤 `oma.harness.turns.v1.>`）：承载新会话轮次（`user_input`，包括根线程用户输入与子线程委派轮次）；`Nats-Msg-Id` 为 `turn_uuid`（根线程为 `user.message` UUID，子线程为 `delegation_tool_uuid`）。
 - **`OMA_HARNESS_RESUMES`**（`oma.harness.resumes.v1.<session_uuid>.<thread_uuid>`，共享 consumer `oma_harness_resumes` 过滤 `oma.harness.resumes.v1.>`）：承载选择/审批响应（`choice_response:<event_uuid>`）、异步工具完成（`tool_result:<tool_uuid>`）和子 Agent 批次回流（`subagent_result:<delegation_tool_uuid>`）恢复引用。
+- **`OMA_HARNESS_TOOL_EVENTS`**（`oma.harness.tool_events.v1.<session_uuid>.<thread_uuid>.<call_uuid>.<kind>`，Stream 与共享 consumer `oma_harness_tool_events` 仅过滤 `oma.harness.tool_events.v1.*.*.*.terminal`）：承载沙箱工具调用的持久化终态事件（单消息上限 64 KiB，`Nats-Msg-Id` 为 `tool_event:<call_uuid>:terminal`；大结果仍通过 `event_payload_blobs` / MinIO 引用还原）。同一命名空间下未来的 `...<call_uuid>.delta` 增量输出不命中该 Stream filter，直接走零落盘 Core NATS。
 
-各类投递都带组织、工作区、会话与线程范围。单条输入事件及子 Agent 委派提示词上限为 512 KiB（超过 32 KiB 持久化阈值时自动经 `event_payload_blobs` 外置并在入队前还原），对应两条 Stream 单消息上限均为 1 MiB。
+各类投递都带组织、工作区、会话与线程范围。单条输入事件及子 Agent 委派提示词上限为 512 KiB（超过 32 KiB 持久化阈值时自动经 `event_payload_blobs` 外置并在入队前还原），`OMA_HARNESS_TURNS` 与 `OMA_HARNESS_RESUMES` 单消息上限均为 1 MiB。
 
 Session API 在同一个事务中写入公开用户事件和内部 `harness_turns` 记录（子线程委派时在同一事务写入 `harness_turns` 并记录 `parent_turn_uuid` 与 `delegation_tool_uuid`）。`harness_turns` 按 `(session_uuid, thread_uuid)` 充当单在途队头闸门：只有当前线程无活跃回合（不含 `pending`、`running`、`waiting_choice`、`waiting_tool`、`waiting_subagent`）且本条为该线程队首未发布记录时，才发布到 `OMA_HARNESS_TURNS` 并记录 `published_at`。Session 激活时持有 Session 与 Code Session 行锁，只发布各线程的队首待派发回合，取得 PubAck 后切换到 active。active Session 的 Events API 在提交后检查新记录是否满足队头闸门；满足时立即发布并等待 PubAck（发布失败返回 503，客户端复用 `Idempotency-Key` 重试），前面已有活跃或排队回合时直接落库返回、不提前发往 NATS。当活跃回合进入终态（`completed`、`failed`、`interrupted`）或在排队阶段被取消时，事务原子删除对应 `harness_turns` 行，并立即触发维护循环派发同线程下一条队首回合；1 秒维护循环同时兜底补发崩溃遗漏的队首回合与待恢复唤醒。
 
 Worker 领取时锁定 `harness_thread_state` 对应 `(session_uuid, thread_uuid)` 的线程回合。`execution_input_uuid` 指向当前线程轮次 ID，`execution` 记录回合状态、当前阶段、租约、重试次数和恢复输入的身份（子线程同时携带 `parent_turn_uuid` 与 `delegation_tool_uuid`）。没有活跃回合时，Worker 只为该线程 `harness_turns` 的队首创建回合，并在同一事务中将记录转为 `claimed`。迁移 `00187` 将 Cloud Harness 执行租约下沉到 `harness_thread_state`（`lease_token_hash`、`lease_expires_at`、`worker_epoch`），领取时递增该线程独立的 `worker_epoch` 并签发仅绑定 `(session_uuid, thread_uuid, turn_uuid, worker_epoch)` 的短期 Bearer Token，不再争用 `code_sessions` 单租约；有效租约内才允许确认输入、发起模型请求、提交事件流、读取技能与调用沙箱工具。
 
-`harness_turns` 通过 `(session_uuid, thread_uuid)` 关联会话与线程，复用公开事件 UUID（或子线程 `delegation_tool_uuid`）作为 `turn_uuid` 和 JetStream 去重键。`input_message` 保存正文和可选 metadata，外置内容沿用已有对象引用。队列按数据库内部 `id` 排序，PubAck 更新 `published_at`，状态为 `queued` 或 `claimed`；领取前取消或回合终态结算时直接删除对应行，保持热表极薄。已取消或已结算的重复投递查不到记录时由 Worker 直接确认。迁移 `00178` 最初建立 `harness_inputs`，迁移 `00186` 将其重命名为 `harness_turns`、补充 `thread_uuid` 列并清理已取消/已终态历史行，迁移 `00187` 增加 `parent_turn_uuid` / `delegation_tool_uuid` 与按线程租约列并放开子线程 `harness_thread_execution_check`。删除会话时同步清理 `harness_turns`。归档或删除整个会话，或归档最后一个存活线程使会话终止时，按 `oma.harness.{turns,resumes}.v1.<session_uuid>.>` 清空该会话的 JetStream 残留消息；归档空闲子线程时仅删除该子线程的 `harness_turns` 行并按 `oma.harness.{turns,resumes}.v1.<session_uuid>.<thread_uuid>` 清空该子线程残留消息，只要会话仍然存活，根线程和其他线程已发布的 Turns 与 Resumes 都能继续消费。
+`harness_turns` 通过 `(session_uuid, thread_uuid)` 关联会话与线程，复用公开事件 UUID（或子线程 `delegation_tool_uuid`）作为 `turn_uuid` 和 JetStream 去重键。`input_message` 保存正文和可选 metadata，外置内容沿用已有对象引用。队列按数据库内部 `id` 排序，PubAck 更新 `published_at`，状态为 `queued` 或 `claimed`；领取前取消或回合终态结算时直接删除对应行，保持热表极薄。已取消或已结算的重复投递查不到记录时由 Worker 直接确认。迁移 `00178` 最初建立 `harness_inputs`，迁移 `00186` 将其重命名为 `harness_turns`、补充 `thread_uuid` 列并清理已取消/已终态历史行，迁移 `00187` 增加 `parent_turn_uuid` / `delegation_tool_uuid` 与按线程租约列并放开子线程 `harness_thread_execution_check`。删除会话时同步清理 `harness_turns`。归档或删除整个会话，或归档最后一个存活线程使会话终止时，按 `oma.harness.{turns,resumes,tool_events}.v1.<session_uuid>.>` 清空该会话的 JetStream 残留消息；归档空闲子线程时仅删除该子线程的 `harness_turns` 行并按 `oma.harness.{turns,resumes}.v1.<session_uuid>.<thread_uuid>` 与 `oma.harness.tool_events.v1.<session_uuid>.<thread_uuid>.>` 清空该子线程残留消息，只要会话仍然存活，根线程和其他线程已发布的 Turns、Resumes 与 Tool Events 都能继续消费。
 
 服务端接受输入时返回并实时发布 `processed_at=null` 的接收回执。Worker 发起首个模型请求时，模型网关在现有启动事务中为同一条用户事件写入 `processed_at` 并记录模型开始。两条事件共用本次启动时间，提交后按用户输入确认、模型开始的顺序发布。模型重试沿用首次确认时间。
 
@@ -94,34 +95,49 @@ Cloud Harness 与 Brain 共用 Bash、Read、Write、Edit、Grep、Glob 的工�
 
 模型请求不再设置 `disable_parallel_tool_use`。模型完成时，网关在同一个事务内写入助手历史行与对应批次的全部 `harness_tool_calls` 记录，并将回合推进到首个待执行工具（或 `waiting_choice`）。当前 Worker 用每个调用各自稳定的工具 UUID 依次执行批次中的工具，单次工具结算后若同批次还有未完成工具则直接推进到下一个工具任务，直到批次全部完成后再进入下一次模型调用。沙箱结果未知时，向模型返回失败结果。重投按当前检查点复用原沙箱调用，不会重复执行已完成的前序工具。
 
-沙箱调用提交后给现有等待接口最多 1 秒。已完成的调用由当前 Worker 保存结果并推进同批次下一个工具或下一次模型调用。超时未完成时，PG 持久化 `waiting_tool` 和恢复输入 UUID、撤销租约，Worker 确认并结束当前投递。沙箱调用进入终态时，API 立即唤醒输入维护循环检查已结算的沙箱调用，等待 JetStream PubAck 后清除待发布标记；维护循环仍保留每秒定时扫描作为兜底，用于处理在挂起之前完成的竞态、瞬时发布失败重试以及已提交的选择响应补发。
+沙箱调用提交后给现有等待接口最多 1 秒。已完成的调用由当前 Worker 保存结果并推进同批次下一个工具或下一次模型调用。超时未完成时，PG 持久化 `waiting_tool` 和恢复输入 UUID、撤销租约，Worker 确认并结束当前投递。
 
-恢复 Worker 从 PostgreSQL 读取当前阶段和该助手消息批次的全部工具结果，按原调用顺序将所有 `ToolResult` 合入下一次模型请求（由 Fantasy 归并到同一条 Anthropic `user` 消息的 `tool_result` 块中）。公开工具结果及下一阶段引用在同一事务提交。模型成功时，以各工具稳定的 `<tool_uuid>:result` 标识把批次全部结果和新的助手消息一起写入历史。模型继续执行后，唤醒输入仍能定位当前回合及最新阶段。每个主回合及每次子线程委派在已执行工具数达到 16 后不再提供工具。
+沙箱调用进入终态（`succeeded`、`failed`、`cancelled`、`expired`、`lost`）时，OMA 沙箱网关在 PG 提交后继续发布 Core NATS `oma.tc.<call_uuid>.done`（供 DSH Brain 长轮询及 Cloud Harness 1 秒短等待即时唤醒），并对 `cloud_harness` 会话向 `OMA_HARNESS_TOOL_EVENTS` 发布轻量终态引用事件（不修改 Rust Sandbox Manager，沙箱仍不直连 NATS，且不增加 PG 表结构迁移）。`oma-server` 内置的 `oma_harness_tool_events` 消费者（有限并发拉取）收到事件后按当前 `harness_thread_state` 幂等分支：
+
+- **原 Worker 仍在 1 秒短等待内（`state = 'running'` 且匹配 `tool_uuid`）**：`NakWithDelay` 短延迟退避重试，待原 Worker 直接完成或挂起后再收敛。
+- **回合已挂起等待该工具（`state = 'waiting_tool'` 且匹配 `tool_uuid`）**：消费者还原结果（含超过 32 KiB 的 MinIO 对象与 SHA-256 校验），在单个 PG 事务内写入 `harness_tool_calls` 结果、提交公开 `agent.tool_result` 并推进批次下一阶段（`model`、同批次下一个 `tool`、`compaction` 或无唤醒的 `waiting_subagent`）；事务提交后立即通过 SSE / Webhook 广播公开 `agent.tool_result`（无需等待 Worker 醒来），并在需要续跑时向 `OMA_HARNESS_RESUMES` 发布 `tool_result:<tool_uuid>` 并清除 `wake_pending`，最后 `DoubleAck` 本条工具事件。
+- **已结算但 `OMA_HARNESS_RESUMES` 尚未发布（`state = 'pending'` 且 `wake_pending = true`）**：跳过写库与重复 SSE，仅重试发布 `OMA_HARNESS_RESUMES` 并确认。
+- **已由原 Worker 结算、已中断或已不匹配**：直接 `DoubleAck`。
+
+`OMA_HARNESS_TOOL_EVENTS` 发布失败时降级唤醒本地输入维护循环；1 秒定时维护循环继续保留作为崩溃兜底，处理 PG 提交后进程崩溃遗漏的工具事件、待发布恢复消息以及选择响应补发。
+
+恢复 Worker 领取 `OMA_HARNESS_RESUMES`（`tool_result`）后直接进入已推进的下一阶段（如 `model`、同批次下一个 `tool` 或 `compaction`），免去挂起恢复后再次 `POST .../tools/{task}/result` 的额外往返，并从 PostgreSQL 读取该助手消息批次的全部工具结果按原调用顺序合入下一次模型请求（由 Fantasy 归并到同一条 Anthropic `user` 消息的 `tool_result` 块中）。模型成功时，以各工具稳定的 `<tool_uuid>:result` 标识把批次全部结果和新的助手消息一起写入历史。模型继续执行后，唤醒输入仍能定位当前回合及最新阶段。每个主回合及每次子线程委派在已执行工具数达到 16 后不再提供工具。
 
 Harness 在沙箱结果适配层沿用 DSH Brain 的 Bash 输出规则。执行成功、stderr 为空且文本块与 `structuredContent` 一致时，公开 `agent.tool_result` 和下一次模型请求共用原样 stdout，包括末尾换行和空输出。失败、stderr、截断或摘要不一致时，保留沙箱返回的诊断文本。
 
 ```mermaid
 sequenceDiagram
-    participant N as JetStream
+    participant N as OMA_HARNESS_TURNS / RESUMES
+    participant E as OMA_HARNESS_TOOL_EVENTS
     participant W as Worker
     participant P as PostgreSQL
     participant S as Sandbox Runner
-    participant A as OMA API
+    participant A as OMA API / Event Consumer
     N->>W: 用户输入
     W->>P: 提交模型结果并记录工具调用
     W->>S: 通过 OMA 网关提交工具
-    alt 工具很快完成
-        S-->>W: 通过 OMA 网关读取结果
-        W->>P: 保存结果并继续模型
-        W->>N: 确认输入
+    alt 工具 1 秒内完成
+        S-->>W: Core NATS 唤醒短等待并返回结果
+        W->>P: 保存结果并继续同批下一工具或模型
+        W->>N: DoubleAck
     else 工具仍在运行
-        W->>P: 挂起回合并撤销租约
-        W->>N: 确认输入并退出
-        S->>P: 通过 OMA 网关保存结果
-        A->>N: 发布工具结果输入
-        N->>W: 新进程领取结果
-        W->>P: 恢复回合并继续模型
-        W->>N: 确认结果输入
+        W->>P: ParkHarnessTool (state=waiting_tool) 并撤销租约
+        W->>N: DoubleAck 并释放容量
+        S->>A: PUT /v1/code/sandbox/tool-calls/{call_uuid}/result
+        A->>P: 落库终态（>32KiB 写 MinIO）
+        A->>E: Publish tool_event:<call_uuid>:terminal
+        E->>A: oma_harness_tool_events 消费者拉取
+        A->>P: 单事务写 harness_tool_calls + agent.tool_result + 推进到下一阶段
+        A-->>A: 立即广播 SSE / Webhook
+        A->>N: Publish OMA_HARNESS_RESUMES (tool_result:<tool_uuid>)
+        A->>E: DoubleAck
+        N->>W: 任意 Worker 直接领取下一阶段（model / next tool / compaction）
+        W->>N: DoubleAck
     end
 ```
 

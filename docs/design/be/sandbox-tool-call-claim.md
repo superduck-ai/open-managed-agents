@@ -22,7 +22,7 @@
 - 执行与连接解耦：DSH 断线或 owner 交接后，用原调用身份重新等待即可取得已落库的结果。
 - 取消显式化：取消有持久请求和沙箱确认，结果为 `cancelled` 或“已先完成”。
 - 沙箱主动通过 HTTP 长轮询领取调用，Go 不再连入沙箱。
-- Core NATS 只用于唤醒，消息可丢失，正确性以 PostgreSQL 为准；不使用 JetStream，沙箱不接入 NATS。
+- Core NATS 只用于 DSH Brain / Cloud Harness 短等待唤醒，消息可丢失，正确性以 PostgreSQL 为准；沙箱不接入 NATS。Cloud Harness 会话在 `sandbox_tool_calls` 进入终态后，额外由 OMA API 向 JetStream `OMA_HARNESS_TOOL_EVENTS`（`oma.harness.tool_events.v1.*.*.*.terminal`）发布轻量终态事件用于多实例无轮询结算，详见 [云端 Harness Worker](cloud-harness-worker.md#工具执行)。
 - 服务端只在能证明调用未执行或已有实际结果时写入确定终态；无法确认副作用时记为 `lost`。
 
 非目标：

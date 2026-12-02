@@ -247,6 +247,16 @@
           AND deleted_at IS NULL
     </select>
 
+    <select id="FindScopedByUUID" resultType="codeSessionRow">
+        SELECT
+        <include refid="columns"/>
+        FROM code_sessions
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{codeSessionUUID}
+          AND deleted_at IS NULL
+    </select>
+
     <select id="FindActiveForEnvironmentWork" resultType="codeSessionRow">
         SELECT
         <include refid="columns"/>

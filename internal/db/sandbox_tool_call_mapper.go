@@ -51,6 +51,7 @@ type SandboxToolCallMapper interface {
 	LockWorker(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	LockSandbox(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	Find(ctx context.Context, scope SandboxToolCallScope) (sandboxToolCallRow, bool, error)
+	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, callUUID string) (sandboxToolCallRow, bool, error)
 	Lock(ctx context.Context, organizationUUID, workspaceUUID, callUUID string) (sandboxToolCallRow, bool, error)
 	Insert(ctx context.Context, row sandboxToolCallRow) error
 	Update(ctx context.Context, row sandboxToolCallRow) error

@@ -122,32 +122,61 @@ func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurn
 }
 
 func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.CodeSession, lease db.HarnessTurnLease, taskUUID string, result sessioncontract.HarnessToolResult, payload json.RawMessage) error {
-	session, found, err := h.db.GetSessionByUUID(ctx, lease.Ref.WorkspaceUUID, lease.Ref.SessionUUID)
+	session, events, err := h.prepareHarnessToolResultEvents(ctx, codeSession, lease.Ref, payload)
 	if err != nil {
 		return err
-	}
-	if !found || session.OrganizationUUID != lease.Ref.OrganizationUUID {
-		return db.ErrNotFound
-	}
-	var events []db.SessionEvent
-	if len(payload) > 0 {
-		events, err = h.sessionEventsFromCodeSessionPayload(ctx, session, codeSession.ExternalID, payload, time.Now().UTC())
-		if err != nil {
-			return err
-		}
-		events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)
-		if err != nil {
-			return err
-		}
 	}
 	events, err = h.db.FinishHarnessTool(ctx, session.ExternalID, lease, taskUUID, result, events)
 	if err != nil {
 		return err
 	}
+	return h.fanoutHarnessToolResultEvents(ctx, session, events)
+}
+
+func (h *Handler) SettleWaitingHarnessTool(ctx context.Context, codeSession db.CodeSession, ref db.HarnessTurnRef, toolUUID string, result sessioncontract.HarnessToolResult, payload json.RawMessage) (db.HarnessToolEventSettlement, error) {
+	session, events, err := h.prepareHarnessToolResultEvents(ctx, codeSession, ref, payload)
+	if err != nil {
+		return db.HarnessToolEventSettlement{}, err
+	}
+	settlement, err := h.db.SettleWaitingHarnessTool(ctx, session.ExternalID, ref, toolUUID, result, events)
+	if err != nil {
+		return db.HarnessToolEventSettlement{}, err
+	}
+	if settlement.Status == db.HarnessToolEventSettled {
+		if err := h.fanoutHarnessToolResultEvents(ctx, session, settlement.Events); err != nil {
+			return db.HarnessToolEventSettlement{}, err
+		}
+	}
+	return settlement, nil
+}
+
+func (h *Handler) prepareHarnessToolResultEvents(ctx context.Context, codeSession db.CodeSession, ref db.HarnessTurnRef, payload json.RawMessage) (db.Session, []db.SessionEvent, error) {
+	session, found, err := h.db.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
+	if err != nil {
+		return db.Session{}, nil, err
+	}
+	if !found || session.OrganizationUUID != ref.OrganizationUUID {
+		return db.Session{}, nil, db.ErrNotFound
+	}
+	var events []db.SessionEvent
+	if len(payload) > 0 {
+		events, err = h.sessionEventsFromCodeSessionPayload(ctx, session, codeSession.ExternalID, payload, time.Now().UTC())
+		if err != nil {
+			return db.Session{}, nil, err
+		}
+		events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)
+		if err != nil {
+			return db.Session{}, nil, err
+		}
+	}
+	return session, events, nil
+}
+
+func (h *Handler) fanoutHarnessToolResultEvents(ctx context.Context, session db.Session, events []db.SessionEvent) error {
 	if len(events) == 0 {
 		return nil
 	}
-	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
+	events, err := h.eventPayloads.RestorePublicPage(ctx, events)
 	if err != nil {
 		return err
 	}

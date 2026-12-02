@@ -1,7 +1,6 @@
 package harnessworker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,16 +88,6 @@ func (e controlEnvelope) subject() string {
 	return controlSessionSubject(e.SessionUUID)
 }
 
-func marshalControl(envelope controlEnvelope) ([]byte, error) {
-	var buf bytes.Buffer
-	encoder := json.NewEncoder(&buf)
-	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(envelope); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
-}
-
 func decodeControl(data []byte) (controlEnvelope, error) {
 	var envelope controlEnvelope
 	if err := json.Unmarshal(data, &envelope); err != nil {
@@ -134,7 +123,7 @@ func (q *Queue) PublishControl(ctx context.Context, signal db.HarnessControlSign
 	if err := envelope.validate(); err != nil {
 		return err
 	}
-	payload, err := marshalControl(envelope)
+	payload, err := marshalJSONPayload(envelope)
 	if err != nil {
 		return err
 	}

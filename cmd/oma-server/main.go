@@ -128,6 +128,8 @@ func run(bootstrap *slog.Logger) (err error) {
 	var harnessSessionPurger func(context.Context, string) error
 	var harnessThreadPurger func(context.Context, string, string) error
 	var harnessControlPublisher func(context.Context, db.HarnessControlSignal) error
+	var harnessToolEventPublisher func(context.Context, db.HarnessToolEvent) error
+	var harnessToolEventConsumer codesessions.HarnessToolEventConsumer
 	if cfg.EnvironmentRunner.CloudHarness {
 		harnessQueue, err := harnessworker.Provision(ctx, natsConnection, cfg.NATS.WorkerEventStream.Replicas)
 		if err != nil {
@@ -137,6 +139,8 @@ func run(bootstrap *slog.Logger) (err error) {
 		harnessSessionPurger = harnessQueue.PurgeSession
 		harnessThreadPurger = harnessQueue.PurgeThread
 		harnessControlPublisher = harnessQueue.PublishControl
+		harnessToolEventPublisher = harnessQueue.PublishToolEvent
+		harnessToolEventConsumer = harnessQueue.ConsumeToolEvents
 	}
 	sessionEventBus, err := sessionfanout.NewNATS(ctx, natsConnection, logger.With("component", "session_event_bus"))
 	if err != nil {
@@ -270,42 +274,44 @@ func run(bootstrap *slog.Logger) (err error) {
 	defer stopReporter()
 
 	apiServer := api.NewServer(api.ServerDeps{
-		ToolCallNotifications:   natsConnection,
-		ToolCallContext:         ctx,
-		EvaluationRunner:        evaluationRunner,
-		SessionPorts:            sessionPortSettings,
-		SessionPortRegistry:     sessionPorts.Registry,
-		SessionPortRouter:       sessionPorts.Router,
-		InvitationJobs:          jobClient,
-		Prebuilds:               prebuilds,
-		SandboxLifecycle:        lifecycle,
-		Config:                  cfg,
-		DB:                      database,
-		Deployments:             deploymentStore,
-		WebhookEnqueuer:         webhookEnqueuer,
-		TelemetryExporter:       telemetryExporter,
-		ObjectStore:             objectStore,
-		Logger:                  logger,
-		PlatformStore:           platformSessions,
-		PlatformAuth:            platformAuthProvider,
-		CodeSessionCredentials:  codeRuntime.credentials,
-		BrainClaims:             codeRuntime.claims,
-		WebTools:                codeRuntime.web,
-		SandboxTimeoutExtender:  sandboxProvider,
-		SandboxProvisioner:      environmentRunner,
-		FilestoreCredentials:    filestoreCredentials,
-		FilestoreService:        filestoreService,
-		VaultSecrets:            vaultSecrets,
-		Redis:                   redisClient,
-		SessionEventBus:         sessionEventBus,
-		WorkerEventBroker:       workerEventBroker,
-		HarnessInputSender:      harnessInputSender,
-		HarnessSessionPurger:    harnessSessionPurger,
-		HarnessThreadPurger:     harnessThreadPurger,
-		HarnessControlPublisher: harnessControlPublisher,
-		TunnelBroker:            tunnelBroker,
-		TunnelPresence:          tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
-		WorkerEventAcks:         workerEventAcks,
+		ToolCallNotifications:     natsConnection,
+		ToolCallContext:           ctx,
+		EvaluationRunner:          evaluationRunner,
+		SessionPorts:              sessionPortSettings,
+		SessionPortRegistry:       sessionPorts.Registry,
+		SessionPortRouter:         sessionPorts.Router,
+		InvitationJobs:            jobClient,
+		Prebuilds:                 prebuilds,
+		SandboxLifecycle:          lifecycle,
+		Config:                    cfg,
+		DB:                        database,
+		Deployments:               deploymentStore,
+		WebhookEnqueuer:           webhookEnqueuer,
+		TelemetryExporter:         telemetryExporter,
+		ObjectStore:               objectStore,
+		Logger:                    logger,
+		PlatformStore:             platformSessions,
+		PlatformAuth:              platformAuthProvider,
+		CodeSessionCredentials:    codeRuntime.credentials,
+		BrainClaims:               codeRuntime.claims,
+		WebTools:                  codeRuntime.web,
+		SandboxTimeoutExtender:    sandboxProvider,
+		SandboxProvisioner:        environmentRunner,
+		FilestoreCredentials:      filestoreCredentials,
+		FilestoreService:          filestoreService,
+		VaultSecrets:              vaultSecrets,
+		Redis:                     redisClient,
+		SessionEventBus:           sessionEventBus,
+		WorkerEventBroker:         workerEventBroker,
+		HarnessInputSender:        harnessInputSender,
+		HarnessSessionPurger:      harnessSessionPurger,
+		HarnessThreadPurger:       harnessThreadPurger,
+		HarnessControlPublisher:   harnessControlPublisher,
+		HarnessToolEventPublisher: harnessToolEventPublisher,
+		HarnessToolEventConsumer:  harnessToolEventConsumer,
+		TunnelBroker:              tunnelBroker,
+		TunnelPresence:            tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
+		WorkerEventAcks:           workerEventAcks,
 	})
 	apiServer.RegisterSessionTitleWorker(workers, jobClient)
 	if err := jobClient.Start(ctx); err != nil {
@@ -438,10 +444,11 @@ func startStateMetrics(ctx context.Context, cfg config.Config, database *db.DB, 
 	streams := []string{workerevents.StreamName, webhooks.StreamName, tunnels.CommandStreamName, telemetryexport.StreamName}
 	consumers := []statemetrics.ConsumerTarget{{Stream: webhooks.StreamName, Consumer: webhooks.DeliveryConsumerName}}
 	if cfg.EnvironmentRunner.CloudHarness {
-		streams = append(streams, harnessworker.TurnsStreamName, harnessworker.ResumesStreamName)
+		streams = append(streams, harnessworker.TurnsStreamName, harnessworker.ResumesStreamName, harnessworker.ToolEventsStreamName)
 		consumers = append(consumers,
 			statemetrics.ConsumerTarget{Stream: harnessworker.TurnsStreamName, Consumer: harnessworker.TurnsConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ResumesStreamName, Consumer: harnessworker.ResumesConsumerName},
+			statemetrics.ConsumerTarget{Stream: harnessworker.ToolEventsStreamName, Consumer: harnessworker.ToolEventsConsumerName},
 		)
 	}
 	reporter, err := statemetrics.New(statemetrics.Dependencies{

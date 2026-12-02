@@ -203,6 +203,7 @@ type CodeSessionMapper interface {
 	FindVaultIDs(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionVaultIDsRow, bool, error)
 	FindByExternalID(ctx context.Context, codeSessionExternalID string) (codeSessionRow, bool, error)
 	FindScopedByExternalID(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) (codeSessionRow, bool, error)
+	FindScopedByUUID(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string) (codeSessionRow, bool, error)
 	FindActiveForEnvironmentWork(ctx context.Context, organizationUUID, workspaceUUID, environmentUUID, sessionUUID string) ([]codeSessionRow, error)
 	FindLatestBySessionExternalID(ctx context.Context, workspaceUUID, sessionExternalID string) (codeSessionRow, error)
 	ListSegmentsBySessionExternalID(ctx context.Context, workspaceUUID, sessionExternalID string) ([]codeSessionSegmentRow, error)

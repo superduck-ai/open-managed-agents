@@ -262,26 +262,8 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	if stillWaiting {
 		return choiceEvents, nil
 	}
-	nextTaskUUID, nextToolUUID, nextKind, _ := nextBatchTask(batch, batch[len(batch)-1].UUID)
-	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
-		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(ref), row.UUID, batch); err != nil {
-			return nil, err
-		}
-		if err := requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
-			Ref: ref, FromState: HarnessWaitingChoice, ResumeKind: HarnessChoiceResponse, TaskUUID: event.UUID, InputUUID: event.UUID,
-		})); err != nil {
-			return nil, err
-		}
-	} else {
-		if nextKind == HarnessModelTask {
-			nextTaskUUID = event.UUID
-		}
-		if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
-			Ref: ref, FromState: HarnessWaitingChoice, ResumeKind: HarnessChoiceResponse,
-			TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: event.UUID,
-		})); err != nil {
-			return nil, err
-		}
+	if err := resumeResolvedHarnessChoiceTx(ctx, executor, mapper, ref, row, batch, event.UUID); err != nil {
+		return nil, err
 	}
 	running := event
 	running.UUID = uuid.NewString()
@@ -297,6 +279,33 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	status, err := sessionStatusEventsTx(ctx, executor, session, primary, worker, running)
 	return append(choiceEvents, status...), err
+}
+
+func resumeResolvedHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, ref HarnessTurnRef, row harnessTurnRow, batch []harnessToolRow, eventUUID string) error {
+	if _, err := mapper.QueueBatchToolExecutions(ctx, ref, batch[0].UUID); err != nil {
+		return err
+	}
+	for index := range batch {
+		if batch[index].Result == nil && batch[index].Pool != "" && batch[index].DispatchState == HarnessToolDispatchPendingApproval && batch[index].Decision != "deny" {
+			batch[index].DispatchState = HarnessToolDispatchQueued
+		}
+	}
+	nextTaskUUID, nextToolUUID, nextKind, _ := nextBatchTask(batch, batch[len(batch)-1].UUID)
+	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
+		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(ref), row.UUID, batch); err != nil {
+			return err
+		}
+		return requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
+			Ref: ref, FromState: HarnessWaitingChoice, ResumeKind: HarnessChoiceResponse, TaskUUID: eventUUID, InputUUID: eventUUID,
+		}))
+	}
+	if nextKind == HarnessModelTask {
+		nextTaskUUID = eventUUID
+	}
+	return requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
+		Ref: ref, FromState: HarnessWaitingChoice, ResumeKind: HarnessChoiceResponse,
+		TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: eventUUID,
+	}))
 }
 
 func harnessChoiceEventCopies(event SessionEvent, primary, target SessionThread) ([]SessionEvent, error) {

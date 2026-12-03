@@ -53,6 +53,16 @@
  AND cs.status = 'active' AND cs.deleted_at IS NULL AND s.deleted_at IS NULL AND s.status &lt;&gt; 'terminated'
  FOR SHARE OF cs
  </select>
+ <select id="LockHarnessSession" result="optional" resultType="string">
+ SELECT cs.uuid AS uuid FROM code_sessions cs
+ JOIN sessions s ON s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid AND s.workspace_uuid = cs.workspace_uuid
+ WHERE cs.organization_uuid = #{scope.OrganizationUUID} AND cs.workspace_uuid = #{scope.WorkspaceUUID}
+ AND cs.external_id = #{scope.CodeSessionID}
+ AND s.uuid = #{sessionUUID}
+ AND s.execution_runtime = 'cloud_harness'
+ AND cs.status = 'active' AND cs.deleted_at IS NULL AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
+ FOR SHARE OF cs
+ </select>
  <select id="LockSandbox" result="optional" resultType="string">
  SELECT cs.uuid AS uuid FROM code_sessions cs
  JOIN sessions s ON s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid AND s.workspace_uuid = cs.workspace_uuid

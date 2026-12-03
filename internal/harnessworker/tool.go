@@ -107,21 +107,14 @@ func (w *Worker) modelTools(session db.Session, claim db.HarnessTurnClaim) ([]fa
 	return tools, nil
 }
 
-func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, token string) error {
+func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool, token string) error {
 	endpoint, err := url.JoinPath(w.apiURL, "v2", "ccr-sessions", claim.CodeSession.ExternalID, "harness", "turns", claim.Task.Ref.UUID, "tools", claim.Task.UUID)
 	if err != nil {
 		return err
 	}
 	client := llmproviders.NewHTTPClient(0)
-	reply, err := requestSandboxTool(ctx, client, http.MethodPost, endpoint, token)
-	if err == nil && !reply.done() {
-		reply, err = requestSandboxTool(ctx, client, http.MethodGet, endpoint+"?wait_ms=1000", token)
-	}
-	if err != nil {
-		return err
-	}
-	if !reply.done() {
-		return w.database.ParkHarnessTool(ctx, claim.Lease, claim.Task.ToolUUID)
+	if tool.IsAsyncExecute() {
+		return w.waitForToolBatch(ctx, client, claim, endpoint, token)
 	}
 	response, err := sendSandboxToolRequest(ctx, client, http.MethodPost, endpoint+"/result", token)
 	if err != nil {
@@ -134,6 +127,21 @@ func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, tok
 	return nil
 }
 
+func (w *Worker) waitForToolBatch(ctx context.Context, client *http.Client, claim db.HarnessTurnClaim, endpoint, token string) error {
+	reply, settled, err := requestToolBatchWait(ctx, client, endpoint+"/batch?wait_ms=1000", token)
+	if err != nil {
+		return err
+	}
+	if settled || reply.State == "ready" {
+		return nil
+	}
+	err = w.database.ParkHarnessTool(ctx, claim.Lease, claim.Task.ToolUUID)
+	if errors.Is(err, db.ErrWorkerEpochMismatch) {
+		return nil
+	}
+	return err
+}
+
 func sendSandboxToolRequest(ctx context.Context, client *http.Client, method, endpoint, token string) (*http.Response, error) {
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
 	if err != nil {
@@ -143,31 +151,22 @@ func sendSandboxToolRequest(ctx context.Context, client *http.Client, method, en
 	return client.Do(request)
 }
 
-func requestSandboxTool(ctx context.Context, client *http.Client, method, endpoint, token string) (sandboxToolReply, error) {
-	response, err := sendSandboxToolRequest(ctx, client, method, endpoint, token)
+func requestToolBatchWait(ctx context.Context, client *http.Client, endpoint, token string) (sandboxToolReply, bool, error) {
+	response, err := sendSandboxToolRequest(ctx, client, http.MethodGet, endpoint, token)
 	if err != nil {
-		return sandboxToolReply{}, err
+		return sandboxToolReply{}, false, err
 	}
 	defer response.Body.Close()
-	if method == http.MethodPost && response.StatusCode == http.StatusForbidden {
-		return sandboxToolReply{State: "denied"}, nil
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusNotFound {
+		return sandboxToolReply{}, true, nil
 	}
-	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusAccepted {
-		return sandboxToolReply{}, fmt.Errorf("sandbox tool gateway returned HTTP %d", response.StatusCode)
+	if response.StatusCode != http.StatusOK {
+		return sandboxToolReply{}, false, fmt.Errorf("harness tool batch wait returned HTTP %d", response.StatusCode)
 	}
 	var result sandboxToolReply
 	err = json.NewDecoder(io.LimitReader(response.Body, 16<<20)).Decode(&result)
 	if err == nil && result.State == "" {
-		err = errors.New("sandbox tool gateway returned no state")
+		err = errors.New("harness tool batch wait returned no state")
 	}
-	return result, err
-}
-
-func (r sandboxToolReply) done() bool {
-	switch r.State {
-	case "succeeded", "failed", "cancelled", "expired", "lost", "denied":
-		return true
-	default:
-		return false
-	}
+	return result, false, err
 }

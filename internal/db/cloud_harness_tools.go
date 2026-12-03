@@ -42,11 +42,43 @@ func (d *DB) ParkHarnessTool(ctx context.Context, lease HarnessTurnLease, toolUU
 			}
 			return err
 		}
+		row, found, err := mapper.Lock(ctx, lease.Ref)
+		if err != nil {
+			return err
+		}
+		if !found || row.WorkerEpoch != lease.Epoch || row.State != "running" || row.TaskKind != HarnessToolTask {
+			return ErrWorkerEpochMismatch
+		}
+		batch, err := mapper.ListToolBatch(ctx, lease.Ref, toolUUID)
+		if err != nil {
+			return err
+		}
+		if len(batch) > 0 {
+			nextTaskUUID, nextToolUUID, nextKind, nextState := nextBatchTask(batch, toolUUID)
+			if nextKind != HarnessToolTask {
+				return finishToolBatchTx(ctx, executor, mapper, lease, row, batch, toolUUID)
+			}
+			if !batchToolIsAsync(batch, nextToolUUID) {
+				return advanceHarnessTask(ctx, mapper, harnessTaskParams{
+					Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: nextState,
+				})
+			}
+			toolUUID = nextToolUUID
+		}
 		if err := requireHarnessLease(mapper.ParkTool(ctx, harnessLeaseParams{Lease: lease}, toolUUID)); err != nil {
 			return err
 		}
 		return mapper.RevokeModelLease(ctx, lease)
 	})
+}
+
+func batchToolIsAsync(batch []harnessToolRow, toolUUID string) bool {
+	for index := range batch {
+		if batch[index].UUID == toolUUID {
+			return batch[index].isAsyncExecute()
+		}
+	}
+	return false
 }
 
 type HarnessTool struct {
@@ -62,6 +94,17 @@ type HarnessTool struct {
 	Result             *string
 	Failed             bool
 	SubagentThreadUUID *string
+	Pool               string
+	DispatchState      string
+	SandboxCallUUID    *string
+}
+
+func (t HarnessTool) IsAsyncExecute() bool {
+	return t.Pool != "" && t.Decision != "deny"
+}
+
+func (r harnessToolRow) isAsyncExecute() bool {
+	return r.Pool != "" && r.Decision != "deny"
 }
 
 func (r harnessTurnRow) task(scope HarnessTurnRef) HarnessTask {
@@ -89,6 +132,9 @@ func (r harnessToolRow) tool() HarnessTool {
 		Result:             r.Result,
 		Failed:             r.Failed,
 		SubagentThreadUUID: r.SubagentThreadUUID,
+		Pool:               r.Pool,
+		DispatchState:      r.DispatchState,
+		SandboxCallUUID:    r.SandboxCallUUID,
 	}
 }
 
@@ -100,23 +146,63 @@ func (r harnessToolRow) awaitsUserAction() bool {
 }
 
 func nextBatchTask(batch []harnessToolRow, fallbackToolUUID string) (taskUUID, toolUUID, kind, state string) {
+	var asyncTool *harnessToolRow
 	var waitingSubagent *harnessToolRow
 	for index := range batch {
 		item := &batch[index]
 		if item.Result != nil {
 			continue
 		}
-		if item.SubagentThreadUUID == nil {
+		if item.SubagentThreadUUID != nil {
+			if waitingSubagent == nil {
+				waitingSubagent = item
+			}
+			continue
+		}
+		if !item.isAsyncExecute() {
 			return item.UUID, item.UUID, HarnessToolTask, "pending"
 		}
-		if waitingSubagent == nil {
-			waitingSubagent = item
+		if asyncTool == nil {
+			asyncTool = item
 		}
+	}
+	if asyncTool != nil {
+		return asyncTool.UUID, asyncTool.UUID, HarnessToolTask, "pending"
 	}
 	if waitingSubagent != nil {
 		return waitingSubagent.UUID, waitingSubagent.UUID, HarnessSubagentTask, HarnessWaitingSubagent
 	}
 	return uuid.NewString(), fallbackToolUUID, HarnessModelTask, "pending"
+}
+
+func (d *DB) HarnessToolBatchReady(ctx context.Context, ref HarnessTurnRef, taskUUID string) (string, bool, error) {
+	ref = ref.normalized()
+	mapper := NewCloudHarnessMapper(d.mapperDB)
+	row, found, err := mapper.Find(ctx, ref)
+	if err != nil {
+		return "", false, err
+	}
+	if !found {
+		return "", true, nil
+	}
+	task := row.task(ref)
+	if row.State != "running" || task.Kind != HarnessToolTask || task.UUID != taskUUID {
+		return "", true, nil
+	}
+	batch, err := mapper.ListToolBatch(ctx, ref, task.ToolUUID)
+	if err != nil {
+		return "", false, err
+	}
+	if len(batch) == 0 {
+		return "", true, nil
+	}
+	messageID := batch[0].MessageID
+	for index := range batch {
+		if batch[index].Result == nil && batch[index].SubagentThreadUUID == nil {
+			return messageID, false, nil
+		}
+	}
+	return messageID, true, nil
 }
 
 func (d *DB) HarnessTurnTask(ctx context.Context, ref HarnessTurnRef) (HarnessTask, string, error) {

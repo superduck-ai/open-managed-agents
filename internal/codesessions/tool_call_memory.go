@@ -3,7 +3,6 @@ package codesessions
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 	"path"
 	"time"
 
@@ -19,7 +18,7 @@ type memoryToolCallState struct {
 	MemoryPath     string `json:"memory_path"`
 }
 
-func (h *Handler) prepareToolCallMemory(r *http.Request, session db.CodeSession, request toolCallSubmission) ([]byte, *string, []byte, error) {
+func (h *Handler) prepareToolCallMemory(ctx context.Context, session db.CodeSession, request toolCallSubmission) ([]byte, *string, []byte, error) {
 	var call sandboxToolRequest
 	call.Method, call.Params.Name = "tools/call", request.Tool
 	if err := json.Unmarshal(request.Input, &call.Params.Arguments); err != nil {
@@ -30,7 +29,7 @@ func (h *Handler) prepareToolCallMemory(r *http.Request, session db.CodeSession,
 		if !isMemoryToolMutation(call) && call.Params.Arguments.FilePath != sessionresource.MemoryMountRoot {
 			return nil, nil, nil, nil
 		}
-		mounts, err := h.loadMemoryToolMounts(r.Context(), session)
+		mounts, err := h.loadMemoryToolMounts(ctx, session)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -42,7 +41,7 @@ func (h *Handler) prepareToolCallMemory(r *http.Request, session db.CodeSession,
 			return failure, nil, nil, err
 		}
 	}
-	checkpoint, err := h.prepareMemoryToolCallState(r.Context(), session, call)
+	checkpoint, err := h.prepareMemoryToolCallState(ctx, session, call)
 	if err != nil || checkpoint == nil {
 		return nil, nil, nil, err
 	}

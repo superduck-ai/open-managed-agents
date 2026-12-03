@@ -267,14 +267,29 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 	})); err != nil {
 		return nil, err
 	}
-	if wakeParent && parentFound && parentRow.State == HarnessWaitingSubagent {
-		parentBatch, err := mapper.ListToolBatch(ctx, parentRef, tool.UUID)
-		if err != nil {
-			return nil, err
-		}
-		if !slices.ContainsFunc(parentBatch, func(item harnessToolRow) bool { return item.Result == nil }) {
-			if err := wakeParentWaitingSubagentTx(ctx, executor, mapper, parentRef, parentRow, parentBatch, tool.UUID); err != nil {
+	if wakeParent && parentFound {
+		switch parentRow.State {
+		case HarnessWaitingSubagent, HarnessWaitingTool:
+			parentBatch, err := mapper.ListToolBatch(ctx, parentRef, tool.UUID)
+			if err != nil {
 				return nil, err
+			}
+			if !slices.ContainsFunc(parentBatch, func(item harnessToolRow) bool { return item.Result == nil }) {
+				if err := wakeParentWaitingSubagentTx(ctx, executor, mapper, parentRef, parentRow, parentBatch, tool.UUID); err != nil {
+					return nil, err
+				}
+			}
+		case "running", "pending":
+			if parentRow.TaskKind == HarnessToolTask {
+				parentBatch, err := mapper.ListToolBatch(ctx, parentRef, tool.UUID)
+				if err != nil {
+					return nil, err
+				}
+				if !slices.ContainsFunc(parentBatch, func(item harnessToolRow) bool { return item.Result == nil }) {
+					if err := advanceRunningBatchTx(ctx, executor, mapper, parentRef, parentRow, parentBatch, tool.UUID); err != nil {
+						return nil, err
+					}
+				}
 			}
 		}
 	}
@@ -292,12 +307,12 @@ func wakeParentWaitingSubagentTx(ctx context.Context, executor yourbatis.Executo
 			return err
 		}
 		return requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
-			Ref: parentRef, FromState: HarnessWaitingSubagent, ResumeKind: HarnessSubagentResult,
+			Ref: parentRef, FromState: parentRow.State, ResumeKind: HarnessSubagentResult,
 			TaskUUID: delegationToolUUID, InputUUID: delegationToolUUID,
 		}))
 	}
 	return requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
-		Ref: parentRef, FromState: HarnessWaitingSubagent, ResumeKind: HarnessSubagentResult,
+		Ref: parentRef, FromState: parentRow.State, ResumeKind: HarnessSubagentResult,
 		TaskUUID: delegationToolUUID, ToolUUID: delegationToolUUID, Kind: HarnessModelTask, InputUUID: delegationToolUUID,
 	}))
 }

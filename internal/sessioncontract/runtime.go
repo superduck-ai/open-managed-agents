@@ -17,6 +17,21 @@ const HarnessToolResultMaxBytes = 64 << 10
 const HarnessAskUserQuestion = "AskUserQuestion"
 const HarnessSkillTool = "skill"
 
+const (
+	HarnessToolPoolSandbox = "sandbox"
+	HarnessToolPoolMCP     = "mcp"
+	HarnessToolPoolHost    = "host"
+)
+
+func HarnessToolPool(name string) string {
+	switch strings.ToLower(name) {
+	case "bash", "read", "write", "edit", "multiedit", "grep", "glob":
+		return HarnessToolPoolSandbox
+	default:
+		return ""
+	}
+}
+
 type HarnessToolResult struct {
 	Text   string `json:"text"`
 	Failed bool   `json:"failed"`

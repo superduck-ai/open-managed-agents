@@ -71,6 +71,8 @@ func TestHarnessToolCheckpointBindings(t *testing.T) {
 		Name:              "Read",
 		Arguments:         `{"file_path":"/tmp/a"}`,
 		ApprovalRequired:  true,
+		Pool:              "sandbox",
+		DispatchState:     HarnessToolDispatchPendingApproval,
 	}
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperInsertToolStatement,
@@ -79,10 +81,11 @@ func TestHarnessToolCheckpointBindings(t *testing.T) {
 		wantArgumentNames: []string{
 			"params.ToolUUID", "params.Key.Scope.SessionUUID", "params.Key.UUID",
 			"params.ExecutionTurnUUID", "params.TurnUUID",
-			"params.MessageID", "params.CallIndex", "params.CallID", "params.Name", "params.Arguments", "params.ApprovalRequired",
+			"params.MessageID", "params.CallIndex", "params.CallID", "params.Name", "params.Arguments",
+			"params.ApprovalRequired", "params.Pool", "params.DispatchState",
 		},
 		wantSensitiveArgumentNames: []string{"params.Arguments"},
-		wantSQLFragments:           []string{"INSERT INTO harness_tool_calls", "VALUES (", "approval_required"},
+		wantSQLFragments:           []string{"INSERT INTO harness_tool_calls", "VALUES (", "approval_required", "pool", "dispatch_state"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperListToolBatchStatement,
@@ -164,8 +167,8 @@ func TestHarnessExternalWakeBindings(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperParkToolStatement, bound: buildCloudHarnessMapperParkTool(yourbatis.DialectPostgres, params, "tool"),
 		wantID: "CloudHarnessMapper.ParkTool", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"toolUUID", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch", "toolUUID"},
-		wantSQLFragments:  []string{"'state', 'waiting_tool'", "execution->>'tool_uuid' = $6"},
+		wantArgumentNames: []string{"toolUUID", "toolUUID", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSQLFragments:  []string{"'state', 'waiting_tool'", "'tool_uuid', CAST($1 AS text)", "execution->>'task_kind' = 'tool'"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperListReadyInputsStatement, bound: buildCloudHarnessMapperListReadyInputs(yourbatis.DialectPostgres, 64),
@@ -307,5 +310,83 @@ func TestHarnessToolEventMapperBindings(t *testing.T) {
 		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionUUID"},
 		wantSQLFragments:  []string{"FROM code_sessions", "organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "deleted_at IS NULL"},
+	})
+}
+
+func TestHarnessToolExecuteBindings(t *testing.T) {
+	ref := HarnessTurnRef{UUID: "turn", OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session", ThreadUUID: "thread"}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperListDispatchableToolExecutionsStatement,
+		bound:             buildCloudHarnessMapperListDispatchableToolExecutions(yourbatis.DialectPostgres, 64),
+		wantID:            "CloudHarnessMapper.ListDispatchableToolExecutions",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"limit"},
+		wantSQLFragments:  []string{"tc.dispatch_state = 'queued'", "tc.published_at IS NULL", "tc.result_text IS NULL", "LIMIT $1"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperFindToolExecutionStatement,
+		bound:             buildCloudHarnessMapperFindToolExecution(yourbatis.DialectPostgres, ref, "tool"),
+		wantID:            "CloudHarnessMapper.FindToolExecution",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID", "ref.OrganizationUUID", "ref.WorkspaceUUID"},
+		wantSQLFragments:  []string{"tc.uuid = $4", "s.organization_uuid = $5", "s.workspace_uuid = $6"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperQueueBatchToolExecutionsStatement,
+		bound:             buildCloudHarnessMapperQueueBatchToolExecutions(yourbatis.DialectPostgres, ref, "tool"),
+		wantID:            "CloudHarnessMapper.QueueBatchToolExecutions",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID"},
+		wantSQLFragments:  []string{"SET dispatch_state = 'queued', published_at = NULL", "tc.dispatch_state = 'pending_approval'", "tc.decision <> 'deny'"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperMarkToolExecutionPublishedStatement,
+		bound:             buildCloudHarnessMapperMarkToolExecutionPublished(yourbatis.DialectPostgres, ref, "tool"),
+		wantID:            "CloudHarnessMapper.MarkToolExecutionPublished",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID"},
+		wantSQLFragments:  []string{"SET published_at = NOW()", "published_at IS NULL"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperMarkToolExecutionDispatchedStatement,
+		bound:             buildCloudHarnessMapperMarkToolExecutionDispatched(yourbatis.DialectPostgres, ref, "tool", "call"),
+		wantID:            "CloudHarnessMapper.MarkToolExecutionDispatched",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"sandboxCallUUID", "ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID"},
+		wantSQLFragments:  []string{"SET dispatch_state = 'dispatched'", "sandbox_call_uuid = $1", "dispatch_state = 'queued'"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperCancelTurnToolExecutionsStatement,
+		bound:             buildCloudHarnessMapperCancelTurnToolExecutions(yourbatis.DialectPostgres, ref),
+		wantID:            "CloudHarnessMapper.CancelTurnToolExecutions",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},
+		wantSQLFragments:  []string{"SET dispatch_state = 'cancelled'", "dispatch_state IN ('pending_approval', 'queued', 'dispatched')"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperAdvanceRunningToolsStatement,
+		bound: buildCloudHarnessMapperAdvanceRunningTools(yourbatis.DialectPostgres, harnessResumeWaitingParams{
+			Ref: ref, FromState: "running", TaskUUID: "task", ToolUUID: "tool", Kind: HarnessModelTask,
+		}),
+		wantID: "CloudHarnessMapper.AdvanceRunningTools", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.Kind", "params.TaskUUID", "params.ToolUUID", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.FromState"},
+		wantSQLFragments:  []string{"lease_token_hash = NULL", "'state', 'pending'", "'task_kind', CAST($1 AS text)", "execution->>'state' = $7"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperAdvanceRunningCompactionStatement,
+		bound: buildCloudHarnessMapperAdvanceRunningCompaction(yourbatis.DialectPostgres, harnessResumeWaitingParams{
+			Ref: ref, FromState: "running", TaskUUID: "task",
+		}),
+		wantID: "CloudHarnessMapper.AdvanceRunningCompaction", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.TaskUUID", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.FromState"},
+		wantSQLFragments:  []string{"lease_token_hash = NULL", "'task_kind', 'compaction'", "'compact_continue', true", "execution->>'state' = $5"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperListUnsettledSandboxToolEventsStatement,
+		bound:             buildCloudHarnessMapperListUnsettledSandboxToolEvents(yourbatis.DialectPostgres, 64),
+		wantID:            "CloudHarnessMapper.ListUnsettledSandboxToolEvents",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"limit"},
+		wantSQLFragments:  []string{"tc.pool = 'sandbox'", "tc.dispatch_state = 'dispatched'", "tc.result_text IS NULL", "LIMIT $1"},
 	})
 }

@@ -1,0 +1,154 @@
+package harnessworker
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+)
+
+const (
+	toolExecuteVersion     = 1
+	toolExecuteFetchWait   = 2 * time.Second
+	toolExecuteConcurrency = 8
+)
+
+type toolExecuteEnvelope struct {
+	Version          int       `json:"version"`
+	Pool             string    `json:"pool"`
+	OrganizationUUID string    `json:"organization_uuid"`
+	WorkspaceUUID    string    `json:"workspace_uuid"`
+	SessionUUID      string    `json:"session_uuid"`
+	ThreadUUID       string    `json:"thread_uuid"`
+	CodeSessionUUID  string    `json:"code_session_uuid"`
+	TurnUUID         string    `json:"turn_uuid"`
+	ToolUUID         string    `json:"tool_uuid"`
+	CallID           string    `json:"call_id"`
+	ToolName         string    `json:"tool_name"`
+	IssuedAt         time.Time `json:"issued_at"`
+}
+
+func toolExecuteMessageID(toolUUID string) string {
+	return "tool_exec:" + toolUUID
+}
+
+func validToolExecutePool(pool string) bool {
+	switch pool {
+	case sessioncontract.HarnessToolPoolSandbox, sessioncontract.HarnessToolPoolMCP, sessioncontract.HarnessToolPoolHost:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e toolExecuteEnvelope) validate() error {
+	if e.Version != toolExecuteVersion {
+		return fmt.Errorf("unsupported harness tool execute version %d", e.Version)
+	}
+	if !validToolExecutePool(e.Pool) {
+		return errors.New("unsupported harness tool execute pool")
+	}
+	for _, id := range []string{
+		e.OrganizationUUID, e.WorkspaceUUID, e.SessionUUID,
+		e.ThreadUUID, e.CodeSessionUUID, e.TurnUUID, e.ToolUUID,
+	} {
+		if !canonicalUUID(id) {
+			return errors.New("invalid harness tool execute scope")
+		}
+	}
+	if e.ToolName == "" {
+		return errors.New("missing harness tool execute name")
+	}
+	return nil
+}
+
+func (e toolExecuteEnvelope) execution() db.HarnessToolExecution {
+	return db.HarnessToolExecution{
+		Turn: db.HarnessTurnRef{
+			UUID:             e.TurnUUID,
+			OrganizationUUID: e.OrganizationUUID,
+			WorkspaceUUID:    e.WorkspaceUUID,
+			SessionUUID:      e.SessionUUID,
+			ThreadUUID:       e.ThreadUUID,
+		},
+		CodeSessionUUID: e.CodeSessionUUID,
+		ToolUUID:        e.ToolUUID,
+		CallID:          e.CallID,
+		ToolName:        e.ToolName,
+		Pool:            e.Pool,
+	}
+}
+
+func decodeToolExecute(data []byte) (toolExecuteEnvelope, error) {
+	var envelope toolExecuteEnvelope
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return toolExecuteEnvelope{}, errors.New("invalid harness tool execute message")
+	}
+	return envelope, envelope.validate()
+}
+
+func (q *Queue) PublishToolExecute(ctx context.Context, execution db.HarnessToolExecution) error {
+	if q == nil || q.js == nil {
+		return nil
+	}
+	ref := execution.Turn
+	envelope := toolExecuteEnvelope{
+		Version:          toolExecuteVersion,
+		Pool:             execution.Pool,
+		OrganizationUUID: ref.OrganizationUUID,
+		WorkspaceUUID:    ref.WorkspaceUUID,
+		SessionUUID:      ref.SessionUUID,
+		ThreadUUID:       ref.EffectiveThreadUUID(),
+		CodeSessionUUID:  execution.CodeSessionUUID,
+		TurnUUID:         ref.UUID,
+		ToolUUID:         execution.ToolUUID,
+		CallID:           execution.CallID,
+		ToolName:         execution.ToolName,
+		IssuedAt:         time.Now().UTC().Truncate(time.Microsecond),
+	}
+	if err := envelope.validate(); err != nil {
+		return err
+	}
+	payload, err := marshalJSONPayload(envelope)
+	if err != nil {
+		return err
+	}
+	subject := toolExecuteSubject(envelope.Pool, envelope.SessionUUID, envelope.ThreadUUID)
+	return publishWithDedup(ctx, q.js, subject, payload, toolExecuteMessageID(envelope.ToolUUID))
+}
+
+func (q *Queue) ConsumeSandboxToolExecutions(ctx context.Context, logger *slog.Logger, handle func(context.Context, db.HarnessToolExecution) codesessions.HarnessToolEventDecision) {
+	if q == nil || q.toolExecuteSandbox == nil || handle == nil {
+		return
+	}
+	consumePullPool(ctx, q.toolExecuteSandbox, toolExecuteConcurrency, toolExecuteFetchWait, logging.LoggerOrDefault(logger), "harness tool execute fetch failed", func(ctx context.Context, logger *slog.Logger, message jetstream.Msg) {
+		processToolExecuteMessage(ctx, logger, message, handle)
+	})
+}
+
+func processToolExecuteMessage(ctx context.Context, logger *slog.Logger, message jetstream.Msg, handle func(context.Context, db.HarnessToolExecution) codesessions.HarnessToolEventDecision) {
+	envelope, err := decodeToolExecute(message.Data())
+	if err != nil {
+		logger.WarnContext(ctx, "invalid harness tool execute dropped", "subject", message.Subject(), "error", err)
+		if termErr := message.Term(); termErr != nil {
+			logger.WarnContext(ctx, "terminate invalid harness tool execute failed", "error", termErr)
+		}
+		return
+	}
+	decision := handle(ctx, envelope.execution())
+	settleToolMessage(ctx, logger, message, decision, "ack harness tool execute failed", "nak harness tool execute failed",
+		"pool", envelope.Pool,
+		"session_uuid", envelope.SessionUUID,
+		"thread_uuid", envelope.ThreadUUID,
+		"turn_id", envelope.TurnUUID,
+		"tool_uuid", envelope.ToolUUID,
+	)
+}

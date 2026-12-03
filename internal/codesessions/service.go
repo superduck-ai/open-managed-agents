@@ -49,11 +49,15 @@ type Service struct {
 	harnessInputs             HarnessInputSenderFactory
 	harnessSessionPurger      func(context.Context, string) error
 	harnessThreadPurger       func(context.Context, string, string) error
-	harnessControlPublisher   func(context.Context, db.HarnessControlSignal) error
-	harnessToolEventPublisher func(context.Context, db.HarnessToolEvent) error
-	harnessToolEventConsumer  HarnessToolEventConsumer
-	harnessWake               chan struct{}
-	harnessTurnWake           chan struct{}
+	harnessControlPublisher     func(context.Context, db.HarnessControlSignal) error
+	harnessToolExecutePublisher func(context.Context, db.HarnessToolExecution) error
+	harnessToolExecuteConsumer  HarnessToolExecuteConsumer
+	harnessToolEventPublisher   func(context.Context, db.HarnessToolEvent) error
+	harnessToolEventConsumer    HarnessToolEventConsumer
+	harnessBatchReadyPublisher  func(string, string, string) error
+	harnessWake                 chan struct{}
+	harnessTurnWake             chan struct{}
+	harnessToolExecuteWake      chan struct{}
 }
 
 func (s *Service) PurgeWorkerEvents(ctx context.Context, codeSessionIDs []string) {
@@ -105,7 +109,9 @@ func NewServiceWithCredentials(database *db.DB, credentials *SessionCredentials,
 		attachmentHTTP:  newMessageImageHTTPClient(),
 		db:              database, credentials: credentials, logger: logger,
 		workerEvents: broker, workerEventAcks: workerevents.NewMemoryAcknowledgementStore(),
-		harnessWake: make(chan struct{}, 1), harnessTurnWake: make(chan struct{}, 1),
+		harnessWake:            make(chan struct{}, 1),
+		harnessTurnWake:        make(chan struct{}, 1),
+		harnessToolExecuteWake: make(chan struct{}, 1),
 	}
 }
 

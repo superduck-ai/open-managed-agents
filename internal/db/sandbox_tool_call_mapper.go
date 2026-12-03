@@ -49,6 +49,7 @@ type SandboxToolCallMapper interface {
 	SandboxState(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	IsReady(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error)
 	LockWorker(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
+	LockHarnessSession(ctx context.Context, scope SandboxToolCallScope, sessionUUID string) (string, bool, error)
 	LockSandbox(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	Find(ctx context.Context, scope SandboxToolCallScope) (sandboxToolCallRow, bool, error)
 	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, callUUID string) (sandboxToolCallRow, bool, error)

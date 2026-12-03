@@ -36,6 +36,7 @@ func (h *Handler) RegisterV2Routes(router chi.Router) {
 	router.Route("/ccr-sessions/{code_session_id}/harness/turns/{turn_uuid}/tools/{task_uuid}", func(r chi.Router) {
 		r.Post("/", h.handleHarnessToolSubmit)
 		r.Get("/", h.handleHarnessToolWait)
+		r.Get("/batch", h.handleHarnessToolBatchWait)
 		r.Post("/result", h.handleHarnessToolResult)
 	})
 	router.Post("/ccr-sessions/{code_session_id}/web/search", h.handleWebSearch)

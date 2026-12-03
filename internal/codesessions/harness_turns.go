@@ -37,6 +37,13 @@ func (s *Service) TriggerHarnessTurnDispatch() {
 	signalWake(s.harnessTurnWake)
 }
 
+func (s *Service) TriggerHarnessToolExecuteDispatch() {
+	if s == nil {
+		return
+	}
+	signalWake(s.harnessToolExecuteWake)
+}
+
 func (s *Service) WithHarnessInputSender(factory HarnessInputSenderFactory) *Service {
 	s.harnessInputs = factory
 	return s
@@ -57,6 +64,16 @@ func (s *Service) WithHarnessControlPublisher(publish func(context.Context, db.H
 	return s
 }
 
+func (s *Service) WithHarnessToolExecutePublisher(publish func(context.Context, db.HarnessToolExecution) error) *Service {
+	s.harnessToolExecutePublisher = publish
+	return s
+}
+
+func (s *Service) WithHarnessToolExecuteConsumer(consume HarnessToolExecuteConsumer) *Service {
+	s.harnessToolExecuteConsumer = consume
+	return s
+}
+
 func (s *Service) WithHarnessToolEventPublisher(publish func(context.Context, db.HarnessToolEvent) error) *Service {
 	s.harnessToolEventPublisher = publish
 	return s
@@ -64,6 +81,11 @@ func (s *Service) WithHarnessToolEventPublisher(publish func(context.Context, db
 
 func (s *Service) WithHarnessToolEventConsumer(consume HarnessToolEventConsumer) *Service {
 	s.harnessToolEventConsumer = consume
+	return s
+}
+
+func (s *Service) WithHarnessBatchReadyPublisher(publish func(string, string, string) error) *Service {
+	s.harnessBatchReadyPublisher = publish
 	return s
 }
 
@@ -118,10 +140,11 @@ func (h *Handler) RunHarnessTurnMaintenance(ctx context.Context) {
 func (h *Handler) runHarnessTurnMaintenance(ctx context.Context, interval time.Duration, publishReady, publishDispatchable func(context.Context) error) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	var resumeWake, turnWake chan struct{}
+	var resumeWake, turnWake, toolExecuteWake chan struct{}
 	if h.service != nil {
 		resumeWake = h.service.harnessWake
 		turnWake = h.service.harnessTurnWake
+		toolExecuteWake = h.service.harnessToolExecuteWake
 	}
 	for {
 		select {
@@ -135,8 +158,17 @@ func (h *Handler) runHarnessTurnMaintenance(ctx context.Context, interval time.D
 			if err := publishDispatchable(ctx); err != nil {
 				h.logger.WarnContext(ctx, "harness turn publication failed", "error", err)
 			}
+		case <-toolExecuteWake:
+			if err := h.publishDispatchableHarnessToolExecutions(ctx); err != nil {
+				h.logger.WarnContext(ctx, "harness tool execute publication failed", "error", err)
+			}
 		case <-ticker.C:
-			if err := errors.Join(publishReady(ctx), publishDispatchable(ctx)); err != nil {
+			if err := errors.Join(
+				publishReady(ctx),
+				publishDispatchable(ctx),
+				h.publishDispatchableHarnessToolExecutions(ctx),
+				h.replayUnsettledHarnessToolEvents(ctx),
+			); err != nil {
 				h.logger.WarnContext(ctx, "harness turn publication failed", "error", err)
 			}
 		}
@@ -202,6 +234,7 @@ func (s *Service) publishHarnessTurns(ctx context.Context, session db.Session, e
 			if err := s.harnessInputs(session).SendToInputQueue(ctx, message, event.UUID); err != nil {
 				return workerEventUnavailable(err)
 			}
+			s.TriggerHarnessToolExecuteDispatch()
 		case "user.message":
 			ref := db.HarnessTurnRef{
 				UUID:             event.UUID,

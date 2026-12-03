@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -78,9 +79,16 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 	if err != nil {
 		return err
 	}
-	events, err = h.db.RecordHarnessModelEvents(ctx, lease, codeSession, phase, events, committed)
+	events, err = h.commitAndPublishHarnessEvents(ctx, session.UUID, func() ([]db.SessionEvent, error) {
+		return h.db.RecordHarnessModelEvents(ctx, lease, codeSession, phase, events, committed)
+	})
 	if err != nil {
 		return err
+	}
+	if phase == db.HarnessModelEnd && committed != nil {
+		if _, hasTools := committed.Pending.(cloudharness.ToolWork); hasTools {
+			h.codeSessions.TriggerHarnessToolExecuteDispatch()
+		}
 	}
 	if slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) {
 		h.codeSessions.TriggerHarnessTurnDispatch()
@@ -89,11 +97,6 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 		h.codeSessions.TriggerHarnessWake()
 		h.codeSessions.TriggerHarnessTurnDispatch()
 	}
-	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
-	if err != nil {
-		return err
-	}
-	h.publishSessionEvents(ctx, events)
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 }
@@ -121,16 +124,39 @@ func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurn
 	return &completion, nil
 }
 
+func (h *Handler) commitAndPublishHarnessEvents(ctx context.Context, sessionUUID string, commit func() ([]db.SessionEvent, error)) ([]db.SessionEvent, error) {
+	unlock, err := h.eventLocks.lock(ctx, sessionUUID)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	events, err := commit()
+	if err != nil || len(events) == 0 {
+		return events, err
+	}
+	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
+	if err != nil {
+		return nil, err
+	}
+	h.publishSessionEvents(ctx, events)
+	return events, nil
+}
+
 func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.CodeSession, lease db.HarnessTurnLease, taskUUID string, result sessioncontract.HarnessToolResult, payload json.RawMessage) error {
 	session, events, err := h.prepareHarnessToolResultEvents(ctx, codeSession, lease.Ref, payload)
 	if err != nil {
 		return err
 	}
-	events, err = h.db.FinishHarnessTool(ctx, session.ExternalID, lease, taskUUID, result, events)
+	published, err := h.commitAndPublishHarnessEvents(ctx, session.UUID, func() ([]db.SessionEvent, error) {
+		return h.db.FinishHarnessTool(ctx, session.ExternalID, lease, taskUUID, result, events)
+	})
 	if err != nil {
 		return err
 	}
-	return h.fanoutHarnessToolResultEvents(ctx, session, events)
+	if len(published) > 0 {
+		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, published)
+	}
+	return nil
 }
 
 func (h *Handler) SettleWaitingHarnessTool(ctx context.Context, codeSession db.CodeSession, ref db.HarnessTurnRef, toolUUID string, result sessioncontract.HarnessToolResult, payload json.RawMessage) (db.HarnessToolEventSettlement, error) {
@@ -138,14 +164,20 @@ func (h *Handler) SettleWaitingHarnessTool(ctx context.Context, codeSession db.C
 	if err != nil {
 		return db.HarnessToolEventSettlement{}, err
 	}
-	settlement, err := h.db.SettleWaitingHarnessTool(ctx, session.ExternalID, ref, toolUUID, result, events)
+	var settlement db.HarnessToolEventSettlement
+	published, err := h.commitAndPublishHarnessEvents(ctx, session.UUID, func() ([]db.SessionEvent, error) {
+		var settleErr error
+		settlement, settleErr = h.db.SettleWaitingHarnessTool(ctx, session.ExternalID, ref, toolUUID, result, events)
+		if settleErr != nil || settlement.Status != db.HarnessToolEventSettled {
+			return nil, settleErr
+		}
+		return settlement.Events, nil
+	})
 	if err != nil {
 		return db.HarnessToolEventSettlement{}, err
 	}
-	if settlement.Status == db.HarnessToolEventSettled {
-		if err := h.fanoutHarnessToolResultEvents(ctx, session, settlement.Events); err != nil {
-			return db.HarnessToolEventSettlement{}, err
-		}
+	if len(published) > 0 {
+		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, published)
 	}
 	return settlement, nil
 }
@@ -172,30 +204,16 @@ func (h *Handler) prepareHarnessToolResultEvents(ctx context.Context, codeSessio
 	return session, events, nil
 }
 
-func (h *Handler) fanoutHarnessToolResultEvents(ctx context.Context, session db.Session, events []db.SessionEvent) error {
-	if len(events) == 0 {
-		return nil
-	}
-	events, err := h.eventPayloads.RestorePublicPage(ctx, events)
-	if err != nil {
-		return err
-	}
-	h.publishSessionEvents(ctx, events)
-	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
-	return nil
-}
-
 func (h *Handler) PublishHarnessDelegation(ctx context.Context, code db.CodeSession, lease db.HarnessTurnLease, tool db.HarnessTool, delegation db.HarnessDelegation) error {
-	events, err := h.db.StartHarnessSubagent(ctx, lease, code, tool, delegation)
+	published, err := h.commitAndPublishHarnessEvents(ctx, lease.Ref.SessionUUID, func() ([]db.SessionEvent, error) {
+		return h.db.StartHarnessSubagent(ctx, lease, code, tool, delegation)
+	})
 	if err != nil {
 		return err
 	}
 	h.codeSessions.TriggerHarnessTurnDispatch()
-	events, err = h.eventPayloads.RestorePublicPage(ctx, events)
-	if err != nil {
-		return err
+	if len(published) > 0 {
+		h.enqueueWebhooksForSessionEvents(ctx, code.WorkspaceUUID, code.SessionExternalID, published)
 	}
-	h.publishSessionEvents(ctx, events)
-	h.enqueueWebhooksForSessionEvents(ctx, code.WorkspaceUUID, code.SessionExternalID, events)
 	return nil
 }

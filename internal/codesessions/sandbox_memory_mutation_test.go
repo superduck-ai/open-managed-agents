@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -48,7 +47,7 @@ func TestSandboxMemoryMutationAuthority(t *testing.T) {
 				FilePath string `json:"file_path"`
 				Content  string `json:"content"`
 			}{tc.target, "new"})
-			failure, finalizer, state, err := h.prepareToolCallMemory(httptest.NewRequest("POST", "/tool-calls", nil), session, toolCallSubmission{Tool: "write", Input: input})
+			failure, finalizer, state, err := h.prepareToolCallMemory(t.Context(), session, toolCallSubmission{Tool: "write", Input: input})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -66,7 +65,7 @@ func TestSandboxMemoryMutationAuthority(t *testing.T) {
 func TestSandboxMemoryMutationLookupFailureStopsDispatch(t *testing.T) {
 	failure := errors.New("storage lookup failed")
 	h := &Handler{loadMemoryToolMounts: func(context.Context, db.CodeSession) ([]db.SessionMemoryMount, error) { return nil, failure }}
-	_, _, _, err := h.prepareToolCallMemory(httptest.NewRequest("POST", "/tool-calls", nil), db.CodeSession{SessionExternalID: "owned"}, toolCallSubmission{Tool: "write", Input: []byte(`{"file_path":"/mnt/memory/owned/file"}`)})
+	_, _, _, err := h.prepareToolCallMemory(t.Context(), db.CodeSession{SessionExternalID: "owned"}, toolCallSubmission{Tool: "write", Input: []byte(`{"file_path":"/mnt/memory/owned/file"}`)})
 	if !errors.Is(err, failure) {
 		t.Fatalf("lookup failure swallowed: %v", err)
 	}

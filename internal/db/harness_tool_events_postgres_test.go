@@ -71,9 +71,9 @@ func TestSettleWaitingHarnessToolTransitionsAndIdempotencyPostgres(t *testing.T)
 		CallUUID: uuid.NewString(), ToolUUID: task.ToolUUID, ToolName: "bash", State: "succeeded",
 	}
 
-	inFlight, err := store.InspectHarnessToolEvent(ctx, event)
-	if err != nil || inFlight.Status != HarnessToolEventInFlight {
-		t.Fatalf("running tool inspection = (%+v, %v), want in_flight", inFlight, err)
+	runningReady, err := store.InspectHarnessToolEvent(ctx, event)
+	if err != nil || runningReady.Status != HarnessToolEventReady || runningReady.Turn != ref || runningReady.Tool.CallID != "toolu_slow_ev" {
+		t.Fatalf("running async tool inspection = (%+v, %v), want ready", runningReady, err)
 	}
 
 	if err := store.ParkHarnessTool(ctx, claim.Lease, task.ToolUUID); err != nil {
@@ -127,7 +127,7 @@ func TestSettleWaitingHarnessToolTransitionsAndIdempotencyPostgres(t *testing.T)
 }
 
 func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *testing.T) {
-	t.Run("advances to next tool in batch", func(t *testing.T) {
+	t.Run("fans in parallel async tools without premature wake", func(t *testing.T) {
 		ctx, _, store, initial := newHarnessControlTurn(t)
 		ref := initial.Lease.Ref
 		firstCall := harness.ToolCall{ID: "toolu_1", Name: "Bash", Arguments: `{"command":"echo 1"}`}
@@ -141,6 +141,10 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		}); err != nil {
 			t.Fatal(err)
 		}
+		tools, err := store.ListHarnessTools(ctx, ref)
+		if err != nil || len(tools) != 2 {
+			t.Fatalf("tools = (%+v, %v)", tools, err)
+		}
 		task, _, err := store.HarnessTurnTask(ctx, ref)
 		if err != nil {
 			t.Fatal(err)
@@ -152,13 +156,20 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		if err := store.ParkHarnessTool(ctx, claim.Lease, task.ToolUUID); err != nil {
 			t.Fatal(err)
 		}
-		settlement, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, task.ToolUUID, sessioncontract.HarnessToolResult{Text: "1"}, nil)
-		if err != nil || settlement.Status != HarnessToolEventSettled || settlement.Wake == nil {
-			t.Fatalf("settlement = (%+v, %v)", settlement, err)
+		firstSettlement, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, tools[1].UUID, sessioncontract.HarnessToolResult{Text: "2"}, nil)
+		if err != nil || firstSettlement.Status != HarnessToolEventSettled || firstSettlement.Wake != nil {
+			t.Fatalf("first out-of-order settlement = (%+v, %v), want settled without wake", firstSettlement, err)
+		}
+		if _, state, err := store.HarnessTurnTask(ctx, ref); err != nil || state != HarnessWaitingTool {
+			t.Fatalf("state after partial batch = (%q, %v), want waiting_tool", state, err)
+		}
+		secondSettlement, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, tools[0].UUID, sessioncontract.HarnessToolResult{Text: "1"}, nil)
+		if err != nil || secondSettlement.Status != HarnessToolEventSettled || secondSettlement.Wake == nil {
+			t.Fatalf("final batch settlement = (%+v, %v), want settled with wake", secondSettlement, err)
 		}
 		nextTask, state, err := store.HarnessTurnTask(ctx, ref)
-		if err != nil || state != "pending" || nextTask.Kind != HarnessToolTask || nextTask.ToolUUID == task.ToolUUID {
-			t.Fatalf("next task = (%+v, %q, %v), want second tool pending", nextTask, state, err)
+		if err != nil || state != "pending" || nextTask.Kind != HarnessModelTask {
+			t.Fatalf("next task after parallel fan-in = (%+v, %q, %v), want model pending", nextTask, state, err)
 		}
 	})
 

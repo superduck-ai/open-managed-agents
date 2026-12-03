@@ -329,36 +329,40 @@ func TestHarnessMultiToolApprovalsAndChoicesPostgres(t *testing.T) {
 	if err != nil || answerIdx < 0 || runningIdx < 0 || answerIdx > runningIdx {
 		t.Fatalf("final action must precede session.status_running: %+v, %v", secondChange.Events, err)
 	}
+	queued, err := store.ListDispatchableHarnessToolExecutions(ctx, 10)
+	if err != nil || len(queued) != 1 || queued[0].CallID != string(readCall.ID) || queued[0].Pool != sessioncontract.HarnessToolPoolSandbox {
+		t.Fatalf("dispatchable tools after approval = %+v, %v", queued, err)
+	}
 	resumeRef := ref
 	resumeRef.UUID = answer.UUID
 	next, found, err := store.HarnessResumeWork(ctx, resumeRef, HarnessChoiceResponse)
 	if err != nil || !found || next.Kind != HarnessToolTask {
 		t.Fatalf("resumed task = %+v, %t, %v", next, found, err)
 	}
-	readClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: answer.UUID, TaskUUID: next.UUID, ToolUUID: next.ToolUUID, Kind: next.Kind}, "read-hash", time.Now().Add(time.Minute))
-	if err != nil {
-		t.Fatal(err)
-	}
-	readTool, err := store.ActiveHarnessTool(ctx, ref, readClaim.Task.UUID, readClaim.Lease.Epoch)
-	if err != nil || readTool.CallID != string(readCall.ID) {
-		t.Fatalf("first resumed tool = %+v, %v", readTool, err)
-	}
-	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, readClaim.Lease, readTool.UUID, sessioncontract.HarnessToolResult{Text: "file-a"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	bashTask, _, err := store.HarnessTurnTask(ctx, ref)
-	if err != nil || bashTask.Kind != HarnessToolTask {
-		t.Fatalf("second tool task = %+v, %v", bashTask, err)
-	}
-	bashClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: answer.UUID, TaskUUID: bashTask.UUID, ToolUUID: bashTask.ToolUUID, Kind: bashTask.Kind}, "bash-hash", time.Now().Add(time.Minute))
+	bashClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: answer.UUID, TaskUUID: next.UUID, ToolUUID: next.ToolUUID, Kind: next.Kind}, "bash-hash", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
 	bashTool, err := store.ActiveHarnessTool(ctx, ref, bashClaim.Task.UUID, bashClaim.Lease.Epoch)
 	if err != nil || bashTool.CallID != string(bashCall.ID) || bashTool.Decision != "deny" || bashTool.DenyMessage != "Skip bash" {
-		t.Fatalf("second resumed tool = %+v, %v", bashTool, err)
+		t.Fatalf("first resumed inline denied tool = %+v, %v", bashTool, err)
 	}
 	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, bashClaim.Lease, bashTool.UUID, sessioncontract.HarnessToolResult{Text: "Skip bash", Failed: true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	readTask, _, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil || readTask.Kind != HarnessToolTask {
+		t.Fatalf("second tool task = %+v, %v", readTask, err)
+	}
+	readClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: answer.UUID, TaskUUID: readTask.UUID, ToolUUID: readTask.ToolUUID, Kind: readTask.Kind}, "read-hash", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTool, err := store.ActiveHarnessTool(ctx, ref, readClaim.Task.UUID, readClaim.Lease.Epoch)
+	if err != nil || readTool.CallID != string(readCall.ID) {
+		t.Fatalf("second resumed async tool = %+v, %v", readTool, err)
+	}
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, readClaim.Lease, readTool.UUID, sessioncontract.HarnessToolResult{Text: "file-a"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	modelTask, _, err := store.HarnessTurnTask(ctx, ref)

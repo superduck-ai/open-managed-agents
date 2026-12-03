@@ -46,9 +46,11 @@ type HarnessToolEventInspection struct {
 }
 
 type HarnessToolEventSettlement struct {
-	Status HarnessToolEventStatus
-	Wake   *HarnessWake
-	Events []SessionEvent
+	Status     HarnessToolEventStatus
+	Wake       *HarnessWake
+	BatchReady bool
+	MessageID  string
+	Events     []SessionEvent
 }
 
 func (d *DB) ResolveHarnessToolEvent(ctx context.Context, call SandboxToolCall) (HarnessToolEvent, bool, error) {
@@ -135,8 +137,13 @@ func (d *DB) InspectHarnessToolEvent(ctx context.Context, event HarnessToolEvent
 	if err != nil {
 		return HarnessToolEventInspection{}, err
 	}
-	if !toolFound || toolRow.Result != nil {
+	if !toolFound || toolRow.Result != nil ||
+		toolRow.DispatchState == HarnessToolDispatchCancelled ||
+		toolRow.DispatchState == HarnessToolDispatchPendingApproval {
 		return HarnessToolEventInspection{Status: HarnessToolEventIgnored}, nil
+	}
+	if row.State == "running" && toolRow.Pool == "" {
+		return HarnessToolEventInspection{Status: HarnessToolEventInFlight, Turn: turnRef}, nil
 	}
 	return HarnessToolEventInspection{Status: HarnessToolEventReady, Turn: turnRef, Tool: toolRow.tool()}, nil
 }
@@ -166,6 +173,20 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 			settlement = HarnessToolEventSettlement{Status: status, Wake: wake}
 			return nil
 		}
+		toolRow, toolFound, err := mapper.FindTool(ctx, turnRef, toolUUID)
+		if err != nil {
+			return err
+		}
+		if !toolFound || toolRow.Result != nil ||
+			toolRow.DispatchState == HarnessToolDispatchCancelled ||
+			toolRow.DispatchState == HarnessToolDispatchPendingApproval {
+			settlement = HarnessToolEventSettlement{Status: HarnessToolEventIgnored}
+			return nil
+		}
+		if row.State == "running" && toolRow.Pool == "" {
+			settlement = HarnessToolEventSettlement{Status: HarnessToolEventInFlight}
+			return nil
+		}
 		rows, err := mapper.FinishTool(ctx, harnessToolResultParams{
 			Ref: turnRef, ToolUUID: toolUUID, Text: result.Text, Failed: result.Failed,
 		})
@@ -180,7 +201,7 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 		if err != nil {
 			return err
 		}
-		nextWake, err := advanceWaitingHarnessToolTx(ctx, executor, mapper, turnRef, row, batch, toolUUID)
+		nextWake, batchReady, err := advanceToolEventBatchTx(ctx, executor, mapper, turnRef, row, batch, toolUUID)
 		if err != nil {
 			return err
 		}
@@ -189,9 +210,11 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 			return err
 		}
 		settlement = HarnessToolEventSettlement{
-			Status: HarnessToolEventSettled,
-			Wake:   nextWake,
-			Events: stored.Events,
+			Status:     HarnessToolEventSettled,
+			Wake:       nextWake,
+			BatchReady: batchReady,
+			MessageID:  toolRow.MessageID,
+			Events:     stored.Events,
 		}
 		return nil
 	})
@@ -203,49 +226,81 @@ func classifyHarnessToolTurn(row harnessTurnRow, found bool, scope HarnessTurnRe
 		return HarnessToolEventIgnored, HarnessTurnRef{}, nil
 	}
 	turnRef := row.reference(scope)
-	if row.State == "running" && row.TaskKind == HarnessToolTask && row.ToolUUID != nil && *row.ToolUUID == toolUUID {
-		return HarnessToolEventInFlight, turnRef, nil
-	}
 	if row.State == "pending" && row.WakePending && row.ResumeInputKind == HarnessToolResult &&
 		row.ResumeInputUUID != nil && *row.ResumeInputUUID == toolUUID {
 		return HarnessToolEventNeedsWake, turnRef, &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}
 	}
-	if row.State == HarnessWaitingTool && row.ResumeInputKind == HarnessToolResult &&
-		row.ResumeInputUUID != nil && *row.ResumeInputUUID == toolUUID &&
-		row.ToolUUID != nil && *row.ToolUUID == toolUUID {
+	switch row.State {
+	case HarnessWaitingTool, "running", "pending", HarnessWaitingSubagent:
 		return HarnessToolEventReady, turnRef, nil
+	default:
+		return HarnessToolEventIgnored, HarnessTurnRef{}, nil
 	}
-	return HarnessToolEventIgnored, turnRef, nil
 }
 
-func advanceWaitingHarnessToolTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turnRef HarnessTurnRef, row harnessTurnRow, batch []harnessToolRow, toolUUID string) (*HarnessWake, error) {
+func advanceToolEventBatchTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turnRef HarnessTurnRef, row harnessTurnRow, batch []harnessToolRow, toolUUID string) (*HarnessWake, bool, error) {
 	nextTaskUUID, nextToolUUID, nextKind, nextState := nextBatchTask(batch, toolUUID)
-	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
-		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(turnRef), row.UUID, batch); err != nil {
-			return nil, err
+	if nextKind == HarnessToolTask {
+		if row.State == HarnessWaitingTool && !batchToolIsAsync(batch, nextToolUUID) {
+			if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
+				Ref: turnRef, FromState: HarnessWaitingTool, ResumeKind: HarnessToolResult,
+				TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: toolUUID,
+			})); err != nil {
+				return nil, false, err
+			}
+			return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, false, nil
 		}
-		if err := requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
-			Ref: turnRef, FromState: HarnessWaitingTool, ResumeKind: HarnessToolResult,
-			TaskUUID: uuid.NewString(), InputUUID: toolUUID,
-		})); err != nil {
-			return nil, err
-		}
-		return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, nil
+		return nil, false, nil
 	}
 	if nextState == HarnessWaitingSubagent {
+		if row.State == HarnessWaitingSubagent {
+			return nil, false, nil
+		}
 		if err := requireHarnessLease(mapper.ParkWaitingSubagent(ctx, harnessResumeWaitingParams{
-			Ref: turnRef, FromState: HarnessWaitingTool, ResumeKind: HarnessToolResult,
+			Ref: turnRef, FromState: row.State, ResumeKind: HarnessToolResult,
 			TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: toolUUID,
 		})); err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		return nil, nil
+		return nil, row.State == "running", nil
+	}
+	if row.State == "running" || row.State == "pending" {
+		if err := advanceRunningBatchTx(ctx, executor, mapper, turnRef, row, batch, toolUUID); err != nil {
+			return nil, false, err
+		}
+		return nil, row.State == "running", nil
+	}
+	if row.CompactAfterTools && row.canAutoCompact() {
+		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(turnRef), row.UUID, batch); err != nil {
+			return nil, false, err
+		}
+		if err := requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
+			Ref: turnRef, FromState: row.State, ResumeKind: HarnessToolResult,
+			TaskUUID: uuid.NewString(), InputUUID: toolUUID,
+		})); err != nil {
+			return nil, false, err
+		}
+		return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, false, nil
 	}
 	if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
-		Ref: turnRef, FromState: HarnessWaitingTool, ResumeKind: HarnessToolResult,
+		Ref: turnRef, FromState: row.State, ResumeKind: HarnessToolResult,
 		TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: toolUUID,
 	})); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, nil
+	return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, false, nil
+}
+
+func advanceRunningBatchTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turnRef HarnessTurnRef, row harnessTurnRow, batch []harnessToolRow, fallbackToolUUID string) error {
+	if row.CompactAfterTools && row.canAutoCompact() {
+		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(turnRef), row.UUID, batch); err != nil {
+			return err
+		}
+		return requireHarnessLease(mapper.AdvanceRunningCompaction(ctx, harnessResumeWaitingParams{
+			Ref: turnRef, FromState: row.State, TaskUUID: uuid.NewString(),
+		}))
+	}
+	return requireHarnessLease(mapper.AdvanceRunningTools(ctx, harnessResumeWaitingParams{
+		Ref: turnRef, FromState: row.State, TaskUUID: uuid.NewString(), ToolUUID: fallbackToolUUID, Kind: HarnessModelTask,
+	}))
 }

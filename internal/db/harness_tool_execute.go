@@ -1,0 +1,221 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/yourbatis"
+)
+
+const (
+	HarnessToolDispatchPendingApproval = "pending_approval"
+	HarnessToolDispatchQueued          = "queued"
+	HarnessToolDispatchDispatched      = "dispatched"
+	HarnessToolDispatchCompleted       = "completed"
+	HarnessToolDispatchCancelled       = "cancelled"
+)
+
+type HarnessToolExecution struct {
+	Turn                  HarnessTurnRef
+	SessionExternalID     string
+	ThreadExternalID      string
+	CodeSessionUUID       string
+	CodeSessionExternalID string
+	MessageID             string
+	ToolUUID              string
+	CallID                string
+	ToolName              string
+	Arguments             json.RawMessage
+	Decision              string
+	Pool                  string
+	DispatchState         string
+	TurnState             string
+	WorkerEpoch           int64
+}
+
+type HarnessToolExecutionStatus string
+
+const (
+	HarnessToolExecutionReady   HarnessToolExecutionStatus = "ready"
+	HarnessToolExecutionIgnored HarnessToolExecutionStatus = "ignored"
+)
+
+type HarnessToolExecutionInspection struct {
+	Status    HarnessToolExecutionStatus
+	Execution HarnessToolExecution
+}
+
+type HarnessToolDispatchResult struct {
+	Status HarnessToolExecutionStatus
+	Call   SandboxToolCall
+}
+
+func (r harnessToolExecutionRow) execution() HarnessToolExecution {
+	threadExternalID := ""
+	if r.ThreadExternalID != nil {
+		threadExternalID = *r.ThreadExternalID
+	}
+	return HarnessToolExecution{
+		Turn: HarnessTurnRef{
+			UUID:             r.ExecutionTurnUUID,
+			OrganizationUUID: r.OrganizationUUID,
+			WorkspaceUUID:    r.WorkspaceUUID,
+			SessionUUID:      r.SessionUUID,
+			ThreadUUID:       r.ThreadUUID,
+		},
+		SessionExternalID:     r.SessionExternalID,
+		ThreadExternalID:      threadExternalID,
+		CodeSessionUUID:       r.CodeSessionUUID,
+		CodeSessionExternalID: r.CodeSessionExternalID,
+		MessageID:             r.MessageID,
+		ToolUUID:              r.ToolUUID,
+		CallID:                r.CallID,
+		ToolName:              r.ToolName,
+		Arguments:             r.Arguments,
+		Decision:              r.Decision,
+		Pool:                  r.Pool,
+		DispatchState:         r.DispatchState,
+		TurnState:             r.TurnState,
+		WorkerEpoch:           r.WorkerEpoch,
+	}
+}
+
+func (e HarnessToolExecution) SandboxThreadID() string {
+	if e.ThreadExternalID != "" {
+		return e.ThreadExternalID
+	}
+	return "root"
+}
+
+func (d *DB) ListDispatchableHarnessToolExecutions(ctx context.Context, limit int) ([]HarnessToolExecution, error) {
+	rows, err := NewCloudHarnessMapper(d.mapperDB).ListDispatchableToolExecutions(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	items := make([]HarnessToolExecution, 0, len(rows))
+	for _, row := range rows {
+		items = append(items, row.execution())
+	}
+	return items, nil
+}
+
+func (d *DB) MarkHarnessToolExecutionPublished(ctx context.Context, ref HarnessTurnRef, toolUUID string) error {
+	return NewCloudHarnessMapper(d.mapperDB).MarkToolExecutionPublished(ctx, ref.normalized(), toolUUID)
+}
+
+func harnessToolExecutionTurnActive(state string) bool {
+	return state == "pending" || state == "running" || state == HarnessWaitingTool
+}
+
+func (d *DB) InspectHarnessToolExecution(ctx context.Context, ref HarnessTurnRef, toolUUID string) (HarnessToolExecutionInspection, error) {
+	ref = ref.normalized()
+	row, found, err := NewCloudHarnessMapper(d.mapperDB).FindToolExecution(ctx, ref, toolUUID)
+	if err != nil {
+		return HarnessToolExecutionInspection{}, err
+	}
+	if !found || row.Result != nil || row.DispatchState != HarnessToolDispatchQueued {
+		return HarnessToolExecutionInspection{Status: HarnessToolExecutionIgnored}, nil
+	}
+	if !harnessToolExecutionTurnActive(row.TurnState) {
+		return HarnessToolExecutionInspection{Status: HarnessToolExecutionIgnored}, nil
+	}
+	return HarnessToolExecutionInspection{
+		Status:    HarnessToolExecutionReady,
+		Execution: row.execution(),
+	}, nil
+}
+
+func (d *DB) DispatchHarnessSandboxToolCall(ctx context.Context, ref HarnessTurnRef, toolUUID string, submission SandboxToolCallSubmission) (HarnessToolDispatchResult, error) {
+	ref = ref.normalized()
+	var dispatch HarnessToolDispatchResult
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		sandboxMapper := NewSandboxToolCallMapper(executor)
+		codeSessionUUID, found, err := sandboxMapper.LockHarnessSession(ctx, submission.Scope, ref.SessionUUID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			dispatch = HarnessToolDispatchResult{Status: HarnessToolExecutionIgnored}
+			return nil
+		}
+		cloudMapper := NewCloudHarnessMapper(executor)
+		turn, found, err := cloudMapper.Lock(ctx, ref)
+		if err != nil {
+			return err
+		}
+		if !found || !harnessToolExecutionTurnActive(turn.State) {
+			dispatch = HarnessToolDispatchResult{Status: HarnessToolExecutionIgnored}
+			return nil
+		}
+		toolRow, found, err := cloudMapper.FindTool(ctx, ref, toolUUID)
+		if err != nil {
+			return err
+		}
+		if !found || toolRow.Result != nil || toolRow.DispatchState != HarnessToolDispatchQueued || toolRow.Pool != sessioncontract.HarnessToolPoolSandbox {
+			dispatch = HarnessToolDispatchResult{Status: HarnessToolExecutionIgnored}
+			return nil
+		}
+		submission.Scope.WorkerEpoch = turn.WorkerEpoch
+		call, err := d.submitSandboxToolCallTx(ctx, executor, sandboxMapper, codeSessionUUID, submission)
+		if err != nil {
+			return err
+		}
+		rows, err := cloudMapper.MarkToolExecutionDispatched(ctx, ref, toolUUID, call.UUID)
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return ErrInvalidState
+		}
+		dispatch = HarnessToolDispatchResult{
+			Status: HarnessToolExecutionReady,
+			Call:   call,
+		}
+		return nil
+	})
+	return dispatch, err
+}
+
+func (d *DB) ListUnsettledHarnessSandboxToolEvents(ctx context.Context, limit int) ([]HarnessToolEvent, error) {
+	rows, err := NewCloudHarnessMapper(d.mapperDB).ListUnsettledSandboxToolEvents(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+	events := make([]HarnessToolEvent, 0, len(rows))
+	for _, row := range rows {
+		occurredAt := row.UpdatedAt.UTC()
+		if row.FinishedAt != nil && !row.FinishedAt.IsZero() {
+			occurredAt = row.FinishedAt.UTC()
+		}
+		if occurredAt.IsZero() {
+			occurredAt = time.Now().UTC()
+		}
+		var resultBytes int64
+		if row.ResultBytes != nil {
+			resultBytes = *row.ResultBytes
+		}
+		var resultSHA256 string
+		if row.ResultSHA256 != nil {
+			resultSHA256 = *row.ResultSHA256
+		}
+		events = append(events, HarnessToolEvent{
+			Kind:             HarnessToolEventKindTerminal,
+			OrganizationUUID: row.OrganizationUUID,
+			WorkspaceUUID:    row.WorkspaceUUID,
+			SessionUUID:      row.SessionUUID,
+			ThreadUUID:       row.ThreadUUID,
+			CodeSessionUUID:  row.CodeSessionUUID,
+			CallUUID:         row.CallUUID,
+			ToolUUID:         row.ToolUUID,
+			ToolName:         row.ToolName,
+			Attempt:          row.Attempt,
+			State:            row.State,
+			ResultBytes:      resultBytes,
+			ResultSHA256:     resultSHA256,
+			OccurredAt:       occurredAt,
+		})
+	}
+	return events, nil
+}

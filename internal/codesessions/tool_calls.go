@@ -175,7 +175,7 @@ func (h *Handler) submitToolCall(w http.ResponseWriter, r *http.Request, scope d
 		timeout = 630000
 	}
 	call, err := h.db.SubmitSandboxToolCall(r.Context(), db.SandboxToolCallSubmission{Scope: scope, Tool: request.Tool, Input: request.Input, QueueTimeout: toolCallQueueTimeout, Timeout: time.Duration(timeout) * time.Millisecond, Validate: func(ctx context.Context) (db.SandboxToolCallValidation, error) {
-		failure, finalizer, state, err := h.prepareToolCallMemory(r.WithContext(ctx), session, request)
+		failure, finalizer, state, err := h.prepareToolCallMemory(ctx, session, request)
 		return db.SandboxToolCallValidation{Failure: failure, Finalizer: finalizer, FinalizerState: state, FinalizeAfter: 30 * time.Second}, err
 	}})
 	if err == nil {

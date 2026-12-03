@@ -66,18 +66,23 @@ type harnessFinishParams struct {
 }
 
 type harnessToolRow struct {
-	UUID               string  `db:"uuid"`
-	MessageID          string  `db:"message_id"`
-	CallIndex          int     `db:"call_index"`
-	CallID             string  `db:"call_id"`
-	Name               string  `db:"tool_name"`
-	Arguments          []byte  `db:"arguments"`
-	ApprovalRequired   bool    `db:"approval_required"`
-	Decision           string  `db:"decision"`
-	DenyMessage        string  `db:"deny_message"`
-	Result             *string `db:"result_text"`
-	Failed             bool    `db:"result_failed"`
-	SubagentThreadUUID *string `db:"subagent_thread_uuid"`
+	UUID               string     `db:"uuid"`
+	MessageID          string     `db:"message_id"`
+	CallIndex          int        `db:"call_index"`
+	CallID             string     `db:"call_id"`
+	Name               string     `db:"tool_name"`
+	Arguments          []byte     `db:"arguments"`
+	ApprovalRequired   bool       `db:"approval_required"`
+	Decision           string     `db:"decision"`
+	DenyMessage        string     `db:"deny_message"`
+	Result             *string    `db:"result_text"`
+	Failed             bool       `db:"result_failed"`
+	SubagentThreadUUID *string    `db:"subagent_thread_uuid"`
+	Pool               string     `db:"pool"`
+	DispatchState      string     `db:"dispatch_state"`
+	PublishedAt        *time.Time `db:"published_at"`
+	DispatchedAt       *time.Time `db:"dispatched_at"`
+	SandboxCallUUID    *string    `db:"sandbox_call_uuid"`
 }
 
 type harnessTaskParams struct {
@@ -99,6 +104,48 @@ type harnessToolInsertParams struct {
 	Name              string
 	Arguments         string
 	ApprovalRequired  bool
+	Pool              string
+	DispatchState     string
+}
+
+type harnessToolExecutionRow struct {
+	OrganizationUUID      string  `db:"organization_uuid"`
+	WorkspaceUUID         string  `db:"workspace_uuid"`
+	SessionUUID           string  `db:"session_uuid"`
+	SessionExternalID     string  `db:"session_external_id"`
+	ThreadUUID            string  `db:"thread_uuid"`
+	ThreadExternalID      *string `db:"thread_external_id"`
+	CodeSessionUUID       string  `db:"code_session_uuid"`
+	CodeSessionExternalID string  `db:"code_session_external_id"`
+	ExecutionTurnUUID     string  `db:"execution_turn_uuid"`
+	MessageID             string  `db:"message_id"`
+	ToolUUID              string  `db:"tool_uuid"`
+	CallID                string  `db:"call_id"`
+	ToolName              string  `db:"tool_name"`
+	Arguments             []byte  `db:"arguments"`
+	Decision              string  `db:"decision"`
+	Pool                  string  `db:"pool"`
+	DispatchState         string  `db:"dispatch_state"`
+	Result                *string `db:"result_text"`
+	TurnState             string  `db:"turn_state"`
+	WorkerEpoch           int64   `db:"worker_epoch"`
+}
+
+type harnessUnsettledSandboxEventRow struct {
+	OrganizationUUID string     `db:"organization_uuid"`
+	WorkspaceUUID    string     `db:"workspace_uuid"`
+	SessionUUID      string     `db:"session_uuid"`
+	ThreadUUID       string     `db:"thread_uuid"`
+	CodeSessionUUID  string     `db:"code_session_uuid"`
+	CallUUID         string     `db:"call_uuid"`
+	ToolUUID         string     `db:"tool_uuid"`
+	ToolName         string     `db:"tool_name"`
+	Attempt          int        `db:"attempt"`
+	State            string     `db:"state"`
+	ResultBytes      *int64     `db:"result_bytes"`
+	ResultSHA256     *string    `db:"result_sha256"`
+	FinishedAt       *time.Time `db:"finished_at"`
+	UpdatedAt        time.Time  `db:"updated_at"`
 }
 
 type harnessToolDecisionParams struct {
@@ -161,9 +208,18 @@ type CloudHarnessMapper interface {
 	LockWaitingChoice(ctx context.Context, ref HarnessTurnRef) (harnessTurnRow, bool, error)
 	FindResumeWork(ctx context.Context, ref HarnessTurnRef, kind string) (harnessTurnRow, bool, error)
 	ResumeWaitingTools(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
+	AdvanceRunningTools(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
 	ParkWaitingSubagent(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
 	ResumeWaitingCompaction(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
+	AdvanceRunningCompaction(ctx context.Context, params harnessResumeWaitingParams) (int64, error)
 	FindToolEventScope(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID, threadID string) (harnessToolEventScopeRow, bool, error)
+	ListDispatchableToolExecutions(ctx context.Context, limit int) ([]harnessToolExecutionRow, error)
+	FindToolExecution(ctx context.Context, ref HarnessTurnRef, toolUUID string) (harnessToolExecutionRow, bool, error)
+	QueueBatchToolExecutions(ctx context.Context, ref HarnessTurnRef, toolUUID string) (int64, error)
+	MarkToolExecutionPublished(ctx context.Context, ref HarnessTurnRef, toolUUID string) error
+	MarkToolExecutionDispatched(ctx context.Context, ref HarnessTurnRef, toolUUID, sandboxCallUUID string) (int64, error)
+	CancelTurnToolExecutions(ctx context.Context, ref HarnessTurnRef) error
+	ListUnsettledSandboxToolEvents(ctx context.Context, limit int) ([]harnessUnsettledSandboxEventRow, error)
 	ParkTool(ctx context.Context, params harnessLeaseParams, toolUUID string) (int64, error)
 	ListReadyInputs(ctx context.Context, limit int) ([]harnessWakeRow, error)
 	MarkInputPublished(ctx context.Context, ref HarnessTurnRef, inputUUID string) error

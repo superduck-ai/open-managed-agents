@@ -192,7 +192,7 @@ func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, tok
 				ID: cloudharness.ToolCallID(tool.CallID), Name: tool.Name, Arguments: string(tool.Arguments),
 			}}},
 			DispatchTool: func(ctx context.Context, _ cloudharness.ToolWork) error {
-				return w.executeTool(ctx, claim, token)
+				return w.executeTool(ctx, claim, tool, token)
 			},
 		}, cloudharness.StepInput{Message: cloudharness.InputMessage{
 			GroupID: cloudharness.ThreadID(threadID), Content: cloudharness.ResumeThread{},

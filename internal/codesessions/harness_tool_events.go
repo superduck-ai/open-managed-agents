@@ -140,8 +140,23 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 		)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
+	h.notifyHarnessBatchReady(event.SessionUUID, event.ThreadUUID, settlement)
 	decision, _ := h.resolveToolEventStatus(ctx, event, settlement.Status, settlement.Wake)
 	return decision
+}
+
+func (h *Handler) notifyHarnessBatchReady(sessionUUID, threadUUID string, settlement db.HarnessToolEventSettlement) {
+	if !settlement.BatchReady || settlement.MessageID == "" || h.service == nil || h.service.harnessBatchReadyPublisher == nil {
+		return
+	}
+	if err := h.service.harnessBatchReadyPublisher(sessionUUID, threadUUID, settlement.MessageID); err != nil {
+		h.logger.Warn("publish harness tool batch ready failed",
+			"session_uuid", sessionUUID,
+			"thread_uuid", threadUUID,
+			"message_id", settlement.MessageID,
+			"error", err,
+		)
+	}
 }
 
 func (h *Handler) resolveToolEventStatus(ctx context.Context, event db.HarnessToolEvent, status db.HarnessToolEventStatus, wake *db.HarnessWake) (HarnessToolEventDecision, bool) {

@@ -128,8 +128,11 @@ func run(bootstrap *slog.Logger) (err error) {
 	var harnessSessionPurger func(context.Context, string) error
 	var harnessThreadPurger func(context.Context, string, string) error
 	var harnessControlPublisher func(context.Context, db.HarnessControlSignal) error
+	var harnessToolExecutePublisher func(context.Context, db.HarnessToolExecution) error
+	var harnessToolExecuteConsumer codesessions.HarnessToolExecuteConsumer
 	var harnessToolEventPublisher func(context.Context, db.HarnessToolEvent) error
 	var harnessToolEventConsumer codesessions.HarnessToolEventConsumer
+	var harnessBatchReadyPublisher func(string, string, string) error
 	if cfg.EnvironmentRunner.CloudHarness {
 		harnessQueue, err := harnessworker.Provision(ctx, natsConnection, cfg.NATS.WorkerEventStream.Replicas)
 		if err != nil {
@@ -139,8 +142,11 @@ func run(bootstrap *slog.Logger) (err error) {
 		harnessSessionPurger = harnessQueue.PurgeSession
 		harnessThreadPurger = harnessQueue.PurgeThread
 		harnessControlPublisher = harnessQueue.PublishControl
+		harnessToolExecutePublisher = harnessQueue.PublishToolExecute
+		harnessToolExecuteConsumer = harnessQueue.ConsumeSandboxToolExecutions
 		harnessToolEventPublisher = harnessQueue.PublishToolEvent
 		harnessToolEventConsumer = harnessQueue.ConsumeToolEvents
+		harnessBatchReadyPublisher = harnessQueue.PublishToolBatchReady
 	}
 	sessionEventBus, err := sessionfanout.NewNATS(ctx, natsConnection, logger.With("component", "session_event_bus"))
 	if err != nil {
@@ -306,9 +312,12 @@ func run(bootstrap *slog.Logger) (err error) {
 		HarnessInputSender:        harnessInputSender,
 		HarnessSessionPurger:      harnessSessionPurger,
 		HarnessThreadPurger:       harnessThreadPurger,
-		HarnessControlPublisher:   harnessControlPublisher,
-		HarnessToolEventPublisher: harnessToolEventPublisher,
-		HarnessToolEventConsumer:  harnessToolEventConsumer,
+		HarnessControlPublisher:     harnessControlPublisher,
+		HarnessToolExecutePublisher: harnessToolExecutePublisher,
+		HarnessToolExecuteConsumer:  harnessToolExecuteConsumer,
+		HarnessToolEventPublisher:   harnessToolEventPublisher,
+		HarnessToolEventConsumer:    harnessToolEventConsumer,
+		HarnessBatchReadyPublisher:  harnessBatchReadyPublisher,
 		TunnelBroker:              tunnelBroker,
 		TunnelPresence:            tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
 		WorkerEventAcks:           workerEventAcks,
@@ -444,10 +453,11 @@ func startStateMetrics(ctx context.Context, cfg config.Config, database *db.DB, 
 	streams := []string{workerevents.StreamName, webhooks.StreamName, tunnels.CommandStreamName, telemetryexport.StreamName}
 	consumers := []statemetrics.ConsumerTarget{{Stream: webhooks.StreamName, Consumer: webhooks.DeliveryConsumerName}}
 	if cfg.EnvironmentRunner.CloudHarness {
-		streams = append(streams, harnessworker.TurnsStreamName, harnessworker.ResumesStreamName, harnessworker.ToolEventsStreamName)
+		streams = append(streams, harnessworker.TurnsStreamName, harnessworker.ResumesStreamName, harnessworker.ToolExecuteStreamName, harnessworker.ToolEventsStreamName)
 		consumers = append(consumers,
 			statemetrics.ConsumerTarget{Stream: harnessworker.TurnsStreamName, Consumer: harnessworker.TurnsConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ResumesStreamName, Consumer: harnessworker.ResumesConsumerName},
+			statemetrics.ConsumerTarget{Stream: harnessworker.ToolExecuteStreamName, Consumer: harnessworker.ToolExecuteSandboxConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ToolEventsStreamName, Consumer: harnessworker.ToolEventsConsumerName},
 		)
 	}

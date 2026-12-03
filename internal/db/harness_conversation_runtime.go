@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -112,8 +113,18 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 		return nil, nil
 	}
 	mapper := NewCloudHarnessMapper(executor)
+	_, immediateDispatch := completion.Pending.(harness.ToolWork)
 	tools := make([]HarnessTool, 0, len(calls))
 	for index, call := range calls {
+		pool := sessioncontract.HarnessToolPool(call.Name)
+		dispatchState := ""
+		if pool != "" {
+			if immediateDispatch {
+				dispatchState = HarnessToolDispatchQueued
+			} else {
+				dispatchState = HarnessToolDispatchPendingApproval
+			}
+		}
 		tool := HarnessTool{
 			MessageID:        messageID,
 			CallIndex:        index,
@@ -122,6 +133,8 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 			CallID:           string(call.ID),
 			Name:             call.Name,
 			Arguments:        json.RawMessage(call.Arguments),
+			Pool:             pool,
+			DispatchState:    dispatchState,
 		}
 		if err := requireHarnessLease(mapper.InsertTool(ctx, harnessToolInsertParams{
 			Key:               key,
@@ -134,6 +147,8 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 			Name:              tool.Name,
 			Arguments:         call.Arguments,
 			ApprovalRequired:  tool.ApprovalRequired,
+			Pool:              tool.Pool,
+			DispatchState:     tool.DispatchState,
 		})); err != nil {
 			return nil, err
 		}

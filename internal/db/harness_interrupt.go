@@ -411,6 +411,9 @@ func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, ref Ha
 }
 
 func stopHarnessPendingTools(ctx context.Context, mapper CloudHarnessMapper, ref HarnessTurnRef, row harnessTurnRow) ([]harness.MessageWithID, []harnessToolRow, error) {
+	if err := mapper.CancelTurnToolExecutions(ctx, ref); err != nil {
+		return nil, nil, err
+	}
 	batch, err := harnessHistoryToolBatch(ctx, mapper, ref, row)
 	if err != nil {
 		return nil, nil, err

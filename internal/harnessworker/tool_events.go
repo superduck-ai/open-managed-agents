@@ -134,8 +134,13 @@ func (q *Queue) ConsumeToolEvents(ctx context.Context, logger *slog.Logger, hand
 	if q == nil || q.toolEvents == nil || handle == nil {
 		return
 	}
-	logger = logging.LoggerOrDefault(logger)
-	slots := make(chan struct{}, toolEventConcurrency)
+	consumePullPool(ctx, q.toolEvents, toolEventConcurrency, toolEventFetchWait, logging.LoggerOrDefault(logger), "harness tool event fetch failed", func(ctx context.Context, logger *slog.Logger, message jetstream.Msg) {
+		processToolEventMessage(ctx, logger, message, handle)
+	})
+}
+
+func consumePullPool(ctx context.Context, consumer jetstream.Consumer, concurrency int, fetchWait time.Duration, logger *slog.Logger, fetchFailMsg string, process func(context.Context, *slog.Logger, jetstream.Msg)) {
+	slots := make(chan struct{}, concurrency)
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	for ctx.Err() == nil {
@@ -144,13 +149,13 @@ func (q *Queue) ConsumeToolEvents(ctx context.Context, logger *slog.Logger, hand
 			return
 		case slots <- struct{}{}:
 		}
-		message, err := fetchConsumer(ctx, q.toolEvents, toolEventFetchWait)
+		message, err := fetchConsumer(ctx, consumer, fetchWait)
 		if message == nil {
 			<-slots
 			if err == nil || ctx.Err() != nil {
 				continue
 			}
-			logger.WarnContext(ctx, "harness tool event fetch failed", "error", err)
+			logger.WarnContext(ctx, fetchFailMsg, "error", err)
 			select {
 			case <-ctx.Done():
 				return
@@ -160,8 +165,23 @@ func (q *Queue) ConsumeToolEvents(ctx context.Context, logger *slog.Logger, hand
 		}
 		workers.Go(func() {
 			defer func() { <-slots }()
-			processToolEventMessage(ctx, logger, message, handle)
+			process(ctx, logger, message)
 		})
+	}
+}
+
+func settleToolMessage(ctx context.Context, logger *slog.Logger, message jetstream.Msg, decision codesessions.HarnessToolEventDecision, ackFailMsg, nakFailMsg string, attrs ...any) {
+	if !decision.Retry {
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), toolEventAckTimeout)
+		defer cancel()
+		if ackErr := message.DoubleAck(ackCtx); ackErr != nil {
+			logger.WarnContext(ctx, ackFailMsg, append(attrs, "error", ackErr)...)
+		}
+		return
+	}
+	delay := toolEventRetryDelay(message, decision.Delay)
+	if nakErr := message.NakWithDelay(delay); nakErr != nil {
+		logger.WarnContext(ctx, nakFailMsg, append(attrs, "error", nakErr)...)
 	}
 }
 
@@ -175,30 +195,12 @@ func processToolEventMessage(ctx context.Context, logger *slog.Logger, message j
 		return
 	}
 	decision := handle(ctx, envelope.event())
-	if !decision.Retry {
-		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), toolEventAckTimeout)
-		defer cancel()
-		if ackErr := message.DoubleAck(ackCtx); ackErr != nil {
-			logger.WarnContext(ctx, "ack harness tool event failed",
-				"session_uuid", envelope.SessionUUID,
-				"thread_uuid", envelope.ThreadUUID,
-				"call_uuid", envelope.CallUUID,
-				"tool_uuid", envelope.ToolUUID,
-				"error", ackErr,
-			)
-		}
-		return
-	}
-	delay := toolEventRetryDelay(message, decision.Delay)
-	if nakErr := message.NakWithDelay(delay); nakErr != nil {
-		logger.WarnContext(ctx, "nak harness tool event failed",
-			"session_uuid", envelope.SessionUUID,
-			"thread_uuid", envelope.ThreadUUID,
-			"call_uuid", envelope.CallUUID,
-			"tool_uuid", envelope.ToolUUID,
-			"error", nakErr,
-		)
-	}
+	settleToolMessage(ctx, logger, message, decision, "ack harness tool event failed", "nak harness tool event failed",
+		"session_uuid", envelope.SessionUUID,
+		"thread_uuid", envelope.ThreadUUID,
+		"call_uuid", envelope.CallUUID,
+		"tool_uuid", envelope.ToolUUID,
+	)
 }
 
 func toolEventRetryDelay(message jetstream.Msg, base time.Duration) time.Duration {

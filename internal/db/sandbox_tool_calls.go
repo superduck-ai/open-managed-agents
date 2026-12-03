@@ -23,70 +23,82 @@ func (d *DB) SubmitSandboxToolCall(ctx context.Context, submission SandboxToolCa
 	var result SandboxToolCall
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewSandboxToolCallMapper(executor)
-		scope := submission.Scope
-		sessionUUID, found, err := lockToolCallWorker(ctx, mapper, scope)
+		sessionUUID, found, err := lockToolCallWorker(ctx, mapper, submission.Scope)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return ErrWorkerEpochMismatch
 		}
-		now, err := mapper.Now(ctx)
-		if err != nil {
-			return err
-		}
-		row := sandboxToolCallRow{
-			UUID:             uuid.NewString(),
-			OrganizationUUID: scope.OrganizationUUID,
-			WorkspaceUUID:    scope.WorkspaceUUID,
-			CodeSessionUUID:  sessionUUID,
-			ExternalID:       scope.CallID,
-			ThreadID:         scope.ThreadID,
-			WorkerEpoch:      scope.WorkerEpoch,
-			ToolName:         submission.Tool,
-			Input:            submission.Input,
-			State:            "pending",
-			DeadlineAt:       now.Add(submission.QueueTimeout),
-			TimeoutMS:        positiveMilliseconds(submission.Timeout),
-			CreatedAt:        now,
-			UpdatedAt:        now,
-		}
-		if submission.Validate != nil {
-			existing, exists, err := mapper.Find(ctx, scope)
-			if err != nil {
-				return err
-			}
-			if exists {
-				return toolCallSubmissionResult(existing, submission, &result)
-			}
-			validation, err := submission.Validate(context.WithValue(ctx, validationExecutorKey{}, validationExecutor{database: d, executor: executor}))
-			if err != nil {
-				return err
-			}
-			row.Finalizer, row.FinalizerState = validation.Finalizer, validation.FinalizerState
-			if validation.Finalizer != nil {
-				if validation.FinalizeAfter <= 0 {
-					return ErrPreconditionFailed
-				}
-				row.FinalizeTimeoutMS = validation.FinalizeAfter.Milliseconds()
-			}
-			if len(validation.Failure) > 0 {
-				row.State, row.Result, row.FinishedAt = "failed", validation.Failure, &now
-			}
-		}
-		if err := mapper.Insert(ctx, row); err != nil {
-			return err
-		}
-		row, found, err = mapper.Find(ctx, scope)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return ErrNotFound
-		}
-		return toolCallSubmissionResult(row, submission, &result)
+		result, err = d.submitSandboxToolCallTx(ctx, executor, mapper, sessionUUID, submission)
+		return err
 	})
 	return result, err
+}
+
+func (d *DB) submitSandboxToolCallTx(ctx context.Context, executor yourbatis.Executor, mapper SandboxToolCallMapper, sessionUUID string, submission SandboxToolCallSubmission) (SandboxToolCall, error) {
+	scope := submission.Scope
+	now, err := mapper.Now(ctx)
+	if err != nil {
+		return SandboxToolCall{}, err
+	}
+	row := sandboxToolCallRow{
+		UUID:             uuid.NewString(),
+		OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID:    scope.WorkspaceUUID,
+		CodeSessionUUID:  sessionUUID,
+		ExternalID:       scope.CallID,
+		ThreadID:         scope.ThreadID,
+		WorkerEpoch:      scope.WorkerEpoch,
+		ToolName:         submission.Tool,
+		Input:            submission.Input,
+		State:            "pending",
+		DeadlineAt:       now.Add(submission.QueueTimeout),
+		TimeoutMS:        positiveMilliseconds(submission.Timeout),
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	var result SandboxToolCall
+	if submission.Validate != nil {
+		existing, exists, err := mapper.Find(ctx, scope)
+		if err != nil {
+			return SandboxToolCall{}, err
+		}
+		if exists {
+			if err := toolCallSubmissionResult(existing, submission, &result); err != nil {
+				return SandboxToolCall{}, err
+			}
+			return result, nil
+		}
+		validation, err := submission.Validate(context.WithValue(ctx, validationExecutorKey{}, validationExecutor{database: d, executor: executor}))
+		if err != nil {
+			return SandboxToolCall{}, err
+		}
+		row.Finalizer, row.FinalizerState = validation.Finalizer, validation.FinalizerState
+		if validation.Finalizer != nil {
+			if validation.FinalizeAfter <= 0 {
+				return SandboxToolCall{}, ErrPreconditionFailed
+			}
+			row.FinalizeTimeoutMS = validation.FinalizeAfter.Milliseconds()
+		}
+		if len(validation.Failure) > 0 {
+			row.State, row.Result, row.FinishedAt = "failed", validation.Failure, &now
+		}
+	}
+	if err := mapper.Insert(ctx, row); err != nil {
+		return SandboxToolCall{}, err
+	}
+	row, found, err := mapper.Find(ctx, scope)
+	if err != nil {
+		return SandboxToolCall{}, err
+	}
+	if !found {
+		return SandboxToolCall{}, ErrNotFound
+	}
+	if err := toolCallSubmissionResult(row, submission, &result); err != nil {
+		return SandboxToolCall{}, err
+	}
+	return result, nil
 }
 
 func (d *DB) GetSandboxToolCall(ctx context.Context, scope SandboxToolCallScope) (SandboxToolCall, error) {

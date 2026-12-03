@@ -138,9 +138,12 @@ type ServerDeps struct {
 	HarnessInputSender        codesessions.HarnessInputSenderFactory
 	HarnessSessionPurger      func(context.Context, string) error
 	HarnessThreadPurger       func(context.Context, string, string) error
-	HarnessControlPublisher   func(context.Context, db.HarnessControlSignal) error
-	HarnessToolEventPublisher func(context.Context, db.HarnessToolEvent) error
-	HarnessToolEventConsumer  codesessions.HarnessToolEventConsumer
+	HarnessControlPublisher     func(context.Context, db.HarnessControlSignal) error
+	HarnessToolExecutePublisher func(context.Context, db.HarnessToolExecution) error
+	HarnessToolExecuteConsumer  codesessions.HarnessToolExecuteConsumer
+	HarnessToolEventPublisher   func(context.Context, db.HarnessToolEvent) error
+	HarnessToolEventConsumer    codesessions.HarnessToolEventConsumer
+	HarnessBatchReadyPublisher  func(string, string, string) error
 	TunnelBroker              *tunnelsapi.Broker
 	TunnelPresence            *tunnelsapi.ConnectorPresence
 	WorkerEventAcks           workerevents.AckStore
@@ -179,8 +182,11 @@ func NewServer(deps ServerDeps) *Server {
 		WithHarnessSessionPurger(deps.HarnessSessionPurger).
 		WithHarnessThreadPurger(deps.HarnessThreadPurger).
 		WithHarnessControlPublisher(deps.HarnessControlPublisher).
+		WithHarnessToolExecutePublisher(deps.HarnessToolExecutePublisher).
+		WithHarnessToolExecuteConsumer(deps.HarnessToolExecuteConsumer).
 		WithHarnessToolEventPublisher(deps.HarnessToolEventPublisher).
 		WithHarnessToolEventConsumer(deps.HarnessToolEventConsumer).
+		WithHarnessBatchReadyPublisher(deps.HarnessBatchReadyPublisher).
 		WithWorkerEventState(workerEventAcks, deps.ObjectStore).
 		WithBilling(billingCalculator).
 		WithSandboxTimeoutExtender(deps.SandboxTimeoutExtender, deps.Config.E2B.SandboxTimeout)
@@ -297,6 +303,7 @@ func NewServer(deps ServerDeps) *Server {
 	if deps.ToolCallContext != nil {
 		go s.codeSessions.RunToolCallMaintenance(deps.ToolCallContext)
 		go s.codeSessions.RunHarnessTurnMaintenance(deps.ToolCallContext)
+		go s.codeSessions.RunHarnessToolExecuteConsumer(deps.ToolCallContext)
 		go s.codeSessions.RunHarnessToolEventConsumer(deps.ToolCallContext)
 	}
 	s.router = router

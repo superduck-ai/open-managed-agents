@@ -43,6 +43,7 @@ type Handler struct {
 	resolveIdentity func(context.Context, auth.Principal, string) (string, error)
 	enqueueTitle    db.SessionTitleEnqueuer
 	ports           *sessionports.Settings
+	eventLocks      sessionEventLock
 }
 
 type SessionEventObserver interface {

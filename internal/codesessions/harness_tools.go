@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sandboxtools"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -196,6 +197,61 @@ func (h *Handler) handleHarnessToolWait(w http.ResponseWriter, r *http.Request) 
 	scope, _, _, ok := h.harnessToolScope(w, r)
 	if ok {
 		h.waitForToolCall(w, r, scope)
+	}
+}
+
+func (h *Handler) handleHarnessToolBatchWait(w http.ResponseWriter, r *http.Request) {
+	_, tool, lease, ok := h.harnessToolScope(w, r)
+	if !ok {
+		return
+	}
+	taskUUID := chi.URLParam(r, "task_uuid")
+	messageID, ready, err := h.db.HarnessToolBatchReady(r.Context(), lease.Ref, taskUUID)
+	if err != nil {
+		h.errorAdapter.Write(w, r, toolCallOperationError(err))
+		return
+	}
+	if ready {
+		writeToolCallJSON(w, http.StatusOK, struct {
+			State string `json:"state"`
+		}{State: "ready"})
+		return
+	}
+	if messageID == "" {
+		messageID = tool.MessageID
+	}
+	streamCtx, stopStream := httpapi.StreamContext(r.Context())
+	defer stopStream()
+	subject := "oma.harness.batch.v1." + lease.Ref.SessionUUID + "." + lease.Ref.EffectiveThreadUUID() + "." + messageID + ".done"
+	next, closeWait := h.toolCallWake(streamCtx, []string{subject}, toolCallWait(r, "wait_ms"))
+	defer closeWait()
+	for {
+		_, ready, err = h.db.HarnessToolBatchReady(r.Context(), lease.Ref, taskUUID)
+		if err != nil {
+			h.errorAdapter.Write(w, r, toolCallOperationError(err))
+			return
+		}
+		if ready {
+			writeToolCallJSON(w, http.StatusOK, struct {
+				State string `json:"state"`
+			}{State: "ready"})
+			return
+		}
+		if !next() {
+			_, ready, err = h.db.HarnessToolBatchReady(r.Context(), lease.Ref, taskUUID)
+			if err != nil {
+				h.errorAdapter.Write(w, r, toolCallOperationError(err))
+				return
+			}
+			state := "waiting"
+			if ready {
+				state = "ready"
+			}
+			writeToolCallJSON(w, http.StatusOK, struct {
+				State string `json:"state"`
+			}{State: state})
+			return
+		}
 	}
 }
 

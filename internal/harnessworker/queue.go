@@ -8,44 +8,54 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 const (
-	TurnsStreamName          = "OMA_HARNESS_TURNS"
-	TurnsConsumerName        = "oma_harness_turns"
-	ResumesStreamName        = "OMA_HARNESS_RESUMES"
-	ResumesConsumerName      = "oma_harness_resumes"
-	ToolEventsStreamName     = "OMA_HARNESS_TOOL_EVENTS"
-	ToolEventsConsumerName   = "oma_harness_tool_events"
-	turnsSubjectPrefix       = "oma.harness.turns.v1."
-	resumesSubjectPrefix     = "oma.harness.resumes.v1."
-	toolEventsSubjectPrefix  = "oma.harness.tool_events.v1."
-	turnsWildcardSubject     = turnsSubjectPrefix + ">"
-	resumesWildcardSubject   = resumesSubjectPrefix + ">"
-	toolEventsTerminalFilter = toolEventsSubjectPrefix + "*.*.*.terminal"
-	maxDeliveryMessageSize   = 1 << 20
-	maxToolEventMessageSize  = 64 << 10
+	TurnsStreamName                = "OMA_HARNESS_TURNS"
+	TurnsConsumerName              = "oma_harness_turns"
+	ResumesStreamName              = "OMA_HARNESS_RESUMES"
+	ResumesConsumerName            = "oma_harness_resumes"
+	ToolExecuteStreamName          = "OMA_HARNESS_TOOL_EXECUTE"
+	ToolExecuteSandboxConsumerName = "oma_harness_tool_execute_sandbox"
+	ToolEventsStreamName           = "OMA_HARNESS_TOOL_EVENTS"
+	ToolEventsConsumerName         = "oma_harness_tool_events"
+	turnsSubjectPrefix             = "oma.harness.turns.v1."
+	resumesSubjectPrefix           = "oma.harness.resumes.v1."
+	toolExecuteSubjectPrefix       = "oma.harness.tool.execute.v1."
+	toolEventsSubjectPrefix        = "oma.harness.tool_events.v1."
+	toolBatchReadySubjectPrefix    = "oma.harness.batch.v1."
+	turnsWildcardSubject           = turnsSubjectPrefix + ">"
+	resumesWildcardSubject         = resumesSubjectPrefix + ">"
+	toolExecuteWildcardSubject     = toolExecuteSubjectPrefix + ">"
+	toolExecuteSandboxFilter       = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolSandbox + ".>"
+	toolEventsTerminalFilter       = toolEventsSubjectPrefix + "*.*.*.terminal"
+	maxDeliveryMessageSize         = 1 << 20
+	maxToolEventMessageSize        = 64 << 10
 )
 
 type Queue struct {
-	conn       *nats.Conn
-	js         jetstream.JetStream
-	turns      jetstream.Consumer
-	resumes    jetstream.Consumer
-	toolEvents jetstream.Consumer
+	conn               *nats.Conn
+	js                 jetstream.JetStream
+	turns              jetstream.Consumer
+	resumes            jetstream.Consumer
+	toolExecuteSandbox jetstream.Consumer
+	toolEvents         jetstream.Consumer
 }
 
 type channelSpec struct {
-	stream     string
-	subject    string
-	consumer   string
-	maxMsgSize int32
+	stream        string
+	subject       string
+	filterSubject string
+	consumer      string
+	maxMsgSize    int32
 }
 
 var (
-	turnsChannelSpec      = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, consumer: TurnsConsumerName, maxMsgSize: maxDeliveryMessageSize}
-	resumesChannelSpec    = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, consumer: ResumesConsumerName, maxMsgSize: maxDeliveryMessageSize}
-	toolEventsChannelSpec = channelSpec{stream: ToolEventsStreamName, subject: toolEventsTerminalFilter, consumer: ToolEventsConsumerName, maxMsgSize: maxToolEventMessageSize}
+	turnsChannelSpec              = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, filterSubject: turnsWildcardSubject, consumer: TurnsConsumerName, maxMsgSize: maxDeliveryMessageSize}
+	resumesChannelSpec            = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: resumesWildcardSubject, consumer: ResumesConsumerName, maxMsgSize: maxDeliveryMessageSize}
+	toolExecuteSandboxChannelSpec = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteSandboxFilter, consumer: ToolExecuteSandboxConsumerName, maxMsgSize: maxDeliveryMessageSize}
+	toolEventsChannelSpec         = channelSpec{stream: ToolEventsStreamName, subject: toolEventsTerminalFilter, filterSubject: toolEventsTerminalFilter, consumer: ToolEventsConsumerName, maxMsgSize: maxToolEventMessageSize}
 )
 
 func turnSubject(sessionUUID, threadUUID string) string {
@@ -56,8 +66,23 @@ func resumeSubject(sessionUUID, threadUUID string) string {
 	return resumesSubjectPrefix + sessionUUID + "." + threadUUID
 }
 
+func toolExecuteSubject(pool, sessionUUID, threadUUID string) string {
+	return toolExecuteSubjectPrefix + pool + "." + sessionUUID + "." + threadUUID
+}
+
 func toolEventSubject(sessionUUID, threadUUID, callUUID, kind string) string {
 	return toolEventsSubjectPrefix + sessionUUID + "." + threadUUID + "." + callUUID + "." + kind
+}
+
+func ToolBatchReadySubject(sessionUUID, threadUUID, messageID string) string {
+	return toolBatchReadySubjectPrefix + sessionUUID + "." + threadUUID + "." + messageID + ".done"
+}
+
+func (q *Queue) PublishToolBatchReady(sessionUUID, threadUUID, messageID string) error {
+	if q == nil || q.conn == nil || !canonicalUUID(sessionUUID) || !canonicalUUID(threadUUID) || messageID == "" {
+		return nil
+	}
+	return q.conn.Publish(ToolBatchReadySubject(sessionUUID, threadUUID, messageID), nil)
 }
 
 func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue, error) {
@@ -73,11 +98,22 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
+	toolExecuteSandbox, err := provisionChannel(ctx, js, toolExecuteSandboxChannelSpec, replicas)
+	if err != nil {
+		return nil, err
+	}
 	toolEvents, err := provisionChannel(ctx, js, toolEventsChannelSpec, replicas)
 	if err != nil {
 		return nil, err
 	}
-	return &Queue{conn: connection, js: js, turns: turns, resumes: resumes, toolEvents: toolEvents}, nil
+	return &Queue{
+		conn:               connection,
+		js:                 js,
+		turns:              turns,
+		resumes:            resumes,
+		toolExecuteSandbox: toolExecuteSandbox,
+		toolEvents:         toolEvents,
+	}, nil
 }
 
 func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelSpec, replicas int) (jetstream.Consumer, error) {
@@ -90,7 +126,7 @@ func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelS
 		return nil, err
 	}
 	return js.CreateOrUpdateConsumer(ctx, spec.stream, jetstream.ConsumerConfig{
-		Durable: spec.consumer, FilterSubject: spec.subject, AckPolicy: jetstream.AckExplicitPolicy,
+		Durable: spec.consumer, FilterSubject: spec.filterSubject, AckPolicy: jetstream.AckExplicitPolicy,
 		AckWait: 45 * time.Second, MaxRequestBatch: 1, MaxDeliver: -1,
 	})
 }
@@ -118,6 +154,7 @@ func (q *Queue) PurgeSession(ctx context.Context, sessionUUID string) error {
 	return q.purgeTargets(ctx,
 		purgeTarget{TurnsStreamName, turnsSubjectPrefix + sessionUUID + ".>"},
 		purgeTarget{ResumesStreamName, resumesSubjectPrefix + sessionUUID + ".>"},
+		purgeTarget{ToolExecuteStreamName, toolExecuteSubjectPrefix + "*." + sessionUUID + ".>"},
 		purgeTarget{ToolEventsStreamName, toolEventsSubjectPrefix + sessionUUID + ".>"},
 	)
 }
@@ -129,6 +166,7 @@ func (q *Queue) PurgeThread(ctx context.Context, sessionUUID, threadUUID string)
 	return q.purgeTargets(ctx,
 		purgeTarget{TurnsStreamName, turnSubject(sessionUUID, threadUUID)},
 		purgeTarget{ResumesStreamName, resumeSubject(sessionUUID, threadUUID)},
+		purgeTarget{ToolExecuteStreamName, toolExecuteSubjectPrefix + "*." + sessionUUID + "." + threadUUID},
 		purgeTarget{ToolEventsStreamName, toolEventsSubjectPrefix + sessionUUID + "." + threadUUID + ".>"},
 	)
 }

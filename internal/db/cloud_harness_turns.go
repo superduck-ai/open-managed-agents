@@ -381,7 +381,14 @@ func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, s
 		if err := markHarnessCompactAfterToolsTx(ctx, mapper, lease, shouldCompact, completion.PreCompactionTokens); err != nil {
 			return false, nil, err
 		}
-		return true, stored, checkpointHarnessTool(ctx, mapper, lease, tools[0], "pending")
+		first := tools[0]
+		for _, tool := range tools {
+			if !tool.IsAsyncExecute() {
+				first = tool
+				break
+			}
+		}
+		return true, stored, checkpointHarnessTool(ctx, mapper, lease, first, "pending")
 	}
 	if !shouldCompact {
 		return false, nil, nil

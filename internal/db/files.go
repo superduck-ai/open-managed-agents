@@ -99,6 +99,25 @@ func (d *DB) ListFilesPage(ctx context.Context, params ListFilesPageParams) ([]F
 	return listFilesPage(ctx, d.mapperDB, params)
 }
 
+func (d *DB) ListFilesByIDs(ctx context.Context, workspaceUUID string, scopeID string, externalIDs []string) ([]FileRecord, error) {
+	if len(externalIDs) == 0 {
+		return []FileRecord{}, nil
+	}
+	params := newFileMapperListParams(workspaceUUID, scopeID)
+	params.ExternalIDs = externalIDs
+	mapper := NewFileMapper(d.mapperDB)
+	var (
+		rows []fileRecordRow
+		err  error
+	)
+	if params.SessionScope {
+		rows, err = mapper.ListSessionFilesByExternalIDs(ctx, params)
+	} else {
+		rows, err = mapper.ListFilesByExternalIDs(ctx, params)
+	}
+	return fileRecordsFromMapperRows(rows, err)
+}
+
 func (d *DB) SoftDeleteFile(ctx context.Context, workspaceUUID string, fileExternalID string) error {
 	return softDeleteFile(ctx, d.mapperDB, workspaceUUID, fileExternalID)
 }

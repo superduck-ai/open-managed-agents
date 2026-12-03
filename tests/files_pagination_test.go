@@ -108,4 +108,23 @@ func TestFilesPaginationCompatibility(t *testing.T) {
 			t.Fatalf("backward pagination did not terminate: %+v", page)
 		}
 	})
+
+	t.Run("success ids filter returns single terminal page", func(t *testing.T) {
+		selected := []string{fileIDs[1], fileIDs[4], "file_missing_" + uuid.NewV4().String()}
+		params := url.Values{}
+		for _, id := range selected {
+			params.Add("ids[]", id)
+		}
+		page := listFiles(t, app, params.Encode())
+		if page.HasMore || page.NextPage != nil || len(page.Data) != 2 {
+			t.Fatalf("ids filter page = %+v, want 2 items with next_page=null", page)
+		}
+		got := []string{page.Data[0].ID, page.Data[1].ID}
+		want := []string{fileIDs[4], fileIDs[1]}
+		if !slices.Equal(got, want) {
+			t.Fatalf("ids filter got %v, want %v", got, want)
+		}
+		resp := app.do(t, http.MethodGet, "/v1/files?"+params.Encode()+"&limit=1", nil, defaultTestKey, false, "")
+		assertError(t, resp, http.StatusBadRequest, "invalid_request_error")
+	})
 }

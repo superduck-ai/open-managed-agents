@@ -10,7 +10,9 @@ CMA 文档 `claude-managed-agents/files.md` 的上传与下载示例使用正式
 
 非空 `page` 不得与非空 `after_id/before_id` 混用。格式错误、缺少文件 ID 或与请求 `scope_id` 不匹配的 `page` 返回 Anthropic 结构的 `400 invalid_request_error`，不会回退到首页或账户列表。游标不提供权限，文件定位和结果查询仍使用当前请求的 workspace 与 scope；不可见或已删除的锚点沿用旧合同返回空页。
 
-`internal/files/pagination_test.go` 覆盖游标解析、格式和 scope 校验、混用拒绝及旧参数保留；`tests/files_pagination_test.go` 使用真实 PostgreSQL 与正式 Go SDK 自动遍历，覆盖逐页无重漏、末页、空页、旧/新正向游标等价、反向续页与跨 workspace 隔离。FILE-API-008 的 OMA 单例用于真实上传和正式分页复测，保留旧失败报告并输出新报告。FILE-API-009 的事件差异与严格比较规则不受本调整影响。
+列表同时支持正式 SDK 的 `ids[]`（兼容 `ids`）按外部文件 ID 批量筛选：去重后最多 100 个非空 ID，不得与 `limit`、`page`、`after_id` 或 `before_id` 混用（否则返回 `400 invalid_request_error`）。筛选复用租户与可见性约束（以及可选 `scope_id`），不可见、跨工作区或不存在的 ID 静默忽略，结果始终作为单页返回（`has_more: false`、`next_page: null`）。
+
+`internal/files/pagination_test.go` 覆盖游标解析、格式和 scope 校验、混用拒绝、`ids[]` 参数解析校验及旧参数保留；`tests/files_pagination_test.go` 使用真实 PostgreSQL 与正式 Go SDK 自动遍历，覆盖逐页无重漏、末页、空页、旧/新正向游标等价、反向续页、`ids[]` 单页筛选与跨 workspace 隔离。FILE-API-008 的 OMA 单例用于真实上传和正式分页复测，保留旧失败报告并输出新报告。FILE-API-009 的事件差异与严格比较规则不受本调整影响。
 
 上传文件名接受双引号和百分号，例如 `quote"name.txt` 与 `percent%25.txt`，与 FILE-UP-010 的 Qoder 实测接受行为对齐。multipart 解析后的文件名原样保存并返回元数据；对象存储键继续通过 `sanitizeForKey` 单独转换，双引号转换为下划线。正式 Files API 与平台上传共用此校验。空文件名、超过 255 字节、无效 UTF-8、控制字符以及 `<>:|?*`、正反斜杠仍被校验拒绝；上传入口既有的空文件名回退保持不变。
 

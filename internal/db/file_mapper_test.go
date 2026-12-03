@@ -94,6 +94,26 @@ func TestFileMapperBuildsPostgresArguments(t *testing.T) {
 			wantClauses:  []string{"file.created_at AS created_at", "resource.created_at < $3", "LIMIT $6"},
 		},
 		{
+			name: "list files by external ids",
+			bound: func() yourbatis.BoundSQL {
+				params := newFileMapperListParams(workspaceUUID, "")
+				params.ExternalIDs = []string{"file_a", "file_b"}
+				return buildFileMapperListFilesByExternalIDs(yourbatis.DialectPostgres, params)
+			}(),
+			wantArgCount: 3,
+			wantClauses:  []string{"workspace_uuid = $1", "external_id IN", "$2", "$3", "ORDER BY created_at DESC, uuid DESC"},
+		},
+		{
+			name: "list session files by external ids",
+			bound: func() yourbatis.BoundSQL {
+				params := newFileMapperListParams(workspaceUUID, "sesn_test")
+				params.ExternalIDs = []string{"file_a", "file_b"}
+				return buildFileMapperListSessionFilesByExternalIDs(yourbatis.DialectPostgres, params)
+			}(),
+			wantArgCount: 4,
+			wantClauses:  []string{"catalog_resource", "file.external_id IN", "$3", "$4", "ORDER BY resource.created_at DESC, resource.uuid DESC"},
+		},
+		{
 			name:         "soft delete file",
 			bound:        buildFileMapperSoftDeleteFile(yourbatis.DialectPostgres, workspaceUUID, fileUUID),
 			wantArgCount: 2,

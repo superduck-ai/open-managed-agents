@@ -273,6 +273,42 @@
         LIMIT #{params.Limit}
     </select>
 
+    <select id="ListFilesByExternalIDs" resultType="fileRecordRow">
+        SELECT <include refid="fileColumns"/>
+        FROM files
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+            AND deleted_at IS NULL
+            <include refid="visibleFilePredicate"/>
+            <if test="params.HasScope">
+                AND scope_id = #{params.ScopeID}
+            </if>
+            AND external_id IN
+            <foreach collection="params.ExternalIDs" item="id" open="(" separator="," close=")">
+                #{id}
+            </foreach>
+        ORDER BY created_at DESC, uuid DESC
+    </select>
+
+    <select id="ListSessionFilesByExternalIDs" resultType="fileRecordRow">
+        WITH <include refid="catalogResourceCTE"/>
+        SELECT file.uuid, file.external_id, file.workspace_uuid,
+            file.filename, file.mime_type, file.size_bytes, file.sha256,
+            file.s3_bucket, file.s3_key, file.downloadable,
+            CAST('session' AS text) AS scope_type,
+            resource.session_external_id AS scope_id,
+            file.created_by_api_key_uuid, file.created_at AS created_at
+        FROM catalog_resource resource
+        JOIN files file
+            ON file.uuid = resource.file_uuid
+            AND file.workspace_uuid = resource.workspace_uuid
+            AND file.deleted_at IS NULL
+        WHERE file.external_id IN
+            <foreach collection="params.ExternalIDs" item="id" open="(" separator="," close=")">
+                #{id}
+            </foreach>
+        ORDER BY resource.created_at DESC, resource.uuid DESC
+    </select>
+
     <select id="GetFileForDelete" resultType="fileRecordRow">
         SELECT <include refid="fileColumns"/>
         FROM files

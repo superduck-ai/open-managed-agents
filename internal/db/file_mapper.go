@@ -20,6 +20,8 @@ type FileMapper interface {
 	FindSessionPageCursor(ctx context.Context, params fileMapperListParams) (filePageCursorRow, bool, error)
 	ListFilesPage(ctx context.Context, params fileMapperListParams) ([]fileRecordRow, error)
 	ListSessionFilesPage(ctx context.Context, params fileMapperListParams) ([]fileRecordRow, error)
+	ListFilesByExternalIDs(ctx context.Context, params fileMapperListParams) ([]fileRecordRow, error)
+	ListSessionFilesByExternalIDs(ctx context.Context, params fileMapperListParams) ([]fileRecordRow, error)
 	GetFileForDelete(ctx context.Context, workspaceUUID, fileUUID string) (fileRecordRow, error)
 	GetFileForShare(ctx context.Context, workspaceUUID, fileExternalID string) (fileRecordRow, error)
 	GetSessionAttachmentFileByPath(ctx context.Context, workspaceUUID, sessionUUID, entryPath string) (fileRecordRow, error)
@@ -54,6 +56,7 @@ type fileMapperRecordParams struct {
 type fileMapperListParams struct {
 	WorkspaceUUID    string
 	ScopeID          string
+	ExternalIDs      []string
 	CursorExternalID string
 	CursorUUID       string
 	CursorCreatedAt  time.Time

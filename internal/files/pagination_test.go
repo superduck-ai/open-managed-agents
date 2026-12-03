@@ -2,8 +2,11 @@ package files
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -41,6 +44,35 @@ func TestParseFilePage(t *testing.T) {
 			after, before, err := parseFilePage(r)
 			if err != nil || after != tc.after || before != tc.before {
 				t.Fatalf("got (%q, %q, %v), want (%q, %q, nil)", after, before, err, tc.after, tc.before)
+			}
+		})
+	}
+}
+
+func TestParseFileIDsFilter(t *testing.T) {
+	if ids, ok, err := parseFileIDsFilter(httptest.NewRequest("GET", "/?limit=5", nil)); err != nil || ok || len(ids) != 0 {
+		t.Fatalf("absent ids = (%v, %t, %v), want (nil, false, nil)", ids, ok, err)
+	}
+	ids, ok, err := parseFileIDsFilter(httptest.NewRequest("GET", "/?ids[]=file_a&ids[]=file_b&ids[]=file_a&ids=%20file_c%20", nil))
+	if err != nil || !ok || !slices.Equal(ids, []string{"file_a", "file_b", "file_c"}) {
+		t.Fatalf("deduplicated ids = (%v, %t, %v)", ids, ok, err)
+	}
+	tooMany := make([]string, 0, maxFileIDsFilter+1)
+	for i := range maxFileIDsFilter + 1 {
+		tooMany = append(tooMany, fmt.Sprintf("ids[]=file_%d", i))
+	}
+	for _, query := range []string{
+		"ids[]=",
+		"ids[]=%20%20",
+		"ids[]=file_a&limit=10",
+		"ids[]=file_a&page=page_abc",
+		"ids[]=file_a&after_id=file_b",
+		"ids[]=file_a&before_id=file_b",
+		strings.Join(tooMany, "&"),
+	} {
+		t.Run("reject "+query[:min(len(query), 32)], func(t *testing.T) {
+			if _, _, err := parseFileIDsFilter(httptest.NewRequest("GET", "/?"+query, nil)); err == nil {
+				t.Fatal("expected invalid_request_error")
 			}
 		})
 	}

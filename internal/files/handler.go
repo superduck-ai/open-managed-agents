@@ -171,6 +171,22 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusUnauthorized, "authentication_error", "Missing API key"))
 		return
 	}
+	idsFilter, hasIDsFilter, idsErr := parseFileIDsFilter(r)
+	if idsErr != nil {
+		httpapi.WriteError(w, r, idsErr)
+		return
+	}
+	scopeID := r.URL.Query().Get("scope_id")
+	if hasIDsFilter {
+		records, err := h.db.ListFilesByIDs(r.Context(), principal.WorkspaceUUID, scopeID, idsFilter)
+		if err != nil {
+			h.logger.ErrorContext(r.Context(), "list files by ids", "error", err)
+			httpapi.WriteError(w, r, httpapi.NewError(http.StatusInternalServerError, "api_error", "Could not list files"))
+			return
+		}
+		writeFilesPage(w, records, false, nil)
+		return
+	}
 	limit, err := parseLimit(r)
 	if err != nil {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", err.Error()))
@@ -181,7 +197,6 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, pageErr)
 		return
 	}
-	scopeID := r.URL.Query().Get("scope_id")
 
 	records, hasMore, err := h.db.ListFilesPage(r.Context(), db.ListFilesPageParams{
 		WorkspaceUUID: principal.WorkspaceUUID,
@@ -196,6 +211,20 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var nextPage *string
+	if hasMore && len(records) > 0 {
+		cursor := filePageCursor{FileID: records[len(records)-1].ExternalID, ScopeID: scopeID}
+		if beforeID != "" && afterID == "" {
+			cursor.FileID = records[0].ExternalID
+			cursor.Before = true
+		}
+		value := encodeFilePage(cursor)
+		nextPage = &value
+	}
+	writeFilesPage(w, records, hasMore, nextPage)
+}
+
+func writeFilesPage(w http.ResponseWriter, records []db.FileRecord, hasMore bool, nextPage *string) {
 	data := make([]fileMetadata, 0, len(records))
 	for _, record := range records {
 		data = append(data, metadataFromRecord(record))
@@ -205,17 +234,39 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 		firstID = &data[0].ID
 		lastID = &data[len(data)-1].ID
 	}
-	var nextPage *string
-	if hasMore && len(data) > 0 {
-		cursor := filePageCursor{FileID: *lastID, ScopeID: scopeID}
-		if beforeID != "" && afterID == "" {
-			cursor.FileID = *firstID
-			cursor.Before = true
-		}
-		value := encodeFilePage(cursor)
-		nextPage = &value
-	}
 	httpapi.WriteJSON(w, http.StatusOK, pageResponse{Data: data, HasMore: hasMore, FirstID: firstID, LastID: lastID, NextPage: nextPage})
+}
+
+const maxFileIDsFilter = 100
+
+func parseFileIDsFilter(r *http.Request) ([]string, bool, *httpapi.Error) {
+	query := r.URL.Query()
+	raw := append(append([]string(nil), query["ids[]"]...), query["ids"]...)
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+	for _, forbidden := range []string{"limit", "page", "after_id", "before_id"} {
+		if query.Has(forbidden) {
+			return nil, false, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "ids cannot be combined with limit or page")
+		}
+	}
+	seen := make(map[string]struct{}, len(raw))
+	ids := make([]string, 0, len(raw))
+	for _, item := range raw {
+		value := strings.TrimSpace(item)
+		if value == "" {
+			return nil, false, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "ids must not contain empty values")
+		}
+		if _, duplicate := seen[value]; duplicate {
+			continue
+		}
+		seen[value] = struct{}{}
+		ids = append(ids, value)
+	}
+	if len(ids) > maxFileIDsFilter {
+		return nil, false, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "ids may contain at most 100 unique values")
+	}
+	return ids, true, nil
 }
 
 func (h *Handler) retrieveMetadataRoute(w http.ResponseWriter, r *http.Request) {

@@ -74,8 +74,8 @@ func TestWriteSandboxFileKeepsOctetStreamErrorWhenMultipartAlsoLacksFileInfo(t *
 	})
 
 	err := writeSandboxFile(context.Background(), files, "/opt/env-runner/artifact", strings.NewReader("artifact-bytes"), &e2b.FilesystemWriteOpts{UseOctetStream: true})
-	if err == nil || !strings.Contains(err.Error(), writeInfoMissingMessage) {
-		t.Fatalf("writeSandboxFile() error = %v, want missing file info", err)
+	if err == nil || strings.Count(err.Error(), writeInfoMissingMessage) != 2 {
+		t.Fatalf("writeSandboxFile() error = %v, want the octet-stream error and the multipart retry error", err)
 	}
 	if octetStream != 1 || multipart != 1 {
 		t.Fatalf("requests octet-stream=%d multipart=%d, want 1 and 1", octetStream, multipart)

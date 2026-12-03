@@ -208,6 +208,46 @@ func (p *E2BProvider) WriteFileFrom(ctx context.Context, sandboxID string, fileP
 	return p.writeFile(ctx, sandboxID, filePath, reader, &e2b.FilesystemWriteOpts{UseOctetStream: true})
 }
 
+const (
+	multipartRewriteMaxBytes = 64 << 20
+	writeInfoMissingMessage  = "Expected to receive information about written file"
+)
+
+type sandboxFileWriter interface {
+	Write(ctx context.Context, path string, data any, opts *e2b.FilesystemWriteOpts) (*e2b.WriteInfo, error)
+}
+
+func writeSandboxFile(ctx context.Context, files sandboxFileWriter, filePath string, reader io.Reader, opts *e2b.FilesystemWriteOpts) error {
+	if _, err := files.Write(ctx, filePath, reader, opts); err != nil {
+		if opts == nil || !opts.UseOctetStream || !strings.Contains(err.Error(), writeInfoMissingMessage) {
+			return err
+		}
+		if rewriteErr := rewriteSandboxFileMultipart(ctx, files, filePath, reader); rewriteErr != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rewriteSandboxFileMultipart(ctx context.Context, files sandboxFileWriter, filePath string, reader io.Reader) error {
+	seeker, ok := reader.(io.Seeker)
+	if !ok {
+		return errors.New("sandbox file reader is not seekable")
+	}
+	size, err := seeker.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	if size > multipartRewriteMaxBytes {
+		return errors.New("sandbox file is too large for multipart upload")
+	}
+	if _, err := seeker.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	_, err = files.Write(ctx, filePath, reader, nil)
+	return err
+}
+
 func (p *E2BProvider) writeFile(ctx context.Context, sandboxID string, filePath string, reader io.Reader, opts *e2b.FilesystemWriteOpts) (err error) {
 	ctx, finish := observeProviderCall(ctx, "write_file", sandboxID)
 	defer func() { finish(err) }()
@@ -226,8 +266,7 @@ func (p *E2BProvider) writeFile(ctx context.Context, sandboxID string, filePath 
 			return err
 		}
 	}
-	_, err = sandbox.Files.Write(ctx, filePath, reader, opts)
-	return err
+	return writeSandboxFile(ctx, sandbox.Files, filePath, reader, opts)
 }
 
 func (p *E2BProvider) RunCommand(ctx context.Context, sandboxID string, request CommandRequest) (result CommandResult, err error) {

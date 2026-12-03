@@ -50,7 +50,7 @@ environment_runner:
 
 Git 提交、构建时间和 SemVer build metadata 不决定版本大小。历史构建使用 `0.1.0`，此次配套 Rust 制品升为 `0.1.1`；之后不同提交构建出的同版本二进制仍会按本规则复用，发布需要升级的代码时必须递增包版本。要强制按制品内容替换或回滚，移除 `version`，继续使用原有 SHA-256 安装流程。版本复用刻意允许已有较新二进制与配置制品的 SHA-256 不同。
 
-两种模式的制品都以 `<sha256>` 命名缓存在 API 主机临时目录（`os.TempDir()` 下的 `oma-environment-manager-*`）中，而不是常驻进程内存；上传时从该文件流式写入 Sandbox（E2B envd 支持时使用 octet-stream，不在内存中整体缓冲）。新版本生效后删除旧缓存文件，已打开该文件的上传不受影响。同一进程任意时刻最多一次加载在进行，`path` 模式的重新读取同样不在锁内执行，并发启动等待同一次结果。
+两种模式的制品都以 `<sha256>` 命名缓存在 API 主机临时目录（`os.TempDir()` 下的 `oma-environment-manager-*`）中，而不是常驻进程内存；上传时从该文件流式写入 Sandbox（E2B envd 支持时使用 octet-stream，不在内存中整体缓冲）。如果 envd 对 octet-stream 上传返回成功但没有 `WriteInfo`（公网 CubeSandbox 0.5.13 的实测行为），Runner 会把同一个可回退文件重新定位后改用 multipart 重试一次；multipart 会在内存中缓冲整个文件，因此只在文件不超过 64 MiB 时重试，超过时保留原始错误。重试失败同样返回 octet-stream 的原始错误，安装仍然 fail-closed。新版本生效后删除旧缓存文件，已打开该文件的上传不受影响。同一进程任意时刻最多一次加载在进行，`path` 模式的重新读取同样不在锁内执行，并发启动等待同一次结果。
 
 `url` 模式的下载时机：
 
@@ -108,7 +108,7 @@ flowchart TD
 
 约束与失败语义：
 
-- 未通过版本复用时，制品安装保持 fail-closed：读取、下载、校验、上传、`--version` 冒烟、声明版本核对或激活任一步失败都会以 `environment manager artifact install failed` 结束本次 Work 并终止 Sandbox，不静默回退到旧版本。
+- 未通过版本复用时，制品安装保持 fail-closed：读取、下载、校验、上传、`--version` 冒烟、声明版本核对或激活任一步失败都会以 `environment manager artifact install failed` 结束本次 Work 并终止 Sandbox，不静默回退到旧版本。上传阶段的 octet-stream 到 multipart 兼容重试仍属于同一次上传尝试，两次都失败才结束安装。
 - 安装路径为 `/opt/env-runner/<sha256>/environment-manager`，按 SHA-256 区分。校验成功后通过同目录 `mv -f` 激活文件，再在入口目录创建临时软链并原子替换固定入口 `/usr/local/bin/environment-manager`。镜像原有的 `/opt/env-runner/environment-manager` 保留。不再提供入口路径配置；原入口是普通文件时也会替换为软链，目录入口会被拒绝。校验或软链切换失败时原入口不变，已经写入的 SHA 文件可留待重试。仅当声明 `version` 且版本探测满足条件时跳过上传；未声明时不做版本探测。
 - E2B 暂停后自动恢复的 Sandbox 会恢复原进程内存，正在运行的 Manager 不会被替换；新版本在该 Session 下一次创建 replacement Sandbox 时生效。
 - 安装日志记录 `sandbox_id`、`manager_sha256` 与大小；复用日志记录 `sandbox_id`、`manager_path`、`manager_version` 和 `required_manager_version`，不记录原始版本输出或制品 URL 中可能存在的查询参数。

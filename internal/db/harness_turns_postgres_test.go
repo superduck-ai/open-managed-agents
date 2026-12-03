@@ -146,6 +146,22 @@ func TestHarnessArchiveChildThreadDoesNotRetireSessionOrClearRootTurnPostgres(t 
 	}
 }
 
+func TestHarnessDeleteRunningSessionRejectedPostgres(t *testing.T) {
+	ctx, database, store, rootTurn := newHarnessControlInput(t)
+	execClaimTest(t, ctx, database, `UPDATE sessions SET status = 'running' WHERE uuid = $1`, rootTurn.SessionUUID)
+	if _, err := store.DeleteSession(ctx, rootTurn.WorkspaceUUID, harnessControlSessionID); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("DeleteSession(running) error = %v, want ErrInvalidState", err)
+	}
+	session, found, err := store.GetSession(ctx, rootTurn.WorkspaceUUID, harnessControlSessionID)
+	if err != nil || !found || session.Status != "running" {
+		t.Fatalf("running session was mutated after rejected delete: %+v, %t, %v", session, found, err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE sessions SET status = 'idle' WHERE uuid = $1`, rootTurn.SessionUUID)
+	if _, err := store.DeleteSession(ctx, rootTurn.WorkspaceUUID, harnessControlSessionID); err != nil {
+		t.Fatalf("DeleteSession(idle) error = %v, want nil", err)
+	}
+}
+
 func TestHarnessTurnQueueRollbackPostgres(t *testing.T) {
 	ctx, _, store, baseline := newHarnessControlInput(t)
 	ref := baseline

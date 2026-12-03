@@ -7,6 +7,7 @@ import (
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -42,7 +43,7 @@ func prepareSessionRemovalTx(ctx context.Context, executor yourbatis.Executor, w
 	if err != nil {
 		return SessionRemoval{}, err
 	}
-	if archive && session.Status == "running" {
+	if (archive || session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime) && session.Status == "running" {
 		return SessionRemoval{}, ErrInvalidState
 	}
 	if session.Status != "running" && session.Status != "rescheduling" && (!archive || session.Status != "idle") {

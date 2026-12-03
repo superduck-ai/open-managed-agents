@@ -14,6 +14,12 @@ func TestMemoryMountReadsBypassDiskCacheRetainingWriteBuffering(t *testing.T) {
 		t.Fatalf("unexpected mount count%d", len(config.Mounts))
 	}
 	for i, mount := range config.Mounts {
+		if i == 0 {
+			if mount.VFSCacheMode != "writes" {
+				t.Fatalf("writable outputs mount lost write cache mode: %+v", mount)
+			}
+			continue
+		}
 		if i < 5 {
 			if mount.VFSCacheMode != "full" {
 				t.Fatalf("fixed mount changed cache policy: %+v", mount)

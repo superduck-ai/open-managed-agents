@@ -205,7 +205,19 @@ func (p *E2BProvider) WriteFile(ctx context.Context, sandboxID string, filePath 
 }
 
 func (p *E2BProvider) WriteFileFrom(ctx context.Context, sandboxID string, filePath string, reader io.Reader) error {
-	return p.writeFile(ctx, sandboxID, filePath, reader, &e2b.FilesystemWriteOpts{UseOctetStream: true})
+	return p.writeFile(ctx, sandboxID, filePath, seekableUploadReader(reader), &e2b.FilesystemWriteOpts{UseOctetStream: true})
+}
+
+type nonClosingSeeker struct {
+	io.Reader
+	io.Seeker
+}
+
+func seekableUploadReader(reader io.Reader) io.Reader {
+	if seeker, ok := reader.(io.Seeker); ok {
+		return nonClosingSeeker{Reader: reader, Seeker: seeker}
+	}
+	return reader
 }
 
 const (
@@ -223,7 +235,7 @@ func writeSandboxFile(ctx context.Context, files sandboxFileWriter, filePath str
 			return err
 		}
 		if rewriteErr := rewriteSandboxFileMultipart(ctx, files, filePath, reader); rewriteErr != nil {
-			return err
+			return fmt.Errorf("%w (multipart retry failed: %w)", err, rewriteErr)
 		}
 	}
 	return nil

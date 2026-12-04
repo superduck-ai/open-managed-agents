@@ -238,4 +238,12 @@ func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
 	if time.Since(newAttr.PhaseStartedAt) > 5*time.Second {
 		t.Fatalf("new sandbox phase_started_at was not atomically reset on transfer: %v", newAttr.PhaseStartedAt)
 	}
+	var sessionUUID string
+	if err := database.QueryRowContext(ctx, `SELECT session_uuid FROM code_sessions WHERE external_id = $1`, newCode).Scan(&sessionUUID); err != nil {
+		t.Fatal(err)
+	}
+	sess, found, err := store.GetSessionByUUID(ctx, claimTestWorkspace, sessionUUID)
+	if err != nil || !found || sess.UUID != sessionUUID {
+		t.Fatalf("GetSessionByUUID = (%+v, %t, %v)", sess, found, err)
+	}
 }

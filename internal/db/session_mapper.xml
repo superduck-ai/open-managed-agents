@@ -133,7 +133,7 @@ RETURNING <include refid="columns"/>
         budget_removed_at,
         usage,
         stats,
-        CAST('{}' AS jsonb) AS activity,
+        CAST(NULL AS jsonb) AS activity,
         outcome_evaluations,
         created_at,
         updated_at,

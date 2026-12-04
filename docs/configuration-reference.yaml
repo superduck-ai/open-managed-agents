@@ -334,6 +334,8 @@ sandbox_lifecycle:
   idle_pause_grace: 0s
   pool_enabled: true
   pool_max_idle_per_env: 2
+  pool_max_active_per_env: 0
+  pool_max_concurrent_creates: 2
   pool_idle_ttl: 30m
 
 # External access to HTTP ports inside cloud Session sandboxes via

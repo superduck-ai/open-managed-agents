@@ -66,7 +66,8 @@ func (a SandboxAttribution) EffectiveUtilization() float64 {
 
 func (a SandboxAttribution) ProjectedAt(now time.Time) SandboxAttribution {
 	projected := a
-	if projected.PhaseState == SandboxPhaseTerminal {
+	if projected.PhaseState == SandboxPhaseTerminal || projected.State == "failed" || projected.State == "stopped" {
+		projected.PhaseState = SandboxPhaseTerminal
 		return projected
 	}
 	delta := computePhaseDelta(projected.PhaseState, projected.PhaseStartedAt, projected.LeaseExpiresAt, now)

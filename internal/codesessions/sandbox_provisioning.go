@@ -135,7 +135,8 @@ func (h *Handler) scheduleSandboxQuiesceIfIdle(ctx context.Context, scope db.San
 		}
 	}
 	go func(code db.CodeSession, sandbox *db.EnvironmentSandbox) {
-		quiesceCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		timeout := max(h.cfg.E2B.RequestTimeout*2, 60*time.Second)
+		quiesceCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		var quiesceErr error
 		if immediatePause && sandbox != nil {

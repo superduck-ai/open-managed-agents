@@ -580,6 +580,12 @@ func validatePositiveValues(cfg Config) error {
 	if cfg.SandboxLifecycle.PoolMaxIdlePerEnv < 0 {
 		return errors.New("sandbox_lifecycle.pool_max_idle_per_env must not be negative")
 	}
+	if cfg.SandboxLifecycle.PoolMaxActivePerEnv < 0 {
+		return errors.New("sandbox_lifecycle.pool_max_active_per_env must not be negative")
+	}
+	if cfg.SandboxLifecycle.PoolMaxConcurrentCreates < 0 {
+		return errors.New("sandbox_lifecycle.pool_max_concurrent_creates must not be negative")
+	}
 	if cfg.Tunnel.CommandStream.MaxMsgs != -1 && cfg.Tunnel.CommandStream.MaxMsgs <= 0 {
 		return errors.New("tunnel.command_stream.max_msgs must be -1 or greater than zero")
 	}

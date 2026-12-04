@@ -2,6 +2,7 @@ package environments
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -223,5 +224,38 @@ func TestSandboxPoolCoordinatorWarmHandoffAndBoundedConcurrency(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for handed-off sandbox")
+	}
+}
+
+func TestSandboxPoolCoordinatorEnforcesHardActiveCapAndCachesLiveCount(t *testing.T) {
+	var coord SandboxPoolCoordinator
+	key := db.SandboxPoolKey{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	}
+	var liveQueries atomic.Int64
+	ctx, cancel := context.WithTimeout(context.Background(), 450*time.Millisecond)
+	defer cancel()
+	_, hit, endCreate, err := coord.acquireOrClaimCreateWithPool(
+		ctx,
+		key,
+		2,
+		2,
+		func() (int, error) {
+			liveQueries.Add(1)
+			return 2, nil
+		},
+		func() (db.SandboxPoolEntry, bool, error) { return db.SandboxPoolEntry{}, false, nil },
+		nil,
+		nil,
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded under hard active cap, got hit=%v endCreate=%v err=%v", hit, endCreate != nil, err)
+	}
+	if queries := liveQueries.Load(); queries > 3 {
+		t.Fatalf("expected live count cache and backoff to limit DB queries, got %d", queries)
 	}
 }

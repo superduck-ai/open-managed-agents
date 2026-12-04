@@ -65,3 +65,17 @@ func TestSandboxAttributionEffectiveUtilization(t *testing.T) {
 		t.Fatalf("effective utilization = %.4f, want 0.96", util)
 	}
 }
+
+func TestSandboxAttributionFailedStateStopsProjection(t *testing.T) {
+	started := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	attr := SandboxAttribution{
+		State:          "failed",
+		PhaseState:     SandboxPhasePreparing,
+		PhaseStartedAt: started,
+		PreparingMS:    300,
+	}
+	projected := attr.ProjectedAt(started.Add(5 * time.Minute))
+	if projected.PreparingMS != 300 || projected.PhaseState != SandboxPhaseTerminal {
+		t.Fatalf("failed sandbox continued projecting preparing_ms: %+v", projected)
+	}
+}

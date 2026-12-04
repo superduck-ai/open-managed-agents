@@ -434,6 +434,10 @@ func (d *DB) CountLivePooledSandboxesForKey(ctx context.Context, key SandboxPool
 	return NewSandboxPoolMapper(d.mapperDB).CountLiveForKey(ctx, key.mapperParams())
 }
 
+func (d *DB) CountPendingCreatingSandboxesForKey(ctx context.Context, key SandboxPoolKey) (int64, error) {
+	return NewSandboxPoolMapper(d.mapperDB).CountPendingCreatingForKey(ctx, key.mapperParams())
+}
+
 func (d *DB) CountLivePooledSandboxesForTenant(ctx context.Context, organizationUUID, workspaceUUID string) (int64, error) {
 	return NewSandboxPoolMapper(d.mapperDB).CountLiveForTenant(ctx, organizationUUID, workspaceUUID)
 }

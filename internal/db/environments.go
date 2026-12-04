@@ -540,7 +540,7 @@ func (d *DB) updateEnvironmentSandboxStateWithReason(ctx context.Context, worksp
 		if err != nil || !foundAfter {
 			return err
 		}
-		if after.State != locked.State && locked.PhaseState != SandboxPhaseTerminal {
+		if (after.State != locked.State || after.State == "failed" || after.State == "stopped") && locked.PhaseState != SandboxPhaseTerminal {
 			now, err := mapper.Now(ctx)
 			if err != nil {
 				return err

@@ -53,6 +53,7 @@ type SandboxPoolMapper interface {
 	CountIdleForKey(ctx context.Context, key sandboxPoolKeyParams) (int64, error)
 	CountIdlePeersForEntry(ctx context.Context, organizationUUID, workspaceUUID, poolEntryUUID string) (int64, error)
 	CountLiveForKey(ctx context.Context, key sandboxPoolKeyParams) (int64, error)
+	CountPendingCreatingForKey(ctx context.Context, key sandboxPoolKeyParams) (int64, error)
 	FindStealablePausedSandbox(ctx context.Context, key sandboxPoolKeyParams) (string, bool, error)
 	ClaimExcessIdle(ctx context.Context, key sandboxPoolKeyParams, limit int) ([]sandboxPoolRow, error)
 	ClaimExpiredIdle(ctx context.Context, cutoff time.Time, limit int) ([]sandboxPoolRow, error)

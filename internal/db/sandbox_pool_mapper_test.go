@@ -92,6 +92,21 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		wantID:            "SandboxPoolMapper.FindStealablePausedSandbox",
 		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template", "key.NetworkPolicyHash"},
-		wantSQLFragments:  []string{"pool.state = 'leased'", "sbx.state = 'paused'", "resource_type = 'git_repository'", "ORDER BY sbx.phase_started_at ASC"},
+		wantSQLFragments:  []string{"pool.state = 'leased'", "sbx.state = 'paused'", "resource_type = 'git_repository'", "tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')", "ORDER BY sbx.phase_started_at ASC"},
+	})
+	pending := buildSandboxPoolMapperCountPendingCreatingForKey(yourbatis.DialectPostgres, sandboxPoolKeyParams{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperCountPendingCreatingForKeyStatement,
+		bound:             pending,
+		wantID:            "SandboxPoolMapper.CountPendingCreatingForKey",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template"},
+		wantSQLFragments:  []string{"state = 'creating'", "provider_sandbox_id IS NULL"},
 	})
 }

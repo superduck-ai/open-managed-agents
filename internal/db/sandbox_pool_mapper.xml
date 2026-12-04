@@ -169,6 +169,17 @@
           )
     </select>
 
+    <select id="CountPendingCreatingForKey" result="scalar" resultType="int64">
+        SELECT count(*) AS total
+        FROM environment_sandboxes
+        WHERE organization_uuid = #{key.OrganizationUUID}
+          AND workspace_uuid = #{key.WorkspaceUUID}
+          AND environment_uuid = #{key.EnvironmentUUID}
+          AND template = #{key.Template}
+          AND state = 'creating'
+          AND provider_sandbox_id IS NULL
+    </select>
+
     <select id="FindStealablePausedSandbox" result="optional" resultType="string">
         SELECT sbx.uuid
         FROM environment_sandbox_pool pool
@@ -207,7 +218,7 @@
                     ON cs.uuid = tc.code_session_uuid
                    AND cs.workspace_uuid = sbx.workspace_uuid
                   WHERE cs.session_uuid = work.session_uuid
-                    AND tc.state IN ('queued', 'running', 'finalizing')
+                    AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
               )
           )
         ORDER BY sbx.phase_started_at ASC, sbx.uuid ASC

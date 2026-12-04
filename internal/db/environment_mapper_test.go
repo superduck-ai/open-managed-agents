@@ -245,7 +245,7 @@ func TestEnvironmentWorkMapperBuilderContracts(t *testing.T) {
 			bound:     buildEnvironmentWorkMapperClaimNext(yourbatis.DialectPostgres, &workerID, now),
 			wantID:    "EnvironmentWorkMapper.ClaimNext", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"workerID", "claimExpiresAt"},
-			wantSQLFragments:  []string{"WITH changed AS", "FOR UPDATE SKIP LOCKED", "RETURNING", "JOIN sessions session", "AND (state = 'queued' OR (", "environment.config ->> 'type' = 'self_hosted'", "environment_work.acknowledged_at IS NOT NULL", "AND NOT EXISTS ("},
+			wantSQLFragments:  []string{"WITH candidates AS", "UNION ALL", "changed AS (", "FOR UPDATE OF work SKIP LOCKED", "RETURNING", "JOIN sessions session", "work.state = 'queued'", "environment.config ->> 'type' = 'cloud'", "environment.config ->> 'type' = 'self_hosted'", "work.acknowledged_at IS NOT NULL", "AND NOT EXISTS ("},
 		}},
 		{"lock", mapperBuilderContract{
 			statement: environmentWorkMapperLockByExternalIDStatement,

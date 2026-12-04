@@ -1076,11 +1076,26 @@ func (c *toolCallReadyCoordinator) notify(sandboxUUID string) {
 	}
 }
 
+const (
+	sandboxToolCallReadySubjectPrefix = "oma.sbx."
+	sandboxToolCallReadySubjectSuffix = ".ready"
+	sandboxToolCallReadyFlushTimeout  = 2 * time.Second
+)
+
+func sandboxToolCallReadySubject(sandboxUUID string) string {
+	return sandboxToolCallReadySubjectPrefix + sandboxUUID + sandboxToolCallReadySubjectSuffix
+}
+
 func (r *Runner) NotifySandboxToolCallReady(sandboxUUID string) {
 	if r == nil || sandboxUUID == "" {
 		return
 	}
 	r.toolCallReady.notify(sandboxUUID)
+	if r.notifications != nil {
+		if err := r.notifications.Publish(sandboxToolCallReadySubject(sandboxUUID), nil); err != nil && r.logger != nil {
+			r.logger.Warn("sandbox tool call ready notification failed", "sandbox_id", sandboxUUID, "error", err)
+		}
+	}
 }
 
 func (r *Runner) QuiesceRunningSandbox(ctx context.Context, code db.CodeSession, sandbox db.EnvironmentSandbox) error {

@@ -86,14 +86,15 @@ func (a SandboxAttribution) ProjectedAt(now time.Time) SandboxAttribution {
 }
 
 type SandboxPhaseTransition struct {
-	OrganizationUUID string
-	WorkspaceUUID    string
-	SandboxUUID      string
-	NextState        string
-	NextPhase        string
-	StopReason       *string
-	LeaseExpiresAt   *time.Time
-	IncrementLease   bool
+	OrganizationUUID  string
+	WorkspaceUUID     string
+	SandboxUUID       string
+	NextState         string
+	NextPhase         string
+	StopReason        *string
+	ProviderSandboxID *string
+	LeaseExpiresAt    *time.Time
+	IncrementLease    bool
 }
 
 func computePhaseDelta(phase string, startedAt time.Time, leaseExpiresAt *time.Time, now time.Time) SandboxPhaseDelta {
@@ -197,23 +198,19 @@ func (d *DB) TryPauseSandboxIfIdle(ctx context.Context, organizationUUID, worksp
 		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID); err != nil {
 			return err
 		}
-		row, found, err := mapper.LockByUUID(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+		row, found, err := mapper.LockForPoolOp(ctx, organizationUUID, workspaceUUID, sandboxUUID)
 		if err != nil || !found {
 			return err
 		}
 		if row.State != "running" {
 			return nil
 		}
-		now, err := mapper.Now(ctx)
-		if err != nil {
-			return err
-		}
+		now := row.DBNow
 		if row.PhaseState == SandboxPhasePortServing && row.LeaseExpiresAt != nil && row.LeaseExpiresAt.After(now) {
 			return nil
 		}
-		activeCalls, err := mapper.CountActiveToolCallsForSandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID)
-		if err != nil || activeCalls > 0 {
-			return err
+		if row.HasActiveToolCalls {
+			return nil
 		}
 		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
 			OrganizationUUID: organizationUUID,
@@ -243,14 +240,10 @@ func transitionSandboxPhaseTx(ctx context.Context, executor yourbatis.Executor, 
 	if !found {
 		return SandboxAttribution{}, SandboxPhaseDelta{}, ErrNotFound
 	}
-	now, err := mapper.Now(ctx)
-	if err != nil {
-		return SandboxAttribution{}, SandboxPhaseDelta{}, err
-	}
 	if row.State == "stopped" || row.State == "failed" {
 		return row.attribution(), SandboxPhaseDelta{}, nil
 	}
-	return settleSandboxPhaseRowTx(ctx, mapper, row, now, input)
+	return settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, input)
 }
 
 func settleSandboxPhaseRowTx(
@@ -297,6 +290,7 @@ func settleSandboxPhaseRowTx(
 		SandboxUUID:        row.UUID,
 		State:              nextState,
 		StopReason:         input.StopReason,
+		ProviderSandboxID:  input.ProviderSandboxID,
 		PhaseState:         nextPhase,
 		PhaseStartedAt:     now,
 		PreparingMS:        row.PreparingMS + delta.PreparingMS,

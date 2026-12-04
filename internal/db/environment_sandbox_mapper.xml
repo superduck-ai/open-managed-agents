@@ -32,10 +32,6 @@
         stopped_at
     </sql>
 
-    <select id="Now" result="scalar" resultType="time.Time">
-        SELECT NOW() AS now
-    </select>
-
     <insert id="Insert" result="returning" resultType="environmentSandboxMapperRow">
         INSERT INTO environment_sandboxes (
             uuid,
@@ -91,7 +87,41 @@
     </select>
 
     <select id="LockByUUID" result="optional" resultType="environmentSandboxMapperRow">
-        SELECT <include refid="columns"/>
+        SELECT
+            <include refid="columns"/>,
+            NOW() AS db_now,
+            FALSE AS has_active_tool_calls,
+            CAST(NULL AS text) AS removal_reason
+        FROM environment_sandboxes
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID}
+        FOR UPDATE
+    </select>
+
+    <select id="LockForPoolOp" result="optional" resultType="environmentSandboxMapperRow">
+        SELECT
+            <include refid="columns"/>,
+            NOW() AS db_now,
+            EXISTS (
+                SELECT 1
+                FROM environment_work work
+                JOIN code_sessions cs
+                  ON cs.organization_uuid = work.organization_uuid
+                 AND cs.workspace_uuid = work.workspace_uuid
+                 AND cs.environment_uuid = work.environment_uuid
+                 AND cs.session_uuid = work.session_uuid
+                 AND cs.deleted_at IS NULL
+                JOIN sandbox_tool_calls tc
+                  ON tc.organization_uuid = cs.organization_uuid
+                 AND tc.workspace_uuid = cs.workspace_uuid
+                 AND tc.code_session_uuid = cs.uuid
+                 AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
+                WHERE work.uuid = environment_sandboxes.work_uuid
+                  AND work.organization_uuid = environment_sandboxes.organization_uuid
+                  AND work.workspace_uuid = environment_sandboxes.workspace_uuid
+            ) AS has_active_tool_calls,
+            CAST(NULL AS text) AS removal_reason
         FROM environment_sandboxes
         WHERE organization_uuid = #{organizationUUID}
           AND workspace_uuid = #{workspaceUUID}
@@ -100,7 +130,48 @@
     </select>
 
     <select id="LockByExternalID" result="optional" resultType="environmentSandboxMapperRow">
-        SELECT <include refid="columns"/>
+        SELECT
+            <include refid="columns"/>,
+            NOW() AS db_now,
+            FALSE AS has_active_tool_calls,
+            CAST(NULL AS text) AS removal_reason
+        FROM environment_sandboxes
+        WHERE workspace_uuid = #{workspaceUUID}
+          AND external_id = #{externalID}
+        FOR UPDATE
+    </select>
+
+    <select id="LockForStateUpdate" result="optional" resultType="environmentSandboxMapperRow">
+        SELECT
+            <include refid="columns"/>,
+            NOW() AS db_now,
+            FALSE AS has_active_tool_calls,
+            COALESCE(
+                (
+                    SELECT CASE
+                        WHEN s.deleted_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_deleted'
+                        WHEN s.archived_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_archived'
+                        ELSE NULL
+                    END
+                    FROM environment_work work
+                    JOIN sessions s
+                      ON s.uuid = work.session_uuid
+                     AND s.organization_uuid = work.organization_uuid
+                     AND s.workspace_uuid = work.workspace_uuid
+                    JOIN environments env
+                      ON env.uuid = s.environment_uuid
+                     AND env.organization_uuid = s.organization_uuid
+                     AND env.workspace_uuid = s.workspace_uuid
+                    WHERE work.uuid = environment_sandboxes.work_uuid
+                      AND work.organization_uuid = environment_sandboxes.organization_uuid
+                      AND work.workspace_uuid = environment_sandboxes.workspace_uuid
+                    LIMIT 1
+                ),
+                CASE
+                    WHEN stop_reason IN ('session_archived', 'session_deleted') THEN stop_reason
+                    ELSE NULL
+                END
+            ) AS removal_reason
         FROM environment_sandboxes
         WHERE workspace_uuid = #{workspaceUUID}
           AND external_id = #{externalID}
@@ -171,6 +242,7 @@
         UPDATE environment_sandboxes
         SET state = #{params.State},
             stop_reason = COALESCE(#{params.StopReason}, stop_reason),
+            provider_sandbox_id = COALESCE(#{params.ProviderSandboxID}, provider_sandbox_id),
             phase_state = #{params.PhaseState},
             phase_started_at = #{params.PhaseStartedAt},
             preparing_ms = #{params.PreparingMS},
@@ -199,28 +271,20 @@
           AND state = 'creating'
     </update>
 
-    <select id="CountActiveToolCallsForSandbox" result="scalar" resultType="int64">
-        SELECT count(*) AS total
-        FROM environment_sandboxes sandbox
-        JOIN environment_work work
-          ON work.uuid = sandbox.work_uuid
-         AND work.organization_uuid = sandbox.organization_uuid
-         AND work.workspace_uuid = sandbox.workspace_uuid
-        JOIN code_sessions cs
-          ON cs.organization_uuid = work.organization_uuid
-         AND cs.workspace_uuid = work.workspace_uuid
-         AND cs.environment_uuid = work.environment_uuid
-         AND cs.session_uuid = work.session_uuid
-         AND cs.deleted_at IS NULL
-        JOIN sandbox_tool_calls tc
-          ON tc.organization_uuid = cs.organization_uuid
-         AND tc.workspace_uuid = cs.workspace_uuid
-         AND tc.code_session_uuid = cs.uuid
-         AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
-        WHERE sandbox.organization_uuid = #{organizationUUID}
-          AND sandbox.workspace_uuid = #{workspaceUUID}
-          AND sandbox.uuid = #{sandboxUUID}
-    </select>
+    <update id="BindPoolEntryAndResetPreparing" result="rows">
+        UPDATE environment_sandboxes
+        SET pool_entry_uuid = #{poolEntryUUID},
+            provider_sandbox_id = #{providerSandboxID},
+            phase_started_at = CASE
+                WHEN phase_state = 'preparing' AND preparing_ms = 0 THEN NOW()
+                ELSE phase_started_at
+            END,
+            updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID}
+          AND state = 'creating'
+    </update>
 
     <select id="FindActiveForWork" resultType="environmentSandboxMapperRow">
         SELECT

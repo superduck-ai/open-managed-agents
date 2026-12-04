@@ -140,6 +140,62 @@ func TestEnvironmentSandboxMapperLocksOwnerBeforeStateUpdates(t *testing.T) {
 	})
 }
 
+func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
+	providerID := "prov_1"
+	now := time.Date(2026, time.December, 4, 12, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name     string
+		contract mapperBuilderContract
+	}{
+		{"lock for pool op", mapperBuilderContract{
+			statement:         environmentSandboxMapperLockForPoolOpStatement,
+			bound:             buildEnvironmentSandboxMapperLockForPoolOp(yourbatis.DialectPostgres, "org", "ws", "sbx"),
+			wantID:            "EnvironmentSandboxMapper.LockForPoolOp",
+			wantKind:          yourbatis.StatementSelect,
+			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID"},
+			wantSQLFragments:  []string{"NOW() AS db_now", "EXISTS (", "AS has_active_tool_calls", "FOR UPDATE"},
+		}},
+		{"lock for state update", mapperBuilderContract{
+			statement:         environmentSandboxMapperLockForStateUpdateStatement,
+			bound:             buildEnvironmentSandboxMapperLockForStateUpdate(yourbatis.DialectPostgres, "ws", "envsbx_1"),
+			wantID:            "EnvironmentSandboxMapper.LockForStateUpdate",
+			wantKind:          yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workspaceUUID", "externalID"},
+			wantSQLFragments:  []string{"NOW() AS db_now", "'session_deleted'", "'session_archived'", "AS removal_reason", "FOR UPDATE"},
+		}},
+		{"bind pool entry and reset preparing", mapperBuilderContract{
+			statement:         environmentSandboxMapperBindPoolEntryAndResetPreparingStatement,
+			bound:             buildEnvironmentSandboxMapperBindPoolEntryAndResetPreparing(yourbatis.DialectPostgres, "org", "ws", "sbx", "pool_1", providerID),
+			wantID:            "EnvironmentSandboxMapper.BindPoolEntryAndResetPreparing",
+			wantKind:          yourbatis.StatementUpdate,
+			wantArgumentNames: []string{"poolEntryUUID", "providerSandboxID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
+			wantSQLFragments:  []string{"pool_entry_uuid = $1", "provider_sandbox_id = $2", "WHEN phase_state = 'preparing' AND preparing_ms = 0 THEN NOW()", "state = 'creating'"},
+		}},
+		{"update phase with provider sandbox id", mapperBuilderContract{
+			statement: environmentSandboxMapperUpdatePhaseStatement,
+			bound: buildEnvironmentSandboxMapperUpdatePhase(yourbatis.DialectPostgres, environmentSandboxPhaseParams{
+				OrganizationUUID:  "org",
+				WorkspaceUUID:     "ws",
+				SandboxUUID:       "sbx",
+				State:             "running",
+				ProviderSandboxID: &providerID,
+				PhaseState:        SandboxPhaseToolExecuting,
+				PhaseStartedAt:    now,
+				UpdatedAt:         now,
+			}),
+			wantID:            "EnvironmentSandboxMapper.UpdatePhase",
+			wantKind:          yourbatis.StatementUpdate,
+			wantArgumentNames: []string{"params.State", "params.StopReason", "params.ProviderSandboxID", "params.PhaseState", "params.PhaseStartedAt", "params.PreparingMS", "params.ToolExecutingMS", "params.PortServingMS", "params.IdleRunningMS", "params.PausedMS", "params.StoppingMS", "params.LeaseExpiresAt", "params.ProviderLeaseCount", "params.StoppedAt", "params.UpdatedAt", "params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID"},
+			wantSQLFragments:  []string{"provider_sandbox_id = COALESCE($3, provider_sandbox_id)", "phase_state = $4"},
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assertMapperBuilderContract(t, test.contract)
+		})
+	}
+}
+
 func TestSandboxLifecycleMapperArchivedSessionCandidatesAreScoped(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sandboxLifecycleMapperListRemovedForSessionStatement,

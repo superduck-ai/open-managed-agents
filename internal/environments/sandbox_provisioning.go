@@ -99,7 +99,7 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 	}
 	launch := managedAgentRuntimeLaunch{CodeSessionID: code.ExternalID, Recovered: true, Manager: manager}
 	runCtx, run := startSandboxRun(ctx, work, trigger)
-	created, err := r.createEnvironmentSandbox(runCtx, run, env, &work, &launch)
+	readySandbox, timeoutAt, created, err := r.createEnvironmentSandboxWithResult(runCtx, run, env, &work, &launch)
 	run.end(runCtx, err)
 	if err != nil {
 		return db.EnvironmentSandbox{}, time.Time{}, err
@@ -107,6 +107,9 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 	ensureOutcome = "joined"
 	if created {
 		ensureOutcome = "created"
+		if readySandbox.State == "running" && readySandbox.ProviderSandboxID != nil {
+			return readySandbox, timeoutAt, nil
+		}
 	}
 	return r.waitForProvisionedSandbox(ctx, work, created)
 }

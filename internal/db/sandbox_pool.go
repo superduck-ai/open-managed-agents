@@ -105,15 +105,12 @@ func (d *DB) AcquirePooledSandbox(ctx context.Context, key SandboxPoolKey, sandb
 		if err != nil {
 			return err
 		}
-		rows, err := NewEnvironmentSandboxMapper(executor).BindPoolEntry(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID, row.UUID, row.ProviderSandboxID)
+		rows, err := NewEnvironmentSandboxMapper(executor).BindPoolEntryAndResetPreparing(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID, row.UUID, row.ProviderSandboxID)
 		if err != nil {
 			return err
 		}
 		if rows == 0 {
 			return ErrInvalidState
-		}
-		if _, err := NewEnvironmentSandboxMapper(executor).ResetPreparingStart(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID); err != nil {
-			return err
 		}
 		entry = row.entry()
 		acquired = true
@@ -135,23 +132,19 @@ func (d *DB) ClaimPausedSandboxForPoolSteal(ctx context.Context, key SandboxPool
 		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID); err != nil {
 			return err
 		}
-		row, locked, err := mapper.LockByUUID(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID)
+		row, locked, err := mapper.LockForPoolOp(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID)
 		if err != nil || !locked {
 			return err
 		}
 		if row.State != "paused" || row.ProviderSandboxID == nil || *row.ProviderSandboxID == "" || row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" {
 			return nil
 		}
-		now, err := mapper.Now(ctx)
-		if err != nil {
-			return err
-		}
+		now := row.DBNow
 		if row.PhaseState == SandboxPhasePortServing && row.LeaseExpiresAt != nil && row.LeaseExpiresAt.After(now) {
 			return nil
 		}
-		activeCalls, err := mapper.CountActiveToolCallsForSandbox(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID)
-		if err != nil || activeCalls > 0 {
-			return err
+		if row.HasActiveToolCalls {
+			return nil
 		}
 		reason := "pool_returning"
 		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
@@ -186,7 +179,7 @@ func (d *DB) TransferPooledSandboxLease(ctx context.Context, organizationUUID, w
 		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, organizationUUID, workspaceUUID, oldSandboxUUID); err != nil {
 			return err
 		}
-		row, found, err := mapper.LockByUUID(ctx, organizationUUID, workspaceUUID, oldSandboxUUID)
+		row, found, err := mapper.LockForPoolOp(ctx, organizationUUID, workspaceUUID, oldSandboxUUID)
 		if err != nil || !found {
 			return err
 		}
@@ -194,16 +187,11 @@ func (d *DB) TransferPooledSandboxLease(ctx context.Context, organizationUUID, w
 		if !returning || row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" {
 			return nil
 		}
-		activeCalls, err := mapper.CountActiveToolCallsForSandbox(ctx, organizationUUID, workspaceUUID, oldSandboxUUID)
-		if err != nil || activeCalls > 0 {
-			return err
-		}
-		now, err := mapper.Now(ctx)
-		if err != nil {
-			return err
+		if row.HasActiveToolCalls {
+			return nil
 		}
 		reason := "pool_returned"
-		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
+		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, SandboxPhaseTransition{
 			OrganizationUUID: organizationUUID,
 			WorkspaceUUID:    workspaceUUID,
 			SandboxUUID:      oldSandboxUUID,
@@ -221,15 +209,12 @@ func (d *DB) TransferPooledSandboxLease(ctx context.Context, organizationUUID, w
 		if err != nil {
 			return err
 		}
-		rows, err := mapper.BindPoolEntry(ctx, organizationUUID, workspaceUUID, newSandboxUUID, poolRow.UUID, poolRow.ProviderSandboxID)
+		rows, err := mapper.BindPoolEntryAndResetPreparing(ctx, organizationUUID, workspaceUUID, newSandboxUUID, poolRow.UUID, poolRow.ProviderSandboxID)
 		if err != nil {
 			return err
 		}
 		if rows == 0 {
 			return ErrInvalidState
-		}
-		if _, err := mapper.ResetPreparingStart(ctx, organizationUUID, workspaceUUID, newSandboxUUID); err != nil {
-			return err
 		}
 		entry = poolRow.entry()
 		transferred = true
@@ -249,7 +234,7 @@ func (d *DB) BeginSandboxPoolReturn(ctx context.Context, organizationUUID, works
 		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID); err != nil {
 			return err
 		}
-		row, found, err := mapper.LockByUUID(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+		row, found, err := mapper.LockForPoolOp(ctx, organizationUUID, workspaceUUID, sandboxUUID)
 		if err != nil || !found {
 			return err
 		}
@@ -259,16 +244,12 @@ func (d *DB) BeginSandboxPoolReturn(ctx context.Context, organizationUUID, works
 		if row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" {
 			return nil
 		}
-		now, err := mapper.Now(ctx)
-		if err != nil {
-			return err
-		}
+		now := row.DBNow
 		if row.PhaseState == SandboxPhasePortServing && row.LeaseExpiresAt != nil && row.LeaseExpiresAt.After(now) {
 			return nil
 		}
-		activeCalls, err := mapper.CountActiveToolCallsForSandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID)
-		if err != nil || activeCalls > 0 {
-			return err
+		if row.HasActiveToolCalls {
+			return nil
 		}
 		reason := "pool_returning"
 		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
@@ -299,7 +280,7 @@ func (d *DB) RetractSandboxForPoolReturn(ctx context.Context, organizationUUID, 
 		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID); err != nil {
 			return err
 		}
-		row, found, err := mapper.LockByUUID(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+		row, found, err := mapper.LockForPoolOp(ctx, organizationUUID, workspaceUUID, sandboxUUID)
 		if err != nil || !found {
 			return err
 		}
@@ -310,16 +291,11 @@ func (d *DB) RetractSandboxForPoolReturn(ctx context.Context, organizationUUID, 
 		if row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" {
 			return nil
 		}
-		activeCalls, err := mapper.CountActiveToolCallsForSandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID)
-		if err != nil || activeCalls > 0 {
-			return err
-		}
-		now, err := mapper.Now(ctx)
-		if err != nil {
-			return err
+		if row.HasActiveToolCalls {
+			return nil
 		}
 		reason := "pool_returned"
-		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
+		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, SandboxPhaseTransition{
 			OrganizationUUID: organizationUUID,
 			WorkspaceUUID:    workspaceUUID,
 			SandboxUUID:      sandboxUUID,

@@ -142,3 +142,100 @@ func TestReconcileExpiredRunningSandboxesPostgres(t *testing.T) {
 		t.Fatalf("busy sandbox was reconciled while tool call was active: %+v", busyAttr)
 	}
 }
+
+func TestMarkEnvironmentSandboxRunningWithPhaseGuardsArchivedAndDeletedSessionsPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	leaseExp := time.Now().UTC().Add(30 * time.Second).Truncate(time.Second)
+
+	t.Run("archived cloud session transitions to stopping", func(t *testing.T) {
+		codeID := seedClaimCodeSession(t, ctx, database, 231, "claim", "running")
+		workUUID, sandboxUUID := uuid.NewString(), uuid.NewString()
+		execClaimTest(t, ctx, database, `INSERT INTO environments(uuid,external_id,organization_uuid,workspace_uuid,name,config) VALUES('53000000-0000-0000-0000-000000000003','env_claim',$1,$2,'env_claim','{"type":"cloud"}'::jsonb) ON CONFLICT (uuid) DO UPDATE SET config = EXCLUDED.config`, claimTestOrganization, claimTestWorkspace)
+		execClaimTest(t, ctx, database, `UPDATE sessions SET archived_at = NOW() WHERE uuid = (SELECT session_uuid FROM code_sessions WHERE external_id = $1)`, codeID)
+		execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_arch_run',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, workUUID, codeID)
+		execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state,phase_started_at) SELECT $1,'envsbx_arch_run',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_arch_run','e2b','tpl','creating','preparing',NOW() - INTERVAL '1 second' FROM code_sessions WHERE external_id=$3`, sandboxUUID, workUUID, codeID)
+
+		if err := store.MarkEnvironmentSandboxRunningWithPhase(ctx, claimTestWorkspace, "envsbx_arch_run", "prov_arch_1", SandboxPhaseToolExecuting, leaseExp); err != nil {
+			t.Fatalf("MarkEnvironmentSandboxRunningWithPhase: %v", err)
+		}
+		attr, err := store.GetSandboxAttribution(ctx, claimTestOrganization, claimTestWorkspace, sandboxUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attr.State != "stopping" || attr.PhaseState != SandboxPhaseStopping || attr.LeaseExpiresAt != nil || attr.ProviderSandboxID != "prov_arch_1" {
+			t.Fatalf("archived sandbox attr = %+v, want stopping/stopping with provider_id and nil lease", attr)
+		}
+	})
+
+	t.Run("already pool_returned sandbox is not reopened", func(t *testing.T) {
+		codeID := seedClaimCodeSession(t, ctx, database, 232, "claim", "running")
+		workUUID, sandboxUUID := uuid.NewString(), uuid.NewString()
+		execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_ret_run',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, workUUID, codeID)
+		execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,provider_sandbox_id,state,stop_reason,phase_state,phase_started_at) SELECT $1,'envsbx_ret_run',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_ret_run','e2b','tpl','prov_ret_1','stopped','pool_returned','terminal',NOW() FROM code_sessions WHERE external_id=$3`, sandboxUUID, workUUID, codeID)
+
+		if err := store.MarkEnvironmentSandboxRunningWithPhase(ctx, claimTestWorkspace, "envsbx_ret_run", "prov_ret_1", SandboxPhaseToolExecuting, leaseExp); err != nil {
+			t.Fatalf("MarkEnvironmentSandboxRunningWithPhase: %v", err)
+		}
+		attr, err := store.GetSandboxAttribution(ctx, claimTestOrganization, claimTestWorkspace, sandboxUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attr.State != "stopped" || attr.PhaseState != SandboxPhaseTerminal {
+			t.Fatalf("returned sandbox attr = %+v, want stopped/terminal", attr)
+		}
+	})
+}
+
+func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	envUUID := "53000000-0000-0000-0000-000000000003"
+	key := SandboxPoolKey{
+		OrganizationUUID:  claimTestOrganization,
+		WorkspaceUUID:     claimTestWorkspace,
+		EnvironmentUUID:   envUUID,
+		Template:          "tpl_fast_pool",
+		NetworkPolicyHash: "net_fast_pool",
+	}
+	oldCode := seedClaimCodeSession(t, ctx, database, 241, "claim", "running")
+	newCode := seedClaimCodeSession(t, ctx, database, 242, "claim", "running")
+	oldWork, oldSbx := uuid.NewString(), uuid.NewString()
+	newWork, newSbx := uuid.NewString(), uuid.NewString()
+
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_fast_old',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, oldWork, oldCode)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state,phase_started_at) SELECT $1,'envsbx_fast_old',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_fast_old','e2b','tpl_fast_pool','creating','preparing',NOW() - INTERVAL '10 seconds' FROM code_sessions WHERE external_id=$3`, oldSbx, oldWork, oldCode)
+	if _, err := store.RegisterLeasedPoolSandbox(ctx, key, "prov_fast_1", oldSbx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkEnvironmentSandboxRunningWithPhase(ctx, claimTestWorkspace, "envsbx_fast_old", "prov_fast_1", SandboxPhaseToolExecuting, time.Now().UTC().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	callScope := SandboxToolCallScope{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, CodeSessionID: oldCode, WorkerEpoch: 1, ThreadID: "root", CallID: "call_guard", SandboxUUID: oldSbx}
+	call, err := store.SubmitSandboxToolCall(ctx, SandboxToolCallSubmission{Scope: callScope, Tool: "bash", Input: []byte(`{"command":"echo ok"}`), QueueTimeout: time.Minute, Timeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, oldSbx); err != nil || began {
+		t.Fatalf("BeginSandboxPoolReturn while tool active = (%t, %v), want (false, nil)", began, err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE sandbox_tool_calls SET state = 'succeeded', finished_at = NOW() WHERE uuid = $1`, call.UUID)
+
+	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, oldSbx); err != nil || !began {
+		t.Fatalf("BeginSandboxPoolReturn after tool done = (%t, %v), want (true, nil)", began, err)
+	}
+
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_fast_new',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, newWork, newCode)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state,phase_started_at) SELECT $1,'envsbx_fast_new',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_fast_new','e2b','tpl_fast_pool','creating','preparing',NOW() - INTERVAL '30 seconds' FROM code_sessions WHERE external_id=$3`, newSbx, newWork, newCode)
+
+	entry, _, transferred, err := store.TransferPooledSandboxLease(ctx, claimTestOrganization, claimTestWorkspace, oldSbx, newSbx)
+	if err != nil || !transferred || entry.ProviderSandboxID != "prov_fast_1" {
+		t.Fatalf("TransferPooledSandboxLease = (%+v, %t, %v)", entry, transferred, err)
+	}
+	newAttr, err := store.GetSandboxAttribution(ctx, claimTestOrganization, claimTestWorkspace, newSbx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(newAttr.PhaseStartedAt) > 5*time.Second {
+		t.Fatalf("new sandbox phase_started_at was not atomically reset on transfer: %v", newAttr.PhaseStartedAt)
+	}
+}

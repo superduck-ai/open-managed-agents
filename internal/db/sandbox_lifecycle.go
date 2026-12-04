@@ -290,12 +290,8 @@ func (d *DB) BeginIdleSandboxPoolReturn(ctx context.Context, target SandboxRecla
 		if err != nil || rows == 0 {
 			return err
 		}
-		now, err := sbxMapper.Now(ctx)
-		if err != nil {
-			return err
-		}
 		reason := "pool_returning"
-		_, delta, err = settleSandboxPhaseRowTx(ctx, sbxMapper, sbxRow, now, SandboxPhaseTransition{
+		_, delta, err = settleSandboxPhaseRowTx(ctx, sbxMapper, sbxRow, sbxRow.DBNow, SandboxPhaseTransition{
 			OrganizationUUID: current.OrganizationUUID,
 			WorkspaceUUID:    current.WorkspaceUUID,
 			SandboxUUID:      current.SandboxUUID,

@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 )
@@ -291,13 +294,14 @@ func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing
 		&managedAgentLaunchPreparation{},
 		&managedAgentRuntimeLaunch{CodeSessionID: "cse_1"},
 		func(context.Context) error { return nil },
+		func(context.Context) error { return nil },
 	)
 	var reusedNames []string
 	for _, stage := range reusedStages {
 		reusedNames = append(reusedNames, stage.name)
 	}
-	if strings.Join(reusedNames, ",") != "manager_start,filestore" {
-		t.Fatalf("reused stages = %v, want [manager_start filestore]", reusedNames)
+	if strings.Join(reusedNames, ",") != "work_metadata,manager_start,filestore" {
+		t.Fatalf("reused stages = %v, want [work_metadata manager_start filestore]", reusedNames)
 	}
 	coldStages := runner.buildSandboxPreparationStages(
 		context.Background(),
@@ -308,6 +312,7 @@ func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing
 		&managedAgentLaunchPreparation{},
 		&managedAgentRuntimeLaunch{CodeSessionID: "cse_1"},
 		func(context.Context) error { return nil },
+		nil,
 	)
 	var coldNames []string
 	for _, stage := range coldStages {
@@ -398,5 +403,64 @@ func TestSandboxPoolCoordinatorAdaptiveCapScalesAtTenToOneRatio(t *testing.T) {
 	}
 	if got := coord.effectiveActiveCap(key, 15, 15, 10); got != 15 {
 		t.Fatalf("explicit cap = %d, want 15", got)
+	}
+}
+
+func TestKeepSandboxPreparationLeaseSkipInitialRenewsOnTick(t *testing.T) {
+	var calls atomic.Int32
+	leaseCtx, stop, err := keepSandboxPreparationLeaseWithMode(t.Context(), 90*time.Millisecond, true, func(context.Context) error {
+		calls.Add(1)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("keepSandboxPreparationLeaseWithMode: %v", err)
+	}
+	defer stop()
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("initial sync calls = %d, want 0", got)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if calls.Load() == 0 {
+		t.Fatal("expected periodic lease renewal after ttl/3")
+	}
+	if leaseCtx.Err() != nil {
+		t.Fatalf("unexpected lease cancel: %v", leaseCtx.Err())
+	}
+}
+
+func TestNotifySandboxToolCallReadyCrossPodNATS(t *testing.T) {
+	srv, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatalf("nats server: %v", err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats did not become ready")
+	}
+	pubConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("nats connect pub: %v", err)
+	}
+	defer pubConn.Close()
+	subConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("nats connect sub: %v", err)
+	}
+	defer subConn.Close()
+
+	podA := &Runner{notifications: subConn}
+	podB := &Runner{notifications: pubConn}
+	wakeCh, unsubscribe := podA.subscribeSandboxToolCallReadyNATS(t.Context(), "sbx-cross-pod-1")
+	defer unsubscribe()
+
+	podB.NotifySandboxToolCallReady("sbx-cross-pod-1")
+	select {
+	case <-wakeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected cross-pod NATS wakeup for sandbox ready")
 	}
 }

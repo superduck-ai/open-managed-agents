@@ -187,46 +187,50 @@
     </select>
 
     <select id="ClaimNext" resultType="environmentWorkMapperRow">
-        WITH changed AS (
+        WITH candidates AS (
+            SELECT work.uuid, work.created_at
+            FROM environment_work work
+            JOIN environments environment
+              ON environment.uuid = work.environment_uuid
+             AND environment.organization_uuid = work.organization_uuid
+             AND environment.workspace_uuid = work.workspace_uuid
+            WHERE work.deleted_at IS NULL
+              AND work.state = 'queued'
+              AND (work.claim_expires_at IS NULL OR work.claim_expires_at &lt;= NOW())
+              AND environment.config -&gt;&gt; 'type' = 'cloud'
+            UNION ALL
+            SELECT work.uuid, work.created_at
+            FROM environments environment
+            JOIN environment_work work
+              ON work.workspace_uuid = environment.workspace_uuid
+             AND work.environment_uuid = environment.uuid
+             AND work.organization_uuid = environment.organization_uuid
+            WHERE environment.config -&gt;&gt; 'type' = 'self_hosted'
+              AND work.deleted_at IS NULL
+              AND work.acknowledged_at IS NOT NULL
+              AND work.state IN ('starting', 'active')
+              AND (work.claim_expires_at IS NULL OR work.claim_expires_at &lt;= NOW())
+              AND NOT EXISTS (
+                  SELECT 1 FROM code_sessions cs
+                  WHERE cs.workspace_uuid = work.workspace_uuid
+                    AND cs.session_uuid = work.session_uuid
+                    AND cs.organization_uuid = work.organization_uuid
+                    AND cs.environment_uuid = work.environment_uuid
+                    AND cs.status = 'active' AND cs.deleted_at IS NULL
+              )
+        ),
+        changed AS (
             UPDATE environment_work
             SET claimed_by_worker_id = #{workerID},
                 claim_expires_at = #{claimExpiresAt},
                 updated_at = NOW()
             WHERE uuid = (
-                SELECT uuid
-                FROM environment_work
-                WHERE deleted_at IS NULL
-                AND EXISTS (
-                    SELECT 1 FROM environments environment
-                    WHERE environment.uuid = environment_work.environment_uuid
-                        AND environment.organization_uuid = environment_work.organization_uuid
-                        AND environment.workspace_uuid = environment_work.workspace_uuid
-                        AND (environment.config -&gt;&gt; 'type' = 'cloud' OR (
-                            environment.config -&gt;&gt; 'type' = 'self_hosted'
-                            AND environment_work.acknowledged_at IS NOT NULL
-                            AND environment_work.state IN ('starting', 'active')
-                        ))
-                )
-                AND (state = 'queued' OR (
-                    state IN ('starting', 'active') AND EXISTS (
-                        SELECT 1 FROM environments environment
-                        WHERE environment.uuid = environment_work.environment_uuid
-                            AND environment.organization_uuid = environment_work.organization_uuid
-                            AND environment.workspace_uuid = environment_work.workspace_uuid
-                            AND environment.config -&gt;&gt; 'type' = 'self_hosted'
-                    ) AND NOT EXISTS (
-                        SELECT 1 FROM code_sessions cs
-                        WHERE cs.session_uuid = environment_work.session_uuid
-                            AND cs.organization_uuid = environment_work.organization_uuid
-                            AND cs.workspace_uuid = environment_work.workspace_uuid
-                            AND cs.environment_uuid = environment_work.environment_uuid
-                            AND cs.status = 'active' AND cs.deleted_at IS NULL
-                    )
-                ))
-                AND (claim_expires_at IS NULL OR claim_expires_at &lt;= NOW())
-                ORDER BY created_at ASC, uuid ASC
+                SELECT work.uuid
+                FROM candidates candidate
+                JOIN environment_work work ON work.uuid = candidate.uuid
+                ORDER BY candidate.created_at ASC, work.uuid ASC
                 LIMIT 1
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF work SKIP LOCKED
             )
             RETURNING
             <include refid="storageColumns"/>

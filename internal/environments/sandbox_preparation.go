@@ -25,7 +25,7 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 	preparationCtx, cancelPreparation := context.WithDeadline(ctx, preparationDeadline)
 	ttl := r.sandboxTimeout()
 	leaseStarted := false
-	leaseCtx, stopLease, err := keepSandboxPreparationLease(preparationCtx, ttl, func(renewCtx context.Context) error {
+	leaseCtx, stopLease, err := keepSandboxPreparationLeaseWithMode(preparationCtx, ttl, reusedFromPool, func(renewCtx context.Context) error {
 		if err := r.checkSandboxPreparation(renewCtx, record, work, providerID); err != nil {
 			return err
 		}
@@ -70,6 +70,10 @@ func (r *Runner) checkSandboxPreparation(ctx context.Context, record db.Environm
 }
 
 func keepSandboxPreparationLease(ctx context.Context, ttl time.Duration, renew func(context.Context) error) (context.Context, func(), error) {
+	return keepSandboxPreparationLeaseWithMode(ctx, ttl, false, renew)
+}
+
+func keepSandboxPreparationLeaseWithMode(ctx context.Context, ttl time.Duration, skipInitial bool, renew func(context.Context) error) (context.Context, func(), error) {
 	interval := max(ttl/3, time.Nanosecond)
 	leaseCtx, cancel := context.WithCancelCause(ctx)
 	refresh := func() error {
@@ -80,7 +84,12 @@ func keepSandboxPreparationLease(ctx context.Context, ttl time.Duration, renew f
 		defer finish()
 		return renew(requestCtx)
 	}
-	if err := refresh(); err != nil {
+	if !skipInitial {
+		if err := refresh(); err != nil {
+			cancel(err)
+			return nil, nil, fmt.Errorf("renew sandbox preparation lease: %w", err)
+		}
+	} else if err := leaseCtx.Err(); err != nil {
 		cancel(err)
 		return nil, nil, fmt.Errorf("renew sandbox preparation lease: %w", err)
 	}

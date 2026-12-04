@@ -37,6 +37,9 @@ type environmentSandboxMapperRow struct {
 	CreatedAt             time.Time  `db:"created_at"`
 	UpdatedAt             time.Time  `db:"updated_at"`
 	StoppedAt             *time.Time `db:"stopped_at"`
+	DBNow                 time.Time  `db:"db_now"`
+	HasActiveToolCalls    bool       `db:"has_active_tool_calls"`
+	RemovalReason         *string    `db:"removal_reason"`
 }
 
 type environmentSandboxWriteParams struct {
@@ -74,6 +77,7 @@ type environmentSandboxPhaseParams struct {
 	SandboxUUID        string
 	State              string
 	StopReason         *string
+	ProviderSandboxID  *string
 	PhaseState         string
 	PhaseStartedAt     time.Time
 	PreparingMS        int64
@@ -96,11 +100,12 @@ type environmentSandboxRecoveryParams struct {
 }
 
 type EnvironmentSandboxMapper interface {
-	Now(ctx context.Context) (time.Time, error)
 	FindPendingForWork(ctx context.Context, organizationUUID, workspaceUUID, workUUID string) (environmentSandboxMapperRow, bool, error)
 	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	LockByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
+	LockForPoolOp(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	LockByExternalID(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxMapperRow, bool, error)
+	LockForStateUpdate(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxMapperRow, bool, error)
 	Insert(ctx context.Context, params environmentSandboxWriteParams) (environmentSandboxMapperRow, error)
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
 	LockCodeSessionForSandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (string, bool, error)
@@ -108,7 +113,7 @@ type EnvironmentSandboxMapper interface {
 	UpdatePhase(ctx context.Context, params environmentSandboxPhaseParams) (int64, error)
 	ResetPreparingStart(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
 	BindPoolEntry(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID string) (int64, error)
-	CountActiveToolCallsForSandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
+	BindPoolEntryAndResetPreparing(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID string) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
 	FindActiveByCodeSessionExternalIDAndWorkerStatuses(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (environmentSandboxMapperRow, error)
 	FindResumableByCodeSessionExternalIDAndWorkerStatuses(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (environmentSandboxMapperRow, error)

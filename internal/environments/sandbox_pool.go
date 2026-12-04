@@ -271,7 +271,7 @@ func sandboxSanitizeCommand() string {
 		"  mkdir -p /home/user /var/tmp /dev/shm\n" +
 		"  (\n" +
 		"    if [ -d /home/user/.local/share/oma/python ]; then\n" +
-		"      find /home/user/.local/share/oma/python -mindepth 3 -maxdepth 3 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true\n" +
+		"      find /home/user/.local/share/oma/python -mindepth 4 -maxdepth 4 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true\n" +
 		"    fi\n" +
 		"    if [ -d /home/user/.local ]; then\n" +
 		"      rm -rf /home/user/.local\n" +

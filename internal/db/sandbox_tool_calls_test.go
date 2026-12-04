@@ -8,6 +8,24 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
+func TestSandboxToolCallMapperAuthenticateAndTouchReadyContract(t *testing.T) {
+	scope := SandboxToolCallScope{
+		OrganizationUUID: "org-1",
+		WorkspaceUUID:    "ws-1",
+		CodeSessionID:    "cse-1",
+		SandboxUUID:      "sbx-1",
+	}
+	bound := buildSandboxToolCallMapperAuthenticateAndTouchReady(yourbatis.DialectPostgres, scope)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxToolCallMapperAuthenticateAndTouchReadyStatement,
+		bound:             bound,
+		wantID:            "SandboxToolCallMapper.AuthenticateAndTouchReady",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.SandboxUUID", "scope.OrganizationUUID", "scope.WorkspaceUUID"},
+		wantSQLFragments:  []string{"matched AS MATERIALIZED", "sandbox.state IN ('creating', 'running')", "tool_call_ready_at = COALESCE(sbx.tool_call_ready_at, NOW())", "matched.code_session_uuid", "matched.sandbox_state"},
+	})
+}
+
 func TestSandboxToolCallOAuthWaitKeepsLeaseAndCancellation(t *testing.T) {
 	now := time.Now().UTC()
 	lease := now.Add(time.Minute)

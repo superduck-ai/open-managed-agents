@@ -28,6 +28,29 @@ func (s *Service) authenticateSandboxRuntime(ctx context.Context, token, expecte
 	return claims, nil
 }
 
+func (s *Service) authenticateSandboxClaim(ctx context.Context, token string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
+	claims, err := s.credentials.VerifySandbox(token)
+	if err != nil {
+		return SessionCredentialClaims{}, db.SandboxClaimAuthResult{}, err
+	}
+	if s.db == nil {
+		return SessionCredentialClaims{}, db.SandboxClaimAuthResult{}, errSandboxCredentialLifecycle
+	}
+	result, err := s.db.AuthenticateSandboxClaimAndTouchReady(ctx, db.SandboxToolCallScope{
+		OrganizationUUID: claims.OrganizationUUID,
+		WorkspaceUUID:    claims.WorkspaceUUID,
+		CodeSessionID:    claims.SessionID,
+		SandboxUUID:      claims.SandboxUUID,
+	})
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return SessionCredentialClaims{}, db.SandboxClaimAuthResult{}, err
+		}
+		return SessionCredentialClaims{}, db.SandboxClaimAuthResult{}, fmt.Errorf("%w: %w", errRuntimeCredentialUnavailable, err)
+	}
+	return claims, result, nil
+}
+
 func (s *Service) authenticateRuntimeCredential(ctx context.Context, token, expectedCodeSessionID string) (SessionCredentialClaims, error) {
 	claims, err := s.AuthenticateSessionIngress(ctx, token, expectedCodeSessionID)
 	if err == nil {

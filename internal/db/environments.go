@@ -515,48 +515,21 @@ func (d *DB) MarkEnvironmentSandboxRunningWithPhase(ctx context.Context, workspa
 	if initialPhase == "" {
 		initialPhase = SandboxPhaseIdleRunning
 	}
-	var delta SandboxPhaseDelta
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewEnvironmentSandboxMapper(executor)
-		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, externalID); err != nil {
-			return err
-		}
-		locked, found, err := mapper.LockForStateUpdate(ctx, workspaceUUID, externalID)
-		if err != nil || !found {
-			return err
-		}
-		if locked.State == "stopped" && locked.StopReason != nil && (*locked.StopReason == "session_archived" || *locked.StopReason == "session_deleted" || *locked.StopReason == "pool_returned") {
-			return nil
-		}
-		if locked.PhaseState == SandboxPhaseTerminal {
-			return nil
-		}
-		nextState := "running"
-		nextPhase := initialPhase
-		var nextStopReason *string
-		nextLease := &leaseExpiresAt
-		if locked.RemovalReason != nil && *locked.RemovalReason != "" {
-			nextState = "stopping"
-			nextPhase = SandboxPhaseStopping
-			nextStopReason = locked.RemovalReason
-			nextLease = nil
-		}
-		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, locked, locked.DBNow, SandboxPhaseTransition{
-			OrganizationUUID:  locked.OrganizationUUID,
-			WorkspaceUUID:     locked.WorkspaceUUID,
-			SandboxUUID:       locked.UUID,
-			NextState:         nextState,
-			NextPhase:         nextPhase,
-			StopReason:        nextStopReason,
-			ProviderSandboxID: &providerSandboxID,
-			LeaseExpiresAt:    nextLease,
-		})
-		return err
+	row, err := NewEnvironmentSandboxMapper(d.mapperDB).MarkRunningAtomic(ctx, environmentSandboxMarkRunningParams{
+		WorkspaceUUID:     workspaceUUID,
+		ExternalID:        externalID,
+		ProviderSandboxID: providerSandboxID,
+		InitialPhase:      initialPhase,
+		LeaseExpiresAt:    leaseExpiresAt,
 	})
-	if err == nil {
-		d.notifySandboxPhaseDelta(ctx, delta)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	d.notifySandboxPhaseDelta(ctx, sandboxPhaseDeltaForElapsed(row.PrevPhaseState, row.PhaseElapsedMS))
+	return nil
 }
 
 func (d *DB) MarkEnvironmentSandboxStopping(ctx context.Context, workspaceUUID, externalID, stopReason string, providerSandboxID, lastError *string) error {

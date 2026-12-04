@@ -99,13 +99,26 @@ type environmentSandboxRecoveryParams struct {
 	LastError             string
 }
 
+type environmentSandboxMarkRunningParams struct {
+	WorkspaceUUID     string
+	ExternalID        string
+	ProviderSandboxID string
+	InitialPhase      string
+	LeaseExpiresAt    time.Time
+}
+
+type environmentSandboxPhaseDeltaRow struct {
+	PrevPhaseState string `db:"prev_phase_state"`
+	PhaseElapsedMS int64  `db:"phase_elapsed_ms"`
+}
+
 type EnvironmentSandboxMapper interface {
 	FindPendingForWork(ctx context.Context, organizationUUID, workspaceUUID, workUUID string) (environmentSandboxMapperRow, bool, error)
 	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	LockByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	LockForPoolOp(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	LockByExternalID(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxMapperRow, bool, error)
-	LockForStateUpdate(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxMapperRow, bool, error)
+	MarkRunningAtomic(ctx context.Context, params environmentSandboxMarkRunningParams) (environmentSandboxPhaseDeltaRow, error)
 	Insert(ctx context.Context, params environmentSandboxWriteParams) (environmentSandboxMapperRow, error)
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
 	LockCodeSessionForSandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (string, bool, error)

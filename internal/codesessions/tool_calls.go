@@ -277,13 +277,20 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.toolCallScope(w, r, true)
-	if !ok {
+	claims, authResult, err := h.service.authenticateSandboxClaim(r.Context(), auth.ExtractAPIKey(r))
+	if err != nil {
+		h.errorAdapter.Write(w, r, toolCallAuthenticationError(err))
 		return
+	}
+	scope := db.SandboxToolCallScope{
+		OrganizationUUID: claims.OrganizationUUID,
+		WorkspaceUUID:    claims.WorkspaceUUID,
+		CodeSessionID:    claims.SessionID,
+		WorkerEpoch:      claims.WorkerEpoch,
+		SandboxUUID:      claims.SandboxUUID,
 	}
 	maxCalls := 1
 	if value := r.URL.Query().Get("max"); value != "" {
-		var err error
 		maxCalls, err = strconv.Atoi(value)
 		if err != nil || maxCalls < 0 {
 			h.errorAdapter.Write(w, r, toolCallInputError(err))
@@ -293,13 +300,8 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	if maxCalls > 7 {
 		maxCalls = 7
 	}
-	session, found, err := h.db.GetScopedCodeSession(r.Context(), scope.OrganizationUUID, scope.WorkspaceUUID, scope.CodeSessionID)
-	if err == nil && !found {
-		err = db.ErrToolCallSandboxRetired
-	}
-	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return
+	if authResult.SandboxState == "creating" {
+		h.notifySandboxToolCallReady(scope.SandboxUUID)
 	}
 	streamCtx, stopStream := httpapi.StreamContext(r.Context())
 	defer stopStream()
@@ -307,7 +309,7 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	if scope.SandboxUUID != "" {
 		abortSubjects = []string{"oma.sbx." + scope.SandboxUUID + ".paused"}
 	}
-	next, closeWait := h.toolCallWakeWithAbort(streamCtx, []string{"oma.cs." + session.UUID + ".calls"}, abortSubjects, toolCallWait(r, "block_ms"))
+	next, closeWait := h.toolCallWakeWithAbort(streamCtx, []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"}, abortSubjects, toolCallWait(r, "block_ms"))
 	defer closeWait()
 	expired := false
 	for {

@@ -100,33 +100,67 @@
     </select>
 
     <select id="LockForPoolOp" result="optional" resultType="environmentSandboxMapperRow">
+        WITH locked AS MATERIALIZED (
+            SELECT
+                <include refid="columns"/>,
+                NOW() AS db_now
+            FROM environment_sandboxes
+            WHERE organization_uuid = #{organizationUUID}
+              AND workspace_uuid = #{workspaceUUID}
+              AND uuid = #{sandboxUUID}
+            FOR UPDATE
+        )
         SELECT
-            <include refid="columns"/>,
-            NOW() AS db_now,
+            locked.uuid,
+            locked.external_id,
+            locked.organization_uuid,
+            locked.workspace_uuid,
+            locked.environment_uuid,
+            locked.environment_external_id,
+            locked.work_uuid,
+            locked.work_external_id,
+            locked.provider,
+            locked.provider_sandbox_id,
+            locked.template,
+            locked.state,
+            locked.stop_reason,
+            locked.last_error,
+            locked.metadata,
+            locked.phase_state,
+            locked.phase_started_at,
+            locked.preparing_ms,
+            locked.tool_executing_ms,
+            locked.port_serving_ms,
+            locked.idle_running_ms,
+            locked.paused_ms,
+            locked.stopping_ms,
+            locked.lease_expires_at,
+            locked.provider_lease_count,
+            locked.pool_entry_uuid,
+            locked.created_at,
+            locked.updated_at,
+            locked.stopped_at,
+            locked.db_now,
             EXISTS (
                 SELECT 1
-                FROM environment_work work
-                JOIN code_sessions cs
-                  ON cs.organization_uuid = work.organization_uuid
-                 AND cs.workspace_uuid = work.workspace_uuid
-                 AND cs.environment_uuid = work.environment_uuid
-                 AND cs.session_uuid = work.session_uuid
-                 AND cs.deleted_at IS NULL
+                FROM code_sessions cs
                 JOIN sandbox_tool_calls tc
                   ON tc.organization_uuid = cs.organization_uuid
                  AND tc.workspace_uuid = cs.workspace_uuid
                  AND tc.code_session_uuid = cs.uuid
                  AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
-                WHERE work.uuid = environment_sandboxes.work_uuid
-                  AND work.organization_uuid = environment_sandboxes.organization_uuid
-                  AND work.workspace_uuid = environment_sandboxes.workspace_uuid
+                WHERE cs.workspace_uuid = work.workspace_uuid
+                  AND cs.session_uuid = work.session_uuid
+                  AND cs.organization_uuid = work.organization_uuid
+                  AND cs.environment_uuid = work.environment_uuid
+                  AND cs.deleted_at IS NULL
             ) AS has_active_tool_calls,
             CAST(NULL AS text) AS removal_reason
-        FROM environment_sandboxes
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{sandboxUUID}
-        FOR UPDATE
+        FROM locked
+        LEFT JOIN environment_work work
+          ON work.uuid = locked.work_uuid
+         AND work.organization_uuid = locked.organization_uuid
+         AND work.workspace_uuid = locked.workspace_uuid
     </select>
 
     <select id="LockByExternalID" result="optional" resultType="environmentSandboxMapperRow">
@@ -141,42 +175,77 @@
         FOR UPDATE
     </select>
 
-    <select id="LockForStateUpdate" result="optional" resultType="environmentSandboxMapperRow">
-        SELECT
-            <include refid="columns"/>,
-            NOW() AS db_now,
-            FALSE AS has_active_tool_calls,
-            COALESCE(
-                (
-                    SELECT CASE
-                        WHEN s.deleted_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_deleted'
-                        WHEN s.archived_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_archived'
+    <update id="MarkRunningAtomic" result="returning" resultType="environmentSandboxPhaseDeltaRow">
+        WITH owner_session AS MATERIALIZED (
+            SELECT
+                s.uuid AS session_uuid,
+                CASE
+                    WHEN s.deleted_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_deleted'
+                    WHEN s.archived_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_archived'
+                    ELSE NULL
+                END AS session_removal_reason
+            FROM environment_sandboxes sandbox
+            JOIN environment_work work
+              ON work.uuid = sandbox.work_uuid
+             AND work.organization_uuid = sandbox.organization_uuid
+             AND work.workspace_uuid = sandbox.workspace_uuid
+            JOIN sessions s
+              ON s.uuid = work.session_uuid
+             AND s.organization_uuid = work.organization_uuid
+             AND s.workspace_uuid = work.workspace_uuid
+            JOIN environments env
+              ON env.uuid = s.environment_uuid
+             AND env.organization_uuid = s.organization_uuid
+             AND env.workspace_uuid = s.workspace_uuid
+            WHERE sandbox.workspace_uuid = #{params.WorkspaceUUID}
+              AND sandbox.external_id = #{params.ExternalID}
+            FOR UPDATE OF s
+        ),
+        target AS MATERIALIZED (
+            SELECT
+                sbx.uuid,
+                sbx.organization_uuid,
+                sbx.workspace_uuid,
+                sbx.state,
+                sbx.stop_reason,
+                sbx.phase_state,
+                COALESCE(
+                    (SELECT session_removal_reason FROM owner_session LIMIT 1),
+                    CASE
+                        WHEN sbx.stop_reason IN ('session_archived', 'session_deleted') THEN sbx.stop_reason
                         ELSE NULL
                     END
-                    FROM environment_work work
-                    JOIN sessions s
-                      ON s.uuid = work.session_uuid
-                     AND s.organization_uuid = work.organization_uuid
-                     AND s.workspace_uuid = work.workspace_uuid
-                    JOIN environments env
-                      ON env.uuid = s.environment_uuid
-                     AND env.organization_uuid = s.organization_uuid
-                     AND env.workspace_uuid = s.workspace_uuid
-                    WHERE work.uuid = environment_sandboxes.work_uuid
-                      AND work.organization_uuid = environment_sandboxes.organization_uuid
-                      AND work.workspace_uuid = environment_sandboxes.workspace_uuid
-                    LIMIT 1
-                ),
-                CASE
-                    WHEN stop_reason IN ('session_archived', 'session_deleted') THEN stop_reason
-                    ELSE NULL
-                END
-            ) AS removal_reason
-        FROM environment_sandboxes
-        WHERE workspace_uuid = #{workspaceUUID}
-          AND external_id = #{externalID}
-        FOR UPDATE
-    </select>
+                ) AS removal_reason,
+                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sbx.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
+            FROM environment_sandboxes sbx
+            WHERE sbx.workspace_uuid = #{params.WorkspaceUUID}
+              AND sbx.external_id = #{params.ExternalID}
+            FOR UPDATE
+        )
+        UPDATE environment_sandboxes sbx
+        SET state = CASE WHEN target.removal_reason IS NOT NULL THEN 'stopping' ELSE 'running' END,
+            stop_reason = COALESCE(target.removal_reason, sbx.stop_reason),
+            provider_sandbox_id = #{params.ProviderSandboxID},
+            phase_state = CASE WHEN target.removal_reason IS NOT NULL THEN 'stopping' ELSE #{params.InitialPhase} END,
+            phase_started_at = NOW(),
+            preparing_ms = sbx.preparing_ms + CASE WHEN target.phase_state = 'preparing' THEN target.elapsed_ms ELSE 0 END,
+            tool_executing_ms = sbx.tool_executing_ms + CASE WHEN target.phase_state = 'tool_executing' THEN target.elapsed_ms ELSE 0 END,
+            port_serving_ms = sbx.port_serving_ms + CASE WHEN target.phase_state = 'port_serving' THEN target.elapsed_ms ELSE 0 END,
+            idle_running_ms = sbx.idle_running_ms + CASE WHEN target.phase_state = 'idle_running' THEN target.elapsed_ms ELSE 0 END,
+            paused_ms = sbx.paused_ms + CASE WHEN target.phase_state = 'paused' THEN target.elapsed_ms ELSE 0 END,
+            stopping_ms = sbx.stopping_ms + CASE WHEN target.phase_state = 'stopping' THEN target.elapsed_ms ELSE 0 END,
+            lease_expires_at = CASE WHEN target.removal_reason IS NOT NULL THEN CAST(NULL AS timestamptz) ELSE CAST(#{params.LeaseExpiresAt} AS timestamptz) END,
+            updated_at = NOW()
+        FROM target
+        WHERE sbx.organization_uuid = target.organization_uuid
+          AND sbx.workspace_uuid = target.workspace_uuid
+          AND sbx.uuid = target.uuid
+          AND target.phase_state &lt;&gt; 'terminal'
+          AND NOT (target.state = 'stopped' AND target.stop_reason IN ('session_archived', 'session_deleted', 'pool_returned'))
+        RETURNING
+            target.phase_state AS prev_phase_state,
+            target.elapsed_ms AS phase_elapsed_ms
+    </update>
 
     <select id="LockOwnerSession" result="optional" resultType="string">
         SELECT s.uuid

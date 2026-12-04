@@ -163,7 +163,9 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 	if scope.CodeSessionID == "" {
 		return
 	}
-	sandbox, err := h.db.GetResumableEnvironmentSandboxForCodeSession(ctx, scope.CodeSessionID)
+	extendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	sandbox, err := h.db.GetResumableEnvironmentSandboxForCodeSession(extendCtx, scope.CodeSessionID)
 	if err != nil {
 		return
 	}
@@ -177,9 +179,9 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 	}
 	if !fresh && sandbox.ProviderSandboxID != nil && !h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, now, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
 		if h.sandboxTimeoutExtender != nil && *sandbox.ProviderSandboxID != "" {
-			if err := h.sandboxTimeoutExtender.SetTimeout(ctx, *sandbox.ProviderSandboxID, h.cfg.E2B.SandboxTimeout); err != nil {
+			if err := h.sandboxTimeoutExtender.SetTimeout(extendCtx, *sandbox.ProviderSandboxID, h.cfg.E2B.SandboxTimeout); err != nil {
 				renewErr = err
-				h.logger.WarnContext(ctx, "extend sandbox lease for tool call", "code_session_id", scope.CodeSessionID, "sandbox_id", sandbox.ExternalID, "error", err)
+				h.logger.WarnContext(extendCtx, "extend sandbox lease for tool call", "code_session_id", scope.CodeSessionID, "sandbox_id", sandbox.ExternalID, "error", err)
 			} else {
 				h.sandboxRenewals.record(*sandbox.ProviderSandboxID, time.Now(), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
 				renewed = true
@@ -203,7 +205,7 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 		transition.LeaseExpiresAt = &leaseExp
 		transition.IncrementLease = true
 	}
-	_, _, _ = h.db.TransitionSandboxPhase(ctx, transition)
+	_, _, _ = h.db.TransitionSandboxPhase(extendCtx, transition)
 }
 
 func (h *Handler) notifySandboxToolCallReady(sandboxUUID string) {

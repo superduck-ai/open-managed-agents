@@ -290,6 +290,7 @@ func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing
 		"sbx-reused",
 		false,
 		true,
+		false,
 		&managedAgentLaunchPreparation{},
 		func(context.Context) error { return nil },
 		func(context.Context) error { return nil },
@@ -302,9 +303,28 @@ func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing
 	if strings.Join(reusedNames, ",") != "work_metadata,manager_start,filestore" {
 		t.Fatalf("reused stages = %v, want [work_metadata manager_start filestore]", reusedNames)
 	}
+	parallelLeaseStages := runner.buildSandboxPreparationStages(
+		db.EnvironmentSandbox{},
+		"sbx-reused-fresh",
+		false,
+		true,
+		true,
+		&managedAgentLaunchPreparation{},
+		func(context.Context) error { return nil },
+		func(context.Context) error { return nil },
+		func(context.Context) error { return nil },
+	)
+	var parallelLeaseNames []string
+	for _, stage := range parallelLeaseStages {
+		parallelLeaseNames = append(parallelLeaseNames, stage.name)
+	}
+	if strings.Join(parallelLeaseNames, ",") != "lease_extend,work_metadata,manager_start,filestore" {
+		t.Fatalf("parallel lease stages = %v, want [lease_extend work_metadata manager_start filestore]", parallelLeaseNames)
+	}
 	coldStages := runner.buildSandboxPreparationStages(
 		db.EnvironmentSandbox{},
 		"sbx-cold",
+		false,
 		false,
 		false,
 		&managedAgentLaunchPreparation{},

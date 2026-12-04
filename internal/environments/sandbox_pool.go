@@ -189,9 +189,10 @@ func sandboxSanitizeCommand() string {
 		"  done\n" +
 		"  return 1\n" +
 		"}\n" +
+		"non_self_pids=$(list_non_self_pids)\n" +
 		"list_pids_by_exe() {\n" +
 		"  pattern=\"$1\"\n" +
-		"  for pid in $(list_non_self_pids); do\n" +
+		"  for pid in $non_self_pids; do\n" +
 		"    [ -e \"/proc/$pid\" ] || continue\n" +
 		"    exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
 		"    if [ -z \"$exe\" ]; then\n" +
@@ -214,9 +215,15 @@ func sandboxSanitizeCommand() string {
 		"  fi\n" +
 		"  return 1\n" +
 		"}\n" +
+		"baseline_pid=\"\"\n" +
+		"if [ -f " + poolBaselineFilePath + " ]; then\n" +
+		"  ( expected=$(cat " + poolBaselineFilePath + "); actual=$(" + poolBaselineDigestSnippet() + "); [ \"$actual\" = \"$expected\" ] ) &\n" +
+		"  baseline_pid=$!\n" +
+		"fi\n" +
 		"stop_pids_by_exe '*/environment-manager*' 1 2 || exit 11\n" +
 		"list_stray_pids() {\n" +
-		"  for pid in $(list_non_self_pids); do\n" +
+		"  src_pids=\"${1:-$(list_non_self_pids)}\"\n" +
+		"  for pid in $src_pids; do\n" +
 		"    [ -e \"/proc/$pid\" ] || continue\n" +
 		"    exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
 		"    if [ -n \"$pid1_exe\" ] && [ \"$exe\" = \"$pid1_exe\" ]; then continue; fi\n" +
@@ -224,7 +231,7 @@ func sandboxSanitizeCommand() string {
 		"    printf '%s\\n' \"$pid\"\n" +
 		"  done\n" +
 		"}\n" +
-		"stray=$(list_stray_pids)\n" +
+		"stray=$(list_stray_pids \"$non_self_pids\")\n" +
 		"if [ -n \"$stray\" ]; then\n" +
 		"  kill -TERM $stray 2>/dev/null || true\n" +
 		"  if ! wait_pids_gone \"$stray\" 2; then\n" +
@@ -292,11 +299,6 @@ func sandboxSanitizeCommand() string {
 		"done < /proc/mounts\n" +
 		"if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then exit 16; fi\n" +
 		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15\n" +
-		"baseline_pid=\"\"\n" +
-		"if [ -f " + poolBaselineFilePath + " ]; then\n" +
-		"  ( expected=$(cat " + poolBaselineFilePath + "); actual=$(" + poolBaselineDigestSnippet() + "); [ \"$actual\" = \"$expected\" ] ) &\n" +
-		"  baseline_pid=$!\n" +
-		"fi\n" +
 		"mkdir -p /home/user /tmp /var/tmp /dev/shm\n" +
 		"find /home/user /tmp /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n" +
 		"rm -rf /root/.claude/MEMORY.md /root/.claude/skills /root/.cache /root/.local /root/.npm /root/.pip /root/.cargo /root/.gem /root/go\n" +
@@ -878,6 +880,14 @@ func (r *Runner) resolvePoolKeyForSandbox(ctx context.Context, sandbox db.Enviro
 	return key, true
 }
 
+type provisionedSandboxResult struct {
+	providerSandboxID   string
+	reusedFromPool      bool
+	deferredLeaseExtend bool
+}
+
+const poolFreshReleaseParallelWindow = 5 * time.Second
+
 func (r *Runner) provisionOrAcquireProviderSandbox(
 	ctx context.Context,
 	record *db.EnvironmentSandbox,
@@ -885,16 +895,20 @@ func (r *Runner) provisionOrAcquireProviderSandbox(
 	work *db.EnvironmentWork,
 	resolution e2bruntime.Resolution,
 	poolable bool,
-) (string, bool, error) {
+) (provisionedSandboxResult, error) {
 	poolKey := sandboxPoolKeyFor(*work, resolution)
-	providerSandboxID, poolEntryUUID, reusedFromPool, endCreate, err := r.acquirePooledSandbox(ctx, *record, *work, resolution, poolable)
+	providerSandboxID, poolEntryUUID, reusedFromPool, deferredLeaseExtend, endCreate, err := r.acquirePooledSandbox(ctx, *record, *work, resolution, poolable)
 	if err != nil {
-		return "", false, err
+		return provisionedSandboxResult{}, err
 	}
 	if reusedFromPool {
 		record.PoolEntryUUID = &poolEntryUUID
 		r.poolKeys.Store(providerSandboxID, poolKey)
-		return providerSandboxID, true, nil
+		return provisionedSandboxResult{
+			providerSandboxID:   providerSandboxID,
+			reusedFromPool:      true,
+			deferredLeaseExtend: deferredLeaseExtend,
+		}, nil
 	}
 	_ = r.db.MarkSandboxPreparingStarted(ctx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
 	sandbox, createErr := r.provider.Create(ctx, env, work, resolution)
@@ -903,13 +917,13 @@ func (r *Runner) provisionOrAcquireProviderSandbox(
 			r.poolNotifier.RecordCreateFailure(poolKey, poolCreateFailureBackoff)
 			endCreate()
 		}
-		return "", false, createErr
+		return provisionedSandboxResult{}, createErr
 	}
 	providerSandboxID = sandbox.ID
 	if endCreate != nil {
 		r.registerNewPoolSandbox(ctx, record, poolKey, providerSandboxID, endCreate)
 	}
-	return providerSandboxID, false, nil
+	return provisionedSandboxResult{providerSandboxID: providerSandboxID}, nil
 }
 
 func (r *Runner) registerNewPoolSandbox(
@@ -944,12 +958,13 @@ func (r *Runner) acquirePooledSandbox(
 	work db.EnvironmentWork,
 	resolution e2bruntime.Resolution,
 	poolable bool,
-) (string, string, bool, func(), error) {
+) (string, string, bool, bool, func(), error) {
 	if !poolable || !r.cfg.SandboxLifecycle.PoolEnabled || r.cfg.EnvironmentRunner.AgentMode != "brain" {
-		return "", "", false, nil, nil
+		return "", "", false, false, nil, nil
 	}
 	key := sandboxPoolKeyFor(work, resolution)
 	ttl := r.sandboxTimeout()
+	deferredLeaseExtend := false
 	countLive := func() (int, error) {
 		count, err := r.db.CountLivePooledSandboxesForKey(ctx, key)
 		return int(count), err
@@ -959,6 +974,10 @@ func (r *Runner) acquirePooledSandbox(
 			candidate, ok, acquireErr := r.db.AcquirePooledSandbox(ctx, key, record.UUID)
 			if acquireErr != nil || !ok {
 				return db.SandboxPoolEntry{}, false, acquireErr
+			}
+			if candidate.LastReleasedAt != nil && time.Since(*candidate.LastReleasedAt) < poolFreshReleaseParallelWindow {
+				deferredLeaseExtend = true
+				return candidate, true, nil
 			}
 			if setErr := r.provider.SetTimeout(ctx, candidate.ProviderSandboxID, ttl); setErr != nil {
 				if errors.Is(setErr, sandboxruntime.ErrSandboxNotFound) {
@@ -1006,13 +1025,13 @@ func (r *Runner) acquirePooledSandbox(
 		acceptHandoff,
 	)
 	if err != nil {
-		return "", "", false, nil, err
+		return "", "", false, false, nil, err
 	}
 	if hit {
 		recordPoolAcquisition(ctx, "reused")
-		return entry.ProviderSandboxID, entry.UUID, true, nil, nil
+		return entry.ProviderSandboxID, entry.UUID, true, deferredLeaseExtend, nil, nil
 	}
-	return "", "", false, endCreate, nil
+	return "", "", false, false, endCreate, nil
 }
 
 func (r *Runner) stealPausedSandboxForPool(

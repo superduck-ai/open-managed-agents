@@ -346,11 +346,13 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	}
 
 	ctx = run.begin(ctx, "e2b_create")
-	providerSandboxID, reusedFromPool, err := r.provisionOrAcquireProviderSandbox(ctx, &record, env, work, resolution, preparation != nil && preparation.Poolable)
+	provisioned, err := r.provisionOrAcquireProviderSandbox(ctx, &record, env, work, resolution, preparation != nil && preparation.Poolable)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, "", err)
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
 	}
+	providerSandboxID := provisioned.providerSandboxID
+	reusedFromPool := provisioned.reusedFromPool
 	if reusedFromPool {
 		preinstalled = true
 	}
@@ -372,7 +374,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
 	}
 
-	proceed, prestartedLaunch, err := r.prepareSandboxRuntime(ctx, runtimeCtx, run, env, record, work, providerSandboxID, preinstalled, reusedFromPool, preparation, existingLaunch, prebuilt, updateMetadataStage)
+	proceed, prestartedLaunch, err := r.prepareSandboxRuntime(ctx, runtimeCtx, run, env, record, work, providerSandboxID, preinstalled, reusedFromPool, provisioned.deferredLeaseExtend, preparation, existingLaunch, prebuilt, updateMetadataStage)
 	if err != nil {
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
 	}
@@ -524,12 +526,18 @@ func (r *Runner) buildSandboxPreparationStages(
 	providerSandboxID string,
 	provisionPackages bool,
 	reusedFromPool bool,
+	deferredLeaseExtend bool,
 	preparation *managedAgentLaunchPreparation,
 	startManager func(context.Context) error,
 	mountFilesystem func(context.Context) error,
 	updateMetadata func(context.Context) error,
 ) []runnerStage {
 	var stages []runnerStage
+	if deferredLeaseExtend && providerSandboxID != "" {
+		stages = append(stages, runnerStage{name: "lease_extend", run: func(stageCtx context.Context) error {
+			return r.provider.SetTimeout(stageCtx, providerSandboxID, r.sandboxTimeout())
+		}})
+	}
 	if updateMetadata != nil {
 		stages = append(stages, runnerStage{name: "work_metadata", run: updateMetadata})
 	}
@@ -584,6 +592,7 @@ func (r *Runner) prepareSandboxRuntime(
 	providerSandboxID string,
 	preinstalled bool,
 	reusedFromPool bool,
+	deferredLeaseExtend bool,
 	preparation *managedAgentLaunchPreparation,
 	existingLaunch *managedAgentRuntimeLaunch,
 	prebuilt prebuiltSandboxInputs,
@@ -615,7 +624,7 @@ func (r *Runner) prepareSandboxRuntime(
 		}
 		return r.prepareSessionFilesystem(stageCtx, runtimeCtx, record, providerSandboxID, reusedFromPool, preparation, prebuilt.rcloneLaunch)
 	}
-	stages := r.buildSandboxPreparationStages(record, providerSandboxID, provisionPackages, reusedFromPool, preparation, startManager, mountFilesystem, updateMetadata)
+	stages := r.buildSandboxPreparationStages(record, providerSandboxID, provisionPackages, reusedFromPool, deferredLeaseExtend, preparation, startManager, mountFilesystem, updateMetadata)
 	if err := run.parallel(ctx, stages); err != nil {
 		if prestartLaunch != nil {
 			r.failManagedAgentRuntime(ctx, record, work, providerSandboxID, preparation.Session, *prestartLaunch, err)
@@ -681,7 +690,7 @@ func (r *Runner) markSandboxRunningAfterFilesystem(ctx context.Context, record d
 }
 
 const (
-	sandboxToolCallReadyInitialPollInterval = 150 * time.Millisecond
+	sandboxToolCallReadyInitialPollInterval = 40 * time.Millisecond
 	sandboxToolCallReadyPollInterval        = 500 * time.Millisecond
 )
 

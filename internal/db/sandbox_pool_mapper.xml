@@ -202,11 +202,6 @@
           AND sbx.state = 'paused'
           AND sbx.provider_sandbox_id IS NOT NULL
           AND (
-              s.uuid IS NULL
-              OR s.status &lt;&gt; 'running'
-              OR sbx.phase_started_at &lt;= NOW() - INTERVAL '6 seconds'
-          )
-          AND (
               work.session_uuid IS NULL
               OR NOT EXISTS (
                   SELECT 1

@@ -136,8 +136,7 @@ const poolBaselineFilePath = "/run/oma-pool-baseline.sha256"
 func poolBaselineDigestSnippet() string {
 	return "{\n" +
 		"  if [ -f /var/lib/dpkg/status ]; then stat -c '%s|%Y|%Z' /var/lib/dpkg/status; fi\n" +
-		"  { find /usr/local/bin /opt/env-runner -maxdepth 2 -printf '%p|%y|%s|%T@\\n' 2>/dev/null || true; } | LC_ALL=C sort\n" +
-		"  { find /usr/local/lib /usr/lib/node_modules /usr/lib/python3/dist-packages -maxdepth 1 -printf '%p|%y|%s|%T@\\n' 2>/dev/null || true; } | LC_ALL=C sort\n" +
+		"  { find /usr/local/bin /opt/env-runner -maxdepth 2 -printf '%p|%y|%s|%T@\\n' 2>/dev/null; find /usr/local/lib /usr/lib/node_modules /usr/lib/python3/dist-packages -maxdepth 1 -printf '%p|%y|%s|%T@\\n' 2>/dev/null; true; } | LC_ALL=C sort\n" +
 		"} | sha256sum | cut -d ' ' -f 1"
 }
 
@@ -175,7 +174,9 @@ func sandboxSanitizeCommand() string {
 		"wait_pids_gone() {\n" +
 		"  pids=\"$1\"\n" +
 		"  tries=\"$2\"\n" +
-		"  for _ in $(seq 1 \"$tries\"); do\n" +
+		"  i=0\n" +
+		"  while [ \"$i\" -lt \"$tries\" ]; do\n" +
+		"    i=$((i+1))\n" +
 		"    alive=\"\"\n" +
 		"    for p in $pids; do\n" +
 		"      if [ -d \"/proc/$p\" ]; then\n" +
@@ -260,7 +261,9 @@ func sandboxSanitizeCommand() string {
 		"unmount_strict() {\n" +
 		"  target=\"$1\"\n" +
 		"  mountpoint -q \"$target\" 2>/dev/null || return 0\n" +
-		"  for _ in $(seq 1 25); do\n" +
+		"  u=0\n" +
+		"  while [ \"$u\" -lt 25 ]; do\n" +
+		"    u=$((u+1))\n" +
 		"    if unmount_once \"$target\"; then\n" +
 		"      return 0\n" +
 		"    fi\n" +
@@ -273,12 +276,14 @@ func sandboxSanitizeCommand() string {
 		"  return 1\n" +
 		"}\n" +
 		"unmount_pids=\"\"\n" +
-		"for target in /mnt/user-data/outputs /mnt/session/outputs /mnt/session/uploads /mnt/transcripts /mnt/user-data/tool_results /root/.claude/skills /mnt/memory/*; do\n" +
-		"  [ -e \"$target\" ] || continue\n" +
-		"  mountpoint -q \"$target\" 2>/dev/null || continue\n" +
-		"  unmount_strict \"$target\" &\n" +
-		"  unmount_pids=\"$unmount_pids $!\"\n" +
-		"done\n" +
+		"while read -r _ mp fstype _; do\n" +
+		"  case \"$fstype\" in\n" +
+		"    fuse.rclone*)\n" +
+		"      unmount_strict \"$mp\" &\n" +
+		"      unmount_pids=\"$unmount_pids $!\"\n" +
+		"      ;;\n" +
+		"  esac\n" +
+		"done < /proc/mounts\n" +
 		"for upid in $unmount_pids; do\n" +
 		"  wait \"$upid\" || exit 13\n" +
 		"done\n" +
@@ -316,7 +321,6 @@ const (
 	poolCreateFailureBackoff     = 2 * time.Second
 	poolCrossPodWarmLease        = 10 * time.Second
 	poolKillTimeout              = 30 * time.Second
-	poolStickyPauseMinExecMS     = 2500
 )
 
 var pauseRetryDelays = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
@@ -1240,18 +1244,9 @@ func (r *Runner) hasRemotePendingWaiter(ctx context.Context, key db.SandboxPoolK
 	})
 }
 
-func sandboxTotalToolExecutingMS(sandbox db.EnvironmentSandbox, now time.Time) int64 {
-	total := sandbox.ToolExecutingMS
-	if sandbox.PhaseState == db.SandboxPhaseToolExecuting && !sandbox.PhaseStartedAt.IsZero() && now.After(sandbox.PhaseStartedAt) {
-		total += now.Sub(sandbox.PhaseStartedAt).Milliseconds()
-	}
-	return total
-}
-
 func (r *Runner) pauseSessionSandbox(ctx context.Context, sandbox db.EnvironmentSandbox, providerID, reason string) error {
 	poolKey, hasPoolKey := r.poolKeyForSandbox(providerID)
-	preferStickyPause := sandboxTotalToolExecutingMS(sandbox, time.Now()) >= poolStickyPauseMinExecMS
-	if r.cfg.SandboxLifecycle.PoolEnabled && hasPoolKey && sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" && !preferStickyPause {
+	if r.cfg.SandboxLifecycle.PoolEnabled && hasPoolKey && sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" {
 		if releaseHandoff, ok := r.poolNotifier.TryClaimHandoffSlot(poolKey); ok {
 			handedOff, handoffErr := r.handoffRunningSandboxToPool(ctx, sandbox, providerID, poolKey, releaseHandoff)
 			if handedOff || handoffErr != nil {

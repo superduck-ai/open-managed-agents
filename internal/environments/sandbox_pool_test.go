@@ -535,31 +535,3 @@ func TestNotifyPoolReturnedCrossPodNATS(t *testing.T) {
 		t.Fatal("expected cross-pod NATS pool return wakeup")
 	}
 }
-
-func TestSandboxTotalToolExecutingMS(t *testing.T) {
-	now := time.Now().UTC()
-	short := db.EnvironmentSandbox{
-		ToolExecutingMS: 200,
-		PhaseState:      db.SandboxPhaseToolExecuting,
-		PhaseStartedAt:  now.Add(-500 * time.Millisecond),
-	}
-	if got := sandboxTotalToolExecutingMS(short, now); got != 700 {
-		t.Fatalf("short total = %d, want 700", got)
-	}
-	heavy := db.EnvironmentSandbox{
-		ToolExecutingMS: 1000,
-		PhaseState:      db.SandboxPhaseToolExecuting,
-		PhaseStartedAt:  now.Add(-2 * time.Second),
-	}
-	if got := sandboxTotalToolExecutingMS(heavy, now); got != 3000 {
-		t.Fatalf("heavy total = %d, want 3000", got)
-	}
-	paused := db.EnvironmentSandbox{
-		ToolExecutingMS: 4000,
-		PhaseState:      db.SandboxPhasePaused,
-		PhaseStartedAt:  now.Add(-5 * time.Second),
-	}
-	if got := sandboxTotalToolExecutingMS(paused, now); got != 4000 {
-		t.Fatalf("paused total = %d, want 4000", got)
-	}
-}

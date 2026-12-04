@@ -209,42 +209,56 @@
                 sbx.state,
                 sbx.stop_reason,
                 sbx.phase_state,
+                sbx.phase_started_at,
                 COALESCE(
                     (SELECT session_removal_reason FROM owner_session LIMIT 1),
                     CASE
                         WHEN sbx.stop_reason IN ('session_archived', 'session_deleted') THEN sbx.stop_reason
                         ELSE NULL
                     END
-                ) AS removal_reason,
-                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sbx.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
+                ) AS removal_reason
             FROM environment_sandboxes sbx
             WHERE sbx.workspace_uuid = #{params.WorkspaceUUID}
               AND sbx.external_id = #{params.ExternalID}
             FOR UPDATE
+        ),
+        settled AS MATERIALIZED (
+            SELECT
+                target.uuid,
+                target.organization_uuid,
+                target.workspace_uuid,
+                target.state,
+                target.stop_reason,
+                target.phase_state,
+                target.removal_reason,
+                clk.ts AS ts,
+                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - target.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
+            FROM target
+            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
         )
         UPDATE environment_sandboxes sbx
-        SET state = CASE WHEN target.removal_reason IS NOT NULL THEN 'stopping' ELSE 'running' END,
-            stop_reason = COALESCE(target.removal_reason, sbx.stop_reason),
+        SET state = CASE WHEN settled.removal_reason IS NOT NULL THEN 'stopping' ELSE 'running' END,
+            stop_reason = COALESCE(settled.removal_reason, sbx.stop_reason),
             provider_sandbox_id = #{params.ProviderSandboxID},
-            phase_state = CASE WHEN target.removal_reason IS NOT NULL THEN 'stopping' ELSE #{params.InitialPhase} END,
-            phase_started_at = NOW(),
-            preparing_ms = sbx.preparing_ms + CASE WHEN target.phase_state = 'preparing' THEN target.elapsed_ms ELSE 0 END,
-            tool_executing_ms = sbx.tool_executing_ms + CASE WHEN target.phase_state = 'tool_executing' THEN target.elapsed_ms ELSE 0 END,
-            port_serving_ms = sbx.port_serving_ms + CASE WHEN target.phase_state = 'port_serving' THEN target.elapsed_ms ELSE 0 END,
-            idle_running_ms = sbx.idle_running_ms + CASE WHEN target.phase_state = 'idle_running' THEN target.elapsed_ms ELSE 0 END,
-            paused_ms = sbx.paused_ms + CASE WHEN target.phase_state = 'paused' THEN target.elapsed_ms ELSE 0 END,
-            stopping_ms = sbx.stopping_ms + CASE WHEN target.phase_state = 'stopping' THEN target.elapsed_ms ELSE 0 END,
-            lease_expires_at = CASE WHEN target.removal_reason IS NOT NULL THEN CAST(NULL AS timestamptz) ELSE CAST(#{params.LeaseExpiresAt} AS timestamptz) END,
-            updated_at = NOW()
-        FROM target
-        WHERE sbx.organization_uuid = target.organization_uuid
-          AND sbx.workspace_uuid = target.workspace_uuid
-          AND sbx.uuid = target.uuid
-          AND target.phase_state &lt;&gt; 'terminal'
-          AND NOT (target.state = 'stopped' AND target.stop_reason IN ('session_archived', 'session_deleted', 'pool_returned'))
+            phase_state = CASE WHEN settled.removal_reason IS NOT NULL THEN 'stopping' ELSE #{params.InitialPhase} END,
+            phase_started_at = settled.ts,
+            preparing_ms = sbx.preparing_ms + CASE WHEN settled.phase_state = 'preparing' THEN settled.elapsed_ms ELSE 0 END,
+            tool_executing_ms = sbx.tool_executing_ms + CASE WHEN settled.phase_state = 'tool_executing' THEN settled.elapsed_ms ELSE 0 END,
+            port_serving_ms = sbx.port_serving_ms + CASE WHEN settled.phase_state = 'port_serving' THEN settled.elapsed_ms ELSE 0 END,
+            idle_running_ms = sbx.idle_running_ms + CASE WHEN settled.phase_state = 'idle_running' THEN settled.elapsed_ms ELSE 0 END,
+            paused_ms = sbx.paused_ms + CASE WHEN settled.phase_state = 'paused' THEN settled.elapsed_ms ELSE 0 END,
+            stopping_ms = sbx.stopping_ms + CASE WHEN settled.phase_state = 'stopping' THEN settled.elapsed_ms ELSE 0 END,
+            lease_expires_at = CASE WHEN settled.removal_reason IS NOT NULL THEN CAST(NULL AS timestamptz) ELSE CAST(#{params.LeaseExpiresAt} AS timestamptz) END,
+            updated_at = settled.ts
+        FROM settled
+        WHERE sbx.organization_uuid = settled.organization_uuid
+          AND sbx.workspace_uuid = settled.workspace_uuid
+          AND sbx.uuid = settled.uuid
+          AND settled.phase_state &lt;&gt; 'terminal'
+          AND NOT (settled.state = 'stopped' AND settled.stop_reason IN ('session_archived', 'session_deleted', 'pool_returned'))
         RETURNING
-            target.phase_state AS prev_phase_state,
-            target.elapsed_ms AS phase_elapsed_ms
+            settled.phase_state AS prev_phase_state,
+            settled.elapsed_ms AS phase_elapsed_ms
     </update>
 
     <update id="BeginPoolReturnAtomic" result="returning" resultType="environmentSandboxReturnDeltaRow">
@@ -266,7 +280,7 @@
               AND sandbox.uuid = #{sandboxUUID}
             ORDER BY cs.created_at DESC, cs.uuid DESC
             LIMIT 1
-            FOR UPDATE OF cs
+            FOR NO KEY UPDATE OF cs
         ),
         locked_sbx AS MATERIALIZED (
             SELECT
@@ -275,24 +289,8 @@
                 sbx.workspace_uuid,
                 sbx.work_uuid,
                 sbx.phase_state,
-                CASE WHEN sbx.phase_state = 'preparing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS preparing_delta_ms,
-                CASE WHEN sbx.phase_state = 'tool_executing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS tool_executing_delta_ms,
-                CASE WHEN sbx.phase_state = 'port_serving' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS port_serving_delta_ms,
-                CASE
-                    WHEN sbx.phase_state = 'idle_running' AND sbx.lease_expires_at IS NOT NULL AND sbx.lease_expires_at &lt;= NOW()
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (sbx.lease_expires_at - sbx.phase_started_at)) * 1000)) AS bigint)
-                    WHEN sbx.phase_state = 'idle_running'
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sbx.phase_started_at)) * 1000)) AS bigint)
-                    ELSE 0
-                END AS idle_running_delta_ms,
-                CASE
-                    WHEN sbx.phase_state = 'idle_running' AND sbx.lease_expires_at IS NOT NULL AND sbx.lease_expires_at &lt;= NOW()
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - GREATEST(sbx.lease_expires_at, sbx.phase_started_at))) * 1000)) AS bigint)
-                    WHEN sbx.phase_state = 'paused'
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sbx.phase_started_at)) * 1000)) AS bigint)
-                    ELSE 0
-                END AS paused_delta_ms,
-                CASE WHEN sbx.phase_state = 'stopping' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS stopping_delta_ms
+                sbx.phase_started_at,
+                sbx.lease_expires_at
             FROM environment_sandboxes sbx
             WHERE sbx.organization_uuid = #{organizationUUID}
               AND sbx.workspace_uuid = #{workspaceUUID}
@@ -301,7 +299,6 @@
               AND sbx.state IN ('running', 'paused')
               AND sbx.phase_state &lt;&gt; 'terminal'
               AND sbx.pool_entry_uuid IS NOT NULL
-              AND NOT (sbx.phase_state = 'port_serving' AND sbx.lease_expires_at IS NOT NULL AND sbx.lease_expires_at &gt; NOW())
             FOR UPDATE
         ),
         eligible AS MATERIALIZED (
@@ -309,14 +306,29 @@
                 locked_sbx.uuid,
                 locked_sbx.organization_uuid,
                 locked_sbx.workspace_uuid,
-                locked_sbx.preparing_delta_ms,
-                locked_sbx.tool_executing_delta_ms,
-                locked_sbx.port_serving_delta_ms,
-                locked_sbx.idle_running_delta_ms,
-                locked_sbx.paused_delta_ms,
-                locked_sbx.stopping_delta_ms
+                clk.ts AS ts,
+                CASE WHEN locked_sbx.phase_state = 'preparing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS preparing_delta_ms,
+                CASE WHEN locked_sbx.phase_state = 'tool_executing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS tool_executing_delta_ms,
+                CASE WHEN locked_sbx.phase_state = 'port_serving' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS port_serving_delta_ms,
+                CASE
+                    WHEN locked_sbx.phase_state = 'idle_running' AND locked_sbx.lease_expires_at IS NOT NULL AND locked_sbx.lease_expires_at &lt;= clk.ts
+                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (locked_sbx.lease_expires_at - locked_sbx.phase_started_at)) * 1000)) AS bigint)
+                    WHEN locked_sbx.phase_state = 'idle_running'
+                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint)
+                    ELSE 0
+                END AS idle_running_delta_ms,
+                CASE
+                    WHEN locked_sbx.phase_state = 'idle_running' AND locked_sbx.lease_expires_at IS NOT NULL AND locked_sbx.lease_expires_at &lt;= clk.ts
+                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - GREATEST(locked_sbx.lease_expires_at, locked_sbx.phase_started_at))) * 1000)) AS bigint)
+                    WHEN locked_sbx.phase_state = 'paused'
+                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint)
+                    ELSE 0
+                END AS paused_delta_ms,
+                CASE WHEN locked_sbx.phase_state = 'stopping' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS stopping_delta_ms
             FROM locked_sbx
-            WHERE NOT EXISTS (
+            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+            WHERE NOT (locked_sbx.phase_state = 'port_serving' AND locked_sbx.lease_expires_at IS NOT NULL AND locked_sbx.lease_expires_at &gt; clk.ts)
+              AND NOT EXISTS (
                 SELECT 1
                 FROM environment_work work
                 JOIN code_sessions cs
@@ -339,7 +351,7 @@
         SET state = 'stopping',
             stop_reason = 'pool_returning',
             phase_state = 'stopping',
-            phase_started_at = NOW(),
+            phase_started_at = eligible.ts,
             preparing_ms = sbx.preparing_ms + eligible.preparing_delta_ms,
             tool_executing_ms = sbx.tool_executing_ms + eligible.tool_executing_delta_ms,
             port_serving_ms = sbx.port_serving_ms + eligible.port_serving_delta_ms,
@@ -347,7 +359,7 @@
             paused_ms = sbx.paused_ms + eligible.paused_delta_ms,
             stopping_ms = sbx.stopping_ms + eligible.stopping_delta_ms,
             lease_expires_at = NULL,
-            updated_at = NOW()
+            updated_at = eligible.ts
         FROM eligible
         WHERE sbx.organization_uuid = eligible.organization_uuid
           AND sbx.workspace_uuid = eligible.workspace_uuid
@@ -389,7 +401,7 @@
           AND sandbox.uuid = #{sandboxUUID}
         ORDER BY cs.created_at DESC, cs.uuid DESC
         LIMIT 1
-        FOR UPDATE OF cs
+        FOR NO KEY UPDATE OF cs
     </select>
 
     <update id="UpdateState" result="exec">

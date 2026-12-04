@@ -339,7 +339,7 @@ func sandboxSanitizeCommand() string {
 		"unmount_strict() {\n" +
 		"  target=\"$1\"\n" +
 		"  u=0\n" +
-		"  while [ \"$u\" -lt 150 ]; do\n" +
+		"  while [ \"$u\" -lt 200 ]; do\n" +
 		"    u=$((u+1))\n" +
 		"    if unmount_once \"$target\"; then\n" +
 		"      return 0\n" +
@@ -347,7 +347,11 @@ func sandboxSanitizeCommand() string {
 		"    if ! mountpoint -q \"$target\" 2>/dev/null; then\n" +
 		"      return 0\n" +
 		"    fi\n" +
-		"    sleep 0.002\n" +
+		"    if [ \"$u\" -le 100 ]; then\n" +
+		"      sleep 0.002\n" +
+		"    else\n" +
+		"      sleep 0.01\n" +
+		"    fi\n" +
 		"  done\n" +
 		"  printf 'unmount_strict failed: %s\\n' \"$target\" >&2\n" +
 		"  return 1\n" +

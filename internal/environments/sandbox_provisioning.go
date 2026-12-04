@@ -138,7 +138,7 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 			return db.EnvironmentSandbox{}, time.Time{}, false, err
 		}
 		if !found {
-			if !poolReturningSince.IsZero() {
+			if !poolReturningSince.IsZero() || !created {
 				return db.EnvironmentSandbox{}, time.Time{}, true, nil
 			}
 			return db.EnvironmentSandbox{}, time.Time{}, false, db.ErrInvalidState

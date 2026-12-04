@@ -175,7 +175,7 @@ func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
 			wantID:            "EnvironmentSandboxMapper.BeginPoolReturnAtomic",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"locked_cs AS MATERIALIZED", "FOR UPDATE OF cs", "stop_reason = 'pool_returning'", "phase_state = 'port_serving'", "NOT EXISTS", "idle_running_delta_ms"},
+			wantSQLFragments:  []string{"locked_cs AS MATERIALIZED", "FOR NO KEY UPDATE OF cs", "clock_timestamp()", "stop_reason = 'pool_returning'", "phase_state = 'port_serving'", "NOT EXISTS", "idle_running_delta_ms"},
 		}},
 		{"retract and release by sandbox", mapperBuilderContract{
 			statement:         sandboxPoolMapperRetractAndReleaseBySandboxStatement,
@@ -183,7 +183,7 @@ func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
 			wantID:            "SandboxPoolMapper.RetractAndReleaseBySandbox",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"locked_cs AS MATERIALIZED", "FOR UPDATE OF cs", "stop_reason = 'pool_returned'", "state = 'idle_paused'", "AS idle_count"},
+			wantSQLFragments:  []string{"locked_cs AS MATERIALIZED", "FOR NO KEY UPDATE OF cs", "clock_timestamp()", "stop_reason = 'pool_returned'", "state = 'idle_paused'", "AS idle_count"},
 		}},
 		{"bind pool entry and reset preparing", mapperBuilderContract{
 			statement:         environmentSandboxMapperBindPoolEntryAndResetPreparingStatement,

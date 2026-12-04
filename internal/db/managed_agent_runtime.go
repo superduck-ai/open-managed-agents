@@ -78,28 +78,42 @@ func (d *DB) BindManagedAgentRuntimeMetadata(
 	})
 }
 
-// TerminateManagedAgentCodeSession revokes credentials for a launch that did
-// not complete. Repeating the operation is safe.
 func (d *DB) TerminateManagedAgentCodeSession(
 	ctx context.Context,
 	organizationUUID string,
 	workspaceUUID string,
 	codeSessionExternalID string,
 ) error {
-	mapper := NewCodeSessionMapper(d.mapperDB)
-	rowsAffected, err := mapper.TerminateByExternalID(
-		ctx,
-		organizationUUID,
-		workspaceUUID,
-		codeSessionExternalID,
-	)
-	if err != nil {
-		return err
+	var phaseDeltas []SandboxPhaseDelta
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		rowsAffected, err := NewCodeSessionMapper(executor).TerminateByExternalID(
+			ctx,
+			organizationUUID,
+			workspaceUUID,
+			codeSessionExternalID,
+		)
+		if err != nil {
+			return err
+		}
+		if rowsAffected == 0 {
+			return ErrNotFound
+		}
+		deltaRows, err := NewSandboxLifecycleMapper(executor).BeginCodeSessionTerminationStop(
+			ctx,
+			organizationUUID,
+			workspaceUUID,
+			codeSessionExternalID,
+		)
+		if err != nil {
+			return err
+		}
+		phaseDeltas = sandboxPhaseDeltas(deltaRows)
+		return nil
+	})
+	if err == nil {
+		d.notifySandboxPhaseDeltas(ctx, phaseDeltas)
 	}
-	if rowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return err
 }
 
 func (d *DB) TerminateManagedAgentLaunch(ctx context.Context, session Session, codeSessionID string, workerEpoch int64) (bool, error) {

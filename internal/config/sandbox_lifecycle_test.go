@@ -21,15 +21,15 @@ func TestSandboxLifecycleConfiguration(t *testing.T) {
 		})
 	}
 	input := newYAMLConfig()
-	if err := yaml.Unmarshal([]byte("sandbox_lifecycle:\n  enabled: false\n  dry_run: false\n  idle_timeout: 2h\n"), &input); err != nil {
+	if err := yaml.Unmarshal([]byte("sandbox_lifecycle:\n  enabled: false\n  dry_run: true\n  idle_timeout: 2h\n  idle_pause_enabled: false\n  idle_pause_grace: 1s\n  pool_enabled: false\n  pool_max_idle_per_env: 4\n  pool_idle_ttl: 10m\n"), &input); err != nil {
 		t.Fatal(err)
 	}
 	got := input.resolve().SandboxLifecycle
-	if got.Enabled || got.DryRun || got.IdleTimeout != 2*time.Hour {
+	if got.Enabled || !got.DryRun || got.IdleTimeout != 2*time.Hour || got.IdlePauseEnabled || got.IdlePauseGrace != time.Second || got.PoolEnabled || got.PoolMaxIdlePerEnv != 4 || got.PoolIdleTTL != 10*time.Minute {
 		t.Fatalf("explicit configuration = %+v", got)
 	}
 	defaults := newYAMLConfig().resolve().SandboxLifecycle
-	if !defaults.Enabled || !defaults.DryRun || defaults.IdleTimeout != 24*time.Hour {
+	if !defaults.Enabled || defaults.DryRun || defaults.IdleTimeout != 15*time.Minute || !defaults.IdlePauseEnabled || defaults.IdlePauseGrace != 0 || !defaults.PoolEnabled || defaults.PoolMaxIdlePerEnv != 2 || defaults.PoolIdleTTL != 30*time.Minute {
 		t.Fatalf("defaults = %+v", defaults)
 	}
 }

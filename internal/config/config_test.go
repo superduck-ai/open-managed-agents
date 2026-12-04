@@ -852,8 +852,8 @@ func TestLoadE2BSandboxTimeoutDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.E2B.SandboxTimeout != 30*time.Second {
-		t.Fatalf("E2B.SandboxTimeout = %s, want 30s", cfg.E2B.SandboxTimeout)
+	if cfg.E2B.SandboxTimeout != 20*time.Second {
+		t.Fatalf("E2B.SandboxTimeout = %s, want 20s", cfg.E2B.SandboxTimeout)
 	}
 }
 

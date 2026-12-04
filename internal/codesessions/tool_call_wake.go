@@ -85,7 +85,7 @@ func (h *Handler) RunToolCallMaintenance(ctx context.Context) {
 				h.logger.ErrorContext(ctx, "tool call finalization scan failed", "error", err)
 			}
 			for _, call := range calls {
-				h.finalizeToolCall(ctx, call, false)
+				h.finalizeToolCall(ctx, call, db.SandboxToolCallScope{OrganizationUUID: call.OrganizationUUID, WorkspaceUUID: call.WorkspaceUUID}, false)
 			}
 			changes, err := h.db.SweepSandboxToolCalls(ctx)
 			for _, call := range changes {

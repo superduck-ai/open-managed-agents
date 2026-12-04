@@ -341,7 +341,7 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 				"params.UUID", "params.ExternalID", "params.OrganizationUUID", "params.WorkspaceUUID",
 				"params.EnvironmentUUID", "params.EnvironmentExternalID", "params.WorkUUID", "params.WorkExternalID",
 				"params.Provider", "params.Template", "params.ProviderSandboxID", "params.State", "params.Metadata",
-				"params.LastError", "params.CreatedAt", "params.CreatedAt",
+				"params.LastError", "params.CreatedAt", "params.PoolEntryUUID", "params.CreatedAt", "params.CreatedAt",
 			},
 			wantSensitiveArgumentNames: []string{"params.Metadata", "params.LastError"},
 			wantSQLFragments:           []string{"INSERT INTO environment_sandboxes", "CAST($13 AS jsonb)", "RETURNING"},
@@ -351,9 +351,9 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			bound:     buildEnvironmentSandboxMapperUpdateState(yourbatis.DialectPostgres, stateParams),
 			wantID:    "EnvironmentSandboxMapper.UpdateState", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
-				"params.WorkspaceUUID", "params.ExternalID", "params.State", "params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
+				"params.WorkspaceUUID", "params.ExternalID", "params.State", "params.StopReason", "params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
 			},
-			wantSensitiveArgumentNames: []string{"params.LastError"}, wantSQLFragments: []string{"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived"},
+			wantSensitiveArgumentNames: []string{"params.LastError"}, wantSQLFragments: []string{"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.removal_reason", "session_archived", "session_deleted"},
 		}},
 		{"find active", mapperBuilderContract{
 			statement: environmentSandboxMapperFindActiveForWorkStatement,

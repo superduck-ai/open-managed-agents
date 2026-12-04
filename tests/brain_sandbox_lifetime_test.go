@@ -63,3 +63,9 @@ func (p fixedSandboxProvisioner) EnsureSessionSandbox(ctx context.Context, code 
 	sandbox, err := p.db.GetResumableEnvironmentSandboxForCodeSession(ctx, code.ExternalID)
 	return sandbox, time.Time{}, err
 }
+
+func (fixedSandboxProvisioner) QuiesceSessionSandbox(context.Context, db.CodeSession) error {
+	return nil
+}
+
+func (fixedSandboxProvisioner) CancelSessionSandboxQuiesce(string) {}

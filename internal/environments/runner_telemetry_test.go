@@ -146,7 +146,7 @@ func TestRunnerTriggerTelemetry(t *testing.T) {
 func TestRunnerStagePreservesCallerContext(t *testing.T) {
 	recorder := telemetrytest.SpanRecorder(t)
 	reader := telemetrytest.MetricReader(t)
-	ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{ExternalID: "work_ctx", SessionExternalID: "session_ctx"}, runnerTriggerPrewarm)
+	ctx, run := startSandboxRun(t.Context(), db.EnvironmentWork{ExternalID: "work_ctx", SessionExternalID: "session_ctx"}, runnerTriggerLazyMCP)
 	type key struct{}
 	deadline := time.Now().Add(time.Minute)
 	ctx, cancel := context.WithDeadline(context.WithValue(ctx, key{}, "kept"), deadline)
@@ -161,8 +161,8 @@ func TestRunnerStagePreservesCallerContext(t *testing.T) {
 		t.Fatalf("stage spans: %v", spans)
 	}
 	data := telemetrytest.Collect(t, reader)
-	if _, counted := data["oma.runner.runs"]; counted {
-		t.Fatal("nested prewarm run counted as a separate run")
+	if points := telemetrytest.Points(t, data, "oma.runner.runs"); len(points) != 1 {
+		t.Fatalf("run points: %v", points)
 	}
 	if points := telemetrytest.Points(t, data, "oma.runner.stage.duration"); len(points) != 2 {
 		t.Fatalf("stage points: %v", points)

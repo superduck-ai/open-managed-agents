@@ -160,6 +160,24 @@ func (h *Handler) handleToolCallSubmit(w http.ResponseWriter, r *http.Request) {
 		h.errorAdapter.Write(w, r, sandboxToolDenied())
 		return
 	}
+	if directState, directResult, handled, directErr := h.tryExecuteDirectFilestoreToolCall(r.Context(), session, request); directErr != nil {
+		h.errorAdapter.Write(w, r, toolCallOperationError(directErr))
+		return
+	} else if handled {
+		call, err := h.db.SubmitSandboxToolCall(r.Context(), db.SandboxToolCallSubmission{
+			Scope:           scope,
+			Tool:            request.Tool,
+			Input:           request.Input,
+			QueueTimeout:    toolCallQueueTimeout,
+			ImmediateState:  directState,
+			ImmediateResult: directResult,
+		})
+		if err == nil {
+			h.notifyToolCall(call)
+		}
+		h.finishToolCall(w, r, call, err)
+		return
+	}
 	if err := h.ensureSessionSandbox(r.Context(), session, true); err != nil {
 		h.errorAdapter.Write(w, r, sandboxOperationError(err))
 		return
@@ -249,6 +267,9 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 	call, err := h.db.CancelSandboxToolCall(r.Context(), scope)
 	if err == nil {
 		h.notifyToolCall(call)
+		if toolCallDone(call.State) {
+			h.scheduleSandboxQuiesceIfIdle(context.WithoutCancel(r.Context()), scope)
+		}
 	}
 	h.finishToolCall(w, r, call, err)
 }
@@ -292,6 +313,7 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 			h.errorAdapter.Write(w, r, toolCallOperationError(err))
 			return
 		}
+		h.notifySandboxToolCallReady(scope.SandboxUUID)
 		if len(calls) > 0 || expired {
 			reply := struct {
 				Calls []toolCallResponse `json:"calls"`
@@ -327,6 +349,9 @@ func (h *Handler) handleToolCallEvent(w http.ResponseWriter, r *http.Request) {
 	call, err := h.db.ReportSandboxToolCall(r.Context(), db.SandboxToolCallReport{Scope: scope, CallUUID: chi.URLParam(r, "call_uuid"), Attempt: event.Attempt, Event: event.Event})
 	if err == nil {
 		h.notifyToolCall(call)
+		if event.Event == "started" || event.Event == "heartbeat" {
+			h.extendSandboxForToolCall(r.Context(), scope)
+		}
 	}
 	h.finishToolCall(w, r, call, err)
 }

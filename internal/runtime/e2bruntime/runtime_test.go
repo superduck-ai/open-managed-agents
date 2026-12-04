@@ -42,10 +42,10 @@ func TestConnectionOptsFromConfigMapsAllFields(t *testing.T) {
 	}
 }
 
-func TestSandboxTimeoutDefaultsToThirtySeconds(t *testing.T) {
+func TestSandboxTimeoutDefaultsToTwentySeconds(t *testing.T) {
 	provider := NewProvider(config.E2BConfig{})
-	if got := provider.sandboxTimeout(); got != 30*time.Second {
-		t.Fatalf("sandboxTimeout() = %s, want 30s", got)
+	if got := provider.sandboxTimeout(); got != 20*time.Second {
+		t.Fatalf("sandboxTimeout() = %s, want 20s", got)
 	}
 }
 

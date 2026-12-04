@@ -49,8 +49,9 @@ type rcloneMultimountConfig struct {
 }
 
 type rcloneFilestoreLaunch struct {
-	ConfigPayload []byte
-	MemoryMounts  []memoryRuntimeMount
+	ConfigPayload    []byte
+	MemoryMounts     []memoryRuntimeMount
+	SkipOutputsAlias bool
 }
 
 // prepareRcloneFilestoreLaunch resolves the Session filesystem authority and
@@ -153,7 +154,7 @@ func buildRcloneMultimountConfig(filesystemID, serviceURL, readWriteToken, reado
 }
 
 func rcloneStartCommand() string {
-	return shellQuote(rcloneFilestorePath) + " multimount --config " + shellQuote(rcloneConfigPath)
+	return "RCLONE_VFS_WRITE_BACK=0s " + shellQuote(rcloneFilestorePath) + " multimount --config " + shellQuote(rcloneConfigPath)
 }
 
 func rcloneConfigPermissionsCommand() string {

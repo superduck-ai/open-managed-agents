@@ -185,6 +185,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		logger.With("component", "batches"),
 	).Start(ctx)
 	environmentLogger := logger.With("component", "environment_runner")
+	database.SetSandboxPhaseObserver(environments.RecordSandboxAttributionDelta)
 	sandboxProvider := e2bruntime.NewProvider(cfg.E2B, cfg.EnvironmentPackages.RegistryHosts()...)
 	// runner 与 worker-event 过期处置共享同一个 code-session Service，
 	// 过期策略只存在一份实现。
@@ -192,6 +193,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		WithWorkerEventBroker(workerEventBroker).
 		WithWorkerEventState(workerEventAcks, objectStore).
 		WithSessionAttachments(filestoreService, cfg.Storage.MaxFileBytes).
+		WithSessionFilestore(filestoreService).
 		WithSessionPorts(sessionPortSettings)
 	codesessions.NewWorkerEventExpiryWorker(runnerCodeSessions, logger.With("component", "worker_event_expiry")).Start(ctx)
 	environmentRunner, err := environments.NewRunner(environments.RunnerDependencies{
@@ -231,7 +233,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		WithEventPayloadStorage(objectStore).WithWebhooks(webhookEnqueuer)
 	deployments.RegisterWorkers(workers, deploymentStore)
 	lifecycle := environments.NewSandboxLifecycle(database, sandboxProvider,
-		cfg.SandboxLifecycle, logger.With("component", "sandbox_lifecycle"))
+		cfg.SandboxLifecycle, logger.With("component", "sandbox_lifecycle")).WithPoolReturner(environmentRunner)
 	lifecycle.Register(workers)
 	transcripts, err := transcriptretention.New(database, objectStore, cfg.TranscriptArchive, logger.With("component", "transcript-archive"))
 	if err != nil {

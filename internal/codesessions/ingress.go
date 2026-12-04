@@ -572,6 +572,13 @@ func (h *Handler) handleCodeSessionWorkerHeartbeat(w http.ResponseWriter, r *htt
 }
 
 func (h *Handler) extendCodeSessionSandboxTimeout(ctx context.Context, codeSessionID string) error {
+	codeSession, found, err := h.db.GetCodeSession(ctx, codeSessionID)
+	if err != nil {
+		return fmt.Errorf("load code session: %w", err)
+	}
+	if !found || usesBrainClaimTransport(codeSession) {
+		return nil
+	}
 	sandbox, err := h.db.GetRenewableEnvironmentSandboxForCodeSession(ctx, codeSessionID)
 	if errors.Is(err, db.ErrNotFound) {
 		return nil
@@ -594,6 +601,18 @@ func (h *Handler) renewSandboxTimeout(ctx context.Context, sandbox db.Environmen
 		return fmt.Errorf("set provider sandbox timeout: %w", err)
 	}
 	h.sandboxRenewals.record(*sandbox.ProviderSandboxID, renewedAt, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+	if h.db != nil && sandbox.UUID != "" {
+		leaseExp := renewedAt.UTC().Add(h.cfg.E2B.SandboxTimeout)
+		_, _, _ = h.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+			OrganizationUUID: sandbox.OrganizationUUID,
+			WorkspaceUUID:    sandbox.WorkspaceUUID,
+			SandboxUUID:      sandbox.UUID,
+			NextState:        "running",
+			NextPhase:        db.SandboxPhaseIdleRunning,
+			LeaseExpiresAt:   &leaseExp,
+			IncrementLease:   true,
+		})
+	}
 	return nil
 }
 

@@ -11,6 +11,7 @@ import (
 
 const (
 	sandboxRunning  = "running"
+	sandboxPaused   = "paused"
 	sandboxCreating = "creating"
 )
 
@@ -27,7 +28,7 @@ func (g *Gateway) connect(ctx context.Context, resolved target) (porttunnel.Tunn
 	defer cancel()
 	online := make(chan error, 1)
 	go func() { online <- g.router.WaitOnline(waitCtx, codeSessionUUID) }()
-	if resolved.session.SandboxState == sandboxRunning {
+	if resolved.session.SandboxState == sandboxRunning || resolved.session.SandboxState == sandboxPaused {
 		if err := g.wake(resolved); errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
 			return nil, sandboxUnavailable(err)
 		}
@@ -61,9 +62,14 @@ func (g *Gateway) wake(resolved target) error {
 	_, err, _ := g.wakes.Do(providerSandboxID, func() (any, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), g.cfg.WakeTimeout)
 		defer cancel()
+		latest, ok := g.canRenewSandbox(ctx, resolved.session)
+		if !ok {
+			return nil, sandboxruntime.ErrSandboxNotFound
+		}
 		err := g.sandboxes.SetTimeout(ctx, providerSandboxID, g.sandboxTimeout)
 		if err == nil {
 			g.renewals.allow(providerSandboxID, time.Now())
+			g.recordPortServingLease(ctx, latest)
 		} else if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
 			g.logger.WarnContext(ctx, "wake session port sandbox", "session_id", resolved.session.SessionExternalID, "error", err)
 		}

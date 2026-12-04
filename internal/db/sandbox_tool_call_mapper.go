@@ -58,4 +58,5 @@ type SandboxToolCallMapper interface {
 	Claim(ctx context.Context, scope SandboxToolCallScope, codeSessionUUID string, now time.Time, limit int) ([]sandboxToolCallRow, error)
 	ClaimDue(ctx context.Context, now time.Time, limit int) ([]sandboxToolCallRow, error)
 	ClaimDueFinalizations(ctx context.Context, now time.Time, limit int) ([]sandboxToolCallRow, error)
+	CountActive(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string) (int64, error)
 }

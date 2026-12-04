@@ -121,6 +121,10 @@ func (g *Gateway) fail(w http.ResponseWriter, r *http.Request, failure *gatewayE
 	writeGatewayError(w, failure)
 }
 
+type SandboxPhaseRecorder interface {
+	TransitionSandboxPhase(ctx context.Context, transition db.SandboxPhaseTransition) (db.SandboxAttribution, db.SandboxPhaseDelta, error)
+}
+
 func (g *Gateway) resolve(ctx context.Context, host string) (target, *gatewayError) {
 	address, err := g.settings.ParseHost(host)
 	if err != nil {
@@ -137,7 +141,7 @@ func (g *Gateway) resolve(ctx context.Context, host string) (target, *gatewayErr
 		return target{}, notFound(nil)
 	}
 	if session.CodeSessionUUID == "" || session.ProviderSandboxID == "" ||
-		(session.SandboxState != sandboxRunning && session.SandboxState != sandboxCreating) {
+		(session.SandboxState != sandboxRunning && session.SandboxState != sandboxPaused && session.SandboxState != sandboxCreating) {
 		return target{}, sandboxUnavailable(nil)
 	}
 	return target{address: address, session: session}, nil
@@ -161,17 +165,55 @@ func (g *Gateway) touchPortAccess(session db.SessionPortTarget, now time.Time) {
 	}
 }
 
+func (g *Gateway) canRenewSandbox(ctx context.Context, session db.SessionPortTarget) (db.SessionPortTarget, bool) {
+	latest, err := g.store.FindSessionPortTarget(ctx, session.SessionUUID)
+	if err != nil || latest.Removed {
+		return db.SessionPortTarget{}, false
+	}
+	if latest.ProviderSandboxID == "" || latest.ProviderSandboxID != session.ProviderSandboxID {
+		return db.SessionPortTarget{}, false
+	}
+	if latest.SandboxState != sandboxRunning && latest.SandboxState != sandboxPaused {
+		return db.SessionPortTarget{}, false
+	}
+	return latest, true
+}
+
+func (g *Gateway) recordPortServingLease(ctx context.Context, session db.SessionPortTarget) {
+	recorder, ok := g.store.(SandboxPhaseRecorder)
+	if !ok || session.SandboxUUID == "" {
+		return
+	}
+	leaseExp := time.Now().UTC().Add(g.sandboxTimeout)
+	_, _, _ = recorder.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+		OrganizationUUID: session.OrganizationUUID,
+		WorkspaceUUID:    session.WorkspaceUUID,
+		SandboxUUID:      session.SandboxUUID,
+		NextState:        sandboxRunning,
+		NextPhase:        db.SandboxPhasePortServing,
+		LeaseExpiresAt:   &leaseExp,
+		IncrementLease:   true,
+	})
+}
+
 func (g *Gateway) renewIfDue(session db.SessionPortTarget, now time.Time) {
-	if session.SandboxState != sandboxRunning || !g.renewals.allow(session.ProviderSandboxID, now) {
+	if (session.SandboxState != sandboxRunning && session.SandboxState != sandboxPaused) || !g.renewals.allow(session.ProviderSandboxID, now) {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), backgroundOpTimeout)
 		defer cancel()
-		if err := g.sandboxes.SetTimeout(ctx, session.ProviderSandboxID, g.sandboxTimeout); err != nil {
+		latest, ok := g.canRenewSandbox(ctx, session)
+		if !ok {
 			g.renewals.forget(session.ProviderSandboxID)
-			g.logger.WarnContext(ctx, "renew session port sandbox", "session_id", session.SessionExternalID, "error", err)
+			return
 		}
+		if err := g.sandboxes.SetTimeout(ctx, latest.ProviderSandboxID, g.sandboxTimeout); err != nil {
+			g.renewals.forget(latest.ProviderSandboxID)
+			g.logger.WarnContext(ctx, "renew session port sandbox", "session_id", latest.SessionExternalID, "error", err)
+			return
+		}
+		g.recordPortServingLease(ctx, latest)
 	}()
 }
 

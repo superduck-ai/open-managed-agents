@@ -7,13 +7,17 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
-// SandboxReclaimTarget identifies an immutable sandbox attempt, never a replacement.
+const defaultStaleCreatingAge = 3 * time.Minute
+
 type SandboxReclaimTarget struct {
 	OrganizationUUID  string
 	WorkspaceUUID     string
+	SessionExternalID string
 	SandboxUUID       string
 	ProviderSandboxID string
 	Reclaiming        bool
+	Orphan            bool
+	OrphanReason      string
 }
 
 func (t SandboxReclaimTarget) scope() sandboxLifecycleScope {
@@ -29,7 +33,11 @@ func (d *DB) ListRemovedSessionSandboxes(ctx context.Context, organizationUUID, 
 }
 
 func (d *DB) ListSandboxReclaimCandidates(ctx context.Context, cutoff time.Time, after string, limit int, reclaim bool) ([]SandboxReclaimTarget, error) {
-	rows, err := NewSandboxLifecycleMapper(d.mapperDB).ListCandidates(ctx, cutoff, after, limit, reclaim)
+	return d.ListSandboxReclaimCandidatesWithCreatingCutoff(ctx, cutoff, time.Now().UTC().Add(-defaultStaleCreatingAge), after, limit, reclaim)
+}
+
+func (d *DB) ListSandboxReclaimCandidatesWithCreatingCutoff(ctx context.Context, cutoff, creatingCutoff time.Time, after string, limit int, reclaim bool) ([]SandboxReclaimTarget, error) {
+	rows, err := NewSandboxLifecycleMapper(d.mapperDB).ListCandidates(ctx, cutoff, creatingCutoff, after, limit, reclaim)
 	if err != nil {
 		return nil, err
 	}
@@ -44,77 +52,126 @@ func sandboxReclaimTargets(rows []sandboxLifecycleRow) []SandboxReclaimTarget {
 	return targets
 }
 
-// BeginSandboxReclamation serializes with public input and worker state updates.
-// Only a committed claim authorizes a provider deletion. Repeated claims retain
-// the same immutable sandbox UUID and cannot target a replacement.
 func (d *DB) BeginSandboxReclamation(ctx context.Context, target SandboxReclaimTarget, cutoff time.Time, allowNewClaim bool) (SandboxReclaimTarget, bool, error) {
+	return d.BeginSandboxReclamationWithCreatingCutoff(ctx, target, cutoff, time.Now().UTC().Add(-defaultStaleCreatingAge), allowNewClaim)
+}
+
+func (d *DB) BeginSandboxReclamationWithCreatingCutoff(ctx context.Context, target SandboxReclaimTarget, cutoff, creatingCutoff time.Time, allowNewClaim bool) (SandboxReclaimTarget, bool, error) {
 	var claimed bool
+	var delta SandboxPhaseDelta
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewSandboxLifecycleMapper(executor)
 		current, found, err := mapper.FindTarget(ctx, target.scope())
-		if err != nil {
+		if err != nil || !found {
 			return err
-		}
-		if !found {
-			return nil
 		}
 		if current.reclaimTarget().Reclaiming {
 			target, claimed = current.reclaimTarget(), true
 			return nil
 		}
-		if !allowNewClaim {
-			return nil
-		}
-		_, found, err = NewSessionMapper(executor).LockSessionForEvents(ctx, current.WorkspaceUUID, current.SessionExternalID)
-		if err != nil {
+		if _, found, err = NewSessionMapper(executor).LockSessionForEvents(ctx, current.WorkspaceUUID, current.SessionExternalID); err != nil || !found {
 			return err
 		}
-		if !found {
-			return nil
-		}
-		_, found, err = NewCodeSessionMapper(executor).LockCodeSessionByExternalID(ctx, current.CodeSessionExternalID)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return nil
+		if current.CodeSessionExternalID != "" {
+			if _, found, err = NewCodeSessionMapper(executor).LockCodeSessionByExternalID(ctx, current.CodeSessionExternalID); err != nil || !found {
+				return err
+			}
 		}
 		current, found, err = mapper.LockTarget(ctx, target.scope())
-		if err != nil {
+		if err != nil || !found {
 			return err
 		}
-		if !found {
+		if current.reclaimTarget().Reclaiming {
+			target, claimed = current.reclaimTarget(), true
+			return nil
+		}
+		if orphanReason, eligible := eligibleOrphanReclaimReason(ctx, executor, current, creatingCutoff); eligible {
+			rows, err := mapper.BeginOrphanStop(ctx, target.scope(), orphanReason)
+			if err != nil || rows == 0 {
+				return err
+			}
+			_, delta, err = transitionSandboxPhaseTx(ctx, executor, SandboxPhaseTransition{
+				OrganizationUUID: current.OrganizationUUID,
+				WorkspaceUUID:    current.WorkspaceUUID,
+				SandboxUUID:      current.SandboxUUID,
+				NextState:        "stopping",
+				NextPhase:        SandboxPhaseStopping,
+				StopReason:       &orphanReason,
+			})
+			if err != nil {
+				return err
+			}
+			if err := markPoolDrainingTx(ctx, executor, current); err != nil {
+				return err
+			}
+			target, claimed = current.reclaimTarget(), true
+			target.Reclaiming = true
+			return nil
+		}
+		if !allowNewClaim || current.CodeSessionUUID == "" {
 			return nil
 		}
 		rows, err := mapper.Claim(ctx, current.CodeSessionUUID, current.SandboxUUID, cutoff)
+		if err != nil || rows == 0 {
+			return err
+		}
+		idleReason := "idle_timeout"
+		if _, err := mapper.BeginStop(ctx, target.scope(), idleReason); err != nil {
+			return err
+		}
+		_, delta, err = transitionSandboxPhaseTx(ctx, executor, SandboxPhaseTransition{
+			OrganizationUUID: current.OrganizationUUID,
+			WorkspaceUUID:    current.WorkspaceUUID,
+			SandboxUUID:      current.SandboxUUID,
+			NextState:        "stopping",
+			NextPhase:        SandboxPhaseStopping,
+			StopReason:       &idleReason,
+		})
 		if err != nil {
 			return err
 		}
-		if rows == 0 {
-			return nil
-		}
-		if err := mapper.BeginStop(ctx, target.scope()); err != nil {
+		if err := markPoolDrainingTx(ctx, executor, current); err != nil {
 			return err
 		}
 		target, claimed = current.reclaimTarget(), true
 		target.Reclaiming = true
 		return nil
 	})
+	if err == nil && claimed {
+		d.notifySandboxPhaseDelta(ctx, delta)
+	}
 	return target, claimed, err
+}
+
+func eligibleOrphanReclaimReason(ctx context.Context, executor yourbatis.Executor, row sandboxLifecycleRow, creatingCutoff time.Time) (string, bool) {
+	if row.OrphanReason == "" {
+		return "", false
+	}
+	if row.State == "creating" {
+		sbx, found, err := NewEnvironmentSandboxMapper(executor).FindByUUID(ctx, row.OrganizationUUID, row.WorkspaceUUID, row.SandboxUUID)
+		if err != nil || !found || sbx.CreatedAt.After(creatingCutoff) {
+			return "", false
+		}
+		return "stale_creating", true
+	}
+	return row.OrphanReason, true
+}
+
+func markPoolDrainingTx(ctx context.Context, executor yourbatis.Executor, row sandboxLifecycleRow) error {
+	_, err := NewSandboxPoolMapper(executor).MarkDrainingByProviderID(ctx, row.OrganizationUUID, row.WorkspaceUUID, row.ProviderSandboxID)
+	return err
 }
 
 func (d *DB) CompleteSandboxReclamation(ctx context.Context, target SandboxReclaimTarget) (bool, error) {
 	var completed bool
+	var delta SandboxPhaseDelta
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewSandboxLifecycleMapper(executor)
 		current, found, err := mapper.FindTarget(ctx, target.scope())
-		if err != nil {
+		if err != nil || !found {
 			return err
 		}
-		if !found {
-			return nil
-		}
-		if current.StopReason == nil || (*current.StopReason != "session_archived" && *current.StopReason != "session_deleted") {
+		if isIdleTimeoutStopReason(current.StopReason) {
 			if _, _, err := NewSessionMapper(executor).LockSessionForEvents(ctx, current.WorkspaceUUID, current.SessionExternalID); err != nil {
 				return err
 			}
@@ -125,38 +182,134 @@ func (d *DB) CompleteSandboxReclamation(ctx context.Context, target SandboxRecla
 			}
 		}
 		locked, found, err := mapper.LockTarget(ctx, target.scope())
-		if err != nil {
+		if err != nil || !found {
 			return err
-		}
-		if !found {
-			return nil
 		}
 		current = locked
-		rows, err := mapper.FinishStop(ctx, target.scope())
+		if current.State != "stopping" {
+			return nil
+		}
+		_, delta, err = transitionSandboxPhaseTx(ctx, executor, SandboxPhaseTransition{
+			OrganizationUUID: current.OrganizationUUID,
+			WorkspaceUUID:    current.WorkspaceUUID,
+			SandboxUUID:      current.SandboxUUID,
+			NextState:        "stopped",
+			NextPhase:        SandboxPhaseTerminal,
+		})
 		if err != nil {
 			return err
 		}
-		if rows == 0 {
-			return nil
-		}
 		completed = true
-		if current.StopReason != nil && (*current.StopReason == "session_archived" || *current.StopReason == "session_deleted") {
+		if _, err := NewSandboxPoolMapper(executor).MarkDestroyedByProviderID(ctx, current.OrganizationUUID, current.WorkspaceUUID, current.ProviderSandboxID); err != nil {
+			return err
+		}
+		if !isIdleTimeoutStopReason(current.StopReason) {
 			return nil
 		}
-		// Input accepted during deletion uses the existing missing-sandbox recovery path.
-		// Without pending input, the stopped sandbox stays reclaimed.
-		_, err = NewEnvironmentSandboxMapper(executor).ScheduleRecoveryForCodeSession(ctx, environmentSandboxRecoveryParams{
+		recoveryDeltas, err := NewEnvironmentSandboxMapper(executor).ScheduleRecoveryForCodeSession(ctx, environmentSandboxRecoveryParams{
 			CodeSessionExternalID: current.CodeSessionExternalID,
 			ProviderSandboxID:     current.ProviderSandboxID,
 			LastError:             "sandbox reclaimed after idle timeout",
 		})
-		return err
+		if err != nil {
+			return err
+		}
+		for _, rd := range sandboxPhaseDeltas(recoveryDeltas) {
+			delta.PreparingMS += rd.PreparingMS
+			delta.ToolExecutingMS += rd.ToolExecutingMS
+			delta.PortServingMS += rd.PortServingMS
+			delta.IdleRunningMS += rd.IdleRunningMS
+			delta.PausedMS += rd.PausedMS
+			delta.StoppingMS += rd.StoppingMS
+		}
+		return nil
 	})
+	if err == nil && completed {
+		d.notifySandboxPhaseDelta(ctx, delta)
+	}
 	return completed, err
 }
 
+func isIdleTimeoutStopReason(reason *string) bool {
+	return reason != nil && *reason == "idle_timeout"
+}
+
+func (d *DB) BeginIdleSandboxPoolReturn(ctx context.Context, target SandboxReclaimTarget, cutoff time.Time) (SandboxReclaimTarget, bool, error) {
+	var claimed bool
+	var delta SandboxPhaseDelta
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewSandboxLifecycleMapper(executor)
+		current, found, err := mapper.FindTarget(ctx, target.scope())
+		if err != nil || !found || current.reclaimTarget().Reclaiming || current.OrphanReason != "" || current.CodeSessionUUID == "" {
+			return err
+		}
+		if _, found, err = NewSessionMapper(executor).LockSessionForEvents(ctx, current.WorkspaceUUID, current.SessionExternalID); err != nil || !found {
+			return err
+		}
+		if current.CodeSessionExternalID != "" {
+			if _, found, err = NewCodeSessionMapper(executor).LockCodeSessionByExternalID(ctx, current.CodeSessionExternalID); err != nil || !found {
+				return err
+			}
+		}
+		current, found, err = mapper.LockTarget(ctx, target.scope())
+		if err != nil || !found || current.reclaimTarget().Reclaiming || current.OrphanReason != "" || current.CodeSessionUUID == "" {
+			return err
+		}
+		sbxMapper := NewEnvironmentSandboxMapper(executor)
+		sbxRow, sbxFound, err := sbxMapper.LockByUUID(ctx, current.OrganizationUUID, current.WorkspaceUUID, current.SandboxUUID)
+		if err != nil || !sbxFound || sbxRow.PoolEntryUUID == nil || *sbxRow.PoolEntryUUID == "" {
+			return err
+		}
+		if current.SessionExternalID != "" {
+			resourceRows, resErr := NewSessionResourceMapper(executor).List(ctx, current.WorkspaceUUID, current.SessionExternalID, MaxSessionOutputFileResources)
+			if resErr != nil {
+				return resErr
+			}
+			for _, res := range resourceRows {
+				if res.ResourceType == "git_repository" {
+					return nil
+				}
+			}
+		}
+		rows, err := mapper.Claim(ctx, current.CodeSessionUUID, current.SandboxUUID, cutoff)
+		if err != nil || rows == 0 {
+			return err
+		}
+		now, err := sbxMapper.Now(ctx)
+		if err != nil {
+			return err
+		}
+		reason := "pool_returning"
+		_, delta, err = settleSandboxPhaseRowTx(ctx, sbxMapper, sbxRow, now, SandboxPhaseTransition{
+			OrganizationUUID: current.OrganizationUUID,
+			WorkspaceUUID:    current.WorkspaceUUID,
+			SandboxUUID:      current.SandboxUUID,
+			NextState:        "stopping",
+			NextPhase:        SandboxPhaseStopping,
+			StopReason:       &reason,
+		})
+		if err != nil {
+			return err
+		}
+		target, claimed = current.reclaimTarget(), true
+		target.Reclaiming = true
+		return nil
+	})
+	if err == nil && claimed {
+		d.notifySandboxPhaseDelta(ctx, delta)
+	}
+	return target, claimed, err
+}
+
 func (r sandboxLifecycleRow) reclaimTarget() SandboxReclaimTarget {
-	return SandboxReclaimTarget{OrganizationUUID: r.OrganizationUUID, WorkspaceUUID: r.WorkspaceUUID,
-		SandboxUUID: r.SandboxUUID, ProviderSandboxID: r.ProviderSandboxID,
-		Reclaiming: r.State == "stopping" && r.StopReason != nil && (*r.StopReason == "idle_timeout" || *r.StopReason == "session_archived" || *r.StopReason == "session_deleted")}
+	return SandboxReclaimTarget{
+		OrganizationUUID:  r.OrganizationUUID,
+		WorkspaceUUID:     r.WorkspaceUUID,
+		SessionExternalID: r.SessionExternalID,
+		SandboxUUID:       r.SandboxUUID,
+		ProviderSandboxID: r.ProviderSandboxID,
+		Reclaiming:        r.State == "stopping",
+		Orphan:            r.OrphanReason != "",
+		OrphanReason:      r.OrphanReason,
+	}
 }

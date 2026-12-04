@@ -13,6 +13,7 @@ type SessionPortTarget struct {
 	Removed               bool
 	CodeSessionUUID       string
 	CodeSessionExternalID string
+	SandboxUUID           string
 	ProviderSandboxID     string
 	SandboxState          string
 }

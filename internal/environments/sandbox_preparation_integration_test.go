@@ -90,6 +90,10 @@ func (p *preparationTestProvider) SetTimeout(_ context.Context, id string, ttl t
 	p.renewals++
 	return nil
 }
+func (p *preparationTestProvider) Pause(context.Context, string) error {
+	return nil
+}
+
 func (p *preparationTestProvider) Kill(_ context.Context, id string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

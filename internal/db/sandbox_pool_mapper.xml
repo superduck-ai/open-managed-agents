@@ -1,0 +1,265 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="SandboxPoolMapper">
+    <sql id="columns">
+        uuid,
+        organization_uuid,
+        workspace_uuid,
+        environment_uuid,
+        template,
+        network_policy_hash,
+        provider_sandbox_id,
+        state,
+        leased_sandbox_uuid,
+        lease_count,
+        last_leased_at,
+        last_released_at,
+        created_at,
+        updated_at,
+        destroyed_at
+    </sql>
+
+    <insert id="InsertLeased" result="returning" resultType="sandboxPoolRow">
+        INSERT INTO environment_sandbox_pool (
+            uuid,
+            organization_uuid,
+            workspace_uuid,
+            environment_uuid,
+            template,
+            network_policy_hash,
+            provider_sandbox_id,
+            state,
+            leased_sandbox_uuid,
+            lease_count,
+            last_leased_at,
+            created_at,
+            updated_at
+        ) VALUES (
+            #{params.UUID},
+            #{params.OrganizationUUID},
+            #{params.WorkspaceUUID},
+            #{params.EnvironmentUUID},
+            #{params.Template},
+            #{params.NetworkPolicyHash},
+            #{params.ProviderSandboxID},
+            'leased',
+            #{params.LeasedSandboxUUID},
+            1,
+            #{params.Now},
+            #{params.Now},
+            #{params.Now}
+        )
+        RETURNING <include refid="columns"/>
+    </insert>
+
+    <update id="AcquireIdle" result="returning" resultType="sandboxPoolRow">
+        WITH candidate AS (
+            SELECT uuid
+            FROM environment_sandbox_pool
+            WHERE organization_uuid = #{key.OrganizationUUID}
+              AND workspace_uuid = #{key.WorkspaceUUID}
+              AND environment_uuid = #{key.EnvironmentUUID}
+              AND template = #{key.Template}
+              AND network_policy_hash = #{key.NetworkPolicyHash}
+              AND state = 'idle_paused'
+            ORDER BY last_released_at DESC NULLS LAST, uuid DESC
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE environment_sandbox_pool pool
+        SET state = 'leased',
+            leased_sandbox_uuid = #{sandboxUUID},
+            lease_count = pool.lease_count + 1,
+            last_leased_at = NOW(),
+            updated_at = NOW()
+        FROM candidate
+        WHERE pool.uuid = candidate.uuid
+        RETURNING
+            pool.uuid,
+            pool.organization_uuid,
+            pool.workspace_uuid,
+            pool.environment_uuid,
+            pool.template,
+            pool.network_policy_hash,
+            pool.provider_sandbox_id,
+            pool.state,
+            pool.leased_sandbox_uuid,
+            pool.lease_count,
+            pool.last_leased_at,
+            pool.last_released_at,
+            pool.created_at,
+            pool.updated_at,
+            pool.destroyed_at
+    </update>
+
+    <update id="ReleaseBySandbox" result="returning" resultType="sandboxPoolRow">
+        UPDATE environment_sandbox_pool
+        SET state = 'idle_paused',
+            leased_sandbox_uuid = NULL,
+            last_released_at = NOW(),
+            updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND leased_sandbox_uuid = #{sandboxUUID}
+          AND state = 'leased'
+        RETURNING <include refid="columns"/>
+    </update>
+
+    <select id="CountIdleForKey" result="scalar" resultType="int64">
+        SELECT count(*) AS total
+        FROM environment_sandbox_pool
+        WHERE organization_uuid = #{key.OrganizationUUID}
+          AND workspace_uuid = #{key.WorkspaceUUID}
+          AND environment_uuid = #{key.EnvironmentUUID}
+          AND template = #{key.Template}
+          AND network_policy_hash = #{key.NetworkPolicyHash}
+          AND state = 'idle_paused'
+    </select>
+
+    <select id="CountLiveForKey" result="scalar" resultType="int64">
+        SELECT count(*) AS total
+        FROM environment_sandbox_pool pool
+        LEFT JOIN environment_sandboxes sbx
+          ON sbx.uuid = pool.leased_sandbox_uuid
+         AND sbx.organization_uuid = pool.organization_uuid
+         AND sbx.workspace_uuid = pool.workspace_uuid
+        WHERE pool.organization_uuid = #{key.OrganizationUUID}
+          AND pool.workspace_uuid = #{key.WorkspaceUUID}
+          AND pool.environment_uuid = #{key.EnvironmentUUID}
+          AND pool.template = #{key.Template}
+          AND pool.network_policy_hash = #{key.NetworkPolicyHash}
+          AND (
+              pool.state = 'idle_paused'
+              OR (
+                  pool.state = 'leased'
+                  AND sbx.uuid IS NOT NULL
+                  AND (
+                      sbx.state = 'creating'
+                      OR (sbx.state = 'stopping' AND sbx.stop_reason = 'pool_returning')
+                      OR (sbx.state = 'stopped' AND sbx.stop_reason = 'pool_returned')
+                      OR (sbx.state = 'running' AND sbx.phase_state = 'tool_executing')
+                  )
+              )
+          )
+    </select>
+
+    <update id="ClaimExcessIdle" result="returning" resultType="sandboxPoolRow">
+        WITH victims AS (
+            SELECT uuid
+            FROM environment_sandbox_pool
+            WHERE organization_uuid = #{key.OrganizationUUID}
+              AND workspace_uuid = #{key.WorkspaceUUID}
+              AND environment_uuid = #{key.EnvironmentUUID}
+              AND template = #{key.Template}
+              AND network_policy_hash = #{key.NetworkPolicyHash}
+              AND state = 'idle_paused'
+            ORDER BY last_released_at ASC NULLS FIRST, uuid ASC
+            LIMIT #{limit}
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE environment_sandbox_pool pool
+        SET state = 'draining',
+            updated_at = NOW()
+        FROM victims
+        WHERE pool.uuid = victims.uuid
+        RETURNING
+            pool.uuid,
+            pool.organization_uuid,
+            pool.workspace_uuid,
+            pool.environment_uuid,
+            pool.template,
+            pool.network_policy_hash,
+            pool.provider_sandbox_id,
+            pool.state,
+            pool.leased_sandbox_uuid,
+            pool.lease_count,
+            pool.last_leased_at,
+            pool.last_released_at,
+            pool.created_at,
+            pool.updated_at,
+            pool.destroyed_at
+    </update>
+
+    <update id="ClaimExpiredIdle" result="returning" resultType="sandboxPoolRow">
+        WITH victims AS (
+            SELECT uuid
+            FROM environment_sandbox_pool
+            WHERE state = 'idle_paused'
+              AND last_released_at &lt;= #{cutoff}
+            ORDER BY last_released_at ASC, uuid ASC
+            LIMIT #{limit}
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE environment_sandbox_pool pool
+        SET state = 'draining',
+            updated_at = NOW()
+        FROM victims
+        WHERE pool.uuid = victims.uuid
+        RETURNING
+            pool.uuid,
+            pool.organization_uuid,
+            pool.workspace_uuid,
+            pool.environment_uuid,
+            pool.template,
+            pool.network_policy_hash,
+            pool.provider_sandbox_id,
+            pool.state,
+            pool.leased_sandbox_uuid,
+            pool.lease_count,
+            pool.last_leased_at,
+            pool.last_released_at,
+            pool.created_at,
+            pool.updated_at,
+            pool.destroyed_at
+    </update>
+
+    <select id="ListDraining" resultType="sandboxPoolRow">
+        SELECT <include refid="columns"/>
+        FROM environment_sandbox_pool
+        WHERE state = 'draining'
+        ORDER BY updated_at ASC, uuid ASC
+        LIMIT #{limit}
+    </select>
+
+    <update id="MarkDrainingByProviderID" result="rows">
+        UPDATE environment_sandbox_pool
+        SET state = 'draining',
+            leased_sandbox_uuid = NULL,
+            updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND provider_sandbox_id = #{providerSandboxID}
+          AND state IN ('leased', 'idle_paused')
+    </update>
+
+    <update id="MarkDestroyedByUUID" result="rows">
+        UPDATE environment_sandbox_pool
+        SET state = 'destroyed',
+            leased_sandbox_uuid = NULL,
+            destroyed_at = COALESCE(destroyed_at, NOW()),
+            updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{poolEntryUUID}
+          AND state &lt;&gt; 'destroyed'
+    </update>
+
+    <update id="MarkDestroyedByProviderID" result="rows">
+        UPDATE environment_sandbox_pool
+        SET state = 'destroyed',
+            leased_sandbox_uuid = NULL,
+            destroyed_at = COALESCE(destroyed_at, NOW()),
+            updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND provider_sandbox_id = #{providerSandboxID}
+          AND state &lt;&gt; 'destroyed'
+    </update>
+
+    <select id="CountLiveForTenant" result="scalar" resultType="int64">
+        SELECT count(*) AS total
+        FROM environment_sandbox_pool
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND state IN ('leased', 'idle_paused', 'draining')
+    </select>
+</mapper>

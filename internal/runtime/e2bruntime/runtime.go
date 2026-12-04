@@ -47,6 +47,7 @@ type CommandResult struct {
 
 type Provider interface {
 	SetTimeout(ctx context.Context, sandboxID string, timeout time.Duration) error
+	Pause(ctx context.Context, sandboxID string) error
 	Create(ctx context.Context, env db.Environment, work *db.EnvironmentWork, resolution Resolution) (Sandbox, error)
 	Kill(ctx context.Context, sandboxID string) error
 	Resolve(env db.Environment, work *db.EnvironmentWork) (Resolution, error)
@@ -61,9 +62,10 @@ type E2BProvider struct {
 	cfg          config.E2BConfig
 	packageHosts []string
 	serviceHosts serviceHostCache
+	handles      sandboxHandleCache
 }
 
-const defaultSandboxTimeout = 30 * time.Second
+const defaultSandboxTimeout = 20 * time.Second
 
 func NewProvider(cfg config.E2BConfig, packageHosts ...string) *E2BProvider {
 	return &E2BProvider{cfg: cfg, packageHosts: append([]string(nil), packageHosts...)}
@@ -145,17 +147,11 @@ func (p *E2BProvider) Create(ctx context.Context, env db.Environment, work *db.E
 	if err != nil {
 		return Sandbox{}, err
 	}
+	p.handles.put(sandbox.SandboxID, sandbox, p.handleTTL(time.Duration(timeoutMs)*time.Millisecond), time.Now())
 	return Sandbox{ID: sandbox.SandboxID}, nil
 }
 
-// Kill deletes by ID without Connect: paused sandboxes must not resume merely
-// to be reclaimed.
-func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
-	ctx, finish := observeProviderCall(ctx, "kill", sandboxID)
-	defer func() { finish(err) }()
-	if sandboxID == "" {
-		return nil
-	}
+func (p *E2BProvider) apiOpts() *e2b.SandboxApiOpts {
 	requestTimeoutMs := int(p.cfg.RequestTimeout / time.Millisecond)
 	debug := p.cfg.Debug
 	opts := &e2b.SandboxApiOpts{
@@ -164,15 +160,31 @@ func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
 	if p.cfg.AccessToken != "" {
 		opts.Headers = map[string]string{"Authorization": "Bearer " + p.cfg.AccessToken}
 	}
-	// The SDK maps a provider 404 to (false, nil); an already absent sandbox
-	// satisfies the same deletion postcondition as a successful DELETE.
-	_, err = e2b.Kill(ctx, sandboxID, opts)
+	return opts
+}
+
+func (p *E2BProvider) Pause(ctx context.Context, sandboxID string) (err error) {
+	ctx, finish := observeProviderCall(ctx, "pause", sandboxID)
+	defer func() { finish(err) }()
+	if sandboxID == "" {
+		return nil
+	}
+	p.handles.evict(sandboxID)
+	_, err = e2b.Pause(ctx, sandboxID, p.apiOpts())
+	return classifySandboxError(err)
+}
+
+func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
+	ctx, finish := observeProviderCall(ctx, "kill", sandboxID)
+	defer func() { finish(err) }()
+	if sandboxID == "" {
+		return nil
+	}
+	p.handles.evict(sandboxID)
+	_, err = e2b.Kill(ctx, sandboxID, p.apiOpts())
 	return err
 }
 
-// SetTimeout renews the provider-side sandbox lifetime from the time of this
-// request. The heartbeat caller passes the configured sandbox lifetime rather
-// than an absolute expiration timestamp.
 func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout time.Duration) (err error) {
 	ctx, finish := observeProviderCall(ctx, "set_timeout", sandboxID)
 	defer func() { finish(err) }()
@@ -182,11 +194,28 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 	if timeout <= 0 {
 		timeout = p.sandboxTimeout()
 	}
-	sandbox, err := p.connect(ctx, sandboxID)
+	now := time.Now()
+	if _, cached := p.handles.get(sandboxID, now); cached {
+		if err := e2b.SetTimeout(ctx, sandboxID, int(timeout/time.Millisecond), p.apiOpts()); err == nil {
+			if handle, ok := p.handles.get(sandboxID, now); ok {
+				p.handles.put(sandboxID, handle, p.handleTTL(timeout), time.Now())
+			}
+			return nil
+		}
+		p.handles.evict(sandboxID)
+	}
+	sandbox, err := p.connectFresh(ctx, sandboxID)
 	if err != nil {
 		return classifySandboxError(err)
 	}
-	return classifySandboxError(sandbox.SetTimeout(ctx, int(timeout/time.Millisecond), nil))
+	if timeout != p.sandboxTimeout() {
+		if err := sandbox.SetTimeout(ctx, int(timeout/time.Millisecond), nil); err != nil {
+			p.handles.evict(sandboxID)
+			return classifySandboxError(err)
+		}
+	}
+	p.handles.put(sandboxID, sandbox, p.handleTTL(timeout), time.Now())
+	return nil
 }
 
 func classifySandboxError(err error) error {
@@ -223,10 +252,14 @@ func (p *E2BProvider) writeFile(ctx context.Context, sandboxID string, filePath 
 	}
 	if dir := pathpkg.Dir(filePath); dir != "." && dir != "/" {
 		if _, err := sandbox.Commands.Run(ctx, "mkdir -p "+shellQuote(dir), nil); err != nil {
+			p.handles.evict(sandboxID)
 			return err
 		}
 	}
 	_, err = sandbox.Files.Write(ctx, filePath, reader, opts)
+	if err != nil {
+		p.handles.evict(sandboxID)
+	}
 	return err
 }
 
@@ -242,13 +275,33 @@ func (p *E2BProvider) RunCommand(ctx context.Context, sandboxID string, request 
 	if request.Timeout <= 0 {
 		request.Timeout = p.cfg.RequestTimeout
 	}
-	return runConnectedCommand(ctx, request, func(connectCtx context.Context) (commandStarter, error) {
+	result, err = runConnectedCommand(ctx, request, func(connectCtx context.Context) (commandStarter, error) {
 		sandbox, err := p.connect(connectCtx, sandboxID)
 		if err != nil {
 			return nil, err
 		}
 		return startE2BCommand(sandbox.Commands), nil
 	})
+	if err != nil {
+		p.handles.evict(sandboxID)
+		if strings.HasPrefix(err.Error(), "start sandbox command:") && ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case <-time.After(20 * time.Millisecond):
+			}
+			result, err = runConnectedCommand(ctx, request, func(connectCtx context.Context) (commandStarter, error) {
+				sandbox, err := p.connectFresh(connectCtx, sandboxID)
+				if err != nil {
+					return nil, err
+				}
+				return startE2BCommand(sandbox.Commands), nil
+			})
+			if err != nil {
+				p.handles.evict(sandboxID)
+			}
+		}
+	}
+	return result, err
 }
 
 type commandProcess interface {
@@ -362,6 +415,11 @@ func startE2BCommand(commands *e2b.Commands) commandStarter {
 		if request.Timeout > 0 {
 			timeoutMs := int(request.Timeout / time.Millisecond)
 			opts.TimeoutMs = &timeoutMs
+			reqTimeoutMs := timeoutMs
+			if reqTimeoutMs > 5000 {
+				reqTimeoutMs = 5000
+			}
+			opts.RequestTimeoutMs = &reqTimeoutMs
 		}
 		execution, err := commands.Run(ctx, request.Command, opts)
 		if err != nil {
@@ -425,7 +483,11 @@ func (p *E2BProvider) FileExists(ctx context.Context, sandboxID string, filePath
 	if err != nil {
 		return false, err
 	}
-	return sandbox.Files.Exists(ctx, filePath, nil)
+	exists, err = sandbox.Files.Exists(ctx, filePath, nil)
+	if err != nil {
+		p.handles.evict(sandboxID)
+	}
+	return exists, err
 }
 
 func shellQuote(value string) string {
@@ -457,6 +519,7 @@ func (p *E2BProvider) StartBackgroundCommand(ctx context.Context, sandboxID stri
 	}
 	execution, err := sandbox.Commands.Run(ctx, command, opts)
 	if err != nil {
+		p.handles.evict(sandboxID)
 		return fmt.Errorf("start sandbox background command: %w", err)
 	}
 	handle, ok := execution.(*e2b.CommandHandle)
@@ -482,7 +545,15 @@ func (p *E2BProvider) StartBackgroundCommand(ctx context.Context, sandboxID stri
 }
 
 func (p *E2BProvider) connect(ctx context.Context, sandboxID string) (*e2b.Sandbox, error) {
-	timeoutMs := int(p.sandboxTimeout() / time.Millisecond)
+	if sandbox, ok := p.handles.get(sandboxID, time.Now()); ok {
+		return sandbox, nil
+	}
+	return p.connectFresh(ctx, sandboxID)
+}
+
+func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string) (*e2b.Sandbox, error) {
+	timeout := p.sandboxTimeout()
+	timeoutMs := int(timeout / time.Millisecond)
 	sandbox, err := e2b.Connect(ctx, sandboxID, &e2b.SandboxConnectOpts{
 		ConnectionOpts: ConnectionOptsFromConfig(p.cfg),
 		TimeoutMs:      &timeoutMs,
@@ -490,7 +561,22 @@ func (p *E2BProvider) connect(ctx context.Context, sandboxID string) (*e2b.Sandb
 	if err != nil {
 		return nil, err
 	}
+	p.handles.put(sandboxID, sandbox, p.handleTTL(timeout), time.Now())
 	return sandbox, nil
+}
+
+func (p *E2BProvider) handleTTL(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		timeout = p.sandboxTimeout()
+	}
+	ttl := timeout / 2
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+	if ttl > 15*time.Second {
+		ttl = 15 * time.Second
+	}
+	return ttl
 }
 
 func (p *E2BProvider) sandboxTimeout() time.Duration {

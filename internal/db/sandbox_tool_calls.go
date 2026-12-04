@@ -11,12 +11,14 @@ import (
 )
 
 type SandboxToolCallSubmission struct {
-	Scope        SandboxToolCallScope
-	Tool         string
-	Input        []byte
-	QueueTimeout time.Duration
-	Timeout      time.Duration
-	Validate     func(context.Context) (SandboxToolCallValidation, error)
+	Scope           SandboxToolCallScope
+	Tool            string
+	Input           []byte
+	QueueTimeout    time.Duration
+	Timeout         time.Duration
+	ImmediateState  string
+	ImmediateResult []byte
+	Validate        func(context.Context) (SandboxToolCallValidation, error)
 }
 
 func (d *DB) SubmitSandboxToolCall(ctx context.Context, submission SandboxToolCallSubmission) (SandboxToolCall, error) {
@@ -51,7 +53,18 @@ func (d *DB) SubmitSandboxToolCall(ctx context.Context, submission SandboxToolCa
 			CreatedAt:        now,
 			UpdatedAt:        now,
 		}
-		if submission.Validate != nil {
+		if submission.ImmediateState != "" {
+			existing, exists, err := mapper.Find(ctx, scope)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return toolCallSubmissionResult(existing, submission, &result)
+			}
+			row.State = submission.ImmediateState
+			row.Result = submission.ImmediateResult
+			row.FinishedAt = &now
+		} else if submission.Validate != nil {
 			existing, exists, err := mapper.Find(ctx, scope)
 			if err != nil {
 				return err
@@ -618,4 +631,8 @@ func canonicalToolCallInput(input []byte) ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(value)
+}
+
+func (d *DB) CountActiveSandboxToolCalls(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string) (int64, error) {
+	return NewSandboxToolCallMapper(d.mapperDB).CountActive(ctx, organizationUUID, workspaceUUID, codeSessionUUID)
 }

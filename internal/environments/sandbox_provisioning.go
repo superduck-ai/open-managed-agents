@@ -30,19 +30,6 @@ func (r *Runner) startExternalWorker(ctx context.Context, run *runnerRun, env db
 			return err
 		}
 	}
-	if cloudEnvironment(env) && r.cfg.EnvironmentRunner.BrainSandboxPrewarm {
-		ctx = run.begin(ctx, "sandbox_prewarm")
-		code, found, loadErr := r.db.GetCodeSession(ctx, launch.CodeSessionID)
-		if loadErr != nil {
-			return loadErr
-		}
-		if !found {
-			return db.ErrNotFound
-		}
-		if _, _, err := r.ensureSessionSandbox(ctx, code, runnerTriggerPrewarm); err != nil {
-			return err
-		}
-	}
 	return r.finishManagedAgentRuntime(ctx, run, preparation.Session, *work, launch)
 }
 
@@ -59,6 +46,17 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 		}
 		recordSandboxEnsure(ctx, trigger, ensureOutcome, startedAt)
 	}()
+	r.CancelSessionSandboxQuiesce(code.UUID)
+	mu := r.quiesce.lock(code.UUID)
+	mu.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			mu.Unlock()
+		}
+	}
+	defer unlock()
 	ctx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 	work, err := r.db.GetLatestEnvironmentWorkForSession(ctx, code.WorkspaceUUID, code.EnvironmentExternalID, code.SessionUUID)
@@ -75,12 +73,14 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 		}
 		now := time.Now().UTC()
 		message := "provider sandbox not found"
+		_ = r.db.MarkPoolSandboxDestroyedByProviderID(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, *sandbox.ProviderSandboxID)
 		if err := r.db.UpdateEnvironmentSandboxState(ctx, sandbox.WorkspaceUUID, sandbox.ExternalID, "failed", sandbox.ProviderSandboxID, &message, &now); err != nil {
 			return db.EnvironmentSandbox{}, time.Time{}, err
 		}
 	} else if err != nil && !errors.Is(err, db.ErrNotFound) {
 		return db.EnvironmentSandbox{}, time.Time{}, err
 	}
+	unlock()
 	env, err := r.db.GetEnvironmentByUUID(ctx, work.WorkspaceUUID, work.EnvironmentUUID)
 	if err != nil {
 		return db.EnvironmentSandbox{}, time.Time{}, err
@@ -108,6 +108,10 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 	if created {
 		ensureOutcome = "created"
 	}
+	return r.waitForProvisionedSandbox(ctx, work, created)
+}
+
+func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.EnvironmentWork, created bool) (db.EnvironmentSandbox, time.Time, error) {
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -122,6 +126,10 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 			if created {
 				return sandbox, sandbox.CreatedAt, nil
 			}
+			renewedAt, err := r.renewSessionSandbox(ctx, sandbox)
+			return sandbox, renewedAt, err
+		}
+		if sandbox.State == "paused" && sandbox.ProviderSandboxID != nil {
 			renewedAt, err := r.renewSessionSandbox(ctx, sandbox)
 			return sandbox, renewedAt, err
 		}
@@ -142,12 +150,22 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 }
 
 func (r *Runner) renewSessionSandbox(ctx context.Context, sandbox db.EnvironmentSandbox) (time.Time, error) {
-	timeout := r.cfg.E2B.SandboxTimeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
+	timeout := r.sandboxTimeout()
 	renewedAt := time.Now()
-	return renewedAt, r.provider.SetTimeout(ctx, *sandbox.ProviderSandboxID, timeout)
+	if err := r.provider.SetTimeout(ctx, *sandbox.ProviderSandboxID, timeout); err != nil {
+		return time.Time{}, err
+	}
+	leaseExp := renewedAt.UTC().Add(timeout)
+	_, _, _ = r.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+		OrganizationUUID: sandbox.OrganizationUUID,
+		WorkspaceUUID:    sandbox.WorkspaceUUID,
+		SandboxUUID:      sandbox.UUID,
+		NextState:        "running",
+		NextPhase:        db.SandboxPhaseToolExecuting,
+		LeaseExpiresAt:   &leaseExp,
+		IncrementLease:   true,
+	})
+	return renewedAt, nil
 }
 
 type brainSandboxManagerPayload struct {

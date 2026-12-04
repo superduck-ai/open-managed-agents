@@ -11,6 +11,8 @@ import (
 
 type SandboxProvisioner interface {
 	EnsureSessionSandbox(context.Context, db.CodeSession) (db.EnvironmentSandbox, time.Time, error)
+	QuiesceSessionSandbox(context.Context, db.CodeSession) error
+	CancelSessionSandboxQuiesce(string)
 }
 
 type ensuredSandbox struct {
@@ -27,6 +29,7 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 	if h.service.sandboxProvisioner == nil {
 		return errSandboxUnavailable
 	}
+	h.service.sandboxProvisioner.CancelSessionSandboxQuiesce(session.UUID)
 	provisioning := h.sandboxEnsures.DoChan(session.UUID, func() (any, error) {
 		sandbox, timeoutAt, err := h.service.sandboxProvisioner.EnsureSessionSandbox(context.WithoutCancel(ctx), session)
 		return ensuredSandbox{sandbox: sandbox, timeoutAt: timeoutAt}, err
@@ -42,7 +45,7 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 	}
 	ensured, _ := outcome.Val.(ensuredSandbox)
 	sandbox := ensured.sandbox
-	if sandbox.ProviderSandboxID != nil && !ensured.timeoutAt.IsZero() {
+	if sandbox.ProviderSandboxID != nil && *sandbox.ProviderSandboxID != "" && !ensured.timeoutAt.IsZero() {
 		h.sandboxRenewals.record(*sandbox.ProviderSandboxID, ensured.timeoutAt, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
 	}
 	if renew {
@@ -51,4 +54,97 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 		}
 	}
 	return nil
+}
+
+func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.SandboxToolCallScope) {
+	if scope.CodeSessionID == "" {
+		return
+	}
+	sandbox, err := h.db.GetResumableEnvironmentSandboxForCodeSession(ctx, scope.CodeSessionID)
+	if err != nil {
+		return
+	}
+	leaseExp := time.Now().UTC().Add(h.cfg.E2B.SandboxTimeout)
+	var renewErr error
+	renewed := false
+	if sandbox.ProviderSandboxID != nil && !h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, time.Now(), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
+		if h.sandboxTimeoutExtender != nil && *sandbox.ProviderSandboxID != "" {
+			if err := h.sandboxTimeoutExtender.SetTimeout(ctx, *sandbox.ProviderSandboxID, h.cfg.E2B.SandboxTimeout); err != nil {
+				renewErr = err
+				h.logger.WarnContext(ctx, "extend sandbox lease for tool call", "code_session_id", scope.CodeSessionID, "sandbox_id", sandbox.ExternalID, "error", err)
+			} else {
+				h.sandboxRenewals.record(*sandbox.ProviderSandboxID, time.Now(), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+				renewed = true
+			}
+		}
+	}
+	if renewErr != nil {
+		return
+	}
+	transition := db.SandboxPhaseTransition{
+		OrganizationUUID: sandbox.OrganizationUUID,
+		WorkspaceUUID:    sandbox.WorkspaceUUID,
+		SandboxUUID:      sandbox.UUID,
+		NextState:        "running",
+		NextPhase:        db.SandboxPhaseToolExecuting,
+	}
+	if renewed {
+		transition.LeaseExpiresAt = &leaseExp
+		transition.IncrementLease = true
+	}
+	_, _, _ = h.db.TransitionSandboxPhase(ctx, transition)
+}
+
+func (h *Handler) notifySandboxToolCallReady(sandboxUUID string) {
+	if sandboxUUID == "" || h.service.sandboxProvisioner == nil {
+		return
+	}
+	notifier, ok := h.service.sandboxProvisioner.(interface{ NotifySandboxToolCallReady(string) })
+	if ok {
+		notifier.NotifySandboxToolCallReady(sandboxUUID)
+	}
+}
+
+func (h *Handler) scheduleSandboxQuiesceIfIdle(ctx context.Context, scope db.SandboxToolCallScope) {
+	if h.service.sandboxProvisioner == nil || scope.CodeSessionID == "" {
+		return
+	}
+	session, found, err := h.db.GetScopedCodeSession(ctx, scope.OrganizationUUID, scope.WorkspaceUUID, scope.CodeSessionID)
+	if err != nil || !found || !usesBrainClaimTransport(session) {
+		return
+	}
+	active, err := h.db.CountActiveSandboxToolCalls(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID)
+	if err != nil || active > 0 {
+		return
+	}
+	var runningSandbox *db.EnvironmentSandbox
+	fastQuiescer, hasFastQuiescer := h.service.sandboxProvisioner.(interface {
+		QuiesceRunningSandbox(context.Context, db.CodeSession, db.EnvironmentSandbox) error
+	})
+	immediatePause := hasFastQuiescer && h.cfg.SandboxLifecycle.IdlePauseEnabled && h.cfg.SandboxLifecycle.IdlePauseGrace == 0
+	if sandbox, sbErr := h.db.GetResumableEnvironmentSandboxForCodeSession(ctx, session.ExternalID); sbErr == nil && sandbox.State == "running" {
+		runningSandbox = &sandbox
+		if !immediatePause {
+			_, _, _ = h.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+				OrganizationUUID: sandbox.OrganizationUUID,
+				WorkspaceUUID:    sandbox.WorkspaceUUID,
+				SandboxUUID:      sandbox.UUID,
+				NextState:        "running",
+				NextPhase:        db.SandboxPhaseIdleRunning,
+			})
+		}
+	}
+	go func(code db.CodeSession, sandbox *db.EnvironmentSandbox) {
+		quiesceCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		var quiesceErr error
+		if immediatePause && sandbox != nil {
+			quiesceErr = fastQuiescer.QuiesceRunningSandbox(quiesceCtx, code, *sandbox)
+		} else {
+			quiesceErr = h.service.sandboxProvisioner.QuiesceSessionSandbox(quiesceCtx, code)
+		}
+		if quiesceErr != nil {
+			h.logger.WarnContext(quiesceCtx, "quiesce idle session sandbox", "code_session_id", code.ExternalID, "error", quiesceErr)
+		}
+	}(session, runningSandbox)
 }

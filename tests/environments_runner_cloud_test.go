@@ -1373,6 +1373,10 @@ func (p *recordingRunnerProvider) SetTimeout(context.Context, string, time.Durat
 	return nil
 }
 
+func (p *recordingRunnerProvider) Pause(context.Context, string) error {
+	return nil
+}
+
 func (p *recordingRunnerProvider) Kill(_ context.Context, sandboxID string) error {
 	p.kills = append(p.kills, sandboxID)
 	return nil

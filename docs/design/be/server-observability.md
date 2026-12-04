@@ -351,14 +351,20 @@ E2B 单次调用等更细的子 span 不要求带会话属性，在时间线里�
 | `oma.sandbox.provider.duration` | Float64Histogram | latency | `oma.operation`=`create`、`kill`、`set_timeout`、`write_file`、`file_exists`、`run_command`、`start_background_command`、`service_endpoint`；`oma.outcome`=`ok`、`not_found`、`error`、`canceled`、`timeout` | `E2BProvider` 各方法 |
 | `oma.code_session.activation.duration` | Float64Histogram | latency | `oma.outcome` | `ActivateManagedAgentCodeSession` |
 
-Runner 阶段名固定为：`claim`、`prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、`manager_install`（仅配置 Manager 制品时）、`packages`、
-`filestore`、`package_provision`（仅需要安装 Environment 软件包时）、`mark_running`、`code_session`、`manager_start`、`sandbox_tool_calls_ready`、`publish_runtime`、
-`sandbox_prewarm`、`brain_dispatch`。`manager_install`、`packages` 以及不需要现场安装软件包时的 `filestore` 是并行阶段：这些 span 同为 `oma.runner.run` 的子 span，时间相互重叠，各自记录 `oma.runner.stage.duration`；任一失败时 `oma.runner.run` 的 `oma.stage` 记为最先失败的阶段。各触发方式实际经过的阶段见 P8.2。
+Runner 阶段名固定为：`claim`、`prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、`manager_install`（仅配置 Manager 制品时）、`packages`、`filestore`、`package_provision`（仅需要安装 Environment 软件包时）、`mark_running`、`code_session`、`manager_start`、`sandbox_tool_calls_ready`、`publish_runtime`、`brain_dispatch`。`manager_install`、`packages` 以及不需要现场安装软件包时的 `filestore`（Brain 模式下含提前启动的 `manager_start`）并行执行，各自作为 `oma.runner.run` 的子 span 记录 `oma.runner.stage.duration`，任一失败时 `oma.runner.run` 的 `oma.stage` 记为最先失败的阶段。各触发方式实际经过的阶段见 P8.2。
 
 Manager 制品配置包含 `version` 时，`manager_install` 阶段也包含上传前的版本探测。复用已有版本会记录 Info 事件 `environment manager artifact reused`，字段为 `sandbox_id`、`manager_path`、`manager_version`、`required_manager_version`；不记录原始 stdout。未配置 `version` 时保留原制品安装行为。
 
 `oma.runner.trigger` 取值：`queue`（领取 queued Work）、`stale_recovery`（领取超时的 active/starting
-NATS Work）、`lazy_mcp`（首次工具调用触发沙箱创建）、`prewarm`（`brain_sandbox_prewarm` 开启时的预热）。
+NATS Work）、`lazy_mcp`（首次工具调用触发沙箱创建或热池领取）。
+
+沙箱存活归因与热池指标（`internal/environments`）：
+
+| 名称 | 类型 | 单位 | 属性 | 说明 |
+| --- | --- | --- | --- | --- |
+| `oma.sandbox.lifetime.ms` | Int64Counter | `ms` | `oma.sandbox.phase`=`preparing`、`tool_executing`、`port_serving`、`idle_running`、`paused`、`stopping` | 逐毫秒互斥完备的沙箱存活阶段耗时归因 |
+| `oma.sandbox.pool.acquisitions` | Int64Counter | `{sandbox}` | `oma.outcome`=`created`、`reused` | 多租户沙箱热池冷创建与复用命中计数 |
+| `oma.sandbox.pause.actions` | Int64Counter | `{pause}` | `oma.pause.reason`=`tool_quiescent`、`pool_return` | 工具空闲后触发的主动 Pause 与热池归还计数 |
 
 ### 6.4 模型代理（P4）
 
@@ -1051,14 +1057,12 @@ sequenceDiagram
 | 触发 | 根/子 | 经过的阶段 |
 | --- | --- | --- |
 | `queue`，沙箱模式 | 根 span，link 到 `environment_work.trace_parent` | `claim`、`prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、免现场装包时并行的 `manager_install`/`packages`/`filestore`，需要现场装包时并行的 `manager_install`/`packages` 后接 `package_provision`、`filestore`、`mark_running`、`code_session`、`manager_start`、`publish_runtime` |
-| `queue`，brain 模式 | 同上 | `claim`、`prepare`、`code_session`、`mark_running`、[`sandbox_prewarm`]、`publish_runtime`、`brain_dispatch` |
+| `queue`，brain 模式 | 同上 | `claim`、`prepare`、`code_session`、`mark_running`、`publish_runtime`、`brain_dispatch` |
 | `stale_recovery` | 根 span，link 到 Work 上保存的旧 `trace_parent` | 同 brain 模式；不记录 `oma.runner.queue_wait`，span 带 `oma.runner.trigger=stale_recovery`，同时输出恢复 Warn 日志 |
-| `lazy_mcp`、`prewarm` | 当前 span 的子 span（MCP 网关或 `sandbox_prewarm` 阶段） | `prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、免现场装包时并行的 `manager_install`/`packages`/`filestore`，需要现场装包时并行的 `manager_install`/`packages` 后接 `package_provision`、`filestore`、`mark_running`、`manager_start`、`sandbox_tool_calls_ready` |
+| `lazy_mcp` | 当前 span 的子 span（工具调用按需准备） | `prepare`、`sandbox_record`、`e2b_create`、`work_metadata`、免现场装包时并行的 `manager_install`/`packages`/`filestore`（含预启动 `manager_start`），需要现场装包时并行的 `manager_install`/`packages` 后接 `package_provision`、`filestore`、`mark_running`、`manager_start`、`sandbox_tool_calls_ready` |
 
 `queue_wait` 只对 `queue` 有意义：恢复领取的 Work 保留最初的 `queued_at`，直接计算会得到数小时的假值。
-预热在外层 run 的 `sandbox_prewarm` 阶段内产生一个 `prewarm` 子 run，两者按 `oma.runner.trigger`
-区分；子 run 只保留 span 与阶段耗时，不计入 `oma.runner.runs`/`oma.runner.run.duration`，避免同一 Work 被计数两次、
-预热耗时重复计入外层 run。另一个请求已在创建同一 Work 的沙箱时，
+另一个请求已在创建同一 Work 的沙箱时，
 `createEnvironmentSandbox` 返回未处理，`oma.sandbox.ensure.duration` 记为 `joined`。
 
 ### P8.3 新增指标

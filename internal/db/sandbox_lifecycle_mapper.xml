@@ -5,7 +5,16 @@
         COALESCE(cs.external_id, '') AS code_session_external_id,
         COALESCE(CAST(cs.uuid AS text), '') AS code_session_uuid,
         sandbox.uuid AS sandbox_uuid,
-        sandbox.provider_sandbox_id, sandbox.state, sandbox.stop_reason
+        sandbox.provider_sandbox_id, sandbox.state, sandbox.stop_reason,
+        CASE
+            WHEN sandbox.state = 'creating' THEN 'stale_creating'
+            WHEN s.deleted_at IS NOT NULL THEN 'session_deleted'
+            WHEN s.archived_at IS NOT NULL THEN 'session_archived'
+            WHEN s.status = 'terminated' THEN 'session_terminated'
+            WHEN work.state IN ('stopping', 'stopped') OR work.deleted_at IS NOT NULL THEN 'work_stopped'
+            WHEN cs.uuid IS NOT NULL AND (cs.status = 'terminated' OR cs.deleted_at IS NOT NULL) THEN 'code_session_terminated'
+            ELSE ''
+        END AS orphan_reason
     </sql>
     <sql id="targetTables">
         FROM environment_work work
@@ -32,9 +41,14 @@
         SELECT <include refid="targetColumns"/> <include refid="targetTables"/>
         WHERE sandbox.provider_sandbox_id IS NOT NULL
         <if test="after != ''">AND sandbox.uuid &gt; #{after}</if>
-        AND ((sandbox.state = 'stopping' AND sandbox.stop_reason IN ('idle_timeout', 'session_archived', 'session_deleted'))
+        AND (sandbox.state = 'stopping'
+            OR (sandbox.state = 'creating' AND sandbox.created_at &lt;= #{creatingCutoff})
+            OR (sandbox.state IN ('running', 'paused')
+                AND (s.deleted_at IS NOT NULL OR s.archived_at IS NOT NULL OR s.status = 'terminated'
+                    OR work.state IN ('stopping', 'stopped') OR work.deleted_at IS NOT NULL
+                    OR (cs.uuid IS NOT NULL AND (cs.status = 'terminated' OR cs.deleted_at IS NOT NULL))))
         <if test="reclaim">
-            OR (sandbox.state = 'running'
+            OR (sandbox.state IN ('running', 'paused')
                 AND cs.status = 'active' AND cs.deleted_at IS NULL
                 AND cs.worker_status = 'idle' AND cs.idle_since &lt;= #{cutoff}
                 AND NOT EXISTS (
@@ -73,7 +87,7 @@
         WHERE cs.uuid = #{codeSessionUUID}
             AND cs.status = 'active' AND cs.deleted_at IS NULL
             AND cs.worker_status = 'idle' AND cs.idle_since &lt;= #{cutoff}
- AND NOT EXISTS (SELECT 1 FROM sandbox_tool_calls tc WHERE tc.organization_uuid=cs.organization_uuid AND tc.workspace_uuid=cs.workspace_uuid AND tc.code_session_uuid=cs.uuid AND tc.state IN ('pending','dispatched','running','cancel_requested'))
+            AND NOT EXISTS (SELECT 1 FROM sandbox_tool_calls tc WHERE tc.organization_uuid=cs.organization_uuid AND tc.workspace_uuid=cs.workspace_uuid AND tc.code_session_uuid=cs.uuid AND tc.state IN ('pending','dispatched','running','cancel_requested'))
             AND (cs.port_last_access_at IS NULL OR cs.port_last_access_at &lt;= #{cutoff})
             AND EXISTS (SELECT 1 FROM sessions s JOIN environments env ON env.uuid = s.environment_uuid
                 AND env.organization_uuid = s.organization_uuid AND env.workspace_uuid = s.workspace_uuid
@@ -83,22 +97,89 @@
             AND EXISTS (SELECT 1 FROM environment_work work JOIN environment_sandboxes sandbox
                 ON sandbox.work_uuid = work.uuid AND sandbox.organization_uuid = work.organization_uuid
                 AND sandbox.workspace_uuid = work.workspace_uuid AND sandbox.environment_uuid = work.environment_uuid
-                WHERE sandbox.uuid = #{sandboxUUID} AND sandbox.state = 'running'
+                WHERE sandbox.uuid = #{sandboxUUID} AND sandbox.state IN ('running', 'paused')
                 AND work.organization_uuid = cs.organization_uuid AND work.workspace_uuid = cs.workspace_uuid
                 AND work.environment_uuid = cs.environment_uuid AND work.session_uuid = cs.session_uuid
                 AND work.state = 'active' AND work.deleted_at IS NULL)
     </update>
-    <update id="BeginStop">
-        UPDATE environment_sandboxes SET state = 'stopping', stop_reason = 'idle_timeout', updated_at = NOW()
+    <update id="BeginStop" result="rows">
+        UPDATE environment_sandboxes SET state = 'stopping', stop_reason = #{stopReason}, updated_at = NOW()
         WHERE organization_uuid = #{scope.OrganizationUUID} AND workspace_uuid = #{scope.WorkspaceUUID}
-            AND uuid = #{scope.SandboxUUID} AND state = 'running'
+            AND uuid = #{scope.SandboxUUID} AND state IN ('running', 'paused')
     </update>
+    <update id="BeginOrphanStop" result="rows">
+        UPDATE environment_sandboxes SET state = 'stopping', stop_reason = #{stopReason}, updated_at = NOW()
+        WHERE organization_uuid = #{scope.OrganizationUUID} AND workspace_uuid = #{scope.WorkspaceUUID}
+            AND uuid = #{scope.SandboxUUID} AND state IN ('creating', 'running', 'paused')
+    </update>
+    <sql id="phaseDeltaExpressions">
+        CASE WHEN sandbox.phase_state = 'preparing' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_preparing_ms,
+        CASE WHEN sandbox.phase_state = 'tool_executing' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_tool_executing_ms,
+        CASE WHEN sandbox.phase_state = 'port_serving' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_port_serving_ms,
+        CASE
+            WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= NOW()
+                THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (sandbox.lease_expires_at - sandbox.phase_started_at)) * 1000 AS bigint))
+            WHEN sandbox.phase_state = 'idle_running'
+                THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint))
+            ELSE 0
+        END AS delta_idle_running_ms,
+        CASE
+            WHEN sandbox.phase_state = 'paused'
+                THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint))
+            WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= NOW()
+                THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - GREATEST(sandbox.lease_expires_at, sandbox.phase_started_at))) * 1000 AS bigint))
+            ELSE 0
+        END AS delta_paused_ms,
+        CASE WHEN sandbox.phase_state = 'stopping' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_stopping_ms
+    </sql>
+    <sql id="applyPhaseDeltaColumns">
+        preparing_ms = sandbox.preparing_ms + targets.delta_preparing_ms,
+        tool_executing_ms = sandbox.tool_executing_ms + targets.delta_tool_executing_ms,
+        port_serving_ms = sandbox.port_serving_ms + targets.delta_port_serving_ms,
+        idle_running_ms = sandbox.idle_running_ms + targets.delta_idle_running_ms,
+        paused_ms = sandbox.paused_ms + targets.delta_paused_ms,
+        stopping_ms = sandbox.stopping_ms + targets.delta_stopping_ms,
+        phase_started_at = NOW(),
+        lease_expires_at = NULL
+    </sql>
+    <sql id="returningPhaseDeltas">
+        targets.delta_preparing_ms AS preparing_ms,
+        targets.delta_tool_executing_ms AS tool_executing_ms,
+        targets.delta_port_serving_ms AS port_serving_ms,
+        targets.delta_idle_running_ms AS idle_running_ms,
+        targets.delta_paused_ms AS paused_ms,
+        targets.delta_stopping_ms AS stopping_ms
+    </sql>
     <update id="FinishStop" result="rows">
-        UPDATE environment_sandboxes SET state = 'stopped', stopped_at = COALESCE(stopped_at, NOW()), updated_at = NOW()
+        UPDATE environment_sandboxes
+        SET state = 'stopped',
+            phase_state = 'terminal',
+            preparing_ms = preparing_ms + CASE WHEN phase_state = 'preparing' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - phase_started_at)) * 1000 AS bigint)) ELSE 0 END,
+            tool_executing_ms = tool_executing_ms + CASE WHEN phase_state = 'tool_executing' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - phase_started_at)) * 1000 AS bigint)) ELSE 0 END,
+            port_serving_ms = port_serving_ms + CASE WHEN phase_state = 'port_serving' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - phase_started_at)) * 1000 AS bigint)) ELSE 0 END,
+            idle_running_ms = idle_running_ms + CASE
+                WHEN phase_state = 'idle_running' AND lease_expires_at IS NOT NULL AND lease_expires_at &lt;= NOW()
+                    THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (lease_expires_at - phase_started_at)) * 1000 AS bigint))
+                WHEN phase_state = 'idle_running'
+                    THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - phase_started_at)) * 1000 AS bigint))
+                ELSE 0
+            END,
+            paused_ms = paused_ms + CASE
+                WHEN phase_state = 'paused'
+                    THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - phase_started_at)) * 1000 AS bigint))
+                WHEN phase_state = 'idle_running' AND lease_expires_at IS NOT NULL AND lease_expires_at &lt;= NOW()
+                    THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - GREATEST(lease_expires_at, phase_started_at))) * 1000 AS bigint))
+                ELSE 0
+            END,
+            stopping_ms = stopping_ms + CASE WHEN phase_state = 'stopping' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - phase_started_at)) * 1000 AS bigint)) ELSE 0 END,
+            phase_started_at = NOW(),
+            lease_expires_at = NULL,
+            stopped_at = COALESCE(stopped_at, NOW()),
+            updated_at = NOW()
         WHERE organization_uuid = #{scope.OrganizationUUID} AND workspace_uuid = #{scope.WorkspaceUUID}
-            AND uuid = #{scope.SandboxUUID} AND state = 'stopping' AND stop_reason IN ('idle_timeout', 'session_archived', 'session_deleted')
+            AND uuid = #{scope.SandboxUUID} AND state = 'stopping'
     </update>
-    <update id="BeginRemovalStop" result="exec">
+    <update id="BeginRemovalStop" result="returning" resultType="sandboxPhaseDeltaRow">
         WITH stopping_work AS (
             UPDATE environment_work work
             SET state = 'stopped', stop_requested_at = COALESCE(work.stop_requested_at, NOW()),
@@ -111,14 +192,63 @@
                 AND s.workspace_uuid = work.workspace_uuid AND (s.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL)
                 AND env.config-&gt;&gt;'type' = 'cloud'
             RETURNING work.uuid, s.deleted_at
+        ), targets AS (
+            SELECT sandbox.uuid,
+                stopping_work.deleted_at,
+                <include refid="phaseDeltaExpressions"/>
+            FROM environment_sandboxes sandbox
+            JOIN stopping_work ON sandbox.work_uuid = stopping_work.uuid
+            WHERE sandbox.organization_uuid = #{organizationUUID} AND sandbox.workspace_uuid = #{workspaceUUID}
+                AND sandbox.provider_sandbox_id IS NOT NULL AND sandbox.state &lt;&gt; 'stopped' AND sandbox.state &lt;&gt; 'failed'
+            FOR UPDATE OF sandbox
         )
         UPDATE environment_sandboxes sandbox
         SET state = 'stopping',
-            stop_reason = CASE WHEN stopping_work.deleted_at IS NOT NULL THEN 'session_deleted' ELSE 'session_archived' END,
+            phase_state = 'stopping',
+            stop_reason = CASE WHEN targets.deleted_at IS NOT NULL THEN 'session_deleted' ELSE 'session_archived' END,
+            <include refid="applyPhaseDeltaColumns"/>,
             updated_at = NOW()
-        FROM stopping_work
-        WHERE sandbox.organization_uuid = #{organizationUUID} AND sandbox.workspace_uuid = #{workspaceUUID}
-            AND sandbox.work_uuid = stopping_work.uuid
-            AND sandbox.provider_sandbox_id IS NOT NULL AND sandbox.state &lt;&gt; 'stopped'
+        FROM targets
+        WHERE sandbox.uuid = targets.uuid
+        RETURNING <include refid="returningPhaseDeltas"/>
+    </update>
+    <update id="BeginCodeSessionTerminationStop" result="returning" resultType="sandboxPhaseDeltaRow">
+        WITH terminated_work AS (
+            UPDATE environment_work work
+            SET state = 'stopped', stop_requested_at = COALESCE(work.stop_requested_at, NOW()),
+                stopped_at = COALESCE(work.stopped_at, NOW()), updated_at = NOW()
+            FROM code_sessions cs
+            JOIN environments env ON env.uuid = cs.environment_uuid
+                AND env.organization_uuid = cs.organization_uuid AND env.workspace_uuid = cs.workspace_uuid
+            WHERE cs.organization_uuid = #{organizationUUID}
+                AND cs.workspace_uuid = #{workspaceUUID}
+                AND cs.external_id = #{codeSessionExternalID}
+                AND cs.status = 'terminated'
+                AND work.organization_uuid = cs.organization_uuid
+                AND work.workspace_uuid = cs.workspace_uuid
+                AND work.environment_uuid = cs.environment_uuid
+                AND work.session_uuid = cs.session_uuid
+                AND env.config-&gt;&gt;'type' = 'cloud'
+            RETURNING work.uuid
+        ), targets AS (
+            SELECT sandbox.uuid,
+                <include refid="phaseDeltaExpressions"/>
+            FROM environment_sandboxes sandbox
+            JOIN terminated_work ON sandbox.work_uuid = terminated_work.uuid
+            WHERE sandbox.organization_uuid = #{organizationUUID}
+                AND sandbox.workspace_uuid = #{workspaceUUID}
+                AND sandbox.provider_sandbox_id IS NOT NULL
+                AND sandbox.state IN ('creating', 'running', 'paused')
+            FOR UPDATE OF sandbox
+        )
+        UPDATE environment_sandboxes sandbox
+        SET state = 'stopping',
+            phase_state = 'stopping',
+            stop_reason = COALESCE(sandbox.stop_reason, 'code_session_terminated'),
+            <include refid="applyPhaseDeltaColumns"/>,
+            updated_at = NOW()
+        FROM targets
+        WHERE sandbox.uuid = targets.uuid
+        RETURNING <include refid="returningPhaseDeltas"/>
     </update>
 </mapper>

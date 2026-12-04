@@ -206,4 +206,11 @@
  SELECT uuid FROM code_sessions WHERE organization_uuid=#{scope.OrganizationUUID} AND workspace_uuid=#{scope.WorkspaceUUID} AND external_id=#{scope.CodeSessionID} AND status='active' AND deleted_at IS NULL
  FOR SHARE
  </select>
+ <select id="CountActive" result="scalar" resultType="int64">
+ SELECT count(*) AS total FROM sandbox_tool_calls
+ WHERE organization_uuid = #{organizationUUID}
+   AND workspace_uuid = #{workspaceUUID}
+   AND code_session_uuid = #{codeSessionUUID}
+   AND state IN ('pending', 'dispatched', 'running', 'cancel_requested')
+ </select>
 </mapper>

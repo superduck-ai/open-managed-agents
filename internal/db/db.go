@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
@@ -51,9 +52,10 @@ var (
 )
 
 type DB struct {
-	pool              *pgxpool.Pool
-	mapperDB          *yourbatis.DB
-	runtimeUSDPerHour *big.Rat
+	pool                 *pgxpool.Pool
+	mapperDB             *yourbatis.DB
+	runtimeUSDPerHour    *big.Rat
+	sandboxPhaseObserver atomic.Pointer[func(context.Context, SandboxPhaseDelta)]
 }
 
 type APIKey struct {

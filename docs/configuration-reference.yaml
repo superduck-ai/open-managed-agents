@@ -138,7 +138,7 @@ e2b:
   debug: false
   template: managed-agent-sandbox
   request_timeout: 60s
-  sandbox_timeout: 30s
+  sandbox_timeout: 20s
   local_port_lookup: false
   local_service_host: ""
 
@@ -164,7 +164,6 @@ environment_runner:
     version: ""
   claude_path: /opt/claude-code/bin/claude
   agent_mode: ""
-  brain_sandbox_prewarm: false
   sandbox_mcp_port: 3001
   sandbox_mcp_path: /mcp
   # Extra hosts rewritten from SSH remotes to HTTPS (in addition to built-in github.com).
@@ -326,11 +325,16 @@ bootstrap:
   user_name: Local Admin
   api_key_external_id: api_key_default
 
-# Long-idle managed sandbox reclamation. Disable dry_run to delete sandbox local state.
+# Managed sandbox reclamation, active idle pause, and tenant-scoped warm pool.
 sandbox_lifecycle:
   enabled: true
-  dry_run: true
-  idle_timeout: 24h
+  dry_run: false
+  idle_timeout: 15m
+  idle_pause_enabled: true
+  idle_pause_grace: 0s
+  pool_enabled: true
+  pool_max_idle_per_env: 2
+  pool_idle_ttl: 30m
 
 # External access to HTTP ports inside cloud Session sandboxes via
 # session port URLs {port}-{label}.{domain_suffix}, where {port}-{label} is one DNS label.

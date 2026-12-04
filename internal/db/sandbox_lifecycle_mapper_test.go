@@ -16,7 +16,7 @@ func TestSandboxLifecycleMapperClaimBindsScopeAndIdleCutoff(t *testing.T) {
 		wantID: "SandboxLifecycleMapper.Claim", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"codeSessionUUID", "cutoff", "cutoff", "sandboxUUID"},
 		wantSQLFragments: []string{"current_worker_epoch = current_worker_epoch + 1",
-			"worker_status = 'idle'", "idle_since <= $2", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "sandbox.uuid = $4", "s.organization_uuid = cs.organization_uuid",
+			"worker_status = 'idle'", "idle_since <= $2", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "sandbox.uuid = $4", "sandbox.state IN ('running', 'paused')", "s.organization_uuid = cs.organization_uuid",
 			"env.config->>'type' = 'cloud'"},
 	})
 	values := make([]any, len(bound.Args))
@@ -29,12 +29,13 @@ func TestSandboxLifecycleMapperClaimBindsScopeAndIdleCutoff(t *testing.T) {
 }
 
 func TestSandboxLifecycleMapperRecentPortAccessBlocksIdleCandidates(t *testing.T) {
-	bound := buildSandboxLifecycleMapperListCandidates(yourbatis.DialectPostgres, time.Now(), "", 100, true)
+	now := time.Now()
+	bound := buildSandboxLifecycleMapperListCandidates(yourbatis.DialectPostgres, now, now.Add(-3*time.Minute), "", 100, true)
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"cutoff", "cutoff", "limit"},
-		wantSQLFragments:  []string{"cs.idle_since <= $1", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $2", "LIMIT $3"},
+		wantArgumentNames: []string{"creatingCutoff", "cutoff", "cutoff", "limit"},
+		wantSQLFragments:  []string{"sandbox.state = 'creating' AND sandbox.created_at <= $1", "cs.idle_since <= $2", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "LIMIT $4"},
 	})
 }
 
@@ -45,17 +46,18 @@ func TestSandboxLifecycleMapperDeletionTargetsImmutableTenantSandbox(t *testing.
 		bound:     buildSandboxLifecycleMapperFinishStop(yourbatis.DialectPostgres, scope),
 		wantID:    "SandboxLifecycleMapper.FinishStop", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.SandboxUUID"},
-		wantSQLFragments:  []string{"organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "state = 'stopping'", "stop_reason IN ('idle_timeout', 'session_archived', 'session_deleted')"},
+		wantSQLFragments:  []string{"organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "state = 'stopping'", "phase_state = 'terminal'"},
 	})
 }
 
-func TestSandboxLifecycleMapperDisabledSweepStillRepairsCommittedDeletion(t *testing.T) {
-	bound := buildSandboxLifecycleMapperListCandidates(yourbatis.DialectPostgres, time.Now(), "sandbox-cursor", 100, false)
+func TestSandboxLifecycleMapperDisabledSweepStillRepairsCommittedDeletionAndOrphans(t *testing.T) {
+	now := time.Now()
+	bound := buildSandboxLifecycleMapperListCandidates(yourbatis.DialectPostgres, now, now.Add(-3*time.Minute), "sandbox-cursor", 100, false)
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"after", "limit"},
-		wantSQLFragments:  []string{"sandbox.uuid > $1", "sandbox.state = 'stopping'", "LIMIT $2"},
+		wantArgumentNames: []string{"after", "creatingCutoff", "limit"},
+		wantSQLFragments:  []string{"sandbox.uuid > $1", "sandbox.state = 'stopping'", "sandbox.state = 'creating' AND sandbox.created_at <= $2", "work.state IN ('stopping', 'stopped')", "cs.status = 'terminated'", "LIMIT $3"},
 	})
 	if containsMapperSQL(bound.SQL, "cs.idle_since") {
 		t.Fatal("disabled sweep still selects new idle candidates")
@@ -63,16 +65,17 @@ func TestSandboxLifecycleMapperDisabledSweepStillRepairsCommittedDeletion(t *tes
 }
 
 func TestSandboxLifecycleMapperIdleSweepUsesWorkTenantScope(t *testing.T) {
-	bound := buildSandboxLifecycleMapperListCandidates(yourbatis.DialectPostgres, time.Now(), "sandbox-cursor", 100, true)
+	now := time.Now()
+	bound := buildSandboxLifecycleMapperListCandidates(yourbatis.DialectPostgres, now, now.Add(-3*time.Minute), "sandbox-cursor", 100, true)
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"after", "cutoff", "cutoff", "limit"},
-		wantSQLFragments:  []string{"sandbox.uuid > $1", "cs.idle_since <= $2", "tc.organization_uuid = work.organization_uuid", "tc.workspace_uuid = work.workspace_uuid", "tc.code_session_uuid = cs.uuid", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "LIMIT $4"},
+		wantArgumentNames: []string{"after", "creatingCutoff", "cutoff", "cutoff", "limit"},
+		wantSQLFragments:  []string{"sandbox.uuid > $1", "sandbox.created_at <= $2", "cs.idle_since <= $3", "tc.organization_uuid = work.organization_uuid", "tc.workspace_uuid = work.workspace_uuid", "tc.code_session_uuid = cs.uuid", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $4", "LIMIT $5"},
 	})
 }
 
-func TestSandboxReclamationRecoveryWithoutProviderIDOnlyTargetsReclaimed(t *testing.T) {
+func TestSandboxReclamationRecoveryWithoutProviderIDOnlyTargetsReclaimedOrPoolReturned(t *testing.T) {
 	bound := buildEnvironmentSandboxMapperScheduleRecoveryForCodeSession(yourbatis.DialectPostgres, environmentSandboxRecoveryParams{
 		CodeSessionExternalID: "code-session", LastError: "reclaimed",
 	})
@@ -81,11 +84,11 @@ func TestSandboxReclamationRecoveryWithoutProviderIDOnlyTargetsReclaimed(t *test
 		wantID: "EnvironmentSandboxMapper.ScheduleRecoveryForCodeSession", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames:          []string{"params.CodeSessionExternalID", "params.LastError", "params.TraceParent"},
 		wantSensitiveArgumentNames: []string{"params.LastError"},
-		wantSQLFragments: []string{"sandbox.state = 'stopped'", "sandbox.stop_reason = 'idle_timeout'",
+		wantSQLFragments: []string{"sandbox.state = 'stopped'", "sandbox.stop_reason IN ('idle_timeout', 'pool_returned')",
 			"code_session.idle_since IS NULL", "s.archived_at IS NULL", "code_session.external_id = $1"},
 	})
-	if containsMapperSQL(bound.SQL, "sandbox.state = 'running'") {
-		t.Fatal("empty provider ID allows recovery of a running sandbox")
+	if containsMapperSQL(bound.SQL, "sandbox.state IN ('running', 'paused')") {
+		t.Fatal("empty provider ID allows recovery of a live sandbox")
 	}
 }
 
@@ -106,8 +109,24 @@ func TestSandboxLifecycleMapperArchiveStopBindsTenantAndSession(t *testing.T) {
 		wantID:    "SandboxLifecycleMapper.BeginRemovalStop", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sessionUUID", "organizationUUID", "workspaceUUID"},
 		wantSQLFragments: []string{"work.organization_uuid = $1", "work.workspace_uuid = $2", "work.session_uuid = $3",
-			"s.archived_at IS NOT NULL", "env.config->>'type' = 'cloud'", "state = 'stopped'", "stop_reason = CASE WHEN stopping_work.deleted_at IS NOT NULL THEN 'session_deleted' ELSE 'session_archived' END",
+			"s.archived_at IS NOT NULL", "env.config->>'type' = 'cloud'", "state = 'stopped'", "phase_state = 'stopping'",
+			"stop_reason = CASE WHEN targets.deleted_at IS NOT NULL THEN 'session_deleted' ELSE 'session_archived' END",
 			"provider_sandbox_id IS NOT NULL", "state <> 'stopped'"},
+	})
+}
+
+func TestEnvironmentSandboxMapperUpdateStateGuardsDeletedAndArchivedSessions(t *testing.T) {
+	bound := buildEnvironmentSandboxMapperUpdateState(yourbatis.DialectPostgres, environmentSandboxStateParams{
+		WorkspaceUUID: "workspace", ExternalID: "envsbx_1", State: "running",
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:                  environmentSandboxMapperUpdateStateStatement,
+		bound:                      bound,
+		wantID:                     "EnvironmentSandboxMapper.UpdateState",
+		wantKind:                   yourbatis.StatementUpdate,
+		wantArgumentNames:          []string{"params.WorkspaceUUID", "params.ExternalID", "params.State", "params.StopReason", "params.ProviderSandboxID", "params.LastError", "params.StoppedAt"},
+		wantSensitiveArgumentNames: []string{"params.LastError"},
+		wantSQLFragments:           []string{"s.deleted_at IS NOT NULL", "s.archived_at IS NOT NULL", "'session_deleted'", "'session_archived'", "'pool_returned'"},
 	})
 }
 

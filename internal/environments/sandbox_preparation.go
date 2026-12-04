@@ -15,10 +15,7 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 		return nil, nil, err
 	}
 	preparationCtx, cancelPreparation := context.WithDeadline(ctx, record.CreatedAt.Add(sandboxPreparationMaxAge))
-	ttl := r.cfg.E2B.SandboxTimeout
-	if ttl <= 0 {
-		ttl = 30 * time.Second
-	}
+	ttl := r.sandboxTimeout()
 	leaseStarted := false
 	leaseCtx, stopLease, err := keepSandboxPreparationLease(preparationCtx, ttl, func(renewCtx context.Context) error {
 		if err := r.checkSandboxPreparation(renewCtx, record, work, providerID); err != nil {

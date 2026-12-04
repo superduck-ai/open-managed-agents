@@ -261,8 +261,7 @@ func (r *Runner) runClaimedWork(ctx context.Context, run *runnerRun, work *db.En
 }
 
 type prebuiltSandboxInputs struct {
-	rcloneLaunch  *rcloneFilestoreLaunch
-	managerLaunch *managedAgentRuntimeLaunch
+	rcloneLaunch *rcloneFilestoreLaunch
 }
 
 type reuseTiming struct {
@@ -305,9 +304,6 @@ func (r *Runner) logPoolReuseTiming(ctx context.Context, sandboxID string, timin
 
 func (r *Runner) prebuildBrainSandboxInputs(
 	ctx context.Context,
-	run *runnerRun,
-	env db.Environment,
-	work db.EnvironmentWork,
 	sandboxUUID string,
 	preparation *managedAgentLaunchPreparation,
 	existingLaunch *managedAgentRuntimeLaunch,
@@ -319,13 +315,8 @@ func (r *Runner) prebuildBrainSandboxInputs(
 	if err != nil {
 		return prebuiltSandboxInputs{}, fmt.Errorf("prepare rclone-filestore launch: %w", err)
 	}
-	managerLaunch, err := r.prepareSandboxRuntimeLaunch(ctx, run, env, work, *preparation, existingLaunch, sandboxUUID)
-	if err != nil {
-		return prebuiltSandboxInputs{}, fmt.Errorf("create managed-agent runtime launch: %w", err)
-	}
 	return prebuiltSandboxInputs{
-		rcloneLaunch:  &rcloneLaunch,
-		managerLaunch: &managerLaunch,
+		rcloneLaunch: &rcloneLaunch,
 	}, nil
 }
 
@@ -386,7 +377,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 		return db.EnvironmentSandbox{}, time.Time{}, false, nil
 	}
 
-	prebuilt, err := r.prebuildBrainSandboxInputs(ctx, run, env, *work, record.UUID, preparation, existingLaunch)
+	prebuilt, err := r.prebuildBrainSandboxInputs(ctx, record.UUID, preparation, existingLaunch)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, "", err)
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
@@ -662,16 +653,11 @@ func (r *Runner) prepareSandboxRuntime(
 		workSnapshot := *work
 		startManager = func(stageCtx context.Context) error {
 			t0 := time.Now()
-			if prebuilt.managerLaunch != nil {
-				launchCopy := *prebuilt.managerLaunch
-				prestartLaunch = &launchCopy
-			} else {
-				prepared, launchErr := r.prepareSandboxRuntimeLaunch(stageCtx, run, env, workSnapshot, *preparation, existingLaunch, record.UUID)
-				if launchErr != nil {
-					return fmt.Errorf("create managed-agent runtime launch: %w", launchErr)
-				}
-				prestartLaunch = &prepared
+			prepared, launchErr := r.prepareSandboxRuntimeLaunch(stageCtx, run, env, workSnapshot, *preparation, existingLaunch, record.UUID)
+			if launchErr != nil {
+				return fmt.Errorf("create managed-agent runtime launch: %w", launchErr)
 			}
+			prestartLaunch = &prepared
 			stageErr := r.startPrelaunchedEnvironmentManager(stageCtx, runtimeCtx, providerSandboxID, prestartLaunch)
 			if timing != nil {
 				timing.mgrMs = time.Since(t0).Milliseconds()

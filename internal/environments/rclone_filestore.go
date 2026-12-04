@@ -167,12 +167,12 @@ func rcloneConfigCleanupCommand() string {
 }
 
 func rcloneWaitAndCleanupCommand(timeout time.Duration) string {
-	maxChecks := int(timeout / (10 * time.Millisecond))
+	maxChecks := int(timeout / (5 * time.Millisecond))
 	if maxChecks < 1 {
 		maxChecks = 1
 	}
 	return fmt.Sprintf(
-		"i=0; while [ ! -f %s ]; do i=$((i+1)); if [ \"$i\" -gt %d ]; then exit %d; fi; sleep 0.01; done; rm -f %s || exit %d",
+		"i=0; while [ ! -f %s ]; do i=$((i+1)); if [ \"$i\" -gt %d ]; then exit %d; fi; sleep 0.005; done; rm -f %s || exit %d",
 		shellQuote(rcloneReadyPath),
 		maxChecks,
 		rcloneWaitReadyTimeoutExit,

@@ -109,8 +109,40 @@ RETURNING <include refid="columns"/>
         <foreach collection="externalIDs" item="externalID" open="(" separator="," close=")">#{externalID}</foreach>
     </select>
 
+    <sql id="columnsWithoutActivity">
+        uuid,
+        external_id,
+        organization_uuid,
+        workspace_uuid,
+        created_by_api_key_uuid,
+        environment_uuid,
+        environment_external_id,
+        agent_uuid,
+        agent_external_id,
+        agent_version,
+        agent_snapshot,
+        deployment_uuid,
+        deployment_external_id,
+        title,
+        metadata - '_oma_runtime_user_uuid' AS metadata,
+        metadata->>'_oma_runtime_user_uuid' AS runtime_user_uuid,
+        vault_ids,
+        status,
+        budget,
+        budget_reached_at,
+        budget_removed_at,
+        usage,
+        stats,
+        CAST('{}' AS jsonb) AS activity,
+        outcome_evaluations,
+        created_at,
+        updated_at,
+        archived_at,
+        deleted_at
+    </sql>
+
     <select id="FindByUUID" resultType="sessionRow">
-        SELECT <include refid="columns"/>
+        SELECT <include refid="columnsWithoutActivity"/>
         FROM sessions
         WHERE workspace_uuid = #{workspaceUUID}
         AND uuid = #{sessionUUID}

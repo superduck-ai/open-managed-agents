@@ -151,9 +151,10 @@ func NewRunner(deps RunnerDependencies) (*Runner, error) {
 
 func (r *Runner) Start(ctx context.Context) func() {
 	ctx, cancel := context.WithCancel(ctx)
+	stopPoolSub := r.startPoolReturnSubscription()
 	r.managerArtifacts.Preload(ctx)
 	if !r.cfg.EnvironmentRunner.Enabled {
-		return func() { cancel(); r.managerArtifacts.Wait() }
+		return func() { cancel(); stopPoolSub(); r.managerArtifacts.Wait() }
 	}
 	var workers sync.WaitGroup
 	concurrency := r.cfg.EnvironmentRunner.Concurrency
@@ -164,7 +165,7 @@ func (r *Runner) Start(ctx context.Context) func() {
 		workerID := fmt.Sprintf("environment-runner-%d", i+1)
 		workers.Go(func() { r.loop(ctx, workerID) })
 	}
-	return func() { cancel(); workers.Wait(); r.managerArtifacts.Wait() }
+	return func() { cancel(); stopPoolSub(); workers.Wait(); r.managerArtifacts.Wait() }
 }
 
 // loop 持续领取并处理排队中的 Environment Work，直到服务通过 ctx 通知它退出。

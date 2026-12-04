@@ -462,3 +462,76 @@ func TestNotifySandboxToolCallReadyCrossPodNATS(t *testing.T) {
 		t.Fatal("expected cross-pod NATS wakeup for sandbox ready")
 	}
 }
+
+func TestNotifyPoolReturnedCrossPodNATS(t *testing.T) {
+	srv, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatalf("nats server: %v", err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats did not become ready")
+	}
+	pubConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("nats connect pub: %v", err)
+	}
+	defer pubConn.Close()
+	subConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("nats connect sub: %v", err)
+	}
+	defer subConn.Close()
+
+	key := db.SandboxPoolKey{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	}
+	podA := &Runner{notifications: subConn}
+	podB := &Runner{notifications: pubConn}
+	stopSub := podA.startPoolReturnSubscription()
+	defer stopSub()
+	_ = subConn.Flush()
+
+	done := make(chan bool, 1)
+	var polls atomic.Int32
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		_, hit, _, _ := podA.poolNotifier.acquireOrClaimCreateWithPool(
+			ctx,
+			key,
+			1,
+			1,
+			1,
+			func() (int, error) { return 1, nil },
+			func() (db.SandboxPoolEntry, bool, error) {
+				if polls.Add(1) >= 2 {
+					return db.SandboxPoolEntry{UUID: "entry-1", ProviderSandboxID: "prov-1"}, true, nil
+				}
+				return db.SandboxPoolEntry{}, false, nil
+			},
+			func() (db.SandboxPoolEntry, bool, error) { return db.SandboxPoolEntry{}, false, nil },
+			nil,
+		)
+		done <- hit
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for !podA.poolNotifier.HasWaiters(key) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	podB.notifyPoolReturned(key)
+	select {
+	case hit := <-done:
+		if !hit {
+			t.Fatal("expected waiter to acquire returned sandbox after cross-pod NATS notify")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected cross-pod NATS pool return wakeup")
+	}
+}

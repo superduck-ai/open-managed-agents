@@ -2,10 +2,12 @@ package environments
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
@@ -133,13 +135,9 @@ const poolBaselineFilePath = "/run/oma-pool-baseline.sha256"
 
 func poolBaselineDigestSnippet() string {
 	return "{\n" +
-		"  if [ -f /var/lib/dpkg/status ]; then sha256sum /var/lib/dpkg/status; fi\n" +
-		"  for dir in /usr/local/bin /opt/env-runner; do\n" +
-		"    if [ -d \"$dir\" ]; then find \"$dir\" -maxdepth 2 -printf '%p|%y|%s|%T@\\n' 2>/dev/null | LC_ALL=C sort; fi\n" +
-		"  done\n" +
-		"  for dir in /usr/local/lib /usr/lib/node_modules /usr/lib/python3/dist-packages; do\n" +
-		"    if [ -d \"$dir\" ]; then find \"$dir\" -maxdepth 1 -printf '%p|%y|%s|%T@\\n' 2>/dev/null | LC_ALL=C sort; fi\n" +
-		"  done\n" +
+		"  if [ -f /var/lib/dpkg/status ]; then stat -c '%s|%Y|%Z' /var/lib/dpkg/status; fi\n" +
+		"  { find /usr/local/bin /opt/env-runner -maxdepth 2 -printf '%p|%y|%s|%T@\\n' 2>/dev/null || true; } | LC_ALL=C sort\n" +
+		"  { find /usr/local/lib /usr/lib/node_modules /usr/lib/python3/dist-packages -maxdepth 1 -printf '%p|%y|%s|%T@\\n' 2>/dev/null || true; } | LC_ALL=C sort\n" +
 		"} | sha256sum | cut -d ' ' -f 1"
 }
 
@@ -186,7 +184,7 @@ func sandboxSanitizeCommand() string {
 		"    done\n" +
 		"    [ -n \"$alive\" ] || return 0\n" +
 		"    pids=\"$alive\"\n" +
-		"    sleep 0.02\n" +
+		"    sleep 0.005\n" +
 		"  done\n" +
 		"  return 1\n" +
 		"}\n" +
@@ -267,7 +265,7 @@ func sandboxSanitizeCommand() string {
 		"    if ! mountpoint -q \"$target\" 2>/dev/null; then\n" +
 		"      return 0\n" +
 		"    fi\n" +
-		"    sleep 0.02\n" +
+		"    sleep 0.005\n" +
 		"  done\n" +
 		"  printf 'unmount_strict failed: %s\\n' \"$target\" >&2\n" +
 		"  return 1\n" +
@@ -1080,10 +1078,69 @@ const (
 	sandboxToolCallReadySubjectPrefix = "oma.sbx."
 	sandboxToolCallReadySubjectSuffix = ".ready"
 	sandboxToolCallReadyFlushTimeout  = 2 * time.Second
+	sandboxPoolReturnedSubject        = "oma.pool.returned"
 )
 
 func sandboxToolCallReadySubject(sandboxUUID string) string {
 	return sandboxToolCallReadySubjectPrefix + sandboxUUID + sandboxToolCallReadySubjectSuffix
+}
+
+type sandboxPoolReturnEvent struct {
+	OrganizationUUID  string `json:"organization_uuid"`
+	WorkspaceUUID     string `json:"workspace_uuid"`
+	EnvironmentUUID   string `json:"environment_uuid"`
+	Template          string `json:"template"`
+	NetworkPolicyHash string `json:"network_policy_hash"`
+}
+
+func (r *Runner) startPoolReturnSubscription() func() {
+	if r == nil || r.notifications == nil {
+		return func() {}
+	}
+	sub, err := r.notifications.Subscribe(sandboxPoolReturnedSubject, func(msg *nats.Msg) {
+		var event sandboxPoolReturnEvent
+		if json.Unmarshal(msg.Data, &event) != nil || event.EnvironmentUUID == "" {
+			return
+		}
+		key := db.SandboxPoolKey{
+			OrganizationUUID:  event.OrganizationUUID,
+			WorkspaceUUID:     event.WorkspaceUUID,
+			EnvironmentUUID:   event.EnvironmentUUID,
+			Template:          event.Template,
+			NetworkPolicyHash: event.NetworkPolicyHash,
+		}
+		r.poolNotifier.InvalidateLiveCache(key)
+		r.poolNotifier.NotifyReturned(key)
+	})
+	if err != nil || sub == nil {
+		return func() {}
+	}
+	return func() {
+		_ = sub.Unsubscribe()
+	}
+}
+
+func (r *Runner) notifyPoolReturned(key db.SandboxPoolKey) {
+	if r == nil {
+		return
+	}
+	r.poolNotifier.NotifyReturned(key)
+	if r.notifications == nil {
+		return
+	}
+	payload, err := json.Marshal(sandboxPoolReturnEvent{
+		OrganizationUUID:  key.OrganizationUUID,
+		WorkspaceUUID:     key.WorkspaceUUID,
+		EnvironmentUUID:   key.EnvironmentUUID,
+		Template:          key.Template,
+		NetworkPolicyHash: key.NetworkPolicyHash,
+	})
+	if err != nil {
+		return
+	}
+	if err := r.notifications.Publish(sandboxPoolReturnedSubject, payload); err != nil && r.logger != nil {
+		r.logger.Warn("sandbox pool return notification failed", "environment_id", key.EnvironmentUUID, "error", err)
+	}
 }
 
 func (r *Runner) NotifySandboxToolCallReady(sandboxUUID string) {
@@ -1187,8 +1244,8 @@ func (r *Runner) pauseSessionSandbox(ctx context.Context, sandbox db.Environment
 		return nil
 	}
 	recordSandboxPauseAction(ctx, reason)
-	if hasPoolKey && r.poolNotifier.HasWaiters(poolKey) {
-		r.poolNotifier.NotifyReturned(poolKey)
+	if hasPoolKey {
+		r.notifyPoolReturned(poolKey)
 	}
 	return nil
 }
@@ -1319,7 +1376,7 @@ func (r *Runner) finishSanitizedSandboxToPool(ctx context.Context, sandbox db.En
 		r.destroyDirtyPoolSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
 		return false, nil
 	}
-	r.poolNotifier.NotifyReturned(db.SandboxPoolKey{
+	r.notifyPoolReturned(db.SandboxPoolKey{
 		OrganizationUUID:  released.OrganizationUUID,
 		WorkspaceUUID:     released.WorkspaceUUID,
 		EnvironmentUUID:   released.EnvironmentUUID,
@@ -1409,7 +1466,7 @@ func (r *Runner) destroyPoolSandboxAndSettle(ctx context.Context, sandbox db.Env
 	}
 	if hasPoolKey {
 		r.poolNotifier.InvalidateLiveCache(poolKey)
-		r.poolNotifier.NotifyReturned(poolKey)
+		r.notifyPoolReturned(poolKey)
 	}
 }
 
@@ -1425,7 +1482,7 @@ func (r *Runner) destroyDirtyPoolSandbox(ctx context.Context, organizationUUID, 
 	}
 	if hasPoolKey {
 		r.poolNotifier.InvalidateLiveCache(poolKey)
-		r.poolNotifier.NotifyReturned(poolKey)
+		r.notifyPoolReturned(poolKey)
 	}
 }
 

@@ -535,3 +535,37 @@ func TestNotifyPoolReturnedCrossPodNATS(t *testing.T) {
 		t.Fatal("expected cross-pod NATS pool return wakeup")
 	}
 }
+
+func TestCachedHasPendingDoesNotNegativeCache(t *testing.T) {
+	var coord SandboxPoolCoordinator
+	key := db.SandboxPoolKey{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	}
+
+	var calls atomic.Int32
+	if coord.cachedHasPending(key, func() (int, error) {
+		calls.Add(1)
+		return 0, nil
+	}) {
+		t.Fatal("first cachedHasPending() = true, want false")
+	}
+	if !coord.cachedHasPending(key, func() (int, error) {
+		calls.Add(1)
+		return 2, nil
+	}) {
+		t.Fatal("second cachedHasPending() = false, want true without negative cache")
+	}
+	if !coord.cachedHasPending(key, func() (int, error) {
+		calls.Add(1)
+		return 0, nil
+	}) {
+		t.Fatal("third cachedHasPending() = false, want positive cache hit")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("countPending calls = %d, want 2", got)
+	}
+}

@@ -316,7 +316,7 @@ const (
 	poolWaitMaxInterval          = 1500 * time.Millisecond
 	poolFollowerWaitInterval     = 2 * time.Second
 	poolLiveCacheTTL             = 500 * time.Millisecond
-	poolPendingCacheTTL          = 500 * time.Millisecond
+	poolPendingCacheTTL          = 200 * time.Millisecond
 	poolStealMissCooldown        = 500 * time.Millisecond
 	poolCreateFailureBackoff     = 2 * time.Second
 	poolCrossPodWarmLease        = 10 * time.Second
@@ -493,13 +493,16 @@ func (c *SandboxPoolCoordinator) cachedHasPending(key db.SandboxPoolKey, countPe
 	if err != nil {
 		return false
 	}
-	c.mu.Lock()
-	if c.pendingCache == nil {
-		c.pendingCache = make(map[db.SandboxPoolKey]poolCountCacheEntry)
+	if count > 0 {
+		c.mu.Lock()
+		if c.pendingCache == nil {
+			c.pendingCache = make(map[db.SandboxPoolKey]poolCountCacheEntry)
+		}
+		c.pendingCache[key] = poolCountCacheEntry{count: count, expiresAt: time.Now().Add(poolPendingCacheTTL)}
+		c.mu.Unlock()
+		return true
 	}
-	c.pendingCache[key] = poolCountCacheEntry{count: count, expiresAt: time.Now().Add(poolPendingCacheTTL)}
-	c.mu.Unlock()
-	return count > 0
+	return false
 }
 
 func (c *SandboxPoolCoordinator) TryClaimHandoffSlot(key db.SandboxPoolKey) (func(), bool) {
@@ -1392,9 +1395,11 @@ func (r *Runner) finishSanitizedSandboxToPool(ctx context.Context, sandbox db.En
 		}
 	} else {
 		warmLease := min(r.sandboxTimeout(), poolCrossPodWarmLease)
-		if err := r.provider.SetTimeout(ctx, providerID, warmLease); err != nil {
-			r.destroyDirtyPoolSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
-			return false, nil
+		if sandbox.LeaseExpiresAt == nil || time.Until(*sandbox.LeaseExpiresAt) < warmLease {
+			if err := r.provider.SetTimeout(ctx, providerID, warmLease); err != nil {
+				r.destroyDirtyPoolSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
+				return false, nil
+			}
 		}
 	}
 	maxIdle := r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv

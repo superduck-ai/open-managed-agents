@@ -18,6 +18,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 
 	e2b "github.com/superduck-ai/e2b-go-sdk"
+	"golang.org/x/sync/singleflight"
 )
 
 type Resolution struct {
@@ -63,6 +64,7 @@ type E2BProvider struct {
 	packageHosts []string
 	serviceHosts serviceHostCache
 	handles      sandboxHandleCache
+	connects     singleflight.Group
 }
 
 const defaultSandboxTimeout = 20 * time.Second
@@ -170,6 +172,7 @@ func (p *E2BProvider) Pause(ctx context.Context, sandboxID string) (err error) {
 		return nil
 	}
 	p.handles.evict(sandboxID)
+	p.connects.Forget(sandboxID)
 	_, err = e2b.Pause(ctx, sandboxID, p.apiOpts())
 	return classifySandboxError(err)
 }
@@ -181,6 +184,7 @@ func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
 		return nil
 	}
 	p.handles.evict(sandboxID)
+	p.connects.Forget(sandboxID)
 	_, err = e2b.Kill(ctx, sandboxID, p.apiOpts())
 	return err
 }
@@ -229,15 +233,15 @@ func classifySandboxError(err error) error {
 	return err
 }
 
-func (p *E2BProvider) WriteFile(ctx context.Context, sandboxID string, filePath string, data []byte) error {
-	return p.writeFile(ctx, sandboxID, filePath, bytes.NewReader(data), nil)
+func isSandboxNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var notFound *e2b.SandboxNotFoundError
+	return errors.As(err, &notFound) || errors.Is(err, sandboxruntime.ErrSandboxNotFound)
 }
 
-func (p *E2BProvider) WriteFileFrom(ctx context.Context, sandboxID string, filePath string, reader io.Reader) error {
-	return p.writeFile(ctx, sandboxID, filePath, reader, &e2b.FilesystemWriteOpts{UseOctetStream: true})
-}
-
-func (p *E2BProvider) writeFile(ctx context.Context, sandboxID string, filePath string, reader io.Reader, opts *e2b.FilesystemWriteOpts) (err error) {
+func (p *E2BProvider) WriteFile(ctx context.Context, sandboxID string, filePath string, data []byte) (err error) {
 	ctx, finish := observeProviderCall(ctx, "write_file", sandboxID)
 	defer func() { finish(err) }()
 	if strings.TrimSpace(sandboxID) == "" {
@@ -246,7 +250,35 @@ func (p *E2BProvider) writeFile(ctx context.Context, sandboxID string, filePath 
 	if strings.TrimSpace(filePath) == "" {
 		return errors.New("sandbox file path is required")
 	}
-	sandbox, err := p.connect(ctx, sandboxID)
+	err = p.writeFileOnce(ctx, sandboxID, filePath, bytes.NewReader(data), nil, false)
+	if err != nil && ctx.Err() == nil && !isSandboxNotFoundError(err) {
+		err = p.writeFileOnce(ctx, sandboxID, filePath, bytes.NewReader(data), nil, true)
+	}
+	return err
+}
+
+func (p *E2BProvider) WriteFileFrom(ctx context.Context, sandboxID string, filePath string, reader io.Reader) (err error) {
+	ctx, finish := observeProviderCall(ctx, "write_file", sandboxID)
+	defer func() { finish(err) }()
+	if strings.TrimSpace(sandboxID) == "" {
+		return errors.New("sandbox id is required")
+	}
+	if strings.TrimSpace(filePath) == "" {
+		return errors.New("sandbox file path is required")
+	}
+	return p.writeFileOnce(ctx, sandboxID, filePath, reader, &e2b.FilesystemWriteOpts{UseOctetStream: true}, false)
+}
+
+func (p *E2BProvider) writeFileOnce(ctx context.Context, sandboxID string, filePath string, reader io.Reader, opts *e2b.FilesystemWriteOpts, fresh bool) error {
+	var (
+		sandbox *e2b.Sandbox
+		err     error
+	)
+	if fresh {
+		sandbox, err = p.connectFresh(ctx, sandboxID)
+	} else {
+		sandbox, err = p.connect(ctx, sandboxID)
+	}
 	if err != nil {
 		return err
 	}
@@ -589,29 +621,47 @@ func (p *E2BProvider) connect(ctx context.Context, sandboxID string) (*e2b.Sandb
 }
 
 func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string) (*e2b.Sandbox, error) {
-	timeout := p.sandboxTimeout()
-	timeoutMs := int(timeout / time.Millisecond)
-	sandbox, err := e2b.Connect(ctx, sandboxID, &e2b.SandboxConnectOpts{
-		ConnectionOpts: ConnectionOptsFromConfig(p.cfg),
-		TimeoutMs:      &timeoutMs,
+	resultCh := p.connects.DoChan(sandboxID, func() (any, error) {
+		connectTimeout := p.cfg.RequestTimeout
+		if connectTimeout <= 0 {
+			connectTimeout = 15 * time.Second
+		}
+		connectCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), connectTimeout)
+		defer cancel()
+		timeout := p.sandboxTimeout()
+		timeoutMs := int(timeout / time.Millisecond)
+		sandbox, err := e2b.Connect(connectCtx, sandboxID, &e2b.SandboxConnectOpts{
+			ConnectionOpts: ConnectionOptsFromConfig(p.cfg),
+			TimeoutMs:      &timeoutMs,
+		})
+		if err != nil {
+			return nil, err
+		}
+		p.handles.put(sandboxID, sandbox, p.handleTTL(timeout), time.Now())
+		return sandbox, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-resultCh:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		sandbox, _ := res.Val.(*e2b.Sandbox)
+		return sandbox, nil
 	}
-	p.handles.put(sandboxID, sandbox, p.handleTTL(timeout), time.Now())
-	return sandbox, nil
 }
 
 func (p *E2BProvider) handleTTL(timeout time.Duration) time.Duration {
 	if timeout <= 0 {
 		timeout = p.sandboxTimeout()
 	}
-	ttl := timeout / 2
+	ttl := max(timeout-2*time.Second, timeout/2)
 	if ttl < time.Second {
 		ttl = time.Second
 	}
-	if ttl > 15*time.Second {
-		ttl = 15 * time.Second
+	if ttl > 28*time.Second {
+		ttl = 28 * time.Second
 	}
 	return ttl
 }

@@ -131,7 +131,10 @@ func sandboxPoolKeyFor(work db.EnvironmentWork, resolution e2bruntime.Resolution
 	}
 }
 
-const poolBaselineFilePath = "/run/oma-pool-baseline.sha256"
+const (
+	poolBaselineFilePath   = "/run/oma-pool-baseline.sha256"
+	poolReadonlyPythonPath = "/home/user/.local/share/oma/python"
+)
 
 func poolBaselineDigestSnippet() string {
 	return "{\n" +
@@ -143,6 +146,13 @@ func poolBaselineDigestSnippet() string {
 func writePoolBaselineCommand() string {
 	return "set -eu\n" +
 		"mkdir -p /run\n" +
+		"if [ -d " + poolReadonlyPythonPath + " ]; then\n" +
+		"  if ! awk '$2 == \"" + poolReadonlyPythonPath + "\" { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then\n" +
+		"    if mount --bind " + poolReadonlyPythonPath + " " + poolReadonlyPythonPath + " 2>/dev/null; then\n" +
+		"      mount -o remount,bind,ro " + poolReadonlyPythonPath + " 2>/dev/null || umount " + poolReadonlyPythonPath + " 2>/dev/null || true\n" +
+		"    fi\n" +
+		"  fi\n" +
+		"fi\n" +
 		"digest=$(" + poolBaselineDigestSnippet() + ")\n" +
 		"printf '%s\\n' \"$digest\" > " + poolBaselineFilePath + ".tmp\n" +
 		"mv -f " + poolBaselineFilePath + ".tmp " + poolBaselineFilePath + "\n"
@@ -270,11 +280,17 @@ func sandboxSanitizeCommand() string {
 		"(\n" +
 		"  mkdir -p /home/user /var/tmp /dev/shm\n" +
 		"  (\n" +
-		"    if [ -d /home/user/.local/share/oma/python ]; then\n" +
-		"      find /home/user/.local/share/oma/python -mindepth 4 -maxdepth 4 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true\n" +
-		"    fi\n" +
-		"    if [ -d /home/user/.local ]; then\n" +
-		"      rm -rf /home/user/.local\n" +
+		"    if [ -d " + poolReadonlyPythonPath + " ] && awk '$2 == \"" + poolReadonlyPythonPath + "\" && (\",\" $4 \",\") ~ /,ro,/ { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then\n" +
+		"      find /home/user/.local -mindepth 1 -maxdepth 1 ! -name 'share' -exec rm -rf -- {} +\n" +
+		"      find /home/user/.local/share -mindepth 1 -maxdepth 1 ! -name 'oma' -exec rm -rf -- {} +\n" +
+		"      find /home/user/.local/share/oma -mindepth 1 -maxdepth 1 ! -name 'python' -exec rm -rf -- {} +\n" +
+		"    else\n" +
+		"      if [ -d " + poolReadonlyPythonPath + " ]; then\n" +
+		"        find " + poolReadonlyPythonPath + " -mindepth 4 -maxdepth 4 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true\n" +
+		"      fi\n" +
+		"      if [ -d /home/user/.local ]; then\n" +
+		"        rm -rf /home/user/.local\n" +
+		"      fi\n" +
 		"    fi\n" +
 		"  ) &\n" +
 		"  p0=$!\n" +
@@ -300,17 +316,11 @@ func sandboxSanitizeCommand() string {
 		"  done < /proc/mounts\n" +
 		"}\n" +
 		"sync_writable_mounts\n" +
-		"has_fm3=0; command -v fusermount3 >/dev/null 2>&1 && has_fm3=1\n" +
-		"has_fm=0; command -v fusermount >/dev/null 2>&1 && has_fm=1\n" +
 		"unmount_once() {\n" +
 		"  target=\"$1\"\n" +
-		"  if [ \"$has_fm3\" = \"1\" ]; then\n" +
-		"    fusermount3 -u \"$target\" 2>/dev/null && return 0\n" +
-		"  fi\n" +
-		"  if [ \"$has_fm\" = \"1\" ]; then\n" +
-		"    fusermount -u \"$target\" 2>/dev/null && return 0\n" +
-		"  fi\n" +
-		"  umount \"$target\" 2>/dev/null\n" +
+		"  umount \"$target\" 2>/dev/null && return 0\n" +
+		"  fusermount3 -u \"$target\" 2>/dev/null && return 0\n" +
+		"  fusermount -u \"$target\" 2>/dev/null\n" +
 		"}\n" +
 		"unmount_strict() {\n" +
 		"  target=\"$1\"\n" +

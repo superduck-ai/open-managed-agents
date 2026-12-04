@@ -223,6 +223,9 @@ func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
 	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, oldSbx); err != nil || !began {
 		t.Fatalf("BeginSandboxPoolReturn after tool done = (%t, %v), want (true, nil)", began, err)
 	}
+	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, oldSbx); err != nil || began {
+		t.Fatalf("duplicate BeginSandboxPoolReturn = (%t, %v), want (false, nil)", began, err)
+	}
 
 	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_fast_new',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, newWork, newCode)
 	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state,phase_started_at) SELECT $1,'envsbx_fast_new',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_fast_new','e2b','tpl_fast_pool','creating','preparing',NOW() - INTERVAL '30 seconds' FROM code_sessions WHERE external_id=$3`, newSbx, newWork, newCode)
@@ -238,6 +241,23 @@ func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
 	if time.Since(newAttr.PhaseStartedAt) > 5*time.Second {
 		t.Fatalf("new sandbox phase_started_at was not atomically reset on transfer: %v", newAttr.PhaseStartedAt)
 	}
+	if err := store.MarkEnvironmentSandboxRunningWithPhase(ctx, claimTestWorkspace, "envsbx_fast_new", "prov_fast_1", SandboxPhaseToolExecuting, time.Now().UTC().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, newSbx); err != nil || !began {
+		t.Fatalf("BeginSandboxPoolReturn for newSbx = (%t, %v), want (true, nil)", began, err)
+	}
+	released, victims, ok, err := store.RetractAndReleaseSandboxToPool(ctx, claimTestOrganization, claimTestWorkspace, newSbx, 2)
+	if err != nil || !ok || released.State != "idle_paused" || len(victims) != 0 {
+		t.Fatalf("RetractAndReleaseSandboxToPool = (%+v, %d victims, %t, %v)", released, len(victims), ok, err)
+	}
+	releasedAttr, err := store.GetSandboxAttribution(ctx, claimTestOrganization, claimTestWorkspace, newSbx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if releasedAttr.State != "stopped" || releasedAttr.PhaseState != SandboxPhaseTerminal {
+		t.Fatalf("released sandbox attr = %+v, want stopped/terminal", releasedAttr)
+	}
 	var sessionUUID string
 	if err := database.QueryRowContext(ctx, `SELECT session_uuid FROM code_sessions WHERE external_id = $1`, newCode).Scan(&sessionUUID); err != nil {
 		t.Fatal(err)
@@ -245,5 +265,36 @@ func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
 	sess, found, err := store.GetSessionByUUID(ctx, claimTestWorkspace, sessionUUID)
 	if err != nil || !found || sess.UUID != sessionUUID {
 		t.Fatalf("GetSessionByUUID = (%+v, %t, %v)", sess, found, err)
+	}
+}
+
+func TestBeginPoolReturnAtomicPortServingAndIdleSplitPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	envUUID := "53000000-0000-0000-0000-000000000003"
+	key := SandboxPoolKey{
+		OrganizationUUID:  claimTestOrganization,
+		WorkspaceUUID:     claimTestWorkspace,
+		EnvironmentUUID:   envUUID,
+		Template:          "tpl_return_atomic",
+		NetworkPolicyHash: "net_return_atomic",
+	}
+	codeID := seedClaimCodeSession(t, ctx, database, 245, "claim", "running")
+	workUUID, sbxUUID := uuid.NewString(), uuid.NewString()
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_ret_atom',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, workUUID, codeID)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state,phase_started_at) SELECT $1,'envsbx_ret_atom',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_ret_atom','e2b','tpl_return_atomic','creating','preparing',NOW() - INTERVAL '5 seconds' FROM code_sessions WHERE external_id=$3`, sbxUUID, workUUID, codeID)
+	if _, err := store.RegisterLeasedPoolSandbox(ctx, key, "prov_ret_atom_1", sbxUUID); err != nil {
+		t.Fatal(err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='running', phase_state='port_serving', phase_started_at=NOW() - INTERVAL '5 seconds', lease_expires_at=NOW() + INTERVAL '30 seconds' WHERE uuid=$1`, sbxUUID)
+	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID); err != nil || began {
+		t.Fatalf("BeginSandboxPoolReturn during active port_serving = (%t, %v), want (false, nil)", began, err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET phase_state='idle_running', phase_started_at=NOW() - INTERVAL '10 seconds', lease_expires_at=NOW() - INTERVAL '4 seconds' WHERE uuid=$1`, sbxUUID)
+	delta, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, sbxUUID)
+	if err != nil || !began {
+		t.Fatalf("BeginSandboxPoolReturn after expired idle_running = (%+v, %t, %v)", delta, began, err)
+	}
+	if delta.IdleRunningMS < 5000 || delta.IdleRunningMS > 7000 || delta.PausedMS < 3000 || delta.PausedMS > 5000 {
+		t.Fatalf("unexpected idle/paused split delta = %+v", delta)
 	}
 }

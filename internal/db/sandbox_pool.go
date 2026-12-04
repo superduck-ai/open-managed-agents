@@ -220,49 +220,16 @@ func (d *DB) TransferPooledSandboxLease(ctx context.Context, organizationUUID, w
 }
 
 func (d *DB) BeginSandboxPoolReturn(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (SandboxPhaseDelta, bool, error) {
-	var delta SandboxPhaseDelta
-	var began bool
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewEnvironmentSandboxMapper(executor)
-		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID); err != nil {
-			return err
-		}
-		row, found, err := mapper.LockForPoolOp(ctx, organizationUUID, workspaceUUID, sandboxUUID)
-		if err != nil || !found {
-			return err
-		}
-		if row.State != "running" && row.State != "paused" {
-			return nil
-		}
-		if row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" {
-			return nil
-		}
-		now := row.DBNow
-		if row.PhaseState == SandboxPhasePortServing && row.LeaseExpiresAt != nil && row.LeaseExpiresAt.After(now) {
-			return nil
-		}
-		if row.HasActiveToolCalls {
-			return nil
-		}
-		reason := "pool_returning"
-		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
-			OrganizationUUID: organizationUUID,
-			WorkspaceUUID:    workspaceUUID,
-			SandboxUUID:      sandboxUUID,
-			NextState:        "stopping",
-			NextPhase:        SandboxPhaseStopping,
-			StopReason:       &reason,
-		})
-		if err != nil {
-			return err
-		}
-		began = true
-		return nil
-	})
-	if err == nil && began {
-		d.notifySandboxPhaseDelta(ctx, delta)
+	row, err := NewEnvironmentSandboxMapper(d.mapperDB).BeginPoolReturnAtomic(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SandboxPhaseDelta{}, false, nil
 	}
-	return delta, began, err
+	if err != nil {
+		return SandboxPhaseDelta{}, false, err
+	}
+	delta := row.phaseDelta()
+	d.notifySandboxPhaseDelta(ctx, delta)
+	return delta, true, nil
 }
 
 func retractSandboxForPoolReturnTx(ctx context.Context, executor yourbatis.Executor, organizationUUID, workspaceUUID, sandboxUUID string) (SandboxPhaseDelta, bool, error) {
@@ -358,33 +325,31 @@ func (d *DB) CompletePoolSandboxReturn(ctx context.Context, organizationUUID, wo
 }
 
 func (d *DB) RetractAndReleaseSandboxToPool(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string, maxIdlePerKey int) (SandboxPoolEntry, []SandboxPoolEntry, bool, error) {
-	var delta SandboxPhaseDelta
-	var released SandboxPoolEntry
-	var victims []SandboxPoolEntry
-	var ok bool
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		var retracted bool
-		var txErr error
-		delta, retracted, txErr = retractSandboxForPoolReturnTx(ctx, executor, organizationUUID, workspaceUUID, sandboxUUID)
-		if txErr != nil || !retracted {
-			return txErr
-		}
-		released, victims, ok, txErr = releasePoolSandboxTx(ctx, executor, organizationUUID, workspaceUUID, sandboxUUID, maxIdlePerKey)
-		if txErr != nil {
-			return txErr
-		}
-		if !ok {
-			return ErrInvalidState
-		}
-		return nil
-	})
-	if err == nil && ok {
-		d.notifySandboxPhaseDelta(ctx, delta)
-	}
-	if errors.Is(err, ErrInvalidState) {
+	poolMapper := NewSandboxPoolMapper(d.mapperDB)
+	row, err := poolMapper.RetractAndReleaseBySandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return SandboxPoolEntry{}, nil, false, nil
 	}
-	return released, victims, ok, err
+	if err != nil {
+		return SandboxPoolEntry{}, nil, false, err
+	}
+	released := row.poolRow().entry()
+	d.notifySandboxPhaseDelta(ctx, row.phaseDelta())
+	if maxIdlePerKey < 0 || int(row.IdleCount) <= maxIdlePerKey {
+		return released, nil, true, nil
+	}
+	key := sandboxPoolKeyParams{
+		OrganizationUUID:  row.OrganizationUUID,
+		WorkspaceUUID:     row.WorkspaceUUID,
+		EnvironmentUUID:   row.EnvironmentUUID,
+		Template:          row.Template,
+		NetworkPolicyHash: row.NetworkPolicyHash,
+	}
+	victims, err := poolMapper.ClaimExcessIdle(ctx, key, int(row.IdleCount)-maxIdlePerKey)
+	if err != nil {
+		return released, nil, true, err
+	}
+	return released, poolEntriesFromRows(victims), true, nil
 }
 
 func (d *DB) ClaimExpiredPooledSandboxes(ctx context.Context, cutoff time.Time, limit int) ([]SandboxPoolEntry, error) {

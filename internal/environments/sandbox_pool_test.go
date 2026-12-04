@@ -69,6 +69,18 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 	if syncIdx >= unmountVerifyIdx || unmountVerifyIdx >= rcloneKillIdx {
 		t.Fatalf("sanitize order must be sync_writable_mounts -> mount verify -> rclone stop: %s", cmd)
 	}
+	umountIdx := strings.Index(cmd, "umount \"$target\"")
+	fm3Idx := strings.Index(cmd, "fusermount3 -u \"$target\"")
+	if umountIdx < 0 || fm3Idx < 0 || umountIdx >= fm3Idx {
+		t.Fatalf("unmount_once must prefer synchronous kernel umount before fusermount3 fallback: %s", cmd)
+	}
+	if !strings.Contains(cmd, poolReadonlyPythonPath) || !strings.Contains(cmd, "rm -rf /home/user/.local") {
+		t.Fatalf("sanitize command must check readonly preinstalled python mount with full fallback: %s", cmd)
+	}
+	baselineCmd := writePoolBaselineCommand()
+	if !strings.Contains(baselineCmd, "mount --bind "+poolReadonlyPythonPath) || !strings.Contains(baselineCmd, "mount -o remount,bind,ro "+poolReadonlyPythonPath) {
+		t.Fatalf("baseline command must bind-remount preinstalled python readonly: %s", baselineCmd)
+	}
 }
 
 func TestSandboxQuiesceCoordinatorCancelInterruptsPendingGrace(t *testing.T) {

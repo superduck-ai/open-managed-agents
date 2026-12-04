@@ -112,6 +112,26 @@ type environmentSandboxPhaseDeltaRow struct {
 	PhaseElapsedMS int64  `db:"phase_elapsed_ms"`
 }
 
+type environmentSandboxReturnDeltaRow struct {
+	PreparingDeltaMS     int64 `db:"preparing_delta_ms"`
+	ToolExecutingDeltaMS int64 `db:"tool_executing_delta_ms"`
+	PortServingDeltaMS   int64 `db:"port_serving_delta_ms"`
+	IdleRunningDeltaMS   int64 `db:"idle_running_delta_ms"`
+	PausedDeltaMS        int64 `db:"paused_delta_ms"`
+	StoppingDeltaMS      int64 `db:"stopping_delta_ms"`
+}
+
+func (r environmentSandboxReturnDeltaRow) phaseDelta() SandboxPhaseDelta {
+	return SandboxPhaseDelta{
+		PreparingMS:     r.PreparingDeltaMS,
+		ToolExecutingMS: r.ToolExecutingDeltaMS,
+		PortServingMS:   r.PortServingDeltaMS,
+		IdleRunningMS:   r.IdleRunningDeltaMS,
+		PausedMS:        r.PausedDeltaMS,
+		StoppingMS:      r.StoppingDeltaMS,
+	}
+}
+
 type EnvironmentSandboxMapper interface {
 	FindPendingForWork(ctx context.Context, organizationUUID, workspaceUUID, workUUID string) (environmentSandboxMapperRow, bool, error)
 	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
@@ -119,6 +139,7 @@ type EnvironmentSandboxMapper interface {
 	LockForPoolOp(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	LockByExternalID(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxMapperRow, bool, error)
 	MarkRunningAtomic(ctx context.Context, params environmentSandboxMarkRunningParams) (environmentSandboxPhaseDeltaRow, error)
+	BeginPoolReturnAtomic(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxReturnDeltaRow, error)
 	Insert(ctx context.Context, params environmentSandboxWriteParams) (environmentSandboxMapperRow, error)
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
 	LockCodeSessionForSandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (string, bool, error)

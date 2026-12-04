@@ -9,6 +9,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 )
@@ -225,7 +226,28 @@ type brainSandboxManagerPayload struct {
 	} `json:"environment"`
 }
 
+func brainUpstreamProxyEnabled(cfg config.Config, envConfig json.RawMessage, placeholders map[string]string, sources []json.RawMessage) bool {
+	if cfg.EnvironmentRunner.AgentMode != "brain" {
+		return true
+	}
+	if !cfg.CodeSession.UpstreamProxyDisableSSRFProtection {
+		return true
+	}
+	if len(placeholders) > 0 || len(sources) > 0 {
+		return true
+	}
+	netCfg, err := networkpolicy.ParseConfig(envConfig)
+	if err != nil || netCfg.Type != networkpolicy.TypeUnrestricted {
+		return true
+	}
+	return false
+}
+
 func brainSandboxManagerCommand(codeSessionID, workDir string, cfg config.Config, placeholders map[string]string, ingressToken string, sources []json.RawMessage) (environmentManagerCommand, error) {
+	return brainSandboxManagerCommandWithOptions(codeSessionID, workDir, cfg, placeholders, ingressToken, sources, true)
+}
+
+func brainSandboxManagerCommandWithOptions(codeSessionID, workDir string, cfg config.Config, placeholders map[string]string, ingressToken string, sources []json.RawMessage, enableUpstreamProxy bool) (environmentManagerCommand, error) {
 	request := brainSandboxManagerPayload{}
 	request.StartupContext.Sources = sources
 	if request.StartupContext.Sources == nil {
@@ -237,7 +259,9 @@ func brainSandboxManagerCommand(codeSessionID, workDir string, cfg config.Config
 		request.StartupContext.EnvironmentVariables[key] = value
 	}
 	request.StartupContext.EnvironmentVariables["CLAUDE_CODE_REMOTE"] = "true"
-	request.StartupContext.EnvironmentVariables["CCR_UPSTREAM_PROXY_ENABLED"] = "1"
+	if enableUpstreamProxy {
+		request.StartupContext.EnvironmentVariables["CCR_UPSTREAM_PROXY_ENABLED"] = "1"
+	}
 	request.StartupContext.UseCodeSessions = true
 	request.StartupContext.SessionID = codeSessionID
 	request.Auth = []AuthConfig{{Type: "session_ingress", Token: ingressToken}}

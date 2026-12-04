@@ -270,8 +270,10 @@ func sandboxSanitizeCommand() string {
 		"(\n" +
 		"  mkdir -p /home/user /var/tmp /dev/shm\n" +
 		"  (\n" +
+		"    if [ -d /home/user/.local/share/oma/python ]; then\n" +
+		"      find /home/user/.local/share/oma/python -mindepth 3 -maxdepth 3 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true\n" +
+		"    fi\n" +
 		"    if [ -d /home/user/.local ]; then\n" +
-		"      find /home/user/.local -mindepth 2 -maxdepth 2 -print0 2>/dev/null | xargs -0 -r -P 8 rm -rf -- 2>/dev/null || true\n" +
 		"      rm -rf /home/user/.local\n" +
 		"    fi\n" +
 		"  ) &\n" +
@@ -313,7 +315,7 @@ func sandboxSanitizeCommand() string {
 		"unmount_strict() {\n" +
 		"  target=\"$1\"\n" +
 		"  u=0\n" +
-		"  while [ \"$u\" -lt 60 ]; do\n" +
+		"  while [ \"$u\" -lt 150 ]; do\n" +
 		"    u=$((u+1))\n" +
 		"    if unmount_once \"$target\"; then\n" +
 		"      return 0\n" +

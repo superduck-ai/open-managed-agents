@@ -81,3 +81,33 @@ func TestBrainSandboxManagerReceivesRepositorySources(t *testing.T) {
 		t.Fatal("repository secret forwarded to sandbox")
 	}
 }
+
+func TestBrainUpstreamProxyEnabledGuardsSecurityBoundaries(t *testing.T) {
+	unrestricted := json.RawMessage(`{"type":"cloud","networking":{"type":"unrestricted"}}`)
+	limited := json.RawMessage(`{"type":"cloud","networking":{"type":"limited","allowed_hosts":["example.com"]}}`)
+	malformed := json.RawMessage(`{"type":"cloud","networking":{"type":"unknown"}}`)
+	cfg := config.Config{
+		EnvironmentRunner: config.EnvironmentRunnerConfig{AgentMode: "brain"},
+		CodeSession:       config.CodeSessionConfig{UpstreamProxyDisableSSRFProtection: true},
+	}
+	if brainUpstreamProxyEnabled(cfg, unrestricted, nil, nil) {
+		t.Fatal("expected unrestricted brain sandbox with SSRF disabled and no credentials to skip upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, limited, nil, nil) {
+		t.Fatal("limited networking must enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, malformed, nil, nil) {
+		t.Fatal("malformed networking config must fail closed and enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, unrestricted, map[string]string{"KEY": "ph"}, nil) {
+		t.Fatal("vault placeholders must enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, unrestricted, nil, []json.RawMessage{json.RawMessage(`{}`)}) {
+		t.Fatal("repository sources must enable upstream proxy")
+	}
+	ssrfCfg := cfg
+	ssrfCfg.CodeSession.UpstreamProxyDisableSSRFProtection = false
+	if !brainUpstreamProxyEnabled(ssrfCfg, unrestricted, nil, nil) {
+		t.Fatal("SSRF protection enabled must keep upstream proxy enabled")
+	}
+}

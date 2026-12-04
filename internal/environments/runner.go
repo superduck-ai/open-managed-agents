@@ -33,7 +33,6 @@ import (
 
 var (
 	errRcloneConfigWrite         = errors.New("rclone-filestore config write failed")
-	errRcloneConfigPermissions   = errors.New("rclone-filestore config permission update failed")
 	errRcloneProcessStart        = errors.New("rclone-filestore process start failed")
 	errRcloneReadiness           = errors.New("rclone-filestore readiness check failed")
 	errMemoryRootCreate          = errors.New("local memory mount root create failed")
@@ -1249,7 +1248,8 @@ func (r *Runner) prepareSandboxRuntimeLaunch(ctx context.Context, run *runnerRun
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}
-		manager, err := brainSandboxManagerCommand(launch.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, token, preparation.RuntimeSources)
+		enableProxy := brainUpstreamProxyEnabled(r.cfg, env.Config, preparation.EnvPlaceholders, preparation.RuntimeSources)
+		manager, err := brainSandboxManagerCommandWithOptions(launch.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, token, preparation.RuntimeSources, enableProxy)
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}
@@ -1288,7 +1288,8 @@ func (r *Runner) createManagedAgentRuntimeLaunch(
 		return managedAgentRuntimeLaunch{}, err
 	}
 	if r.cfg.EnvironmentRunner.AgentMode == "brain" {
-		manager, err := brainSandboxManagerCommand(local.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, local.SessionIngressToken, preparation.RuntimeSources)
+		enableProxy := brainUpstreamProxyEnabled(r.cfg, env.Config, preparation.EnvPlaceholders, preparation.RuntimeSources)
+		manager, err := brainSandboxManagerCommandWithOptions(local.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, local.SessionIngressToken, preparation.RuntimeSources, enableProxy)
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}
@@ -1392,14 +1393,6 @@ func (r *Runner) startRcloneFilestore(ctx, runtimeCtx context.Context, sandboxID
 	}
 	if launch.timing != nil {
 		launch.timing.fsWriteMs = time.Since(t0).Milliseconds()
-	}
-	t1 := time.Now()
-	if err := r.runSandboxCommand(ctx, sandboxID, rcloneConfigPermissionsCommand(), rcloneCommandGraceTimeout); err != nil {
-		_ = r.runSandboxCommand(ctx, sandboxID, rcloneConfigCleanupCommand(), rcloneCommandGraceTimeout)
-		return r.logRcloneStageFailure(ctx, "config_permissions", errRcloneConfigPermissions, err)
-	}
-	if launch.timing != nil {
-		launch.timing.fsChmodMs = time.Since(t1).Milliseconds()
 	}
 	t2 := time.Now()
 	if err := r.provider.StartBackgroundCommand(runtimeCtx, sandboxID, rcloneStartCommand(), nil); err != nil {

@@ -77,15 +77,14 @@ func TestRcloneCommandsKeepTokensOutOfCommandText(t *testing.T) {
 		t.Fatalf("marshal config: %v", err)
 	}
 	start := rcloneStartCommand()
-	permissions := rcloneConfigPermissionsCommand()
 	cleanup := rcloneConfigCleanupCommand()
-	if strings.Contains(start+permissions+cleanup, secret) {
+	if strings.Contains(start+cleanup, secret) {
 		t.Fatal("rclone command text contains token")
 	}
 	if !strings.Contains(string(configPayload), secret) {
 		t.Fatal("rclone file config does not contain expected token")
 	}
-	for _, want := range []string{"/opt/rclone/rclone-filestore", "multimount --config"} {
+	for _, want := range []string{"chmod 0600 '/tmp/rclone-mount-config.json'", "/opt/rclone/rclone-filestore", "multimount --config"} {
 		if !strings.Contains(start, want) {
 			t.Fatalf("rclone start command missing %q:\n%s", want, start)
 		}
@@ -94,9 +93,6 @@ func TestRcloneCommandsKeepTokensOutOfCommandText(t *testing.T) {
 		if strings.Contains(start, removedBootstrap) {
 			t.Fatalf("rclone start command still contains bootstrap %q:\n%s", removedBootstrap, start)
 		}
-	}
-	if permissions != "chmod 0600 '/tmp/rclone-mount-config.json'" {
-		t.Fatalf("rclone permissions command = %q", permissions)
 	}
 }
 
@@ -131,32 +127,26 @@ func TestStartRcloneFilestoreFailures(t *testing.T) {
 			wantRunCalls: 1,
 		},
 		{
-			name:         "permissions",
-			provider:     &rcloneTestProvider{runErrors: []error{providerFailure, nil}},
-			wantError:    errRcloneConfigPermissions,
-			wantRunCalls: 2,
-		},
-		{
 			name:            "start",
 			provider:        &rcloneTestProvider{backgroundErr: providerFailure},
 			wantError:       errRcloneProcessStart,
-			wantRunCalls:    2,
+			wantRunCalls:    1,
 			wantLaunchCalls: 1,
 		},
 		{
 			name:            "ready",
-			provider:        &rcloneTestProvider{runErrors: []error{nil, providerFailure, nil}},
+			provider:        &rcloneTestProvider{runErrors: []error{providerFailure, nil}},
 			wantError:       errRcloneReadiness,
-			wantRunCalls:    3,
+			wantRunCalls:    2,
 			wantLaunchCalls: 1,
 		},
 		{
 			name: "cleanup retries without failing ready sandbox",
 			provider: &rcloneTestProvider{
-				runResults: []e2bruntime.CommandResult{{}, {ExitCode: rcloneWaitCleanupFailureExit}},
-				runErrors:  []error{nil, nil, providerFailure, providerFailure, providerFailure},
+				runResults: []e2bruntime.CommandResult{{ExitCode: rcloneWaitCleanupFailureExit}},
+				runErrors:  []error{nil, providerFailure, providerFailure, providerFailure},
 			},
-			wantRunCalls:    5,
+			wantRunCalls:    4,
 			wantLaunchCalls: 1,
 		},
 	}

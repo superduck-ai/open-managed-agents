@@ -156,11 +156,7 @@ func buildRcloneMultimountConfig(filesystemID, serviceURL, readWriteToken, reado
 }
 
 func rcloneStartCommand() string {
-	return "RCLONE_VFS_WRITE_BACK=0s " + shellQuote(rcloneFilestorePath) + " multimount --config " + shellQuote(rcloneConfigPath)
-}
-
-func rcloneConfigPermissionsCommand() string {
-	return "chmod 0600 " + shellQuote(rcloneConfigPath)
+	return "chmod 0600 " + shellQuote(rcloneConfigPath) + " && RCLONE_VFS_WRITE_BACK=0s " + shellQuote(rcloneFilestorePath) + " multimount --config " + shellQuote(rcloneConfigPath)
 }
 
 func rcloneConfigCleanupCommand() string {

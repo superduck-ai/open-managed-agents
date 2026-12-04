@@ -1,6 +1,7 @@
 package environments
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
@@ -109,12 +110,14 @@ type managedAgentLaunchPreparation struct {
 }
 
 type managedAgentRuntimeLaunch struct {
-	CodeSessionID   string
-	PublicSessionID string
-	SDKURLPath      string
-	Manager         environmentManagerCommand
-	Recovered       bool
-	Credentials     codesessions.ManagedAgentCreateResult
+	CodeSessionID      string
+	PublicSessionID    string
+	SDKURLPath         string
+	Manager            environmentManagerCommand
+	Recovered          bool
+	Credentials        codesessions.ManagedAgentCreateResult
+	PreloadedResources []db.SessionResource
+	HasPreloaded       bool
 }
 
 const managedAgentRecoveryRetryDelay = 5 * time.Second
@@ -303,7 +306,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	r.reportTemplateSource(ctx, run, env, work, resolution.Template, choice)
 	preinstalled := choice.source != templateSourceDefault
 
-	preparation, err := r.prepareManagedAgentLaunch(ctx, env, work)
+	preparation, err := r.prepareManagedAgentLaunchWithHint(ctx, env, work, existingLaunch)
 	if err != nil {
 		r.failWorkBeforeSandbox(ctx, *work, err)
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
@@ -711,34 +714,40 @@ func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, re
 	ctx = run.begin(ctx, "sandbox_tool_calls_ready")
 	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	readyCh, unsubscribe := r.toolCallReady.subscribe(record.UUID)
-	defer func() { unsubscribe() }()
-	natsCh, unsubscribeNATS := r.subscribeSandboxToolCallReadyNATS(readyCtx, record.UUID)
-	defer unsubscribeNATS()
-	startedAt := time.Now()
-	pollInterval := sandboxToolCallReadyInitialPollInterval
-	timer := time.NewTimer(pollInterval)
-	defer timer.Stop()
-	for {
-		ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
-		if err != nil {
-			return time.Time{}, err
-		}
-		if ready {
-			break
-		}
-		if time.Since(startedAt) > time.Second {
-			pollInterval = sandboxToolCallReadyPollInterval
-		}
-		timer.Reset(pollInterval)
-		select {
-		case <-readyCtx.Done():
-			return time.Time{}, readyCtx.Err()
-		case <-readyCh:
-			unsubscribe()
-			readyCh, unsubscribe = r.toolCallReady.subscribe(record.UUID)
-		case <-natsCh:
-		case <-timer.C:
+	ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !ready {
+		readyCh, unsubscribe := r.toolCallReady.subscribe(record.UUID)
+		defer func() { unsubscribe() }()
+		natsCh, unsubscribeNATS := r.subscribeSandboxToolCallReadyNATS(readyCtx, record.UUID)
+		defer unsubscribeNATS()
+		startedAt := time.Now()
+		pollInterval := sandboxToolCallReadyInitialPollInterval
+		timer := time.NewTimer(pollInterval)
+		defer timer.Stop()
+		for {
+			ready, err = r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
+			if err != nil {
+				return time.Time{}, err
+			}
+			if ready {
+				break
+			}
+			if time.Since(startedAt) > time.Second {
+				pollInterval = sandboxToolCallReadyPollInterval
+			}
+			timer.Reset(pollInterval)
+			select {
+			case <-readyCtx.Done():
+				return time.Time{}, readyCtx.Err()
+			case <-readyCh:
+				unsubscribe()
+				readyCh, unsubscribe = r.toolCallReady.subscribe(record.UUID)
+			case <-natsCh:
+			case <-timer.C:
+			}
 		}
 	}
 
@@ -949,6 +958,15 @@ func (r *Runner) prepareManagedAgentLaunch(
 	env db.Environment,
 	work *db.EnvironmentWork,
 ) (*managedAgentLaunchPreparation, error) {
+	return r.prepareManagedAgentLaunchWithHint(ctx, env, work, nil)
+}
+
+func (r *Runner) prepareManagedAgentLaunchWithHint(
+	ctx context.Context,
+	env db.Environment,
+	work *db.EnvironmentWork,
+	existingLaunch *managedAgentRuntimeLaunch,
+) (*managedAgentLaunchPreparation, error) {
 	if r == nil || work == nil {
 		return nil, nil
 	}
@@ -963,15 +981,24 @@ func (r *Runner) prepareManagedAgentLaunch(
 		return nil, fmt.Errorf("load managed agent Session: %w", db.ErrNotFound)
 	}
 	recoveryCodeSessionID := ""
-	codeSession, err := r.db.GetActiveCodeSessionForEnvironmentWork(ctx, *work, session.UUID)
-	if err == nil {
-		recoveryCodeSessionID = codeSession.ExternalID
-	} else if !errors.Is(err, db.ErrNotFound) {
-		return nil, fmt.Errorf("load managed agent recovery Code Session: %w", err)
+	if existingLaunch != nil && existingLaunch.CodeSessionID != "" {
+		recoveryCodeSessionID = existingLaunch.CodeSessionID
+	} else {
+		codeSession, csErr := r.db.GetActiveCodeSessionForEnvironmentWork(ctx, *work, session.UUID)
+		if csErr == nil {
+			recoveryCodeSessionID = codeSession.ExternalID
+		} else if !errors.Is(csErr, db.ErrNotFound) {
+			return nil, fmt.Errorf("load managed agent recovery Code Session: %w", csErr)
+		}
 	}
-	resources, err := r.db.ListSessionResources(ctx, session.WorkspaceUUID, session.ExternalID)
-	if err != nil {
-		return nil, fmt.Errorf("list managed agent Session resources: %w", err)
+	var resources []db.SessionResource
+	if existingLaunch != nil && existingLaunch.HasPreloaded {
+		resources = existingLaunch.PreloadedResources
+	} else {
+		resources, err = r.db.ListSessionResources(ctx, session.WorkspaceUUID, session.ExternalID)
+		if err != nil {
+			return nil, fmt.Errorf("list managed agent Session resources: %w", err)
+		}
 	}
 	var runtimeSkills []skillsapi.RuntimeSkill
 	if recoveryCodeSessionID == "" {
@@ -1358,6 +1385,9 @@ func (r *Runner) prepareManagedAgentNetworkMetadata(ctx context.Context, env db.
 	nextMetadata, err := networkpolicy.PatchWorkMetadataMCPAllowedHosts(work.Metadata, hosts)
 	if err != nil {
 		return err
+	}
+	if bytes.Equal(work.Metadata, nextMetadata) {
+		return nil
 	}
 	updatedWork, err := r.db.UpdateEnvironmentWorkMetadata(
 		ctx,

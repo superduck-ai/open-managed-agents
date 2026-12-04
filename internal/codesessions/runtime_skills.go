@@ -57,7 +57,7 @@ func (h *Handler) runtimeSkillSnapshot(ctx context.Context, record db.CodeSessio
 	if threadID != "" {
 		return h.loadMCPThreadSnapshot(ctx, record, threadID)
 	}
-	session, found, err := h.db.GetSession(ctx, record.WorkspaceUUID, record.SessionExternalID)
+	session, found, err := h.db.GetSessionCore(ctx, record.WorkspaceUUID, record.SessionExternalID)
 	if err != nil {
 		return nil, err
 	}

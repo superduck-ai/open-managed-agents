@@ -130,3 +130,38 @@ func TestToolCallNotificationsTargetOnlyInterestedWaiters(t *testing.T) {
 		t.Fatalf("subjects=%v", subjects)
 	}
 }
+
+func TestToolCallWakeAbortsImmediatelyOnSandboxPause(t *testing.T) {
+	server, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go server.Start()
+	t.Cleanup(func() { server.Shutdown(); server.WaitForShutdown() })
+	if !server.ReadyForConnections(5 * time.Second) {
+		t.Fatal("NATS did not start")
+	}
+	listener, err := nats.Connect(server.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(listener.Close)
+	publisher, err := nats.Connect(server.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(publisher.Close)
+	handler := &Handler{toolCallNotifications: listener}
+	next, closeWait := handler.toolCallWakeWithAbort(t.Context(), []string{"oma.cs.wake.calls"}, []string{"oma.sbx.sbx-1.paused"}, 5*time.Second)
+	defer closeWait()
+	if err := publisher.Publish("oma.sbx.sbx-1.paused", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	woke, aborted := next()
+	if woke || !aborted {
+		t.Fatalf("next() = (woke=%t, aborted=%t), want (false, true)", woke, aborted)
+	}
+}

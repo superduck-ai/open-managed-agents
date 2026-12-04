@@ -16,20 +16,33 @@ func (h *Handler) WithToolCallNotifications(connection *nats.Conn) *Handler {
 }
 
 func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time.Duration) (func() bool, func()) {
+	next, closeWait := h.toolCallWakeWithAbort(ctx, subjects, nil, wait)
+	return func() bool {
+		woke, _ := next()
+		return woke
+	}, closeWait
+}
+
+func (h *Handler) toolCallWakeWithAbort(ctx context.Context, wakeSubjects, abortSubjects []string, wait time.Duration) (func() (bool, bool), func()) {
 	wake := make(chan struct{}, 1)
+	abort := make(chan struct{}, 1)
 	var subscriptions []*nats.Subscription
 	if h.toolCallNotifications != nil {
-		for _, subject := range subjects {
-			subscription, _ := h.toolCallNotifications.Subscribe(subject, func(*nats.Msg) {
-				select {
-				case wake <- struct{}{}:
-				default:
+		subscribeTo := func(subjects []string, target chan struct{}) {
+			for _, subject := range subjects {
+				subscription, _ := h.toolCallNotifications.Subscribe(subject, func(*nats.Msg) {
+					select {
+					case target <- struct{}{}:
+					default:
+					}
+				})
+				if subscription != nil {
+					subscriptions = append(subscriptions, subscription)
 				}
-			})
-			if subscription != nil {
-				subscriptions = append(subscriptions, subscription)
 			}
 		}
+		subscribeTo(wakeSubjects, wake)
+		subscribeTo(abortSubjects, abort)
 		if len(subscriptions) > 0 {
 			flushCtx, cancel := context.WithTimeout(ctx, toolCallWakeFlushTimeout)
 			_ = h.toolCallNotifications.FlushWithContext(flushCtx)
@@ -37,14 +50,21 @@ func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time
 		}
 	}
 	timer := time.NewTimer(wait)
-	next := func() bool {
+	next := func() (bool, bool) {
+		select {
+		case <-abort:
+			return false, true
+		default:
+		}
 		select {
 		case <-ctx.Done():
-			return false
+			return false, false
+		case <-abort:
+			return false, true
 		case <-timer.C:
-			return false
+			return false, false
 		case <-wake:
-			return true
+			return true, false
 		}
 	}
 	closeWait := func() {

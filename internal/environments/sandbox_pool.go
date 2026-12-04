@@ -245,12 +245,14 @@ func sandboxSanitizeCommand() string {
 		"  done < /proc/mounts\n" +
 		"}\n" +
 		"sync_writable_mounts\n" +
+		"has_fm3=0; command -v fusermount3 >/dev/null 2>&1 && has_fm3=1\n" +
+		"has_fm=0; command -v fusermount >/dev/null 2>&1 && has_fm=1\n" +
 		"unmount_once() {\n" +
 		"  target=\"$1\"\n" +
-		"  if command -v fusermount3 >/dev/null 2>&1; then\n" +
+		"  if [ \"$has_fm3\" = \"1\" ]; then\n" +
 		"    fusermount3 -u \"$target\" 2>/dev/null && return 0\n" +
 		"  fi\n" +
-		"  if command -v fusermount >/dev/null 2>&1; then\n" +
+		"  if [ \"$has_fm\" = \"1\" ]; then\n" +
 		"    fusermount -u \"$target\" 2>/dev/null && return 0\n" +
 		"  fi\n" +
 		"  umount \"$target\" 2>/dev/null\n" +
@@ -285,14 +287,17 @@ func sandboxSanitizeCommand() string {
 		"done < /proc/mounts\n" +
 		"if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then exit 16; fi\n" +
 		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15\n" +
+		"baseline_pid=\"\"\n" +
+		"if [ -f " + poolBaselineFilePath + " ]; then\n" +
+		"  ( expected=$(cat " + poolBaselineFilePath + "); actual=$(" + poolBaselineDigestSnippet() + "); [ \"$actual\" = \"$expected\" ] ) &\n" +
+		"  baseline_pid=$!\n" +
+		"fi\n" +
 		"mkdir -p /home/user /tmp /var/tmp /dev/shm\n" +
 		"find /home/user /tmp /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n" +
 		"rm -rf /root/.claude/MEMORY.md /root/.claude/skills /root/.cache /root/.local /root/.npm /root/.pip /root/.cargo /root/.gem /root/go\n" +
 		"mkdir -p /root/.claude/skills\n" +
-		"if [ -f " + poolBaselineFilePath + " ]; then\n" +
-		"  expected=$(cat " + poolBaselineFilePath + ")\n" +
-		"  actual=$(" + poolBaselineDigestSnippet() + ")\n" +
-		"  if [ \"$actual\" != \"$expected\" ]; then exit 17; fi\n" +
+		"if [ -n \"$baseline_pid\" ]; then\n" +
+		"  wait \"$baseline_pid\" || exit 17\n" +
 		"fi\n"
 }
 
@@ -1077,12 +1082,17 @@ func (c *toolCallReadyCoordinator) notify(sandboxUUID string) {
 const (
 	sandboxToolCallReadySubjectPrefix = "oma.sbx."
 	sandboxToolCallReadySubjectSuffix = ".ready"
+	sandboxPausedSubjectSuffix        = ".paused"
 	sandboxToolCallReadyFlushTimeout  = 2 * time.Second
 	sandboxPoolReturnedSubject        = "oma.pool.returned"
 )
 
 func sandboxToolCallReadySubject(sandboxUUID string) string {
 	return sandboxToolCallReadySubjectPrefix + sandboxUUID + sandboxToolCallReadySubjectSuffix
+}
+
+func sandboxPausedSubject(sandboxUUID string) string {
+	return sandboxToolCallReadySubjectPrefix + sandboxUUID + sandboxPausedSubjectSuffix
 }
 
 type sandboxPoolReturnEvent struct {
@@ -1152,6 +1162,15 @@ func (r *Runner) NotifySandboxToolCallReady(sandboxUUID string) {
 		if err := r.notifications.Publish(sandboxToolCallReadySubject(sandboxUUID), nil); err != nil && r.logger != nil {
 			r.logger.Warn("sandbox tool call ready notification failed", "sandbox_id", sandboxUUID, "error", err)
 		}
+	}
+}
+
+func (r *Runner) notifySandboxPaused(sandboxUUID string) {
+	if r == nil || sandboxUUID == "" || r.notifications == nil {
+		return
+	}
+	if err := r.notifications.Publish(sandboxPausedSubject(sandboxUUID), nil); err != nil && r.logger != nil {
+		r.logger.Warn("sandbox pause notification failed", "sandbox_id", sandboxUUID, "error", err)
 	}
 }
 
@@ -1234,6 +1253,7 @@ func (r *Runner) pauseSessionSandbox(ctx context.Context, sandbox db.Environment
 	if err != nil || !paused {
 		return err
 	}
+	r.notifySandboxPaused(sandbox.UUID)
 	if err := r.pauseProviderWithRetry(ctx, sandbox, providerID); err != nil {
 		r.destroyUnpausableSandbox(ctx, sandbox, providerID, err)
 		return err

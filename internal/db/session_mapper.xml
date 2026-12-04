@@ -31,7 +31,7 @@
         )
         UPDATE sessions SET usage = <include refid="usageIncrement"/>
         WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{sessionUUID}
-RETURNING <include refid="columns"/>
+        RETURNING <include refid="columnsWithoutActivity"/>
     </update>
     <sql id="columns">
         uuid,
@@ -89,6 +89,14 @@ RETURNING <include refid="columns"/>
 
     <select id="FindByExternalID" resultType="sessionRow">
         SELECT <include refid="columns"/>
+        FROM sessions
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND external_id = #{sessionExternalID}
+        AND deleted_at IS NULL
+    </select>
+
+    <select id="FindByExternalIDWithoutActivity" resultType="sessionRow">
+        SELECT <include refid="columnsWithoutActivity"/>
         FROM sessions
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
@@ -318,7 +326,7 @@ RETURNING <include refid="columns"/>
     </select>
 
     <select id="LockForResourceMutation" resultType="sessionRow">
-        SELECT <include refid="columns"/>
+        SELECT <include refid="columnsWithoutActivity"/>
         FROM sessions
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
@@ -328,7 +336,7 @@ RETURNING <include refid="columns"/>
 
     <select id="LockSessionForEvents" resultType="sessionRow">
         SELECT
-        <include refid="columns"/>
+        <include refid="columnsWithoutActivity"/>
         FROM sessions
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}

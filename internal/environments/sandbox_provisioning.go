@@ -97,7 +97,13 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 	if err != nil {
 		return db.EnvironmentSandbox{}, time.Time{}, err
 	}
-	launch := managedAgentRuntimeLaunch{CodeSessionID: code.ExternalID, Recovered: true, Manager: manager}
+	launch := managedAgentRuntimeLaunch{
+		CodeSessionID:      code.ExternalID,
+		Recovered:          true,
+		Manager:            manager,
+		PreloadedResources: resources,
+		HasPreloaded:       true,
+	}
 	runCtx, run := startSandboxRun(ctx, work, trigger)
 	readySandbox, timeoutAt, created, err := r.createEnvironmentSandboxWithResult(runCtx, run, env, &work, &launch)
 	run.end(runCtx, err)

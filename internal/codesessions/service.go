@@ -587,10 +587,24 @@ func (s *Service) publishPreparedInboundEvent(ctx context.Context, prepared prep
 }
 
 func (s *Service) publishWorkerPublicPayloads(ctx context.Context, codeSessionID string, payloads []json.RawMessage) error {
-	if err := s.publishPublicPayloads(ctx, codeSessionID, payloads); err != nil {
+	if len(payloads) == 0 {
+		return nil
+	}
+	codeSession, found, err := s.db.GetCodeSession(ctx, codeSessionID)
+	if err != nil {
 		return err
 	}
-	s.reconcileSubagentEvents(ctx, codeSessionID)
+	if !found {
+		return db.ErrNotFound
+	}
+	if err := s.publishPublicPayloadsForCodeSession(ctx, codeSession, payloads); err != nil {
+		return err
+	}
+	if !usesBrainClaimTransport(codeSession) {
+		if err := s.publishSubagentInternalEvents(ctx, codeSession); err != nil {
+			s.logger.ErrorContext(ctx, "publish subagent internal events", "code_session_id", codeSessionID, "error", err)
+		}
+	}
 	return nil
 }
 
@@ -605,24 +619,18 @@ func (s *Service) publishPublicPayloads(ctx context.Context, codeSessionID strin
 	if !found {
 		return db.ErrNotFound
 	}
+	return s.publishPublicPayloadsForCodeSession(ctx, codeSession, payloads)
+}
+
+func (s *Service) publishPublicPayloadsForCodeSession(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error {
 	if s.sink == nil {
 		return nil
 	}
-	payloads, err = s.enrichSubagentLifecycle(ctx, codeSession, payloads)
+	enriched, err := s.enrichSubagentLifecycle(ctx, codeSession, payloads)
 	if err != nil {
 		return err
 	}
-	return s.sink.PublishCodeSessionEvents(ctx, codeSession, payloads)
-}
-
-func (s *Service) reconcileSubagentEvents(ctx context.Context, codeSessionID string) {
-	codeSession, found, err := s.db.GetCodeSession(ctx, codeSessionID)
-	if err == nil && found {
-		err = s.publishSubagentInternalEvents(ctx, codeSession)
-	}
-	if err != nil {
-		s.logger.ErrorContext(ctx, "publish subagent internal events", "code_session_id", codeSessionID, "error", err)
-	}
+	return s.sink.PublishCodeSessionEvents(ctx, codeSession, enriched)
 }
 
 func (s *Service) publishSubagentInternalEvents(ctx context.Context, codeSession db.CodeSession) error {

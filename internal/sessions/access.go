@@ -27,7 +27,16 @@ func (h *Handler) authorizeSessionContext(ctx context.Context, sessionID string,
 		return db.Session{}, sessionAuthenticationRequired()
 	}
 
-	session, found, err := h.db.GetSession(ctx, principal.WorkspaceUUID, sessionID)
+	var (
+		session db.Session
+		found   bool
+		err     error
+	)
+	if access == sessionAccessRead {
+		session, found, err = h.db.GetSession(ctx, principal.WorkspaceUUID, sessionID)
+	} else {
+		session, found, err = h.db.GetSessionCore(ctx, principal.WorkspaceUUID, sessionID)
+	}
 	if err != nil {
 		return db.Session{}, mapSessionLoadError(err, sessionID)
 	}

@@ -29,7 +29,7 @@ func (h *Handler) PublishCodeSessionEvents(ctx context.Context, codeSession db.C
 	if h == nil || len(payloads) == 0 {
 		return nil
 	}
-	session, found, err := h.db.GetSession(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+	session, found, err := h.db.GetSessionCore(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
 	if err != nil {
 		return err
 	}
@@ -80,5 +80,5 @@ func (h *Handler) PublishCodeSessionEvents(ctx context.Context, codeSession db.C
 	h.codeSessions.PurgeWorkerEvents(ctx, changes.RetiredCodeSessionIDs)
 	h.publishSessionEvents(ctx, changes.Events)
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)
-	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
+	return h.enforceBudgetAfterEvents(ctx, session, events)
 }

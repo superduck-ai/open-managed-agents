@@ -211,6 +211,10 @@ func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing
 		t.Fatalf("running sandbox with inactive work: %v", err)
 	}
 	execClaimTest(t, ctx, database, `UPDATE environment_work SET state='active' WHERE uuid=$1`, work)
+	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='paused' WHERE uuid=$1`, sandbox)
+	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxPaused) || !errors.Is(err, ErrToolCallSandboxPreparing) {
+		t.Fatalf("paused sandbox claim: %v", err)
+	}
 	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='stopping' WHERE uuid=$1`, sandbox)
 	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxRetired) {
 		t.Fatalf("retired claim: %v", err)

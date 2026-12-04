@@ -1,6 +1,9 @@
 package db
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var ErrBundledSkillReadOnly = errors.New("bundled skill cannot be removed")
 
@@ -21,6 +24,8 @@ var ErrChannelAppAlreadyBound = errors.New("渠道应用已绑定")
 var ErrToolCallConflict = errors.New("tool call conflicts with persisted state")
 
 var ErrToolCallSandboxPreparing = errors.New("tool call sandbox is still being prepared")
+
+var ErrToolCallSandboxPaused = fmt.Errorf("%w: paused", ErrToolCallSandboxPreparing)
 
 var ErrToolCallSandboxRetired = errors.New("tool call sandbox no longer accepts calls")
 var ErrChannelCredentialUserRequired = errors.New("channel workspace credential requires a runtime user")

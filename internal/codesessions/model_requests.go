@@ -124,7 +124,7 @@ func (s *Service) BeginModelRequest(ctx context.Context, workspaceID, sessionID,
 	if err != nil {
 		return nil, err
 	}
-	publicSession, found, err := s.db.GetSession(ctx, workspaceID, sessionID)
+	publicSession, found, err := s.db.GetSessionCore(ctx, workspaceID, sessionID)
 	if err != nil {
 		return nil, err
 	}

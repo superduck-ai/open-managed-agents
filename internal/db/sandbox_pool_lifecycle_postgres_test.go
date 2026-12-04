@@ -263,6 +263,21 @@ func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
 	if releasedAttr.State != "stopped" || releasedAttr.PhaseState != SandboxPhaseTerminal {
 		t.Fatalf("released sandbox attr = %+v, want stopped/terminal", releasedAttr)
 	}
+	thirdCode := seedClaimCodeSession(t, ctx, database, 243, "claim", "running")
+	thirdWork, thirdSbx := uuid.NewString(), uuid.NewString()
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_fast_third',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, thirdWork, thirdCode)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state,phase_started_at) SELECT $1,'envsbx_fast_third',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_fast_third','e2b','tpl_fast_pool','creating','preparing',NOW() - INTERVAL '45 seconds' FROM code_sessions WHERE external_id=$3`, thirdSbx, thirdWork, thirdCode)
+	acquiredEntry, acquired, err := store.AcquirePooledSandbox(ctx, key, thirdSbx)
+	if err != nil || !acquired || acquiredEntry.ProviderSandboxID != "prov_fast_1" {
+		t.Fatalf("AcquirePooledSandbox = (%+v, %t, %v)", acquiredEntry, acquired, err)
+	}
+	thirdAttr, err := store.GetSandboxAttribution(ctx, claimTestOrganization, claimTestWorkspace, thirdSbx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(thirdAttr.PhaseStartedAt) > 5*time.Second || thirdAttr.ProviderSandboxID != "prov_fast_1" {
+		t.Fatalf("acquired sandbox attr = %+v, want fresh phase_started_at and prov_fast_1", thirdAttr)
+	}
 	var sessionUUID string
 	if err := database.QueryRowContext(ctx, `SELECT session_uuid FROM code_sessions WHERE external_id = $1`, newCode).Scan(&sessionUUID); err != nil {
 		t.Fatal(err)

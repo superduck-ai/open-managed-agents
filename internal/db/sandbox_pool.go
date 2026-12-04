@@ -108,29 +108,14 @@ func (d *DB) RegisterLeasedPoolSandbox(ctx context.Context, key SandboxPoolKey, 
 }
 
 func (d *DB) AcquirePooledSandbox(ctx context.Context, key SandboxPoolKey, sandboxUUID string) (SandboxPoolEntry, bool, error) {
-	var entry SandboxPoolEntry
-	var acquired bool
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		poolMapper := NewSandboxPoolMapper(executor)
-		row, err := poolMapper.AcquireIdle(ctx, key.mapperParams(), sandboxUUID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		rows, err := NewEnvironmentSandboxMapper(executor).BindPoolEntryAndResetPreparing(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID, row.UUID, row.ProviderSandboxID)
-		if err != nil {
-			return err
-		}
-		if rows == 0 {
-			return ErrInvalidState
-		}
-		entry = row.entry()
-		acquired = true
-		return nil
-	})
-	return entry, acquired, err
+	row, err := NewSandboxPoolMapper(d.mapperDB).AcquireIdle(ctx, key.mapperParams(), sandboxUUID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SandboxPoolEntry{}, false, nil
+	}
+	if err != nil {
+		return SandboxPoolEntry{}, false, err
+	}
+	return row.entry(), true, nil
 }
 
 func (d *DB) ClaimPausedSandboxForPoolSteal(ctx context.Context, key SandboxPoolKey) (EnvironmentSandbox, SandboxPhaseDelta, bool, error) {

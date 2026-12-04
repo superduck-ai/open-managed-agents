@@ -466,21 +466,6 @@
           AND state = 'creating'
     </update>
 
-    <update id="BindPoolEntryAndResetPreparing" result="rows">
-        UPDATE environment_sandboxes
-        SET pool_entry_uuid = #{poolEntryUUID},
-            provider_sandbox_id = #{providerSandboxID},
-            phase_started_at = CASE
-                WHEN phase_state = 'preparing' AND preparing_ms = 0 THEN NOW()
-                ELSE phase_started_at
-            END,
-            updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{sandboxUUID}
-          AND state = 'creating'
-    </update>
-
     <select id="FindActiveForWork" resultType="environmentSandboxMapperRow">
         SELECT
         <include refid="columns"/>

@@ -185,14 +185,6 @@ func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
 			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
 			wantSQLFragments:  []string{"locked_cs AS MATERIALIZED", "FOR NO KEY UPDATE OF cs", "clock_timestamp()", "stop_reason = 'pool_returned'", "state = 'idle_paused'", "AS idle_count"},
 		}},
-		{"bind pool entry and reset preparing", mapperBuilderContract{
-			statement:         environmentSandboxMapperBindPoolEntryAndResetPreparingStatement,
-			bound:             buildEnvironmentSandboxMapperBindPoolEntryAndResetPreparing(yourbatis.DialectPostgres, "org", "ws", "sbx", "pool_1", providerID),
-			wantID:            "EnvironmentSandboxMapper.BindPoolEntryAndResetPreparing",
-			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"poolEntryUUID", "providerSandboxID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"pool_entry_uuid = $1", "provider_sandbox_id = $2", "WHEN phase_state = 'preparing' AND preparing_ms = 0 THEN NOW()", "state = 'creating'"},
-		}},
 		{"update phase with provider sandbox id", mapperBuilderContract{
 			statement: environmentSandboxMapperUpdatePhaseStatement,
 			bound: buildEnvironmentSandboxMapperUpdatePhase(yourbatis.DialectPostgres, environmentSandboxPhaseParams{

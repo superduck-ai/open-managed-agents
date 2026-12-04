@@ -617,13 +617,19 @@ func (r *Runner) buildSandboxPreparationStages(
 			if provisionPackages {
 				return nil
 			}
-			if err := r.recordPoolBaselineIfNeeded(stageCtx, record, providerSandboxID, reusedFromPool); err != nil {
-				return err
-			}
 			if startManager == nil {
-				return nil
+				return r.recordPoolBaselineIfNeeded(stageCtx, record, providerSandboxID, reusedFromPool)
 			}
-			return startManager(stageCtx)
+			baselineErrCh := make(chan error, 1)
+			go func() {
+				baselineErrCh <- r.recordPoolBaselineIfNeeded(stageCtx, record, providerSandboxID, reusedFromPool)
+			}()
+			mgrErr := startManager(stageCtx)
+			baselineErr := <-baselineErrCh
+			if mgrErr != nil {
+				return mgrErr
+			}
+			return baselineErr
 		}})
 	case !provisionPackages && startManager != nil:
 		stages = append(stages, runnerStage{name: "manager_start", run: func(stageCtx context.Context) error {

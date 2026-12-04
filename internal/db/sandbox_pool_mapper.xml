@@ -60,43 +60,94 @@
     </insert>
 
     <update id="AcquireIdle" result="returning" resultType="sandboxPoolRow">
-        WITH candidate AS (
+        WITH target_sbx AS MATERIALIZED (
             SELECT uuid
-            FROM environment_sandbox_pool
+            FROM environment_sandboxes
             WHERE organization_uuid = #{key.OrganizationUUID}
               AND workspace_uuid = #{key.WorkspaceUUID}
-              AND environment_uuid = #{key.EnvironmentUUID}
-              AND template = #{key.Template}
-              AND network_policy_hash = #{key.NetworkPolicyHash}
-              AND state = 'idle_paused'
-            ORDER BY last_released_at DESC NULLS LAST, uuid DESC
+              AND uuid = #{sandboxUUID}
+              AND state = 'creating'
+            FOR UPDATE
+        ),
+        candidate AS MATERIALIZED (
+            SELECT pool.uuid
+            FROM environment_sandbox_pool pool
+            JOIN target_sbx ON TRUE
+            WHERE pool.organization_uuid = #{key.OrganizationUUID}
+              AND pool.workspace_uuid = #{key.WorkspaceUUID}
+              AND pool.environment_uuid = #{key.EnvironmentUUID}
+              AND pool.template = #{key.Template}
+              AND pool.network_policy_hash = #{key.NetworkPolicyHash}
+              AND pool.state = 'idle_paused'
+            ORDER BY pool.last_released_at DESC NULLS LAST, pool.uuid DESC
             LIMIT 1
-            FOR UPDATE SKIP LOCKED
+            FOR UPDATE OF pool SKIP LOCKED
+        ),
+        acquire_clock AS MATERIALIZED (
+            SELECT
+                candidate.uuid AS pool_uuid,
+                target_sbx.uuid AS sandbox_uuid,
+                clk.ts AS ts
+            FROM candidate
+            JOIN target_sbx ON TRUE
+            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+        ),
+        claimed_pool AS (
+            UPDATE environment_sandbox_pool pool
+            SET state = 'leased',
+                leased_sandbox_uuid = #{sandboxUUID},
+                lease_count = pool.lease_count + 1,
+                last_leased_at = acquire_clock.ts,
+                updated_at = acquire_clock.ts
+            FROM acquire_clock
+            WHERE pool.uuid = acquire_clock.pool_uuid
+            RETURNING
+                pool.uuid,
+                pool.organization_uuid,
+                pool.workspace_uuid,
+                pool.environment_uuid,
+                pool.template,
+                pool.network_policy_hash,
+                pool.provider_sandbox_id,
+                pool.state,
+                pool.leased_sandbox_uuid,
+                pool.lease_count,
+                pool.last_leased_at,
+                pool.last_released_at,
+                pool.created_at,
+                pool.updated_at,
+                pool.destroyed_at,
+                acquire_clock.ts AS ts
         )
-        UPDATE environment_sandbox_pool pool
-        SET state = 'leased',
-            leased_sandbox_uuid = #{sandboxUUID},
-            lease_count = pool.lease_count + 1,
-            last_leased_at = NOW(),
-            updated_at = NOW()
-        FROM candidate
-        WHERE pool.uuid = candidate.uuid
+        UPDATE environment_sandboxes sbx
+        SET pool_entry_uuid = claimed_pool.uuid,
+            provider_sandbox_id = claimed_pool.provider_sandbox_id,
+            phase_started_at = CASE
+                WHEN sbx.phase_state = 'preparing' AND sbx.preparing_ms = 0 THEN claimed_pool.ts
+                ELSE sbx.phase_started_at
+            END,
+            updated_at = claimed_pool.ts
+        FROM claimed_pool
+        WHERE sbx.organization_uuid = claimed_pool.organization_uuid
+          AND sbx.workspace_uuid = claimed_pool.workspace_uuid
+          AND sbx.uuid = #{sandboxUUID}
+          AND sbx.state = 'creating'
         RETURNING
-            pool.uuid,
-            pool.organization_uuid,
-            pool.workspace_uuid,
-            pool.environment_uuid,
-            pool.template,
-            pool.network_policy_hash,
-            pool.provider_sandbox_id,
-            pool.state,
-            pool.leased_sandbox_uuid,
-            pool.lease_count,
-            pool.last_leased_at,
-            pool.last_released_at,
-            pool.created_at,
-            pool.updated_at,
-            pool.destroyed_at
+            claimed_pool.uuid,
+            claimed_pool.organization_uuid,
+            claimed_pool.workspace_uuid,
+            claimed_pool.environment_uuid,
+            claimed_pool.template,
+            claimed_pool.network_policy_hash,
+            claimed_pool.provider_sandbox_id,
+            claimed_pool.state,
+            claimed_pool.leased_sandbox_uuid,
+            claimed_pool.lease_count,
+            claimed_pool.last_leased_at,
+            claimed_pool.last_released_at,
+            claimed_pool.created_at,
+            claimed_pool.updated_at,
+            claimed_pool.destroyed_at
     </update>
 
     <update id="TransferLeaseBySandbox" result="returning" resultType="sandboxPoolTransferRow">

@@ -375,10 +375,14 @@ func sandboxSanitizeCommand() string {
 		"  if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then exit 16; fi\n" +
 		"fi\n" +
 		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15\n" +
+		"rm -rf /tmp/rclone-mounts /tmp/rclone-mount-config.json &\n" +
+		"rm_rclone_pid=$!\n" +
 		"mkdir -p /home/user /tmp /var/tmp /dev/shm /root/.claude/skills\n" +
-		"rm -rf /tmp/rclone-mounts /tmp/rclone-mount-config.json\n" +
-		"find /root/.claude/skills -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n" +
-		"wait \"$clean_bg_pid\"\n" +
+		"for item in /root/.claude/skills/* /root/.claude/skills/.[!.]* /root/.claude/skills/..?*; do\n" +
+		"  [ -e \"$item\" ] || [ -L \"$item\" ] || continue\n" +
+		"  rm -rf -- \"$item\"\n" +
+		"done\n" +
+		"wait \"$rm_rclone_pid\" \"$clean_bg_pid\"\n" +
 		"if [ -n \"$baseline_pid\" ]; then\n" +
 		"  wait \"$baseline_pid\" || exit 17\n" +
 		"fi\n"
@@ -966,7 +970,7 @@ type provisionedSandboxResult struct {
 	deferredLeaseExtend bool
 }
 
-const poolFreshReleaseParallelWindow = 5 * time.Second
+const poolFreshReleaseParallelWindow = 8 * time.Second
 
 func (r *Runner) provisionOrAcquireProviderSandbox(
 	ctx context.Context,

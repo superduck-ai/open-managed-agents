@@ -332,6 +332,18 @@ func sessionHasGitRepositoryResourceTx(ctx context.Context, executor yourbatis.E
 	return false, nil
 }
 
+func (d *DB) ReconcileExpiredRunningSandboxes(ctx context.Context, cutoff time.Time, limit int) (int, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := NewSandboxLifecycleMapper(d.mapperDB).ReconcileExpiredRunning(ctx, cutoff, limit)
+	if err != nil {
+		return 0, err
+	}
+	d.notifySandboxPhaseDeltas(ctx, sandboxPhaseDeltas(rows))
+	return len(rows), nil
+}
+
 func (r sandboxLifecycleRow) reclaimTarget() SandboxReclaimTarget {
 	return SandboxReclaimTarget{
 		OrganizationUUID:  r.OrganizationUUID,

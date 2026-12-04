@@ -109,4 +109,13 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template"},
 		wantSQLFragments:  []string{"state = 'creating'", "provider_sandbox_id IS NULL"},
 	})
+	orphaned := buildSandboxPoolMapperClaimOrphanedLeased(yourbatis.DialectPostgres, time.Now(), 50)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperClaimOrphanedLeasedStatement,
+		bound:             orphaned,
+		wantID:            "SandboxPoolMapper.ClaimOrphanedLeased",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"cutoff", "limit"},
+		wantSQLFragments:  []string{"pool.state = 'leased'", "pool.updated_at <= $1", "sbx.state IN ('stopped', 'failed')", "LIMIT $2", "FOR UPDATE OF pool SKIP LOCKED", "SET state = 'draining'"},
+	})
 }

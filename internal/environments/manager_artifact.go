@@ -339,37 +339,6 @@ func managerArtifactLinkCommand(target, entry string) string {
 		"mv -f -- \"$staging/link\" " + shellQuote(entry)
 }
 
-func (s *managerArtifactSource) cachedSHA256() string {
-	if s == nil {
-		return ""
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cached == nil {
-		return ""
-	}
-	return s.cached.sha256
-}
-
-func (r *Runner) hasVerifiedManagerArtifact(sandboxID string) bool {
-	if r == nil || r.managerArtifacts == nil || sandboxID == "" {
-		return false
-	}
-	sha := r.managerArtifacts.cachedSHA256()
-	if sha == "" {
-		return false
-	}
-	recorded, ok := r.verifiedManagers.Load(sandboxID)
-	return ok && recorded == sha
-}
-
-func (r *Runner) recordVerifiedManagerArtifact(sandboxID, sha string) {
-	if r == nil || sandboxID == "" || sha == "" {
-		return
-	}
-	r.verifiedManagers.Store(sandboxID, sha)
-}
-
 func (r *Runner) installEnvironmentManager(ctx context.Context, sandboxID string) error {
 	if r.managerArtifacts == nil {
 		return nil
@@ -377,9 +346,6 @@ func (r *Runner) installEnvironmentManager(ctx context.Context, sandboxID string
 	if reusable, err := r.reuseEnvironmentManager(ctx, sandboxID, environmentManagerPath); err != nil {
 		return err
 	} else if reusable {
-		if sha := r.managerArtifacts.cachedSHA256(); sha != "" {
-			r.recordVerifiedManagerArtifact(sandboxID, sha)
-		}
 		return nil
 	}
 	artifact, err := r.managerArtifacts.Load(ctx)
@@ -402,7 +368,6 @@ func (r *Runner) installEnvironmentManager(ctx context.Context, sandboxID string
 	if err := r.runSandboxCommand(ctx, sandboxID, command, managerArtifactActivateLimit); err != nil {
 		return r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_activate", errEnvironmentManagerInstall, err)
 	}
-	r.recordVerifiedManagerArtifact(sandboxID, artifact.SHA256)
 	r.logger.InfoContext(ctx, "environment manager artifact installed", "sandbox_id", sandboxID, "manager_sha256", artifact.SHA256, "size_bytes", artifact.Size)
 	return nil
 }

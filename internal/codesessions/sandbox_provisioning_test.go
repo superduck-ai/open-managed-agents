@@ -213,3 +213,35 @@ func TestEnsureSessionSandboxRenewsOnlyWhenProvisionerTimeoutIsStale(t *testing.
 		})
 	}
 }
+
+func TestEnsureSessionSandboxSkipsSetTimeoutWhenPersistedLeaseIsFreshAcrossPods(t *testing.T) {
+	providerID := "provider-sandbox-shared"
+	timeout := 30 * time.Second
+	freshLease := time.Now().Add(25 * time.Second)
+	extender := &countingTimeoutExtender{}
+	handler := &Handler{
+		service: &Service{sandboxProvisioner: freshSandboxProvisioner{
+			sandbox: db.EnvironmentSandbox{
+				ProviderSandboxID: &providerID,
+				State:             "running",
+				LeaseExpiresAt:    &freshLease,
+			},
+			timeoutAt: time.Now().Add(-time.Minute),
+		}},
+		sandboxTimeoutExtender: extender,
+	}
+	handler.cfg.E2B.SandboxTimeout = timeout
+	if err := handler.ensureSessionSandbox(context.Background(), db.CodeSession{UUID: "55555555-5555-4555-8555-555555555555"}, true); err != nil {
+		t.Fatal(err)
+	}
+	if got := extender.calls.Load(); got != 0 {
+		t.Fatalf("redundant cross-pod SetTimeout calls = %d, want 0", got)
+	}
+	if !sandboxLeaseFresh(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &freshLease}, time.Now(), timeout) {
+		t.Fatal("expected persisted running lease with 25s remaining of 30s to be fresh")
+	}
+	staleLease := time.Now().Add(15 * time.Second)
+	if sandboxLeaseFresh(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &staleLease}, time.Now(), timeout) {
+		t.Fatal("expected persisted running lease with 15s remaining of 30s to be stale")
+	}
+}

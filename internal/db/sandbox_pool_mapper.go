@@ -57,6 +57,7 @@ type SandboxPoolMapper interface {
 	FindStealablePausedSandbox(ctx context.Context, key sandboxPoolKeyParams) (string, bool, error)
 	ClaimExcessIdle(ctx context.Context, key sandboxPoolKeyParams, limit int) ([]sandboxPoolRow, error)
 	ClaimExpiredIdle(ctx context.Context, cutoff time.Time, limit int) ([]sandboxPoolRow, error)
+	ClaimOrphanedLeased(ctx context.Context, cutoff time.Time, limit int) ([]sandboxPoolRow, error)
 	ListDraining(ctx context.Context, limit int) ([]sandboxPoolRow, error)
 	MarkDrainingByProviderID(ctx context.Context, organizationUUID, workspaceUUID, providerSandboxID string) (int64, error)
 	MarkDestroyedByUUID(ctx context.Context, organizationUUID, workspaceUUID, poolEntryUUID string) (int64, error)

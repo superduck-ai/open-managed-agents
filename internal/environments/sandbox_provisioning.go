@@ -124,7 +124,13 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 		}
 		if sandbox.State == "running" && sandbox.ProviderSandboxID != nil {
 			if created {
-				return sandbox, sandbox.CreatedAt, nil
+				timeoutAt := time.Now()
+				if sandbox.LeaseExpiresAt != nil {
+					timeoutAt = sandbox.LeaseExpiresAt.Add(-r.sandboxTimeout())
+				} else if !sandbox.PhaseStartedAt.IsZero() {
+					timeoutAt = sandbox.PhaseStartedAt
+				}
+				return sandbox, timeoutAt, nil
 			}
 			renewedAt, err := r.renewSessionSandbox(ctx, sandbox)
 			return sandbox, renewedAt, err

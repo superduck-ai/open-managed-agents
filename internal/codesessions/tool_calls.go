@@ -195,6 +195,8 @@ func (h *Handler) handleToolCallSubmit(w http.ResponseWriter, r *http.Request) {
 	}})
 	if err == nil {
 		h.notifyToolCall(call)
+	} else {
+		h.scheduleSandboxQuiesceIfIdle(context.WithoutCancel(r.Context()), scope)
 	}
 	h.finishToolCall(w, r, call, err)
 }

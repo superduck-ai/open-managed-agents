@@ -379,3 +379,16 @@ func TestResolveLimitedNetworkIncludesMCPHostsWhenAllowed(t *testing.T) {
 		t.Fatalf("AllowOut = %#v, want %#v", resolution.Network.AllowOut, want)
 	}
 }
+
+func TestNeedsParentMkdirSkipsStandardSystemDirectories(t *testing.T) {
+	for _, skip := range []string{"", ".", "/", "/tmp", "/var/tmp", "/run"} {
+		if needsParentMkdir(skip) {
+			t.Fatalf("needsParentMkdir(%q) = true, want false", skip)
+		}
+	}
+	for _, need := range []string{"/root/.claude", "/opt/env-runner", "/tmp/nested"} {
+		if !needsParentMkdir(need) {
+			t.Fatalf("needsParentMkdir(%q) = false, want true", need)
+		}
+	}
+}

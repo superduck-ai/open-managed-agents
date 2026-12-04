@@ -393,11 +393,18 @@ func (d *DB) ClaimExpiredPooledSandboxes(ctx context.Context, cutoff time.Time, 
 	if err != nil {
 		return nil, err
 	}
-	entries := make([]SandboxPoolEntry, 0, len(rows))
-	for _, row := range rows {
-		entries = append(entries, row.entry())
+	return poolEntriesFromRows(rows), nil
+}
+
+func (d *DB) ClaimOrphanedLeasedPooledSandboxes(ctx context.Context, cutoff time.Time, limit int) ([]SandboxPoolEntry, error) {
+	if limit <= 0 {
+		limit = 100
 	}
-	return entries, nil
+	rows, err := NewSandboxPoolMapper(d.mapperDB).ClaimOrphanedLeased(ctx, cutoff, limit)
+	if err != nil {
+		return nil, err
+	}
+	return poolEntriesFromRows(rows), nil
 }
 
 func (d *DB) ListDrainingPooledSandboxes(ctx context.Context, limit int) ([]SandboxPoolEntry, error) {
@@ -408,11 +415,15 @@ func (d *DB) ListDrainingPooledSandboxes(ctx context.Context, limit int) ([]Sand
 	if err != nil {
 		return nil, err
 	}
+	return poolEntriesFromRows(rows), nil
+}
+
+func poolEntriesFromRows(rows []sandboxPoolRow) []SandboxPoolEntry {
 	entries := make([]SandboxPoolEntry, 0, len(rows))
 	for _, row := range rows {
 		entries = append(entries, row.entry())
 	}
-	return entries, nil
+	return entries
 }
 
 func (d *DB) MarkPoolSandboxDraining(ctx context.Context, organizationUUID, workspaceUUID, providerSandboxID string) error {

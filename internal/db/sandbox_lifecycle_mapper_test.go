@@ -149,3 +149,25 @@ func TestSandboxLifecycleMapperArchivedSessionCandidatesAreScoped(t *testing.T) 
 		wantSQLFragments:  []string{"work.organization_uuid = $1", "work.workspace_uuid = $2", "work.session_uuid = $3", "s.archived_at IS NOT NULL", "sandbox.state = 'stopping'", "sandbox.stop_reason IN ('session_archived', 'session_deleted')", "ORDER BY sandbox.uuid"},
 	})
 }
+
+func TestSandboxLifecycleMapperReconcileExpiredRunningTargetsIdleExpiredLeases(t *testing.T) {
+	cutoff := time.Date(2026, time.December, 4, 12, 0, 0, 0, time.UTC)
+	bound := buildSandboxLifecycleMapperReconcileExpiredRunning(yourbatis.DialectPostgres, cutoff, 50)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxLifecycleMapperReconcileExpiredRunningStatement,
+		bound:             bound,
+		wantID:            "SandboxLifecycleMapper.ReconcileExpiredRunning",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"cutoff", "limit"},
+		wantSQLFragments: []string{
+			"sandbox.state = 'running'",
+			"sandbox.lease_expires_at IS NOT NULL",
+			"sandbox.lease_expires_at <= $1",
+			"tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')",
+			"LIMIT $2",
+			"FOR UPDATE OF sandbox SKIP LOCKED",
+			"SET state = 'paused'",
+			"phase_state = 'paused'",
+		},
+	})
+}

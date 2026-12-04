@@ -272,19 +272,23 @@ func sandboxSanitizeCommand() string {
 		"  printf 'unmount_strict failed: %s\\n' \"$target\" >&2\n" +
 		"  return 1\n" +
 		"}\n" +
+		"unmount_pids=\"\"\n" +
 		"for target in /mnt/user-data/outputs /mnt/session/outputs /mnt/session/uploads /mnt/transcripts /mnt/user-data/tool_results /root/.claude/skills /mnt/memory/*; do\n" +
 		"  [ -e \"$target\" ] || continue\n" +
-		"  unmount_strict \"$target\" || exit 13\n" +
+		"  mountpoint -q \"$target\" 2>/dev/null || continue\n" +
+		"  unmount_strict \"$target\" &\n" +
+		"  unmount_pids=\"$unmount_pids $!\"\n" +
+		"done\n" +
+		"for upid in $unmount_pids; do\n" +
+		"  wait \"$upid\" || exit 13\n" +
 		"done\n" +
 		"while read -r _ mp fstype _; do\n" +
 		"  case \"$fstype\" in fuse.rclone*) unmount_strict \"$mp\" || exit 14 ;; esac\n" +
 		"done < /proc/mounts\n" +
 		"if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then exit 16; fi\n" +
 		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15\n" +
-		"for dir in /home/user /tmp /var/tmp /dev/shm; do\n" +
-		"  mkdir -p \"$dir\"\n" +
-		"  find \"$dir\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n" +
-		"done\n" +
+		"mkdir -p /home/user /tmp /var/tmp /dev/shm\n" +
+		"find /home/user /tmp /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n" +
 		"rm -rf /root/.claude/MEMORY.md /root/.claude/skills /root/.cache /root/.local /root/.npm /root/.pip /root/.cargo /root/.gem /root/go\n" +
 		"mkdir -p /root/.claude/skills\n" +
 		"if [ -f " + poolBaselineFilePath + " ]; then\n" +
@@ -1072,6 +1076,14 @@ func (r *Runner) destroyUnpausableSandbox(ctx context.Context, sandbox db.Enviro
 	r.destroyPoolSandboxAndSettle(ctx, sandbox, providerID, "destroy sandbox that failed pause", "pause_failed", cause)
 }
 
+func (r *Runner) shouldExtendBeforePoolSanitize(sandbox db.EnvironmentSandbox, now time.Time) bool {
+	if sandbox.State != "running" || sandbox.LeaseExpiresAt == nil {
+		return true
+	}
+	margin := min(r.sandboxTimeout()/2, 15*time.Second)
+	return sandbox.LeaseExpiresAt.Sub(now) < margin
+}
+
 func (r *Runner) releaseRunningSandboxToWarmPool(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string) (bool, error) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.poolCleanupTimeout())
 	defer cancel()
@@ -1079,9 +1091,11 @@ func (r *Runner) releaseRunningSandboxToWarmPool(ctx context.Context, sandbox db
 	if err != nil || !began {
 		return false, err
 	}
-	if err := r.provider.SetTimeout(cleanupCtx, providerID, r.sandboxTimeout()); err != nil {
-		r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
-		return true, nil
+	if r.shouldExtendBeforePoolSanitize(sandbox, time.Now()) {
+		if err := r.provider.SetTimeout(cleanupCtx, providerID, r.sandboxTimeout()); err != nil {
+			r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
+			return true, nil
+		}
 	}
 	if err := r.runSandboxCommand(cleanupCtx, providerID, sandboxSanitizeCommand(), r.poolCommandTimeout()); err != nil {
 		r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
@@ -1098,9 +1112,11 @@ func (r *Runner) handoffRunningSandboxToPool(ctx context.Context, sandbox db.Env
 	if err != nil || !began {
 		return false, err
 	}
-	if err := r.provider.SetTimeout(cleanupCtx, providerID, r.sandboxTimeout()); err != nil {
-		r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
-		return true, nil
+	if r.shouldExtendBeforePoolSanitize(sandbox, time.Now()) {
+		if err := r.provider.SetTimeout(cleanupCtx, providerID, r.sandboxTimeout()); err != nil {
+			r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
+			return true, nil
+		}
 	}
 	if err := r.runSandboxCommand(cleanupCtx, providerID, sandboxSanitizeCommand(), r.poolCommandTimeout()); err != nil {
 		r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
@@ -1165,8 +1181,6 @@ func (r *Runner) finishSanitizedSandboxToPool(ctx context.Context, sandbox db.En
 	})
 	recordSandboxPauseAction(ctx, "pool_return")
 	for _, victim := range victims {
-		r.verifiedManagers.Delete(victim.ProviderSandboxID)
-		r.verifiedOutputsAliases.Delete(victim.ProviderSandboxID)
 		r.poolKeys.Delete(victim.ProviderSandboxID)
 		killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), poolKillTimeout)
 		if killErr := r.provider.Kill(killCtx, victim.ProviderSandboxID); killErr == nil {
@@ -1230,8 +1244,6 @@ func (r *Runner) destroyReturningPoolSandbox(ctx context.Context, sandbox db.Env
 
 func (r *Runner) destroyPoolSandboxAndSettle(ctx context.Context, sandbox db.EnvironmentSandbox, providerID, message, stopReason string, cause error) {
 	poolKey, hasPoolKey := r.poolKeyForSandbox(providerID)
-	r.verifiedManagers.Delete(providerID)
-	r.verifiedOutputsAliases.Delete(providerID)
 	r.poolKeys.Delete(providerID)
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), poolKillTimeout)
 	defer cancel()
@@ -1256,8 +1268,6 @@ func (r *Runner) destroyPoolSandboxAndSettle(ctx context.Context, sandbox db.Env
 
 func (r *Runner) destroyDirtyPoolSandbox(ctx context.Context, organizationUUID, workspaceUUID, providerID string, cause error) {
 	poolKey, hasPoolKey := r.poolKeyForSandbox(providerID)
-	r.verifiedManagers.Delete(providerID)
-	r.verifiedOutputsAliases.Delete(providerID)
 	r.poolKeys.Delete(providerID)
 	killCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), poolKillTimeout)
 	defer cancel()

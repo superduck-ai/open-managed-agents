@@ -355,7 +355,7 @@ func TestSandboxPreparationInitialCheckRenewsOnlyAfterRenewalWindow(t *testing.T
 			runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
 			record := preparationTestSandbox(t, database, work)
 			record.CreatedAt = time.Now().Add(-tc.age)
-			_, stop, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture")
+			_, stop, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture", false)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -37,6 +37,17 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 	var outcome singleflight.Result
 	select {
 	case <-ctx.Done():
+		go func() {
+			late := <-provisioning
+			if late.Err != nil || h.db == nil {
+				return
+			}
+			h.scheduleSandboxQuiesceIfIdle(context.Background(), db.SandboxToolCallScope{
+				OrganizationUUID: session.OrganizationUUID,
+				WorkspaceUUID:    session.WorkspaceUUID,
+				CodeSessionID:    session.ExternalID,
+			})
+		}()
 		return errors.Join(errSandboxUnavailable, ctx.Err())
 	case outcome = <-provisioning:
 	}
@@ -56,6 +67,13 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 	return nil
 }
 
+func sandboxLeaseFresh(sandbox db.EnvironmentSandbox, now time.Time, timeout time.Duration) bool {
+	if sandbox.State != "running" || sandbox.LeaseExpiresAt == nil || timeout <= 0 {
+		return false
+	}
+	return sandbox.LeaseExpiresAt.Sub(now) > timeout-sandboxRenewalWindow(timeout)
+}
+
 func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.SandboxToolCallScope) {
 	if scope.CodeSessionID == "" {
 		return
@@ -64,10 +82,15 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 	if err != nil {
 		return
 	}
-	leaseExp := time.Now().UTC().Add(h.cfg.E2B.SandboxTimeout)
+	now := time.Now()
+	leaseExp := now.UTC().Add(h.cfg.E2B.SandboxTimeout)
 	var renewErr error
 	renewed := false
-	if sandbox.ProviderSandboxID != nil && !h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, time.Now(), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
+	fresh := sandboxLeaseFresh(sandbox, now, h.cfg.E2B.SandboxTimeout)
+	if fresh && sandbox.ProviderSandboxID != nil && *sandbox.ProviderSandboxID != "" {
+		h.sandboxRenewals.record(*sandbox.ProviderSandboxID, sandbox.LeaseExpiresAt.Add(-h.cfg.E2B.SandboxTimeout), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+	}
+	if !fresh && sandbox.ProviderSandboxID != nil && !h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, now, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
 		if h.sandboxTimeoutExtender != nil && *sandbox.ProviderSandboxID != "" {
 			if err := h.sandboxTimeoutExtender.SetTimeout(ctx, *sandbox.ProviderSandboxID, h.cfg.E2B.SandboxTimeout); err != nil {
 				renewErr = err
@@ -79,6 +102,9 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 		}
 	}
 	if renewErr != nil {
+		return
+	}
+	if !renewed && sandbox.State == "running" && sandbox.PhaseState == db.SandboxPhaseToolExecuting {
 		return
 	}
 	transition := db.SandboxPhaseTransition{
@@ -106,7 +132,7 @@ func (h *Handler) notifySandboxToolCallReady(sandboxUUID string) {
 }
 
 func (h *Handler) scheduleSandboxQuiesceIfIdle(ctx context.Context, scope db.SandboxToolCallScope) {
-	if h.service.sandboxProvisioner == nil || scope.CodeSessionID == "" {
+	if h.db == nil || h.service.sandboxProvisioner == nil || scope.CodeSessionID == "" {
 		return
 	}
 	session, found, err := h.db.GetScopedCodeSession(ctx, scope.OrganizationUUID, scope.WorkspaceUUID, scope.CodeSessionID)

@@ -65,4 +65,5 @@ type SandboxLifecycleMapper interface {
 	FinishStop(ctx context.Context, scope sandboxLifecycleScope) (int64, error)
 	BeginRemovalStop(ctx context.Context, organizationUUID, workspaceUUID, sessionUUID string) ([]sandboxPhaseDeltaRow, error)
 	BeginCodeSessionTerminationStop(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID string) ([]sandboxPhaseDeltaRow, error)
+	ReconcileExpiredRunning(ctx context.Context, cutoff time.Time, limit int) ([]sandboxPhaseDeltaRow, error)
 }

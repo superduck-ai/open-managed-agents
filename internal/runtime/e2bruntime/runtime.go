@@ -250,7 +250,7 @@ func (p *E2BProvider) writeFile(ctx context.Context, sandboxID string, filePath 
 	if err != nil {
 		return err
 	}
-	if dir := pathpkg.Dir(filePath); dir != "." && dir != "/" {
+	if dir := pathpkg.Dir(filePath); needsParentMkdir(dir) {
 		if _, err := sandbox.Commands.Run(ctx, "mkdir -p "+shellQuote(dir), nil); err != nil {
 			p.handles.evict(sandboxID)
 			return err
@@ -261,6 +261,15 @@ func (p *E2BProvider) writeFile(ctx context.Context, sandboxID string, filePath 
 		p.handles.evict(sandboxID)
 	}
 	return err
+}
+
+func needsParentMkdir(dir string) bool {
+	switch dir {
+	case "", ".", "/", "/tmp", "/var/tmp", "/run":
+		return false
+	default:
+		return true
+	}
 }
 
 func (p *E2BProvider) RunCommand(ctx context.Context, sandboxID string, request CommandRequest) (result CommandResult, err error) {
@@ -517,7 +526,26 @@ func (p *E2BProvider) StartBackgroundCommand(ctx context.Context, sandboxID stri
 	if strings.TrimSpace(command) == "" {
 		return errors.New("sandbox command is required")
 	}
-	sandbox, err := p.connect(ctx, sandboxID)
+	err = p.startBackgroundCommandOnce(ctx, sandboxID, command, stdin, false)
+	if err != nil && ctx.Err() == nil && strings.HasPrefix(err.Error(), "start sandbox background command:") {
+		p.handles.evict(sandboxID)
+		select {
+		case <-ctx.Done():
+		case <-time.After(20 * time.Millisecond):
+		}
+		err = p.startBackgroundCommandOnce(ctx, sandboxID, command, stdin, true)
+	}
+	return err
+}
+
+func (p *E2BProvider) startBackgroundCommandOnce(ctx context.Context, sandboxID, command string, stdin []byte, fresh bool) error {
+	var sandbox *e2b.Sandbox
+	var err error
+	if fresh {
+		sandbox, err = p.connectFresh(ctx, sandboxID)
+	} else {
+		sandbox, err = p.connect(ctx, sandboxID)
+	}
 	if err != nil {
 		return err
 	}

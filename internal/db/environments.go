@@ -508,15 +508,22 @@ func (d *DB) GetPendingEnvironmentSandboxForWork(ctx context.Context, work Envir
 }
 
 func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID string, externalID, state string, providerSandboxID *string, lastError *string, stoppedAt *time.Time) error {
-	return d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, state, nil, providerSandboxID, lastError, stoppedAt)
+	return d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, state, nil, providerSandboxID, lastError, stoppedAt, "", nil)
+}
+
+func (d *DB) MarkEnvironmentSandboxRunningWithPhase(ctx context.Context, workspaceUUID, externalID, providerSandboxID, initialPhase string, leaseExpiresAt time.Time) error {
+	if initialPhase == "" {
+		initialPhase = SandboxPhaseIdleRunning
+	}
+	return d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, "running", nil, &providerSandboxID, nil, nil, initialPhase, &leaseExpiresAt)
 }
 
 func (d *DB) MarkEnvironmentSandboxStopping(ctx context.Context, workspaceUUID, externalID, stopReason string, providerSandboxID, lastError *string) error {
 	reason := optionalEnvironmentString(stopReason)
-	return d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, "stopping", reason, providerSandboxID, lastError, nil)
+	return d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, "stopping", reason, providerSandboxID, lastError, nil, "", nil)
 }
 
-func (d *DB) updateEnvironmentSandboxStateWithReason(ctx context.Context, workspaceUUID string, externalID, state string, stopReason, providerSandboxID, lastError *string, stoppedAt *time.Time) error {
+func (d *DB) updateEnvironmentSandboxStateWithReason(ctx context.Context, workspaceUUID string, externalID, state string, stopReason, providerSandboxID, lastError *string, stoppedAt *time.Time, targetPhase string, leaseExpiresAt *time.Time) error {
 	var delta SandboxPhaseDelta
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewEnvironmentSandboxMapper(executor)
@@ -540,18 +547,25 @@ func (d *DB) updateEnvironmentSandboxStateWithReason(ctx context.Context, worksp
 		if err != nil || !foundAfter {
 			return err
 		}
-		if (after.State != locked.State || after.State == "failed" || after.State == "stopped") && locked.PhaseState != SandboxPhaseTerminal {
+		if (after.State != locked.State || after.State == "failed" || after.State == "stopped" || (targetPhase != "" && targetPhase != locked.PhaseState)) && locked.PhaseState != SandboxPhaseTerminal {
 			now, err := mapper.Now(ctx)
 			if err != nil {
 				return err
+			}
+			nextPhase := phaseForSandboxState(after.State)
+			var nextLease *time.Time
+			if after.State == "running" && targetPhase != "" {
+				nextPhase = targetPhase
+				nextLease = leaseExpiresAt
 			}
 			_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, locked, now, SandboxPhaseTransition{
 				OrganizationUUID: after.OrganizationUUID,
 				WorkspaceUUID:    after.WorkspaceUUID,
 				SandboxUUID:      after.UUID,
 				NextState:        after.State,
-				NextPhase:        phaseForSandboxState(after.State),
+				NextPhase:        nextPhase,
 				StopReason:       after.StopReason,
+				LeaseExpiresAt:   nextLease,
 			})
 			return err
 		}

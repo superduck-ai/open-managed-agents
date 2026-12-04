@@ -259,3 +259,58 @@ func TestSandboxPoolCoordinatorEnforcesHardActiveCapAndCachesLiveCount(t *testin
 		t.Fatalf("expected live count cache and backoff to limit DB queries, got %d", queries)
 	}
 }
+
+func TestShouldExtendBeforePoolSanitizeSkipsFreshRunningLease(t *testing.T) {
+	runner := &Runner{}
+	runner.cfg.E2B.SandboxTimeout = 30 * time.Second
+	now := time.Date(2026, time.December, 4, 12, 0, 0, 0, time.UTC)
+	freshExp := now.Add(25 * time.Second)
+	if runner.shouldExtendBeforePoolSanitize(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &freshExp}, now) {
+		t.Fatal("expected running sandbox with 25s remaining to skip SetTimeout before sanitize")
+	}
+	nearExp := now.Add(5 * time.Second)
+	if !runner.shouldExtendBeforePoolSanitize(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &nearExp}, now) {
+		t.Fatal("expected running sandbox with 5s remaining to extend before sanitize")
+	}
+	if !runner.shouldExtendBeforePoolSanitize(db.EnvironmentSandbox{State: "paused", LeaseExpiresAt: &freshExp}, now) {
+		t.Fatal("expected paused sandbox to always call SetTimeout before sanitize")
+	}
+}
+
+func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing.T) {
+	runner := &Runner{managerArtifacts: &managerArtifactSource{}}
+	reusedStages := runner.buildSandboxPreparationStages(
+		context.Background(),
+		db.EnvironmentSandbox{},
+		"sbx-reused",
+		false,
+		true,
+		&managedAgentLaunchPreparation{},
+		&managedAgentRuntimeLaunch{CodeSessionID: "cse_1"},
+		func(context.Context) error { return nil },
+	)
+	var reusedNames []string
+	for _, stage := range reusedStages {
+		reusedNames = append(reusedNames, stage.name)
+	}
+	if strings.Join(reusedNames, ",") != "manager_start,filestore" {
+		t.Fatalf("reused stages = %v, want [manager_start filestore]", reusedNames)
+	}
+	coldStages := runner.buildSandboxPreparationStages(
+		context.Background(),
+		db.EnvironmentSandbox{},
+		"sbx-cold",
+		false,
+		false,
+		&managedAgentLaunchPreparation{},
+		&managedAgentRuntimeLaunch{CodeSessionID: "cse_1"},
+		func(context.Context) error { return nil },
+	)
+	var coldNames []string
+	for _, stage := range coldStages {
+		coldNames = append(coldNames, stage.name)
+	}
+	if strings.Join(coldNames, ",") != "packages,manager_install,filestore" {
+		t.Fatalf("cold stages = %v, want [packages manager_install filestore]", coldNames)
+	}
+}

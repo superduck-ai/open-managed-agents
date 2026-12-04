@@ -295,6 +295,49 @@
             pool.destroyed_at
     </update>
 
+    <update id="ClaimOrphanedLeased" result="returning" resultType="sandboxPoolRow">
+        WITH victims AS (
+            SELECT pool.uuid
+            FROM environment_sandbox_pool pool
+            LEFT JOIN environment_sandboxes sbx
+              ON sbx.uuid = pool.leased_sandbox_uuid
+             AND sbx.organization_uuid = pool.organization_uuid
+             AND sbx.workspace_uuid = pool.workspace_uuid
+            WHERE pool.state = 'leased'
+              AND pool.updated_at &lt;= #{cutoff}
+              AND (
+                  pool.leased_sandbox_uuid IS NULL
+                  OR sbx.uuid IS NULL
+                  OR sbx.state IN ('stopped', 'failed')
+              )
+            ORDER BY pool.updated_at ASC, pool.uuid ASC
+            LIMIT #{limit}
+            FOR UPDATE OF pool SKIP LOCKED
+        )
+        UPDATE environment_sandbox_pool pool
+        SET state = 'draining',
+            leased_sandbox_uuid = NULL,
+            updated_at = NOW()
+        FROM victims
+        WHERE pool.uuid = victims.uuid
+        RETURNING
+            pool.uuid,
+            pool.organization_uuid,
+            pool.workspace_uuid,
+            pool.environment_uuid,
+            pool.template,
+            pool.network_policy_hash,
+            pool.provider_sandbox_id,
+            pool.state,
+            pool.leased_sandbox_uuid,
+            pool.lease_count,
+            pool.last_leased_at,
+            pool.last_released_at,
+            pool.created_at,
+            pool.updated_at,
+            pool.destroyed_at
+    </update>
+
     <select id="ListDraining" resultType="sandboxPoolRow">
         SELECT <include refid="columns"/>
         FROM environment_sandbox_pool

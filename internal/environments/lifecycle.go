@@ -17,14 +17,16 @@ import (
 )
 
 const (
-	SandboxLifecycleQueue     = "sandbox_lifecycle"
-	lifecycleBatchSize        = 100
-	sandboxSweepID            = "sandbox_lifecycle_sweep"
-	sandboxSweepCron          = "* * * * *"
-	sandboxSweepTimezone      = "UTC"
-	removalReclaimConcurrency = 4
-	removalReclaimTimeout     = 30 * time.Second
-	removalRetryTimeout       = 5 * time.Second
+	SandboxLifecycleQueue        = "sandbox_lifecycle"
+	lifecycleBatchSize           = 100
+	sandboxSweepID               = "sandbox_lifecycle_sweep"
+	sandboxSweepCron             = "* * * * *"
+	sandboxSweepTimezone         = "UTC"
+	removalReclaimConcurrency    = 4
+	removalReclaimTimeout        = 30 * time.Second
+	removalRetryTimeout          = 5 * time.Second
+	orphanedPoolLeaseGrace       = 30 * time.Second
+	expiredRunningReconcileGrace = 5 * time.Second
 )
 
 type SandboxPoolReturner interface {
@@ -202,27 +204,35 @@ func (w *sandboxSweepWorker) Work(ctx context.Context, _ *river.Job[sandboxSweep
 	return w.lifecycle.enqueueReclaims(ctx, client)
 }
 
+func (l *SandboxLifecycle) destroyPooledEntries(ctx context.Context, entries []db.SandboxPoolEntry) {
+	for _, entry := range entries {
+		if err := l.provider.Kill(ctx, entry.ProviderSandboxID); err == nil {
+			_ = l.database.MarkPoolSandboxDestroyed(ctx, entry.OrganizationUUID, entry.WorkspaceUUID, entry.UUID)
+		}
+	}
+}
+
 func (l *SandboxLifecycle) reclaimPooledSandboxes(ctx context.Context) error {
+	if _, err := l.database.ReconcileExpiredRunningSandboxes(ctx, time.Now().UTC().Add(-expiredRunningReconcileGrace), lifecycleBatchSize); err != nil {
+		l.logger.WarnContext(ctx, "reconcile expired running sandboxes", "error", err)
+	}
+	orphaned, err := l.database.ClaimOrphanedLeasedPooledSandboxes(ctx, time.Now().UTC().Add(-orphanedPoolLeaseGrace), lifecycleBatchSize)
+	if err != nil {
+		return err
+	}
+	l.destroyPooledEntries(ctx, orphaned)
 	if l.cfg.PoolIdleTTL > 0 {
 		expired, err := l.database.ClaimExpiredPooledSandboxes(ctx, time.Now().UTC().Add(-l.cfg.PoolIdleTTL), lifecycleBatchSize)
 		if err != nil {
 			return err
 		}
-		for _, entry := range expired {
-			if err := l.provider.Kill(ctx, entry.ProviderSandboxID); err == nil {
-				_ = l.database.MarkPoolSandboxDestroyed(ctx, entry.OrganizationUUID, entry.WorkspaceUUID, entry.UUID)
-			}
-		}
+		l.destroyPooledEntries(ctx, expired)
 	}
 	draining, err := l.database.ListDrainingPooledSandboxes(ctx, lifecycleBatchSize)
 	if err != nil {
 		return err
 	}
-	for _, entry := range draining {
-		if err := l.provider.Kill(ctx, entry.ProviderSandboxID); err == nil {
-			_ = l.database.MarkPoolSandboxDestroyed(ctx, entry.OrganizationUUID, entry.WorkspaceUUID, entry.UUID)
-		}
-	}
+	l.destroyPooledEntries(ctx, draining)
 	return nil
 }
 

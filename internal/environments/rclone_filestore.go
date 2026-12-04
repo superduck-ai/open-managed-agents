@@ -14,16 +14,17 @@ import (
 )
 
 const (
-	rcloneFilestorePath       = "/opt/rclone/rclone-filestore"
-	rcloneConfigPath          = "/tmp/rclone-mount-config.json"
-	rcloneStateDirectory      = "/tmp/rclone-mounts"
-	rcloneReadyPath           = rcloneStateDirectory + "/ready"
-	rcloneUploadsDestination  = "/mnt/session/uploads"
-	rcloneSkillsDestination   = "/root/.claude/skills"
-	rcloneReadyPollInterval   = 50 * time.Millisecond
-	rcloneReadyTimeout        = 20 * time.Second
-	rcloneCommandGraceTimeout = 5 * time.Second
-	rcloneConfigCleanupTries  = 3
+	rcloneFilestorePath          = "/opt/rclone/rclone-filestore"
+	rcloneConfigPath             = "/tmp/rclone-mount-config.json"
+	rcloneStateDirectory         = "/tmp/rclone-mounts"
+	rcloneReadyPath              = rcloneStateDirectory + "/ready"
+	rcloneUploadsDestination     = "/mnt/session/uploads"
+	rcloneSkillsDestination      = "/root/.claude/skills"
+	rcloneReadyTimeout           = 20 * time.Second
+	rcloneCommandGraceTimeout    = 5 * time.Second
+	rcloneConfigCleanupTries     = 3
+	rcloneWaitReadyTimeoutExit   = 124
+	rcloneWaitCleanupFailureExit = 125
 )
 
 type rcloneMountConfig struct {
@@ -163,4 +164,19 @@ func rcloneConfigPermissionsCommand() string {
 
 func rcloneConfigCleanupCommand() string {
 	return "rm -f " + shellQuote(rcloneConfigPath)
+}
+
+func rcloneWaitAndCleanupCommand(timeout time.Duration) string {
+	maxChecks := int(timeout / (10 * time.Millisecond))
+	if maxChecks < 1 {
+		maxChecks = 1
+	}
+	return fmt.Sprintf(
+		"i=0; while [ ! -f %s ]; do i=$((i+1)); if [ \"$i\" -gt %d ]; then exit %d; fi; sleep 0.01; done; rm -f %s || exit %d",
+		shellQuote(rcloneReadyPath),
+		maxChecks,
+		rcloneWaitReadyTimeoutExit,
+		shellQuote(rcloneConfigPath),
+		rcloneWaitCleanupFailureExit,
+	)
 }

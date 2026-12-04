@@ -146,7 +146,7 @@ func (l *SandboxLifecycle) tryRecycleIdleToPool(ctx context.Context, target db.S
 	if target.Reclaiming || target.Orphan {
 		return false, nil
 	}
-	claimed, ok, err := l.database.BeginIdleSandboxPoolReturn(ctx, target, cutoff)
+	claimed, ok, err := l.database.BeginIdleSandboxPoolReturn(ctx, target, cutoff, l.cfg.PoolMaxIdlePerEnv)
 	if err != nil || !ok {
 		return false, err
 	}

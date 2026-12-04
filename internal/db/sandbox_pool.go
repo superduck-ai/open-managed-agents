@@ -112,11 +112,133 @@ func (d *DB) AcquirePooledSandbox(ctx context.Context, key SandboxPoolKey, sandb
 		if rows == 0 {
 			return ErrInvalidState
 		}
+		if _, err := NewEnvironmentSandboxMapper(executor).ResetPreparingStart(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID); err != nil {
+			return err
+		}
 		entry = row.entry()
 		acquired = true
 		return nil
 	})
 	return entry, acquired, err
+}
+
+func (d *DB) ClaimPausedSandboxForPoolSteal(ctx context.Context, key SandboxPoolKey) (EnvironmentSandbox, SandboxPhaseDelta, bool, error) {
+	var stolen EnvironmentSandbox
+	var delta SandboxPhaseDelta
+	var claimed bool
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		sandboxUUID, found, err := NewSandboxPoolMapper(executor).FindStealablePausedSandbox(ctx, key.mapperParams())
+		if err != nil || !found {
+			return err
+		}
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID); err != nil {
+			return err
+		}
+		row, locked, err := mapper.LockByUUID(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID)
+		if err != nil || !locked {
+			return err
+		}
+		if row.State != "paused" || row.ProviderSandboxID == nil || *row.ProviderSandboxID == "" || row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" {
+			return nil
+		}
+		now, err := mapper.Now(ctx)
+		if err != nil {
+			return err
+		}
+		if row.PhaseState == SandboxPhasePortServing && row.LeaseExpiresAt != nil && row.LeaseExpiresAt.After(now) {
+			return nil
+		}
+		activeCalls, err := mapper.CountActiveToolCallsForSandbox(ctx, key.OrganizationUUID, key.WorkspaceUUID, sandboxUUID)
+		if err != nil || activeCalls > 0 {
+			return err
+		}
+		reason := "pool_returning"
+		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
+			OrganizationUUID: key.OrganizationUUID,
+			WorkspaceUUID:    key.WorkspaceUUID,
+			SandboxUUID:      sandboxUUID,
+			NextState:        "stopping",
+			NextPhase:        SandboxPhaseStopping,
+			StopReason:       &reason,
+		})
+		if err != nil {
+			return err
+		}
+		stolen = row.sandbox()
+		stolen.State = "stopping"
+		stolen.StopReason = &reason
+		claimed = true
+		return nil
+	})
+	if err == nil && claimed {
+		d.notifySandboxPhaseDelta(ctx, delta)
+	}
+	return stolen, delta, claimed, err
+}
+
+func (d *DB) TransferPooledSandboxLease(ctx context.Context, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID string) (SandboxPoolEntry, SandboxPhaseDelta, bool, error) {
+	var entry SandboxPoolEntry
+	var delta SandboxPhaseDelta
+	var transferred bool
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, organizationUUID, workspaceUUID, oldSandboxUUID); err != nil {
+			return err
+		}
+		row, found, err := mapper.LockByUUID(ctx, organizationUUID, workspaceUUID, oldSandboxUUID)
+		if err != nil || !found {
+			return err
+		}
+		returning := row.State == "stopping" && row.StopReason != nil && *row.StopReason == "pool_returning"
+		if !returning || row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" {
+			return nil
+		}
+		activeCalls, err := mapper.CountActiveToolCallsForSandbox(ctx, organizationUUID, workspaceUUID, oldSandboxUUID)
+		if err != nil || activeCalls > 0 {
+			return err
+		}
+		now, err := mapper.Now(ctx)
+		if err != nil {
+			return err
+		}
+		reason := "pool_returned"
+		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
+			OrganizationUUID: organizationUUID,
+			WorkspaceUUID:    workspaceUUID,
+			SandboxUUID:      oldSandboxUUID,
+			NextState:        "stopped",
+			NextPhase:        SandboxPhaseTerminal,
+			StopReason:       &reason,
+		})
+		if err != nil {
+			return err
+		}
+		poolRow, err := NewSandboxPoolMapper(executor).TransferLeaseBySandbox(ctx, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrInvalidState
+		}
+		if err != nil {
+			return err
+		}
+		rows, err := mapper.BindPoolEntry(ctx, organizationUUID, workspaceUUID, newSandboxUUID, poolRow.UUID, poolRow.ProviderSandboxID)
+		if err != nil {
+			return err
+		}
+		if rows == 0 {
+			return ErrInvalidState
+		}
+		if _, err := mapper.ResetPreparingStart(ctx, organizationUUID, workspaceUUID, newSandboxUUID); err != nil {
+			return err
+		}
+		entry = poolRow.entry()
+		transferred = true
+		return nil
+	})
+	if err == nil && transferred {
+		d.notifySandboxPhaseDelta(ctx, delta)
+	}
+	return entry, delta, transferred, err
 }
 
 func (d *DB) BeginSandboxPoolReturn(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (SandboxPhaseDelta, bool, error) {

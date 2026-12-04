@@ -90,12 +90,16 @@ func (d *DB) BeginSandboxReclamationWithCreatingCutoff(ctx context.Context, targ
 			if err != nil || rows == 0 {
 				return err
 			}
+			nextPhase := SandboxPhaseStopping
+			if current.State == "paused" {
+				nextPhase = SandboxPhasePaused
+			}
 			_, delta, err = transitionSandboxPhaseTx(ctx, executor, SandboxPhaseTransition{
 				OrganizationUUID: current.OrganizationUUID,
 				WorkspaceUUID:    current.WorkspaceUUID,
 				SandboxUUID:      current.SandboxUUID,
 				NextState:        "stopping",
-				NextPhase:        SandboxPhaseStopping,
+				NextPhase:        nextPhase,
 				StopReason:       &orphanReason,
 			})
 			if err != nil {
@@ -119,12 +123,16 @@ func (d *DB) BeginSandboxReclamationWithCreatingCutoff(ctx context.Context, targ
 		if _, err := mapper.BeginStop(ctx, target.scope(), idleReason); err != nil {
 			return err
 		}
+		nextPhase := SandboxPhaseStopping
+		if current.State == "paused" {
+			nextPhase = SandboxPhasePaused
+		}
 		_, delta, err = transitionSandboxPhaseTx(ctx, executor, SandboxPhaseTransition{
 			OrganizationUUID: current.OrganizationUUID,
 			WorkspaceUUID:    current.WorkspaceUUID,
 			SandboxUUID:      current.SandboxUUID,
 			NextState:        "stopping",
-			NextPhase:        SandboxPhaseStopping,
+			NextPhase:        nextPhase,
 			StopReason:       &idleReason,
 		})
 		if err != nil {
@@ -234,25 +242,36 @@ func isIdleTimeoutStopReason(reason *string) bool {
 	return reason != nil && *reason == "idle_timeout"
 }
 
-func (d *DB) BeginIdleSandboxPoolReturn(ctx context.Context, target SandboxReclaimTarget, cutoff time.Time) (SandboxReclaimTarget, bool, error) {
+func lockIdlePoolReturnTargetTx(ctx context.Context, executor yourbatis.Executor, target SandboxReclaimTarget) (sandboxLifecycleRow, bool, error) {
+	mapper := NewSandboxLifecycleMapper(executor)
+	current, found, err := mapper.FindTarget(ctx, target.scope())
+	if err != nil || !found || current.reclaimTarget().Reclaiming || current.OrphanReason != "" || current.CodeSessionUUID == "" {
+		return sandboxLifecycleRow{}, false, err
+	}
+	if _, found, err = NewSessionMapper(executor).LockSessionForEvents(ctx, current.WorkspaceUUID, current.SessionExternalID); err != nil || !found {
+		return sandboxLifecycleRow{}, false, err
+	}
+	if current.CodeSessionExternalID != "" {
+		if _, found, err = NewCodeSessionMapper(executor).LockCodeSessionByExternalID(ctx, current.CodeSessionExternalID); err != nil || !found {
+			return sandboxLifecycleRow{}, false, err
+		}
+	}
+	current, found, err = mapper.LockTarget(ctx, target.scope())
+	if err != nil || !found || current.reclaimTarget().Reclaiming || current.OrphanReason != "" || current.CodeSessionUUID == "" {
+		return sandboxLifecycleRow{}, false, err
+	}
+	return current, true, nil
+}
+
+func (d *DB) BeginIdleSandboxPoolReturn(ctx context.Context, target SandboxReclaimTarget, cutoff time.Time, maxIdlePerKey int) (SandboxReclaimTarget, bool, error) {
+	if maxIdlePerKey <= 0 {
+		return target, false, nil
+	}
 	var claimed bool
 	var delta SandboxPhaseDelta
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewSandboxLifecycleMapper(executor)
-		current, found, err := mapper.FindTarget(ctx, target.scope())
-		if err != nil || !found || current.reclaimTarget().Reclaiming || current.OrphanReason != "" || current.CodeSessionUUID == "" {
-			return err
-		}
-		if _, found, err = NewSessionMapper(executor).LockSessionForEvents(ctx, current.WorkspaceUUID, current.SessionExternalID); err != nil || !found {
-			return err
-		}
-		if current.CodeSessionExternalID != "" {
-			if _, found, err = NewCodeSessionMapper(executor).LockCodeSessionByExternalID(ctx, current.CodeSessionExternalID); err != nil || !found {
-				return err
-			}
-		}
-		current, found, err = mapper.LockTarget(ctx, target.scope())
-		if err != nil || !found || current.reclaimTarget().Reclaiming || current.OrphanReason != "" || current.CodeSessionUUID == "" {
+		current, ok, err := lockIdlePoolReturnTargetTx(ctx, executor, target)
+		if err != nil || !ok {
 			return err
 		}
 		sbxMapper := NewEnvironmentSandboxMapper(executor)
@@ -260,18 +279,14 @@ func (d *DB) BeginIdleSandboxPoolReturn(ctx context.Context, target SandboxRecla
 		if err != nil || !sbxFound || sbxRow.PoolEntryUUID == nil || *sbxRow.PoolEntryUUID == "" {
 			return err
 		}
-		if current.SessionExternalID != "" {
-			resourceRows, resErr := NewSessionResourceMapper(executor).List(ctx, current.WorkspaceUUID, current.SessionExternalID, MaxSessionOutputFileResources)
-			if resErr != nil {
-				return resErr
-			}
-			for _, res := range resourceRows {
-				if res.ResourceType == "git_repository" {
-					return nil
-				}
-			}
+		idlePeers, err := NewSandboxPoolMapper(executor).CountIdlePeersForEntry(ctx, current.OrganizationUUID, current.WorkspaceUUID, *sbxRow.PoolEntryUUID)
+		if err != nil || idlePeers >= int64(maxIdlePerKey) {
+			return err
 		}
-		rows, err := mapper.Claim(ctx, current.CodeSessionUUID, current.SandboxUUID, cutoff)
+		if hasGit, resErr := sessionHasGitRepositoryResourceTx(ctx, executor, current.WorkspaceUUID, current.SessionExternalID); resErr != nil || hasGit {
+			return resErr
+		}
+		rows, err := NewSandboxLifecycleMapper(executor).Claim(ctx, current.CodeSessionUUID, current.SandboxUUID, cutoff)
 		if err != nil || rows == 0 {
 			return err
 		}
@@ -299,6 +314,22 @@ func (d *DB) BeginIdleSandboxPoolReturn(ctx context.Context, target SandboxRecla
 		d.notifySandboxPhaseDelta(ctx, delta)
 	}
 	return target, claimed, err
+}
+
+func sessionHasGitRepositoryResourceTx(ctx context.Context, executor yourbatis.Executor, workspaceUUID, sessionExternalID string) (bool, error) {
+	if sessionExternalID == "" {
+		return false, nil
+	}
+	resourceRows, err := NewSessionResourceMapper(executor).List(ctx, workspaceUUID, sessionExternalID, MaxSessionOutputFileResources)
+	if err != nil {
+		return false, err
+	}
+	for _, res := range resourceRows {
+		if res.ResourceType == "git_repository" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r sandboxLifecycleRow) reclaimTarget() SandboxReclaimTarget {

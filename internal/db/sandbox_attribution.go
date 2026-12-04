@@ -329,6 +329,11 @@ func settleSandboxPhaseRowTx(
 	return row.attribution(), delta, nil
 }
 
+func (d *DB) MarkSandboxPreparingStarted(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) error {
+	_, err := NewEnvironmentSandboxMapper(d.mapperDB).ResetPreparingStart(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+	return err
+}
+
 func (d *DB) GetSandboxAttribution(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (SandboxAttribution, error) {
 	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
 	row, found, err := mapper.FindByUUID(ctx, organizationUUID, workspaceUUID, sandboxUUID)

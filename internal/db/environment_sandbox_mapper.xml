@@ -342,7 +342,7 @@
             </if>
             AND (
                 <if test="params.ProviderSandboxID != ''">sandbox.state IN ('running', 'paused') OR</if>
-                (sandbox.state = 'stopped' AND sandbox.stop_reason IN ('idle_timeout', 'pool_returned'))
+                (sandbox.state = 'stopped' AND sandbox.stop_reason IN ('idle_timeout', 'pool_returned', 'pause_failed'))
             )
             WHERE code_session.external_id = #{params.CodeSessionExternalID}
             AND code_session.status = 'active'
@@ -405,4 +405,16 @@
             AND work_uuid = #{workUUID} AND state IN ('creating', 'running', 'paused', 'stopping')
         ORDER BY created_at DESC, uuid DESC LIMIT 1
     </select>
+
+    <update id="ResetPreparingStart" result="rows">
+        UPDATE environment_sandboxes
+        SET phase_started_at = NOW(),
+            updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID}
+          AND state = 'creating'
+          AND phase_state = 'preparing'
+          AND preparing_ms = 0
+    </update>
 </mapper>

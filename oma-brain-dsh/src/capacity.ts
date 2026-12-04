@@ -28,7 +28,8 @@ export class SessionCapacity<T extends CapacityMember> {
   ) {}
 
   available(): number {
-    return this.maxSessions - [...this.sessions.values()].filter((session) => session.busy).length;
+    const occupied = [...this.sessions.values()].filter((session) => session.busy || session.initializing).length;
+    return Math.max(0, this.maxSessions - occupied - this.reserved);
   }
 
   reserve(): () => void {

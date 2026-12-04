@@ -91,6 +91,20 @@
             pool.destroyed_at
     </update>
 
+    <update id="TransferLeaseBySandbox" result="returning" resultType="sandboxPoolRow">
+        UPDATE environment_sandbox_pool
+        SET state = 'leased',
+            leased_sandbox_uuid = #{newSandboxUUID},
+            lease_count = lease_count + 1,
+            last_leased_at = NOW(),
+            updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND leased_sandbox_uuid = #{oldSandboxUUID}
+          AND state = 'leased'
+        RETURNING <include refid="columns"/>
+    </update>
+
     <update id="ReleaseBySandbox" result="returning" resultType="sandboxPoolRow">
         UPDATE environment_sandbox_pool
         SET state = 'idle_paused',
@@ -115,6 +129,21 @@
           AND state = 'idle_paused'
     </select>
 
+    <select id="CountIdlePeersForEntry" result="scalar" resultType="int64">
+        SELECT count(*) AS total
+        FROM environment_sandbox_pool target
+        JOIN environment_sandbox_pool peer
+          ON peer.organization_uuid = target.organization_uuid
+         AND peer.workspace_uuid = target.workspace_uuid
+         AND peer.environment_uuid = target.environment_uuid
+         AND peer.template = target.template
+         AND peer.network_policy_hash = target.network_policy_hash
+         AND peer.state = 'idle_paused'
+        WHERE target.organization_uuid = #{organizationUUID}
+          AND target.workspace_uuid = #{workspaceUUID}
+          AND target.uuid = #{poolEntryUUID}
+    </select>
+
     <select id="CountLiveForKey" result="scalar" resultType="int64">
         SELECT count(*) AS total
         FROM environment_sandbox_pool pool
@@ -133,13 +162,56 @@
                   pool.state = 'leased'
                   AND sbx.uuid IS NOT NULL
                   AND (
-                      sbx.state = 'creating'
+                      sbx.state IN ('creating', 'running', 'paused')
                       OR (sbx.state = 'stopping' AND sbx.stop_reason = 'pool_returning')
-                      OR (sbx.state = 'stopped' AND sbx.stop_reason = 'pool_returned')
-                      OR (sbx.state = 'running' AND sbx.phase_state = 'tool_executing')
                   )
               )
           )
+    </select>
+
+    <select id="FindStealablePausedSandbox" result="optional" resultType="string">
+        SELECT sbx.uuid
+        FROM environment_sandbox_pool pool
+        JOIN environment_sandboxes sbx
+          ON sbx.uuid = pool.leased_sandbox_uuid
+         AND sbx.organization_uuid = pool.organization_uuid
+         AND sbx.workspace_uuid = pool.workspace_uuid
+        LEFT JOIN environment_work work
+          ON work.uuid = sbx.work_uuid
+         AND work.workspace_uuid = sbx.workspace_uuid
+        WHERE pool.organization_uuid = #{key.OrganizationUUID}
+          AND pool.workspace_uuid = #{key.WorkspaceUUID}
+          AND pool.environment_uuid = #{key.EnvironmentUUID}
+          AND pool.template = #{key.Template}
+          AND pool.network_policy_hash = #{key.NetworkPolicyHash}
+          AND pool.state = 'leased'
+          AND sbx.state = 'paused'
+          AND sbx.provider_sandbox_id IS NOT NULL
+          AND (
+              work.session_uuid IS NULL
+              OR NOT EXISTS (
+                  SELECT 1
+                  FROM session_resources sr
+                  WHERE sr.workspace_uuid = sbx.workspace_uuid
+                    AND sr.session_uuid = work.session_uuid
+                    AND sr.deleted_at IS NULL
+                    AND sr.resource_type = 'git_repository'
+              )
+          )
+          AND (
+              work.session_uuid IS NULL
+              OR NOT EXISTS (
+                  SELECT 1
+                  FROM sandbox_tool_calls tc
+                  JOIN code_sessions cs
+                    ON cs.uuid = tc.code_session_uuid
+                   AND cs.workspace_uuid = sbx.workspace_uuid
+                  WHERE cs.session_uuid = work.session_uuid
+                    AND tc.state IN ('queued', 'running', 'finalizing')
+              )
+          )
+        ORDER BY sbx.phase_started_at ASC, sbx.uuid ASC
+        LIMIT 1
     </select>
 
     <update id="ClaimExcessIdle" result="returning" resultType="sandboxPoolRow">

@@ -192,6 +192,9 @@ func sandboxSanitizeCommand() string {
 		"  for pid in $(list_non_self_pids); do\n" +
 		"    [ -e \"/proc/$pid\" ] || continue\n" +
 		"    exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
+		"    if [ -z \"$exe\" ]; then\n" +
+		"      exe=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null | awk '{print $1}' || true)\n" +
+		"    fi\n" +
 		"    case \"$exe\" in $pattern) printf '%s\\n' \"$pid\" ;; esac\n" +
 		"  done\n" +
 		"}\n" +
@@ -241,7 +244,6 @@ func sandboxSanitizeCommand() string {
 		"  done < /proc/mounts\n" +
 		"}\n" +
 		"sync_writable_mounts\n" +
-		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 0 100 || exit 15\n" +
 		"unmount_once() {\n" +
 		"  target=\"$1\"\n" +
 		"  if command -v fusermount3 >/dev/null 2>&1; then\n" +
@@ -275,6 +277,7 @@ func sandboxSanitizeCommand() string {
 		"  case \"$fstype\" in fuse.rclone*) unmount_strict \"$mp\" || exit 14 ;; esac\n" +
 		"done < /proc/mounts\n" +
 		"if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then exit 16; fi\n" +
+		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15\n" +
 		"for dir in /home/user /tmp /var/tmp /dev/shm; do\n" +
 		"  mkdir -p \"$dir\"\n" +
 		"  find \"$dir\" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n" +
@@ -289,29 +292,77 @@ func sandboxSanitizeCommand() string {
 }
 
 const (
-	poolScaleUpWaitWindow  = 250 * time.Millisecond
-	poolReuseWaitWindow    = 1500 * time.Millisecond
-	poolCreateGatePollWait = 50 * time.Millisecond
+	poolMaxConcurrentCreates = 2
+	poolDefaultActiveSoftCap = 10
+	poolStealOverflowWait    = 8 * time.Second
+	poolCreateGatePollWait   = 50 * time.Millisecond
 )
 
-type SandboxPoolCoordinator struct {
-	mu       sync.Mutex
-	waiters  map[db.SandboxPoolKey][]chan struct{}
-	creating map[db.SandboxPoolKey]int
+var pauseRetryDelays = []time.Duration{150 * time.Millisecond, 400 * time.Millisecond}
+
+type sandboxPoolHandoff struct {
+	oldSandbox        db.EnvironmentSandbox
+	providerSandboxID string
+	reply             chan error
 }
 
-func (c *SandboxPoolCoordinator) enqueueWaiter(key db.SandboxPoolKey) chan struct{} {
+type SandboxPoolCoordinator struct {
+	mu              sync.Mutex
+	waiters         map[db.SandboxPoolKey][]chan struct{}
+	handoffs        map[db.SandboxPoolKey][]chan sandboxPoolHandoff
+	handoffInFlight map[db.SandboxPoolKey]int
+	creating        map[db.SandboxPoolKey]int
+}
+
+func (c *SandboxPoolCoordinator) HasWaiters(key db.SandboxPoolKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.waiters[key]) > 0 || len(c.handoffs[key]) > 0
+}
+
+func (c *SandboxPoolCoordinator) TryClaimHandoffSlot(key db.SandboxPoolKey) (func(), bool) {
+	c.mu.Lock()
+	if len(c.handoffs[key]) <= c.handoffInFlight[key] {
+		c.mu.Unlock()
+		return nil, false
+	}
+	if c.handoffInFlight == nil {
+		c.handoffInFlight = make(map[db.SandboxPoolKey]int)
+	}
+	c.handoffInFlight[key]++
+	c.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if c.handoffInFlight[key] > 0 {
+				c.handoffInFlight[key]--
+				if c.handoffInFlight[key] == 0 {
+					delete(c.handoffInFlight, key)
+				}
+			}
+			c.mu.Unlock()
+		})
+	}, true
+}
+
+func (c *SandboxPoolCoordinator) enqueueWaiter(key db.SandboxPoolKey) (chan struct{}, chan sandboxPoolHandoff) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.waiters == nil {
 		c.waiters = make(map[db.SandboxPoolKey][]chan struct{})
 	}
+	if c.handoffs == nil {
+		c.handoffs = make(map[db.SandboxPoolKey][]chan sandboxPoolHandoff)
+	}
 	ch := make(chan struct{})
+	handoffCh := make(chan sandboxPoolHandoff, 1)
 	c.waiters[key] = append(c.waiters[key], ch)
-	return ch
+	c.handoffs[key] = append(c.handoffs[key], handoffCh)
+	return ch, handoffCh
 }
 
-func (c *SandboxPoolCoordinator) removeWaiter(key db.SandboxPoolKey, target chan struct{}) {
+func (c *SandboxPoolCoordinator) removeWaiter(key db.SandboxPoolKey, target chan struct{}, handoffTarget chan sandboxPoolHandoff) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	queue := c.waiters[key]
@@ -321,9 +372,39 @@ func (c *SandboxPoolCoordinator) removeWaiter(key db.SandboxPoolKey, target chan
 			if len(c.waiters[key]) == 0 {
 				delete(c.waiters, key)
 			}
-			return
+			break
 		}
 	}
+	hQueue := c.handoffs[key]
+	for i, ch := range hQueue {
+		if ch == handoffTarget {
+			c.handoffs[key] = append(hQueue[:i], hQueue[i+1:]...)
+			if len(c.handoffs[key]) == 0 {
+				delete(c.handoffs, key)
+			}
+			break
+		}
+	}
+}
+
+func (c *SandboxPoolCoordinator) TryDeliverHandoff(key db.SandboxPoolKey, handoff sandboxPoolHandoff) bool {
+	c.mu.Lock()
+	queue := c.handoffs[key]
+	var head chan sandboxPoolHandoff
+	if len(queue) > 0 {
+		head = queue[0]
+		if len(queue) == 1 {
+			delete(c.handoffs, key)
+		} else {
+			c.handoffs[key] = queue[1:]
+		}
+	}
+	c.mu.Unlock()
+	if head == nil {
+		return false
+	}
+	head <- handoff
+	return true
 }
 
 func (c *SandboxPoolCoordinator) NotifyReturned(key db.SandboxPoolKey) {
@@ -345,11 +426,18 @@ func (c *SandboxPoolCoordinator) NotifyReturned(key db.SandboxPoolKey) {
 }
 
 func (c *SandboxPoolCoordinator) TryBeginCreate(key db.SandboxPoolKey) (func(), bool) {
+	return c.TryBeginCreateWithLimit(key, 1)
+}
+
+func (c *SandboxPoolCoordinator) TryBeginCreateWithLimit(key db.SandboxPoolKey, limit int) (func(), bool) {
+	if limit <= 0 {
+		limit = 1
+	}
 	c.mu.Lock()
 	if c.creating == nil {
 		c.creating = make(map[db.SandboxPoolKey]int)
 	}
-	if c.creating[key] > 0 {
+	if c.creating[key] >= limit {
 		c.mu.Unlock()
 		return nil, false
 	}
@@ -375,21 +463,45 @@ func (c *SandboxPoolCoordinator) currentCreating(key db.SandboxPoolKey) int {
 }
 
 func (c *SandboxPoolCoordinator) WaitForReturn(ctx context.Context, key db.SandboxPoolKey, maxWait time.Duration) bool {
+	_, _, woke := c.waitForReturnOrHandoff(ctx, key, maxWait)
+	return woke
+}
+
+func (c *SandboxPoolCoordinator) waitForReturnOrHandoff(ctx context.Context, key db.SandboxPoolKey, maxWait time.Duration) (sandboxPoolHandoff, bool, bool) {
 	if maxWait <= 0 {
-		return false
+		return sandboxPoolHandoff{}, false, false
 	}
-	ch := c.enqueueWaiter(key)
+	ch, handoffCh := c.enqueueWaiter(key)
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
 	select {
+	case handoff := <-handoffCh:
+		c.removeWaiter(key, ch, handoffCh)
+		return handoff, true, true
 	case <-ctx.Done():
-		c.removeWaiter(key, ch)
-		return false
+		c.removeWaiter(key, ch, handoffCh)
+		select {
+		case handoff := <-handoffCh:
+			handoff.reply <- ctx.Err()
+		default:
+		}
+		return sandboxPoolHandoff{}, false, false
 	case <-ch:
-		return true
+		c.removeWaiter(key, ch, handoffCh)
+		select {
+		case handoff := <-handoffCh:
+			return handoff, true, true
+		default:
+		}
+		return sandboxPoolHandoff{}, false, true
 	case <-timer.C:
-		c.removeWaiter(key, ch)
-		return false
+		c.removeWaiter(key, ch, handoffCh)
+		select {
+		case handoff := <-handoffCh:
+			return handoff, true, true
+		default:
+		}
+		return sandboxPoolHandoff{}, false, false
 	}
 }
 
@@ -400,8 +512,24 @@ func (c *SandboxPoolCoordinator) AcquireOrClaimCreate(
 	countLive func() (int, error),
 	tryAcquire func() (db.SandboxPoolEntry, bool, error),
 ) (db.SandboxPoolEntry, bool, func(), error) {
+	return c.acquireOrClaimCreateWithPool(ctx, key, softCap, 1, countLive, tryAcquire, nil, nil)
+}
+
+func (c *SandboxPoolCoordinator) acquireOrClaimCreateWithPool(
+	ctx context.Context,
+	key db.SandboxPoolKey,
+	softCap int,
+	maxConcurrentCreates int,
+	countLive func() (int, error),
+	tryAcquire func() (db.SandboxPoolEntry, bool, error),
+	trySteal func() (db.SandboxPoolEntry, bool, error),
+	acceptHandoff func(sandboxPoolHandoff) (db.SandboxPoolEntry, bool, error),
+) (db.SandboxPoolEntry, bool, func(), error) {
 	if softCap <= 0 {
-		softCap = 2
+		softCap = poolDefaultActiveSoftCap
+	}
+	if maxConcurrentCreates <= 0 {
+		maxConcurrentCreates = 1
 	}
 	startedAt := time.Now()
 	for {
@@ -409,34 +537,75 @@ func (c *SandboxPoolCoordinator) AcquireOrClaimCreate(
 		if err != nil || hit {
 			return entry, hit, nil, err
 		}
-		live := c.currentCreating(key)
+		if trySteal != nil {
+			stolen, ok, stealErr := trySteal()
+			if stealErr != nil || ok {
+				return stolen, ok, nil, stealErr
+			}
+		}
+		creating := c.currentCreating(key)
+		dbLive := 0
 		if countLive != nil {
-			dbLive, countErr := countLive()
+			var countErr error
+			dbLive, countErr = countLive()
 			if countErr != nil {
 				return db.SandboxPoolEntry{}, false, nil, countErr
 			}
-			live += dbLive
 		}
-		if live == 0 {
-			if endCreate, ok := c.TryBeginCreate(key); ok {
+		live := creating + dbLive
+		if live < softCap {
+			createLimit := min(maxConcurrentCreates, softCap-dbLive)
+			if endCreate, ok := c.TryBeginCreateWithLimit(key, createLimit); ok {
 				return db.SandboxPoolEntry{}, false, endCreate, nil
 			}
 		}
-		waitBudget := poolScaleUpWaitWindow
-		if live >= softCap {
-			waitBudget = poolReuseWaitWindow
-		}
-		remaining := waitBudget - time.Since(startedAt)
-		if remaining <= 0 {
-			if endCreate, ok := c.TryBeginCreate(key); ok {
+		remaining := poolStealOverflowWait - time.Since(startedAt)
+		if live < softCap {
+			remaining = poolCreateGatePollWait
+		} else if remaining <= 0 {
+			if endCreate, ok := c.TryBeginCreateWithLimit(key, maxConcurrentCreates); ok {
 				return db.SandboxPoolEntry{}, false, endCreate, nil
 			}
 			remaining = poolCreateGatePollWait
 		}
-		if !c.WaitForReturn(ctx, key, remaining) && ctx.Err() != nil {
+		handoff, gotHandoff, woke := c.waitForReturnOrHandoff(ctx, key, remaining)
+		if gotHandoff {
+			if acceptHandoff == nil {
+				handoff.reply <- errors.New("pool handoff unsupported")
+				continue
+			}
+			accepted, ok, acceptErr := acceptHandoff(handoff)
+			if acceptErr != nil {
+				continue
+			}
+			if ok {
+				return accepted, true, nil, nil
+			}
+			continue
+		}
+		if !woke && ctx.Err() != nil {
 			return db.SandboxPoolEntry{}, false, nil, ctx.Err()
 		}
 	}
+}
+
+func poolActiveSoftCap(maxIdlePerEnv int) int {
+	if maxIdlePerEnv <= 0 {
+		return poolDefaultActiveSoftCap
+	}
+	return max(maxIdlePerEnv*5, poolDefaultActiveSoftCap)
+}
+
+func (r *Runner) poolKeyForSandbox(providerID string) (db.SandboxPoolKey, bool) {
+	if providerID == "" {
+		return db.SandboxPoolKey{}, false
+	}
+	raw, ok := r.poolKeys.Load(providerID)
+	if !ok {
+		return db.SandboxPoolKey{}, false
+	}
+	key, ok := raw.(db.SandboxPoolKey)
+	return key, ok
 }
 
 func (r *Runner) provisionOrAcquireProviderSandbox(
@@ -447,14 +616,17 @@ func (r *Runner) provisionOrAcquireProviderSandbox(
 	resolution e2bruntime.Resolution,
 	poolable bool,
 ) (string, bool, error) {
+	poolKey := sandboxPoolKeyFor(*work, resolution)
 	providerSandboxID, poolEntryUUID, reusedFromPool, endCreate, err := r.acquirePooledSandbox(ctx, *record, *work, resolution, poolable)
 	if err != nil {
 		return "", false, err
 	}
 	if reusedFromPool {
 		record.PoolEntryUUID = &poolEntryUUID
+		r.poolKeys.Store(providerSandboxID, poolKey)
 		return providerSandboxID, true, nil
 	}
+	_ = r.db.MarkSandboxPreparingStarted(ctx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
 	sandbox, createErr := r.provider.Create(ctx, env, work, resolution)
 	if createErr != nil {
 		if endCreate != nil {
@@ -464,7 +636,7 @@ func (r *Runner) provisionOrAcquireProviderSandbox(
 	}
 	providerSandboxID = sandbox.ID
 	if endCreate != nil {
-		r.registerNewPoolSandbox(ctx, record, sandboxPoolKeyFor(*work, resolution), providerSandboxID, endCreate)
+		r.registerNewPoolSandbox(ctx, record, poolKey, providerSandboxID, endCreate)
 	}
 	return providerSandboxID, false, nil
 }
@@ -483,6 +655,7 @@ func (r *Runner) registerNewPoolSandbox(
 	entry, err := r.db.RegisterLeasedPoolSandbox(ctx, poolKey, providerSandboxID, record.UUID)
 	if err == nil {
 		record.PoolEntryUUID = &entry.UUID
+		r.poolKeys.Store(providerSandboxID, poolKey)
 	}
 	recordPoolAcquisition(ctx, "created")
 }
@@ -510,7 +683,7 @@ func (r *Runner) acquirePooledSandbox(
 		count, err := r.db.CountLivePooledSandboxesForKey(ctx, key)
 		return int(count), err
 	}
-	entry, hit, endCreate, err := r.poolNotifier.AcquireOrClaimCreate(ctx, key, r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv, countLive, func() (db.SandboxPoolEntry, bool, error) {
+	tryAcquire := func() (db.SandboxPoolEntry, bool, error) {
 		for range 4 {
 			candidate, ok, acquireErr := r.db.AcquirePooledSandbox(ctx, key, record.UUID)
 			if acquireErr != nil || !ok {
@@ -527,7 +700,38 @@ func (r *Runner) acquirePooledSandbox(
 			return candidate, true, nil
 		}
 		return db.SandboxPoolEntry{}, false, nil
-	})
+	}
+	trySteal := func() (db.SandboxPoolEntry, bool, error) {
+		return r.stealPausedSandboxForPool(ctx, key, record, ttl)
+	}
+	acceptHandoff := func(handoff sandboxPoolHandoff) (db.SandboxPoolEntry, bool, error) {
+		entry, _, transferred, transferErr := r.db.TransferPooledSandboxLease(
+			ctx,
+			handoff.oldSandbox.OrganizationUUID,
+			handoff.oldSandbox.WorkspaceUUID,
+			handoff.oldSandbox.UUID,
+			record.UUID,
+		)
+		if transferErr != nil || !transferred {
+			if transferErr == nil {
+				transferErr = db.ErrInvalidState
+			}
+			handoff.reply <- transferErr
+			return db.SandboxPoolEntry{}, false, transferErr
+		}
+		handoff.reply <- nil
+		return entry, true, nil
+	}
+	entry, hit, endCreate, err := r.poolNotifier.acquireOrClaimCreateWithPool(
+		ctx,
+		key,
+		poolActiveSoftCap(r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv),
+		poolMaxConcurrentCreates,
+		countLive,
+		tryAcquire,
+		trySteal,
+		acceptHandoff,
+	)
 	if err != nil {
 		return "", "", false, nil, err
 	}
@@ -536,6 +740,47 @@ func (r *Runner) acquirePooledSandbox(
 		return entry.ProviderSandboxID, entry.UUID, true, nil, nil
 	}
 	return "", "", false, endCreate, nil
+}
+
+func (r *Runner) stealPausedSandboxForPool(
+	ctx context.Context,
+	key db.SandboxPoolKey,
+	newRecord db.EnvironmentSandbox,
+	ttl time.Duration,
+) (db.SandboxPoolEntry, bool, error) {
+	for range 2 {
+		stolen, _, claimed, err := r.db.ClaimPausedSandboxForPoolSteal(ctx, key)
+		if err != nil || !claimed || stolen.ProviderSandboxID == nil || *stolen.ProviderSandboxID == "" {
+			return db.SandboxPoolEntry{}, false, err
+		}
+		providerID := *stolen.ProviderSandboxID
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		if err := r.provider.SetTimeout(cleanupCtx, providerID, ttl); err != nil {
+			r.destroyReturningPoolSandbox(cleanupCtx, stolen, providerID, err)
+			cancel()
+			continue
+		}
+		if err := r.runSandboxCommand(cleanupCtx, providerID, sandboxSanitizeCommand(), 10*time.Second); err != nil {
+			r.destroyReturningPoolSandbox(cleanupCtx, stolen, providerID, err)
+			cancel()
+			continue
+		}
+		entry, _, transferred, transferErr := r.db.TransferPooledSandboxLease(
+			cleanupCtx,
+			stolen.OrganizationUUID,
+			stolen.WorkspaceUUID,
+			stolen.UUID,
+			newRecord.UUID,
+		)
+		if transferErr != nil || !transferred {
+			r.destroyReturningPoolSandbox(cleanupCtx, stolen, providerID, transferErr)
+			cancel()
+			continue
+		}
+		cancel()
+		return entry, true, nil
+	}
+	return db.SandboxPoolEntry{}, false, nil
 }
 
 func (r *Runner) CancelSessionSandboxQuiesce(codeSessionUUID string) {
@@ -644,23 +889,21 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 }
 
 func (r *Runner) pauseSessionSandbox(ctx context.Context, sandbox db.EnvironmentSandbox, providerID, reason string) error {
+	poolKey, hasPoolKey := r.poolKeyForSandbox(providerID)
+	if r.cfg.SandboxLifecycle.PoolEnabled && hasPoolKey && sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" {
+		if releaseHandoff, ok := r.poolNotifier.TryClaimHandoffSlot(poolKey); ok {
+			handedOff, handoffErr := r.handoffRunningSandboxToPool(ctx, sandbox, providerID, poolKey, releaseHandoff)
+			if handedOff || handoffErr != nil {
+				return handoffErr
+			}
+		}
+	}
 	_, paused, err := r.db.TryPauseSandboxIfIdle(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
 	if err != nil || !paused {
 		return err
 	}
-	if err := r.provider.Pause(ctx, providerID); err != nil {
-		if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-			return nil
-		}
-		leaseExp := time.Now().UTC().Add(r.sandboxTimeout())
-		_, _, _ = r.db.TransitionSandboxPhase(context.WithoutCancel(ctx), db.SandboxPhaseTransition{
-			OrganizationUUID: sandbox.OrganizationUUID,
-			WorkspaceUUID:    sandbox.WorkspaceUUID,
-			SandboxUUID:      sandbox.UUID,
-			NextState:        "running",
-			NextPhase:        db.SandboxPhaseIdleRunning,
-			LeaseExpiresAt:   &leaseExp,
-		})
+	if err := r.pauseProviderWithRetry(ctx, sandbox, providerID); err != nil {
+		r.destroyUnpausableSandbox(context.WithoutCancel(ctx), sandbox, providerID, err)
 		return err
 	}
 	latest, attrErr := r.db.GetSandboxAttribution(context.WithoutCancel(ctx), sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
@@ -669,7 +912,127 @@ func (r *Runner) pauseSessionSandbox(ctx context.Context, sandbox db.Environment
 		return nil
 	}
 	recordSandboxPauseAction(ctx, reason)
+	if hasPoolKey && r.poolNotifier.HasWaiters(poolKey) {
+		r.poolNotifier.NotifyReturned(poolKey)
+	}
 	return nil
+}
+
+func (r *Runner) pauseProviderWithRetry(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string) error {
+	var lastErr error
+	for attempt := 0; attempt <= len(pauseRetryDelays); attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(pauseRetryDelays[attempt-1])
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			latest, attrErr := r.db.GetSandboxAttribution(context.WithoutCancel(ctx), sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
+			if attrErr == nil && latest.State != "paused" {
+				return nil
+			}
+		}
+		err := r.provider.Pause(ctx, providerID)
+		if err == nil || errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+			return nil
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func (r *Runner) destroyUnpausableSandbox(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string, cause error) {
+	r.verifiedManagers.Delete(providerID)
+	r.verifiedOutputsAliases.Delete(providerID)
+	r.poolKeys.Delete(providerID)
+	r.logger.WarnContext(ctx, "destroy sandbox that failed pause", "organization_id", sandbox.OrganizationUUID, "workspace_id", sandbox.WorkspaceUUID, "sandbox_id", sandbox.UUID, "error", cause)
+	_ = r.db.MarkPoolSandboxDraining(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID)
+	if err := r.provider.Kill(ctx, providerID); err == nil {
+		_ = r.db.MarkPoolSandboxDestroyedByProviderID(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID)
+		reason := "pause_failed"
+		_, _, _ = r.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+			OrganizationUUID: sandbox.OrganizationUUID,
+			WorkspaceUUID:    sandbox.WorkspaceUUID,
+			SandboxUUID:      sandbox.UUID,
+			NextState:        "stopped",
+			NextPhase:        db.SandboxPhaseTerminal,
+			StopReason:       &reason,
+		})
+	}
+}
+
+func (r *Runner) handoffRunningSandboxToPool(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string, poolKey db.SandboxPoolKey, releaseHandoff func()) (bool, error) {
+	defer releaseHandoff()
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	_, began, err := r.db.BeginSandboxPoolReturn(cleanupCtx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
+	if err != nil || !began {
+		return false, err
+	}
+	if err := r.provider.SetTimeout(cleanupCtx, providerID, r.sandboxTimeout()); err != nil {
+		r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
+		return true, nil
+	}
+	if err := r.runSandboxCommand(cleanupCtx, providerID, sandboxSanitizeCommand(), 10*time.Second); err != nil {
+		r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
+		return true, nil
+	}
+	reply := make(chan error, 1)
+	if r.poolNotifier.TryDeliverHandoff(poolKey, sandboxPoolHandoff{
+		oldSandbox:        sandbox,
+		providerSandboxID: providerID,
+		reply:             reply,
+	}) {
+		select {
+		case transferErr := <-reply:
+			if transferErr == nil {
+				recordSandboxPauseAction(cleanupCtx, "pool_return")
+				return true, nil
+			}
+			r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, transferErr)
+			return true, nil
+		case <-cleanupCtx.Done():
+			r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, cleanupCtx.Err())
+			return true, nil
+		}
+	}
+	return r.finishSanitizedSandboxToPool(cleanupCtx, sandbox, providerID)
+}
+
+func (r *Runner) finishSanitizedSandboxToPool(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string) (bool, error) {
+	_, retracted, err := r.db.RetractSandboxForPoolReturn(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
+	if err != nil || !retracted {
+		r.destroyReturningPoolSandbox(ctx, sandbox, providerID, err)
+		return false, err
+	}
+	if err := r.provider.Pause(ctx, providerID); err != nil {
+		r.destroyDirtyPoolSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
+		return false, nil
+	}
+	released, victims, ok, err := r.db.CompletePoolSandboxReturn(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID, r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv)
+	if err != nil || !ok {
+		r.destroyDirtyPoolSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
+		return false, nil
+	}
+	r.poolNotifier.NotifyReturned(db.SandboxPoolKey{
+		OrganizationUUID:  released.OrganizationUUID,
+		WorkspaceUUID:     released.WorkspaceUUID,
+		EnvironmentUUID:   released.EnvironmentUUID,
+		Template:          released.Template,
+		NetworkPolicyHash: released.NetworkPolicyHash,
+	})
+	recordSandboxPauseAction(ctx, "pool_return")
+	for _, victim := range victims {
+		r.verifiedManagers.Delete(victim.ProviderSandboxID)
+		r.verifiedOutputsAliases.Delete(victim.ProviderSandboxID)
+		r.poolKeys.Delete(victim.ProviderSandboxID)
+		if killErr := r.provider.Kill(ctx, victim.ProviderSandboxID); killErr == nil {
+			_ = r.db.MarkPoolSandboxDestroyed(ctx, victim.OrganizationUUID, victim.WorkspaceUUID, victim.UUID)
+		}
+	}
+	return true, nil
 }
 
 func (r *Runner) ReturnSandboxToPool(ctx context.Context, sandbox db.EnvironmentSandbox) (bool, error) {
@@ -716,41 +1079,13 @@ func (r *Runner) completeReturningSandboxToPool(ctx context.Context, sandbox db.
 		r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
 		return false, nil
 	}
-	_, retracted, err := r.db.RetractSandboxForPoolReturn(cleanupCtx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
-	if err != nil || !retracted {
-		r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, err)
-		return false, err
-	}
-	if err := r.provider.Pause(cleanupCtx, providerID); err != nil {
-		r.destroyDirtyPoolSandbox(cleanupCtx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
-		return false, nil
-	}
-	released, victims, ok, err := r.db.CompletePoolSandboxReturn(cleanupCtx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID, r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv)
-	if err != nil || !ok {
-		r.destroyDirtyPoolSandbox(cleanupCtx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
-		return false, nil
-	}
-	r.poolNotifier.NotifyReturned(db.SandboxPoolKey{
-		OrganizationUUID:  released.OrganizationUUID,
-		WorkspaceUUID:     released.WorkspaceUUID,
-		EnvironmentUUID:   released.EnvironmentUUID,
-		Template:          released.Template,
-		NetworkPolicyHash: released.NetworkPolicyHash,
-	})
-	recordSandboxPauseAction(cleanupCtx, "pool_return")
-	for _, victim := range victims {
-		r.verifiedManagers.Delete(victim.ProviderSandboxID)
-		r.verifiedOutputsAliases.Delete(victim.ProviderSandboxID)
-		if killErr := r.provider.Kill(cleanupCtx, victim.ProviderSandboxID); killErr == nil {
-			_ = r.db.MarkPoolSandboxDestroyed(cleanupCtx, victim.OrganizationUUID, victim.WorkspaceUUID, victim.UUID)
-		}
-	}
-	return true, nil
+	return r.finishSanitizedSandboxToPool(cleanupCtx, sandbox, providerID)
 }
 
 func (r *Runner) destroyReturningPoolSandbox(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string, cause error) {
 	r.verifiedManagers.Delete(providerID)
 	r.verifiedOutputsAliases.Delete(providerID)
+	r.poolKeys.Delete(providerID)
 	r.logger.WarnContext(ctx, "destroy sandbox that failed pool sanitize or resume", "organization_id", sandbox.OrganizationUUID, "workspace_id", sandbox.WorkspaceUUID, "sandbox_id", sandbox.UUID, "error", cause)
 	_ = r.db.MarkPoolSandboxDraining(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID)
 	if err := r.provider.Kill(ctx, providerID); err == nil {
@@ -770,6 +1105,7 @@ func (r *Runner) destroyReturningPoolSandbox(ctx context.Context, sandbox db.Env
 func (r *Runner) destroyDirtyPoolSandbox(ctx context.Context, organizationUUID, workspaceUUID, providerID string, cause error) {
 	r.verifiedManagers.Delete(providerID)
 	r.verifiedOutputsAliases.Delete(providerID)
+	r.poolKeys.Delete(providerID)
 	r.logger.WarnContext(ctx, "destroy sandbox that failed pool pause or release", "organization_id", organizationUUID, "workspace_id", workspaceUUID, "error", cause)
 	_ = r.db.MarkPoolSandboxDraining(ctx, organizationUUID, workspaceUUID, providerID)
 	if err := r.provider.Kill(ctx, providerID); err == nil {

@@ -84,7 +84,7 @@ func TestSandboxReclamationRecoveryWithoutProviderIDOnlyTargetsReclaimedOrPoolRe
 		wantID: "EnvironmentSandboxMapper.ScheduleRecoveryForCodeSession", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames:          []string{"params.CodeSessionExternalID", "params.LastError", "params.TraceParent"},
 		wantSensitiveArgumentNames: []string{"params.LastError"},
-		wantSQLFragments: []string{"sandbox.state = 'stopped'", "sandbox.stop_reason IN ('idle_timeout', 'pool_returned')",
+		wantSQLFragments: []string{"sandbox.state = 'stopped'", "sandbox.stop_reason IN ('idle_timeout', 'pool_returned', 'pause_failed')",
 			"code_session.idle_since IS NULL", "s.archived_at IS NULL", "code_session.external_id = $1"},
 	})
 	if containsMapperSQL(bound.SQL, "sandbox.state IN ('running', 'paused')") {

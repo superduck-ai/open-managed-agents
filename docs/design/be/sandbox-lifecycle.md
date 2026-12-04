@@ -261,11 +261,12 @@ Brain 模式移除心跳续租与启动前预热。系统改为按工具调用�
 - `POST /v1/code/sessions/{id}/worker/heartbeat` 对 `worker_transport=claim` 的 Brain 会话跳过 `SetTimeout`，模型思考与生成期间不再续租沙箱。
 - 工具提交前取消挂起的休眠防抖并调用 `EnsureSessionSandbox`，同时更新本地续租节流缓存，避免重复调用 `SetTimeout`。工具执行期间由 `started` 和 `heartbeat` 事件节流续租并切入 `tool_executing` 阶段。
 - 对于 `worker_transport=claim` 的 Brain 会话，当工具为 `read`、`write` 或 `edit`，归一化路径落在可写的 `/mnt/user-data/outputs/*`、`/mnt/session/outputs/*` 或只读的 `/mnt/session/uploads/*`，且当前 Session 不存在 `creating`、`running`、`paused` 或 `stopping` 沙箱时，服务端直接通过 `filestore.Service` 读写并落盘已完成的 `sandbox_tool_calls` 记录，不创建沙箱。一旦该 Session 已存在沙箱，后续读写回退到容器内 FUSE，避免与 `rclone` VFS 目录缓存冲突。
-- 工具结果、取消或内存定稿到达终态时，系统在 `idle_pause_grace`（默认 `0s`）后执行两阶段 Quiesce。
-  - 短空闲原地 Pause：`QuiesceRunningSandbox` 调用 `TryPauseSandboxIfIdle`，按 `CodeSession` 到 `Sandbox` 的行锁顺序在事务内复查 `CountActiveToolCallsForSandbox == 0` 且无活跃 `port_serving` 租约，然后调用 `provider.Pause` 切入 `paused`。原地 Pause 保留 `environment-manager`、`rclone-filestore`、`/home/user` 与后台进程，同一 Session 的下一次工具调用通过 `SetTimeout` 唤醒。为避免暂停冻结默认 5 秒的异步写回缓存，`rclone-filestore multimount` 固定带 `RCLONE_VFS_WRITE_BACK=0s` 启动，文件关闭后立即写回远端 Filestore。若 Pause 期间新工具已把 DB 状态切回 `running`，逻辑会补发一次 `SetTimeout`。
-  - 长空闲或显式归还热池：无 `git_repository` 的会话达到 `idle_timeout` 或显式调用 `ReturnSandboxToPool` 时，按四步归还热池。
+- 工具结果、取消或内存定稿到达终态时，系统在 `idle_pause_grace`（默认 `0s`）后执行 Quiesce。
+  - 有同五元组并发等待者（Warm Handoff）：若沙箱已绑定热池且通过 `TryClaimHandoffSlot` 精确认领到同 `poolKey` 中尚未分配的等待者，跳过 `Pause` 和 `SetTimeout`，直接执行 `BeginSandboxPoolReturn` 与清洗脚本，通过 `TransferPooledSandboxLease` 在单个事务内将旧沙箱推进至 `stopped`（`pool_returned`、旧 Filestore Token 立即失效）并把物理容器原子交接给等待者；未认领到名额的其余空闲沙箱走原地 `Pause`，避免多容器踩踏清洗。
+  - 无并发等待者原地 Pause：`QuiesceRunningSandbox` 调用 `TryPauseSandboxIfIdle`，按 `CodeSession` 到 `Sandbox` 的行锁顺序在事务内复查 `CountActiveToolCallsForSandbox == 0` 且无活跃 `port_serving` 租约，然后调用 `provider.Pause` 切入 `paused`。为避免暂停冻结默认 5 秒的异步写回缓存，`rclone-filestore multimount` 固定带 `RCLONE_VFS_WRITE_BACK=0s` 启动。`provider.Pause` 遇到瞬时 cgroup/FUSE 冻结失败时按 `150ms`、`400ms` 退避重试，重试前确认未被新工具切回 `running`；连续失败则直接 `Kill` 并标记 `stopped`（`pause_failed`），不回滚回 `running` 空转 20 秒。若 Pause 期间新工具已把 DB 状态切回 `running`，补发一次 `SetTimeout`；Pause 完成后若刚好有新等待者进入，立即通知其抢占复用。
+  - 长空闲或显式归还热池：无 `git_repository` 的会话达到 `idle_timeout` 或显式调用 `ReturnSandboxToPool` 时，先检查同五元组热池 `idle_paused` 数量；若池已满（`>= pool_max_idle_per_env`），`BeginIdleSandboxPoolReturn` 直接返回未领取，由 `BeginSandboxReclamation` 对已冻结的 `paused` 容器直接 `Kill`（保持 `paused` 相位不唤醒、不计 `stopping_ms`）。池未满时按四步归还：
     1. `BeginSandboxPoolReturn` 或 `BeginIdleSandboxPoolReturn` 按 `CodeSession` 到 `Sandbox` 锁序在事务内复查 `CountActiveToolCallsForSandbox == 0`，并将状态切为 `state='stopping'`、`stop_reason='pool_returning'`，阻断其他副本派发工具或端口访问。`FindTokenScope` 仅在 `pool_returning` 窗口内保持旧 `sandbox_uuid` 的 Filestore Token 有效。
-    2. Runner 唤醒容器并运行 `set -eu` 清洗脚本。脚本先通过 `list_non_self_pids`（排除 PID 1、自身祖先链与后代子树）和 `readlink -f /proc/$pid/exe` 终止 `environment-manager` 与除 `/opt/rclone/rclone-filestore`、`envd` 外的用户进程。随后对 `/proc/mounts` 中所有非只读 `fuse.rclone*` 挂载点执行 `sync -f`，向 `rclone-filestore` 发送 `SIGTERM` 等待其优雅卸载并退出（不使用 `SIGKILL`）。接着用 `fusermount3 -u`、`fusermount -u` 或同步 `umount` 校验零残留 `fuse.rclone`（禁止 `umount -l` 和 `fusermount -uz`）。然后清空 `/home/user`、`/tmp`、`/var/tmp`、`/dev/shm`、`/root/.claude/MEMORY.md`、`/root/.claude/skills` 与 `/root/.cache` 等用户目录并重建 `/root/.claude/skills`。最后比对创建期写入的 `/run/oma-pool-baseline.sha256`（覆盖 `dpkg` 状态、`/usr/local/{bin,lib}`、Node 和 Python 全局包目录及 `/opt/env-runner`），任一步失败即销毁容器。
+    2. Runner 唤醒容器（Warm Handoff 路径已处于运行态，跳过唤醒）并运行 `set -eu` 清洗脚本。脚本先通过 `list_non_self_pids`（排除 PID 1、自身祖先链与后代子树）结合 `/proc/$pid/exe` 与 `/proc/$pid/cmdline` 终止 `environment-manager` 与除 `/opt/rclone/rclone-filestore`、`envd` 外的用户进程。随后对 `/proc/mounts` 中所有非只读 `fuse.rclone*` 挂载点执行 `sync -f`，接着用 `fusermount3 -u`、`fusermount -u` 或同步 `umount` 卸载全部挂载点并校验零残留 `fuse.rclone`（禁止 `umount -l` 和 `fusermount -uz`）。确认全部 FUSE 挂载已卸载后再向 `rclone-filestore` 发送 `SIGTERM`（最多等待 20ms，超时则 `SIGKILL` 清理残留 fd）。然后清空 `/home/user`、`/tmp`、`/var/tmp`、`/dev/shm`、`/root/.claude/MEMORY.md`、`/root/.claude/skills` 与 `/root/.cache` 等用户目录并重建 `/root/.claude/skills`。最后比对创建期写入的 `/run/oma-pool-baseline.sha256`（覆盖 `dpkg` 状态、`/usr/local/{bin,lib}`、Node 和 Python 全局包目录及 `/opt/env-runner`），任一步失败即销毁容器。
     3. `RetractSandboxForPoolReturn` 在事务内推进至 `stopped`（`pool_returned`），旧 `sandbox_uuid` 的 Filestore Token 随之失效。
     4. Runner 调用 `provider.Pause` 和 `CompletePoolSandboxReturn`，把容器放入 `idle_paused` 池并唤醒等待者。
 - 无额外包安装需求的 Managed Agent 启动路径使用 `runnerRun.parallel` 并行执行 `packages`、`manager_install`（或 Brain 模式预启动的 `manager_start`）与 `filestore`。在全部 FUSE 挂载完成且删除配置文件前，`sandbox.state` 保持 `creating`，`ClaimSandboxToolCalls` 只登记 `tool_call_ready_at` 而不派发工具。热池容器在同进程缓存的 `manager_sha256` 和 `outputs_alias` 命中时跳过重复远程探测。`waitForRcloneReady` 前 500ms 每 `5ms` 轮询一次；`markBrainSandboxRunning` 通过进程内 `NotifySandboxToolCallReady` 在首次领取时即时唤醒，同时保留 `20ms` DB 轮询兼容多副本。
@@ -278,8 +279,12 @@ Brain 模式移除心跳续租与启动前预热。系统改为按工具调用�
 `(organization_uuid, workspace_uuid, environment_uuid, template, network_policy_hash)`
 
 - `network_policy_hash` 对解析后的 `AllowInternetAccess` 与排序后的 `AllowOut`、`DenyOut` 计算 SHA-256，网络出站策略不同的环境不共享实例。
-- 领取使用 `FOR UPDATE SKIP LOCKED` 原子抢占 `state = 'idle_paused'` 记录。归还超过 `pool_max_idle_per_env` 时同步淘汰最旧空闲条目。`SandboxLifecycle` 每分钟 sweep 清理超过 `pool_idle_ttl`（默认 `30m`，暂停态不产生运行计费且受每环境上限约束）及 `draining` 条目。
-- `SandboxPoolCoordinator` 使用数据库查询 `CountLivePooledSandboxesForKey` 加进程内在途 `creating` 计数实现单扩容门控、FIFO 队列唤醒和双阶段等待。`CountLivePooledSandboxesForKey` 只统计 `idle_paused` 以及关联沙箱处于 `creating`、`running/tool_executing`、`stopping/pool_returning` 或 `stopped/pool_returned` 的 `leased` 容器，排除其他会话原地 `paused` 的容器，避免内存计数泄漏、归还窗口重复扩容或暂停容器阻塞新会话。
+- 领取顺序为：
+  1. `AcquirePooledSandbox` 通过 `FOR UPDATE SKIP LOCKED` 原子抢占 `state = 'idle_paused'` 记录；
+  2. `ClaimPausedSandboxForPoolSteal` 按 `phase_started_at ASC` 抢占同五元组最久未用、无 `git_repository`、无活跃工具调用且无活跃端口的 `paused` 沙箱，唤醒并完整清洗后通过 `TransferPooledSandboxLease` 原子吊销旧租约并移交新会话；
+  3. 活跃池实例数低于每环境软上限（`max(pool_max_idle_per_env*5, 10)`）时，通过 `SandboxPoolCoordinator` 允许最多 2 路受控并发冷启，并在发起 `provider.Create` 前调用 `MarkSandboxPreparingStarted` 重置 `phase_started_at`，使调度排队等待不计入物理开机 `preparing_ms`；
+  4. 达到软上限后挂起等待热交接（Warm Handoff）或池归还，仅当全部实例持续繁忙超过 8 秒才允许弹性扩容。
+- 归还超过 `pool_max_idle_per_env` 时同步淘汰最旧空闲条目。`SandboxLifecycle` 每分钟 sweep 清理超过 `pool_idle_ttl`（默认 `30m`，暂停态不产生运行计费且受每环境上限约束）及 `draining` 条目。
 
 ```mermaid
 sequenceDiagram

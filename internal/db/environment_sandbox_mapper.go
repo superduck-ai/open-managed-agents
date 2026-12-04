@@ -106,6 +106,7 @@ type EnvironmentSandboxMapper interface {
 	LockCodeSessionForSandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (string, bool, error)
 	UpdateState(ctx context.Context, params environmentSandboxStateParams) error
 	UpdatePhase(ctx context.Context, params environmentSandboxPhaseParams) (int64, error)
+	ResetPreparingStart(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
 	BindPoolEntry(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID string) (int64, error)
 	CountActiveToolCallsForSandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)

@@ -39,7 +39,7 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 		"mountpoint -q",
 		"fusermount -u",
 		"umount \"$target\"",
-		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 0 100 || exit 15",
+		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15",
 		"/home/user /tmp /var/tmp /dev/shm",
 		poolBaselineFilePath,
 	} {
@@ -59,10 +59,10 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 		}
 	}
 	syncIdx := strings.Index(cmd, "sync_writable_mounts\n")
-	rcloneKillIdx := strings.Index(cmd, "stop_pids_by_exe '/opt/rclone/rclone-filestore*' 0 100")
 	unmountVerifyIdx := strings.Index(cmd, "if grep -q ' fuse.rclone' /proc/mounts")
-	if syncIdx >= rcloneKillIdx || rcloneKillIdx >= unmountVerifyIdx {
-		t.Fatalf("sanitize order must be sync_writable_mounts -> rclone SIGTERM -> mount verify: %s", cmd)
+	rcloneKillIdx := strings.Index(cmd, "stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1")
+	if syncIdx >= unmountVerifyIdx || unmountVerifyIdx >= rcloneKillIdx {
+		t.Fatalf("sanitize order must be sync_writable_mounts -> mount verify -> rclone stop: %s", cmd)
 	}
 }
 
@@ -147,5 +147,81 @@ func TestSandboxPoolCoordinatorDoesNotLeakLiveCountAfterEvictionOrDestroy(t *tes
 	endCreate()
 	if elapsed > 100*time.Millisecond {
 		t.Fatalf("cold create stalled for %v after pool drained (leaked active count)", elapsed)
+	}
+}
+
+func TestSandboxPoolCoordinatorWarmHandoffAndBoundedConcurrency(t *testing.T) {
+	var coord SandboxPoolCoordinator
+	key := db.SandboxPoolKey{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	}
+	ends := make([]func(), 0, 4)
+	for i := range 4 {
+		end, ok := coord.TryBeginCreateWithLimit(key, 4)
+		if !ok {
+			t.Fatalf("TryBeginCreateWithLimit attempt %d failed", i)
+		}
+		ends = append(ends, end)
+	}
+	if _, ok := coord.TryBeginCreateWithLimit(key, 4); ok {
+		t.Fatal("5th concurrent create should be rejected at limit 4")
+	}
+	for _, end := range ends {
+		end()
+	}
+
+	got := make(chan db.SandboxPoolEntry, 1)
+	go func() {
+		entry, hit, _, err := coord.acquireOrClaimCreateWithPool(
+			context.Background(),
+			key,
+			2,
+			4,
+			func() (int, error) { return 2, nil },
+			func() (db.SandboxPoolEntry, bool, error) { return db.SandboxPoolEntry{}, false, nil },
+			nil,
+			func(h sandboxPoolHandoff) (db.SandboxPoolEntry, bool, error) {
+				h.reply <- nil
+				return db.SandboxPoolEntry{UUID: "entry-handoff", ProviderSandboxID: h.providerSandboxID}, true, nil
+			},
+		)
+		if err != nil || !hit {
+			return
+		}
+		got <- entry
+	}()
+	deadline := time.Now().Add(time.Second)
+	for !coord.HasWaiters(key) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !coord.HasWaiters(key) {
+		t.Fatal("expected waiter to be registered")
+	}
+	releaseSlot, claimed := coord.TryClaimHandoffSlot(key)
+	if !claimed {
+		t.Fatal("expected first TryClaimHandoffSlot to succeed for 1 waiter")
+	}
+	if _, second := coord.TryClaimHandoffSlot(key); second {
+		t.Fatal("expected second TryClaimHandoffSlot to fail when only 1 waiter exists")
+	}
+	reply := make(chan error, 1)
+	if !coord.TryDeliverHandoff(key, sandboxPoolHandoff{providerSandboxID: "sbx-warm", reply: reply}) {
+		t.Fatal("expected TryDeliverHandoff to deliver to waiting caller")
+	}
+	releaseSlot()
+	if err := <-reply; err != nil {
+		t.Fatalf("handoff reply err = %v", err)
+	}
+	select {
+	case entry := <-got:
+		if entry.ProviderSandboxID != "sbx-warm" {
+			t.Fatalf("got provider %q, want sbx-warm", entry.ProviderSandboxID)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for handed-off sandbox")
 	}
 }

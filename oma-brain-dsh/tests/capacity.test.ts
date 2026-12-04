@@ -53,10 +53,15 @@ test("a failed admission returns its reservation once", () => {
   again();
 });
 
-test("claim capacity counts only busy sessions", () => {
-  const { capacity } = harness(3, [
+test("claim capacity counts busy, initializing, and reserved sessions", () => {
+  const { capacity } = harness(4, [
     { id: "A", busy: true, lastIdle: 1 },
-    { id: "B", busy: false, lastIdle: 2 },
+    { id: "B", busy: false, initializing: true, lastIdle: 2 },
+    { id: "C", busy: false, lastIdle: 3 },
   ]);
+  expect(capacity.available()).toBe(2);
+  const release = capacity.reserve();
+  expect(capacity.available()).toBe(1);
+  release();
   expect(capacity.available()).toBe(2);
 });

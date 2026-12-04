@@ -91,6 +91,7 @@ type Runner struct {
 	toolCallReady          toolCallReadyCoordinator
 	verifiedManagers       sync.Map
 	verifiedOutputsAliases sync.Map
+	poolKeys               sync.Map
 }
 
 type managedAgentLaunchPreparation struct {

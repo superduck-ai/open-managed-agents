@@ -61,4 +61,37 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		wantArgumentNames: []string{"cutoff", "limit"},
 		wantSQLFragments:  []string{"state = 'idle_paused'", "last_released_at <= $1", "LIMIT $2", "FOR UPDATE SKIP LOCKED"},
 	})
+	transfer := buildSandboxPoolMapperTransferLeaseBySandbox(yourbatis.DialectPostgres, "org-1", "ws-1", "sbx-old", "sbx-new")
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperTransferLeaseBySandboxStatement,
+		bound:             transfer,
+		wantID:            "SandboxPoolMapper.TransferLeaseBySandbox",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"newSandboxUUID", "organizationUUID", "workspaceUUID", "oldSandboxUUID"},
+		wantSQLFragments:  []string{"leased_sandbox_uuid = $1", "lease_count = lease_count + 1", "organization_uuid = $2", "workspace_uuid = $3", "leased_sandbox_uuid = $4"},
+	})
+	peers := buildSandboxPoolMapperCountIdlePeersForEntry(yourbatis.DialectPostgres, "org-1", "ws-1", "entry-1")
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperCountIdlePeersForEntryStatement,
+		bound:             peers,
+		wantID:            "SandboxPoolMapper.CountIdlePeersForEntry",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "poolEntryUUID"},
+		wantSQLFragments:  []string{"peer.state = 'idle_paused'", "target.organization_uuid = $1", "target.workspace_uuid = $2", "target.uuid = $3"},
+	})
+	steal := buildSandboxPoolMapperFindStealablePausedSandbox(yourbatis.DialectPostgres, sandboxPoolKeyParams{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperFindStealablePausedSandboxStatement,
+		bound:             steal,
+		wantID:            "SandboxPoolMapper.FindStealablePausedSandbox",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template", "key.NetworkPolicyHash"},
+		wantSQLFragments:  []string{"pool.state = 'leased'", "sbx.state = 'paused'", "resource_type = 'git_repository'", "ORDER BY sbx.phase_started_at ASC"},
+	})
 }

@@ -486,6 +486,15 @@ func (p *E2BProvider) FileExists(ctx context.Context, sandboxID string, filePath
 	exists, err = sandbox.Files.Exists(ctx, filePath, nil)
 	if err != nil {
 		p.handles.evict(sandboxID)
+		var notFound *e2b.SandboxNotFoundError
+		if ctx.Err() == nil && !errors.As(err, &notFound) {
+			if retrySandbox, reconnectErr := p.connect(ctx, sandboxID); reconnectErr == nil {
+				exists, err = retrySandbox.Files.Exists(ctx, filePath, nil)
+				if err != nil {
+					p.handles.evict(sandboxID)
+				}
+			}
+		}
 	}
 	return exists, err
 }

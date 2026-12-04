@@ -20,9 +20,9 @@ func TestSandboxToolCallMapperAuthenticateAndTouchReadyContract(t *testing.T) {
 		statement:         sandboxToolCallMapperAuthenticateAndTouchReadyStatement,
 		bound:             bound,
 		wantID:            "SandboxToolCallMapper.AuthenticateAndTouchReady",
-		wantKind:          yourbatis.StatementUpdate,
+		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.SandboxUUID", "scope.OrganizationUUID", "scope.WorkspaceUUID"},
-		wantSQLFragments:  []string{"matched AS MATERIALIZED", "sandbox.state IN ('creating', 'running')", "tool_call_ready_at = COALESCE(sbx.tool_call_ready_at, NOW())", "matched.code_session_uuid", "matched.sandbox_state"},
+		wantSQLFragments:  []string{"matched AS MATERIALIZED", "sandbox.state IN ('creating', 'running')", "matched.tool_call_ready_at IS NULL", "matched.code_session_uuid", "matched.sandbox_state"},
 	})
 }
 

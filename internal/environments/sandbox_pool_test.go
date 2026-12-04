@@ -293,6 +293,14 @@ func TestShouldExtendBeforePoolSanitizeSkipsFreshRunningLease(t *testing.T) {
 	if !runner.shouldExtendBeforePoolSanitize(db.EnvironmentSandbox{State: "paused", LeaseExpiresAt: &freshExp}, now) {
 		t.Fatal("expected paused sandbox to always call SetTimeout before sanitize")
 	}
+	warmEnough := now.Add(6 * time.Second)
+	if runner.shouldExtendBeforeCrossPodWarmRelease(db.EnvironmentSandbox{LeaseExpiresAt: &warmEnough}, now) {
+		t.Fatal("expected cross-pod warm release with 6s remaining to skip SetTimeout")
+	}
+	warmLow := now.Add(4 * time.Second)
+	if !runner.shouldExtendBeforeCrossPodWarmRelease(db.EnvironmentSandbox{LeaseExpiresAt: &warmLow}, now) {
+		t.Fatal("expected cross-pod warm release with 4s remaining to extend before release")
+	}
 }
 
 func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing.T) {

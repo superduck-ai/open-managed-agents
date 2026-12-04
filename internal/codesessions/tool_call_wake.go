@@ -24,6 +24,10 @@ func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time
 }
 
 func (h *Handler) toolCallWakeWithAbort(ctx context.Context, wakeSubjects, abortSubjects []string, wait time.Duration) (func() (bool, bool), func()) {
+	return h.toolCallWakeWithAbortAndInitialCheck(ctx, wakeSubjects, abortSubjects, wait, 0)
+}
+
+func (h *Handler) toolCallWakeWithAbortAndInitialCheck(ctx context.Context, wakeSubjects, abortSubjects []string, wait, initialCheck time.Duration) (func() (bool, bool), func()) {
 	wake := make(chan struct{}, 1)
 	abort := make(chan struct{}, 1)
 	var subscriptions []*nats.Subscription
@@ -50,6 +54,12 @@ func (h *Handler) toolCallWakeWithAbort(ctx context.Context, wakeSubjects, abort
 		}
 	}
 	timer := time.NewTimer(wait)
+	var initialTimer *time.Timer
+	var initialCh <-chan time.Time
+	if initialCheck > 0 && initialCheck < wait {
+		initialTimer = time.NewTimer(initialCheck)
+		initialCh = initialTimer.C
+	}
 	next := func() (bool, bool) {
 		select {
 		case <-abort:
@@ -64,11 +74,21 @@ func (h *Handler) toolCallWakeWithAbort(ctx context.Context, wakeSubjects, abort
 		case <-timer.C:
 			return false, false
 		case <-wake:
+			if initialTimer != nil {
+				initialTimer.Stop()
+				initialCh = nil
+			}
+			return true, false
+		case <-initialCh:
+			initialCh = nil
 			return true, false
 		}
 	}
 	closeWait := func() {
 		timer.Stop()
+		if initialTimer != nil {
+			initialTimer.Stop()
+		}
 		for _, subscription := range subscriptions {
 			_ = subscription.Unsubscribe()
 		}

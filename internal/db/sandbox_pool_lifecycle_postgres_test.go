@@ -227,8 +227,13 @@ func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
 		t.Fatalf("duplicate BeginSandboxPoolReturn = (%t, %v), want (false, nil)", began, err)
 	}
 
+	execClaimTest(t, ctx, database, `INSERT INTO workspaces(uuid,external_id,organization_uuid,name) VALUES($1,'wrkspc_claim_test',$2,'Claim Test') ON CONFLICT (uuid) DO NOTHING`, claimTestWorkspace, claimTestOrganization)
 	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_fast_new',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, newWork, newCode)
 	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state,phase_started_at) SELECT $1,'envsbx_fast_new',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_fast_new','e2b','tpl_fast_pool','creating','preparing',NOW() - INTERVAL '30 seconds' FROM code_sessions WHERE external_id=$3`, newSbx, newWork, newCode)
+	credCtx, err := store.GetCodeSessionCredentialContextForSandboxIssue(ctx, claimTestOrganization, claimTestWorkspace, newCode, newSbx)
+	if err != nil || credCtx.CodeSessionExternalID != newCode {
+		t.Fatalf("GetCodeSessionCredentialContextForSandboxIssue before provider bind = (%+v, %v)", credCtx, err)
+	}
 
 	entry, _, transferred, err := store.TransferPooledSandboxLease(ctx, claimTestOrganization, claimTestWorkspace, oldSbx, newSbx)
 	if err != nil || !transferred || entry.ProviderSandboxID != "prov_fast_1" {

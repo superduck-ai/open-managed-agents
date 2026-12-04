@@ -300,19 +300,40 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	if maxCalls > 7 {
 		maxCalls = 7
 	}
-	if authResult.SandboxState == "creating" {
-		h.notifySandboxToolCallReady(scope.SandboxUUID)
-	}
 	streamCtx, stopStream := httpapi.StreamContext(r.Context())
 	defer stopStream()
 	var abortSubjects []string
 	if scope.SandboxUUID != "" {
 		abortSubjects = []string{"oma.sbx." + scope.SandboxUUID + ".paused"}
 	}
-	next, closeWait := h.toolCallWakeWithAbort(streamCtx, []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"}, abortSubjects, toolCallWait(r, "block_ms"))
+	wait := toolCallWait(r, "block_ms")
+	skipInitialClaim := authResult.SandboxState == "creating" && h.toolCallNotifications != nil && wait > 0
+	var initialCheck time.Duration
+	if skipInitialClaim {
+		initialCheck = 200 * time.Millisecond
+	}
+	next, closeWait := h.toolCallWakeWithAbortAndInitialCheck(streamCtx, []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"}, abortSubjects, wait, initialCheck)
 	defer closeWait()
+	if authResult.SandboxState == "creating" {
+		h.notifySandboxToolCallReady(scope.SandboxUUID)
+	}
 	expired := false
 	for {
+		if skipInitialClaim {
+			skipInitialClaim = false
+			woke, aborted := next()
+			if aborted {
+				writeToolCallJSON(w, 200, struct {
+					Calls []toolCallResponse `json:"calls"`
+				}{Calls: []toolCallResponse{}})
+				return
+			}
+			expired = !woke
+			if r.Context().Err() != nil {
+				return
+			}
+			continue
+		}
 		calls, err := h.db.ClaimSandboxToolCalls(r.Context(), scope, maxCalls)
 		paused := errors.Is(err, db.ErrToolCallSandboxPaused)
 		if errors.Is(err, db.ErrToolCallSandboxPreparing) {

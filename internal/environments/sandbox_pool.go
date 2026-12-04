@@ -280,27 +280,41 @@ func sandboxSanitizeCommand() string {
 		"(\n" +
 		"  mkdir -p /home/user /var/tmp /dev/shm\n" +
 		"  (\n" +
-		"    if [ -d " + poolReadonlyPythonPath + " ] && awk '$2 == \"" + poolReadonlyPythonPath + "\" && (\",\" $4 \",\") ~ /,ro,/ { found=1 } END { exit !found }' /proc/mounts 2>/dev/null; then\n" +
-		"      find /home/user/.local -mindepth 1 -maxdepth 1 ! -name 'share' -exec rm -rf -- {} +\n" +
-		"      find /home/user/.local/share -mindepth 1 -maxdepth 1 ! -name 'oma' -exec rm -rf -- {} +\n" +
-		"      find /home/user/.local/share/oma -mindepth 1 -maxdepth 1 ! -name 'python' -exec rm -rf -- {} +\n" +
-		"    else\n" +
-		"      if [ -d " + poolReadonlyPythonPath + " ]; then\n" +
-		"        find " + poolReadonlyPythonPath + " -mindepth 4 -maxdepth 4 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true\n" +
-		"      fi\n" +
-		"      if [ -d /home/user/.local ]; then\n" +
-		"        rm -rf /home/user/.local\n" +
-		"      fi\n" +
-		"    fi\n" +
+		"    rm -rf /root/.claude/MEMORY.md /root/.cache /root/.npm /root/.pip /root/.local /root/.cargo /root/.gem /root/go\n" +
+		"    find /tmp -mindepth 1 -maxdepth 1 ! -name 'rclone-mounts' ! -name 'rclone-mount-config.json' -exec rm -rf -- {} +\n" +
 		"  ) &\n" +
-		"  p0=$!\n" +
-		"  find /home/user /var/tmp /dev/shm -mindepth 1 -maxdepth 1 ! -path /home/user/.local -exec rm -rf -- {} + &\n" +
-		"  p1=$!\n" +
-		"  rm -rf /root/.claude/MEMORY.md /root/.cache /root/.npm /root/.pip /root/.local /root/.cargo /root/.gem /root/go &\n" +
-		"  p2=$!\n" +
-		"  find /tmp -mindepth 1 -maxdepth 1 ! -name 'rclone-mounts' ! -name 'rclone-mount-config.json' -exec rm -rf -- {} + &\n" +
-		"  p3=$!\n" +
-		"  wait \"$p0\" \"$p1\" \"$p2\" \"$p3\"\n" +
+		"  p_tmp=$!\n" +
+		"  py_ro=0\n" +
+		"  if [ -d " + poolReadonlyPythonPath + " ]; then\n" +
+		"    while read -r _ mp _ opts _; do\n" +
+		"      if [ \"$mp\" = \"" + poolReadonlyPythonPath + "\" ]; then\n" +
+		"        case \",$opts,\" in *,ro,*) py_ro=1; break ;; esac\n" +
+		"      fi\n" +
+		"    done < /proc/mounts\n" +
+		"  fi\n" +
+		"  if [ \"$py_ro\" = \"1\" ]; then\n" +
+		"    clean_dir_except() {\n" +
+		"      dir=\"$1\"; keep=\"$2\"\n" +
+		"      [ -d \"$dir\" ] || return 0\n" +
+		"      for item in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do\n" +
+		"        [ -e \"$item\" ] || [ -L \"$item\" ] || continue\n" +
+		"        [ \"${item##*/}\" = \"$keep\" ] && continue\n" +
+		"        rm -rf -- \"$item\"\n" +
+		"      done\n" +
+		"    }\n" +
+		"    clean_dir_except /home/user/.local share\n" +
+		"    clean_dir_except /home/user/.local/share oma\n" +
+		"    clean_dir_except /home/user/.local/share/oma python\n" +
+		"  else\n" +
+		"    if [ -d " + poolReadonlyPythonPath + " ]; then\n" +
+		"      find " + poolReadonlyPythonPath + " -mindepth 4 -maxdepth 4 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true\n" +
+		"    fi\n" +
+		"    if [ -d /home/user/.local ]; then\n" +
+		"      rm -rf /home/user/.local\n" +
+		"    fi\n" +
+		"  fi\n" +
+		"  find /home/user /var/tmp /dev/shm -mindepth 1 -maxdepth 1 ! -path /home/user/.local -exec rm -rf -- {} +\n" +
+		"  wait \"$p_tmp\"\n" +
 		") &\n" +
 		"clean_bg_pid=$!\n" +
 		"sync_writable_mounts() {\n" +
@@ -380,10 +394,14 @@ const (
 	poolStealMissCooldown        = 500 * time.Millisecond
 	poolCreateFailureBackoff     = 2 * time.Second
 	poolCrossPodWarmLease        = 10 * time.Second
+	poolCrossPodWarmMinRemaining = 5 * time.Second
 	poolKillTimeout              = 30 * time.Second
 )
 
-var pauseRetryDelays = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+var (
+	pauseRetryDelays       = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
+	errPoolHandoffRejected = errors.New("pool handoff rejected")
+)
 
 type sandboxPoolHandoff struct {
 	oldSandbox        db.EnvironmentSandbox
@@ -1062,7 +1080,7 @@ func (r *Runner) acquirePooledSandbox(
 		)
 		if transferErr != nil || !transferred {
 			if transferErr == nil {
-				transferErr = db.ErrInvalidState
+				transferErr = errPoolHandoffRejected
 			}
 			handoff.reply <- transferErr
 			return db.SandboxPoolEntry{}, false, transferErr
@@ -1499,7 +1517,7 @@ func (r *Runner) handoffRunningSandboxToPool(ctx context.Context, sandbox db.Env
 				r.logPoolReturnTiming(cleanupCtx, sandbox.ExternalID, "same_pod_handoff", timing, time.Since(tFinish).Milliseconds())
 				return true, nil
 			}
-			if !errors.Is(transferErr, context.Canceled) && !errors.Is(transferErr, context.DeadlineExceeded) {
+			if !errors.Is(transferErr, context.Canceled) && !errors.Is(transferErr, context.DeadlineExceeded) && !errors.Is(transferErr, errPoolHandoffRejected) {
 				r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, transferErr)
 				return true, nil
 			}
@@ -1520,10 +1538,17 @@ func (r *Runner) handoffRunningSandboxToPool(ctx context.Context, sandbox db.Env
 	return ok, finishErr
 }
 
+func (r *Runner) shouldExtendBeforeCrossPodWarmRelease(sandbox db.EnvironmentSandbox, now time.Time) bool {
+	if sandbox.LeaseExpiresAt == nil {
+		return true
+	}
+	minRemaining := min(r.sandboxTimeout(), poolCrossPodWarmMinRemaining)
+	return sandbox.LeaseExpiresAt.Sub(now) < minRemaining
+}
+
 func (r *Runner) finishSanitizedSandboxToPool(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string, pauseBeforeRelease bool) (bool, error) {
 	maxIdle := r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv
 	warmLease := min(r.sandboxTimeout(), poolCrossPodWarmLease)
-	needsWarmExtend := !pauseBeforeRelease && (sandbox.LeaseExpiresAt == nil || time.Until(*sandbox.LeaseExpiresAt) < warmLease)
 	if !pauseBeforeRelease {
 		_, maxCap := r.poolActiveCapBounds()
 		maxIdle = max(maxIdle, maxCap)
@@ -1534,7 +1559,13 @@ func (r *Runner) finishSanitizedSandboxToPool(ctx context.Context, sandbox db.En
 		ok       bool
 		err      error
 	)
-	if !pauseBeforeRelease && !needsWarmExtend {
+	if !pauseBeforeRelease {
+		if r.shouldExtendBeforeCrossPodWarmRelease(sandbox, time.Now()) {
+			if setErr := r.provider.SetTimeout(ctx, providerID, warmLease); setErr != nil {
+				r.destroyReturningPoolSandbox(ctx, sandbox, providerID, setErr)
+				return false, nil
+			}
+		}
 		released, victims, ok, err = r.db.RetractAndReleaseSandboxToPool(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID, maxIdle)
 		if err != nil || !ok {
 			r.destroyReturningPoolSandbox(ctx, sandbox, providerID, err)
@@ -1547,16 +1578,9 @@ func (r *Runner) finishSanitizedSandboxToPool(ctx context.Context, sandbox db.En
 			r.destroyReturningPoolSandbox(ctx, sandbox, providerID, err)
 			return false, err
 		}
-		if pauseBeforeRelease {
-			if err := r.provider.Pause(ctx, providerID); err != nil {
-				r.destroyDirtyPoolSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
-				return false, nil
-			}
-		} else {
-			if err := r.provider.SetTimeout(ctx, providerID, warmLease); err != nil {
-				r.destroyDirtyPoolSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
-				return false, nil
-			}
+		if err := r.provider.Pause(ctx, providerID); err != nil {
+			r.destroyDirtyPoolSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, providerID, err)
+			return false, nil
 		}
 		released, victims, ok, err = r.db.CompletePoolSandboxReturn(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID, maxIdle)
 		if err != nil || !ok {

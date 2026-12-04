@@ -53,6 +53,7 @@ type rcloneFilestoreLaunch struct {
 	ConfigPayload    []byte
 	MemoryMounts     []memoryRuntimeMount
 	SkipOutputsAlias bool
+	timing           *reuseTiming
 }
 
 // prepareRcloneFilestoreLaunch resolves the Session filesystem authority and

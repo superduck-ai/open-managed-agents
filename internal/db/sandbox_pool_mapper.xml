@@ -190,6 +190,9 @@
         LEFT JOIN environment_work work
           ON work.uuid = sbx.work_uuid
          AND work.workspace_uuid = sbx.workspace_uuid
+        LEFT JOIN sessions s
+          ON s.uuid = work.session_uuid
+         AND s.workspace_uuid = sbx.workspace_uuid
         WHERE pool.organization_uuid = #{key.OrganizationUUID}
           AND pool.workspace_uuid = #{key.WorkspaceUUID}
           AND pool.environment_uuid = #{key.EnvironmentUUID}
@@ -198,6 +201,11 @@
           AND pool.state = 'leased'
           AND sbx.state = 'paused'
           AND sbx.provider_sandbox_id IS NOT NULL
+          AND (
+              s.uuid IS NULL
+              OR s.status &lt;&gt; 'running'
+              OR sbx.phase_started_at &lt;= NOW() - INTERVAL '6 seconds'
+          )
           AND (
               work.session_uuid IS NULL
               OR NOT EXISTS (
@@ -221,7 +229,7 @@
                     AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
               )
           )
-        ORDER BY sbx.phase_started_at ASC, sbx.uuid ASC
+        ORDER BY CASE WHEN s.status = 'running' THEN 1 ELSE 0 END ASC, sbx.phase_started_at ASC, sbx.uuid ASC
         LIMIT 1
     </select>
 

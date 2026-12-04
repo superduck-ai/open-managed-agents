@@ -92,7 +92,7 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		wantID:            "SandboxPoolMapper.FindStealablePausedSandbox",
 		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template", "key.NetworkPolicyHash"},
-		wantSQLFragments:  []string{"pool.state = 'leased'", "sbx.state = 'paused'", "resource_type = 'git_repository'", "tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')", "ORDER BY sbx.phase_started_at ASC"},
+		wantSQLFragments:  []string{"pool.state = 'leased'", "sbx.state = 'paused'", "resource_type = 'git_repository'", "tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')", "s.status <> 'running'", "CASE WHEN s.status = 'running' THEN 1 ELSE 0 END ASC, sbx.phase_started_at ASC"},
 	})
 	pending := buildSandboxPoolMapperCountPendingCreatingForKey(yourbatis.DialectPostgres, sandboxPoolKeyParams{
 		OrganizationUUID:  "org-1",

@@ -646,6 +646,7 @@ func (s *Service) publishSubagentInternalEvents(ctx context.Context, codeSession
 	for {
 		events, hasMore, err := s.eventPayloads.ListCodeSessionInternalEventsPage(ctx, db.ListCodeSessionInternalEventsPageParams{
 			WorkspaceUUID:         codeSession.WorkspaceUUID,
+			CodeSessionUUID:       codeSession.UUID,
 			CodeSessionExternalID: codeSession.ExternalID,
 			Subagents:             true,
 			AfterSequence:         afterSequence,

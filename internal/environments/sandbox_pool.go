@@ -316,6 +316,7 @@ const (
 	poolCreateFailureBackoff     = 2 * time.Second
 	poolCrossPodWarmLease        = 10 * time.Second
 	poolKillTimeout              = 30 * time.Second
+	poolStickyPauseMinExecMS     = 2500
 )
 
 var pauseRetryDelays = []time.Duration{500 * time.Millisecond, 1500 * time.Millisecond}
@@ -1165,13 +1166,19 @@ func (r *Runner) NotifySandboxToolCallReady(sandboxUUID string) {
 	}
 }
 
-func (r *Runner) notifySandboxPaused(sandboxUUID string) {
+func (r *Runner) notifySandboxPaused(ctx context.Context, sandboxUUID string) {
 	if r == nil || sandboxUUID == "" || r.notifications == nil {
 		return
 	}
-	if err := r.notifications.Publish(sandboxPausedSubject(sandboxUUID), nil); err != nil && r.logger != nil {
-		r.logger.Warn("sandbox pause notification failed", "sandbox_id", sandboxUUID, "error", err)
+	if err := r.notifications.Publish(sandboxPausedSubject(sandboxUUID), nil); err != nil {
+		if r.logger != nil {
+			r.logger.Warn("sandbox pause notification failed", "sandbox_id", sandboxUUID, "error", err)
+		}
+		return
 	}
+	flushCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	_ = r.notifications.FlushWithContext(flushCtx)
+	cancel()
 }
 
 func (r *Runner) QuiesceRunningSandbox(ctx context.Context, code db.CodeSession, sandbox db.EnvironmentSandbox) error {
@@ -1233,9 +1240,18 @@ func (r *Runner) hasRemotePendingWaiter(ctx context.Context, key db.SandboxPoolK
 	})
 }
 
+func sandboxTotalToolExecutingMS(sandbox db.EnvironmentSandbox, now time.Time) int64 {
+	total := sandbox.ToolExecutingMS
+	if sandbox.PhaseState == db.SandboxPhaseToolExecuting && !sandbox.PhaseStartedAt.IsZero() && now.After(sandbox.PhaseStartedAt) {
+		total += now.Sub(sandbox.PhaseStartedAt).Milliseconds()
+	}
+	return total
+}
+
 func (r *Runner) pauseSessionSandbox(ctx context.Context, sandbox db.EnvironmentSandbox, providerID, reason string) error {
 	poolKey, hasPoolKey := r.poolKeyForSandbox(providerID)
-	if r.cfg.SandboxLifecycle.PoolEnabled && hasPoolKey && sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" {
+	preferStickyPause := sandboxTotalToolExecutingMS(sandbox, time.Now()) >= poolStickyPauseMinExecMS
+	if r.cfg.SandboxLifecycle.PoolEnabled && hasPoolKey && sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" && !preferStickyPause {
 		if releaseHandoff, ok := r.poolNotifier.TryClaimHandoffSlot(poolKey); ok {
 			handedOff, handoffErr := r.handoffRunningSandboxToPool(ctx, sandbox, providerID, poolKey, releaseHandoff)
 			if handedOff || handoffErr != nil {
@@ -1253,7 +1269,7 @@ func (r *Runner) pauseSessionSandbox(ctx context.Context, sandbox db.Environment
 	if err != nil || !paused {
 		return err
 	}
-	r.notifySandboxPaused(sandbox.UUID)
+	r.notifySandboxPaused(ctx, sandbox.UUID)
 	if err := r.pauseProviderWithRetry(ctx, sandbox, providerID); err != nil {
 		r.destroyUnpausableSandbox(ctx, sandbox, providerID, err)
 		return err

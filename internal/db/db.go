@@ -156,7 +156,7 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 	return stdlib.OpenDBFromPool(pool)
 }
 
-const defaultDBPoolMaxConns int32 = 36
+const defaultDBPoolMaxConns int32 = 28
 
 func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)

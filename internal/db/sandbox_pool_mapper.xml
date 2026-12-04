@@ -18,6 +18,14 @@
         destroyed_at
     </sql>
 
+    <select id="FindByUUID" result="optional" resultType="sandboxPoolRow">
+        SELECT <include refid="columns"/>
+        FROM environment_sandbox_pool
+        WHERE organization_uuid = #{organizationUUID}
+          AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{poolEntryUUID}
+    </select>
+
     <insert id="InsertLeased" result="returning" resultType="sandboxPoolRow">
         INSERT INTO environment_sandbox_pool (
             uuid,
@@ -201,6 +209,7 @@
           AND pool.state = 'leased'
           AND sbx.state = 'paused'
           AND sbx.provider_sandbox_id IS NOT NULL
+          AND sbx.phase_started_at &lt;= NOW() - INTERVAL '4 seconds'
           AND (
               work.session_uuid IS NULL
               OR NOT EXISTS (

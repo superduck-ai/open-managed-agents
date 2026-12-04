@@ -65,6 +65,9 @@ func (d *DB) BeginSandboxReclamationWithCreatingCutoff(ctx context.Context, targ
 		if err != nil || !found {
 			return err
 		}
+		if isActivePoolReturning(current, creatingCutoff) {
+			return nil
+		}
 		if current.reclaimTarget().Reclaiming {
 			target, claimed = current.reclaimTarget(), true
 			return nil
@@ -80,6 +83,9 @@ func (d *DB) BeginSandboxReclamationWithCreatingCutoff(ctx context.Context, targ
 		current, found, err = mapper.LockTarget(ctx, target.scope())
 		if err != nil || !found {
 			return err
+		}
+		if isActivePoolReturning(current, creatingCutoff) {
+			return nil
 		}
 		if current.reclaimTarget().Reclaiming {
 			target, claimed = current.reclaimTarget(), true
@@ -338,6 +344,13 @@ func (d *DB) ReconcileExpiredRunningSandboxes(ctx context.Context, cutoff time.T
 	}
 	d.notifySandboxPhaseDeltas(ctx, sandboxPhaseDeltas(rows))
 	return len(rows), nil
+}
+
+func isActivePoolReturning(row sandboxLifecycleRow, staleCutoff time.Time) bool {
+	return row.State == "stopping" &&
+		row.StopReason != nil &&
+		*row.StopReason == "pool_returning" &&
+		row.PhaseStartedAt.After(staleCutoff)
 }
 
 func (r sandboxLifecycleRow) reclaimTarget() SandboxReclaimTarget {

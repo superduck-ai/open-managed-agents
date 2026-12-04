@@ -79,6 +79,15 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "poolEntryUUID"},
 		wantSQLFragments:  []string{"peer.state = 'idle_paused'", "target.organization_uuid = $1", "target.workspace_uuid = $2", "target.uuid = $3"},
 	})
+	findByUUID := buildSandboxPoolMapperFindByUUID(yourbatis.DialectPostgres, "org-1", "ws-1", "entry-1")
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxPoolMapperFindByUUIDStatement,
+		bound:             findByUUID,
+		wantID:            "SandboxPoolMapper.FindByUUID",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "poolEntryUUID"},
+		wantSQLFragments:  []string{"FROM environment_sandbox_pool", "organization_uuid = $1", "workspace_uuid = $2", "uuid = $3"},
+	})
 	steal := buildSandboxPoolMapperFindStealablePausedSandbox(yourbatis.DialectPostgres, sandboxPoolKeyParams{
 		OrganizationUUID:  "org-1",
 		WorkspaceUUID:     "ws-1",
@@ -92,7 +101,7 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		wantID:            "SandboxPoolMapper.FindStealablePausedSandbox",
 		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template", "key.NetworkPolicyHash"},
-		wantSQLFragments:  []string{"pool.state = 'leased'", "sbx.state = 'paused'", "resource_type = 'git_repository'", "tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')", "CASE WHEN s.status = 'running' THEN 1 ELSE 0 END ASC, sbx.phase_started_at ASC"},
+		wantSQLFragments:  []string{"pool.state = 'leased'", "sbx.state = 'paused'", "sbx.phase_started_at <= NOW() - INTERVAL '4 seconds'", "resource_type = 'git_repository'", "tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')", "CASE WHEN s.status = 'running' THEN 1 ELSE 0 END ASC, sbx.phase_started_at ASC"},
 	})
 	pending := buildSandboxPoolMapperCountPendingCreatingForKey(yourbatis.DialectPostgres, sandboxPoolKeyParams{
 		OrganizationUUID:  "org-1",

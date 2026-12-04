@@ -8,16 +8,17 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper SandboxLifecycleMapper -sql ./sandbox_lifecycle_mapper.xml -out ./sandbox_lifecycle_mapper.sqlmap.gen.go -dialect postgres
 
 type sandboxLifecycleRow struct {
-	OrganizationUUID      string  `db:"organization_uuid"`
-	WorkspaceUUID         string  `db:"workspace_uuid"`
-	SessionExternalID     string  `db:"session_external_id"`
-	CodeSessionExternalID string  `db:"code_session_external_id"`
-	CodeSessionUUID       string  `db:"code_session_uuid"`
-	SandboxUUID           string  `db:"sandbox_uuid"`
-	ProviderSandboxID     string  `db:"provider_sandbox_id"`
-	State                 string  `db:"state"`
-	StopReason            *string `db:"stop_reason"`
-	OrphanReason          string  `db:"orphan_reason"`
+	OrganizationUUID      string    `db:"organization_uuid"`
+	WorkspaceUUID         string    `db:"workspace_uuid"`
+	SessionExternalID     string    `db:"session_external_id"`
+	CodeSessionExternalID string    `db:"code_session_external_id"`
+	CodeSessionUUID       string    `db:"code_session_uuid"`
+	SandboxUUID           string    `db:"sandbox_uuid"`
+	ProviderSandboxID     string    `db:"provider_sandbox_id"`
+	State                 string    `db:"state"`
+	StopReason            *string   `db:"stop_reason"`
+	PhaseStartedAt        time.Time `db:"phase_started_at"`
+	OrphanReason          string    `db:"orphan_reason"`
 }
 
 type sandboxLifecycleScope struct {

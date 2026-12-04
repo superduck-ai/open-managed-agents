@@ -46,6 +46,7 @@ type sandboxPoolInsertParams struct {
 }
 
 type SandboxPoolMapper interface {
+	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, poolEntryUUID string) (sandboxPoolRow, bool, error)
 	InsertLeased(ctx context.Context, params sandboxPoolInsertParams) (sandboxPoolRow, error)
 	AcquireIdle(ctx context.Context, key sandboxPoolKeyParams, sandboxUUID string) (sandboxPoolRow, error)
 	TransferLeaseBySandbox(ctx context.Context, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID string) (sandboxPoolRow, error)

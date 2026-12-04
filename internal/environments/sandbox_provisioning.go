@@ -104,32 +104,59 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 		PreloadedResources: resources,
 		HasPreloaded:       true,
 	}
-	runCtx, run := startSandboxRun(ctx, work, trigger)
-	readySandbox, timeoutAt, created, err := r.createEnvironmentSandboxWithResult(runCtx, run, env, &work, &launch)
-	run.end(runCtx, err)
-	if err != nil {
-		return db.EnvironmentSandbox{}, time.Time{}, err
-	}
-	ensureOutcome = "joined"
-	if created {
-		ensureOutcome = "created"
-		if readySandbox.State == "running" && readySandbox.ProviderSandboxID != nil {
-			return readySandbox, timeoutAt, nil
-		}
-	}
-	return r.waitForProvisionedSandbox(ctx, work, created)
-}
-
-func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.EnvironmentWork, created bool) (db.EnvironmentSandbox, time.Time, error) {
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		sandbox, found, err := r.db.GetPendingEnvironmentSandboxForWork(ctx, work)
+	for attempt := 0; attempt < 2; attempt++ {
+		runCtx, run := startSandboxRun(ctx, work, trigger)
+		readySandbox, timeoutAt, created, err := r.createEnvironmentSandboxWithResult(runCtx, run, env, &work, &launch)
+		run.end(runCtx, err)
 		if err != nil {
 			return db.EnvironmentSandbox{}, time.Time{}, err
 		}
-		if !found || sandbox.State == "stopping" {
-			return db.EnvironmentSandbox{}, time.Time{}, db.ErrInvalidState
+		ensureOutcome = "joined"
+		if created {
+			ensureOutcome = "created"
+			if readySandbox.State == "running" && readySandbox.ProviderSandboxID != nil {
+				return readySandbox, timeoutAt, nil
+			}
+		}
+		sandbox, renewedAt, recreate, err := r.waitForProvisionedSandbox(ctx, work, created)
+		if recreate && attempt == 0 {
+			continue
+		}
+		return sandbox, renewedAt, err
+	}
+	return db.EnvironmentSandbox{}, time.Time{}, db.ErrInvalidState
+}
+
+func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.EnvironmentWork, created bool) (db.EnvironmentSandbox, time.Time, bool, error) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	var poolReturningSince time.Time
+	for {
+		sandbox, found, err := r.db.GetPendingEnvironmentSandboxForWork(ctx, work)
+		if err != nil {
+			return db.EnvironmentSandbox{}, time.Time{}, false, err
+		}
+		if !found {
+			if !poolReturningSince.IsZero() {
+				return db.EnvironmentSandbox{}, time.Time{}, true, nil
+			}
+			return db.EnvironmentSandbox{}, time.Time{}, false, db.ErrInvalidState
+		}
+		if sandbox.State == "stopping" {
+			if sandbox.StopReason != nil && *sandbox.StopReason == "pool_returning" {
+				if poolReturningSince.IsZero() {
+					poolReturningSince = time.Now()
+				}
+				if time.Since(poolReturningSince) <= 15*time.Second {
+					select {
+					case <-ctx.Done():
+						return db.EnvironmentSandbox{}, time.Time{}, false, ctx.Err()
+					case <-ticker.C:
+						continue
+					}
+				}
+			}
+			return db.EnvironmentSandbox{}, time.Time{}, false, db.ErrInvalidState
 		}
 		if sandbox.State == "running" && sandbox.ProviderSandboxID != nil {
 			if created {
@@ -139,14 +166,14 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 				} else if !sandbox.PhaseStartedAt.IsZero() {
 					timeoutAt = sandbox.PhaseStartedAt
 				}
-				return sandbox, timeoutAt, nil
+				return sandbox, timeoutAt, false, nil
 			}
 			renewedAt, err := r.renewSessionSandbox(ctx, sandbox)
-			return sandbox, renewedAt, err
+			return sandbox, renewedAt, false, err
 		}
 		if sandbox.State == "paused" && sandbox.ProviderSandboxID != nil {
 			renewedAt, err := r.renewSessionSandbox(ctx, sandbox)
-			return sandbox, renewedAt, err
+			return sandbox, renewedAt, false, err
 		}
 		if sandbox.CreatedAt.Add(sandboxPreparationMaxAge).Before(time.Now()) {
 			providerID := ""
@@ -154,11 +181,11 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 				providerID = *sandbox.ProviderSandboxID
 			}
 			r.failCreatedSandbox(ctx, sandbox, &work, providerID, fmt.Errorf("sandbox preparation expired: %w", context.DeadlineExceeded))
-			return db.EnvironmentSandbox{}, time.Time{}, db.ErrInvalidState
+			return db.EnvironmentSandbox{}, time.Time{}, false, db.ErrInvalidState
 		}
 		select {
 		case <-ctx.Done():
-			return db.EnvironmentSandbox{}, time.Time{}, ctx.Err()
+			return db.EnvironmentSandbox{}, time.Time{}, false, ctx.Err()
 		case <-ticker.C:
 		}
 	}

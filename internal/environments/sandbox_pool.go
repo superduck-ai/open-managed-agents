@@ -861,6 +861,23 @@ func (r *Runner) poolKeyForSandbox(providerID string) (db.SandboxPoolKey, bool) 
 	return key, ok
 }
 
+func (r *Runner) resolvePoolKeyForSandbox(ctx context.Context, sandbox db.EnvironmentSandbox, providerID string) (db.SandboxPoolKey, bool) {
+	if key, ok := r.poolKeyForSandbox(providerID); ok {
+		return key, true
+	}
+	if r == nil || r.db == nil || sandbox.PoolEntryUUID == nil || *sandbox.PoolEntryUUID == "" {
+		return db.SandboxPoolKey{}, false
+	}
+	key, found, err := r.db.GetSandboxPoolKeyByUUID(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, *sandbox.PoolEntryUUID)
+	if err != nil || !found {
+		return db.SandboxPoolKey{}, false
+	}
+	if providerID != "" {
+		r.poolKeys.Store(providerID, key)
+	}
+	return key, true
+}
+
 func (r *Runner) provisionOrAcquireProviderSandbox(
 	ctx context.Context,
 	record *db.EnvironmentSandbox,
@@ -1248,7 +1265,7 @@ func (r *Runner) hasRemotePendingWaiter(ctx context.Context, key db.SandboxPoolK
 }
 
 func (r *Runner) pauseSessionSandbox(ctx context.Context, sandbox db.EnvironmentSandbox, providerID, reason string) error {
-	poolKey, hasPoolKey := r.poolKeyForSandbox(providerID)
+	poolKey, hasPoolKey := r.resolvePoolKeyForSandbox(ctx, sandbox, providerID)
 	if r.cfg.SandboxLifecycle.PoolEnabled && hasPoolKey && sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" {
 		if releaseHandoff, ok := r.poolNotifier.TryClaimHandoffSlot(poolKey); ok {
 			handedOff, handoffErr := r.handoffRunningSandboxToPool(ctx, sandbox, providerID, poolKey, releaseHandoff)

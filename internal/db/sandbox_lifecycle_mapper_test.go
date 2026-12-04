@@ -34,8 +34,8 @@ func TestSandboxLifecycleMapperRecentPortAccessBlocksIdleCandidates(t *testing.T
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"creatingCutoff", "cutoff", "cutoff", "limit"},
-		wantSQLFragments:  []string{"sandbox.state = 'creating' AND sandbox.created_at <= $1", "cs.idle_since <= $2", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "LIMIT $4"},
+		wantArgumentNames: []string{"creatingCutoff", "creatingCutoff", "cutoff", "cutoff", "limit"},
+		wantSQLFragments:  []string{"sandbox.stop_reason <> 'pool_returning' OR sandbox.phase_started_at <= $1", "sandbox.state = 'creating' AND sandbox.created_at <= $2", "cs.idle_since <= $3", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $4", "LIMIT $5"},
 	})
 }
 
@@ -56,8 +56,8 @@ func TestSandboxLifecycleMapperDisabledSweepStillRepairsCommittedDeletionAndOrph
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"after", "creatingCutoff", "limit"},
-		wantSQLFragments:  []string{"sandbox.uuid > $1", "sandbox.state = 'stopping'", "sandbox.state = 'creating' AND sandbox.created_at <= $2", "work.state IN ('stopping', 'stopped')", "cs.status = 'terminated'", "LIMIT $3"},
+		wantArgumentNames: []string{"after", "creatingCutoff", "creatingCutoff", "limit"},
+		wantSQLFragments:  []string{"sandbox.uuid > $1", "sandbox.state = 'stopping'", "sandbox.stop_reason <> 'pool_returning' OR sandbox.phase_started_at <= $2", "sandbox.state = 'creating' AND sandbox.created_at <= $3", "work.state IN ('stopping', 'stopped')", "cs.status = 'terminated'", "LIMIT $4"},
 	})
 	if containsMapperSQL(bound.SQL, "cs.idle_since") {
 		t.Fatal("disabled sweep still selects new idle candidates")
@@ -70,8 +70,8 @@ func TestSandboxLifecycleMapperIdleSweepUsesWorkTenantScope(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"after", "creatingCutoff", "cutoff", "cutoff", "limit"},
-		wantSQLFragments:  []string{"sandbox.uuid > $1", "sandbox.created_at <= $2", "cs.idle_since <= $3", "tc.organization_uuid = work.organization_uuid", "tc.workspace_uuid = work.workspace_uuid", "tc.code_session_uuid = cs.uuid", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $4", "LIMIT $5"},
+		wantArgumentNames: []string{"after", "creatingCutoff", "creatingCutoff", "cutoff", "cutoff", "limit"},
+		wantSQLFragments:  []string{"sandbox.uuid > $1", "sandbox.phase_started_at <= $2", "sandbox.created_at <= $3", "cs.idle_since <= $4", "tc.organization_uuid = work.organization_uuid", "tc.workspace_uuid = work.workspace_uuid", "tc.code_session_uuid = cs.uuid", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $5", "LIMIT $6"},
 	})
 }
 
@@ -226,4 +226,32 @@ func TestSandboxLifecycleMapperReconcileExpiredRunningTargetsIdleExpiredLeases(t
 			"phase_state = 'paused'",
 		},
 	})
+}
+
+func TestIsActivePoolReturningSkipsFreshReturnAndAllowsStaleOrOtherStop(t *testing.T) {
+	now := time.Date(2026, time.December, 5, 2, 30, 0, 0, time.UTC)
+	staleCutoff := now.Add(-3 * time.Minute)
+	poolReturning := "pool_returning"
+	archived := "session_archived"
+	if !isActivePoolReturning(sandboxLifecycleRow{
+		State:          "stopping",
+		StopReason:     &poolReturning,
+		PhaseStartedAt: now.Add(-5 * time.Second),
+	}, staleCutoff) {
+		t.Fatal("fresh pool_returning should be protected from sweep kill")
+	}
+	if isActivePoolReturning(sandboxLifecycleRow{
+		State:          "stopping",
+		StopReason:     &poolReturning,
+		PhaseStartedAt: now.Add(-4 * time.Minute),
+	}, staleCutoff) {
+		t.Fatal("stale pool_returning older than cutoff should be reclaimable")
+	}
+	if isActivePoolReturning(sandboxLifecycleRow{
+		State:          "stopping",
+		StopReason:     &archived,
+		PhaseStartedAt: now.Add(-5 * time.Second),
+	}, staleCutoff) {
+		t.Fatal("non-pool_returning stopping sandbox should remain reclaimable")
+	}
 }

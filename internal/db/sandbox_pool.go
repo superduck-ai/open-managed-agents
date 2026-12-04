@@ -66,6 +66,20 @@ func (r sandboxPoolRow) entry() SandboxPoolEntry {
 	}
 }
 
+func (d *DB) GetSandboxPoolKeyByUUID(ctx context.Context, organizationUUID, workspaceUUID, poolEntryUUID string) (SandboxPoolKey, bool, error) {
+	row, found, err := NewSandboxPoolMapper(d.mapperDB).FindByUUID(ctx, organizationUUID, workspaceUUID, poolEntryUUID)
+	if err != nil || !found {
+		return SandboxPoolKey{}, false, err
+	}
+	return SandboxPoolKey{
+		OrganizationUUID:  row.OrganizationUUID,
+		WorkspaceUUID:     row.WorkspaceUUID,
+		EnvironmentUUID:   row.EnvironmentUUID,
+		Template:          row.Template,
+		NetworkPolicyHash: row.NetworkPolicyHash,
+	}, true, nil
+}
+
 func (d *DB) RegisterLeasedPoolSandbox(ctx context.Context, key SandboxPoolKey, providerSandboxID, sandboxUUID string) (SandboxPoolEntry, error) {
 	var entry SandboxPoolEntry
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {

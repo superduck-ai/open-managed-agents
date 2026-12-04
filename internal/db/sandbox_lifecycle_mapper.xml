@@ -5,7 +5,7 @@
         COALESCE(cs.external_id, '') AS code_session_external_id,
         COALESCE(CAST(cs.uuid AS text), '') AS code_session_uuid,
         sandbox.uuid AS sandbox_uuid,
-        sandbox.provider_sandbox_id, sandbox.state, sandbox.stop_reason,
+        sandbox.provider_sandbox_id, sandbox.state, sandbox.stop_reason, sandbox.phase_started_at,
         CASE
             WHEN sandbox.state = 'creating' THEN 'stale_creating'
             WHEN s.deleted_at IS NOT NULL THEN 'session_deleted'
@@ -41,7 +41,8 @@
         SELECT <include refid="targetColumns"/> <include refid="targetTables"/>
         WHERE sandbox.provider_sandbox_id IS NOT NULL
         <if test="after != ''">AND sandbox.uuid &gt; #{after}</if>
-        AND (sandbox.state = 'stopping'
+        AND ((sandbox.state = 'stopping'
+                AND (sandbox.stop_reason IS NULL OR sandbox.stop_reason &lt;&gt; 'pool_returning' OR sandbox.phase_started_at &lt;= #{creatingCutoff}))
             OR (sandbox.state = 'creating' AND sandbox.created_at &lt;= #{creatingCutoff})
             OR (sandbox.state IN ('running', 'paused')
                 AND (s.deleted_at IS NOT NULL OR s.archived_at IS NOT NULL OR s.status = 'terminated'

@@ -20,8 +20,13 @@ func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	if !strings.Contains(shellCommand, "export ENVRUNNER_SKIP_CLAUDE_CODE=true") ||
 		!strings.Contains(shellCommand, "export MCP_ALLOWED_HOSTS=") ||
 		!strings.Contains(shellCommand, "'/usr/local/bin/environment-manager' task-run") ||
+		strings.Contains(shellCommand, "export SKIP_GIT_CONFIG=true") ||
 		strings.Contains(shellCommand, "mcp-server") {
 		t.Fatalf("unexpected launch command: %q", shellCommand)
+	}
+	skipGitShellCommand := environmentManagerShellCommandWithOptions("cse_test", cfg, true)
+	if !strings.Contains(skipGitShellCommand, "export SKIP_GIT_CONFIG=true") {
+		t.Fatalf("expected SKIP_GIT_CONFIG=true in launch command: %q", skipGitShellCommand)
 	}
 	var payload struct {
 		Auth           []AuthConfig `json:"auth"`

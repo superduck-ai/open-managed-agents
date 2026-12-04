@@ -232,6 +232,10 @@ func codeSessionSandboxAPIBaseURL(cfg config.Config) string {
 }
 
 func environmentManagerShellCommand(codeSessionID string, cfg config.Config) string {
+	return environmentManagerShellCommandWithOptions(codeSessionID, cfg, false)
+}
+
+func environmentManagerShellCommandWithOptions(codeSessionID string, cfg config.Config, skipGitConfig bool) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
 	baseDir := path.Join("/tmp/claude-code-sessions", safeSessionID)
 	logPath := path.Join(baseDir, "environment-manager.log")
@@ -246,8 +250,6 @@ func environmentManagerShellCommand(codeSessionID string, cfg config.Config) str
 		"export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-1}",
 		"export CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH=${CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH:-0}",
 		"export SKIP_PLUGIN_MARKETPLACE=${SKIP_PLUGIN_MARKETPLACE:-true}",
-		// 让 environment-manager 自身及其子进程把 GitHub SSH remote 改写为经受控 HTTPS 出口访问。
-		// COUNT = 内置 3 条 + environment_runner.git_ssh_to_https_hosts 展开条目。
 		"export GIT_CONFIG_COUNT=" + strconv.Itoa(gitConfigCount),
 		"export GIT_CONFIG_KEY_0=credential.interactive",
 		"export GIT_CONFIG_VALUE_0=false",
@@ -261,6 +263,9 @@ func environmentManagerShellCommand(codeSessionID string, cfg config.Config) str
 	} else {
 		commandParts = append(commandParts, "if [ ! -x "+shellQuote(claudePath)+" ]; then printf '%s\\n' "+shellQuote("Claude binary missing or not executable: "+claudePath)+" >&2; exit 1; fi")
 	}
+	if skipGitConfig {
+		commandParts = append(commandParts, "export SKIP_GIT_CONFIG=true")
+	}
 	if cfg.SessionPorts.Enabled() {
 		commandParts = append(commandParts, "export TUNNEL_ENABLED=true")
 	}
@@ -269,7 +274,6 @@ func environmentManagerShellCommand(codeSessionID string, cfg config.Config) str
 		"export GIT_EDITOR=true",
 		"export GIT_SSL_CAINFO=/root/.ccr/ca-bundle.crt",
 		"export GIT_TERMINAL_PROMPT=0",
-		// E2B 负责把该命令作为后台进程启动；payload 通过进程 stdin 发送，不进入命令行或沙箱文件系统。
 		"exec "+shellQuote(environmentManagerPath)+
 			" task-run"+
 			" --session "+shellQuote(codeSessionID)+

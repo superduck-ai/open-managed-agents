@@ -190,8 +190,31 @@ func sandboxSanitizeCommand() string {
 		"  return 1\n" +
 		"}\n" +
 		"non_self_pids=$(list_non_self_pids)\n" +
+		"cached_em_pids=\"\"\n" +
+		"cached_rclone_pids=\"\"\n" +
+		"cached_stray_pids=\"\"\n" +
+		"for pid in $non_self_pids; do\n" +
+		"  [ -e \"/proc/$pid\" ] || continue\n" +
+		"  exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
+		"  if [ -z \"$exe\" ]; then\n" +
+		"    exe=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null | awk '{print $1}' || true)\n" +
+		"  fi\n" +
+		"  case \"$exe\" in\n" +
+		"    */environment-manager*) cached_em_pids=\"$cached_em_pids $pid\" ;;\n" +
+		"    /opt/rclone/rclone-filestore*) cached_rclone_pids=\"$cached_rclone_pids $pid\" ;;\n" +
+		"    /usr/local/bin/envd*) ;;\n" +
+		"    *)\n" +
+		"      if [ -n \"$pid1_exe\" ] && [ \"$exe\" = \"$pid1_exe\" ]; then continue; fi\n" +
+		"      cached_stray_pids=\"$cached_stray_pids $pid\"\n" +
+		"      ;;\n" +
+		"  esac\n" +
+		"done\n" +
 		"list_pids_by_exe() {\n" +
 		"  pattern=\"$1\"\n" +
+		"  case \"$pattern\" in\n" +
+		"    '*/environment-manager*') printf '%s' \"$cached_em_pids\"; return 0 ;;\n" +
+		"    '/opt/rclone/rclone-filestore*') printf '%s' \"$cached_rclone_pids\"; return 0 ;;\n" +
+		"  esac\n" +
 		"  for pid in $non_self_pids; do\n" +
 		"    [ -e \"/proc/$pid\" ] || continue\n" +
 		"    exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
@@ -222,8 +245,11 @@ func sandboxSanitizeCommand() string {
 		"fi\n" +
 		"stop_pids_by_exe '*/environment-manager*' 1 2 || exit 11\n" +
 		"list_stray_pids() {\n" +
-		"  src_pids=\"${1:-$(list_non_self_pids)}\"\n" +
-		"  for pid in $src_pids; do\n" +
+		"  if [ \"${1:-}\" = \"cached\" ]; then\n" +
+		"    printf '%s' \"$cached_stray_pids\"\n" +
+		"    return 0\n" +
+		"  fi\n" +
+		"  for pid in $(list_non_self_pids); do\n" +
 		"    [ -e \"/proc/$pid\" ] || continue\n" +
 		"    exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
 		"    if [ -n \"$pid1_exe\" ] && [ \"$exe\" = \"$pid1_exe\" ]; then continue; fi\n" +
@@ -231,7 +257,7 @@ func sandboxSanitizeCommand() string {
 		"    printf '%s\\n' \"$pid\"\n" +
 		"  done\n" +
 		"}\n" +
-		"stray=$(list_stray_pids \"$non_self_pids\")\n" +
+		"stray=$(list_stray_pids cached)\n" +
 		"if [ -n \"$stray\" ]; then\n" +
 		"  kill -TERM $stray 2>/dev/null || true\n" +
 		"  if ! wait_pids_gone \"$stray\" 2; then\n" +
@@ -243,13 +269,20 @@ func sandboxSanitizeCommand() string {
 		"clean_bg_pid=\"\"\n" +
 		"(\n" +
 		"  mkdir -p /home/user /var/tmp /dev/shm\n" +
-		"  find /home/user /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + &\n" +
+		"  (\n" +
+		"    if [ -d /home/user/.local ]; then\n" +
+		"      find /home/user/.local -mindepth 2 -maxdepth 2 -print0 2>/dev/null | xargs -0 -r -P 8 rm -rf -- 2>/dev/null || true\n" +
+		"      rm -rf /home/user/.local\n" +
+		"    fi\n" +
+		"  ) &\n" +
+		"  p0=$!\n" +
+		"  find /home/user /var/tmp /dev/shm -mindepth 1 -maxdepth 1 ! -path /home/user/.local -exec rm -rf -- {} + &\n" +
 		"  p1=$!\n" +
-		"  rm -rf /root/.claude/MEMORY.md /root/.cache /root/.npm /root/.pip &\n" +
+		"  rm -rf /root/.claude/MEMORY.md /root/.cache /root/.npm /root/.pip /root/.local /root/.cargo /root/.gem /root/go &\n" +
 		"  p2=$!\n" +
-		"  rm -rf /root/.local /root/.cargo /root/.gem /root/go &\n" +
+		"  find /tmp -mindepth 1 -maxdepth 1 ! -name 'rclone-mounts' ! -name 'rclone-mount-config.json' -exec rm -rf -- {} + &\n" +
 		"  p3=$!\n" +
-		"  wait \"$p1\" \"$p2\" \"$p3\"\n" +
+		"  wait \"$p0\" \"$p1\" \"$p2\" \"$p3\"\n" +
 		") &\n" +
 		"clean_bg_pid=$!\n" +
 		"sync_writable_mounts() {\n" +
@@ -279,7 +312,6 @@ func sandboxSanitizeCommand() string {
 		"}\n" +
 		"unmount_strict() {\n" +
 		"  target=\"$1\"\n" +
-		"  mountpoint -q \"$target\" 2>/dev/null || return 0\n" +
 		"  u=0\n" +
 		"  while [ \"$u\" -lt 60 ]; do\n" +
 		"    u=$((u+1))\n" +
@@ -310,13 +342,12 @@ func sandboxSanitizeCommand() string {
 		"  while read -r _ mp fstype _; do\n" +
 		"    case \"$fstype\" in fuse.rclone*) unmount_strict \"$mp\" || exit 14 ;; esac\n" +
 		"  done < /proc/mounts\n" +
+		"  if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then exit 16; fi\n" +
 		"fi\n" +
-		"if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then exit 16; fi\n" +
 		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15\n" +
-		"mkdir -p /home/user /tmp /var/tmp /dev/shm\n" +
-		"find /tmp -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n" +
-		"rm -rf /root/.claude/skills\n" +
-		"mkdir -p /root/.claude/skills\n" +
+		"mkdir -p /home/user /tmp /var/tmp /dev/shm /root/.claude/skills\n" +
+		"rm -rf /tmp/rclone-mounts /tmp/rclone-mount-config.json\n" +
+		"find /root/.claude/skills -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +\n" +
 		"wait \"$clean_bg_pid\"\n" +
 		"if [ -n \"$baseline_pid\" ]; then\n" +
 		"  wait \"$baseline_pid\" || exit 17\n" +
@@ -678,9 +709,9 @@ func (c *SandboxPoolCoordinator) waitForReturnOrHandoff(ctx context.Context, key
 	if maxWait <= 0 {
 		return sandboxPoolHandoff{}, false, false
 	}
-	ch, handoffCh := c.enqueueWaiter(key)
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
+	ch, handoffCh := c.enqueueWaiter(key)
 	select {
 	case handoff := <-handoffCh:
 		c.removeWaiter(key, ch, handoffCh)
@@ -1456,8 +1487,10 @@ func (r *Runner) handoffRunningSandboxToPool(ctx context.Context, sandbox db.Env
 				r.logPoolReturnTiming(cleanupCtx, sandbox.ExternalID, "same_pod_handoff", timing, time.Since(tFinish).Milliseconds())
 				return true, nil
 			}
-			r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, transferErr)
-			return true, nil
+			if !errors.Is(transferErr, context.Canceled) && !errors.Is(transferErr, context.DeadlineExceeded) {
+				r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, transferErr)
+				return true, nil
+			}
 		case <-cleanupCtx.Done():
 			r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, cleanupCtx.Err())
 			return true, nil

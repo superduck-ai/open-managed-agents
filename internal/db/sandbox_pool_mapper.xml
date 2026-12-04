@@ -99,18 +99,132 @@
             pool.destroyed_at
     </update>
 
-    <update id="TransferLeaseBySandbox" result="returning" resultType="sandboxPoolRow">
-        UPDATE environment_sandbox_pool
-        SET state = 'leased',
-            leased_sandbox_uuid = #{newSandboxUUID},
-            lease_count = lease_count + 1,
-            last_leased_at = NOW(),
+    <update id="TransferLeaseBySandbox" result="returning" resultType="sandboxPoolTransferRow">
+        WITH old_sbx AS (
+            SELECT
+                uuid,
+                pool_entry_uuid,
+                phase_state,
+                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (NOW() - phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
+            FROM environment_sandboxes
+            WHERE organization_uuid = #{organizationUUID}
+              AND workspace_uuid = #{workspaceUUID}
+              AND uuid = #{oldSandboxUUID}
+              AND state = 'stopping'
+              AND stop_reason = 'pool_returning'
+              AND pool_entry_uuid IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM environment_work work
+                  JOIN code_sessions cs
+                    ON cs.organization_uuid = work.organization_uuid
+                   AND cs.workspace_uuid = work.workspace_uuid
+                   AND cs.environment_uuid = work.environment_uuid
+                   AND cs.session_uuid = work.session_uuid
+                   AND cs.deleted_at IS NULL
+                  JOIN sandbox_tool_calls tc
+                    ON tc.organization_uuid = cs.organization_uuid
+                   AND tc.workspace_uuid = cs.workspace_uuid
+                   AND tc.code_session_uuid = cs.uuid
+                   AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
+                  WHERE work.uuid = environment_sandboxes.work_uuid
+                    AND work.organization_uuid = environment_sandboxes.organization_uuid
+                    AND work.workspace_uuid = environment_sandboxes.workspace_uuid
+              )
+            FOR UPDATE
+        ),
+        new_sbx AS (
+            SELECT uuid
+            FROM environment_sandboxes
+            WHERE organization_uuid = #{organizationUUID}
+              AND workspace_uuid = #{workspaceUUID}
+              AND uuid = #{newSandboxUUID}
+              AND uuid &lt;&gt; #{oldSandboxUUID}
+              AND state = 'creating'
+            FOR UPDATE
+        ),
+        moved_pool AS (
+            UPDATE environment_sandbox_pool pool
+            SET state = 'leased',
+                leased_sandbox_uuid = new_sbx.uuid,
+                lease_count = pool.lease_count + 1,
+                last_leased_at = NOW(),
+                updated_at = NOW()
+            FROM old_sbx, new_sbx
+            WHERE pool.organization_uuid = #{organizationUUID}
+              AND pool.workspace_uuid = #{workspaceUUID}
+              AND pool.uuid = old_sbx.pool_entry_uuid
+              AND pool.leased_sandbox_uuid = old_sbx.uuid
+              AND pool.state = 'leased'
+            RETURNING
+                pool.uuid,
+                pool.organization_uuid,
+                pool.workspace_uuid,
+                pool.environment_uuid,
+                pool.template,
+                pool.network_policy_hash,
+                pool.provider_sandbox_id,
+                pool.state,
+                pool.leased_sandbox_uuid,
+                pool.lease_count,
+                pool.last_leased_at,
+                pool.last_released_at,
+                pool.created_at,
+                pool.updated_at,
+                pool.destroyed_at
+        ),
+        settled_old AS (
+            UPDATE environment_sandboxes sbx
+            SET state = 'stopped',
+                stop_reason = 'pool_returned',
+                phase_state = 'terminal',
+                phase_started_at = NOW(),
+                preparing_ms = sbx.preparing_ms + CASE WHEN old_sbx.phase_state = 'preparing' THEN old_sbx.elapsed_ms ELSE 0 END,
+                tool_executing_ms = sbx.tool_executing_ms + CASE WHEN old_sbx.phase_state = 'tool_executing' THEN old_sbx.elapsed_ms ELSE 0 END,
+                port_serving_ms = sbx.port_serving_ms + CASE WHEN old_sbx.phase_state = 'port_serving' THEN old_sbx.elapsed_ms ELSE 0 END,
+                idle_running_ms = sbx.idle_running_ms + CASE WHEN old_sbx.phase_state = 'idle_running' THEN old_sbx.elapsed_ms ELSE 0 END,
+                paused_ms = sbx.paused_ms + CASE WHEN old_sbx.phase_state = 'paused' THEN old_sbx.elapsed_ms ELSE 0 END,
+                stopping_ms = sbx.stopping_ms + CASE WHEN old_sbx.phase_state = 'stopping' THEN old_sbx.elapsed_ms ELSE 0 END,
+                lease_expires_at = NULL,
+                stopped_at = COALESCE(sbx.stopped_at, NOW()),
+                updated_at = NOW()
+            FROM old_sbx, moved_pool
+            WHERE sbx.organization_uuid = #{organizationUUID}
+              AND sbx.workspace_uuid = #{workspaceUUID}
+              AND sbx.uuid = old_sbx.uuid
+            RETURNING old_sbx.phase_state AS prev_phase_state, old_sbx.elapsed_ms AS phase_elapsed_ms
+        )
+        UPDATE environment_sandboxes sbx
+        SET pool_entry_uuid = moved_pool.uuid,
+            provider_sandbox_id = moved_pool.provider_sandbox_id,
+            phase_started_at = CASE
+                WHEN sbx.phase_state = 'preparing' AND sbx.preparing_ms = 0 THEN NOW()
+                ELSE sbx.phase_started_at
+            END,
             updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND leased_sandbox_uuid = #{oldSandboxUUID}
-          AND state = 'leased'
-        RETURNING <include refid="columns"/>
+        FROM moved_pool, settled_old, new_sbx
+        WHERE sbx.organization_uuid = #{organizationUUID}
+          AND sbx.workspace_uuid = #{workspaceUUID}
+          AND sbx.uuid = new_sbx.uuid
+          AND sbx.state = 'creating'
+        RETURNING
+            moved_pool.uuid,
+            moved_pool.organization_uuid,
+            moved_pool.workspace_uuid,
+            moved_pool.environment_uuid,
+            moved_pool.template,
+            moved_pool.network_policy_hash,
+            moved_pool.provider_sandbox_id,
+            moved_pool.state,
+            moved_pool.leased_sandbox_uuid,
+            moved_pool.lease_count,
+            moved_pool.last_leased_at,
+            moved_pool.last_released_at,
+            moved_pool.created_at,
+            moved_pool.updated_at,
+            moved_pool.destroyed_at,
+            settled_old.prev_phase_state,
+            settled_old.phase_elapsed_ms
     </update>
 
     <update id="ReleaseBySandbox" result="returning" resultType="sandboxPoolRow">

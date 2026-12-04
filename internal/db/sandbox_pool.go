@@ -184,57 +184,39 @@ func (d *DB) ClaimPausedSandboxForPoolSteal(ctx context.Context, key SandboxPool
 	return stolen, delta, claimed, err
 }
 
-func (d *DB) TransferPooledSandboxLease(ctx context.Context, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID string) (SandboxPoolEntry, SandboxPhaseDelta, bool, error) {
-	var entry SandboxPoolEntry
-	var delta SandboxPhaseDelta
-	var transferred bool
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewEnvironmentSandboxMapper(executor)
-		row, found, err := mapper.LockForPoolOp(ctx, organizationUUID, workspaceUUID, oldSandboxUUID)
-		if err != nil || !found {
-			return err
-		}
-		returning := row.State == "stopping" && row.StopReason != nil && *row.StopReason == "pool_returning"
-		if !returning || row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" {
-			return nil
-		}
-		if row.HasActiveToolCalls {
-			return nil
-		}
-		reason := "pool_returned"
-		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, SandboxPhaseTransition{
-			OrganizationUUID: organizationUUID,
-			WorkspaceUUID:    workspaceUUID,
-			SandboxUUID:      oldSandboxUUID,
-			NextState:        "stopped",
-			NextPhase:        SandboxPhaseTerminal,
-			StopReason:       &reason,
-		})
-		if err != nil {
-			return err
-		}
-		poolRow, err := NewSandboxPoolMapper(executor).TransferLeaseBySandbox(ctx, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrInvalidState
-		}
-		if err != nil {
-			return err
-		}
-		rows, err := mapper.BindPoolEntryAndResetPreparing(ctx, organizationUUID, workspaceUUID, newSandboxUUID, poolRow.UUID, poolRow.ProviderSandboxID)
-		if err != nil {
-			return err
-		}
-		if rows == 0 {
-			return ErrInvalidState
-		}
-		entry = poolRow.entry()
-		transferred = true
-		return nil
-	})
-	if err == nil && transferred {
-		d.notifySandboxPhaseDelta(ctx, delta)
+func sandboxPhaseDeltaForElapsed(phaseState string, elapsedMS int64) SandboxPhaseDelta {
+	if elapsedMS <= 0 {
+		return SandboxPhaseDelta{}
 	}
-	return entry, delta, transferred, err
+	var delta SandboxPhaseDelta
+	switch phaseState {
+	case SandboxPhasePreparing:
+		delta.PreparingMS = elapsedMS
+	case SandboxPhaseToolExecuting:
+		delta.ToolExecutingMS = elapsedMS
+	case SandboxPhasePortServing:
+		delta.PortServingMS = elapsedMS
+	case SandboxPhaseIdleRunning:
+		delta.IdleRunningMS = elapsedMS
+	case SandboxPhasePaused:
+		delta.PausedMS = elapsedMS
+	case SandboxPhaseStopping:
+		delta.StoppingMS = elapsedMS
+	}
+	return delta
+}
+
+func (d *DB) TransferPooledSandboxLease(ctx context.Context, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID string) (SandboxPoolEntry, SandboxPhaseDelta, bool, error) {
+	row, err := NewSandboxPoolMapper(d.mapperDB).TransferLeaseBySandbox(ctx, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SandboxPoolEntry{}, SandboxPhaseDelta{}, false, nil
+	}
+	if err != nil {
+		return SandboxPoolEntry{}, SandboxPhaseDelta{}, false, err
+	}
+	delta := sandboxPhaseDeltaForElapsed(row.PrevPhaseState, row.PhaseElapsedMS)
+	d.notifySandboxPhaseDelta(ctx, delta)
+	return row.poolRow().entry(), delta, true, nil
 }
 
 func (d *DB) BeginSandboxPoolReturn(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (SandboxPhaseDelta, bool, error) {

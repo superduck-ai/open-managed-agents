@@ -45,11 +45,51 @@ type sandboxPoolInsertParams struct {
 	Now               time.Time
 }
 
+type sandboxPoolTransferRow struct {
+	UUID              string     `db:"uuid"`
+	OrganizationUUID  string     `db:"organization_uuid"`
+	WorkspaceUUID     string     `db:"workspace_uuid"`
+	EnvironmentUUID   string     `db:"environment_uuid"`
+	Template          string     `db:"template"`
+	NetworkPolicyHash string     `db:"network_policy_hash"`
+	ProviderSandboxID string     `db:"provider_sandbox_id"`
+	State             string     `db:"state"`
+	LeasedSandboxUUID *string    `db:"leased_sandbox_uuid"`
+	LeaseCount        int64      `db:"lease_count"`
+	LastLeasedAt      time.Time  `db:"last_leased_at"`
+	LastReleasedAt    *time.Time `db:"last_released_at"`
+	CreatedAt         time.Time  `db:"created_at"`
+	UpdatedAt         time.Time  `db:"updated_at"`
+	DestroyedAt       *time.Time `db:"destroyed_at"`
+	PrevPhaseState    string     `db:"prev_phase_state"`
+	PhaseElapsedMS    int64      `db:"phase_elapsed_ms"`
+}
+
+func (r sandboxPoolTransferRow) poolRow() sandboxPoolRow {
+	return sandboxPoolRow{
+		UUID:              r.UUID,
+		OrganizationUUID:  r.OrganizationUUID,
+		WorkspaceUUID:     r.WorkspaceUUID,
+		EnvironmentUUID:   r.EnvironmentUUID,
+		Template:          r.Template,
+		NetworkPolicyHash: r.NetworkPolicyHash,
+		ProviderSandboxID: r.ProviderSandboxID,
+		State:             r.State,
+		LeasedSandboxUUID: r.LeasedSandboxUUID,
+		LeaseCount:        r.LeaseCount,
+		LastLeasedAt:      r.LastLeasedAt,
+		LastReleasedAt:    r.LastReleasedAt,
+		CreatedAt:         r.CreatedAt,
+		UpdatedAt:         r.UpdatedAt,
+		DestroyedAt:       r.DestroyedAt,
+	}
+}
+
 type SandboxPoolMapper interface {
 	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, poolEntryUUID string) (sandboxPoolRow, bool, error)
 	InsertLeased(ctx context.Context, params sandboxPoolInsertParams) (sandboxPoolRow, error)
 	AcquireIdle(ctx context.Context, key sandboxPoolKeyParams, sandboxUUID string) (sandboxPoolRow, error)
-	TransferLeaseBySandbox(ctx context.Context, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID string) (sandboxPoolRow, error)
+	TransferLeaseBySandbox(ctx context.Context, organizationUUID, workspaceUUID, oldSandboxUUID, newSandboxUUID string) (sandboxPoolTransferRow, error)
 	ReleaseBySandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (sandboxPoolRow, error)
 	CountIdleForKey(ctx context.Context, key sandboxPoolKeyParams) (int64, error)
 	CountIdlePeersForEntry(ctx context.Context, organizationUUID, workspaceUUID, poolEntryUUID string) (int64, error)

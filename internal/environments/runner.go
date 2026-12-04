@@ -550,12 +550,12 @@ func (r *Runner) ensureStartedManagedAgentLaunch(
 	return launch, nil
 }
 
-func (r *Runner) startPrelaunchedEnvironmentManager(stageCtx, runtimeCtx context.Context, providerSandboxID string, prestartLaunch *managedAgentRuntimeLaunch) error {
+func (r *Runner) startPrelaunchedEnvironmentManager(stageCtx, runtimeCtx context.Context, providerSandboxID string, prestartLaunch *managedAgentRuntimeLaunch, skipGitConfig bool) error {
 	if prestartLaunch == nil {
 		return nil
 	}
 	managerCtx := trace.ContextWithSpan(runtimeCtx, trace.SpanFromContext(stageCtx))
-	managerCommand := environmentManagerShellCommand(prestartLaunch.CodeSessionID, r.cfg)
+	managerCommand := environmentManagerShellCommandWithOptions(prestartLaunch.CodeSessionID, r.cfg, skipGitConfig)
 	if err := r.provider.StartBackgroundCommand(managerCtx, providerSandboxID, managerCommand, prestartLaunch.Manager.Payload); err != nil {
 		return r.logManagedAgentRuntimeStageFailure(stageCtx, "environment_manager_start", errEnvironmentManagerStart, err)
 	}
@@ -652,20 +652,23 @@ func (r *Runner) prepareSandboxRuntime(
 	managerReady := false
 	if preparation != nil && !provisionPackages && existingLaunch != nil && r.cfg.EnvironmentRunner.AgentMode == "brain" {
 		workSnapshot := *work
+		skipGitConfig := len(preparation.RuntimeSources) == 0
 		startManager = func(stageCtx context.Context) error {
 			t0 := time.Now()
+			readySub := r.beginSandboxToolCallReadyWait(stageCtx, record.UUID)
+			defer readySub.close()
 			prepared, launchErr := r.prepareSandboxRuntimeLaunch(stageCtx, run, env, workSnapshot, *preparation, existingLaunch, record.UUID)
 			if launchErr != nil {
 				return fmt.Errorf("create managed-agent runtime launch: %w", launchErr)
 			}
 			prestartLaunch = &prepared
-			if stageErr := r.startPrelaunchedEnvironmentManager(stageCtx, runtimeCtx, providerSandboxID, prestartLaunch); stageErr != nil {
+			if stageErr := r.startPrelaunchedEnvironmentManager(stageCtx, runtimeCtx, providerSandboxID, prestartLaunch, skipGitConfig); stageErr != nil {
 				return stageErr
 			}
 			if timing != nil {
 				timing.mgrMs = time.Since(t0).Milliseconds()
 			}
-			if readyErr := r.waitForSandboxToolCallReady(stageCtx, record, timing); readyErr != nil {
+			if readyErr := r.awaitSandboxToolCallReady(stageCtx, record, readySub, false, timing); readyErr != nil {
 				return readyErr
 			}
 			managerReady = true
@@ -776,9 +779,36 @@ func (r *Runner) markSandboxRunningAfterFilesystem(ctx context.Context, record d
 }
 
 const (
-	sandboxToolCallReadyInitialPollInterval = 20 * time.Millisecond
+	sandboxToolCallReadyInitialPollInterval = 250 * time.Millisecond
 	sandboxToolCallReadyPollInterval        = 500 * time.Millisecond
 )
+
+type sandboxToolCallReadySubscription struct {
+	readyCh         <-chan struct{}
+	unsubscribe     func()
+	natsCh          <-chan struct{}
+	unsubscribeNATS func()
+}
+
+func (s sandboxToolCallReadySubscription) close() {
+	if s.unsubscribeNATS != nil {
+		s.unsubscribeNATS()
+	}
+	if s.unsubscribe != nil {
+		s.unsubscribe()
+	}
+}
+
+func (r *Runner) beginSandboxToolCallReadyWait(ctx context.Context, sandboxUUID string) sandboxToolCallReadySubscription {
+	readyCh, unsubscribe := r.toolCallReady.subscribe(sandboxUUID)
+	natsCh, unsubscribeNATS := r.subscribeSandboxToolCallReadyNATS(ctx, sandboxUUID)
+	return sandboxToolCallReadySubscription{
+		readyCh:         readyCh,
+		unsubscribe:     unsubscribe,
+		natsCh:          natsCh,
+		unsubscribeNATS: unsubscribeNATS,
+	}
+}
 
 func (r *Runner) subscribeSandboxToolCallReadyNATS(ctx context.Context, sandboxUUID string) (<-chan struct{}, func()) {
 	if r.notifications == nil || sandboxUUID == "" {
@@ -803,49 +833,62 @@ func (r *Runner) subscribeSandboxToolCallReadyNATS(ctx context.Context, sandboxU
 }
 
 func (r *Runner) waitForSandboxToolCallReady(ctx context.Context, record db.EnvironmentSandbox, timing *reuseTiming) error {
+	readySub := r.beginSandboxToolCallReadyWait(ctx, record.UUID)
+	defer readySub.close()
+	return r.awaitSandboxToolCallReady(ctx, record, readySub, true, timing)
+}
+
+func (r *Runner) awaitSandboxToolCallReady(ctx context.Context, record db.EnvironmentSandbox, readySub sandboxToolCallReadySubscription, checkInitial bool, timing *reuseTiming) error {
 	readyStart := time.Now()
 	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
-	if err != nil {
-		return err
+	if checkInitial {
+		ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
+		if err != nil {
+			return err
+		}
+		if ready {
+			if timing != nil {
+				timing.readyWaitMs = time.Since(readyStart).Milliseconds()
+			}
+			return nil
+		}
 	}
-	if !ready {
-		readyCh, unsubscribe := r.toolCallReady.subscribe(record.UUID)
-		defer func() { unsubscribe() }()
-		natsCh, unsubscribeNATS := r.subscribeSandboxToolCallReadyNATS(readyCtx, record.UUID)
-		defer unsubscribeNATS()
-		startedAt := time.Now()
-		pollInterval := sandboxToolCallReadyInitialPollInterval
-		timer := time.NewTimer(pollInterval)
-		defer timer.Stop()
-		for {
-			ready, err = r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
+	startedAt := time.Now()
+	pollInterval := sandboxToolCallReadyInitialPollInterval
+	timer := time.NewTimer(pollInterval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-readyCtx.Done():
+			return readyCtx.Err()
+		case <-readySub.readyCh:
+			if timing != nil {
+				timing.readyWaitMs = time.Since(readyStart).Milliseconds()
+			}
+			return nil
+		case <-readySub.natsCh:
+			if timing != nil {
+				timing.readyWaitMs = time.Since(readyStart).Milliseconds()
+			}
+			return nil
+		case <-timer.C:
+			ready, err := r.db.IsSandboxToolCallReady(readyCtx, record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
 			if err != nil {
 				return err
 			}
 			if ready {
-				break
+				if timing != nil {
+					timing.readyWaitMs = time.Since(readyStart).Milliseconds()
+				}
+				return nil
 			}
 			if time.Since(startedAt) > time.Second {
 				pollInterval = sandboxToolCallReadyPollInterval
 			}
 			timer.Reset(pollInterval)
-			select {
-			case <-readyCtx.Done():
-				return readyCtx.Err()
-			case <-readyCh:
-				unsubscribe()
-				readyCh, unsubscribe = r.toolCallReady.subscribe(record.UUID)
-			case <-natsCh:
-			case <-timer.C:
-			}
 		}
 	}
-	if timing != nil {
-		timing.readyWaitMs = time.Since(readyStart).Milliseconds()
-	}
-	return nil
 }
 
 func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, record db.EnvironmentSandbox, providerSandboxID string, managerReady bool, timing *reuseTiming) (time.Time, error) {

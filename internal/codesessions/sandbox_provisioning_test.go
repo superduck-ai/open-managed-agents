@@ -245,3 +245,27 @@ func TestEnsureSessionSandboxSkipsSetTimeoutWhenPersistedLeaseIsFreshAcrossPods(
 		t.Fatal("expected persisted running lease with 15s remaining of 30s to be stale")
 	}
 }
+
+func TestSandboxEnsureTrackerSuppressesOrphanGraceWhenRetryActiveOrArrives(t *testing.T) {
+	var tracker sandboxEnsureTracker
+	const sessionUUID = "66666666-6666-4666-8666-666666666666"
+	leaveFirst := tracker.enter(sessionUUID)
+	leaveRetry := tracker.enter(sessionUUID)
+	leaveFirst()
+	if _, _, ok := tracker.beginOrphanGrace(sessionUUID); ok {
+		t.Fatal("orphan grace must not start while a retry caller is active")
+	}
+	leaveRetry()
+	graceCtx, cleanup, ok := tracker.beginOrphanGrace(sessionUUID)
+	if !ok {
+		t.Fatal("expected orphan grace to start once no callers remain active")
+	}
+	defer cleanup()
+	leaveNext := tracker.enter(sessionUUID)
+	defer leaveNext()
+	select {
+	case <-graceCtx.Done():
+	default:
+		t.Fatal("new caller entering ensureSessionSandbox must cancel pending orphan grace")
+	}
+}

@@ -79,3 +79,12 @@ func TestSandboxAttributionFailedStateStopsProjection(t *testing.T) {
 		t.Fatalf("failed sandbox continued projecting preparing_ms: %+v", projected)
 	}
 }
+
+func TestHasPoolMaxConnsParam(t *testing.T) {
+	if hasPoolMaxConnsParam("postgresql://oma:pass@127.0.0.1:5432/claude_api?sslmode=disable") {
+		t.Fatal("expected false when pool_max_conns is absent")
+	}
+	if !hasPoolMaxConnsParam("postgresql://oma:pass@127.0.0.1:5432/claude_api?sslmode=disable&pool_max_conns=40") {
+		t.Fatal("expected true when pool_max_conns is explicitly configured")
+	}
+}

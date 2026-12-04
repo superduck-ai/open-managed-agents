@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -181,6 +182,7 @@ func TestSandboxPoolCoordinatorWarmHandoffAndBoundedConcurrency(t *testing.T) {
 			context.Background(),
 			key,
 			2,
+			2,
 			4,
 			func() (int, error) { return 2, nil },
 			func() (db.SandboxPoolEntry, bool, error) { return db.SandboxPoolEntry{}, false, nil },
@@ -242,6 +244,7 @@ func TestSandboxPoolCoordinatorEnforcesHardActiveCapAndCachesLiveCount(t *testin
 	_, hit, endCreate, err := coord.acquireOrClaimCreateWithPool(
 		ctx,
 		key,
+		2,
 		2,
 		2,
 		func() (int, error) {
@@ -312,5 +315,88 @@ func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing
 	}
 	if strings.Join(coldNames, ",") != "packages,manager_install,filestore" {
 		t.Fatalf("cold stages = %v, want [packages manager_install filestore]", coldNames)
+	}
+}
+
+func TestSandboxPoolCoordinatorSinglePollerSuppressesDBStormUnderHighConcurrency(t *testing.T) {
+	var coord SandboxPoolCoordinator
+	key := db.SandboxPoolKey{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	}
+	var acquireCalls atomic.Int64
+	var stealCalls atomic.Int64
+	var liveCalls atomic.Int64
+	ctx, cancel := context.WithTimeout(context.Background(), 650*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _, _ = coord.acquireOrClaimCreateWithPool(
+				ctx,
+				key,
+				10,
+				10,
+				2,
+				func() (int, error) {
+					liveCalls.Add(1)
+					return 10, nil
+				},
+				func() (db.SandboxPoolEntry, bool, error) {
+					acquireCalls.Add(1)
+					return db.SandboxPoolEntry{}, false, nil
+				},
+				func() (db.SandboxPoolEntry, bool, error) {
+					stealCalls.Add(1)
+					return db.SandboxPoolEntry{}, false, nil
+				},
+				nil,
+			)
+		}()
+	}
+	wg.Wait()
+	if got := acquireCalls.Load(); got > 5 {
+		t.Fatalf("50 concurrent waiters caused %d acquire DB calls in 650ms, want <= 5", got)
+	}
+	if got := stealCalls.Load(); got > 3 {
+		t.Fatalf("50 concurrent waiters caused %d steal DB calls in 650ms, want <= 3", got)
+	}
+	if got := liveCalls.Load(); got > 4 {
+		t.Fatalf("50 concurrent waiters caused %d live count DB calls in 650ms, want <= 4", got)
+	}
+}
+
+func TestSandboxPoolCoordinatorAdaptiveCapScalesAtTenToOneRatio(t *testing.T) {
+	var coord SandboxPoolCoordinator
+	key := db.SandboxPoolKey{
+		OrganizationUUID:  "org-1",
+		WorkspaceUUID:     "ws-1",
+		EnvironmentUUID:   "env-1",
+		Template:          "tpl-1",
+		NetworkPolicyHash: "net-1",
+	}
+	if got := coord.effectiveActiveCap(key, 10, 40, 10); got != 10 {
+		t.Fatalf("low demand cap = %d, want 10", got)
+	}
+	coord.mu.Lock()
+	coord.waiters = map[db.SandboxPoolKey][]chan struct{}{key: make([]chan struct{}, 185)}
+	coord.mu.Unlock()
+	if got := coord.effectiveActiveCap(key, 10, 40, 10); got != 20 {
+		t.Fatalf("200 concurrency cap = %d, want 20", got)
+	}
+	coord.mu.Lock()
+	coord.waiters[key] = make([]chan struct{}, 500)
+	coord.mu.Unlock()
+	if got := coord.effectiveActiveCap(key, 10, 40, 10); got != 40 {
+		t.Fatalf("500 concurrency cap = %d, want 40", got)
+	}
+	if got := coord.effectiveActiveCap(key, 15, 15, 10); got != 15 {
+		t.Fatalf("explicit cap = %d, want 15", got)
 	}
 }

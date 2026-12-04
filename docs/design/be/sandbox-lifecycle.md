@@ -286,8 +286,8 @@ Brain 模式移除心跳续租与启动前预热。系统改为按工具调用�
 - 领取顺序为：
   1. `AcquirePooledSandbox` 通过 `FOR UPDATE SKIP LOCKED` 原子抢占 `state = 'idle_paused'` 记录；
   2. `ClaimPausedSandboxForPoolSteal` 按 `phase_started_at ASC` 抢占同五元组最久未用、无 `git_repository`、无活跃工具调用且无活跃端口的 `paused` 沙箱，唤醒并完整清洗后通过 `TransferPooledSandboxLease` 原子吊销旧租约并移交新会话；
-  3. 活跃池实例数低于每环境硬上限（`pool_max_active_per_env`，未配置时取 `max(pool_max_idle_per_env*5, 10)`）且不在冷启失败退避期（2s）内时，通过 `SandboxPoolCoordinator` 允许最多 `pool_max_concurrent_creates`（默认 2）路受控并发冷启，并在发起 `provider.Create` 前调用 `MarkSandboxPreparingStarted` 重置 `phase_started_at`，使调度排队等待不计入物理开机 `preparing_ms`；
-  4. 达到活跃硬上限后严格等待热交接（Warm Handoff）、跨副本热转手或池归还，不因等待超期突破上限无节制冷启。等待期间 `CountLivePooledSandboxesForKey` 使用 250ms 进程内缓存，轮询按 `200ms -> 1500ms` 指数退避并支持事件即时唤醒，避免高并发自旋压垮数据库。
+  3. 活跃池实例数低于当前有效上限（显式配置 `pool_max_active_per_env > 0` 时严格封顶；默认 `0` 时按总需求与 `10:1` 比例在 `[max(pool_max_idle_per_env*5, 10), max(baseCap*4, 40)]` 间自适应弹性伸缩）且不在冷启失败退避期（2s）内时，通过 `SandboxPoolCoordinator` 允许最多 `pool_max_concurrent_creates`（默认 2）路受控并发冷启，并在发起 `provider.Create` 前调用 `MarkSandboxPreparingStarted` 重置 `phase_started_at`，使调度排队等待不计入物理开机 `preparing_ms`；
+  4. 达到活跃上限后采用单飞队头探测（Single-Poller Queue）：同 `poolKey` 在进程内同一时刻仅允许 1 个 Leader 协程访问 PostgreSQL（`tryAcquire`、`cachedCountLive` 与带 `500ms` 冷却的 `trySteal`），探测未命中后写入 `pollCooldown` 冷却窗口，其余所有排队协程全部在纯内存 channel 上静默休眠等待同 Pod Warm Handoff 或 `NotifyReturned` 接班唤醒，彻底消除高并发下的 DB 连接池惊群（同时默认 `pgxpool.MaxConns` 由 10 提升至 32，并尊重连接串显式 `pool_max_conns`；`markBrainSandboxRunning` 跨副本兜底轮询退避至 `150ms -> 500ms`）。
 - 归还超过 `pool_max_idle_per_env` 时同步淘汰最旧空闲条目。`SandboxLifecycle` 每分钟 sweep 清理超过 `pool_idle_ttl`（默认 `30m`，暂停态不产生运行计费且受每环境上限约束）及 `draining` 条目。
 
 ```mermaid
@@ -331,7 +331,7 @@ sequenceDiagram
 - `SandboxLifecycleMapper.ListCandidates` 扫描所有 `state='stopping'`、超龄 `creating`（超过 3 分钟）以及父 Session、Work、CodeSession 已停、删、终止的 `running` 或 `paused` 孤儿；孤儿与 `stopping` 重试不受 `dry_run` 阻塞。`TerminateManagedAgentCodeSession` 在同一事务中调用 `BeginCodeSessionTerminationStop`。
 - `SandboxLifecycle.reclaimPooledSandboxes` 每分钟除清理超时 `idle_paused` 与 `draining` 池条目外，同步执行两项兜底闭环：
   1. `ClaimOrphanedLeasedPooledSandboxes` 回收处于 `pool.state='leased'` 但关联 `environment_sandboxes` 已进入 `stopped`/`failed` 或缺失且超 30 秒宽限的僵尸池条目，杜绝归还/失败中途异常导致底层实例泄漏或耗尽 `pool_max_active_per_env` 配额；
-  2. `ReconcileExpiredRunningSandboxes` 对 `state='running'`、`lease_expires_at` 已过期超 5 秒且活跃 `sandbox_tool_calls == 0` 的孤儿沙箱按 `lease_expires_at` 精确拆分原阶段与 `paused_ms` 并推进至 `paused`，同时在 `POST /tool_calls` 入口处理调用方取消或 `SubmitSandboxToolCall` 失败后的异步自动 `scheduleSandboxQuiesceIfIdle`，彻底消除 0 工具调用却永久滞留在 `running/tool_executing` 的孤儿沙箱。
+  2. `ReconcileExpiredRunningSandboxes` 对 `state='running'`、`lease_expires_at` 已过期超 5 秒且活跃 `sandbox_tool_calls == 0` 的孤儿沙箱按 `lease_expires_at` 精确拆分原阶段与 `paused_ms` 并推进至 `paused`；同时 `POST /tool_calls` 入口在 `ensureSessionSandbox` 中通过 `sandboxEnsureTracker` 追踪活跃调用方，仅当所有调用方退出并经历 `5s` 重试宽限期（期间若有新重试请求进入立即取消，避免 35s 超时重试反杀刚就绪的沙箱）且活跃工具为 0 时才自动触发 `scheduleSandboxQuiesceIfIdle`，彻底消除 0 工具调用却永久滞留在 `running/tool_executing` 的孤儿沙箱。
 - `portgateway` 允许按需唤醒 `paused` 沙箱，且 `wake()` 与 `renewIfDue()` 在调用 `SetTimeout` 前重新查询 `FindSessionPortTarget`，拒绝续租或唤醒已进入 `stopping`、`stopped`、`failed` 或已移除的沙箱，成功后续记 `port_serving` 归因。
 
 回归与真实容器基准测试位于 `tests/sandbox_lifecycle_invariants_test.go` 与 `tests/sandbox_e2b_local_benchmark_test.go`。

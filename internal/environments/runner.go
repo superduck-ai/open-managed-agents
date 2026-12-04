@@ -368,9 +368,11 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 		return true, err
 	}
 
-	if _, err := r.db.HeartbeatEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, "", 60, formatTime); err != nil {
-		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
-		return true, err
+	if !(reusedFromPool && existingLaunch != nil && work.State == "active") {
+		if _, err := r.db.HeartbeatEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, "", 60, formatTime); err != nil {
+			r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
+			return true, err
+		}
 	}
 
 	var startedLaunch *managedAgentRuntimeLaunch
@@ -568,7 +570,10 @@ func (r *Runner) markSandboxRunningAfterFilesystem(ctx context.Context, record d
 	return r.markSandboxRunningWithLease(ctx, record, providerSandboxID, db.SandboxPhaseIdleRunning)
 }
 
-const sandboxToolCallReadyPollInterval = 50 * time.Millisecond
+const (
+	sandboxToolCallReadyInitialPollInterval = 150 * time.Millisecond
+	sandboxToolCallReadyPollInterval        = 500 * time.Millisecond
+)
 
 func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, record db.EnvironmentSandbox, providerSandboxID string) error {
 	if r.cfg.EnvironmentRunner.AgentMode != "brain" {
@@ -580,7 +585,7 @@ func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, re
 	readyCh, unsubscribe := r.toolCallReady.subscribe(record.UUID)
 	defer func() { unsubscribe() }()
 	startedAt := time.Now()
-	pollInterval := 20 * time.Millisecond
+	pollInterval := sandboxToolCallReadyInitialPollInterval
 	timer := time.NewTimer(pollInterval)
 	defer timer.Stop()
 	for {

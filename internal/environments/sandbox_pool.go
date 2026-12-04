@@ -301,10 +301,15 @@ func sandboxSanitizeCommand() string {
 const (
 	poolDefaultConcurrentCreates = 2
 	poolDefaultActiveCap         = 10
-	poolWaitBaseInterval         = 200 * time.Millisecond
+	poolAdaptiveMaxCapMultiplier = 4
+	poolAdaptiveMaxCapFloor      = 40
+	poolAdaptiveRatio            = 10
+	poolWaitBaseInterval         = 250 * time.Millisecond
 	poolWaitMaxInterval          = 1500 * time.Millisecond
-	poolLiveCacheTTL             = 250 * time.Millisecond
-	poolPendingCacheTTL          = 200 * time.Millisecond
+	poolFollowerWaitInterval     = 2 * time.Second
+	poolLiveCacheTTL             = 500 * time.Millisecond
+	poolPendingCacheTTL          = 500 * time.Millisecond
+	poolStealMissCooldown        = 500 * time.Millisecond
 	poolCreateFailureBackoff     = 2 * time.Second
 	poolCrossPodWarmLease        = 10 * time.Second
 	poolKillTimeout              = 30 * time.Second
@@ -328,10 +333,82 @@ type SandboxPoolCoordinator struct {
 	waiters         map[db.SandboxPoolKey][]chan struct{}
 	handoffs        map[db.SandboxPoolKey][]chan sandboxPoolHandoff
 	handoffInFlight map[db.SandboxPoolKey]int
+	polling         map[db.SandboxPoolKey]bool
+	pollCooldown    map[db.SandboxPoolKey]time.Time
 	creating        map[db.SandboxPoolKey]int
 	liveCache       map[db.SandboxPoolKey]poolCountCacheEntry
 	pendingCache    map[db.SandboxPoolKey]poolCountCacheEntry
+	stealCooldown   map[db.SandboxPoolKey]time.Time
 	createBackoff   map[db.SandboxPoolKey]time.Time
+}
+
+func (c *SandboxPoolCoordinator) tryBeginPoll(key db.SandboxPoolKey) (bool, time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.polling == nil {
+		c.polling = make(map[db.SandboxPoolKey]bool)
+	}
+	if c.polling[key] {
+		return false, poolFollowerWaitInterval
+	}
+	if until := c.pollCooldown[key]; !until.IsZero() {
+		if remaining := time.Until(until); remaining > 0 {
+			return false, remaining
+		}
+	}
+	c.polling[key] = true
+	return true, 0
+}
+
+func (c *SandboxPoolCoordinator) endPoll(key db.SandboxPoolKey, wakeNext bool, cooldown time.Duration) {
+	c.mu.Lock()
+	delete(c.polling, key)
+	if cooldown > 0 {
+		if c.pollCooldown == nil {
+			c.pollCooldown = make(map[db.SandboxPoolKey]time.Time)
+		}
+		c.pollCooldown[key] = time.Now().Add(cooldown)
+	} else {
+		delete(c.pollCooldown, key)
+	}
+	var head chan struct{}
+	if wakeNext {
+		queue := c.waiters[key]
+		if len(queue) > 0 {
+			head = queue[0]
+			if len(queue) == 1 {
+				delete(c.waiters, key)
+			} else {
+				c.waiters[key] = queue[1:]
+			}
+		}
+	}
+	c.mu.Unlock()
+	if head != nil {
+		close(head)
+	}
+}
+
+func (c *SandboxPoolCoordinator) waiterCount(key db.SandboxPoolKey) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.waiters[key])
+}
+
+func (c *SandboxPoolCoordinator) canAttemptSteal(key db.SandboxPoolKey) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	until := c.stealCooldown[key]
+	return until.IsZero() || !time.Now().Before(until)
+}
+
+func (c *SandboxPoolCoordinator) recordStealMiss(key db.SandboxPoolKey) {
+	c.mu.Lock()
+	if c.stealCooldown == nil {
+		c.stealCooldown = make(map[db.SandboxPoolKey]time.Time)
+	}
+	c.stealCooldown[key] = time.Now().Add(poolStealMissCooldown)
+	c.mu.Unlock()
 }
 
 func (c *SandboxPoolCoordinator) HasWaiters(key db.SandboxPoolKey) bool {
@@ -507,6 +584,8 @@ func (c *SandboxPoolCoordinator) TryDeliverHandoff(key db.SandboxPoolKey, handof
 func (c *SandboxPoolCoordinator) NotifyReturned(key db.SandboxPoolKey) {
 	c.mu.Lock()
 	delete(c.liveCache, key)
+	delete(c.pollCooldown, key)
+	delete(c.stealCooldown, key)
 	queue := c.waiters[key]
 	var head chan struct{}
 	if len(queue) > 0 {
@@ -612,53 +691,99 @@ func (c *SandboxPoolCoordinator) AcquireOrClaimCreate(
 	countLive func() (int, error),
 	tryAcquire func() (db.SandboxPoolEntry, bool, error),
 ) (db.SandboxPoolEntry, bool, func(), error) {
-	return c.acquireOrClaimCreateWithPool(ctx, key, softCap, 1, countLive, tryAcquire, nil, nil)
+	return c.acquireOrClaimCreateWithPool(ctx, key, softCap, softCap, 1, countLive, tryAcquire, nil, nil)
+}
+
+func (c *SandboxPoolCoordinator) effectiveActiveCap(key db.SandboxPoolKey, baseCap, maxCap, live int) int {
+	if maxCap <= baseCap {
+		return baseCap
+	}
+	demand := live + c.waiterCount(key) + 1
+	target := (demand + poolAdaptiveRatio - 1) / poolAdaptiveRatio
+	return min(max(target, baseCap), maxCap)
+}
+
+func (c *SandboxPoolCoordinator) pollPoolAsLeader(
+	key db.SandboxPoolKey,
+	baseCap int,
+	maxCap int,
+	maxConcurrentCreates int,
+	countLive func() (int, error),
+	tryAcquire func() (db.SandboxPoolEntry, bool, error),
+	trySteal func() (db.SandboxPoolEntry, bool, error),
+) (db.SandboxPoolEntry, bool, func(), time.Duration, error) {
+	entry, hit, err := tryAcquire()
+	if err != nil || hit {
+		return entry, hit, nil, 0, err
+	}
+	creating := c.currentCreating(key)
+	dbLive, countErr := c.cachedCountLive(key, countLive)
+	if countErr != nil {
+		return db.SandboxPoolEntry{}, false, nil, 0, countErr
+	}
+	live := creating + dbLive
+	activeCap := c.effectiveActiveCap(key, baseCap, maxCap, live)
+	backoff := c.createBackoffRemaining(key)
+	if live < activeCap && backoff == 0 {
+		createLimit := min(maxConcurrentCreates, activeCap-dbLive)
+		if endCreate, ok := c.TryBeginCreateWithLimit(key, createLimit); ok {
+			return db.SandboxPoolEntry{}, false, endCreate, 0, nil
+		}
+	}
+	if trySteal != nil && c.canAttemptSteal(key) {
+		stolen, ok, stealErr := trySteal()
+		if stealErr != nil || ok {
+			return stolen, ok, nil, 0, stealErr
+		}
+		c.recordStealMiss(key)
+	}
+	return db.SandboxPoolEntry{}, false, nil, backoff, nil
 }
 
 func (c *SandboxPoolCoordinator) acquireOrClaimCreateWithPool(
 	ctx context.Context,
 	key db.SandboxPoolKey,
-	activeCap int,
+	baseCap int,
+	maxCap int,
 	maxConcurrentCreates int,
 	countLive func() (int, error),
 	tryAcquire func() (db.SandboxPoolEntry, bool, error),
 	trySteal func() (db.SandboxPoolEntry, bool, error),
 	acceptHandoff func(sandboxPoolHandoff) (db.SandboxPoolEntry, bool, error),
 ) (db.SandboxPoolEntry, bool, func(), error) {
-	if activeCap <= 0 {
-		activeCap = poolDefaultActiveCap
+	if baseCap <= 0 {
+		baseCap = poolDefaultActiveCap
+	}
+	if maxCap < baseCap {
+		maxCap = baseCap
 	}
 	if maxConcurrentCreates <= 0 {
 		maxConcurrentCreates = 1
 	}
 	waitInterval := poolWaitBaseInterval
 	for {
-		entry, hit, err := tryAcquire()
-		if err != nil || hit {
-			return entry, hit, nil, err
-		}
-		if trySteal != nil {
-			stolen, ok, stealErr := trySteal()
-			if stealErr != nil || ok {
-				return stolen, ok, nil, stealErr
+		sleepDuration := poolFollowerWaitInterval
+		if isLeader, cooldownRemaining := c.tryBeginPoll(key); isLeader {
+			entry, hit, endCreate, backoff, err := c.pollPoolAsLeader(
+				key,
+				baseCap,
+				maxCap,
+				maxConcurrentCreates,
+				countLive,
+				tryAcquire,
+				trySteal,
+			)
+			if err != nil || hit || endCreate != nil {
+				c.endPoll(key, true, 0)
+				return entry, hit, endCreate, err
 			}
-		}
-		creating := c.currentCreating(key)
-		dbLive, countErr := c.cachedCountLive(key, countLive)
-		if countErr != nil {
-			return db.SandboxPoolEntry{}, false, nil, countErr
-		}
-		live := creating + dbLive
-		backoff := c.createBackoffRemaining(key)
-		if live < activeCap && backoff == 0 {
-			createLimit := min(maxConcurrentCreates, activeCap-dbLive)
-			if endCreate, ok := c.TryBeginCreateWithLimit(key, createLimit); ok {
-				return db.SandboxPoolEntry{}, false, endCreate, nil
+			sleepDuration = waitInterval
+			if backoff > 0 && backoff < sleepDuration {
+				sleepDuration = backoff
 			}
-		}
-		sleepDuration := waitInterval
-		if backoff > 0 && backoff < sleepDuration {
-			sleepDuration = backoff
+			c.endPoll(key, false, sleepDuration)
+		} else if cooldownRemaining > 0 {
+			sleepDuration = max(cooldownRemaining, poolWaitBaseInterval)
 		}
 		handoff, gotHandoff, woke := c.waitForReturnOrHandoff(ctx, key, sleepDuration)
 		if gotHandoff {
@@ -678,20 +803,24 @@ func (c *SandboxPoolCoordinator) acquireOrClaimCreateWithPool(
 			continue
 		}
 		if ctx.Err() != nil {
+			c.NotifyReturned(key)
 			return db.SandboxPoolEntry{}, false, nil, ctx.Err()
 		}
 		waitInterval = min(waitInterval*2, poolWaitMaxInterval)
 	}
 }
 
-func (r *Runner) poolActiveCap() int {
+func (r *Runner) poolActiveCapBounds() (int, int) {
 	if r.cfg.SandboxLifecycle.PoolMaxActivePerEnv > 0 {
-		return r.cfg.SandboxLifecycle.PoolMaxActivePerEnv
+		capVal := r.cfg.SandboxLifecycle.PoolMaxActivePerEnv
+		return capVal, capVal
 	}
+	baseCap := poolDefaultActiveCap
 	if r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv > 0 {
-		return max(r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv*5, poolDefaultActiveCap)
+		baseCap = max(r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv*5, poolDefaultActiveCap)
 	}
-	return poolDefaultActiveCap
+	maxCap := max(baseCap*poolAdaptiveMaxCapMultiplier, poolAdaptiveMaxCapFloor)
+	return baseCap, maxCap
 }
 
 func (r *Runner) poolConcurrentCreateLimit() int {
@@ -836,10 +965,12 @@ func (r *Runner) acquirePooledSandbox(
 		handoff.reply <- nil
 		return entry, true, nil
 	}
+	baseCap, maxCap := r.poolActiveCapBounds()
 	entry, hit, endCreate, err := r.poolNotifier.acquireOrClaimCreateWithPool(
 		ctx,
 		key,
-		r.poolActiveCap(),
+		baseCap,
+		maxCap,
 		r.poolConcurrentCreateLimit(),
 		countLive,
 		tryAcquire,
@@ -1165,7 +1296,8 @@ func (r *Runner) finishSanitizedSandboxToPool(ctx context.Context, sandbox db.En
 	}
 	maxIdle := r.cfg.SandboxLifecycle.PoolMaxIdlePerEnv
 	if !pauseBeforeRelease {
-		maxIdle = max(maxIdle, r.poolActiveCap())
+		_, maxCap := r.poolActiveCapBounds()
+		maxIdle = max(maxIdle, maxCap)
 	}
 	released, victims, ok, err := r.db.CompletePoolSandboxReturn(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID, maxIdle)
 	if err != nil || !ok {

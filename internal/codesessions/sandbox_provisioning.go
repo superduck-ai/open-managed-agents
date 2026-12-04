@@ -3,11 +3,74 @@ package codesessions
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"golang.org/x/sync/singleflight"
 )
+
+const sandboxEnsureOrphanGrace = 5 * time.Second
+
+type sandboxEnsureTracker struct {
+	mu      sync.Mutex
+	active  map[string]int
+	cancels map[string]context.CancelFunc
+}
+
+func (t *sandboxEnsureTracker) enter(sessionUUID string) func() {
+	t.mu.Lock()
+	if t.active == nil {
+		t.active = make(map[string]int)
+	}
+	t.active[sessionUUID]++
+	cancel := t.cancels[sessionUUID]
+	delete(t.cancels, sessionUUID)
+	t.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			if t.active[sessionUUID] > 1 {
+				t.active[sessionUUID]--
+			} else {
+				delete(t.active, sessionUUID)
+			}
+			t.mu.Unlock()
+		})
+	}
+}
+
+func (t *sandboxEnsureTracker) beginOrphanGrace(sessionUUID string) (context.Context, func(), bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.active[sessionUUID] > 0 {
+		return nil, nil, false
+	}
+	if t.cancels == nil {
+		t.cancels = make(map[string]context.CancelFunc)
+	}
+	if prev := t.cancels[sessionUUID]; prev != nil {
+		prev()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.cancels[sessionUUID] = cancel
+	return ctx, func() {
+		cancel()
+		t.mu.Lock()
+		delete(t.cancels, sessionUUID)
+		t.mu.Unlock()
+	}, true
+}
+
+func (t *sandboxEnsureTracker) isActive(sessionUUID string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.active[sessionUUID] > 0
+}
 
 type SandboxProvisioner interface {
 	EnsureSessionSandbox(context.Context, db.CodeSession) (db.EnvironmentSandbox, time.Time, error)
@@ -29,6 +92,8 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 	if h.service.sandboxProvisioner == nil {
 		return errSandboxUnavailable
 	}
+	leave := h.sandboxEnsureState.enter(session.UUID)
+	defer leave()
 	h.service.sandboxProvisioner.CancelSessionSandboxQuiesce(session.UUID)
 	provisioning := h.sandboxEnsures.DoChan(session.UUID, func() (any, error) {
 		sandbox, timeoutAt, err := h.service.sandboxProvisioner.EnsureSessionSandbox(context.WithoutCancel(ctx), session)
@@ -37,17 +102,10 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 	var outcome singleflight.Result
 	select {
 	case <-ctx.Done():
-		go func() {
-			late := <-provisioning
-			if late.Err != nil || h.db == nil {
-				return
-			}
-			h.scheduleSandboxQuiesceIfIdle(context.Background(), db.SandboxToolCallScope{
-				OrganizationUUID: session.OrganizationUUID,
-				WorkspaceUUID:    session.WorkspaceUUID,
-				CodeSessionID:    session.ExternalID,
-			})
-		}()
+		leave()
+		if h.db != nil {
+			go h.quiesceOrphanedEnsureIfUnclaimed(session, provisioning)
+		}
 		return errors.Join(errSandboxUnavailable, ctx.Err())
 	case outcome = <-provisioning:
 	}
@@ -65,6 +123,33 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 		}
 	}
 	return nil
+}
+
+func (h *Handler) quiesceOrphanedEnsureIfUnclaimed(session db.CodeSession, provisioning <-chan singleflight.Result) {
+	late := <-provisioning
+	if late.Err != nil || h.db == nil {
+		return
+	}
+	graceCtx, cleanup, ok := h.sandboxEnsureState.beginOrphanGrace(session.UUID)
+	if !ok {
+		return
+	}
+	defer cleanup()
+	timer := time.NewTimer(sandboxEnsureOrphanGrace)
+	defer timer.Stop()
+	select {
+	case <-graceCtx.Done():
+		return
+	case <-timer.C:
+	}
+	if h.sandboxEnsureState.isActive(session.UUID) {
+		return
+	}
+	h.scheduleSandboxQuiesceIfIdle(context.Background(), db.SandboxToolCallScope{
+		OrganizationUUID: session.OrganizationUUID,
+		WorkspaceUUID:    session.WorkspaceUUID,
+		CodeSessionID:    session.ExternalID,
+	})
 }
 
 func sandboxLeaseFresh(sandbox db.EnvironmentSandbox, now time.Time, timeout time.Duration) bool {

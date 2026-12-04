@@ -190,9 +190,6 @@ func (d *DB) TransferPooledSandboxLease(ctx context.Context, organizationUUID, w
 	var transferred bool
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewEnvironmentSandboxMapper(executor)
-		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, organizationUUID, workspaceUUID, oldSandboxUUID); err != nil {
-			return err
-		}
 		row, found, err := mapper.LockForPoolOp(ctx, organizationUUID, workspaceUUID, oldSandboxUUID)
 		if err != nil || !found {
 			return err

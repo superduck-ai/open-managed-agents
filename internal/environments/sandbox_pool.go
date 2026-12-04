@@ -185,7 +185,7 @@ func sandboxSanitizeCommand() string {
 		"    done\n" +
 		"    [ -n \"$alive\" ] || return 0\n" +
 		"    pids=\"$alive\"\n" +
-		"    sleep 0.005\n" +
+		"    sleep 0.002\n" +
 		"  done\n" +
 		"  return 1\n" +
 		"}\n" +
@@ -241,7 +241,16 @@ func sandboxSanitizeCommand() string {
 		"  if [ -n \"$(list_stray_pids)\" ]; then exit 12; fi\n" +
 		"fi\n" +
 		"clean_bg_pid=\"\"\n" +
-		"( mkdir -p /home/user /var/tmp /dev/shm; find /home/user /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; rm -rf /root/.claude/MEMORY.md /root/.cache /root/.local /root/.npm /root/.pip /root/.cargo /root/.gem /root/go ) &\n" +
+		"(\n" +
+		"  mkdir -p /home/user /var/tmp /dev/shm\n" +
+		"  find /home/user /var/tmp /dev/shm -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + &\n" +
+		"  p1=$!\n" +
+		"  rm -rf /root/.claude/MEMORY.md /root/.cache /root/.npm /root/.pip &\n" +
+		"  p2=$!\n" +
+		"  rm -rf /root/.local /root/.cargo /root/.gem /root/go &\n" +
+		"  p3=$!\n" +
+		"  wait \"$p1\" \"$p2\" \"$p3\"\n" +
+		") &\n" +
 		"clean_bg_pid=$!\n" +
 		"sync_writable_mounts() {\n" +
 		"  while read -r _ mp fstype opts _; do\n" +
@@ -272,7 +281,7 @@ func sandboxSanitizeCommand() string {
 		"  target=\"$1\"\n" +
 		"  mountpoint -q \"$target\" 2>/dev/null || return 0\n" +
 		"  u=0\n" +
-		"  while [ \"$u\" -lt 25 ]; do\n" +
+		"  while [ \"$u\" -lt 60 ]; do\n" +
 		"    u=$((u+1))\n" +
 		"    if unmount_once \"$target\"; then\n" +
 		"      return 0\n" +
@@ -280,7 +289,7 @@ func sandboxSanitizeCommand() string {
 		"    if ! mountpoint -q \"$target\" 2>/dev/null; then\n" +
 		"      return 0\n" +
 		"    fi\n" +
-		"    sleep 0.005\n" +
+		"    sleep 0.002\n" +
 		"  done\n" +
 		"  printf 'unmount_strict failed: %s\\n' \"$target\" >&2\n" +
 		"  return 1\n" +

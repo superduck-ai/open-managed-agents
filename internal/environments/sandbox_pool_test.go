@@ -286,13 +286,12 @@ func TestShouldExtendBeforePoolSanitizeSkipsFreshRunningLease(t *testing.T) {
 func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing.T) {
 	runner := &Runner{managerArtifacts: &managerArtifactSource{}}
 	reusedStages := runner.buildSandboxPreparationStages(
-		context.Background(),
 		db.EnvironmentSandbox{},
 		"sbx-reused",
 		false,
 		true,
 		&managedAgentLaunchPreparation{},
-		&managedAgentRuntimeLaunch{CodeSessionID: "cse_1"},
+		func(context.Context) error { return nil },
 		func(context.Context) error { return nil },
 		func(context.Context) error { return nil },
 	)
@@ -304,13 +303,12 @@ func TestBuildSandboxPreparationStagesSkipsStaticBootstrapOnPoolReuse(t *testing
 		t.Fatalf("reused stages = %v, want [work_metadata manager_start filestore]", reusedNames)
 	}
 	coldStages := runner.buildSandboxPreparationStages(
-		context.Background(),
 		db.EnvironmentSandbox{},
 		"sbx-cold",
 		false,
 		false,
 		&managedAgentLaunchPreparation{},
-		&managedAgentRuntimeLaunch{CodeSessionID: "cse_1"},
+		func(context.Context) error { return nil },
 		func(context.Context) error { return nil },
 		nil,
 	)

@@ -32,7 +32,7 @@ const (
 	internalEventsPageSize      = 500
 	// workerEpochValidationInterval 是 SSE 流上 epoch 校验的共享节流间隔；
 	// ticker 与逐消息校验都按该窗口执行，epoch 变更的可见延迟上界一致。
-	workerEpochValidationInterval = time.Second
+	workerEpochValidationInterval = 10 * time.Second
 )
 
 func (h *Handler) handlePutCodeSessionWorker(w http.ResponseWriter, r *http.Request) {

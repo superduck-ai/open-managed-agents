@@ -284,12 +284,23 @@ export class CcrSession {
     this.restoredTraceTurns = undefined;
     this.opening = false;
     await this.checkpoint();
-    setStage("report_metadata");
-    await this.backend.reportMetadata(this.id, { task_summary: null, pending_action: null, model: this.config.model });
-    setStage("publish");
-    await this.publish();
-    this.publishedEvents = replayed;
-    await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: replayed });
+    if (this.pendingEvents.length === 0) {
+      this.publishedEvents = replayed;
+      setStage("report_metadata");
+      await this.backend.reportMetadata(this.id, {
+        task_summary: null,
+        pending_action: null,
+        model: this.config.model,
+        [PUBLISHED_EVENTS_METADATA]: replayed,
+      });
+    } else {
+      setStage("report_metadata");
+      await this.backend.reportMetadata(this.id, { task_summary: null, pending_action: null, model: this.config.model });
+      setStage("publish");
+      await this.publish();
+      this.publishedEvents = replayed;
+      await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: replayed });
+    }
     setStage("update_status");
     await this.updateStatus();
   }

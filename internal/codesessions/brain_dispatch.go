@@ -15,13 +15,13 @@ import (
 
 const (
 	brainWorkerTransport       = "claim"
-	brainClaimTTL              = 30 * time.Second
+	brainClaimTTL              = 60 * time.Second
 	brainClaimMaxAttempts      = 5
 	brainClaimExhaustedHold    = time.Minute
 	brainClaimPollInterval     = time.Second
 	brainClaimMaxBlock         = 30 * time.Second
 	brainClaimExhaustedLimit   = 10
-	brainWorkerLeaseTTL        = 20 * time.Second
+	brainWorkerLeaseTTL        = 60 * time.Second
 	brainWorkerLeaseGrace      = 10 * time.Second
 	brainClaimExhaustedMessage = "The agent worker could not start this session after repeated attempts."
 )

@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { Context } from "@deepseek-ai/cordis";
-import { ConfigurationError, readBrainClaimOptions, readCcrHeartbeatOptions, readShutdownDrainMs } from "../src/config.ts";
+import { ConfigurationError, readBrainClaimOptions, readCcrHeartbeatOptions, readMaxActiveSessions, readShutdownDrainMs } from "../src/config.ts";
 import { mountOma } from "../src/plugin.ts";
 import { OmaApi } from "../src/api.ts";
 import { createOmaSession } from "../src/oma-session.ts";
@@ -49,11 +49,20 @@ test("invalid heartbeat deployment configuration fails startup before connecting
 });
 
 test("heartbeat configuration must renew the worker lease before it expires", () => {
-  expect(() => readCcrHeartbeatOptions({ OMA_CCR_HEARTBEAT_INTERVAL_MS: "20000" })).toThrow("below the 20000 ms worker lease");
+  expect(() => readCcrHeartbeatOptions({ OMA_CCR_HEARTBEAT_INTERVAL_MS: "60000" })).toThrow("below the 60000 ms worker lease");
   expect(() => readCcrHeartbeatOptions({
-    OMA_CCR_HEARTBEAT_INTERVAL_MS: "14000", OMA_CCR_HEARTBEAT_TIMEOUT_MS: "5000",
+    OMA_CCR_HEARTBEAT_INTERVAL_MS: "42000", OMA_CCR_HEARTBEAT_TIMEOUT_MS: "15000",
   })).toThrow(ConfigurationError);
   expect(readCcrHeartbeatOptions({ OMA_CCR_HEARTBEAT_INTERVAL_MS: "10000", OMA_CCR_HEARTBEAT_TIMEOUT_MS: "4000" }).intervalMs).toBe(10000);
+});
+
+test("max active sessions configuration bounds active concurrency and rejects invalid values", () => {
+  expect(readMaxActiveSessions(1000, {})).toBe(48);
+  expect(readMaxActiveSessions(8, {})).toBe(8);
+  expect(readMaxActiveSessions(1000, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: " 64 " })).toBe(64);
+  expect(readMaxActiveSessions(32, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: "64" })).toBe(32);
+  for (const value of ["0", "-1", "1.5", " ", "many"])
+    expect(() => readMaxActiveSessions(100, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: value })).toThrow(ConfigurationError);
 });
 
 test("brain claim configuration requires a token and bounds concurrency", () => {
@@ -75,7 +84,7 @@ test("shutdown drain configuration rejects invalid values and defaults to twenty
 
 test("deployment heartbeat configuration matches the reference cadence and accepts explicit overrides", () => {
   expect(readCcrHeartbeatOptions({})).toEqual({
-    intervalMs: 6000, timeoutMs: 5000, jitterFraction: 0.1, maxFailures: 0, maxAuthFailures: 10,
+    intervalMs: 20000, timeoutMs: 15000, jitterFraction: 0.1, maxFailures: 0, maxAuthFailures: 10,
   });
   expect(readCcrHeartbeatOptions({
     OMA_CCR_HEARTBEAT_INTERVAL_MS: " 10000 ", OMA_CCR_HEARTBEAT_TIMEOUT_MS: "4000",

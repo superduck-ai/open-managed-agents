@@ -25,16 +25,31 @@ export class SessionCapacity<T extends CapacityMember> {
     private readonly sessions: ReadonlyMap<string, T>,
     private readonly retiring: ReadonlyMap<string, unknown>,
     private readonly evict: (session: T) => void,
+    private readonly maxActiveSessions: number = maxSessions,
   ) {}
 
+  private activeLimit(): number {
+    return Math.min(this.maxSessions, this.maxActiveSessions);
+  }
+
+  private occupied(): number {
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.busy || session.initializing) count++;
+    }
+    return count;
+  }
+
   available(): number {
-    const occupied = [...this.sessions.values()].filter((session) => session.busy || session.initializing).length;
-    return Math.max(0, this.maxSessions - occupied - this.reserved);
+    return Math.max(0, this.activeLimit() - this.occupied() - this.reserved);
   }
 
   reserve(): () => void {
     this.reserved++;
     try {
+      if (this.occupied() + this.reserved > this.activeLimit()) {
+        throw new CapacityExhaustedError();
+      }
       while (this.sessions.size - this.retiring.size + this.reserved > this.maxSessions) {
         const idle = [...this.sessions.values()]
           .filter((session) => idleCandidate(session) && !this.retiring.has(session.id))

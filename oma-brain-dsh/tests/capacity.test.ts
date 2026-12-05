@@ -2,14 +2,14 @@ import { expect, test } from "bun:test";
 import { SessionCapacity, type CapacityMember } from "../src/capacity.ts";
 import { CapacityExhaustedError } from "../src/claim.ts";
 
-function harness(maxSessions: number, members: CapacityMember[]) {
+function harness(maxSessions: number, members: CapacityMember[], maxActiveSessions?: number) {
   const sessions = new Map(members.map((member) => [member.id, member]));
   const retiring = new Map<string, true>();
   const evicted: string[] = [];
   const capacity = new SessionCapacity(maxSessions, sessions, retiring, (session) => {
     evicted.push(session.id);
     retiring.set(session.id, true);
-  });
+  }, maxActiveSessions);
   const finishRetire = () => {
     for (const id of retiring.keys()) sessions.delete(id);
     retiring.clear();
@@ -64,4 +64,20 @@ test("claim capacity counts busy, initializing, and reserved sessions", () => {
   expect(capacity.available()).toBe(1);
   release();
   expect(capacity.available()).toBe(2);
+});
+
+test("maxActiveSessions caps concurrent active admissions while keeping idle sessions resident", () => {
+  const { evicted, capacity } = harness(10, [
+    { id: "A", busy: true, lastIdle: 1 },
+    { id: "B", busy: false, initializing: true, lastIdle: 2 },
+    { id: "C", busy: false, lastIdle: 3 },
+    { id: "D", busy: false, lastIdle: 4 },
+  ], 3);
+  expect(capacity.available()).toBe(1);
+  const release = capacity.reserve();
+  expect(capacity.available()).toBe(0);
+  expect(evicted).toEqual([]);
+  expect(() => capacity.reserve()).toThrow(CapacityExhaustedError);
+  release();
+  expect(capacity.available()).toBe(1);
 });

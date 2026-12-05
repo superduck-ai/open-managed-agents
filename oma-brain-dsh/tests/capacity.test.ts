@@ -81,3 +81,15 @@ test("maxActiveSessions caps concurrent active admissions while keeping idle ses
   release();
   expect(capacity.available()).toBe(1);
 });
+
+test("resident limit evicts oldest idle session beyond 2x maxActiveSessions", () => {
+  const { evicted, capacity } = harness(100, [
+    { id: "A", busy: false, lastIdle: 1 },
+    { id: "B", busy: false, lastIdle: 2 },
+    { id: "C", busy: false, lastIdle: 3 },
+    { id: "D", busy: false, lastIdle: 4 },
+  ], 2);
+  const release = capacity.reserve();
+  expect(evicted).toEqual(["A"]);
+  release();
+});

@@ -122,6 +122,9 @@ func TestJetStreamBrokerDeliversOrderedInputsBeforeAckAndKeepsDurableConsumer(t 
 	if err != nil || consumerInfo.Config.MaxAckPending != server.JsDefaultMaxAckPending {
 		t.Fatalf("consumer must use the server default pending window: %+v %v", consumerInfo, err)
 	}
+	if !consumerInfo.Config.MemoryStorage {
+		t.Fatalf("consumer storage = %+v, want MemoryStorage=true", consumerInfo.Config)
+	}
 	stream, err := js.Stream(t.Context(), StreamName)
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +141,100 @@ func TestJetStreamBrokerDeliversOrderedInputsBeforeAckAndKeepsDurableConsumer(t 
 	}
 	if info.State.Consumers != 2 {
 		t.Fatalf("consumer count = %d, want durable consumer", info.State.Consumers)
+	}
+}
+
+func TestJetStreamBrokerReusesLegacyReplicatedConsumer(t *testing.T) {
+	servers := runNATSCluster(t)
+	conn := connectNATS(t, servers[0].ClientURL())
+	broker, err := NewJetStream(t.Context(), conn, testStreamConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID := "csess_legacy"
+	for _, lane := range deliveryLanes {
+		filter, err := lane.subject(sessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		name := lane.consumerName(sessionID)
+		if _, err := broker.js.CreateOrUpdateConsumer(t.Context(), StreamName, jetstream.ConsumerConfig{
+			Name:              name,
+			Durable:           name,
+			DeliverPolicy:     jetstream.DeliverAllPolicy,
+			AckPolicy:         jetstream.AckExplicitPolicy,
+			FilterSubject:     filter,
+			MaxDeliver:        -1,
+			BackOff:           []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
+			MaxRequestBatch:   1,
+			InactiveThreshold: testStreamConfig.ConsumerInactiveThreshold,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sub, err := broker.Subscribe(t.Context(), sessionID)
+	if err != nil {
+		t.Fatalf("Subscribe() with legacy consumer failed: %v", err)
+	}
+	defer sub.Close()
+	envelope := EventEnvelope(sessionID, "csev_legacy", "", "user.message", "", []byte(`{"text":"ok"}`), time.Now().Add(time.Hour))
+	if err := broker.Publish(t.Context(), "legacy-1", envelope); err != nil {
+		t.Fatal(err)
+	}
+	got := receiveWorkerDelivery(t, sub)
+	if got.Envelope.EventID != envelope.EventID {
+		t.Fatalf("got event %q, want %q", got.Envelope.EventID, envelope.EventID)
+	}
+	if err := broker.DoubleAck(t.Context(), got.AckSubject); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestJetStreamBrokerDeleteIdleConsumersSkipsPending(t *testing.T) {
+	srv := runNATSServer(t, server.Options{Host: "127.0.0.1", Port: -1, JetStream: true, StoreDir: t.TempDir()})
+	conn := connectNATS(t, srv.ClientURL())
+	broker, err := NewJetStream(t.Context(), conn, config.WorkerEventStreamConfig{
+		ConsumerInactiveThreshold: 5 * time.Minute,
+		MaxBytes:                  1 << 24,
+		MaxMsgSize:                1 << 20,
+		Replicas:                  1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionID := "csess_idle_cleanup"
+	sub, err := broker.Subscribe(t.Context(), sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope := EventEnvelope(sessionID, "csev_pending", "", "user.message", "", []byte(`{}`), time.Now().Add(time.Hour))
+	if err := broker.Publish(t.Context(), "pending-1", envelope); err != nil {
+		t.Fatal(err)
+	}
+	got := receiveWorkerDelivery(t, sub)
+	if err := broker.DeleteIdleConsumers(t.Context(), sessionID); err != nil {
+		t.Fatal(err)
+	}
+	stream, err := broker.js.Stream(t.Context(), StreamName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := stream.Info(t.Context())
+	if err != nil || info.State.Consumers != 1 {
+		t.Fatalf("consumers while task lane ack pending = %d (err=%v), want 1", info.State.Consumers, err)
+	}
+	if err := broker.DoubleAck(t.Context(), got.AckSubject); err != nil {
+		t.Fatal(err)
+	}
+	if err := sub.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.DeleteIdleConsumers(t.Context(), sessionID); err != nil {
+		t.Fatal(err)
+	}
+	info, err = stream.Info(t.Context())
+	if err != nil || info.State.Consumers != 0 {
+		t.Fatalf("consumers after full ack and idle cleanup = %d (err=%v), want 0", info.State.Consumers, err)
 	}
 }
 

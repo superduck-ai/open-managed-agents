@@ -32,6 +32,10 @@ export class SessionCapacity<T extends CapacityMember> {
     return Math.min(this.maxSessions, this.maxActiveSessions);
   }
 
+  private residentLimit(): number {
+    return Math.min(this.maxSessions, this.maxActiveSessions * 2);
+  }
+
   private occupied(): number {
     let count = 0;
     for (const session of this.sessions.values()) {
@@ -50,7 +54,7 @@ export class SessionCapacity<T extends CapacityMember> {
       if (this.occupied() + this.reserved > this.activeLimit()) {
         throw new CapacityExhaustedError();
       }
-      while (this.sessions.size - this.retiring.size + this.reserved > this.maxSessions) {
+      while (this.sessions.size - this.retiring.size + this.reserved > this.residentLimit()) {
         const idle = [...this.sessions.values()]
           .filter((session) => idleCandidate(session) && !this.retiring.has(session.id))
           .sort((a, b) => a.lastIdle - b.lastIdle)[0];

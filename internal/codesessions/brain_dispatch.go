@@ -238,5 +238,22 @@ func (s *Service) ReleaseBrainClaim(ctx context.Context, codeSessionID, workerID
 	if reason == BrainClaimShutdown {
 		s.notifyBrainWork(ctx, codeSessionID)
 	}
+	if reason == BrainClaimIdle {
+		s.cleanupIdleWorkerConsumers(codeSessionID)
+	}
 	return nil
+}
+
+func (s *Service) cleanupIdleWorkerConsumers(codeSessionID string) {
+	cleaner, ok := s.workerEvents.(workerevents.IdleConsumerCleaner)
+	if !ok {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := cleaner.DeleteIdleConsumers(ctx, codeSessionID); err != nil {
+			s.logger.DebugContext(ctx, "delete idle worker event consumers", "code_session_id", codeSessionID, "error", err)
+		}
+	}()
 }

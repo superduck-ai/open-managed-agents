@@ -292,7 +292,7 @@ func (r *Runner) logPoolReuseTiming(ctx context.Context, sandboxID string, timin
 	if timing == nil || !timing.enabled || r.logger == nil {
 		return
 	}
-	r.logger.InfoContext(ctx, "sandbox pool reuse timing",
+	r.logger.DebugContext(ctx, "sandbox pool reuse timing",
 		"sandbox_id", sandboxID,
 		"deferred_lease", timing.deferredLease,
 		"total_ms", time.Since(prepStart).Milliseconds(),

@@ -1551,7 +1551,7 @@ func (r *Runner) logPoolReturnTiming(ctx context.Context, sandboxID, mode string
 	if r.logger == nil {
 		return
 	}
-	r.logger.InfoContext(ctx, "sandbox pool return timing",
+	r.logger.DebugContext(ctx, "sandbox pool return timing",
 		"sandbox_id", sandboxID,
 		"mode", mode,
 		"begin_ms", timing.beginMs,

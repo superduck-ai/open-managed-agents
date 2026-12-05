@@ -26,9 +26,9 @@ export class CcrSubagentBridge implements SubagentBridge {
   private readonly recoveredCompletions = new Map<string, boolean>();
   constructor(readonly session: CcrSession) {}
   async restoreThreads(): Promise<void> {
-    const ids = new Set((await this.session.ctx.sessionPersistence.list())
-      .filter(({ header }) => header.origin === "subagent" && header.parentSession === this.session.id)
-      .map(({ header }) => header.id));
+    const ids = new Set<SessionId>(
+      await this.session.ctx.ccrReplication.localSubagents(this.session.id, this.session.abort.signal),
+    );
     const payloads = await this.session.backend.privateEvents(this.session.id, { subagents: true, signal: this.session.abort.signal });
     for (const payload of payloads) {
       assertPersistenceFormat(payload, this.session.id);

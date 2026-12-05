@@ -14,7 +14,7 @@ func TestSessionUsageMapperBoundScope(t *testing.T) {
 		statement: sessionUsageMapperSumUsageTotalsStatement, bound: bound,
 		wantID: "SessionUsageMapper.SumUsageTotals", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID", "params.ThreadExternalID", "params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID"},
-		wantSQLFragments:  []string{"result.workspace_uuid = $1", "result.session_external_id = $2", "result.thread_external_id = $4", "e.workspace_uuid = $5", "e.session_external_id = $6", "e.thread_external_id = $7", "agent.tool_result", "payload->>'name' = 'web_search'"},
+		wantSQLFragments:  []string{"model_request_end_count", "result.workspace_uuid = $1", "result.session_external_id = $2", "result.thread_external_id = $4", "e.workspace_uuid = $5", "e.session_external_id = $6", "e.thread_external_id = $7", "agent.tool_result", "payload->>'name' = 'web_search'"},
 	})
 }
 

@@ -239,6 +239,29 @@ func (h *Handler) scheduleSandboxQuiesceIfIdle(ctx context.Context, scope db.San
 	if h.db == nil || h.service.sandboxProvisioner == nil || scope.CodeSessionID == "" {
 		return
 	}
+	fastQuiescer, hasFastQuiescer := h.service.sandboxProvisioner.(interface {
+		QuiesceRunningSandbox(context.Context, db.CodeSession, db.EnvironmentSandbox) error
+	})
+	immediatePause := hasFastQuiescer && h.cfg.SandboxLifecycle.IdlePauseEnabled && h.cfg.SandboxLifecycle.IdlePauseGrace == 0
+	if immediatePause {
+		go func(target db.SandboxToolCallScope) {
+			timeout := max(h.cfg.E2B.RequestTimeout*2, 60*time.Second)
+			quiesceCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			session, found, err := h.db.GetScopedCodeSession(quiesceCtx, target.OrganizationUUID, target.WorkspaceUUID, target.CodeSessionID)
+			if err != nil || !found || !usesBrainClaimTransport(session) {
+				return
+			}
+			sandbox, sbErr := h.db.GetResumableEnvironmentSandboxForCodeSession(quiesceCtx, session.ExternalID)
+			if sbErr != nil || sandbox.State != "running" || sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID == "" {
+				return
+			}
+			if quiesceErr := fastQuiescer.QuiesceRunningSandbox(quiesceCtx, session, sandbox); quiesceErr != nil {
+				h.logger.WarnContext(quiesceCtx, "quiesce idle session sandbox", "code_session_id", session.ExternalID, "error", quiesceErr)
+			}
+		}(scope)
+		return
+	}
 	session, found, err := h.db.GetScopedCodeSession(ctx, scope.OrganizationUUID, scope.WorkspaceUUID, scope.CodeSessionID)
 	if err != nil || !found || !usesBrainClaimTransport(session) {
 		return
@@ -247,35 +270,21 @@ func (h *Handler) scheduleSandboxQuiesceIfIdle(ctx context.Context, scope db.San
 	if err != nil || active > 0 {
 		return
 	}
-	var runningSandbox *db.EnvironmentSandbox
-	fastQuiescer, hasFastQuiescer := h.service.sandboxProvisioner.(interface {
-		QuiesceRunningSandbox(context.Context, db.CodeSession, db.EnvironmentSandbox) error
-	})
-	immediatePause := hasFastQuiescer && h.cfg.SandboxLifecycle.IdlePauseEnabled && h.cfg.SandboxLifecycle.IdlePauseGrace == 0
 	if sandbox, sbErr := h.db.GetResumableEnvironmentSandboxForCodeSession(ctx, session.ExternalID); sbErr == nil && sandbox.State == "running" {
-		runningSandbox = &sandbox
-		if !immediatePause {
-			_, _, _ = h.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
-				OrganizationUUID: sandbox.OrganizationUUID,
-				WorkspaceUUID:    sandbox.WorkspaceUUID,
-				SandboxUUID:      sandbox.UUID,
-				NextState:        "running",
-				NextPhase:        db.SandboxPhaseIdleRunning,
-			})
-		}
+		_, _, _ = h.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+			OrganizationUUID: sandbox.OrganizationUUID,
+			WorkspaceUUID:    sandbox.WorkspaceUUID,
+			SandboxUUID:      sandbox.UUID,
+			NextState:        "running",
+			NextPhase:        db.SandboxPhaseIdleRunning,
+		})
 	}
-	go func(code db.CodeSession, sandbox *db.EnvironmentSandbox) {
+	go func(code db.CodeSession) {
 		timeout := max(h.cfg.E2B.RequestTimeout*2, 60*time.Second)
 		quiesceCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		var quiesceErr error
-		if immediatePause && sandbox != nil {
-			quiesceErr = fastQuiescer.QuiesceRunningSandbox(quiesceCtx, code, *sandbox)
-		} else {
-			quiesceErr = h.service.sandboxProvisioner.QuiesceSessionSandbox(quiesceCtx, code)
-		}
-		if quiesceErr != nil {
+		if quiesceErr := h.service.sandboxProvisioner.QuiesceSessionSandbox(quiesceCtx, code); quiesceErr != nil {
 			h.logger.WarnContext(quiesceCtx, "quiesce idle session sandbox", "code_session_id", code.ExternalID, "error", quiesceErr)
 		}
-	}(session, runningSandbox)
+	}(session)
 }

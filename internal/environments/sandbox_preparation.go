@@ -11,21 +11,22 @@ import (
 const sandboxPreparationMaxAge = 3 * time.Minute
 
 func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string, reusedFromPool bool) (context.Context, func(), error) {
-	if !reusedFromPool {
+	alreadyBound := reusedFromPool || (record.PoolEntryUUID != nil && *record.PoolEntryUUID != "")
+	if !alreadyBound {
 		if err := r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "creating", &providerID, nil, nil); err != nil {
 			return nil, nil, err
 		}
 	}
 	acquiredAt := time.Now()
 	leaseAnchor := record.CreatedAt
-	if reusedFromPool || leaseAnchor.IsZero() {
+	if alreadyBound || leaseAnchor.IsZero() {
 		leaseAnchor = acquiredAt
 	}
 	preparationDeadline := leaseAnchor.Add(sandboxPreparationMaxAge)
 	preparationCtx, cancelPreparation := context.WithDeadline(ctx, preparationDeadline)
 	ttl := r.sandboxTimeout()
 	leaseStarted := false
-	leaseCtx, stopLease, err := keepSandboxPreparationLeaseWithMode(preparationCtx, ttl, reusedFromPool, func(renewCtx context.Context) error {
+	leaseCtx, stopLease, err := keepSandboxPreparationLeaseWithMode(preparationCtx, ttl, alreadyBound, func(renewCtx context.Context) error {
 		if err := r.checkSandboxPreparation(renewCtx, record, work, providerID); err != nil {
 			return err
 		}

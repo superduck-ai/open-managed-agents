@@ -253,20 +253,26 @@ func environmentManagerShellCommandWithStdinFile(codeSessionID string, cfg confi
 	gitConfigCount := environmentManagerBuiltInGitConfigCount + len(extraGitConfig)
 	commandParts := []string{
 		"set -eu",
-		"mkdir -p " + shellQuote(baseDir),
-		"if [ ! -x " + shellQuote(environmentManagerPath) + " ]; then printf '%s\\n' " + shellQuote("environment-manager binary missing or not executable: "+environmentManagerPath) + " >&2; exit 1; fi",
+	}
+	if stdinFilePath != "" {
+		logPath = path.Join("/tmp", "oma-em-"+safeSessionID+".log")
+	} else {
+		commandParts = append(commandParts, "mkdir -p "+shellQuote(baseDir))
+	}
+	commandParts = append(commandParts,
+		"if [ ! -x "+shellQuote(environmentManagerPath)+" ]; then printf '%s\\n' "+shellQuote("environment-manager binary missing or not executable: "+environmentManagerPath)+" >&2; exit 1; fi",
 		"export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-1}",
 		"export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-1}",
 		"export CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH=${CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH:-0}",
 		"export SKIP_PLUGIN_MARKETPLACE=${SKIP_PLUGIN_MARKETPLACE:-true}",
-		"export GIT_CONFIG_COUNT=" + strconv.Itoa(gitConfigCount),
+		"export GIT_CONFIG_COUNT="+strconv.Itoa(gitConfigCount),
 		"export GIT_CONFIG_KEY_0=credential.interactive",
 		"export GIT_CONFIG_VALUE_0=false",
 		"export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf",
 		"export GIT_CONFIG_VALUE_1=git@github.com:",
 		"export GIT_CONFIG_KEY_2=url.https://github.com/.insteadOf",
 		"export GIT_CONFIG_VALUE_2=ssh://git@github.com/",
-	}
+	)
 	if cfg.EnvironmentRunner.AgentMode == "brain" {
 		commandParts = append(commandParts, "export ENVRUNNER_SKIP_CLAUDE_CODE=true", "export MCP_ALLOWED_HOSTS=")
 	} else {

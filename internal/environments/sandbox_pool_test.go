@@ -683,10 +683,14 @@ func TestEnvironmentManagerShellCommandWithStdinFileUnlinksPayload(t *testing.T)
 		"exec 3< '" + payloadPath + "'",
 		"rm -f '" + payloadPath + "'",
 		"<&3 3<&-",
+		"> '/tmp/oma-em-cse_abc.log' 2>&1",
 	} {
 		if !strings.Contains(cmd, want) {
 			t.Fatalf("command missing %q:\n%s", want, cmd)
 		}
+	}
+	if strings.Contains(cmd, "mkdir -p") {
+		t.Fatalf("stdin file command should skip mkdir -p:\n%s", cmd)
 	}
 	if strings.Contains(cmd, "secret-token") {
 		t.Fatalf("command must not embed payload secrets: %s", cmd)

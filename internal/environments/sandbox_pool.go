@@ -184,6 +184,7 @@ func sandboxSanitizeCommand() string {
 		"}\n" +
 		"list_non_self_pids() {\n" +
 		"  build_keep_pids\n" +
+		"  non_self_pids=\"\"\n" +
 		"  for d in /proc/[0-9]*; do\n" +
 		"    p=${d#/proc/}\n" +
 		"    case \"$keep_pids\" in *\" $p \"*) continue ;; esac\n" +
@@ -194,7 +195,7 @@ func sandboxSanitizeCommand() string {
 		"    if [ \"$pp\" = \"2\" ] || [ \"$p\" = \"2\" ] || [ \"$pp\" = \"$$\" ]; then continue; fi\n" +
 		"    if [ -n \"$baseline_pid\" ] && { [ \"$p\" = \"$baseline_pid\" ] || [ \"$pp\" = \"$baseline_pid\" ]; }; then continue; fi\n" +
 		"    if [ -n \"$clean_bg_pid\" ] && { [ \"$p\" = \"$clean_bg_pid\" ] || [ \"$pp\" = \"$clean_bg_pid\" ]; }; then continue; fi\n" +
-		"    printf '%s\\n' \"$p\"\n" +
+		"    non_self_pids=\"$non_self_pids $p\"\n" +
 		"  done\n" +
 		"}\n" +
 		"wait_pids_gone() {\n" +
@@ -231,7 +232,7 @@ func sandboxSanitizeCommand() string {
 		"  done\n" +
 		"  return 1\n" +
 		"}\n" +
-		"non_self_pids=$(list_non_self_pids)\n" +
+		"list_non_self_pids\n" +
 		"cached_em_pids=\"\"\n" +
 		"cached_rclone_pids=\"\"\n" +
 		"cached_stray_pids=\"\"\n" +
@@ -252,26 +253,25 @@ func sandboxSanitizeCommand() string {
 		"      ;;\n" +
 		"  esac\n" +
 		"done\n" +
-		"list_pids_by_exe() {\n" +
-		"  pattern=\"$1\"\n" +
-		"  case \"$pattern\" in\n" +
-		"    '*/environment-manager*') printf '%s' \"$cached_em_pids\"; return 0 ;;\n" +
-		"    '/opt/rclone/rclone-filestore*') printf '%s' \"$cached_rclone_pids\"; return 0 ;;\n" +
-		"  esac\n" +
-		"  for pid in $non_self_pids; do\n" +
-		"    [ -e \"/proc/$pid\" ] || continue\n" +
-		"    exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
-		"    if [ -z \"$exe\" ]; then\n" +
-		"      exe=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null | awk '{print $1}' || true)\n" +
-		"    fi\n" +
-		"    case \"$exe\" in $pattern) printf '%s\\n' \"$pid\" ;; esac\n" +
-		"  done\n" +
-		"}\n" +
 		"stop_pids_by_exe() {\n" +
 		"  pattern=\"$1\"\n" +
 		"  allow_kill=\"$2\"\n" +
 		"  tries=\"$3\"\n" +
-		"  pids=$(list_pids_by_exe \"$pattern\")\n" +
+		"  case \"$pattern\" in\n" +
+		"    '*/environment-manager*') pids=\"$cached_em_pids\" ;;\n" +
+		"    '/opt/rclone/rclone-filestore*') pids=\"$cached_rclone_pids\" ;;\n" +
+		"    *)\n" +
+		"      pids=\"\"\n" +
+		"      for pid in $non_self_pids; do\n" +
+		"        [ -e \"/proc/$pid\" ] || continue\n" +
+		"        exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
+		"        if [ -z \"$exe\" ]; then\n" +
+		"          exe=$(tr '\\0' ' ' < \"/proc/$pid/cmdline\" 2>/dev/null | awk '{print $1}' || true)\n" +
+		"        fi\n" +
+		"        case \"$exe\" in $pattern) pids=\"$pids $pid\" ;; esac\n" +
+		"      done\n" +
+		"      ;;\n" +
+		"  esac\n" +
 		"  [ -n \"$pids\" ] || return 0\n" +
 		"  kill -TERM $pids 2>/dev/null || true\n" +
 		"  if wait_pids_gone \"$pids\" \"$tries\"; then return 0; fi\n" +
@@ -282,17 +282,14 @@ func sandboxSanitizeCommand() string {
 		"  return 1\n" +
 		"}\n" +
 		"if [ -f " + poolBaselineFilePath + " ]; then\n" +
-		"  ( expected=$(cat " + poolBaselineFilePath + "); actual=$(" + poolBaselineDigestSnippet() + "); [ \"$actual\" = \"$expected\" ] ) &\n" +
+		"  ( IFS= read -r expected < " + poolBaselineFilePath + "; actual=$(" + poolBaselineDigestSnippet() + "); [ \"$actual\" = \"$expected\" ] ) &\n" +
 		"  baseline_pid=$!\n" +
 		"fi\n" +
 		"stop_pids_by_exe '*/environment-manager*' 1 0 || exit 11\n" +
 		"list_stray_pids() {\n" +
-		"  if [ \"${1:-}\" = \"cached\" ]; then\n" +
-		"    printf '%s' \"$cached_stray_pids\"\n" +
-		"    return 0\n" +
-		"  fi\n" +
 		"  load_pid1_exe\n" +
-		"  for pid in $(list_non_self_pids); do\n" +
+		"  list_non_self_pids\n" +
+		"  for pid in $non_self_pids; do\n" +
 		"    [ -e \"/proc/$pid\" ] || continue\n" +
 		"    exe=$(readlink -f \"/proc/$pid/exe\" 2>/dev/null || true)\n" +
 		"    if [ -n \"$pid1_exe\" ] && [ \"$exe\" = \"$pid1_exe\" ]; then continue; fi\n" +
@@ -300,7 +297,7 @@ func sandboxSanitizeCommand() string {
 		"    printf '%s\\n' \"$pid\"\n" +
 		"  done\n" +
 		"}\n" +
-		"stray=$(list_stray_pids cached)\n" +
+		"stray=\"$cached_stray_pids\"\n" +
 		"if [ -n \"$stray\" ]; then\n" +
 		"  kill -TERM $stray 2>/dev/null || true\n" +
 		"  if ! wait_pids_gone \"$stray\" 1; then\n" +

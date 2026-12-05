@@ -63,7 +63,7 @@ func TestRcloneReadyProbeContract(t *testing.T) {
 		t.Fatalf("rcloneReadyTimeout = %s, want 20s", rcloneReadyTimeout)
 	}
 	cmd := rcloneWaitAndCleanupCommand(rcloneReadyTimeout)
-	for _, want := range []string{rcloneReadyPath, rcloneConfigPath, "exit 124", "exit 125"} {
+	for _, want := range []string{rcloneReadyPath, rcloneConfigPath, "sleep 0.055", "sleep 0.005", "sleep 0.01", "exit 124", "exit 125"} {
 		if !strings.Contains(cmd, want) {
 			t.Fatalf("rcloneWaitAndCleanupCommand missing %q: %s", want, cmd)
 		}

@@ -438,7 +438,7 @@ export class CcrClient implements CcrBackend {
       : ownerSignal ?? requestSignal;
     const send = async () => {
       try {
-        return await this.worker(id, path, method, snapshot, signal, 10_000, workerEpoch);
+        return await this.worker(id, path, method, snapshot, signal, 25_000, workerEpoch);
       } catch (error) {
         if (method === "PUT" && path === "" && (!signal?.aborted || error instanceof CcrHttpError)) {
           const failure = leaseFailure(error, workerEpoch);
@@ -742,7 +742,7 @@ export class CcrClient implements CcrBackend {
         try {
           const response = await this.worker(id, "/events/delivery", "POST", {
             updates: batch.map((update) => ({ event_id: update.eventId, status: update.status })),
-          }, requestSignal, 10_000, epoch);
+          }, requestSignal, 25_000, epoch);
           // Like superduck, any 2xx confirms the batch. ignored updates are valid:
           // a lost reply or an expired ACK mapping must not poison later receipts.
           await response.body?.cancel().catch(() => {});

@@ -5,7 +5,7 @@ export class ConfigurationError extends Error {}
 export const BRAIN_WORKER_LEASE_MS = 60_000;
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 15_000;
-const DEFAULT_MAX_ACTIVE_SESSIONS = 48;
+const DEFAULT_MAX_ACTIVE_SESSIONS = 24;
 
 export function readCcrHeartbeatOptions(
   env: Record<string, string | undefined> = process.env,

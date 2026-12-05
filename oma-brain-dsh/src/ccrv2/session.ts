@@ -264,7 +264,7 @@ export class CcrSession {
     if (this.modelOverride) this.agent.model.select({ provider: this.config.provider, model: this.modelOverride });
     if (!recorded) {
       appendPluginRecord(this.agent.session, "plugin:oma/subagent-runtime", { version: 1, runtime: "dsh" });
-      await this.checkpoint();
+      if (this.subagents.threads.length > 0) await this.checkpoint();
     }
     setStage("subagents_restore");
     await this.subagents.restore();

@@ -18,9 +18,10 @@ const (
 	brainClaimTTL              = 60 * time.Second
 	brainClaimMaxAttempts      = 5
 	brainClaimExhaustedHold    = time.Minute
-	brainClaimPollInterval     = time.Second
+	brainClaimPollInterval     = 2 * time.Second
 	brainClaimMaxBlock         = 30 * time.Second
 	brainClaimExhaustedLimit   = 10
+	brainClaimMaxConcurrentDB  = 4
 	brainWorkerLeaseTTL        = 60 * time.Second
 	brainWorkerLeaseGrace      = 10 * time.Second
 	brainClaimExhaustedMessage = "The agent worker could not start this session after repeated attempts."
@@ -141,6 +142,14 @@ func (s *Service) waitForBrainClaim(ctx context.Context, workerID string, block 
 }
 
 func (s *Service) claimNextBrainWorker(ctx context.Context, workerID string) (BrainClaim, bool, error) {
+	if s.brainClaimSem != nil {
+		select {
+		case s.brainClaimSem <- struct{}{}:
+			defer func() { <-s.brainClaimSem }()
+		case <-ctx.Done():
+			return BrainClaim{}, false, ctx.Err()
+		}
+	}
 	for range brainClaimExhaustedLimit {
 		modelToken, err := newOAuthCompatibleToken()
 		if err != nil {

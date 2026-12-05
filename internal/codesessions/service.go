@@ -48,6 +48,7 @@ type Service struct {
 	attachmentHTTP         *http.Client
 	attachmentMaxBytes     int64
 	sessionPorts           *sessionports.Settings
+	brainClaimSem          chan struct{}
 }
 
 func (s *Service) PurgeWorkerEvents(ctx context.Context, codeSessionIDs []string) {
@@ -98,7 +99,8 @@ func NewServiceWithCredentials(database *db.DB, credentials *SessionCredentials,
 		attachmentFiles: database,
 		attachmentHTTP:  newMessageImageHTTPClient(),
 		db:              database, credentials: credentials, logger: logger,
-		workerEvents: broker, workerEventAcks: workerevents.NewMemoryAcknowledgementStore(),
+		brainClaimSem: make(chan struct{}, brainClaimMaxConcurrentDB),
+		workerEvents:  broker, workerEventAcks: workerevents.NewMemoryAcknowledgementStore(),
 	}
 }
 

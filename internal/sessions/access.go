@@ -12,6 +12,7 @@ type sessionAccess string
 
 const (
 	sessionAccessRead            sessionAccess = "read"
+	sessionAccessReadCore        sessionAccess = "read_core"
 	sessionAccessEventsRead      sessionAccess = "events_read"
 	sessionAccessEventsSend      sessionAccess = "events_send"
 	sessionAccessManageResources sessionAccess = "manage_resources"
@@ -56,7 +57,7 @@ func (h *Handler) authorizeSessionContext(ctx context.Context, sessionID string,
 		return db.Session{}, environmentKeyCannotAccessSession()
 	}
 	switch access {
-	case sessionAccessRead, sessionAccessEventsRead, sessionAccessEventsSend:
+	case sessionAccessRead, sessionAccessReadCore, sessionAccessEventsRead, sessionAccessEventsSend:
 		return session, nil
 	default:
 		return db.Session{}, environmentKeyCannotManageSession()

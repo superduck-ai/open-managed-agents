@@ -859,7 +859,7 @@ func (h *Handler) addResourceRoute(w http.ResponseWriter, r *http.Request) error
 func (h *Handler) listResourcesRoute(w http.ResponseWriter, r *http.Request) error {
 	sessionID := chi.URLParam(r, "session_id")
 
-	session, err := h.authorizeSession(r, sessionID, sessionAccessRead)
+	session, err := h.authorizeSession(r, sessionID, sessionAccessReadCore)
 	if err != nil {
 		return err
 	}
@@ -875,7 +875,7 @@ func (h *Handler) listResourcesRoute(w http.ResponseWriter, r *http.Request) err
 func (h *Handler) retrieveResourceRoute(w http.ResponseWriter, r *http.Request) error {
 	sessionID := chi.URLParam(r, "session_id")
 	resourceID := chi.URLParam(r, "resource_id")
-	session, err := h.authorizeSession(r, sessionID, sessionAccessRead)
+	session, err := h.authorizeSession(r, sessionID, sessionAccessReadCore)
 	if err != nil {
 		return err
 	}
@@ -958,7 +958,7 @@ func (h *Handler) deleteResourceRoute(w http.ResponseWriter, r *http.Request) er
 func (h *Handler) listThreadsRoute(w http.ResponseWriter, r *http.Request) error {
 	sessionID := chi.URLParam(r, "session_id")
 
-	session, err := h.authorizeSession(r, sessionID, sessionAccessRead)
+	session, err := h.authorizeSession(r, sessionID, sessionAccessReadCore)
 	if err != nil {
 		return err
 	}
@@ -990,7 +990,7 @@ func (h *Handler) listThreadsRoute(w http.ResponseWriter, r *http.Request) error
 func (h *Handler) retrieveThreadRoute(w http.ResponseWriter, r *http.Request) error {
 	sessionID := chi.URLParam(r, "session_id")
 	threadID := chi.URLParam(r, "thread_id")
-	session, err := h.authorizeSession(r, sessionID, sessionAccessRead)
+	session, err := h.authorizeSession(r, sessionID, sessionAccessReadCore)
 	if err != nil {
 		return err
 	}
@@ -1015,7 +1015,7 @@ func (h *Handler) archiveThreadRoute(w http.ResponseWriter, r *http.Request) err
 	sessionID := chi.URLParam(r, "session_id")
 	threadID := chi.URLParam(r, "thread_id")
 
-	session, found, err := h.db.GetSession(r.Context(), principal.WorkspaceUUID, sessionID)
+	session, found, err := h.db.GetSessionCore(r.Context(), principal.WorkspaceUUID, sessionID)
 	if err != nil {
 		return mapSessionLoadError(err, sessionID)
 	}

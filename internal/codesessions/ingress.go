@@ -147,6 +147,13 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", err.Error()))
 		return
 	}
+	if record.LastInternalSequenceNum <= cursor {
+		httpapi.WriteJSON(w, http.StatusOK, map[string]any{
+			"data":        []any{},
+			"next_cursor": nil,
+		})
+		return
+	}
 	events, hasMore, err := h.service.eventPayloads.ListCodeSessionInternalEventsPage(r.Context(), db.ListCodeSessionInternalEventsPageParams{
 		WorkspaceUUID:         record.WorkspaceUUID,
 		CodeSessionUUID:       record.UUID,

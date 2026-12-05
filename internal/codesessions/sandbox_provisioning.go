@@ -208,14 +208,31 @@ func (h *Handler) extendSandboxForToolCall(ctx context.Context, scope db.Sandbox
 	_, _, _ = h.db.TransitionSandboxPhase(extendCtx, transition)
 }
 
-func (h *Handler) notifySandboxToolCallReady(sandboxUUID string) {
+func (h *Handler) notifySandboxToolCallReady(sandboxUUID string) bool {
 	if sandboxUUID == "" || h.service.sandboxProvisioner == nil {
-		return
+		return false
 	}
-	notifier, ok := h.service.sandboxProvisioner.(interface{ NotifySandboxToolCallReady(string) })
-	if ok {
+	if localNotifier, ok := h.service.sandboxProvisioner.(interface{ NotifySandboxToolCallReadyLocalFirst(string) bool }); ok {
+		return localNotifier.NotifySandboxToolCallReadyLocalFirst(sandboxUUID)
+	}
+	if notifier, ok := h.service.sandboxProvisioner.(interface{ NotifySandboxToolCallReady(string) }); ok {
 		notifier.NotifySandboxToolCallReady(sandboxUUID)
 	}
+	return false
+}
+
+func (h *Handler) scheduleDelayedToolCallReadyTouch(scope db.SandboxToolCallScope) {
+	if h.db == nil || scope.SandboxUUID == "" {
+		return
+	}
+	go func() {
+		timer := time.NewTimer(100 * time.Millisecond)
+		defer timer.Stop()
+		<-timer.C
+		touchCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = h.db.TouchSandboxToolCallReady(touchCtx, scope)
+	}()
 }
 
 func (h *Handler) scheduleSandboxQuiesceIfIdle(ctx context.Context, scope db.SandboxToolCallScope) {

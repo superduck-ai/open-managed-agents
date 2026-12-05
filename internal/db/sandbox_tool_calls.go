@@ -566,6 +566,25 @@ type SandboxClaimAuthResult struct {
 	SandboxState    string
 }
 
+func (d *DB) AuthenticateSandboxClaim(ctx context.Context, scope SandboxToolCallScope) (SandboxClaimAuthResult, error) {
+	row, err := NewSandboxToolCallMapper(d.mapperDB).AuthenticateClaim(ctx, scope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SandboxClaimAuthResult{}, ErrNotFound
+	}
+	if err != nil {
+		return SandboxClaimAuthResult{}, err
+	}
+	return SandboxClaimAuthResult{
+		CodeSessionUUID: row.CodeSessionUUID,
+		SandboxState:    row.SandboxState,
+	}, nil
+}
+
+func (d *DB) TouchSandboxToolCallReady(ctx context.Context, scope SandboxToolCallScope) error {
+	_, err := NewSandboxToolCallMapper(d.mapperDB).MarkReady(ctx, scope)
+	return err
+}
+
 func (d *DB) AuthenticateSandboxClaimAndTouchReady(ctx context.Context, scope SandboxToolCallScope) (SandboxClaimAuthResult, error) {
 	row, err := NewSandboxToolCallMapper(d.mapperDB).AuthenticateAndTouchReady(ctx, scope)
 	if errors.Is(err, sql.ErrNoRows) {

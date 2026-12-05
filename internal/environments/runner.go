@@ -427,7 +427,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	defer finishBackground(false)
 	ctx = preparationCtx
 
-	updateMetadataStage, applyUpdatedWork, err := r.prepareWorkMetadataUpdate(work, providerSandboxID, preparation != nil, reusedFromPool && existingLaunch != nil)
+	updateMetadataStage, applyUpdatedWork, err := r.prepareWorkMetadataUpdate(work, providerSandboxID, preparation != nil, existingLaunch != nil)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
@@ -449,7 +449,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
 	}
 
-	if !(reusedFromPool && existingLaunch != nil && work.State == "active") {
+	if !(existingLaunch != nil && work.State == "active" && r.cfg.EnvironmentRunner.AgentMode == "brain") {
 		if _, err := r.db.HeartbeatEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID, "", 60, formatTime); err != nil {
 			r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
 			return db.EnvironmentSandbox{}, time.Time{}, true, err

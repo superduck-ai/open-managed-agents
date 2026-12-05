@@ -169,7 +169,7 @@ func rcloneWaitAndCleanupCommand(timeout time.Duration) string {
 		maxChecks = 1
 	}
 	return fmt.Sprintf(
-		"if [ ! -f %s ]; then sleep 0.09; fi; i=0; while [ ! -f %s ]; do i=$((i+1)); if [ \"$i\" -gt %d ]; then exit %d; fi; sleep 0.002; done; rm -f %s || exit %d",
+		"if [ ! -f %s ]; then sleep 0.105; fi; i=0; while [ ! -f %s ]; do i=$((i+1)); if [ \"$i\" -gt %d ]; then exit %d; fi; sleep 0.002; done; rm -f %s || exit %d",
 		shellQuote(rcloneReadyPath),
 		shellQuote(rcloneReadyPath),
 		maxChecks,

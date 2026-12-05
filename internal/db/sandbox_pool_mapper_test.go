@@ -75,7 +75,7 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		wantID:            "SandboxPoolMapper.TransferLeaseBySandbox",
 		wantKind:          yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "oldSandboxUUID", "organizationUUID", "workspaceUUID", "newSandboxUUID", "oldSandboxUUID", "organizationUUID", "workspaceUUID", "organizationUUID", "workspaceUUID", "organizationUUID", "workspaceUUID"},
-		wantSQLFragments:  []string{"old_sbx AS MATERIALIZED", "stop_reason = 'pool_returning'", "leased_sandbox_uuid = new_sbx.uuid", "lease_count = pool.lease_count + 1", "stop_reason = 'pool_returned'", "pool_entry_uuid = moved_pool.uuid", "settled_old.prev_phase_state"},
+		wantSQLFragments:  []string{"old_sbx AS MATERIALIZED", "locked_pool AS MATERIALIZED", "handoff_clock AS MATERIALIZED", "stop_reason = 'pool_returning'", "leased_sandbox_uuid = handoff_clock.new_sandbox_uuid", "lease_count = pool.lease_count + 1", "stop_reason = 'pool_returned'", "pool_entry_uuid = moved_pool.uuid", "settled_old.prev_phase_state"},
 	})
 	peers := buildSandboxPoolMapperCountIdlePeersForEntry(yourbatis.DialectPostgres, "org-1", "ws-1", "entry-1")
 	assertMapperBuilderContract(t, mapperBuilderContract{
@@ -122,8 +122,8 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		bound:             pending,
 		wantID:            "SandboxPoolMapper.CountPendingCreatingForKey",
 		wantKind:          yourbatis.StatementSelect,
-		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template"},
-		wantSQLFragments:  []string{"state = 'creating'", "provider_sandbox_id IS NULL"},
+		wantArgumentNames: []string{"key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID", "key.Template", "key.OrganizationUUID", "key.WorkspaceUUID", "key.EnvironmentUUID"},
+		wantSQLFragments:  []string{"state = 'creating'", "provider_sandbox_id IS NULL", "FROM sessions", "archived_at IS NULL", "status IN ('running', 'rescheduling')", "LIMIT 2"},
 	})
 	orphaned := buildSandboxPoolMapperClaimOrphanedLeased(yourbatis.DialectPostgres, time.Now(), 50)
 	assertMapperBuilderContract(t, mapperBuilderContract{

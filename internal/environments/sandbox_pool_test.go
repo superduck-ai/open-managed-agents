@@ -36,8 +36,11 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 	cmd := sandboxSanitizeCommand()
 	for _, want := range []string{
 		"set -eu",
+		"load_pid1_exe",
 		"list_non_self_pids",
 		"wait_pids_gone",
+		"sleep 0.01",
+		"wait_pids_gone \"$pids\" 100",
 		"stop_pids_by_exe '*/environment-manager*' 1 0 || exit 11",
 		"list_stray_pids",
 		"readlink -f \"/proc/$pid/exe\"",
@@ -612,9 +615,64 @@ func TestCachedHasPendingDoesNotNegativeCache(t *testing.T) {
 	}
 }
 
+func TestNotifySandboxToolCallReadyLocalFirstSkipsNATSWhenLocalHit(t *testing.T) {
+	srv, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	if err != nil {
+		t.Fatalf("nats server: %v", err)
+	}
+	go srv.Start()
+	defer srv.Shutdown()
+	if !srv.ReadyForConnections(5 * time.Second) {
+		t.Fatal("nats did not become ready")
+	}
+	pubConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("nats connect pub: %v", err)
+	}
+	defer pubConn.Close()
+	subConn, err := nats.Connect(srv.ClientURL())
+	if err != nil {
+		t.Fatalf("nats connect sub: %v", err)
+	}
+	defer subConn.Close()
+
+	podA := &Runner{notifications: pubConn}
+	podB := &Runner{notifications: subConn}
+	localCh, unsubLocal := podA.toolCallReady.subscribe("sbx-local-hit")
+	defer unsubLocal()
+	remoteCh, unsubRemote := podB.subscribeSandboxToolCallReadyNATS(t.Context(), "sbx-local-hit")
+	defer unsubRemote()
+
+	if !podA.NotifySandboxToolCallReadyLocalFirst("sbx-local-hit") {
+		t.Fatal("expected local hit to return true")
+	}
+	select {
+	case <-localCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected local waiter wakeup")
+	}
+	_ = pubConn.Flush()
+	select {
+	case <-remoteCh:
+		t.Fatal("local hit must not publish redundant NATS message")
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	crossCh, unsubCross := podB.subscribeSandboxToolCallReadyNATS(t.Context(), "sbx-remote-hit")
+	defer unsubCross()
+	if podA.NotifySandboxToolCallReadyLocalFirst("sbx-remote-hit") {
+		t.Fatal("expected remote miss to return false")
+	}
+	select {
+	case <-crossCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected cross-pod NATS wakeup on local miss")
+	}
+}
+
 func TestEnvironmentManagerShellCommandWithStdinFileUnlinksPayload(t *testing.T) {
 	payloadPath := environmentManagerStartupPayloadPath("cse_abc/123")
-	if payloadPath != "/tmp/claude-code-sessions/cse_abc_123/startup.json" {
+	if payloadPath != "/tmp/oma-em-cse_abc_123.json" {
 		t.Fatalf("payloadPath = %q", payloadPath)
 	}
 	var cfg config.Config

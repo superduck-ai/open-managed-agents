@@ -271,6 +271,7 @@
             idle_running_ms = sbx.idle_running_ms + CASE WHEN settled.phase_state = 'idle_running' THEN settled.elapsed_ms ELSE 0 END,
             paused_ms = sbx.paused_ms + CASE WHEN settled.phase_state = 'paused' THEN settled.elapsed_ms ELSE 0 END,
             stopping_ms = sbx.stopping_ms + CASE WHEN settled.phase_state = 'stopping' THEN settled.elapsed_ms ELSE 0 END,
+            tool_call_ready_at = COALESCE(sbx.tool_call_ready_at, settled.ts),
             lease_expires_at = CASE WHEN settled.removal_reason IS NOT NULL THEN CAST(NULL AS timestamptz) ELSE CAST(#{params.LeaseExpiresAt} AS timestamptz) END,
             updated_at = settled.ts
         FROM settled

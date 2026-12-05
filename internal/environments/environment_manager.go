@@ -241,7 +241,7 @@ func environmentManagerShellCommandWithOptions(codeSessionID string, cfg config.
 
 func environmentManagerStartupPayloadPath(codeSessionID string) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
-	return path.Join("/tmp/claude-code-sessions", safeSessionID, "startup.json")
+	return path.Join("/tmp", "oma-em-"+safeSessionID+".json")
 }
 
 func environmentManagerShellCommandWithStdinFile(codeSessionID string, cfg config.Config, skipGitConfig bool, stdinFilePath string) string {

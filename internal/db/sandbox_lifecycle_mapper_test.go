@@ -167,7 +167,7 @@ func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
 			wantID:            "EnvironmentSandboxMapper.MarkRunningAtomic",
 			wantKind:          yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ExternalID", "params.WorkspaceUUID", "params.ExternalID", "params.ProviderSandboxID", "params.ProviderSandboxID", "params.ProviderSandboxID", "params.InitialPhase", "params.LeaseExpiresAt"},
-			wantSQLFragments:  []string{"owner_session AS MATERIALIZED", "FOR SHARE OF s", "updated_work AS", "provider_sandbox_id", "'session_deleted'", "'session_archived'", "pool_returned", "prev_phase_state"},
+			wantSQLFragments:  []string{"owner_session AS MATERIALIZED", "FOR SHARE OF s", "updated_work AS", "provider_sandbox_id", "tool_call_ready_at = COALESCE(sbx.tool_call_ready_at, settled.ts)", "'session_deleted'", "'session_archived'", "pool_returned", "prev_phase_state"},
 		}},
 		{"begin pool return atomic", mapperBuilderContract{
 			statement:         environmentSandboxMapperBeginPoolReturnAtomicStatement,

@@ -177,19 +177,43 @@
               AND state = 'creating'
             FOR UPDATE
         ),
+        locked_pool AS MATERIALIZED (
+            SELECT
+                pool.uuid AS pool_uuid,
+                old_sbx.uuid AS old_sandbox_uuid,
+                old_sbx.phase_state,
+                old_sbx.phase_started_at,
+                new_sbx.uuid AS new_sandbox_uuid
+            FROM environment_sandbox_pool pool
+            JOIN old_sbx
+              ON pool.organization_uuid = #{organizationUUID}
+             AND pool.workspace_uuid = #{workspaceUUID}
+             AND pool.uuid = old_sbx.pool_entry_uuid
+             AND pool.leased_sandbox_uuid = old_sbx.uuid
+             AND pool.state = 'leased'
+            JOIN new_sbx ON TRUE
+            FOR UPDATE OF pool
+        ),
+        handoff_clock AS MATERIALIZED (
+            SELECT
+                locked_pool.pool_uuid,
+                locked_pool.old_sandbox_uuid,
+                locked_pool.new_sandbox_uuid,
+                locked_pool.phase_state,
+                clk.ts AS ts,
+                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_pool.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
+            FROM locked_pool
+            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+        ),
         moved_pool AS (
             UPDATE environment_sandbox_pool pool
             SET state = 'leased',
-                leased_sandbox_uuid = new_sbx.uuid,
+                leased_sandbox_uuid = handoff_clock.new_sandbox_uuid,
                 lease_count = pool.lease_count + 1,
-                last_leased_at = clock_timestamp(),
-                updated_at = clock_timestamp()
-            FROM old_sbx, new_sbx
-            WHERE pool.organization_uuid = #{organizationUUID}
-              AND pool.workspace_uuid = #{workspaceUUID}
-              AND pool.uuid = old_sbx.pool_entry_uuid
-              AND pool.leased_sandbox_uuid = old_sbx.uuid
-              AND pool.state = 'leased'
+                last_leased_at = handoff_clock.ts,
+                updated_at = handoff_clock.ts
+            FROM handoff_clock
+            WHERE pool.uuid = handoff_clock.pool_uuid
             RETURNING
                 pool.uuid,
                 pool.organization_uuid,
@@ -206,16 +230,6 @@
                 pool.created_at,
                 pool.updated_at,
                 pool.destroyed_at
-        ),
-        handoff_clock AS MATERIALIZED (
-            SELECT
-                old_sbx.uuid,
-                old_sbx.phase_state,
-                clk.ts AS ts,
-                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - old_sbx.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
-            FROM old_sbx
-            JOIN moved_pool ON TRUE
-            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
         ),
         settled_old AS (
             UPDATE environment_sandboxes sbx
@@ -235,7 +249,7 @@
             FROM handoff_clock
             WHERE sbx.organization_uuid = #{organizationUUID}
               AND sbx.workspace_uuid = #{workspaceUUID}
-              AND sbx.uuid = handoff_clock.uuid
+              AND sbx.uuid = handoff_clock.old_sandbox_uuid
             RETURNING
                 handoff_clock.phase_state AS prev_phase_state,
                 handoff_clock.elapsed_ms AS phase_elapsed_ms,
@@ -475,14 +489,32 @@
     </select>
 
     <select id="CountPendingCreatingForKey" result="scalar" resultType="int64">
-        SELECT count(*) AS total
-        FROM environment_sandboxes
-        WHERE organization_uuid = #{key.OrganizationUUID}
-          AND workspace_uuid = #{key.WorkspaceUUID}
-          AND environment_uuid = #{key.EnvironmentUUID}
-          AND template = #{key.Template}
-          AND state = 'creating'
-          AND provider_sandbox_id IS NULL
+        SELECT CASE
+            WHEN EXISTS (
+                SELECT 1
+                FROM environment_sandboxes
+                WHERE organization_uuid = #{key.OrganizationUUID}
+                  AND workspace_uuid = #{key.WorkspaceUUID}
+                  AND environment_uuid = #{key.EnvironmentUUID}
+                  AND template = #{key.Template}
+                  AND state = 'creating'
+                  AND provider_sandbox_id IS NULL
+            ) OR (
+                SELECT count(*)
+                FROM (
+                    SELECT 1
+                    FROM sessions
+                    WHERE organization_uuid = #{key.OrganizationUUID}
+                      AND workspace_uuid = #{key.WorkspaceUUID}
+                      AND environment_uuid = #{key.EnvironmentUUID}
+                      AND deleted_at IS NULL
+                      AND archived_at IS NULL
+                      AND status IN ('running', 'rescheduling')
+                    LIMIT 2
+                ) active_sessions
+            ) &gt; 1 THEN CAST(1 AS bigint)
+            ELSE CAST(0 AS bigint)
+        END AS total
     </select>
 
     <select id="FindStealablePausedSandbox" result="optional" resultType="string">

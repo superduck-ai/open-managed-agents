@@ -24,6 +24,18 @@ func TestSandboxToolCallMapperAuthenticateAndTouchReadyContract(t *testing.T) {
 		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.SandboxUUID", "scope.OrganizationUUID", "scope.WorkspaceUUID"},
 		wantSQLFragments:  []string{"matched AS MATERIALIZED", "sandbox.state IN ('creating', 'running')", "matched.tool_call_ready_at IS NULL", "matched.code_session_uuid", "matched.sandbox_state"},
 	})
+	readOnly := buildSandboxToolCallMapperAuthenticateClaim(yourbatis.DialectPostgres, scope)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxToolCallMapperAuthenticateClaimStatement,
+		bound:             readOnly,
+		wantID:            "SandboxToolCallMapper.AuthenticateClaim",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.SandboxUUID"},
+		wantSQLFragments:  []string{"cs.uuid AS code_session_uuid", "sandbox.state AS sandbox_state", "sandbox.state IN ('creating', 'running')", "LIMIT 1"},
+	})
+	if containsMapperSQL(readOnly.SQL, "UPDATE ") {
+		t.Fatalf("AuthenticateClaim must remain read-only: %s", readOnly.SQL)
+	}
 }
 
 func TestSandboxToolCallOAuthWaitKeepsLeaseAndCancellation(t *testing.T) {

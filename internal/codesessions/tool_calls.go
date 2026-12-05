@@ -277,7 +277,16 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
-	claims, authResult, err := h.service.authenticateSandboxClaim(r.Context(), auth.ExtractAPIKey(r))
+	var (
+		claims     SessionCredentialClaims
+		authResult db.SandboxClaimAuthResult
+		err        error
+	)
+	if h.toolCallNotifications != nil {
+		claims, authResult, err = h.service.authenticateSandboxClaimReadOnly(r.Context(), auth.ExtractAPIKey(r))
+	} else {
+		claims, authResult, err = h.service.authenticateSandboxClaim(r.Context(), auth.ExtractAPIKey(r))
+	}
 	if err != nil {
 		h.errorAdapter.Write(w, r, toolCallAuthenticationError(err))
 		return
@@ -315,7 +324,10 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	var onSubscribed func()
 	if authResult.SandboxState == "creating" {
 		onSubscribed = func() {
-			h.notifySandboxToolCallReady(scope.SandboxUUID)
+			deliveredLocally := h.notifySandboxToolCallReady(scope.SandboxUUID)
+			if h.toolCallNotifications != nil && !deliveredLocally {
+				h.scheduleDelayedToolCallReadyTouch(scope)
+			}
 		}
 	}
 	next, closeWait := h.toolCallWakeWithAbortInitialCheckAndHook(streamCtx, []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"}, abortSubjects, wait, initialCheck, onSubscribed)

@@ -48,6 +48,7 @@ type sandboxClaimAuthRow struct {
 }
 
 type SandboxToolCallMapper interface {
+	AuthenticateClaim(ctx context.Context, scope SandboxToolCallScope) (sandboxClaimAuthRow, error)
 	AuthenticateAndTouchReady(ctx context.Context, scope SandboxToolCallScope) (sandboxClaimAuthRow, error)
 	LockParent(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	LockCode(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)

@@ -36,6 +36,9 @@ func TestMarkEnvironmentSandboxRunningWithPhaseZeroIdleLeakPostgres(t *testing.T
 	if attr.LeaseExpiresAt == nil || attr.LeaseExpiresAt.Sub(leaseExp).Abs() > time.Second {
 		t.Fatalf("lease_expires_at = %v, want ~%v", attr.LeaseExpiresAt, leaseExp)
 	}
+	if ready, err := store.IsSandboxToolCallReady(ctx, claimTestOrganization, claimTestWorkspace, sandboxUUID); err != nil || !ready {
+		t.Fatalf("IsSandboxToolCallReady after MarkRunningAtomic = (%t, %v), want (true, nil)", ready, err)
+	}
 }
 
 func TestClaimOrphanedLeasedPooledSandboxesPostgres(t *testing.T) {
@@ -327,5 +330,43 @@ func TestBeginPoolReturnAtomicPortServingAndIdleSplitPostgres(t *testing.T) {
 	}
 	if delta.IdleRunningMS < 5000 || delta.IdleRunningMS > 7000 || delta.PausedMS < 3000 || delta.PausedMS > 5000 {
 		t.Fatalf("unexpected idle/paused split delta = %+v", delta)
+	}
+}
+
+func TestCountPendingCreatingSandboxesForKeyDetectsMultiSessionConcurrencyPostgres(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	envUUID := "53000000-0000-0000-0000-000000000003"
+	key := SandboxPoolKey{
+		OrganizationUUID:  claimTestOrganization,
+		WorkspaceUUID:     claimTestWorkspace,
+		EnvironmentUUID:   envUUID,
+		Template:          "tpl_pending_conc",
+		NetworkPolicyHash: "net_pending_conc",
+	}
+
+	firstCode := seedClaimCodeSession(t, ctx, database, 261, "claim", "running")
+	got, err := store.CountPendingCreatingSandboxesForKey(ctx, key)
+	if err != nil || got != 0 {
+		t.Fatalf("single active session count = (%d, %v), want (0, nil)", got, err)
+	}
+
+	secondCode := seedClaimCodeSession(t, ctx, database, 262, "claim", "running")
+	got, err = store.CountPendingCreatingSandboxesForKey(ctx, key)
+	if err != nil || got != 1 {
+		t.Fatalf("two active sessions count = (%d, %v), want (1, nil)", got, err)
+	}
+
+	execClaimTest(t, ctx, database, `UPDATE sessions SET status = 'idle' WHERE uuid = (SELECT session_uuid FROM code_sessions WHERE external_id = $1)`, secondCode)
+	got, err = store.CountPendingCreatingSandboxesForKey(ctx, key)
+	if err != nil || got != 0 {
+		t.Fatalf("after second session idle count = (%d, %v), want (0, nil)", got, err)
+	}
+
+	workUUID, pendingSbxUUID := uuid.NewString(), uuid.NewString()
+	execClaimTest(t, ctx, database, `INSERT INTO environment_work(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,state) SELECT $1,'work_pending_1',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,'active' FROM code_sessions WHERE external_id=$2`, workUUID, firstCode)
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,work_uuid,work_external_id,provider,template,state,phase_state) SELECT $1,'envsbx_pending_1',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,$2,'work_pending_1','e2b','tpl_pending_conc','creating','preparing' FROM code_sessions WHERE external_id=$3`, pendingSbxUUID, workUUID, firstCode)
+	got, err = store.CountPendingCreatingSandboxesForKey(ctx, key)
+	if err != nil || got != 1 {
+		t.Fatalf("pending creating sandbox count = (%d, %v), want (1, nil)", got, err)
 	}
 }

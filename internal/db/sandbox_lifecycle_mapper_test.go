@@ -166,8 +166,8 @@ func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
 			}),
 			wantID:            "EnvironmentSandboxMapper.MarkRunningAtomic",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ExternalID", "params.WorkspaceUUID", "params.ExternalID", "params.ProviderSandboxID", "params.InitialPhase", "params.LeaseExpiresAt"},
-			wantSQLFragments:  []string{"owner_session AS MATERIALIZED", "FOR SHARE OF s", "'session_deleted'", "'session_archived'", "pool_returned", "prev_phase_state"},
+			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ExternalID", "params.WorkspaceUUID", "params.ExternalID", "params.ProviderSandboxID", "params.ProviderSandboxID", "params.ProviderSandboxID", "params.InitialPhase", "params.LeaseExpiresAt"},
+			wantSQLFragments:  []string{"owner_session AS MATERIALIZED", "FOR SHARE OF s", "updated_work AS", "provider_sandbox_id", "'session_deleted'", "'session_archived'", "pool_returned", "prev_phase_state"},
 		}},
 		{"begin pool return atomic", mapperBuilderContract{
 			statement:         environmentSandboxMapperBeginPoolReturnAtomicStatement,
@@ -182,8 +182,8 @@ func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
 			bound:             buildSandboxPoolMapperRetractAndReleaseBySandbox(yourbatis.DialectPostgres, "org", "ws", "sbx"),
 			wantID:            "SandboxPoolMapper.RetractAndReleaseBySandbox",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"locked_cs AS MATERIALIZED", "FOR NO KEY UPDATE OF cs", "clock_timestamp()", "stop_reason = 'pool_returned'", "state = 'idle_paused'", "AS idle_count"},
+			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID"},
+			wantSQLFragments:  []string{"locked_sbx AS MATERIALIZED", "stop_reason = 'pool_returning'", "clock_timestamp()", "stop_reason = 'pool_returned'", "state = 'idle_paused'", "AS idle_count"},
 		}},
 		{"update phase with provider sandbox id", mapperBuilderContract{
 			statement: environmentSandboxMapperUpdatePhaseStatement,

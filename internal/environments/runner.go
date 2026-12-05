@@ -427,7 +427,7 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	defer finishBackground(false)
 	ctx = preparationCtx
 
-	updateMetadataStage, applyUpdatedWork, err := r.prepareWorkMetadataUpdate(work, providerSandboxID, preparation != nil)
+	updateMetadataStage, applyUpdatedWork, err := r.prepareWorkMetadataUpdate(work, providerSandboxID, preparation != nil, reusedFromPool && existingLaunch != nil)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
 		return db.EnvironmentSandbox{}, time.Time{}, true, err
@@ -496,8 +496,8 @@ func (r *Runner) createEnvironmentSandboxWithResult(ctx context.Context, run *ru
 	return record, time.Time{}, true, nil
 }
 
-func (r *Runner) prepareWorkMetadataUpdate(work *db.EnvironmentWork, providerSandboxID string, hasPreparation bool) (func(context.Context) error, func(), error) {
-	if strings.TrimSpace(providerSandboxID) == "" && !hasPreparation {
+func (r *Runner) prepareWorkMetadataUpdate(work *db.EnvironmentWork, providerSandboxID string, hasPreparation, reusedWithLaunch bool) (func(context.Context) error, func(), error) {
+	if (reusedWithLaunch && r.cfg.EnvironmentRunner.AgentMode == "brain") || (strings.TrimSpace(providerSandboxID) == "" && !hasPreparation) {
 		return nil, func() {}, nil
 	}
 	nextWorkMetadata := work.Metadata
@@ -574,8 +574,20 @@ func (r *Runner) startPrelaunchedEnvironmentManager(stageCtx, runtimeCtx context
 		return nil
 	}
 	managerCtx := trace.ContextWithSpan(runtimeCtx, trace.SpanFromContext(stageCtx))
+	if len(prestartLaunch.Manager.Payload) > 0 {
+		payloadPath := environmentManagerStartupPayloadPath(prestartLaunch.CodeSessionID)
+		if err := r.provider.WriteFile(stageCtx, providerSandboxID, payloadPath, prestartLaunch.Manager.Payload); err != nil {
+			return r.logManagedAgentRuntimeStageFailure(stageCtx, "environment_manager_start", errEnvironmentManagerStart, err)
+		}
+		managerCommand := environmentManagerShellCommandWithStdinFile(prestartLaunch.CodeSessionID, r.cfg, skipGitConfig, payloadPath)
+		if err := r.provider.StartBackgroundCommand(managerCtx, providerSandboxID, managerCommand, nil); err != nil {
+			_ = r.runSandboxCommand(stageCtx, providerSandboxID, "rm -f "+shellQuote(payloadPath), rcloneCommandGraceTimeout)
+			return r.logManagedAgentRuntimeStageFailure(stageCtx, "environment_manager_start", errEnvironmentManagerStart, err)
+		}
+		return nil
+	}
 	managerCommand := environmentManagerShellCommandWithOptions(prestartLaunch.CodeSessionID, r.cfg, skipGitConfig)
-	if err := r.provider.StartBackgroundCommand(managerCtx, providerSandboxID, managerCommand, prestartLaunch.Manager.Payload); err != nil {
+	if err := r.provider.StartBackgroundCommand(managerCtx, providerSandboxID, managerCommand, nil); err != nil {
 		return r.logManagedAgentRuntimeStageFailure(stageCtx, "environment_manager_start", errEnvironmentManagerStart, err)
 	}
 	return nil

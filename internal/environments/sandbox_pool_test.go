@@ -12,6 +12,7 @@ import (
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 )
@@ -37,14 +38,15 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 		"set -eu",
 		"list_non_self_pids",
 		"wait_pids_gone",
-		"stop_pids_by_exe '*/environment-manager*' 1 2 || exit 11",
+		"stop_pids_by_exe '*/environment-manager*' 1 0 || exit 11",
 		"list_stray_pids",
 		"readlink -f \"/proc/$pid/exe\"",
 		"sync -f \"$mp\"",
 		"mountpoint -q",
 		"fusermount -u",
+		"umount \"$@\"",
 		"umount \"$target\"",
-		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15",
+		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 0 || exit 15",
 		"/home/user /tmp /var/tmp /dev/shm",
 		poolBaselineFilePath,
 	} {
@@ -64,8 +66,8 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 		}
 	}
 	syncIdx := strings.Index(cmd, "sync_writable_mounts\n")
-	unmountVerifyIdx := strings.Index(cmd, "if grep -q ' fuse.rclone' /proc/mounts")
-	rcloneKillIdx := strings.Index(cmd, "stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1")
+	unmountVerifyIdx := strings.Index(cmd, "if has_rclone_mount; then")
+	rcloneKillIdx := strings.Index(cmd, "stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 0")
 	if syncIdx >= unmountVerifyIdx || unmountVerifyIdx >= rcloneKillIdx {
 		t.Fatalf("sanitize order must be sync_writable_mounts -> mount verify -> rclone stop: %s", cmd)
 	}
@@ -607,5 +609,28 @@ func TestCachedHasPendingDoesNotNegativeCache(t *testing.T) {
 	}
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("countPending calls = %d, want 2", got)
+	}
+}
+
+func TestEnvironmentManagerShellCommandWithStdinFileUnlinksPayload(t *testing.T) {
+	payloadPath := environmentManagerStartupPayloadPath("cse_abc/123")
+	if payloadPath != "/tmp/claude-code-sessions/cse_abc_123/startup.json" {
+		t.Fatalf("payloadPath = %q", payloadPath)
+	}
+	var cfg config.Config
+	cfg.EnvironmentRunner.AgentMode = "brain"
+	cmd := environmentManagerShellCommandWithStdinFile("cse_abc", cfg, true, payloadPath)
+	for _, want := range []string{
+		"chmod 0600 '" + payloadPath + "'",
+		"exec 3< '" + payloadPath + "'",
+		"rm -f '" + payloadPath + "'",
+		"<&3 3<&-",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("command missing %q:\n%s", want, cmd)
+		}
+	}
+	if strings.Contains(cmd, "secret-token") {
+		t.Fatalf("command must not embed payload secrets: %s", cmd)
 	}
 }

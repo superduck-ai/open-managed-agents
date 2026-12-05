@@ -28,6 +28,10 @@ func (h *Handler) toolCallWakeWithAbort(ctx context.Context, wakeSubjects, abort
 }
 
 func (h *Handler) toolCallWakeWithAbortAndInitialCheck(ctx context.Context, wakeSubjects, abortSubjects []string, wait, initialCheck time.Duration) (func() (bool, bool), func()) {
+	return h.toolCallWakeWithAbortInitialCheckAndHook(ctx, wakeSubjects, abortSubjects, wait, initialCheck, nil)
+}
+
+func (h *Handler) toolCallWakeWithAbortInitialCheckAndHook(ctx context.Context, wakeSubjects, abortSubjects []string, wait, initialCheck time.Duration, onSubscribed func()) (func() (bool, bool), func()) {
 	wake := make(chan struct{}, 1)
 	abort := make(chan struct{}, 1)
 	var subscriptions []*nats.Subscription
@@ -47,11 +51,16 @@ func (h *Handler) toolCallWakeWithAbortAndInitialCheck(ctx context.Context, wake
 		}
 		subscribeTo(wakeSubjects, wake)
 		subscribeTo(abortSubjects, abort)
+		if onSubscribed != nil {
+			onSubscribed()
+		}
 		if len(subscriptions) > 0 {
 			flushCtx, cancel := context.WithTimeout(ctx, toolCallWakeFlushTimeout)
 			_ = h.toolCallNotifications.FlushWithContext(flushCtx)
 			cancel()
 		}
+	} else if onSubscribed != nil {
+		onSubscribed()
 	}
 	timer := time.NewTimer(wait)
 	var initialTimer *time.Timer

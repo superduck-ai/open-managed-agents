@@ -161,32 +161,41 @@ func writePoolBaselineCommand() string {
 func sandboxSanitizeCommand() string {
 	return "set -eu\n" +
 		"pid1_exe=$(readlink -f /proc/1/exe 2>/dev/null || true)\n" +
+		"baseline_pid=\"\"\n" +
+		"clean_bg_pid=\"\"\n" +
+		"build_keep_pids() {\n" +
+		"  keep_pids=\" 1 \"\n" +
+		"  cur=$$\n" +
+		"  while [ -n \"$cur\" ] && [ \"$cur\" -gt 1 ]; do\n" +
+		"    case \"$keep_pids\" in *\" $cur \"*) break ;; esac\n" +
+		"    keep_pids=\"$keep_pids$cur \"\n" +
+		"    IFS= read -r stat_line < \"/proc/$cur/stat\" 2>/dev/null || break\n" +
+		"    rest=${stat_line##*') '}\n" +
+		"    set -- $rest\n" +
+		"    cur=${2:-0}\n" +
+		"  done\n" +
+		"}\n" +
 		"list_non_self_pids() {\n" +
-		"  ps -eo pid=,ppid=,args= | awk -v self=\"$$\" '\n" +
-		"    { pid=$1; ppid[pid]=$2; $1=\"\"; $2=\"\"; cmd[pid]=$0 }\n" +
-		"    END {\n" +
-		"      keep[1]=1; cur=self;\n" +
-		"      while (cur > 1 && !(cur in keep)) { keep[cur]=1; cur=ppid[cur] }\n" +
-		"      desc[self]=1; changed=1;\n" +
-		"      while (changed) {\n" +
-		"        changed=0;\n" +
-		"        for (p in ppid) {\n" +
-		"          if (!(p in desc) && (ppid[p] in desc)) { desc[p]=1; changed=1 }\n" +
-		"        }\n" +
-		"      }\n" +
-		"      for (p in ppid) {\n" +
-		"        if ((p in keep) || (p in desc)) continue;\n" +
-		"        if (cmd[p] ~ /^[[:space:]]*\\[/ ) continue;\n" +
-		"        print p;\n" +
-		"      }\n" +
-		"    }'\n" +
+		"  build_keep_pids\n" +
+		"  for d in /proc/[0-9]*; do\n" +
+		"    p=${d#/proc/}\n" +
+		"    case \"$keep_pids\" in *\" $p \"*) continue ;; esac\n" +
+		"    IFS= read -r stat_line < \"$d/stat\" 2>/dev/null || continue\n" +
+		"    rest=${stat_line##*') '}\n" +
+		"    set -- $rest\n" +
+		"    pp=${2:-0}\n" +
+		"    if [ \"$pp\" = \"2\" ] || [ \"$p\" = \"2\" ] || [ \"$pp\" = \"$$\" ]; then continue; fi\n" +
+		"    if [ -n \"$baseline_pid\" ] && { [ \"$p\" = \"$baseline_pid\" ] || [ \"$pp\" = \"$baseline_pid\" ]; }; then continue; fi\n" +
+		"    if [ -n \"$clean_bg_pid\" ] && { [ \"$p\" = \"$clean_bg_pid\" ] || [ \"$pp\" = \"$clean_bg_pid\" ]; }; then continue; fi\n" +
+		"    printf '%s\\n' \"$p\"\n" +
+		"  done\n" +
 		"}\n" +
 		"wait_pids_gone() {\n" +
 		"  pids=\"$1\"\n" +
 		"  tries=\"$2\"\n" +
-		"  i=0\n" +
-		"  while [ \"$i\" -lt \"$tries\" ]; do\n" +
-		"    i=$((i+1))\n" +
+		"  spin=0\n" +
+		"  while [ \"$spin\" -lt 15 ]; do\n" +
+		"    spin=$((spin+1))\n" +
 		"    alive=\"\"\n" +
 		"    for p in $pids; do\n" +
 		"      if [ -d \"/proc/$p\" ]; then\n" +
@@ -195,7 +204,19 @@ func sandboxSanitizeCommand() string {
 		"    done\n" +
 		"    [ -n \"$alive\" ] || return 0\n" +
 		"    pids=\"$alive\"\n" +
+		"  done\n" +
+		"  i=0\n" +
+		"  while [ \"$i\" -lt \"$tries\" ]; do\n" +
+		"    i=$((i+1))\n" +
 		"    sleep 0.002\n" +
+		"    alive=\"\"\n" +
+		"    for p in $pids; do\n" +
+		"      if [ -d \"/proc/$p\" ]; then\n" +
+		"        alive=\"$alive $p\"\n" +
+		"      fi\n" +
+		"    done\n" +
+		"    [ -n \"$alive\" ] || return 0\n" +
+		"    pids=\"$alive\"\n" +
 		"  done\n" +
 		"  return 1\n" +
 		"}\n" +
@@ -248,12 +269,11 @@ func sandboxSanitizeCommand() string {
 		"  fi\n" +
 		"  return 1\n" +
 		"}\n" +
-		"baseline_pid=\"\"\n" +
 		"if [ -f " + poolBaselineFilePath + " ]; then\n" +
 		"  ( expected=$(cat " + poolBaselineFilePath + "); actual=$(" + poolBaselineDigestSnippet() + "); [ \"$actual\" = \"$expected\" ] ) &\n" +
 		"  baseline_pid=$!\n" +
 		"fi\n" +
-		"stop_pids_by_exe '*/environment-manager*' 1 2 || exit 11\n" +
+		"stop_pids_by_exe '*/environment-manager*' 1 0 || exit 11\n" +
 		"list_stray_pids() {\n" +
 		"  if [ \"${1:-}\" = \"cached\" ]; then\n" +
 		"    printf '%s' \"$cached_stray_pids\"\n" +
@@ -270,19 +290,29 @@ func sandboxSanitizeCommand() string {
 		"stray=$(list_stray_pids cached)\n" +
 		"if [ -n \"$stray\" ]; then\n" +
 		"  kill -TERM $stray 2>/dev/null || true\n" +
-		"  if ! wait_pids_gone \"$stray\" 2; then\n" +
+		"  if ! wait_pids_gone \"$stray\" 1; then\n" +
 		"    kill -KILL $stray 2>/dev/null || true\n" +
 		"    wait_pids_gone \"$stray\" 10 || true\n" +
 		"  fi\n" +
 		"  if [ -n \"$(list_stray_pids)\" ]; then exit 12; fi\n" +
 		"fi\n" +
-		"clean_bg_pid=\"\"\n" +
 		"(\n" +
-		"  mkdir -p /home/user /var/tmp /dev/shm\n" +
-		"  (\n" +
-		"    rm -rf /root/.claude/MEMORY.md /root/.cache /root/.npm /root/.pip /root/.local /root/.cargo /root/.gem /root/go\n" +
-		"    find /tmp -mindepth 1 -maxdepth 1 ! -name 'rclone-mounts' ! -name 'rclone-mount-config.json' -exec rm -rf -- {} +\n" +
-		"  ) &\n" +
+		"  clean_dir_except() {\n" +
+		"    dir=\"$1\"; keep=\"$2\"; keep2=\"${3:-}\"\n" +
+		"    [ -d \"$dir\" ] || return 0\n" +
+		"    set --\n" +
+		"    for item in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do\n" +
+		"      [ -e \"$item\" ] || [ -L \"$item\" ] || continue\n" +
+		"      name=${item##*/}\n" +
+		"      if [ -n \"$keep\" ] && [ \"$name\" = \"$keep\" ]; then continue; fi\n" +
+		"      if [ -n \"$keep2\" ] && [ \"$name\" = \"$keep2\" ]; then continue; fi\n" +
+		"      set -- \"$@\" \"$item\"\n" +
+		"    done\n" +
+		"    [ \"$#\" -eq 0 ] || rm -rf -- \"$@\"\n" +
+		"  }\n" +
+		"  rm -rf /root/.claude/MEMORY.md /root/.cache /root/.npm /root/.pip /root/.local /root/.cargo /root/.gem /root/go &\n" +
+		"  p_root=$!\n" +
+		"  clean_dir_except /tmp rclone-mounts rclone-mount-config.json &\n" +
 		"  p_tmp=$!\n" +
 		"  py_ro=0\n" +
 		"  if [ -d " + poolReadonlyPythonPath + " ]; then\n" +
@@ -293,15 +323,6 @@ func sandboxSanitizeCommand() string {
 		"    done < /proc/mounts\n" +
 		"  fi\n" +
 		"  if [ \"$py_ro\" = \"1\" ]; then\n" +
-		"    clean_dir_except() {\n" +
-		"      dir=\"$1\"; keep=\"$2\"\n" +
-		"      [ -d \"$dir\" ] || return 0\n" +
-		"      for item in \"$dir\"/* \"$dir\"/.[!.]* \"$dir\"/..?*; do\n" +
-		"        [ -e \"$item\" ] || [ -L \"$item\" ] || continue\n" +
-		"        [ \"${item##*/}\" = \"$keep\" ] && continue\n" +
-		"        rm -rf -- \"$item\"\n" +
-		"      done\n" +
-		"    }\n" +
 		"    clean_dir_except /home/user/.local share\n" +
 		"    clean_dir_except /home/user/.local/share oma\n" +
 		"    clean_dir_except /home/user/.local/share/oma python\n" +
@@ -313,8 +334,10 @@ func sandboxSanitizeCommand() string {
 		"      rm -rf /home/user/.local\n" +
 		"    fi\n" +
 		"  fi\n" +
-		"  find /home/user /var/tmp /dev/shm -mindepth 1 -maxdepth 1 ! -path /home/user/.local -exec rm -rf -- {} +\n" +
-		"  wait \"$p_tmp\"\n" +
+		"  clean_dir_except /home/user .local\n" +
+		"  clean_dir_except /var/tmp \"\"\n" +
+		"  clean_dir_except /dev/shm \"\"\n" +
+		"  wait \"$p_root\" \"$p_tmp\"\n" +
 		") &\n" +
 		"clean_bg_pid=$!\n" +
 		"sync_writable_mounts() {\n" +
@@ -356,32 +379,46 @@ func sandboxSanitizeCommand() string {
 		"  printf 'unmount_strict failed: %s\\n' \"$target\" >&2\n" +
 		"  return 1\n" +
 		"}\n" +
-		"unmount_pids=\"\"\n" +
+		"has_rclone_mount() {\n" +
+		"  while read -r _ _ fstype _; do\n" +
+		"    case \"$fstype\" in fuse.rclone*) return 0 ;; esac\n" +
+		"  done < /proc/mounts\n" +
+		"  return 1\n" +
+		"}\n" +
+		"set --\n" +
 		"while read -r _ mp fstype _; do\n" +
 		"  case \"$fstype\" in\n" +
-		"    fuse.rclone*)\n" +
-		"      unmount_strict \"$mp\" &\n" +
-		"      unmount_pids=\"$unmount_pids $!\"\n" +
-		"      ;;\n" +
+		"    fuse.rclone*) set -- \"$@\" \"$mp\" ;;\n" +
 		"  esac\n" +
 		"done < /proc/mounts\n" +
-		"for upid in $unmount_pids; do\n" +
-		"  wait \"$upid\" || exit 13\n" +
-		"done\n" +
-		"if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then\n" +
+		"if [ \"$#\" -gt 0 ]; then\n" +
+		"  if ! umount \"$@\" 2>/dev/null; then\n" +
+		"    unmount_pids=\"\"\n" +
+		"    for mp in \"$@\"; do\n" +
+		"      unmount_strict \"$mp\" &\n" +
+		"      unmount_pids=\"$unmount_pids $!\"\n" +
+		"    done\n" +
+		"    for upid in $unmount_pids; do\n" +
+		"      wait \"$upid\" || exit 13\n" +
+		"    done\n" +
+		"  fi\n" +
+		"fi\n" +
+		"if has_rclone_mount; then\n" +
 		"  while read -r _ mp fstype _; do\n" +
 		"    case \"$fstype\" in fuse.rclone*) unmount_strict \"$mp\" || exit 14 ;; esac\n" +
 		"  done < /proc/mounts\n" +
-		"  if grep -q ' fuse.rclone' /proc/mounts 2>/dev/null; then exit 16; fi\n" +
+		"  if has_rclone_mount; then exit 16; fi\n" +
 		"fi\n" +
-		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 1 || exit 15\n" +
+		"stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 0 || exit 15\n" +
 		"rm -rf /tmp/rclone-mounts /tmp/rclone-mount-config.json &\n" +
 		"rm_rclone_pid=$!\n" +
 		"mkdir -p /home/user /tmp /var/tmp /dev/shm /root/.claude/skills\n" +
+		"set --\n" +
 		"for item in /root/.claude/skills/* /root/.claude/skills/.[!.]* /root/.claude/skills/..?*; do\n" +
 		"  [ -e \"$item\" ] || [ -L \"$item\" ] || continue\n" +
-		"  rm -rf -- \"$item\"\n" +
+		"  set -- \"$@\" \"$item\"\n" +
 		"done\n" +
+		"[ \"$#\" -eq 0 ] || rm -rf -- \"$@\"\n" +
 		"wait \"$rm_rclone_pid\" \"$clean_bg_pid\"\n" +
 		"if [ -n \"$baseline_pid\" ]; then\n" +
 		"  wait \"$baseline_pid\" || exit 17\n" +
@@ -1507,6 +1544,11 @@ func (r *Runner) handoffRunningSandboxToPool(ctx context.Context, sandbox db.Env
 	defer releaseHandoff()
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.poolCleanupTimeout())
 	defer cancel()
+	warmPrefetchDone := make(chan struct{})
+	go func() {
+		defer close(warmPrefetchDone)
+		_ = r.hasRemotePendingWaiter(cleanupCtx, poolKey)
+	}()
 	timing, sanitized, handled, err := r.beginAndSanitizeRunningSandbox(cleanupCtx, &sandbox, providerID)
 	if !sanitized {
 		return handled, err
@@ -1533,6 +1575,10 @@ func (r *Runner) handoffRunningSandboxToPool(ctx context.Context, sandbox db.Env
 			r.destroyReturningPoolSandbox(cleanupCtx, sandbox, providerID, cleanupCtx.Err())
 			return true, nil
 		}
+	}
+	select {
+	case <-warmPrefetchDone:
+	case <-cleanupCtx.Done():
 	}
 	pauseBeforeRelease := !r.hasRemotePendingWaiter(cleanupCtx, poolKey)
 	ok, finishErr := r.finishSanitizedSandboxToPool(cleanupCtx, sandbox, providerID, pauseBeforeRelease)

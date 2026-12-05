@@ -236,6 +236,15 @@ func environmentManagerShellCommand(codeSessionID string, cfg config.Config) str
 }
 
 func environmentManagerShellCommandWithOptions(codeSessionID string, cfg config.Config, skipGitConfig bool) string {
+	return environmentManagerShellCommandWithStdinFile(codeSessionID, cfg, skipGitConfig, "")
+}
+
+func environmentManagerStartupPayloadPath(codeSessionID string) string {
+	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
+	return path.Join("/tmp/claude-code-sessions", safeSessionID, "startup.json")
+}
+
+func environmentManagerShellCommandWithStdinFile(codeSessionID string, cfg config.Config, skipGitConfig bool, stdinFilePath string) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
 	baseDir := path.Join("/tmp/claude-code-sessions", safeSessionID)
 	logPath := path.Join(baseDir, "environment-manager.log")
@@ -270,17 +279,26 @@ func environmentManagerShellCommandWithOptions(codeSessionID string, cfg config.
 		commandParts = append(commandParts, "export TUNNEL_ENABLED=true")
 	}
 	commandParts = append(commandParts, gitConfigExportLinesFrom(environmentManagerBuiltInGitConfigCount, extraGitConfig)...)
+	execLine := "exec " + shellQuote(environmentManagerPath) +
+		" task-run" +
+		" --session " + shellQuote(codeSessionID) +
+		" --session-mode resume-cached" +
+		" --claude-agent-version " + shellQuote("current") +
+		" --claude-path " + shellQuote(claudePath)
+	if stdinFilePath != "" {
+		quotedPayload := shellQuote(stdinFilePath)
+		commandParts = append(commandParts,
+			"chmod 0600 "+quotedPayload,
+			"exec 3< "+quotedPayload,
+			"rm -f "+quotedPayload,
+		)
+		execLine += " <&3 3<&-"
+	}
 	commandParts = append(commandParts,
 		"export GIT_EDITOR=true",
 		"export GIT_SSL_CAINFO=/root/.ccr/ca-bundle.crt",
 		"export GIT_TERMINAL_PROMPT=0",
-		"exec "+shellQuote(environmentManagerPath)+
-			" task-run"+
-			" --session "+shellQuote(codeSessionID)+
-			" --session-mode resume-cached"+
-			" --claude-agent-version "+shellQuote("current")+
-			" --claude-path "+shellQuote(claudePath)+
-			" > "+shellQuote(logPath)+" 2>&1",
+		execLine+" > "+shellQuote(logPath)+" 2>&1",
 	)
 	return strings.Join(commandParts, "\n")
 }

@@ -230,7 +230,7 @@ func retractSandboxForPoolReturnTx(ctx context.Context, executor yourbatis.Execu
 	if !returning && row.State != "running" && row.State != "paused" {
 		return SandboxPhaseDelta{}, false, nil
 	}
-	if row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" || row.HasActiveToolCalls {
+	if row.PoolEntryUUID == nil || *row.PoolEntryUUID == "" || (!returning && row.HasActiveToolCalls) {
 		return SandboxPhaseDelta{}, false, nil
 	}
 	reason := "pool_returned"

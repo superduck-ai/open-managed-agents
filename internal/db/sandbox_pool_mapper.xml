@@ -154,7 +154,6 @@
         WITH old_sbx AS MATERIALIZED (
             SELECT
                 uuid,
-                work_uuid,
                 pool_entry_uuid,
                 phase_state,
                 phase_started_at
@@ -164,46 +163,9 @@
               AND uuid = #{oldSandboxUUID}
               AND state = 'stopping'
               AND stop_reason = 'pool_returning'
+              AND phase_state &lt;&gt; 'terminal'
               AND pool_entry_uuid IS NOT NULL
             FOR UPDATE
-        ),
-        old_work AS MATERIALIZED (
-            SELECT
-                old_sbx.uuid,
-                old_sbx.pool_entry_uuid,
-                old_sbx.phase_state,
-                old_sbx.phase_started_at,
-                work.organization_uuid,
-                work.workspace_uuid,
-                work.environment_uuid,
-                work.session_uuid
-            FROM old_sbx
-            JOIN environment_work work
-              ON work.uuid = old_sbx.work_uuid
-             AND work.organization_uuid = #{organizationUUID}
-             AND work.workspace_uuid = #{workspaceUUID}
-        ),
-        eligible_old AS MATERIALIZED (
-            SELECT
-                old_work.uuid,
-                old_work.pool_entry_uuid,
-                old_work.phase_state,
-                old_work.phase_started_at
-            FROM old_work
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM code_sessions cs
-                JOIN sandbox_tool_calls tc
-                  ON tc.organization_uuid = cs.organization_uuid
-                 AND tc.workspace_uuid = cs.workspace_uuid
-                 AND tc.code_session_uuid = cs.uuid
-                 AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
-                WHERE cs.workspace_uuid = old_work.workspace_uuid
-                  AND cs.session_uuid = old_work.session_uuid
-                  AND cs.organization_uuid = old_work.organization_uuid
-                  AND cs.environment_uuid = old_work.environment_uuid
-                  AND cs.deleted_at IS NULL
-            )
         ),
         new_sbx AS MATERIALIZED (
             SELECT uuid
@@ -222,11 +184,11 @@
                 lease_count = pool.lease_count + 1,
                 last_leased_at = clock_timestamp(),
                 updated_at = clock_timestamp()
-            FROM eligible_old, new_sbx
+            FROM old_sbx, new_sbx
             WHERE pool.organization_uuid = #{organizationUUID}
               AND pool.workspace_uuid = #{workspaceUUID}
-              AND pool.uuid = eligible_old.pool_entry_uuid
-              AND pool.leased_sandbox_uuid = eligible_old.uuid
+              AND pool.uuid = old_sbx.pool_entry_uuid
+              AND pool.leased_sandbox_uuid = old_sbx.uuid
               AND pool.state = 'leased'
             RETURNING
                 pool.uuid,
@@ -247,11 +209,11 @@
         ),
         handoff_clock AS MATERIALIZED (
             SELECT
-                eligible_old.uuid,
-                eligible_old.phase_state,
+                old_sbx.uuid,
+                old_sbx.phase_state,
                 clk.ts AS ts,
-                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - eligible_old.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
-            FROM eligible_old
+                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - old_sbx.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
+            FROM old_sbx
             JOIN moved_pool ON TRUE
             CROSS JOIN (SELECT clock_timestamp() AS ts) clk
         ),
@@ -313,32 +275,11 @@
     </update>
 
     <update id="RetractAndReleaseBySandbox" result="returning" resultType="sandboxPoolReleaseRow">
-        WITH locked_cs AS MATERIALIZED (
-            SELECT cs.uuid
-            FROM environment_sandboxes sandbox
-            JOIN environment_work work
-              ON work.uuid = sandbox.work_uuid
-             AND work.organization_uuid = sandbox.organization_uuid
-             AND work.workspace_uuid = sandbox.workspace_uuid
-            JOIN code_sessions cs
-              ON cs.organization_uuid = work.organization_uuid
-             AND cs.workspace_uuid = work.workspace_uuid
-             AND cs.environment_uuid = work.environment_uuid
-             AND cs.session_uuid = work.session_uuid
-             AND cs.deleted_at IS NULL
-            WHERE sandbox.organization_uuid = #{organizationUUID}
-              AND sandbox.workspace_uuid = #{workspaceUUID}
-              AND sandbox.uuid = #{sandboxUUID}
-            ORDER BY cs.created_at DESC, cs.uuid DESC
-            LIMIT 1
-            FOR NO KEY UPDATE OF cs
-        ),
-        locked_sbx AS MATERIALIZED (
+        WITH locked_sbx AS MATERIALIZED (
             SELECT
                 sbx.uuid,
                 sbx.organization_uuid,
                 sbx.workspace_uuid,
-                sbx.work_uuid,
                 sbx.pool_entry_uuid,
                 sbx.phase_state,
                 sbx.phase_started_at,
@@ -347,59 +288,27 @@
             WHERE sbx.organization_uuid = #{organizationUUID}
               AND sbx.workspace_uuid = #{workspaceUUID}
               AND sbx.uuid = #{sandboxUUID}
-              AND (SELECT count(*) FROM locked_cs) &gt;= 0
+              AND sbx.state = 'stopping'
+              AND sbx.stop_reason = 'pool_returning'
               AND sbx.phase_state &lt;&gt; 'terminal'
               AND sbx.pool_entry_uuid IS NOT NULL
-              AND (
-                  (sbx.state = 'stopping' AND sbx.stop_reason = 'pool_returning')
-                  OR sbx.state IN ('running', 'paused')
-              )
             FOR UPDATE
-        ),
-        eligible AS MATERIALIZED (
-            SELECT
-                locked_sbx.uuid,
-                locked_sbx.organization_uuid,
-                locked_sbx.workspace_uuid,
-                locked_sbx.pool_entry_uuid,
-                locked_sbx.phase_state,
-                locked_sbx.phase_started_at,
-                locked_sbx.lease_expires_at
-            FROM locked_sbx
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM environment_work work
-                JOIN code_sessions cs
-                  ON cs.organization_uuid = work.organization_uuid
-                 AND cs.workspace_uuid = work.workspace_uuid
-                 AND cs.environment_uuid = work.environment_uuid
-                 AND cs.session_uuid = work.session_uuid
-                 AND cs.deleted_at IS NULL
-                JOIN sandbox_tool_calls tc
-                  ON tc.organization_uuid = cs.organization_uuid
-                 AND tc.workspace_uuid = cs.workspace_uuid
-                 AND tc.code_session_uuid = cs.uuid
-                 AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
-                WHERE work.uuid = locked_sbx.work_uuid
-                  AND work.organization_uuid = locked_sbx.organization_uuid
-                  AND work.workspace_uuid = locked_sbx.workspace_uuid
-            )
         ),
         locked_pool AS MATERIALIZED (
             SELECT
                 pool.uuid AS pool_uuid,
-                eligible.uuid AS sandbox_uuid,
-                eligible.organization_uuid,
-                eligible.workspace_uuid,
-                eligible.phase_state,
-                eligible.phase_started_at,
-                eligible.lease_expires_at
+                locked_sbx.uuid AS sandbox_uuid,
+                locked_sbx.organization_uuid,
+                locked_sbx.workspace_uuid,
+                locked_sbx.phase_state,
+                locked_sbx.phase_started_at,
+                locked_sbx.lease_expires_at
             FROM environment_sandbox_pool pool
-            JOIN eligible
-              ON pool.organization_uuid = eligible.organization_uuid
-             AND pool.workspace_uuid = eligible.workspace_uuid
-             AND pool.uuid = eligible.pool_entry_uuid
-             AND pool.leased_sandbox_uuid = eligible.uuid
+            JOIN locked_sbx
+              ON pool.organization_uuid = locked_sbx.organization_uuid
+             AND pool.workspace_uuid = locked_sbx.workspace_uuid
+             AND pool.uuid = locked_sbx.pool_entry_uuid
+             AND pool.leased_sandbox_uuid = locked_sbx.uuid
              AND pool.state = 'leased'
             FOR UPDATE OF pool
         ),

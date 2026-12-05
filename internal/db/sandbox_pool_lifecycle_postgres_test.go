@@ -249,8 +249,19 @@ func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
 	if err := store.MarkEnvironmentSandboxRunningWithPhase(ctx, claimTestWorkspace, "envsbx_fast_new", "prov_fast_1", SandboxPhaseToolExecuting, time.Now().UTC().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	var syncedProviderID string
+	if err := database.QueryRowContext(ctx, `SELECT COALESCE(metadata ->> 'provider_sandbox_id', '') FROM environment_work WHERE uuid = $1`, newWork).Scan(&syncedProviderID); err != nil {
+		t.Fatal(err)
+	}
+	if syncedProviderID != "prov_fast_1" {
+		t.Fatalf("environment_work metadata provider_sandbox_id = %q, want %q", syncedProviderID, "prov_fast_1")
+	}
 	if _, began, err := store.BeginSandboxPoolReturn(ctx, claimTestOrganization, claimTestWorkspace, newSbx); err != nil || !began {
 		t.Fatalf("BeginSandboxPoolReturn for newSbx = (%t, %v), want (true, nil)", began, err)
+	}
+	nextCallScope := SandboxToolCallScope{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, CodeSessionID: newCode, WorkerEpoch: 1, ThreadID: "root", CallID: "call_after_returning", SandboxUUID: newSbx}
+	if _, err := store.SubmitSandboxToolCall(ctx, SandboxToolCallSubmission{Scope: nextCallScope, Tool: "bash", Input: []byte(`{"command":"echo next"}`), QueueTimeout: time.Minute, Timeout: time.Minute}); err != nil {
+		t.Fatal(err)
 	}
 	released, victims, ok, err := store.RetractAndReleaseSandboxToPool(ctx, claimTestOrganization, claimTestWorkspace, newSbx, 2)
 	if err != nil || !ok || released.State != "idle_paused" || len(victims) != 0 {

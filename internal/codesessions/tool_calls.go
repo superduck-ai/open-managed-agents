@@ -312,11 +312,14 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	if skipInitialClaim {
 		initialCheck = 200 * time.Millisecond
 	}
-	next, closeWait := h.toolCallWakeWithAbortAndInitialCheck(streamCtx, []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"}, abortSubjects, wait, initialCheck)
-	defer closeWait()
+	var onSubscribed func()
 	if authResult.SandboxState == "creating" {
-		h.notifySandboxToolCallReady(scope.SandboxUUID)
+		onSubscribed = func() {
+			h.notifySandboxToolCallReady(scope.SandboxUUID)
+		}
 	}
+	next, closeWait := h.toolCallWakeWithAbortInitialCheckAndHook(streamCtx, []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"}, abortSubjects, wait, initialCheck, onSubscribed)
+	defer closeWait()
 	expired := false
 	for {
 		if skipInitialClaim {

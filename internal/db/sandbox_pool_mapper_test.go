@@ -74,7 +74,7 @@ func TestSandboxPoolMapperReleaseAndEvictBindTenantScope(t *testing.T) {
 		bound:             transfer,
 		wantID:            "SandboxPoolMapper.TransferLeaseBySandbox",
 		wantKind:          yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "oldSandboxUUID", "organizationUUID", "workspaceUUID", "organizationUUID", "workspaceUUID", "newSandboxUUID", "oldSandboxUUID", "organizationUUID", "workspaceUUID", "organizationUUID", "workspaceUUID", "organizationUUID", "workspaceUUID"},
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "oldSandboxUUID", "organizationUUID", "workspaceUUID", "newSandboxUUID", "oldSandboxUUID", "organizationUUID", "workspaceUUID", "organizationUUID", "workspaceUUID", "organizationUUID", "workspaceUUID"},
 		wantSQLFragments:  []string{"old_sbx AS MATERIALIZED", "stop_reason = 'pool_returning'", "leased_sandbox_uuid = new_sbx.uuid", "lease_count = pool.lease_count + 1", "stop_reason = 'pool_returned'", "pool_entry_uuid = moved_pool.uuid", "settled_old.prev_phase_state"},
 	})
 	peers := buildSandboxPoolMapperCountIdlePeersForEntry(yourbatis.DialectPostgres, "org-1", "ws-1", "entry-1")

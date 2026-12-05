@@ -206,6 +206,7 @@
                 sbx.uuid,
                 sbx.organization_uuid,
                 sbx.workspace_uuid,
+                sbx.work_uuid,
                 sbx.state,
                 sbx.stop_reason,
                 sbx.phase_state,
@@ -227,6 +228,7 @@
                 target.uuid,
                 target.organization_uuid,
                 target.workspace_uuid,
+                target.work_uuid,
                 target.state,
                 target.stop_reason,
                 target.phase_state,
@@ -235,6 +237,27 @@
                 CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - target.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
             FROM target
             CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+        ),
+        updated_work AS (
+            UPDATE environment_work work
+            SET metadata = jsonb_set(
+                    COALESCE(work.metadata, CAST('{}' AS jsonb)),
+                    ARRAY['provider_sandbox_id'],
+                    to_jsonb(CAST(#{params.ProviderSandboxID} AS text)),
+                    TRUE
+                ),
+                updated_at = settled.ts
+            FROM settled
+            WHERE settled.removal_reason IS NULL
+              AND settled.work_uuid IS NOT NULL
+              AND settled.phase_state &lt;&gt; 'terminal'
+              AND NOT (settled.state = 'stopped' AND settled.stop_reason IN ('session_archived', 'session_deleted', 'pool_returned'))
+              AND work.organization_uuid = settled.organization_uuid
+              AND work.workspace_uuid = settled.workspace_uuid
+              AND work.uuid = settled.work_uuid
+              AND work.deleted_at IS NULL
+              AND COALESCE(work.metadata -&gt;&gt; 'provider_sandbox_id', '') &lt;&gt; #{params.ProviderSandboxID}
+            RETURNING work.uuid
         )
         UPDATE environment_sandboxes sbx
         SET state = CASE WHEN settled.removal_reason IS NOT NULL THEN 'stopping' ELSE 'running' END,

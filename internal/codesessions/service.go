@@ -43,7 +43,6 @@ type Service struct {
 	billing                *billing.Calculator
 	modelCapabilities      *modelcaps.Store
 	attachments            SessionAttachmentStore
-	sessionFiles           SessionFilestoreToolStore
 	attachmentFiles        sessionAttachmentFiles
 	attachmentHTTP         *http.Client
 	attachmentMaxBytes     int64
@@ -262,7 +261,7 @@ func (s *Service) resumeSandbox(ctx context.Context, codeSession db.CodeSession)
 	err = s.sandboxTimeoutExtender.SetTimeout(ctx, providerSandboxID, s.sandboxTimeout)
 	if err == nil {
 		leaseExp := time.Now().UTC().Add(s.sandboxTimeout)
-		_, _, _ = s.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+		_, _ = s.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
 			OrganizationUUID: sandbox.OrganizationUUID,
 			WorkspaceUUID:    sandbox.WorkspaceUUID,
 			SandboxUUID:      sandbox.UUID,

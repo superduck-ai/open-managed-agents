@@ -1,515 +1,160 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mapper namespace="SandboxPoolMapper">
     <sql id="columns">
-        uuid,
-        organization_uuid,
-        workspace_uuid,
-        environment_uuid,
-        template,
-        network_policy_hash,
-        provider_sandbox_id,
-        state,
-        leased_sandbox_uuid,
-        lease_count,
-        last_leased_at,
-        last_released_at,
-        created_at,
-        updated_at,
-        destroyed_at
+        uuid, organization_uuid, workspace_uuid, environment_uuid, template,
+        network_policy_hash, provider_sandbox_id, state, leased_sandbox_uuid,
+        lease_count, last_leased_at, last_released_at, created_at, updated_at, destroyed_at
+    </sql>
+    <sql id="poolColumns">
+        pool.uuid, pool.organization_uuid, pool.workspace_uuid, pool.environment_uuid, pool.template,
+        pool.network_policy_hash, pool.provider_sandbox_id, pool.state, pool.leased_sandbox_uuid,
+        pool.lease_count, pool.last_leased_at, pool.last_released_at, pool.created_at, pool.updated_at, pool.destroyed_at
+    </sql>
+    <sql id="claimedPoolColumns">
+        claimed_pool.uuid, claimed_pool.organization_uuid, claimed_pool.workspace_uuid, claimed_pool.environment_uuid,
+        claimed_pool.template, claimed_pool.network_policy_hash, claimed_pool.provider_sandbox_id, claimed_pool.state,
+        claimed_pool.leased_sandbox_uuid, claimed_pool.lease_count, claimed_pool.last_leased_at, claimed_pool.last_released_at,
+        claimed_pool.created_at, claimed_pool.updated_at, claimed_pool.destroyed_at
+    </sql>
+    <sql id="poolKeyWhere">
+        pool.organization_uuid = #{key.OrganizationUUID}
+        AND pool.workspace_uuid = #{key.WorkspaceUUID}
+        AND pool.environment_uuid = #{key.EnvironmentUUID}
+        AND pool.template = #{key.Template}
+        AND pool.network_policy_hash = #{key.NetworkPolicyHash}
     </sql>
 
     <select id="FindByUUID" result="optional" resultType="sandboxPoolRow">
         SELECT <include refid="columns"/>
         FROM environment_sandbox_pool
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{poolEntryUUID}
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{poolEntryUUID}
     </select>
 
     <insert id="InsertLeased" result="returning" resultType="sandboxPoolRow">
         INSERT INTO environment_sandbox_pool (
-            uuid,
-            organization_uuid,
-            workspace_uuid,
-            environment_uuid,
-            template,
-            network_policy_hash,
-            provider_sandbox_id,
-            state,
-            leased_sandbox_uuid,
-            lease_count,
-            last_leased_at,
-            created_at,
-            updated_at
+            uuid, organization_uuid, workspace_uuid, environment_uuid, template,
+            network_policy_hash, provider_sandbox_id, state, leased_sandbox_uuid,
+            lease_count, last_leased_at, created_at, updated_at
         ) VALUES (
-            #{params.UUID},
-            #{params.OrganizationUUID},
-            #{params.WorkspaceUUID},
-            #{params.EnvironmentUUID},
-            #{params.Template},
-            #{params.NetworkPolicyHash},
-            #{params.ProviderSandboxID},
-            'leased',
-            #{params.LeasedSandboxUUID},
-            1,
-            #{params.Now},
-            #{params.Now},
-            #{params.Now}
+            #{poolUUID}, #{key.OrganizationUUID}, #{key.WorkspaceUUID}, #{key.EnvironmentUUID},
+            #{key.Template}, #{key.NetworkPolicyHash}, #{providerSandboxID}, 'leased',
+            #{leasedSandboxUUID}, 1, #{now}, #{now}, #{now}
         )
         RETURNING <include refid="columns"/>
     </insert>
 
     <update id="AcquireIdle" result="returning" resultType="sandboxPoolRow">
         WITH target_sbx AS MATERIALIZED (
-            SELECT uuid
-            FROM environment_sandboxes
-            WHERE organization_uuid = #{key.OrganizationUUID}
-              AND workspace_uuid = #{key.WorkspaceUUID}
-              AND uuid = #{sandboxUUID}
-              AND state = 'creating'
+            SELECT uuid FROM environment_sandboxes
+            WHERE organization_uuid = #{key.OrganizationUUID} AND workspace_uuid = #{key.WorkspaceUUID}
+              AND uuid = #{sandboxUUID} AND state = 'creating'
             FOR UPDATE
         ),
         candidate AS MATERIALIZED (
-            SELECT pool.uuid
-            FROM environment_sandbox_pool pool
+            SELECT pool.uuid, clock_timestamp() AS ts FROM environment_sandbox_pool pool
             JOIN target_sbx ON TRUE
-            WHERE pool.organization_uuid = #{key.OrganizationUUID}
-              AND pool.workspace_uuid = #{key.WorkspaceUUID}
-              AND pool.environment_uuid = #{key.EnvironmentUUID}
-              AND pool.template = #{key.Template}
-              AND pool.network_policy_hash = #{key.NetworkPolicyHash}
-              AND pool.state = 'idle_paused'
+            WHERE <include refid="poolKeyWhere"/> AND pool.state = 'idle_paused'
             ORDER BY pool.last_released_at DESC NULLS LAST, pool.uuid DESC
-            LIMIT 1
-            FOR UPDATE OF pool SKIP LOCKED
-        ),
-        acquire_clock AS MATERIALIZED (
-            SELECT
-                candidate.uuid AS pool_uuid,
-                target_sbx.uuid AS sandbox_uuid,
-                clk.ts AS ts
-            FROM candidate
-            JOIN target_sbx ON TRUE
-            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+            LIMIT 1 FOR UPDATE OF pool SKIP LOCKED
         ),
         claimed_pool AS (
             UPDATE environment_sandbox_pool pool
-            SET state = 'leased',
-                leased_sandbox_uuid = #{sandboxUUID},
-                lease_count = pool.lease_count + 1,
-                last_leased_at = acquire_clock.ts,
-                updated_at = acquire_clock.ts
-            FROM acquire_clock
-            WHERE pool.uuid = acquire_clock.pool_uuid
-            RETURNING
-                pool.uuid,
-                pool.organization_uuid,
-                pool.workspace_uuid,
-                pool.environment_uuid,
-                pool.template,
-                pool.network_policy_hash,
-                pool.provider_sandbox_id,
-                pool.state,
-                pool.leased_sandbox_uuid,
-                pool.lease_count,
-                pool.last_leased_at,
-                pool.last_released_at,
-                pool.created_at,
-                pool.updated_at,
-                pool.destroyed_at,
-                acquire_clock.ts AS ts
+            SET state = 'leased', leased_sandbox_uuid = #{sandboxUUID},
+                lease_count = pool.lease_count + 1, last_leased_at = candidate.ts, updated_at = candidate.ts
+            FROM candidate WHERE pool.uuid = candidate.uuid
+            RETURNING <include refid="poolColumns"/>, candidate.ts AS ts
         )
         UPDATE environment_sandboxes sbx
-        SET pool_entry_uuid = claimed_pool.uuid,
-            provider_sandbox_id = claimed_pool.provider_sandbox_id,
-            phase_started_at = CASE
-                WHEN sbx.phase_state = 'preparing' AND sbx.preparing_ms = 0 THEN claimed_pool.ts
-                ELSE sbx.phase_started_at
-            END,
+        SET pool_entry_uuid = claimed_pool.uuid, provider_sandbox_id = claimed_pool.provider_sandbox_id,
+            phase_started_at = CASE WHEN sbx.phase_state = 'preparing' AND sbx.preparing_ms = 0 THEN claimed_pool.ts ELSE sbx.phase_started_at END,
             updated_at = claimed_pool.ts
         FROM claimed_pool
-        WHERE sbx.organization_uuid = claimed_pool.organization_uuid
-          AND sbx.workspace_uuid = claimed_pool.workspace_uuid
-          AND sbx.uuid = #{sandboxUUID}
-          AND sbx.state = 'creating'
-        RETURNING
-            claimed_pool.uuid,
-            claimed_pool.organization_uuid,
-            claimed_pool.workspace_uuid,
-            claimed_pool.environment_uuid,
-            claimed_pool.template,
-            claimed_pool.network_policy_hash,
-            claimed_pool.provider_sandbox_id,
-            claimed_pool.state,
-            claimed_pool.leased_sandbox_uuid,
-            claimed_pool.lease_count,
-            claimed_pool.last_leased_at,
-            claimed_pool.last_released_at,
-            claimed_pool.created_at,
-            claimed_pool.updated_at,
-            claimed_pool.destroyed_at
-    </update>
-
-    <update id="TransferLeaseBySandbox" result="returning" resultType="sandboxPoolTransferRow">
-        WITH old_sbx AS MATERIALIZED (
-            SELECT
-                uuid,
-                pool_entry_uuid,
-                phase_state,
-                phase_started_at
-            FROM environment_sandboxes
-            WHERE organization_uuid = #{organizationUUID}
-              AND workspace_uuid = #{workspaceUUID}
-              AND uuid = #{oldSandboxUUID}
-              AND state = 'stopping'
-              AND stop_reason = 'pool_returning'
-              AND phase_state &lt;&gt; 'terminal'
-              AND pool_entry_uuid IS NOT NULL
-            FOR UPDATE
-        ),
-        new_sbx AS MATERIALIZED (
-            SELECT uuid
-            FROM environment_sandboxes
-            WHERE organization_uuid = #{organizationUUID}
-              AND workspace_uuid = #{workspaceUUID}
-              AND uuid = #{newSandboxUUID}
-              AND uuid &lt;&gt; #{oldSandboxUUID}
-              AND state = 'creating'
-            FOR UPDATE
-        ),
-        locked_pool AS MATERIALIZED (
-            SELECT
-                pool.uuid AS pool_uuid,
-                old_sbx.uuid AS old_sandbox_uuid,
-                old_sbx.phase_state,
-                old_sbx.phase_started_at,
-                new_sbx.uuid AS new_sandbox_uuid
-            FROM environment_sandbox_pool pool
-            JOIN old_sbx
-              ON pool.organization_uuid = #{organizationUUID}
-             AND pool.workspace_uuid = #{workspaceUUID}
-             AND pool.uuid = old_sbx.pool_entry_uuid
-             AND pool.leased_sandbox_uuid = old_sbx.uuid
-             AND pool.state = 'leased'
-            JOIN new_sbx ON TRUE
-            FOR UPDATE OF pool
-        ),
-        handoff_clock AS MATERIALIZED (
-            SELECT
-                locked_pool.pool_uuid,
-                locked_pool.old_sandbox_uuid,
-                locked_pool.new_sandbox_uuid,
-                locked_pool.phase_state,
-                clk.ts AS ts,
-                CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_pool.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
-            FROM locked_pool
-            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
-        ),
-        moved_pool AS (
-            UPDATE environment_sandbox_pool pool
-            SET state = 'leased',
-                leased_sandbox_uuid = handoff_clock.new_sandbox_uuid,
-                lease_count = pool.lease_count + 1,
-                last_leased_at = handoff_clock.ts,
-                updated_at = handoff_clock.ts
-            FROM handoff_clock
-            WHERE pool.uuid = handoff_clock.pool_uuid
-            RETURNING
-                pool.uuid,
-                pool.organization_uuid,
-                pool.workspace_uuid,
-                pool.environment_uuid,
-                pool.template,
-                pool.network_policy_hash,
-                pool.provider_sandbox_id,
-                pool.state,
-                pool.leased_sandbox_uuid,
-                pool.lease_count,
-                pool.last_leased_at,
-                pool.last_released_at,
-                pool.created_at,
-                pool.updated_at,
-                pool.destroyed_at
-        ),
-        settled_old AS (
-            UPDATE environment_sandboxes sbx
-            SET state = 'stopped',
-                stop_reason = 'pool_returned',
-                phase_state = 'terminal',
-                phase_started_at = handoff_clock.ts,
-                preparing_ms = sbx.preparing_ms + CASE WHEN handoff_clock.phase_state = 'preparing' THEN handoff_clock.elapsed_ms ELSE 0 END,
-                tool_executing_ms = sbx.tool_executing_ms + CASE WHEN handoff_clock.phase_state = 'tool_executing' THEN handoff_clock.elapsed_ms ELSE 0 END,
-                port_serving_ms = sbx.port_serving_ms + CASE WHEN handoff_clock.phase_state = 'port_serving' THEN handoff_clock.elapsed_ms ELSE 0 END,
-                idle_running_ms = sbx.idle_running_ms + CASE WHEN handoff_clock.phase_state = 'idle_running' THEN handoff_clock.elapsed_ms ELSE 0 END,
-                paused_ms = sbx.paused_ms + CASE WHEN handoff_clock.phase_state = 'paused' THEN handoff_clock.elapsed_ms ELSE 0 END,
-                stopping_ms = sbx.stopping_ms + CASE WHEN handoff_clock.phase_state = 'stopping' THEN handoff_clock.elapsed_ms ELSE 0 END,
-                lease_expires_at = NULL,
-                stopped_at = COALESCE(sbx.stopped_at, handoff_clock.ts),
-                updated_at = handoff_clock.ts
-            FROM handoff_clock
-            WHERE sbx.organization_uuid = #{organizationUUID}
-              AND sbx.workspace_uuid = #{workspaceUUID}
-              AND sbx.uuid = handoff_clock.old_sandbox_uuid
-            RETURNING
-                handoff_clock.phase_state AS prev_phase_state,
-                handoff_clock.elapsed_ms AS phase_elapsed_ms,
-                handoff_clock.ts AS ts
-        )
-        UPDATE environment_sandboxes sbx
-        SET pool_entry_uuid = moved_pool.uuid,
-            provider_sandbox_id = moved_pool.provider_sandbox_id,
-            phase_started_at = CASE
-                WHEN sbx.phase_state = 'preparing' AND sbx.preparing_ms = 0 THEN settled_old.ts
-                ELSE sbx.phase_started_at
-            END,
-            updated_at = settled_old.ts
-        FROM moved_pool, settled_old, new_sbx
-        WHERE sbx.organization_uuid = #{organizationUUID}
-          AND sbx.workspace_uuid = #{workspaceUUID}
-          AND sbx.uuid = new_sbx.uuid
-          AND sbx.state = 'creating'
-        RETURNING
-            moved_pool.uuid,
-            moved_pool.organization_uuid,
-            moved_pool.workspace_uuid,
-            moved_pool.environment_uuid,
-            moved_pool.template,
-            moved_pool.network_policy_hash,
-            moved_pool.provider_sandbox_id,
-            moved_pool.state,
-            moved_pool.leased_sandbox_uuid,
-            moved_pool.lease_count,
-            moved_pool.last_leased_at,
-            moved_pool.last_released_at,
-            moved_pool.created_at,
-            moved_pool.updated_at,
-            moved_pool.destroyed_at,
-            settled_old.prev_phase_state,
-            settled_old.phase_elapsed_ms
+        WHERE sbx.organization_uuid = claimed_pool.organization_uuid AND sbx.workspace_uuid = claimed_pool.workspace_uuid
+          AND sbx.uuid = #{sandboxUUID} AND sbx.state = 'creating'
+        RETURNING <include refid="claimedPoolColumns"/>
     </update>
 
     <update id="RetractAndReleaseBySandbox" result="returning" resultType="sandboxPoolReleaseRow">
         WITH locked_sbx AS MATERIALIZED (
-            SELECT
-                sbx.uuid,
-                sbx.organization_uuid,
-                sbx.workspace_uuid,
-                sbx.pool_entry_uuid,
-                sbx.phase_state,
-                sbx.phase_started_at,
-                sbx.lease_expires_at
+            SELECT sbx.uuid, sbx.organization_uuid, sbx.workspace_uuid, sbx.pool_entry_uuid,
+                   sbx.phase_state, sbx.phase_started_at, sbx.lease_expires_at
             FROM environment_sandboxes sbx
-            WHERE sbx.organization_uuid = #{organizationUUID}
-              AND sbx.workspace_uuid = #{workspaceUUID}
-              AND sbx.uuid = #{sandboxUUID}
-              AND sbx.state = 'stopping'
-              AND sbx.stop_reason = 'pool_returning'
-              AND sbx.phase_state &lt;&gt; 'terminal'
-              AND sbx.pool_entry_uuid IS NOT NULL
+            WHERE sbx.organization_uuid = #{organizationUUID} AND sbx.workspace_uuid = #{workspaceUUID}
+              AND sbx.uuid = #{sandboxUUID} AND sbx.state = 'stopping' AND sbx.stop_reason = 'pool_returning'
+              AND sbx.phase_state &lt;&gt; 'terminal' AND sbx.pool_entry_uuid IS NOT NULL
             FOR UPDATE
         ),
-        locked_pool AS MATERIALIZED (
-            SELECT
-                pool.uuid AS pool_uuid,
-                locked_sbx.uuid AS sandbox_uuid,
-                locked_sbx.organization_uuid,
-                locked_sbx.workspace_uuid,
-                locked_sbx.phase_state,
-                locked_sbx.phase_started_at,
-                locked_sbx.lease_expires_at
-            FROM environment_sandbox_pool pool
-            JOIN locked_sbx
-              ON pool.organization_uuid = locked_sbx.organization_uuid
-             AND pool.workspace_uuid = locked_sbx.workspace_uuid
-             AND pool.uuid = locked_sbx.pool_entry_uuid
-             AND pool.leased_sandbox_uuid = locked_sbx.uuid
-             AND pool.state = 'leased'
-            FOR UPDATE OF pool
-        ),
         settled_clock AS MATERIALIZED (
-            SELECT
-                locked_pool.pool_uuid,
-                locked_pool.sandbox_uuid,
-                locked_pool.organization_uuid,
-                locked_pool.workspace_uuid,
-                clk.ts AS ts,
-                CASE WHEN locked_pool.phase_state = 'preparing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_pool.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS preparing_delta_ms,
-                CASE WHEN locked_pool.phase_state = 'tool_executing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_pool.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS tool_executing_delta_ms,
-                CASE WHEN locked_pool.phase_state = 'port_serving' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_pool.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS port_serving_delta_ms,
-                CASE
-                    WHEN locked_pool.phase_state = 'idle_running' AND locked_pool.lease_expires_at IS NOT NULL AND locked_pool.lease_expires_at &lt;= clk.ts
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (locked_pool.lease_expires_at - locked_pool.phase_started_at)) * 1000)) AS bigint)
-                    WHEN locked_pool.phase_state = 'idle_running'
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_pool.phase_started_at)) * 1000)) AS bigint)
-                    ELSE 0
-                END AS idle_running_delta_ms,
-                CASE
-                    WHEN locked_pool.phase_state = 'idle_running' AND locked_pool.lease_expires_at IS NOT NULL AND locked_pool.lease_expires_at &lt;= clk.ts
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - GREATEST(locked_pool.lease_expires_at, locked_pool.phase_started_at))) * 1000)) AS bigint)
-                    WHEN locked_pool.phase_state = 'paused'
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_pool.phase_started_at)) * 1000)) AS bigint)
-                    ELSE 0
-                END AS paused_delta_ms,
-                CASE WHEN locked_pool.phase_state = 'stopping' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_pool.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS stopping_delta_ms
-            FROM locked_pool
+            SELECT pool.uuid AS pool_uuid, locked_sbx.uuid AS sandbox_uuid, locked_sbx.organization_uuid,
+                   locked_sbx.workspace_uuid, clk.ts AS ts,
+                CASE WHEN locked_sbx.phase_state = 'preparing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS preparing_delta_ms,
+                CASE WHEN locked_sbx.phase_state = 'tool_executing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS tool_executing_delta_ms,
+                CASE WHEN locked_sbx.phase_state = 'port_serving' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS port_serving_delta_ms,
+                CASE WHEN locked_sbx.phase_state = 'idle_running' AND locked_sbx.lease_expires_at IS NOT NULL AND locked_sbx.lease_expires_at &lt;= clk.ts
+                     THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (locked_sbx.lease_expires_at - locked_sbx.phase_started_at)) * 1000)) AS bigint)
+                     WHEN locked_sbx.phase_state = 'idle_running'
+                     THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS idle_running_delta_ms,
+                CASE WHEN locked_sbx.phase_state = 'idle_running' AND locked_sbx.lease_expires_at IS NOT NULL AND locked_sbx.lease_expires_at &lt;= clk.ts
+                     THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - GREATEST(locked_sbx.lease_expires_at, locked_sbx.phase_started_at))) * 1000)) AS bigint)
+                     WHEN locked_sbx.phase_state = 'paused'
+                     THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS paused_delta_ms,
+                CASE WHEN locked_sbx.phase_state = 'stopping' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS stopping_delta_ms
+            FROM environment_sandbox_pool pool
+            JOIN locked_sbx ON pool.organization_uuid = locked_sbx.organization_uuid
+             AND pool.workspace_uuid = locked_sbx.workspace_uuid AND pool.uuid = locked_sbx.pool_entry_uuid
+             AND pool.leased_sandbox_uuid = locked_sbx.uuid AND pool.state = 'leased'
             CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+            FOR UPDATE OF pool
         ),
         settled_sbx AS (
             UPDATE environment_sandboxes sbx
-            SET state = 'stopped',
-                stop_reason = 'pool_returned',
-                phase_state = 'terminal',
-                phase_started_at = settled_clock.ts,
-                preparing_ms = sbx.preparing_ms + settled_clock.preparing_delta_ms,
-                tool_executing_ms = sbx.tool_executing_ms + settled_clock.tool_executing_delta_ms,
-                port_serving_ms = sbx.port_serving_ms + settled_clock.port_serving_delta_ms,
-                idle_running_ms = sbx.idle_running_ms + settled_clock.idle_running_delta_ms,
-                paused_ms = sbx.paused_ms + settled_clock.paused_delta_ms,
-                stopping_ms = sbx.stopping_ms + settled_clock.stopping_delta_ms,
-                lease_expires_at = NULL,
-                stopped_at = COALESCE(sbx.stopped_at, settled_clock.ts),
-                updated_at = settled_clock.ts
+            SET state = 'stopped', stop_reason = 'pool_returned', phase_state = 'terminal', phase_started_at = settled_clock.ts,
+                preparing_ms = sbx.preparing_ms + settled_clock.preparing_delta_ms, tool_executing_ms = sbx.tool_executing_ms + settled_clock.tool_executing_delta_ms,
+                port_serving_ms = sbx.port_serving_ms + settled_clock.port_serving_delta_ms, idle_running_ms = sbx.idle_running_ms + settled_clock.idle_running_delta_ms,
+                paused_ms = sbx.paused_ms + settled_clock.paused_delta_ms, stopping_ms = sbx.stopping_ms + settled_clock.stopping_delta_ms,
+                lease_expires_at = NULL, stopped_at = COALESCE(sbx.stopped_at, settled_clock.ts), updated_at = settled_clock.ts
             FROM settled_clock
-            WHERE sbx.organization_uuid = settled_clock.organization_uuid
-              AND sbx.workspace_uuid = settled_clock.workspace_uuid
-              AND sbx.uuid = settled_clock.sandbox_uuid
-            RETURNING
-                settled_clock.pool_uuid,
-                settled_clock.preparing_delta_ms,
-                settled_clock.tool_executing_delta_ms,
-                settled_clock.port_serving_delta_ms,
-                settled_clock.idle_running_delta_ms,
-                settled_clock.paused_delta_ms,
-                settled_clock.stopping_delta_ms,
-                settled_clock.ts
+            WHERE sbx.organization_uuid = settled_clock.organization_uuid AND sbx.workspace_uuid = settled_clock.workspace_uuid AND sbx.uuid = settled_clock.sandbox_uuid
+            RETURNING settled_clock.pool_uuid, settled_clock.preparing_delta_ms, settled_clock.tool_executing_delta_ms,
+                      settled_clock.port_serving_delta_ms, settled_clock.idle_running_delta_ms,
+                      settled_clock.paused_delta_ms, settled_clock.stopping_delta_ms, settled_clock.ts
         )
         UPDATE environment_sandbox_pool pool
-        SET state = 'idle_paused',
-            leased_sandbox_uuid = NULL,
-            last_released_at = settled_sbx.ts,
-            updated_at = settled_sbx.ts
-        FROM settled_sbx
-        WHERE pool.uuid = settled_sbx.pool_uuid
-        RETURNING
-            pool.uuid,
-            pool.organization_uuid,
-            pool.workspace_uuid,
-            pool.environment_uuid,
-            pool.template,
-            pool.network_policy_hash,
-            pool.provider_sandbox_id,
-            pool.state,
-            pool.leased_sandbox_uuid,
-            pool.lease_count,
-            pool.last_leased_at,
-            pool.last_released_at,
-            pool.created_at,
-            pool.updated_at,
-            pool.destroyed_at,
-            settled_sbx.preparing_delta_ms,
-            settled_sbx.tool_executing_delta_ms,
-            settled_sbx.port_serving_delta_ms,
-            settled_sbx.idle_running_delta_ms,
-            settled_sbx.paused_delta_ms,
-            settled_sbx.stopping_delta_ms,
-            (
-                SELECT count(*) + 1
-                FROM environment_sandbox_pool peer
-                WHERE peer.organization_uuid = pool.organization_uuid
-                  AND peer.workspace_uuid = pool.workspace_uuid
-                  AND peer.environment_uuid = pool.environment_uuid
-                  AND peer.template = pool.template
-                  AND peer.network_policy_hash = pool.network_policy_hash
-                  AND peer.state = 'idle_paused'
-            ) AS idle_count
+        SET state = 'idle_paused', leased_sandbox_uuid = NULL, last_released_at = settled_sbx.ts, updated_at = settled_sbx.ts
+        FROM settled_sbx WHERE pool.uuid = settled_sbx.pool_uuid
+        RETURNING <include refid="poolColumns"/>,
+            settled_sbx.preparing_delta_ms, settled_sbx.tool_executing_delta_ms, settled_sbx.port_serving_delta_ms,
+            settled_sbx.idle_running_delta_ms, settled_sbx.paused_delta_ms, settled_sbx.stopping_delta_ms,
+            (SELECT count(*) + 1 FROM environment_sandbox_pool peer
+             WHERE peer.organization_uuid = pool.organization_uuid AND peer.workspace_uuid = pool.workspace_uuid
+               AND peer.environment_uuid = pool.environment_uuid AND peer.template = pool.template
+               AND peer.network_policy_hash = pool.network_policy_hash AND peer.state = 'idle_paused') AS idle_count
     </update>
-
-    <update id="ReleaseBySandbox" result="returning" resultType="sandboxPoolRow">
-        UPDATE environment_sandbox_pool
-        SET state = 'idle_paused',
-            leased_sandbox_uuid = NULL,
-            last_released_at = NOW(),
-            updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND leased_sandbox_uuid = #{sandboxUUID}
-          AND state = 'leased'
-        RETURNING <include refid="columns"/>
-    </update>
-
-    <select id="CountIdleForKey" result="scalar" resultType="int64">
-        SELECT count(*) AS total
-        FROM environment_sandbox_pool
-        WHERE organization_uuid = #{key.OrganizationUUID}
-          AND workspace_uuid = #{key.WorkspaceUUID}
-          AND environment_uuid = #{key.EnvironmentUUID}
-          AND template = #{key.Template}
-          AND network_policy_hash = #{key.NetworkPolicyHash}
-          AND state = 'idle_paused'
-    </select>
-
-    <select id="CountIdlePeersForEntry" result="scalar" resultType="int64">
-        SELECT count(*) AS total
-        FROM environment_sandbox_pool target
-        JOIN environment_sandbox_pool peer
-          ON peer.organization_uuid = target.organization_uuid
-         AND peer.workspace_uuid = target.workspace_uuid
-         AND peer.environment_uuid = target.environment_uuid
-         AND peer.template = target.template
-         AND peer.network_policy_hash = target.network_policy_hash
-         AND peer.state = 'idle_paused'
-        WHERE target.organization_uuid = #{organizationUUID}
-          AND target.workspace_uuid = #{workspaceUUID}
-          AND target.uuid = #{poolEntryUUID}
-    </select>
 
     <select id="CountLiveForKey" result="scalar" resultType="int64">
         SELECT count(*) AS total
         FROM environment_sandbox_pool pool
-        LEFT JOIN environment_sandboxes sbx
-          ON sbx.uuid = pool.leased_sandbox_uuid
-         AND sbx.organization_uuid = pool.organization_uuid
-         AND sbx.workspace_uuid = pool.workspace_uuid
-        WHERE pool.organization_uuid = #{key.OrganizationUUID}
-          AND pool.workspace_uuid = #{key.WorkspaceUUID}
-          AND pool.environment_uuid = #{key.EnvironmentUUID}
-          AND pool.template = #{key.Template}
-          AND pool.network_policy_hash = #{key.NetworkPolicyHash}
-          AND (
-              pool.state = 'idle_paused'
-              OR (
-                  pool.state = 'leased'
-                  AND sbx.uuid IS NOT NULL
-                  AND (
-                      sbx.state IN ('creating', 'running', 'paused')
-                      OR (sbx.state = 'stopping' AND sbx.stop_reason = 'pool_returning')
-                  )
-              )
-          )
+        LEFT JOIN environment_sandboxes sbx ON sbx.uuid = pool.leased_sandbox_uuid
+         AND sbx.organization_uuid = pool.organization_uuid AND sbx.workspace_uuid = pool.workspace_uuid
+        WHERE <include refid="poolKeyWhere"/>
+          AND (pool.state = 'idle_paused'
+               OR (pool.state = 'leased' AND sbx.uuid IS NOT NULL
+                   AND (sbx.state IN ('creating', 'running', 'paused') OR (sbx.state = 'stopping' AND sbx.stop_reason = 'pool_returning'))))
     </select>
 
     <select id="CountPendingCreatingForKey" result="scalar" resultType="int64">
         SELECT CASE
             WHEN EXISTS (
-                SELECT 1
-                FROM environment_sandboxes
-                WHERE organization_uuid = #{key.OrganizationUUID}
-                  AND workspace_uuid = #{key.WorkspaceUUID}
-                  AND environment_uuid = #{key.EnvironmentUUID}
-                  AND template = #{key.Template}
-                  AND state = 'creating'
-                  AND provider_sandbox_id IS NULL
+                SELECT 1 FROM environment_sandboxes
+                WHERE organization_uuid = #{key.OrganizationUUID} AND workspace_uuid = #{key.WorkspaceUUID}
+                  AND environment_uuid = #{key.EnvironmentUUID} AND template = #{key.Template}
+                  AND state = 'creating' AND provider_sandbox_id IS NULL
             ) OR (
-                SELECT count(*)
-                FROM (
-                    SELECT 1
-                    FROM sessions
-                    WHERE organization_uuid = #{key.OrganizationUUID}
-                      AND workspace_uuid = #{key.WorkspaceUUID}
-                      AND environment_uuid = #{key.EnvironmentUUID}
-                      AND deleted_at IS NULL
-                      AND archived_at IS NULL
-                      AND status IN ('running', 'rescheduling')
+                SELECT count(*) FROM (
+                    SELECT 1 FROM sessions
+                    WHERE organization_uuid = #{key.OrganizationUUID} AND workspace_uuid = #{key.WorkspaceUUID}
+                      AND environment_uuid = #{key.EnvironmentUUID} AND deleted_at IS NULL
+                      AND archived_at IS NULL AND status IN ('running', 'rescheduling')
                     LIMIT 2
                 ) active_sessions
             ) &gt; 1 THEN CAST(1 AS bigint)
@@ -520,213 +165,82 @@
     <select id="FindStealablePausedSandbox" result="optional" resultType="string">
         SELECT sbx.uuid
         FROM environment_sandbox_pool pool
-        JOIN environment_sandboxes sbx
-          ON sbx.uuid = pool.leased_sandbox_uuid
-         AND sbx.organization_uuid = pool.organization_uuid
-         AND sbx.workspace_uuid = pool.workspace_uuid
-        LEFT JOIN environment_work work
-          ON work.uuid = sbx.work_uuid
-         AND work.workspace_uuid = sbx.workspace_uuid
-        LEFT JOIN sessions s
-          ON s.uuid = work.session_uuid
-         AND s.workspace_uuid = sbx.workspace_uuid
-        WHERE pool.organization_uuid = #{key.OrganizationUUID}
-          AND pool.workspace_uuid = #{key.WorkspaceUUID}
-          AND pool.environment_uuid = #{key.EnvironmentUUID}
-          AND pool.template = #{key.Template}
-          AND pool.network_policy_hash = #{key.NetworkPolicyHash}
-          AND pool.state = 'leased'
-          AND sbx.state = 'paused'
-          AND sbx.provider_sandbox_id IS NOT NULL
+        JOIN environment_sandboxes sbx ON sbx.uuid = pool.leased_sandbox_uuid
+         AND sbx.organization_uuid = pool.organization_uuid AND sbx.workspace_uuid = pool.workspace_uuid
+        LEFT JOIN environment_work work ON work.uuid = sbx.work_uuid AND work.workspace_uuid = sbx.workspace_uuid
+        LEFT JOIN sessions s ON s.uuid = work.session_uuid AND s.workspace_uuid = sbx.workspace_uuid
+        WHERE <include refid="poolKeyWhere"/>
+          AND pool.state = 'leased' AND sbx.state = 'paused' AND sbx.provider_sandbox_id IS NOT NULL
           AND sbx.phase_started_at &lt;= NOW() - INTERVAL '4 seconds'
-          AND (
-              work.session_uuid IS NULL
-              OR NOT EXISTS (
-                  SELECT 1
-                  FROM session_resources sr
-                  WHERE sr.workspace_uuid = sbx.workspace_uuid
-                    AND sr.session_uuid = work.session_uuid
-                    AND sr.deleted_at IS NULL
-                    AND sr.resource_type = 'git_repository'
-              )
-          )
-          AND (
-              work.session_uuid IS NULL
-              OR NOT EXISTS (
-                  SELECT 1
-                  FROM sandbox_tool_calls tc
-                  JOIN code_sessions cs
-                    ON cs.uuid = tc.code_session_uuid
-                   AND cs.workspace_uuid = sbx.workspace_uuid
-                  WHERE cs.session_uuid = work.session_uuid
-                    AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
-              )
-          )
+          AND (work.session_uuid IS NULL OR NOT EXISTS (
+              SELECT 1 FROM session_resources sr
+              WHERE sr.workspace_uuid = sbx.workspace_uuid AND sr.session_uuid = work.session_uuid
+                AND sr.deleted_at IS NULL AND sr.resource_type = 'git_repository'
+          ))
+          AND (work.session_uuid IS NULL OR NOT EXISTS (
+              SELECT 1 FROM sandbox_tool_calls tc
+              JOIN code_sessions cs ON cs.uuid = tc.code_session_uuid AND cs.workspace_uuid = sbx.workspace_uuid
+              WHERE cs.session_uuid = work.session_uuid AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
+          ))
         ORDER BY CASE WHEN s.status = 'running' THEN 1 ELSE 0 END ASC, sbx.phase_started_at ASC, sbx.uuid ASC
         LIMIT 1
     </select>
 
+    <sql id="drainVictims">
+        UPDATE environment_sandbox_pool pool SET state = 'draining', leased_sandbox_uuid = NULL, updated_at = NOW()
+        FROM victims WHERE pool.uuid = victims.uuid
+        RETURNING <include refid="poolColumns"/>
+    </sql>
+
     <update id="ClaimExcessIdle" result="returning" resultType="sandboxPoolRow">
         WITH victims AS (
-            SELECT uuid
-            FROM environment_sandbox_pool
-            WHERE organization_uuid = #{key.OrganizationUUID}
-              AND workspace_uuid = #{key.WorkspaceUUID}
-              AND environment_uuid = #{key.EnvironmentUUID}
-              AND template = #{key.Template}
-              AND network_policy_hash = #{key.NetworkPolicyHash}
-              AND state = 'idle_paused'
-            ORDER BY last_released_at ASC NULLS FIRST, uuid ASC
-            LIMIT #{limit}
-            FOR UPDATE SKIP LOCKED
+            SELECT pool.uuid FROM environment_sandbox_pool pool
+            WHERE <include refid="poolKeyWhere"/> AND pool.state = 'idle_paused'
+            ORDER BY pool.last_released_at ASC NULLS FIRST, pool.uuid ASC
+            LIMIT #{limit} FOR UPDATE SKIP LOCKED
         )
-        UPDATE environment_sandbox_pool pool
-        SET state = 'draining',
-            updated_at = NOW()
-        FROM victims
-        WHERE pool.uuid = victims.uuid
-        RETURNING
-            pool.uuid,
-            pool.organization_uuid,
-            pool.workspace_uuid,
-            pool.environment_uuid,
-            pool.template,
-            pool.network_policy_hash,
-            pool.provider_sandbox_id,
-            pool.state,
-            pool.leased_sandbox_uuid,
-            pool.lease_count,
-            pool.last_leased_at,
-            pool.last_released_at,
-            pool.created_at,
-            pool.updated_at,
-            pool.destroyed_at
+        <include refid="drainVictims"/>
     </update>
 
     <update id="ClaimExpiredIdle" result="returning" resultType="sandboxPoolRow">
         WITH victims AS (
-            SELECT uuid
-            FROM environment_sandbox_pool
-            WHERE state = 'idle_paused'
-              AND last_released_at &lt;= #{cutoff}
+            SELECT uuid FROM environment_sandbox_pool
+            WHERE state = 'idle_paused' AND last_released_at &lt;= #{cutoff}
             ORDER BY last_released_at ASC, uuid ASC
-            LIMIT #{limit}
-            FOR UPDATE SKIP LOCKED
+            LIMIT #{limit} FOR UPDATE SKIP LOCKED
         )
-        UPDATE environment_sandbox_pool pool
-        SET state = 'draining',
-            updated_at = NOW()
-        FROM victims
-        WHERE pool.uuid = victims.uuid
-        RETURNING
-            pool.uuid,
-            pool.organization_uuid,
-            pool.workspace_uuid,
-            pool.environment_uuid,
-            pool.template,
-            pool.network_policy_hash,
-            pool.provider_sandbox_id,
-            pool.state,
-            pool.leased_sandbox_uuid,
-            pool.lease_count,
-            pool.last_leased_at,
-            pool.last_released_at,
-            pool.created_at,
-            pool.updated_at,
-            pool.destroyed_at
+        <include refid="drainVictims"/>
     </update>
 
     <update id="ClaimOrphanedLeased" result="returning" resultType="sandboxPoolRow">
         WITH victims AS (
-            SELECT pool.uuid
-            FROM environment_sandbox_pool pool
-            LEFT JOIN environment_sandboxes sbx
-              ON sbx.uuid = pool.leased_sandbox_uuid
-             AND sbx.organization_uuid = pool.organization_uuid
-             AND sbx.workspace_uuid = pool.workspace_uuid
-            WHERE pool.state = 'leased'
-              AND pool.updated_at &lt;= #{cutoff}
-              AND (
-                  pool.leased_sandbox_uuid IS NULL
-                  OR sbx.uuid IS NULL
-                  OR sbx.state IN ('stopped', 'failed')
-              )
+            SELECT pool.uuid FROM environment_sandbox_pool pool
+            LEFT JOIN environment_sandboxes sbx ON sbx.uuid = pool.leased_sandbox_uuid
+             AND sbx.organization_uuid = pool.organization_uuid AND sbx.workspace_uuid = pool.workspace_uuid
+            WHERE pool.state = 'leased' AND pool.updated_at &lt;= #{cutoff}
+              AND (pool.leased_sandbox_uuid IS NULL OR sbx.uuid IS NULL OR sbx.state IN ('stopped', 'failed'))
             ORDER BY pool.updated_at ASC, pool.uuid ASC
-            LIMIT #{limit}
-            FOR UPDATE OF pool SKIP LOCKED
+            LIMIT #{limit} FOR UPDATE OF pool SKIP LOCKED
         )
-        UPDATE environment_sandbox_pool pool
-        SET state = 'draining',
-            leased_sandbox_uuid = NULL,
-            updated_at = NOW()
-        FROM victims
-        WHERE pool.uuid = victims.uuid
-        RETURNING
-            pool.uuid,
-            pool.organization_uuid,
-            pool.workspace_uuid,
-            pool.environment_uuid,
-            pool.template,
-            pool.network_policy_hash,
-            pool.provider_sandbox_id,
-            pool.state,
-            pool.leased_sandbox_uuid,
-            pool.lease_count,
-            pool.last_leased_at,
-            pool.last_released_at,
-            pool.created_at,
-            pool.updated_at,
-            pool.destroyed_at
+        <include refid="drainVictims"/>
     </update>
 
     <select id="ListDraining" resultType="sandboxPoolRow">
-        SELECT <include refid="columns"/>
-        FROM environment_sandbox_pool
-        WHERE state = 'draining'
-        ORDER BY updated_at ASC, uuid ASC
-        LIMIT #{limit}
+        SELECT <include refid="columns"/> FROM environment_sandbox_pool
+        WHERE state = 'draining' ORDER BY updated_at ASC, uuid ASC LIMIT #{limit}
     </select>
 
     <update id="MarkDrainingByProviderID" result="rows">
         UPDATE environment_sandbox_pool
-        SET state = 'draining',
-            leased_sandbox_uuid = NULL,
-            updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND provider_sandbox_id = #{providerSandboxID}
-          AND state IN ('leased', 'idle_paused')
-    </update>
-
-    <update id="MarkDestroyedByUUID" result="rows">
-        UPDATE environment_sandbox_pool
-        SET state = 'destroyed',
-            leased_sandbox_uuid = NULL,
-            destroyed_at = COALESCE(destroyed_at, NOW()),
-            updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{poolEntryUUID}
-          AND state &lt;&gt; 'destroyed'
+        SET state = 'draining', leased_sandbox_uuid = NULL, updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
+          AND provider_sandbox_id = #{providerSandboxID} AND state IN ('leased', 'idle_paused')
     </update>
 
     <update id="MarkDestroyedByProviderID" result="rows">
         UPDATE environment_sandbox_pool
-        SET state = 'destroyed',
-            leased_sandbox_uuid = NULL,
-            destroyed_at = COALESCE(destroyed_at, NOW()),
-            updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND provider_sandbox_id = #{providerSandboxID}
-          AND state &lt;&gt; 'destroyed'
+        SET state = 'destroyed', leased_sandbox_uuid = NULL, destroyed_at = COALESCE(destroyed_at, NOW()), updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
+          AND provider_sandbox_id = #{providerSandboxID} AND state &lt;&gt; 'destroyed'
     </update>
-
-    <select id="CountLiveForTenant" result="scalar" resultType="int64">
-        SELECT count(*) AS total
-        FROM environment_sandbox_pool
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND state IN ('leased', 'idle_paused', 'draining')
-    </select>
 </mapper>

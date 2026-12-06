@@ -45,12 +45,12 @@ func (s *fakeStore) FindSessionPortTarget(_ context.Context, sessionUUID string)
 	return s.target, nil
 }
 
-func (s *fakeStore) TransitionSandboxPhase(_ context.Context, transition db.SandboxPhaseTransition) (db.SandboxAttribution, db.SandboxPhaseDelta, error) {
+func (s *fakeStore) TransitionSandboxPhase(_ context.Context, transition db.SandboxPhaseTransition) (db.SandboxPhaseDelta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.transitions.Add(1)
 	s.lastPhase = transition.NextPhase
-	return db.SandboxAttribution{}, db.SandboxPhaseDelta{}, nil
+	return db.SandboxPhaseDelta{}, nil
 }
 
 func (s *fakeStore) TouchCodeSessionPortAccess(context.Context, string, string, string, time.Time, time.Duration) error {

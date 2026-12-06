@@ -1,270 +1,116 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mapper namespace="EnvironmentSandboxMapper">
     <sql id="columns">
-        uuid,
-        external_id,
-        organization_uuid,
-        workspace_uuid,
-        environment_uuid,
-        environment_external_id,
-        work_uuid,
-        work_external_id,
-        provider,
-        template,
-        provider_sandbox_id,
-        state,
-        stop_reason,
-        metadata,
-        last_error,
-        phase_state,
-        phase_started_at,
-        preparing_ms,
-        tool_executing_ms,
-        port_serving_ms,
-        idle_running_ms,
-        paused_ms,
-        stopping_ms,
-        lease_expires_at,
-        provider_lease_count,
-        pool_entry_uuid,
-        created_at,
-        updated_at,
-        stopped_at
+        uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
+        work_uuid, work_external_id, provider, template, provider_sandbox_id, state, stop_reason,
+        metadata, last_error, phase_state, phase_started_at, preparing_ms, tool_executing_ms,
+        port_serving_ms, idle_running_ms, paused_ms, stopping_ms, lease_expires_at,
+        provider_lease_count, pool_entry_uuid, created_at, updated_at, stopped_at
+    </sql>
+    <sql id="phaseDeltaColumns">
+        CASE WHEN sandbox.phase_state = 'preparing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - sandbox.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS preparing_ms,
+        CASE WHEN sandbox.phase_state = 'tool_executing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - sandbox.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS tool_executing_ms,
+        CASE WHEN sandbox.phase_state = 'port_serving' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - sandbox.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS port_serving_ms,
+        CASE WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= clk.ts
+             THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (sandbox.lease_expires_at - sandbox.phase_started_at)) * 1000)) AS bigint)
+             WHEN sandbox.phase_state = 'idle_running'
+             THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - sandbox.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS idle_running_ms,
+        CASE WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= clk.ts
+             THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - GREATEST(sandbox.lease_expires_at, sandbox.phase_started_at))) * 1000)) AS bigint)
+             WHEN sandbox.phase_state = 'paused'
+             THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - sandbox.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS paused_ms,
+        CASE WHEN sandbox.phase_state = 'stopping' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - sandbox.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS stopping_ms
+    </sql>
+    <sql id="applyPhaseDelta">
+        preparing_ms = sbx.preparing_ms + delta.preparing_ms, tool_executing_ms = sbx.tool_executing_ms + delta.tool_executing_ms,
+        port_serving_ms = sbx.port_serving_ms + delta.port_serving_ms, idle_running_ms = sbx.idle_running_ms + delta.idle_running_ms,
+        paused_ms = sbx.paused_ms + delta.paused_ms, stopping_ms = sbx.stopping_ms + delta.stopping_ms
     </sql>
 
     <insert id="Insert" result="returning" resultType="environmentSandboxMapperRow">
         INSERT INTO environment_sandboxes (
-            uuid,
-            external_id,
-            organization_uuid,
-            workspace_uuid,
-            environment_uuid,
-            environment_external_id,
-            work_uuid,
-            work_external_id,
-            provider,
-            template,
-            provider_sandbox_id,
-            state,
-            metadata,
-            last_error,
-            phase_state,
-            phase_started_at,
-            pool_entry_uuid,
-            created_at,
-            updated_at
+            uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
+            work_uuid, work_external_id, provider, template, provider_sandbox_id, state, metadata,
+            last_error, phase_state, phase_started_at, pool_entry_uuid, created_at, updated_at
         ) VALUES (
-            #{params.UUID},
-            #{params.ExternalID},
-            #{params.OrganizationUUID},
-            #{params.WorkspaceUUID},
-            #{params.EnvironmentUUID},
-            #{params.EnvironmentExternalID},
-            #{params.WorkUUID},
-            #{params.WorkExternalID},
-            #{params.Provider},
-            #{params.Template},
-            #{params.ProviderSandboxID},
-            #{params.State},
-            CAST(#{params.Metadata,sensitive=true} AS jsonb),
-            #{params.LastError,sensitive=true},
-            'preparing',
-            #{params.CreatedAt},
-            #{params.PoolEntryUUID},
-            #{params.CreatedAt},
-            #{params.CreatedAt}
+            #{params.UUID}, #{params.ExternalID}, #{params.OrganizationUUID}, #{params.WorkspaceUUID},
+            #{params.EnvironmentUUID}, #{params.EnvironmentExternalID}, #{params.WorkUUID}, #{params.WorkExternalID},
+            #{params.Provider}, #{params.Template}, #{params.ProviderSandboxID}, #{params.State},
+            CAST(#{params.Metadata,sensitive=true} AS jsonb), #{params.LastError,sensitive=true},
+            'preparing', #{params.CreatedAt}, #{params.PoolEntryUUID}, #{params.CreatedAt}, #{params.CreatedAt}
         )
-        RETURNING
-        <include refid="columns"/>
+        RETURNING <include refid="columns"/>
     </insert>
 
     <select id="FindByUUID" result="optional" resultType="environmentSandboxMapperRow">
-        SELECT <include refid="columns"/>
-        FROM environment_sandboxes
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{sandboxUUID}
+        SELECT <include refid="columns"/> FROM environment_sandboxes
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{sandboxUUID}
     </select>
 
     <select id="LockByUUID" result="optional" resultType="environmentSandboxMapperRow">
-        SELECT
-            <include refid="columns"/>,
-            NOW() AS db_now,
-            FALSE AS has_active_tool_calls,
-            CAST(NULL AS text) AS removal_reason
-        FROM environment_sandboxes
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{sandboxUUID}
+        SELECT <include refid="columns"/>, NOW() AS db_now FROM environment_sandboxes
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{sandboxUUID}
         FOR UPDATE
     </select>
 
-    <select id="LockForPoolOp" result="optional" resultType="environmentSandboxMapperRow">
-        WITH locked AS MATERIALIZED (
-            SELECT
-                <include refid="columns"/>,
-                NOW() AS db_now
-            FROM environment_sandboxes
-            WHERE organization_uuid = #{organizationUUID}
-              AND workspace_uuid = #{workspaceUUID}
-              AND uuid = #{sandboxUUID}
-            FOR UPDATE
-        )
-        SELECT
-            locked.uuid,
-            locked.external_id,
-            locked.organization_uuid,
-            locked.workspace_uuid,
-            locked.environment_uuid,
-            locked.environment_external_id,
-            locked.work_uuid,
-            locked.work_external_id,
-            locked.provider,
-            locked.provider_sandbox_id,
-            locked.template,
-            locked.state,
-            locked.stop_reason,
-            locked.last_error,
-            locked.metadata,
-            locked.phase_state,
-            locked.phase_started_at,
-            locked.preparing_ms,
-            locked.tool_executing_ms,
-            locked.port_serving_ms,
-            locked.idle_running_ms,
-            locked.paused_ms,
-            locked.stopping_ms,
-            locked.lease_expires_at,
-            locked.provider_lease_count,
-            locked.pool_entry_uuid,
-            locked.created_at,
-            locked.updated_at,
-            locked.stopped_at,
-            locked.db_now,
-            EXISTS (
-                SELECT 1
-                FROM code_sessions cs
-                JOIN sandbox_tool_calls tc
-                  ON tc.organization_uuid = cs.organization_uuid
-                 AND tc.workspace_uuid = cs.workspace_uuid
-                 AND tc.code_session_uuid = cs.uuid
-                 AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
-                WHERE cs.workspace_uuid = work.workspace_uuid
-                  AND cs.session_uuid = work.session_uuid
-                  AND cs.organization_uuid = work.organization_uuid
-                  AND cs.environment_uuid = work.environment_uuid
-                  AND cs.deleted_at IS NULL
-            ) AS has_active_tool_calls,
-            CAST(NULL AS text) AS removal_reason
-        FROM locked
-        LEFT JOIN environment_work work
-          ON work.uuid = locked.work_uuid
-         AND work.organization_uuid = locked.organization_uuid
-         AND work.workspace_uuid = locked.workspace_uuid
-    </select>
-
     <select id="LockByExternalID" result="optional" resultType="environmentSandboxMapperRow">
-        SELECT
-            <include refid="columns"/>,
-            NOW() AS db_now,
-            FALSE AS has_active_tool_calls,
-            CAST(NULL AS text) AS removal_reason
-        FROM environment_sandboxes
-        WHERE workspace_uuid = #{workspaceUUID}
-          AND external_id = #{externalID}
+        SELECT <include refid="columns"/>, NOW() AS db_now FROM environment_sandboxes
+        WHERE workspace_uuid = #{workspaceUUID} AND external_id = #{externalID}
         FOR UPDATE
     </select>
 
     <update id="MarkRunningAtomic" result="returning" resultType="environmentSandboxPhaseDeltaRow">
         WITH owner_session AS MATERIALIZED (
-            SELECT
-                s.uuid AS session_uuid,
+            SELECT s.uuid AS session_uuid,
                 CASE
                     WHEN s.deleted_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_deleted'
-                    WHEN s.archived_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_archived'
-                    WHEN work.state = 'stopped' AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_archived'
+                    WHEN (s.archived_at IS NOT NULL OR work.state = 'stopped') AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_archived'
                     ELSE NULL
                 END AS session_removal_reason
             FROM environment_sandboxes sandbox
-            JOIN environment_work work
-              ON work.uuid = sandbox.work_uuid
-             AND work.organization_uuid = sandbox.organization_uuid
-             AND work.workspace_uuid = sandbox.workspace_uuid
-            JOIN sessions s
-              ON s.uuid = work.session_uuid
-             AND s.organization_uuid = work.organization_uuid
-             AND s.workspace_uuid = work.workspace_uuid
-            JOIN environments env
-              ON env.uuid = s.environment_uuid
-             AND env.organization_uuid = s.organization_uuid
-             AND env.workspace_uuid = s.workspace_uuid
-            WHERE sandbox.workspace_uuid = #{params.WorkspaceUUID}
-              AND sandbox.external_id = #{params.ExternalID}
+            JOIN environment_work work ON work.uuid = sandbox.work_uuid
+             AND work.organization_uuid = sandbox.organization_uuid AND work.workspace_uuid = sandbox.workspace_uuid
+            JOIN sessions s ON s.uuid = work.session_uuid
+             AND s.organization_uuid = work.organization_uuid AND s.workspace_uuid = work.workspace_uuid
+            JOIN environments env ON env.uuid = s.environment_uuid
+             AND env.organization_uuid = s.organization_uuid AND env.workspace_uuid = s.workspace_uuid
+            WHERE sandbox.workspace_uuid = #{workspaceUUID} AND sandbox.external_id = #{externalID}
             FOR NO KEY UPDATE OF work
         ),
         target AS MATERIALIZED (
-            SELECT
-                sbx.uuid,
-                sbx.organization_uuid,
-                sbx.workspace_uuid,
-                sbx.work_uuid,
-                sbx.state,
-                sbx.stop_reason,
-                sbx.phase_state,
-                sbx.phase_started_at,
+            SELECT sbx.uuid, sbx.organization_uuid, sbx.workspace_uuid, sbx.work_uuid, sbx.state, sbx.stop_reason,
+                sbx.phase_state, sbx.phase_started_at,
                 COALESCE(
                     (SELECT session_removal_reason FROM owner_session LIMIT 1),
-                    CASE
-                        WHEN sbx.stop_reason IN ('session_archived', 'session_deleted') THEN sbx.stop_reason
-                        ELSE NULL
-                    END
+                    CASE WHEN sbx.stop_reason IN ('session_archived', 'session_deleted') THEN sbx.stop_reason ELSE NULL END
                 ) AS removal_reason
             FROM environment_sandboxes sbx
-            WHERE sbx.workspace_uuid = #{params.WorkspaceUUID}
-              AND sbx.external_id = #{params.ExternalID}
+            WHERE sbx.workspace_uuid = #{workspaceUUID} AND sbx.external_id = #{externalID}
             FOR UPDATE
         ),
         settled AS MATERIALIZED (
-            SELECT
-                target.uuid,
-                target.organization_uuid,
-                target.workspace_uuid,
-                target.work_uuid,
-                target.state,
-                target.stop_reason,
-                target.phase_state,
-                target.removal_reason,
-                clk.ts AS ts,
+            SELECT target.uuid, target.organization_uuid, target.workspace_uuid, target.work_uuid,
+                target.state, target.stop_reason, target.phase_state, target.removal_reason, clk.ts AS ts,
                 CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - target.phase_started_at)) * 1000)) AS bigint) AS elapsed_ms
-            FROM target
-            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+            FROM target CROSS JOIN (SELECT clock_timestamp() AS ts) clk
         ),
         updated_work AS (
             UPDATE environment_work work
-            SET metadata = jsonb_set(
-                    COALESCE(work.metadata, CAST('{}' AS jsonb)),
-                    ARRAY['provider_sandbox_id'],
-                    to_jsonb(CAST(#{params.ProviderSandboxID} AS text)),
-                    TRUE
-                ),
+            SET metadata = jsonb_set(COALESCE(work.metadata, CAST('{}' AS jsonb)), ARRAY['provider_sandbox_id'], to_jsonb(CAST(#{providerSandboxID} AS text)), TRUE),
                 updated_at = settled.ts
             FROM settled
-            WHERE settled.removal_reason IS NULL
-              AND settled.work_uuid IS NOT NULL
-              AND settled.phase_state &lt;&gt; 'terminal'
+            WHERE settled.removal_reason IS NULL AND settled.work_uuid IS NOT NULL AND settled.phase_state &lt;&gt; 'terminal'
               AND NOT (settled.state = 'stopped' AND settled.stop_reason IN ('session_archived', 'session_deleted', 'pool_returned'))
-              AND work.organization_uuid = settled.organization_uuid
-              AND work.workspace_uuid = settled.workspace_uuid
-              AND work.uuid = settled.work_uuid
-              AND work.deleted_at IS NULL
-              AND COALESCE(work.metadata -&gt;&gt; 'provider_sandbox_id', '') &lt;&gt; #{params.ProviderSandboxID}
+              AND work.organization_uuid = settled.organization_uuid AND work.workspace_uuid = settled.workspace_uuid
+              AND work.uuid = settled.work_uuid AND work.deleted_at IS NULL
+              AND COALESCE(work.metadata -&gt;&gt; 'provider_sandbox_id', '') &lt;&gt; #{providerSandboxID}
             RETURNING work.uuid
         )
         UPDATE environment_sandboxes sbx
         SET state = CASE WHEN settled.removal_reason IS NOT NULL THEN 'stopping' ELSE 'running' END,
             stop_reason = COALESCE(settled.removal_reason, sbx.stop_reason),
-            provider_sandbox_id = #{params.ProviderSandboxID},
-            phase_state = CASE WHEN settled.removal_reason IS NOT NULL THEN 'stopping' ELSE #{params.InitialPhase} END,
+            provider_sandbox_id = #{providerSandboxID},
+            phase_state = CASE WHEN settled.removal_reason IS NOT NULL THEN 'stopping' ELSE #{initialPhase} END,
             phase_started_at = settled.ts,
             preparing_ms = sbx.preparing_ms + CASE WHEN settled.phase_state = 'preparing' THEN settled.elapsed_ms ELSE 0 END,
             tool_executing_ms = sbx.tool_executing_ms + CASE WHEN settled.phase_state = 'tool_executing' THEN settled.elapsed_ms ELSE 0 END,
@@ -273,129 +119,59 @@
             paused_ms = sbx.paused_ms + CASE WHEN settled.phase_state = 'paused' THEN settled.elapsed_ms ELSE 0 END,
             stopping_ms = sbx.stopping_ms + CASE WHEN settled.phase_state = 'stopping' THEN settled.elapsed_ms ELSE 0 END,
             tool_call_ready_at = COALESCE(sbx.tool_call_ready_at, settled.ts),
-            lease_expires_at = CASE WHEN settled.removal_reason IS NOT NULL THEN CAST(NULL AS timestamptz) ELSE CAST(#{params.LeaseExpiresAt} AS timestamptz) END,
+            lease_expires_at = CASE WHEN settled.removal_reason IS NOT NULL THEN CAST(NULL AS timestamptz) ELSE CAST(#{leaseExpiresAt} AS timestamptz) END,
             updated_at = settled.ts
         FROM settled
-        WHERE sbx.organization_uuid = settled.organization_uuid
-          AND sbx.workspace_uuid = settled.workspace_uuid
-          AND sbx.uuid = settled.uuid
+        WHERE sbx.organization_uuid = settled.organization_uuid AND sbx.workspace_uuid = settled.workspace_uuid AND sbx.uuid = settled.uuid
           AND settled.phase_state &lt;&gt; 'terminal'
           AND NOT (settled.state = 'stopped' AND settled.stop_reason IN ('session_archived', 'session_deleted', 'pool_returned'))
-        RETURNING
-            settled.phase_state AS prev_phase_state,
-            settled.elapsed_ms AS phase_elapsed_ms
+        RETURNING settled.phase_state AS prev_phase_state, settled.elapsed_ms AS phase_elapsed_ms
     </update>
 
-    <update id="BeginPoolReturnAtomic" result="returning" resultType="environmentSandboxReturnDeltaRow">
+    <update id="TransitionIdleSandboxAtomic" result="returning" resultType="sandboxPhaseDeltaRow">
         WITH locked_cs AS MATERIALIZED (
             SELECT cs.uuid
             FROM environment_sandboxes sandbox
-            JOIN environment_work work
-              ON work.uuid = sandbox.work_uuid
-             AND work.organization_uuid = sandbox.organization_uuid
-             AND work.workspace_uuid = sandbox.workspace_uuid
-            JOIN code_sessions cs
-              ON cs.organization_uuid = work.organization_uuid
-             AND cs.workspace_uuid = work.workspace_uuid
-             AND cs.environment_uuid = work.environment_uuid
-             AND cs.session_uuid = work.session_uuid
-             AND cs.deleted_at IS NULL
-            WHERE sandbox.organization_uuid = #{organizationUUID}
-              AND sandbox.workspace_uuid = #{workspaceUUID}
-              AND sandbox.uuid = #{sandboxUUID}
-            ORDER BY cs.created_at DESC, cs.uuid DESC
-            LIMIT 1
+            JOIN environment_work work ON work.uuid = sandbox.work_uuid
+             AND work.organization_uuid = sandbox.organization_uuid AND work.workspace_uuid = sandbox.workspace_uuid
+            JOIN code_sessions cs ON cs.organization_uuid = work.organization_uuid AND cs.workspace_uuid = work.workspace_uuid
+             AND cs.environment_uuid = work.environment_uuid AND cs.session_uuid = work.session_uuid AND cs.deleted_at IS NULL
+            WHERE sandbox.organization_uuid = #{params.OrganizationUUID}
+              AND sandbox.workspace_uuid = #{params.WorkspaceUUID} AND sandbox.uuid = #{params.SandboxUUID}
+            ORDER BY cs.created_at DESC, cs.uuid DESC LIMIT 1
             FOR NO KEY UPDATE OF cs
         ),
-        locked_sbx AS MATERIALIZED (
-            SELECT
-                sbx.uuid,
-                sbx.organization_uuid,
-                sbx.workspace_uuid,
-                sbx.work_uuid,
-                sbx.phase_state,
-                sbx.phase_started_at,
-                sbx.lease_expires_at
+        sandbox AS MATERIALIZED (
+            SELECT sbx.uuid, sbx.organization_uuid, sbx.workspace_uuid, sbx.work_uuid,
+                   sbx.phase_state, sbx.phase_started_at, sbx.lease_expires_at
             FROM environment_sandboxes sbx
-            WHERE sbx.organization_uuid = #{organizationUUID}
-              AND sbx.workspace_uuid = #{workspaceUUID}
-              AND sbx.uuid = #{sandboxUUID}
-              AND (SELECT count(*) FROM locked_cs) &gt;= 0
-              AND sbx.state IN ('running', 'paused')
+            WHERE sbx.organization_uuid = #{params.OrganizationUUID} AND sbx.workspace_uuid = #{params.WorkspaceUUID}
+              AND sbx.uuid = #{params.SandboxUUID} AND (SELECT count(*) FROM locked_cs) &gt;= 0
+              AND sbx.state IN <foreach collection="params.AllowedStates" item="state" open="(" separator="," close=")">#{state}</foreach>
               AND sbx.phase_state &lt;&gt; 'terminal'
-              AND sbx.pool_entry_uuid IS NOT NULL
+              <if test="params.RequirePoolEntry">AND sbx.pool_entry_uuid IS NOT NULL AND sbx.provider_sandbox_id IS NOT NULL</if>
             FOR UPDATE
         ),
-        eligible AS MATERIALIZED (
-            SELECT
-                locked_sbx.uuid,
-                locked_sbx.organization_uuid,
-                locked_sbx.workspace_uuid,
-                clk.ts AS ts,
-                CASE WHEN locked_sbx.phase_state = 'preparing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS preparing_delta_ms,
-                CASE WHEN locked_sbx.phase_state = 'tool_executing' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS tool_executing_delta_ms,
-                CASE WHEN locked_sbx.phase_state = 'port_serving' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS port_serving_delta_ms,
-                CASE
-                    WHEN locked_sbx.phase_state = 'idle_running' AND locked_sbx.lease_expires_at IS NOT NULL AND locked_sbx.lease_expires_at &lt;= clk.ts
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (locked_sbx.lease_expires_at - locked_sbx.phase_started_at)) * 1000)) AS bigint)
-                    WHEN locked_sbx.phase_state = 'idle_running'
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint)
-                    ELSE 0
-                END AS idle_running_delta_ms,
-                CASE
-                    WHEN locked_sbx.phase_state = 'idle_running' AND locked_sbx.lease_expires_at IS NOT NULL AND locked_sbx.lease_expires_at &lt;= clk.ts
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - GREATEST(locked_sbx.lease_expires_at, locked_sbx.phase_started_at))) * 1000)) AS bigint)
-                    WHEN locked_sbx.phase_state = 'paused'
-                    THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint)
-                    ELSE 0
-                END AS paused_delta_ms,
-                CASE WHEN locked_sbx.phase_state = 'stopping' THEN CAST(GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (clk.ts - locked_sbx.phase_started_at)) * 1000)) AS bigint) ELSE 0 END AS stopping_delta_ms
-            FROM locked_sbx
-            CROSS JOIN (SELECT clock_timestamp() AS ts) clk
-            WHERE NOT (locked_sbx.phase_state = 'port_serving' AND locked_sbx.lease_expires_at IS NOT NULL AND locked_sbx.lease_expires_at &gt; clk.ts)
+        delta AS MATERIALIZED (
+            SELECT sandbox.uuid, sandbox.organization_uuid, sandbox.workspace_uuid, clk.ts AS ts, <include refid="phaseDeltaColumns"/>
+            FROM sandbox CROSS JOIN (SELECT clock_timestamp() AS ts) clk
+            WHERE NOT (sandbox.phase_state = 'port_serving' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &gt; clk.ts)
               AND NOT EXISTS (
-                SELECT 1
-                FROM environment_work work
-                JOIN code_sessions cs
-                  ON cs.organization_uuid = work.organization_uuid
-                 AND cs.workspace_uuid = work.workspace_uuid
-                 AND cs.environment_uuid = work.environment_uuid
-                 AND cs.session_uuid = work.session_uuid
-                 AND cs.deleted_at IS NULL
-                JOIN sandbox_tool_calls tc
-                  ON tc.organization_uuid = cs.organization_uuid
-                 AND tc.workspace_uuid = cs.workspace_uuid
-                 AND tc.code_session_uuid = cs.uuid
-                 AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
-                WHERE work.uuid = locked_sbx.work_uuid
-                  AND work.organization_uuid = locked_sbx.organization_uuid
-                  AND work.workspace_uuid = locked_sbx.workspace_uuid
+                SELECT 1 FROM environment_work work
+                JOIN code_sessions cs ON cs.organization_uuid = work.organization_uuid AND cs.workspace_uuid = work.workspace_uuid
+                 AND cs.environment_uuid = work.environment_uuid AND cs.session_uuid = work.session_uuid AND cs.deleted_at IS NULL
+                JOIN sandbox_tool_calls tc ON tc.organization_uuid = cs.organization_uuid AND tc.workspace_uuid = cs.workspace_uuid
+                 AND tc.code_session_uuid = cs.uuid AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
+                WHERE work.uuid = sandbox.work_uuid AND work.organization_uuid = sandbox.organization_uuid AND work.workspace_uuid = sandbox.workspace_uuid
             )
         )
         UPDATE environment_sandboxes sbx
-        SET state = 'stopping',
-            stop_reason = 'pool_returning',
-            phase_state = 'stopping',
-            phase_started_at = eligible.ts,
-            preparing_ms = sbx.preparing_ms + eligible.preparing_delta_ms,
-            tool_executing_ms = sbx.tool_executing_ms + eligible.tool_executing_delta_ms,
-            port_serving_ms = sbx.port_serving_ms + eligible.port_serving_delta_ms,
-            idle_running_ms = sbx.idle_running_ms + eligible.idle_running_delta_ms,
-            paused_ms = sbx.paused_ms + eligible.paused_delta_ms,
-            stopping_ms = sbx.stopping_ms + eligible.stopping_delta_ms,
-            lease_expires_at = NULL,
-            updated_at = eligible.ts
-        FROM eligible
-        WHERE sbx.organization_uuid = eligible.organization_uuid
-          AND sbx.workspace_uuid = eligible.workspace_uuid
-          AND sbx.uuid = eligible.uuid
-        RETURNING
-            eligible.preparing_delta_ms,
-            eligible.tool_executing_delta_ms,
-            eligible.port_serving_delta_ms,
-            eligible.idle_running_delta_ms,
-            eligible.paused_delta_ms,
-            eligible.stopping_delta_ms
+        SET state = #{params.NextState}, stop_reason = COALESCE(#{params.StopReason}, sbx.stop_reason),
+            phase_state = #{params.NextPhase}, phase_started_at = delta.ts, <include refid="applyPhaseDelta"/>,
+            lease_expires_at = NULL, updated_at = delta.ts
+        FROM delta
+        WHERE sbx.organization_uuid = delta.organization_uuid AND sbx.workspace_uuid = delta.workspace_uuid AND sbx.uuid = delta.uuid
+        RETURNING delta.preparing_ms, delta.tool_executing_ms, delta.port_serving_ms, delta.idle_running_ms, delta.paused_ms, delta.stopping_ms
     </update>
 
     <select id="LockOwnerSession" result="optional" resultType="string">
@@ -406,27 +182,6 @@
             AND sandbox.organization_uuid = work.organization_uuid AND sandbox.workspace_uuid = work.workspace_uuid
         WHERE sandbox.workspace_uuid = #{workspaceUUID} AND sandbox.external_id = #{sandboxExternalID}
         FOR UPDATE OF s
-    </select>
-
-    <select id="LockCodeSessionForSandbox" result="optional" resultType="string">
-        SELECT cs.uuid
-        FROM environment_sandboxes sandbox
-        JOIN environment_work work
-          ON work.uuid = sandbox.work_uuid
-         AND work.organization_uuid = sandbox.organization_uuid
-         AND work.workspace_uuid = sandbox.workspace_uuid
-        JOIN code_sessions cs
-          ON cs.organization_uuid = work.organization_uuid
-         AND cs.workspace_uuid = work.workspace_uuid
-         AND cs.environment_uuid = work.environment_uuid
-         AND cs.session_uuid = work.session_uuid
-         AND cs.deleted_at IS NULL
-        WHERE sandbox.organization_uuid = #{organizationUUID}
-          AND sandbox.workspace_uuid = #{workspaceUUID}
-          AND sandbox.uuid = #{sandboxUUID}
-        ORDER BY cs.created_at DESC, cs.uuid DESC
-        LIMIT 1
-        FOR NO KEY UPDATE OF cs
     </select>
 
     <update id="UpdateState" result="exec">
@@ -460,230 +215,101 @@
 
     <update id="UpdatePhase" result="rows">
         UPDATE environment_sandboxes
-        SET state = #{params.State},
-            stop_reason = COALESCE(#{params.StopReason}, stop_reason),
+        SET state = #{params.State}, stop_reason = COALESCE(#{params.StopReason}, stop_reason),
             provider_sandbox_id = COALESCE(#{params.ProviderSandboxID}, provider_sandbox_id),
-            phase_state = #{params.PhaseState},
-            phase_started_at = #{params.PhaseStartedAt},
-            preparing_ms = #{params.PreparingMS},
-            tool_executing_ms = #{params.ToolExecutingMS},
-            port_serving_ms = #{params.PortServingMS},
-            idle_running_ms = #{params.IdleRunningMS},
-            paused_ms = #{params.PausedMS},
-            stopping_ms = #{params.StoppingMS},
-            lease_expires_at = #{params.LeaseExpiresAt},
-            provider_lease_count = #{params.ProviderLeaseCount},
-            stopped_at = COALESCE(#{params.StoppedAt}, stopped_at),
-            updated_at = #{params.UpdatedAt}
-        WHERE organization_uuid = #{params.OrganizationUUID}
-          AND workspace_uuid = #{params.WorkspaceUUID}
-          AND uuid = #{params.SandboxUUID}
+            phase_state = #{params.PhaseState}, phase_started_at = #{params.PhaseStartedAt},
+            preparing_ms = #{params.PreparingMS}, tool_executing_ms = #{params.ToolExecutingMS},
+            port_serving_ms = #{params.PortServingMS}, idle_running_ms = #{params.IdleRunningMS},
+            paused_ms = #{params.PausedMS}, stopping_ms = #{params.StoppingMS},
+            lease_expires_at = #{params.LeaseExpiresAt}, provider_lease_count = #{params.ProviderLeaseCount},
+            stopped_at = COALESCE(#{params.StoppedAt}, stopped_at), updated_at = #{params.UpdatedAt}
+        WHERE organization_uuid = #{params.OrganizationUUID} AND workspace_uuid = #{params.WorkspaceUUID} AND uuid = #{params.SandboxUUID}
     </update>
 
     <update id="BindPoolEntry" result="rows">
         UPDATE environment_sandboxes
-        SET pool_entry_uuid = #{poolEntryUUID},
-            provider_sandbox_id = #{providerSandboxID},
-            updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{sandboxUUID}
-          AND state = 'creating'
+        SET pool_entry_uuid = #{poolEntryUUID}, provider_sandbox_id = #{providerSandboxID}, updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{sandboxUUID} AND state = 'creating'
     </update>
 
     <select id="FindActiveForWork" resultType="environmentSandboxMapperRow">
-        SELECT
-        <include refid="columns"/>
-        FROM environment_sandboxes
-        WHERE workspace_uuid = #{workspaceUUID}
-        AND environment_external_id = #{environmentExternalID}
-        AND work_external_id = #{workExternalID}
-        AND provider_sandbox_id IS NOT NULL
-        AND state IN ('creating', 'running', 'paused', 'stopping')
-        ORDER BY created_at DESC, uuid DESC
-        LIMIT 1
+        SELECT <include refid="columns"/> FROM environment_sandboxes
+        WHERE workspace_uuid = #{workspaceUUID} AND environment_external_id = #{environmentExternalID}
+          AND work_external_id = #{workExternalID} AND provider_sandbox_id IS NOT NULL
+          AND state IN ('creating', 'running', 'paused', 'stopping')
+        ORDER BY created_at DESC, uuid DESC LIMIT 1
     </select>
 
-    <select id="FindActiveByCodeSessionExternalIDAndWorkerStatuses" resultType="environmentSandboxMapperRow">
-        SELECT
-        <include refid="columns"/>
-        FROM environment_sandboxes
+    <select id="FindByCodeSessionExternalIDAndStates" resultType="environmentSandboxMapperRow">
+        SELECT <include refid="columns"/> FROM environment_sandboxes
         WHERE uuid = (
-            SELECT sandbox.uuid
-            FROM code_sessions code_session
+            SELECT sandbox.uuid FROM code_sessions code_session
             JOIN environment_work work
-            ON work.organization_uuid = code_session.organization_uuid
-            AND work.workspace_uuid = code_session.workspace_uuid
-            AND work.environment_uuid = code_session.environment_uuid
-            AND work.environment_external_id = code_session.environment_external_id
-            AND work.session_uuid = code_session.session_uuid
-            AND work.deleted_at IS NULL
+              ON work.organization_uuid = code_session.organization_uuid AND work.workspace_uuid = code_session.workspace_uuid
+             AND work.environment_uuid = code_session.environment_uuid AND work.environment_external_id = code_session.environment_external_id
+             AND work.session_uuid = code_session.session_uuid AND work.deleted_at IS NULL
             JOIN environment_sandboxes sandbox
-            ON sandbox.organization_uuid = code_session.organization_uuid
-            AND sandbox.workspace_uuid = code_session.workspace_uuid
-            AND sandbox.environment_uuid = code_session.environment_uuid
-            AND sandbox.work_uuid = work.uuid
-            AND sandbox.provider_sandbox_id IS NOT NULL
-            AND sandbox.state = 'running'
-            WHERE code_session.external_id = #{codeSessionExternalID}
-            AND code_session.status = 'active'
-            AND code_session.worker_status IN
-            <foreach collection="workerStatuses" item="workerStatus" open="(" separator="," close=")">
-                #{workerStatus}
-            </foreach>
-            AND code_session.deleted_at IS NULL
-            ORDER BY sandbox.created_at DESC, sandbox.uuid DESC
-            LIMIT 1
-        )
-    </select>
-
-    <select id="FindResumableByCodeSessionExternalIDAndWorkerStatuses" resultType="environmentSandboxMapperRow">
-        SELECT
-        <include refid="columns"/>
-        FROM environment_sandboxes
-        WHERE uuid = (
-            SELECT sandbox.uuid
-            FROM code_sessions code_session
-            JOIN environment_work work
-            ON work.organization_uuid = code_session.organization_uuid
-            AND work.workspace_uuid = code_session.workspace_uuid
-            AND work.environment_uuid = code_session.environment_uuid
-            AND work.environment_external_id = code_session.environment_external_id
-            AND work.session_uuid = code_session.session_uuid
-            AND work.deleted_at IS NULL
-            JOIN environment_sandboxes sandbox
-            ON sandbox.organization_uuid = code_session.organization_uuid
-            AND sandbox.workspace_uuid = code_session.workspace_uuid
-            AND sandbox.environment_uuid = code_session.environment_uuid
-            AND sandbox.work_uuid = work.uuid
-            AND sandbox.provider_sandbox_id IS NOT NULL
-            AND sandbox.state IN ('running', 'paused')
-            WHERE code_session.external_id = #{codeSessionExternalID}
-            AND code_session.status = 'active'
-            AND code_session.worker_status IN
-            <foreach collection="workerStatuses" item="workerStatus" open="(" separator="," close=")">
-                #{workerStatus}
-            </foreach>
-            AND code_session.deleted_at IS NULL
-            ORDER BY sandbox.created_at DESC, sandbox.uuid DESC
-            LIMIT 1
+              ON sandbox.organization_uuid = code_session.organization_uuid AND sandbox.workspace_uuid = code_session.workspace_uuid
+             AND sandbox.environment_uuid = code_session.environment_uuid AND sandbox.work_uuid = work.uuid
+             AND sandbox.provider_sandbox_id IS NOT NULL
+             AND sandbox.state IN <foreach collection="sandboxStates" item="sandboxState" open="(" separator="," close=")">#{sandboxState}</foreach>
+            WHERE code_session.external_id = #{codeSessionExternalID} AND code_session.status = 'active'
+              AND code_session.worker_status IN <foreach collection="workerStatuses" item="workerStatus" open="(" separator="," close=")">#{workerStatus}</foreach>
+              AND code_session.deleted_at IS NULL
+            ORDER BY sandbox.created_at DESC, sandbox.uuid DESC LIMIT 1
         )
     </select>
 
     <update id="ScheduleRecoveryForCodeSession" result="returning" resultType="sandboxPhaseDeltaRow">
         WITH recovery_target AS (
-            SELECT sandbox.uuid AS sandbox_uuid,
-                work.uuid AS work_uuid,
-                CASE WHEN sandbox.phase_state = 'preparing' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_preparing_ms,
-                CASE WHEN sandbox.phase_state = 'tool_executing' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_tool_executing_ms,
-                CASE WHEN sandbox.phase_state = 'port_serving' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_port_serving_ms,
-                CASE
-                    WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= NOW()
-                        THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (sandbox.lease_expires_at - sandbox.phase_started_at)) * 1000 AS bigint))
-                    WHEN sandbox.phase_state = 'idle_running'
-                        THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint))
-                    ELSE 0
-                END AS delta_idle_running_ms,
-                CASE
-                    WHEN sandbox.phase_state = 'paused'
-                        THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint))
-                    WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= NOW()
-                        THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - GREATEST(sandbox.lease_expires_at, sandbox.phase_started_at))) * 1000 AS bigint))
-                    ELSE 0
-                END AS delta_paused_ms,
-                CASE WHEN sandbox.phase_state = 'stopping' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_stopping_ms
+            SELECT sandbox.uuid AS sandbox_uuid, work.uuid AS work_uuid, clk.ts AS ts, <include refid="phaseDeltaColumns"/>
             FROM code_sessions code_session
             JOIN environment_work work
-            ON work.organization_uuid = code_session.organization_uuid
-            AND work.workspace_uuid = code_session.workspace_uuid
-            AND work.environment_uuid = code_session.environment_uuid
-            AND work.environment_external_id = code_session.environment_external_id
-            AND work.session_uuid = code_session.session_uuid
-            AND work.state = 'active'
-            AND work.deleted_at IS NULL
+              ON work.organization_uuid = code_session.organization_uuid AND work.workspace_uuid = code_session.workspace_uuid
+             AND work.environment_uuid = code_session.environment_uuid AND work.environment_external_id = code_session.environment_external_id
+             AND work.session_uuid = code_session.session_uuid AND work.state = 'active' AND work.deleted_at IS NULL
             JOIN environment_sandboxes sandbox
-            ON sandbox.organization_uuid = code_session.organization_uuid
-            AND sandbox.workspace_uuid = code_session.workspace_uuid
-            AND sandbox.environment_uuid = code_session.environment_uuid
-            AND sandbox.work_uuid = work.uuid
-            <if test="params.ProviderSandboxID != ''">
-                AND sandbox.provider_sandbox_id = #{params.ProviderSandboxID}
-            </if>
-            AND (
-                <if test="params.ProviderSandboxID != ''">sandbox.state IN ('running', 'paused') OR</if>
-                (sandbox.state = 'stopped' AND sandbox.stop_reason IN ('idle_timeout', 'pool_returned', 'pause_failed'))
-            )
-            WHERE code_session.external_id = #{params.CodeSessionExternalID}
-            AND code_session.status = 'active'
-            AND code_session.worker_status IN ('idle', 'running', 'requires_action')
-            AND code_session.idle_since IS NULL
-            AND code_session.deleted_at IS NULL
-            AND EXISTS (SELECT 1 FROM sessions s WHERE s.uuid = code_session.session_uuid
-                AND s.organization_uuid = code_session.organization_uuid AND s.workspace_uuid = code_session.workspace_uuid
-                AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated')
+              ON sandbox.organization_uuid = code_session.organization_uuid AND sandbox.workspace_uuid = code_session.workspace_uuid
+             AND sandbox.environment_uuid = code_session.environment_uuid AND sandbox.work_uuid = work.uuid
+            <if test="params.ProviderSandboxID != ''">AND sandbox.provider_sandbox_id = #{params.ProviderSandboxID}</if>
+             AND (<if test="params.ProviderSandboxID != ''">sandbox.state IN ('running', 'paused') OR</if>
+                 (sandbox.state = 'stopped' AND sandbox.stop_reason IN ('idle_timeout', 'pool_returned', 'pause_failed')))
+            CROSS JOIN (SELECT NOW() AS ts) clk
+            WHERE code_session.external_id = #{params.CodeSessionExternalID} AND code_session.status = 'active'
+              AND code_session.worker_status IN ('idle', 'running', 'requires_action')
+              AND code_session.idle_since IS NULL AND code_session.deleted_at IS NULL
+              AND EXISTS (SELECT 1 FROM sessions s WHERE s.uuid = code_session.session_uuid
+                  AND s.organization_uuid = code_session.organization_uuid AND s.workspace_uuid = code_session.workspace_uuid
+                  AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated')
             FOR UPDATE OF code_session, work, sandbox
         ), failed_sandbox AS (
-            UPDATE environment_sandboxes sandbox
-            SET state = 'failed',
-                phase_state = 'terminal',
-                preparing_ms = sandbox.preparing_ms + target.delta_preparing_ms,
-                tool_executing_ms = sandbox.tool_executing_ms + target.delta_tool_executing_ms,
-                port_serving_ms = sandbox.port_serving_ms + target.delta_port_serving_ms,
-                idle_running_ms = sandbox.idle_running_ms + target.delta_idle_running_ms,
-                paused_ms = sandbox.paused_ms + target.delta_paused_ms,
-                stopping_ms = sandbox.stopping_ms + target.delta_stopping_ms,
-                phase_started_at = NOW(),
-                lease_expires_at = NULL,
-                last_error = #{params.LastError,sensitive=true},
-                stopped_at = COALESCE(stopped_at, NOW()),
-                updated_at = NOW()
-            FROM recovery_target target
-            WHERE sandbox.uuid = target.sandbox_uuid
-            RETURNING
-                target.work_uuid,
-                target.delta_preparing_ms AS preparing_ms,
-                target.delta_tool_executing_ms AS tool_executing_ms,
-                target.delta_port_serving_ms AS port_serving_ms,
-                target.delta_idle_running_ms AS idle_running_ms,
-                target.delta_paused_ms AS paused_ms,
-                target.delta_stopping_ms AS stopping_ms
+            UPDATE environment_sandboxes sbx
+            SET state = 'failed', phase_state = 'terminal', <include refid="applyPhaseDelta"/>,
+                phase_started_at = delta.ts, lease_expires_at = NULL,
+                last_error = #{params.LastError,sensitive=true}, stopped_at = COALESCE(stopped_at, delta.ts), updated_at = delta.ts
+            FROM recovery_target delta WHERE sbx.uuid = delta.sandbox_uuid
+            RETURNING delta.work_uuid, delta.preparing_ms, delta.tool_executing_ms, delta.port_serving_ms,
+                      delta.idle_running_ms, delta.paused_ms, delta.stopping_ms
         )
         UPDATE environment_work work
-        SET state = 'queued',
-            queued_at = NOW(),
-            trace_parent = COALESCE(#{params.TraceParent}, work.trace_parent),
-            claimed_by_worker_id = NULL,
-            claim_expires_at = NULL,
-            latest_heartbeat_at = NULL,
-            heartbeat_ttl_seconds = NULL,
-            updated_at = NOW()
-        FROM failed_sandbox
-        WHERE work.uuid = failed_sandbox.work_uuid
-        RETURNING
-            failed_sandbox.preparing_ms,
-            failed_sandbox.tool_executing_ms,
-            failed_sandbox.port_serving_ms,
-            failed_sandbox.idle_running_ms,
-            failed_sandbox.paused_ms,
-            failed_sandbox.stopping_ms
+        SET state = 'queued', queued_at = NOW(), trace_parent = COALESCE(#{params.TraceParent}, work.trace_parent),
+            claimed_by_worker_id = NULL, claim_expires_at = NULL, latest_heartbeat_at = NULL,
+            heartbeat_ttl_seconds = NULL, updated_at = NOW()
+        FROM failed_sandbox WHERE work.uuid = failed_sandbox.work_uuid
+        RETURNING failed_sandbox.preparing_ms, failed_sandbox.tool_executing_ms, failed_sandbox.port_serving_ms,
+                  failed_sandbox.idle_running_ms, failed_sandbox.paused_ms, failed_sandbox.stopping_ms
     </update>
 
     <select id="FindPendingForWork" result="optional" resultType="environmentSandboxMapperRow">
         SELECT <include refid="columns"/> FROM environment_sandboxes
         WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
-            AND work_uuid = #{workUUID} AND state IN ('creating', 'running', 'paused', 'stopping')
+          AND work_uuid = #{workUUID} AND state IN ('creating', 'running', 'paused', 'stopping')
         ORDER BY created_at DESC, uuid DESC LIMIT 1
     </select>
 
     <update id="ResetPreparingStart" result="rows">
-        UPDATE environment_sandboxes
-        SET phase_started_at = NOW(),
-            updated_at = NOW()
-        WHERE organization_uuid = #{organizationUUID}
-          AND workspace_uuid = #{workspaceUUID}
-          AND uuid = #{sandboxUUID}
-          AND state = 'creating'
-          AND phase_state = 'preparing'
-          AND preparing_ms = 0
+        UPDATE environment_sandboxes SET phase_started_at = NOW(), updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID} AND state = 'creating' AND phase_state = 'preparing' AND preparing_ms = 0
     </update>
 </mapper>

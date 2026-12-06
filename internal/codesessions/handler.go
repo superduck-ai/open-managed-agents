@@ -36,7 +36,6 @@ type Handler struct {
 	sandboxTimeoutExtender    SandboxTimeoutExtender
 	sandboxRenewals           sandboxRenewals
 	sandboxEnsures            singleflight.Group
-	sandboxEnsureState        sandboxEnsureTracker
 	upstreamProxy             upstreamProxyRuntime
 	mcpProxyTransport         http.RoundTripper
 	wrapMCPVaultTransport     mcpProxyTransportWrapper

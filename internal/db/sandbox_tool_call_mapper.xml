@@ -36,91 +36,23 @@
  </sql>
  <sql id="scope">organization_uuid = #{scope.OrganizationUUID} AND workspace_uuid = #{scope.WorkspaceUUID}</sql>
  <select id="AuthenticateClaim" resultType="sandboxClaimAuthRow">
-     SELECT
-         cs.uuid AS code_session_uuid,
-         sandbox.state AS sandbox_state
+     SELECT cs.uuid AS code_session_uuid, sandbox.state AS sandbox_state
      FROM code_sessions cs
      JOIN sessions s
-       ON s.uuid = cs.session_uuid
-      AND s.organization_uuid = cs.organization_uuid
-      AND s.workspace_uuid = cs.workspace_uuid
-      AND s.deleted_at IS NULL
-      AND s.status &lt;&gt; 'terminated'
+       ON s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid
+      AND s.workspace_uuid = cs.workspace_uuid AND s.deleted_at IS NULL AND s.status &lt;&gt; 'terminated'
      JOIN environment_work work
-       ON work.session_uuid = cs.session_uuid
-      AND work.organization_uuid = cs.organization_uuid
-      AND work.workspace_uuid = cs.workspace_uuid
-      AND work.environment_uuid = cs.environment_uuid
-      AND work.state = 'active'
-      AND work.deleted_at IS NULL
+       ON work.session_uuid = cs.session_uuid AND work.organization_uuid = cs.organization_uuid
+      AND work.workspace_uuid = cs.workspace_uuid AND work.environment_uuid = cs.environment_uuid
+      AND work.state = 'active' AND work.deleted_at IS NULL
      JOIN environment_sandboxes sandbox
-       ON sandbox.work_uuid = work.uuid
-      AND sandbox.organization_uuid = cs.organization_uuid
-      AND sandbox.workspace_uuid = cs.workspace_uuid
-      AND sandbox.environment_uuid = cs.environment_uuid
-      AND sandbox.provider_sandbox_id IS NOT NULL
-      AND sandbox.state IN ('creating', 'running')
-     WHERE cs.organization_uuid = #{scope.OrganizationUUID}
-       AND cs.workspace_uuid = #{scope.WorkspaceUUID}
-       AND cs.external_id = #{scope.CodeSessionID}
-       AND cs.status = 'active'
-       AND cs.deleted_at IS NULL
-       AND cs.metadata #&gt;&gt; '{config,worker_transport}' = 'claim'
-       AND sandbox.uuid = #{scope.SandboxUUID}
+       ON sandbox.work_uuid = work.uuid AND sandbox.organization_uuid = cs.organization_uuid
+      AND sandbox.workspace_uuid = cs.workspace_uuid AND sandbox.environment_uuid = cs.environment_uuid
+      AND sandbox.provider_sandbox_id IS NOT NULL AND sandbox.state IN ('creating', 'running')
+     WHERE cs.organization_uuid = #{scope.OrganizationUUID} AND cs.workspace_uuid = #{scope.WorkspaceUUID}
+       AND cs.external_id = #{scope.CodeSessionID} AND cs.status = 'active' AND cs.deleted_at IS NULL
+       AND cs.metadata #&gt;&gt; '{config,worker_transport}' = 'claim' AND sandbox.uuid = #{scope.SandboxUUID}
      LIMIT 1
- </select>
- <select id="AuthenticateAndTouchReady" resultType="sandboxClaimAuthRow">
- WITH matched AS MATERIALIZED (
-     SELECT
-         cs.uuid AS code_session_uuid,
-         sandbox.uuid AS sandbox_uuid,
-         sandbox.state AS sandbox_state,
-         sandbox.tool_call_ready_at
-     FROM code_sessions cs
-     JOIN sessions s
-       ON s.uuid = cs.session_uuid
-      AND s.organization_uuid = cs.organization_uuid
-      AND s.workspace_uuid = cs.workspace_uuid
-      AND s.deleted_at IS NULL
-      AND s.status &lt;&gt; 'terminated'
-     JOIN environment_work work
-       ON work.session_uuid = cs.session_uuid
-      AND work.organization_uuid = cs.organization_uuid
-      AND work.workspace_uuid = cs.workspace_uuid
-      AND work.environment_uuid = cs.environment_uuid
-      AND work.state = 'active'
-      AND work.deleted_at IS NULL
-     JOIN environment_sandboxes sandbox
-       ON sandbox.work_uuid = work.uuid
-      AND sandbox.organization_uuid = cs.organization_uuid
-      AND sandbox.workspace_uuid = cs.workspace_uuid
-      AND sandbox.environment_uuid = cs.environment_uuid
-      AND sandbox.provider_sandbox_id IS NOT NULL
-      AND sandbox.state IN ('creating', 'running')
-     WHERE cs.organization_uuid = #{scope.OrganizationUUID}
-       AND cs.workspace_uuid = #{scope.WorkspaceUUID}
-       AND cs.external_id = #{scope.CodeSessionID}
-       AND cs.status = 'active'
-       AND cs.deleted_at IS NULL
-       AND cs.metadata #&gt;&gt; '{config,worker_transport}' = 'claim'
-       AND sandbox.uuid = #{scope.SandboxUUID}
-     LIMIT 1
- ),
- touched AS (
-     UPDATE environment_sandboxes sbx
-     SET tool_call_ready_at = NOW()
-     FROM matched
-     WHERE sbx.organization_uuid = #{scope.OrganizationUUID}
-       AND sbx.workspace_uuid = #{scope.WorkspaceUUID}
-       AND sbx.uuid = matched.sandbox_uuid
-       AND matched.tool_call_ready_at IS NULL
-     RETURNING sbx.uuid
- )
- SELECT
-     matched.code_session_uuid,
-     matched.sandbox_state
- FROM matched
- LEFT JOIN touched ON touched.uuid = matched.sandbox_uuid
  </select>
  <select id="LockWorker" result="optional" resultType="string">
  SELECT cs.uuid AS uuid FROM code_sessions cs
@@ -292,12 +224,5 @@
  <select id="LockCode" result="optional" resultType="string">
  SELECT uuid FROM code_sessions WHERE organization_uuid=#{scope.OrganizationUUID} AND workspace_uuid=#{scope.WorkspaceUUID} AND external_id=#{scope.CodeSessionID} AND status='active' AND deleted_at IS NULL
  FOR SHARE
- </select>
- <select id="CountActive" result="scalar" resultType="int64">
- SELECT count(*) AS total FROM sandbox_tool_calls
- WHERE organization_uuid = #{organizationUUID}
-   AND workspace_uuid = #{workspaceUUID}
-   AND code_session_uuid = #{codeSessionUUID}
-   AND state IN ('pending', 'dispatched', 'running', 'cancel_requested')
  </select>
 </mapper>

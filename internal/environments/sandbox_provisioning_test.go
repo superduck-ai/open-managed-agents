@@ -12,7 +12,7 @@ import (
 func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	launch, err := brainSandboxManagerCommand("cse_test", "/workspace/project", cfg, nil, "ingress-test", nil)
+	launch, err := brainSandboxManagerCommandWithOptions("cse_test", "/workspace/project", cfg, nil, "ingress-test", nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -24,7 +24,7 @@ func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 		strings.Contains(shellCommand, "mcp-server") {
 		t.Fatalf("unexpected launch command: %q", shellCommand)
 	}
-	skipGitShellCommand := environmentManagerShellCommandWithOptions("cse_test", cfg, true)
+	skipGitShellCommand := environmentManagerShellCommandWithStdinFile("cse_test", cfg, true, "")
 	if !strings.Contains(skipGitShellCommand, "export SKIP_GIT_CONFIG=true") {
 		t.Fatalf("expected SKIP_GIT_CONFIG=true in launch command: %q", skipGitShellCommand)
 	}
@@ -58,7 +58,7 @@ func TestBrainSandboxManagerReceivesRepositorySources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launch, err := brainSandboxManagerCommand("cse_owned", resolved.workDir, config.Config{}, nil, "ingress-test", resolved.sources)
+	launch, err := brainSandboxManagerCommandWithOptions("cse_owned", resolved.workDir, config.Config{}, nil, "ingress-test", resolved.sources, true)
 	if err != nil {
 		t.Fatal(err)
 	}

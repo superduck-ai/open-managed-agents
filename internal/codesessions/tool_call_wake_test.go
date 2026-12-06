@@ -152,7 +152,11 @@ func TestToolCallWakeAbortsImmediatelyOnSandboxPause(t *testing.T) {
 	}
 	t.Cleanup(publisher.Close)
 	handler := &Handler{toolCallNotifications: listener}
-	next, closeWait := handler.toolCallWakeWithAbort(t.Context(), []string{"oma.cs.wake.calls"}, []string{"oma.sbx.sbx-1.paused"}, 5*time.Second)
+	next, closeWait := handler.toolCallWakeWithOptions(t.Context(), toolCallWakeOptions{
+		wakeSubjects:  []string{"oma.cs.wake.calls"},
+		abortSubjects: []string{"oma.sbx.sbx-1.paused"},
+		wait:          5 * time.Second,
+	})
 	defer closeWait()
 	if err := publisher.Publish("oma.sbx.sbx-1.paused", nil); err != nil {
 		t.Fatal(err)

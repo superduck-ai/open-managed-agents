@@ -10,28 +10,28 @@ import (
 
 const toolCallWakeFlushTimeout = 2 * time.Second
 
+type toolCallWakeOptions struct {
+	wakeSubjects  []string
+	abortSubjects []string
+	wait          time.Duration
+	initialCheck  time.Duration
+	onSubscribed  func()
+}
+
 func (h *Handler) WithToolCallNotifications(connection *nats.Conn) *Handler {
 	h.toolCallNotifications = connection
 	return h
 }
 
 func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time.Duration) (func() bool, func()) {
-	next, closeWait := h.toolCallWakeWithAbort(ctx, subjects, nil, wait)
+	next, closeWait := h.toolCallWakeWithOptions(ctx, toolCallWakeOptions{wakeSubjects: subjects, wait: wait})
 	return func() bool {
 		woke, _ := next()
 		return woke
 	}, closeWait
 }
 
-func (h *Handler) toolCallWakeWithAbort(ctx context.Context, wakeSubjects, abortSubjects []string, wait time.Duration) (func() (bool, bool), func()) {
-	return h.toolCallWakeWithAbortAndInitialCheck(ctx, wakeSubjects, abortSubjects, wait, 0)
-}
-
-func (h *Handler) toolCallWakeWithAbortAndInitialCheck(ctx context.Context, wakeSubjects, abortSubjects []string, wait, initialCheck time.Duration) (func() (bool, bool), func()) {
-	return h.toolCallWakeWithAbortInitialCheckAndHook(ctx, wakeSubjects, abortSubjects, wait, initialCheck, nil)
-}
-
-func (h *Handler) toolCallWakeWithAbortInitialCheckAndHook(ctx context.Context, wakeSubjects, abortSubjects []string, wait, initialCheck time.Duration, onSubscribed func()) (func() (bool, bool), func()) {
+func (h *Handler) toolCallWakeWithOptions(ctx context.Context, opts toolCallWakeOptions) (func() (bool, bool), func()) {
 	wake := make(chan struct{}, 1)
 	abort := make(chan struct{}, 1)
 	var subscriptions []*nats.Subscription
@@ -49,24 +49,24 @@ func (h *Handler) toolCallWakeWithAbortInitialCheckAndHook(ctx context.Context, 
 				}
 			}
 		}
-		subscribeTo(wakeSubjects, wake)
-		subscribeTo(abortSubjects, abort)
-		if onSubscribed != nil {
-			onSubscribed()
+		subscribeTo(opts.wakeSubjects, wake)
+		subscribeTo(opts.abortSubjects, abort)
+		if opts.onSubscribed != nil {
+			opts.onSubscribed()
 		}
 		if len(subscriptions) > 0 {
 			flushCtx, cancel := context.WithTimeout(ctx, toolCallWakeFlushTimeout)
 			_ = h.toolCallNotifications.FlushWithContext(flushCtx)
 			cancel()
 		}
-	} else if onSubscribed != nil {
-		onSubscribed()
+	} else if opts.onSubscribed != nil {
+		opts.onSubscribed()
 	}
-	timer := time.NewTimer(wait)
+	timer := time.NewTimer(opts.wait)
 	var initialTimer *time.Timer
 	var initialCh <-chan time.Time
-	if initialCheck > 0 && initialCheck < wait {
-		initialTimer = time.NewTimer(initialCheck)
+	if opts.initialCheck > 0 && opts.initialCheck < opts.wait {
+		initialTimer = time.NewTimer(opts.initialCheck)
 		initialCh = initialTimer.C
 	}
 	next := func() (bool, bool) {

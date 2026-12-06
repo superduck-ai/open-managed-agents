@@ -193,7 +193,6 @@ func run(bootstrap *slog.Logger) (err error) {
 		WithWorkerEventBroker(workerEventBroker).
 		WithWorkerEventState(workerEventAcks, objectStore).
 		WithSessionAttachments(filestoreService, cfg.Storage.MaxFileBytes).
-		WithSessionFilestore(filestoreService).
 		WithSessionPorts(sessionPortSettings)
 	codesessions.NewWorkerEventExpiryWorker(runnerCodeSessions, logger.With("component", "worker_event_expiry")).Start(ctx)
 	environmentRunner, err := environments.NewRunner(environments.RunnerDependencies{
@@ -234,7 +233,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		WithEventPayloadStorage(objectStore).WithWebhooks(webhookEnqueuer)
 	deployments.RegisterWorkers(workers, deploymentStore)
 	lifecycle := environments.NewSandboxLifecycle(database, sandboxProvider,
-		cfg.SandboxLifecycle, logger.With("component", "sandbox_lifecycle")).WithPoolReturner(environmentRunner)
+		cfg.SandboxLifecycle, logger.With("component", "sandbox_lifecycle"))
 	lifecycle.Register(workers)
 	transcripts, err := transcriptretention.New(database, objectStore, cfg.TranscriptArchive, logger.With("component", "transcript-archive"))
 	if err != nil {

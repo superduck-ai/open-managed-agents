@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/superduck-ai/yourbatis"
@@ -28,6 +30,15 @@ type SandboxPhaseDelta struct {
 
 func (d SandboxPhaseDelta) TotalMS() int64 {
 	return d.PreparingMS + d.ToolExecutingMS + d.PortServingMS + d.IdleRunningMS + d.PausedMS + d.StoppingMS
+}
+
+func (d *SandboxPhaseDelta) add(other SandboxPhaseDelta) {
+	d.PreparingMS += other.PreparingMS
+	d.ToolExecutingMS += other.ToolExecutingMS
+	d.PortServingMS += other.PortServingMS
+	d.IdleRunningMS += other.IdleRunningMS
+	d.PausedMS += other.PausedMS
+	d.StoppingMS += other.StoppingMS
 }
 
 type SandboxAttribution struct {
@@ -57,32 +68,25 @@ func (a SandboxAttribution) BilledRunningMS() int64 {
 }
 
 func (a SandboxAttribution) EffectiveUtilization() float64 {
-	denom := a.BilledRunningMS()
-	if denom <= 0 {
-		return 0
+	if denom := a.BilledRunningMS(); denom > 0 {
+		return float64(a.ToolExecutingMS+a.PortServingMS) / float64(denom)
 	}
-	return float64(a.ToolExecutingMS+a.PortServingMS) / float64(denom)
+	return 0
 }
 
 func (a SandboxAttribution) ProjectedAt(now time.Time) SandboxAttribution {
-	projected := a
-	if projected.PhaseState == SandboxPhaseTerminal || projected.State == "failed" || projected.State == "stopped" {
-		projected.PhaseState = SandboxPhaseTerminal
-		return projected
+	if a.PhaseState == SandboxPhaseTerminal || a.State == "failed" || a.State == "stopped" {
+		a.PhaseState = SandboxPhaseTerminal
+		return a
 	}
-	delta := computePhaseDelta(projected.PhaseState, projected.PhaseStartedAt, projected.LeaseExpiresAt, now)
-	projected.PreparingMS += delta.PreparingMS
-	projected.ToolExecutingMS += delta.ToolExecutingMS
-	projected.PortServingMS += delta.PortServingMS
-	projected.IdleRunningMS += delta.IdleRunningMS
-	projected.PausedMS += delta.PausedMS
-	projected.StoppingMS += delta.StoppingMS
-	if projected.PhaseState == SandboxPhaseIdleRunning && projected.LeaseExpiresAt != nil && !projected.LeaseExpiresAt.After(now) {
-		projected.PhaseState = SandboxPhasePaused
-		projected.State = "paused"
+	delta := computePhaseDelta(a.PhaseState, a.PhaseStartedAt, a.LeaseExpiresAt, now)
+	a.PreparingMS, a.ToolExecutingMS, a.PortServingMS = a.PreparingMS+delta.PreparingMS, a.ToolExecutingMS+delta.ToolExecutingMS, a.PortServingMS+delta.PortServingMS
+	a.IdleRunningMS, a.PausedMS, a.StoppingMS = a.IdleRunningMS+delta.IdleRunningMS, a.PausedMS+delta.PausedMS, a.StoppingMS+delta.StoppingMS
+	if a.PhaseState == SandboxPhaseIdleRunning && a.LeaseExpiresAt != nil && !a.LeaseExpiresAt.After(now) {
+		a.PhaseState, a.State = SandboxPhasePaused, "paused"
 	}
-	projected.PhaseStartedAt = now
-	return projected
+	a.PhaseStartedAt = now
+	return a
 }
 
 type SandboxPhaseTransition struct {
@@ -102,19 +106,12 @@ func computePhaseDelta(phase string, startedAt time.Time, leaseExpiresAt *time.T
 		return SandboxPhaseDelta{}
 	}
 	if phase == SandboxPhaseIdleRunning && leaseExpiresAt != nil && !leaseExpiresAt.After(now) {
-		var delta SandboxPhaseDelta
 		if leaseExpiresAt.After(startedAt) {
-			delta.IdleRunningMS = leaseExpiresAt.Sub(startedAt).Milliseconds()
-			delta.PausedMS = now.Sub(*leaseExpiresAt).Milliseconds()
-		} else {
-			delta.PausedMS = now.Sub(startedAt).Milliseconds()
+			return SandboxPhaseDelta{IdleRunningMS: leaseExpiresAt.Sub(startedAt).Milliseconds(), PausedMS: now.Sub(*leaseExpiresAt).Milliseconds()}
 		}
-		return delta
+		return SandboxPhaseDelta{PausedMS: now.Sub(startedAt).Milliseconds()}
 	}
 	elapsed := now.Sub(startedAt).Milliseconds()
-	if elapsed <= 0 {
-		return SandboxPhaseDelta{}
-	}
 	switch phase {
 	case SandboxPhasePreparing:
 		return SandboxPhaseDelta{PreparingMS: elapsed}
@@ -137,8 +134,6 @@ func phaseForSandboxState(state string) string {
 	switch state {
 	case "creating":
 		return SandboxPhasePreparing
-	case "running":
-		return SandboxPhaseIdleRunning
 	case "paused":
 		return SandboxPhasePaused
 	case "stopping":
@@ -156,17 +151,16 @@ func (d *DB) SetSandboxPhaseObserver(observer func(context.Context, SandboxPhase
 	}
 	if observer == nil {
 		d.sandboxPhaseObserver.Store(nil)
-		return
+	} else {
+		d.sandboxPhaseObserver.Store(&observer)
 	}
-	d.sandboxPhaseObserver.Store(&observer)
 }
 
 func (d *DB) notifySandboxPhaseDelta(ctx context.Context, delta SandboxPhaseDelta) {
-	if d == nil || delta.TotalMS() <= 0 {
-		return
-	}
-	if observer := d.sandboxPhaseObserver.Load(); observer != nil && *observer != nil {
-		(*observer)(ctx, delta)
+	if d != nil && delta.TotalMS() > 0 {
+		if observer := d.sandboxPhaseObserver.Load(); observer != nil && *observer != nil {
+			(*observer)(ctx, delta)
+		}
 	}
 }
 
@@ -176,103 +170,74 @@ func (d *DB) notifySandboxPhaseDeltas(ctx context.Context, deltas []SandboxPhase
 	}
 }
 
-func (d *DB) TransitionSandboxPhase(ctx context.Context, input SandboxPhaseTransition) (SandboxAttribution, SandboxPhaseDelta, error) {
-	var attribution SandboxAttribution
+func (d *DB) transitionIdleSandboxAtomic(ctx context.Context, params environmentSandboxIdleTransitionParams) (SandboxPhaseDelta, bool, error) {
+	row, err := NewEnvironmentSandboxMapper(d.mapperDB).TransitionIdleSandboxAtomic(ctx, params)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SandboxPhaseDelta{}, false, nil
+	}
+	if err != nil {
+		return SandboxPhaseDelta{}, false, err
+	}
+	delta := row.delta()
+	d.notifySandboxPhaseDelta(ctx, delta)
+	return delta, true, nil
+}
+
+func (d *DB) TransitionSandboxPhase(ctx context.Context, input SandboxPhaseTransition) (SandboxPhaseDelta, error) {
 	var delta SandboxPhaseDelta
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		var txErr error
-		attribution, delta, txErr = transitionSandboxPhaseTx(ctx, executor, input)
+		delta, txErr = transitionSandboxPhaseTx(ctx, executor, input)
 		return txErr
 	})
 	if err == nil {
 		d.notifySandboxPhaseDelta(ctx, delta)
 	}
-	return attribution, delta, err
+	return delta, err
 }
 
 func (d *DB) TryPauseSandboxIfIdle(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (SandboxPhaseDelta, bool, error) {
-	var delta SandboxPhaseDelta
-	var paused bool
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewEnvironmentSandboxMapper(executor)
-		if _, _, err := mapper.LockCodeSessionForSandbox(ctx, organizationUUID, workspaceUUID, sandboxUUID); err != nil {
-			return err
-		}
-		row, found, err := mapper.LockForPoolOp(ctx, organizationUUID, workspaceUUID, sandboxUUID)
-		if err != nil || !found {
-			return err
-		}
-		if row.State != "running" {
-			return nil
-		}
-		now := row.DBNow
-		if row.PhaseState == SandboxPhasePortServing && row.LeaseExpiresAt != nil && row.LeaseExpiresAt.After(now) {
-			return nil
-		}
-		if row.HasActiveToolCalls {
-			return nil
-		}
-		_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, now, SandboxPhaseTransition{
-			OrganizationUUID: organizationUUID,
-			WorkspaceUUID:    workspaceUUID,
-			SandboxUUID:      sandboxUUID,
-			NextState:        "paused",
-			NextPhase:        SandboxPhasePaused,
-		})
-		if err != nil {
-			return err
-		}
-		paused = true
-		return nil
+	return d.transitionIdleSandboxAtomic(ctx, environmentSandboxIdleTransitionParams{
+		OrganizationUUID: organizationUUID, WorkspaceUUID: workspaceUUID, SandboxUUID: sandboxUUID,
+		AllowedStates: []string{"running"}, NextState: "paused", NextPhase: SandboxPhasePaused,
 	})
-	if err == nil && paused {
-		d.notifySandboxPhaseDelta(ctx, delta)
-	}
-	return delta, paused, err
 }
 
-func transitionSandboxPhaseTx(ctx context.Context, executor yourbatis.Executor, input SandboxPhaseTransition) (SandboxAttribution, SandboxPhaseDelta, error) {
+func transitionSandboxPhaseTx(ctx context.Context, executor yourbatis.Executor, input SandboxPhaseTransition) (SandboxPhaseDelta, error) {
 	mapper := NewEnvironmentSandboxMapper(executor)
 	row, found, err := mapper.LockByUUID(ctx, input.OrganizationUUID, input.WorkspaceUUID, input.SandboxUUID)
 	if err != nil {
-		return SandboxAttribution{}, SandboxPhaseDelta{}, err
+		return SandboxPhaseDelta{}, err
 	}
 	if !found {
-		return SandboxAttribution{}, SandboxPhaseDelta{}, ErrNotFound
+		return SandboxPhaseDelta{}, ErrNotFound
 	}
 	if row.State == "stopped" || row.State == "failed" {
-		return row.attribution(), SandboxPhaseDelta{}, nil
+		return SandboxPhaseDelta{}, nil
 	}
 	return settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, input)
 }
 
-func settleSandboxPhaseRowTx(
-	ctx context.Context,
-	mapper EnvironmentSandboxMapper,
-	row environmentSandboxMapperRow,
-	now time.Time,
-	input SandboxPhaseTransition,
-) (SandboxAttribution, SandboxPhaseDelta, error) {
+func settleSandboxPhaseRowTx(ctx context.Context, mapper EnvironmentSandboxMapper, row environmentSandboxMapperRow, now time.Time, input SandboxPhaseTransition) (SandboxPhaseDelta, error) {
 	if row.PhaseState == SandboxPhaseTerminal {
-		return row.attribution(), SandboxPhaseDelta{}, nil
+		return SandboxPhaseDelta{}, nil
 	}
 	nextState := input.NextState
 	if nextState == "" {
 		nextState = row.State
 	}
 	if row.State == "stopping" && nextState != "stopping" && nextState != "stopped" && nextState != "failed" {
-		return row.attribution(), SandboxPhaseDelta{}, nil
+		return SandboxPhaseDelta{}, nil
 	}
 	nextPhase := input.NextPhase
 	if nextPhase == "" {
 		nextPhase = phaseForSandboxState(nextState)
 	}
 	delta := computePhaseDelta(row.PhaseState, row.PhaseStartedAt, row.LeaseExpiresAt, now)
-	leaseCount := row.ProviderLeaseCount
+	leaseCount, leaseExpiresAt := row.ProviderLeaseCount, row.LeaseExpiresAt
 	if input.IncrementLease {
 		leaseCount++
 	}
-	leaseExpiresAt := row.LeaseExpiresAt
 	if input.LeaseExpiresAt != nil {
 		leaseExpiresAt = input.LeaseExpiresAt
 	}
@@ -281,47 +246,18 @@ func settleSandboxPhaseRowTx(
 	}
 	var stoppedAt *time.Time
 	if nextState == "stopped" || nextState == "failed" {
-		stoppedAt = &now
-		nextPhase = SandboxPhaseTerminal
+		stoppedAt, nextPhase = &now, SandboxPhaseTerminal
 	}
-	params := environmentSandboxPhaseParams{
-		OrganizationUUID:   row.OrganizationUUID,
-		WorkspaceUUID:      row.WorkspaceUUID,
-		SandboxUUID:        row.UUID,
-		State:              nextState,
-		StopReason:         input.StopReason,
-		ProviderSandboxID:  input.ProviderSandboxID,
-		PhaseState:         nextPhase,
-		PhaseStartedAt:     now,
-		PreparingMS:        row.PreparingMS + delta.PreparingMS,
-		ToolExecutingMS:    row.ToolExecutingMS + delta.ToolExecutingMS,
-		PortServingMS:      row.PortServingMS + delta.PortServingMS,
-		IdleRunningMS:      row.IdleRunningMS + delta.IdleRunningMS,
-		PausedMS:           row.PausedMS + delta.PausedMS,
-		StoppingMS:         row.StoppingMS + delta.StoppingMS,
-		LeaseExpiresAt:     leaseExpiresAt,
-		ProviderLeaseCount: leaseCount,
-		StoppedAt:          stoppedAt,
-		UpdatedAt:          now,
-	}
-	if _, err := mapper.UpdatePhase(ctx, params); err != nil {
-		return SandboxAttribution{}, SandboxPhaseDelta{}, err
-	}
-	row.State = nextState
-	row.PhaseState = nextPhase
-	row.PhaseStartedAt = now
-	row.PreparingMS = params.PreparingMS
-	row.ToolExecutingMS = params.ToolExecutingMS
-	row.PortServingMS = params.PortServingMS
-	row.IdleRunningMS = params.IdleRunningMS
-	row.PausedMS = params.PausedMS
-	row.StoppingMS = params.StoppingMS
-	row.LeaseExpiresAt = leaseExpiresAt
-	row.ProviderLeaseCount = leaseCount
-	if stoppedAt != nil && row.StoppedAt == nil {
-		row.StoppedAt = stoppedAt
-	}
-	return row.attribution(), delta, nil
+	_, err := mapper.UpdatePhase(ctx, environmentSandboxPhaseParams{
+		OrganizationUUID: row.OrganizationUUID, WorkspaceUUID: row.WorkspaceUUID, SandboxUUID: row.UUID,
+		State: nextState, StopReason: input.StopReason, ProviderSandboxID: input.ProviderSandboxID,
+		PhaseState: nextPhase, PhaseStartedAt: now,
+		PreparingMS: row.PreparingMS + delta.PreparingMS, ToolExecutingMS: row.ToolExecutingMS + delta.ToolExecutingMS,
+		PortServingMS: row.PortServingMS + delta.PortServingMS, IdleRunningMS: row.IdleRunningMS + delta.IdleRunningMS,
+		PausedMS: row.PausedMS + delta.PausedMS, StoppingMS: row.StoppingMS + delta.StoppingMS,
+		LeaseExpiresAt: leaseExpiresAt, ProviderLeaseCount: leaseCount, StoppedAt: stoppedAt, UpdatedAt: now,
+	})
+	return delta, err
 }
 
 func (d *DB) MarkSandboxPreparingStarted(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) error {
@@ -330,37 +266,22 @@ func (d *DB) MarkSandboxPreparingStarted(ctx context.Context, organizationUUID, 
 }
 
 func (d *DB) GetSandboxAttribution(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (SandboxAttribution, error) {
-	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
-	row, found, err := mapper.FindByUUID(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+	row, found, err := NewEnvironmentSandboxMapper(d.mapperDB).FindByUUID(ctx, organizationUUID, workspaceUUID, sandboxUUID)
 	if err != nil {
 		return SandboxAttribution{}, err
 	}
 	if !found {
 		return SandboxAttribution{}, ErrNotFound
 	}
-	return row.attribution(), nil
-}
-
-func (r environmentSandboxMapperRow) attribution() SandboxAttribution {
 	providerID := ""
-	if r.ProviderSandboxID != nil {
-		providerID = *r.ProviderSandboxID
+	if row.ProviderSandboxID != nil {
+		providerID = *row.ProviderSandboxID
 	}
 	return SandboxAttribution{
-		SandboxUUID:        r.UUID,
-		ProviderSandboxID:  providerID,
-		State:              r.State,
-		PhaseState:         r.PhaseState,
-		PhaseStartedAt:     r.PhaseStartedAt,
-		CreatedAt:          r.CreatedAt,
-		StoppedAt:          r.StoppedAt,
-		LeaseExpiresAt:     r.LeaseExpiresAt,
-		ProviderLeaseCount: r.ProviderLeaseCount,
-		PreparingMS:        r.PreparingMS,
-		ToolExecutingMS:    r.ToolExecutingMS,
-		PortServingMS:      r.PortServingMS,
-		IdleRunningMS:      r.IdleRunningMS,
-		PausedMS:           r.PausedMS,
-		StoppingMS:         r.StoppingMS,
-	}
+		SandboxUUID: row.UUID, ProviderSandboxID: providerID, State: row.State,
+		PhaseState: row.PhaseState, PhaseStartedAt: row.PhaseStartedAt, CreatedAt: row.CreatedAt,
+		StoppedAt: row.StoppedAt, LeaseExpiresAt: row.LeaseExpiresAt, ProviderLeaseCount: row.ProviderLeaseCount,
+		PreparingMS: row.PreparingMS, ToolExecutingMS: row.ToolExecutingMS, PortServingMS: row.PortServingMS,
+		IdleRunningMS: row.IdleRunningMS, PausedMS: row.PausedMS, StoppingMS: row.StoppingMS,
+	}, nil
 }

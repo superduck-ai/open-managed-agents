@@ -262,7 +262,7 @@ func TestE2BLocalRealContainerPoolEfficiencyAndLatency(t *testing.T) {
 					return
 				}
 				leaseExp := time.Now().UTC().Add(20 * time.Second)
-				_, _, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+				_, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
 					OrganizationUUID: sbxRow.OrganizationUUID,
 					WorkspaceUUID:    sbxRow.WorkspaceUUID,
 					SandboxUUID:      sbxRow.UUID,
@@ -312,16 +312,12 @@ func TestE2BLocalRealContainerPoolEfficiencyAndLatency(t *testing.T) {
 					errCh <- fmt.Errorf("s%d r%d sanitize: %w", idx, round, err)
 					return
 				}
-				if _, retracted, err := app.db.RetractSandboxForPoolReturn(ctx, sbxRow.OrganizationUUID, sbxRow.WorkspaceUUID, sbxRow.UUID); err != nil || !retracted {
-					errCh <- fmt.Errorf("s%d r%d retract: retracted=%v err=%v", idx, round, retracted, err)
-					return
-				}
 				if err := provider.Pause(ctx, providerID); err != nil {
 					errCh <- fmt.Errorf("s%d r%d pause: %w", idx, round, err)
 					return
 				}
-				if _, _, _, err := app.db.CompletePoolSandboxReturn(ctx, sbxRow.OrganizationUUID, sbxRow.WorkspaceUUID, sbxRow.UUID, 8); err != nil {
-					errCh <- fmt.Errorf("s%d r%d complete return: %w", idx, round, err)
+				if _, _, released, err := app.db.RetractAndReleaseSandboxToPool(ctx, sbxRow.OrganizationUUID, sbxRow.WorkspaceUUID, sbxRow.UUID, 8); err != nil || !released {
+					errCh <- fmt.Errorf("s%d r%d release return: released=%v err=%v", idx, round, released, err)
 					return
 				}
 				poolCoord.NotifyReturned(poolKey)
@@ -524,7 +520,7 @@ func TestE2BLocalEffectiveUtilizationTarget95(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_, _, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+			_, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
 				OrganizationUUID: sbxRow.OrganizationUUID, WorkspaceUUID: sbxRow.WorkspaceUUID, SandboxUUID: sbxRow.UUID,
 				NextState: "running", NextPhase: db.SandboxPhaseToolExecuting, LeaseExpiresAt: &exp, IncrementLease: true,
 			})
@@ -535,7 +531,7 @@ func TestE2BLocalEffectiveUtilizationTarget95(t *testing.T) {
 			if err != nil || res.ExitCode != 0 {
 				t.Fatalf("%s round %d failed: exit=%d err=%v", label, r, res.ExitCode, err)
 			}
-			_, _, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+			_, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
 				OrganizationUUID: sbxRow.OrganizationUUID, WorkspaceUUID: sbxRow.WorkspaceUUID, SandboxUUID: sbxRow.UUID,
 				NextState: "running", NextPhase: db.SandboxPhaseIdleRunning,
 			})
@@ -550,7 +546,7 @@ func TestE2BLocalEffectiveUtilizationTarget95(t *testing.T) {
 			if err := provider.Pause(ctx, pid); err != nil {
 				t.Fatal(err)
 			}
-			_, _, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+			_, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
 				OrganizationUUID: sbxRow.OrganizationUUID, WorkspaceUUID: sbxRow.WorkspaceUUID, SandboxUUID: sbxRow.UUID,
 				NextState: "paused", NextPhase: db.SandboxPhasePaused,
 			})
@@ -560,7 +556,7 @@ func TestE2BLocalEffectiveUtilizationTarget95(t *testing.T) {
 		}
 
 		reason := "pool_returned"
-		_, _, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+		_, _ = app.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
 			OrganizationUUID: sbxRow.OrganizationUUID, WorkspaceUUID: sbxRow.WorkspaceUUID, SandboxUUID: sbxRow.UUID,
 			NextState: "stopped", NextPhase: db.SandboxPhaseTerminal, StopReason: &reason,
 		})

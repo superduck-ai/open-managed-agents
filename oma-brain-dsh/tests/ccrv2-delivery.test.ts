@@ -46,7 +46,7 @@ test("delivery batches preserve all three statuses, FIFO order and the 64-update
   for (const request of requests) {
     expect(request.path).toBe("/v1/code/sessions/session%2Fa/worker/events/delivery");
     expect(request.method).toBe("POST");
-    expect(request.timeout).toBe(10_000);
+    expect(request.timeout).toBe(25_000);
     expect(request.token).toBe("token");
     expect(request.body).toMatchObject({ session_id: "session/a", worker_epoch: 7 });
   }

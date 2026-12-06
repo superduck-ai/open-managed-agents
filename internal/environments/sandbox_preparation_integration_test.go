@@ -33,7 +33,7 @@ func TestSandboxPreparationKeepsCreatingLease(t *testing.T) {
 	env := db.Environment{UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID, Config: []byte(`{}`)}
 	ctx, run := startRunnerRun(t.Context(), work)
 	defer run.end(ctx, nil)
-	if _, err := runner.createEnvironmentSandbox(ctx, run, env, &work, nil); err != nil {
+	if _, _, _, err := runner.createEnvironmentSandboxWithResult(ctx, run, env, &work, nil); err != nil {
 		t.Fatal(err)
 	}
 	provider.mu.Lock()

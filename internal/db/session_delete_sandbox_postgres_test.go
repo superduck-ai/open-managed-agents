@@ -32,7 +32,7 @@ func TestDeletedSessionSandboxDurableReclamationPostgres(t *testing.T) {
 		`CREATE TEMP TABLE sessions(uuid uuid PRIMARY KEY,external_id text,organization_uuid uuid,workspace_uuid uuid,environment_uuid uuid,status text DEFAULT 'running',archived_at timestamptz,deleted_at timestamptz) ON COMMIT DROP`,
 		`CREATE TEMP TABLE environments(uuid uuid PRIMARY KEY,organization_uuid uuid,workspace_uuid uuid,config jsonb) ON COMMIT DROP`,
 		`CREATE TEMP TABLE environment_work(uuid uuid PRIMARY KEY,organization_uuid uuid,workspace_uuid uuid,environment_uuid uuid,session_uuid uuid,state text,deleted_at timestamptz,stop_requested_at timestamptz,stopped_at timestamptz,updated_at timestamptz) ON COMMIT DROP`,
-		`CREATE TEMP TABLE environment_sandboxes(uuid uuid PRIMARY KEY,organization_uuid uuid,workspace_uuid uuid,environment_uuid uuid,work_uuid uuid,provider_sandbox_id text,state text,stop_reason text,stopped_at timestamptz,created_at timestamptz DEFAULT NOW(),updated_at timestamptz,phase_state text DEFAULT 'idle_running',phase_started_at timestamptz DEFAULT NOW(),preparing_ms bigint DEFAULT 0,tool_executing_ms bigint DEFAULT 0,port_serving_ms bigint DEFAULT 0,idle_running_ms bigint DEFAULT 0,paused_ms bigint DEFAULT 0,stopping_ms bigint DEFAULT 0,lease_expires_at timestamptz) ON COMMIT DROP`,
+		`CREATE TEMP TABLE environment_sandboxes(uuid uuid PRIMARY KEY,external_id text DEFAULT '',organization_uuid uuid,workspace_uuid uuid,environment_uuid uuid,environment_external_id text DEFAULT '',work_uuid uuid,work_external_id text,provider text DEFAULT 'e2b',template text DEFAULT 'default',provider_sandbox_id text,state text,stop_reason text,metadata jsonb DEFAULT '{}'::jsonb,last_error text,stopped_at timestamptz,created_at timestamptz DEFAULT NOW(),updated_at timestamptz,phase_state text DEFAULT 'idle_running',phase_started_at timestamptz DEFAULT NOW(),preparing_ms bigint DEFAULT 0,tool_executing_ms bigint DEFAULT 0,port_serving_ms bigint DEFAULT 0,idle_running_ms bigint DEFAULT 0,paused_ms bigint DEFAULT 0,stopping_ms bigint DEFAULT 0,lease_expires_at timestamptz,provider_lease_count bigint DEFAULT 0,pool_entry_uuid uuid) ON COMMIT DROP`,
 		`CREATE TEMP TABLE code_sessions(uuid uuid,external_id text,organization_uuid uuid,workspace_uuid uuid,environment_uuid uuid,session_uuid uuid,created_at timestamptz,status text,deleted_at timestamptz,worker_status text,idle_since timestamptz,port_last_access_at timestamptz) ON COMMIT DROP`,
 	} {
 		execMapperFixtureSQL(t, ctx, tx, statement)
@@ -63,14 +63,18 @@ func TestDeletedSessionSandboxDurableReclamationPostgres(t *testing.T) {
 	if err != nil || len(candidates) != 1 || candidates[0].ProviderSandboxID != "exact-old-provider" {
 		t.Fatalf("durable deleted target is not retryable without new idle claims: %+v %v", candidates, err)
 	}
-	scope := sandboxLifecycleScope{OrganizationUUID: org, WorkspaceUUID: workspace, SandboxUUID: sandbox}
-	count, err := mapper.FinishStop(ctx, scope)
-	if err != nil || count != 1 {
-		t.Fatalf("provider-success completion failed: %d %v", count, err)
+	if _, err := transitionSandboxPhaseTx(ctx, tx, SandboxPhaseTransition{
+		OrganizationUUID: org, WorkspaceUUID: workspace, SandboxUUID: sandbox,
+		NextState: "stopped", NextPhase: SandboxPhaseTerminal,
+	}); err != nil {
+		t.Fatalf("provider-success completion failed: %v", err)
 	}
-	count, err = mapper.FinishStop(ctx, scope)
-	if err != nil || count != 0 {
-		t.Fatalf("completion not idempotent: %d %v", count, err)
+	delta, err := transitionSandboxPhaseTx(ctx, tx, SandboxPhaseTransition{
+		OrganizationUUID: org, WorkspaceUUID: workspace, SandboxUUID: sandbox,
+		NextState: "stopped", NextPhase: SandboxPhaseTerminal,
+	})
+	if err != nil || delta.TotalMS() != 0 {
+		t.Fatalf("completion not idempotent: %+v %v", delta, err)
 	}
 	candidates, err = mapper.ListCandidates(ctx, time.Now(), creatingCutoff, "", 10, false)
 	if err != nil || len(candidates) != 0 {

@@ -613,7 +613,7 @@ func (h *Handler) renewSandboxTimeoutWithPhase(ctx context.Context, sandbox db.E
 	h.sandboxRenewals.record(*sandbox.ProviderSandboxID, renewedAt, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
 	if h.db != nil && sandbox.UUID != "" {
 		leaseExp := renewedAt.UTC().Add(h.cfg.E2B.SandboxTimeout)
-		_, _, _ = h.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+		_, _ = h.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
 			OrganizationUUID: sandbox.OrganizationUUID,
 			WorkspaceUUID:    sandbox.WorkspaceUUID,
 			SandboxUUID:      sandbox.UUID,
@@ -626,18 +626,21 @@ func (h *Handler) renewSandboxTimeoutWithPhase(ctx context.Context, sandbox db.E
 	return nil
 }
 
-func (h *Handler) renewStaleSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) error {
+func (h *Handler) renewStaleSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) (bool, error) {
 	now := time.Now()
 	if sandboxLeaseFresh(sandbox, now, h.cfg.E2B.SandboxTimeout) {
 		if sandbox.ProviderSandboxID != nil && *sandbox.ProviderSandboxID != "" {
 			h.sandboxRenewals.record(*sandbox.ProviderSandboxID, sandbox.LeaseExpiresAt.Add(-h.cfg.E2B.SandboxTimeout), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
 		}
-		return nil
+		return false, nil
 	}
 	if sandbox.ProviderSandboxID != nil && h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, now, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
-		return nil
+		return false, nil
 	}
-	return h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseToolExecuting)
+	if err := h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseToolExecuting); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (h *Handler) handleSessionIngressEvents(w http.ResponseWriter, r *http.Request) {

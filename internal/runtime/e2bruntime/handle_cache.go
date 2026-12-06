@@ -25,10 +25,7 @@ func (c *sandboxHandleCache) get(sandboxID string, now time.Time) (*e2b.Sandbox,
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[sandboxID]
-	if !ok {
-		return nil, false
-	}
-	if !entry.expiresAt.After(now) {
+	if !ok || !entry.expiresAt.After(now) {
 		delete(c.entries, sandboxID)
 		return nil, false
 	}
@@ -49,25 +46,21 @@ func (c *sandboxHandleCache) put(sandboxID string, sandbox *e2b.Sandbox, ttl tim
 			delete(c.entries, id)
 		}
 	}
-	c.entries[sandboxID] = cachedSandboxHandle{
-		sandbox:   sandbox,
-		expiresAt: now.Add(ttl),
-	}
+	c.entries[sandboxID] = cachedSandboxHandle{sandbox: sandbox, expiresAt: now.Add(ttl)}
 }
 
 func (c *sandboxHandleCache) evict(sandboxID string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	delete(c.entries, sandboxID)
+	c.mu.Unlock()
 }
 
 func NetworkPolicyHash(resolved Resolution) string {
-	type canonicalPolicy struct {
+	policy := struct {
 		AllowInternetAccess bool     `json:"allow_internet_access"`
 		AllowOut            []string `json:"allow_out,omitempty"`
 		DenyOut             []string `json:"deny_out,omitempty"`
-	}
-	policy := canonicalPolicy{AllowInternetAccess: resolved.AllowInternetAccess}
+	}{AllowInternetAccess: resolved.AllowInternetAccess}
 	if resolved.Network != nil {
 		policy.AllowOut = canonicalNetworkSelector(resolved.Network.AllowOut)
 		policy.DenyOut = canonicalNetworkSelector(resolved.Network.DenyOut)
@@ -83,22 +76,18 @@ func canonicalNetworkSelector(selector any) []string {
 		if len(value) == 0 {
 			return nil
 		}
-		out := append([]string(nil), value...)
+		out := slices.Clone(value)
 		slices.Sort(out)
 		return slices.Compact(out)
 	case string:
-		if value == "" {
-			return nil
+		if value != "" {
+			return []string{value}
 		}
-		return []string{value}
+	case nil:
 	default:
-		if value == nil {
-			return nil
+		if raw, err := json.Marshal(value); err == nil {
+			return []string{string(raw)}
 		}
-		raw, err := json.Marshal(value)
-		if err != nil {
-			return nil
-		}
-		return []string{string(raw)}
 	}
+	return nil
 }

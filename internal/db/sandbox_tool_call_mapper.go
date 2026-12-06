@@ -49,7 +49,6 @@ type sandboxClaimAuthRow struct {
 
 type SandboxToolCallMapper interface {
 	AuthenticateClaim(ctx context.Context, scope SandboxToolCallScope) (sandboxClaimAuthRow, error)
-	AuthenticateAndTouchReady(ctx context.Context, scope SandboxToolCallScope) (sandboxClaimAuthRow, error)
 	LockParent(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	LockCode(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	MarkReady(ctx context.Context, scope SandboxToolCallScope) (int64, error)
@@ -65,5 +64,4 @@ type SandboxToolCallMapper interface {
 	Claim(ctx context.Context, scope SandboxToolCallScope, codeSessionUUID string, now time.Time, limit int) ([]sandboxToolCallRow, error)
 	ClaimDue(ctx context.Context, now time.Time, limit int) ([]sandboxToolCallRow, error)
 	ClaimDueFinalizations(ctx context.Context, now time.Time, limit int) ([]sandboxToolCallRow, error)
-	CountActive(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string) (int64, error)
 }

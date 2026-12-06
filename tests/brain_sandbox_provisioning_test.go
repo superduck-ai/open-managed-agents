@@ -34,10 +34,26 @@ func (s *provisioningCodeSessions) DispatchWorker(ctx context.Context, session d
 
 type provisioningTestProvider struct {
 	*recordingRunnerProvider
-	app *testApp
+	app     *testApp
+	mu      sync.Mutex
+	payload []byte
+}
+
+func (p *provisioningTestProvider) WriteFile(ctx context.Context, sandboxID, path string, data []byte) error {
+	if strings.Contains(path, "oma-em-") && strings.HasSuffix(path, ".json") {
+		p.mu.Lock()
+		p.payload = append([]byte(nil), data...)
+		p.mu.Unlock()
+	}
+	return p.recordingRunnerProvider.WriteFile(ctx, sandboxID, path, data)
 }
 
 func (p *provisioningTestProvider) StartBackgroundCommand(ctx context.Context, sandboxID, command string, stdin []byte) error {
+	if len(stdin) == 0 && strings.Contains(command, "oma-em-") {
+		p.mu.Lock()
+		stdin = p.payload
+		p.mu.Unlock()
+	}
 	if err := p.recordingRunnerProvider.StartBackgroundCommand(ctx, sandboxID, command, stdin); err != nil {
 		return err
 	}

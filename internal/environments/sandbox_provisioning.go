@@ -15,7 +15,7 @@ import (
 )
 
 func (r *Runner) startExternalWorker(ctx context.Context, run *runnerRun, env db.Environment, work *db.EnvironmentWork) error {
-	preparation, err := r.prepareManagedAgentLaunch(ctx, env, work)
+	preparation, err := r.prepareManagedAgentLaunch(ctx, env, work, nil)
 	if err != nil {
 		return err
 	}
@@ -39,15 +39,13 @@ func (r *Runner) EnsureSessionSandbox(ctx context.Context, code db.CodeSession) 
 }
 
 func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, trigger string) (_ db.EnvironmentSandbox, _ time.Time, err error) {
-	startedAt := time.Now()
-	ensureOutcome := "reused"
+	startedAt, ensureOutcome := time.Now(), "reused"
 	defer func() {
 		if err != nil {
 			ensureOutcome = telemetry.Outcome(err)
 		}
 		recordSandboxEnsure(ctx, trigger, ensureOutcome, startedAt)
 	}()
-	r.CancelSessionSandboxQuiesce(code.UUID)
 	mu := r.quiesce.lock(code.UUID)
 	mu.Lock()
 	locked := true
@@ -72,8 +70,7 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 		if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
 			return sandbox, renewedAt, err
 		}
-		now := time.Now().UTC()
-		message := "provider sandbox not found"
+		now, message := time.Now().UTC(), "provider sandbox not found"
 		_ = r.db.MarkPoolSandboxDestroyedByProviderID(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, *sandbox.ProviderSandboxID)
 		if err := r.db.UpdateEnvironmentSandboxState(ctx, sandbox.WorkspaceUUID, sandbox.ExternalID, "failed", sandbox.ProviderSandboxID, &message, &now); err != nil {
 			return db.EnvironmentSandbox{}, time.Time{}, err
@@ -90,21 +87,7 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 	if err != nil {
 		return db.EnvironmentSandbox{}, time.Time{}, err
 	}
-	resolved, err := resolveManagedAgentRuntimeResources(resources)
-	if err != nil {
-		return db.EnvironmentSandbox{}, time.Time{}, err
-	}
-	manager, err := brainSandboxManagerCommand(code.ExternalID, code.WorkDir, r.cfg, nil, "", resolved.sources)
-	if err != nil {
-		return db.EnvironmentSandbox{}, time.Time{}, err
-	}
-	launch := managedAgentRuntimeLaunch{
-		CodeSessionID:      code.ExternalID,
-		Recovered:          true,
-		Manager:            manager,
-		PreloadedResources: resources,
-		HasPreloaded:       true,
-	}
+	launch := managedAgentRuntimeLaunch{CodeSessionID: code.ExternalID, Recovered: true, PreloadedResources: resources, HasPreloaded: true}
 	for attempt := 0; attempt < 2; attempt++ {
 		runCtx, run := startSandboxRun(ctx, work, trigger)
 		readySandbox, timeoutAt, created, err := r.createEnvironmentSandboxWithResult(runCtx, run, env, &work, &launch)
@@ -159,8 +142,8 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 			}
 			return db.EnvironmentSandbox{}, time.Time{}, false, db.ErrInvalidState
 		}
-		if sandbox.State == "running" && sandbox.ProviderSandboxID != nil {
-			if created {
+		if sandbox.ProviderSandboxID != nil && (sandbox.State == "running" || sandbox.State == "paused") {
+			if sandbox.State == "running" && created {
 				timeoutAt := time.Now()
 				if sandbox.LeaseExpiresAt != nil {
 					timeoutAt = sandbox.LeaseExpiresAt.Add(-r.sandboxTimeout())
@@ -169,10 +152,6 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 				}
 				return sandbox, timeoutAt, false, nil
 			}
-			renewedAt, err := r.renewSessionSandbox(ctx, sandbox)
-			return sandbox, renewedAt, false, err
-		}
-		if sandbox.State == "paused" && sandbox.ProviderSandboxID != nil {
 			renewedAt, err := r.renewSessionSandbox(ctx, sandbox)
 			return sandbox, renewedAt, false, err
 		}
@@ -193,20 +172,14 @@ func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.Environm
 }
 
 func (r *Runner) renewSessionSandbox(ctx context.Context, sandbox db.EnvironmentSandbox) (time.Time, error) {
-	timeout := r.sandboxTimeout()
-	renewedAt := time.Now()
+	timeout, renewedAt := r.sandboxTimeout(), time.Now()
 	if err := r.provider.SetTimeout(ctx, *sandbox.ProviderSandboxID, timeout); err != nil {
 		return time.Time{}, err
 	}
 	leaseExp := renewedAt.UTC().Add(timeout)
-	_, _, _ = r.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
-		OrganizationUUID: sandbox.OrganizationUUID,
-		WorkspaceUUID:    sandbox.WorkspaceUUID,
-		SandboxUUID:      sandbox.UUID,
-		NextState:        "running",
-		NextPhase:        db.SandboxPhaseToolExecuting,
-		LeaseExpiresAt:   &leaseExp,
-		IncrementLease:   true,
+	_, _ = r.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+		OrganizationUUID: sandbox.OrganizationUUID, WorkspaceUUID: sandbox.WorkspaceUUID, SandboxUUID: sandbox.UUID,
+		NextState: "running", NextPhase: db.SandboxPhaseToolExecuting, LeaseExpiresAt: &leaseExp, IncrementLease: true,
 	})
 	return renewedAt, nil
 }
@@ -227,32 +200,19 @@ type brainSandboxManagerPayload struct {
 }
 
 func brainUpstreamProxyEnabled(cfg config.Config, envConfig json.RawMessage, placeholders map[string]string, sources []json.RawMessage) bool {
-	if cfg.EnvironmentRunner.AgentMode != "brain" {
-		return true
-	}
-	if !cfg.CodeSession.UpstreamProxyDisableSSRFProtection {
-		return true
-	}
-	if len(placeholders) > 0 || len(sources) > 0 {
+	if cfg.EnvironmentRunner.AgentMode != "brain" || !cfg.CodeSession.UpstreamProxyDisableSSRFProtection || len(placeholders) > 0 || len(sources) > 0 {
 		return true
 	}
 	netCfg, err := networkpolicy.ParseConfig(envConfig)
-	if err != nil || netCfg.Type != networkpolicy.TypeUnrestricted {
-		return true
-	}
-	return false
-}
-
-func brainSandboxManagerCommand(codeSessionID, workDir string, cfg config.Config, placeholders map[string]string, ingressToken string, sources []json.RawMessage) (environmentManagerCommand, error) {
-	return brainSandboxManagerCommandWithOptions(codeSessionID, workDir, cfg, placeholders, ingressToken, sources, true)
+	return err != nil || netCfg.Type != networkpolicy.TypeUnrestricted
 }
 
 func brainSandboxManagerCommandWithOptions(codeSessionID, workDir string, cfg config.Config, placeholders map[string]string, ingressToken string, sources []json.RawMessage, enableUpstreamProxy bool) (environmentManagerCommand, error) {
 	request := brainSandboxManagerPayload{}
-	request.StartupContext.Sources = sources
-	if request.StartupContext.Sources == nil {
-		request.StartupContext.Sources = []json.RawMessage{}
+	if sources == nil {
+		sources = []json.RawMessage{}
 	}
+	request.StartupContext.Sources = sources
 	request.StartupContext.APIBaseURL = codeSessionSandboxAPIBaseURL(cfg)
 	request.StartupContext.EnvironmentVariables = make(map[string]string, len(placeholders)+2)
 	for key, value := range placeholders {

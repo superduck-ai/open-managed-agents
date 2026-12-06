@@ -29,27 +29,17 @@ const (
 	expiredRunningReconcileGrace = 5 * time.Second
 )
 
-type SandboxPoolReturner interface {
-	CompleteIdleSandboxPoolReturn(ctx context.Context, target db.SandboxReclaimTarget) (bool, error)
-}
-
 type SandboxLifecycle struct {
 	database        *db.DB
 	provider        *e2bruntime.E2BProvider
 	cfg             config.SandboxLifecycleConfig
 	logger          *slog.Logger
 	client          *river.Client[*sql.Tx]
-	poolReturner    SandboxPoolReturner
 	removalReclaims chan struct{}
 }
 
 func NewSandboxLifecycle(database *db.DB, provider *e2bruntime.E2BProvider, cfg config.SandboxLifecycleConfig, logger *slog.Logger) *SandboxLifecycle {
 	return &SandboxLifecycle{database: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(logger), removalReclaims: make(chan struct{}, removalReclaimConcurrency)}
-}
-
-func (l *SandboxLifecycle) WithPoolReturner(returner SandboxPoolReturner) *SandboxLifecycle {
-	l.poolReturner = returner
-	return l
 }
 
 type sandboxSweepArgs struct{}
@@ -141,28 +131,8 @@ func (l *SandboxLifecycle) allowsNewClaims() bool {
 	return l.cfg.Enabled && !l.cfg.DryRun
 }
 
-func (l *SandboxLifecycle) tryRecycleIdleToPool(ctx context.Context, target db.SandboxReclaimTarget, cutoff time.Time) (bool, error) {
-	if !l.allowsNewClaims() || !l.cfg.PoolEnabled || l.poolReturner == nil {
-		return false, nil
-	}
-	if target.Reclaiming || target.Orphan {
-		return false, nil
-	}
-	claimed, ok, err := l.database.BeginIdleSandboxPoolReturn(ctx, target, cutoff, l.cfg.PoolMaxIdlePerEnv)
-	if err != nil || !ok {
-		return false, err
-	}
-	if _, err := l.poolReturner.CompleteIdleSandboxPoolReturn(ctx, claimed); err != nil {
-		return true, err
-	}
-	return true, nil
-}
-
 func (l *SandboxLifecycle) Reclaim(ctx context.Context, target db.SandboxReclaimTarget) error {
 	cutoff := time.Now().UTC().Add(-l.cfg.IdleTimeout)
-	if handled, err := l.tryRecycleIdleToPool(ctx, target, cutoff); err != nil || handled {
-		return err
-	}
 	claimed, ok, err := l.database.BeginSandboxReclamation(ctx, target, cutoff, l.allowsNewClaims())
 	if err != nil {
 		return err
@@ -207,7 +177,7 @@ func (w *sandboxSweepWorker) Work(ctx context.Context, _ *river.Job[sandboxSweep
 func (l *SandboxLifecycle) destroyPooledEntries(ctx context.Context, entries []db.SandboxPoolEntry) {
 	for _, entry := range entries {
 		if err := l.provider.Kill(ctx, entry.ProviderSandboxID); err == nil {
-			_ = l.database.MarkPoolSandboxDestroyed(ctx, entry.OrganizationUUID, entry.WorkspaceUUID, entry.UUID)
+			_ = l.database.MarkPoolSandboxDestroyedByProviderID(ctx, entry.OrganizationUUID, entry.WorkspaceUUID, entry.ProviderSandboxID)
 		}
 	}
 }

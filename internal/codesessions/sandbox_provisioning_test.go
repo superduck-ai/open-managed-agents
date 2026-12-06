@@ -32,8 +32,6 @@ func (*blockingSandboxProvisioner) QuiesceSessionSandbox(context.Context, db.Cod
 	return nil
 }
 
-func (*blockingSandboxProvisioner) CancelSessionSandboxQuiesce(string) {}
-
 func TestEnsureSessionSandboxReportsProvisioningFailure(t *testing.T) {
 	failure := errors.New("provider unavailable")
 	handler := &Handler{service: &Service{sandboxProvisioner: failingSandboxProvisioner{failure}}}
@@ -91,7 +89,6 @@ func (e *recordingExtender) SetTimeout(context.Context, string, time.Duration) e
 type trackingSandboxProvisioner struct {
 	providerID string
 	ensures    atomic.Int32
-	cancels    atomic.Int32
 }
 
 func (p *trackingSandboxProvisioner) EnsureSessionSandbox(context.Context, db.CodeSession) (db.EnvironmentSandbox, time.Time, error) {
@@ -104,11 +101,7 @@ func (*trackingSandboxProvisioner) QuiesceSessionSandbox(context.Context, db.Cod
 	return nil
 }
 
-func (p *trackingSandboxProvisioner) CancelSessionSandboxQuiesce(string) {
-	p.cancels.Add(1)
-}
-
-func TestEnsureSessionSandboxCancelsQuiesceAndAvoidsDuplicateSetTimeout(t *testing.T) {
+func TestEnsureSessionSandboxAvoidsDuplicateSetTimeout(t *testing.T) {
 	provisioner := &trackingSandboxProvisioner{providerID: "sbx_no_dup_renew"}
 	extender := &recordingExtender{}
 	handler := &Handler{
@@ -120,9 +113,6 @@ func TestEnsureSessionSandboxCancelsQuiesceAndAvoidsDuplicateSetTimeout(t *testi
 	session := db.CodeSession{UUID: "33333333-3333-4333-8333-333333333333"}
 	if err := handler.ensureSessionSandbox(context.Background(), session, true); err != nil {
 		t.Fatalf("ensureSessionSandbox() error = %v", err)
-	}
-	if provisioner.cancels.Load() != 1 {
-		t.Fatalf("CancelSessionSandboxQuiesce calls = %d, want 1", provisioner.cancels.Load())
 	}
 	if extender.calls.Load() != 0 {
 		t.Fatalf("duplicate SetTimeout calls = %d, want 0", extender.calls.Load())
@@ -142,8 +132,6 @@ func (failingSandboxProvisioner) QuiesceSessionSandbox(context.Context, db.CodeS
 	return nil
 }
 
-func (failingSandboxProvisioner) CancelSessionSandboxQuiesce(string) {}
-
 type freshSandboxProvisioner struct {
 	sandbox   db.EnvironmentSandbox
 	timeoutAt time.Time
@@ -156,8 +144,6 @@ func (p freshSandboxProvisioner) EnsureSessionSandbox(context.Context, db.CodeSe
 func (freshSandboxProvisioner) QuiesceSessionSandbox(context.Context, db.CodeSession) error {
 	return nil
 }
-
-func (freshSandboxProvisioner) CancelSessionSandboxQuiesce(string) {}
 
 type countingTimeoutExtender struct{ calls atomic.Int32 }
 
@@ -243,29 +229,5 @@ func TestEnsureSessionSandboxSkipsSetTimeoutWhenPersistedLeaseIsFreshAcrossPods(
 	staleLease := time.Now().Add(15 * time.Second)
 	if sandboxLeaseFresh(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &staleLease}, time.Now(), timeout) {
 		t.Fatal("expected persisted running lease with 15s remaining of 30s to be stale")
-	}
-}
-
-func TestSandboxEnsureTrackerSuppressesOrphanGraceWhenRetryActiveOrArrives(t *testing.T) {
-	var tracker sandboxEnsureTracker
-	const sessionUUID = "66666666-6666-4666-8666-666666666666"
-	leaveFirst := tracker.enter(sessionUUID)
-	leaveRetry := tracker.enter(sessionUUID)
-	leaveFirst()
-	if _, _, ok := tracker.beginOrphanGrace(sessionUUID); ok {
-		t.Fatal("orphan grace must not start while a retry caller is active")
-	}
-	leaveRetry()
-	graceCtx, cleanup, ok := tracker.beginOrphanGrace(sessionUUID)
-	if !ok {
-		t.Fatal("expected orphan grace to start once no callers remain active")
-	}
-	defer cleanup()
-	leaveNext := tracker.enter(sessionUUID)
-	defer leaveNext()
-	select {
-	case <-graceCtx.Done():
-	default:
-		t.Fatal("new caller entering ensureSessionSandbox must cancel pending orphan grace")
 	}
 }

@@ -67,5 +67,3 @@ func (p fixedSandboxProvisioner) EnsureSessionSandbox(ctx context.Context, code 
 func (fixedSandboxProvisioner) QuiesceSessionSandbox(context.Context, db.CodeSession) error {
 	return nil
 }
-
-func (fixedSandboxProvisioner) CancelSessionSandboxQuiesce(string) {}

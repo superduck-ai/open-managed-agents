@@ -362,18 +362,19 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID", "workExternalID"},
 			wantSQLFragments:  []string{"FROM environment_sandboxes", "provider_sandbox_id IS NOT NULL", "LIMIT 1"},
 		}},
-		{"find active for code session worker statuses", mapperBuilderContract{
-			statement: environmentSandboxMapperFindActiveByCodeSessionExternalIDAndWorkerStatusesStatement,
-			bound: buildEnvironmentSandboxMapperFindActiveByCodeSessionExternalIDAndWorkerStatuses(
+		{"find by code session states", mapperBuilderContract{
+			statement: environmentSandboxMapperFindByCodeSessionExternalIDAndStatesStatement,
+			bound: buildEnvironmentSandboxMapperFindByCodeSessionExternalIDAndStates(
 				yourbatis.DialectPostgres,
 				"codesession_test",
+				[]string{"running"},
 				[]string{"idle", "running", "requires_action"},
 			),
-			wantID: "EnvironmentSandboxMapper.FindActiveByCodeSessionExternalIDAndWorkerStatuses", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"codeSessionExternalID", "workerStatus", "workerStatus", "workerStatus"},
+			wantID: "EnvironmentSandboxMapper.FindByCodeSessionExternalIDAndStates", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"sandboxState", "codeSessionExternalID", "workerStatus", "workerStatus", "workerStatus"},
 			wantSQLFragments: []string{
 				"JOIN environment_work", "work.session_uuid = code_session.session_uuid",
-				"JOIN environment_sandboxes", "worker_status IN ( $2 , $3 , $4 )",
+				"JOIN environment_sandboxes", "sandbox.state IN ( $1 )", "worker_status IN ( $3 , $4 , $5 )",
 			},
 		}},
 		{"schedule recovery for code session", mapperBuilderContract{

@@ -33,36 +33,21 @@
         WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{sessionUUID}
         RETURNING <include refid="columnsWithoutActivity"/>
     </update>
-    <sql id="columns">
-        uuid,
-        external_id,
-        organization_uuid,
-        workspace_uuid,
-        created_by_api_key_uuid,
-        environment_uuid,
-        environment_external_id,
-        agent_uuid,
-        agent_external_id,
-        agent_version,
-        agent_snapshot,
-        deployment_uuid,
-        deployment_external_id,
-        title,
+    <sql id="columnsBeforeActivity">
+        uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid,
+        environment_uuid, environment_external_id, agent_uuid, agent_external_id, agent_version,
+        agent_snapshot, deployment_uuid, deployment_external_id, title,
         metadata - '_oma_runtime_user_uuid' AS metadata,
-        metadata->>'_oma_runtime_user_uuid' AS runtime_user_uuid,
-        vault_ids,
-        status,
-        budget,
-        budget_reached_at,
-        budget_removed_at,
-        usage,
-        stats,
+        metadata-&gt;&gt;'_oma_runtime_user_uuid' AS runtime_user_uuid,
+        vault_ids, status, budget, budget_reached_at, budget_removed_at, usage, stats
+    </sql>
+    <sql id="columnsAfterActivity">
+        outcome_evaluations, created_at, updated_at, archived_at, deleted_at
+    </sql>
+    <sql id="columns">
+        <include refid="columnsBeforeActivity"/>,
         oma_session_activity_projection(workspace_uuid,uuid,NULL,NOW(),usage,stats) AS activity,
-        outcome_evaluations,
-        created_at,
-        updated_at,
-        archived_at,
-        deleted_at
+        <include refid="columnsAfterActivity"/>
     </sql>
 
     <insert id="Insert" result="returning" resultType="sessionRow">
@@ -118,35 +103,9 @@
     </select>
 
     <sql id="columnsWithoutActivity">
-        uuid,
-        external_id,
-        organization_uuid,
-        workspace_uuid,
-        created_by_api_key_uuid,
-        environment_uuid,
-        environment_external_id,
-        agent_uuid,
-        agent_external_id,
-        agent_version,
-        agent_snapshot,
-        deployment_uuid,
-        deployment_external_id,
-        title,
-        metadata - '_oma_runtime_user_uuid' AS metadata,
-        metadata->>'_oma_runtime_user_uuid' AS runtime_user_uuid,
-        vault_ids,
-        status,
-        budget,
-        budget_reached_at,
-        budget_removed_at,
-        usage,
-        stats,
+        <include refid="columnsBeforeActivity"/>,
         CAST(NULL AS jsonb) AS activity,
-        outcome_evaluations,
-        created_at,
-        updated_at,
-        archived_at,
-        deleted_at
+        <include refid="columnsAfterActivity"/>
     </sql>
 
     <select id="FindByUUID" resultType="sessionRow">

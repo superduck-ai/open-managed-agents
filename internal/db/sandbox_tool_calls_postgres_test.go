@@ -201,10 +201,6 @@ func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing
 	}
 	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET tool_call_ready_at=NULL WHERE uuid=$1`, sandbox)
 
-	authRes, err := store.AuthenticateSandboxClaimAndTouchReady(ctx, scope)
-	if err != nil || authRes.CodeSessionUUID == "" || authRes.SandboxState != "creating" {
-		t.Fatalf("AuthenticateSandboxClaimAndTouchReady(creating) = (%+v, %v)", authRes, err)
-	}
 	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxPreparing) {
 		t.Fatalf("preparing claim: %v", err)
 	}
@@ -235,8 +231,8 @@ func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing
 		t.Fatalf("paused sandbox claim: %v", err)
 	}
 	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='stopping' WHERE uuid=$1`, sandbox)
-	if _, err := store.AuthenticateSandboxClaimAndTouchReady(ctx, scope); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("AuthenticateSandboxClaimAndTouchReady(stopping) = %v, want ErrNotFound", err)
+	if _, err := store.AuthenticateSandboxClaim(ctx, scope); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AuthenticateSandboxClaim(stopping) = %v, want ErrNotFound", err)
 	}
 	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxRetired) {
 		t.Fatalf("retired claim: %v", err)

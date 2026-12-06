@@ -232,11 +232,7 @@ func codeSessionSandboxAPIBaseURL(cfg config.Config) string {
 }
 
 func environmentManagerShellCommand(codeSessionID string, cfg config.Config) string {
-	return environmentManagerShellCommandWithOptions(codeSessionID, cfg, false)
-}
-
-func environmentManagerShellCommandWithOptions(codeSessionID string, cfg config.Config, skipGitConfig bool) string {
-	return environmentManagerShellCommandWithStdinFile(codeSessionID, cfg, skipGitConfig, "")
+	return environmentManagerShellCommandWithStdinFile(codeSessionID, cfg, false, "")
 }
 
 func environmentManagerStartupPayloadPath(codeSessionID string) string {

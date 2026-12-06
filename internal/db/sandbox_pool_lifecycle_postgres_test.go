@@ -238,9 +238,13 @@ func TestPoolLockOpAndAtomicBindResetPreparingPostgres(t *testing.T) {
 		t.Fatalf("GetCodeSessionCredentialContextForSandboxIssue before provider bind = (%+v, %v)", credCtx, err)
 	}
 
-	entry, _, transferred, err := store.TransferPooledSandboxLease(ctx, claimTestOrganization, claimTestWorkspace, oldSbx, newSbx)
-	if err != nil || !transferred || entry.ProviderSandboxID != "prov_fast_1" {
-		t.Fatalf("TransferPooledSandboxLease = (%+v, %t, %v)", entry, transferred, err)
+	releasedOld, _, okOld, err := store.RetractAndReleaseSandboxToPool(ctx, claimTestOrganization, claimTestWorkspace, oldSbx, 2)
+	if err != nil || !okOld || releasedOld.State != "idle_paused" {
+		t.Fatalf("RetractAndReleaseSandboxToPool(oldSbx) = (%+v, %t, %v)", releasedOld, okOld, err)
+	}
+	entry, acquiredNew, err := store.AcquirePooledSandbox(ctx, key, newSbx)
+	if err != nil || !acquiredNew || entry.ProviderSandboxID != "prov_fast_1" {
+		t.Fatalf("AcquirePooledSandbox(newSbx) = (%+v, %t, %v)", entry, acquiredNew, err)
 	}
 	newAttr, err := store.GetSandboxAttribution(ctx, claimTestOrganization, claimTestWorkspace, newSbx)
 	if err != nil {

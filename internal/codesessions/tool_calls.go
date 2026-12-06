@@ -160,24 +160,6 @@ func (h *Handler) handleToolCallSubmit(w http.ResponseWriter, r *http.Request) {
 		h.errorAdapter.Write(w, r, sandboxToolDenied())
 		return
 	}
-	if directState, directResult, handled, directErr := h.tryExecuteDirectFilestoreToolCall(r.Context(), session, request); directErr != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(directErr))
-		return
-	} else if handled {
-		call, err := h.db.SubmitSandboxToolCall(r.Context(), db.SandboxToolCallSubmission{
-			Scope:           scope,
-			Tool:            request.Tool,
-			Input:           request.Input,
-			QueueTimeout:    toolCallQueueTimeout,
-			ImmediateState:  directState,
-			ImmediateResult: directResult,
-		})
-		if err == nil {
-			h.notifyToolCall(call)
-		}
-		h.finishToolCall(w, r, call, err)
-		return
-	}
 	if err := h.ensureSessionSandbox(r.Context(), session, true); err != nil {
 		h.errorAdapter.Write(w, r, sandboxOperationError(err))
 		return
@@ -277,26 +259,14 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
-	var (
-		claims     SessionCredentialClaims
-		authResult db.SandboxClaimAuthResult
-		err        error
-	)
-	if h.toolCallNotifications != nil {
-		claims, authResult, err = h.service.authenticateSandboxClaimReadOnly(r.Context(), auth.ExtractAPIKey(r))
-	} else {
-		claims, authResult, err = h.service.authenticateSandboxClaim(r.Context(), auth.ExtractAPIKey(r))
-	}
+	claims, authResult, err := h.service.authenticateSandboxClaim(r.Context(), auth.ExtractAPIKey(r))
 	if err != nil {
 		h.errorAdapter.Write(w, r, toolCallAuthenticationError(err))
 		return
 	}
 	scope := db.SandboxToolCallScope{
-		OrganizationUUID: claims.OrganizationUUID,
-		WorkspaceUUID:    claims.WorkspaceUUID,
-		CodeSessionID:    claims.SessionID,
-		WorkerEpoch:      claims.WorkerEpoch,
-		SandboxUUID:      claims.SandboxUUID,
+		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
+		CodeSessionID: claims.SessionID, WorkerEpoch: claims.WorkerEpoch, SandboxUUID: claims.SandboxUUID,
 	}
 	maxCalls := 1
 	if value := r.URL.Query().Get("max"); value != "" {
@@ -306,9 +276,7 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if maxCalls > 7 {
-		maxCalls = 7
-	}
+	maxCalls = min(maxCalls, 7)
 	streamCtx, stopStream := httpapi.StreamContext(r.Context())
 	defer stopStream()
 	var abortSubjects []string
@@ -324,23 +292,35 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	var onSubscribed func()
 	if authResult.SandboxState == "creating" {
 		onSubscribed = func() {
-			deliveredLocally := h.notifySandboxToolCallReady(scope.SandboxUUID)
-			if h.toolCallNotifications != nil && !deliveredLocally {
-				h.scheduleDelayedToolCallReadyTouch(scope)
+			if !h.notifySandboxToolCallReady(scope.SandboxUUID) {
+				if h.toolCallNotifications != nil {
+					h.scheduleDelayedToolCallReadyTouch(scope)
+				} else if h.db != nil {
+					_ = h.db.TouchSandboxToolCallReady(r.Context(), scope)
+				}
 			}
 		}
 	}
-	next, closeWait := h.toolCallWakeWithAbortInitialCheckAndHook(streamCtx, []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"}, abortSubjects, wait, initialCheck, onSubscribed)
+	next, closeWait := h.toolCallWakeWithOptions(streamCtx, toolCallWakeOptions{
+		wakeSubjects:  []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"},
+		abortSubjects: abortSubjects,
+		wait:          wait,
+		initialCheck:  initialCheck,
+		onSubscribed:  onSubscribed,
+	})
 	defer closeWait()
+	writeEmptyCalls := func() {
+		writeToolCallJSON(w, http.StatusOK, struct {
+			Calls []toolCallResponse `json:"calls"`
+		}{Calls: []toolCallResponse{}})
+	}
 	expired := false
 	for {
 		if skipInitialClaim {
 			skipInitialClaim = false
 			woke, aborted := next()
 			if aborted {
-				writeToolCallJSON(w, 200, struct {
-					Calls []toolCallResponse `json:"calls"`
-				}{Calls: []toolCallResponse{}})
+				writeEmptyCalls()
 				return
 			}
 			expired = !woke
@@ -364,20 +344,18 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 		if len(calls) > 0 || expired || paused {
 			reply := struct {
 				Calls []toolCallResponse `json:"calls"`
-			}{Calls: []toolCallResponse{}}
+			}{Calls: make([]toolCallResponse, 0, len(calls))}
 			for _, call := range calls {
 				item := toolCallReply(call)
 				item.Input = call.Input
 				reply.Calls = append(reply.Calls, item)
 			}
-			writeToolCallJSON(w, 200, reply)
+			writeToolCallJSON(w, http.StatusOK, reply)
 			return
 		}
 		woke, aborted := next()
 		if aborted {
-			writeToolCallJSON(w, 200, struct {
-				Calls []toolCallResponse `json:"calls"`
-			}{Calls: []toolCallResponse{}})
+			writeEmptyCalls()
 			return
 		}
 		expired = !woke

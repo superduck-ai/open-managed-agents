@@ -40,13 +40,13 @@ func TestSandboxLifecycleMapperRecentPortAccessBlocksIdleCandidates(t *testing.T
 }
 
 func TestSandboxLifecycleMapperDeletionTargetsImmutableTenantSandbox(t *testing.T) {
-	scope := sandboxLifecycleScope{OrganizationUUID: "org-uuid", WorkspaceUUID: "workspace-uuid", SandboxUUID: "sandbox-uuid"}
+	bound := buildSandboxLifecycleMapperBeginRemovalStop(yourbatis.DialectPostgres, "org-uuid", "workspace-uuid", "session-uuid")
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: sandboxLifecycleMapperFinishStopStatement,
-		bound:     buildSandboxLifecycleMapperFinishStop(yourbatis.DialectPostgres, scope),
-		wantID:    "SandboxLifecycleMapper.FinishStop", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.SandboxUUID"},
-		wantSQLFragments:  []string{"organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "state = 'stopping'", "phase_state = 'terminal'"},
+		statement: sandboxLifecycleMapperBeginRemovalStopStatement,
+		bound:     bound,
+		wantID:    "SandboxLifecycleMapper.BeginRemovalStop", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sessionUUID", "organizationUUID", "workspaceUUID"},
+		wantSQLFragments:  []string{"organization_uuid = $1", "workspace_uuid = $2", "session_uuid = $3", "state = 'stopping'", "phase_state = 'stopping'"},
 	})
 }
 
@@ -143,39 +143,35 @@ func TestEnvironmentSandboxMapperLocksOwnerBeforeStateUpdates(t *testing.T) {
 func TestEnvironmentSandboxMapperFastPoolAndStateLockContracts(t *testing.T) {
 	providerID := "prov_1"
 	now := time.Date(2026, time.December, 4, 12, 0, 0, 0, time.UTC)
+	reason := "pool_returning"
 	tests := []struct {
 		name     string
 		contract mapperBuilderContract
 	}{
-		{"lock for pool op", mapperBuilderContract{
-			statement:         environmentSandboxMapperLockForPoolOpStatement,
-			bound:             buildEnvironmentSandboxMapperLockForPoolOp(yourbatis.DialectPostgres, "org", "ws", "sbx"),
-			wantID:            "EnvironmentSandboxMapper.LockForPoolOp",
-			wantKind:          yourbatis.StatementSelect,
-			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"NOW() AS db_now", "EXISTS (", "AS has_active_tool_calls", "FOR UPDATE"},
-		}},
 		{"mark running atomic", mapperBuilderContract{
-			statement: environmentSandboxMapperMarkRunningAtomicStatement,
-			bound: buildEnvironmentSandboxMapperMarkRunningAtomic(yourbatis.DialectPostgres, environmentSandboxMarkRunningParams{
-				WorkspaceUUID:     "ws",
-				ExternalID:        "envsbx_1",
-				ProviderSandboxID: providerID,
-				InitialPhase:      SandboxPhaseToolExecuting,
-				LeaseExpiresAt:    now,
-			}),
+			statement:         environmentSandboxMapperMarkRunningAtomicStatement,
+			bound:             buildEnvironmentSandboxMapperMarkRunningAtomic(yourbatis.DialectPostgres, "ws", "envsbx_1", providerID, SandboxPhaseToolExecuting, now),
 			wantID:            "EnvironmentSandboxMapper.MarkRunningAtomic",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ExternalID", "params.WorkspaceUUID", "params.ExternalID", "params.ProviderSandboxID", "params.ProviderSandboxID", "params.ProviderSandboxID", "params.InitialPhase", "params.LeaseExpiresAt"},
+			wantArgumentNames: []string{"workspaceUUID", "externalID", "workspaceUUID", "externalID", "providerSandboxID", "providerSandboxID", "providerSandboxID", "initialPhase", "leaseExpiresAt"},
 			wantSQLFragments:  []string{"owner_session AS MATERIALIZED", "FOR NO KEY UPDATE OF work", "work.state = 'stopped'", "updated_work AS", "provider_sandbox_id", "tool_call_ready_at = COALESCE(sbx.tool_call_ready_at, settled.ts)", "'session_deleted'", "'session_archived'", "pool_returned", "prev_phase_state"},
 		}},
-		{"begin pool return atomic", mapperBuilderContract{
-			statement:         environmentSandboxMapperBeginPoolReturnAtomicStatement,
-			bound:             buildEnvironmentSandboxMapperBeginPoolReturnAtomic(yourbatis.DialectPostgres, "org", "ws", "sbx"),
-			wantID:            "EnvironmentSandboxMapper.BeginPoolReturnAtomic",
+		{"transition idle sandbox atomic", mapperBuilderContract{
+			statement: environmentSandboxMapperTransitionIdleSandboxAtomicStatement,
+			bound: buildEnvironmentSandboxMapperTransitionIdleSandboxAtomic(yourbatis.DialectPostgres, environmentSandboxIdleTransitionParams{
+				OrganizationUUID: "org",
+				WorkspaceUUID:    "ws",
+				SandboxUUID:      "sbx",
+				AllowedStates:    []string{"running", "paused"},
+				RequirePoolEntry: true,
+				NextState:        "stopping",
+				NextPhase:        SandboxPhaseStopping,
+				StopReason:       &reason,
+			}),
+			wantID:            "EnvironmentSandboxMapper.TransitionIdleSandboxAtomic",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"locked_cs AS MATERIALIZED", "FOR NO KEY UPDATE OF cs", "clock_timestamp()", "stop_reason = 'pool_returning'", "phase_state = 'port_serving'", "NOT EXISTS", "idle_running_delta_ms"},
+			wantArgumentNames: []string{"params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID", "params.OrganizationUUID", "params.WorkspaceUUID", "params.SandboxUUID", "state", "state", "params.NextState", "params.StopReason", "params.NextPhase"},
+			wantSQLFragments:  []string{"locked_cs AS MATERIALIZED", "FOR NO KEY UPDATE OF cs", "clock_timestamp()", "phase_state = 'port_serving'", "NOT EXISTS", "idle_running_ms"},
 		}},
 		{"retract and release by sandbox", mapperBuilderContract{
 			statement:         sandboxPoolMapperRetractAndReleaseBySandboxStatement,

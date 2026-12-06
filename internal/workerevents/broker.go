@@ -314,17 +314,8 @@ func (b *JetStreamBroker) DeleteIdleConsumers(ctx context.Context, codeSessionID
 			}
 			continue
 		}
-		info, err := consumer.Info(ctx)
-		if errors.Is(err, jetstream.ErrConsumerNotFound) {
-			continue
-		}
-		if err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-		if info.NumPending > 0 || info.NumAckPending > 0 {
+		info := consumer.CachedInfo()
+		if info == nil || info.NumPending > 0 || info.NumAckPending > 0 {
 			continue
 		}
 		if err := b.js.DeleteConsumer(ctx, StreamName, name); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) && firstErr == nil {

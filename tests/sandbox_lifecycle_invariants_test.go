@@ -90,6 +90,7 @@ type poolableMockProvider struct {
 	killed      []string
 	setTimeouts []string
 	sanitized   []string
+	payloads    map[string][]byte
 	failKill    bool
 	failStart   bool
 }
@@ -134,7 +135,15 @@ func (p *poolableMockProvider) Kill(_ context.Context, sandboxID string) error {
 	return nil
 }
 
-func (*poolableMockProvider) WriteFile(context.Context, string, string, []byte) error {
+func (p *poolableMockProvider) WriteFile(_ context.Context, sandboxID, path string, data []byte) error {
+	if strings.Contains(path, "oma-em-") && strings.HasSuffix(path, ".json") {
+		p.mu.Lock()
+		if p.payloads == nil {
+			p.payloads = make(map[string][]byte)
+		}
+		p.payloads[sandboxID] = append([]byte(nil), data...)
+		p.mu.Unlock()
+	}
 	return nil
 }
 
@@ -156,9 +165,12 @@ func (p *poolableMockProvider) RunCommand(_ context.Context, sandboxID string, r
 	return e2bruntime.CommandResult{ExitCode: 0}, nil
 }
 
-func (p *poolableMockProvider) StartBackgroundCommand(ctx context.Context, sandboxID, _ string, stdin []byte) error {
+func (p *poolableMockProvider) StartBackgroundCommand(ctx context.Context, sandboxID, command string, stdin []byte) error {
 	p.mu.Lock()
 	fail := p.failStart
+	if len(stdin) == 0 && strings.Contains(command, "oma-em-") {
+		stdin = p.payloads[sandboxID]
+	}
 	p.mu.Unlock()
 	if fail {
 		return fmt.Errorf("simulated manager start failure on %s", sandboxID)
@@ -380,7 +392,6 @@ func TestSandboxOrphanCounterexamples(t *testing.T) {
 type trackingQuiesceProvisioner struct {
 	db      *db.DB
 	quiesce atomic.Int32
-	cancels atomic.Int32
 }
 
 func (p *trackingQuiesceProvisioner) EnsureSessionSandbox(ctx context.Context, code db.CodeSession) (db.EnvironmentSandbox, time.Time, error) {
@@ -391,10 +402,6 @@ func (p *trackingQuiesceProvisioner) EnsureSessionSandbox(ctx context.Context, c
 func (p *trackingQuiesceProvisioner) QuiesceSessionSandbox(_ context.Context, _ db.CodeSession) error {
 	p.quiesce.Add(1)
 	return nil
-}
-
-func (p *trackingQuiesceProvisioner) CancelSessionSandboxQuiesce(string) {
-	p.cancels.Add(1)
 }
 
 func TestSandboxBrainHeartbeatZeroRenewalAndToolDrivenLease(t *testing.T) {
@@ -466,9 +473,6 @@ func TestSandboxBrainHeartbeatZeroRenewalAndToolDrivenLease(t *testing.T) {
 	submitResp.Body.Close()
 	if submitResp.StatusCode != http.StatusAccepted {
 		t.Fatalf("submit status = %d", submitResp.StatusCode)
-	}
-	if provisioner.cancels.Load() != 1 {
-		t.Fatalf("CancelSessionSandboxQuiesce calls = %d, want 1", provisioner.cancels.Load())
 	}
 	if calls := len(app.sandboxTimeouts.calls); calls != 0 {
 		t.Fatalf("duplicate SetTimeout on submit = %d, want 0", calls)
@@ -579,8 +583,7 @@ func TestSandboxPoolMultiTenantIsolationAndFilestoreRevocation(t *testing.T) {
 	}
 
 	const totalSessions = 20
-	codes := make([]db.CodeSession, totalSessions)
-	for i := range totalSessions {
+	createEnvASession := func() db.CodeSession {
 		sess := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(envA.ID)+`}`)
 		sendSessionEvents(t, app, sess.ID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"work"}]}]}`, defaultTestKey)
 		if _, err := runner.RunOnce(ctx, "dispatch"); err != nil {
@@ -590,47 +593,52 @@ func TestSandboxPoolMultiTenantIsolationAndFilestoreRevocation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		codes[i] = code
+		return code
 	}
 
-	var firstSandbox db.EnvironmentSandbox
+	codes := make([]db.CodeSession, totalSessions)
+	codes[0] = createEnvASession()
+
+	firstSandbox, _, err := runner.EnsureSessionSandbox(ctx, codes[0])
+	if err != nil {
+		t.Fatalf("session 0 EnsureSessionSandbox error = %v", err)
+	}
 	var firstFilesystemID string
-	for i, code := range codes {
-		sbx, _, err := runner.EnsureSessionSandbox(ctx, code)
-		if err != nil {
+	if err := app.pool.QueryRow(ctx, `SELECT external_id FROM filestore_filesystems WHERE session_uuid = $1 AND deleted_at IS NULL LIMIT 1`, codes[0].SessionUUID).Scan(&firstFilesystemID); err != nil {
+		t.Fatalf("load session 0 filestore filesystem: %v", err)
+	}
+	if _, err := app.db.ResolveFilestoreTokenScope(ctx, codes[0].OrganizationUUID, accountUUID, key.WorkspaceUUID.String(), wsExternalID, wsExternalID, firstFilesystemID, firstSandbox.UUID); err != nil {
+		t.Fatalf("expected active sandbox filestore token to resolve: %v", err)
+	}
+	if err := runner.QuiesceSessionSandbox(ctx, codes[0]); err != nil {
+		t.Fatalf("session 0 QuiesceSessionSandbox error = %v", err)
+	}
+	provider.mu.Lock()
+	sanitizedAfterQuiesce := len(provider.sanitized)
+	provider.mu.Unlock()
+	if sanitizedAfterQuiesce != 0 {
+		t.Fatalf("same-session quiesce must pause in-place without sanitizing/returning to pool, got sanitized=%d", sanitizedAfterQuiesce)
+	}
+	resumed, _, err := runner.EnsureSessionSandbox(ctx, codes[0])
+	if err != nil {
+		t.Fatalf("session 0 second round EnsureSessionSandbox error = %v", err)
+	}
+	if resumed.UUID != firstSandbox.UUID || *resumed.ProviderSandboxID != *firstSandbox.ProviderSandboxID {
+		t.Fatalf("same-session second round replaced sandbox: got %s/%s want %s/%s", resumed.UUID, *resumed.ProviderSandboxID, firstSandbox.UUID, *firstSandbox.ProviderSandboxID)
+	}
+	if returned, err := runner.ReleaseSandboxToPool(ctx, firstSandbox); err != nil || !returned {
+		t.Fatalf("session 0 ReleaseSandboxToPool returned=%v err=%v", returned, err)
+	}
+
+	for i := 1; i < totalSessions; i++ {
+		codes[i] = createEnvASession()
+	}
+	for i := 1; i < totalSessions; i++ {
+		if _, _, err := runner.EnsureSessionSandbox(ctx, codes[i]); err != nil {
 			t.Fatalf("session %d EnsureSessionSandbox error = %v", i, err)
 		}
-		if i == 0 {
-			firstSandbox = sbx
-			if err := app.pool.QueryRow(ctx, `SELECT external_id FROM filestore_filesystems WHERE session_uuid = $1 AND deleted_at IS NULL LIMIT 1`, code.SessionUUID).Scan(&firstFilesystemID); err != nil {
-				t.Fatalf("load session 0 filestore filesystem: %v", err)
-			}
-			if _, err := app.db.ResolveFilestoreTokenScope(ctx, code.OrganizationUUID, accountUUID, key.WorkspaceUUID.String(), wsExternalID, wsExternalID, firstFilesystemID, sbx.UUID); err != nil {
-				t.Fatalf("expected active sandbox filestore token to resolve: %v", err)
-			}
-			if err := runner.QuiesceSessionSandbox(ctx, code); err != nil {
-				t.Fatalf("session 0 QuiesceSessionSandbox error = %v", err)
-			}
-			provider.mu.Lock()
-			sanitizedAfterQuiesce := len(provider.sanitized)
-			provider.mu.Unlock()
-			if sanitizedAfterQuiesce != 0 {
-				t.Fatalf("same-session quiesce must pause in-place without sanitizing/returning to pool, got sanitized=%d", sanitizedAfterQuiesce)
-			}
-			resumed, _, err := runner.EnsureSessionSandbox(ctx, code)
-			if err != nil {
-				t.Fatalf("session 0 second round EnsureSessionSandbox error = %v", err)
-			}
-			if resumed.UUID != firstSandbox.UUID || *resumed.ProviderSandboxID != *firstSandbox.ProviderSandboxID {
-				t.Fatalf("same-session second round replaced sandbox: got %s/%s want %s/%s", resumed.UUID, *resumed.ProviderSandboxID, firstSandbox.UUID, *firstSandbox.ProviderSandboxID)
-			}
-		}
-		if err := runner.QuiesceSessionSandbox(ctx, code); err != nil {
+		if err := runner.QuiesceSessionSandbox(ctx, codes[i]); err != nil {
 			t.Fatalf("session %d QuiesceSessionSandbox error = %v", i, err)
-		}
-		returned, err := runner.ReturnSandboxToPool(ctx, sbx)
-		if err != nil || !returned {
-			t.Fatalf("session %d ReturnSandboxToPool returned=%v err=%v", i, returned, err)
 		}
 	}
 
@@ -757,7 +765,7 @@ func TestSandboxMillisecondAttributionIdentity(t *testing.T) {
 			tr.LeaseExpiresAt = &exp
 			tr.IncrementLease = true
 		}
-		if _, _, err := app.db.TransitionSandboxPhase(ctx, tr); err != nil {
+		if _, err := app.db.TransitionSandboxPhase(ctx, tr); err != nil {
 			t.Fatalf("transition to %s/%s failed: %v", step.state, step.phase, err)
 		}
 	}
@@ -844,8 +852,8 @@ func TestSandboxPoolReturnAndPauseRejectActiveToolCallRace(t *testing.T) {
 	if _, began, err := app.db.BeginSandboxPoolReturn(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || began {
 		t.Fatalf("BeginSandboxPoolReturn must refuse while active tool call exists: began=%v err=%v", began, err)
 	}
-	if _, retracted, err := app.db.RetractSandboxForPoolReturn(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || retracted {
-		t.Fatalf("RetractSandboxForPoolReturn must refuse while active tool call exists: retracted=%v err=%v", retracted, err)
+	if _, _, released, err := app.db.RetractAndReleaseSandboxToPool(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID, 4); err != nil || released {
+		t.Fatalf("RetractAndReleaseSandboxToPool must refuse while active tool call exists: released=%v err=%v", released, err)
 	}
 	if _, err := app.db.CancelSandboxToolCall(ctx, toolScope); err != nil {
 		t.Fatalf("CancelSandboxToolCall: %v", err)
@@ -853,8 +861,8 @@ func TestSandboxPoolReturnAndPauseRejectActiveToolCallRace(t *testing.T) {
 	if _, began, err := app.db.BeginSandboxPoolReturn(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || !began {
 		t.Fatalf("BeginSandboxPoolReturn should succeed once tool calls complete: began=%v err=%v", began, err)
 	}
-	if _, retracted, err := app.db.RetractSandboxForPoolReturn(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || !retracted {
-		t.Fatalf("RetractSandboxForPoolReturn should succeed from pool_returning: retracted=%v err=%v", retracted, err)
+	if _, _, released, err := app.db.RetractAndReleaseSandboxToPool(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID, 4); err != nil || !released {
+		t.Fatalf("RetractAndReleaseSandboxToPool should succeed from pool_returning: released=%v err=%v", released, err)
 	}
 }
 
@@ -864,7 +872,11 @@ func TestSandboxAttributionAllPathsAndObserverParity(t *testing.T) {
 
 	var observerMu sync.Mutex
 	var observed db.SandboxPhaseDelta
+	var ignoreObserver atomic.Bool
 	app.db.SetSandboxPhaseObserver(func(_ context.Context, delta db.SandboxPhaseDelta) {
+		if ignoreObserver.Load() {
+			return
+		}
 		observerMu.Lock()
 		observed.PreparingMS += delta.PreparingMS
 		observed.ToolExecutingMS += delta.ToolExecutingMS
@@ -880,6 +892,7 @@ func TestSandboxAttributionAllPathsAndObserverParity(t *testing.T) {
 	env := createEnvironment(t, app, `{"name":"attr-all-env","config":{"type":"cloud","networking":{"type":"unrestricted"}}}`)
 
 	newSandbox := func(tag string, initialState string) (string, db.CodeSession, db.EnvironmentSandbox) {
+		ignoreObserver.Store(true)
 		sess := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(env.ID)+`}`)
 		codeID := launchLocalCodeSession(t, app, sess.ID)
 		code, err := getCodeSession(app, ctx, codeID)
@@ -893,6 +906,7 @@ func TestSandboxAttributionAllPathsAndObserverParity(t *testing.T) {
 		if _, err := app.pool.Exec(ctx, `DELETE FROM environment_sandboxes WHERE work_uuid = $1`, workUUID); err != nil {
 			t.Fatal(err)
 		}
+		ignoreObserver.Store(false)
 		now := time.Now().UTC()
 		pid := "sbx_" + tag + "_" + uuid.NewString()[:6]
 		sbx, err := app.db.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{

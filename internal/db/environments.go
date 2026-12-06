@@ -515,26 +515,19 @@ func (d *DB) MarkEnvironmentSandboxRunningWithPhase(ctx context.Context, workspa
 	if initialPhase == "" {
 		initialPhase = SandboxPhaseIdleRunning
 	}
-	row, err := NewEnvironmentSandboxMapper(d.mapperDB).MarkRunningAtomic(ctx, environmentSandboxMarkRunningParams{
-		WorkspaceUUID:     workspaceUUID,
-		ExternalID:        externalID,
-		ProviderSandboxID: providerSandboxID,
-		InitialPhase:      initialPhase,
-		LeaseExpiresAt:    leaseExpiresAt,
-	})
+	row, err := NewEnvironmentSandboxMapper(d.mapperDB).MarkRunningAtomic(ctx, workspaceUUID, externalID, providerSandboxID, initialPhase, leaseExpiresAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	d.notifySandboxPhaseDelta(ctx, sandboxPhaseDeltaForElapsed(row.PrevPhaseState, row.PhaseElapsedMS))
+	d.notifySandboxPhaseDelta(ctx, computePhaseDelta(row.PrevPhaseState, time.Time{}, nil, time.Time{}.Add(time.Duration(row.PhaseElapsedMS)*time.Millisecond)))
 	return nil
 }
 
 func (d *DB) MarkEnvironmentSandboxStopping(ctx context.Context, workspaceUUID, externalID, stopReason string, providerSandboxID, lastError *string) error {
-	reason := optionalEnvironmentString(stopReason)
-	return d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, "stopping", reason, providerSandboxID, lastError, nil)
+	return d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, "stopping", optionalEnvironmentString(stopReason), providerSandboxID, lastError, nil)
 }
 
 func (d *DB) updateEnvironmentSandboxStateWithReason(ctx context.Context, workspaceUUID string, externalID, state string, stopReason, providerSandboxID, lastError *string, stoppedAt *time.Time) error {
@@ -562,13 +555,9 @@ func (d *DB) updateEnvironmentSandboxStateWithReason(ctx context.Context, worksp
 			return err
 		}
 		if (after.State != locked.State || after.State == "failed" || after.State == "stopped") && locked.PhaseState != SandboxPhaseTerminal {
-			_, delta, err = settleSandboxPhaseRowTx(ctx, mapper, locked, locked.DBNow, SandboxPhaseTransition{
-				OrganizationUUID: after.OrganizationUUID,
-				WorkspaceUUID:    after.WorkspaceUUID,
-				SandboxUUID:      after.UUID,
-				NextState:        after.State,
-				NextPhase:        phaseForSandboxState(after.State),
-				StopReason:       after.StopReason,
+			delta, err = settleSandboxPhaseRowTx(ctx, mapper, locked, locked.DBNow, SandboxPhaseTransition{
+				OrganizationUUID: after.OrganizationUUID, WorkspaceUUID: after.WorkspaceUUID, SandboxUUID: after.UUID,
+				NextState: after.State, NextPhase: phaseForSandboxState(after.State), StopReason: after.StopReason,
 			})
 			return err
 		}
@@ -580,14 +569,8 @@ func (d *DB) updateEnvironmentSandboxStateWithReason(ctx context.Context, worksp
 	return err
 }
 
-func (d *DB) BindEnvironmentSandboxPoolEntry(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID string) (bool, error) {
-	rows, err := NewEnvironmentSandboxMapper(d.mapperDB).BindPoolEntry(ctx, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID)
-	return rows == 1, err
-}
-
 func (d *DB) GetActiveEnvironmentSandboxForWork(ctx context.Context, workspaceUUID string, environmentExternalID, workExternalID string) (EnvironmentSandbox, error) {
-	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
-	row, err := mapper.FindActiveForWork(ctx, workspaceUUID, environmentExternalID, workExternalID)
+	row, err := NewEnvironmentSandboxMapper(d.mapperDB).FindActiveForWork(ctx, workspaceUUID, environmentExternalID, workExternalID)
 	if err != nil {
 		return EnvironmentSandbox{}, mapNoRows(err)
 	}
@@ -595,21 +578,15 @@ func (d *DB) GetActiveEnvironmentSandboxForWork(ctx context.Context, workspaceUU
 }
 
 func (d *DB) GetRenewableEnvironmentSandboxForCodeSession(ctx context.Context, codeSessionExternalID string) (EnvironmentSandbox, error) {
-	return d.getActiveEnvironmentSandboxForCodeSession(ctx, codeSessionExternalID, []string{"running"})
+	return d.getEnvironmentSandboxForCodeSession(ctx, codeSessionExternalID, []string{"running"}, []string{"running"})
 }
 
 func (d *DB) GetResumableEnvironmentSandboxForCodeSession(ctx context.Context, codeSessionExternalID string) (EnvironmentSandbox, error) {
-	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
-	row, err := mapper.FindResumableByCodeSessionExternalIDAndWorkerStatuses(ctx, codeSessionExternalID, []string{"idle", "running", "requires_action"})
-	if err != nil {
-		return EnvironmentSandbox{}, mapNoRows(err)
-	}
-	return row.sandbox(), nil
+	return d.getEnvironmentSandboxForCodeSession(ctx, codeSessionExternalID, []string{"running", "paused"}, []string{"idle", "running", "requires_action"})
 }
 
-func (d *DB) getActiveEnvironmentSandboxForCodeSession(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (EnvironmentSandbox, error) {
-	mapper := NewEnvironmentSandboxMapper(d.mapperDB)
-	row, err := mapper.FindActiveByCodeSessionExternalIDAndWorkerStatuses(ctx, codeSessionExternalID, workerStatuses)
+func (d *DB) getEnvironmentSandboxForCodeSession(ctx context.Context, codeSessionExternalID string, sandboxStates, workerStatuses []string) (EnvironmentSandbox, error) {
+	row, err := NewEnvironmentSandboxMapper(d.mapperDB).FindByCodeSessionExternalIDAndStates(ctx, codeSessionExternalID, sandboxStates, workerStatuses)
 	if err != nil {
 		return EnvironmentSandbox{}, mapNoRows(err)
 	}

@@ -60,7 +60,7 @@ test("all output sources share a FIFO queue with 100-event batches and HTTP comp
       .toEqual(payloads.map((payload, index) => ({ payload, ephemeral: index % 4 < 3 })));
     expect(confirmed).toEqual(["output", "control", "keep", "tail"]);
     for (const request of requests) {
-      expect(request).toMatchObject({ path: "/v1/code/sessions/s/worker/events", method: "POST", timeout: 10_000 });
+      expect(request).toMatchObject({ path: "/v1/code/sessions/s/worker/events", method: "POST", timeout: 25_000 });
       expect(body(request)).toMatchObject({ session_id: "s", worker_epoch: 7 });
     }
   } finally { first.resolve(); second.resolve(); await pending; }

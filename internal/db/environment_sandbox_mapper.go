@@ -38,8 +38,6 @@ type environmentSandboxMapperRow struct {
 	UpdatedAt             time.Time  `db:"updated_at"`
 	StoppedAt             *time.Time `db:"stopped_at"`
 	DBNow                 time.Time  `db:"db_now"`
-	HasActiveToolCalls    bool       `db:"has_active_tool_calls"`
-	RemovalReason         *string    `db:"removal_reason"`
 }
 
 type environmentSandboxWriteParams struct {
@@ -99,12 +97,15 @@ type environmentSandboxRecoveryParams struct {
 	LastError             string
 }
 
-type environmentSandboxMarkRunningParams struct {
-	WorkspaceUUID     string
-	ExternalID        string
-	ProviderSandboxID string
-	InitialPhase      string
-	LeaseExpiresAt    time.Time
+type environmentSandboxIdleTransitionParams struct {
+	OrganizationUUID string
+	WorkspaceUUID    string
+	SandboxUUID      string
+	AllowedStates    []string
+	RequirePoolEntry bool
+	NextState        string
+	NextPhase        string
+	StopReason       *string
 }
 
 type environmentSandboxPhaseDeltaRow struct {
@@ -112,43 +113,20 @@ type environmentSandboxPhaseDeltaRow struct {
 	PhaseElapsedMS int64  `db:"phase_elapsed_ms"`
 }
 
-type environmentSandboxReturnDeltaRow struct {
-	PreparingDeltaMS     int64 `db:"preparing_delta_ms"`
-	ToolExecutingDeltaMS int64 `db:"tool_executing_delta_ms"`
-	PortServingDeltaMS   int64 `db:"port_serving_delta_ms"`
-	IdleRunningDeltaMS   int64 `db:"idle_running_delta_ms"`
-	PausedDeltaMS        int64 `db:"paused_delta_ms"`
-	StoppingDeltaMS      int64 `db:"stopping_delta_ms"`
-}
-
-func (r environmentSandboxReturnDeltaRow) phaseDelta() SandboxPhaseDelta {
-	return SandboxPhaseDelta{
-		PreparingMS:     r.PreparingDeltaMS,
-		ToolExecutingMS: r.ToolExecutingDeltaMS,
-		PortServingMS:   r.PortServingDeltaMS,
-		IdleRunningMS:   r.IdleRunningDeltaMS,
-		PausedMS:        r.PausedDeltaMS,
-		StoppingMS:      r.StoppingDeltaMS,
-	}
-}
-
 type EnvironmentSandboxMapper interface {
 	FindPendingForWork(ctx context.Context, organizationUUID, workspaceUUID, workUUID string) (environmentSandboxMapperRow, bool, error)
 	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	LockByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
-	LockForPoolOp(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	LockByExternalID(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxMapperRow, bool, error)
-	MarkRunningAtomic(ctx context.Context, params environmentSandboxMarkRunningParams) (environmentSandboxPhaseDeltaRow, error)
-	BeginPoolReturnAtomic(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxReturnDeltaRow, error)
+	MarkRunningAtomic(ctx context.Context, workspaceUUID, externalID, providerSandboxID, initialPhase string, leaseExpiresAt time.Time) (environmentSandboxPhaseDeltaRow, error)
+	TransitionIdleSandboxAtomic(ctx context.Context, params environmentSandboxIdleTransitionParams) (sandboxPhaseDeltaRow, error)
 	Insert(ctx context.Context, params environmentSandboxWriteParams) (environmentSandboxMapperRow, error)
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
-	LockCodeSessionForSandbox(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (string, bool, error)
 	UpdateState(ctx context.Context, params environmentSandboxStateParams) error
 	UpdatePhase(ctx context.Context, params environmentSandboxPhaseParams) (int64, error)
 	ResetPreparingStart(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
 	BindPoolEntry(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID string) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
-	FindActiveByCodeSessionExternalIDAndWorkerStatuses(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (environmentSandboxMapperRow, error)
-	FindResumableByCodeSessionExternalIDAndWorkerStatuses(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (environmentSandboxMapperRow, error)
+	FindByCodeSessionExternalIDAndStates(ctx context.Context, codeSessionExternalID string, sandboxStates, workerStatuses []string) (environmentSandboxMapperRow, error)
 	ScheduleRecoveryForCodeSession(ctx context.Context, params environmentSandboxRecoveryParams) ([]sandboxPhaseDeltaRow, error)
 }

@@ -29,14 +29,6 @@ func (s *Service) authenticateSandboxRuntime(ctx context.Context, token, expecte
 }
 
 func (s *Service) authenticateSandboxClaim(ctx context.Context, token string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
-	return s.authenticateSandboxClaimWithMode(ctx, token, true)
-}
-
-func (s *Service) authenticateSandboxClaimReadOnly(ctx context.Context, token string) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
-	return s.authenticateSandboxClaimWithMode(ctx, token, false)
-}
-
-func (s *Service) authenticateSandboxClaimWithMode(ctx context.Context, token string, touchReady bool) (SessionCredentialClaims, db.SandboxClaimAuthResult, error) {
 	claims, err := s.credentials.VerifySandbox(token)
 	if err != nil {
 		return SessionCredentialClaims{}, db.SandboxClaimAuthResult{}, err
@@ -44,18 +36,10 @@ func (s *Service) authenticateSandboxClaimWithMode(ctx context.Context, token st
 	if s.db == nil {
 		return SessionCredentialClaims{}, db.SandboxClaimAuthResult{}, errSandboxCredentialLifecycle
 	}
-	scope := db.SandboxToolCallScope{
-		OrganizationUUID: claims.OrganizationUUID,
-		WorkspaceUUID:    claims.WorkspaceUUID,
-		CodeSessionID:    claims.SessionID,
-		SandboxUUID:      claims.SandboxUUID,
-	}
-	var result db.SandboxClaimAuthResult
-	if touchReady {
-		result, err = s.db.AuthenticateSandboxClaimAndTouchReady(ctx, scope)
-	} else {
-		result, err = s.db.AuthenticateSandboxClaim(ctx, scope)
-	}
+	result, err := s.db.AuthenticateSandboxClaim(ctx, db.SandboxToolCallScope{
+		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
+		CodeSessionID: claims.SessionID, SandboxUUID: claims.SandboxUUID,
+	})
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			return SessionCredentialClaims{}, db.SandboxClaimAuthResult{}, err

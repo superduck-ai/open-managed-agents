@@ -88,18 +88,6 @@ func TestSandboxSanitizeCommandEnforcesStrictIsolationAndFlush(t *testing.T) {
 	}
 }
 
-func TestSandboxQuiesceCoordinatorCancelInterruptsPendingGrace(t *testing.T) {
-	var coord sandboxQuiesceCoordinator
-	ctx, cleanup := coord.schedule("cs-1", context.Background())
-	defer cleanup()
-	coord.cancel("cs-1")
-	select {
-	case <-ctx.Done():
-	default:
-		t.Fatal("expected cancel to abort scheduled quiesce context")
-	}
-}
-
 func TestSandboxPoolCoordinatorCoalescesCreatesAndBroadcastsReturns(t *testing.T) {
 	var coord SandboxPoolCoordinator
 	key := db.SandboxPoolKey{
@@ -109,20 +97,14 @@ func TestSandboxPoolCoordinatorCoalescesCreatesAndBroadcastsReturns(t *testing.T
 		Template:          "tpl-1",
 		NetworkPolicyHash: "net-1",
 	}
-	endCreate, ok := coord.TryBeginCreate(key)
+	endCreate, ok := coord.TryBeginCreateWithLimit(key, 1)
 	if !ok {
-		t.Fatal("first TryBeginCreate should succeed")
+		t.Fatal("first TryBeginCreateWithLimit should succeed")
 	}
-	if _, ok := coord.TryBeginCreate(key); ok {
-		t.Fatal("concurrent TryBeginCreate for same key must be gated")
-	}
-	if coord.currentCreating(key) != 1 {
-		t.Fatalf("currentCreating = %d, want 1", coord.currentCreating(key))
+	if _, ok := coord.TryBeginCreateWithLimit(key, 1); ok {
+		t.Fatal("concurrent TryBeginCreateWithLimit for same key must be gated")
 	}
 	endCreate()
-	if coord.currentCreating(key) != 0 {
-		t.Fatalf("currentCreating after endCreate = %d, want 0", coord.currentCreating(key))
-	}
 
 	woke := make(chan bool, 1)
 	go func() {
@@ -196,21 +178,22 @@ func TestSandboxPoolCoordinatorWarmHandoffAndBoundedConcurrency(t *testing.T) {
 		end()
 	}
 
+	var ready atomic.Bool
 	got := make(chan db.SandboxPoolEntry, 1)
 	go func() {
 		entry, hit, _, err := coord.acquireOrClaimCreateWithPool(
 			context.Background(),
 			key,
 			2,
-			2,
 			4,
 			func() (int, error) { return 2, nil },
-			func() (db.SandboxPoolEntry, bool, error) { return db.SandboxPoolEntry{}, false, nil },
-			nil,
-			func(h sandboxPoolHandoff) (db.SandboxPoolEntry, bool, error) {
-				h.reply <- nil
-				return db.SandboxPoolEntry{UUID: "entry-handoff", ProviderSandboxID: h.providerSandboxID}, true, nil
+			func() (db.SandboxPoolEntry, bool, error) {
+				if ready.Load() {
+					return db.SandboxPoolEntry{UUID: "entry-warm", ProviderSandboxID: "sbx-warm"}, true, nil
+				}
+				return db.SandboxPoolEntry{}, false, nil
 			},
+			nil,
 		)
 		if err != nil || !hit {
 			return
@@ -224,28 +207,15 @@ func TestSandboxPoolCoordinatorWarmHandoffAndBoundedConcurrency(t *testing.T) {
 	if !coord.HasWaiters(key) {
 		t.Fatal("expected waiter to be registered")
 	}
-	releaseSlot, claimed := coord.TryClaimHandoffSlot(key)
-	if !claimed {
-		t.Fatal("expected first TryClaimHandoffSlot to succeed for 1 waiter")
-	}
-	if _, second := coord.TryClaimHandoffSlot(key); second {
-		t.Fatal("expected second TryClaimHandoffSlot to fail when only 1 waiter exists")
-	}
-	reply := make(chan error, 1)
-	if !coord.TryDeliverHandoff(key, sandboxPoolHandoff{providerSandboxID: "sbx-warm", reply: reply}) {
-		t.Fatal("expected TryDeliverHandoff to deliver to waiting caller")
-	}
-	releaseSlot()
-	if err := <-reply; err != nil {
-		t.Fatalf("handoff reply err = %v", err)
-	}
+	ready.Store(true)
+	coord.NotifyReturned(key)
 	select {
 	case entry := <-got:
 		if entry.ProviderSandboxID != "sbx-warm" {
 			t.Fatalf("got provider %q, want sbx-warm", entry.ProviderSandboxID)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for handed-off sandbox")
+		t.Fatal("timed out waiting for returned warm sandbox")
 	}
 }
 
@@ -266,13 +236,11 @@ func TestSandboxPoolCoordinatorEnforcesHardActiveCapAndCachesLiveCount(t *testin
 		key,
 		2,
 		2,
-		2,
 		func() (int, error) {
 			liveQueries.Add(1)
 			return 2, nil
 		},
 		func() (db.SandboxPoolEntry, bool, error) { return db.SandboxPoolEntry{}, false, nil },
-		nil,
 		nil,
 	)
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -280,31 +248,6 @@ func TestSandboxPoolCoordinatorEnforcesHardActiveCapAndCachesLiveCount(t *testin
 	}
 	if queries := liveQueries.Load(); queries > 3 {
 		t.Fatalf("expected live count cache and backoff to limit DB queries, got %d", queries)
-	}
-}
-
-func TestShouldExtendBeforePoolSanitizeSkipsFreshRunningLease(t *testing.T) {
-	runner := &Runner{}
-	runner.cfg.E2B.SandboxTimeout = 30 * time.Second
-	now := time.Date(2026, time.December, 4, 12, 0, 0, 0, time.UTC)
-	freshExp := now.Add(25 * time.Second)
-	if runner.shouldExtendBeforePoolSanitize(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &freshExp}, now) {
-		t.Fatal("expected running sandbox with 25s remaining to skip SetTimeout before sanitize")
-	}
-	nearExp := now.Add(5 * time.Second)
-	if !runner.shouldExtendBeforePoolSanitize(db.EnvironmentSandbox{State: "running", LeaseExpiresAt: &nearExp}, now) {
-		t.Fatal("expected running sandbox with 5s remaining to extend before sanitize")
-	}
-	if !runner.shouldExtendBeforePoolSanitize(db.EnvironmentSandbox{State: "paused", LeaseExpiresAt: &freshExp}, now) {
-		t.Fatal("expected paused sandbox to always call SetTimeout before sanitize")
-	}
-	warmEnough := now.Add(6 * time.Second)
-	if runner.shouldExtendBeforeCrossPodWarmRelease(db.EnvironmentSandbox{LeaseExpiresAt: &warmEnough}, now) {
-		t.Fatal("expected cross-pod warm release with 6s remaining to skip SetTimeout")
-	}
-	warmLow := now.Add(4 * time.Second)
-	if !runner.shouldExtendBeforeCrossPodWarmRelease(db.EnvironmentSandbox{LeaseExpiresAt: &warmLow}, now) {
-		t.Fatal("expected cross-pod warm release with 4s remaining to extend before release")
 	}
 }
 
@@ -390,7 +333,6 @@ func TestSandboxPoolCoordinatorSinglePollerSuppressesDBStormUnderHighConcurrency
 				ctx,
 				key,
 				10,
-				10,
 				2,
 				func() (int, error) {
 					liveCalls.Add(1)
@@ -404,7 +346,6 @@ func TestSandboxPoolCoordinatorSinglePollerSuppressesDBStormUnderHighConcurrency
 					stealCalls.Add(1)
 					return db.SandboxPoolEntry{}, false, nil
 				},
-				nil,
 			)
 		}()
 	}
@@ -417,35 +358,6 @@ func TestSandboxPoolCoordinatorSinglePollerSuppressesDBStormUnderHighConcurrency
 	}
 	if got := liveCalls.Load(); got > 4 {
 		t.Fatalf("50 concurrent waiters caused %d live count DB calls in 650ms, want <= 4", got)
-	}
-}
-
-func TestSandboxPoolCoordinatorAdaptiveCapScalesAtTenToOneRatio(t *testing.T) {
-	var coord SandboxPoolCoordinator
-	key := db.SandboxPoolKey{
-		OrganizationUUID:  "org-1",
-		WorkspaceUUID:     "ws-1",
-		EnvironmentUUID:   "env-1",
-		Template:          "tpl-1",
-		NetworkPolicyHash: "net-1",
-	}
-	if got := coord.effectiveActiveCap(key, 10, 40, 10); got != 10 {
-		t.Fatalf("low demand cap = %d, want 10", got)
-	}
-	coord.mu.Lock()
-	coord.waiters = map[db.SandboxPoolKey][]chan struct{}{key: make([]chan struct{}, 185)}
-	coord.mu.Unlock()
-	if got := coord.effectiveActiveCap(key, 10, 40, 10); got != 20 {
-		t.Fatalf("200 concurrency cap = %d, want 20", got)
-	}
-	coord.mu.Lock()
-	coord.waiters[key] = make([]chan struct{}, 500)
-	coord.mu.Unlock()
-	if got := coord.effectiveActiveCap(key, 10, 40, 10); got != 40 {
-		t.Fatalf("500 concurrency cap = %d, want 40", got)
-	}
-	if got := coord.effectiveActiveCap(key, 15, 15, 10); got != 15 {
-		t.Fatalf("explicit cap = %d, want 15", got)
 	}
 }
 
@@ -497,12 +409,12 @@ func TestNotifySandboxToolCallReadyCrossPodNATS(t *testing.T) {
 
 	podA := &Runner{notifications: subConn}
 	podB := &Runner{notifications: pubConn}
-	wakeCh, unsubscribe := podA.subscribeSandboxToolCallReadyNATS(t.Context(), "sbx-cross-pod-1")
-	defer unsubscribe()
+	readySub := podA.beginSandboxToolCallReadyWait(t.Context(), "sbx-cross-pod-1")
+	defer readySub.close()
 
-	podB.NotifySandboxToolCallReady("sbx-cross-pod-1")
+	podB.NotifySandboxToolCallReadyLocalFirst("sbx-cross-pod-1")
 	select {
-	case <-wakeCh:
+	case <-readySub.natsCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected cross-pod NATS wakeup for sandbox ready")
 	}
@@ -552,7 +464,6 @@ func TestNotifyPoolReturnedCrossPodNATS(t *testing.T) {
 			key,
 			1,
 			1,
-			1,
 			func() (int, error) { return 1, nil },
 			func() (db.SandboxPoolEntry, bool, error) {
 				if polls.Add(1) >= 2 {
@@ -561,7 +472,6 @@ func TestNotifyPoolReturnedCrossPodNATS(t *testing.T) {
 				return db.SandboxPoolEntry{}, false, nil
 			},
 			func() (db.SandboxPoolEntry, bool, error) { return db.SandboxPoolEntry{}, false, nil },
-			nil,
 		)
 		done <- hit
 	}()
@@ -592,19 +502,19 @@ func TestCachedHasPendingDoesNotNegativeCache(t *testing.T) {
 	}
 
 	var calls atomic.Int32
-	if coord.cachedHasPending(key, func() (int, error) {
+	if coord.cachedHasPending(key, func() (int64, error) {
 		calls.Add(1)
 		return 0, nil
 	}) {
 		t.Fatal("first cachedHasPending() = true, want false")
 	}
-	if !coord.cachedHasPending(key, func() (int, error) {
+	if !coord.cachedHasPending(key, func() (int64, error) {
 		calls.Add(1)
 		return 2, nil
 	}) {
 		t.Fatal("second cachedHasPending() = false, want true without negative cache")
 	}
-	if !coord.cachedHasPending(key, func() (int, error) {
+	if !coord.cachedHasPending(key, func() (int64, error) {
 		calls.Add(1)
 		return 0, nil
 	}) {
@@ -640,8 +550,8 @@ func TestNotifySandboxToolCallReadyLocalFirstSkipsNATSWhenLocalHit(t *testing.T)
 	podB := &Runner{notifications: subConn}
 	localCh, unsubLocal := podA.toolCallReady.subscribe("sbx-local-hit")
 	defer unsubLocal()
-	remoteCh, unsubRemote := podB.subscribeSandboxToolCallReadyNATS(t.Context(), "sbx-local-hit")
-	defer unsubRemote()
+	remoteSub := podB.beginSandboxToolCallReadyWait(t.Context(), "sbx-local-hit")
+	defer remoteSub.close()
 
 	if !podA.NotifySandboxToolCallReadyLocalFirst("sbx-local-hit") {
 		t.Fatal("expected local hit to return true")
@@ -653,18 +563,18 @@ func TestNotifySandboxToolCallReadyLocalFirstSkipsNATSWhenLocalHit(t *testing.T)
 	}
 	_ = pubConn.Flush()
 	select {
-	case <-remoteCh:
+	case <-remoteSub.natsCh:
 		t.Fatal("local hit must not publish redundant NATS message")
 	case <-time.After(40 * time.Millisecond):
 	}
 
-	crossCh, unsubCross := podB.subscribeSandboxToolCallReadyNATS(t.Context(), "sbx-remote-hit")
-	defer unsubCross()
+	crossSub := podB.beginSandboxToolCallReadyWait(t.Context(), "sbx-remote-hit")
+	defer crossSub.close()
 	if podA.NotifySandboxToolCallReadyLocalFirst("sbx-remote-hit") {
 		t.Fatal("expected remote miss to return false")
 	}
 	select {
-	case <-crossCh:
+	case <-crossSub.natsCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected cross-pod NATS wakeup on local miss")
 	}

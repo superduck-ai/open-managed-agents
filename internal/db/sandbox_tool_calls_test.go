@@ -8,22 +8,13 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
-func TestSandboxToolCallMapperAuthenticateAndTouchReadyContract(t *testing.T) {
+func TestSandboxToolCallMapperAuthenticateClaimContract(t *testing.T) {
 	scope := SandboxToolCallScope{
 		OrganizationUUID: "org-1",
 		WorkspaceUUID:    "ws-1",
 		CodeSessionID:    "cse-1",
 		SandboxUUID:      "sbx-1",
 	}
-	bound := buildSandboxToolCallMapperAuthenticateAndTouchReady(yourbatis.DialectPostgres, scope)
-	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement:         sandboxToolCallMapperAuthenticateAndTouchReadyStatement,
-		bound:             bound,
-		wantID:            "SandboxToolCallMapper.AuthenticateAndTouchReady",
-		wantKind:          yourbatis.StatementSelect,
-		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.SandboxUUID", "scope.OrganizationUUID", "scope.WorkspaceUUID"},
-		wantSQLFragments:  []string{"matched AS MATERIALIZED", "sandbox.state IN ('creating', 'running')", "matched.tool_call_ready_at IS NULL", "matched.code_session_uuid", "matched.sandbox_state"},
-	})
 	readOnly := buildSandboxToolCallMapperAuthenticateClaim(yourbatis.DialectPostgres, scope)
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         sandboxToolCallMapperAuthenticateClaimStatement,

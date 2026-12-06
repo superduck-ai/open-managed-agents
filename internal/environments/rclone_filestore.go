@@ -18,6 +18,8 @@ const (
 	rcloneConfigPath             = "/tmp/rclone-mount-config.json"
 	rcloneStateDirectory         = "/tmp/rclone-mounts"
 	rcloneReadyPath              = rcloneStateDirectory + "/ready"
+	rcloneRCSocketPath           = rcloneStateDirectory + "/rc.sock"
+	rcloneVFSWriteBack           = "200ms"
 	rcloneUploadsDestination     = "/mnt/session/uploads"
 	rcloneSkillsDestination      = "/root/.claude/skills"
 	rcloneReadyTimeout           = 20 * time.Second
@@ -154,7 +156,13 @@ func buildRcloneMultimountConfig(filesystemID, serviceURL, readWriteToken, reado
 }
 
 func rcloneStartCommand() string {
-	return "chmod 0600 " + shellQuote(rcloneConfigPath) + " && RCLONE_VFS_WRITE_BACK=0s " + shellQuote(rcloneFilestorePath) + " multimount --config " + shellQuote(rcloneConfigPath)
+	return "mkdir -p -m 0700 " + shellQuote(rcloneStateDirectory) +
+		" && chmod 0700 " + shellQuote(rcloneStateDirectory) +
+		" && rm -f " + shellQuote(rcloneRCSocketPath) +
+		" && chmod 0600 " + shellQuote(rcloneConfigPath) +
+		" && RCLONE_VFS_WRITE_BACK=" + rcloneVFSWriteBack + " " +
+		shellQuote(rcloneFilestorePath) + " multimount --config " + shellQuote(rcloneConfigPath) +
+		" --rc --rc-addr " + shellQuote("unix://"+rcloneRCSocketPath) + " --rc-no-auth"
 }
 
 func rcloneConfigCleanupCommand() string {

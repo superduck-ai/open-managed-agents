@@ -84,10 +84,20 @@ func TestRcloneCommandsKeepTokensOutOfCommandText(t *testing.T) {
 	if !strings.Contains(string(configPayload), secret) {
 		t.Fatal("rclone file config does not contain expected token")
 	}
-	for _, want := range []string{"chmod 0600 '/tmp/rclone-mount-config.json'", "/opt/rclone/rclone-filestore", "multimount --config"} {
+	for _, want := range []string{
+		"mkdir -p -m 0700 '/tmp/rclone-mounts'",
+		"chmod 0700 '/tmp/rclone-mounts'",
+		"chmod 0600 '/tmp/rclone-mount-config.json'",
+		"RCLONE_VFS_WRITE_BACK=200ms",
+		"/opt/rclone/rclone-filestore",
+		"multimount --config '/tmp/rclone-mount-config.json' --rc --rc-addr 'unix:///tmp/rclone-mounts/rc.sock' --rc-no-auth",
+	} {
 		if !strings.Contains(start, want) {
 			t.Fatalf("rclone start command missing %q:\n%s", want, start)
 		}
+	}
+	if strings.Contains(start, "RCLONE_VFS_WRITE_BACK=0s") {
+		t.Fatalf("rclone start command must not use 0s write-back:\n%s", start)
 	}
 	for _, removedBootstrap := range []string{"cat >", "trap ", "umask ", "exec "} {
 		if strings.Contains(start, removedBootstrap) {

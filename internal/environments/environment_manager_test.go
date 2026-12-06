@@ -581,3 +581,15 @@ func TestEnvironmentManagerShellCommandExportsTunnelOnlyWhenSessionPortsEnabled(
 		t.Fatal("tunnel flag exported after exec")
 	}
 }
+
+func TestEnvironmentManagerShellCommandExportsRcloneRCSocketInBrainMode(t *testing.T) {
+	cfg := config.Config{}
+	if command := environmentManagerShellCommand("cse_claude", cfg); strings.Contains(command, "RCLONE_RC_SOCKET") {
+		t.Fatalf("non-brain mode exported RCLONE_RC_SOCKET:\n%s", command)
+	}
+	cfg.EnvironmentRunner.AgentMode = "brain"
+	command := environmentManagerShellCommand("cse_brain", cfg)
+	if !strings.Contains(command, "\nexport RCLONE_RC_SOCKET='/tmp/rclone-mounts/rc.sock'\n") {
+		t.Fatalf("brain mode did not export RCLONE_RC_SOCKET:\n%s", command)
+	}
+}

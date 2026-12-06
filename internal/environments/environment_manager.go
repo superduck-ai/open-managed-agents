@@ -270,7 +270,11 @@ func environmentManagerShellCommandWithStdinFile(codeSessionID string, cfg confi
 		"export GIT_CONFIG_VALUE_2=ssh://git@github.com/",
 	)
 	if cfg.EnvironmentRunner.AgentMode == "brain" {
-		commandParts = append(commandParts, "export ENVRUNNER_SKIP_CLAUDE_CODE=true", "export MCP_ALLOWED_HOSTS=")
+		commandParts = append(commandParts,
+			"export ENVRUNNER_SKIP_CLAUDE_CODE=true",
+			"export MCP_ALLOWED_HOSTS=",
+			"export RCLONE_RC_SOCKET="+shellQuote(rcloneRCSocketPath),
+		)
 	} else {
 		commandParts = append(commandParts, "if [ ! -x "+shellQuote(claudePath)+" ]; then printf '%s\\n' "+shellQuote("Claude binary missing or not executable: "+claudePath)+" >&2; exit 1; fi")
 	}

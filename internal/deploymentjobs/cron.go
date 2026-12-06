@@ -1,4 +1,3 @@
-// Package deploymentjobs defines the shared cron and River job contract for deployments.
 package deploymentjobs
 
 import (
@@ -12,7 +11,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/common/jsonx"
 )
 
-var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow) //nolint:gochecknoglobals
+var cronParser = cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
 
 type Schedule struct {
 	Type       string `json:"type"`
@@ -50,7 +49,6 @@ func Parse(raw json.RawMessage) (ParsedSchedule, error) {
 	return ParsedSchedule{Config: config, Cron: cronSchedule}, nil
 }
 
-// cron/v3 only accepts DOW 0-6. Official Claude cron uses 0-7, where 7 is Sunday.
 func mapSundaySeven(expression string) string {
 	fields := strings.Fields(expression)
 	if len(fields) != 5 {

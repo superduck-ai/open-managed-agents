@@ -12,7 +12,7 @@ for file in "$@"; do
   [[ -f "$file" ]] || continue
 
   case "$file" in
-    go.mod|go.sum|tools/golangci-lint/go.mod|tools/golangci-lint/go.sum|scripts/generate-go.sh|scripts/golangci-lint.sh|scripts/go-packages.sh)
+    .golangci.yml|go.mod|go.sum|tools/golangci-lint/go.mod|tools/golangci-lint/go.sum|scripts/generate-go.sh|scripts/golangci-lint.sh|scripts/go-packages.sh)
       package='./...'
       ;;
     *)

@@ -16,12 +16,15 @@ linters:
     - makezero
     - musttag
     - nilnesserr
+    - nolintlint
     - reassign
     - revive
     - rowserrcheck
     - spancheck
     - sqlclosecheck
   settings:
+    nolintlint:
+      require-explanation: true
     spancheck:
       extra-start-span-signatures:
         - 'github.com/superduck-ai/open-managed-agents/internal/telemetry.StartRoot:opentelemetry'

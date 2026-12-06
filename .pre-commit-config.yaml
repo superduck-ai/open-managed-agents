@@ -37,7 +37,7 @@ repos:
         name: Lint packages containing staged Go inputs
         entry: scripts/pre-commit-go-lint.sh
         language: script
-        files: ^(?:.*\.go|internal/db/.*_mapper\.xml|(?:tools/golangci-lint/)?go\.(?:mod|sum)|scripts/(?:generate-go|go-packages|golangci-lint)\.sh)$
+        files: ^(?:.*\.go|internal/db/.*_mapper\.xml|\.golangci\.yml|(?:tools/golangci-lint/)?go\.(?:mod|sum)|scripts/(?:generate-go|go-packages|golangci-lint)\.sh)$
         require_serial: true
 
       - id: go-dead-code

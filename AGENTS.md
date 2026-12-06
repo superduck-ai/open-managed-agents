@@ -50,6 +50,10 @@
 
 - 禁止代码注释。
 
+| 规则 | 门禁 |
+| --- | --- |
+| Go lint 禁用指令必须说明原因 | `.golangci.yml` 中的 `nolintlint`，由 `just lint`、提交钩子和 CI 执行 |
+
 ## 命名规范
 
 - Go package 名使用简短的小写单词；导出类型、函数和方法使用 PascalCase，未导出标识符使用 mixedCaps。缩写保持 Go 惯例并在同一标识符中一致，例如 `API`、`HTTP`、`ID`、`URL`、`UUID`；接收器名应简短且在同一类型的方法中一致。

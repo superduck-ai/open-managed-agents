@@ -569,4 +569,51 @@ func TestSessionResourceMapperResultSemantics(t *testing.T) {
 			t.Fatalf("MoveResourceSubtree error = %v, exec calls = %d", err, executor.execCallCount)
 		}
 	})
+
+	t.Run("batch insert directories exec success", func(t *testing.T) {
+		now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
+		entries := []sessionResourceDirectoryBatchInsertParams{
+			{
+				ResourceUUID:       "res-1",
+				ResourceExternalID: "sesrsc_1",
+				OrganizationUUID:   "org-1",
+				WorkspaceUUID:      "ws-1",
+				SessionUUID:        "sess-1",
+				SessionExternalID:  "sesn_1",
+				EntryPath:          "/outputs",
+				ParentPath:         "/",
+				Now:                now,
+			},
+			{
+				ResourceUUID:       "res-2",
+				ResourceExternalID: "sesrsc_2",
+				OrganizationUUID:   "org-1",
+				WorkspaceUUID:      "ws-1",
+				SessionUUID:        "sess-1",
+				SessionExternalID:  "sesn_1",
+				EntryPath:          "/uploads",
+				ParentPath:         "/",
+				Now:                now,
+			},
+		}
+		bound := buildSessionResourceMapperInsertDirectories(yourbatis.DialectPostgres, entries)
+		assertMapperBuilderContract(t, mapperBuilderContract{
+			statement: sessionResourceMapperInsertDirectoriesStatement,
+			bound:     bound,
+			wantID:    "SessionResourceMapper.InsertDirectories",
+			wantKind:  yourbatis.StatementInsert,
+			wantArgumentNames: []string{
+				"entry.ResourceUUID", "entry.ResourceExternalID", "entry.OrganizationUUID", "entry.WorkspaceUUID",
+				"entry.SessionUUID", "entry.SessionExternalID", "entry.EntryPath", "entry.ParentPath", "entry.Now", "entry.Now",
+				"entry.ResourceUUID", "entry.ResourceExternalID", "entry.OrganizationUUID", "entry.WorkspaceUUID",
+				"entry.SessionUUID", "entry.SessionExternalID", "entry.EntryPath", "entry.ParentPath", "entry.Now", "entry.Now",
+			},
+			wantSQLFragments: []string{"INSERT INTO session_resources", "VALUES", "'directory'", "$1", "$20"},
+		})
+		executor := newMapperTestExecutor(t, mapperTestResponse{rowsAffected: 2})
+		err := NewSessionResourceMapper(executor).InsertDirectories(context.Background(), entries)
+		if err != nil || executor.execCallCount != 1 {
+			t.Fatalf("InsertDirectories error = %v, exec calls = %d", err, executor.execCallCount)
+		}
+	})
 }

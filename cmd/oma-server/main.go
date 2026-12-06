@@ -185,6 +185,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		logger.With("component", "batches"),
 	).Start(ctx)
 	environmentLogger := logger.With("component", "environment_runner")
+	database.SetSandboxPhaseObserver(environments.RecordSandboxAttributionDelta)
 	sandboxProvider := e2bruntime.NewProvider(cfg.E2B, cfg.EnvironmentPackages.RegistryHosts()...)
 	// runner 与 worker-event 过期处置共享同一个 code-session Service，
 	// 过期策略只存在一份实现。
@@ -201,6 +202,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		CodeSessions:    runnerCodeSessions,
 		Skills:          skillsapi.NewRuntimeResolver(database),
 		FilestoreTokens: filestoreCredentials,
+		Notifications:   natsConnection,
 		Logger:          environmentLogger,
 	})
 	if err != nil {

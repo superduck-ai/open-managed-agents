@@ -20,11 +20,24 @@ type environmentSandboxMapperRow struct {
 	Template              string     `db:"template"`
 	ProviderSandboxID     *string    `db:"provider_sandbox_id"`
 	State                 string     `db:"state"`
+	StopReason            *string    `db:"stop_reason"`
 	Metadata              []byte     `db:"metadata"`
 	LastError             *string    `db:"last_error"`
+	PhaseState            string     `db:"phase_state"`
+	PhaseStartedAt        time.Time  `db:"phase_started_at"`
+	PreparingMS           int64      `db:"preparing_ms"`
+	ToolExecutingMS       int64      `db:"tool_executing_ms"`
+	PortServingMS         int64      `db:"port_serving_ms"`
+	IdleRunningMS         int64      `db:"idle_running_ms"`
+	PausedMS              int64      `db:"paused_ms"`
+	StoppingMS            int64      `db:"stopping_ms"`
+	LeaseExpiresAt        *time.Time `db:"lease_expires_at"`
+	ProviderLeaseCount    int64      `db:"provider_lease_count"`
+	PoolEntryUUID         *string    `db:"pool_entry_uuid"`
 	CreatedAt             time.Time  `db:"created_at"`
 	UpdatedAt             time.Time  `db:"updated_at"`
 	StoppedAt             *time.Time `db:"stopped_at"`
+	DBNow                 time.Time  `db:"db_now"`
 }
 
 type environmentSandboxWriteParams struct {
@@ -42,6 +55,7 @@ type environmentSandboxWriteParams struct {
 	State                 string
 	Metadata              []byte
 	LastError             *string
+	PoolEntryUUID         *string
 	CreatedAt             time.Time
 }
 
@@ -49,9 +63,31 @@ type environmentSandboxStateParams struct {
 	WorkspaceUUID     string
 	ExternalID        string
 	State             string
+	StopReason        *string
 	ProviderSandboxID *string
 	LastError         *string
 	StoppedAt         *time.Time
+}
+
+type environmentSandboxPhaseParams struct {
+	OrganizationUUID   string
+	WorkspaceUUID      string
+	SandboxUUID        string
+	State              string
+	StopReason         *string
+	ProviderSandboxID  *string
+	PhaseState         string
+	PhaseStartedAt     time.Time
+	PreparingMS        int64
+	ToolExecutingMS    int64
+	PortServingMS      int64
+	IdleRunningMS      int64
+	PausedMS           int64
+	StoppingMS         int64
+	LeaseExpiresAt     *time.Time
+	ProviderLeaseCount int64
+	StoppedAt          *time.Time
+	UpdatedAt          time.Time
 }
 
 type environmentSandboxRecoveryParams struct {
@@ -61,12 +97,36 @@ type environmentSandboxRecoveryParams struct {
 	LastError             string
 }
 
+type environmentSandboxIdleTransitionParams struct {
+	OrganizationUUID string
+	WorkspaceUUID    string
+	SandboxUUID      string
+	AllowedStates    []string
+	RequirePoolEntry bool
+	NextState        string
+	NextPhase        string
+	StopReason       *string
+}
+
+type environmentSandboxPhaseDeltaRow struct {
+	PrevPhaseState string `db:"prev_phase_state"`
+	PhaseElapsedMS int64  `db:"phase_elapsed_ms"`
+}
+
 type EnvironmentSandboxMapper interface {
 	FindPendingForWork(ctx context.Context, organizationUUID, workspaceUUID, workUUID string) (environmentSandboxMapperRow, bool, error)
+	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
+	LockByUUID(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
+	LockByExternalID(ctx context.Context, workspaceUUID, externalID string) (environmentSandboxMapperRow, bool, error)
+	MarkRunningAtomic(ctx context.Context, workspaceUUID, externalID, providerSandboxID, initialPhase string, leaseExpiresAt time.Time) (environmentSandboxPhaseDeltaRow, error)
+	TransitionIdleSandboxAtomic(ctx context.Context, params environmentSandboxIdleTransitionParams) (sandboxPhaseDeltaRow, error)
 	Insert(ctx context.Context, params environmentSandboxWriteParams) (environmentSandboxMapperRow, error)
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
 	UpdateState(ctx context.Context, params environmentSandboxStateParams) error
+	UpdatePhase(ctx context.Context, params environmentSandboxPhaseParams) (int64, error)
+	ResetPreparingStart(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
+	BindPoolEntry(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID, poolEntryUUID, providerSandboxID string) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
-	FindActiveByCodeSessionExternalIDAndWorkerStatuses(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (environmentSandboxMapperRow, error)
-	ScheduleRecoveryForCodeSession(ctx context.Context, params environmentSandboxRecoveryParams) (int64, error)
+	FindByCodeSessionExternalIDAndStates(ctx context.Context, codeSessionExternalID string, sandboxStates, workerStatuses []string) (environmentSandboxMapperRow, error)
+	ScheduleRecoveryForCodeSession(ctx context.Context, params environmentSandboxRecoveryParams) ([]sandboxPhaseDeltaRow, error)
 }

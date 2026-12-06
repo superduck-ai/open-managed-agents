@@ -32,7 +32,7 @@ const (
 	internalEventsPageSize      = 500
 	// workerEpochValidationInterval 是 SSE 流上 epoch 校验的共享节流间隔；
 	// ticker 与逐消息校验都按该窗口执行，epoch 变更的可见延迟上界一致。
-	workerEpochValidationInterval = time.Second
+	workerEpochValidationInterval = 10 * time.Second
 )
 
 func (h *Handler) handlePutCodeSessionWorker(w http.ResponseWriter, r *http.Request) {
@@ -147,8 +147,13 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", err.Error()))
 		return
 	}
+	if record.LastInternalSequenceNum <= cursor {
+		httpapi.WriteJSON(w, http.StatusOK, codeSessionInternalEventsPageResponse{Data: []any{}})
+		return
+	}
 	events, hasMore, err := h.service.eventPayloads.ListCodeSessionInternalEventsPage(r.Context(), db.ListCodeSessionInternalEventsPageParams{
 		WorkspaceUUID:         record.WorkspaceUUID,
+		CodeSessionUUID:       record.UUID,
 		CodeSessionExternalID: codeSessionID,
 		Subagents:             strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("subagents")), "true"),
 		AfterSequence:         cursor,
@@ -163,14 +168,17 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 	for _, event := range events {
 		data = append(data, codeSessionInternalEventResponse(event))
 	}
-	var nextCursor any
+	var nextCursor *string
 	if hasMore && len(events) > 0 {
-		nextCursor = strconv.FormatInt(events[len(events)-1].SequenceNum, 10)
+		v := strconv.FormatInt(events[len(events)-1].SequenceNum, 10)
+		nextCursor = &v
 	}
-	httpapi.WriteJSON(w, http.StatusOK, map[string]any{
-		"data":        data,
-		"next_cursor": nextCursor,
-	})
+	httpapi.WriteJSON(w, http.StatusOK, codeSessionInternalEventsPageResponse{Data: data, NextCursor: nextCursor})
+}
+
+type codeSessionInternalEventsPageResponse struct {
+	Data       []any   `json:"data"`
+	NextCursor *string `json:"next_cursor"`
 }
 
 func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +220,19 @@ func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusInternalServerError, "api_error", "Streaming is not supported"))
 		return
 	}
+	if !h.validateWorkerEpochValue(w, r, codeSessionID, epoch) {
+		return
+	}
+	defer h.service.reclaimClosedSubscription(codeSession)
+	subscription, err := h.service.workerEvents.Subscribe(r.Context(), codeSessionID)
+	if err != nil {
+		h.errorAdapter.Write(w, r, workerEventStreamUnavailable(err))
+		return
+	}
 	if err := h.db.MarkCodeSessionWorkerConnectedForEpoch(r.Context(), codeSessionID, epoch); err != nil {
+		if closeErr := subscription.Close(); closeErr != nil {
+			h.logger.WarnContext(r.Context(), "close code session worker event subscription", "code_session_id", codeSessionID, "error", closeErr)
+		}
 		h.writeWorkerEpochDBError(w, r, codeSessionID, err, "Could not connect code session worker stream")
 		return
 	}
@@ -222,13 +242,6 @@ func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *
 		if err := h.db.MarkCodeSessionWorkerDisconnectedForEpoch(ctx, codeSessionID, epoch); err != nil && !errors.Is(err, db.ErrNotFound) && !errors.Is(err, db.ErrWorkerEpochMismatch) {
 			httpapi.LogFailure(h.logger, r.WithContext(requestCtx), "mark code session worker stream disconnected", "code_session_id", codeSessionID, "error", err)
 		}
-	}
-	defer h.service.reclaimClosedSubscription(codeSession)
-	subscription, err := h.service.workerEvents.Subscribe(r.Context(), codeSessionID)
-	if err != nil {
-		disconnect()
-		h.errorAdapter.Write(w, r, workerEventStreamUnavailable(err))
-		return
 	}
 	deliveries := &workerStreamDeliveries{}
 	defer h.service.redeliverAbandonedWorkerEvents(codeSession, epoch, deliveries)
@@ -240,10 +253,6 @@ func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *
 			h.logger.WarnContext(r.Context(), "close code session worker event subscription", "code_session_id", codeSessionID, "error", err)
 		}
 	}()
-	if err := h.db.ValidateCodeSessionWorkerEpoch(r.Context(), codeSessionID, epoch); err != nil {
-		h.writeWorkerEpochDBError(w, r, codeSessionID, err, "Could not connect code session worker stream")
-		return
-	}
 	header := w.Header()
 	header.Set("Content-Type", "text/event-stream")
 	header.Set("Cache-Control", "no-cache")
@@ -572,6 +581,13 @@ func (h *Handler) handleCodeSessionWorkerHeartbeat(w http.ResponseWriter, r *htt
 }
 
 func (h *Handler) extendCodeSessionSandboxTimeout(ctx context.Context, codeSessionID string) error {
+	codeSession, found, err := h.db.GetCodeSession(ctx, codeSessionID)
+	if err != nil {
+		return fmt.Errorf("load code session: %w", err)
+	}
+	if !found || usesBrainClaimTransport(codeSession) {
+		return nil
+	}
 	sandbox, err := h.db.GetRenewableEnvironmentSandboxForCodeSession(ctx, codeSessionID)
 	if errors.Is(err, db.ErrNotFound) {
 		return nil
@@ -583,6 +599,10 @@ func (h *Handler) extendCodeSessionSandboxTimeout(ctx context.Context, codeSessi
 }
 
 func (h *Handler) renewSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) error {
+	return h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseIdleRunning)
+}
+
+func (h *Handler) renewSandboxTimeoutWithPhase(ctx context.Context, sandbox db.EnvironmentSandbox, nextPhase string) error {
 	if h.sandboxTimeoutExtender == nil {
 		return errors.New("sandbox timeout extender is not configured")
 	}
@@ -594,14 +614,36 @@ func (h *Handler) renewSandboxTimeout(ctx context.Context, sandbox db.Environmen
 		return fmt.Errorf("set provider sandbox timeout: %w", err)
 	}
 	h.sandboxRenewals.record(*sandbox.ProviderSandboxID, renewedAt, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+	if h.db != nil && sandbox.UUID != "" {
+		leaseExp := renewedAt.UTC().Add(h.cfg.E2B.SandboxTimeout)
+		_, _ = h.db.TransitionSandboxPhase(ctx, db.SandboxPhaseTransition{
+			OrganizationUUID: sandbox.OrganizationUUID,
+			WorkspaceUUID:    sandbox.WorkspaceUUID,
+			SandboxUUID:      sandbox.UUID,
+			NextState:        "running",
+			NextPhase:        nextPhase,
+			LeaseExpiresAt:   &leaseExp,
+			IncrementLease:   true,
+		})
+	}
 	return nil
 }
 
-func (h *Handler) renewStaleSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) error {
-	if sandbox.ProviderSandboxID != nil && h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, time.Now(), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
-		return nil
+func (h *Handler) renewStaleSandboxTimeout(ctx context.Context, sandbox db.EnvironmentSandbox) (bool, error) {
+	now := time.Now()
+	if sandboxLeaseFresh(sandbox, now, h.cfg.E2B.SandboxTimeout) {
+		if sandbox.ProviderSandboxID != nil && *sandbox.ProviderSandboxID != "" {
+			h.sandboxRenewals.record(*sandbox.ProviderSandboxID, sandbox.LeaseExpiresAt.Add(-h.cfg.E2B.SandboxTimeout), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+		}
+		return false, nil
 	}
-	return h.renewSandboxTimeout(ctx, sandbox)
+	if sandbox.ProviderSandboxID != nil && h.sandboxRenewals.fresh(*sandbox.ProviderSandboxID, now, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout)) {
+		return false, nil
+	}
+	if err := h.renewSandboxTimeoutWithPhase(ctx, sandbox, db.SandboxPhaseToolExecuting); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (h *Handler) handleSessionIngressEvents(w http.ResponseWriter, r *http.Request) {

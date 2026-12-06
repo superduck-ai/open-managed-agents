@@ -39,6 +39,10 @@ func (*managerArtifactTestProvider) SetTimeout(context.Context, string, time.Dur
 	return nil
 }
 
+func (*managerArtifactTestProvider) Pause(context.Context, string) error {
+	return nil
+}
+
 func (*managerArtifactTestProvider) Create(context.Context, db.Environment, *db.EnvironmentWork, e2bruntime.Resolution) (e2bruntime.Sandbox, error) {
 	panic("unexpected Create call")
 }

@@ -13,7 +13,7 @@ func (h *Handler) handleSessionBudget(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	session, found, err := h.db.GetSession(r.Context(), claims.WorkspaceUUID, claims.PublicSessionID)
+	session, found, err := h.db.GetSessionCore(r.Context(), claims.WorkspaceUUID, claims.PublicSessionID)
 	if err != nil {
 		h.writeIngressLoadError(w, r, err)
 		return

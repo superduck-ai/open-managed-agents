@@ -74,7 +74,7 @@ test("lost persistence confirmation retries the same durable envelope with curre
   for (const [index, request] of requests.entries()) {
     expect(request.path).toBe("/v1/code/sessions/session%2Fa/worker/internal-events");
     expect(request.method).toBe("POST");
-    expect(request.timeout).toBe(10_000);
+    expect(request.timeout).toBe(25_000);
     expect(request.token).toBe(`token-${7 + index}`);
     expect(request.body).toEqual({
       events: [{ payload: envelope, is_compaction: false }],
@@ -268,7 +268,7 @@ test("publication preserves ephemeral flags and delivery ACK accepts ignored upd
   applied = 0;
   await client.acknowledge("session/a", "input");
   expect(requests).toHaveLength(3);
-  expect(requests.every((r) => r.timeout === 10_000)).toBe(true);
+  expect(requests.every((r) => r.timeout === 25_000)).toBe(true);
 });
 
 test("worker status and heartbeat retain fencing and the five-second deadline", async () => {
@@ -280,7 +280,7 @@ test("worker status and heartbeat retain fencing and the five-second deadline", 
   await client.setStatus("session/a", "running");
   await client.heartbeat("session/a");
   expect(requests[0]!.method).toBe("PUT");
-  expect(requests[0]!.timeout).toBe(10_000);
+  expect(requests[0]!.timeout).toBe(25_000);
   expect(requests[0]!.path).toBe("/v1/code/sessions/session%2Fa/worker");
   expect(requests[0]!.body).toEqual({
     worker_status: "running", session_id: "session/a", worker_epoch: 7,

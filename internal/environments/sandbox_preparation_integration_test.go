@@ -33,7 +33,7 @@ func TestSandboxPreparationKeepsCreatingLease(t *testing.T) {
 	env := db.Environment{UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID, Config: []byte(`{}`)}
 	ctx, run := startRunnerRun(t.Context(), work)
 	defer run.end(ctx, nil)
-	if _, err := runner.createEnvironmentSandbox(ctx, run, env, &work, nil); err != nil {
+	if _, _, _, err := runner.createEnvironmentSandboxWithResult(ctx, run, env, &work, nil); err != nil {
 		t.Fatal(err)
 	}
 	provider.mu.Lock()
@@ -90,6 +90,10 @@ func (p *preparationTestProvider) SetTimeout(_ context.Context, id string, ttl t
 	p.renewals++
 	return nil
 }
+func (p *preparationTestProvider) Pause(context.Context, string) error {
+	return nil
+}
+
 func (p *preparationTestProvider) Kill(_ context.Context, id string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -351,7 +355,7 @@ func TestSandboxPreparationInitialCheckRenewsOnlyAfterRenewalWindow(t *testing.T
 			runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
 			record := preparationTestSandbox(t, database, work)
 			record.CreatedAt = time.Now().Add(-tc.age)
-			_, stop, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture")
+			_, stop, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture", false)
 			if err != nil {
 				t.Fatal(err)
 			}

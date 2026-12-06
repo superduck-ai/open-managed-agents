@@ -154,7 +154,7 @@ func (h *Handler) finishModelRequest(ctx context.Context, observation *responseO
 		observation.result.ErrorType = "cancelled"
 	}
 	// End must survive client cancellation, but cannot hold a handler indefinitely.
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
 	for {
 		err := h.codeSessions.EndModelRequest(cleanup, observation.request, observation.result)

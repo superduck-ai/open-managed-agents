@@ -163,7 +163,7 @@ func (s *Service) resolveToolPermission(ctx context.Context, codeSessionID strin
 			return permission, identity, nil
 		}
 	}
-	session, found, err := s.db.GetSession(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+	session, found, err := s.db.GetSessionCore(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
 	if err != nil {
 		return resolvedToolPermissionAsk, parseClaudeToolIdentity(claudeToolName), err
 	}

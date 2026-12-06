@@ -2,8 +2,10 @@ import { resolveHeartbeatOptions, type CcrHeartbeatOptions } from "./ccrv2/heart
 
 export class ConfigurationError extends Error {}
 
-export const BRAIN_WORKER_LEASE_MS = 20_000;
-const DEFAULT_HEARTBEAT_INTERVAL_MS = 6_000;
+export const BRAIN_WORKER_LEASE_MS = 60_000;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_ACTIVE_SESSIONS = 24;
 
 export function readCcrHeartbeatOptions(
   env: Record<string, string | undefined> = process.env,
@@ -25,16 +27,28 @@ export function readCcrHeartbeatOptions(
     options[key] = Number(raw);
   }
   options.intervalMs ??= DEFAULT_HEARTBEAT_INTERVAL_MS;
+  options.timeoutMs ??= DEFAULT_HEARTBEAT_TIMEOUT_MS;
   let resolved: Required<CcrHeartbeatOptions>;
   try {
     resolved = resolveHeartbeatOptions(options);
   } catch (error) {
-    // The validator reports field names and bounds, never supplied values.
     throw new ConfigurationError(error instanceof Error ? error.message : "Invalid CCRv2 heartbeat configuration");
   }
   if (resolved.intervalMs * (1 + resolved.jitterFraction) + resolved.timeoutMs >= BRAIN_WORKER_LEASE_MS)
-    throw new ConfigurationError("OMA_CCR_HEARTBEAT_INTERVAL_MS with jitter plus OMA_CCR_HEARTBEAT_TIMEOUT_MS must stay below the 20000 ms worker lease");
+    throw new ConfigurationError(`OMA_CCR_HEARTBEAT_INTERVAL_MS with jitter plus OMA_CCR_HEARTBEAT_TIMEOUT_MS must stay below the ${BRAIN_WORKER_LEASE_MS} ms worker lease`);
   return resolved;
+}
+
+export function readMaxActiveSessions(
+  maxSessions: number,
+  env: Record<string, string | undefined> = process.env,
+): number {
+  const raw = env.OMA_BRAIN_MAX_ACTIVE_SESSIONS;
+  if (raw === undefined) return Math.min(maxSessions, DEFAULT_MAX_ACTIVE_SESSIONS);
+  const value = raw.trim() ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(value) || value < 1)
+    throw new ConfigurationError("OMA_BRAIN_MAX_ACTIVE_SESSIONS must be a positive integer");
+  return Math.min(maxSessions, value);
 }
 
 export function readBrainClaimOptions(

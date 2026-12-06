@@ -15,13 +15,14 @@ import (
 
 const (
 	brainWorkerTransport       = "claim"
-	brainClaimTTL              = 30 * time.Second
+	brainClaimTTL              = 60 * time.Second
 	brainClaimMaxAttempts      = 5
 	brainClaimExhaustedHold    = time.Minute
-	brainClaimPollInterval     = time.Second
+	brainClaimPollInterval     = 2 * time.Second
 	brainClaimMaxBlock         = 30 * time.Second
 	brainClaimExhaustedLimit   = 10
-	brainWorkerLeaseTTL        = 20 * time.Second
+	brainClaimMaxConcurrentDB  = 4
+	brainWorkerLeaseTTL        = 60 * time.Second
 	brainWorkerLeaseGrace      = 10 * time.Second
 	brainClaimExhaustedMessage = "The agent worker could not start this session after repeated attempts."
 )
@@ -141,6 +142,14 @@ func (s *Service) waitForBrainClaim(ctx context.Context, workerID string, block 
 }
 
 func (s *Service) claimNextBrainWorker(ctx context.Context, workerID string) (BrainClaim, bool, error) {
+	if s.brainClaimSem != nil {
+		select {
+		case s.brainClaimSem <- struct{}{}:
+			defer func() { <-s.brainClaimSem }()
+		case <-ctx.Done():
+			return BrainClaim{}, false, ctx.Err()
+		}
+	}
 	for range brainClaimExhaustedLimit {
 		modelToken, err := newOAuthCompatibleToken()
 		if err != nil {
@@ -238,5 +247,22 @@ func (s *Service) ReleaseBrainClaim(ctx context.Context, codeSessionID, workerID
 	if reason == BrainClaimShutdown {
 		s.notifyBrainWork(ctx, codeSessionID)
 	}
+	if reason == BrainClaimIdle {
+		s.cleanupIdleWorkerConsumers(codeSessionID)
+	}
 	return nil
+}
+
+func (s *Service) cleanupIdleWorkerConsumers(codeSessionID string) {
+	cleaner, ok := s.workerEvents.(workerevents.IdleConsumerCleaner)
+	if !ok {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := cleaner.DeleteIdleConsumers(ctx, codeSessionID); err != nil {
+			s.logger.DebugContext(ctx, "delete idle worker event consumers", "code_session_id", codeSessionID, "error", err)
+		}
+	}()
 }

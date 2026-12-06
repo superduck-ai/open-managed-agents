@@ -7,14 +7,15 @@ export interface CapacityMember {
   readonly busy: boolean;
   readonly lastIdle: number;
   readonly initializing?: boolean;
+  readonly awaitingInboundUntil?: number;
 }
 
-export function idleCandidate(member: CapacityMember): boolean {
-  return !member.busy && !member.initializing;
+export function idleCandidate(member: CapacityMember, now = Date.now()): boolean {
+  return !member.busy && !member.initializing && (member.awaitingInboundUntil ?? 0) <= now;
 }
 
 export function idleExpired(member: CapacityMember, now: number): boolean {
-  return idleCandidate(member) && now - member.lastIdle > IDLE_RETIREMENT_MS;
+  return idleCandidate(member, now) && now - member.lastIdle > IDLE_RETIREMENT_MS;
 }
 
 export class SessionCapacity<T extends CapacityMember> {
@@ -25,16 +26,37 @@ export class SessionCapacity<T extends CapacityMember> {
     private readonly sessions: ReadonlyMap<string, T>,
     private readonly retiring: ReadonlyMap<string, unknown>,
     private readonly evict: (session: T) => void,
+    private readonly maxActiveSessions: number = maxSessions,
   ) {}
 
+  private activeLimit(): number {
+    return Math.min(this.maxSessions, this.maxActiveSessions);
+  }
+
+  private residentLimit(): number {
+    return Math.min(this.maxSessions, this.maxActiveSessions * 2);
+  }
+
+  private occupied(): number {
+    const now = Date.now();
+    let count = 0;
+    for (const session of this.sessions.values()) {
+      if (session.busy || session.initializing || (session.awaitingInboundUntil ?? 0) > now) count++;
+    }
+    return count;
+  }
+
   available(): number {
-    return this.maxSessions - [...this.sessions.values()].filter((session) => session.busy).length;
+    return Math.max(0, this.activeLimit() - this.occupied() - this.reserved);
   }
 
   reserve(): () => void {
     this.reserved++;
     try {
-      while (this.sessions.size - this.retiring.size + this.reserved > this.maxSessions) {
+      if (this.occupied() + this.reserved > this.activeLimit()) {
+        throw new CapacityExhaustedError();
+      }
+      while (this.sessions.size - this.retiring.size + this.reserved > this.residentLimit()) {
         const idle = [...this.sessions.values()]
           .filter((session) => idleCandidate(session) && !this.retiring.has(session.id))
           .sort((a, b) => a.lastIdle - b.lastIdle)[0];

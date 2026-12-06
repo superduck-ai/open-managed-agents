@@ -178,6 +178,10 @@
 - `Migrate()` 在应用完 goose migrations 后，必须删除当前 schema 中发现的所有外键约束。
 - 保留 `tests/files_api_test.go` 中的 no-FK 守卫测试。
 
+| 规则 | 门禁 |
+| --- | --- |
+| SQL 迁移的 Goose 版本号必须有效且唯一 | `migration-versions` 提交钩子和 Go 单测共用 `TestMigrationVersionsAreUnique` |
+
 ## 测试要求
 
 - Agent 不得自动运行 `verify-be`。只有用户明确要求时才可执行，包括 doctor、test、功能场景和性能基线；修改代码、修复问题、提交或更新 PR 本身不构成运行授权。本节的静态检查和普通单测要求仍然适用。

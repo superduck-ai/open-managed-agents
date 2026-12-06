@@ -17,6 +17,7 @@
 
 - `.pre-commit-config.yaml` 固定通用 hook 版本，并排除由上游流程生成的 quickstart 请求文件。
 - 通用 hook 检查尾随空白、文件结尾、合并冲突标记、YAML/JSON 语法、私钥、大文件和混合换行符。
+- 暂存 SQL 迁移时，`migration-versions` 执行 `go test ./internal/db/migrations -count=1`，按 Goose 的数字版本检查整个迁移目录。该检查无需生成 Mapper 或连接数据库，默认 Go 单测和 CI 也运行同一测试。
 - 暂存 Go 文件先由 `gofmt` 格式化，再对其所属 package 执行仓库 `.golangci.yml` 规则；独立的 `unused` 门禁随后分析全部 Go package 和测试，阻止不可达的包级声明进入提交。jscpd 再对 Go 和 TypeScript/TSX 生产代码执行独立的复制代码预算。
 - 暂存前端代码、配置、样式和 Markdown 由 `web` 中固定版本的 Prettier 格式化，并遵循 `web/.prettierignore`。
 - 官方 `check-added-large-files` hook 使用 `--enforce-all`，因此新增和修改的文件都执行统一的 1 MiB 上限。由服务嵌入的 `internal/platformapi/directory_servers.json` 保存为紧凑 JSON，避免为生成数据引入长期阈值例外。

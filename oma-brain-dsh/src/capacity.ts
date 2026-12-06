@@ -7,14 +7,15 @@ export interface CapacityMember {
   readonly busy: boolean;
   readonly lastIdle: number;
   readonly initializing?: boolean;
+  readonly awaitingInboundUntil?: number;
 }
 
-export function idleCandidate(member: CapacityMember): boolean {
-  return !member.busy && !member.initializing;
+export function idleCandidate(member: CapacityMember, now = Date.now()): boolean {
+  return !member.busy && !member.initializing && (member.awaitingInboundUntil ?? 0) <= now;
 }
 
 export function idleExpired(member: CapacityMember, now: number): boolean {
-  return idleCandidate(member) && now - member.lastIdle > IDLE_RETIREMENT_MS;
+  return idleCandidate(member, now) && now - member.lastIdle > IDLE_RETIREMENT_MS;
 }
 
 export class SessionCapacity<T extends CapacityMember> {
@@ -37,9 +38,10 @@ export class SessionCapacity<T extends CapacityMember> {
   }
 
   private occupied(): number {
+    const now = Date.now();
     let count = 0;
     for (const session of this.sessions.values()) {
-      if (session.busy || session.initializing) count++;
+      if (session.busy || session.initializing || (session.awaitingInboundUntil ?? 0) > now) count++;
     }
     return count;
   }

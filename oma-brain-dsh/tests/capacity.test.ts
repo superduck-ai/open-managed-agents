@@ -93,3 +93,14 @@ test("resident limit evicts oldest idle session beyond 2x maxActiveSessions", ()
   expect(evicted).toEqual(["A"]);
   release();
 });
+
+test("awaitingInboundUntil counts as occupied and is skipped by capacity eviction", () => {
+  const future = Date.now() + 15_000;
+  const { evicted, capacity } = harness(4, [
+    { id: "A", busy: false, awaitingInboundUntil: future, lastIdle: 1 },
+    { id: "B", busy: false, awaitingInboundUntil: future, lastIdle: 2 },
+  ], 2);
+  expect(capacity.available()).toBe(0);
+  expect(() => capacity.reserve()).toThrow(CapacityExhaustedError);
+  expect(evicted).toEqual([]);
+});

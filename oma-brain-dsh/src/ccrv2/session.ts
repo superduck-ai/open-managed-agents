@@ -35,6 +35,7 @@ declare module "@deepseek-ai/dsh-session/types" {
 }
 
 const PUBLISHED_EVENTS_METADATA = "oma_published_events";
+const INITIAL_INBOUND_GRACE_MS = 15_000;
 
 function publishedEventsOf(value: unknown): Record<string, number> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -79,6 +80,7 @@ export class CcrSession {
   private readonly opened = Promise.withResolvers<void>();
   private ready = false;
   private openedAt = 0;
+  private receivedInbound = false;
   private publishedEvents?: Record<string, number>;
   readonly approvals = new Map<
     string,
@@ -197,6 +199,9 @@ export class CcrSession {
   }
   get initializing(): boolean {
     return !this.ready;
+  }
+  get awaitingInboundUntil(): number {
+    return this.ready && !this.receivedInbound ? this.openedAt + INITIAL_INBOUND_GRACE_MS : 0;
   }
 
   async open(): Promise<void> {
@@ -683,6 +688,9 @@ export class CcrSession {
   }
 
   async receive(inputId: string, input: unknown): Promise<void> {
+    try { await this.receiveInbound(inputId, input); } finally { this.receivedInbound = true; }
+  }
+  private async receiveInbound(inputId: string, input: unknown): Promise<void> {
     const payload = object(input);
     const interruptConsumed = this.opening && !this.ready && isInterruptInput(payload);
     if (!this.ready) {

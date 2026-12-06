@@ -2,6 +2,8 @@ package environments
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"hash/fnv"
@@ -75,11 +77,16 @@ func canPoolSessionResources(resources []db.SessionResource) bool {
 	return true
 }
 
-func sandboxPoolKeyFor(work db.EnvironmentWork, resolution e2bruntime.Resolution) db.SandboxPoolKey {
+func sandboxPoolKeyFor(work db.EnvironmentWork, env db.Environment, resolution e2bruntime.Resolution) db.SandboxPoolKey {
+	policyHash := e2bruntime.NetworkPolicyHash(resolution)
+	if manifest, provision, err := buildPackageManifest(env.Config); err == nil && provision && len(manifest) > 0 {
+		sum := sha256.Sum256(append([]byte(policyHash+"|"), manifest...))
+		policyHash = hex.EncodeToString(sum[:])
+	}
 	return db.SandboxPoolKey{
 		OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID,
 		EnvironmentUUID: work.EnvironmentUUID, Template: resolution.Template,
-		NetworkPolicyHash: e2bruntime.NetworkPolicyHash(resolution),
+		NetworkPolicyHash: policyHash,
 	}
 }
 
@@ -187,6 +194,7 @@ if [ -n "$cached_stray_pids" ]; then
   if ! wait_pids_gone "$cached_stray_pids" 1; then kill -KILL $cached_stray_pids 2>/dev/null || true; wait_pids_gone "$cached_stray_pids" 50 || true; fi
   [ -z "$(list_stray_pids)" ] || exit 12
 fi
+clean_dir() { d="$1"; s1="${2:-}"; s2="${3:-}"; [ -d "$d" ] || return 0; for item in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$item" ] || [ -L "$item" ] || continue; n=${item##*/}; [ "$n" = "$s1" ] || [ "$n" = "$s2" ] && continue; rm -rf -- "$item"; done; }
 (
   py_ro=0
   if [ -d ` + poolReadonlyPythonPath + ` ]; then while read -r _ mp _ opts _; do [ "$mp" = "` + poolReadonlyPythonPath + `" ] && case ",$opts," in *,ro,*) py_ro=1; break ;; esac; done < /proc/mounts; fi
@@ -194,11 +202,10 @@ fi
     [ -d ` + poolReadonlyPythonPath + ` ] && { find ` + poolReadonlyPythonPath + ` -mindepth 4 -maxdepth 4 -print0 2>/dev/null | xargs -0 -r -P 4 rm -rf -- 2>/dev/null || true; }
     [ -d /home/user/.local ] && rm -rf /home/user/.local
   fi
-  clean_dir() { d="$1"; s1="${2:-}"; s2="${3:-}"; for item in "$d"/* "$d"/.[!.]* "$d"/..?*; do [ -e "$item" ] || [ -L "$item" ] || continue; n=${item##*/}; [ "$n" = "$s1" ] || [ "$n" = "$s2" ] && continue; rm -rf -- "$item"; done; }
-  rm -rf -- /root/.claude/MEMORY.md /root/.cache /root/.npm /root/.pip /root/.local /root/.cargo /root/.gem /root/go
+  clean_dir /root .claude; clean_dir /root/.claude skills
   clean_dir /tmp rclone-mounts rclone-mount-config.json; clean_dir /home/user .local
   [ "$py_ro" = "1" ] && { clean_dir /home/user/.local share; clean_dir /home/user/.local/share oma; clean_dir /home/user/.local/share/oma python; }
-  clean_dir /var/tmp; clean_dir /dev/shm; clean_dir /root/.claude/skills
+  clean_dir /var/tmp; clean_dir /dev/shm; clean_dir /workspace
 ) & clean_bg_pid=$!
 sync_writable_mounts() { while read -r _ mp fstype opts _; do case "$fstype" in fuse.rclone*) case ",$opts," in *,ro,*) ;; *) sync -f "$mp" ;; esac ;; esac; done < /proc/mounts; }
 sync_writable_mounts
@@ -223,7 +230,8 @@ if has_rclone_mount; then
   has_rclone_mount && exit 16
 fi
 stop_pids_by_exe '/opt/rclone/rclone-filestore*' 1 0 || exit 15
-rm -rf /tmp/rclone-mounts /tmp/rclone-mount-config.json & rm_rclone_pid=$!
+mountpoint -q /mnt/memory 2>/dev/null && { unmount_strict /mnt/memory || exit 18; }
+{ rm -rf -- /tmp/rclone-mounts /tmp/rclone-mount-config.json /mnt/memory /mnt/session; clean_dir /root/.claude/skills; } & rm_rclone_pid=$!
 wait "$rm_rclone_pid" "$clean_bg_pid"
 [ -d /home/user ] && [ -d /tmp ] && [ -d /var/tmp ] && [ -d /dev/shm ] && [ -d /root/.claude/skills ] || mkdir -p /home/user /tmp /var/tmp /dev/shm /root/.claude/skills
 [ -z "$baseline_pid" ] || wait "$baseline_pid" || exit 17
@@ -344,13 +352,17 @@ func (c *SandboxPoolCoordinator) WaitForReturn(ctx context.Context, key db.Sandb
 	if maxWait <= 0 {
 		return false
 	}
-	timer := time.NewTimer(maxWait)
-	defer timer.Stop()
 	ch := make(chan struct{})
 	c.mu.Lock()
 	st := c.stateLocked(key)
 	st.waiters = append(st.waiters, ch)
 	c.mu.Unlock()
+	return c.awaitWaiter(ctx, key, ch, maxWait)
+}
+
+func (c *SandboxPoolCoordinator) awaitWaiter(ctx context.Context, key db.SandboxPoolKey, ch chan struct{}, maxWait time.Duration) bool {
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
 	woke := false
 	select {
 	case <-ch:
@@ -372,13 +384,6 @@ func (c *SandboxPoolCoordinator) WaitForReturn(ctx context.Context, key db.Sandb
 	return woke
 }
 
-func (c *SandboxPoolCoordinator) AcquireOrClaimCreate(
-	ctx context.Context, key db.SandboxPoolKey, softCap int,
-	countLive func() (int, error), tryAcquire func() (db.SandboxPoolEntry, bool, error),
-) (db.SandboxPoolEntry, bool, func(), error) {
-	return c.acquireOrClaimCreateWithPool(ctx, key, softCap, 1, countLive, tryAcquire, nil)
-}
-
 func (c *SandboxPoolCoordinator) acquireOrClaimCreateWithPool(
 	ctx context.Context, key db.SandboxPoolKey, activeCap, maxCreates int,
 	countLive func() (int, error),
@@ -391,6 +396,7 @@ func (c *SandboxPoolCoordinator) acquireOrClaimCreateWithPool(
 	waitInterval := poolWaitBaseInterval
 	for {
 		sleep := poolFollowerWaitInterval
+		var waitCh chan struct{}
 		c.mu.Lock()
 		st := c.stateLocked(key)
 		isLeader, cooldown := false, time.Duration(0)
@@ -400,6 +406,10 @@ func (c *SandboxPoolCoordinator) acquireOrClaimCreateWithPool(
 			} else {
 				st.polling, isLeader = true, true
 			}
+		}
+		if !isLeader {
+			waitCh = make(chan struct{})
+			st.waiters = append(st.waiters, waitCh)
 		}
 		c.mu.Unlock()
 		if isLeader {
@@ -413,16 +423,17 @@ func (c *SandboxPoolCoordinator) acquireOrClaimCreateWithPool(
 			}
 			c.mu.Lock()
 			var head chan struct{}
-			if st := c.keys[key]; st != nil {
-				st.polling = false
-				if done {
-					st.pollCooldown = time.Time{}
-					head = popWaiterLocked(st)
-				} else {
-					st.pollCooldown = time.Now().Add(sleep)
-				}
-				c.pruneLocked(key, time.Now())
+			st := c.stateLocked(key)
+			st.polling = false
+			if done {
+				st.pollCooldown = time.Time{}
+				head = popWaiterLocked(st)
+			} else {
+				st.pollCooldown = time.Now().Add(sleep)
+				waitCh = make(chan struct{})
+				st.waiters = append(st.waiters, waitCh)
 			}
+			c.pruneLocked(key, time.Now())
 			c.mu.Unlock()
 			if head != nil {
 				close(head)
@@ -433,7 +444,7 @@ func (c *SandboxPoolCoordinator) acquireOrClaimCreateWithPool(
 		} else if cooldown > 0 {
 			sleep = max(cooldown, poolWaitBaseInterval)
 		}
-		if c.WaitForReturn(ctx, key, sleep) {
+		if c.awaitWaiter(ctx, key, waitCh, sleep) {
 			waitInterval = poolWaitBaseInterval
 			continue
 		}
@@ -517,11 +528,14 @@ func (r *Runner) provisionOrAcquireProviderSandbox(
 	ctx context.Context, record *db.EnvironmentSandbox, env db.Environment,
 	work *db.EnvironmentWork, resolution e2bruntime.Resolution, poolable bool,
 ) (provisionedSandboxResult, error) {
-	key := sandboxPoolKeyFor(*work, resolution)
+	key := sandboxPoolKeyFor(*work, env, resolution)
 	var endCreate func()
 	if poolable && r.cfg.SandboxLifecycle.PoolEnabled && r.cfg.EnvironmentRunner.AgentMode == "brain" {
 		ttl, deferred := r.sandboxTimeout(), false
-		maxCreates := max(r.cfg.SandboxLifecycle.PoolMaxConcurrentCreates, poolDefaultConcurrentCreates)
+		maxCreates := r.cfg.SandboxLifecycle.PoolMaxConcurrentCreates
+		if maxCreates <= 0 {
+			maxCreates = poolDefaultConcurrentCreates
+		}
 		tryAcquire := func() (db.SandboxPoolEntry, bool, error) {
 			for range 4 {
 				candidate, ok, err := r.db.AcquirePooledSandbox(ctx, key, record.UUID)
@@ -738,11 +752,16 @@ func (r *Runner) QuiesceSessionSandbox(ctx context.Context, code db.CodeSession)
 		cancel()
 	}
 	if err := r.pauseProviderWithRetry(ctx, sandbox, providerID); err != nil {
+		if latest, getErr := r.db.GetSandboxAttribution(context.WithoutCancel(ctx), sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID); getErr == nil && latest.State == "running" {
+			return nil
+		}
 		r.destroyPoolSandbox(ctx, sandbox, providerID, "destroy sandbox that failed pause", "pause_failed", err)
 		return err
 	}
 	if latest, err := r.db.GetSandboxAttribution(context.WithoutCancel(ctx), sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID); err == nil && latest.State == "running" {
-		_ = r.provider.SetTimeout(context.WithoutCancel(ctx), providerID, r.sandboxTimeout())
+		if setErr := r.provider.SetTimeout(context.WithoutCancel(ctx), providerID, r.sandboxTimeout()); setErr != nil {
+			r.logger.WarnContext(ctx, "extend woken sandbox lease after pause race", "sandbox_id", sandbox.UUID, "error", setErr)
+		}
 		return nil
 	}
 	recordSandboxPauseAction(ctx, "tool_quiescent")

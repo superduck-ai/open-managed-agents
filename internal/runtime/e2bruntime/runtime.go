@@ -149,7 +149,7 @@ func (p *E2BProvider) Create(ctx context.Context, env db.Environment, work *db.E
 	if err != nil {
 		return Sandbox{}, err
 	}
-	p.handles.put(sandbox.SandboxID, sandbox, p.handleTTL(time.Duration(timeoutMs)*time.Millisecond), time.Now())
+	p.handles.putIfGen(sandbox.SandboxID, sandbox, p.handleTTL(time.Duration(timeoutMs)*time.Millisecond), time.Now(), p.handles.generation(sandbox.SandboxID))
 	return Sandbox{ID: sandbox.SandboxID}, nil
 }
 
@@ -174,6 +174,7 @@ func (p *E2BProvider) Pause(ctx context.Context, sandboxID string) (err error) {
 	p.handles.evict(sandboxID)
 	p.connects.Forget(sandboxID)
 	_, err = e2b.Pause(ctx, sandboxID, p.apiOpts())
+	p.handles.evict(sandboxID)
 	return classifySandboxError(err)
 }
 
@@ -186,6 +187,7 @@ func (p *E2BProvider) Kill(ctx context.Context, sandboxID string) (err error) {
 	p.handles.evict(sandboxID)
 	p.connects.Forget(sandboxID)
 	_, err = e2b.Kill(ctx, sandboxID, p.apiOpts())
+	p.handles.evict(sandboxID)
 	return err
 }
 
@@ -199,12 +201,14 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 		timeout = p.sandboxTimeout()
 	}
 	now := time.Now()
+	gen := p.handles.generation(sandboxID)
 	if handle, cached := p.handles.get(sandboxID, now); cached {
 		if err := e2b.SetTimeout(ctx, sandboxID, int(timeout/time.Millisecond), p.apiOpts()); err == nil {
-			p.handles.put(sandboxID, handle, p.handleTTL(timeout), time.Now())
+			p.handles.putIfGen(sandboxID, handle, p.handleTTL(timeout), time.Now(), gen)
 			return nil
 		}
 		p.handles.evict(sandboxID)
+		gen = p.handles.generation(sandboxID)
 	}
 	sandbox, err := p.connectFresh(ctx, sandboxID)
 	if err != nil {
@@ -216,7 +220,7 @@ func (p *E2BProvider) SetTimeout(ctx context.Context, sandboxID string, timeout 
 			return classifySandboxError(err)
 		}
 	}
-	p.handles.put(sandboxID, sandbox, p.handleTTL(timeout), time.Now())
+	p.handles.putIfGen(sandboxID, sandbox, p.handleTTL(timeout), time.Now(), gen)
 	return nil
 }
 
@@ -275,10 +279,10 @@ func withSandboxHandle[T any](
 func (p *E2BProvider) WriteFile(ctx context.Context, sandboxID string, filePath string, data []byte) (err error) {
 	ctx, finish := observeProviderCall(ctx, "write_file", sandboxID)
 	defer func() { finish(err) }()
-	if strings.TrimSpace(sandboxID) == "" {
+	if sandboxID == "" {
 		return errors.New("sandbox id is required")
 	}
-	if strings.TrimSpace(filePath) == "" {
+	if filePath == "" {
 		return errors.New("sandbox file path is required")
 	}
 	_, err = withSandboxHandle(p, ctx, sandboxID, 0, nil, func(sandbox *e2b.Sandbox) (struct{}, error) {
@@ -588,6 +592,7 @@ func (p *E2BProvider) connect(ctx context.Context, sandboxID string) (*e2b.Sandb
 
 func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string) (*e2b.Sandbox, error) {
 	resultCh := p.connects.DoChan(sandboxID, func() (any, error) {
+		gen := p.handles.generation(sandboxID)
 		connectTimeout := p.cfg.RequestTimeout
 		if connectTimeout <= 0 {
 			connectTimeout = 15 * time.Second
@@ -603,7 +608,7 @@ func (p *E2BProvider) connectFresh(ctx context.Context, sandboxID string) (*e2b.
 		if err != nil {
 			return nil, err
 		}
-		p.handles.put(sandboxID, sandbox, p.handleTTL(timeout), time.Now())
+		p.handles.putIfGen(sandboxID, sandbox, p.handleTTL(timeout), time.Now(), gen)
 		return sandbox, nil
 	})
 	select {

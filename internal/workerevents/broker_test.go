@@ -220,13 +220,20 @@ func TestJetStreamBrokerDeleteIdleConsumersSkipsPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	info, err := stream.Info(t.Context())
+	if err != nil || info.State.Consumers != 2 {
+		t.Fatalf("consumers while subscription active = %d (err=%v), want 2", info.State.Consumers, err)
+	}
+	if err := sub.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := broker.DeleteIdleConsumers(t.Context(), sessionID); err != nil {
+		t.Fatal(err)
+	}
+	info, err = stream.Info(t.Context())
 	if err != nil || info.State.Consumers != 1 {
 		t.Fatalf("consumers while task lane ack pending = %d (err=%v), want 1", info.State.Consumers, err)
 	}
 	if err := broker.DoubleAck(t.Context(), got.AckSubject); err != nil {
-		t.Fatal(err)
-	}
-	if err := sub.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := broker.DeleteIdleConsumers(t.Context(), sessionID); err != nil {

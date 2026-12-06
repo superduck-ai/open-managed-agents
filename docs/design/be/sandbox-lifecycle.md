@@ -280,14 +280,14 @@ Brain 模式移除心跳续租与启动前预热。系统改为按工具调用�
 
 `(organization_uuid, workspace_uuid, environment_uuid, template, network_policy_hash)`
 
-- `network_policy_hash` 对解析后的 `AllowInternetAccess` 与排序去重后的 `AllowOut`、`DenyOut` 计算 SHA-256，网络策略不同的环境不共享实例。
+- `network_policy_hash` 对解析后的 `AllowInternetAccess` 与排序去重后的 `AllowOut`、`DenyOut` 计算 SHA-256；若环境存在自定义包清单（`buildPackageManifest`），则将包清单一并纳入哈希，确保网络策略或依赖包不同的环境不共享实例。归池清洗先终止 `environment-manager` 与杂散进程，再顺序卸载全部 `fuse.rclone*` 并终止 `rclone`，最后卸载 `/mnt/memory` 只读 bind mount 并清理 `/mnt/memory`、`/mnt/session`、`/root/.claude/skills`、`/workspace` 与 `/root` 残留（复用时每次仍重建 `/mnt/session/outputs` 软链）。
 - 领取顺序与防雪崩调度（Single-Poller Queue）：
-  1. 同 `poolKey` 在进程内同一时刻仅允许 1 个 Leader 协程访问 PostgreSQL，其余等待协程在纯内存 channel 上静默休眠等待本地或跨 Pod NATS `oma.pool.returned` 唤醒；
+  1. 同 `poolKey` 在进程内同一时刻仅允许 1 个 Leader 协程访问 PostgreSQL，其余等待协程在持锁期间注册内存 channel（无丢失唤醒间隙），静默休眠等待本地或跨 Pod NATS `oma.pool.returned` 唤醒；
   2. Leader 先调用 `AcquirePooledSandbox`（`FOR UPDATE SKIP LOCKED`）原子领用 `idle_paused` 实例；
-  3. 若当前活跃池数（`creating + dbLive`）低于上限 `poolActiveCap()`（显式配置 `pool_max_active_per_env > 0` 时严格封顶，否则为 `max(pool_max_idle_per_env*5, 10)`）且不在 2s 冷启失败退避期内，允许最多 `pool_max_concurrent_creates`（默认 2）路并发冷启，并在 `provider.Create` 前调用 `MarkSandboxPreparingStarted` 重置 `phase_started_at`；
-  4. 达到活跃上限时尝试 `stealPausedSandboxForPool`：通过 `ClaimPausedSandboxForPoolSteal` 抢占已稳定进入 `paused` 至少 4 秒且无 `git_repository`、无活跃工具调用的同五元组沙箱，复用同一条 `sanitizeAndReleaseSandbox` 完整清洗并释放回池后立即 `AcquirePooledSandbox` 接管；
-  5. 若均未命中，Leader 写入 `pollCooldown` 退避窗口（`250ms -> 1500ms`），与所有等待者一起休眠直至归还信号到达。
-- 高并发数据库查询热路径优化：迁移 `00175`/`00177`/`00178`/`00179`/`00180` 覆盖 claim/work 轮询、blob 清理、`oma_session_activity_metrics` `plpgsql STABLE` 计划缓存与短路、待创建沙箱和活跃工具调用索引；非统计读路径使用 `GetSessionCore` 跳过活动投影；`EnvironmentKeyMapper.FindAndTouchByHash` 对 `last_used_at` 做 60s 节流消除并发排他锁争用；`GET /worker/internal-events` 在游标已追平时零扫描短路；`workerevents.JetStreamBroker` 使用内存 JetStream consumer 与并发信号量并定期清理空闲 consumer；`codesessions.Service` 通过 4 并发 `brainClaimSem` 限制 `BrainWorkSignal` 惊群；默认 `pgxpool.MaxConns` 为 28。
+  3. 若当前活跃池数（`creating + dbLive`）低于上限 `poolActiveCap()`（显式配置 `pool_max_active_per_env > 0` 时严格封顶，否则为 `max(pool_max_idle_per_env*5, 10)`）且不在 2s 冷启失败退避期内，允许最多 `pool_max_concurrent_creates`（`<=0` 时默认 2）路并发冷启，并在 `provider.Create` 前调用 `MarkSandboxPreparingStarted` 重置 `phase_started_at`；
+  4. 达到活跃上限时尝试 `stealPausedSandboxForPool`：通过 `ClaimPausedSandboxForPoolSteal` 抢占已稳定进入 `paused` 至少 4 秒且无 `git_repository`、无活跃工具调用（带完整租户 scope）的同五元组沙箱，复用同一条 `sanitizeAndReleaseSandbox` 完整清洗并释放回池后立即 `AcquirePooledSandbox` 接管；
+  5. 若均未命中，Leader 在同一把锁下写入 `pollCooldown`（`250ms -> 1500ms`）并注册等待者，休眠直至归还信号到达。
+- 高并发数据库查询热路径优化：索引迁移 `00175`/`00176`/`00177`/`00179`/`00180` 全部使用 `-- +goose NO TRANSACTION` 与 `CREATE INDEX CONCURRENTLY IF NOT EXISTS`，避免锁表阻塞线上写入；`00178` 使用 `plpgsql STABLE` 计划缓存与短路优化 `oma_session_activity_metrics`；非统计读路径使用 `GetSessionCore` 跳过活动投影；`EnvironmentKeyMapper.FindAndTouchByHash` 对 `last_used_at` 做 60s 节流消除并发排他锁争用；`GET /worker/internal-events` 在游标已追平时零扫描短路；`workerevents.JetStreamBroker` 使用内存 JetStream consumer 与并发信号量，仅对不可变配置冲突回退复用存量 consumer，并在实时 `Info(ctx)` 确认 `NumPending == 0 && NumAckPending == 0 && NumWaiting == 0` 时才清理空闲 consumer；`GET /worker/events/stream` 在订阅 broker 前先校验数据库 `worker_epoch`；`codesessions.Service` 通过 4 并发 `brainClaimSem` 限制 `BrainWorkSignal` 惊群；默认 `pgxpool.MaxConns` 为 28。
 - `SandboxLifecycle` 每分钟 sweep 通过 `reclaimPooledSandboxes` 统一执行三项闭环：`ReconcileExpiredRunningSandboxes`、`ClaimOrphanedLeasedPooledSandboxes`、`ClaimExpiredPooledSandboxes`（按 `pool_idle_ttl` 清理）及 `ListDrainingPooledSandboxes` 销毁。
 
 ```mermaid
@@ -338,4 +338,4 @@ sequenceDiagram
 - `SandboxLifecycle.reclaimPooledSandboxes` 每分钟除清理超时 `idle_paused` 与 `draining` 池条目外，同步回收 30 秒以上关联沙箱已终态的僵尸 `leased` 池条目（`ClaimOrphanedLeasedPooledSandboxes`），并将租约过期超 5 秒且活跃工具为 0 的 `running` 孤儿按 `lease_expires_at` 精确拆分后推进至 `paused`（`ReconcileExpiredRunningSandboxes`）；同时 `ensureSessionSandbox` 在调用方上下文取消后等待进行中的准备完成并在 5 秒宽限后触发 `scheduleSandboxQuiesceIfIdle`，防止 0 工具调用的沙箱长期滞留。
 - `portgateway` 允许按需唤醒 `paused` 沙箱，且 `wake()` 与 `renewIfDue()` 在调用 `SetTimeout` 前重新查询 `FindSessionPortTarget`，拒绝续租或唤醒已进入 `stopping`、`stopped`、`failed` 或已移除的沙箱，成功后续记 `port_serving` 归因。
 
-回归与真实容器基准测试位于 `tests/sandbox_lifecycle_invariants_test.go` 与 `tests/sandbox_e2b_local_benchmark_test.go`。
+回归与隔离不变量测试位于 `tests/sandbox_lifecycle_invariants_test.go`。

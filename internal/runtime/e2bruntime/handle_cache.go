@@ -19,6 +19,13 @@ type cachedSandboxHandle struct {
 type sandboxHandleCache struct {
 	mu      sync.Mutex
 	entries map[string]cachedSandboxHandle
+	gen     map[string]uint64
+}
+
+func (c *sandboxHandleCache) generation(sandboxID string) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.gen[sandboxID]
 }
 
 func (c *sandboxHandleCache) get(sandboxID string, now time.Time) (*e2b.Sandbox, bool) {
@@ -32,12 +39,15 @@ func (c *sandboxHandleCache) get(sandboxID string, now time.Time) (*e2b.Sandbox,
 	return entry.sandbox, true
 }
 
-func (c *sandboxHandleCache) put(sandboxID string, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time) {
+func (c *sandboxHandleCache) putIfGen(sandboxID string, sandbox *e2b.Sandbox, ttl time.Duration, now time.Time, expected uint64) {
 	if sandboxID == "" || sandbox == nil || ttl <= 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.gen[sandboxID] != expected {
+		return
+	}
 	if c.entries == nil {
 		c.entries = make(map[string]cachedSandboxHandle)
 	}
@@ -52,6 +62,13 @@ func (c *sandboxHandleCache) put(sandboxID string, sandbox *e2b.Sandbox, ttl tim
 func (c *sandboxHandleCache) evict(sandboxID string) {
 	c.mu.Lock()
 	delete(c.entries, sandboxID)
+	if c.gen == nil {
+		c.gen = make(map[string]uint64)
+	}
+	if len(c.gen) > 2048 {
+		clear(c.gen)
+	}
+	c.gen[sandboxID]++
 	c.mu.Unlock()
 }
 

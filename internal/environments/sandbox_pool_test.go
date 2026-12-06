@@ -14,6 +14,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 )
 
@@ -134,7 +135,7 @@ func TestSandboxPoolCoordinatorDoesNotLeakLiveCountAfterEvictionOrDestroy(t *tes
 		return db.SandboxPoolEntry{}, false, nil
 	}
 	for range 4 {
-		_, hit, endCreate, err := coord.AcquireOrClaimCreate(context.Background(), key, 2, countLive, tryMiss)
+		_, hit, endCreate, err := coord.acquireOrClaimCreateWithPool(context.Background(), key, 2, 1, countLive, tryMiss, nil)
 		if err != nil || hit || endCreate == nil {
 			t.Fatalf("expected immediate create claim, got hit=%v endCreate=%v err=%v", hit, endCreate != nil, err)
 		}
@@ -143,7 +144,7 @@ func TestSandboxPoolCoordinatorDoesNotLeakLiveCountAfterEvictionOrDestroy(t *tes
 		dbLive.Add(-1)
 	}
 	start := time.Now()
-	_, hit, endCreate, err := coord.AcquireOrClaimCreate(context.Background(), key, 2, countLive, tryMiss)
+	_, hit, endCreate, err := coord.acquireOrClaimCreateWithPool(context.Background(), key, 2, 1, countLive, tryMiss, nil)
 	elapsed := time.Since(start)
 	if err != nil || hit || endCreate == nil {
 		t.Fatalf("expected immediate create after pool drained, got hit=%v endCreate=%v err=%v", hit, endCreate != nil, err)
@@ -604,5 +605,40 @@ func TestEnvironmentManagerShellCommandWithStdinFileUnlinksPayload(t *testing.T)
 	}
 	if strings.Contains(cmd, "secret-token") {
 		t.Fatalf("command must not embed payload secrets: %s", cmd)
+	}
+}
+
+func TestSandboxSanitizeUnmountsMemoryAndSkillsAfterFUSE(t *testing.T) {
+	cmd := sandboxSanitizeCommand()
+	stopRclone := strings.Index(cmd, "stop_pids_by_exe '/opt/rclone/rclone-filestore*'")
+	unmountMemory := strings.Index(cmd, "unmount_strict /mnt/memory")
+	cleanSkills := strings.Index(cmd, "clean_dir /root/.claude/skills")
+	if stopRclone < 0 || unmountMemory < 0 || cleanSkills < 0 {
+		t.Fatalf("missing sanitize stages: stopRclone=%d unmountMemory=%d cleanSkills=%d", stopRclone, unmountMemory, cleanSkills)
+	}
+	if unmountMemory <= stopRclone || cleanSkills <= unmountMemory {
+		t.Fatalf("sanitize stage order wrong: stopRclone=%d unmountMemory=%d cleanSkills=%d", stopRclone, unmountMemory, cleanSkills)
+	}
+	for _, want := range []string{"clean_dir /root .claude", "clean_dir /root/.claude skills", "clean_dir /workspace", "/mnt/memory /mnt/session"} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("sanitize command missing %q", want)
+		}
+	}
+}
+
+func TestSandboxPoolKeyIncludesPackagesConfigHash(t *testing.T) {
+	work := db.EnvironmentWork{OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", EnvironmentUUID: "env-1"}
+	res := e2bruntime.Resolution{Template: "base", AllowInternetAccess: true}
+	baseEnv := db.Environment{Config: []byte(`{"type":"cloud"}`)}
+	pkgEnvA := db.Environment{Config: []byte(`{"type":"cloud","packages":{"pip":["numpy==1.26.0"]}}`)}
+	pkgEnvB := db.Environment{Config: []byte(`{"type":"cloud","packages":{"pip":["numpy==2.0.0"]}}`)}
+	kBase := sandboxPoolKeyFor(work, baseEnv, res)
+	kA := sandboxPoolKeyFor(work, pkgEnvA, res)
+	kB := sandboxPoolKeyFor(work, pkgEnvB, res)
+	if kBase.NetworkPolicyHash != e2bruntime.NetworkPolicyHash(res) {
+		t.Fatalf("base env hash drifted: %q", kBase.NetworkPolicyHash)
+	}
+	if kA.NetworkPolicyHash == kBase.NetworkPolicyHash || kA.NetworkPolicyHash == kB.NetworkPolicyHash {
+		t.Fatalf("package config changes must isolate pool keys: base=%s a=%s b=%s", kBase.NetworkPolicyHash, kA.NetworkPolicyHash, kB.NetworkPolicyHash)
 	}
 }

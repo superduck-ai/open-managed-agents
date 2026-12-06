@@ -34,24 +34,24 @@
         AND sandbox.uuid = #{scope.SandboxUUID} AND sandbox.provider_sandbox_id IS NOT NULL
     </sql>
     <sql id="phaseDeltaExpressions">
-        CASE WHEN sandbox.phase_state = 'preparing' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_preparing_ms,
-        CASE WHEN sandbox.phase_state = 'tool_executing' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_tool_executing_ms,
-        CASE WHEN sandbox.phase_state = 'port_serving' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_port_serving_ms,
-        CASE WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= NOW()
-             THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (sandbox.lease_expires_at - sandbox.phase_started_at)) * 1000 AS bigint))
+        CASE WHEN sandbox.phase_state = 'preparing' THEN GREATEST(0, CAST(FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - sandbox.phase_started_at)) * 1000) AS bigint)) ELSE 0 END AS delta_preparing_ms,
+        CASE WHEN sandbox.phase_state = 'tool_executing' THEN GREATEST(0, CAST(FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - sandbox.phase_started_at)) * 1000) AS bigint)) ELSE 0 END AS delta_tool_executing_ms,
+        CASE WHEN sandbox.phase_state = 'port_serving' THEN GREATEST(0, CAST(FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - sandbox.phase_started_at)) * 1000) AS bigint)) ELSE 0 END AS delta_port_serving_ms,
+        CASE WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= clock_timestamp()
+             THEN GREATEST(0, CAST(FLOOR(EXTRACT(EPOCH FROM (sandbox.lease_expires_at - sandbox.phase_started_at)) * 1000) AS bigint))
              WHEN sandbox.phase_state = 'idle_running'
-             THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_idle_running_ms,
+             THEN GREATEST(0, CAST(FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - sandbox.phase_started_at)) * 1000) AS bigint)) ELSE 0 END AS delta_idle_running_ms,
         CASE WHEN sandbox.phase_state = 'paused'
-             THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint))
-             WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= NOW()
-             THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - GREATEST(sandbox.lease_expires_at, sandbox.phase_started_at))) * 1000 AS bigint)) ELSE 0 END AS delta_paused_ms,
-        CASE WHEN sandbox.phase_state = 'stopping' THEN GREATEST(0, CAST(EXTRACT(EPOCH FROM (NOW() - sandbox.phase_started_at)) * 1000 AS bigint)) ELSE 0 END AS delta_stopping_ms
+             THEN GREATEST(0, CAST(FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - sandbox.phase_started_at)) * 1000) AS bigint))
+             WHEN sandbox.phase_state = 'idle_running' AND sandbox.lease_expires_at IS NOT NULL AND sandbox.lease_expires_at &lt;= clock_timestamp()
+             THEN GREATEST(0, CAST(FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - GREATEST(sandbox.lease_expires_at, sandbox.phase_started_at))) * 1000) AS bigint)) ELSE 0 END AS delta_paused_ms,
+        CASE WHEN sandbox.phase_state = 'stopping' THEN GREATEST(0, CAST(FLOOR(EXTRACT(EPOCH FROM (clock_timestamp() - sandbox.phase_started_at)) * 1000) AS bigint)) ELSE 0 END AS delta_stopping_ms
     </sql>
     <sql id="applyPhaseDeltaColumns">
         preparing_ms = sandbox.preparing_ms + targets.delta_preparing_ms, tool_executing_ms = sandbox.tool_executing_ms + targets.delta_tool_executing_ms,
         port_serving_ms = sandbox.port_serving_ms + targets.delta_port_serving_ms, idle_running_ms = sandbox.idle_running_ms + targets.delta_idle_running_ms,
         paused_ms = sandbox.paused_ms + targets.delta_paused_ms, stopping_ms = sandbox.stopping_ms + targets.delta_stopping_ms,
-        phase_started_at = NOW(), lease_expires_at = NULL
+        phase_started_at = clock_timestamp(), lease_expires_at = NULL
     </sql>
     <sql id="returningPhaseDeltas">
         targets.delta_preparing_ms AS preparing_ms, targets.delta_tool_executing_ms AS tool_executing_ms,
@@ -186,7 +186,8 @@
               AND (work.session_uuid IS NULL OR NOT EXISTS (
                   SELECT 1 FROM sandbox_tool_calls tc JOIN code_sessions cs ON cs.uuid = tc.code_session_uuid
                       AND cs.organization_uuid = sandbox.organization_uuid AND cs.workspace_uuid = sandbox.workspace_uuid
-                  WHERE cs.session_uuid = work.session_uuid AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
+                  WHERE tc.organization_uuid = sandbox.organization_uuid AND tc.workspace_uuid = sandbox.workspace_uuid
+                    AND cs.session_uuid = work.session_uuid AND tc.state IN ('pending', 'dispatched', 'running', 'cancel_requested')
               ))
             ORDER BY sandbox.lease_expires_at ASC, sandbox.uuid ASC LIMIT #{limit}
             FOR UPDATE OF sandbox SKIP LOCKED

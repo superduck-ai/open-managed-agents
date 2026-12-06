@@ -453,11 +453,11 @@ func (r *Runner) finalizeCreatedSandbox(
 }
 
 func (r *Runner) prepareWorkMetadataUpdate(work *db.EnvironmentWork, providerSandboxID string, hasPreparation, reusedWithLaunch bool) (func(context.Context) error, func(), error) {
-	if (reusedWithLaunch && r.cfg.EnvironmentRunner.AgentMode == "brain") || (strings.TrimSpace(providerSandboxID) == "" && !hasPreparation) {
+	if (reusedWithLaunch && r.cfg.EnvironmentRunner.AgentMode == "brain") || (providerSandboxID == "" && !hasPreparation) {
 		return nil, func() {}, nil
 	}
 	nextMeta := work.Metadata
-	if strings.TrimSpace(providerSandboxID) != "" {
+	if providerSandboxID != "" {
 		var err error
 		if nextMeta, err = patchJSONMetadata(work.Metadata, map[string]any{"provider_sandbox_id": providerSandboxID}); err != nil {
 			return nil, nil, err
@@ -666,7 +666,6 @@ func (r *Runner) prepareSessionFilesystem(ctx, runtimeCtx context.Context, recor
 			return fmt.Errorf("prepare rclone-filestore launch: %w", err)
 		}
 	}
-	rcloneLaunch.SkipOutputsAlias = reusedFromPool
 	return r.startManagedAgentSessionFilesystem(ctx, runtimeCtx, providerSandboxID, rcloneLaunch)
 }
 
@@ -1200,10 +1199,8 @@ func (r *Runner) startManagedAgentSessionFilesystem(ctx, runtimeCtx context.Cont
 			return r.logManagedAgentRuntimeStageFailure(ctx, "memory_root_mkdir", errMemoryRootCreate, err)
 		}
 	}
-	if !launch.SkipOutputsAlias {
-		if err := r.runSandboxCommand(ctx, sandboxID, sessionOutputsAliasCommand(rcloneOutputsDestination, sessionOutputsPath), rcloneCommandGraceTimeout); err != nil {
-			return r.logManagedAgentRuntimeStageFailure(ctx, "outputs_alias", errOutputsAliasCreate, err)
-		}
+	if err := r.runSandboxCommand(ctx, sandboxID, sessionOutputsAliasCommand(rcloneOutputsDestination, sessionOutputsPath), rcloneCommandGraceTimeout); err != nil {
+		return r.logManagedAgentRuntimeStageFailure(ctx, "outputs_alias", errOutputsAliasCreate, err)
 	}
 	if err := r.startRcloneFilestore(ctx, runtimeCtx, sandboxID, launch); err != nil {
 		return err

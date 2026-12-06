@@ -26,16 +26,8 @@ SET phase_state = CASE
         WHEN state = 'running' THEN 'idle_running'
         ELSE 'preparing'
     END,
-    phase_started_at = COALESCE(stopped_at, updated_at, created_at);
-
-DROP INDEX IF EXISTS environment_sandboxes_live_state_v1_idx;
-CREATE INDEX environment_sandboxes_live_state_v1_idx
-    ON environment_sandboxes (state)
-    WHERE state IN ('creating', 'running', 'paused', 'stopping');
-
-CREATE INDEX environment_sandboxes_orphan_creating_idx
-    ON environment_sandboxes (created_at, uuid)
-    WHERE state = 'creating' AND provider_sandbox_id IS NOT NULL;
+    phase_started_at = COALESCE(stopped_at, updated_at, created_at)
+WHERE state <> 'creating';
 
 CREATE TABLE environment_sandbox_pool (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -66,11 +58,6 @@ CREATE INDEX environment_sandbox_pool_evict_idx
 
 -- +goose Down
 DROP TABLE IF EXISTS environment_sandbox_pool;
-DROP INDEX IF EXISTS environment_sandboxes_orphan_creating_idx;
-DROP INDEX IF EXISTS environment_sandboxes_live_state_v1_idx;
-CREATE INDEX environment_sandboxes_live_state_v1_idx
-    ON environment_sandboxes (state)
-    WHERE state IN ('creating', 'running', 'stopping');
 
 ALTER TABLE environment_sandboxes
     DROP COLUMN IF EXISTS pool_entry_uuid,

@@ -148,10 +148,7 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 		return
 	}
 	if record.LastInternalSequenceNum <= cursor {
-		httpapi.WriteJSON(w, http.StatusOK, map[string]any{
-			"data":        []any{},
-			"next_cursor": nil,
-		})
+		httpapi.WriteJSON(w, http.StatusOK, codeSessionInternalEventsPageResponse{Data: []any{}})
 		return
 	}
 	events, hasMore, err := h.service.eventPayloads.ListCodeSessionInternalEventsPage(r.Context(), db.ListCodeSessionInternalEventsPageParams{
@@ -171,14 +168,17 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 	for _, event := range events {
 		data = append(data, codeSessionInternalEventResponse(event))
 	}
-	var nextCursor any
+	var nextCursor *string
 	if hasMore && len(events) > 0 {
-		nextCursor = strconv.FormatInt(events[len(events)-1].SequenceNum, 10)
+		v := strconv.FormatInt(events[len(events)-1].SequenceNum, 10)
+		nextCursor = &v
 	}
-	httpapi.WriteJSON(w, http.StatusOK, map[string]any{
-		"data":        data,
-		"next_cursor": nextCursor,
-	})
+	httpapi.WriteJSON(w, http.StatusOK, codeSessionInternalEventsPageResponse{Data: data, NextCursor: nextCursor})
+}
+
+type codeSessionInternalEventsPageResponse struct {
+	Data       []any   `json:"data"`
+	NextCursor *string `json:"next_cursor"`
 }
 
 func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *http.Request) {
@@ -218,6 +218,9 @@ func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusInternalServerError, "api_error", "Streaming is not supported"))
+		return
+	}
+	if !h.validateWorkerEpochValue(w, r, codeSessionID, epoch) {
 		return
 	}
 	defer h.service.reclaimClosedSubscription(codeSession)

@@ -279,7 +279,7 @@ func (b *JetStreamBroker) laneConsumer(ctx context.Context, codeSessionID string
 		MemoryStorage:     true,
 	})
 	if err != nil {
-		if ctx.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+		if ctx.Err() == nil && isImmutableConsumerUpdateError(err) {
 			if existing, lookupErr := b.js.Consumer(ctx, StreamName, name); lookupErr == nil {
 				return existing, nil
 			}
@@ -287,6 +287,15 @@ func (b *JetStreamBroker) laneConsumer(ctx context.Context, codeSessionID string
 		return nil, fmt.Errorf("ensure worker event consumer: %w", err)
 	}
 	return consumer, nil
+}
+
+func isImmutableConsumerUpdateError(err error) bool {
+	var apiErr *jetstream.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode == 10148 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "can not be updated") || strings.Contains(msg, "cannot be updated")
 }
 
 func (b *JetStreamBroker) DeleteIdleConsumers(ctx context.Context, codeSessionID string) error {
@@ -314,8 +323,14 @@ func (b *JetStreamBroker) DeleteIdleConsumers(ctx context.Context, codeSessionID
 			}
 			continue
 		}
-		info := consumer.CachedInfo()
-		if info == nil || info.NumPending > 0 || info.NumAckPending > 0 {
+		info, err := consumer.Info(ctx)
+		if err != nil {
+			if !errors.Is(err, jetstream.ErrConsumerNotFound) && firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if info == nil || info.NumPending > 0 || info.NumAckPending > 0 || info.NumWaiting > 0 {
 			continue
 		}
 		if err := b.js.DeleteConsumer(ctx, StreamName, name); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) && firstErr == nil {

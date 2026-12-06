@@ -688,7 +688,8 @@ export class CcrSession {
   }
 
   async receive(inputId: string, input: unknown): Promise<void> {
-    try { await this.receiveInbound(inputId, input); } finally { this.receivedInbound = true; }
+    await this.receiveInbound(inputId, input);
+    this.receivedInbound = true;
   }
   private async receiveInbound(inputId: string, input: unknown): Promise<void> {
     const payload = object(input);

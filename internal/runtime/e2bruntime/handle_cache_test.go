@@ -233,3 +233,19 @@ func TestWriteFileRetriesOnStaleHandle(t *testing.T) {
 		t.Fatalf("writes=%d connects=%d, want 2/1", writes.Load(), connects.Load())
 	}
 }
+
+func TestHandleCacheRejectsStalePutAfterEvict(t *testing.T) {
+	var cache sandboxHandleCache
+	now := time.Now()
+	gen := cache.generation("sbx_race")
+	cache.evict("sbx_race")
+	cache.putIfGen("sbx_race", &e2b.Sandbox{SandboxID: "sbx_race"}, 10*time.Second, now, gen)
+	if _, ok := cache.get("sbx_race", now); ok {
+		t.Fatal("stale put succeeded after concurrent evict")
+	}
+	freshGen := cache.generation("sbx_race")
+	cache.putIfGen("sbx_race", &e2b.Sandbox{SandboxID: "sbx_race"}, 10*time.Second, now, freshGen)
+	if _, ok := cache.get("sbx_race", now); !ok {
+		t.Fatal("fresh put rejected unexpectedly")
+	}
+}

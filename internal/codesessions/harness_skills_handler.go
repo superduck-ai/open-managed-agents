@@ -15,7 +15,7 @@ import (
 )
 
 func (h *Handler) handleHarnessSkills(w http.ResponseWriter, r *http.Request) {
-	code, snapshot, threadID, ok := h.harnessSkillRequestScope(w, r)
+	code, _, snapshot, threadID, ok := h.harnessTurnRequestScope(w, r)
 	if !ok {
 		return
 	}
@@ -38,21 +38,21 @@ func (h *Handler) handleHarnessSkills(w http.ResponseWriter, r *http.Request) {
 	httpapi.WriteJSON(w, http.StatusOK, HarnessSkillCatalogResponse{Skills: skills})
 }
 
-func (h *Handler) harnessSkillRequestScope(w http.ResponseWriter, r *http.Request) (db.CodeSession, json.RawMessage, string, bool) {
+func (h *Handler) harnessTurnRequestScope(w http.ResponseWriter, r *http.Request) (db.CodeSession, db.HarnessTurnLease, json.RawMessage, string, bool) {
 	credential, err := h.db.GetCodeSessionByOAuthAccessTokenHash(r.Context(), auth.HashAPIKey(auth.ExtractAPIKey(r)))
 	if err != nil || credential.ExecutionRuntime != sessioncontract.CloudHarnessRuntime ||
 		credential.CodeSessionExternalID != chi.URLParam(r, "code_session_id") {
 		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(err))
-		return db.CodeSession{}, nil, "", false
+		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
 	}
 	turn, err := uuid.Parse(chi.URLParam(r, "turn_uuid"))
 	if err != nil {
 		h.errorAdapter.Write(w, r, toolCallInputError(err))
-		return db.CodeSession{}, nil, "", false
+		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
 	}
 	if credential.HarnessTurnUUID != "" && credential.HarnessTurnUUID != turn.String() {
 		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(db.ErrWorkerEpochMismatch))
-		return db.CodeSession{}, nil, "", false
+		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
 	}
 	ref := db.HarnessTurnRef{
 		UUID:             turn.String(),
@@ -65,18 +65,18 @@ func (h *Handler) harnessSkillRequestScope(w http.ResponseWriter, r *http.Reques
 	code, found, err := h.db.GetScopedCodeSession(r.Context(), ref.OrganizationUUID, ref.WorkspaceUUID, credential.CodeSessionExternalID)
 	if err != nil {
 		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return db.CodeSession{}, nil, "", false
+		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
 	}
 	if !found {
 		h.errorAdapter.Write(w, r, toolCallOperationError(db.ErrNotFound))
-		return db.CodeSession{}, nil, "", false
+		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
 	}
 	snapshot, threadID, err := h.harnessSkillThreadSnapshot(r.Context(), lease)
 	if err != nil {
 		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return db.CodeSession{}, nil, "", false
+		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
 	}
-	return code, snapshot, threadID, true
+	return code, lease, snapshot, threadID, true
 }
 
 func (h *Handler) harnessSkillThreadSnapshot(ctx context.Context, lease db.HarnessTurnLease) (json.RawMessage, string, error) {

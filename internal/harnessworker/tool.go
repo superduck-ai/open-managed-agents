@@ -15,6 +15,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 type sandboxToolReply struct {
@@ -91,7 +92,7 @@ func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) 
 	return session, nil
 }
 
-func (w *Worker) modelTools(session db.Session, claim db.HarnessTurnClaim) ([]fantasy.Tool, error) {
+func (w *Worker) modelTools(ctx context.Context, session db.Session, claim db.HarnessTurnClaim, token string) ([]fantasy.Tool, error) {
 	allowed, err := codesessions.HarnessExecutionTools(session, claim)
 	if err != nil {
 		return nil, err
@@ -104,7 +105,50 @@ func (w *Worker) modelTools(session db.Session, claim db.HarnessTurnClaim) ([]fa
 		}
 		tools = append(tools, definition)
 	}
+	snapshot := session.AgentSnapshot
+	if claim.Subagent != nil {
+		snapshot = claim.Subagent.AgentSnapshot
+	}
+	hasMCP, err := codesessions.AgentSnapshotHasMCPServers(snapshot)
+	if err != nil {
+		return nil, err
+	}
+	if !hasMCP {
+		return tools, nil
+	}
+	mcpTools, err := w.fetchMCPTools(ctx, claim, token)
+	if err != nil {
+		return nil, err
+	}
+	for _, tool := range mcpTools {
+		definition := fantasy.FunctionTool{Name: tool.Name, Description: tool.Description}
+		if err := json.Unmarshal(tool.InputSchema, &definition.InputSchema); err != nil {
+			return nil, err
+		}
+		tools = append(tools, definition)
+	}
 	return tools, nil
+}
+
+func (w *Worker) fetchMCPTools(ctx context.Context, claim db.HarnessTurnClaim, token string) ([]sessioncontract.HarnessMCPToolDefinition, error) {
+	endpoint, err := url.JoinPath(w.apiURL, "v2", "ccr-sessions", claim.CodeSession.ExternalID, "harness", "turns", claim.Lease.Ref.UUID, "mcp-tools")
+	if err != nil {
+		return nil, err
+	}
+	client := llmproviders.NewHTTPClient(0)
+	response, err := sendSandboxToolRequest(ctx, client, http.MethodGet, endpoint, token)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("harness mcp tools endpoint returned HTTP %d", response.StatusCode)
+	}
+	var payload sessioncontract.HarnessMCPToolsResponse
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	return payload.Tools, nil
 }
 
 func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool, token string) error {

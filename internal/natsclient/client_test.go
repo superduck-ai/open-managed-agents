@@ -49,6 +49,9 @@ func TestOpen(t *testing.T) {
 		if connection.Opts.ReconnectBufSize != -1 {
 			t.Fatal("NATS reconnect buffering must be disabled for live events")
 		}
+		if !connection.Opts.NoCallbacksAfterClientClose && !connection.Opts.IgnoreDiscoveredServers {
+			t.Fatal("NATS IgnoreDiscoveredServers must be enabled so container gossip IPs do not stall failover")
+		}
 		if err := connection.Drain(); err != nil {
 			t.Fatalf("Drain() error = %v", err)
 		}

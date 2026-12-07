@@ -368,3 +368,85 @@ func TestInternalSubscriptionPreFiltersThreadAndDeltaTypes(t *testing.T) {
 		t.Fatalf("expected io.EOF on session.deleted, got %v", err)
 	}
 }
+
+func TestCloudHarnessSubscriptionOrdersOutOfOrderLiveFanoutAndPreservesLivePreviews(t *testing.T) {
+	h := &Handler{streams: newStreamHub(), eventBus: sessionfanout.NewLocal()}
+	sub, err := h.subscribeSession(
+		t.Context(),
+		db.Session{WorkspaceUUID: "workspace", ExternalID: "session", ExecutionRuntime: "cloud_harness"},
+		newStreamConnection("primary", true, map[string]struct{}{"agent.message": {}}),
+		StreamOptions{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+
+	now := time.Now().UTC()
+	anchor := sessionStreamEvent{
+		WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true,
+		ExternalID: "sevt_model_end", EventType: "span.model_request_end", ThreadSeq: 1, ProcessedAt: now,
+	}
+	inOrder := sessionStreamEvent{
+		WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true,
+		ExternalID: "sevt_tool_0", EventType: "agent.tool_result", ThreadSeq: 2, ProcessedAt: now.Add(time.Millisecond),
+	}
+	tool1 := sessionStreamEvent{
+		WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true,
+		ExternalID: "sevt_tool_1", EventType: "agent.tool_result", ThreadSeq: 3, ProcessedAt: now.Add(2 * time.Millisecond),
+	}
+	tool2 := sessionStreamEvent{
+		WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true,
+		ExternalID: "sevt_tool_2", EventType: "agent.tool_result", ThreadSeq: 4, ProcessedAt: now.Add(3 * time.Millisecond),
+	}
+	modelStart := sessionStreamEvent{
+		WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true,
+		ExternalID: "sevt_req_2", EventType: "span.model_request_start", ThreadSeq: 5, ProcessedAt: now.Add(4 * time.Millisecond),
+	}
+	previewStart := sessionStreamEvent{
+		WorkspaceUUID: "workspace", SessionExternalID: "session", PrimaryThread: true,
+		ExternalID: "sevt_msg_2", EventType: "event_start", ModelRequestID: "sevt_req_2", PreviewSequence: 1,
+		Payload: json.RawMessage(`{"type":"event_start","event":{"id":"sevt_msg_2","type":"agent.message"}}`),
+	}
+
+	dbOrder := []sessionStreamEvent{anchor, inOrder, tool1, tool2}
+	catchUpCalls := 0
+	sub.catchUp = func(_ context.Context, cursorID string, _ time.Time) ([]sessionStreamEvent, error) {
+		catchUpCalls++
+		for i, ev := range dbOrder {
+			if ev.ExternalID == cursorID {
+				return append([]sessionStreamEvent(nil), dbOrder[i+1:]...), nil
+			}
+		}
+		return nil, nil
+	}
+
+	h.streams.broadcastEvent(anchor)
+	h.streams.broadcastEvent(inOrder)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for _, want := range []string{"sevt_model_end", "sevt_tool_0"} {
+		got, err := sub.Receive(ctx)
+		if err != nil || got.ExternalID != want {
+			t.Fatalf("in-order got = (%+v, %v), want %s", got, err, want)
+		}
+	}
+	if catchUpCalls != 0 {
+		t.Fatalf("catchUpCalls after in-order events = %d, want 0", catchUpCalls)
+	}
+
+	h.streams.broadcastEvent(tool2)
+	h.streams.broadcastEvent(tool1)
+	h.streams.broadcastEvent(modelStart)
+	h.streams.broadcastEvent(previewStart)
+
+	for _, want := range []string{"sevt_tool_1", "sevt_tool_2", "sevt_req_2", "sevt_msg_2"} {
+		got, err := sub.Receive(ctx)
+		if err != nil || got.ExternalID != want {
+			t.Fatalf("got=(%s, %s, %v), want %s", got.ExternalID, got.EventType, err, want)
+		}
+	}
+	if catchUpCalls != 1 {
+		t.Fatalf("catchUpCalls = %d, want 1 (only gap triggers DB; in-order and late duplicates skip DB)", catchUpCalls)
+	}
+}

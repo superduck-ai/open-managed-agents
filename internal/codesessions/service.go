@@ -28,27 +28,27 @@ import (
 // Service 封装会被 sessions、environment runner 与 code-session HTTP handler 共同复用的业务能力。
 // 它不持有 HTTP 鉴权、代理连接或日志状态，因而可以安全地注入非 HTTP 调用方。
 type Service struct {
-	skillReader               SessionSkillReader
-	sandboxProvisioner        SandboxProvisioner
-	eventPayloads             *eventpayload.Store
-	db                        *db.DB
-	credentials               *SessionCredentials
-	logger                    *slog.Logger
-	sink                      PublicEventSink
-	sandboxTimeoutExtender    SandboxTimeoutExtender
-	sandboxTimeout            time.Duration
-	workerEvents              workerevents.Broker
-	workerEventAcks           workerevents.AckStore
-	workerEventObjects        storage.ObjectStore
-	billing                   *billing.Calculator
-	attachments               SessionAttachmentStore
-	attachmentFiles           sessionAttachmentFiles
-	attachmentHTTP            *http.Client
-	attachmentMaxBytes        int64
-	sessionPorts              *sessionports.Settings
-	harnessInputs             HarnessInputSenderFactory
-	harnessSessionPurger      func(context.Context, string) error
-	harnessThreadPurger       func(context.Context, string, string) error
+	skillReader                 SessionSkillReader
+	sandboxProvisioner          SandboxProvisioner
+	eventPayloads               *eventpayload.Store
+	db                          *db.DB
+	credentials                 *SessionCredentials
+	logger                      *slog.Logger
+	sink                        PublicEventSink
+	sandboxTimeoutExtender      SandboxTimeoutExtender
+	sandboxTimeout              time.Duration
+	workerEvents                workerevents.Broker
+	workerEventAcks             workerevents.AckStore
+	workerEventObjects          storage.ObjectStore
+	billing                     *billing.Calculator
+	attachments                 SessionAttachmentStore
+	attachmentFiles             sessionAttachmentFiles
+	attachmentHTTP              *http.Client
+	attachmentMaxBytes          int64
+	sessionPorts                *sessionports.Settings
+	harnessInputs               HarnessInputSenderFactory
+	harnessSessionPurger        func(context.Context, string) error
+	harnessThreadPurger         func(context.Context, string, string) error
 	harnessControlPublisher     func(context.Context, db.HarnessControlSignal) error
 	harnessToolExecutePublisher func(context.Context, db.HarnessToolExecution) error
 	harnessToolExecuteConsumer  HarnessToolExecuteConsumer

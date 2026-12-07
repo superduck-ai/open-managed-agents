@@ -9,7 +9,7 @@
 
 每个 worktree 绑定一个固定的本地开发环境，隔离任务领取、数据库迁移、消息、对象存储、登录状态和监听端口。通过一条命令初始化开发账号、组织、两个 workspace、四个 API key，以及从文件读取的 model providers。
 
-每个环境使用独立 Compose 栈，包含 PostgreSQL、Redis、三节点 NATS、MinIO 和 e2b-local。共享 Docker daemon，但网络和卷按项目隔离。外部服务账号的额度和账号级资源仍然共享。
+每个环境使用独立 Compose 栈，包含 PostgreSQL（`max_connections=200`，适配 3 个 `oma-server` 副本默认每实例 `database.max_conns=20` 及多个本地 worker）、Redis、三节点 NATS、MinIO、e2b-local 和 Caddy 本地负载均衡器。共享 Docker daemon，但网络和卷按项目隔离。外部服务账号的额度和账号级资源仍然共享。
 
 ## 命令与日常使用
 
@@ -32,6 +32,11 @@ worktree 时仍需显式执行对应命令。`.codex/` 下的其他本地文件�
   env.json
   generated/
     config.yaml
+    config.server-1.yaml
+    config.server-2.yaml
+    config.server-3.yaml
+    caddy/
+      Caddyfile
     state.json
     credentials.json
     stack.env
@@ -92,11 +97,11 @@ just restart-brain
 shell，全部停止后关闭这些旧分屏。未知程序和其他 worktree 的分屏不会被中断
 或关闭。从服务分屏自身执行会被拒绝，应在独立控制分屏执行。
 
-随后新建 `OMA services` 标签页。后端位于左侧，执行服务和 Web 位于右侧上下分屏。
-Harness 模式会在后端下方增加 `harness-status` 分屏。
+随后新建 `OMA services` 标签页。绑定环境将左侧拆分为 `oma-server-1`、`oma-server-2`、`oma-server-3` 三个独立后端分屏（挂在本环境 Compose Caddy 负载均衡器后，统一对外暴露同一个 `http://oma-<name>-api.localhost` 域名），执行服务和 Web 位于右侧上下分屏；未绑定环境左侧保持单个 `oma-server` 分屏。
+Harness 模式会在左侧最下方分屏下增加 `harness-status` 分屏。
 每个新分屏最多等待 30 秒进入空闲 shell；初始化期间出现临时前台进程只等待，
-不发送中断，也不提前写入启动命令。脚本先等待后端输出监听成功，再读取生效的
-`environment_runner.cloud_harness` 配置。开启时将右上执行分屏拆分为 `oma-harness-1`、`oma-harness-2`、`oma-harness-3` 三个分屏，分别调用 `just restart-harness` 启动常驻 Worker；否则调用 `just restart-brain` 并使用 `oma-brain` 分屏。
+不发送中断，也不提前写入启动命令。`oma-server-1` 先编译一次二进制、分配 3 个实例端口、刷新 Caddy 负载均衡配置并完成数据库迁移与监听，随后 `oma-server-2`、`oma-server-3` 复用已编译二进制依次就绪；在任一后端分屏按 Ctrl+C 可模拟单节点故障转移，执行 `just restart-server <1|2|3>` 可单独重启对应实例。脚本等待全部后端监听成功后，读取生效的
+`environment_runner.cloud_harness` 配置。开启时将右上执行分屏拆分为 `oma-harness-1`、`oma-harness-2`、`oma-harness-3` 三个分屏，分别调用 `just restart-harness <1|2|3>`（其中 `2`、`3` 传入 `--reuse-build` 复用首次编译产物，并为每个副本写入 `.run/generated/ctl/worker-<1|2|3>.json` 运行态文件）启动常驻 Worker；否则调用 `just restart-brain` 并使用 `oma-brain` 分屏。
 Harness 启动器在绑定环境中读取生成配置和当前 portless API alias。它通过临时文件原子构建一次，启动一个常驻
 Worker 进程，并在进程退出后重新启动。Worker 连接数据库并绑定 JetStream consumer 后输出就绪日志。
 Worker 边拉取边执行，不同 Session 的投递可以在同一进程中并行处理，多个 Worker 分屏可同时竞争领取任务。
@@ -127,9 +132,11 @@ worktree 的旧分屏一起关闭。
 | `dev-init [FILE] --update` | 显式更新已登记资源的可修改配置                     |
 | `slot-info`                | 显示环境名称、访问地址、资源名称和初始化状态       |
 | `pg`                       | 用 `psql` 连接当前 worktree 的应用数据库          |
-| `restart-server`           | 使用当前环境配置重启后端                           |
+| `restart-server [1\|2\|3]` | 使用当前环境配置启动全部 3 个后端副本或指定单副本，并挂入 Caddy LB |
+| `restart-harness [1\|2\|3]` | 使用当前环境配置启动全部 3 个 Harness Worker 副本或指定单副本 |
 | `restart-web`              | 使用当前环境的前端端口和后端代理目标               |
 | `restart-brain`            | 使用当前环境的 API 地址和 Brain claim token        |
+| `dev-ctl ...`              | 进程外控制面：查询多副本状态，按副本或 `session_id` 注入 `kill`/`stop`/`start`/`restart` 及沙箱控制 |
 
 日常重启只读取已准备好的配置，不同步开发数据、不轮换密钥，也不覆盖页面修改。未启用环境初始化的 worktree 保留现有运行方式。
 
@@ -155,15 +162,29 @@ worktree 的旧分屏一起关闭。
 | 项目 | 配置 |
 | --- | --- |
 | Compose 项目 | `oma-feature-x` |
-| 后端监听地址 | loopback 动态端口，记录在 state.json runtime |
-| 前端监听地址 | loopback 动态端口，记录在 state.json runtime |
-| 后端稳定地址 | `http://oma-feature-x-api.localhost` |
+| 后端 LB 入口地址 | Caddy host 网络监听 `api_port`，记录在 `state.json` `runtime.api_port` |
+| 后端实例监听地址 | 3 个 loopback 动态端口，记录在 `state.json` `runtime.api_server_ports` |
+| 前端监听地址 | loopback 动态端口，记录在 `state.json` `runtime.web_port` |
+| 后端稳定地址 | `http://oma-feature-x-api.localhost`（portless 转发至 Caddy LB） |
 | 前端稳定地址 | `http://oma-feature-x-web.localhost` |
-| Vite `VITE_API_PROXY_TARGET` | runtime API 端口存在时直连 `http://127.0.0.1:<api_port>`，避免 portless 二次代理回环 |
+| Vite `VITE_API_PROXY_TARGET` | runtime API 端口存在时直连 `http://127.0.0.1:<api_port>`（Caddy LB），避免 portless 二次代理回环 |
 | DSH `OMA_API_URL` | portless 发现的后端名字地址 |
-| PostgreSQL、Redis、NATS、MinIO | 本环境 Compose 栈中的独立实例与卷 |
+| PostgreSQL、Redis、NATS、MinIO、Caddy | 本环境 Compose 栈中的独立实例与卷 |
 | 数据库和 bucket | 沿用基底配置名称，各栈内部独立 |
 | Brain claim token、客户端 API key | 本环境独立随机生成 |
+
+```mermaid
+flowchart LR
+    Client["浏览器 / SDK / Brain / Harness"] -->|"http://oma-feature-x-api.localhost"| Portless["portless (:80)"]
+    Browser["浏览器"] -->|"http://oma-feature-x-web.localhost"| Portless
+    Portless --> Vite["Vite (:web_port)"]
+    Portless --> Caddy["Caddy LB (:api_port)"]
+    Vite -->|"直连 127.0.0.1:api_port"| Caddy
+    Sandbox["E2B Sandbox"] -->|"host.docker.internal:api_port"| Caddy
+    Caddy -->|"round_robin + flush_interval -1"| S1["oma-server-1 (:p1)"]
+    Caddy -->|"round_robin + flush_interval -1"| S2["oma-server-2 (:p2)"]
+    Caddy -->|"round_robin + flush_interval -1"| S3["oma-server-3 (:p3)"]
+```
 
 运行端口由初始化和重启入口探测，不从编号计算。初始化重跑保留已有 API/web
 端口；重启先停当前 worktree 旧实例，再探测新端口。基础设施端口以已运行且
@@ -220,7 +241,7 @@ Compose 的 init-envd 与 e2b-local 使用生成的 `stack.env` 中的 `OMA_E2B_
 
 ## 本地沙箱配置
 
-绑定环境的生成配置统一连接本环境 e2b-local，并启用 `e2b.local_port_lookup`。`e2b.local_service_host` 固定为 `127.0.0.1`，使后端通过宿主机回环地址访问 Docker 发布端口，不依赖网关返回的虚拟机或局域网 IP。空 `e2b.api_key` 使用符合 SDK `e2b_` 加十六进制格式要求的本地占位值 `e2b_0000000000000000000000000000000000000000`，用于通过 SDK 创建请求前的凭据校验；显式 API key 保留。空模板或云端默认模板 `managed-agent-sandbox` 映射为本机镜像前缀下的 `managed-agent-sandbox:latest`，自定义镜像引用保留。初始化前应构建或拉取该镜像。
+绑定环境的生成配置统一连接本环境 e2b-local，并启用 `e2b.local_port_lookup`。`e2b.local_service_host` 固定为 `127.0.0.1`，使后端通过宿主机回环地址访问 Docker 发布端口，不依赖网关返回的虚拟机或局域网 IP。当 `.run/config.yaml` 未显式设置 `e2b.sandbox_timeout` 时，生成配置默认写入 `120s`（显式值保留），避免本地 Docker 并发创建耗时偏长时沙箱刚创建即触发云端 30s 过期休眠。空 `e2b.api_key` 使用符合 SDK `e2b_` 加十六进制格式要求的本地占位值 `e2b_0000000000000000000000000000000000000000`，用于通过 SDK 创建请求前的凭据校验；显式 API key 保留。空模板或云端默认模板 `managed-agent-sandbox` 映射为本机镜像前缀下的 `managed-agent-sandbox:latest`，自定义镜像引用保留。初始化前应构建或拉取该镜像。
 
 `code_session.sandbox_api_base_url` 生成为 `http://host.docker.internal:<当前 API 端口>`，每次重启后随动态端口更新。该地址用于本地容器回调宿主机 OMA，需要 Docker 提供 host.docker.internal 解析。
 
@@ -519,21 +540,21 @@ API key 创建必须同时维护 Console 展示记录和实际鉴权记录，复
   compose 项目执行 `down -v`（连数据卷删除）并移除注册表条目，之后新环境
   完整复用名字。本 worktree 环境的显式回收用 `just dev-teardown --yes`
   （不带 --yes 只列出将删除的资源）。
-- 端口是运行时状态：初始化与每次重启动态探测空闲 loopback 端口（应用
-  40000+/61000+，栈 pg 45432+/redis 46379+/nats 44222+/minio 49000+/
-  e2b 43099+ 扫描段），写入 `state.json` 的 `runtime`，重启脚本据此停止
-  上一个实例再探测新端口，`dev-init set-runtime --api-port/--web-port`
-  重新生成服务配置；没有对外端口算术。
+- 端口是运行时状态：初始化与每次重启动态探测空闲 loopback 端口（Caddy LB
+  40000+、后端三副本 40300+、前端 61000+，栈 pg 45432+/redis 46379+/nats 44222+/minio 49000+/
+  e2b 43099+ 扫描段），写入 `state.json` 的 `runtime`（`api_port` 为 Caddy LB 入口端口，`api_server_ports` 为 3 个 `oma-server` 实例端口），重启脚本据此停止
+  上一个实例再探测新端口，`dev-init set-runtime --api-port/--api-server-ports/--web-port`
+  重新生成服务配置与 Caddyfile；没有对外端口算术。
 - 基础设施是每环境一个 compose 栈：`deploy/docker-compose/dev-env.yaml`
   定义 postgres/redis/nats（**三节点集群**，与共享拓扑一致）/minio/
-  e2b-local，以
+  e2b-local/caddy，以
   `docker compose -p oma-<name> --env-file .run/generated/stack.env up -d`
   启动。compose 项目名自带 volume/网络前缀隔离，栈内资源用固定名（库
   `claude_api`、bucket `claude-files`、NATS 默认名）；NATS
   三个客户端端口按环境探测发布，监控端口只在 compose 网络内用于
-  健康检查；stream replicas 保持默认 3。e2b-local 按环境参数化 `server.addr` 端口与
-  `container_name_prefix`，使用 host 网络（要求 Linux Docker Engine 或
-  OrbStack，与共享拓扑同一约束）。`set-runtime` 复用健康栈否则 `compose
+  健康检查；stream replicas 保持默认 3。e2b-local 与 caddy 均使用 host 网络（要求 Linux Docker Engine 或
+  OrbStack，与共享拓扑同一约束）：e2b-local 按环境参数化 `server.addr` 端口与
+  `container_name_prefix`；caddy 挂载 `.run/generated/caddy/Caddyfile`（使用容器内 Unix socket 管理端避免抢占宿主机 `:2019`、`auto_https off`、`flush_interval -1` 实时转发 SSE、保留 `Host` 头并启用被动故障摘除重试），将 `api_port` 流量轮询分发至 3 个宿主机 `oma-server` 实例。`set-runtime` 复用健康栈并在 Caddyfile 变更时优先 `caddy reload` 热更新（失败回退重建容器），否则 `compose
 up -d` 协调重建；teardown 用 `compose down -v` 连数据卷删除；孤儿清理
   按 compose 项目名执行，不依赖原 worktree。未绑定 worktree 继续使用根目录
   共享 compose 拓扑。
@@ -556,9 +577,8 @@ providers → complete`，每阶段先落盘 `state.json` 再进入下一阶段�
   实际数据库状态对齐，不产生重复用户、workspace 或 API key。
 - 固定密钥：按 `fixed_secrets_dir` 原子复制到 `.run/generated/secrets/`
   （目录 0700、文件 0600）；内容一致跳过、不一致报错、同源同文件仅校验。
-- 生成的服务配置：`.run/generated/config.yaml` 从基底 `.run/config.yaml`
-  派生，路径字段一律写绝对路径；`server.diagnostics_addr` 若配置则派生为
-  后端端口 +1；`code_session` 三个密钥文件指向复制后的固定密钥与
+- 生成的服务配置：`.run/generated/config.yaml` 与 `.run/generated/config.server-{1..3}.yaml` 从基底 `.run/config.yaml`
+  派生，路径字段一律写绝对路径；外部回调地址（`code_session.sandbox_api_base_url`、`tunnel.public_base_url`）统一指向 Caddy LB 的 `api_port`，各实例 `server.addr` 分别绑定各自 `api_server_ports`；多副本未显式指定 `database.max_conns` 时默认写入 `20`，实例 2、3 设置 `database.auto_migrate: false`（若配置了 `diagnostics_addr` 或 `session_ports.internal_*` 也按实例隔离端口）；`code_session` 三个密钥文件指向复制后的固定密钥与
   Brain claim token。重启入口只消费该配置，不做端口推导。
 - seed 兼容：生成的配置覆写组织、默认 workspace 和用户信息，并显式设置
   `bootstrap.seed_api_keys: []`。四个客户端 key 都由初始化创建，普通启动
@@ -645,3 +665,30 @@ Compose 返回成功后，在同一栈锁内按项目标签重新列出全部容
 普通单测使用模拟 Docker 覆盖全部 profile 参数、容器/卷/网络单独或同时残留、资源列表失败、Compose 报告项目不存在但仍有资源，以及失败保留状态后重试成功。该测试不删除真实开发环境资源。
 
 同一次初始化流程中，组织缺失恢复完成身份预留及 state/credentials 持久化后，后续身份准备阶段复用该结果，不重复写入这两个文件。失败的准备不会标记完成，允许重试。此状态只存在于本次运行，不跨进程缓存。
+
+## 面向外部验证的进程外故障注入控制面（`dev-ctl`）
+
+外部黑盒验收套件（如 `oma-verify`）不读取 OMA 内部数据库或源码，也不依赖挂在被测 `oma-server` 上的管理 HTTP 路由（避免杀死后端后控制面不可达或污染生产 API 边界），统一通过本地进程外 CLI `just dev-ctl ...`（底层为 `cmd/dev-init ctl`，支持 `--worktree /absolute/path` 与 `--json` 纯 JSON 输出，不暴露任何密钥）操作指定绑定环境。
+
+```mermaid
+flowchart TD
+    V["oma-verify / 外部验证器"] -->|"just dev-ctl ... --worktree PATH --json"| CTL["dev-init ctl\n(校验 env.json + 注册表归属)"]
+    CTL -->|"ps + lsof cwd 校验 + /readyz"| SRV["oma-server 1..3\n(kill / stop / start / restart)"]
+    CTL -->|"worker-1..3.json + Herdr pane"| WRK["oma-harness-worker 1..3 / oma-brain\n(按副本或 --session 定位)"]
+    CTL -->|"强制 e2b-envd-<env>-* 前缀 + E2B DELETE"| SBX["Sandbox 容器\n(list / kill / pause / unpause)"]
+    CTL -->|"docker compose -p oma-<env>"| INF["基础设施组件\n(caddy / e2b-local / nats / redis / minio / postgres)"]
+```
+
+### 控制原语与多副本语义
+
+| 命令 | 定位参数 | 核心行为与边界 |
+| --- | --- | --- |
+| `dev-ctl status` | `[--worktree PATH] [--json]` | 汇总 LB 健康状态、3 个 `oma-server` 副本（PID、端口、Herdr pane、`/readyz`）、3 个 `oma-harness-worker`（或 `oma-brain`）副本（PID、launcher PID、活跃 `active_loops` / `active_mcp_calls` / `active_sessions`）及本环境沙箱容器（关联 `session_id` / `work_id`） |
+| `dev-ctl server <kill\|stop\|start\|restart>` | `1\|2\|3\|all`、`--instance`、`--port`、`--pid`、`--all` | `kill` 默认 `SIGKILL`（支持 `--signal TERM`），仅终止目标副本并保留 Caddy LB 在线以验证其余副本无感接管；`stop` 发送 `SIGTERM` 优雅排空；`start`/`restart` 支持 `--reuse-build` 并轮询目标副本 `/readyz` 与 LB 健康就绪 |
+| `dev-ctl worker <kill\|stop\|start\|restart>` | `1\|2\|3\|all`、`--instance`、`--session <sesn_id>`、`--pid`、`--all` | `kill`（别名 `crash`）先终止对应副本的 `restart-harness.sh` 守护进程以阻止 `trap TERM` 优雅排空或 `while` 循环自动重拉，再立即对 Worker 进程发送 `SIGKILL`，使该副本保持 `stopped` 直至显式 `start`/`restart`；`--session` 通过原子状态文件 `.run/generated/ctl/worker-<1..3>.json`（兜底读取 Herdr 分屏日志）精准定位当前持有该会话模型回合或异步 MCP 调用的副本 |
+| `dev-ctl sandbox <list\|kill\|pause\|unpause>` | `<sbx_id>\|all`、`--sandbox`、`--session <sesn_id>`、`--all` | 严格限制容器名前缀为 `e2b-envd-<env_name>-`；`kill` 默认同步调用本环境 `e2b-local` `DELETE /sandboxes/{id}` 并执行 `docker rm -f`（触发后端 `ErrSandboxNotFound` 重建路径），传入 `--container-only` 时仅对容器执行 `docker kill` 以模拟容器异常退出；`pause`/`unpause` 模拟沙箱挂起与恢复 |
+| `dev-ctl infra <stop\|start\|restart\|kill> <service>` | `caddy`、`e2b-local`、`nats`、`nats-2`、`nats-3`、`redis`、`minio`、`postgres` | 仅作用于 `docker compose -p oma-<env_name>` 栈内的白名单基础设施容器 |
+
+### Herdr 分屏与无头守护兼容
+
+`start` 与 `restart` 优先检测目标 worktree 在 Herdr 中是否已有对应的空闲服务分屏（如 `oma-server-2`、`oma-harness-2`）：若分屏存在且处于空闲 shell，则直接在该分屏内拉起服务以保持终端视图一致；若分屏不存在或处于非 Herdr 无头环境，则通过 `Setsid` 脱离终端后台运行并将日志写入 `.run/generated/ctl/<service>.log`。所有信号发送前均二次校验目标 PID 的可执行命令与 `lsof` 工作目录归属，拒绝触碰其他 worktree 的进程与容器。

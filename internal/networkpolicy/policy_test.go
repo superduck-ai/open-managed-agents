@@ -468,3 +468,31 @@ func TestAuthorizeHTTPSUnrestrictedWhenNetworkingAbsent(t *testing.T) {
 		}
 	}
 }
+
+func TestAuthorizeNamedMCPURLBindsToDeclaredServer(t *testing.T) {
+	policy, err := ParseMCPProxyPolicy(
+		[]byte(`{"type":"cloud","networking":{"type":"limited","allow_mcp_servers":true}}`),
+		[]byte(`{"mcp_servers":[
+			{"name":"alpha","type":"url","url":"https://alpha.example/mcp?tenant=1"},
+			{"name":"beta","type":"url","url":"https://beta.example/mcp?tenant=2"}
+		]}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec := policy.AuthorizeNamedMCPURL("alpha", "https://ALPHA.example/mcp?tenant=1"); !dec.Allow {
+		t.Fatalf("expected declared server URL allowed, got %+v", dec)
+	}
+	for _, tc := range []struct {
+		server string
+		target string
+	}{
+		{"alpha", "https://beta.example/mcp?tenant=2"},
+		{"alpha", "https://alpha.example/mcp?tenant=1&sessionid=legacy"},
+		{"unknown", "https://alpha.example/mcp?tenant=1"},
+	} {
+		if dec := policy.AuthorizeNamedMCPURL(tc.server, tc.target); dec.Allow {
+			t.Fatalf("AuthorizeNamedMCPURL(%q, %q) unexpectedly allowed: %+v", tc.server, tc.target, dec)
+		}
+	}
+}

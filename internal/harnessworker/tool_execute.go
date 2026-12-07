@@ -130,11 +130,25 @@ func (q *Queue) ConsumeSandboxToolExecutions(ctx context.Context, logger *slog.L
 		return
 	}
 	consumePullPool(ctx, q.toolExecuteSandbox, toolExecuteConcurrency, toolExecuteFetchWait, logging.LoggerOrDefault(logger), "harness tool execute fetch failed", func(ctx context.Context, logger *slog.Logger, message jetstream.Msg) {
+		processToolExecuteMessage(ctx, logger, message, func(ctx context.Context, exec db.HarnessToolExecution, _ func()) codesessions.HarnessToolEventDecision {
+			return handle(ctx, exec)
+		})
+	})
+}
+
+func (q *Queue) ConsumeMCPToolExecutions(ctx context.Context, concurrency int, logger *slog.Logger, handle func(context.Context, db.HarnessToolExecution, func()) codesessions.HarnessToolEventDecision) {
+	if q == nil || q.toolExecuteMCP == nil || handle == nil {
+		return
+	}
+	if concurrency <= 0 {
+		concurrency = toolExecuteConcurrency
+	}
+	consumePullPool(ctx, q.toolExecuteMCP, concurrency, toolExecuteFetchWait, logging.LoggerOrDefault(logger), "harness mcp tool execute fetch failed", func(ctx context.Context, logger *slog.Logger, message jetstream.Msg) {
 		processToolExecuteMessage(ctx, logger, message, handle)
 	})
 }
 
-func processToolExecuteMessage(ctx context.Context, logger *slog.Logger, message jetstream.Msg, handle func(context.Context, db.HarnessToolExecution) codesessions.HarnessToolEventDecision) {
+func processToolExecuteMessage(ctx context.Context, logger *slog.Logger, message jetstream.Msg, handle func(context.Context, db.HarnessToolExecution, func()) codesessions.HarnessToolEventDecision) {
 	envelope, err := decodeToolExecute(message.Data())
 	if err != nil {
 		logger.WarnContext(ctx, "invalid harness tool execute dropped", "subject", message.Subject(), "error", err)
@@ -143,7 +157,29 @@ func processToolExecuteMessage(ctx context.Context, logger *slog.Logger, message
 		}
 		return
 	}
-	decision := handle(ctx, envelope.execution())
+	acked := false
+	ackNow := func() {
+		if acked {
+			return
+		}
+		acked = true
+		ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), toolEventAckTimeout)
+		defer cancel()
+		if ackErr := message.DoubleAck(ackCtx); ackErr != nil {
+			logger.WarnContext(ctx, "ack harness tool execute failed",
+				"pool", envelope.Pool,
+				"session_uuid", envelope.SessionUUID,
+				"thread_uuid", envelope.ThreadUUID,
+				"turn_id", envelope.TurnUUID,
+				"tool_uuid", envelope.ToolUUID,
+				"error", ackErr,
+			)
+		}
+	}
+	decision := handle(ctx, envelope.execution(), ackNow)
+	if acked {
+		return
+	}
 	settleToolMessage(ctx, logger, message, decision, "ack harness tool execute failed", "nak harness tool execute failed",
 		"pool", envelope.Pool,
 		"session_uuid", envelope.SessionUUID,

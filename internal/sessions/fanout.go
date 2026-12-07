@@ -16,6 +16,8 @@ type sessionEventsFanout struct {
 }
 
 type sessionStreamEvent struct {
+	WriteID           int64           `json:"write_id,omitempty"`
+	ThreadSeq         int64           `json:"thread_seq,omitempty"`
 	ExternalID        string          `json:"external_id"`
 	WorkspaceUUID     string          `json:"workspace_uuid"`
 	SessionExternalID string          `json:"session_id"`
@@ -140,6 +142,8 @@ func (h *Handler) resetFanout(_ context.Context, sessionID string) {
 
 func sessionStreamEventFrom(event db.SessionEvent) sessionStreamEvent {
 	return sessionStreamEvent{
+		WriteID:           event.WriteID,
+		ThreadSeq:         event.ThreadSeq,
 		ExternalID:        event.ExternalID,
 		WorkspaceUUID:     event.WorkspaceUUID,
 		SessionExternalID: event.SessionExternalID,

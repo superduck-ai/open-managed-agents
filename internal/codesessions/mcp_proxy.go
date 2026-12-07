@@ -16,6 +16,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpnames"
 	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/tunnels"
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 
@@ -36,12 +37,8 @@ type mcpProxyTransportWrapper func(context.Context, SessionCredentialClaims, *ur
 func (h *Handler) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(mcpNotForwardedHeader, "true")
 	codeSessionID := chi.URLParam(r, "code_session_id")
-	claims, _, ok := h.authorizeRuntimeSession(w, r)
+	claims, forcedThreadID, boundServerName, ok := h.authorizeMCPProxySession(w, r, codeSessionID)
 	if !ok {
-		return
-	}
-	if codeSessionID == "" || claims.SessionID != codeSessionID {
-		httpapi.WriteError(w, r, httpapi.NewError(http.StatusUnauthorized, "authentication_error", "Invalid code session token"))
 		return
 	}
 	if !mcpProxyMethodAllowed(r.Method) {
@@ -53,13 +50,17 @@ func (h *Handler) handleMCPProxy(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", err.Error()))
 		return
 	}
+	threadID := strings.TrimSpace(r.Header.Get(runtimeThreadHeader))
+	if forcedThreadID != nil {
+		threadID = *forcedThreadID
+	}
 	identity := upstreamProxyIdentity{
 		codeSessionExternalID: claims.SessionID,
-		sessionThreadID:       strings.TrimSpace(r.Header.Get(runtimeThreadHeader)),
+		sessionThreadID:       threadID,
 		organizationUUID:      claims.OrganizationUUID,
 		workspaceUUID:         claims.WorkspaceUUID,
 	}
-	if !h.authorizeMCPProxyTarget(r.Context(), identity, target, rawTarget) {
+	if !h.authorizeMCPProxyServerTarget(r.Context(), identity, boundServerName, target, rawTarget) {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusForbidden, "permission_error", "MCP upstream is not allowed"))
 		return
 	}
@@ -74,7 +75,7 @@ func (h *Handler) handleNamedMCPProxy(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusNotFound, "not_found_error", "Not found"))
 		return
 	}
-	claims, ok := h.authenticateMCPProxyRequest(w, r, codeSessionID)
+	claims, forcedThreadID, ok := h.authorizeNamedMCPProxySession(w, r, codeSessionID, serverName)
 	if !ok {
 		return
 	}
@@ -82,9 +83,13 @@ func (h *Handler) handleNamedMCPProxy(w http.ResponseWriter, r *http.Request) {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusMethodNotAllowed, "invalid_request_error", "MCP proxy only supports GET, POST, and DELETE"))
 		return
 	}
+	threadID := strings.TrimSpace(r.Header.Get(runtimeThreadHeader))
+	if forcedThreadID != nil {
+		threadID = *forcedThreadID
+	}
 	identity := upstreamProxyIdentity{
 		codeSessionExternalID: claims.SessionID,
-		sessionThreadID:       strings.TrimSpace(r.Header.Get(runtimeThreadHeader)),
+		sessionThreadID:       threadID,
 		organizationUUID:      claims.OrganizationUUID,
 		workspaceUUID:         claims.WorkspaceUUID,
 	}
@@ -251,7 +256,7 @@ func (h *Handler) namedTargetIsTunnel(target *url.URL) bool {
 
 func sanitizedMCPProxyHeaders(source http.Header) http.Header {
 	headers := source.Clone()
-	for _, name := range []string{"Authorization", "X-Api-Key", "Proxy-Authorization", "Proxy-Connection", runtimeThreadHeader} {
+	for _, name := range []string{"Authorization", "X-Api-Key", "Proxy-Authorization", "Proxy-Connection", runtimeThreadHeader, sessioncontract.HeaderHarnessMCPCallID} {
 		headers.Del(name)
 	}
 	return headers
@@ -398,12 +403,16 @@ func writeCapturedMCPDiscovery(
 }
 
 func (h *Handler) authorizeMCPProxyTarget(ctx context.Context, identity upstreamProxyIdentity, target *url.URL, rawTarget string) bool {
+	return h.authorizeMCPProxyServerTarget(ctx, identity, "", target, rawTarget)
+}
+
+func (h *Handler) authorizeMCPProxyServerTarget(ctx context.Context, identity upstreamProxyIdentity, serverName string, target *url.URL, rawTarget string) bool {
 	policyContext, err := h.loadMCPPolicyContext(ctx, identity)
 	if err != nil {
 		h.logMCPProxyPolicyUnavailable(ctx, identity, err)
 		return false
 	}
-	return h.authorizeLoadedMCPProxyTarget(ctx, policyContext, identity, target, rawTarget)
+	return h.authorizeLoadedMCPProxyServerTarget(ctx, policyContext, identity, serverName, target, rawTarget)
 }
 
 func (h *Handler) logMCPProxyPolicyUnavailable(ctx context.Context, identity upstreamProxyIdentity, err error) {
@@ -411,7 +420,11 @@ func (h *Handler) logMCPProxyPolicyUnavailable(ctx context.Context, identity ups
 }
 
 func (h *Handler) authorizeLoadedMCPProxyTarget(ctx context.Context, policyContext mcpProxyPolicyContext, identity upstreamProxyIdentity, target *url.URL, rawTarget string) bool {
-	decision := policyContext.policy.AuthorizeMCPURL(rawTarget)
+	return h.authorizeLoadedMCPProxyServerTarget(ctx, policyContext, identity, "", target, rawTarget)
+}
+
+func (h *Handler) authorizeLoadedMCPProxyServerTarget(ctx context.Context, policyContext mcpProxyPolicyContext, identity upstreamProxyIdentity, serverName string, _ *url.URL, rawTarget string) bool {
+	decision := policyContext.policy.AuthorizeNamedMCPURL(serverName, rawTarget)
 	if !decision.Allow {
 		h.logger.WarnContext(ctx, "MCP proxy policy denied", "organization_uuid", policyContext.organizationUUID, "workspace_uuid", policyContext.workspaceUUID, "environment_id", policyContext.environmentExternalID, "code_session_id", identity.codeSessionExternalID, "reason", string(decision.Reason), "host", decision.Host)
 		return false
@@ -420,14 +433,19 @@ func (h *Handler) authorizeLoadedMCPProxyTarget(ctx context.Context, policyConte
 	return true
 }
 
-func (h *Handler) serveMCPProxy(w http.ResponseWriter, r *http.Request, target *url.URL, codeSessionID string, claims SessionCredentialClaims) {
+func (h *Handler) mcpUpstreamTransport(ctx context.Context, claims SessionCredentialClaims, target *url.URL) http.RoundTripper {
 	transport := h.mcpProxyTransport
 	if transport == nil {
 		transport = newMCPProxyTransport(h.cfg.CodeSession.UpstreamProxyDisableSSRFProtection)
 	}
 	if h.wrapMCPVaultTransport != nil {
-		transport = h.wrapMCPVaultTransport(r.Context(), claims, target, transport)
+		transport = h.wrapMCPVaultTransport(ctx, claims, target, transport)
 	}
+	return transport
+}
+
+func (h *Handler) serveMCPProxy(w http.ResponseWriter, r *http.Request, target *url.URL, codeSessionID string, claims SessionCredentialClaims) {
+	transport := h.mcpUpstreamTransport(r.Context(), claims, target)
 	var connected atomic.Bool
 	proxy := &httputil.ReverseProxy{
 		Transport:     transport,
@@ -443,6 +461,7 @@ func (h *Handler) serveMCPProxy(w http.ResponseWriter, r *http.Request, target *
 			response.Header.Del(mcpNotForwardedHeader)
 			if strings.HasPrefix(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
 				response.Header.Set("X-Accel-Buffering", "no")
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 			}
 			return nil
 		},
@@ -520,6 +539,39 @@ func newMCPProxyTransport(disableSSRFProtection bool) http.RoundTripper {
 		return dialer.DialContext(ctx, "tcp", resolved)
 	}
 	return transport
+}
+
+func (h *Handler) authorizeMCPProxySession(w http.ResponseWriter, r *http.Request, codeSessionID string) (SessionCredentialClaims, *string, string, bool) {
+	if claims, cred, handled, err := h.authenticateHarnessMCPWorkerProxy(r, codeSessionID); handled {
+		if err != nil || cred.ServerName == "" {
+			httpapi.WriteError(w, r, httpapi.NewError(http.StatusUnauthorized, "authentication_error", "Invalid code session token"))
+			return SessionCredentialClaims{}, nil, "", false
+		}
+		thread := cred.ThreadExternalID
+		return claims, &thread, cred.ServerName, true
+	}
+	claims, _, ok := h.authorizeRuntimeSession(w, r)
+	if !ok {
+		return SessionCredentialClaims{}, nil, "", false
+	}
+	if codeSessionID == "" || claims.SessionID != codeSessionID {
+		httpapi.WriteError(w, r, httpapi.NewError(http.StatusUnauthorized, "authentication_error", "Invalid code session token"))
+		return SessionCredentialClaims{}, nil, "", false
+	}
+	return claims, nil, "", true
+}
+
+func (h *Handler) authorizeNamedMCPProxySession(w http.ResponseWriter, r *http.Request, codeSessionID, serverName string) (SessionCredentialClaims, *string, bool) {
+	if claims, cred, handled, err := h.authenticateHarnessMCPWorkerProxy(r, codeSessionID); handled {
+		if err != nil || (cred.ServerName != "" && cred.ServerName != serverName) {
+			httpapi.WriteError(w, r, httpapi.NewError(http.StatusUnauthorized, "authentication_error", "Invalid MCP proxy token"))
+			return SessionCredentialClaims{}, nil, false
+		}
+		thread := cred.ThreadExternalID
+		return claims, &thread, true
+	}
+	claims, ok := h.authenticateMCPProxyRequest(w, r, codeSessionID)
+	return claims, nil, ok
 }
 
 func traceConnection(request *http.Request, connected *atomic.Bool) *http.Request {

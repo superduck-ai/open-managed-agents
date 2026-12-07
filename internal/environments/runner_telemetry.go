@@ -17,6 +17,7 @@ const (
 	runnerTriggerStaleRecovery = "stale_recovery"
 	runnerTriggerLazyMCP       = "lazy_mcp"
 	runnerTriggerPrewarm       = "prewarm"
+	runnerTriggerSyncCreate    = "sync_create"
 )
 
 type runnerInstruments struct {

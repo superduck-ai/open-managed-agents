@@ -6,8 +6,9 @@ START_TIMEOUT_MS="${HERDR_DEV_START_TIMEOUT_MS:-180000}"
 
 run_service() {
   local recipe="$1" ready="$2" marker="$3" line announced=0
+  shift 3
   cd "$REPO_ROOT"
-  just "$recipe" 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do
+  just "$recipe" "$@" 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do
     printf '%s\n' "$line"
     if [[ "$announced" -eq 0 && "$line" == *"$ready"* ]]; then
       printf 'OMA_READY_%s\n' "$marker"
@@ -17,9 +18,13 @@ run_service() {
 }
 
 if [[ "${1:-}" == --service ]]; then
-  [[ "$#" -eq 4 ]] || exit 2
-  case "$2" in
-    restart-server|restart-brain|restart-harness|restart-web) run_service "$2" "$3" "$4" ;;
+  [[ "$#" -ge 4 ]] || exit 2
+  recipe="$2"
+  ready="$3"
+  marker="$4"
+  shift 4
+  case "$recipe" in
+    restart-server|restart-brain|restart-harness|restart-web) run_service "$recipe" "$ready" "$marker" "$@" ;;
     *) exit 2 ;;
   esac
   exit
@@ -57,7 +62,7 @@ find_service_panes() {
     const root = process.argv[1];
     const owns = cwd => Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--show-toplevel"]).stdout.toString().trim() === root;
     const names = ["oma-server", "oma-brain", "oma-harness", "harness-status", "web"];
-    const isService = label => names.includes(label) || /^oma-harness-\d+$/.test(label);
+    const isService = label => names.includes(label) || /^oma-(?:server|harness)-\d+$/.test(label);
     for (const pane of result.panes) {
       const cwd = pane.foreground_cwd ?? pane.cwd;
       if (isService(pane.label) && cwd && owns(cwd)) {
@@ -168,9 +173,13 @@ start_pane() {
 }
 
 start_service() {
-  local pane="$1" name="$2" recipe="$3" ready="$4" command marker
+  local pane="$1" name="$2" recipe="$3" ready="$4" command marker arg
+  shift 4
   marker="$(bun -e 'console.log(crypto.randomUUID())')"
   printf -v command 'bash %q --service %q %q %q' "$REPO_ROOT/scripts/restart-dev.sh" "$recipe" "$ready" "$marker"
+  for arg in "$@"; do
+    printf -v command '%s %q' "$command" "$arg"
+  done
   start_pane "$pane" "$name" "$recipe" "$command" "OMA_READY_$marker"
 }
 
@@ -207,7 +216,7 @@ done <<< "$OLD_PANES"
 while IFS='|' read -r OLD_PANE OLD_LABEL; do
   [[ -n "$OLD_PANE" ]] || continue
   case "$OLD_LABEL" in
-    oma-server) OLD_RECIPE=restart-server ;;
+    oma-server|oma-server-*) OLD_RECIPE=restart-server ;;
     oma-brain) OLD_RECIPE=restart-brain ;;
     oma-harness|oma-harness-*) OLD_RECIPE=restart-harness ;;
     harness-status) OLD_RECIPE=harness-status ;;
@@ -232,10 +241,31 @@ IFS='|' read -r SERVICE_TAB SERVER_PANE <<< "$SERVICE_LAYOUT"
 WORKER_PANE="$(herdr pane split "$SERVER_PANE" --direction right --cwd "$REPO_ROOT" --no-focus | pane_id)"
 WEB_PANE="$(herdr pane split "$WORKER_PANE" --direction down --cwd "$REPO_ROOT" --no-focus | pane_id)"
 
-herdr pane rename "$SERVER_PANE" oma-server >/dev/null
 herdr pane rename "$WEB_PANE" web >/dev/null
 
-start_service "$SERVER_PANE" oma-server restart-server "claude api server listening"
+SERVER_PANES=("$SERVER_PANE")
+SERVER_SUMMARY=
+if [[ -f "$REPO_ROOT/.run/env.json" ]]; then
+  SERVER_PANES+=("$(herdr pane split "$SERVER_PANE" --direction down --ratio 0.33 --cwd "$REPO_ROOT" --no-focus | pane_id)")
+  SERVER_PANES+=("$(herdr pane split "${SERVER_PANES[1]}" --direction down --ratio 0.5 --cwd "$REPO_ROOT" --no-focus | pane_id)")
+  for i in "${!SERVER_PANES[@]}"; do
+    pane="${SERVER_PANES[$i]}"
+    idx=$((i + 1))
+    label="oma-server-$idx"
+    herdr pane rename "$pane" "$label" >/dev/null
+    if [[ "$idx" -eq 1 ]]; then
+      start_service "$pane" "$label" restart-server "claude api server listening" 1 --cluster-init
+    else
+      start_service "$pane" "$label" restart-server "claude api server listening" "$idx" --reuse-build
+    fi
+    SERVER_SUMMARY="${SERVER_SUMMARY:+$SERVER_SUMMARY }$label=$pane"
+  done
+else
+  herdr pane rename "$SERVER_PANE" oma-server >/dev/null
+  start_service "$SERVER_PANE" oma-server restart-server "claude api server listening"
+  SERVER_SUMMARY="oma-server=$SERVER_PANE"
+fi
+
 WORKER_RECIPE="$(bash "$REPO_ROOT/scripts/restart-harness.sh" --recipe)"
 WORKER_PANES=("$WORKER_PANE")
 WORKER_SUMMARY=
@@ -250,9 +280,14 @@ case "$WORKER_RECIPE" in
     WORKER_PANES+=("$(herdr pane split "${WORKER_PANES[1]}" --direction down --ratio 0.5 --cwd "$REPO_ROOT" --no-focus | pane_id)")
     for i in "${!WORKER_PANES[@]}"; do
       pane="${WORKER_PANES[$i]}"
-      label="oma-harness-$((i + 1))"
+      idx=$((i + 1))
+      label="oma-harness-$idx"
       herdr pane rename "$pane" "$label" >/dev/null
-      start_service "$pane" "$label" restart-harness "harness worker ready"
+      if [[ "$idx" -eq 1 ]]; then
+        start_service "$pane" "$label" restart-harness "harness worker ready" 1
+      else
+        start_service "$pane" "$label" restart-harness "harness worker ready" "$idx" --reuse-build
+      fi
       WORKER_SUMMARY="${WORKER_SUMMARY:+$WORKER_SUMMARY }$label=$pane"
     done
     ;;
@@ -262,7 +297,12 @@ start_service "$WEB_PANE" web restart-web "Local:"
 
 STATUS_PANE=
 if [[ "$WORKER_RECIPE" == restart-harness ]]; then
-  STATUS_PANE="$(herdr pane split "$SERVER_PANE" --direction down --ratio 0.72 --cwd "$REPO_ROOT" --no-focus | pane_id)"
+  LAST_SERVER_PANE="${SERVER_PANES[$((${#SERVER_PANES[@]} - 1))]}"
+  STATUS_RATIO=0.72
+  if [[ "${#SERVER_PANES[@]}" -gt 1 ]]; then
+    STATUS_RATIO=0.55
+  fi
+  STATUS_PANE="$(herdr pane split "$LAST_SERVER_PANE" --direction down --ratio "$STATUS_RATIO" --cwd "$REPO_ROOT" --no-focus | pane_id)"
   herdr pane rename "$STATUS_PANE" harness-status >/dev/null
   printf -v STATUS_COMMAND 'bun %q' "$REPO_ROOT/scripts/harness-status.ts"
   for pane in "${WORKER_PANES[@]}"; do
@@ -274,5 +314,5 @@ fi
 
 herdr tab focus "$SERVICE_TAB" >/dev/null
 
-echo "OMA services ready: server=$SERVER_PANE $WORKER_SUMMARY web=$WEB_PANE${STATUS_PANE:+ harness-status=$STATUS_PANE}"
+echo "OMA services ready: $SERVER_SUMMARY $WORKER_SUMMARY web=$WEB_PANE${STATUS_PANE:+ harness-status=$STATUS_PANE}"
 print_access_urls

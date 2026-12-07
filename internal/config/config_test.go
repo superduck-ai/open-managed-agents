@@ -856,6 +856,33 @@ func TestLoadE2BSandboxTimeoutDefault(t *testing.T) {
 	}
 }
 
+func TestLoadDatabaseMaxConnsAndRunnerConcurrency(t *testing.T) {
+	prepareLoadTest(t)
+
+	cfg, err := loadConfigTestYAML(t, "")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Database.MaxConns != DefaultDatabaseMaxConns {
+		t.Fatalf("Database.MaxConns = %d, want %d", cfg.Database.MaxConns, DefaultDatabaseMaxConns)
+	}
+	if cfg.EnvironmentRunner.Concurrency != 4 {
+		t.Fatalf("EnvironmentRunner.Concurrency = %d, want 4", cfg.EnvironmentRunner.Concurrency)
+	}
+
+	custom, err := loadConfigTestYAML(t, "database:\n  max_conns: 45\nenvironment_runner:\n  concurrency: 6\n")
+	if err != nil {
+		t.Fatalf("Load(custom) error = %v", err)
+	}
+	if custom.Database.MaxConns != 45 || custom.EnvironmentRunner.Concurrency != 6 {
+		t.Fatalf("custom max_conns=%d concurrency=%d, want 45/6", custom.Database.MaxConns, custom.EnvironmentRunner.Concurrency)
+	}
+
+	if _, err := loadConfigTestYAML(t, "database:\n  max_conns: 0\n"); err == nil {
+		t.Fatal("expected error for database.max_conns = 0")
+	}
+}
+
 func TestLoadDatabaseAutoMigrateDefaultDevelopment(t *testing.T) {
 	prepareLoadTest(t)
 

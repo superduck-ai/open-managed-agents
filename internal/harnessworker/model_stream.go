@@ -34,6 +34,7 @@ type modelFactsTransport struct {
 }
 
 type modelFactsBody struct {
+	ctx context.Context
 	io.ReadCloser
 	tail bytes.Buffer
 }
@@ -48,16 +49,33 @@ func (b *modelFactsBody) Read(data []byte) (int, error) {
 	return n, err
 }
 
+func (b *modelFactsBody) Close() error {
+	if b.ctx != nil && b.ctx.Err() == nil {
+		var scratch [4096]byte
+		remaining := 64 << 10
+		for remaining > 0 {
+			n, err := b.Read(scratch[:min(len(scratch), remaining)])
+			remaining -= n
+			if err != nil {
+				break
+			}
+		}
+	}
+	return b.ReadCloser.Close()
+}
+
 func (t *modelFactsTransport) RoundTrip(request *http.Request) (*http.Response, error) {
 	request = request.Clone(request.Context())
 	request.Header.Set(sessioncontract.HarnessModelStreamHeader, t.key)
 	response, err := t.base.RoundTrip(request)
 	if err == nil {
-		t.body = &modelFactsBody{ReadCloser: response.Body}
+		t.body = &modelFactsBody{ctx: request.Context(), ReadCloser: response.Body}
 		response.Body = t.body
-		if err := t.open(); err != nil {
-			_ = response.Body.Close()
-			return nil, err
+		if response.StatusCode < http.StatusBadRequest || response.Header.Get("Request-Id") != "" {
+			if err := t.open(); err != nil {
+				_ = response.Body.Close()
+				return nil, err
+			}
 		}
 	}
 	return response, err
@@ -97,22 +115,41 @@ type workerModelBlock struct {
 	text     strings.Builder
 }
 
+type workerBlockKey struct {
+	id       string
+	thinking bool
+}
+
 type workerModelStream struct {
 	encoder *json.Encoder
 	blocks  map[int]*workerModelBlock
+	keys    map[workerBlockKey]*workerModelBlock
 }
 
 func (s *workerModelStream) observe(kind, id, delta string) error {
-	index, err := strconv.Atoi(id)
-	if err != nil || index < 0 || index >= 4096 {
+	rawIndex, err := strconv.Atoi(id)
+	if err != nil || rawIndex < 0 || rawIndex >= 4096 {
 		return errors.New("model stream has an invalid block index")
 	}
-	block := s.blocks[index]
-	if block == nil {
-		block = &workerModelBlock{index: index, thinking: kind != codesessions.HarnessTextDelta}
-		s.blocks[index] = block
+	thinking := kind != codesessions.HarnessTextDelta
+	if s.keys == nil {
+		s.keys = make(map[workerBlockKey]*workerModelBlock)
 	}
-	frame := codesessions.HarnessModelFrame{Type: kind, Index: index}
+	key := workerBlockKey{id: id, thinking: thinking}
+	block := s.keys[key]
+	if block == nil {
+		index := rawIndex
+		for s.blocks[index] != nil {
+			index++
+			if index >= 4096 {
+				return errors.New("model stream has an invalid block index")
+			}
+		}
+		block = &workerModelBlock{index: index, thinking: thinking}
+		s.blocks[index] = block
+		s.keys[key] = block
+	}
+	frame := codesessions.HarnessModelFrame{Type: kind, Index: block.index}
 	if kind == codesessions.HarnessTextDelta {
 		block.text.WriteString(delta)
 		frame.Text = delta
@@ -158,6 +195,11 @@ type workerEventStream struct {
 	done         chan error
 	cancelEvents context.CancelFunc
 	stopAfter    func() bool
+	isOpened     bool
+}
+
+func (e *workerEventStream) opened() bool {
+	return e.isOpened
 }
 
 func (w *Worker) startModelEventStream(ctx context.Context, claim db.HarnessTurnClaim, token string) *workerEventStream {
@@ -178,21 +220,12 @@ func (w *Worker) startModelEventStream(ctx context.Context, claim db.HarnessTurn
 		}
 	})
 	done := make(chan error, 1)
-	go func() {
-		err := w.sendModelStream(eventsCtx, claim, token, reader)
-		_ = reader.CloseWithError(err)
-		done <- err
-	}()
-	stream := workerModelStream{encoder: json.NewEncoder(writer), blocks: make(map[int]*workerModelBlock)}
-	opened := false
-	capture.open = func() error {
-		if opened {
-			return nil
-		}
-		opened = true
-		return stream.encoder.Encode(codesessions.HarnessModelFrame{Type: codesessions.HarnessModelOpen})
+	stream := workerModelStream{
+		encoder: json.NewEncoder(writer),
+		blocks:  make(map[int]*workerModelBlock),
+		keys:    make(map[workerBlockKey]*workerModelBlock),
 	}
-	return &workerEventStream{
+	eventStream := &workerEventStream{
 		client:       client,
 		capture:      capture,
 		stream:       stream,
@@ -201,12 +234,33 @@ func (w *Worker) startModelEventStream(ctx context.Context, claim db.HarnessTurn
 		cancelEvents: cancelEvents,
 		stopAfter:    stopAfter,
 	}
+	capture.open = func() error {
+		if eventStream.isOpened {
+			return nil
+		}
+		eventStream.isOpened = true
+		go func() {
+			err := w.sendModelStream(eventsCtx, claim, token, reader)
+			_ = reader.CloseWithError(err)
+			done <- err
+		}()
+		return eventStream.stream.encoder.Encode(codesessions.HarnessModelFrame{Type: codesessions.HarnessModelOpen})
+	}
+	return eventStream
 }
 
 func (e *workerEventStream) close() {
 	_ = e.writer.Close()
 	e.stopAfter()
 	e.cancelEvents()
+}
+
+func (e *workerEventStream) abort() error {
+	_ = e.writer.Close()
+	if !e.isOpened {
+		return nil
+	}
+	return <-e.done
 }
 
 func (e *workerEventStream) finishAndWait(final codesessions.HarnessModelFinal) error {
@@ -221,7 +275,7 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 
 	model, reminder, err := w.model(ctx, claim.Lease.Ref.UUID, token, config, tools, events.client)
 	if err != nil {
-		return errors.Join(err, events.writer.Close(), <-events.done)
+		return errors.Join(err, events.abort())
 	}
 	model = model.WithStreamCallbacks(fantasyadapter.StreamCallbacks{
 		OnTextDelta: func(id, text string) error {
@@ -249,7 +303,11 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 			if factsErr != nil {
 				facts = codesessions.HarnessModelFacts{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}
 			}
-			if err := errors.Join(modelErr, events.capture.open(), factsErr); err != nil {
+			var openErr error
+			if events.opened() {
+				openErr = events.capture.open()
+			}
+			if err := errors.Join(modelErr, openErr, factsErr); err != nil {
 				return cloudharness.ModelCompleted{}, err
 			}
 			if facts.ErrorType != "" {
@@ -283,7 +341,7 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 	stepErr := stepClaimedTask(ctx, task, inputs...)
 	var finishErr error
 	if !finalized {
-		if attempted && ctx.Err() == nil {
+		if attempted && events.opened() && ctx.Err() == nil {
 			if facts.ErrorType == "" {
 				facts.ErrorType = "invalid_response"
 			}
@@ -292,8 +350,7 @@ func (w *Worker) runModelStream(ctx context.Context, claim db.HarnessTurnClaim, 
 			if ctx.Err() != nil {
 				events.cancelEvents()
 			}
-			_ = events.writer.Close()
-			finishErr = <-events.done
+			finishErr = events.abort()
 		}
 	}
 	if err := errors.Join(stepErr, finishErr); err != nil {

@@ -35,23 +35,26 @@ func (h *Handler) publishDispatchableHarnessToolExecutions(ctx context.Context) 
 }
 
 func (h *Handler) replayUnsettledHarnessToolEvents(ctx context.Context) error {
-	if h == nil || h.db == nil || h.service == nil || h.service.harnessToolEventPublisher == nil {
+	if h == nil || h.db == nil || h.service == nil {
 		return nil
 	}
-	events, err := h.db.ListUnsettledHarnessSandboxToolEvents(ctx, 64)
-	if err != nil {
-		return err
-	}
 	var replayErr error
-	for _, event := range events {
-		if err := h.service.harnessToolEventPublisher(ctx, event); err != nil {
+	if h.service.harnessToolEventPublisher != nil {
+		events, err := h.db.ListUnsettledHarnessSandboxToolEvents(ctx, 64)
+		if err != nil {
 			replayErr = errors.Join(replayErr, err)
-		}
-		if ctx.Err() != nil {
-			break
+		} else {
+			for _, event := range events {
+				if err := h.service.harnessToolEventPublisher(ctx, event); err != nil {
+					replayErr = errors.Join(replayErr, err)
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
 		}
 	}
-	return replayErr
+	return errors.Join(replayErr, h.maintainHarnessMCPToolCalls(ctx))
 }
 
 func (h *Handler) RunHarnessToolExecuteConsumer(ctx context.Context) {
@@ -189,7 +192,7 @@ func (h *Handler) settleDeniedHarnessToolExecution(ctx context.Context, code db.
 		)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
-	h.notifyHarnessBatchReady(item.Turn.SessionUUID, item.Turn.EffectiveThreadUUID(), settlement)
+	h.notifyHarnessBatchReady(ctx, item.Turn.SessionUUID, item.Turn.EffectiveThreadUUID(), settlement)
 	event := db.HarnessToolEvent{
 		SessionUUID: item.Turn.SessionUUID,
 		ThreadUUID:  item.Turn.EffectiveThreadUUID(),

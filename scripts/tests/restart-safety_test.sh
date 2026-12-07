@@ -99,9 +99,30 @@ status=0
 wait "$restart_pid" || status=$?
 [[ "$status" -eq 0 ]] && [[ "$(cat "$MOCK_ROOT/ready")" == . ]]
 [[ "$(head -n 1 "$MOCK_ROOT/events")" == build ]]
-grep -q listening "$MOCK_ROOT/events"
+[[ "$(grep -c '^listening$' "$MOCK_ROOT/events")" -eq 3 ]]
 grep -q 'outside this worktree' "$fixture/output"
-echo 'backend stale foreign listener and lock handoff: passed'
+echo 'backend stale foreign listener, 3-replica startup, and lock handoff: passed'
+
+rm -f "$MOCK_ROOT/events" "$MOCK_ROOT/ready" "$MOCK_ROOT/release"
+printf '{"phase": "complete", "api_port": 40000, "api_server_ports": [40300, 40123, 40302]}\n' > "$MOCK_ROOT/.run/generated/state.json"
+bash "$MOCK_ROOT/scripts/restart-server.sh" 2 > "$fixture/single-output" 2>&1 &
+single_pid=$!
+for _ in {1..100}; do
+  [[ ! -s "$MOCK_ROOT/ready" ]] || break
+  sleep 0.05
+done
+touch "$MOCK_ROOT/release"
+status=0
+wait "$single_pid" || status=$?
+if [[ "$status" -ne 0 ]]; then
+  cat "$fixture/single-output" >&2
+  exit 1
+fi
+[[ "$status" -eq 0 ]] && [[ "$(cat "$MOCK_ROOT/ready")" == . ]]
+[[ "$(grep -c '^listening$' "$MOCK_ROOT/events")" -eq 1 ]]
+grep -q 'outside this worktree' "$fixture/single-output"
+grep -q 'Starting oma-server-2 on 127.0.0.1:40301' "$fixture/single-output"
+echo 'backend single-instance restart and port replacement: passed'
 cat > "$fixture/bin/bun" <<'MOCK'
 #!/bin/sh
 [ "$*" = 'run dev -- --host 127.0.0.1 --port 61002 --strictPort' ]

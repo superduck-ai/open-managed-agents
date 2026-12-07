@@ -84,7 +84,14 @@ func TestHarnessModelHistoryPreservesThinkingBeforeFinalEventsPostgres(t *testin
 				if event.ExternalID != expected.ExternalID || !event.ProcessedAt.Equal(expected.ProcessedAt) {
 					t.Fatalf("page %d = %s at %s, want %s at %s", i, event.ExternalID, event.ProcessedAt, expected.ExternalID, expected.ProcessedAt)
 				}
-				params.Cursor = &SessionEventPageCursor{ExternalID: event.ExternalID}
+				if event.WriteID <= 0 || event.ThreadSeq <= 0 {
+					t.Fatalf("page %d missing write_id or thread_seq: write_id=%d thread_seq=%d", i, event.WriteID, event.ThreadSeq)
+				}
+				cursor := &SessionEventPageCursor{ExternalID: event.ExternalID}
+				if test.useWriteOrder {
+					cursor.ID = event.WriteID
+				}
+				params.Cursor = cursor
 			}
 		})
 	}
@@ -116,6 +123,9 @@ func TestHarnessInputConfirmationPrecedesModelStartPostgres(t *testing.T) {
 	if err != nil || len(started) != 2 || started[0].UUID != ref.UUID || started[0].ExternalID != "sevt_harness_input" ||
 		!started[0].ProcessedAt.Equal(startedAt) || started[1].UUID != start.UUID || !started[1].ProcessedAt.Equal(startedAt) {
 		t.Fatalf("model start did not follow input confirmation: %+v, %v", started, err)
+	}
+	if started[0].ThreadSeq <= 0 || started[1].ThreadSeq != started[0].ThreadSeq+1 {
+		t.Fatalf("expected dense thread_seq across MarkInputProcessed and Insert: input=%d start=%d", started[0].ThreadSeq, started[1].ThreadSeq)
 	}
 	if _, err := store.ClaimHarnessTurn(ctx, queued, HarnessTurnDelivery{}, "queued-hash", time.Now().Add(time.Minute)); !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("queued input bypassed the active turn: %v", err)

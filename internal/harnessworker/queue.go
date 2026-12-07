@@ -18,6 +18,7 @@ const (
 	ResumesConsumerName            = "oma_harness_resumes"
 	ToolExecuteStreamName          = "OMA_HARNESS_TOOL_EXECUTE"
 	ToolExecuteSandboxConsumerName = "oma_harness_tool_execute_sandbox"
+	ToolExecuteMCPConsumerName     = "oma_harness_tool_execute_mcp"
 	ToolEventsStreamName           = "OMA_HARNESS_TOOL_EVENTS"
 	ToolEventsConsumerName         = "oma_harness_tool_events"
 	turnsSubjectPrefix             = "oma.harness.turns.v1."
@@ -29,6 +30,7 @@ const (
 	resumesWildcardSubject         = resumesSubjectPrefix + ">"
 	toolExecuteWildcardSubject     = toolExecuteSubjectPrefix + ">"
 	toolExecuteSandboxFilter       = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolSandbox + ".>"
+	toolExecuteMCPFilter           = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolMCP + ".>"
 	toolEventsTerminalFilter       = toolEventsSubjectPrefix + "*.*.*.terminal"
 	maxDeliveryMessageSize         = 1 << 20
 	maxToolEventMessageSize        = 64 << 10
@@ -40,6 +42,7 @@ type Queue struct {
 	turns              jetstream.Consumer
 	resumes            jetstream.Consumer
 	toolExecuteSandbox jetstream.Consumer
+	toolExecuteMCP     jetstream.Consumer
 	toolEvents         jetstream.Consumer
 }
 
@@ -49,12 +52,14 @@ type channelSpec struct {
 	filterSubject string
 	consumer      string
 	maxMsgSize    int32
+	ackWait       time.Duration
 }
 
 var (
 	turnsChannelSpec              = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, filterSubject: turnsWildcardSubject, consumer: TurnsConsumerName, maxMsgSize: maxDeliveryMessageSize}
 	resumesChannelSpec            = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: resumesWildcardSubject, consumer: ResumesConsumerName, maxMsgSize: maxDeliveryMessageSize}
 	toolExecuteSandboxChannelSpec = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteSandboxFilter, consumer: ToolExecuteSandboxConsumerName, maxMsgSize: maxDeliveryMessageSize}
+	toolExecuteMCPChannelSpec     = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteMCPFilter, consumer: ToolExecuteMCPConsumerName, maxMsgSize: maxDeliveryMessageSize, ackWait: 10 * time.Second}
 	toolEventsChannelSpec         = channelSpec{stream: ToolEventsStreamName, subject: toolEventsTerminalFilter, filterSubject: toolEventsTerminalFilter, consumer: ToolEventsConsumerName, maxMsgSize: maxToolEventMessageSize}
 )
 
@@ -85,6 +90,13 @@ func (q *Queue) PublishToolBatchReady(sessionUUID, threadUUID, messageID string)
 	return q.conn.Publish(ToolBatchReadySubject(sessionUUID, threadUUID, messageID), nil)
 }
 
+func (q *Queue) PublishToolDelta(sessionUUID, threadUUID, callUUID string, payload []byte) error {
+	if q == nil || q.conn == nil || !canonicalUUID(sessionUUID) || !canonicalUUID(threadUUID) || !canonicalUUID(callUUID) {
+		return nil
+	}
+	return q.conn.Publish(toolEventSubject(sessionUUID, threadUUID, callUUID, "delta"), payload)
+}
+
 func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue, error) {
 	js, err := jetstream.New(connection)
 	if err != nil {
@@ -102,6 +114,10 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
+	toolExecuteMCP, err := provisionChannel(ctx, js, toolExecuteMCPChannelSpec, replicas)
+	if err != nil {
+		return nil, err
+	}
 	toolEvents, err := provisionChannel(ctx, js, toolEventsChannelSpec, replicas)
 	if err != nil {
 		return nil, err
@@ -112,6 +128,7 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 		turns:              turns,
 		resumes:            resumes,
 		toolExecuteSandbox: toolExecuteSandbox,
+		toolExecuteMCP:     toolExecuteMCP,
 		toolEvents:         toolEvents,
 	}, nil
 }
@@ -125,9 +142,13 @@ func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelS
 	if err != nil {
 		return nil, err
 	}
+	ackWait := spec.ackWait
+	if ackWait <= 0 {
+		ackWait = 45 * time.Second
+	}
 	return js.CreateOrUpdateConsumer(ctx, spec.stream, jetstream.ConsumerConfig{
 		Durable: spec.consumer, FilterSubject: spec.filterSubject, AckPolicy: jetstream.AckExplicitPolicy,
-		AckWait: 45 * time.Second, MaxRequestBatch: 1, MaxDeliver: -1,
+		AckWait: ackWait, MaxRequestBatch: 1, MaxDeliver: -1,
 	})
 }
 
@@ -144,7 +165,11 @@ func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Queue{conn: connection, js: js, turns: turns, resumes: resumes}, nil
+	toolExecuteMCP, err := js.Consumer(ctx, ToolExecuteStreamName, ToolExecuteMCPConsumerName)
+	if err != nil {
+		return nil, err
+	}
+	return &Queue{conn: connection, js: js, turns: turns, resumes: resumes, toolExecuteMCP: toolExecuteMCP}, nil
 }
 
 func (q *Queue) PurgeSession(ctx context.Context, sessionUUID string) error {

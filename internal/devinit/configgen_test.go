@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -149,6 +150,9 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 	if cfg.E2B.APIKey == "" || cfg.E2B.Template != defaultImagePrefix+"/managed-agent-sandbox:latest" || !cfg.E2B.LocalPortLookup || cfg.E2B.LocalServiceHost != "127.0.0.1" {
 		t.Error("generated config is missing local sandbox settings")
 	}
+	if cfg.E2B.SandboxTimeout != 120*time.Second {
+		t.Errorf("E2B.SandboxTimeout = %s, want 120s", cfg.E2B.SandboxTimeout)
+	}
 	if cfg.CodeSession.SandboxAPIBaseURL != "http://host.docker.internal:40080" {
 		t.Errorf("SandboxAPIBaseURL = %q", cfg.CodeSession.SandboxAPIBaseURL)
 	}
@@ -199,6 +203,21 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 		t.Fatalf("独立提供方地址必须覆盖两个 E2B 端点并保留后端端口: api=%s sandbox=%s server=%s", overridden.E2B.APIURL, overridden.E2B.SandboxURL, overridden.Server.Addr)
 	}
 
+	explicitTimeoutPath := filepath.Join(configDir, "config-timeout.yaml")
+	if err := os.WriteFile(explicitTimeoutPath, []byte(contents+"\ne2b:\n  sandbox_timeout: 45s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := GenerateConfig(explicitTimeoutPath, layout, base, spec, state, runtime); err != nil {
+		t.Fatal(err)
+	}
+	explicitCfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicitCfg.E2B.SandboxTimeout != 45*time.Second {
+		t.Fatalf("explicit E2B.SandboxTimeout = %s, want 45s", explicitCfg.E2B.SandboxTimeout)
+	}
+
 	state.Runtime = &runtime
 	result, err := finalizeRun(t.Context(), preparedRun{repoRoot: repoRoot, binding: binding, layout: layout, base: base, spec: spec, state: state})
 	if err != nil {
@@ -206,6 +225,108 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 	}
 	if result.State.Runtime.APIPort != runtime.APIPort || result.State.Runtime.WebPort != runtime.WebPort {
 		t.Fatal("re-initialization lost listener ports")
+	}
+	if len(result.State.Runtime.APIServerPorts) != ServerReplicaCount {
+		t.Fatalf("APIServerPorts count = %d, want %d", len(result.State.Runtime.APIServerPorts), ServerReplicaCount)
+	}
+}
+
+func TestGenerateConfigProducesMultiServerConfigs(t *testing.T) {
+	repoRoot := t.TempDir()
+	configDir := filepath.Join(repoRoot, ".run")
+	if err := os.MkdirAll(configDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	basePath := filepath.Join(configDir, "config.yaml")
+	labelKeyPath := filepath.Join(configDir, "secrets", "session-port-key")
+	if err := os.MkdirAll(filepath.Dir(labelKeyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(labelKeyPath, []byte("rFF/9K42dW9xtX3zvE3rm6HzJshGCVntS62F2884M78="), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	extra := fmt.Sprintf(`
+server:
+  addr: 127.0.0.1:38080
+  diagnostics_addr: 127.0.0.1:38081
+session_ports:
+  domain_suffix: preview.localhost
+  label_key_file: %q
+  url_scheme: http
+  internal_listen_addr: 127.0.0.1:39100
+  internal_advertise_addr: 127.0.0.1:39100
+`, labelKeyPath)
+	contents := strings.Replace(minimalBaseConfig, "server:\n  addr: 127.0.0.1:38080\n", strings.TrimLeft(extra, "\n"), 1)
+	if err := os.WriteFile(basePath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONFIG_FILE", basePath)
+	base, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := EnvBinding{Name: "multi", EnvID: "7d5adf3a-9d08-4179-9cc4-8721d3e83964", Worktree: repoRoot, InitFile: "/repo/dev-init.yaml"}
+	layout, err := NewLayout(binding, repoRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestProxyKey(t, filepath.Join(layout.SecretsDir, "upstream-proxy-ca-key.pem"))
+	runtime := RuntimePorts{
+		APIPort:        40080,
+		APIServerPorts: []int{40301, 40302, 40303},
+		WebPort:        61080,
+		PGPort:         45480,
+		RedisPort:      62080,
+		NATSPort:       44280,
+		NATSPort2:      44281,
+		NATSPort3:      44282,
+		MinIOPort:      49080,
+		E2BPort:        43080,
+	}
+	spec := Spec{Version: 1, FixedSecretsDir: "/tmp", OrganizationName: "OMA Local", UserEmail: "test@oma.ai", UserName: "Local Test", UserRole: "admin"}
+	state := State{
+		EnvID:        binding.EnvID,
+		Name:         binding.Name,
+		Phase:        phaseComplete,
+		Organization: &OrganizationState{UUID: "11111111-1111-1111-1111-111111111111", Name: "OMA Local"},
+		User:         &UserState{UUID: "22222222-2222-2222-2222-222222222222", ExternalID: "user_devinit", Email: "test@oma.ai", Name: "Local Test"},
+		Workspaces:   []WorkspaceState{{Ref: "default", UUID: "33333333-3333-3333-3333-333333333333", ExternalID: "wrkspc_default", Name: "default", IsDefault: true}},
+	}
+	if err := GenerateConfig(basePath, layout, base, spec, state, runtime); err != nil {
+		t.Fatal(err)
+	}
+	for idx, wantPort := range runtime.APIServerPorts {
+		instance := idx + 1
+		t.Setenv("CONFIG_FILE", layout.ServerConfigPath(instance))
+		cfg, loadErr := config.Load()
+		if loadErr != nil {
+			t.Fatalf("load server-%d config: %v", instance, loadErr)
+		}
+		wantAddr := fmt.Sprintf("127.0.0.1:%d", wantPort)
+		if cfg.Server.Addr != wantAddr {
+			t.Fatalf("server-%d Addr = %q, want %q", instance, cfg.Server.Addr, wantAddr)
+		}
+		if cfg.CodeSession.SandboxAPIBaseURL != "http://host.docker.internal:40080" || cfg.Tunnel.PublicBaseURL != "http://127.0.0.1:40080" {
+			t.Fatalf("server-%d callbacks must target LB port 40080: sandbox=%q tunnel=%q", instance, cfg.CodeSession.SandboxAPIBaseURL, cfg.Tunnel.PublicBaseURL)
+		}
+		if cfg.Database.MaxConns != 20 {
+			t.Fatalf("server-%d Database.MaxConns = %d, want 20", instance, cfg.Database.MaxConns)
+		}
+		wantAutoMigrate := instance == 1
+		if cfg.Database.AutoMigrate != wantAutoMigrate {
+			t.Fatalf("server-%d AutoMigrate = %v, want %v", instance, cfg.Database.AutoMigrate, wantAutoMigrate)
+		}
+		wantDiag := "127.0.0.1:38081"
+		if instance > 1 {
+			wantDiag = "127.0.0.1:0"
+		}
+		if cfg.Server.DiagnosticsAddr != wantDiag {
+			t.Fatalf("server-%d DiagnosticsAddr = %q, want %q", instance, cfg.Server.DiagnosticsAddr, wantDiag)
+		}
+		wantInternal := fmt.Sprintf("127.0.0.1:%d", 39100+idx)
+		if cfg.SessionPorts.InternalListenAddr != wantInternal || cfg.SessionPorts.InternalAdvertiseAddr != wantInternal {
+			t.Fatalf("server-%d session port forwarding = %q/%q, want %q", instance, cfg.SessionPorts.InternalListenAddr, cfg.SessionPorts.InternalAdvertiseAddr, wantInternal)
+		}
 	}
 }
 

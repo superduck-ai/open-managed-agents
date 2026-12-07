@@ -23,6 +23,7 @@ const (
 
 type HarnessToolEvent struct {
 	Kind             string
+	Pool             string
 	OrganizationUUID string
 	WorkspaceUUID    string
 	SessionUUID      string
@@ -82,6 +83,7 @@ func (d *DB) ResolveHarnessToolEvent(ctx context.Context, call SandboxToolCall) 
 	}
 	return HarnessToolEvent{
 		Kind:             HarnessToolEventKindTerminal,
+		Pool:             sessioncontract.HarnessToolPoolSandbox,
 		OrganizationUUID: call.OrganizationUUID,
 		WorkspaceUUID:    call.WorkspaceUUID,
 		SessionUUID:      scope.SessionUUID,
@@ -205,6 +207,9 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 		if err != nil {
 			return err
 		}
+		if err := clampHarnessSettledEventTimesTx(ctx, executor, session, events); err != nil {
+			return err
+		}
 		stored, err := insertSessionHistoryTx(ctx, executor, session, events)
 		if err != nil {
 			return err
@@ -303,4 +308,25 @@ func advanceRunningBatchTx(ctx context.Context, executor yourbatis.Executor, map
 	return requireHarnessLease(mapper.AdvanceRunningTools(ctx, harnessResumeWaitingParams{
 		Ref: turnRef, FromState: row.State, TaskUUID: uuid.NewString(), ToolUUID: fallbackToolUUID, Kind: HarnessModelTask,
 	}))
+}
+
+func clampHarnessSettledEventTimesTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	latest, found, err := NewSessionEventMapper(executor).FindLatestProcessedAt(ctx, session.WorkspaceUUID, session.ExternalID)
+	if err != nil {
+		return err
+	}
+	floor := time.Now().UTC().Truncate(time.Microsecond)
+	if found && latest.ProcessedAt != nil && floor.Before(*latest.ProcessedAt) {
+		floor = latest.ProcessedAt.UTC().Truncate(time.Microsecond)
+	}
+	for i := range events {
+		if !events[i].ProcessedAt.IsZero() && events[i].ProcessedAt.Before(floor) {
+			events[i].ProcessedAt = floor
+			events[i].CreatedAt = floor
+		}
+	}
+	return nil
 }

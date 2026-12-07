@@ -3,6 +3,8 @@ package devinit
 import (
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 )
 
 // InfoReport is the machine-readable view of the worktree environment
@@ -87,9 +89,7 @@ func WriteInfo(report InfoReport, found bool, out io.Writer) error {
 	fmt.Fprintf(out, "api_route: %s\n", report.APIRoute)
 	fmt.Fprintf(out, "web_route: %s\n", report.WebRoute)
 	if report.Stack != nil {
-		fmt.Fprintf(out, "stack: pg=%d redis=%d nats=%d minio=%d e2b=%d api=%d web=%d\n",
-			report.Stack.PGPort, report.Stack.RedisPort, report.Stack.NATSPort,
-			report.Stack.MinIOPort, report.Stack.E2BPort, report.Stack.APIPort, report.Stack.WebPort)
+		fmt.Fprintln(out, FormatStackSummary(*report.Stack))
 	}
 	fmt.Fprintf(out, "init_file: %s\n", report.InitFile)
 	fmt.Fprintf(out, "init_state: %s\n", report.InitState)
@@ -101,4 +101,17 @@ func WriteInfo(report InfoReport, found bool, out io.Writer) error {
 	}
 	fmt.Fprintf(out, "generated_config: %s\n", report.GeneratedConfig)
 	return nil
+}
+
+func FormatStackSummary(stack StackPorts) string {
+	base := fmt.Sprintf("stack: pg=%d redis=%d nats=%d minio=%d e2b=%d api=%d web=%d",
+		stack.PGPort, stack.RedisPort, stack.NATSPort, stack.MinIOPort, stack.E2BPort, stack.APIPort, stack.WebPort)
+	if len(stack.APIServerPorts) == 0 {
+		return base
+	}
+	parts := make([]string, len(stack.APIServerPorts))
+	for i, port := range stack.APIServerPorts {
+		parts[i] = strconv.Itoa(port)
+	}
+	return base + " api_servers=" + strings.Join(parts, ",")
 }

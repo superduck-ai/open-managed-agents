@@ -37,6 +37,7 @@ services:
   postgres:
     labels: *oma-labels
     image: docker.io/library/postgres:17
+    command: ["postgres", "-c", "max_connections=200"]
     environment:
       POSTGRES_USER: claude
       POSTGRES_PASSWORD: "123456"
@@ -190,6 +191,15 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${OMA_E2B_CONFIG:?}:/etc/e2b-local/config.yaml:ro
       - ${OMA_ENVD_BIN_DIR:?}:${OMA_ENVD_BIN_DIR:?}:ro
+    restart: unless-stopped
+
+  caddy:
+    labels: *oma-labels
+    image: docker.io/library/caddy:alpine
+    network_mode: host
+    command: ["caddy", "run", "--config", "/etc/oma-caddy/Caddyfile", "--adapter", "caddyfile"]
+    volumes:
+      - ${OMA_CADDY_CONFIG_DIR:?}:/etc/oma-caddy:ro
     restart: unless-stopped
 
 volumes:

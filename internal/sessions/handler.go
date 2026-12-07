@@ -24,26 +24,27 @@ const maxSessionBodySize = 4 << 20
 const maxSessionCreateBodySize = sessioncontract.MaxCreateBodyBytes
 
 type Handler struct {
-	attachments     codesessions.SessionAttachmentStore
-	secretService   *secrets.Service
-	eventPayloads   *eventpayload.Store
-	cfg             config.Config
-	db              *db.DB
-	codeSessions    *codesessions.Service
-	webhooks        webhookEnqueuer
-	sandboxReclaims sandboxReclaimer
-	logger          *slog.Logger
-	errorAdapter    *httpapi.ErrorAdapter
-	router          chi.Router
-	streams         *streamHub
-	eventBus        sessionfanout.EventBus
-	previews        *workerPreviewConverter
-	eventObserver   SessionEventObserver
-	admitExecution  func(context.Context, string, string, string, bool) error
-	resolveIdentity func(context.Context, auth.Principal, string) (string, error)
-	enqueueTitle    db.SessionTitleEnqueuer
-	ports           *sessionports.Settings
-	eventLocks      sessionEventLock
+	attachments             codesessions.SessionAttachmentStore
+	secretService           *secrets.Service
+	eventPayloads           *eventpayload.Store
+	cfg                     config.Config
+	db                      *db.DB
+	codeSessions            *codesessions.Service
+	webhooks                webhookEnqueuer
+	sandboxReclaims         sandboxReclaimer
+	cloudHarnessInitializer CloudHarnessSessionInitializer
+	logger                  *slog.Logger
+	errorAdapter            *httpapi.ErrorAdapter
+	router                  chi.Router
+	streams                 *streamHub
+	eventBus                sessionfanout.EventBus
+	previews                *workerPreviewConverter
+	eventObserver           SessionEventObserver
+	admitExecution          func(context.Context, string, string, string, bool) error
+	resolveIdentity         func(context.Context, auth.Principal, string) (string, error)
+	enqueueTitle            db.SessionTitleEnqueuer
+	ports                   *sessionports.Settings
+	eventLocks              sessionEventLock
 }
 
 type SessionEventObserver interface {
@@ -54,6 +55,17 @@ func (h *Handler) WithSessionEventObserver(observer SessionEventObserver) {
 	if h != nil {
 		h.eventObserver = observer
 	}
+}
+
+type CloudHarnessSessionInitializer interface {
+	InitializeCloudHarnessSession(context.Context, db.Environment, db.EnvironmentWork) error
+}
+
+func (h *Handler) WithCloudHarnessInitializer(initializer CloudHarnessSessionInitializer) *Handler {
+	if h != nil {
+		h.cloudHarnessInitializer = initializer
+	}
+	return h
 }
 
 type sandboxReclaimer interface {

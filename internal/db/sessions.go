@@ -141,6 +141,8 @@ type SessionEvent struct {
 	ToolUseID          *string
 	TraceParent        *string
 	TraceState         *string
+	WriteID            int64
+	ThreadSeq          int64
 	UUID               string
 	ExternalID         string
 	OrganizationUUID   string
@@ -172,6 +174,7 @@ type SessionPageCursor struct {
 
 type SessionEventPageCursor struct {
 	ExternalID string
+	ID         int64
 }
 
 type SessionThreadPageCursor struct {
@@ -610,6 +613,12 @@ func (d *DB) GetSessionThread(ctx context.Context, workspaceUUID string, session
 	return row.thread(), mapNoRows(err)
 }
 
+func (d *DB) GetSessionThreadByUUID(ctx context.Context, orgUUID, workspaceUUID, sessionUUID, threadUUID string) (SessionThread, error) {
+	mapper := NewSessionThreadMapper(d.mapperDB)
+	row, err := mapper.FindByUUID(ctx, orgUUID, workspaceUUID, sessionUUID, threadUUID)
+	return row.thread(), mapNoRows(err)
+}
+
 func (d *DB) ListSessionThreadsPage(ctx context.Context, params ListSessionThreadsPageParams) ([]SessionThread, bool, error) {
 	if params.Limit <= 0 {
 		params.Limit = 20
@@ -925,14 +934,18 @@ func (d *DB) ListSessionEventsPage(ctx context.Context, params ListSessionEvents
 	mapper := NewSessionEventMapper(d.mapperDB)
 	var cursor *sessionEventCursorRow
 	if params.Cursor != nil {
-		foundCursor, found, err := mapper.FindCursor(ctx, params.WorkspaceUUID, params.SessionExternalID, params.Cursor.ExternalID)
-		if err != nil {
-			return nil, false, err
+		if params.UseEventWriteOrder && params.Cursor.ID > 0 {
+			cursor = &sessionEventCursorRow{ID: params.Cursor.ID}
+		} else {
+			foundCursor, found, err := mapper.FindCursor(ctx, params.WorkspaceUUID, params.SessionExternalID, params.Cursor.ExternalID)
+			if err != nil {
+				return nil, false, err
+			}
+			if !found {
+				return nil, false, ErrInvalidCursor
+			}
+			cursor = &foundCursor
 		}
-		if !found {
-			return nil, false, ErrInvalidCursor
-		}
-		cursor = &foundCursor
 	}
 	rows, err := listSessionEventRows(ctx, mapper, params, cursor)
 	if err != nil {

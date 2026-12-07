@@ -31,6 +31,8 @@
         AND uuid = #{eventUUID} AND deleted_at IS NULL
     </select>
     <sql id="columns">
+        id,
+        thread_seq,
         uuid,
         external_id,
         organization_uuid,
@@ -49,24 +51,48 @@
     <sql id="insertColumns">
         uuid, external_id, organization_uuid, workspace_uuid, session_uuid,
         session_external_id, thread_uuid, thread_external_id, event_type,
-        payload, payload_blob_uuid, tool_use_id, processed_at, created_at
+        payload, payload_blob_uuid, tool_use_id, processed_at, created_at, thread_seq
     </sql>
 
     <sql id="insertValues">
         #{params.UUID}, #{params.ExternalID}, #{params.OrganizationUUID}, #{params.WorkspaceUUID},
         #{params.SessionUUID}, #{params.SessionExternalID}, #{params.ThreadUUID},
         #{params.ThreadExternalID}, #{params.EventType}, CAST(#{params.Payload,sensitive=true} AS jsonb), #{params.PayloadBlobUUID}, #{params.ToolUseID},
-        #{params.ProcessedAt}, #{params.CreatedAt}
+        #{params.ProcessedAt}, #{params.CreatedAt}, COALESCE((SELECT public_event_seq FROM bumped), 0)
     </sql>
 
     <insert id="Insert" result="returning" resultType="sessionEventRow">
+        WITH bumped AS (
+            UPDATE session_threads
+            SET public_event_seq = public_event_seq + 1
+            WHERE workspace_uuid = #{params.WorkspaceUUID}
+              AND session_external_id = #{params.SessionExternalID}
+              AND external_id = #{params.ThreadExternalID}
+              AND deleted_at IS NULL
+              AND #{params.AssignThreadSeq}
+            RETURNING public_event_seq
+        )
         INSERT INTO session_events (<include refid="insertColumns"/>)
         VALUES (<include refid="insertValues"/>)
         RETURNING <include refid="columns"/>
     </insert>
 
     <select id="InsertIfAbsent" result="optional" resultType="sessionEventRow">
-        WITH inserted AS (
+        WITH bumped AS (
+            UPDATE session_threads
+            SET public_event_seq = public_event_seq + 1
+            WHERE workspace_uuid = #{params.WorkspaceUUID}
+              AND session_external_id = #{params.SessionExternalID}
+              AND external_id = #{params.ThreadExternalID}
+              AND deleted_at IS NULL
+              AND #{params.AssignThreadSeq}
+              AND NOT EXISTS (
+                  SELECT 1 FROM session_events
+                  WHERE workspace_uuid = #{params.WorkspaceUUID}
+                    AND external_id = #{params.ExternalID}
+              )
+            RETURNING public_event_seq
+        ), inserted AS (
             INSERT INTO session_events (<include refid="insertColumns"/>)
             VALUES (<include refid="insertValues"/>)
             ON CONFLICT (workspace_uuid, external_id) DO NOTHING
@@ -100,6 +126,15 @@
         FROM session_events
         WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
           AND external_id = #{eventExternalID}
+    </select>
+
+    <select id="FindLatestProcessedAt" result="optional" resultType="sessionEventTimeRow">
+        SELECT processed_at
+        FROM session_events
+        WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
+          AND processed_at IS NOT NULL AND deleted_at IS NULL
+        ORDER BY processed_at DESC, id DESC
+        LIMIT 1
     </select>
 
     <select id="FindLatestTurnStart" result="optional" resultType="sessionEventRow">
@@ -277,11 +312,30 @@
         ) AS blocks_idle
     </select>
     <select id="MarkInputProcessed" result="optional" resultType="sessionEventRow">
-        WITH updated AS (UPDATE session_events SET processed_at = #{processedAt}
-        WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
-        AND external_id = #{eventExternalID} AND event_type IN ('user.message', 'user.tool_confirmation')
-        AND processed_at IS NULL AND deleted_at IS NULL
-        RETURNING <include refid="columns"/>)
+        WITH target AS (
+            SELECT id, thread_external_id
+            FROM session_events
+            WHERE workspace_uuid = #{workspaceUUID}
+              AND session_external_id = #{sessionExternalID}
+              AND external_id = #{eventExternalID}
+              AND event_type IN ('user.message', 'user.tool_confirmation')
+              AND processed_at IS NULL
+              AND deleted_at IS NULL
+        ), bumped AS (
+            UPDATE session_threads
+            SET public_event_seq = public_event_seq + 1
+            WHERE workspace_uuid = #{workspaceUUID}
+              AND session_external_id = #{sessionExternalID}
+              AND external_id = (SELECT thread_external_id FROM target)
+              AND deleted_at IS NULL
+            RETURNING public_event_seq
+        ), updated AS (
+            UPDATE session_events
+            SET processed_at = #{processedAt},
+                thread_seq = COALESCE((SELECT public_event_seq FROM bumped), thread_seq)
+            WHERE id = (SELECT id FROM target)
+            RETURNING <include refid="columns"/>
+        )
         SELECT <include refid="columns"/> FROM updated
     </select>
 </mapper>

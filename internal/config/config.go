@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/mail"
 	"net/url"
@@ -517,6 +518,7 @@ func validatePositiveValues(cfg Config) error {
 		name  string
 		valid bool
 	}{
+		{name: "database.max_conns", valid: cfg.Database.MaxConns > 0 && cfg.Database.MaxConns <= math.MaxInt32},
 		{name: "brain_image_attachments.max_object_bytes", valid: cfg.BrainImageAttachments.MaxObjectBytes > 0 && cfg.BrainImageAttachments.MaxObjectBytes <= 4<<20},
 		{name: "storage.max_file_bytes", valid: cfg.Storage.MaxFileBytes > 0},
 		{name: "nats.connect_timeout", valid: cfg.NATS.ConnectTimeout > 0},

@@ -126,6 +126,7 @@ func teardownCommand(ctx context.Context, repoRoot string, binding EnvBinding) *
 	}
 	command.Env = append(command.Env, "OMA_WORKTREE="+repoRoot, "OMA_ENV_NAME="+binding.Name,
 		"OMA_ENV_ID="+binding.EnvID, "OMA_ENVD_BIN_DIR="+filepath.Join(repoRoot, "envd-bin"),
-		"OMA_E2B_CONFIG="+filepath.Join(generatedDir(repoRoot), "e2b-local.yaml"))
+		"OMA_E2B_CONFIG="+filepath.Join(generatedDir(repoRoot), "e2b-local.yaml"),
+		"OMA_CADDY_CONFIG_DIR="+filepath.Join(generatedDir(repoRoot), "caddy"))
 	return command
 }

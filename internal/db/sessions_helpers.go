@@ -6,6 +6,7 @@ import (
 	"time"
 	"uuid"
 
+	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -209,6 +210,8 @@ func sessionEventWriteParameters(event SessionEvent) sessionEventWriteParams {
 	if !event.ProcessedAt.IsZero() {
 		processedAt = &event.ProcessedAt
 	}
+	assignThreadSeq := processedAt != nil && event.ThreadExternalID != nil && *event.ThreadExternalID != "" &&
+		maevents.IsPublicSessionHistoryEvent(event.EventType)
 	return sessionEventWriteParams{
 		UUID: event.UUID, ExternalID: event.ExternalID, OrganizationUUID: event.OrganizationUUID,
 		WorkspaceUUID: event.WorkspaceUUID, SessionUUID: event.SessionUUID,
@@ -216,6 +219,7 @@ func sessionEventWriteParameters(event SessionEvent) sessionEventWriteParams {
 		ThreadExternalID: event.ThreadExternalID, EventType: event.EventType,
 		PayloadBlobUUID: event.PayloadBlobUUID, ToolUseID: event.ToolUseID,
 		Payload: agentJSONArg(event.Payload), ProcessedAt: processedAt, CreatedAt: event.CreatedAt,
+		AssignThreadSeq: assignThreadSeq,
 	}
 }
 
@@ -343,6 +347,7 @@ func (r sessionEventRow) event() SessionEvent {
 		processedAt = *r.ProcessedAt
 	}
 	return SessionEvent{
+		WriteID: r.ID, ThreadSeq: r.ThreadSeq,
 		UUID: r.UUID, ExternalID: r.ExternalID, OrganizationUUID: r.OrganizationUUID,
 		WorkspaceUUID: r.WorkspaceUUID, SessionUUID: r.SessionUUID, SessionExternalID: r.SessionExternalID,
 		ThreadUUID: r.ThreadUUID, ThreadExternalID: r.ThreadExternalID, EventType: r.EventType,

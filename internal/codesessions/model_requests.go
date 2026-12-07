@@ -336,7 +336,54 @@ func (s *Service) validateHarnessModelTools(ctx context.Context, request *ModelR
 			result.ErrorType = "invalid_response"
 		}
 	}
+	if result.ErrorType == "" && slices.ContainsFunc(result.ToolUses, func(tool ModelRequestToolUse) bool {
+		return sessioncontract.IsMCPToolName(tool.Name)
+	}) {
+		valid, err := s.harnessRequestMCPToolsAllowed(ctx, request, result.ToolUses)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			result.ErrorType = "invalid_response"
+		}
+	}
 	return nil
+}
+
+func (s *Service) harnessRequestMCPToolsAllowed(ctx context.Context, request *ModelRequest, tools []ModelRequestToolUse) (bool, error) {
+	if request.harnessLease == nil {
+		return false, nil
+	}
+	snapshot, _, err := harnessThreadAgentSnapshot(ctx, s.db, *request.harnessLease)
+	if err != nil {
+		return false, err
+	}
+	specs, err := parseHarnessMCPServers(snapshot)
+	if err != nil {
+		return false, err
+	}
+	catalogs, err := s.db.ListHarnessMCPCatalogs(ctx, request.harnessLease.Ref.SessionUUID, request.harnessLease.Ref.EffectiveThreadUUID())
+	if err != nil {
+		return false, err
+	}
+	available := collectHarnessMCPTools(specs, indexMCPCatalogs(catalogs))
+	allowedNames := make(map[string]struct{}, len(available))
+	for _, item := range available {
+		allowedNames[item.Name] = struct{}{}
+	}
+	for _, tool := range tools {
+		if !sessioncontract.IsMCPToolName(tool.Name) {
+			continue
+		}
+		if _, ok := allowedNames[tool.Name]; !ok {
+			return false, nil
+		}
+		permission, _ := resolveToolPermissionFromAgentSnapshot(snapshot, tool.Name)
+		if permission == resolvedToolPermissionDeny {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (s *Service) harnessRequestHasSkills(ctx context.Context, request *ModelRequest) (bool, error) {

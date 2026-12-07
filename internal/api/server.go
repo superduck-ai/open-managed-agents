@@ -109,47 +109,48 @@ type Server struct {
 // ObjectStore 由应用启动层从共享 storage.Client 派生，绑定默认 bucket，供对象资源与 Filestore 共用。
 // Logger 是进程根 logger；nil 时统一回落到 slog.Default，生产组装应显式传入。
 type ServerDeps struct {
-	ToolCallNotifications     *nats.Conn
-	ToolCallContext           context.Context
-	InvitationJobs            *river.Client[*sql.Tx]
-	EvaluationRunner          *evaluationsapi.TaskRunner
-	SandboxProvisioner        codesessions.SandboxProvisioner
-	Prebuilds                 *environments.Prebuilds
-	SandboxLifecycle          *environments.SandboxLifecycle
-	Config                    config.Config
-	DB                        *db.DB
-	Deployments               *deploymentsapi.Store
-	WebhookEnqueuer           *webhooksapi.Enqueuer
-	TelemetryExporter         *telemetryexport.Exporter
-	ObjectStore               storage.ObjectStore
-	Logger                    *slog.Logger
-	PlatformStore             platformsession.Store
-	PlatformAuth              *platformauth.EmailProvider
-	CodeSessionCredentials    *codesessions.SessionCredentials
-	BrainClaims               codesessions.BrainClaimAuthenticator
-	WebTools                  *webtools.Client
-	SandboxTimeoutExtender    codesessions.SandboxTimeoutExtender
-	FilestoreCredentials      *filestoreapi.TokenCredentials
-	FilestoreService          *filestoreapi.Service
-	VaultSecrets              *secrets.Service
-	Redis                     *redis.Client
-	SessionEventBus           sessionfanout.EventBus
-	WorkerEventBroker         workerevents.Broker
-	HarnessInputSender        codesessions.HarnessInputSenderFactory
-	HarnessSessionPurger      func(context.Context, string) error
-	HarnessThreadPurger       func(context.Context, string, string) error
+	ToolCallNotifications       *nats.Conn
+	ToolCallContext             context.Context
+	InvitationJobs              *river.Client[*sql.Tx]
+	EvaluationRunner            *evaluationsapi.TaskRunner
+	SandboxProvisioner          codesessions.SandboxProvisioner
+	CloudHarnessInitializer     sessionsapi.CloudHarnessSessionInitializer
+	Prebuilds                   *environments.Prebuilds
+	SandboxLifecycle            *environments.SandboxLifecycle
+	Config                      config.Config
+	DB                          *db.DB
+	Deployments                 *deploymentsapi.Store
+	WebhookEnqueuer             *webhooksapi.Enqueuer
+	TelemetryExporter           *telemetryexport.Exporter
+	ObjectStore                 storage.ObjectStore
+	Logger                      *slog.Logger
+	PlatformStore               platformsession.Store
+	PlatformAuth                *platformauth.EmailProvider
+	CodeSessionCredentials      *codesessions.SessionCredentials
+	BrainClaims                 codesessions.BrainClaimAuthenticator
+	WebTools                    *webtools.Client
+	SandboxTimeoutExtender      codesessions.SandboxTimeoutExtender
+	FilestoreCredentials        *filestoreapi.TokenCredentials
+	FilestoreService            *filestoreapi.Service
+	VaultSecrets                *secrets.Service
+	Redis                       *redis.Client
+	SessionEventBus             sessionfanout.EventBus
+	WorkerEventBroker           workerevents.Broker
+	HarnessInputSender          codesessions.HarnessInputSenderFactory
+	HarnessSessionPurger        func(context.Context, string) error
+	HarnessThreadPurger         func(context.Context, string, string) error
 	HarnessControlPublisher     func(context.Context, db.HarnessControlSignal) error
 	HarnessToolExecutePublisher func(context.Context, db.HarnessToolExecution) error
 	HarnessToolExecuteConsumer  codesessions.HarnessToolExecuteConsumer
 	HarnessToolEventPublisher   func(context.Context, db.HarnessToolEvent) error
 	HarnessToolEventConsumer    codesessions.HarnessToolEventConsumer
 	HarnessBatchReadyPublisher  func(string, string, string) error
-	TunnelBroker              *tunnelsapi.Broker
-	TunnelPresence            *tunnelsapi.ConnectorPresence
-	WorkerEventAcks           workerevents.AckStore
-	SessionPorts              *sessionports.Settings
-	SessionPortRegistry       *porttunnel.Registry
-	SessionPortRouter         porttunnel.Router
+	TunnelBroker                *tunnelsapi.Broker
+	TunnelPresence              *tunnelsapi.ConnectorPresence
+	WorkerEventAcks             workerevents.AckStore
+	SessionPorts                *sessionports.Settings
+	SessionPortRegistry         *porttunnel.Registry
+	SessionPortRouter           porttunnel.Router
 }
 
 // NewServer 用显式依赖组装 HTTP API Server。
@@ -275,6 +276,13 @@ func NewServer(deps ServerDeps) *Server {
 	channelService.WithOAuthProviders(envOAuthProviders, s.startChannelMCPOAuth)
 	if deps.SandboxLifecycle != nil {
 		s.sessions.WithSandboxReclaimer(deps.SandboxLifecycle)
+	}
+	cloudHarnessInitializer := deps.CloudHarnessInitializer
+	if cloudHarnessInitializer == nil {
+		cloudHarnessInitializer, _ = deps.SandboxProvisioner.(sessionsapi.CloudHarnessSessionInitializer)
+	}
+	if cloudHarnessInitializer != nil {
+		s.sessions.WithCloudHarnessInitializer(cloudHarnessInitializer)
 	}
 	evaluationHandler := newEvaluationHandler(deps, s.sessions, componentLogger("evaluations"))
 	s.configureTunnels(mcpCatalogHandler, rootLogger, deps.TunnelPresence)

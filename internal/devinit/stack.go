@@ -11,24 +11,23 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// StackPorts records the per-environment infrastructure listener ports. They
-// are probed once per stack start and reused while every service stays
-// healthy; restart scripts persist them in state.json runtime.
 type StackPorts struct {
-	OpenObservePort int `json:"openobserve_port,omitempty"`
-	APIPort         int `json:"api_port"`
-	WebPort         int `json:"web_port"`
-	PGPort          int `json:"pg_port"`
-	RedisPort       int `json:"redis_port"`
-	NATSPort        int `json:"nats_port"`
-	NATSPort2       int `json:"nats_port_2"`
-	NATSPort3       int `json:"nats_port_3"`
-	MinIOPort       int `json:"minio_port"`
-	E2BPort         int `json:"e2b_port"`
+	OpenObservePort int   `json:"openobserve_port,omitempty"`
+	APIPort         int   `json:"api_port"`
+	APIServerPorts  []int `json:"api_server_ports,omitempty"`
+	WebPort         int   `json:"web_port"`
+	PGPort          int   `json:"pg_port"`
+	RedisPort       int   `json:"redis_port"`
+	NATSPort        int   `json:"nats_port"`
+	NATSPort2       int   `json:"nats_port_2"`
+	NATSPort3       int   `json:"nats_port_3"`
+	MinIOPort       int   `json:"minio_port"`
+	E2BPort         int   `json:"e2b_port"`
 }
 
 const (
@@ -37,6 +36,7 @@ const (
 	natsPortScanBase   = 44222
 	minioPortScanBase  = 49000
 	e2bPortScanBase    = 43099
+	caddyHealthPath    = "/.oma-lb-healthz"
 	stackStartTimeout  = 90 * time.Second
 	stackHealthTimeout = 2 * time.Second
 )
@@ -61,21 +61,30 @@ func EnsureStack(ctx context.Context, repoRoot string, binding EnvBinding, previ
 		ports.OpenObservePort, err = ensureLocalOpenObserve(ctx, repoRoot, binding)
 	}
 
-	if previous != nil {
-		ports.APIPort, ports.WebPort = previous.APIPort, previous.WebPort
+	if previous != nil && previous.WebPort != 0 {
+		ports.WebPort = previous.WebPort
 	}
 	return ports, err
 }
 
 func reconcileStack(ctx context.Context, repoRoot string, binding EnvBinding, previous *StackPorts) (StackPorts, error) {
 	if adopted, ok := adoptStackPorts(ctx, repoRoot, binding); ok {
+		mergePreviousAPIPorts(&adopted, previous)
 		if healthy, err := stackHealthy(ctx, repoRoot, binding, adopted); err == nil && healthy {
+			if err := ensureAPIServerPorts(binding, &adopted); err != nil {
+				return StackPorts{}, err
+			}
 			return refreshHealthyStack(ctx, repoRoot, binding, adopted)
 		}
 		previous = &adopted
 	} else if previous != nil {
-		if healthy, err := stackHealthy(ctx, repoRoot, binding, *previous); err == nil && healthy {
-			return refreshHealthyStack(ctx, repoRoot, binding, *previous)
+		candidate := *previous
+		candidate.APIServerPorts = clonePorts(previous.APIServerPorts)
+		if healthy, err := stackHealthy(ctx, repoRoot, binding, candidate); err == nil && healthy {
+			if err := ensureAPIServerPorts(binding, &candidate); err != nil {
+				return StackPorts{}, err
+			}
+			return refreshHealthyStack(ctx, repoRoot, binding, candidate)
 		}
 	}
 	var lastErr error
@@ -83,6 +92,10 @@ func reconcileStack(ctx context.Context, repoRoot string, binding EnvBinding, pr
 		ports := StackPorts{}
 		if previous != nil {
 			ports = *previous
+			ports.APIServerPorts = clonePorts(previous.APIServerPorts)
+		}
+		if ports.APIPort != 0 && caddyHealthy(ctx, ports.APIPort) != nil && !loopbackPortFree(ports.APIPort) {
+			ports.APIPort = 0
 		}
 		if err := fillStackPorts(binding, &ports); err != nil {
 			return StackPorts{}, err
@@ -105,11 +118,29 @@ func reconcileStack(ctx context.Context, repoRoot string, binding EnvBinding, pr
 	return StackPorts{}, lastErr
 }
 
+func mergePreviousAPIPorts(target *StackPorts, previous *StackPorts) {
+	if previous == nil {
+		return
+	}
+	if previous.APIPort != 0 {
+		target.APIPort = previous.APIPort
+	}
+	if len(previous.APIServerPorts) > 0 {
+		target.APIServerPorts = clonePorts(previous.APIServerPorts)
+	}
+}
+
+func clonePorts(ports []int) []int {
+	if len(ports) == 0 {
+		return nil
+	}
+	cloned := make([]int, len(ports))
+	copy(cloned, ports)
+	return cloned
+}
+
 const stackReconcileAttempts = 3
 
-// portScanOffset decorrelates probe ranges between environments: two worktrees
-// deriving the same name otherwise scan identical ranges and ping-pong on the
-// same host ports. The offset is stable per environment (env_id hash).
 func portScanOffset(binding EnvBinding) int {
 	hash := fnv.New32a()
 	_, _ = hash.Write([]byte(binding.EnvID))
@@ -154,12 +185,39 @@ func fillStackPorts(binding EnvBinding, ports *StackPorts) error {
 			return err
 		}
 	}
+	if ports.APIPort == 0 {
+		probed, probeErr := ProbeFreePorts(apiPortScanBase+offset, 1, ports.APIServerPorts...)
+		if probeErr != nil {
+			return probeErr
+		}
+		ports.APIPort = probed[0]
+	}
+	return ensureAPIServerPorts(binding, ports)
+}
+
+func ensureAPIServerPorts(binding EnvBinding, ports *StackPorts) error {
+	valid := make([]int, 0, ServerReplicaCount)
+	seen := map[int]bool{ports.APIPort: ports.APIPort > 0}
+	for _, port := range ports.APIServerPorts {
+		if port > 0 && !seen[port] {
+			valid = append(valid, port)
+			seen[port] = true
+		}
+	}
+	if len(valid) >= ServerReplicaCount {
+		ports.APIServerPorts = valid[:ServerReplicaCount]
+		return nil
+	}
+	exclude := append([]int{ports.APIPort}, valid...)
+	missing := ServerReplicaCount - len(valid)
+	probed, err := ProbeFreePorts(apiServerPortScanBase+portScanOffset(binding), missing, exclude...)
+	if err != nil {
+		return err
+	}
+	ports.APIServerPorts = append(valid, probed...)
 	return nil
 }
 
-// probeFreshStackPorts clears every port so the next attempt re-probes. A
-// reconcile failure usually means one host port was taken after the initial
-// probe; fresh ports avoid retrying the same conflict.
 func probeFreshStackPorts(ports *StackPorts) {
 	ports.PGPort = 0
 	ports.RedisPort = 0
@@ -168,6 +226,7 @@ func probeFreshStackPorts(ports *StackPorts) {
 	ports.NATSPort3 = 0
 	ports.MinIOPort = 0
 	ports.E2BPort = 0
+	ports.APIPort = 0
 }
 
 // TeardownStack removes the per-environment stack including data volumes.
@@ -210,7 +269,8 @@ func writeStackFiles(ctx context.Context, repoRoot string, binding EnvBinding, p
 		return err
 	}
 	stateDir := generatedDir(repoRoot)
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+	caddyDir := filepath.Join(stateDir, "caddy")
+	if err := os.MkdirAll(caddyDir, 0o700); err != nil {
 		return err
 	}
 	envFile := fmt.Sprintf(`OMA_PG_PORT=%d
@@ -223,17 +283,63 @@ OMA_E2B_PORT=%d
 OMA_E2B_LOCAL_IMAGE=%s
 OMA_ENVD_BIN_DIR=%s
 OMA_E2B_CONFIG=%s
+OMA_CADDY_CONFIG_DIR=%s
 OMA_WORKTREE=%s
 OMA_ENV_NAME=%s
 OMA_ENV_ID=%s
 `, ports.PGPort, ports.RedisPort, ports.NATSPort, ports.NATSPort2, ports.NATSPort3, ports.MinIOPort, ports.E2BPort, images.reference("e2b-local"),
 		filepath.Join(repoRoot, "envd-bin"),
 		filepath.Join(stateDir, "e2b-local.yaml"),
+		caddyDir,
 		repoRoot, binding.Name, binding.EnvID)
 	if err := os.WriteFile(filepath.Join(stateDir, "stack.env"), []byte(envFile), 0o600); err != nil {
 		return err
 	}
+	if err := renderCaddyConfig(caddyDir, ports); err != nil {
+		return err
+	}
 	return renderE2BConfig(ctx, repoRoot, binding.Name, ports.E2BPort)
+}
+
+func renderCaddyConfig(caddyDir string, ports StackPorts) error {
+	content := renderCaddyConfigContent(ports)
+	return os.WriteFile(filepath.Join(caddyDir, "Caddyfile"), []byte(content), 0o600)
+}
+
+func renderCaddyConfigContent(ports StackPorts) string {
+	targets := make([]string, 0, len(ports.APIServerPorts))
+	for _, port := range ports.APIServerPorts {
+		if port > 0 {
+			targets = append(targets, "127.0.0.1:"+strconv.Itoa(port))
+		}
+	}
+	if len(targets) == 0 {
+		fallback := ports.APIPort
+		if fallback <= 0 {
+			fallback = apiServerPortScanBase
+		}
+		targets = append(targets, "127.0.0.1:"+strconv.Itoa(fallback))
+	}
+	return fmt.Sprintf(`{
+	admin unix//tmp/oma-caddy.sock
+	auto_https off
+}
+
+:%d {
+	@oma_lb_health path %s
+	respond @oma_lb_health 200
+
+	reverse_proxy %s {
+		lb_policy round_robin
+		lb_try_duration 3s
+		lb_try_interval 100ms
+		fail_duration 5s
+		max_fails 1
+		flush_interval -1
+		header_up Host {http.request.host}
+	}
+}
+`, ports.APIPort, caddyHealthPath, strings.Join(targets, " "))
 }
 
 func renderE2BConfig(ctx context.Context, repoRoot, name string, e2bPort int) error {
@@ -268,16 +374,8 @@ func renderE2BConfigTemplate(template, name string, e2bPort int, envdDir, archit
 func awaitStack(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts) error {
 	deadline := time.Now().Add(stackStartTimeout)
 	for time.Now().Before(deadline) {
-		healthy := true
-		for _, service := range stackServices {
-			status, err := composeServiceHealth(ctx, repoRoot, binding, service)
-			if err != nil || status != "healthy" {
-				healthy = false
-				break
-			}
-		}
-		e2bState, stateErr := composeServiceState(ctx, repoRoot, binding, "e2b-local")
-		if healthy && stateErr == nil && e2bState == "running" && e2bHealthy(ctx, ports.E2BPort) == nil {
+		healthy, err := stackHealthy(ctx, repoRoot, binding, ports)
+		if err == nil && healthy {
 			return nil
 		}
 		select {
@@ -289,9 +387,6 @@ func awaitStack(ctx context.Context, repoRoot string, binding EnvBinding, ports 
 	return fmt.Errorf("stack %s did not become healthy within %s", composeProjectName(binding), stackStartTimeout)
 }
 
-// servicePortBindings returns the host port bound to a container port for
-// every service of this project, plus the e2b port parsed from the rendered
-// config (e2b-local uses host networking, so it has no published binding).
 func servicePortBindings(ctx context.Context, repoRoot string, binding EnvBinding) (map[string]map[int]int, int, bool) {
 	ps := exec.CommandContext(ctx, "docker", "compose", "-p", composeProjectName(binding), "ps", "-aq")
 	ps.Dir = repoRoot
@@ -350,8 +445,6 @@ func jsonUnmarshalLine(line string, target any) error {
 	return json.Unmarshal([]byte(line), target)
 }
 
-// renderedE2BPort reads the per-environment server port from the rendered
-// e2b-local config.
 func renderedE2BPort(repoRoot string) (int, bool) {
 	data, err := os.ReadFile(filepath.Join(generatedDir(repoRoot), "e2b-local.yaml"))
 	if err != nil {
@@ -370,14 +463,31 @@ func renderedE2BPort(repoRoot string) (int, bool) {
 	return 0, false
 }
 
-// adoptStackPorts reads the actually-published ports of this project's
-// containers so the recorded runtime converges to the running stack.
+func renderedCaddyPort(repoRoot string) (int, bool) {
+	data, err := os.ReadFile(filepath.Join(generatedDir(repoRoot), "caddy", "Caddyfile"))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, ":") || !strings.HasSuffix(line, "{") {
+			continue
+		}
+		var port int
+		if _, err := fmt.Sscanf(line, ":%d {", &port); err == nil && port > 0 {
+			return port, true
+		}
+	}
+	return 0, false
+}
+
 func adoptStackPorts(ctx context.Context, repoRoot string, binding EnvBinding) (StackPorts, bool) {
 	bindings, e2bPort, _ := servicePortBindings(ctx, repoRoot, binding)
 	if len(bindings) == 0 {
 		return StackPorts{}, false
 	}
-	ports := StackPorts{E2BPort: e2bPort}
+	caddyPort, _ := renderedCaddyPort(repoRoot)
+	ports := StackPorts{E2BPort: e2bPort, APIPort: caddyPort}
 	ports.PGPort = bindings["postgres"][5432]
 	ports.RedisPort = bindings["redis"][6379]
 	ports.NATSPort = bindings["nats"][4222]
@@ -390,8 +500,6 @@ func adoptStackPorts(ctx context.Context, repoRoot string, binding EnvBinding) (
 	return ports, true
 }
 
-// composeServiceState returns the container State.Status ("running",
-// "exited", "restarting", ...) for a service, or an error when absent.
 func composeServiceState(ctx context.Context, repoRoot string, binding EnvBinding, service string) (string, error) {
 	ps := exec.CommandContext(ctx, "docker", "compose", "-p", composeProjectName(binding), "ps", "-q", service)
 	ps.Dir = repoRoot
@@ -422,9 +530,6 @@ func composeServiceHealth(ctx context.Context, repoRoot string, binding EnvBindi
 	return strings.TrimSpace(string(status)), nil
 }
 
-// stackHealthy reports whether every service container of THIS compose
-// project is running (healthcheck services healthy, e2b-local additionally
-// answering /health on its recorded port).
 func stackHealthy(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts) (bool, error) {
 	for _, service := range stackServices {
 		status, err := composeServiceHealth(ctx, repoRoot, binding, service)
@@ -432,18 +537,30 @@ func stackHealthy(ctx context.Context, repoRoot string, binding EnvBinding, port
 			return false, err
 		}
 	}
-	status, err := composeServiceState(ctx, repoRoot, binding, "e2b-local")
-	if err != nil || status != "running" {
+	e2bStatus, err := composeServiceState(ctx, repoRoot, binding, "e2b-local")
+	if err != nil || e2bStatus != "running" || e2bHealthy(ctx, ports.E2BPort) != nil {
 		return false, err
 	}
-	return e2bHealthy(ctx, ports.E2BPort) == nil, nil
+	caddyStatus, err := composeServiceState(ctx, repoRoot, binding, "caddy")
+	if err != nil || caddyStatus != "running" {
+		return false, err
+	}
+	return caddyHealthy(ctx, ports.APIPort) == nil, nil
 }
 
 func e2bHealthy(ctx context.Context, port int) error {
+	return httpEndpointHealthy(ctx, port, "/health", "e2b")
+}
+
+func caddyHealthy(ctx context.Context, port int) error {
+	return httpEndpointHealthy(ctx, port, caddyHealthPath, "caddy")
+}
+
+func httpEndpointHealthy(ctx context.Context, port int, path string, label string) error {
 	if port == 0 {
-		return fmt.Errorf("e2b port is zero")
+		return fmt.Errorf("%s port is zero", label)
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", port), nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d%s", port, path), nil)
 	if err != nil {
 		return err
 	}
@@ -455,26 +572,51 @@ func e2bHealthy(ctx context.Context, port int) error {
 	defer response.Body.Close()
 	_, _ = io.Copy(io.Discard, response.Body)
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("e2b health on :%d returned %d", port, response.StatusCode)
+		return fmt.Errorf("%s health on :%d returned %d", label, port, response.StatusCode)
 	}
 	return nil
 }
 
+func readOptionalFile(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	return data, err
+}
+
+func restoreOptionalFile(path string, data []byte) error {
+	if data == nil {
+		err := os.Remove(path)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return os.WriteFile(path, data, 0o600)
+}
+
 func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts) (StackPorts, error) {
-	path := filepath.Join(generatedDir(repoRoot), "e2b-local.yaml")
-	previous, err := os.ReadFile(path)
+	stateDir := generatedDir(repoRoot)
+	e2bPath := filepath.Join(stateDir, "e2b-local.yaml")
+	previousE2B, err := os.ReadFile(e2bPath)
 	if err != nil {
 		return StackPorts{}, err
 	}
-	envPath := filepath.Join(generatedDir(repoRoot), "stack.env")
-	previousEnv, err := os.ReadFile(envPath)
-	if err != nil && !os.IsNotExist(err) {
+	envPath := filepath.Join(stateDir, "stack.env")
+	previousEnv, err := readOptionalFile(envPath)
+	if err != nil {
+		return StackPorts{}, err
+	}
+	caddyPath := filepath.Join(stateDir, "caddy", "Caddyfile")
+	previousCaddy, err := readOptionalFile(caddyPath)
+	if err != nil {
 		return StackPorts{}, err
 	}
 	if err := writeStackFiles(ctx, repoRoot, binding, ports); err != nil {
 		return StackPorts{}, err
 	}
-	current, err := os.ReadFile(path)
+	currentE2B, err := os.ReadFile(e2bPath)
 	if err != nil {
 		return StackPorts{}, err
 	}
@@ -482,22 +624,47 @@ func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBindin
 	if err != nil {
 		return StackPorts{}, err
 	}
-	if string(previous) == string(current) && string(previousEnv) == string(currentEnv) {
+	currentCaddy, err := os.ReadFile(caddyPath)
+	if err != nil {
+		return StackPorts{}, err
+	}
+	envChanged := string(previousEnv) != string(currentEnv)
+	e2bChanged := envChanged || string(previousE2B) != string(currentE2B)
+	caddyChanged := envChanged || string(previousCaddy) != string(currentCaddy)
+	if !e2bChanged && !caddyChanged {
 		return ports, nil
 	}
-	output, err := composeCommand(ctx, repoRoot, binding, "up", "--detach", "--force-recreate", "e2b-local").CombinedOutput()
-	if err == nil {
-		err = awaitStack(ctx, repoRoot, binding, ports)
-	}
-	if err != nil {
-		restoreErr := os.WriteFile(path, previous, 0o600)
-		var restoreEnvErr error
-		if previousEnv == nil {
-			restoreEnvErr = os.Remove(envPath)
-		} else {
-			restoreEnvErr = os.WriteFile(envPath, previousEnv, 0o600)
-		}
-		return StackPorts{}, errors.Join(fmt.Errorf("refresh e2b-local config: %s: %w", strings.TrimSpace(string(output)), err), restoreErr, restoreEnvErr)
+	if err := refreshStackServices(ctx, repoRoot, binding, ports, envChanged, e2bChanged, caddyChanged); err != nil {
+		return StackPorts{}, errors.Join(
+			err,
+			os.WriteFile(e2bPath, previousE2B, 0o600),
+			restoreOptionalFile(envPath, previousEnv),
+			restoreOptionalFile(caddyPath, previousCaddy),
+		)
 	}
 	return ports, nil
+}
+
+func refreshStackServices(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts, envChanged, e2bChanged, caddyChanged bool) error {
+	if e2bChanged {
+		output, err := composeCommand(ctx, repoRoot, binding, "up", "--detach", "--force-recreate", "e2b-local").CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("refresh e2b-local config: %s: %w", strings.TrimSpace(string(output)), err)
+		}
+	}
+	if caddyChanged {
+		reloaded := false
+		if !envChanged {
+			if err := composeCommand(ctx, repoRoot, binding, "exec", "-T", "caddy", "caddy", "reload", "--config", "/etc/oma-caddy/Caddyfile", "--adapter", "caddyfile").Run(); err == nil {
+				reloaded = true
+			}
+		}
+		if !reloaded {
+			output, err := composeCommand(ctx, repoRoot, binding, "up", "--detach", "--force-recreate", "caddy").CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("refresh caddy config: %s: %w", strings.TrimSpace(string(output)), err)
+			}
+		}
+	}
+	return awaitStack(ctx, repoRoot, binding, ports)
 }

@@ -82,7 +82,8 @@ func serviceCommand(root, command string) bool {
 	arguments := strings.Join(fields[1:], " ")
 	switch executable {
 	case "bash":
-		return arguments == "./scripts/restart-harness.sh" || arguments == filepath.Join(root, "scripts", "restart-harness.sh")
+		return matchesScriptInvocation(arguments, "./scripts/restart-harness.sh", filepath.Join(root, "scripts", "restart-harness.sh")) ||
+			matchesScriptInvocation(arguments, "./scripts/restart-server.sh", filepath.Join(root, "scripts", "restart-server.sh"))
 	case "go":
 		return arguments == "run ." || arguments == "run ./cmd/oma-server"
 	case "bun", "node":
@@ -103,6 +104,15 @@ func serviceCommand(root, command string) bool {
 	return false
 }
 
+func matchesScriptInvocation(arguments string, paths ...string) bool {
+	for _, scriptPath := range paths {
+		if arguments == scriptPath || strings.HasPrefix(arguments, scriptPath+" ") {
+			return true
+		}
+	}
+	return false
+}
+
 func serviceListeners(ctx context.Context, root string) (map[int]bool, error) {
 	result := make(map[int]bool)
 	state, found, err := LoadState(filepath.Join(generatedDir(root), "state.json"))
@@ -112,7 +122,14 @@ func serviceListeners(ctx context.Context, root string) (map[int]bool, error) {
 	if !found || state.Runtime == nil {
 		return result, nil
 	}
-	for _, port := range []int{state.Runtime.APIPort, state.Runtime.WebPort} {
+	ports := make([]int, 0, len(state.Runtime.APIServerPorts)+2)
+	if len(state.Runtime.APIServerPorts) > 0 {
+		ports = append(ports, state.Runtime.APIServerPorts...)
+	} else if state.Runtime.APIPort != 0 {
+		ports = append(ports, state.Runtime.APIPort)
+	}
+	ports = append(ports, state.Runtime.WebPort)
+	for _, port := range ports {
 		if port == 0 {
 			continue
 		}

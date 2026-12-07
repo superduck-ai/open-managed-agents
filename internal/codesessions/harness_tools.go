@@ -278,7 +278,7 @@ type harnessToolResultEvent struct {
 	ToolUseID     string                `json:"tool_use_id"`
 	Content       []ModelRequestContent `json:"content"`
 	IsError       bool                  `json:"is_error"`
-	ProcessedAt   time.Time             `json:"processed_at"`
+	ProcessedAt   time.Time             `json:"processed_at,omitzero"`
 	OwnerThreadID string                `json:"_owner_session_thread_id,omitempty"`
 }
 
@@ -338,10 +338,13 @@ func marshalHarnessToolResultPayload(codeSessionID, scopeThreadID string, tool d
 	if threadID == "root" {
 		threadID = ""
 	}
+	if sessioncontract.IsMCPToolName(tool.Name) {
+		return marshalHarnessMCPToolResultPayload(codeSessionID, threadID, tool, result)
+	}
 	return json.Marshal(harnessToolResultEvent{
 		ID:   stablePublicEventID(codeSessionID, tool.UUID+":result"),
 		Type: "agent.tool_result", ToolUseID: maevents.ToolUseEventID(codeSessionID, tool.CallID, threadID), OwnerThreadID: threadID,
-		Content: []ModelRequestContent{{Type: "text", Text: &result.Text}}, IsError: result.Failed, ProcessedAt: time.Now().UTC(),
+		Content: []ModelRequestContent{{Type: "text", Text: &result.Text}}, IsError: result.Failed,
 	})
 }
 

@@ -28,10 +28,15 @@ type Worker struct {
 	queue    *Queue
 	apiURL   string
 	logger   *slog.Logger
+	status   *StatusTracker
 }
 
 func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Worker {
 	return &Worker{database: database, queue: queue, apiURL: apiURL, logger: logger}
+}
+
+func (w *Worker) SetStatusTracker(tracker *StatusTracker) {
+	w.status = tracker
 }
 
 func (w *Worker) RunOnce(ctx context.Context, wait, timeout time.Duration) (bool, error) {

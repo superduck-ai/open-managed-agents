@@ -231,8 +231,9 @@ func finalizeRun(ctx context.Context, prepared preparedRun) (Result, error) {
 	runtime := RuntimePorts{}
 	if prepared.state.Runtime != nil {
 		runtime = *prepared.state.Runtime
+		runtime.APIServerPorts = clonePorts(prepared.state.Runtime.APIServerPorts)
 	}
-	if err := ensureListenerPorts(&runtime); err != nil {
+	if err := ensureListenerPorts(prepared.binding, &runtime); err != nil {
 		return Result{}, err
 	}
 	if err := GenerateConfig(baseConfigPath(prepared.repoRoot), prepared.layout, prepared.base, prepared.spec, prepared.state, runtime); err != nil {

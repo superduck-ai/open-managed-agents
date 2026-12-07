@@ -57,7 +57,8 @@ func (s *Service) modelToolUsePayloads(ctx context.Context, request *ModelReques
 	return payloads, nil
 }
 func harnessToolAsks(request *ModelRequest, tool ModelRequestToolUse, permission resolvedToolPermission) bool {
-	return request.harnessLease != nil && permission == resolvedToolPermissionAsk && isSandboxToolName(managedAgentToolName(tool.Name))
+	return request.harnessLease != nil && permission == resolvedToolPermissionAsk &&
+		(isSandboxToolName(managedAgentToolName(tool.Name)) || sessioncontract.IsMCPToolName(tool.Name))
 }
 
 func modelToolUsePayload(request *ModelRequest, tool ModelRequestToolUse, identity toolIdentity, permission resolvedToolPermission, external bool, at time.Time) (json.RawMessage, error) {

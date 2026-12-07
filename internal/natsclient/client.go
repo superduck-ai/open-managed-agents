@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -47,6 +48,11 @@ func connectionOptions(cfg config.NATSConfig, logger *slog.Logger) []nats.Option
 		nats.Name(clientName),
 		nats.Timeout(cfg.ConnectTimeout),
 		nats.DrainTimeout(cfg.DrainTimeout),
+		// Use only configured NATS URLs so container-internal cluster gossip IPs
+		// (e.g. Docker bridge addresses) never stall host/external failover.
+		nats.IgnoreDiscoveredServers(),
+		nats.ReconnectWait(200 * time.Millisecond),
+		nats.ReconnectJitter(50*time.Millisecond, 100*time.Millisecond),
 		// Live previews must not be replayed from a reconnect buffer after a gap.
 		nats.ReconnectBufSize(-1),
 		nats.DisconnectErrHandler(func(_ *nats.Conn, disconnectErr error) {

@@ -234,7 +234,7 @@ func validHarnessTools(result ModelRequestResult) bool {
 			}
 		case sessioncontract.HarnessSkillTool:
 		default:
-			if !isHarnessDelegationTool(tool.Name) && !isSandboxToolName(managedAgentToolName(tool.Name)) {
+			if !isHarnessDelegationTool(tool.Name) && !isSandboxToolName(managedAgentToolName(tool.Name)) && !sessioncontract.IsMCPToolName(tool.Name) {
 				return false
 			}
 		}

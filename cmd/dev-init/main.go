@@ -11,6 +11,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"log/slog"
 
@@ -67,6 +69,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runTeardown(args[1:], stdout)
 	case "recycle":
 		return runRecycle(args[1:], stdout)
+	case "ctl":
+		return runControl(args[1:], stdout, stderr)
 	default:
 		return runInit(args, stdout)
 	}
@@ -119,19 +123,41 @@ func parseInitArgs(args []string) (string, bool, error) {
 
 func runSetRuntime(args []string) error {
 	flags := flag.NewFlagSet("set-runtime", flag.ContinueOnError)
-	apiPort := flags.Int("api-port", 0, "backend listener port (0 keeps the previous value)")
+	apiPort := flags.Int("api-port", 0, "backend load balancer port (0 keeps the previous value)")
+	apiServerPortsRaw := flags.String("api-server-ports", "", "comma-separated backend instance listener ports")
 	webPort := flags.Int("web-port", 0, "frontend listener port (0 keeps the previous value)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
-	if *apiPort == 0 && *webPort == 0 {
-		return fmt.Errorf("set-runtime requires --api-port and/or --web-port")
+	apiServerPorts, err := parsePortList(*apiServerPortsRaw)
+	if err != nil {
+		return err
+	}
+	if *apiPort == 0 && len(apiServerPorts) == 0 && *webPort == 0 {
+		return fmt.Errorf("set-runtime requires --api-port, --api-server-ports and/or --web-port")
 	}
 	repoRoot, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	return devinit.SetRuntime(context.Background(), repoRoot, *apiPort, *webPort)
+	return devinit.SetRuntime(context.Background(), repoRoot, *apiPort, *webPort, apiServerPorts...)
+}
+
+func parsePortList(raw string) ([]int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	ports := make([]int, 0, len(parts))
+	for _, part := range parts {
+		port, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid port in --api-server-ports: %q", part)
+		}
+		ports = append(ports, port)
+	}
+	return ports, nil
 }
 
 func runTeardown(args []string, stdout io.Writer) error {
@@ -158,9 +184,7 @@ func printResult(result devinit.Result, stdout io.Writer) {
 	fmt.Fprintf(stdout, "api: http://%s.localhost\n", layout.APIRoute)
 	fmt.Fprintf(stdout, "web: %s\n", layout.WebPublicURL)
 	if result.State.Runtime != nil {
-		runtime := result.State.Runtime
-		fmt.Fprintf(stdout, "stack: pg=%d redis=%d nats=%d minio=%d e2b=%d api=%d web=%d\n",
-			runtime.PGPort, runtime.RedisPort, runtime.NATSPort, runtime.MinIOPort, runtime.E2BPort, runtime.APIPort, runtime.WebPort)
+		fmt.Fprintln(stdout, devinit.FormatStackSummary(*result.State.Runtime))
 	}
 	fmt.Fprintf(stdout, "state: %s\n", layout.StateFile)
 	fmt.Fprintf(stdout, "credentials: %s\n", layout.CredentialsFile)
@@ -188,7 +212,8 @@ func usage(stderr io.Writer) {
 	fmt.Fprintf(stderr, "usage:\n")
 	fmt.Fprintf(stderr, "  dev-init [init-file] [--update] (default: .run/dev-init.yaml)\n")
 	fmt.Fprintf(stderr, "  dev-init slot-info [-json]\n")
-	fmt.Fprintf(stderr, "  dev-init set-runtime --api-port N [--web-port M]\n")
+	fmt.Fprintf(stderr, "  dev-init set-runtime [--api-port N] [--api-server-ports P1,P2,P3] [--web-port M]\n")
 	fmt.Fprintf(stderr, "  dev-init teardown [--yes] [--orphans]\n")
 	fmt.Fprintf(stderr, "  dev-init recycle --yes [--worktree /path/to/worktree]\n")
+	fmt.Fprintf(stderr, "  dev-init ctl <status|server|worker|sandbox|infra> ...\n")
 }

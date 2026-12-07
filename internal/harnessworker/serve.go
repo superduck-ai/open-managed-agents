@@ -16,7 +16,7 @@ func (w *Worker) Serve(ctx context.Context, wait, timeout time.Duration) {
 	w.consume(ctx, wait, func(ctx context.Context, deliveryID int, message jetstream.Msg) {
 		worker := *w
 		worker.logger = w.logger.With("loop_id", deliveryID)
-		loop := deliveryLoop{activity: &activity}
+		loop := deliveryLoop{activity: &activity, id: deliveryID, status: w.status}
 		err := worker.executeDelivery(ctx, message, timeout, &loop)
 		loop.finish(ctx, worker.logger, err)
 	})
@@ -70,20 +70,37 @@ type loopActivity struct {
 
 type deliveryLoop struct {
 	activity *loopActivity
+	id       int
+	status   *StatusTracker
 	started  time.Time
 }
 
 func (l *deliveryLoop) logClaim(ctx context.Context, logger *slog.Logger, attrs ...slog.Attr) {
 	if l != nil {
 		l.activity.mu.Lock()
-		defer l.activity.mu.Unlock()
 		if l.started.IsZero() {
 			l.started = time.Now()
 			l.activity.active++
 		}
 		attrs = append(attrs, slog.Int("active_loops", l.activity.active))
+		l.activity.mu.Unlock()
+		sessionID, turnID := extractClaimIdentifiers(attrs)
+		l.status.RecordClaim(l.id, sessionID, turnID)
 	}
 	logger.LogAttrs(ctx, slog.LevelInfo, "harness turn claimed", attrs...)
+}
+
+func extractClaimIdentifiers(attrs []slog.Attr) (string, string) {
+	var sessionID, turnID string
+	for _, attr := range attrs {
+		switch attr.Key {
+		case "session_id":
+			sessionID = attr.Value.String()
+		case "turn_id":
+			turnID = attr.Value.String()
+		}
+	}
+	return sessionID, turnID
 }
 
 func (l *deliveryLoop) finish(ctx context.Context, logger *slog.Logger, err error) {
@@ -101,10 +118,12 @@ func (l *deliveryLoop) finish(ctx context.Context, logger *slog.Logger, err erro
 		}
 	}
 	l.activity.mu.Lock()
-	defer l.activity.mu.Unlock()
 	l.activity.active--
+	active := l.activity.active
+	l.activity.mu.Unlock()
+	l.status.RecordFinish(l.id)
 	attrs := []slog.Attr{
-		slog.Int("active_loops", l.activity.active), slog.Int64("elapsed_ms", time.Since(l.started).Milliseconds()),
+		slog.Int("active_loops", active), slog.Int64("elapsed_ms", time.Since(l.started).Milliseconds()),
 		slog.String("result", result),
 	}
 	if err != nil {

@@ -22,11 +22,11 @@ init-compose-config:
   @mkdir -p -m 700 config/secrets
   @if [[ ! -e config/secrets/upstream-proxy-ca-key.pem && ! -L config/secrets/upstream-proxy-ca-key.pem ]]; then ./scripts/generate-upstream-proxy-ca-key.sh config/secrets/upstream-proxy-ca-key.pem; fi
 
-server:
-  PORT="${PORT:-38080}" ./scripts/restart-server.sh
+server *args:
+  PORT="${PORT:-38080}" ./scripts/restart-server.sh {{ args }}
 
-restart-server:
-  PORT="${PORT:-38080}" ./scripts/restart-server.sh
+restart-server *args:
+  PORT="${PORT:-38080}" ./scripts/restart-server.sh {{ args }}
 
 restart:
   ./scripts/restart-dev.sh
@@ -43,6 +43,9 @@ dev-teardown *args:
 dev-recycle *args:
   ./scripts/dev-recycle.sh {{ args }}
 
+dev-ctl *args:
+  @./scripts/dev-ctl.sh {{ args }}
+
 # Show the current worktree environment binding, addresses and init state.
 slot-info *args:
   ./scripts/generate-go.sh --cached
@@ -57,8 +60,8 @@ pg *args:
 restart-brain:
   ./oma-brain-dsh/scripts/restart.sh
 
-restart-harness:
-  bash ./scripts/restart-harness.sh
+restart-harness *args:
+  bash ./scripts/restart-harness.sh {{ args }}
 
 # Restart frontend Vite dev server in foreground. Override with: PORT=4173 API_PORT=18080 just web
 # Only stops listeners from this checkout; uses the next port when another checkout/process owns the requested port.

@@ -105,6 +105,7 @@ func (m *MasterKeyConfig) UnmarshalYAML(node *yaml.Node) error {
 type yamlDatabaseConfig struct {
 	URL         string         `yaml:"url"`
 	AutoMigrate optional[bool] `yaml:"auto_migrate"`
+	MaxConns    int            `yaml:"max_conns"`
 }
 
 type yamlNATSConfig struct {
@@ -151,7 +152,7 @@ func newYAMLConfig() yamlConfig {
 		Channels: defaults.Channels,
 		Env:      defaults.Env,
 		Server:   defaults.Server,
-		Database: yamlDatabaseConfig{URL: defaults.Database.URL},
+		Database: yamlDatabaseConfig{URL: defaults.Database.URL, MaxConns: defaults.Database.MaxConns},
 		Redis:    defaults.Redis,
 		NATS: yamlNATSConfig{
 			WorkerEventStream:     defaults.NATS.WorkerEventStream,
@@ -217,7 +218,7 @@ func (input yamlConfig) resolve() Config {
 		LLMProviderPresetsFile: input.LLMProviderPresetsFile,
 		Env:                    input.Env,
 		Server:                 input.Server,
-		Database:               DatabaseConfig{URL: input.Database.URL},
+		Database:               DatabaseConfig{URL: input.Database.URL, MaxConns: input.Database.MaxConns},
 		Redis:                  input.Redis,
 		NATS: NATSConfig{
 			WorkerEventStream:     input.NATS.WorkerEventStream,

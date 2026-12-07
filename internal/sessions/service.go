@@ -198,7 +198,7 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 			EnvironmentUUID:       env.UUID,
 			EnvironmentExternalID: env.ExternalID,
 			Metadata:              json.RawMessage(`{}`),
-			State:                 "queued",
+			State:                 h.initialWorkState(h.executionRuntime(env)),
 			Secret:                workSecret,
 			CreatedAt:             now,
 			UpdatedAt:             now,
@@ -213,24 +213,64 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 	if err != nil {
 		return db.Session{}, internalError("Could not prepare initial events", err)
 	}
-	created, _, _, _, persisted, err := h.db.CreateSessionWithEvents(r.Context(), input, prepared, h.enqueueTitle)
+	created, _, _, work, persisted, err := h.db.CreateSessionWithEvents(r.Context(), input, prepared, h.enqueueTitle)
 	if err != nil {
 		if mapped, ok := mapSessionCreateError(err); ok {
 			return db.Session{}, mapped
 		}
 		return db.Session{}, internalError("Could not create session", fmt.Errorf("create session %q: %w", sessionID, err))
 	}
-	if len(events) == 0 {
-		h.enqueuePrincipalWebhook(r.Context(), principal, "session.status_idled", created.ExternalID, nil, created.CreatedAt)
-	} else {
-		persisted, err = eventpayload.RestoreCreatedPublic(persisted, events)
-		if err != nil {
-			return db.Session{}, internalError("Could not create session", fmt.Errorf("restore session %q events: %w", sessionID, err))
-		}
-		h.publishSessionEvents(r.Context(), persisted)
-		h.enqueueWebhooksForSessionEvents(r.Context(), created.WorkspaceUUID, created.ExternalID, persisted)
+	if err := h.syncInitializeCloudHarness(r.Context(), env, created, work); err != nil {
+		return db.Session{}, err
+	}
+	if err := h.publishCreatedSessionEvents(r.Context(), principal, created, events, persisted); err != nil {
+		return db.Session{}, err
 	}
 	return created, nil
+}
+
+func (h *Handler) initialWorkState(runtime string) string {
+	if runtime == sessioncontract.CloudHarnessRuntime && h.cloudHarnessInitializer != nil {
+		return "starting"
+	}
+	return "queued"
+}
+
+func (h *Handler) publishCreatedSessionEvents(ctx context.Context, principal auth.Principal, created db.Session, events, persisted []db.SessionEvent) error {
+	if len(events) == 0 {
+		h.enqueuePrincipalWebhook(ctx, principal, "session.status_idled", created.ExternalID, nil, created.CreatedAt)
+		return nil
+	}
+	restored, err := eventpayload.RestoreCreatedPublic(persisted, events)
+	if err != nil {
+		return internalError("Could not create session", fmt.Errorf("restore session %q events: %w", created.ExternalID, err))
+	}
+	h.publishSessionEvents(ctx, restored)
+	h.enqueueWebhooksForSessionEvents(ctx, created.WorkspaceUUID, created.ExternalID, restored)
+	h.wakeCloudHarnessInitialEvents(created)
+	return nil
+}
+
+func (h *Handler) shouldSyncInitializeCloudHarness(session db.Session) bool {
+	return session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && h.cloudHarnessInitializer != nil
+}
+
+func (h *Handler) syncInitializeCloudHarness(ctx context.Context, env db.Environment, session db.Session, work db.EnvironmentWork) error {
+	if !h.shouldSyncInitializeCloudHarness(session) {
+		return nil
+	}
+	if err := h.cloudHarnessInitializer.InitializeCloudHarnessSession(ctx, env, work); err != nil {
+		return internalError("Could not create session", fmt.Errorf("initialize cloud harness session %q: %w", session.ExternalID, err))
+	}
+	return nil
+}
+
+func (h *Handler) wakeCloudHarnessInitialEvents(session db.Session) {
+	if session.ExecutionRuntime != sessioncontract.CloudHarnessRuntime || h.codeSessions == nil {
+		return
+	}
+	h.codeSessions.TriggerHarnessWake()
+	h.codeSessions.TriggerHarnessTurnDispatch()
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {

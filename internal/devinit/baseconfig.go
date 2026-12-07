@@ -24,11 +24,7 @@ func loadBaseConfig(repoRoot string) (config.Config, error) {
 	return loadBaseConfigWithImages(repoRoot, images)
 }
 
-func loadBaseConfigWithImages(repoRoot string, images imagesConfig) (config.Config, error) {
-	configPath := baseConfigPath(repoRoot)
-	if _, err := os.Stat(configPath); err != nil {
-		return config.Config{}, fmt.Errorf("base config %s is required: %w", configPath, err)
-	}
+func loadConfigAtPath(configPath string) (config.Config, error) {
 	previous, hadPrevious := os.LookupEnv("CONFIG_FILE")
 	if err := os.Setenv("CONFIG_FILE", configPath); err != nil {
 		return config.Config{}, err
@@ -40,7 +36,15 @@ func loadBaseConfigWithImages(repoRoot string, images imagesConfig) (config.Conf
 			_ = os.Unsetenv("CONFIG_FILE")
 		}
 	}()
-	base, err := config.Load()
+	return config.Load()
+}
+
+func loadBaseConfigWithImages(repoRoot string, images imagesConfig) (config.Config, error) {
+	configPath := baseConfigPath(repoRoot)
+	if _, err := os.Stat(configPath); err != nil {
+		return config.Config{}, fmt.Errorf("base config %s is required: %w", configPath, err)
+	}
+	base, err := loadConfigAtPath(configPath)
 	if err != nil {
 		return config.Config{}, err
 	}

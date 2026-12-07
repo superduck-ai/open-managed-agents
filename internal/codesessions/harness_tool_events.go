@@ -97,6 +97,9 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 	if decision, handled := h.resolveToolEventStatus(ctx, event, inspection.Status, inspection.Wake); handled {
 		return decision
 	}
+	if event.Pool == sessioncontract.HarnessToolPoolMCP {
+		return h.handleHarnessMCPToolEvent(ctx, sink, inspection, event)
+	}
 	call, err := h.db.GetSandboxToolCallByUUID(ctx, event.OrganizationUUID, event.WorkspaceUUID, event.CallUUID)
 	if errors.Is(err, db.ErrNotFound) {
 		return HarnessToolEventDecision{}
@@ -140,17 +143,17 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 		)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
-	h.notifyHarnessBatchReady(event.SessionUUID, event.ThreadUUID, settlement)
+	h.notifyHarnessBatchReady(ctx, event.SessionUUID, event.ThreadUUID, settlement)
 	decision, _ := h.resolveToolEventStatus(ctx, event, settlement.Status, settlement.Wake)
 	return decision
 }
 
-func (h *Handler) notifyHarnessBatchReady(sessionUUID, threadUUID string, settlement db.HarnessToolEventSettlement) {
+func (h *Handler) notifyHarnessBatchReady(ctx context.Context, sessionUUID, threadUUID string, settlement db.HarnessToolEventSettlement) {
 	if !settlement.BatchReady || settlement.MessageID == "" || h.service == nil || h.service.harnessBatchReadyPublisher == nil {
 		return
 	}
 	if err := h.service.harnessBatchReadyPublisher(sessionUUID, threadUUID, settlement.MessageID); err != nil {
-		h.logger.Warn("publish harness tool batch ready failed",
+		h.logger.WarnContext(ctx, "publish harness tool batch ready failed",
 			"session_uuid", sessionUUID,
 			"thread_uuid", threadUUID,
 			"message_id", settlement.MessageID,

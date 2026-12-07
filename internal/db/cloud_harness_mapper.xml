@@ -477,7 +477,9 @@
     </update>
     <update id="CancelTurnToolExecutions" result="exec">
         UPDATE harness_tool_calls
-        SET dispatch_state = 'cancelled'
+        SET dispatch_state = 'cancelled',
+            mcp_state = CASE WHEN mcp_state = 'running' THEN 'cancelled' ELSE mcp_state END,
+            mcp_finished_at = CASE WHEN mcp_state = 'running' THEN NOW() ELSE mcp_finished_at END
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
           AND execution_turn_uuid = #{ref.UUID}
           AND dispatch_state IN ('pending_approval', 'queued', 'dispatched')

@@ -119,6 +119,10 @@ func mcpUpstreamAuthenticationRejected() *httpapi.Error {
 	return httpapi.NewError(http.StatusUnauthorized, "authentication_error", "MCP upstream authentication failed")
 }
 
+func mcpWorkerUnauthenticated() error {
+	return apperr.New(apperr.Unauthenticated, "Invalid MCP worker token", nil)
+}
+
 func codeSessionRouteNotFound() error {
 	return apperr.New(apperr.NotFound, "Not found", nil)
 }

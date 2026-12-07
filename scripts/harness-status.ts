@@ -127,7 +127,7 @@ function summarizeWorkerLogs(output: string) {
         line,
       )?.[1];
     if (!log) continue;
-    if (log === "harness worker ready") {
+    if (log === "harness worker ready" || log.startsWith("harness worker ready ")) {
       activity.label = waiting.label;
       continue;
     }
@@ -190,16 +190,22 @@ interface WorkerHistory {
   lastInput: string;
 }
 
+function isLauncherCommand(command: string, prefixes: string[]): boolean {
+  return prefixes.some(
+    (prefix) => command === prefix || command.startsWith(prefix + " "),
+  );
+}
+
 function inspectWorker(
   pane: string,
   root: string,
   history: WorkerHistory,
-  launcherCommands: Set<string>,
+  launcherPrefixes: string[],
   workerPath: string,
 ): WorkerSnapshot {
   const processes = foregroundProcesses(pane, root);
   const launcher = processes?.find((entry) =>
-    launcherCommands.has(entry.cmdline ?? entry.argv?.join(" ") ?? ""),
+    isLauncherCommand(entry.cmdline ?? entry.argv?.join(" ") ?? "", launcherPrefixes),
   );
   const worker = processes?.find(
     (entry) =>
@@ -248,10 +254,10 @@ function inspectWorker(
 
 async function watchWorkers(panes: string[], root: string) {
   const workerPath = root + "/tmp/dev-harness/exe/oma-harness-worker";
-  const launcherCommands = new Set([
+  const launcherPrefixes = [
     "bash ./scripts/restart-harness.sh",
     "bash " + root + "/scripts/restart-harness.sh",
-  ]);
+  ];
   const histories = panes.map<WorkerHistory>(() => ({
     lastExit: "—",
     lastInput: "—",
@@ -268,7 +274,7 @@ async function watchWorkers(panes: string[], root: string) {
         pane,
         root,
         history,
-        launcherCommands,
+        launcherPrefixes,
         workerPath,
       );
       if (history.lastExit !== prevExit) latestExit = history.lastExit;

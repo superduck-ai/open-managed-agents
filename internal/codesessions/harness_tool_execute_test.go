@@ -33,12 +33,12 @@ func TestNotifyHarnessBatchReadyPublishesWhenBatchReady(t *testing.T) {
 	}
 	handler := &Handler{service: service, logger: slog.New(slog.DiscardHandler)}
 
-	handler.notifyHarnessBatchReady("sess-1", "thread-1", db.HarnessToolEventSettlement{BatchReady: false, MessageID: "msg-1"})
+	handler.notifyHarnessBatchReady(t.Context(), "sess-1", "thread-1", db.HarnessToolEventSettlement{BatchReady: false, MessageID: "msg-1"})
 	if gotMessage != "" {
 		t.Fatalf("unexpected publish when BatchReady is false: %q", gotMessage)
 	}
 
-	handler.notifyHarnessBatchReady("sess-1", "thread-1", db.HarnessToolEventSettlement{BatchReady: true, MessageID: "msg-1"})
+	handler.notifyHarnessBatchReady(t.Context(), "sess-1", "thread-1", db.HarnessToolEventSettlement{BatchReady: true, MessageID: "msg-1"})
 	if gotSession != "sess-1" || gotThread != "thread-1" || gotMessage != "msg-1" {
 		t.Fatalf("published = (%q, %q, %q)", gotSession, gotThread, gotMessage)
 	}

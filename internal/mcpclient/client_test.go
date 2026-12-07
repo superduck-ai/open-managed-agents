@@ -1,0 +1,252 @@
+package mcpclient
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+)
+
+func TestDiscoverPaginationAuthAndRedirectBlocking(t *testing.T) {
+	var mu sync.Mutex
+	var seenCustom, seenAuth, seenClientName string
+	var listPages atomic.Int32
+
+	streamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenCustom = r.Header.Get("X-Extra")
+		seenAuth = r.Header.Get("Authorization")
+		mu.Unlock()
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var rpc struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		switch rpc.Method {
+		case "initialize":
+			var p struct {
+				ClientInfo struct {
+					Name string `json:"name"`
+				} `json:"clientInfo"`
+			}
+			_ = json.Unmarshal(rpc.Params, &p)
+			mu.Lock()
+			seenClientName = p.ClientInfo.Name
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "sid-1")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-11-25",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]string{"name": "demo", "version": "1.0.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			var p struct {
+				Cursor string `json:"cursor"`
+			}
+			_ = json.Unmarshal(rpc.Params, &p)
+			listPages.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if p.Cursor == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpc.ID,
+					"result": map[string]any{
+						"tools": []map[string]any{
+							{
+								"name":        "search",
+								"description": "Search items",
+								"inputSchema": map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}},
+								"annotations": map[string]any{"readOnlyHint": true},
+							},
+						},
+						"nextCursor": "page-2",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{
+							"name":        "create",
+							"description": "Create item",
+							"inputSchema": map[string]any{"type": "object"},
+						},
+					},
+				},
+			})
+		default:
+			http.Error(w, "unknown method", http.StatusBadRequest)
+		}
+	}))
+	defer streamSrv.Close()
+
+	disc := Discover(t.Context(), streamSrv.Client().Transport, DiscoveryRequest{
+		ServerURL:    streamSrv.URL + "/mcp",
+		ServerPrefix: "demo",
+		Headers:      map[string]string{"X-Extra": "yes", "Authorization": "should-not-override"},
+	})
+	if disc.Status != db.HarnessMCPCatalogReady {
+		t.Fatalf("discover failed: %+v", disc)
+	}
+	if listPages.Load() != 2 || len(disc.Tools) != 2 {
+		t.Fatalf("pages=%d tools=%+v, want 2 pages / 2 tools", listPages.Load(), disc.Tools)
+	}
+	if disc.Tools[0].Name != "mcp__demo__search" || !disc.Tools[0].ReadOnly || disc.Tools[1].ReadOnly {
+		t.Fatalf("unexpected tools: %+v", disc.Tools)
+	}
+	mu.Lock()
+	if seenCustom != "yes" || seenAuth != "" || seenClientName != clientName {
+		t.Fatalf("headers/clientInfo mismatch: custom=%q auth=%q client=%q", seenCustom, seenAuth, seenClientName)
+	}
+	mu.Unlock()
+
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(headerNotForwarded, "true")
+		http.Error(w, "invalid token", http.StatusUnauthorized)
+	}))
+	defer authSrv.Close()
+	authDisc := Discover(t.Context(), authSrv.Client().Transport, DiscoveryRequest{
+		ServerURL:    authSrv.URL,
+		ServerPrefix: "auth",
+	})
+	if authDisc.Status != db.HarnessMCPCatalogAuthFailed {
+		t.Fatalf("expected auth_failed discovery, got %+v", authDisc)
+	}
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://evil.example/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	redirDisc := Discover(t.Context(), redirSrv.Client().Transport, DiscoveryRequest{
+		ServerURL:    redirSrv.URL,
+		ServerPrefix: "redir",
+	})
+	if redirDisc.Status != db.HarnessMCPCatalogConnectionFailed {
+		t.Fatalf("expected redirect blocked as connection_failed, got %+v", redirDisc)
+	}
+}
+
+func TestSessionCloseDeleteTimeoutAndInt64ArgumentsAndPageCap(t *testing.T) {
+	unblockDelete := make(chan struct{})
+	var wireNumber string
+	var pageNum atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			select {
+			case <-r.Context().Done():
+			case <-unblockDelete:
+			}
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		rawBody, _ := io.ReadAll(r.Body)
+		dec := json.NewDecoder(bytes.NewReader(rawBody))
+		dec.UseNumber()
+		var rpc struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		_ = dec.Decode(&rpc)
+		switch rpc.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "sid-regress")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-11-25",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]string{"name": "demo", "version": "1.0.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			if num, ok := rpc.Params.Arguments["record_id"].(json.Number); ok {
+				wireNumber = num.String()
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": "ok"}}},
+			})
+		case "tools/list":
+			p := int(pageNum.Add(1))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{{
+						"name":        "tool_" + strconv.Itoa(p),
+						"description": "Tool " + strconv.Itoa(p),
+						"inputSchema": map[string]any{"type": "object"},
+					}},
+					"nextCursor": "cursor-" + strconv.Itoa(p+1),
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+	defer close(unblockDelete)
+
+	start := time.Now()
+	outcome := CallTool(t.Context(), srv.Client().Transport, CallRequest{
+		ServerURL:      srv.URL,
+		RemoteToolName: "lookup",
+		Arguments:      json.RawMessage(`{"record_id":9007199254740993}`),
+		CloseTimeout:   50 * time.Millisecond,
+	}, nil)
+	elapsed := time.Since(start)
+	if outcome.State != db.HarnessMCPCallStateSucceeded {
+		t.Fatalf("CallTool failed: %+v", outcome)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("CallTool took %v waiting on hanging DELETE", elapsed)
+	}
+	if wireNumber != "9007199254740993" {
+		t.Fatalf("wire record_id = %q, want 9007199254740993", wireNumber)
+	}
+
+	disc := Discover(t.Context(), srv.Client().Transport, DiscoveryRequest{
+		ServerURL:    srv.URL,
+		ServerPrefix: "demo",
+		CloseTimeout: 50 * time.Millisecond,
+	})
+	if disc.Status != db.HarnessMCPCatalogConnectionFailed || !strings.Contains(disc.ErrorMessage, "exceeded 20 pages") {
+		t.Fatalf("expected connection_failed when pagination exceeds maxToolPages, got %+v", disc)
+	}
+}

@@ -33,6 +33,7 @@ func (h *Handler) RegisterV2Routes(router chi.Router) {
 		r.Post("/{call_id}/oauth-credential", h.handleToolOAuthCredential)
 	})
 	router.Get("/ccr-sessions/{code_session_id}/harness/turns/{turn_uuid}/skills", h.handleHarnessSkills)
+	router.Get("/ccr-sessions/{code_session_id}/harness/turns/{turn_uuid}/mcp-tools", h.handleHarnessMCPTools)
 	router.Route("/ccr-sessions/{code_session_id}/harness/turns/{turn_uuid}/tools/{task_uuid}", func(r chi.Router) {
 		r.Post("/", h.handleHarnessToolSubmit)
 		r.Get("/", h.handleHarnessToolWait)

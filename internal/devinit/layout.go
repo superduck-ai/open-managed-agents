@@ -10,17 +10,13 @@ import (
 )
 
 const (
-	// Listener ports are probed per start; these ranges keep the services
-	// apart while scanning for a free port.
-	apiPortScanBase = 40000
-	webPortScanBase = 61000
-	portScanLimit   = 200
+	ServerReplicaCount    = 3
+	apiPortScanBase       = 40000
+	apiServerPortScanBase = 40300
+	webPortScanBase       = 61000
+	portScanLimit         = 200
 )
 
-// Layout describes the worktree-local environment identity and paths.
-// Infrastructure resources live inside the per-environment compose stack
-// under their fixed names (claude_api, claude-files, default NATS names),
-// so there is nothing to derive here beyond the public routes.
 type Layout struct {
 	Name     string
 	EnvID    string
@@ -33,15 +29,14 @@ type Layout struct {
 	RunDir          string
 	StateDir        string
 	SecretsDir      string
+	CaddyDir        string
+	CaddyConfig     string
 	BindingFile     string
 	GeneratedConfig string
 	StateFile       string
 	CredentialsFile string
 }
 
-// NewLayout derives the environment from the binding and the worktree base
-// config. Listener ports are runtime state attached by the restart scripts
-// through RuntimePorts, not derived here.
 func NewLayout(binding EnvBinding, repoRoot string) (Layout, error) {
 	if strings.TrimSpace(binding.Name) == "" || strings.TrimSpace(binding.EnvID) == "" {
 		return Layout{}, fmt.Errorf("binding name and env_id are required")
@@ -50,6 +45,7 @@ func NewLayout(binding EnvBinding, repoRoot string) (Layout, error) {
 	apiRoute := "oma-" + binding.Name + "-api"
 	webRoute := "oma-" + binding.Name + "-web"
 	stateDir := generatedDir(repoRoot)
+	caddyDir := filepath.Join(stateDir, "caddy")
 	return Layout{
 		Name:            binding.Name,
 		EnvID:           binding.EnvID,
@@ -60,6 +56,8 @@ func NewLayout(binding EnvBinding, repoRoot string) (Layout, error) {
 		RunDir:          filepath.Join(repoRoot, ".run"),
 		StateDir:        stateDir,
 		SecretsDir:      filepath.Join(stateDir, "secrets"),
+		CaddyDir:        caddyDir,
+		CaddyConfig:     filepath.Join(caddyDir, "Caddyfile"),
 		BindingFile:     filepath.Join(repoRoot, ".run", "env.json"),
 		GeneratedConfig: filepath.Join(stateDir, "config.yaml"),
 		StateFile:       filepath.Join(stateDir, "state.json"),
@@ -67,17 +65,63 @@ func NewLayout(binding EnvBinding, repoRoot string) (Layout, error) {
 	}, nil
 }
 
-// ProbeFreePort returns the first free loopback TCP port at or above base.
+func (l Layout) ServerConfigPath(instance int) string {
+	return filepath.Join(l.StateDir, fmt.Sprintf("config.server-%d.yaml", instance))
+}
+
 func ProbeFreePort(base int) (int, error) {
-	for offset := 0; offset <= portScanLimit; offset++ {
-		port := base + offset
-		listener, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
-		if err == nil {
-			_ = listener.Close()
-			return port, nil
+	ports, err := ProbeFreePorts(base, 1)
+	if err != nil {
+		return 0, err
+	}
+	return ports[0], nil
+}
+
+func ProbeFreePorts(base, count int, exclude ...int) ([]int, error) {
+	if count < 1 {
+		return nil, nil
+	}
+	skipped := make(map[int]bool, len(exclude))
+	for _, port := range exclude {
+		if port > 0 {
+			skipped[port] = true
 		}
 	}
-	return 0, fmt.Errorf("no free loopback port between %d and %d", base, base+portScanLimit)
+	listeners := make([]net.Listener, 0, count)
+	defer func() {
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+	}()
+	ports := make([]int, 0, count)
+	for offset := 0; offset <= portScanLimit && len(ports) < count; offset++ {
+		port := base + offset
+		if skipped[port] {
+			continue
+		}
+		listener, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+		if err == nil {
+			listeners = append(listeners, listener)
+			ports = append(ports, port)
+			skipped[port] = true
+		}
+	}
+	if len(ports) < count {
+		return nil, fmt.Errorf("no free loopback port between %d and %d", base, base+portScanLimit)
+	}
+	return ports, nil
+}
+
+func loopbackPortFree(port int) bool {
+	if port < 1 {
+		return false
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
+	if err != nil {
+		return false
+	}
+	_ = listener.Close()
+	return true
 }
 
 // redisURLWithPort points the generated config at the per-environment Redis

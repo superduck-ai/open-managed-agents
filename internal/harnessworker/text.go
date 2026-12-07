@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
+	"charm.land/fantasy/providers/openaicompat"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
@@ -38,7 +41,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	}
 	var available []fantasy.Tool
 	if toolCount < db.HarnessMaxToolCalls {
-		available, err = w.modelTools(session, claim)
+		available, err = w.modelTools(ctx, session, claim, token)
 		if err != nil {
 			return err
 		}
@@ -131,6 +134,7 @@ const (
 
 type modelConfig struct {
 	id              string
+	apiBackend      string
 	prompt          string
 	maxOutputTokens int64
 	contextWindow   int64
@@ -145,8 +149,13 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 	if err != nil {
 		return modelConfig{}, fmt.Errorf("resolve harness session model: %w", err)
 	}
+	apiBackend := selected.Provider.APIBackend
+	if apiBackend == "" {
+		apiBackend = llmproviders.Messages
+	}
 	config := modelConfig{
 		id:              selected.QualifiedModelID(),
+		apiBackend:      apiBackend,
 		prompt:          prompt,
 		maxOutputTokens: defaultMaxOutputTokens,
 		contextWindow:   defaultContextWindow,
@@ -160,28 +169,53 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 	return config, nil
 }
 
-func (w *Worker) languageModel(ctx context.Context, turnID, token, purpose, modelID string, client *http.Client) (fantasy.LanguageModel, error) {
+func (w *Worker) languageModel(ctx context.Context, turnID, token, purpose string, config modelConfig, client *http.Client) (fantasy.LanguageModel, error) {
 	headers := map[string]string{sessioncontract.HarnessTurnHeader: turnID}
 	if purpose != "" {
 		headers["X-OMA-Model-Purpose"] = purpose
 	}
-	provider, err := anthropic.New(
-		anthropic.WithBaseURL(w.apiURL), anthropic.WithAPIKey(token),
-		anthropic.WithHTTPClient(client),
-		anthropic.WithHeaders(headers),
-	)
+	provider, err := w.modelProvider(config.apiBackend, token, headers, client)
 	if err != nil {
 		return nil, errors.New("configure harness model provider")
 	}
-	model, err := provider.LanguageModel(ctx, modelID)
+	model, err := provider.LanguageModel(ctx, config.id)
 	if err != nil {
 		return nil, errors.New("configure harness session model")
 	}
 	return model, nil
 }
 
+func (w *Worker) modelProvider(apiBackend, token string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
+	if apiBackend == llmproviders.ChatCompletions {
+		baseURL, err := chatCompletionsBaseURL(w.apiURL)
+		if err != nil {
+			return nil, err
+		}
+		return openaicompat.New(
+			openaicompat.WithBaseURL(baseURL),
+			openaicompat.WithAPIKey(token),
+			openaicompat.WithHTTPClient(client),
+			openaicompat.WithHeaders(headers),
+		)
+	}
+	return anthropic.New(
+		anthropic.WithBaseURL(w.apiURL),
+		anthropic.WithAPIKey(token),
+		anthropic.WithHTTPClient(client),
+		anthropic.WithHeaders(headers),
+	)
+}
+
+func chatCompletionsBaseURL(apiURL string) (string, error) {
+	trimmed := strings.TrimRight(apiURL, "/")
+	if strings.HasSuffix(trimmed, "/v1") {
+		return trimmed, nil
+	}
+	return url.JoinPath(trimmed, "v1")
+}
+
 func (w *Worker) model(ctx context.Context, turnID, token string, config modelConfig, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, string, error) {
-	model, err := w.languageModel(ctx, turnID, token, "", config.id, client)
+	model, err := w.languageModel(ctx, turnID, token, "", config, client)
 	if err != nil {
 		return nil, "", err
 	}

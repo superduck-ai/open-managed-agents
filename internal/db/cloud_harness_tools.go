@@ -214,6 +214,24 @@ func (d *DB) HarnessTurnTask(ctx context.Context, ref HarnessTurnRef) (HarnessTa
 	return row.task(ref), row.State, err
 }
 
+func (d *DB) HarnessTurnRootUUID(ctx context.Context, ref HarnessTurnRef) (string, error) {
+	ref = ref.normalized()
+	if ref.ThreadUUID == ref.SessionUUID {
+		return ref.UUID, nil
+	}
+	row, found, err := NewCloudHarnessMapper(d.mapperDB).Find(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", ErrNotFound
+	}
+	if row.ParentTurnUUID != nil && *row.ParentTurnUUID != "" {
+		return *row.ParentTurnUUID, nil
+	}
+	return ref.UUID, nil
+}
+
 func (d *DB) ActiveHarnessTool(ctx context.Context, ref HarnessTurnRef, taskUUID string, epoch int64) (HarnessTool, error) {
 	ref = ref.normalized()
 	mapper := NewCloudHarnessMapper(d.mapperDB)
@@ -273,6 +291,9 @@ func (d *DB) FinishHarnessTool(ctx context.Context, sessionID string, lease Harn
 		}
 		mapper := NewCloudHarnessMapper(executor)
 		if err := finishHarnessToolTx(ctx, executor, mapper, lease, taskUUID, result); err != nil {
+			return err
+		}
+		if err := clampHarnessSettledEventTimesTx(ctx, executor, session, events); err != nil {
 			return err
 		}
 		batch, err := insertSessionHistoryTx(ctx, executor, session, events)

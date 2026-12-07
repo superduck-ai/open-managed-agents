@@ -136,6 +136,7 @@ type ServerConfig struct {
 type DatabaseConfig struct {
 	URL         string `yaml:"url"`
 	AutoMigrate bool   `yaml:"auto_migrate"`
+	MaxConns    int    `yaml:"max_conns"`
 }
 
 type RedisConfig struct {

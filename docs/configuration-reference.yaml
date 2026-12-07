@@ -19,6 +19,7 @@ database:
   url: postgresql://claude:123456@localhost:5432/claude_api?sslmode=disable
   # Derived default: true for dev and false for prod.
   auto_migrate: true
+  max_conns: 30
 
 redis:
   url: redis://localhost:6379
@@ -130,7 +131,7 @@ e2b:
 
 environment_runner:
   enabled: true
-  concurrency: 2
+  concurrency: 4
   package_provision_timeout: 2m
   # Optional environment-manager build selected for each new or replacement sandbox
   # before packages and task-run, so Manager upgrades do not require a new image.
@@ -174,9 +175,10 @@ code_session:
   upstream_proxy_ca_key_file: ""
   # Dangerous local fake-IP/TUN diagnostic switch; keep false in production.
   upstream_proxy_disable_ssrf_protection: false
-  # Required when environment_runner.agent_mode is brain. The file holds the
-  # shared fleet token (at least 32 characters) that oma-brain-dsh sends to
-  # POST /v1/code/brain/claims; mount it like the JWT signing key.
+  # Shared fleet token file (at least 32 characters); required when
+  # environment_runner.agent_mode is brain (POST /v1/code/brain/claims) and also
+  # authenticates oma-harness-worker MCP callbacks (/v1/code/harness/mcp-calls/*).
+  # Mount it like the JWT signing key.
   brain_claim_token_file: ""
 
 observability:

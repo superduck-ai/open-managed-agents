@@ -5,10 +5,7 @@ import (
 	"fmt"
 )
 
-// SetRuntime rewrites the generated config with freshly probed listener
-// ports and records them in state so the next restart knows what to stop.
-// Either port may be zero to keep the previous value.
-func SetRuntime(ctx context.Context, repoRoot string, apiPort, webPort int) error {
+func SetRuntime(ctx context.Context, repoRoot string, apiPort, webPort int, apiServerPorts ...int) error {
 	repoRoot, err := filepathEvalSymlinks(repoRoot)
 	if err != nil {
 		return err
@@ -18,10 +15,10 @@ func SetRuntime(ctx context.Context, repoRoot string, apiPort, webPort int) erro
 		return err
 	}
 	defer unlock()
-	return setRuntimeLocked(ctx, repoRoot, apiPort, webPort)
+	return setRuntimeLocked(ctx, repoRoot, apiPort, webPort, apiServerPorts)
 }
 
-func setRuntimeLocked(ctx context.Context, repoRoot string, apiPort, webPort int) error {
+func setRuntimeLocked(ctx context.Context, repoRoot string, apiPort, webPort int, apiServerPorts []int) error {
 	binding, found, err := LoadBinding(envFilePath(repoRoot))
 	if err != nil {
 		return err
@@ -44,30 +41,28 @@ func setRuntimeLocked(ctx context.Context, repoRoot string, apiPort, webPort int
 	if !found {
 		return fmt.Errorf("environment state %s is missing; rerun dev-init", layout.StateFile)
 	}
-	runtime := RuntimePorts{APIPort: apiPort, WebPort: webPort}
+	runtime := RuntimePorts{APIPort: apiPort, WebPort: webPort, APIServerPorts: clonePorts(apiServerPorts)}
 	if state.Runtime != nil {
 		if runtime.APIPort == 0 {
 			runtime.APIPort = state.Runtime.APIPort
+		}
+		if len(runtime.APIServerPorts) == 0 {
+			runtime.APIServerPorts = clonePorts(state.Runtime.APIServerPorts)
 		}
 		if runtime.WebPort == 0 {
 			runtime.WebPort = state.Runtime.WebPort
 		}
 		runtime.RedisPort = state.Runtime.RedisPort
 	}
-	if runtime.APIPort == 0 {
-		if runtime.APIPort, err = ProbeFreePort(apiPortScanBase); err != nil {
-			return err
-		}
-	}
-	if runtime.WebPort == 0 {
-		if runtime.WebPort, err = ProbeFreePort(webPortScanBase); err != nil {
-			return err
-		}
+	if err := ensureListenerPorts(binding, &runtime); err != nil {
+		return err
 	}
 	stackPorts, err := EnsureStack(ctx, repoRoot, binding, &runtime)
 	if err != nil {
 		return err
 	}
+	runtime.APIPort = stackPorts.APIPort
+	runtime.APIServerPorts = stackPorts.APIServerPorts
 	runtime.PGPort = stackPorts.PGPort
 	runtime.RedisPort = stackPorts.RedisPort
 	runtime.NATSPort = stackPorts.NATSPort
@@ -94,13 +89,17 @@ func setRuntimeLocked(ctx context.Context, repoRoot string, apiPort, webPort int
 	return SaveState(layout, state)
 }
 
-func ensureListenerPorts(runtime *RuntimePorts) error {
+func ensureListenerPorts(binding EnvBinding, runtime *RuntimePorts) error {
 	var err error
 	if runtime.APIPort == 0 {
-		runtime.APIPort, err = ProbeFreePort(apiPortScanBase)
-		if err != nil {
-			return err
+		ports, probeErr := ProbeFreePorts(apiPortScanBase+portScanOffset(binding), 1, runtime.APIServerPorts...)
+		if probeErr != nil {
+			return probeErr
 		}
+		runtime.APIPort = ports[0]
+	}
+	if err = ensureAPIServerPorts(binding, runtime); err != nil {
+		return err
 	}
 	if runtime.WebPort == 0 {
 		runtime.WebPort, err = ProbeFreePort(webPortScanBase)

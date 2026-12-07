@@ -1,0 +1,266 @@
+package devinit
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+)
+
+type dockerSandboxInspectLine struct {
+	ID     string            `json:"id"`
+	Name   string            `json:"name"`
+	Status string            `json:"status"`
+	Labels map[string]string `json:"labels"`
+}
+
+type e2bSandboxMetadataLabel struct {
+	EnvironmentID string `json:"environment_id"`
+	WorkID        string `json:"work_id"`
+	WorkspaceID   string `json:"workspace_id"`
+}
+
+func sandboxContainerPrefix(envName string) string {
+	return "e2b-envd-" + envName + "-"
+}
+
+func inspectEnvironmentSandboxes(ctx context.Context, env controlEnvironment) ([]SandboxStatus, error) {
+	if !env.bound {
+		return nil, fmt.Errorf("sandbox inspection requires a bound environment")
+	}
+	if _, err := exec.LookPath("docker"); err != nil {
+		return nil, err
+	}
+	prefix := sandboxContainerPrefix(env.binding.Name)
+	psOut, err := exec.CommandContext(ctx, "docker", "ps", "-aq", "--filter", "name=^/"+prefix).Output()
+	if err != nil {
+		return nil, fmt.Errorf("list sandbox containers: %w", err)
+	}
+	ids := strings.Fields(string(psOut))
+	if len(ids) == 0 {
+		return []SandboxStatus{}, nil
+	}
+	sandboxes := make([]SandboxStatus, 0, len(ids))
+	for _, id := range ids {
+		sbx, ok := inspectSingleSandboxContainer(ctx, id, prefix)
+		if ok {
+			sandboxes = append(sandboxes, sbx)
+		}
+	}
+	enrichSandboxSessions(ctx, env, sandboxes)
+	slices.SortFunc(sandboxes, func(a, b SandboxStatus) int {
+		return strings.Compare(a.ContainerName, b.ContainerName)
+	})
+	return sandboxes, nil
+}
+
+func inspectSingleSandboxContainer(ctx context.Context, containerID, prefix string) (SandboxStatus, bool) {
+	format := `{"id":{{json .Id}},"name":{{json .Name}},"status":{{json .State.Status}},"labels":{{json .Config.Labels}}}`
+	raw, err := exec.CommandContext(ctx, "docker", "inspect", "-f", format, containerID).Output()
+	if err != nil {
+		return SandboxStatus{}, false
+	}
+	var inspected dockerSandboxInspectLine
+	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &inspected); err != nil {
+		return SandboxStatus{}, false
+	}
+	name := strings.TrimPrefix(inspected.Name, "/")
+	if !strings.HasPrefix(name, prefix) {
+		return SandboxStatus{}, false
+	}
+	sandboxID := inspected.Labels["e2b.local.sandbox_id"]
+	if sandboxID == "" {
+		sandboxID = strings.TrimPrefix(name, prefix)
+	}
+	shortID := inspected.ID
+	if len(shortID) > 12 {
+		shortID = shortID[:12]
+	}
+	status := SandboxStatus{
+		SandboxID:     sandboxID,
+		ContainerID:   shortID,
+		ContainerName: name,
+		State:         inspected.Status,
+	}
+	if metaRaw := inspected.Labels["e2b.local.sandbox.metadata"]; metaRaw != "" {
+		var meta e2bSandboxMetadataLabel
+		if json.Unmarshal([]byte(metaRaw), &meta) == nil {
+			status.EnvironmentID = meta.EnvironmentID
+			status.WorkID = meta.WorkID
+			status.WorkspaceID = meta.WorkspaceID
+		}
+	}
+	return status, true
+}
+
+func enrichSandboxSessions(ctx context.Context, env controlEnvironment, sandboxes []SandboxStatus) {
+	if len(sandboxes) == 0 {
+		return
+	}
+	cfg, err := loadConfigAtPath(env.configPath)
+	if err != nil {
+		return
+	}
+	dbCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	database, err := db.OpenExisting(dbCtx, cfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		return
+	}
+	defer database.Close()
+	for i := range sandboxes {
+		sbx := &sandboxes[i]
+		if sbx.WorkspaceID == "" || sbx.EnvironmentID == "" || sbx.WorkID == "" {
+			continue
+		}
+		work, workErr := database.GetEnvironmentWork(dbCtx, sbx.WorkspaceID, sbx.EnvironmentID, sbx.WorkID)
+		if workErr != nil {
+			continue
+		}
+		sbx.SessionID = work.SessionExternalID
+		if work.SessionExternalID != "" {
+			if code, codeErr := database.GetCodeSessionBySessionExternalID(dbCtx, sbx.WorkspaceID, work.SessionExternalID); codeErr == nil {
+				sbx.CodeSessionID = code.ExternalID
+			}
+		}
+	}
+}
+
+func selectTargetSandboxes(sandboxes []SandboxStatus, opts ControlOptions) ([]SandboxStatus, error) {
+	if opts.All {
+		return sandboxes, nil
+	}
+	if opts.SandboxID == "" && opts.SessionID == "" {
+		return nil, fmt.Errorf("specify --sandbox <id>, --session <session_id>, or --all")
+	}
+	var matched []SandboxStatus
+	for _, sbx := range sandboxes {
+		if opts.SandboxID != "" && (sbx.SandboxID == opts.SandboxID || sbx.ContainerName == opts.SandboxID || sbx.ContainerID == opts.SandboxID) {
+			matched = append(matched, sbx)
+			continue
+		}
+		if opts.SessionID != "" && sbx.SessionID == opts.SessionID {
+			matched = append(matched, sbx)
+		}
+	}
+	if len(matched) == 0 {
+		if opts.SessionID != "" {
+			return nil, fmt.Errorf("no sandbox container in this environment matches session %s", opts.SessionID)
+		}
+		return nil, fmt.Errorf("no sandbox container in this environment matches %s", opts.SandboxID)
+	}
+	return matched, nil
+}
+
+func runSandboxControl(ctx context.Context, env controlEnvironment, opts ControlOptions) ([]ControlTargetResult, string, error) {
+	sandboxes, err := inspectEnvironmentSandboxes(ctx, env)
+	if err != nil {
+		return nil, "", err
+	}
+	targets, err := selectTargetSandboxes(sandboxes, opts)
+	if err != nil {
+		return nil, "", err
+	}
+	prefix := sandboxContainerPrefix(env.binding.Name)
+	var signalName string
+	if opts.Action == "kill" {
+		_, sigLabel, sigErr := ParseControlSignal(opts.Signal, true)
+		if sigErr != nil {
+			return nil, "", sigErr
+		}
+		signalName = sigLabel
+	}
+	results := make([]ControlTargetResult, 0, len(targets))
+	for _, sbx := range targets {
+		if !strings.HasPrefix(sbx.ContainerName, prefix) {
+			return nil, "", fmt.Errorf("refusing to operate on foreign container %s", sbx.ContainerName)
+		}
+		nextState, err := executeSandboxAction(ctx, env, sbx, opts, signalName)
+		if err != nil {
+			return nil, "", err
+		}
+		results = append(results, ControlTargetResult{
+			Kind:  "sandbox",
+			ID:    sbx.SandboxID,
+			State: nextState,
+		})
+	}
+	return results, signalName, nil
+}
+
+func executeSandboxAction(ctx context.Context, env controlEnvironment, sbx SandboxStatus, opts ControlOptions, signalName string) (string, error) {
+	switch opts.Action {
+	case "kill":
+		if opts.ContainerOnly {
+			out, err := exec.CommandContext(ctx, "docker", "kill", "--signal", signalName, sbx.ContainerName).CombinedOutput()
+			if err != nil {
+				return "", fmt.Errorf("docker kill %s: %s: %w", sbx.ContainerName, strings.TrimSpace(string(out)), err)
+			}
+			return "exited", nil
+		}
+		deleteSandboxFromLocalGateway(ctx, env, sbx.SandboxID)
+		out, err := exec.CommandContext(ctx, "docker", "rm", "-f", sbx.ContainerName).CombinedOutput()
+		if err != nil && !strings.Contains(string(out), "No such container") {
+			return "", fmt.Errorf("docker rm %s: %s: %w", sbx.ContainerName, strings.TrimSpace(string(out)), err)
+		}
+		return "removed", nil
+	case "pause":
+		out, err := exec.CommandContext(ctx, "docker", "pause", sbx.ContainerName).CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("docker pause %s: %s: %w", sbx.ContainerName, strings.TrimSpace(string(out)), err)
+		}
+		return "paused", nil
+	case "unpause":
+		out, err := exec.CommandContext(ctx, "docker", "unpause", sbx.ContainerName).CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("docker unpause %s: %s: %w", sbx.ContainerName, strings.TrimSpace(string(out)), err)
+		}
+		return "running", nil
+	default:
+		return "", fmt.Errorf("unsupported sandbox action %q", opts.Action)
+	}
+}
+
+type partialE2BKeyConfig struct {
+	E2B struct {
+		APIKey string `yaml:"api_key"`
+	} `yaml:"e2b"`
+}
+
+func deleteSandboxFromLocalGateway(ctx context.Context, env controlEnvironment, sandboxID string) {
+	if env.state.Runtime == nil || env.state.Runtime.E2BPort <= 0 || sandboxID == "" {
+		return
+	}
+	apiKey := "e2b_0000000000000000000000000000000000000000"
+	if raw, err := os.ReadFile(env.configPath); err == nil {
+		var parsed partialE2BKeyConfig
+		if yaml.Unmarshal(raw, &parsed) == nil && parsed.E2B.APIKey != "" {
+			apiKey = parsed.E2B.APIKey
+		}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/sandboxes/%s", env.state.Runtime.E2BPort, sandboxID)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+}

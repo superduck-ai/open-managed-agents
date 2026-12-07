@@ -60,11 +60,12 @@ func TestEnsureListenerPortsPreservesRunningListeners(t *testing.T) {
 	}
 	defer listener.Close()
 	port := listener.Addr().(*net.TCPAddr).Port
+	binding := EnvBinding{Name: "test", EnvID: "test"}
 	runtime := RuntimePorts{APIPort: port, WebPort: port}
-	if err := ensureListenerPorts(&runtime); err != nil {
+	if err := ensureListenerPorts(binding, &runtime); err != nil {
 		t.Fatal(err)
 	}
-	if runtime.APIPort != port || runtime.WebPort != port {
+	if runtime.APIPort != port || runtime.WebPort != port || len(runtime.APIServerPorts) != ServerReplicaCount {
 		t.Fatal("initialization changed a running listener port")
 	}
 }

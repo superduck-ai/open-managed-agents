@@ -47,7 +47,7 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 }
 
 func (w *Worker) compactionModel(ctx context.Context, turnID, token string, config modelConfig, client *http.Client) (*fantasyadapter.FantasyModel, error) {
-	model, err := w.languageModel(ctx, turnID, token, "compaction", config.id, client)
+	model, err := w.languageModel(ctx, turnID, token, "compaction", config, client)
 	if err != nil {
 		return nil, err
 	}
@@ -63,18 +63,23 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 
 	model, err := w.compactionModel(ctx, claim.Lease.Ref.UUID, token, config, events.client)
 	if err != nil {
-		return errors.Join(err, events.writer.Close(), <-events.done)
+		return errors.Join(err, events.abort())
 	}
 	result, modelErr := model.Complete(ctx, history)
 	facts, factsErr := events.capture.facts()
 	if factsErr != nil {
 		facts = codesessions.HarnessModelFacts{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}
 	}
-	if err := errors.Join(modelErr, events.capture.open(), factsErr); err != nil {
-		if ctx.Err() != nil {
-			events.cancelEvents()
-			_ = events.writer.Close()
-			return fmt.Errorf("harness compaction stream: %w", errors.Join(err, <-events.done))
+	var openErr error
+	if events.opened() {
+		openErr = events.capture.open()
+	}
+	if err := errors.Join(modelErr, openErr, factsErr); err != nil {
+		if ctx.Err() != nil || !events.opened() {
+			if ctx.Err() != nil {
+				events.cancelEvents()
+			}
+			return fmt.Errorf("harness compaction stream: %w", errors.Join(err, events.abort()))
 		}
 		if facts.ErrorType == "" {
 			facts.ErrorType = "invalid_response"

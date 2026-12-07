@@ -30,7 +30,7 @@ just dev-init
 2. 首次创建 `.run/config.yaml` 和 `.run/dev-init.yaml`，默认启用 Brain 模式。
 3. 自动生成当前 worktree 的 JWT 签名私钥、代理 CA 私钥和 Vault KEK，文件保存在 `.run/secrets/`，权限为 `0600`。
 4. 在本机共享目录缺少 provider 文件时，创建 `~/.oma-dev/model-providers.yaml` 模板。新 worktree 的初始化文件会引用它的绝对路径。
-5. 启动当前环境独立的 PostgreSQL、Redis、三节点 NATS、MinIO 和 e2b-local，应用数据库迁移，创建开发账号、两个 workspace、四个客户端 API key，并按定义为组织写入共享 provider，两个 workspace 使用同一模型目录。
+5. 启动当前环境独立的 PostgreSQL、Redis、三节点 NATS、MinIO、e2b-local 和 Caddy 负载均衡器，应用数据库迁移，创建开发账号、两个 workspace、四个客户端 API key，并按定义为组织写入共享 provider，两个 workspace 使用同一模型目录。
 
 默认入口只在首次缺少输入时为当前 worktree 准备密钥；若已提供 `fixed_secrets_dir` 中的 JWT 和代理 CA 私钥，则复用并复制到 `.run/generated/secrets/`。已有配置、共享 provider 文件和密钥不会被覆盖或隐式轮换。环境已绑定但人工输入配置丢失时会报错，要求恢复原文件，避免误生成新 Vault 主密钥导致旧数据无法解密。
 
@@ -97,9 +97,9 @@ herdr
 just restart
 ```
 
-首次运行会创建 `OMA services` 标签页。左侧为 `oma-server`，右上为执行服务，右下为 Web。后端监听成功后，脚本读取生效配置并启动执行服务，等它就绪后再启动 Web。默认启动 `oma-brain`。在 `.run/config.yaml` 中设置 `environment_runner.cloud_harness: true` 后，右上执行区域拆分为三个并发 Worker 分屏（`oma-harness-1`、`oma-harness-2`、`oma-harness-3`），用于测试多 Worker 竞争拉取与执行 JetStream 投递。每个常驻 Worker 逐条拉取 JetStream 投递，收到后立即开始处理；同一 Session 的输入按顺序处理，不同 Session 可以并行。左下的 `harness-status` 每秒刷新每个 Worker 进行中的 agent loop 数量与汇总、最近结束输入的阶段和耗时，以及上一个 Worker 进程的退出状态。
+首次运行会创建 `OMA services` 标签页。绑定环境下左侧拆分为三个独立的后端分屏（`oma-server-1`、`oma-server-2`、`oma-server-3`），由本环境 Compose 栈中的 Caddy 负载均衡器统一对外暴露同一个 `http://oma-<name>-api.localhost` 域名；右上为执行服务，右下为 Web。三个后端实例依次就绪后，脚本读取生效配置并启动执行服务，等它就绪后再启动 Web。默认启动 `oma-brain`。在 `.run/config.yaml` 中设置 `environment_runner.cloud_harness: true` 后，右上执行区域拆分为三个并发 Worker 分屏（`oma-harness-1`、`oma-harness-2`、`oma-harness-3`），用于测试多 Worker 竞争拉取与执行 JetStream 投递。每个常驻 Worker 逐条拉取 JetStream 投递，收到后立即开始处理；同一 Session 的输入按顺序处理，不同 Session 可以并行。左下的 `harness-status` 每秒刷新每个 Worker 进行中的 agent loop 数量与汇总、最近结束输入的阶段和耗时，以及上一个 Worker 进程的退出状态。
 
-再次执行 `just restart` 会安全停止并替换当前 Herdr workspace 中属于这个 worktree 的服务和状态分屏。新分屏等待 shell 就绪后才发送启动命令。全部启动成功后切换到服务页，失败原因和最近输出显示在控制分屏。请保留 `oma-server`、`oma-brain` 或 `oma-harness-1`/`oma-harness-2`/`oma-harness-3`、`harness-status` 和 `web` 分屏名称，并从单独的控制分屏执行重启。
+再次执行 `just restart` 会安全停止并替换当前 Herdr workspace 中属于这个 worktree 的服务和状态分屏。新分屏等待 shell 就绪后才发送启动命令。全部启动成功后切换到服务页，失败原因和最近输出显示在控制分屏。请保留 `oma-server-1`/`oma-server-2`/`oma-server-3`（未绑定环境为 `oma-server`）、`oma-brain` 或 `oma-harness-1`/`oma-harness-2`/`oma-harness-3`、`harness-status` 和 `web` 分屏名称，并从单独的控制分屏执行重启。
 
 成功后控制分屏会汇总输出可点击地址，例如：
 
@@ -117,11 +117,25 @@ Open Managed Agents
 
 ```bash
 just restart-server
+just restart-server 2
+just restart-harness
+just restart-harness 2
 just restart-brain
 just restart-web
 ```
 
-这些命令都以前台方式运行，需分别占用一个终端。修改 `web/` 后，浏览器验证前需要重启 Web。
+`just restart-server` 与 `just restart-harness` 在绑定环境下不带参数时均在前台同时运行 3 个副本；演练单节点下线后，可执行 `just restart-server <1|2|3>` 或 `just restart-harness <1|2|3>` 单独拉起对应副本。外部自动化验证（如 `oma-verify`）可通过 `just dev-ctl` 在进程外查询状态并按副本或 `session_id` 注入故障：
+
+```bash
+just dev-ctl status --json
+just dev-ctl server kill 2 --json
+just dev-ctl server start 2 --reuse-build --json
+just dev-ctl worker kill --session sesn_xxx --json
+just dev-ctl worker start --all --reuse-build --json
+just dev-ctl sandbox kill --session sesn_xxx --json
+```
+
+`restart-*` 命令以前台方式运行，修改 `web/` 后浏览器验证前需要重启 Web。
 
 ## 更新模型或凭证
 
@@ -152,7 +166,8 @@ just dev-init --update
 | --- | --- |
 | `.run/env.json` | 当前 worktree 的环境名称、身份和初始化文件位置 |
 | `.run/generated/state.json` | 初始化阶段、资源 ID 与运行时端口 |
-| `.run/generated/config.yaml` | 自动生成的服务配置 |
+| `.run/generated/config.yaml`、`config.server-{1..3}.yaml` | 自动生成的服务配置与三个后端副本配置 |
+| `.run/generated/caddy/Caddyfile` | 自动生成的本地 Caddy 负载均衡配置 |
 | `.run/generated/credentials.json` | 四个客户端 API key 和 Brain claim token 的明文，仅供本地保管 |
 | `.run/generated/secrets/` | 复制的固定密钥与生成的 Brain token |
 | `.run/config.yaml`、`.run/dev-init.yaml` | 本环境运行配置输入和初始化定义 |

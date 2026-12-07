@@ -1,8 +1,8 @@
 # 云端 Harness Worker
 
-`environment_runner.cloud_harness: true` 为新建的云端 Session 固定选择 `cloud_harness`。设置默认关闭。启用时需要运行 Environment Runner，让公开 Session 转为可领取状态。已有 Harness Session 的运行时记录在数据库中。这些会话的输入投递需要保持开关开启。
+`environment_runner.cloud_harness: true` 为新建的云端 Session 固定选择 `cloud_harness`。设置默认关闭。新建 `cloud_harness` 会话在 `POST /v1/sessions` 阶段同步完成 `code_session` 初始化、`environment_work` 激活（跳过 `queued` 轮询）及运行时元数据绑定，不再依赖 `EnvironmentRunner` 的后台轮询协程（`environment_work` 记录暂留以兼容懒创建沙箱和 `sandbox_lifecycle` 回收，后续彻底解耦见 issue #705）。已有 Harness Session 的运行时记录在数据库中，这些会话的输入投递需要保持开关开启。
 
-文本输入使用 `initial_events` 或 Session Events API 中的 `user.message`。选择响应也使用 Session Events API。通过 Session SSE 发布文本预览和最终回复，并将最终回复写入 Session Events 历史。每条输入单独排队，同一 Session 按接收顺序处理。模型使用 Agent 上配置的 ID，并经 OMA `/v1/messages` 使用已有供应商配置。下面是直接生成文本的路径。
+文本输入使用 `initial_events` 或 Session Events API 中的 `user.message`。选择响应也使用 Session Events API。通过 Session SSE 发布文本预览和最终回复，并将最终回复写入 Session Events 历史。每条输入单独排队，同一 Session 按接收顺序处理。模型使用 Agent 上配置的 ID，并按所属供应商的 `api_backend` 经 OMA `/v1/messages`（`messages`）或 `/v1/chat/completions`（`chat_completions`）使用已有供应商配置。下面是直接生成文本的路径。
 
 ```mermaid
 sequenceDiagram
@@ -40,13 +40,13 @@ sequenceDiagram
 
 线程执行层先准备输入，再执行模型，最后提交模型结果。输入阶段校验消息和工具结果是否匹配当前工作。模型完成阶段根据回复决定下一项工作。纯文本结束回合，普通工具生成工具任务，根线程的 `AskUserQuestion` 进入等待用户选择。Worker 在完成帧中提交动作，并等待 Session API 确认事务成功。事务校验租约并一起提交历史、公开事件和下一阶段。工具由下一项已领取任务执行。这对应 Infinity 先同步历史、再执行工具动作的顺序。
 
-Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目录与 Memory 目录的顺序组装 system 文本。每次模型请求另附当前时间提醒。每次模型请求按实际选中的模型查询所属组织的模型目录。首轮、工具续跑和子 Agent 请求都将配置的 `max_output_tokens` 传给 Fantasy。模型未配置该字段时使用 16,384 token。规则按 Harness 的工具与线程能力调整，详见 [Agent 分层系统提示词](agent-system-prompt.md)。
+Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目录与 Memory 目录的顺序组装 system 文本。每次模型请求另附当前时间提醒。每次模型请求按实际选中的模型查询所属组织的模型目录，并根据供应商 `api_backend` 选择 Fantasy 的 `anthropic`（请求 `/v1/messages`）或 `openaicompat`（请求 `/v1/chat/completions`，含 `stream_options.include_usage=true` 及压缩摘要请求）适配器；流关闭时排空网关追加的完成事实注释，并按块语义区分同序号思考块与文本块。首轮、工具续跑和子 Agent 请求都将配置的 `max_output_tokens` 传给 Fantasy。模型未配置该字段时使用 16,384 token。规则按 Harness 的工具与线程能力调整，详见 [Agent 分层系统提示词](agent-system-prompt.md)。
 
 版本 5 的新投递、工具派发与异步工具回传拆分为四个独立 JetStream WorkQueue Stream，均使用按 `(session_uuid, thread_uuid)` 组织的动态 Subject 与共享 durable pull consumer：
 
 - **`OMA_HARNESS_TURNS`**（`oma.harness.turns.v1.<session_uuid>.<thread_uuid>`，共享 consumer `oma_harness_turns` 过滤 `oma.harness.turns.v1.>`）：承载新会话轮次（`user_input`，包括根线程用户输入与子线程委派轮次）；`Nats-Msg-Id` 为 `turn_uuid`（根线程为 `user.message` UUID，子线程为 `delegation_tool_uuid`）。
 - **`OMA_HARNESS_RESUMES`**（`oma.harness.resumes.v1.<session_uuid>.<thread_uuid>`，共享 consumer `oma_harness_resumes` 过滤 `oma.harness.resumes.v1.>`）：承载选择/审批响应（`choice_response:<event_uuid>`）、异步工具完成（`tool_result:<tool_uuid>`）和子 Agent 批次回流（`subagent_result:<delegation_tool_uuid>`）恢复引用。
-- **`OMA_HARNESS_TOOL_EXECUTE`**（`oma.harness.tool.execute.v1.<pool>.<session_uuid>.<thread_uuid>`，Stream 捕获 `oma.harness.tool.execute.v1.>`，按 `<pool>` 拆分互斥共享 consumer：Phase 1 已实现 `oma_harness_tool_execute_sandbox` 过滤 `oma.harness.tool.execute.v1.sandbox.>`；Phase 2 规划 `oma_harness_tool_execute_mcp` 过滤 `oma.harness.tool.execute.v1.mcp.>`，由独立进程 `oma-mcp-worker` 消费，详见 [云端 Harness 外部 MCP 异步执行与独立 MCP Worker](cloud-harness-mcp-worker.md)）：承载异步工具执行指令（单消息上限 1 MiB，`Nats-Msg-Id` 为 `tool_exec:<tool_uuid>`）。采用 PG Outbox（`harness_tool_calls.dispatch_state = 'queued'` 且 `published_at IS NULL`）派发，消费侧先查 PG 校验回合与工具任务有效、已授权且未中断，完成持久受理后立刻 `DoubleAck` Execute，绝不持有 JetStream `AckWait` 等待工具执行完成。
+- **`OMA_HARNESS_TOOL_EXECUTE`**（`oma.harness.tool.execute.v1.<pool>.<session_uuid>.<thread_uuid>`，Stream 捕获 `oma.harness.tool.execute.v1.>`，按 `<pool>` 拆分互斥共享 consumer：`oma_harness_tool_execute_sandbox` 过滤 `oma.harness.tool.execute.v1.sandbox.>`；`oma_harness_tool_execute_mcp` 过滤 `oma.harness.tool.execute.v1.mcp.>`，由 `oma-harness-worker` 内置的 `internal/mcpworker` 执行循环消费，详见 [云端 Harness 外部 MCP 异步执行](cloud-harness-mcp-worker.md)）：承载异步工具执行指令（单消息上限 1 MiB，`Nats-Msg-Id` 为 `tool_exec:<tool_uuid>`）。采用 PG Outbox（`harness_tool_calls.dispatch_state = 'queued'` 且 `published_at IS NULL`）派发，消费侧先查 PG 校验回合与工具任务有效、已授权且未中断，完成持久受理后立刻 `DoubleAck` Execute，绝不持有 JetStream `AckWait` 等待工具执行完成。
 - **`OMA_HARNESS_TOOL_EVENTS`**（`oma.harness.tool_events.v1.<session_uuid>.<thread_uuid>.<call_uuid>.<kind>`，Stream 与共享 consumer `oma_harness_tool_events` 仅过滤 `oma.harness.tool_events.v1.*.*.*.terminal`）：承载工具调用的持久化终态事件（单消息上限 64 KiB，`Nats-Msg-Id` 为 `tool_event:<call_uuid>:terminal`；大结果仍通过 `event_payload_blobs` / MinIO 引用还原）。同一命名空间下未来的 `...<call_uuid>.delta` 增量输出不命中该 Stream filter，直接走零落盘 Core NATS。
 
 各类投递都带组织、工作区、会话与线程范围。单条输入事件及子 Agent 委派提示词上限为 512 KiB（超过 32 KiB 持久化阈值时自动经 `event_payload_blobs` 外置并在入队前还原），`OMA_HARNESS_TURNS` 与 `OMA_HARNESS_RESUMES` 单消息上限均为 1 MiB。
@@ -283,7 +283,7 @@ OMA 在接收事务中写入 `session_events` 和 `harness_turns`。以创建会
 
 ## SSE 预览
 
-Worker 按流内顺序提交思考块和模型完成。模型完成批次中的正文、工具调用和结束事件，其公开处理时间取网关结束时间与该请求最后一个已发布思考块的处理时间中较晚者。若时间相同，写入顺序仍保证思考、正文、模型结束的因果顺序。Harness SSE 重放按数据库写入顺序读取已确认事件。待处理 ID 仍可作为重连锚点；实时 SSE 继续发送排队回执。
+Worker 按流内顺序提交思考块和模型完成。模型完成批次中的正文、工具调用和结束事件，其公开处理时间取网关结束时间与该请求最后一个已发布思考块的处理时间中较晚者；并发工具结算在持有会话锁的同一事务内将 `processed_at` 钳位到不早于该会话已写入的最大处理时间，避免不同副本时钟偏移导致处理时间倒挂。每个线程通过 `session_threads.public_event_seq` 在写入或 `MarkInputProcessed` 的同一语句内原子分配稠密递增的 `session_events.thread_seq`（仅针对已处理的公开历史事件）。Harness 实时 SSE 订阅按 `thread_seq` 检测多副本 NATS 乱序：连续序号直接投递（零额外 DB 查询），迟到重复序号内存丢弃，仅在出现序号跳号时通过 `session_events_write_order_idx`（`(workspace_uuid, session_external_id, id) WHERE deleted_at IS NULL AND processed_at IS NOT NULL`）按写入顺序补拉并透传锚点 `id` 跳过重复 `FindCursor` 查询。待处理 ID 仍可作为重连锚点；实时 SSE 继续发送排队回执。
 
 Session 和主 Thread 的 SSE 连接可以通过 `event_deltas[]=agent.message` 请求文本预览。有文本输出时，事件顺序为 `span.model_request_start`、`event_start`、按内容块索引发送的 `event_delta`、最终 `agent.message`、`span.model_request_end`。文本预览和最终回复共用同一事件 ID，ID 由模型请求派生。新增的块索引按正文首次出现的顺序分配，最终回复沿用这些索引。请求 `event_deltas[]=agent.thinking` 时，Worker 的 `OnReasoningStart` 触发 `event_start`，`OnReasoningEnd` 触发同 ID 的 `agent.thinking` 状态。模型请求成功结束时会补发尚未提交的 thinking 状态。
 

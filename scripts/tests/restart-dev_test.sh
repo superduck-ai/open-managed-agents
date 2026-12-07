@@ -29,20 +29,23 @@ const previous = await Bun.file(log).text().catch(() => "");
 await Bun.write(log, previous + JSON.stringify(args) + "\n");
 const reply = result => console.log(JSON.stringify({ result }));
 const oldLabels = mode === "replace-harness"
-  ? ["oma-server", "oma-harness-1", "oma-harness-2", "oma-harness-3", "web", "harness-status"]
+  ? ["oma-server-1", "oma-server-2", "oma-server-3", "oma-harness-1", "oma-harness-2", "oma-harness-3", "web", "harness-status"]
   : ["oma-server", "oma-brain", "web"];
 if (mode === "busy-status") oldLabels.push("harness-status");
 const old = oldLabels.map((label, i) => ({ pane_id: `old-${i}`, tab_id: "old-tab", label, cwd: root }));
 if (args[0] === "pane" && args[1] === "list") {
   const local = mode === "busy-status" ? old.slice(-1) : (["replace", "replace-harness", "busy", "self"].includes(mode) ? old : []);
   reply({ panes: [...local, { pane_id: "foreign", label: "oma-harness-1", cwd: root + "/.worktrees/other" },
+    { pane_id: "foreign-server", label: "oma-server-1", cwd: root + "/.worktrees/other" },
     { pane_id: "foreign-status", label: "harness-status", cwd: root + "/.worktrees/other" }] });
 } else if (args[0] === "tab" && args[1] === "create") {
   reply({ tab: { tab_id: "new-tab" }, root_pane: { pane_id: "new-server" } });
 } else if (args[1] === "split") {
   let pane = "new-web";
-  if (args.includes("0.72")) pane = "new-status";
-  else if (args[2] === "new-server") pane = "new-brain";
+  if (args.includes("0.72") || args.includes("0.55")) pane = "new-status";
+  else if (args[2] === "new-server" && args.includes("right")) pane = "new-brain";
+  else if (args[2] === "new-server" && args.includes("0.33")) pane = "new-server-2";
+  else if (args[2] === "new-server-2" && args.includes("0.5")) pane = "new-server-3";
   else if (args[2] === "new-brain" && args.includes("--ratio")) pane = "new-harness-2";
   else if (args[2] === "new-harness-2") pane = "new-harness-3";
   reply({ pane: { pane_id: pane } });
@@ -81,12 +84,14 @@ if (args[0] === "pane" && args[1] === "list") {
     const index = Number(id.slice(-1));
     const command = mode === "replace-harness"
       ? [
-          "/tmp/go-build123/b001/exe/oma-server",
+          root + "/tmp/dev-server/exe/open-managed-agents",
+          root + "/tmp/dev-server/exe/open-managed-agents",
+          root + "/tmp/dev-server/exe/open-managed-agents",
           root + "/tmp/dev-harness/exe/oma-harness-worker -api-url http://oma-fixture-api.localhost",
           root + "/tmp/dev-harness/exe/oma-harness-worker -api-url http://oma-fixture-api.localhost",
           root + "/tmp/dev-harness/exe/oma-harness-worker -api-url http://oma-fixture-api.localhost",
           "just restart-web",
-          "bun " + root + "/scripts/harness-status.ts old-1 old-2 old-3 " + root,
+          "bun " + root + "/scripts/harness-status.ts old-3 old-4 old-5 " + root,
         ]
       : ["/tmp/go-build123/b001/exe/oma-server", "just restart-brain", "just restart-web"];
     const cmdline = command[index];
@@ -151,10 +156,10 @@ if (args[0] === "pane" && args[1] === "list") {
 }
 MOCK
 chmod +x "$fixture_dir/bin/herdr"
-for scenario in busy busy-status self process-error run-error wait-error fresh replace harness replace-harness; do
+for scenario in busy busy-status self process-error run-error wait-error fresh replace bound harness replace-harness; do
   mkdir -p "$fixture_dir/$scenario"
   printf '%s\n' 'environment_runner: { cloud_harness: false }' > "$fixture_dir/repo/.run/config.yaml"
-  if [[ "$scenario" == harness ]]; then
+  if [[ "$scenario" == bound || "$scenario" == harness || "$scenario" == replace-harness ]]; then
     printf '%s\n' '{"name": "fixture"}' > "$fixture_dir/repo/.run/env.json"
     printf '%s\n' 'environment_runner: { cloud_harness: false }' > "$fixture_dir/repo/.run/generated/config.yaml"
   else
@@ -172,9 +177,9 @@ for scenario in busy busy-status self process-error run-error wait-error fresh r
     const output = await Bun.file(dir + "/output").text();
     const check = (ok, message) => { if (!ok) throw new Error(mode + ": " + message + "\n" + output); };
     const matching = command => calls.filter(a => a[0] + " " + a[1] === command);
-    const success = ["fresh", "replace", "harness", "replace-harness"].includes(mode);
+    const success = ["fresh", "replace", "bound", "harness", "replace-harness"].includes(mode);
     check((status === "0") === success, "unexpected exit status");
-    check(!calls.some(a => a.includes("foreign") || a.includes("foreign-status")), "touched another worktree");
+    check(!calls.some(a => a.includes("foreign") || a.includes("foreign-server") || a.includes("foreign-status")), "touched another worktree");
     if (!success) check(matching("tab focus").length === 0, "hid error in another tab");
     if (["busy", "busy-status", "self"].includes(mode)) {
       check(matching("tab create").length === 0, "created new panels before rejecting unsafe old panels");
@@ -185,29 +190,46 @@ for scenario in busy busy-status self process-error run-error wait-error fresh r
       check(matching("pane run").length <= 1, "started subsequent services after failure");
       check(output.includes("fixture diagnostic") && output.includes(mode === "process-error" ? "shell initialization failed" : mode === "run-error" ? "could not send" : "startup failed or timed out"), "missing startup diagnostics");
     } else {
-      const startOrder = mode === "harness" ? "new-server,new-brain,new-harness-2,new-harness-3,new-web,new-status" : "new-server,new-brain,new-web";
+      const boundMode = ["bound", "harness", "replace-harness"].includes(mode);
+      const startOrder = mode === "harness"
+        ? "new-server,new-server-2,new-server-3,new-brain,new-harness-2,new-harness-3,new-web,new-status"
+        : boundMode
+          ? "new-server,new-server-2,new-server-3,new-brain,new-web"
+          : "new-server,new-brain,new-web";
       check(matching("pane run").map(a => a[2]).join(",") === startOrder, "incorrect start order or reused pane");
       const recipe = mode === "harness" ? "restart-harness" : "restart-brain";
+      const workerOffset = boundMode ? 3 : 1;
+      if (boundMode) {
+        check(matching("pane rename").some(a => a[2] === "new-server" && a[3] === "oma-server-1"), "incorrect server-1 pane label");
+        check(matching("pane rename").some(a => a[2] === "new-server-2" && a[3] === "oma-server-2"), "incorrect server-2 pane label");
+        check(matching("pane rename").some(a => a[2] === "new-server-3" && a[3] === "oma-server-3"), "incorrect server-3 pane label");
+        check(matching("pane run")[0][3].includes(" 1 --cluster-init"), "server-1 missing --cluster-init");
+        check(matching("pane run")[1][3].includes(" 2 --reuse-build"), "server-2 missing --reuse-build");
+        check(matching("pane run")[2][3].includes(" 3 --reuse-build"), "server-3 missing --reuse-build");
+      }
       if (mode === "harness") {
         check(matching("pane rename").some(a => a[2] === "new-brain" && a[3] === "oma-harness-1"), "incorrect worker-1 pane label");
         check(matching("pane rename").some(a => a[2] === "new-harness-2" && a[3] === "oma-harness-2"), "incorrect worker-2 pane label");
         check(matching("pane rename").some(a => a[2] === "new-harness-3" && a[3] === "oma-harness-3"), "incorrect worker-3 pane label");
-        for (const i of [1, 2, 3]) {
+        check(matching("pane run")[workerOffset][3].includes(" 1"), "worker-1 missing instance 1");
+        check(matching("pane run")[workerOffset + 1][3].includes(" 2 --reuse-build"), "worker-2 missing --reuse-build");
+        check(matching("pane run")[workerOffset + 2][3].includes(" 3 --reuse-build"), "worker-3 missing --reuse-build");
+        for (const i of [workerOffset, workerOffset + 1, workerOffset + 2]) {
           check(matching("pane run")[i][3].includes("--service restart-harness "), "incorrect worker recipe");
           check(matching("pane run")[i][3].includes("harness\\ worker\\ ready"), "incorrect Harness readiness marker");
         }
         check(matching("pane rename").some(a => a[2] === "new-status" && a[3] === "harness-status"), "missing status pane label");
-        check(matching("pane run")[5][3].includes("harness-status.ts new-brain new-harness-2 new-harness-3 "), "status pane did not observe all 3 worker panes");
+        check(matching("pane run")[workerOffset + 4][3].includes("harness-status.ts new-brain new-harness-2 new-harness-3 "), "status pane did not observe all 3 worker panes");
         check(matching("pane wait-output").some(a => a[2] === "new-status" && a.includes("Harness Worker status")), "did not wait for status output");
       } else {
         check(matching("pane rename").some(a => a[2] === "new-brain" && a[3] === "oma-brain"), "incorrect worker pane label");
-        check(matching("pane run")[1][3].includes("--service " + recipe + " "), "incorrect worker recipe");
+        check(matching("pane run")[workerOffset][3].includes("--service " + recipe + " "), "incorrect worker recipe");
       }
       check(matching("tab create")[0].includes("--no-focus"), "focused before startup succeeded");
       check(calls.at(-1).join(" ") === "tab focus new-tab", "did not focus after readiness");
-      if (mode === "fresh") check(matching("pane send-keys").length === 0, "interrupted a new shell");
+      if (mode === "fresh" || mode === "bound") check(matching("pane send-keys").length === 0, "interrupted a new shell");
       if (mode.startsWith("replace")) {
-        const oldPaneCount = mode === "replace-harness" ? 6 : 3;
+        const oldPaneCount = mode === "replace-harness" ? 8 : 3;
         check(matching("pane send-keys").length === oldPaneCount && matching("pane close").length === oldPaneCount, "old panes were not stopped and closed");
         check(calls.findLastIndex(a => a[1] === "close") < calls.findIndex(a => a[0] === "tab" && a[1] === "create"), "created layout before retiring old panels");
       }
@@ -293,7 +315,7 @@ MOCK
 chmod +x "$fixture_dir/repo/scripts/generate-go.sh" "$fixture_dir/bin/go" "$fixture_dir/bin/portless"
 
 PATH="$fixture_dir/bin:$PATH" MOCK_STATE="$fixture_dir" \
-  bash "$fixture_dir/repo/scripts/restart-harness.sh" > "$fixture_dir/launcher-output" 2>&1 &
+  bash "$fixture_dir/repo/scripts/restart-harness.sh" 1 > "$fixture_dir/launcher-output" 2>&1 &
 launcher_pid=$!
 for _ in {1..100}; do
   [[ ! -f "$fixture_dir/listening" ]] || break
@@ -313,7 +335,7 @@ launcher_pid=
   IFS='|' read -r next_pid next_config next_args
 } < "$fixture_dir/workers"
 [[ "$first_pid" != "$next_pid" && "$first_config" == "$fixture_dir/repo/.run/generated/config.yaml" && "$first_config" == "$next_config" ]]
-[[ "$first_args" == "-api-url http://oma-fixture-api.localhost:1337 -serve" && "$first_args" == "$next_args" ]]
+[[ "$first_args" == "-api-url http://oma-fixture-api.localhost:1337 -serve -instance 1 -state-file $fixture_dir/repo/.run/generated/ctl/worker-1.json" && "$first_args" == "$next_args" ]]
 grep -Fxq "harness worker process started pid=$first_pid" "$fixture_dir/launcher-output"
 grep -Fxq "harness worker process started pid=$next_pid" "$fixture_dir/launcher-output"
 grep -Eq "^harness worker process exited pid=$first_pid status=0 elapsed=[0-9]+s$" "$fixture_dir/launcher-output"

@@ -27,6 +27,7 @@ const (
 type toolEventEnvelope struct {
 	Version          int       `json:"version"`
 	Kind             string    `json:"kind"`
+	Pool             string    `json:"pool,omitempty"`
 	OrganizationUUID string    `json:"organization_uuid"`
 	WorkspaceUUID    string    `json:"workspace_uuid"`
 	SessionUUID      string    `json:"session_uuid"`
@@ -70,6 +71,7 @@ func (e toolEventEnvelope) validate() error {
 func (e toolEventEnvelope) event() db.HarnessToolEvent {
 	return db.HarnessToolEvent{
 		Kind:             e.Kind,
+		Pool:             e.Pool,
 		OrganizationUUID: e.OrganizationUUID,
 		WorkspaceUUID:    e.WorkspaceUUID,
 		SessionUUID:      e.SessionUUID,
@@ -105,6 +107,7 @@ func (q *Queue) PublishToolEvent(ctx context.Context, event db.HarnessToolEvent)
 	envelope := toolEventEnvelope{
 		Version:          toolEventVersion,
 		Kind:             event.Kind,
+		Pool:             event.Pool,
 		OrganizationUUID: event.OrganizationUUID,
 		WorkspaceUUID:    event.WorkspaceUUID,
 		SessionUUID:      event.SessionUUID,

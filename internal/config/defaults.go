@@ -2,10 +2,14 @@ package config
 
 import "time"
 
-const DefaultE2BTemplate = "managed-agent-sandbox"
+const (
+	DefaultE2BTemplate      = "managed-agent-sandbox"
+	DefaultDatabaseMaxConns = 30
+)
 
 func defaultConfig() Config {
 	cfg := Config{
+		Database:              DatabaseConfig{MaxConns: DefaultDatabaseMaxConns},
 		BrainImageAttachments: BrainImageAttachmentConfig{MaxObjectBytes: 4 << 20},
 		CodeSession:           CodeSessionConfig{UpstreamProxyMITMEnabled: true},
 		EnvironmentPrebuilds: EnvironmentPrebuildConfig{
@@ -63,7 +67,7 @@ func defaultConfig() Config {
 		},
 		EnvironmentRunner: EnvironmentRunnerConfig{
 			Enabled:                 true,
-			Concurrency:             2,
+			Concurrency:             4,
 			PackageProvisionTimeout: 2 * time.Minute,
 			ClaudePath:              "/opt/claude-code/bin/claude",
 		},

@@ -23,7 +23,14 @@ const (
 	HarnessToolPoolHost    = "host"
 )
 
+func IsMCPToolName(name string) bool {
+	return strings.HasPrefix(name, "mcp__")
+}
+
 func HarnessToolPool(name string) string {
+	if IsMCPToolName(name) {
+		return HarnessToolPoolMCP
+	}
 	switch strings.ToLower(name) {
 	case "bash", "read", "write", "edit", "multiedit", "grep", "glob":
 		return HarnessToolPoolSandbox

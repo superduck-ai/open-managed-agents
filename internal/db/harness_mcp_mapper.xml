@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="HarnessMCPMapper">
+    <sql id="callColumns">
+        tc.uuid AS tool_uuid, s.organization_uuid, s.workspace_uuid, tc.session_uuid, tc.thread_uuid,
+        cs.uuid AS code_session_uuid, tc.execution_turn_uuid, tc.tool_name, tc.mcp_server_name,
+        tc.mcp_worker_uuid, tc.mcp_state, tc.mcp_result_text, tc.mcp_result_failed, tc.mcp_finished_at
+    </sql>
+    <sql id="activeCodeSessionLateral">
+        LEFT JOIN LATERAL (
+            SELECT uuid, external_id FROM code_sessions
+            WHERE session_uuid = s.uuid AND organization_uuid = s.organization_uuid
+              AND workspace_uuid = s.workspace_uuid AND status = 'active' AND deleted_at IS NULL
+            ORDER BY id DESC LIMIT 1
+        ) cs ON true
+    </sql>
+    <sql id="activeTurnGuard">
+        AND EXISTS (
+            SELECT 1 FROM harness_thread_state hts
+            WHERE hts.session_uuid = harness_tool_calls.session_uuid
+              AND hts.thread_uuid = harness_tool_calls.thread_uuid
+              AND hts.execution_input_uuid = harness_tool_calls.execution_turn_uuid
+              AND hts.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_tool')
+        )
+        AND EXISTS (
+            SELECT 1 FROM code_sessions cs
+            WHERE cs.session_uuid = harness_tool_calls.session_uuid
+              AND cs.organization_uuid = #{params.Ref.OrganizationUUID}
+              AND cs.workspace_uuid = #{params.Ref.WorkspaceUUID}
+              AND cs.status = 'active' AND cs.deleted_at IS NULL
+        )
+    </sql>
+
+    <select id="ListCatalogs" resultType="harnessMCPCatalogRow">
+        SELECT session_uuid, thread_uuid, server_name, server_prefix, server_url, config_sha256,
+               status, tools_json, last_attempt_turn_uuid, error_code, discovered_at, updated_at
+        FROM harness_mcp_catalogs
+        WHERE session_uuid = #{sessionUUID} AND thread_uuid = #{threadUUID}
+        ORDER BY id
+    </select>
+
+    <insert id="UpsertCatalog" result="exec">
+        INSERT INTO harness_mcp_catalogs (
+            session_uuid, thread_uuid, server_name, server_prefix, server_url,
+            config_sha256, status, tools_json, last_attempt_turn_uuid, error_code, discovered_at, updated_at
+        ) VALUES (
+            #{params.SessionUUID}, #{params.ThreadUUID}, #{params.ServerName}, #{params.ServerPrefix},
+            #{params.ServerURL}, #{params.ConfigSHA256}, #{params.Status}, CAST(#{params.ToolsJSON} AS jsonb),
+            #{params.LastAttemptTurnUUID}, #{params.ErrorCode}, NOW(), NOW()
+        )
+        ON CONFLICT (session_uuid, thread_uuid, server_name) DO UPDATE SET
+            server_prefix = EXCLUDED.server_prefix, server_url = EXCLUDED.server_url,
+            config_sha256 = EXCLUDED.config_sha256, status = EXCLUDED.status, tools_json = EXCLUDED.tools_json,
+            last_attempt_turn_uuid = EXCLUDED.last_attempt_turn_uuid, error_code = EXCLUDED.error_code,
+            discovered_at = NOW(), updated_at = NOW()
+    </insert>
+
+    <update id="MarkCatalogFailed" result="exec">
+        UPDATE harness_mcp_catalogs
+        SET status = #{status}, last_attempt_turn_uuid = #{turnUUID}, error_code = #{errorCode}, updated_at = NOW()
+        WHERE session_uuid = #{sessionUUID} AND thread_uuid = #{threadUUID} AND server_name = #{serverName}
+    </update>
+
+    <delete id="DeleteSessionCatalogs" result="exec">
+        DELETE FROM harness_mcp_catalogs WHERE session_uuid = #{sessionUUID}
+    </delete>
+
+    <update id="StartToolCall" result="rows">
+        UPDATE harness_tool_calls
+        SET dispatch_state = 'dispatched', dispatched_at = NOW(),
+            mcp_worker_uuid = #{params.WorkerUUID}, mcp_server_name = #{params.ServerName},
+            mcp_state = 'running', mcp_deadline_at = #{params.DeadlineAt}, mcp_lease_expires_at = #{params.LeaseExpiresAt}
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
+          AND execution_turn_uuid = #{params.Ref.UUID} AND uuid = #{params.ToolUUID}
+          AND pool = 'mcp' AND dispatch_state = 'queued' AND result_text IS NULL
+        <include refid="activeTurnGuard"/>
+    </update>
+
+    <update id="FailQueuedToolCall" result="rows">
+        UPDATE harness_tool_calls
+        SET dispatch_state = 'dispatched', dispatched_at = NOW(),
+            mcp_state = 'failed', mcp_result_text = #{params.ResultText,sensitive=true},
+            mcp_result_failed = true, mcp_finished_at = NOW()
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
+          AND execution_turn_uuid = #{params.Ref.UUID} AND uuid = #{params.ToolUUID}
+          AND pool = 'mcp' AND dispatch_state = 'queued' AND result_text IS NULL
+        <include refid="activeTurnGuard"/>
+    </update>
+
+    <update id="RenewWorkerLease" result="returning" resultType="harnessMCPUUIDRow">
+        UPDATE harness_tool_calls
+        SET mcp_lease_expires_at = #{leaseExpiresAt}
+        WHERE pool = 'mcp' AND mcp_worker_uuid = #{workerUUID} AND mcp_state = 'running' AND mcp_deadline_at &gt; NOW()
+        RETURNING uuid
+    </update>
+
+    <update id="CompleteToolCall" result="rows">
+        UPDATE harness_tool_calls
+        SET mcp_state = #{params.State}, mcp_result_text = #{params.ResultText,sensitive=true},
+            mcp_result_failed = #{params.ResultFailed}, mcp_finished_at = NOW()
+        WHERE uuid = #{params.ToolUUID} AND pool = 'mcp' AND mcp_state = 'running'
+    </update>
+
+    <select id="FindToolCallByUUID" resultType="harnessMCPCallRow" result="optional">
+        SELECT <include refid="callColumns"/>
+        FROM harness_tool_calls tc
+        JOIN sessions s ON s.uuid = tc.session_uuid
+        <include refid="activeCodeSessionLateral"/>
+        WHERE s.organization_uuid = #{organizationUUID} AND s.workspace_uuid = #{workspaceUUID}
+          AND tc.uuid = #{toolUUID} AND tc.pool = 'mcp'
+    </select>
+
+    <update id="ExpireToolCalls" result="returning" resultType="harnessMCPCallRow">
+        WITH expired AS (
+            SELECT id, session_uuid,
+                   CASE WHEN mcp_deadline_at &lt;= NOW() THEN 'expired' ELSE 'lost' END AS next_state
+            FROM harness_tool_calls
+            WHERE pool = 'mcp' AND mcp_state = 'running'
+            <choose>
+                <when test="workerUUID != ''">
+                    AND mcp_worker_uuid = #{workerUUID}
+                </when>
+                <otherwise>
+                    AND (mcp_deadline_at &lt;= NOW() OR mcp_lease_expires_at &lt;= NOW())
+                    ORDER BY id LIMIT #{limit} FOR UPDATE SKIP LOCKED
+                </otherwise>
+            </choose>
+        )
+        UPDATE harness_tool_calls tc
+        SET mcp_state = expired.next_state, mcp_finished_at = NOW()
+        FROM expired
+        JOIN sessions s ON s.uuid = expired.session_uuid
+        <include refid="activeCodeSessionLateral"/>
+        WHERE tc.id = expired.id
+        RETURNING <include refid="callColumns"/>
+    </update>
+
+    <select id="ListUnsettledToolEvents" resultType="harnessMCPCallRow">
+        SELECT <include refid="callColumns"/>
+        FROM harness_tool_calls tc
+        JOIN harness_thread_state hts ON hts.session_uuid = tc.session_uuid
+         AND hts.thread_uuid = tc.thread_uuid AND hts.execution_input_uuid = tc.execution_turn_uuid
+        JOIN sessions s ON s.uuid = tc.session_uuid
+        <include refid="activeCodeSessionLateral"/>
+        WHERE tc.pool = 'mcp' AND tc.dispatch_state = 'dispatched' AND tc.result_text IS NULL
+          AND hts.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_tool', 'waiting_subagent')
+          AND tc.mcp_state IN ('succeeded', 'failed', 'auth_failed', 'connection_failed', 'cancelled', 'expired', 'lost')
+          AND tc.mcp_finished_at &lt;= NOW() - INTERVAL '2 seconds'
+        ORDER BY tc.id LIMIT #{limit}
+    </select>
+
+    <select id="FindProxyCredentialByToolUUID" resultType="harnessMCPProxyCredentialRow" result="optional">
+        SELECT s.organization_uuid, s.workspace_uuid, tc.session_uuid, s.external_id AS session_external_id,
+               tc.thread_uuid, COALESCE(st.external_id, '') AS thread_external_id,
+               cs.uuid AS code_session_uuid, cs.external_id AS code_session_external_id,
+               tc.mcp_server_name AS server_name
+        FROM harness_tool_calls tc
+        JOIN sessions s ON s.uuid = tc.session_uuid AND s.deleted_at IS NULL
+         AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
+        JOIN LATERAL (
+            SELECT uuid, external_id FROM code_sessions
+            WHERE session_uuid = s.uuid AND organization_uuid = s.organization_uuid
+              AND workspace_uuid = s.workspace_uuid AND status = 'active' AND deleted_at IS NULL
+            ORDER BY id DESC LIMIT 1
+        ) cs ON true
+        LEFT JOIN session_threads st ON tc.thread_uuid &lt;&gt; tc.session_uuid AND st.uuid = tc.thread_uuid
+         AND st.session_uuid = s.uuid AND st.workspace_uuid = s.workspace_uuid
+        WHERE tc.uuid = #{toolUUID} AND tc.pool = 'mcp' AND tc.mcp_state = 'running'
+          AND tc.mcp_deadline_at &gt; NOW() AND tc.mcp_lease_expires_at &gt; NOW()
+    </select>
+</mapper>

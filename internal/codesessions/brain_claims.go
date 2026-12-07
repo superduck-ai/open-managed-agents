@@ -53,13 +53,17 @@ func LoadBrainClaimAuthenticator(path string) (BrainClaimAuthenticator, error) {
 }
 
 func (a BrainClaimAuthenticator) authorize(r *http.Request) error {
+	return a.authorizeWith(r, brainClaimUnauthenticated)
+}
+
+func (a BrainClaimAuthenticator) authorizeWith(r *http.Request, onUnauthorized func() error) error {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !a.enabled || !ok {
-		return brainClaimUnauthenticated()
+		return onUnauthorized()
 	}
 	provided := sha256.Sum256([]byte(strings.TrimSpace(token)))
 	if subtle.ConstantTimeCompare(provided[:], a.tokenHash[:]) != 1 {
-		return brainClaimUnauthenticated()
+		return onUnauthorized()
 	}
 	return nil
 }

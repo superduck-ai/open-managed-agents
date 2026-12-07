@@ -202,6 +202,7 @@ func (d *DB) ListUnsettledHarnessSandboxToolEvents(ctx context.Context, limit in
 		}
 		events = append(events, HarnessToolEvent{
 			Kind:             HarnessToolEventKindTerminal,
+			Pool:             sessioncontract.HarnessToolPoolSandbox,
 			OrganizationUUID: row.OrganizationUUID,
 			WorkspaceUUID:    row.WorkspaceUUID,
 			SessionUUID:      row.SessionUUID,

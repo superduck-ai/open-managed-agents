@@ -106,7 +106,7 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 				SessionUUID: session.UUID,
 			}
 		}
-		return append(events, stopped...), signal, err
+		return orderHarnessInterruptEvents(write.Event, childStopped, stopped), signal, err
 	}
 	stopped, err := interruptPrimaryHarnessTurnTx(ctx, executor, *session, primary, worker, row, event.ProcessedAt)
 	signal := &HarnessControlSignal{
@@ -115,7 +115,23 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 		SessionUUID:  session.UUID,
 		RootTurnUUID: row.UUID,
 	}
-	return append(events, stopped...), signal, err
+	return orderHarnessInterruptEvents(write.Event, childStopped, stopped), signal, err
+}
+
+func orderHarnessInterruptEvents(interruptEvent SessionEvent, childStopped, stopped []SessionEvent) []SessionEvent {
+	ordered := make([]SessionEvent, 0, 1+len(childStopped)+len(stopped))
+	trailing := make([]SessionEvent, 0, len(stopped))
+	for _, item := range stopped {
+		if item.EventType == "user.message" {
+			ordered = append(ordered, item)
+			continue
+		}
+		trailing = append(trailing, item)
+	}
+	ordered = append(ordered, interruptEvent)
+	ordered = append(ordered, childStopped...)
+	ordered = append(ordered, trailing...)
+	return ordered
 }
 
 func latestHarnessCodeSessionTx(ctx context.Context, executor yourbatis.Executor, session Session) (CodeSession, error) {
@@ -451,22 +467,44 @@ func harnessInterruptedToolEvents(code CodeSession, primary SessionThread, child
 			continue
 		}
 		eventID := maevents.StablePublicEventID(code.ExternalID, tool.UUID+":result")
-		payload := struct {
-			ID          string              `json:"id"`
-			Type        string              `json:"type"`
-			ToolUseID   string              `json:"tool_use_id"`
-			Content     []harnessThreadText `json:"content"`
-			IsError     bool                `json:"is_error"`
-			ProcessedAt time.Time           `json:"processed_at"`
-		}{
-			ID:          eventID,
-			Type:        "agent.tool_result",
-			ToolUseID:   maevents.ToolUseEventID(code.ExternalID, tool.CallID, toolThreadID),
-			Content:     []harnessThreadText{{Type: "text", Text: harnessInterruptedToolText}},
-			IsError:     true,
-			ProcessedAt: at,
+		toolUseID := maevents.ToolUseEventID(code.ExternalID, tool.CallID, toolThreadID)
+		eventType := "agent.tool_result"
+		var payload any
+		if sessioncontract.IsMCPToolName(tool.Name) {
+			eventType = "agent.mcp_tool_result"
+			payload = struct {
+				ID           string              `json:"id"`
+				Type         string              `json:"type"`
+				MCPToolUseID string              `json:"mcp_tool_use_id"`
+				Content      []harnessThreadText `json:"content"`
+				IsError      bool                `json:"is_error"`
+				ProcessedAt  time.Time           `json:"processed_at"`
+			}{
+				ID:           eventID,
+				Type:         eventType,
+				MCPToolUseID: toolUseID,
+				Content:      []harnessThreadText{{Type: "text", Text: harnessInterruptedToolText}},
+				IsError:      true,
+				ProcessedAt:  at,
+			}
+		} else {
+			payload = struct {
+				ID          string              `json:"id"`
+				Type        string              `json:"type"`
+				ToolUseID   string              `json:"tool_use_id"`
+				Content     []harnessThreadText `json:"content"`
+				IsError     bool                `json:"is_error"`
+				ProcessedAt time.Time           `json:"processed_at"`
+			}{
+				ID:          eventID,
+				Type:        eventType,
+				ToolUseID:   toolUseID,
+				Content:     []harnessThreadText{{Type: "text", Text: harnessInterruptedToolText}},
+				IsError:     true,
+				ProcessedAt: at,
+			}
 		}
-		event, err := newHarnessSubagentEvent(eventID, payload.Type, &owner, payload, at)
+		event, err := newHarnessSubagentEvent(eventID, eventType, &owner, payload, at)
 		if err != nil {
 			return nil, err
 		}

@@ -146,6 +146,32 @@ func (p Policy) AuthorizeHTTPURL(target *url.URL) Decision {
 	return p.authorizeEndpoint(host, "http", port)
 }
 
+func (p MCPProxyPolicy) AuthorizeNamedMCPURL(serverName, rawURL string) Decision {
+	if serverName != "" {
+		declaredURL, ok := p.mcpURLsByName[serverName]
+		if !ok {
+			return Decision{Reason: ReasonHostNotAllowed}
+		}
+		declaredKey, err := canonicalMCPURLKey(declaredURL)
+		if err != nil {
+			return Decision{Reason: ReasonInvalidTarget}
+		}
+		target, err := url.Parse(rawURL)
+		if err != nil {
+			return Decision{Reason: ReasonInvalidTarget}
+		}
+		host, _ := NormalizeHost(target.Hostname())
+		targetKey, err := canonicalMCPURLKey(rawURL)
+		if err != nil {
+			return Decision{Reason: ReasonInvalidTarget, Host: host}
+		}
+		if targetKey != declaredKey {
+			return Decision{Reason: ReasonHostNotAllowed, Host: host}
+		}
+	}
+	return p.AuthorizeMCPURL(rawURL)
+}
+
 // AuthorizeMCPURL 授权实际 MCP HTTP(S) URL；URI 主机名表示可归一，实际目标与端口不得改写。
 func (p MCPProxyPolicy) AuthorizeMCPURL(rawURL string) Decision {
 	target, err := url.Parse(rawURL)
@@ -164,7 +190,7 @@ func (p MCPProxyPolicy) AuthorizeMCPURL(rawURL string) Decision {
 	if err != nil {
 		return Decision{Reason: ReasonInvalidTarget, Host: host}
 	}
-	if !p.matchesMCPTransportURL(key, target) {
+	if _, ok := p.mcpURLSet[key]; !ok {
 		return Decision{Reason: ReasonHostNotAllowed, Host: host}
 	}
 	port := target.Port()
@@ -199,35 +225,4 @@ func (p Policy) authorizeEndpoint(normalized string, scheme string, port string)
 		return Decision{Allow: true, Reason: ReasonPackageManagerHost, Host: normalized}
 	}
 	return Decision{Reason: ReasonHostNotAllowed, Host: normalized}
-}
-
-func (p MCPProxyPolicy) matchesMCPTransportURL(key string, target *url.URL) bool {
-	if _, ok := p.mcpURLSet[key]; ok {
-		return true
-	}
-	query, err := url.ParseQuery(target.RawQuery)
-	if err != nil || len(query["sessionid"]) != 1 || query.Get("sessionid") == "" {
-		return false
-	}
-	parts := strings.Split(target.RawQuery, "&")
-	kept := make([]string, 0, len(parts))
-	removed := 0
-	for _, part := range parts {
-		if strings.HasPrefix(part, "sessionid=") {
-			removed++
-			continue
-		}
-		kept = append(kept, part)
-	}
-	if removed != 1 {
-		return false
-	}
-	base := *target
-	base.RawQuery = strings.Join(kept, "&")
-	baseKey, err := canonicalMCPURLKey(base.String())
-	if err != nil {
-		return false
-	}
-	_, ok := p.mcpURLSet[baseKey]
-	return ok
 }

@@ -8,6 +8,8 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper SessionEventMapper -sql ./session_event_mapper.xml -out ./session_event_mapper.sqlmap.gen.go -dialect postgres
 
 type sessionEventRow struct {
+	ID                int64      `db:"id"`
+	ThreadSeq         int64      `db:"thread_seq"`
 	UUID              string     `db:"uuid"`
 	ExternalID        string     `db:"external_id"`
 	OrganizationUUID  string     `db:"organization_uuid"`
@@ -40,12 +42,17 @@ type sessionEventWriteParams struct {
 	ToolUseID         *string
 	ProcessedAt       *time.Time
 	CreatedAt         time.Time
+	AssignThreadSeq   bool
 }
 
 type sessionEventCursorRow struct {
 	ID          int64      `db:"id"`
 	ProcessedAt *time.Time `db:"processed_at"`
 	CreatedAt   time.Time  `db:"created_at"`
+}
+
+type sessionEventTimeRow struct {
+	ProcessedAt *time.Time `db:"processed_at"`
 }
 
 type sessionEventPageMapperParams struct {
@@ -76,6 +83,7 @@ type SessionEventMapper interface {
 	MarkInputProcessed(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string, processedAt time.Time) (sessionEventRow, bool, error)
 	HasInputBlockingIdle(ctx context.Context, workspaceUUID, sessionExternalID, threadID string, at time.Time) (bool, error)
 	FindCursor(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string) (sessionEventCursorRow, bool, error)
+	FindLatestProcessedAt(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionEventTimeRow, bool, error)
 	FindLatestTurnStart(ctx context.Context, workspaceUUID, sessionExternalID, threadID string) (sessionEventRow, bool, error)
 	FindLatestStatus(ctx context.Context, workspaceUUID, sessionExternalID, threadID string) (sessionEventRow, bool, error)
 	Insert(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, error)

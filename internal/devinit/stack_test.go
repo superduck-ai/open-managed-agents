@@ -30,6 +30,44 @@ docker:
 	}
 }
 
+func TestRenderCaddyConfigAndAdoptedPort(t *testing.T) {
+	root := t.TempDir()
+	caddyDir := filepath.Join(generatedDir(root), "caddy")
+	if err := os.MkdirAll(caddyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ports := StackPorts{
+		APIPort:        40088,
+		APIServerPorts: []int{40301, 40302, 40303},
+	}
+	if err := renderCaddyConfig(caddyDir, ports); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(caddyDir, "Caddyfile"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered := string(raw)
+	for _, want := range []string{
+		"admin unix//tmp/oma-caddy.sock",
+		"auto_https off",
+		":40088 {",
+		"path /.oma-lb-healthz",
+		"reverse_proxy 127.0.0.1:40301 127.0.0.1:40302 127.0.0.1:40303 {",
+		"lb_policy round_robin",
+		"flush_interval -1",
+		"header_up Host {http.request.host}",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered Caddyfile missing %q:\n%s", want, rendered)
+		}
+	}
+	gotPort, ok := renderedCaddyPort(root)
+	if !ok || gotPort != 40088 {
+		t.Fatalf("renderedCaddyPort() = (%d, %v), want (40088, true)", gotPort, ok)
+	}
+}
+
 func sandboxConfigTestRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()

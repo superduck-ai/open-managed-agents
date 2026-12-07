@@ -241,3 +241,38 @@ func (w *controlWatcher) close() {
 		_ = sub.Unsubscribe()
 	}
 }
+
+type ControlTarget struct {
+	SessionUUID  string
+	ThreadUUID   string
+	TurnUUID     string
+	RootTurnUUID string
+}
+
+type ControlWatcher struct {
+	watcher *controlWatcher
+}
+
+func (q *Queue) WatchControl(ctx context.Context, sessionUUID string, logger *slog.Logger) (*ControlWatcher, error) {
+	watcher, err := q.watchControl(ctx, sessionUUID, logger)
+	return &ControlWatcher{watcher: watcher}, err
+}
+
+func (w *ControlWatcher) Bind(target ControlTarget, cancel context.CancelFunc) bool {
+	if w == nil || w.watcher == nil {
+		return false
+	}
+	return w.watcher.bind(controlTarget{
+		sessionUUID:  target.SessionUUID,
+		threadUUID:   target.ThreadUUID,
+		turnUUID:     target.TurnUUID,
+		rootTurnUUID: target.RootTurnUUID,
+	}, cancel)
+}
+
+func (w *ControlWatcher) Close() {
+	if w == nil || w.watcher == nil {
+		return
+	}
+	w.watcher.close()
+}

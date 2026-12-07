@@ -54,6 +54,7 @@ type Handler struct {
 	brainClaims               BrainClaimAuthenticator
 	webTools                  *webtools.Client
 	imageAttachments          *brainattachments.Handler
+	mcpDiscoverySlots         chan struct{}
 }
 
 // TunnelInvoker is implemented by the Tunnel DataPlane. Named Runtime Gateway
@@ -102,6 +103,7 @@ func NewHandler(cfg config.Config, service *Service, sandboxTimeoutExtender Sand
 		otlpSink:               newOTLPSink(cfg.Observability),
 		otlpAdmission:          newOTLPAdmission(defaultOTLPGlobalConcurrency, defaultOTLPSessionConcurrency),
 		traceAdmission:         newOTLPAdmission(defaultOTLPGlobalConcurrency, defaultOTLPSessionConcurrency),
+		mcpDiscoverySlots:      make(chan struct{}, harnessMCPMaxConcurrentDiscovery),
 	}
 	handler.loadUpstreamPolicyContext = handler.loadUpstreamProxyPolicyContext
 	handler.loadMCPPolicyContext = handler.loadMCPProxyPolicyContext

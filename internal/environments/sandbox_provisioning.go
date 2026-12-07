@@ -14,6 +14,25 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 )
 
+func (r *Runner) InitializeCloudHarnessSession(ctx context.Context, env db.Environment, work db.EnvironmentWork) error {
+	runCtx, run := startSandboxRun(ctx, work, runnerTriggerSyncCreate)
+	err := r.initializeCloudHarnessWork(runCtx, run, env, &work)
+	run.end(runCtx, err)
+	return err
+}
+
+func (r *Runner) initializeCloudHarnessWork(ctx context.Context, run *runnerRun, env db.Environment, work *db.EnvironmentWork) error {
+	if _, err := r.db.AckEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID); err != nil {
+		r.failWorkBeforeSandbox(ctx, *work, err)
+		return err
+	}
+	if err := r.startExternalWorker(ctx, run, env, work); err != nil {
+		r.failWorkBeforeSandbox(ctx, *work, err)
+		return err
+	}
+	return nil
+}
+
 func (r *Runner) startExternalWorker(ctx context.Context, run *runnerRun, env db.Environment, work *db.EnvironmentWork) error {
 	preparation, err := r.prepareManagedAgentLaunch(ctx, env, work)
 	if err != nil {

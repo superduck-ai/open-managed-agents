@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"os/user"
 	"slices"
@@ -85,8 +86,10 @@ const (
 	legacyTableExistsQuery = `select to_regclass($1) is not null`
 )
 
+const defaultMaintenanceMaxConns = 2
+
 func OpenExisting(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
-	pool, err := openPool(ctx, cfg.Database.URL)
+	pool, err := openPool(ctx, cfg.Database.URL, cfg.Database.MaxConns)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +97,7 @@ func OpenExisting(ctx context.Context, cfg config.Config, logger *slog.Logger) (
 }
 
 func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, error) {
-	pool, err := openPool(ctx, cfg.Database.URL)
+	pool, err := openPool(ctx, cfg.Database.URL, cfg.Database.MaxConns)
 	if err == nil {
 		return newDB(pool, logger), nil
 	}
@@ -103,7 +106,7 @@ func Open(ctx context.Context, cfg config.Config, logger *slog.Logger) (*DB, err
 		return nil, fmt.Errorf("connect database: %w; bootstrap database: %v", err, bootstrapErr)
 	}
 
-	pool, err = openPool(ctx, cfg.Database.URL)
+	pool, err = openPool(ctx, cfg.Database.URL, cfg.Database.MaxConns)
 	if err != nil {
 		return nil, fmt.Errorf("connect database after bootstrap: %w", err)
 	}
@@ -130,12 +133,22 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 	return stdlib.OpenDBFromPool(pool)
 }
 
-func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+func resolvePoolMaxConns(maxConns int) int32 {
+	if maxConns <= 0 {
+		return int32(config.DefaultDatabaseMaxConns)
+	}
+	if maxConns > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(maxConns)
+}
+
+func openPool(ctx context.Context, databaseURL string, maxConns int) (*pgxpool.Pool, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	poolCfg.MaxConns = 10
+	poolCfg.MaxConns = resolvePoolMaxConns(maxConns)
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, err
@@ -211,7 +224,7 @@ func ensureDatabaseWithMaintenanceConnection(ctx context.Context, databaseURL, m
 		return errors.New("database URL must include a database user")
 	}
 
-	maintenancePool, err := openPool(ctx, maintenanceDatabaseURL)
+	maintenancePool, err := openPool(ctx, maintenanceDatabaseURL, defaultMaintenanceMaxConns)
 	if err != nil {
 		return fmt.Errorf("connect maintenance database: %w", err)
 	}

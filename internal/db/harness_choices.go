@@ -89,6 +89,8 @@ func matchBlockingTools(codeSessionID, childThreadID string, tools []HarnessTool
 		eventType := "agent.tool_use"
 		if tool.Name == sessioncontract.HarnessAskUserQuestion {
 			eventType = "agent.custom_tool_use"
+		} else if sessioncontract.IsMCPToolName(tool.Name) {
+			eventType = "agent.mcp_tool_use"
 		}
 		expectedID := maevents.ToolUseEventID(codeSessionID, tool.CallID, childThreadID)
 		index := -1

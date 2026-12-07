@@ -275,6 +275,9 @@ func deleteHarnessConversation(ctx context.Context, executor yourbatis.Executor,
 	if err := NewCloudHarnessMapper(executor).DeleteToolCalls(ctx, scope); err != nil {
 		return err
 	}
+	if err := NewHarnessMCPMapper(executor).DeleteSessionCatalogs(ctx, session.UUID); err != nil {
+		return err
+	}
 	if err := mapper.DeleteHistory(ctx, scope); err != nil {
 		return err
 	}

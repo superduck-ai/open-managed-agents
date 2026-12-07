@@ -1,6 +1,9 @@
 package sessions
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestStreamReplaySuppressesOverlappingLiveEvents(t *testing.T) {
 	thread := "thread"
@@ -21,5 +24,44 @@ func TestStreamReplaySuppressesOverlappingLiveEvents(t *testing.T) {
 	connection.rememberReplay("", nil)
 	if !connection.accepts(event) {
 		t.Fatal("connection without cursor changed")
+	}
+}
+
+func TestObserveDeliveredHoldsCursorWhilePendingInputUnprocessed(t *testing.T) {
+	sub := &EventSubscription{
+		connection: newStreamConnection("primary", true, nil),
+		pendingIDs: make(map[string]struct{}),
+	}
+	first := sessionStreamEvent{ExternalID: "sevt_1", EventType: "session.status_running", PrimaryThread: true, ProcessedAt: time.Now()}
+	if !sub.connection.accepts(first) {
+		t.Fatal("first event rejected")
+	}
+	sub.observeDelivered(first)
+	if sub.lastCursorID != "sevt_1" {
+		t.Fatalf("lastCursorID = %q, want sevt_1", sub.lastCursorID)
+	}
+
+	// Pending user.message (zero ProcessedAt) must NOT advance lastCursorID past sevt_1.
+	queued := sessionStreamEvent{ExternalID: "sevt_queued", EventType: "user.message", PrimaryThread: true}
+	if !sub.connection.accepts(queued) {
+		t.Fatal("queued user.message rejected")
+	}
+	sub.observeDelivered(queued)
+	if sub.lastCursorID != "sevt_1" {
+		t.Fatalf("lastCursorID advanced past pending event to %q", sub.lastCursorID)
+	}
+
+	// Duplicate finalized sevt_1 from catch-up replay is suppressed, while upgraded sevt_queued is accepted and advances cursor!
+	if sub.connection.accepts(first) {
+		t.Fatal("duplicate sevt_1 was not suppressed")
+	}
+	upgraded := queued
+	upgraded.ProcessedAt = time.Now()
+	if !sub.connection.accepts(upgraded) {
+		t.Fatal("processed upgrade of user.message was rejected")
+	}
+	sub.observeDelivered(upgraded)
+	if sub.lastCursorID != "sevt_queued" {
+		t.Fatalf("lastCursorID = %q, want sevt_queued", sub.lastCursorID)
 	}
 }

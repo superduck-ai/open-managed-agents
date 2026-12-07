@@ -187,3 +187,109 @@ func TestHarnessWorkerStreamsMultipleToolCalls(t *testing.T) {
 		t.Fatalf("multi-tool final = %+v, want calls %+v", final, want)
 	}
 }
+
+func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) {
+	facts := codesessions.HarnessModelFacts{
+		EndedAt: time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC),
+		Usage:   codesessions.ModelRequestUsage{InputTokens: new(int64(18)), OutputTokens: new(int64(7))},
+	}
+	rawFacts, err := json.Marshal(facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frames := make(chan []codesessions.HarnessModelFrame, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get(sessioncontract.HarnessModelStreamHeader)
+		if !strings.HasPrefix(key, "1:") {
+			t.Error("chat completions request missing stream key")
+		}
+		var payload struct {
+			Model         string `json:"model"`
+			Stream        bool   `json:"stream"`
+			StreamOptions struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode chat request: %v", err)
+		}
+		if payload.Model != "openai/deepseek-flash" || !payload.Stream || !payload.StreamOptions.IncludeUsage {
+			t.Errorf("unexpected chat payload: %+v", payload)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, chunk := range []string{
+			`{"id":"chat_1","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
+			`{"id":"chat_1","choices":[{"index":0,"delta":{"reasoning_content":"secret-thought"}}]}`,
+			`{"id":"chat_1","choices":[{"index":0,"delta":{"content":"hello "}}]}`,
+			`{"id":"chat_1","choices":[{"index":0,"delta":{"content":"world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":18,"completion_tokens":7}}`,
+			`[DONE]`,
+		} {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
+		}
+		_, _ = fmt.Fprintf(w, "\n%s%s %s\n\n", sessioncontract.HarnessModelFactsComment, key, base64.RawURLEncoding.EncodeToString(rawFacts))
+	})
+	mux.HandleFunc("/v1/code/sessions/test/worker/events", func(w http.ResponseWriter, r *http.Request) {
+		decoder := json.NewDecoder(r.Body)
+		var received []codesessions.HarnessModelFrame
+		for {
+			var frame codesessions.HarnessModelFrame
+			if err := decoder.Decode(&frame); err != nil {
+				if err != io.EOF {
+					t.Error(err)
+				}
+				break
+			}
+			received = append(received, frame)
+		}
+		frames <- received
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	worker := Worker{apiURL: server.URL}
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "openai/deepseek-flash", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)},
+	}
+	catalog := llmproviders.NewCatalog([]db.LLMProvider{
+		{Slug: "openai", APIBackend: llmproviders.ChatCompletions, Models: db.LLMModels{{ID: "deepseek-flash"}}},
+	})
+	config, err := resolveModelConfig(claim, nil, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.apiBackend != llmproviders.ChatCompletions {
+		t.Fatalf("apiBackend = %q, want chat_completions", config.apiBackend)
+	}
+	user := cloudharness.UserMessage{Text: "Say hello world."}
+	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
+	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil); err != nil {
+		t.Fatal(err)
+	}
+	received := <-frames
+	var order []string
+	for _, frame := range received {
+		order = append(order, frame.Type)
+	}
+	wantOrder := []string{
+		codesessions.HarnessModelOpen,
+		codesessions.HarnessThinkingStart,
+		codesessions.HarnessThinkingEnd,
+		codesessions.HarnessTextDelta,
+		codesessions.HarnessTextDelta,
+		codesessions.HarnessModelFinish,
+	}
+	if !slices.Equal(order, wantOrder) {
+		t.Fatalf("chat event order = %v, want %v", order, wantOrder)
+	}
+	final := received[len(received)-1].Result
+	wantBlocks := []codesessions.HarnessModelBlock{
+		{Index: 0, Thinking: true},
+		{Index: 1, Text: "hello world"},
+	}
+	if final == nil || final.Next != codesessions.HarnessModelDone || !slices.Equal(final.Blocks, wantBlocks) {
+		t.Fatalf("chat final = %+v, want blocks %+v", final, wantBlocks)
+	}
+}

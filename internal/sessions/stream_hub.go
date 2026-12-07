@@ -367,18 +367,41 @@ func (h *Handler) streamEvents(w http.ResponseWriter, r *http.Request, sessionID
 	w.Header().Set("X-Accel-Buffering", "no")
 	fmt.Fprint(w, ": connected\n\n")
 	flusher.Flush()
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
+	ticksSinceKeepalive := 0
 	for {
 		event, err := subscription.receive(ctx, ticker.C)
+		if errors.Is(err, ErrStreamReset) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+			if recErr := subscription.recoverFromGap(ctx, true); recErr != nil {
+				return
+			}
+			continue
+		}
 		if errors.Is(err, ErrStreamHeartbeat) {
-			fmt.Fprint(w, ": keepalive\n\n")
-			flusher.Flush()
+			if recErr := subscription.recoverFromGap(ctx, false); recErr != nil {
+				return
+			}
+			if len(subscription.replay) > 0 {
+				continue
+			}
+			ticksSinceKeepalive++
+			if ticksSinceKeepalive >= 5 {
+				ticksSinceKeepalive = 0
+				fmt.Fprint(w, ": keepalive\n\n")
+				flusher.Flush()
+			}
 			continue
 		}
 		if err != nil {
 			return
 		}
+		ticksSinceKeepalive = 0
 		writeSSE(w, event, subscription.threadID, subscription.connection.cloudHarness)
 		flusher.Flush()
 		if event.EventType == "session.deleted" {

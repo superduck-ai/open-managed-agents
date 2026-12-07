@@ -133,17 +133,33 @@ func TestSessionTableMapperWriteBuilderContracts(t *testing.T) {
 			wantSQLFragments:           []string{"INSERT INTO session_resources", "FROM sessions s", "RETURNING"},
 		},
 		{
-			statement: sessionEventMapperInsertIfAbsentStatement,
-			bound:     buildSessionEventMapperInsertIfAbsent(yourbatis.DialectPostgres, eventParams),
-			wantID:    "SessionEventMapper.InsertIfAbsent", wantKind: yourbatis.StatementSelect,
+			statement: sessionEventMapperInsertStatement,
+			bound:     buildSessionEventMapperInsert(yourbatis.DialectPostgres, eventParams),
+			wantID:    "SessionEventMapper.Insert", wantKind: yourbatis.StatementInsert,
 			wantArgumentNames: []string{
+				"params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID", "params.AssignThreadSeq",
 				"params.UUID", "params.ExternalID", "params.OrganizationUUID", "params.WorkspaceUUID",
 				"params.SessionUUID", "params.SessionExternalID", "params.ThreadUUID",
 				"params.ThreadExternalID", "params.EventType", "params.Payload", "params.PayloadBlobUUID", "params.ToolUseID",
 				"params.ProcessedAt", "params.CreatedAt",
 			},
 			wantSensitiveArgumentNames: []string{"params.Payload"},
-			wantSQLFragments:           []string{"WITH inserted AS", "INSERT INTO session_events", "ON CONFLICT"},
+			wantSQLFragments:           []string{"WITH bumped AS", "UPDATE session_threads", "SET public_event_seq = public_event_seq + 1", "INSERT INTO session_events", "thread_seq", "COALESCE((SELECT public_event_seq FROM bumped), 0)"},
+		},
+		{
+			statement: sessionEventMapperInsertIfAbsentStatement,
+			bound:     buildSessionEventMapperInsertIfAbsent(yourbatis.DialectPostgres, eventParams),
+			wantID:    "SessionEventMapper.InsertIfAbsent", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{
+				"params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID", "params.AssignThreadSeq",
+				"params.WorkspaceUUID", "params.ExternalID",
+				"params.UUID", "params.ExternalID", "params.OrganizationUUID", "params.WorkspaceUUID",
+				"params.SessionUUID", "params.SessionExternalID", "params.ThreadUUID",
+				"params.ThreadExternalID", "params.EventType", "params.Payload", "params.PayloadBlobUUID", "params.ToolUseID",
+				"params.ProcessedAt", "params.CreatedAt",
+			},
+			wantSensitiveArgumentNames: []string{"params.Payload"},
+			wantSQLFragments:           []string{"WITH bumped AS", "NOT EXISTS", "inserted AS", "INSERT INTO session_events", "ON CONFLICT", "COALESCE((SELECT public_event_seq FROM bumped), 0)"},
 		},
 	}
 
@@ -386,8 +402,8 @@ func TestSessionEventQueueMapperContracts(t *testing.T) {
 			statement: sessionEventMapperMarkInputProcessedStatement,
 			bound:     buildSessionEventMapperMarkInputProcessed(yourbatis.DialectPostgres, "workspace", "session", "event", now),
 			wantID:    "SessionEventMapper.MarkInputProcessed", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"processedAt", "workspaceUUID", "sessionExternalID", "eventExternalID"},
-			wantSQLFragments:  []string{"UPDATE session_events SET processed_at = $1", "workspace_uuid = $2", "session_external_id = $3", "external_id = $4", "event_type IN ('user.message', 'user.tool_confirmation')", "processed_at IS NULL", "RETURNING"},
+			wantArgumentNames: []string{"workspaceUUID", "sessionExternalID", "eventExternalID", "workspaceUUID", "sessionExternalID", "processedAt"},
+			wantSQLFragments:  []string{"WITH target AS", "workspace_uuid = $1", "session_external_id = $2", "external_id = $3", "event_type IN ('user.message', 'user.tool_confirmation')", "processed_at IS NULL", "UPDATE session_threads", "SET public_event_seq = public_event_seq + 1", "UPDATE session_events", "SET processed_at = $6", "thread_seq = COALESCE((SELECT public_event_seq FROM bumped), thread_seq)", "RETURNING"},
 		},
 	} {
 		assertMapperBuilderContract(t, contract)
@@ -410,4 +426,11 @@ func TestHarnessEventPageUsesInsertionOrderForCursorAndOrdering(t *testing.T) {
 	bound = buildSessionEventMapperListPageByWriteOrder(yourbatis.DialectPostgres, params)
 	assertMapperSQLContains(t, bound, "AND id < $3")
 	assertMapperSQLContains(t, bound, "ORDER BY id DESC LIMIT $4")
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionEventMapperFindLatestProcessedAtStatement,
+		bound:     buildSessionEventMapperFindLatestProcessedAt(yourbatis.DialectPostgres, "workspace", "session"),
+		wantID:    "SessionEventMapper.FindLatestProcessedAt", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"workspaceUUID", "sessionExternalID"},
+		wantSQLFragments:  []string{"SELECT processed_at", "workspace_uuid = $1", "session_external_id = $2", "ORDER BY processed_at DESC, id DESC", "LIMIT 1"},
+	})
 }

@@ -53,12 +53,15 @@ func TestWriteIngressResponseKeepsTerminalJSON(t *testing.T) {
 	writeIngressResponse(recorder, TunnelResponse{
 		ResponseCode:    http.StatusOK,
 		ResponseType:    ResponseTypeJSONRPC,
-		ResponseHeaders: http.Header{"Content-Type": {"application/json"}},
+		ResponseHeaders: http.Header{"Content-Type": {"application/json"}, OAuthRequiredHeader: {"true"}},
 		JSONResponse:    json.RawMessage(`{"jsonrpc":"2.0","id":0,"result":{}}`),
 	}, "")
 
 	if body := recorder.Body.String(); body != `{"jsonrpc":"2.0","id":0,"result":{}}` {
 		t.Fatalf("body = %q", body)
+	}
+	if recorder.Header().Get(OAuthRequiredHeader) != "" {
+		t.Fatal("the tunnel must not forward an upstream OMA OAuth requirement header")
 	}
 }
 

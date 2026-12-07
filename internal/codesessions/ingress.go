@@ -726,6 +726,7 @@ func (h *Handler) handleSessionContext(w http.ResponseWriter, r *http.Request) {
 		CodeSessionID:       record.ExternalID,
 		SessionIngressToken: auth.ExtractAPIKey(r),
 		APIBaseURL:          h.cfg.CodeSession.SandboxAPIBaseURL,
+		InteractiveOAuth:    h.service.allowsToolOAuth(r.Context(), record),
 	}, h.cfg, h.service.builtinTools())
 	if err != nil {
 		h.errorAdapter.Write(w, r, sessionMCPConfigFailure(err))

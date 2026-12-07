@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   Client,
+  extractWWWAuthenticateParams,
   ProtocolError,
   ProtocolErrorCode,
   SdkHttpError,
@@ -54,7 +55,11 @@ export class ExternalMcpClient {
           throw error;
         }
         if (response.status === 401 || response.status === 403) this.authenticationRejected = true;
-        if (response.status === 401 && /\bBearer\b/i.test(response.headers.get("WWW-Authenticate") ?? "")) this.oauthRejected = true;
+        if (response.status === 401 && server.interactiveOAuth) {
+          const { resourceMetadataUrl } = extractWWWAuthenticateParams(response);
+          if (response.headers.get("X-Oma-Mcp-OAuth-Required") === "true" || resourceMetadataUrl)
+            this.oauthRejected = true;
+        }
         if (this.isRejectedSessionCall(response, init)) this.rejectedCallSession = true;
         if (toolCall && response.headers.get("X-Oma-Mcp-Not-Forwarded") === "true")
           this.notForwarded = await notForwardedDetail(response.clone());

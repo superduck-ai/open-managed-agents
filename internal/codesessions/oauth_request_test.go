@@ -1,11 +1,22 @@
 package codesessions
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
+
+func TestSandboxOAuthRequiresInteractiveDelivery(t *testing.T) {
+	service := &Service{}
+	input := OAuthRequest{Kind: "env_oauth", ParentCallID: "bash-call", Provider: "custom:catalog", SecretName: "CATALOG_TOKEN", Reason: "missing"}
+	_, err := service.RequestSandboxOAuth(t.Context(), db.CodeSession{}, input)
+	if !errors.Is(err, errInteractiveToolOAuthUnavailable) {
+		t.Fatalf("普通会话应直接返回认证失败，实际错误：%v", err)
+	}
+}
 
 func TestOAuthRequestValidation(t *testing.T) {
 	for _, input := range []OAuthRequest{

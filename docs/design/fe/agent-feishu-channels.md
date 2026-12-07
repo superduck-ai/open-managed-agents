@@ -33,7 +33,7 @@ Go 是控制台唯一后端入口。`internal/channels` 通过现有 Mapper 验�
 
 ## API 与权限
 
-详情页使用 `/workspaces/{workspace_id}/channels/{channel_id}`，从工作区渠道数据按渠道 ID 取记录。详情中的检测、启停、配对和编辑继续用记录上的智能体 ID 调用对应入口。已有带智能体 ID 的工作区详情链接会跳转到新地址，并保留会话管理标签页。
+详情页使用 `/workspaces/{workspace_id}/channels/{channel_id}`，从工作区渠道数据按渠道 ID 取记录。列表刷新结束且成功确认无匹配记录时，详情页显示未找到。详情中的检测、启停、配对和编辑使用渠道记录上的智能体 ID，该字段独立于智能体名称查询。已有带智能体 ID 的工作区详情链接会跳转到新地址，并保留会话管理标签页。
 
 智能体渠道路径挂在 `/v1/agents/{agent_id}/channels` 下，不要求 `beta=true`。工作区级列表、授权及凭据校验位于 `/v1/channels`。浏览器 Cookie 变更请求必须携带合法的 `X-CSRF-Token`；API Key 调用不要求 Cookie 或 CSRF。
 

@@ -4,7 +4,6 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   Client,
-  extractWWWAuthenticateParams,
   ProtocolError,
   ProtocolErrorCode,
   SdkHttpError,
@@ -26,6 +25,23 @@ export function mcpInvocation(tool: RemoteTool, args: Payload, legacy = false): 
 
 export function connectedTools(tools: RemoteTool[]): string {
   return JSON.stringify({tools:tools.map(({name,description}) => ({name,description}))});
+}
+
+function hasOAuthResourceMetadata(header: string): boolean {
+  let oauthChallenge = false;
+  for (const [, entry = ""] of header.matchAll(/((?:[^",]|"(?:[^"\\]|\\.)*")*)(?:,|$)/gy)) {
+    const field = entry.trim();
+    if (!field) continue;
+    const challenge = /^([^\s=]+)(?:[ \t]+(?![ \t=])(.+))?$/.exec(field);
+    if (challenge) {
+      const scheme = challenge[1]?.toLowerCase();
+      oauthChallenge = scheme === "bearer" || scheme === "dpop";
+    }
+    if (!oauthChallenge) continue;
+    const metadata = /^resource_metadata[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^\s",]+))$/i.exec(challenge?.[2] ?? field);
+    if (metadata && URL.canParse(metadata[1]?.replace(/\\(.)/g, "$1") ?? metadata[2] ?? "")) return true;
+  }
+  return false;
 }
 
 export class ExternalMcpClient {
@@ -56,8 +72,8 @@ export class ExternalMcpClient {
         }
         if (response.status === 401 || response.status === 403) this.authenticationRejected = true;
         if (response.status === 401 && server.interactiveOAuth) {
-          const { resourceMetadataUrl } = extractWWWAuthenticateParams(response);
-          if (response.headers.get("X-Oma-Mcp-OAuth-Required") === "true" || resourceMetadataUrl)
+          if (response.headers.get("X-Oma-Mcp-OAuth-Required") === "true" ||
+              hasOAuthResourceMetadata(response.headers.get("WWW-Authenticate") ?? ""))
             this.oauthRejected = true;
         }
         if (this.isRejectedSessionCall(response, init)) this.rejectedCallSession = true;

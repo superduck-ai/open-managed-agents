@@ -24,7 +24,11 @@ func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool
 		return false
 	}
 	session, found, err := s.store.GetSession(ctx, code.WorkspaceUUID, code.SessionExternalID)
-	if err != nil || !found || session.ArchivedAt != nil || session.Status == "terminated" {
+	if err != nil {
+		s.logger.WarnContext(ctx, "load session for tool OAuth", "code_session_id", code.ExternalID, "error", err)
+		return false
+	}
+	if !found || session.ArchivedAt != nil || session.Status == "terminated" {
 		return false
 	}
 	var metadata struct {
@@ -38,10 +42,19 @@ func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool
 		return false
 	}
 	channel, err := s.store.GetChannelRecordByID(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID)
-	if err != nil || !channel.Enabled || channel.DeletedAt != nil || channel.BindingStatus != "bound" {
+	if err != nil {
+		if !errors.Is(err, db.ErrNotFound) {
+			s.logger.WarnContext(ctx, "load channel for tool OAuth", "code_session_id", code.ExternalID, "error", err)
+		}
+		return false
+	}
+	if !channel.Enabled || channel.DeletedAt != nil || channel.BindingStatus != "bound" {
 		return false
 	}
 	boundSession, err := s.store.GetChannelSessionBinding(ctx, channel.ExternalID, metadata.ScopeKey)
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		s.logger.WarnContext(ctx, "load channel session binding for tool OAuth", "code_session_id", code.ExternalID, "error", err)
+	}
 	return err == nil && boundSession == session.ExternalID
 }
 

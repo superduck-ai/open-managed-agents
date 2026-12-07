@@ -149,7 +149,7 @@ export function ChannelDetailContent({
           <AlertDescription>{errorMessage(query.error)}</AlertDescription>
         </Alert>
       ) : null}
-      {!query.isPending && !channel ? (
+      {query.isSuccess && !query.isFetching && !channel ? (
         <Alert className="mb-4">
           <AlertDescription>{msg('managedAgents.channels.notFound', '未找到该渠道')}</AlertDescription>
         </Alert>

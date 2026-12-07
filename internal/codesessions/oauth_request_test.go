@@ -1,6 +1,8 @@
 package codesessions
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -8,6 +10,38 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
+
+func TestResumeToolOAuthRequiresEligibilityBeforeAndAfterWaiting(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		before     bool
+		after      bool
+		wantWaited bool
+		wantDenied bool
+	}{
+		{name: "恢复前已停用", wantDenied: true},
+		{name: "等待期间停用", before: true, wantWaited: true, wantDenied: true},
+		{name: "等待期间保持可用", before: true, after: true, wantWaited: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			available, waited := tc.before, false
+			service := &Service{}
+			service.WithToolOAuthAvailability(func(context.Context, db.CodeSession) bool { return available })
+			handler := Handler{
+				service: service,
+				oauthCredentials: func(context.Context, db.CodeSession, OAuthRequest, func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
+					waited, available = true, tc.after
+					return json.RawMessage("{\"authorized\":true}"), nil
+				},
+			}
+			result, err := handler.resumeToolOAuth(t.Context(), db.CodeSession{}, OAuthRequest{})
+			if waited != tc.wantWaited || errors.Is(err, errInteractiveToolOAuthUnavailable) != tc.wantDenied ||
+				(len(result) == 0) != tc.wantDenied || (!tc.wantDenied && err != nil) {
+				t.Fatalf("授权恢复结果与当前资格不符，等待：%t，结果：%s，错误：%v", waited, result, err)
+			}
+		})
+	}
+}
 
 func TestSandboxOAuthRequiresInteractiveDelivery(t *testing.T) {
 	service := &Service{}

@@ -11,6 +11,30 @@ afterEach(() => {
   mock.restore();
 });
 
+test('旧渠道缓存刷新时不会把新渠道显示为未找到', async () => {
+  resetTestDom('/');
+  const response = Promise.withResolvers<Response>();
+  globalThis.fetch = mock(() => response.promise);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(['workspace-channels', 'workspace-test'], { channels: [] });
+  render(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="zh-CN">
+        <ChannelDetailContent
+          workspaceId="workspace-test"
+          channelId="new-channel"
+          tab="basic"
+          onTabChange={() => {}}
+          onNavigate={() => {}}
+        />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByText('未找到该渠道')).toBeNull();
+  response.resolve(Response.json({ data: [{ id: 'new-channel', name: '新渠道', agent_id: 'test-agent' }] }));
+  await screen.findByRole('heading', { name: '新渠道' });
+});
+
 test('连接检测重新请求后端并更新已失效的连接状态', async () => {
   resetTestDom('/');
   let connected = true;

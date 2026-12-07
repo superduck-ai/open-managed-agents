@@ -125,6 +125,22 @@ func (f *fakeLocalStore) ListAgentChannelRecords(context.Context, string, string
 	return f.records, nil
 }
 
+func (f *fakeLocalStore) ListWorkspaceChannelRecords(context.Context, string, string) ([]db.ChannelRecord, error) {
+	return f.records, nil
+}
+
+func TestWorkspaceChannelsKeepsAgentIDWhenNameLookupFails(t *testing.T) {
+	store := &fakeLocalStore{
+		records:  []db.ChannelRecord{{ExternalID: "chnl_test", AgentExternalID: "agent_test"}},
+		agentErr: db.ErrNotFound,
+	}
+	service := testLocalService(store, nil, nil, nil)
+	rows, err := service.workspaceChannels(t.Context(), auth.Principal{})
+	if err != nil || len(rows) != 1 || rows[0]["agent_id"] != "agent_test" || rows[0]["agent_name"] != nil {
+		t.Fatalf("智能体名称查询失败时应保留渠道记录上的智能体 ID，实际：%v，错误：%v", rows, err)
+	}
+}
+
 func (f *fakeLocalStore) ListChannelPairingRecords(context.Context, string) ([]db.ChannelPairingRecord, error) {
 	return f.pairings, nil
 }

@@ -1149,10 +1149,13 @@ for (const status of [401, 403]) {
 }
 
 const MCP_OAUTH_CHALLENGE = { "WWW-Authenticate": 'Bearer resource_metadata="https://peer.example/.well-known/oauth-protected-resource"' };
+const MCP_MIXED_CHALLENGE = { "WWW-Authenticate": 'Basic realm="a,b", bEaReR realm="peer", resource_metadata = "https://peer.example/.well-known/oauth-protected-resource"' };
 
 for (const [status, challenge] of [
   [401, undefined],
   [401, { "WWW-Authenticate": "Bearer" }],
+  [401, { "WWW-Authenticate": 'Bearer realm="peer", Basic realm="a, Bearer resource_metadata=\\"https://example.com\\""' }],
+  [401, { "WWW-Authenticate": 'Bearer realm="peer", Basic resource_metadata="https://example.com"' }],
   [403, MCP_OAUTH_CHALLENGE],
 ] as const) {
   test(`普通 ${status} 不触发 OAuth`, async () => {
@@ -1176,7 +1179,7 @@ for (const readOnly of [false, true]) {
     try {
       if (readOnly) p.readOnly();
       const [tool] = await client.discover(new AbortController().signal);
-      p.failAuthentication(401, readOnly ? { "X-Oma-Mcp-OAuth-Required": "true" } : MCP_OAUTH_CHALLENGE);
+      p.failAuthentication(401, readOnly ? { "X-Oma-Mcp-OAuth-Required": "true" } : MCP_MIXED_CHALLENGE);
       let authorizations = 0;
       const result = await client.call(tool!, { url: "https://example.com" }, new AbortController().signal, undefined, async () => {
         authorizations++;

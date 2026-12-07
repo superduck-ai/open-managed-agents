@@ -493,9 +493,9 @@ func (s *localService) workspaceChannels(ctx context.Context, principal auth.Pri
 		if err != nil {
 			return nil, err
 		}
+		view["agent_id"] = record.AgentExternalID
 		agent, err := s.store.GetAgent(ctx, principal.WorkspaceUUID, record.AgentExternalID)
 		if err == nil {
-			view["agent_id"] = agent.ExternalID
 			view["agent_name"] = agent.Name
 		}
 		environmentID, envErr := s.store.GetChannelAgentEnvironment(ctx, record.OrganizationUUID, record.WorkspaceUUID, record.AgentExternalID)

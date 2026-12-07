@@ -105,7 +105,7 @@ test('会话管理展示桥接会话统计、来源和详情链接', async () =>
   expect(link.getAttribute('href')).toBe('/workspaces/workspace-test/sessions/sesn-bridge');
   const title = screen.getByRole('link', { name: '飞书私聊' });
   expect(title.getAttribute('href')).toBe(
-    `/workspaces/workspace-test/sessions/sesn-bridge?returnTo=${encodeURIComponent('/workspaces/workspace-test/channels/agent-1/ch-1?tab=sessions')}`,
+    `/workspaces/workspace-test/sessions/sesn-bridge?returnTo=${encodeURIComponent('/workspaces/workspace-test/channels/ch-1?tab=sessions')}`,
   );
 });
 

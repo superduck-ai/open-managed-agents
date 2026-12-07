@@ -232,6 +232,15 @@ func codeSessionSandboxAPIBaseURL(cfg config.Config) string {
 }
 
 func environmentManagerShellCommand(codeSessionID string, cfg config.Config) string {
+	return environmentManagerShellCommandWithStdinFile(codeSessionID, cfg, false, "")
+}
+
+func environmentManagerStartupPayloadPath(codeSessionID string) string {
+	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
+	return path.Join("/tmp", "oma-em-"+safeSessionID+".json")
+}
+
+func environmentManagerShellCommandWithStdinFile(codeSessionID string, cfg config.Config, skipGitConfig bool, stdinFilePath string) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
 	baseDir := path.Join("/tmp/claude-code-sessions", safeSessionID)
 	logPath := path.Join(baseDir, "environment-manager.log")
@@ -240,43 +249,62 @@ func environmentManagerShellCommand(codeSessionID string, cfg config.Config) str
 	gitConfigCount := environmentManagerBuiltInGitConfigCount + len(extraGitConfig)
 	commandParts := []string{
 		"set -eu",
-		"mkdir -p " + shellQuote(baseDir),
-		"if [ ! -x " + shellQuote(environmentManagerPath) + " ]; then printf '%s\\n' " + shellQuote("environment-manager binary missing or not executable: "+environmentManagerPath) + " >&2; exit 1; fi",
+	}
+	if stdinFilePath != "" {
+		logPath = path.Join("/tmp", "oma-em-"+safeSessionID+".log")
+	} else {
+		commandParts = append(commandParts, "mkdir -p "+shellQuote(baseDir))
+	}
+	commandParts = append(commandParts,
+		"if [ ! -x "+shellQuote(environmentManagerPath)+" ]; then printf '%s\\n' "+shellQuote("environment-manager binary missing or not executable: "+environmentManagerPath)+" >&2; exit 1; fi",
 		"export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-1}",
 		"export CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=${CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL:-1}",
 		"export CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH=${CLAUDE_CODE_ENABLE_BACKGROUND_PLUGIN_REFRESH:-0}",
 		"export SKIP_PLUGIN_MARKETPLACE=${SKIP_PLUGIN_MARKETPLACE:-true}",
-		// 让 environment-manager 自身及其子进程把 GitHub SSH remote 改写为经受控 HTTPS 出口访问。
-		// COUNT = 内置 3 条 + environment_runner.git_ssh_to_https_hosts 展开条目。
-		"export GIT_CONFIG_COUNT=" + strconv.Itoa(gitConfigCount),
+		"export GIT_CONFIG_COUNT="+strconv.Itoa(gitConfigCount),
 		"export GIT_CONFIG_KEY_0=credential.interactive",
 		"export GIT_CONFIG_VALUE_0=false",
 		"export GIT_CONFIG_KEY_1=url.https://github.com/.insteadOf",
 		"export GIT_CONFIG_VALUE_1=git@github.com:",
 		"export GIT_CONFIG_KEY_2=url.https://github.com/.insteadOf",
 		"export GIT_CONFIG_VALUE_2=ssh://git@github.com/",
-	}
+	)
 	if cfg.EnvironmentRunner.AgentMode == "brain" {
-		commandParts = append(commandParts, "export ENVRUNNER_SKIP_CLAUDE_CODE=true", "export MCP_ALLOWED_HOSTS=")
+		commandParts = append(commandParts,
+			"export ENVRUNNER_SKIP_CLAUDE_CODE=true",
+			"export MCP_ALLOWED_HOSTS=",
+			"export RCLONE_RC_SOCKET="+shellQuote(rcloneRCSocketPath),
+		)
 	} else {
 		commandParts = append(commandParts, "if [ ! -x "+shellQuote(claudePath)+" ]; then printf '%s\\n' "+shellQuote("Claude binary missing or not executable: "+claudePath)+" >&2; exit 1; fi")
+	}
+	if skipGitConfig {
+		commandParts = append(commandParts, "export SKIP_GIT_CONFIG=true")
 	}
 	if cfg.SessionPorts.Enabled() {
 		commandParts = append(commandParts, "export TUNNEL_ENABLED=true")
 	}
 	commandParts = append(commandParts, gitConfigExportLinesFrom(environmentManagerBuiltInGitConfigCount, extraGitConfig)...)
+	execLine := "exec " + shellQuote(environmentManagerPath) +
+		" task-run" +
+		" --session " + shellQuote(codeSessionID) +
+		" --session-mode resume-cached" +
+		" --claude-agent-version " + shellQuote("current") +
+		" --claude-path " + shellQuote(claudePath)
+	if stdinFilePath != "" {
+		quotedPayload := shellQuote(stdinFilePath)
+		commandParts = append(commandParts,
+			"chmod 0600 "+quotedPayload,
+			"exec 3< "+quotedPayload,
+			"rm -f "+quotedPayload,
+		)
+		execLine += " <&3 3<&-"
+	}
 	commandParts = append(commandParts,
 		"export GIT_EDITOR=true",
 		"export GIT_SSL_CAINFO=/root/.ccr/ca-bundle.crt",
 		"export GIT_TERMINAL_PROMPT=0",
-		// E2B 负责把该命令作为后台进程启动；payload 通过进程 stdin 发送，不进入命令行或沙箱文件系统。
-		"exec "+shellQuote(environmentManagerPath)+
-			" task-run"+
-			" --session "+shellQuote(codeSessionID)+
-			" --session-mode resume-cached"+
-			" --claude-agent-version "+shellQuote("current")+
-			" --claude-path "+shellQuote(claudePath)+
-			" > "+shellQuote(logPath)+" 2>&1",
+		execLine+" > "+shellQuote(logPath)+" 2>&1",
 	)
 	return strings.Join(commandParts, "\n")
 }

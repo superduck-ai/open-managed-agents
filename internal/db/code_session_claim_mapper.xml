@@ -5,24 +5,35 @@
 
 <mapper namespace="CodeSessionClaimMapper">
     <select id="LockNextClaimable" result="optional" resultType="codeSessionClaimCandidateRow">
+        WITH live_sessions AS MATERIALIZED (
+            SELECT s.uuid, s.organization_uuid, s.workspace_uuid FROM sessions s
+            WHERE s.deleted_at IS NULL AND s.status IN ('running', 'rescheduling')
+        ),
+        candidates AS (
+            SELECT cs.uuid, COALESCE(cs.worker_claim_requested_at, cs.worker_lease_expires_at, cs.updated_at) AS sort_at
+            FROM code_sessions cs
+            JOIN sessions s ON s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid
+             AND s.workspace_uuid = cs.workspace_uuid AND s.deleted_at IS NULL
+            WHERE cs.deleted_at IS NULL AND cs.status = 'active'
+              AND cs.metadata #>> '{config,worker_transport}' = 'claim' AND cs.worker_claim_requested_at IS NOT NULL
+              AND (cs.worker_claim_expires_at IS NULL OR cs.worker_claim_expires_at &lt;= NOW())
+              AND (cs.worker_lease_expires_at IS NULL OR cs.worker_lease_expires_at + #{leaseGraceMicros} * INTERVAL '1 microsecond' &lt; NOW())
+            UNION ALL
+            SELECT cs.uuid, COALESCE(cs.worker_lease_expires_at, cs.updated_at) AS sort_at
+            FROM live_sessions s
+            JOIN code_sessions cs ON cs.workspace_uuid = s.workspace_uuid
+             AND cs.session_uuid = s.uuid AND cs.organization_uuid = s.organization_uuid
+            WHERE cs.deleted_at IS NULL AND cs.status = 'active'
+              AND cs.metadata #>> '{config,worker_transport}' = 'claim' AND cs.worker_claim_requested_at IS NULL
+              AND (cs.worker_claim_expires_at IS NULL OR cs.worker_claim_expires_at &lt;= NOW())
+              AND (cs.worker_lease_expires_at IS NULL OR cs.worker_lease_expires_at + #{leaseGraceMicros} * INTERVAL '1 microsecond' &lt; NOW())
+        )
         SELECT cs.uuid, cs.external_id, cs.organization_uuid, cs.workspace_uuid, cs.session_external_id,
                cs.current_worker_epoch, cs.worker_claim_attempts, cs.worker_claim_requested_at,
                CASE WHEN cs.worker_claim_requested_at IS NOT NULL THEN cs.worker_claim_trace_parent END AS worker_claim_trace_parent
-        FROM code_sessions cs
-        LEFT JOIN sessions s
-          ON s.uuid = cs.session_uuid
-         AND s.organization_uuid = cs.organization_uuid
-         AND s.workspace_uuid = cs.workspace_uuid
-         AND s.deleted_at IS NULL
-        WHERE cs.deleted_at IS NULL
-          AND cs.status = 'active'
-          AND cs.metadata #>> '{config,worker_transport}' = 'claim'
-          AND s.uuid IS NOT NULL
-          AND (cs.worker_claim_expires_at IS NULL OR cs.worker_claim_expires_at &lt;= NOW())
-          AND (cs.worker_lease_expires_at IS NULL
-               OR cs.worker_lease_expires_at + #{leaseGraceMicros} * INTERVAL '1 microsecond' &lt; NOW())
-          AND (cs.worker_claim_requested_at IS NOT NULL OR s.status IN ('running', 'rescheduling'))
-        ORDER BY COALESCE(cs.worker_claim_requested_at, cs.worker_lease_expires_at, cs.updated_at) ASC, cs.uuid ASC
+        FROM candidates candidate
+        JOIN code_sessions cs ON cs.uuid = candidate.uuid
+        ORDER BY candidate.sort_at ASC, cs.uuid ASC
         LIMIT 1
         FOR UPDATE OF cs SKIP LOCKED
     </select>

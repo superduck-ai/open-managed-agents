@@ -28,28 +28,39 @@
     </insert>
 
     <select id="FindAndTouchByHash" resultType="environmentKeyMapperRow">
-        WITH updated AS (
+        WITH found AS (
+            SELECT
+                ek.uuid,
+                ek.external_id,
+                ek.organization_uuid,
+                ek.workspace_uuid,
+                w.external_id AS workspace_external_id,
+                ek.environment_uuid,
+                ek.environment_external_id,
+                ek.last_used_at
+            FROM environment_keys ek
+            JOIN workspaces w ON w.uuid = ek.workspace_uuid
+            WHERE ek.key_hash = #{keyHash,sensitive=true}
+            AND ek.status = 'active'
+        ),
+        touched AS (
             UPDATE environment_keys
             SET last_used_at = NOW()
-            WHERE key_hash = #{keyHash,sensitive=true}
-            AND status = 'active'
-            RETURNING
-                uuid,
-                external_id,
-                organization_uuid,
-                workspace_uuid,
-                environment_uuid,
-                environment_external_id
+            WHERE uuid IN (
+                SELECT uuid FROM found
+                WHERE last_used_at IS NULL OR last_used_at &lt; NOW() - INTERVAL '60 seconds'
+            )
+            RETURNING uuid
         )
         SELECT
-            updated.uuid,
-            updated.external_id,
-            updated.organization_uuid,
-            updated.workspace_uuid,
-            workspaces.external_id AS workspace_external_id,
-            updated.environment_uuid,
-            updated.environment_external_id
-        FROM updated
-        JOIN workspaces ON workspaces.uuid = updated.workspace_uuid
+            found.uuid,
+            found.external_id,
+            found.organization_uuid,
+            found.workspace_uuid,
+            found.workspace_external_id,
+            found.environment_uuid,
+            found.environment_external_id
+        FROM found
+        LEFT JOIN touched ON touched.uuid = found.uuid
     </select>
 </mapper>

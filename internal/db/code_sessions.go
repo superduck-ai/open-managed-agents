@@ -161,6 +161,7 @@ type AppendCodeSessionInternalEventInput struct {
 
 type ListCodeSessionInternalEventsPageParams struct {
 	WorkspaceUUID         string
+	CodeSessionUUID       string
 	CodeSessionExternalID string
 	Subagents             bool
 	AfterSequence         int64
@@ -283,6 +284,17 @@ func (d *DB) GetCodeSessionCredentialContextForIssue(ctx context.Context, organi
 		strings.TrimSpace(workspaceUUID),
 		strings.TrimSpace(codeSessionExternalID),
 	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CodeSessionCredentialContext{}, ErrNotFound
+	}
+	if err != nil {
+		return CodeSessionCredentialContext{}, err
+	}
+	return row.context(), nil
+}
+
+func (d *DB) GetCodeSessionCredentialContextForSandboxIssue(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID, sandboxUUID string) (CodeSessionCredentialContext, error) {
+	row, err := NewCodeSessionMapper(d.mapperDB).FindCredentialForSandboxIssue(ctx, organizationUUID, workspaceUUID, codeSessionExternalID, sandboxUUID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CodeSessionCredentialContext{}, ErrNotFound
 	}
@@ -890,6 +902,7 @@ func (d *DB) ListCodeSessionInternalEventsPage(ctx context.Context, params ListC
 	mapper := NewCodeSessionInternalEventMapper(d.mapperDB)
 	rows, err := mapper.ListPage(ctx, listCodeSessionInternalEventsParams{
 		WorkspaceUUID:         params.WorkspaceUUID,
+		CodeSessionUUID:       params.CodeSessionUUID,
 		CodeSessionExternalID: params.CodeSessionExternalID,
 		Subagents:             params.Subagents,
 		AfterSequence:         params.AfterSequence,

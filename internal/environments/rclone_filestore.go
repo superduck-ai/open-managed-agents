@@ -14,16 +14,19 @@ import (
 )
 
 const (
-	rcloneFilestorePath       = "/opt/rclone/rclone-filestore"
-	rcloneConfigPath          = "/tmp/rclone-mount-config.json"
-	rcloneStateDirectory      = "/tmp/rclone-mounts"
-	rcloneReadyPath           = rcloneStateDirectory + "/ready"
-	rcloneUploadsDestination  = "/mnt/session/uploads"
-	rcloneSkillsDestination   = "/root/.claude/skills"
-	rcloneReadyPollInterval   = 50 * time.Millisecond
-	rcloneReadyTimeout        = 20 * time.Second
-	rcloneCommandGraceTimeout = 5 * time.Second
-	rcloneConfigCleanupTries  = 3
+	rcloneFilestorePath          = "/opt/rclone/rclone-filestore"
+	rcloneConfigPath             = "/tmp/rclone-mount-config.json"
+	rcloneStateDirectory         = "/tmp/rclone-mounts"
+	rcloneReadyPath              = rcloneStateDirectory + "/ready"
+	rcloneRCSocketPath           = rcloneStateDirectory + "/rc.sock"
+	rcloneVFSWriteBack           = "200ms"
+	rcloneUploadsDestination     = "/mnt/session/uploads"
+	rcloneSkillsDestination      = "/root/.claude/skills"
+	rcloneReadyTimeout           = 20 * time.Second
+	rcloneCommandGraceTimeout    = 5 * time.Second
+	rcloneConfigCleanupTries     = 3
+	rcloneWaitReadyTimeoutExit   = 124
+	rcloneWaitCleanupFailureExit = 125
 )
 
 type rcloneMountConfig struct {
@@ -153,13 +156,42 @@ func buildRcloneMultimountConfig(filesystemID, serviceURL, readWriteToken, reado
 }
 
 func rcloneStartCommand() string {
-	return shellQuote(rcloneFilestorePath) + " multimount --config " + shellQuote(rcloneConfigPath)
-}
-
-func rcloneConfigPermissionsCommand() string {
-	return "chmod 0600 " + shellQuote(rcloneConfigPath)
+	return "mkdir -p -m 0700 " + shellQuote(rcloneStateDirectory) +
+		" && chmod 0700 " + shellQuote(rcloneStateDirectory) +
+		" && rm -f " + shellQuote(rcloneRCSocketPath) +
+		" && chmod 0600 " + shellQuote(rcloneConfigPath) +
+		" && RCLONE_VFS_WRITE_BACK=" + rcloneVFSWriteBack + " " +
+		shellQuote(rcloneFilestorePath) + " multimount --config " + shellQuote(rcloneConfigPath) +
+		" --rc --rc-addr " + shellQuote("unix://"+rcloneRCSocketPath) + " --rc-no-auth"
 }
 
 func rcloneConfigCleanupCommand() string {
 	return "rm -f " + shellQuote(rcloneConfigPath)
+}
+
+func rcloneWaitAndCleanupCommand(timeout time.Duration) string {
+	const (
+		initialSleepMS = 55
+		fastPollCount  = 20
+		fastPollStepMS = 5
+		slowPollStepMS = 10
+	)
+	remainingMS := int(timeout/time.Millisecond) - initialSleepMS
+	maxChecks := fastPollCount
+	if remainingMS > fastPollCount*fastPollStepMS {
+		maxChecks += (remainingMS - fastPollCount*fastPollStepMS + slowPollStepMS - 1) / slowPollStepMS
+	}
+	if maxChecks < 1 {
+		maxChecks = 1
+	}
+	return fmt.Sprintf(
+		"if [ ! -f %s ]; then sleep 0.055; fi; i=0; while [ ! -f %s ]; do i=$((i+1)); if [ \"$i\" -gt %d ]; then exit %d; fi; if [ \"$i\" -le %d ]; then sleep 0.005; else sleep 0.01; fi; done; rm -f %s || exit %d",
+		shellQuote(rcloneReadyPath),
+		shellQuote(rcloneReadyPath),
+		maxChecks,
+		rcloneWaitReadyTimeoutExit,
+		fastPollCount,
+		shellQuote(rcloneConfigPath),
+		rcloneWaitCleanupFailureExit,
+	)
 }

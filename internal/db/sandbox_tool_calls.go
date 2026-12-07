@@ -3,7 +3,9 @@ package db
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -132,11 +134,7 @@ func (d *DB) ClaimSandboxToolCalls(ctx context.Context, scope SandboxToolCallSco
 			return err
 		}
 		if !found {
-			temporary, err := markPreparingToolCallSandbox(ctx, mapper, scope)
-			unclaimable = ErrToolCallSandboxRetired
-			if temporary {
-				unclaimable = ErrToolCallSandboxPreparing
-			}
+			unclaimable, err = classifyUnclaimableToolCallSandbox(ctx, mapper, scope)
 			return err
 		}
 		now, err := mapper.Now(ctx)
@@ -523,23 +521,55 @@ func (d *DB) FinalizeSandboxToolCall(ctx context.Context, call SandboxToolCall, 
 	return result, err
 }
 
-func markPreparingToolCallSandbox(ctx context.Context, mapper SandboxToolCallMapper, scope SandboxToolCallScope) (bool, error) {
+func classifyUnclaimableToolCallSandbox(ctx context.Context, mapper SandboxToolCallMapper, scope SandboxToolCallScope) (error, error) {
 	state, found, err := mapper.SandboxState(ctx, scope)
-	if err != nil || !found {
-		return false, err
+	if err != nil {
+		return ErrToolCallSandboxRetired, err
+	}
+	if !found {
+		return ErrToolCallSandboxRetired, nil
 	}
 	switch state {
 	case "stopping", "stopped", "failed":
-		return false, nil
+		return ErrToolCallSandboxRetired, nil
+	case "paused":
+		return ErrToolCallSandboxPaused, nil
 	case "creating":
 		_, err = mapper.MarkReady(ctx, scope)
-		return err == nil, err
+		if err != nil {
+			return ErrToolCallSandboxRetired, err
+		}
+		return ErrToolCallSandboxPreparing, nil
 	}
-	return true, nil
+	return ErrToolCallSandboxPreparing, nil
 }
 
 func (d *DB) IsSandboxToolCallReady(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error) {
 	return NewSandboxToolCallMapper(d.mapperDB).IsReady(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+}
+
+type SandboxClaimAuthResult struct {
+	CodeSessionUUID string
+	SandboxState    string
+}
+
+func (d *DB) AuthenticateSandboxClaim(ctx context.Context, scope SandboxToolCallScope) (SandboxClaimAuthResult, error) {
+	row, err := NewSandboxToolCallMapper(d.mapperDB).AuthenticateClaim(ctx, scope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SandboxClaimAuthResult{}, ErrNotFound
+	}
+	if err != nil {
+		return SandboxClaimAuthResult{}, err
+	}
+	return SandboxClaimAuthResult{
+		CodeSessionUUID: row.CodeSessionUUID,
+		SandboxState:    row.SandboxState,
+	}, nil
+}
+
+func (d *DB) TouchSandboxToolCallReady(ctx context.Context, scope SandboxToolCallScope) error {
+	_, err := NewSandboxToolCallMapper(d.mapperDB).MarkReady(ctx, scope)
+	return err
 }
 
 type SandboxToolCallValidation struct {

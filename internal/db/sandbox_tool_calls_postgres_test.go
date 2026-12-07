@@ -186,6 +186,21 @@ func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing
 	}
 	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='creating' WHERE uuid=$1`, sandbox)
 
+	readOnlyRes, err := store.AuthenticateSandboxClaim(ctx, scope)
+	if err != nil || readOnlyRes.CodeSessionUUID == "" || readOnlyRes.SandboxState != "creating" {
+		t.Fatalf("AuthenticateSandboxClaim(creating) = (%+v, %v)", readOnlyRes, err)
+	}
+	if readyAt() != nil {
+		t.Fatal("read-only AuthenticateSandboxClaim must not write tool_call_ready_at")
+	}
+	if err := store.TouchSandboxToolCallReady(ctx, scope); err != nil {
+		t.Fatalf("TouchSandboxToolCallReady: %v", err)
+	}
+	if readyAt() == nil {
+		t.Fatal("TouchSandboxToolCallReady did not mark readiness")
+	}
+	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET tool_call_ready_at=NULL WHERE uuid=$1`, sandbox)
+
 	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxPreparing) {
 		t.Fatalf("preparing claim: %v", err)
 	}
@@ -211,7 +226,14 @@ func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing
 		t.Fatalf("running sandbox with inactive work: %v", err)
 	}
 	execClaimTest(t, ctx, database, `UPDATE environment_work SET state='active' WHERE uuid=$1`, work)
+	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='paused' WHERE uuid=$1`, sandbox)
+	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxPaused) || !errors.Is(err, ErrToolCallSandboxPreparing) {
+		t.Fatalf("paused sandbox claim: %v", err)
+	}
 	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='stopping' WHERE uuid=$1`, sandbox)
+	if _, err := store.AuthenticateSandboxClaim(ctx, scope); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AuthenticateSandboxClaim(stopping) = %v, want ErrNotFound", err)
+	}
 	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxRetired) {
 		t.Fatalf("retired claim: %v", err)
 	}

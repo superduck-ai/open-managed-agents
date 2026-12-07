@@ -333,6 +333,15 @@ func (d *DB) GetSession(ctx context.Context, workspaceUUID string, externalID st
 	return row.session(), true, nil
 }
 
+func (d *DB) GetSessionCore(ctx context.Context, workspaceUUID string, externalID string) (Session, bool, error) {
+	mapper := NewSessionMapper(d.mapperDB)
+	row, found, err := mapper.FindByExternalIDWithoutActivity(ctx, workspaceUUID, externalID)
+	if err != nil || !found {
+		return Session{}, found, err
+	}
+	return row.session(), true, nil
+}
+
 func (d *DB) GetSessionByUUID(ctx context.Context, workspaceUUID string, sessionUUID string) (Session, bool, error) {
 	mapper := NewSessionMapper(d.mapperDB)
 	row, found, err := mapper.FindByUUID(ctx, workspaceUUID, sessionUUID)
@@ -441,6 +450,7 @@ func (d *DB) CreateSessionThreadIfAbsent(ctx context.Context, thread SessionThre
 func (d *DB) ArchiveSession(ctx context.Context, workspaceUUID string, externalID string) (SessionRemoval, bool, error) {
 	var removal SessionRemoval
 	var changed bool
+	var phaseDeltas []SandboxPhaseDelta
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		var err error
 		if removal, err = prepareSessionRemovalTx(ctx, executor, workspaceUUID, externalID, true, d.RuntimeUSDPerHour()); err != nil {
@@ -463,16 +473,22 @@ func (d *DB) ArchiveSession(ctx context.Context, workspaceUUID string, externalI
 			removal.Session = row.session()
 			changed = true
 		}
-		if err := NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, removal.Session.OrganizationUUID, workspaceUUID, removal.Session.UUID); err != nil {
+		deltaRows, err := NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, removal.Session.OrganizationUUID, workspaceUUID, removal.Session.UUID)
+		if err != nil {
 			return err
 		}
+		phaseDeltas = sandboxPhaseDeltas(deltaRows)
 		return d.retireSessionWorkersTx(ctx, executor, &removal)
 	})
+	if err == nil {
+		d.notifySandboxPhaseDeltas(ctx, phaseDeltas)
+	}
 	return removal, changed && err == nil, err
 }
 
 func (d *DB) DeleteSession(ctx context.Context, workspaceUUID string, externalID string) (SessionRemoval, error) {
 	var removal SessionRemoval
+	var phaseDeltas []SandboxPhaseDelta
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		var err error
 		if removal, err = prepareSessionRemovalTx(ctx, executor, workspaceUUID, externalID, false, d.RuntimeUSDPerHour()); err != nil {
@@ -502,14 +518,19 @@ func (d *DB) DeleteSession(ctx context.Context, workspaceUUID string, externalID
 		if _, txErr = eventMapper.SoftDeleteBySession(ctx, workspaceUUID, externalID); txErr != nil {
 			return txErr
 		}
-		if txErr = NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, session.OrganizationUUID, workspaceUUID, session.UUID); txErr != nil {
+		deltaRows, txErr := NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, session.OrganizationUUID, workspaceUUID, session.UUID)
+		if txErr != nil {
 			return txErr
 		}
+		phaseDeltas = sandboxPhaseDeltas(deltaRows)
 		if _, txErr = workMapper.StopForDeletedSession(ctx, workspaceUUID, session.EnvironmentExternalID, session.UUID); txErr != nil {
 			return txErr
 		}
 		return d.retireSessionWorkersTx(ctx, executor, &removal)
 	})
+	if err == nil {
+		d.notifySandboxPhaseDeltas(ctx, phaseDeltas)
+	}
 	return removal, err
 }
 

@@ -247,8 +247,8 @@ func TestBrainClaimLongPollWakesOnDispatchAndUsesShortLease(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &heartbeat); err != nil {
 		t.Fatal(err)
 	}
-	if lease := time.Until(heartbeat.WorkerLeaseExpiresAt); lease <= 15*time.Second || lease > 21*time.Second {
-		t.Fatalf("brain worker lease = %s, want about 20s", lease)
+	if lease := time.Until(heartbeat.WorkerLeaseExpiresAt); lease <= 55*time.Second || lease > 61*time.Second {
+		t.Fatalf("brain worker lease = %s, want about 60s", lease)
 	}
 }
 

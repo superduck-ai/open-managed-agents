@@ -185,11 +185,11 @@ RETURNING current_worker_epoch;
 - `worker_claim_attempts` 已达上限（5）时，事务改为 `HoldExhausted`：推进 epoch 并清空 `worker_claimed_by`，清空 requested 标记和已过期的租约（worker 注册后、事件流连接前崩溃时会残留非空的过期租约），把领取期限设为 1 分钟后，不返回凭据。推进 epoch 使仍卡在注册或打开会话中的旧领取者无法在失败公开后完成 register 或心跳，避免已宣告失败的会话被旧凭据重新挂上租约。`worker_claimed_by` 为空表示已经推进过，发布失败后再次进入 hold 时 epoch 不变，失败事件 ID 保持稳定。事务提交后服务发布 `session.error`（`retry_status: exhausted`）与 `session.status_idle(retries_exhausted)`，事件 ID 由 Code Session ID 和 hold 推进后的 epoch 稳定派生，重试发布不会重复；发布成功后 `ResetExhausted` 以 hold 推进后的 `current_worker_epoch` 为守卫把 attempts 归零并清空期限，未更新任何行时返回错误并记录告警。发布失败时 1 分钟后再次进入同一路径。公共会话变为 idle 后不再满足可领取条件，直到新输入使其重新 running。一次长轮询最多连续处理 10 个耗尽的行，然后继续寻找可领取的行。
 - 已知边界：新输入恰好落在 `HoldExhausted` 与失败事件发布之间（毫秒级窗口）时，`session.status_idle(retries_exhausted)` 可能晚于新输入写入。之后公共会话一旦回到 running 即重新满足领取条件，可以自愈；该窗口未额外加锁处理。
 - 领取事务提交后若签发凭据时发现会话已不存在（例如刚被删除），本次视为未领到并继续扫描下一行，不返回 500。
-- 领取期限为 30 秒，只需覆盖“领取 → 注册”的两次 HTTP 往返。注册后由租约保护归属。
+- 领取期限为 60 秒，覆盖高并发抖动下的“领取 → 注册”往返。注册后由租约保护归属。
 
 长轮询等待不能沿用 `environments.pollWorkRoute` 每 50ms 查一次 DB 的做法：
 
-- 处理器通过 worker event broker 的 `BrainWorkSignal` 订阅 Core NATS `oma.brain.work.available`（内存 broker 在进程内广播），收到通知或每 1 秒兜底时查询一次，直到 `block_ms` 到期；客户端断开时立即结束。
+- 处理器通过 worker event broker 的 `BrainWorkSignal` 订阅 Core NATS `oma.brain.work.available`（内存 broker 在进程内广播），收到通知或每 2 秒兜底时查询一次，直到 `block_ms` 到期；客户端断开时立即结束。同时每个 API 实例通过 `brainClaimSem`（容量 4）限制并发进入数据库的领取查询数，避免大量长轮询被同一通知同时唤醒形成惊群锁竞争。
 - 每个等待中的领取循环约产生每秒 1 次查询。DSH 每个进程默认运行 `OMA_BRAIN_CLAIM_CONCURRENCY=4` 个循环，空闲时单进程约 4 QPS，容量按“进程数 × 并发数”估算。通知只用于缩短延迟，丢失不影响正确性。DSH 自身不连接 NATS。若数据库压力成为问题，可改为只保留一个长轮询循环，其余循环在收到唤醒或空槽位时再领取。
 
 ### 释放
@@ -247,19 +247,19 @@ sequenceDiagram
 
 ## 租约时长
 
-`claim` transport 使用独立的租约参数，其他 transport 保持 60 + 10 秒不变：
+`claim` transport 与其他 transport 保持统一的 60 + 10 秒租约参数，以兼顾高并发场景下的数据库写 WAL 压力与心跳容错：
 
 | 参数 | `claim` | 其他 transport |
 | --- | --- | --- |
-| 租约 TTL | 20 秒 | 60 秒 |
+| 租约 TTL | 60 秒 | 60 秒 |
 | 宽限期 | 10 秒 | 10 秒 |
-| DSH 心跳间隔（`OMA_CCR_HEARTBEAT_INTERVAL_MS` 默认值） | 6 秒 | 20 秒 |
-| 崩溃后最长不可领取时间 | 30 秒 | 70 秒 |
+| DSH 心跳间隔（`OMA_CCR_HEARTBEAT_INTERVAL_MS` 默认值） | 20 秒 | 20 秒 |
+| 崩溃后最长不可领取时间 | 70 秒 | 70 秒 |
 
-- 常量位于 `internal/codesessions/brain_dispatch.go`，默认值仍是 `ingress.go` 的 `codeSessionWorkerLeaseTTL`、`codeSessionWorkerLeaseGrace`。register 先用 `DB.GetCodeSessionWorkerTransport` 读取 `metadata.config.worker_transport`，再把 TTL 传给 `RegisterCodeSessionWorkerAtEpoch`；注册每次领取只发生一次，这次额外读取可以接受。heartbeat 不额外读取：`RecordCodeSessionWorkerHeartbeat` 接收 `WorkerLeasePolicy`，在原有的 `LockWorkerLeaseByExternalID … FOR UPDATE` 查询中一并取出 transport，再按策略决定 TTL 与宽限期。
+- 常量位于 `internal/codesessions/brain_dispatch.go`，默认值与 `ingress.go` 的 `codeSessionWorkerLeaseTTL`、`codeSessionWorkerLeaseGrace` 一致。register 先用 `DB.GetCodeSessionWorkerTransport` 读取 `metadata.config.worker_transport`，再把 TTL 传给 `RegisterCodeSessionWorkerAtEpoch`；heartbeat 在 `LockWorkerLeaseByExternalID … FOR UPDATE` 查询中一并取出 transport，再按策略决定 TTL 与宽限期。
 - 领取 SQL 用同一宽限期判断租约是否失效，保证“心跳仍被接受”和“可被重新领取”两个判定互斥。
-- DSH 心跳按固定节奏发送（下一拍在发出当前请求前就已排期，与请求耗时无关），间隔 6 秒、抖动 ±10%、请求超时 5 秒。上一次成功后若连续 2 拍失败，第 3 拍最晚在 19.8 秒内发出、24.8 秒内到达；即使已越过 20 秒租约，仍在 10 秒宽限内被接受并续约。会话只有在租约加宽限（30 秒）都过去后才能被其他进程接管。DSH 启动时校验 `间隔 × (1 + 抖动) + 超时 < 租约 TTL`，不满足则拒绝启动。
-- 代价：每条 Brain 会话每 6 秒一次心跳，每次心跳仍是原来的一个事务（行锁读取、租约更新、Work 续租），只是频率约为原来的 3.3 倍，没有额外的数据库往返；GC 停顿、网络抖动或后端变慢超过约 30 秒时，会话会被判定失效并被其他进程领取，旧进程的写入随即被 epoch fence 拒绝，正在执行的工具调用走现有 blocked 恢复流程。
+- DSH 心跳按固定节奏发送（下一拍在发出当前请求前就已排期，与请求耗时无关），间隔 20 秒、抖动 ±10%、请求超时 15 秒。会话只有在租约加宽限（70 秒）都过去后才能被其他进程接管。DSH 启动时校验 `间隔 × (1 + 抖动) + 超时 < 租约 TTL`，不满足则拒绝启动。
+- SSE 事件流上 `workerEpochValidationInterval` 为 10 秒，避免大量并发长连接以 1 秒频率空转轮询数据库。
 - 进程正常退出时以 `shutdown` release 准入中的领取和仍有活跃 turn 的会话，不需要等待租约过期；空闲会话以 `idle` release，只清除租约，不会被无意义地重新领取。
 
 ## 并发与幂等
@@ -280,7 +280,7 @@ sequenceDiagram
 ## DSH 侧变化
 
 - `src/claim.ts` 替代 `src/transport.ts` 的 JetStream 消费：`BrainClaimClient` 调用领取与释放接口，`claimTasks` 运行 `OMA_BRAIN_CLAIM_CONCURRENCY`（默认 4，1–32）个长轮询循环，每个循环在“可用槽位 - 正在领取或准入的数量 > 0”时才发起 `block_ms=25000` 的请求，否则等待槽位释放（会话退役时唤醒，最多 1 秒重查）。
-- `src/capacity.ts` 的 `SessionCapacity` 负责槽位：可用槽位为 `maxSessions` 减去忙碌会话数；准入时先同步预留一个槽位，若“会话数 − 退役中会话数 + 预留数”超过上限，就淘汰最久空闲且不在退役中的会话，直到满足上限；没有可淘汰的会话时释放预留、抛出 `CapacityExhaustedError` 并以 `shutdown` 原因 release。会话写入本地表后释放预留，因此并发准入不会选中同一个空闲会话，也不会超过上限。
+- `src/capacity.ts` 的 `SessionCapacity` 负责槽位与活跃并发背压：支持独立的 `OMA_BRAIN_MAX_ACTIVE_SESSIONS`（默认 24，受 `maxSessions` 上限约束），可用槽位为 `min(maxSessions, maxActiveSessions)` 减去忙碌、初始化中、等待首条入站事件（`open` 完成后 15s 宽限期内尚未触发首次 `receive`）的会话与预留数；热驻留上限为 `min(maxSessions, maxActiveSessions × 2)`，准入时先校验活跃并发上限，再在驻留数超过热驻留上限时淘汰最久空闲且不在退役/初始化/初始入站宽限中的会话并通过 `release(idle)` 释放连接与空闲 JetStream consumer（避免高并发建 consumer 抖动时刚准入会话尚未收到首条消息即被容量淘汰引发活锁）；无可用名额或无可淘汰会话时释放预留、抛出 `CapacityExhaustedError` 并以 `shutdown` 原因 release。`slotFreed` 兜底唤醒间隔为 150ms。
 - 启动时先做 `block_ms=0` 的领取作为探测，成功后才打印 ready：401/403 转为 `ConfigurationError` 并退出，提示核对 `OMA_BRAIN_CLAIM_TOKEN`；其他错误（后端仍在启动、网络抖动）按 1、2、5、10、30 秒退避重试。探测领到的会话交给第一个循环准入。运行期领取失败使用同一退避；运行中遇到 401/403（例如 fleet token 被轮换）时不退出进程，因为已有会话使用各自的 per-session 凭据仍可继续运行，只在每段连续拒绝的开始以 error 级别输出一次与启动相同的提示，并继续退避重试。
 - 准入失败默认以 `admission_failed` release，由服务端 `worker_claim_attempts` 统一裁决何时公开失败。`register` 的确定性 4xx 不单独判为 `permanent`：404/410 表示会话已不存在或不再 active，release 不会命中、会话也不会再被领取，不存在 155 秒重试链；409 表示其他进程已推进 epoch 接管，不是该会话的失败；401/403 通常是部署级凭据或签名配置问题，判为 `permanent` 会让所有受影响会话同时失败，保留重试给运维修复配置的时间。`PermanentAdmissionError`（任务信封、`session_context`、assignment 校验失败）以 `permanent` release；停机期间以 `shutdown`。SIGTERM 时先停止会话，再 release 准入中的领取和忙碌会话，然后等待会话关闭。
 - 同一会话被再次领取时一定是更高 epoch，本地旧会话直接退役。

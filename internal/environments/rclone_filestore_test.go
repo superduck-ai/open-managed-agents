@@ -59,11 +59,14 @@ func TestBuildRcloneMultimountConfig(t *testing.T) {
 }
 
 func TestRcloneReadyProbeContract(t *testing.T) {
-	if rcloneReadyPollInterval != 50*time.Millisecond {
-		t.Fatalf("rcloneReadyPollInterval = %s, want 50ms", rcloneReadyPollInterval)
-	}
 	if rcloneReadyTimeout != 20*time.Second {
 		t.Fatalf("rcloneReadyTimeout = %s, want 20s", rcloneReadyTimeout)
+	}
+	cmd := rcloneWaitAndCleanupCommand(rcloneReadyTimeout)
+	for _, want := range []string{rcloneReadyPath, rcloneConfigPath, "sleep 0.055", "sleep 0.005", "sleep 0.01", "exit 124", "exit 125"} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("rcloneWaitAndCleanupCommand missing %q: %s", want, cmd)
+		}
 	}
 }
 
@@ -74,26 +77,32 @@ func TestRcloneCommandsKeepTokensOutOfCommandText(t *testing.T) {
 		t.Fatalf("marshal config: %v", err)
 	}
 	start := rcloneStartCommand()
-	permissions := rcloneConfigPermissionsCommand()
 	cleanup := rcloneConfigCleanupCommand()
-	if strings.Contains(start+permissions+cleanup, secret) {
+	if strings.Contains(start+cleanup, secret) {
 		t.Fatal("rclone command text contains token")
 	}
 	if !strings.Contains(string(configPayload), secret) {
 		t.Fatal("rclone file config does not contain expected token")
 	}
-	for _, want := range []string{"/opt/rclone/rclone-filestore", "multimount --config"} {
+	for _, want := range []string{
+		"mkdir -p -m 0700 '/tmp/rclone-mounts'",
+		"chmod 0700 '/tmp/rclone-mounts'",
+		"chmod 0600 '/tmp/rclone-mount-config.json'",
+		"RCLONE_VFS_WRITE_BACK=200ms",
+		"/opt/rclone/rclone-filestore",
+		"multimount --config '/tmp/rclone-mount-config.json' --rc --rc-addr 'unix:///tmp/rclone-mounts/rc.sock' --rc-no-auth",
+	} {
 		if !strings.Contains(start, want) {
 			t.Fatalf("rclone start command missing %q:\n%s", want, start)
 		}
+	}
+	if strings.Contains(start, "RCLONE_VFS_WRITE_BACK=0s") {
+		t.Fatalf("rclone start command must not use 0s write-back:\n%s", start)
 	}
 	for _, removedBootstrap := range []string{"cat >", "trap ", "umask ", "exec "} {
 		if strings.Contains(start, removedBootstrap) {
 			t.Fatalf("rclone start command still contains bootstrap %q:\n%s", removedBootstrap, start)
 		}
-	}
-	if permissions != "chmod 0600 '/tmp/rclone-mount-config.json'" {
-		t.Fatalf("rclone permissions command = %q", permissions)
 	}
 }
 
@@ -128,28 +137,25 @@ func TestStartRcloneFilestoreFailures(t *testing.T) {
 			wantRunCalls: 1,
 		},
 		{
-			name:         "permissions",
-			provider:     &rcloneTestProvider{runErrors: []error{providerFailure, nil}},
-			wantError:    errRcloneConfigPermissions,
-			wantRunCalls: 2,
-		},
-		{
 			name:            "start",
 			provider:        &rcloneTestProvider{backgroundErr: providerFailure},
 			wantError:       errRcloneProcessStart,
-			wantRunCalls:    2,
+			wantRunCalls:    1,
 			wantLaunchCalls: 1,
 		},
 		{
 			name:            "ready",
-			provider:        &rcloneTestProvider{fileExistsErr: providerFailure},
+			provider:        &rcloneTestProvider{runErrors: []error{providerFailure, nil}},
 			wantError:       errRcloneReadiness,
 			wantRunCalls:    2,
 			wantLaunchCalls: 1,
 		},
 		{
-			name:            "cleanup retries without failing ready sandbox",
-			provider:        &rcloneTestProvider{ready: true, runErrors: []error{nil, providerFailure, providerFailure, providerFailure}},
+			name: "cleanup retries without failing ready sandbox",
+			provider: &rcloneTestProvider{
+				runResults: []e2bruntime.CommandResult{{ExitCode: rcloneWaitCleanupFailureExit}},
+				runErrors:  []error{nil, providerFailure, providerFailure, providerFailure},
+			},
 			wantRunCalls:    4,
 			wantLaunchCalls: 1,
 		},
@@ -265,26 +271,34 @@ func TestStartManagedAgentSessionFilesystemWritesLocalMemoryMarkdown(t *testing.
 	})
 }
 
-func TestWaitForRcloneReady(t *testing.T) {
-	t.Run("polls until ready", func(t *testing.T) {
-		provider := &rcloneTestProvider{
-			readySequence: []bool{false, false, true},
-		}
+func TestWaitForRcloneReadyAndCleanup(t *testing.T) {
+	t.Run("succeeds in single command when ready and cleaned", func(t *testing.T) {
+		provider := &rcloneTestProvider{}
 		runner := &Runner{provider: provider}
-		if err := runner.waitForRcloneReady(context.Background(), "sandbox_test", time.Millisecond, time.Second); err != nil {
-			t.Fatalf("waitForRcloneReady() error = %v", err)
+		cleaned, err := runner.waitForRcloneReadyAndCleanup(context.Background(), "sandbox_test", time.Second)
+		if err != nil || !cleaned {
+			t.Fatalf("waitForRcloneReadyAndCleanup() = (%t, %v), want (true, nil)", cleaned, err)
 		}
-		if provider.fileExistsCalls != 3 {
-			t.Fatalf("file probe calls = %d, want 3", provider.fileExistsCalls)
+		if len(provider.runCommands) != 1 || provider.fileExistsCalls != 0 {
+			t.Fatalf("runCommands=%d fileExistsCalls=%d, want 1 and 0", len(provider.runCommands), provider.fileExistsCalls)
+		}
+	})
+
+	t.Run("returns uncleaned when ready but cleanup failed", func(t *testing.T) {
+		provider := &rcloneTestProvider{runResult: e2bruntime.CommandResult{ExitCode: rcloneWaitCleanupFailureExit}}
+		runner := &Runner{provider: provider}
+		cleaned, err := runner.waitForRcloneReadyAndCleanup(context.Background(), "sandbox_test", time.Second)
+		if err != nil || cleaned {
+			t.Fatalf("waitForRcloneReadyAndCleanup() = (%t, %v), want (false, nil)", cleaned, err)
 		}
 	})
 
 	t.Run("times out", func(t *testing.T) {
-		provider := &rcloneTestProvider{}
+		provider := &rcloneTestProvider{runResult: e2bruntime.CommandResult{ExitCode: rcloneWaitReadyTimeoutExit}}
 		runner := &Runner{provider: provider}
-		err := runner.waitForRcloneReady(context.Background(), "sandbox_test", time.Millisecond, 5*time.Millisecond)
+		_, err := runner.waitForRcloneReadyAndCleanup(context.Background(), "sandbox_test", 5*time.Millisecond)
 		if err == nil || !strings.Contains(err.Error(), "timed out after 5ms") {
-			t.Fatalf("waitForRcloneReady() error = %v, want timeout", err)
+			t.Fatalf("waitForRcloneReadyAndCleanup() error = %v, want timeout", err)
 		}
 	})
 }
@@ -292,13 +306,12 @@ func TestWaitForRcloneReady(t *testing.T) {
 type rcloneTestProvider struct {
 	writeErr        error
 	writeErrByPath  map[string]error
-	fileExistsErr   error
 	backgroundErr   error
 	backgroundCalls int
 	fileExistsCalls int
 	ready           bool
-	readySequence   []bool
 	runErrors       []error
+	runResults      []e2bruntime.CommandResult
 	runResult       e2bruntime.CommandResult
 	runCommands     []string
 	writePath       string
@@ -308,6 +321,8 @@ type rcloneTestProvider struct {
 }
 
 func (*rcloneTestProvider) SetTimeout(context.Context, string, time.Duration) error { return nil }
+
+func (*rcloneTestProvider) Pause(context.Context, string) error { return nil }
 
 func (*rcloneTestProvider) Create(context.Context, db.Environment, *db.EnvironmentWork, e2bruntime.Resolution) (e2bruntime.Sandbox, error) {
 	panic("unexpected Create call")
@@ -354,15 +369,8 @@ func (p *rcloneTestProvider) fileData(path string) string {
 
 func (p *rcloneTestProvider) FileExists(_ context.Context, _ string, path string) (bool, error) {
 	p.fileExistsCalls++
-	if p.fileExistsErr != nil {
-		return false, p.fileExistsErr
-	}
 	if path == rcloneConfigPath {
 		return p.configExists, nil
-	}
-	index := p.fileExistsCalls - 1
-	if index < len(p.readySequence) {
-		return p.readySequence[index], nil
 	}
 	return p.ready, nil
 }
@@ -377,6 +385,9 @@ func (p *rcloneTestProvider) RunCommand(_ context.Context, _ string, request e2b
 	}
 	if request.Command == rcloneConfigCleanupCommand() {
 		p.configExists = false
+	}
+	if index < len(p.runResults) {
+		return p.runResults[index], nil
 	}
 	return p.runResult, nil
 }

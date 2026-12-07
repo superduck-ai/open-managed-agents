@@ -17,14 +17,16 @@ import (
 )
 
 const (
-	SandboxLifecycleQueue     = "sandbox_lifecycle"
-	lifecycleBatchSize        = 100
-	sandboxSweepID            = "sandbox_lifecycle_sweep"
-	sandboxSweepCron          = "* * * * *"
-	sandboxSweepTimezone      = "UTC"
-	removalReclaimConcurrency = 4
-	removalReclaimTimeout     = 30 * time.Second
-	removalRetryTimeout       = 5 * time.Second
+	SandboxLifecycleQueue        = "sandbox_lifecycle"
+	lifecycleBatchSize           = 100
+	sandboxSweepID               = "sandbox_lifecycle_sweep"
+	sandboxSweepCron             = "* * * * *"
+	sandboxSweepTimezone         = "UTC"
+	removalReclaimConcurrency    = 4
+	removalReclaimTimeout        = 30 * time.Second
+	removalRetryTimeout          = 5 * time.Second
+	orphanedPoolLeaseGrace       = 30 * time.Second
+	expiredRunningReconcileGrace = 5 * time.Second
 )
 
 type SandboxLifecycle struct {
@@ -129,7 +131,6 @@ func (l *SandboxLifecycle) allowsNewClaims() bool {
 	return l.cfg.Enabled && !l.cfg.DryRun
 }
 
-// Reclaim only contacts the provider after a durable, conditional claim.
 func (l *SandboxLifecycle) Reclaim(ctx context.Context, target db.SandboxReclaimTarget) error {
 	cutoff := time.Now().UTC().Add(-l.cfg.IdleTimeout)
 	claimed, ok, err := l.database.BeginSandboxReclamation(ctx, target, cutoff, l.allowsNewClaims())
@@ -167,7 +168,42 @@ type sandboxSweepWorker struct {
 
 func (w *sandboxSweepWorker) Work(ctx context.Context, _ *river.Job[sandboxSweepArgs]) error {
 	client := river.ClientFromContext[*sql.Tx](ctx)
+	if err := w.lifecycle.reclaimPooledSandboxes(ctx); err != nil {
+		w.lifecycle.logger.WarnContext(ctx, "reclaim pooled sandboxes", "error", err)
+	}
 	return w.lifecycle.enqueueReclaims(ctx, client)
+}
+
+func (l *SandboxLifecycle) destroyPooledEntries(ctx context.Context, entries []db.SandboxPoolEntry) {
+	for _, entry := range entries {
+		if err := l.provider.Kill(ctx, entry.ProviderSandboxID); err == nil {
+			_ = l.database.MarkPoolSandboxDestroyedByProviderID(ctx, entry.OrganizationUUID, entry.WorkspaceUUID, entry.ProviderSandboxID)
+		}
+	}
+}
+
+func (l *SandboxLifecycle) reclaimPooledSandboxes(ctx context.Context) error {
+	if _, err := l.database.ReconcileExpiredRunningSandboxes(ctx, time.Now().UTC().Add(-expiredRunningReconcileGrace), lifecycleBatchSize); err != nil {
+		l.logger.WarnContext(ctx, "reconcile expired running sandboxes", "error", err)
+	}
+	orphaned, err := l.database.ClaimOrphanedLeasedPooledSandboxes(ctx, time.Now().UTC().Add(-orphanedPoolLeaseGrace), lifecycleBatchSize)
+	if err != nil {
+		return err
+	}
+	l.destroyPooledEntries(ctx, orphaned)
+	if l.cfg.PoolIdleTTL > 0 {
+		expired, err := l.database.ClaimExpiredPooledSandboxes(ctx, time.Now().UTC().Add(-l.cfg.PoolIdleTTL), lifecycleBatchSize)
+		if err != nil {
+			return err
+		}
+		l.destroyPooledEntries(ctx, expired)
+	}
+	draining, err := l.database.ListDrainingPooledSandboxes(ctx, lifecycleBatchSize)
+	if err != nil {
+		return err
+	}
+	l.destroyPooledEntries(ctx, draining)
+	return nil
 }
 
 func (l *SandboxLifecycle) enqueueReclaims(ctx context.Context, client *river.Client[*sql.Tx]) error {
@@ -179,7 +215,7 @@ func (l *SandboxLifecycle) enqueueReclaims(ctx context.Context, client *river.Cl
 		}
 		jobs := make([]river.InsertManyParams, 0, len(targets))
 		for _, target := range targets {
-			if !l.allowsNewClaims() && !target.Reclaiming {
+			if !l.allowsNewClaims() && !target.Reclaiming && !target.Orphan {
 				if l.cfg.Enabled && l.cfg.DryRun {
 					l.logger.InfoContext(ctx, "idle sandbox reclaim candidate", "organization_id", target.OrganizationUUID,
 						"workspace_id", target.WorkspaceUUID, "sandbox_id", target.SandboxUUID)

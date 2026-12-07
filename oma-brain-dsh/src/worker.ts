@@ -20,6 +20,7 @@ declare module "@deepseek-ai/cordis" {
 
 export interface WorkerOptions {
   maxSessions: number;
+  maxActiveSessions?: number;
   claimConcurrency: number;
   shutdownDrainMs?: number;
 }
@@ -28,6 +29,7 @@ export async function startWorkers(
   ctx: Context, api: OmaApi, client: CcrClient, claims: ClaimClient, options: WorkerOptions,
 ): Promise<void> {
   const { maxSessions } = options;
+  const maxActiveSessions = options.maxActiveSessions ?? maxSessions;
   const abort = new AbortController();
   const sessions = new Map<string, CcrSession>();
   const running = new Set<Promise<void>>();
@@ -39,7 +41,7 @@ export async function startWorkers(
     for (const wake of waiters) wake();
   };
   const slotFreed = (signal: AbortSignal) => new Promise<void>((resolve) => {
-    const timer = setTimeout(done, 1_000);
+    const timer = setTimeout(done, 150);
     function done() {
       clearTimeout(timer);
       signal.removeEventListener("abort", done);
@@ -88,7 +90,7 @@ export async function startWorkers(
     await retire(session, reason);
     if (task) await releaseClaim(claims, task, "idle");
   };
-  const capacity = new SessionCapacity(maxSessions, sessions, retiring, (idle) => watch(retireIdle(idle, "capacity"), idle.id));
+  const capacity = new SessionCapacity(maxSessions, sessions, retiring, (idle) => watch(retireIdle(idle, "capacity"), idle.id), maxActiveSessions);
   const admit = async (value: unknown, stage: (stage: TaskAdmissionStage) => void) => {
     abort.signal.throwIfAborted();
     stage("validate_assignment");
@@ -159,5 +161,9 @@ export async function startWorkers(
   brainMetrics().sessionsActive.add(0);
   brainMetrics().sessionsCapacity.add(maxSessions);
   capacityReported = true;
-  workerDiagnostic("info", "oma_brain_ready", { max_sessions: maxSessions, claim_concurrency: options.claimConcurrency });
+  workerDiagnostic("info", "oma_brain_ready", {
+    max_sessions: maxSessions,
+    max_active_sessions: maxActiveSessions,
+    claim_concurrency: options.claimConcurrency,
+  });
 }

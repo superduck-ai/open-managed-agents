@@ -11,6 +11,7 @@ import (
 	"os/user"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
@@ -51,9 +52,10 @@ var (
 )
 
 type DB struct {
-	pool              *pgxpool.Pool
-	mapperDB          *yourbatis.DB
-	runtimeUSDPerHour *big.Rat
+	pool                 *pgxpool.Pool
+	mapperDB             *yourbatis.DB
+	runtimeUSDPerHour    *big.Rat
+	sandboxPhaseObserver atomic.Pointer[func(context.Context, SandboxPhaseDelta)]
 }
 
 type APIKey struct {
@@ -154,12 +156,16 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 	return stdlib.OpenDBFromPool(pool)
 }
 
+const defaultDBPoolMaxConns int32 = 28
+
 func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	poolCfg.MaxConns = 10
+	if !hasPoolMaxConnsParam(databaseURL) {
+		poolCfg.MaxConns = defaultDBPoolMaxConns
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, err
@@ -169,6 +175,14 @@ func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 		return nil, err
 	}
 	return pool, nil
+}
+
+func hasPoolMaxConnsParam(databaseURL string) bool {
+	parsed, err := url.Parse(databaseURL)
+	if err != nil {
+		return false
+	}
+	return parsed.Query().Has("pool_max_conns")
 }
 
 func (d *DB) Close() {

@@ -215,7 +215,7 @@ DSH 对沙箱 MCP 先尝试 `server/discover` 协商 2026-07-28，旧版服务�
 
 本地协议联调可启动 Rust Manager，将其嵌入式 `/mcp` 地址设为 `OMA_RUST_MCP_URL`，运行 `TestProbeSandboxMCPReadyAgainstRustServer` 和 `TestBrainMCPRustServerInterop`；两项分别覆盖 Go 创建阶段的探测和 Go 网关到真实 Rust 工具的转发。同一地址也用于 DSH 的 `tests/sandbox-contract.test.ts`：它通过 `tools/list` 读取真实 server 的工具 schema，按类型、枚举、必填项和 `additionalProperties` 与 DSH 内置定义逐项比对，防止两份工具契约漂移；未设置 `OMA_RUST_MCP_URL` 时跳过。
 
-`environment_runner.brain_sandbox_prewarm` 默认关闭。开启后，Runner 先完成沙箱准备，再发布任务；预热失败不会派发 Worker，避免已执行任务依赖失败的 Work。纯文本也可能预热沙箱。空闲回收和归档清理继续由共用 SandboxLifecycle 负责。
+配置已移除 `environment_runner.brain_sandbox_prewarm`。Brain 模式在首次工具调用时按需获取沙箱，通过五元组多租户热池（`sandbox_lifecycle.pool_enabled`）与 E2B 连接句柄缓存复用底层实例。Brain Worker 心跳不再续租沙箱；工具调用事件负责节流续租，工具结束后由 `QuiesceRunningSandbox` 原地 Pause，长空闲与归档清理继续由 `SandboxLifecycle` 负责，详见 [托管沙箱回收](sandbox-lifecycle.md)。
 
 ## 事件与执行状态
 

@@ -127,7 +127,7 @@ test("internal logs, state and child logs share a FIFO queue and confirm only th
       expect(event.payload).toMatchObject({ type: "dsh_log" });
     });
     for (const request of requests) {
-      expect(request).toMatchObject({ method: "POST", path: "/v1/code/sessions/s/worker/internal-events", timeout: 10_000 });
+      expect(request).toMatchObject({ method: "POST", path: "/v1/code/sessions/s/worker/internal-events", timeout: 25_000 });
       expect(request.body).toMatchObject({ session_id: "s", worker_epoch: 7 });
     }
   } finally { first.resolve(); second.resolve(); await pending; }

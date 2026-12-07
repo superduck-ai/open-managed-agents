@@ -32,6 +32,7 @@ func TestSessionActivityMetricsPostgres(t *testing.T) {
 	for _, name := range []string{
 		"migrations/00088_session_activity_metrics.sql",
 		"migrations/00171_session_usage_drop_active_seconds.sql",
+		"migrations/00178_optimize_session_activity_metrics.sql",
 	} {
 		raw, err := os.ReadFile(name)
 		if err != nil {
@@ -156,6 +157,7 @@ func TestSessionActivityNewWorkerFactAndReplayPostgres(t *testing.T) {
 	for _, name := range []string{
 		"migrations/00088_session_activity_metrics.sql",
 		"migrations/00171_session_usage_drop_active_seconds.sql",
+		"migrations/00178_optimize_session_activity_metrics.sql",
 	} {
 		raw, err := os.ReadFile(name)
 		if err != nil {

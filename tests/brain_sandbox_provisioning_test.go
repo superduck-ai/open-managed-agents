@@ -34,10 +34,26 @@ func (s *provisioningCodeSessions) DispatchWorker(ctx context.Context, session d
 
 type provisioningTestProvider struct {
 	*recordingRunnerProvider
-	app *testApp
+	app     *testApp
+	mu      sync.Mutex
+	payload []byte
+}
+
+func (p *provisioningTestProvider) WriteFile(ctx context.Context, sandboxID, path string, data []byte) error {
+	if strings.Contains(path, "oma-em-") && strings.HasSuffix(path, ".json") {
+		p.mu.Lock()
+		p.payload = append([]byte(nil), data...)
+		p.mu.Unlock()
+	}
+	return p.recordingRunnerProvider.WriteFile(ctx, sandboxID, path, data)
 }
 
 func (p *provisioningTestProvider) StartBackgroundCommand(ctx context.Context, sandboxID, command string, stdin []byte) error {
+	if len(stdin) == 0 && strings.Contains(command, "oma-em-") {
+		p.mu.Lock()
+		stdin = p.payload
+		p.mu.Unlock()
+	}
 	if err := p.recordingRunnerProvider.StartBackgroundCommand(ctx, sandboxID, command, stdin); err != nil {
 		return err
 	}
@@ -68,18 +84,16 @@ func (p *provisioningTestProvider) StartBackgroundCommand(ctx context.Context, s
 
 func TestBrainSandboxUsesEnvironmentLifecycle(t *testing.T) {
 	for _, scenario := range []struct {
-		name                 string
-		prewarm, fail, vault bool
+		name  string
+		vault bool
 	}{
-		{"failed prewarm does not dispatch", true, true, false}, {"lazy", false, false, false}, {"prewarm", true, false, false},
-		{"lazy vault placeholders", false, false, true}, {"prewarm vault placeholders", true, false, true},
+		{"lazy", false},
+		{"lazy vault placeholders", true},
 	} {
-		prewarm := scenario.prewarm
 		t.Run(scenario.name, func(t *testing.T) {
 			app := newPayloadIntegrationApp(t, newFakeStore("sandbox-provisioning"))
 			cfg := app.cfg
 			cfg.EnvironmentRunner.AgentMode = "brain"
-			cfg.EnvironmentRunner.BrainSandboxPrewarm = prewarm
 			cfg.CodeSession.UpstreamProxyMITMEnabled = scenario.vault
 			cfg.CodeSession.SandboxAPIBaseURL = "http://sandbox.example.test"
 			agent := createAgent(t, app, `{"name":"lazy","model":"claude-opus-4-6"}`)
@@ -106,17 +120,10 @@ func TestBrainSandboxUsesEnvironmentLifecycle(t *testing.T) {
 			for i := range 2 {
 				providers[i] = &provisioningTestProvider{recordingRunnerProvider: &recordingRunnerProvider{sandboxID: "sandbox-provisioning", beforeCreate: func() {
 					creates.Add(1)
-					wantDispatches := int32(1)
-					if prewarm {
-						wantDispatches = 0
-					}
-					if service.dispatches.Load() != wantDispatches {
+					if service.dispatches.Load() != 1 {
 						t.Error("unexpected worker dispatch order")
 					}
 				}}, app: app}
-				if scenario.fail {
-					providers[i].resolveErr = errors.New("prewarm unavailable")
-				}
 				var err error
 				runners[i], err = environments.NewRunner(environments.RunnerDependencies{DB: app.db, Provider: providers[i], Config: cfg, CodeSessions: service, Skills: skillsapi.NewRuntimeResolver(app.db), FilestoreTokens: app.filestoreCredentials, Logger: slog.Default()})
 				if err != nil {
@@ -126,23 +133,13 @@ func TestBrainSandboxUsesEnvironmentLifecycle(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			processed, err := runners[0].RunOnce(ctx, "deferred")
-			if scenario.fail {
-				if err == nil || !processed || service.dispatches.Load() != 0 {
-					t.Fatalf("failed prewarm dispatched worker: processed=%t err=%v dispatches=%d", processed, err, service.dispatches.Load())
-				}
-				return
-			}
 			if err != nil || !processed {
 				t.Fatalf("deferred launch: %t %v", processed, err)
 			}
 			if service.dispatches.Load() != 1 {
 				t.Fatal("queued Work starved worker recovery dispatch")
 			}
-			wantCreates := int32(0)
-			if prewarm {
-				wantCreates = 1
-			}
-			if creates.Load() != wantCreates {
+			if creates.Load() != 0 {
 				t.Fatalf("initial creations: %d", creates.Load())
 			}
 			key, err := app.db.GetAPIKey(ctx, auth.HashAPIKey(defaultTestKey))

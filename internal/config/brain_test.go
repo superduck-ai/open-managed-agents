@@ -1,18 +1,12 @@
 package config
 
 import (
-	"fmt"
 	"testing"
 )
 
-func TestLoadBrainSandboxPrewarm(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
-			cfg, err := loadConfigTestYAML(t, fmt.Sprintf("environment_runner:\n  brain_sandbox_prewarm: %t\n", enabled))
-			if err != nil || cfg.EnvironmentRunner.BrainSandboxPrewarm != enabled {
-				t.Fatalf("prewarm config=%t err=%v", cfg.EnvironmentRunner.BrainSandboxPrewarm, err)
-			}
-		})
+func TestBrainRuntimeConfigRejectsRemovedPrewarmSetting(t *testing.T) {
+	if _, err := loadConfigTestYAML(t, "environment_runner:\n  brain_sandbox_prewarm: true\n"); err == nil {
+		t.Fatal("removed brain_sandbox_prewarm option was still accepted")
 	}
 }
 

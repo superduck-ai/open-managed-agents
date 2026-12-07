@@ -12,7 +12,7 @@ import (
 func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	launch, err := brainSandboxManagerCommand("cse_test", "/workspace/project", cfg, nil, "ingress-test", nil)
+	launch, err := brainSandboxManagerCommandWithOptions("cse_test", "/workspace/project", cfg, nil, "ingress-test", nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -20,8 +20,13 @@ func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	if !strings.Contains(shellCommand, "export ENVRUNNER_SKIP_CLAUDE_CODE=true") ||
 		!strings.Contains(shellCommand, "export MCP_ALLOWED_HOSTS=") ||
 		!strings.Contains(shellCommand, "'/usr/local/bin/environment-manager' task-run") ||
+		strings.Contains(shellCommand, "export SKIP_GIT_CONFIG=true") ||
 		strings.Contains(shellCommand, "mcp-server") {
 		t.Fatalf("unexpected launch command: %q", shellCommand)
+	}
+	skipGitShellCommand := environmentManagerShellCommandWithStdinFile("cse_test", cfg, true, "")
+	if !strings.Contains(skipGitShellCommand, "export SKIP_GIT_CONFIG=true") {
+		t.Fatalf("expected SKIP_GIT_CONFIG=true in launch command: %q", skipGitShellCommand)
 	}
 	var payload struct {
 		Auth           []AuthConfig `json:"auth"`
@@ -53,7 +58,7 @@ func TestBrainSandboxManagerReceivesRepositorySources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launch, err := brainSandboxManagerCommand("cse_owned", resolved.workDir, config.Config{}, nil, "ingress-test", resolved.sources)
+	launch, err := brainSandboxManagerCommandWithOptions("cse_owned", resolved.workDir, config.Config{}, nil, "ingress-test", resolved.sources, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,5 +79,35 @@ func TestBrainSandboxManagerReceivesRepositorySources(t *testing.T) {
 	}
 	if strings.Contains(string(launch.Payload), "private-test-material") {
 		t.Fatal("repository secret forwarded to sandbox")
+	}
+}
+
+func TestBrainUpstreamProxyEnabledGuardsSecurityBoundaries(t *testing.T) {
+	unrestricted := json.RawMessage(`{"type":"cloud","networking":{"type":"unrestricted"}}`)
+	limited := json.RawMessage(`{"type":"cloud","networking":{"type":"limited","allowed_hosts":["example.com"]}}`)
+	malformed := json.RawMessage(`{"type":"cloud","networking":{"type":"unknown"}}`)
+	cfg := config.Config{
+		EnvironmentRunner: config.EnvironmentRunnerConfig{AgentMode: "brain"},
+		CodeSession:       config.CodeSessionConfig{UpstreamProxyDisableSSRFProtection: true},
+	}
+	if brainUpstreamProxyEnabled(cfg, unrestricted, nil, nil) {
+		t.Fatal("expected unrestricted brain sandbox with SSRF disabled and no credentials to skip upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, limited, nil, nil) {
+		t.Fatal("limited networking must enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, malformed, nil, nil) {
+		t.Fatal("malformed networking config must fail closed and enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, unrestricted, map[string]string{"KEY": "ph"}, nil) {
+		t.Fatal("vault placeholders must enable upstream proxy")
+	}
+	if !brainUpstreamProxyEnabled(cfg, unrestricted, nil, []json.RawMessage{json.RawMessage(`{}`)}) {
+		t.Fatal("repository sources must enable upstream proxy")
+	}
+	ssrfCfg := cfg
+	ssrfCfg.CodeSession.UpstreamProxyDisableSSRFProtection = false
+	if !brainUpstreamProxyEnabled(ssrfCfg, unrestricted, nil, nil) {
+		t.Fatal("SSRF protection enabled must keep upstream proxy enabled")
 	}
 }

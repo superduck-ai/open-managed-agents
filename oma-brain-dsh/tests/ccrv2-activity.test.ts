@@ -149,7 +149,7 @@ test("keepalive retries cancel on idle without stopping other writes, with or wi
       activity.start("a", "api_call", "request");
       clock.fire(); await settle();
       expect(requests).toHaveLength(1);
-      expect(requests[0]?.timeout).toBe(10_000);
+      expect(requests[0]?.timeout).toBe(25_000);
       expect(JSON.stringify(requests[0]?.body)).toContain('"type":"keep_alive"');
       activity.endThread("a");
       await activity.close();

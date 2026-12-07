@@ -102,3 +102,28 @@ func TestHarnessModelConfigurationWithLegacyInstructionsAndDelegationDisabled(t 
 		t.Fatalf("unexpected legacy session prompt: %q, %v", prompt, err)
 	}
 }
+
+func TestHarnessModelEffortResolution(t *testing.T) {
+	rootHigh := json.RawMessage(`{"model":{"id":"claude-sonnet-4-6","effort":{"type":"high"}}}`)
+	rootString := json.RawMessage(`{"model":{"id":"claude-sonnet-4-6","effort":"xhigh"}}`)
+	for _, tc := range []struct {
+		name  string
+		root  json.RawMessage
+		child *db.SessionThread
+		want  string
+	}{
+		{name: "root object effort", root: rootHigh, want: "high"},
+		{name: "root string effort", root: rootString, want: "xhigh"},
+		{name: "inline inherits root effort", root: rootHigh, child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"helper"}`)}, want: "high"},
+		{name: "specialist overrides effort", root: rootHigh, child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"researcher","model":{"id":"child","effort":{"type":"low"}}}`)}, want: "low"},
+		{name: "specialist model without effort clears root effort", root: rootHigh, child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"researcher","model":{"id":"child"}}`)}, want: ""},
+		{name: "string model snapshot", root: json.RawMessage(`{"model":"claude-sonnet-4-6"}`), want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := HarnessModelEffort(db.HarnessTurnClaim{Subagent: tc.child}, tc.root)
+			if err != nil || got != tc.want {
+				t.Fatalf("HarnessModelEffort = %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}

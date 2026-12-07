@@ -62,6 +62,7 @@ type HarnessInjectedMessage struct {
 type HarnessModelFinal struct {
 	Facts               HarnessModelFacts        `json:"facts"`
 	Blocks              []HarnessModelBlock      `json:"blocks,omitempty"`
+	Reasoning           []harness.ReasoningBlock `json:"reasoning,omitempty"`
 	Calls               []harness.ToolCall       `json:"calls,omitempty"`
 	InjectedMessages    []HarnessInjectedMessage `json:"injected_messages,omitempty"`
 	Next                HarnessModelNext         `json:"next,omitempty"`
@@ -206,6 +207,7 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		EndedAt: f.Facts.EndedAt, Usage: f.Facts.Usage,
 		UpstreamRequestID: f.Facts.UpstreamRequestID, ErrorType: f.Facts.ErrorType,
 		harnessNext:                f.Next,
+		harnessReasoning:           f.Reasoning,
 		harnessCompact:             f.Compact,
 		harnessPreCompactionTokens: f.PreCompactionTokens,
 		harnessCompactionSummary:   f.Summary,

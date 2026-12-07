@@ -98,9 +98,9 @@ func TestHarnessToolCheckpointBindings(t *testing.T) {
 		statement: cloudHarnessMapperFinishToolStatement,
 		bound:     buildCloudHarnessMapperFinishTool(yourbatis.DialectPostgres, harnessToolResultParams{Ref: ref, ToolUUID: "tool", Text: "output"}),
 		wantID:    "CloudHarnessMapper.FinishTool", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames:          []string{"params.Text", "params.Failed", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.ToolUUID"},
-		wantSensitiveArgumentNames: []string{"params.Text"},
-		wantSQLFragments:           []string{"UPDATE harness_tool_calls", "result_text = $1", "thread_uuid = $4", "execution_turn_uuid = $5", "uuid = $6", "result_text IS NULL"},
+		wantArgumentNames:          []string{"params.Text", "params.Media", "params.Failed", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.ToolUUID"},
+		wantSensitiveArgumentNames: []string{"params.Text", "params.Media"},
+		wantSQLFragments:           []string{"UPDATE harness_tool_calls", "result_text = $1", "result_media = $2", "thread_uuid = $5", "execution_turn_uuid = $6", "uuid = $7", "result_text IS NULL"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperMarkToolDelegatedStatement,

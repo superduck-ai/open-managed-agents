@@ -85,6 +85,7 @@ type HarnessModelCompletion struct {
 	Message             harness.AssistantMessage
 	Pending             harness.Work
 	UserText            string
+	UserBlocks          []harness.UserContentBlock
 	InjectedMessages    []harness.MessageWithID
 	Compact             bool
 	PreCompactionTokens int64

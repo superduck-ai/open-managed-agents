@@ -371,7 +371,7 @@
     <sql id="toolColumns">
         tc.uuid, tc.message_id, tc.call_index, tc.call_id, tc.tool_name, tc.arguments,
         tc.approval_required, tc.decision, tc.deny_message,
-        tc.result_text, tc.result_failed, tc.subagent_thread_uuid,
+        tc.result_text, tc.result_media, tc.result_failed, tc.subagent_thread_uuid,
         tc.pool, tc.dispatch_state, tc.published_at, tc.dispatched_at, tc.sandbox_call_uuid
     </sql>
     <sql id="toolExecutionColumns">
@@ -547,7 +547,8 @@
     </update>
     <update id="FinishTool" result="rows">
         UPDATE harness_tool_calls
-        SET result_text = #{params.Text,sensitive=true}, result_failed = #{params.Failed},
+        SET result_text = #{params.Text,sensitive=true}, result_media = #{params.Media,sensitive=true},
+            result_failed = #{params.Failed},
             dispatch_state = CASE WHEN pool &lt;&gt; '' THEN 'completed' ELSE dispatch_state END
         WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_turn_uuid = #{params.Ref.UUID}

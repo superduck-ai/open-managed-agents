@@ -62,6 +62,9 @@ func estimateMessageTokens(message Message) int64 {
 		return approxTokenCount("user") + approxTokenCount(value.Text)
 	case AssistantMessage:
 		tokens := approxTokenCount("assistant") + approxTokenCount(value.Text)
+		for _, reasoning := range value.Reasoning {
+			tokens += approxTokenCount(reasoning.Text)
+		}
 		for _, call := range value.Calls {
 			tokens += approxTokenCount(call.Name) + approxTokenCount(call.Arguments)
 		}

@@ -9,7 +9,27 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
+
+func HarnessUserBlocks(blocks []sessioncontract.HarnessUserContentBlock) []cloudharness.UserContentBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	converted := make([]cloudharness.UserContentBlock, len(blocks))
+	for i, block := range blocks {
+		converted[i] = cloudharness.UserContentBlock{
+			Type:       block.Type,
+			Text:       block.Text,
+			SourceType: block.SourceType,
+			MediaType:  block.MediaType,
+			Data:       block.Data,
+			FileID:     block.FileID,
+			URL:        block.URL,
+		}
+	}
+	return converted
+}
 
 type HarnessInputSenderFactory func(db.Session) cloudharness.InputSender
 
@@ -327,7 +347,7 @@ func (s *Service) publishHarnessTurn(ctx context.Context, turn db.HarnessTurn, m
 	session := db.Session{UUID: ref.SessionUUID, WorkspaceUUID: ref.WorkspaceUUID, OrganizationUUID: ref.OrganizationUUID}
 	inputMessage := cloudharness.InputMessage{
 		GroupID:  cloudharness.ThreadID(ref.EffectiveThreadUUID()),
-		Content:  cloudharness.UserMessage{Text: message.Text},
+		Content:  cloudharness.UserMessage{Text: message.Text, Blocks: HarnessUserBlocks(message.Blocks)},
 		Metadata: message.Metadata,
 	}
 	if err := s.harnessInputs(session).SendToInputQueue(ctx, inputMessage, ref.UUID); err != nil {

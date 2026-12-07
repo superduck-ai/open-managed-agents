@@ -62,9 +62,16 @@ func continuationFromTools(toolUUID string, tools []db.HarnessTool) (toolBatchCo
 		if tool.Result == nil {
 			return toolBatchContinuation{}, errors.New("harness tool result is missing")
 		}
+		var media []cloudharness.ToolMedia
+		if len(tool.Media) > 0 {
+			media = make([]cloudharness.ToolMedia, len(tool.Media))
+			for i, item := range tool.Media {
+				media[i] = cloudharness.ToolMedia{MediaType: item.MediaType, Data: item.Data}
+			}
+		}
 		results = append(results, toolBatchResult{
 			ToolUUID: tool.UUID,
-			Result:   cloudharness.ToolResult{CallID: cloudharness.ToolCallID(tool.CallID), Text: *tool.Result, Failed: tool.Failed},
+			Result:   cloudharness.ToolResult{CallID: cloudharness.ToolCallID(tool.CallID), Text: *tool.Result, Media: media, Failed: tool.Failed},
 		})
 	}
 	return toolBatchContinuation{Results: results, ToolCount: len(tools)}, nil

@@ -43,6 +43,10 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
+	history, err = w.resolveHistoryMedia(ctx, claim.Lease.Ref.WorkspaceUUID, history)
+	if err != nil {
+		return err
+	}
 	return w.runCompactionStream(ctx, claim, token, modelCfg, history)
 }
 

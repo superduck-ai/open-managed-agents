@@ -3,7 +3,7 @@
     <sql id="callColumns">
         tc.uuid AS tool_uuid, s.organization_uuid, s.workspace_uuid, tc.session_uuid, tc.thread_uuid,
         cs.uuid AS code_session_uuid, tc.execution_turn_uuid, tc.tool_name, tc.mcp_server_name,
-        tc.mcp_worker_uuid, tc.mcp_state, tc.mcp_result_text, tc.mcp_result_failed, tc.mcp_finished_at
+        tc.mcp_worker_uuid, tc.mcp_state, tc.mcp_result_text, tc.mcp_result_media, tc.mcp_result_failed, tc.mcp_finished_at
     </sql>
     <sql id="activeCodeSessionLateral">
         LEFT JOIN LATERAL (
@@ -96,6 +96,7 @@
     <update id="CompleteToolCall" result="rows">
         UPDATE harness_tool_calls
         SET mcp_state = #{params.State}, mcp_result_text = #{params.ResultText,sensitive=true},
+            mcp_result_media = #{params.ResultMedia,sensitive=true},
             mcp_result_failed = #{params.ResultFailed}, mcp_finished_at = NOW()
         WHERE uuid = #{params.ToolUUID} AND pool = 'mcp' AND mcp_state = 'running'
     </update>

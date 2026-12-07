@@ -193,3 +193,62 @@ func (s *capturingHarnessCompactionSink) PublishHarnessModelEvents(_ context.Con
 	s.onPublish(events, commit)
 	return nil
 }
+
+func TestHarnessModelStreamPersistsReasoningPrivatelyWithoutPublicLeak(t *testing.T) {
+	var captured *db.HarnessModelCompletion
+	var capturedEvents []json.RawMessage
+	sink := &capturingHarnessCompactionSink{
+		onPublish: func(events []json.RawMessage, commit *db.HarnessModelCompletion) {
+			capturedEvents = events
+			captured = commit
+		},
+	}
+	service := &Service{sink: sink}
+	request := &ModelRequest{
+		StartID:       "sevt_start",
+		CodeSessionID: "cse_test",
+		ThreadID:      "sthr_primary",
+		Model:         "claude-sonnet-4-6",
+		harnessLease:  &db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}, Epoch: 1},
+	}
+	wantReasoning := []harness.ReasoningBlock{
+		{Text: "secret reasoning", Signature: "sig_secret"},
+		{RedactedData: "opaque_redacted"},
+	}
+	final := HarnessModelFinal{
+		Facts:     HarnessModelFacts{EndedAt: time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)},
+		Blocks:    []HarnessModelBlock{{Index: 0, Thinking: true}, {Index: 1, Thinking: true}, {Index: 2, Text: "final answer"}},
+		Reasoning: wantReasoning,
+		Next:      HarnessModelDone,
+	}
+	if err := service.EndModelRequest(t.Context(), request, final.requestResult(request)); err != nil {
+		t.Fatal(err)
+	}
+	if captured == nil || !reflect.DeepEqual(captured.Message.Reasoning, wantReasoning) || captured.Message.Text != "final answer" {
+		t.Fatalf("captured completion = %#v, want reasoning %#v", captured, wantReasoning)
+	}
+	for _, raw := range capturedEvents {
+		text := string(raw)
+		for _, secret := range []string{"secret reasoning", "sig_secret", "opaque_redacted"} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("public event leaked private reasoning %q: %s", secret, text)
+			}
+		}
+	}
+	toolFinal := HarnessModelFinal{
+		Facts:     HarnessModelFacts{EndedAt: time.Date(2026, 12, 7, 1, 0, 0, 0, time.UTC)},
+		Blocks:    []HarnessModelBlock{{Index: 0, Thinking: true}, {Index: 1, Thinking: true}},
+		Reasoning: wantReasoning,
+		Calls:     []harness.ToolCall{{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`}},
+		Next:      HarnessModelTool,
+	}
+	toolResult := harnessTextResult(request, toolFinal.requestResult(request))
+	transition, err := harnessModelTransition(request, toolResult)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assistant, ok := transition.Messages[0].(harness.AssistantMessage)
+	if !ok || !reflect.DeepEqual(assistant.Reasoning, wantReasoning) || len(assistant.Calls) != 1 {
+		t.Fatalf("tool transition assistant = %#v, want reasoning %#v", transition.Messages[0], wantReasoning)
+	}
+}

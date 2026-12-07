@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"charm.land/fantasy"
+	"charm.land/fantasy/providers/anthropic"
+	"charm.land/fantasy/providers/openai"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
 
@@ -200,5 +202,157 @@ func TestFantasyStreamMapsCacheCreationAndAllowsMaxTokensWhenConfigured(t *testi
 	}
 	if result.Message.Text != "partial summary" || result.Usage == nil || result.Usage.CacheCreationTokens != 300 || result.Usage.CachedInputTokens != 200 {
 		t.Fatalf("unexpected max-tokens completion = %+v", result)
+	}
+}
+
+func TestFantasyStreamPreservesReasoningAndReplaysMetadata(t *testing.T) {
+	encrypted := "enc_reasoning_payload"
+	model := &stepTestModel{parts: []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeReasoningStart, ID: "0"},
+		{Type: fantasy.StreamPartTypeReasoningDelta, ID: "0", Delta: "step "},
+		{Type: fantasy.StreamPartTypeReasoningDelta, ID: "0", Delta: "one"},
+		{Type: fantasy.StreamPartTypeReasoningDelta, ID: "0", ProviderMetadata: fantasy.ProviderMetadata{anthropic.Name: &anthropic.ReasoningOptionMetadata{Signature: "sig_"}}},
+		{Type: fantasy.StreamPartTypeReasoningDelta, ID: "0", ProviderMetadata: fantasy.ProviderMetadata{anthropic.Name: &anthropic.ReasoningOptionMetadata{Signature: "part"}}},
+		{Type: fantasy.StreamPartTypeReasoningEnd, ID: "0"},
+		{Type: fantasy.StreamPartTypeReasoningStart, ID: "1", ProviderMetadata: fantasy.ProviderMetadata{anthropic.Name: &anthropic.ReasoningOptionMetadata{RedactedData: "opaque_1"}}},
+		{Type: fantasy.StreamPartTypeReasoningEnd, ID: "1", ProviderMetadata: fantasy.ProviderMetadata{anthropic.Name: &anthropic.ReasoningOptionMetadata{RedactedData: "opaque_1"}}},
+		{Type: fantasy.StreamPartTypeReasoningStart, ID: "2"},
+		{Type: fantasy.StreamPartTypeReasoningEnd, ID: "2", ProviderMetadata: fantasy.ProviderMetadata{openai.Name: &openai.ResponsesReasoningMetadata{ItemID: "rs_1", EncryptedContent: &encrypted, Summary: []string{"s1"}}}},
+		{Type: fantasy.StreamPartTypeReasoningStart, ID: "3"},
+		{Type: fantasy.StreamPartTypeReasoningEnd, ID: "3"},
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "4", Delta: "calling tool"},
+		{Type: fantasy.StreamPartTypeToolCall, ID: "toolu_1", ToolCallName: "Read", ToolCallInput: `{"file_path":"/tmp/a"}`},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonToolCalls},
+	}}
+	first, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Inspect."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantReasoning := []harness.ReasoningBlock{
+		{Text: "step one", Signature: "sig_part"},
+		{RedactedData: "opaque_1"},
+		{ResponsesData: &harness.ReasoningResponsesData{ItemID: "rs_1", EncryptedContent: &encrypted, Summary: []string{"s1"}}},
+		{},
+	}
+	if !reflect.DeepEqual(first.Message.Reasoning, wantReasoning) {
+		t.Fatalf("collected reasoning = %#v, want %#v", first.Message.Reasoning, wantReasoning)
+	}
+	model.parts = []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "done"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop},
+	}
+	history := []harness.Message{
+		harness.UserMessage{Text: "Inspect."},
+		first.Message,
+		harness.ToolResult{CallID: "toolu_1", Text: "ok"},
+	}
+	if _, err := NewModel(model, nil).Complete(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	wantAssistant := fantasy.Message{
+		Role: fantasy.MessageRoleAssistant,
+		Content: []fantasy.MessagePart{
+			fantasy.ReasoningPart{
+				Text:            "step one",
+				ProviderOptions: fantasy.ProviderOptions{anthropic.Name: &anthropic.ReasoningOptionMetadata{Signature: "sig_part"}},
+			},
+			fantasy.ReasoningPart{
+				ProviderOptions: fantasy.ProviderOptions{anthropic.Name: &anthropic.ReasoningOptionMetadata{RedactedData: "opaque_1"}},
+			},
+			fantasy.ReasoningPart{
+				ProviderOptions: fantasy.ProviderOptions{openai.Name: &openai.ResponsesReasoningMetadata{ItemID: "rs_1", EncryptedContent: &encrypted, Summary: []string{"s1"}}},
+			},
+			fantasy.ReasoningPart{},
+			fantasy.TextPart{Text: "calling tool"},
+			fantasy.ToolCallPart{ToolCallID: "toolu_1", ToolName: "Read", Input: `{"file_path":"/tmp/a"}`},
+		},
+	}
+	if !reflect.DeepEqual(model.calls[1].Prompt[1], wantAssistant) {
+		t.Fatalf("replayed assistant prompt = %#v, want %#v", model.calls[1].Prompt[1], wantAssistant)
+	}
+}
+
+func TestFantasyModelPassesSamplingOptionsAndHeaders(t *testing.T) {
+	model := &stepTestModel{parts: []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "ok"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop},
+	}}
+	temp, topP, presence, frequency := 0.2, 0.9, 0.1, 0.3
+	topK := int64(40)
+	providerOpts := anthropic.NewProviderOptions(&anthropic.ProviderOptions{
+		Thinking: &anthropic.ThinkingProviderOption{BudgetTokens: 2048},
+	})
+	_, err := NewModel(model, nil).
+		WithTemperature(&temp).
+		WithTopP(&topP).
+		WithTopK(&topK).
+		WithPresencePenalty(&presence).
+		WithFrequencyPenalty(&frequency).
+		WithHeaders(map[string]string{"anthropic-beta": "interleaved-thinking-2025-05-14"}).
+		WithProviderOptions(providerOpts).
+		Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := model.calls[0]
+	if got.Temperature == nil || *got.Temperature != temp ||
+		got.TopP == nil || *got.TopP != topP ||
+		got.TopK == nil || *got.TopK != topK ||
+		got.PresencePenalty == nil || *got.PresencePenalty != presence ||
+		got.FrequencyPenalty == nil || *got.FrequencyPenalty != frequency ||
+		got.Headers["anthropic-beta"] != "interleaved-thinking-2025-05-14" ||
+		!reflect.DeepEqual(got.ProviderOptions, providerOpts) {
+		t.Fatalf("call options = %#v", got)
+	}
+}
+
+func TestFantasyModelMapsMultimodalUserAndToolMedia(t *testing.T) {
+	const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	model := &stepTestModel{parts: []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "ok"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop},
+	}}
+	history := []harness.Message{
+		harness.UserMessage{
+			Text: "Read this",
+			Blocks: []harness.UserContentBlock{
+				{Type: "image", MediaType: "image/png", Data: tinyPNG},
+				{Type: "text", Text: "Read this"},
+			},
+		},
+		harness.AssistantMessage{
+			Calls: []harness.ToolCall{{ID: "call_1", Name: "Read", Arguments: `{"file_path":"/tmp/a.png"}`}},
+		},
+		harness.ToolResult{
+			CallID: "call_1",
+			Text:   "badge",
+			Media:  []harness.ToolMedia{{MediaType: "image/png", Data: tinyPNG}},
+		},
+	}
+	if _, err := NewModel(model, nil).Complete(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	prompt := model.calls[0].Prompt
+	if len(prompt) != 3 {
+		t.Fatalf("prompt len = %d, want 3", len(prompt))
+	}
+	if len(prompt[0].Content) != 2 {
+		t.Fatalf("user content len = %d, want 2", len(prompt[0].Content))
+	}
+	filePart, ok := prompt[0].Content[0].(fantasy.FilePart)
+	if !ok || filePart.MediaType != "image/png" || len(filePart.Data) == 0 {
+		t.Fatalf("user part[0] = %#v, want FilePart(image/png)", prompt[0].Content[0])
+	}
+	textPart, ok := prompt[0].Content[1].(fantasy.TextPart)
+	if !ok || textPart.Text != "Read this" {
+		t.Fatalf("user part[1] = %#v, want TextPart", prompt[0].Content[1])
+	}
+	toolPart, ok := prompt[2].Content[0].(fantasy.ToolResultPart)
+	if !ok {
+		t.Fatalf("tool part = %#v, want ToolResultPart", prompt[2].Content[0])
+	}
+	mediaOut, ok := toolPart.Output.(fantasy.ToolResultOutputContentMedia)
+	if !ok || mediaOut.MediaType != "image/png" || mediaOut.Data != tinyPNG || mediaOut.Text != "badge" {
+		t.Fatalf("tool output = %#v, want ToolResultOutputContentMedia", toolPart.Output)
 	}
 }

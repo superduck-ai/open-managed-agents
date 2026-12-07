@@ -2,6 +2,7 @@ package harnessworker
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +49,7 @@ func TestHarnessQueueDecodesScopedTextInput(t *testing.T) {
 			}
 			step, err := envelope.stepInput(ref.UUID)
 			if err != nil || step.DedupID != ref.UUID || step.Message.GroupID != input.GroupID ||
-				step.Message.Content != (cloudharness.UserMessage{Text: test.want}) {
+				!reflect.DeepEqual(step.Message.Content, cloudharness.UserMessage{Text: test.want}) {
 				t.Fatalf("unexpected input: %+v, %v", step, err)
 			}
 		})
@@ -105,7 +106,7 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 	}
 	steps, count, err := (&Worker{}).modelInputs(ctx, db.HarnessTurnClaim{InputEventUUID: ref.UUID}, text)
 	if err != nil || text.Kind != userInputKind || text.Turn.ThreadUUID != ref.SessionUUID || count != 0 || len(steps) != 1 || steps[0].DedupID != ref.UUID ||
-		steps[0].Message.GroupID != input.GroupID || steps[0].Message.Content != input.Content || string(steps[0].Message.Metadata) != string(input.Metadata) {
+		steps[0].Message.GroupID != input.GroupID || !reflect.DeepEqual(steps[0].Message.Content, input.Content) || string(steps[0].Message.Metadata) != string(input.Metadata) {
 		t.Fatalf("user delivery kind = %q, tool count = %d, steps = %+v, error = %v", text.Kind, count, steps, err)
 	}
 

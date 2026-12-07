@@ -48,6 +48,7 @@ type harnessMCPCallRow struct {
 	WorkerUUID        *string    `db:"mcp_worker_uuid"`
 	State             string     `db:"mcp_state"`
 	ResultText        *string    `db:"mcp_result_text"`
+	ResultMedia       *string    `db:"mcp_result_media"`
 	ResultFailed      bool       `db:"mcp_result_failed"`
 	FinishedAt        *time.Time `db:"mcp_finished_at"`
 }
@@ -71,6 +72,7 @@ type harnessMCPCompleteParams struct {
 	ToolUUID     string
 	State        string
 	ResultText   string
+	ResultMedia  *string
 	ResultFailed bool
 }
 

@@ -109,11 +109,20 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 		t.Fatalf("event order = %v", order)
 	}
 	final := received[4].Result
-	encoded, err := json.Marshal(received)
-	if err != nil || final == nil || final.Next != codesessions.HarnessModelDone || !final.Facts.EndedAt.Equal(facts.EndedAt) ||
+	previewEncoded, err := json.Marshal(received[:4])
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocksEncoded, err := json.Marshal(final.Blocks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if final == nil || final.Next != codesessions.HarnessModelDone || !final.Facts.EndedAt.Equal(facts.EndedAt) ||
 		!slices.Equal(final.Blocks, []codesessions.HarnessModelBlock{{Index: 0, Thinking: true}, {Index: 1, Text: "answer"}}) ||
-		strings.Contains(string(encoded), "private") {
-		t.Fatalf("unexpected final stream result: %s, %v", encoded, err)
+		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "private"}}) ||
+		strings.Contains(string(previewEncoded), "private") ||
+		strings.Contains(string(blocksEncoded), "private") {
+		t.Fatalf("unexpected final stream result: %+v", final)
 	}
 }
 
@@ -289,7 +298,8 @@ func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) 
 		{Index: 0, Thinking: true},
 		{Index: 1, Text: "hello world"},
 	}
-	if final == nil || final.Next != codesessions.HarnessModelDone || !slices.Equal(final.Blocks, wantBlocks) {
+	if final == nil || final.Next != codesessions.HarnessModelDone || !slices.Equal(final.Blocks, wantBlocks) ||
+		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "secret-thought"}}) {
 		t.Fatalf("chat final = %+v, want blocks %+v", final, wantBlocks)
 	}
 }

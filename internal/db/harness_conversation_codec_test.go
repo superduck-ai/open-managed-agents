@@ -35,6 +35,35 @@ func TestHarnessConversationCodecRoundTripsMultipleCallsAndLegacySingleCall(t *t
 	}
 }
 
+func TestHarnessConversationCodecRoundTripsReasoningBlocks(t *testing.T) {
+	encrypted := "enc_payload"
+	original := harness.AssistantMessage{
+		Text: "Done.",
+		Reasoning: []harness.ReasoningBlock{
+			{Text: "plan", Signature: "sig_1"},
+			{RedactedData: "opaque_blob"},
+			{},
+			{
+				Text: "summary",
+				ResponsesData: &harness.ReasoningResponsesData{
+					ItemID:           "rs_1",
+					EncryptedContent: &encrypted,
+					Summary:          []string{"s1"},
+				},
+			},
+		},
+		Calls: []harness.ToolCall{{ID: "toolu_1", Name: "Bash", Arguments: `{"command":"pwd"}`}},
+	}
+	encoded, err := encodeHarnessMessage(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeHarnessMessage(encoded)
+	if err != nil || !reflect.DeepEqual(decoded, original) {
+		t.Fatalf("reasoning round-trip = %#v, %v, want %#v", decoded, err, original)
+	}
+}
+
 func TestHarnessConversationCodecRoundTripsUserMessageSource(t *testing.T) {
 	cases := []harness.UserMessage{
 		{Text: "plain input"},

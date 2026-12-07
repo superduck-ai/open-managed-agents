@@ -61,6 +61,7 @@ type HarnessMCPToolCall struct {
 	WorkerUUID        string
 	State             string
 	ResultText        string
+	ResultMedia       []sessioncontract.HarnessToolMedia
 	ResultFailed      bool
 	FinishedAt        *time.Time
 }
@@ -82,6 +83,7 @@ type HarnessMCPToolCallCompletion struct {
 	ServerName        string
 	State             string
 	ResultText        string
+	ResultMedia       []sessioncontract.HarnessToolMedia
 	ResultFailed      bool
 }
 
@@ -113,6 +115,7 @@ func (r harnessMCPCallRow) model() HarnessMCPToolCall {
 	if r.ResultText != nil {
 		call.ResultText = *r.ResultText
 	}
+	call.ResultMedia = decodeHarnessToolMedia(r.ResultMedia)
 	return call
 }
 
@@ -212,10 +215,14 @@ func (d *DB) expireHarnessMCPToolCalls(ctx context.Context, workerUUID string, l
 
 func (d *DB) CompleteHarnessMCPToolCall(ctx context.Context, c HarnessMCPToolCallCompletion) (bool, error) {
 	var updated bool
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+	mediaJSON, err := encodeHarnessToolMedia(c.ResultMedia)
+	if err != nil {
+		return false, err
+	}
+	err = d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewHarnessMCPMapper(executor)
 		rows, err := mapper.CompleteToolCall(ctx, harnessMCPCompleteParams{
-			ToolUUID: c.ToolUUID, State: c.State, ResultText: c.ResultText, ResultFailed: c.ResultFailed,
+			ToolUUID: c.ToolUUID, State: c.State, ResultText: c.ResultText, ResultMedia: mediaJSON, ResultFailed: c.ResultFailed,
 		})
 		if err != nil || rows == 0 {
 			return err

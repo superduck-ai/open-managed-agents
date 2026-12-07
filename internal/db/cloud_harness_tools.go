@@ -92,6 +92,7 @@ type HarnessTool struct {
 	Name               string
 	Arguments          json.RawMessage
 	Result             *string
+	Media              []sessioncontract.HarnessToolMedia
 	Failed             bool
 	SubagentThreadUUID *string
 	Pool               string
@@ -130,6 +131,7 @@ func (r harnessToolRow) tool() HarnessTool {
 		Name:               r.Name,
 		Arguments:          r.Arguments,
 		Result:             r.Result,
+		Media:              decodeHarnessToolMedia(r.ResultMedia),
 		Failed:             r.Failed,
 		SubagentThreadUUID: r.SubagentThreadUUID,
 		Pool:               r.Pool,
@@ -312,8 +314,12 @@ func finishHarnessToolTx(ctx context.Context, executor yourbatis.Executor, mappe
 	if !found || task.UUID != taskUUID || task.Kind != HarnessToolTask || row.WorkerEpoch != lease.Epoch {
 		return ErrWorkerEpochMismatch
 	}
+	mediaJSON, err := encodeHarnessToolMedia(result.Media)
+	if err != nil {
+		return err
+	}
 	if err := requireHarnessLease(mapper.FinishTool(ctx, harnessToolResultParams{
-		Ref: lease.Ref, ToolUUID: task.ToolUUID, Text: result.Text, Failed: result.Failed,
+		Ref: lease.Ref, ToolUUID: task.ToolUUID, Text: result.Text, Media: mediaJSON, Failed: result.Failed,
 	})); err != nil {
 		return err
 	}

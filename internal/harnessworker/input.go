@@ -34,9 +34,10 @@ type deliveryEnvelope struct {
 }
 
 type textInput struct {
-	GroupID  cloudharness.ThreadID `json:"group_id"`
-	Text     string                `json:"text"`
-	Metadata json.RawMessage       `json:"metadata,omitempty"`
+	GroupID    cloudharness.ThreadID `json:"group_id"`
+	Text       string                `json:"text,omitempty"`
+	LoadFromDB bool                  `json:"load_from_db,omitempty"`
+	Metadata   json.RawMessage       `json:"metadata,omitempty"`
 }
 
 type natsInputSender struct {
@@ -65,7 +66,11 @@ func (s natsInputSender) SendToInputQueue(ctx context.Context, message cloudharn
 	switch content := message.Content.(type) {
 	case cloudharness.UserMessage:
 		envelope.Kind = userInputKind
-		envelope.Input = &textInput{GroupID: message.GroupID, Text: content.Text, Metadata: message.Metadata}
+		if len(content.Blocks) > 0 {
+			envelope.Input = &textInput{GroupID: message.GroupID, LoadFromDB: true, Metadata: message.Metadata}
+		} else {
+			envelope.Input = &textInput{GroupID: message.GroupID, Text: content.Text, Metadata: message.Metadata}
+		}
 	case cloudharness.ChoiceResponse:
 		envelope.Kind = choiceResponseKind
 	case cloudharness.ToolResultReady:
@@ -157,7 +162,7 @@ func (e deliveryEnvelope) validate() error {
 
 func (e deliveryEnvelope) validText() bool {
 	return e.Input != nil && e.Input.GroupID == cloudharness.ThreadID(e.Turn.ThreadUUID) &&
-		len(e.Input.Text) > 0 && len(e.Input.Text) <= sessioncontract.HarnessInputMaxBytes
+		(e.Input.LoadFromDB || (len(e.Input.Text) > 0 && len(e.Input.Text) <= sessioncontract.HarnessInputMaxBytes))
 }
 
 func canonicalUUID(id string) bool {

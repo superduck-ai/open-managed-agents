@@ -97,7 +97,7 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 			return nil, ErrInvalidState
 		}
 	}
-	inputs, err := harnessCompletionInputs(ctx, executor, sessionID, ref, turn, completion.UserText)
+	inputs, err := harnessCompletionInputs(ctx, executor, sessionID, ref, turn, completion.UserText, completion.UserBlocks)
 	if err != nil {
 		return nil, err
 	}
@@ -157,11 +157,11 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 	return tools, nil
 }
 
-func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, sessionID string, ref HarnessTurnRef, turn harnessTurnRow, userText string) ([]harness.MessageWithID, error) {
+func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, sessionID string, ref HarnessTurnRef, turn harnessTurnRow, userText string, userBlocks []harness.UserContentBlock) ([]harness.MessageWithID, error) {
 	switch turn.TaskKind {
 	case "":
-		if userText != "" {
-			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: userText}}}, nil
+		if userText != "" || len(userBlocks) > 0 {
+			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: userText, Blocks: userBlocks}}}, nil
 		}
 		if turn.isChild() && turn.DelegationToolUUID != nil {
 			prompt, err := loadHarnessDelegationPrompt(ctx, executor, ref, sessionID, *turn.DelegationToolUUID)
@@ -214,8 +214,16 @@ func harnessHistoryToolBatch(ctx context.Context, mapper CloudHarnessMapper, ref
 }
 
 func harnessHistoryToolResult(tool harnessToolRow) harness.MessageWithID {
+	rawMedia := decodeHarnessToolMedia(tool.ResultMedia)
+	var media []harness.ToolMedia
+	if len(rawMedia) > 0 {
+		media = make([]harness.ToolMedia, len(rawMedia))
+		for i, item := range rawMedia {
+			media[i] = harness.ToolMedia{MediaType: item.MediaType, Data: item.Data}
+		}
+	}
 	return harness.MessageWithID{ID: tool.UUID + ":result",
-		Message: harness.ToolResult{CallID: harness.ToolCallID(tool.CallID), Text: *tool.Result, Failed: tool.Failed}}
+		Message: harness.ToolResult{CallID: harness.ToolCallID(tool.CallID), Text: *tool.Result, Media: media, Failed: tool.Failed}}
 }
 
 func settleFailedHarnessHistory(ctx context.Context, executor yourbatis.Executor, scope HarnessTurnRef, turn harnessTurnRow) error {

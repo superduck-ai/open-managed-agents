@@ -12,6 +12,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
+	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
 const (
@@ -24,15 +26,29 @@ const (
 var errNeedsRedelivery = errors.New("harness turn needs redelivery")
 
 type Worker struct {
-	database *db.DB
-	queue    *Queue
-	apiURL   string
-	logger   *slog.Logger
-	status   *StatusTracker
+	database      *db.DB
+	objects       storage.ObjectStore
+	eventPayloads *eventpayload.Store
+	queue         *Queue
+	apiURL        string
+	logger        *slog.Logger
+	status        *StatusTracker
 }
 
 func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Worker {
-	return &Worker{database: database, queue: queue, apiURL: apiURL, logger: logger}
+	return &Worker{
+		database:      database,
+		eventPayloads: eventpayload.New(database, nil),
+		queue:         queue,
+		apiURL:        apiURL,
+		logger:        logger,
+	}
+}
+
+func (w *Worker) WithObjectStore(objects storage.ObjectStore) *Worker {
+	w.objects = objects
+	w.eventPayloads = eventpayload.New(w.database, objects)
+	return w
 }
 
 func (w *Worker) SetStatusTracker(tracker *StatusTracker) {

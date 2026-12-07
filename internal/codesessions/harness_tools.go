@@ -2,6 +2,7 @@ package codesessions
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
+	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sandboxtools"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -344,8 +346,67 @@ func marshalHarnessToolResultPayload(codeSessionID, scopeThreadID string, tool d
 	return json.Marshal(harnessToolResultEvent{
 		ID:   stablePublicEventID(codeSessionID, tool.UUID+":result"),
 		Type: "agent.tool_result", ToolUseID: maevents.ToolUseEventID(codeSessionID, tool.CallID, threadID), OwnerThreadID: threadID,
-		Content: []ModelRequestContent{{Type: "text", Text: &result.Text}}, IsError: result.Failed,
+		Content: harnessToolResultContent(result), IsError: result.Failed,
 	})
+}
+
+type harnessRawContentBlock struct {
+	Type     string               `json:"type"`
+	Text     *string              `json:"text"`
+	Data     *string              `json:"data"`
+	MimeType string               `json:"mimeType"`
+	Source   *messagemedia.Source `json:"source"`
+}
+
+func extractHarnessImageBlock(block harnessRawContentBlock) (sessioncontract.HarnessToolMedia, bool) {
+	var rawData, mediaType string
+	if block.Data != nil {
+		rawData = *block.Data
+		mediaType = block.MimeType
+	} else if block.Source != nil && block.Source.Type == messagemedia.SourceBase64 {
+		rawData = block.Source.Data
+		mediaType = block.Source.MediaType
+	}
+	if rawData == "" {
+		return sessioncontract.HarnessToolMedia{}, false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(rawData)
+	if err != nil || len(decoded) == 0 || len(decoded) > sessioncontract.HarnessToolMediaMaxBytes {
+		return sessioncontract.HarnessToolMedia{}, false
+	}
+	detected := http.DetectContentType(decoded)
+	if mediaType == "" {
+		mediaType = detected
+	}
+	if !messagemedia.SupportedMediaType(messagemedia.BlockImage, mediaType) || !messagemedia.ContentMatches(mediaType, decoded) {
+		return sessioncontract.HarnessToolMedia{}, false
+	}
+	return sessioncontract.HarnessToolMedia{
+		MediaType: mediaType,
+		Data:      base64.StdEncoding.EncodeToString(decoded),
+	}, true
+}
+
+func harnessToolResultContent(result sessioncontract.HarnessToolResult) []ModelRequestContent {
+	content := make([]ModelRequestContent, 0, len(result.Media)+1)
+	if result.Text != "" || len(result.Media) == 0 {
+		text := result.Text
+		content = append(content, ModelRequestContent{Type: "text", Text: &text})
+	}
+	for _, media := range result.Media {
+		if media.Data == "" || media.MediaType == "" {
+			continue
+		}
+		content = append(content, ModelRequestContent{
+			Type: messagemedia.BlockImage,
+			Source: &messagemedia.Source{
+				Type:      messagemedia.SourceBase64,
+				MediaType: media.MediaType,
+				Data:      media.Data,
+			},
+		})
+	}
+	return content
 }
 
 func (h *Handler) harnessToolOutcome(ctx context.Context, code db.CodeSession, scope db.SandboxToolCallScope, tool db.HarnessTool) (sessioncontract.HarnessToolResult, error) {
@@ -396,9 +457,9 @@ func harnessSandboxResult(call db.SandboxToolCall) sessioncontract.HarnessToolRe
 
 func harnessSandboxContent(call db.SandboxToolCall) sessioncontract.HarnessToolResult {
 	var output struct {
-		Content           []ModelRequestContent `json:"content"`
-		StructuredContent json.RawMessage       `json:"structuredContent"`
-		IsError           bool                  `json:"isError"`
+		Content           []harnessRawContentBlock `json:"content"`
+		StructuredContent json.RawMessage          `json:"structuredContent"`
+		IsError           bool                     `json:"isError"`
 	}
 	if len(call.Result) > 0 && json.Unmarshal(call.Result, &output) != nil {
 		return sessioncontract.HarnessToolResult{
@@ -407,22 +468,38 @@ func harnessSandboxContent(call db.SandboxToolCall) sessioncontract.HarnessToolR
 	}
 	failed := call.State != "succeeded" || output.IsError
 	if call.ToolName == "bash" && !failed {
-		if stdout, ok := successfulSandboxBashStdout(output.Content, output.StructuredContent); ok {
+		textBlocks := make([]ModelRequestContent, len(output.Content))
+		for i, block := range output.Content {
+			textBlocks[i] = ModelRequestContent{Type: block.Type, Text: block.Text}
+		}
+		if stdout, ok := successfulSandboxBashStdout(textBlocks, output.StructuredContent); ok {
 			return sessioncontract.HarnessToolResult{Text: stdout}
 		}
 	}
 	var text strings.Builder
-	for i, block := range output.Content {
-		if block.Type != "text" || block.Text == nil {
-			return sessioncontract.HarnessToolResult{Text: "The tool returned content that this text session cannot read.", Failed: true}
+	var media []sessioncontract.HarnessToolMedia
+	for _, block := range output.Content {
+		switch block.Type {
+		case "text":
+			if block.Text == nil {
+				return sessioncontract.HarnessToolResult{Text: "The tool returned content that this session cannot read.", Failed: true}
+			}
+			if text.Len() > 0 {
+				text.WriteByte('\n')
+			}
+			text.WriteString(*block.Text)
+		case messagemedia.BlockImage:
+			image, ok := extractHarnessImageBlock(block)
+			if !ok {
+				return sessioncontract.HarnessToolResult{Text: "The tool returned an invalid or unsupported image.", Failed: true}
+			}
+			media = append(media, image)
+		default:
+			return sessioncontract.HarnessToolResult{Text: "The tool returned content that this session cannot read.", Failed: true}
 		}
-		if i > 0 {
-			text.WriteByte('\n')
-		}
-		text.WriteString(*block.Text)
 	}
 	value := text.String()
-	if value == "" {
+	if value == "" && len(media) == 0 {
 		value = "(no output)"
 		if failed {
 			value = "The sandbox tool failed."
@@ -435,7 +512,7 @@ func harnessSandboxContent(call db.SandboxToolCall) sessioncontract.HarnessToolR
 		}
 		value = value[:end] + suffix
 	}
-	return sessioncontract.HarnessToolResult{Text: value, Failed: failed}
+	return sessioncontract.HarnessToolResult{Text: value, Media: media, Failed: failed}
 }
 
 func successfulSandboxBashStdout(content []ModelRequestContent, structured json.RawMessage) (string, bool) {

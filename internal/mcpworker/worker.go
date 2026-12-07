@@ -320,7 +320,7 @@ func (w *Worker) completeCall(ctx context.Context, item db.HarnessToolExecution,
 	updated, err := w.database.CompleteHarnessMCPToolCall(writeCtx, db.HarnessMCPToolCallCompletion{
 		SessionUUID: item.Turn.SessionUUID, ThreadUUID: item.Turn.EffectiveThreadUUID(),
 		ExecutionTurnUUID: item.Turn.UUID, ToolUUID: item.ToolUUID, ServerName: serverName,
-		State: outcome.State, ResultText: formatted.Text, ResultFailed: formatted.Failed,
+		State: outcome.State, ResultText: formatted.Text, ResultMedia: formatted.Media, ResultFailed: formatted.Failed,
 	})
 	if err != nil {
 		w.logger.WarnContext(writeCtx, "complete harness mcp tool call failed", "tool_uuid", item.ToolUUID, "error", err)

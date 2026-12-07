@@ -189,8 +189,12 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 			settlement = HarnessToolEventSettlement{Status: HarnessToolEventInFlight}
 			return nil
 		}
+		mediaJSON, err := encodeHarnessToolMedia(result.Media)
+		if err != nil {
+			return err
+		}
 		rows, err := mapper.FinishTool(ctx, harnessToolResultParams{
-			Ref: turnRef, ToolUUID: toolUUID, Text: result.Text, Failed: result.Failed,
+			Ref: turnRef, ToolUUID: toolUUID, Text: result.Text, Media: mediaJSON, Failed: result.Failed,
 		})
 		if err != nil {
 			return err

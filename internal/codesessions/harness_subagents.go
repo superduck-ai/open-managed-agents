@@ -129,13 +129,13 @@ func (h *Handler) harnessDelegationOutcome(ctx context.Context, code db.CodeSess
 
 func (h *Handler) buildHarnessDelegation(ctx context.Context, code db.CodeSession, config *RuntimeSubagentConfig, name string, args harnessDelegationArgs) (db.HarnessDelegation, string, error) {
 	if name == "send_message" {
-		id, prompt := strings.TrimSpace(args.AgentID), strings.TrimSpace(args.Message)
+		id, prompt := strings.TrimSpace(args.AgentID), args.Message
 		if id == "" || !validHarnessDelegationPrompt(prompt) {
 			return db.HarnessDelegation{}, "Provide a subagent ID and a nonempty message of at most 512 KiB.", nil
 		}
 		return db.HarnessDelegation{ThreadID: id, Prompt: prompt}, "", nil
 	}
-	description, prompt := strings.TrimSpace(args.Description), strings.TrimSpace(args.Prompt)
+	description, prompt := strings.TrimSpace(args.Description), args.Prompt
 	if !validHarnessDelegationPrompt(prompt) {
 		return db.HarnessDelegation{}, "Provide a nonempty task of at most 512 KiB.", nil
 	}
@@ -189,7 +189,7 @@ func harnessInlineSnapshot(parent json.RawMessage, name string) (json.RawMessage
 }
 
 func validHarnessDelegationPrompt(text string) bool {
-	return text != "" && len(text) <= sessioncontract.HarnessInputMaxBytes && !strings.ContainsRune(text, 0)
+	return strings.TrimSpace(text) != "" && len(text) <= sessioncontract.HarnessInputMaxBytes && !strings.ContainsRune(text, 0)
 }
 
 func failedHarnessDelegation(text string) sessioncontract.HarnessToolResult {

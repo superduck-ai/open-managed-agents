@@ -12,8 +12,8 @@ import (
 func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks, allowMaxTokens bool) (harness.ModelCompleted, error) {
 	var text strings.Builder
 	var tools toolInputs
+	var reasoning reasoningBlocks
 	var finish *fantasy.StreamPart
-	reasoning := make(map[string]fantasy.ReasoningContent)
 	for part := range stream {
 		var err error
 		switch part.Type {
@@ -23,28 +23,15 @@ func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks, a
 				err = callbacks.OnTextDelta(part.ID, part.Delta)
 			}
 		case fantasy.StreamPartTypeReasoningStart:
-			content := fantasy.ReasoningContent{Text: part.Delta, ProviderMetadata: part.ProviderMetadata}
-			reasoning[part.ID] = content
+			content := reasoning.start(part.ID, part.Delta, part.ProviderMetadata)
 			if callbacks.OnReasoningStart != nil {
 				err = callbacks.OnReasoningStart(part.ID, content)
 			}
 		case fantasy.StreamPartTypeReasoningDelta:
-			if content, ok := reasoning[part.ID]; ok {
-				content.Text += part.Delta
-				if part.ProviderMetadata != nil {
-					content.ProviderMetadata = part.ProviderMetadata
-				}
-				reasoning[part.ID] = content
-			}
+			reasoning.delta(part.ID, part.Delta, part.ProviderMetadata)
 		case fantasy.StreamPartTypeReasoningEnd:
-			if content, ok := reasoning[part.ID]; ok {
-				delete(reasoning, part.ID)
-				if part.ProviderMetadata != nil {
-					content.ProviderMetadata = part.ProviderMetadata
-				}
-				if callbacks.OnReasoningEnd != nil {
-					err = callbacks.OnReasoningEnd(part.ID, content)
-				}
+			if content, ok := reasoning.end(part.ID, part.ProviderMetadata); ok && callbacks.OnReasoningEnd != nil {
+				err = callbacks.OnReasoningEnd(part.ID, content)
 			}
 		case fantasy.StreamPartTypeToolInputStart:
 			if part.ProviderExecuted {
@@ -83,8 +70,12 @@ func readModelStream(stream fantasy.StreamResponse, callbacks StreamCallbacks, a
 		return harness.ModelCompleted{}, err
 	}
 	return harness.ModelCompleted{
-		Message: harness.AssistantMessage{Text: text.String(), Calls: tools.calls()},
-		Usage:   fantasyUsage(finish.Usage),
+		Message: harness.AssistantMessage{
+			Text:      text.String(),
+			Reasoning: reasoning.blocks(),
+			Calls:     tools.calls(),
+		},
+		Usage: fantasyUsage(finish.Usage),
 	}, nil
 }
 

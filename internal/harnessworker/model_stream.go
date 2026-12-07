@@ -174,6 +174,11 @@ func (s *workerModelStream) commit(facts codesessions.HarnessModelFacts, transit
 		Compact:             compact,
 		PreCompactionTokens: preCompactionTokens,
 	}
+	if len(transition.Messages) > 0 {
+		if assistant, ok := transition.Messages[0].(cloudharness.AssistantMessage); ok {
+			final.Reasoning = assistant.Reasoning
+		}
+	}
 	switch work := transition.Pending.(type) {
 	case nil:
 		final.Next = codesessions.HarnessModelDone

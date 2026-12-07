@@ -41,6 +41,29 @@ func newMessageImageHTTPClient() *http.Client {
 }
 
 func (s *Service) downloadMessageImage(ctx context.Context, source string) (io.ReadCloser, string, error) {
+	return downloadMessageImageWithClient(ctx, s.attachmentHTTP, s.attachmentMaxBytes, source)
+}
+
+func DownloadMessageImage(ctx context.Context, client *http.Client, maxBytes int64, source string) ([]byte, string, error) {
+	if client == nil {
+		client = newMessageImageHTTPClient()
+	}
+	body, mediaType, err := downloadMessageImageWithClient(ctx, client, maxBytes, source)
+	if err != nil {
+		return nil, "", err
+	}
+	defer body.Close()
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, "", err
+	}
+	if !messagemedia.ContentMatches(mediaType, data) {
+		return nil, "", errMessageImageRejected
+	}
+	return data, mediaType, nil
+}
+
+func downloadMessageImageWithClient(ctx context.Context, client *http.Client, maxBytes int64, source string) (io.ReadCloser, string, error) {
 	target, err := url.Parse(source)
 	if err != nil || !messageImageURLAllowed(target) {
 		return nil, "", errMessageImageRejected
@@ -50,7 +73,7 @@ func (s *Service) downloadMessageImage(ctx context.Context, source string) (io.R
 		return nil, "", errMessageImageRejected
 	}
 	request.Header.Set("Accept", "image/png, image/jpeg, image/webp, image/gif")
-	response, err := s.attachmentHTTP.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		if failure, ok := errors.AsType[*url.Error](err); ok {
 			err = failure.Err
@@ -69,12 +92,12 @@ func (s *Service) downloadMessageImage(ctx context.Context, source string) (io.R
 	if response.StatusCode == http.StatusRequestTimeout || response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
 		return nil, "", fmt.Errorf("download message image: HTTP %d", response.StatusCode)
 	}
-	if response.StatusCode != http.StatusOK || (s.attachmentMaxBytes > 0 && response.ContentLength > s.attachmentMaxBytes) {
+	if response.StatusCode != http.StatusOK || (maxBytes > 0 && response.ContentLength > maxBytes) {
 		return nil, "", errMessageImageRejected
 	}
 	var body io.Reader = response.Body
-	if s.attachmentMaxBytes > 0 {
-		body = http.MaxBytesReader(nil, response.Body, s.attachmentMaxBytes)
+	if maxBytes > 0 {
+		body = http.MaxBytesReader(nil, response.Body, maxBytes)
 	}
 	reader := bufio.NewReader(body)
 	head, err := reader.Peek(512)

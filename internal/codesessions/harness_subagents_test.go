@@ -48,3 +48,32 @@ func TestHarnessSubagentPresetValidation(t *testing.T) {
 		t.Fatalf("could not resolve configured specialist without description: %+v, %q, %v", delegation, failure, err)
 	}
 }
+
+func TestHarnessSubagentDelegationPreservesPromptWhitespace(t *testing.T) {
+	handler := &Handler{}
+	config := &RuntimeSubagentConfig{Agents: []RuntimeSubagentDefinition{
+		{Name: "Research", AgentSnapshot: json.RawMessage(`{"name":"Research"}`)},
+	}}
+	rawPrompt := "Run step 1.\nReport TRACE-DONE\n"
+	delegation, failure, err := handler.buildHarnessDelegation(t.Context(), db.CodeSession{}, config, "subagent", harnessDelegationArgs{
+		Preset: "Research",
+		Prompt: rawPrompt,
+	})
+	if err != nil || failure != "" || delegation.Prompt != rawPrompt {
+		t.Fatalf("subagent prompt = %q, failure=%q, err=%v, want %q", delegation.Prompt, failure, err, rawPrompt)
+	}
+	rawMessage := "Follow up\n"
+	delegation, failure, err = handler.buildHarnessDelegation(t.Context(), db.CodeSession{}, config, "send_message", harnessDelegationArgs{
+		AgentID: "sthr_child",
+		Message: rawMessage,
+	})
+	if err != nil || failure != "" || delegation.Prompt != rawMessage {
+		t.Fatalf("send_message prompt = %q, failure=%q, err=%v, want %q", delegation.Prompt, failure, err, rawMessage)
+	}
+	if _, failure, err := handler.buildHarnessDelegation(t.Context(), db.CodeSession{}, config, "subagent", harnessDelegationArgs{
+		Preset: "Research",
+		Prompt: "   \n\t  ",
+	}); err != nil || failure == "" {
+		t.Fatalf("whitespace-only prompt was accepted: %q, %v", failure, err)
+	}
+}

@@ -12,6 +12,7 @@ import (
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
+	"charm.land/fantasy/providers/openai"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/fantasyadapter"
@@ -88,6 +89,10 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
+	history, err = w.resolveHistoryMedia(ctx, claim.Lease.Ref.WorkspaceUUID, history)
+	if err != nil {
+		return err
+	}
 	return w.runModelStream(ctx, claim, token, model, available, history, inputs, pendingInjected)
 }
 
@@ -123,19 +128,21 @@ func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, del
 		}
 		return continuation.stepInputs(threadID), continuation.ToolCount, nil
 	}
-	input, err := delivery.stepInput(claim.InputEventUUID)
+	input, err := w.loadTurnStepInput(ctx, claim, delivery)
 	return []cloudharness.StepInput{input}, 0, err
 }
 
 const (
-	defaultMaxOutputTokens = 16 * 1024
-	defaultContextWindow   = 262_144
+	defaultMaxOutputTokens           = 16 * 1024
+	defaultContextWindow             = 262_144
+	anthropicInterleavedThinkingBeta = "interleaved-thinking-2025-05-14"
 )
 
 type modelConfig struct {
 	id              string
 	apiBackend      string
 	prompt          string
+	effort          string
 	maxOutputTokens int64
 	contextWindow   int64
 }
@@ -144,6 +151,10 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 	modelID, prompt, err := codesessions.HarnessModelConfiguration(claim, rootSnapshot)
 	if err != nil {
 		return modelConfig{}, err
+	}
+	effort, err := codesessions.HarnessModelEffort(claim, rootSnapshot)
+	if err != nil {
+		return modelConfig{}, fmt.Errorf("resolve harness model effort: %w", err)
 	}
 	selected, err := catalog.Lookup(modelID)
 	if err != nil {
@@ -157,6 +168,7 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 		id:              selected.QualifiedModelID(),
 		apiBackend:      apiBackend,
 		prompt:          prompt,
+		effort:          effort,
 		maxOutputTokens: defaultMaxOutputTokens,
 		contextWindow:   defaultContextWindow,
 	}
@@ -173,6 +185,9 @@ func (w *Worker) languageModel(ctx context.Context, turnID, token, purpose strin
 	headers := map[string]string{sessioncontract.HarnessTurnHeader: turnID}
 	if purpose != "" {
 		headers["X-OMA-Model-Purpose"] = purpose
+	}
+	if purpose == "" && config.apiBackend != llmproviders.ChatCompletions && config.effort != "" {
+		headers["anthropic-beta"] = anthropicInterleavedThinkingBeta
 	}
 	provider, err := w.modelProvider(config.apiBackend, token, headers, client)
 	if err != nil {
@@ -223,8 +238,28 @@ func (w *Worker) model(ctx context.Context, turnID, token string, config modelCo
 	if err != nil {
 		return nil, "", err
 	}
-	return fantasyadapter.NewModel(model, tools).
+	adapter := fantasyadapter.NewModel(model, tools).
 		WithSystemPrompt(config.prompt).
 		WithRuntimeReminder(reminder).
-		WithMaxOutputTokens(&config.maxOutputTokens), reminder, nil
+		WithMaxOutputTokens(&config.maxOutputTokens)
+	if options := modelProviderOptions(config); options != nil {
+		adapter = adapter.WithProviderOptions(options)
+	}
+	return adapter, reminder, nil
+}
+
+func modelProviderOptions(config modelConfig) fantasy.ProviderOptions {
+	if config.effort == "" {
+		return nil
+	}
+	if config.apiBackend == llmproviders.ChatCompletions {
+		effort := openai.ReasoningEffort(config.effort)
+		return openaicompat.NewProviderOptions(&openaicompat.ProviderOptions{
+			ReasoningEffort: &effort,
+		})
+	}
+	effort := anthropic.Effort(config.effort)
+	return anthropic.NewProviderOptions(&anthropic.ProviderOptions{
+		Effort: &effort,
+	})
 }

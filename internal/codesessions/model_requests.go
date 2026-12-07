@@ -16,6 +16,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
+	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
@@ -64,6 +65,7 @@ type ModelRequestResult struct {
 	UpstreamRequestID          string
 	ErrorType                  string
 	harnessNext                HarnessModelNext
+	harnessReasoning           []harness.ReasoningBlock
 	harnessInjectedMessages    []harness.MessageWithID
 	harnessCompact             bool
 	harnessPreCompactionTokens int64
@@ -86,8 +88,9 @@ type ModelRequestMessage struct {
 }
 
 type ModelRequestContent struct {
-	Type string  `json:"type"`
-	Text *string `json:"text,omitempty"`
+	Type   string               `json:"type"`
+	Text   *string              `json:"text,omitempty"`
+	Source *messagemedia.Source `json:"source,omitempty"`
 }
 
 type modelRequestEvent struct {
@@ -553,7 +556,7 @@ func modelRequestBilling(calculator *billing.Calculator, model string, usage Mod
 }
 
 func harnessAssistantMessage(result ModelRequestResult) harness.AssistantMessage {
-	var completion harness.AssistantMessage
+	completion := harness.AssistantMessage{Reasoning: slices.Clone(result.harnessReasoning)}
 	separator := "\n"
 	if len(result.ToolUses) > 0 {
 		completion.Calls = make([]harness.ToolCall, 0, len(result.ToolUses))

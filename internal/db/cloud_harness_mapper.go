@@ -76,6 +76,7 @@ type harnessToolRow struct {
 	Decision           string     `db:"decision"`
 	DenyMessage        string     `db:"deny_message"`
 	Result             *string    `db:"result_text"`
+	ResultMedia        *string    `db:"result_media"`
 	Failed             bool       `db:"result_failed"`
 	SubagentThreadUUID *string    `db:"subagent_thread_uuid"`
 	Pool               string     `db:"pool"`
@@ -169,6 +170,7 @@ type harnessToolResultParams struct {
 	Ref      HarnessTurnRef
 	ToolUUID string
 	Text     string
+	Media    *string
 	Failed   bool
 }
 

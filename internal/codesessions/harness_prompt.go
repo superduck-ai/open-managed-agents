@@ -80,6 +80,60 @@ func HarnessModelConfiguration(claim db.HarnessTurnClaim, rootSnapshot json.RawM
 	return model, prompt, nil
 }
 
+func HarnessModelEffort(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage) (string, error) {
+	if claim.Subagent != nil && len(claim.Subagent.AgentSnapshot) > 0 {
+		effort, hasModel, err := snapshotModelEffort(claim.Subagent.AgentSnapshot)
+		if err != nil {
+			return "", err
+		}
+		if hasModel {
+			return effort, nil
+		}
+	}
+	effort, _, err := snapshotModelEffort(rootSnapshot)
+	return effort, err
+}
+
+func snapshotModelEffort(raw json.RawMessage) (string, bool, error) {
+	if len(raw) == 0 {
+		return "", false, nil
+	}
+	var snapshot struct {
+		Model json.RawMessage `json:"model"`
+	}
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		return "", false, err
+	}
+	if len(snapshot.Model) == 0 || string(snapshot.Model) == "null" {
+		return "", false, nil
+	}
+	var modelID string
+	if json.Unmarshal(snapshot.Model, &modelID) == nil {
+		return "", modelID != "", nil
+	}
+	var model struct {
+		ID     string          `json:"id"`
+		Effort json.RawMessage `json:"effort"`
+	}
+	if err := json.Unmarshal(snapshot.Model, &model); err != nil {
+		return "", false, err
+	}
+	if len(model.Effort) == 0 || string(model.Effort) == "null" {
+		return "", model.ID != "", nil
+	}
+	var effort string
+	if json.Unmarshal(model.Effort, &effort) == nil {
+		return effort, model.ID != "" || effort != "", nil
+	}
+	var effortObject struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(model.Effort, &effortObject); err != nil {
+		return "", false, err
+	}
+	return effortObject.Type, model.ID != "" || effortObject.Type != "", nil
+}
+
 func HarnessTimeReminder(now time.Time) (string, error) {
 	beijing := now.In(time.FixedZone("Asia/Shanghai", 8*60*60))
 	data := struct{ Timestamp string }{Timestamp: beijing.Format(time.RFC3339) + "[" + beijing.Location().String() + "]"}

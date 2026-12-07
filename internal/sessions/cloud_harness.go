@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -30,19 +31,31 @@ func validateHarnessInputs(session db.Session, events []db.SessionEvent) error {
 		return nil
 	}
 	for _, event := range events {
-		if len(event.Payload) > sessioncontract.HarnessInputMaxBytes {
-			return errors.New("cloud harness accepts input events up to 512 KiB")
-		}
 		var err error
 		switch event.EventType {
 		case "user.message":
-			_, err = sessioncontract.ParseHarnessUserInput(event.Payload)
+			input, parseErr := sessioncontract.ParseHarnessUserInput(event.Payload)
+			if parseErr != nil {
+				return parseErr
+			}
+			if input.HasImages() {
+				if len(event.Payload) > sessioncontract.HarnessImageInputMaxBytes {
+					return errors.New("cloud harness accepts image input events up to 4 MiB")
+				}
+			} else if len(event.Payload) > sessioncontract.HarnessInputMaxBytes {
+				return errors.New("cloud harness accepts input events up to 512 KiB")
+			}
 		case "user.interrupt", "user.tool_confirmation":
-			continue
+			if len(event.Payload) > sessioncontract.HarnessInputMaxBytes {
+				return errors.New("cloud harness accepts input events up to 512 KiB")
+			}
 		case "user.custom_tool_result":
+			if len(event.Payload) > sessioncontract.HarnessInputMaxBytes {
+				return errors.New("cloud harness accepts input events up to 512 KiB")
+			}
 			_, err = sessioncontract.ParseHarnessChoiceResponse(event.Payload)
 		default:
-			return errors.New("cloud harness accepts text messages, interrupts, tool confirmations, and answers to pending questions")
+			return errors.New("cloud harness accepts text or image messages, interrupts, tool confirmations, and answers to pending questions")
 		}
 		if err != nil {
 			return err
@@ -121,6 +134,7 @@ func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurn
 		return nil, err
 	}
 	completion.UserText = inputMessage.Text
+	completion.UserBlocks = codesessions.HarnessUserBlocks(inputMessage.Blocks)
 	return &completion, nil
 }
 

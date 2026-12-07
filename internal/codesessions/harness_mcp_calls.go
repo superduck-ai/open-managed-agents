@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
+	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
@@ -100,8 +101,8 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 		}
 	}
 	result := FormatHarnessMCPResult(call.State, nil, "")
-	if call.ResultText != "" || call.State == db.HarnessMCPCallStateSucceeded || call.State == db.HarnessMCPCallStateFailed {
-		result = sessioncontract.HarnessToolResult{Text: call.ResultText, Failed: call.ResultFailed}
+	if call.ResultText != "" || len(call.ResultMedia) > 0 || call.State == db.HarnessMCPCallStateSucceeded || call.State == db.HarnessMCPCallStateFailed {
+		result = sessioncontract.HarnessToolResult{Text: call.ResultText, Media: call.ResultMedia, Failed: call.ResultFailed}
 	}
 	payload, err := marshalHarnessToolResultPayload(code.ExternalID, threadExternalID, inspection.Tool, result)
 	if err != nil {
@@ -150,19 +151,26 @@ func FormatHarnessMCPResult(state string, rawJSON json.RawMessage, errMsg string
 		return sessioncontract.HarnessToolResult{Text: "(no output)"}
 	}
 	var output struct {
-		Content           []ModelRequestContent `json:"content"`
-		StructuredContent json.RawMessage       `json:"structuredContent"`
-		IsError           bool                  `json:"isError"`
+		Content           []harnessRawContentBlock `json:"content"`
+		StructuredContent json.RawMessage          `json:"structuredContent"`
+		IsError           bool                     `json:"isError"`
 	}
 	if err := json.Unmarshal(rawJSON, &output); err != nil {
 		return sessioncontract.HarnessToolResult{Text: "The MCP tool result could not be read. Verify external state before repeating operations with side effects.", Failed: true}
 	}
 	var text strings.Builder
+	var media []sessioncontract.HarnessToolMedia
 	hasText := false
 	for _, block := range output.Content {
 		switch block.Type {
-		case "image", "audio", "resource", "resource_link":
+		case "audio", "resource", "resource_link":
 			return sessioncontract.HarnessToolResult{Text: "MCP tool returned unsupported non-text content. The remote call completed and was not retried.", Failed: true}
+		case messagemedia.BlockImage:
+			image, ok := extractHarnessImageBlock(block)
+			if !ok {
+				return sessioncontract.HarnessToolResult{Text: "MCP tool returned an invalid or unsupported image. The remote call completed and was not retried.", Failed: true}
+			}
+			media = append(media, image)
 		case "text":
 			if block.Text == nil {
 				continue
@@ -175,19 +183,19 @@ func FormatHarnessMCPResult(state string, rawJSON json.RawMessage, errMsg string
 		}
 	}
 	value := text.String()
-	if !hasText && len(output.StructuredContent) > 0 && string(output.StructuredContent) != "null" {
+	if !hasText && len(media) == 0 && len(output.StructuredContent) > 0 && string(output.StructuredContent) != "null" {
 		value = string(output.StructuredContent)
 	}
 	value = strings.ReplaceAll(value, "\x00", "")
 	failed := state != db.HarnessMCPCallStateSucceeded || output.IsError
-	if value == "" && !hasText {
+	if value == "" && !hasText && len(media) == 0 {
 		if failed {
 			value = cmp.Or(strings.ReplaceAll(errMsg, "\x00", ""), "The MCP tool failed.")
 		} else {
 			value = "(no output)"
 		}
 	}
-	return sessioncontract.HarnessToolResult{Text: truncateHarnessMCPOutput(value), Failed: failed}
+	return sessioncontract.HarnessToolResult{Text: truncateHarnessMCPOutput(value), Media: media, Failed: failed}
 }
 
 func truncateHarnessMCPOutput(value string) string {
@@ -255,7 +263,7 @@ func marshalHarnessMCPToolResultPayload(codeSessionID, threadID string, tool db.
 		Type:          "agent.mcp_tool_result",
 		MCPToolUseID:  maevents.ToolUseEventID(codeSessionID, tool.CallID, threadID),
 		OwnerThreadID: threadID,
-		Content:       []ModelRequestContent{{Type: "text", Text: &result.Text}},
+		Content:       harnessToolResultContent(result),
 		IsError:       result.Failed,
 	})
 }

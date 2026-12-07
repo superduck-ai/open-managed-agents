@@ -166,7 +166,7 @@ sequenceDiagram
 
 - **Streamable HTTP（唯一传输）**：`internal/mcpclient` 基于官方 `github.com/modelcontextprotocol/go-sdk/mcp` 的 `StreamableClientTransport`（`MaxRetries: -1`、`DisableStandaloneSSE: true`、`CheckRedirect -> http.ErrUseLastResponse`），关闭客户端反向能力（空 `&mcp.ClientCapabilities{}`），进度通知经零落盘 Core NATS `.delta` 转发。
 - **结算格式与截断**：
-  - Worker 在写入 `mcp_result_text` 前统一调用 `codesessions.FormatHarnessMCPResult`：提取文本或 `structuredContent`、剔除 `\x00`、拒绝 `image`/`audio`/`resource`/`resource_link` 非文本内容、对超 `HarnessToolResultMaxBytes`（64 KiB）或 100,000 字符的文本按 UTF-8 边界截断并标注 `[Tool result truncated]`；结果天然有界，无需中转对象存储（MinIO / `event_payload_blobs`）。
+  - Worker 在写入 `mcp_result_text` / `mcp_result_media` 前统一调用 `codesessions.FormatHarnessMCPResult`：提取文本或 `structuredContent`、校验并保留合法的 `image` 内容块（PNG/JPEG/GIF/WebP，魔数匹配且受 `HarnessToolMediaMaxBytes` 约束）、剔除 `\x00`、拒绝 `audio`/`resource`/`resource_link` 等不支持的非文本内容、对超 `HarnessToolResultMaxBytes`（64 KiB）或 100,000 字符的文本按 UTF-8 边界截断并标注 `[Tool result truncated]`。
   - `oma_harness_tool_events` 消费者构造公开 `agent.mcp_tool_result`（字段为 `mcp_tool_use_id`），在 `auth_failed` / `connection_failed` 时同步发布 `session.error`，并在 `CompleteHarnessMCPToolCall` 同事务将对应 `harness_mcp_catalogs` 标为失败以便下回合自动重连。
 
 ## 测试与验收覆盖

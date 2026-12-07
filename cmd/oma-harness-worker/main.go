@@ -20,6 +20,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpworker"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
+	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
 func main() {
@@ -73,7 +74,16 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("bind harness input consumer: %w", err)
 	}
-	worker := harnessworker.New(database, queue, baseURL, logger.With("component", "harness_worker", "pid", os.Getpid()))
+	storageClient, err := storage.New(cfg.Storage)
+	if err != nil {
+		return fmt.Errorf("create object storage client: %w", err)
+	}
+	objectStore, err := storageClient.ForBucket(cfg.Storage.S3.Bucket)
+	if err != nil {
+		return fmt.Errorf("bind object storage bucket: %w", err)
+	}
+	worker := harnessworker.New(database, queue, baseURL, logger.With("component", "harness_worker", "pid", os.Getpid())).
+		WithObjectStore(objectStore)
 	worker.SetStatusTracker(tracker)
 	if *serve {
 		return serveUnifiedWorker(ctx, cfg, database, queue, baseURL, worker, tracker, *instance, *wait, *timeout, *drainTimeout, logger)

@@ -28,8 +28,19 @@ type UserMessageSource struct {
 	Entries    []SkillCatalogEntry `json:"entries,omitempty"`
 }
 
+type UserContentBlock struct {
+	Type       string `json:"type"`
+	Text       string `json:"text,omitempty"`
+	SourceType string `json:"source_type,omitempty"`
+	MediaType  string `json:"media_type,omitempty"`
+	Data       string `json:"data,omitempty"`
+	FileID     string `json:"file_id,omitempty"`
+	URL        string `json:"url,omitempty"`
+}
+
 type UserMessage struct {
 	Text   string
+	Blocks []UserContentBlock
 	Source *UserMessageSource
 }
 
@@ -41,9 +52,23 @@ type SubagentResultReady struct{}
 
 type ResumeThread struct{}
 
+type ReasoningResponsesData struct {
+	ItemID           string   `json:"item_id,omitempty"`
+	EncryptedContent *string  `json:"encrypted_content,omitempty"`
+	Summary          []string `json:"summary,omitempty"`
+}
+
+type ReasoningBlock struct {
+	Text          string                  `json:"text,omitempty"`
+	Signature     string                  `json:"signature,omitempty"`
+	RedactedData  string                  `json:"redacted_data,omitempty"`
+	ResponsesData *ReasoningResponsesData `json:"responses_data,omitempty"`
+}
+
 type AssistantMessage struct {
-	Text  string
-	Calls []ToolCall
+	Text      string
+	Reasoning []ReasoningBlock
+	Calls     []ToolCall
 }
 
 type ToolCall struct {
@@ -52,10 +77,16 @@ type ToolCall struct {
 	Arguments string     `json:"arguments"`
 }
 
+type ToolMedia struct {
+	MediaType string `json:"media_type"`
+	Data      string `json:"data,omitempty"`
+}
+
 type ToolResult struct {
-	CallID ToolCallID `json:"call_id"`
-	Text   string     `json:"text"`
-	Failed bool       `json:"failed"`
+	CallID ToolCallID  `json:"call_id"`
+	Text   string      `json:"text"`
+	Media  []ToolMedia `json:"media,omitempty"`
+	Failed bool        `json:"failed"`
 }
 
 type Approval struct {

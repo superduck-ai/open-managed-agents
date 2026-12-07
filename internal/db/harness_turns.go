@@ -14,10 +14,11 @@ const (
 )
 
 type HarnessTurnMessage struct {
-	Text            string          `json:"text,omitempty"`
-	Metadata        json.RawMessage `json:"metadata,omitempty"`
-	PayloadBlobUUID *string         `json:"payload_blob_uuid,omitempty"`
-	LegacyEvent     json.RawMessage `json:"legacy_event,omitempty"`
+	Text            string                                    `json:"text,omitempty"`
+	Blocks          []sessioncontract.HarnessUserContentBlock `json:"blocks,omitempty"`
+	Metadata        json.RawMessage                           `json:"metadata,omitempty"`
+	PayloadBlobUUID *string                                   `json:"payload_blob_uuid,omitempty"`
+	LegacyEvent     json.RawMessage                           `json:"legacy_event,omitempty"`
 }
 
 type HarnessTurn struct {
@@ -51,7 +52,7 @@ func enqueueHarnessTurnTx(ctx context.Context, mapper HarnessTurnMapper, session
 		if err != nil {
 			return err
 		}
-		message.Text, message.Metadata = input.Text, input.Metadata
+		message.Text, message.Blocks, message.Metadata = input.Text, input.Blocks, input.Metadata
 	}
 	raw, err := json.Marshal(message)
 	if err != nil {

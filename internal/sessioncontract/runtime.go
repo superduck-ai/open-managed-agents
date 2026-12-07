@@ -5,6 +5,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+
+	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 )
 
 const CloudHarnessRuntime = "cloud_harness"
@@ -12,7 +14,9 @@ const HarnessTurnHeader = "X-Oma-Harness-Turn"
 const HarnessModelStreamHeader = "X-Oma-Harness-Model-Stream"
 const HarnessModelFactsComment = ": oma-harness-model-facts "
 const HarnessInputMaxBytes = 512 << 10
+const HarnessImageInputMaxBytes = 4 << 20
 const HarnessToolResultMaxBytes = 64 << 10
+const HarnessToolMediaMaxBytes = 5 << 20
 
 const HarnessAskUserQuestion = "AskUserQuestion"
 const HarnessSkillTool = "skill"
@@ -39,14 +43,37 @@ func HarnessToolPool(name string) string {
 	}
 }
 
+type HarnessToolMedia struct {
+	MediaType string `json:"media_type"`
+	Data      string `json:"data,omitempty"`
+}
+
 type HarnessToolResult struct {
-	Text   string `json:"text"`
-	Failed bool   `json:"failed"`
+	Text   string             `json:"text"`
+	Media  []HarnessToolMedia `json:"media,omitempty"`
+	Failed bool               `json:"failed"`
+}
+
+type HarnessUserContentBlock struct {
+	Type       string `json:"type"`
+	Text       string `json:"text,omitempty"`
+	SourceType string `json:"source_type,omitempty"`
+	MediaType  string `json:"media_type,omitempty"`
+	Data       string `json:"data,omitempty"`
+	FileID     string `json:"file_id,omitempty"`
+	URL        string `json:"url,omitempty"`
 }
 
 type HarnessUserInput struct {
 	Text     string
+	Blocks   []HarnessUserContentBlock
 	Metadata json.RawMessage
+}
+
+func (u HarnessUserInput) HasImages() bool {
+	return slices.ContainsFunc(u.Blocks, func(block HarnessUserContentBlock) bool {
+		return block.Type == messagemedia.BlockImage
+	})
 }
 
 type HarnessChoiceOption struct {
@@ -116,7 +143,8 @@ func ParseHarnessChoiceResponse(payload json.RawMessage) (HarnessChoiceResponse,
 
 func ParseHarnessUserInput(payload json.RawMessage) (HarnessUserInput, error) {
 	var input struct {
-		Metadata json.RawMessage `json:"metadata"`
+		Content  []json.RawMessage `json:"content"`
+		Metadata json.RawMessage   `json:"metadata"`
 	}
 	if err := json.Unmarshal(payload, &input); err != nil {
 		return HarnessUserInput{}, err
@@ -124,11 +152,52 @@ func ParseHarnessUserInput(payload json.RawMessage) (HarnessUserInput, error) {
 	if string(input.Metadata) == "null" {
 		input.Metadata = nil
 	}
-	text, err := harnessInputText(payload, false)
-	if err != nil {
-		return HarnessUserInput{}, err
+	var text strings.Builder
+	blocks := make([]HarnessUserContentBlock, 0, len(input.Content))
+	hasImage := false
+	for _, raw := range input.Content {
+		var header struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(raw, &header); err != nil {
+			return HarnessUserInput{}, err
+		}
+		switch header.Type {
+		case "text":
+			if text.Len() != 0 {
+				text.WriteByte('\n')
+			}
+			text.WriteString(header.Text)
+			blocks = append(blocks, HarnessUserContentBlock{Type: "text", Text: header.Text})
+		case messagemedia.BlockImage:
+			block, err := messagemedia.ParseBlock(raw)
+			if err != nil {
+				return HarnessUserInput{}, err
+			}
+			if err := messagemedia.ValidateInline(block); err != nil {
+				return HarnessUserInput{}, err
+			}
+			hasImage = true
+			blocks = append(blocks, HarnessUserContentBlock{
+				Type:       messagemedia.BlockImage,
+				SourceType: block.Source.Type,
+				MediaType:  block.Source.MediaType,
+				Data:       block.Source.Data,
+				FileID:     block.Source.FileID,
+				URL:        block.Source.URL,
+			})
+		default:
+			return HarnessUserInput{}, errors.New("cloud harness supports text and image blocks only")
+		}
 	}
-	return HarnessUserInput{Text: text, Metadata: input.Metadata}, nil
+	if text.Len() == 0 && !hasImage {
+		return HarnessUserInput{}, errors.New("cloud harness requires nonempty text or image content")
+	}
+	if !hasImage {
+		blocks = nil
+	}
+	return HarnessUserInput{Text: text.String(), Blocks: blocks, Metadata: input.Metadata}, nil
 }
 
 func harnessInputText(payload json.RawMessage, allowEmpty bool) (string, error) {

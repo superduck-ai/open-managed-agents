@@ -56,9 +56,18 @@ func TestHarnessSandboxOutcome(t *testing.T) {
 	if !lost.Failed || lost.Text == "" {
 		t.Fatalf("lost call has no error: %+v", lost)
 	}
-	image := harnessSandboxResult(db.SandboxToolCall{State: "succeeded", Result: json.RawMessage(`{"content":[{"type":"image"}]}`)})
-	if !image.Failed {
-		t.Fatalf("image result passed as text: %+v", image)
+	const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	invalidImage := harnessSandboxResult(db.SandboxToolCall{State: "succeeded", Result: json.RawMessage(`{"content":[{"type":"image"}]}`)})
+	if !invalidImage.Failed {
+		t.Fatalf("invalid image result passed as text: %+v", invalidImage)
+	}
+	validImage := harnessSandboxResult(db.SandboxToolCall{State: "succeeded", Result: json.RawMessage(`{"content":[{"type":"image","data":"` + tinyPNG + `","mimeType":"image/png"}]}`)})
+	if validImage.Failed || len(validImage.Media) != 1 || validImage.Media[0].MediaType != "image/png" || validImage.Media[0].Data != tinyPNG {
+		t.Fatalf("valid image result = %+v", validImage)
+	}
+	payload, err := marshalHarnessToolResultPayload("cs_1", "root", db.HarnessTool{UUID: "tool-1", CallID: "call-1", Name: "Read"}, validImage)
+	if err != nil || !strings.Contains(string(payload), `"type":"image"`) || !strings.Contains(string(payload), `"media_type":"image/png"`) {
+		t.Fatalf("marshalHarnessToolResultPayload(image) = (%s, %v)", payload, err)
 	}
 	success := harnessSandboxResult(db.SandboxToolCall{State: "succeeded", Result: json.RawMessage(`{"content":[{"type":"text","text":"hello"}]}`)})
 	if success.Failed || success.Text != "hello" {

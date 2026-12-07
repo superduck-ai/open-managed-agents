@@ -120,9 +120,20 @@ func TestFormatHarnessMCPResultAndMarshalPayload(t *testing.T) {
 		t.Fatalf("unexpected structuredContent result: %+v", structured)
 	}
 
-	nonText := FormatHarnessMCPResult(db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"image","data":"AAAA"}]}`), "")
+	nonText := FormatHarnessMCPResult(db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"audio","data":"AAAA"}]}`), "")
 	if !nonText.Failed || !strings.Contains(nonText.Text, "unsupported non-text content") {
 		t.Fatalf("expected non-text rejection, got %+v", nonText)
+	}
+
+	const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	validImage := FormatHarnessMCPResult(db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"text","text":"caption"},{"type":"image","data":"`+tinyPNG+`","mimeType":"image/png"}]}`), "")
+	if validImage.Failed || validImage.Text != "caption" || len(validImage.Media) != 1 || validImage.Media[0].MediaType != "image/png" || validImage.Media[0].Data != tinyPNG {
+		t.Fatalf("expected valid image accepted, got %+v", validImage)
+	}
+
+	invalidImage := FormatHarnessMCPResult(db.HarnessMCPCallStateSucceeded, json.RawMessage(`{"content":[{"type":"image","data":"AAAA"}]}`), "")
+	if !invalidImage.Failed || !strings.Contains(invalidImage.Text, "invalid or unsupported image") {
+		t.Fatalf("expected invalid image rejection, got %+v", invalidImage)
 	}
 
 	notForwarded := FormatHarnessMCPResult(db.HarnessMCPCallStateFailed, nil, "MCP tool call was not executed: tunnel offline")

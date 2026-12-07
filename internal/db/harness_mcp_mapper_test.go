@@ -79,9 +79,9 @@ func TestHarnessMCPToolCallMapperBindings(t *testing.T) {
 		statement: harnessMCPMapperCompleteToolCallStatement,
 		bound:     buildHarnessMCPMapperCompleteToolCall(yourbatis.DialectPostgres, harnessMCPCompleteParams{ToolUUID: "tool-1", State: HarnessMCPCallStateSucceeded, ResultText: "ok"}),
 		wantID:    "HarnessMCPMapper.CompleteToolCall", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames:          []string{"params.State", "params.ResultText", "params.ResultFailed", "params.ToolUUID"},
-		wantSensitiveArgumentNames: []string{"params.ResultText"},
-		wantSQLFragments:           []string{"UPDATE harness_tool_calls", "mcp_state = 'running'"},
+		wantArgumentNames:          []string{"params.State", "params.ResultText", "params.ResultMedia", "params.ResultFailed", "params.ToolUUID"},
+		wantSensitiveArgumentNames: []string{"params.ResultText", "params.ResultMedia"},
+		wantSQLFragments:           []string{"UPDATE harness_tool_calls", "mcp_result_media = $3", "mcp_state = 'running'"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessMCPMapperFindToolCallByUUIDStatement,

@@ -204,14 +204,9 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 			UpdatedAt:             now,
 		},
 	}
-	events, err := normalizeSessionInitialEvents(&input.Session, body.InitialEvents, now)
+	events, prepared, err := h.prepareCreateInitialEvents(r, principal, &input.Session, body.InitialEvents, now)
 	if err != nil {
-		return db.Session{}, invalidRequest(err)
-	}
-	attachTraceContext(r, events)
-	prepared, err := h.eventPayloads.PreparePublic(r.Context(), principal.OrganizationUUID, principal.WorkspaceUUID, events)
-	if err != nil {
-		return db.Session{}, internalError("Could not prepare initial events", err)
+		return db.Session{}, err
 	}
 	created, _, _, work, persisted, err := h.db.CreateSessionWithEvents(r.Context(), input, prepared, h.enqueueTitle)
 	if err != nil {
@@ -227,6 +222,22 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 		return db.Session{}, err
 	}
 	return created, nil
+}
+
+func (h *Handler) prepareCreateInitialEvents(r *http.Request, principal auth.Principal, session *db.Session, raw json.RawMessage, now time.Time) ([]db.SessionEvent, []db.SessionEvent, error) {
+	events, err := normalizeSessionInitialEvents(session, raw, now)
+	if err != nil {
+		return nil, nil, invalidRequest(err)
+	}
+	if err := h.validateMessageFileSources(r.Context(), *session, events); err != nil {
+		return nil, nil, err
+	}
+	attachTraceContext(r, events)
+	prepared, err := h.eventPayloads.PreparePublic(r.Context(), principal.OrganizationUUID, principal.WorkspaceUUID, events)
+	if err != nil {
+		return nil, nil, internalError("Could not prepare initial events", err)
+	}
+	return events, prepared, nil
 }
 
 func (h *Handler) initialWorkState(runtime string) string {

@@ -125,7 +125,7 @@ export type ProviderPresetCatalog = {
 };
 
 export function listModelCapabilities(orgUuid: string) {
-  return consoleApi<{ models: ModelCapability[] }>(
+  return consoleApi<{ models: ModelCapability[]; models_by_host?: Record<string, ModelCapability[]> }>(
     `/api/console/organizations/${encodeURIComponent(orgUuid)}/llm_model_capabilities`,
   );
 }

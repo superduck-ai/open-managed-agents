@@ -80,8 +80,12 @@ flowchart LR
 | `sources.<source>.fetched_at` | 此来源最近一次成功获取时间 |
 | `sources.<source>.revision` | 规范化后价格内容摘要，不包含获取时间 |
 | `sources.<source>.models` | 原始完整模型 ID 到价格条目的映射 |
+| `sources.openrouter.model_inputs` | 可选。OpenRouter 完整模型 ID 对应的文本和图片输入能力，不参与价格摘要。 |
+| `narrows_model_capacities` | 可选。鲸云模型 ID 对应的 OpenRouter 模型 ID、所选端点和容量对 |
 | 每个条目的 `price.version`、`price.rates`、`price.overrides` | 条目内容版本、规范化单价及有序条件规则 |
 | 每个条目的来源信息 | 来源模型、原币种、必要汇率及原始 pricing 字段 |
+
+写实例在目录加载或价格刷新后，后台以两份价格目录的匹配结果查询 OpenRouter 端点并更新 `narrows_model_capacities`。端点请求不阻塞价格刷新。容量与价格使用同一快照文件和原子发布入口，只读实例沿用现有文件重载。容量字段不参与价格摘要与计费。在发布或重载价格快照时构建只读容量索引，读取时复用索引。已持久化容量的模型 ID 与当前匹配不同，或容量对未通过端点预算校验时，仅保留当前模型列表里有效的输入类型。查找和优先级见[模型能力目录](model-capabilities-catalog.md#鲸云容量兜底)。
 
 单价使用十进制字符串，保持现有每百万 Token 单位和有理数结算。明确的 `0` 是免费，缺字段和来源 `-1` 是未知。保留缓存读、通用写入、5 分钟写入、1 小时写入和条件价格，不把目录压缩成仅输入、输出两个浮点数。官方目录入口见 [OpenRouter 模型 API](https://openrouter.ai/docs/api/api-reference/models/list-all-models-and-their-properties)。
 

@@ -2,7 +2,6 @@ package llmproviders
 
 import (
 	"net/http"
-	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
@@ -46,38 +45,52 @@ type RuntimeModel struct {
 }
 
 func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]RuntimeModel, error) {
+	count := 0
 	for _, provider := range c.providers {
 		if !ValidBackend(provider.APIBackend) {
 			return nil, ErrBackendMismatch
 		}
+		count += len(provider.Models)
 	}
-	ids := c.ModelIDs()
-	for _, id := range slices.Clone(ids) {
-		if selected, err := c.Lookup(id); err == nil {
-			ids = append(ids, selected.UpstreamModelID)
-		}
-	}
-	models := make(map[string]RuntimeModel)
-	resolved := make(map[[2]string]RuntimeModel)
-	for _, id := range ids {
-		selected, err := c.Lookup(id)
-		if err != nil {
+	models := make(map[string]RuntimeModel, 2*count)
+	aliases := make(map[string]string, count)
+	views := make(map[string]modelcaps.ProviderView)
+	for _, provider := range c.providers {
+		if len(provider.Models) == 0 {
 			continue
 		}
-		key := [2]string{selected.Provider.Slug, selected.UpstreamModelID}
-		runtime, ok := resolved[key]
+		view, ok := views[provider.BaseURL]
 		if !ok {
-			index := slices.IndexFunc(selected.Provider.Models, func(model db.LLMModel) bool { return model.ID == selected.UpstreamModelID })
-			model := withCatalogCapabilities(selected.Provider.Models[index], capabilities)
-			runtime = RuntimeModel{LLMModel: model, APIBackend: selected.Provider.APIBackend}
-			resolved[key] = runtime
+			view = capabilities.ForProvider(provider.BaseURL)
+			views[provider.BaseURL] = view
 		}
-		models[id] = runtime
+		seen := make(map[string]bool, len(provider.Models))
+		for _, model := range provider.Models {
+			if model.ID == "" || seen[model.ID] {
+				continue
+			}
+			seen[model.ID] = true
+			runtime := RuntimeModel{LLMModel: withCatalogCapabilities(model, view), APIBackend: provider.APIBackend}
+			qualified := QualifiedModelID(provider.Slug, model.ID)
+			if _, exists := models[qualified]; !exists {
+				models[qualified] = runtime
+			}
+			if _, exists := aliases[model.ID]; exists {
+				aliases[model.ID] = ""
+			} else {
+				aliases[model.ID] = qualified
+			}
+		}
+	}
+	for id, ref := range aliases {
+		if _, qualified := models[id]; !qualified && ref != "" {
+			models[id] = models[ref]
+		}
 	}
 	return models, nil
 }
 
-func withCatalogCapabilities(model db.LLMModel, capabilities *modelcaps.Store) db.LLMModel {
+func withCatalogCapabilities(model db.LLMModel, capabilities modelcaps.ProviderView) db.LLMModel {
 	recommended, ok := capabilities.Lookup(model.ID)
 	if !ok {
 		return model

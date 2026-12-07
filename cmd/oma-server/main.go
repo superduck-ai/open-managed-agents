@@ -119,6 +119,7 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	prices, stopPrices := startPricing(ctx, cfg, logger)
 	defer stopPrices()
+	modelCapabilities.UseNarrowsCapacities(prices.NarrowsCapacities)
 	redisClient, err := redisclient.Open(ctx, cfg.Redis.URL)
 	if err != nil {
 		return fmt.Errorf("open redis client: %w", err)

@@ -6,6 +6,7 @@ import { FieldError } from '../../shared/ui/field';
 import { toast } from '../../shared/ui/sonner';
 import type {
   APIBackend,
+  LLMModel,
   LLMProvider,
   LLMProviderInput,
   ModelCapability,
@@ -13,13 +14,14 @@ import type {
   LLMProviderPreset,
 } from './api';
 import { modelCapabilityIndex } from './model-capabilities';
-import { ProviderModelsEditor, newModelDraft, type ProviderModelDraft } from './ProviderModelsEditor';
+import { ProviderModelsEditor, type ProviderModelDraft } from './ProviderModelsEditor';
 import { ProviderConnectionFields, ProviderAPIKeyField } from './ProviderConnectionFields';
 import { readableError } from './catalog';
 
 import {
   providerForm,
   providerFormInput,
+  providerModelDraft,
   providerBaseURL,
   type ProviderForm,
   type ProviderFieldErrors,
@@ -46,8 +48,10 @@ export function ProviderFormDialog({
   presetError,
   onReloadPresets,
   modelCapabilities,
+  modelCapabilitiesByHost,
 }: {
   modelCapabilities?: ModelCapability[];
+  modelCapabilitiesByHost?: Record<string, ModelCapability[]>;
   presetCatalog?: ProviderPresetCatalog;
   presetError?: string;
   onReloadPresets?: () => void;
@@ -61,24 +65,26 @@ export function ProviderFormDialog({
     apiKey: string,
     apiBackend: APIBackend,
     provider?: LLMProvider,
-  ) => Promise<string[]>;
+  ) => Promise<LLMModel[]>;
 }) {
   const { msg } = useI18n();
   const [open, setOpen] = useState(true);
   const [mode, setMode] = useState(onReloadPresets ? 'preset' : 'custom');
   const [presetId, setPresetId] = useState('');
   const [advanced, setAdvanced] = useState(false);
-  const [candidates, setCandidates] = useState<string[] | null>(null);
+  const [candidates, setCandidates] = useState<LLMModel[] | null>(null);
   const discoveryVersion = useRef(0);
   const wasSelecting = useRef(false);
   const drafts = useRef<Record<string, ProviderDraft>>({});
   const busy = isPending;
   const presetMode = mode === 'preset' && !provider;
-  const capabilities = useMemo(() => modelCapabilityIndex(modelCapabilities), [modelCapabilities]);
-
   const [form, setForm] = useState<ProviderForm>(() => ({
     ...providerForm(provider),
   }));
+  const capabilities = useMemo(
+    () => modelCapabilityIndex(modelCapabilities, modelCapabilitiesByHost, form.baseUrl),
+    [modelCapabilities, modelCapabilitiesByHost, form.baseUrl],
+  );
   const [formError, setFormError] = useState('');
   const [fieldErrors, setFieldErrors] = useState<ProviderFieldErrors>({});
   const [validationAttempt, setValidationAttempt] = useState(0);
@@ -132,15 +138,15 @@ export function ProviderFormDialog({
     setFormError('');
     setDiscovering(true);
     try {
-      const modelIds = await onDiscoverModels(baseUrl, apiKey, form.apiBackend, provider ?? undefined);
+      const discovered = await onDiscoverModels(baseUrl, apiKey, form.apiBackend, provider ?? undefined);
       if (version !== discoveryVersion.current) return;
-      if (modelIds.length === 0) {
+      if (discovered.length === 0) {
         toast.info(msg('llmModels.discoverEmpty', 'The provider returned no models. You can add model IDs later.'), {
           id: 'llm-models-discover',
         });
         return;
       }
-      setCandidates(modelIds);
+      setCandidates(discovered);
     } catch (error) {
       if (version === discoveryVersion.current) toast.error(readableError(error, msg), { id: 'llm-models-discover' });
     } finally {
@@ -275,10 +281,12 @@ export function ProviderFormDialog({
                       selection={
                         candidates ? (
                           <ModelDiscoveryDialog
-                            models={candidates}
+                            models={candidates.map((model) => model.id)}
                             onClose={() => setCandidates(null)}
                             onAccept={(ids) => {
-                              setForm((current) => ({ ...current, models: mergeModels(current.models, ids) }));
+                              const selected = new Set(ids);
+                              const models = candidates.filter((model) => selected.has(model.id));
+                              setForm((current) => ({ ...current, models: mergeModels(current.models, models) }));
                               setCandidates(null);
                             }}
                           />
@@ -311,10 +319,10 @@ export function ProviderFormDialog({
   );
 }
 
-function mergeModels(existing: ProviderModelDraft[], discovered: string[]) {
+function mergeModels(existing: ProviderModelDraft[], discovered: LLMModel[]) {
   const models = existing.filter((model) => model.id !== '');
   const known = new Set(models.map((model) => model.id));
-  return [...models, ...discovered.filter((id) => !known.has(id)).map((id) => newModelDraft(id))];
+  return [...models, ...discovered.filter((model) => !known.has(model.id)).map(providerModelDraft)];
 }
 
 function ProviderCreationFields({

@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"math/big"
+	"slices"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
@@ -36,8 +37,11 @@ type sourcePrice struct {
 func Parse(body []byte) ([]CatalogPrice, error) {
 	var data struct {
 		Data []struct {
-			ID      string         `json:"id"`
-			Pricing jsontext.Value `json:"pricing"`
+			ID           string         `json:"id"`
+			Pricing      jsontext.Value `json:"pricing"`
+			Architecture struct {
+				InputModalities []string `json:"input_modalities"`
+			} `json:"architecture"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &data); err != nil {
@@ -65,7 +69,8 @@ func Parse(body []byte) ([]CatalogPrice, error) {
 			}
 			price.Overrides = append(price.Overrides, billing.PriceOverride{MinPromptTokens: o.MinPromptTokens, UTCStart: o.UTCStart, UTCEnd: o.UTCEnd, UTCDays: o.UTCDays, Rates: rates})
 		}
-		result = append(result, CatalogPrice{Model: model.ID, Price: price, Original: model.Pricing})
+		inputs := modelInputs{Text: slices.Contains(model.Architecture.InputModalities, "text"), Image: slices.Contains(model.Architecture.InputModalities, "image")}
+		result = append(result, CatalogPrice{Model: model.ID, Price: price, Original: model.Pricing, inputs: inputs})
 	}
 	if len(result) == 0 {
 		return nil, errors.New("OpenRouter 返回空价格目录")

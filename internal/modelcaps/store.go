@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 )
 
 const (
@@ -26,11 +27,12 @@ type snapshot struct {
 }
 
 type Store struct {
-	path    string
-	logger  *slog.Logger
-	current atomic.Pointer[snapshot]
-	mu      sync.Mutex
-	digest  [sha256.Size]byte
+	path              string
+	logger            *slog.Logger
+	current           atomic.Pointer[snapshot]
+	mu                sync.Mutex
+	digest            [sha256.Size]byte
+	narrowsCapacities func() pricing.CapacitySnapshot
 }
 
 func NewStore(path string, logger *slog.Logger) (*Store, error) {
@@ -46,14 +48,7 @@ func NewStore(path string, logger *slog.Logger) (*Store, error) {
 }
 
 func (s *Store) Lookup(modelID string) (Capabilities, bool) {
-	if s == nil {
-		return Capabilities{}, false
-	}
-	capabilities, ok := s.current.Load().index[modelID]
-	if !ok {
-		return Capabilities{}, false
-	}
-	return capabilities.clone(), true
+	return s.providerView(false).Lookup(modelID)
 }
 
 func (s *Store) Models() []Model {

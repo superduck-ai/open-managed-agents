@@ -6,8 +6,19 @@ const DEFAULT_CONTEXT_WINDOW = 262144;
 const DEFAULT_MAX_OUTPUT_TOKENS = 32768;
 const DEFAULT_INPUT_MODALITIES: InputModality[] = ['text'];
 
-export function modelCapabilityIndex(models: ModelCapability[] | undefined): ModelCapabilityIndex {
-  return new Map((models ?? []).map((model) => [model.id, model]));
+export function modelCapabilityIndex(
+  models: ModelCapability[] | undefined,
+  modelsByHost?: Record<string, ModelCapability[]>,
+  baseUrl = '',
+): ModelCapabilityIndex {
+  const index = new Map((models ?? []).map((model) => [model.id, model]));
+  if (modelsByHost && URL.canParse(baseUrl)) {
+    const endpoint = new URL(baseUrl);
+    if (endpoint.protocol === 'https:') {
+      for (const model of modelsByHost[endpoint.hostname] ?? []) index.set(model.id, model);
+    }
+  }
+  return index;
 }
 
 export function recommendedCapabilities(

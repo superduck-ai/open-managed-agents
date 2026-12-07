@@ -8,7 +8,8 @@ import (
 )
 
 type llmModelCapabilitiesResponse struct {
-	Models []modelcaps.Model `json:"models"`
+	Models       []modelcaps.Model            `json:"models"`
+	ModelsByHost map[string][]modelcaps.Model `json:"models_by_host,omitempty"`
 }
 
 func registerConsoleLLMModelCapabilities(r chi.Router, capabilities *modelcaps.Store) {
@@ -16,6 +17,10 @@ func registerConsoleLLMModelCapabilities(r chi.Router, capabilities *modelcaps.S
 		if _, ok := visibleOrgUUID(w, r); !ok {
 			return
 		}
-		writeJSON(w, http.StatusOK, llmModelCapabilitiesResponse{Models: capabilities.Models()})
+		response := llmModelCapabilitiesResponse{Models: capabilities.Models()}
+		if models := capabilities.NarrowsModels(); len(models) != 0 {
+			response.ModelsByHost = map[string][]modelcaps.Model{modelcaps.NarrowsHost: models}
+		}
+		writeJSON(w, http.StatusOK, response)
 	})
 }

@@ -21,33 +21,39 @@ type CatalogPrice struct {
 	Model    string             `json:"model"`
 	Price    billing.ModelPrice `json:"price"`
 	Original jsontext.Value     `json:"original"`
+	inputs   modelInputs
 }
 
 type sourceSnapshot struct {
-	FetchedAt time.Time               `json:"fetched_at"`
-	Revision  string                  `json:"revision"`
-	Models    map[string]CatalogPrice `json:"models"`
+	FetchedAt   time.Time               `json:"fetched_at"`
+	Revision    string                  `json:"revision"`
+	Models      map[string]CatalogPrice `json:"models"`
+	ModelInputs map[string]modelInputs  `json:"model_inputs,omitzero"`
 }
 
 type fileSnapshot struct {
-	SchemaVersion int                       `json:"schema_version"`
-	Sources       map[string]sourceSnapshot `json:"sources"`
+	SchemaVersion          int                       `json:"schema_version"`
+	Sources                map[string]sourceSnapshot `json:"sources"`
+	NarrowsModelCapacities map[string]ModelCapacity  `json:"narrows_model_capacities,omitempty"`
 }
 
 type snapshot struct {
-	file    fileSnapshot
-	indexes map[string]map[string]billing.ModelPrice
+	file              fileSnapshot
+	indexes           map[string]map[string]billing.ModelPrice
+	narrowsTargets    map[string]string
+	narrowsCapacities CapacitySnapshot
 }
 
 type Store struct {
-	config  config.PricingConfig
-	logger  *slog.Logger
-	current atomic.Pointer[snapshot]
-	writeMu sync.Mutex
+	config          config.PricingConfig
+	logger          *slog.Logger
+	current         atomic.Pointer[snapshot]
+	writeMu         sync.Mutex
+	capacityUpdates chan struct{}
 }
 
 func NewStore(cfg config.PricingConfig, logger *slog.Logger) *Store {
-	s := &Store{config: cfg, logger: logging.LoggerOrDefault(logger)}
+	s := &Store{config: cfg, logger: logging.LoggerOrDefault(logger), capacityUpdates: make(chan struct{}, 1)}
 	s.current.Store(&snapshot{file: fileSnapshot{SchemaVersion: 1, Sources: map[string]sourceSnapshot{}}, indexes: map[string]map[string]billing.ModelPrice{}})
 	return s
 }
@@ -74,13 +80,20 @@ func (s *Store) Replace(source string, entries []CatalogPrice) error {
 		return errors.New("价格目录为空")
 	}
 	models := make(map[string]CatalogPrice, len(entries))
+	var inputs map[string]modelInputs
+	if source == "openrouter" {
+		inputs = make(map[string]modelInputs)
+	}
 	for _, entry := range entries {
 		if _, exists := models[entry.Model]; exists {
 			return errors.New("价格目录模型重复")
 		}
 		models[entry.Model] = entry
+		if inputs != nil && entry.inputs != (modelInputs{}) {
+			inputs[entry.Model] = entry.inputs
+		}
 	}
-	next := sourceSnapshot{FetchedAt: time.Now().UTC(), Models: models}
+	next := sourceSnapshot{FetchedAt: time.Now().UTC(), Models: models, ModelInputs: inputs}
 	data, err := json.Marshal(models, json.Deterministic(true))
 	if err != nil {
 		return err
@@ -91,7 +104,15 @@ func (s *Store) Replace(source string, entries []CatalogPrice) error {
 	file := s.current.Load().file
 	file.Sources = maps.Clone(file.Sources)
 	file.Sources[source] = next
-	data, err = json.Marshal(file, json.Deterministic(true))
+	if err := s.publish(file); err != nil {
+		return err
+	}
+	s.notifyCapacityRefresh()
+	return nil
+}
+
+func (s *Store) publish(file fileSnapshot) error {
+	data, err := json.Marshal(file, json.Deterministic(true))
 	if err != nil {
 		return err
 	}
@@ -127,6 +148,7 @@ func decodeSnapshot(data []byte) (*snapshot, error) {
 		}
 		result.indexes[source] = index
 	}
+	result.indexNarrowsCapacities()
 	return result, nil
 }
 

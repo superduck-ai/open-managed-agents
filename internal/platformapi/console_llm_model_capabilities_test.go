@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 )
 
 func TestLLMModelCapabilitiesRequireVisibleOrganization(t *testing.T) {
@@ -26,10 +27,18 @@ func TestLLMModelCapabilitiesListMergedCatalog(t *testing.T) {
 		t.Fatalf("status = %d", response.Code)
 	}
 	var body struct {
-		Models []modelcaps.Model `json:"models"`
+		Models       []modelcaps.Model            `json:"models"`
+		ModelsByHost map[string][]modelcaps.Model `json:"models_by_host"`
 	}
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
+	}
+	if len(body.Models) != 1 || len(body.ModelsByHost) != 1 {
+		t.Fatalf("目录作用域无效: %+v", body)
+	}
+	scoped := body.ModelsByHost[modelcaps.NarrowsHost]
+	if len(scoped) != 2 || scoped[0].ID != "flash-0731" || scoped[0].MaxOutputTokens == nil || *scoped[0].MaxOutputTokens != 393216 || scoped[1].MaxOutputTokens == nil || *scoped[1].MaxOutputTokens != 131072 {
+		t.Fatalf("鲸云容量应补齐且人工目录优先: %+v", scoped)
 	}
 	for _, model := range body.Models {
 		if model.ID == "glm-5.3" && *model.MaxOutputTokens == 131072 {
@@ -49,6 +58,12 @@ func serveModelCapabilities(t *testing.T, principalOrganization string) *httptes
 	if err != nil {
 		t.Fatal(err)
 	}
+	capabilities.UseNarrowsCapacities(func() pricing.CapacitySnapshot {
+		return pricing.NewCapacitySnapshot(map[string]pricing.ModelCapacity{
+			"flash-0731": {ContextWindow: 1048576, MaxOutputTokens: 393216},
+			"glm-5.3":    {ContextWindow: 1048576, MaxOutputTokens: 393216},
+		})
+	})
 	router := chi.NewRouter()
 	router.Route("/organizations/{orgUuid}", func(r chi.Router) {
 		registerConsoleLLMModelCapabilities(r, capabilities)

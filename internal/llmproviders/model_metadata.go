@@ -5,14 +5,44 @@ import (
 	"unicode/utf8"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
+
+func ApplyNewModelDefaults(models, existing db.LLMModels, view modelcaps.ProviderView) db.LLMModels {
+	known := make(map[string]bool, len(existing))
+	for _, model := range existing {
+		known[model.ID] = true
+	}
+	for i := range models {
+		model := &models[i]
+		if known[model.ID] {
+			continue
+		}
+		defaults, ok := view.Lookup(model.ID)
+		if !ok {
+			continue
+		}
+		if model.ContextWindow == nil && defaults.ContextWindow != nil &&
+			(model.MaxOutputTokens == nil || *model.MaxOutputTokens < *defaults.ContextWindow) {
+			model.ContextWindow = defaults.ContextWindow
+		}
+		if model.MaxOutputTokens == nil && defaults.MaxOutputTokens != nil &&
+			model.ContextWindow != nil && *defaults.MaxOutputTokens < *model.ContextWindow {
+			model.MaxOutputTokens = defaults.MaxOutputTokens
+		}
+		if model.InputModalities == nil {
+			model.InputModalities = defaults.InputModalities
+		}
+	}
+	return models
+}
 
 func ValidateModelMetadata(model db.LLMModel) error {
 	if utf8.RuneCountInString(model.Name) > 100 {
 		return ErrModelNameInvalid
 	}
 	for _, value := range []*int{model.ContextWindow, model.MaxOutputTokens} {
-		if value != nil && (*value <= 0 || *value > 9007199254740991) {
+		if value != nil && !validModelTokenLimit(*value) {
 			return ErrModelCapacityInvalid
 		}
 	}
@@ -35,4 +65,8 @@ func ValidateModelMetadata(model db.LLMModel) error {
 		}
 	}
 	return nil
+}
+
+func validModelTokenLimit(value int) bool {
+	return value > 0 && value <= 9007199254740991
 }

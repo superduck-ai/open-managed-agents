@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
 
@@ -52,13 +52,18 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	return w.runCompactionStream(ctx, claim, modelCfg, history)
 }
 
-func (w *Worker) compactionModel(ctx context.Context, config modelConfig, client *http.Client) (*fantasyadapter.FantasyModel, error) {
+func (w *Worker) compactionModel(ctx context.Context, threadID cloudharness.ThreadID, config modelConfig, client *http.Client) (*fantasyadapter.FantasyModel, error) {
+	prompt, err := w.assemblePrompt(ctx, threadID, config, true)
+	if err != nil {
+		return nil, err
+	}
 	model, err := w.languageModel(ctx, "compaction", config, client)
 	if err != nil {
 		return nil, err
 	}
 	return fantasyadapter.NewModel(model, nil).
-		WithSystemPrompt(config.prompt).
+		WithSystemPrompt(prompt.System).
+		WithRuntimeReminder(prompt.RuntimeReminder).
 		WithMaxOutputTokens(&config.maxOutputTokens).
 		WithAllowMaxTokens(true), nil
 }
@@ -70,7 +75,8 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 	}
 	defer direct.closeIfUnfinished(ctx)
 
-	model, err := w.compactionModel(ctx, config, direct.client)
+	threadID := cloudharness.ThreadID(claim.Lease.Ref.EffectiveThreadUUID())
+	model, err := w.compactionModel(ctx, threadID, config, direct.client)
 	if err != nil {
 		return err
 	}
@@ -110,13 +116,6 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 		return fmt.Errorf("harness compaction stream: %w", err)
 	}
 	return nil
-}
-
-func stepUsedTokens(facts codesessions.ModelRequestUsage, stream *cloudharness.Usage, estimatedInput, estimatedOutput int64) int64 {
-	if usage := usageFromModelFacts(facts); usage != nil {
-		return cloudharness.StepContextTokens(usage, estimatedInput, estimatedOutput)
-	}
-	return cloudharness.StepContextTokens(stream, estimatedInput, estimatedOutput)
 }
 
 func usageFromModelFacts(usage codesessions.ModelRequestUsage) *cloudharness.Usage {

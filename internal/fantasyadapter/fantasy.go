@@ -109,6 +109,17 @@ func (m *FantasyModel) WithAllowMaxTokens(allow bool) *FantasyModel {
 	return &model
 }
 
+func (m *FantasyModel) CompletePrompt(ctx context.Context, req harness.ModelRequest) (harness.ModelCompleted, error) {
+	configured := m
+	if req.Prompt.System != "" {
+		configured = configured.WithSystemPrompt(req.Prompt.System)
+	}
+	if req.Prompt.RuntimeReminder != "" {
+		configured = configured.WithRuntimeReminder(req.Prompt.RuntimeReminder)
+	}
+	return configured.Complete(ctx, req.History)
+}
+
 func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) (harness.ModelCompleted, error) {
 	prompt := make(fantasy.Prompt, 0, len(history)+2)
 	if m.systemPrompt != "" {

@@ -101,8 +101,10 @@ type StepOutcome interface {
 type Skipped struct{}
 
 type Completed struct {
-	Usage         *Usage
-	ContextWindow uint
+	Usage               *Usage
+	ContextWindow       uint
+	RequestCompaction   bool
+	PreCompactionTokens int64
 }
 
 func (Skipped) stepOutcome()   {}
@@ -364,7 +366,7 @@ func (t *threadExecution) completeModel(ctx context.Context, pending Work, notif
 	if !waiting {
 		return Skipped{}, pending, nil
 	}
-	result, err := t.runModel(ctx, notify)
+	result, postModel, err := t.runModel(ctx, notify)
 	if err != nil {
 		return nil, nil, fmt.Errorf("complete model work: %w", err)
 	}
@@ -373,29 +375,76 @@ func (t *threadExecution) completeModel(ctx context.Context, pending Work, notif
 		return nil, nil, err
 	}
 	notify(t.id, AgentEvent{Kind: CompletionFinished, Usage: result.Usage})
-	return Completed{Usage: result.Usage, ContextWindow: result.ContextWindow}, next, nil
+	return Completed{
+		Usage:               result.Usage,
+		ContextWindow:       result.ContextWindow,
+		RequestCompaction:   postModel.RequestCompaction,
+		PreCompactionTokens: postModel.PreCompactionTokens,
+	}, next, nil
 }
 
-func (t *threadExecution) runModel(ctx context.Context, notify func(ThreadID, AgentEvent)) (ModelCompleted, error) {
+func (t *threadExecution) runModel(ctx context.Context, notify func(ThreadID, AgentEvent)) (ModelCompleted, PostModelDecision, error) {
 	if t.system.task != nil {
 		if t.system.task.CompleteModel == nil || t.system.task.CommitModel == nil {
-			return ModelCompleted{}, errors.New("claimed model task requires completion and commit")
+			return ModelCompleted{}, PostModelDecision{}, errors.New("claimed model task requires completion and commit")
 		}
 		notify(t.id, AgentEvent{Kind: CompletionStarted})
-		return t.system.task.CompleteModel(ctx)
+		result, err := t.system.task.CompleteModel(ctx)
+		return result, PostModelDecision{}, err
 	}
 	if t.system.model == nil {
-		return ModelCompleted{}, errors.New("model is required for pending completion")
+		return ModelCompleted{}, PostModelDecision{}, errors.New("model is required for pending completion")
 	}
 	history, _, _, err := t.system.memory.LoadHistoryWithAncestors(ctx, t.id)
 	if err != nil {
-		return ModelCompleted{}, err
+		return ModelCompleted{}, PostModelDecision{}, err
 	}
 	for _, message := range t.buffered {
 		history = append(history, message.Message)
 	}
+	if t.system.pipeline == nil {
+		notify(t.id, AgentEvent{Kind: CompletionStarted})
+		result, err := t.system.model.Complete(ctx, history)
+		return result, PostModelDecision{}, err
+	}
+	preStep, err := t.system.pipeline.PrepareStep(ctx, PrepareStepInput{
+		ThreadID: t.id,
+		Inputs:   t.inputs,
+		History:  history,
+	})
+	if err != nil {
+		return ModelCompleted{}, PostModelDecision{}, err
+	}
+	history = preStep.History
+	for _, injected := range preStep.InjectedMessages {
+		if t.isProcessed(injected.ID) {
+			continue
+		}
+		t.stageMessages([]Message{injected.Message}, injected.ID)
+		if injected.ID != "" {
+			t.seen[injected.ID] = struct{}{}
+		}
+		history = append(history, injected.Message)
+	}
 	notify(t.id, AgentEvent{Kind: CompletionStarted})
-	return t.system.model.Complete(ctx, history)
+	outcome, err := t.system.pipeline.ExecuteModel(ctx, ModelExecutionInput{
+		ThreadID: t.id,
+		Prompt:   preStep.Prompt,
+		History:  history,
+	}, func(runCtx context.Context, req ModelRequest) (ModelAttemptResult, error) {
+		var completed ModelCompleted
+		var callErr error
+		if promptModel, ok := t.system.model.(PromptModel); ok {
+			completed, callErr = promptModel.CompletePrompt(runCtx, req)
+		} else {
+			completed, callErr = t.system.model.Complete(runCtx, req.History)
+		}
+		return ModelAttemptResult{Completed: completed}, callErr
+	})
+	if err != nil {
+		return ModelCompleted{}, PostModelDecision{}, err
+	}
+	return outcome.Completed, outcome.PostModel, nil
 }
 
 func (t *threadExecution) commitModel(ctx context.Context, work ModelWork, message AssistantMessage) (Work, error) {

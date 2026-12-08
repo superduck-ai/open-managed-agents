@@ -149,6 +149,9 @@ func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, 
 		CodeSessionExternalID:   claim.CodeSession.ExternalID,
 		SelectedModel:           config.selected,
 		OnStart: func(ctx context.Context, qualifiedModelID string) (*codesessions.ModelRequest, error) {
+			if run.session != nil {
+				return run.session.Request(), nil
+			}
 			started, err := w.turnStarter.StartModelTurn(ctx, claim, qualifiedModelID, compaction)
 			if err != nil {
 				return nil, err

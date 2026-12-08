@@ -9,16 +9,15 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/openai"
 	"charm.land/fantasy/providers/openaicompat"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -72,25 +71,6 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 			history = append(history, message)
 		}
 	}
-	injected, err := w.prepareSkillInjections(ctx, session, claim, token, history, summaryUpTo, inputs)
-	if err != nil {
-		return err
-	}
-	if mcpResolved {
-		injected = append(injected, prepareMCPInstructionInjections(claim, history, inputs, mcpInstructions)...)
-	}
-	var pendingInjected []codesessions.HarnessInjectedMessage
-	for _, item := range injected {
-		present, err := loaded.HasMessageID(ctx, conversation, threadID, item.ID)
-		if err != nil {
-			return err
-		}
-		if !present {
-			injMsg := cloudharness.UserMessage{Text: item.Text, Source: item.Source}
-			history = append(history, injMsg)
-			pendingInjected = append(pendingInjected, item)
-		}
-	}
 	catalog, err := llmproviders.LoadCatalog(ctx, w.database, claim.Lease.Ref.OrganizationUUID)
 	if err != nil {
 		return fmt.Errorf("load harness model catalog: %w", err)
@@ -99,11 +79,52 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
+	pipeline, err := w.stepPipeline()
+	if err != nil {
+		return err
+	}
+	stepCtx := withStepScope(ctx, stepScope{
+		session:         session,
+		claim:           claim,
+		token:           token,
+		model:           model,
+		summaryUpTo:     summaryUpTo,
+		mcpResolved:     mcpResolved,
+		mcpInstructions: mcpInstructions,
+	})
+	preStep, err := pipeline.PrepareStep(stepCtx, cloudharness.PrepareStepInput{
+		ThreadID: threadID,
+		PromptInput: cloudharness.PromptAssembleInput{
+			ThreadID: threadID,
+			ModelID:  model.id,
+		},
+		Inputs:  inputs,
+		History: history,
+	})
+	if err != nil {
+		return err
+	}
+	history = preStep.History
+	var pendingInjected []codesessions.HarnessInjectedMessage
+	for _, item := range preStep.InjectedMessages {
+		present, err := loaded.HasMessageID(ctx, conversation, threadID, item.ID)
+		if err != nil {
+			return err
+		}
+		if !present {
+			history = append(history, item.Message)
+			pendingInjected = append(pendingInjected, codesessions.HarnessInjectedMessage{
+				ID:     item.ID,
+				Text:   item.Message.Text,
+				Source: item.Message.Source,
+			})
+		}
+	}
 	resolvedHistory, err := w.resolveHistoryMedia(ctx, claim.Lease.Ref.WorkspaceUUID, history)
 	if err != nil {
 		return err
 	}
-	_, committed, err := w.runModelStreamWithResult(ctx, claim, model, available, resolvedHistory, inputs, pendingInjected)
+	_, committed, err := w.runModelStreamWithPrompt(stepCtx, claim, model, preStep.Prompt, available, resolvedHistory, preStep.Inputs, pendingInjected)
 	if err != nil {
 		return err
 	}
@@ -254,22 +275,30 @@ func chatCompletionsBaseURL(apiURL string) (string, error) {
 }
 
 func (w *Worker) model(ctx context.Context, config modelConfig, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, string, error) {
+	prompt, err := w.assemblePrompt(ctx, "", config, false)
+	if err != nil {
+		return nil, "", err
+	}
+	adapter, err := w.modelWithPrompt(ctx, config, prompt, tools, client)
+	if err != nil {
+		return nil, "", err
+	}
+	return adapter, prompt.RuntimeReminder, nil
+}
+
+func (w *Worker) modelWithPrompt(ctx context.Context, config modelConfig, prompt cloudharness.AssembledPrompt, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, error) {
 	model, err := w.languageModel(ctx, "", config, client)
 	if err != nil {
-		return nil, "", err
-	}
-	reminder, err := codesessions.HarnessTimeReminder(time.Now())
-	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	adapter := fantasyadapter.NewModel(model, tools).
-		WithSystemPrompt(config.prompt).
-		WithRuntimeReminder(reminder).
+		WithSystemPrompt(prompt.System).
+		WithRuntimeReminder(prompt.RuntimeReminder).
 		WithMaxOutputTokens(&config.maxOutputTokens)
 	if options := modelProviderOptions(config); options != nil {
 		adapter = adapter.WithProviderOptions(options)
 	}
-	return adapter, reminder, nil
+	return adapter, nil
 }
 
 func modelProviderOptions(config modelConfig) fantasy.ProviderOptions {

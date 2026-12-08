@@ -30,12 +30,13 @@ type ThreadStepOutcome struct {
 }
 
 type AgentSystem struct {
-	stepMu sync.Mutex
-	memory *MemoryStore
-	model  Model
-	tools  ToolExecutor
-	sender InputSender
-	task   *ClaimedTask
+	stepMu   sync.Mutex
+	memory   *MemoryStore
+	model    Model
+	tools    ToolExecutor
+	sender   InputSender
+	task     *ClaimedTask
+	pipeline *StepPipeline
 }
 
 func NewAgentSystem(store *MemoryStore, model Model, tools ToolExecutor, sender InputSender) *AgentSystem {
@@ -44,6 +45,11 @@ func NewAgentSystem(store *MemoryStore, model Model, tools ToolExecutor, sender 
 
 func NewClaimedAgentSystem(task ClaimedTask) *AgentSystem {
 	return &AgentSystem{task: &task}
+}
+
+func (s *AgentSystem) WithStepPipeline(pipeline *StepPipeline) *AgentSystem {
+	s.pipeline = pipeline
+	return s
 }
 
 func (s *AgentSystem) Sender() InputSender {

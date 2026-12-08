@@ -356,3 +356,30 @@ func TestFantasyModelMapsMultimodalUserAndToolMedia(t *testing.T) {
 		t.Fatalf("tool output = %#v, want ToolResultOutputContentMedia", toolPart.Output)
 	}
 }
+
+func TestFantasyModelCompletePromptAppliesAssembledPrompt(t *testing.T) {
+	model := &stepTestModel{parts: []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "ok"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop},
+	}}
+	var promptModel harness.PromptModel = NewModel(model, nil)
+	_, err := promptModel.CompletePrompt(t.Context(), harness.ModelRequest{
+		Prompt: harness.AssembledPrompt{
+			System:          "assembled system",
+			RuntimeReminder: "assembled reminder",
+		},
+		History: []harness.Message{harness.UserMessage{Text: "hello"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(model.calls) != 1 || len(model.calls[0].Prompt) != 3 {
+		t.Fatalf("unexpected calls: %+v", model.calls)
+	}
+	if part, ok := model.calls[0].Prompt[0].Content[0].(fantasy.TextPart); !ok || part.Text != "assembled system" {
+		t.Fatalf("system part = %#v", model.calls[0].Prompt[0])
+	}
+	if part, ok := model.calls[0].Prompt[2].Content[0].(fantasy.TextPart); !ok || part.Text != "assembled reminder" {
+		t.Fatalf("reminder part = %#v", model.calls[0].Prompt[2])
+	}
+}

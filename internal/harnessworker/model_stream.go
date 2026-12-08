@@ -11,9 +11,9 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 )
 
 type workerModelBlock struct {
@@ -33,6 +33,7 @@ type workerModelStream struct {
 	blocks    map[int]*workerModelBlock
 	keys      map[workerBlockKey]*workerModelBlock
 	textOrder []int
+	emitted   bool
 }
 
 func (s *workerModelStream) observe(kind, id, delta string) error {
@@ -73,6 +74,7 @@ func (s *workerModelStream) observe(kind, id, delta string) error {
 	if s.emit == nil {
 		return nil
 	}
+	s.emitted = true
 	return s.emit(frame)
 }
 
@@ -183,70 +185,78 @@ func (w *Worker) runModelStreamWithResult(
 	inputs []cloudharness.StepInput,
 	injected []codesessions.HarnessInjectedMessage,
 ) (cloudharness.AssistantMessage, bool, error) {
+	threadID := cloudharness.ThreadID(claim.Lease.Ref.EffectiveThreadUUID())
+	prompt, err := w.assemblePrompt(ctx, threadID, config, false)
+	if err != nil {
+		return cloudharness.AssistantMessage{}, false, err
+	}
+	return w.runModelStreamWithPrompt(ctx, claim, config, prompt, tools, history, inputs, injected)
+}
+
+func (w *Worker) runModelStreamWithPrompt(
+	ctx context.Context,
+	claim db.HarnessTurnClaim,
+	config modelConfig,
+	prompt cloudharness.AssembledPrompt,
+	tools []fantasy.Tool,
+	history []cloudharness.Message,
+	inputs []cloudharness.StepInput,
+	injected []codesessions.HarnessInjectedMessage,
+) (cloudharness.AssistantMessage, bool, error) {
+	pipeline, err := w.stepPipeline()
+	if err != nil {
+		return cloudharness.AssistantMessage{}, false, err
+	}
 	direct, err := w.beginDirectCall(claim, config, false)
 	if err != nil {
 		return cloudharness.AssistantMessage{}, false, err
 	}
 	defer direct.closeIfUnfinished(ctx)
 
-	model, reminder, err := w.model(ctx, config, tools, direct.client)
-	if err != nil {
-		return cloudharness.AssistantMessage{}, false, err
-	}
-	stream := workerModelStream{
-		emit: func(frame codesessions.HarnessModelFrame) error {
-			return direct.applyFrame(ctx, frame)
-		},
-	}
-	model = model.WithStreamCallbacks(fantasyadapter.StreamCallbacks{
-		OnTextDelta: func(id, text string) error {
-			return stream.observe(codesessions.HarnessTextDelta, id, text)
-		},
-		OnReasoningStart: func(id string, _ fantasy.ReasoningContent) error {
-			return stream.observe(codesessions.HarnessThinkingStart, id, "")
-		},
-		OnReasoningEnd: func(id string, _ fantasy.ReasoningContent) error {
-			return stream.observe(codesessions.HarnessThinkingEnd, id, "")
-		},
-	})
-
+	threadID := cloudharness.ThreadID(claim.Lease.Ref.EffectiveThreadUUID())
+	var stream workerModelStream
 	var facts codesessions.HarnessModelFacts
 	var completedMsg cloudharness.AssistantMessage
 	var compact bool
 	var preCompactionTokens int64
 	attempted, finalized := false, false
-	estimatedInput := cloudharness.EstimatePromptTokens(config.prompt, history, reminder)
 
 	task := cloudharness.ClaimedTask{
 		ModelPolicy: codesessions.HarnessModelWork(claim.Subagent != nil),
-		CompleteModel: func(ctx context.Context) (cloudharness.ModelCompleted, error) {
-			attempted = true
-			result, modelErr := model.Complete(ctx, history)
-			observedFacts, hasFacts := direct.facts()
-			if hasFacts {
-				facts = observedFacts
-			} else {
-				facts = codesessions.HarnessModelFacts{
-					EndedAt:   time.Now().UTC().Truncate(time.Microsecond),
-					ErrorType: "incomplete_response",
+		CompleteModel: func(runCtx context.Context) (cloudharness.ModelCompleted, error) {
+			outcome, execErr := pipeline.ExecuteModel(runCtx, cloudharness.ModelExecutionInput{
+				ThreadID:      threadID,
+				ContextWindow: config.contextWindow,
+				Prompt:        prompt,
+				History:       history,
+			}, func(attemptCtx context.Context, req cloudharness.ModelRequest) (cloudharness.ModelAttemptResult, error) {
+				attempted = true
+				stream = workerModelStream{
+					emit: func(frame codesessions.HarnessModelFrame) error {
+						return direct.applyFrame(attemptCtx, frame)
+					},
 				}
+				result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, direct, config, req.Prompt, tools, req.History, &stream)
+				facts = attemptFacts
+				if attemptErr != nil {
+					return cloudharness.ModelAttemptResult{
+						ErrorType: attemptFacts.ErrorType,
+						Streamed:  stream.emitted,
+					}, attemptErr
+				}
+				completedMsg = stream.assistantMessage(result.Message)
+				result.Usage = effectiveUsage(facts.Usage, result.Usage)
+				return cloudharness.ModelAttemptResult{
+					Completed: result,
+					Streamed:  stream.emitted,
+				}, nil
+			})
+			if execErr != nil {
+				return cloudharness.ModelCompleted{}, execErr
 			}
-			if modelErr != nil {
-				return cloudharness.ModelCompleted{}, modelErr
-			}
-			if !hasFacts {
-				return cloudharness.ModelCompleted{}, errors.New("model upstream did not return completion facts")
-			}
-			if facts.ErrorType != "" {
-				return cloudharness.ModelCompleted{}, fmt.Errorf("model gateway reported %s", facts.ErrorType)
-			}
-			completedMsg = stream.assistantMessage(result.Message)
-			usedTokens := stepUsedTokens(facts.Usage, result.Usage, estimatedInput, cloudharness.EstimateAssistantTokens(result.Message))
-			if cloudharness.ShouldAutoCompact(config.contextWindow, usedTokens) {
-				compact = true
-				preCompactionTokens = usedTokens
-			}
-			return result, nil
+			compact = outcome.PostModel.RequestCompaction
+			preCompactionTokens = outcome.PostModel.PreCompactionTokens
+			return outcome.Completed, nil
 		},
 		CommitModel: func(commitCtx context.Context, transition cloudharness.Transition) error {
 			finalized = true
@@ -271,6 +281,57 @@ func (w *Worker) runModelStreamWithResult(
 		return cloudharness.AssistantMessage{}, false, fmt.Errorf("harness model stream: %w", err)
 	}
 	return completedMsg, finalized, nil
+}
+
+func (w *Worker) executeModelAttempt(
+	ctx context.Context,
+	direct *directModelRun,
+	config modelConfig,
+	prompt cloudharness.AssembledPrompt,
+	tools []fantasy.Tool,
+	history []cloudharness.Message,
+	stream *workerModelStream,
+) (cloudharness.ModelCompleted, codesessions.HarnessModelFacts, error) {
+	model, err := w.modelWithPrompt(ctx, config, prompt, tools, direct.client)
+	if err != nil {
+		return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
+	}
+	model = model.WithStreamCallbacks(fantasyadapter.StreamCallbacks{
+		OnTextDelta: func(id, text string) error {
+			return stream.observe(codesessions.HarnessTextDelta, id, text)
+		},
+		OnReasoningStart: func(id string, _ fantasy.ReasoningContent) error {
+			return stream.observe(codesessions.HarnessThinkingStart, id, "")
+		},
+		OnReasoningEnd: func(id string, _ fantasy.ReasoningContent) error {
+			return stream.observe(codesessions.HarnessThinkingEnd, id, "")
+		},
+	})
+	result, modelErr := model.Complete(ctx, history)
+	facts, hasFacts := direct.facts()
+	if !hasFacts {
+		facts = codesessions.HarnessModelFacts{
+			EndedAt:   time.Now().UTC().Truncate(time.Microsecond),
+			ErrorType: "incomplete_response",
+		}
+	}
+	if modelErr != nil {
+		return cloudharness.ModelCompleted{}, facts, modelErr
+	}
+	if !hasFacts {
+		return cloudharness.ModelCompleted{}, facts, errors.New("model upstream did not return completion facts")
+	}
+	if facts.ErrorType != "" {
+		return cloudharness.ModelCompleted{}, facts, fmt.Errorf("model gateway reported %s", facts.ErrorType)
+	}
+	return result, facts, nil
+}
+
+func effectiveUsage(facts codesessions.ModelRequestUsage, stream *cloudharness.Usage) *cloudharness.Usage {
+	if usage := usageFromModelFacts(facts); usage != nil {
+		return usage
+	}
+	return stream
 }
 
 func applyToolContinuationWork(task *cloudharness.ClaimedTask, inputs []cloudharness.StepInput) {

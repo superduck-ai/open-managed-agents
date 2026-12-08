@@ -1,0 +1,130 @@
+package harnessworker
+
+import (
+	"context"
+	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+)
+
+const (
+	skillsExtensionName          = "skills"
+	mcpInstructionsExtensionName = "mcp-instructions"
+
+	skillsPreStepPriority = 100
+	mcpPreStepPriority    = 200
+)
+
+type stepScopeKey struct{}
+
+type stepScope struct {
+	session         db.Session
+	claim           db.HarnessTurnClaim
+	token           string
+	model           modelConfig
+	summaryUpTo     *int64
+	mcpResolved     bool
+	mcpInstructions []sessioncontract.HarnessMCPServerInstruction
+}
+
+func withStepScope(ctx context.Context, scope stepScope) context.Context {
+	return context.WithValue(ctx, stepScopeKey{}, scope)
+}
+
+func stepScopeFromContext(ctx context.Context) (stepScope, bool) {
+	scope, ok := ctx.Value(stepScopeKey{}).(stepScope)
+	return scope, ok
+}
+
+func toCloudInjectedMessages(items []codesessions.HarnessInjectedMessage) []cloudharness.InjectedMessage {
+	converted := make([]cloudharness.InjectedMessage, 0, len(items))
+	for _, item := range items {
+		converted = append(converted, cloudharness.InjectedMessage{
+			ID: item.ID,
+			Message: cloudharness.UserMessage{
+				Text:   item.Text,
+				Source: item.Source,
+			},
+		})
+	}
+	return converted
+}
+
+func (w *Worker) defaultExtensions() []cloudharness.Extension {
+	return []cloudharness.Extension{
+		cloudharness.NewBasePromptExtension(func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
+			scope, ok := stepScopeFromContext(ctx)
+			if !ok {
+				return "", nil
+			}
+			return scope.model.prompt, nil
+		}),
+		cloudharness.NewTimeContextExtension(time.Now, codesessions.HarnessTimeReminder),
+		cloudharness.NewPreStepInjectorExtension(skillsExtensionName, skillsPreStepPriority, func(ctx context.Context, req cloudharness.PreStepRequest) ([]cloudharness.InjectedMessage, error) {
+			scope, ok := stepScopeFromContext(ctx)
+			if !ok || w == nil {
+				return nil, nil
+			}
+			injected, err := w.prepareSkillInjections(ctx, scope.session, scope.claim, scope.token, req.History, scope.summaryUpTo, req.Inputs)
+			if err != nil {
+				return nil, err
+			}
+			return toCloudInjectedMessages(injected), nil
+		}),
+		cloudharness.NewPreStepInjectorExtension(mcpInstructionsExtensionName, mcpPreStepPriority, func(ctx context.Context, req cloudharness.PreStepRequest) ([]cloudharness.InjectedMessage, error) {
+			scope, ok := stepScopeFromContext(ctx)
+			if !ok || !scope.mcpResolved {
+				return nil, nil
+			}
+			return toCloudInjectedMessages(prepareMCPInstructionInjections(scope.claim, req.History, req.Inputs, scope.mcpInstructions)), nil
+		}),
+		cloudharness.NewAutoCompactionExtension(),
+	}
+}
+
+func (w *Worker) buildStepPipeline(extra ...cloudharness.Extension) (*cloudharness.StepPipeline, error) {
+	builder := cloudharness.NewExtensionBuilder().Use(w.defaultExtensions()...)
+	if len(extra) > 0 {
+		builder.Use(extra...)
+	}
+	return builder.Build()
+}
+
+func (w *Worker) WithExtensions(extra ...cloudharness.Extension) (*Worker, error) {
+	pipeline, err := w.buildStepPipeline(extra...)
+	if err != nil {
+		return nil, err
+	}
+	w.pipeline = pipeline
+	return w, nil
+}
+
+func (w *Worker) WithStepPipeline(pipeline *cloudharness.StepPipeline) *Worker {
+	w.pipeline = pipeline
+	return w
+}
+
+func (w *Worker) stepPipeline() (*cloudharness.StepPipeline, error) {
+	if w.pipeline != nil {
+		return w.pipeline, nil
+	}
+	return w.buildStepPipeline()
+}
+
+func (w *Worker) assemblePrompt(ctx context.Context, threadID cloudharness.ThreadID, config modelConfig, suppressOptionalContext bool) (cloudharness.AssembledPrompt, error) {
+	pipeline, err := w.stepPipeline()
+	if err != nil {
+		return cloudharness.AssembledPrompt{}, err
+	}
+	if _, ok := stepScopeFromContext(ctx); !ok {
+		ctx = withStepScope(ctx, stepScope{model: config})
+	}
+	return pipeline.AssemblePrompt(ctx, cloudharness.PromptAssembleInput{
+		ThreadID:                threadID,
+		ModelID:                 config.id,
+		SuppressOptionalContext: suppressOptionalContext,
+	})
+}

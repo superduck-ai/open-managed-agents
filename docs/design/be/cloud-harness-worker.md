@@ -39,6 +39,29 @@ sequenceDiagram
 
 Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目录与 Memory 目录的顺序组装 system 文本。每次模型请求另附当前时间提醒。每次模型请求按实际选中的模型查询所属组织的模型目录，并将命中的 `CatalogModel` 直接传给进程内 `DirectExecutor`，根据供应商 `api_backend` 选择 Fantasy 的 `anthropic`（请求上游 `/v1/messages`）或 `openaicompat`（请求上游 `/v1/chat/completions`，含 `stream_options.include_usage=true` 及压缩摘要请求）适配器；若当前 Agent 或子 Agent 快照配置了 `model.effort`，Anthropic 路径通过 `anthropic.ProviderOptions.Effort` 开启对应强度并附带 `anthropic-beta: interleaved-thinking-2025-05-14`，OpenAI-compat 路径通过 `openaicompat.ProviderOptions.ReasoningEffort` 透传。`DirectExecutor` 在读取上游响应体的同时原位解析完成时间、token 用量、上游请求 ID 与错误分类，并按块语义区分同序号思考块与文本块；推理正文与签名仅随完成帧私有字段提交并写入 `harness_conversation_history`，对外 `agent.thinking` 预览与公开事件继续保持零内容脱敏。首轮、工具续跑和子 Agent 请求都将配置的 `max_output_tokens` 传给 Fantasy。模型未配置该字段时使用 16,384 token。规则按 Harness 的工具与线程能力调整，详见 [Agent 分层系统提示词](agent-system-prompt.md)。
 
+## 静态步骤扩展管线（阶段 1）
+
+为在不修改核心模型循环的前提下挂载提示词段落、动态上下文、步骤前注入、压缩决策与错误恢复，`internal/cloudharness` 独立承载静态编译期装配的 `Extension`、`ExtensionBuilder`、`PromptAssembler`、不可变 `StepPipeline` 与通用内置扩展（仅依赖 Go 标准库，零 OMA 内部包与零第三方依赖，由 `internal/cloudharness/boundary_test.go` 在单测中静态守卫，不引入动态插件或运行时 DI 容器，启动期校验失败即报错）；Fantasy 模型适配作为平级包位于 `internal/fantasyadapter`：
+
+- **`PromptAssembler`**：将可缓存的 `PromptSection`（按 `(Order, Name)` 排序、同 `Name` 后注册覆盖、支持唯一 `Complete` 整段覆写并在冲突时报错）与 cache-safe 的 `DynamicContext`（禁止重名、按 `(Order, Name)` 排序、`SuppressOptionalContext` 时仅保留 `Required: true`）解耦。
+- **管线执行闭环由 `cloudharness` 自身拥有**：
+  - `StepPipeline.PrepareStep` 统一执行 `AssemblePrompt -> RunPreStep`（`PreStepMiddleware` 按 `(priority, seq)` 形成 waterfall，可改写提示词/历史、返回 `InjectedMessages`，或以 `Reject: true` 短路返回 `ErrStepRejected`）。
+  - `StepPipeline.ExecuteModel` 统一执行模型尝试、失败时的 `ModelErrorMiddleware`（决定 `ModelErrorPropagate` 或携带改写后历史/提示词的 `ModelErrorRetry`，默认上限 3 次）与成功后的 `PostModelMiddleware`。
+  - `AgentSystem.WithStepPipeline` 支持本地内存模式与 OMA 分布式 `ClaimedTask` 复用同一套扩展管线；`fantasyadapter.FantasyModel.CompletePrompt` 实现 `PromptModel` 接口，直接消费每步及重试后的 `AssembledPrompt`。
+- **通用内置扩展（Capability Seam 注入）**：`cloudharness` 提供 `NewBasePromptExtension`、`NewTimeContextExtension`、`NewPreStepInjectorExtension` 与 `NewAutoCompactionExtension`。`oma-harness-worker` 仅作为薄宿主适配层，向这组通用扩展注入 OMA 侧 Provider（`base-prompt` 读取已解析的 Agent 提示词、`time-reminder` 注入 `codesessions.HarnessTimeReminder` 并在压缩请求自动抑制、`skills` 在 `PreStep` 优先级 100 注入技能目录与 `/<name>` 调用、`mcp-instructions` 在 `PreStep` 优先级 200 注入 MCP 指令增量、`auto-compaction` 在 `PostModel` 优先级 100 评估压缩触发；同一次 `directModelRun` 内步内重试复用已开启的 `span.model_request_start`）。调用方可通过 `Worker.WithExtensions` 或 `Worker.WithStepPipeline` 静态叠加扩展。
+
+```mermaid
+flowchart LR
+    A["AssemblePrompt (PromptSection + DynamicContext)"] --> B["RunPreStep (skills -> mcp-instructions -> custom)"]
+    B -- "Reject" --> R["ErrStepRejected"]
+    B -- "Accept" --> C["Model Attempt (FantasyModel.Complete)"]
+    C -- "Error" --> E["RunModelError"]
+    E -- "Retry (<=3)" --> C
+    E -- "Propagate" --> F["Settle Error Frame"]
+    C -- "Success" --> P["RunPostModel (auto-compaction -> custom)"]
+    P --> G["CommitModel (EndModelRequest)"]
+```
+
 版本 5 的新投递、工具派发与异步工具回传拆分为四个独立 JetStream WorkQueue Stream，其中 `OMA_HARNESS_TURNS` 与 `OMA_HARNESS_RESUMES` 按 `session_uuid` 划分为 32 个确定性虚拟分片（`s00..s31`，`xxhash64(session_uuid) % 32`）以实现多副本会话亲和性（根线程与所有子线程共置在同一分片），工具流与事件流继续使用共享 durable pull consumer：
 
 - **`OMA_HARNESS_TURNS`**（`oma.harness.turns.v1.<shard>.<session_uuid>.<thread_uuid>`，32 个分片 durable consumer `oma_harness_turns_s00..s31` 分别按精确段数过滤 `oma.harness.turns.v1.sXX.*.*`，同时保留兼容 consumer `oma_harness_turns` 过滤旧版无分片两段后缀 `oma.harness.turns.v1.*.*`）：承载新会话轮次（`user_input`，包括根线程用户输入与子线程委派轮次）；`Nats-Msg-Id` 为 `turn_uuid`（根线程为 `user.message` UUID，子线程为 `delegation_tool_uuid`）。精确段数过滤满足 `WorkQueuePolicy` 互斥约束，使升级前积压投递及滚动升级期间旧副本发出的投递均能被存活 Worker 平滑排空。

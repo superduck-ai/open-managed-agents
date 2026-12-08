@@ -98,3 +98,4 @@ AGENTS.override.md
 !/oma-brain-dsh/.env.example
 
 /.archify/
+artifacts

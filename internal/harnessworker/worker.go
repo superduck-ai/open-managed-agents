@@ -41,10 +41,11 @@ type Worker struct {
 	status         *StatusTracker
 	historyCache   *ConversationCache
 	workerID       string
+	pipeline       *cloudharness.StepPipeline
 }
 
 func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Worker {
-	return &Worker{
+	worker := &Worker{
 		database:       database,
 		eventPayloads:  eventpayload.New(database, nil),
 		queue:          queue,
@@ -53,6 +54,10 @@ func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Wor
 		logger:         logger,
 		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
 	}
+	if pipeline, err := worker.buildStepPipeline(); err == nil {
+		worker.pipeline = pipeline
+	}
+	return worker
 }
 
 func (w *Worker) httpClient() *http.Client {

@@ -637,6 +637,12 @@ func (s *Server) authenticated(next http.Handler, authenticate func(*http.Reques
 			return
 		}
 		annotatePrincipalSpan(r.Context(), principal)
+		if principal.OrganizationUUID != "" {
+			w.Header().Set("anthropic-organization-id", principal.OrganizationUUID)
+		}
+		if principal.WorkspaceExternalID != "" {
+			w.Header().Set("anthropic-workspace-id", principal.WorkspaceExternalID)
+		}
 		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 	})
 }

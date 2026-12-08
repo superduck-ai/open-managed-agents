@@ -1533,7 +1533,7 @@ func deploymentAPIContractEnabled(r *http.Request) bool {
 	if ok && principal.CredentialType == auth.CredentialTypePlatformSession && r.URL.Query().Get("beta") == "true" {
 		return true
 	}
-	if strings.TrimSpace(r.Header.Get("anthropic-version")) != defaultAnthropicAPIVersion {
+	if !isValidAnthropicAPIVersion(strings.TrimSpace(r.Header.Get("anthropic-version"))) {
 		return false
 	}
 	for _, value := range r.Header.Values("anthropic-beta") {
@@ -1544,6 +1544,14 @@ func deploymentAPIContractEnabled(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+func isValidAnthropicAPIVersion(version string) bool {
+	if len(version) != len(defaultAnthropicAPIVersion) {
+		return false
+	}
+	_, err := time.Parse("2006-01-02", version)
+	return err == nil
 }
 
 func parseOptionalBool(r *http.Request, name string) (bool, error) {

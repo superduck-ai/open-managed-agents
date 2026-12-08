@@ -42,7 +42,7 @@ func (h *Handler) streamDeltaEventFromCodeSessionPayload(ctx context.Context, se
 		eventID = stableCodeSessionEventID(codeSessionID, raw)
 	}
 	createdAt := now
-	for _, field := range []string{"id", "uuid", "created_at", "processed_at", "timestamp"} {
+	for _, field := range []string{"id", "uuid", "created_at", "processed_at", "timestamp", "session_id"} {
 		delete(payload, field)
 	}
 	threadID := streamDeltaOwnerThreadID(payload)
@@ -130,6 +130,9 @@ func (h *Handler) sessionEventsFromCodeSessionPayload(ctx context.Context, sessi
 	}
 	createdAt = eventTime(createdAt)
 	delete(payload, "created_at")
+	if sessionPayloadString(payload, "session_id") == codeSessionID {
+		delete(payload, "session_id")
+	}
 	if err := h.populateThreadCoordinationAgentNames(ctx, session, eventType, payload); err != nil {
 		return nil, err
 	}

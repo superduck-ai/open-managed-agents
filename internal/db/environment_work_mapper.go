@@ -112,6 +112,8 @@ type EnvironmentWorkMapper interface {
 	FindLatestBySession(ctx context.Context, workspaceUUID, environmentExternalID, sessionUUID string) (environmentWorkMapperRow, error)
 	ListPage(ctx context.Context, params environmentWorkPageMapperParams) ([]environmentWorkMapperRow, error)
 	ClaimForEnvironment(ctx context.Context, workspaceUUID, environmentExternalID string, workerID *string, claimExpiresAt time.Time) (environmentWorkMapperRow, error)
+	ReclaimExpiredForEnvironment(ctx context.Context, workspaceUUID, environmentExternalID string, workerID *string, claimExpiresAt time.Time, startingReclaimBefore time.Time) (environmentWorkMapperRow, error)
+	RotateSecret(ctx context.Context, workspaceUUID, environmentExternalID, workUUID string, secret string) (environmentWorkMapperRow, error)
 	ClaimNext(ctx context.Context, workerID *string, claimExpiresAt time.Time) (environmentWorkMapperRow, error)
 	LockByExternalID(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentWorkMapperRow, error)
 	AckByExternalID(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentWorkMapperRow, error)

@@ -147,7 +147,21 @@ func TestEnvironmentKeyAndWorkerPollMapperBuilderContracts(t *testing.T) {
 			bound:     buildEnvironmentKeyMapperFindAndTouchByHash(yourbatis.DialectPostgres, params.KeyHash),
 			wantID:    "EnvironmentKeyMapper.FindAndTouchByHash", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"keyHash"}, wantSensitiveArgumentNames: []string{"keyHash"},
-			wantSQLFragments: []string{"UPDATE environment_keys", "JOIN workspaces", "workspace_external_id"},
+			wantSQLFragments: []string{"UPDATE environment_keys", "JOIN workspaces", "workspace_external_id", "env.deleted_at IS NULL", "env.archived_at IS NULL", "ws.archived_at IS NULL"},
+		}},
+		{"list keys", mapperBuilderContract{
+			statement: environmentKeyMapperListByEnvironmentStatement,
+			bound:     buildEnvironmentKeyMapperListByEnvironment(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID),
+			wantID:    "EnvironmentKeyMapper.ListByEnvironment", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID"},
+			wantSQLFragments:  []string{"FROM environment_keys keys", "JOIN workspaces", "ORDER BY keys.created_at DESC"},
+		}},
+		{"revoke key", mapperBuilderContract{
+			statement: environmentKeyMapperRevokeByExternalIDStatement,
+			bound:     buildEnvironmentKeyMapperRevokeByExternalID(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID, params.ExternalID),
+			wantID:    "EnvironmentKeyMapper.RevokeByExternalID", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID", "externalID"},
+			wantSQLFragments:  []string{"UPDATE environment_keys", "SET status = 'revoked'"},
 		}},
 		{"record poll", mapperBuilderContract{
 			statement: environmentWorkerPollMapperUpsertStatement,
@@ -297,7 +311,22 @@ func TestEnvironmentWorkMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{
 				"params.State", "params.State", "params.WorkspaceUUID", "params.EnvironmentExternalID", "params.WorkExternalID",
 			},
-			wantSQLFragments: []string{"WITH changed AS", "WHEN $2 = 'stopped'", "RETURNING", "JOIN sessions session"},
+			wantSQLFragments: []string{"WITH changed AS", "WHEN state = 'stopped' THEN 'stopped'", "WHEN state = 'stopped' OR $2 = 'stopped'", "RETURNING", "JOIN sessions session"},
+		}},
+		{"reclaim expired for environment", mapperBuilderContract{
+			statement: environmentWorkMapperReclaimExpiredForEnvironmentStatement,
+			bound:     buildEnvironmentWorkMapperReclaimExpiredForEnvironment(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID, &workerID, now, now.Add(-time.Minute)),
+			wantID:    "EnvironmentWorkMapper.ReclaimExpiredForEnvironment", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workerID", "claimExpiresAt", "workspaceUUID", "environmentExternalID", "startingReclaimBefore"},
+			wantSQLFragments:  []string{"SET state = 'queued'", "acknowledged_at = NULL", "latest_heartbeat_at = NULL", "self_hosted", "FOR UPDATE OF ew SKIP LOCKED"},
+		}},
+		{"rotate secret", mapperBuilderContract{
+			statement: environmentWorkMapperRotateSecretStatement,
+			bound:     buildEnvironmentWorkMapperRotateSecret(yourbatis.DialectPostgres, params.WorkspaceUUID, params.EnvironmentExternalID, params.UUID, "rotated_secret"),
+			wantID:    "EnvironmentWorkMapper.RotateSecret", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames:          []string{"secret", "workUUID", "workspaceUUID", "environmentExternalID"},
+			wantSensitiveArgumentNames: []string{"secret"},
+			wantSQLFragments:           []string{"UPDATE environment_work", "SET secret = $1", "RETURNING", "JOIN sessions session"},
 		}},
 		{"stats", mapperBuilderContract{
 			statement: environmentWorkMapperStatsStatement,

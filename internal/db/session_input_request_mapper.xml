@@ -10,9 +10,9 @@
   </select>
   <insert id="Insert" result="exec">
     INSERT INTO session_input_requests
-      (organization_uuid, workspace_uuid, session_uuid, request_key, fingerprint, event_ids, settled_input_event_ids)
+      (organization_uuid, workspace_uuid, session_uuid, request_key, fingerprint, event_ids, settled_input_event_ids, handoff_completed)
     VALUES (#{session.OrganizationUUID}, #{session.WorkspaceUUID}, #{session.UUID}, #{request.Key}, #{request.Fingerprint},
-      #{row.EventIDs}::jsonb, #{row.SettledInputEventIDs}::jsonb)
+      #{row.EventIDs}::jsonb, #{row.SettledInputEventIDs}::jsonb, #{row.HandoffCompleted})
   </insert>
   <update id="CompleteHandoff" result="rows">
     UPDATE session_input_requests SET handoff_completed = true

@@ -75,5 +75,9 @@ func saveSessionInputRequest(ctx context.Context, executor yourbatis.Executor, s
 	if err != nil {
 		return err
 	}
-	return NewSessionInputRequestMapper(executor).Insert(ctx, session, request, sessionInputRequestRow{EventIDs: string(events), SettledInputEventIDs: string(settled)})
+	return NewSessionInputRequestMapper(executor).Insert(ctx, session, request, sessionInputRequestRow{
+		EventIDs:             string(events),
+		SettledInputEventIDs: string(settled),
+		HandoffCompleted:     changes.InputHandoffCompleted,
+	})
 }

@@ -14,22 +14,22 @@ func TestHarnessMCPCatalogMapperBindings(t *testing.T) {
 		bound:     buildHarnessMCPMapperListCatalogs(yourbatis.DialectPostgres, "session", "thread"),
 		wantID:    "HarnessMCPMapper.ListCatalogs", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"sessionUUID", "threadUUID"},
-		wantSQLFragments:  []string{"FROM harness_mcp_catalogs", "session_uuid = $1", "thread_uuid = $2", "ORDER BY id"},
+		wantSQLFragments:  []string{"instructions", "FROM harness_mcp_catalogs", "session_uuid = $1", "thread_uuid = $2", "ORDER BY id"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessMCPMapperUpsertCatalogStatement,
 		bound: buildHarnessMCPMapperUpsertCatalog(yourbatis.DialectPostgres, harnessMCPCatalogUpsertParams{
 			SessionUUID: "session", ThreadUUID: "thread", ServerName: "github", ServerPrefix: "github",
 			ServerURL: "https://mcp.example.com", ConfigSHA256: "sha", Status: HarnessMCPCatalogReady,
-			ToolsJSON: "[]", LastAttemptTurnUUID: &turnUUID,
+			ToolsJSON: "[]", Instructions: "Always list issues first.", LastAttemptTurnUUID: &turnUUID,
 		}),
 		wantID: "HarnessMCPMapper.UpsertCatalog", wantKind: yourbatis.StatementInsert,
 		wantArgumentNames: []string{
 			"params.SessionUUID", "params.ThreadUUID", "params.ServerName", "params.ServerPrefix",
 			"params.ServerURL", "params.ConfigSHA256", "params.Status",
-			"params.ToolsJSON", "params.LastAttemptTurnUUID", "params.ErrorCode",
+			"params.ToolsJSON", "params.Instructions", "params.LastAttemptTurnUUID", "params.ErrorCode",
 		},
-		wantSQLFragments: []string{"INSERT INTO harness_mcp_catalogs", "CAST($8 AS jsonb)", "ON CONFLICT (session_uuid, thread_uuid, server_name)"},
+		wantSQLFragments: []string{"INSERT INTO harness_mcp_catalogs", "CAST($8 AS jsonb)", "instructions = EXCLUDED.instructions", "ON CONFLICT (session_uuid, thread_uuid, server_name)"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessMCPMapperMarkCatalogFailedStatement,

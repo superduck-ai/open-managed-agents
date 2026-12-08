@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -14,11 +16,14 @@ import (
 )
 
 const (
-	controlVersion       = 1
-	controlSubjectPrefix = "oma.harness.control.v1."
-	controlAllToken      = "all"
-	controlFlushTimeout  = 2 * time.Second
-	maxBufferedControls  = 64
+	controlVersion            = 1
+	controlSubjectPrefix      = "oma.harness.control.v1."
+	controlAllWildcardSubject = controlSubjectPrefix + ">"
+	controlAllToken           = "all"
+	controlFlushTimeout       = 2 * time.Second
+	maxBufferedControls       = 64
+	controlPendingMsgLimit    = 262144
+	controlPendingBytesLimit  = 128 << 20
 )
 
 type controlEnvelope struct {
@@ -39,16 +44,26 @@ type controlTarget struct {
 	rootTurnUUID string
 }
 
+type controlRouter struct {
+	mu       sync.RWMutex
+	watchers map[string][]*controlWatcher
+
+	syncMu    sync.Mutex
+	sub       *nats.Subscription
+	syncedGen atomic.Uint64
+}
+
 type controlWatcher struct {
-	sub      *nats.Subscription
-	logger   *slog.Logger
-	mu       sync.Mutex
-	bound    bool
-	closed   bool
-	target   controlTarget
-	cancel   context.CancelFunc
-	buffered []controlEnvelope
-	matched  *controlEnvelope
+	router      *controlRouter
+	sessionUUID string
+	logger      *slog.Logger
+	mu          sync.Mutex
+	bound       bool
+	closed      bool
+	target      controlTarget
+	cancel      context.CancelFunc
+	buffered    []controlEnvelope
+	matched     *controlEnvelope
 }
 
 func controlSessionSubject(sessionUUID string) string {
@@ -59,8 +74,16 @@ func controlThreadSubject(sessionUUID, threadUUID string) string {
 	return controlSubjectPrefix + sessionUUID + "." + threadUUID
 }
 
-func controlWildcardSubject(sessionUUID string) string {
-	return controlSubjectPrefix + sessionUUID + ".>"
+func parseControlSubjectSession(subject string) (string, bool) {
+	if !strings.HasPrefix(subject, controlSubjectPrefix) {
+		return "", false
+	}
+	rest := subject[len(controlSubjectPrefix):]
+	dot := strings.IndexByte(rest, '.')
+	if dot <= 0 || dot == len(rest)-1 {
+		return "", false
+	}
+	return rest[:dot], true
 }
 
 func (e controlEnvelope) validate() error {
@@ -136,31 +159,133 @@ func (q *Queue) PublishControl(ctx context.Context, signal db.HarnessControlSign
 }
 
 func (q *Queue) watchControl(ctx context.Context, sessionUUID string, logger *slog.Logger) (*controlWatcher, error) {
-	watcher := &controlWatcher{logger: logger}
 	if q == nil || q.conn == nil || !canonicalUUID(sessionUUID) {
-		return watcher, nil
+		return &controlWatcher{logger: logger}, nil
 	}
-	sub, err := q.conn.Subscribe(controlWildcardSubject(sessionUUID), func(msg *nats.Msg) {
-		watcher.handle(msg.Data)
-	})
-	if err != nil {
-		return watcher, err
+	return q.controls.watch(ctx, q.conn, sessionUUID, logger)
+}
+
+func (r *controlRouter) isFastSynced(conn *nats.Conn) bool {
+	if conn == nil || conn.Status() != nats.CONNECTED {
+		return false
+	}
+	gen := r.syncedGen.Load()
+	return gen > 0 && gen == conn.Stats().Reconnects+1
+}
+
+func (r *controlRouter) ensureSynced(ctx context.Context, conn *nats.Conn) error {
+	if conn == nil {
+		return nil
+	}
+	if r.isFastSynced(conn) {
+		return nil
+	}
+	r.syncMu.Lock()
+	defer r.syncMu.Unlock()
+	if r.sub != nil && r.sub.IsValid() && r.isFastSynced(conn) {
+		return nil
+	}
+	if r.sub == nil || !r.sub.IsValid() {
+		r.syncedGen.Store(0)
+		sub, err := conn.Subscribe(controlAllWildcardSubject, r.handleMessage)
+		if err != nil {
+			return err
+		}
+		_ = sub.SetPendingLimits(controlPendingMsgLimit, controlPendingBytesLimit)
+		r.sub = sub
 	}
 	flushCtx, cancel := context.WithTimeout(ctx, controlFlushTimeout)
 	defer cancel()
-	if err := q.conn.FlushWithContext(flushCtx); err != nil {
-		_ = sub.Unsubscribe()
-		return watcher, err
+	for {
+		before := conn.Stats().Reconnects
+		if err := conn.FlushWithContext(flushCtx); err != nil {
+			r.syncedGen.Store(0)
+			return err
+		}
+		if conn.Status() == nats.CONNECTED && conn.Stats().Reconnects == before {
+			r.syncedGen.Store(before + 1)
+			return nil
+		}
+		if err := flushCtx.Err(); err != nil {
+			r.syncedGen.Store(0)
+			return err
+		}
 	}
-	watcher.sub = sub
+}
+
+func (r *controlRouter) watch(ctx context.Context, conn *nats.Conn, sessionUUID string, logger *slog.Logger) (*controlWatcher, error) {
+	watcher := &controlWatcher{
+		router:      r,
+		sessionUUID: sessionUUID,
+		logger:      logger,
+	}
+	r.mu.Lock()
+	if r.watchers == nil {
+		r.watchers = make(map[string][]*controlWatcher)
+	}
+	r.watchers[sessionUUID] = append(r.watchers[sessionUUID], watcher)
+	r.mu.Unlock()
+
+	if !r.isFastSynced(conn) {
+		if err := r.ensureSynced(ctx, conn); err != nil {
+			watcher.close()
+			return &controlWatcher{logger: logger}, err
+		}
+	}
 	return watcher, nil
 }
 
-func (w *controlWatcher) handle(data []byte) {
-	envelope, err := decodeControl(data)
+func (r *controlRouter) unregister(sessionUUID string, target *controlWatcher) {
+	if r == nil || target == nil {
+		return
+	}
+	r.mu.Lock()
+	list := r.watchers[sessionUUID]
+	for i, candidate := range list {
+		if candidate == target {
+			last := len(list) - 1
+			list[i] = list[last]
+			list[last] = nil
+			list = list[:last]
+			if len(list) == 0 {
+				delete(r.watchers, sessionUUID)
+			} else {
+				r.watchers[sessionUUID] = list
+			}
+			break
+		}
+	}
+	r.mu.Unlock()
+}
+
+func (r *controlRouter) handleMessage(msg *nats.Msg) {
+	if msg == nil {
+		return
+	}
+	sessionUUID, ok := parseControlSubjectSession(msg.Subject)
+	if !ok {
+		return
+	}
+	r.mu.RLock()
+	registered := r.watchers[sessionUUID]
+	if len(registered) == 0 {
+		r.mu.RUnlock()
+		return
+	}
+	var inline [4]*controlWatcher
+	targets := append(inline[:0], registered...)
+	r.mu.RUnlock()
+
+	envelope, err := decodeControl(msg.Data)
 	if err != nil {
 		return
 	}
+	for _, watcher := range targets {
+		watcher.deliver(envelope)
+	}
+}
+
+func (w *controlWatcher) deliver(envelope controlEnvelope) {
 	w.mu.Lock()
 	if w.closed || w.matched != nil {
 		w.mu.Unlock()
@@ -181,10 +306,10 @@ func (w *controlWatcher) handle(data []byte) {
 	cancel := w.cancel
 	target := w.target
 	w.mu.Unlock()
-	w.logCancelled(envelope, target)
 	if cancel != nil {
 		cancel()
 	}
+	w.logCancelled(envelope, target)
 }
 
 func (w *controlWatcher) bind(target controlTarget, cancel context.CancelFunc) bool {
@@ -208,10 +333,10 @@ func (w *controlWatcher) bind(target controlTarget, cancel context.CancelFunc) b
 	w.buffered = nil
 	w.mu.Unlock()
 	if matched != nil {
-		w.logCancelled(*matched, target)
 		if cancel != nil {
 			cancel()
 		}
+		w.logCancelled(*matched, target)
 		return true
 	}
 	return false
@@ -232,13 +357,18 @@ func (w *controlWatcher) logCancelled(envelope controlEnvelope, target controlTa
 
 func (w *controlWatcher) close() {
 	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return
+	}
 	w.closed = true
-	sub := w.sub
-	w.sub = nil
+	router := w.router
+	sessionUUID := w.sessionUUID
+	w.router = nil
 	w.buffered = nil
 	w.mu.Unlock()
-	if sub != nil {
-		_ = sub.Unsubscribe()
+	if router != nil {
+		router.unregister(sessionUUID, w)
 	}
 }
 

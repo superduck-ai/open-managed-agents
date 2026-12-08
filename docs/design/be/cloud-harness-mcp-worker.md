@@ -69,7 +69,7 @@ Cloud Harness 模式下，Runtime Worker 的 `harness_thread_state` 模型租约
 
 按 `(session_uuid, thread_uuid, server_name)` 缓存当前线程的外部 MCP 发现快照：
 
-- 关键列：`server_prefix`、`server_url`、`config_sha256`、`status`（`ready` | `auth_failed` | `connection_failed`）、`tools_json`（每项含 `name`、`remote_name`、`description`、`input_schema`、`read_only`）、`last_attempt_turn_uuid`、`error_code`、`discovered_at`、`updated_at`。
+- 关键列：`server_prefix`、`server_url`、`config_sha256`、`status`（`ready` | `auth_failed` | `connection_failed`）、`tools_json`（每项含 `name`、`remote_name`、`description`、`input_schema`、`read_only`）、`instructions`（握手 `InitializeResult.instructions` 清洗后的字面量正文）、`last_attempt_turn_uuid`、`error_code`、`discovered_at`、`updated_at`。
 - 会话删除时经 `deleteHarnessConversation` 同步清理。
 - **子线程隔离与复用**：预定义子 Agent 按自身 `AgentSnapshot` 中的 `mcp_servers` 与 `mcp_toolset` 独立发现与缓存（沿用会话 `vault_ids`）；`inline` 子 Agent 继承父线程快照，当 `config_sha256` 一致时可直接复用根线程的 `ready` 目录，调用期仍按子线程 `X-OMA-Session-Thread-ID` 校验代理白名单。
 
@@ -82,14 +82,19 @@ Cloud Harness 模式下，Runtime Worker 的 `harness_thread_state` 模型租约
 3. **进程内并行发现**：对需要发现或重连的服务器，`oma-server` 在 `GET .../mcp-tools` 请求内并行执行发现（单服务器超时 30 秒，全局并发上限 32，直接继承 HTTP `r.Context()`）：
    - 复用共享协议客户端 `internal/mcpclient`（基于官方 `go-sdk/mcp`）与直接上游 `http.RoundTripper`（复用 `authorizeMCPProxyTarget` + `mcpUpstreamTransport` 的 SSRF、Vault 自动注入/刷新与 Tunnel 转发，无需额外的 `io.Pipe` 代理包装层）：统一使用 `StreamableClientTransport`（关闭 SDK 自动重试与独立 GET SSE）。
    - 由 SDK 自动完成 `initialize` 协议版本协商与分页 `tools/list`（最多拉取 20 页），发现结束后关闭本次会话（会话关闭 `DELETE` 请求单独施加 3 秒超时并排空响应体）。
+   - 提取 `initialize` 返回的 `instructions`：剔除 `\x00` 并修剪尾部空白（仅含空白时忽略），对齐 DSH 施加 `32 KiB`（32,768 UTF-8 字节，含 `### MCP server: <server_name>\n\n` 归属头）硬上限；超限时在调用 `tools/list` 前即以 `connection_failed`（`error_code = "mcp_instructions_too_large"`）拒绝本次发现。仅在 `tools/list` 与工具名/策略校验全部通过后原子落库并对外发布。
    - 按 `mcp_toolset`（`default_config.enabled` 与 `configs[].enabled`）过滤工具，按 `mcpnames.ToolPrefix(serverName)` 生成 `mcp__<prefix>__<remote_name>`，校验工具名格式 `^mcp__[a-zA-Z0-9_-]+$` 与跨服务器唯一性，提取 `annotations.readOnlyHint == true` 为 `read_only`。
 4. **失败语义（不阻断会话）**：
    - **`auth_failed`**（代理自动刷新重试后仍返回 `401 / 403`）：记录 `status = 'auth_failed'` 与 `last_attempt_turn_uuid`，并发布 `session.error`（`error.type = "mcp_authentication_failed_error"`、`mcp_server_name`）。
-   - **`connection_failed`**（连接超时、传输/协议错误或非法/重复工具名）：记录 `status = 'connection_failed'` 与 `last_attempt_turn_uuid`，并发布 `session.error`（`error.type = "mcp_connection_failed_error"`、`mcp_server_name`）。
+   - **`connection_failed`**（连接超时、传输/协议错误、握手 `instructions` 超 32 KiB 或非法/重复工具名）：记录 `status = 'connection_failed'` 与 `last_attempt_turn_uuid`，并发布 `session.error`（`error.type = "mcp_connection_failed_error"`、`mcp_server_name`）。
 
-### 模型工具暴露、校验与权限评估
+### 模型工具暴露、握手指令注入、校验与权限评估
 
 - `HarnessExecutionTools` 与 `harnessRequestMCPToolsAllowed` 仅允许当前线程 `harness_mcp_catalogs` 中 `status = 'ready'` 且策略允许的 `mcp__*` 工具定义。
+- `GET .../mcp-tools` 同步返回 `server_instructions`（仅包含 `status = 'ready'`、过滤后至少保留 1 个允许工具且 `instructions` 非空的服务器，按 `server_name` 排序）。`oma-harness-worker` 不重写 System Prompt（保护 Prompt Cache），而是对齐 Skill Catalog 的受控增量注入机制（`UserMessageSource.Kind = "mcp-instructions"`）：
+  - 对比历史可见的最近一次 `mcp-instructions` 快照与本次就绪集合，无变化时不注入任何消息；
+  - 新增、重连后内容变更或断开/失效撤回时，追加一条 `<system-reminder>` 持久化消息：对变更/撤回的服务器输出 `The earlier instructions supplied by MCP server "<name>" no longer apply.`，对新增/变更的服务器以字面量 `### MCP server: <name>` 分节注入（中和 `<system-reminder>` 标签，保留 `{{...}}` 字面量并声明低信任边界）；
+  - Compaction 后旧注入移出可见窗口时自动重新注入当前活跃集合；`fresh_context = false` 子线程若不具备父线程的某 MCP Server，也会自动注入对应撤销声明。
 - 网关在模型完成事务中按 `mcp_toolset` 权限策略（默认 `always_ask`，支持 `always_allow` / `always_ask` / `auto` 映射为 `ask` / `deny`）评估每个调用：
   - 公开事件写入 `agent.mcp_tool_use`（携带 `mcp_server_name`、裸工具名 `name` 与 `evaluated_permission`）；MCP 工具计入单回合 `HarnessMaxToolCalls = 16` 上限。
   - 评估为 `ask` 的 MCP 工具与沙箱工具一致进入 `dispatch_state = 'pending_approval'` 并触发 `requires_action`（子线程同样支持跨线程审批副本与 `user.tool_confirmation(tool_use_id)` 路由）。

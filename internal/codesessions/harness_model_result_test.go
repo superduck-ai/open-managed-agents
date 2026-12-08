@@ -19,7 +19,7 @@ func TestHarnessModelFinishRejectsMissingAction(t *testing.T) {
 		Facts:  HarnessModelFacts{EndedAt: time.Now()},
 		Blocks: []HarnessModelBlock{{Text: "hello"}},
 	}}
-	if err := (&Service{}).applyHarnessModelFrame(t.Context(), &ModelRequest{}, frame); !errors.Is(err, ErrProtocol) {
+	if err := (&Service{}).ApplyHarnessModelFrame(t.Context(), &ModelRequest{}, frame); !errors.Is(err, ErrProtocol) {
 		t.Fatalf("missing action = %v, want protocol error", err)
 	}
 }

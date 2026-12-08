@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -13,6 +14,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/messages"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
@@ -26,23 +29,37 @@ const (
 var errNeedsRedelivery = errors.New("harness turn needs redelivery")
 
 type Worker struct {
-	database      *db.DB
-	objects       storage.ObjectStore
-	eventPayloads *eventpayload.Store
-	queue         *Queue
-	apiURL        string
-	logger        *slog.Logger
-	status        *StatusTracker
+	database       *db.DB
+	objects        storage.ObjectStore
+	eventPayloads  *eventpayload.Store
+	queue          *Queue
+	apiURL         string
+	internalClient *http.Client
+	directModels   *messages.DirectExecutor
+	turnStarter    modelTurnStarter
+	logger         *slog.Logger
+	status         *StatusTracker
+	historyCache   *ConversationCache
+	workerID       string
 }
 
 func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Worker {
 	return &Worker{
-		database:      database,
-		eventPayloads: eventpayload.New(database, nil),
-		queue:         queue,
-		apiURL:        apiURL,
-		logger:        logger,
+		database:       database,
+		eventPayloads:  eventpayload.New(database, nil),
+		queue:          queue,
+		apiURL:         apiURL,
+		internalClient: llmproviders.NewHTTPClient(0),
+		logger:         logger,
+		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
 	}
+}
+
+func (w *Worker) httpClient() *http.Client {
+	if w.internalClient != nil {
+		return w.internalClient
+	}
+	return llmproviders.NewHTTPClient(0)
 }
 
 func (w *Worker) WithObjectStore(objects storage.ObjectStore) *Worker {
@@ -51,8 +68,30 @@ func (w *Worker) WithObjectStore(objects storage.ObjectStore) *Worker {
 	return w
 }
 
+func (w *Worker) WithHistoryCache(cache *ConversationCache) *Worker {
+	if cache != nil {
+		w.historyCache = cache
+		if w.status != nil {
+			w.historyCache.SetObserver(w.status.SetHistoryCacheStats)
+		}
+	}
+	return w
+}
+
+func (w *Worker) WithWorkerID(workerID string) *Worker {
+	w.workerID = workerID
+	return w
+}
+
+func (w *Worker) HistoryCache() *ConversationCache {
+	return w.historyCache
+}
+
 func (w *Worker) SetStatusTracker(tracker *StatusTracker) {
 	w.status = tracker
+	if w.historyCache != nil && tracker != nil {
+		w.historyCache.SetObserver(tracker.SetHistoryCacheStats)
+	}
 }
 
 func (w *Worker) RunOnce(ctx context.Context, wait, timeout time.Duration) (bool, error) {
@@ -200,7 +239,7 @@ func terminal(state string) bool {
 
 func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) error {
 	if claim.Task.Kind == db.HarnessCompactionTask {
-		return w.executeCompaction(ctx, claim, token)
+		return w.executeCompaction(ctx, claim)
 	}
 	if claim.Task.Kind == db.HarnessToolTask {
 		tool, err := w.database.ActiveHarnessTool(ctx, claim.Lease.Ref, claim.Task.UUID, claim.Lease.Epoch)

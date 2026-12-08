@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -126,34 +127,34 @@ func (h *Handler) handleHarnessMCPTools(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	tools, err := h.resolveHarnessMCPTools(r.Context(), harnessMCPTurnScope{code: code, lease: lease, snapshot: snapshot, threadID: threadID})
+	payload, err := h.resolveHarnessMCPTools(r.Context(), harnessMCPTurnScope{code: code, lease: lease, snapshot: snapshot, threadID: threadID})
 	if err != nil {
 		h.errorAdapter.Write(w, r, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	httpapi.WriteJSON(w, http.StatusOK, sessioncontract.HarnessMCPToolsResponse{Tools: tools})
+	httpapi.WriteJSON(w, http.StatusOK, payload)
 }
 
-func (h *Handler) resolveHarnessMCPTools(ctx context.Context, scope harnessMCPTurnScope) ([]sessioncontract.HarnessMCPToolDefinition, error) {
+func (h *Handler) resolveHarnessMCPTools(ctx context.Context, scope harnessMCPTurnScope) (sessioncontract.HarnessMCPToolsResponse, error) {
 	specs, err := parseHarnessMCPServers(scope.snapshot)
 	if err != nil {
-		return nil, sessionMCPConfigFailure(err)
+		return sessioncontract.HarnessMCPToolsResponse{}, sessionMCPConfigFailure(err)
 	}
 	if len(specs) == 0 {
-		return []sessioncontract.HarnessMCPToolDefinition{}, nil
+		return sessioncontract.HarnessMCPToolsResponse{Tools: []sessioncontract.HarnessMCPToolDefinition{}}, nil
 	}
 	threadUUID := scope.lease.Ref.EffectiveThreadUUID()
 	existing, err := h.db.ListHarnessMCPCatalogs(ctx, scope.lease.Ref.SessionUUID, threadUUID)
 	if err != nil {
-		return nil, toolCallOperationError(err)
+		return sessioncontract.HarnessMCPToolsResponse{}, toolCallOperationError(err)
 	}
 	catalogs := indexMCPCatalogs(existing)
 	var rootCatalogs map[string]db.HarnessMCPCatalog
 	if threadUUID != scope.lease.Ref.SessionUUID {
 		rootRows, err := h.db.ListHarnessMCPCatalogs(ctx, scope.lease.Ref.SessionUUID, scope.lease.Ref.SessionUUID)
 		if err != nil {
-			return nil, toolCallOperationError(err)
+			return sessioncontract.HarnessMCPToolsResponse{}, toolCallOperationError(err)
 		}
 		rootCatalogs = indexMCPCatalogs(rootRows)
 	}
@@ -176,10 +177,14 @@ func (h *Handler) resolveHarnessMCPTools(ctx context.Context, scope harnessMCPTu
 	}
 	if len(toDiscover) > 0 {
 		if err := h.discoverHarnessMCPServers(ctx, scope, toDiscover, catalogs); err != nil {
-			return nil, err
+			return sessioncontract.HarnessMCPToolsResponse{}, err
 		}
 	}
-	return collectHarnessMCPTools(specs, catalogs), nil
+	tools, instructions := collectHarnessMCPToolsAndInstructions(specs, catalogs)
+	return sessioncontract.HarnessMCPToolsResponse{
+		Tools:              tools,
+		ServerInstructions: instructions,
+	}, nil
 }
 
 func indexMCPCatalogs(rows []db.HarnessMCPCatalog) map[string]db.HarnessMCPCatalog {
@@ -241,7 +246,7 @@ func (h *Handler) discoverSingleHarnessMCPServer(ctx context.Context, scope harn
 			codeSessionExternalID: scope.code.ExternalID, sessionThreadID: scope.threadID,
 			organizationUUID: scope.code.OrganizationUUID, workspaceUUID: scope.code.WorkspaceUUID,
 		},
-	}, mcpclient.DiscoveryRequest{ServerURL: spec.URL, ServerPrefix: spec.Prefix, Headers: spec.Headers})
+	}, mcpclient.DiscoveryRequest{ServerName: spec.Name, ServerURL: spec.URL, ServerPrefix: spec.Prefix, Headers: spec.Headers})
 	if ctx.Err() != nil {
 		return db.HarnessMCPCatalog{}, ctx.Err()
 	}
@@ -258,7 +263,7 @@ func (h *Handler) discoverSingleHarnessMCPServer(ctx context.Context, scope harn
 			catalog.ErrorCode = "invalid_tool_catalog"
 			return catalog, nil
 		}
-		catalog.Status, catalog.Tools = db.HarnessMCPCatalogReady, tools
+		catalog.Status, catalog.Tools, catalog.Instructions = db.HarnessMCPCatalogReady, tools, response.Instructions
 	case db.HarnessMCPCatalogAuthFailed:
 		catalog.Status = db.HarnessMCPCatalogAuthFailed
 		catalog.ErrorCode = cmp.Or(catalog.ErrorCode, "mcp_authentication_failed_error")
@@ -343,13 +348,20 @@ func filterDiscoveredMCPTools(spec harnessMCPServerSpec, discovered []mcpclient.
 }
 
 func collectHarnessMCPTools(specs []harnessMCPServerSpec, catalogs map[string]db.HarnessMCPCatalog) []sessioncontract.HarnessMCPToolDefinition {
+	tools, _ := collectHarnessMCPToolsAndInstructions(specs, catalogs)
+	return tools
+}
+
+func collectHarnessMCPToolsAndInstructions(specs []harnessMCPServerSpec, catalogs map[string]db.HarnessMCPCatalog) ([]sessioncontract.HarnessMCPToolDefinition, []sessioncontract.HarnessMCPServerInstruction) {
 	tools := make([]sessioncontract.HarnessMCPToolDefinition, 0)
+	instructions := make([]sessioncontract.HarnessMCPServerInstruction, 0)
 	seen := make(map[string]struct{})
 	for _, spec := range specs {
 		cat, ok := catalogs[spec.Name]
 		if !ok || cat.Status != db.HarnessMCPCatalogReady {
 			continue
 		}
+		serverToolCount := 0
 		for _, tool := range cat.Tools {
 			if !spec.allowsTool(tool.RemoteName) {
 				continue
@@ -358,13 +370,23 @@ func collectHarnessMCPTools(specs []harnessMCPServerSpec, catalogs map[string]db
 				continue
 			}
 			seen[tool.Name] = struct{}{}
+			serverToolCount++
 			tools = append(tools, sessioncontract.HarnessMCPToolDefinition{
 				Name: tool.Name, RemoteName: tool.RemoteName, ServerName: spec.Name,
 				Description: tool.Description, InputSchema: tool.InputSchema, ReadOnly: tool.ReadOnly,
 			})
 		}
+		if serverToolCount > 0 && cat.Instructions != "" {
+			instructions = append(instructions, sessioncontract.HarnessMCPServerInstruction{
+				ServerName:   spec.Name,
+				Instructions: cat.Instructions,
+			})
+		}
 	}
-	return tools
+	slices.SortFunc(instructions, func(a, b sessioncontract.HarnessMCPServerInstruction) int {
+		return strings.Compare(a.ServerName, b.ServerName)
+	})
+	return tools, instructions
 }
 
 func (h *Handler) publishHarnessMCPDiscoveryError(ctx context.Context, scope harnessMCPTurnScope, serverName, failureStatus string) {

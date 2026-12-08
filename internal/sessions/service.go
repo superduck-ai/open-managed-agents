@@ -857,7 +857,7 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 	if outcomesChanged {
 		outcomeEvaluations = normalizedSession.OutcomeEvaluations
 	}
-	changes, err := h.eventPayloads.AppendSessionUserEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, events, outcomeEvaluations, request, h.enqueueTitle)
+	changes, err := h.eventPayloads.AppendSessionUserEventsForSession(r.Context(), session, events, outcomeEvaluations, request, h.enqueueTitle)
 	if err != nil {
 		recordSessionEventsRejected(r.Context(), sessionEventRejectionReason(err))
 		if errors.Is(err, db.ErrInvalidState) {

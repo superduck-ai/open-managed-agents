@@ -190,6 +190,10 @@ func (s *Store) AppendSessionUserEvents(ctx context.Context, workspaceUUID, sess
 	return s.appendPublic(ctx, workspaceUUID, sessionID, events, outcomes, false, nil, request, enqueueTitle)
 }
 
+func (s *Store) AppendSessionUserEventsForSession(ctx context.Context, session db.Session, events []db.SessionEvent, outcomes json.RawMessage, request *db.SessionInputRequest, enqueueTitle db.SessionTitleEnqueuer) (db.SessionEventChanges, error) {
+	return s.appendPublicForSession(ctx, session, events, outcomes, false, nil, request, enqueueTitle)
+}
+
 func (s *Store) FindSessionInputRequest(ctx context.Context, session db.Session, request db.SessionInputRequest) (db.SessionEventChanges, bool, error) {
 	changes, found, err := s.database.FindSessionInputRequest(ctx, session, request)
 	if err != nil || !found {
@@ -215,6 +219,13 @@ func (s *Store) appendPublic(ctx context.Context, workspaceUUID, sessionID strin
 	if !found {
 		return db.SessionEventChanges{}, db.ErrNotFound
 	}
+	return s.appendPublicForSession(ctx, session, events, outcomes, ifAbsent, transition, request, enqueueTitle)
+}
+
+func (s *Store) appendPublicForSession(ctx context.Context, session db.Session, events []db.SessionEvent, outcomes json.RawMessage, ifAbsent bool, transition *db.SessionBudgetTransition, request *db.SessionInputRequest, enqueueTitle db.SessionTitleEnqueuer) (db.SessionEventChanges, error) {
+	workspaceUUID := session.WorkspaceUUID
+	sessionID := session.ExternalID
+	var err error
 	if ifAbsent {
 		events, err = s.skipPersistedLargeEvents(ctx, workspaceUUID, sessionID, events)
 		if err != nil {

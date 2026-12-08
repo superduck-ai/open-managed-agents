@@ -20,7 +20,10 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpworker"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
+	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
+	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
+	"github.com/superduck-ai/open-managed-agents/internal/webhooks"
 )
 
 func main() {
@@ -38,6 +41,8 @@ func run(logger *slog.Logger) error {
 	timeout := flag.Duration("timeout", 2*time.Minute, "Deadline for processing one input delivery")
 	drainTimeout := flag.Duration("drain-timeout", 20*time.Second, "Deadline for draining in-flight MCP tool calls on shutdown")
 	instance := flag.Int("instance", 0, "Optional worker replica index")
+	workerIDFlag := flag.String("worker-id", os.Getenv("OMA_WORKER_ID"), "Optional stable worker identifier for affinity ownership")
+	cacheDir := flag.String("cache-dir", os.Getenv("OMA_HARNESS_CACHE_DIR"), "Optional directory for L2 JSONL conversation history cache")
 	stateFile := flag.String("state-file", "", "Optional runtime state JSON file path")
 	serve := flag.Bool("serve", false, "Keep polling for input deliveries")
 	flag.Parse()
@@ -82,11 +87,35 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("bind object storage bucket: %w", err)
 	}
+	vaultSecrets, err := secretservice.New(cfg.Vault.MasterKey)
+	if err != nil {
+		return fmt.Errorf("load vault secrets service: %w", err)
+	}
+	sessionEventBus, err := sessionfanout.NewNATS(ctx, connection, logger.With("component", "session_event_bus"))
+	if err != nil {
+		return fmt.Errorf("open session event fanout: %w", err)
+	}
+	defer sessionEventBus.Close()
+	webhookQueue, err := webhooks.NewQueue(ctx, connection, cfg.NATS.WebhookStream, cfg.Webhook)
+	if err != nil {
+		return fmt.Errorf("open webhook queue: %w", err)
+	}
+	historyCache := harnessworker.NewConversationCache(harnessworker.HistoryCacheOptions{
+		DiskDir: strings.TrimSpace(*cacheDir),
+		Logger:  logger.With("component", "history_cache"),
+	})
 	worker := harnessworker.New(database, queue, baseURL, logger.With("component", "harness_worker", "pid", os.Getpid())).
-		WithObjectStore(objectStore)
+		WithObjectStore(objectStore).
+		WithHistoryCache(historyCache).
+		ConfigureDirectRuntime(harnessworker.DirectRuntimeDeps{
+			Config:          cfg,
+			Secrets:         vaultSecrets,
+			SessionEventBus: sessionEventBus,
+			Webhooks:        webhookQueue,
+		})
 	worker.SetStatusTracker(tracker)
 	if *serve {
-		return serveUnifiedWorker(ctx, cfg, database, queue, baseURL, worker, tracker, *instance, *wait, *timeout, *drainTimeout, logger)
+		return serveUnifiedWorker(ctx, cfg, database, queue, baseURL, worker, tracker, *instance, strings.TrimSpace(*workerIDFlag), *wait, *timeout, *drainTimeout, logger)
 	}
 	tracker.MarkReady("", "")
 	logger.InfoContext(ctx, "harness worker ready")
@@ -106,6 +135,7 @@ func serveUnifiedWorker(
 	worker *harnessworker.Worker,
 	tracker *harnessworker.StatusTracker,
 	instance int,
+	explicitWorkerID string,
 	wait time.Duration,
 	timeout time.Duration,
 	drainTimeout time.Duration,
@@ -116,10 +146,15 @@ func serveUnifiedWorker(
 		return err
 	}
 	host, _ := os.Hostname()
-	workerID := fmt.Sprintf("harness-worker-%s-%d", host, os.Getpid())
-	if instance > 0 {
-		workerID = fmt.Sprintf("harness-worker-%s-%d-%d", host, instance, os.Getpid())
+	workerID := explicitWorkerID
+	if workerID == "" {
+		if instance > 0 {
+			workerID = fmt.Sprintf("harness-worker-%s-%d", host, instance)
+		} else {
+			workerID = fmt.Sprintf("harness-worker-%s-%d", host, os.Getpid())
+		}
 	}
+	worker.WithWorkerID(workerID)
 	mcpRunner := mcpworker.New(database, queue, mcpworker.Options{
 		APIURL:        baseURL,
 		WorkerToken:   workerToken,

@@ -1,6 +1,7 @@
 package harnessworker
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,25 +37,30 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 			return err
 		}
 	}
-	session, err := w.loadHarnessSession(ctx, claim.Lease.Ref)
+	session, err := w.resolveClaimSession(ctx, claim)
 	if err != nil {
 		return err
 	}
 	var available []fantasy.Tool
+	var mcpInstructions []sessioncontract.HarnessMCPServerInstruction
+	mcpResolved := false
 	if toolCount < db.HarnessMaxToolCalls {
-		available, err = w.modelTools(ctx, session, claim, token)
+		available, mcpInstructions, err = w.modelTools(ctx, session, claim, token)
 		if err != nil {
 			return err
 		}
+		mcpResolved = true
 	}
 	conversation := w.database.HarnessConversation(claim.Lease)
 	threadID := inputs[0].Message.GroupID
-	history, summaryUpTo, _, err := conversation.LoadHistoryWithAncestors(ctx, threadID)
+	loaded, err := w.loadThreadHistory(ctx, conversation, claim, threadID)
 	if err != nil {
 		return err
 	}
+	history := loaded.Messages
+	summaryUpTo := loaded.SummaryUpTo
 	for _, input := range inputs {
-		present, err := conversation.HasMessageID(ctx, threadID, input.DedupID)
+		present, err := loaded.HasMessageID(ctx, conversation, threadID, input.DedupID)
 		if err != nil {
 			return err
 		}
@@ -70,14 +76,18 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
+	if mcpResolved {
+		injected = append(injected, prepareMCPInstructionInjections(claim, history, inputs, mcpInstructions)...)
+	}
 	var pendingInjected []codesessions.HarnessInjectedMessage
 	for _, item := range injected {
-		present, err := conversation.HasMessageID(ctx, threadID, item.ID)
+		present, err := loaded.HasMessageID(ctx, conversation, threadID, item.ID)
 		if err != nil {
 			return err
 		}
 		if !present {
-			history = append(history, cloudharness.UserMessage{Text: item.Text, Source: item.Source})
+			injMsg := cloudharness.UserMessage{Text: item.Text, Source: item.Source}
+			history = append(history, injMsg)
 			pendingInjected = append(pendingInjected, item)
 		}
 	}
@@ -89,11 +99,18 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
-	history, err = w.resolveHistoryMedia(ctx, claim.Lease.Ref.WorkspaceUUID, history)
+	resolvedHistory, err := w.resolveHistoryMedia(ctx, claim.Lease.Ref.WorkspaceUUID, history)
 	if err != nil {
 		return err
 	}
-	return w.runModelStream(ctx, claim, token, model, available, history, inputs, pendingInjected)
+	_, committed, err := w.runModelStreamWithResult(ctx, claim, model, available, resolvedHistory, inputs, pendingInjected)
+	if err != nil {
+		return err
+	}
+	if committed && claim.Watermark.Exists && w.historyCache != nil {
+		w.historyCache.SyncCommitted(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, claim.Watermark.MessageCount)
+	}
+	return nil
 }
 
 func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, delivery deliveryEnvelope) ([]cloudharness.StepInput, int, error) {
@@ -145,6 +162,7 @@ type modelConfig struct {
 	effort          string
 	maxOutputTokens int64
 	contextWindow   int64
+	selected        *llmproviders.CatalogModel
 }
 
 func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage, catalog llmproviders.Catalog) (modelConfig, error) {
@@ -164,6 +182,7 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 	if apiBackend == "" {
 		apiBackend = llmproviders.Messages
 	}
+	selectedCopy := selected
 	config := modelConfig{
 		id:              selected.QualifiedModelID(),
 		apiBackend:      apiBackend,
@@ -171,6 +190,7 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 		effort:          effort,
 		maxOutputTokens: defaultMaxOutputTokens,
 		contextWindow:   defaultContextWindow,
+		selected:        &selectedCopy,
 	}
 	if limit := selected.Definition().MaxOutputTokens; limit != nil {
 		config.maxOutputTokens = int64(*limit)
@@ -181,15 +201,18 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 	return config, nil
 }
 
-func (w *Worker) languageModel(ctx context.Context, turnID, token, purpose string, config modelConfig, client *http.Client) (fantasy.LanguageModel, error) {
-	headers := map[string]string{sessioncontract.HarnessTurnHeader: turnID}
+const directPlaceholderEndpoint = "http://oma.direct.internal"
+const directPlaceholderAPIKey = "oma-direct"
+
+func (w *Worker) languageModel(ctx context.Context, purpose string, config modelConfig, client *http.Client) (fantasy.LanguageModel, error) {
+	headers := map[string]string{}
 	if purpose != "" {
 		headers["X-OMA-Model-Purpose"] = purpose
 	}
 	if purpose == "" && config.apiBackend != llmproviders.ChatCompletions && config.effort != "" {
 		headers["anthropic-beta"] = anthropicInterleavedThinkingBeta
 	}
-	provider, err := w.modelProvider(config.apiBackend, token, headers, client)
+	provider, err := w.modelProvider(config.apiBackend, headers, client)
 	if err != nil {
 		return nil, errors.New("configure harness model provider")
 	}
@@ -200,22 +223,23 @@ func (w *Worker) languageModel(ctx context.Context, turnID, token, purpose strin
 	return model, nil
 }
 
-func (w *Worker) modelProvider(apiBackend, token string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
+func (w *Worker) modelProvider(apiBackend string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
+	endpointBase := cmp.Or(w.apiURL, directPlaceholderEndpoint)
 	if apiBackend == llmproviders.ChatCompletions {
-		baseURL, err := chatCompletionsBaseURL(w.apiURL)
+		baseURL, err := chatCompletionsBaseURL(endpointBase)
 		if err != nil {
 			return nil, err
 		}
 		return openaicompat.New(
 			openaicompat.WithBaseURL(baseURL),
-			openaicompat.WithAPIKey(token),
+			openaicompat.WithAPIKey(directPlaceholderAPIKey),
 			openaicompat.WithHTTPClient(client),
 			openaicompat.WithHeaders(headers),
 		)
 	}
 	return anthropic.New(
-		anthropic.WithBaseURL(w.apiURL),
-		anthropic.WithAPIKey(token),
+		anthropic.WithBaseURL(endpointBase),
+		anthropic.WithAPIKey(directPlaceholderAPIKey),
 		anthropic.WithHTTPClient(client),
 		anthropic.WithHeaders(headers),
 	)
@@ -229,8 +253,8 @@ func chatCompletionsBaseURL(apiURL string) (string, error) {
 	return url.JoinPath(trimmed, "v1")
 }
 
-func (w *Worker) model(ctx context.Context, turnID, token string, config modelConfig, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, string, error) {
-	model, err := w.languageModel(ctx, turnID, token, "", config, client)
+func (w *Worker) model(ctx context.Context, config modelConfig, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, string, error) {
+	model, err := w.languageModel(ctx, "", config, client)
 	if err != nil {
 		return nil, "", err
 	}

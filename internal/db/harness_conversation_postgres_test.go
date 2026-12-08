@@ -7,6 +7,7 @@ import (
 	"os"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -85,6 +86,84 @@ func TestHarnessConversationStorePostgres(t *testing.T) {
 	}
 	if got, _, prefix, err := store.LoadHistoryWithAncestors(ctx, fresh); err != nil || len(got) != 0 || prefix != 0 {
 		t.Fatalf("fresh thread inherited messages: %v, %d, %v", got, prefix, err)
+	}
+}
+
+func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) {
+	ctx, _, store, first := newHarnessControlInput(t)
+	root := harness.ThreadID(first.SessionUUID)
+	conv := store.HarnessConversation(HarnessTurnLease{Ref: first})
+
+	wmBefore, err := conv.LoadWatermark(ctx, root)
+	if err != nil || wmBefore.Exists {
+		t.Fatalf("unexpected initial watermark before thread history: %+v, %v", wmBefore, err)
+	}
+
+	claim, err := store.ClaimHarnessTurn(ctx, first, HarnessTurnDelivery{}, "claimed", time.Now().Add(150*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claim.Session.UUID != first.SessionUUID || !claim.Watermark.Exists || claim.Watermark.MessageCount != 0 || claim.Watermark.LatestSummaryAt != 0 {
+		t.Fatalf("initial claim session/watermark mismatch: session=%q wm=%+v", claim.Session.UUID, claim.Watermark)
+	}
+
+	conv = store.HarnessConversation(claim.Lease)
+	if err := conv.AppendMessages(ctx, root, []harness.MessageWithID{
+		{ID: "u1", Message: harness.UserMessage{Text: "turn 1"}},
+		{ID: "a1", Message: harness.AssistantMessage{Text: "reply 1"}},
+		{ID: "u2", Message: harness.UserMessage{Text: "turn 2"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.SaveCompactionSummary(ctx, root, "compacted u1..a1", 2); err != nil {
+		t.Fatal(err)
+	}
+
+	wmAfter, err := conv.LoadWatermark(ctx, root)
+	if err != nil || !wmAfter.Exists || wmAfter.MessageCount != 3 || wmAfter.LatestSummaryAt != 2 || wmAfter.LatestSummaryDigest != HarnessSummaryDigest("compacted u1..a1") {
+		t.Fatalf("watermark after append+compact = %+v, %v", wmAfter, err)
+	}
+
+	if err := conv.SaveCompactionSummary(ctx, root, "compacted u1..a1 revised", 2); err != nil {
+		t.Fatal(err)
+	}
+	wmRevised, err := conv.LoadWatermark(ctx, root)
+	if err != nil || wmRevised.LatestSummaryDigest != HarnessSummaryDigest("compacted u1..a1 revised") || wmRevised.LatestSummaryDigest == wmAfter.LatestSummaryDigest {
+		t.Fatalf("watermark digest did not update on same-seq summary overwrite: %+v, %v", wmRevised, err)
+	}
+	if err := conv.SaveCompactionSummary(ctx, root, "compacted u1..a1", 2); err != nil {
+		t.Fatal(err)
+	}
+
+	startFrom := int64(2)
+	upTo := int64(3)
+	delta, err := conv.LoadSequencedHistoryRange(ctx, root, &startFrom, &upTo)
+	if err != nil || len(delta) != 1 || delta[0].Seq != 3 || delta[0].ID != "u2" || !reflect.DeepEqual(delta[0].Message, harness.UserMessage{Text: "turn 2"}) {
+		t.Fatalf("sequenced range delta = %+v, %v", delta, err)
+	}
+
+	child, err := conv.SpawnThread(ctx, root, "delegation-1", harness.SpawnContext{InheritUpTo: &upTo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ancestors, err := conv.LoadAncestorPrefix(ctx, child)
+	wantAncestors := []harness.Message{HarnessSummaryMessage("compacted u1..a1"), harness.UserMessage{Text: "turn 2"}}
+	if err != nil || !reflect.DeepEqual(ancestors, wantAncestors) {
+		t.Fatalf("ancestor prefix = %+v, want %+v, err=%v", ancestors, wantAncestors, err)
+	}
+
+	time.Sleep(180 * time.Millisecond)
+	reclaim, err := store.ClaimHarnessTurn(ctx, first, HarnessTurnDelivery{TaskUUID: claim.Task.UUID, Kind: claim.Task.Kind}, "reclaimed", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reclaim.Session.UUID != first.SessionUUID || !reclaim.Watermark.Exists || reclaim.Watermark.MessageCount != 3 || reclaim.Watermark.LatestSummaryAt != 2 {
+		t.Fatalf("reclaim did not carry populated session + watermark: session=%q wm=%+v", reclaim.Session.UUID, reclaim.Watermark)
+	}
+
+	batch, count, err := store.LoadHarnessToolContinuation(ctx, reclaim.Lease.Ref, uuid.NewString())
+	if err != nil || len(batch) != 0 || count != 0 {
+		t.Fatalf("LoadHarnessToolContinuation = (%d, %d, %v)", len(batch), count, err)
 	}
 }
 

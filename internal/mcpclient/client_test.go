@@ -250,3 +250,101 @@ func TestSessionCloseDeleteTimeoutAndInt64ArgumentsAndPageCap(t *testing.T) {
 		t.Fatalf("expected connection_failed when pagination exceeds maxToolPages, got %+v", disc)
 	}
 }
+
+func TestDiscoverInstructionsCaptureAndSizeLimit(t *testing.T) {
+	newStub := func(instructions string, listCalls *atomic.Int32) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			var rpc struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&rpc)
+			switch rpc.Method {
+			case "initialize":
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Mcp-Session-Id", "sid-instr")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpc.ID,
+					"result": map[string]any{
+						"protocolVersion": "2025-11-25",
+						"capabilities":    map[string]any{"tools": map[string]any{}},
+						"serverInfo":      map[string]string{"name": "demo", "version": "1.0.0"},
+						"instructions":    instructions,
+					},
+				})
+			case "notifications/initialized":
+				w.WriteHeader(http.StatusAccepted)
+			case "tools/list":
+				listCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      rpc.ID,
+					"result": map[string]any{
+						"tools": []map[string]any{{
+							"name":        "ping",
+							"description": "Ping",
+							"inputSchema": map[string]any{"type": "object"},
+						}},
+					},
+				})
+			}
+		}))
+	}
+
+	var calls1 atomic.Int32
+	srv1 := newStub("  Keep {{literal}} and strip\x00nul.\n\n  ", &calls1)
+	defer srv1.Close()
+	got1 := Discover(t.Context(), srv1.Client().Transport, DiscoveryRequest{
+		ServerName:   "guide",
+		ServerURL:    srv1.URL,
+		ServerPrefix: "guide",
+	})
+	if got1.Status != db.HarnessMCPCatalogReady || got1.Instructions != "  Keep {{literal}} and stripnul." {
+		t.Fatalf("unexpected instructions discovery: %+v", got1)
+	}
+
+	var calls2 atomic.Int32
+	srv2 := newStub("   \n\t  ", &calls2)
+	defer srv2.Close()
+	got2 := Discover(t.Context(), srv2.Client().Transport, DiscoveryRequest{
+		ServerName:   "blank",
+		ServerURL:    srv2.URL,
+		ServerPrefix: "blank",
+	})
+	if got2.Status != db.HarnessMCPCatalogReady || got2.Instructions != "" {
+		t.Fatalf("expected blank instructions omitted, got %+v", got2)
+	}
+
+	const serverName = "exact_srv"
+	headerBytes := len("### MCP server: " + serverName + "\n\n")
+	exactBody := strings.Repeat("a", MaxAttributedInstructionsBytes-headerBytes)
+	var calls3 atomic.Int32
+	srv3 := newStub(exactBody, &calls3)
+	defer srv3.Close()
+	got3 := Discover(t.Context(), srv3.Client().Transport, DiscoveryRequest{
+		ServerName:   serverName,
+		ServerURL:    srv3.URL,
+		ServerPrefix: serverName,
+	})
+	if got3.Status != db.HarnessMCPCatalogReady || len(got3.Instructions) != len(exactBody) {
+		t.Fatalf("expected exact 32 KiB boundary accepted, got status=%q err=%q len=%d", got3.Status, got3.ErrorCode, len(got3.Instructions))
+	}
+
+	var calls4 atomic.Int32
+	srv4 := newStub(exactBody+"b", &calls4)
+	defer srv4.Close()
+	got4 := Discover(t.Context(), srv4.Client().Transport, DiscoveryRequest{
+		ServerName:   serverName,
+		ServerURL:    srv4.URL,
+		ServerPrefix: serverName,
+	})
+	if got4.Status != db.HarnessMCPCatalogConnectionFailed || got4.ErrorCode != "mcp_instructions_too_large" || calls4.Load() != 0 {
+		t.Fatalf("expected oversized instructions rejected before tools/list, got %+v listCalls=%d", got4, calls4.Load())
+	}
+}

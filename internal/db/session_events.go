@@ -17,6 +17,8 @@ type sessionEventBatchResult struct {
 	SettledInputEventIDs  []string
 	HarnessControlSignals []HarnessControlSignal
 	SessionTerminated     bool
+	WorkerActive          bool
+	CheckHarnessDispatch  bool
 }
 
 type sessionEventWriteResult struct {
@@ -59,24 +61,9 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	var lastProcessedAt time.Time
 	for _, event := range events {
 		if harnessInterruptEvent(session, event) {
-			stored, signal, err := insertHarnessInterruptTx(ctx, executor, &session, primary, &worker, event)
-			if err != nil {
+			if err := applyHarnessInterruptEventTx(ctx, executor, &session, &primary, &worker, event, &result, &lastProcessedAt); err != nil {
 				return sessionEventBatchResult{}, err
 			}
-			result.Events = append(result.Events, stored...)
-			if signal != nil {
-				result.HarnessControlSignals = append(result.HarnessControlSignals, *signal)
-			}
-			for _, next := range stored {
-				if next.ProcessedAt.After(lastProcessedAt) {
-					lastProcessedAt = next.ProcessedAt
-				}
-				trackPrimaryThreadStatus(&primary, next)
-				if status, ok := maevents.SessionStatus(next.EventType); ok {
-					session.Status = status
-				}
-			}
-			result.SettledInputEventIDs = append(result.SettledInputEventIDs, event.ExternalID)
 			continue
 		}
 		settled := settledInterrupts[event.ExternalID] || idleSessionInterrupt(primary, worker, event)
@@ -100,6 +87,9 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 				if err := enqueueHarnessTurnTx(ctx, NewHarnessTurnMapper(executor), session, write.Event); err != nil {
 					return sessionEventBatchResult{}, err
 				}
+				if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && write.Event.EventType == "user.message" {
+					result.CheckHarnessDispatch = true
+				}
 				result.Events = append(result.Events, write.Event)
 				if settled {
 					result.SettledInputEventIDs = append(result.SettledInputEventIDs, write.Event.ExternalID)
@@ -117,7 +107,40 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		}
 	}
 	result.SessionTerminated = result.SessionTerminated && session.Status == "terminated"
+	result.WorkerActive = worker.Status == "active" && !result.SessionTerminated
 	return result, nil
+}
+
+func applyHarnessInterruptEventTx(
+	ctx context.Context,
+	executor yourbatis.Executor,
+	session *Session,
+	primary *SessionThread,
+	worker *codeSessionInputStateRow,
+	event SessionEvent,
+	result *sessionEventBatchResult,
+	lastProcessedAt *time.Time,
+) error {
+	stored, signal, err := insertHarnessInterruptTx(ctx, executor, session, *primary, worker, event)
+	if err != nil {
+		return err
+	}
+	result.Events = append(result.Events, stored...)
+	if signal != nil {
+		result.HarnessControlSignals = append(result.HarnessControlSignals, *signal)
+	}
+	for _, next := range stored {
+		if next.ProcessedAt.After(*lastProcessedAt) {
+			*lastProcessedAt = next.ProcessedAt
+		}
+		trackPrimaryThreadStatus(primary, next)
+		if status, ok := maevents.SessionStatus(next.EventType); ok {
+			session.Status = status
+		}
+	}
+	result.SettledInputEventIDs = append(result.SettledInputEventIDs, event.ExternalID)
+	result.CheckHarnessDispatch = true
+	return nil
 }
 
 func sessionClientEventBatchTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent, startTurn bool, minProcessedAt time.Time) ([]SessionEvent, error) {

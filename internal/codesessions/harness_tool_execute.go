@@ -13,18 +13,25 @@ import (
 type HarnessToolExecuteConsumer func(context.Context, *slog.Logger, func(context.Context, db.HarnessToolExecution) HarnessToolEventDecision)
 
 func (h *Handler) publishDispatchableHarnessToolExecutions(ctx context.Context) error {
-	if h == nil || h.db == nil || h.service == nil || h.service.harnessToolExecutePublisher == nil {
+	if h == nil || h.service == nil {
 		return nil
 	}
-	items, err := h.db.ListDispatchableHarnessToolExecutions(ctx, 64)
+	return h.service.publishDispatchableHarnessToolExecutions(ctx)
+}
+
+func (s *Service) publishDispatchableHarnessToolExecutions(ctx context.Context) error {
+	if s == nil || s.db == nil || s.harnessToolExecutePublisher == nil {
+		return nil
+	}
+	items, err := s.db.ListDispatchableHarnessToolExecutions(ctx, 64)
 	if err != nil {
 		return err
 	}
 	var publishErr error
 	for _, item := range items {
-		if err := h.service.harnessToolExecutePublisher(ctx, item); err != nil {
+		if err := s.harnessToolExecutePublisher(ctx, item); err != nil {
 			publishErr = errors.Join(publishErr, err)
-		} else if err := h.db.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID); err != nil {
+		} else if err := s.db.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID); err != nil {
 			publishErr = errors.Join(publishErr, err)
 		}
 		if ctx.Err() != nil {

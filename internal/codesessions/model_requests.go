@@ -120,8 +120,73 @@ func (s *Service) BeginModelRequest(ctx context.Context, workspaceID, sessionID,
 	return s.beginModelRequest(ctx, workspaceID, sessionID, codeSessionID, agentID, model, nil)
 }
 
-func (s *Service) BeginHarnessModelRequest(ctx context.Context, lease db.HarnessTurnLease, sessionID, codeSessionID, model string) (*ModelRequest, error) {
-	return s.beginModelRequest(ctx, lease.Ref.WorkspaceUUID, sessionID, codeSessionID, "", model, &lease)
+func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTurnClaim, model string, compaction bool) (*ModelRequest, error) {
+	codeSession := claim.CodeSession
+	if codeSession.Status != "active" || s.sink == nil {
+		return nil, db.ErrInvalidState
+	}
+	lease := claim.Lease
+	if codeSession.UUID != lease.CodeSessionUUID ||
+		codeSession.OrganizationUUID != lease.Ref.OrganizationUUID ||
+		codeSession.SessionUUID != lease.Ref.SessionUUID {
+		return nil, db.ErrWorkerEpochMismatch
+	}
+	threadID, child, err := s.resolveClaimedHarnessThread(ctx, claim)
+	if err != nil {
+		return nil, err
+	}
+	startID, err := modelRequestStartID(codeSession.ExternalID, &lease)
+	if err != nil {
+		return nil, err
+	}
+	calculator, err := s.billing.Scope(ctx, codeSession.OrganizationUUID, codeSession.WorkspaceUUID, model)
+	if err != nil {
+		return nil, err
+	}
+	request := &ModelRequest{
+		calculator:           calculator,
+		SuppressPublicOutput: compaction,
+		StartID:              startID,
+		CodeSessionID:        codeSession.ExternalID,
+		ThreadID:             threadID,
+		Model:                model,
+		codeSession:          codeSession,
+		harnessLease:         &lease,
+		harnessCompaction:    compaction,
+	}
+	if child {
+		request.toolThreadID = threadID
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	err = s.publishModelRequestEvent(ctx, request, modelRequestEvent{ID: request.StartID, Type: "span.model_request_start", CreatedAt: now, ProcessedAt: now}, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return request, nil
+}
+
+func (s *Service) resolveClaimedHarnessThread(ctx context.Context, claim db.HarnessTurnClaim) (string, bool, error) {
+	if claim.Subagent != nil && claim.Subagent.ExternalID != "" {
+		return claim.Subagent.ExternalID, true, nil
+	}
+	if claim.Lease.Ref.EffectiveThreadUUID() != claim.Lease.Ref.SessionUUID {
+		return s.resolveModelRequestThread(ctx, claim.CodeSession, "", &claim.Lease)
+	}
+	if claim.CodeSession.SessionUUID != "" {
+		if cached, ok := s.primaryThreadIDs.Load(claim.CodeSession.SessionUUID); ok {
+			if id, valid := cached.(string); valid && id != "" {
+				return id, false, nil
+			}
+		}
+	}
+	id, err := s.modelRequestThread(ctx, claim.CodeSession, "")
+	if err != nil {
+		return "", false, err
+	}
+	if claim.CodeSession.SessionUUID != "" && id != "" {
+		s.primaryThreadIDs.Store(claim.CodeSession.SessionUUID, id)
+	}
+	return id, false, nil
 }
 
 func (s *Service) beginModelRequest(ctx context.Context, workspaceID, sessionID, codeSessionID, agentID, model string, lease *db.HarnessTurnLease) (*ModelRequest, error) {
@@ -166,10 +231,6 @@ func (s *Service) modelRequest(ctx context.Context, codeSession db.CodeSession, 
 		request.toolThreadID = threadID
 	}
 	return request, nil
-}
-
-func (r *ModelRequest) IsHarness() bool {
-	return r.harnessLease != nil
 }
 
 func (s *Service) resolveModelRequestThread(ctx context.Context, code db.CodeSession, agentID string, lease *db.HarnessTurnLease) (string, bool, error) {
@@ -414,6 +475,15 @@ func validateHarnessInjectedMessages(messages []harness.MessageWithID) error {
 		case harness.MessageSourceSkillInvocation:
 			if !IsHarnessSkillName(user.Source.Name) {
 				return fmt.Errorf("%w: invalid injected skill invocation name", ErrProtocol)
+			}
+		case harness.MessageSourceMCPInstructions:
+			if len(user.Source.MCPServers) == 0 && !user.Source.Update {
+				return fmt.Errorf("%w: injected mcp instructions requires servers or update", ErrProtocol)
+			}
+			for _, item := range user.Source.MCPServers {
+				if item.ServerName == "" || item.Digest == "" {
+					return fmt.Errorf("%w: invalid injected mcp instruction entry", ErrProtocol)
+				}
 			}
 		default:
 			return fmt.Errorf("%w: unsupported injected message source", ErrProtocol)

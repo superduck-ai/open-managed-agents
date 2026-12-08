@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+
 interface ForegroundProcess {
   pid: number;
   cwd?: string;
@@ -11,6 +13,41 @@ interface ProcessInfo {
       foreground_processes?: ForegroundProcess[];
     };
   };
+}
+
+interface HistoryLoadObservation {
+  session_uuid?: string;
+  thread_uuid?: string;
+  source: string;
+  sync_mode: string;
+  reused_msgs: number;
+  pg_rows_fetched: number;
+  summary_seq?: number;
+  max_seq: number;
+  elapsed_us: number;
+  observed_at: string;
+}
+
+interface HistoryCacheStats {
+  l1_hits: number;
+  l2_hydrations: number;
+  exact_hits: number;
+  delta_syncs: number;
+  compaction_syncs: number;
+  cold_loads: number;
+  reused_messages: number;
+  pg_rows_fetched: number;
+  memory_entries: number;
+  memory_bytes: number;
+  disk_entries: number;
+  disk_bytes: number;
+  last_load?: HistoryLoadObservation;
+}
+
+interface WorkerRuntimeFile {
+  pid?: number;
+  owned_shards?: number[];
+  history_cache?: HistoryCacheStats;
 }
 
 interface WorkerPhase {
@@ -52,6 +89,51 @@ function foregroundProcesses(
   } catch {
     return undefined;
   }
+}
+
+function readWorkerStateFile(
+  root: string,
+  instance: number,
+  expectedPid?: number,
+): WorkerRuntimeFile | undefined {
+  if (!expectedPid) return undefined;
+  const bound = existsSync(`${root}/.run/env.json`);
+  const stateDir = bound
+    ? `${root}/.run/generated/ctl`
+    : `${root}/tmp/dev-harness/ctl`;
+  const filePath = `${stateDir}/worker-${instance}.json`;
+  if (!existsSync(filePath)) return undefined;
+  try {
+    const parsed: WorkerRuntimeFile = JSON.parse(
+      readFileSync(filePath, "utf8"),
+    );
+    if (parsed.pid !== expectedPid) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${bytes}B`;
+}
+
+function formatDurationUs(us: number): string {
+  if (us >= 1000) return `${(us / 1000).toFixed(2)}ms`;
+  return `${us}µs`;
+}
+
+function shortId(value: string | undefined): string {
+  if (!value) return "—";
+  return value.length > 8 ? value.slice(0, 8) : value;
+}
+
+function formatObservedTime(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) return iso;
+  return parsed.toLocaleTimeString("en-GB");
 }
 
 function readWorkerPhase(
@@ -183,11 +265,19 @@ interface WorkerSnapshot {
   numericLoops: number;
   launcherPid?: number;
   hasProcess: boolean;
+  ownedShards?: number;
+  cache?: HistoryCacheStats;
 }
 
 interface WorkerHistory {
   lastExit: string;
   lastInput: string;
+}
+
+interface LatestResumeRecord {
+  workerIndex: number;
+  observedAtMs: number;
+  load: HistoryLoadObservation;
 }
 
 function isLauncherCommand(command: string, prefixes: string[]): boolean {
@@ -198,6 +288,7 @@ function isLauncherCommand(command: string, prefixes: string[]): boolean {
 
 function inspectWorker(
   pane: string,
+  instance: number,
   root: string,
   history: WorkerHistory,
   launcherPrefixes: string[],
@@ -243,13 +334,66 @@ function inspectWorker(
         : launcher
           ? "Waiting for a Worker process"
           : "Launcher stopped";
+  const runtimeState = readWorkerStateFile(root, instance, worker?.pid);
   return {
     status,
     activeLoops,
     numericLoops: typeof activeLoops === "number" ? activeLoops : 0,
     launcherPid: launcher?.pid,
     hasProcess: Boolean(launcher || worker),
+    ownedShards: runtimeState?.owned_shards?.length,
+    cache: runtimeState?.history_cache,
   };
+}
+
+function renderCacheLines(
+  snapshots: WorkerSnapshot[],
+  latestResume: LatestResumeRecord | undefined,
+): string[] {
+  const activeCaches = snapshots.filter((item) => item.cache !== undefined);
+  if (activeCaches.length === 0) return [];
+
+  let l1 = 0;
+  let l2 = 0;
+  let delta = 0;
+  let cold = 0;
+  let reused = 0;
+  let pgRows = 0;
+  for (const item of snapshots) {
+    if (!item.cache) continue;
+    l1 += item.cache.l1_hits ?? 0;
+    l2 += item.cache.l2_hydrations ?? 0;
+    delta += item.cache.delta_syncs ?? 0;
+    cold += item.cache.cold_loads ?? 0;
+    reused += item.cache.reused_messages ?? 0;
+    pgRows += item.cache.pg_rows_fetched ?? 0;
+  }
+  const totalResumes = l1 + l2 + cold;
+  const hitRate =
+    totalResumes > 0 ? `${(((l1 + l2) / totalResumes) * 100).toFixed(1)}%` : "—";
+
+  const out = [
+    `Resume cache · Hit ${hitRate} · L1-Mem ${l1} · L2-JSONL ${l2} · PG-Delta ${delta} · PG-Cold ${cold} · Reused ${reused} msgs / PG ${pgRows} rows`,
+  ];
+  snapshots.forEach((item, index) => {
+    const c = item.cache;
+    if (!c) {
+      out.push(`  W${index + 1} cache   —`);
+      return;
+    }
+    out.push(
+      `  W${index + 1} cache   L1 ${c.l1_hits} · L2-JSONL ${c.l2_hydrations} · ΔPG ${c.delta_syncs} · Cold ${c.cold_loads} · mem ${formatBytes(c.memory_bytes)} (${c.memory_entries}) / disk ${formatBytes(c.disk_bytes)} (${c.disk_entries} jsonl)`,
+    );
+  });
+  if (latestResume) {
+    const load = latestResume.load;
+    out.push(
+      `Last resume  W${latestResume.workerIndex} · ${formatObservedTime(load.observed_at)} · ${load.source} (${load.sync_mode}) · reused ${load.reused_msgs} · pg_rows ${load.pg_rows_fetched} · seq ${load.max_seq} · ${formatDurationUs(load.elapsed_us)} · thread ${shortId(load.thread_uuid)}`,
+    );
+  } else {
+    out.push("Last resume  —");
+  }
+  return out;
 }
 
 async function watchWorkers(panes: string[], root: string) {
@@ -264,6 +408,7 @@ async function watchWorkers(panes: string[], root: string) {
   }));
   let latestExit = "—";
   let latestInput = "—";
+  let latestResume: LatestResumeRecord | undefined;
 
   while (true) {
     const snapshots = panes.map((pane, index) => {
@@ -272,6 +417,7 @@ async function watchWorkers(panes: string[], root: string) {
       const prevInput = history.lastInput;
       const snapshot = inspectWorker(
         pane,
+        index + 1,
         root,
         history,
         launcherPrefixes,
@@ -279,9 +425,24 @@ async function watchWorkers(panes: string[], root: string) {
       );
       if (history.lastExit !== prevExit) latestExit = history.lastExit;
       if (history.lastInput !== prevInput) latestInput = history.lastInput;
+      const candidate = snapshot.cache?.last_load;
+      if (candidate?.observed_at) {
+        const ts = Date.parse(candidate.observed_at);
+        if (
+          !Number.isNaN(ts) &&
+          (!latestResume || ts >= latestResume.observedAtMs)
+        ) {
+          latestResume = {
+            workerIndex: index + 1,
+            observedAtMs: ts,
+            load: candidate,
+          };
+        }
+      }
       return snapshot;
     });
     const updated = new Date().toLocaleTimeString("en-GB");
+    const cacheLines = renderCacheLines(snapshots, latestResume);
     const lines =
       snapshots.length === 1
         ? [
@@ -291,15 +452,20 @@ async function watchWorkers(panes: string[], root: string) {
             `Last exit  ${histories[0].lastExit}`,
             `Last input ${histories[0].lastInput}`,
             `Launcher   PID ${snapshots[0].launcherPid ?? "—"} · ${updated}`,
+            ...cacheLines,
           ]
         : [
             `Harness Worker status · Active loops ${snapshots.reduce((sum, item) => sum + item.numericLoops, 0)} · ${updated}`,
-            ...snapshots.map(
-              (item, index) =>
-                `Worker ${index + 1}   loops ${item.activeLoops} · ${item.status} · Launcher ${item.launcherPid ?? "—"}`,
-            ),
+            ...snapshots.map((item, index) => {
+              const shardSuffix =
+                item.ownedShards !== undefined
+                  ? ` · shards ${item.ownedShards}`
+                  : "";
+              return `Worker ${index + 1}   loops ${item.activeLoops} · ${item.status} · Launcher ${item.launcherPid ?? "—"}${shardSuffix}`;
+            }),
             `Last exit  ${latestExit}`,
             `Last input ${latestInput}`,
+            ...cacheLines,
           ];
     const clearScreen = process.stdout.isTTY ? "\x1b[H\x1b[2J" : "";
     process.stdout.write(clearScreen + lines.join("\n") + "\n");

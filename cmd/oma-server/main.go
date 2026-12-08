@@ -455,6 +455,12 @@ func startStateMetrics(ctx context.Context, cfg config.Config, database *db.DB, 
 	consumers := []statemetrics.ConsumerTarget{{Stream: webhooks.StreamName, Consumer: webhooks.DeliveryConsumerName}}
 	if cfg.EnvironmentRunner.CloudHarness {
 		streams = append(streams, harnessworker.TurnsStreamName, harnessworker.ResumesStreamName, harnessworker.ToolExecuteStreamName, harnessworker.ToolEventsStreamName)
+		for shard := range harnessworker.AffinityShardCount {
+			consumers = append(consumers,
+				statemetrics.ConsumerTarget{Stream: harnessworker.TurnsStreamName, Consumer: harnessworker.TurnsShardConsumerName(shard)},
+				statemetrics.ConsumerTarget{Stream: harnessworker.ResumesStreamName, Consumer: harnessworker.ResumesShardConsumerName(shard)},
+			)
+		}
 		consumers = append(consumers,
 			statemetrics.ConsumerTarget{Stream: harnessworker.TurnsStreamName, Consumer: harnessworker.TurnsConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ResumesStreamName, Consumer: harnessworker.ResumesConsumerName},

@@ -4,16 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
-	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
-	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 type HarnessModelFacts struct {
@@ -71,105 +66,7 @@ type HarnessModelFinal struct {
 	Summary             string                   `json:"summary,omitempty"`
 }
 
-func (h *Handler) handleHarnessModelStream(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	credential, err := h.db.GetCodeSessionByOAuthAccessTokenHash(ctx, auth.HashAPIKey(auth.ExtractAPIKey(r)))
-	if err != nil || credential.ExecutionRuntime != sessioncontract.CloudHarnessRuntime ||
-		credential.CodeSessionExternalID != chi.URLParam(r, "code_session_id") {
-		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(err))
-		return
-	}
-	turn, err := uuid.Parse(r.Header.Get(sessioncontract.HarnessTurnHeader))
-	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallInputError(err))
-		return
-	}
-	if credential.HarnessTurnUUID != "" && credential.HarnessTurnUUID != turn.String() {
-		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(db.ErrWorkerEpochMismatch))
-		return
-	}
-	lease := db.HarnessTurnLease{
-		Ref: db.HarnessTurnRef{UUID: turn.String(), OrganizationUUID: credential.OrganizationUUID,
-			WorkspaceUUID: credential.WorkspaceUUID, SessionUUID: credential.PublicSessionUUID,
-			ThreadUUID: credential.HarnessThreadUUID},
-		CodeSessionUUID: credential.CodeSessionUUID, Epoch: credential.WorkerEpoch,
-	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxIngressBodySize))
-	if err := h.consumeHarnessModelStream(ctx, decoder, lease, credential.PublicSessionExternalID, credential.CodeSessionExternalID); err != nil {
-		if errors.Is(err, ErrProtocol) {
-			h.errorAdapter.Write(w, r, toolCallInputError(err))
-			return
-		}
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (h *Handler) consumeHarnessModelStream(ctx context.Context, decoder *json.Decoder, lease db.HarnessTurnLease, sessionID, codeSessionID string) error {
-	var frame HarnessModelFrame
-	if err := decoder.Decode(&frame); err != nil {
-		return errors.Join(ErrProtocol, err)
-	}
-	if frame.Type != HarnessModelOpen {
-		return ErrProtocol
-	}
-	request, err := h.service.resumeHarnessModelRequest(ctx, lease, sessionID, codeSessionID)
-	if err != nil {
-		return err
-	}
-	finished := false
-	defer func() {
-		if !finished {
-			h.service.abortHarnessModelStream(ctx, request)
-		}
-	}()
-	for !finished {
-		frame = HarnessModelFrame{}
-		if err := decoder.Decode(&frame); err != nil {
-			return errors.Join(ErrProtocol, err)
-		}
-		if err := h.service.applyHarnessModelFrame(ctx, request, frame); err != nil {
-			return err
-		}
-		finished = frame.Type == HarnessModelFinish
-	}
-	return nil
-}
-
-func (s *Service) resumeHarnessModelRequest(ctx context.Context, lease db.HarnessTurnLease, sessionID, codeSessionID string) (*ModelRequest, error) {
-	code, err := s.db.GetCodeSessionBySessionExternalID(ctx, lease.Ref.WorkspaceUUID, sessionID)
-	if err != nil {
-		return nil, err
-	}
-	if code.ExternalID != codeSessionID || code.Status != "active" {
-		return nil, db.ErrWorkerEpochMismatch
-	}
-	startID := maevents.HarnessModelRequestID(codeSessionID, lease.Ref.UUID, lease.Epoch)
-	start, err := s.db.GetSessionEvent(ctx, lease.Ref.WorkspaceUUID, sessionID, startID)
-	if err != nil {
-		return nil, err
-	}
-	var event modelRequestEvent
-	if err := json.Unmarshal(start.Payload, &event); err != nil {
-		return nil, err
-	}
-	request, err := s.modelRequest(ctx, code, "", event.Model, &lease)
-	if err != nil {
-		return nil, err
-	}
-	taskKind, err := s.db.HarnessTurnTaskKind(ctx, lease)
-	if err != nil {
-		return nil, err
-	}
-	if taskKind == db.HarnessCompactionTask {
-		request.SuppressPublicOutput = true
-		request.harnessCompaction = true
-	}
-	return request, nil
-}
-
-func (s *Service) applyHarnessModelFrame(ctx context.Context, request *ModelRequest, frame HarnessModelFrame) error {
+func (s *Service) ApplyHarnessModelFrame(ctx context.Context, request *ModelRequest, frame HarnessModelFrame) error {
 	if frame.Index < 0 || frame.Index >= 4096 {
 		return ErrProtocol
 	}
@@ -193,7 +90,7 @@ func (s *Service) applyHarnessModelFrame(ctx context.Context, request *ModelRequ
 	return nil
 }
 
-func (s *Service) abortHarnessModelStream(ctx context.Context, request *ModelRequest) {
+func (s *Service) AbortHarnessModelStream(ctx context.Context, request *ModelRequest) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	result := ModelRequestResult{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}

@@ -44,13 +44,24 @@ func (h *Handler) enqueueWebhooksForSessionEvents(ctx context.Context, workspace
 				}
 			}
 			if !workspaceLoaded {
-				var err error
-				workspaceIDs, err = h.db.GetWorkspaceIdentifiers(ctx, workspaceUUID)
-				if err != nil {
-					h.logger.ErrorContext(ctx, "load workspace identifiers for session webhook", "session_id", sessionID, "error", err)
-					return
+				if principal, ok := auth.PrincipalFromContext(ctx); ok &&
+					principal.WorkspaceUUID == workspaceUUID &&
+					principal.OrganizationUUID != "" &&
+					principal.WorkspaceExternalID != "" {
+					workspaceIDs = db.WorkspaceIdentifiers{
+						OrganizationUUID:    principal.OrganizationUUID,
+						WorkspaceExternalID: principal.WorkspaceExternalID,
+					}
+					workspaceLoaded = true
+				} else {
+					var err error
+					workspaceIDs, err = h.db.GetWorkspaceIdentifiers(ctx, workspaceUUID)
+					if err != nil {
+						h.logger.ErrorContext(ctx, "load workspace identifiers for session webhook", "session_id", sessionID, "error", err)
+						return
+					}
+					workspaceLoaded = true
 				}
-				workspaceLoaded = true
 			}
 			key := webhookEvent.EventType + "\x00" + event.CreatedAt.Format(time.RFC3339Nano)
 			if webhookEvent.ThreadID != nil {

@@ -30,10 +30,10 @@ func TestChatRequestRejectsUnsupportedModes(t *testing.T) {
 			t.Fatalf("status=%d", response.Code)
 		}
 	}
-	if !chatTransportAllowed("", "claim") || !chatTransportAllowed("cloud_harness", "cloud_harness") {
-		t.Fatal("expected claim and cloud_harness transports to be allowed")
+	if !chatTransportAllowed("", "claim") {
+		t.Fatal("expected claim transport to be allowed")
 	}
-	if chatTransportAllowed("cloud_harness", "claim") || chatTransportAllowed("", "cloud_harness") || chatTransportAllowed("", "sse") {
+	if chatTransportAllowed("cloud_harness", "cloud_harness") || chatTransportAllowed("cloud_harness", "claim") || chatTransportAllowed("", "cloud_harness") || chatTransportAllowed("", "sse") {
 		t.Fatal("unexpected chat transport allowance")
 	}
 }

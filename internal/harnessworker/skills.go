@@ -11,7 +11,6 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
 
 const maxHarnessSkillResponseBytes = 16 << 20
@@ -121,12 +120,11 @@ func (w *Worker) fetchHarnessSkills(ctx context.Context, claim db.HarnessTurnCla
 	if directory != "" {
 		endpoint += "?directory=" + url.QueryEscape(directory)
 	}
-	client := llmproviders.NewHTTPClient(0)
-	response, err := sendSandboxToolRequest(ctx, client, http.MethodGet, endpoint, token)
+	response, err := sendSandboxToolRequest(ctx, w.httpClient(), http.MethodGet, endpoint, token)
 	if err != nil {
 		return nil, err
 	}
-	defer response.Body.Close()
+	defer closeHTTPResponseBody(response.Body)
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("harness skill gateway returned HTTP %d", response.StatusCode)
 	}

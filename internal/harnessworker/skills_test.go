@@ -1,7 +1,6 @@
 package harnessworker
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,7 +11,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
@@ -153,15 +151,8 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 }
 
 func TestRunModelStreamForwardsInjectedSkillMessages(t *testing.T) {
-	facts := codesessions.HarnessModelFacts{EndedAt: time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)}
-	rawFacts, err := json.Marshal(facts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frames := make(chan []codesessions.HarnessModelFrame, 1)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get(sessioncontract.HarnessModelStreamHeader)
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, event := range []struct {
 			name string
@@ -176,27 +167,10 @@ func TestRunModelStreamForwardsInjectedSkillMessages(t *testing.T) {
 		} {
 			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data)
 		}
-		_, _ = fmt.Fprintf(w, "\n%s%s %s\n\n", sessioncontract.HarnessModelFactsComment, key, base64.RawURLEncoding.EncodeToString(rawFacts))
-	})
-	mux.HandleFunc("/v1/code/sessions/test/worker/events", func(w http.ResponseWriter, r *http.Request) {
-		decoder := json.NewDecoder(r.Body)
-		var received []codesessions.HarnessModelFrame
-		for {
-			var frame codesessions.HarnessModelFrame
-			if err := decoder.Decode(&frame); err != nil {
-				if err != io.EOF {
-					t.Error(err)
-				}
-				break
-			}
-			received = append(received, frame)
-		}
-		frames <- received
-		w.WriteHeader(http.StatusNoContent)
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	worker := Worker{apiURL: server.URL}
+	worker, starter := newDirectTestWorker(server.URL)
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
 		CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
@@ -216,10 +190,10 @@ func TestRunModelStreamForwardsInjectedSkillMessages(t *testing.T) {
 		cloudharness.UserMessage{Text: injected[0].Text, Source: injected[0].Source},
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
-	if err := worker.runModelStream(t.Context(), claim, "tok", cfg, nil, history, []cloudharness.StepInput{input}, injected); err != nil {
+	if err := worker.runModelStream(t.Context(), claim, cfg, nil, history, []cloudharness.StepInput{input}, injected); err != nil {
 		t.Fatal(err)
 	}
-	received := <-frames
+	received := starter.latestFrames()
 	final := received[len(received)-1].Result
 	if final == nil || final.Next != codesessions.HarnessModelTool || len(final.Calls) != 1 || final.Calls[0].Name != sessioncontract.HarnessSkillTool {
 		t.Fatalf("unexpected final result: %+v", final)

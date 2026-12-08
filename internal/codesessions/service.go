@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
@@ -58,6 +59,10 @@ type Service struct {
 	harnessWake                 chan struct{}
 	harnessTurnWake             chan struct{}
 	harnessToolExecuteWake      chan struct{}
+	immediateHarnessOutbox      bool
+	primaryThreadIDs            sync.Map
+	harnessPubMu                sync.Mutex
+	harnessPubs                 map[string]*harnessPubGroup
 }
 
 func (s *Service) PurgeWorkerEvents(ctx context.Context, codeSessionIDs []string) {
@@ -97,18 +102,31 @@ func (s *Service) reclaimClosedSubscription(codeSession db.CodeSession) {
 }
 
 func NewServiceWithCredentials(database *db.DB, credentials *SessionCredentials, logger *slog.Logger) *Service {
-	// 显式注入避免 Service 在同一进程中各自生成临时 Ed25519 密钥。
 	if credentials == nil {
 		panic("codesessions: session credentials are required")
 	}
+	service := newBaseService(database, logger)
+	service.credentials = credentials
+	return service
+}
+
+func NewHarnessService(database *db.DB, logger *slog.Logger) *Service {
+	service := newBaseService(database, logger)
+	service.immediateHarnessOutbox = true
+	return service
+}
+
+func newBaseService(database *db.DB, logger *slog.Logger) *Service {
 	logger = logging.LoggerOrDefault(logger)
 	broker := workerevents.NewMemory()
 	return &Service{
-		eventPayloads:   eventpayload.New(database, nil),
-		attachmentFiles: database,
-		attachmentHTTP:  newMessageImageHTTPClient(),
-		db:              database, credentials: credentials, logger: logger,
-		workerEvents: broker, workerEventAcks: workerevents.NewMemoryAcknowledgementStore(),
+		eventPayloads:          eventpayload.New(database, nil),
+		attachmentFiles:        database,
+		attachmentHTTP:         newMessageImageHTTPClient(),
+		db:                     database,
+		logger:                 logger,
+		workerEvents:           broker,
+		workerEventAcks:        workerevents.NewMemoryAcknowledgementStore(),
 		harnessWake:            make(chan struct{}, 1),
 		harnessTurnWake:        make(chan struct{}, 1),
 		harnessToolExecuteWake: make(chan struct{}, 1),

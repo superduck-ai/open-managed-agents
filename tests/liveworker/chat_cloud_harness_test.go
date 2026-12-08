@@ -253,7 +253,10 @@ func retryHarnessPublish(t *testing.T, ctx context.Context, f *liveSession, queu
 	published, err := tasks.NextMsgWithContext(ctx)
 	requireOK(t, err)
 	assertHarnessInputDelivery(t, f, published.Data, published.Header, text)
-	delivery, err := stream.GetLastMsgForSubject(ctx, "oma.harness.turns.v1."+f.session.UUID+"."+f.session.UUID)
+	if !strings.HasSuffix(published.Subject, "."+f.session.UUID+"."+f.session.UUID) {
+		t.Fatalf("unexpected harness turn subject %q", published.Subject)
+	}
+	delivery, err := stream.GetLastMsgForSubject(ctx, published.Subject)
 	requireOK(t, err)
 	return accepted, delivery
 }

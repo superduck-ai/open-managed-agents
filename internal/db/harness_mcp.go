@@ -42,6 +42,7 @@ type HarnessMCPCatalog struct {
 	ConfigSHA256        string
 	Status              string
 	Tools               []HarnessMCPCatalogTool
+	Instructions        string
 	LastAttemptTurnUUID *string
 	ErrorCode           string
 	DiscoveredAt        time.Time
@@ -139,8 +140,9 @@ func (d *DB) ListHarnessMCPCatalogs(ctx context.Context, sessionUUID, threadUUID
 		result[i] = HarnessMCPCatalog{
 			SessionUUID: r.SessionUUID, ThreadUUID: r.ThreadUUID, ServerName: r.ServerName,
 			ServerPrefix: r.ServerPrefix, ServerURL: r.ServerURL, ConfigSHA256: r.ConfigSHA256,
-			Status: r.Status, Tools: tools, LastAttemptTurnUUID: r.LastAttemptTurnUUID,
-			ErrorCode: r.ErrorCode, DiscoveredAt: r.DiscoveredAt, UpdatedAt: r.UpdatedAt,
+			Status: r.Status, Tools: tools, Instructions: r.Instructions,
+			LastAttemptTurnUUID: r.LastAttemptTurnUUID,
+			ErrorCode:           r.ErrorCode, DiscoveredAt: r.DiscoveredAt, UpdatedAt: r.UpdatedAt,
 		}
 	}
 	return result, nil
@@ -159,7 +161,7 @@ func (d *DB) UpsertHarnessMCPCatalog(ctx context.Context, catalog HarnessMCPCata
 		SessionUUID: catalog.SessionUUID, ThreadUUID: cmp.Or(catalog.ThreadUUID, catalog.SessionUUID),
 		ServerName: catalog.ServerName, ServerPrefix: catalog.ServerPrefix, ServerURL: catalog.ServerURL,
 		ConfigSHA256: catalog.ConfigSHA256, Status: catalog.Status, ToolsJSON: string(encoded),
-		LastAttemptTurnUUID: catalog.LastAttemptTurnUUID, ErrorCode: catalog.ErrorCode,
+		Instructions: catalog.Instructions, LastAttemptTurnUUID: catalog.LastAttemptTurnUUID, ErrorCode: catalog.ErrorCode,
 	})
 }
 

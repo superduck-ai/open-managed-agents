@@ -68,25 +68,31 @@ func TestHarnessServerKeepsOnePullOpenPerChannel(t *testing.T) {
 	for turnsPolling < 5 || resumesPolling < 5 {
 		select {
 		case <-ctx.Done():
-			t.Fatal("worker did not poll both consumers")
+			t.Fatal("worker did not poll all shard consumers")
 		case <-ticker.C:
 		}
 		for _, check := range []struct {
-			name     string
-			consumer jetstream.Consumer
-			count    *int
+			name      string
+			consumers []jetstream.Consumer
+			count     *int
 		}{
-			{"turns", queue.turns, &turnsPolling},
-			{"resumes", queue.resumes, &resumesPolling},
+			{"turns", queue.turnsShards[:], &turnsPolling},
+			{"resumes", queue.resumesShards[:], &resumesPolling},
 		} {
-			info, err := check.consumer.Info(ctx)
-			if err != nil {
-				t.Fatal(err)
+			allWaiting := true
+			for shard, consumer := range check.consumers {
+				info, err := consumer.Info(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.NumWaiting > 1 {
+					t.Fatalf("worker opened %d pull requests on %s shard %d while idle", info.NumWaiting, check.name, shard)
+				}
+				if info.NumWaiting != 1 {
+					allWaiting = false
+				}
 			}
-			if info.NumWaiting > 1 {
-				t.Fatalf("worker opened %d pull requests on %s while idle", info.NumWaiting, check.name)
-			}
-			if info.NumWaiting == 1 {
+			if allWaiting {
 				*check.count++
 			}
 		}

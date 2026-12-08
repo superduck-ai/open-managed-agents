@@ -335,7 +335,7 @@ launcher_pid=
   IFS='|' read -r next_pid next_config next_args
 } < "$fixture_dir/workers"
 [[ "$first_pid" != "$next_pid" && "$first_config" == "$fixture_dir/repo/.run/generated/config.yaml" && "$first_config" == "$next_config" ]]
-[[ "$first_args" == "-api-url http://oma-fixture-api.localhost:1337 -serve -instance 1 -state-file $fixture_dir/repo/.run/generated/ctl/worker-1.json" && "$first_args" == "$next_args" ]]
+[[ "$first_args" == "-api-url http://oma-fixture-api.localhost:1337 -serve -instance 1 -state-file $fixture_dir/repo/.run/generated/ctl/worker-1.json -cache-dir $fixture_dir/repo/.run/generated/harness-cache/worker-1" && "$first_args" == "$next_args" ]]
 grep -Fxq "harness worker process started pid=$first_pid" "$fixture_dir/launcher-output"
 grep -Fxq "harness worker process started pid=$next_pid" "$fixture_dir/launcher-output"
 grep -Eq "^harness worker process exited pid=$first_pid status=0 elapsed=[0-9]+s$" "$fixture_dir/launcher-output"

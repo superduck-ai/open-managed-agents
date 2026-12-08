@@ -99,7 +99,7 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 	if err := sender.SendToInputQueue(ctx, input, ref.UUID); err != nil {
 		t.Fatal(err)
 	}
-	text, subject := takeTestDeliveryFrom(t, queue.turns, ref.UUID)
+	text, subject := takeTestDeliveryFrom(t, queue.turnsShards[SessionShard(ref.SessionUUID)], ref.UUID)
 	wantTurnSubject := turnSubject(ref.SessionUUID, ref.SessionUUID)
 	if subject != wantTurnSubject {
 		t.Fatalf("turn subject = %q, want %q", subject, wantTurnSubject)
@@ -117,7 +117,7 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 	}, subTurnID); err != nil {
 		t.Fatalf("child thread turn rejected: %v", err)
 	}
-	childText, childSubject := takeTestDeliveryFrom(t, queue.turns, subTurnID)
+	childText, childSubject := takeTestDeliveryFrom(t, queue.turnsShards[SessionShard(ref.SessionUUID)], subTurnID)
 	if childSubject != turnSubject(ref.SessionUUID, subThread) || childText.Turn.ThreadUUID != subThread {
 		t.Fatalf("child turn subject = %q, thread = %q", childSubject, childText.Turn.ThreadUUID)
 	}
@@ -137,7 +137,7 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		delivery, gotSubject := takeTestDeliveryFrom(t, queue.resumes, wake.kind+":"+id)
+		delivery, gotSubject := takeTestDeliveryFrom(t, queue.resumesShards[SessionShard(ref.SessionUUID)], wake.kind+":"+id)
 		if gotSubject != resumeSubject(ref.SessionUUID, ref.SessionUUID) {
 			t.Fatalf("resume subject = %q, want %q", gotSubject, resumeSubject(ref.SessionUUID, ref.SessionUUID))
 		}
@@ -177,7 +177,7 @@ func TestHarnessJetStreamPurgeSessionClearsOnlyTargetSession(t *testing.T) {
 	if err := queue.PurgeSession(ctx, first.SessionUUID); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := takeTestDeliveryFrom(t, queue.turns, second.UUID)
+	got, _ := takeTestDeliveryFrom(t, queue.turnsShards[SessionShard(second.SessionUUID)], second.UUID)
 	if got.Turn.SessionUUID != second.SessionUUID {
 		t.Fatalf("remaining turn = %+v, want session %s", got.Turn, second.SessionUUID)
 	}
@@ -213,7 +213,7 @@ func TestHarnessJetStreamPurgeThreadClearsOnlyTargetThread(t *testing.T) {
 	if err := queue.PurgeThread(ctx, root.SessionUUID, childThread); err != nil {
 		t.Fatal(err)
 	}
-	got, subject := takeTestDeliveryFrom(t, queue.turns, root.UUID)
+	got, subject := takeTestDeliveryFrom(t, queue.turnsShards[SessionShard(root.SessionUUID)], root.UUID)
 	if got.Turn.ThreadUUID != root.SessionUUID || subject != turnSubject(root.SessionUUID, root.SessionUUID) {
 		t.Fatalf("remaining turn = %+v, subject = %q", got.Turn, subject)
 	}
@@ -236,7 +236,7 @@ func TestHarnessJetStreamCarriesMaxSizeUserInput(t *testing.T) {
 	}, ref.UUID); err != nil {
 		t.Fatalf("max-size input rejected: %v", err)
 	}
-	got, _ := takeTestDeliveryFrom(t, queue.turns, ref.UUID)
+	got, _ := takeTestDeliveryFrom(t, queue.turnsShards[SessionShard(ref.SessionUUID)], ref.UUID)
 	if got.Input == nil || got.Input.Text != maxText {
 		t.Fatalf("decoded input length = %d, want %d", len(got.Input.Text), len(maxText))
 	}

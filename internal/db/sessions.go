@@ -806,15 +806,15 @@ func (d *DB) AppendSessionEvents(
 	events []SessionEvent,
 	outcomeEvaluations json.RawMessage,
 ) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionExternalID, events, outcomeEvaluations, nil, nil, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionExternalID, events, outcomeEvaluations, nil, nil, nil, false)
 }
 
 func (d *DB) AppendSessionInputRequest(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, outcomeEvaluations json.RawMessage, request SessionInputRequest) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomeEvaluations, nil, &request, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomeEvaluations, nil, &request, nil, false)
 }
 
 func (d *DB) AppendSessionUserEvents(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, outcomes json.RawMessage, request *SessionInputRequest, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomes, nil, request, enqueueTitle)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomes, nil, request, enqueueTitle, true)
 }
 
 type SessionBudgetTransition struct {
@@ -823,10 +823,10 @@ type SessionBudgetTransition struct {
 }
 
 func (d *DB) AppendSessionBudgetReachedEvents(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, transition SessionBudgetTransition) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, nil, &transition, nil, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, nil, &transition, nil, nil, false)
 }
 
-func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, outcomeEvaluations json.RawMessage, transition *SessionBudgetTransition, request *SessionInputRequest, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
+func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, outcomeEvaluations json.RawMessage, transition *SessionBudgetTransition, request *SessionInputRequest, enqueueTitle SessionTitleEnqueuer, autoCompleteHarnessHandoff bool) (SessionEventChanges, error) {
 	var changes SessionEventChanges
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -865,6 +865,21 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 				return txErr
 			}
 			changes.RetiredCodeSessionIDs = removal.CodeSessionIDs
+		}
+		if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
+			changes.HarnessEvaluated = true
+			changes.HarnessActive = result.WorkerActive && !result.SessionTerminated
+			if autoCompleteHarnessHandoff {
+				changes.InputHandoffCompleted = true
+			}
+			if changes.HarnessActive && result.CheckHarnessDispatch {
+				scope := harnessTurnRef(session, "")
+				rows, listErr := NewHarnessTurnMapper(executor).ListDispatchableForSession(ctx, scope)
+				changes.DispatchableHarnessTurns, txErr = decodeHarnessSessionTurns(scope, rows, listErr)
+				if txErr != nil {
+					return txErr
+				}
+			}
 		}
 		if len(outcomeEvaluations) != 0 {
 			_, txErr = sessionMapper.SetOutcomeEvaluations(ctx, session.WorkspaceUUID, session.ExternalID, agentJSONArg(outcomeEvaluations))

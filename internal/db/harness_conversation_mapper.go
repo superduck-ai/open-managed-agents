@@ -32,14 +32,30 @@ type harnessSummaryRow struct {
 	UpToSeq int64  `db:"up_to_seq"`
 }
 
+type harnessWatermarkRow struct {
+	Fresh               bool   `db:"fresh_context"`
+	MessageCount        int64  `db:"message_count"`
+	StateVersion        uint64 `db:"state_version"`
+	LatestSummarySeq    int64  `db:"latest_summary_seq"`
+	LatestSummaryDigest string `db:"latest_summary_digest"`
+}
+
+type harnessSequencedMessageRow struct {
+	MessageSeq  int64  `db:"message_seq"`
+	MessageID   string `db:"message_id"`
+	MessageData string `db:"message_data"`
+}
+
 type HarnessConversationMapper interface {
 	EnsureRoot(ctx context.Context, key harnessThreadKey) (int64, error)
 	FindThread(ctx context.Context, key harnessThreadKey) (harnessConversationThread, bool, error)
+	FindWatermark(ctx context.Context, key harnessThreadKey) (harnessWatermarkRow, bool, error)
 	LockThread(ctx context.Context, key harnessThreadKey) (harnessConversationThread, error)
 	InsertThread(ctx context.Context, key harnessThreadKey, thread harnessConversationThread) error
 	CloseThread(ctx context.Context, key harnessThreadKey) error
 	MarkCompaction(ctx context.Context, key harnessThreadKey) error
 	LoadMessages(ctx context.Context, key harnessThreadKey, startFrom, upTo *int64) ([]string, error)
+	LoadSequencedMessages(ctx context.Context, key harnessThreadKey, startFrom, upTo *int64) ([]harnessSequencedMessageRow, error)
 	FindMessageByID(ctx context.Context, key harnessThreadKey, messageID string) (string, bool, error)
 	HasMessageID(ctx context.Context, key harnessThreadKey, messageID string) (bool, error)
 	ListTurnMessages(ctx context.Context, key harnessThreadKey, turnUUID string) ([]string, error)

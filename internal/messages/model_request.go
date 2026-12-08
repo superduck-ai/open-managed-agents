@@ -4,11 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/base64"
 	jsonv1 "encoding/json"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -18,13 +16,11 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
-	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 type responseObservation struct {
@@ -81,23 +77,6 @@ func (h *Handler) beginModelRequest(r *http.Request, principal auth.Principal, m
 	if principal.CodeSessionExternalID == "" {
 		return nil, nil
 	}
-	if principal.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
-		id, err := uuid.Parse(r.Header.Get(sessioncontract.HarnessTurnHeader))
-		if err != nil || (principal.HarnessTurnUUID != "" && principal.HarnessTurnUUID != id.String()) {
-			return nil, db.ErrWorkerEpochMismatch
-		}
-		lease := db.HarnessTurnLease{
-			Ref: db.HarnessTurnRef{
-				UUID:             id.String(),
-				OrganizationUUID: principal.OrganizationUUID,
-				WorkspaceUUID:    principal.WorkspaceUUID,
-				SessionUUID:      principal.PublicSessionUUID,
-				ThreadUUID:       principal.HarnessThreadUUID,
-			},
-			CodeSessionUUID: principal.CodeSessionUUID, Epoch: principal.WorkerEpoch,
-		}
-		return h.codeSessions.BeginHarnessModelRequest(r.Context(), lease, principal.PublicSessionExternalID, principal.CodeSessionExternalID, model)
-	}
 	return h.codeSessions.BeginModelRequest(r.Context(), principal.WorkspaceUUID, principal.PublicSessionExternalID,
 		principal.CodeSessionExternalID, strings.TrimSpace(r.Header.Get("X-Claude-Code-Agent-Id")), model)
 }
@@ -105,28 +84,16 @@ func (h *Handler) beginModelRequest(r *http.Request, principal auth.Principal, m
 func (h *Handler) proxyModelRequest(w http.ResponseWriter, r, upstream *http.Request, request *codesessions.ModelRequest, call *modelCall) {
 	observation := &responseObservation{request: request}
 	call.observation = observation
-	workerStream := r.Header.Get(sessioncontract.HarnessModelStreamHeader)
-	workerOwnsStream := request != nil && request.IsHarness()
 	if r.URL.Path == "/v1/chat/completions" {
 		observation.chat = &chatObservation{}
 	}
 	if request != nil {
 		purpose := strings.TrimSpace(r.Header.Get("X-OMA-Model-Purpose"))
 		request.SuppressPublicOutput = purpose == "compaction" || purpose == "session-title"
-		// Claude Code copies this header to assistant.request_id, including HTTP errors.
 		w.Header().Set("Request-Id", request.StartID)
-		// A forwarded Accept-Encoding disables Transport decompression and hides the frames from the observer.
 		upstream.Header.Del("Accept-Encoding")
-		if workerOwnsStream {
-			defer func() {
-				if r.Context().Err() != nil && !observation.complete {
-					h.finishModelRequest(r.Context(), observation)
-				}
-			}()
-		} else {
-			h.publishModelStreamEvents(r.Context(), observation)
-			defer observation.onComplete()
-		}
+		h.publishModelStreamEvents(r.Context(), observation)
+		defer observation.onComplete()
 	}
 	response, err := h.client.Do(upstream)
 	if err != nil {
@@ -151,9 +118,6 @@ func (h *Handler) proxyModelRequest(w http.ResponseWriter, r, upstream *http.Req
 		w.Header().Del("Request-Id")
 		response.Header.Set("Request-Id", request.StartID)
 		observation.streaming = strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream")
-		if workerOwnsStream && observation.streaming {
-			response.Header.Del("Content-Length")
-		}
 		if response.StatusCode >= 400 {
 			observation.result.ErrorType = "http_error"
 		}
@@ -166,21 +130,6 @@ func (h *Handler) proxyModelRequest(w http.ResponseWriter, r, upstream *http.Req
 		}
 		observation.result.ErrorType = "stream_error"
 		h.logger.ErrorContext(r.Context(), "stream Messages upstream response", "error", err)
-	}
-	if workerOwnsStream && observation.streaming && r.Context().Err() == nil {
-		writeHarnessModelFacts(w, observation, workerStream)
-	}
-}
-
-func writeHarnessModelFacts(w http.ResponseWriter, observation *responseObservation, streamKey string) {
-	observation.finish()
-	facts := codesessions.HarnessModelFacts{
-		EndedAt: observation.result.EndedAt, Usage: observation.result.Usage,
-		UpstreamRequestID: observation.result.UpstreamRequestID, ErrorType: observation.result.ErrorType,
-	}
-	raw, err := json.Marshal(facts)
-	if err == nil {
-		_, _ = fmt.Fprintf(w, "\n%s%s %s\n\n", sessioncontract.HarnessModelFactsComment, streamKey, base64.RawURLEncoding.EncodeToString(raw))
 	}
 }
 

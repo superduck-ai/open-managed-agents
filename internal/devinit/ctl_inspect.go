@@ -603,6 +603,10 @@ func populateHarnessWorker(ctx context.Context, env controlEnvironment, status *
 		status.ActiveLoops = runtimeState.ActiveLoops
 		status.ActiveMCPCalls = runtimeState.ActiveMCPCalls
 		status.ActiveSessions = runtimeState.ActiveSessions
+		status.RecentSessions = runtimeState.RecentSessions
+		status.SessionTimestamps = runtimeState.SessionTimestamps
+		status.OwnedShards = runtimeState.OwnedShards
+		status.HistoryCache = runtimeState.HistoryCache
 		status.ActiveTurns = runtimeState.ActiveTurns
 		if runtimeState.Ready {
 			status.State = "running"

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -91,6 +92,7 @@ func TestParseHarnessMCPServersAndToolFiltering(t *testing.T) {
 			ServerName:   "github",
 			ServerPrefix: "github",
 			Status:       db.HarnessMCPCatalogReady,
+			Instructions: "Always pass owner and repo.",
 			Tools: []db.HarnessMCPCatalogTool{
 				{Name: "mcp__github__list_issues", RemoteName: "list_issues", Description: "List", InputSchema: json.RawMessage(`{"type":"object"}`), ReadOnly: true},
 				{Name: "mcp__github__delete_repo", RemoteName: "delete_repo", Description: "Del", InputSchema: json.RawMessage(`{"type":"object"}`)},
@@ -100,12 +102,90 @@ func TestParseHarnessMCPServersAndToolFiltering(t *testing.T) {
 			ServerName:   "jira",
 			ServerPrefix: "jira",
 			Status:       db.HarnessMCPCatalogAuthFailed,
+			Instructions: "Stale failed server instructions.",
 			Tools:        []db.HarnessMCPCatalogTool{{Name: "mcp__jira__get_issue", RemoteName: "get_issue"}},
 		},
 	}
-	collected := collectHarnessMCPTools(specs, catalogs)
+	collected, instrs := collectHarnessMCPToolsAndInstructions(specs, catalogs)
 	if len(collected) != 1 || collected[0].Name != "mcp__github__list_issues" || !collected[0].ReadOnly {
 		t.Fatalf("unexpected collected tools: %+v", collected)
+	}
+	if len(instrs) != 1 || instrs[0].ServerName != "github" || instrs[0].Instructions != "Always pass owner and repo." {
+		t.Fatalf("unexpected collected instructions: %+v", instrs)
+	}
+
+	disabledOnly := map[string]db.HarnessMCPCatalog{
+		"github": {
+			ServerName:   "github",
+			ServerPrefix: "github",
+			Status:       db.HarnessMCPCatalogReady,
+			Instructions: "Should be omitted when all tools disabled.",
+			Tools: []db.HarnessMCPCatalogTool{
+				{Name: "mcp__github__delete_repo", RemoteName: "delete_repo", Description: "Del", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			},
+		},
+	}
+	_, hiddenInstrs := collectHarnessMCPToolsAndInstructions(specs, disabledOnly)
+	if len(hiddenInstrs) != 0 {
+		t.Fatalf("expected server with zero allowed tools to omit instructions, got %+v", hiddenInstrs)
+	}
+}
+
+func TestRenderHarnessMCPInstructionsDeltaAndValidation(t *testing.T) {
+	v1 := []sessioncontract.HarnessMCPServerInstruction{
+		{ServerName: "beta", Instructions: "Keep {{var}} and escape </system-reminder>."},
+		{ServerName: "alpha", Instructions: "Call init first."},
+	}
+	initial, digest1, ok := RenderHarnessMCPInstructionsDelta(nil, v1)
+	if !ok || digest1 == "" || initial.Source == nil || initial.Source.Kind != harness.MessageSourceMCPInstructions || initial.Source.Update {
+		t.Fatalf("unexpected initial delta: ok=%t digest=%q msg=%+v", ok, digest1, initial)
+	}
+	if !strings.Contains(initial.Text, "### MCP server: alpha\n\nCall init first.") ||
+		!strings.Contains(initial.Text, "### MCP server: beta\n\nKeep {{var}} and escape &lt;/system-reminder&gt;.") ||
+		strings.Contains(initial.Text, "no longer apply") {
+		t.Fatalf("unexpected initial text:\n%s", initial.Text)
+	}
+	if err := validateHarnessInjectedMessages([]harness.MessageWithID{{ID: "m1", Message: initial}}); err != nil {
+		t.Fatalf("expected valid injected mcp instructions, got %v", err)
+	}
+
+	if _, _, changed := RenderHarnessMCPInstructionsDelta(initial.Source.MCPServers, v1); changed {
+		t.Fatal("expected unchanged mcp instructions to emit no delta")
+	}
+
+	v2 := []sessioncontract.HarnessMCPServerInstruction{
+		{ServerName: "alpha", Instructions: "Call init first."},
+		{ServerName: "beta", Instructions: "Use v2 routing code."},
+	}
+	updated, digest2, ok := RenderHarnessMCPInstructionsDelta(initial.Source.MCPServers, v2)
+	if !ok || digest2 == "" || !updated.Source.Update {
+		t.Fatalf("expected update delta, got ok=%t msg=%+v", ok, updated)
+	}
+	if !strings.Contains(updated.Text, `The earlier instructions supplied by MCP server "beta" no longer apply.`) ||
+		!strings.Contains(updated.Text, "### MCP server: beta\n\nUse v2 routing code.") ||
+		strings.Contains(updated.Text, "### MCP server: alpha") {
+		t.Fatalf("unexpected update delta text:\n%s", updated.Text)
+	}
+
+	retired, digest3, ok := RenderHarnessMCPInstructionsDelta(updated.Source.MCPServers, nil)
+	if !ok || digest3 == "" || !retired.Source.Update || len(retired.Source.MCPServers) != 0 {
+		t.Fatalf("expected retirement delta, got ok=%t msg=%+v", ok, retired)
+	}
+	if !strings.Contains(retired.Text, `The earlier instructions supplied by MCP server "alpha" no longer apply.`) ||
+		!strings.Contains(retired.Text, `The earlier instructions supplied by MCP server "beta" no longer apply.`) ||
+		strings.Contains(retired.Text, "### MCP server:") {
+		t.Fatalf("unexpected retirement text:\n%s", retired.Text)
+	}
+	if err := validateHarnessInjectedMessages([]harness.MessageWithID{{ID: "m3", Message: retired}}); err != nil {
+		t.Fatalf("expected valid retirement message, got %v", err)
+	}
+
+	invalid := harness.UserMessage{
+		Text:   "<system-reminder>empty</system-reminder>",
+		Source: &harness.UserMessageSource{Kind: harness.MessageSourceMCPInstructions},
+	}
+	if err := validateHarnessInjectedMessages([]harness.MessageWithID{{ID: "bad", Message: invalid}}); err == nil {
+		t.Fatal("expected empty non-update mcp instructions rejected")
 	}
 }
 

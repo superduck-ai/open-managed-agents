@@ -51,7 +51,7 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, _, err := worker.model(t.Context(), "turn", "test-token", config, nil, server.Client())
+	model, _, err := worker.model(t.Context(), config, nil, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

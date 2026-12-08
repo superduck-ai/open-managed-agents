@@ -12,12 +12,15 @@ import (
 )
 
 type SessionEventChanges struct {
-	Replayed              bool
-	InputHandoffCompleted bool
-	Events                []SessionEvent
-	SettledInputEventIDs  []string
-	RetiredCodeSessionIDs []string
-	HarnessControlSignals []HarnessControlSignal
+	Replayed                 bool
+	InputHandoffCompleted    bool
+	HarnessEvaluated         bool
+	HarnessActive            bool
+	Events                   []SessionEvent
+	SettledInputEventIDs     []string
+	RetiredCodeSessionIDs    []string
+	HarnessControlSignals    []HarnessControlSignal
+	DispatchableHarnessTurns []HarnessTurn
 }
 
 func (c SessionEventChanges) WorkerInputEvents() []SessionEvent {

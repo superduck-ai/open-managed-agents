@@ -178,7 +178,7 @@ func (h *Handler) resolveToolEventStatus(ctx context.Context, event db.HarnessTo
 			h.service.TriggerHarnessWake()
 			return HarnessToolEventDecision{}, true
 		}
-		if err := h.publishHarnessWake(ctx, *wake); err != nil {
+		if err := h.service.publishHarnessWake(ctx, *wake); err != nil {
 			h.logger.WarnContext(ctx, "publish harness resume wake from tool event failed",
 				"session_uuid", event.SessionUUID,
 				"thread_uuid", event.ThreadUUID,

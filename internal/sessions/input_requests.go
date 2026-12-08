@@ -32,25 +32,37 @@ func sessionInputRequest(key string, events []byte) (*db.SessionInputRequest, er
 }
 
 func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Request, session db.Session, changes db.SessionEventChanges, request *db.SessionInputRequest) error {
+	harnessFastDispatch := !changes.Replayed &&
+		session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime &&
+		changes.HarnessEvaluated
 	if !changes.Replayed {
 		h.codeSessions.PurgeWorkerEvents(r.Context(), changes.RetiredCodeSessionIDs)
 		recordAcceptedSessionEvents(r.Context(), changes.Events)
 		h.publishSessionEvents(r.Context(), changes.Events)
-		h.enqueueWebhooksForSessionEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, changes.Events)
 		if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
 			for _, signal := range changes.HarnessControlSignals {
 				h.codeSessions.PublishHarnessControl(r.Context(), signal)
 			}
-			if slices.ContainsFunc(changes.Events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) {
+			if harnessFastDispatch {
+				if err := h.codeSessions.DispatchHarnessInputChanges(r.Context(), session, changes); err != nil {
+					h.logger.ErrorContext(r.Context(), "dispatch harness session events", "session_id", session.ExternalID, "error", err)
+					recordSessionHandoffFailure(r.Context(), err)
+					return queueCodeSessionEventsError(err)
+				}
+			}
+			if slices.ContainsFunc(changes.Events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) && len(changes.DispatchableHarnessTurns) == 0 {
 				h.codeSessions.TriggerHarnessTurnDispatch()
 			}
 			if slices.ContainsFunc(changes.Events, func(event db.SessionEvent) bool { return event.EventType == "session.thread_status_idle" }) {
 				h.codeSessions.TriggerHarnessWake()
-				h.codeSessions.TriggerHarnessTurnDispatch()
+				if len(changes.DispatchableHarnessTurns) == 0 {
+					h.codeSessions.TriggerHarnessTurnDispatch()
+				}
 			}
 		}
+		h.enqueueWebhooksForSessionEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, changes.Events)
 	}
-	if !changes.InputHandoffCompleted {
+	if !harnessFastDispatch && !changes.InputHandoffCompleted {
 		if err := queueSessionInputChanges(r.Context(), session, changes, h.codeSessions.QueuePublicSessionEvents); err != nil {
 			h.logger.ErrorContext(r.Context(), "queue session events for code session", "session_id", session.ExternalID, "error", err)
 			recordSessionHandoffFailure(r.Context(), err)

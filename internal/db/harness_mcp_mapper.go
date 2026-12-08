@@ -16,6 +16,7 @@ type harnessMCPCatalogRow struct {
 	ConfigSHA256        string    `db:"config_sha256"`
 	Status              string    `db:"status"`
 	ToolsJSON           []byte    `db:"tools_json"`
+	Instructions        string    `db:"instructions"`
 	LastAttemptTurnUUID *string   `db:"last_attempt_turn_uuid"`
 	ErrorCode           string    `db:"error_code"`
 	DiscoveredAt        time.Time `db:"discovered_at"`
@@ -31,6 +32,7 @@ type harnessMCPCatalogUpsertParams struct {
 	ConfigSHA256        string
 	Status              string
 	ToolsJSON           string
+	Instructions        string
 	LastAttemptTurnUUID *string
 	ErrorCode           string
 }

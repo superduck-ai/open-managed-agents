@@ -32,7 +32,7 @@
 
     <select id="ListCatalogs" resultType="harnessMCPCatalogRow">
         SELECT session_uuid, thread_uuid, server_name, server_prefix, server_url, config_sha256,
-               status, tools_json, last_attempt_turn_uuid, error_code, discovered_at, updated_at
+               status, tools_json, instructions, last_attempt_turn_uuid, error_code, discovered_at, updated_at
         FROM harness_mcp_catalogs
         WHERE session_uuid = #{sessionUUID} AND thread_uuid = #{threadUUID}
         ORDER BY id
@@ -41,17 +41,17 @@
     <insert id="UpsertCatalog" result="exec">
         INSERT INTO harness_mcp_catalogs (
             session_uuid, thread_uuid, server_name, server_prefix, server_url,
-            config_sha256, status, tools_json, last_attempt_turn_uuid, error_code, discovered_at, updated_at
+            config_sha256, status, tools_json, instructions, last_attempt_turn_uuid, error_code, discovered_at, updated_at
         ) VALUES (
             #{params.SessionUUID}, #{params.ThreadUUID}, #{params.ServerName}, #{params.ServerPrefix},
             #{params.ServerURL}, #{params.ConfigSHA256}, #{params.Status}, CAST(#{params.ToolsJSON} AS jsonb),
-            #{params.LastAttemptTurnUUID}, #{params.ErrorCode}, NOW(), NOW()
+            #{params.Instructions}, #{params.LastAttemptTurnUUID}, #{params.ErrorCode}, NOW(), NOW()
         )
         ON CONFLICT (session_uuid, thread_uuid, server_name) DO UPDATE SET
             server_prefix = EXCLUDED.server_prefix, server_url = EXCLUDED.server_url,
             config_sha256 = EXCLUDED.config_sha256, status = EXCLUDED.status, tools_json = EXCLUDED.tools_json,
-            last_attempt_turn_uuid = EXCLUDED.last_attempt_turn_uuid, error_code = EXCLUDED.error_code,
-            discovered_at = NOW(), updated_at = NOW()
+            instructions = EXCLUDED.instructions, last_attempt_turn_uuid = EXCLUDED.last_attempt_turn_uuid,
+            error_code = EXCLUDED.error_code, discovered_at = NOW(), updated_at = NOW()
     </insert>
 
     <update id="MarkCatalogFailed" result="exec">

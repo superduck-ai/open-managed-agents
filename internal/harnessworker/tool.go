@@ -14,7 +14,6 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
@@ -33,11 +32,16 @@ type toolBatchContinuation struct {
 }
 
 func (w *Worker) loadContinuation(ctx context.Context, task db.HarnessTask) (toolBatchContinuation, error) {
-	tools, err := w.database.ListHarnessTools(ctx, task.Ref)
+	batch, totalCount, err := w.database.LoadHarnessToolContinuation(ctx, task.Ref, task.ToolUUID)
 	if err != nil {
 		return toolBatchContinuation{}, err
 	}
-	return continuationFromTools(task.ToolUUID, tools)
+	cont, err := continuationFromTools(task.ToolUUID, batch)
+	if err != nil {
+		return toolBatchContinuation{}, err
+	}
+	cont.ToolCount = totalCount
+	return cont, nil
 }
 
 func continuationFromTools(toolUUID string, tools []db.HarnessTool) (toolBatchContinuation, error) {
@@ -88,6 +92,33 @@ func (c toolBatchContinuation) stepInputs(threadID string) []cloudharness.StepIn
 	return inputs
 }
 
+func (w *Worker) resolveClaimSession(ctx context.Context, claim db.HarnessTurnClaim) (db.Session, error) {
+	if claim.Session.UUID != "" && claim.Session.UUID == claim.Lease.Ref.SessionUUID && claim.Session.OrganizationUUID == claim.Lease.Ref.OrganizationUUID {
+		return claim.Session, nil
+	}
+	return w.loadHarnessSession(ctx, claim.Lease.Ref)
+}
+
+func (w *Worker) loadThreadHistory(
+	ctx context.Context,
+	conversation *db.HarnessConversationStore,
+	claim db.HarnessTurnClaim,
+	threadID cloudharness.ThreadID,
+) (LoadedThreadHistory, error) {
+	var hint db.HarnessThreadWatermark
+	if string(threadID) == claim.Lease.Ref.EffectiveThreadUUID() {
+		hint = claim.Watermark
+	}
+	if w.historyCache != nil {
+		return w.historyCache.Load(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, hint)
+	}
+	history, summaryUpTo, _, err := conversation.LoadHistoryWithAncestors(ctx, threadID)
+	if err != nil {
+		return LoadedThreadHistory{}, err
+	}
+	return LoadedThreadHistory{Messages: history, SummaryUpTo: summaryUpTo}, nil
+}
+
 func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) (db.Session, error) {
 	session, found, err := w.database.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
 	if err != nil {
@@ -99,16 +130,16 @@ func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) 
 	return session, nil
 }
 
-func (w *Worker) modelTools(ctx context.Context, session db.Session, claim db.HarnessTurnClaim, token string) ([]fantasy.Tool, error) {
+func (w *Worker) modelTools(ctx context.Context, session db.Session, claim db.HarnessTurnClaim, token string) ([]fantasy.Tool, []sessioncontract.HarnessMCPServerInstruction, error) {
 	allowed, err := codesessions.HarnessExecutionTools(session, claim)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	tools := make([]fantasy.Tool, 0, len(allowed))
 	for _, tool := range allowed {
 		definition := fantasy.FunctionTool{Name: tool.Name, Description: tool.Description}
 		if err := json.Unmarshal(tool.InputSchema, &definition.InputSchema); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		tools = append(tools, definition)
 	}
@@ -118,44 +149,43 @@ func (w *Worker) modelTools(ctx context.Context, session db.Session, claim db.Ha
 	}
 	hasMCP, err := codesessions.AgentSnapshotHasMCPServers(snapshot)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !hasMCP {
-		return tools, nil
+		return tools, nil, nil
 	}
-	mcpTools, err := w.fetchMCPTools(ctx, claim, token)
+	mcpCatalog, err := w.fetchMCPTools(ctx, claim, token)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	for _, tool := range mcpTools {
+	for _, tool := range mcpCatalog.Tools {
 		definition := fantasy.FunctionTool{Name: tool.Name, Description: tool.Description}
 		if err := json.Unmarshal(tool.InputSchema, &definition.InputSchema); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		tools = append(tools, definition)
 	}
-	return tools, nil
+	return tools, mcpCatalog.ServerInstructions, nil
 }
 
-func (w *Worker) fetchMCPTools(ctx context.Context, claim db.HarnessTurnClaim, token string) ([]sessioncontract.HarnessMCPToolDefinition, error) {
+func (w *Worker) fetchMCPTools(ctx context.Context, claim db.HarnessTurnClaim, token string) (sessioncontract.HarnessMCPToolsResponse, error) {
 	endpoint, err := url.JoinPath(w.apiURL, "v2", "ccr-sessions", claim.CodeSession.ExternalID, "harness", "turns", claim.Lease.Ref.UUID, "mcp-tools")
 	if err != nil {
-		return nil, err
+		return sessioncontract.HarnessMCPToolsResponse{}, err
 	}
-	client := llmproviders.NewHTTPClient(0)
-	response, err := sendSandboxToolRequest(ctx, client, http.MethodGet, endpoint, token)
+	response, err := sendSandboxToolRequest(ctx, w.httpClient(), http.MethodGet, endpoint, token)
 	if err != nil {
-		return nil, err
+		return sessioncontract.HarnessMCPToolsResponse{}, err
 	}
-	defer response.Body.Close()
+	defer closeHTTPResponseBody(response.Body)
 	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("harness mcp tools endpoint returned HTTP %d", response.StatusCode)
+		return sessioncontract.HarnessMCPToolsResponse{}, fmt.Errorf("harness mcp tools endpoint returned HTTP %d", response.StatusCode)
 	}
 	var payload sessioncontract.HarnessMCPToolsResponse
 	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&payload); err != nil {
-		return nil, err
+		return sessioncontract.HarnessMCPToolsResponse{}, err
 	}
-	return payload.Tools, nil
+	return payload, nil
 }
 
 func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool, token string) error {
@@ -163,7 +193,7 @@ func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, too
 	if err != nil {
 		return err
 	}
-	client := llmproviders.NewHTTPClient(0)
+	client := w.httpClient()
 	if tool.IsAsyncExecute() {
 		return w.waitForToolBatch(ctx, client, claim, endpoint, token)
 	}
@@ -171,7 +201,7 @@ func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, too
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
+	defer closeHTTPResponseBody(response.Body)
 	if response.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("sandbox tool result gateway returned HTTP %d", response.StatusCode)
 	}
@@ -207,7 +237,7 @@ func requestToolBatchWait(ctx context.Context, client *http.Client, endpoint, to
 	if err != nil {
 		return sandboxToolReply{}, false, err
 	}
-	defer response.Body.Close()
+	defer closeHTTPResponseBody(response.Body)
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusNotFound {
 		return sandboxToolReply{}, true, nil
 	}
@@ -220,4 +250,12 @@ func requestToolBatchWait(ctx context.Context, client *http.Client, endpoint, to
 		err = errors.New("harness tool batch wait returned no state")
 	}
 	return result, false, err
+}
+
+func closeHTTPResponseBody(body io.ReadCloser) {
+	if body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
+	_ = body.Close()
 }

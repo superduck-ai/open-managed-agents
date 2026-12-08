@@ -26,11 +26,18 @@ func (w *Worker) consume(ctx context.Context, wait time.Duration, handle func(co
 	var deliveries sync.WaitGroup
 	var nextID atomic.Int64
 	defer deliveries.Wait()
+
 	var pollers sync.WaitGroup
-	for _, consumer := range []jetstream.Consumer{w.queue.resumes, w.queue.turns} {
+	var shardMu sync.Mutex
+	activeShards := make(map[int]context.CancelFunc, AffinityShardCount)
+
+	startConsumerPoller := func(pollerCtx context.Context, consumer jetstream.Consumer) {
+		if consumer == nil {
+			return
+		}
 		pollers.Go(func() {
-			for ctx.Err() == nil {
-				message := w.nextDelivery(ctx, consumer, wait)
+			for pollerCtx.Err() == nil {
+				message := w.nextDelivery(pollerCtx, consumer, wait)
 				if message == nil {
 					return
 				}
@@ -41,6 +48,60 @@ func (w *Worker) consume(ctx context.Context, wait time.Duration, handle func(co
 			}
 		})
 	}
+
+	if w.queue != nil {
+		startConsumerPoller(ctx, w.queue.resumesLegacy)
+		startConsumerPoller(ctx, w.queue.turnsLegacy)
+	}
+
+	stopAllShards := func() {
+		shardMu.Lock()
+		for shard, cancel := range activeShards {
+			cancel()
+			delete(activeShards, shard)
+		}
+		shardMu.Unlock()
+	}
+
+	applyOwnedShards := func(owned []int) {
+		if ctx.Err() != nil {
+			return
+		}
+		wanted := make(map[int]struct{}, len(owned))
+		for _, shard := range owned {
+			if shard >= 0 && shard < AffinityShardCount {
+				wanted[shard] = struct{}{}
+			}
+		}
+		shardMu.Lock()
+		for shard, cancel := range activeShards {
+			if _, keep := wanted[shard]; !keep {
+				cancel()
+				delete(activeShards, shard)
+			}
+		}
+		for _, shard := range owned {
+			if shard < 0 || shard >= AffinityShardCount {
+				continue
+			}
+			if _, running := activeShards[shard]; running {
+				continue
+			}
+			shardCtx, cancelShard := context.WithCancel(ctx)
+			activeShards[shard] = cancelShard
+			startConsumerPoller(shardCtx, w.queue.resumesShards[shard])
+			startConsumerPoller(shardCtx, w.queue.turnsShards[shard])
+		}
+		shardMu.Unlock()
+		w.status.SetOwnedShards(owned)
+	}
+
+	var kv jetstream.KeyValue
+	if w.queue != nil {
+		kv = w.queue.workersKV
+	}
+	watchShardOwnership(ctx, kv, w.workerID, w.logger, applyOwnedShards)
+	stopAllShards()
 	pollers.Wait()
 }
 

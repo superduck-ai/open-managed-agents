@@ -2,35 +2,32 @@
 
 `environment_runner.cloud_harness: true` 为新建的云端 Session 固定选择 `cloud_harness`。设置默认关闭。新建 `cloud_harness` 会话在 `POST /v1/sessions` 阶段同步完成 `code_session` 初始化、`environment_work` 激活（跳过 `queued` 轮询）及运行时元数据绑定，不再依赖 `EnvironmentRunner` 的后台轮询协程（`environment_work` 记录暂留以兼容懒创建沙箱和 `sandbox_lifecycle` 回收，后续彻底解耦见 issue #705）。已有 Harness Session 的运行时记录在数据库中，这些会话的输入投递需要保持开关开启。
 
-文本输入使用 `initial_events` 或 Session Events API 中的 `user.message`。选择响应也使用 Session Events API。通过 Session SSE 发布文本预览和最终回复，并将最终回复写入 Session Events 历史。每条输入单独排队，同一 Session 按接收顺序处理。模型使用 Agent 上配置的 ID，并按所属供应商的 `api_backend` 经 OMA `/v1/messages`（`messages`）或 `/v1/chat/completions`（`chat_completions`）使用已有供应商配置。下面是直接生成文本的路径。
+文本输入使用 `initial_events` 或 Session Events API 中的 `user.message`。选择响应也使用 Session Events API。通过 Session SSE 发布文本预览和最终回复，并将最终回复写入 Session Events 历史。每条输入单独排队，同一 Session 按接收顺序处理。模型使用 Agent 上配置的 ID，由受信任的 `oma-harness-worker` 在进程内通过 `messages.DirectExecutor` 解密所属供应商凭证并按 `api_backend`（`messages` -> `/v1/messages`、`chat_completions` -> `/v1/chat/completions`）复用常驻连接池直连上游供应商，实时预览与已提交事件经进程内 `codesessions` / `sessions` 事件汇聚直推 NATS `sessionfanout`（公开 HTTP `/v1/messages` 与 `/v1/chat/completions` 网关仅服务外部不可信沙箱，拒绝 `cloud_harness` 回环请求）。下面是直接生成文本的路径。
 
 ```mermaid
 sequenceDiagram
-    participant C as Session API
+    participant C as Session API (oma-server)
     participant D as PostgreSQL
-    participant N as JetStream
-    participant W as Worker 投递处理
-    participant M as OMA 模型网关
+    participant N as NATS (JetStream + sessionfanout)
+    participant W as oma-harness-worker (直连运行时)
+    participant U as 上游模型供应商
     C->>D: 同事务提交公开用户事件和内部输入
-    C->>N: InputSender 发布完整输入，等待 PubAck
+    C->>N: InputSender 发布输入至 OMA_HARNESS_TURNS
     W->>N: Fetch(1)
-    W->>D: 确认内部队首并领取回合租约
-    W->>D: 读取已提交的线程历史
-    W->>W: 合入本次输入并通过 AgentSystem.Step 执行已领取的任务
-    W->>M: Fantasy LanguageModel.Stream 发起单次模型请求
-    M->>D: 同事务确认用户输入并提交 span.model_request_start
-    M-->>C: SSE 先发布用户输入确认，再发布模型开始事件
-    M-->>W: 转发模型流，返回调用结束时间、用量和错误
-    W->>C: 通过 Worker 事件流发送文本和思考块信号
+    W->>D: 确认内部队首并领取回合租约（返回 Session + Watermark）
+    W->>W: L1/L2 对账加载线程历史并合入本次输入
+    W->>D: BeginHarnessModelTurn 同事务确认用户输入并提交 span.model_request_start
+    W->>N: sessionfanout 发布用户输入确认与 span.model_request_start
+    W->>U: DirectExecutor 常驻连接池直连上游流式接口并实时观测用量与错误
+    U-->>W: 返回上游 SSE 流
+    W->>N: 进程内按块顺序直发 sessionfanout 实时预览（必要时落库 thinking 完成事件）
     W->>W: 按模型结果决定完成、执行工具或等待选择
-    W->>C: 提交最终结果和下一步
-    C->>D: 校验租约并同事务提交公开回复、会话历史和回合状态
-    C-->>W: 确认提交成功
-    C-->>C: 向 SSE 连接发布预览和已提交事件
-    W->>N: 确认并结束当前投递
+    W->>D: EndModelRequest 校验租约 epoch 并同事务提交公开回复、会话历史和回合状态
+    W->>N: sessionfanout 发布最终事件并即时派发后续工具/回合 Outbox
+    W->>N: DoubleAck 确认并结束当前投递
 ```
 
-`internal/cloudharness` 定义 Infinity 风格的 `InputSender`、`ConversationStore`、`StateStore` 和批处理入口 `AgentSystem.Step`。Infinity 的 Lambda 从 SQS 读取输入，并在工具异步完成时接收工具结果输入。OMA 的 Worker 从 JetStream 每次领取一条输入，为每项已领取的工作向 `AgentSystem.Step` 提供模型或工具执行回调。模型凭证只在当前执行租约内有效，上游 API Key 由 OMA 网关持有。
+`internal/cloudharness` 定义 Infinity 风格的 `InputSender`、`ConversationStore`、`StateStore` 和批处理入口 `AgentSystem.Step`。Infinity 的 Lambda 从 SQS 读取输入，并在工具异步完成时接收工具结果输入。OMA 的 Worker 从 JetStream 每次领取一条输入，为每项已领取的工作向 `AgentSystem.Step` 提供模型或工具执行回调。`oma-harness-worker` 作为受信任控制面服务直接持有 `secrets.Service` 在进程内打开供应商密钥并复用文件引用解析与计量传输层，仅在调用沙箱/MCP 内部接口时使用当前回合的短期租约凭证。
 
 `AgentSystem.Step` 按线程分组并依次加载各组，随后并发调度。线程执行对象按收到的顺序准备输入，负责去重、模型调用和工具派发。延迟输入在线程加载时过滤，保证多个线程按顺序访问延迟队列。
 
@@ -38,14 +35,14 @@ sequenceDiagram
 
 模型适配层调用一次 Fantasy 的 `LanguageModel.Stream`，按流事件触发 Worker 的 `OnTextDelta`、`OnReasoningStart` 和 `OnReasoningEnd`，同时收集并校验工具参数，并按到达顺序保留完整的推理块（含文本、Anthropic `signature` / `redacted_thinking` 数据、OpenAI Responses 加密推理元数据以及空推理占位语义）。模型流正常结束后，适配层返回包含 `Reasoning`、`Text` 与 `Calls` 的 `ModelCompleted`，并在多步工具续跑时将其还原为有序的 `fantasy.ReasoningPart` 原样回传。适配层同时支持透传采样参数（`Temperature` / `TopP` / `TopK` / penalty）与自定义请求头。
 
-线程执行层先准备输入，再执行模型，最后提交模型结果。输入阶段校验消息和工具结果是否匹配当前工作。模型完成阶段根据回复决定下一项工作。纯文本结束回合，普通工具生成工具任务，根线程的 `AskUserQuestion` 进入等待用户选择。Worker 在完成帧中提交动作，并等待 Session API 确认事务成功。事务校验租约并一起提交历史、公开事件和下一阶段。工具由下一项已领取任务执行。这对应 Infinity 先同步历史、再执行工具动作的顺序。
+线程执行层先准备输入，再执行模型，最后提交模型结果。输入阶段校验消息和工具结果是否匹配当前工作。模型完成阶段根据回复决定下一项工作。纯文本结束回合，普通工具生成工具任务，根线程的 `AskUserQuestion` 进入等待用户选择。Worker 在进程内直接调用 `ApplyHarnessModelFrame(HarnessModelFinish)` / `EndModelRequest` 完成结算：事务按 `worker_epoch` 校验租约并一起提交历史、公开事件和下一阶段，提交后立即异步触发工具执行或下一队首回合的 Outbox 派发。工具由下一项已领取任务执行。这对应 Infinity 先同步历史、再执行工具动作的顺序。
 
-Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目录与 Memory 目录的顺序组装 system 文本。每次模型请求另附当前时间提醒。每次模型请求按实际选中的模型查询所属组织的模型目录，并根据供应商 `api_backend` 选择 Fantasy 的 `anthropic`（请求 `/v1/messages`）或 `openaicompat`（请求 `/v1/chat/completions`，含 `stream_options.include_usage=true` 及压缩摘要请求）适配器；若当前 Agent 或子 Agent 快照配置了 `model.effort`，Anthropic 路径通过 `anthropic.ProviderOptions.Effort` 开启对应强度并附带 `anthropic-beta: interleaved-thinking-2025-05-14`，OpenAI-compat 路径通过 `openaicompat.ProviderOptions.ReasoningEffort` 透传。流关闭时排空网关追加的完成事实注释，并按块语义区分同序号思考块与文本块；推理正文与签名仅随完成帧私有字段提交并写入 `harness_conversation_history`，对外 `agent.thinking` 预览与公开事件继续保持零内容脱敏。首轮、工具续跑和子 Agent 请求都将配置的 `max_output_tokens` 传给 Fantasy。模型未配置该字段时使用 16,384 token。规则按 Harness 的工具与线程能力调整，详见 [Agent 分层系统提示词](agent-system-prompt.md)。
+Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目录与 Memory 目录的顺序组装 system 文本。每次模型请求另附当前时间提醒。每次模型请求按实际选中的模型查询所属组织的模型目录，并将命中的 `CatalogModel` 直接传给进程内 `DirectExecutor`，根据供应商 `api_backend` 选择 Fantasy 的 `anthropic`（请求上游 `/v1/messages`）或 `openaicompat`（请求上游 `/v1/chat/completions`，含 `stream_options.include_usage=true` 及压缩摘要请求）适配器；若当前 Agent 或子 Agent 快照配置了 `model.effort`，Anthropic 路径通过 `anthropic.ProviderOptions.Effort` 开启对应强度并附带 `anthropic-beta: interleaved-thinking-2025-05-14`，OpenAI-compat 路径通过 `openaicompat.ProviderOptions.ReasoningEffort` 透传。`DirectExecutor` 在读取上游响应体的同时原位解析完成时间、token 用量、上游请求 ID 与错误分类，并按块语义区分同序号思考块与文本块；推理正文与签名仅随完成帧私有字段提交并写入 `harness_conversation_history`，对外 `agent.thinking` 预览与公开事件继续保持零内容脱敏。首轮、工具续跑和子 Agent 请求都将配置的 `max_output_tokens` 传给 Fantasy。模型未配置该字段时使用 16,384 token。规则按 Harness 的工具与线程能力调整，详见 [Agent 分层系统提示词](agent-system-prompt.md)。
 
-版本 5 的新投递、工具派发与异步工具回传拆分为四个独立 JetStream WorkQueue Stream，均使用按 `(session_uuid, thread_uuid)` 组织的动态 Subject 与共享 durable pull consumer：
+版本 5 的新投递、工具派发与异步工具回传拆分为四个独立 JetStream WorkQueue Stream，其中 `OMA_HARNESS_TURNS` 与 `OMA_HARNESS_RESUMES` 按 `session_uuid` 划分为 32 个确定性虚拟分片（`s00..s31`，`xxhash64(session_uuid) % 32`）以实现多副本会话亲和性（根线程与所有子线程共置在同一分片），工具流与事件流继续使用共享 durable pull consumer：
 
-- **`OMA_HARNESS_TURNS`**（`oma.harness.turns.v1.<session_uuid>.<thread_uuid>`，共享 consumer `oma_harness_turns` 过滤 `oma.harness.turns.v1.>`）：承载新会话轮次（`user_input`，包括根线程用户输入与子线程委派轮次）；`Nats-Msg-Id` 为 `turn_uuid`（根线程为 `user.message` UUID，子线程为 `delegation_tool_uuid`）。
-- **`OMA_HARNESS_RESUMES`**（`oma.harness.resumes.v1.<session_uuid>.<thread_uuid>`，共享 consumer `oma_harness_resumes` 过滤 `oma.harness.resumes.v1.>`）：承载选择/审批响应（`choice_response:<event_uuid>`）、异步工具完成（`tool_result:<tool_uuid>`）和子 Agent 批次回流（`subagent_result:<delegation_tool_uuid>`）恢复引用。
+- **`OMA_HARNESS_TURNS`**（`oma.harness.turns.v1.<shard>.<session_uuid>.<thread_uuid>`，32 个分片 durable consumer `oma_harness_turns_s00..s31` 分别按精确段数过滤 `oma.harness.turns.v1.sXX.*.*`，同时保留兼容 consumer `oma_harness_turns` 过滤旧版无分片两段后缀 `oma.harness.turns.v1.*.*`）：承载新会话轮次（`user_input`，包括根线程用户输入与子线程委派轮次）；`Nats-Msg-Id` 为 `turn_uuid`（根线程为 `user.message` UUID，子线程为 `delegation_tool_uuid`）。精确段数过滤满足 `WorkQueuePolicy` 互斥约束，使升级前积压投递及滚动升级期间旧副本发出的投递均能被存活 Worker 平滑排空。
+- **`OMA_HARNESS_RESUMES`**（`oma.harness.resumes.v1.<shard>.<session_uuid>.<thread_uuid>`，32 个分片 durable consumer `oma_harness_resumes_s00..s31` 分别过滤 `oma.harness.resumes.v1.sXX.*.*`，同时保留兼容 consumer `oma_harness_resumes` 过滤 `oma.harness.resumes.v1.*.*`）：承载选择/审批响应（`choice_response:<event_uuid>`）、异步工具完成（`tool_result:<tool_uuid>`）和子 Agent 批次回流（`subagent_result:<delegation_tool_uuid>`）恢复引用。
 - **`OMA_HARNESS_TOOL_EXECUTE`**（`oma.harness.tool.execute.v1.<pool>.<session_uuid>.<thread_uuid>`，Stream 捕获 `oma.harness.tool.execute.v1.>`，按 `<pool>` 拆分互斥共享 consumer：`oma_harness_tool_execute_sandbox` 过滤 `oma.harness.tool.execute.v1.sandbox.>`；`oma_harness_tool_execute_mcp` 过滤 `oma.harness.tool.execute.v1.mcp.>`，由 `oma-harness-worker` 内置的 `internal/mcpworker` 执行循环消费，详见 [云端 Harness 外部 MCP 异步执行](cloud-harness-mcp-worker.md)）：承载异步工具执行指令（单消息上限 1 MiB，`Nats-Msg-Id` 为 `tool_exec:<tool_uuid>`）。采用 PG Outbox（`harness_tool_calls.dispatch_state = 'queued'` 且 `published_at IS NULL`）派发，消费侧先查 PG 校验回合与工具任务有效、已授权且未中断，完成持久受理后立刻 `DoubleAck` Execute，绝不持有 JetStream `AckWait` 等待工具执行完成。
 - **`OMA_HARNESS_TOOL_EVENTS`**（`oma.harness.tool_events.v1.<session_uuid>.<thread_uuid>.<call_uuid>.<kind>`，Stream 与共享 consumer `oma_harness_tool_events` 仅过滤 `oma.harness.tool_events.v1.*.*.*.terminal`）：承载工具调用的持久化终态事件（单消息上限 64 KiB，`Nats-Msg-Id` 为 `tool_event:<call_uuid>:terminal`；大结果仍通过 `event_payload_blobs` / MinIO 引用还原）。同一命名空间下未来的 `...<call_uuid>.delta` 增量输出不命中该 Stream filter，直接走零落盘 Core NATS。
 
@@ -55,7 +52,7 @@ Session API 在同一个事务中写入公开用户事件和内部 `harness_turn
 
 Worker 领取时锁定 `harness_thread_state` 对应 `(session_uuid, thread_uuid)` 的线程回合。`execution_input_uuid` 指向当前线程轮次 ID，`execution` 记录回合状态、当前阶段、租约、重试次数和恢复输入的身份（子线程同时携带 `parent_turn_uuid` 与 `delegation_tool_uuid`）。没有活跃回合时，Worker 只为该线程 `harness_turns` 的队首创建回合，并在同一事务中将记录转为 `claimed`。迁移 `00187` 将 Cloud Harness 执行租约下沉到 `harness_thread_state`（`lease_token_hash`、`lease_expires_at`、`worker_epoch`），领取时递增该线程独立的 `worker_epoch` 并签发仅绑定 `(session_uuid, thread_uuid, turn_uuid, worker_epoch)` 的短期 Bearer Token，不再争用 `code_sessions` 单租约；有效租约内才允许确认输入、发起模型请求、提交事件流、读取技能与调用沙箱工具。
 
-`harness_turns` 通过 `(session_uuid, thread_uuid)` 关联会话与线程，复用公开事件 UUID（或子线程 `delegation_tool_uuid`）作为 `turn_uuid` 和 JetStream 去重键。`input_message` 保存正文和可选 metadata，外置内容沿用已有对象引用。队列按数据库内部 `id` 排序，PubAck 更新 `published_at`，状态为 `queued` 或 `claimed`；领取前取消或回合终态结算时直接删除对应行，保持热表极薄。已取消或已结算的重复投递查不到记录时由 Worker 直接确认。迁移 `00178` 最初建立 `harness_inputs`，迁移 `00186` 将其重命名为 `harness_turns`、补充 `thread_uuid` 列并清理已取消/已终态历史行，迁移 `00187` 增加 `parent_turn_uuid` / `delegation_tool_uuid` 与按线程租约列并放开子线程 `harness_thread_execution_check`。删除会话时同步清理 `harness_turns`。归档或删除整个会话，或归档最后一个存活线程使会话终止时，按 `oma.harness.{turns,resumes,tool_events}.v1.<session_uuid>.>` 与 `oma.harness.tool.execute.v1.*.<session_uuid>.>` 清空该会话的 JetStream 残留消息；归档空闲子线程时仅删除该子线程的 `harness_turns` 行并按 `oma.harness.{turns,resumes}.v1.<session_uuid>.<thread_uuid>`、`oma.harness.tool.execute.v1.*.<session_uuid>.<thread_uuid>` 与 `oma.harness.tool_events.v1.<session_uuid>.<thread_uuid>.>` 清空该子线程残留消息，只要会话仍然存活，根线程和其他线程已发布的 Turns、Resumes、Tool Execute 与 Tool Events 都能继续消费。
+`harness_turns` 通过 `(session_uuid, thread_uuid)` 关联会话与线程，复用公开事件 UUID（或子线程 `delegation_tool_uuid`）作为 `turn_uuid` 和 JetStream 去重键。`input_message` 保存正文和可选 metadata，外置内容沿用已有对象引用。队列按数据库内部 `id` 排序，PubAck 更新 `published_at`，状态为 `queued` 或 `claimed`；领取前取消或回合终态结算时直接删除对应行，保持热表极薄。已取消或已结算的重复投递查不到记录时由 Worker 直接确认。迁移 `00178` 最初建立 `harness_inputs`，迁移 `00186` 将其重命名为 `harness_turns`、补充 `thread_uuid` 列并清理已取消/已终态历史行，迁移 `00187` 增加 `parent_turn_uuid` / `delegation_tool_uuid` 与按线程租约列并放开子线程 `harness_thread_execution_check`。删除会话时同步清理 `harness_turns`。归档或删除整个会话，或归档最后一个存活线程使会话终止时，按 `oma.harness.{turns,resumes}.v1.*.<session_uuid>.>`、`oma.harness.tool_events.v1.<session_uuid>.>` 与 `oma.harness.tool.execute.v1.*.<session_uuid>.>` 清空该会话的 JetStream 残留消息；归档空闲子线程时仅删除该子线程的 `harness_turns` 行并按 `oma.harness.{turns,resumes}.v1.<shard>.<session_uuid>.<thread_uuid>`、`oma.harness.tool.execute.v1.*.<session_uuid>.<thread_uuid>` 与 `oma.harness.tool_events.v1.<session_uuid>.<thread_uuid>.>` 清空该子线程残留消息，只要会话仍然存活，根线程和其他线程已发布的 Turns、Resumes、Tool Execute 与 Tool Events 都能继续消费。
 
 服务端接受输入时返回并实时发布 `processed_at=null` 的接收回执。Worker 发起首个模型请求时，模型网关在现有启动事务中为同一条用户事件写入 `processed_at` 并记录模型开始。两条事件共用本次启动时间，提交后按用户输入确认、模型开始的顺序发布。模型重试沿用首次确认时间。
 
@@ -63,9 +60,38 @@ Worker 领取时锁定 `harness_thread_state` 对应 `(session_uuid, thread_uuid
 
 Infinity 的 AWS 部署使用 SQS FIFO，按线程设置 MessageGroupId，默认每次 Lambda 调用接收一条投递。不同消息组可并行调用。同一批含多个线程时，Infinity 的 `AgentSystem::step` 按线程分组，并发执行各组，等待全部结束。
 
-OMA 对应的并发边界是一条投递。直接执行 `oma-harness-worker` 时，进程从 `OMA_HARNESS_RESUMES`（优先）或 `OMA_HARNESS_TURNS` 领取一条投递后退出。常驻模式 `-serve` 同时在两个通道各自维持一个拉取循环，每收到一条就启动独立处理。每个通道空闲时只发起一个拉取请求，未确认投递数由各自 JetStream consumer 的 `MaxAckPending` 控制。每条投递独立执行步骤、续租、确认或归还投递。PostgreSQL 的按线程单在途队头闸门与执行租约保证同一线程串行，不同会话和不同线程可以同时运行。停机信号停止拉取、取消进行中的调用并等待各投递结算后关闭连接。
+OMA 对应的并发边界是一条投递。直接执行 `oma-harness-worker` 时，进程按全部分片从 `OMA_HARNESS_RESUMES`（优先）或 `OMA_HARNESS_TURNS` 领取一条投递后退出。常驻模式 `-serve` 基于 NATS JetStream KV 桶 `OMA_HARNESS_WORKERS`（`TTL = 6s`，`2s` 心跳续期，优雅停机主动 `Delete`）维护活跃 Worker 成员集，并使用 Rendezvous Hashing（`ComputeOwnedShards`）在所有活跃副本间无重叠划分 32 个虚拟分片：
 
-等待用户选择或长时间执行的沙箱工具时，处理循环确认本次投递并释放执行容量，下一条外部结果输入恢复原回合。常驻模式记录当前已领取的投递数，同一投递连续执行模型和工具步骤时只计一次。
+- **无状态发布与稳定副本身份**：`oma-server` 发布侧只做纯哈希计算 `<shard> = s00..s31`，不感知 Worker 拓扑；`oma-harness-worker` 按 `-worker-id`（或 `-instance` 派生的稳定标识，不含进程 PID）注册到 `OMA_HARNESS_WORKERS`，原地重启后自动认领同一批分片与对应本地 L2 缓存目录。
+- **动态分片拉取与平滑重平衡**：Worker 只对当前归属分片的 `resumes` 与 `turns` consumer（外加升级兼容 consumer）维持单并发空闲拉取（`NumWaiting <= 1`），收到投递后在独立 goroutine 中并发执行，同一分片内不同会话互不阻塞。启动期或运行期若遇到 NATS KV 临时不可用，Worker 先降级拉取全部分片保活，并按心跳周期持续重试注册与 `WatchAll`，恢复后自动收敛回所属分片。成员扩缩容或副本故障（优雅退出毫秒级移交、`SIGKILL` 在 6 秒 KV TTL 到期后移交）时，仅停止已移出分片的空闲拉取协程，已领取在途的回合继续持有父生命周期完成结算，绝不因分片重平衡中断。PostgreSQL 的按线程单在途队头闸门与执行租约仍是正确性唯一兜底。
+
+等待用户选择或长时间执行的沙箱工具时，处理循环确认本次投递并释放执行容量，下一条外部结果输入按同一 `session_uuid` 分片优先回到原亲和 Worker 恢复回合。常驻模式记录当前已领取的投递数、近期会话与当前归属分片（`owned_shards`），同一投递连续执行模型和工具步骤时只计一次。
+
+## 会话亲和性与混合历史缓存（L1 内存 + L2 JSONL + PG 水位线）
+
+PostgreSQL 始终作为会话历史的单一真相源（Single Source of Truth）与唯一写者；Worker 节点不直写本地未提交状态，而是利用 `ClaimHarnessTurn` 事务顺带返回的线程水位线（零额外数据库 RTT）驱动进程内 L1 内存缓存与本地 L2 JSONL 磁盘缓存的增量对账：
+
+- **领取事务零额外 RTT 水位线**：`ClaimHarnessTurn` 在持有线程状态锁的同一事务内一并返回 `Session` 元数据与 `HarnessThreadWatermark{Exists, FreshContext, MessageCount, StateVersion, LatestSummaryAt, LatestSummaryDigest}`（其中 `MessageCount` 来自 `harness_thread_hierarchy.message_count`，`LatestSummaryAt` 与 `LatestSummaryDigest` 来自最新一条 `harness_compaction_summaries` 的 `up_to_seq` 及正文 SHA-256 摘要，使同一 `up_to_seq` 下的摘要覆盖也能触发缓存刷新）。工具续跑时通过 `LoadHarnessToolContinuation` 合入工具批次与累计调用计数，避免重复读取 `sessions` 行。
+- **L1 进程内字节预算 LRU**：`ConversationCache` 按 64 路分段锁隔离线程工作集，并以独立全局账本字段 `accountedBytes` 在 `O(1)` 时间内无竞态维护默认 `128 MiB` 字节预算的线程级 LRU，保存已解码消息快照、祖先继承前缀（`fresh_context: false` 子线程）、最新压缩摘要及指纹与消息 ID 集合；未压缩线程的 `HasMessageID` 去重判断在内存中 `O(1)` 完成，零数据库查询。普通模型步骤在进程内 `EndModelRequest` 提交 PG 成功后，通过 `SyncCommitted` 按领取水位线增量回读已落库的权威消息行并追加到当前亲和 Worker 的 L1 与 L2 JSONL（同时流式模型结果本身也按服务端块拼接契约归一化），使后续同节点续聊与原地重启后首轮续聊直接落入 0 行 SQL 且字节完全一致的 `exact_hit`。缓存命中计数、复用消息数、PG 拉取行数、内存/磁盘占用及最近一次恢复记录通过 `StatusTracker` 实时暴露给 `just dev-ctl status` 与 `harness-status` 面板。
+- **L2 本地分桶 JSONL 持久化**：配置 `-cache-dir`（开发环境按 `worker-1/2/3` 隔离目录）后，按 `<thread_uuid[:2]>/<thread_uuid>.jsonl` 两级十六进制目录落盘。首行写入版本化 Header（`v=2`，含 `session_uuid`、`thread_uuid`、`summary_seq`、`summary` 与未二次转义的祖先前缀 JSON），后续每行采用行首标量前缀（`seq`、`id`、`crc`）+ 尾部内联原始 `raw` JSON（免二次字符串反转义、单次 `json.Unmarshal` 解码）保存带 IEEE CRC32 校验和的有序消息记录。常规回合增量校验磁盘尺寸一致后采用无 `fsync` 的 `O_APPEND` 单次顺序追加（发现外部截断时自动升级为原子重写）；触发上下文压缩或全量重建时通过同目录 `.tmp` 临时文件 + `os.Rename` 原子替换；进程被 `SIGKILL` 留下半截行、断号或损坏尾部时，重启加载自动按最后一条连续且 CRC 合法的记录调用 `os.Truncate` 自愈截断，再由 PG 水位线补齐缺失尾部。磁盘账本默认执行 `2 GiB` 容量预算与 `72h` 空闲过期淘汰；单条线程历史若超过整个 L2 磁盘预算则跳过落盘并移除该线程已有磁盘副本。
+- **四分支水位线对账**：
+  1. **精确命中（`LatestSummaryAt == summarySeq && SummaryDigest 一致 && MessageCount == maxSeq`）**：直接克隆返回 L1（或刚从 L2 预热的）历史切片，**0 行 `harness_conversation_history` 读取**。
+  2. **增量追加（`LatestSummaryAt == summarySeq && SummaryDigest 一致 && MessageCount > maxSeq`）**：仅按主键有序范围拉取 `(maxSeq, MessageCount]` 的新增行，校验序号连续后追加至 L1 与 L2 JSONL 尾部（包含故障切换期间其他副本写入的新回合在原副本恢复 failback 后的自动追平）。
+  3. **压缩推进或同序号摘要修订（`LatestSummaryAt > summarySeq` 或同 `up_to_seq` 下 `LatestSummaryDigest` 变更）**：拉取最新一条压缩摘要，自动裁剪缓存中 `seq <= up_to_seq` 的旧消息、复用内存中 `seq > up_to_seq` 的已有尾部并按需补拉剩余增量，随后原子重写 L2 JSONL。
+  4. **回滚或异常自愈（`MessageCount < maxSeq`、`LatestSummaryAt < summarySeq` 或序号不连续）**：立即丢弃本地 L1/L2 条目并回退至 PG 冷构建重写，保证任何历史清理或回滚下绝不返回陈旧上下文。
+
+```mermaid
+flowchart TD
+    C["ClaimHarnessTurn (同事务返回 Session + Watermark)"] --> L1{"命中 L1 内存?"}
+    L1 -- "否" --> L2{"命中 L2 JSONL (CRC 校验 + 截断自愈)?"}
+    L1 -- "是" --> V{"校验水位线合法性"}
+    L2 -- "是" --> V
+    L2 -- "否" --> Cold["PG 冷加载摘要/祖先前缀 + 有效后缀 -> 写 L1 & 原子写 L2"]
+    V -- "回滚 / 越界" --> Cold
+    V -- "LatestSummaryAt > summarySeq" --> Comp["拉取最新摘要 + 裁剪旧前缀 + 补拉增量 -> 原子重写 L2"]
+    V -- "MessageCount == maxSeq" --> Hit["精确命中: 0 行历史 SQL 读取"]
+    V -- "MessageCount > maxSeq" --> Delta["增量拉取 seq > maxSeq -> 更新 L1 & O_APPEND 追加 L2"]
+```
 
 ## 会话持久化
 
@@ -176,9 +202,9 @@ Harness 读取 Code Session 已固定的 `subagents` 配置，遵守 inline 开�
 
 线程创建沿用 Infinity 的 `SpawnContext` 语义。默认创建独立上下文，父 Agent 通过 `prompt` 显式交代任务与授权限制。显式设置 `fresh_context: false` 时，子线程只继承到未结算委派调用之前的父线程历史。续聊始终使用原子线程的历史。线程关系和模型历史分别保存在 `session_threads` 和 `harness_thread_hierarchy` / `harness_conversation_history`。
 
-父线程提交委派工具调用后，当前 Worker 在同一个 PG 事务里登记或恢复子线程、在父工具行记录 `subagent_thread_uuid`、向 `harness_turns` 写入独立子线程轮次（`turn_uuid = delegation_tool_uuid`）并写入公开委派消息；提交后立即唤醒派发循环将子轮次发布到 `oma.harness.turns.v1.<session_uuid>.<child_thread_uuid>`。若同批次还有其他未启动的委派或普通工具，父线程继续推进并可与已派发子线程并行执行；当批次内所有未完成工具均已委派为在途子线程时，父线程进入 `waiting_subagent`、撤销父租约，父 Worker 确认当前投递并释放容量。
+父线程提交委派工具调用后，当前 Worker 在同一个 PG 事务里登记或恢复子线程、在父工具行记录 `subagent_thread_uuid`、向 `harness_turns` 写入独立子线程轮次（`turn_uuid = delegation_tool_uuid`）并写入公开委派消息；提交后立即唤醒派发循环将子轮次发布到 `oma.harness.turns.v1.<shard>.<session_uuid>.<child_thread_uuid>`（与父线程共享同一 `session_uuid` 分片）。若同批次还有其他未启动的委派或普通工具，父线程继续推进并可与已派发子线程并行执行；当批次内所有未完成工具均已委派为在途子线程时，父线程进入 `waiting_subagent`、撤销父租约，父 Worker 确认当前投递并释放容量。
 
-每个子线程拥有独立的 `harness_thread_state` 执行行、独立租约与 `worker_epoch`、独立工具配额（16 次）和独立上下文压缩状态（3 次上限），可由任意 Worker 并行领取执行、挂起等待沙箱工具并通过 `OMA_HARNESS_RESUMES`（`tool_result`）恢复。子线程产出最终报告、压缩后完结或重试耗尽时，在同一事务内结算自身回合、删除子线程 `harness_turns` 行、写入子线程报告和父工具结果；仅当父线程处于 `waiting_subagent` 且该批次全部工具都已取得结果时，事务才将父线程置回 `pending` 并设置 `resume_input_kind = 'subagent_result'` 与 `wake_pending = true`，随后唤醒维护循环向 `oma.harness.resumes.v1.<session_uuid>.<root_thread_uuid>` 发布回流恢复消息。子线程的模型预览、模型事件及工具事件均进入对应 Session Thread 事件流；委派和报告按现有规则在父子线程各留一个事件副本。
+每个子线程拥有独立的 `harness_thread_state` 执行行、独立租约与 `worker_epoch`、独立工具配额（16 次）和独立上下文压缩状态（3 次上限），优先由同一 `session_uuid` 亲和 Worker 并发领取执行（直接复用同一进程内的父线程历史与子线程 L1/L2 缓存）、挂起等待沙箱工具并通过 `OMA_HARNESS_RESUMES`（`tool_result`）恢复。子线程产出最终报告、压缩后完结或重试耗尽时，在同一事务内结算自身回合、删除子线程 `harness_turns` 行、写入子线程报告和父工具结果；仅当父线程处于 `waiting_subagent` 且该批次全部工具都已取得结果时，事务才将父线程置回 `pending` 并设置 `resume_input_kind = 'subagent_result'` 与 `wake_pending = true`，随后唤醒维护循环向 `oma.harness.resumes.v1.<shard>.<session_uuid>.<root_thread_uuid>` 发布回流恢复消息。子线程的模型预览、模型事件及工具事件均进入对应 Session Thread 事件流；委派和报告按现有规则在父子线程各留一个事件副本。
 
 ```mermaid
 sequenceDiagram
@@ -237,9 +263,10 @@ flowchart TD
   - 单线程取消（子线程 `user.interrupt`、归档子线程 `thread_archived`）：发布 1 条消息到 `oma.harness.control.v1.<session_uuid>.<thread_uuid>`，携带 `thread_uuid`（与可选 `turn_uuid`）。
   - 会话级取消（主线程 `user.interrupt`、会话终止/删除 `session_terminated`、预算触顶 `budget_reached`）：发布 1 条消息到 `oma.harness.control.v1.<session_uuid>.all`（`thread_uuid` 为空）。其中主线程 `user.interrupt` 携带被中断主回合的 `root_turn_uuid`，会话终止/预算触顶的 `root_turn_uuid` 为空表示无条件取消该会话下全部活跃 Worker。
   - 消息载荷支持 `action = "cancel"`（当前生效）与 `action = "replay"`（协议预留）。
-- **Worker 先订阅后领取（Subscribe-before-Claim）与 `root_turn_uuid` 精准过滤**：
-  - Worker 处理投递时，在调用 `ClaimHarnessTurn` 之前先订阅 `oma.harness.control.v1.<session_uuid>.>` 并 `Flush`，将领取窗口内先到的控制消息缓存在本地。
-  - `ClaimHarnessTurn` 返回后，Worker 将自身 `(session_uuid, thread_uuid, turn_uuid, root_turn_uuid)` 绑定到订阅器（根线程 `root_turn_uuid = turn_uuid`，子线程 `root_turn_uuid = parent_turn_uuid`）。若缓存或后续消息命中（单线程比对 `thread_uuid` 与 `turn_uuid`；`.all` 广播比对 `root_turn_uuid == "" || root_turn_uuid == myRootTurnUUID`），立即取消 `runCtx`，毫秒级中止上游模型 HTTP 流、跳过错误结束帧并快速进入 `settle` 确认投递。
+- **进程级常驻通配订阅、先注册后领取（Register-before-Claim）与 `root_turn_uuid` 精准过滤**：
+  - Worker 在 `Bind` 启动期（以及惰性首次监听时）建立全进程唯一的常驻通配订阅 `oma.harness.control.v1.>` 并完成首次 `Flush`（仅发布控制信号的 API Server `Provision` 端不建该订阅）。NATS 回调先按 `msg.Subject` 前缀零分配截取 `session_uuid` 查询进程内路由表，非本节点活跃会话直接丢弃、不做 JSON 反序列化。
+  - Worker 处理投递时，在调用 `ClaimHarnessTurn` 之前先将本地 `watcher` 注册到 `session_uuid` 路由表以缓存领取窗口内先到的控制消息；稳态下通过校验连接 `CONNECTED` 状态与 `Stats().Reconnects` 重连代次直接放行（零每轮 `SUB/UNSUB` 与零网络 RTT），仅当 NATS 发生过断线重连、重连代次递增时才加锁执行一次 `FlushWithContext` 重新对齐订阅同步屏障，结束后从路由表注销清理。
+  - `ClaimHarnessTurn` 返回后，Worker 将自身 `(session_uuid, thread_uuid, turn_uuid, root_turn_uuid)` 绑定到 `watcher`（根线程 `root_turn_uuid = turn_uuid`，子线程 `root_turn_uuid = parent_turn_uuid`）。若缓存或后续消息命中（单线程比对 `thread_uuid` 与 `turn_uuid`；`.all` 广播比对 `root_turn_uuid == "" || root_turn_uuid == myRootTurnUUID`），立即取消 `runCtx`，毫秒级中止上游模型 HTTP 流、跳过错误结束帧并快速进入 `settle` 确认投递。
   - 利用 `root_turn_uuid` 精准隔离：主线程中断仅发 1 条 `.all` 消息即可同时命中主线程与该回合派生的全部并行子线程，且绝不会误杀同一 `[user.interrupt, user.message]` 批次刚启动的新回合 `T2`。
 
 ```mermaid
@@ -251,7 +278,7 @@ sequenceDiagram
     participant WRoot as Worker (Root T1)
     participant WChild as Worker (Child C1, parent=T1)
 
-    Note over WRoot,WChild: ClaimHarnessTurn 前已订阅 oma.harness.control.v1.<session>.> 并 Flush
+    Note over WRoot,WChild: 启动期已常驻订阅 oma.harness.control.v1.>；ClaimHarnessTurn 前先注册本地路由 watcher
     Client->>API: POST /events [user.interrupt, user.message(T2)]
     API->>PG: 事务内中断 T1 + C1、撤销租约、入队 T2
     API->>NATS: Publish oma.harness.control.v1.<session>.all (action=cancel, root_turn_uuid=T1)
@@ -270,7 +297,7 @@ sequenceDiagram
 
 CMA 允许在创建会话时提交 `initial_events`，也允许在普通 `running` 状态下继续提交 `user.message`。服务端按接收顺序处理输入，排队期间 `processed_at` 为 `null`。List Events 按 `processed_at` 排序，默认升序。[Events and streaming](https://platform.claude.com/docs/en/managed-agents/events-and-streaming) · [List Events](https://platform.claude.com/docs/en/api/beta/sessions/events/list)
 
-OMA 在接收事务中写入 `session_events` 和 `harness_turns`。以创建会话时的 `initial_events` 或 A 执行 Bash 时收到 B 为例：
+OMA 在接收事务中原子写入 `session_events` 和 `harness_turns`（带 `Idempotency-Key` 时在同一事务中将 `session_input_requests.handoff_completed` 置为 `true`），并在同一事务内直接判定当前会话是否存在活跃 `code_sessions` 以及可立即派发的队首 `DispatchableHarnessTurns`，避免事务外重复执行 `GetSession`、`GetCodeSessionBySessionExternalID` 与 `FindDispatchableHarnessTurn`。事务提交并向 `sessionfanout` 广播接收事件后，`POST /v1/sessions/{id}/events` 立即启动按 `session_uuid` 追踪的后台投递协程异步执行 JetStream `SendToInputQueue` 与 `MarkHarnessTurnPublished`，HTTP 主路径无需阻塞等待 3 节点 JetStream 磁盘 Raft 共识与二次 `published_at` 更新即可直接返回 `200 OK`；若进程在后台投递完成前崩溃，`RunHarnessTurnMaintenance` 每秒扫描 `harness_turns`（`published_at IS NULL`）与 `harness_thread_state` 待唤醒输入进行幂等补发。会话删除/终止（`PurgeHarnessSession`）在清理 JetStream 主题前先取消并排空该会话在途异步投递，子线程归档（`PurgeHarnessThread`）则先等待在途根回合发布完成再精确清理子线程主题，确保零僵尸消息残留。以创建会话时的 `initial_events` 或 A 执行 Bash 时收到 B 为例：
 
 | 查询时点 | 实时 SSE | Session 和 Thread 的 List Events |
 | --- | --- | --- |
@@ -287,7 +314,7 @@ Worker 按流内顺序提交思考块和模型完成。模型完成批次中的�
 
 Session 和主 Thread 的 SSE 连接可以通过 `event_deltas[]=agent.message` 请求文本预览。有文本输出时，事件顺序为 `span.model_request_start`、`event_start`、按内容块索引发送的 `event_delta`、最终 `agent.message`、`span.model_request_end`。文本预览和最终回复共用同一事件 ID，ID 由模型请求派生。新增的块索引按正文首次出现的顺序分配，最终回复沿用这些索引。请求 `event_deltas[]=agent.thinking` 时，Worker 的 `OnReasoningStart` 触发 `event_start`，`OnReasoningEnd` 触发同 ID 的 `agent.thinking` 状态。模型请求成功结束时会补发尚未提交的 thinking 状态。
 
-Cloud Harness 的模型请求必须携带 Worker 事件流标识。Worker 通过 `POST /v1/code/sessions/{code_session_id}/worker/events` 发一条 NDJSON 流。服务端按流内顺序处理块，验证租约并通过 Core NATS 推送预览。模型网关提交模型开始事件，并在内部模型流末尾用 SSE 注释交付实际结束时间、用量和错误。Worker 将这些事实与最终输出一起提交，成功帧须携带 `next`。事件流中断时，服务端按当前租约结算失败尝试。
+Cloud Harness 的模型流不再经过 `oma-server` 的 `/v1/messages` 或 `/v1/code/sessions/{code_session_id}/worker/events` HTTP 回环：Worker 在进程内由 `DirectExecutor` 发起上游请求前直接调用 `BeginHarnessModelTurn` 提交 `span.model_request_start`（直接复用已领取的 `CodeSession` / `Subagent` 快照与进程内主线程 ID 缓存），在读取上游流时直接通过 `ApplyHarnessModelFrame` 与 `sessionfanout` Core NATS 推送预览，并在流结束时将 `DirectExecutor` 内存观测到的结束时间、用量和错误事实与最终输出一起通过 `EndModelRequest` 落库（成功帧携带 `next`）。回合因超时等未完成退出时，进程内 `AbortHarnessModelStream` 按当前租约结算失败尝试；已被 `user.interrupt` 撤销租约时幂等忽略 `ErrWorkerEpochMismatch`。
 
 每个 SSE 连接只展示自己收到过开始事件的模型请求。发布失败时停止发送该回复的后续文本片段，接收端发现内部序号缺口也只保留已收到的连续前缀。失败的模型请求通过 `span.model_request_end.event_ids` 关闭对应预览。公开历史只保存最终事件，重新连接后可补拉历史。
 

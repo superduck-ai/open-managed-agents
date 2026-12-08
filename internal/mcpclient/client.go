@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -20,15 +21,17 @@ import (
 )
 
 const (
-	headerNotForwarded         = "X-Oma-Mcp-Not-Forwarded"
-	headerRuntimeThread        = "X-OMA-Session-Thread-ID"
-	clientName                 = "oma-harness-worker"
-	maxToolPages               = 20
-	maxErrorSnippetSize        = 4096
-	defaultSessionCloseTimeout = 3 * time.Second
+	headerNotForwarded             = "X-Oma-Mcp-Not-Forwarded"
+	headerRuntimeThread            = "X-OMA-Session-Thread-ID"
+	clientName                     = "oma-harness-worker"
+	maxToolPages                   = 20
+	maxErrorSnippetSize            = 4096
+	defaultSessionCloseTimeout     = 3 * time.Second
+	MaxAttributedInstructionsBytes = 32 * 1024
 )
 
 type DiscoveryRequest struct {
+	ServerName   string
 	ServerURL    string
 	ServerPrefix string
 	Headers      map[string]string
@@ -46,6 +49,7 @@ type DiscoveredTool struct {
 type DiscoveryResult struct {
 	Status       string
 	Tools        []DiscoveredTool
+	Instructions string
 	ErrorCode    string
 	ErrorMessage string
 }
@@ -152,12 +156,44 @@ func connectSession(ctx context.Context, base http.RoundTripper, serverURL strin
 	}, nil)
 }
 
+func attributedInstructionsBytes(serverName, instructions string) int {
+	if serverName == "" {
+		return len(instructions)
+	}
+	return len("### MCP server: ") + len(serverName) + len("\n\n") + len(instructions)
+}
+
+func extractDiscoveryInstructions(session *mcp.ClientSession, serverName string) (string, *DiscoveryResult) {
+	initRes := session.InitializeResult()
+	if initRes == nil {
+		return "", nil
+	}
+	cleaned := strings.ReplaceAll(initRes.Instructions, "\x00", "")
+	trimmed := strings.TrimRightFunc(cleaned, unicode.IsSpace)
+	if strings.TrimSpace(trimmed) == "" {
+		return "", nil
+	}
+	if attributedInstructionsBytes(serverName, trimmed) > MaxAttributedInstructionsBytes {
+		return "", &DiscoveryResult{
+			Status:       db.HarnessMCPCatalogConnectionFailed,
+			ErrorCode:    "mcp_instructions_too_large",
+			ErrorMessage: fmt.Sprintf("mcp server instructions exceed %d bytes", MaxAttributedInstructionsBytes),
+		}
+	}
+	return trimmed, nil
+}
+
 func Discover(ctx context.Context, transport http.RoundTripper, req DiscoveryRequest) DiscoveryResult {
 	session, err := connectSession(ctx, transport, req.ServerURL, req.Headers, req.CloseTimeout, nil)
 	if err != nil {
 		return classifyDiscoveryError(err)
 	}
 	defer func() { _ = session.Close() }()
+
+	instructions, instrErr := extractDiscoveryInstructions(session, req.ServerName)
+	if instrErr != nil {
+		return *instrErr
+	}
 
 	tools, seen, cursor := make([]DiscoveredTool, 0), make(map[string]struct{}), ""
 	for range maxToolPages {
@@ -190,7 +226,7 @@ func Discover(ctx context.Context, transport http.RoundTripper, req DiscoveryReq
 			})
 		}
 		if res.NextCursor == "" {
-			return DiscoveryResult{Status: db.HarnessMCPCatalogReady, Tools: tools}
+			return DiscoveryResult{Status: db.HarnessMCPCatalogReady, Tools: tools, Instructions: instructions}
 		}
 		cursor = res.NextCursor
 	}

@@ -164,11 +164,13 @@ run_worker_loop() {
   local extra_args=()
   if [[ -n "$instance_arg" ]]; then
     local state_dir="$REPO_ROOT/tmp/dev-harness/ctl"
+    local cache_dir="$REPO_ROOT/tmp/dev-harness/cache/worker-${instance_arg}"
     if [[ "$BOUND" -eq 1 ]]; then
       state_dir="$REPO_ROOT/.run/generated/ctl"
+      cache_dir="$REPO_ROOT/.run/generated/harness-cache/worker-${instance_arg}"
     fi
-    mkdir -p "$state_dir"
-    extra_args=(-instance "$instance_arg" -state-file "$state_dir/worker-${instance_arg}.json")
+    mkdir -p "$state_dir" "$cache_dir"
+    extra_args=(-instance "$instance_arg" -state-file "$state_dir/worker-${instance_arg}.json" -cache-dir "$cache_dir")
   fi
   WORKER_PID=
   stop_worker() {

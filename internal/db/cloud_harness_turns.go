@@ -56,12 +56,14 @@ type HarnessTurnDelivery struct {
 
 type HarnessTurnClaim struct {
 	Lease          HarnessTurnLease
+	Session        Session
 	CodeSession    CodeSession
 	State          string
 	InputEventUUID string
 	ParentTurnUUID string
 	Subagent       *SessionThread
 	Task           HarnessTask
+	Watermark      HarnessThreadWatermark
 	Superseded     bool
 }
 
@@ -200,14 +202,36 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	if err := requireHarnessLease(count, err); err != nil {
 		return HarnessTurnClaim{}, err
 	}
-	if _, err := NewHarnessConversationMapper(executor).EnsureRoot(ctx, harnessRootKey(ref)); err != nil {
+	convMapper := NewHarnessConversationMapper(executor)
+	if _, err := convMapper.EnsureRoot(ctx, harnessRootKey(ref)); err != nil {
 		return HarnessTurnClaim{}, err
+	}
+	wmRow, wmFound, err := convMapper.FindWatermark(ctx, harnessThreadKey{
+		Scope: ref.conversationScope(),
+		UUID:  ref.EffectiveThreadUUID(),
+	})
+	if err != nil {
+		return HarnessTurnClaim{}, err
+	}
+	var watermark HarnessThreadWatermark
+	if wmFound {
+		watermark = watermarkFromRow(wmRow)
 	}
 	var parentTurnUUID string
 	if row.ParentTurnUUID != nil {
 		parentTurnUUID = *row.ParentTurnUUID
 	}
-	return HarnessTurnClaim{Lease: lease, CodeSession: code.session(), State: "running", InputEventUUID: row.historyInputID(), ParentTurnUUID: parentTurnUUID, Subagent: subagent, Task: task}, nil
+	return HarnessTurnClaim{
+		Lease:          lease,
+		Session:        session,
+		CodeSession:    code.session(),
+		State:          "running",
+		InputEventUUID: row.historyInputID(),
+		ParentTurnUUID: parentTurnUUID,
+		Subagent:       subagent,
+		Task:           task,
+		Watermark:      watermark,
+	}, nil
 }
 
 func lockHarnessDelivery(ctx context.Context, mapper CloudHarnessMapper, turns HarnessTurnMapper, ref HarnessTurnRef, delivery HarnessTurnDelivery) (harnessTurnRow, error) {

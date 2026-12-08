@@ -1,7 +1,9 @@
 package harnessworker
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,17 +11,23 @@ import (
 	"time"
 )
 
+const maxTrackedRecentSessions = 64
+
 type RuntimeState struct {
-	PID            int       `json:"pid"`
-	Instance       int       `json:"instance,omitempty"`
-	WorkerID       string    `json:"worker_id,omitempty"`
-	MCPWorkerUUID  string    `json:"mcp_worker_uuid,omitempty"`
-	Ready          bool      `json:"ready"`
-	ActiveLoops    int       `json:"active_loops"`
-	ActiveMCPCalls int       `json:"active_mcp_calls,omitempty"`
-	ActiveSessions []string  `json:"active_sessions,omitempty"`
-	ActiveTurns    []string  `json:"active_turns,omitempty"`
-	UpdatedAt      time.Time `json:"updated_at"`
+	PID               int                `json:"pid"`
+	Instance          int                `json:"instance,omitempty"`
+	WorkerID          string             `json:"worker_id,omitempty"`
+	MCPWorkerUUID     string             `json:"mcp_worker_uuid,omitempty"`
+	Ready             bool               `json:"ready"`
+	ActiveLoops       int                `json:"active_loops"`
+	ActiveMCPCalls    int                `json:"active_mcp_calls,omitempty"`
+	ActiveSessions    []string           `json:"active_sessions,omitempty"`
+	RecentSessions    []string           `json:"recent_sessions,omitempty"`
+	SessionTimestamps map[string]int64   `json:"session_timestamps,omitempty"`
+	OwnedShards       []int              `json:"owned_shards,omitempty"`
+	HistoryCache      *HistoryCacheStats `json:"history_cache,omitempty"`
+	ActiveTurns       []string           `json:"active_turns,omitempty"`
+	UpdatedAt         time.Time          `json:"updated_at"`
 }
 
 type loopClaim struct {
@@ -37,6 +45,9 @@ type StatusTracker struct {
 	ready         bool
 	loops         map[int]loopClaim
 	mcpCalls      map[string]loopClaim
+	recentClaimAt map[string]int64
+	ownedShards   []int
+	historyCache  *HistoryCacheStats
 }
 
 func NewStatusTracker(path string, pid, instance int) *StatusTracker {
@@ -44,11 +55,12 @@ func NewStatusTracker(path string, pid, instance int) *StatusTracker {
 		return nil
 	}
 	return &StatusTracker{
-		path:     path,
-		pid:      pid,
-		instance: instance,
-		loops:    make(map[int]loopClaim),
-		mcpCalls: make(map[string]loopClaim),
+		path:          path,
+		pid:           pid,
+		instance:      instance,
+		loops:         make(map[int]loopClaim),
+		mcpCalls:      make(map[string]loopClaim),
+		recentClaimAt: make(map[string]int64),
 	}
 }
 
@@ -73,6 +85,36 @@ func (t *StatusTracker) MarkReady(workerID, mcpWorkerUUID string) {
 	t.writeLocked()
 }
 
+func (t *StatusTracker) SetOwnedShards(shards []int) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	copied := slices.Clone(shards)
+	slices.Sort(copied)
+	if slices.Equal(t.ownedShards, copied) {
+		return
+	}
+	t.ownedShards = copied
+	t.writeLocked()
+}
+
+func (t *StatusTracker) SetHistoryCacheStats(stats HistoryCacheStats) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	copied := stats
+	if stats.LastLoad != nil {
+		obs := *stats.LastLoad
+		copied.LastLoad = &obs
+	}
+	t.historyCache = &copied
+	t.writeLocked()
+}
+
 func (t *StatusTracker) RecordClaim(loopID int, sessionID, turnID string) {
 	if t == nil || loopID <= 0 {
 		return
@@ -80,6 +122,7 @@ func (t *StatusTracker) RecordClaim(loopID int, sessionID, turnID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.loops[loopID] = loopClaim{sessionID: sessionID, turnID: turnID}
+	t.touchRecentSessionLocked(sessionID)
 	t.writeLocked()
 }
 
@@ -100,6 +143,7 @@ func (t *StatusTracker) RecordMCPStart(callUUID, sessionID, turnID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.mcpCalls[callUUID] = loopClaim{sessionID: sessionID, turnID: turnID}
+	t.touchRecentSessionLocked(sessionID)
 	t.writeLocked()
 }
 
@@ -120,6 +164,27 @@ func (t *StatusTracker) Close() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	_ = os.Remove(t.path)
+}
+
+func (t *StatusTracker) touchRecentSessionLocked(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	t.recentClaimAt[sessionID] = time.Now().UnixNano()
+	if len(t.recentClaimAt) <= maxTrackedRecentSessions {
+		return
+	}
+	var oldestKey string
+	var oldestTS int64
+	for sid, ts := range t.recentClaimAt {
+		if oldestKey == "" || ts < oldestTS {
+			oldestKey = sid
+			oldestTS = ts
+		}
+	}
+	if oldestKey != "" {
+		delete(t.recentClaimAt, oldestKey)
+	}
 }
 
 func (t *StatusTracker) writeLocked() {
@@ -145,17 +210,37 @@ func (t *StatusTracker) writeLocked() {
 	}
 	slices.Sort(sessions)
 	slices.Sort(turns)
+
+	recent := make([]string, 0, len(t.recentClaimAt))
+	for sid := range t.recentClaimAt {
+		recent = append(recent, sid)
+	}
+	slices.SortFunc(recent, func(a, b string) int {
+		if c := cmp.Compare(t.recentClaimAt[b], t.recentClaimAt[a]); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+	var timestamps map[string]int64
+	if len(t.recentClaimAt) > 0 {
+		timestamps = maps.Clone(t.recentClaimAt)
+	}
+
 	snapshot := RuntimeState{
-		PID:            t.pid,
-		Instance:       t.instance,
-		WorkerID:       t.workerID,
-		MCPWorkerUUID:  t.mcpWorkerUUID,
-		Ready:          t.ready,
-		ActiveLoops:    len(t.loops),
-		ActiveMCPCalls: len(t.mcpCalls),
-		ActiveSessions: sessions,
-		ActiveTurns:    turns,
-		UpdatedAt:      time.Now().UTC(),
+		PID:               t.pid,
+		Instance:          t.instance,
+		WorkerID:          t.workerID,
+		MCPWorkerUUID:     t.mcpWorkerUUID,
+		Ready:             t.ready,
+		ActiveLoops:       len(t.loops),
+		ActiveMCPCalls:    len(t.mcpCalls),
+		ActiveSessions:    sessions,
+		RecentSessions:    recent,
+		SessionTimestamps: timestamps,
+		OwnedShards:       slices.Clone(t.ownedShards),
+		HistoryCache:      cloneHistoryCacheStats(t.historyCache),
+		ActiveTurns:       turns,
+		UpdatedAt:         time.Now().UTC(),
 	}
 	encoded, err := json.Marshal(snapshot)
 	if err != nil {
@@ -183,4 +268,16 @@ func (t *StatusTracker) writeLocked() {
 	if err := os.Rename(tmpPath, t.path); err != nil {
 		_ = os.Remove(tmpPath)
 	}
+}
+
+func cloneHistoryCacheStats(src *HistoryCacheStats) *HistoryCacheStats {
+	if src == nil {
+		return nil
+	}
+	copied := *src
+	if src.LastLoad != nil {
+		obs := *src.LastLoad
+		copied.LastLoad = &obs
+	}
+	return &copied
 }

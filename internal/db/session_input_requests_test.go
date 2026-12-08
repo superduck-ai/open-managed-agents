@@ -32,10 +32,10 @@ func TestSessionInputRequestMapperBindings(t *testing.T) {
 	find := buildSessionInputRequestMapperFind(yourbatis.DialectPostgres, session, request)
 	assertMapperSQLContains(t, find, "WHERE organization_uuid = $1 AND workspace_uuid = $2 AND session_uuid = $3 AND request_key = $4")
 	assertMapperArgumentNames(t, find, []string{"session.OrganizationUUID", "session.WorkspaceUUID", "session.UUID", "request.Key"})
-	row := sessionInputRequestRow{EventIDs: `["event"]`, SettledInputEventIDs: `[]`}
+	row := sessionInputRequestRow{EventIDs: `["event"]`, SettledInputEventIDs: `[]`, HandoffCompleted: true}
 	insert := buildSessionInputRequestMapperInsert(yourbatis.DialectPostgres, session, request, row)
-	assertMapperSQLContains(t, insert, "VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)")
-	assertMapperArgumentNames(t, insert, []string{"session.OrganizationUUID", "session.WorkspaceUUID", "session.UUID", "request.Key", "request.Fingerprint", "row.EventIDs", "row.SettledInputEventIDs"})
+	assertMapperSQLContains(t, insert, "VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)")
+	assertMapperArgumentNames(t, insert, []string{"session.OrganizationUUID", "session.WorkspaceUUID", "session.UUID", "request.Key", "request.Fingerprint", "row.EventIDs", "row.SettledInputEventIDs", "row.HandoffCompleted"})
 	completed := buildSessionInputRequestMapperCompleteHandoff(yourbatis.DialectPostgres, session, request)
 	assertMapperSQLContains(t, completed, "WHERE organization_uuid = $1 AND workspace_uuid = $2 AND session_uuid = $3 AND request_key = $4 AND fingerprint = $5")
 	assertMapperArgumentNames(t, completed, []string{"session.OrganizationUUID", "session.WorkspaceUUID", "session.UUID", "request.Key", "request.Fingerprint"})
@@ -43,7 +43,7 @@ func TestSessionInputRequestMapperBindings(t *testing.T) {
 	for _, arg := range insert.Args {
 		values = append(values, arg.Value)
 	}
-	if !slices.Equal(values, []any{"org", "workspace", "session", "request", "fingerprint", `["event"]`, `[]`}) {
+	if !slices.Equal(values, []any{"org", "workspace", "session", "request", "fingerprint", `["event"]`, `[]`, true}) {
 		t.Fatalf("回执参数顺序错误: %v", values)
 	}
 }

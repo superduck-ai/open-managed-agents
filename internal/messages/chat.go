@@ -30,7 +30,7 @@ func (h *Handler) ChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 func chatTransportAllowed(runtime, transport string) bool {
 	if runtime == sessioncontract.CloudHarnessRuntime {
-		return transport == sessioncontract.CloudHarnessRuntime
+		return false
 	}
 	return transport == "claim"
 }

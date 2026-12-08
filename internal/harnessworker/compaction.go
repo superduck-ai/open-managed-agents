@@ -14,15 +14,17 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
 
-func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClaim, token string) error {
+func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClaim) error {
 	threadID := cloudharness.ThreadID(claim.Lease.Ref.SessionUUID)
 	if claim.Subagent != nil {
 		threadID = cloudharness.ThreadID(claim.Subagent.UUID)
 	}
-	history, _, _, err := w.database.HarnessConversation(claim.Lease).LoadHistoryWithAncestors(ctx, threadID)
+	conversation := w.database.HarnessConversation(claim.Lease)
+	loaded, err := w.loadThreadHistory(ctx, conversation, claim, threadID)
 	if err != nil {
 		return err
 	}
+	history := loaded.Messages
 	if len(history) == 0 {
 		return errors.New("harness compaction has no history to summarize")
 	}
@@ -35,7 +37,7 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return fmt.Errorf("load harness model catalog: %w", err)
 	}
-	session, err := w.loadHarnessSession(ctx, claim.Lease.Ref)
+	session, err := w.resolveClaimSession(ctx, claim)
 	if err != nil {
 		return err
 	}
@@ -47,11 +49,11 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
-	return w.runCompactionStream(ctx, claim, token, modelCfg, history)
+	return w.runCompactionStream(ctx, claim, modelCfg, history)
 }
 
-func (w *Worker) compactionModel(ctx context.Context, turnID, token string, config modelConfig, client *http.Client) (*fantasyadapter.FantasyModel, error) {
-	model, err := w.languageModel(ctx, turnID, token, "compaction", config, client)
+func (w *Worker) compactionModel(ctx context.Context, config modelConfig, client *http.Client) (*fantasyadapter.FantasyModel, error) {
+	model, err := w.languageModel(ctx, "compaction", config, client)
 	if err != nil {
 		return nil, err
 	}
@@ -61,46 +63,46 @@ func (w *Worker) compactionModel(ctx context.Context, turnID, token string, conf
 		WithAllowMaxTokens(true), nil
 }
 
-func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnClaim, token string, config modelConfig, history []cloudharness.Message) error {
-	events := w.startModelEventStream(ctx, claim, token)
-	defer events.close()
-
-	model, err := w.compactionModel(ctx, claim.Lease.Ref.UUID, token, config, events.client)
+func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnClaim, config modelConfig, history []cloudharness.Message) error {
+	direct, err := w.beginDirectCall(claim, config, true)
 	if err != nil {
-		return errors.Join(err, events.abort())
+		return err
+	}
+	defer direct.closeIfUnfinished(ctx)
+
+	model, err := w.compactionModel(ctx, config, direct.client)
+	if err != nil {
+		return err
 	}
 	result, modelErr := model.Complete(ctx, history)
-	facts, factsErr := events.capture.facts()
-	if factsErr != nil {
+	facts, hasFacts := direct.facts()
+	if !hasFacts {
 		facts = codesessions.HarnessModelFacts{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}
 	}
-	var openErr error
-	if events.opened() {
-		openErr = events.capture.open()
-	}
-	if err := errors.Join(modelErr, openErr, factsErr); err != nil {
-		if ctx.Err() != nil || !events.opened() {
-			if ctx.Err() != nil {
-				events.cancelEvents()
-			}
-			return fmt.Errorf("harness compaction stream: %w", errors.Join(err, events.abort()))
+	if modelErr != nil || !hasFacts {
+		cause := modelErr
+		if cause == nil {
+			cause = errors.New("model upstream did not return completion facts")
+		}
+		if ctx.Err() != nil || !direct.opened() {
+			return fmt.Errorf("harness compaction stream: %w", cause)
 		}
 		if facts.ErrorType == "" {
 			facts.ErrorType = "invalid_response"
 		}
-		finishErr := events.finishAndWait(codesessions.HarnessModelFinal{Facts: facts})
-		return fmt.Errorf("harness compaction stream: %w", errors.Join(err, finishErr))
+		finishErr := direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
+		return fmt.Errorf("harness compaction stream: %w", errors.Join(cause, finishErr))
 	}
 	if facts.ErrorType != "" {
-		finishErr := events.finishAndWait(codesessions.HarnessModelFinal{Facts: facts})
+		finishErr := direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
 		return fmt.Errorf("harness compaction stream: %w", errors.Join(fmt.Errorf("model gateway reported %s", facts.ErrorType), finishErr))
 	}
 	if result.Message.Text == "" {
 		facts.ErrorType = "invalid_response"
-		finishErr := events.finishAndWait(codesessions.HarnessModelFinal{Facts: facts})
+		finishErr := direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
 		return fmt.Errorf("harness compaction stream: %w", errors.Join(errors.New("compaction summary is empty"), finishErr))
 	}
-	if err := events.finishAndWait(codesessions.HarnessModelFinal{
+	if err := direct.finish(ctx, codesessions.HarnessModelFinal{
 		Facts:   facts,
 		Next:    codesessions.HarnessModelCompacted,
 		Summary: result.Message.Text,

@@ -3,15 +3,18 @@ package harnessworker
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -144,7 +147,6 @@ func TestHarnessControlAbortsBlockedModelStream(t *testing.T) {
 
 	modelEntered := make(chan struct{})
 	modelDisconnected := make(chan struct{})
-	var sawFinish atomic.Bool
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
@@ -156,22 +158,6 @@ func TestHarnessControlAbortsBlockedModelStream(t *testing.T) {
 		close(modelEntered)
 		<-r.Context().Done()
 		close(modelDisconnected)
-	})
-	mux.HandleFunc("/v1/code/sessions/test/worker/events", func(w http.ResponseWriter, r *http.Request) {
-		decoder := json.NewDecoder(r.Body)
-		for {
-			var frame codesessions.HarnessModelFrame
-			if err := decoder.Decode(&frame); err != nil {
-				if err != io.EOF {
-					return
-				}
-				break
-			}
-			if frame.Type == codesessions.HarnessModelFinish {
-				sawFinish.Store(true)
-			}
-		}
-		w.WriteHeader(http.StatusNoContent)
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -193,7 +179,9 @@ func TestHarnessControlAbortsBlockedModelStream(t *testing.T) {
 		t.Fatal("unexpected early cancel")
 	}
 
-	worker := Worker{apiURL: server.URL, queue: queue, logger: slog.New(slog.DiscardHandler)}
+	worker, starter := newDirectTestWorker(server.URL)
+	worker.queue = queue
+	worker.logger = slog.New(slog.DiscardHandler)
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: turnUUID, SessionUUID: sessionUUID, ThreadUUID: sessionUUID}},
 		CodeSession: db.CodeSession{ExternalID: "test", Model: "test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)},
@@ -208,7 +196,7 @@ func TestHarnessControlAbortsBlockedModelStream(t *testing.T) {
 
 	streamDone := make(chan error, 1)
 	go func() {
-		streamDone <- worker.runModelStream(runCtx, claim, "test-token", config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil)
+		streamDone <- worker.runModelStream(runCtx, claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil)
 	}()
 
 	select {
@@ -244,8 +232,13 @@ func TestHarnessControlAbortsBlockedModelStream(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("upstream model request context was not cancelled")
 	}
-	if sawFinish.Load() {
+	if slices.ContainsFunc(starter.latestFrames(), func(frame codesessions.HarnessModelFrame) bool {
+		return frame.Type == codesessions.HarnessModelFinish
+	}) {
 		t.Fatal("cancelled model stream must not send HarnessModelFinish")
+	}
+	if latest := starter.latestSession(); latest == nil || !latest.aborted {
+		t.Fatal("cancelled model stream must invoke Abort cleanup")
 	}
 }
 
@@ -271,6 +264,333 @@ func TestHarnessControlValidation(t *testing.T) {
 		if err := invalid.validate(); err == nil {
 			t.Fatalf("invalid control envelope accepted: %+v", invalid)
 		}
+	}
+}
+
+func TestHarnessControlSinglePersistentSubscriptionAndCleanup(t *testing.T) {
+	ctx := t.Context()
+	server, err := natsserver.NewServer(&natsserver.Options{
+		Host: "127.0.0.1", Port: -1, NoSigs: true, JetStream: true, StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		server.Shutdown()
+		server.WaitForShutdown()
+	})
+	go server.Start()
+	if !server.ReadyForConnections(5 * time.Second) {
+		t.Fatal("JetStream server did not start")
+	}
+
+	pubConn, err := nats.Connect(server.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pubConn.Close)
+	pubQueue, err := Provision(ctx, pubConn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pubQueue.controls.sub != nil {
+		t.Fatal("publisher queue from Provision must not subscribe to control wildcard")
+	}
+
+	workerConn, err := nats.Connect(server.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(workerConn.Close)
+	workerQueue, err := Bind(ctx, workerConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if workerQueue.controls.sub == nil || !workerQueue.controls.sub.IsValid() {
+		t.Fatal("worker queue from Bind must initialize persistent control subscription")
+	}
+	baseSubs := workerConn.NumSubscriptions()
+
+	const sessions = 32
+	const watchersPerSession = 4
+	var wg sync.WaitGroup
+	for range sessions {
+		sessionUUID := uuid.NewString()
+		for range watchersPerSession {
+			wg.Go(func() {
+				w, watchErr := workerQueue.watchControl(ctx, sessionUUID, slog.New(slog.DiscardHandler))
+				if watchErr != nil {
+					t.Errorf("watchControl failed: %v", watchErr)
+					return
+				}
+				if got := workerConn.NumSubscriptions(); got != baseSubs {
+					t.Errorf("subscription count changed during watchControl: got %d, want %d", got, baseSubs)
+				}
+				w.close()
+				w.close()
+			})
+		}
+	}
+	wg.Wait()
+
+	if got := workerConn.NumSubscriptions(); got != baseSubs {
+		t.Fatalf("unexpected subscription count after closing watchers: got %d, want %d", got, baseSubs)
+	}
+	workerQueue.controls.mu.RLock()
+	remaining := len(workerQueue.controls.watchers)
+	workerQueue.controls.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("leaked %d session entries in controlRouter watchers map", remaining)
+	}
+}
+
+func TestHarnessControlSubjectPrefixFilterIgnoresUnwatchedSessions(t *testing.T) {
+	sessionUUID := uuid.NewString()
+	threadUUID := uuid.NewString()
+	for _, valid := range []struct {
+		subject string
+		want    string
+	}{
+		{controlSessionSubject(sessionUUID), sessionUUID},
+		{controlThreadSubject(sessionUUID, threadUUID), sessionUUID},
+	} {
+		got, ok := parseControlSubjectSession(valid.subject)
+		if !ok || got != valid.want {
+			t.Fatalf("parseControlSubjectSession(%q) = (%q, %v), want (%q, true)", valid.subject, got, ok, valid.want)
+		}
+	}
+	for _, invalid := range []string{
+		"",
+		"oma.harness.turns.v1.abc.def",
+		controlSubjectPrefix,
+		controlSubjectPrefix + sessionUUID,
+		controlSubjectPrefix + sessionUUID + ".",
+		controlSubjectPrefix + ".all",
+	} {
+		if got, ok := parseControlSubjectSession(invalid); ok {
+			t.Fatalf("parseControlSubjectSession(%q) unexpectedly matched %q", invalid, got)
+		}
+	}
+
+	ctx := t.Context()
+	queue := harnessTestQueue(t)
+	watchedSession := uuid.NewString()
+	unwatchedSession := uuid.NewString()
+	turnUUID := uuid.NewString()
+
+	watcher, err := queue.watchControl(ctx, watchedSession, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer watcher.close()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if watcher.bind(controlTarget{
+		sessionUUID:  watchedSession,
+		threadUUID:   watchedSession,
+		turnUUID:     turnUUID,
+		rootTurnUUID: turnUUID,
+	}, cancel) {
+		t.Fatal("unexpected early cancel")
+	}
+
+	if err := queue.conn.Publish(controlSessionSubject(unwatchedSession), []byte("{not-json")); err != nil {
+		t.Fatal(err)
+	}
+	for range 20 {
+		if err := queue.PublishControl(ctx, db.HarnessControlSignal{
+			Action:      db.HarnessControlActionCancel,
+			Reason:      db.HarnessControlReasonSessionTerminated,
+			SessionUUID: unwatchedSession,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertContextAlive(t, runCtx, "watched session after unwatched broadcasts")
+
+	if err := queue.PublishControl(ctx, db.HarnessControlSignal{
+		Action:      db.HarnessControlActionCancel,
+		Reason:      db.HarnessControlReasonSessionTerminated,
+		SessionUUID: watchedSession,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitContextCanceled(t, runCtx, "watched session cancel")
+}
+
+func TestHarnessControlReconnectResyncsAndDisconnectCleansUp(t *testing.T) {
+	ctx := t.Context()
+	storeDir := t.TempDir()
+	startServer := func(port int) (*natsserver.Server, int) {
+		srv, err := natsserver.NewServer(&natsserver.Options{
+			Host: "127.0.0.1", Port: port, NoSigs: true, JetStream: true, StoreDir: storeDir,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		go srv.Start()
+		if !srv.ReadyForConnections(5 * time.Second) {
+			t.Fatal("JetStream server did not start")
+		}
+		actualPort := srv.Addr().(*net.TCPAddr).Port
+		return srv, actualPort
+	}
+
+	srv1, port := startServer(-1)
+	stopped1 := false
+	t.Cleanup(func() {
+		if !stopped1 {
+			srv1.Shutdown()
+			srv1.WaitForShutdown()
+		}
+	})
+	natsURL := (&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: port}).String()
+	clientURL := "nats://" + natsURL
+
+	pubConn, err := nats.Connect(clientURL, nats.ReconnectWait(20*time.Millisecond), nats.MaxReconnects(-1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pubConn.Close)
+	pubQueue, err := Provision(ctx, pubConn, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reconnected := make(chan struct{}, 4)
+	workerConn, err := nats.Connect(
+		clientURL,
+		nats.ReconnectWait(20*time.Millisecond),
+		nats.MaxReconnects(-1),
+		nats.ReconnectBufSize(-1),
+		nats.ReconnectHandler(func(*nats.Conn) {
+			select {
+			case reconnected <- struct{}{}:
+			default:
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(workerConn.Close)
+	workerQueue, err := Bind(ctx, workerConn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workerQueue.controls.syncedGen.Load(); got != 1 {
+		t.Fatalf("initial syncedGen = %d, want 1", got)
+	}
+
+	stopped1 = true
+	srv1.Shutdown()
+	srv1.WaitForShutdown()
+
+	disconnectedSession := uuid.NewString()
+	failCtx, failCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	_, disconnErr := workerQueue.watchControl(failCtx, disconnectedSession, slog.New(slog.DiscardHandler))
+	failCancel()
+	if disconnErr == nil {
+		t.Fatal("expected watchControl error while NATS server is down")
+	}
+	workerQueue.controls.mu.RLock()
+	leakedDuringOutage := len(workerQueue.controls.watchers)
+	workerQueue.controls.mu.RUnlock()
+	if leakedDuringOutage != 0 {
+		t.Fatalf("leaked %d watchers after failed watchControl during disconnect", leakedDuringOutage)
+	}
+
+	srv2, _ := startServer(port)
+	t.Cleanup(func() {
+		srv2.Shutdown()
+		srv2.WaitForShutdown()
+	})
+
+	select {
+	case <-reconnected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker connection did not reconnect after NATS restart")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for pubConn.Status() != nats.CONNECTED && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pubConn.Status() != nats.CONNECTED {
+		t.Fatal("publisher connection did not reconnect")
+	}
+
+	sessionUUID := uuid.NewString()
+	turnUUID := uuid.NewString()
+	watcher, err := workerQueue.watchControl(ctx, sessionUUID, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("watchControl after reconnect failed: %v", err)
+	}
+	defer watcher.close()
+
+	wantGen := workerConn.Stats().Reconnects + 1
+	if got := workerQueue.controls.syncedGen.Load(); got != wantGen || wantGen < 2 {
+		t.Fatalf("post-reconnect syncedGen = %d, want %d (>= 2)", got, wantGen)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if watcher.bind(controlTarget{
+		sessionUUID:  sessionUUID,
+		threadUUID:   sessionUUID,
+		turnUUID:     turnUUID,
+		rootTurnUUID: turnUUID,
+	}, cancel) {
+		t.Fatal("unexpected early cancel after reconnect")
+	}
+	if err := pubQueue.PublishControl(ctx, db.HarnessControlSignal{
+		Action:       db.HarnessControlActionCancel,
+		Reason:       db.HarnessControlReasonUserInterrupt,
+		SessionUUID:  sessionUUID,
+		RootTurnUUID: turnUUID,
+	}); err != nil {
+		t.Fatalf("PublishControl after reconnect failed: %v", err)
+	}
+	waitContextCanceled(t, runCtx, "cancel delivery after NATS reconnect")
+}
+
+func BenchmarkWatchControlSteadyState(b *testing.B) {
+	ctx := b.Context()
+	server, err := natsserver.NewServer(&natsserver.Options{
+		Host: "127.0.0.1", Port: -1, NoSigs: true, JetStream: true, StoreDir: b.TempDir(),
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() {
+		server.Shutdown()
+		server.WaitForShutdown()
+	})
+	go server.Start()
+	if !server.ReadyForConnections(5 * time.Second) {
+		b.Fatal("JetStream server did not start")
+	}
+	conn, err := nats.Connect(server.ClientURL())
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(conn.Close)
+	if _, err := Provision(ctx, conn, 1); err != nil {
+		b.Fatal(err)
+	}
+	queue, err := Bind(ctx, conn)
+	if err != nil {
+		b.Fatal(err)
+	}
+	sessionUUID := uuid.NewString()
+	logger := slog.New(slog.DiscardHandler)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		w, watchErr := queue.watchControl(ctx, sessionUUID, logger)
+		if watchErr != nil {
+			b.Fatal(watchErr)
+		}
+		w.close()
 	}
 }
 

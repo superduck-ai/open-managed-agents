@@ -17,8 +17,8 @@ func invalidRequestError(cause error) *httpapi.Error {
 	return httpapi.NewError(http.StatusBadRequest, "invalid_request_error", cause.Error())
 }
 
-func harnessModelStreamRequiredError() *httpapi.Error {
-	return httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "Cloud Harness model requests require a worker stream")
+func cloudHarnessDirectOnlyError() *httpapi.Error {
+	return httpapi.NewError(http.StatusForbidden, "permission_error", "Cloud Harness model requests must execute directly in the harness worker")
 }
 
 func requestTooLargeError() *httpapi.Error {

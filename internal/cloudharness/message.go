@@ -13,6 +13,7 @@ type Input interface {
 const (
 	MessageSourceSkillCatalog    = "skill-catalog"
 	MessageSourceSkillInvocation = "skill-invocation"
+	MessageSourceMCPInstructions = "mcp-instructions"
 )
 
 type SkillCatalogEntry struct {
@@ -20,12 +21,18 @@ type SkillCatalogEntry struct {
 	Description string `json:"description"`
 }
 
+type MCPInstructionEntry struct {
+	ServerName string `json:"server_name"`
+	Digest     string `json:"digest"`
+}
+
 type UserMessageSource struct {
-	Kind       string              `json:"kind"`
-	Name       string              `json:"name,omitempty"`
-	Update     bool                `json:"update,omitempty"`
-	Incomplete bool                `json:"incomplete,omitempty"`
-	Entries    []SkillCatalogEntry `json:"entries,omitempty"`
+	Kind       string                `json:"kind"`
+	Name       string                `json:"name,omitempty"`
+	Update     bool                  `json:"update,omitempty"`
+	Incomplete bool                  `json:"incomplete,omitempty"`
+	Entries    []SkillCatalogEntry   `json:"entries,omitempty"`
+	MCPServers []MCPInstructionEntry `json:"mcp_servers,omitempty"`
 }
 
 type UserContentBlock struct {

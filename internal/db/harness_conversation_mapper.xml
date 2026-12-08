@@ -15,6 +15,22 @@
     <select id="FindThread" result="optional" resultType="harnessConversationThread">
         SELECT <include refid="threadColumns"/> FROM harness_thread_hierarchy WHERE <include refid="thread"/>
     </select>
+    <select id="FindWatermark" result="optional" resultType="harnessWatermarkRow">
+        SELECT h.fresh_context,
+               h.message_count,
+               COALESCE(t.version, 0) AS state_version,
+               COALESCE(s.up_to_seq, 0) AS latest_summary_seq,
+               CASE WHEN s.up_to_seq IS NULL THEN '' ELSE encode(sha256(convert_to(s.summary, 'UTF8')), 'hex') END AS latest_summary_digest
+        FROM harness_thread_hierarchy h
+        LEFT JOIN harness_thread_state t
+          ON t.session_uuid = h.session_uuid AND t.thread_uuid = h.thread_uuid
+        LEFT JOIN LATERAL (
+            SELECT s.up_to_seq, s.summary FROM harness_compaction_summaries s
+            WHERE s.session_uuid = h.session_uuid AND s.thread_uuid = h.thread_uuid
+            ORDER BY s.up_to_seq DESC LIMIT 1
+        ) s ON true
+        WHERE h.session_uuid = #{key.Scope.SessionUUID} AND h.thread_uuid = #{key.UUID}
+    </select>
     <select id="LockThread" resultType="harnessConversationThread">
         SELECT <include refid="threadColumns"/> FROM harness_thread_hierarchy WHERE <include refid="thread"/> FOR UPDATE
     </select>
@@ -34,6 +50,12 @@
 
     <select id="LoadMessages" resultType="string">
         SELECT message_data FROM harness_conversation_history WHERE <include refid="thread"/>
+        <if test="startFrom != nil">AND message_seq &gt; #{startFrom}</if>
+        <if test="upTo != nil">AND message_seq &lt;= #{upTo}</if>
+        ORDER BY message_seq
+    </select>
+    <select id="LoadSequencedMessages" resultType="harnessSequencedMessageRow">
+        SELECT message_seq, message_id, message_data FROM harness_conversation_history WHERE <include refid="thread"/>
         <if test="startFrom != nil">AND message_seq &gt; #{startFrom}</if>
         <if test="upTo != nil">AND message_seq &lt;= #{upTo}</if>
         ORDER BY message_seq

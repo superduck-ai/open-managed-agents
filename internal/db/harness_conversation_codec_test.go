@@ -79,6 +79,14 @@ func TestHarnessConversationCodecRoundTripsUserMessageSource(t *testing.T) {
 			Text:   "<skill_content name=\"pdf\">body</skill_content>",
 			Source: &harness.UserMessageSource{Kind: harness.MessageSourceSkillInvocation, Name: "pdf"},
 		},
+		{
+			Text: "<system-reminder>\n### MCP server: github\n\nUse owner/repo.\n</system-reminder>",
+			Source: &harness.UserMessageSource{
+				Kind:       harness.MessageSourceMCPInstructions,
+				Update:     true,
+				MCPServers: []harness.MCPInstructionEntry{{ServerName: "github", Digest: "abc123"}},
+			},
+		},
 	}
 	for _, original := range cases {
 		encoded, err := encodeHarnessMessage(original)

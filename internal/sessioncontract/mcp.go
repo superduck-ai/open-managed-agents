@@ -16,6 +16,12 @@ type HarnessMCPToolDefinition struct {
 	ReadOnly    bool            `json:"read_only,omitempty"`
 }
 
+type HarnessMCPServerInstruction struct {
+	ServerName   string `json:"server_name"`
+	Instructions string `json:"instructions"`
+}
+
 type HarnessMCPToolsResponse struct {
-	Tools []HarnessMCPToolDefinition `json:"tools"`
+	Tools              []HarnessMCPToolDefinition    `json:"tools"`
+	ServerInstructions []HarnessMCPServerInstruction `json:"server_instructions,omitempty"`
 }

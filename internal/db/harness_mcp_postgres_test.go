@@ -26,13 +26,14 @@ func TestHarnessMCPCatalogAndWorkerLeaseLifecyclePostgres(t *testing.T) {
 		ConfigSHA256:        "cfg-sha-1",
 		Status:              HarnessMCPCatalogReady,
 		Tools:               []HarnessMCPCatalogTool{{Name: "mcp__github__list_issues", RemoteName: "list_issues", Description: "List", InputSchema: json.RawMessage(`{"type":"object"}`), ReadOnly: true}},
+		Instructions:        "Use repo owner/name format.",
 		LastAttemptTurnUUID: &turnUUID,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	cats, err := store.ListHarnessMCPCatalogs(ctx, ref.SessionUUID, ref.EffectiveThreadUUID())
-	if err != nil || len(cats) != 1 || cats[0].Status != HarnessMCPCatalogReady || len(cats[0].Tools) != 1 || !cats[0].Tools[0].ReadOnly {
+	if err != nil || len(cats) != 1 || cats[0].Status != HarnessMCPCatalogReady || len(cats[0].Tools) != 1 || !cats[0].Tools[0].ReadOnly || cats[0].Instructions != "Use repo owner/name format." {
 		t.Fatalf("ListHarnessMCPCatalogs = (%+v, %v)", cats, err)
 	}
 

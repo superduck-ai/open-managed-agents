@@ -1,37 +1,125 @@
 package harnessworker
 
 import (
-	"encoding/base64"
+	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
-	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/messages"
 )
 
-func TestHarnessWorkerProducesModelStream(t *testing.T) {
-	facts := codesessions.HarnessModelFacts{EndedAt: time.Date(2026, 11, 25, 2, 0, 0, 0, time.UTC),
-		Usage: codesessions.ModelRequestUsage{InputTokens: new(int64(3)), OutputTokens: new(int64(5))}}
-	raw, err := json.Marshal(facts)
-	if err != nil {
-		t.Fatal(err)
+type recordingTurnSession struct {
+	mu      sync.Mutex
+	request *codesessions.ModelRequest
+	frames  []codesessions.HarnessModelFrame
+	aborted bool
+}
+
+func (s *recordingTurnSession) Request() *codesessions.ModelRequest {
+	return s.request
+}
+
+func (s *recordingTurnSession) ApplyFrame(_ context.Context, frame codesessions.HarnessModelFrame) error {
+	s.mu.Lock()
+	s.frames = append(s.frames, frame)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *recordingTurnSession) Abort(context.Context) {
+	s.mu.Lock()
+	s.aborted = true
+	s.mu.Unlock()
+}
+
+func (s *recordingTurnSession) snapshot() []codesessions.HarnessModelFrame {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.frames)
+}
+
+type recordingTurnStarter struct {
+	mu       sync.Mutex
+	sessions []*recordingTurnSession
+}
+
+func (s *recordingTurnStarter) StartModelTurn(_ context.Context, claim db.HarnessTurnClaim, qualifiedModelID string, compaction bool) (modelTurnSession, error) {
+	rec := &recordingTurnSession{
+		request: &codesessions.ModelRequest{
+			CodeSessionID:        claim.CodeSession.ExternalID,
+			StartID:              "sevt_test_start",
+			Model:                qualifiedModelID,
+			SuppressPublicOutput: compaction,
+		},
+		frames: []codesessions.HarnessModelFrame{{Type: codesessions.HarnessModelOpen}},
 	}
-	frames := make(chan []codesessions.HarnessModelFrame, 1)
+	s.mu.Lock()
+	s.sessions = append(s.sessions, rec)
+	s.mu.Unlock()
+	return rec, nil
+}
+
+func (s *recordingTurnStarter) latestSession() *recordingTurnSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.sessions) == 0 {
+		return nil
+	}
+	return s.sessions[len(s.sessions)-1]
+}
+
+func (s *recordingTurnStarter) latestFrames() []codesessions.HarnessModelFrame {
+	latest := s.latestSession()
+	if latest == nil {
+		return nil
+	}
+	return latest.snapshot()
+}
+
+func newDirectTestWorker(upstreamURL string) (Worker, *recordingTurnStarter) {
+	starter := &recordingTurnStarter{}
+	direct := messages.NewDirectExecutor(nil, nil, nil).WithUpstreamResolver(func(_ context.Context, scope messages.DirectScope, modelID string) (llmproviders.Upstream, error) {
+		backend := llmproviders.Messages
+		upstreamModel := modelID
+		if scope.SelectedModel != nil {
+			if scope.SelectedModel.Provider.APIBackend != "" {
+				backend = scope.SelectedModel.Provider.APIBackend
+			}
+			if scope.SelectedModel.UpstreamModelID != "" {
+				upstreamModel = scope.SelectedModel.UpstreamModelID
+			}
+		} else if strings.HasPrefix(modelID, "openai/") {
+			backend = llmproviders.ChatCompletions
+		}
+		return llmproviders.Upstream{
+			APIBackend:       backend,
+			BaseURL:          upstreamURL,
+			APIKey:           "sk-test-upstream",
+			ModelID:          upstreamModel,
+			QualifiedModelID: modelID,
+		}, nil
+	})
+	return Worker{
+		directModels: direct,
+		turnStarter:  starter,
+	}, starter
+}
+
+func TestHarnessWorkerProducesModelStream(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get(sessioncontract.HarnessModelStreamHeader)
-		if !strings.HasPrefix(key, "1:") {
-			t.Error("model request did not select Worker-owned events")
+		if r.Header.Get("X-Api-Key") != "sk-test-upstream" {
+			t.Errorf("upstream X-Api-Key = %q, want sk-test-upstream", r.Header.Get("X-Api-Key"))
 		}
 		var request struct {
 			MaxTokens int64 `json:"max_tokens"`
@@ -58,32 +146,15 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 		} {
 			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data)
 		}
-		_, _ = fmt.Fprintf(w, "\n%s%s %s\n\n", sessioncontract.HarnessModelFactsComment, key, base64.RawURLEncoding.EncodeToString(raw))
-	})
-	mux.HandleFunc("/v1/code/sessions/test/worker/events", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get(sessioncontract.HarnessTurnHeader) != "turn" {
-			t.Error("event stream did not carry the claimed turn")
-		}
-		decoder := json.NewDecoder(r.Body)
-		var received []codesessions.HarnessModelFrame
-		for {
-			var frame codesessions.HarnessModelFrame
-			if err := decoder.Decode(&frame); err != nil {
-				if err != io.EOF {
-					t.Error(err)
-				}
-				break
-			}
-			received = append(received, frame)
-		}
-		frames <- received
-		w.WriteHeader(http.StatusNoContent)
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	worker := Worker{apiURL: server.URL}
-	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
-		CodeSession: db.CodeSession{ExternalID: "test", Model: "test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
+
+	worker, starter := newDirectTestWorker(server.URL)
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)},
+	}
 	catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "default", Models: db.LLMModels{{ID: "test"}}}})
 	config, err := resolveModelConfig(claim, nil, catalog)
 	if err != nil {
@@ -97,10 +168,10 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 		result,
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: result}}
-	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, history, []cloudharness.StepInput{input}, nil); err != nil {
+	if err := worker.runModelStream(t.Context(), claim, config, nil, history, []cloudharness.StepInput{input}, nil); err != nil {
 		t.Fatal(err)
 	}
-	received := <-frames
+	received := starter.latestFrames()
 	var order []string
 	for _, frame := range received {
 		order = append(order, frame.Type)
@@ -117,7 +188,9 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if final == nil || final.Next != codesessions.HarnessModelDone || !final.Facts.EndedAt.Equal(facts.EndedAt) ||
+	if final == nil || final.Next != codesessions.HarnessModelDone || final.Facts.EndedAt.IsZero() ||
+		final.Facts.Usage.InputTokens == nil || *final.Facts.Usage.InputTokens != 3 ||
+		final.Facts.Usage.OutputTokens == nil || *final.Facts.Usage.OutputTokens != 5 ||
 		!slices.Equal(final.Blocks, []codesessions.HarnessModelBlock{{Index: 0, Thinking: true}, {Index: 1, Text: "answer"}}) ||
 		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "private"}}) ||
 		strings.Contains(string(previewEncoded), "private") ||
@@ -127,15 +200,8 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 }
 
 func TestHarnessWorkerStreamsMultipleToolCalls(t *testing.T) {
-	facts := codesessions.HarnessModelFacts{EndedAt: time.Date(2026, 11, 25, 2, 0, 0, 0, time.UTC)}
-	raw, err := json.Marshal(facts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frames := make(chan []codesessions.HarnessModelFrame, 1)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get(sessioncontract.HarnessModelStreamHeader)
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, event := range []struct {
 			name string
@@ -153,29 +219,15 @@ func TestHarnessWorkerStreamsMultipleToolCalls(t *testing.T) {
 		} {
 			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data)
 		}
-		_, _ = fmt.Fprintf(w, "\n%s%s %s\n\n", sessioncontract.HarnessModelFactsComment, key, base64.RawURLEncoding.EncodeToString(raw))
-	})
-	mux.HandleFunc("/v1/code/sessions/test/worker/events", func(w http.ResponseWriter, r *http.Request) {
-		decoder := json.NewDecoder(r.Body)
-		var received []codesessions.HarnessModelFrame
-		for {
-			var frame codesessions.HarnessModelFrame
-			if err := decoder.Decode(&frame); err != nil {
-				if err != io.EOF {
-					t.Error(err)
-				}
-				break
-			}
-			received = append(received, frame)
-		}
-		frames <- received
-		w.WriteHeader(http.StatusNoContent)
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
-	worker := Worker{apiURL: server.URL}
-	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
-		CodeSession: db.CodeSession{ExternalID: "test", Model: "test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
+
+	worker, starter := newDirectTestWorker(server.URL)
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)},
+	}
 	catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "default", Models: db.LLMModels{{ID: "test"}}}})
 	config, err := resolveModelConfig(claim, nil, catalog)
 	if err != nil {
@@ -183,10 +235,10 @@ func TestHarnessWorkerStreamsMultipleToolCalls(t *testing.T) {
 	}
 	user := cloudharness.UserMessage{Text: "Read both."}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
-	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil); err != nil {
+	if err := worker.runModelStream(t.Context(), claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil); err != nil {
 		t.Fatal(err)
 	}
-	received := <-frames
+	received := starter.latestFrames()
 	final := received[len(received)-1].Result
 	want := []cloudharness.ToolCall{
 		{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`},
@@ -198,20 +250,10 @@ func TestHarnessWorkerStreamsMultipleToolCalls(t *testing.T) {
 }
 
 func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) {
-	facts := codesessions.HarnessModelFacts{
-		EndedAt: time.Date(2026, 12, 6, 14, 0, 0, 0, time.UTC),
-		Usage:   codesessions.ModelRequestUsage{InputTokens: new(int64(18)), OutputTokens: new(int64(7))},
-	}
-	rawFacts, err := json.Marshal(facts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	frames := make(chan []codesessions.HarnessModelFrame, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
-		key := r.Header.Get(sessioncontract.HarnessModelStreamHeader)
-		if !strings.HasPrefix(key, "1:") {
-			t.Error("chat completions request missing stream key")
+		if r.Header.Get("Authorization") != "Bearer sk-test-upstream" {
+			t.Errorf("Authorization = %q, want Bearer sk-test-upstream", r.Header.Get("Authorization"))
 		}
 		var payload struct {
 			Model         string `json:"model"`
@@ -223,7 +265,7 @@ func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) 
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Errorf("decode chat request: %v", err)
 		}
-		if payload.Model != "openai/deepseek-flash" || !payload.Stream || !payload.StreamOptions.IncludeUsage {
+		if payload.Model != "deepseek-flash" || !payload.Stream || !payload.StreamOptions.IncludeUsage {
 			t.Errorf("unexpected chat payload: %+v", payload)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -236,28 +278,11 @@ func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) 
 		} {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", chunk)
 		}
-		_, _ = fmt.Fprintf(w, "\n%s%s %s\n\n", sessioncontract.HarnessModelFactsComment, key, base64.RawURLEncoding.EncodeToString(rawFacts))
-	})
-	mux.HandleFunc("/v1/code/sessions/test/worker/events", func(w http.ResponseWriter, r *http.Request) {
-		decoder := json.NewDecoder(r.Body)
-		var received []codesessions.HarnessModelFrame
-		for {
-			var frame codesessions.HarnessModelFrame
-			if err := decoder.Decode(&frame); err != nil {
-				if err != io.EOF {
-					t.Error(err)
-				}
-				break
-			}
-			received = append(received, frame)
-		}
-		frames <- received
-		w.WriteHeader(http.StatusNoContent)
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	worker := Worker{apiURL: server.URL}
+	worker, starter := newDirectTestWorker(server.URL)
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
 		CodeSession: db.CodeSession{ExternalID: "test", Model: "openai/deepseek-flash", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)},
@@ -274,10 +299,10 @@ func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) 
 	}
 	user := cloudharness.UserMessage{Text: "Say hello world."}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
-	if err := worker.runModelStream(t.Context(), claim, "integration-token", config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil); err != nil {
+	if err := worker.runModelStream(t.Context(), claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil); err != nil {
 		t.Fatal(err)
 	}
-	received := <-frames
+	received := starter.latestFrames()
 	var order []string
 	for _, frame := range received {
 		order = append(order, frame.Type)
@@ -299,7 +324,9 @@ func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) 
 		{Index: 1, Text: "hello world"},
 	}
 	if final == nil || final.Next != codesessions.HarnessModelDone || !slices.Equal(final.Blocks, wantBlocks) ||
-		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "secret-thought"}}) {
+		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "secret-thought"}}) ||
+		final.Facts.Usage.InputTokens == nil || *final.Facts.Usage.InputTokens != 18 ||
+		final.Facts.Usage.OutputTokens == nil || *final.Facts.Usage.OutputTokens != 7 {
 		t.Fatalf("chat final = %+v, want blocks %+v", final, wantBlocks)
 	}
 }

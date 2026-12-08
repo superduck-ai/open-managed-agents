@@ -144,6 +144,17 @@ func Resolve(
 	if err != nil {
 		return Upstream{}, err
 	}
+	return OpenCatalogModel(ctx, secretService, selected)
+}
+
+func OpenCatalogModel(
+	ctx context.Context,
+	secretService *secrets.Service,
+	selected CatalogModel,
+) (Upstream, error) {
+	if secretService == nil {
+		return Upstream{}, ErrNotConfigured
+	}
 	provider := selected.Provider
 	if provider.SecretEnvelope == nil {
 		return Upstream{}, fmt.Errorf("open LLM provider API key: %w", db.ErrIncompleteLLMProviderSecret)

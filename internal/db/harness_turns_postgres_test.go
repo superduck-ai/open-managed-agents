@@ -219,3 +219,76 @@ func TestHarnessTurnQueueMigrationPostgres(t *testing.T) {
 		}
 	}
 }
+
+func TestAppendSessionUserEventsSingleTxHarnessDispatchAndHandoffPostgres(t *testing.T) {
+	ctx, database, store, first := newHarnessControlInput(t)
+	if err := NewHarnessTurnMapper(store.mapperDB).Delete(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	session, found, err := store.GetSession(ctx, first.WorkspaceUUID, harnessControlSessionID)
+	if err != nil || !found {
+		t.Fatalf("load session: %t, %v", found, err)
+	}
+
+	turn1UUID := uuid.NewString()
+	req1 := SessionInputRequest{Key: "idem-fast-1", Fingerprint: "fp-1"}
+	event1 := SessionEvent{
+		UUID:       turn1UUID,
+		ExternalID: "sevt_fast_tx_1",
+		EventType:  "user.message",
+		CreatedAt:  time.Now().UTC(),
+		Payload:    json.RawMessage(`{"id":"sevt_fast_tx_1","type":"user.message","content":[{"type":"text","text":"turn one"}]}`),
+	}
+	changes1, err := store.AppendSessionUserEvents(ctx, first.WorkspaceUUID, harnessControlSessionID, []SessionEvent{event1}, nil, &req1, nil)
+	if err != nil {
+		t.Fatalf("AppendSessionUserEvents turn1: %v", err)
+	}
+	if !changes1.HarnessEvaluated || !changes1.HarnessActive || !changes1.InputHandoffCompleted {
+		t.Fatalf("unexpected changes1 flags: %+v", changes1)
+	}
+	if len(changes1.DispatchableHarnessTurns) != 1 || changes1.DispatchableHarnessTurns[0].Ref.UUID != turn1UUID {
+		t.Fatalf("unexpected dispatchable turns for head turn1: %+v", changes1.DispatchableHarnessTurns)
+	}
+
+	replayed, found, err := store.FindSessionInputRequest(ctx, session, req1)
+	if err != nil || !found || !replayed.InputHandoffCompleted {
+		t.Fatalf("expected atomic handoff_completed=true in single TX, got found=%t changes=%+v err=%v", found, replayed, err)
+	}
+
+	if err := store.MarkHarnessTurnPublished(ctx, changes1.DispatchableHarnessTurns[0].Ref); err != nil {
+		t.Fatal(err)
+	}
+
+	turn2UUID := uuid.NewString()
+	event2 := SessionEvent{
+		UUID:       turn2UUID,
+		ExternalID: "sevt_fast_tx_2",
+		EventType:  "user.message",
+		CreatedAt:  time.Now().UTC(),
+		Payload:    json.RawMessage(`{"id":"sevt_fast_tx_2","type":"user.message","content":[{"type":"text","text":"turn two queued"}]}`),
+	}
+	changes2, err := store.AppendSessionUserEvents(ctx, first.WorkspaceUUID, harnessControlSessionID, []SessionEvent{event2}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("AppendSessionUserEvents turn2: %v", err)
+	}
+	if !changes2.HarnessEvaluated || !changes2.HarnessActive || len(changes2.DispatchableHarnessTurns) != 0 {
+		t.Fatalf("queued turn2 must not be immediately dispatchable while turn1 is queued: %+v", changes2)
+	}
+
+	execClaimTest(t, ctx, database, `UPDATE code_sessions SET status = 'initializing' WHERE session_uuid = $1`, first.SessionUUID)
+	turn3UUID := uuid.NewString()
+	event3 := SessionEvent{
+		UUID:       turn3UUID,
+		ExternalID: "sevt_fast_tx_3",
+		EventType:  "user.message",
+		CreatedAt:  time.Now().UTC(),
+		Payload:    json.RawMessage(`{"id":"sevt_fast_tx_3","type":"user.message","content":[{"type":"text","text":"turn three inactive"}]}`),
+	}
+	changes3, err := store.AppendSessionUserEvents(ctx, first.WorkspaceUUID, harnessControlSessionID, []SessionEvent{event3}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("AppendSessionUserEvents turn3: %v", err)
+	}
+	if !changes3.HarnessEvaluated || changes3.HarnessActive || len(changes3.DispatchableHarnessTurns) != 0 {
+		t.Fatalf("initializing code_session must report HarnessActive=false: %+v", changes3)
+	}
+}

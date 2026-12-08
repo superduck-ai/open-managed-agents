@@ -538,9 +538,9 @@ func TestChildThreadArchiveKeepsPublishedHarnessTurn(t *testing.T) {
 	}
 	sendSessionEvents(t, app, session.ID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"pending root turn"}]}]}`, defaultTestKey)
 	var turnUUID string
-	if err := app.pool.QueryRow(ctx, `SELECT turn_uuid FROM harness_turns WHERE session_uuid = $1 AND state = 'queued' AND published_at IS NOT NULL`, primary.SessionUUID).Scan(&turnUUID); err != nil {
-		t.Fatalf("load published root turn: %v", err)
-	}
+	deploymentWait(t, "root turn published", 5*time.Second, func() bool {
+		return app.pool.QueryRow(ctx, `SELECT turn_uuid FROM harness_turns WHERE session_uuid = $1 AND state = 'queued' AND published_at IS NOT NULL`, primary.SessionUUID).Scan(&turnUUID) == nil
+	})
 
 	archiveSessionThread(t, app, session.ID, child.ExternalID)
 	archiveSessionThread(t, app, session.ID, child.ExternalID)
@@ -548,7 +548,7 @@ func TestChildThreadArchiveKeepsPublishedHarnessTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := js.Consumer(ctx, harnessworker.TurnsStreamName, harnessworker.TurnsConsumerName)
+	consumer, err := js.Consumer(ctx, harnessworker.TurnsStreamName, harnessworker.TurnsConsumerNameForSession(primary.SessionUUID))
 	if err != nil {
 		t.Fatal(err)
 	}

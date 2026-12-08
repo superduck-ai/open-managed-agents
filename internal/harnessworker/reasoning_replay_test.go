@@ -83,7 +83,7 @@ func TestHarnessModelReplaysAnthropicThinkingAndRedactedBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, _, err := worker.model(t.Context(), "turn", "token", config, []fantasy.Tool{fantasy.FunctionTool{Name: "Bash"}}, server.Client())
+	model, _, err := worker.model(t.Context(), config, []fantasy.Tool{fantasy.FunctionTool{Name: "Bash"}}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +176,7 @@ func TestHarnessModelReplaysChatCompletionsReasoningContent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			model, _, err := worker.model(t.Context(), "turn", "token", config, []fantasy.Tool{fantasy.FunctionTool{Name: "Bash"}}, server.Client())
+			model, _, err := worker.model(t.Context(), config, []fantasy.Tool{fantasy.FunctionTool{Name: "Bash"}}, server.Client())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -233,7 +233,7 @@ func TestHarnessModelPropagatesEffortAndInterleavedThinking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		model, _, err := worker.model(t.Context(), "turn", "token", config, nil, server.Client())
+		model, _, err := worker.model(t.Context(), config, nil, server.Client())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -271,7 +271,7 @@ func TestHarnessModelPropagatesEffortAndInterleavedThinking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		model, _, err := worker.model(t.Context(), "turn", "token", config, nil, server.Client())
+		model, _, err := worker.model(t.Context(), config, nil, server.Client())
 		if err != nil {
 			t.Fatal(err)
 		}

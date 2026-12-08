@@ -2,9 +2,83 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
+
+type HarnessThreadWatermark struct {
+	Exists              bool
+	FreshContext        bool
+	MessageCount        int64
+	StateVersion        uint64
+	LatestSummaryAt     int64
+	LatestSummaryDigest string
+}
+
+func HarnessSummaryDigest(summary string) string {
+	sum := sha256.Sum256([]byte(summary))
+	return hex.EncodeToString(sum[:])
+}
+
+func watermarkFromRow(row harnessWatermarkRow) HarnessThreadWatermark {
+	return HarnessThreadWatermark{
+		Exists:              true,
+		FreshContext:        row.Fresh,
+		MessageCount:        row.MessageCount,
+		StateVersion:        row.StateVersion,
+		LatestSummaryAt:     row.LatestSummarySeq,
+		LatestSummaryDigest: row.LatestSummaryDigest,
+	}
+}
+
+type HarnessSequencedMessage struct {
+	Seq     int64
+	ID      string
+	RawData string
+	Message harness.Message
+}
+
+func HarnessSummaryMessage(summary string) harness.UserMessage {
+	return harnessSummaryMessage(summary)
+}
+
+func (s *HarnessConversationStore) LoadWatermark(ctx context.Context, threadID harness.ThreadID) (HarnessThreadWatermark, error) {
+	row, found, err := s.mapper().FindWatermark(ctx, s.key(threadID))
+	if err != nil || !found {
+		return HarnessThreadWatermark{}, err
+	}
+	return watermarkFromRow(row), nil
+}
+
+func (s *HarnessConversationStore) LoadSequencedHistoryRange(ctx context.Context, threadID harness.ThreadID, startFrom, upTo *int64) ([]HarnessSequencedMessage, error) {
+	if (startFrom != nil && *startFrom < 0) || (upTo != nil && *upTo < 0) {
+		return nil, harness.ErrInvalidHistoryOrder
+	}
+	rows, err := s.mapper().LoadSequencedMessages(ctx, s.key(threadID), startFrom, upTo)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]HarnessSequencedMessage, 0, len(rows))
+	for _, row := range rows {
+		msg, err := decodeHarnessMessage(row.MessageData)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, HarnessSequencedMessage{
+			Seq:     row.MessageSeq,
+			ID:      row.MessageID,
+			RawData: row.MessageData,
+			Message: msg,
+		})
+	}
+	return result, nil
+}
+
+func (s *HarnessConversationStore) LoadAncestorPrefix(ctx context.Context, threadID harness.ThreadID) ([]harness.Message, error) {
+	return s.loadAncestorHistory(ctx, threadID)
+}
 
 func (s *HarnessConversationStore) LoadHistoryWithAncestors(ctx context.Context, threadID harness.ThreadID) ([]harness.Message, *int64, uint, error) {
 	summary, err := s.LoadLatestCompactionSummaryUpTo(ctx, threadID, nil)

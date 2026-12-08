@@ -22,26 +22,24 @@ import (
 )
 
 var requestHeadersToRemove = map[string]struct{}{
-	sessioncontract.HarnessTurnHeader:        {},
-	sessioncontract.HarnessModelStreamHeader: {},
-	"X-Oma-Model-Purpose":                    {},
-	"Authorization":                          {},
-	"Connection":                             {},
-	"Cookie":                                 {},
-	"Host":                                   {},
-	"Keep-Alive":                             {},
-	"Proxy-Authenticate":                     {},
-	"Proxy-Authorization":                    {},
-	"Proxy-Connection":                       {},
-	"Te":                                     {},
-	"Traceparent":                            {},
-	"Tracestate":                             {},
-	"Trailer":                                {},
-	"Transfer-Encoding":                      {},
-	"Upgrade":                                {},
-	"X-Api-Key":                              {},
-	"X-Organization-Uuid":                    {},
-	"X-Workspace-Id":                         {},
+	"X-Oma-Model-Purpose": {},
+	"Authorization":       {},
+	"Connection":          {},
+	"Cookie":              {},
+	"Host":                {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Proxy-Connection":    {},
+	"Te":                  {},
+	"Traceparent":         {},
+	"Tracestate":          {},
+	"Trailer":             {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+	"X-Api-Key":           {},
+	"X-Organization-Uuid": {},
+	"X-Workspace-Id":      {},
 }
 
 // responseHeadersToRemove 防止把仅对上游连接有效的 hop-by-hop header 返回给客户端。
@@ -98,11 +96,8 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request, backend string)
 		return
 	}
 	if principal.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
-		streamKey := r.Header.Get(sessioncontract.HarnessModelStreamHeader)
-		if !strings.HasPrefix(streamKey, "1:") || len(streamKey) != 66 {
-			httpapi.WriteError(w, r, harnessModelStreamRequiredError())
-			return
-		}
+		httpapi.WriteError(w, r, cloudHarnessDirectOnlyError())
+		return
 	}
 	if r.ContentLength > llmproviders.MaxMessagesRequestBodyBytes {
 		writeRequestTooLarge(w, r)

@@ -44,6 +44,18 @@ func decodeHarnessToolMedia(raw *string) []sessioncontract.HarnessToolMedia {
 	return media
 }
 
+func EncodeHarnessConversationMessage(message harness.Message) (string, error) {
+	return encodeHarnessMessage(message)
+}
+
+func DecodeHarnessConversationMessage(raw string) (harness.Message, error) {
+	return decodeHarnessMessageBytes([]byte(raw))
+}
+
+func DecodeHarnessConversationMessageBytes(raw []byte) (harness.Message, error) {
+	return decodeHarnessMessageBytes(raw)
+}
+
 func encodeHarnessMessage(message harness.Message) (string, error) {
 	var data harnessMessageData
 	switch value := message.(type) {
@@ -61,8 +73,12 @@ func encodeHarnessMessage(message harness.Message) (string, error) {
 }
 
 func decodeHarnessMessage(raw string) (harness.Message, error) {
+	return decodeHarnessMessageBytes([]byte(raw))
+}
+
+func decodeHarnessMessageBytes(raw []byte) (harness.Message, error) {
 	var data harnessMessageData
-	if err := json.Unmarshal([]byte(raw), &data); err != nil {
+	if err := json.Unmarshal(raw, &data); err != nil {
 		return nil, err
 	}
 	switch data.Kind {

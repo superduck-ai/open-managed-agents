@@ -25,6 +25,26 @@ func TestHarnessConversationHistoryBindings(t *testing.T) {
 	if len(unbounded.Values()) != 2 {
 		t.Fatalf("unexpected unbounded argument count: %d", len(unbounded.Values()))
 	}
+
+	seqBound := buildHarnessConversationMapperLoadSequencedMessages(yourbatis.DialectPostgres, key, &start, &end)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: harnessConversationMapperLoadSequencedMessagesStatement, bound: seqBound,
+		wantID: "HarnessConversationMapper.LoadSequencedMessages", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID", "startFrom", "upTo"},
+		wantSQLFragments:  []string{"SELECT message_seq, message_id, message_data FROM harness_conversation_history", "thread_uuid = $2", "message_seq > $3", "message_seq <= $4", "ORDER BY message_seq"},
+	})
+	seqUnbounded := buildHarnessConversationMapperLoadSequencedMessages(yourbatis.DialectPostgres, key, nil, nil)
+	if len(seqUnbounded.Values()) != 2 {
+		t.Fatalf("unexpected sequenced unbounded argument count: %d", len(seqUnbounded.Values()))
+	}
+
+	wmBound := buildHarnessConversationMapperFindWatermark(yourbatis.DialectPostgres, key)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: harnessConversationMapperFindWatermarkStatement, bound: wmBound,
+		wantID: "HarnessConversationMapper.FindWatermark", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID"},
+		wantSQLFragments:  []string{"SELECT h.fresh_context", "h.message_count", "COALESCE(t.version, 0) AS state_version", "latest_summary_digest", "FROM harness_compaction_summaries s", "FROM harness_thread_hierarchy h"},
+	})
 }
 
 func TestHarnessConversationAppendBindings(t *testing.T) {

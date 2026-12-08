@@ -6,6 +6,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 )
 
 const (
@@ -44,19 +46,23 @@ type ServerReplicaStatus struct {
 }
 
 type WorkerReplicaStatus struct {
-	Instance       int      `json:"instance"`
-	Kind           string   `json:"kind"`
-	PID            int      `json:"pid,omitempty"`
-	LauncherPID    int      `json:"launcher_pid,omitempty"`
-	HerdrPane      string   `json:"herdr_pane,omitempty"`
-	WorkerID       string   `json:"worker_id,omitempty"`
-	MCPWorkerUUID  string   `json:"mcp_worker_uuid,omitempty"`
-	State          string   `json:"state"`
-	Ready          bool     `json:"ready"`
-	ActiveLoops    int      `json:"active_loops"`
-	ActiveMCPCalls int      `json:"active_mcp_calls,omitempty"`
-	ActiveSessions []string `json:"active_sessions,omitempty"`
-	ActiveTurns    []string `json:"active_turns,omitempty"`
+	Instance          int                              `json:"instance"`
+	Kind              string                           `json:"kind"`
+	PID               int                              `json:"pid,omitempty"`
+	LauncherPID       int                              `json:"launcher_pid,omitempty"`
+	HerdrPane         string                           `json:"herdr_pane,omitempty"`
+	WorkerID          string                           `json:"worker_id,omitempty"`
+	MCPWorkerUUID     string                           `json:"mcp_worker_uuid,omitempty"`
+	State             string                           `json:"state"`
+	Ready             bool                             `json:"ready"`
+	ActiveLoops       int                              `json:"active_loops"`
+	ActiveMCPCalls    int                              `json:"active_mcp_calls,omitempty"`
+	ActiveSessions    []string                         `json:"active_sessions,omitempty"`
+	RecentSessions    []string                         `json:"recent_sessions,omitempty"`
+	SessionTimestamps map[string]int64                 `json:"session_timestamps,omitempty"`
+	OwnedShards       []int                            `json:"owned_shards,omitempty"`
+	HistoryCache      *harnessworker.HistoryCacheStats `json:"history_cache,omitempty"`
+	ActiveTurns       []string                         `json:"active_turns,omitempty"`
 }
 
 type SandboxStatus struct {
@@ -139,14 +145,29 @@ func WriteControlStatus(report ControlStatusReport, out io.Writer) error {
 		fmt.Fprintf(out, "server-%d: state=%s ready=%t port=%d pid=%d launcher=%d pane=%s\n",
 			srv.Instance, srv.State, srv.Ready, srv.Port, srv.PID, srv.LauncherPID, dashIfEmpty(srv.HerdrPane))
 	}
+	var latestLoad *harnessworker.HistoryLoadObservation
+	latestWorker := 0
 	for _, wrk := range report.Workers {
 		sessions := "-"
 		if len(wrk.ActiveSessions) > 0 {
 			sessions = strings.Join(wrk.ActiveSessions, ",")
 		}
-		fmt.Fprintf(out, "%s-%d: state=%s ready=%t pid=%d launcher=%d loops=%d mcp=%d sessions=%s pane=%s\n",
-			wrk.Kind, wrk.Instance, wrk.State, wrk.Ready, wrk.PID, wrk.LauncherPID,
-			wrk.ActiveLoops, wrk.ActiveMCPCalls, sessions, dashIfEmpty(wrk.HerdrPane))
+		cacheSummary := formatWorkerCacheSummary(wrk.HistoryCache)
+		fmt.Fprintf(out, "%s-%d: state=%s ready=%t pid=%d launcher=%d shards=%d loops=%d mcp=%d cache=%s sessions=%s pane=%s\n",
+			wrk.Kind, wrk.Instance, wrk.State, wrk.Ready, wrk.PID, wrk.LauncherPID, len(wrk.OwnedShards),
+			wrk.ActiveLoops, wrk.ActiveMCPCalls, cacheSummary, sessions, dashIfEmpty(wrk.HerdrPane))
+		if wrk.HistoryCache != nil && wrk.HistoryCache.LastLoad != nil {
+			cand := wrk.HistoryCache.LastLoad
+			if latestLoad == nil || cand.ObservedAt.After(latestLoad.ObservedAt) {
+				latestLoad = cand
+				latestWorker = wrk.Instance
+			}
+		}
+	}
+	if latestLoad != nil {
+		fmt.Fprintf(out, "last_resume: worker=%d source=%s sync=%s reused_msgs=%d pg_rows=%d max_seq=%d elapsed_us=%d thread=%s\n",
+			latestWorker, latestLoad.Source, latestLoad.SyncMode, latestLoad.ReusedMsgs,
+			latestLoad.PGRowsFetched, latestLoad.MaxSeq, latestLoad.ElapsedUs, dashIfEmpty(latestLoad.ThreadUUID))
 	}
 	for _, sbx := range report.Sandboxes {
 		fmt.Fprintf(out, "sandbox %s: state=%s container=%s session=%s work=%s\n",
@@ -179,4 +200,25 @@ func dashIfEmpty(val string) string {
 		return "-"
 	}
 	return val
+}
+
+func formatWorkerCacheSummary(stats *harnessworker.HistoryCacheStats) string {
+	if stats == nil {
+		return "-"
+	}
+	return fmt.Sprintf("L1:%d/L2:%d/Delta:%d/Cold:%d(reused=%d,pg_rows=%d,mem=%s,disk=%s/%df)",
+		stats.L1Hits, stats.L2Hydrations, stats.DeltaSyncs, stats.ColdLoads,
+		stats.ReusedMessages, stats.PGRowsFetched,
+		formatCompactBytes(stats.MemoryBytes), formatCompactBytes(stats.DiskBytes), stats.DiskEntries)
+}
+
+func formatCompactBytes(size int64) string {
+	switch {
+	case size >= 1<<20:
+		return fmt.Sprintf("%.1fMiB", float64(size)/float64(1<<20))
+	case size >= 1<<10:
+		return fmt.Sprintf("%.1fKiB", float64(size)/float64(1<<10))
+	default:
+		return fmt.Sprintf("%dB", size)
+	}
 }

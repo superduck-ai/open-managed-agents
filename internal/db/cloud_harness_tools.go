@@ -264,6 +264,24 @@ func (d *DB) ListHarnessTools(ctx context.Context, ref HarnessTurnRef) ([]Harnes
 	return result, nil
 }
 
+func (d *DB) LoadHarnessToolContinuation(ctx context.Context, ref HarnessTurnRef, toolUUID string) ([]HarnessTool, int, error) {
+	ref = ref.normalized()
+	mapper := NewCloudHarnessMapper(d.mapperDB)
+	rows, err := mapper.ListToolBatch(ctx, ref, toolUUID)
+	if err != nil {
+		return nil, 0, err
+	}
+	count, err := mapper.CountExecutionTools(ctx, ref)
+	if err != nil {
+		return nil, 0, err
+	}
+	batch := make([]HarnessTool, 0, len(rows))
+	for _, row := range rows {
+		batch = append(batch, row.tool())
+	}
+	return batch, count, nil
+}
+
 func checkpointHarnessTool(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, tool HarnessTool, state string) error {
 	return advanceHarnessTask(ctx, mapper, harnessTaskParams{
 		Lease: lease, TaskUUID: tool.UUID, ToolUUID: tool.UUID, Kind: HarnessToolTask, State: state,

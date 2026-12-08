@@ -134,7 +134,7 @@ func TestHarnessThinkingFinalPublishesOnce(t *testing.T) {
 			Blocks: []HarnessModelBlock{{Index: 0, Thinking: true}, {Index: 1, Text: "answer"}},
 			Next:   HarnessModelDone,
 		}}
-		if err := service.applyHarnessModelFrame(t.Context(), request, frame); err != nil {
+		if err := service.ApplyHarnessModelFrame(t.Context(), request, frame); err != nil {
 			t.Fatal(err)
 		}
 		if !slices.Equal(sink.phases, wantPhases) || len(slices.Concat(sink.events...)) != 3 {

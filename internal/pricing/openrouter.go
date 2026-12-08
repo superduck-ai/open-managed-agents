@@ -39,9 +39,7 @@ func Parse(body []byte) ([]CatalogPrice, error) {
 		Data []struct {
 			ID           string         `json:"id"`
 			Pricing      jsontext.Value `json:"pricing"`
-			Architecture struct {
-				InputModalities []string `json:"input_modalities"`
-			} `json:"architecture"`
+			Architecture jsontext.Value `json:"architecture"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &data); err != nil {
@@ -69,7 +67,13 @@ func Parse(body []byte) ([]CatalogPrice, error) {
 			}
 			price.Overrides = append(price.Overrides, billing.PriceOverride{MinPromptTokens: o.MinPromptTokens, UTCStart: o.UTCStart, UTCEnd: o.UTCEnd, UTCDays: o.UTCDays, Rates: rates})
 		}
-		inputs := modelInputs{Text: slices.Contains(model.Architecture.InputModalities, "text"), Image: slices.Contains(model.Architecture.InputModalities, "image")}
+		var architecture struct {
+			InputModalities []string `json:"input_modalities"`
+		}
+		var inputs modelInputs
+		if len(model.Architecture) != 0 && json.Unmarshal(model.Architecture, &architecture) == nil {
+			inputs = modelInputs{Text: slices.Contains(architecture.InputModalities, "text"), Image: slices.Contains(architecture.InputModalities, "image")}
+		}
 		result = append(result, CatalogPrice{Model: model.ID, Price: price, Original: model.Pricing, inputs: inputs})
 	}
 	if len(result) == 0 {

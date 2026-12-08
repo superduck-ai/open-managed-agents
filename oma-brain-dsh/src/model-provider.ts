@@ -5,6 +5,7 @@ import { IMAGE_OFFLOAD_REQUIRED_CODE, LlmError, type GenerateOptions } from "@de
 import type { OmaApi } from "./api.ts";
 import type { Assignment } from "./assignment.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_MESSAGES_REQUEST_BODY_BYTES } from "./model-defaults.ts";
+import { automaticOutputTokens } from "./model-configs.ts";
 import { normalizeChatReasoning } from "./chat-reasoning.ts";
 import type { AiSdkRoute } from "./llm-ai-sdk/index.ts";
 import { isBudgetRejection, waitForModelBudget } from "./model-budget.ts";
@@ -22,9 +23,10 @@ export function modelSessionID(options: GenerateOptions): string {
 export function omaRoute(api: OmaApi, options: GenerateOptions): AiSdkRoute {
   const sessionId = modelSessionID(options);
   const assignment = api.assignment(api.modelSessions.get(sessionId) ?? sessionId);
-  const imageInput = assignment.launch.models?.[options.model]?.image_input;
-  const output = assignment.launch.models?.[options.model]?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS;
-  const maxOutputTokensLimit = options.purpose === "compaction" ? output : undefined;
+  const model = assignment.launch.models?.[options.model];
+  const imageInput = model?.image_input;
+  const maxOutputTokensLimit = options.purpose === "compaction" ? model?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS : undefined;
+  const output = maxOutputTokensLimit ?? automaticOutputTokens(model);
   const backend = modelBackend(assignment, options.model);
   const root = `${api.base.replace(/\/$/, "")}/v1`;
   const agentID = sessionId === assignment.session_id ? undefined : sessionId;

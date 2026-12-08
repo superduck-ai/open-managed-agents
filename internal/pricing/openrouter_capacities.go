@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"io"
 	"iter"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -118,8 +120,11 @@ func (s *Store) refreshNarrowsCapacityLoop(ctx context.Context) {
 		if fetchedAt.Equal(lastOpenRouterRefresh) && maps.Equal(targets, lastTargets) {
 			continue
 		}
-		if err := s.refreshNarrowsCapacities(ctx, client, endpoint, targets); err != nil && ctx.Err() == nil {
-			s.logger.WarnContext(ctx, "refresh Narrows model capacities failed", "error", err)
+		if err := s.refreshNarrowsCapacities(ctx, client, endpoint, targets); err != nil {
+			if ctx.Err() == nil {
+				s.logger.WarnContext(ctx, "refresh Narrows model capacities failed", "error", err)
+			}
+			continue
 		}
 		lastOpenRouterRefresh, lastTargets = fetchedAt, targets
 	}
@@ -128,31 +133,64 @@ func (s *Store) refreshNarrowsCapacityLoop(ctx context.Context) {
 func (s *Store) refreshNarrowsCapacities(ctx context.Context, client *http.Client, modelsURL string, targets map[string]string) error {
 	previous := s.current.Load().file.NarrowsModelCapacities
 	next := make(map[string]ModelCapacity, len(targets))
-	failures := 0
-	for _, id := range slices.Sorted(maps.Keys(targets)) {
-		modelID := targets[id]
-		capacity, err := fetchOpenRouterCapacity(ctx, client, modelsURL, modelID)
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for id, modelID := range targets {
+		if value, ok := previous[id]; ok && value.ModelID == modelID {
+			next[id] = value
 		}
-		if err != nil {
-			failures++
-			if value, ok := previous[id]; ok && value.ModelID == modelID {
-				next[id] = value
+	}
+	pending := targets
+	var failed int
+	for _, delay := range []time.Duration{0, time.Second, 2 * time.Second} {
+		if len(pending) == 0 || !wait(ctx, delay) {
+			break
+		}
+		retry := make(map[string]string)
+		for _, id := range slices.Sorted(maps.Keys(pending)) {
+			modelID := pending[id]
+			capacity, err := fetchOpenRouterCapacity(ctx, client, modelsURL, modelID)
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			continue
+			if err == nil {
+				next[id] = capacity
+			} else if retryableCapacityError(err) {
+				retry[id] = modelID
+			} else {
+				failed++
+			}
 		}
-		next[id] = capacity
+		if err := s.publishNarrowsCapacities(next); err != nil {
+			return err
+		}
+		pending = retry
 	}
-	if failures > 0 {
-		s.logger.WarnContext(ctx, "some Narrows model capacities could not be refreshed", "failures", failures, "model_count", len(targets))
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if maps.Equal(previous, next) {
-		return nil
+	if len(targets) == 0 {
+		return s.publishNarrowsCapacities(next)
 	}
+	if failed += len(pending); failed > 0 {
+		s.logger.WarnContext(ctx, "some Narrows model capacities could not be refreshed", "failures", failed, "model_count", len(targets))
+	}
+	return nil
+}
+
+func retryableCapacityError(err error) bool {
+	if status, ok := errors.AsType[catalogHTTPStatus](err); ok {
+		return status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500 && status < 600
+	}
+	_, network := errors.AsType[net.Error](err)
+	return network || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func (s *Store) publishNarrowsCapacities(next map[string]ModelCapacity) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	file := s.current.Load().file
+	if maps.Equal(file.NarrowsModelCapacities, next) {
+		return nil
+	}
 	file.NarrowsModelCapacities = next
 	return s.publish(file)
 }

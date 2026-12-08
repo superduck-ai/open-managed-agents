@@ -3,6 +3,7 @@ package pricing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
@@ -76,6 +77,12 @@ func catalogHTTPClient() *http.Client {
 	return &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
+type catalogHTTPStatus int
+
+func (status catalogHTTPStatus) Error() string {
+	return fmt.Sprintf("模型目录返回 HTTP %d", status)
+}
+
 func fetchCatalog(ctx context.Context, client *http.Client, endpoint string) ([]byte, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -87,7 +94,7 @@ func fetchCatalog(ctx context.Context, client *http.Client, endpoint string) ([]
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, errors.New("模型目录返回非成功状态")
+		return nil, catalogHTTPStatus(response.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, (8<<20)+1))
 	if err != nil {

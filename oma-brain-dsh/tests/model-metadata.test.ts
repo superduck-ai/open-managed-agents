@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { AttachmentId } from "@deepseek-ai/dsh-attachment";
 import { SessionId } from "@deepseek-ai/dsh-session";
 import { AiSdkAdapter } from "../src/llm-ai-sdk/index.ts";
+import { configureOmaModel } from "../src/model-configs.ts";
 import { omaModelOptions } from "../src/model.ts";
 import { OmaApi } from "../src/api.ts";
 import { assignment, textEvents } from "./backend.ts";
@@ -39,6 +40,25 @@ test.each(["messages", "chat_completions"] as const)("injected model metadata an
   }
   const field = backend === "messages" ? "max_tokens" : "max_completion_tokens";
   expect(bodies.map(body => body[field])).toEqual([32000, 64000, 1234]);
+});
+
+test("automatic generation and model info share a budget that fits the native pressure policy", async () => {
+  const api = new OmaApi("http://model.test");
+  const task = assignment();
+  const declared = { id: "test-model", api_backend: "messages", context_window: 200000, max_output_tokens: 199999 } as const;
+  task.launch.models = { "test-model": declared };
+  api.assignments.set(task.session_id, task);
+  const options = omaModelOptions(api, undefined, () => task.session_id);
+  const adapter = new AiSdkAdapter(options);
+  const call = { provider: "oma", model: "test-model" };
+  const route = { ...call, sessionId: SessionId(task.session_id), messages: [] };
+  const budget = 121980;
+  expect(configureOmaModel(task, "oma", call).maxTokens).toBe(budget);
+  expect((await adapter.resolveModel("oma", "test-model")).defaultMaxTokens).toBe(budget);
+  expect(options.route(route).maxOutputTokens).toBe(budget);
+  expect(configureOmaModel(task, "oma", { ...call, maxTokens: 1234 }).maxTokens).toBe(1234);
+  expect(options.route({ ...route, purpose: "compaction" }).maxOutputTokensLimit).toBe(199999);
+  expect(task.launch.models["test-model"].max_output_tokens).toBe(199999);
 });
 
 test.each(["compaction", "session-title"] as const)("auxiliary %s requests declare their purpose and preserve business response identity", async purpose => {

@@ -198,3 +198,76 @@ func FuzzNarrowsSnapshotRejectsStaleOrUnsafeCapacity(f *testing.F) {
 		}
 	})
 }
+
+func TestNarrowsCapacityRefreshRetriesOnlyTemporaryFailures(t *testing.T) {
+	store := testStore(t)
+	openRouter, err := Parse([]byte(`{"data":[
+		{"id":"author/ready","pricing":{"prompt":"0.000001","completion":"0"}},
+		{"id":"author/retry","pricing":{"prompt":"0.000001","completion":"0"}},
+		{"id":"author/missing","pricing":{"prompt":"0.000001","completion":"0"}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Replace("openrouter", openRouter); err != nil {
+		t.Fatal(err)
+	}
+	narrows, err := ParseNarrows([]byte(`{"rules":[
+		{"model":"ready","currency":"CNY","billing_type":"llm","pricing":{"base":[{"key":"input_cost_per_token","per_token":"0.0000072"}]}},
+		{"model":"retry","currency":"CNY","billing_type":"llm","pricing":{"base":[{"key":"input_cost_per_token","per_token":"0.0000072"}]}},
+		{"model":"missing","currency":"CNY","billing_type":"llm","pricing":{"base":[{"key":"input_cost_per_token","per_token":"0.0000072"}]}}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Replace("narrows", narrows); err != nil {
+		t.Fatal(err)
+	}
+	var ready, retry, missing atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /models/author/{id}/endpoints", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		switch id {
+		case "ready":
+			ready.Add(1)
+		case "retry":
+			if retry.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			if _, ok := store.NarrowsCapacities().Lookup("ready"); !ok {
+				t.Error("成功的容量没有在重试前发布")
+			}
+		case "missing":
+			missing.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"data":{"id":"author/%s","endpoints":[{"tag":"author","context_length":200000,"max_completion_tokens":32768}]}}`, id)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	if err := store.refreshNarrowsCapacities(t.Context(), server.Client(), server.URL+"/models", store.current.Load().narrowsTargets); err != nil {
+		t.Fatal(err)
+	}
+	if ready.Load() != 1 || retry.Load() != 2 || missing.Load() != 1 {
+		t.Fatalf("端点请求次数不符：%d / %d / %d", ready.Load(), retry.Load(), missing.Load())
+	}
+	if _, ok := store.NarrowsCapacities().Lookup("retry"); !ok {
+		t.Fatal("重试结果未发布")
+	}
+}
+
+func TestOpenRouterOptionalInputTypesDoNotInvalidatePrices(t *testing.T) {
+	entries, err := Parse([]byte(`{"data":[
+		{"id":"author/invalid-architecture","pricing":{"prompt":"0.000001","completion":"0"},"architecture":"invalid"},
+		{"id":"author/invalid-modalities","pricing":{"prompt":"0.000001","completion":"0"},"architecture":{"input_modalities":["text",42]}},
+		{"id":"author/valid","pricing":{"prompt":"0.000001","completion":"0"},"architecture":{"input_modalities":["text","image"]}}
+	]}`))
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("可选字段使价格读取失败：%+v，%v", entries, err)
+	}
+	if entries[0].inputs != (modelInputs{}) || entries[1].inputs != (modelInputs{}) || entries[2].inputs != (modelInputs{Text: true, Image: true}) {
+		t.Fatalf("输入类型与预期不符：%+v", entries)
+	}
+}

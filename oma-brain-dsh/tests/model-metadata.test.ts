@@ -56,7 +56,7 @@ test("automatic generation and model info share a budget that fits the native pr
   expect(configureOmaModel(task, "oma", call).maxTokens).toBe(budget);
   expect((await adapter.resolveModel("oma", "test-model")).defaultMaxTokens).toBe(budget);
   expect(options.route(route).maxOutputTokens).toBe(budget);
-  expect(configureOmaModel(task, "oma", { ...call, maxTokens: 1234 }).maxTokens).toBe(1234);
+  expect(configureOmaModel(task, "oma", { ...call, maxTokens: 1234 }).maxTokens).toBe(budget);
   expect(options.route({ ...route, purpose: "compaction" }).maxOutputTokensLimit).toBe(199999);
   expect(task.launch.models["test-model"].max_output_tokens).toBe(199999);
 });

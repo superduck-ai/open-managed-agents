@@ -24,5 +24,5 @@ export function omaModelInfo(assignment: Assignment | undefined, provider: strin
 }
 
 export function configureOmaModel(assignment: Assignment, provider: string, call: LlmCallConfig): LlmCallConfig {
-  return { ...call, provider, maxTokens: call.maxTokens ?? automaticOutputTokens(modelConfig(assignment, call.model)) };
+  return { ...call, provider, maxTokens: automaticOutputTokens(modelConfig(assignment, call.model)) };
 }

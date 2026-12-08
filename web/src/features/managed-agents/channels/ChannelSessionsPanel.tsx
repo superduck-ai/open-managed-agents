@@ -118,7 +118,6 @@ export function ChannelSessionsPanel({
                   key={session.id}
                   session={session}
                   workspaceId={workspaceId}
-                  agentId={agentId}
                   channelId={channel.id}
                   channelName={channel.name}
                 />
@@ -147,13 +146,11 @@ export function ChannelSessionsPanel({
 function ChannelSessionRow({
   session,
   workspaceId,
-  agentId,
   channelId,
   channelName,
 }: {
   session: SessionApiResponse;
   workspaceId: string;
-  agentId: string;
   channelId: string;
   channelName: string;
 }) {
@@ -167,7 +164,7 @@ function ChannelSessionRow({
       : sourceKind === 'group'
         ? msg('managedAgents.channels.sessionChatGroup', '群聊')
         : msg('managedAgents.channels.sessionSourceFeishu', '飞书');
-  const sessionHref = `${managedEntityDetailHref(workspaceId, 'sessions', session.id)}?returnTo=${encodeURIComponent(channelSessionsTabPath(workspaceId, agentId, channelId))}`;
+  const sessionHref = `${managedEntityDetailHref(workspaceId, 'sessions', session.id)}?returnTo=${encodeURIComponent(channelSessionsTabPath(workspaceId, channelId))}`;
   return (
     <TableRow>
       <TableCell>

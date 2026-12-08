@@ -123,6 +123,12 @@ func mcpUpstreamAuthenticationRejected() *httpapi.Error {
 	return httpapi.NewError(http.StatusUnauthorized, "authentication_error", "MCP upstream authentication failed")
 }
 
+var errInteractiveToolOAuthUnavailable = errors.New("interactive tool OAuth is unavailable for this session")
+
+func toolOAuthAuthenticationFailed() *httpapi.Error {
+	return httpapi.NewError(http.StatusUnauthorized, "authentication_error", "工具认证失败，请在凭据保险库配置或更新 OAuth 凭据")
+}
+
 func codeSessionRouteNotFound() error {
 	return apperr.New(apperr.NotFound, "Not found", nil)
 }

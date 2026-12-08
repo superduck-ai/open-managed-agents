@@ -19,17 +19,16 @@ import { channelDetailPath, channelEditPath, channelSessionsTabPath, channelsLis
 import { ChannelSessionsPanel } from './ChannelSessionsPanel';
 import { listChannelEnvironments } from './channelEnvironments';
 import { useChannelResources } from './channelResources';
+import { listWorkspaceChannels } from './workspaceChannels';
 import feishuLogo from './feishu.ico';
 
 export function ChannelDetailPage() {
   const location = useLocation();
   const navigate = useNavigate();
-  const params = useParams({ strict: false }) as { agentId?: string; channelId?: string };
+  const { channelId = '' } = useParams({ strict: false });
   const { activeWorkspaceId, selectWorkspace } = useWorkspace();
   const routeWorkspaceId = workspaceIdFromPath(location.pathname);
   const workspaceId = routeWorkspaceId || activeWorkspaceId;
-  const agentId = params.agentId ?? '';
-  const channelId = params.channelId ?? '';
   const tab = channelDetailTab(location.searchStr);
   useEffect(() => {
     if (routeWorkspaceId && routeWorkspaceId !== activeWorkspaceId) selectWorkspace(routeWorkspaceId);
@@ -37,14 +36,13 @@ export function ChannelDetailPage() {
   return (
     <ChannelDetailContent
       workspaceId={workspaceId}
-      agentId={agentId}
       channelId={channelId}
       tab={tab}
       onTabChange={(next) => {
         const href =
           next === 'sessions'
-            ? channelSessionsTabPath(workspaceId, agentId, channelId)
-            : channelDetailPath(workspaceId, agentId, channelId);
+            ? channelSessionsTabPath(workspaceId, channelId)
+            : channelDetailPath(workspaceId, channelId);
         void navigate({ href, replace: true });
       }}
       onNavigate={(href) => void navigate({ href })}
@@ -77,14 +75,12 @@ function channelDetailTab(search: string): 'basic' | 'sessions' {
 
 export function ChannelDetailContent({
   workspaceId,
-  agentId,
   channelId,
   tab,
   onTabChange,
   onNavigate,
 }: {
   workspaceId: string;
-  agentId: string;
   channelId: string;
   tab: 'basic' | 'sessions';
   onTabChange: (tab: 'basic' | 'sessions') => void;
@@ -93,45 +89,33 @@ export function ChannelDetailContent({
   const { msg } = useI18n();
   const client = useQueryClient();
   const [pairingOpen, setPairingOpen] = useState(false);
+  const queryKey = ['workspace-channels', workspaceId];
   const query = useQuery({
-    queryKey: ['channel-detail', workspaceId, agentId, channelId],
-    enabled: Boolean(agentId && channelId),
-    queryFn: async () => {
-      const [list, settings, agent, environments] = await Promise.all([
-        channelApi<{ data: Channel[] }>(agentId, workspaceId),
-        channelApi<{ environment_id: string | null }>(agentId, workspaceId, '/settings'),
-        import('../api').then((api) => api.retrieveAgent(agentId, workspaceId).catch(() => null)),
-        listChannelEnvironments(workspaceId).catch(() => []),
-      ]);
-      const environmentName =
-        environments.find((environment) => environment.id === settings.environment_id)?.name || settings.environment_id;
-      return {
-        channel: list.data.find((item) => item.id === channelId) ?? null,
-        environmentId: settings.environment_id,
-        environmentName,
-        agentName: agent?.name ?? agentId,
-      };
-    },
+    queryKey,
+    enabled: Boolean(workspaceId && channelId),
+    queryFn: () => listWorkspaceChannels(workspaceId),
+    select: ({ channels }) => channels.find((item) => item.id === channelId) ?? null,
     refetchInterval: 10000,
   });
+  const channel = query.data;
+  const environments = useQuery({
+    queryKey: ['channel-environment-options', workspaceId],
+    queryFn: () => listChannelEnvironments(workspaceId),
+    enabled: Boolean(channel?.environmentId),
+  });
+  const environmentName = environments.data?.find((item) => item.id === channel?.environmentId)?.name;
   const toggle = useMutation({
-    mutationFn: async (enabled: boolean) => {
-      if (!query.data?.channel) return;
-      return channelApi<Channel>(agentId, workspaceId, `/${channelId}`, 'POST', { enabled });
-    },
-    onSuccess: async () => {
-      await client.invalidateQueries({ queryKey: ['channel-detail', workspaceId, agentId, channelId] });
-      await client.invalidateQueries({ queryKey: ['workspace-channels', workspaceId] });
-    },
+    mutationFn: ({ agentId, enabled }: { agentId: string; enabled: boolean }) =>
+      channelApi<Channel>(agentId, workspaceId, `/${channelId}`, 'POST', { enabled }),
+    onSuccess: () => client.invalidateQueries({ queryKey }),
     onError: (error) => {
       toast.error(errorMessage(error));
     },
   });
 
-  const channel = query.data?.channel;
   const observedAt = useChannelStatusTime(channel, query.dataUpdatedAt);
   const connectionCheck = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (agentId: string) => {
       const checked = await channelApi<ChannelCheck>(agentId, workspaceId, `/${channelId}/check`);
       await query.refetch({ throwOnError: true });
       return checked;
@@ -165,7 +149,7 @@ export function ChannelDetailContent({
           <AlertDescription>{errorMessage(query.error)}</AlertDescription>
         </Alert>
       ) : null}
-      {!query.isPending && !channel ? (
+      {query.isSuccess && !query.isFetching && !channel ? (
         <Alert className="mb-4">
           <AlertDescription>{msg('managedAgents.channels.notFound', '未找到该渠道')}</AlertDescription>
         </Alert>
@@ -190,7 +174,7 @@ export function ChannelDetailContent({
                 <div>
                   <dt className="inline">{msg('managedAgents.channels.columnAgent', '智能体')}：</dt>
                   <dd className="inline">
-                    {query.data?.agentName} ·{' '}
+                    {channel.agentName} ·{' '}
                     {channelVersionLabel(
                       channel.agent_version,
                       msg('managedAgents.channels.latestVersion', '默认最新版本'),
@@ -200,15 +184,23 @@ export function ChannelDetailContent({
               </dl>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button variant="outline" disabled={connectionCheck.isPending} onClick={() => connectionCheck.mutate()}>
+              <Button
+                variant="outline"
+                disabled={connectionCheck.isPending}
+                onClick={() => connectionCheck.mutate(channel.agentId)}
+              >
                 {msg('managedAgents.channels.connectionCheck', '连接检测')}
               </Button>
-              <Button variant="outline" disabled={toggle.isPending} onClick={() => toggle.mutate(!channel.enabled)}>
+              <Button
+                variant="outline"
+                disabled={toggle.isPending}
+                onClick={() => toggle.mutate({ agentId: channel.agentId, enabled: !channel.enabled })}
+              >
                 {channel.enabled
                   ? msg('managedAgents.channels.deactivate', '停用')
                   : msg('managedAgents.channels.activate', '启用')}
               </Button>
-              <Button onClick={() => onNavigate(channelEditPath(workspaceId, agentId, channelId))}>
+              <Button onClick={() => onNavigate(channelEditPath(workspaceId, channel.agentId, channelId))}>
                 {msg('managedAgents.channels.editAction', '编辑')}
               </Button>
             </div>
@@ -221,7 +213,7 @@ export function ChannelDetailContent({
             <TabsContent value="basic" className="mt-4 space-y-4">
               <DetailCard
                 title={msg('managedAgents.channels.connectApp', '连接应用')}
-                onEdit={() => onNavigate(channelEditPath(workspaceId, agentId, channelId))}
+                onEdit={() => onNavigate(channelEditPath(workspaceId, channel.agentId, channelId))}
               >
                 <DetailRow label={msg('managedAgents.channels.channelType', '渠道类型')}>
                   <span className="inline-flex items-center gap-2">
@@ -233,7 +225,7 @@ export function ChannelDetailContent({
               </DetailCard>
               <DetailCard
                 title={msg('managedAgents.channels.channelStrategy', '渠道策略')}
-                onEdit={() => onNavigate(channelEditPath(workspaceId, agentId, channelId))}
+                onEdit={() => onNavigate(channelEditPath(workspaceId, channel.agentId, channelId))}
               >
                 <DetailRow label={msg('managedAgents.channels.identityType', '身份类型')}>
                   {msg('managedAgents.channels.identitySummary', '群聊 Bot · 单聊 Bot')}
@@ -289,11 +281,9 @@ export function ChannelDetailContent({
               </DetailCard>
               <DetailCard
                 title={msg('managedAgents.channels.maStrategy', 'MA 策略')}
-                onEdit={() => onNavigate(channelEditPath(workspaceId, agentId, channelId))}
+                onEdit={() => onNavigate(channelEditPath(workspaceId, channel.agentId, channelId))}
               >
-                <DetailRow label={msg('managedAgents.channels.columnAgent', '智能体')}>
-                  {query.data?.agentName}
-                </DetailRow>
+                <DetailRow label={msg('managedAgents.channels.columnAgent', '智能体')}>{channel.agentName}</DetailRow>
                 <DetailRow label={msg('managedAgents.channels.agentVersionStrategy', '智能体版本策略')}>
                   {channelVersionLabel(
                     channel.agent_version,
@@ -301,18 +291,18 @@ export function ChannelDetailContent({
                   )}
                 </DetailRow>
                 <DetailRow label={msg('managedAgents.channels.columnEnvironment', '环境')}>
-                  {query.data?.environmentName || '—'}
+                  {environmentName || channel.environmentId || '—'}
                 </DetailRow>
                 <ChannelMountedResources workspaceId={workspaceId} channel={channel} />
               </DetailCard>
             </TabsContent>
             <TabsContent value="sessions" className="mt-4">
-              <ChannelSessionsPanel workspaceId={workspaceId} agentId={agentId} channel={channel} />
+              <ChannelSessionsPanel workspaceId={workspaceId} agentId={channel.agentId} channel={channel} />
             </TabsContent>
           </Tabs>
           {pairingOpen ? (
             <PairingsDialog
-              agentId={agentId}
+              agentId={channel.agentId}
               workspaceId={workspaceId}
               channel={channel}
               canEdit

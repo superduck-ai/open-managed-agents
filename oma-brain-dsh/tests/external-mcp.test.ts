@@ -21,7 +21,7 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
   const httpRequests: { method: string; path: string }[] = [];
   let failDiscovery = false;
   let authenticationStatus: number | undefined;
-  let oauthChallenge = false;
+  let authenticationHeaders: HeadersInit | undefined;
   let readOnlyHint = false;
   let failCall = false;
   let errorResult = false;
@@ -70,7 +70,7 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
       expect(request.headers.get("Authorization")).toBe("Bearer peer-secret");
       const body = (await request.json()) as Payload;
       requests.push(body);
-      if (authenticationStatus !== undefined) return new Response(null, { status: authenticationStatus, headers: oauthChallenge ? { "WWW-Authenticate": 'Bearer resource_metadata="https://peer.example/.well-known/oauth-protected-resource"' } : {} });
+      if (authenticationStatus !== undefined) return new Response(null, { status: authenticationStatus, headers: authenticationHeaders });
       if (body.method.startsWith("notifications/"))
         return new Response(null, { status: 202 });
       if (body.method === "server/discover")
@@ -171,7 +171,7 @@ function peer(transport: "http" | "sse" | "fallback" = "http", serverName = "pee
         },
       },
     },
-    failAuthentication: (status: number, oauth = false) => { authenticationStatus = status; oauthChallenge = oauth; },
+    failAuthentication: (status: number, headers?: HeadersInit) => { authenticationStatus = status; authenticationHeaders = headers; },
     readOnly: () => { readOnlyHint = true; },
     recoverAuthentication: () => { authenticationStatus = undefined; },
     failDiscovery: () => {
@@ -193,6 +193,7 @@ async function fixture(
   transport: "http" | "sse" | "fallback" = "http",
   serverName = "peer",
   extraServers: Payload = {},
+  options: { interactiveOAuth?: boolean } = {},
 ) {
   const p = peer(transport, serverName);
   const b = new Backend();
@@ -206,7 +207,10 @@ async function fixture(
             model: "test-model",
             runtime_tools: [],
             subagents: b.a.launch.subagents,
-            mcp_config: { mcpServers: { ...p.config.mcpServers, ...extraServers } },
+            mcp_config: {
+              mcpServers: { ...p.config.mcpServers, ...extraServers },
+              ...(options.interactiveOAuth && { interactive_oauth: true }),
+            },
           },
         })
       : route(request);
@@ -718,7 +722,7 @@ for (const status of [401, 403]) {
   test(`external MCP ${status} discovery emits a public authentication error and leaves chat usable`, async () => {
     const f = await fixture();
     try {
-      f.p.failAuthentication(status);
+      f.p.failAuthentication(status, status === 401 ? MCP_OAUTH_CHALLENGE : undefined);
       await f.session.open();
       const errors = [...f.b.publicLog.values()].filter(event => event.type === "session.error");
       expect(errors).toHaveLength(1);
@@ -886,11 +890,14 @@ for (const status of [401, 403]) {
     const f = await fixture();
     try {
       await f.session.open();
-      f.p.failAuthentication(status);
+      f.p.failAuthentication(status, status === 401 ? { "X-Oma-Mcp-OAuth-Required": "true" } : undefined);
       f.b.modelScript = [mcpEvents(), textEvents("unavailable")];
       await f.session.receive("archived_credential", { content: "Fetch documentation" });
       expect(f.session.abort.signal.aborted).toBe(false);
-      expect((await nativeOutcomes(f.session))?.mcp_call).toMatchObject({ failed: true });
+      expect((await nativeOutcomes(f.session))?.mcp_call).toMatchObject({
+        failed: true,
+        text: expect.stringContaining("MCP server authentication failed during tool execution."),
+      });
       const errors = [...f.b.publicLog.values()].filter(event => event.type === "session.error");
       expect(errors).toHaveLength(1);
       expect(errors[0]!.error).toMatchObject({ type: "mcp_authentication_failed_error", mcp_server_name: "peer", retry_status: { type: "exhausted" } });
@@ -1141,10 +1148,19 @@ for (const status of [401, 403]) {
   });
 }
 
-for (const [status, challenge] of [[401, false], [403, true]] as const) {
+const MCP_OAUTH_CHALLENGE = { "WWW-Authenticate": 'Bearer resource_metadata="https://peer.example/.well-known/oauth-protected-resource"' };
+const MCP_MIXED_CHALLENGE = { "WWW-Authenticate": 'Basic realm="a,b", bEaReR realm="peer", resource_metadata = "https://peer.example/.well-known/oauth-protected-resource"' };
+
+for (const [status, challenge] of [
+  [401, undefined],
+  [401, { "WWW-Authenticate": "Bearer" }],
+  [401, { "WWW-Authenticate": 'Bearer realm="peer", Basic realm="a, Bearer resource_metadata=\\"https://example.com\\""' }],
+  [401, { "WWW-Authenticate": 'Bearer realm="peer", Basic resource_metadata="https://example.com"' }],
+  [403, MCP_OAUTH_CHALLENGE],
+] as const) {
   test(`普通 ${status} 不触发 OAuth`, async () => {
     const p = peer();
-    const client = new ExternalMcpClient(externalServers(p.config)[0]!);
+    const client = new ExternalMcpClient(externalServers({ ...p.config, interactive_oauth: true })[0]!);
     try {
       const [tool] = await client.discover(new AbortController().signal);
       p.failAuthentication(status, challenge);
@@ -1159,11 +1175,11 @@ for (const [status, challenge] of [[401, false], [403, true]] as const) {
 for (const readOnly of [false, true]) {
   test(`MCP OAuth 恢复后${readOnly ? "只读继续原调用" : "结果未知的写操作不重放"}`, async () => {
     const p = peer();
-    const client = new ExternalMcpClient(externalServers(p.config)[0]!);
+    const client = new ExternalMcpClient(externalServers({ ...p.config, interactive_oauth: true })[0]!);
     try {
       if (readOnly) p.readOnly();
       const [tool] = await client.discover(new AbortController().signal);
-      p.failAuthentication(401, true);
+      p.failAuthentication(401, readOnly ? { "X-Oma-Mcp-OAuth-Required": "true" } : MCP_MIXED_CHALLENGE);
       let authorizations = 0;
       const result = await client.call(tool!, { url: "https://example.com" }, new AbortController().signal, undefined, async () => {
         authorizations++;
@@ -1178,9 +1194,9 @@ for (const readOnly of [false, true]) {
 }
 
 test("首次授权发现的真实 MCP 工具应保留到下一轮", async () => {
-  const f = await fixture();
+  const f = await fixture("http", "peer", {}, { interactiveOAuth: true });
   try {
-    f.p.failAuthentication(401, true);
+    f.p.failAuthentication(401, MCP_OAUTH_CHALLENGE);
     await f.session.open();
     const connect = mcpEvents("connect_1");
     connect[1]!.content_block.name = "mcp__peer__connect";

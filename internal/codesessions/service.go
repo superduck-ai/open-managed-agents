@@ -47,6 +47,7 @@ type Service struct {
 	attachmentHTTP         *http.Client
 	attachmentMaxBytes     int64
 	sessionPorts           *sessionports.Settings
+	toolOAuthAvailable     func(context.Context, db.CodeSession) bool
 }
 
 func (s *Service) PurgeWorkerEvents(ctx context.Context, codeSessionIDs []string) {

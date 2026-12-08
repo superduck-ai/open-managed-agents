@@ -441,6 +441,7 @@ func (h *Handler) serveMCPProxy(w http.ResponseWriter, r *http.Request, target *
 		},
 		ModifyResponse: func(response *http.Response) error {
 			response.Header.Del(mcpNotForwardedHeader)
+			response.Header.Del(tunnels.OAuthRequiredHeader)
 			if strings.HasPrefix(strings.ToLower(response.Header.Get("Content-Type")), "text/event-stream") {
 				response.Header.Set("X-Accel-Buffering", "no")
 			}
@@ -450,9 +451,13 @@ func (h *Handler) serveMCPProxy(w http.ResponseWriter, r *http.Request, target *
 			if !connected.Load() {
 				writer.Header().Set(mcpNotForwardedHeader, "true")
 			}
-			if errors.Is(err, vaults.ErrUpstreamAuthenticationRejected) || errors.Is(err, vaults.ErrMCPOAuthReauthorizationRequired) {
+			oauthRequired := errors.Is(err, vaults.ErrMCPOAuthReauthorizationRequired)
+			if errors.Is(err, vaults.ErrUpstreamAuthenticationRejected) || oauthRequired {
 				h.logger.WarnContext(request.Context(), "MCP upstream authentication rejected", "code_session_id", codeSessionID, "host", target.Hostname())
-				writer.Header().Set("WWW-Authenticate", "Bearer")
+				if oauthRequired {
+					writer.Header().Set(tunnels.OAuthRequiredHeader, "true")
+					writer.Header().Set("WWW-Authenticate", "Bearer")
+				}
 				httpapi.WriteError(writer, request, mcpUpstreamAuthenticationRejected())
 				return
 			}

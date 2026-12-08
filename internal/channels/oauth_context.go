@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"slices"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -16,6 +17,45 @@ type OAuthContext struct {
 	ChatID  string
 	APIKey  string
 	adapter channelAdapter
+}
+
+func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool {
+	if code.SessionExternalID == "" || s.supervisor.oauthOrigin == "" {
+		return false
+	}
+	session, found, err := s.store.GetSession(ctx, code.WorkspaceUUID, code.SessionExternalID)
+	if err != nil {
+		s.logger.WarnContext(ctx, "load session for tool OAuth", "code_session_id", code.ExternalID, "error", err)
+		return false
+	}
+	if !found || session.ArchivedAt != nil || session.Status == "terminated" {
+		return false
+	}
+	var metadata struct {
+		ChannelID string `json:"channel_id"`
+		ScopeKey  string `json:"scope_id"`
+		ChatType  string `json:"chat_type"`
+		VaultID   string `json:"oauth_vault_id"`
+	}
+	if json.Unmarshal(session.Metadata, &metadata) != nil || metadata.ChatType != "p2p" ||
+		metadata.ChannelID == "" || metadata.ScopeKey == "" || metadata.VaultID == "" || !slices.Contains(session.VaultIDs, metadata.VaultID) {
+		return false
+	}
+	channel, err := s.store.GetChannelRecordByID(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID)
+	if err != nil {
+		if !errors.Is(err, db.ErrNotFound) {
+			s.logger.WarnContext(ctx, "load channel for tool OAuth", "code_session_id", code.ExternalID, "error", err)
+		}
+		return false
+	}
+	if !channel.Enabled || channel.DeletedAt != nil || channel.BindingStatus != "bound" {
+		return false
+	}
+	boundSession, err := s.store.GetChannelSessionBinding(ctx, channel.ExternalID, metadata.ScopeKey)
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		s.logger.WarnContext(ctx, "load channel session binding for tool OAuth", "code_session_id", code.ExternalID, "error", err)
+	}
+	return err == nil && boundSession == session.ExternalID
 }
 
 func (s *Service) OAuthContext(ctx context.Context, channelID, sessionID string) (OAuthContext, error) {

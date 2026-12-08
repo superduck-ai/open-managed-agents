@@ -11,25 +11,54 @@ afterEach(() => {
   mock.restore();
 });
 
+test('旧渠道缓存刷新时不会把新渠道显示为未找到', async () => {
+  resetTestDom('/');
+  const response = Promise.withResolvers<Response>();
+  globalThis.fetch = mock(() => response.promise);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(['workspace-channels', 'workspace-test'], { channels: [] });
+  render(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="zh-CN">
+        <ChannelDetailContent
+          workspaceId="workspace-test"
+          channelId="new-channel"
+          tab="basic"
+          onTabChange={() => {}}
+          onNavigate={() => {}}
+        />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByText('未找到该渠道')).toBeNull();
+  response.resolve(Response.json({ data: [{ id: 'new-channel', name: '新渠道', agent_id: 'test-agent' }] }));
+  await screen.findByRole('heading', { name: '新渠道' });
+});
+
 test('连接检测重新请求后端并更新已失效的连接状态', async () => {
   resetTestDom('/');
   let connected = true;
   let requests = 0;
+  const checks: string[] = [];
   globalThis.fetch = (async (input) => {
     const path = String(input).split('?')[0];
-    if (path.endsWith('/check'))
+    if (path.endsWith('/check')) {
+      checks.push(path);
       return Response.json({
         ok: connected,
         execution_verified: false,
         checks: [{ code: 'connection', ok: connected, message: '渠道连接未建立' }],
       });
-    if (path.endsWith('/channels')) {
+    }
+    if (path.endsWith('/v1/channels')) {
       requests++;
       return Response.json({
         data: [
           {
             id: 'ch-test',
             name: '连接验收',
+            agent_id: 'agent-test',
+            agent_name: '验收助手',
             enabled: true,
             connected,
             binding_status: 'bound',
@@ -42,8 +71,6 @@ test('连接检测重新请求后端并更新已失效的连接状态', async ()
         ],
       });
     }
-    if (path.endsWith('/settings')) return Response.json({ environment_id: 'env-test' });
-    if (path.endsWith('/agent-test')) return Response.json({ id: 'agent-test', name: '验收助手' });
     return Response.json({ data: [] });
   }) as typeof fetch;
   render(
@@ -51,7 +78,6 @@ test('连接检测重新请求后端并更新已失效的连接状态', async ()
       <I18nProvider initialLocale="zh-CN">
         <ChannelDetailContent
           workspaceId="workspace-test"
-          agentId="agent-test"
           channelId="ch-test"
           tab="basic"
           onTabChange={() => {}}
@@ -66,4 +92,5 @@ test('连接检测重新请求后端并更新已失效的连接状态', async ()
   fireEvent.click(screen.getByRole('button', { name: '连接检测' }));
   await waitFor(() => expect(requests).toBeGreaterThan(before));
   await screen.findByText('异常');
+  expect(checks[0]).toEndWith('/v1/agents/agent-test/channels/ch-test/check');
 });

@@ -171,7 +171,6 @@ export function ChannelWizardFormPage({
           setValue((current) => ({ ...current, app_id: channel.app_id ?? '', app_secret: '' }));
           if (next.menu_setup_message) toast.message(menuSetupMessage(next.menu_setup_message, i18n));
           void queryClient.invalidateQueries({ queryKey: ['workspace-channels', workspaceId] });
-          void queryClient.invalidateQueries({ queryKey: ['channel-detail', workspaceId, targetAgentId, saved.id] });
         }
         setQr(next);
         setPollError('');
@@ -231,8 +230,7 @@ export function ChannelWizardFormPage({
         ...resourceFormValues(channelResourceValues(next)),
       }));
       void queryClient.invalidateQueries({ queryKey: ['workspace-channels', workspaceId] });
-      void queryClient.invalidateQueries({ queryKey: ['channel-detail', workspaceId, targetAgentId, next.id] });
-      onNavigate(channelDetailPath(workspaceId, targetAgentId!, next.id));
+      onNavigate(channelDetailPath(workspaceId, next.id));
     } catch (err) {
       setError(
         toRecord(err)?.code === 'channel_app_already_bound'

@@ -3,6 +3,7 @@ package llmproviders
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -15,6 +16,38 @@ const testCapabilitiesCatalog = `{"version":1,"models":[
 	{"id":"kimi-for-coding","context_window":1048576,"max_output_tokens":32768,"input_modalities":["text","image"]},
 	{"id":"gateway-glm","context_window":200000}
 ]}`
+
+func TestApplyNewModelDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capabilities.json")
+	if err := os.WriteFile(path, []byte(testCapabilitiesCatalog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := modelcaps.NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name           string
+		model          db.LLMModel
+		existing       db.LLMModels
+		window, output int
+		inputs         []string
+	}{
+		{name: "已保存条目不回填", model: db.LLMModel{ID: "glm-5.3", MaxOutputTokens: new(8192)}, existing: db.LLMModels{{ID: "glm-5.3"}}, output: 8192},
+		{name: "手填字段优先", model: db.LLMModel{ID: "kimi-for-coding", MaxOutputTokens: new(50000), InputModalities: []string{"text"}}, window: 1048576, output: 50000, inputs: []string{"text"}},
+		{name: "手填容量与推荐不兼容", model: db.LLMModel{ID: "glm-5.3", ContextWindow: new(65536)}, window: 65536, inputs: []string{"text"}},
+		{name: "添加时保存三项", model: db.LLMModel{ID: "kimi-for-coding"}, window: 1048576, output: 32768, inputs: []string{"text", "image"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := ApplyNewModelDefaults(db.LLMModels{tc.model}, tc.existing, store)[0]
+			if model.ContextWindow == nil && tc.window != 0 || model.ContextWindow != nil && *model.ContextWindow != tc.window ||
+				model.MaxOutputTokens == nil && tc.output != 0 || model.MaxOutputTokens != nil && *model.MaxOutputTokens != tc.output ||
+				!slices.Equal(model.InputModalities, tc.inputs) {
+				t.Fatalf("保存的模型参数与预期不符: %+v", model)
+			}
+		})
+	}
+}
 
 func TestRuntimeModelsLeaveUnknownModelsWithoutCapabilities(t *testing.T) {
 	models := runtimeModelsWithCapabilities(t, testCapabilitiesCatalog, db.LLMModels{{ID: "unlisted-model"}})
@@ -104,4 +137,54 @@ func runtimeModelsWithCapabilities(t *testing.T, catalog string, models db.LLMMo
 		t.Fatal(err)
 	}
 	return runtime
+}
+
+func FuzzNewModelDefaultsPreserveSavedValues(f *testing.F) {
+	f.Add(0, 0, false, false)
+	f.Add(200000, 32768, true, false)
+	f.Add(65536, 0, true, true)
+	f.Add(0, 1100000, false, false)
+	path := filepath.Join(f.TempDir(), "capabilities.json")
+	if err := os.WriteFile(path, []byte(testCapabilitiesCatalog), 0o600); err != nil {
+		f.Fatal(err)
+	}
+	store, err := modelcaps.NewStore(path, nil)
+	if err != nil {
+		f.Fatal(err)
+	}
+	view := store
+	f.Fuzz(func(t *testing.T, window, output int, image, existing bool) {
+		window = max(0, window%2000000)
+		output = max(0, output%2000000)
+		if window > 0 && output >= window {
+			output = 0
+		}
+		model := db.LLMModel{ID: "kimi-for-coding"}
+		if window > 0 {
+			model.ContextWindow = &window
+		}
+		if output > 0 {
+			model.MaxOutputTokens = &output
+		}
+		if image {
+			model.InputModalities = []string{"image"}
+		}
+		var saved db.LLMModels
+		if existing {
+			saved = db.LLMModels{model}
+		}
+		filled := ApplyNewModelDefaults(db.LLMModels{model}, saved, view)[0]
+		if existing && !reflect.DeepEqual(model, filled) ||
+			model.ContextWindow != nil && filled.ContextWindow != model.ContextWindow ||
+			model.MaxOutputTokens != nil && filled.MaxOutputTokens != model.MaxOutputTokens ||
+			image && !slices.Equal(filled.InputModalities, model.InputModalities) {
+			t.Fatalf("已保存字段被覆盖：%+v / %+v", model, filled)
+		}
+		if filled.ContextWindow != nil && filled.MaxOutputTokens != nil && *filled.ContextWindow <= *filled.MaxOutputTokens {
+			t.Fatalf("补值产生了无效的容量组合：%+v", filled)
+		}
+		if !reflect.DeepEqual(filled, ApplyNewModelDefaults(db.LLMModels{filled}, saved, view)[0]) {
+			t.Fatal("重复应用推荐值改变结果")
+		}
+	})
 }

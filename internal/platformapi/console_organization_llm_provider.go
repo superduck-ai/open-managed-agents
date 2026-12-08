@@ -10,6 +10,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 )
 
@@ -32,7 +33,7 @@ func getConsoleOrganizationLLMProvider(database *db.DB) http.HandlerFunc {
 	}
 }
 
-func putConsoleOrganizationLLMProvider(database *db.DB, secretService *secrets.Service) http.HandlerFunc {
+func putConsoleOrganizationLLMProvider(database *db.DB, secretService *secrets.Service, capabilities *modelcaps.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
@@ -59,10 +60,10 @@ func putConsoleOrganizationLLMProvider(database *db.DB, secretService *secrets.S
 			return
 		}
 		if errors.Is(err, db.ErrNotFound) {
-			createConsoleOrganizationLLMProvider(w, r, database, secretService, orgUUID, actor, body, name, baseURL, models)
+			createConsoleOrganizationLLMProvider(w, r, database, secretService, orgUUID, actor, body, name, baseURL, models, capabilities)
 			return
 		}
-		updateConsoleOrganizationLLMProvider(w, r, database, secretService, current, actor, body, name, baseURL, models)
+		updateConsoleOrganizationLLMProvider(w, r, database, secretService, current, actor, body, name, baseURL, models, capabilities)
 	}
 }
 
@@ -76,6 +77,7 @@ func createConsoleOrganizationLLMProvider(
 	body llmProviderRequest,
 	name, baseURL string,
 	models db.LLMModels,
+	capabilities *modelcaps.Store,
 ) {
 	if !authorizeLLMProviderCreation(w, actor) {
 		return
@@ -101,7 +103,7 @@ func createConsoleOrganizationLLMProvider(
 		APIBackend:           llmProviderBackend(body.APIBackend, llmproviders.Messages),
 		BaseURL:              baseURL,
 		APIKeyLast4:          lastFour(apiKey),
-		Models:               models,
+		Models:               llmproviders.ApplyNewModelDefaults(models, nil, capabilities),
 		CreatedAt:            now,
 		UpdatedAt:            now,
 	}
@@ -130,6 +132,7 @@ func updateConsoleOrganizationLLMProvider(
 	body llmProviderRequest,
 	name, baseURL string,
 	models db.LLMModels,
+	capabilities *modelcaps.Store,
 ) {
 	current.APIBackend = llmProviderBackend(body.APIBackend, current.APIBackend)
 	current.Name = name
@@ -137,7 +140,7 @@ func updateConsoleOrganizationLLMProvider(
 	if body.Models == nil {
 		models = current.Models.WithIDs(body.ModelIDs)
 	}
-	current.Models = models
+	current.Models = llmproviders.ApplyNewModelDefaults(models, current.Models, capabilities)
 	current.UpdatedAt = time.Now().UTC()
 	if body.APIKey != nil && strings.TrimSpace(*body.APIKey) != "" {
 		apiKey := strings.TrimSpace(*body.APIKey)
@@ -189,7 +192,7 @@ func deleteConsoleOrganizationLLMProvider(database *db.DB) http.HandlerFunc {
 	}
 }
 
-func syncConsoleOrganizationLLMProviderModels(database *db.DB, secretService *secrets.Service, client *http.Client, persist bool) http.HandlerFunc {
+func (discovery providerModelDiscovery) syncOrganization(database *db.DB, secretService *secrets.Service, persist bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
@@ -204,6 +207,6 @@ func syncConsoleOrganizationLLMProviderModels(database *db.DB, secretService *se
 			internalError(w, "failed to load LLM provider")
 			return
 		}
-		syncProviderFromUpstream(w, r, database, secretService, client, provider, actor, persist)
+		discovery.syncProviderFromUpstream(w, r, database, secretService, provider, actor, persist)
 	}
 }

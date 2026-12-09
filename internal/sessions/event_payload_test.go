@@ -86,25 +86,48 @@ func TestStreamDeltaStripsInternalCodeSessionID(t *testing.T) {
 		OrganizationUUID: "org-uuid-1",
 		WorkspaceUUID:    "ws-uuid-1",
 	}
-	raw := json.RawMessage(`{"type":"event_delta","id":"sevt_delta_1","session_id":"cse_internal_secret","owner_session_thread_id":"sthr_primary","delta":{"type":"content_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}`)
 
-	event, err := handler.streamDeltaEventFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now)
-	if err != nil {
-		t.Fatalf("streamDeltaEventFromCodeSessionPayload: %v", err)
-	}
-	var got map[string]any
-	if err := json.Unmarshal(event.Payload, &got); err != nil {
-		t.Fatalf("unmarshal delta payload: %v", err)
-	}
-	if _, exists := got["session_id"]; exists {
-		t.Fatalf("delta payload leaked session_id: %s", string(event.Payload))
-	}
-	if strings.Contains(string(event.Payload), "cse_") {
-		t.Fatalf("delta payload leaked internal code session id: %s", string(event.Payload))
-	}
-	if got["type"] != "event_delta" {
-		t.Fatalf("delta payload type = %v, want event_delta", got["type"])
-	}
+	t.Run("strips top-level and nested internal session_id", func(t *testing.T) {
+		t.Parallel()
+
+		raw := json.RawMessage(`{"type":"event_start","id":"sevt_start_1","session_id":"cse_internal_secret","owner_session_thread_id":"sthr_primary","event":{"type":"agent.message","id":"sevt_preview_1","session_id":"cse_internal_secret"}}`)
+		event, err := handler.streamDeltaEventFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now)
+		if err != nil {
+			t.Fatalf("streamDeltaEventFromCodeSessionPayload: %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(event.Payload, &got); err != nil {
+			t.Fatalf("unmarshal delta payload: %v", err)
+		}
+		if _, exists := got["session_id"]; exists {
+			t.Fatalf("delta payload leaked top-level session_id: %s", string(event.Payload))
+		}
+		if nested, ok := got["event"].(map[string]any); !ok {
+			t.Fatalf("delta payload missing nested event: %s", string(event.Payload))
+		} else if _, exists := nested["session_id"]; exists {
+			t.Fatalf("delta payload leaked nested event.session_id: %s", string(event.Payload))
+		}
+		if strings.Contains(string(event.Payload), "cse_") {
+			t.Fatalf("delta payload leaked internal code session id: %s", string(event.Payload))
+		}
+	})
+
+	t.Run("preserves non-internal session_id", func(t *testing.T) {
+		t.Parallel()
+
+		raw := json.RawMessage(`{"type":"event_delta","id":"sevt_delta_1","session_id":"sesn_public_1","owner_session_thread_id":"sthr_primary","delta":{"type":"content_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}`)
+		event, err := handler.streamDeltaEventFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now)
+		if err != nil {
+			t.Fatalf("streamDeltaEventFromCodeSessionPayload: %v", err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(event.Payload, &got); err != nil {
+			t.Fatalf("unmarshal delta payload: %v", err)
+		}
+		if got["session_id"] != "sesn_public_1" {
+			t.Fatalf("delta payload session_id = %v, want sesn_public_1", got["session_id"])
+		}
+	})
 }
 
 func TestPersistedCodeSessionEventsStripInternalCodeSessionID(t *testing.T) {
@@ -118,27 +141,53 @@ func TestPersistedCodeSessionEventsStripInternalCodeSessionID(t *testing.T) {
 		OrganizationUUID: "org-uuid-1",
 		WorkspaceUUID:    "ws-uuid-1",
 	}
-	raw := json.RawMessage(`{"type":"agent.message","id":"sevt_msg_1","session_id":"cse_internal_secret","content":[{"type":"text","text":"hello"}]}`)
 
-	events, err := handler.sessionEventsFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now)
-	if err != nil {
-		t.Fatalf("sessionEventsFromCodeSessionPayload: %v", err)
-	}
-	if len(events) != 1 {
-		t.Fatalf("events len = %d, want 1", len(events))
-	}
-	var stored map[string]any
-	if err := json.Unmarshal(events[0].Payload, &stored); err != nil {
-		t.Fatalf("unmarshal stored payload: %v", err)
-	}
-	if _, exists := stored["session_id"]; exists {
-		t.Fatalf("stored payload leaked session_id: %s", string(events[0].Payload))
-	}
-	if strings.Contains(string(events[0].Payload), "cse_") {
-		t.Fatalf("stored payload leaked internal code session id: %s", string(events[0].Payload))
-	}
-	responsePayload := sessionEventPayloadForResponse(events[0], "")
-	if strings.Contains(string(responsePayload), "session_id") || strings.Contains(string(responsePayload), "cse_") {
-		t.Fatalf("history response payload leaked internal code session id: %s", string(responsePayload))
-	}
+	t.Run("strips top-level and nested internal session_id", func(t *testing.T) {
+		t.Parallel()
+
+		raw := json.RawMessage(`{"type":"agent.message","id":"sevt_msg_1","session_id":"cse_internal_secret","event":{"session_id":"cse_internal_secret"},"content":[{"type":"text","text":"hello"}]}`)
+		events, err := handler.sessionEventsFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now)
+		if err != nil {
+			t.Fatalf("sessionEventsFromCodeSessionPayload: %v", err)
+		}
+		if len(events) != 1 {
+			t.Fatalf("events len = %d, want 1", len(events))
+		}
+		var stored map[string]any
+		if err := json.Unmarshal(events[0].Payload, &stored); err != nil {
+			t.Fatalf("unmarshal stored payload: %v", err)
+		}
+		if _, exists := stored["session_id"]; exists {
+			t.Fatalf("stored payload leaked session_id: %s", string(events[0].Payload))
+		}
+		if nested, ok := stored["event"].(map[string]any); ok {
+			if _, exists := nested["session_id"]; exists {
+				t.Fatalf("stored payload leaked nested event.session_id: %s", string(events[0].Payload))
+			}
+		}
+		if strings.Contains(string(events[0].Payload), "cse_") {
+			t.Fatalf("stored payload leaked internal code session id: %s", string(events[0].Payload))
+		}
+		responsePayload := sessionEventPayloadForResponse(events[0], "")
+		if strings.Contains(string(responsePayload), "session_id") || strings.Contains(string(responsePayload), "cse_") {
+			t.Fatalf("history response payload leaked internal code session id: %s", string(responsePayload))
+		}
+	})
+
+	t.Run("preserves non-internal session_id", func(t *testing.T) {
+		t.Parallel()
+
+		raw := json.RawMessage(`{"type":"agent.message","id":"sevt_msg_2","session_id":"sesn_public_1","content":[{"type":"text","text":"hello"}]}`)
+		events, err := handler.sessionEventsFromCodeSessionPayload(context.Background(), session, "cse_internal_secret", raw, now)
+		if err != nil {
+			t.Fatalf("sessionEventsFromCodeSessionPayload: %v", err)
+		}
+		var stored map[string]any
+		if err := json.Unmarshal(events[0].Payload, &stored); err != nil {
+			t.Fatalf("unmarshal stored payload: %v", err)
+		}
+		if stored["session_id"] != "sesn_public_1" {
+			t.Fatalf("stored payload session_id = %v, want sesn_public_1", stored["session_id"])
+		}
+	})
 }

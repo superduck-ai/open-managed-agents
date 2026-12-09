@@ -29,9 +29,8 @@ import (
 )
 
 const (
-	maxDeploymentBodySize      = 4 << 20
-	managedAgentsBeta          = "managed-agents-2026-04-01"
-	defaultAnthropicAPIVersion = "2023-06-01"
+	maxDeploymentBodySize = 4 << 20
+	managedAgentsBeta     = "managed-agents-2026-04-01"
 )
 
 type Handler struct {
@@ -1547,9 +1546,6 @@ func deploymentAPIContractEnabled(r *http.Request) bool {
 }
 
 func isValidAnthropicAPIVersion(version string) bool {
-	if len(version) != len(defaultAnthropicAPIVersion) {
-		return false
-	}
 	_, err := time.Parse("2006-01-02", version)
 	return err == nil
 }

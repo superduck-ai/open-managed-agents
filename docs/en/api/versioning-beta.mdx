@@ -20,7 +20,7 @@ OMA `/v1` combines stable compatibility endpoints with beta contracts from diffe
 | MCP Tunnel management | None | `anthropic-beta: mcp-tunnels-2026-06-22` (also accepts `mcp-tunnels-2026-05-19`) |
 
 <Warning>
-  Console cookie sessions may use a `?beta=true` shortcut on some routes. API-key clients should follow the requirements for each resource. When a client sends `anthropic-workspace-id`, it must match the credential's workspace or the request is rejected with `400 invalid_request_error`.
+  Console cookie sessions may use a `?beta=true` shortcut on some routes. API-key clients should follow the requirements for each resource. When an API-key or service-credential client sends `anthropic-workspace-id`, it must match the credential's workspace or the request is rejected with `400 invalid_request_error`.
 </Warning>
 
-`anthropic-beta` may be repeated or comma-separated. Authenticated `/v1` responses include `anthropic-organization-id` and `anthropic-workspace-id` headers so clients such as `ant apply` can record workspace origin metadata. Deployments accept any valid `YYYY-MM-DD` `anthropic-version` header alongside `anthropic-beta: managed-agents-2026-04-01`. Messages forwards the query string and compatible caller headers to the configured upstream. Verify the headers emitted by your SDK before upgrading.
+`anthropic-beta` may be repeated or comma-separated. API-key and service-credential authenticated `/v1` responses include `anthropic-organization-id` and `anthropic-workspace-id` headers so clients such as `ant apply` can record workspace origin metadata. Deployments accept any valid `YYYY-MM-DD` `anthropic-version` header alongside `anthropic-beta: managed-agents-2026-04-01`. Messages forwards the query string and compatible caller headers to the configured upstream. Verify the headers emitted by your SDK before upgrading.

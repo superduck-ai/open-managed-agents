@@ -10,7 +10,7 @@ OMA is an open-source, self-hosted agent control plane. It provides stable resou
 | Area | OMA status | Notes |
 | --- | --- | --- |
 | Agents, versions, archive | Supported | `/v1/agents`; compatible with `ant apply` and official Go/Python/TypeScript SDKs |
-| Environments & self-hosted work | Supported | `cloud` and `self_hosted`; `self_hosted` work items issue per-session `work.secret` tokens for `ant beta:worker run --work-secret-file` |
+| Environments | Supported | `cloud` and `self_hosted` environment configurations |
 | Sessions, threads, events, connect | Supported | History, SSE (`Last-Event-ID`, `event_deltas[]`), `ant beta:sessions connect` (terminal and `--web`), confirmations, and custom tool results |
 | Files, GitHub, memory | Supported | Uploaded files are `downloadable=false`; session-scoped generated outputs are downloadable via `files` |
 | Tools, MCP, skills | Supported | URL MCP, built-in/custom tools, versioned skill packages |
@@ -19,7 +19,7 @@ OMA is an open-source, self-hosted agent control plane. It provides stable resou
 | Scheduled deployments | Supported | Five-field POSIX cron, IANA timezone, and manual runs; accepts valid `YYYY-MM-DD` `anthropic-version` headers |
 | Webhooks | Supported | A defined subset of session, thread, and vault events |
 | Session cost budgets | Supported | Metered using configured model prices and usage; in-flight requests can exceed the limit |
-| `ant auth login` (OAuth), `user_profiles`, automatic Outcomes grading, Dreams, Environment Key issuance API | Not yet supported | Use `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY` with `ant` and official SDKs; `self_hosted` work queues currently authenticate with workspace API keys or per-work secrets |
+| `ant auth login` (OAuth), `user_profiles`, automatic Outcomes grading, Dreams, Environment Key issuance API | Not yet supported | Use `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY` with `ant` and official SDKs |
 
 ## SDK compatibility rules
 

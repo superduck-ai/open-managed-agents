@@ -28,7 +28,15 @@ func validateEnvironmentSessionResources(environment db.Environment, resources [
 	return nil
 }
 
-func selfHostedWorkCredentialRequired(environment db.Environment) bool {
+func selfHostedMemoryCredentialRequired(environment db.Environment, resources []normalizedSessionResource) bool {
 	var config sessionResourceEnvironmentConfig
-	return json.Unmarshal(environment.Config, &config) == nil && config.Type == "self_hosted"
+	if json.Unmarshal(environment.Config, &config) != nil || config.Type != "self_hosted" {
+		return false
+	}
+	for _, resource := range resources {
+		if resource.resource.ResourceType == sessionresource.MemoryStoreType {
+			return true
+		}
+	}
+	return false
 }

@@ -10,7 +10,7 @@ OMA 是开源、自托管的智能体控制面。它为兼容 SDK 提供稳定�
 | 主题 | OMA 状态 | 说明 |
 | --- | --- | --- |
 | 智能体、版本与归档 | 支持 | `/v1/agents`；兼容 `ant apply` 与官方 Go/Python/TypeScript SDK |
-| 环境与自托管工作队列 | 支持 | `cloud` 和 `self_hosted` 配置；`self_hosted` 工作项签发会话级 `work.secret`，支持 `ant beta:worker run --work-secret-file` |
+| 环境 | 支持 | `cloud` 和 `self_hosted` 配置 |
 | 会话、线程、事件与终端连接 | 支持 | 列表、SSE（`Last-Event-ID`、`event_deltas[]`）、`ant beta:sessions connect`（终端与 `--web`）、工具确认与自定义工具结果 |
 | 文件、GitHub、记忆 | 支持 | 上传文件默认 `downloadable=false`；会话作用域生成产物可通过 `files` 下载 |
 | Tools、MCP、技能 | 支持 | 远程 URL MCP、内置/自定义工具、版本化 Skill 包 |
@@ -19,7 +19,7 @@ OMA 是开源、自托管的智能体控制面。它为兼容 SDK 提供稳定�
 | Scheduled deployments | 支持 | POSIX 5 字段 cron + IANA 时区 + 手动运行；接受合法 `YYYY-MM-DD` 格式的 `anthropic-version` |
 | Webhooks | 支持 | 支持的会话/线程/密钥库事件子集 |
 | 会话 cost budgets | 支持 | 根据配置的模型价格和用量计量；进行中的请求可能超出上限 |
-| `ant auth login`（OAuth）、`user_profiles`、Outcomes 自动评分、Dreams、Environment Key 签发接口 | 暂不支持 | 使用 `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY` 配合 `ant` 与官方 SDK；`self_hosted` 队列当前使用工作区 API Key 或会话级 `work.secret` 鉴权 |
+| `ant auth login`（OAuth）、`user_profiles`、Outcomes 自动评分、Dreams、Environment Key 签发接口 | 暂不支持 | 使用 `ANTHROPIC_BASE_URL` + `ANTHROPIC_API_KEY` 配合 `ant` 与官方 SDK |
 
 ## SDK 兼容原则
 

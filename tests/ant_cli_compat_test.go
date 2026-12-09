@@ -8,12 +8,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -85,6 +88,108 @@ func writeFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func waitForCondition(timeout, interval time.Duration, check func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if check() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(interval)
+	}
+}
+
+func findPythonExecutable(requireAnthropic bool) (string, bool) {
+	var candidates []string
+	if custom := strings.TrimSpace(os.Getenv("OMA_TEST_PYTHON")); custom != "" {
+		candidates = append(candidates, custom)
+	}
+	if venv := strings.TrimSpace(os.Getenv("VIRTUAL_ENV")); venv != "" {
+		candidates = append(candidates, filepath.Join(venv, "bin", "python3"), filepath.Join(venv, "bin", "python"))
+	}
+	for _, rel := range []string{".venv/bin/python3", ".venv/bin/python", "../.venv/bin/python3", "../.venv/bin/python"} {
+		if abs, err := filepath.Abs(rel); err == nil {
+			candidates = append(candidates, abs)
+		}
+	}
+	if fromPath, err := exec.LookPath("python3"); err == nil {
+		candidates = append(candidates, fromPath)
+	}
+	seen := make(map[string]struct{}, len(candidates))
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if _, dup := seen[cand]; dup {
+			continue
+		}
+		seen[cand] = struct{}{}
+		if info, err := os.Stat(cand); err != nil || info.IsDir() {
+			continue
+		}
+		if !requireAnthropic {
+			return cand, true
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := exec.CommandContext(ctx, cand, "-c", "import anthropic").Run()
+		cancel()
+		if err == nil {
+			return cand, true
+		}
+	}
+	return "", false
+}
+
+func resolveNodeAnthropicSDK() (string, string, bool) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return "", "", false
+	}
+	var searchPaths []string
+	if custom := strings.TrimSpace(os.Getenv("OMA_TEST_NODE_MODULES")); custom != "" {
+		searchPaths = append(searchPaths, custom)
+	}
+	if existing := strings.TrimSpace(os.Getenv("NODE_PATH")); existing != "" {
+		searchPaths = append(searchPaths, filepath.SplitList(existing)...)
+	}
+	for _, rel := range []string{"js-test/node_modules", "../web/node_modules"} {
+		if abs, absErr := filepath.Abs(rel); absErr == nil {
+			if info, statErr := os.Stat(abs); statErr == nil && info.IsDir() {
+				searchPaths = append(searchPaths, abs)
+			}
+		}
+	}
+	nodePath := strings.Join(searchPaths, string(os.PathListSeparator))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	probe := exec.CommandContext(ctx, nodeBin, "-e", `process.stdout.write(require.resolve("@anthropic-ai/sdk"))`)
+	probe.Env = append([]string{"PATH=" + os.Getenv("PATH")}, "NODE_PATH="+nodePath)
+	out, probeErr := probe.Output()
+	if probeErr != nil || strings.TrimSpace(string(out)) == "" {
+		return "", "", false
+	}
+	return nodeBin, nodePath, true
 }
 
 func TestAntCLICompatibilityOracle(t *testing.T) {
@@ -348,6 +453,50 @@ func TestAntCLICompatibilityOracle(t *testing.T) {
 		codeID := launchLocalCodeSession(t, app, sessionID)
 		epoch := registerCodeSessionWorker(t, app, codeID)
 
+		sseConnected := make(chan struct{})
+		var sseOnce sync.Once
+		streamProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upReq, err := http.NewRequestWithContext(r.Context(), r.Method, app.baseURL+r.URL.RequestURI(), r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			upReq.Header = r.Header.Clone()
+			upResp, err := http.DefaultClient.Do(upReq)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadGateway)
+				return
+			}
+			defer upResp.Body.Close()
+			for k, vals := range upResp.Header {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.WriteHeader(upResp.StatusCode)
+			flusher, canFlush := w.(http.Flusher)
+			buf := make([]byte, 4096)
+			for {
+				n, readErr := upResp.Body.Read(buf)
+				if n > 0 {
+					_, _ = w.Write(buf[:n])
+					if canFlush {
+						flusher.Flush()
+					}
+					if strings.Contains(r.URL.Path, "/events/stream") {
+						sseOnce.Do(func() { close(sseConnected) })
+					}
+				}
+				if readErr != nil {
+					if readErr != io.EOF {
+						return
+					}
+					return
+				}
+			}
+		}))
+		defer streamProxy.Close()
+
 		streamCtx, cancelStream := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancelStream()
 		streamCmd := exec.CommandContext(streamCtx, "ant", "beta:sessions:events", "stream", "--session-id", sessionID, "--event-delta", "agent.message", "--event-delta", "agent.thinking", "--format", "yaml")
@@ -356,44 +505,57 @@ func TestAntCLICompatibilityOracle(t *testing.T) {
 			"PATH=" + os.Getenv("PATH"),
 			"HOME=" + workDir,
 			"ANTHROPIC_CONFIG_DIR=" + filepath.Join(workDir, ".ant-config"),
-			"ANTHROPIC_BASE_URL=" + app.baseURL,
+			"ANTHROPIC_BASE_URL=" + streamProxy.URL,
 			"ANTHROPIC_API_KEY=" + defaultTestKey,
 		}
-		var streamOut, streamErr bytes.Buffer
+		var streamOut, streamErr lockedBuffer
 		streamCmd.Stdout = &streamOut
 		streamCmd.Stderr = &streamErr
 		if err := streamCmd.Start(); err != nil {
 			t.Fatalf("start ant stream: %v", err)
 		}
-		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-sseConnected:
+		case <-time.After(5 * time.Second):
+			_ = streamCmd.Process.Kill()
+			_ = streamCmd.Wait()
+			t.Fatalf("ant beta:sessions:events stream did not establish SSE connection; stdout=%s stderr=%s", streamOut.String(), streamErr.String())
+		}
 
 		mustAnt(t, workDir, app.baseURL, defaultTestKey, "beta:sessions:events", "send", "--session-id", sessionID, "--event", `{type: user.message, content: [{type: text, text: "hello oracle"}]}`)
 
 		postCodeSessionWorkerEvents(t, app, codeID, internalPayloadRequest(
 			epoch,
-			`{"type":"event_start","uuid":"ev-start-1","event":{"type":"agent.message","id":"sevt_preview_1"}}`,
-			`{"type":"event_delta","uuid":"ev-delta-1","event_id":"sevt_preview_1","delta":{"type":"content_delta","index":0,"delta":{"type":"text_delta","text":"hi "}}}`,
-			`{"type":"assistant","uuid":"ev-msg-1","message":{"content":[{"type":"text","text":"hi from oracle"}]}}`,
-			`{"type":"result","uuid":"ev-res-1","is_error":false}`,
+			fmt.Sprintf(`{"type":"event_start","uuid":"ev-start-1","session_id":%q,"event":{"type":"agent.message","id":"sevt_preview_1"}}`, codeID),
+			fmt.Sprintf(`{"type":"event_delta","uuid":"ev-delta-1","session_id":%q,"event_id":"sevt_preview_1","delta":{"type":"content_delta","index":0,"delta":{"type":"text_delta","text":"hi "}}}`, codeID),
+			fmt.Sprintf(`{"type":"assistant","uuid":"ev-msg-1","session_id":%q,"message":{"content":[{"type":"text","text":"hi from oracle"}]}}`, codeID),
+			fmt.Sprintf(`{"type":"result","uuid":"ev-res-1","session_id":%q,"is_error":false}`, codeID),
 		))
 
-		time.Sleep(800 * time.Millisecond)
+		waitForCondition(5*time.Second, 50*time.Millisecond, func() bool {
+			out := streamOut.String()
+			return strings.Contains(out, "hi from oracle") && strings.Contains(out, "event_delta")
+		})
 		_ = streamCmd.Process.Kill()
 		_ = streamCmd.Wait()
-		t.Logf("ant stream yaml stdout:\n%s\nstderr:\n%s", streamOut.String(), streamErr.String())
-		if !strings.Contains(streamOut.String(), "hi from oracle") {
-			t.Errorf("COUNTEREXAMPLE: ant beta:sessions:events stream did not receive agent.message; stdout=%s stderr=%s", streamOut.String(), streamErr.String())
+		streamText := streamOut.String()
+		t.Logf("ant stream yaml stdout:\n%s\nstderr:\n%s", streamText, streamErr.String())
+		if !strings.Contains(streamText, "hi from oracle") {
+			t.Errorf("COUNTEREXAMPLE: ant beta:sessions:events stream did not receive agent.message; stdout=%s stderr=%s", streamText, streamErr.String())
 		}
-		if !strings.Contains(streamOut.String(), "event_delta") {
-			t.Errorf("COUNTEREXAMPLE: ant beta:sessions:events stream --event-delta did not receive event_delta; stdout=%s stderr=%s", streamOut.String(), streamErr.String())
+		if !strings.Contains(streamText, "event_delta") {
+			t.Errorf("COUNTEREXAMPLE: ant beta:sessions:events stream --event-delta did not receive event_delta; stdout=%s stderr=%s", streamText, streamErr.String())
 		}
-		if strings.Contains(streamOut.String(), "cse_") {
-			t.Errorf("COUNTEREXAMPLE: stream preview events leaked internal code session id (cse_*): %s", streamOut.String())
+		if strings.Contains(streamText, "cse_") {
+			t.Errorf("COUNTEREXAMPLE: stream preview events leaked internal code session id (cse_*): %s", streamText)
 		}
 
 		listRes := mustAnt(t, workDir, app.baseURL, defaultTestKey, "beta:sessions:events", "list", "--session-id", sessionID, "--format", "jsonl")
 		if !strings.Contains(listRes.Stdout, "hello oracle") || !strings.Contains(listRes.Stdout, "hi from oracle") {
 			t.Errorf("COUNTEREXAMPLE: events list missing messages; stdout=%s", listRes.Stdout)
+		}
+		if strings.Contains(listRes.Stdout, "cse_") {
+			t.Errorf("COUNTEREXAMPLE: events list leaked internal code session id (cse_*): %s", listRes.Stdout)
 		}
 
 		var firstEventID string
@@ -518,22 +680,26 @@ if proc.poll() is None:
 os.close(master)
 sys.stdout.write(buf.decode("utf-8", "replace"))
 `
-		ptyCtx, cancelPTY := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancelPTY()
-		ptyCmd := exec.CommandContext(ptyCtx, "python3", "-c", ptyScript, sessionID)
-		ptyCmd.Dir = workDir
-		ptyCmd.Env = append(streamCmd.Env, "TERM=xterm-256color")
-		var ptyOut, ptyErr bytes.Buffer
-		ptyCmd.Stdout = &ptyOut
-		ptyCmd.Stderr = &ptyErr
-		_ = ptyCmd.Run()
-		t.Logf("ant connect PTY len=%d err=%s", len(ptyOut.String()), ptyErr.String())
-		if !strings.Contains(ptyOut.String(), "hi from oracle") {
-			t.Errorf("COUNTEREXAMPLE: ant beta:sessions connect PTY did not render transcript; out=%q stderr=%s", ptyOut.String(), ptyErr.String())
-		}
-		afterPTY := mustAnt(t, workDir, app.baseURL, defaultTestKey, "beta:sessions:events", "list", "--session-id", sessionID, "--format", "jsonl")
-		if !strings.Contains(afterPTY.Stdout, "ping from pty") {
-			t.Errorf("COUNTEREXAMPLE: message typed into ant beta:sessions connect PTY was not delivered to session; events=%s", afterPTY.Stdout)
+		if ptyPython, ok := findPythonExecutable(false); ok {
+			ptyCtx, cancelPTY := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancelPTY()
+			ptyCmd := exec.CommandContext(ptyCtx, ptyPython, "-c", ptyScript, sessionID)
+			ptyCmd.Dir = workDir
+			ptyCmd.Env = append(streamCmd.Env, "TERM=xterm-256color")
+			var ptyOut, ptyErr bytes.Buffer
+			ptyCmd.Stdout = &ptyOut
+			ptyCmd.Stderr = &ptyErr
+			_ = ptyCmd.Run()
+			t.Logf("ant connect PTY len=%d err=%s", len(ptyOut.String()), ptyErr.String())
+			if !strings.Contains(ptyOut.String(), "hi from oracle") {
+				t.Errorf("COUNTEREXAMPLE: ant beta:sessions connect PTY did not render transcript; out=%q stderr=%s", ptyOut.String(), ptyErr.String())
+			}
+			afterPTY := mustAnt(t, workDir, app.baseURL, defaultTestKey, "beta:sessions:events", "list", "--session-id", sessionID, "--format", "jsonl")
+			if !strings.Contains(afterPTY.Stdout, "ping from pty") {
+				t.Errorf("COUNTEREXAMPLE: message typed into ant beta:sessions connect PTY was not delivered to session; events=%s", afterPTY.Stdout)
+			}
+		} else {
+			t.Log("skipping ant beta:sessions connect PTY sub-check: python3 not available")
 		}
 
 		webCtx, cancelWeb := context.WithTimeout(context.Background(), 6*time.Second)
@@ -541,7 +707,7 @@ sys.stdout.write(buf.decode("utf-8", "replace"))
 		webCmd := exec.CommandContext(webCtx, "ant", "beta:sessions", "connect", sessionID, "--web", "--no-browser")
 		webCmd.Dir = workDir
 		webCmd.Env = streamCmd.Env
-		var webOut, webErr bytes.Buffer
+		var webOut, webErr lockedBuffer
 		webCmd.Stdout = &webOut
 		webCmd.Stderr = &webErr
 		if err := webCmd.Start(); err != nil {
@@ -549,12 +715,13 @@ sys.stdout.write(buf.decode("utf-8", "replace"))
 		}
 		urlRe := regexp.MustCompile(`http://127\.0\.0\.1:\d+/\?boot=[A-Za-z0-9_-]+`)
 		var viewerURL string
-		for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		waitForCondition(4*time.Second, 100*time.Millisecond, func() bool {
 			if m := urlRe.FindString(webOut.String() + "\n" + webErr.String()); m != "" {
 				viewerURL = m
-				break
+				return true
 			}
-		}
+			return false
+		})
 		if viewerURL == "" {
 			t.Errorf("COUNTEREXAMPLE: ant beta:sessions connect --web failed to print viewer URL; stdout=%s stderr=%s", webOut.String(), webErr.String())
 		} else {
@@ -654,131 +821,46 @@ sys.stdout.write(buf.decode("utf-8", "replace"))
 		}
 	})
 
-	t.Run("E_self_hosted_environment_work", func(t *testing.T) {
+	t.Run("E_official_sdks", func(t *testing.T) {
 		app := newPayloadIntegrationApp(t, newFakeStore("ant-oracle-e"))
-		workDir := t.TempDir()
 
-		agentID := strings.TrimSpace(mustAnt(t, workDir, app.baseURL, defaultTestKey, "beta:agents", "create", "--name", "SelfHostedAgent", "--model", "{id: default/kimi-k2.5}", "--transform", "id", "-r").Stdout)
-		envCreate := runAnt(t, workDir, app.baseURL, defaultTestKey, nil, "beta:environments", "create", "--name", "SelfHostedEnv", "--config", "{type: self_hosted}", "--format", "json")
-		t.Logf("self_hosted env create rc=%d stdout=%s stderr=%s", envCreate.ExitCode, envCreate.Stdout, envCreate.Stderr)
-		if envCreate.ExitCode != 0 {
-			t.Fatalf("COUNTEREXAMPLE: create self_hosted env failed: rc=%d stderr=%s", envCreate.ExitCode, envCreate.Stderr)
-		}
-		var envObj map[string]any
-		_ = json.Unmarshal([]byte(envCreate.Stdout), &envObj)
-		envID, _ := envObj["id"].(string)
-
-		statsRes := runAnt(t, workDir, app.baseURL, defaultTestKey, nil, "beta:environments:work", "stats", "--environment-id", envID, "--format", "json")
-		t.Logf("work stats rc=%d stdout=%s stderr=%s", statsRes.ExitCode, statsRes.Stdout, statsRes.Stderr)
-		if statsRes.ExitCode != 0 {
-			t.Errorf("COUNTEREXAMPLE: ant beta:environments:work stats failed: rc=%d stderr=%s", statsRes.ExitCode, statsRes.Stderr)
-		}
-
-		sessionID := strings.TrimSpace(mustAnt(t, workDir, app.baseURL, defaultTestKey, "beta:sessions", "create", "--agent", agentID, "--environment-id", envID, "--transform", "id", "-r").Stdout)
-		_ = sessionID
-
-		pollRes := runAnt(t, workDir, app.baseURL, defaultTestKey, nil, "beta:environments:work", "poll", "--environment-id", envID, "--block-ms", "500", "--format", "json")
-		t.Logf("work poll rc=%d stdout=%s stderr=%s", pollRes.ExitCode, pollRes.Stdout, pollRes.Stderr)
-		if pollRes.ExitCode != 0 {
-			t.Errorf("COUNTEREXAMPLE: ant beta:environments:work poll failed: rc=%d stderr=%s", pollRes.ExitCode, pollRes.Stderr)
-			return
-		}
-		var workObj map[string]any
-		if err := json.Unmarshal([]byte(pollRes.Stdout), &workObj); err != nil || workObj["id"] == nil {
-			t.Errorf("COUNTEREXAMPLE: work poll returned unexpected payload: %s", pollRes.Stdout)
-			return
-		}
-		workID := fmt.Sprint(workObj["id"])
-		workSecret, _ := workObj["secret"].(string)
-		if strings.TrimSpace(workSecret) == "" {
-			t.Errorf("COUNTEREXAMPLE: self_hosted work poll returned empty secret; work=%s", pollRes.Stdout)
-		}
-		ackRes := runAnt(t, workDir, app.baseURL, defaultTestKey, nil, "beta:environments:work", "ack", "--environment-id", envID, "--work-id", workID, "--format", "json")
-		t.Logf("work ack rc=%d stdout=%s stderr=%s", ackRes.ExitCode, ackRes.Stdout, ackRes.Stderr)
-		if ackRes.ExitCode != 0 {
-			t.Errorf("COUNTEREXAMPLE: work ack failed: rc=%d stderr=%s", ackRes.ExitCode, ackRes.Stderr)
-		}
-		if workSecret != "" {
-			secretPath := filepath.Join(workDir, "work.secret")
-			if err := os.WriteFile(secretPath, []byte(workSecret), 0o600); err != nil {
-				t.Fatal(err)
+		t.Run("go", func(t *testing.T) {
+			goClient := anthropic.NewClient(option.WithBaseURL(app.baseURL), option.WithAPIKey(defaultTestKey))
+			goModels, err := goClient.Models.List(context.Background(), anthropic.ModelListParams{})
+			if err != nil || len(goModels.Data) == 0 {
+				t.Errorf("COUNTEREXAMPLE: Go SDK models.list failed: err=%v data=%d", err, len(goModels.Data))
 			}
-			workerCtx, cancelWorker := context.WithTimeout(context.Background(), 6*time.Second)
-			defer cancelWorker()
-			workerCmd := exec.CommandContext(workerCtx, "ant", "beta:worker", "run", "--session-id", sessionID, "--environment-id", envID, "--work-id", workID, "--work-secret-file", secretPath, "--base-url", app.baseURL, "--workdir", workDir, "--max-idle", "2s")
-			workerCmd.Dir = workDir
-			workerCmd.Env = []string{
-				"PATH=" + os.Getenv("PATH"),
-				"HOME=" + workDir,
-				"ANTHROPIC_CONFIG_DIR=" + filepath.Join(workDir, ".ant-config"),
+			goAgent, err := goClient.Beta.Agents.New(context.Background(), anthropic.BetaAgentNewParams{
+				Name:  "GoSDKAgent",
+				Model: anthropic.BetaManagedAgentsModelConfigParams{ID: "default/kimi-k2.5"},
+			})
+			if err != nil || goAgent.ID == "" {
+				t.Errorf("COUNTEREXAMPLE: Go SDK agents.new failed: err=%v", err)
 			}
-			var workerOut, workerErr bytes.Buffer
-			workerCmd.Stdout = &workerOut
-			workerCmd.Stderr = &workerErr
-			if err := workerCmd.Start(); err != nil {
-				t.Fatalf("start ant beta:worker run: %v", err)
+			goEnv, err := goClient.Beta.Environments.New(context.Background(), anthropic.BetaEnvironmentNewParams{
+				Name: "GoSDKEnv",
+			})
+			if err != nil || goEnv.ID == "" {
+				t.Errorf("COUNTEREXAMPLE: Go SDK environments.new failed: err=%v", err)
 			}
-			becameActive := false
-			for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); time.Sleep(150 * time.Millisecond) {
-				retrieved := runAnt(t, workDir, app.baseURL, defaultTestKey, nil, "beta:environments:work", "retrieve", "--environment-id", envID, "--work-id", workID, "--transform", "state", "-r")
-				if strings.TrimSpace(retrieved.Stdout) == "active" {
-					becameActive = true
-					break
+			if goAgent != nil && goEnv != nil {
+				goSess, err := goClient.Beta.Sessions.New(context.Background(), anthropic.BetaSessionNewParams{
+					Agent:         anthropic.BetaSessionNewParamsAgentUnion{OfString: anthropic.String(goAgent.ID)},
+					EnvironmentID: goEnv.ID,
+				})
+				if err != nil || goSess.ID == "" {
+					t.Errorf("COUNTEREXAMPLE: Go SDK sessions.new failed: err=%v", err)
 				}
 			}
-			stopRes := runAnt(t, workDir, app.baseURL, defaultTestKey, nil, "beta:environments:work", "stop", "--environment-id", envID, "--work-id", workID, "--format", "json")
-			if stopRes.ExitCode != 0 {
-				t.Errorf("COUNTEREXAMPLE: work stop failed: rc=%d stderr=%s", stopRes.ExitCode, stopRes.Stderr)
-			}
-			_ = workerCmd.Wait()
-			t.Logf("ant beta:worker run stdout:\n%s\nstderr:\n%s", workerOut.String(), workerErr.String())
-			combinedWorker := workerOut.String() + "\n" + workerErr.String()
-			if !becameActive {
-				t.Errorf("COUNTEREXAMPLE: ant beta:worker run did not transition work to active via work-secret-file;\noutput:\n%s", combinedWorker)
-			}
-			if strings.Contains(combinedWorker, "lease lost") || strings.Contains(combinedWorker, "401") || strings.Contains(combinedWorker, "403") || strings.Contains(combinedWorker, "412") || strings.Contains(combinedWorker, "authentication_error") || strings.Contains(combinedWorker, "permission_error") {
-				t.Errorf("COUNTEREXAMPLE: ant beta:worker run with work-secret-file failed:\n%s", combinedWorker)
-			}
-		} else {
-			stopRes := runAnt(t, workDir, app.baseURL, defaultTestKey, nil, "beta:environments:work", "stop", "--environment-id", envID, "--work-id", workID, "--format", "json")
-			if stopRes.ExitCode != 0 {
-				t.Errorf("COUNTEREXAMPLE: work stop failed: rc=%d stderr=%s", stopRes.ExitCode, stopRes.Stderr)
-			}
-		}
-	})
-
-	t.Run("F_go_python_and_ts_official_sdks", func(t *testing.T) {
-		app := newPayloadIntegrationApp(t, newFakeStore("ant-oracle-f"))
-
-		goClient := anthropic.NewClient(option.WithBaseURL(app.baseURL), option.WithAPIKey(defaultTestKey))
-		goModels, err := goClient.Models.List(context.Background(), anthropic.ModelListParams{})
-		if err != nil || len(goModels.Data) == 0 {
-			t.Errorf("COUNTEREXAMPLE: Go SDK models.list failed: err=%v data=%d", err, len(goModels.Data))
-		}
-		goAgent, err := goClient.Beta.Agents.New(context.Background(), anthropic.BetaAgentNewParams{
-			Name:  "GoSDKAgent",
-			Model: anthropic.BetaManagedAgentsModelConfigParams{ID: "default/kimi-k2.5"},
 		})
-		if err != nil || goAgent.ID == "" {
-			t.Errorf("COUNTEREXAMPLE: Go SDK agents.new failed: err=%v", err)
-		}
-		goEnv, err := goClient.Beta.Environments.New(context.Background(), anthropic.BetaEnvironmentNewParams{
-			Name: "GoSDKEnv",
-		})
-		if err != nil || goEnv.ID == "" {
-			t.Errorf("COUNTEREXAMPLE: Go SDK environments.new failed: err=%v", err)
-		}
-		if goAgent != nil && goEnv != nil {
-			goSess, err := goClient.Beta.Sessions.New(context.Background(), anthropic.BetaSessionNewParams{
-				Agent:         anthropic.BetaSessionNewParamsAgentUnion{OfString: anthropic.String(goAgent.ID)},
-				EnvironmentID: goEnv.ID,
-			})
-			if err != nil || goSess.ID == "" {
-				t.Errorf("COUNTEREXAMPLE: Go SDK sessions.new failed: err=%v", err)
+
+		t.Run("python", func(t *testing.T) {
+			pyBin, ok := findPythonExecutable(true)
+			if !ok {
+				t.Skip("python with anthropic SDK not available")
 			}
-		}
-		pyScript := `
-import os, sys, anthropic
+			pyScript := `
+import os, anthropic
 c = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], base_url=os.environ["ANTHROPIC_BASE_URL"])
 models = list(c.models.list())
 assert any(m.id == "default/kimi-k2.5" for m in models), f"missing model in {models}"
@@ -810,20 +892,26 @@ sent = c.beta.sessions.events.send(sess.id, events=[{"type": "user.message", "co
 assert len(sent.data) >= 1
 print("PY_SDK_OK")
 `
-		pyCmd := exec.Command("python3", "-c", pyScript)
-		pyCmd.Env = []string{
-			"PATH=" + os.Getenv("PATH"),
-			"ANTHROPIC_BASE_URL=" + app.baseURL,
-			"ANTHROPIC_API_KEY=" + defaultTestKey,
-		}
-		pyOut, pyErr := pyCmd.CombinedOutput()
-		t.Logf("python sdk output: %s", string(pyOut))
-		if pyErr != nil || !strings.Contains(string(pyOut), "PY_SDK_OK") {
-			t.Errorf("COUNTEREXAMPLE: Python SDK compat failed: err=%v out=%s", pyErr, string(pyOut))
-		}
+			pyCmd := exec.Command(pyBin, "-c", pyScript)
+			pyCmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
+				"ANTHROPIC_BASE_URL=" + app.baseURL,
+				"ANTHROPIC_API_KEY=" + defaultTestKey,
+			}
+			pyOut, pyErr := pyCmd.CombinedOutput()
+			t.Logf("python sdk output: %s", string(pyOut))
+			if pyErr != nil || !strings.Contains(string(pyOut), "PY_SDK_OK") {
+				t.Errorf("COUNTEREXAMPLE: Python SDK compat failed: err=%v out=%s", pyErr, string(pyOut))
+			}
+		})
 
-		tsScript := `
-const Anthropic = require("./js-test/node_modules/@anthropic-ai/sdk").default;
+		t.Run("typescript", func(t *testing.T) {
+			nodeBin, nodePath, ok := resolveNodeAnthropicSDK()
+			if !ok {
+				t.Skip("@anthropic-ai/sdk not available for node")
+			}
+			tsScript := `
+const Anthropic = require("@anthropic-ai/sdk").default;
 (async () => {
   const c = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY, baseURL: process.env.ANTHROPIC_BASE_URL });
   const models = await c.models.list();
@@ -848,16 +936,18 @@ const Anthropic = require("./js-test/node_modules/@anthropic-ai/sdk").default;
   console.log("TS_SDK_OK");
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-		tsCmd := exec.Command("node", "-e", tsScript)
-		tsCmd.Env = []string{
-			"PATH=" + os.Getenv("PATH"),
-			"ANTHROPIC_BASE_URL=" + app.baseURL,
-			"ANTHROPIC_API_KEY=" + defaultTestKey,
-		}
-		tsOut, tsErr := tsCmd.CombinedOutput()
-		t.Logf("ts sdk output: %s", string(tsOut))
-		if tsErr != nil || !strings.Contains(string(tsOut), "TS_SDK_OK") {
-			t.Errorf("COUNTEREXAMPLE: TypeScript SDK compat failed: err=%v out=%s", tsErr, string(tsOut))
-		}
+			tsCmd := exec.Command(nodeBin, "-e", tsScript)
+			tsCmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
+				"NODE_PATH=" + nodePath,
+				"ANTHROPIC_BASE_URL=" + app.baseURL,
+				"ANTHROPIC_API_KEY=" + defaultTestKey,
+			}
+			tsOut, tsErr := tsCmd.CombinedOutput()
+			t.Logf("ts sdk output: %s", string(tsOut))
+			if tsErr != nil || !strings.Contains(string(tsOut), "TS_SDK_OK") {
+				t.Errorf("COUNTEREXAMPLE: TypeScript SDK compat failed: err=%v out=%s", tsErr, string(tsOut))
+			}
+		})
 	})
 }

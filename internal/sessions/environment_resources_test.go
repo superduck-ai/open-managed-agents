@@ -46,16 +46,17 @@ func TestInvalidResourceEnvironmentConfig(t *testing.T) {
 	}
 }
 
-func TestSelfHostedEnvironmentsIssueWorkCredential(t *testing.T) {
+func TestOnlySelfHostedMemoryUsesNewWorkCredential(t *testing.T) {
+	memory := []normalizedSessionResource{{resource: db.SessionResource{ResourceType: sessionresource.MemoryStoreType}}}
 	for _, tc := range []struct {
-		config string
-		want   bool
+		config    string
+		resources []normalizedSessionResource
+		want      bool
 	}{
-		{`{"type":"self_hosted"}`, true},
-		{`{"type":"cloud"}`, false},
-		{`invalid`, false},
+		{`{"type":"self_hosted"}`, memory, true}, {`{"type":"cloud"}`, memory, false},
+		{`{"type":"self_hosted"}`, nil, false}, {`invalid`, memory, false},
 	} {
-		if got := selfHostedWorkCredentialRequired(db.Environment{Config: json.RawMessage(tc.config)}); got != tc.want {
+		if got := selfHostedMemoryCredentialRequired(db.Environment{Config: json.RawMessage(tc.config)}, tc.resources); got != tc.want {
 			t.Fatal("credential issuance scope changed", tc.config, got)
 		}
 	}

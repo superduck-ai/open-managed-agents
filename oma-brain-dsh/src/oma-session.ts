@@ -33,7 +33,14 @@ export function createOmaSession(
     ),
     configureModel: call => configureOmaModel(assignment, provider, call),
     model: assignment.launch.model,
+    modelEffort: assignment.launch.model_effort,
     modelEfforts: (model) => assignment.launch.models?.[model]?.efforts,
+    retainModelEffort: (model, effort) => {
+      const current = assignment.launch.models?.[model];
+      if (!current) return;
+      const efforts = current.efforts ?? [];
+      if (!efforts.includes(effort)) current.efforts = [...efforts, effort];
+    },
     reasoningEffort: reasoningEffortFor(assignment.launch.model_effort, assignment.launch.models?.[assignment.launch.model]?.efforts),
     workDir: assignment.launch.work_dir,
     tools: assignment.launch.tools,

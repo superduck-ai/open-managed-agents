@@ -41,18 +41,5 @@ export function reasoningEffortFor(effort: string | undefined, allowed: readonly
 }
 
 export function configureOmaModel(assignment: Assignment, provider: string, call: LlmCallConfig): LlmCallConfig {
-  return applyModelEffort(
-    { ...call, provider, maxTokens: modelConfig(assignment, call.model)?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS },
-    assignment.launch.model_effort,
-    modelConfig(assignment, call.model)?.efforts,
-  );
-}
-
-export function applyModelEffort(call: LlmCallConfig, effort: string | undefined, allowed: readonly string[] | undefined): LlmCallConfig {
-  const reasoningEffort = reasoningEffortFor(effort, allowed);
-  if (reasoningEffort !== undefined) return { ...call, reasoningEffort };
-  if (call.reasoningEffort === undefined) return call;
-  const rest = { ...call };
-  delete rest.reasoningEffort;
-  return rest;
+  return { ...call, provider, maxTokens: modelConfig(assignment, call.model)?.max_output_tokens ?? DEFAULT_MAX_OUTPUT_TOKENS };
 }

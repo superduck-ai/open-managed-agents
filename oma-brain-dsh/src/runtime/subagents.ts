@@ -1,6 +1,6 @@
 import type { Context } from "@deepseek-ai/cordis";
 import { DshSubagents } from "./dsh-subagents.ts";
-import { applyModelEffort, reasoningEffortFor } from "../model-configs.ts";
+import { reasoningEffortFor } from "../model-configs.ts";
 import { SessionRuntime } from "./session.ts";
 import { MAX_LIVE_SUBAGENT_THREADS, type SubagentBridge, type SubagentThread, type ToolExecutionBridge } from "./contracts.ts";
 
@@ -76,8 +76,9 @@ export class Subagents {
     };
     child = new SessionRuntime(this.parent.ctx, {
       ...config, id: thread.id, model: thread.model, tools: thread.tools,
+      modelEffort: thread.effort,
       reasoningEffort: reasoningEffortFor(thread.effort, config.modelEfforts?.(thread.model)),
-      configureModel: (call) => applyModelEffort(config.configureModel?.(call) ?? call, thread.effort, config.modelEfforts?.(call.model)),
+      configureModel: (call) => config.configureModel?.(call) ?? call,
       toolPermissions: { ...config.toolPermissions },
       refreshSessionContext: config.refreshSessionContext
         ? (signal) => config.refreshSessionContext!(signal, thread.id) : undefined,

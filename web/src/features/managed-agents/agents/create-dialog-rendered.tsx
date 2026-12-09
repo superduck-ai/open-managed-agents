@@ -19,13 +19,20 @@ import {
 } from '../../../shared/ui/command';
 import { Input } from '../../../shared/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../../shared/ui/popover';
+import { RadioGroup, RadioGroupItem } from '../../../shared/ui/radio-group';
 import { Separator } from '../../../shared/ui/separator';
 import { Textarea } from '../../../shared/ui/textarea';
 import { type CreateAgentInput } from '../types';
 import { listMcpTunnels, probeMcpTunnel } from '../../mcp-tunnels/api';
 import { listCreateAgentSkills, loadMcpDirectoryServers } from './create-dialog-api';
 import { type AgentModelOption, selectedSkillReferences, toggleSkill, updateDraftModelID } from './create-dialog-model';
-import { agentModelEffort, modelEffortLabel, updateAgentModelEffort, type AgentEffortLevel } from './model-effort';
+import {
+  agentEffortLevel,
+  agentModelEffort,
+  modelEffortLabel,
+  updateAgentModelEffort,
+  type AgentEffortLevel,
+} from './model-effort';
 import { CreateDialogPicker } from './create-dialog-picker';
 import { CreateDialogToolsEditor } from './create-dialog-tools-editor';
 import { CreatePageSection } from './create-page-section';
@@ -469,10 +476,11 @@ function ModelEffortSection({
         </span>
       </Button>
       {open ? (
-        <div
-          role="listbox"
+        <RadioGroup
           aria-label={msg('managedAgents.agents.modelEffort', 'Thinking effort')}
-          className="px-1 pb-1"
+          value={effort ?? 'default'}
+          onValueChange={(value) => onChange(agentEffortLevel(value) ?? null)}
+          className="gap-0 px-1 pb-1"
         >
           <p className="px-2 py-1.5 text-xs leading-5 text-muted-foreground">
             {msg(
@@ -480,37 +488,34 @@ function ModelEffortSection({
               'How much the model thinks before replying. Lower effort uses fewer tokens.',
             )}
           </p>
-          <ModelEffortOption
+          <ModelEffortChoice
+            value="default"
             label={msg('managedAgents.agents.modelEffort.default', 'Default')}
             selected={!effort}
-            onSelect={() => onChange(null)}
           />
           {levels.map((level) => (
-            <ModelEffortOption
+            <ModelEffortChoice
               key={level}
+              value={level}
               label={modelEffortLabel(msg, level)}
               selected={effort === level}
-              onSelect={() => onChange(level)}
             />
           ))}
-        </div>
+        </RadioGroup>
       ) : null}
     </div>
   );
 }
 
-function ModelEffortOption({ label, selected, onSelect }: { label: string; selected: boolean; onSelect: () => void }) {
+function ModelEffortChoice({ value, label, selected }: { value: string; label: string; selected: boolean }) {
   return (
-    <button
-      type="button"
-      role="option"
-      aria-selected={selected}
-      className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent"
-      onClick={onSelect}
+    <RadioGroupItem
+      value={value}
+      className="aspect-auto h-8 w-full items-center justify-start gap-2 rounded-md border-transparent bg-transparent px-2 text-left text-sm font-normal text-foreground shadow-none after:hidden hover:bg-accent focus-visible:outline-foreground data-checked:border-transparent data-checked:bg-transparent data-checked:text-foreground data-checked:shadow-none dark:bg-transparent dark:data-checked:bg-transparent"
     >
       <Check className={cn('size-4', selected ? 'opacity-100' : 'opacity-0')} aria-hidden />
       <span>{label}</span>
-    </button>
+    </RadioGroupItem>
   );
 }
 

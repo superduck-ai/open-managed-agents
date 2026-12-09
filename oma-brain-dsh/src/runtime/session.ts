@@ -1,4 +1,4 @@
-import { selectedModel } from "../model-configs.ts";
+import { reasoningEffortFor, selectedModel } from "../model-configs.ts";
 import { RetryableInputError } from "./contracts.ts";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 import type { Agent, AgentHandle } from "@deepseek-ai/dsh-agent";
@@ -53,6 +53,12 @@ export class SessionRuntime {
     const agent = this.handle?.agent ?? this.attachedAgent;
     if (!agent) throw new Error("Agent is not initialized");
     return agent;
+  }
+
+  syncModelSelection(): void {
+    this.config.reasoningEffort = reasoningEffortFor(this.config.modelEffort, this.config.modelEfforts?.(this.config.model));
+    const agent = this.handle?.agent ?? this.attachedAgent;
+    if (agent) agent.model.select(selectedModel(this.config));
   }
 
   private async install(agentScope: Context): Promise<void> {
@@ -129,11 +135,14 @@ export class SessionRuntime {
     });
     scope.on("agent/request", async ({ signal }, next) => {
       signal.throwIfAborted();
+      const selectedEffort = (this.handle?.agent ?? this.attachedAgent)?.model.current()?.reasoningEffort;
       if (this.config.refreshSessionContext) {
         const { toolPermissions: permissions } = await this.config.refreshSessionContext(signal);
         for (const name of Object.keys(toolPermissions)) delete toolPermissions[name];
         Object.assign(toolPermissions, permissions);
       }
+      this.syncModelSelection();
+      if (selectedEffort && selectedEffort !== this.config.reasoningEffort) this.config.retainModelEffort?.(this.config.model, selectedEffort);
       await this.flushLog();
       await this.hooks.beforeRequest?.();
       signal.throwIfAborted();
@@ -230,6 +239,14 @@ export class SessionRuntime {
       const message = hooks.messageId === undefined
         ? createUserMessage({ source: { kind: "user" }, content })
         : freezeMessage({ id: MessageId(hooks.messageId), role: "user", source: { kind: "user" }, content });
+      if (this.config.refreshSessionContext) {
+        try {
+          await this.config.refreshSessionContext(this.abort.signal);
+          this.syncModelSelection();
+        } catch (error) {
+          if (this.abort.signal.aborted) throw error;
+        }
+      }
       this.agent.followup(message);
       do { await this.agent.whenIdle(); } while (await this.hooks.waitForChildren?.());
       await this.flushLog();

@@ -238,7 +238,8 @@ export class CcrSession {
     this.modelOverride = model;
     this.config.model = model;
     this.runtime.config.model = model;
-    if (this.runtime.handle) this.agent.model.select(selectedModel(this.runtime.config));
+    this.runtime.syncModelSelection();
+    this.config.reasoningEffort = this.runtime.config.reasoningEffort;
   }
 
   private async openState(setStage: (stage: string) => void): Promise<void> {

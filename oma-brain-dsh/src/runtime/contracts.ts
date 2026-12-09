@@ -109,8 +109,10 @@ export interface SessionRuntimeConfig {
   id: string;
   provider: string;
   model: string;
+  modelEffort?: string;
   reasoningEffort?: ReasoningEffortId;
   modelEfforts?(model: string): readonly string[] | undefined;
+  retainModelEffort?(model: string, effort: string): void;
   workDir: string;
   systemPrompt: string;
   /** Mount root-session services before tool registration. Children share these services. */

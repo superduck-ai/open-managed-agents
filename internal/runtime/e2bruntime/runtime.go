@@ -527,7 +527,13 @@ func resolveNetwork(raw json.RawMessage, work *db.EnvironmentWork, packageHosts 
 		}
 		hosts = append(hosts, mcpAllowedHosts...)
 	}
-	return &e2b.SandboxNetworkOpts{AllowOut: collections.UniqueTrimmedStrings(hosts)}, false, nil
+	hosts = collections.UniqueTrimmedStrings(hosts)
+	for _, host := range hosts {
+		if err := networkpolicy.ValidateBareHostPattern(host); err != nil {
+			return nil, false, fmt.Errorf("invalid E2B AllowOut host: %w", err)
+		}
+	}
+	return &e2b.SandboxNetworkOpts{AllowOut: hosts}, false, nil
 }
 
 func mcpAllowedHostsFromWork(work *db.EnvironmentWork) ([]string, error) {

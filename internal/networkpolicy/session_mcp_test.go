@@ -12,13 +12,12 @@ func TestSessionMCPHostValidation(t *testing.T) {
 	}{
 		{"default denied", `{"type":"limited","allowed_hosts":[]}`, "https://api.example.com/mcp", false},
 		{"package manager does not grant MCP", `{"type":"limited","allowed_hosts":[],"allow_package_managers":true}`, "https://pypi.org/mcp", false},
-		{"port mismatch", `{"type":"limited","allowed_hosts":["api.example.com:8443"]}`, "https://api.example.com/mcp", false},
 		{"wildcard excludes apex", `{"type":"limited","allowed_hosts":["*.example.com"]}`, "https://example.com/mcp", false},
 		{"lookalike host", `{"type":"limited","allowed_hosts":["example.com"]}`, "https://example.com.evil.test/mcp", false},
 		{"normalized host", `{"type":"limited","allowed_hosts":["api.example.com"]}`, "https://API.Example.COM./mcp", true},
 		{"wildcard subdomain", `{"type":"limited","allowed_hosts":["*.example.com"]}`, "https://api.example.com/mcp", true},
-		{"explicit port", `{"type":"limited","allowed_hosts":["api.example.com:8443"]}`, "https://api.example.com:8443/mcp", true},
-		{"HTTP default port", `{"type":"limited","allowed_hosts":["api.example.com:80"]}`, "http://api.example.com/mcp", true},
+		{"bare host custom HTTPS port", `{"type":"limited","allowed_hosts":["api.example.com"]}`, "https://api.example.com:8443/mcp", true},
+		{"bare host HTTP", `{"type":"limited","allowed_hosts":["api.example.com"]}`, "http://api.example.com/mcp", true},
 		{"MCP exception", `{"type":"limited","allowed_hosts":[],"allow_mcp_servers":true}`, "https://api.example.com/mcp", true},
 		{"unrestricted", `{"type":"unrestricted"}`, "https://api.example.com/mcp", true},
 	} {

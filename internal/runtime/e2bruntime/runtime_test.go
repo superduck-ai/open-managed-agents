@@ -331,7 +331,7 @@ func TestResolveLimitedNetworkCanonicalizesExplicitAllowedHosts(t *testing.T) {
 			"type":"cloud",
 			"networking":{
 				"type":"limited",
-				"allowed_hosts":["例子.测试","API.Example.COM.","::ffff:192.0.2.1","*.例子.测试","[2606:4700:4700::1111]:443","Example.com:8443"]
+				"allowed_hosts":["例子.测试","API.Example.COM.","192.0.2.1","*.例子.测试"]
 			}
 		}`),
 	}, nil)
@@ -343,11 +343,38 @@ func TestResolveLimitedNetworkCanonicalizesExplicitAllowedHosts(t *testing.T) {
 		"api.example.com",
 		"192.0.2.1",
 		"*.xn--fsqu00a.xn--0zwm56d",
-		"[2606:4700:4700::1111]:443",
-		"example.com:8443",
 	}
 	if resolution.Network == nil || !reflect.DeepEqual(resolution.Network.AllowOut, want) {
 		t.Fatalf("AllowOut = %#v, want %#v", resolution.Network, want)
+	}
+}
+
+func TestResolveLimitedNetworkRejectsPortAndIPv6AllowedHosts(t *testing.T) {
+	provider := NewProvider(config.E2BConfig{})
+	for _, host := range []string{"example.com:443", "8.8.8.8:443", "2606:4700:4700::1111", "[2606:4700:4700::1111]:443"} {
+		t.Run(host, func(t *testing.T) {
+			_, err := provider.Resolve(db.Environment{
+				ExternalID:       "env_invalid_network_host",
+				WorkspaceUUID:    "00000000-0000-0000-0000-000000000042",
+				Config:           json.RawMessage(`{"type":"cloud","networking":{"type":"limited","allowed_hosts":["` + host + `"]}}`),
+				ResolvedTemplate: "template_test",
+			}, nil)
+			if err == nil {
+				t.Fatal("invalid allowed_hosts entry was accepted")
+			}
+		})
+	}
+}
+
+func TestResolveNetworkRejectsInvalidExpandedPackageHost(t *testing.T) {
+	raw := json.RawMessage(`{"type":"cloud","networking":{"type":"limited","allowed_hosts":[],"allow_package_managers":true}}`)
+	for _, host := range []string{"registry.example.com:443", "2606:4700:4700::1111"} {
+		t.Run(host, func(t *testing.T) {
+			_, _, err := resolveNetwork(raw, nil, []string{host})
+			if err == nil {
+				t.Fatal("invalid expanded package host was passed to E2B AllowOut")
+			}
+		})
 	}
 }
 

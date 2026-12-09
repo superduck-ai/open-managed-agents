@@ -578,7 +578,7 @@ The following example creates an environment with `limited` networking:
 
 When using `limited` networking:
 
-* `allowed_hosts` specifies hosts the sandbox can reach. It accepts hostnames, IP addresses, and wildcard patterns (such as `*.example.com`), optionally with a port (such as `api.example.com:443`). Do not include a URL scheme or path. A wildcard does not match the root domain itself.
+* `allowed_hosts` specifies hosts the sandbox can reach. Each entry must be a bare hostname (such as `api.example.com`), a wildcard pattern (such as `*.example.com`), or a bare IPv4 address (such as `192.0.2.1`). Do not include a URL scheme, port, path, or IPv6 address. A wildcard does not match the root domain itself.
 * `allow_mcp_servers` allows outbound access to MCP server endpoints configured on the agent, beyond those listed in the `allowed_hosts` array. Defaults to `false`; in that case, session creation fails if an MCP server is outside the allowed list.
 * `allow_package_managers` allows outbound access to public package registries (such as PyPI and npm) beyond those listed in the `allowed_hosts` array. Defaults to `false`.
 

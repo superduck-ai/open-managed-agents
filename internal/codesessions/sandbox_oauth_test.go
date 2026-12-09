@@ -35,7 +35,7 @@ func TestSandboxOAuthMatchesConfiguredClient(t *testing.T) {
 	}{
 		{"唯一客户端", []vaults.EnvOAuthProviderSnapshot{provider}, "workspace", true},
 		{"通配域名", []vaults.EnvOAuthProviderSnapshot{wildcard}, "workspace", true},
-		{"允许端口", []vaults.EnvOAuthProviderSnapshot{withPort}, "workspace", true},
+		{"拒绝端口", []vaults.EnvOAuthProviderSnapshot{withPort}, "workspace", false},
 		{"已停用客户端", []vaults.EnvOAuthProviderSnapshot{disabled}, "workspace", false},
 		{"没有客户端", nil, "workspace", false},
 		{"多个客户端", []vaults.EnvOAuthProviderSnapshot{provider, provider}, "workspace", false},

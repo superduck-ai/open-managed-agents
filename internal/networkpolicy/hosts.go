@@ -10,7 +10,7 @@ import (
 	"golang.org/x/net/idna"
 )
 
-var errAllowedHost = errors.New("config.networking.allowed_hosts entries must be hostnames without URL schemes")
+var errAllowedHost = errors.New("config.networking.allowed_hosts entries must be bare hostnames, wildcard patterns, or IPv4 addresses without URL scheme, port, path, or IPv6")
 
 // lookupProfile 使用与浏览器兼容的 IDNA lookup 映射；后续再由 vendored 的
 // Kubernetes RFC 1123 validator（dns1123.go）检查 DNS 语法与长度。
@@ -19,29 +19,27 @@ var lookupProfile = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.CheckHyp
 // allowedHost 是已经校验并归一化的 Environment allowlist 条目。
 type allowedHost struct {
 	host     string
-	port     string
 	wildcard bool
 }
 
 // pattern 返回 Sandbox provider 使用的 canonical host pattern。
 func (h allowedHost) pattern() string {
-	host := h.host
 	if h.wildcard {
-		host = "*." + host
+		return "*." + h.host
 	}
-	if h.port == "" {
-		return host
-	}
-	if strings.Contains(host, ":") {
-		return net.JoinHostPort(host, h.port)
-	}
-	return host + ":" + h.port
+	return h.host
 }
 
-// ValidateAllowedHost 校验公开的 allowed_hosts 合同。IP 解析、IDNA 映射与
-// host/port 拆分先执行，DNS 语法再交给 Ingress 同款 Kubernetes validator
-// （vendored 于 dns1123.go）。
+// ValidateAllowedHost 校验公开的 allowed_hosts 合同。
 func ValidateAllowedHost(entry string) error {
+	_, err := parseAllowedHost(entry)
+	return err
+}
+
+// ValidateBareHostPattern reuses the public allowlist grammar at provider
+// boundaries so internal package/MCP host expansion cannot smuggle ports or
+// IPv6 literals into E2B AllowOut.
+func ValidateBareHostPattern(entry string) error {
 	_, err := parseAllowedHost(entry)
 	return err
 }
@@ -61,21 +59,25 @@ func AllowsHost(allowedHosts []string, host string, port string) (bool, error) {
 	if !validAllowedPort(port) {
 		return false, nil
 	}
-	return newHostMatcher(entries).match(normalized, port), nil
+	return newHostMatcher(entries).match(normalized), nil
 }
 
 func parseAllowedHost(entry string) (allowedHost, error) {
-	if strings.Contains(entry, "://") || strings.Contains(entry, "/") {
+	if entry == "" || entry != strings.TrimSpace(entry) ||
+		strings.Contains(entry, "://") || strings.Contains(entry, "/") {
 		return allowedHost{}, errAllowedHost
 	}
-	host, port, err := splitAllowedHost(entry)
-	if err != nil || !validAllowedPort(port) {
+	if addr, err := netip.ParseAddr(entry); err == nil {
+		if addr.Zone() != "" || addr.Is6() {
+			return allowedHost{}, errAllowedHost
+		}
+		return allowedHost{host: addr.Unmap().String()}, nil
+	}
+	if strings.HasPrefix(entry, "[") || strings.Contains(entry, ":") {
 		return allowedHost{}, errAllowedHost
 	}
-	wildcard := strings.HasPrefix(host, "*.")
-	if wildcard {
-		host = strings.TrimPrefix(host, "*.")
-	}
+	wildcard := strings.HasPrefix(entry, "*.")
+	host := strings.TrimPrefix(entry, "*.")
 	if strings.Contains(host, "*") {
 		return allowedHost{}, errAllowedHost
 	}
@@ -89,41 +91,7 @@ func parseAllowedHost(entry string) (allowedHost, error) {
 	if wildcard && len(isWildcardDNS1123Subdomain("*."+normalized)) != 0 {
 		return allowedHost{}, errAllowedHost
 	}
-	return allowedHost{host: normalized, port: port, wildcard: wildcard}, nil
-}
-
-func splitAllowedHost(entry string) (string, string, error) {
-	if entry == "" || entry != strings.TrimSpace(entry) {
-		return "", "", errAllowedHost
-	}
-	if addr, err := netip.ParseAddr(entry); err == nil {
-		if addr.Zone() != "" {
-			return "", "", errAllowedHost
-		}
-		return addr.Unmap().String(), "", nil
-	}
-	if strings.HasPrefix(entry, "[") {
-		host, port, err := net.SplitHostPort(entry)
-		if err != nil {
-			return "", "", err
-		}
-		addr, err := netip.ParseAddr(host)
-		if err != nil || addr.Zone() != "" {
-			return "", "", errAllowedHost
-		}
-		return addr.Unmap().String(), port, nil
-	}
-	if strings.Count(entry, ":") == 1 {
-		host, port, err := net.SplitHostPort(entry)
-		if err != nil {
-			return "", "", err
-		}
-		return host, port, nil
-	}
-	if strings.Contains(entry, ":") {
-		return "", "", errAllowedHost
-	}
-	return entry, "", nil
+	return allowedHost{host: normalized, wildcard: wildcard}, nil
 }
 
 func validAllowedPort(port string) bool {
@@ -158,33 +126,14 @@ func NormalizeHost(raw string) (string, error) {
 	return ascii, nil
 }
 
-// hostMatcher 是按 DNS label 倒序存储的 trie。例如 api.example.com 的路径是
-// root → com → example → api，这样遍历到 example 节点时即可判断
-// *.example.com。索引只在 newHostMatcher 构造阶段写入，构造完成后可供多个
-// goroutine 并发读取。
+// hostMatcher 是按 DNS label 倒序存储的 trie。allowlist 只表达 host 和
+// wildcard，不保存端口维度；端口合法性由调用方目标校验负责。
 type hostMatcher struct {
 	root *hostMatcherNode
 }
 
-// 每个节点的 children map 只表达下一层域名 label，保留完整的父子路径；不能按
-// 整棵树的深度共用 map，否则 example.com 与 example.org 下的同名子节点会冲突。
-// rules 只存在于一条规则的终止节点：key 为空表示任意有效端口，非空 key 表示
-// 指定端口；value 分开标记 apex exact 与子域 wildcard，避免二者借用彼此的端口。
-// 例如 example.com:443、*.example.com:8443、api.example.com:9443 会编译为：
-//
-//	root
-//	└── children["com"]
-//	    └── children["example"]
-//	        ├── rules["443"]  = exact
-//	        ├── rules["8443"] = wildcard
-//	        └── children["api"]
-//	            └── rules["9443"] = exact
 type hostMatcherNode struct {
 	children map[string]*hostMatcherNode
-	rules    map[string]hostMatchRule
-}
-
-type hostMatchRule struct {
 	exact    bool
 	wildcard bool
 }
@@ -197,7 +146,7 @@ func newHostMatcher(entries []allowedHost) hostMatcher {
 	return matcher
 }
 
-func (m hostMatcher) match(host string, port string) bool {
+func (m hostMatcher) match(host string) bool {
 	node := m.root
 	if node == nil {
 		return false
@@ -209,14 +158,11 @@ func (m hostMatcher) match(host string, port string) bool {
 			return false
 		}
 		node = next
-		// 仍有 label 未消费时，当前节点只允许匹配 wildcard；因此
-		// *.example.com 可以匹配 api.example.com，但不会匹配 apex example.com。
-		if index > 0 && node.matchesWildcard(port) {
+		if index > 0 && node.wildcard {
 			return true
 		}
 	}
-	// 所有 label 都已消费，只有终止节点的 exact 规则可以匹配 apex。
-	return node.matchesExact(port)
+	return node.exact
 }
 
 func newHostMatcherNode() *hostMatcherNode {
@@ -235,24 +181,11 @@ func (m hostMatcher) add(entry allowedHost) {
 		}
 		node = next
 	}
-	if node.rules == nil {
-		node.rules = map[string]hostMatchRule{}
-	}
-	rule := node.rules[entry.port]
 	if entry.wildcard {
-		rule.wildcard = true
+		node.wildcard = true
 	} else {
-		rule.exact = true
+		node.exact = true
 	}
-	node.rules[entry.port] = rule
-}
-
-func (n *hostMatcherNode) matchesExact(port string) bool {
-	return n.rules[""].exact || n.rules[port].exact
-}
-
-func (n *hostMatcherNode) matchesWildcard(port string) bool {
-	return n.rules[""].wildcard || n.rules[port].wildcard
 }
 
 func MCPHostKey(raw string) (string, error) {

@@ -147,11 +147,10 @@ func TestAuthorizeHTTPSWildcardDoesNotMatchSibling(t *testing.T) {
 	}
 }
 
-func TestAuthorizeHTTPEntryWithNon443PortIsInert(t *testing.T) {
-	fixture := rawPolicyFixture{Config: limitedConfig(t, `{"type":"limited","allowed_hosts":["example.com:8443"],"allow_mcp_servers":false,"allow_package_managers":false}`)}
-	decision := authorizeHTTPSFixture(t, fixture, "example.com:443")
-	if decision.Allow {
-		t.Fatal("entry with non-443 port must be inert for the 443-only proxy")
+func TestParsePolicyRejectsPortQualifiedAllowedHost(t *testing.T) {
+	_, err := ParsePolicy(limitedConfig(t, `{"type":"limited","allowed_hosts":["example.com:8443"],"allow_mcp_servers":false,"allow_package_managers":false}`), nil)
+	if err == nil {
+		t.Fatal("port-qualified allowed_hosts entry was accepted")
 	}
 }
 
@@ -247,19 +246,13 @@ func TestParseMCPProxyPolicyRejectsDuplicateServerNames(t *testing.T) {
 	}
 }
 
-func TestAuthorizeMCPURLDeniesDifferentActualPort(t *testing.T) {
-	for _, target := range []string{
-		"http://api.example.com/mcp",
-		"https://api.example.com:8443/mcp",
-	} {
-		fixture := rawPolicyFixture{
-			Config:        limitedConfig(t, `{"type":"limited","allowed_hosts":["api.example.com:443"],"allow_mcp_servers":false,"allow_package_managers":false}`),
-			AgentSnapshot: snapshotWithMCP(t, target),
-		}
-		decision := authorizeMCPURLFixture(t, fixture, target)
-		if decision.Allow || decision.Reason != ReasonHostNotAllowed {
-			t.Fatalf("target %q decision = %+v, want actual-port denial", target, decision)
-		}
+func TestParseMCPProxyPolicyRejectsPortQualifiedAllowedHost(t *testing.T) {
+	_, err := ParseMCPProxyPolicy(
+		[]byte(`{"type":"cloud","networking":{"type":"limited","allowed_hosts":["api.example.com:443"]}}`),
+		[]byte(`{"mcp_servers":[{"name":"peer","type":"url","url":"https://api.example.com/mcp"}]}`),
+	)
+	if err == nil {
+		t.Fatal("port-qualified allowed_hosts entry was accepted")
 	}
 }
 
@@ -330,11 +323,10 @@ func TestAuthorizeHTTPSAllowsPublicIPv6WhenUnrestricted(t *testing.T) {
 	}
 }
 
-func TestAuthorizeHTTPSAllowsExplicitIPv6Host(t *testing.T) {
-	fixture := rawPolicyFixture{Config: limitedConfig(t, `{"type":"limited","allowed_hosts":["2606:4700:4700::1111"],"allow_mcp_servers":false,"allow_package_managers":false}`)}
-	decision := authorizeHTTPSFixture(t, fixture, "[2606:4700:4700::1111]:443")
-	if !decision.Allow || decision.Reason != ReasonExplicitHost {
-		t.Fatalf("expected explicit IPv6 allow, got %+v", decision)
+func TestParsePolicyRejectsIPv6AllowedHost(t *testing.T) {
+	_, err := ParsePolicy(limitedConfig(t, `{"type":"limited","allowed_hosts":["2606:4700:4700::1111"],"allow_mcp_servers":false,"allow_package_managers":false}`), nil)
+	if err == nil {
+		t.Fatal("IPv6 allowed_hosts entry was accepted")
 	}
 }
 
@@ -355,8 +347,8 @@ func TestAuthorizeHTTPSAllowsCommonHyphenatedEdgeHostname(t *testing.T) {
 	}
 }
 
-func TestAuthorizeHTTPSAllowsEntryWith443Port(t *testing.T) {
-	fixture := rawPolicyFixture{Config: limitedConfig(t, `{"type":"limited","allowed_hosts":["api.example.com:443"],"allow_mcp_servers":false,"allow_package_managers":false}`)}
+func TestAuthorizeHTTPSAllowsBareHostEntry(t *testing.T) {
+	fixture := rawPolicyFixture{Config: limitedConfig(t, `{"type":"limited","allowed_hosts":["api.example.com"],"allow_mcp_servers":false,"allow_package_managers":false}`)}
 	decision := authorizeHTTPSFixture(t, fixture, "api.example.com:443")
 	if !decision.Allow {
 		t.Fatalf("expected allow, got deny with reason %q", decision.Reason)
@@ -382,8 +374,8 @@ func TestAuthorizeMCPURLAllowsActualHTTPAndCustomHTTPSPorts(t *testing.T) {
 		target      string
 		allowedHost string
 	}{
-		{target: "http://api.example.com/mcp", allowedHost: "api.example.com:80"},
-		{target: "https://api.example.com:8443/mcp", allowedHost: "api.example.com:8443"},
+		{target: "http://api.example.com/mcp", allowedHost: "api.example.com"},
+		{target: "https://api.example.com:8443/mcp", allowedHost: "api.example.com"},
 	} {
 		fixture := rawPolicyFixture{
 			Config:        limitedConfig(t, `{"type":"limited","allowed_hosts":["`+test.allowedHost+`"],"allow_mcp_servers":false,"allow_package_managers":false}`),

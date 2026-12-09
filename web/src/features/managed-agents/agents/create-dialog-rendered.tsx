@@ -1,6 +1,6 @@
 import { documentationHref } from '../../../shared/documentation';
 import { useQuery } from '@tanstack/react-query';
-import { Check, ChevronDown, ExternalLink, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, ExternalLink, X } from 'lucide-react';
 import { useContext, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { AuthContext } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
@@ -25,6 +25,7 @@ import { type CreateAgentInput } from '../types';
 import { listMcpTunnels, probeMcpTunnel } from '../../mcp-tunnels/api';
 import { listCreateAgentSkills, loadMcpDirectoryServers } from './create-dialog-api';
 import { type AgentModelOption, selectedSkillReferences, toggleSkill, updateDraftModelID } from './create-dialog-model';
+import { agentModelEffort, modelEffortLabel, updateAgentModelEffort, type AgentEffortLevel } from './model-effort';
 import { CreateDialogPicker } from './create-dialog-picker';
 import { CreateDialogToolsEditor } from './create-dialog-tools-editor';
 import { CreatePageSection } from './create-page-section';
@@ -139,9 +140,9 @@ export function AgentConfigRenderedEditor({
             <span>{msg('managedAgents.common.model', 'Model')}</span>
             <ModelPicker
               compact={compact === true}
+              model={draft.model}
               options={modelOptions}
-              value={typeof draft.model === 'string' ? draft.model : draft.model.id}
-              onChange={(id) => onChange({ ...draft, model: updateDraftModelID(draft.model, id) })}
+              onChange={(model) => onChange({ ...draft, model })}
             />
           </label>
           <label className="grid gap-2 text-sm font-medium">
@@ -346,22 +347,30 @@ function CreateDialogSection({
 
 function ModelPicker({
   options,
-  value,
+  model,
   compact,
   onChange,
 }: {
   options: AgentModelOption[];
   compact: boolean;
-  value: string;
-  onChange: (id: string) => void;
+  model: CreateAgentInput['model'];
+  onChange: (model: CreateAgentInput['model']) => void;
 }) {
   const { msg } = useI18n();
   const [open, setOpen] = useState(false);
+  const value = typeof model === 'string' ? model : model.id;
+  const effort = agentModelEffort(model);
   const normalizedOptions = useMemo(
     () => (options.some((option) => option.id === value) ? options : [{ id: value, displayName: value }, ...options]),
     [options, value],
   );
   const selected = normalizedOptions.find((option) => option.id === value);
+  const effortLevels = selected?.efforts ?? [];
+  const effortSuffix = effort
+    ? msg('managedAgents.agents.modelEffort.current', 'Thinking effort: {level}', {
+        level: modelEffortLabel(msg, effort),
+      })
+    : '';
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
@@ -379,7 +388,10 @@ function ModelPicker({
           />
         }
       >
-        <span className="truncate">{selected?.displayName || value}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate">{selected?.displayName || value}</span>
+          {effortSuffix ? <span className="shrink-0 text-muted-foreground">{effortSuffix}</span> : null}
+        </span>
         <ChevronDown className="size-4 text-muted-foreground" aria-hidden />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-[min(520px,calc(100vw-2rem))] gap-0 p-0">
@@ -396,7 +408,9 @@ function ModelPicker({
                   key={option.id}
                   value={`${option.displayName} ${option.id}`}
                   onSelect={() => {
-                    onChange(option.id);
+                    const next = updateDraftModelID(model, option.id);
+                    const kept = agentModelEffort(next);
+                    onChange(kept && option.efforts?.includes(kept) ? next : updateAgentModelEffort(next, null));
                     setOpen(false);
                   }}
                 >
@@ -412,8 +426,91 @@ function ModelPicker({
             </CommandGroup>
           </CommandList>
         </Command>
+        {effortLevels.length ? (
+          <>
+            <Separator />
+            <ModelEffortSection
+              effort={effort}
+              levels={effortLevels}
+              onChange={(next) => onChange(updateAgentModelEffort(model, next))}
+            />
+          </>
+        ) : null}
       </PopoverContent>
     </Popover>
+  );
+}
+
+function ModelEffortSection({
+  effort,
+  levels,
+  onChange,
+}: {
+  effort: AgentEffortLevel | undefined;
+  levels: readonly AgentEffortLevel[];
+  onChange: (effort: AgentEffortLevel | null) => void;
+}) {
+  const { msg } = useI18n();
+  const [open, setOpen] = useState(false);
+  const current = effort ? modelEffortLabel(msg, effort) : msg('managedAgents.agents.modelEffort.default', 'Default');
+  return (
+    <div className="p-1">
+      <Button
+        type="button"
+        variant="ghost"
+        aria-expanded={open}
+        className="h-9 w-full justify-between px-2 font-normal"
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span>{msg('managedAgents.agents.modelEffort', 'Thinking effort')}</span>
+        <span className="ml-auto flex items-center gap-1 text-muted-foreground">
+          {current}
+          <ChevronRight className={cn('size-4 transition-transform', open && 'rotate-90')} aria-hidden />
+        </span>
+      </Button>
+      {open ? (
+        <div
+          role="listbox"
+          aria-label={msg('managedAgents.agents.modelEffort', 'Thinking effort')}
+          className="px-1 pb-1"
+        >
+          <p className="px-2 py-1.5 text-xs leading-5 text-muted-foreground">
+            {msg(
+              'managedAgents.agents.modelEffort.hint',
+              'How much the model thinks before replying. Lower effort uses fewer tokens.',
+            )}
+          </p>
+          <ModelEffortOption
+            label={msg('managedAgents.agents.modelEffort.default', 'Default')}
+            selected={!effort}
+            onSelect={() => onChange(null)}
+          />
+          {levels.map((level) => (
+            <ModelEffortOption
+              key={level}
+              label={modelEffortLabel(msg, level)}
+              selected={effort === level}
+              onSelect={() => onChange(level)}
+            />
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ModelEffortOption({ label, selected, onSelect }: { label: string; selected: boolean; onSelect: () => void }) {
+  return (
+    <button
+      type="button"
+      role="option"
+      aria-selected={selected}
+      className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent"
+      onClick={onSelect}
+    >
+      <Check className={cn('size-4', selected ? 'opacity-100' : 'opacity-0')} aria-hidden />
+      <span>{label}</span>
+    </button>
   );
 }
 

@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { multiagentSchema } from './subagents-model';
 export { selectedSubagentReferences, toggleSubagent } from './subagents-model';
 import { type AgentModelInput, type AgentSkillInput, type CreateAgentInput } from '../types';
+import { agentEffortSchema, type AgentEffortLevel, normalizeAgentModel } from './model-effort';
 import { cloneJsonValue, toRecord } from '../utils';
 import {
   isHTTPMCPServerURL,
@@ -23,6 +24,7 @@ export type EditablePermission = Exclude<ToolPermissionState, 'custom'>;
 export type AgentModelOption = {
   id: string;
   displayName: string;
+  efforts?: AgentEffortLevel[];
 };
 
 export type AgentSkillOption = {
@@ -51,6 +53,7 @@ const modelSchema = z.union([
     .object({
       id: z.string().trim().min(1, 'Model id is required.'),
       speed: z.enum(['standard', 'fast']).optional(),
+      effort: agentEffortSchema.nullish(),
     })
     .strict(),
 ]);
@@ -273,7 +276,7 @@ export function normalizeCreateAgentDraft(input: CreateAgentInput): CreateAgentI
     ...parsed,
     name: parsed.name.trim(),
     description: nullableString(parsed.description),
-    model: normalizeDraftModel(parsed.model),
+    model: normalizeAgentModel(parsed.model),
     system: nullableString(parsed.system),
     mcp_servers: cloneJsonValue(parsed.mcp_servers),
     tools: parsed.tools.map(withAskUserQuestionDisabledByDefault),
@@ -539,10 +542,6 @@ function validateMcpServerInput(draft: CreateAgentInput, name: string, url: stri
     errors.form = 'limit';
   }
   return errors;
-}
-
-function normalizeDraftModel(model: AgentModelInput): AgentModelInput {
-  return typeof model === 'string' ? model : { id: model.id, ...(model.speed ? { speed: model.speed } : {}) };
 }
 
 function nullableString(value: string | null | undefined) {

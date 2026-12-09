@@ -13,6 +13,7 @@ type modelResponse struct {
 	ID             string    `json:"id"`
 	DisplayName    string    `json:"display_name"`
 	CreatedAt      string    `json:"created_at"`
+	APIBackend     string    `json:"api_backend"`
 	MaxInputTokens *int      `json:"max_input_tokens"`
 	MaxTokens      *int      `json:"max_tokens"`
 	Capabilities   *struct{} `json:"capabilities"`
@@ -42,5 +43,6 @@ func newModelResponse(selected llmproviders.CatalogModel) modelResponse {
 		ID:          modelID,
 		DisplayName: name,
 		CreatedAt:   unknownModelCreatedAt,
+		APIBackend:  selected.Provider.APIBackend,
 	}
 }

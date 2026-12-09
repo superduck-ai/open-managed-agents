@@ -1,3 +1,4 @@
+import { selectedModel } from "../model-configs.ts";
 import { RetryableInputError } from "./contracts.ts";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 import type { Agent, AgentHandle } from "@deepseek-ai/dsh-agent";
@@ -151,14 +152,14 @@ export class SessionRuntime {
 
   async attach(agent: Agent): Promise<void> {
     this.attachedAgent = agent;
-    agent.model.select({ provider: this.config.provider, model: this.config.model });
+    agent.model.select(selectedModel(this.config));
     await this.install(agent.ctx);
     await this.hooks.onOpen?.(agent.session);
   }
 
   async open(): Promise<void> {
     const options = {
-      agentOptions: { provider: this.config.provider, model: this.config.model },
+      agentOptions: selectedModel(this.config),
       setup: (scope: Context) => this.install(scope),
       parentAgent: this.parent?.agent,
       signal: this.abort.signal,

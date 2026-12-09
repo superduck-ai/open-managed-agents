@@ -22,7 +22,9 @@ export type LLMModel = {
   input_modalities?: InputModality[];
 };
 
-export type ModelCapability = Pick<LLMModel, 'id' | 'context_window' | 'max_output_tokens' | 'input_modalities'>;
+export type ModelCapability = Pick<LLMModel, 'id' | 'context_window' | 'max_output_tokens' | 'input_modalities'> & {
+  efforts?: Partial<Record<APIBackend, Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>>>;
+};
 
 export type LLMProvider = {
   api_backend: APIBackend;

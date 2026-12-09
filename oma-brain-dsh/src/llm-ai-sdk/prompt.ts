@@ -5,6 +5,7 @@ import type { JSONSchema7, LanguageModelV4CallOptions, LanguageModelV4Message, L
 import {
   LlmError, attributionHeaders, requiredImageOffload, IMAGE_OFFLOAD_REQUIRED_CODE, type AssistantMessage, type ContentBlock, type GenerateOptions, type ToolResultMessage,
 } from "@deepseek-ai/dsh-llm";
+import { isModelEffort } from "../model-configs.ts";
 import type { AiSdkRoute } from "./route.ts";
 
 type AssistantPart = Extract<LanguageModelV4Message, { role: "assistant" }>["content"][number];
@@ -54,8 +55,23 @@ export async function callOptions(options: GenerateOptions, route: AiSdkRoute, a
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(options.stop?.length ? { stopSequences: options.stop } : {}),
     ...(options.signal ? { abortSignal: options.signal } : {}),
-    ...(route.providerOptions ? { providerOptions: route.providerOptions } : {}),
+    ...providerOptionsFor(options, route),
+    ...messageReasoning(options, route),
   };
+}
+
+function providerOptionsFor(options: GenerateOptions, route: AiSdkRoute): Pick<LanguageModelV4CallOptions, "providerOptions"> {
+  const effort = options.reasoningEffort;
+  if (route.replayFormat !== "oma-messages-v1" || !isModelEffort(effort)) {
+    return route.providerOptions ? { providerOptions: route.providerOptions } : {};
+  }
+  return { providerOptions: { ...route.providerOptions, anthropic: { ...route.providerOptions?.anthropic, effort } } };
+}
+
+function messageReasoning(options: GenerateOptions, route: AiSdkRoute): Pick<LanguageModelV4CallOptions, "reasoning"> {
+  const effort = options.reasoningEffort;
+  if (route.replayFormat === "oma-messages-v1" || !isModelEffort(effort)) return {};
+  return { reasoning: effort };
 }
 
 async function prompt(options: GenerateOptions, route: AiSdkRoute, versions: Map<string, RequestImageAttachment>): Promise<LanguageModelV4Prompt> {

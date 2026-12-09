@@ -44,7 +44,7 @@ func TestSessionContextFromCodeSessionUsesStoredConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if context["cwd"] != "/workspace/repo" || context["model"] != "claude-opus-4-8" {
+	if context["cwd"] != "/workspace/repo" || context["model"] != "claude-opus-4-8" || context["model_effort"] != nil {
 		t.Fatalf("unexpected base context: %#v", context)
 	}
 	if context["custom_system_prompt"] != "You are Codex." || context["append_system_prompt"] != "Use MCP when useful." {
@@ -61,6 +61,17 @@ func TestSessionContextFromCodeSessionUsesStoredConfig(t *testing.T) {
 	notion := servers["notion"].(map[string]any)
 	if notion["type"] != "http" || notion["url"] != "https://mcp.notion.com/mcp" {
 		t.Fatalf("unexpected mcp config: %#v", mcpConfig)
+	}
+}
+
+func TestSessionContextPublishesModelEffort(t *testing.T) {
+	record := db.CodeSession{
+		Model:    "claude-sonnet-4-6",
+		Metadata: json.RawMessage(`{"config":{"model":"claude-sonnet-4-6","model_effort":"low"}}`),
+	}
+	context, err := sessionContextFromCodeSession(record, MCPRuntimeIdentity{}, config.Config{}, builtinToolCatalog{})
+	if err != nil || context["model_effort"] != "low" {
+		t.Fatalf("model effort = %#v %v", context["model_effort"], err)
 	}
 }
 

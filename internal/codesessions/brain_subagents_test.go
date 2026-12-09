@@ -77,6 +77,19 @@ func TestRuntimeSubagentsDefinitionAndEmptyTools(t *testing.T) {
 	}
 }
 
+func TestRuntimeSubagentKeepsModelEffort(t *testing.T) {
+	for _, model := range []string{`{"id":"child-model","effort":"max"}`, `{"id":"child-model","effort":{"type":"max"}}`} {
+		var snapshot runtimeAgentSnapshot
+		if err := json.Unmarshal([]byte(`{"name":"reader","model":`+model+`}`), &snapshot); err != nil {
+			t.Fatal(err)
+		}
+		definition, err := runtimeSubagentDefinition(snapshot, builtinToolCatalog{})
+		if err != nil || definition.Model != "child-model" || definition.Effort != "max" {
+			t.Fatalf("effort = %+v %v", definition, err)
+		}
+	}
+}
+
 func TestRuntimeCMASubagents(t *testing.T) {
 	for _, tc := range []struct {
 		config   string

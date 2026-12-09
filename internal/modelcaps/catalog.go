@@ -12,10 +12,19 @@ import (
 
 const maxSafeInteger = 9007199254740991
 
+var effortLevels = []string{"low", "medium", "high", "xhigh", "max"}
+
+type BackendEfforts struct {
+	Messages        []string `json:"messages,omitempty"`
+	ChatCompletions []string `json:"chat_completions,omitempty"`
+	Responses       []string `json:"responses,omitempty"`
+}
+
 type Capabilities struct {
-	ContextWindow   *int     `json:"context_window,omitzero"`
-	MaxOutputTokens *int     `json:"max_output_tokens,omitzero"`
-	InputModalities []string `json:"input_modalities,omitempty"`
+	ContextWindow   *int            `json:"context_window,omitzero"`
+	MaxOutputTokens *int            `json:"max_output_tokens,omitzero"`
+	InputModalities []string        `json:"input_modalities,omitempty"`
+	Efforts         *BackendEfforts `json:"efforts,omitempty"`
 }
 
 type Model struct {
@@ -60,9 +69,18 @@ func rejectNullCapabilities(data []byte) error {
 		return fmt.Errorf("decode model capabilities: %w", err)
 	}
 	for index, fields := range raw.Models {
-		for _, name := range []string{"context_window", "max_output_tokens", "input_modalities"} {
-			if value, ok := fields[name]; ok && value.Kind() == 'n' {
+		for _, name := range []string{"context_window", "max_output_tokens", "input_modalities", "efforts"} {
+			value, ok := fields[name]
+			if !ok {
+				continue
+			}
+			if value.Kind() == 'n' {
 				return fmt.Errorf("model capabilities models[%d]: %s must not be null", index, name)
+			}
+			if name == "efforts" {
+				if err := rejectNullEffortLevels(index, value); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -84,6 +102,9 @@ func validateModel(model Model) error {
 	if model.MaxOutputTokens != nil && *model.MaxOutputTokens >= *model.ContextWindow {
 		return errors.New("max_output_tokens must be less than context_window")
 	}
+	if err := validateEfforts(model.Efforts); err != nil {
+		return err
+	}
 	if model.InputModalities == nil {
 		return nil
 	}
@@ -96,4 +117,66 @@ func validateModel(model Model) error {
 		}
 	}
 	return nil
+}
+
+func rejectNullEffortLevels(index int, value jsontext.Value) error {
+	var fields map[string]jsontext.Value
+	if err := json.Unmarshal(value, &fields); err != nil {
+		return fmt.Errorf("model capabilities models[%d]: efforts must list backends", index)
+	}
+	for _, name := range []string{"messages", "chat_completions", "responses"} {
+		level, ok := fields[name]
+		if ok && level.Kind() == 'n' {
+			return fmt.Errorf("model capabilities models[%d]: efforts.%s must not be null", index, name)
+		}
+	}
+	return nil
+}
+
+func validateEfforts(efforts *BackendEfforts) error {
+	if efforts == nil {
+		return nil
+	}
+	listed := 0
+	for _, levels := range [][]string{efforts.Messages, efforts.ChatCompletions, efforts.Responses} {
+		if levels == nil {
+			continue
+		}
+		listed++
+		if err := validateEffortLevels(levels); err != nil {
+			return err
+		}
+	}
+	if listed == 0 {
+		return errors.New("efforts must list at least one backend")
+	}
+	return nil
+}
+
+func validateEffortLevels(efforts []string) error {
+	if len(efforts) == 0 || len(efforts) > len(effortLevels) {
+		return errors.New("efforts must be a nonempty subset of low, medium, high, xhigh, max")
+	}
+	for index, level := range efforts {
+		if !slices.Contains(effortLevels, level) || slices.Contains(efforts[:index], level) {
+			return errors.New("efforts must be a nonempty subset of low, medium, high, xhigh, max")
+		}
+	}
+	return nil
+}
+
+func (c Capabilities) EffortsFor(backend string) []string {
+	if c.Efforts == nil {
+		return nil
+	}
+	switch backend {
+	case "messages":
+		return c.Efforts.Messages
+	case "chat_completions":
+		return c.Efforts.ChatCompletions
+	case "responses":
+		return c.Efforts.Responses
+	default:
+		return nil
+	}
 }

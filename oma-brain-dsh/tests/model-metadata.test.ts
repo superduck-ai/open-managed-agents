@@ -13,7 +13,9 @@ test("unconfigured model limits use the unified catalog defaults", async () => {
   api.assignments.set(task.session_id, task);
   const config = omaModelOptions(api);
   const adapter = new AiSdkAdapter(config);
-  expect(await adapter.resolveModel("oma", "test-model")).toEqual({ provider: "oma", id: "test-model", name: "test-model", inputModalities: ["text"], context: { contextWindow: 262144 } });
+  expect(await adapter.resolveModel("oma", "test-model")).toEqual({
+    provider: "oma", id: "test-model", name: "test-model", inputModalities: ["text"], context: { contextWindow: 262144 },
+  });
   expect(config.route({ provider: "oma", model: "test-model", sessionId: SessionId(task.session_id), messages: [] }).maxOutputTokens).toBe(32768);
 });
 

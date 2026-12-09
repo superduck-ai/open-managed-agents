@@ -161,16 +161,12 @@ func ListModelIDs(ctx context.Context, database *db.DB, organizationUUID string)
 	return catalog.ModelIDs(), nil
 }
 
-func CanonicalModelID(ctx context.Context, database *db.DB, organizationUUID, modelID string) (string, error) {
+func LookupConfiguredModel(ctx context.Context, database *db.DB, organizationUUID, modelID string) (CatalogModel, error) {
 	catalog, err := LoadCatalog(ctx, database, organizationUUID)
 	if err != nil {
-		return "", err
+		return CatalogModel{}, err
 	}
-	selected, err := catalog.Lookup(modelID)
-	if err != nil {
-		return "", err
-	}
-	return selected.QualifiedModelID(), nil
+	return catalog.Lookup(modelID)
 }
 
 func SecretBinding(provider db.LLMProvider) secrets.Binding {

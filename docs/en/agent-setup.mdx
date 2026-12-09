@@ -191,7 +191,7 @@ The response echoes your configuration and adds `id`, `type`, `version`, `create
 The `default_config` on the toolset shows its default [permission policy](/docs/en/permission-policies), `always_allow`, which applies unless you configure one.
 
 <Tip>
-  To set the model's effort level, pass `model` as an object, for example: `{"id": "claude-opus-5", "effort": "high"}`. The `effort` field accepts a level string (`low`, `medium`, `high`, `xhigh`, or `max`) or an object such as `{"type": "high"}`. See Effort levels for what each level does.
+  To set the model's effort level, pass `model` as an object, for example: `{"id": "claude-opus-5", "effort": "high"}`. The `effort` field accepts a level string (`low`, `medium`, `high`, `xhigh`, or `max`) or an object such as `{"type": "high"}`. The console model menu sets the same field only when the model capability catalog lists levels for that model's API backend, and the choices are those levels. A listed level is sent as Messages `output_config.effort`, Chat Completions `reasoning_effort`, or Responses `reasoning.effort`. A model or level absent from the catalog leaves the request at the provider default, and create, edit, and session override reject it. Omit `effort` to use the provider default.
 </Tip>
 
 OMA retains `model.inference_geo` for API compatibility, but it does not guarantee routing to a geographic location. The serving location depends on the configured model provider and its deployment.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agents"
 	"github.com/superduck-ai/open-managed-agents/internal/agentsnapshot"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
@@ -20,6 +21,7 @@ type RuntimeSubagentDefinition struct {
 	Description   string          `json:"description"`
 	SystemPrompt  string          `json:"systemPrompt"`
 	Model         string          `json:"model,omitempty"`
+	Effort        string          `json:"effort,omitempty"`
 	Tools         []string        `json:"tools"`
 }
 
@@ -144,6 +146,7 @@ func runtimeSubagentDefinition(snapshot runtimeAgentSnapshot, catalog builtinToo
 			}
 			definition.Model = model.ID
 		}
+		definition.Effort = agents.ModelEffortLevel(snapshot.Model)
 	}
 	definition.Tools = catalog.runtimeTools(snapshot.Tools)
 	if len(snapshot.publicSnapshot) > 0 {

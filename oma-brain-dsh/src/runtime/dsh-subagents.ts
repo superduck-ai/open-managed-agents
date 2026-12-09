@@ -12,6 +12,7 @@ import * as Control from "@deepseek-ai/dsh-tool-subagent-control";
 import SessionQuery from "@deepseek-ai/dsh-session-query-sqlite";
 import { appendPluginRecord, pluginRecordOf, SessionId, type Session, type SessionEvent } from "@deepseek-ai/dsh-session";
 import type {} from "@deepseek-ai/dsh-working-directory";
+import { isModelEffort } from "../model-configs.ts";
 import { MAX_LIVE_SUBAGENT_THREADS, type SubagentBridge, type SubagentDefinition, type SubagentThread } from "./contracts.ts";
 import type { SessionRuntime } from "./session.ts";
 
@@ -22,6 +23,7 @@ declare module "@deepseek-ai/cordis" {
 interface DshThreadConfig {
   version: 1;
   model?: string;
+  effort?: string;
   systemPrompt: string;
   name?: string;
   inline?: boolean;
@@ -43,10 +45,12 @@ export function dshThreadConfig(events: readonly SessionEvent[]): DshThreadConfi
     || ("model" in data && typeof data.model !== "string")
     || ("name" in data && typeof data.name !== "string")
     || ("inline" in data && typeof data.inline !== "boolean")
-    || ("tools" in data && (!Array.isArray(data.tools) || data.tools.some(tool => typeof tool !== "string"))))
+    || ("tools" in data && (!Array.isArray(data.tools) || data.tools.some(tool => typeof tool !== "string")))
+    || ("effort" in data && !isModelEffort(data.effort)))
     throw new Error("Invalid OMA native subagent configuration");
   return { version: 1, systemPrompt: data.systemPrompt,
     ...("model" in data ? { model: data.model as string } : {}),
+    ...("effort" in data ? { effort: data.effort as string } : {}),
     ...("name" in data ? { name: data.name as string } : {}), ...("inline" in data ? { inline: data.inline as boolean } : {}), ...("tools" in data ? { tools: data.tools as string[] } : {}) };
 }
 
@@ -115,6 +119,7 @@ export class DshSubagents {
         const definition = parent.ctx.get("agentPresets")!.serviceFor(agent, "omaSubagentDefinition");
         thread = { id: agent.id, name: definition?.name ?? descriptor.label, inline: !definition,
           systemPrompt: definition?.systemPrompt ?? this.inlineSystems.getStore() ?? "", model: definition?.model ?? descriptor.agentModel ?? parent.config.model,
+          ...(definition?.effort ? { effort: definition.effort } : {}),
           tools: definition ? [...(definition.tools ?? [])] : parent.config.tools, status: "idle" };
         bridge.threads().push(thread);
       }
@@ -126,6 +131,7 @@ export class DshSubagents {
         signal?.throwIfAborted();
         if (!dshThreadConfig(agent.session.snapshotEvents())) appendPluginRecord(agent.session, "plugin:oma/subagent-config", {
           version: 1, name: thread.name, inline: thread.inline, systemPrompt: thread.systemPrompt, model: thread.model,
+          ...(thread.effort ? { effort: thread.effort } : {}),
           ...(thread.tools ? { tools: [...thread.tools] } : {}),
         });
         const runtime = await createRuntime(thread);

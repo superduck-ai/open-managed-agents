@@ -383,3 +383,40 @@ func TestFantasyModelCompletePromptAppliesAssembledPrompt(t *testing.T) {
 		t.Fatalf("reminder part = %#v", model.calls[0].Prompt[2])
 	}
 }
+
+func TestFantasyModelProjectsOffloadedImagesAsPlaceholders(t *testing.T) {
+	model := &stepTestModel{parts: []fantasy.StreamPart{
+		{Type: fantasy.StreamPartTypeTextDelta, ID: "0", Delta: "ok"},
+		{Type: fantasy.StreamPartTypeFinish, FinishReason: fantasy.FinishReasonStop},
+	}}
+	history := []harness.Message{
+		harness.UserMessage{
+			Blocks: []harness.UserContentBlock{
+				{Type: "image", MediaType: "image/png", Data: "not-decoded-when-offloaded", Offloaded: true},
+				{Type: "text", Text: "describe"},
+			},
+		},
+		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c1", Name: "shot", Arguments: "{}"}}},
+		harness.ToolResult{
+			CallID: "c1",
+			Text:   "captured",
+			Media:  []harness.ToolMedia{{MediaType: "image/png", Data: "not-decoded", Offloaded: true}},
+		},
+	}
+	if _, err := NewModel(model, nil).Complete(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	prompt := model.calls[0].Prompt
+	userText, ok := prompt[0].Content[0].(fantasy.TextPart)
+	if !ok || userText.Text != offloadedImagePlaceholder {
+		t.Fatalf("offloaded user image part = %#v, want placeholder TextPart", prompt[0].Content[0])
+	}
+	toolPart, ok := prompt[2].Content[0].(fantasy.ToolResultPart)
+	if !ok {
+		t.Fatalf("tool part = %#v", prompt[2].Content[0])
+	}
+	toolText, ok := toolPart.Output.(fantasy.ToolResultOutputContentText)
+	if !ok || toolText.Text != "captured\n"+offloadedImagePlaceholder {
+		t.Fatalf("offloaded tool output = %#v", toolPart.Output)
+	}
+}

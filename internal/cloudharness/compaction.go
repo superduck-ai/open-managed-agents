@@ -47,19 +47,27 @@ func CompactionContinuationPrompt(originalPrompt string) string {
 func EstimatePromptTokens(systemPrompt string, history []Message, reminder string) int64 {
 	tokens := approxTokenCount(systemPrompt) + approxTokenCount(reminder)
 	for _, message := range history {
-		tokens += estimateMessageTokens(message)
+		tokens += EstimateMessageTokens(message)
 	}
 	return tokens
 }
 
 func EstimateAssistantTokens(message AssistantMessage) int64 {
-	return estimateMessageTokens(message)
+	return EstimateMessageTokens(message)
 }
 
-func estimateMessageTokens(message Message) int64 {
+func EstimateMessageTokens(message Message) int64 {
 	switch value := message.(type) {
 	case UserMessage:
-		return approxTokenCount("user") + approxTokenCount(value.Text)
+		tokens := approxTokenCount("user") + approxTokenCount(value.Text)
+		if value.Text == "" && len(value.Blocks) > 0 {
+			for _, block := range value.Blocks {
+				if block.Type == "text" {
+					tokens += approxTokenCount(block.Text)
+				}
+			}
+		}
+		return tokens
 	case AssistantMessage:
 		tokens := approxTokenCount("assistant") + approxTokenCount(value.Text)
 		for _, reasoning := range value.Reasoning {

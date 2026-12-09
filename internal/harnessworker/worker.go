@@ -29,19 +29,20 @@ const (
 var errNeedsRedelivery = errors.New("harness turn needs redelivery")
 
 type Worker struct {
-	database       *db.DB
-	objects        storage.ObjectStore
-	eventPayloads  *eventpayload.Store
-	queue          *Queue
-	apiURL         string
-	internalClient *http.Client
-	directModels   *messages.DirectExecutor
-	turnStarter    modelTurnStarter
-	logger         *slog.Logger
-	status         *StatusTracker
-	historyCache   *ConversationCache
-	workerID       string
-	pipeline       *cloudharness.StepPipeline
+	database         *db.DB
+	objects          storage.ObjectStore
+	eventPayloads    *eventpayload.Store
+	queue            *Queue
+	apiURL           string
+	internalClient   *http.Client
+	directModels     *messages.DirectExecutor
+	turnStarter      modelTurnStarter
+	logger           *slog.Logger
+	status           *StatusTracker
+	historyCache     *ConversationCache
+	workerID         string
+	pipeline         *cloudharness.StepPipeline
+	turnContinuation TurnContinuationHandler
 }
 
 func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Worker {

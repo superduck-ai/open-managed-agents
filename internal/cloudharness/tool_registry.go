@@ -1,0 +1,308 @@
+package cloudharness
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+)
+
+var (
+	ErrInvalidToolRegistration = errors.New("invalid tool registration")
+	ErrUnknownTool             = errors.New("unknown tool")
+)
+
+type ToolPool string
+
+const (
+	ToolPoolBuiltin ToolPool = "builtin"
+	ToolPoolSandbox ToolPool = "sandbox"
+	ToolPoolMCP     ToolPool = "mcp"
+	ToolPoolControl ToolPool = "control"
+)
+
+type ToolGuidance struct {
+	Section string
+	Order   int
+	Text    string
+	Render  func(available []string) string
+}
+
+type ToolSchema struct {
+	Name        string
+	Description string
+	InputSchema json.RawMessage
+}
+
+type ToolExecuteFunc func(ctx context.Context, exec ToolExecution) (ToolResult, error)
+
+type ToolContentTransformFunc func(exec ToolExecution, result ToolResult) ToolResult
+
+type ToolDefinition struct {
+	Name              string
+	Description       string
+	InputSchema       json.RawMessage
+	Pool              ToolPool
+	Timeout           time.Duration
+	Guidance          *ToolGuidance
+	IsConcurrencySafe func(arguments string) bool
+	Execute           ToolExecuteFunc
+	ProjectContent    ToolContentTransformFunc
+	FinalizeContent   ToolContentTransformFunc
+}
+
+func (d ToolDefinition) Schema() ToolSchema {
+	return ToolSchema{
+		Name:        d.Name,
+		Description: d.Description,
+		InputSchema: slices.Clone(d.InputSchema),
+	}
+}
+
+func (d ToolDefinition) ConcurrencySafe(arguments string) bool {
+	if d.IsConcurrencySafe == nil {
+		return false
+	}
+	return d.IsConcurrencySafe(arguments)
+}
+
+type ToolRestriction struct {
+	Allow []string
+	Deny  []string
+}
+
+func (r ToolRestriction) permits(name string) bool {
+	if len(r.Allow) > 0 && !slices.Contains(r.Allow, name) {
+		return false
+	}
+	return !slices.Contains(r.Deny, name)
+}
+
+type ToolRegistry struct {
+	mu           sync.RWMutex
+	parent       *ToolRegistry
+	restrictions []ToolRestriction
+	entries      []ToolDefinition
+}
+
+func NewToolRegistry() *ToolRegistry {
+	return &ToolRegistry{}
+}
+
+func (r *ToolRegistry) Register(def ToolDefinition) error {
+	if def.Name == "" {
+		return fmt.Errorf("%w: tool name is required", ErrInvalidToolRegistration)
+	}
+	if len(def.InputSchema) > 0 && !json.Valid(def.InputSchema) {
+		return fmt.Errorf("%w: tool %q has invalid JSON input schema", ErrInvalidToolRegistration, def.Name)
+	}
+	if def.Pool != "" && !validToolPool(def.Pool) {
+		return fmt.Errorf("%w: tool %q has unsupported pool %q", ErrInvalidToolRegistration, def.Name, def.Pool)
+	}
+	if def.Pool == "" {
+		def.Pool = ToolPoolBuiltin
+	}
+	def.InputSchema = slices.Clone(def.InputSchema)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if index := slices.IndexFunc(r.entries, func(existing ToolDefinition) bool { return existing.Name == def.Name }); index >= 0 {
+		r.entries[index] = def
+		return nil
+	}
+	r.entries = append(r.entries, def)
+	return nil
+}
+
+func validToolPool(pool ToolPool) bool {
+	switch pool {
+	case ToolPoolBuiltin, ToolPoolSandbox, ToolPoolMCP, ToolPoolControl:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *ToolRegistry) Derive(restrictions ...ToolRestriction) *ToolRegistry {
+	cloned := make([]ToolRestriction, len(restrictions))
+	for i, restriction := range restrictions {
+		cloned[i] = ToolRestriction{
+			Allow: slices.Clone(restriction.Allow),
+			Deny:  slices.Clone(restriction.Deny),
+		}
+	}
+	return &ToolRegistry{
+		parent:       r,
+		restrictions: cloned,
+	}
+}
+
+func (r *ToolRegistry) resolvedEntries() []ToolDefinition {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	parent := r.parent
+	restrictions := slices.Clone(r.restrictions)
+	local := slices.Clone(r.entries)
+	r.mu.RUnlock()
+
+	var inherited []ToolDefinition
+	if parent != nil {
+		for _, def := range parent.resolvedEntries() {
+			if restrictionsPermit(restrictions, def.Name) {
+				inherited = append(inherited, def)
+			}
+		}
+	}
+	resolved := make([]ToolDefinition, 0, len(inherited)+len(local))
+	indexByName := make(map[string]int, len(inherited)+len(local))
+	for _, def := range inherited {
+		indexByName[def.Name] = len(resolved)
+		resolved = append(resolved, def)
+	}
+	for _, def := range local {
+		if index, exists := indexByName[def.Name]; exists {
+			resolved[index] = def
+			continue
+		}
+		indexByName[def.Name] = len(resolved)
+		resolved = append(resolved, def)
+	}
+	return resolved
+}
+
+func restrictionsPermit(restrictions []ToolRestriction, name string) bool {
+	for _, restriction := range restrictions {
+		if !restriction.permits(name) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *ToolRegistry) Snapshot() *ToolStep {
+	defs := r.resolvedEntries()
+	byName := make(map[string]ToolDefinition, len(defs))
+	schemas := make([]ToolSchema, 0, len(defs))
+	for _, def := range defs {
+		byName[def.Name] = def
+		schemas = append(schemas, def.Schema())
+	}
+	return &ToolStep{
+		definitions: defs,
+		byName:      byName,
+		schemas:     schemas,
+		guidance:    buildToolGuidanceSections(defs),
+	}
+}
+
+type ToolStep struct {
+	definitions []ToolDefinition
+	byName      map[string]ToolDefinition
+	schemas     []ToolSchema
+	guidance    []PromptSection
+}
+
+func (s *ToolStep) Definitions() []ToolDefinition {
+	if s == nil {
+		return nil
+	}
+	return slices.Clone(s.definitions)
+}
+
+func (s *ToolStep) Schemas() []ToolSchema {
+	if s == nil {
+		return nil
+	}
+	out := make([]ToolSchema, len(s.schemas))
+	for i, schema := range s.schemas {
+		out[i] = ToolSchema{
+			Name:        schema.Name,
+			Description: schema.Description,
+			InputSchema: slices.Clone(schema.InputSchema),
+		}
+	}
+	return out
+}
+
+func (s *ToolStep) Lookup(name string) (ToolDefinition, bool) {
+	if s == nil {
+		return ToolDefinition{}, false
+	}
+	def, ok := s.byName[name]
+	return def, ok
+}
+
+func (s *ToolStep) GuidanceSections() []PromptSection {
+	if s == nil {
+		return nil
+	}
+	return slices.Clone(s.guidance)
+}
+
+type guidanceGroup struct {
+	section  string
+	order    int
+	guidance ToolGuidance
+	tools    []string
+}
+
+func buildToolGuidanceSections(defs []ToolDefinition) []PromptSection {
+	groups := make(map[string]*guidanceGroup)
+	for _, def := range defs {
+		if def.Guidance == nil {
+			continue
+		}
+		sectionName := def.Guidance.Section
+		if sectionName == "" {
+			sectionName = "tool:" + def.Name
+		}
+		group, exists := groups[sectionName]
+		if !exists {
+			group = &guidanceGroup{
+				section:  sectionName,
+				order:    def.Guidance.Order,
+				guidance: *def.Guidance,
+			}
+			groups[sectionName] = group
+		} else {
+			group.order = def.Guidance.Order
+			group.guidance = *def.Guidance
+		}
+		group.tools = append(group.tools, def.Name)
+	}
+	if len(groups) == 0 {
+		return nil
+	}
+	ordered := make([]*guidanceGroup, 0, len(groups))
+	for _, group := range groups {
+		slices.Sort(group.tools)
+		ordered = append(ordered, group)
+	}
+	slices.SortFunc(ordered, func(left, right *guidanceGroup) int {
+		if diff := cmp.Compare(left.order, right.order); diff != 0 {
+			return diff
+		}
+		return cmp.Compare(left.section, right.section)
+	})
+	sections := make([]PromptSection, 0, len(ordered))
+	for _, group := range ordered {
+		g := group.guidance
+		available := slices.Clone(group.tools)
+		sections = append(sections, PromptSection{
+			Name:  group.section,
+			Order: group.order,
+			Render: func(context.Context, PromptAssembleInput) (string, error) {
+				if g.Render != nil {
+					return g.Render(slices.Clone(available)), nil
+				}
+				return g.Text, nil
+			},
+		})
+	}
+	return sections
+}

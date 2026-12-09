@@ -14,17 +14,17 @@ func TestPromptAssemblerRejectsInvalidRegistrationsAndConflicts(t *testing.T) {
 	if err := assembler.RegisterSection(PromptSection{Name: "base"}); !errors.Is(err, ErrInvalidPromptRegistration) {
 		t.Fatalf("nil section render err = %v, want ErrInvalidPromptRegistration", err)
 	}
-	if err := assembler.RegisterDynamicContext(DynamicContext{Render: staticPrompt("x")}); !errors.Is(err, ErrInvalidPromptRegistration) {
+	if err := assembler.RegisterPromptContext(PromptContext{Render: staticPrompt("x")}); !errors.Is(err, ErrInvalidPromptRegistration) {
 		t.Fatalf("empty context name err = %v, want ErrInvalidPromptRegistration", err)
 	}
-	if err := assembler.RegisterDynamicContext(DynamicContext{Name: "time"}); !errors.Is(err, ErrInvalidPromptRegistration) {
+	if err := assembler.RegisterPromptContext(PromptContext{Name: "time"}); !errors.Is(err, ErrInvalidPromptRegistration) {
 		t.Fatalf("nil context render err = %v, want ErrInvalidPromptRegistration", err)
 	}
-	if err := assembler.RegisterDynamicContext(DynamicContext{Name: "time", Render: staticPrompt("t1")}); err != nil {
+	if err := assembler.RegisterPromptContext(PromptContext{Name: "time", Render: staticPrompt("t1")}); err != nil {
 		t.Fatal(err)
 	}
-	if err := assembler.RegisterDynamicContext(DynamicContext{Name: "time", Render: staticPrompt("t2")}); !errors.Is(err, ErrInvalidPromptRegistration) {
-		t.Fatalf("duplicate dynamic context err = %v, want ErrInvalidPromptRegistration", err)
+	if err := assembler.RegisterPromptContext(PromptContext{Name: "time", Render: staticPrompt("t2")}); !errors.Is(err, ErrInvalidPromptRegistration) {
+		t.Fatalf("duplicate prompt context err = %v, want ErrInvalidPromptRegistration", err)
 	}
 
 	conflict := NewPromptAssembler()
@@ -63,12 +63,12 @@ func TestPromptAssemblerOrdersOverridesAndSuppressesOptionalContext(t *testing.T
 			t.Fatal(err)
 		}
 	}
-	for _, dc := range []DynamicContext{
+	for _, pc := range []PromptContext{
 		{Name: "optional", Order: 100, Required: false, Render: staticPrompt("opt-ctx")},
 		{Name: "required", Order: 200, Required: true, Render: staticPrompt("req-ctx")},
 		{Name: "blank", Order: 150, Required: true, Render: staticPrompt("")},
 	} {
-		if err := assembler.RegisterDynamicContext(dc); err != nil {
+		if err := assembler.RegisterPromptContext(pc); err != nil {
 			t.Fatal(err)
 		}
 	}

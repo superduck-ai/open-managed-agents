@@ -40,11 +40,20 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
+	pipeline, err := w.stepPipeline()
+	if err != nil {
+		return err
+	}
+	var toolStep *cloudharness.ToolStep
 	var available []fantasy.Tool
 	var mcpInstructions []sessioncontract.HarnessMCPServerInstruction
 	mcpResolved := false
 	if toolCount < db.HarnessMaxToolCalls {
-		available, mcpInstructions, err = w.modelTools(ctx, session, claim, token)
+		toolStep, mcpInstructions, err = w.buildToolStep(ctx, pipeline, session, claim, token)
+		if err != nil {
+			return err
+		}
+		available, err = fantasyadapter.ProjectToolStep(toolStep)
 		if err != nil {
 			return err
 		}
@@ -79,10 +88,6 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
-	pipeline, err := w.stepPipeline()
-	if err != nil {
-		return err
-	}
 	stepCtx := withStepScope(ctx, stepScope{
 		session:         session,
 		claim:           claim,
@@ -93,10 +98,15 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		mcpInstructions: mcpInstructions,
 	})
 	preStep, err := pipeline.PrepareStep(stepCtx, cloudharness.PrepareStepInput{
-		ThreadID: threadID,
+		ThreadID:                 threadID,
+		Provider:                 model.providerSlug(),
+		ModelID:                  model.id,
+		ContextWindow:            model.contextWindow,
+		ReservedCompletionTokens: model.maxOutputTokens,
 		PromptInput: cloudharness.PromptAssembleInput{
 			ThreadID: threadID,
 			ModelID:  model.id,
+			Tools:    toolStep,
 		},
 		Inputs:  inputs,
 		History: history,
@@ -120,7 +130,10 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 			})
 		}
 	}
-	resolvedHistory, err := w.resolveHistoryMedia(ctx, claim.Lease.Ref.WorkspaceUUID, history)
+	resolvedHistory, err := pipeline.ProjectHistory(stepCtx, cloudharness.HistoryProjectionInput{
+		ThreadID: threadID,
+		ModelID:  model.id,
+	}, history)
 	if err != nil {
 		return err
 	}
@@ -184,6 +197,13 @@ type modelConfig struct {
 	maxOutputTokens int64
 	contextWindow   int64
 	selected        *llmproviders.CatalogModel
+}
+
+func (c modelConfig) providerSlug() string {
+	if c.selected == nil {
+		return ""
+	}
+	return c.selected.Provider.Slug
 }
 
 func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage, catalog llmproviders.Catalog) (modelConfig, error) {

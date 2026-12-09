@@ -18,6 +18,7 @@ type PromptAssembleInput struct {
 	ThreadID                ThreadID
 	ModelID                 string
 	SuppressOptionalContext bool
+	Tools                   *ToolStep
 }
 
 type PromptRenderFunc func(ctx context.Context, input PromptAssembleInput) (string, error)
@@ -29,7 +30,7 @@ type PromptSection struct {
 	Render   PromptRenderFunc
 }
 
-type DynamicContext struct {
+type PromptContext struct {
 	Name     string
 	Order    int
 	Required bool
@@ -57,7 +58,7 @@ type AssembledPrompt struct {
 
 type PromptAssembler struct {
 	sections []PromptSection
-	contexts []DynamicContext
+	contexts []PromptContext
 }
 
 func NewPromptAssembler() *PromptAssembler {
@@ -79,17 +80,17 @@ func (a *PromptAssembler) RegisterSection(section PromptSection) error {
 	return nil
 }
 
-func (a *PromptAssembler) RegisterDynamicContext(dc DynamicContext) error {
-	if dc.Name == "" {
-		return fmt.Errorf("%w: dynamic context name is required", ErrInvalidPromptRegistration)
+func (a *PromptAssembler) RegisterPromptContext(pc PromptContext) error {
+	if pc.Name == "" {
+		return fmt.Errorf("%w: prompt context name is required", ErrInvalidPromptRegistration)
 	}
-	if dc.Render == nil {
-		return fmt.Errorf("%w: dynamic context %q requires a render function", ErrInvalidPromptRegistration, dc.Name)
+	if pc.Render == nil {
+		return fmt.Errorf("%w: prompt context %q requires a render function", ErrInvalidPromptRegistration, pc.Name)
 	}
-	if slices.ContainsFunc(a.contexts, func(existing DynamicContext) bool { return existing.Name == dc.Name }) {
-		return fmt.Errorf("%w: duplicate dynamic context %q", ErrInvalidPromptRegistration, dc.Name)
+	if slices.ContainsFunc(a.contexts, func(existing PromptContext) bool { return existing.Name == pc.Name }) {
+		return fmt.Errorf("%w: duplicate prompt context %q", ErrInvalidPromptRegistration, pc.Name)
 	}
-	a.contexts = append(a.contexts, dc)
+	a.contexts = append(a.contexts, pc)
 	return nil
 }
 
@@ -125,6 +126,13 @@ func (a *PromptAssembler) Assemble(ctx context.Context, input PromptAssembleInpu
 
 func (a *PromptAssembler) assembleSections(ctx context.Context, input PromptAssembleInput) ([]AssembledSection, error) {
 	ordered := slices.Clone(a.sections)
+	if input.Tools != nil {
+		for _, guidance := range input.Tools.GuidanceSections() {
+			if !slices.ContainsFunc(ordered, func(existing PromptSection) bool { return existing.Name == guidance.Name }) {
+				ordered = append(ordered, guidance)
+			}
+		}
+	}
 	slices.SortFunc(ordered, func(left, right PromptSection) int {
 		if diff := cmp.Compare(left.Order, right.Order); diff != 0 {
 			return diff
@@ -159,25 +167,25 @@ func (a *PromptAssembler) assembleSections(ctx context.Context, input PromptAsse
 
 func (a *PromptAssembler) assembleContexts(ctx context.Context, input PromptAssembleInput) ([]AssembledContext, error) {
 	ordered := slices.Clone(a.contexts)
-	slices.SortFunc(ordered, func(left, right DynamicContext) int {
+	slices.SortFunc(ordered, func(left, right PromptContext) int {
 		if diff := cmp.Compare(left.Order, right.Order); diff != 0 {
 			return diff
 		}
 		return cmp.Compare(left.Name, right.Name)
 	})
 	var assembled []AssembledContext
-	for _, dc := range ordered {
-		if input.SuppressOptionalContext && !dc.Required {
+	for _, pc := range ordered {
+		if input.SuppressOptionalContext && !pc.Required {
 			continue
 		}
-		text, err := dc.Render(ctx, input)
+		text, err := pc.Render(ctx, input)
 		if err != nil {
-			return nil, fmt.Errorf("render dynamic context %q: %w", dc.Name, err)
+			return nil, fmt.Errorf("render prompt context %q: %w", pc.Name, err)
 		}
 		if text == "" {
 			continue
 		}
-		assembled = append(assembled, AssembledContext{Name: dc.Name, Order: dc.Order, Text: text})
+		assembled = append(assembled, AssembledContext{Name: pc.Name, Order: pc.Order, Text: text})
 	}
 	return assembled, nil
 }

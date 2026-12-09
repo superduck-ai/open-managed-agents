@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/promptctx"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -13,10 +15,14 @@ import (
 const (
 	skillsExtensionName          = "skills"
 	mcpInstructionsExtensionName = "mcp-instructions"
+	mediaResolverExtensionName   = "media-resolver"
 
 	skillsPreStepPriority = 100
 	mcpPreStepPriority    = 200
+	mediaProjectPriority  = 100
 )
+
+type TurnContinuationHandler func(ctx context.Context, claim db.HarnessTurnClaim, messages []cloudharness.InjectedMessage) error
 
 type stepScopeKey struct{}
 
@@ -55,15 +61,15 @@ func toCloudInjectedMessages(items []codesessions.HarnessInjectedMessage) []clou
 
 func (w *Worker) defaultExtensions() []cloudharness.Extension {
 	return []cloudharness.Extension{
-		cloudharness.NewBasePromptExtension(func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
+		promptctx.NewBasePromptExtension(func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
 			scope, ok := stepScopeFromContext(ctx)
 			if !ok {
 				return "", nil
 			}
 			return scope.model.prompt, nil
 		}),
-		cloudharness.NewTimeContextExtension(time.Now, codesessions.HarnessTimeReminder),
-		cloudharness.NewPreStepInjectorExtension(skillsExtensionName, skillsPreStepPriority, func(ctx context.Context, req cloudharness.PreStepRequest) ([]cloudharness.InjectedMessage, error) {
+		promptctx.NewTimeContextExtension(time.Now, codesessions.HarnessTimeReminder),
+		promptctx.NewPreStepInjectorExtension(skillsExtensionName, skillsPreStepPriority, func(ctx context.Context, req cloudharness.PreStepRequest) ([]cloudharness.InjectedMessage, error) {
 			scope, ok := stepScopeFromContext(ctx)
 			if !ok || w == nil {
 				return nil, nil
@@ -74,14 +80,21 @@ func (w *Worker) defaultExtensions() []cloudharness.Extension {
 			}
 			return toCloudInjectedMessages(injected), nil
 		}),
-		cloudharness.NewPreStepInjectorExtension(mcpInstructionsExtensionName, mcpPreStepPriority, func(ctx context.Context, req cloudharness.PreStepRequest) ([]cloudharness.InjectedMessage, error) {
+		promptctx.NewPreStepInjectorExtension(mcpInstructionsExtensionName, mcpPreStepPriority, func(ctx context.Context, req cloudharness.PreStepRequest) ([]cloudharness.InjectedMessage, error) {
 			scope, ok := stepScopeFromContext(ctx)
 			if !ok || !scope.mcpResolved {
 				return nil, nil
 			}
 			return toCloudInjectedMessages(prepareMCPInstructionInjections(scope.claim, req.History, req.Inputs, scope.mcpInstructions)), nil
 		}),
-		cloudharness.NewAutoCompactionExtension(),
+		promptctx.NewHistoryProjectorExtension(mediaResolverExtensionName, mediaProjectPriority, func(ctx context.Context, _ cloudharness.HistoryProjectionInput, history []cloudharness.Message) ([]cloudharness.Message, error) {
+			scope, ok := stepScopeFromContext(ctx)
+			if !ok || w == nil {
+				return history, nil
+			}
+			return w.resolveHistoryMedia(ctx, scope.claim.Lease.Ref.WorkspaceUUID, history)
+		}),
+		compaction.NewAutoCompactionExtension(),
 	}
 }
 
@@ -104,6 +117,11 @@ func (w *Worker) WithExtensions(extra ...cloudharness.Extension) (*Worker, error
 
 func (w *Worker) WithStepPipeline(pipeline *cloudharness.StepPipeline) *Worker {
 	w.pipeline = pipeline
+	return w
+}
+
+func (w *Worker) WithTurnContinuationHandler(handler TurnContinuationHandler) *Worker {
+	w.turnContinuation = handler
 	return w
 }
 

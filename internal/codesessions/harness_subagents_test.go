@@ -3,6 +3,7 @@ package codesessions
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -20,6 +21,8 @@ func TestHarnessSubagentToolPolicies(t *testing.T) {
 	tools, err = HarnessExecutionTools(session, claim)
 	if err != nil || !slices.ContainsFunc(tools, func(tool sandboxtools.Definition) bool {
 		return tool.Name == "subagent" && json.Valid(tool.InputSchema)
+	}) || !slices.ContainsFunc(tools, func(tool sandboxtools.Definition) bool {
+		return tool.Name == "list_agents" && strings.Contains(tool.Description, "Does not list configured agent_preset definitions")
 	}) {
 		t.Fatalf("delegation tool is missing or invalid: %+v, %v", tools, err)
 	}

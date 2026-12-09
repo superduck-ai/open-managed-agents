@@ -8,13 +8,12 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
@@ -122,8 +121,8 @@ func (s *Service) harnessSandboxToolAllowed(ctx context.Context, code db.CodeSes
 		}
 		enabled := s.builtinTools().runtimeTools(policies)
 		permission := resolveAgentToolPermission(policies, name)
-		return harnessPermissionAllowsExecution(permission, decision) &&
-			slices.ContainsFunc(enabled, func(alias string) bool { return managedAgentToolName(alias) == name }), nil
+		enabledMatch := slices.ContainsFunc(enabled, func(alias string) bool { return managedAgentToolName(alias) == name })
+		return checkHarnessToolExecutionGuard(ctx, name, harness.ToolPoolSandbox, permission, decision, enabledMatch), nil
 	}
 	policies, err := s.currentRuntimeToolsets(ctx, code, "")
 	if err != nil {
@@ -131,8 +130,8 @@ func (s *Service) harnessSandboxToolAllowed(ctx context.Context, code db.CodeSes
 	}
 	enabled := s.builtinTools().runtimeTools(policies)
 	permission := resolveAgentToolPermission(policies, name)
-	return harnessPermissionAllowsExecution(permission, decision) &&
-		slices.ContainsFunc(enabled, func(alias string) bool { return managedAgentToolName(alias) == name }), nil
+	enabledMatch := slices.ContainsFunc(enabled, func(alias string) bool { return managedAgentToolName(alias) == name })
+	return checkHarnessToolExecutionGuard(ctx, name, harness.ToolPoolSandbox, permission, decision, enabledMatch), nil
 }
 
 func (h *Handler) harnessToolScope(w http.ResponseWriter, r *http.Request) (db.SandboxToolCallScope, db.HarnessTool, db.HarnessTurnLease, bool) {
@@ -456,63 +455,7 @@ func harnessSandboxResult(call db.SandboxToolCall) sessioncontract.HarnessToolRe
 }
 
 func harnessSandboxContent(call db.SandboxToolCall) sessioncontract.HarnessToolResult {
-	var output struct {
-		Content           []harnessRawContentBlock `json:"content"`
-		StructuredContent json.RawMessage          `json:"structuredContent"`
-		IsError           bool                     `json:"isError"`
-	}
-	if len(call.Result) > 0 && json.Unmarshal(call.Result, &output) != nil {
-		return sessioncontract.HarnessToolResult{
-			Text: "The sandbox result could not be read. Verify external state before repeating operations with side effects.", Failed: true,
-		}
-	}
-	failed := call.State != "succeeded" || output.IsError
-	if call.ToolName == "bash" && !failed {
-		textBlocks := make([]ModelRequestContent, len(output.Content))
-		for i, block := range output.Content {
-			textBlocks[i] = ModelRequestContent{Type: block.Type, Text: block.Text}
-		}
-		if stdout, ok := successfulSandboxBashStdout(textBlocks, output.StructuredContent); ok {
-			return sessioncontract.HarnessToolResult{Text: stdout}
-		}
-	}
-	var text strings.Builder
-	var media []sessioncontract.HarnessToolMedia
-	for _, block := range output.Content {
-		switch block.Type {
-		case "text":
-			if block.Text == nil {
-				return sessioncontract.HarnessToolResult{Text: "The tool returned content that this session cannot read.", Failed: true}
-			}
-			if text.Len() > 0 {
-				text.WriteByte('\n')
-			}
-			text.WriteString(*block.Text)
-		case messagemedia.BlockImage:
-			image, ok := extractHarnessImageBlock(block)
-			if !ok {
-				return sessioncontract.HarnessToolResult{Text: "The tool returned an invalid or unsupported image.", Failed: true}
-			}
-			media = append(media, image)
-		default:
-			return sessioncontract.HarnessToolResult{Text: "The tool returned content that this session cannot read.", Failed: true}
-		}
-	}
-	value := text.String()
-	if value == "" && len(media) == 0 {
-		value = "(no output)"
-		if failed {
-			value = "The sandbox tool failed."
-		}
-	}
-	if suffix := "\n[Tool result truncated]"; len(value) > sessioncontract.HarnessToolResultMaxBytes {
-		end := sessioncontract.HarnessToolResultMaxBytes - len(suffix)
-		for !utf8.RuneStart(value[end]) {
-			end--
-		}
-		value = value[:end] + suffix
-	}
-	return sessioncontract.HarnessToolResult{Text: value, Media: media, Failed: failed}
+	return runSandboxResultPipeline(call)
 }
 
 func successfulSandboxBashStdout(content []ModelRequestContent, structured json.RawMessage) (string, bool) {

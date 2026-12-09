@@ -27,19 +27,26 @@ type ModelAttemptResult struct {
 type ModelAttemptFunc func(ctx context.Context, req ModelRequest) (ModelAttemptResult, error)
 
 type PrepareStepInput struct {
-	ThreadID    ThreadID
-	PromptInput PromptAssembleInput
-	Inputs      []StepInput
-	History     []Message
+	ThreadID                 ThreadID
+	Provider                 string
+	ModelID                  string
+	ContextWindow            int64
+	ReservedCompletionTokens int64
+	PromptInput              PromptAssembleInput
+	Inputs                   []StepInput
+	History                  []Message
 }
 
 type ModelExecutionInput struct {
-	ThreadID          ThreadID
-	ContextWindow     int64
-	Prompt            AssembledPrompt
-	History           []Message
-	MaxErrorRetries   int
-	DisableErrorRetry bool
+	ThreadID                 ThreadID
+	Provider                 string
+	ModelID                  string
+	ContextWindow            int64
+	ReservedCompletionTokens int64
+	Prompt                   AssembledPrompt
+	History                  []Message
+	MaxErrorRetries          int
+	DisableErrorRetry        bool
 }
 
 type ModelExecutionOutcome struct {
@@ -59,11 +66,16 @@ func (p *StepPipeline) PrepareStep(ctx context.Context, input PrepareStepInput) 
 	if err != nil {
 		return PreStepDecision{}, err
 	}
+	modelID := cmp.Or(input.ModelID, promptInput.ModelID)
 	decision, err := p.RunPreStep(ctx, PreStepRequest{
-		ThreadID: input.ThreadID,
-		Inputs:   input.Inputs,
-		History:  input.History,
-		Prompt:   prompt,
+		ThreadID:                 input.ThreadID,
+		Provider:                 input.Provider,
+		ModelID:                  modelID,
+		ContextWindow:            input.ContextWindow,
+		ReservedCompletionTokens: input.ReservedCompletionTokens,
+		Inputs:                   input.Inputs,
+		History:                  input.History,
+		Prompt:                   prompt,
 	})
 	if err != nil {
 		return PreStepDecision{}, err
@@ -118,14 +130,17 @@ func (p *StepPipeline) ExecuteModel(ctx context.Context, input ModelExecutionInp
 			return ModelExecutionOutcome{}, attemptErr
 		}
 		decision, err := p.RunModelError(ctx, ModelErrorRequest{
-			ThreadID:      input.ThreadID,
-			Attempt:       attemptIndex,
-			Streamed:      result.Streamed,
-			Error:         attemptErr,
-			ErrorType:     result.ErrorType,
-			ContextWindow: input.ContextWindow,
-			History:       activeHistory,
-			Prompt:        activePrompt,
+			ThreadID:                 input.ThreadID,
+			Provider:                 input.Provider,
+			ModelID:                  input.ModelID,
+			Attempt:                  attemptIndex,
+			Streamed:                 result.Streamed,
+			Error:                    attemptErr,
+			ErrorType:                result.ErrorType,
+			ContextWindow:            input.ContextWindow,
+			ReservedCompletionTokens: input.ReservedCompletionTokens,
+			History:                  activeHistory,
+			Prompt:                   activePrompt,
 		})
 		if err != nil {
 			return ModelExecutionOutcome{}, err

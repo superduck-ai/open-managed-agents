@@ -128,9 +128,20 @@ func TestStepPipelinePreStepWaterfallAndRejection(t *testing.T) {
 	}
 }
 
-func TestStepPipelineAutoCompactionAndModelErrorRecovery(t *testing.T) {
+func TestStepPipelinePostModelAndModelErrorRecovery(t *testing.T) {
 	pipeline, err := NewExtensionBuilder().
-		Use(NewAutoCompactionExtension()).
+		UsePostModel("auto-compact", 100, func(ctx context.Context, req PostModelRequest, next PostModelNext) (PostModelDecision, error) {
+			decision, err := next(ctx, req)
+			if err != nil {
+				return decision, err
+			}
+			used := StepContextTokens(req.Usage, req.EstimatedInput, req.EstimatedOutput)
+			if ShouldAutoCompact(req.ContextWindow, used) {
+				decision.RequestCompaction = true
+				decision.PreCompactionTokens = used
+			}
+			return decision, nil
+		}).
 		UseModelError("overflow-retry", 100, func(ctx context.Context, req ModelErrorRequest, next ModelErrorNext) (ModelErrorDecision, error) {
 			if req.ErrorType == "context_overflow" && req.Attempt == 0 {
 				return ModelErrorDecision{

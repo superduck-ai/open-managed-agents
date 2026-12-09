@@ -89,7 +89,7 @@ func harnessDelegationTools(config *RuntimeSubagentConfig) []sandboxtools.Defini
 	return []sandboxtools.Definition{
 		{Name: "subagent", Description: description, InputSchema: json.RawMessage(`{"type":"object","required":["prompt"],"properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent_preset":{"type":"string"},"fresh_context":{"type":"boolean","default":true}}}`)},
 		{Name: "send_message", Description: "Give an existing subagent another task in its original thread and receive its report.", InputSchema: json.RawMessage(`{"type":"object","required":["agent_id","message"],"properties":{"agent_id":{"type":"string"},"message":{"type":"string"}}}`)},
-		{Name: "list_agents", Description: "List the subagent threads in this session with their IDs and status.", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
+		{Name: "list_agents", Description: "List subagent threads already started in this session with their IDs and status. Does not list configured agent_preset definitions; check the subagent tool for available presets.", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
 	}
 }
 

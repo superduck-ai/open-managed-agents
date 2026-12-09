@@ -1,0 +1,1048 @@
+package basic_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
+)
+
+func intPtr(v int) *int {
+	return &v
+}
+
+func floatPtr(v float64) *float64 {
+	return &v
+}
+
+func strPtr(v string) *string {
+	return &v
+}
+
+func boolPtr(v bool) *bool {
+	return &v
+}
+
+func smallPruner(t *testing.T) *pruner.Pruner {
+	t.Helper()
+	p, err := pruner.New(pruner.Config{
+		ThresholdChars: intPtr(50),
+		HeadChars:      intPtr(4),
+		TailChars:      intPtr(3),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func testImageBlock(name string) harness.UserContentBlock {
+	return harness.UserContentBlock{
+		Type:      "image",
+		MediaType: "image/png",
+		Data:      "img-" + name,
+		FileID:    name,
+	}
+}
+
+func testConversationHistory(turns int, body string) []harness.Message {
+	if body == "" {
+		body = strings.Repeat("fixture ", 40)
+	}
+	history := make([]harness.Message, 0, turns*2)
+	for turn := 1; turn <= turns; turn++ {
+		history = append(history,
+			harness.UserMessage{Text: fmt.Sprintf("%s user %d", body, turn)},
+			harness.AssistantMessage{Text: fmt.Sprintf("%s assistant %d", body, turn)},
+		)
+	}
+	return history
+}
+
+func testToolConversationHistory(turns int) []harness.Message {
+	history := make([]harness.Message, 0, turns*3)
+	for turn := 1; turn <= turns; turn++ {
+		callID := harness.ToolCallID(fmt.Sprintf("call-%d", turn))
+		history = append(history,
+			harness.UserMessage{Text: strings.Repeat(fmt.Sprintf("request %d ", turn), 300)},
+			harness.AssistantMessage{
+				Text:  strings.Repeat(fmt.Sprintf("calling %d ", turn), 300),
+				Calls: []harness.ToolCall{{ID: callID, Name: "read", Arguments: "{}"}},
+			},
+			harness.ToolResult{CallID: callID, Text: strings.Repeat(fmt.Sprintf("result %d ", turn), 300)},
+		)
+	}
+	return history
+}
+
+func stubSummarizer(summary string, err error) (basic.Summarizer, *[]basic.SummarizationInput) {
+	var calls []basic.SummarizationInput
+	return basic.SummarizerFunc(func(_ context.Context, input basic.SummarizationInput) (basic.SummaryResult, error) {
+		calls = append(calls, input)
+		if err != nil {
+			return basic.SummaryResult{}, err
+		}
+		return basic.SummaryResult{
+			Summary:  summary,
+			Provider: input.Provider,
+			Model:    input.Model,
+		}, nil
+	}), &calls
+}
+
+type routeVisualTokenMeter struct {
+	tokensPerImage int64
+}
+
+func (m routeVisualTokenMeter) MeasureHistory(prompt harness.AssembledPrompt, history []harness.Message) compaction.HistoryMeasurement {
+	msgTokens := make([]int64, len(history))
+	total := harness.EstimatePromptTokens(prompt.System, nil, prompt.RuntimeReminder)
+	for i, msg := range history {
+		tokens := m.EstimateMessage(msg)
+		msgTokens[i] = tokens
+		total += tokens
+	}
+	return compaction.HistoryMeasurement{TotalTokens: total, MessageTokens: msgTokens}
+}
+
+func (m routeVisualTokenMeter) EstimateMessage(msg harness.Message) int64 {
+	tokens := harness.EstimateMessageTokens(msg)
+	switch value := msg.(type) {
+	case harness.UserMessage:
+		for _, block := range value.Blocks {
+			if block.Type == "image" && !block.Offloaded {
+				tokens += m.tokensPerImage
+			}
+		}
+	case harness.ToolResult:
+		for _, item := range value.Media {
+			if !item.Offloaded {
+				tokens += m.tokensPerImage
+			}
+		}
+	}
+	return tokens
+}
+
+func TestBasicConfigRejectsInvalidPoliciesAndSpecs(t *testing.T) {
+	model := "test-model"
+	badConfigs := []struct {
+		name string
+		cfg  basic.Config
+		want string
+	}{
+		{
+			name: "zero summary cap inherited from headroom",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{HeadroomTokens: intPtr(0)}},
+			want: "maxTokens",
+		},
+		{
+			name: "model policy zero summary cap inherited from headroom",
+			cfg: basic.Config{
+				ModelPolicies: []basic.ModelPolicyConfig{{
+					Provider:     model,
+					Model:        model,
+					PolicyConfig: basic.PolicyConfig{HeadroomTokens: intPtr(0)},
+				}},
+			},
+			want: "modelPolicies[0].maxTokens",
+		},
+		{
+			name: "maxTokens zero",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{MaxTokens: intPtr(0)}},
+			want: "maxTokens",
+		},
+		{
+			name: "negative headroom",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{HeadroomTokens: intPtr(-1)}},
+			want: "headroomTokens",
+		},
+		{
+			name: "negative compactionRetries",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{CompactionRetries: intPtr(-1)}},
+			want: "compactionRetries",
+		},
+		{
+			name: "negative maxOverflowRetries",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{MaxOverflowRetries: intPtr(-1)}},
+			want: "maxOverflowRetries",
+		},
+		{
+			name: "only summarizationProvider set",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{SummarizationProvider: strPtr(model)}},
+			want: "must be set together",
+		},
+		{
+			name: "only summarizationModel set",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{SummarizationModel: strPtr(model)}},
+			want: "must be set together",
+		},
+		{
+			name: "empty provider with non-empty model",
+			cfg: basic.Config{PolicyConfig: basic.PolicyConfig{
+				SummarizationProvider: strPtr(""),
+				SummarizationModel:    strPtr(model),
+			}},
+			want: "must be set together",
+		},
+		{
+			name: "thresholdRatio zero",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{ThresholdRatio: floatPtr(0)}},
+			want: "(0, 1]",
+		},
+		{
+			name: "thresholdRatio above one",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{ThresholdRatio: floatPtr(1.1)}},
+			want: "(0, 1]",
+		},
+		{
+			name: "thresholdRatio NaN",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{ThresholdRatio: floatPtr(math.NaN())}},
+			want: "(0, 1]",
+		},
+		{
+			name: "retainRatio >= default thresholdRatio",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{RetainRatio: floatPtr(0.9)}},
+			want: "must be less than",
+		},
+		{
+			name: "default retainRatio >= thresholdRatio",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{ThresholdRatio: floatPtr(0.1)}},
+			want: "must be less than",
+		},
+		{
+			name: "negative retainTokens",
+			cfg:  basic.Config{PolicyConfig: basic.PolicyConfig{RetainTokens: intPtr(-1)}},
+			want: "retainTokens",
+		},
+		{
+			name: "retainRatio and retainTokens mutually exclusive",
+			cfg: basic.Config{PolicyConfig: basic.PolicyConfig{
+				RetainRatio:  floatPtr(0.2),
+				RetainTokens: intPtr(100),
+			}},
+			want: "mutually exclusive",
+		},
+		{
+			name: "empty provider in modelPolicies",
+			cfg:  basic.Config{ModelPolicies: []basic.ModelPolicyConfig{{Provider: "", Model: model}}},
+			want: "provider must be a non-empty string",
+		},
+		{
+			name: "empty model in modelPolicies",
+			cfg:  basic.Config{ModelPolicies: []basic.ModelPolicyConfig{{Provider: model, Model: ""}}},
+			want: "model must be a non-empty string",
+		},
+		{
+			name: "duplicate modelPolicies target",
+			cfg: basic.Config{
+				ModelPolicies: []basic.ModelPolicyConfig{
+					{Provider: model, Model: model},
+					{Provider: model, Model: model},
+				},
+			},
+			want: "duplicate model policy",
+		},
+		{
+			name: "modelPolicy retainRatio conflict with inherited thresholdRatio",
+			cfg: basic.Config{
+				ModelPolicies: []basic.ModelPolicyConfig{{
+					Provider:     model,
+					Model:        model,
+					PolicyConfig: basic.PolicyConfig{RetainRatio: floatPtr(0.9)},
+				}},
+			},
+			want: "modelPolicies[0]",
+		},
+	}
+	for _, tc := range badConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := basic.ResolveConfig(tc.cfg)
+			if !errors.Is(err, basic.ErrInvalidConfig) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ResolveConfig err = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	resolved, err := basic.ResolveConfig(basic.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := basic.ResolveTargetPolicy(resolved, basic.ModelTarget{Provider: model, Model: model})
+	for _, tc := range []struct {
+		name     string
+		window   int
+		reserved int
+		want     string
+	}{
+		{name: "zero context window", window: 0, reserved: 0, want: "positive integer"},
+		{name: "negative reserved", window: 1_000, reserved: -1, want: "non-negative integer"},
+		{name: "reserve equals window", window: 1_000, reserved: 1_000, want: "leaving no message budget"},
+		{name: "reserve exceeds window", window: 1_000, reserved: 1_500, want: "leaving no message budget"},
+	} {
+		if _, err := basic.ResolveCompactSpec(policy, tc.window, tc.reserved); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: ResolveCompactSpec err = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+
+	for _, headroom := range []int{500, 501} {
+		cfg, err := basic.ResolveConfig(basic.Config{
+			PolicyConfig: basic.PolicyConfig{HeadroomTokens: intPtr(headroom)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := basic.ResolveTargetPolicy(cfg, basic.ModelTarget{Provider: model, Model: model})
+		if _, err := basic.ResolveCompactSpec(p, 1_000, 500); err == nil || !strings.Contains(err.Error(), "leaving no pressure budget") {
+			t.Fatalf("headroom %d err = %v, want leaving no pressure budget", headroom, err)
+		}
+	}
+
+	ratioConflictCfg, err := basic.ResolveConfig(basic.Config{
+		PolicyConfig: basic.PolicyConfig{HeadroomTokens: intPtr(420)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ratioConflictPolicy := basic.ResolveTargetPolicy(ratioConflictCfg, basic.ModelTarget{Provider: model, Model: model})
+	if _, err := basic.ResolveCompactSpec(ratioConflictPolicy, 1_000, 500); err == nil || !strings.Contains(err.Error(), "retainTokens (80) must be less than threshold tokens 80") {
+		t.Fatalf("ratio retention conflict err = %v", err)
+	}
+}
+
+func TestBasicConfigDefaultsOverridesAndScaling(t *testing.T) {
+	resolved, err := basic.ResolveConfig(basic.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resolved.ThresholdRatio != 0.8 ||
+		resolved.HeadroomTokens != 65_536 ||
+		resolved.HasRetainTokens ||
+		resolved.RetainRatio != 0.16 ||
+		resolved.MaxTokens != 65_536 ||
+		resolved.CompactionRetries != 1 ||
+		resolved.MaxOverflowRetries != 1 ||
+		!resolved.Auto {
+		t.Fatalf("unexpected defaults: %+v", resolved)
+	}
+
+	defaultPolicy := basic.ResolveTargetPolicy(resolved, basic.ModelTarget{Provider: "mock", Model: "mock"})
+	scalingCases := []struct {
+		window    int
+		output    int
+		threshold int
+		retained  int
+	}{
+		{1_048_576, 256_000, 727_040, 126_812},
+		{1_000_000, 0, 800_000, 160_000},
+		{1_000_000, 100_000, 800_000, 144_000},
+		{1_000_000, 134_464, 800_000, 138_485},
+		{1_000_000, 256_000, 678_464, 119_040},
+	}
+	for _, tc := range scalingCases {
+		spec, err := basic.ResolveCompactSpec(defaultPolicy, tc.window, tc.output)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if spec.ThresholdTokens != tc.threshold || spec.RetainTokens != tc.retained {
+			t.Fatalf("window=%d output=%d -> (threshold=%d, retain=%d), want (%d, %d)",
+				tc.window, tc.output, spec.ThresholdTokens, spec.RetainTokens, tc.threshold, tc.retained)
+		}
+	}
+
+	overrideCfg, err := basic.ResolveConfig(basic.Config{
+		PolicyConfig: basic.PolicyConfig{
+			HeadroomTokens:        intPtr(0),
+			MaxTokens:             intPtr(8192),
+			ThresholdRatio:        floatPtr(0.8),
+			RetainRatio:           floatPtr(0.1),
+			SummarizationProvider: strPtr("default-provider"),
+			SummarizationModel:    strPtr("default-model"),
+		},
+		ModelPolicies: []basic.ModelPolicyConfig{
+			{
+				Provider: "small-provider",
+				Model:    "shared-id",
+				PolicyConfig: basic.PolicyConfig{
+					ThresholdRatio:        floatPtr(0.5),
+					HeadroomTokens:        intPtr(600),
+					RetainTokens:          intPtr(120),
+					SummarizationProvider: strPtr(""),
+					SummarizationModel:    strPtr(""),
+				},
+			},
+			{
+				Provider: "replace-provider",
+				Model:    "shared-id",
+				PolicyConfig: basic.PolicyConfig{
+					SummarizationProvider: strPtr("replacement-provider"),
+					SummarizationModel:    strPtr("replacement-model"),
+					MaxTokens:             intPtr(512),
+					CompactionRetries:     intPtr(2),
+					MaxOverflowRetries:    intPtr(3),
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallPolicy := basic.ResolveTargetPolicy(overrideCfg, basic.ModelTarget{Provider: "small-provider", Model: "shared-id"})
+	smallSpec, err := basic.ResolveCompactSpec(smallPolicy, 1_000, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if smallSpec.ThresholdTokens != 400 || smallSpec.RetainTokens != 120 || smallSpec.SummarizationProvider != "" || smallSpec.SummarizationModel != "" {
+		t.Fatalf("smallSpec = %+v", smallSpec)
+	}
+	replacePolicy := basic.ResolveTargetPolicy(overrideCfg, basic.ModelTarget{Provider: "replace-provider", Model: "shared-id"})
+	if replacePolicy.SummarizationProvider != "replacement-provider" || replacePolicy.SummarizationModel != "replacement-model" || replacePolicy.MaxTokens != 512 || replacePolicy.CompactionRetries != 2 || replacePolicy.MaxOverflowRetries != 3 {
+		t.Fatalf("replacePolicy = %+v", replacePolicy)
+	}
+	otherPolicy := basic.ResolveTargetPolicy(overrideCfg, basic.ModelTarget{Provider: "other-provider", Model: "shared-id"})
+	if otherPolicy.SummarizationProvider != "default-provider" || otherPolicy.SummarizationModel != "default-model" {
+		t.Fatalf("otherPolicy = %+v", otherPolicy)
+	}
+}
+
+func TestBasicRegionValidationAndCancellation(t *testing.T) {
+	toolHistory := testToolConversationHistory(2)
+	if err := basic.ValidateRegion(nil, 0, 0); !errors.Is(err, basic.ErrInvalidRegion) {
+		t.Fatalf("empty history err = %v", err)
+	}
+	if err := basic.ValidateRegion(toolHistory, 3, 1); !errors.Is(err, basic.ErrInvalidRegion) {
+		t.Fatalf("reversed range err = %v", err)
+	}
+	if err := basic.ValidateRegion(toolHistory, 2, 2); !errors.Is(err, basic.ErrInvalidRegion) {
+		t.Fatalf("unbalanced start err = %v", err)
+	}
+	if err := basic.ValidateRegion(toolHistory, 0, 1); !errors.Is(err, basic.ErrInvalidRegion) {
+		t.Fatalf("unbalanced end err = %v", err)
+	}
+
+	if _, err := basic.SelectCompactableRange(toolHistory, compaction.HistoryMeasurement{MessageTokens: []int64{1}}, 10); !errors.Is(err, basic.ErrInvalidRegion) {
+		t.Fatalf("mismatched meter surface err = %v", err)
+	}
+
+	emptySummarizer, _ := stubSummarizer("   \n\t ", nil)
+	engine, err := basic.NewEngine(basic.Options{
+		Config:     basic.Config{Auto: boolPtr(false)},
+		Summarizer: emptySummarizer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := testConversationHistory(4, "")
+	if _, err := engine.CompactRegion(t.Context(), basic.CompactRequest{
+		ThreadID: "t-empty-sum",
+		Target:   basic.ModelTarget{Provider: "mock", Model: "mock"},
+		History:  history,
+	}, 0, 3); !errors.Is(err, basic.ErrEmptySummary) {
+		t.Fatalf("empty summary err = %v, want ErrEmptySummary", err)
+	}
+
+	hugeSummarizer, _ := stubSummarizer(strings.Repeat("expanded summary ", 500), nil)
+	nonShrinkEngine, err := basic.NewEngine(basic.Options{
+		Config:     basic.Config{Auto: boolPtr(false)},
+		Summarizer: hugeSummarizer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nonShrinkEngine.CompactRegion(t.Context(), basic.CompactRequest{
+		ThreadID: "t-non-shrink",
+		Target:   basic.ModelTarget{Provider: "mock", Model: "mock"},
+		History:  history,
+	}, 0, 3); !errors.Is(err, basic.ErrSummaryNotSmaller) {
+		t.Fatalf("non-shrinking summary err = %v, want ErrSummaryNotSmaller", err)
+	}
+
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	sum, calls := stubSummarizer("checkpoint", nil)
+	cancelEngine, err := basic.NewEngine(basic.Options{
+		Config:     basic.Config{Auto: boolPtr(false)},
+		Summarizer: sum,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cancelEngine.CompactNow(cancelledCtx, basic.CompactRequest{
+		ThreadID: "t-cancel",
+		Target:   basic.ModelTarget{Provider: "mock", Model: "mock"},
+		History:  history,
+	}, "cmd-1"); !errors.Is(err, context.Canceled) || len(*calls) != 0 {
+		t.Fatalf("pre-cancelled CompactNow = err:%v calls:%d", err, len(*calls))
+	}
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	gateEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{Auto: boolPtr(false)},
+		Summarizer: basic.SummarizerFunc(func(_ context.Context, _ basic.SummarizationInput) (basic.SummaryResult, error) {
+			close(started)
+			<-release
+			return basic.SummaryResult{Summary: "ok"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, runErr := gateEngine.CompactNow(t.Context(), basic.CompactRequest{
+			ThreadID: "t-lock",
+			Target:   basic.ModelTarget{Provider: "mock", Model: "mock"},
+			History:  history,
+		}, "")
+		done <- runErr
+	}()
+	<-started
+	_, busyErr := gateEngine.CompactNow(t.Context(), basic.CompactRequest{
+		ThreadID: "t-lock",
+		Target:   basic.ModelTarget{Provider: "mock", Model: "mock"},
+		History:  history,
+	}, "")
+	close(release)
+	if !errors.Is(busyErr, basic.ErrCompactionInactive) {
+		t.Fatalf("concurrent compaction err = %v, want ErrCompactionInactive", busyErr)
+	}
+	if firstErr := <-done; firstErr != nil {
+		t.Fatalf("first compaction err = %v", firstErr)
+	}
+}
+
+func TestBasicPressureRetentionPrunerAndToolPairing(t *testing.T) {
+	sum, calls := stubSummarizer("small checkpoint", nil)
+	engine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			Auto: boolPtr(false),
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(8192),
+				ThresholdRatio: floatPtr(0.5),
+				RetainTokens:   intPtr(180),
+			},
+		},
+		Summarizer: sum,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if res, _, err := engine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-short",
+		Target:        basic.ModelTarget{Provider: "mock", Model: "mock"},
+		ContextWindow: 1_000,
+		History:       testConversationHistory(2, ""),
+	}, compaction.TriggerPressure); err != nil || res != nil {
+		t.Fatalf("below threshold = (%+v, %v), want nil", res, err)
+	}
+
+	res, updated, err := engine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-pressure",
+		Target:        basic.ModelTarget{Provider: "mock", Model: "mock"},
+		ContextWindow: 1_000,
+		History:       testConversationHistory(4, ""),
+	}, compaction.TriggerPressure)
+	if err != nil || res == nil || len(updated) >= 8 || res.Start != 0 || res.ShadowedCount <= 2 {
+		t.Fatalf("above threshold compaction = (%+v, len=%d, err=%v)", res, len(updated), err)
+	}
+	checkpoint, ok := updated[0].(harness.UserMessage)
+	if !ok || !compaction.IsCompactCheckpointSource(checkpoint.Source) || !strings.Contains(checkpoint.Text, compaction.SummaryOpenTag) {
+		t.Fatalf("unexpected head checkpoint: %+v", updated[0])
+	}
+
+	toolHist := testToolConversationHistory(3)
+	toolMeasurement := compaction.DefaultTokenMeter{}.MeasureHistory(harness.AssembledPrompt{}, toolHist)
+	rng, err := basic.SelectCompactableRange(toolHist, toolMeasurement, 50)
+	if err != nil || rng == nil {
+		t.Fatalf("SelectCompactableRange tool history = (%+v, %v)", rng, err)
+	}
+	if balanced, err := compaction.ToolPairingBalancedAfter(toolHist, rng.End); err != nil || !balanced {
+		t.Fatalf("selected range end %d is not tool-pairing balanced: (%t, %v)", rng.End, balanced, err)
+	}
+
+	indivisible := []harness.Message{
+		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "single", Name: "read", Arguments: "{}"}}},
+		harness.ToolResult{CallID: "single", Text: "result"},
+	}
+	if res, _, err := engine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID: "t-indivisible",
+		Target:   basic.ModelTarget{Provider: "mock", Model: "mock"},
+		History:  indivisible,
+	}, compaction.TriggerContextOverflow); err != nil || res != nil {
+		t.Fatalf("forced overflow on indivisible pair = (%+v, %v), want nil", res, err)
+	}
+
+	noWindowEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			Auto: boolPtr(false),
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(8192),
+			},
+		},
+		Summarizer: sum,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := noWindowEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID: "t-no-window",
+		Target:   basic.ModelTarget{Provider: "unknown", Model: "model"},
+		History:  testConversationHistory(4, ""),
+	}, compaction.TriggerPressure); err == nil || !strings.Contains(err.Error(), "no context capacity") {
+		t.Fatalf("proactive pressure without window err = %v, want no context capacity", err)
+	}
+	if res, _, err := noWindowEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID: "t-no-window",
+		Target:   basic.ModelTarget{Provider: "unknown", Model: "model"},
+		History:  testConversationHistory(4, ""),
+	}, compaction.TriggerContextOverflow); err != nil || res == nil {
+		t.Fatalf("overflow without window should still compact: (%+v, %v)", res, err)
+	}
+
+	*calls = nil
+	prunerEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			Auto: boolPtr(false),
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(8192),
+				ThresholdRatio: floatPtr(0.5),
+				RetainTokens:   intPtr(100),
+			},
+		},
+		Pruner:     smallPruner(t),
+		Summarizer: sum,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized := []harness.Message{
+		harness.UserMessage{Text: "older"},
+		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "big", Name: "bash", Arguments: "{}"}}},
+		harness.ToolResult{CallID: "big", Text: strings.Repeat("X", 3_000)},
+	}
+	if res, updated, err := prunerEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-prune-below",
+		Target:        basic.ModelTarget{Provider: "mock", Model: "mock"},
+		ContextWindow: 100_000,
+		History:       oversized,
+	}, compaction.TriggerPressure); err != nil || res != nil || updated != nil {
+		t.Fatalf("below pressure should not prune opportunistically: (%+v, %+v, %v)", res, updated, err)
+	}
+	res, prunedOnly, err := prunerEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-prune-clears",
+		Target:        basic.ModelTarget{Provider: "mock", Model: "mock"},
+		ContextWindow: 1_000,
+		History:       oversized,
+	}, compaction.TriggerPressure)
+	if err != nil || res != nil || prunedOnly == nil || len(*calls) != 0 {
+		t.Fatalf("pruner clearing pressure should skip summary: res=%+v updated=%v calls=%d err=%v", res, prunedOnly != nil, len(*calls), err)
+	}
+	if !strings.Contains(prunedOnly[2].(harness.ToolResult).Text, pruner.Marker) {
+		t.Fatalf("expected pruned marker in tool result: %+v", prunedOnly[2])
+	}
+}
+
+func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
+	var warns []string
+	summaryCalls := 0
+	var summaryTargets []basic.ModelTarget
+	var summaryErr error
+	summaryText := "RECOVERY CHECKPOINT"
+
+	engine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens:     intPtr(0),
+				MaxTokens:          intPtr(8192),
+				ThresholdRatio:     floatPtr(0.5),
+				RetainTokens:       intPtr(100),
+				CompactionRetries:  intPtr(1),
+				MaxOverflowRetries: intPtr(1),
+			},
+			ModelPolicies: []basic.ModelPolicyConfig{{
+				Provider:     "extra",
+				Model:        "two-retries",
+				PolicyConfig: basic.PolicyConfig{MaxOverflowRetries: intPtr(2)},
+			}},
+		},
+		Pruner: smallPruner(t),
+		Summarizer: basic.SummarizerFunc(func(_ context.Context, input basic.SummarizationInput) (basic.SummaryResult, error) {
+			summaryCalls++
+			summaryTargets = append(summaryTargets, basic.ModelTarget{Provider: input.Provider, Model: input.Model})
+			if summaryErr != nil {
+				return basic.SummaryResult{}, summaryErr
+			}
+			return basic.SummaryResult{Summary: summaryText, Provider: input.Provider, Model: input.Model}, nil
+		}),
+		OnWarn: func(_ context.Context, targetKey, msg string, _ error) {
+			warns = append(warns, targetKey+":"+msg)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeline, err := harness.NewExtensionBuilder().Use(engine).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	preDecision, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
+		ThreadID:      "t-pre",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 1_000,
+		History:       testConversationHistory(4, ""),
+	})
+	if err != nil || len(preDecision.History) >= 8 || summaryCalls != 1 {
+		t.Fatalf("pre-step pressure = (len=%d, calls=%d, err=%v)", len(preDecision.History), summaryCalls, err)
+	}
+
+	for range 2 {
+		if _, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
+			ThreadID:                 "t-bad-cfg",
+			Provider:                 "bad",
+			ModelID:                  "model",
+			ContextWindow:            500,
+			ReservedCompletionTokens: 500,
+			History:                  testConversationHistory(2, ""),
+		}); err != nil {
+			t.Fatalf("pre-step config warning should continue turn, got %v", err)
+		}
+	}
+	if len(warns) != 1 {
+		t.Fatalf("expected TargetPressureConfigError to warn once per target, got %v", warns)
+	}
+
+	engine.RecordAnsweredTarget("t-overflow", basic.ModelTarget{Provider: "big", Model: "big"})
+	summaryCalls = 0
+	summaryTargets = nil
+	attempts := 0
+	outcome, err := pipeline.ExecuteModel(t.Context(), harness.ModelExecutionInput{
+		ThreadID:      "t-overflow",
+		Provider:      "small",
+		ModelID:       "small",
+		ContextWindow: 100_000,
+		History:       testConversationHistory(4, ""),
+	}, func(_ context.Context, req harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		attempts++
+		if attempts == 1 {
+			return harness.ModelAttemptResult{ErrorType: basic.ContextWindowExceededCode}, &basic.ContextWindowExceededError{}
+		}
+		if !strings.Contains(req.History[0].(harness.UserMessage).Text, "RECOVERY CHECKPOINT") {
+			t.Errorf("retried request missing recovery checkpoint: %+v", req.History[0])
+		}
+		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "recovered"}}}, nil
+	})
+	if err != nil || outcome.Attempts != 2 || summaryCalls != 1 {
+		t.Fatalf("overflow recovery = (attempts=%d, summaryCalls=%d, err=%v)", outcome.Attempts, summaryCalls, err)
+	}
+	if len(summaryTargets) != 1 || summaryTargets[0] != (basic.ModelTarget{Provider: "big", Model: "big"}) {
+		t.Fatalf("expected summary to use last answered route big/big, got %+v", summaryTargets)
+	}
+	if engine.OverflowRetries("t-overflow") != 0 {
+		t.Fatalf("successful PostModel should reset overflow retries, got %d", engine.OverflowRetries("t-overflow"))
+	}
+
+	summaryErr = errors.New("summarizer down")
+	pruneFallbackAttempts := 0
+	_, err = pipeline.ExecuteModel(t.Context(), harness.ModelExecutionInput{
+		ThreadID:      "t-prune-fallback",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 100_000,
+		History: []harness.Message{
+			harness.UserMessage{Text: strings.Repeat("old ", 200)},
+			harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c1", Name: "bash", Arguments: "{}"}}},
+			harness.ToolResult{CallID: "c1", Text: strings.Repeat("Z", 300)},
+		},
+	}, func(_ context.Context, req harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		pruneFallbackAttempts++
+		if pruneFallbackAttempts == 1 {
+			return harness.ModelAttemptResult{}, &basic.ContextWindowExceededError{}
+		}
+		if !strings.Contains(req.History[2].(harness.ToolResult).Text, pruner.Marker) {
+			t.Errorf("expected pruned tool result on retry after summary failure")
+		}
+		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "ok"}}}, nil
+	})
+	summaryErr = nil
+	if err != nil || pruneFallbackAttempts != 2 {
+		t.Fatalf("durable prune fallback on summary error = (attempts=%d, err=%v)", pruneFallbackAttempts, err)
+	}
+
+	capAttempts := 0
+	summaryText = strings.Repeat("first recovery summary ", 40)
+	_, err = pipeline.ExecuteModel(t.Context(), harness.ModelExecutionInput{
+		ThreadID:      "t-cap",
+		Provider:      "extra",
+		ModelID:       "two-retries",
+		ContextWindow: 100_000,
+		History:       testConversationHistory(6, ""),
+	}, func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		capAttempts++
+		if capAttempts == 2 {
+			summaryText = "tiny"
+		}
+		return harness.ModelAttemptResult{}, &basic.ContextWindowExceededError{}
+	})
+	summaryText = "RECOVERY CHECKPOINT"
+	var overflowErr *basic.ContextWindowExceededError
+	if !errors.As(err, &overflowErr) || capAttempts != 3 {
+		t.Fatalf("model override maxOverflowRetries=2: attempts=%d err=%v, want 3 and overflow error", capAttempts, err)
+	}
+
+	visualMeter := routeVisualTokenMeter{tokensPerImage: 500}
+	visualSum, _ := stubSummarizer("short visual summary", nil)
+	visualEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			Auto: boolPtr(false),
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(8192),
+				ThresholdRatio: floatPtr(0.5),
+				RetainTokens:   intPtr(10),
+			},
+		},
+		Meter:      visualMeter,
+		Summarizer: visualSum,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	visualHistory := []harness.Message{
+		harness.UserMessage{Blocks: []harness.UserContentBlock{testImageBlock("v1"), testImageBlock("v2")}},
+		harness.AssistantMessage{Text: "ok"},
+		harness.UserMessage{Text: strings.Repeat("recent tail ", 10)},
+	}
+	visualRes, _, err := visualEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-visual",
+		Target:        basic.ModelTarget{Provider: "mock", Model: "mock"},
+		ContextWindow: 1_000,
+		History:       visualHistory,
+	}, compaction.TriggerPressure)
+	if err != nil || visualRes == nil {
+		t.Fatalf("route-priced visual compaction = (%+v, %v), want compacted", visualRes, err)
+	}
+
+	switchSum, _ := stubSummarizer("SWITCH CHECKPOINT", nil)
+	switchEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			Auto: boolPtr(false),
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(8192),
+				ThresholdRatio: floatPtr(0.5),
+				RetainTokens:   intPtr(50),
+			},
+		},
+		Summarizer: switchSum,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	switchRes, switchedHistory, err := switchEngine.CompactForModelSwitch(t.Context(), basic.CompactRequest{
+		ThreadID:           "t-switch",
+		Target:             basic.ModelTarget{Provider: "small", Model: "small"},
+		ContextWindow:      1_000,
+		History:            testConversationHistory(4, ""),
+		LastAnsweredTarget: &basic.ModelTarget{Provider: "big", Model: "big"},
+	})
+	if err != nil || switchRes == nil || switchRes.Provider != "big" || len(switchedHistory) >= 8 {
+		t.Fatalf("model switch compaction = (%+v, len=%d, err=%v)", switchRes, len(switchedHistory), err)
+	}
+
+	recompact, err := switchEngine.CompactNow(t.Context(), basic.CompactRequest{
+		ThreadID: "t-switch",
+		Target:   basic.ModelTarget{Provider: "small", Model: "small"},
+		History:  append(switchedHistory, harness.UserMessage{Text: strings.Repeat("more ", 200)}, harness.AssistantMessage{Text: "done"}),
+	}, "cmd-recompact")
+	if err != nil || recompact == nil || recompact.SourceCommandID != "cmd-recompact" {
+		t.Fatalf("re-compacting checkpoint head = (%+v, %v)", recompact, err)
+	}
+}
+
+type fakePromptModel struct {
+	lastReq harness.ModelRequest
+	reply   string
+}
+
+func (m *fakePromptModel) Complete(_ context.Context, history []harness.Message) (harness.ModelCompleted, error) {
+	m.lastReq = harness.ModelRequest{History: history}
+	return harness.ModelCompleted{Message: harness.AssistantMessage{Text: m.reply}}, nil
+}
+
+func (m *fakePromptModel) CompletePrompt(_ context.Context, req harness.ModelRequest) (harness.ModelCompleted, error) {
+	m.lastReq = req
+	return harness.ModelCompleted{
+		Message: harness.AssistantMessage{Text: m.reply},
+		Usage:   &harness.Usage{InputTokens: 20, OutputTokens: 5},
+	}, nil
+}
+
+func TestBasicModelSummarizerAutoFalseZeroOverflowAndAdapterDefaultReserve(t *testing.T) {
+	pm := &fakePromptModel{reply: "handoff summary"}
+	summarizer := basic.NewModelSummarizer(pm)
+	res, err := summarizer.Summarize(t.Context(), basic.SummarizationInput{
+		ThreadID:     "t-ms",
+		SystemPrompt: "SYSTEM PREFIX",
+		Messages:     []harness.Message{harness.UserMessage{Text: "earlier"}},
+		Provider:     "mock",
+		Model:        "mock",
+		MaxTokens:    256,
+	})
+	if err != nil || res.Summary != "handoff summary" || res.Usage == nil || res.Usage.OutputTokens != 5 {
+		t.Fatalf("ModelSummarizer result = (%+v, %v)", res, err)
+	}
+	if pm.lastReq.Prompt.System != "SYSTEM PREFIX" || len(pm.lastReq.History) != 2 {
+		t.Fatalf("unexpected ModelSummarizer request: %+v", pm.lastReq)
+	}
+	if !strings.Contains(pm.lastReq.History[1].(harness.UserMessage).Text, "CONTEXT CHECKPOINT COMPACTION") {
+		t.Fatalf("trailing instruction missing: %+v", pm.lastReq.History[1])
+	}
+
+	autoOffCalls := 0
+	autoOffEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			Auto: boolPtr(false),
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(8192),
+				ThresholdRatio: floatPtr(0.5),
+				RetainTokens:   intPtr(50),
+			},
+		},
+		Summarizer: basic.SummarizerFunc(func(context.Context, basic.SummarizationInput) (basic.SummaryResult, error) {
+			autoOffCalls++
+			return basic.SummaryResult{Summary: "short"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	autoOffPipeline, err := harness.NewExtensionBuilder().Use(autoOffEngine).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := autoOffPipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
+		ThreadID:      "t-auto-off",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 1_000,
+		History:       testConversationHistory(4, ""),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = autoOffPipeline.ExecuteModel(t.Context(), harness.ModelExecutionInput{
+		ThreadID:      "t-auto-off",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 1_000,
+		History:       testConversationHistory(4, ""),
+	}, func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		return harness.ModelAttemptResult{}, &basic.ContextWindowExceededError{}
+	})
+	if err == nil || autoOffCalls != 0 {
+		t.Fatalf("auto:false should install neither listener: err=%v calls=%d", err, autoOffCalls)
+	}
+
+	zeroOverflowCalls := 0
+	zeroOverflowEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens:     intPtr(0),
+				MaxTokens:          intPtr(8192),
+				ThresholdRatio:     floatPtr(0.8),
+				RetainRatio:        floatPtr(0.1),
+				MaxOverflowRetries: intPtr(0),
+			},
+		},
+		ResolveModelInfo: func(_ context.Context, _ basic.ModelTarget) (basic.ModelContextInfo, error) {
+			return basic.ModelContextInfo{ContextWindow: 1_000, DefaultMaxTokens: 500}, nil
+		},
+		Summarizer: basic.SummarizerFunc(func(context.Context, basic.SummarizationInput) (basic.SummaryResult, error) {
+			zeroOverflowCalls++
+			return basic.SummaryResult{Summary: "short"}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroOverflowPipeline, err := harness.NewExtensionBuilder().Use(zeroOverflowEngine).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	preDecision, err := zeroOverflowPipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
+		ThreadID: "t-zero-ovf",
+		Provider: "mock",
+		ModelID:  "mock",
+		History:  testConversationHistory(4, ""),
+	})
+	if err != nil || len(preDecision.History) >= 8 || zeroOverflowCalls != 1 {
+		t.Fatalf("maxOverflowRetries:0 should keep pre-step pressure with adapter DefaultMaxTokens: len=%d calls=%d err=%v", len(preDecision.History), zeroOverflowCalls, err)
+	}
+	_, err = zeroOverflowPipeline.ExecuteModel(t.Context(), harness.ModelExecutionInput{
+		ThreadID:      "t-zero-ovf",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 1_000,
+		History:       testConversationHistory(4, ""),
+	}, func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		return harness.ModelAttemptResult{}, &basic.ContextWindowExceededError{}
+	})
+	if err == nil || zeroOverflowCalls != 1 {
+		t.Fatalf("maxOverflowRetries:0 should disable overflow recovery: err=%v calls=%d", err, zeroOverflowCalls)
+	}
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancelAfterPruneEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens:     intPtr(0),
+				MaxTokens:          intPtr(8192),
+				MaxOverflowRetries: intPtr(1),
+			},
+		},
+		Pruner: smallPruner(t),
+		Summarizer: basic.SummarizerFunc(func(context.Context, basic.SummarizationInput) (basic.SummaryResult, error) {
+			cancel()
+			return basic.SummaryResult{}, errors.New("aborted summary")
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelPipeline, err := harness.NewExtensionBuilder().Use(cancelAfterPruneEngine).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelAttempts := 0
+	_, err = cancelPipeline.ExecuteModel(cancelCtx, harness.ModelExecutionInput{
+		ThreadID:      "t-cancel-prune",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 100_000,
+		History: []harness.Message{
+			harness.UserMessage{Text: strings.Repeat("old ", 200)},
+			harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c1", Name: "bash", Arguments: "{}"}}},
+			harness.ToolResult{CallID: "c1", Text: strings.Repeat("Z", 300)},
+		},
+	}, func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		cancelAttempts++
+		return harness.ModelAttemptResult{}, &basic.ContextWindowExceededError{}
+	})
+	if err == nil || cancelAttempts != 1 {
+		t.Fatalf("cancellation after durable prune must prevent retry: err=%v attempts=%d", err, cancelAttempts)
+	}
+}

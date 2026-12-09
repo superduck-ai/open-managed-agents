@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"slices"
 
-	"charm.land/fantasy"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -130,18 +129,21 @@ func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) 
 	return session, nil
 }
 
-func (w *Worker) modelTools(ctx context.Context, session db.Session, claim db.HarnessTurnClaim, token string) ([]fantasy.Tool, []sessioncontract.HarnessMCPServerInstruction, error) {
+func (w *Worker) buildToolStep(ctx context.Context, pipeline *cloudharness.StepPipeline, session db.Session, claim db.HarnessTurnClaim, token string) (*cloudharness.ToolStep, []sessioncontract.HarnessMCPServerInstruction, error) {
 	allowed, err := codesessions.HarnessExecutionTools(session, claim)
 	if err != nil {
 		return nil, nil, err
 	}
-	tools := make([]fantasy.Tool, 0, len(allowed))
+	registry := pipeline.Tools()
 	for _, tool := range allowed {
-		definition := fantasy.FunctionTool{Name: tool.Name, Description: tool.Description}
-		if err := json.Unmarshal(tool.InputSchema, &definition.InputSchema); err != nil {
+		if err := registry.Register(cloudharness.ToolDefinition{
+			Name:        tool.Name,
+			Description: tool.Description,
+			InputSchema: tool.InputSchema,
+			Pool:        harnessExecutionToolPool(tool.Name),
+		}); err != nil {
 			return nil, nil, err
 		}
-		tools = append(tools, definition)
 	}
 	snapshot := session.AgentSnapshot
 	if claim.Subagent != nil {
@@ -152,20 +154,34 @@ func (w *Worker) modelTools(ctx context.Context, session db.Session, claim db.Ha
 		return nil, nil, err
 	}
 	if !hasMCP {
-		return tools, nil, nil
+		return registry.Snapshot(), nil, nil
 	}
 	mcpCatalog, err := w.fetchMCPTools(ctx, claim, token)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, tool := range mcpCatalog.Tools {
-		definition := fantasy.FunctionTool{Name: tool.Name, Description: tool.Description}
-		if err := json.Unmarshal(tool.InputSchema, &definition.InputSchema); err != nil {
+		if err := registry.Register(cloudharness.ToolDefinition{
+			Name:        tool.Name,
+			Description: tool.Description,
+			InputSchema: tool.InputSchema,
+			Pool:        cloudharness.ToolPoolMCP,
+		}); err != nil {
 			return nil, nil, err
 		}
-		tools = append(tools, definition)
 	}
-	return tools, mcpCatalog.ServerInstructions, nil
+	return registry.Snapshot(), mcpCatalog.ServerInstructions, nil
+}
+
+func harnessExecutionToolPool(name string) cloudharness.ToolPool {
+	switch name {
+	case sessioncontract.HarnessSkillTool, "subagent", "send_message", "list_agents":
+		return cloudharness.ToolPoolControl
+	case sessioncontract.HarnessAskUserQuestion:
+		return cloudharness.ToolPoolBuiltin
+	default:
+		return cloudharness.ToolPoolSandbox
+	}
 }
 
 func (w *Worker) fetchMCPTools(ctx context.Context, claim db.HarnessTurnClaim, token string) (sessioncontract.HarnessMCPToolsResponse, error) {

@@ -11,9 +11,10 @@ type Input interface {
 }
 
 const (
-	MessageSourceSkillCatalog    = "skill-catalog"
-	MessageSourceSkillInvocation = "skill-invocation"
-	MessageSourceMCPInstructions = "mcp-instructions"
+	MessageSourceSkillCatalog         = "skill-catalog"
+	MessageSourceSkillInvocation      = "skill-invocation"
+	MessageSourceMCPInstructions      = "mcp-instructions"
+	MessageSourceCompactionCheckpoint = "compaction-checkpoint"
 )
 
 type SkillCatalogEntry struct {
@@ -27,12 +28,14 @@ type MCPInstructionEntry struct {
 }
 
 type UserMessageSource struct {
-	Kind       string                `json:"kind"`
-	Name       string                `json:"name,omitempty"`
-	Update     bool                  `json:"update,omitempty"`
-	Incomplete bool                  `json:"incomplete,omitempty"`
-	Entries    []SkillCatalogEntry   `json:"entries,omitempty"`
-	MCPServers []MCPInstructionEntry `json:"mcp_servers,omitempty"`
+	Kind            string                `json:"kind"`
+	Name            string                `json:"name,omitempty"`
+	Update          bool                  `json:"update,omitempty"`
+	Incomplete      bool                  `json:"incomplete,omitempty"`
+	CompactionID    string                `json:"compaction_id,omitempty"`
+	SourceCommandID string                `json:"source_command_id,omitempty"`
+	Entries         []SkillCatalogEntry   `json:"entries,omitempty"`
+	MCPServers      []MCPInstructionEntry `json:"mcp_servers,omitempty"`
 }
 
 type UserContentBlock struct {
@@ -43,6 +46,7 @@ type UserContentBlock struct {
 	Data       string `json:"data,omitempty"`
 	FileID     string `json:"file_id,omitempty"`
 	URL        string `json:"url,omitempty"`
+	Offloaded  bool   `json:"offloaded,omitempty"`
 }
 
 type UserMessage struct {
@@ -87,6 +91,7 @@ type ToolCall struct {
 type ToolMedia struct {
 	MediaType string `json:"media_type"`
 	Data      string `json:"data,omitempty"`
+	Offloaded bool   `json:"offloaded,omitempty"`
 }
 
 type ToolResult struct {

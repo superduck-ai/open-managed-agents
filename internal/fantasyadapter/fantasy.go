@@ -10,6 +10,8 @@ import (
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
 
+const offloadedImagePlaceholder = "[Earlier image omitted to preserve context budget]"
+
 type FantasyModel struct {
 	model            fantasy.LanguageModel
 	tools            []fantasy.Tool
@@ -212,6 +214,10 @@ func fantasyUserMessage(value harness.UserMessage) (fantasy.Message, error) {
 				parts = append(parts, fantasy.TextPart{Text: block.Text})
 			}
 		case "image":
+			if block.Offloaded {
+				parts = append(parts, fantasy.TextPart{Text: offloadedImagePlaceholder})
+				continue
+			}
 			if block.Data == "" || block.MediaType == "" {
 				continue
 			}
@@ -245,9 +251,22 @@ func fantasyToolResultMessages(value harness.ToolResult) ([]fantasy.Message, err
 		}}, nil
 	}
 	validMedia := make([]harness.ToolMedia, 0, len(value.Media))
+	offloadedCount := 0
 	for _, item := range value.Media {
+		if item.Offloaded {
+			offloadedCount++
+			continue
+		}
 		if item.Data != "" && item.MediaType != "" {
 			validMedia = append(validMedia, item)
+		}
+	}
+	text := value.Text
+	for range offloadedCount {
+		if text == "" {
+			text = offloadedImagePlaceholder
+		} else {
+			text += "\n" + offloadedImagePlaceholder
 		}
 	}
 	if len(validMedia) == 0 {
@@ -255,7 +274,7 @@ func fantasyToolResultMessages(value harness.ToolResult) ([]fantasy.Message, err
 			Role: fantasy.MessageRoleTool,
 			Content: []fantasy.MessagePart{fantasy.ToolResultPart{
 				ToolCallID: string(value.CallID),
-				Output:     fantasy.ToolResultOutputContentText{Text: value.Text},
+				Output:     fantasy.ToolResultOutputContentText{Text: text},
 			}},
 		}}, nil
 	}
@@ -267,7 +286,7 @@ func fantasyToolResultMessages(value harness.ToolResult) ([]fantasy.Message, err
 			Output: fantasy.ToolResultOutputContentMedia{
 				Data:      first.Data,
 				MediaType: first.MediaType,
-				Text:      value.Text,
+				Text:      text,
 			},
 		}},
 	}}

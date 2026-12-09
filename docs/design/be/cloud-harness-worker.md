@@ -41,18 +41,18 @@ Worker 按平台规则、Environment、Agent 或 specialist 指令、工作目�
 
 ## 静态步骤扩展管线（阶段 1）
 
-为在不修改核心模型循环的前提下挂载提示词段落、动态上下文、步骤前注入、压缩决策与错误恢复，`internal/cloudharness` 独立承载静态编译期装配的 `Extension`、`ExtensionBuilder`、`PromptAssembler`、不可变 `StepPipeline` 与通用内置扩展（仅依赖 Go 标准库，零 OMA 内部包与零第三方依赖，由 `internal/cloudharness/boundary_test.go` 在单测中静态守卫，不引入动态插件或运行时 DI 容器，启动期校验失败即报错）；Fantasy 模型适配作为平级包位于 `internal/fantasyadapter`：
+为在不修改核心模型循环的前提下挂载提示词段落、动态上下文、步骤前注入、压缩决策与错误恢复，`internal/cloudharness` 独立承载静态编译期装配的 `Extension`、`ExtensionBuilder`、`PromptAssembler` 与不可变 `StepPipeline`（仅依赖 Go 标准库，零 OMA 内部包与零第三方依赖，且禁止核心包反向 import `ext/*`，由 `internal/cloudharness/boundary_test.go` 在单测中静态守卫）；所有通用内置扩展剥离至 `internal/cloudharness/ext/{compaction,promptctx,guard,toolpolicy}` 子包，通过编译器强制校验其仅消费公开 `Extension` API；Fantasy 模型适配作为平级包位于 `internal/fantasyadapter`：
 
-- **`PromptAssembler`**：将可缓存的 `PromptSection`（按 `(Order, Name)` 排序、同 `Name` 后注册覆盖、支持唯一 `Complete` 整段覆写并在冲突时报错）与 cache-safe 的 `DynamicContext`（禁止重名、按 `(Order, Name)` 排序、`SuppressOptionalContext` 时仅保留 `Required: true`）解耦。
+- **`PromptAssembler`**：将可缓存的 `PromptSection`（按 `(Order, Name)` 排序、同 `Name` 后注册覆盖、支持唯一 `Complete` 整段覆写并在冲突时报错）与 cache-safe 的 `PromptContext`（禁止重名、按 `(Order, Name)` 排序、`SuppressOptionalContext` 时仅保留 `Required: true`）解耦。
 - **管线执行闭环由 `cloudharness` 自身拥有**：
   - `StepPipeline.PrepareStep` 统一执行 `AssemblePrompt -> RunPreStep`（`PreStepMiddleware` 按 `(priority, seq)` 形成 waterfall，可改写提示词/历史、返回 `InjectedMessages`，或以 `Reject: true` 短路返回 `ErrStepRejected`）。
   - `StepPipeline.ExecuteModel` 统一执行模型尝试、失败时的 `ModelErrorMiddleware`（决定 `ModelErrorPropagate` 或携带改写后历史/提示词的 `ModelErrorRetry`，默认上限 3 次）与成功后的 `PostModelMiddleware`。
   - `AgentSystem.WithStepPipeline` 支持本地内存模式与 OMA 分布式 `ClaimedTask` 复用同一套扩展管线；`fantasyadapter.FantasyModel.CompletePrompt` 实现 `PromptModel` 接口，直接消费每步及重试后的 `AssembledPrompt`。
-- **通用内置扩展（Capability Seam 注入）**：`cloudharness` 提供 `NewBasePromptExtension`、`NewTimeContextExtension`、`NewPreStepInjectorExtension` 与 `NewAutoCompactionExtension`。`oma-harness-worker` 仅作为薄宿主适配层，向这组通用扩展注入 OMA 侧 Provider（`base-prompt` 读取已解析的 Agent 提示词、`time-reminder` 注入 `codesessions.HarnessTimeReminder` 并在压缩请求自动抑制、`skills` 在 `PreStep` 优先级 100 注入技能目录与 `/<name>` 调用、`mcp-instructions` 在 `PreStep` 优先级 200 注入 MCP 指令增量、`auto-compaction` 在 `PostModel` 优先级 100 评估压缩触发；同一次 `directModelRun` 内步内重试复用已开启的 `span.model_request_start`）。调用方可通过 `Worker.WithExtensions` 或 `Worker.WithStepPipeline` 静态叠加扩展。
+- **通用内置扩展（Capability Seam 注入，位于 `internal/cloudharness/ext/*`）**：`ext/promptctx` 提供 `NewBasePromptExtension`、`NewTimeContextExtension`、`NewPreStepInjectorExtension` 与 `NewHistoryProjectorExtension`；`ext/compaction` 提供共享压缩契约（`ToolPairingCache`、`CheckpointMessage`、`HistoryPruner`、`SummaryErrorRecoverer`、`TokenMeter`）与 OMA 默认兼容的 `NewAutoCompactionExtension`，并在三个独立子包中分别承载对齐 DeepSeek Harness 的插件 `ext/compaction/basic`、`ext/compaction/pruner` 与 `ext/compaction/imageoffload`（三者彼此零互相 import，由 `boundary_test.go` 静态守卫）；`ext/guard` 提供 `NewToolApprovalExtension`、`NewRepeatToolReminderExtension` 与 `NewTurnStoppingExtension`；`ext/toolpolicy` 提供 `NewToolTimeoutExtension` 与 `NewToolOutputLimitExtension`。`oma-harness-worker` 仅作为薄宿主适配层向这组通用扩展注入 OMA Provider（`base-prompt`、`time-reminder`、`skills`、`mcp-instructions`、`media-resolver`、`auto-compaction`；同一次 `directModelRun` 内步内重试复用已开启的 `span.model_request_start`）。调用方可通过 `Worker.WithExtensions` 或 `Worker.WithStepPipeline` 静态叠加扩展。
 
 ```mermaid
 flowchart LR
-    A["AssemblePrompt (PromptSection + DynamicContext)"] --> B["RunPreStep (skills -> mcp-instructions -> custom)"]
+    A["AssemblePrompt (PromptSection + ToolGuidance + PromptContext)"] --> B["RunPreStep (skills -> mcp-instructions -> custom)"]
     B -- "Reject" --> R["ErrStepRejected"]
     B -- "Accept" --> C["Model Attempt (FantasyModel.Complete)"]
     C -- "Error" --> E["RunModelError"]
@@ -60,6 +60,45 @@ flowchart LR
     E -- "Propagate" --> F["Settle Error Frame"]
     C -- "Success" --> P["RunPostModel (auto-compaction -> custom)"]
     P --> G["CommitModel (EndModelRequest)"]
+```
+
+## 统一工具注册表与三段式工具管线（阶段 2）
+
+参考 DeepSeek Harness 的 `ToolRegistry` 与工具执行管线，`internal/cloudharness` 新增零外部依赖的作用域工具注册表与三段式工具管线，并通过 `internal/fantasyadapter` 统一向模型投影工具 Schema：
+
+- **Scoped `ToolRegistry` 与冻结 `ToolStep`**：按 `ToolPool`（`builtin` / `sandbox` / `mcp` / `control`）统一管理所有工具定义（`ToolDefinition`），支持 `Derive(ToolRestriction{Allow, Deny}...)` 派生子作用域并调用 `Snapshot()` 冻结本步可见工具集。`ToolDefinition.Guidance` 声明工具专属提示词段落，仅在该工具在当前 `ToolStep` 可见时自动并入 `PromptAssembler`，工具被裁剪或隐藏时自动消失；`fantasyadapter.ProjectToolStep` 仅按显式白名单投影 `{Name, Description, InputSchema}` 到 `[]fantasy.Tool`，宿主元数据（超时、并发安全、引导语、回调）绝不泄漏到模型请求。
+- **三段式 `ToolPipeline`（适配云端可挂起边界）**：
+  - `BeforeDispatch`：解析 `ToolStep` 中的工具定义（未知工具返回 `UNKNOWN_TOOL`），依次运行 `PreToolMiddleware` waterfall（`PreToolAllow` / `PreToolDeny` / `PreToolAsk` / `PreToolCancel`）与不可被中间件覆盖的单调安全守卫 `ToolGuard`（`CheckGuards` 可在人工审批 `allow` 后派发前再次执行）。
+  - `Execute`：供本地内联/同步工具运行 `AroundExecute` waterfall（含 `ext/toolpolicy.NewToolTimeoutExtension` 与 panic 兜底隔离），再统一进入 `AfterResult`。
+  - `AfterResult`：供同步工具与云端异步沙箱/MCP 工具终态结算共用，依次执行 `ToolDefinition.ProjectContent` → `PostToolMiddleware` waterfall（`PostToolAccept` / `PostToolBlock`，支持改写结果、阻断失败与附加 `AdditionalContexts`）→ `ToolDefinition.FinalizeContent` → 只读 `OnResult` 观察者。
+- **OMA 工具管线收敛**：`oma-harness-worker` 在 `buildToolStep` 中统一构造本步 `ToolStep` 并由 `fantasyadapter.ProjectToolStep` 输出 `[]fantasy.Tool`；`internal/codesessions` 通过 `ext/guard.NewToolApprovalExtension`、`ext/toolpolicy.NewToolOutputLimitExtension` 与单调守卫，将工具权限审批、执行期复检以及沙箱（Bash 原样 stdout 规则、图片校验、64 KiB 截断）与 MCP 结果规范化收敛进 `ToolPipeline` 的 `BeforeDispatch` / `CheckGuards` / `AfterResult`。
+
+```mermaid
+flowchart LR
+    T["ToolRegistry.Derive -> Snapshot (ToolStep)"] --> P["fantasyadapter.ProjectToolStep -> []fantasy.Tool"]
+    T --> G["ToolGuidance -> PromptAssembler"]
+    C["Model ToolCall"] --> BD["BeforeDispatch: PreExecute -> MonotonicGuards"]
+    BD -- "Ask" --> AP["Pending Approval -> CheckGuards on Allow"]
+    BD -- "Deny / Cancel" --> AR["AfterResult: ProjectContent -> PostExecute(Normalize/Spill/Repeat) -> FinalizeContent -> OnResult"]
+    BD -- "Allow" --> EX["Inline Execute(Around/Timeout) 或 Async Pool(Sandbox/MCP)"]
+    AP --> EX
+    EX --> AR
+```
+
+## 历史投影与回合结束检查点（阶段 3）
+
+参考 DeepSeek Harness 的 `deriveMessages()` 消息投影与 `agent/turn-stopping` 串行检查点，`internal/cloudharness` 新增两项纯标准库扩展机制并接入 `internal/harnessworker`：
+
+- **可组合历史投影链（`HistoryProjector`）**：在持久化历史送入模型请求前，按 `(priority, seq)` 依次执行无副作用投影（`StepPipeline.ProjectHistory` 自动浅拷贝历史切片，绝不原地修改持久化真相源）。`ext/promptctx.NewHistoryProjectorExtension` 与 `ext/compaction/imageoffload.NewRecentLimitExtension` 提供通用能力；`oma-harness-worker` 将 `resolveHistoryMedia` 注册为默认内置扩展 `media-resolver`，使普通模型步骤与压缩摘要步骤共享同一条投影链。
+- **串行回合结束检查点（`TurnStoppingHook`）**：仅在模型自然结束（无待执行工具或挂起动作）并完成结算后触发，按 `(priority, seq)` **串行执行全部注册钩子**（无 `next()` 短路，“数据决定结果”——汇集所有钩子返回的 `ContinueMessages`）。在独立 `AgentSystem` 模式下，非空 `ContinueMessages` 透出在 `Completed.ContinueMessages` 并自动投递到 `InputSender` 续跑；在 `oma-harness-worker` 中通过 `Worker.WithTurnContinuationHandler` 交由宿主层按事务队列语义派发后续轮次，避免破坏已流式推送的 SSE 预览与单在途队头闸门。
+
+```mermaid
+flowchart LR
+    H["Durable History"] --> HP["ProjectHistory (media-resolver -> image-offload -> custom)"]
+    HP --> M["Model Attempt & Commit"]
+    M -- "Natural Stop (no tool calls)" --> TS["CheckTurnStopping (serial: goal -> deliverables -> custom)"]
+    TS -- "ContinueMessages == 0" --> Done["Turn Done"]
+    TS -- "ContinueMessages > 0" --> Cont["AgentSystem InputSender / Worker TurnContinuationHandler"]
 ```
 
 版本 5 的新投递、工具派发与异步工具回传拆分为四个独立 JetStream WorkQueue Stream，其中 `OMA_HARNESS_TURNS` 与 `OMA_HARNESS_RESUMES` 按 `session_uuid` 划分为 32 个确定性虚拟分片（`s00..s31`，`xxhash64(session_uuid) % 32`）以实现多副本会话亲和性（根线程与所有子线程共置在同一分片），工具流与事件流继续使用共享 durable pull consumer：
@@ -261,6 +300,11 @@ Cloud Harness 默认启用自动上下文压缩，触发策略与摘要模板对
 - **纯文本结束触发**：本步没有待执行工具时，事务先提交公开 `agent.message` 与对话历史，暂不发布 `session.status_idle`，直接推进到 `task_kind = compaction`（`compact_continue = false`）。压缩完成后同事务写入 `harness_compaction_summaries`、发布 `agent.thread_context_compacted`（携带 `pre_compaction_tokens` 且不暴露摘要正文），随后结算回合（根线程发布 `session.status_idle`，子线程使用压缩前保留的原始报告回报父线程）。
 - **工具调用中途触发**：本步产生工具调用或用户选择时，事务先记录待压缩标记并正常执行完整工具批次。批次全部工具结算后，事务将全部工具结果写入 `harness_conversation_history` 以闭合工具调用，再推进到 `task_kind = compaction`（`compact_continue = true`）。压缩提交成功后推进到 `task_kind = compaction_continue`，Worker 以原始用户请求（或子线程委派任务）构造续跑提示在压缩后的新上下文中继续执行。
 - **摘要模型调用与失败语义**：`compaction` 任务使用当前线程模型、无工具、无时间提醒，沿用当前线程的 `system` 提示词（保留 Agent 级规则并复用前缀 KV Cache），将 `templates/harness_summary.md.tpl` 附于末尾用户摘要指令中，允许 `max_tokens` 截断产出非空摘要。请求携带 `X-OMA-Model-Purpose: compaction`，网关和 `worker/events` 通道抑制公开消息与思考预览，保留 `span.model_request_start/end` 与计费。压缩失败沿用 3 次重试上限；重试耗尽或被中断时不写入摘要、不破坏已有历史，并按普通失败/中断语义结算当前回合或子线程。
+- **对齐 DeepSeek Harness 的独立压缩扩展包组（`internal/cloudharness/ext/compaction/...`，纯标准库，继续使用 OMA 现有 `cloudharness.Message` 与 PG 会话日志）**：
+  - **共享契约包 `ext/compaction`**（对齐 `packages/compaction/compaction`）：提供 `ToolPairingCache` / `ToolPairingBalancedBefore` / `ToolPairingBalancedAfter` 工具配对边界守卫、`CheckpointMessage` / `FrameSummary`、以及 `HistoryPruner`、`SummaryErrorRecoverer`、`TokenMeter` 等跨插件接口契约（同时保留 `NewAutoCompactionExtension`）。
+  - **独立插件 `ext/compaction/pruner`**（对齐 `compaction-tool-result-pruner`）：实现 `compaction.HistoryPruner`，按 Unicode 码点（rune）裁剪超阈值工具结果文本（默认阈值 `8192`、头 `4096`、尾 `1024`，固定标记 `Marker`），保留 `ToolResult.Media`（含已卸载标记）且单趟幂等收敛；优先于 LLM 摘要执行，剪枝即可降压时直接跳过摘要调用。
+  - **独立插件 `ext/compaction/imageoffload`**（对齐 `compaction-image-offload`）：提供 `NewEngine`（响应 `IMAGE_OFFLOAD_REQUIRED` 的 `ModelErrorMiddleware`、`HistoryProjector` 重放及实现 `compaction.SummaryErrorRecoverer` 的摘要区间恢复 `RecoverSummaryError`）与 `NewRecentLimitExtension`，按请求顺序从最旧的 `UserMessage` / `ToolResult` 图片标记 `Offloaded: true`（不改写原始持久化消息，排除 `AssistantMessage`），`fantasyadapter` 在渲染请求时自动将已卸载图片投影为占位文本而不解码原始图片字节。
+  - **独立插件 `ext/compaction/basic`**（对齐 `compaction-basic`，仅依赖 `ext/compaction` 共享契约，不直接 import `pruner` 或 `imageoffload`）：提供按 `provider/model` 覆盖的预算与保留策略（`ResolveConfig` / `ResolveTargetPolicy` / `ResolveCompactSpec`）、`PreStepMiddleware` 步前压力压缩、`ModelErrorMiddleware` 上下文溢出步内强制压缩与重试（保留 durable prune 降级重试及取消优先语义）、`PostModelMiddleware` 成功清零溢出计数、`<compacted-summary>` 检查点包装与缩减校验、`CompactForModelSwitch` 及 `CompactNow`。`oma-harness-worker` 在 `PrepareStep` 与 `ExecuteModel` 中透传当前模型的 `Provider`、`ModelID`、`ContextWindow` 与 `ReservedCompletionTokens`，使调用方可通过 `Worker.WithExtensions` 独立组合上述插件。
 
 ```mermaid
 flowchart TD

@@ -45,11 +45,24 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
-	history, err = w.resolveHistoryMedia(ctx, claim.Lease.Ref.WorkspaceUUID, history)
+	pipeline, err := w.stepPipeline()
 	if err != nil {
 		return err
 	}
-	return w.runCompactionStream(ctx, claim, modelCfg, history)
+	compactionCtx := withStepScope(ctx, stepScope{
+		session: session,
+		claim:   claim,
+		model:   modelCfg,
+	})
+	history, err = pipeline.ProjectHistory(compactionCtx, cloudharness.HistoryProjectionInput{
+		ThreadID:   threadID,
+		ModelID:    modelCfg.id,
+		Compaction: true,
+	}, history)
+	if err != nil {
+		return err
+	}
+	return w.runCompactionStream(compactionCtx, claim, modelCfg, history)
 }
 
 func (w *Worker) compactionModel(ctx context.Context, threadID cloudharness.ThreadID, config modelConfig, client *http.Client) (*fantasyadapter.FantasyModel, error) {

@@ -24,10 +24,14 @@ type InjectedMessage struct {
 }
 
 type PreStepRequest struct {
-	ThreadID ThreadID
-	Inputs   []StepInput
-	History  []Message
-	Prompt   AssembledPrompt
+	ThreadID                 ThreadID
+	Provider                 string
+	ModelID                  string
+	ContextWindow            int64
+	ReservedCompletionTokens int64
+	Inputs                   []StepInput
+	History                  []Message
+	Prompt                   AssembledPrompt
 }
 
 type PreStepDecision struct {
@@ -70,14 +74,17 @@ const (
 )
 
 type ModelErrorRequest struct {
-	ThreadID      ThreadID
-	Attempt       int
-	Streamed      bool
-	Error         error
-	ErrorType     string
-	ContextWindow int64
-	History       []Message
-	Prompt        AssembledPrompt
+	ThreadID                 ThreadID
+	Provider                 string
+	ModelID                  string
+	Attempt                  int
+	Streamed                 bool
+	Error                    error
+	ErrorType                string
+	ContextWindow            int64
+	ReservedCompletionTokens int64
+	History                  []Message
+	Prompt                   AssembledPrompt
 }
 
 type ModelErrorDecision struct {
@@ -90,6 +97,27 @@ type ModelErrorDecision struct {
 type ModelErrorNext func(ctx context.Context, req ModelErrorRequest) (ModelErrorDecision, error)
 
 type ModelErrorMiddleware func(ctx context.Context, req ModelErrorRequest, next ModelErrorNext) (ModelErrorDecision, error)
+
+type HistoryProjectionInput struct {
+	ThreadID   ThreadID
+	ModelID    string
+	Compaction bool
+}
+
+type HistoryProjector func(ctx context.Context, input HistoryProjectionInput, history []Message) ([]Message, error)
+
+type TurnStoppingInput struct {
+	ThreadID  ThreadID
+	Assistant AssistantMessage
+	History   []Message
+	Usage     *Usage
+}
+
+type TurnStoppingDecision struct {
+	ContinueMessages []InjectedMessage
+}
+
+type TurnStoppingHook func(ctx context.Context, input TurnStoppingInput) (TurnStoppingDecision, error)
 
 type middlewareEntry[T any] struct {
 	name     string
@@ -110,17 +138,26 @@ func sortMiddlewareEntries[T any](entries []middlewareEntry[T]) []middlewareEntr
 }
 
 type ExtensionBuilder struct {
-	extensions  []string
-	prompt      *PromptAssembler
-	preSteps    []middlewareEntry[PreStepMiddleware]
-	postModels  []middlewareEntry[PostModelMiddleware]
-	modelErrors []middlewareEntry[ModelErrorMiddleware]
-	errs        []error
+	extensions        []string
+	prompt            *PromptAssembler
+	tools             *ToolRegistry
+	preSteps          []middlewareEntry[PreStepMiddleware]
+	historyProjectors []middlewareEntry[HistoryProjector]
+	postModels        []middlewareEntry[PostModelMiddleware]
+	modelErrors       []middlewareEntry[ModelErrorMiddleware]
+	turnStopping      []middlewareEntry[TurnStoppingHook]
+	toolPre           []middlewareEntry[PreToolMiddleware]
+	toolGuards        []namedToolGuard
+	toolAround        []middlewareEntry[ToolExecuteMiddleware]
+	toolPost          []middlewareEntry[PostToolMiddleware]
+	toolObservers     []namedToolObserver
+	errs              []error
 }
 
 func NewExtensionBuilder() *ExtensionBuilder {
 	return &ExtensionBuilder{
 		prompt: NewPromptAssembler(),
+		tools:  NewToolRegistry(),
 	}
 }
 
@@ -154,8 +191,8 @@ func (b *ExtensionBuilder) PromptSection(section PromptSection) *ExtensionBuilde
 	return b
 }
 
-func (b *ExtensionBuilder) DynamicContext(dc DynamicContext) *ExtensionBuilder {
-	if err := b.prompt.RegisterDynamicContext(dc); err != nil {
+func (b *ExtensionBuilder) PromptContext(pc PromptContext) *ExtensionBuilder {
+	if err := b.prompt.RegisterPromptContext(pc); err != nil {
 		b.errs = append(b.errs, err)
 	}
 	return b
@@ -167,6 +204,24 @@ func (b *ExtensionBuilder) UsePreStep(name string, priority int, mw PreStepMiddl
 		return b
 	}
 	b.preSteps = append(b.preSteps, middlewareEntry[PreStepMiddleware]{name: name, priority: priority, seq: len(b.preSteps), fn: mw})
+	return b
+}
+
+func (b *ExtensionBuilder) UseHistoryProjector(name string, priority int, projector HistoryProjector) *ExtensionBuilder {
+	if name == "" || projector == nil {
+		b.errs = append(b.errs, fmt.Errorf("%w: history projector %q requires a name and handler", ErrInvalidExtension, name))
+		return b
+	}
+	b.historyProjectors = append(b.historyProjectors, middlewareEntry[HistoryProjector]{name: name, priority: priority, seq: len(b.historyProjectors), fn: projector})
+	return b
+}
+
+func (b *ExtensionBuilder) UseTurnStopping(name string, priority int, hook TurnStoppingHook) *ExtensionBuilder {
+	if name == "" || hook == nil {
+		b.errs = append(b.errs, fmt.Errorf("%w: turn-stopping hook %q requires a name and handler", ErrInvalidExtension, name))
+		return b
+	}
+	b.turnStopping = append(b.turnStopping, middlewareEntry[TurnStoppingHook]{name: name, priority: priority, seq: len(b.turnStopping), fn: hook})
 	return b
 }
 
@@ -188,12 +243,68 @@ func (b *ExtensionBuilder) UseModelError(name string, priority int, mw ModelErro
 	return b
 }
 
+func (b *ExtensionBuilder) Tool(def ToolDefinition) *ExtensionBuilder {
+	if err := b.tools.Register(def); err != nil {
+		b.errs = append(b.errs, err)
+	}
+	return b
+}
+
+func (b *ExtensionBuilder) UseToolPre(name string, priority int, mw PreToolMiddleware) *ExtensionBuilder {
+	if name == "" || mw == nil {
+		b.errs = append(b.errs, fmt.Errorf("%w: tool pre-execute middleware %q requires a name and handler", ErrInvalidExtension, name))
+		return b
+	}
+	b.toolPre = append(b.toolPre, middlewareEntry[PreToolMiddleware]{name: name, priority: priority, seq: len(b.toolPre), fn: mw})
+	return b
+}
+
+func (b *ExtensionBuilder) UseToolGuard(name string, guard ToolGuard) *ExtensionBuilder {
+	if name == "" || guard == nil {
+		b.errs = append(b.errs, fmt.Errorf("%w: tool guard %q requires a name and handler", ErrInvalidExtension, name))
+		return b
+	}
+	b.toolGuards = append(b.toolGuards, namedToolGuard{name: name, guard: guard})
+	return b
+}
+
+func (b *ExtensionBuilder) UseToolExecute(name string, priority int, mw ToolExecuteMiddleware) *ExtensionBuilder {
+	if name == "" || mw == nil {
+		b.errs = append(b.errs, fmt.Errorf("%w: tool execute middleware %q requires a name and handler", ErrInvalidExtension, name))
+		return b
+	}
+	b.toolAround = append(b.toolAround, middlewareEntry[ToolExecuteMiddleware]{name: name, priority: priority, seq: len(b.toolAround), fn: mw})
+	return b
+}
+
+func (b *ExtensionBuilder) UseToolPost(name string, priority int, mw PostToolMiddleware) *ExtensionBuilder {
+	if name == "" || mw == nil {
+		b.errs = append(b.errs, fmt.Errorf("%w: tool post-execute middleware %q requires a name and handler", ErrInvalidExtension, name))
+		return b
+	}
+	b.toolPost = append(b.toolPost, middlewareEntry[PostToolMiddleware]{name: name, priority: priority, seq: len(b.toolPost), fn: mw})
+	return b
+}
+
+func (b *ExtensionBuilder) OnToolResult(name string, observer ToolResultObserver) *ExtensionBuilder {
+	if name == "" || observer == nil {
+		b.errs = append(b.errs, fmt.Errorf("%w: tool result observer %q requires a name and handler", ErrInvalidExtension, name))
+		return b
+	}
+	b.toolObservers = append(b.toolObservers, namedToolObserver{name: name, observer: observer})
+	return b
+}
+
 type StepPipeline struct {
-	extensions  []string
-	prompt      *PromptAssembler
-	preSteps    []middlewareEntry[PreStepMiddleware]
-	postModels  []middlewareEntry[PostModelMiddleware]
-	modelErrors []middlewareEntry[ModelErrorMiddleware]
+	extensions        []string
+	prompt            *PromptAssembler
+	tools             *ToolRegistry
+	toolPipeline      *ToolPipeline
+	preSteps          []middlewareEntry[PreStepMiddleware]
+	historyProjectors []middlewareEntry[HistoryProjector]
+	postModels        []middlewareEntry[PostModelMiddleware]
+	modelErrors       []middlewareEntry[ModelErrorMiddleware]
+	turnStopping      []middlewareEntry[TurnStoppingHook]
 }
 
 func (b *ExtensionBuilder) Build() (*StepPipeline, error) {
@@ -201,12 +312,36 @@ func (b *ExtensionBuilder) Build() (*StepPipeline, error) {
 		return nil, errors.Join(b.errs...)
 	}
 	return &StepPipeline{
-		extensions:  slices.Clone(b.extensions),
-		prompt:      b.prompt.Clone(),
-		preSteps:    sortMiddlewareEntries(b.preSteps),
-		postModels:  sortMiddlewareEntries(b.postModels),
-		modelErrors: sortMiddlewareEntries(b.modelErrors),
+		extensions: slices.Clone(b.extensions),
+		prompt:     b.prompt.Clone(),
+		tools:      b.tools.Derive(),
+		toolPipeline: &ToolPipeline{
+			pre:       sortMiddlewareEntries(b.toolPre),
+			guards:    slices.Clone(b.toolGuards),
+			around:    sortMiddlewareEntries(b.toolAround),
+			post:      sortMiddlewareEntries(b.toolPost),
+			observers: slices.Clone(b.toolObservers),
+		},
+		preSteps:          sortMiddlewareEntries(b.preSteps),
+		historyProjectors: sortMiddlewareEntries(b.historyProjectors),
+		postModels:        sortMiddlewareEntries(b.postModels),
+		modelErrors:       sortMiddlewareEntries(b.modelErrors),
+		turnStopping:      sortMiddlewareEntries(b.turnStopping),
 	}, nil
+}
+
+func (p *StepPipeline) Tools() *ToolRegistry {
+	if p == nil || p.tools == nil {
+		return NewToolRegistry()
+	}
+	return p.tools.Derive()
+}
+
+func (p *StepPipeline) ToolPipeline() *ToolPipeline {
+	if p == nil || p.toolPipeline == nil {
+		return &ToolPipeline{}
+	}
+	return p.toolPipeline
 }
 
 func (p *StepPipeline) ExtensionNames() []string {
@@ -259,6 +394,38 @@ func (p *StepPipeline) RunPostModel(ctx context.Context, req PostModelRequest) (
 		}
 	}
 	return next(ctx, req)
+}
+
+func (p *StepPipeline) ProjectHistory(ctx context.Context, input HistoryProjectionInput, history []Message) ([]Message, error) {
+	projected := slices.Clone(history)
+	if p == nil || len(p.historyProjectors) == 0 {
+		return projected, nil
+	}
+	var err error
+	for _, entry := range p.historyProjectors {
+		projected, err = entry.fn(ctx, input, projected)
+		if err != nil {
+			return nil, fmt.Errorf("project history %q: %w", entry.name, err)
+		}
+	}
+	return projected, nil
+}
+
+func (p *StepPipeline) CheckTurnStopping(ctx context.Context, input TurnStoppingInput) (TurnStoppingDecision, error) {
+	if p == nil || len(p.turnStopping) == 0 {
+		return TurnStoppingDecision{}, nil
+	}
+	var merged TurnStoppingDecision
+	for _, entry := range p.turnStopping {
+		decision, err := entry.fn(ctx, input)
+		if err != nil {
+			return TurnStoppingDecision{}, fmt.Errorf("turn-stopping hook %q: %w", entry.name, err)
+		}
+		if len(decision.ContinueMessages) > 0 {
+			merged.ContinueMessages = append(merged.ContinueMessages, decision.ContinueMessages...)
+		}
+	}
+	return merged, nil
 }
 
 func (p *StepPipeline) RunModelError(ctx context.Context, req ModelErrorRequest) (ModelErrorDecision, error) {

@@ -217,6 +217,7 @@ func (w *Worker) runModelStreamWithPrompt(
 	var stream workerModelStream
 	var facts codesessions.HarnessModelFacts
 	var completedMsg cloudharness.AssistantMessage
+	var completedUsage *cloudharness.Usage
 	var compact bool
 	var preCompactionTokens int64
 	attempted, finalized := false, false
@@ -225,10 +226,13 @@ func (w *Worker) runModelStreamWithPrompt(
 		ModelPolicy: codesessions.HarnessModelWork(claim.Subagent != nil),
 		CompleteModel: func(runCtx context.Context) (cloudharness.ModelCompleted, error) {
 			outcome, execErr := pipeline.ExecuteModel(runCtx, cloudharness.ModelExecutionInput{
-				ThreadID:      threadID,
-				ContextWindow: config.contextWindow,
-				Prompt:        prompt,
-				History:       history,
+				ThreadID:                 threadID,
+				Provider:                 config.providerSlug(),
+				ModelID:                  config.id,
+				ContextWindow:            config.contextWindow,
+				ReservedCompletionTokens: config.maxOutputTokens,
+				Prompt:                   prompt,
+				History:                  history,
 			}, func(attemptCtx context.Context, req cloudharness.ModelRequest) (cloudharness.ModelAttemptResult, error) {
 				attempted = true
 				stream = workerModelStream{
@@ -246,6 +250,7 @@ func (w *Worker) runModelStreamWithPrompt(
 				}
 				completedMsg = stream.assistantMessage(result.Message)
 				result.Usage = effectiveUsage(facts.Usage, result.Usage)
+				completedUsage = result.Usage
 				return cloudharness.ModelAttemptResult{
 					Completed: result,
 					Streamed:  stream.emitted,
@@ -280,7 +285,37 @@ func (w *Worker) runModelStreamWithPrompt(
 	if err := errors.Join(stepErr, finishErr); err != nil {
 		return cloudharness.AssistantMessage{}, false, fmt.Errorf("harness model stream: %w", err)
 	}
+	if finalized && len(completedMsg.Calls) == 0 {
+		if err := w.runTurnStopping(ctx, pipeline, claim, threadID, completedMsg, history, completedUsage); err != nil {
+			return completedMsg, finalized, fmt.Errorf("harness turn stopping: %w", err)
+		}
+	}
 	return completedMsg, finalized, nil
+}
+
+func (w *Worker) runTurnStopping(
+	ctx context.Context,
+	pipeline *cloudharness.StepPipeline,
+	claim db.HarnessTurnClaim,
+	threadID cloudharness.ThreadID,
+	assistant cloudharness.AssistantMessage,
+	history []cloudharness.Message,
+	usage *cloudharness.Usage,
+) error {
+	fullHistory := append(slices.Clone(history), assistant)
+	decision, err := pipeline.CheckTurnStopping(ctx, cloudharness.TurnStoppingInput{
+		ThreadID:  threadID,
+		Assistant: assistant,
+		History:   fullHistory,
+		Usage:     usage,
+	})
+	if err != nil {
+		return err
+	}
+	if len(decision.ContinueMessages) > 0 && w.turnContinuation != nil {
+		return w.turnContinuation(ctx, claim, decision.ContinueMessages)
+	}
+	return nil
 }
 
 func (w *Worker) executeModelAttempt(

@@ -1,25 +1,21 @@
 package codesessions
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
-	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 const (
-	harnessMCPLargeOutputRunes = 100_000
-	HarnessMCPDeniedToolText   = "Tool call is no longer allowed by the session policy."
+	HarnessMCPDeniedToolText = "Tool call is no longer allowed by the session policy."
 )
 
 type HarnessMCPExecutionTarget struct {
@@ -129,89 +125,7 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 }
 
 func FormatHarnessMCPResult(state string, rawJSON json.RawMessage, errMsg string) sessioncontract.HarnessToolResult {
-	switch state {
-	case db.HarnessMCPCallStateExpired:
-		return sessioncontract.HarnessToolResult{Text: "Tool call expired before completion. Remote tool outcome is unknown; verify external state before repeating operations with side effects.", Failed: true}
-	case db.HarnessMCPCallStateCancelled:
-		return sessioncontract.HarnessToolResult{Text: "Tool call interrupted.", Failed: true}
-	case db.HarnessMCPCallStateLost:
-		return sessioncontract.HarnessToolResult{Text: "Remote tool outcome is unknown. Verify external state before repeating operations with side effects.", Failed: true}
-	case db.HarnessMCPCallStateAuthFailed:
-		return sessioncontract.HarnessToolResult{Text: "MCP server authentication failed during tool execution.", Failed: true}
-	case db.HarnessMCPCallStateConnectionFailed:
-		if msg := strings.ReplaceAll(errMsg, "\x00", ""); msg != "" {
-			return sessioncontract.HarnessToolResult{Text: "MCP tool call failed: " + msg, Failed: true}
-		}
-		return sessioncontract.HarnessToolResult{Text: "MCP server connection failed during tool execution.", Failed: true}
-	}
-	if len(rawJSON) == 0 {
-		if state != db.HarnessMCPCallStateSucceeded {
-			return sessioncontract.HarnessToolResult{Text: cmp.Or(strings.ReplaceAll(errMsg, "\x00", ""), "The MCP tool failed."), Failed: true}
-		}
-		return sessioncontract.HarnessToolResult{Text: "(no output)"}
-	}
-	var output struct {
-		Content           []harnessRawContentBlock `json:"content"`
-		StructuredContent json.RawMessage          `json:"structuredContent"`
-		IsError           bool                     `json:"isError"`
-	}
-	if err := json.Unmarshal(rawJSON, &output); err != nil {
-		return sessioncontract.HarnessToolResult{Text: "The MCP tool result could not be read. Verify external state before repeating operations with side effects.", Failed: true}
-	}
-	var text strings.Builder
-	var media []sessioncontract.HarnessToolMedia
-	hasText := false
-	for _, block := range output.Content {
-		switch block.Type {
-		case "audio", "resource", "resource_link":
-			return sessioncontract.HarnessToolResult{Text: "MCP tool returned unsupported non-text content. The remote call completed and was not retried.", Failed: true}
-		case messagemedia.BlockImage:
-			image, ok := extractHarnessImageBlock(block)
-			if !ok {
-				return sessioncontract.HarnessToolResult{Text: "MCP tool returned an invalid or unsupported image. The remote call completed and was not retried.", Failed: true}
-			}
-			media = append(media, image)
-		case "text":
-			if block.Text == nil {
-				continue
-			}
-			if hasText && text.Len() > 0 {
-				text.WriteByte('\n')
-			}
-			hasText = true
-			text.WriteString(*block.Text)
-		}
-	}
-	value := text.String()
-	if !hasText && len(media) == 0 && len(output.StructuredContent) > 0 && string(output.StructuredContent) != "null" {
-		value = string(output.StructuredContent)
-	}
-	value = strings.ReplaceAll(value, "\x00", "")
-	failed := state != db.HarnessMCPCallStateSucceeded || output.IsError
-	if value == "" && !hasText && len(media) == 0 {
-		if failed {
-			value = cmp.Or(strings.ReplaceAll(errMsg, "\x00", ""), "The MCP tool failed.")
-		} else {
-			value = "(no output)"
-		}
-	}
-	return sessioncontract.HarnessToolResult{Text: truncateHarnessMCPOutput(value), Media: media, Failed: failed}
-}
-
-func truncateHarnessMCPOutput(value string) string {
-	const suffix = "\n[Tool result truncated]"
-	if len(value) <= sessioncontract.HarnessToolResultMaxBytes && utf8.RuneCountInString(value) <= harnessMCPLargeOutputRunes {
-		return value
-	}
-	limit := sessioncontract.HarnessToolResultMaxBytes - len(suffix)
-	if len(value) > limit {
-		end := limit
-		for end > 0 && !utf8.RuneStart(value[end]) {
-			end--
-		}
-		return value[:end] + suffix
-	}
-	return value
+	return runMCPResultPipeline(state, rawJSON, errMsg)
 }
 
 func (h *Handler) maintainHarnessMCPToolCalls(ctx context.Context) error {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 )
 
 type fakePromptModel struct {
@@ -23,17 +22,16 @@ func (m *fakePromptModel) CompletePrompt(_ context.Context, req ModelRequest) (M
 	return m.handler(attempt, req)
 }
 
-func TestBuiltinExtensionsRejectInvalidConfigurationAndPreStepRejection(t *testing.T) {
-	if _, err := NewExtensionBuilder().Use(NewBasePromptExtension(nil)).Build(); !errors.Is(err, ErrInvalidPromptRegistration) {
-		t.Fatalf("nil base prompt err = %v, want ErrInvalidPromptRegistration", err)
+func TestStepRunnerRejectsPreStepAndPropagatesHookErrors(t *testing.T) {
+	if _, err := NewExtensionBuilder().UseHistoryProjector("", 10, func(_ context.Context, _ HistoryProjectionInput, h []Message) ([]Message, error) {
+		return h, nil
+	}).Build(); !errors.Is(err, ErrInvalidExtension) {
+		t.Fatalf("empty projector name err = %v, want ErrInvalidExtension", err)
 	}
-	if _, err := NewExtensionBuilder().Use(NewPreStepInjectorExtension("skills", 10, nil)).Build(); !errors.Is(err, ErrInvalidExtension) {
-		t.Fatalf("nil injector err = %v, want ErrInvalidExtension", err)
-	}
-	if _, err := NewExtensionBuilder().Use(NewPreStepInjectorExtension("", 10, func(context.Context, PreStepRequest) ([]InjectedMessage, error) {
-		return nil, nil
-	})).Build(); !errors.Is(err, ErrInvalidExtension) {
-		t.Fatalf("empty injector name err = %v, want ErrInvalidExtension", err)
+	if _, err := NewExtensionBuilder().UseTurnStopping("", 10, func(context.Context, TurnStoppingInput) (TurnStoppingDecision, error) {
+		return TurnStoppingDecision{}, nil
+	}).Build(); !errors.Is(err, ErrInvalidExtension) {
+		t.Fatalf("empty turn-stopping name err = %v, want ErrInvalidExtension", err)
 	}
 
 	called := false
@@ -62,7 +60,6 @@ func TestBuiltinExtensionsRejectInvalidConfigurationAndPreStepRejection(t *testi
 }
 
 func TestStandaloneAgentSystemRunsFullStepPipelineWithoutHostDependencies(t *testing.T) {
-	fixedTime := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	model := &fakePromptModel{
 		handler: func(attempt int, req ModelRequest) (ModelCompleted, error) {
 			if attempt == 0 {
@@ -76,19 +73,43 @@ func TestStandaloneAgentSystemRunsFullStepPipelineWithoutHostDependencies(t *tes
 		},
 	}
 	pipeline, err := NewExtensionBuilder().
-		Use(
-			NewBasePromptExtension(func(context.Context, PromptAssembleInput) (string, error) {
+		PromptSection(PromptSection{
+			Name:  "system:base",
+			Order: 100,
+			Render: func(context.Context, PromptAssembleInput) (string, error) {
 				return "Standalone harness base prompt.", nil
-			}),
-			NewTimeContextExtension(func() time.Time { return fixedTime }, nil),
-			NewPreStepInjectorExtension("context-injector", 100, func(context.Context, PreStepRequest) ([]InjectedMessage, error) {
-				return []InjectedMessage{{
-					ID:      "inj-1",
-					Message: UserMessage{Text: "injected catalog"},
-				}}, nil
-			}),
-			NewAutoCompactionExtension(),
-		).
+			},
+		}).
+		PromptContext(PromptContext{
+			Name:  "context:time",
+			Order: 100,
+			Render: func(context.Context, PromptAssembleInput) (string, error) {
+				return "2026-12-08T12:00:00Z", nil
+			},
+		}).
+		UsePreStep("inject", 100, func(ctx context.Context, req PreStepRequest, next PreStepNext) (PreStepDecision, error) {
+			decision, err := next(ctx, req)
+			if err != nil {
+				return decision, err
+			}
+			decision.InjectedMessages = append(decision.InjectedMessages, InjectedMessage{
+				ID:      "inj-1",
+				Message: UserMessage{Text: "injected catalog"},
+			})
+			return decision, nil
+		}).
+		UsePostModel("auto-compact", 100, func(ctx context.Context, req PostModelRequest, next PostModelNext) (PostModelDecision, error) {
+			decision, err := next(ctx, req)
+			if err != nil {
+				return decision, err
+			}
+			used := StepContextTokens(req.Usage, req.EstimatedInput, req.EstimatedOutput)
+			if ShouldAutoCompact(req.ContextWindow, used) {
+				decision.RequestCompaction = true
+				decision.PreCompactionTokens = used
+			}
+			return decision, nil
+		}).
 		UseModelError("recover-overflow", 100, func(ctx context.Context, req ModelErrorRequest, next ModelErrorNext) (ModelErrorDecision, error) {
 			if req.Attempt == 0 {
 				return ModelErrorDecision{

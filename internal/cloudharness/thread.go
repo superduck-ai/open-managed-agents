@@ -105,6 +105,7 @@ type Completed struct {
 	ContextWindow       uint
 	RequestCompaction   bool
 	PreCompactionTokens int64
+	ContinueMessages    []InjectedMessage
 }
 
 func (Skipped) stepOutcome()   {}
@@ -374,12 +375,41 @@ func (t *threadExecution) completeModel(ctx context.Context, pending Work, notif
 	if err != nil {
 		return nil, nil, err
 	}
+	var continueMessages []InjectedMessage
+	if next == nil && t.system.task == nil && t.system.pipeline != nil {
+		history, _, _, loadErr := t.system.memory.LoadHistoryWithAncestors(ctx, t.id)
+		if loadErr != nil {
+			return nil, nil, loadErr
+		}
+		stopDecision, stopErr := t.system.pipeline.CheckTurnStopping(ctx, TurnStoppingInput{
+			ThreadID:  t.id,
+			Assistant: result.Message,
+			History:   history,
+			Usage:     result.Usage,
+		})
+		if stopErr != nil {
+			return nil, nil, stopErr
+		}
+		continueMessages = stopDecision.ContinueMessages
+		if len(continueMessages) > 0 && t.system.Sender() != nil {
+			for _, item := range continueMessages {
+				if err := t.system.Sender().SendToInputQueue(ctx, InputMessage{
+					GroupID:   t.id,
+					Content:   item.Message,
+					Synthetic: true,
+				}, item.ID); err != nil {
+					return nil, nil, fmt.Errorf("enqueue turn continuation: %w", err)
+				}
+			}
+		}
+	}
 	notify(t.id, AgentEvent{Kind: CompletionFinished, Usage: result.Usage})
 	return Completed{
 		Usage:               result.Usage,
 		ContextWindow:       result.ContextWindow,
 		RequestCompaction:   postModel.RequestCompaction,
 		PreCompactionTokens: postModel.PreCompactionTokens,
+		ContinueMessages:    continueMessages,
 	}, next, nil
 }
 
@@ -426,11 +456,17 @@ func (t *threadExecution) runModel(ctx context.Context, notify func(ThreadID, Ag
 		}
 		history = append(history, injected.Message)
 	}
+	projectedHistory, err := t.system.pipeline.ProjectHistory(ctx, HistoryProjectionInput{
+		ThreadID: t.id,
+	}, history)
+	if err != nil {
+		return ModelCompleted{}, PostModelDecision{}, err
+	}
 	notify(t.id, AgentEvent{Kind: CompletionStarted})
 	outcome, err := t.system.pipeline.ExecuteModel(ctx, ModelExecutionInput{
 		ThreadID: t.id,
 		Prompt:   preStep.Prompt,
-		History:  history,
+		History:  projectedHistory,
 	}, func(runCtx context.Context, req ModelRequest) (ModelAttemptResult, error) {
 		var completed ModelCompleted
 		var callErr error
@@ -519,15 +555,29 @@ func (t *threadExecution) dispatchTool(ctx context.Context, work ToolWork, notif
 	if t.system.Sender() == nil {
 		return errors.New("input sender is required for tool results")
 	}
+	var toolStep *ToolStep
+	if t.system.tools == nil && t.system.pipeline != nil {
+		toolStep = t.system.pipeline.Tools().Snapshot()
+	}
 	for _, call := range work.Calls {
 		if hasResult(work.Received, call.ID) || hasResult(work.Executed, call.ID) {
 			continue
 		}
-		if t.system.tools == nil {
+		if t.system.tools == nil && t.system.pipeline == nil {
 			return errors.New("tool executor is required for pending tool work")
 		}
 		notify(t.id, AgentEvent{Kind: ToolExecutionStarted, Call: call})
-		result := t.system.tools.Execute(ctx, call)
+		var result ToolResult
+		if t.system.tools != nil {
+			result = t.system.tools.Execute(ctx, call)
+		} else {
+			outcome := t.system.pipeline.ToolPipeline().Execute(ctx, ToolExecution{
+				ThreadID: t.id,
+				Call:     call,
+				Step:     toolStep,
+			})
+			result = outcome.Result
+		}
 		if result.CallID != call.ID {
 			return fmt.Errorf("%w: tool result %q does not match call %q", ErrUnexpectedInput, result.CallID, call.ID)
 		}

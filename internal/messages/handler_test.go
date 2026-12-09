@@ -134,14 +134,39 @@ func TestSanitizedRequestHeadersDropTraceContext(t *testing.T) {
 	source.Set("Tracestate", "oma=internal")
 	source.Set("X-OMA-Model-Purpose", "compaction")
 	source.Set("Authorization", "Bearer secret")
+	source.Set("Anthropic-Organization-Id", "org-local")
+	source.Set("Anthropic-Workspace-Id", "wrkspc_local")
 	source.Set("Anthropic-Version", "2023-06-01")
 	headers := sanitizedRequestHeaders(source)
-	for _, name := range []string{"Traceparent", "Tracestate", "Authorization", "X-OMA-Model-Purpose"} {
+	for _, name := range []string{"Traceparent", "Tracestate", "Authorization", "X-OMA-Model-Purpose", "Anthropic-Organization-Id", "Anthropic-Workspace-Id"} {
 		if headers.Get(name) != "" {
 			t.Fatalf("%s forwarded upstream", name)
 		}
 	}
 	if headers.Get("Anthropic-Version") != "2023-06-01" {
 		t.Fatal("protocol header dropped")
+	}
+}
+
+func TestCopyResponseHeadersDropsUpstreamIdentityHeaders(t *testing.T) {
+	destination := http.Header{}
+	destination.Set("Anthropic-Organization-Id", "org-local")
+	destination.Set("Anthropic-Workspace-Id", "wrkspc_local")
+
+	source := http.Header{}
+	source.Set("Anthropic-Organization-Id", "org-upstream")
+	source.Set("Anthropic-Workspace-Id", "wrkspc_upstream")
+	source.Set("Request-Id", "req_upstream")
+
+	copyResponseHeaders(destination, source)
+
+	if values := destination.Values("Anthropic-Organization-Id"); len(values) != 1 || values[0] != "org-local" {
+		t.Fatalf("Anthropic-Organization-Id = %v, want [org-local]", values)
+	}
+	if values := destination.Values("Anthropic-Workspace-Id"); len(values) != 1 || values[0] != "wrkspc_local" {
+		t.Fatalf("Anthropic-Workspace-Id = %v, want [wrkspc_local]", values)
+	}
+	if got := destination.Get("Request-Id"); got != "req_upstream" {
+		t.Fatalf("Request-Id = %q, want req_upstream", got)
 	}
 }

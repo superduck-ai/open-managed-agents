@@ -42,7 +42,7 @@ func bindAndValidateWorkspaceHeader(r *http.Request, principal auth.Principal, w
 		principal.WorkspaceExternalID = workspaceExternalID
 	}
 	if requestedWorkspace := strings.TrimSpace(r.Header.Get("Anthropic-Workspace-Id")); requestedWorkspace != "" && requestedWorkspace != principal.WorkspaceExternalID {
-		return auth.Principal{}, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "anthropic-workspace-id header does not match credential workspace")
+		return auth.Principal{}, serviceWorkspaceMismatch()
 	}
 	return principal, nil
 }

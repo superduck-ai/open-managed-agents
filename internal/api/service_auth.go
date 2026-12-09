@@ -34,6 +34,16 @@ func (s *Server) authenticateService(r *http.Request) (auth.Principal, *httpapi.
 	if err != nil {
 		return auth.Principal{}, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
 	}
+	return bindAndValidateWorkspaceHeader(r, principal, workspace.ExternalID)
+}
+
+func bindAndValidateWorkspaceHeader(r *http.Request, principal auth.Principal, workspaceExternalID string) (auth.Principal, *httpapi.Error) {
+	if principal.WorkspaceExternalID == "" {
+		principal.WorkspaceExternalID = workspaceExternalID
+	}
+	if requestedWorkspace := strings.TrimSpace(r.Header.Get("Anthropic-Workspace-Id")); requestedWorkspace != "" && requestedWorkspace != principal.WorkspaceExternalID {
+		return auth.Principal{}, serviceWorkspaceMismatch()
+	}
 	return principal, nil
 }
 

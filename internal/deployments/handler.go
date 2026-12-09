@@ -29,9 +29,8 @@ import (
 )
 
 const (
-	maxDeploymentBodySize      = 4 << 20
-	managedAgentsBeta          = "managed-agents-2026-04-01"
-	defaultAnthropicAPIVersion = "2023-06-01"
+	maxDeploymentBodySize = 4 << 20
+	managedAgentsBeta     = "managed-agents-2026-04-01"
 )
 
 type Handler struct {
@@ -1533,7 +1532,7 @@ func deploymentAPIContractEnabled(r *http.Request) bool {
 	if ok && principal.CredentialType == auth.CredentialTypePlatformSession && r.URL.Query().Get("beta") == "true" {
 		return true
 	}
-	if strings.TrimSpace(r.Header.Get("anthropic-version")) != defaultAnthropicAPIVersion {
+	if !isValidAnthropicAPIVersion(strings.TrimSpace(r.Header.Get("anthropic-version"))) {
 		return false
 	}
 	for _, value := range r.Header.Values("anthropic-beta") {
@@ -1544,6 +1543,11 @@ func deploymentAPIContractEnabled(r *http.Request) bool {
 		}
 	}
 	return false
+}
+
+func isValidAnthropicAPIVersion(version string) bool {
+	_, err := time.Parse("2006-01-02", version)
+	return err == nil
 }
 
 func parseOptionalBool(r *http.Request, name string) (bool, error) {

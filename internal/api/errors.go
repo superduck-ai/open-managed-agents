@@ -64,3 +64,7 @@ func platformOrganizationNotFound() *httpapi.Error {
 func platformAuthorizationUnavailable() *httpapi.Error {
 	return httpapi.NewError(http.StatusServiceUnavailable, "api_error", "Platform authorization unavailable")
 }
+
+func serviceWorkspaceMismatch() *httpapi.Error {
+	return httpapi.NewError(http.StatusBadRequest, "invalid_request_error", "anthropic-workspace-id header does not match credential workspace")
+}

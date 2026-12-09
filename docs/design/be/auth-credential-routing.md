@@ -168,7 +168,7 @@ http.SetCookie(w, &http.Cookie{
 ## 4. 兼容边界
 
 1. **凭证路由选择** — `/v1/*` 按上述凭证规则分流；控制台 `/api/*` 仍使用平台 session。下述 workspace 鉴权规则同时适用于这两类平台请求。
-2. **workspace API key 逻辑** — 保持工作区凭据语义，检查目标空间未归档，不获得组织管理权限；`POST /v1/messages` 额外接受受路径、active session 与 CCR worker lease 约束的 OAuth-compatible token。`/v1/filestore` 不接受上述凭证，只接受绑定单个 filesystem 的 Filestore JWT；Code Session Ingress 与 `/v1/messages` 的既有鉴权不受影响。
+2. **workspace API key 逻辑** — 保持工作区凭据语义，检查目标空间未归档，不获得组织管理权限；`POST /v1/messages` 额外接受受路径、active session 与 CCR worker lease 约束的 OAuth-compatible token。所有通过 `serviceAuthMiddleware` 鉴权的 `/v1/*` 请求都会以目标工作区兜底填充 `WorkspaceExternalID`，若客户端显式携带 `Anthropic-Workspace-Id` 且与凭证所属工作区不一致则返回 `400 invalid_request_error`，鉴权成功后响应自动输出 `anthropic-organization-id` 与 `anthropic-workspace-id`（控制台 Cookie 会话与 Filestore JWT 不输出这两个头，`POST /v1/messages` 透传层双向剔除同名上游头防止冲突）。`/v1/filestore` 不接受上述凭证，只接受绑定单个 filesystem 的 Filestore JWT；Code Session Ingress 与 `/v1/messages` 的既有鉴权不受影响。
 3. **platform session 持久化结构** — 不变。session cookie 仍保存登录时解析出的默认 workspace 身份，不写回请求级 workspace。请求携带 `X-Workspace-ID` 或 `workspace_id` 时，鉴权层把客户端值解析为本次请求的 workspace scope；未指定或使用 `default` 时解析默认 workspace，同样验证权限。Default 仅按当前组织角色投影并忽略历史成员；普通空间 Org Admin 继承管理权限，其他组织成员必须具有有效显式关系。目标 workspace 不存在、已归档或用户无权访问时返回 `403`；**没有 active API key 不影响平台鉴权**。登录身份查询完全不关联 API key，已有 session 的 UUID 刷新也不以缺少 API key 为触发条件，保证停用所有 key 后仍可重新登录。不新增 `created_by_user_uuid` 列，也不通过资源创建者判断操作权限。
 
 ### 4.1 平台鉴权与资源创建者

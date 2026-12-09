@@ -7,21 +7,20 @@ OMA `/v1` combines stable compatibility endpoints with beta contracts from diffe
 
 | Resource | Query | Headers |
 | --- | --- | --- |
-| Models, stable Messages | None | Messages should send `anthropic-version: 2023-06-01` |
-| Beta Messages | `beta=true` | `anthropic-version: 2023-06-01`; add the beta feature identifiers required by the selected fields to `anthropic-beta` |
+| Models, stable Messages | None | Messages should send `anthropic-version` (for example `2023-06-01` or `2026-10-21`) |
+| Beta Messages | `beta=true` | `anthropic-version`; add the beta feature identifiers required by the selected fields to `anthropic-beta` |
 | Stable Message Batches shape | None | `anthropic-version` |
 | Beta Message Batches shape | `beta=true` | `anthropic-beta: message-batches-2024-09-24` |
-| Agents and ordinary Session endpoints | None | No general beta requirement |
+| Agents, Environments, Memory Stores, Vaults, and ordinary Session endpoints | Optional `beta=true` | No mandatory beta header on OMA; official CLI and SDK headers such as `anthropic-beta: managed-agents-2026-04-01` and `agent-memory-2026-07-22` are accepted |
 | Session threads (API key) | None | `anthropic-beta: managed-agents-2026-04-01` |
-| Environments, Memory Stores, Vaults | `beta=true` | No additional beta header |
 | Files | None | Legacy Files beta header is accepted but not required |
 | Skills | No general requirement | `skills-2025-10-02` selects legacy compatibility behavior |
-| Deployments, Deployment Runs | None | `anthropic-version: 2023-06-01` and `anthropic-beta: managed-agents-2026-04-01` |
+| Deployments, Deployment Runs (API key) | None (console cookie sessions may use `?beta=true`) | Valid `YYYY-MM-DD` `anthropic-version` (for example `2023-06-01` or `2026-10-21`) and `anthropic-beta: managed-agents-2026-04-01` |
 | Webhooks | None | `anthropic-beta: webhooks-2026-03-01` |
 | MCP Tunnel management | None | `anthropic-beta: mcp-tunnels-2026-06-22` (also accepts `mcp-tunnels-2026-05-19`) |
 
 <Warning>
-  Console cookie sessions may use a `?beta=true` shortcut on some routes. API-key clients should follow the requirements for each resource.
+  Console cookie sessions may use a `?beta=true` shortcut on some routes. API-key clients should follow the requirements for each resource. When an API-key or service-credential client sends `anthropic-workspace-id`, it must match the credential's workspace or the request is rejected with `400 invalid_request_error`.
 </Warning>
 
-`anthropic-beta` may be repeated or comma-separated. Deployment contracts currently require the exact API version above. Messages forwards the query string and compatible caller headers to the configured upstream. Verify the headers emitted by your SDK before upgrading.
+`anthropic-beta` may be repeated or comma-separated. API-key and service-credential authenticated `/v1` responses (excluding console cookie sessions and Filestore JWT endpoints) include `anthropic-organization-id` and `anthropic-workspace-id` headers so clients such as `ant apply` can record workspace origin metadata. For API-key requests, Deployments accept any valid `YYYY-MM-DD` `anthropic-version` header alongside `anthropic-beta: managed-agents-2026-04-01` (console cookie sessions may use `?beta=true`). Messages forwards the query string and compatible caller headers to the configured upstream while keeping OMA's own organization and workspace response headers authoritative. Verify the headers emitted by your SDK before upgrading.

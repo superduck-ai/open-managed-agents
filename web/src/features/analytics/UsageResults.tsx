@@ -263,7 +263,7 @@ function SeriesTooltip({
   locale,
 }: {
   active?: boolean;
-  payload?: Array<{ payload: SeriesPoint }>;
+  payload?: ReadonlyArray<{ payload?: SeriesPoint }>;
   label?: string | number;
   locale: string;
 }) {

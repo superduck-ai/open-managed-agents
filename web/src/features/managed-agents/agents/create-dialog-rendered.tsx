@@ -29,7 +29,9 @@ import { type AgentModelOption, selectedSkillReferences, toggleSkill, updateDraf
 import {
   agentEffortLevel,
   agentModelEffort,
+  effortChoices,
   modelEffortLabel,
+  modelOptionKeepsEffort,
   updateAgentModelEffort,
   type AgentEffortLevel,
 } from './model-effort';
@@ -372,7 +374,7 @@ function ModelPicker({
     [options, value],
   );
   const selected = normalizedOptions.find((option) => option.id === value);
-  const effortLevels = selected?.efforts ?? [];
+  const effortLevels = effortChoices(selected?.efforts, effort);
   const effortSuffix = effort
     ? msg('managedAgents.agents.modelEffort.current', 'Thinking effort: {level}', {
         level: modelEffortLabel(msg, effort),
@@ -417,7 +419,7 @@ function ModelPicker({
                   onSelect={() => {
                     const next = updateDraftModelID(model, option.id);
                     const kept = agentModelEffort(next);
-                    onChange(kept && option.efforts?.includes(kept) ? next : updateAgentModelEffort(next, null));
+                    onChange(modelOptionKeepsEffort(option, kept) ? next : updateAgentModelEffort(next, null));
                     setOpen(false);
                   }}
                 >

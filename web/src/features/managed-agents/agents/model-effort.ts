@@ -53,6 +53,30 @@ export type AgentEffortCatalog = Partial<
   Record<'messages' | 'chat_completions' | 'responses', readonly AgentEffortLevel[]>
 >;
 
+export function effortChoices(
+  catalogLevels: readonly AgentEffortLevel[] | undefined,
+  stored: AgentEffortLevel | undefined,
+): AgentEffortLevel[] {
+  const listed = catalogLevels ? [...catalogLevels] : [];
+  if (stored && !listed.includes(stored)) {
+    return [...listed, stored];
+  }
+  return listed;
+}
+
+export function modelOptionKeepsEffort(
+  option: { efforts?: readonly AgentEffortLevel[]; effortsKnown?: boolean },
+  stored: AgentEffortLevel | undefined,
+): boolean {
+  if (!stored) {
+    return false;
+  }
+  if (option.effortsKnown === false) {
+    return true;
+  }
+  return option.efforts?.includes(stored) ?? false;
+}
+
 export function catalogEffortsFor(
   modelID: string,
   backend: string | undefined,

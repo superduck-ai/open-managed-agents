@@ -25,6 +25,7 @@ export type AgentModelOption = {
   id: string;
   displayName: string;
   efforts?: AgentEffortLevel[];
+  effortsKnown?: boolean;
 };
 
 export type AgentSkillOption = {

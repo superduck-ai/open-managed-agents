@@ -20,8 +20,10 @@ type SkillsResponse = {
   next_page?: string | null;
 };
 
+type EffortCatalogLoad = { known: true; catalog: Map<string, AgentEffortCatalog> } | { known: false };
+
 export async function listCreateAgentModels(workspaceId: string, orgUuid?: string): Promise<AgentModelOption[]> {
-  const [response, efforts] = await Promise.all([
+  const [response, effortCatalog] = await Promise.all([
     anthropicApi.models.list({ limit: 1000 }, workspaceId) as Promise<ModelsResponse>,
     modelEffortCatalog(orgUuid),
   ]);
@@ -29,7 +31,10 @@ export async function listCreateAgentModels(workspaceId: string, orgUuid?: strin
     if (!model.id) {
       return [];
     }
-    const optionEfforts = catalogEffortsFor(model.id, model.api_backend, efforts);
+    if (!effortCatalog.known) {
+      return [{ id: model.id, displayName: model.display_name || model.id, effortsKnown: false }];
+    }
+    const optionEfforts = catalogEffortsFor(model.id, model.api_backend, effortCatalog.catalog);
     return [
       {
         id: model.id,
@@ -40,9 +45,9 @@ export async function listCreateAgentModels(workspaceId: string, orgUuid?: strin
   });
 }
 
-async function modelEffortCatalog(orgUuid: string | undefined): Promise<Map<string, AgentEffortCatalog>> {
+async function modelEffortCatalog(orgUuid: string | undefined): Promise<EffortCatalogLoad> {
   if (!orgUuid) {
-    return new Map();
+    return { known: true, catalog: new Map() };
   }
   try {
     const response = await listModelCapabilities(orgUuid);
@@ -53,9 +58,9 @@ async function modelEffortCatalog(orgUuid: string | undefined): Promise<Map<stri
         catalog.set(model.id, entry);
       }
     }
-    return catalog;
+    return { known: true, catalog };
   } catch {
-    return new Map();
+    return { known: false };
   }
 }
 

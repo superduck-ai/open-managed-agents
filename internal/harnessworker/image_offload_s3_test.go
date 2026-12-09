@@ -20,6 +20,7 @@ import (
 	attremote "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment/remote"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tokenmeter"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -394,7 +395,11 @@ func TestDefaultWorkerQuantumOffloadAndTextOnlyModelAndPixelMetering(t *testing.
 		t.Fatalf("quantum offload err = %v, want OffloadImages=%d", err, defaultImageOffloadCountQuantum)
 	}
 
-	meter := newWorkerTokenMeter()
+	meter := tokenmeter.New(tokenmeter.Options{
+		ResolvePricing: func(context.Context, tokenmeter.RouteTarget) tokenmeter.RoutePricing {
+			return tokenmeter.RoutePricing{Images: imageRequestPricingForModel(visionCfg)}
+		},
+	})
 	bigImgMsg := cloudharness.UserMessage{Blocks: []cloudharness.UserContentBlock{
 		{Type: "image", MediaType: "image/png", Width: 2000, Height: 1000},
 	}}
@@ -404,7 +409,13 @@ func TestDefaultWorkerQuantumOffloadAndTextOnlyModelAndPixelMetering(t *testing.
 	offloadedMsg := cloudharness.UserMessage{Blocks: []cloudharness.UserContentBlock{
 		{Type: "image", MediaType: "image/png", Width: 2000, Height: 1000, Offloaded: true},
 	}}
-	if bigTok, smallTok, offTok := meter.EstimateMessage(bigImgMsg), meter.EstimateMessage(smallImgMsg), meter.EstimateMessage(offloadedMsg); !(bigTok > 3000 && smallTok < 200 && offTok < smallTok) {
+	measured, err := meter.Measure(t.Context(), tokenmeter.MeasureRequest{
+		History: []cloudharness.Message{bigImgMsg, smallImgMsg, offloadedMsg},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bigTok, smallTok, offTok := measured.Nodes[0].Tokens, measured.Nodes[1].Tokens, measured.Nodes[2].Tokens; !(bigTok > 3000 && smallTok < 200 && offTok < smallTok) {
 		t.Fatalf("pixel metering unexpected: big=%d small=%d offloaded=%d", bigTok, smallTok, offTok)
 	}
 

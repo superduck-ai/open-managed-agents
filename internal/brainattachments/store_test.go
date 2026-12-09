@@ -121,3 +121,83 @@ func TestNewRemoteStorePutReadAndCorruptionDetection(t *testing.T) {
 		t.Fatalf("corrupt ReadImage err = %v, want attachment.ErrCorrupt", err)
 	}
 }
+
+type memoryFileLookup struct {
+	records map[string]db.FileRecord
+}
+
+func (m *memoryFileLookup) GetFile(_ context.Context, workspaceUUID, externalID string) (db.FileRecord, error) {
+	rec, ok := m.records[workspaceUUID+"/"+externalID]
+	if !ok {
+		return db.FileRecord{}, db.ErrNotFound
+	}
+	return rec, nil
+}
+
+func encodeOpaqueTestPNG(t *testing.T, width, height int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for i := 3; i < len(img.Pix); i += 4 {
+		img.Pix[i] = 255
+	}
+	img.Set(0, 0, color.RGBA{R: 12, G: 34, B: 56, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestNormalizeFileImagePreservesOriginalAndNormalizesSessionCopy(t *testing.T) {
+	storeDB := &memoryAttachmentDB{}
+	objects := &memoryObjectStore{bucket: "oma-test", blobs: map[string][]byte{}}
+	store := NewRemoteStore(storeDB, objects, 4<<20)
+	scope := attachment.Scope{OrganizationUUID: "org-1", WorkspaceUUID: "ws-1", SessionUUID: "sess-1"}
+
+	original := encodeOpaqueTestPNG(t, 2400, 2400)
+	fileKey := "files/ws-1/file_4k.png"
+	objects.blobs[fileKey] = append([]byte(nil), original...)
+	files := &memoryFileLookup{
+		records: map[string]db.FileRecord{
+			"ws-1/file_4k": {
+				ExternalID: "file_4k",
+				S3Key:      fileKey,
+				MimeType:   "image/png",
+				SizeBytes:  int64(len(original)),
+			},
+			"ws-1/file_huge": {
+				ExternalID: "file_huge",
+				S3Key:      "files/ws-1/huge.png",
+				MimeType:   "image/png",
+				SizeBytes:  attachment.DefaultMaxImageBytes + 1,
+			},
+		},
+	}
+
+	got, ok, err := NormalizeFileImage(t.Context(), files, objects, store, scope, "file_4k", "")
+	if err != nil || !ok {
+		t.Fatalf("NormalizeFileImage = (%+v, ok=%t, err=%v)", got, ok, err)
+	}
+	if got.AttachmentSHA256 == "" || got.MediaType != "image/jpeg" || got.Width > 2048 || got.Height > 2048 || got.SizeBytes <= 0 {
+		t.Fatalf("expected downscaled normalized JPEG copy: %+v", got)
+	}
+	if !bytes.Equal(objects.blobs[fileKey], original) {
+		t.Fatal("original Files API object must remain untouched")
+	}
+	if _, exists := objects.blobs[ObjectKey("ws-1", "sess-1", got.AttachmentSHA256)]; !exists {
+		t.Fatal("normalized session attachment object missing from S3")
+	}
+
+	metaOnly, ok, err := NormalizeFileImage(t.Context(), files, nil, nil, scope, "file_4k", "")
+	if err != nil || !ok || metaOnly.AttachmentSHA256 != "" || metaOnly.SizeBytes != int64(len(original)) || metaOnly.MediaType != "image/png" {
+		t.Fatalf("metadata-only fallback = (%+v, ok=%t, err=%v)", metaOnly, ok, err)
+	}
+
+	if missing, ok, err := NormalizeFileImage(t.Context(), files, objects, store, scope, "file_missing", ""); err != nil || ok || missing != (NormalizedFileImage{}) {
+		t.Fatalf("missing file = (%+v, ok=%t, err=%v), want (zero, false, nil)", missing, ok, err)
+	}
+
+	if _, _, err := NormalizeFileImage(t.Context(), files, objects, store, scope, "file_huge", ""); !errors.Is(err, attachment.ErrImageTooLarge) {
+		t.Fatalf("oversized file err = %v, want attachment.ErrImageTooLarge", err)
+	}
+}

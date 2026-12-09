@@ -41,8 +41,11 @@ type ModelContextInfo struct {
 type CompactRequest struct {
 	ThreadID                 harness.ThreadID
 	Target                   ModelTarget
+	APIBackend               string
+	Effort                   string
 	ContextWindow            int
 	ReservedCompletionTokens int
+	Tools                    []harness.ToolSchema
 	Prompt                   harness.AssembledPrompt
 	History                  []harness.Message
 	LastAnsweredTarget       *ModelTarget
@@ -207,8 +210,11 @@ func (e *Engine) preStepMiddleware(ctx context.Context, req harness.PreStepReque
 		_, updatedHistory, err := e.CompactIfNeeded(ctx, CompactRequest{
 			ThreadID:                 req.ThreadID,
 			Target:                   target,
+			APIBackend:               req.APIBackend,
+			Effort:                   req.Effort,
 			ContextWindow:            int(req.ContextWindow),
 			ReservedCompletionTokens: int(req.ReservedCompletionTokens),
+			Tools:                    req.Tools,
 			Prompt:                   req.Prompt,
 			History:                  req.History,
 		}, compaction.TriggerPressure)
@@ -238,8 +244,11 @@ func (e *Engine) modelErrorMiddleware(ctx context.Context, req harness.ModelErro
 	_, updatedHistory, progressed, err := e.runOverflowRecovery(ctx, CompactRequest{
 		ThreadID:                 req.ThreadID,
 		Target:                   target,
+		APIBackend:               req.APIBackend,
+		Effort:                   req.Effort,
 		ContextWindow:            int(req.ContextWindow),
 		ReservedCompletionTokens: int(req.ReservedCompletionTokens),
+		Tools:                    req.Tools,
 		Prompt:                   req.Prompt,
 		History:                  req.History,
 	})
@@ -339,16 +348,21 @@ func (e *Engine) CompactRegion(ctx context.Context, req CompactRequest, start, e
 	policy := ResolveTargetPolicy(e.config, req.Target)
 	summaryTarget := e.resolveSummaryTarget(req, policy)
 	return compactHistoryRegion(ctx, regionCompactParams{
-		threadID:      req.ThreadID,
-		prompt:        req.Prompt,
-		history:       req.History,
-		start:         start,
-		end:           end,
-		summaryTarget: summaryTarget,
-		maxTokens:     policy.MaxTokens,
-		meter:         e.meter,
-		summarizer:    e.summarizer,
-		recover:       e.recover,
+		threadID:                 req.ThreadID,
+		target:                   req.Target,
+		apiBackend:               req.APIBackend,
+		effort:                   req.Effort,
+		reservedCompletionTokens: req.ReservedCompletionTokens,
+		tools:                    req.Tools,
+		prompt:                   req.Prompt,
+		history:                  req.History,
+		start:                    start,
+		end:                      end,
+		summaryTarget:            summaryTarget,
+		maxTokens:                policy.MaxTokens,
+		meter:                    e.meter,
+		summarizer:               e.summarizer,
+		recover:                  e.recover,
 	})
 }
 
@@ -360,7 +374,10 @@ func (e *Engine) CompactNow(ctx context.Context, req CompactRequest, sourceComma
 		return nil, err
 	}
 	defer e.releaseThread(req.ThreadID)
-	measurement := e.meter.MeasureHistory(req.Prompt, req.History)
+	measurement, err := e.measureHistory(ctx, req, req.History)
+	if err != nil {
+		return nil, err
+	}
 	rng, err := SelectCompactableRange(req.History, measurement, 0)
 	if err != nil || rng == nil {
 		return nil, err
@@ -368,17 +385,22 @@ func (e *Engine) CompactNow(ctx context.Context, req CompactRequest, sourceComma
 	policy := ResolveTargetPolicy(e.config, req.Target)
 	summaryTarget := e.resolveSummaryTarget(req, policy)
 	return compactHistoryRegion(ctx, regionCompactParams{
-		threadID:        req.ThreadID,
-		prompt:          req.Prompt,
-		history:         req.History,
-		start:           rng.Start,
-		end:             rng.End,
-		summaryTarget:   summaryTarget,
-		maxTokens:       policy.MaxTokens,
-		sourceCommandID: sourceCommandID,
-		meter:           e.meter,
-		summarizer:      e.summarizer,
-		recover:         e.recover,
+		threadID:                 req.ThreadID,
+		target:                   req.Target,
+		apiBackend:               req.APIBackend,
+		effort:                   req.Effort,
+		reservedCompletionTokens: req.ReservedCompletionTokens,
+		tools:                    req.Tools,
+		prompt:                   req.Prompt,
+		history:                  req.History,
+		start:                    rng.Start,
+		end:                      rng.End,
+		summaryTarget:            summaryTarget,
+		maxTokens:                policy.MaxTokens,
+		sourceCommandID:          sourceCommandID,
+		meter:                    e.meter,
+		summarizer:               e.summarizer,
+		recover:                  e.recover,
 	})
 }
 
@@ -396,7 +418,10 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest, requir
 		return nil, nil, err
 	}
 	history := compaction.CloneHistory(req.History)
-	measurement := e.meter.MeasureHistory(req.Prompt, history)
+	measurement, err := e.measureHistory(ctx, req, history)
+	if err != nil {
+		return nil, nil, err
+	}
 	tokensBefore := measurement.TotalTokens
 	if measurement.TotalTokens < int64(spec.ThresholdTokens) {
 		return nil, nil, nil
@@ -409,7 +434,11 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest, requir
 			history = nextHistory
 			pruneRes = res
 			pruned = true
-			measurement = e.meter.MeasureHistory(req.Prompt, history)
+			measurement, err = e.measureHistory(ctx, req, history)
+			if err != nil {
+				e.notifyPressureProgress(ctx, req, nil, pruneRes, -1, tokensBefore)
+				return nil, history, err
+			}
 		}
 	}
 	if measurement.TotalTokens < int64(spec.ThresholdTokens) {
@@ -467,7 +496,11 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest, requir
 		}
 		lastResult = res
 		history = res.History
-		measurement = e.meter.MeasureHistory(req.Prompt, history)
+		measurement, err = e.measureHistory(ctx, req, history)
+		if err != nil {
+			e.notifyPressureProgress(ctx, req, lastResult, pruneRes, originalEnd, tokensBefore)
+			return lastResult, history, err
+		}
 		if measurement.TotalTokens < int64(spec.ThresholdTokens) {
 			e.notifyCompacted(ctx, CompactionEvent{
 				Trigger:       compaction.TriggerPressure,
@@ -525,7 +558,11 @@ func (e *Engine) compactOverflow(ctx context.Context, req CompactRequest) (*comp
 
 func (e *Engine) runOverflowRecovery(ctx context.Context, req CompactRequest) (*compaction.CompactionResult, []harness.Message, bool, error) {
 	history := compaction.CloneHistory(req.History)
-	tokensBefore := e.meter.MeasureHistory(req.Prompt, history).TotalTokens
+	initialMeasurement, err := e.measureHistory(ctx, req, history)
+	if err != nil {
+		return nil, history, false, err
+	}
+	tokensBefore := initialMeasurement.TotalTokens
 	pruned := false
 	var pruneRes compaction.PruneResult
 	if e.pruner != nil {
@@ -536,7 +573,19 @@ func (e *Engine) runOverflowRecovery(ctx context.Context, req CompactRequest) (*
 			pruned = true
 		}
 	}
-	measurement := e.meter.MeasureHistory(req.Prompt, history)
+	measurement, err := e.measureHistory(ctx, req, history)
+	if err != nil {
+		if pruned {
+			e.notifyCompacted(ctx, CompactionEvent{
+				Trigger:      compaction.TriggerContextOverflow,
+				ThreadID:     req.ThreadID,
+				Target:       req.Target,
+				Pruned:       pruneRes,
+				TokensBefore: tokensBefore,
+			})
+		}
+		return nil, history, pruned, err
+	}
 	rng, err := SelectCompactableRange(history, measurement, 0)
 	if err != nil {
 		if pruned {
@@ -681,4 +730,21 @@ func (e *Engine) warn(ctx context.Context, targetKey, msg string, err error) {
 	if e.onWarn != nil {
 		e.onWarn(ctx, targetKey, msg, err)
 	}
+}
+
+func (e *Engine) measureHistory(ctx context.Context, req CompactRequest, history []harness.Message) (compaction.HistoryMeasurement, error) {
+	if contextual, ok := e.meter.(compaction.ContextualTokenMeter); ok {
+		return contextual.MeasureRequest(ctx, compaction.MeasureInput{
+			ThreadID:        req.ThreadID,
+			Provider:        req.Target.Provider,
+			Model:           req.Target.Model,
+			APIBackend:      req.APIBackend,
+			Effort:          req.Effort,
+			MaxOutputTokens: int64(req.ReservedCompletionTokens),
+			Tools:           req.Tools,
+			Prompt:          req.Prompt,
+			History:         history,
+		})
+	}
+	return e.meter.MeasureHistory(req.Prompt, history), nil
 }

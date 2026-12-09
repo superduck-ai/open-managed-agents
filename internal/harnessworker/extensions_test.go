@@ -20,6 +20,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/guard"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/promptctx"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tokenmeter"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
@@ -188,6 +189,7 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 		timecontext.OMAExtensionName,
 		skillsExtensionName,
 		mcpInstructionsExtensionName,
+		tokenmeter.ExtensionName,
 		imageoffload.ExtensionName,
 		compactionbasic.ExtensionName,
 		"custom-pre-step",

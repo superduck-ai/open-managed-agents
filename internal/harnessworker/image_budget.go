@@ -7,6 +7,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tokenmeter"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
 
@@ -235,11 +236,11 @@ func isRequestBodyTooLargeError(err error) bool {
 }
 
 func estimateImageTokens(width, height int, tokensPerMegapixel int64) int64 {
+	if width <= 0 || height <= 0 {
+		return defaultImageTokensPerImage
+	}
 	if tokensPerMegapixel <= 0 {
 		tokensPerMegapixel = defaultImageTokensPerImage
-	}
-	if width <= 0 || height <= 0 {
-		return tokensPerMegapixel
 	}
 	pixels := int64(width) * int64(height)
 	tokens := (pixels*tokensPerMegapixel + 1_000_000 - 1) / 1_000_000
@@ -249,54 +250,39 @@ func estimateImageTokens(width, height int, tokensPerMegapixel int64) int64 {
 	return tokens
 }
 
-type workerTokenMeter struct {
-	tokensPerMegapixel int64
-}
-
-func newWorkerTokenMeter() workerTokenMeter {
-	return workerTokenMeter{tokensPerMegapixel: defaultImageTokensPerImage}
-}
-
-func (m workerTokenMeter) MeasureHistory(prompt cloudharness.AssembledPrompt, history []cloudharness.Message) compaction.HistoryMeasurement {
-	msgTokens := make([]int64, len(history))
-	total := cloudharness.EstimatePromptTokens(prompt.System, nil, prompt.RuntimeReminder)
-	for i, msg := range history {
-		tokens := m.EstimateMessage(msg)
-		msgTokens[i] = tokens
-		total += tokens
+func imageRequestPricingForModel(cfg modelConfig) tokenmeter.ImageRequestPricing {
+	if !modelSupportsImages(cfg) {
+		return tokenmeter.ImageRequestPricingFunc(func(images []tokenmeter.ImageOccurrence) ([]tokenmeter.ImagePrice, error) {
+			prices := make([]tokenmeter.ImagePrice, len(images))
+			for i, img := range images {
+				placeholder := imageoffload.DefaultTextOnlyPlaceholder
+				if img.Offloaded {
+					placeholder = imageoffload.DefaultPlaceholder
+				}
+				prices[i] = tokenmeter.ImagePrice{
+					VisualTokens: 0,
+					Text:         placeholder,
+				}
+			}
+			return prices, nil
+		})
 	}
-	return compaction.HistoryMeasurement{
-		TotalTokens:   total,
-		MessageTokens: msgTokens,
-	}
-}
-
-func (m workerTokenMeter) EstimateMessage(msg cloudharness.Message) int64 {
-	tokens := cloudharness.EstimateMessageTokens(msg)
-	placeholderTokens := int64((len(imageoffload.DefaultPlaceholder) + 3) / 4)
-	switch value := msg.(type) {
-	case cloudharness.UserMessage:
-		for _, block := range value.Blocks {
-			if block.Type != "image" {
+	tokensPerMegapixel := resolveImageBudget(cfg).tokensPerMegapixel
+	return tokenmeter.ImageRequestPricingFunc(func(images []tokenmeter.ImageOccurrence) ([]tokenmeter.ImagePrice, error) {
+		prices := make([]tokenmeter.ImagePrice, len(images))
+		for i, img := range images {
+			if img.Offloaded {
+				prices[i] = tokenmeter.ImagePrice{
+					VisualTokens: 0,
+					Text:         imageoffload.DefaultPlaceholder,
+				}
 				continue
 			}
-			if block.Offloaded {
-				tokens += placeholderTokens
-			} else {
-				tokens += estimateImageTokens(block.Width, block.Height, m.tokensPerMegapixel)
+			prices[i] = tokenmeter.ImagePrice{
+				VisualTokens: estimateImageTokens(img.Width, img.Height, tokensPerMegapixel),
+				Text:         "",
 			}
 		}
-	case cloudharness.ToolResult:
-		if value.Failed {
-			return tokens
-		}
-		for _, item := range value.Media {
-			if item.Offloaded {
-				tokens += placeholderTokens
-			} else {
-				tokens += estimateImageTokens(item.Width, item.Height, m.tokensPerMegapixel)
-			}
-		}
-	}
-	return tokens
+		return prices, nil
+	})
 }

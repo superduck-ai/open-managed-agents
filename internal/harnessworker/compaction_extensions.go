@@ -10,6 +10,7 @@ import (
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tokenmeter"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
@@ -32,11 +33,16 @@ type imageOffloadStateStore interface {
 	PruneImageOffloadsUpTo(ctx context.Context, threadID cloudharness.ThreadID, upToSeq int64) error
 }
 
+type stepStateStore interface {
+	GetStepState(ctx context.Context, threadID cloudharness.ThreadID) (db.HarnessStepState, error)
+}
+
 type compactionEventPublisher interface {
 	PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64) error
 }
 
 type workerCompactionRuntime struct {
+	tokenMeter   *tokenmeter.Meter
 	pruner       *pruner.Pruner
 	imageOffload *imageoffload.Engine
 	basic        *compactionbasic.Engine
@@ -45,11 +51,74 @@ type workerCompactionRuntime struct {
 	summaryEpoch map[cloudharness.ThreadID]int64
 }
 
+type compactionTokenMeterAdapter struct {
+	meter *tokenmeter.Meter
+}
+
+func (a compactionTokenMeterAdapter) MeasureHistory(prompt cloudharness.AssembledPrompt, history []cloudharness.Message) compaction.HistoryMeasurement {
+	m, err := a.meter.Measure(context.Background(), tokenmeter.MeasureRequest{
+		Prompt:  prompt,
+		History: history,
+	})
+	if err != nil {
+		return compaction.DefaultTokenMeter{}.MeasureHistory(prompt, history)
+	}
+	return toCompactionMeasurement(m)
+}
+
+func (a compactionTokenMeterAdapter) EstimateMessage(msg cloudharness.Message) int64 {
+	return a.meter.EstimateMessage(msg)
+}
+
+func (a compactionTokenMeterAdapter) MeasureRequest(ctx context.Context, input compaction.MeasureInput) (compaction.HistoryMeasurement, error) {
+	m, err := a.meter.Measure(ctx, tokenmeter.MeasureRequest{
+		ThreadID: input.ThreadID,
+		Envelope: tokenmeter.RequestEnvelope{
+			Provider:        input.Provider,
+			Model:           input.Model,
+			APIBackend:      input.APIBackend,
+			Effort:          input.Effort,
+			MaxOutputTokens: input.MaxOutputTokens,
+			Tools:           input.Tools,
+		},
+		Prompt:  input.Prompt,
+		History: input.History,
+	})
+	if err != nil {
+		return compaction.HistoryMeasurement{}, err
+	}
+	return toCompactionMeasurement(m), nil
+}
+
+func toCompactionMeasurement(m tokenmeter.Measurement) compaction.HistoryMeasurement {
+	msgTokens := make([]int64, len(m.Nodes))
+	heuristicTokens := make([]int64, len(m.Nodes))
+	for i, node := range m.Nodes {
+		msgTokens[i] = node.Tokens
+		heuristicTokens[i] = node.HeuristicTokens
+	}
+	return compaction.HistoryMeasurement{
+		TotalTokens:            m.TotalTokens,
+		MessageTokens:          msgTokens,
+		MessageHeuristicTokens: heuristicTokens,
+	}
+}
+
 func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
+	meter := tokenmeter.New(tokenmeter.Options{
+		ResolvePricing: func(ctx context.Context, _ tokenmeter.RouteTarget) tokenmeter.RoutePricing {
+			if scope, ok := stepScopeFromContext(ctx); ok {
+				return tokenmeter.RoutePricing{Images: imageRequestPricingForModel(scope.model)}
+			}
+			return tokenmeter.RoutePricing{Images: imageRequestPricingForModel(modelConfig{})}
+		},
+	})
+	meterAdapter := compactionTokenMeterAdapter{meter: meter}
 	toolPruner, err := pruner.New(pruner.Config{})
 	if err != nil {
 		return nil, err
 	}
+	toolPruner.WithMeter(meterAdapter)
 	imgEngine := imageoffload.NewEngine(imageoffload.EngineOptions{
 		Priority:        imageOffloadExtensionPriority,
 		PreStepPriority: imageOffloadPreStepPriority,
@@ -62,6 +131,7 @@ func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
 		cfg = *w.compactionConfig
 	}
 	rt := &workerCompactionRuntime{
+		tokenMeter:   meter,
 		pruner:       toolPruner,
 		imageOffload: imgEngine,
 		summaryEpoch: make(map[cloudharness.ThreadID]int64),
@@ -73,7 +143,7 @@ func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
 		Pruner:               toolPruner,
 		SummaryRecoverer:     imgEngine.RecoverSummaryError,
 		Summarizer:           compactionbasic.SummarizerFunc(w.summarizeCompactionRegion),
-		Meter:                newWorkerTokenMeter(),
+		Meter:                meterAdapter,
 		PostModelAutoCompact: true,
 		OnWarn: func(ctx context.Context, targetKey, msg string, warnErr error) {
 			if w != nil && w.logger != nil {
@@ -139,6 +209,36 @@ func (w *Worker) resetImageOffload(threadID cloudharness.ThreadID) {
 	w.compaction.resetImageOffload(threadID)
 }
 
+func (w *Worker) hydrateStepState(
+	ctx context.Context,
+	store stepStateStore,
+	threadID cloudharness.ThreadID,
+	summaryUpTo *int64,
+	loadedSeqs []int64,
+) {
+	if w == nil || threadID == "" {
+		return
+	}
+	if w.compaction == nil {
+		_, _ = w.stepPipeline()
+	}
+	w.syncImageOffloadEpoch(threadID, summaryUpTo)
+	if w.compaction == nil || store == nil {
+		return
+	}
+	state, err := store.GetStepState(ctx, threadID)
+	if err != nil {
+		if w.logger != nil {
+			w.logger.WarnContext(ctx, "load persisted harness step state failed", "thread_id", string(threadID), "error", err)
+		}
+		return
+	}
+	w.applyHydratedImageOffloads(threadID, loadedSeqs, state.ImageOffloads)
+	if w.compaction.tokenMeter != nil {
+		w.compaction.tokenMeter.HydrateAnchor(threadID, dbToTokenAnchor(state.TokenAnchor))
+	}
+}
+
 func (w *Worker) hydrateImageOffloads(
 	ctx context.Context,
 	store imageOffloadStateStore,
@@ -163,7 +263,11 @@ func (w *Worker) hydrateImageOffloads(
 		}
 		return
 	}
-	if len(persisted) == 0 {
+	w.applyHydratedImageOffloads(threadID, loadedSeqs, persisted)
+}
+
+func (w *Worker) applyHydratedImageOffloads(threadID cloudharness.ThreadID, loadedSeqs []int64, persisted []db.HarnessImageOffloadTarget) {
+	if w == nil || w.compaction == nil || w.compaction.imageOffload == nil || len(loadedSeqs) == 0 || len(persisted) == 0 {
 		return
 	}
 	seqToIdx := make(map[int64]int, len(loadedSeqs))
@@ -212,6 +316,62 @@ func (w *Worker) persistImageOffloadDecision(ctx context.Context, threadID cloud
 	if err := scope.offloadStore.RecordImageOffloads(ctx, threadID, dbTargets); err != nil && w != nil && w.logger != nil {
 		w.logger.WarnContext(ctx, "persist harness image offload decision failed", "thread_id", string(threadID), "error", err)
 	}
+}
+
+func (w *Worker) currentTokenAnchor(threadID cloudharness.ThreadID) *db.HarnessTokenAnchor {
+	if w == nil || w.compaction == nil || w.compaction.tokenMeter == nil || threadID == "" {
+		return nil
+	}
+	anchor, ok := w.compaction.tokenMeter.Anchor(threadID)
+	if !ok {
+		return nil
+	}
+	return tokenAnchorToDB(anchor)
+}
+
+func (w *Worker) resetLocalTokenAnchor(threadID cloudharness.ThreadID) {
+	if w != nil && w.compaction != nil && w.compaction.tokenMeter != nil {
+		w.compaction.tokenMeter.ResetThread(threadID)
+	}
+}
+
+func dbToTokenAnchor(src *db.HarnessTokenAnchor) *tokenmeter.Anchor {
+	if src == nil || src.EnvelopeDigest == "" {
+		return nil
+	}
+	anchor := &tokenmeter.Anchor{
+		EnvelopeDigest:      src.EnvelopeDigest,
+		AnchorSurfaceTokens: src.AnchorSurfaceTokens,
+		AnchorToolsTokens:   src.AnchorToolsTokens,
+	}
+	if src.HasUsage {
+		anchor.Usage = &cloudharness.Usage{
+			InputTokens:         src.InputTokens,
+			OutputTokens:        src.OutputTokens,
+			CachedInputTokens:   src.CachedInputTokens,
+			CacheCreationTokens: src.CacheCreationTokens,
+		}
+	}
+	return anchor
+}
+
+func tokenAnchorToDB(src tokenmeter.Anchor) *db.HarnessTokenAnchor {
+	if src.EnvelopeDigest == "" {
+		return nil
+	}
+	out := &db.HarnessTokenAnchor{
+		EnvelopeDigest:      src.EnvelopeDigest,
+		AnchorSurfaceTokens: src.AnchorSurfaceTokens,
+		AnchorToolsTokens:   src.AnchorToolsTokens,
+	}
+	if src.Usage != nil && !cloudharness.UsageIsZero(*src.Usage) {
+		out.HasUsage = true
+		out.InputTokens = src.Usage.InputTokens
+		out.OutputTokens = src.Usage.OutputTokens
+		out.CachedInputTokens = src.Usage.CachedInputTokens
+		out.CacheCreationTokens = src.Usage.CacheCreationTokens
+	}
+	return out
 }
 
 func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compactionbasic.SummarizationInput) (compactionbasic.SummaryResult, error) {

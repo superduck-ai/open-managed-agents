@@ -80,13 +80,8 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err := w.runCompactionStream(compactionCtx, claim, modelCfg, history); err != nil {
 		return err
 	}
-	if len(loaded.MessageSeqs) > 0 {
-		maxSeq := loaded.MessageSeqs[len(loaded.MessageSeqs)-1]
-		if maxSeq > 0 {
-			_ = stateStore.PruneImageOffloadsUpTo(ctx, threadID, maxSeq)
-		}
-	}
 	w.resetImageOffload(threadID)
+	w.resetLocalTokenAnchor(threadID)
 	return nil
 }
 

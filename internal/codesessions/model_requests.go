@@ -70,6 +70,7 @@ type ModelRequestResult struct {
 	harnessCompact             bool
 	harnessPreCompactionTokens int64
 	harnessCompactionSummary   string
+	harnessTokenAnchor         *db.HarnessTokenAnchor
 }
 
 type ModelRequestToolUse struct {
@@ -384,6 +385,7 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 			InjectedMessages:    result.harnessInjectedMessages,
 			Compact:             result.harnessCompact,
 			PreCompactionTokens: result.harnessPreCompactionTokens,
+			TokenAnchor:         result.harnessTokenAnchor,
 		}
 	}
 	payloads := make([]json.RawMessage, 0, len(result.Messages)+len(tools)+1)

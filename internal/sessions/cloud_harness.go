@@ -8,12 +8,14 @@ import (
 	"slices"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
 func (h *Handler) executionRuntime(environment db.Environment) string {
@@ -294,6 +296,26 @@ func (h *Handler) externalizeInlineImage(ctx context.Context, scope attachment.S
 	}, true, nil
 }
 
+func (h *Handler) resolveFileLookup() brainattachments.FileLookup {
+	if h.fileLookup != nil {
+		return h.fileLookup
+	}
+	if h.db != nil {
+		return h.db
+	}
+	return nil
+}
+
+func (h *Handler) resolveFileObjects() storage.ObjectStore {
+	if h.fileObjects != nil {
+		return h.fileObjects
+	}
+	if h.eventPayloads != nil {
+		return h.eventPayloads.ObjectStore()
+	}
+	return nil
+}
+
 func (h *Handler) externalizeHarnessUserBlocks(ctx context.Context, ref db.HarnessTurnRef, blocks []cloudharness.UserContentBlock) ([]cloudharness.UserContentBlock, error) {
 	if len(blocks) == 0 {
 		return blocks, nil
@@ -303,16 +325,26 @@ func (h *Handler) externalizeHarnessUserBlocks(ctx context.Context, ref db.Harne
 		WorkspaceUUID:    ref.WorkspaceUUID,
 		SessionUUID:      ref.SessionUUID,
 	}
+	files := h.resolveFileLookup()
+	objects := h.resolveFileObjects()
 	out := slices.Clone(blocks)
 	for i, block := range out {
 		if block.Type != messagemedia.BlockImage {
 			continue
 		}
-		if block.FileID != "" && block.SizeBytes == 0 && h.db != nil {
-			if record, err := h.db.GetFile(ctx, ref.WorkspaceUUID, block.FileID); err == nil {
-				out[i].SizeBytes = record.SizeBytes
-				if out[i].MediaType == "" {
-					out[i].MediaType = record.MimeType
+		if block.FileID != "" && block.AttachmentSHA256 == "" {
+			normalized, ok, err := brainattachments.NormalizeFileImage(ctx, files, objects, h.imageAttachments, scope, block.FileID, block.MediaType)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				out[i].AttachmentSHA256 = normalized.AttachmentSHA256
+				out[i].MediaType = normalized.MediaType
+				out[i].SizeBytes = normalized.SizeBytes
+				out[i].Width = normalized.Width
+				out[i].Height = normalized.Height
+				if normalized.AttachmentSHA256 != "" {
+					out[i].Data = ""
 				}
 			}
 			continue

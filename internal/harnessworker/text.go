@@ -89,7 +89,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		return err
 	}
 	stateStore := w.database.HarnessState(claim.Lease)
-	w.hydrateImageOffloads(ctx, stateStore, threadID, summaryUpTo, loaded.MessageSeqs)
+	w.hydrateStepState(ctx, stateStore, threadID, summaryUpTo, loaded.MessageSeqs)
 	stepCtx := withStepScope(ctx, stepScope{
 		session:         session,
 		claim:           claim,

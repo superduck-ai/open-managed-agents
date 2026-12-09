@@ -156,4 +156,44 @@ func TestExternalizeHarnessUserAndToolImagesToS3(t *testing.T) {
 	if bigMedia.Data != "" || bigMedia.AttachmentSHA256 == "" || bigMedia.MediaType != "image/jpeg" || bigMedia.Width > 2048 || bigMedia.Height > 2048 {
 		t.Fatalf("expected oversized opaque PNG to normalize to <=2048 JPEG in S3: %+v", bigMedia)
 	}
+
+	fileRaw, _ := sessionTestPNG(t, 2400, 2400)
+	fileKey := "files/ws-1/file_ref.png"
+	objects.blobs[fileKey] = append([]byte(nil), fileRaw...)
+	h.fileObjects = objects
+	h.fileLookup = sessionTestFileLookup{
+		records: map[string]db.FileRecord{
+			"ws-1/file_ref": {
+				ExternalID: "file_ref",
+				S3Key:      fileKey,
+				MimeType:   "image/png",
+				SizeBytes:  int64(len(fileRaw)),
+			},
+		},
+	}
+	fileBlocks, err := h.externalizeHarnessUserBlocks(t.Context(), ref, []cloudharness.UserContentBlock{
+		{Type: messagemedia.BlockImage, SourceType: messagemedia.SourceFile, FileID: "file_ref"},
+	})
+	if err != nil {
+		t.Fatalf("externalize file_id user block err = %v", err)
+	}
+	fileImg := fileBlocks[0]
+	if fileImg.FileID != "file_ref" || fileImg.Data != "" || fileImg.AttachmentSHA256 == "" || fileImg.MediaType != "image/jpeg" || fileImg.Width <= 0 || fileImg.Height <= 0 || fileImg.Width > 2048 {
+		t.Fatalf("unexpected externalized file_id image block: %+v", fileImg)
+	}
+	if !bytes.Equal(objects.blobs[fileKey], fileRaw) {
+		t.Fatal("original Files API object must not be mutated during session ingestion")
+	}
+}
+
+type sessionTestFileLookup struct {
+	records map[string]db.FileRecord
+}
+
+func (m sessionTestFileLookup) GetFile(_ context.Context, workspaceUUID, externalID string) (db.FileRecord, error) {
+	rec, ok := m.records[workspaceUUID+"/"+externalID]
+	if !ok {
+		return db.FileRecord{}, db.ErrNotFound
+	}
+	return rec, nil
 }

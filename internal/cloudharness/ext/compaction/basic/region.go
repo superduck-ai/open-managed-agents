@@ -94,17 +94,22 @@ func ValidateRegion(history []harness.Message, start, end int) error {
 }
 
 type regionCompactParams struct {
-	threadID        harness.ThreadID
-	prompt          harness.AssembledPrompt
-	history         []harness.Message
-	start           int
-	end             int
-	summaryTarget   ModelTarget
-	maxTokens       int
-	sourceCommandID string
-	meter           compaction.TokenMeter
-	summarizer      Summarizer
-	recover         compaction.SummaryErrorRecoverer
+	threadID                 harness.ThreadID
+	target                   ModelTarget
+	apiBackend               string
+	effort                   string
+	reservedCompletionTokens int
+	tools                    []harness.ToolSchema
+	prompt                   harness.AssembledPrompt
+	history                  []harness.Message
+	start                    int
+	end                      int
+	summaryTarget            ModelTarget
+	maxTokens                int
+	sourceCommandID          string
+	meter                    compaction.TokenMeter
+	summarizer               Summarizer
+	recover                  compaction.SummaryErrorRecoverer
 }
 
 func compactHistoryRegion(ctx context.Context, params regionCompactParams) (*compaction.CompactionResult, error) {
@@ -123,18 +128,30 @@ func compactHistoryRegion(ctx context.Context, params regionCompactParams) (*com
 	}
 	currentHistory := compaction.CloneHistory(params.history)
 	var summaryRes SummaryResult
-	var shadowedTokens int64
+	var shadowedRoutedTokens int64
+	var shadowedHeuristicTokens int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		measurement := meter.MeasureHistory(params.prompt, currentHistory)
+		measurement, measureErr := measureRegionHistory(ctx, meter, params, currentHistory)
+		if measureErr != nil {
+			return nil, measureErr
+		}
 		if len(measurement.MessageTokens) != len(currentHistory) {
 			return nil, fmt.Errorf("%w: token-meter surface does not match history length", ErrInvalidRegion)
 		}
-		shadowedTokens = 0
+		useHeuristic := len(measurement.MessageHeuristicTokens) == len(currentHistory)
+		shadowedRoutedTokens = 0
+		shadowedHeuristicTokens = 0
 		for i := params.start; i <= params.end; i++ {
-			shadowedTokens += measurement.MessageTokens[i]
+			shadowedRoutedTokens += measurement.MessageTokens[i]
+			if useHeuristic {
+				shadowedHeuristicTokens += measurement.MessageHeuristicTokens[i]
+			}
+		}
+		if !useHeuristic {
+			shadowedHeuristicTokens = shadowedRoutedTokens
 		}
 		input := SummarizationInput{
 			ThreadID:     params.threadID,
@@ -170,8 +187,8 @@ func compactHistoryRegion(ctx context.Context, params regionCompactParams) (*com
 	compactionID := newCompactionID()
 	checkpoint := compaction.CheckpointMessage(summaryRes.Summary, compactionID, params.sourceCommandID)
 	framedTokens := meter.EstimateMessage(checkpoint)
-	if framedTokens >= shadowedTokens {
-		return nil, fmt.Errorf("%w (%d estimated framed tokens >= %d)", ErrSummaryNotSmaller, framedTokens, shadowedTokens)
+	if framedTokens >= shadowedRoutedTokens {
+		return nil, fmt.Errorf("%w (%d estimated framed tokens >= %d)", ErrSummaryNotSmaller, framedTokens, shadowedRoutedTokens)
 	}
 	replaced := make([]harness.Message, 0, len(currentHistory)-(params.end-params.start))
 	replaced = append(replaced, currentHistory[:params.start]...)
@@ -195,7 +212,7 @@ func compactHistoryRegion(ctx context.Context, params regionCompactParams) (*com
 		Start:           params.start,
 		End:             params.end,
 		ShadowedCount:   params.end - params.start + 1,
-		ShadowedTokens:  shadowedTokens,
+		ShadowedTokens:  shadowedHeuristicTokens,
 		Summary:         summaryRes.Summary,
 		Provider:        provider,
 		Model:           model,
@@ -203,6 +220,23 @@ func compactHistoryRegion(ctx context.Context, params regionCompactParams) (*com
 		Usage:           summaryRes.Usage,
 		History:         replaced,
 	}, nil
+}
+
+func measureRegionHistory(ctx context.Context, meter compaction.TokenMeter, params regionCompactParams, history []harness.Message) (compaction.HistoryMeasurement, error) {
+	if contextual, ok := meter.(compaction.ContextualTokenMeter); ok {
+		return contextual.MeasureRequest(ctx, compaction.MeasureInput{
+			ThreadID:        params.threadID,
+			Provider:        params.target.Provider,
+			Model:           params.target.Model,
+			APIBackend:      params.apiBackend,
+			Effort:          params.effort,
+			MaxOutputTokens: int64(params.reservedCompletionTokens),
+			Tools:           params.tools,
+			Prompt:          params.prompt,
+			History:         history,
+		})
+	}
+	return meter.MeasureHistory(params.prompt, history), nil
 }
 
 func newCompactionID() string {

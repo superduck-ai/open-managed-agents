@@ -25,12 +25,29 @@ type HarnessImageOffloadTarget struct {
 	ImageIndexes []int `json:"image_indexes"`
 }
 
+type HarnessTokenAnchor struct {
+	EnvelopeDigest      string `json:"envelope_digest"`
+	HasUsage            bool   `json:"has_usage,omitempty"`
+	InputTokens         int64  `json:"input_tokens,omitempty"`
+	OutputTokens        int64  `json:"output_tokens,omitempty"`
+	CachedInputTokens   int64  `json:"cached_input_tokens,omitempty"`
+	CacheCreationTokens int64  `json:"cache_creation_tokens,omitempty"`
+	AnchorSurfaceTokens int64  `json:"anchor_surface_tokens"`
+	AnchorToolsTokens   int64  `json:"anchor_tools_tokens,omitempty"`
+}
+
+type HarnessStepState struct {
+	ImageOffloads []HarnessImageOffloadTarget
+	TokenAnchor   *HarnessTokenAnchor
+}
+
 type harnessThreadState struct {
 	MessageCount  int64
 	Version       uint64
 	Metadata      json.RawMessage
 	Choices       []harness.UserChoice
 	ImageOffloads []HarnessImageOffloadTarget
+	TokenAnchor   *HarnessTokenAnchor
 }
 
 func appendHarnessTransition(ctx context.Context, executor yourbatis.Executor, key harnessThreadKey, turnUUID *string, state harnessThreadState, messages []harness.MessageWithID) error {
@@ -70,6 +87,15 @@ func loadHarnessThreadState(ctx context.Context, mapper HarnessStateMapper, key 
 			return harnessThreadState{}, err
 		}
 	}
+	if len(row.TokenAnchor) > 0 {
+		var anchor HarnessTokenAnchor
+		if err := json.Unmarshal(row.TokenAnchor, &anchor); err != nil {
+			return harnessThreadState{}, err
+		}
+		if anchor.EnvelopeDigest != "" {
+			state.TokenAnchor = &anchor
+		}
+	}
 	return state, nil
 }
 
@@ -94,6 +120,15 @@ func saveHarnessState(ctx context.Context, mapper HarnessStateMapper, key harnes
 		return err
 	}
 	row.ImageOffloads = offloads
+	if state.TokenAnchor == nil || state.TokenAnchor.EnvelopeDigest == "" {
+		row.TokenAnchor = json.RawMessage(`{}`)
+	} else {
+		encodedAnchor, err := json.Marshal(state.TokenAnchor)
+		if err != nil {
+			return err
+		}
+		row.TokenAnchor = encodedAnchor
+	}
 	return mapper.SaveState(ctx, key, row)
 }
 
@@ -168,6 +203,21 @@ func (s *HarnessStateStore) IsThreadStopped(context.Context, harness.ThreadID) (
 	return false, nil
 }
 
+func (s *HarnessStateStore) GetStepState(ctx context.Context, threadID harness.ThreadID) (HarnessStepState, error) {
+	state, err := s.readState(ctx, threadID)
+	if err != nil {
+		return HarnessStepState{}, err
+	}
+	out := HarnessStepState{
+		ImageOffloads: cloneImageOffloadTargets(state.ImageOffloads),
+	}
+	if state.TokenAnchor != nil {
+		copied := *state.TokenAnchor
+		out.TokenAnchor = &copied
+	}
+	return out, nil
+}
+
 func (s *HarnessStateStore) GetImageOffloads(ctx context.Context, threadID harness.ThreadID) ([]HarnessImageOffloadTarget, error) {
 	state, err := s.readState(ctx, threadID)
 	if err != nil {
@@ -190,6 +240,29 @@ func (s *HarnessStateStore) PruneImageOffloadsUpTo(ctx context.Context, threadID
 		state.ImageOffloads = slices.DeleteFunc(state.ImageOffloads, func(target HarnessImageOffloadTarget) bool {
 			return target.MessageSeq <= upToSeq
 		})
+	})
+}
+
+func (s *HarnessStateStore) GetTokenAnchor(ctx context.Context, threadID harness.ThreadID) (*HarnessTokenAnchor, error) {
+	state, err := s.readState(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	if state.TokenAnchor == nil {
+		return nil, nil
+	}
+	copied := *state.TokenAnchor
+	return &copied, nil
+}
+
+func (s *HarnessStateStore) SetTokenAnchor(ctx context.Context, threadID harness.ThreadID, anchor *HarnessTokenAnchor) error {
+	return s.updateState(ctx, threadID, func(state *harnessThreadState) {
+		if anchor == nil || anchor.EnvelopeDigest == "" {
+			state.TokenAnchor = nil
+			return
+		}
+		copied := *anchor
+		state.TokenAnchor = &copied
 	})
 }
 

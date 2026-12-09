@@ -248,8 +248,11 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		ThreadID:                 threadID,
 		Provider:                 req.config.providerSlug(),
 		ModelID:                  req.config.id,
+		APIBackend:               req.config.apiBackend,
+		Effort:                   req.config.effort,
 		ContextWindow:            req.config.contextWindow,
 		ReservedCompletionTokens: req.config.maxOutputTokens,
+		Tools:                    req.toolStep.Schemas(),
 		PromptInput: cloudharness.PromptAssembleInput{
 			ThreadID: threadID,
 			ModelID:  req.config.id,
@@ -301,6 +304,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			if buildErr != nil {
 				return buildErr
 			}
+			final.TokenAnchor = w.currentTokenAnchor(threadID)
 			if err := direct.finish(commitCtx, final); err != nil {
 				return err
 			}

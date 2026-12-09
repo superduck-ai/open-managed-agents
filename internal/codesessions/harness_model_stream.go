@@ -64,6 +64,7 @@ type HarnessModelFinal struct {
 	Compact             bool                     `json:"compact,omitempty"`
 	PreCompactionTokens int64                    `json:"pre_compaction_tokens,omitempty"`
 	Summary             string                   `json:"summary,omitempty"`
+	TokenAnchor         *db.HarnessTokenAnchor   `json:"token_anchor,omitempty"`
 }
 
 func (s *Service) ApplyHarnessModelFrame(ctx context.Context, request *ModelRequest, frame HarnessModelFrame) error {
@@ -108,6 +109,7 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		harnessCompact:             f.Compact,
 		harnessPreCompactionTokens: f.PreCompactionTokens,
 		harnessCompactionSummary:   f.Summary,
+		harnessTokenAnchor:         f.TokenAnchor,
 	}
 	if len(f.InjectedMessages) > 0 {
 		result.harnessInjectedMessages = make([]harness.MessageWithID, 0, len(f.InjectedMessages))

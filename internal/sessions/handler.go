@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	attremote "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment/remote"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
@@ -16,6 +17,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
+	"github.com/superduck-ai/open-managed-agents/internal/storage"
 	"github.com/superduck-ai/open-managed-agents/internal/webhooks"
 
 	"github.com/go-chi/chi/v5"
@@ -27,6 +29,8 @@ const maxSessionCreateBodySize = sessioncontract.MaxCreateBodyBytes
 type Handler struct {
 	attachments             codesessions.SessionAttachmentStore
 	imageAttachments        *attremote.Store
+	fileLookup              brainattachments.FileLookup
+	fileObjects             storage.ObjectStore
 	secretService           *secrets.Service
 	eventPayloads           *eventpayload.Store
 	cfg                     config.Config

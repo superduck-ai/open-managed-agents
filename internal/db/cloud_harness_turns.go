@@ -94,6 +94,7 @@ type HarnessModelCompletion struct {
 	Compact             bool
 	PreCompactionTokens int64
 	CompactionSummary   string
+	TokenAnchor         *HarnessTokenAnchor
 }
 
 func (r harnessTurnRow) isChild() bool {

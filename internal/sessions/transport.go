@@ -14,6 +14,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
+	"github.com/superduck-ai/open-managed-agents/internal/storage"
 
 	"github.com/go-chi/chi/v5"
 )
@@ -34,13 +35,21 @@ func NewHandler(cfg config.Config, database *db.DB, codeSessionService *codesess
 		eventBus = sessionfanout.NewLocal()
 	}
 	var imageStore *attremote.Store
+	var fileObjects storage.ObjectStore
 	if database != nil && codeSessionService.EventPayloadStore() != nil {
 		if objects := codeSessionService.EventPayloadStore().ObjectStore(); objects != nil {
+			fileObjects = objects
 			imageStore = brainattachments.NewRemoteStore(database, objects, sessioncontract.HarnessToolMediaMaxBytes)
 		}
 	}
+	var fileLookup brainattachments.FileLookup
+	if database != nil {
+		fileLookup = database
+	}
 	h := &Handler{
 		imageAttachments: imageStore,
+		fileLookup:       fileLookup,
+		fileObjects:      fileObjects,
 		secretService:    secretService,
 		eventPayloads:    codeSessionService.EventPayloadStore(),
 		cfg:              cfg,

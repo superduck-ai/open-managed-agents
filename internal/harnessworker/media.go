@@ -85,11 +85,19 @@ func (w *Worker) normalizeTurnInputImages(ctx context.Context, ref db.HarnessTur
 		if block.Type != messagemedia.BlockImage || block.Offloaded {
 			continue
 		}
-		if block.FileID != "" && block.SizeBytes == 0 && w != nil && w.database != nil {
-			if record, err := w.database.GetFile(ctx, ref.WorkspaceUUID, block.FileID); err == nil {
-				blocks[i].SizeBytes = record.SizeBytes
-				if blocks[i].MediaType == "" {
-					blocks[i].MediaType = record.MimeType
+		if block.FileID != "" && block.AttachmentSHA256 == "" && w != nil && w.database != nil {
+			normalized, ok, err := brainattachments.NormalizeFileImage(ctx, w.database, w.objects, store, scope, block.FileID, block.MediaType)
+			if err != nil {
+				return cloudharness.UserMessage{}, fmt.Errorf("normalize file image attachment: %w", err)
+			}
+			if ok {
+				blocks[i].AttachmentSHA256 = normalized.AttachmentSHA256
+				blocks[i].MediaType = normalized.MediaType
+				blocks[i].SizeBytes = normalized.SizeBytes
+				blocks[i].Width = normalized.Width
+				blocks[i].Height = normalized.Height
+				if normalized.AttachmentSHA256 != "" {
+					blocks[i].Data = ""
 				}
 				changed = true
 			}

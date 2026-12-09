@@ -21,9 +21,27 @@ type TokenMeter interface {
 	EstimateMessage(msg harness.Message) int64
 }
 
+type MeasureInput struct {
+	ThreadID        harness.ThreadID
+	Provider        string
+	Model           string
+	APIBackend      string
+	Effort          string
+	MaxOutputTokens int64
+	Tools           []harness.ToolSchema
+	Prompt          harness.AssembledPrompt
+	History         []harness.Message
+}
+
+type ContextualTokenMeter interface {
+	TokenMeter
+	MeasureRequest(ctx context.Context, input MeasureInput) (HistoryMeasurement, error)
+}
+
 type HistoryMeasurement struct {
-	TotalTokens   int64
-	MessageTokens []int64
+	TotalTokens            int64
+	MessageTokens          []int64
+	MessageHeuristicTokens []int64
 }
 
 type DefaultTokenMeter struct{}

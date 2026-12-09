@@ -32,8 +32,11 @@ type PrepareStepInput struct {
 	ThreadID                 ThreadID
 	Provider                 string
 	ModelID                  string
+	APIBackend               string
+	Effort                   string
 	ContextWindow            int64
 	ReservedCompletionTokens int64
+	Tools                    []ToolSchema
 	PromptInput              PromptAssembleInput
 	Inputs                   []StepInput
 	History                  []Message
@@ -43,8 +46,11 @@ type ModelExecutionInput struct {
 	ThreadID                 ThreadID
 	Provider                 string
 	ModelID                  string
+	APIBackend               string
+	Effort                   string
 	ContextWindow            int64
 	ReservedCompletionTokens int64
+	Tools                    []ToolSchema
 	Prompt                   AssembledPrompt
 	History                  []Message
 	MaxErrorRetries          int
@@ -63,8 +69,11 @@ type ModelStepInput struct {
 	ThreadID                 ThreadID
 	Provider                 string
 	ModelID                  string
+	APIBackend               string
+	Effort                   string
 	ContextWindow            int64
 	ReservedCompletionTokens int64
+	Tools                    []ToolSchema
 	PromptInput              PromptAssembleInput
 	Prompt                   AssembledPrompt
 	SkipPrepare              bool
@@ -155,12 +164,16 @@ func (p *StepPipeline) RunModelStep(ctx context.Context, input ModelStepInput, h
 		}
 	}
 	modelID := cmp.Or(input.ModelID, input.PromptInput.ModelID)
+	tools := resolveStepToolSchemas(input.Tools, input.PromptInput.Tools)
 	execOutcome, err := p.ExecuteModel(ctx, ModelExecutionInput{
 		ThreadID:                 input.ThreadID,
 		Provider:                 input.Provider,
 		ModelID:                  modelID,
+		APIBackend:               input.APIBackend,
+		Effort:                   input.Effort,
 		ContextWindow:            input.ContextWindow,
 		ReservedCompletionTokens: input.ReservedCompletionTokens,
+		Tools:                    tools,
 		Prompt:                   prompt,
 		History:                  projectedHistory,
 		MaxErrorRetries:          input.MaxErrorRetries,
@@ -213,8 +226,11 @@ func (p *StepPipeline) prepareModelStep(ctx context.Context, input ModelStepInpu
 		ThreadID:                 input.ThreadID,
 		Provider:                 input.Provider,
 		ModelID:                  input.ModelID,
+		APIBackend:               input.APIBackend,
+		Effort:                   input.Effort,
 		ContextWindow:            input.ContextWindow,
 		ReservedCompletionTokens: input.ReservedCompletionTokens,
+		Tools:                    resolveStepToolSchemas(input.Tools, input.PromptInput.Tools),
 		PromptInput:              input.PromptInput,
 		Inputs:                   input.Inputs,
 		History:                  input.History,
@@ -301,8 +317,11 @@ func (p *StepPipeline) PrepareStep(ctx context.Context, input PrepareStepInput) 
 		ThreadID:                 input.ThreadID,
 		Provider:                 input.Provider,
 		ModelID:                  modelID,
+		APIBackend:               input.APIBackend,
+		Effort:                   input.Effort,
 		ContextWindow:            input.ContextWindow,
 		ReservedCompletionTokens: input.ReservedCompletionTokens,
+		Tools:                    resolveStepToolSchemas(input.Tools, promptInput.Tools),
 		Inputs:                   input.Inputs,
 		History:                  input.History,
 		Prompt:                   prompt,
@@ -337,13 +356,20 @@ func (p *StepPipeline) ExecuteModel(ctx context.Context, input ModelExecutionInp
 			}
 			estimatedInput := EstimatePromptTokens(activePrompt.System, activeHistory, activePrompt.RuntimeReminder)
 			postDecision, postErr := p.RunPostModel(ctx, PostModelRequest{
-				ThreadID:        input.ThreadID,
-				ContextWindow:   contextWindow,
-				EstimatedInput:  estimatedInput,
-				EstimatedOutput: EstimateAssistantTokens(result.Completed.Message),
-				Usage:           result.Completed.Usage,
-				Assistant:       result.Completed.Message,
-				History:         activeHistory,
+				ThreadID:                 input.ThreadID,
+				Provider:                 input.Provider,
+				ModelID:                  input.ModelID,
+				APIBackend:               input.APIBackend,
+				Effort:                   input.Effort,
+				ContextWindow:            contextWindow,
+				ReservedCompletionTokens: input.ReservedCompletionTokens,
+				Tools:                    input.Tools,
+				Prompt:                   activePrompt,
+				EstimatedInput:           estimatedInput,
+				EstimatedOutput:          EstimateAssistantTokens(result.Completed.Message),
+				Usage:                    result.Completed.Usage,
+				Assistant:                result.Completed.Message,
+				History:                  activeHistory,
 			})
 			if postErr != nil {
 				return ModelExecutionOutcome{}, postErr
@@ -363,12 +389,15 @@ func (p *StepPipeline) ExecuteModel(ctx context.Context, input ModelExecutionInp
 			ThreadID:                 input.ThreadID,
 			Provider:                 input.Provider,
 			ModelID:                  input.ModelID,
+			APIBackend:               input.APIBackend,
+			Effort:                   input.Effort,
 			Attempt:                  attemptIndex,
 			Streamed:                 result.Streamed,
 			Error:                    attemptErr,
 			ErrorType:                result.ErrorType,
 			ContextWindow:            input.ContextWindow,
 			ReservedCompletionTokens: input.ReservedCompletionTokens,
+			Tools:                    input.Tools,
 			History:                  activeHistory,
 			Prompt:                   activePrompt,
 		})
@@ -389,4 +418,14 @@ func (p *StepPipeline) ExecuteModel(ctx context.Context, input ModelExecutionInp
 
 func hasAssembledPromptOverride(prompt AssembledPrompt) bool {
 	return prompt.System != "" || prompt.RuntimeReminder != "" || len(prompt.Sections) > 0 || len(prompt.Contexts) > 0
+}
+
+func resolveStepToolSchemas(explicit []ToolSchema, step *ToolStep) []ToolSchema {
+	if len(explicit) > 0 {
+		return explicit
+	}
+	if step != nil {
+		return step.Schemas()
+	}
+	return nil
 }

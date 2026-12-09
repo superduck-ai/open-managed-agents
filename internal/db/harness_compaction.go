@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -131,6 +132,13 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 		return nil, ErrInvalidState
 	}
 	if err := NewHarnessConversationMapper(executor).SaveSummary(ctx, key, completion.CompactionSummary, state.MessageCount); err != nil {
+		return nil, err
+	}
+	state.TokenAnchor = nil
+	state.ImageOffloads = slices.DeleteFunc(state.ImageOffloads, func(target HarnessImageOffloadTarget) bool {
+		return target.MessageSeq <= state.MessageCount
+	})
+	if err := saveHarnessState(ctx, NewHarnessStateMapper(executor), key, state); err != nil {
 		return nil, err
 	}
 	compacted, err := insertHarnessCompactedEventTx(ctx, executor, session, lease.Ref, row, time.Now().UTC())

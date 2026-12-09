@@ -27,8 +27,11 @@ type PreStepRequest struct {
 	ThreadID                 ThreadID
 	Provider                 string
 	ModelID                  string
+	APIBackend               string
+	Effort                   string
 	ContextWindow            int64
 	ReservedCompletionTokens int64
+	Tools                    []ToolSchema
 	Inputs                   []StepInput
 	History                  []Message
 	Prompt                   AssembledPrompt
@@ -48,13 +51,20 @@ type PreStepNext func(ctx context.Context, req PreStepRequest) (PreStepDecision,
 type PreStepMiddleware func(ctx context.Context, req PreStepRequest, next PreStepNext) (PreStepDecision, error)
 
 type PostModelRequest struct {
-	ThreadID        ThreadID
-	ContextWindow   int64
-	EstimatedInput  int64
-	EstimatedOutput int64
-	Usage           *Usage
-	Assistant       AssistantMessage
-	History         []Message
+	ThreadID                 ThreadID
+	Provider                 string
+	ModelID                  string
+	APIBackend               string
+	Effort                   string
+	ContextWindow            int64
+	ReservedCompletionTokens int64
+	Tools                    []ToolSchema
+	Prompt                   AssembledPrompt
+	EstimatedInput           int64
+	EstimatedOutput          int64
+	Usage                    *Usage
+	Assistant                AssistantMessage
+	History                  []Message
 }
 
 type PostModelDecision struct {
@@ -77,12 +87,15 @@ type ModelErrorRequest struct {
 	ThreadID                 ThreadID
 	Provider                 string
 	ModelID                  string
+	APIBackend               string
+	Effort                   string
 	Attempt                  int
 	Streamed                 bool
 	Error                    error
 	ErrorType                string
 	ContextWindow            int64
 	ReservedCompletionTokens int64
+	Tools                    []ToolSchema
 	History                  []Message
 	Prompt                   AssembledPrompt
 }

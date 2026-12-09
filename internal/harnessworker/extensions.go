@@ -108,6 +108,9 @@ func (w *Worker) defaultExtensions(rt *workerCompactionRuntime) []cloudharness.E
 			return toCloudInjectedMessages(prepareMCPInstructionInjections(scope.claim, req.History, req.Inputs, scope.mcpInstructions)), nil
 		}),
 	}
+	if rt != nil && rt.tokenMeter != nil {
+		exts = append(exts, rt.tokenMeter)
+	}
 	if rt != nil && rt.imageOffload != nil {
 		exts = append(exts, rt.imageOffload)
 	}

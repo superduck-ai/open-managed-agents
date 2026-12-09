@@ -59,15 +59,16 @@ func EstimateAssistantTokens(message AssistantMessage) int64 {
 func EstimateMessageTokens(message Message) int64 {
 	switch value := message.(type) {
 	case UserMessage:
-		tokens := approxTokenCount("user") + approxTokenCount(value.Text)
-		if value.Text == "" && len(value.Blocks) > 0 {
+		tokens := approxTokenCount("user")
+		if len(value.Blocks) > 0 {
 			for _, block := range value.Blocks {
 				if block.Type == "text" {
 					tokens += approxTokenCount(block.Text)
 				}
 			}
+			return tokens
 		}
-		return tokens
+		return tokens + approxTokenCount(value.Text)
 	case AssistantMessage:
 		tokens := approxTokenCount("assistant") + approxTokenCount(value.Text)
 		for _, reasoning := range value.Reasoning {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -36,6 +37,93 @@ func TestHarnessThreadStateRollbackPostgres(t *testing.T) {
 	history, err := conversation.LoadHistoryUpTo(ctx, thread, nil, nil)
 	if err != nil || len(history) != 0 {
 		t.Fatalf("history after rollback = %+v, %v", history, err)
+	}
+}
+
+func TestHarnessModelEndPersistsTokenAnchorAtomicallyPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	thread := harness.ThreadID(claim.Lease.Ref.SessionUUID)
+	now := time.Now().UTC()
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantAnchor := &HarnessTokenAnchor{
+		EnvelopeDigest:      "commit-digest-1",
+		HasUsage:            true,
+		InputTokens:         4200,
+		OutputTokens:        300,
+		AnchorSurfaceTokens: 1500,
+		AnchorToolsTokens:   400,
+	}
+	reply := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_anchor_reply", EventType: "agent.message",
+		Payload:   json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"world"}]}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	completion := &HarnessModelCompletion{
+		UserText:    "hello",
+		Message:     harness.AssistantMessage{Text: "world"},
+		TokenAnchor: wantAnchor,
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, completion); err != nil {
+		t.Fatal(err)
+	}
+	stepState, err := store.HarnessState(claim.Lease).GetStepState(ctx, thread)
+	if err != nil || stepState.TokenAnchor == nil || *stepState.TokenAnchor != *wantAnchor {
+		t.Fatalf("persisted step state token anchor = %+v, want %+v, err=%v", stepState.TokenAnchor, wantAnchor, err)
+	}
+}
+
+func TestHarnessCompactionCommitClearsTokenAnchorAndPrunesOffloadsAtomicallyPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	thread := harness.ThreadID(ref.SessionUUID)
+	now := time.Now().UTC()
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.HarnessState(initial.Lease).RecordImageOffloads(ctx, thread, []HarnessImageOffloadTarget{
+		{MessageSeq: 1, ImageIndexes: []int{0}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reply := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_cmp_anchor_reply", EventType: "agent.message",
+		Payload:   json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"Final reply"}]}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
+		Message:             harness.AssistantMessage{Text: "Final reply"},
+		UserText:            "Original question",
+		Compact:             true,
+		PreCompactionTokens: 165_000,
+		TokenAnchor: &HarnessTokenAnchor{
+			EnvelopeDigest:      "pre-compact-digest",
+			HasUsage:            true,
+			InputTokens:         160_000,
+			OutputTokens:        5_000,
+			AnchorSurfaceTokens: 40_000,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	beforeCompaction, err := store.HarnessState(initial.Lease).GetStepState(ctx, thread)
+	if err != nil || beforeCompaction.TokenAnchor == nil || len(beforeCompaction.ImageOffloads) != 1 {
+		t.Fatalf("before compaction step state = (%+v, %v)", beforeCompaction, err)
+	}
+
+	compactionClaim := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
+	if _, err := store.RecordHarnessModelEvents(ctx, compactionClaim.Lease, compactionClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, compactionClaim.Lease, compactionClaim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		CompactionSummary: "Compacted checkpoint summary",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterCompaction, err := store.HarnessState(HarnessTurnLease{Ref: ref}).GetStepState(ctx, thread)
+	if err != nil || afterCompaction.TokenAnchor != nil || len(afterCompaction.ImageOffloads) != 0 {
+		t.Fatalf("after compaction step state = (%+v, %v), want nil TokenAnchor and empty ImageOffloads", afterCompaction, err)
 	}
 }
 
@@ -88,6 +176,34 @@ func TestHarnessThreadStateRoundTripPostgres(t *testing.T) {
 	prunedOffloads, err := reader.GetImageOffloads(ctx, thread)
 	if err != nil || len(prunedOffloads) != 1 || prunedOffloads[0].MessageSeq != 5 {
 		t.Fatalf("pruned image offloads = %+v, %v", prunedOffloads, err)
+	}
+	wantAnchor := &HarnessTokenAnchor{
+		EnvelopeDigest:      "digest-1",
+		HasUsage:            true,
+		InputTokens:         1200,
+		CachedInputTokens:   8000,
+		CacheCreationTokens: 500,
+		OutputTokens:        300,
+		AnchorSurfaceTokens: 4500,
+		AnchorToolsTokens:   900,
+	}
+	if err := stateStore.SetTokenAnchor(ctx, thread, wantAnchor); err != nil {
+		t.Fatal(err)
+	}
+	gotAnchor, err := reader.GetTokenAnchor(ctx, thread)
+	if err != nil || gotAnchor == nil || *gotAnchor != *wantAnchor {
+		t.Fatalf("token anchor = %+v, want %+v, err=%v", gotAnchor, wantAnchor, err)
+	}
+	stepState, err := reader.GetStepState(ctx, thread)
+	if err != nil || len(stepState.ImageOffloads) != 1 || stepState.ImageOffloads[0].MessageSeq != 5 || stepState.TokenAnchor == nil || *stepState.TokenAnchor != *wantAnchor {
+		t.Fatalf("step state = %+v, err=%v", stepState, err)
+	}
+	if err := stateStore.SetTokenAnchor(ctx, thread, nil); err != nil {
+		t.Fatal(err)
+	}
+	clearedAnchor, err := reader.GetTokenAnchor(ctx, thread)
+	if err != nil || clearedAnchor != nil {
+		t.Fatalf("cleared token anchor = %+v, err=%v", clearedAnchor, err)
 	}
 	session := Session{UUID: ref.SessionUUID, OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID}
 	if err := store.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {

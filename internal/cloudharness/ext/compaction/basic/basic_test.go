@@ -1125,3 +1125,107 @@ func TestBasicPreStepPriorityOnCompactedAndStreamedOverflowGuard(t *testing.T) {
 		t.Fatalf("streamed overflow must not retry: err=%v attempts=%d", err, streamedAttempts)
 	}
 }
+
+type contextualTestMeter struct {
+	measureFn func(ctx context.Context, input compaction.MeasureInput) (compaction.HistoryMeasurement, error)
+}
+
+func (m contextualTestMeter) MeasureHistory(prompt harness.AssembledPrompt, history []harness.Message) compaction.HistoryMeasurement {
+	return compaction.DefaultTokenMeter{}.MeasureHistory(prompt, history)
+}
+
+func (m contextualTestMeter) EstimateMessage(msg harness.Message) int64 {
+	return compaction.DefaultTokenMeter{}.EstimateMessage(msg)
+}
+
+func (m contextualTestMeter) MeasureRequest(ctx context.Context, input compaction.MeasureInput) (compaction.HistoryMeasurement, error) {
+	return m.measureFn(ctx, input)
+}
+
+func TestContextualTokenMeterUsesRoutedShrinkAndHeuristicShadowedTokens(t *testing.T) {
+	sum, _ := stubSummarizer(strings.Repeat("summary detail ", 6), nil)
+	var seenTools int
+	meter := contextualTestMeter{
+		measureFn: func(_ context.Context, input compaction.MeasureInput) (compaction.HistoryMeasurement, error) {
+			seenTools = len(input.Tools)
+			routed := make([]int64, len(input.History))
+			heuristic := make([]int64, len(input.History))
+			var total int64
+			for i := range input.History {
+				if i == 0 {
+					routed[i] = 1000
+					heuristic[i] = 20
+				} else {
+					routed[i] = 10
+					heuristic[i] = 10
+				}
+				total += routed[i]
+			}
+			return compaction.HistoryMeasurement{
+				TotalTokens:            total,
+				MessageTokens:          routed,
+				MessageHeuristicTokens: heuristic,
+			}, nil
+		},
+	}
+	engine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(1024),
+			},
+		},
+		Summarizer: sum,
+		Meter:      meter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []harness.Message{
+		harness.UserMessage{Text: "img", Blocks: []harness.UserContentBlock{testImageBlock("big")}},
+		harness.UserMessage{Text: "tail"},
+	}
+	res, err := engine.CompactRegion(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-ctx-meter",
+		Target:        basic.ModelTarget{Provider: "mock", Model: "vision"},
+		ContextWindow: 2000,
+		Tools:         []harness.ToolSchema{{Name: "read"}},
+		History:       history,
+	}, 0, 0)
+	if err != nil {
+		t.Fatalf("CompactRegion should succeed using routed tokens for shrink validation: %v", err)
+	}
+	if seenTools != 1 {
+		t.Fatalf("seenTools = %d, want 1", seenTools)
+	}
+	if res.ShadowedTokens != 20 {
+		t.Fatalf("ShadowedTokens = %d, want heuristic 20 (not routed 1000)", res.ShadowedTokens)
+	}
+
+	failMeter := contextualTestMeter{
+		measureFn: func(context.Context, compaction.MeasureInput) (compaction.HistoryMeasurement, error) {
+			return compaction.HistoryMeasurement{}, errors.New("pricing mismatch")
+		},
+	}
+	failEngine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(1024),
+			},
+		},
+		Summarizer: sum,
+		Meter:      failMeter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := failEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-fail",
+		Target:        basic.ModelTarget{Provider: "mock", Model: "vision"},
+		ContextWindow: 2000,
+		History:       history,
+	}, compaction.TriggerPressure); err == nil || !strings.Contains(err.Error(), "pricing mismatch") {
+		t.Fatalf("expected contextual meter error to surface, got %v", err)
+	}
+}

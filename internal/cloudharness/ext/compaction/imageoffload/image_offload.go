@@ -12,11 +12,60 @@ import (
 )
 
 const (
-	ExtensionName      = "compaction-image-offload"
-	RequiredCode       = "IMAGE_OFFLOAD_REQUIRED"
-	DefaultPlaceholder = "[Earlier image omitted to preserve context budget]"
-	defaultPriority    = 100
+	ExtensionName              = "compaction-image-offload"
+	RequiredCode               = "IMAGE_OFFLOAD_REQUIRED"
+	DefaultPlaceholder         = "[Earlier image omitted to preserve context budget]"
+	DefaultTextOnlyPlaceholder = "[Image omitted: this model does not accept image inputs]"
+	defaultPriority            = 100
 )
+
+type RequestBudget struct {
+	MaxImages    int
+	MaxBytes     int64
+	CountQuantum int
+	ByteQuantum  int64
+}
+
+func RequiredOffloadCount(lengths []int64, budget RequestBudget) int {
+	var total int64
+	for _, size := range lengths {
+		total += size
+	}
+	excessCount := 0
+	if budget.MaxImages > 0 && len(lengths) > budget.MaxImages {
+		excessCount = len(lengths) - budget.MaxImages
+	}
+	var excessBytes int64
+	if budget.MaxBytes > 0 && total > budget.MaxBytes {
+		excessBytes = total - budget.MaxBytes
+	}
+	if excessCount == 0 && excessBytes == 0 {
+		return 0
+	}
+	countQuantum := max(1, budget.CountQuantum)
+	byteQuantum := max(int64(1), budget.ByteQuantum)
+	removeCount := 0
+	if excessCount > 0 {
+		removeCount = ((excessCount + countQuantum - 1) / countQuantum) * countQuantum
+	}
+	var removeBytes int64
+	if excessBytes > 0 {
+		removeBytes = ((excessBytes + byteQuantum - 1) / byteQuantum) * byteQuantum
+	}
+	count := 0
+	var removedBytes int64
+	for _, imageBytes := range lengths {
+		byteTargetMet := removeBytes == 0 ||
+			(byteQuantum == 1 && removedBytes >= removeBytes) ||
+			(byteQuantum > 1 && removedBytes > removeBytes)
+		if count >= removeCount && byteTargetMet {
+			break
+		}
+		removedBytes += imageBytes
+		count++
+	}
+	return count
+}
 
 var ErrInvalidSelection = errors.New("image/offload")
 
@@ -218,11 +267,22 @@ func collectRetainedImageIndexes(msg harness.Message, limit int) []int {
 }
 
 func ProjectOffloaded(history []harness.Message, placeholder string) []harness.Message {
-	if len(history) == 0 {
-		return compaction.CloneHistory(history)
-	}
 	if placeholder == "" {
 		placeholder = DefaultPlaceholder
+	}
+	return projectImages(history, placeholder, false)
+}
+
+func ProjectTextOnlyImages(history []harness.Message, placeholder string) []harness.Message {
+	if placeholder == "" {
+		placeholder = DefaultTextOnlyPlaceholder
+	}
+	return projectImages(history, placeholder, true)
+}
+
+func projectImages(history []harness.Message, placeholder string, includeRetained bool) []harness.Message {
+	if len(history) == 0 {
+		return compaction.CloneHistory(history)
 	}
 	projected := compaction.CloneHistory(history)
 	for i, msg := range projected {
@@ -234,7 +294,7 @@ func ProjectOffloaded(history []harness.Message, placeholder string) []harness.M
 			changed := false
 			blocks := slices.Clone(value.Blocks)
 			for j, block := range blocks {
-				if block.Type == "image" && block.Offloaded {
+				if block.Type == "image" && (block.Offloaded || includeRetained) {
 					blocks[j] = harness.UserContentBlock{Type: "text", Text: placeholder}
 					changed = true
 				}
@@ -250,7 +310,7 @@ func ProjectOffloaded(history []harness.Message, placeholder string) []harness.M
 			kept := make([]harness.ToolMedia, 0, len(value.Media))
 			dropped := 0
 			for _, item := range value.Media {
-				if item.Offloaded {
+				if item.Offloaded || includeRetained {
 					dropped++
 					continue
 				}
@@ -273,21 +333,23 @@ func ProjectOffloaded(history []harness.Message, placeholder string) []harness.M
 }
 
 type EngineOptions struct {
-	Name          string
-	Priority      int
-	ExtractCount  func(err error, errorType string) (int, bool)
-	OnDecision    func(ctx context.Context, threadID harness.ThreadID, decision Decision)
-	ProjectToText bool
-	OffloadedText string
+	Name            string
+	Priority        int
+	PreStepPriority int
+	ExtractCount    func(err error, errorType string) (int, bool)
+	OnDecision      func(ctx context.Context, threadID harness.ThreadID, decision Decision)
+	ProjectToText   bool
+	OffloadedText   string
 }
 
 type Engine struct {
-	name          string
-	priority      int
-	extractCount  func(err error, errorType string) (int, bool)
-	onDecision    func(ctx context.Context, threadID harness.ThreadID, decision Decision)
-	projectToText bool
-	offloadedText string
+	name            string
+	priority        int
+	preStepPriority int
+	extractCount    func(err error, errorType string) (int, bool)
+	onDecision      func(ctx context.Context, threadID harness.ThreadID, decision Decision)
+	projectToText   bool
+	offloadedText   string
 
 	mu        sync.Mutex
 	decisions map[harness.ThreadID][]Decision
@@ -307,13 +369,14 @@ func NewEngine(opts EngineOptions) *Engine {
 		extract = defaultExtractCount
 	}
 	return &Engine{
-		name:          name,
-		priority:      priority,
-		extractCount:  extract,
-		onDecision:    opts.OnDecision,
-		projectToText: opts.ProjectToText,
-		offloadedText: opts.OffloadedText,
-		decisions:     make(map[harness.ThreadID][]Decision),
+		name:            name,
+		priority:        priority,
+		preStepPriority: opts.PreStepPriority,
+		extractCount:    extract,
+		onDecision:      opts.OnDecision,
+		projectToText:   opts.ProjectToText,
+		offloadedText:   opts.OffloadedText,
+		decisions:       make(map[harness.ThreadID][]Decision),
 	}
 }
 
@@ -330,6 +393,12 @@ func (e *Engine) Name() string {
 }
 
 func (e *Engine) Register(b *harness.ExtensionBuilder) error {
+	if e.preStepPriority > 0 {
+		b.UsePreStep(e.name, e.preStepPriority, func(ctx context.Context, req harness.PreStepRequest, next harness.PreStepNext) (harness.PreStepDecision, error) {
+			req.History = e.ApplyRecorded(req.ThreadID, req.History)
+			return next(ctx, req)
+		})
+	}
 	b.UseHistoryProjector(e.name, e.priority, func(_ context.Context, input harness.HistoryProjectionInput, history []harness.Message) ([]harness.Message, error) {
 		projected := e.ApplyRecorded(input.ThreadID, history)
 		if e.projectToText {
@@ -485,6 +554,20 @@ func (e *Engine) Decisions(threadID harness.ThreadID) []Decision {
 		out[i] = Decision{Targets: cloneTargets(d.Targets)}
 	}
 	return out
+}
+
+func (e *Engine) ReplaceRecorded(threadID harness.ThreadID, decisions []Decision) {
+	e.mu.Lock()
+	if len(decisions) == 0 {
+		delete(e.decisions, threadID)
+	} else {
+		copied := make([]Decision, len(decisions))
+		for i, decision := range decisions {
+			copied[i] = Decision{Targets: cloneTargets(decision.Targets)}
+		}
+		e.decisions[threadID] = copied
+	}
+	e.mu.Unlock()
 }
 
 func (e *Engine) Reset(threadID harness.ThreadID) {

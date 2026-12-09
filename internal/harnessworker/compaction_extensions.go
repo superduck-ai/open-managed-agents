@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	imageOffloadPreStepPriority    = 5
 	compactionBasicPreStepPriority = 10
 	imageOffloadExtensionPriority  = 50
 	compactionBasicPriority        = 200
@@ -23,6 +24,12 @@ const (
 
 type compactionSummaryStore interface {
 	SaveCompactionSummary(ctx context.Context, threadID cloudharness.ThreadID, summary string, upToOrder int64) error
+}
+
+type imageOffloadStateStore interface {
+	GetImageOffloads(ctx context.Context, threadID cloudharness.ThreadID) ([]db.HarnessImageOffloadTarget, error)
+	RecordImageOffloads(ctx context.Context, threadID cloudharness.ThreadID, targets []db.HarnessImageOffloadTarget) error
+	PruneImageOffloadsUpTo(ctx context.Context, threadID cloudharness.ThreadID, upToSeq int64) error
 }
 
 type compactionEventPublisher interface {
@@ -44,7 +51,11 @@ func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
 		return nil, err
 	}
 	imgEngine := imageoffload.NewEngine(imageoffload.EngineOptions{
-		Priority: imageOffloadExtensionPriority,
+		Priority:        imageOffloadExtensionPriority,
+		PreStepPriority: imageOffloadPreStepPriority,
+		OnDecision: func(ctx context.Context, threadID cloudharness.ThreadID, decision imageoffload.Decision) {
+			w.persistImageOffloadDecision(ctx, threadID, decision)
+		},
 	})
 	cfg := compactionbasic.Config{}
 	if w != nil && w.compactionConfig != nil {
@@ -128,6 +139,81 @@ func (w *Worker) resetImageOffload(threadID cloudharness.ThreadID) {
 	w.compaction.resetImageOffload(threadID)
 }
 
+func (w *Worker) hydrateImageOffloads(
+	ctx context.Context,
+	store imageOffloadStateStore,
+	threadID cloudharness.ThreadID,
+	summaryUpTo *int64,
+	loadedSeqs []int64,
+) {
+	if w == nil {
+		return
+	}
+	if w.compaction == nil {
+		_, _ = w.stepPipeline()
+	}
+	w.syncImageOffloadEpoch(threadID, summaryUpTo)
+	if w.compaction == nil || w.compaction.imageOffload == nil || store == nil || len(loadedSeqs) == 0 {
+		return
+	}
+	persisted, err := store.GetImageOffloads(ctx, threadID)
+	if err != nil {
+		if w.logger != nil {
+			w.logger.WarnContext(ctx, "load persisted harness image offloads failed", "thread_id", string(threadID), "error", err)
+		}
+		return
+	}
+	if len(persisted) == 0 {
+		return
+	}
+	seqToIdx := make(map[int64]int, len(loadedSeqs))
+	for idx, seq := range loadedSeqs {
+		if seq > 0 {
+			seqToIdx[seq] = idx
+		}
+	}
+	targets := make([]imageoffload.Target, 0, len(persisted))
+	for _, item := range persisted {
+		if idx, ok := seqToIdx[item.MessageSeq]; ok && len(item.ImageIndexes) > 0 {
+			targets = append(targets, imageoffload.Target{
+				MessageIndex: idx,
+				ImageIndexes: item.ImageIndexes,
+			})
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	w.compaction.imageOffload.ReplaceRecorded(threadID, []imageoffload.Decision{{Targets: targets}})
+}
+
+func (w *Worker) persistImageOffloadDecision(ctx context.Context, threadID cloudharness.ThreadID, decision imageoffload.Decision) {
+	scope, ok := stepScopeFromContext(ctx)
+	if !ok || scope.offloadStore == nil || len(scope.loadedSeqs) == 0 || len(decision.Targets) == 0 {
+		return
+	}
+	dbTargets := make([]db.HarnessImageOffloadTarget, 0, len(decision.Targets))
+	for _, target := range decision.Targets {
+		if target.MessageIndex < 0 || target.MessageIndex >= len(scope.loadedSeqs) {
+			continue
+		}
+		seq := scope.loadedSeqs[target.MessageIndex]
+		if seq <= 0 || len(target.ImageIndexes) == 0 {
+			continue
+		}
+		dbTargets = append(dbTargets, db.HarnessImageOffloadTarget{
+			MessageSeq:   seq,
+			ImageIndexes: target.ImageIndexes,
+		})
+	}
+	if len(dbTargets) == 0 {
+		return
+	}
+	if err := scope.offloadStore.RecordImageOffloads(ctx, threadID, dbTargets); err != nil && w != nil && w.logger != nil {
+		w.logger.WarnContext(ctx, "persist harness image offload decision failed", "thread_id", string(threadID), "error", err)
+	}
+}
+
 func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compactionbasic.SummarizationInput) (compactionbasic.SummaryResult, error) {
 	scope, ok := stepScopeFromContext(ctx)
 	if !ok || w == nil || w.directModels == nil {
@@ -135,8 +221,17 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 	}
 	summaryMessages := compactionbasic.BuildSummarizationMessages(input.Messages)
 	summaryPrompt := cloudharness.AssembledPrompt{System: input.SystemPrompt}
-	if err := checkImageRequestBudget(scope.model, summaryPrompt, summaryMessages); err != nil {
-		return compactionbasic.SummaryResult{}, err
+	if !modelSupportsImages(scope.model) {
+		summaryMessages = imageoffload.ProjectTextOnlyImages(summaryMessages, "")
+	} else {
+		if err := checkImageRequestBudget(scope.model, summaryPrompt, summaryMessages); err != nil {
+			return compactionbasic.SummaryResult{}, err
+		}
+		var err error
+		summaryMessages, err = w.resolveHistoryMedia(ctx, scope.claim.Lease.Ref.WorkspaceUUID, scope.claim.Lease.Ref.SessionUUID, summaryMessages)
+		if err != nil {
+			return compactionbasic.SummaryResult{}, err
+		}
 	}
 	summaryCfg := scope.model
 	summaryCfg.effort = ""
@@ -235,6 +330,15 @@ func (w *Worker) handleInStepCompacted(ctx context.Context, rt *workerCompaction
 			} else {
 				persisted = true
 				rt.recordSummaryEpoch(event.ThreadID, upToSeq)
+				if scope.offloadStore != nil {
+					if pruneErr := scope.offloadStore.PruneImageOffloadsUpTo(ctx, event.ThreadID, upToSeq); pruneErr != nil && w != nil && w.logger != nil {
+						w.logger.WarnContext(ctx, "prune harness image offloads after compaction failed",
+							"thread_id", string(event.ThreadID),
+							"up_to_seq", upToSeq,
+							"error", pruneErr,
+						)
+					}
+				}
 				if w != nil && w.historyCache != nil {
 					w.historyCache.EvictThread(string(event.ThreadID))
 				}

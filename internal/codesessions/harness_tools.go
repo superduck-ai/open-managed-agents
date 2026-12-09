@@ -13,6 +13,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
@@ -373,7 +374,10 @@ func extractHarnessImageBlock(block harnessRawContentBlock) (sessioncontract.Har
 	if err != nil || len(decoded) == 0 || len(decoded) > sessioncontract.HarnessToolMediaMaxBytes {
 		return sessioncontract.HarnessToolMedia{}, false
 	}
-	detected := http.DetectContentType(decoded)
+	detected, width, height, ok := brainattachments.DetectImageMetadata(decoded)
+	if !ok {
+		return sessioncontract.HarnessToolMedia{}, false
+	}
 	if mediaType == "" {
 		mediaType = detected
 	}
@@ -383,6 +387,9 @@ func extractHarnessImageBlock(block harnessRawContentBlock) (sessioncontract.Har
 	return sessioncontract.HarnessToolMedia{
 		MediaType: mediaType,
 		Data:      base64.StdEncoding.EncodeToString(decoded),
+		SizeBytes: int64(len(decoded)),
+		Width:     width,
+		Height:    height,
 	}, true
 }
 

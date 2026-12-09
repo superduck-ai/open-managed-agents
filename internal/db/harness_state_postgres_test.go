@@ -67,6 +67,28 @@ func TestHarnessThreadStateRoundTripPostgres(t *testing.T) {
 	if got, err := reader.GetPendingUserChoices(ctx, thread); err != nil || len(got) != 1 || got[0].ID != choice.ID || !slices.Equal(got[0].Choices, choice.Choices) {
 		t.Fatalf("pending choices = %v, %v", got, err)
 	}
+	if err := stateStore.RecordImageOffloads(ctx, thread, []HarnessImageOffloadTarget{
+		{MessageSeq: 2, ImageIndexes: []int{0}},
+		{MessageSeq: 5, ImageIndexes: []int{1}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := stateStore.RecordImageOffloads(ctx, thread, []HarnessImageOffloadTarget{
+		{MessageSeq: 2, ImageIndexes: []int{0, 2}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotOffloads, err := reader.GetImageOffloads(ctx, thread)
+	if err != nil || len(gotOffloads) != 2 || gotOffloads[0].MessageSeq != 2 || !slices.Equal(gotOffloads[0].ImageIndexes, []int{0, 2}) || gotOffloads[1].MessageSeq != 5 || !slices.Equal(gotOffloads[1].ImageIndexes, []int{1}) {
+		t.Fatalf("image offloads = %+v, %v", gotOffloads, err)
+	}
+	if err := stateStore.PruneImageOffloadsUpTo(ctx, thread, 2); err != nil {
+		t.Fatal(err)
+	}
+	prunedOffloads, err := reader.GetImageOffloads(ctx, thread)
+	if err != nil || len(prunedOffloads) != 1 || prunedOffloads[0].MessageSeq != 5 {
+		t.Fatalf("pruned image offloads = %+v, %v", prunedOffloads, err)
+	}
 	session := Session{UUID: ref.SessionUUID, OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID}
 	if err := store.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		return deleteHarnessConversation(ctx, executor, session)

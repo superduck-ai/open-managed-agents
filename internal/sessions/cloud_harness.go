@@ -2,14 +2,17 @@ package sessions
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"slices"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
@@ -134,7 +137,11 @@ func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurn
 		return nil, err
 	}
 	completion.UserText = inputMessage.Text
-	completion.UserBlocks = codesessions.HarnessUserBlocks(inputMessage.Blocks)
+	blocks, err := h.externalizeHarnessUserBlocks(ctx, ref, codesessions.HarnessUserBlocks(inputMessage.Blocks))
+	if err != nil {
+		return nil, err
+	}
+	completion.UserBlocks = blocks
 	return &completion, nil
 }
 
@@ -161,6 +168,10 @@ func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.C
 	if err != nil {
 		return err
 	}
+	result, err = h.externalizeHarnessToolResultMedia(ctx, session, result)
+	if err != nil {
+		return err
+	}
 	published, err := h.commitAndPublishHarnessEvents(ctx, session.UUID, func() ([]db.SessionEvent, error) {
 		return h.db.FinishHarnessTool(ctx, session.ExternalID, lease, taskUUID, result, events)
 	})
@@ -175,6 +186,10 @@ func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.C
 
 func (h *Handler) SettleWaitingHarnessTool(ctx context.Context, codeSession db.CodeSession, ref db.HarnessTurnRef, toolUUID string, result sessioncontract.HarnessToolResult, payload json.RawMessage) (db.HarnessToolEventSettlement, error) {
 	session, events, err := h.prepareHarnessToolResultEvents(ctx, codeSession, ref, payload)
+	if err != nil {
+		return db.HarnessToolEventSettlement{}, err
+	}
+	result, err = h.externalizeHarnessToolResultMedia(ctx, session, result)
 	if err != nil {
 		return db.HarnessToolEventSettlement{}, err
 	}
@@ -230,4 +245,130 @@ func (h *Handler) PublishHarnessDelegation(ctx context.Context, code db.CodeSess
 		h.enqueueWebhooksForSessionEvents(ctx, code.WorkspaceUUID, code.SessionExternalID, published)
 	}
 	return nil
+}
+
+type externalizedImage struct {
+	attachmentSHA256 string
+	mediaType        string
+	sizeBytes        int64
+	width            int
+	height           int
+	clearData        bool
+}
+
+func (h *Handler) externalizeInlineImage(ctx context.Context, scope attachment.Scope, rawData, expectedMediaType string) (externalizedImage, bool, error) {
+	decoded, err := base64.StdEncoding.DecodeString(rawData)
+	if err != nil || len(decoded) == 0 {
+		return externalizedImage{}, false, nil
+	}
+	if h.imageAttachments.Enabled() {
+		stored, err := h.imageAttachments.SaveImage(ctx, scope, attachment.SaveImageInput{
+			Data:      decoded,
+			MediaType: expectedMediaType,
+		})
+		if err != nil {
+			return externalizedImage{}, false, err
+		}
+		return externalizedImage{
+			attachmentSHA256: stored.Ref.SHA256,
+			mediaType:        stored.Ref.MediaType,
+			sizeBytes:        stored.Ref.Bytes,
+			width:            stored.Ref.Width,
+			height:           stored.Ref.Height,
+			clearData:        true,
+		}, true, nil
+	}
+	meta, ok := attachment.DetectMetadata(decoded)
+	if !ok {
+		return externalizedImage{}, false, nil
+	}
+	mediaType := meta.MediaType
+	if expectedMediaType != "" {
+		mediaType = expectedMediaType
+	}
+	return externalizedImage{
+		mediaType: mediaType,
+		sizeBytes: int64(len(decoded)),
+		width:     meta.Width,
+		height:    meta.Height,
+	}, true, nil
+}
+
+func (h *Handler) externalizeHarnessUserBlocks(ctx context.Context, ref db.HarnessTurnRef, blocks []cloudharness.UserContentBlock) ([]cloudharness.UserContentBlock, error) {
+	if len(blocks) == 0 {
+		return blocks, nil
+	}
+	scope := attachment.Scope{
+		OrganizationUUID: ref.OrganizationUUID,
+		WorkspaceUUID:    ref.WorkspaceUUID,
+		SessionUUID:      ref.SessionUUID,
+	}
+	out := slices.Clone(blocks)
+	for i, block := range out {
+		if block.Type != messagemedia.BlockImage {
+			continue
+		}
+		if block.FileID != "" && block.SizeBytes == 0 && h.db != nil {
+			if record, err := h.db.GetFile(ctx, ref.WorkspaceUUID, block.FileID); err == nil {
+				out[i].SizeBytes = record.SizeBytes
+				if out[i].MediaType == "" {
+					out[i].MediaType = record.MimeType
+				}
+			}
+			continue
+		}
+		if block.AttachmentSHA256 != "" || block.Data == "" {
+			continue
+		}
+		ext, ok, err := h.externalizeInlineImage(ctx, scope, block.Data, block.MediaType)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		out[i].AttachmentSHA256 = ext.attachmentSHA256
+		out[i].MediaType = ext.mediaType
+		out[i].SizeBytes = ext.sizeBytes
+		out[i].Width = ext.width
+		out[i].Height = ext.height
+		if ext.clearData {
+			out[i].Data = ""
+		}
+	}
+	return out, nil
+}
+
+func (h *Handler) externalizeHarnessToolResultMedia(ctx context.Context, session db.Session, result sessioncontract.HarnessToolResult) (sessioncontract.HarnessToolResult, error) {
+	if len(result.Media) == 0 {
+		return result, nil
+	}
+	scope := attachment.Scope{
+		OrganizationUUID: session.OrganizationUUID,
+		WorkspaceUUID:    session.WorkspaceUUID,
+		SessionUUID:      session.UUID,
+	}
+	out := result
+	out.Media = slices.Clone(result.Media)
+	for i, item := range out.Media {
+		if item.AttachmentSHA256 != "" || item.Data == "" {
+			continue
+		}
+		ext, ok, err := h.externalizeInlineImage(ctx, scope, item.Data, item.MediaType)
+		if err != nil {
+			return sessioncontract.HarnessToolResult{}, err
+		}
+		if !ok {
+			continue
+		}
+		out.Media[i].AttachmentSHA256 = ext.attachmentSHA256
+		out.Media[i].MediaType = ext.mediaType
+		out.Media[i].SizeBytes = ext.sizeBytes
+		out.Media[i].Width = ext.width
+		out.Media[i].Height = ext.height
+		if ext.clearData {
+			out.Media[i].Data = ""
+		}
+	}
+	return out, nil
 }

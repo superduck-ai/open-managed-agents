@@ -20,11 +20,17 @@ func (d *DB) HarnessState(lease HarnessTurnLease) *HarnessStateStore {
 	return &HarnessStateStore{harnessStore: harnessStore{database: d, lease: lease}}
 }
 
+type HarnessImageOffloadTarget struct {
+	MessageSeq   int64 `json:"seq"`
+	ImageIndexes []int `json:"image_indexes"`
+}
+
 type harnessThreadState struct {
-	MessageCount int64
-	Version      uint64
-	Metadata     json.RawMessage
-	Choices      []harness.UserChoice
+	MessageCount  int64
+	Version       uint64
+	Metadata      json.RawMessage
+	Choices       []harness.UserChoice
+	ImageOffloads []HarnessImageOffloadTarget
 }
 
 func appendHarnessTransition(ctx context.Context, executor yourbatis.Executor, key harnessThreadKey, turnUUID *string, state harnessThreadState, messages []harness.MessageWithID) error {
@@ -59,6 +65,11 @@ func loadHarnessThreadState(ctx context.Context, mapper HarnessStateMapper, key 
 	if err := json.Unmarshal(row.PendingUserChoices, &state.Choices); err != nil {
 		return harnessThreadState{}, err
 	}
+	if len(row.ImageOffloads) > 0 {
+		if err := json.Unmarshal(row.ImageOffloads, &state.ImageOffloads); err != nil {
+			return harnessThreadState{}, err
+		}
+	}
 	return state, nil
 }
 
@@ -75,6 +86,14 @@ func saveHarnessState(ctx context.Context, mapper HarnessStateMapper, key harnes
 		return err
 	}
 	row.PendingUserChoices = choices
+	if state.ImageOffloads == nil {
+		state.ImageOffloads = []HarnessImageOffloadTarget{}
+	}
+	offloads, err := json.Marshal(state.ImageOffloads)
+	if err != nil {
+		return err
+	}
+	row.ImageOffloads = offloads
 	return mapper.SaveState(ctx, key, row)
 }
 
@@ -147,4 +166,87 @@ func (s *HarnessStateStore) GetPendingUserChoices(ctx context.Context, threadID 
 
 func (s *HarnessStateStore) IsThreadStopped(context.Context, harness.ThreadID) (bool, error) {
 	return false, nil
+}
+
+func (s *HarnessStateStore) GetImageOffloads(ctx context.Context, threadID harness.ThreadID) ([]HarnessImageOffloadTarget, error) {
+	state, err := s.readState(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	return cloneImageOffloadTargets(state.ImageOffloads), nil
+}
+
+func (s *HarnessStateStore) RecordImageOffloads(ctx context.Context, threadID harness.ThreadID, targets []HarnessImageOffloadTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	return s.updateState(ctx, threadID, func(state *harnessThreadState) {
+		state.ImageOffloads = mergeImageOffloadTargets(state.ImageOffloads, targets)
+	})
+}
+
+func (s *HarnessStateStore) PruneImageOffloadsUpTo(ctx context.Context, threadID harness.ThreadID, upToSeq int64) error {
+	return s.updateState(ctx, threadID, func(state *harnessThreadState) {
+		state.ImageOffloads = slices.DeleteFunc(state.ImageOffloads, func(target HarnessImageOffloadTarget) bool {
+			return target.MessageSeq <= upToSeq
+		})
+	})
+}
+
+func cloneImageOffloadTargets(targets []HarnessImageOffloadTarget) []HarnessImageOffloadTarget {
+	if len(targets) == 0 {
+		return nil
+	}
+	out := make([]HarnessImageOffloadTarget, len(targets))
+	for i, target := range targets {
+		out[i] = HarnessImageOffloadTarget{
+			MessageSeq:   target.MessageSeq,
+			ImageIndexes: slices.Clone(target.ImageIndexes),
+		}
+	}
+	return out
+}
+
+func mergeImageOffloadTargets(existing, added []HarnessImageOffloadTarget) []HarnessImageOffloadTarget {
+	bySeq := make(map[int64][]int, len(existing)+len(added))
+	for _, target := range existing {
+		if target.MessageSeq <= 0 || len(target.ImageIndexes) == 0 {
+			continue
+		}
+		bySeq[target.MessageSeq] = mergeImageIndexes(bySeq[target.MessageSeq], target.ImageIndexes)
+	}
+	for _, target := range added {
+		if target.MessageSeq <= 0 || len(target.ImageIndexes) == 0 {
+			continue
+		}
+		bySeq[target.MessageSeq] = mergeImageIndexes(bySeq[target.MessageSeq], target.ImageIndexes)
+	}
+	if len(bySeq) == 0 {
+		return nil
+	}
+	seqs := make([]int64, 0, len(bySeq))
+	for seq := range bySeq {
+		seqs = append(seqs, seq)
+	}
+	slices.Sort(seqs)
+	merged := make([]HarnessImageOffloadTarget, 0, len(seqs))
+	for _, seq := range seqs {
+		merged = append(merged, HarnessImageOffloadTarget{
+			MessageSeq:   seq,
+			ImageIndexes: bySeq[seq],
+		})
+	}
+	return merged
+}
+
+func mergeImageIndexes(base, added []int) []int {
+	combined := make([]int, 0, len(base)+len(added))
+	combined = append(combined, base...)
+	for _, idx := range added {
+		if idx >= 0 {
+			combined = append(combined, idx)
+		}
+	}
+	slices.Sort(combined)
+	return slices.Compact(combined)
 }

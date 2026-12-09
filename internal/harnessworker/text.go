@@ -88,7 +88,8 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
-	w.syncImageOffloadEpoch(threadID, summaryUpTo)
+	stateStore := w.database.HarnessState(claim.Lease)
+	w.hydrateImageOffloads(ctx, stateStore, threadID, summaryUpTo, loaded.MessageSeqs)
 	stepCtx := withStepScope(ctx, stepScope{
 		session:         session,
 		claim:           claim,
@@ -96,6 +97,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		model:           model,
 		summaryUpTo:     summaryUpTo,
 		summaryStore:    conversation,
+		offloadStore:    stateStore,
 		loadedSeqs:      loaded.MessageSeqs,
 		mcpResolved:     mcpResolved,
 		mcpInstructions: mcpInstructions,

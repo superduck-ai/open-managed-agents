@@ -23,9 +23,9 @@ func TestHarnessStateMapperBindings(t *testing.T) {
 		{
 			statement: harnessStateMapperSaveStateStatement, bound: buildHarnessStateMapperSaveState(dialect, key, state),
 			wantID: "HarnessStateMapper.SaveState", wantKind: yourbatis.StatementInsert,
-			wantArgumentNames:          slices.Concat(keyNames, []string{"state.Version"}, stateNames),
+			wantArgumentNames:          slices.Concat(keyNames, []string{"state.Version"}, stateNames, []string{"state.ImageOffloads"}),
 			wantSensitiveArgumentNames: stateNames,
-			wantSQLFragments:           []string{"INSERT INTO harness_thread_state", "VALUES ($1, $2, $3, $4, $5)", "metadata, pending_user_choices", "ON CONFLICT (session_uuid, thread_uuid)"},
+			wantSQLFragments:           []string{"INSERT INTO harness_thread_state", "VALUES ($1, $2, $3, $4, $5, $6)", "metadata, pending_user_choices, image_offloads", "ON CONFLICT (session_uuid, thread_uuid)"},
 		},
 		{
 			statement: harnessStateMapperDeleteStatesStatement, bound: buildHarnessStateMapperDeleteStates(dialect, key.Scope),

@@ -20,13 +20,17 @@ func HarnessUserBlocks(blocks []sessioncontract.HarnessUserContentBlock) []cloud
 	converted := make([]cloudharness.UserContentBlock, len(blocks))
 	for i, block := range blocks {
 		converted[i] = cloudharness.UserContentBlock{
-			Type:       block.Type,
-			Text:       block.Text,
-			SourceType: block.SourceType,
-			MediaType:  block.MediaType,
-			Data:       block.Data,
-			FileID:     block.FileID,
-			URL:        block.URL,
+			Type:             block.Type,
+			Text:             block.Text,
+			SourceType:       block.SourceType,
+			MediaType:        block.MediaType,
+			Data:             block.Data,
+			FileID:           block.FileID,
+			URL:              block.URL,
+			AttachmentSHA256: block.AttachmentSHA256,
+			SizeBytes:        block.SizeBytes,
+			Width:            block.Width,
+			Height:           block.Height,
 		}
 	}
 	return converted

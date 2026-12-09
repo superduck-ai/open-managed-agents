@@ -4,12 +4,15 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
+	attremote "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment/remote"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 
 	"github.com/go-chi/chi/v5"
@@ -30,18 +33,25 @@ func NewHandler(cfg config.Config, database *db.DB, codeSessionService *codesess
 	if eventBus == nil {
 		eventBus = sessionfanout.NewLocal()
 	}
+	var imageStore *attremote.Store
+	if database != nil && codeSessionService.EventPayloadStore() != nil {
+		if objects := codeSessionService.EventPayloadStore().ObjectStore(); objects != nil {
+			imageStore = brainattachments.NewRemoteStore(database, objects, sessioncontract.HarnessToolMediaMaxBytes)
+		}
+	}
 	h := &Handler{
-		secretService: secretService,
-		eventPayloads: codeSessionService.EventPayloadStore(),
-		cfg:           cfg,
-		db:            database,
-		codeSessions:  codeSessionService,
-		webhooks:      webhookEvents,
-		logger:        logger,
-		errorAdapter:  httpapi.NewErrorAdapter(logger),
-		streams:       newStreamHub(),
-		eventBus:      eventBus,
-		previews:      newWorkerPreviewConverter(),
+		imageAttachments: imageStore,
+		secretService:    secretService,
+		eventPayloads:    codeSessionService.EventPayloadStore(),
+		cfg:              cfg,
+		db:               database,
+		codeSessions:     codeSessionService,
+		webhooks:         webhookEvents,
+		logger:           logger,
+		errorAdapter:     httpapi.NewErrorAdapter(logger),
+		streams:          newStreamHub(),
+		eventBus:         eventBus,
+		previews:         newWorkerPreviewConverter(),
 	}
 	eventBus.Register(h.receiveFanout, h.resetFanout)
 	codeSessionService.SetPublicEventSink(h)

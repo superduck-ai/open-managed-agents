@@ -1,6 +1,7 @@
 package harnessworker
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -12,8 +13,11 @@ import (
 const (
 	defaultImageMaxImages           = 20
 	defaultImageMaxRequestBytes     = 12 << 20
+	defaultImageOffloadCountQuantum = 10
+	defaultImageOffloadByteQuantum  = 4 << 20
 	imageRequestBodyHeadroomBytes   = 128 << 10
 	defaultImageTokensPerImage      = 1600
+	minEstimatedImageTokens         = 85
 	defaultImagePlaceholderOverhead = 128
 )
 
@@ -21,7 +25,20 @@ type imageBudget struct {
 	maxImages            int
 	maxRequestImageBytes int64
 	maxRequestBodyBytes  int64
-	tokensPerImage       int64
+	tokensPerMegapixel   int64
+	countQuantum         int
+	byteQuantum          int64
+}
+
+func modelSupportsImages(cfg modelConfig) bool {
+	if cfg.selected == nil {
+		return true
+	}
+	modalities := cfg.selected.Definition().InputModalities
+	if len(modalities) == 0 {
+		return true
+	}
+	return slices.Contains(modalities, "image")
 }
 
 func resolveImageBudget(cfg modelConfig) imageBudget {
@@ -29,41 +46,53 @@ func resolveImageBudget(cfg modelConfig) imageBudget {
 		maxImages:            defaultImageMaxImages,
 		maxRequestImageBytes: defaultImageMaxRequestBytes,
 		maxRequestBodyBytes:  llmproviders.MaxMessagesRequestBodyBytes,
-		tokensPerImage:       defaultImageTokensPerImage,
+		tokensPerMegapixel:   defaultImageTokensPerImage,
+		countQuantum:         defaultImageOffloadCountQuantum,
+		byteQuantum:          defaultImageOffloadByteQuantum,
 	}
-	if cfg.selected == nil {
-		return budget
+	if cfg.selected != nil {
+		if input := cfg.selected.Definition().ImageInput; input != nil {
+			if input.MaxImages > 0 {
+				budget.maxImages = input.MaxImages
+			}
+			if input.MaxRequestImageBytes > 0 {
+				budget.maxRequestImageBytes = int64(input.MaxRequestImageBytes)
+			}
+			if input.TokensPerMegapixel > 0 {
+				budget.tokensPerMegapixel = int64(input.TokensPerMegapixel)
+			}
+		}
 	}
-	input := cfg.selected.Definition().ImageInput
-	if input == nil {
-		return budget
-	}
-	if input.MaxImages > 0 {
-		budget.maxImages = input.MaxImages
-	}
-	if input.MaxRequestImageBytes > 0 {
-		budget.maxRequestImageBytes = int64(input.MaxRequestImageBytes)
-	}
-	if input.TokensPerMegapixel > 0 {
-		budget.tokensPerImage = int64(input.TokensPerMegapixel)
+	if budget.countQuantum > budget.maxImages {
+		budget.countQuantum = budget.maxImages
 	}
 	return budget
 }
 
 func checkImageRequestBudget(cfg modelConfig, prompt cloudharness.AssembledPrompt, history []cloudharness.Message) error {
+	if !modelSupportsImages(cfg) {
+		return nil
+	}
 	sizes := retainedHistoryImageBase64Sizes(history)
 	if len(sizes) == 0 {
 		return nil
 	}
 	budget := resolveImageBudget(cfg)
-	countOffload := max(0, len(sizes)-budget.maxImages)
-
 	nonImageBytes := estimateNonImagePayloadBytes(prompt, history)
 	availableBodyBytes := max(int64(0), budget.maxRequestBodyBytes-imageRequestBodyHeadroomBytes-nonImageBytes)
 	maxBase64Bytes := min(base64EncodedBytes(budget.maxRequestImageBytes), availableBodyBytes)
-	bytesOffload := oldestImagesToDropForByteBudget(sizes, maxBase64Bytes)
-
-	offloadCount := max(countOffload, bytesOffload)
+	byteQuantum := budget.byteQuantum
+	if maxBase64Bytes <= 1<<20 {
+		byteQuantum = 1
+	} else if byteQuantum > maxBase64Bytes {
+		byteQuantum = maxBase64Bytes
+	}
+	offloadCount := imageoffload.RequiredOffloadCount(sizes, imageoffload.RequestBudget{
+		MaxImages:    budget.maxImages,
+		MaxBytes:     maxBase64Bytes,
+		CountQuantum: budget.countQuantum,
+		ByteQuantum:  byteQuantum,
+	})
 	if offloadCount <= 0 {
 		return nil
 	}
@@ -74,6 +103,9 @@ func checkImageRequestBudget(cfg modelConfig, prompt cloudharness.AssembledPromp
 }
 
 func offloadImagesToFitBudget(cfg modelConfig, prompt cloudharness.AssembledPrompt, history []cloudharness.Message) []cloudharness.Message {
+	if !modelSupportsImages(cfg) {
+		return imageoffload.ProjectTextOnlyImages(history, "")
+	}
 	current := compaction.CloneHistory(history)
 	for {
 		err := checkImageRequestBudget(cfg, prompt, current)
@@ -104,6 +136,13 @@ func isImageOffloadRequired(err error, target **imageoffload.RequiredError) bool
 	return false
 }
 
+func retainedImageWireBase64Size(sizeBytes int64, data string) int64 {
+	if sizeBytes > 0 {
+		return base64EncodedBytes(sizeBytes)
+	}
+	return int64(len(data))
+}
+
 func retainedHistoryImageBase64Sizes(history []cloudharness.Message) []int64 {
 	var sizes []int64
 	for _, msg := range history {
@@ -111,7 +150,7 @@ func retainedHistoryImageBase64Sizes(history []cloudharness.Message) []int64 {
 		case cloudharness.UserMessage:
 			for _, block := range value.Blocks {
 				if block.Type == "image" && !block.Offloaded {
-					sizes = append(sizes, int64(len(block.Data)))
+					sizes = append(sizes, retainedImageWireBase64Size(block.SizeBytes, block.Data))
 				}
 			}
 		case cloudharness.ToolResult:
@@ -120,7 +159,7 @@ func retainedHistoryImageBase64Sizes(history []cloudharness.Message) []int64 {
 			}
 			for _, item := range value.Media {
 				if !item.Offloaded {
-					sizes = append(sizes, int64(len(item.Data)))
+					sizes = append(sizes, retainedImageWireBase64Size(item.SizeBytes, item.Data))
 				}
 			}
 		}
@@ -137,25 +176,6 @@ func base64EncodedBytes(rawBytes int64) int64 {
 		return 0
 	}
 	return 4 * ((rawBytes + 2) / 3)
-}
-
-func oldestImagesToDropForByteBudget(sizes []int64, maxBytes int64) int {
-	var total int64
-	for _, size := range sizes {
-		total += size
-	}
-	if total <= maxBytes {
-		return 0
-	}
-	dropped := 0
-	for _, size := range sizes {
-		total -= size
-		dropped++
-		if total <= maxBytes {
-			break
-		}
-	}
-	return dropped
 }
 
 func estimateNonImagePayloadBytes(prompt cloudharness.AssembledPrompt, history []cloudharness.Message) int64 {
@@ -214,12 +234,27 @@ func isRequestBodyTooLargeError(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "request body exceeds maximum size")
 }
 
+func estimateImageTokens(width, height int, tokensPerMegapixel int64) int64 {
+	if tokensPerMegapixel <= 0 {
+		tokensPerMegapixel = defaultImageTokensPerImage
+	}
+	if width <= 0 || height <= 0 {
+		return tokensPerMegapixel
+	}
+	pixels := int64(width) * int64(height)
+	tokens := (pixels*tokensPerMegapixel + 1_000_000 - 1) / 1_000_000
+	if tokens < minEstimatedImageTokens {
+		return minEstimatedImageTokens
+	}
+	return tokens
+}
+
 type workerTokenMeter struct {
-	tokensPerImage int64
+	tokensPerMegapixel int64
 }
 
 func newWorkerTokenMeter() workerTokenMeter {
-	return workerTokenMeter{tokensPerImage: defaultImageTokensPerImage}
+	return workerTokenMeter{tokensPerMegapixel: defaultImageTokensPerImage}
 }
 
 func (m workerTokenMeter) MeasureHistory(prompt cloudharness.AssembledPrompt, history []cloudharness.Message) compaction.HistoryMeasurement {
@@ -238,10 +273,6 @@ func (m workerTokenMeter) MeasureHistory(prompt cloudharness.AssembledPrompt, hi
 
 func (m workerTokenMeter) EstimateMessage(msg cloudharness.Message) int64 {
 	tokens := cloudharness.EstimateMessageTokens(msg)
-	perImage := m.tokensPerImage
-	if perImage <= 0 {
-		perImage = defaultImageTokensPerImage
-	}
 	placeholderTokens := int64((len(imageoffload.DefaultPlaceholder) + 3) / 4)
 	switch value := msg.(type) {
 	case cloudharness.UserMessage:
@@ -252,7 +283,7 @@ func (m workerTokenMeter) EstimateMessage(msg cloudharness.Message) int64 {
 			if block.Offloaded {
 				tokens += placeholderTokens
 			} else {
-				tokens += perImage
+				tokens += estimateImageTokens(block.Width, block.Height, m.tokensPerMegapixel)
 			}
 		}
 	case cloudharness.ToolResult:
@@ -263,7 +294,7 @@ func (m workerTokenMeter) EstimateMessage(msg cloudharness.Message) int64 {
 			if item.Offloaded {
 				tokens += placeholderTokens
 			} else {
-				tokens += perImage
+				tokens += estimateImageTokens(item.Width, item.Height, m.tokensPerMegapixel)
 			}
 		}
 	}

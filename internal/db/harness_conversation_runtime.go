@@ -219,7 +219,14 @@ func harnessHistoryToolResult(tool harnessToolRow) harness.MessageWithID {
 	if len(rawMedia) > 0 {
 		media = make([]harness.ToolMedia, len(rawMedia))
 		for i, item := range rawMedia {
-			media[i] = harness.ToolMedia{MediaType: item.MediaType, Data: item.Data}
+			media[i] = harness.ToolMedia{
+				MediaType:        item.MediaType,
+				Data:             item.Data,
+				AttachmentSHA256: item.AttachmentSHA256,
+				SizeBytes:        item.SizeBytes,
+				Width:            item.Width,
+				Height:           item.Height,
+			}
 		}
 	}
 	return harness.MessageWithID{ID: tool.UUID + ":result",

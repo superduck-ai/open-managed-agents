@@ -49,10 +49,14 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
+	stateStore := w.database.HarnessState(claim.Lease)
+	w.hydrateImageOffloads(ctx, stateStore, threadID, loaded.SummaryUpTo, loaded.MessageSeqs)
 	compactionCtx := withStepScope(ctx, stepScope{
-		session: session,
-		claim:   claim,
-		model:   modelCfg,
+		session:      session,
+		claim:        claim,
+		model:        modelCfg,
+		offloadStore: stateStore,
+		loadedSeqs:   loaded.MessageSeqs,
 	})
 	history, err = pipeline.ProjectHistory(compactionCtx, cloudharness.HistoryProjectionInput{
 		ThreadID:   threadID,
@@ -67,8 +71,20 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 		return err
 	}
 	history = offloadImagesToFitBudget(modelCfg, assembledPrompt, history)
+	if modelSupportsImages(modelCfg) {
+		history, err = w.resolveHistoryMedia(compactionCtx, claim.Lease.Ref.WorkspaceUUID, claim.Lease.Ref.SessionUUID, history)
+		if err != nil {
+			return err
+		}
+	}
 	if err := w.runCompactionStream(compactionCtx, claim, modelCfg, history); err != nil {
 		return err
+	}
+	if len(loaded.MessageSeqs) > 0 {
+		maxSeq := loaded.MessageSeqs[len(loaded.MessageSeqs)-1]
+		if maxSeq > 0 {
+			_ = stateStore.PruneImageOffloadsUpTo(ctx, threadID, maxSeq)
+		}
 	}
 	w.resetImageOffload(threadID)
 	return nil

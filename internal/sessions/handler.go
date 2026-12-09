@@ -7,6 +7,7 @@ import (
 	"log/slog"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	attremote "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment/remote"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -25,6 +26,7 @@ const maxSessionCreateBodySize = sessioncontract.MaxCreateBodyBytes
 
 type Handler struct {
 	attachments             codesessions.SessionAttachmentStore
+	imageAttachments        *attremote.Store
 	secretService           *secrets.Service
 	eventPayloads           *eventpayload.Store
 	cfg                     config.Config

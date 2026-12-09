@@ -10,13 +10,17 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment"
+	attremote "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment/remote"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
@@ -41,6 +45,8 @@ type Worker struct {
 	logger           *slog.Logger
 	status           *StatusTracker
 	historyCache     *ConversationCache
+	fileImageCache   *attremote.ByteCache[cachedImageValue]
+	imageStore       *attremote.Store
 	workerID         string
 	pipeline         *cloudharness.StepPipeline
 	compaction       *workerCompactionRuntime
@@ -58,6 +64,7 @@ func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Wor
 		internalClient: llmproviders.NewHTTPClient(0),
 		logger:         logger,
 		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
+		fileImageCache: attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes),
 	}
 	if pipeline, rt, err := worker.buildStepPipeline(); err == nil {
 		worker.pipeline = pipeline
@@ -76,6 +83,11 @@ func (w *Worker) httpClient() *http.Client {
 func (w *Worker) WithObjectStore(objects storage.ObjectStore) *Worker {
 	w.objects = objects
 	w.eventPayloads = eventpayload.New(w.database, objects)
+	if w.database != nil && objects != nil {
+		w.imageStore = brainattachments.NewRemoteStore(w.database, objects, sessioncontract.HarnessToolMediaMaxBytes)
+	} else {
+		w.imageStore = nil
+	}
 	return w
 }
 

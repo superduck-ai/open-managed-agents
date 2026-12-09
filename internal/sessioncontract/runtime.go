@@ -41,8 +41,12 @@ func HarnessToolPool(name string) string {
 }
 
 type HarnessToolMedia struct {
-	MediaType string `json:"media_type"`
-	Data      string `json:"data,omitempty"`
+	MediaType        string `json:"media_type"`
+	Data             string `json:"data,omitempty"`
+	AttachmentSHA256 string `json:"attachment_sha256,omitempty"`
+	SizeBytes        int64  `json:"size_bytes,omitempty"`
+	Width            int    `json:"width,omitempty"`
+	Height           int    `json:"height,omitempty"`
 }
 
 type HarnessToolResult struct {
@@ -52,13 +56,17 @@ type HarnessToolResult struct {
 }
 
 type HarnessUserContentBlock struct {
-	Type       string `json:"type"`
-	Text       string `json:"text,omitempty"`
-	SourceType string `json:"source_type,omitempty"`
-	MediaType  string `json:"media_type,omitempty"`
-	Data       string `json:"data,omitempty"`
-	FileID     string `json:"file_id,omitempty"`
-	URL        string `json:"url,omitempty"`
+	Type             string `json:"type"`
+	Text             string `json:"text,omitempty"`
+	SourceType       string `json:"source_type,omitempty"`
+	MediaType        string `json:"media_type,omitempty"`
+	Data             string `json:"data,omitempty"`
+	FileID           string `json:"file_id,omitempty"`
+	URL              string `json:"url,omitempty"`
+	AttachmentSHA256 string `json:"attachment_sha256,omitempty"`
+	SizeBytes        int64  `json:"size_bytes,omitempty"`
+	Width            int    `json:"width,omitempty"`
+	Height           int    `json:"height,omitempty"`
 }
 
 type HarnessUserInput struct {

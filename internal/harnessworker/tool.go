@@ -69,7 +69,14 @@ func continuationFromTools(toolUUID string, tools []db.HarnessTool) (toolBatchCo
 		if len(tool.Media) > 0 {
 			media = make([]cloudharness.ToolMedia, len(tool.Media))
 			for i, item := range tool.Media {
-				media[i] = cloudharness.ToolMedia{MediaType: item.MediaType, Data: item.Data}
+				media[i] = cloudharness.ToolMedia{
+					MediaType:        item.MediaType,
+					Data:             item.Data,
+					AttachmentSHA256: item.AttachmentSHA256,
+					SizeBytes:        item.SizeBytes,
+					Width:            item.Width,
+					Height:           item.Height,
+				}
 			}
 		}
 		results = append(results, toolBatchResult{

@@ -179,8 +179,12 @@ func toSessionContractToolResult(result harness.ToolResult) sessioncontract.Harn
 		media = make([]sessioncontract.HarnessToolMedia, len(result.Media))
 		for i, item := range result.Media {
 			media[i] = sessioncontract.HarnessToolMedia{
-				MediaType: item.MediaType,
-				Data:      item.Data,
+				MediaType:        item.MediaType,
+				Data:             item.Data,
+				AttachmentSHA256: item.AttachmentSHA256,
+				SizeBytes:        item.SizeBytes,
+				Width:            item.Width,
+				Height:           item.Height,
 			}
 		}
 	}
@@ -230,7 +234,13 @@ func normalizeSandboxToolResult(call db.SandboxToolCall) harness.ToolResult {
 			if !ok {
 				return harness.ToolResult{Text: "The tool returned an invalid or unsupported image.", Failed: true}
 			}
-			media = append(media, harness.ToolMedia{MediaType: image.MediaType, Data: image.Data})
+			media = append(media, harness.ToolMedia{
+				MediaType: image.MediaType,
+				Data:      image.Data,
+				SizeBytes: image.SizeBytes,
+				Width:     image.Width,
+				Height:    image.Height,
+			})
 		default:
 			return harness.ToolResult{Text: "The tool returned content that this session cannot read.", Failed: true}
 		}
@@ -287,7 +297,13 @@ func normalizeMCPToolResult(state string, rawJSON json.RawMessage, errMsg string
 			if !ok {
 				return harness.ToolResult{Text: "MCP tool returned an invalid or unsupported image. The remote call completed and was not retried.", Failed: true}, false
 			}
-			media = append(media, harness.ToolMedia{MediaType: image.MediaType, Data: image.Data})
+			media = append(media, harness.ToolMedia{
+				MediaType: image.MediaType,
+				Data:      image.Data,
+				SizeBytes: image.SizeBytes,
+				Width:     image.Width,
+				Height:    image.Height,
+			})
 		case "text":
 			if block.Text == nil {
 				continue

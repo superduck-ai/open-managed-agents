@@ -15,11 +15,9 @@ import (
 const (
 	skillsExtensionName          = "skills"
 	mcpInstructionsExtensionName = "mcp-instructions"
-	mediaResolverExtensionName   = "media-resolver"
 
 	skillsPreStepPriority = 100
 	mcpPreStepPriority    = 200
-	mediaProjectPriority  = 100
 )
 
 type TurnContinuationHandler func(ctx context.Context, claim db.HarnessTurnClaim, messages []cloudharness.InjectedMessage) error
@@ -33,6 +31,7 @@ type stepScope struct {
 	model           modelConfig
 	summaryUpTo     *int64
 	summaryStore    compactionSummaryStore
+	offloadStore    imageOffloadStateStore
 	loadedSeqs      []int64
 	mcpResolved     bool
 	mcpInstructions []sessioncontract.HarnessMCPServerInstruction
@@ -112,13 +111,6 @@ func (w *Worker) defaultExtensions(rt *workerCompactionRuntime) []cloudharness.E
 	if rt != nil && rt.imageOffload != nil {
 		exts = append(exts, rt.imageOffload)
 	}
-	exts = append(exts, promptctx.NewHistoryProjectorExtension(mediaResolverExtensionName, mediaProjectPriority, func(ctx context.Context, _ cloudharness.HistoryProjectionInput, history []cloudharness.Message) ([]cloudharness.Message, error) {
-		scope, ok := stepScopeFromContext(ctx)
-		if !ok || w == nil {
-			return history, nil
-		}
-		return w.resolveHistoryMedia(ctx, scope.claim.Lease.Ref.WorkspaceUUID, history)
-	}))
 	if rt != nil && rt.basic != nil {
 		exts = append(exts, rt.basic)
 	}

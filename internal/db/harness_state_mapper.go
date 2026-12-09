@@ -12,6 +12,7 @@ type harnessStateRow struct {
 	Version            uint64          `db:"version"`
 	Metadata           *string         `db:"metadata"`
 	PendingUserChoices json.RawMessage `db:"pending_user_choices"`
+	ImageOffloads      json.RawMessage `db:"image_offloads"`
 }
 
 type HarnessStateMapper interface {

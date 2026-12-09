@@ -274,7 +274,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 					return direct.applyFrame(attemptCtx, frame)
 				},
 			}
-			result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, direct, req.config, modelReq.Prompt, req.tools, modelReq.History, &stream)
+			result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, req.claim.Lease.Ref, direct, req.config, modelReq.Prompt, req.tools, modelReq.History, &stream)
 			facts = attemptFacts
 			if attemptErr != nil {
 				return cloudharness.ModelAttemptResult{
@@ -349,6 +349,7 @@ func mergeInjectedMessages(base []codesessions.HarnessInjectedMessage, added []c
 
 func (w *Worker) executeModelAttempt(
 	ctx context.Context,
+	ref db.HarnessTurnRef,
 	direct *directModelRun,
 	config modelConfig,
 	prompt cloudharness.AssembledPrompt,
@@ -356,8 +357,18 @@ func (w *Worker) executeModelAttempt(
 	history []cloudharness.Message,
 	stream *workerModelStream,
 ) (cloudharness.ModelCompleted, codesessions.HarnessModelFacts, error) {
-	if err := checkImageRequestBudget(config, prompt, history); err != nil {
-		return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
+	var outboundHistory []cloudharness.Message
+	if !modelSupportsImages(config) {
+		outboundHistory = imageoffload.ProjectTextOnlyImages(history, "")
+	} else {
+		if err := checkImageRequestBudget(config, prompt, history); err != nil {
+			return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
+		}
+		var err error
+		outboundHistory, err = w.resolveHistoryMedia(ctx, ref.WorkspaceUUID, ref.SessionUUID, history)
+		if err != nil {
+			return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
+		}
 	}
 	model, err := w.modelWithPrompt(ctx, config, prompt, tools, direct.client)
 	if err != nil {
@@ -374,7 +385,7 @@ func (w *Worker) executeModelAttempt(
 			return stream.observe(codesessions.HarnessThinkingEnd, id, "")
 		},
 	})
-	result, modelErr := model.Complete(ctx, history)
+	result, modelErr := model.Complete(ctx, outboundHistory)
 	facts, hasFacts := direct.facts()
 	if !hasFacts {
 		facts = codesessions.HarnessModelFacts{

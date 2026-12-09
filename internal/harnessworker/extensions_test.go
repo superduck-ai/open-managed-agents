@@ -189,7 +189,6 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 		skillsExtensionName,
 		mcpInstructionsExtensionName,
 		imageoffload.ExtensionName,
-		mediaResolverExtensionName,
 		compactionbasic.ExtensionName,
 		"custom-pre-step",
 	}

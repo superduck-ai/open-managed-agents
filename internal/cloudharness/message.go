@@ -48,14 +48,18 @@ type UserMessageSource struct {
 }
 
 type UserContentBlock struct {
-	Type       string `json:"type"`
-	Text       string `json:"text,omitempty"`
-	SourceType string `json:"source_type,omitempty"`
-	MediaType  string `json:"media_type,omitempty"`
-	Data       string `json:"data,omitempty"`
-	FileID     string `json:"file_id,omitempty"`
-	URL        string `json:"url,omitempty"`
-	Offloaded  bool   `json:"offloaded,omitempty"`
+	Type             string `json:"type"`
+	Text             string `json:"text,omitempty"`
+	SourceType       string `json:"source_type,omitempty"`
+	MediaType        string `json:"media_type,omitempty"`
+	Data             string `json:"data,omitempty"`
+	FileID           string `json:"file_id,omitempty"`
+	URL              string `json:"url,omitempty"`
+	AttachmentSHA256 string `json:"attachment_sha256,omitempty"`
+	SizeBytes        int64  `json:"size_bytes,omitempty"`
+	Width            int    `json:"width,omitempty"`
+	Height           int    `json:"height,omitempty"`
+	Offloaded        bool   `json:"offloaded,omitempty"`
 }
 
 type UserMessage struct {
@@ -98,9 +102,13 @@ type ToolCall struct {
 }
 
 type ToolMedia struct {
-	MediaType string `json:"media_type"`
-	Data      string `json:"data,omitempty"`
-	Offloaded bool   `json:"offloaded,omitempty"`
+	MediaType        string `json:"media_type"`
+	Data             string `json:"data,omitempty"`
+	AttachmentSHA256 string `json:"attachment_sha256,omitempty"`
+	SizeBytes        int64  `json:"size_bytes,omitempty"`
+	Width            int    `json:"width,omitempty"`
+	Height           int    `json:"height,omitempty"`
+	Offloaded        bool   `json:"offloaded,omitempty"`
 }
 
 type ToolResult struct {

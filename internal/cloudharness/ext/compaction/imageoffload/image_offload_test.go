@@ -411,3 +411,89 @@ func TestImageOffloadHandlesToolResultsAndSummarySpanRecovery(t *testing.T) {
 		t.Fatalf("summary recovery result = (%+v, %v), calls=%d", res, err, summaryCalls)
 	}
 }
+
+func TestRequiredOffloadCountQuanta(t *testing.T) {
+	if got := imageoffload.RequiredOffloadCount([]int64{4, 4, 4, 4, 4}, imageoffload.RequestBudget{
+		MaxImages:    4,
+		CountQuantum: 2,
+	}); got != 2 {
+		t.Fatalf("count quantum offload = %d, want 2", got)
+	}
+	if got := imageoffload.RequiredOffloadCount([]int64{4, 4, 4, 4, 1}, imageoffload.RequestBudget{
+		MaxBytes:    16,
+		ByteQuantum: 5,
+	}); got != 2 {
+		t.Fatalf("byte quantum offload = %d, want 2", got)
+	}
+	if got := imageoffload.RequiredOffloadCount([]int64{4, 4, 4, 4, 1}, imageoffload.RequestBudget{
+		MaxBytes:    16,
+		ByteQuantum: 1,
+	}); got != 1 {
+		t.Fatalf("unit byte quantum offload = %d, want 1", got)
+	}
+	if got := imageoffload.RequiredOffloadCount([]int64{4, 4, 4}, imageoffload.RequestBudget{
+		MaxImages:    4,
+		MaxBytes:     16,
+		CountQuantum: 2,
+		ByteQuantum:  5,
+	}); got != 0 {
+		t.Fatalf("within-budget offload = %d, want 0", got)
+	}
+}
+
+func TestImageOffloadPreStepPriorityAndTextOnlyProjection(t *testing.T) {
+	engine := imageoffload.NewEngine(imageoffload.EngineOptions{
+		Priority:        50,
+		PreStepPriority: 5,
+	})
+	engine.ReplaceRecorded("t-pre", []imageoffload.Decision{{
+		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
+	}})
+	var preStepSawOffloaded bool
+	pipeline, err := harness.NewExtensionBuilder().
+		Use(engine).
+		Use(testPreStepExtension{
+			name:     "observer",
+			priority: 10,
+			fn: func(ctx context.Context, req harness.PreStepRequest, next harness.PreStepNext) (harness.PreStepDecision, error) {
+				if user, ok := req.History[0].(harness.UserMessage); ok && len(user.Blocks) > 0 {
+					preStepSawOffloaded = user.Blocks[0].Offloaded
+				}
+				return next(ctx, req)
+			},
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []harness.Message{
+		harness.UserMessage{Blocks: []harness.UserContentBlock{testImageBlock("old"), testImageBlock("new")}},
+	}
+	if _, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
+		ThreadID: "t-pre",
+		History:  history,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !preStepSawOffloaded {
+		t.Fatal("expected downstream PreStep middleware to see Offloaded=true from imageoffload PreStepPriority")
+	}
+
+	textOnly := imageoffload.ProjectTextOnlyImages(history, "")
+	user := textOnly[0].(harness.UserMessage)
+	if len(user.Blocks) != 2 || user.Blocks[0].Type != "text" || user.Blocks[0].Text != imageoffload.DefaultTextOnlyPlaceholder || user.Blocks[1].Text != imageoffload.DefaultTextOnlyPlaceholder {
+		t.Fatalf("unexpected text-only projection: %+v", user.Blocks)
+	}
+}
+
+type testPreStepExtension struct {
+	name     string
+	priority int
+	fn       harness.PreStepMiddleware
+}
+
+func (e testPreStepExtension) Name() string { return e.name }
+func (e testPreStepExtension) Register(b *harness.ExtensionBuilder) error {
+	b.UsePreStep(e.name, e.priority, e.fn)
+	return nil
+}

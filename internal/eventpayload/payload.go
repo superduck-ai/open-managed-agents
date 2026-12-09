@@ -74,6 +74,13 @@ func New(database *db.DB, objects storage.ObjectStore) *Store {
 	return &Store{database: database, objects: objects}
 }
 
+func (s *Store) ObjectStore() storage.ObjectStore {
+	if s == nil {
+		return nil
+	}
+	return s.objects
+}
+
 func ExceedsThreshold(size int) bool { return size > Threshold }
 
 func Preview(payload []byte) string {

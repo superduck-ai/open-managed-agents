@@ -3,7 +3,9 @@ package cloudharness
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 )
 
 const DefaultMaxModelErrorRetries = 3
@@ -55,6 +57,234 @@ type ModelExecutionOutcome struct {
 	Attempts     int
 	FinalPrompt  AssembledPrompt
 	FinalHistory []Message
+}
+
+type ModelStepInput struct {
+	ThreadID                 ThreadID
+	Provider                 string
+	ModelID                  string
+	ContextWindow            int64
+	ReservedCompletionTokens int64
+	PromptInput              PromptAssembleInput
+	Prompt                   AssembledPrompt
+	SkipPrepare              bool
+	Inputs                   []StepInput
+	History                  []Message
+	ModelPolicy              ModelWork
+	MaxErrorRetries          int
+	DisableErrorRetry        bool
+}
+
+type ModelStepCommit struct {
+	Completed    ModelCompleted
+	PostModel    PostModelDecision
+	Transition   Transition
+	Injected     []InjectedMessage
+	FinalPrompt  AssembledPrompt
+	FinalHistory []Message
+	Attempts     int
+}
+
+type ModelStepHooks struct {
+	HasMessageID func(ctx context.Context, id string) (bool, error)
+	OnInjected   func(ctx context.Context, injected InjectedMessage) error
+	OnModelStart func(ctx context.Context) error
+	Attempt      ModelAttemptFunc
+	Commit       func(ctx context.Context, commit ModelStepCommit) error
+	OnContinue   func(ctx context.Context, messages []InjectedMessage) error
+}
+
+type ModelStepOutcome struct {
+	Completed        ModelCompleted
+	PostModel        PostModelDecision
+	Transition       Transition
+	Injected         []InjectedMessage
+	ContinueMessages []InjectedMessage
+	FinalPrompt      AssembledPrompt
+	FinalHistory     []Message
+	Attempts         int
+}
+
+func ComputeModelTransition(work ModelWork, message AssistantMessage) (Transition, error) {
+	transition := Transition{Messages: []Message{message}}
+	if len(message.Calls) == 0 {
+		if message.Text == "" {
+			return Transition{}, fmt.Errorf("%w: incomplete model response", ErrUnexpectedInput)
+		}
+		return transition, nil
+	}
+	seen := make(map[ToolCallID]struct{}, len(message.Calls))
+	hasChoice := false
+	ids := make([]ToolCallID, 0, len(message.Calls))
+	for _, call := range message.Calls {
+		if call.ID == "" || call.Name == "" {
+			return Transition{}, fmt.Errorf("%w: incomplete model response", ErrUnexpectedInput)
+		}
+		if _, duplicate := seen[call.ID]; duplicate {
+			return Transition{}, fmt.Errorf("%w: duplicate tool call %q", ErrUnexpectedInput, call.ID)
+		}
+		seen[call.ID] = struct{}{}
+		ids = append(ids, call.ID)
+		if work.UserChoiceTool != "" && call.Name == work.UserChoiceTool {
+			hasChoice = true
+		}
+	}
+	calls := slices.Clone(message.Calls)
+	switch {
+	case hasChoice:
+		transition.Pending = UserChoiceWork{Calls: calls}
+	case work.AutoExecuteTools:
+		transition.Pending = ToolWork{Calls: calls}
+	default:
+		transition.Pending = ApprovalWork{Calls: calls, ApprovalIDs: ids}
+	}
+	return transition, nil
+}
+
+func (p *StepPipeline) RunModelStep(ctx context.Context, input ModelStepInput, hooks ModelStepHooks) (ModelStepOutcome, error) {
+	if hooks.Attempt == nil {
+		return ModelStepOutcome{}, errors.New("model attempt handler is required")
+	}
+	prompt, projectedHistory, injected, err := p.prepareModelStep(ctx, input, hooks)
+	if err != nil {
+		return ModelStepOutcome{}, err
+	}
+	if hooks.OnModelStart != nil {
+		if err := hooks.OnModelStart(ctx); err != nil {
+			return ModelStepOutcome{}, err
+		}
+	}
+	modelID := cmp.Or(input.ModelID, input.PromptInput.ModelID)
+	execOutcome, err := p.ExecuteModel(ctx, ModelExecutionInput{
+		ThreadID:                 input.ThreadID,
+		Provider:                 input.Provider,
+		ModelID:                  modelID,
+		ContextWindow:            input.ContextWindow,
+		ReservedCompletionTokens: input.ReservedCompletionTokens,
+		Prompt:                   prompt,
+		History:                  projectedHistory,
+		MaxErrorRetries:          input.MaxErrorRetries,
+		DisableErrorRetry:        input.DisableErrorRetry,
+	}, hooks.Attempt)
+	if err != nil {
+		return ModelStepOutcome{}, err
+	}
+	transition, err := ComputeModelTransition(input.ModelPolicy, execOutcome.Completed.Message)
+	if err != nil {
+		return ModelStepOutcome{}, err
+	}
+	if hooks.Commit != nil {
+		if err := hooks.Commit(ctx, ModelStepCommit{
+			Completed:    execOutcome.Completed,
+			PostModel:    execOutcome.PostModel,
+			Transition:   transition,
+			Injected:     injected,
+			FinalPrompt:  execOutcome.FinalPrompt,
+			FinalHistory: execOutcome.FinalHistory,
+			Attempts:     execOutcome.Attempts,
+		}); err != nil {
+			return ModelStepOutcome{}, err
+		}
+	}
+	outcome := ModelStepOutcome{
+		Completed:    execOutcome.Completed,
+		PostModel:    execOutcome.PostModel,
+		Transition:   transition,
+		Injected:     injected,
+		FinalPrompt:  execOutcome.FinalPrompt,
+		FinalHistory: execOutcome.FinalHistory,
+		Attempts:     execOutcome.Attempts,
+	}
+	if transition.Pending == nil {
+		continueMessages, stopErr := p.runTurnStopping(ctx, input.ThreadID, execOutcome, hooks.OnContinue)
+		if stopErr != nil {
+			return outcome, stopErr
+		}
+		outcome.ContinueMessages = continueMessages
+	}
+	return outcome, nil
+}
+
+func (p *StepPipeline) prepareModelStep(ctx context.Context, input ModelStepInput, hooks ModelStepHooks) (AssembledPrompt, []Message, []InjectedMessage, error) {
+	if input.SkipPrepare {
+		return input.Prompt, input.History, nil, nil
+	}
+	preStep, err := p.PrepareStep(ctx, PrepareStepInput{
+		ThreadID:                 input.ThreadID,
+		Provider:                 input.Provider,
+		ModelID:                  input.ModelID,
+		ContextWindow:            input.ContextWindow,
+		ReservedCompletionTokens: input.ReservedCompletionTokens,
+		PromptInput:              input.PromptInput,
+		Inputs:                   input.Inputs,
+		History:                  input.History,
+	})
+	if err != nil {
+		return AssembledPrompt{}, nil, nil, err
+	}
+	history := preStep.History
+	var injected []InjectedMessage
+	var seenInjected map[string]struct{}
+	for _, item := range preStep.InjectedMessages {
+		if item.ID != "" {
+			if _, dup := seenInjected[item.ID]; dup {
+				continue
+			}
+			if hooks.HasMessageID != nil {
+				present, checkErr := hooks.HasMessageID(ctx, item.ID)
+				if checkErr != nil {
+					return AssembledPrompt{}, nil, nil, checkErr
+				}
+				if present {
+					continue
+				}
+			}
+			if seenInjected == nil {
+				seenInjected = make(map[string]struct{})
+			}
+			seenInjected[item.ID] = struct{}{}
+		}
+		if hooks.OnInjected != nil {
+			if err := hooks.OnInjected(ctx, item); err != nil {
+				return AssembledPrompt{}, nil, nil, err
+			}
+		}
+		history = append(history, item.Message)
+		injected = append(injected, item)
+	}
+	modelID := cmp.Or(input.ModelID, input.PromptInput.ModelID)
+	projectedHistory, err := p.ProjectHistory(ctx, HistoryProjectionInput{
+		ThreadID: input.ThreadID,
+		ModelID:  modelID,
+	}, history)
+	if err != nil {
+		return AssembledPrompt{}, nil, nil, err
+	}
+	return preStep.Prompt, projectedHistory, injected, nil
+}
+
+func (p *StepPipeline) runTurnStopping(
+	ctx context.Context,
+	threadID ThreadID,
+	execOutcome ModelExecutionOutcome,
+	onContinue func(ctx context.Context, messages []InjectedMessage) error,
+) ([]InjectedMessage, error) {
+	fullHistory := append(slices.Clone(execOutcome.FinalHistory), execOutcome.Completed.Message)
+	decision, err := p.CheckTurnStopping(ctx, TurnStoppingInput{
+		ThreadID:  threadID,
+		Assistant: execOutcome.Completed.Message,
+		History:   fullHistory,
+		Usage:     execOutcome.Completed.Usage,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(decision.ContinueMessages) > 0 && onContinue != nil {
+		if err := onContinue(ctx, decision.ContinueMessages); err != nil {
+			return nil, err
+		}
+	}
+	return decision.ContinueMessages, nil
 }
 
 func (p *StepPipeline) PrepareStep(ctx context.Context, input PrepareStepInput) (PreStepDecision, error) {

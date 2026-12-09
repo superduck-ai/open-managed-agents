@@ -12,12 +12,11 @@ import (
 )
 
 type harnessDelegationArgs struct {
-	Description  string `json:"description"`
-	Prompt       string `json:"prompt"`
-	Preset       string `json:"agent_preset"`
-	AgentID      string `json:"agent_id"`
-	Message      string `json:"message"`
-	FreshContext *bool  `json:"fresh_context"`
+	Description string `json:"description"`
+	Prompt      string `json:"prompt"`
+	Preset      string `json:"agent_preset"`
+	AgentID     string `json:"agent_id"`
+	Message     string `json:"message"`
 }
 
 type harnessDelegationSink interface {
@@ -76,7 +75,7 @@ func HarnessExecutionTools(session db.Session, claim db.HarnessTurnClaim) ([]san
 }
 
 func harnessDelegationTools(config *RuntimeSubagentConfig) []sandboxtools.Definition {
-	description := "Delegate a task and receive the subagent's report. Include the task, relevant context, and all applicable limits in prompt. Set fresh_context to false to inherit the parent history before this call."
+	description := "Delegate a task and receive the subagent's report. Include the task, relevant context, and all applicable limits in prompt."
 	if !config.InlineAgents {
 		description += " Select a configured agent_preset."
 	}
@@ -87,7 +86,7 @@ func harnessDelegationTools(config *RuntimeSubagentConfig) []sandboxtools.Defini
 		}
 	}
 	return []sandboxtools.Definition{
-		{Name: "subagent", Description: description, InputSchema: json.RawMessage(`{"type":"object","required":["prompt"],"properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent_preset":{"type":"string"},"fresh_context":{"type":"boolean","default":true}}}`)},
+		{Name: "subagent", Description: description, InputSchema: json.RawMessage(`{"type":"object","required":["prompt"],"properties":{"description":{"type":"string"},"prompt":{"type":"string"},"agent_preset":{"type":"string"}}}`)},
 		{Name: "send_message", Description: "Give an existing subagent another task in its original thread and receive its report.", InputSchema: json.RawMessage(`{"type":"object","required":["agent_id","message"],"properties":{"agent_id":{"type":"string"},"message":{"type":"string"}}}`)},
 		{Name: "list_agents", Description: "List subagent threads already started in this session with their IDs and status. Does not list configured agent_preset definitions; check the subagent tool for available presets.", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
 	}
@@ -142,11 +141,10 @@ func (h *Handler) buildHarnessDelegation(ctx context.Context, code db.CodeSessio
 	if len(description) > 256 {
 		return db.HarnessDelegation{}, "Provide a short description of at most 256 bytes.", nil
 	}
-	inherit := args.FreshContext != nil && !*args.FreshContext
 	if preset := strings.TrimSpace(args.Preset); preset != "" {
 		for _, agent := range config.Agents {
 			if agent.Name == preset {
-				return db.HarnessDelegation{AgentSnapshot: agent.AgentSnapshot, Prompt: prompt, InheritContext: inherit}, "", nil
+				return db.HarnessDelegation{AgentSnapshot: agent.AgentSnapshot, Prompt: prompt}, "", nil
 			}
 		}
 		return db.HarnessDelegation{}, "Unknown subagent preset.", nil
@@ -165,7 +163,7 @@ func (h *Handler) buildHarnessDelegation(ctx context.Context, code db.CodeSessio
 		return db.HarnessDelegation{}, "", db.ErrNotFound
 	}
 	snapshot, err := harnessInlineSnapshot(session.AgentSnapshot, description)
-	return db.HarnessDelegation{AgentSnapshot: snapshot, Prompt: prompt, InheritContext: inherit}, "", err
+	return db.HarnessDelegation{AgentSnapshot: snapshot, Prompt: prompt}, "", err
 }
 
 func harnessInlineSnapshot(parent json.RawMessage, name string) (json.RawMessage, error) {

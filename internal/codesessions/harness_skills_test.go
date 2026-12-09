@@ -202,6 +202,15 @@ func TestHarnessSkillToolHiddenFromPublicToolUseAndValidated(t *testing.T) {
 	validInjected := []harness.MessageWithID{
 		{ID: "m1", Message: harness.UserMessage{Text: "<system-reminder>", Source: &harness.UserMessageSource{Kind: harness.MessageSourceSkillCatalog}}},
 		{ID: "m2", Message: harness.UserMessage{Text: "<skill_content>", Source: &harness.UserMessageSource{Kind: harness.MessageSourceSkillInvocation, Name: "pdf"}}},
+		{ID: "m3", Message: harness.UserMessage{
+			Text: "\n\n<system-reminder>\nRuntime time context\n</system-reminder>\n\n",
+			Source: &harness.UserMessageSource{
+				Kind:        harness.MessageSourceTimeContext,
+				Form:        "snapshot",
+				SampledAtMs: 1765260000000,
+				Sections:    []harness.ContextSection{{Name: "time-context", Text: "\n\n<system-reminder>\nRuntime time context\n</system-reminder>\n\n"}},
+			},
+		}},
 	}
 	if err := validateHarnessInjectedMessages(validInjected); err != nil {
 		t.Fatalf("valid injected messages rejected: %v", err)
@@ -211,6 +220,9 @@ func TestHarnessSkillToolHiddenFromPublicToolUseAndValidated(t *testing.T) {
 		{{ID: "m", Message: harness.UserMessage{Text: "x"}}},
 		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: "other"}}}},
 		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceSkillInvocation, Name: "Bad Name"}}}},
+		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceTimeContext}}}},
+		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceTimeContext, Form: "snapshot", SampledAtMs: 1}}}},
+		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceTimeContext, Form: "snapshot", SampledAtMs: 1, Sections: []harness.ContextSection{{Name: "time-context", Text: ""}}}}}},
 	} {
 		if err := validateHarnessInjectedMessages(bad); !errors.Is(err, ErrProtocol) {
 			t.Fatalf("invalid injected message accepted: %+v, err=%v", bad, err)

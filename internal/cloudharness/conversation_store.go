@@ -50,47 +50,15 @@ func historyRange(messages []MessageWithID, startFrom, upTo *int64) []Message {
 	return result
 }
 
-func (s *MemoryStore) LoadHistoryWithAncestors(_ context.Context, threadID ThreadID) ([]Message, *int64, uint, error) {
+func (s *MemoryStore) LoadHistory(_ context.Context, threadID ThreadID) ([]Message, *int64, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	thread := s.threads[threadID]
 	if summary := latestCompactionSummary(thread.summaries, nil); summary != nil {
 		history := []Message{summaryMessage(summary.Summary)}
-		return append(history, historyRange(thread.messages, &summary.UpToOrder, nil)...), &summary.UpToOrder, 0, nil
+		return append(history, historyRange(thread.messages, &summary.UpToOrder, nil)...), &summary.UpToOrder, nil
 	}
-	history := s.ancestorHistory(threadID)
-	prefixLen := uint(len(history))
-	return append(history, historyRange(thread.messages, nil, nil)...), nil, prefixLen, nil
-}
-
-func (s *MemoryStore) ancestorHistory(threadID ThreadID) []Message {
-	if s.threads[threadID].fresh {
-		return nil
-	}
-	ancestors := s.ancestorChain(threadID)
-	for index := len(ancestors) - 1; index >= 0; index-- {
-		if s.threads[ancestors[index].ThreadID].fresh {
-			ancestors = ancestors[index:]
-			break
-		}
-	}
-	var history []Message
-	var startFrom *int64
-	for index := len(ancestors) - 1; index >= 0; index-- {
-		ancestor := ancestors[index]
-		summary := latestCompactionSummary(s.threads[ancestor.ThreadID].summaries, &ancestor.UpToOrder)
-		if summary != nil {
-			history = append(history, summaryMessage(summary.Summary))
-			startFrom = &summary.UpToOrder
-			ancestors = ancestors[index:]
-			break
-		}
-	}
-	for _, ancestor := range ancestors {
-		history = append(history, historyRange(s.threads[ancestor.ThreadID].messages, startFrom, &ancestor.UpToOrder)...)
-		startFrom = nil
-	}
-	return history
+	return historyRange(thread.messages, nil, nil), nil, nil
 }
 
 func summaryMessage(summary string) UserMessage {
@@ -115,17 +83,10 @@ func (s *MemoryStore) AppendMessages(_ context.Context, threadID ThreadID, messa
 	return nil
 }
 
-func (s *MemoryStore) SpawnThread(_ context.Context, parentThreadID ThreadID, spawnToolCallID ToolCallID, spawnContext SpawnContext) (ThreadID, error) {
+func (s *MemoryStore) SpawnThread(_ context.Context, parentThreadID ThreadID, spawnToolCallID ToolCallID) (ThreadID, error) {
 	thread := memoryThread{
 		exists: true,
 		parent: &ThreadParentInfo{ThreadID: parentThreadID, ToolCallID: spawnToolCallID},
-		fresh:  spawnContext.InheritUpTo == nil,
-	}
-	if !thread.fresh {
-		thread.spawnOrder = *spawnContext.InheritUpTo
-		if thread.spawnOrder < 0 {
-			return "", ErrInvalidHistoryOrder
-		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -148,10 +109,6 @@ func (s *MemoryStore) CloseThread(_ context.Context, threadID ThreadID) error {
 	return nil
 }
 
-func (s *MemoryStore) IsFreshContextThread(_ context.Context, threadID ThreadID) (bool, error) {
-	return s.readThread(threadID).fresh, nil
-}
-
 func (s *MemoryStore) GetThreadParentInfo(_ context.Context, threadID ThreadID) (*ThreadParentInfo, error) {
 	if parent := s.readThread(threadID).parent; parent != nil {
 		return new(*parent), nil
@@ -168,7 +125,7 @@ func (s *MemoryStore) GetAncestorChain(_ context.Context, threadID ThreadID) ([]
 func (s *MemoryStore) ancestorChain(threadID ThreadID) []Ancestor {
 	var ancestors []Ancestor
 	for thread := s.threads[threadID]; thread.parent != nil; thread = s.threads[thread.parent.ThreadID] {
-		ancestors = append(ancestors, Ancestor{ThreadID: thread.parent.ThreadID, UpToOrder: thread.spawnOrder})
+		ancestors = append(ancestors, Ancestor{ThreadID: thread.parent.ThreadID})
 	}
 	slices.Reverse(ancestors)
 	return ancestors
@@ -186,14 +143,6 @@ func (s *MemoryStore) MarkThreadAsCompaction(_ context.Context, threadID ThreadI
 
 func (s *MemoryStore) IsCompactionThread(_ context.Context, threadID ThreadID) (bool, error) {
 	return s.readThread(threadID).compaction, nil
-}
-
-func (s *MemoryStore) GetThreadSpawnOrder(_ context.Context, threadID ThreadID) (*int64, error) {
-	thread := s.readThread(threadID)
-	if thread.parent == nil {
-		return nil, nil
-	}
-	return &thread.spawnOrder, nil
 }
 
 func (s *MemoryStore) SaveCompactionSummary(_ context.Context, threadID ThreadID, summary string, upToOrder int64) error {

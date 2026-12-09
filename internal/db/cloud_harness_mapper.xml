@@ -4,6 +4,8 @@
         execution_input_uuid AS input_event_uuid, execution->>'state' AS state,
         CAST(execution->>'worker_epoch' AS bigint) AS worker_epoch,
         CAST(execution->>'attempts' AS integer) AS attempts,
+        COALESCE(CAST(execution->>'turn_number' AS integer), 0) AS turn_number,
+        COALESCE(CAST(execution->>'step_number' AS integer), 1) AS step_number,
         execution->>'task_uuid' AS task_uuid,
         execution->>'tool_uuid' AS tool_uuid,
         execution->>'task_kind' AS task_kind,
@@ -43,16 +45,20 @@
             session_uuid, thread_uuid, execution_input_uuid, execution)
         SELECT session_uuid, thread_uuid, turn_uuid,
             CASE WHEN thread_uuid = session_uuid THEN
-                jsonb_build_object('state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '')
+                jsonb_build_object('state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '', 'turn_number', 1, 'step_number', 1)
             ELSE
                 jsonb_build_object(
-                    'state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '',
+                    'state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '', 'turn_number', 1, 'step_number', 1,
                     'parent_turn_uuid', parent_turn_uuid, 'delegation_tool_uuid', delegation_tool_uuid)
             END
         FROM harness_turns
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND state = 'queued'
         ON CONFLICT (session_uuid, thread_uuid)
-        DO UPDATE SET execution_input_uuid = EXCLUDED.execution_input_uuid, execution = EXCLUDED.execution
+        DO UPDATE SET
+            execution_input_uuid = EXCLUDED.execution_input_uuid,
+            execution = EXCLUDED.execution || jsonb_build_object(
+                'turn_number', COALESCE(CAST(t.execution->>'turn_number' AS integer), 0) + 1
+            )
         WHERE t.execution_input_uuid IS DISTINCT FROM EXCLUDED.execution_input_uuid
           AND (t.execution IS NULL OR t.execution->>'state' IN ('completed', 'failed', 'interrupted'))
         RETURNING <include refid="turnColumns"/>
@@ -133,7 +139,8 @@
             'state', 'pending', 'task_kind', CAST(#{params.Kind} AS text),
             'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
             'resume_input_uuid', CAST(#{params.InputUUID} AS text),
-            'resume_input_kind', CAST(#{params.ResumeKind} AS text), 'wake_pending', true)
+            'resume_input_kind', CAST(#{params.ResumeKind} AS text), 'wake_pending', true,
+            'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + CASE WHEN CAST(#{params.Kind} AS text) = 'model' THEN 1 ELSE 0 END)
         WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Ref.UUID}
           AND execution->>'state' = #{params.FromState}
@@ -145,7 +152,8 @@
             execution = execution || jsonb_build_object(
                 'state', 'pending', 'task_kind', CAST(#{params.Kind} AS text),
                 'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
-                'lease_until', NULL, 'attempts', 0)
+                'lease_until', NULL, 'attempts', 0,
+                'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + CASE WHEN CAST(#{params.Kind} AS text) = 'model' THEN 1 ELSE 0 END)
         WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Ref.UUID}
           AND execution->>'state' = #{params.FromState}
@@ -560,7 +568,8 @@
             || jsonb_build_object(
                 'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
                 'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text),
-                'lease_until', NULL, 'attempts', 0)
+                'lease_until', NULL, 'attempts', 0,
+                'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + CASE WHEN CAST(#{params.Kind} AS text) = 'model' THEN 1 ELSE 0 END)
         WHERE <include refid="paramsLease"/>
     </update>
     <update id="MarkCompactAfterTools" result="rows">
@@ -588,7 +597,8 @@
                 'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
                 'tool_uuid', NULL, 'task_kind', 'compaction_continue', 'lease_until', NULL, 'attempts', 0,
                 'pre_compaction_tokens', 0,
-                'compactions', COALESCE(CAST(execution->>'compactions' AS integer), 0) + 1)
+                'compactions', COALESCE(CAST(execution->>'compactions' AS integer), 0) + 1,
+                'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + 1)
         WHERE <include refid="paramsLease"/>
     </update>
     <delete id="DeleteToolCalls" result="exec">

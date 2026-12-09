@@ -12,9 +12,10 @@ import (
 
 func TestCloudHarnessDependsOnlyOnStdlib(t *testing.T) {
 	const (
-		allowedSelf     = "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
-		extPrefix       = allowedSelf + "/ext/"
-		compactionSubPk = allowedSelf + "/ext/compaction/"
+		allowedSelf      = "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+		extPrefix        = allowedSelf + "/ext/"
+		compactionSubPk  = allowedSelf + "/ext/compaction/"
+		persistenceSubPk = allowedSelf + "/ext/persistence/"
 	)
 	fset := token.NewFileSet()
 	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, walkErr error) error {
@@ -32,6 +33,7 @@ func TestCloudHarnessDependsOnlyOnStdlib(t *testing.T) {
 		isTestFile := strings.HasSuffix(path, "_test.go")
 		isCoreFile := dir == "." && !isTestFile
 		isCompactionPlugin := strings.HasPrefix(dir, "ext/compaction/") && !isTestFile
+		isPersistencePlugin := strings.HasPrefix(dir, "ext/persistence/") && !isTestFile
 		ownImportPath := allowedSelf + "/" + dir
 		for _, spec := range file.Imports {
 			importPath, err := strconv.Unquote(spec.Path.Value)
@@ -47,6 +49,9 @@ func TestCloudHarnessDependsOnlyOnStdlib(t *testing.T) {
 			}
 			if isCompactionPlugin && strings.HasPrefix(importPath, compactionSubPk) && importPath != ownImportPath {
 				t.Errorf("compaction plugin file %s must not import sibling compaction plugin %q", path, importPath)
+			}
+			if isPersistencePlugin && strings.HasPrefix(importPath, persistenceSubPk) && importPath != ownImportPath {
+				t.Errorf("persistence plugin file %s must not import sibling persistence plugin %q", path, importPath)
 			}
 			if importPath == allowedSelf || strings.HasPrefix(importPath, allowedSelf+"/") {
 				continue

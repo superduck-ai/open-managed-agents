@@ -154,7 +154,7 @@ func TestStandaloneAgentSystemRunsFullStepPipelineWithoutHostDependencies(t *tes
 	if len(model.requests[1].History) != 1 {
 		t.Fatalf("retried attempt history len = %d, want 1", len(model.requests[1].History))
 	}
-	persisted, _, _, err := store.LoadHistoryWithAncestors(t.Context(), "t1")
+	persisted, _, err := store.LoadHistory(t.Context(), "t1")
 	if err != nil {
 		t.Fatal(err)
 	}

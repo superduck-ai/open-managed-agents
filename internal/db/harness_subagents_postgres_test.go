@@ -73,9 +73,9 @@ func TestHarnessSubagentDelegatesAndResumesPostgres(t *testing.T) {
 	assertHarnessCoordinationEvents(t, events, "agent.thread_message_sent", "agent.thread_message_received", child.Subagent.ExternalID)
 	thread := harness.ThreadID(child.Subagent.UUID)
 	conversation := store.HarnessConversation(child.Lease)
-	history, _, prefix, err := conversation.LoadHistoryWithAncestors(ctx, thread)
-	if err != nil || prefix != 0 || len(history) != 0 {
-		t.Fatalf("child loaded parent context: %+v, %d, %v", history, prefix, err)
+	history, _, err := conversation.LoadHistory(ctx, thread)
+	if err != nil || len(history) != 0 {
+		t.Fatalf("child loaded parent context: %+v, %v", history, err)
 	}
 	if prompt, err := store.HarnessDelegationPrompt(ctx, child.Lease, child.CodeSession.SessionExternalID); err != nil || prompt != delegation.Prompt {
 		t.Fatalf("missing staged child input: %q, %v", prompt, err)
@@ -382,7 +382,7 @@ func assertHarnessCoordinationEvents(t *testing.T, events []SessionEvent, parent
 	}
 }
 
-func TestHarnessSubagentInheritsOnlySettledParentHistoryPostgres(t *testing.T) {
+func TestHarnessSubagentStartsWithIsolatedHistoryPostgres(t *testing.T) {
 	ctx, _, store, parent := newHarnessControlTurn(t)
 	ref := parent.Lease.Ref
 	completeHarnessControlModel(t, store, parent, HarnessTool{CallID: "toolu_delegate", Name: "subagent", Arguments: json.RawMessage(`{}`)})
@@ -393,7 +393,7 @@ func TestHarnessSubagentInheritsOnlySettledParentHistoryPostgres(t *testing.T) {
 	}
 	_, err = store.StartHarnessSubagent(ctx, call.Lease, call.CodeSession, tool, HarnessDelegation{
 		AgentSnapshot: json.RawMessage(`{"type":"inline","name":"Research"}`),
-		Prompt:        "Additional context", InheritContext: true,
+		Prompt:        "Additional context",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -402,10 +402,9 @@ func TestHarnessSubagentInheritsOnlySettledParentHistoryPostgres(t *testing.T) {
 	if child.Subagent == nil {
 		t.Fatal("child execution thread is missing")
 	}
-	history, _, prefix, err := store.HarnessConversation(child.Lease).LoadHistoryWithAncestors(ctx, harness.ThreadID(child.Subagent.UUID))
-	want := []harness.Message{harness.UserMessage{Text: "Start"}}
-	if err != nil || prefix != 1 || !reflect.DeepEqual(history, want) {
-		t.Fatalf("history must include only parent history before the outstanding call: %+v, %d, %v", history, prefix, err)
+	history, _, err := store.HarnessConversation(child.Lease).LoadHistory(ctx, harness.ThreadID(child.Subagent.UUID))
+	if err != nil || len(history) != 0 {
+		t.Fatalf("subagent thread must start with isolated empty history: %+v, %v", history, err)
 	}
 }
 

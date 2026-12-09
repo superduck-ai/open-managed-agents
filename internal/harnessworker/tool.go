@@ -111,7 +111,7 @@ func (w *Worker) loadThreadHistory(
 	if w.historyCache != nil {
 		return w.historyCache.Load(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, hint)
 	}
-	history, summaryUpTo, _, err := conversation.LoadHistoryWithAncestors(ctx, threadID)
+	history, summaryUpTo, err := conversation.LoadHistory(ctx, threadID)
 	if err != nil {
 		return LoadedThreadHistory{}, err
 	}

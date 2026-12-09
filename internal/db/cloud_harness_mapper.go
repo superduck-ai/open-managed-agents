@@ -15,6 +15,8 @@ type harnessTurnRow struct {
 	State               string  `db:"state"`
 	WorkerEpoch         int64   `db:"worker_epoch"`
 	Attempts            int     `db:"attempts"`
+	TurnNumber          int     `db:"turn_number"`
+	StepNumber          int     `db:"step_number"`
 	TaskUUID            *string `db:"task_uuid"`
 	ToolUUID            *string `db:"tool_uuid"`
 	TaskKind            string  `db:"task_kind"`

@@ -15,7 +15,7 @@ func TestHarnessCreateTurnAndOrderBindings(t *testing.T) {
 		statement: cloudHarnessMapperCreateForInputStatement, bound: create,
 		wantID: "CloudHarnessMapper.CreateForInput", wantKind: yourbatis.StatementInsert,
 		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},
-		wantSQLFragments:  []string{"INSERT INTO harness_thread_state", "FROM harness_turns", "thread_uuid = $2", "turn_uuid = $3", "state = 'queued'", "ON CONFLICT (session_uuid, thread_uuid)", "RETURNING execution_input_uuid AS uuid, session_uuid, thread_uuid"},
+		wantSQLFragments:  []string{"INSERT INTO harness_thread_state", "FROM harness_turns", "thread_uuid = $2", "turn_uuid = $3", "state = 'queued'", "ON CONFLICT (session_uuid, thread_uuid)", "'turn_number'", "COALESCE(CAST(t.execution->>'turn_number' AS integer), 0) + 1", "AS turn_number", "RETURNING execution_input_uuid AS uuid, session_uuid, thread_uuid"},
 	})
 	current := buildCloudHarnessMapperLockCurrentTurn(yourbatis.DialectPostgres, ref)
 	assertMapperBuilderContract(t, mapperBuilderContract{
@@ -141,10 +141,10 @@ func TestHarnessChoiceBindings(t *testing.T) {
 		}),
 		wantID: "CloudHarnessMapper.ResumeWaitingTools", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{
-			"params.Kind", "params.TaskUUID", "params.ToolUUID", "params.InputUUID", "params.ResumeKind",
+			"params.Kind", "params.TaskUUID", "params.ToolUUID", "params.InputUUID", "params.ResumeKind", "params.Kind",
 			"params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.FromState",
 		},
-		wantSQLFragments: []string{"'task_kind', CAST($1 AS text)", "'task_uuid', CAST($2 AS text)", "'tool_uuid', CAST($3 AS text)", "'resume_input_kind', CAST($5 AS text)", "execution->>'state' = $9"},
+		wantSQLFragments: []string{"'task_kind', CAST($1 AS text)", "'task_uuid', CAST($2 AS text)", "'tool_uuid', CAST($3 AS text)", "'resume_input_kind', CAST($5 AS text)", "'step_number'", "execution->>'state' = $10"},
 	})
 }
 
@@ -192,9 +192,9 @@ func TestHarnessSubagentTaskBindings(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperAdvanceTaskStatement, bound: buildCloudHarnessMapperAdvanceTask(yourbatis.DialectPostgres, params),
 		wantID: "CloudHarnessMapper.AdvanceTask", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"params.State", "params.TaskUUID", "params.ToolUUID", "params.Kind",
+		wantArgumentNames: []string{"params.State", "params.TaskUUID", "params.ToolUUID", "params.Kind", "params.Kind",
 			"params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
-		wantSQLFragments: []string{"'state', CAST($1 AS text)", "'task_kind', CAST($4 AS text)", "CAST(execution->>'worker_epoch' AS bigint) = $8"},
+		wantSQLFragments: []string{"'state', CAST($1 AS text)", "'task_kind', CAST($4 AS text)", "'step_number'", "CAST(execution->>'worker_epoch' AS bigint) = $9"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperCountExecutionToolsStatement, bound: buildCloudHarnessMapperCountExecutionTools(yourbatis.DialectPostgres, params.Lease.Ref),
@@ -250,7 +250,7 @@ func TestHarnessCompactionBindings(t *testing.T) {
 		wantID:            "CloudHarnessMapper.AdvanceCompactionContinue",
 		wantKind:          yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"params.TaskUUID", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
-		wantSQLFragments:  []string{"'task_kind', 'compaction_continue'", "'tool_uuid', NULL", "'compactions'"},
+		wantSQLFragments:  []string{"'task_kind', 'compaction_continue'", "'tool_uuid', NULL", "'compactions'", "'step_number'"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperResumeWaitingCompactionStatement,
@@ -369,8 +369,8 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 			Ref: ref, FromState: "running", TaskUUID: "task", ToolUUID: "tool", Kind: HarnessModelTask,
 		}),
 		wantID: "CloudHarnessMapper.AdvanceRunningTools", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"params.Kind", "params.TaskUUID", "params.ToolUUID", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.FromState"},
-		wantSQLFragments:  []string{"lease_token_hash = NULL", "'state', 'pending'", "'task_kind', CAST($1 AS text)", "execution->>'state' = $7"},
+		wantArgumentNames: []string{"params.Kind", "params.TaskUUID", "params.ToolUUID", "params.Kind", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.FromState"},
+		wantSQLFragments:  []string{"lease_token_hash = NULL", "'state', 'pending'", "'task_kind', CAST($1 AS text)", "'step_number'", "execution->>'state' = $8"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperAdvanceRunningCompactionStatement,

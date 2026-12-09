@@ -3,7 +3,7 @@
     <sql id="thread">session_uuid = #{key.Scope.SessionUUID} AND thread_uuid = #{key.UUID}</sql>
     <sql id="threadColumns">
         thread_uuid, root_thread_uuid, parent_thread_uuid, spawn_message_seq, spawn_tool_call_id, closed,
-        is_compaction, fresh_context, message_count
+        is_compaction, message_count
     </sql>
 
     <insert id="EnsureRoot" result="rows">
@@ -16,11 +16,12 @@
         SELECT <include refid="threadColumns"/> FROM harness_thread_hierarchy WHERE <include refid="thread"/>
     </select>
     <select id="FindWatermark" result="optional" resultType="harnessWatermarkRow">
-        SELECT h.fresh_context,
-               h.message_count,
+        SELECT h.message_count,
                COALESCE(t.version, 0) AS state_version,
                COALESCE(s.up_to_seq, 0) AS latest_summary_seq,
-               CASE WHEN s.up_to_seq IS NULL THEN '' ELSE encode(sha256(convert_to(s.summary, 'UTF8')), 'hex') END AS latest_summary_digest
+               CASE WHEN s.up_to_seq IS NULL THEN '' ELSE encode(sha256(convert_to(s.summary, 'UTF8')), 'hex') END AS latest_summary_digest,
+               m.created_at AS latest_message_at,
+               NOW() AS server_now
         FROM harness_thread_hierarchy h
         LEFT JOIN harness_thread_state t
           ON t.session_uuid = h.session_uuid AND t.thread_uuid = h.thread_uuid
@@ -29,6 +30,11 @@
             WHERE s.session_uuid = h.session_uuid AND s.thread_uuid = h.thread_uuid
             ORDER BY s.up_to_seq DESC LIMIT 1
         ) s ON true
+        LEFT JOIN LATERAL (
+            SELECT m.created_at FROM harness_conversation_history m
+            WHERE m.session_uuid = h.session_uuid AND m.thread_uuid = h.thread_uuid
+            ORDER BY m.message_seq DESC LIMIT 1
+        ) m ON true
         WHERE h.session_uuid = #{key.Scope.SessionUUID} AND h.thread_uuid = #{key.UUID}
     </select>
     <select id="LockThread" resultType="harnessConversationThread">
@@ -39,7 +45,7 @@
             (session_uuid, thread_uuid, root_thread_uuid, parent_thread_uuid,
              spawn_message_seq, spawn_tool_call_id, fresh_context)
         VALUES (#{key.Scope.SessionUUID}, #{key.UUID}, #{thread.RootThreadUUID},
-                #{thread.ParentThreadUUID}, #{thread.SpawnMessageSeq}, #{thread.SpawnToolCallID}, #{thread.Fresh})
+                #{thread.ParentThreadUUID}, #{thread.SpawnMessageSeq}, #{thread.SpawnToolCallID}, true)
     </insert>
     <update id="CloseThread" result="exec">
         UPDATE harness_thread_hierarchy SET closed = true WHERE <include refid="thread"/>

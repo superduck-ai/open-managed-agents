@@ -163,6 +163,20 @@ func (s *workerModelStream) buildCommitFinal(
 	return s.prepareFinal(final), nil
 }
 
+type modelStepRequest struct {
+	pipeline     *cloudharness.StepPipeline
+	claim        db.HarnessTurnClaim
+	config       modelConfig
+	prompt       cloudharness.AssembledPrompt
+	skipPrepare  bool
+	toolStep     *cloudharness.ToolStep
+	tools        []fantasy.Tool
+	history      []cloudharness.Message
+	inputs       []cloudharness.StepInput
+	injected     []codesessions.HarnessInjectedMessage
+	hasMessageID func(ctx context.Context, id string) (bool, error)
+}
+
 func (w *Worker) runModelStream(
 	ctx context.Context,
 	claim db.HarnessTurnClaim,
@@ -190,132 +204,140 @@ func (w *Worker) runModelStreamWithResult(
 	if err != nil {
 		return cloudharness.AssistantMessage{}, false, err
 	}
-	return w.runModelStreamWithPrompt(ctx, claim, config, prompt, tools, history, inputs, injected)
+	return w.runModelStep(ctx, modelStepRequest{
+		claim:       claim,
+		config:      config,
+		prompt:      prompt,
+		skipPrepare: true,
+		tools:       tools,
+		history:     history,
+		inputs:      inputs,
+		injected:    injected,
+	})
 }
 
-func (w *Worker) runModelStreamWithPrompt(
-	ctx context.Context,
-	claim db.HarnessTurnClaim,
-	config modelConfig,
-	prompt cloudharness.AssembledPrompt,
-	tools []fantasy.Tool,
-	history []cloudharness.Message,
-	inputs []cloudharness.StepInput,
-	injected []codesessions.HarnessInjectedMessage,
-) (cloudharness.AssistantMessage, bool, error) {
-	pipeline, err := w.stepPipeline()
-	if err != nil {
-		return cloudharness.AssistantMessage{}, false, err
+func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudharness.AssistantMessage, bool, error) {
+	pipeline := req.pipeline
+	if pipeline == nil {
+		var err error
+		pipeline, err = w.stepPipeline()
+		if err != nil {
+			return cloudharness.AssistantMessage{}, false, err
+		}
 	}
-	direct, err := w.beginDirectCall(claim, config, false)
-	if err != nil {
-		return cloudharness.AssistantMessage{}, false, err
-	}
-	defer direct.closeIfUnfinished(ctx)
+	var direct *directModelRun
+	defer func() {
+		if direct != nil {
+			direct.closeIfUnfinished(ctx)
+		}
+	}()
 
-	threadID := cloudharness.ThreadID(claim.Lease.Ref.EffectiveThreadUUID())
+	threadID := cloudharness.ThreadID(req.claim.Lease.Ref.EffectiveThreadUUID())
 	var stream workerModelStream
 	var facts codesessions.HarnessModelFacts
-	var completedMsg cloudharness.AssistantMessage
-	var completedUsage *cloudharness.Usage
-	var compact bool
-	var preCompactionTokens int64
-	attempted, finalized := false, false
+	attempted, commitAttempted, committed := false, false, false
 
-	task := cloudharness.ClaimedTask{
-		ModelPolicy: codesessions.HarnessModelWork(claim.Subagent != nil),
-		CompleteModel: func(runCtx context.Context) (cloudharness.ModelCompleted, error) {
-			outcome, execErr := pipeline.ExecuteModel(runCtx, cloudharness.ModelExecutionInput{
-				ThreadID:                 threadID,
-				Provider:                 config.providerSlug(),
-				ModelID:                  config.id,
-				ContextWindow:            config.contextWindow,
-				ReservedCompletionTokens: config.maxOutputTokens,
-				Prompt:                   prompt,
-				History:                  history,
-			}, func(attemptCtx context.Context, req cloudharness.ModelRequest) (cloudharness.ModelAttemptResult, error) {
-				attempted = true
-				stream = workerModelStream{
-					emit: func(frame codesessions.HarnessModelFrame) error {
-						return direct.applyFrame(attemptCtx, frame)
-					},
-				}
-				result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, direct, config, req.Prompt, tools, req.History, &stream)
-				facts = attemptFacts
-				if attemptErr != nil {
-					return cloudharness.ModelAttemptResult{
-						ErrorType: attemptFacts.ErrorType,
-						Streamed:  stream.emitted,
-					}, attemptErr
-				}
-				completedMsg = stream.assistantMessage(result.Message)
-				result.Usage = effectiveUsage(facts.Usage, result.Usage)
-				completedUsage = result.Usage
-				return cloudharness.ModelAttemptResult{
-					Completed: result,
-					Streamed:  stream.emitted,
-				}, nil
-			})
-			if execErr != nil {
-				return cloudharness.ModelCompleted{}, execErr
-			}
-			compact = outcome.PostModel.RequestCompaction
-			preCompactionTokens = outcome.PostModel.PreCompactionTokens
-			return outcome.Completed, nil
+	outcome, stepErr := pipeline.RunModelStep(ctx, cloudharness.ModelStepInput{
+		ThreadID:                 threadID,
+		Provider:                 req.config.providerSlug(),
+		ModelID:                  req.config.id,
+		ContextWindow:            req.config.contextWindow,
+		ReservedCompletionTokens: req.config.maxOutputTokens,
+		PromptInput: cloudharness.PromptAssembleInput{
+			ThreadID: threadID,
+			ModelID:  req.config.id,
+			Tools:    req.toolStep,
 		},
-		CommitModel: func(commitCtx context.Context, transition cloudharness.Transition) error {
-			finalized = true
-			final, buildErr := stream.buildCommitFinal(facts, transition, injected, compact, preCompactionTokens)
+		Prompt:      req.prompt,
+		SkipPrepare: req.skipPrepare,
+		Inputs:      req.inputs,
+		History:     req.history,
+		ModelPolicy: codesessions.HarnessModelWork(req.claim.Subagent != nil),
+	}, cloudharness.ModelStepHooks{
+		HasMessageID: req.hasMessageID,
+		OnModelStart: func(context.Context) error {
+			var openErr error
+			direct, openErr = w.beginDirectCall(req.claim, req.config, false)
+			return openErr
+		},
+		Attempt: func(attemptCtx context.Context, modelReq cloudharness.ModelRequest) (cloudharness.ModelAttemptResult, error) {
+			attempted = true
+			stream = workerModelStream{
+				emit: func(frame codesessions.HarnessModelFrame) error {
+					return direct.applyFrame(attemptCtx, frame)
+				},
+			}
+			result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, direct, req.config, modelReq.Prompt, req.tools, modelReq.History, &stream)
+			facts = attemptFacts
+			if attemptErr != nil {
+				return cloudharness.ModelAttemptResult{
+					ErrorType: attemptFacts.ErrorType,
+					Streamed:  stream.emitted,
+				}, attemptErr
+			}
+			result.Message = stream.assistantMessage(result.Message)
+			result.Usage = effectiveUsage(facts.Usage, result.Usage)
+			return cloudharness.ModelAttemptResult{
+				Completed: result,
+				Streamed:  stream.emitted,
+			}, nil
+		},
+		Commit: func(commitCtx context.Context, commit cloudharness.ModelStepCommit) error {
+			commitAttempted = true
+			final, buildErr := stream.buildCommitFinal(
+				facts,
+				commit.Transition,
+				mergeInjectedMessages(req.injected, commit.Injected),
+				commit.PostModel.RequestCompaction,
+				commit.PostModel.PreCompactionTokens,
+			)
 			if buildErr != nil {
 				return buildErr
 			}
-			return direct.finish(commitCtx, final)
+			if err := direct.finish(commitCtx, final); err != nil {
+				return err
+			}
+			committed = true
+			return nil
 		},
-	}
-	applyToolContinuationWork(&task, inputs)
+		OnContinue: func(continueCtx context.Context, messages []cloudharness.InjectedMessage) error {
+			if w.turnContinuation == nil {
+				return nil
+			}
+			return w.turnContinuation(continueCtx, req.claim, messages)
+		},
+	})
 
-	stepErr := stepClaimedTask(ctx, task, inputs...)
 	var finishErr error
-	if !finalized && attempted && direct.opened() && ctx.Err() == nil {
+	if !commitAttempted && attempted && direct.opened() && ctx.Err() == nil {
 		if facts.ErrorType == "" {
 			facts.ErrorType = "invalid_response"
 		}
 		finishErr = direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
 	}
 	if err := errors.Join(stepErr, finishErr); err != nil {
+		if committed {
+			return outcome.Completed.Message, true, fmt.Errorf("harness turn stopping: %w", err)
+		}
 		return cloudharness.AssistantMessage{}, false, fmt.Errorf("harness model stream: %w", err)
 	}
-	if finalized && len(completedMsg.Calls) == 0 {
-		if err := w.runTurnStopping(ctx, pipeline, claim, threadID, completedMsg, history, completedUsage); err != nil {
-			return completedMsg, finalized, fmt.Errorf("harness turn stopping: %w", err)
-		}
-	}
-	return completedMsg, finalized, nil
+	return outcome.Completed.Message, committed, nil
 }
 
-func (w *Worker) runTurnStopping(
-	ctx context.Context,
-	pipeline *cloudharness.StepPipeline,
-	claim db.HarnessTurnClaim,
-	threadID cloudharness.ThreadID,
-	assistant cloudharness.AssistantMessage,
-	history []cloudharness.Message,
-	usage *cloudharness.Usage,
-) error {
-	fullHistory := append(slices.Clone(history), assistant)
-	decision, err := pipeline.CheckTurnStopping(ctx, cloudharness.TurnStoppingInput{
-		ThreadID:  threadID,
-		Assistant: assistant,
-		History:   fullHistory,
-		Usage:     usage,
-	})
-	if err != nil {
-		return err
+func mergeInjectedMessages(base []codesessions.HarnessInjectedMessage, added []cloudharness.InjectedMessage) []codesessions.HarnessInjectedMessage {
+	if len(added) == 0 {
+		return base
 	}
-	if len(decision.ContinueMessages) > 0 && w.turnContinuation != nil {
-		return w.turnContinuation(ctx, claim, decision.ContinueMessages)
+	out := make([]codesessions.HarnessInjectedMessage, 0, len(base)+len(added))
+	out = append(out, base...)
+	for _, item := range added {
+		out = append(out, codesessions.HarnessInjectedMessage{
+			ID:     item.ID,
+			Text:   item.Message.Text,
+			Source: item.Message.Source,
+		})
 	}
-	return nil
+	return out
 }
 
 func (w *Worker) executeModelAttempt(
@@ -367,20 +389,4 @@ func effectiveUsage(facts codesessions.ModelRequestUsage, stream *cloudharness.U
 		return usage
 	}
 	return stream
-}
-
-func applyToolContinuationWork(task *cloudharness.ClaimedTask, inputs []cloudharness.StepInput) {
-	if len(inputs) == 0 {
-		return
-	}
-	if _, resumed := inputs[0].Message.Content.(cloudharness.ToolResult); !resumed {
-		return
-	}
-	calls := make([]cloudharness.ToolCall, 0, len(inputs))
-	for _, input := range inputs {
-		if result, ok := input.Message.Content.(cloudharness.ToolResult); ok {
-			calls = append(calls, cloudharness.ToolCall{ID: result.CallID})
-		}
-	}
-	task.Work = cloudharness.ToolWork{Calls: calls}
 }

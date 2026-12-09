@@ -33,7 +33,7 @@ func HarnessToolPool(name string) string {
 		return HarnessToolPoolMCP
 	}
 	switch strings.ToLower(name) {
-	case "bash", "read", "write", "edit", "multiedit", "grep", "glob":
+	case "bash", "read", "write", "edit", "grep", "glob":
 		return HarnessToolPoolSandbox
 	default:
 		return ""

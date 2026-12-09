@@ -55,6 +55,10 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	pipeline, err := worker.stepPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
 	history := []cloudharness.Message{
 		cloudharness.UserMessage{Text: "Run the tests."},
 		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{
@@ -63,6 +67,20 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 		}},
 		cloudharness.ToolResult{CallID: "toolu_test_1", Text: "passed a"},
 		cloudharness.ToolResult{CallID: "toolu_test_2", Text: "passed b"},
+	}
+	preStep, err := pipeline.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim, model: config}), cloudharness.PrepareStepInput{
+		ThreadID: "thread-1",
+		Inputs: []cloudharness.StepInput{{
+			DedupID: "toolu_test_1:result",
+			Message: cloudharness.InputMessage{GroupID: "thread-1", Content: cloudharness.ToolResult{CallID: "toolu_test_1", Text: "passed a"}},
+		}},
+		History: history,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, injected := range preStep.InjectedMessages {
+		history = append(history, injected.Message)
 	}
 	if _, err := model.Complete(t.Context(), history); err == nil {
 		t.Fatal("expected the mock gateway to reject the captured request")
@@ -80,7 +98,8 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 		t.Fatalf("parallel tool use was disabled: %+v", request.ToolChoice)
 	}
 	if len(request.System) != 1 || !strings.Contains(request.System[0].Text, "# Agent instructions\n\nWork carefully.") ||
-		strings.Contains(request.System[0].Text, "<system-reminder>") {
+		strings.Contains(request.System[0].Text, "<system-reminder>") ||
+		strings.Contains(request.System[0].Text, "Runtime time context") {
 		t.Fatalf("unexpected system prompt: %+v", request.System)
 	}
 	if len(request.Messages) != 3 || len(request.Messages[0].Content) != 1 || request.Messages[0].Content[0].Text != "Run the tests." {
@@ -91,8 +110,11 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 	}
 	next := request.Messages[2]
 	if next.Role != "user" || len(next.Content) != 3 || next.Content[0].Type != "tool_result" || next.Content[1].Type != "tool_result" ||
-		next.Content[2].Type != "text" || !strings.HasPrefix(next.Content[2].Text, "<system-reminder>\n") ||
-		!strings.Contains(next.Content[2].Text, "+08:00[Asia/Shanghai]") || !strings.Contains(next.Content[2].Text, "Browser time zone for this request: unavailable") {
+		next.Content[2].Type != "text" || !strings.HasPrefix(next.Content[2].Text, "\n\n<system-reminder>\n") ||
+		!strings.Contains(next.Content[2].Text, "separate from the user's message") ||
+		!strings.Contains(next.Content[2].Text, "+08:00[Asia/Shanghai]") ||
+		!strings.Contains(next.Content[2].Text, "Time zone: Asia/Shanghai. Interpret otherwise-unqualified dates and times in this zone.") ||
+		strings.Contains(strings.ToLower(next.Content[2].Text), "browser") {
 		t.Fatalf("unexpected tool results or reminder: %+v", next)
 	}
 }

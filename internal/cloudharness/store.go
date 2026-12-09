@@ -14,18 +14,13 @@ type MessageWithID struct {
 	ID      string
 }
 
-type SpawnContext struct {
-	InheritUpTo *int64
-}
-
 type ThreadParentInfo struct {
 	ThreadID   ThreadID   `json:"thread_id"`
 	ToolCallID ToolCallID `json:"tool_call_id"`
 }
 
 type Ancestor struct {
-	ThreadID  ThreadID
-	UpToOrder int64
+	ThreadID ThreadID
 }
 
 type CompactionSummary struct {
@@ -49,17 +44,15 @@ type ConversationStore interface {
 	EnsureRootThread(ctx context.Context, threadID ThreadID) error
 	ThreadExists(ctx context.Context, threadID ThreadID) (bool, error)
 	LoadHistoryUpTo(ctx context.Context, threadID ThreadID, startFrom, upTo *int64) ([]Message, error)
-	LoadHistoryWithAncestors(ctx context.Context, threadID ThreadID) (history []Message, compactedUpTo *int64, ancestorPrefixLen uint, err error)
+	LoadHistory(ctx context.Context, threadID ThreadID) (history []Message, compactedUpTo *int64, err error)
 	AppendMessages(ctx context.Context, threadID ThreadID, messages []MessageWithID) error
-	SpawnThread(ctx context.Context, parentThreadID ThreadID, spawnToolCallID ToolCallID, spawnContext SpawnContext) (ThreadID, error)
+	SpawnThread(ctx context.Context, parentThreadID ThreadID, spawnToolCallID ToolCallID) (ThreadID, error)
 	IsThreadClosed(ctx context.Context, threadID ThreadID) (bool, error)
 	CloseThread(ctx context.Context, threadID ThreadID) error
-	IsFreshContextThread(ctx context.Context, threadID ThreadID) (bool, error)
 	GetThreadParentInfo(ctx context.Context, threadID ThreadID) (*ThreadParentInfo, error)
 	GetAncestorChain(ctx context.Context, threadID ThreadID) ([]Ancestor, error)
 	MarkThreadAsCompaction(ctx context.Context, threadID ThreadID) error
 	IsCompactionThread(ctx context.Context, threadID ThreadID) (bool, error)
-	GetThreadSpawnOrder(ctx context.Context, threadID ThreadID) (*int64, error)
 	SaveCompactionSummary(ctx context.Context, threadID ThreadID, summary string, upToOrder int64) error
 	LoadLatestCompactionSummaryUpTo(ctx context.Context, threadID ThreadID, upToOrder *int64) (*CompactionSummary, error)
 }

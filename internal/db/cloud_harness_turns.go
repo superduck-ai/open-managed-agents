@@ -59,6 +59,8 @@ type HarnessTurnClaim struct {
 	Session        Session
 	CodeSession    CodeSession
 	State          string
+	TurnNumber     int
+	StepNumber     int
 	InputEventUUID string
 	ParentTurnUUID string
 	Subagent       *SessionThread
@@ -226,6 +228,8 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		Session:        session,
 		CodeSession:    code.session(),
 		State:          "running",
+		TurnNumber:     row.TurnNumber,
+		StepNumber:     row.StepNumber,
 		InputEventUUID: row.historyInputID(),
 		ParentTurnUUID: parentTurnUUID,
 		Subagent:       subagent,

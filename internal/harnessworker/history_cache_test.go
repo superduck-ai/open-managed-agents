@@ -16,17 +16,14 @@ import (
 
 type fakeHistoryStore struct {
 	exists          bool
-	freshContext    bool
 	stateVersion    uint64
 	summary         *cloudharness.CompactionSummary
-	ancestors       []cloudharness.Message
 	messages        []db.HarnessSequencedMessage
 	watermarkCalls  int
 	summaryCalls    int
 	rangeCalls      int
 	lastRangeStart  *int64
 	lastRangeEnd    *int64
-	ancestorCalls   int
 	hasMessageCalls int
 }
 
@@ -46,7 +43,6 @@ func (f *fakeHistoryStore) watermark() db.HarnessThreadWatermark {
 	}
 	return db.HarnessThreadWatermark{
 		Exists:              true,
-		FreshContext:        f.freshContext,
 		MessageCount:        maxSeq,
 		StateVersion:        f.stateVersion,
 		LatestSummaryAt:     summarySeq,
@@ -60,7 +56,6 @@ func (f *fakeHistoryStore) resetCounters() {
 	f.rangeCalls = 0
 	f.lastRangeStart = nil
 	f.lastRangeEnd = nil
-	f.ancestorCalls = 0
 	f.hasMessageCalls = 0
 }
 
@@ -120,13 +115,6 @@ func (f *fakeHistoryStore) LoadSequencedHistoryRange(_ context.Context, _ cloudh
 		}
 		out = append(out, msg)
 	}
-	return out, nil
-}
-
-func (f *fakeHistoryStore) LoadAncestorPrefix(_ context.Context, _ cloudharness.ThreadID) ([]cloudharness.Message, error) {
-	f.ancestorCalls++
-	out := make([]cloudharness.Message, len(f.ancestors))
-	copy(out, f.ancestors)
 	return out, nil
 }
 
@@ -250,7 +238,7 @@ func TestConversationCacheL1EvictionAndL2DiskHydrationWithCrashSelfHeal(t *testi
 		t.Fatalf("expected L2 disk hydration with 0 store range queries: rangeCalls=%d stats=%+v len=%d", storeA.rangeCalls, cache.Stats(), len(hydrated.Messages))
 	}
 
-	jsonlPath := cache.disk.filePath(string(threadA))
+	jsonlPath := cache.disk.FilePath(string(threadA))
 	file, err := os.OpenFile(jsonlPath, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -350,7 +338,7 @@ func TestConversationCacheCompactionSyncAndRollbackSelfHeal(t *testing.T) {
 	}
 }
 
-func TestConversationCacheSubagentAncestorPrefixAndDiskBudgetEviction(t *testing.T) {
+func TestConversationCacheSubagentIsolationAndDiskBudgetEviction(t *testing.T) {
 	ctx := t.Context()
 	diskDir := t.TempDir()
 	cache := NewConversationCache(HistoryCacheOptions{
@@ -361,20 +349,14 @@ func TestConversationCacheSubagentAncestorPrefixAndDiskBudgetEviction(t *testing
 
 	sessionUUID := uuid.NewString()
 	childThreadID := cloudharness.ThreadID(uuid.NewString())
-	store := &fakeHistoryStore{
-		freshContext: false,
-		ancestors: []cloudharness.Message{
-			cloudharness.UserMessage{Text: "parent context"},
-			cloudharness.AssistantMessage{Text: "parent reply"},
-		},
-	}
+	store := &fakeHistoryStore{}
 	store.appendText("c1", cloudharness.UserMessage{Text: "child delegation"})
 	loaded, err := cache.Load(ctx, store, sessionUUID, childThreadID, store.watermark())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if store.ancestorCalls != 1 || len(loaded.Messages) != 3 {
-		t.Fatalf("child ancestor load unexpected: ancestorCalls=%d len=%d", store.ancestorCalls, len(loaded.Messages))
+	if len(loaded.Messages) != 1 {
+		t.Fatalf("child load unexpected: len=%d", len(loaded.Messages))
 	}
 
 	restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
@@ -383,11 +365,11 @@ func TestConversationCacheSubagentAncestorPrefixAndDiskBudgetEviction(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if store.ancestorCalls != 0 || store.rangeCalls != 0 || !reflect.DeepEqual(rehydrated.Messages, loaded.Messages) {
-		t.Fatalf("rehydrated child queried ancestors/range: anc=%d range=%d msgs=%+v", store.ancestorCalls, store.rangeCalls, rehydrated.Messages)
+	if store.rangeCalls != 0 || !reflect.DeepEqual(rehydrated.Messages, loaded.Messages) {
+		t.Fatalf("rehydrated child queried range: range=%d msgs=%+v", store.rangeCalls, rehydrated.Messages)
 	}
 
-	oldPath := cache.disk.filePath(string(childThreadID))
+	oldPath := cache.disk.FilePath(string(childThreadID))
 	for range 4 {
 		time.Sleep(2 * time.Millisecond)
 		otherSession := uuid.NewString()
@@ -427,7 +409,7 @@ func seedJSONLTestFixture(t *testing.T, count int, summaryUpTo int64) (string, s
 		t.Fatal(err)
 	}
 	store.resetCounters()
-	return diskDir, sessionUUID, threadID, store, loaded.Messages, cache.disk.filePath(string(threadID))
+	return diskDir, sessionUUID, threadID, store, loaded.Messages, cache.disk.FilePath(string(threadID))
 }
 
 func readJSONLLines(t *testing.T, path string) []string {
@@ -665,7 +647,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 		if _, err := liveCache.Load(ctx, store, sessionUUID, threadID, store.watermark()); err != nil {
 			t.Fatal(err)
 		}
-		path := liveCache.disk.filePath(string(threadID))
+		path := liveCache.disk.FilePath(string(threadID))
 		lines := readJSONLLines(t, path)
 		if err := os.WriteFile(path, []byte(strings.Join(lines[:4], "\n")+"\n"), 0o600); err != nil {
 			t.Fatal(err)

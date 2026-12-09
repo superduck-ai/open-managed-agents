@@ -70,3 +70,12 @@ Elapsed since the preceding model-visible message: …
 ## 2026-10-26 执行结果
 
 全Brain单测622通过、5跳过，类型、重复与复杂度检查通过。新实现的原始用例20/20，相关六项6/6，完整证据、源码hash及兼容范围见[插件扩展回归报告](/Users/arthur/GolandProjects/oma-verify/reports/chat-time-plugin-extension-20261026.md)。
+
+## Cloud Harness 对齐实现
+
+`internal/cloudharness/ext/timecontext`（纯标准库独立扩展包）在 Go 侧对齐上述双层插件语义，并由 `oma-harness-worker` 默认挂载 `timecontext.NewOMAExtension(timecontext.Config{TimeZone: "Asia/Shanghai", ...})` 替代原有的临时末尾时间提醒：
+
+- 原生层（`time-context`）引入 Go 标准库 `_ "time/tzdata"`（纯标准库，零外部依赖，无宿主 zoneinfo 亦可稳定加载 IANA 时区），默认使用 `Asia/Shanghai`（不引入浏览器时区推导）；在 `PreStepMiddleware` 中从持久化 `history` 回溯最新 `source.kind = "time-context"` 的 `sampled_at_ms` 判断 10 分钟刷新阈值（跨 Worker 重启/故障切换无状态恢复），计算耗时并产出 `form = "snapshot"` 的合成 `UserMessage`（文本含 `Time zone: Asia/Shanghai. Interpret otherwise-unqualified dates and times in this zone.`）。
+- 跨节点时钟与步数真相源统一收口到 PostgreSQL：`HarnessConversationMapper.FindWatermark` 在 `ClaimHarnessTurn` 同一事务内零额外往返返回 `NOW() AS server_now` 与 `m.created_at AS latest_message_at`，`time-context` 的采样时间、10 分钟节流及 `Elapsed` 均以 PG `server_now` 为权威时钟源（消除多节点墙钟漂移）；`harness_thread_state.execution` 同时持久化 `turn_number`（每新 turn 递增）与 `step_number`（每新 turn 置 1，工具批次完成回模型及 `AdvanceCompactionContinue` 时 +1），确保同 turn 压缩续跑或跨节点重试时 `step` 不归零；`step == 1` 的耗时基线取 `LatestMessageAt`，`step > 1` 优先取本 turn 已注入 `time-context` 的 `sampled_at_ms`，若因 10 分钟节流或同 turn 压缩缺失则回退至 `LatestMessageAt`。
+- `turn N` 由 `harness_thread_state.execution.turn_number` 在 `CloudHarnessMapper.CreateForInput` 切入新 turn 时单调自增，随 `ClaimHarnessTurn.TurnNumber` 透传给 `StepMetadata.Turn`，避免上下文压缩或跨节点恢复后轮次倒退。
+- 外层包装（`oma-time-context`）在原生中间件外层运行，仅对本次 `PreStepDecision.InjectedMessages` 中新生成的 `time-context` 快照同步包装 `Text` 与 `Source.Sections[].Text`（与上文 `<system-reminder>` 边界文案逐字一致），普通用户输入与系统提示词保持独立不变；`codesessions.validateHarnessInjectedMessages` 放行并校验该来源写入 `harness_conversation_history`（无需数据库迁移）。

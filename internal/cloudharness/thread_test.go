@@ -8,7 +8,7 @@ import (
 
 func TestModelTransitionRejectsDuplicateToolCalls(t *testing.T) {
 	call := ToolCall{ID: "dup", Name: "read", Arguments: "{}"}
-	if _, err := modelTransition(ModelWork{AutoExecuteTools: true}, AssistantMessage{Calls: []ToolCall{call, call}}); !errors.Is(err, ErrUnexpectedInput) {
+	if _, err := ComputeModelTransition(ModelWork{AutoExecuteTools: true}, AssistantMessage{Calls: []ToolCall{call, call}}); !errors.Is(err, ErrUnexpectedInput) {
 		t.Fatalf("duplicate calls error = %v, want ErrUnexpectedInput", err)
 	}
 }
@@ -17,11 +17,11 @@ func TestModelTransitionCanBeReplayed(t *testing.T) {
 	work := ModelWork{}
 	call := ToolCall{ID: "current", Name: "add", Arguments: "{}"}
 	message := AssistantMessage{Calls: []ToolCall{call}}
-	first, err := modelTransition(work, message)
+	first, err := ComputeModelTransition(work, message)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := modelTransition(work, message)
+	second, err := ComputeModelTransition(work, message)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestModelTransitionAfterCompletion(t *testing.T) {
 		{"choice routing must be enabled", ModelWork{AutoExecuteTools: true}, AssistantMessage{Calls: []ToolCall{choice}}, ToolWork{Calls: []ToolCall{choice}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := modelTransition(tt.work, tt.message)
+			got, err := ComputeModelTransition(tt.work, tt.message)
 			want := Transition{Pending: tt.pending, Messages: []Message{tt.message}}
 			if err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("transition = %#v, %v, want %#v", got, err, want)

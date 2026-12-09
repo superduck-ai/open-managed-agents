@@ -43,7 +43,7 @@ func TestHarnessConversationHistoryBindings(t *testing.T) {
 		statement: harnessConversationMapperFindWatermarkStatement, bound: wmBound,
 		wantID: "HarnessConversationMapper.FindWatermark", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID"},
-		wantSQLFragments:  []string{"SELECT h.fresh_context", "h.message_count", "COALESCE(t.version, 0) AS state_version", "latest_summary_digest", "FROM harness_compaction_summaries s", "FROM harness_thread_hierarchy h"},
+		wantSQLFragments:  []string{"SELECT h.message_count", "COALESCE(t.version, 0) AS state_version", "latest_summary_digest", "m.created_at AS latest_message_at", "NOW() AS server_now", "FROM harness_compaction_summaries s", "FROM harness_conversation_history m", "FROM harness_thread_hierarchy h"},
 	})
 }
 
@@ -80,7 +80,7 @@ func TestHarnessConversationThreadAndSummaryBindings(t *testing.T) {
 		{
 			statement: harnessConversationMapperInsertThreadStatement, bound: buildHarnessConversationMapperInsertThread(dialect, key, thread),
 			wantID: "HarnessConversationMapper.InsertThread", wantKind: yourbatis.StatementInsert,
-			wantArgumentNames: append(slices.Clone(keyArguments), "thread.RootThreadUUID", "thread.ParentThreadUUID", "thread.SpawnMessageSeq", "thread.SpawnToolCallID", "thread.Fresh"),
+			wantArgumentNames: append(slices.Clone(keyArguments), "thread.RootThreadUUID", "thread.ParentThreadUUID", "thread.SpawnMessageSeq", "thread.SpawnToolCallID"),
 			wantSQLFragments:  []string{"(session_uuid, thread_uuid, root_thread_uuid, parent_thread_uuid", "spawn_message_seq, spawn_tool_call_id", "VALUES ($1, $2"},
 		},
 		{

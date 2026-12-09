@@ -20,7 +20,7 @@ func TestHarnessSubagentToolPolicies(t *testing.T) {
 	claim.CodeSession.Metadata = json.RawMessage(`{"config":{"subagents":{"inlineAgents":false,"agents":[{"name":"Research","description":"Inspect files"}]}}}`)
 	tools, err = HarnessExecutionTools(session, claim)
 	if err != nil || !slices.ContainsFunc(tools, func(tool sandboxtools.Definition) bool {
-		return tool.Name == "subagent" && json.Valid(tool.InputSchema)
+		return tool.Name == "subagent" && json.Valid(tool.InputSchema) && !strings.Contains(string(tool.InputSchema), "fresh_context")
 	}) || !slices.ContainsFunc(tools, func(tool sandboxtools.Definition) bool {
 		return tool.Name == "list_agents" && strings.Contains(tool.Description, "Does not list configured agent_preset definitions")
 	}) {
@@ -45,9 +45,9 @@ func TestHarnessSubagentPresetValidation(t *testing.T) {
 	if err != nil || failure == "" {
 		t.Fatalf("unknown specialist was accepted: %q, %v", failure, err)
 	}
-	args = harnessDelegationArgs{Prompt: "Read the project", Preset: "Research", FreshContext: new(false)}
+	args = harnessDelegationArgs{Prompt: "Read the project", Preset: "Research"}
 	delegation, failure, err := handler.buildHarnessDelegation(t.Context(), db.CodeSession{}, config, "subagent", args)
-	if err != nil || failure != "" || !delegation.InheritContext || string(delegation.AgentSnapshot) != `{"name":"Research"}` {
+	if err != nil || failure != "" || string(delegation.AgentSnapshot) != `{"name":"Research"}` {
 		t.Fatalf("could not resolve configured specialist without description: %+v, %q, %v", delegation, failure, err)
 	}
 }

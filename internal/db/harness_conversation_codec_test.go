@@ -87,6 +87,15 @@ func TestHarnessConversationCodecRoundTripsUserMessageSource(t *testing.T) {
 				MCPServers: []harness.MCPInstructionEntry{{ServerName: "github", Digest: "abc123"}},
 			},
 		},
+		{
+			Text: "\n\n<system-reminder>\nRuntime time context\n</system-reminder>\n\n",
+			Source: &harness.UserMessageSource{
+				Kind:        harness.MessageSourceTimeContext,
+				Form:        "snapshot",
+				SampledAtMs: 1765260000000,
+				Sections:    []harness.ContextSection{{Name: "time-context", Text: "\n\n<system-reminder>\nRuntime time context\n</system-reminder>\n\n"}},
+			},
+		},
 	}
 	for _, original := range cases {
 		encoded, err := encodeHarnessMessage(original)

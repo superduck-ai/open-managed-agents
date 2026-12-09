@@ -156,7 +156,7 @@ func TestParseClaudeToolIdentity(t *testing.T) {
 		t.Fatalf("identity = %+v", identity)
 	}
 
-	identity = parseClaudeToolIdentity("MultiEdit")
+	identity = parseClaudeToolIdentity("Edit")
 	if identity.Kind != "agent_toolset" || identity.ToolName != "edit" {
 		t.Fatalf("identity = %+v", identity)
 	}

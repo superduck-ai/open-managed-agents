@@ -43,6 +43,7 @@ type Worker struct {
 	workerID         string
 	pipeline         *cloudharness.StepPipeline
 	turnContinuation TurnContinuationHandler
+	clock            func() time.Time
 }
 
 func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Worker {
@@ -87,6 +88,18 @@ func (w *Worker) WithHistoryCache(cache *ConversationCache) *Worker {
 func (w *Worker) WithWorkerID(workerID string) *Worker {
 	w.workerID = workerID
 	return w
+}
+
+func (w *Worker) WithClock(clock func() time.Time) *Worker {
+	w.clock = clock
+	return w
+}
+
+func (w *Worker) now() time.Time {
+	if w != nil && w.clock != nil {
+		return w.clock()
+	}
+	return time.Now()
 }
 
 func (w *Worker) HistoryCache() *ConversationCache {
@@ -252,25 +265,9 @@ func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, tok
 		if err != nil {
 			return err
 		}
-		threadID := claim.Lease.Ref.EffectiveThreadUUID()
-		return stepClaimedTask(ctx, cloudharness.ClaimedTask{
-			Work: cloudharness.ToolWork{Calls: []cloudharness.ToolCall{{
-				ID: cloudharness.ToolCallID(tool.CallID), Name: tool.Name, Arguments: string(tool.Arguments),
-			}}},
-			DispatchTool: func(ctx context.Context, _ cloudharness.ToolWork) error {
-				return w.executeTool(ctx, claim, tool, token)
-			},
-		}, cloudharness.StepInput{Message: cloudharness.InputMessage{
-			GroupID: cloudharness.ThreadID(threadID), Content: cloudharness.ResumeThread{},
-		}})
+		return w.executeTool(ctx, claim, tool, token)
 	}
 	return w.executeTextTurn(ctx, claim, token, delivery)
-}
-
-func stepClaimedTask(ctx context.Context, task cloudharness.ClaimedTask, inputs ...cloudharness.StepInput) error {
-	system := cloudharness.NewClaimedAgentSystem(task)
-	_, err := system.Step(ctx, inputs, nil, nil)
-	return err
 }
 
 func (w *Worker) acknowledge(ctx context.Context, message jetstream.Msg, ref db.HarnessTurnRef, state string) error {

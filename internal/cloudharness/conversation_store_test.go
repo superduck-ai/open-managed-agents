@@ -22,52 +22,32 @@ func TestMemoryConversationHistoryBounds(t *testing.T) {
 	}
 }
 
-func TestMemoryConversationHistoryWithAncestors(t *testing.T) {
+func TestMemoryConversationSpawnedThreadIsIsolated(t *testing.T) {
 	ctx := t.Context()
 	var store ConversationStore = NewMemoryStore()
 	if err := store.EnsureRootThread(ctx, "root"); err != nil {
 		t.Fatal(err)
 	}
-	appendHistory(t, store, "root", "old", "included", "after-spawn")
-	for _, summary := range []CompactionSummary{{Summary: "visible", UpToOrder: 1}, {Summary: "past spawn", UpToOrder: 3}} {
-		if err := store.SaveCompactionSummary(ctx, "root", summary.Summary, summary.UpToOrder); err != nil {
-			t.Fatal(err)
-		}
-	}
-	child, err := store.SpawnThread(ctx, "root", "spawn-child", SpawnContext{InheritUpTo: new(int64(2))})
+	appendHistory(t, store, "root", "parent-only")
+	child, err := store.SpawnThread(ctx, "root", "spawn-child")
 	if err != nil {
 		t.Fatal(err)
 	}
-	appendHistory(t, store, child, "child")
-	history, compacted, prefix, err := store.LoadHistoryWithAncestors(ctx, child)
+	appendHistory(t, store, child, "child-first", "child-second")
+	if err := store.SaveCompactionSummary(ctx, child, "child summary", 1); err != nil {
+		t.Fatal(err)
+	}
+	history, compacted, err := store.LoadHistory(ctx, child)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []Message{summaryMessage("visible"), UserMessage{Text: "included"}, UserMessage{Text: "child"}}
-	if compacted != nil || prefix != 2 || !reflect.DeepEqual(history, want) {
-		t.Fatalf("history=%#v compacted=%v prefix=%d, want %#v with prefix 2", history, compacted, prefix, want)
+	want := []Message{summaryMessage("child summary"), UserMessage{Text: "child-second"}}
+	if compacted == nil || *compacted != 1 || !reflect.DeepEqual(history, want) {
+		t.Fatalf("history=%#v compacted=%v, want %#v with compacted=1", history, compacted, want)
 	}
-}
-
-func TestMemoryConversationFreshBoundary(t *testing.T) {
-	ctx := t.Context()
-	var store ConversationStore = NewMemoryStore()
-	appendHistory(t, store, "root", "hidden")
-	fresh, err := store.SpawnThread(ctx, "root", "spawn-fresh", SpawnContext{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	appendHistory(t, store, fresh, "fresh")
-	child, err := store.SpawnThread(ctx, fresh, "spawn-child", SpawnContext{InheritUpTo: new(int64(1))})
-	if err != nil {
-		t.Fatal(err)
-	}
-	history, compacted, prefix, err := store.LoadHistoryWithAncestors(ctx, child)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if compacted != nil || prefix != 1 || !reflect.DeepEqual(history, []Message{UserMessage{Text: "fresh"}}) {
-		t.Fatalf("history=%#v compacted=%v prefix=%d, want fresh parent history", history, compacted, prefix)
+	ancestors, err := store.GetAncestorChain(ctx, child)
+	if err != nil || !reflect.DeepEqual(ancestors, []Ancestor{{ThreadID: "root"}}) {
+		t.Fatalf("ancestors=%#v err=%v", ancestors, err)
 	}
 }
 

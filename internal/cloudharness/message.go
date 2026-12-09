@@ -15,7 +15,13 @@ const (
 	MessageSourceSkillInvocation      = "skill-invocation"
 	MessageSourceMCPInstructions      = "mcp-instructions"
 	MessageSourceCompactionCheckpoint = "compaction-checkpoint"
+	MessageSourceTimeContext          = "time-context"
 )
+
+type ContextSection struct {
+	Name string `json:"name"`
+	Text string `json:"text"`
+}
 
 type SkillCatalogEntry struct {
 	Name        string `json:"name"`
@@ -30,12 +36,15 @@ type MCPInstructionEntry struct {
 type UserMessageSource struct {
 	Kind            string                `json:"kind"`
 	Name            string                `json:"name,omitempty"`
+	Form            string                `json:"form,omitempty"`
+	SampledAtMs     int64                 `json:"sampled_at_ms,omitempty"`
 	Update          bool                  `json:"update,omitempty"`
 	Incomplete      bool                  `json:"incomplete,omitempty"`
 	CompactionID    string                `json:"compaction_id,omitempty"`
 	SourceCommandID string                `json:"source_command_id,omitempty"`
 	Entries         []SkillCatalogEntry   `json:"entries,omitempty"`
 	MCPServers      []MCPInstructionEntry `json:"mcp_servers,omitempty"`
+	Sections        []ContextSection      `json:"sections,omitempty"`
 }
 
 type UserContentBlock struct {

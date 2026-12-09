@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"slices"
 
 	"github.com/google/uuid"
@@ -151,13 +150,10 @@ func appendHarnessMessages(ctx context.Context, mapper HarnessConversationMapper
 	return order, nil
 }
 
-func (s *HarnessConversationStore) SpawnThread(ctx context.Context, parentThreadID harness.ThreadID, callID harness.ToolCallID, spawn harness.SpawnContext) (harness.ThreadID, error) {
-	if spawn.InheritUpTo != nil && *spawn.InheritUpTo < 0 {
-		return "", harness.ErrInvalidHistoryOrder
-	}
+func (s *HarnessConversationStore) SpawnThread(ctx context.Context, parentThreadID harness.ThreadID, callID harness.ToolCallID) (harness.ThreadID, error) {
 	child := harness.ThreadID(uuid.NewString())
 	err := s.write(ctx, func(mapper HarnessConversationMapper) error {
-		return insertSpawnedHarnessThread(ctx, mapper, s.key(child), string(parentThreadID), callID, spawn)
+		return insertSpawnedHarnessThread(ctx, mapper, s.key(child), string(parentThreadID), callID)
 	})
 	if err != nil {
 		return "", err
@@ -165,23 +161,15 @@ func (s *HarnessConversationStore) SpawnThread(ctx context.Context, parentThread
 	return child, nil
 }
 
-func insertSpawnedHarnessThread(ctx context.Context, mapper HarnessConversationMapper, child harnessThreadKey, parentUUID string, callID harness.ToolCallID, spawn harness.SpawnContext) error {
+func insertSpawnedHarnessThread(ctx context.Context, mapper HarnessConversationMapper, child harnessThreadKey, parentUUID string, callID harness.ToolCallID) error {
 	parent, err := mapper.LockThread(ctx, harnessThreadKey{Scope: child.Scope, UUID: parentUUID})
 	if err != nil {
 		return mapNoRows(err)
 	}
 	return mapper.InsertThread(ctx, child, harnessConversationThread{
 		RootThreadUUID: parent.RootThreadUUID, ParentThreadUUID: &parent.ThreadUUID,
-		SpawnMessageSeq: new(harnessSpawnOrder(spawn)), SpawnToolCallID: new(string(callID)),
-		Fresh: spawn.InheritUpTo == nil,
+		SpawnMessageSeq: new(int64(0)), SpawnToolCallID: new(string(callID)),
 	})
-}
-
-func harnessSpawnOrder(spawn harness.SpawnContext) int64 {
-	if spawn.InheritUpTo == nil {
-		return 0
-	}
-	return *spawn.InheritUpTo
 }
 
 func (s *harnessStore) thread(ctx context.Context, threadID harness.ThreadID) (harnessConversationThread, error) {
@@ -196,11 +184,6 @@ func (s *HarnessConversationStore) IsThreadClosed(ctx context.Context, threadID 
 
 func (s *HarnessConversationStore) CloseThread(ctx context.Context, threadID harness.ThreadID) error {
 	return s.write(ctx, func(mapper HarnessConversationMapper) error { return mapper.CloseThread(ctx, s.key(threadID)) })
-}
-
-func (s *HarnessConversationStore) IsFreshContextThread(ctx context.Context, threadID harness.ThreadID) (bool, error) {
-	row, err := s.thread(ctx, threadID)
-	return row.Fresh, err
 }
 
 func (s *HarnessConversationStore) GetThreadParentInfo(ctx context.Context, threadID harness.ThreadID) (*harness.ThreadParentInfo, error) {
@@ -221,11 +204,8 @@ func (s *HarnessConversationStore) GetAncestorChain(ctx context.Context, threadI
 		if row.ParentThreadUUID == nil {
 			break
 		}
-		if row.SpawnMessageSeq == nil {
-			return nil, fmt.Errorf("missing spawn order for thread %s", threadID)
-		}
 		threadID = harness.ThreadID(*row.ParentThreadUUID)
-		chain = append(chain, harness.Ancestor{ThreadID: threadID, UpToOrder: *row.SpawnMessageSeq})
+		chain = append(chain, harness.Ancestor{ThreadID: threadID})
 	}
 	slices.Reverse(chain)
 	return chain, nil
@@ -238,11 +218,6 @@ func (s *HarnessConversationStore) MarkThreadAsCompaction(ctx context.Context, t
 func (s *HarnessConversationStore) IsCompactionThread(ctx context.Context, threadID harness.ThreadID) (bool, error) {
 	row, err := s.thread(ctx, threadID)
 	return row.Compaction, err
-}
-
-func (s *HarnessConversationStore) GetThreadSpawnOrder(ctx context.Context, threadID harness.ThreadID) (*int64, error) {
-	row, err := s.thread(ctx, threadID)
-	return row.SpawnMessageSeq, err
 }
 
 func (s *HarnessConversationStore) SaveCompactionSummary(ctx context.Context, threadID harness.ThreadID, summary string, upToOrder int64) error {

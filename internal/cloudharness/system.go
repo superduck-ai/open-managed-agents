@@ -11,14 +11,6 @@ type ToolExecutor interface {
 	Execute(context.Context, ToolCall) ToolResult
 }
 
-type ClaimedTask struct {
-	Work          Work
-	ModelPolicy   ModelWork
-	CompleteModel func(context.Context) (ModelCompleted, error)
-	CommitModel   func(context.Context, Transition) error
-	DispatchTool  func(context.Context, ToolWork) error
-}
-
 type StepInput struct {
 	Message InputMessage
 	DedupID string
@@ -35,16 +27,11 @@ type AgentSystem struct {
 	model    Model
 	tools    ToolExecutor
 	sender   InputSender
-	task     *ClaimedTask
 	pipeline *StepPipeline
 }
 
 func NewAgentSystem(store *MemoryStore, model Model, tools ToolExecutor, sender InputSender) *AgentSystem {
 	return &AgentSystem{memory: store, model: model, tools: tools, sender: sender}
-}
-
-func NewClaimedAgentSystem(task ClaimedTask) *AgentSystem {
-	return &AgentSystem{task: &task}
 }
 
 func (s *AgentSystem) WithStepPipeline(pipeline *StepPipeline) *AgentSystem {
@@ -66,13 +53,7 @@ func (s *AgentSystem) Step(ctx context.Context, inputs []StepInput, observer Thr
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if s.task != nil && (len(inputs) == 0 || deferQueue != nil) {
-		return nil, fmt.Errorf("%w: expected claimed task inputs", ErrUnexpectedInput)
-	}
 	threads := s.groupStepInputs(inputs)
-	if s.task != nil && len(threads) != 1 {
-		return nil, fmt.Errorf("%w: claimed task inputs must belong to one thread", ErrUnexpectedInput)
-	}
 	if deferQueue != nil {
 		defer func() {
 			err = errors.Join(err, restoreDeferred(context.WithoutCancel(ctx), threads, deferQueue))

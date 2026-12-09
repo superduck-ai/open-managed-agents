@@ -97,47 +97,18 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		mcpResolved:     mcpResolved,
 		mcpInstructions: mcpInstructions,
 	})
-	preStep, err := pipeline.PrepareStep(stepCtx, cloudharness.PrepareStepInput{
-		ThreadID:                 threadID,
-		Provider:                 model.providerSlug(),
-		ModelID:                  model.id,
-		ContextWindow:            model.contextWindow,
-		ReservedCompletionTokens: model.maxOutputTokens,
-		PromptInput: cloudharness.PromptAssembleInput{
-			ThreadID: threadID,
-			ModelID:  model.id,
-			Tools:    toolStep,
+	_, committed, err := w.runModelStep(stepCtx, modelStepRequest{
+		pipeline: pipeline,
+		claim:    claim,
+		config:   model,
+		toolStep: toolStep,
+		tools:    available,
+		history:  history,
+		inputs:   inputs,
+		hasMessageID: func(checkCtx context.Context, id string) (bool, error) {
+			return loaded.HasMessageID(checkCtx, conversation, threadID, id)
 		},
-		Inputs:  inputs,
-		History: history,
 	})
-	if err != nil {
-		return err
-	}
-	history = preStep.History
-	var pendingInjected []codesessions.HarnessInjectedMessage
-	for _, item := range preStep.InjectedMessages {
-		present, err := loaded.HasMessageID(ctx, conversation, threadID, item.ID)
-		if err != nil {
-			return err
-		}
-		if !present {
-			history = append(history, item.Message)
-			pendingInjected = append(pendingInjected, codesessions.HarnessInjectedMessage{
-				ID:     item.ID,
-				Text:   item.Message.Text,
-				Source: item.Message.Source,
-			})
-		}
-	}
-	resolvedHistory, err := pipeline.ProjectHistory(stepCtx, cloudharness.HistoryProjectionInput{
-		ThreadID: threadID,
-		ModelID:  model.id,
-	}, history)
-	if err != nil {
-		return err
-	}
-	_, committed, err := w.runModelStreamWithPrompt(stepCtx, claim, model, preStep.Prompt, available, resolvedHistory, preStep.Inputs, pendingInjected)
 	if err != nil {
 		return err
 	}

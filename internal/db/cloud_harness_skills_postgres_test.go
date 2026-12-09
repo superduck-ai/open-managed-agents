@@ -71,7 +71,7 @@ func TestHarnessSkillInjectedMessagesAndHiddenResultPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	history, _, _, err := store.HarnessConversation(modelClaim.Lease).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	history, _, err := store.HarnessConversation(modelClaim.Lease).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
 	if err != nil || len(history) != 3 {
 		t.Fatalf("unexpected history after skill call: %#v, %v", history, err)
 	}

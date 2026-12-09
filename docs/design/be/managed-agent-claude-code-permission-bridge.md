@@ -172,7 +172,7 @@ agent toolset 的工具名需要归一化到 Managed Agents 配置使用的名�
 | Managed Agent name | Claude Code tool name examples |
 | ------------------ | ------------------------------ |
 | `bash`             | `Bash`                         |
-| `edit`             | `Edit`, `MultiEdit`            |
+| `edit`             | `Edit`                         |
 | `read`             | `Read`                         |
 | `write`            | `Write`                        |
 | `glob`             | `Glob`                         |

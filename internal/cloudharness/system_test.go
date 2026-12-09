@@ -34,98 +34,130 @@ func (f observerFunc) OnEvent(threadID ThreadID, event AgentEvent) {
 	f(threadID, event)
 }
 
-func TestClaimedStepStopsWhenModelCommitFails(t *testing.T) {
+func TestRunModelStepStopsWhenCommitFails(t *testing.T) {
 	commitErr := errors.New("lease revoked")
-	call := ToolCall{ID: "call", Name: "read", Arguments: "{}"}
-	system := NewClaimedAgentSystem(ClaimedTask{
-		Work: ModelWork{AutoExecuteTools: true},
-		CompleteModel: func(context.Context) (ModelCompleted, error) {
-			return ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{call}}}, nil
+	stopCalled := false
+	pipeline, err := NewExtensionBuilder().
+		UseTurnStopping("verify", 10, func(context.Context, TurnStoppingInput) (TurnStoppingDecision, error) {
+			stopCalled = true
+			return TurnStoppingDecision{}, nil
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pipeline.RunModelStep(t.Context(), ModelStepInput{
+		ThreadID:    "thread",
+		ModelPolicy: ModelWork{AutoExecuteTools: true},
+		History:     []Message{UserMessage{Text: "hi"}},
+	}, ModelStepHooks{
+		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
+			return ModelAttemptResult{Completed: ModelCompleted{Message: AssistantMessage{Text: "done"}}}, nil
 		},
-		CommitModel: func(context.Context, Transition) error { return commitErr },
-		DispatchTool: func(context.Context, ToolWork) error {
-			t.Error("dispatched a tool after a failed commit")
-			return nil
+		Commit: func(context.Context, ModelStepCommit) error {
+			return commitErr
 		},
 	})
-	_, err := system.Step(t.Context(), []StepInput{inputFor("thread", "", ResumeThread{})}, nil, nil)
-	if !errors.Is(err, commitErr) {
-		t.Fatalf("step error = %v", err)
+	if !errors.Is(err, commitErr) || stopCalled {
+		t.Fatalf("err=%v stopCalled=%t, want commitErr and stopCalled=false", err, stopCalled)
 	}
 }
 
-func TestClaimedStepCommitsModelBeforeSeparateToolTask(t *testing.T) {
-	call := ToolCall{ID: "call", Name: "read", Arguments: "{}"}
-	message := AssistantMessage{Calls: []ToolCall{call}}
-	var next Work
+func TestRunModelStepDeduplicatesInjectedMessagesAndRoutesTransitions(t *testing.T) {
+	call := ToolCall{ID: "call-1", Name: "read", Arguments: "{}"}
 	var execution []string
-	dispatch := func(_ context.Context, work ToolWork) error {
-		execution = append(execution, "dispatch")
-		if !slices.Equal(work.Calls, []ToolCall{call}) {
-			t.Errorf("dispatched calls = %+v, want %+v", work.Calls, []ToolCall{call})
-		}
-		return nil
+	var projectedCount int
+	pipeline, err := NewExtensionBuilder().
+		UsePreStep("inject", 10, func(ctx context.Context, req PreStepRequest, next PreStepNext) (PreStepDecision, error) {
+			decision, err := next(ctx, req)
+			if err != nil {
+				return decision, err
+			}
+			decision.InjectedMessages = append(decision.InjectedMessages,
+				InjectedMessage{ID: "already-persisted", Message: UserMessage{Text: "skip"}},
+				InjectedMessage{ID: "fresh-1", Message: UserMessage{Text: "keep"}},
+				InjectedMessage{ID: "fresh-1", Message: UserMessage{Text: "dup-in-step"}},
+			)
+			return decision, nil
+		}).
+		UseHistoryProjector("count", 10, func(_ context.Context, _ HistoryProjectionInput, history []Message) ([]Message, error) {
+			projectedCount = len(history)
+			return history, nil
+		}).
+		UseTurnStopping("check", 10, func(context.Context, TurnStoppingInput) (TurnStoppingDecision, error) {
+			execution = append(execution, "turn-stopping")
+			return TurnStoppingDecision{}, nil
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
 	}
-	model := NewClaimedAgentSystem(ClaimedTask{
+	outcome, err := pipeline.RunModelStep(t.Context(), ModelStepInput{
+		ThreadID:    "thread",
 		ModelPolicy: ModelWork{AutoExecuteTools: true},
-		CompleteModel: func(context.Context) (ModelCompleted, error) {
-			execution = append(execution, "model")
-			return ModelCompleted{Message: message}, nil
+		History:     []Message{UserMessage{Text: "read file"}},
+	}, ModelStepHooks{
+		HasMessageID: func(_ context.Context, id string) (bool, error) {
+			return id == "already-persisted", nil
 		},
-		CommitModel: func(_ context.Context, transition Transition) error {
+		OnModelStart: func(context.Context) error {
+			execution = append(execution, "start")
+			return nil
+		},
+		Attempt: func(_ context.Context, req ModelRequest) (ModelAttemptResult, error) {
+			execution = append(execution, "attempt")
+			if len(req.History) != 2 {
+				t.Errorf("attempt history len = %d, want 2", len(req.History))
+			}
+			return ModelAttemptResult{Completed: ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{call}}}}, nil
+		},
+		Commit: func(_ context.Context, commit ModelStepCommit) error {
 			execution = append(execution, "commit")
-			next = transition.Pending
-			if !reflect.DeepEqual(transition.Messages, []Message{message}) {
-				t.Errorf("committed messages = %+v", transition.Messages)
+			if len(commit.Injected) != 1 || commit.Injected[0].ID != "fresh-1" {
+				t.Errorf("committed injected = %+v, want [fresh-1]", commit.Injected)
+			}
+			if !reflect.DeepEqual(commit.Transition.Pending, ToolWork{Calls: []ToolCall{call}}) {
+				t.Errorf("pending = %#v", commit.Transition.Pending)
 			}
 			return nil
 		},
-		DispatchTool: dispatch,
 	})
-	user := inputFor("thread", "input", UserMessage{Text: "Read the file."})
-	if _, err := model.Step(t.Context(), []StepInput{user}, nil, nil); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
-	tool := NewClaimedAgentSystem(ClaimedTask{Work: next, DispatchTool: dispatch})
-	resume := inputFor("thread", "", ResumeThread{})
-	if _, err := tool.Step(t.Context(), []StepInput{resume}, nil, nil); err != nil {
-		t.Fatal(err)
+	if projectedCount != 2 || !slices.Equal(execution, []string{"start", "attempt", "commit"}) {
+		t.Fatalf("projected=%d execution=%v, want 2 and [start attempt commit]", projectedCount, execution)
 	}
-	if !slices.Equal(execution, []string{"model", "commit", "dispatch"}) {
-		t.Fatalf("execution order = %v", execution)
+	if !reflect.DeepEqual(outcome.Transition.Pending, ToolWork{Calls: []ToolCall{call}}) {
+		t.Fatalf("outcome pending = %#v", outcome.Transition.Pending)
 	}
 }
 
-func TestClaimedStepResumesFromMatchingToolResults(t *testing.T) {
-	first := ToolCall{ID: "first", Name: "read", Arguments: "{}"}
-	second := ToolCall{ID: "second", Name: "grep", Arguments: "{}"}
-	calls, commits := 0, 0
-	system := NewClaimedAgentSystem(ClaimedTask{
-		Work: ToolWork{Calls: []ToolCall{first, second}},
-		CompleteModel: func(context.Context) (ModelCompleted, error) {
-			calls++
-			return ModelCompleted{Message: AssistantMessage{Text: "done"}}, nil
-		},
-		CommitModel: func(context.Context, Transition) error {
-			commits++
+func TestRunModelStepRejectsBeforeModelStart(t *testing.T) {
+	started := false
+	pipeline, err := NewExtensionBuilder().
+		UsePreStep("reject", 10, func(context.Context, PreStepRequest, PreStepNext) (PreStepDecision, error) {
+			return PreStepDecision{Reject: true, RejectReason: "blocked"}, nil
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = pipeline.RunModelStep(t.Context(), ModelStepInput{
+		ThreadID: "thread",
+		History:  []Message{UserMessage{Text: "hi"}},
+	}, ModelStepHooks{
+		OnModelStart: func(context.Context) error {
+			started = true
 			return nil
 		},
+		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
+			started = true
+			return ModelAttemptResult{}, nil
+		},
 	})
-	for _, invalid := range [][]StepInput{
-		{inputFor("thread", "old:result", ToolResult{CallID: "old"})},
-		{inputFor("thread", "first:result", ToolResult{CallID: first.ID})},
-		{inputFor("thread", "dup-1", ToolResult{CallID: first.ID}), inputFor("thread", "dup-2", ToolResult{CallID: first.ID})},
-	} {
-		if _, err := system.Step(t.Context(), invalid, nil, nil); !errors.Is(err, ErrUnexpectedInput) || calls != 0 || commits != 0 {
-			t.Fatalf("invalid results %+v: model calls = %d, commits = %d, error = %v", invalid, calls, commits, err)
-		}
-	}
-	results := []StepInput{
-		inputFor("thread", "first:result", ToolResult{CallID: first.ID}),
-		inputFor("thread", "second:result", ToolResult{CallID: second.ID}),
-	}
-	if _, err := system.Step(t.Context(), results, nil, nil); err != nil || calls != 1 || commits != 1 {
-		t.Fatalf("current results: model calls = %d, commits = %d, error = %v", calls, commits, err)
+	if !errors.Is(err, ErrStepRejected) || started {
+		t.Fatalf("err=%v started=%t, want ErrStepRejected and started=false", err, started)
 	}
 }
 
@@ -447,7 +479,7 @@ func TestAgentSystemStoresInputMetadataOnRoot(t *testing.T) {
 	if err := store.EnsureRootThread(ctx, "root"); err != nil {
 		t.Fatal(err)
 	}
-	childID, err := store.SpawnThread(ctx, "root", "spawn", SpawnContext{})
+	childID, err := store.SpawnThread(ctx, "root", "spawn")
 	if err != nil {
 		t.Fatal(err)
 	}

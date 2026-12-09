@@ -85,6 +85,9 @@ func TestHarnessTurnQueueDispatchGateAndTerminalCleanupPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if claim.TurnNumber != 1 {
+		t.Fatalf("first claim TurnNumber = %d, want 1", claim.TurnNumber)
+	}
 	turn, found, err = store.FindHarnessTurn(ctx, first)
 	if err != nil || !found || turn.State != harnessTurnClaimed {
 		t.Fatalf("claim did not advance queue state: %q, %t, %v", turn.State, found, err)
@@ -112,6 +115,13 @@ func TestHarnessTurnQueueDispatchGateAndTerminalCleanupPostgres(t *testing.T) {
 	nextPending, err := store.ListDispatchableHarnessTurns(ctx, 64)
 	if err != nil || len(nextPending) != 1 || nextPending[0].Ref != second {
 		t.Fatalf("second turn did not become dispatchable after first turn completed: %+v, %v", nextPending, err)
+	}
+	secondClaim, err := store.ClaimHarnessTurn(ctx, second, HarnessTurnDelivery{}, "claimed-second", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secondClaim.TurnNumber != 2 {
+		t.Fatalf("second claim TurnNumber = %d, want 2", secondClaim.TurnNumber)
 	}
 }
 

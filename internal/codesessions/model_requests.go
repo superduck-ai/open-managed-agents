@@ -485,6 +485,15 @@ func validateHarnessInjectedMessages(messages []harness.MessageWithID) error {
 					return fmt.Errorf("%w: invalid injected mcp instruction entry", ErrProtocol)
 				}
 			}
+		case harness.MessageSourceTimeContext:
+			if user.Source.Form != "snapshot" || user.Source.SampledAtMs <= 0 || len(user.Source.Sections) == 0 {
+				return fmt.Errorf("%w: invalid injected time context metadata", ErrProtocol)
+			}
+			for _, section := range user.Source.Sections {
+				if section.Name == "" || section.Text == "" {
+					return fmt.Errorf("%w: invalid injected time context section", ErrProtocol)
+				}
+			}
 		default:
 			return fmt.Errorf("%w: unsupported injected message source", ErrProtocol)
 		}

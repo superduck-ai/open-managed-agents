@@ -264,7 +264,7 @@ func managedAgentToolName(claudeToolName string) string {
 		return "ask_user_question"
 	case "bash":
 		return "bash"
-	case "edit", "multiedit":
+	case "edit":
 		return "edit"
 	case "read":
 		return "read"

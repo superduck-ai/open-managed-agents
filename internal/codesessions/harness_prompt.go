@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 	"text/template"
-	"time"
 	"unicode"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -132,12 +131,6 @@ func snapshotModelEffort(raw json.RawMessage) (string, bool, error) {
 		return "", false, err
 	}
 	return effortObject.Type, model.ID != "" || effortObject.Type != "", nil
-}
-
-func HarnessTimeReminder(now time.Time) (string, error) {
-	beijing := now.In(time.FixedZone("Asia/Shanghai", 8*60*60))
-	data := struct{ Timestamp string }{Timestamp: beijing.Format(time.RFC3339) + "[" + beijing.Location().String() + "]"}
-	return renderHarnessPrompt("harness_time_reminder.md.tpl", data)
 }
 
 func HarnessSummaryPrompt() (string, error) {

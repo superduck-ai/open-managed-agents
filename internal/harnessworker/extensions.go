@@ -2,11 +2,11 @@ package harnessworker
 
 import (
 	"context"
-	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/promptctx"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -68,7 +68,26 @@ func (w *Worker) defaultExtensions() []cloudharness.Extension {
 			}
 			return scope.model.prompt, nil
 		}),
-		promptctx.NewTimeContextExtension(time.Now, codesessions.HarnessTimeReminder),
+		timecontext.NewOMAExtension(timecontext.Config{
+			TimeZone: timecontext.DefaultTimeZone,
+			Now:      w.now,
+			ResolveStep: func(ctx context.Context, req cloudharness.PreStepRequest) timecontext.StepMetadata {
+				scope, ok := stepScopeFromContext(ctx)
+				if !ok {
+					return timecontext.StepMetadata{}
+				}
+				meta := timecontext.StepMetadata{
+					Turn:                scope.claim.TurnNumber,
+					Step:                scope.claim.StepNumber,
+					Now:                 scope.claim.Watermark.ServerNow,
+					PreviousMessageTime: scope.claim.Watermark.LatestMessageAt,
+				}
+				if baseID := skillInjectionBaseID(scope.claim, req.Inputs); baseID != "" {
+					meta.MessageID = baseID + ":time-context"
+				}
+				return meta
+			},
+		}),
 		promptctx.NewPreStepInjectorExtension(skillsExtensionName, skillsPreStepPriority, func(ctx context.Context, req cloudharness.PreStepRequest) ([]cloudharness.InjectedMessage, error) {
 			scope, ok := stepScopeFromContext(ctx)
 			if !ok || w == nil {

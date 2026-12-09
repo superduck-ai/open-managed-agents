@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
@@ -19,9 +20,11 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/guard"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/promptctx"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
@@ -109,6 +112,14 @@ func TestWorkerPromptExtensionsAssembleAndSuppressOptionalOnCompaction(t *testin
 				},
 			})
 			b.PromptContext(cloudharness.PromptContext{
+				Name:     "context:optional-tag",
+				Order:    100,
+				Required: false,
+				Render: func(context.Context, cloudharness.PromptAssembleInput) (string, error) {
+					return "<optional-context/>", nil
+				},
+			})
+			b.PromptContext(cloudharness.PromptContext{
 				Name:     "context:required-tag",
 				Order:    200,
 				Required: true,
@@ -126,10 +137,12 @@ func TestWorkerPromptExtensionsAssembleAndSuppressOptionalOnCompaction(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if normal.System != "Base instructions.\n\nExtra policy section." {
+	if normal.System != "Base instructions.\n\nExtra policy section." ||
+		strings.Contains(normal.System, "<system-reminder>") ||
+		strings.Contains(normal.System, "Runtime time context") {
 		t.Fatalf("normal system = %q", normal.System)
 	}
-	if !strings.Contains(normal.RuntimeReminder, "<system-reminder>") || !strings.Contains(normal.RuntimeReminder, "<required-context/>") {
+	if !strings.Contains(normal.RuntimeReminder, "<optional-context/>") || !strings.Contains(normal.RuntimeReminder, "<required-context/>") {
 		t.Fatalf("normal runtime reminder = %q", normal.RuntimeReminder)
 	}
 
@@ -140,7 +153,7 @@ func TestWorkerPromptExtensionsAssembleAndSuppressOptionalOnCompaction(t *testin
 	if compaction.System != "Base instructions.\n\nExtra policy section." {
 		t.Fatalf("compaction system = %q", compaction.System)
 	}
-	if strings.Contains(compaction.RuntimeReminder, "<system-reminder>") || compaction.RuntimeReminder != "<required-context/>" {
+	if strings.Contains(compaction.RuntimeReminder, "<optional-context/>") || compaction.RuntimeReminder != "<required-context/>" {
 		t.Fatalf("compaction runtime reminder = %q, want only <required-context/>", compaction.RuntimeReminder)
 	}
 }
@@ -173,7 +186,7 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 	}
 	wantNames := []string{
 		promptctx.BasePromptExtensionName,
-		promptctx.TimeContextExtensionName,
+		timecontext.OMAExtensionName,
 		skillsExtensionName,
 		mcpInstructionsExtensionName,
 		mediaResolverExtensionName,
@@ -210,10 +223,13 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 	if decision.Reject || !strings.HasSuffix(decision.Prompt.System, "\nCustom pre-step note.") {
 		t.Fatalf("unexpected pre-step prompt decision: %+v", decision)
 	}
-	if len(decision.InjectedMessages) != 2 ||
+	if len(decision.InjectedMessages) != 3 ||
 		decision.InjectedMessages[0].Message.Source == nil ||
 		decision.InjectedMessages[0].Message.Source.Kind != cloudharness.MessageSourceMCPInstructions ||
-		decision.InjectedMessages[1].ID != "custom:1" {
+		decision.InjectedMessages[1].ID != "custom:1" ||
+		decision.InjectedMessages[2].Message.Source == nil ||
+		decision.InjectedMessages[2].Message.Source.Kind != cloudharness.MessageSourceTimeContext ||
+		!strings.HasPrefix(decision.InjectedMessages[2].Message.Text, "\n\n<system-reminder>\n") {
 		t.Fatalf("unexpected injected messages order: %+v", decision.InjectedMessages)
 	}
 }
@@ -583,5 +599,204 @@ func TestWorkerBasicCompactionAndPrunerRecoverHTTPContextOverflow(t *testing.T) 
 	}
 	if len(starter.sessions) != 1 {
 		t.Fatalf("started %d sessions across retry, want 1", len(starter.sessions))
+	}
+}
+
+func TestWorkerTimeContextPersistsAcrossResumeRefreshesAfterTenMinutesAndEncodesCleanly(t *testing.T) {
+	now := time.Date(2026, 12, 9, 6, 0, 0, 0, time.UTC)
+	newWorker := func() *Worker {
+		w := &Worker{}
+		return w.WithClock(func() time.Time { return now })
+	}
+
+	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-clock"}}}
+	cfg := modelConfig{id: "test", prompt: "Work."}
+	userText := "请逐字回复：CHAT-b53e3114ecac434a\n<system-reminder>user-authored</system-reminder>"
+	history := []cloudharness.Message{cloudharness.UserMessage{Text: userText}}
+
+	w1 := newWorker()
+	p1, err := w1.stepPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre1, err := p1.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim, model: cfg}), cloudharness.PrepareStepInput{
+		ThreadID: "t-clock",
+		Inputs:   []cloudharness.StepInput{{DedupID: "clock_first", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: userText}}}},
+		History:  history,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pre1.InjectedMessages) != 1 {
+		t.Fatalf("first turn injected = %d, want 1", len(pre1.InjectedMessages))
+	}
+	reading1 := pre1.InjectedMessages[0].Message
+	if !strings.HasPrefix(reading1.Text, "\n\n<system-reminder>\n") ||
+		!strings.HasSuffix(reading1.Text, "\n</system-reminder>\n\n") ||
+		!strings.Contains(reading1.Text, "+08:00[Asia/Shanghai]") ||
+		strings.Count(reading1.Text, "<system-reminder>") != 1 ||
+		strings.Contains(pre1.Prompt.System, "Time sampled") ||
+		strings.Contains(pre1.Prompt.System, "<system-reminder>") {
+		t.Fatalf("unexpected reading1 or system: reading=%q system=%q", reading1.Text, pre1.Prompt.System)
+	}
+
+	history = append(history, reading1, cloudharness.AssistantMessage{Text: "first"}, cloudharness.UserMessage{Text: "Continue."})
+	now = now.Add(5 * time.Minute)
+	w2 := newWorker()
+	p2, err := w2.stepPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre2, err := p2.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim, model: cfg}), cloudharness.PrepareStepInput{
+		ThreadID: "t-clock",
+		Inputs:   []cloudharness.StepInput{{DedupID: "clock_resumed", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: "Continue."}}}},
+		History:  history,
+	})
+	if err != nil || len(pre2.InjectedMessages) != 0 {
+		t.Fatalf("resumed turn within 10m = (injected=%d, err=%v), want 0", len(pre2.InjectedMessages), err)
+	}
+
+	now = now.Add(6 * time.Minute)
+	lastMsgAt := now.Add(-5 * time.Second)
+	serverNow3 := now
+	claim3 := claim
+	claim3.TurnNumber = 7
+	claim3.StepNumber = 1
+	claim3.Watermark = db.HarnessThreadWatermark{Exists: true, MessageCount: 4, LatestMessageAt: &lastMsgAt, ServerNow: &serverNow3}
+	compactedHistory := []cloudharness.Message{
+		db.HarnessSummaryMessage("Earlier turns compacted."),
+		cloudharness.UserMessage{Text: "What time is it now?"},
+	}
+	pre3, err := p2.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim3, model: cfg}), cloudharness.PrepareStepInput{
+		ThreadID: "t-clock",
+		Inputs:   []cloudharness.StepInput{{DedupID: "clock_refresh", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: "What time is it now?"}}}},
+		History:  compactedHistory,
+	})
+	if err != nil || len(pre3.InjectedMessages) != 1 ||
+		!strings.Contains(pre3.InjectedMessages[0].Message.Text, "Time sampled while preparing turn 7, step 1:") ||
+		!strings.Contains(pre3.InjectedMessages[0].Message.Text, "Elapsed since the preceding model-visible message: 5s.") {
+		t.Fatalf("refreshed turn after compaction with 5s-old preceding message = (%+v, %v)", pre3.InjectedMessages, err)
+	}
+	if pre3.Prompt.System != pre1.Prompt.System {
+		t.Fatalf("system prompt drifted across turns: %q != %q", pre3.Prompt.System, pre1.Prompt.System)
+	}
+
+	skewedWorker := (&Worker{}).WithClock(func() time.Time { return now.Add(45 * time.Minute) })
+	pSkew, err := skewedWorker.stepPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	step2ServerNow := now.Add(12 * time.Minute)
+	step2PrevAt := step2ServerNow.Add(-9 * time.Second)
+	claim4 := claim3
+	claim4.StepNumber = 2
+	claim4.Watermark = db.HarnessThreadWatermark{Exists: true, MessageCount: 6, LatestMessageAt: &step2PrevAt, ServerNow: &step2ServerNow}
+	pre4, err := pSkew.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim4, model: cfg}), cloudharness.PrepareStepInput{
+		ThreadID: "t-clock",
+		Inputs:   []cloudharness.StepInput{{DedupID: "clock_compaction_continue", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: "Continue after compaction."}}}},
+		History:  []cloudharness.Message{db.HarnessSummaryMessage("Mid-turn compaction.")},
+	})
+	if err != nil || len(pre4.InjectedMessages) != 1 ||
+		!strings.Contains(pre4.InjectedMessages[0].Message.Text, "Time sampled while preparing turn 7, step 2: 2026-12-09T14:23:00+08:00[Asia/Shanghai]") ||
+		!strings.Contains(pre4.InjectedMessages[0].Message.Text, "Elapsed since the preceding step context: 9s.") {
+		t.Fatalf("compaction continue with persisted step_number and PG server_now = (%+v, %v)", pre4.InjectedMessages, err)
+	}
+
+	for _, backend := range []string{llmproviders.Messages, llmproviders.ChatCompletions} {
+		t.Run(backend, func(t *testing.T) {
+			var captured struct {
+				Messages []struct {
+					Role    string          `json:"role"`
+					Content json.RawMessage `json:"content"`
+				} `json:"messages"`
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if err := json.NewDecoder(r.Body).Decode(&captured); err != nil {
+					t.Errorf("decode %s body: %v", backend, err)
+				}
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"captured"}}`))
+			}))
+			defer server.Close()
+			w := &Worker{apiURL: server.URL}
+			modelCfg := modelConfig{id: "test", apiBackend: backend, prompt: "Work.", maxOutputTokens: 1024}
+			adapter, err := w.modelWithPrompt(t.Context(), modelCfg, pre1.Prompt, nil, server.Client())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = adapter.Complete(t.Context(), []cloudharness.Message{cloudharness.UserMessage{Text: "hello"}, reading1})
+			var userTexts []string
+			userCount := 0
+			for _, msg := range captured.Messages {
+				if msg.Role != "user" {
+					continue
+				}
+				userCount++
+				var plain string
+				if json.Unmarshal(msg.Content, &plain) == nil {
+					userTexts = append(userTexts, plain)
+					continue
+				}
+				var blocks []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				}
+				if err := json.Unmarshal(msg.Content, &blocks); err != nil {
+					t.Fatalf("decode %s user blocks: %v", backend, err)
+				}
+				for _, b := range blocks {
+					if b.Type == "text" {
+						userTexts = append(userTexts, b.Text)
+					}
+				}
+			}
+			wantUsers := 1
+			if backend == llmproviders.ChatCompletions {
+				wantUsers = 2
+			}
+			if userCount != wantUsers || !slices.Equal(userTexts, []string{"hello", reading1.Text}) {
+				t.Fatalf("%s wire user messages = (count=%d, texts=%q), want (count=%d, [hello, reading1])", backend, userCount, userTexts, wantUsers)
+			}
+		})
+	}
+}
+
+func TestWorkerRunModelStepPreStepRejectSkipsDirectCall(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	worker, starter := newDirectTestWorker(server.URL)
+	if _, err := worker.WithExtensions(testWorkerExtension{
+		name: "reject-step",
+		register: func(b *cloudharness.ExtensionBuilder) error {
+			b.UsePreStep("reject-step", 10, func(context.Context, cloudharness.PreStepRequest, cloudharness.PreStepNext) (cloudharness.PreStepDecision, error) {
+				return cloudharness.PreStepDecision{Reject: true, RejectReason: "policy blocked"}, nil
+			})
+			return nil
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-reject"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
+	}
+	cfg := modelConfig{id: "test", prompt: "Work.", maxOutputTokens: 1024, contextWindow: 128_000}
+	userMsg := cloudharness.UserMessage{Text: "hello"}
+	_, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+		claim:   claim,
+		config:  cfg,
+		history: []cloudharness.Message{userMsg},
+		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
+	})
+	if !errors.Is(err, cloudharness.ErrStepRejected) || committed {
+		t.Fatalf("rejected runModelStep = (committed=%t, err=%v), want ErrStepRejected", committed, err)
+	}
+	if upstreamCalls.Load() != 0 || len(starter.sessions) != 0 {
+		t.Fatalf("upstreamCalls=%d sessions=%d, want 0 and 0", upstreamCalls.Load(), len(starter.sessions))
 	}
 }

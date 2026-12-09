@@ -13,9 +13,7 @@ type memoryThread struct {
 	messages   []MessageWithID
 	exists     bool
 	parent     *ThreadParentInfo
-	spawnOrder int64
 	closed     bool
-	fresh      bool
 	compaction bool
 	summaries  []CompactionSummary
 	values     memoryState

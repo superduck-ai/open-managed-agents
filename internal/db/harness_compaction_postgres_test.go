@@ -99,7 +99,7 @@ func TestHarnessCompactionAfterFinalTextPostgres(t *testing.T) {
 	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != "completed" {
 		t.Fatalf("final turn state = %q, %v", state, err)
 	}
-	history, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	history, cutoff, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
 	if err != nil || cutoff == nil || *cutoff != 2 || len(history) != 1 {
 		t.Fatalf("post-compaction history = %#v cutoff=%v err=%v", history, cutoff, err)
 	}
@@ -133,7 +133,7 @@ func TestHarnessCompactionAfterToolBatchAndContinuePostgres(t *testing.T) {
 	}
 
 	compactionClaim := claimNextHarnessTask(t, store, ref, HarnessCompactionTask)
-	preHistory, _, _, err := store.HarnessConversation(compactionClaim.Lease).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	preHistory, _, err := store.HarnessConversation(compactionClaim.Lease).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
 	if err != nil || len(preHistory) != 3 {
 		t.Fatalf("expected closed tool result before compaction, got %#v (%v)", preHistory, err)
 	}
@@ -170,7 +170,7 @@ func TestHarnessCompactionAfterToolBatchAndContinuePostgres(t *testing.T) {
 	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != "completed" {
 		t.Fatalf("turn state after continuation = %q, %v", state, err)
 	}
-	postHistory, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	postHistory, cutoff, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
 	if err != nil || cutoff == nil || *cutoff != 3 || len(postHistory) != 3 {
 		t.Fatalf("post-continuation history = %#v cutoff=%v err=%v", postHistory, cutoff, err)
 	}
@@ -234,7 +234,7 @@ func TestHarnessSubagentCompactionPreservesReportPostgres(t *testing.T) {
 	if parentResume.Subagent != nil {
 		t.Fatalf("parent did not resume after child compaction: %+v", parentResume.Subagent)
 	}
-	childHistory, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(child.Subagent.UUID))
+	childHistory, cutoff, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(child.Subagent.UUID))
 	if err != nil || cutoff == nil || *cutoff != 2 || len(childHistory) != 1 {
 		t.Fatalf("child history after compaction = %#v cutoff=%v err=%v", childHistory, cutoff, err)
 	}
@@ -275,7 +275,7 @@ func TestHarnessCompactionRetriesExhaustedFailsTurnPostgres(t *testing.T) {
 	if slices.ContainsFunc(lastEvents, func(e SessionEvent) bool { return e.EventType == "agent.thread_context_compacted" }) {
 		t.Fatalf("failed compaction emitted compacted event: %+v", lastEvents)
 	}
-	history, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	history, cutoff, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
 	if err != nil || cutoff != nil || len(history) != 2 {
 		t.Fatalf("failed compaction corrupted history = %#v cutoff=%v err=%v", history, cutoff, err)
 	}
@@ -312,7 +312,7 @@ func TestHarnessCompactionInterruptDoesNotPersistSummaryPostgres(t *testing.T) {
 	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != HarnessInterrupted {
 		t.Fatalf("interrupted compaction state = %q, %v", state, err)
 	}
-	history, cutoff, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistoryWithAncestors(ctx, harness.ThreadID(ref.SessionUUID))
+	history, cutoff, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
 	if err != nil || cutoff != nil || len(history) != 2 {
 		t.Fatalf("interrupted compaction altered history = %#v cutoff=%v err=%v", history, cutoff, err)
 	}

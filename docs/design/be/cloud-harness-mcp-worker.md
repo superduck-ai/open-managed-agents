@@ -94,7 +94,7 @@ Cloud Harness 模式下，Runtime Worker 的 `harness_thread_state` 模型租约
 - `GET .../mcp-tools` 同步返回 `server_instructions`（仅包含 `status = 'ready'`、过滤后至少保留 1 个允许工具且 `instructions` 非空的服务器，按 `server_name` 排序）。`oma-harness-worker` 不重写 System Prompt（保护 Prompt Cache），而是对齐 Skill Catalog 的受控增量注入机制（`UserMessageSource.Kind = "mcp-instructions"`）：
   - 对比历史可见的最近一次 `mcp-instructions` 快照与本次就绪集合，无变化时不注入任何消息；
   - 新增、重连后内容变更或断开/失效撤回时，追加一条 `<system-reminder>` 持久化消息：对变更/撤回的服务器输出 `The earlier instructions supplied by MCP server "<name>" no longer apply.`，对新增/变更的服务器以字面量 `### MCP server: <name>` 分节注入（中和 `<system-reminder>` 标签，保留 `{{...}}` 字面量并声明低信任边界）；
-  - Compaction 后旧注入移出可见窗口时自动重新注入当前活跃集合；`fresh_context = false` 子线程若不具备父线程的某 MCP Server，也会自动注入对应撤销声明。
+  - Compaction 后旧注入移出可见窗口时自动重新注入当前活跃集合；若某 MCP Server 从活跃集合移除，也会自动注入对应撤销声明。
 - 网关在模型完成事务中按 `mcp_toolset` 权限策略（默认 `always_ask`，支持 `always_allow` / `always_ask` / `auto` 映射为 `ask` / `deny`）评估每个调用：
   - 公开事件写入 `agent.mcp_tool_use`（携带 `mcp_server_name`、裸工具名 `name` 与 `evaluated_permission`）；MCP 工具计入单回合 `HarnessMaxToolCalls = 16` 上限。
   - 评估为 `ask` 的 MCP 工具与沙箱工具一致进入 `dispatch_state = 'pending_approval'` 并触发 `requires_action`（子线程同样支持跨线程审批副本与 `user.tool_confirmation(tool_use_id)` 路由）。

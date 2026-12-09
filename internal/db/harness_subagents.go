@@ -18,10 +18,9 @@ import (
 )
 
 type HarnessDelegation struct {
-	ThreadID       string
-	AgentSnapshot  json.RawMessage
-	Prompt         string
-	InheritContext bool
+	ThreadID      string
+	AgentSnapshot json.RawMessage
+	Prompt        string
 }
 
 func (d *DB) HarnessSubagent(ctx context.Context, lease HarnessTurnLease) (*SessionThread, error) {
@@ -189,30 +188,10 @@ func resolveHarnessDelegationThread(ctx context.Context, executor yourbatis.Exec
 		return SessionThread{}, err
 	}
 	key := harnessThreadKey{Scope: lease.Ref.conversationScope(), UUID: child.UUID}
-	spawn, err := harnessDelegationSpawnContext(ctx, executor, lease.Ref, tool, delegation.InheritContext)
-	if err != nil {
-		return SessionThread{}, err
-	}
-	if err := insertSpawnedHarnessThread(ctx, conversation, key, session.UUID, harness.ToolCallID(tool.CallID), spawn); err != nil {
+	if err := insertSpawnedHarnessThread(ctx, conversation, key, session.UUID, harness.ToolCallID(tool.CallID)); err != nil {
 		return SessionThread{}, err
 	}
 	return child, nil
-}
-
-func harnessDelegationSpawnContext(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, tool HarnessTool, inherit bool) (harness.SpawnContext, error) {
-	var spawn harness.SpawnContext
-	if !inherit {
-		return spawn, nil
-	}
-	state, err := lockHarnessThreadState(ctx, executor, harnessRootKey(ref))
-	if err != nil {
-		return spawn, err
-	}
-	if state.MessageCount == 0 || tool.Result != nil {
-		return spawn, ErrInvalidState
-	}
-	spawn.InheritUpTo = new(state.MessageCount - 1)
-	return spawn, nil
 }
 
 func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, completion *HarnessModelCompletion) ([]SessionEvent, error) {

@@ -64,7 +64,7 @@ func TestHarnessConversationStorePostgres(t *testing.T) {
 	if summary, err := other.LoadLatestCompactionSummaryUpTo(ctx, root, nil); err != nil || summary != nil {
 		t.Fatalf("tenant scope leaked compaction summary: %+v, %v", summary, err)
 	}
-	child, err := store.SpawnThread(ctx, root, "spawn", harness.SpawnContext{InheritUpTo: new(int64(1))})
+	child, err := store.SpawnThread(ctx, root, "spawn")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,20 +72,20 @@ func TestHarnessConversationStorePostgres(t *testing.T) {
 	if err := store.AppendMessages(ctx, child, []harness.MessageWithID{{ID: "child", Message: leaf}}); err != nil {
 		t.Fatal(err)
 	}
-	history, cutoff, prefix, err := store.LoadHistoryWithAncestors(ctx, child)
-	if err != nil || cutoff != nil || prefix != 1 || !reflect.DeepEqual(history, []harness.Message{harnessSummaryMessage("prefix"), leaf}) {
-		t.Fatalf("ancestor history = %+v, %v, %d, %v", history, cutoff, prefix, err)
+	history, cutoff, err := store.LoadHistory(ctx, child)
+	if err != nil || cutoff != nil || !reflect.DeepEqual(history, []harness.Message{leaf}) {
+		t.Fatalf("child isolated history = %+v, %v, %v", history, cutoff, err)
 	}
 	info, err := store.GetThreadParentInfo(ctx, child)
 	if err != nil || info == nil || info.ThreadID != root || info.ToolCallID != "spawn" {
 		t.Fatalf("parent identity = %+v, %v", info, err)
 	}
-	fresh, err := store.SpawnThread(ctx, child, "fresh", harness.SpawnContext{})
+	nested, err := store.SpawnThread(ctx, child, "nested")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _, prefix, err := store.LoadHistoryWithAncestors(ctx, fresh); err != nil || len(got) != 0 || prefix != 0 {
-		t.Fatalf("fresh thread inherited messages: %v, %d, %v", got, prefix, err)
+	if got, _, err := store.LoadHistory(ctx, nested); err != nil || len(got) != 0 {
+		t.Fatalf("spawned thread inherited messages: %v, %v", got, err)
 	}
 }
 
@@ -103,8 +103,8 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claim.Session.UUID != first.SessionUUID || !claim.Watermark.Exists || claim.Watermark.MessageCount != 0 || claim.Watermark.LatestSummaryAt != 0 {
-		t.Fatalf("initial claim session/watermark mismatch: session=%q wm=%+v", claim.Session.UUID, claim.Watermark)
+	if claim.Session.UUID != first.SessionUUID || claim.TurnNumber != 1 || !claim.Watermark.Exists || claim.Watermark.MessageCount != 0 || claim.Watermark.LatestSummaryAt != 0 || claim.Watermark.LatestMessageAt != nil {
+		t.Fatalf("initial claim session/watermark mismatch: session=%q turn=%d wm=%+v", claim.Session.UUID, claim.TurnNumber, claim.Watermark)
 	}
 
 	conv = store.HarnessConversation(claim.Lease)
@@ -120,7 +120,7 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 	}
 
 	wmAfter, err := conv.LoadWatermark(ctx, root)
-	if err != nil || !wmAfter.Exists || wmAfter.MessageCount != 3 || wmAfter.LatestSummaryAt != 2 || wmAfter.LatestSummaryDigest != HarnessSummaryDigest("compacted u1..a1") {
+	if err != nil || !wmAfter.Exists || wmAfter.MessageCount != 3 || wmAfter.LatestSummaryAt != 2 || wmAfter.LatestSummaryDigest != HarnessSummaryDigest("compacted u1..a1") || wmAfter.LatestMessageAt == nil {
 		t.Fatalf("watermark after append+compact = %+v, %v", wmAfter, err)
 	}
 
@@ -142,14 +142,13 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 		t.Fatalf("sequenced range delta = %+v, %v", delta, err)
 	}
 
-	child, err := conv.SpawnThread(ctx, root, "delegation-1", harness.SpawnContext{InheritUpTo: &upTo})
+	child, err := conv.SpawnThread(ctx, root, "delegation-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ancestors, err := conv.LoadAncestorPrefix(ctx, child)
-	wantAncestors := []harness.Message{HarnessSummaryMessage("compacted u1..a1"), harness.UserMessage{Text: "turn 2"}}
-	if err != nil || !reflect.DeepEqual(ancestors, wantAncestors) {
-		t.Fatalf("ancestor prefix = %+v, want %+v, err=%v", ancestors, wantAncestors, err)
+	childHistory, _, err := conv.LoadHistory(ctx, child)
+	if err != nil || len(childHistory) != 0 {
+		t.Fatalf("spawned child history = %+v, want empty, err=%v", childHistory, err)
 	}
 
 	time.Sleep(180 * time.Millisecond)
@@ -157,8 +156,8 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reclaim.Session.UUID != first.SessionUUID || !reclaim.Watermark.Exists || reclaim.Watermark.MessageCount != 3 || reclaim.Watermark.LatestSummaryAt != 2 {
-		t.Fatalf("reclaim did not carry populated session + watermark: session=%q wm=%+v", reclaim.Session.UUID, reclaim.Watermark)
+	if reclaim.Session.UUID != first.SessionUUID || reclaim.TurnNumber != 1 || !reclaim.Watermark.Exists || reclaim.Watermark.MessageCount != 3 || reclaim.Watermark.LatestSummaryAt != 2 || reclaim.Watermark.LatestMessageAt == nil || !reclaim.Watermark.LatestMessageAt.Equal(*wmAfter.LatestMessageAt) {
+		t.Fatalf("reclaim did not carry populated session + watermark: session=%q turn=%d wm=%+v", reclaim.Session.UUID, reclaim.TurnNumber, reclaim.Watermark)
 	}
 
 	batch, count, err := store.LoadHarnessToolContinuation(ctx, reclaim.Lease.Ref, uuid.NewString())
@@ -327,10 +326,10 @@ func TestHarnessConversationThreadAndSummaryMigrationPostgres(t *testing.T) {
 	if err != nil || info == nil || info.ThreadID != root || info.ToolCallID != "spawn" {
 		t.Fatalf("parent after migration = %+v, %v", info, err)
 	}
-	history, _, prefix, err := store.LoadHistoryWithAncestors(ctx, child)
-	want := []harness.Message{harnessSummaryMessage("prefix"), harness.UserMessage{Text: "leaf"}}
-	if err != nil || prefix != 1 || !reflect.DeepEqual(history, want) {
-		t.Fatalf("ancestor history after migration = %+v, %d, %v", history, prefix, err)
+	history, _, err := store.LoadHistory(ctx, child)
+	want := []harness.Message{harness.UserMessage{Text: "leaf"}}
+	if err != nil || !reflect.DeepEqual(history, want) {
+		t.Fatalf("child history after migration = %+v, %v", history, err)
 	}
 
 	if _, err := migrations.DownTo(ctx, 170); err != nil {

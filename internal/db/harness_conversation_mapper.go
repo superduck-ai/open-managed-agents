@@ -1,6 +1,9 @@
 package db
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 //go:generate go tool sqlmapgen -dir $PWD -mapper HarnessConversationMapper -sql ./harness_conversation_mapper.xml -out ./harness_conversation_mapper.sqlmap.gen.go -dialect postgres
 
@@ -23,7 +26,6 @@ type harnessConversationThread struct {
 	SpawnToolCallID  *string `db:"spawn_tool_call_id"`
 	Closed           bool    `db:"closed"`
 	Compaction       bool    `db:"is_compaction"`
-	Fresh            bool    `db:"fresh_context"`
 	MessageCount     int64   `db:"message_count"`
 }
 
@@ -33,11 +35,12 @@ type harnessSummaryRow struct {
 }
 
 type harnessWatermarkRow struct {
-	Fresh               bool   `db:"fresh_context"`
-	MessageCount        int64  `db:"message_count"`
-	StateVersion        uint64 `db:"state_version"`
-	LatestSummarySeq    int64  `db:"latest_summary_seq"`
-	LatestSummaryDigest string `db:"latest_summary_digest"`
+	MessageCount        int64      `db:"message_count"`
+	StateVersion        uint64     `db:"state_version"`
+	LatestSummarySeq    int64      `db:"latest_summary_seq"`
+	LatestSummaryDigest string     `db:"latest_summary_digest"`
+	LatestMessageAt     *time.Time `db:"latest_message_at"`
+	ServerNow           *time.Time `db:"server_now"`
 }
 
 type harnessSequencedMessageRow struct {

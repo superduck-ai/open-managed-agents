@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
@@ -189,8 +188,9 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 		timecontext.OMAExtensionName,
 		skillsExtensionName,
 		mcpInstructionsExtensionName,
+		imageoffload.ExtensionName,
 		mediaResolverExtensionName,
-		compaction.AutoCompactionExtensionName,
+		compactionbasic.ExtensionName,
 		"custom-pre-step",
 	}
 	if !slices.Equal(pipeline.ExtensionNames(), wantNames) {
@@ -556,6 +556,8 @@ func TestWorkerBasicCompactionAndPrunerRecoverHTTPContextOverflow(t *testing.T) 
 	}
 	headroom, maxTok := 0, 1024
 	basicEngine, err := compactionbasic.NewEngine(compactionbasic.Options{
+		Name:     "custom-compaction-basic",
+		Priority: 150,
 		Config: compactionbasic.Config{
 			PolicyConfig: compactionbasic.PolicyConfig{
 				HeadroomTokens: &headroom,

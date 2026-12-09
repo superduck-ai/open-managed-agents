@@ -58,6 +58,7 @@ type HistoryStore interface {
 
 type LoadedThreadHistory struct {
 	Messages    []cloudharness.Message
+	MessageSeqs []int64
 	SummaryUpTo *int64
 	inner       tiered.LoadedHistory
 }
@@ -193,6 +194,7 @@ func (c *ConversationCache) Load(
 	}
 	return LoadedThreadHistory{
 		Messages:    loaded.Messages,
+		MessageSeqs: loaded.MessageSeqs,
 		SummaryUpTo: loaded.SummaryUpTo,
 		inner:       loaded,
 	}, nil

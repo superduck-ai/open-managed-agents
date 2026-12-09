@@ -11,6 +11,7 @@ import (
 
 	"charm.land/fantasy"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
@@ -225,6 +226,12 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			return cloudharness.AssistantMessage{}, false, err
 		}
 	}
+	if _, ok := stepScopeFromContext(ctx); !ok {
+		ctx = withStepScope(ctx, stepScope{
+			claim: req.claim,
+			model: req.config,
+		})
+	}
 	var direct *directModelRun
 	defer func() {
 		if direct != nil {
@@ -349,6 +356,9 @@ func (w *Worker) executeModelAttempt(
 	history []cloudharness.Message,
 	stream *workerModelStream,
 ) (cloudharness.ModelCompleted, codesessions.HarnessModelFacts, error) {
+	if err := checkImageRequestBudget(config, prompt, history); err != nil {
+		return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
+	}
 	model, err := w.modelWithPrompt(ctx, config, prompt, tools, direct.client)
 	if err != nil {
 		return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
@@ -373,6 +383,12 @@ func (w *Worker) executeModelAttempt(
 		}
 	}
 	if modelErr != nil {
+		if isRequestBodyTooLargeError(modelErr) && countRetainedHistoryImages(history) > 0 {
+			return cloudharness.ModelCompleted{}, facts, &imageoffload.RequiredError{
+				Message:       modelErr.Error(),
+				OffloadImages: 1,
+			}
+		}
 		return cloudharness.ModelCompleted{}, facts, modelErr
 	}
 	if !hasFacts {

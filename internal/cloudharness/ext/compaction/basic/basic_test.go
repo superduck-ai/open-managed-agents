@@ -1046,3 +1046,82 @@ func TestBasicModelSummarizerAutoFalseZeroOverflowAndAdapterDefaultReserve(t *te
 		t.Fatalf("cancellation after durable prune must prevent retry: err=%v attempts=%d", err, cancelAttempts)
 	}
 }
+
+func TestBasicPreStepPriorityOnCompactedAndStreamedOverflowGuard(t *testing.T) {
+	for _, sample := range []string{
+		"prompt is too long: 210000 tokens > 200000 maximum",
+		"This model's maximum context length is 128000 tokens",
+		"code: context_length_exceeded",
+		"request is too large for this model's context window",
+		"<400> InternalError.Algo.InvalidParameter: Range of input length should be [1, 131072]",
+	} {
+		if !basic.DefaultIsContextOverflow(errors.New(sample), "http_error") {
+			t.Fatalf("DefaultIsContextOverflow(%q) = false, want true", sample)
+		}
+	}
+	if basic.DefaultIsContextOverflow(errors.New("upstream 500 internal error"), "http_error") {
+		t.Fatal("DefaultIsContextOverflow matched generic 500 error")
+	}
+
+	var events []basic.CompactionEvent
+	var downstreamSeenLen int
+	sum, _ := stubSummarizer("PRE_STEP_HANDOFF", nil)
+	engine, err := basic.NewEngine(basic.Options{
+		Priority:        200,
+		PreStepPriority: 10,
+		Config: basic.Config{
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				MaxTokens:      intPtr(1024),
+			},
+		},
+		Summarizer: sum,
+		OnCompacted: func(_ context.Context, event basic.CompactionEvent) {
+			events = append(events, event)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeline, err := harness.NewExtensionBuilder().
+		Use(engine).
+		UsePreStep("observer", 50, func(ctx context.Context, req harness.PreStepRequest, next harness.PreStepNext) (harness.PreStepDecision, error) {
+			downstreamSeenLen = len(req.History)
+			return next(ctx, req)
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
+		ThreadID:      "t-pre-order",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 1_000,
+		History:       testConversationHistory(6, ""),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if downstreamSeenLen != len(decision.History) || downstreamSeenLen >= 12 {
+		t.Fatalf("downstream pre-step saw len=%d (final=%d), want compacted < 12", downstreamSeenLen, len(decision.History))
+	}
+	if len(events) != 1 || events[0].Result == nil || events[0].OriginalStart != 0 || events[0].OriginalEnd < 1 || events[0].TokensBefore <= 0 {
+		t.Fatalf("OnCompacted events = %+v, want 1 summary event with valid bounds", events)
+	}
+
+	streamedAttempts := 0
+	_, err = pipeline.ExecuteModel(t.Context(), harness.ModelExecutionInput{
+		ThreadID:      "t-streamed",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 1_000,
+		History:       testConversationHistory(4, ""),
+	}, func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		streamedAttempts++
+		return harness.ModelAttemptResult{Streamed: true}, &basic.ContextWindowExceededError{}
+	})
+	if err == nil || streamedAttempts != 1 {
+		t.Fatalf("streamed overflow must not retry: err=%v attempts=%d", err, streamedAttempts)
+	}
+}

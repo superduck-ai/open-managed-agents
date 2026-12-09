@@ -64,7 +64,7 @@ func (w *Worker) resolveUserBlocks(ctx context.Context, workspaceUUID string, bl
 	resolved := make([]cloudharness.UserContentBlock, len(blocks))
 	copy(resolved, blocks)
 	for i, block := range resolved {
-		if block.Type != messagemedia.BlockImage || (block.Data != "" && block.MediaType != "") {
+		if block.Type != messagemedia.BlockImage || block.Offloaded || (block.Data != "" && block.MediaType != "") {
 			continue
 		}
 		var data []byte

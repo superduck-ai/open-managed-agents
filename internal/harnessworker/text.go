@@ -88,12 +88,15 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
+	w.syncImageOffloadEpoch(threadID, summaryUpTo)
 	stepCtx := withStepScope(ctx, stepScope{
 		session:         session,
 		claim:           claim,
 		token:           token,
 		model:           model,
 		summaryUpTo:     summaryUpTo,
+		summaryStore:    conversation,
+		loadedSeqs:      loaded.MessageSeqs,
 		mcpResolved:     mcpResolved,
 		mcpInstructions: mcpInstructions,
 	})

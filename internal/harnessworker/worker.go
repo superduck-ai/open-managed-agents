@@ -11,6 +11,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
@@ -42,6 +43,8 @@ type Worker struct {
 	historyCache     *ConversationCache
 	workerID         string
 	pipeline         *cloudharness.StepPipeline
+	compaction       *workerCompactionRuntime
+	compactionConfig *compactionbasic.Config
 	turnContinuation TurnContinuationHandler
 	clock            func() time.Time
 }
@@ -56,8 +59,9 @@ func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Wor
 		logger:         logger,
 		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
 	}
-	if pipeline, err := worker.buildStepPipeline(); err == nil {
+	if pipeline, rt, err := worker.buildStepPipeline(); err == nil {
 		worker.pipeline = pipeline
+		worker.compaction = rt
 	}
 	return worker
 }

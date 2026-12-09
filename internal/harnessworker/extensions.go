@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
+	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/promptctx"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
@@ -32,6 +32,8 @@ type stepScope struct {
 	token           string
 	model           modelConfig
 	summaryUpTo     *int64
+	summaryStore    compactionSummaryStore
+	loadedSeqs      []int64
 	mcpResolved     bool
 	mcpInstructions []sessioncontract.HarnessMCPServerInstruction
 }
@@ -59,8 +61,8 @@ func toCloudInjectedMessages(items []codesessions.HarnessInjectedMessage) []clou
 	return converted
 }
 
-func (w *Worker) defaultExtensions() []cloudharness.Extension {
-	return []cloudharness.Extension{
+func (w *Worker) defaultExtensions(rt *workerCompactionRuntime) []cloudharness.Extension {
+	exts := []cloudharness.Extension{
 		promptctx.NewBasePromptExtension(func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
 			scope, ok := stepScopeFromContext(ctx)
 			if !ok {
@@ -106,31 +108,58 @@ func (w *Worker) defaultExtensions() []cloudharness.Extension {
 			}
 			return toCloudInjectedMessages(prepareMCPInstructionInjections(scope.claim, req.History, req.Inputs, scope.mcpInstructions)), nil
 		}),
-		promptctx.NewHistoryProjectorExtension(mediaResolverExtensionName, mediaProjectPriority, func(ctx context.Context, _ cloudharness.HistoryProjectionInput, history []cloudharness.Message) ([]cloudharness.Message, error) {
-			scope, ok := stepScopeFromContext(ctx)
-			if !ok || w == nil {
-				return history, nil
-			}
-			return w.resolveHistoryMedia(ctx, scope.claim.Lease.Ref.WorkspaceUUID, history)
-		}),
-		compaction.NewAutoCompactionExtension(),
 	}
+	if rt != nil && rt.imageOffload != nil {
+		exts = append(exts, rt.imageOffload)
+	}
+	exts = append(exts, promptctx.NewHistoryProjectorExtension(mediaResolverExtensionName, mediaProjectPriority, func(ctx context.Context, _ cloudharness.HistoryProjectionInput, history []cloudharness.Message) ([]cloudharness.Message, error) {
+		scope, ok := stepScopeFromContext(ctx)
+		if !ok || w == nil {
+			return history, nil
+		}
+		return w.resolveHistoryMedia(ctx, scope.claim.Lease.Ref.WorkspaceUUID, history)
+	}))
+	if rt != nil && rt.basic != nil {
+		exts = append(exts, rt.basic)
+	}
+	return exts
 }
 
-func (w *Worker) buildStepPipeline(extra ...cloudharness.Extension) (*cloudharness.StepPipeline, error) {
-	builder := cloudharness.NewExtensionBuilder().Use(w.defaultExtensions()...)
+func (w *Worker) buildStepPipeline(extra ...cloudharness.Extension) (*cloudharness.StepPipeline, *workerCompactionRuntime, error) {
+	rt, err := w.newCompactionRuntime()
+	if err != nil {
+		return nil, nil, err
+	}
+	builder := cloudharness.NewExtensionBuilder().Use(w.defaultExtensions(rt)...)
 	if len(extra) > 0 {
 		builder.Use(extra...)
 	}
-	return builder.Build()
+	pipeline, err := builder.Build()
+	if err != nil {
+		return nil, nil, err
+	}
+	return pipeline, rt, nil
 }
 
-func (w *Worker) WithExtensions(extra ...cloudharness.Extension) (*Worker, error) {
-	pipeline, err := w.buildStepPipeline(extra...)
+func (w *Worker) WithCompactionConfig(cfg compactionbasic.Config) (*Worker, error) {
+	copied := cfg
+	w.compactionConfig = &copied
+	pipeline, rt, err := w.buildStepPipeline()
 	if err != nil {
 		return nil, err
 	}
 	w.pipeline = pipeline
+	w.compaction = rt
+	return w, nil
+}
+
+func (w *Worker) WithExtensions(extra ...cloudharness.Extension) (*Worker, error) {
+	pipeline, rt, err := w.buildStepPipeline(extra...)
+	if err != nil {
+		return nil, err
+	}
+	w.pipeline = pipeline
+	w.compaction = rt
 	return w, nil
 }
 
@@ -148,7 +177,13 @@ func (w *Worker) stepPipeline() (*cloudharness.StepPipeline, error) {
 	if w.pipeline != nil {
 		return w.pipeline, nil
 	}
-	return w.buildStepPipeline()
+	pipeline, rt, err := w.buildStepPipeline()
+	if err != nil {
+		return nil, err
+	}
+	w.pipeline = pipeline
+	w.compaction = rt
+	return pipeline, nil
 }
 
 func (w *Worker) assemblePrompt(ctx context.Context, threadID cloudharness.ThreadID, config modelConfig, suppressOptionalContext bool) (cloudharness.AssembledPrompt, error) {

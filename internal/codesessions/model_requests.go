@@ -165,6 +165,46 @@ func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTur
 	return request, nil
 }
 
+func (s *Service) PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64) error {
+	codeSession := claim.CodeSession
+	if codeSession.Status != "active" || s.sink == nil {
+		return db.ErrInvalidState
+	}
+	lease := claim.Lease
+	if codeSession.UUID != lease.CodeSessionUUID ||
+		codeSession.OrganizationUUID != lease.Ref.OrganizationUUID ||
+		codeSession.SessionUUID != lease.Ref.SessionUUID {
+		return db.ErrWorkerEpochMismatch
+	}
+	sink, ok := s.sink.(harnessModelEventSink)
+	if !ok {
+		return db.ErrInvalidState
+	}
+	threadID, _, err := s.resolveClaimedHarnessThread(ctx, claim)
+	if err != nil {
+		return err
+	}
+	eventID := maevents.StableAssistantEventID(codeSession.ExternalID, compactionID, 0, "agent.thread_context_compacted")
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	payload, err := jsonv2.Marshal(struct {
+		ID                  string    `json:"id"`
+		Type                string    `json:"type"`
+		OwnerThreadID       string    `json:"_owner_session_thread_id"`
+		PreCompactionTokens int64     `json:"pre_compaction_tokens,omitempty"`
+		ProcessedAt         time.Time `json:"processed_at"`
+	}{
+		ID:                  eventID,
+		Type:                "agent.thread_context_compacted",
+		OwnerThreadID:       threadID,
+		PreCompactionTokens: preCompactionTokens,
+		ProcessedAt:         now,
+	})
+	if err != nil {
+		return err
+	}
+	return sink.PublishHarnessModelEvents(ctx, codeSession, lease, db.HarnessModelThinking, []json.RawMessage{payload}, nil)
+}
+
 func (s *Service) resolveClaimedHarnessThread(ctx context.Context, claim db.HarnessTurnClaim) (string, bool, error) {
 	if claim.Subagent != nil && claim.Subagent.ExternalID != "" {
 		return claim.Subagent.ExternalID, true, nil

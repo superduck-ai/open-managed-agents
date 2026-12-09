@@ -159,7 +159,7 @@ func TestTieredCacheExactHitDeltaCompactionAndL2Hydration(t *testing.T) {
 	remote.appendMsg("m2", harness.AssistantMessage{Text: "a1"})
 
 	first, err := cache.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || len(first.Messages) != 2 {
+	if err != nil || len(first.Messages) != 2 || !reflect.DeepEqual(first.MessageSeqs, []int64{1, 2}) {
 		t.Fatalf("cold load = (%+v, %v)", first, err)
 	}
 	remote.rangeCalls = 0
@@ -175,8 +175,8 @@ func TestTieredCacheExactHitDeltaCompactionAndL2Hydration(t *testing.T) {
 
 	remote.appendMsg("m3", harness.UserMessage{Text: "u2"})
 	delta, err := cache.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || remote.rangeCalls != 1 || len(delta.Messages) != 3 {
-		t.Fatalf("delta sync = (rangeCalls=%d, len=%d, err=%v)", remote.rangeCalls, len(delta.Messages), err)
+	if err != nil || remote.rangeCalls != 1 || len(delta.Messages) != 3 || !reflect.DeepEqual(delta.MessageSeqs, []int64{1, 2, 3}) {
+		t.Fatalf("delta sync = (rangeCalls=%d, len=%d, seqs=%v, err=%v)", remote.rangeCalls, len(delta.Messages), delta.MessageSeqs, err)
 	}
 
 	_ = cache.Close()
@@ -195,8 +195,8 @@ func TestTieredCacheExactHitDeltaCompactionAndL2Hydration(t *testing.T) {
 
 	remote.summary = &harness.CompactionSummary{UpToOrder: 2, Summary: "summary-v1"}
 	compacted, err := restarted.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || len(compacted.Messages) != 2 || !reflect.DeepEqual(compacted.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v1")) {
-		t.Fatalf("compaction sync = (%+v, %v)", compacted.Messages, err)
+	if err != nil || len(compacted.Messages) != 2 || !reflect.DeepEqual(compacted.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(compacted.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v1")) {
+		t.Fatalf("compaction sync = (%+v, seqs=%v, err=%v)", compacted.Messages, compacted.MessageSeqs, err)
 	}
 
 	remote.summary = &harness.CompactionSummary{UpToOrder: 2, Summary: "summary-v2"}

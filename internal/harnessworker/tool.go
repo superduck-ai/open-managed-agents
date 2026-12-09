@@ -111,11 +111,36 @@ func (w *Worker) loadThreadHistory(
 	if w.historyCache != nil {
 		return w.historyCache.Load(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, hint)
 	}
-	history, summaryUpTo, err := conversation.LoadHistory(ctx, threadID)
+	summary, err := conversation.LoadLatestCompactionSummaryUpTo(ctx, threadID, nil)
 	if err != nil {
 		return LoadedThreadHistory{}, err
 	}
-	return LoadedThreadHistory{Messages: history, SummaryUpTo: summaryUpTo}, nil
+	var startFrom *int64
+	if summary != nil {
+		startFrom = &summary.UpToOrder
+	}
+	rows, err := conversation.LoadSequencedHistoryRange(ctx, threadID, startFrom, nil)
+	if err != nil {
+		return LoadedThreadHistory{}, err
+	}
+	extra := 0
+	if summary != nil {
+		extra = 1
+	}
+	messages := make([]cloudharness.Message, 0, extra+len(rows))
+	seqs := make([]int64, 0, extra+len(rows))
+	var summaryUpTo *int64
+	if summary != nil {
+		upTo := summary.UpToOrder
+		summaryUpTo = &upTo
+		messages = append(messages, db.HarnessSummaryMessage(summary.Summary))
+		seqs = append(seqs, upTo)
+	}
+	for _, row := range rows {
+		messages = append(messages, row.Message)
+		seqs = append(seqs, row.Seq)
+	}
+	return LoadedThreadHistory{Messages: messages, MessageSeqs: seqs, SummaryUpTo: summaryUpTo}, nil
 }
 
 func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) (db.Session, error) {

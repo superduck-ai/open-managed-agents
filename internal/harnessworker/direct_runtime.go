@@ -51,6 +51,10 @@ func (s codeSessionTurnStarter) StartModelTurn(ctx context.Context, claim db.Har
 	return &codeSessionTurnSession{service: s.service, request: req}, nil
 }
 
+func (s codeSessionTurnStarter) PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64) error {
+	return s.service.PublishHarnessCompactedEvent(ctx, claim, compactionID, preCompactionTokens)
+}
+
 func (s *codeSessionTurnSession) Request() *codesessions.ModelRequest {
 	return s.request
 }

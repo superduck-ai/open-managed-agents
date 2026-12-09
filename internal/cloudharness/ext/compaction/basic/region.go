@@ -31,10 +31,14 @@ func SelectCompactableRange(history []harness.Message, measurement compaction.Hi
 	}
 	var accumulated int64
 	keepFromIdx := len(history)
+	retainedRealMessage := false
 	for idx := len(history) - 1; idx >= 0; idx-- {
 		accumulated += measurement.MessageTokens[idx]
 		keepFromIdx = idx
-		if accumulated >= retainTokens {
+		if !isTrailingInjectedReminder(history[idx]) {
+			retainedRealMessage = true
+		}
+		if accumulated >= retainTokens && retainedRealMessage {
 			break
 		}
 	}
@@ -48,6 +52,19 @@ func SelectCompactableRange(history []harness.Message, measurement compaction.Hi
 		return nil, nil
 	}
 	return &CompactableRange{Start: 0, End: keepFromIdx - 1}, nil
+}
+
+func isTrailingInjectedReminder(msg harness.Message) bool {
+	user, ok := msg.(harness.UserMessage)
+	if !ok || user.Source == nil {
+		return false
+	}
+	switch user.Source.Kind {
+	case harness.MessageSourceTimeContext, harness.MessageSourceSkillCatalog, harness.MessageSourceMCPInstructions:
+		return true
+	default:
+		return false
+	}
 }
 
 func ValidateRegion(history []harness.Message, start, end int) error {

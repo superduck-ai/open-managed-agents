@@ -28,6 +28,7 @@ type Options struct {
 
 type LoadedHistory struct {
 	Messages         []harness.Message
+	MessageSeqs      []int64
 	SummaryUpTo      *int64
 	SummarySeq       int64
 	knownIDs         map[string]struct{}
@@ -84,13 +85,17 @@ func (e *cachedEntry) cloneSnapshot(codec persistence.MessageCodec) LoadedHistor
 	}
 	if e.SummarySeq > 0 {
 		msgs := make([]harness.Message, 0, 1+len(e.Messages))
+		seqs := make([]int64, 0, 1+len(e.Messages))
 		msgs = append(msgs, codec.SummaryMessage(e.SummaryText))
+		seqs = append(seqs, e.SummarySeq)
 		for _, item := range e.Messages {
 			msgs = append(msgs, item.Message)
+			seqs = append(seqs, item.Seq)
 		}
 		upTo := e.SummarySeq
 		return LoadedHistory{
 			Messages:         msgs,
+			MessageSeqs:      seqs,
 			SummaryUpTo:      &upTo,
 			SummarySeq:       e.SummarySeq,
 			knownIDs:         ids,
@@ -98,11 +103,14 @@ func (e *cachedEntry) cloneSnapshot(codec persistence.MessageCodec) LoadedHistor
 		}
 	}
 	msgs := make([]harness.Message, 0, len(e.Messages))
+	seqs := make([]int64, 0, len(e.Messages))
 	for _, item := range e.Messages {
 		msgs = append(msgs, item.Message)
+		seqs = append(seqs, item.Seq)
 	}
 	return LoadedHistory{
 		Messages:         msgs,
+		MessageSeqs:      seqs,
 		SummaryUpTo:      nil,
 		SummarySeq:       0,
 		knownIDs:         ids,

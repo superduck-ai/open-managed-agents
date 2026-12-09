@@ -62,7 +62,16 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
-	return w.runCompactionStream(compactionCtx, claim, modelCfg, history)
+	assembledPrompt, err := w.assemblePrompt(compactionCtx, threadID, modelCfg, true)
+	if err != nil {
+		return err
+	}
+	history = offloadImagesToFitBudget(modelCfg, assembledPrompt, history)
+	if err := w.runCompactionStream(compactionCtx, claim, modelCfg, history); err != nil {
+		return err
+	}
+	w.resetImageOffload(threadID)
+	return nil
 }
 
 func (w *Worker) compactionModel(ctx context.Context, threadID cloudharness.ThreadID, config modelConfig, client *http.Client) (*fantasyadapter.FantasyModel, error) {

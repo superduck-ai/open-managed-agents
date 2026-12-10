@@ -43,7 +43,7 @@ On deployments with session port URLs enabled, `get_port_url` follows the same r
 {"name": "get_port_url", "enabled": false}
 ```
 
-On deployments without session port URLs, the tool is never offered to the agent, whatever the configuration. The tool takes a single `port` (1–65535) and returns the session port URL for that port in the current session's sandbox, the same URL returned by `GET /v1/sessions/{session_id}/ports/{port}`. The URL is fixed and does not depend on whether a service is already listening. A service that listens only on 127.0.0.1 is reachable through the URL; it does not need to bind 0.0.0.0. Reserved ports return an error instead of a URL.
+On deployments without session port URLs, the tool is never offered to the agent, whatever the configuration. The tool takes a single `port` (1–65535) and returns the session port URL for that port in the current session's sandbox, the same URL returned by `GET /v1/sessions/{session_id}/ports/{port}`. The URL is fixed and does not depend on whether a service is already listening. A service that listens only on 127.0.0.1 is reachable through the URL; it does not need to bind 0.0.0.0. Reserved ports return an error instead of a URL. See [Session port URLs](/docs/en/session-ports) for integration, access behavior, and security.
 
 ## Configuring the toolset
 

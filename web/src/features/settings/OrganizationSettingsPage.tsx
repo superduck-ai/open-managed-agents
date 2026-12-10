@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { TelemetryDestinationsPage } from '../telemetry-destinations/TelemetryDestinationsPage';
-import { useLocation } from '@tanstack/react-router';
+import { useLocation, useNavigate } from '@tanstack/react-router';
 import { Copy, Save, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type InputHTMLAttributes } from 'react';
 import { useAuth } from '../../shared/auth/context';
@@ -33,6 +33,7 @@ import {
   type SettingsPageSection,
 } from './feature-pages';
 import { OrganizationMembersPage } from './OrganizationMembersPage';
+import { buildWorkspaceFilterHref } from './workspace-members/memberWorkspaceFilter';
 import { WorkspacesSettingsPage } from './WorkspacesSettingsPage';
 import { RetiredConsolePage } from '../dashboard/RetiredConsolePage';
 import { WorkspaceSettingsRedirect } from './WorkspaceSettingsRedirect';
@@ -59,6 +60,7 @@ const emptyForm: FormState = {
 
 export function OrganizationSettingsPage({ section = 'organization' }: { section?: SettingsPageSection }) {
   const location = useLocation();
+  const navigate = useNavigate();
   const resolvedSection = section === 'organization' ? settingsSectionFromPath(location.pathname) : section;
 
   if (resolvedSection === 'api-keys') {
@@ -70,7 +72,17 @@ export function OrganizationSettingsPage({ section = 'organization' }: { section
       {resolvedSection === 'profile' ? <ProfileSettingsPage /> : null}
       {resolvedSection === 'appearance' ? <AppearanceSettingsPage /> : null}
       {resolvedSection === 'organization' ? <OrganizationSettingsContent /> : null}
-      {resolvedSection === 'members' ? <OrganizationMembersPage /> : null}
+      {resolvedSection === 'members' ? (
+        <OrganizationMembersPage
+          routeSearch={location.searchStr}
+          onWorkspaceFilterChange={(workspaceId) => {
+            const href = buildWorkspaceFilterHref(location.pathname, location.searchStr, location.hash, workspaceId);
+            if (href !== location.href) {
+              void navigate({ href, replace: true });
+            }
+          }}
+        />
+      ) : null}
       {resolvedSection === 'workspaces' ? <WorkspacesSettingsPage /> : null}
       {resolvedSection === 'telemetry' ? <TelemetryDestinationsPage /> : null}
       {resolvedSection === 'retired' ? <RetiredConsolePage organizationSettings /> : null}

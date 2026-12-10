@@ -11,9 +11,11 @@ import { resetTestDom } from '../../test/setup';
 import { AuthContext } from '../../shared/auth/context';
 import { I18nProvider } from '../../shared/i18n';
 import { OrganizationContext } from '../../shared/organizations/context';
+import { WorkspaceContext } from '../../shared/workspaces/context';
+import { defaultWorkspace } from '../../shared/workspaces/api';
 import { ProtectedConsoleLayout } from './ProtectedConsoleLayout';
 
-const { act, cleanup, render, screen } = await import('@testing-library/react');
+const { act, cleanup, render, screen, waitFor } = await import('@testing-library/react');
 const originalFetch = globalThis.fetch;
 afterEach(() => {
   cleanup();
@@ -74,3 +76,84 @@ for (const [status, message] of [
     expect(screen.getByRole('button', { name: '重试' })).toBeTruthy();
   });
 }
+
+test('clears workspace query parameter on /settings/members across real Outlet key={orgUuid} remount when switching organizations', async () => {
+  resetTestDom('https://oma.duck.ai/settings/members?workspace=wrkspc_a');
+  Object.assign(globalThis, { scrollTo: () => {} });
+  let mounts = 0;
+  function ProbePage() {
+    mounts += 1;
+    return <div data-testid="members-probe">mounted</div>;
+  }
+  const root = createRootRoute({ component: ProtectedConsoleLayout });
+  const membersRoute = createRoute({
+    getParentRoute: () => root,
+    path: '/settings/members',
+    component: ProbePage,
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([membersRoute]),
+    history: createMemoryHistory({ initialEntries: ['/settings/members?workspace=wrkspc_a'] }),
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+  function renderForOrg(orgUuid: string) {
+    return (
+      <QueryClientProvider client={client}>
+        <I18nProvider initialLocale="en">
+          <AuthContext.Provider
+            value={{
+              account: { uuid: 'operator', email_address: 'operator@example.com' },
+              status: 'authenticated',
+              refresh: async () => undefined,
+              logout: async () => {},
+            }}
+          >
+            <OrganizationContext.Provider
+              value={{
+                orgUuid,
+                memberships: [],
+                switching: false,
+                error: null,
+                switchOrganization: async () => true,
+                retry: async () => true,
+              }}
+            >
+              <WorkspaceContext.Provider
+                value={{
+                  orgUuid,
+                  workspaces: [defaultWorkspace],
+                  activeWorkspace: defaultWorkspace,
+                  activeWorkspaceId: defaultWorkspace.id,
+                  isLoading: false,
+                  error: null,
+                  selectWorkspace: () => undefined,
+                  createWorkspace: async () => defaultWorkspace,
+                  refreshWorkspaces: async () => undefined,
+                }}
+              >
+                <RouterProvider router={router} />
+              </WorkspaceContext.Provider>
+            </OrganizationContext.Provider>
+          </AuthContext.Provider>
+        </I18nProvider>
+      </QueryClientProvider>
+    );
+  }
+
+  let view!: ReturnType<typeof render>;
+  await act(async () => {
+    view = render(renderForOrg('org_a'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  expect(await screen.findByTestId('members-probe')).toBeTruthy();
+  expect(router.state.location.searchStr).toBe('?workspace=wrkspc_a');
+  const initialMounts = mounts;
+
+  await act(async () => {
+    view.rerender(renderForOrg('org_b'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  await waitFor(() => expect(router.state.location.searchStr).toBe(''));
+  expect(mounts).toBeGreaterThan(initialMounts);
+});

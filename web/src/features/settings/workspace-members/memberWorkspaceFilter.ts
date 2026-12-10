@@ -15,25 +15,39 @@ export function nonDefaultActiveWorkspaces(workspaces: Workspace[]) {
   return workspaces.filter((workspace) => !workspace.is_default && !workspace.archived_at);
 }
 
+export function readWorkspaceFilterFromSearch(search: string) {
+  const value = new URLSearchParams(search).get('workspace');
+  return value ? value.trim() : '';
+}
+
 export function readWorkspaceFilterFromLocation() {
   if (typeof window === 'undefined') {
     return '';
   }
-  const value = new URLSearchParams(window.location.search).get('workspace');
-  return value ? value.trim() : '';
+  return readWorkspaceFilterFromSearch(window.location.search);
+}
+
+export function buildWorkspaceFilterHref(pathname: string, search: string, hash: string, workspaceId: string) {
+  const params = new URLSearchParams(search);
+  if (workspaceId && workspaceId !== 'all') {
+    params.set('workspace', workspaceId);
+  } else {
+    params.delete('workspace');
+  }
+  const query = params.toString();
+  return `${pathname}${query ? `?${query}` : ''}${hash}`;
 }
 
 export function syncWorkspaceFilterInLocation(workspaceId: string) {
   if (typeof window === 'undefined') {
     return;
   }
-  const url = new URL(window.location.href);
-  if (workspaceId && workspaceId !== 'all') {
-    url.searchParams.set('workspace', workspaceId);
-  } else {
-    url.searchParams.delete('workspace');
-  }
-  const next = `${url.pathname}${url.search}${url.hash}`;
+  const next = buildWorkspaceFilterHref(
+    window.location.pathname,
+    window.location.search,
+    window.location.hash,
+    workspaceId,
+  );
   const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   if (next !== current) {
     window.history.replaceState(window.history.state, '', next);

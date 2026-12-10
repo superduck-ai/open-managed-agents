@@ -40,7 +40,13 @@ export function OrganizationMemberRemoval({
     onSuccess: async () => {
       setOpen(false);
       if (onRemoved) await onRemoved();
-      else await queryClient.invalidateQueries({ queryKey: ['console', 'organization-members', orgUuid] });
+      else {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['console', 'organization-members', orgUuid] }),
+          queryClient.invalidateQueries({ queryKey: ['console', 'workspace-members', orgUuid] }),
+          queryClient.invalidateQueries({ queryKey: ['console', 'workspace-member-candidates', orgUuid] }),
+        ]);
+      }
       toast.success(msg('members.removedToast', 'Member removed.'));
     },
   });

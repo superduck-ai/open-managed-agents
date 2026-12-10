@@ -693,7 +693,7 @@ describe('Organization members settings', () => {
     expect(screen.queryByRole('button', { name: 'Invite to organization' })).toBeNull();
     expect(within(table).queryByRole('button', { name: 'More actions for Ada Lovelace' })).toBeNull();
   });
-  test('clears workspace query param when switching organizations', async () => {
+  test('returns to all organization members when router search clears workspace filter and invalidates workspace caches on role change', async () => {
     resetTestDom('https://oma.duck.ai/settings/members?workspace=wrkspc_prod');
     const prodWorkspace: Workspace = {
       id: 'wrkspc_prod',
@@ -702,8 +702,11 @@ describe('Organization members settings', () => {
       name: 'Production',
       is_default: false,
     };
-    const otherDefault: Workspace = { ...defaultWorkspace, id: 'wrkspc_other_default' };
-    globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 15_000, retry: false } } });
+    queryClients.push(queryClient);
+    mockMembersApi();
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(
         typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
         'https://oma.duck.ai',
@@ -727,42 +730,38 @@ describe('Organization members settings', () => {
           ],
         });
       }
-      if (url.pathname === '/api/console/organizations/org_other/members') {
-        return jsonResponse([
-          {
-            id: 'user_grace',
-            type: 'user',
-            name: 'Grace Hopper',
-            email: 'grace@example.com',
-            role: 'admin',
-            added_at: '2026-01-03T00:00:00Z',
-          },
-        ]);
-      }
-      if (url.pathname === '/api/console/organizations/org_other/invites') {
-        return jsonResponse([]);
-      }
-      return jsonResponse([]);
+      return baseFetch(input, init);
     }) as typeof fetch;
 
+    queryClient.setQueryData(['console', 'workspace-member-candidates', 'org_test', 'wrkspc_prod'], []);
+
     const view = render(
-      <OrganizationMembersHarness orgUuid="org_test" workspaces={[defaultWorkspace, prodWorkspace]}>
-        <OrganizationMembersPage />
+      <OrganizationMembersHarness queryClient={queryClient} workspaces={[defaultWorkspace, prodWorkspace]}>
+        <OrganizationMembersPage routeSearch="?workspace=wrkspc_prod" onWorkspaceFilterChange={() => undefined} />
       </OrganizationMembersHarness>,
     );
-    expect(await screen.findByText('Ada Lovelace')).toBeTruthy();
+
+    expect(await screen.findByRole('table', { name: 'Workspace members' })).toBeTruthy();
 
     view.rerender(
-      <OrganizationMembersHarness orgUuid="org_other" organizationName="Other Org" workspaces={[otherDefault]}>
-        <OrganizationMembersPage />
+      <OrganizationMembersHarness queryClient={queryClient} workspaces={[defaultWorkspace, prodWorkspace]}>
+        <OrganizationMembersPage routeSearch="" onWorkspaceFilterChange={() => undefined} />
       </OrganizationMembersHarness>,
     );
 
-    await waitFor(() => expect(window.location.search).toBe(''));
-    expect(await screen.findByText('Grace Hopper')).toBeTruthy();
+    expect(await screen.findByRole('table', { name: 'Members' })).toBeTruthy();
+    const roleTrigger = await screen.findByRole('combobox', { name: 'Role for Ada Lovelace' });
+    fireEvent.click(roleTrigger);
+    fireEvent.click(await screen.findByRole('option', { name: /Admin/ }));
+
+    await waitFor(() =>
+      expect(
+        queryClient.getQueryState(['console', 'workspace-members', 'org_test', 'wrkspc_prod'])?.isInvalidated,
+      ).toBe(true),
+    );
     expect(
-      screen.queryByText('This workspace is unavailable or you do not have permission to view its members.'),
-    ).toBeNull();
+      queryClient.getQueryState(['console', 'workspace-member-candidates', 'org_test', 'wrkspc_prod'])?.isInvalidated,
+    ).toBe(true);
   });
 
   test('preserves workspace member count badge when revisiting a cached workspace filter', async () => {

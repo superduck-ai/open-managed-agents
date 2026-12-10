@@ -44,6 +44,7 @@ import { changeWorkspaceMember } from './workspace-members/api';
 import {
   nonDefaultActiveWorkspaces,
   readWorkspaceFilterFromLocation,
+  readWorkspaceFilterFromSearch,
   resolveWorkspaceFilter,
   syncWorkspaceFilterInLocation,
   workspaceFilterId,
@@ -63,25 +64,18 @@ import {
 type OrganizationMemberRow = OrganizationMember | OrganizationInvite;
 type InviteValidationError = { type: 'invalid-email'; emails: string[] } | { type: 'too-many' };
 
-export function OrganizationMembersPage() {
+export function OrganizationMembersPage({
+  routeSearch,
+  onWorkspaceFilterChange,
+}: {
+  routeSearch?: string;
+  onWorkspaceFilterChange?: (workspaceId: string) => void;
+} = {}) {
   const { msg } = useI18n();
   const { account } = useAuth();
   const { orgUuid } = useWorkspace();
   const bootstrapOrganization = account?.memberships?.find((membership) => membership.organization?.uuid)?.organization;
   const activeOrgUuid = orgUuid ?? bootstrapOrganization?.uuid;
-  const previousOrgRef = useRef(activeOrgUuid);
-  const organizationSwitched = Boolean(
-    previousOrgRef.current && activeOrgUuid && previousOrgRef.current !== activeOrgUuid,
-  );
-
-  useEffect(() => {
-    if (previousOrgRef.current && activeOrgUuid && previousOrgRef.current !== activeOrgUuid) {
-      syncWorkspaceFilterInLocation('');
-    }
-    if (activeOrgUuid) {
-      previousOrgRef.current = activeOrgUuid;
-    }
-  }, [activeOrgUuid]);
 
   if (!activeOrgUuid) {
     return (
@@ -102,7 +96,8 @@ export function OrganizationMembersPage() {
     <OrganizationMembersAdminPage
       key={`${activeOrgUuid}:${canManageMembers(account, activeOrgUuid)}`}
       activeOrgUuid={activeOrgUuid}
-      ignoreInitialLocation={organizationSwitched}
+      routeSearch={routeSearch}
+      onWorkspaceFilterChange={onWorkspaceFilterChange}
     />
   );
 }
@@ -113,10 +108,12 @@ function pendingInvitesQueryKey(orgUuid: string) {
 
 function OrganizationMembersAdminPage({
   activeOrgUuid,
-  ignoreInitialLocation,
+  routeSearch,
+  onWorkspaceFilterChange,
 }: {
   activeOrgUuid: string;
-  ignoreInitialLocation: boolean;
+  routeSearch?: string;
+  onWorkspaceFilterChange?: (workspaceId: string) => void;
 }) {
   const { msg } = useI18n();
   const { account, csrfToken, organizationAccess } = useAuth();
@@ -133,7 +130,7 @@ function OrganizationMembersAdminPage({
     [canManage, nonDefaultWorkspaces],
   );
   const [requestedWorkspaceId, setRequestedWorkspaceId] = useState(() =>
-    ignoreInitialLocation ? '' : readWorkspaceFilterFromLocation(),
+    routeSearch !== undefined ? readWorkspaceFilterFromSearch(routeSearch) : readWorkspaceFilterFromLocation(),
   );
   const [workspaceMemberCount, setWorkspaceMemberCount] = useState<number | null>(null);
   const [memberSearch, setMemberSearch] = useState('');
@@ -143,16 +140,42 @@ function OrganizationMembersAdminPage({
   const addToWorkspaceTriggerRef = useRef<HTMLButtonElement>(null);
   const invitesQueryKey = pendingInvitesQueryKey(activeOrgUuid);
 
-  const selectWorkspaceFilter = useCallback((nextWorkspaceId: string) => {
-    const normalized = nextWorkspaceId === 'all' ? '' : nextWorkspaceId;
-    setRequestedWorkspaceId(normalized);
-    setMemberSearch('');
-    setRoleFilter('all');
-    setWorkspaceMemberCount(null);
-    syncWorkspaceFilterInLocation(normalized);
-  }, []);
+  const selectWorkspaceFilter = useCallback(
+    (nextWorkspaceId: string) => {
+      const normalized = nextWorkspaceId === 'all' ? '' : nextWorkspaceId;
+      setRequestedWorkspaceId(normalized);
+      setMemberSearch('');
+      setRoleFilter('all');
+      setWorkspaceMemberCount(null);
+      if (onWorkspaceFilterChange) {
+        onWorkspaceFilterChange(normalized);
+      } else {
+        syncWorkspaceFilterInLocation(normalized);
+      }
+    },
+    [onWorkspaceFilterChange],
+  );
 
   useEffect(() => {
+    if (routeSearch === undefined) {
+      return;
+    }
+    const nextFromRoute = readWorkspaceFilterFromSearch(routeSearch);
+    setRequestedWorkspaceId((current) => {
+      if (current === nextFromRoute) {
+        return current;
+      }
+      setMemberSearch('');
+      setRoleFilter('all');
+      setWorkspaceMemberCount(null);
+      return nextFromRoute;
+    });
+  }, [routeSearch]);
+
+  useEffect(() => {
+    if (routeSearch !== undefined) {
+      return;
+    }
     const handlePopState = () => {
       setRequestedWorkspaceId(readWorkspaceFilterFromLocation());
       setMemberSearch('');
@@ -161,7 +184,7 @@ function OrganizationMembersAdminPage({
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
-  }, []);
+  }, [routeSearch]);
 
   const filterState = useMemo(
     () => resolveWorkspaceFilter(requestedWorkspaceId, workspaces, workspacesLoading),
@@ -382,6 +405,8 @@ function useOrganizationDirectory({
         (current) =>
           current?.map((member) => (member.id === updatedMember.id ? updatedMember : member)) ?? [updatedMember],
       );
+      void queryClient.invalidateQueries({ queryKey: ['console', 'workspace-members', activeOrgUuid] });
+      void queryClient.invalidateQueries({ queryKey: ['console', 'workspace-member-candidates', activeOrgUuid] });
     },
     onSettled: () => setPendingRoleMemberId(null),
   });

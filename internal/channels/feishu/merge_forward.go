@@ -97,6 +97,7 @@ func (f *Adapter) fetchMergeForwardItems(ctx context.Context, messageID string) 
 			MessageId(messageID).
 			UserIdType("open_id").
 			CardMsgContentType("user_card_content").
+			WithSenderName(true).
 			Build())
 		if err != nil {
 			lastErr = fmt.Errorf("获取飞书合并转发消息失败: %w", err)
@@ -251,12 +252,7 @@ func formatMergeForwardSender(sender *larkim.Sender) string {
 	if name := larkcore.StringValue(sender.SenderName); name != "" {
 		return name
 	}
-	id := larkcore.StringValue(sender.Id)
-	kind := larkcore.StringValue(sender.SenderType)
-	if id != "" && kind != "" {
-		return kind + ":" + id
-	}
-	if id != "" {
+	if id := larkcore.StringValue(sender.Id); id != "" {
 		return id
 	}
 	return "未知发送者"

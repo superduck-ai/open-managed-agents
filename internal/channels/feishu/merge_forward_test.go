@@ -139,7 +139,7 @@ func TestFeishuMergeForwardExpandsSubMessagesAndCards(t *testing.T) {
 	if err := adapter.ReceiveEvent(t.Context(), mergeForwardReceiveEvent("om_root")); err != nil {
 		t.Fatalf("ReceiveEvent() error = %v", err)
 	}
-	if !strings.Contains(gotQuery, "user_id_type=open_id") || !strings.Contains(gotQuery, "card_msg_content_type=user_card_content") {
+	if !strings.Contains(gotQuery, "user_id_type=open_id") || !strings.Contains(gotQuery, "card_msg_content_type=user_card_content") || !strings.Contains(gotQuery, "with_sender_name=true") {
 		t.Fatalf("unexpected query params: %s", gotQuery)
 	}
 	if received == nil {
@@ -160,7 +160,7 @@ func TestFeishuMergeForwardExpandsSubMessagesAndCards(t *testing.T) {
 		"OMA 构建:",
 		"已完成",
 		"根因已定位",
-		"user:ou_3:",
+		"ou_3:",
 		"[文件: report.pdf]",
 		"赵六:",
 		"[已撤回消息]",

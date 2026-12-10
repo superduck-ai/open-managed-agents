@@ -100,7 +100,7 @@ App Secret 使用 `secrets.Service` 以渠道为 AAD 封装，跨渠道或跨工
 - 保存配对授权卡回执时锁定对应配对行。配对已激活时，消息直接回到输入队列。授权回调在激活配对的同一事务中，把同一私聊、操作者和授权提供方的等待消息放回输入队列。工作进程重启后可沿用输入恢复流程，按原话题继续投递。
 - 2026-11-26 飞书平台验证覆盖同一真实单聊中的 A、B 两条根消息、机器人建话题和交错追问。两个话题的 `thread_id` 不同，A 的两轮入站追问带有同一个 `root_id`，B 的追问带有 B 的根消息 ID。查询首条机器人回复详情也能取得这一对应关系。
 - SDK 入站批次限定为单条，避免 SDK 先按 chat 合并不同话题；OMA 在入站规范化后固定 scopeKey，再按该值合批和排队，后续不能用合批消息重新推导作用域。本人 bot 提及占位在富文本恢复之后移除，保留其他人的提及，群 @ 命令不会被当作模型输入。
-- 合并转发消息（`merge_forward`）在入站持久化前调用飞书 `im.v1.message.get`（携带 `user_id_type=open_id` 与 `card_msg_content_type=user_card_content`，对瞬时服务端错误短退避重试）展开为 `<forwarded_messages>...</forwarded_messages>` 文本，按 `create_time` 排序，支持嵌套合并转发、`post` 富文本、交互卡片正文提取（优先 `user_dsl` / CardKit 2.0 文本，无文本时回退原始 `<interactive_card>`）与撤回消息脱敏。因飞书 `messageResource.get` 不支持下载合并转发子消息的资源文件，子消息中的图片和文件仅在展开文本中保留 `[图片]` / `[文件: 名称]` 占位，不加入必选附件下载队列；拉取失败或缺少子消息时不写入占位正文。
+- 合并转发消息（`merge_forward`）在入站持久化前调用飞书 `im.v1.message.get`（携带 `user_id_type=open_id`、`card_msg_content_type=user_card_content` 与 `with_sender_name=true`，对瞬时服务端错误短退避重试）展开为 `<forwarded_messages>...</forwarded_messages>` 文本，按 `create_time` 排序，支持嵌套合并转发、`post` 富文本、交互卡片正文提取（优先 `user_dsl` / CardKit 2.0 文本，无文本时回退原始 `<interactive_card>`）与撤回消息脱敏。因飞书 `messageResource.get` 不支持下载合并转发子消息的资源文件，子消息中的图片和文件仅在展开文本中保留 `[图片]` / `[文件: 名称]` 占位，不加入必选附件下载队列；拉取失败或缺少子消息时不写入占位正文。
 - 附件消息逐条进入作用域队列，不参与文本合批；下载始终使用附件所属的 message_id，避免合批后只保留最后一条消息身份。
 - 会话 metadata 写入 `source=feishu`、`channel_id`、`app_id`、`scope_id`、`chat_type`、`open_id`、`actor_id`，控制台按既有渠道来源识别会话。
 - 回复使用飞书流式卡片，结束条件为 `session.status_idle` 且 `stop_reason` 为 `end_turn`/`interrupted`/`retries_exhausted`，或会话错误。订阅与网页 SSE 使用相同生命周期，沿用调用方上下文，不另设总时限。

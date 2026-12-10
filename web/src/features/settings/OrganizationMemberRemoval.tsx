@@ -40,7 +40,13 @@ export function OrganizationMemberRemoval({
     onSuccess: async () => {
       setOpen(false);
       if (onRemoved) await onRemoved();
-      else await queryClient.invalidateQueries({ queryKey: ['console', 'organization-members', orgUuid] });
+      else {
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['console', 'organization-members', orgUuid] }),
+          queryClient.invalidateQueries({ queryKey: ['console', 'workspace-members', orgUuid] }),
+          queryClient.invalidateQueries({ queryKey: ['console', 'workspace-member-candidates', orgUuid] }),
+        ]);
+      }
       toast.success(msg('members.removedToast', 'Member removed.'));
     },
   });
@@ -83,10 +89,14 @@ export function OrganizationMemberRemoval({
         onClose={() => setOpen(false)}
         onConfirm={() => removal.mutate()}
       >
-        {msg('members.orgRemoveDialogBody', 'Are you sure you want to remove {email} from {organization}?', {
-          email: member.email,
-          organization: organizationName,
-        })}
+        {msg(
+          'members.orgRemoveDialogBody',
+          'Are you sure you want to remove {email} from {organization}? They will lose access to all workspaces in this organization.',
+          {
+            email: member.email,
+            organization: organizationName,
+          },
+        )}
       </MemberRemovalDialog>
     </>
   );

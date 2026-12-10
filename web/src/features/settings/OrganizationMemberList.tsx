@@ -26,7 +26,7 @@ import { RoleSelect } from '../../shared/permissions/RoleSelect';
 import { platformRoleLabel, roleOptions, type PlatformRole } from '../../shared/permissions/roles';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../shared/ui/table';
 import { Skeleton } from '../../shared/ui/skeleton';
-import { MemberDirectoryFilters } from './MemberDirectoryFilters';
+import { MemberDirectoryFilters, type MemberWorkspaceFilterProps } from './MemberDirectoryFilters';
 import type { OrganizationMember, OrganizationInvite } from './membersApi';
 export type OrganizationMemberRow = OrganizationMember | OrganizationInvite;
 const memberColumnHelper = createColumnHelper<OrganizationMemberRow>();
@@ -47,6 +47,7 @@ export function OrganizationMemberList({
   onSearch,
   role,
   onFilterRole,
+  workspaceFilter,
 }: {
   rows: OrganizationMemberRow[];
   canManage: boolean;
@@ -64,6 +65,7 @@ export function OrganizationMemberList({
   onSearch: (value: string) => void;
   role: string;
   onFilterRole: (value: string) => void;
+  workspaceFilter?: MemberWorkspaceFilterProps;
 }) {
   const { msg } = useI18n();
   const columns = useMemo(
@@ -151,6 +153,7 @@ export function OrganizationMemberList({
   return (
     <>
       <MemberDirectoryFilters
+        workspaceFilter={workspaceFilter}
         search={search}
         onSearch={onSearch}
         role={role}

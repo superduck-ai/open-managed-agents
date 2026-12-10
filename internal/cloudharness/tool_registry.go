@@ -11,8 +11,11 @@ import (
 	"time"
 )
 
+const ToolOrderRest = "<unlisted-tools>"
+
 var (
 	ErrInvalidToolRegistration = errors.New("invalid tool registration")
+	ErrInvalidToolOrder        = errors.New("invalid tool order")
 	ErrUnknownTool             = errors.New("unknown tool")
 )
 
@@ -87,15 +90,154 @@ type ToolRegistry struct {
 	parent       *ToolRegistry
 	restrictions []ToolRestriction
 	entries      []ToolDefinition
+	toolOrder    []string
 }
 
 func NewToolRegistry() *ToolRegistry {
 	return &ToolRegistry{}
 }
 
+func ValidateToolOrder(order []string) error {
+	if order == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(order))
+	hasRest := false
+	for _, name := range order {
+		if name == "" {
+			return fmt.Errorf("%w: tool order entry must not be empty", ErrInvalidToolOrder)
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("%w: duplicate tool order entry %q", ErrInvalidToolOrder, name)
+		}
+		seen[name] = struct{}{}
+		if name == ToolOrderRest {
+			hasRest = true
+		}
+	}
+	if !hasRest {
+		return fmt.Errorf("%w: tool order must include %q", ErrInvalidToolOrder, ToolOrderRest)
+	}
+	return nil
+}
+
+func ValidateToolOrderAgainst(order []string, knownNames map[string]struct{}) error {
+	if err := ValidateToolOrder(order); err != nil {
+		return err
+	}
+	if order == nil {
+		return nil
+	}
+	for _, name := range order {
+		if name == ToolOrderRest {
+			continue
+		}
+		if _, ok := knownNames[name]; !ok {
+			return fmt.Errorf("%w: unknown tool %q", ErrInvalidToolOrder, name)
+		}
+	}
+	return nil
+}
+
+func toolPoolRank(pool ToolPool) int {
+	switch pool {
+	case ToolPoolSandbox:
+		return 0
+	case ToolPoolBuiltin:
+		return 1
+	case ToolPoolControl:
+		return 2
+	case ToolPoolMCP:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func compareToolDefinitions(left, right ToolDefinition) int {
+	if diff := cmp.Compare(toolPoolRank(left.Pool), toolPoolRank(right.Pool)); diff != 0 {
+		return diff
+	}
+	if diff := cmp.Compare(left.Pool, right.Pool); diff != 0 {
+		return diff
+	}
+	return cmp.Compare(left.Name, right.Name)
+}
+
+func OrderToolDefinitions(defs []ToolDefinition, order []string) ([]ToolDefinition, error) {
+	if err := ValidateToolOrder(order); err != nil {
+		return nil, err
+	}
+	for _, def := range defs {
+		if def.Name == ToolOrderRest {
+			return nil, fmt.Errorf("%w: tool name %q is reserved", ErrInvalidToolRegistration, ToolOrderRest)
+		}
+	}
+	if order == nil {
+		sorted := slices.Clone(defs)
+		slices.SortFunc(sorted, compareToolDefinitions)
+		return sorted, nil
+	}
+	byName := make(map[string]ToolDefinition, len(defs))
+	for _, def := range defs {
+		byName[def.Name] = def
+	}
+	listed := make(map[string]struct{}, len(order))
+	for _, name := range order {
+		if name != ToolOrderRest {
+			listed[name] = struct{}{}
+		}
+	}
+	var rest []ToolDefinition
+	for _, def := range defs {
+		if _, ok := listed[def.Name]; !ok {
+			rest = append(rest, def)
+		}
+	}
+	slices.SortFunc(rest, compareToolDefinitions)
+	ordered := make([]ToolDefinition, 0, len(defs))
+	for _, name := range order {
+		if name == ToolOrderRest {
+			ordered = append(ordered, rest...)
+			continue
+		}
+		if def, ok := byName[name]; ok {
+			ordered = append(ordered, def)
+		}
+	}
+	return ordered, nil
+}
+
+func (r *ToolRegistry) SetToolOrder(order []string) error {
+	if err := ValidateToolOrder(order); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.toolOrder = slices.Clone(order)
+	return nil
+}
+
+func (r *ToolRegistry) resolvedToolOrder() []string {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	order := slices.Clone(r.toolOrder)
+	parent := r.parent
+	r.mu.RUnlock()
+	if order != nil {
+		return order
+	}
+	return parent.resolvedToolOrder()
+}
+
 func (r *ToolRegistry) Register(def ToolDefinition) error {
 	if def.Name == "" {
 		return fmt.Errorf("%w: tool name is required", ErrInvalidToolRegistration)
+	}
+	if def.Name == ToolOrderRest {
+		return fmt.Errorf("%w: tool name %q is reserved", ErrInvalidToolRegistration, ToolOrderRest)
 	}
 	if len(def.InputSchema) > 0 && !json.Valid(def.InputSchema) {
 		return fmt.Errorf("%w: tool %q has invalid JSON input schema", ErrInvalidToolRegistration, def.Name)
@@ -186,6 +328,9 @@ func restrictionsPermit(restrictions []ToolRestriction, name string) bool {
 
 func (r *ToolRegistry) Snapshot() *ToolStep {
 	defs := r.resolvedEntries()
+	if ordered, err := OrderToolDefinitions(defs, r.resolvedToolOrder()); err == nil {
+		defs = ordered
+	}
 	byName := make(map[string]ToolDefinition, len(defs))
 	schemas := make([]ToolSchema, 0, len(defs))
 	for _, def := range defs {

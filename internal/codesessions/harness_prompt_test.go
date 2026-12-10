@@ -89,6 +89,19 @@ func TestHarnessModelConfigurationLayers(t *testing.T) {
 			if tt.name == "specialist" && !strings.Contains(prompt, "## Skills unavailable") {
 				t.Fatal("skill-less specialist prompt lacks unavailable skills guidance")
 			}
+			layerModel, layers, err := HarnessModelPromptConfiguration(claim, tt.root)
+			if err != nil || layerModel != model {
+				t.Fatalf("HarnessModelPromptConfiguration model = (%q, %v), want %q", layerModel, err, model)
+			}
+			if layers.Render() != prompt {
+				t.Fatalf("layers.Render() != HarnessModelConfiguration")
+			}
+			if !strings.HasPrefix(layers.Platform, tt.platform) ||
+				layers.Environment != "# Managed-agent environment\n\nOutbound network access is limited." ||
+				layers.Instructions != tt.role ||
+				!strings.HasPrefix(layers.Session, "# This session\n\nWorking directory: /workspace") {
+				t.Fatalf("unexpected prompt layers: %+v", layers)
+			}
 		})
 	}
 }

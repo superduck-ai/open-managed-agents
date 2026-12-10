@@ -84,21 +84,3 @@ The guidance on asking, communicating, working style and the final reply consist
 
 End with a short reply covering the result, where to find any deliverable and any assumption or gap the user should know about. Include at most one useful next step.
 {{- end}}
-{{- with .Environment}}
-
-{{.}}
-{{- end}}
-{{- with .Instructions}}
-
-{{if $.SubagentName}}# Specialist instructions{{else}}# Agent instructions{{end}}
-
-{{.}}
-{{- end}}
-
-# This session
-
-Working directory:{{with .WorkDir}} {{.}}{{end}}
-{{- with .MemoryCatalog}}
-
-{{.}}
-{{- end}}

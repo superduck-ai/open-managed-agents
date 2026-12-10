@@ -211,6 +211,22 @@ func TestHarnessSkillToolHiddenFromPublicToolUseAndValidated(t *testing.T) {
 				Sections:    []harness.ContextSection{{Name: "time-context", Text: "\n\n<system-reminder>\nRuntime time context\n</system-reminder>\n\n"}},
 			},
 		}},
+		{ID: "m4", Message: harness.UserMessage{
+			Text: "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\nWorking directory: /workspace",
+			Source: &harness.UserMessageSource{
+				Kind:     harness.MessageSourceRuntimeContext,
+				Form:     "snapshot",
+				Sections: []harness.ContextSection{{Name: "working-directory", Text: "Working directory: /workspace"}},
+			},
+		}},
+		{ID: "m5", Message: harness.UserMessage{
+			Text: "Current runtime context. No runtime context is currently active; this supersedes earlier runtime-context snapshots.",
+			Source: &harness.UserMessageSource{
+				Kind:   harness.MessageSourceRuntimeContext,
+				Form:   "snapshot",
+				Update: true,
+			},
+		}},
 	}
 	if err := validateHarnessInjectedMessages(validInjected); err != nil {
 		t.Fatalf("valid injected messages rejected: %v", err)
@@ -223,6 +239,10 @@ func TestHarnessSkillToolHiddenFromPublicToolUseAndValidated(t *testing.T) {
 		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceTimeContext}}}},
 		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceTimeContext, Form: "snapshot", SampledAtMs: 1}}}},
 		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceTimeContext, Form: "snapshot", SampledAtMs: 1, Sections: []harness.ContextSection{{Name: "time-context", Text: ""}}}}}},
+		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceRuntimeContext}}}},
+		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceRuntimeContext, Form: "snapshot"}}}},
+		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceRuntimeContext, Form: "snapshot", Sections: []harness.ContextSection{{Name: "cwd", Text: ""}}}}}},
+		{{ID: "m", Message: harness.UserMessage{Text: "x", Source: &harness.UserMessageSource{Kind: harness.MessageSourceRuntimeContext, Form: "snapshot", Sections: []harness.ContextSection{{Name: "", Text: "cwd"}}}}}},
 	} {
 		if err := validateHarnessInjectedMessages(bad); !errors.Is(err, ErrProtocol) {
 			t.Fatalf("invalid injected message accepted: %+v, err=%v", bad, err)

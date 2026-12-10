@@ -570,6 +570,30 @@ func TestBasicPressureRetentionPrunerAndToolPairing(t *testing.T) {
 		t.Fatalf("selected range end %d is not tool-pairing balanced: (%t, %v)", rng.End, balanced, err)
 	}
 
+	runtimeSnapshotHistory := []harness.Message{
+		harness.UserMessage{Text: "older user message"},
+		harness.AssistantMessage{Text: "older assistant reply"},
+		harness.UserMessage{Text: "latest user request"},
+		harness.UserMessage{
+			Text: "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n" + strings.Repeat("x", 4000),
+			Source: &harness.UserMessageSource{
+				Kind:     harness.MessageSourceRuntimeContext,
+				Form:     "snapshot",
+				Sections: []harness.ContextSection{{Name: "working-directory", Text: strings.Repeat("x", 4000)}},
+			},
+		},
+	}
+	runtimeMeasurement := compaction.HistoryMeasurement{
+		MessageTokens: []int64{20, 20, 20, 1_500},
+	}
+	runtimeRange, err := basic.SelectCompactableRange(runtimeSnapshotHistory, runtimeMeasurement, 500)
+	if err != nil || runtimeRange == nil {
+		t.Fatalf("SelectCompactableRange with trailing runtime-context = (%+v, %v), want compactable prefix", runtimeRange, err)
+	}
+	if runtimeRange.Start != 0 || runtimeRange.End != 1 {
+		t.Fatalf("SelectCompactableRange compacted latest user request: got [%d..%d], want [0..1]", runtimeRange.Start, runtimeRange.End)
+	}
+
 	indivisible := []harness.Message{
 		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "single", Name: "read", Arguments: "{}"}}},
 		harness.ToolResult{CallID: "single", Text: "result"},

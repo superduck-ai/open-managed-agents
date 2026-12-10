@@ -60,7 +60,7 @@ func isTrailingInjectedReminder(msg harness.Message) bool {
 		return false
 	}
 	switch user.Source.Kind {
-	case harness.MessageSourceTimeContext, harness.MessageSourceSkillCatalog, harness.MessageSourceMCPInstructions:
+	case harness.MessageSourceTimeContext, harness.MessageSourceRuntimeContext, harness.MessageSourceSkillCatalog, harness.MessageSourceMCPInstructions:
 		return true
 	default:
 		return false

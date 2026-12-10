@@ -252,3 +252,45 @@ func TestHarnessModelStreamPersistsReasoningPrivatelyWithoutPublicLeak(t *testin
 		t.Fatalf("tool transition assistant = %#v, want reasoning %#v", transition.Messages[0], wantReasoning)
 	}
 }
+
+func TestHarnessModelStreamCommitsRuntimeContextSnapshot(t *testing.T) {
+	var captured *db.HarnessModelCompletion
+	sink := &capturingHarnessCompactionSink{
+		onPublish: func(_ []json.RawMessage, commit *db.HarnessModelCompletion) {
+			captured = commit
+		},
+	}
+	service := &Service{sink: sink}
+	request := &ModelRequest{
+		StartID:       "sevt_start",
+		CodeSessionID: "cse_test",
+		ThreadID:      "sthr_primary",
+		Model:         "claude-sonnet-4-6",
+		harnessLease:  &db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-ctx"}, Epoch: 1},
+	}
+	snapshotMsg := HarnessInjectedMessage{
+		ID:   "evt-1:runtime-context:abc",
+		Text: "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\nWorking directory: /workspace",
+		Source: &harness.UserMessageSource{
+			Kind:     harness.MessageSourceRuntimeContext,
+			Form:     "snapshot",
+			Sections: []harness.ContextSection{{Name: "working-directory", Text: "Working directory: /workspace"}},
+		},
+	}
+	final := HarnessModelFinal{
+		Facts:            HarnessModelFacts{EndedAt: time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)},
+		Blocks:           []HarnessModelBlock{{Index: 0, Text: "done"}},
+		InjectedMessages: []HarnessInjectedMessage{snapshotMsg},
+		Next:             HarnessModelDone,
+	}
+	if err := service.EndModelRequest(t.Context(), request, final.requestResult(request)); err != nil {
+		t.Fatalf("EndModelRequest with runtime-context snapshot failed: %v", err)
+	}
+	if captured == nil || len(captured.InjectedMessages) != 1 || captured.InjectedMessages[0].ID != snapshotMsg.ID {
+		t.Fatalf("captured completion injected messages = %#v, want %q", captured, snapshotMsg.ID)
+	}
+	user, ok := captured.InjectedMessages[0].Message.(harness.UserMessage)
+	if !ok || user.Source == nil || user.Source.Kind != harness.MessageSourceRuntimeContext || len(user.Source.Sections) != 1 {
+		t.Fatalf("captured runtime-context message = %#v", captured.InjectedMessages[0].Message)
+	}
+}

@@ -17,24 +17,41 @@ var harnessPromptSources embed.FS
 
 var harnessPromptTemplates = template.Must(template.ParseFS(harnessPromptSources, "templates/harness_*.md.tpl"))
 
-type harnessSystemPromptData struct {
+type harnessPlatformPromptData struct {
 	SubagentName      string
 	DelegationEnabled bool
 	InlineAgents      bool
 	SkillsEnabled     bool
-	Environment       string
-	Instructions      string
-	WorkDir           string
-	MemoryCatalog     string
 }
 
-func HarnessModelConfiguration(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage) (string, string, error) {
+type HarnessSystemPromptLayers struct {
+	Platform     string
+	Environment  string
+	Instructions string
+	Session      string
+}
+
+func (l HarnessSystemPromptLayers) IsEmpty() bool {
+	return l.Platform == "" && l.Environment == "" && l.Instructions == "" && l.Session == ""
+}
+
+func (l HarnessSystemPromptLayers) Render() string {
+	parts := make([]string, 0, 4)
+	for _, part := range []string{l.Platform, l.Environment, l.Instructions, l.Session} {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func HarnessModelPromptConfiguration(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage) (string, HarnessSystemPromptLayers, error) {
 	var metadata struct {
 		Config managedAgentRuntimeConfigSchema `json:"config"`
 	}
 	code := claim.CodeSession
 	if err := json.Unmarshal(code.Metadata, &metadata); err != nil {
-		return "", "", fmt.Errorf("decode harness session configuration: %w", err)
+		return "", HarnessSystemPromptLayers{}, fmt.Errorf("decode harness session configuration: %w", err)
 	}
 	config := metadata.Config
 	model, instructions := code.Model, cmp.Or(config.SystemPrompt, config.CustomSystemPrompt)
@@ -43,40 +60,63 @@ func HarnessModelConfiguration(claim db.HarnessTurnClaim, rootSnapshot json.RawM
 		var err error
 		skillsEnabled, err = AgentSnapshotHasSkills(rootSnapshot)
 		if err != nil {
-			return "", "", err
+			return "", HarnessSystemPromptLayers{}, err
 		}
 	}
-	data := harnessSystemPromptData{
+	data := harnessPlatformPromptData{
 		DelegationEnabled: config.Subagents != nil,
 		InlineAgents:      config.Subagents != nil && config.Subagents.InlineAgents,
 		SkillsEnabled:     skillsEnabled,
-		Environment:       strings.TrimSpace(config.AppendSystemPrompt),
-		WorkDir:           code.WorkDir,
-		MemoryCatalog:     strings.TrimSpace(config.MemoryCatalogPrompt),
 	}
 	if claim.Subagent != nil {
 		var snapshot runtimeAgentSnapshot
 		if err := json.Unmarshal(claim.Subagent.AgentSnapshot, &snapshot); err != nil {
-			return "", "", err
+			return "", HarnessSystemPromptLayers{}, err
 		}
 		definition, err := runtimeSubagentDefinition(snapshot, builtinToolCatalog{})
 		if err != nil {
-			return "", "", err
+			return "", HarnessSystemPromptLayers{}, err
 		}
 		childSkills, err := AgentSnapshotHasSkills(claim.Subagent.AgentSnapshot)
 		if err != nil {
-			return "", "", err
+			return "", HarnessSystemPromptLayers{}, err
 		}
 		model, instructions = cmp.Or(definition.Model, model), definition.SystemPrompt
 		data.SubagentName = definition.Name
 		data.SkillsEnabled = childSkills
 	}
-	data.Instructions = strings.TrimRightFunc(instructions, unicode.IsSpace)
-	prompt, err := renderHarnessPrompt("harness_system.md.tpl", data)
+	platform, err := renderHarnessPrompt("harness_system.md.tpl", data)
+	if err != nil {
+		return "", HarnessSystemPromptLayers{}, err
+	}
+	layers := HarnessSystemPromptLayers{
+		Platform:    platform,
+		Environment: strings.TrimSpace(config.AppendSystemPrompt),
+	}
+	if body := strings.TrimRightFunc(instructions, unicode.IsSpace); body != "" {
+		heading := "# Agent instructions"
+		if data.SubagentName != "" {
+			heading = "# Specialist instructions"
+		}
+		layers.Instructions = heading + "\n\n" + body
+	}
+	sessionText := "# This session\n\nWorking directory:"
+	if code.WorkDir != "" {
+		sessionText += " " + code.WorkDir
+	}
+	if memoryCatalog := strings.TrimSpace(config.MemoryCatalogPrompt); memoryCatalog != "" {
+		sessionText += "\n\n" + memoryCatalog
+	}
+	layers.Session = sessionText
+	return model, layers, nil
+}
+
+func HarnessModelConfiguration(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage) (string, string, error) {
+	model, layers, err := HarnessModelPromptConfiguration(claim, rootSnapshot)
 	if err != nil {
 		return "", "", err
 	}
-	return model, prompt, nil
+	return model, layers.Render(), nil
 }
 
 func HarnessModelEffort(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage) (string, error) {

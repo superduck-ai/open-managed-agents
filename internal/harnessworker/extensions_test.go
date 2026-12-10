@@ -18,7 +18,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/guard"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/promptctx"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/systemprompt"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tokenmeter"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
@@ -49,7 +49,7 @@ func TestWorkerWithExtensionsRejectsInvalidExtension(t *testing.T) {
 	if _, err := worker.WithExtensions(nil); !errors.Is(err, cloudharness.ErrInvalidExtension) {
 		t.Fatalf("WithExtensions(nil) err = %v, want ErrInvalidExtension", err)
 	}
-	if _, err := worker.WithExtensions(testWorkerExtension{name: promptctx.BasePromptExtensionName}); !errors.Is(err, cloudharness.ErrInvalidExtension) {
+	if _, err := worker.WithExtensions(testWorkerExtension{name: systemprompt.ExtensionName}); !errors.Is(err, cloudharness.ErrInvalidExtension) {
 		t.Fatalf("duplicate built-in extension err = %v, want ErrInvalidExtension", err)
 	}
 }
@@ -185,7 +185,7 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantNames := []string{
-		promptctx.BasePromptExtensionName,
+		systemprompt.ExtensionName,
 		timecontext.OMAExtensionName,
 		skillsExtensionName,
 		mcpInstructionsExtensionName,
@@ -421,6 +421,95 @@ func TestWorkerBuildToolStepProjectsToolsAndGuidance(t *testing.T) {
 	}
 	if !strings.Contains(assembled.System, "Use CustomInspect for diagnostics.") {
 		t.Fatalf("assembled prompt missing tool guidance: %q", assembled.System)
+	}
+}
+
+func TestWorkerLayeredSystemPromptAndDeterministicToolOrder(t *testing.T) {
+	mcpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"tools":[{"name":"mcp__zeta__query","description":"z","input_schema":{"type":"object"}},{"name":"mcp__alpha__get","description":"a","input_schema":{"type":"object"}}],"server_instructions":[]}`))
+	}))
+	defer mcpServer.Close()
+
+	worker := &Worker{apiURL: mcpServer.URL}
+	pipeline, err := worker.stepPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	session := db.Session{
+		AgentSnapshot: json.RawMessage(`{
+			"tools":[{"type":"agent_toolset_20260401","configs":[{"name":"ask_user_question","enabled":true,"permission_policy":{"type":"always_allow"}}]}],
+			"skills":[{"type":"custom","skill_id":"skill_pdf"}],
+			"mcp_servers":[{"type":"url","name":"docs","url":"https://example.com/mcp"}]
+		}`),
+	}
+	claim := db.HarnessTurnClaim{
+		Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-order"}},
+		CodeSession: db.CodeSession{
+			ExternalID: "cs_order",
+			Model:      "main-model",
+			WorkDir:    "/workspace",
+			Metadata: json.RawMessage(`{
+				"config":{
+					"system_prompt":"  Keep {{agent}} literal.",
+					"append_system_prompt":"# Managed-agent environment\n\nLimited.",
+					"memory_catalog_prompt":"<attached_memory_stores/>",
+					"subagents":{"inlineAgents":true}
+				}
+			}`),
+		},
+	}
+
+	step, _, err := worker.buildToolStep(t.Context(), pipeline, session, claim, "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotNames := make([]string, 0, len(step.Schemas()))
+	for _, schema := range step.Schemas() {
+		gotNames = append(gotNames, schema.Name)
+	}
+	wantNames := []string{
+		"Bash", "Read", "Write", "Edit", "Grep", "Glob",
+		"AskUserQuestion",
+		"list_agents", "send_message", "skill", "subagent",
+		"mcp__alpha__get", "mcp__zeta__query",
+	}
+	if !slices.Equal(gotNames, wantNames) {
+		t.Fatalf("buildToolStep schemas = %v, want %v", gotNames, wantNames)
+	}
+
+	_, legacyPrompt, err := codesessions.HarnessModelConfiguration(claim, session.AgentSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, layers, err := codesessions.HarnessModelPromptConfiguration(claim, session.AgentSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assembled, err := worker.assemblePrompt(t.Context(), "t1", modelConfig{
+		id:           "main-model",
+		prompt:       layers.Render(),
+		promptLayers: layers,
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assembled.System != legacyPrompt {
+		t.Fatalf("layered prompt mismatch:\ngot:\n%s\nwant:\n%s", assembled.System, legacyPrompt)
+	}
+	sectionNames := make([]string, 0, len(assembled.Sections))
+	for _, sec := range assembled.Sections {
+		sectionNames = append(sectionNames, sec.Name)
+	}
+	wantSections := []string{
+		omaPlatformSectionName,
+		omaEnvironmentSectionName,
+		omaInstructionsSectionName,
+		omaSessionSectionName,
+	}
+	if !slices.Equal(sectionNames, wantSections) {
+		t.Fatalf("assembled sections = %v, want %v", sectionNames, wantSections)
 	}
 }
 

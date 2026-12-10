@@ -169,6 +169,7 @@ type modelConfig struct {
 	id              string
 	apiBackend      string
 	prompt          string
+	promptLayers    codesessions.HarnessSystemPromptLayers
 	effort          string
 	maxOutputTokens int64
 	contextWindow   int64
@@ -183,7 +184,7 @@ func (c modelConfig) providerSlug() string {
 }
 
 func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage, catalog llmproviders.Catalog) (modelConfig, error) {
-	modelID, prompt, err := codesessions.HarnessModelConfiguration(claim, rootSnapshot)
+	modelID, promptLayers, err := codesessions.HarnessModelPromptConfiguration(claim, rootSnapshot)
 	if err != nil {
 		return modelConfig{}, err
 	}
@@ -203,7 +204,8 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 	config := modelConfig{
 		id:              selected.QualifiedModelID(),
 		apiBackend:      apiBackend,
-		prompt:          prompt,
+		prompt:          promptLayers.Render(),
+		promptLayers:    promptLayers,
 		effort:          effort,
 		maxOutputTokens: defaultMaxOutputTokens,
 		contextWindow:   defaultContextWindow,

@@ -325,6 +325,9 @@ func (p *StepPipeline) PrepareStep(ctx context.Context, input PrepareStepInput) 
 		Inputs:                   input.Inputs,
 		History:                  input.History,
 		Prompt:                   prompt,
+		RefreshContexts: func(refreshCtx context.Context, current AssembledPrompt) (AssembledPrompt, error) {
+			return p.RefreshPromptContexts(refreshCtx, current, promptInput)
+		},
 	})
 	if err != nil {
 		return PreStepDecision{}, err
@@ -332,6 +335,7 @@ func (p *StepPipeline) PrepareStep(ctx context.Context, input PrepareStepInput) 
 	if decision.Reject {
 		return decision, fmt.Errorf("%w: %s", ErrStepRejected, decision.RejectReason)
 	}
+	decision.Prompt = p.enforcePromptInvariants(decision.Prompt, prompt, promptInput.SuppressOptionalContext)
 	return decision, nil
 }
 

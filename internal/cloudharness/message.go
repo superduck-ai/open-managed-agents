@@ -16,6 +16,7 @@ const (
 	MessageSourceMCPInstructions      = "mcp-instructions"
 	MessageSourceCompactionCheckpoint = "compaction-checkpoint"
 	MessageSourceTimeContext          = "time-context"
+	MessageSourceRuntimeContext       = "runtime-context"
 )
 
 type ContextSection struct {

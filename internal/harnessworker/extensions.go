@@ -6,6 +6,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/promptctx"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/systemprompt"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -15,6 +16,11 @@ import (
 const (
 	skillsExtensionName          = "skills"
 	mcpInstructionsExtensionName = "mcp-instructions"
+
+	omaPlatformSectionName     = "oma:platform"
+	omaEnvironmentSectionName  = "oma:environment"
+	omaInstructionsSectionName = "oma:instructions"
+	omaSessionSectionName      = "oma:session"
 
 	skillsPreStepPriority = 100
 	mcpPreStepPriority    = 200
@@ -62,12 +68,65 @@ func toCloudInjectedMessages(items []codesessions.HarnessInjectedMessage) []clou
 
 func (w *Worker) defaultExtensions(rt *workerCompactionRuntime) []cloudharness.Extension {
 	exts := []cloudharness.Extension{
-		promptctx.NewBasePromptExtension(func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
-			scope, ok := stepScopeFromContext(ctx)
-			if !ok {
-				return "", nil
-			}
-			return scope.model.prompt, nil
+		systemprompt.New(systemprompt.Config{
+			ToolOrder: systemprompt.DefaultSandboxToolOrder(),
+			Sections: []cloudharness.PromptSection{
+				{
+					Name:  omaPlatformSectionName,
+					Order: systemprompt.OrderPlatform,
+					Render: func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
+						scope, ok := stepScopeFromContext(ctx)
+						if !ok {
+							return "", nil
+						}
+						return scope.model.promptLayers.Platform, nil
+					},
+				},
+				{
+					Name:  promptctx.BasePromptSectionName,
+					Order: promptctx.BasePromptSectionOrder,
+					Render: func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
+						scope, ok := stepScopeFromContext(ctx)
+						if !ok || !scope.model.promptLayers.IsEmpty() {
+							return "", nil
+						}
+						return scope.model.prompt, nil
+					},
+				},
+				{
+					Name:  omaEnvironmentSectionName,
+					Order: systemprompt.OrderEnvironment,
+					Render: func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
+						scope, ok := stepScopeFromContext(ctx)
+						if !ok {
+							return "", nil
+						}
+						return scope.model.promptLayers.Environment, nil
+					},
+				},
+				{
+					Name:  omaInstructionsSectionName,
+					Order: systemprompt.OrderAgentInstructions,
+					Render: func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
+						scope, ok := stepScopeFromContext(ctx)
+						if !ok {
+							return "", nil
+						}
+						return scope.model.promptLayers.Instructions, nil
+					},
+				},
+				{
+					Name:  omaSessionSectionName,
+					Order: systemprompt.OrderSessionContext,
+					Render: func(ctx context.Context, _ cloudharness.PromptAssembleInput) (string, error) {
+						scope, ok := stepScopeFromContext(ctx)
+						if !ok {
+							return "", nil
+						}
+						return scope.model.promptLayers.Session, nil
+					},
+				},
+			},
 		}),
 		timecontext.NewOMAExtension(timecontext.Config{
 			TimeZone: timecontext.DefaultTimeZone,

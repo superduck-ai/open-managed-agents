@@ -23,6 +23,8 @@ type InjectedMessage struct {
 	Message UserMessage
 }
 
+type PromptContextRefreshFunc func(ctx context.Context, current AssembledPrompt) (AssembledPrompt, error)
+
 type PreStepRequest struct {
 	ThreadID                 ThreadID
 	Provider                 string
@@ -35,6 +37,7 @@ type PreStepRequest struct {
 	Inputs                   []StepInput
 	History                  []Message
 	Prompt                   AssembledPrompt
+	RefreshContexts          PromptContextRefreshFunc
 }
 
 type PreStepDecision struct {
@@ -211,6 +214,18 @@ func (b *ExtensionBuilder) PromptContext(pc PromptContext) *ExtensionBuilder {
 	return b
 }
 
+func (b *ExtensionBuilder) SuppressOptionalContext(suppress bool) *ExtensionBuilder {
+	b.prompt.SetSuppressOptionalContext(suppress)
+	return b
+}
+
+func (b *ExtensionBuilder) SetToolOrder(order []string) *ExtensionBuilder {
+	if err := b.tools.SetToolOrder(order); err != nil {
+		b.errs = append(b.errs, err)
+	}
+	return b
+}
+
 func (b *ExtensionBuilder) UsePreStep(name string, priority int, mw PreStepMiddleware) *ExtensionBuilder {
 	if name == "" || mw == nil {
 		b.errs = append(b.errs, fmt.Errorf("%w: pre-step middleware %q requires a name and handler", ErrInvalidExtension, name))
@@ -369,6 +384,20 @@ func (p *StepPipeline) AssemblePrompt(ctx context.Context, input PromptAssembleI
 		return AssembledPrompt{}, nil
 	}
 	return p.prompt.Assemble(ctx, input)
+}
+
+func (p *StepPipeline) RefreshPromptContexts(ctx context.Context, current AssembledPrompt, input PromptAssembleInput) (AssembledPrompt, error) {
+	if p == nil || p.prompt == nil {
+		return current, nil
+	}
+	return p.prompt.RefreshContexts(ctx, current, input)
+}
+
+func (p *StepPipeline) enforcePromptInvariants(assembled AssembledPrompt, baseline AssembledPrompt, suppressOptional bool) AssembledPrompt {
+	if p == nil || p.prompt == nil {
+		return (&PromptAssembler{}).EnforceInvariants(assembled, baseline, suppressOptional)
+	}
+	return p.prompt.EnforceInvariants(assembled, baseline, suppressOptional)
 }
 
 func (p *StepPipeline) RunPreStep(ctx context.Context, req PreStepRequest) (PreStepDecision, error) {

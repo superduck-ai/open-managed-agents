@@ -536,6 +536,15 @@ func validateHarnessInjectedMessages(messages []harness.MessageWithID) error {
 					return fmt.Errorf("%w: invalid injected time context section", ErrProtocol)
 				}
 			}
+		case harness.MessageSourceRuntimeContext:
+			if user.Source.Form != "snapshot" || (len(user.Source.Sections) == 0 && !user.Source.Update) {
+				return fmt.Errorf("%w: invalid injected runtime context metadata", ErrProtocol)
+			}
+			for _, section := range user.Source.Sections {
+				if section.Name == "" || section.Text == "" {
+					return fmt.Errorf("%w: invalid injected runtime context section", ErrProtocol)
+				}
+			}
 		default:
 			return fmt.Errorf("%w: unsupported injected message source", ErrProtocol)
 		}

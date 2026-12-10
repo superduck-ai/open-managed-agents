@@ -62,14 +62,14 @@ function AuthenticatedInvitationsPage() {
     async (action: 'accept' | 'decline' | null, remaining: number, invitation?: Invitation) => {
       if (action === 'accept' && invitation) {
         const targetName = invitation.organization_name || invitation.organization_uuid;
+        let didSwitch = false;
         if (organizations && invitation.organization_uuid) {
-          let switched = false;
           try {
-            switched = await organizations.switchOrganization(invitation.organization_uuid);
+            didSwitch = await organizations.switchOrganization(invitation.organization_uuid);
           } catch {
-            switched = false;
+            didSwitch = false;
           }
-          if (!switched) {
+          if (!didSwitch) {
             throw new InvitationSwitchError(
               msg(
                 'invitations.switchFailed',
@@ -81,9 +81,11 @@ function AuthenticatedInvitationsPage() {
         }
         await navigate({ href: '/', replace: true });
         toast.success(
-          msg('invitations.acceptedAndSwitched', 'Joined and switched to {organization}.', {
-            organization: targetName,
-          }),
+          didSwitch
+            ? msg('invitations.acceptedAndSwitched', 'Joined and switched to {organization}.', {
+                organization: targetName,
+              })
+            : msg('invitations.acceptedToast', 'Joined {organization}.', { organization: targetName }),
         );
         return;
       }
@@ -102,6 +104,7 @@ function AuthenticatedInvitationsPage() {
         loading={invitations.isLoading}
         retry={() => void invitations.refetch()}
         onResolved={onResolved}
+        refreshAccountOnAccept={!organizations}
         standalone
       />
       <div className="flex flex-col items-center gap-2">

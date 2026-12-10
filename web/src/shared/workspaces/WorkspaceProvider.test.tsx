@@ -333,6 +333,14 @@ test('重开浏览器仅保留 localStorage 时恢复上次组织和工作区，
   await waitFor(() => expect(screen.getByTestId('scope').textContent).toBe('a:ws-a:self-a'));
 });
 
+test('显式切换到缺失组织时回退有效组织并返回 false', async () => {
+  mockWorkspaces();
+  mount();
+  await waitFor(() => expect(screen.getByTestId('scope').textContent).toBe('a:ws-a:self-a'));
+  await act(async () => expect(await organizations.switchOrganization('missing')).toBe(false));
+  expect(screen.getByTestId('scope').textContent).toBe('a:ws-a:self-a');
+});
+
 test('连续快速切换时旧组织迟到响应不能覆盖最后选择', async () => {
   let completeB!: (response: Response) => void;
   globalThis.fetch = mock(async (input) => {

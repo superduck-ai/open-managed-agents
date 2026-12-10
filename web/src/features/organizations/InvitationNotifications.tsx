@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Bell, Mail } from 'lucide-react';
 import { useAuth } from '../../shared/auth/context';
@@ -12,6 +12,8 @@ import { listInvitations, type Invitation } from './api';
 import { InvitationList } from './InvitationList';
 import { useScopeConfirmation } from './useScopeConfirmation';
 
+const ACCEPTED_TOAST_ID = 'invitation-accepted';
+
 export function InvitationNotifications() {
   const { account, status } = useAuth();
   const organizations = useOrganizations();
@@ -23,6 +25,12 @@ export function InvitationNotifications() {
   const [processing, setProcessing] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const details = useRef<HTMLDivElement>(null);
+  useEffect(
+    () => () => {
+      toast.dismiss(ACCEPTED_TOAST_ID);
+    },
+    [],
+  );
   const query = useQuery({
     queryKey: ['invitations', account?.uuid],
     queryFn: listInvitations,
@@ -31,6 +39,30 @@ export function InvitationNotifications() {
     refetchInterval: 60000,
   });
   const count = query.data?.data.length;
+  const handleResolved = async (action: 'accept' | 'decline' | null, _remaining: number, invitation?: Invitation) => {
+    setDetailsOpen(false);
+    if (action !== 'accept' || !invitation) return;
+    const targetOrgUuid = invitation.organization_uuid;
+    const targetOrgName = invitation.organization_name || targetOrgUuid;
+    const canSwitch = Boolean(organizations && targetOrgUuid && targetOrgUuid !== organizations.orgUuid);
+    toast.success(
+      msg('invitations.acceptedToast', 'Joined {organization}.', { organization: targetOrgName }),
+      canSwitch
+        ? {
+            id: ACCEPTED_TOAST_ID,
+            duration: 8000,
+            action: {
+              label: msg('invitations.switchNow', 'Switch now'),
+              onClick: () => {
+                confirmation.request(() => {
+                  void organizations?.switchOrganization(targetOrgUuid).catch(() => false);
+                });
+              },
+            },
+          }
+        : { id: ACCEPTED_TOAST_ID },
+    );
+  };
   return (
     <>
       <Popover
@@ -137,28 +169,7 @@ export function InvitationNotifications() {
               loading={false}
               error={null}
               retry={() => void query.refetch()}
-              onResolved={async (action, _remaining, invitation) => {
-                setDetailsOpen(false);
-                if (action !== 'accept' || !invitation) return;
-                const targetOrgUuid = invitation.organization_uuid;
-                const targetOrgName = invitation.organization_name || targetOrgUuid;
-                const canSwitch = Boolean(organizations && targetOrgUuid && targetOrgUuid !== organizations.orgUuid);
-                toast.success(
-                  msg('invitations.acceptedToast', 'Joined {organization}.', { organization: targetOrgName }),
-                  canSwitch
-                    ? {
-                        action: {
-                          label: msg('invitations.switchNow', 'Switch now'),
-                          onClick: () => {
-                            confirmation.request(() => {
-                              void organizations?.switchOrganization(targetOrgUuid);
-                            });
-                          },
-                        },
-                      }
-                    : undefined,
-                );
-              }}
+              onResolved={handleResolved}
             />
           )}
         </DialogContent>

@@ -1,5 +1,5 @@
 import { useI18n, useFormatters } from '../../shared/i18n';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../../shared/auth/context';
 import { Button } from '../../shared/ui/button';
@@ -11,13 +11,20 @@ import {
   type Invitation,
 } from './api';
 
-type RecoveryState = {
-  stage: 'refresh' | 'resolve';
-  action: 'accept' | 'decline' | null;
-  invitation?: Invitation;
-  remaining?: number;
-  retryLabel: string;
-};
+type RecoveryState =
+  | {
+      stage: 'refresh';
+      action: 'accept' | 'decline';
+      invitation: Invitation;
+      retryLabel: string;
+    }
+  | {
+      stage: 'resolve';
+      action: 'accept' | 'decline' | null;
+      invitation?: Invitation;
+      remaining: number;
+      retryLabel: string;
+    };
 
 export function InvitationList({
   invitations,
@@ -26,6 +33,7 @@ export function InvitationList({
   retry,
   onResolved,
   standalone = false,
+  refreshAccountOnAccept = true,
   onProcessingChange,
 }: {
   invitations?: Invitation[];
@@ -34,6 +42,7 @@ export function InvitationList({
   retry: () => void;
   onResolved?: (action: 'accept' | 'decline' | null, remaining: number, invitation?: Invitation) => Promise<void>;
   standalone?: boolean;
+  refreshAccountOnAccept?: boolean;
   onProcessingChange?: (processing: boolean) => void;
 }) {
   const { msg } = useI18n();
@@ -46,43 +55,44 @@ export function InvitationList({
   const [recovery, setRecovery] = useState<RecoveryState | null>(null);
   const queryKey = ['invitations', account?.uuid];
 
-  const resolveAfterRefresh = async (
-    action: 'accept' | 'decline' | null,
-    remaining: number,
-    invitation?: Invitation,
-  ) => {
-    setRecovery(null);
-    setActionError(null);
-    try {
-      await onResolved?.(action, remaining, invitation);
-    } catch (cause) {
-      const isSwitchError = cause instanceof InvitationSwitchError;
-      setRecovery({
-        stage: 'resolve',
-        action,
-        invitation,
-        remaining,
-        retryLabel: isSwitchError
-          ? msg('invitations.retrySwitch', 'Retry switch')
-          : msg('invitations.retryRefresh', 'Retry refresh'),
-      });
-      setActionError(
-        isSwitchError
-          ? cause.message
-          : invitationErrorMessage(
-              cause,
-              msg('invitations.returnFailed', 'Could not return to the console. Try again.'),
-              msg,
-            ),
-      );
-    }
-  };
+  const resolveAfterRefresh = useCallback(
+    async (action: 'accept' | 'decline' | null, remaining: number, invitation?: Invitation) => {
+      setRecovery(null);
+      setActionError(null);
+      try {
+        await onResolved?.(action, remaining, invitation);
+      } catch (cause) {
+        const isSwitchError = cause instanceof InvitationSwitchError;
+        setRecovery({
+          stage: 'resolve',
+          action,
+          invitation,
+          remaining,
+          retryLabel: isSwitchError ? msg('invitations.retrySwitch', 'Retry switch') : msg('common.retry', 'Retry'),
+        });
+        setActionError(
+          isSwitchError
+            ? cause.message
+            : invitationErrorMessage(
+                cause,
+                msg('invitations.returnFailed', 'Could not return to the console. Try again.'),
+                msg,
+              ),
+        );
+      }
+    },
+    [msg, onResolved],
+  );
 
-  const refreshAfterResponse = async (action: 'accept' | 'decline' | null, invitation?: Invitation) => {
+  const refreshAfterResponse = async (action: 'accept' | 'decline', invitation: Invitation) => {
     setRecovery(null);
     setActionError(null);
     try {
-      await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey, exact: true }, { throwOnError: true })]);
+      const tasks: Promise<unknown>[] = [
+        queryClient.invalidateQueries({ queryKey, exact: true }, { throwOnError: true }),
+      ];
+      if (action !== 'accept' || refreshAccountOnAccept) tasks.unshift(refresh());
+      await Promise.all(tasks);
     } catch (cause) {
       setRecovery({
         stage: 'refresh',
@@ -111,7 +121,7 @@ export function InvitationList({
     setRetrying(true);
     onProcessingChange?.(true);
     try {
-      if (recovery.stage === 'resolve' && recovery.remaining !== undefined) {
+      if (recovery.stage === 'resolve') {
         await resolveAfterRefresh(recovery.action, recovery.remaining, recovery.invitation);
       } else {
         await refreshAfterResponse(recovery.action, recovery.invitation);
@@ -124,22 +134,8 @@ export function InvitationList({
 
   useEffect(() => {
     if (!standalone || loading || error || pending || retrying || recovery || invitations?.length !== 0) return;
-    void onResolved?.(null, 0).catch((cause) => {
-      setRecovery({
-        stage: 'resolve',
-        action: null,
-        remaining: 0,
-        retryLabel: msg('invitations.retryRefresh', 'Retry refresh'),
-      });
-      setActionError(
-        invitationErrorMessage(
-          cause,
-          msg('invitations.returnFailed', 'Could not return to the console. Try again.'),
-          msg,
-        ),
-      );
-    });
-  }, [standalone, loading, error, pending, retrying, recovery, invitations, onResolved, msg]);
+    void resolveAfterRefresh(null, 0);
+  }, [standalone, loading, error, pending, retrying, recovery, invitations, resolveAfterRefresh]);
 
   const respond = async (invitation: Invitation, action: 'accept' | 'decline') => {
     if (pending || retrying || recovery) return;

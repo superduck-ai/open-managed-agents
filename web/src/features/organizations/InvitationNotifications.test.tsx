@@ -59,7 +59,7 @@ function mount(fail = false, options?: { dirty?: boolean }) {
   }) as typeof fetch;
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
-  render(
+  const view = render(
     <I18nProvider initialLocale="en">
       <ThemeProvider>
         <Toaster portal={false} />
@@ -90,7 +90,7 @@ function mount(fail = false, options?: { dirty?: boolean }) {
       </ThemeProvider>
     </I18nProvider>,
   );
-  return { writes, client, switchOrganization };
+  return { writes, client, switchOrganization, view };
 }
 
 test('invitation load failure offers retry without claiming zero pending invitations', async () => {
@@ -184,4 +184,14 @@ test('quick switch action asks for confirmation when unsaved changes exist', asy
   expect(switchOrganization).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Discard and switch' }));
   expect(switchOrganization).toHaveBeenCalledWith('Research');
+});
+
+test('unmounting dismisses the quick switch toast', async () => {
+  const { view } = mount();
+  fireEvent.click(await screen.findByRole('button', { name: 'Invitations, 2 pending' }));
+  fireEvent.click(screen.getByRole('button', { name: /Research/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept' }));
+  expect(await screen.findByText('Joined Research.')).toBeTruthy();
+  view.unmount();
+  await waitFor(() => expect(screen.queryByText('Joined Research.')).toBeNull());
 });

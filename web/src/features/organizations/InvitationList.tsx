@@ -3,7 +3,21 @@ import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useAuth } from '../../shared/auth/context';
 import { Button } from '../../shared/ui/button';
-import { invitationErrorMessage, organizationRoleLabel, respondToInvitation, type Invitation } from './api';
+import {
+  InvitationSwitchError,
+  invitationErrorMessage,
+  organizationRoleLabel,
+  respondToInvitation,
+  type Invitation,
+} from './api';
+
+type RecoveryState = {
+  stage: 'refresh' | 'resolve';
+  action: 'accept' | 'decline' | null;
+  invitation?: Invitation;
+  remaining?: number;
+  retryLabel: string;
+};
 
 export function InvitationList({
   invitations,
@@ -18,7 +32,7 @@ export function InvitationList({
   error: unknown;
   loading: boolean;
   retry: () => void;
-  onResolved?: (action: 'accept' | 'decline' | null, remaining: number) => Promise<void>;
+  onResolved?: (action: 'accept' | 'decline' | null, remaining: number, invitation?: Invitation) => Promise<void>;
   standalone?: boolean;
   onProcessingChange?: (processing: boolean) => void;
 }) {
@@ -27,20 +41,55 @@ export function InvitationList({
   const { account, refresh } = useAuth();
   const queryClient = useQueryClient();
   const [pending, setPending] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [completedAction, setCompletedAction] = useState<'accept' | 'decline' | null>(null);
-  const [refreshFailed, setRefreshFailed] = useState(false);
+  const [recovery, setRecovery] = useState<RecoveryState | null>(null);
   const queryKey = ['invitations', account?.uuid];
-  const refreshAfterResponse = async (action = completedAction) => {
-    setRefreshFailed(false);
+
+  const resolveAfterRefresh = async (
+    action: 'accept' | 'decline' | null,
+    remaining: number,
+    invitation?: Invitation,
+  ) => {
+    setRecovery(null);
+    setActionError(null);
+    try {
+      await onResolved?.(action, remaining, invitation);
+    } catch (cause) {
+      const isSwitchError = cause instanceof InvitationSwitchError;
+      setRecovery({
+        stage: 'resolve',
+        action,
+        invitation,
+        remaining,
+        retryLabel: isSwitchError
+          ? msg('invitations.retrySwitch', 'Retry switch')
+          : msg('invitations.retryRefresh', 'Retry refresh'),
+      });
+      setActionError(
+        isSwitchError
+          ? cause.message
+          : invitationErrorMessage(
+              cause,
+              msg('invitations.returnFailed', 'Could not return to the console. Try again.'),
+              msg,
+            ),
+      );
+    }
+  };
+
+  const refreshAfterResponse = async (action: 'accept' | 'decline' | null, invitation?: Invitation) => {
+    setRecovery(null);
     setActionError(null);
     try {
       await Promise.all([refresh(), queryClient.invalidateQueries({ queryKey, exact: true }, { throwOnError: true })]);
-      const remaining = queryClient.getQueryData<{ data: Invitation[] }>(queryKey)?.data.length;
-      if (remaining !== undefined) await onResolved?.(action, remaining);
-      setCompletedAction(null);
     } catch (cause) {
-      setRefreshFailed(true);
+      setRecovery({
+        stage: 'refresh',
+        action,
+        invitation,
+        retryLabel: msg('invitations.retryRefresh', 'Retry refresh'),
+      });
       setActionError(
         invitationErrorMessage(
           cause,
@@ -51,13 +100,37 @@ export function InvitationList({
           msg,
         ),
       );
+      return;
+    }
+    const remaining = queryClient.getQueryData<{ data: Invitation[] }>(queryKey)?.data.length;
+    if (remaining !== undefined) await resolveAfterRefresh(action, remaining, invitation);
+  };
+
+  const retryRecovery = async () => {
+    if (!recovery || pending || retrying) return;
+    setRetrying(true);
+    onProcessingChange?.(true);
+    try {
+      if (recovery.stage === 'resolve' && recovery.remaining !== undefined) {
+        await resolveAfterRefresh(recovery.action, recovery.remaining, recovery.invitation);
+      } else {
+        await refreshAfterResponse(recovery.action, recovery.invitation);
+      }
+    } finally {
+      setRetrying(false);
+      onProcessingChange?.(false);
     }
   };
+
   useEffect(() => {
-    if (!standalone || loading || error || pending || completedAction || refreshFailed || invitations?.length !== 0)
-      return;
+    if (!standalone || loading || error || pending || retrying || recovery || invitations?.length !== 0) return;
     void onResolved?.(null, 0).catch((cause) => {
-      setRefreshFailed(true);
+      setRecovery({
+        stage: 'resolve',
+        action: null,
+        remaining: 0,
+        retryLabel: msg('invitations.retryRefresh', 'Retry refresh'),
+      });
       setActionError(
         invitationErrorMessage(
           cause,
@@ -66,20 +139,24 @@ export function InvitationList({
         ),
       );
     });
-  }, [standalone, loading, error, pending, completedAction, refreshFailed, invitations, onResolved, msg]);
+  }, [standalone, loading, error, pending, retrying, recovery, invitations, onResolved, msg]);
+
   const respond = async (invitation: Invitation, action: 'accept' | 'decline') => {
-    if (pending || refreshFailed) return;
+    if (pending || retrying || recovery) return;
     setPending(invitation.id);
     onProcessingChange?.(true);
     setActionError(null);
     try {
       const result = await respondToInvitation(invitation.id, action);
-      setCompletedAction(action);
+      const resolvedInvitation = {
+        ...invitation,
+        organization_uuid: result.organization_uuid || invitation.organization_uuid,
+      };
       await queryClient.cancelQueries({ queryKey, exact: true });
       queryClient.setQueryData<{ data: Invitation[] }>(queryKey, (current) => ({
         data: current?.data.filter((item) => item.id !== result.id) ?? [],
       }));
-      await refreshAfterResponse(action);
+      await refreshAfterResponse(action, resolvedInvitation);
     } catch (cause) {
       setActionError(invitationErrorMessage(cause, undefined, msg));
     } finally {
@@ -87,6 +164,9 @@ export function InvitationList({
       onProcessingChange?.(false);
     }
   };
+
+  const actionsDisabled = Boolean(pending) || retrying || Boolean(recovery);
+
   return (
     <div
       className={`subtle-scrollbar min-h-0 min-w-0 space-y-3 overflow-y-auto text-sm [overflow-wrap:anywhere] ${standalone ? 'max-h-[60vh]' : ''}`}
@@ -105,12 +185,14 @@ export function InvitationList({
           {actionError}
         </p>
       )}
-      {refreshFailed && (
-        <Button variant="outline" onClick={() => void refreshAfterResponse()}>
-          {msg('invitations.retryRefresh', 'Retry refresh')}
+      {recovery && (
+        <Button variant="outline" disabled={retrying} onClick={() => void retryRecovery()}>
+          {recovery.retryLabel}
         </Button>
       )}
-      {!loading && !error && !invitations?.length && <p>{msg('invitations.empty', 'No pending invitations.')}</p>}
+      {!loading && !error && !recovery && !invitations?.length && (
+        <p>{msg('invitations.empty', 'No pending invitations.')}</p>
+      )}
       {invitations?.map((invitation) => (
         <div
           key={invitation.id}
@@ -134,12 +216,12 @@ export function InvitationList({
             </span>
           </div>
           <div className={standalone ? 'mx-auto flex max-w-xs flex-col gap-2' : 'flex gap-2'}>
-            <Button disabled={Boolean(pending) || refreshFailed} onClick={() => void respond(invitation, 'accept')}>
+            <Button disabled={actionsDisabled} onClick={() => void respond(invitation, 'accept')}>
               {msg('invitations.accept', 'Accept')}
             </Button>
             <Button
               variant={standalone ? 'link' : 'outline'}
-              disabled={Boolean(pending) || refreshFailed}
+              disabled={actionsDisabled}
               onClick={() => void respond(invitation, 'decline')}
             >
               {msg('invitations.decline', 'Decline')}

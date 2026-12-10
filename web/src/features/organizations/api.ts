@@ -46,6 +46,8 @@ export function invitationErrorMessage(error: unknown, fallback?: string, msg?: 
   }
 }
 
+export class InvitationSwitchError extends Error {}
+
 export type Invitation = {
   id: string;
   organization_uuid: string;

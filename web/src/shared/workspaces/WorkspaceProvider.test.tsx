@@ -75,6 +75,8 @@ function mount({
   dirty = false,
   initialAccount = account,
   preferredOrg,
+  persistedOrg,
+  persistedWorkspace,
 }: {
   refresh?: AuthContextValue['refresh'];
   navigate?: (workspaceId: string) => Promise<void>;
@@ -82,9 +84,14 @@ function mount({
   dirty?: boolean;
   initialAccount?: AuthAccount;
   preferredOrg?: string;
+  persistedOrg?: string;
+  persistedWorkspace?: string;
 } = {}) {
   resetTestDom('https://oma.duck.ai/workspaces/ws-a/agents/agent-detail');
   if (preferredOrg) window.sessionStorage.setItem('oma.organization.account', preferredOrg);
+  if (persistedOrg) window.localStorage.setItem('oma.organization.account', persistedOrg);
+  if (persistedOrg && persistedWorkspace)
+    window.localStorage.setItem(`oma.workspace.account.${persistedOrg}`, persistedWorkspace);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const auth: AuthContextValue = {
     account: initialAccount,
@@ -304,7 +311,26 @@ test('初始化保留深链并选用该组织真实工作区，显式切换才�
   expect(screen.getByTestId('scope').textContent).toBe('b:ws-b:self-b');
   expect(window.sessionStorage.getItem('oma.organization.account')).toBe('b');
   expect(window.localStorage.getItem('oma.workspace.account.b')).toBe('ws-b');
-  expect(window.localStorage.getItem('oma.organization.account')).toBeNull();
+  expect(window.localStorage.getItem('oma.organization.account')).toBe('b');
+});
+
+test('重开浏览器仅保留 localStorage 时恢复上次组织和工作区，且不覆盖其他标签页的 sessionStorage', async () => {
+  globalThis.fetch = mock(async (input) => {
+    const path = String(input);
+    if (path.startsWith('/api/bootstrap')) return Response.json({ account, csrf_token: 'csrf' });
+    const org = path.split('/').at(-2)!;
+    if (org === 'b')
+      return Response.json([
+        { id: 'ws-b', name: 'Default', type: 'workspace', is_default: true, effective_role: 'workspace_user' },
+        { id: 'ws-b-custom', name: 'Custom', type: 'workspace', effective_role: 'workspace_user' },
+      ]);
+    return Response.json(workspaces(org));
+  }) as typeof fetch;
+  mount({ persistedOrg: 'b', persistedWorkspace: 'ws-b-custom' });
+  await waitFor(() => expect(screen.getByTestId('scope').textContent).toBe('b:ws-b-custom:self-b'));
+  cleanup();
+  mount({ preferredOrg: 'a', persistedOrg: 'c' });
+  await waitFor(() => expect(screen.getByTestId('scope').textContent).toBe('a:ws-a:self-a'));
 });
 
 test('连续快速切换时旧组织迟到响应不能覆盖最后选择', async () => {

@@ -11,6 +11,8 @@ import {
 } from '@tanstack/react-router';
 import { AuthContext, type AuthStatus } from '../../shared/auth/context';
 import { OrganizationContext } from '../../shared/organizations/context';
+import { ThemeProvider } from '../../shared/theme/ThemeProvider';
+import { Toaster, toast } from '../../shared/ui/sonner';
 import { InvitationEntryGate } from './InvitationEntryGate';
 import { InvitationsPage } from './InvitationsPage';
 import { invitationReturnTo } from './api';
@@ -18,6 +20,7 @@ import { invitationReturnTo } from './api';
 const { cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
 const originalFetch = globalThis.fetch;
 afterEach(() => {
+  toast.dismiss();
   cleanup();
   globalThis.fetch = originalFetch;
 });
@@ -56,31 +59,34 @@ function mount(path = '/agents/original', status: AuthStatus = 'authenticated', 
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <I18nProvider initialLocale={locale}>
-      <QueryClientProvider client={queryClient}>
-        <AuthContext.Provider
-          value={{
-            status,
-            account:
-              status === 'authenticated'
-                ? { uuid: 'account', email_address: 'test@example.com', memberships: [] }
-                : null,
-            refresh,
-            logout: async () => {},
-          }}
-        >
-          <OrganizationContext.Provider
+      <ThemeProvider>
+        <Toaster portal={false} />
+        <QueryClientProvider client={queryClient}>
+          <AuthContext.Provider
             value={{
-              memberships: [],
-              switching: false,
-              error: new Error('旧组织已失效'),
-              switchOrganization,
-              retry: async () => true,
+              status,
+              account:
+                status === 'authenticated'
+                  ? { uuid: 'account', email_address: 'test@example.com', memberships: [] }
+                  : null,
+              refresh,
+              logout: async () => {},
             }}
           >
-            <RouterProvider router={router} />
-          </OrganizationContext.Provider>
-        </AuthContext.Provider>
-      </QueryClientProvider>
+            <OrganizationContext.Provider
+              value={{
+                memberships: [],
+                switching: false,
+                error: new Error('旧组织已失效'),
+                switchOrganization,
+                retry: async () => true,
+              }}
+            >
+              <RouterProvider router={router} />
+            </OrganizationContext.Provider>
+          </AuthContext.Provider>
+        </QueryClientProvider>
+      </ThemeProvider>
     </I18nProvider>,
   );
   return { router, refresh, switchOrganization, queryClient };
@@ -168,10 +174,36 @@ test('接受后刷新失败留在邀请页，重试只刷新不重复接受', as
   fireEvent.click(retry);
   await screen.findByText('控制台首页');
   expect(accepts).toBe(1);
-  expect(switchOrganization).not.toHaveBeenCalled();
+  expect(switchOrganization).toHaveBeenCalledWith('new-org');
+  expect(await screen.findByText('已加入并切换至「受邀组织」')).toBeTruthy();
 });
 
-test('拒绝后仍有邀请继续展示，接受后直接回原组织首页', async () => {
+test('接受后切换组织失败留在邀请页，重试只切换组织不重复接受', async () => {
+  let accepted = false;
+  let accepts = 0;
+  globalThis.fetch = mock(async (input) => {
+    if (String(input).endsWith('/accept')) {
+      accepted = true;
+      accepts++;
+      return Response.json({ id: invitation.id, status: 'accepted', organization_uuid: 'new-org' });
+    }
+    return Response.json({ data: accepted ? [] : [invitation] });
+  }) as typeof fetch;
+  const { router, switchOrganization } = mount('/invites');
+  switchOrganization.mockResolvedValueOnce(false);
+  fireEvent.click(await screen.findByRole('button', { name: '接受', exact: true }));
+  await screen.findByText('已加入「受邀组织」，但切换到新组织失败，请重试切换。');
+  const retry = await screen.findByRole('button', { name: '重试切换' });
+  expect(router.state.location.pathname).toBe('/invites');
+  fireEvent.click(retry);
+  await screen.findByText('控制台首页');
+  expect(accepts).toBe(1);
+  expect(switchOrganization).toHaveBeenCalledTimes(2);
+  expect(switchOrganization).toHaveBeenLastCalledWith('new-org');
+  expect(await screen.findByText('已加入并切换至「受邀组织」')).toBeTruthy();
+});
+
+test('拒绝后仍有邀请继续展示，接受后自动切换到新组织并进入首页', async () => {
   let pending = [invitation, { ...invitation, id: 'invite-second', organization_name: '另一组织' }];
   globalThis.fetch = mock(async (input) => {
     const path = String(input);
@@ -192,10 +224,12 @@ test('拒绝后仍有邀请继续展示，接受后直接回原组织首页', as
   await waitFor(() => expect(pending.map((item) => item.id)).toEqual(['invite-first']));
   await waitFor(() => expect(Boolean(screen.queryByText('管理员邀请你加入 另一组织'))).toBe(false));
   expect(router.state.location.pathname).toBe('/invites');
+  expect(switchOrganization).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: '接受', exact: true }));
   await screen.findByText('控制台首页');
-  expect(switchOrganization).not.toHaveBeenCalled();
+  expect(switchOrganization).toHaveBeenCalledWith('new-org');
   await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  expect(await screen.findByText('已加入并切换至「受邀组织」')).toBeTruthy();
   expect(screen.queryByRole('button', { name: '进入组织' })).toBeNull();
 });
 
@@ -221,12 +255,12 @@ test('直达邀请页没有邀请时直接回首页', async () => {
   await screen.findByText('控制台首页');
 });
 
-test('接受后即使仍有其他邀请也返回原组织首页', async () => {
+test('接受后即使仍有其他邀请也切换到新组织首页', async () => {
   let pending = [invitation, { ...invitation, id: 'other', organization_name: '其他组织' }];
   globalThis.fetch = mock(async (input) => {
     if (String(input).endsWith('/accept')) {
       pending = pending.filter((item) => item.id !== invitation.id);
-      return Response.json({ id: invitation.id });
+      return Response.json({ id: invitation.id, status: 'accepted', organization_uuid: 'new-org' });
     }
     return Response.json({ data: pending });
   }) as typeof fetch;
@@ -234,7 +268,7 @@ test('接受后即使仍有其他邀请也返回原组织首页', async () => {
   fireEvent.click((await screen.findAllByRole('button', { name: '接受', exact: true }))[0]);
   await screen.findByText('控制台首页');
   expect(pending).toHaveLength(1);
-  expect(switchOrganization).not.toHaveBeenCalled();
+  expect(switchOrganization).toHaveBeenCalledWith('new-org');
 });
 
 test('renders invitations, roles and expiration dates in the selected English locale without responding', async () => {

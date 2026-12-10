@@ -2,7 +2,11 @@ import { afterEach, expect, mock, test } from 'bun:test';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { resetTestDom } from '../../test/setup';
 import { AuthContext } from '../../shared/auth/context';
+import { OrganizationContext } from '../../shared/organizations/context';
+import { useScopeUnsavedChanges } from '../../shared/organizations/unsaved';
+import { ThemeProvider } from '../../shared/theme/ThemeProvider';
 import { I18nProvider } from '../../shared/i18n';
+import { Toaster, toast } from '../../shared/ui/sonner';
 import { InvitationNotifications } from './InvitationNotifications';
 import { setConsoleRequestContext } from '../../shared/api/client';
 
@@ -10,12 +14,19 @@ const { render, cleanup, screen, fireEvent, waitFor } = await import('@testing-l
 const originalFetch = globalThis.fetch;
 const clients: QueryClient[] = [];
 afterEach(() => {
+  toast.dismiss();
   cleanup();
   clients.forEach((client) => client.clear());
   globalThis.fetch = originalFetch;
   setConsoleRequestContext({});
 });
-function mount(fail = false) {
+
+function UnsavedDraftProbe({ dirty }: { dirty: boolean }) {
+  useScopeUnsavedChanges(dirty);
+  return null;
+}
+
+function mount(fail = false, options?: { dirty?: boolean }) {
   resetTestDom('https://oma.duck.ai/');
   setConsoleRequestContext({ csrfToken: 'csrf-test' });
   let invitations = ['Research', 'Design'].map((name, index) => ({
@@ -27,15 +38,22 @@ function mount(fail = false) {
     expires_at: '2026-12-01T00:00:00Z',
   }));
   const writes: string[] = [];
+  const switchOrganization = mock(async () => true);
   globalThis.fetch = mock(async (input, init) => {
     const path = String(input);
     if (fail) return Response.json({ error: 'Unavailable' }, { status: 500 });
     if (init?.method === 'POST') {
       const id = path.split('/').at(-2)!;
+      const action = path.split('/').at(-1)!;
+      const matched = invitations.find((item) => item.id === id);
       writes.push(path);
       invitations = invitations.filter((item) => item.id !== id);
       expect(new Headers(init.headers).get('X-CSRF-Token')).toBe('csrf-test');
-      return Response.json({ id, status: 'declined', organization_uuid: 'Research' });
+      return Response.json({
+        id,
+        status: action === 'accept' ? 'accepted' : 'declined',
+        organization_uuid: matched?.organization_uuid ?? 'Research',
+      });
     }
     return Response.json({ data: invitations });
   }) as typeof fetch;
@@ -43,21 +61,36 @@ function mount(fail = false) {
   clients.push(client);
   render(
     <I18nProvider initialLocale="en">
-      <QueryClientProvider client={client}>
-        <AuthContext.Provider
-          value={{
-            account: { uuid: 'account', email_address: 'a@example.com' },
-            status: 'authenticated',
-            refresh: async () => undefined,
-            logout: async () => {},
-          }}
-        >
-          <InvitationNotifications />
-        </AuthContext.Provider>
-      </QueryClientProvider>
+      <ThemeProvider>
+        <Toaster portal={false} />
+        <QueryClientProvider client={client}>
+          <AuthContext.Provider
+            value={{
+              account: { uuid: 'account', email_address: 'a@example.com' },
+              status: 'authenticated',
+              refresh: async () => undefined,
+              logout: async () => {},
+            }}
+          >
+            <OrganizationContext.Provider
+              value={{
+                orgUuid: 'CurrentOrg',
+                memberships: [],
+                switching: false,
+                error: null,
+                switchOrganization,
+                retry: async () => true,
+              }}
+            >
+              <UnsavedDraftProbe dirty={Boolean(options?.dirty)} />
+              <InvitationNotifications />
+            </OrganizationContext.Provider>
+          </AuthContext.Provider>
+        </QueryClientProvider>
+      </ThemeProvider>
     </I18nProvider>,
   );
-  return { writes, client };
+  return { writes, client, switchOrganization };
 }
 
 test('invitation load failure offers retry without claiming zero pending invitations', async () => {
@@ -125,4 +158,30 @@ test('a late invitation list response cannot restore a declined invitation', asy
   await new Promise((resolve) => setTimeout(resolve, 30));
   expect(client.getQueryData(['invitations', 'account'])).toEqual({ data: [] });
   expect(screen.getByRole('button', { name: 'Invitations, 0 pending' })).toBeTruthy();
+});
+
+test('accepting keeps the current organization and offers a quick switch action in toast', async () => {
+  const { writes, switchOrganization } = mount();
+  fireEvent.click(await screen.findByRole('button', { name: 'Invitations, 2 pending' }));
+  fireEvent.click(screen.getByRole('button', { name: /Research/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  expect(writes).toEqual(['/api/invitations/0/accept']);
+  expect(switchOrganization).not.toHaveBeenCalled();
+  expect(await screen.findByText('Joined Research.')).toBeTruthy();
+  fireEvent.click(await screen.findByRole('button', { name: 'Switch now' }));
+  expect(switchOrganization).toHaveBeenCalledWith('Research');
+});
+
+test('quick switch action asks for confirmation when unsaved changes exist', async () => {
+  const { switchOrganization } = mount(false, { dirty: true });
+  fireEvent.click(await screen.findByRole('button', { name: 'Invitations, 2 pending' }));
+  fireEvent.click(screen.getByRole('button', { name: /Research/ }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Accept' }));
+  await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+  fireEvent.click(await screen.findByRole('button', { name: 'Switch now' }));
+  expect(await screen.findByRole('alertdialog')).toBeTruthy();
+  expect(switchOrganization).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole('button', { name: 'Discard and switch' }));
+  expect(switchOrganization).toHaveBeenCalledWith('Research');
 });

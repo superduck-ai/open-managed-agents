@@ -2,15 +2,20 @@ import { useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Bell, Mail } from 'lucide-react';
 import { useAuth } from '../../shared/auth/context';
+import { useOrganizations } from '../../shared/organizations/context';
 import { useI18n } from '../../shared/i18n';
 import { Button } from '../../shared/ui/button';
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '../../shared/ui/popover';
 import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogHeader } from '../../shared/ui/dialog';
+import { toast } from '../../shared/ui/sonner';
 import { listInvitations, type Invitation } from './api';
 import { InvitationList } from './InvitationList';
+import { useScopeConfirmation } from './useScopeConfirmation';
 
 export function InvitationNotifications() {
   const { account, status } = useAuth();
+  const organizations = useOrganizations();
+  const confirmation = useScopeConfirmation();
   const { msg } = useI18n();
   const [open, setOpen] = useState(false);
   const [selected, setSelected] = useState<Invitation | null>(null);
@@ -132,13 +137,33 @@ export function InvitationNotifications() {
               loading={false}
               error={null}
               retry={() => void query.refetch()}
-              onResolved={async () => {
+              onResolved={async (action, _remaining, invitation) => {
                 setDetailsOpen(false);
+                if (action !== 'accept' || !invitation) return;
+                const targetOrgUuid = invitation.organization_uuid;
+                const targetOrgName = invitation.organization_name || targetOrgUuid;
+                const canSwitch = Boolean(organizations && targetOrgUuid && targetOrgUuid !== organizations.orgUuid);
+                toast.success(
+                  msg('invitations.acceptedToast', 'Joined {organization}.', { organization: targetOrgName }),
+                  canSwitch
+                    ? {
+                        action: {
+                          label: msg('invitations.switchNow', 'Switch now'),
+                          onClick: () => {
+                            confirmation.request(() => {
+                              void organizations?.switchOrganization(targetOrgUuid);
+                            });
+                          },
+                        },
+                      }
+                    : undefined,
+                );
               }}
             />
           )}
         </DialogContent>
       </Dialog>
+      {confirmation.dialog}
     </>
   );
 }

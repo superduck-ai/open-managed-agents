@@ -62,6 +62,22 @@ func (f consoleInviteRouteFixture) DeleteConsoleInvite(context.Context, string, 
 	return ConsoleInvite{ID: "inv_1"}, nil
 }
 
+func testOrgPrincipal(orgRole, workspaceRole, userID string) auth.Principal {
+	return auth.Principal{
+		OrganizationUUID: "org",
+		UserExternalID:   userID,
+		WorkspaceAccess:  auth.WorkspaceAccess{OrganizationRole: orgRole, Role: workspaceRole, Source: "organization"},
+	}
+}
+
+func doAuthedRequest(router http.Handler, principal auth.Principal, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req = req.WithContext(auth.WithPrincipal(req.Context(), principal))
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
 func TestOrganizationProfileAuthorization(t *testing.T) {
 	billTo := "Billing Corp"
 	fixture := &orgProfileFixture{
@@ -76,37 +92,22 @@ func TestOrganizationProfileAuthorization(t *testing.T) {
 		RegisterOrganizationProfileRoutes(r, fixture)
 	})
 
-	memberPrincipal := auth.Principal{
-		OrganizationUUID: "org",
-		UserExternalID:   "user_member",
-		WorkspaceAccess:  auth.WorkspaceAccess{OrganizationRole: "user", Role: "workspace_user", Source: "organization"},
-	}
-	adminPrincipal := auth.Principal{
-		OrganizationUUID: "org",
-		UserExternalID:   "user_admin",
-		WorkspaceAccess:  auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin", Source: "organization"},
-	}
+	member := testOrgPrincipal("user", "workspace_user", "user_member")
+	admin := testOrgPrincipal("admin", "workspace_admin", "user_admin")
 
-	memberPut := httptest.NewRequest(http.MethodPut, "/organizations/org/profile", strings.NewReader(`{"physical_address":null}`))
-	memberPut = memberPut.WithContext(auth.WithPrincipal(memberPut.Context(), memberPrincipal))
-	memberPutRec := httptest.NewRecorder()
-	router.ServeHTTP(memberPutRec, memberPut)
-	if memberPutRec.Code != http.StatusForbidden {
-		t.Fatalf("member PUT /profile status = %d, want 403", memberPutRec.Code)
+	if rec := doAuthedRequest(router, member, http.MethodPut, "/organizations/org/profile", `{"physical_address":null}`); rec.Code != http.StatusForbidden {
+		t.Fatalf("member PUT /profile status = %d, want 403", rec.Code)
 	}
 	if fixture.updated != 0 {
 		t.Fatalf("member PUT /profile mutated store %d times", fixture.updated)
 	}
 
-	getReq := httptest.NewRequest(http.MethodGet, "/organizations/org/profile", nil)
-	getReq = getReq.WithContext(auth.WithPrincipal(getReq.Context(), memberPrincipal))
-	getRec := httptest.NewRecorder()
-	router.ServeHTTP(getRec, getReq)
-	if getRec.Code != http.StatusOK {
-		t.Fatalf("member GET /profile status = %d, want 200", getRec.Code)
+	memberRec := doAuthedRequest(router, member, http.MethodGet, "/organizations/org/profile", "")
+	if memberRec.Code != http.StatusOK {
+		t.Fatalf("member GET /profile status = %d, want 200", memberRec.Code)
 	}
 	var memberProfile OrganizationProfile
-	if err := json.Unmarshal(getRec.Body.Bytes(), &memberProfile); err != nil {
+	if err := json.Unmarshal(memberRec.Body.Bytes(), &memberProfile); err != nil {
 		t.Fatalf("decode member profile: %v", err)
 	}
 	if memberProfile.PhysicalAddress == nil || memberProfile.PhysicalAddress.Line1 != "1 Main St" {
@@ -116,27 +117,20 @@ func TestOrganizationProfileAuthorization(t *testing.T) {
 		t.Fatalf("member profile leaked billing fields: tax_id=%v bill_to=%v", memberProfile.TaxID, memberProfile.BillTo)
 	}
 
-	adminGet := httptest.NewRequest(http.MethodGet, "/organizations/org/profile", nil)
-	adminGet = adminGet.WithContext(auth.WithPrincipal(adminGet.Context(), adminPrincipal))
-	adminGetRec := httptest.NewRecorder()
-	router.ServeHTTP(adminGetRec, adminGet)
-	if adminGetRec.Code != http.StatusOK {
-		t.Fatalf("admin GET /profile status = %d, want 200", adminGetRec.Code)
+	adminRec := doAuthedRequest(router, admin, http.MethodGet, "/organizations/org/profile", "")
+	if adminRec.Code != http.StatusOK {
+		t.Fatalf("admin GET /profile status = %d, want 200", adminRec.Code)
 	}
 	var adminProfile OrganizationProfile
-	if err := json.Unmarshal(adminGetRec.Body.Bytes(), &adminProfile); err != nil {
+	if err := json.Unmarshal(adminRec.Body.Bytes(), &adminProfile); err != nil {
 		t.Fatalf("decode admin profile: %v", err)
 	}
 	if adminProfile.TaxID == nil || adminProfile.BillTo == nil {
 		t.Fatalf("admin profile missing billing fields: %+v", adminProfile)
 	}
 
-	adminPut := httptest.NewRequest(http.MethodPut, "/organizations/org/profile", strings.NewReader(`{"physical_address":null}`))
-	adminPut = adminPut.WithContext(auth.WithPrincipal(adminPut.Context(), adminPrincipal))
-	adminPutRec := httptest.NewRecorder()
-	router.ServeHTTP(adminPutRec, adminPut)
-	if adminPutRec.Code != http.StatusOK {
-		t.Fatalf("admin PUT /profile status = %d, want 200", adminPutRec.Code)
+	if rec := doAuthedRequest(router, admin, http.MethodPut, "/organizations/org/profile", `{"physical_address":null}`); rec.Code != http.StatusOK {
+		t.Fatalf("admin PUT /profile status = %d, want 200", rec.Code)
 	}
 	if fixture.updated != 1 {
 		t.Fatalf("admin PUT /profile updated = %d, want 1", fixture.updated)
@@ -151,16 +145,8 @@ func TestConsoleInviteRoutesAuthorization(t *testing.T) {
 		})
 		return router
 	}
-	memberPrincipal := auth.Principal{
-		OrganizationUUID: "org",
-		UserExternalID:   "user_member",
-		WorkspaceAccess:  auth.WorkspaceAccess{OrganizationRole: "user", Role: "workspace_user", Source: "organization"},
-	}
-	adminPrincipal := auth.Principal{
-		OrganizationUUID: "org",
-		UserExternalID:   "user_admin",
-		WorkspaceAccess:  auth.WorkspaceAccess{OrganizationRole: "admin", Role: "workspace_admin", Source: "organization"},
-	}
+	member := testOrgPrincipal("user", "workspace_user", "user_member")
+	admin := testOrgPrincipal("admin", "workspace_admin", "user_admin")
 
 	memberRouter := routerFor("user")
 	for _, tc := range []struct {
@@ -176,37 +162,20 @@ func TestConsoleInviteRoutesAuthorization(t *testing.T) {
 		{http.MethodPut, "/organizations/org/invites/inv_1", ""},
 		{http.MethodDelete, "/organizations/org/invites/inv_1", ""},
 	} {
-		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-		req = req.WithContext(auth.WithPrincipal(req.Context(), memberPrincipal))
-		rec := httptest.NewRecorder()
-		memberRouter.ServeHTTP(rec, req)
-		if rec.Code != http.StatusForbidden {
+		if rec := doAuthedRequest(memberRouter, member, tc.method, tc.path, tc.body); rec.Code != http.StatusForbidden {
 			t.Fatalf("member %s %s status = %d, want 403", tc.method, tc.path, rec.Code)
 		}
 	}
 
-	listReq := httptest.NewRequest(http.MethodGet, "/organizations/org/invites?status=pending", nil)
-	listReq = listReq.WithContext(auth.WithPrincipal(listReq.Context(), memberPrincipal))
-	listRec := httptest.NewRecorder()
-	memberRouter.ServeHTTP(listRec, listReq)
-	if listRec.Code != http.StatusOK {
-		t.Fatalf("member GET /invites?status=pending status = %d, want 200", listRec.Code)
+	if rec := doAuthedRequest(memberRouter, member, http.MethodGet, "/organizations/org/invites?status=pending", ""); rec.Code != http.StatusOK {
+		t.Fatalf("member GET /invites?status=pending status = %d, want 200", rec.Code)
 	}
 
 	adminRouter := routerFor("admin")
-	adminListReq := httptest.NewRequest(http.MethodGet, "/organizations/org/invites", nil)
-	adminListReq = adminListReq.WithContext(auth.WithPrincipal(adminListReq.Context(), adminPrincipal))
-	adminListRec := httptest.NewRecorder()
-	adminRouter.ServeHTTP(adminListRec, adminListReq)
-	if adminListRec.Code != http.StatusOK {
-		t.Fatalf("admin GET /invites status = %d, want 200", adminListRec.Code)
+	if rec := doAuthedRequest(adminRouter, admin, http.MethodGet, "/organizations/org/invites", ""); rec.Code != http.StatusOK {
+		t.Fatalf("admin GET /invites status = %d, want 200", rec.Code)
 	}
-
-	delReq := httptest.NewRequest(http.MethodDelete, "/organizations/org/invites/inv_1", nil)
-	delReq = delReq.WithContext(auth.WithPrincipal(delReq.Context(), adminPrincipal))
-	delRec := httptest.NewRecorder()
-	adminRouter.ServeHTTP(delRec, delReq)
-	if delRec.Code != http.StatusOK {
-		t.Fatalf("admin DELETE /invites status = %d, want 200", delRec.Code)
+	if rec := doAuthedRequest(adminRouter, admin, http.MethodDelete, "/organizations/org/invites/inv_1", ""); rec.Code != http.StatusOK {
+		t.Fatalf("admin DELETE /invites status = %d, want 200", rec.Code)
 	}
 }

@@ -10,7 +10,7 @@ import {
 import { resetTestDom } from '../../test/setup';
 import { AuthContext } from '../../shared/auth/context';
 import { I18nProvider } from '../../shared/i18n';
-import { OrganizationContext } from '../../shared/organizations/context';
+import { OrganizationContext, type OrganizationContextValue } from '../../shared/organizations/context';
 import { WorkspaceContext } from '../../shared/workspaces/context';
 import { defaultWorkspace } from '../../shared/workspaces/api';
 import { buildWorkspaceFilterHref } from '../../features/settings/workspace-members/memberWorkspaceFilter';
@@ -22,6 +22,56 @@ afterEach(() => {
   cleanup();
   globalThis.fetch = originalFetch;
 });
+
+function ProtectedLayoutHarness({
+  client,
+  router,
+  organization,
+  withWorkspace,
+}: {
+  client: QueryClient;
+  router: ReturnType<typeof createRouter>;
+  organization: OrganizationContextValue;
+  withWorkspace?: boolean;
+}) {
+  const outlet = <RouterProvider router={router} />;
+  return (
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en">
+        <AuthContext.Provider
+          value={{
+            account: { uuid: 'operator', email_address: 'operator@example.com' },
+            status: 'authenticated',
+            refresh: async () => undefined,
+            logout: async () => {},
+          }}
+        >
+          <OrganizationContext.Provider value={organization}>
+            {withWorkspace ? (
+              <WorkspaceContext.Provider
+                value={{
+                  orgUuid: organization.orgUuid,
+                  workspaces: [defaultWorkspace],
+                  activeWorkspace: defaultWorkspace,
+                  activeWorkspaceId: defaultWorkspace.id,
+                  isLoading: false,
+                  error: null,
+                  selectWorkspace: () => undefined,
+                  createWorkspace: async () => defaultWorkspace,
+                  refreshWorkspaces: async () => undefined,
+                }}
+              >
+                {outlet}
+              </WorkspaceContext.Provider>
+            ) : (
+              outlet
+            )}
+          </OrganizationContext.Provider>
+        </AuthContext.Provider>
+      </I18nProvider>
+    </QueryClientProvider>
+  );
+}
 
 for (const [status, message] of [
   [403, 'You do not have access to this workspace.'],
@@ -45,30 +95,17 @@ for (const [status, message] of [
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await act(async () => {
       render(
-        <QueryClientProvider client={client}>
-          <I18nProvider initialLocale="en">
-            <AuthContext.Provider
-              value={{
-                account: { uuid: 'operator', email_address: 'operator@example.com' },
-                status: 'authenticated',
-                refresh: async () => undefined,
-                logout: async () => {},
-              }}
-            >
-              <OrganizationContext.Provider
-                value={{
-                  memberships: [],
-                  switching: false,
-                  error: { status, code: 'workspace_link_unavailable', message: '' },
-                  switchOrganization: async () => false,
-                  retry: async () => false,
-                }}
-              >
-                <RouterProvider router={router} />
-              </OrganizationContext.Provider>
-            </AuthContext.Provider>
-          </I18nProvider>
-        </QueryClientProvider>,
+        <ProtectedLayoutHarness
+          client={client}
+          router={router}
+          organization={{
+            memberships: [],
+            switching: false,
+            error: { status, code: 'workspace_link_unavailable', message: '' },
+            switchOrganization: async () => false,
+            retry: async () => false,
+          }}
+        />,
       );
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
@@ -97,54 +134,25 @@ test('clears workspace query parameter on /settings/members across real Outlet k
     history: createMemoryHistory({ initialEntries: ['/settings/members?workspace=wrkspc_a#member-list'] }),
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-
-  function renderForOrg(orgUuid: string) {
-    return (
-      <QueryClientProvider client={client}>
-        <I18nProvider initialLocale="en">
-          <AuthContext.Provider
-            value={{
-              account: { uuid: 'operator', email_address: 'operator@example.com' },
-              status: 'authenticated',
-              refresh: async () => undefined,
-              logout: async () => {},
-            }}
-          >
-            <OrganizationContext.Provider
-              value={{
-                orgUuid,
-                memberships: [],
-                switching: false,
-                error: null,
-                switchOrganization: async () => true,
-                retry: async () => true,
-              }}
-            >
-              <WorkspaceContext.Provider
-                value={{
-                  orgUuid,
-                  workspaces: [defaultWorkspace],
-                  activeWorkspace: defaultWorkspace,
-                  activeWorkspaceId: defaultWorkspace.id,
-                  isLoading: false,
-                  error: null,
-                  selectWorkspace: () => undefined,
-                  createWorkspace: async () => defaultWorkspace,
-                  refreshWorkspaces: async () => undefined,
-                }}
-              >
-                <RouterProvider router={router} />
-              </WorkspaceContext.Provider>
-            </OrganizationContext.Provider>
-          </AuthContext.Provider>
-        </I18nProvider>
-      </QueryClientProvider>
-    );
-  }
+  const renderOrg = (orgUuid: string) => (
+    <ProtectedLayoutHarness
+      client={client}
+      router={router}
+      withWorkspace
+      organization={{
+        orgUuid,
+        memberships: [],
+        switching: false,
+        error: null,
+        switchOrganization: async () => true,
+        retry: async () => true,
+      }}
+    />
+  );
 
   let view!: ReturnType<typeof render>;
   await act(async () => {
-    view = render(renderForOrg('org_a'));
+    view = render(renderOrg('org_a'));
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   expect(await screen.findByTestId('members-probe')).toBeTruthy();
@@ -152,7 +160,7 @@ test('clears workspace query parameter on /settings/members across real Outlet k
   const initialMounts = mounts;
 
   await act(async () => {
-    view.rerender(renderForOrg('org_b'));
+    view.rerender(renderOrg('org_b'));
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   await waitFor(() => expect(router.state.location.searchStr).toBe(''));

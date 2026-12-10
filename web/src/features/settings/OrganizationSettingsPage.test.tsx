@@ -176,9 +176,55 @@ describe('Organization settings', () => {
     });
     expect(toggle.getAttribute('aria-checked')).toBe('false');
   });
+
+  test('renders read-only organization profile for ordinary members without mutation requests', async () => {
+    resetTestDom('https://oma.duck.ai/settings/organization');
+    const api = mockOrganizationSettingsApi({
+      profile: {
+        physical_address: {
+          line1: '1 Main St',
+          line2: null,
+          country: 'US',
+          state: 'CA',
+          city: 'San Francisco',
+          postal_code: '94105',
+        },
+        website: null,
+        industry: null,
+        tax_id: null,
+        bill_to: null,
+      },
+    });
+
+    render(
+      <OrganizationSettingsHarness permissions={['members:view', 'workspaces:view']} role="user">
+        <OrganizationSettingsContent />
+      </OrganizationSettingsHarness>,
+    );
+
+    const nameInput = (await screen.findByLabelText('Organization name')) as HTMLInputElement;
+    await waitFor(() => expect(nameInput.value).toBe('default'));
+    expect(nameInput.disabled).toBe(true);
+    expect((screen.getByLabelText('Primary business address line 1') as HTMLInputElement).disabled).toBe(true);
+    expect(screen.getByRole('combobox', { name: 'Country' }).hasAttribute('disabled')).toBe(true);
+    const toggle = screen.getByRole('switch', { name: /Allow creating new API keys/i });
+    expect(toggle.hasAttribute('disabled') || toggle.getAttribute('aria-disabled') === 'true').toBe(true);
+    expect(screen.getByRole('button', { name: 'Copy Organization ID' }).hasAttribute('disabled')).toBe(false);
+    fireEvent.click(toggle);
+    expect(api.organizationPuts.length).toBe(0);
+    expect(api.profilePuts.length).toBe(0);
+  });
 });
 
-function OrganizationSettingsHarness({ children }: { children: ReactNode }) {
+function OrganizationSettingsHarness({
+  children,
+  permissions = ['organization:manage', 'members:manage', 'members:view'],
+  role = 'admin',
+}: {
+  children: ReactNode;
+  permissions?: string[];
+  role?: 'admin' | 'user';
+}) {
   const queryClient = useMemo(() => new QueryClient({ defaultOptions: { queries: { retry: false } } }), []);
   const authValue = useMemo<AuthContextValue>(
     () => ({
@@ -187,15 +233,15 @@ function OrganizationSettingsHarness({ children }: { children: ReactNode }) {
         email_address: 'test@example.com',
         display_name: 'test',
         effectiveOrganizationUuid: 'org_test',
-        permissions: ['organization:manage', 'members:manage', 'members:view'],
-        memberships: [{ organization: { uuid: 'org_test', name: 'default' }, role: 'admin' }],
+        permissions,
+        memberships: [{ organization: { uuid: 'org_test', name: 'default' }, role }],
       },
       status: 'authenticated',
       csrfToken: 'csrf_test',
       refresh: async () => ({ account: { uuid: 'acct_test', email_address: 'test@example.com' } }),
       logout: async () => undefined,
     }),
-    [],
+    [permissions, role],
   );
   const workspaceValue = useMemo<WorkspaceContextValue>(
     () => ({

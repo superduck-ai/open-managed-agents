@@ -201,6 +201,36 @@ describe('Workspaces settings page', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await waitFor(() => expect(refreshWorkspaces).toHaveBeenCalled());
   });
+
+  test('renders read-only accessible workspaces for ordinary members without create or archive controls', async () => {
+    resetTestDom('https://oma.duck.ai/settings/workspaces');
+
+    renderWorkspacesSettings({
+      withConsoleShell: false,
+      workspaceValue: {
+        orgUuid: 'org_test',
+        canManageWorkspaces: false,
+        workspaces: [defaultWorkspace],
+        activeWorkspace: defaultWorkspace,
+        activeWorkspaceId: defaultWorkspace.id,
+        isLoading: false,
+        error: null,
+        selectWorkspace: () => undefined,
+        createWorkspace: async () => defaultWorkspace,
+        refreshWorkspaces: async () => undefined,
+      },
+    });
+
+    expect(screen.getByRole('heading', { name: 'Workspaces' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Create workspace' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: 'Status' })).toBeNull();
+    const table = screen.getByRole('table', { name: 'Workspaces' });
+    expect(within(table).getByText('Default')).toBeTruthy();
+    fireEvent.click(within(table).getByRole('button', { name: 'Workspace actions' }));
+    expect(await screen.findByRole('menuitem', { name: 'View members' })).toBeTruthy();
+    expect(screen.queryByRole('menuitem', { name: 'Edit details' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: 'Archive workspace' })).toBeNull();
+  });
 });
 
 function renderWorkspacesSettings({

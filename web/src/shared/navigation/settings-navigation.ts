@@ -1,6 +1,6 @@
 import { productIcons } from '../icons/product-icons';
 import type { AuthAccount, OrganizationAccess } from '../auth/api';
-import { canManageOrganization } from '../permissions/organization';
+import { canViewOrganization, canViewWorkspaces } from '../permissions/organization';
 import { canViewMembers } from '../permissions/members';
 import { canViewAnalytics } from '../permissions/analytics';
 import { isActivePath } from './navigation-paths';
@@ -80,7 +80,8 @@ export function canAccessSettings(href: string, account: AuthAccount | null | un
   if (href === '/usage' || href === '/cost')
     return canViewAnalytics(account, orgUuid, href === '/usage' ? 'usage:view' : 'cost:view');
   if (href === '/settings/members') return canViewMembers(account, orgUuid);
-  if (['/settings/organization', '/settings/workspaces'].includes(href)) return canManageOrganization(account, orgUuid);
+  if (href === '/settings/workspaces') return canViewWorkspaces(account, orgUuid);
+  if (href === '/settings/organization') return canViewOrganization(account, orgUuid);
   return true;
 }
 

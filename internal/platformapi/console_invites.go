@@ -32,9 +32,12 @@ func RegisterConsoleOrganizationInviteRoutes(r chi.Router, store OrganizationSto
 
 func registerConsoleOrganizationInviteRoutes(r chi.Router, store OrganizationStore, mailer *invitations.Mailer) {
 	r.Get("/invites", handleListConsoleInvites(store))
-	r.Post("/invites", handleCreateConsoleInvite(store, mailer))
-	r.Put("/invites/{inviteId}", handleResendConsoleInvite(store, mailer))
-	r.Delete("/invites/{inviteId}", handleDeleteConsoleInvite(store))
+	r.Group(func(r chi.Router) {
+		r.Use(requireConsoleOrganizationAdmin(store))
+		r.Post("/invites", handleCreateConsoleInvite(store, mailer))
+		r.Put("/invites/{inviteId}", handleResendConsoleInvite(store, mailer))
+		r.Delete("/invites/{inviteId}", handleDeleteConsoleInvite(store))
+	})
 }
 
 func handleListConsoleInvites(store OrganizationStore) http.HandlerFunc {

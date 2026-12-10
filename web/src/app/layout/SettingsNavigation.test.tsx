@@ -65,7 +65,7 @@ test('direct organization routes are denied to ordinary users', () => {
   expect(screen.queryByRole('button', { name: 'Organization management' })).toBeNull();
 });
 
-test('organization members with read access can open members settings but not organization management pages', () => {
+test('organization members with read access can open read-only members, workspaces, and organization settings', () => {
   const memberAccount = { ...account, permissions: ['members:view', 'workspaces:view'] };
   render(
     <I18nProvider initialLocale="en">
@@ -93,8 +93,8 @@ test('organization members with read access can open members settings but not or
   );
   expect(screen.getByTestId('page').textContent).toBe('/settings/members');
   expect(screen.getByRole('link', { name: 'Members', exact: true })).toBeTruthy();
-  expect(screen.queryByRole('link', { name: 'Workspaces', exact: true })).toBeNull();
-  expect(screen.queryByRole('link', { name: 'Organization profile', exact: true })).toBeNull();
+  expect(screen.getByRole('link', { name: 'Workspaces', exact: true })).toBeTruthy();
+  expect(screen.getByRole('link', { name: 'Organization profile', exact: true })).toBeTruthy();
 });
 
 test('entering settings and returning to the app use matching navigation animations', async () => {

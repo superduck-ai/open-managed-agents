@@ -190,9 +190,21 @@ describe('Organization members settings', () => {
     expect(api.inviteListRequests).toBe(1);
   });
 
-  test('用户只读组织成员且不请求邀请目录', async () => {
+  test('用户只读查看组织成员和待处理邀请且不显示管理操作', async () => {
     resetTestDom('https://oma.duck.ai/settings/members');
-    const api = mockMembersApi();
+    const api = mockMembersApi({
+      invites: [
+        {
+          id: 'invite_pending_1',
+          type: 'invite',
+          email: 'pending@example.com',
+          role: 'user',
+          invited_at: '2026-03-01T00:00:00Z',
+          expires_at: '2026-03-22T00:00:00Z',
+          status: 'pending',
+        },
+      ],
+    });
     render(
       <OrganizationMembersHarness permissions={['members:view']}>
         <I18nProvider initialLocale="en">
@@ -202,8 +214,10 @@ describe('Organization members settings', () => {
     );
     await screen.findByRole('table');
     await waitFor(() => expect(api.memberListRequests).toBe(1));
-    expect(api.inviteListRequests).toBe(0);
-    expect(screen.queryByRole('button', { name: 'Invite' })).toBeNull();
+    await waitFor(() => expect(api.inviteListRequests).toBe(1));
+    expect(await screen.findByText('pending@example.com')).toBeTruthy();
+    expect(screen.getByText('Pending')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Invite/ })).toBeNull();
     expect(screen.queryByRole('combobox', { name: /Role for/ })).toBeNull();
     expect(screen.queryByRole('button', { name: /More actions/ })).toBeNull();
   });

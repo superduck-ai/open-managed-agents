@@ -25,6 +25,7 @@ import {
   type UpdateOrganizationProfileInput,
 } from '../../shared/organization/api';
 import { useWorkspace } from '../../shared/workspaces/context';
+import { canManageOrganization } from '../../shared/permissions/organization';
 import {
   AppearanceSettingsPage,
   ProfileSettingsPage,
@@ -84,6 +85,8 @@ export function OrganizationSettingsContent() {
   const queryClient = useQueryClient();
   const bootstrapOrganization = account?.memberships?.find((membership) => membership.organization?.uuid)?.organization;
   const activeOrgUuid = orgUuid ?? bootstrapOrganization?.uuid;
+  const canManage = canManageOrganization(account, activeOrgUuid);
+  const readOnly = !canManage;
   const initialForm = useMemo<FormState>(
     () => ({ ...emptyForm, name: bootstrapOrganization?.name ?? '' }),
     [bootstrapOrganization?.name],
@@ -157,7 +160,8 @@ export function OrganizationSettingsContent() {
   const isDirty = !sameForm(normalizedForm, normalizedSavedForm);
   const addressValid = isAddressValid(normalizedForm);
   const isSaving = updateOrganizationMutation.isPending || updateProfileMutation.isPending;
-  const canSave = Boolean(activeOrgUuid) && isDirty && addressValid && normalizedForm.name !== '' && !isSaving;
+  const canSave =
+    canManage && Boolean(activeOrgUuid) && isDirty && addressValid && normalizedForm.name !== '' && !isSaving;
   const organizationId = organizationQuery.data?.uuid ?? activeOrgUuid ?? '';
 
   const copyOrganizationId = async () => {
@@ -195,7 +199,7 @@ export function OrganizationSettingsContent() {
   };
 
   const handleApiKeysToggle = async () => {
-    if (!activeOrgUuid || updateOrganizationMutation.isPending) {
+    if (!canManage || !activeOrgUuid || updateOrganizationMutation.isPending) {
       return;
     }
     const next = !allowApiKeys;
@@ -246,118 +250,24 @@ export function OrganizationSettingsContent() {
             </div>
           ) : (
             <>
-              <Field className="max-w-[428px] gap-2">
-                <FieldLabel htmlFor="organization-name">
-                  {msg('settings.organization.name', 'Organization name')}
-                </FieldLabel>
-                <TextInput
-                  id="organization-name"
-                  value={form.name}
-                  onChange={(name) => setForm((current) => ({ ...current, name }))}
-                />
-              </Field>
+              <OrganizationProfileFields
+                form={form}
+                readOnly={readOnly}
+                addressValid={addressValid}
+                organizationId={organizationId}
+                copied={copied}
+                onChange={setForm}
+                onCopyId={copyOrganizationId}
+              />
 
-              <div className="space-y-6">
-                <div className="text-sm font-medium text-foreground">
-                  {msg('settings.organization.addressTitle', 'Primary business address')}
-                </div>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <TextInput
-                    aria-label={msg('settings.organization.line1', 'Primary business address line 1')}
-                    placeholder={msg('settings.organization.line1Placeholder', 'Line 1')}
-                    value={form.line1}
-                    onChange={(line1) => setForm((current) => ({ ...current, line1 }))}
-                  />
-                  <TextInput
-                    aria-label={msg('settings.organization.line2', 'Primary business address line 2')}
-                    placeholder={msg('settings.organization.line2Placeholder', 'Line 2')}
-                    value={form.line2}
-                    onChange={(line2) => setForm((current) => ({ ...current, line2 }))}
-                  />
-                </div>
-
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <Field className="gap-2">
-                    <FieldLabel htmlFor="organization-country">
-                      {msg('settings.organization.country', 'Country')}
-                    </FieldLabel>
-                    <CountryCombobox
-                      value={form.country}
-                      onChange={(country) => setForm((current) => ({ ...current, country }))}
-                    />
-                  </Field>
-                  <TextField
-                    id="state"
-                    label={msg('settings.organization.state', 'State or province')}
-                    value={form.state}
-                    onChange={(state) => setForm((current) => ({ ...current, state }))}
-                  />
-                  <TextField
-                    id="city"
-                    label={msg('settings.organization.city', 'City')}
-                    value={form.city}
-                    onChange={(city) => setForm((current) => ({ ...current, city }))}
-                  />
-                  <TextField
-                    id="postal-code"
-                    label={msg('settings.organization.postalCode', 'Postal code')}
-                    value={form.postalCode}
-                    onChange={(postalCode) => setForm((current) => ({ ...current, postalCode }))}
-                  />
-                </div>
-
-                {!addressValid ? (
-                  <Alert variant="destructive">
-                    <AlertDescription>
-                      {msg(
-                        'settings.organization.addressInvalid',
-                        'Enter line 1, country, state, city, and postal code, or leave the address blank.',
-                      )}
-                    </AlertDescription>
-                  </Alert>
-                ) : null}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span>{msg('settings.organization.id', 'Organization ID: {id}', { id: organizationId })}</span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  className="text-muted-foreground hover:text-foreground"
-                  aria-label={msg('settings.organization.copyId', 'Copy Organization ID')}
-                  onClick={copyOrganizationId}
-                >
-                  <Copy className="size-3.5" aria-hidden />
-                </Button>
-                {copied ? <span className="text-primary">{msg('common.copied', 'Copied')}</span> : null}
-              </div>
-
-              {isDirty ? (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center gap-3">
-                    <Button type="button" size="lg" disabled={!canSave} onClick={handleSave}>
-                      <Save className="size-4" aria-hidden />
-                      {isSaving
-                        ? msg('settings.organization.saving', 'Saving')
-                        : msg('common.saveChanges', 'Save changes')}
-                    </Button>
-                    <Button type="button" variant="outline" size="lg" onClick={handleCancel}>
-                      <X className="size-4" aria-hidden />
-                      {msg('common.cancel', 'Cancel')}
-                    </Button>
-                  </div>
-                  {formError ? (
-                    <Alert variant="destructive">
-                      <AlertDescription>{formError}</AlertDescription>
-                    </Alert>
-                  ) : null}
-                </div>
-              ) : formError ? (
-                <Alert variant="destructive">
-                  <AlertDescription>{formError}</AlertDescription>
-                </Alert>
-              ) : null}
+              <OrganizationSaveBar
+                visible={canManage && isDirty}
+                canSave={canSave}
+                isSaving={isSaving}
+                formError={formError}
+                onSave={handleSave}
+                onCancel={handleCancel}
+              />
             </>
           )}
         </div>
@@ -383,7 +293,7 @@ export function OrganizationSettingsContent() {
             checked={allowApiKeys}
             aria-label={msg('settings.organization.allowApiKeys', 'Allow creating new API keys in default workspace')}
             className="mt-1"
-            disabled={updateOrganizationMutation.isPending}
+            disabled={readOnly || updateOrganizationMutation.isPending}
             onCheckedChange={() => void handleApiKeysToggle()}
           />
         </div>
@@ -392,21 +302,180 @@ export function OrganizationSettingsContent() {
   );
 }
 
+function OrganizationProfileFields({
+  form,
+  readOnly,
+  addressValid,
+  organizationId,
+  copied,
+  onChange,
+  onCopyId,
+}: {
+  form: FormState;
+  readOnly: boolean;
+  addressValid: boolean;
+  organizationId: string;
+  copied: boolean;
+  onChange: (updater: (current: FormState) => FormState) => void;
+  onCopyId: () => void;
+}) {
+  const { msg } = useI18n();
+  return (
+    <>
+      <Field className="max-w-[428px] gap-2">
+        <FieldLabel htmlFor="organization-name">{msg('settings.organization.name', 'Organization name')}</FieldLabel>
+        <TextInput
+          id="organization-name"
+          value={form.name}
+          disabled={readOnly}
+          onChange={(name) => onChange((current) => ({ ...current, name }))}
+        />
+      </Field>
+
+      <div className="space-y-6">
+        <div className="text-sm font-medium text-foreground">
+          {msg('settings.organization.addressTitle', 'Primary business address')}
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <TextInput
+            aria-label={msg('settings.organization.line1', 'Primary business address line 1')}
+            placeholder={msg('settings.organization.line1Placeholder', 'Line 1')}
+            value={form.line1}
+            disabled={readOnly}
+            onChange={(line1) => onChange((current) => ({ ...current, line1 }))}
+          />
+          <TextInput
+            aria-label={msg('settings.organization.line2', 'Primary business address line 2')}
+            placeholder={msg('settings.organization.line2Placeholder', 'Line 2')}
+            value={form.line2}
+            disabled={readOnly}
+            onChange={(line2) => onChange((current) => ({ ...current, line2 }))}
+          />
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field className="gap-2">
+            <FieldLabel htmlFor="organization-country">{msg('settings.organization.country', 'Country')}</FieldLabel>
+            <CountryCombobox
+              value={form.country}
+              disabled={readOnly}
+              onChange={(country) => onChange((current) => ({ ...current, country }))}
+            />
+          </Field>
+          <TextField
+            id="state"
+            label={msg('settings.organization.state', 'State or province')}
+            value={form.state}
+            disabled={readOnly}
+            onChange={(state) => onChange((current) => ({ ...current, state }))}
+          />
+          <TextField
+            id="city"
+            label={msg('settings.organization.city', 'City')}
+            value={form.city}
+            disabled={readOnly}
+            onChange={(city) => onChange((current) => ({ ...current, city }))}
+          />
+          <TextField
+            id="postal-code"
+            label={msg('settings.organization.postalCode', 'Postal code')}
+            value={form.postalCode}
+            disabled={readOnly}
+            onChange={(postalCode) => onChange((current) => ({ ...current, postalCode }))}
+          />
+        </div>
+
+        {!addressValid ? (
+          <Alert variant="destructive">
+            <AlertDescription>
+              {msg(
+                'settings.organization.addressInvalid',
+                'Enter line 1, country, state, city, and postal code, or leave the address blank.',
+              )}
+            </AlertDescription>
+          </Alert>
+        ) : null}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <span>{msg('settings.organization.id', 'Organization ID: {id}', { id: organizationId })}</span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          className="text-muted-foreground hover:text-foreground"
+          aria-label={msg('settings.organization.copyId', 'Copy Organization ID')}
+          onClick={onCopyId}
+        >
+          <Copy className="size-3.5" aria-hidden />
+        </Button>
+        {copied ? <span className="text-primary">{msg('common.copied', 'Copied')}</span> : null}
+      </div>
+    </>
+  );
+}
+
+function OrganizationSaveBar({
+  visible,
+  canSave,
+  isSaving,
+  formError,
+  onSave,
+  onCancel,
+}: {
+  visible: boolean;
+  canSave: boolean;
+  isSaving: boolean;
+  formError: string | null;
+  onSave: () => void;
+  onCancel: () => void;
+}) {
+  const { msg } = useI18n();
+  if (!visible) {
+    return formError ? (
+      <Alert variant="destructive">
+        <AlertDescription>{formError}</AlertDescription>
+      </Alert>
+    ) : null;
+  }
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="button" size="lg" disabled={!canSave} onClick={onSave}>
+          <Save className="size-4" aria-hidden />
+          {isSaving ? msg('settings.organization.saving', 'Saving') : msg('common.saveChanges', 'Save changes')}
+        </Button>
+        <Button type="button" variant="outline" size="lg" onClick={onCancel}>
+          <X className="size-4" aria-hidden />
+          {msg('common.cancel', 'Cancel')}
+        </Button>
+      </div>
+      {formError ? (
+        <Alert variant="destructive">
+          <AlertDescription>{formError}</AlertDescription>
+        </Alert>
+      ) : null}
+    </div>
+  );
+}
+
 function TextField({
   id,
   label,
   value,
+  disabled,
   onChange,
 }: {
   id: string;
   label: string;
   value: string;
+  disabled?: boolean;
   onChange: (value: string) => void;
 }) {
   return (
     <Field className="gap-2">
       <FieldLabel htmlFor={id}>{label}</FieldLabel>
-      <TextInput id={id} value={value} onChange={onChange} />
+      <TextInput id={id} value={value} disabled={disabled} onChange={onChange} />
     </Field>
   );
 }
@@ -422,7 +491,15 @@ function TextInput({
   return <Input {...props} value={value} onChange={(event) => onChange(event.target.value)} className="h-9 px-3" />;
 }
 
-function CountryCombobox({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+function CountryCombobox({
+  value,
+  disabled,
+  onChange,
+}: {
+  value: string;
+  disabled?: boolean;
+  onChange: (value: string) => void;
+}) {
   const { msg } = useI18n();
   const countryOptions = [
     { value: 'US', label: msg('settings.organization.country.us', 'United States') },
@@ -433,6 +510,7 @@ function CountryCombobox({ value, onChange }: { value: string; onChange: (value:
     <Select<string>
       value={value || null}
       items={countryOptions}
+      disabled={disabled}
       onValueChange={(nextValue) => {
         if (nextValue !== null) {
           onChange(nextValue);
@@ -442,6 +520,7 @@ function CountryCombobox({ value, onChange }: { value: string; onChange: (value:
       <SelectTrigger
         id="organization-country"
         aria-label={msg('settings.organization.country', 'Country')}
+        disabled={disabled}
         className="h-9 w-full px-3"
       >
         <SelectValue placeholder={msg('settings.organization.select', 'Select')} />

@@ -67,7 +67,7 @@ export function WorkspacesSettingsPage() {
   const { msg } = useI18n();
   const formatters = useFormatters();
   const {
-    canManageWorkspaces,
+    canManageWorkspaces = false,
     orgUuid,
     workspaces,
     activeWorkspaceId,
@@ -80,14 +80,16 @@ export function WorkspacesSettingsPage() {
   const [retrying, setRetrying] = useState(false);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'active' | 'archived'>('active');
+  const showingArchived = canManageWorkspaces && statusFilter === 'archived';
+  const activeStatusFilter = showingArchived ? 'archived' : 'active';
   const archivedQuery = useQuery({
     queryKey: ['console', 'archived-workspaces', orgUuid],
     queryFn: () => listConsoleWorkspaces(orgUuid ?? '', true),
-    enabled: Boolean(orgUuid) && !workspaceLoading && statusFilter === 'archived',
+    enabled: Boolean(orgUuid) && !workspaceLoading && showingArchived,
     retry: false,
   });
-  const error = workspaceError ?? (statusFilter === 'archived' ? archivedQuery.error : null);
-  const isLoading = workspaceLoading || (statusFilter === 'archived' && archivedQuery.isLoading);
+  const error = workspaceError ?? (showingArchived ? archivedQuery.error : null);
+  const isLoading = workspaceLoading || (showingArchived && archivedQuery.isLoading);
   const [editingWorkspace, setEditingWorkspace] = useState<Workspace | null>(null);
   const [archivingWorkspace, setArchivingWorkspace] = useState<Workspace | null>(null);
   const [archivePending, setArchivePending] = useState(false);
@@ -141,7 +143,7 @@ export function WorkspacesSettingsPage() {
     setRetrying(true);
     try {
       await refreshWorkspaces();
-      if (statusFilter === 'archived') await archivedQuery.refetch();
+      if (showingArchived) await archivedQuery.refetch();
     } finally {
       setRetrying(false);
     }
@@ -149,9 +151,9 @@ export function WorkspacesSettingsPage() {
 
   const keyword = search.trim().toLowerCase();
   const visibleWorkspaces = filterWorkspaces(
-    statusFilter === 'archived' ? (archivedQuery.data ?? []) : workspaces,
+    showingArchived ? (archivedQuery.data ?? []) : workspaces,
     keyword,
-    statusFilter,
+    activeStatusFilter,
   );
 
   return (
@@ -211,242 +213,30 @@ export function WorkspacesSettingsPage() {
               </AlertDescription>
             </Alert>
           ) : error ? (
-            <Alert variant="destructive" className="[overflow-wrap:anywhere]">
-              <AlertCircle className="size-4" aria-hidden />
-              <AlertTitle>{msg('settings.workspaces.loadError', 'Workspaces could not be loaded.')}</AlertTitle>
-              <AlertDescription className="gap-3">
-                <p>{readableError(error)}</p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={retrying}
-                  onClick={() => void handleRetry()}
-                >
-                  {retrying ? msg('common.loading', 'Loading...') : msg('common.retry', 'Retry')}
-                </Button>
-              </AlertDescription>
-            </Alert>
+            <WorkspacesLoadError error={error} retrying={retrying} onRetry={() => void handleRetry()} />
           ) : isLoading ? (
-            <div aria-label={msg('workspace.loading', 'Loading workspaces...')} className="space-y-3">
-              {Array.from({ length: 3 }).map((_, index) => (
-                <div
-                  key={index}
-                  className="grid gap-3 rounded-lg border-[0.5px] border-border p-4 md:grid-cols-[1.5fr_1fr_auto]"
-                >
-                  <div className="flex items-center gap-3">
-                    <Skeleton className="size-9 rounded-md" />
-                    <div className="space-y-2">
-                      <Skeleton className="h-4 w-32" />
-                      <Skeleton className="h-3 w-24" />
-                    </div>
-                  </div>
-                  <div className="space-y-2">
-                    <Skeleton className="h-4 w-16" />
-                    <Skeleton className="h-3 w-28" />
-                  </div>
-                  <div className="flex gap-2">
-                    <Skeleton className="h-7 w-20" />
-                    <Skeleton className="h-7 w-20" />
-                  </div>
-                </div>
-              ))}
-            </div>
+            <WorkspacesLoadingSkeleton />
           ) : workspaces.length > 0 ? (
             <>
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="relative w-full max-w-[320px]">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
-                    aria-hidden
-                  />
-                  <Input
-                    type="search"
-                    value={search}
-                    onChange={(event) => setSearch(event.target.value)}
-                    placeholder={msg('settings.workspaces.searchPlaceholder', 'Search workspaces')}
-                    aria-label={msg('settings.workspaces.searchPlaceholder', 'Search workspaces')}
-                    className="h-9 pl-9"
-                  />
-                </div>
-                <Select
-                  value={statusFilter}
-                  items={statusOptions}
-                  onValueChange={(next) => {
-                    if (next === 'active' || next === 'archived') {
-                      setStatusFilter(next);
-                    }
-                  }}
-                >
-                  <SelectTrigger aria-label={msg('settings.workspaces.statusFilter', 'Status')} className="w-[150px]">
-                    <span className="text-muted-foreground">{msg('settings.workspaces.statusFilter', 'Status')}</span>
-                    <SelectValue className="font-medium text-foreground">
-                      <span>{statusOptions.find((option) => option.value === statusFilter)?.label}</span>
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectContent alignItemWithTrigger={false}>
-                    <SelectItem value="active" label={msg('settings.workspaces.statusActive', 'Active')}>
-                      {msg('settings.workspaces.statusActive', 'Active')}
-                    </SelectItem>
-                    <SelectItem value="archived" label={msg('settings.workspaces.statusArchived', 'Archived')}>
-                      {msg('settings.workspaces.statusArchived', 'Archived')}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <section className="min-w-0">
-                {visibleWorkspaces.length === 0 ? (
-                  <ResourceListState
-                    icon={Search}
-                    title={msg('settings.workspaces.noMatches', 'No workspaces match the current search or filter.')}
-                  />
-                ) : (
-                  <Table aria-label={msg('nav.workspaces', 'Workspaces')} className={dataTableClassName}>
-                    <TableHeader>
-                      <TableRow className={dataTableHeaderRowClassName}>
-                        <TableHead className={`${dataTableHeaderCellClassName} ${dataTablePrimaryColumnClassName}`}>
-                          {msg('settings.workspaces.workspace', 'Workspace')}
-                        </TableHead>
-                        <TableHead className={`${dataTableHeaderCellClassName} ${dataTableIdColumnClassName}`}>
-                          ID
-                        </TableHead>
-                        <TableHead className={`${dataTableHeaderCellClassName} ${dataTableTimeColumnClassName}`}>
-                          {msg('settings.workspaces.created', 'Created')}
-                        </TableHead>
-                        <TableHead className={`${dataTableHeaderCellClassName} ${dataTableNumericColumnClassName}`}>
-                          {msg('settings.workspaces.apiKeysCount', 'API keys')}
-                        </TableHead>
-                        <TableHead className={`${dataTableHeaderCellClassName} ${dataTableActionsColumnClassName}`}>
-                          <span className="sr-only">{msg('common.actions', 'Actions')}</span>
-                        </TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {visibleWorkspaces.map((workspace) => (
-                        <DataTableRow key={workspace.id}>
-                          <DataTableCell edge="start" className={`${dataTablePrimaryColumnClassName} py-2`}>
-                            <div className="flex min-w-0 max-w-[340px] items-center gap-3">
-                              <span className="grid size-8 shrink-0 place-items-center rounded-md border-[0.5px] border-border bg-muted/40">
-                                <Box className="size-4" style={{ color: workspaceColor(workspace) }} aria-hidden />
-                              </span>
-                              <div className="flex min-w-0 flex-wrap items-center gap-2">
-                                <span className="truncate font-medium text-foreground" title={workspace.name}>
-                                  {workspace.name}
-                                </span>
-                                {workspace.is_default ? (
-                                  <Tooltip>
-                                    <TooltipTrigger className="cursor-help text-muted-foreground">
-                                      <Info className="size-3.5" aria-hidden />
-                                      <span className="sr-only">
-                                        {msg(
-                                          'settings.workspaces.defaultLocked',
-                                          'The default workspace is not editable and cannot be removed',
-                                        )}
-                                      </span>
-                                    </TooltipTrigger>
-                                    <TooltipContent>
-                                      {msg(
-                                        'settings.workspaces.defaultLocked',
-                                        'The default workspace is not editable and cannot be removed',
-                                      )}
-                                    </TooltipContent>
-                                  </Tooltip>
-                                ) : null}
-                                {workspace.id === activeWorkspaceId ? (
-                                  <ResourceStatusBadge tone="info">
-                                    {msg('settings.workspaces.current', 'Current')}
-                                  </ResourceStatusBadge>
-                                ) : null}
-                              </div>
-                            </div>
-                          </DataTableCell>
-                          <DataTableCell className={dataTableIdColumnClassName}>
-                            <CopyIdCell
-                              value={workspace.id}
-                              ariaLabel={msg('common.copyValue', 'Copy {value}', { value: workspace.id })}
-                            />
-                          </DataTableCell>
-                          <DataTableCell className={dataTableTimeColumnClassName}>
-                            <RelativeTimeText value={workspace.created_at} emptyLabel="–" />
-                          </DataTableCell>
-                          <DataTableCell className={`${dataTableNumericColumnClassName} text-sm text-foreground`}>
-                            {formatters.number(workspace.api_keys_count ?? 0)}
-                          </DataTableCell>
-                          <DataTableCell edge="end" className={dataTableActionsColumnClassName}>
-                            <div className="flex justify-end">
-                              <DropdownMenu>
-                                <DropdownMenuTrigger
-                                  render={
-                                    <MoreActionsButton
-                                      label={msg('settings.workspaces.rowActions', 'Workspace actions')}
-                                    />
-                                  }
-                                />
-                                <DropdownMenuContent align="end" className="w-48">
-                                  {canManageWorkspaces && !workspace.is_default && !workspace.archived_at ? (
-                                    <DropdownMenuItem onClick={() => setEditingWorkspace(workspace)}>
-                                      <Settings className="size-4" aria-hidden />
-                                      <span>{msg('settings.workspaces.editDetails', 'Edit details')}</span>
-                                    </DropdownMenuItem>
-                                  ) : null}
-                                  {!workspace.archived_at ? (
-                                    <DropdownMenuItem
-                                      onClick={() =>
-                                        window.location.assign(
-                                          workspaceMembersPath(
-                                            workspace.is_default ? undefined : workspace.external_id || workspace.id,
-                                          ),
-                                        )
-                                      }
-                                    >
-                                      <Users className="size-4" aria-hidden />
-                                      <span>
-                                        {canManageWorkspaces && !workspace.is_default
-                                          ? msg('settings.workspaces.manageMembers', 'Manage members')
-                                          : msg('settings.workspaces.viewMembers', 'View members')}
-                                      </span>
-                                    </DropdownMenuItem>
-                                  ) : null}
-                                  <DropdownMenuItem
-                                    onClick={() => window.location.assign(workspaceApiKeysPath(workspace.id))}
-                                  >
-                                    <KeyRound className="size-4" aria-hidden />
-                                    <span>{msg('settings.workspaces.manageApiKeys', 'Manage API keys')}</span>
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onClick={() => window.location.assign(workspaceWebhooksPath(workspace.id))}
-                                  >
-                                    <Webhook className="size-4" aria-hidden />
-                                    <span>{msg('nav.webhooks', 'Webhooks')}</span>
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    onClick={() => window.location.assign(workspaceTelemetryPath(workspace.id))}
-                                  >
-                                    <Activity className="size-4" aria-hidden />
-                                    <span>{msg('nav.telemetry', 'OpenTelemetry')}</span>
-                                  </DropdownMenuItem>
-                                  {canManageWorkspaces && !workspace.is_default && !workspace.archived_at ? (
-                                    <DropdownMenuItem
-                                      variant="destructive"
-                                      onClick={() => {
-                                        setArchiveError('');
-                                        setArchivingWorkspace(workspace);
-                                      }}
-                                    >
-                                      <Trash2 className="size-4" aria-hidden />
-                                      <span>{msg('settings.workspaces.archiveWorkspace', 'Archive workspace')}</span>
-                                    </DropdownMenuItem>
-                                  ) : null}
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </div>
-                          </DataTableCell>
-                        </DataTableRow>
-                      ))}
-                    </TableBody>
-                  </Table>
-                )}
-              </section>
+              <WorkspaceFiltersBar
+                search={search}
+                onSearchChange={setSearch}
+                canManageWorkspaces={canManageWorkspaces}
+                statusFilter={statusFilter}
+                statusOptions={statusOptions}
+                onStatusChange={setStatusFilter}
+              />
+              <WorkspacesTableSection
+                workspaces={visibleWorkspaces}
+                activeWorkspaceId={activeWorkspaceId}
+                canManageWorkspaces={canManageWorkspaces}
+                formatNumber={formatters.number}
+                onEdit={setEditingWorkspace}
+                onArchive={(workspace) => {
+                  setArchiveError('');
+                  setArchivingWorkspace(workspace);
+                }}
+              />
             </>
           ) : (
             <Alert>
@@ -477,6 +267,314 @@ export function WorkspacesSettingsPage() {
         />
       </section>
     </TooltipProvider>
+  );
+}
+
+function WorkspacesLoadError({ error, retrying, onRetry }: { error: unknown; retrying: boolean; onRetry: () => void }) {
+  const { msg } = useI18n();
+  return (
+    <Alert variant="destructive" className="[overflow-wrap:anywhere]">
+      <AlertCircle className="size-4" aria-hidden />
+      <AlertTitle>{msg('settings.workspaces.loadError', 'Workspaces could not be loaded.')}</AlertTitle>
+      <AlertDescription className="gap-3">
+        <p>{readableError(error)}</p>
+        <Button type="button" variant="outline" size="sm" disabled={retrying} onClick={onRetry}>
+          {retrying ? msg('common.loading', 'Loading...') : msg('common.retry', 'Retry')}
+        </Button>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
+function WorkspacesTableSection({
+  workspaces,
+  activeWorkspaceId,
+  canManageWorkspaces,
+  formatNumber,
+  onEdit,
+  onArchive,
+}: {
+  workspaces: Workspace[];
+  activeWorkspaceId: string;
+  canManageWorkspaces: boolean;
+  formatNumber: (value: number) => string;
+  onEdit: (workspace: Workspace) => void;
+  onArchive: (workspace: Workspace) => void;
+}) {
+  const { msg } = useI18n();
+  return (
+    <section className="min-w-0">
+      {workspaces.length === 0 ? (
+        <ResourceListState
+          icon={Search}
+          title={msg('settings.workspaces.noMatches', 'No workspaces match the current search or filter.')}
+        />
+      ) : (
+        <Table aria-label={msg('nav.workspaces', 'Workspaces')} className={dataTableClassName}>
+          <TableHeader>
+            <TableRow className={dataTableHeaderRowClassName}>
+              <TableHead className={`${dataTableHeaderCellClassName} ${dataTablePrimaryColumnClassName}`}>
+                {msg('settings.workspaces.workspace', 'Workspace')}
+              </TableHead>
+              <TableHead className={`${dataTableHeaderCellClassName} ${dataTableIdColumnClassName}`}>ID</TableHead>
+              <TableHead className={`${dataTableHeaderCellClassName} ${dataTableTimeColumnClassName}`}>
+                {msg('settings.workspaces.created', 'Created')}
+              </TableHead>
+              <TableHead className={`${dataTableHeaderCellClassName} ${dataTableNumericColumnClassName}`}>
+                {msg('settings.workspaces.apiKeysCount', 'API keys')}
+              </TableHead>
+              <TableHead className={`${dataTableHeaderCellClassName} ${dataTableActionsColumnClassName}`}>
+                <span className="sr-only">{msg('common.actions', 'Actions')}</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {workspaces.map((workspace) => (
+              <WorkspaceTableRow
+                key={workspace.id}
+                workspace={workspace}
+                isCurrent={workspace.id === activeWorkspaceId}
+                canManageWorkspaces={canManageWorkspaces}
+                formattedKeysCount={formatNumber(workspace.api_keys_count ?? 0)}
+                onEdit={() => onEdit(workspace)}
+                onArchive={() => onArchive(workspace)}
+              />
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </section>
+  );
+}
+
+function WorkspacesLoadingSkeleton() {
+  const { msg } = useI18n();
+  return (
+    <div aria-label={msg('workspace.loading', 'Loading workspaces...')} className="space-y-3">
+      {Array.from({ length: 3 }).map((_, index) => (
+        <div
+          key={index}
+          className="grid gap-3 rounded-lg border-[0.5px] border-border p-4 md:grid-cols-[1.5fr_1fr_auto]"
+        >
+          <div className="flex items-center gap-3">
+            <Skeleton className="size-9 rounded-md" />
+            <div className="space-y-2">
+              <Skeleton className="h-4 w-32" />
+              <Skeleton className="h-3 w-24" />
+            </div>
+          </div>
+          <div className="space-y-2">
+            <Skeleton className="h-4 w-16" />
+            <Skeleton className="h-3 w-28" />
+          </div>
+          <div className="flex gap-2">
+            <Skeleton className="h-7 w-20" />
+            <Skeleton className="h-7 w-20" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function WorkspaceTableRow({
+  workspace,
+  isCurrent,
+  canManageWorkspaces,
+  formattedKeysCount,
+  onEdit,
+  onArchive,
+}: {
+  workspace: Workspace;
+  isCurrent: boolean;
+  canManageWorkspaces: boolean;
+  formattedKeysCount: string;
+  onEdit: () => void;
+  onArchive: () => void;
+}) {
+  const { msg } = useI18n();
+  return (
+    <DataTableRow>
+      <DataTableCell edge="start" className={`${dataTablePrimaryColumnClassName} py-2`}>
+        <div className="flex min-w-0 max-w-[340px] items-center gap-3">
+          <span className="grid size-8 shrink-0 place-items-center rounded-md border-[0.5px] border-border bg-muted/40">
+            <Box className="size-4" style={{ color: workspaceColor(workspace) }} aria-hidden />
+          </span>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="truncate font-medium text-foreground" title={workspace.name}>
+              {workspace.name}
+            </span>
+            {workspace.is_default ? (
+              <Tooltip>
+                <TooltipTrigger className="cursor-help text-muted-foreground">
+                  <Info className="size-3.5" aria-hidden />
+                  <span className="sr-only">
+                    {msg(
+                      'settings.workspaces.defaultLocked',
+                      'The default workspace is not editable and cannot be removed',
+                    )}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {msg(
+                    'settings.workspaces.defaultLocked',
+                    'The default workspace is not editable and cannot be removed',
+                  )}
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
+            {isCurrent ? (
+              <ResourceStatusBadge tone="info">{msg('settings.workspaces.current', 'Current')}</ResourceStatusBadge>
+            ) : null}
+          </div>
+        </div>
+      </DataTableCell>
+      <DataTableCell className={dataTableIdColumnClassName}>
+        <CopyIdCell value={workspace.id} ariaLabel={msg('common.copyValue', 'Copy {value}', { value: workspace.id })} />
+      </DataTableCell>
+      <DataTableCell className={dataTableTimeColumnClassName}>
+        <RelativeTimeText value={workspace.created_at} emptyLabel="–" />
+      </DataTableCell>
+      <DataTableCell className={`${dataTableNumericColumnClassName} text-sm text-foreground`}>
+        {formattedKeysCount}
+      </DataTableCell>
+      <DataTableCell edge="end" className={dataTableActionsColumnClassName}>
+        <WorkspaceRowActions
+          workspace={workspace}
+          canManageWorkspaces={canManageWorkspaces}
+          onEdit={onEdit}
+          onArchive={onArchive}
+        />
+      </DataTableCell>
+    </DataTableRow>
+  );
+}
+
+function WorkspaceFiltersBar({
+  search,
+  onSearchChange,
+  canManageWorkspaces,
+  statusFilter,
+  statusOptions,
+  onStatusChange,
+}: {
+  search: string;
+  onSearchChange: (value: string) => void;
+  canManageWorkspaces: boolean;
+  statusFilter: 'active' | 'archived';
+  statusOptions: { value: string; label: string }[];
+  onStatusChange: (next: 'active' | 'archived') => void;
+}) {
+  const { msg } = useI18n();
+  return (
+    <div className="flex flex-wrap items-center gap-3">
+      <div className="relative w-full max-w-[320px]">
+        <Search
+          className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
+          aria-hidden
+        />
+        <Input
+          type="search"
+          value={search}
+          onChange={(event) => onSearchChange(event.target.value)}
+          placeholder={msg('settings.workspaces.searchPlaceholder', 'Search workspaces')}
+          aria-label={msg('settings.workspaces.searchPlaceholder', 'Search workspaces')}
+          className="h-9 pl-9"
+        />
+      </div>
+      {canManageWorkspaces ? (
+        <Select
+          value={statusFilter}
+          items={statusOptions}
+          onValueChange={(next) => {
+            if (next === 'active' || next === 'archived') {
+              onStatusChange(next);
+            }
+          }}
+        >
+          <SelectTrigger aria-label={msg('settings.workspaces.statusFilter', 'Status')} className="w-[150px]">
+            <span className="text-muted-foreground">{msg('settings.workspaces.statusFilter', 'Status')}</span>
+            <SelectValue className="font-medium text-foreground">
+              <span>{statusOptions.find((option) => option.value === statusFilter)?.label}</span>
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent alignItemWithTrigger={false}>
+            <SelectItem value="active" label={msg('settings.workspaces.statusActive', 'Active')}>
+              {msg('settings.workspaces.statusActive', 'Active')}
+            </SelectItem>
+            <SelectItem value="archived" label={msg('settings.workspaces.statusArchived', 'Archived')}>
+              {msg('settings.workspaces.statusArchived', 'Archived')}
+            </SelectItem>
+          </SelectContent>
+        </Select>
+      ) : null}
+    </div>
+  );
+}
+
+function WorkspaceRowActions({
+  workspace,
+  canManageWorkspaces,
+  onEdit,
+  onArchive,
+}: {
+  workspace: Workspace;
+  canManageWorkspaces: boolean;
+  onEdit: () => void;
+  onArchive: () => void;
+}) {
+  const { msg } = useI18n();
+  const canEditWorkspace = canManageWorkspaces && !workspace.is_default && !workspace.archived_at;
+  return (
+    <div className="flex justify-end">
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={<MoreActionsButton label={msg('settings.workspaces.rowActions', 'Workspace actions')} />}
+        />
+        <DropdownMenuContent align="end" className="w-48">
+          {canEditWorkspace ? (
+            <DropdownMenuItem onClick={onEdit}>
+              <Settings className="size-4" aria-hidden />
+              <span>{msg('settings.workspaces.editDetails', 'Edit details')}</span>
+            </DropdownMenuItem>
+          ) : null}
+          {!workspace.archived_at ? (
+            <DropdownMenuItem
+              onClick={() =>
+                window.location.assign(
+                  workspaceMembersPath(workspace.is_default ? undefined : workspace.external_id || workspace.id),
+                )
+              }
+            >
+              <Users className="size-4" aria-hidden />
+              <span>
+                {canEditWorkspace
+                  ? msg('settings.workspaces.manageMembers', 'Manage members')
+                  : msg('settings.workspaces.viewMembers', 'View members')}
+              </span>
+            </DropdownMenuItem>
+          ) : null}
+          <DropdownMenuItem onClick={() => window.location.assign(workspaceApiKeysPath(workspace.id))}>
+            <KeyRound className="size-4" aria-hidden />
+            <span>{msg('settings.workspaces.manageApiKeys', 'Manage API keys')}</span>
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => window.location.assign(workspaceWebhooksPath(workspace.id))}>
+            <Webhook className="size-4" aria-hidden />
+            <span>{msg('nav.webhooks', 'Webhooks')}</span>
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => window.location.assign(workspaceTelemetryPath(workspace.id))}>
+            <Activity className="size-4" aria-hidden />
+            <span>{msg('nav.telemetry', 'OpenTelemetry')}</span>
+          </DropdownMenuItem>
+          {canEditWorkspace ? (
+            <DropdownMenuItem variant="destructive" onClick={onArchive}>
+              <Trash2 className="size-4" aria-hidden />
+              <span>{msg('settings.workspaces.archiveWorkspace', 'Archive workspace')}</span>
+            </DropdownMenuItem>
+          ) : null}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
   );
 }
 

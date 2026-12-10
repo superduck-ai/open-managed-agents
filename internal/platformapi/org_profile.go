@@ -44,6 +44,9 @@ func handleGetOrganizationProfile(store OrganizationProfileStore) http.HandlerFu
 
 func handleUpdateOrganizationProfile(store OrganizationProfileStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireOrganizationAdministrator(w, r) {
+			return
+		}
 		orgUUID, ok := visibleOrgUUID(w, r)
 		if !ok {
 			return

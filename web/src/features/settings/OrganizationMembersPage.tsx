@@ -143,7 +143,6 @@ function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string
   const showOrganizationTable = filterState.kind === 'all' || filterState.kind === 'default_notice';
   const directory = useOrganizationDirectory({
     activeOrgUuid,
-    canManage,
     enabled: showOrganizationTable,
     csrfToken,
     memberSearch,
@@ -304,14 +303,12 @@ function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string
 
 function useOrganizationDirectory({
   activeOrgUuid,
-  canManage,
   enabled,
   csrfToken,
   memberSearch,
   roleFilter,
 }: {
   activeOrgUuid: string;
-  canManage: boolean;
   enabled: boolean;
   csrfToken?: string;
   memberSearch: string;
@@ -335,7 +332,7 @@ function useOrganizationDirectory({
   const invitesQuery = useQuery({
     queryKey: invitesQueryKey,
     queryFn: () => listOrganizationInvites(activeOrgUuid, 'pending'),
-    enabled: canManage && enabled,
+    enabled: Boolean(activeOrgUuid) && enabled,
     retry: false,
   });
 
@@ -382,15 +379,15 @@ function useOrganizationDirectory({
   });
 
   const tableRows = useMemo<OrganizationMemberRow[]>(
-    () => [...(canManage ? (invitesQuery.data ?? []) : []), ...(membersQuery.data ?? [])],
-    [canManage, invitesQuery.data, membersQuery.data],
+    () => [...(invitesQuery.data ?? []), ...(membersQuery.data ?? [])],
+    [invitesQuery.data, membersQuery.data],
   );
   const filteredRows = useMemo(
     () => filterOrganizationRows(tableRows, memberSearch, roleFilter),
     [tableRows, roleFilter, memberSearch],
   );
-  const inviteError = canManage ? invitesQuery.error : null;
-  const isInitialLoading = membersQuery.isPending || (canManage && invitesQuery.isPending);
+  const inviteError = invitesQuery.error;
+  const isInitialLoading = membersQuery.isPending || invitesQuery.isPending;
   const hasTableError = membersQuery.isError || Boolean(inviteError);
 
   return {
@@ -424,7 +421,7 @@ function useOrganizationDirectory({
     },
     retry: () => {
       membersQuery.refetch();
-      if (canManage) invitesQuery.refetch();
+      invitesQuery.refetch();
     },
   };
 }

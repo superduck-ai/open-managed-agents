@@ -2,10 +2,7 @@ package feishu
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"slices"
 	"strings"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -121,43 +118,11 @@ func NormalizeMessage(msg *channeltypes.NormalizedMessage) (*contracts.Message, 
 	msg = &normalized
 	if msg.RawContentType == "post" {
 		if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw.Event != nil && raw.Event.Message != nil && raw.Event.Message.Content != nil {
-			var body struct {
-				Title     string          `json:"title"`
-				Content   json.RawMessage `json:"content"`
-				ContentV2 json.RawMessage `json:"content_v2"`
-				Files     []struct {
-					FileKey  string `json:"file_key"`
-					FileName string `json:"file_name"`
-					IsFolder bool   `json:"is_folder"`
-				} `json:"files"`
+			content, resources, err := parsePostContent(*raw.Event.Message.Content, msg.Content, msg.Resources)
+			if err != nil {
+				return nil, err
 			}
-			content := *raw.Event.Message.Content
-			if err := json.Unmarshal([]byte(content), &body); err != nil {
-				return nil, fmt.Errorf("解析飞书富文本失败: %w", err)
-			}
-			if len(body.Content) > 0 || len(body.ContentV2) > 0 {
-				msg.Content, msg.Resources = normalize.ParseContent("post", `{"zh_cn":`+content+`}`)
-			}
-			if len(body.Files) > 0 && msg.Content == "[rich text message]" {
-				msg.Content = body.Title
-			}
-			for _, file := range body.Files {
-				kind := "file"
-				if file.IsFolder {
-					kind = "folder"
-				}
-				index := slices.IndexFunc(msg.Resources, func(resource channeltypes.Resource) bool {
-					return resource.FileKey == file.FileKey && resource.Type != "image"
-				})
-				if index >= 0 {
-					msg.Resources[index].Type = kind
-					if msg.Resources[index].FileName == "" {
-						msg.Resources[index].FileName = file.FileName
-					}
-					continue
-				}
-				msg.Resources = append(msg.Resources, channeltypes.Resource{Type: kind, FileKey: file.FileKey, FileName: file.FileName})
-			}
+			msg.Content, msg.Resources = content, resources
 		}
 	}
 	for _, mention := range msg.Mentions {
@@ -215,6 +180,11 @@ func (f *Adapter) ReceiveEvent(ctx context.Context, event *larkim.P2MessageRecei
 	message, err := NormalizeMessage(msg)
 	if err != nil {
 		return err
+	}
+	if message != nil && message.RawContentType == "merge_forward" && f.Client != nil {
+		if err := f.expandMergeForward(ctx, message); err != nil {
+			return err
+		}
 	}
 	return f.Config.Receive(ctx, message)
 }

@@ -32,7 +32,7 @@ func sessionPortServer(t *testing.T, enabled bool) *Server {
 		if err != nil {
 			t.Fatal(err)
 		}
-		deps.Config.SessionPorts = config.SessionPortsConfig{DomainSuffix: "preview.example.com", URLScheme: "https"}
+		deps.Config.SessionPorts = config.SessionPortsConfig{HostPattern: "*.preview.example.com", URLScheme: "https"}
 		deps.SessionPorts = sessionports.NewWithCodec(deps.Config.SessionPorts, 3001, codec)
 		deps.SessionPortRegistry = porttunnel.NewRegistry("test-owner", nil, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}

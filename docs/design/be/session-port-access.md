@@ -28,7 +28,7 @@
 
 ```mermaid
 flowchart LR
-    U[调用方<br/>浏览器或服务端] -->|"https://{port}-{label}.{domain_suffix}"| G[端口网关]
+    U[调用方<br/>浏览器或服务端] -->|"https://{port}-{label}{host_pattern 中 * 之后的部分}"| G[端口网关]
     D[开发者后端] -->|"GET /v1/sessions/{id}/ports/{port}"| A[取地址接口]
     subgraph OMA[oma-server]
         A
@@ -61,11 +61,22 @@ flowchart LR
 - 同一 Session 同一端口的 `url` 固定不变。
 - 接口不检查端口上是否已有服务在监听，也不唤醒沙箱。
 - `port` 取值 1–65535，且不在禁止列表中，否则 400。禁止列表固定包含 envd 端口 49983 和实际生效的沙箱 MCP 端口（`environment_runner.sandbox_mcp_port`，未配置时为 Runner 实际使用的默认值 3001，两处共用 `EnvironmentRunnerConfig.EffectiveSandboxMCPPort`），可用 `blocked_ports` 追加。端口 0 是客户端 `/__control/` action 的入口，被取值范围排除。
-- Session 已归档或删除返回 404；`session_ports.domain_suffix` 未配置返回 404。
+- Session 已归档或删除返回 404；`session_ports.host_pattern` 未配置返回 404。
 
 ### 地址
 
-`{port}-{label}.{domain_suffix}`。`{port}-{label}` 整段是一个 DNS label，长度不超过 63；下文的 label 专指其中 `-` 之后的加密部分。
+地址由 `session_ports.host_pattern` 决定。它沿用入口网关通配 Host 的写法：开头一个 `*`，后接 `.` 或 `-` 与小写 DNS 名，`*` 替换为 `{port}-{label}`。下文的 label 专指其中 `-` 之后的加密部分。
+
+| `host_pattern` | 地址 | 适用场景 |
+| --- | --- | --- |
+| `*.preview.example.com` | `4000-<label>.preview.example.com` | 独立端口域，需 `*.preview.example.com` 通配证书 |
+| `*-oma.example.com` | `4000-<label>-oma.example.com` | 复用上级域现有通配证书（`*.example.com`），入口按 `*-oma.example.com` 通配 Host 路由 |
+| `*.preview.localhost` | `4000-<label>.preview.localhost` | 本地开发 |
+
+- `*` 替换出的部分加上紧随其后的固定字符共同组成一个 DNS label。最长情形（端口 65535 加 26 位 label，共 32 个字符）与固定部分拼接后，每个 label 不超过 63、整体不超过 253，配置校验按最长情形检查。
+- 用一个通配 Host 同时描述地址生成、Host 匹配与解析，与入口路由和证书使用同一份写法，运维可以直接从网关路由复制，不需要再拆成后缀和标签后缀两个配置。只允许 `*` 在最左侧，与 APISIX 通配 Host 的能力一致。
+- 控制台主机不能匹配该模式。`*-oma.example.com` 不会匹配主站 `oma.example.com`（缺少 `-`）；同一上级域下以 `-oma` 结尾、又没有精确路由的其他主机名会被入口转给 `oma-server` 并由网关返回 404，因此该后缀需专用于端口访问。
+- 该配置替换了原来的 `domain_suffix`：`domain_suffix: x` 等价于 `host_pattern: "*.x"`。配置加载拒绝未知字段，仍写 `domain_suffix` 的配置会在启动时报错，而不是静默关闭功能。
 
 `label` 是公开 Session 的 `sessions.uuid` 用按端口派生的密钥做确定性加密后的 26 位小写 base32 串：`portKey = HMAC-SHA256(masterKey, "session-port:" + port)`，用 `portKey` 做 AES-256 单块加密 16 字节 UUID（单块 AES 是伪随机置换），无填充 base32 编码后转小写。解码要求长度 26、全小写、末 2 bit 为 0（编码唯一），否则视为无效地址。
 网关用主机名里的端口派生密钥解密即可得到 Session UUID，不需要映射表；没有密钥的人无法从 Session ID 推出地址，伪造的串解出随机 UUID，查不到 Session 时返回 404。地址绑定端口：同一 Session 不同端口的 label 不同，把 `4000-<label>` 改成 `8888-<label>` 会用 8888 的密钥解出随机 UUID，同样返回 404。
@@ -107,7 +118,7 @@ flowchart TD
     C -- 没有 --> E[跟随 default_config，与 web_fetch 相同]
 ```
 
-- 服务端启用（`sessionports.Settings.Enabled()`，即 `session_ports.domain_suffix` 非空）时，与 `web_fetch` / `web_search` 同规则：默认随 `default_config` 开启；`configs` 中写 `{"name": "get_port_url", "enabled": false}` 关闭；`default_config.enabled: false` 时除非单独写 `enabled: true`，否则不提供。
+- 服务端启用（`sessionports.Settings.Enabled()`，即 `session_ports.host_pattern` 非空）时，与 `web_fetch` / `web_search` 同规则：默认随 `default_config` 开启；`configs` 中写 `{"name": "get_port_url", "enabled": false}` 关闭；`default_config.enabled: false` 时除非单独写 `enabled: true`，否则不提供。
 - 权限策略也与 `web_fetch` 一致：条目未写 `permission_policy` 时规范化为 `default_config` 的策略；没有条目时运行时取 `default_config` 的策略；`default_config` 未写策略时为 `always_allow`。因此未做任何配置的 Agent 默认 `always_allow`，调用不需要确认。
 - 服务端未启用时，无论 Agent 怎么配置（包括显式 `enabled: true`），主线程与子线程的 `runtime_tools` / `launch.tools`、`runtime_tool_permissions` 都不含该工具，与引入该工具前逐项一致；模型侧调用的权限判定为 deny。端点仍保留 409“未启用”作为兜底，且先于工具开启校验返回。
 - 规范化不再为它补任何条目；未配置的 Agent 创建、读取返回的 `tools` 与引入该工具前一致。本功能发布前若已保存过带 `{"enabled": false, "name": "get_port_url", ...}` 的 Agent 版本，该条目是显式关闭，这些 Agent 会保持关闭，需要时在控制台或 API 中改为开启。
@@ -387,7 +398,7 @@ environment-manager 收到断开后约 1s 重连，经入口落到其它实例�
 
 ### 请求处理
 
-`oma-server` 在进入现有路由前按 Host 分流：Host（去掉端口、转小写、去掉末尾点）以 `.{domain_suffix}` 结尾的请求进入端口网关，其余不变。分流中间件位于 request ID、请求观测和 panic recovery 之后。
+`oma-server` 在进入现有路由前按 Host 分流：Host（去掉端口、转小写、去掉末尾点）以 `host_pattern` 中 `*` 之后的固定部分结尾、且前面还有内容的请求进入端口网关，其余不变；`*` 对应的部分不能含 `.`。分流中间件位于 request ID、请求观测和 panic recovery 之后。
 
 1. 解析 Host 得到 `port` 和 `label`，解密 `label` 得到 Session；解密失败、端口被禁止、Session 不存在或已归档返回 404。没有 Code Session、没有带 provider ID 的沙箱，或沙箱状态不是 `running`/`creating` 时返回 409。
 2. 查注册表。无隧道时进入唤醒流程。
@@ -449,7 +460,7 @@ sequenceDiagram
 
 ## 安全
 
-- **隔离域**：沙箱内的内容是 Agent 生成的不可信代码，不能与控制台同源。`domain_suffix` 必须与主站是不同的主机名。
+- **隔离域**：沙箱内的内容是 Agent 生成的不可信代码，不能与控制台同源。`host_pattern` 不能匹配主站主机名。
 - **使用主站同级子域时的残余风险**：例如主站 `oma.example.com`、端口域 `*.preview.example.com`。
   - 浏览器会把设在 `.example.com` 上的 cookie 发给端口域。网关无法从 `Cookie` 头里分辨 cookie 来自哪一级域，只能按名字删除，所以必须把上级域上所有敏感 cookie 的名字配进 `strip_cookie_names`。
   - 页面脚本仍能通过 `document.cookie` 读到 `.example.com` 上非 HttpOnly 的 cookie，网关无法阻止。
@@ -475,8 +486,9 @@ sequenceDiagram
 
 ```yaml
 session_ports:
+  # 入口网关通配 Host 写法，例如 "*.preview.example.com" 或 "*-oma.example.com"。
   # 为空时整个能力关闭：取地址接口返回 404，不向沙箱下发 TUNNEL_ENABLED。
-  domain_suffix: ""
+  host_pattern: ""
   label_key_file: ""
   # 写入返回地址的 scheme 与端口；url_port 为 0 时省略端口。
   url_scheme: https
@@ -497,7 +509,7 @@ session_ports:
   strip_cookie_names: [sessionKey, lastActiveOrg]
 ```
 
-`domain_suffix` 配置后，隧道对所有 cloud Session 默认开启，没有 Environment 级开关。
+`host_pattern` 配置后，隧道对所有 cloud Session 默认开启，没有 Environment 级开关。
 
 ## 各仓库改动
 
@@ -506,7 +518,7 @@ session_ports:
 | `open-managed-agents` | 本文全部服务端内容；启动 `environment-manager` 时导出 `TUNNEL_ENABLED=true` |
 | `environment-manager-rs` | 见下 |
 | `managed-agent-sandbox` | 新 artifact 发布后更新 `versions.env` 的 pin，重建并验收镜像 |
-| 部署 | `*.{domain_suffix}` 的通配 DNS 和证书；入口代理把该域转给 `oma-server`，并放行隧道 WebSocket 路径 |
+| 部署 | 与 `host_pattern` 对应的通配 DNS 和证书；入口代理按同一通配 Host 转给 `oma-server`，并放行隧道 WebSocket 路径 |
 
 `e2b-local` 和 `rclone` 不改。
 
@@ -530,13 +542,14 @@ session_ports:
 - **多副本**：两个实例，连接在 B、请求到 A；持有者下线；内部端点拒绝未签名请求；大响应与慢调用方下完整到达。
 - **唤醒**：暂停后的首个请求、并发请求共用一次唤醒、唤醒超时、沙箱已回收。分别在 `e2b-local` 的 Docker backend 和 CubeSandbox 上测量从请求到首字节的时间。
 - **生命周期**：端口流量续期、无请求后沙箱按原策略暂停、有端口访问的 Session 不被 idle 回收、worker epoch 变化后旧连接被关闭。
-- **本地开发**：`domain_suffix` 可设为 `preview.localhost`，浏览器把 `*.localhost` 解析到回环地址并视为安全上下文。本地设 `url_scheme: http`、`url_port: <oma-server 监听端口>`，浏览器直连 oma-server，不经 portless。
+- **本地开发**：`host_pattern` 可设为 `*.preview.localhost`，浏览器把 `*.localhost` 解析到回环地址并视为安全上下文。本地设 `url_scheme: http`、`url_port: <oma-server 监听端口>`，浏览器直连 oma-server，不经 portless。
 
 已实现的单测（不依赖真实沙箱）：
 
 | 包 | 覆盖 |
 | --- | --- |
-| `internal/sessionports` | label 往返与确定性、换密钥、按端口绑定、伪造/长度/大小写/末位、端口禁止列表、地址格式与 Host 解析、密钥文件 |
+| `internal/sessionports` | label 往返与确定性、换密钥、按端口绑定、伪造/长度/大小写/末位、端口禁止列表、地址格式与 Host 解析（`*.` 与 `*-` 两种模式、主站不被匹配）、密钥文件 |
+| `internal/config` | `host_pattern` 必须以 `*` 开头并后接 `.` 或 `-`、只允许一个 `*`、小写 DNS 名、最长地址 label 不超过 63 |
 | `internal/porttunnel` | wire golden 与双拼写解码；鉴权拒绝；凭据撤销后关闭；复查间隔抖动范围；90s 失效判定与 ping 续期；空 payload 保活；新连接替换旧连接且在途请求失败；并发与 WS 上限；504 与两种 502 区分；慢调用方无进展 5s 后只取消该流、后续请求立即可用；大于缓冲的响应完整且发送端被背压；WebSocket 关闭码规范化；响应空闲超时；Redis owner；NATS 上线通知 |
 | `internal/porttunnel`（`gateway_proxy_test.go`） | 进程内按 wire 协议实现的隧道客户端 + 真实网关与隧道端点：流式 HTTP 逐块到达、头与 cookie 过滤、WebSocket 文本/二进制往返与关闭、唤醒后等待隧道、伪造地址与换端口 404、端口无监听时 HTTP 与 WebSocket 返回 502 `upstream_unreachable`、响应头前隧道断开返回 502 `tunnel_disconnected`、停止读取的调用方在写超时后释放 HTTP 与 WebSocket 名额；一个调用方停止读取时同 Session 另一端口的请求 6s 内成功且隧道不重连（测试客户端模拟 Rust 的 10s 写超时）；限速读取的调用方完整下载 24 MiB；调用方或上游异常断开时对端收到 1001 |
 | `internal/porttunnel`（流控） | 能力协商与旧客户端回退；未读的流不影响同隧道其他请求（毫秒级）且客户端发送量不超过窗口；按消费回 `window_update`；超发判为协议错误只取消该流；零长度帧洪泛按帧成本判超发；小分块合并保序且记账正确；WebSocket 服务端 → 沙箱方向的额度等待；出站队列按字节限界、满时等待不丢帧；`window_update` golden |

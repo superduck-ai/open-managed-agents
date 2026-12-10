@@ -1,0 +1,150 @@
+---
+title: "端口访问"
+sidebarTitle: "端口访问"
+description: "为会话沙箱内的 HTTP 服务获取外部访问地址，用于预览网页、调用接口或连接 WebSocket。"
+---
+
+智能体在沙箱里启动的 HTTP 服务（例如前端开发服务器、Notebook、接口服务）可以通过端口地址从沙箱外访问。您的后端调用一次 API 取得地址，再把地址交给浏览器或其他服务使用。
+
+```mermaid
+flowchart LR
+    B[您的后端] -->|"GET /v1/sessions/{id}/ports/{port}"| O[OMA]
+    U[浏览器或服务] -->|端口地址| O
+    O -->|反向隧道| S["沙箱内 localhost:{port}"]
+```
+
+<Note>
+  端口访问需要部署方启用（服务端配置 `session_ports`），仅支持云沙箱，自托管环境不支持。未启用时取地址接口返回 `404`，智能体也不会获得 `get_port_url` 工具。
+</Note>
+
+## 接入流程
+
+<Steps>
+  <Step title="在沙箱里启动服务">
+    让智能体在沙箱里启动服务，或在会话的系统提示中约定端口。服务只监听 `127.0.0.1` 也可以访问，不需要改成 `0.0.0.0`。
+  </Step>
+  <Step title="获取端口地址">
+    您的后端用工作区 API 密钥调用 [获取会话端口地址](/docs/zh/api/sessions/get-session-port)，或者让智能体调用内置工具 `get_port_url` 把地址告诉用户。
+  </Step>
+  <Step title="访问地址">
+    把地址直接在浏览器中打开、嵌入页面，或由服务端调用。
+  </Step>
+</Steps>
+
+## 获取端口地址
+
+以下示例沿用[认证](/docs/zh/api/authentication)中设置的 `OMA_BASE_URL` 和 `OMA_API_KEY`：
+
+```bash cURL
+curl -sS --fail-with-body \
+  "${OMA_BASE_URL%/}/v1/sessions/${SESSION_ID}/ports/4000" \
+  -H "x-api-key: $OMA_API_KEY"
+```
+
+响应：
+
+```json
+{
+  "type": "session_port",
+  "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+  "port": 4000,
+  "url": "https://4000-k7m2p9x4q1ab8cdtw3ye5fz6hn.preview.example.com/"
+}
+```
+
+- 同一会话、同一端口的地址固定不变，可以缓存。不同端口的地址互不相同，改动地址中的端口号无法访问其他端口。
+- 接口不检查端口上是否已有服务，也不会唤醒沙箱。服务启动前就可以取地址。
+- 只接受工作区 API 密钥或控制台登录。沙箱内的凭证调用会返回 `403`，所以沙箱里的代码无法自行取得地址。
+- `port` 取值 1–65535，保留端口返回 `400`：`49983`，以及部署配置的沙箱 MCP 端口（默认 `3001`）。部署方还可以追加禁用的端口。
+- 会话已归档或删除时返回 `404`。
+
+地址的域名由部署方配置，示例中的 `preview.example.com` 仅作示意。以接口返回的 `url` 为准，不要自行拼接。
+
+## 让智能体提供地址
+
+在启用了端口访问的部署上，智能体工具集默认包含 `get_port_url`，规则与 `web_fetch` 相同。智能体启动服务后可以直接调用它，把地址回复给用户。返回的地址与 API 返回的完全一致。
+
+如需关闭，在智能体的 `agent_toolset_20260401` 配置中添加：
+
+```json
+{"name": "get_port_url", "enabled": false}
+```
+
+详见[工具](/docs/zh/tools)。
+
+## 访问行为
+
+| 能力 | 说明 |
+| --- | --- |
+| 协议 | HTTP/1.1 请求、流式响应（SSE、分块下载）和 WebSocket |
+| 来源 | 每个端口是独立的源，与控制台和其他会话由浏览器同源策略隔离；服务可以使用根路径和绝对路径资源 |
+| 请求头 | 转发给沙箱时，`Host` 改写为 `localhost:<port>`，并追加 `X-Forwarded-For`、`X-Forwarded-Proto`、`X-Forwarded-Host` |
+| Cookie | 部署配置中列出的平台登录 cookie 不会转发给沙箱；沙箱返回的 `Set-Cookie` 会去掉 `Domain` 属性，只对当前地址生效 |
+| 响应头 | 网关追加 `Referrer-Policy: no-referrer`，避免地址经 `Referer` 泄露 |
+
+### 唤醒与保活
+
+- 沙箱暂停后，首个请求会自动唤醒沙箱并等待隧道恢复，通常需要几秒。超过等待上限（默认 30 秒）时返回 `503`，并带 `Retry-After`。
+- 每次访问都会延长沙箱的运行时间。持续有请求时沙箱不会暂停；请求停止后按原有策略暂停。
+- 沙箱已被回收或会话从未启动过沙箱时返回 `409`。网关不会重建沙箱，请向会话发送一条新消息让智能体重新启动服务。
+
+### 默认限制
+
+| 项目 | 默认值 | 超出时 |
+| --- | --- | --- |
+| 请求体大小 | 16 MiB | `413` |
+| 每个会话并发 HTTP 请求 | 64 | `429` |
+| 每个会话 WebSocket 连接 | 32 | `429` |
+| 等待服务返回响应头 | 30 秒 | `504` |
+| 响应体空闲 | 5 分钟 | 中断连接 |
+
+上述限制由部署方配置，实际值以部署为准。
+
+## 错误
+
+网关自身产生的错误是纯文本，并带 `X-OMA-Port-Error` 响应头，可以据此区分网关错误和沙箱内服务自己返回的错误。
+
+| 状态码 | `X-OMA-Port-Error` | 原因 | 处理方式 |
+| --- | --- | --- | --- |
+| 404 | `not_found` | 地址无效，或会话已归档、删除 | 重新调用 API 取地址 |
+| 409 | `sandbox_unavailable` | 沙箱已回收或从未启动 | 向会话发送新消息，让智能体重新启动服务 |
+| 413 | `request_too_large` | 请求体超过上限 | 减小请求体 |
+| 429 | `too_many_requests` | 并发请求或 WebSocket 连接数超过上限 | 稍后重试 |
+| 502 | `upstream_unreachable` | 沙箱内该端口没有服务在监听 | 确认服务已启动且端口正确 |
+| 502 | `tunnel_disconnected` | 隧道在返回响应头之前断开 | 重试请求 |
+| 503 | `waking` | 唤醒沙箱超时 | 按 `Retry-After` 重试 |
+| 504 | `upstream_timeout` | 服务未在 30 秒内返回响应头 | 检查服务是否卡住 |
+
+响应已经开始返回后发生的故障（例如隧道断开）会直接中断连接，调用方看到的是不完整的响应。请把提前结束的响应当作失败处理，不要当作完整结果。
+
+## 安全
+
+<Warning>
+  端口地址本身就是访问凭证：任何拿到地址的人都能访问该端口并唤醒沙箱，直到会话归档或删除。平台不对访问者做身份校验。
+</Warning>
+
+- **按密钥对待地址**：只把地址交给需要的人，不要写进公开页面、公开日志或第三方分析工具。地址也可能经浏览器历史、代理日志泄露。
+- **谨慎暴露可执行代码的服务**：如果服务带代码执行能力（Notebook、调试接口、终端），拿到地址的人就能在沙箱里执行代码、读取沙箱内的凭证。
+- **在您的应用中做访问控制**：如需按用户限制访问，由您的后端在用户鉴权通过后再下发地址，或在沙箱内的服务中自行实现登录。
+- **撤销访问**：目前没有单独作废地址的接口。地址泄露时，[归档会话](/docs/zh/session-operations)即可让地址失效。
+
+## 部署配置
+
+<Info>本节面向部署 OMA 的管理员。</Info>
+
+端口访问通过服务端配置 `session_ports` 启用，完整字段见 `docs/configuration-reference.yaml`：
+
+```yaml
+session_ports:
+  host_pattern: "*.preview.example.com"
+  label_key_file: /etc/oma/secrets/session-port-label.key
+  internal_listen_addr: "0.0.0.0:38090"
+  internal_advertise_addr: "${POD_IP}:38090"
+```
+
+- `host_pattern` 使用入口网关通配 Host 的写法：开头一个 `*`，后接 `.` 或 `-` 与域名，`*` 会被替换为 `{port}-{label}`。例如 `*.preview.example.com` 生成 `4000-<label>.preview.example.com`，`*-oma.example.com` 生成 `4000-<label>-oma.example.com`，后者可以直接复用上级域 `*.example.com` 的通配证书。
+- 入口网关按同一个通配 Host 把流量转给 `oma-server`，并放行 WebSocket。控制台域名不能匹配该模式。
+- `label_key_file` 是 32 字节随机数的 base64，用 `openssl rand -base64 32` 生成。所有副本必须使用同一份，更换后已发出的地址全部失效。生产环境必填。
+- 多副本部署需要同时配置 `internal_listen_addr` 和 `internal_advertise_addr`，副本之间通过 Pod IP 直连转发。该端口不要经入口暴露。
+- 启用前先升级 brain，否则会话会因为不认识 `get_port_url` 而无法启动。
+- 端口地址与控制台共用上级域时，浏览器会把上级域的 cookie 发给沙箱页面。请把上级域上的敏感 cookie 名称加入 `strip_cookie_names`；条件允许时使用独立注册的域名。

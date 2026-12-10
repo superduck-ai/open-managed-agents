@@ -230,6 +230,7 @@
                 "pages": [
                   "docs/zh/sessions",
                   "docs/zh/session-operations",
+                  "docs/zh/session-ports",
                   "docs/zh/events-and-streaming",
                   "docs/zh/budgets",
                   "docs/zh/pricing",
@@ -392,6 +393,7 @@
                       "POST /v1/sessions/{session_id}",
                       "DELETE /v1/sessions/{session_id}",
                       "POST /v1/sessions/{session_id}/archive",
+                      "GET /v1/sessions/{session_id}/ports/{port}",
                       {
                         "group": "事件",
                         "pages": [
@@ -589,6 +591,7 @@
                 "pages": [
                   "docs/en/sessions",
                   "docs/en/session-operations",
+                  "docs/en/session-ports",
                   "docs/en/events-and-streaming",
                   "docs/en/budgets",
                   "docs/en/pricing",
@@ -750,6 +753,7 @@
                       "POST /v1/sessions/{session_id}",
                       "DELETE /v1/sessions/{session_id}",
                       "POST /v1/sessions/{session_id}/archive",
+                      "GET /v1/sessions/{session_id}/ports/{port}",
                       {
                         "group": "Events",
                         "pages": [

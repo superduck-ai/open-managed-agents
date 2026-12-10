@@ -1,0 +1,150 @@
+---
+title: "Session port URLs"
+sidebarTitle: "Session port URLs"
+description: "Get external URLs for HTTP services inside a session sandbox to preview web pages, call APIs, or connect WebSockets."
+---
+
+HTTP services that the agent starts in the sandbox, such as a frontend dev server, a notebook, or an API, can be reached from outside the sandbox through a session port URL. Your backend calls the API once to get the URL, then hands it to a browser or another service.
+
+```mermaid
+flowchart LR
+    B[Your backend] -->|"GET /v1/sessions/{id}/ports/{port}"| O[OMA]
+    U[Browser or service] -->|Session port URL| O
+    O -->|Reverse tunnel| S["Sandbox localhost:{port}"]
+```
+
+<Note>
+  Session port URLs must be enabled by the deployment (the `session_ports` server configuration) and only work with cloud sandboxes, not self-hosted environments. When the feature is disabled, the URL endpoint returns `404` and agents do not receive the `get_port_url` tool.
+</Note>
+
+## Integration flow
+
+<Steps>
+  <Step title="Start a service in the sandbox">
+    Have the agent start the service in the sandbox, or agree on a port in the session's system prompt. Services that listen only on `127.0.0.1` are reachable; you do not need to bind `0.0.0.0`.
+  </Step>
+  <Step title="Get the session port URL">
+    Your backend calls [Get Session Port URL](/docs/en/api/sessions/get-session-port) with a workspace API key, or the agent calls the built-in `get_port_url` tool and shares the URL with the user.
+  </Step>
+  <Step title="Open the URL">
+    Open the URL in a browser, embed it in a page, or call it from a server.
+  </Step>
+</Steps>
+
+## Get a session port URL
+
+The example uses the `OMA_BASE_URL` and `OMA_API_KEY` variables from [Authentication](/docs/en/api/authentication):
+
+```bash cURL
+curl -sS --fail-with-body \
+  "${OMA_BASE_URL%/}/v1/sessions/${SESSION_ID}/ports/4000" \
+  -H "x-api-key: $OMA_API_KEY"
+```
+
+Response:
+
+```json
+{
+  "type": "session_port",
+  "session_id": "sesn_011CZkZAtmR3yMPDzynEDxu7",
+  "port": 4000,
+  "url": "https://4000-k7m2p9x4q1ab8cdtw3ye5fz6hn.preview.example.com/"
+}
+```
+
+- The URL for a given session and port never changes, so you can cache it. Each port gets a different URL; changing the port number in a URL does not reach another port.
+- The endpoint does not check whether a service is listening and does not wake the sandbox. You can request the URL before the service starts.
+- Only workspace API keys and console sign-in are accepted. Sandbox credentials get `403`, so code in the sandbox cannot obtain URLs by itself.
+- `port` must be 1–65535. Reserved ports return `400`: `49983` and the deployment's sandbox MCP port (`3001` by default). The deployment can block more ports.
+- Archived or deleted sessions return `404`.
+
+The domain in the URL is configured by the deployment; `preview.example.com` above is only an example. Always use the `url` returned by the API instead of building it yourself.
+
+## Let the agent share the URL
+
+On deployments with session port URLs enabled, the agent toolset includes `get_port_url` by default, following the same rules as `web_fetch`. After starting a service, the agent can call it and reply with the URL. The tool returns exactly the same URL as the API.
+
+To turn it off, add this to the agent's `agent_toolset_20260401` configuration:
+
+```json
+{"name": "get_port_url", "enabled": false}
+```
+
+See [Tools](/docs/en/tools).
+
+## Access behavior
+
+| Capability | Details |
+| --- | --- |
+| Protocols | HTTP/1.1 requests, streaming responses (SSE, chunked downloads), and WebSockets |
+| Origin | Each port is its own origin, isolated from the console and other sessions by the browser same-origin policy; services can use the root path and absolute asset paths |
+| Request headers | `Host` is rewritten to `localhost:<port>`, and `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` are added before forwarding to the sandbox |
+| Cookies | Platform sign-in cookies listed in the deployment configuration are not forwarded to the sandbox; `Set-Cookie` from the sandbox has its `Domain` attribute removed so it applies only to the current URL |
+| Response headers | The gateway adds `Referrer-Policy: no-referrer` so the URL does not leak through `Referer` |
+
+### Wake-up and keepalive
+
+- When the sandbox is paused, the first request wakes it and waits for the tunnel to reconnect, usually within a few seconds. If the wait exceeds the limit (30 seconds by default), the gateway returns `503` with `Retry-After`.
+- Every request extends the sandbox run time. The sandbox stays running while requests keep arriving and pauses under the normal policy once they stop.
+- If the sandbox has been reclaimed or the session never started one, the gateway returns `409`. It does not recreate the sandbox; send the session a new message so the agent can restart the service.
+
+### Default limits
+
+| Item | Default | When exceeded |
+| --- | --- | --- |
+| Request body size | 16 MiB | `413` |
+| Concurrent HTTP requests per session | 64 | `429` |
+| WebSocket connections per session | 32 | `429` |
+| Wait for response headers | 30 seconds | `504` |
+| Idle response body | 5 minutes | Connection closed |
+
+The deployment configures these limits; actual values may differ.
+
+## Errors
+
+Errors generated by the gateway are plain text and carry the `X-OMA-Port-Error` response header, which distinguishes them from errors returned by the service in the sandbox.
+
+| Status | `X-OMA-Port-Error` | Cause | What to do |
+| --- | --- | --- | --- |
+| 404 | `not_found` | Invalid URL, or the session was archived or deleted | Get a new URL from the API |
+| 409 | `sandbox_unavailable` | The sandbox was reclaimed or never started | Send the session a new message so the agent restarts the service |
+| 413 | `request_too_large` | Request body exceeds the limit | Send a smaller body |
+| 429 | `too_many_requests` | Too many concurrent requests or WebSocket connections | Retry later |
+| 502 | `upstream_unreachable` | Nothing is listening on that port in the sandbox | Make sure the service is running on the right port |
+| 502 | `tunnel_disconnected` | The tunnel dropped before response headers arrived | Retry the request |
+| 503 | `waking` | Waking the sandbox timed out | Retry after `Retry-After` |
+| 504 | `upstream_timeout` | The service did not return headers within 30 seconds | Check whether the service is stuck |
+
+Failures after the response has started (for example, the tunnel dropping) close the connection, so the caller sees a truncated response. Treat a response that ends early as a failure, not as a complete result.
+
+## Security
+
+<Warning>
+  A session port URL is itself the access credential: anyone who has it can open the port and wake the sandbox until the session is archived or deleted. The platform does not authenticate visitors.
+</Warning>
+
+- **Treat URLs as secrets**: share them only with people who need them, and keep them out of public pages, public logs, and third-party analytics. URLs can also leak through browser history and proxy logs.
+- **Be careful with services that execute code**: if the service can run code (notebooks, debuggers, terminals), anyone with the URL can execute code in the sandbox and read credentials inside it.
+- **Enforce access control in your application**: to restrict access per user, have your backend hand out the URL only after authenticating the user, or implement sign-in inside the sandbox service.
+- **Revoke access**: there is no endpoint to invalidate a single URL. If a URL leaks, [archive the session](/docs/en/session-operations) to make it stop working.
+
+## Deployment configuration
+
+<Info>This section is for administrators who deploy OMA.</Info>
+
+Enable session port URLs with the `session_ports` server configuration. See `docs/configuration-reference.yaml` for every field:
+
+```yaml
+session_ports:
+  host_pattern: "*.preview.example.com"
+  label_key_file: /etc/oma/secrets/session-port-label.key
+  internal_listen_addr: "0.0.0.0:38090"
+  internal_advertise_addr: "${POD_IP}:38090"
+```
+
+- `host_pattern` uses the ingress wildcard host syntax: a leading `*` followed by `.` or `-` and a domain name. `*` is replaced with `{port}-{label}`. For example, `*.preview.example.com` produces `4000-<label>.preview.example.com`, and `*-oma.example.com` produces `4000-<label>-oma.example.com`, which can reuse an existing `*.example.com` wildcard certificate.
+- Route the same wildcard host to `oma-server` at the ingress and allow WebSockets. The console host must not match the pattern.
+- `label_key_file` holds 32 random bytes in base64; generate it with `openssl rand -base64 32`. Every replica must use the same file, and replacing it invalidates every issued URL. It is required in production.
+- Multi-replica deployments must set both `internal_listen_addr` and `internal_advertise_addr`; replicas forward requests to each other over Pod IPs. Do not expose this port through the ingress.
+- Upgrade brain before enabling the feature; otherwise sessions fail to start because brain does not recognize `get_port_url`.
+- When URLs share a parent domain with the console, browsers send parent-domain cookies to sandbox pages. Add sensitive parent-domain cookie names to `strip_cookie_names`, or use a separately registered domain when possible.

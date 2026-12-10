@@ -56,6 +56,11 @@ func handleListConsoleInvites(store OrganizationStore) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid status"})
 			return
 		}
+		principal, _ := auth.PrincipalFromContext(r.Context())
+		if !principal.WorkspaceAccess.ManageOrganization() && status != "pending" {
+			organizationAccessDenied(w)
+			return
+		}
 		invites, err := inviteStore.ListConsoleInvites(r.Context(), orgUUID, status, 1000)
 		if err != nil {
 			internalError(w, "failed to list invites")

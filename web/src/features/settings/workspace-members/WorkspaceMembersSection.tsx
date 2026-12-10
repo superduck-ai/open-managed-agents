@@ -20,7 +20,6 @@ const workspaceRoleFilterOptions = [
 export function WorkspaceMembersSection({
   orgUuid,
   workspace,
-  canManage,
   csrfToken,
   workspaceFilter,
   search,
@@ -31,7 +30,6 @@ export function WorkspaceMembersSection({
 }: {
   orgUuid: string;
   workspace: Workspace;
-  canManage: boolean;
   csrfToken?: string;
   workspaceFilter: MemberWorkspaceFilterProps;
   search: string;
@@ -83,7 +81,7 @@ export function WorkspaceMembersSection({
   }
 
   const members = filterAndSortWorkspaceMembers(directory.data?.members ?? [], search, roleFilter, sort);
-  const canManageWorkspace = canManage && Boolean(directory.data?.can_manage_members);
+  const canManageWorkspace = Boolean(directory.data?.can_manage_members);
 
   return (
     <>

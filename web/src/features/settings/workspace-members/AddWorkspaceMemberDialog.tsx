@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { type ComponentProps, useEffect, useState } from 'react';
+import { type ComponentProps, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../../../shared/i18n';
 import type { Workspace } from '../../../shared/workspaces/api';
 import { Alert, AlertDescription } from '../../../shared/ui/alert';
@@ -35,14 +35,27 @@ export function AddWorkspaceMemberDialog({
   const [dialogOpen, setDialogOpen] = useState(open);
   const [workspaceId, setWorkspaceId] = useState(() => resolveInitialWorkspaceId(workspaces, initialWorkspaceId));
   const [userId, setUserId] = useState('');
+  const wasOpenRef = useRef(open);
 
   useEffect(() => {
     setDialogOpen(open);
-    if (open) {
+    if (open && !wasOpenRef.current) {
       setWorkspaceId(resolveInitialWorkspaceId(workspaces, initialWorkspaceId));
       setUserId('');
     }
+    wasOpenRef.current = open;
   }, [initialWorkspaceId, open, workspaces]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const stillAvailable = workspaces.some((workspace) => workspaceFilterId(workspace) === workspaceId);
+    if (!stillAvailable) {
+      setWorkspaceId(resolveInitialWorkspaceId(workspaces, initialWorkspaceId));
+      setUserId('');
+    }
+  }, [initialWorkspaceId, open, workspaceId, workspaces]);
 
   const candidates = useQuery({
     queryKey: ['console', 'workspace-member-candidates', orgUuid, workspaceId],

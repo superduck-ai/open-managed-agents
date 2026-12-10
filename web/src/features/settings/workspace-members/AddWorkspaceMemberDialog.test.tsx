@@ -122,3 +122,49 @@ test('keeps unavailable candidate controls disabled and leaves cancellation avai
   fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
   await waitFor(() => expect(closed).toBe(1));
 });
+
+test('preserves selected workspace and member when workspaces array reference refreshes while open', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } });
+  client.setQueryData(['console', 'workspace-member-candidates', 'org_sample', 'wrkspc_sample'], []);
+  client.setQueryData(
+    ['console', 'workspace-member-candidates', 'org_sample', 'wrkspc_prod'],
+    [{ user_id: 'candidate_two', name: 'Prod User', email: 'second@example.test' }],
+  );
+  const submitted: [string, string][] = [];
+  const view = render(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en">
+        <AddWorkspaceMemberDialog
+          orgUuid="org_sample"
+          workspaces={[researchWorkspace, prodWorkspace]}
+          open
+          pending={false}
+          onClose={() => {}}
+          onAdd={(workspaceId, userId) => submitted.push([workspaceId, userId])}
+        />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+  fireEvent.click(screen.getByRole('combobox', { name: 'Workspace', exact: true }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Production' }));
+  fireEvent.click(screen.getByRole('combobox', { name: 'Member', exact: true }));
+  fireEvent.click(await screen.findByRole('option', { name: 'Prod User (second@example.test)' }));
+
+  view.rerender(
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="en">
+        <AddWorkspaceMemberDialog
+          orgUuid="org_sample"
+          workspaces={[{ ...researchWorkspace }, { ...prodWorkspace }]}
+          open
+          pending={false}
+          onClose={() => {}}
+          onAdd={(workspaceId, userId) => submitted.push([workspaceId, userId])}
+        />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+
+  fireEvent.click(screen.getByRole('button', { name: 'Add to Workspace' }));
+  expect(submitted).toEqual([['wrkspc_prod', 'candidate_two']]);
+});

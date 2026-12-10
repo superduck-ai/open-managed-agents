@@ -214,6 +214,34 @@ describe('Organization settings', () => {
     expect(api.organizationPuts.length).toBe(0);
     expect(api.profilePuts.length).toBe(0);
   });
+
+  test('shows an error alert with retry when loading organization profile fails', async () => {
+    resetTestDom('https://oma.duck.ai/settings/organization');
+    let profileFailed = true;
+    const base = mockOrganizationSettingsApi();
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/api/organizations/org_test/profile') && profileFailed) {
+        return jsonResponse({ error: 'profile service unavailable' }, 500);
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    render(
+      <OrganizationSettingsHarness permissions={['members:view', 'workspaces:view']} role="user">
+        <OrganizationSettingsContent />
+      </OrganizationSettingsHarness>,
+    );
+
+    expect(await screen.findByText('Organization settings could not be loaded.')).toBeTruthy();
+    expect(screen.queryByLabelText('Organization name')).toBeNull();
+    expect(screen.queryByRole('switch', { name: /Allow creating new API keys/i })).toBeNull();
+    profileFailed = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByLabelText('Organization name')).toBeTruthy();
+    expect(base.profilePuts.length).toBe(0);
+  });
 });
 
 function OrganizationSettingsHarness({

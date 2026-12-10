@@ -2,6 +2,7 @@ import type { Workspace } from '../../../shared/workspaces/api';
 
 export type WorkspaceFilterState =
   | { kind: 'all' }
+  | { kind: 'loading' }
   | { kind: 'workspace'; workspace: Workspace }
   | { kind: 'default_notice' }
   | { kind: 'unavailable'; requestedId: string };
@@ -58,7 +59,7 @@ export function resolveWorkspaceFilter(
     return { kind: 'workspace', workspace: matched };
   }
   if (isLoading) {
-    return { kind: 'all' };
+    return { kind: 'loading' };
   }
   return { kind: 'unavailable', requestedId };
 }

@@ -548,7 +548,7 @@ function WorkspaceRowActions({
             >
               <Users className="size-4" aria-hidden />
               <span>
-                {canEditWorkspace
+                {canManageWorkspaces || (!workspace.is_default && workspace.effective_role === 'workspace_admin')
                   ? msg('settings.workspaces.manageMembers', 'Manage members')
                   : msg('settings.workspaces.viewMembers', 'View members')}
               </span>

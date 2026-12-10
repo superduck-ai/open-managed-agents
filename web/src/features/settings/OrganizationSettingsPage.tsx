@@ -233,6 +233,7 @@ export function OrganizationSettingsContent() {
 
   const isInitialLoading =
     (organizationQuery.isLoading || profileQuery.isLoading) && (!organizationQuery.data || !profileQuery.data);
+  const loadError = organizationQuery.error ?? profileQuery.error;
 
   return (
     <section className="w-full max-w-3xl" data-testid="organization-settings-page">
@@ -248,6 +249,14 @@ export function OrganizationSettingsContent() {
               <Skeleton className="h-10 w-[428px] max-w-full" />
               <Skeleton className="h-10 w-[720px] max-w-full" />
             </div>
+          ) : loadError ? (
+            <OrganizationLoadError
+              error={loadError}
+              onRetry={() => {
+                void organizationQuery.refetch();
+                void profileQuery.refetch();
+              }}
+            />
           ) : (
             <>
               <OrganizationProfileFields
@@ -272,33 +281,52 @@ export function OrganizationSettingsContent() {
           )}
         </div>
 
-        <div className="flex items-start justify-between gap-6 border-t-[0.5px] border-border pt-7">
-          <div className="max-w-[760px]">
-            <h2 className="text-sm font-medium text-foreground">
-              {msg('settings.organization.allowApiKeys', 'Allow creating new API keys in default workspace')}
-            </h2>
-            <p className="mt-2 text-sm leading-6 text-muted-foreground">
-              {msg(
-                'settings.organization.allowApiKeysDescription',
-                'Allow users to create new API keys in the default workspace. Disabling this setting does not affect existing API keys or disable Workbench usage.',
-              )}
-            </p>
-            {switchError ? (
-              <Alert variant="destructive" className="mt-3">
-                <AlertDescription>{switchError}</AlertDescription>
-              </Alert>
-            ) : null}
+        {!loadError ? (
+          <div className="flex items-start justify-between gap-6 border-t-[0.5px] border-border pt-7">
+            <div className="max-w-[760px]">
+              <h2 className="text-sm font-medium text-foreground">
+                {msg('settings.organization.allowApiKeys', 'Allow creating new API keys in default workspace')}
+              </h2>
+              <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                {msg(
+                  'settings.organization.allowApiKeysDescription',
+                  'Allow users to create new API keys in the default workspace. Disabling this setting does not affect existing API keys or disable Workbench usage.',
+                )}
+              </p>
+              {switchError ? (
+                <Alert variant="destructive" className="mt-3">
+                  <AlertDescription>{switchError}</AlertDescription>
+                </Alert>
+              ) : null}
+            </div>
+            <Switch
+              checked={allowApiKeys}
+              aria-label={msg('settings.organization.allowApiKeys', 'Allow creating new API keys in default workspace')}
+              className="mt-1"
+              disabled={readOnly || updateOrganizationMutation.isPending}
+              onCheckedChange={() => void handleApiKeysToggle()}
+            />
           </div>
-          <Switch
-            checked={allowApiKeys}
-            aria-label={msg('settings.organization.allowApiKeys', 'Allow creating new API keys in default workspace')}
-            className="mt-1"
-            disabled={readOnly || updateOrganizationMutation.isPending}
-            onCheckedChange={() => void handleApiKeysToggle()}
-          />
-        </div>
+        ) : null}
       </div>
     </section>
+  );
+}
+
+function OrganizationLoadError({ error, onRetry }: { error: unknown; onRetry: () => void }) {
+  const { msg } = useI18n();
+  return (
+    <Alert variant="destructive" className="[overflow-wrap:anywhere]">
+      <AlertDescription className="flex flex-col gap-3">
+        <p>{msg('settings.organization.loadError', 'Organization settings could not be loaded.')}</p>
+        <p>{errorMessage(error)}</p>
+        <div>
+          <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+            {msg('common.retry', 'Retry')}
+          </Button>
+        </div>
+      </AlertDescription>
+    </Alert>
   );
 }
 

@@ -46,8 +46,3 @@ export function changeWorkspaceMember(
         : JSON.stringify({ ...(operation === 'create' ? { user_id: userId } : {}), workspace_role: role }),
   });
 }
-
-export const workspaceMemberRoles: { value: WorkspaceMemberRole; label: string }[] = [
-  { value: 'workspace_user', label: 'Workspace User' },
-  { value: 'workspace_admin', label: 'Workspace Admin' },
-];

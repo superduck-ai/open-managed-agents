@@ -10,12 +10,6 @@ import (
 
 func TestPlatformWorkspaceMemberRoutesUseTargetAuthorization(t *testing.T) {
 	access := auth.WorkspaceAccess{OrganizationRole: "user", Role: "workspace_user", Source: "organization"}
-	if !platformActionAllowed(httptest.NewRequest(http.MethodGet, "/api/console/organizations/org/members", nil), access) {
-		t.Fatal("用户无法查看组织成员")
-	}
-	if !platformActionAllowed(httptest.NewRequest(http.MethodGet, "/api/console/organizations/org/invites", nil), access) {
-		t.Fatal("用户无法查看待处理邀请")
-	}
 	for _, tc := range []struct {
 		method string
 		path   string
@@ -28,6 +22,12 @@ func TestPlatformWorkspaceMemberRoutesUseTargetAuthorization(t *testing.T) {
 		if platformActionAllowed(httptest.NewRequest(tc.method, tc.path, nil), access) {
 			t.Fatalf("普通成员获得组织写权限: %s %s", tc.method, tc.path)
 		}
+	}
+	if !platformActionAllowed(httptest.NewRequest(http.MethodGet, "/api/console/organizations/org/members", nil), access) {
+		t.Fatal("用户无法查看组织成员")
+	}
+	if !platformActionAllowed(httptest.NewRequest(http.MethodGet, "/api/console/organizations/org/invites", nil), access) {
+		t.Fatal("用户无法查看待处理邀请")
 	}
 	for _, path := range []string{
 		"/api/console/organizations/org/workspaces/wrk/members",

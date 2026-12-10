@@ -26,6 +26,7 @@ import {
   DropdownMenuTrigger,
 } from '../../shared/ui/dropdown-menu';
 import { Label } from '../../shared/ui/label';
+import { Skeleton } from '../../shared/ui/skeleton';
 import { Textarea } from '../../shared/ui/textarea';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../../shared/ui/tooltip';
 import { toast } from '../../shared/ui/sonner';
@@ -69,13 +70,18 @@ export function OrganizationMembersPage() {
   const bootstrapOrganization = account?.memberships?.find((membership) => membership.organization?.uuid)?.organization;
   const activeOrgUuid = orgUuid ?? bootstrapOrganization?.uuid;
   const previousOrgRef = useRef(activeOrgUuid);
+  const organizationSwitched = Boolean(
+    previousOrgRef.current && activeOrgUuid && previousOrgRef.current !== activeOrgUuid,
+  );
 
-  if (previousOrgRef.current && activeOrgUuid && previousOrgRef.current !== activeOrgUuid) {
-    syncWorkspaceFilterInLocation('');
-  }
-  if (activeOrgUuid) {
-    previousOrgRef.current = activeOrgUuid;
-  }
+  useEffect(() => {
+    if (previousOrgRef.current && activeOrgUuid && previousOrgRef.current !== activeOrgUuid) {
+      syncWorkspaceFilterInLocation('');
+    }
+    if (activeOrgUuid) {
+      previousOrgRef.current = activeOrgUuid;
+    }
+  }, [activeOrgUuid]);
 
   if (!activeOrgUuid) {
     return (
@@ -96,11 +102,22 @@ export function OrganizationMembersPage() {
     <OrganizationMembersAdminPage
       key={`${activeOrgUuid}:${canManageMembers(account, activeOrgUuid)}`}
       activeOrgUuid={activeOrgUuid}
+      ignoreInitialLocation={organizationSwitched}
     />
   );
 }
 
-function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string }) {
+function pendingInvitesQueryKey(orgUuid: string) {
+  return ['console', 'organization-invites', orgUuid, 'pending'] as const;
+}
+
+function OrganizationMembersAdminPage({
+  activeOrgUuid,
+  ignoreInitialLocation,
+}: {
+  activeOrgUuid: string;
+  ignoreInitialLocation: boolean;
+}) {
   const { msg } = useI18n();
   const { account, csrfToken, organizationAccess } = useAuth();
   const canManage = canManageMembers(account, activeOrgUuid);
@@ -108,18 +125,28 @@ function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string
   const queryClient = useQueryClient();
   const activeOrganization = resolveActiveOrganization(account, organizationAccess, activeOrgUuid);
   const nonDefaultWorkspaces = useMemo(() => nonDefaultActiveWorkspaces(workspaces), [workspaces]);
-  const [requestedWorkspaceId, setRequestedWorkspaceId] = useState(readWorkspaceFilterFromLocation);
+  const manageableWorkspaces = useMemo(
+    () =>
+      canManage
+        ? nonDefaultWorkspaces
+        : nonDefaultWorkspaces.filter((workspace) => workspace.effective_role === 'workspace_admin'),
+    [canManage, nonDefaultWorkspaces],
+  );
+  const [requestedWorkspaceId, setRequestedWorkspaceId] = useState(() =>
+    ignoreInitialLocation ? '' : readWorkspaceFilterFromLocation(),
+  );
   const [workspaceMemberCount, setWorkspaceMemberCount] = useState<number | null>(null);
   const [memberSearch, setMemberSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
   const [inviteOpen, setInviteOpen] = useState(false);
   const [addToWorkspaceOpen, setAddToWorkspaceOpen] = useState(false);
   const addToWorkspaceTriggerRef = useRef<HTMLButtonElement>(null);
-  const invitesQueryKey = ['console', 'organization-invites', activeOrgUuid, 'pending'] as const;
+  const invitesQueryKey = pendingInvitesQueryKey(activeOrgUuid);
 
   const selectWorkspaceFilter = useCallback((nextWorkspaceId: string) => {
     const normalized = nextWorkspaceId === 'all' ? '' : nextWorkspaceId;
     setRequestedWorkspaceId(normalized);
+    setMemberSearch('');
     setRoleFilter('all');
     setWorkspaceMemberCount(null);
     syncWorkspaceFilterInLocation(normalized);
@@ -128,6 +155,7 @@ function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string
   useEffect(() => {
     const handlePopState = () => {
       setRequestedWorkspaceId(readWorkspaceFilterFromLocation());
+      setMemberSearch('');
       setRoleFilter('all');
       setWorkspaceMemberCount(null);
     };
@@ -194,10 +222,11 @@ function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string
           ) : null
         }
         actions={
-          canManage ? (
+          canManage || manageableWorkspaces.length > 0 ? (
             <MembersPageActions
               addToWorkspaceTriggerRef={addToWorkspaceTriggerRef}
-              hasNonDefaultWorkspaces={nonDefaultWorkspaces.length > 0}
+              canInvite={canManage}
+              hasManageableWorkspaces={manageableWorkspaces.length > 0}
               onAddToWorkspace={() => {
                 addWorkspaceMemberMutation.reset();
                 setAddToWorkspaceOpen(true);
@@ -213,12 +242,19 @@ function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string
 
       <WorkspaceFilterNotice kind={filterState.kind} onClear={() => selectWorkspaceFilter('all')} />
 
+      {filterState.kind === 'loading' ? (
+        <div className="space-y-3" aria-label={msg('workspace.loading', 'Loading workspaces...')}>
+          <Skeleton className="h-9 w-full max-w-md" />
+          <Skeleton className="h-12 w-full" />
+          <Skeleton className="h-12 w-full" />
+        </div>
+      ) : null}
+
       {isWorkspaceView ? (
         <WorkspaceMembersSection
           key={workspaceFilterId(filterState.workspace)}
           orgUuid={activeOrgUuid}
           workspace={filterState.workspace}
-          canManage={canManage}
           csrfToken={csrfToken}
           workspaceFilter={workspaceFilter}
           search={memberSearch}
@@ -267,7 +303,7 @@ function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string
       {addToWorkspaceOpen ? (
         <AddWorkspaceMemberDialog
           orgUuid={activeOrgUuid}
-          workspaces={nonDefaultWorkspaces}
+          workspaces={manageableWorkspaces}
           initialWorkspaceId={isWorkspaceView ? workspaceFilterId(filterState.workspace) : undefined}
           returnFocus={addToWorkspaceTriggerRef}
           open
@@ -320,7 +356,7 @@ function useOrganizationDirectory({
   const [inviteToRevoke, setInviteToRevoke] = useState<OrganizationInvite | null>(null);
   const [pendingRoleMemberId, setPendingRoleMemberId] = useState<string | null>(null);
   const membersQueryKey = ['console', 'organization-members', activeOrgUuid] as const;
-  const invitesQueryKey = ['console', 'organization-invites', activeOrgUuid, 'pending'] as const;
+  const invitesQueryKey = pendingInvitesQueryKey(activeOrgUuid);
 
   const membersQuery = useQuery({
     queryKey: membersQueryKey,
@@ -482,7 +518,7 @@ function WorkspaceFilterNotice({
   kind,
   onClear,
 }: {
-  kind: 'all' | 'workspace' | 'default_notice' | 'unavailable';
+  kind: 'all' | 'loading' | 'workspace' | 'default_notice' | 'unavailable';
   onClear: () => void;
 }) {
   const { msg } = useI18n();
@@ -525,12 +561,14 @@ function filterOrganizationRows(rows: OrganizationMemberRow[], search: string, r
 
 function MembersPageActions({
   addToWorkspaceTriggerRef,
-  hasNonDefaultWorkspaces,
+  canInvite,
+  hasManageableWorkspaces,
   onAddToWorkspace,
   onInvite,
 }: {
   addToWorkspaceTriggerRef: RefObject<HTMLButtonElement | null>;
-  hasNonDefaultWorkspaces: boolean;
+  canInvite: boolean;
+  hasManageableWorkspaces: boolean;
   onAddToWorkspace: () => void;
   onInvite: () => void;
 }) {
@@ -541,7 +579,7 @@ function MembersPageActions({
       type="button"
       variant="outline"
       size="lg"
-      disabled={!hasNonDefaultWorkspaces}
+      disabled={!hasManageableWorkspaces}
       onClick={onAddToWorkspace}
     >
       <UserPlus className="size-4" aria-hidden />
@@ -551,7 +589,7 @@ function MembersPageActions({
 
   return (
     <div className="flex flex-wrap items-center gap-2">
-      {hasNonDefaultWorkspaces ? (
+      {hasManageableWorkspaces ? (
         addButton
       ) : (
         <TooltipProvider>
@@ -563,10 +601,12 @@ function MembersPageActions({
           </Tooltip>
         </TooltipProvider>
       )}
-      <Button size="lg" onClick={onInvite}>
-        <Plus className="size-4" aria-hidden />
-        {msg('members.inviteToOrganization', 'Invite to organization')}
-      </Button>
+      {canInvite ? (
+        <Button size="lg" onClick={onInvite}>
+          <Plus className="size-4" aria-hidden />
+          {msg('members.inviteToOrganization', 'Invite to organization')}
+        </Button>
+      ) : null}
     </div>
   );
 }

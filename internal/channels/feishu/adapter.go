@@ -39,24 +39,28 @@ func Message(msg *channeltypes.NormalizedMessage) *contracts.Message {
 	for i, r := range msg.Resources {
 		resources[i] = contracts.Attachment{Type: r.Type, FileKey: r.FileKey, FileName: r.FileName}
 	}
-	rootID, threadID := messageThreadIDs(msg.RawEvent)
+	rootID, threadID, quoteID := messageReplyIDs(msg.RawEvent)
+	if threadID != "" && quoteID == rootID {
+		quoteID = ""
+	}
 	if msg.ChatType != "p2p" && threadID == "" {
 		threadID = rootID
 	}
-	return &contracts.Message{MessageID: msg.MessageID, MessageIDs: []string{msg.MessageID}, ChatID: msg.ChatID, ChatType: msg.ChatType, UserID: msg.UserID, Content: strings.TrimSpace(msg.Content), RawContentType: msg.RawContentType, RootID: rootID, ThreadID: threadID, Resources: resources}
+	return &contracts.Message{MessageID: msg.MessageID, MessageIDs: []string{msg.MessageID}, ChatID: msg.ChatID, ChatType: msg.ChatType, UserID: msg.UserID, Content: strings.TrimSpace(msg.Content), RawContentType: msg.RawContentType, QuoteID: quoteID, RootID: rootID, ThreadID: threadID, Resources: resources}
 }
 
-func messageThreadIDs(event any) (rootID, threadID string) {
+func messageReplyIDs(event any) (rootID, threadID, quoteID string) {
 	switch raw := event.(type) {
 	case *larkim.P2MessageReceiveV1:
 		if raw != nil && raw.Event != nil && raw.Event.Message != nil {
-			return larkcore.StringValue(raw.Event.Message.RootId), larkcore.StringValue(raw.Event.Message.ThreadId)
+			msg := raw.Event.Message
+			return larkcore.StringValue(msg.RootId), larkcore.StringValue(msg.ThreadId), larkcore.StringValue(msg.ParentId)
 		}
 	case map[string]any:
 		rootID, _ = raw["root_id"].(string)
 		threadID, _ = raw["thread_id"].(string)
 	}
-	return rootID, threadID
+	return rootID, threadID, quoteID
 }
 
 func newWSClient(appID, secret string) *larkws.Client {
@@ -130,14 +134,20 @@ func NormalizeMessage(msg *channeltypes.NormalizedMessage) (*contracts.Message, 
 			msg.Content = strings.ReplaceAll(msg.Content, mention.Key, "")
 		}
 	}
-	return Message(msg), nil
+	message := Message(msg)
+	if msg.RawContentType == "interactive" {
+		if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw.Event != nil && raw.Event.Message != nil {
+			message.CardContent = cardUserDSL(larkcore.StringValue(raw.Event.Message.Content))
+		}
+	}
+	return message, nil
 }
 
 func (f *Adapter) QueueInput(ctx context.Context, msg *contracts.Message) error {
 	scopeKey := msg.Input.ScopeKey
 	batchKey := scopeKey + "\x00" + msg.UserID
 	busy := f.Config.Busy(scopeKey)
-	if !busy || len(msg.Resources) > 0 || strings.HasPrefix(msg.Content, "/") {
+	if !busy || len(msg.Resources) > 0 || msg.QuoteID != "" || msg.RawContentType == "interactive" || msg.RawContentType == "merge_forward" || strings.HasPrefix(msg.Content, "/") {
 		return f.Incoming.scope(batchKey).Run(f.Config.Context(), func() error {
 			return f.Config.Prepare(ctx, msg, scopeKey)
 		})

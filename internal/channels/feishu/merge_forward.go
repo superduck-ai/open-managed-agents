@@ -22,7 +22,7 @@ const (
 	maxMergeForwardCardRawBytes = 8192
 )
 
-var mergeForwardRetryDelays = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+var messageLookupRetryDelays = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
 
 func parsePostContent(rawContent, fallbackContent string, existing []channeltypes.Resource) (string, []channeltypes.Resource, error) {
 	var body struct {
@@ -68,11 +68,11 @@ func parsePostContent(rawContent, fallbackContent string, existing []channeltype
 }
 
 func (f *Adapter) expandMergeForward(ctx context.Context, message *contracts.Message) error {
-	items, err := f.fetchMergeForwardItems(ctx, message.MessageID)
+	items, err := f.fetchMessageItems(ctx, message.MessageID)
 	if err != nil {
 		return err
 	}
-	content, err := formatMergeForwardTree(ctx, message.MessageID, items, f.fetchMergeForwardItems)
+	content, err := formatMergeForwardTree(ctx, message.MessageID, items, f.fetchMessageItems)
 	if err != nil {
 		return err
 	}
@@ -81,11 +81,11 @@ func (f *Adapter) expandMergeForward(ctx context.Context, message *contracts.Mes
 	return nil
 }
 
-func (f *Adapter) fetchMergeForwardItems(ctx context.Context, messageID string) ([]*larkim.Message, error) {
+func (f *Adapter) fetchMessageItems(ctx context.Context, messageID string) ([]*larkim.Message, error) {
 	var lastErr error
-	for attempt := 0; attempt <= len(mergeForwardRetryDelays); attempt++ {
+	for attempt := 0; attempt <= len(messageLookupRetryDelays); attempt++ {
 		if attempt > 0 {
-			timer := time.NewTimer(mergeForwardRetryDelays[attempt-1])
+			timer := time.NewTimer(messageLookupRetryDelays[attempt-1])
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -100,13 +100,13 @@ func (f *Adapter) fetchMergeForwardItems(ctx context.Context, messageID string) 
 			WithSenderName(true).
 			Build())
 		if err != nil {
-			lastErr = errMergeForwardFetchFailed
+			lastErr = errMessageLookupFailed
 			continue
 		}
 		if response.Success() && response.Data != nil {
 			return response.Data.Items, nil
 		}
-		lastErr = fmt.Errorf("%w: code=%d msg=%s", errMergeForwardFetchFailed, response.Code, response.Msg)
+		lastErr = fmt.Errorf("%w: code=%d msg=%s", errMessageLookupFailed, response.Code, response.Msg)
 		if response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != 429 {
 			return nil, lastErr
 		}

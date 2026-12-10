@@ -247,9 +247,9 @@ func TestFeishuMergeForwardNestedFetchAndFallback(t *testing.T) {
 }
 
 func TestFeishuMergeForwardRetriesTransientFailureAndRejectsEmptyOrPermanentError(t *testing.T) {
-	originalDelays := mergeForwardRetryDelays
-	mergeForwardRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
-	t.Cleanup(func() { mergeForwardRetryDelays = originalDelays })
+	originalDelays := messageLookupRetryDelays
+	messageLookupRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { messageLookupRetryDelays = originalDelays })
 
 	t.Run("transient 500 succeeds on retry", func(t *testing.T) {
 		var attempts atomic.Int32
@@ -395,8 +395,8 @@ func TestMergeForwardFetchErrorDropsRawResponseBody(t *testing.T) {
 		w.Header().Set("Content-Type", "text/plain")
 		_, _ = w.Write([]byte("SECRET-RESPONSE-BODY"))
 	}, nil)
-	_, err := adapter.fetchMergeForwardItems(t.Context(), "om_secret")
-	if !errors.Is(err, errMergeForwardFetchFailed) || strings.Contains(err.Error(), "SECRET-RESPONSE-BODY") {
+	_, err := adapter.fetchMessageItems(t.Context(), "om_secret")
+	if !errors.Is(err, errMessageLookupFailed) || strings.Contains(err.Error(), "SECRET-RESPONSE-BODY") {
 		t.Fatalf("fetch error must stay classifiable without raw response body, got: %v", err)
 	}
 }

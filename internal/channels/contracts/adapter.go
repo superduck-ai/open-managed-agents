@@ -22,6 +22,8 @@ type Message struct {
 	UserID          string           `json:"user_id"`
 	Content         string           `json:"content"`
 	RawContentType  string           `json:"raw_content_type"`
+	CardContent     string           `json:"card_content,omitempty"`
+	QuoteID         string           `json:"quote_id,omitempty"`
 	RootID          string           `json:"root_id"`
 	ThreadID        string           `json:"thread_id"`
 	ThreadReplyTo   string           `json:"-"`

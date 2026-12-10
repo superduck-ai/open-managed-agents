@@ -65,6 +65,20 @@ test("claim admission reuses CCR registration and session context", async () => 
 });
 
 
+test("registration copies a model effort and rejects an unknown level", async () => {
+ const a = assignment();
+ const task = {session_id:a.session_id, worker_epoch:a.worker_epoch, ingress_token:a.ingress_token, model_token:a.model_token};
+ const apiFor = (modelEffort: unknown) => new OmaApi("http://oma.test", (async (url, init) => Response.json(
+  new Request(url, init).method === "POST" ? {worker_epoch:String(a.worker_epoch)} : {session_context: {
+   cwd:a.launch.work_dir, model:a.launch.model, runtime_tools:a.launch.tools, ...(modelEffort === undefined ? {} : { model_effort: modelEffort }),
+  }},
+ )) as typeof fetch);
+ expect((await registerWorkerTask(apiFor("xhigh"), task)).launch.model_effort).toBe("xhigh");
+ expect((await registerWorkerTask(apiFor(undefined), task)).launch.model_effort).toBeUndefined();
+ expect((await registerWorkerTask(apiFor(1), task)).launch.model_effort).toBeUndefined();
+ await expect(registerWorkerTask(apiFor("turbo"), task)).rejects.toThrow("Invalid model effort");
+});
+
 test("registration never widens missing or invalid tool allowlists", async () => {
  const a = assignment();
  const task = {session_id:a.session_id, worker_epoch:a.worker_epoch, ingress_token:a.ingress_token, model_token:a.model_token};

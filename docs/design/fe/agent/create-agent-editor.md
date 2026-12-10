@@ -4,7 +4,7 @@
 
 Create Agent 独立页面同时提供结构化 `Rendered` 表单和 YAML/JSON `Raw` 编辑器。两种视图只编辑同一份 Draft，避免切换视图、切换格式或使用模板时出现字段丢失。
 
-本期沿用既有 `model: string | {id, speed}` 合同，不展示或接受 `model.effort`。Agents API 继续接收内嵌的 `mcp_servers` 快照；可复用自定义 MCP 由独立的工作区资源提供候选。
+模型合同为 `model: string | {id, speed?, effort?}`。`effort` 接受 `low`、`medium`、`high`、`xhigh`、`max` 字符串或 `{type}` 对象，Draft 统一规范为 `{type}`；省略或 `null` 表示提供商默认，不写入字段。Agents API 继续接收内嵌的 `mcp_servers` 快照；可复用自定义 MCP 由独立的工作区资源提供候选。
 
 ## 状态流
 
@@ -79,11 +79,11 @@ flowchart LR
 - 工具卡片在内侧绘制0.5px轮廓，配置分隔线及选择器标记同为0.5px。工具权限按卡片容器宽度布局：至少32rem时采用名称、说明、权限三列，更窄时将说明放在名称下方，权限组保持完整可见；不再用560px最小宽度强迫配置列横向滚动。权限按钮通过aria-pressed表达当前选中值，仍写入原有Draft权限策略。
 - 起点摘要、Agent/Skill候选元数据与Tunnel标题不使用应用生成的中点分隔；用户名称、代码及系统提示中的标点保持原文。模板文字收敛至14px，通过字重和颜色区分标题与正文。
 - 创建页的 Tools、Skills、Multiagent 默认折叠，按 Tools、Skills、Multiagent 顺序展示；折叠时显示配置摘要。Collapsible Content 使用 `keepMounted`，保留工具编辑缓冲和未确认的 Tunnel Channel，折叠不能绕过待确认校验。详情页编辑继续使用原来的展开式布局。
-- Raw/Rendered 仍共用 Draft 与现有 CodeMirror；`Rendered / Raw` 切换器在 Rendered 模式下位于「系统提示词 (可选)」标签右侧以明确控件归属，在 Raw 模式下保留于「智能体配置」标题行右侧以便切回；未支持的模型 effort 字段不因参考截图而加入 API 合同。底部取消与创建按钮栏配备顶部分割线及上方渐隐过渡，在页面滚动时保持可访问，创建失败保留 Draft，并显示完整错误。
+- Raw/Rendered 仍共用 Draft 与现有 CodeMirror；`Rendered / Raw` 切换器在 Rendered 模式下位于「系统提示词 (可选)」标签右侧以明确控件归属，在 Raw 模式下保留于「智能体配置」标题行右侧以便切回。底部取消与创建按钮栏配备顶部分割线及上方渐隐过渡，在页面滚动时保持可访问，创建失败保留 Draft，并显示完整错误。
 
 ## 验收
 
-- YAML 与 JSON 可往返全部支持字段，未知顶层字段和 `model.effort` 被拒绝。
+- YAML 与 JSON 可往返全部支持字段，包括 `model.effort` 的字符串与 `{type}` 两种写法；未知顶层字段和非法 effort 被拒绝。
 - Rendered 可完成 General、Multiagent、Skills、内置工具与 Directory/工作区 MCP 选择；表单中不再出现自定义 MCP 名称或 URL 输入。既有 Custom Tool 与历史 MCP 可继续编辑权限、保存或移除。
 - MCP 与 toolset 始终成对；Tunnel Channel 的待确认状态不会污染 Draft，Channel 迁移不会丢失权限；权限聚合和 deny 序列化与运行时一致。
 - 模型、候选 Agent、Skills 和 Directory 加载失败都有可重试状态。
@@ -95,7 +95,7 @@ Agent、技能与MCP搜索共用CreateDialogPickerList。Command的原生label�
 
 MCP弹层受可用高度限制时，Tabs与目录正文必须允许收缩，标签栏不压缩；外层不再滚动，目录搜索框固定，只有选项列表使用共享4px细滚动条。自定义页保留复制配置的告知与管理入口，使用单独的细滚动正文，Command列表不再形成第二处限高滚动。短屏需验证目录末项、自定义管理入口和搜索/关闭仍可达。agent-mcp-picker-height-review-2026-10-26保存4组完整创建实页前后与两张滚动末尾观察，不执行添加或创建。
 
-模型菜单只在显示名称与技术ID不同时增加第二行ID；相同内容只显示一次。搜索仍覆盖名称和ID，模型目录中缺失的当前选中值仍作为可选项保留。选择后关闭菜单并将焦点返回触发器，不增加新的说明或确认步骤。
+模型菜单只在显示名称与技术ID不同时增加第二行ID；相同内容只显示一次。搜索仍覆盖名称和ID，模型目录中缺失的当前选中值仍作为可选项保留。选择模型后关闭菜单并将焦点返回触发器。模型能力目录按当前模型路由的 `api_backend` 列出 `efforts` 时，菜单底部提供思考强度。展开后的档位是单选组，方向键在档位之间移动。选项是默认，加上目录中的档位，对应省略以及 `low`、`medium`、`high`、`xhigh`、`max` 的子集。目录没有该模型的档位、草稿里也没有已保存档位时不显示这个控件。草稿已有档位而当前目录不再列出时，仍显示思考强度，并保留当前档位和默认；选择默认后清除。已选强度显示在触发器上。更换模型 ID 时保留 `speed`。目录已加载且新模型仍包含原档位时保留 `effort`，否则清除。目录请求失败时档位未知，更换模型不清除已有 `effort`。清除强度且没有 `speed` 时模型回到字符串 ID。思考强度选项不进入模型搜索列表。
 
 ## 创建页说明层级
 

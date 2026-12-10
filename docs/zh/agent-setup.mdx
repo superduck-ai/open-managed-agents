@@ -190,7 +190,7 @@ description: "创建可复用、带版本控制的智能体配置。"
 工具集上的 `default_config` 显示其默认的[权限策略](/docs/zh/permission-policies) `always_allow`，除非您另行配置，否则将应用该策略。
 
 <Tip>
-  要设置模型的推理强度级别，请将 `model` 作为对象传递，例如：`{"id": "claude-opus-5", "effort": "high"}`。`effort` 字段接受级别字符串（`low`、`medium`、`high`、`xhigh` 或 `max`）或对象，例如 `{"type": "high"}`。
+  要设置模型的思考强度，请将 `model` 作为对象传递，例如：`{"id": "claude-opus-5", "effort": "high"}`。`effort` 字段接受级别字符串（`low`、`medium`、`high`、`xhigh` 或 `max`）或对象，例如 `{"type": "high"}`。控制台的模型菜单只在模型能力目录按该模型路由的接口列出档位时写入同一字段，选项就是这一列里的档位。目录允许的档位会按协议写入 Messages 的 `output_config.effort`、Chat Completions 的 `reasoning_effort` 或 Responses 的 `reasoning.effort`。目录没有该模型或该档位时请求保持提供商默认，创建、编辑和会话覆盖也会拒绝这个档位。省略 `effort` 即使用提供商默认。
 </Tip>
 
 OMA 为 API 兼容保留 `model.inference_geo` 字段，但该字段不保证控制实际推理地域。模型请求的服务位置取决于所配置的模型提供商及其部署。

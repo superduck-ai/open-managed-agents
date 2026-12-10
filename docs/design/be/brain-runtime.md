@@ -135,7 +135,7 @@ DSH 开始模型执行前等待首个 `processing` 回执确认；后端通过�
 
 启动数据统一放在 `code_sessions.metadata.config`。公共 `GET /v2/sessions/{id}` 返回 `{ "session_context": { ... } }`。执行端必须从 `session_context` 对象读取以下字段；缺失或非对象的响应应拒绝启动：
 
-- `cwd`、`model`、`system_prompt`、`custom_system_prompt`、`append_system_prompt`。
+- `cwd`、`model`、`model_effort`、`system_prompt`、`custom_system_prompt`、`append_system_prompt`。`model_effort` 仅在会话 Agent 快照含合法 `model.effort` 时出现，取值为 `low`、`medium`、`high`、`xhigh` 或 `max`。Brain 把它写入启动配置。模型能力目录按该路由的 `api_backend` 取出一列 `efforts` 后仍以字符串数组发布，这才是该模型在当前接口上允许的档位，且不设默认值，因此只有显式选择才会进入请求。Messages 写成 `output_config.effort`，Chat Completions 写成 `reasoning_effort`，Responses 写成 `reasoning.effort`。目录没有该模型或档位不在列表里时，请求不带该参数。省略时不改写提供商默认。会话 `model` 覆盖会整体替换模型对象，因此覆盖里省略 effort 不会保留智能体原来的级别。档位在 step 开始前通过 `model.select()` 写入；`agent/request` 不增删已经确定的档位。每次用户输入开始前先按当前目录重选。`set_model` 同样按新模型目录重选：仍列出原档位就保留，否则后续请求不带该参数。同一次 step 内目录刚拿掉已选定的档位时，这一次请求仍发送进入 step 时的档位，模型信息暂时仍声明该档位，避免这一步被拒绝；下一步再按新目录选择。
 - `runtime_skills`：Skill 名称、描述、固定版本及沙箱内 `SKILL.md` 路径。Brain 的 OMA Skill provider 通过内部 Session Skills 接口读取相同快照，以 DSH 原生 `skill` 工具加载；目录以持久化 user-role 消息发布，不进入 system prompt。详见 [Skill 运行时](managed-agent-skills-runtime.md)。
 - `runtime_tools`：从 Session 固化的工具配置解析出的内置工具白名单，使用 DSH 工具名。禁用工具不列入，需审批工具仍列入；没有内置 toolset 时返回空数组。
 - `subagents`：由会话 Agent 快照中的固定版本引用解析出的子 Agent 定义及工具权限。
@@ -520,7 +520,7 @@ stream part，并精确锁定版本。Brain 不引入 `ai` 核心包，也不使
   与 `onCallStart`、`onRequestBody`、`onMessageID` 回调。
 - `prompt.ts`：把 DSH 历史转换为 AI SDK prompt。系统提示合并为首条 system 消息；
   工具调用参数解析失败时保留 `__unparsedToolInput` 占位对象；工具结果支持文本与原生图片，
-  错误结果映射为 `error-text`。Messages 图片保留在 tool_result 内，Chat 图片在连续工具结果后投影为 user 内容。需要签名的路由只在同格式 replay 带有 `signature` 或
+  错误结果映射为 `error-text`。Messages 图片保留在 tool_result 内，Chat 图片在连续工具结果后投影为 user 内容。Messages 的已选档位写入 `providerOptions.anthropic.effort`，由 SDK 序列化为 `output_config.effort`；这条路由不把 AI SDK 的通用 `reasoning` 交给 `@ai-sdk/anthropic`，避免它按模型名改写成 `thinking.budget_tokens`。Chat 与 Responses 仍传递该通用参数。需要签名的路由只在同格式 replay 带有 `signature` 或
   `redactedData` 时回传 thinking，否则降级为文本；其他路由以 reasoning 回传
   （Chat 为 `reasoning_content`）。temperature 与 stop 原样传递，每次调用附带 DSH
   `attributionHeaders()`。

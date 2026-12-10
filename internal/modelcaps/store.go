@@ -140,8 +140,13 @@ func newSnapshot(models []Model) *snapshot {
 	return &snapshot{models: models, index: index}
 }
 
+func (s *Store) SupportsEffort(modelID, backend, level string) bool {
+	capabilities, ok := s.Lookup(modelID)
+	return ok && slices.Contains(capabilities.EffortsFor(backend), level)
+}
+
 func (c Capabilities) clone() Capabilities {
-	clone := Capabilities{InputModalities: slices.Clone(c.InputModalities)}
+	clone := Capabilities{InputModalities: slices.Clone(c.InputModalities), Efforts: cloneEfforts(c.Efforts)}
 	if c.ContextWindow != nil {
 		clone.ContextWindow = new(*c.ContextWindow)
 	}
@@ -149,6 +154,17 @@ func (c Capabilities) clone() Capabilities {
 		clone.MaxOutputTokens = new(*c.MaxOutputTokens)
 	}
 	return clone
+}
+
+func cloneEfforts(efforts *BackendEfforts) *BackendEfforts {
+	if efforts == nil {
+		return nil
+	}
+	clone := *efforts
+	clone.Messages = slices.Clone(efforts.Messages)
+	clone.ChatCompletions = slices.Clone(efforts.ChatCompletions)
+	clone.Responses = slices.Clone(efforts.Responses)
+	return &clone
 }
 
 func wait(ctx context.Context, delay time.Duration) bool {

@@ -3,6 +3,9 @@ import { useI18n } from '../../shared/i18n';
 import { type ComponentType, type MutableRefObject, type ReactNode, type RefObject } from 'react';
 import { z } from 'zod';
 import { agentEditConfigSchema } from './agentConfig';
+import { type AgentModelDraft } from './agents/model-effort';
+
+export type { AgentModelDraft as AgentModelInput };
 
 export type ManagedAgentSection =
   | 'quickstart'
@@ -45,7 +48,7 @@ export type AgentApiResponse = {
   description: string | null;
   mcp_servers: unknown[];
   metadata: Record<string, string>;
-  model: string | { id?: string; speed?: string };
+  model: string | { id?: string; speed?: string; effort?: string | { type?: string } | null };
   multiagent: unknown | null;
   name: string;
   skills: unknown[];
@@ -629,13 +632,6 @@ export type EntityOption = {
   /** Absolute created timestamp for vault pickers (CMA-aligned). */
   createdAt?: string;
 };
-
-export type AgentModelInput =
-  | string
-  | {
-      id: string;
-      speed?: string;
-    };
 
 export type AgentReferenceInput = {
   type: 'agent';

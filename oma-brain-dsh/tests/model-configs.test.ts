@@ -79,6 +79,7 @@ test("model budgets bind exactly once after selection for live and restored requ
 for (const value of [null, [], { model: null }, ...[
   { max_output_tokens: 0 }, { context_window: -1 }, { api_backend: "invalid" },
   { max_output_tokens: 1.5 }, { max_output_tokens: Number.MAX_SAFE_INTEGER + 1 }, { input_modalities: [] },
+  { efforts: [] }, { efforts: ["turbo"] }, { efforts: ["low", "low"] },
 ].map(config => ({ model: { id: "model", api_backend: "messages", ...config } }))]) {
   test(`reject invalid model configs ${JSON.stringify(value)}`, () => expect(() => validateModels(value)).toThrow());
 }
@@ -161,5 +162,165 @@ test("child requests and restored sessions use their selected model config", asy
     expect(backend.requests.at(-1)).toMatchObject({ model: "test-model", max_tokens: 16000 });
     expect(bindings).toEqual(backend.requests.map(request => request.model));
     await resumed.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});
+
+test("messages requests send the selected effort and children keep their own", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "claude-sonnet-4-6";
+  backend.a.launch.model_effort = "low";
+  backend.a.launch.models = {
+    "claude-sonnet-4-6": { id: "claude-sonnet-4-6", api_backend: "messages", efforts: ["low", "medium", "high", "xhigh", "max"] },
+    "claude-opus-4-6": { id: "claude-opus-4-6", api_backend: "messages", efforts: ["low", "medium", "high", "xhigh", "max"] },
+  };
+  backend.a.launch.subagents = { inlineAgents: false, agents: [{
+    name: "specialist", description: "Specialist", systemPrompt: "Help",
+    model: "claude-opus-4-6", effort: "high", tools: [],
+  }] };
+  let parentCalls = 0;
+  backend.onModel = async request => {
+    if (request.model === "claude-opus-4-6") return textEvents("child done");
+    if (parentCalls++ === 0) return toolEvents().map(event => event.type === "content_block_start"
+      ? { ...event, content_block: { ...event.content_block, name: "subagent" } }
+      : event.type === "content_block_delta" ? { ...event, delta: { type: "input_json_delta", partial_json: JSON.stringify({ agent_preset: `${backend.a.session_id}/specialist`, description: "specialist", prompt: "help" }) } } : event);
+    return textEvents("parent done");
+  };
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    backend.onDelegationApproval = async payload => { await session.control({ type: "control_response", response: {
+      subtype: "success", request_id: payload.request_id, response: { behavior: "allow" },
+    } }); };
+    await session.open();
+    await session.receive("delegate", { content: "delegate" });
+    const parent = backend.requests.filter(request => request.model === "claude-sonnet-4-6");
+    const child = backend.requests.filter(request => request.model === "claude-opus-4-6");
+    expect(parent.length).toBeGreaterThan(0);
+    expect(child).toHaveLength(1);
+    expect(parent.every(request => request.output_config?.effort === "low")).toBe(true);
+    expect(child[0]!.output_config?.effort).toBe("high");
+    await session.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});
+
+test("a child without its own effort does not send the parent effort", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "claude-sonnet-4-6";
+  backend.a.launch.model_effort = "low";
+  backend.a.launch.models = {
+    "claude-sonnet-4-6": { id: "claude-sonnet-4-6", api_backend: "messages", efforts: ["low", "high"] },
+    "claude-opus-4-6": { id: "claude-opus-4-6", api_backend: "messages", efforts: ["low", "high"] },
+  };
+  backend.a.launch.subagents = { inlineAgents: false, agents: [{
+    name: "specialist", description: "Specialist", systemPrompt: "Help",
+    model: "claude-opus-4-6", tools: [],
+  }] };
+  let parentCalls = 0;
+  backend.onModel = async request => {
+    if (request.model === "claude-opus-4-6") return textEvents("child done");
+    if (parentCalls++ === 0) return toolEvents().map(event => event.type === "content_block_start"
+      ? { ...event, content_block: { ...event.content_block, name: "subagent" } }
+      : event.type === "content_block_delta" ? { ...event, delta: { type: "input_json_delta", partial_json: JSON.stringify({ agent_preset: `${backend.a.session_id}/specialist`, description: "specialist", prompt: "help" }) } } : event);
+    return textEvents("parent done");
+  };
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    backend.onDelegationApproval = async payload => { await session.control({ type: "control_response", response: {
+      subtype: "success", request_id: payload.request_id, response: { behavior: "allow" },
+    } }); };
+    await session.open();
+    await session.receive("delegate", { content: "delegate" });
+    const child = backend.requests.filter(request => request.model === "claude-opus-4-6");
+    expect(child).toHaveLength(1);
+    expect(child[0]!.output_config?.effort).toBeUndefined();
+    expect(backend.requests.filter(request => request.model === "claude-sonnet-4-6").every(request => request.output_config?.effort === "low")).toBe(true);
+    await session.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});
+
+test("messages requests omit an effort the model catalog does not list", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "claude-sonnet-4-6";
+  backend.a.launch.model_effort = "low";
+  backend.a.launch.models = { "claude-sonnet-4-6": { id: "claude-sonnet-4-6", api_backend: "messages", efforts: ["high"] } };
+  backend.onModel = async () => textEvents("done");
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    await session.open();
+    await session.receive("plain", { content: "hello" });
+    expect(backend.requests[0]!.output_config?.effort).toBeUndefined();
+    await session.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});
+
+test("set_model drops an effort the next model does not list", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "claude-sonnet-4-6";
+  backend.a.launch.model_effort = "low";
+  backend.a.launch.models = {
+    "claude-sonnet-4-6": { id: "claude-sonnet-4-6", api_backend: "messages", efforts: ["low", "high"] },
+    "claude-haiku-4-5": { id: "claude-haiku-4-5", api_backend: "messages", efforts: ["high"] },
+  };
+  backend.onModel = async () => textEvents("done");
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    await session.open();
+    await session.receive("first", { content: "hello" });
+    await session.control({ type: "control_request", request_id: "switch", request: { subtype: "set_model", model: "claude-haiku-4-5" } });
+    await session.receive("switched", { content: "continue" });
+    expect(backend.requests.map(request => [request.model, request.output_config?.effort])).toEqual([
+      ["claude-sonnet-4-6", "low"],
+      ["claude-haiku-4-5", undefined],
+    ]);
+    await session.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});
+
+test("a catalog refresh drops an unlisted effort before the next user turn", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "claude-sonnet-4-6";
+  backend.a.launch.model_effort = "low";
+  backend.a.launch.models = { "claude-sonnet-4-6": { id: "claude-sonnet-4-6", api_backend: "messages", efforts: ["low", "high"] } };
+  backend.onModel = async () => textEvents("done");
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    await session.open();
+    await session.receive("first", { content: "hello" });
+    backend.a.launch.models["claude-sonnet-4-6"] = { id: "claude-sonnet-4-6", api_backend: "messages", efforts: ["high"] };
+    await session.receive("refresh", { content: "continue" });
+    await session.receive("next", { content: "again" });
+    expect(backend.requests.map(request => request.output_config?.effort)).toEqual(["low", undefined, undefined]);
+    await session.close();
+  } finally { await ctx.fiber.dispose(); backend.stop(); }
+});
+
+test("messages requests omit effort when the agent uses the provider default", async () => {
+  const backend = new Backend(); await backend.ready;
+  backend.a.launch.model = "claude-sonnet-4-6";
+  backend.a.launch.models = { "claude-sonnet-4-6": { id: "claude-sonnet-4-6", api_backend: "messages" } };
+  backend.onModel = async () => textEvents("done");
+  const ctx = new Context();
+  const api = new OmaApi(backend.url);
+  try {
+    await mountOma(ctx, api);
+    const session = createOmaSession(ctx, api, backend.a);
+    await session.open();
+    await session.receive("plain", { content: "hello" });
+    expect(backend.requests[0]!.output_config?.effort).toBeUndefined();
+    await session.close();
   } finally { await ctx.fiber.dispose(); backend.stop(); }
 });

@@ -3,7 +3,7 @@ import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import type { Session, SessionEvent } from "@deepseek-ai/dsh-session";
 import type { ToolDefinition } from "@deepseek-ai/dsh-tools";
 import type { Payload } from "../json.ts";
-import type { LlmCallConfig, LlmFailure } from "@deepseek-ai/dsh-llm";
+import type { LlmCallConfig, LlmFailure, ReasoningEffortId } from "@deepseek-ai/dsh-llm";
 import type { Context, Fiber } from "@deepseek-ai/cordis";
 
 export const MAX_LIVE_SUBAGENT_THREADS = 25;
@@ -13,6 +13,7 @@ export interface SubagentDefinition {
   description: string;
   systemPrompt: string;
   model?: string;
+  effort?: string;
   tools?: string[];
 }
 
@@ -27,6 +28,7 @@ export interface SubagentThread {
   name: string;
   systemPrompt: string;
   model: string;
+  effort?: string;
   tools?: string[];
   status: "idle" | "running" | "terminated";
 }
@@ -107,6 +109,10 @@ export interface SessionRuntimeConfig {
   id: string;
   provider: string;
   model: string;
+  modelEffort?: string;
+  reasoningEffort?: ReasoningEffortId;
+  modelEfforts?(model: string): readonly string[] | undefined;
+  retainModelEffort?(model: string, effort: string): void;
   workDir: string;
   systemPrompt: string;
   /** Mount root-session services before tool registration. Children share these services. */

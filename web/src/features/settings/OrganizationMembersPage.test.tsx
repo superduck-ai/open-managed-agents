@@ -5,7 +5,7 @@ import { useMemo, type ReactNode } from 'react';
 import { ConsoleShell } from '../../app/layout/ConsoleLayout';
 import { AuthContext, type AuthContextValue } from '../../shared/auth/context';
 import { I18nProvider } from '../../shared/i18n';
-import { defaultWorkspace } from '../../shared/workspaces/api';
+import { defaultWorkspace, type Workspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
 import { resetTestDom } from '../../test/setup';
 import { OrganizationMembersPage } from './OrganizationMembersPage';
@@ -56,13 +56,18 @@ describe('Organization members settings', () => {
         <OrganizationMembersPage />
       </OrganizationMembersHarness>,
     );
-    fireEvent.click(await screen.findByRole('button', { name: 'Invite' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Invite to organization' }));
     const dialog = await screen.findByRole('dialog', { name: 'Invite' });
+    expect(
+      within(dialog).getByText(
+        'Users can access the default workspace by default. Add them to other workspaces after they join.',
+      ),
+    ).toBeTruthy();
     fireEvent.change(within(dialog).getByLabelText('Email addresses'), { target: { value: 'person@example.test' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
     expect(document.querySelector<HTMLTextAreaElement>('#invite-emails')?.value).toBe('person@example.test');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    fireEvent.click(screen.getByRole('button', { name: 'Invite' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Invite to organization' }));
     expect(within(await screen.findByRole('dialog')).getByLabelText('Email addresses')).toHaveProperty('value', '');
   });
 
@@ -82,7 +87,7 @@ describe('Organization members settings', () => {
         <OrganizationMembersPage />
       </OrganizationMembersHarness>,
     );
-    fireEvent.click(await screen.findByRole('button', { name: 'Invite' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Invite to organization' }));
     const dialog = await screen.findByRole('dialog', { name: 'Invite' });
     fireEvent.change(within(dialog).getByLabelText('Email addresses'), { target: { value: 'person@example.test' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Invite', exact: true }));
@@ -306,7 +311,8 @@ describe('Organization members settings', () => {
     ).toBe(true);
     expect(screen.getByRole('button', { name: 'Organization management' })).toBeTruthy();
     expect(await screen.findByRole('heading', { name: 'Members' })).toBeTruthy();
-    expect(screen.getByRole('button', { name: 'Invite' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Invite to organization' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Add to Workspace' })).toBeTruthy();
 
     const table = screen.getByRole('table', { name: 'Members' });
     expect(await within(table).findByRole('columnheader', { name: 'Name' })).toBeTruthy();
@@ -460,20 +466,379 @@ describe('Organization members settings', () => {
     expect(screen.getByText('No organization is available for this session.')).toBeTruthy();
     expect(container.querySelector('.surface-card')).toBeNull();
   });
+  test('manages workspace members via add dialog, workspace filter, and workspace removal', async () => {
+    resetTestDom('https://oma.duck.ai/settings/members');
+    const prodWorkspace: Workspace = {
+      id: 'wrkspc_prod',
+      external_id: 'wrkspc_prod',
+      type: 'workspace',
+      name: 'Production',
+      is_default: false,
+    };
+    const workspaceRequests: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+    let workspaceMembers = [
+      {
+        user_id: 'acct_test',
+        name: 'Current User',
+        email: 'test@example.com',
+        organization_role: 'admin',
+        workspace_role: 'workspace_admin',
+        role_source: 'organization',
+        can_edit: false,
+        can_remove: false,
+      },
+    ];
+    let candidates = [{ user_id: 'user_ada', name: 'Ada Lovelace', email: 'ada@example.com' }];
+    const baseApi = mockMembersApi();
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
+        'https://oma.duck.ai',
+      );
+      const method = init?.method ?? 'GET';
+      if (
+        url.pathname === '/api/console/organizations/org_test/workspaces/wrkspc_prod/member-candidates' &&
+        method === 'GET'
+      ) {
+        return jsonResponse(candidates);
+      }
+      if (url.pathname === '/api/console/organizations/org_test/workspaces/wrkspc_prod/members' && method === 'GET') {
+        return jsonResponse({
+          workspace_id: 'wrkspc_prod',
+          is_default: false,
+          can_manage_members: true,
+          members: workspaceMembers,
+        });
+      }
+      if (url.pathname === '/api/console/organizations/org_test/workspaces/wrkspc_prod/members' && method === 'POST') {
+        const body = parseBody(init?.body);
+        workspaceRequests.push({ method, path: url.pathname, body });
+        workspaceMembers = [
+          ...workspaceMembers,
+          {
+            user_id: 'user_ada',
+            name: 'Ada Lovelace',
+            email: 'ada@example.com',
+            organization_role: 'user',
+            workspace_role: 'workspace_user',
+            role_source: 'membership',
+            can_edit: true,
+            can_remove: true,
+          },
+        ];
+        candidates = [];
+        return jsonResponse(workspaceMembers[1]);
+      }
+      if (
+        url.pathname === '/api/console/organizations/org_test/workspaces/wrkspc_prod/members/user_ada' &&
+        method === 'DELETE'
+      ) {
+        workspaceRequests.push({ method, path: url.pathname });
+        workspaceMembers = workspaceMembers.filter((member) => member.user_id !== 'user_ada');
+        candidates = [{ user_id: 'user_ada', name: 'Ada Lovelace', email: 'ada@example.com' }];
+        return jsonResponse({ id: 'user_ada', type: 'workspace_member_deleted' });
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    render(
+      <OrganizationMembersHarness workspaces={[defaultWorkspace, prodWorkspace]}>
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>,
+    );
+
+    await screen.findByText('Ada Lovelace');
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Workspace' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Add member to workspace' });
+    const memberSelect = within(dialog).getByRole('combobox', { name: 'Member', exact: true });
+    await waitFor(() => expect(memberSelect.hasAttribute('disabled')).toBe(false));
+    fireEvent.click(memberSelect);
+    fireEvent.click(await screen.findByRole('option', { name: 'Ada Lovelace (ada@example.com)' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add to Workspace' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(workspaceRequests[0]).toEqual({
+      method: 'POST',
+      path: '/api/console/organizations/org_test/workspaces/wrkspc_prod/members',
+      body: { user_id: 'user_ada', workspace_role: 'workspace_user' },
+    });
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Workspace' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Production' }));
+    expect(window.location.search).toBe('?workspace=wrkspc_prod');
+
+    const table = await screen.findByRole('table', { name: 'Workspace members' });
+    expect(await within(table).findByText('Admin (inherited)')).toBeTruthy();
+    expect(within(table).getByText('Member')).toBeTruthy();
+    expect(within(table).queryByRole('combobox')).toBeNull();
+    expect(within(table).queryByRole('button', { name: 'More actions for Current User' })).toBeNull();
+
+    const memberActions = within(table).getByRole('button', { name: 'More actions for Ada Lovelace' });
+    memberActions.focus();
+    fireEvent.keyDown(memberActions, { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Remove from workspace' }));
+    const confirmDialog = await screen.findByRole('alertdialog');
+    expect(
+      within(confirmDialog).getByText(
+        /Are you sure you want to remove ada@example\.com from workspace Production\? They will remain in the organization/,
+      ),
+    ).toBeTruthy();
+    fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(workspaceRequests.length).toBe(2));
+    expect(workspaceRequests[1]).toEqual({
+      method: 'DELETE',
+      path: '/api/console/organizations/org_test/workspaces/wrkspc_prod/members/user_ada',
+    });
+    expect(baseApi.inviteCreates).toHaveLength(0);
+  });
+
+  test('handles default, unavailable, and 403 workspace deep links cleanly', async () => {
+    resetTestDom('https://oma.duck.ai/settings/members?workspace=default');
+    mockMembersApi();
+    const first = render(
+      <OrganizationMembersHarness workspaces={[defaultWorkspace]}>
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>,
+    );
+    expect(
+      await screen.findByText('Members for the default workspace are managed at the organization level.'),
+    ).toBeTruthy();
+    expect(await screen.findByText('Ada Lovelace')).toBeTruthy();
+    first.unmount();
+
+    resetTestDom('https://oma.duck.ai/settings/members?workspace=wrkspc_missing');
+    const second = render(
+      <OrganizationMembersHarness workspaces={[defaultWorkspace]}>
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>,
+    );
+    expect(
+      await screen.findByText('This workspace is unavailable or you do not have permission to view its members.'),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'View organization members' }));
+    expect(window.location.search).toBe('');
+    expect(await screen.findByText('Ada Lovelace')).toBeTruthy();
+    second.unmount();
+
+    resetTestDom('https://oma.duck.ai/settings/members?workspace=wrkspc_denied');
+    const deniedWorkspace: Workspace = {
+      id: 'wrkspc_denied',
+      external_id: 'wrkspc_denied',
+      type: 'workspace',
+      name: 'Restricted',
+      is_default: false,
+    };
+    globalThis.fetch = (async () => jsonResponse({ error: { message: 'Action not allowed' } }, 403)) as typeof fetch;
+    render(
+      <OrganizationMembersHarness workspaces={[defaultWorkspace, deniedWorkspace]}>
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>,
+    );
+    expect(await screen.findByText('Access denied')).toBeTruthy();
+    expect(screen.queryByText('Action not allowed')).toBeNull();
+    expect(screen.queryByRole('table')).toBeNull();
+  });
+
+  test('renders read-only workspace members for ordinary members without management controls', async () => {
+    resetTestDom('https://oma.duck.ai/settings/members?workspace=wrkspc_prod');
+    const prodWorkspace: Workspace = {
+      id: 'wrkspc_prod',
+      external_id: 'wrkspc_prod',
+      type: 'workspace',
+      name: 'Production',
+      is_default: false,
+    };
+    globalThis.fetch = (async () =>
+      jsonResponse({
+        workspace_id: 'wrkspc_prod',
+        is_default: false,
+        can_manage_members: false,
+        members: [
+          {
+            user_id: 'user_ada',
+            name: 'Ada Lovelace',
+            email: 'ada@example.com',
+            organization_role: 'user',
+            workspace_role: 'workspace_user',
+            role_source: 'membership',
+            can_edit: false,
+            can_remove: false,
+          },
+        ],
+      })) as typeof fetch;
+
+    render(
+      <OrganizationMembersHarness permissions={['members:view']} workspaces={[defaultWorkspace, prodWorkspace]}>
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>,
+    );
+
+    const table = await screen.findByRole('table', { name: 'Workspace members' });
+    expect(await within(table).findByText('Ada Lovelace')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Add to Workspace' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Invite to organization' })).toBeNull();
+    expect(within(table).queryByRole('button', { name: 'More actions for Ada Lovelace' })).toBeNull();
+  });
+  test('clears workspace query param when switching organizations', async () => {
+    resetTestDom('https://oma.duck.ai/settings/members?workspace=wrkspc_prod');
+    const prodWorkspace: Workspace = {
+      id: 'wrkspc_prod',
+      external_id: 'wrkspc_prod',
+      type: 'workspace',
+      name: 'Production',
+      is_default: false,
+    };
+    const otherDefault: Workspace = { ...defaultWorkspace, id: 'wrkspc_other_default' };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
+        'https://oma.duck.ai',
+      );
+      if (url.pathname === '/api/console/organizations/org_test/workspaces/wrkspc_prod/members') {
+        return jsonResponse({
+          workspace_id: 'wrkspc_prod',
+          is_default: false,
+          can_manage_members: true,
+          members: [
+            {
+              user_id: 'user_ada',
+              name: 'Ada Lovelace',
+              email: 'ada@example.com',
+              organization_role: 'user',
+              workspace_role: 'workspace_user',
+              role_source: 'membership',
+              can_edit: true,
+              can_remove: true,
+            },
+          ],
+        });
+      }
+      if (url.pathname === '/api/console/organizations/org_other/members') {
+        return jsonResponse([
+          {
+            id: 'user_grace',
+            type: 'user',
+            name: 'Grace Hopper',
+            email: 'grace@example.com',
+            role: 'admin',
+            added_at: '2026-01-03T00:00:00Z',
+          },
+        ]);
+      }
+      if (url.pathname === '/api/console/organizations/org_other/invites') {
+        return jsonResponse([]);
+      }
+      return jsonResponse([]);
+    }) as typeof fetch;
+
+    const view = render(
+      <OrganizationMembersHarness orgUuid="org_test" workspaces={[defaultWorkspace, prodWorkspace]}>
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>,
+    );
+    expect(await screen.findByText('Ada Lovelace')).toBeTruthy();
+
+    view.rerender(
+      <OrganizationMembersHarness orgUuid="org_other" organizationName="Other Org" workspaces={[otherDefault]}>
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>,
+    );
+
+    await waitFor(() => expect(window.location.search).toBe(''));
+    expect(await screen.findByText('Grace Hopper')).toBeTruthy();
+    expect(
+      screen.queryByText('This workspace is unavailable or you do not have permission to view its members.'),
+    ).toBeNull();
+  });
+
+  test('preserves workspace member count badge when revisiting a cached workspace filter', async () => {
+    resetTestDom('https://oma.duck.ai/settings/members');
+    const prodWorkspace: Workspace = {
+      id: 'wrkspc_prod',
+      external_id: 'wrkspc_prod',
+      type: 'workspace',
+      name: 'Production',
+      is_default: false,
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    queryClients.push(queryClient);
+    mockMembersApi();
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
+        'https://oma.duck.ai',
+      );
+      if (url.pathname === '/api/console/organizations/org_test/workspaces/wrkspc_prod/members') {
+        return jsonResponse({
+          workspace_id: 'wrkspc_prod',
+          is_default: false,
+          can_manage_members: true,
+          members: [
+            {
+              user_id: 'acct_test',
+              name: 'Current User',
+              email: 'test@example.com',
+              organization_role: 'admin',
+              workspace_role: 'workspace_admin',
+              role_source: 'organization',
+              can_edit: false,
+              can_remove: false,
+            },
+            {
+              user_id: 'user_ada',
+              name: 'Ada Lovelace',
+              email: 'ada@example.com',
+              organization_role: 'user',
+              workspace_role: 'workspace_user',
+              role_source: 'membership',
+              can_edit: true,
+              can_remove: true,
+            },
+          ],
+        });
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    render(
+      <OrganizationMembersHarness queryClient={queryClient} workspaces={[defaultWorkspace, prodWorkspace]}>
+        <OrganizationMembersPage />
+      </OrganizationMembersHarness>,
+    );
+
+    await screen.findByText('Ada Lovelace');
+    fireEvent.click(screen.getByRole('combobox', { name: 'Workspace' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Production' }));
+    await screen.findByRole('table', { name: 'Workspace members' });
+    await waitFor(() => expect(document.querySelector('[data-slot="badge"]')?.textContent).toBe('2'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear workspace filter' }));
+    await screen.findByRole('table', { name: 'Members' });
+
+    fireEvent.click(screen.getByRole('combobox', { name: 'Workspace' }));
+    fireEvent.click(await screen.findByRole('option', { name: 'Production' }));
+    await screen.findByRole('table', { name: 'Workspace members' });
+    await waitFor(() => expect(document.querySelector('[data-slot="badge"]')?.textContent).toBe('2'));
+  });
 });
 
 function OrganizationMembersHarness({
   children,
+  orgUuid = 'org_test',
   organizationName = 'default',
   platform = false,
   permissions = ['members:view', 'members:manage'],
   queryClient: suppliedQueryClient,
+  workspaces = [defaultWorkspace],
 }: {
   children: ReactNode;
+  orgUuid?: string;
   organizationName?: string;
   platform?: boolean;
   permissions?: string[];
   queryClient?: QueryClient;
+  workspaces?: Workspace[];
 }) {
   const queryClient = useMemo(() => {
     const client = suppliedQueryClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -487,13 +852,13 @@ function OrganizationMembersHarness({
         email_address: 'test@example.com',
         display_name: 'test',
         permissions,
-        effectiveOrganizationUuid: 'org_test',
-        memberships: platform ? [] : [{ organization: { uuid: 'org_test', name: organizationName }, role: 'admin' }],
+        effectiveOrganizationUuid: orgUuid,
+        memberships: platform ? [] : [{ organization: { uuid: orgUuid, name: organizationName }, role: 'admin' }],
       },
       organizationAccess: platform
         ? {
             source: 'platform_admin',
-            organization: { uuid: 'org_test', name: organizationName },
+            organization: { uuid: orgUuid, name: organizationName },
             organization_role: 'admin',
             workspace_role: 'workspace_admin',
           }
@@ -503,12 +868,12 @@ function OrganizationMembersHarness({
       refresh: async () => ({ account: { uuid: 'acct_test', email_address: 'test@example.com' } }),
       logout: async () => undefined,
     }),
-    [organizationName, permissions, platform],
+    [orgUuid, organizationName, permissions, platform],
   );
   const workspaceValue = useMemo<WorkspaceContextValue>(
     () => ({
-      orgUuid: 'org_test',
-      workspaces: [defaultWorkspace],
+      orgUuid,
+      workspaces,
       activeWorkspace: defaultWorkspace,
       activeWorkspaceId: defaultWorkspace.id,
       isLoading: false,
@@ -517,7 +882,7 @@ function OrganizationMembersHarness({
       createWorkspace: async () => defaultWorkspace,
       refreshWorkspaces: async () => undefined,
     }),
-    [],
+    [orgUuid, workspaces],
   );
 
   return (

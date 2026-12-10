@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { canManageMembers } from './members';
+import { canManageMembers, canViewMembers } from './members';
 
 test('unsupported and user roles cannot manage organization members', () => {
   expect(canManageMembers(undefined)).toBe(false);
@@ -42,4 +42,14 @@ test('其他组织的管理员身份不能管理当前组织成员', () => {
       'org_admin',
     ),
   ).toBe(true);
+});
+
+test('canViewMembers checks organization scope and members:view permission', () => {
+  expect(canViewMembers(undefined, 'org_a')).toBe(false);
+  expect(
+    canViewMembers({ uuid: 'acct', effectiveOrganizationUuid: 'org_a', permissions: ['members:view'] }, 'org_a'),
+  ).toBe(true);
+  expect(
+    canViewMembers({ uuid: 'acct', effectiveOrganizationUuid: 'org_a', permissions: ['members:view'] }, 'org_b'),
+  ).toBe(false);
 });

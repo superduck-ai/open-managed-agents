@@ -83,10 +83,14 @@ export function OrganizationMemberRemoval({
         onClose={() => setOpen(false)}
         onConfirm={() => removal.mutate()}
       >
-        {msg('members.orgRemoveDialogBody', 'Are you sure you want to remove {email} from {organization}?', {
-          email: member.email,
-          organization: organizationName,
-        })}
+        {msg(
+          'members.orgRemoveDialogBody',
+          'Are you sure you want to remove {email} from {organization}? They will lose access to all workspaces in this organization.',
+          {
+            email: member.email,
+            organization: organizationName,
+          },
+        )}
       </MemberRemovalDialog>
     </>
   );

@@ -82,6 +82,7 @@ describe('Workspaces settings page', () => {
     expect(actionButtons.length).toBe(2);
     expect(actionButtons[1].getAttribute('aria-haspopup')).toBe('menu');
     fireEvent.click(actionButtons[1]);
+    expect(await screen.findByRole('menuitem', { name: 'Manage members' })).toBeTruthy();
     expect(await screen.findByRole('menuitem', { name: 'Webhooks' })).toBeTruthy();
     expect(container.querySelector('.surface-card')).toBeNull();
   });

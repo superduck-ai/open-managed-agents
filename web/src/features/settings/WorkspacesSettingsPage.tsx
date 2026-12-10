@@ -1,4 +1,16 @@
-import { Activity, AlertCircle, Box, Info, KeyRound, Plus, Search, Settings, Trash2, Webhook } from 'lucide-react';
+import {
+  Activity,
+  AlertCircle,
+  Box,
+  Info,
+  KeyRound,
+  Plus,
+  Search,
+  Settings,
+  Trash2,
+  Users,
+  Webhook,
+} from 'lucide-react';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useI18n } from '../../shared/i18n';
@@ -10,6 +22,7 @@ import { archiveConsoleWorkspace, listConsoleWorkspaces, updateConsoleWorkspace 
 import {
   buildCreateWorkspaceInput,
   workspaceApiKeysPath,
+  workspaceMembersPath,
   workspaceTelemetryPath,
   workspaceWebhooksPath,
   workspaceColor,
@@ -374,6 +387,24 @@ export function WorkspacesSettingsPage() {
                                     <DropdownMenuItem onClick={() => setEditingWorkspace(workspace)}>
                                       <Settings className="size-4" aria-hidden />
                                       <span>{msg('settings.workspaces.editDetails', 'Edit details')}</span>
+                                    </DropdownMenuItem>
+                                  ) : null}
+                                  {!workspace.archived_at ? (
+                                    <DropdownMenuItem
+                                      onClick={() =>
+                                        window.location.assign(
+                                          workspaceMembersPath(
+                                            workspace.is_default ? undefined : workspace.external_id || workspace.id,
+                                          ),
+                                        )
+                                      }
+                                    >
+                                      <Users className="size-4" aria-hidden />
+                                      <span>
+                                        {canManageWorkspaces && !workspace.is_default
+                                          ? msg('settings.workspaces.manageMembers', 'Manage members')
+                                          : msg('settings.workspaces.viewMembers', 'View members')}
+                                      </span>
                                     </DropdownMenuItem>
                                   ) : null}
                                   <DropdownMenuItem

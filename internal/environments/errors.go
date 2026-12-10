@@ -102,3 +102,15 @@ func environmentHeartbeatPreconditionFailed(cause error) error {
 func invalidEnvironmentListStatus() error {
 	return apperr.New(apperr.InvalidArgument, "status must be all, active or archived", nil)
 }
+
+func environmentKeyCredentialRequired() error {
+	return apperr.New(apperr.PermissionDenied, "Environment key credential required", nil)
+}
+
+func environmentKeyNotFound(keyID string, cause error) error {
+	return apperr.New(apperr.NotFound, "Environment key not found: "+keyID, cause)
+}
+
+func environmentArchivedCannotIssueKey() error {
+	return apperr.New(apperr.InvalidArgument, "Archived environment cannot issue keys", nil)
+}

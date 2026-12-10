@@ -434,7 +434,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 			}
 		})
 		r.Route("/api/oauth/organizations/{orgUuid}", func(r chi.Router) {
-			platformapi.RegisterOrganizationOAuthEnvironmentRoutes(r)
+			platformapi.RegisterOrganizationOAuthEnvironmentRoutes(r, s.db)
 		})
 		r.Route("/api/console/organizations/{orgUuid}", func(r chi.Router) {
 			r.Use(platformCSRFMiddleware)
@@ -782,7 +782,7 @@ func isEnvironmentWorkPath(path string) bool {
 }
 
 func isEnvironmentCredentialPath(path string) bool {
-	return isEnvironmentWorkPath(path) || strings.HasPrefix(path, "/v1/sessions/") || path == "/v1/skills" || strings.HasPrefix(path, "/v1/skills/")
+	return path == "/v1/environments/whoami" || isEnvironmentWorkPath(path) || strings.HasPrefix(path, "/v1/sessions/") || path == "/v1/skills" || strings.HasPrefix(path, "/v1/skills/")
 }
 
 func (s *Server) StartChannels(ctx context.Context) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -55,6 +56,9 @@ type EnvironmentKey struct {
 	WorkspaceExternalID   string
 	EnvironmentUUID       string
 	EnvironmentExternalID string
+	Status                string
+	CreatedAt             time.Time
+	LastUsedAt            *time.Time
 }
 
 type EnvironmentWork struct {
@@ -222,6 +226,31 @@ func (d *DB) GetEnvironmentKey(ctx context.Context, keyHash string) (Environment
 	return row.key(), nil
 }
 
+func (d *DB) ListEnvironmentKeys(ctx context.Context, workspaceUUID, environmentExternalID string) ([]EnvironmentKey, error) {
+	mapper := NewEnvironmentKeyMapper(d.mapperDB)
+	rows, err := mapper.ListByEnvironment(ctx, workspaceUUID, environmentExternalID)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]EnvironmentKey, len(rows))
+	for index := range rows {
+		keys[index] = rows[index].key()
+	}
+	return keys, nil
+}
+
+func (d *DB) RevokeEnvironmentKey(ctx context.Context, workspaceUUID, environmentExternalID, externalID string) error {
+	mapper := NewEnvironmentKeyMapper(d.mapperDB)
+	rowsAffected, err := mapper.RevokeByExternalID(ctx, workspaceUUID, environmentExternalID, externalID)
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (d *DB) CreateEnvironmentWork(ctx context.Context, work EnvironmentWork) (EnvironmentWork, error) {
 	work.State = coalesceWorkState(work.State)
 	row, err := NewEnvironmentWorkMapper(d.mapperDB).Insert(ctx, environmentWorkWriteParamsFrom(work))
@@ -275,19 +304,50 @@ func (d *DB) PollEnvironmentWork(ctx context.Context, workspaceUUID string, envi
 				return err
 			}
 		}
+		now := time.Now().UTC()
 		workMapper := NewEnvironmentWorkMapper(executor)
 		row, err := workMapper.ClaimForEnvironment(
 			ctx,
 			workspaceUUID,
 			environmentExternalID,
 			nullableWorkerID(workerID),
-			time.Now().UTC().Add(claimFor),
+			now.Add(claimFor),
 		)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+			row, err = workMapper.ReclaimExpiredForEnvironment(
+				ctx,
+				workspaceUUID,
+				environmentExternalID,
+				nullableWorkerID(workerID),
+				now.Add(claimFor),
+				now.Add(-60*time.Second),
+			)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
 		}
 		if err != nil {
 			return err
+		}
+		if row.Secret != nil {
+			rotatedSecret, secretErr := auth.NewWorkSecret(auth.WorkTokenScope{
+				WorkspaceUUID: row.WorkspaceUUID,
+				EnvironmentID: row.EnvironmentExternalID,
+				WorkID:        row.ExternalID,
+			})
+			if secretErr != nil {
+				return secretErr
+			}
+			row, err = workMapper.RotateSecret(
+				ctx,
+				workspaceUUID,
+				environmentExternalID,
+				row.UUID,
+				rotatedSecret,
+			)
+			if err != nil {
+				return err
+			}
 		}
 		work := row.work()
 		claimed = &work
@@ -358,6 +418,16 @@ func (d *DB) HeartbeatEnvironmentWork(ctx context.Context, workspaceUUID string,
 
 		nextState := current.State
 		leaseExtended := nextState != "stopping" && nextState != "stopped"
+		if !leaseExtended {
+			lastHeartbeat := ""
+			if current.LatestHeartbeatAt != nil {
+				lastHeartbeat = format(*current.LatestHeartbeatAt)
+			}
+			result = WorkHeartbeatResult{
+				Work: current, TTLSeconds: ttlSeconds, LeaseExtended: false, LastHeartbeat: lastHeartbeat,
+			}
+			return nil
+		}
 		if nextState == "queued" || nextState == "starting" {
 			nextState = "active"
 		}
@@ -675,6 +745,7 @@ func (r environmentKeyMapperRow) key() EnvironmentKey {
 		UUID: r.UUID, ExternalID: r.ExternalID, OrganizationUUID: r.OrganizationUUID,
 		WorkspaceUUID: r.WorkspaceUUID, WorkspaceExternalID: r.WorkspaceExternalID,
 		EnvironmentUUID: r.EnvironmentUUID, EnvironmentExternalID: r.EnvironmentExternalID,
+		Status: r.Status, CreatedAt: r.CreatedAt, LastUsedAt: r.LastUsedAt,
 	}
 }
 

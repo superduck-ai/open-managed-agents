@@ -1,25 +1,36 @@
 package platformapi
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
-	"encoding/json"
+	"errors"
 	"net/http"
-	"strings"
-	"sync"
 	"time"
-	"uuid"
 
 	"github.com/go-chi/chi/v5"
+
+	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/ids"
 )
 
 const platformEnvironmentTokenExpirySeconds = 60 * 60 * 24 * 365
 
+type EnvironmentKeyStore interface {
+	GetEnvironment(ctx context.Context, workspaceUUID string, externalID string) (db.Environment, error)
+	CreateEnvironmentKey(ctx context.Context, key db.EnvironmentKey, keyHash string) error
+	ListEnvironmentKeys(ctx context.Context, workspaceUUID string, environmentExternalID string) ([]db.EnvironmentKey, error)
+	RevokeEnvironmentKey(ctx context.Context, workspaceUUID string, environmentExternalID string, externalID string) error
+}
+
 type platformEnvironmentToken struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	CreatedAt string `json:"created_at"`
-	ExpiresAt string `json:"expires_at"`
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	Status     string  `json:"status"`
+	CreatedAt  string  `json:"created_at"`
+	ExpiresAt  string  `json:"expires_at"`
+	LastUsedAt *string `json:"last_used_at,omitempty"`
 }
 
 type platformEnvironmentTokenPagination struct {
@@ -34,112 +45,164 @@ type platformEnvironmentTokenListResponse struct {
 	Pagination platformEnvironmentTokenPagination `json:"pagination"`
 }
 
-type platformEnvironmentTokenStore struct {
-	mu     sync.Mutex
-	tokens map[string][]platformEnvironmentToken
+func RegisterOrganizationOAuthEnvironmentRoutes(r chi.Router, store EnvironmentKeyStore) {
+	r.Get("/environments/{environmentId}/tokens", handleListPlatformEnvironmentTokens(store))
+	r.Post("/environments/{environmentId}/tokens", handleCreatePlatformEnvironmentToken(store))
+	r.Delete("/environments/{environmentId}/tokens/{tokenId}", handleRevokePlatformEnvironmentToken(store))
 }
 
-var defaultPlatformEnvironmentTokenStore = &platformEnvironmentTokenStore{
-	tokens: map[string][]platformEnvironmentToken{},
-}
-
-func RegisterOrganizationOAuthEnvironmentRoutes(r chi.Router) {
-	r.Get("/environments/{environmentId}/tokens", handleListPlatformEnvironmentTokens)
-	r.Post("/environments/{environmentId}/tokens", handleCreatePlatformEnvironmentToken)
-}
-
-func handleListPlatformEnvironmentTokens(w http.ResponseWriter, r *http.Request) {
-	orgUUID, ok := visibleOrgUUID(w, r)
-	if !ok {
-		return
-	}
-	envID := chi.URLParam(r, "environmentId")
-	tokens := defaultPlatformEnvironmentTokenStore.list(orgUUID, envID)
-	writeJSON(w, http.StatusOK, platformEnvironmentTokenListResponse{
-		Data: tokens,
-		Pagination: platformEnvironmentTokenPagination{
-			Total:   len(tokens),
-			Limit:   100,
-			Offset:  0,
-			HasMore: false,
-		},
-	})
-}
-
-func handleCreatePlatformEnvironmentToken(w http.ResponseWriter, r *http.Request) {
-	orgUUID, ok := visibleOrgUUID(w, r)
-	if !ok {
-		return
-	}
-	envID := chi.URLParam(r, "environmentId")
-	body := readPlatformEnvironmentTokenCreateBody(r)
-	now := time.Now().UTC()
-	expiresAt := now.Add(time.Duration(platformEnvironmentTokenExpirySeconds) * time.Second)
-	token := platformEnvironmentToken{
-		ID:        uuid.NewV4().String(),
-		Name:      platformEnvironmentTokenName(body),
-		CreatedAt: formatJSISOString(now),
-		ExpiresAt: formatJSISOString(expiresAt),
-	}
-	defaultPlatformEnvironmentTokenStore.create(orgUUID, envID, token)
-
-	accessToken, err := newPlatformEnvironmentAccessToken()
-	if err != nil {
-		internalError(w, "failed to create environment token")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token": accessToken,
-		"expires_in":   platformEnvironmentTokenExpirySeconds,
-		"authorization_details": []map[string]any{
-			{
-				"type":           "ccr_env",
-				"actions":        []string{"poll", "list", "stats"},
-				"environment_id": envID,
-			},
-		},
-	})
-}
-
-func (s *platformEnvironmentTokenStore) list(orgUUID string, envID string) []platformEnvironmentToken {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tokens := s.tokens[platformEnvironmentTokenKey(orgUUID, envID)]
-	out := make([]platformEnvironmentToken, len(tokens))
-	copy(out, tokens)
-	return out
-}
-
-func (s *platformEnvironmentTokenStore) create(orgUUID string, envID string, token platformEnvironmentToken) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	key := platformEnvironmentTokenKey(orgUUID, envID)
-	s.tokens[key] = append([]platformEnvironmentToken{token}, s.tokens[key]...)
-}
-
-func platformEnvironmentTokenKey(orgUUID string, envID string) string {
-	return orgUUID + ":" + envID
-}
-
-func readPlatformEnvironmentTokenCreateBody(r *http.Request) map[string]any {
-	if r.Body == nil {
-		return map[string]any{}
-	}
-	defer r.Body.Close()
-	var body map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		return map[string]any{}
-	}
-	return body
-}
-
-func platformEnvironmentTokenName(body map[string]any) string {
-	if raw, ok := body["name"].(string); ok {
-		if name := strings.TrimSpace(raw); name != "" {
-			return name
+func handleListPlatformEnvironmentTokens(store EnvironmentKeyStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := visibleOrgUUID(w, r); !ok {
+			return
 		}
+		if store == nil {
+			internalError(w, "environment token store unavailable")
+			return
+		}
+		principal, ok := auth.PrincipalFromContext(r.Context())
+		if !ok || principal.WorkspaceUUID == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+			return
+		}
+		envID := chi.URLParam(r, "environmentId")
+		if _, err := store.GetEnvironment(r.Context(), principal.WorkspaceUUID, envID); err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "environment not found"})
+				return
+			}
+			internalError(w, "failed to load environment")
+			return
+		}
+		keys, err := store.ListEnvironmentKeys(r.Context(), principal.WorkspaceUUID, envID)
+		if err != nil {
+			internalError(w, "failed to list environment tokens")
+			return
+		}
+		tokens := make([]platformEnvironmentToken, 0, len(keys))
+		for _, key := range keys {
+			expiresAt := key.CreatedAt.Add(time.Duration(platformEnvironmentTokenExpirySeconds) * time.Second)
+			var lastUsed *string
+			if key.LastUsedAt != nil {
+				formatted := formatJSISOString(*key.LastUsedAt)
+				lastUsed = &formatted
+			}
+			tokens = append(tokens, platformEnvironmentToken{
+				ID:         key.ExternalID,
+				Name:       key.ExternalID,
+				Status:     key.Status,
+				CreatedAt:  formatJSISOString(key.CreatedAt),
+				ExpiresAt:  formatJSISOString(expiresAt),
+				LastUsedAt: lastUsed,
+			})
+		}
+		writeJSON(w, http.StatusOK, platformEnvironmentTokenListResponse{
+			Data: tokens,
+			Pagination: platformEnvironmentTokenPagination{
+				Total:   len(tokens),
+				Limit:   100,
+				Offset:  0,
+				HasMore: false,
+			},
+		})
 	}
-	return "Environment key"
+}
+
+func handleCreatePlatformEnvironmentToken(store EnvironmentKeyStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := visibleOrgUUID(w, r); !ok {
+			return
+		}
+		if store == nil {
+			internalError(w, "environment token store unavailable")
+			return
+		}
+		principal, ok := auth.PrincipalFromContext(r.Context())
+		if !ok || principal.WorkspaceUUID == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+			return
+		}
+		envID := chi.URLParam(r, "environmentId")
+		env, err := store.GetEnvironment(r.Context(), principal.WorkspaceUUID, envID)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "environment not found"})
+				return
+			}
+			internalError(w, "failed to load environment")
+			return
+		}
+		if env.ArchivedAt != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "archived environment cannot issue tokens"})
+			return
+		}
+		externalID, err := ids.New("envkey_")
+		if err != nil {
+			internalError(w, "failed to create environment token")
+			return
+		}
+		accessToken, err := newPlatformEnvironmentAccessToken()
+		if err != nil {
+			internalError(w, "failed to create environment token")
+			return
+		}
+		keyRecord := db.EnvironmentKey{
+			ExternalID:            externalID,
+			OrganizationUUID:      env.OrganizationUUID,
+			WorkspaceUUID:         env.WorkspaceUUID,
+			EnvironmentUUID:       env.UUID,
+			EnvironmentExternalID: env.ExternalID,
+			Status:                "active",
+		}
+		if err := store.CreateEnvironmentKey(r.Context(), keyRecord, auth.HashAPIKey(accessToken)); err != nil {
+			internalError(w, "failed to persist environment token")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":           externalID,
+			"access_token": accessToken,
+			"expires_in":   platformEnvironmentTokenExpirySeconds,
+			"authorization_details": []map[string]any{
+				{
+					"type":           "ccr_env",
+					"actions":        []string{"poll", "list", "stats"},
+					"environment_id": env.ExternalID,
+				},
+			},
+		})
+	}
+}
+
+func handleRevokePlatformEnvironmentToken(store EnvironmentKeyStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := visibleOrgUUID(w, r); !ok {
+			return
+		}
+		if store == nil {
+			internalError(w, "environment token store unavailable")
+			return
+		}
+		principal, ok := auth.PrincipalFromContext(r.Context())
+		if !ok || principal.WorkspaceUUID == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
+			return
+		}
+		envID := chi.URLParam(r, "environmentId")
+		tokenID := chi.URLParam(r, "tokenId")
+		if err := store.RevokeEnvironmentKey(r.Context(), principal.WorkspaceUUID, envID, tokenID); err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]any{"error": "environment token not found"})
+				return
+			}
+			internalError(w, "failed to revoke environment token")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":             tokenID,
+			"environment_id": envID,
+			"status":         "revoked",
+		})
+	}
 }
 
 func newPlatformEnvironmentAccessToken() (string, error) {

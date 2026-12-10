@@ -132,6 +132,7 @@ function OrganizationMembersAdminPage({
   const [requestedWorkspaceId, setRequestedWorkspaceId] = useState(() =>
     routeSearch !== undefined ? readWorkspaceFilterFromSearch(routeSearch) : readWorkspaceFilterFromLocation(),
   );
+  const requestedWorkspaceRef = useRef(requestedWorkspaceId);
   const [workspaceMemberCount, setWorkspaceMemberCount] = useState<number | null>(null);
   const [memberSearch, setMemberSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
@@ -143,6 +144,7 @@ function OrganizationMembersAdminPage({
   const selectWorkspaceFilter = useCallback(
     (nextWorkspaceId: string) => {
       const normalized = nextWorkspaceId === 'all' ? '' : nextWorkspaceId;
+      requestedWorkspaceRef.current = normalized;
       setRequestedWorkspaceId(normalized);
       setMemberSearch('');
       setRoleFilter('all');
@@ -161,15 +163,14 @@ function OrganizationMembersAdminPage({
       return;
     }
     const nextFromRoute = readWorkspaceFilterFromSearch(routeSearch);
-    setRequestedWorkspaceId((current) => {
-      if (current === nextFromRoute) {
-        return current;
-      }
-      setMemberSearch('');
-      setRoleFilter('all');
-      setWorkspaceMemberCount(null);
-      return nextFromRoute;
-    });
+    if (nextFromRoute === requestedWorkspaceRef.current) {
+      return;
+    }
+    requestedWorkspaceRef.current = nextFromRoute;
+    setRequestedWorkspaceId(nextFromRoute);
+    setMemberSearch('');
+    setRoleFilter('all');
+    setWorkspaceMemberCount(null);
   }, [routeSearch]);
 
   useEffect(() => {
@@ -177,7 +178,9 @@ function OrganizationMembersAdminPage({
       return;
     }
     const handlePopState = () => {
-      setRequestedWorkspaceId(readWorkspaceFilterFromLocation());
+      const nextFromLocation = readWorkspaceFilterFromLocation();
+      requestedWorkspaceRef.current = nextFromLocation;
+      setRequestedWorkspaceId(nextFromLocation);
       setMemberSearch('');
       setRoleFilter('all');
       setWorkspaceMemberCount(null);

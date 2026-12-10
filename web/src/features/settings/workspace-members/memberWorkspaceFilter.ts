@@ -35,7 +35,8 @@ export function buildWorkspaceFilterHref(pathname: string, search: string, hash:
     params.delete('workspace');
   }
   const query = params.toString();
-  return `${pathname}${query ? `?${query}` : ''}${hash}`;
+  const normalizedHash = hash ? (hash.startsWith('#') ? hash : `#${hash}`) : '';
+  return `${pathname}${query ? `?${query}` : ''}${normalizedHash}`;
 }
 
 export function syncWorkspaceFilterInLocation(workspaceId: string) {

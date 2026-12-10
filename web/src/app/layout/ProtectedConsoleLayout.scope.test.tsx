@@ -13,6 +13,7 @@ import { I18nProvider } from '../../shared/i18n';
 import { OrganizationContext } from '../../shared/organizations/context';
 import { WorkspaceContext } from '../../shared/workspaces/context';
 import { defaultWorkspace } from '../../shared/workspaces/api';
+import { buildWorkspaceFilterHref } from '../../features/settings/workspace-members/memberWorkspaceFilter';
 import { ProtectedConsoleLayout } from './ProtectedConsoleLayout';
 
 const { act, cleanup, render, screen, waitFor } = await import('@testing-library/react');
@@ -78,7 +79,7 @@ for (const [status, message] of [
 }
 
 test('clears workspace query parameter on /settings/members across real Outlet key={orgUuid} remount when switching organizations', async () => {
-  resetTestDom('https://oma.duck.ai/settings/members?workspace=wrkspc_a');
+  resetTestDom('https://oma.duck.ai/settings/members?workspace=wrkspc_a#member-list');
   Object.assign(globalThis, { scrollTo: () => {} });
   let mounts = 0;
   function ProbePage() {
@@ -93,7 +94,7 @@ test('clears workspace query parameter on /settings/members across real Outlet k
   });
   const router = createRouter({
     routeTree: root.addChildren([membersRoute]),
-    history: createMemoryHistory({ initialEntries: ['/settings/members?workspace=wrkspc_a'] }),
+    history: createMemoryHistory({ initialEntries: ['/settings/members?workspace=wrkspc_a#member-list'] }),
   });
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
@@ -155,5 +156,16 @@ test('clears workspace query parameter on /settings/members across real Outlet k
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   await waitFor(() => expect(router.state.location.searchStr).toBe(''));
+  expect(router.state.location.pathname).toBe('/settings/members');
+  expect(router.state.location.hash).toBe('member-list');
   expect(mounts).toBeGreaterThan(initialMounts);
+  expect(buildWorkspaceFilterHref('/settings/members', '', 'member-list', 'wrkspc_prod')).toBe(
+    '/settings/members?workspace=wrkspc_prod#member-list',
+  );
+  expect(buildWorkspaceFilterHref('/settings/members', '?workspace=wrkspc_prod', 'member-list', '')).toBe(
+    '/settings/members#member-list',
+  );
+  expect(buildWorkspaceFilterHref('/settings/members', '', '#member-list', 'wrkspc_prod')).toBe(
+    '/settings/members?workspace=wrkspc_prod#member-list',
+  );
 });

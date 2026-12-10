@@ -32,8 +32,13 @@ export function ProtectedConsoleLayout() {
       if (params.has('workspace')) {
         params.delete('workspace');
         const query = params.toString();
+        const normalizedHash = location.hash
+          ? location.hash.startsWith('#')
+            ? location.hash
+            : `#${location.hash}`
+          : '';
         void navigate({
-          href: `${location.pathname}${query ? `?${query}` : ''}${location.hash}`,
+          href: `${location.pathname}${query ? `?${query}` : ''}${normalizedHash}`,
           replace: true,
         });
       }

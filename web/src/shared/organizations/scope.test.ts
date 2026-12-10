@@ -132,4 +132,31 @@ describe('组织与工作区偏好持久化', () => {
     window.localStorage.setItem('oma.organization.account', 'org-tab-2');
     expect(readPreference('account')).toBe('org-tab-1');
   });
+
+  test('storage 属性 getter 抛出 SecurityError 时安全回退不崩溃', () => {
+    resetTestDom('https://oma.duck.ai/');
+    window.localStorage.setItem('oma.organization.account', 'org-persisted');
+    const sessionDescriptor = Object.getOwnPropertyDescriptor(window, 'sessionStorage');
+    const localDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    try {
+      Object.defineProperty(window, 'sessionStorage', {
+        configurable: true,
+        get() {
+          throw new DOMException('Blocked', 'SecurityError');
+        },
+      });
+      expect(readPreference('account')).toBe('org-persisted');
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true,
+        get() {
+          throw new DOMException('Blocked', 'SecurityError');
+        },
+      });
+      expect(readPreference('account')).toBe('');
+      expect(readPreference('account', 'org-persisted')).toBe('');
+    } finally {
+      if (sessionDescriptor) Object.defineProperty(window, 'sessionStorage', sessionDescriptor);
+      if (localDescriptor) Object.defineProperty(window, 'localStorage', localDescriptor);
+    }
+  });
 });

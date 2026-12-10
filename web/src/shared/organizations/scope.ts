@@ -45,18 +45,18 @@ export function chooseWorkspace(workspaces: Workspace[], preferred: string) {
   );
 }
 
-function readStorageItem(storage: Storage, key: string) {
+function readStorageItem(kind: 'sessionStorage' | 'localStorage', key: string) {
   try {
-    return storage.getItem(key) ?? '';
+    return window[kind].getItem(key) ?? '';
   } catch {
     return '';
   }
 }
 
 export function readPreference(accountUuid: string, orgUuid?: string) {
-  if (orgUuid) return readStorageItem(window.localStorage, `oma.workspace.${accountUuid}.${orgUuid}`);
+  if (orgUuid) return readStorageItem('localStorage', `oma.workspace.${accountUuid}.${orgUuid}`);
   const key = `oma.organization.${accountUuid}`;
-  return readStorageItem(window.sessionStorage, key) || readStorageItem(window.localStorage, key);
+  return readStorageItem('sessionStorage', key) || readStorageItem('localStorage', key);
 }
 
 export function savePreference(accountUuid: string, orgUuid: string, workspaceId: string) {

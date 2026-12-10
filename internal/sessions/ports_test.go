@@ -31,7 +31,7 @@ func TestRetrievePortRouteRejectsBeforeLoadingSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enabled := sessionports.NewWithCodec(config.SessionPortsConfig{DomainSuffix: "preview.example.com", URLScheme: "https"}, 3001, codec)
+	enabled := sessionports.NewWithCodec(config.SessionPortsConfig{HostPattern: "*.preview.example.com", URLScheme: "https"}, 3001, codec)
 	for name, testCase := range map[string]struct {
 		settings   *sessionports.Settings
 		credential string

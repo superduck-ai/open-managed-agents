@@ -162,7 +162,7 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	ports := config.SessionPortsConfig{
-		DomainSuffix: "preview.example.com", URLScheme: "https", WakeTimeout: 200 * time.Millisecond,
+		HostPattern: "*.preview.example.com", URLScheme: "https", WakeTimeout: 200 * time.Millisecond,
 		ResponseIdleTimeout: time.Minute, MaxRequestBodyBytes: 16, StripCookieNames: []string{"sessionKey", "lastActiveOrg"},
 	}
 	settings := sessionports.NewWithCodec(ports, 3001, codec)

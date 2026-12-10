@@ -572,7 +572,7 @@ func TestEnvironmentManagerShellCommandExportsTunnelOnlyWhenSessionPortsEnabled(
 	if command := environmentManagerShellCommand("cse_disabled", cfg); strings.Contains(command, "TUNNEL_ENABLED") {
 		t.Fatalf("disabled session ports exported tunnel flag:\n%s", command)
 	}
-	cfg.SessionPorts.DomainSuffix = "preview.localhost"
+	cfg.SessionPorts.HostPattern = "*.preview.localhost"
 	command := environmentManagerShellCommand("cse_enabled", cfg)
 	if !strings.Contains(command, "\nexport TUNNEL_ENABLED=true\n") {
 		t.Fatalf("enabled session ports did not export tunnel flag:\n%s", command)

@@ -65,7 +65,7 @@ func startCluster(t *testing.T, limits porttunnel.Limits) *cluster {
 		t.Fatal(err)
 	}
 	ports := config.SessionPortsConfig{
-		DomainSuffix: "preview.localhost", URLScheme: "http", WakeTimeout: 2 * time.Second,
+		HostPattern: "*.preview.localhost", URLScheme: "http", WakeTimeout: 2 * time.Second,
 		ResponseIdleTimeout: 5 * time.Second, MaxRequestBodyBytes: 1 << 20, StripCookieNames: []string{"sessionKey"},
 	}
 	settings := sessionports.NewWithCodec(ports, 0, codec)

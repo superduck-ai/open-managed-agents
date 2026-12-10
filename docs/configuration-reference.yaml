@@ -332,13 +332,17 @@ sandbox_lifecycle:
   dry_run: true
   idle_timeout: 24h
 
-# External access to HTTP ports inside cloud Session sandboxes via
-# session port URLs {port}-{label}.{domain_suffix}, where {port}-{label} is one DNS label.
-# Empty domain_suffix disables the feature:
+# External access to HTTP ports inside cloud Session sandboxes via session port URLs.
+# host_pattern uses the ingress wildcard host syntax: a leading "*" followed by "." or "-"
+# and a lowercase DNS name. "*" becomes {port}-{label} (one DNS label), e.g.
+# "*.preview.example.com" -> 4000-<label>.preview.example.com,
+# "*-oma.example.com"     -> 4000-<label>-oma.example.com.
+# Copy the wildcard host from the ingress route; the console host must not match it.
+# Empty host_pattern disables the feature:
 # GET /v1/sessions/{id}/ports/{port} returns 404 and sandboxes do not receive TUNNEL_ENABLED.
-# domain_suffix must be a hostname separate from the console (local: preview.localhost).
+# Local development: "*.preview.localhost".
 session_ports:
-  domain_suffix: ""
+  host_pattern: ""
   # File holding 32 random bytes in base64. Required in prod; dev uses an
   # ephemeral key when empty. Rotating it invalidates every issued address.
   # Relative paths resolve against this config file's directory; ~ expands.

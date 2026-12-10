@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -20,7 +21,7 @@ func testSettings(t *testing.T, key byte, mutate func(*config.SessionPortsConfig
 	if err != nil {
 		t.Fatal(err)
 	}
-	ports := config.SessionPortsConfig{DomainSuffix: "preview.example.com", URLScheme: "https", BlockedPorts: []int{9229}}
+	ports := config.SessionPortsConfig{HostPattern: "*.preview.example.com", URLScheme: "https", BlockedPorts: []int{9229}}
 	if mutate != nil {
 		mutate(&ports)
 	}
@@ -131,7 +132,7 @@ func TestSettingsParseHostRejectsMalformedAddresses(t *testing.T) {
 
 func TestSettingsURLRoundTripsThroughHost(t *testing.T) {
 	settings := testSettings(t, 1, func(ports *config.SessionPortsConfig) {
-		ports.DomainSuffix = "preview.localhost"
+		ports.HostPattern = "*.preview.localhost"
 		ports.URLScheme = "http"
 		ports.URLPort = 38080
 	})
@@ -157,13 +158,53 @@ func TestSettingsURLRoundTripsThroughHost(t *testing.T) {
 	}
 }
 
+func TestSettingsDashHostPatternSharesAddressLabel(t *testing.T) {
+	settings := testSettings(t, 1, func(ports *config.SessionPortsConfig) {
+		ports.HostPattern = "*-oma.example.com"
+	})
+	label, _ := settings.codec.Encode(testSessionUUID, 4000)
+	for _, host := range []string{
+		"oma.example.com",
+		"metrics-oma.example.com",
+		"-oma.example.com",
+		"4000-" + label + ".oma.example.com",
+		"a.4000-" + label + "-oma.example.com",
+		"4000-" + label + "-oma.example.net",
+	} {
+		if _, err := settings.ParseHost(host); err == nil {
+			t.Fatalf("ParseHost(%q) accepted", host)
+		}
+	}
+	if settings.MatchesHost("oma.example.com") || settings.MatchesHost("-oma.example.com") {
+		t.Fatal("console host matched the port gateway")
+	}
+	got, err := settings.URL(testSessionUUID, 4000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "https://4000-" + label + "-oma.example.com/"
+	if got != want {
+		t.Fatalf("URL = %q, want %q", got, want)
+	}
+	address, err := settings.ParseHost("4000-" + label + "-OMA.example.com.")
+	if err != nil || address.Port != 4000 || address.SessionUUID != testSessionUUID {
+		t.Fatalf("ParseHost = %+v, %v", address, err)
+	}
+}
+
+func TestLongestAddressLabelMatchesConfigLimit(t *testing.T) {
+	if got := len(strconv.Itoa(65535)+"-") + LabelLength; got != config.SessionPortAddressMaxLength {
+		t.Fatalf("longest address label = %d, config limit = %d", got, config.SessionPortAddressMaxLength)
+	}
+}
+
 func TestNewLoadsLabelKeyFile(t *testing.T) {
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "bad")
 	if err := os.WriteFile(bad, []byte("c2hvcnQ="), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg := config.Config{SessionPorts: config.SessionPortsConfig{DomainSuffix: "preview.localhost", URLScheme: "https", LabelKeyFile: bad}}
+	cfg := config.Config{SessionPorts: config.SessionPortsConfig{HostPattern: "*.preview.localhost", URLScheme: "https", LabelKeyFile: bad}}
 	if _, err := New(cfg, nil); err == nil {
 		t.Fatal("accepted short key file")
 	}
@@ -190,7 +231,7 @@ func TestNewLoadsLabelKeyFile(t *testing.T) {
 }
 
 func TestNewBlocksEffectiveSandboxMCPPortWhenUnset(t *testing.T) {
-	cfg := config.Config{SessionPorts: config.SessionPortsConfig{DomainSuffix: "preview.localhost", URLScheme: "http"}}
+	cfg := config.Config{SessionPorts: config.SessionPortsConfig{HostPattern: "*.preview.localhost", URLScheme: "http"}}
 	settings, err := New(cfg, nil)
 	if err != nil {
 		t.Fatal(err)

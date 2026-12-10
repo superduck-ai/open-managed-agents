@@ -28,7 +28,10 @@ function renderPreset() {
         isPending={false}
         onClose={() => {}}
         onSubmit={save}
-        onDiscoverModels={async () => ['second', 'first']}
+        onDiscoverModels={async () => [
+          { id: 'second', context_window: 200000, max_output_tokens: 32768, input_modalities: ['text', 'image'] },
+          { id: 'first' },
+        ]}
         presetCatalog={catalog}
         onReloadPresets={() => {}}
       />
@@ -43,7 +46,7 @@ async function selectGateway() {
   fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'test-key' } });
 }
 
-test('loads empty supplier models, selects fetched models, saves only the connection', async () => {
+test('saves discovered capabilities and preserves the user edit', async () => {
   const calls = renderPreset();
   expect(screen.getByRole('combobox', { name: 'Model supplier' }).textContent).toContain('Select a supplier');
   await selectGateway();
@@ -62,6 +65,8 @@ test('loads empty supplier models, selects fetched models, saves only the connec
   expect(screen.getByLabelText('Model ID 1')).toHaveProperty('value', 'second');
   fireEvent.change(screen.getByLabelText('Display name 1'), { target: { value: 'Second model' } });
   fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
+  expect(screen.getByLabelText('Context window 1')).toHaveProperty('value', '200000');
+  expect(screen.getByLabelText('Maximum output tokens 1')).toHaveProperty('value', '32768');
   fireEvent.change(screen.getByLabelText('Context window 1'), { target: { value: '128K' } });
   expect(screen.queryByRole('button', { name: 'Move model down 1' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
@@ -72,6 +77,8 @@ test('loads empty supplier models, selects fetched models, saves only the connec
     id: 'second',
     name: 'Second model',
     context_window: 128000,
+    max_output_tokens: 32768,
+    input_modalities: ['text', 'image'],
   });
 });
 

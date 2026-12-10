@@ -417,6 +417,8 @@ Brain mounts the pinned `@deepseek-ai/dsh-token-meter`, `dsh-compaction-basic`, 
 
 The native engine checks pressure before each step. Its defaults are `thresholdRatio=0.8`, `headroomTokens=65536`, `retainRatio=0.16`, `compactionRetries=1` and `maxOverflowRetries=1`. Given adapter capacity `W` and the effective request output reservation `O`, the trigger is `floor(min(0.8*W, W-O-65536))`; the retained-tail budget is `floor((W-O)*0.16)`. The native selector preserves valid message/tool pairing and indivisible units, so the actual retained size can exceed that budget. Pressure first invokes the optional model-free pruner, which uses the native 8192-character threshold and 4096/1024-character excerpts across tool names. If pressure remains, the engine summarizes a balanced old span. Provider-confirmed `CONTEXT_WINDOW_EXCEEDED` bypasses the normal pressure threshold and attempts bounded recovery. A successful response or idle transition resets its overflow retry sequence.
 
+Brain 复用原生压缩预算校验，在模型声明的输出上限内选择可用的最大自动生成预算。模型目录保留原始能力值。每轮会话按当前模型重新绑定预算，直接调用适配器时显式请求预算仍优先。上下文窗口连 1 token 的输出都无法满足原生压缩策略时，继续使用配置中的预算和现有压缩告警。
+
 ```mermaid
 flowchart TD
     Step[Agent pre-step] --> Meter[Token-meter pressure check]

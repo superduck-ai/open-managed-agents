@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/channel"
@@ -331,5 +333,70 @@ func TestFormatInteractiveCardContentHandlesUserDSLAndRawFallback(t *testing.T) 
 	gotFallback := formatInteractiveCardContent(buttonOnly)
 	if !strings.Contains(gotFallback, "<interactive_card>") || !strings.Contains(gotFallback, `"button"`) {
 		t.Fatalf("expected raw interactive_card fallback, got: %s", gotFallback)
+	}
+}
+
+func TestMergeForwardChildBodyReplacesWholeMentionTokens(t *testing.T) {
+	body := `{"text":"@_user_1 和 @_user_10 都在"}`
+	item := &larkim.Message{
+		MsgType:  new("text"),
+		Body:     &larkim.MessageBody{Content: new(body)},
+		Mentions: []*larkim.Mention{{Key: new("@_user_1"), Name: new("甲")}, {Key: new("@_user_10"), Name: new("癸")}},
+	}
+	if got := formatMergeForwardChildBody("text", item); got != "@甲 和 @癸 都在" {
+		t.Fatalf("mention tokens must be replaced as whole tokens, got: %q", got)
+	}
+}
+
+func TestMergeForwardChildBodyKeepsAttachmentZoneFileNames(t *testing.T) {
+	cases := map[string]string{
+		"attachment zone only": `{"content":[],"files":[{"file_key":"file_1","file_name":"data.csv"}]}`,
+		"with title":           `{"title":"验收","content":[],"files":[{"file_key":"file_1","file_name":"data.csv"}]}`,
+		"inline duplicate":     `{"content":[[{"tag":"media","file_key":"file_1"}]],"files":[{"file_key":"file_1","file_name":"data.csv"}]}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			item := &larkim.Message{MsgType: new("post"), Body: &larkim.MessageBody{Content: new(body)}}
+			got := formatMergeForwardChildBody("post", item)
+			if strings.Count(got, "[文件: data.csv]") != 1 {
+				t.Fatalf("expected exactly one file placeholder, got: %q", got)
+			}
+			if strings.Contains(got, "[rich text message]") {
+				t.Fatalf("attachment-only post must not leak the sdk placeholder, got: %q", got)
+			}
+		})
+	}
+}
+
+func TestFormatInteractiveCardContentIncludesLegacyActionText(t *testing.T) {
+	card := `{"header":{"title":{"tag":"plain_text","content":"组织邀请"}},"elements":[{"tag":"action","actions":[{"tag":"button","text":{"tag":"plain_text","content":"查看邀请"}}]}]}`
+	got := formatInteractiveCardContent(card)
+	if !strings.Contains(got, "组织邀请") || !strings.Contains(got, "查看邀请") {
+		t.Fatalf("legacy card action text missing, got: %q", got)
+	}
+}
+
+func TestFormatInteractiveCardContentTruncatesOnRuneBoundary(t *testing.T) {
+	raw := `{"elements":[{"tag":"note","value":"` + strings.Repeat("中", 3000) + `"}]}`
+	if utf8.ValidString(raw[:maxMergeForwardCardRawBytes]) {
+		raw = `{"elements": [{"tag":"note","value":"` + strings.Repeat("中", 3000) + `"}]}`
+	}
+	if utf8.ValidString(raw[:maxMergeForwardCardRawBytes]) {
+		t.Fatal("test card must be cut inside a rune")
+	}
+	got := formatInteractiveCardContent(raw)
+	if !utf8.ValidString(got) || !strings.HasSuffix(got, "...\n</interactive_card>") || !strings.Contains(got, "中") {
+		t.Fatalf("truncated card must stay valid UTF-8, got: %q", got)
+	}
+}
+
+func TestMergeForwardFetchErrorDropsRawResponseBody(t *testing.T) {
+	adapter := newTestFeishuAdapter(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("SECRET-RESPONSE-BODY"))
+	}, nil)
+	_, err := adapter.fetchMergeForwardItems(t.Context(), "om_secret")
+	if !errors.Is(err, errMergeForwardFetchFailed) || strings.Contains(err.Error(), "SECRET-RESPONSE-BODY") {
+		t.Fatalf("fetch error must stay classifiable without raw response body, got: %v", err)
 	}
 }

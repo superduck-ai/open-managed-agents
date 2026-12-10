@@ -100,13 +100,13 @@ func (f *Adapter) fetchMergeForwardItems(ctx context.Context, messageID string) 
 			WithSenderName(true).
 			Build())
 		if err != nil {
-			lastErr = fmt.Errorf("获取飞书合并转发消息失败: %w", err)
+			lastErr = errMergeForwardFetchFailed
 			continue
 		}
 		if response.Success() && response.Data != nil {
 			return response.Data.Items, nil
 		}
-		lastErr = fmt.Errorf("获取飞书合并转发消息失败: %d %s", response.Code, response.Msg)
+		lastErr = fmt.Errorf("%w: code=%d msg=%s", errMergeForwardFetchFailed, response.Code, response.Msg)
 		if response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != 429 {
 			return nil, lastErr
 		}
@@ -303,15 +303,18 @@ func formatMergeForwardChildBody(msgType string, item *larkim.Message) string {
 	} else {
 		text, resources = normalize.ParseContent(msgType, rawBody)
 	}
-	for _, mention := range item.Mentions {
-		if mention == nil {
-			continue
-		}
-		key := larkcore.StringValue(mention.Key)
-		name := larkcore.StringValue(mention.Name)
-		if key != "" && name != "" {
-			text = strings.ReplaceAll(text, key, "@"+name)
-		}
+	mentions := slices.DeleteFunc(slices.Clone(item.Mentions), func(mention *larkim.Mention) bool {
+		return mention == nil || larkcore.StringValue(mention.Key) == "" || larkcore.StringValue(mention.Name) == ""
+	})
+	slices.SortStableFunc(mentions, func(a, b *larkim.Mention) int {
+		return len(larkcore.StringValue(b.Key)) - len(larkcore.StringValue(a.Key))
+	})
+	replacerArgs := make([]string, 0, len(mentions)*2)
+	for _, mention := range mentions {
+		replacerArgs = append(replacerArgs, larkcore.StringValue(mention.Key), "@"+larkcore.StringValue(mention.Name))
+	}
+	if len(replacerArgs) > 0 {
+		text = strings.NewReplacer(replacerArgs...).Replace(text)
 	}
 	for _, resource := range resources {
 		switch resource.Type {
@@ -322,7 +325,11 @@ func formatMergeForwardChildBody(msgType string, item *larkim.Message) string {
 			if resource.FileName != "" {
 				label = "[文件: " + resource.FileName + "]"
 			}
-			text = replaceFilePlaceholder(text, resource, label)
+			if replaced := replaceFilePlaceholder(text, resource, label); replaced != text {
+				text = replaced
+				continue
+			}
+			text += "\n" + label
 		}
 	}
 	return strings.TrimSpace(text)
@@ -352,7 +359,7 @@ func formatInteractiveCardContent(rawBody string) string {
 		return strings.Join(parts, "\n")
 	}
 	if len(trimmed) > maxMergeForwardCardRawBytes {
-		trimmed = trimmed[:maxMergeForwardCardRawBytes] + "..."
+		trimmed = strings.ToValidUTF8(trimmed[:maxMergeForwardCardRawBytes], "") + "..."
 	}
 	return "<interactive_card>\n" + trimmed + "\n</interactive_card>"
 }
@@ -377,7 +384,7 @@ func collectCardText(node any, out *[]string) {
 				appendCardLine(content, out)
 			}
 		}
-		for _, key := range []string{"header", "body", "elements", "columns", "text", "fields"} {
+		for _, key := range []string{"header", "body", "elements", "columns", "text", "fields", "actions"} {
 			if child, ok := value[key]; ok {
 				collectCardText(child, out)
 			}

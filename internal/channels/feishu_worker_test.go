@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -443,8 +444,7 @@ func omaTestServer(t *testing.T, sendDelay time.Duration) (*httptest.Server, *at
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/events"):
 			_, _ = w.Write([]byte(`{"data":[{"id":"evt_user_1","type":"user.message"},{"id":"evt_1","type":"session.status_idle","stop_reason":{"type":"end_turn"}}]}`))
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events"):
-			body := make([]byte, r.ContentLength)
-			_, _ = r.Body.Read(body)
+			body, _ := io.ReadAll(r.Body)
 			recorder.record(string(body))
 			if sent.Add(1) == 1 {
 				time.Sleep(sendDelay)

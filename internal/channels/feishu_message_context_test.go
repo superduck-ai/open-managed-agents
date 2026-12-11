@@ -16,6 +16,8 @@ import (
 
 func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 	const card = `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"卡片正文"}]}}`
+	bigCard := strings.Repeat("卡片长正文", 5000)
+	bigQuote := strings.Repeat("引用长正文", 9000) + "结尾标记"
 	for _, tc := range []struct {
 		name, kind, content, chatType, parent, root, thread, lookup, response string
 		want, absent                                                          []string
@@ -35,7 +37,12 @@ func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 		{
 			name: "先读卡片事件的原始DSL", kind: "interactive",
 			content: `{"elements":[[{"tag":"text","text":"升级客户端"}]],"user_dsl":"{\"schema\":\"2.0\",\"body\":{\"elements\":[{\"tag\":\"markdown\",\"content\":\"卡片正文\"}]}}"}`,
-			want:    []string{"飞书交互卡片", "卡片正文"}, absent: []string{"升级客户端", "[interactive card]"},
+			want:    []string{"飞书交互卡片", "卡片正文"}, absent: []string{"升级客户端", "[interactive card]", `"schema":`, `"tag":`},
+		},
+		{
+			name: "卡片事件正文超限本地截断不回查", kind: "interactive",
+			content: `{"user_dsl":"{\"schema\":\"2.0\",\"body\":{\"elements\":[{\"tag\":\"markdown\",\"content\":\"` + bigCard + `\"}]}}"}`,
+			want:    []string{"飞书交互卡片", "[其余内容已省略]"}, absent: []string{`"schema":`, "暂时无法读取"},
 		},
 		{
 			name: "降级卡片按本条ID回查", kind: "interactive", content: `{"title":"升级客户端"}`, lookup: "om_current",
@@ -63,6 +70,13 @@ func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 			parent: "om_quote", root: "om_quote", lookup: "om_quote",
 			response: `{"code":0,"data":{"items":[{"message_id":"om_quote","chat_id":"oc_context","msg_type":"text","body":{"content":"{\"text\":\"主区引用正文\"}"}}]}}`,
 			want:     []string{"主区引用正文", "追问"},
+		},
+		{
+			name: "引用正文超限截断并标记省略", kind: "text", content: `{"text":"继续"}`,
+			parent: "om_quote", lookup: "om_quote",
+			response: `{"code":0,"data":{"items":[{"message_id":"om_quote","chat_id":"oc_context","msg_type":"text","body":{"content":` + strconv.Quote(`{"text":"`+bigQuote+`"}`) + `}}]}}`,
+			want:     []string{"飞书引用原文", "[其余内容已省略]"},
+			absent:   []string{"结尾标记"},
 		},
 		{
 			name: "普通话题续聊不反复附上根消息", kind: "text", content: `{"text":"继续"}`,

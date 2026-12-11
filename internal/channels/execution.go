@@ -18,7 +18,7 @@ func (w *channelWorker) handleMessage(ctx context.Context, msg *channelMessage, 
 		msg.ThreadReplyTo = msg.MessageID
 	}
 	text := msg.Content
-	if text == "" && len(msg.Resources) == 0 && msg.QuoteID == "" && msg.RawContentType != "interactive" && (msg.Input == nil || msg.Input.State != "accepted") {
+	if text == "" && len(msg.Resources) == 0 && msg.QuoteID == "" && (msg.Input == nil || msg.Input.State != "accepted") {
 		if err := w.replyText(ctx, msg, "请发送文本、图片或文件。"); err != nil {
 			return err
 		}

@@ -2,8 +2,7 @@ package feishu
 
 import (
 	"context"
-	"encoding/json/jsontext"
-	"encoding/json/v2"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -18,8 +17,8 @@ func (f *Adapter) MessageContext(ctx context.Context, msg *contracts.Message) st
 	var parts []string
 	if msg.RawContentType == "interactive" {
 		const label = "飞书交互卡片"
-		if msg.CardContent != "" && len(msg.CardContent) <= messageContextLimit {
-			parts = append(parts, label+"：\n"+msg.CardContent)
+		if msg.CardContent != "" {
+			parts = append(parts, label+"：\n"+truncateMessageContext(msg.CardContent))
 		} else {
 			parts = append(parts, f.readMessageContext(ctx, msg.ChatID, msg.MessageID, label))
 		}
@@ -48,12 +47,16 @@ func (f *Adapter) readMessageContext(ctx context.Context, chatID, messageID, lab
 		if err != nil || body == "" {
 			break
 		}
-		if len(body) > messageContextLimit {
-			body = strings.ToValidUTF8(body[:messageContextLimit], "") + "\n[其余内容已省略]"
-		}
-		return label + "：\n" + body
+		return label + "：\n" + truncateMessageContext(body)
 	}
 	return label + "：原消息不可读。"
+}
+
+func truncateMessageContext(body string) string {
+	if len(body) <= messageContextLimit {
+		return body
+	}
+	return strings.ToValidUTF8(body[:messageContextLimit], "") + "\n[其余内容已省略]"
 }
 
 func (f *Adapter) referenceBody(ctx context.Context, item *larkim.Message, items []*larkim.Message) (string, error) {
@@ -62,30 +65,18 @@ func (f *Adapter) referenceBody(ctx context.Context, item *larkim.Message, items
 	case kind == "merge_forward":
 		return formatMergeForwardTree(ctx, larkcore.StringValue(item.MessageId), items, f.fetchMessageItems)
 	case kind == "interactive" && item.Body != nil:
-		raw := larkcore.StringValue(item.Body.Content)
-		if dsl := cardUserDSL(raw); dsl != "" {
-			return dsl, nil
-		}
-		card := jsontext.Value(raw)
-		if card.Kind() == '{' && card.Compact(jsontext.EscapeForHTML(true)) == nil {
-			return string(card), nil
-		}
-		return "", nil
+		return formatInteractiveCardContent(larkcore.StringValue(item.Body.Content)), nil
 	default:
 		return formatMergeForwardChildBody(kind, item), nil
 	}
 }
 
-func cardUserDSL(raw string) string {
+func cardUserText(raw string) string {
 	var card struct {
 		UserDSL string `json:"user_dsl"`
 	}
-	if json.Unmarshal([]byte(raw), &card) != nil {
+	if json.Unmarshal([]byte(raw), &card) != nil || strings.TrimSpace(card.UserDSL) == "" {
 		return ""
 	}
-	dsl := jsontext.Value(card.UserDSL)
-	if dsl.Kind() != '{' || dsl.Compact(jsontext.EscapeForHTML(true)) != nil {
-		return ""
-	}
-	return string(dsl)
+	return formatInteractiveCardContent(card.UserDSL)
 }

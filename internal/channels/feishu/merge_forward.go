@@ -1,8 +1,11 @@
 package feishu
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"slices"
 	"strconv"
@@ -22,7 +25,7 @@ const (
 	maxMergeForwardCardRawBytes = 8192
 )
 
-var mergeForwardRetryDelays = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+var messageLookupRetryDelays = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
 
 func parsePostContent(rawContent, fallbackContent string, existing []channeltypes.Resource) (string, []channeltypes.Resource, error) {
 	var body struct {
@@ -68,11 +71,11 @@ func parsePostContent(rawContent, fallbackContent string, existing []channeltype
 }
 
 func (f *Adapter) expandMergeForward(ctx context.Context, message *contracts.Message) error {
-	items, err := f.fetchMergeForwardItems(ctx, message.MessageID)
+	items, err := f.fetchMessageItems(ctx, message.MessageID)
 	if err != nil {
 		return err
 	}
-	content, err := formatMergeForwardTree(ctx, message.MessageID, items, f.fetchMergeForwardItems)
+	content, err := formatMergeForwardTree(ctx, message.MessageID, items, f.fetchMessageItems)
 	if err != nil {
 		return err
 	}
@@ -81,11 +84,11 @@ func (f *Adapter) expandMergeForward(ctx context.Context, message *contracts.Mes
 	return nil
 }
 
-func (f *Adapter) fetchMergeForwardItems(ctx context.Context, messageID string) ([]*larkim.Message, error) {
+func (f *Adapter) fetchMessageItems(ctx context.Context, messageID string) ([]*larkim.Message, error) {
 	var lastErr error
-	for attempt := 0; attempt <= len(mergeForwardRetryDelays); attempt++ {
+	for attempt := 0; attempt <= len(messageLookupRetryDelays); attempt++ {
 		if attempt > 0 {
-			timer := time.NewTimer(mergeForwardRetryDelays[attempt-1])
+			timer := time.NewTimer(messageLookupRetryDelays[attempt-1])
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -100,13 +103,13 @@ func (f *Adapter) fetchMergeForwardItems(ctx context.Context, messageID string) 
 			WithSenderName(true).
 			Build())
 		if err != nil {
-			lastErr = errMergeForwardFetchFailed
+			lastErr = errMessageLookupFailed
 			continue
 		}
 		if response.Success() && response.Data != nil {
 			return response.Data.Items, nil
 		}
-		lastErr = fmt.Errorf("%w: code=%d msg=%s", errMergeForwardFetchFailed, response.Code, response.Msg)
+		lastErr = fmt.Errorf("%w: code=%d msg=%s", errMessageLookupFailed, response.Code, response.Msg)
 		if response.StatusCode >= 400 && response.StatusCode < 500 && response.StatusCode != 429 {
 			return nil, lastErr
 		}
@@ -287,7 +290,7 @@ func formatMergeForwardChildBody(msgType string, item *larkim.Message) string {
 		rawBody = larkcore.StringValue(item.Body.Content)
 	}
 	if msgType == "interactive" {
-		return formatInteractiveCardContent(rawBody)
+		return cmp.Or(formatInteractiveCardContent(rawBody), "[interactive card]")
 	}
 	var (
 		text      string
@@ -335,60 +338,109 @@ func formatMergeForwardChildBody(msgType string, item *larkim.Message) string {
 	return strings.TrimSpace(text)
 }
 
+type interactiveCardNode struct {
+	Tag      string         `json:"tag"`
+	Title    jsontext.Value `json:"title"`
+	Content  jsontext.Value `json:"content"`
+	Header   jsontext.Value `json:"header"`
+	Body     jsontext.Value `json:"body"`
+	Elements jsontext.Value `json:"elements"`
+	Columns  jsontext.Value `json:"columns"`
+	Text     jsontext.Value `json:"text"`
+	Fields   jsontext.Value `json:"fields"`
+	Actions  jsontext.Value `json:"actions"`
+}
+
 func formatInteractiveCardContent(rawBody string) string {
-	trimmed := strings.TrimSpace(rawBody)
-	if trimmed == "" {
-		return "[interactive card]"
+	card := jsontext.Value(strings.TrimSpace(rawBody))
+	if !card.IsValid() {
+		return ""
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return "[interactive card]"
+	var envelope struct {
+		UserDSL string `json:"user_dsl"`
 	}
-	if root, ok := parsed.(map[string]any); ok {
-		if userDSL, ok := root["user_dsl"].(string); ok && strings.TrimSpace(userDSL) != "" {
-			var dsl any
-			if err := json.Unmarshal([]byte(userDSL), &dsl); err == nil {
-				parsed = dsl
-				trimmed = strings.TrimSpace(userDSL)
-			}
+	if jsonv2.Unmarshal(card, &envelope) == nil {
+		if dsl := jsontext.Value(strings.TrimSpace(envelope.UserDSL)); dsl.Kind() == '{' && dsl.IsValid() {
+			card = dsl
 		}
 	}
 	var parts []string
-	collectCardText(parsed, &parts)
+	collectCardText(card, &parts)
 	if len(parts) > 0 {
 		return strings.Join(parts, "\n")
 	}
+	trimmed := string(card)
 	if len(trimmed) > maxMergeForwardCardRawBytes {
 		trimmed = strings.ToValidUTF8(trimmed[:maxMergeForwardCardRawBytes], "") + "..."
 	}
 	return "<interactive_card>\n" + trimmed + "\n</interactive_card>"
 }
 
-func collectCardText(node any, out *[]string) {
-	switch value := node.(type) {
-	case []any:
-		for _, child := range value {
+func collectCardText(raw jsontext.Value, out *[]string) {
+	switch raw.Kind() {
+	case '[':
+		var children []jsontext.Value
+		_ = jsonv2.Unmarshal(raw, &children)
+		for _, child := range children {
 			collectCardText(child, out)
 		}
-	case map[string]any:
-		if title, ok := value["title"]; ok {
-			if text, ok := title.(string); ok {
-				appendCardLine(text, out)
-			} else {
-				collectCardText(title, out)
-			}
+	case '{':
+		var node interactiveCardNode
+		if err := jsonv2.Unmarshal(raw, &node); err != nil {
+			return
 		}
-		tag, _ := value["tag"].(string)
-		if tag == "plain_text" || tag == "lark_md" || tag == "markdown" {
-			if content, ok := value["content"].(string); ok {
-				appendCardLine(content, out)
-			}
+		if node.Tag == "table" {
+			collectCardTable(raw, out)
+			return
 		}
-		for _, key := range []string{"header", "body", "elements", "columns", "text", "fields", "actions"} {
-			if child, ok := value[key]; ok {
-				collectCardText(child, out)
-			}
+		if node.Title.Kind() == '"' {
+			var title string
+			_ = jsonv2.Unmarshal(node.Title, &title)
+			appendCardLine(title, out)
+		} else {
+			collectCardText(node.Title, out)
 		}
+		if node.Tag == "plain_text" || node.Tag == "lark_md" || node.Tag == "markdown" {
+			var content string
+			_ = jsonv2.Unmarshal(node.Content, &content)
+			appendCardLine(content, out)
+		}
+		for _, child := range []jsontext.Value{node.Header, node.Body, node.Elements, node.Columns, node.Text, node.Fields, node.Actions} {
+			collectCardText(child, out)
+		}
+	}
+}
+
+func collectCardTable(raw jsontext.Value, out *[]string) {
+	var table struct {
+		Columns []struct {
+			Name        string `json:"name"`
+			DisplayName string `json:"display_name"`
+		} `json:"columns"`
+		Rows []map[string]jsontext.Value `json:"rows"`
+	}
+	if err := jsonv2.Unmarshal(raw, &table); err != nil || len(table.Columns) == 0 {
+		return
+	}
+	for _, column := range table.Columns {
+		*out = append(*out, cmp.Or(strings.TrimSpace(column.DisplayName), column.Name))
+	}
+	for _, row := range table.Rows {
+		values := make([]string, 0, len(table.Columns))
+		for _, column := range table.Columns {
+			cell := row[column.Name]
+			var text string
+			switch cell.Kind() {
+			case '"':
+				_ = jsonv2.Unmarshal(cell, &text)
+			case 0, 'n':
+			default:
+				_ = cell.Compact()
+				text = string(cell)
+			}
+			values = append(values, strings.TrimSpace(text))
+		}
+		*out = append(*out, strings.Join(values, " | "))
 	}
 }
 

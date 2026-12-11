@@ -1,8 +1,11 @@
 package feishu
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"slices"
 	"strconv"
@@ -287,7 +290,7 @@ func formatMergeForwardChildBody(msgType string, item *larkim.Message) string {
 		rawBody = larkcore.StringValue(item.Body.Content)
 	}
 	if msgType == "interactive" {
-		return formatInteractiveCardContent(rawBody)
+		return cmp.Or(formatInteractiveCardContent(rawBody), "[interactive card]")
 	}
 	var (
 		text      string
@@ -335,94 +338,109 @@ func formatMergeForwardChildBody(msgType string, item *larkim.Message) string {
 	return strings.TrimSpace(text)
 }
 
+type interactiveCardNode struct {
+	Tag      string         `json:"tag"`
+	Title    jsontext.Value `json:"title"`
+	Content  jsontext.Value `json:"content"`
+	Header   jsontext.Value `json:"header"`
+	Body     jsontext.Value `json:"body"`
+	Elements jsontext.Value `json:"elements"`
+	Columns  jsontext.Value `json:"columns"`
+	Text     jsontext.Value `json:"text"`
+	Fields   jsontext.Value `json:"fields"`
+	Actions  jsontext.Value `json:"actions"`
+}
+
 func formatInteractiveCardContent(rawBody string) string {
-	trimmed := strings.TrimSpace(rawBody)
-	if trimmed == "" {
-		return "[interactive card]"
+	card := jsontext.Value(strings.TrimSpace(rawBody))
+	if !card.IsValid() {
+		return ""
 	}
-	var parsed any
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return "[interactive card]"
+	var envelope struct {
+		UserDSL string `json:"user_dsl"`
 	}
-	if root, ok := parsed.(map[string]any); ok {
-		if userDSL, ok := root["user_dsl"].(string); ok && strings.TrimSpace(userDSL) != "" {
-			var dsl any
-			if err := json.Unmarshal([]byte(userDSL), &dsl); err == nil {
-				parsed = dsl
-				trimmed = strings.TrimSpace(userDSL)
-			}
+	if jsonv2.Unmarshal(card, &envelope) == nil {
+		if dsl := jsontext.Value(strings.TrimSpace(envelope.UserDSL)); dsl.Kind() == '{' && dsl.IsValid() {
+			card = dsl
 		}
 	}
 	var parts []string
-	collectCardText(parsed, &parts)
+	collectCardText(card, &parts)
 	if len(parts) > 0 {
 		return strings.Join(parts, "\n")
 	}
+	trimmed := string(card)
 	if len(trimmed) > maxMergeForwardCardRawBytes {
 		trimmed = strings.ToValidUTF8(trimmed[:maxMergeForwardCardRawBytes], "") + "..."
 	}
 	return "<interactive_card>\n" + trimmed + "\n</interactive_card>"
 }
 
-func collectCardText(node any, out *[]string) {
-	switch value := node.(type) {
-	case []any:
-		for _, child := range value {
+func collectCardText(raw jsontext.Value, out *[]string) {
+	switch raw.Kind() {
+	case '[':
+		var children []jsontext.Value
+		_ = jsonv2.Unmarshal(raw, &children)
+		for _, child := range children {
 			collectCardText(child, out)
 		}
-	case map[string]any:
-		if tag, _ := value["tag"].(string); tag == "table" {
-			collectCardTable(value, out)
+	case '{':
+		var node interactiveCardNode
+		if err := jsonv2.Unmarshal(raw, &node); err != nil {
 			return
 		}
-		if title, ok := value["title"]; ok {
-			if text, ok := title.(string); ok {
-				appendCardLine(text, out)
-			} else {
-				collectCardText(title, out)
-			}
+		if node.Tag == "table" {
+			collectCardTable(raw, out)
+			return
 		}
-		tag, _ := value["tag"].(string)
-		if tag == "plain_text" || tag == "lark_md" || tag == "markdown" {
-			if content, ok := value["content"].(string); ok {
-				appendCardLine(content, out)
-			}
+		if node.Title.Kind() == '"' {
+			var title string
+			_ = jsonv2.Unmarshal(node.Title, &title)
+			appendCardLine(title, out)
+		} else {
+			collectCardText(node.Title, out)
 		}
-		for _, key := range []string{"header", "body", "elements", "columns", "text", "fields", "actions"} {
-			if child, ok := value[key]; ok {
-				collectCardText(child, out)
-			}
+		if node.Tag == "plain_text" || node.Tag == "lark_md" || node.Tag == "markdown" {
+			var content string
+			_ = jsonv2.Unmarshal(node.Content, &content)
+			appendCardLine(content, out)
+		}
+		for _, child := range []jsontext.Value{node.Header, node.Body, node.Elements, node.Columns, node.Text, node.Fields, node.Actions} {
+			collectCardText(child, out)
 		}
 	}
 }
 
-func collectCardTable(table map[string]any, out *[]string) {
-	columns, _ := table["columns"].([]any)
-	names := make([]string, 0, len(columns))
-	for _, column := range columns {
-		entry, ok := column.(map[string]any)
-		if !ok {
-			continue
-		}
-		if label, ok := entry["display_name"].(string); ok {
-			appendCardLine(label, out)
-		}
-		if name, ok := entry["name"].(string); ok {
-			names = append(names, name)
-		}
+func collectCardTable(raw jsontext.Value, out *[]string) {
+	var table struct {
+		Columns []struct {
+			Name        string `json:"name"`
+			DisplayName string `json:"display_name"`
+		} `json:"columns"`
+		Rows []map[string]jsontext.Value `json:"rows"`
 	}
-	rows, _ := table["rows"].([]any)
-	for _, row := range rows {
-		cells, ok := row.(map[string]any)
-		if !ok {
-			continue
+	if err := jsonv2.Unmarshal(raw, &table); err != nil || len(table.Columns) == 0 {
+		return
+	}
+	for _, column := range table.Columns {
+		*out = append(*out, cmp.Or(strings.TrimSpace(column.DisplayName), column.Name))
+	}
+	for _, row := range table.Rows {
+		values := make([]string, 0, len(table.Columns))
+		for _, column := range table.Columns {
+			cell := row[column.Name]
+			var text string
+			switch cell.Kind() {
+			case '"':
+				_ = jsonv2.Unmarshal(cell, &text)
+			case 0, 'n':
+			default:
+				_ = cell.Compact()
+				text = string(cell)
+			}
+			values = append(values, strings.TrimSpace(text))
 		}
-		values := make([]string, 0, len(names))
-		for _, name := range names {
-			cell, _ := cells[name].(string)
-			values = append(values, strings.TrimSpace(cell))
-		}
-		appendCardLine(strings.Join(values, " | "), out)
+		*out = append(*out, strings.Join(values, " | "))
 	}
 }
 

@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"strings"
 	"time"
 
@@ -75,7 +76,7 @@ func cardUserText(raw string) string {
 	var card struct {
 		UserDSL string `json:"user_dsl"`
 	}
-	if json.Unmarshal([]byte(raw), &card) != nil || strings.TrimSpace(card.UserDSL) == "" {
+	if json.Unmarshal([]byte(raw), &card) != nil || jsontext.Value(card.UserDSL).Kind() != '{' {
 		return ""
 	}
 	return formatInteractiveCardContent(card.UserDSL)

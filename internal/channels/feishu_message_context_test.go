@@ -16,7 +16,7 @@ import (
 
 func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 	const card = `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"卡片正文"}]}}`
-	const tableCard = `{"schema":"2.0","header":{"title":{"tag":"plain_text","content":"入库单"}},"body":{"elements":[{"tag":"table","columns":[{"name":"item","display_name":"商品","data_type":"text"},{"name":"qty","display_name":"数量","data_type":"text"}],"rows":[{"item":"商品A","qty":"3"},{"item":"商品B","qty":"5"}]},{"tag":"markdown","content":"合计 8 件"}]}}`
+	const tableCard = `{"schema":"2.0","header":{"title":{"tag":"plain_text","content":"入库单"}},"body":{"elements":[{"tag":"table","columns":[{"name":"item","display_name":"商品","data_type":"text"},{"name":"qty","display_name":"数量","data_type":"number"},{"name":"state","display_name":"状态","data_type":"options"}],"rows":[{"item":"商品A","qty":3,"state":[{"text":"已入库","color":"green"}]},{"item":"商品B","qty":5},{"item":"商品B","qty":5}]},{"tag":"markdown","content":"合计 13 件"}]}}`
 	bigCard := strings.Repeat("卡片长正文", 5000)
 	bigQuote := strings.Repeat("引用长正文", 9000) + "结尾标记"
 	for _, tc := range []struct {
@@ -51,9 +51,14 @@ func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 			want:     []string{"飞书交互卡片", "卡片正文"}, absent: []string{"升级客户端", "[interactive card]"},
 		},
 		{
+			name: "损坏的卡片DSL按本条ID回查", kind: "interactive", content: `{"user_dsl":"{"}`, lookup: "om_current",
+			response: `{"code":0,"data":{"items":[{"message_id":"om_current","chat_id":"oc_context","msg_type":"interactive","body":{"content":` + strconv.Quote(card) + `}}]}}`,
+			want:     []string{"飞书交互卡片", "卡片正文"}, absent: []string{"[interactive card]"},
+		},
+		{
 			name: "卡片事件保留表格列名与行内容", kind: "interactive",
 			content: `{"user_dsl":` + strconv.Quote(tableCard) + `}`,
-			want:    []string{"入库单", "商品", "数量", "商品A | 3", "商品B | 5", "合计 8 件"},
+			want:    []string{"入库单", "商品", "数量", "状态", "商品A | 3", "已入库", `商品B | 5 | \n商品B | 5 |`, "合计 13 件"},
 		},
 		{
 			name: "引用卡片保留表格列名与行内容", kind: "text", content: `{"text":"表格里有什么"}`, parent: "om_quote", lookup: "om_quote",
@@ -62,8 +67,8 @@ func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 		},
 		{
 			name: "合并转发带上跨群子消息正文和层级", kind: "merge_forward", content: "Merged and Forwarded Message", lookup: "om_current",
-			response: `{"code":0,"data":{"items":[{"message_id":"om_current","chat_id":"oc_context","msg_type":"merge_forward"},{"message_id":"om_child","chat_id":"source","upper_message_id":"om_current","msg_type":"interactive","body":{"content":` + strconv.Quote(card) + `}},{"message_id":"om_text","chat_id":"source","upper_message_id":"om_current","msg_type":"text","body":{"content":"{\"text\":\"转发正文\"}"}}]}}`,
-			want:     []string{"forwarded_messages", "卡片正文", "转发正文"}, absent: []string{"Merged and Forwarded Message"},
+			response: `{"code":0,"data":{"items":[{"message_id":"om_current","chat_id":"oc_context","msg_type":"merge_forward"},{"message_id":"om_child","chat_id":"source","upper_message_id":"om_current","msg_type":"interactive","body":{"content":` + strconv.Quote(tableCard) + `}},{"message_id":"om_text","chat_id":"source","upper_message_id":"om_current","msg_type":"text","body":{"content":"{\"text\":\"转发正文\"}"}}]}}`,
+			want:     []string{"forwarded_messages", "入库单", "商品A | 3", "转发正文"}, absent: []string{"Merged and Forwarded Message"},
 		},
 		{
 			name: "引用合并转发沿用子消息展开", kind: "text", content: `{"text":"汇总这些消息"}`, parent: "om_quote", lookup: "om_quote",

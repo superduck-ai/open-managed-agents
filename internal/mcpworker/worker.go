@@ -19,6 +19,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpclient"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/tracecontext"
 	"github.com/superduck-ai/open-managed-agents/internal/tunnels"
 )
 
@@ -215,7 +216,7 @@ func (w *Worker) handleExecution(ctx context.Context, exec db.HarnessToolExecuti
 	}
 	defer watcher.Close()
 
-	inspection, err := w.database.InspectHarnessToolExecution(ctx, exec.Turn, exec.ToolUUID)
+	inspection, err := w.database.InspectHarnessToolExecution(ctx, exec.Turn, exec.ToolUUID, exec.DispatchAttempt)
 	if err != nil {
 		return codesessions.HarnessToolEventDecision{Retry: true, Delay: retryStartDelay}
 	}
@@ -389,11 +390,18 @@ func (w *Worker) callThroughProxy(ctx context.Context, item db.HarnessToolExecut
 	if base == nil {
 		base = http.DefaultTransport
 	}
+	var traceParent, traceState string
+	if item.TraceAnchor.TraceID != "" {
+		toolSpanID := tracecontext.SpanIDFromUUID(item.ToolUUID)
+		traceParent = tracecontext.Format(item.TraceAnchor.TraceID, toolSpanID, item.TraceAnchor.Sampled)
+		traceState = item.TraceAnchor.TraceState
+	}
 	return mcpclient.CallTool(ctx, &proxyRoundTripper{
 		base: base, proxyURL: parsedProxy, usesQueryTarget: parsedProxy.Query().Has("mcp_url"),
 		workerToken: w.workerToken, toolUUID: item.ToolUUID, threadExternalID: item.ThreadExternalID,
 	}, mcpclient.CallRequest{
 		ServerURL: target.ServerURL, Headers: target.Headers,
 		RemoteToolName: target.RemoteToolName, Arguments: target.Arguments,
+		TraceParent: traceParent, TraceState: traceState,
 	}, onDelta)
 }

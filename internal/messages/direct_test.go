@@ -83,7 +83,7 @@ func TestDirectExecutorObservesMessagesAndChatCompletionsWithoutHTTPGateway(t *t
 	_ = resp.Body.Close()
 
 	facts, ok := call.Facts()
-	if !ok || !call.Started() || facts.ErrorType != "" || facts.EndedAt.IsZero() {
+	if !ok || !call.Started() || facts.ErrorType != "" || facts.EndedAt.IsZero() || facts.StartedAt.IsZero() || facts.FirstTokenAt.IsZero() || facts.FirstTokenAt.Before(facts.StartedAt) || facts.EndedAt.Before(facts.FirstTokenAt) {
 		t.Fatalf("messages facts=%+v ok=%v started=%v", facts, ok, call.Started())
 	}
 	if startedModel != "default/claude" || sawModel != "upstream-real-model" || sawAPIKey != "sk-real-upstream" || facts.UpstreamRequestID != "req_msg_1" {
@@ -106,7 +106,7 @@ func TestDirectExecutorObservesMessagesAndChatCompletionsWithoutHTTPGateway(t *t
 	_ = chatResp.Body.Close()
 
 	chatFacts, ok := chatCall.Facts()
-	if !ok || chatFacts.ErrorType != "" || chatFacts.UpstreamRequestID != "req_chat_1" || sawAPIKey != "Bearer sk-real-upstream" {
+	if !ok || chatFacts.ErrorType != "" || chatFacts.StartedAt.IsZero() || chatFacts.FirstTokenAt.IsZero() || chatFacts.UpstreamRequestID != "req_chat_1" || sawAPIKey != "Bearer sk-real-upstream" {
 		t.Fatalf("chat facts=%+v ok=%v sawKey=%q", chatFacts, ok, sawAPIKey)
 	}
 	if chatFacts.Usage.InputTokens == nil || *chatFacts.Usage.InputTokens != 9 || chatFacts.Usage.OutputTokens == nil || *chatFacts.Usage.OutputTokens != 2 {

@@ -66,9 +66,10 @@ type tabSpec struct {
 }
 
 type dashboardCatalog struct {
-	Queries   map[string]querySpec `json:"queries"`
-	Tabs      []tabSpec            `json:"tabs"`
-	templates *template.Template
+	Queries       map[string]querySpec `json:"queries"`
+	Tabs          []tabSpec            `json:"tabs"`
+	templates     *template.Template
+	spanTemplates *template.Template
 }
 
 type sqlParams struct {
@@ -98,6 +99,10 @@ func loadDashboardCatalog() (*dashboardCatalog, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse dashboard queries: %w", err)
 	}
+	catalog.spanTemplates, err = template.New("dashboard_spans").Option("missingkey=error").Funcs(template.FuncMap{"q": quote}).ParseFS(dashboardFiles, "dashboard/span_queries.sql")
+	if err != nil {
+		return nil, fmt.Errorf("parse dashboard span queries: %w", err)
+	}
 	return catalog, catalog.validate()
 }
 
@@ -106,6 +111,9 @@ func (c *dashboardCatalog) validate() error {
 		if c.templates.Lookup(name) == nil {
 			return fmt.Errorf("dashboard query %s has no SQL template", name)
 		}
+		if c.spanTemplates != nil && c.spanTemplates.Lookup(name) == nil {
+			return fmt.Errorf("dashboard query %s has no span SQL template", name)
+		}
 		if query.Size <= 0 || !slices.Contains([]string{"", windowCurrent, windowCompare}, query.Window) {
 			return fmt.Errorf("dashboard query %s has an invalid size or window", name)
 		}
@@ -113,6 +121,12 @@ func (c *dashboardCatalog) validate() error {
 			sql, err := c.render(name, sqlParams{From: lookbackProbe})
 			if err != nil || !strings.Contains(sql, strconv.FormatInt(lookbackProbe, 10)) {
 				return fmt.Errorf("dashboard query %s looks back but does not bound rows by .From", name)
+			}
+			if c.spanTemplates != nil {
+				spanSQL, spanErr := c.renderSpan(name, sqlParams{From: lookbackProbe})
+				if spanErr != nil || !strings.Contains(spanSQL, strconv.FormatInt(lookbackProbe, 10)) {
+					return fmt.Errorf("dashboard span query %s looks back but does not bound rows by .From", name)
+				}
 			}
 		}
 	}
@@ -171,6 +185,14 @@ func (c *dashboardCatalog) tab(id string) (tabSpec, bool) {
 func (c *dashboardCatalog) render(name string, params sqlParams) (string, error) {
 	var sql strings.Builder
 	if err := c.templates.ExecuteTemplate(&sql, name, params); err != nil {
+		return "", err
+	}
+	return sql.String(), nil
+}
+
+func (c *dashboardCatalog) renderSpan(name string, params sqlParams) (string, error) {
+	var sql strings.Builder
+	if err := c.spanTemplates.ExecuteTemplate(&sql, name, params); err != nil {
 		return "", err
 	}
 	return sql.String(), nil

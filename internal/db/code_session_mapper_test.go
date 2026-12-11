@@ -131,6 +131,7 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantSQLFragments: []string{
 				"SELECT COUNT(*)", "sandbox.uuid = $4", "sandbox.state IN ('creating', 'running')", "work.state = 'active'",
 				"'{config,worker_transport}' = 'claim'", "s.execution_runtime = 'cloud_harness'",
+				"sandbox.code_session_uuid = cs.uuid",
 				"AND cs.metadata #>> '{config,worker_transport}' = 'cloud_harness'",
 			},
 		}},
@@ -170,7 +171,7 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			},
 			wantSQLFragments: []string{
 				"UPDATE code_sessions", "current_worker_epoch > 0", "worker_lease_expires_at IS NOT NULL",
-				"work.session_uuid = code_session.session_uuid", "JOIN environment_sandboxes",
+				"work.session_uuid = code_session.session_uuid", "FROM environment_sandboxes", "LEFT JOIN environment_work",
 				"provider_sandbox_id = $6", "work.state = 'active'",
 			},
 		}},

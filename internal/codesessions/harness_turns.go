@@ -134,8 +134,39 @@ func (s *Service) WithHarnessBatchReadyPublisher(publish func(string, string, st
 	return s
 }
 
+func (s *Service) WithSandboxProvisionTimeout(timeout time.Duration) *Service {
+	s.sandboxProvisionTimeout = timeout
+	return s
+}
+
+func (s *Service) WithHarnessSandboxProvisionPublisher(publish func(context.Context, db.HarnessSandboxProvision) error) *Service {
+	s.harnessProvisionPublisher = publish
+	return s
+}
+
+func (s *Service) WithHarnessSandboxProvisionConsumer(consume HarnessSandboxProvisionConsumer) *Service {
+	s.harnessProvisionConsumer = consume
+	return s
+}
+
+func (s *Service) WithHarnessSandboxProvisionHandler(handle func(context.Context, db.HarnessSandboxProvision, func())) *Service {
+	s.harnessProvisionHandler = handle
+	return s
+}
+
+func (s *Service) WithHarnessSandboxProvisionRetirer(retire func(context.Context, string, string, string, string) error) *Service {
+	s.harnessProvisionRetirer = retire
+	return s
+}
+
 func (s *Service) PublishHarnessControl(ctx context.Context, signal db.HarnessControlSignal) {
-	if s == nil || s.harnessControlPublisher == nil || signal.SessionUUID == "" || signal.Action == "" {
+	if s == nil {
+		return
+	}
+	if len(signal.InterruptedTurns) > 0 {
+		s.emitHarnessInterruptedTurnSpans(ctx, signal.InterruptedTurns)
+	}
+	if s.harnessControlPublisher == nil || signal.SessionUUID == "" || signal.Action == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -376,6 +407,7 @@ func (h *Handler) runHarnessTurnMaintenance(ctx context.Context, interval time.D
 				publishDispatchable(ctx),
 				h.publishDispatchableHarnessToolExecutions(ctx),
 				h.replayUnsettledHarnessToolEvents(ctx),
+				h.maintainHarnessSandboxProvisions(ctx),
 			); err != nil {
 				h.logger.WarnContext(ctx, "harness turn publication failed", "error", err)
 			}

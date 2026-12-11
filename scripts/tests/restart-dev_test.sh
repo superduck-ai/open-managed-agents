@@ -29,7 +29,7 @@ const previous = await Bun.file(log).text().catch(() => "");
 await Bun.write(log, previous + JSON.stringify(args) + "\n");
 const reply = result => console.log(JSON.stringify({ result }));
 const oldLabels = mode === "replace-harness"
-  ? ["oma-server-1", "oma-server-2", "oma-server-3", "oma-harness-1", "oma-harness-2", "oma-harness-3", "web", "harness-status"]
+  ? ["oma-server-1", "oma-server-2", "oma-server-3", "oma-harness-1", "oma-harness-2", "oma-harness-3", "oma-brain", "web", "harness-status"]
   : ["oma-server", "oma-brain", "web"];
 if (mode === "busy-status") oldLabels.push("harness-status");
 const old = oldLabels.map((label, i) => ({ pane_id: `old-${i}`, tab_id: "old-tab", label, cwd: root }));
@@ -43,6 +43,7 @@ if (args[0] === "pane" && args[1] === "list") {
 } else if (args[1] === "split") {
   let pane = "new-web";
   if (args.includes("0.72") || args.includes("0.55")) pane = "new-status";
+  else if (args[2] === "new-web" && args.includes("right")) pane = "new-dsh-brain";
   else if (args[2] === "new-server" && args.includes("right")) pane = "new-brain";
   else if (args[2] === "new-server" && args.includes("0.33")) pane = "new-server-2";
   else if (args[2] === "new-server-2" && args.includes("0.5")) pane = "new-server-3";
@@ -90,6 +91,7 @@ if (args[0] === "pane" && args[1] === "list") {
           root + "/tmp/dev-harness/exe/oma-harness-worker -api-url http://oma-fixture-api.localhost",
           root + "/tmp/dev-harness/exe/oma-harness-worker -api-url http://oma-fixture-api.localhost",
           root + "/tmp/dev-harness/exe/oma-harness-worker -api-url http://oma-fixture-api.localhost",
+          "just restart-brain",
           "just restart-web",
           "bun " + root + "/scripts/harness-status.ts old-3 old-4 old-5 " + root,
         ]
@@ -192,7 +194,7 @@ for scenario in busy busy-status self process-error run-error wait-error fresh r
     } else {
       const boundMode = ["bound", "harness", "replace-harness"].includes(mode);
       const startOrder = mode === "harness"
-        ? "new-server,new-server-2,new-server-3,new-brain,new-harness-2,new-harness-3,new-web,new-status"
+        ? "new-server,new-server-2,new-server-3,new-brain,new-harness-2,new-harness-3,new-dsh-brain,new-web,new-status"
         : boundMode
           ? "new-server,new-server-2,new-server-3,new-brain,new-web"
           : "new-server,new-brain,new-web";
@@ -218,8 +220,11 @@ for scenario in busy busy-status self process-error run-error wait-error fresh r
           check(matching("pane run")[i][3].includes("--service restart-harness "), "incorrect worker recipe");
           check(matching("pane run")[i][3].includes("harness\\ worker\\ ready"), "incorrect Harness readiness marker");
         }
+        check(matching("pane rename").some(a => a[2] === "new-dsh-brain" && a[3] === "oma-brain"), "incorrect brain pane label");
+        check(matching("pane run")[workerOffset + 3][3].includes("--service restart-brain "), "missing oma-brain recipe");
+        check(matching("pane run")[workerOffset + 3][3].includes("oma-brain-dsh\\ ready"), "incorrect brain readiness marker");
         check(matching("pane rename").some(a => a[2] === "new-status" && a[3] === "harness-status"), "missing status pane label");
-        check(matching("pane run")[workerOffset + 4][3].includes("harness-status.ts new-brain new-harness-2 new-harness-3 "), "status pane did not observe all 3 worker panes");
+        check(matching("pane run")[workerOffset + 5][3].includes("harness-status.ts new-brain new-harness-2 new-harness-3 "), "status pane did not observe all 3 worker panes");
         check(matching("pane wait-output").some(a => a[2] === "new-status" && a.includes("Harness Worker status")), "did not wait for status output");
       } else {
         check(matching("pane rename").some(a => a[2] === "new-brain" && a[3] === "oma-brain"), "incorrect worker pane label");
@@ -229,7 +234,7 @@ for scenario in busy busy-status self process-error run-error wait-error fresh r
       check(calls.at(-1).join(" ") === "tab focus new-tab", "did not focus after readiness");
       if (mode === "fresh" || mode === "bound") check(matching("pane send-keys").length === 0, "interrupted a new shell");
       if (mode.startsWith("replace")) {
-        const oldPaneCount = mode === "replace-harness" ? 8 : 3;
+        const oldPaneCount = mode === "replace-harness" ? 9 : 3;
         check(matching("pane send-keys").length === oldPaneCount && matching("pane close").length === oldPaneCount, "old panes were not stopped and closed");
         check(calls.findLastIndex(a => a[1] === "close") < calls.findIndex(a => a[0] === "tab" && a[1] === "create"), "created layout before retiring old panels");
       }

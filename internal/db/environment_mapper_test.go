@@ -338,11 +338,12 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{
 				"params.UUID", "params.ExternalID", "params.OrganizationUUID", "params.WorkspaceUUID",
 				"params.EnvironmentUUID", "params.EnvironmentExternalID", "params.WorkUUID", "params.WorkExternalID",
+				"params.SessionUUID", "params.CodeSessionUUID",
 				"params.Provider", "params.Template", "params.ProviderSandboxID", "params.State", "params.Metadata",
 				"params.LastError", "params.CreatedAt", "params.CreatedAt",
 			},
 			wantSensitiveArgumentNames: []string{"params.Metadata", "params.LastError"},
-			wantSQLFragments:           []string{"INSERT INTO environment_sandboxes", "CAST($13 AS jsonb)", "RETURNING"},
+			wantSQLFragments:           []string{"INSERT INTO environment_sandboxes", "session_uuid", "code_session_uuid", "CAST($15 AS jsonb)", "RETURNING"},
 		}},
 		{"update", mapperBuilderContract{
 			statement: environmentSandboxMapperUpdateStateStatement,
@@ -370,9 +371,16 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantID: "EnvironmentSandboxMapper.FindActiveByCodeSessionExternalIDAndWorkerStatuses", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"codeSessionExternalID", "workerStatus", "workerStatus", "workerStatus"},
 			wantSQLFragments: []string{
-				"JOIN environment_work", "work.session_uuid = code_session.session_uuid",
-				"JOIN environment_sandboxes", "worker_status IN ( $2 , $3 , $4 )",
+				"LEFT JOIN environment_work", "work.session_uuid = code_session.session_uuid",
+				"JOIN environment_sandboxes", "sandbox.code_session_uuid = code_session.uuid", "worker_status IN ( $2 , $3 , $4 )",
 			},
+		}},
+		{"find pending for code session", mapperBuilderContract{
+			statement: environmentSandboxMapperFindPendingForCodeSessionStatement,
+			bound:     buildEnvironmentSandboxMapperFindPendingForCodeSession(yourbatis.DialectPostgres, params.OrganizationUUID, params.WorkspaceUUID, "00000000-0000-4000-8000-000000000007"),
+			wantID:    "EnvironmentSandboxMapper.FindPendingForCodeSession", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionUUID"},
+			wantSQLFragments:  []string{"FROM environment_sandboxes", "code_session_uuid = $3", "state IN ('creating', 'running', 'stopping')", "LIMIT 1"},
 		}},
 		{"schedule recovery for code session", mapperBuilderContract{
 			statement: environmentSandboxMapperScheduleRecoveryForCodeSessionStatement,
@@ -537,6 +545,8 @@ func environmentWorkMapperTestWriteParams(now time.Time) environmentWorkWritePar
 func environmentSandboxMapperTestWriteParams(now time.Time) environmentSandboxWriteParams {
 	workUUID := "00000000-0000-4000-8000-000000000004"
 	workExternalID := "work_test"
+	sessionUUID := "00000000-0000-4000-8000-000000000006"
+	codeSessionUUID := "00000000-0000-4000-8000-000000000007"
 	providerSandboxID := "sandbox_test"
 	lastError := "test"
 	return environmentSandboxWriteParams{
@@ -544,7 +554,8 @@ func environmentSandboxMapperTestWriteParams(now time.Time) environmentSandboxWr
 		OrganizationUUID: "00000000-0000-4000-8000-000000000001",
 		WorkspaceUUID:    "00000000-0000-4000-8000-000000000002",
 		EnvironmentUUID:  "00000000-0000-4000-8000-000000000003", EnvironmentExternalID: "env_test",
-		WorkUUID: &workUUID, WorkExternalID: &workExternalID, Provider: "local", Template: "default",
+		WorkUUID: &workUUID, WorkExternalID: &workExternalID, SessionUUID: &sessionUUID, CodeSessionUUID: &codeSessionUUID,
+		Provider: "local", Template: "default",
 		ProviderSandboxID: &providerSandboxID, State: "running", Metadata: []byte(`{}`), LastError: &lastError, CreatedAt: now,
 	}
 }

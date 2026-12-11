@@ -9,6 +9,8 @@
         environment_external_id,
         work_uuid,
         work_external_id,
+        session_uuid,
+        code_session_uuid,
         provider,
         template,
         provider_sandbox_id,
@@ -30,6 +32,8 @@
             environment_external_id,
             work_uuid,
             work_external_id,
+            session_uuid,
+            code_session_uuid,
             provider,
             template,
             provider_sandbox_id,
@@ -47,6 +51,8 @@
             #{params.EnvironmentExternalID},
             #{params.WorkUUID},
             #{params.WorkExternalID},
+            #{params.SessionUUID},
+            #{params.CodeSessionUUID},
             #{params.Provider},
             #{params.Template},
             #{params.ProviderSandboxID},
@@ -62,10 +68,11 @@
 
     <select id="LockOwnerSession" result="optional" resultType="string">
         SELECT s.uuid
-        FROM sessions s JOIN environment_work work ON work.session_uuid = s.uuid
-            AND work.organization_uuid = s.organization_uuid AND work.workspace_uuid = s.workspace_uuid
-        JOIN environment_sandboxes sandbox ON sandbox.work_uuid = work.uuid
-            AND sandbox.organization_uuid = work.organization_uuid AND sandbox.workspace_uuid = work.workspace_uuid
+        FROM environment_sandboxes sandbox
+        LEFT JOIN environment_work work ON work.uuid = sandbox.work_uuid
+            AND work.organization_uuid = sandbox.organization_uuid AND work.workspace_uuid = sandbox.workspace_uuid
+        JOIN sessions s ON s.uuid = COALESCE(sandbox.session_uuid, work.session_uuid)
+            AND s.organization_uuid = sandbox.organization_uuid AND s.workspace_uuid = sandbox.workspace_uuid
         WHERE sandbox.workspace_uuid = #{workspaceUUID} AND sandbox.external_id = #{sandboxExternalID}
         FOR UPDATE OF s
     </select>
@@ -77,8 +84,8 @@
             FROM environment_sandboxes sandbox
             LEFT JOIN environment_work work ON work.uuid = sandbox.work_uuid
                 AND work.organization_uuid = sandbox.organization_uuid AND work.workspace_uuid = sandbox.workspace_uuid
-            LEFT JOIN sessions s ON s.uuid = work.session_uuid
-                AND s.organization_uuid = work.organization_uuid AND s.workspace_uuid = work.workspace_uuid
+            LEFT JOIN sessions s ON s.uuid = COALESCE(sandbox.session_uuid, work.session_uuid)
+                AND s.organization_uuid = sandbox.organization_uuid AND s.workspace_uuid = sandbox.workspace_uuid
             LEFT JOIN environments env ON env.uuid = s.environment_uuid
                 AND env.organization_uuid = s.organization_uuid AND env.workspace_uuid = s.workspace_uuid
             WHERE sandbox.workspace_uuid = #{params.WorkspaceUUID} AND sandbox.external_id = #{params.ExternalID}
@@ -114,22 +121,26 @@
         WHERE uuid = (
             SELECT sandbox.uuid
             FROM code_sessions code_session
-            JOIN environment_work work
-            ON work.organization_uuid = code_session.organization_uuid
+            JOIN environment_sandboxes sandbox
+            ON sandbox.organization_uuid = code_session.organization_uuid
+            AND sandbox.workspace_uuid = code_session.workspace_uuid
+            AND sandbox.environment_uuid = code_session.environment_uuid
+            AND sandbox.provider_sandbox_id IS NOT NULL
+            AND sandbox.state = 'running'
+            LEFT JOIN environment_work work
+            ON work.uuid = sandbox.work_uuid
+            AND work.organization_uuid = code_session.organization_uuid
             AND work.workspace_uuid = code_session.workspace_uuid
             AND work.environment_uuid = code_session.environment_uuid
             AND work.environment_external_id = code_session.environment_external_id
             AND work.session_uuid = code_session.session_uuid
             AND work.deleted_at IS NULL
-            JOIN environment_sandboxes sandbox
-            ON sandbox.organization_uuid = code_session.organization_uuid
-            AND sandbox.workspace_uuid = code_session.workspace_uuid
-            AND sandbox.environment_uuid = code_session.environment_uuid
-            AND sandbox.work_uuid = work.uuid
-            AND sandbox.provider_sandbox_id IS NOT NULL
-            AND sandbox.state = 'running'
             WHERE code_session.external_id = #{codeSessionExternalID}
             AND code_session.status = 'active'
+            AND (
+                (sandbox.work_uuid IS NULL AND sandbox.code_session_uuid = code_session.uuid)
+                OR (sandbox.work_uuid IS NOT NULL AND work.uuid IS NOT NULL)
+            )
             AND code_session.worker_status IN
             <foreach collection="workerStatuses" item="workerStatus" open="(" separator="," close=")">
                 #{workerStatus}
@@ -196,10 +207,41 @@
         WHERE work.uuid = target.work_uuid
         AND EXISTS (SELECT 1 FROM failed_sandbox)
     </update>
+    <select id="FindByUUID" result="optional" resultType="environmentSandboxMapperRow">
+        SELECT <include refid="columns"/>
+        FROM environment_sandboxes
+        WHERE workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID}
+    </select>
     <select id="FindPendingForWork">
         SELECT <include refid="columns"/> FROM environment_sandboxes
         WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
             AND work_uuid = #{workUUID} AND state IN ('creating', 'running', 'stopping')
         ORDER BY created_at DESC, uuid DESC LIMIT 1
     </select>
+    <select id="FindPendingForCodeSession" result="optional" resultType="environmentSandboxMapperRow">
+        SELECT <include refid="columns"/> FROM environment_sandboxes
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID}
+            AND code_session_uuid = #{codeSessionUUID} AND state IN ('creating', 'running', 'stopping')
+        ORDER BY created_at DESC, uuid DESC LIMIT 1
+    </select>
+    <update id="RetireCreatingByUUID" result="rows">
+        UPDATE environment_sandboxes
+        SET state = 'failed',
+            last_error = #{lastError,sensitive=true},
+            stopped_at = COALESCE(stopped_at, #{stoppedAt}),
+            updated_at = NOW()
+        WHERE workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID}
+          AND state = 'creating'
+    </update>
+    <update id="MarkRunningIfCreating" result="rows">
+        UPDATE environment_sandboxes
+        SET state = 'running',
+            provider_sandbox_id = COALESCE(#{providerSandboxID}, provider_sandbox_id),
+            updated_at = NOW()
+        WHERE workspace_uuid = #{workspaceUUID}
+          AND uuid = #{sandboxUUID}
+          AND state = 'creating'
+    </update>
 </mapper>

@@ -20,7 +20,6 @@ var harnessPromptTemplates = template.Must(template.ParseFS(harnessPromptSources
 type harnessPlatformPromptData struct {
 	SubagentName      string
 	DelegationEnabled bool
-	InlineAgents      bool
 	SkillsEnabled     bool
 }
 
@@ -65,7 +64,6 @@ func HarnessModelPromptConfiguration(claim db.HarnessTurnClaim, rootSnapshot jso
 	}
 	data := harnessPlatformPromptData{
 		DelegationEnabled: config.Subagents != nil,
-		InlineAgents:      config.Subagents != nil && config.Subagents.InlineAgents,
 		SkillsEnabled:     skillsEnabled,
 	}
 	if claim.Subagent != nil {

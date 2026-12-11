@@ -57,4 +57,22 @@ func TestHarnessToolPipelineEvaluatesAskAndNormalizesResults(t *testing.T) {
 	if mcpResult.Failed || len(mcpResult.Text) > sessioncontract.HarnessToolResultMaxBytes || !strings.HasSuffix(mcpResult.Text, "\n[Tool result truncated]") {
 		t.Fatalf("mcp truncated result len=%d failed=%t", len(mcpResult.Text), mcpResult.Failed)
 	}
+
+	controlOut := harnessToolExecutorInstance().Settle(t.Context(), harness.ToolExecution{
+		Call: harness.ToolCall{ID: "ctrl-1", Name: "skill"},
+		Pool: harness.ToolPoolControl,
+	}, harness.ToolResult{Text: huge})
+	if controlOut.Result.Text != huge {
+		t.Fatalf("control pool output was unexpectedly truncated: got len=%d want len=%d", len(controlOut.Result.Text), len(huge))
+	}
+
+	if got := harnessCompletionPool(sessioncontract.HarnessSkillTool); got != harness.ToolPoolControl {
+		t.Fatalf("skill pool = %q, want control", got)
+	}
+	if got := harnessCompletionPool("subagent"); got != harness.ToolPoolControl {
+		t.Fatalf("subagent pool = %q, want control", got)
+	}
+	if got := harnessCompletionPool("Bash"); got != harness.ToolPoolSandbox {
+		t.Fatalf("bash pool = %q, want sandbox", got)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -159,5 +160,119 @@ func TestManagerArtifactActivationAcceptsDeclaredVersion(t *testing.T) {
 	}
 	if err := runManagerArtifactShell(t, managerArtifactActivateCommand(target, testArtifactSHA256(data), "0.1.0")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInstallEnvironmentManagerLinksReadOnlyVolumeWhenLocalPortLookupEnabled(t *testing.T) {
+	data := []byte("binary")
+	sha := testArtifactSHA256(data)
+	mounted := managerArtifactReadOnlyPath(sha)
+	provider := &managerArtifactTestProvider{commandResponse: func(request e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
+		if strings.HasSuffix(request.Command, " --version") {
+			return e2bruntime.CommandResult{ExitCode: 127}, nil
+		}
+		return e2bruntime.CommandResult{}, nil
+	}}
+	runner := managerArtifactTestRunner(t, provider, config.EnvironmentManagerArtifactConfig{Path: writeManagerArtifactFile(t, data), Version: "0.1.1"})
+	runner.cfg.E2B.LocalPortLookup = true
+	var output bytes.Buffer
+	runner.logger = slog.New(slog.NewJSONHandler(&output, nil))
+	if err := runner.installEnvironmentManager(t.Context(), "sandbox"); err != nil {
+		t.Fatalf("installEnvironmentManager error = %v", err)
+	}
+	if len(provider.writes) != 0 {
+		t.Fatalf("expected 0 writes when read-only volume succeeds, got %d", len(provider.writes))
+	}
+	if len(provider.commands) != 2 || !strings.Contains(provider.commands[1], shellQuote(mounted)) {
+		t.Fatalf("commands = %v, want 2 commands referencing %q", provider.commands, mounted)
+	}
+	if !strings.Contains(output.String(), "environment manager artifact linked from read-only volume") {
+		t.Fatalf("expected read-only link log, got %s", output.String())
+	}
+}
+
+func TestInstallEnvironmentManagerFallsBackToUploadWhenReadOnlyVolumeMissing(t *testing.T) {
+	data := []byte("binary")
+	sha := testArtifactSHA256(data)
+	mounted := managerArtifactReadOnlyPath(sha)
+	provider := &managerArtifactTestProvider{commandResponse: func(request e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
+		if strings.HasSuffix(request.Command, " --version") {
+			return e2bruntime.CommandResult{ExitCode: 127}, nil
+		}
+		if strings.Contains(request.Command, shellQuote(mounted)) {
+			return e2bruntime.CommandResult{ExitCode: managerArtifactMissingCode}, nil
+		}
+		return e2bruntime.CommandResult{}, nil
+	}}
+	runner := managerArtifactTestRunner(t, provider, config.EnvironmentManagerArtifactConfig{Path: writeManagerArtifactFile(t, data), Version: "0.1.1"})
+	runner.cfg.E2B.LocalPortLookup = true
+	if err := runner.installEnvironmentManager(t.Context(), "sandbox"); err != nil {
+		t.Fatalf("installEnvironmentManager error = %v", err)
+	}
+	if len(provider.writes) != 1 {
+		t.Fatalf("writes = %d, want 1 fallback upload", len(provider.writes))
+	}
+	if len(provider.commands) != 5 {
+		t.Fatalf("commands = %d (%v), want 5 (probe + ro-miss + target-probe + activate + link)", len(provider.commands), provider.commands)
+	}
+}
+
+func TestInstallEnvironmentManagerSkipsReadOnlyVolumeWhenNotLocal(t *testing.T) {
+	data := []byte("binary")
+	provider := &managerArtifactTestProvider{commandResponse: func(request e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
+		if strings.HasSuffix(request.Command, " --version") {
+			return e2bruntime.CommandResult{ExitCode: 127}, nil
+		}
+		return e2bruntime.CommandResult{}, nil
+	}}
+	runner := managerArtifactTestRunner(t, provider, config.EnvironmentManagerArtifactConfig{Path: writeManagerArtifactFile(t, data), Version: "0.1.1"})
+	runner.cfg.E2B.LocalPortLookup = false
+	if err := runner.installEnvironmentManager(t.Context(), "sandbox"); err != nil {
+		t.Fatalf("installEnvironmentManager error = %v", err)
+	}
+	for _, cmd := range provider.commands {
+		if strings.Contains(cmd, managerArtifactReadOnlyRoot) {
+			t.Fatalf("unexpected read-only volume command when not local: %q", cmd)
+		}
+	}
+	if len(provider.writes) != 1 {
+		t.Fatalf("writes = %d, want 1", len(provider.writes))
+	}
+}
+
+func TestManagerArtifactLinkReadOnlyCommand(t *testing.T) {
+	tempDir := t.TempDir()
+	entry := filepath.Join(tempDir, "environment-manager")
+	mounted := filepath.Join(tempDir, "ro-manager")
+	script := []byte("#!/bin/sh\necho 'environment-runner 0.1.1 (git abc, built today)'\n")
+	if err := os.WriteFile(mounted, script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runManagerArtifactShell(t, managerArtifactLinkReadOnlyCommand(mounted, entry, "0.1.1")); err != nil {
+		t.Fatalf("link failed on matching version: %v", err)
+	}
+	gotTarget, err := os.Readlink(entry)
+	if err != nil || gotTarget != mounted {
+		t.Fatalf("Readlink = (%q, %v), want %q", gotTarget, err, mounted)
+	}
+
+	if err := runManagerArtifactShell(t, managerArtifactLinkReadOnlyCommand(mounted, entry, "0.2.0")); err == nil {
+		t.Fatal("expected version mismatch error")
+	} else {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != managerArtifactMissingCode {
+			t.Fatalf("version mismatch exit code = %v, want %d", err, managerArtifactMissingCode)
+		}
+	}
+
+	missing := filepath.Join(tempDir, "missing-manager")
+	if err := runManagerArtifactShell(t, managerArtifactLinkReadOnlyCommand(missing, entry, "0.1.1")); err == nil {
+		t.Fatal("expected missing binary error")
+	} else {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != managerArtifactMissingCode {
+			t.Fatalf("missing binary exit code = %v, want %d", err, managerArtifactMissingCode)
+		}
 	}
 }

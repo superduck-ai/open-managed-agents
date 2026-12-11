@@ -110,6 +110,7 @@ flowchart TD
 
 - 未通过版本复用时，制品安装保持 fail-closed：读取、下载、校验、上传、`--version` 冒烟、声明版本核对或激活任一步失败都会以 `environment manager artifact install failed` 结束本次 Work 并终止 Sandbox，不静默回退到旧版本。
 - 安装路径为 `/opt/env-runner/<sha256>/environment-manager`，按 SHA-256 区分。校验成功后通过同目录 `mv -f` 激活文件，再在入口目录创建临时软链并原子替换固定入口 `/usr/local/bin/environment-manager`。镜像原有的 `/opt/env-runner/environment-manager` 保留。不再提供入口路径配置；原入口是普通文件时也会替换为软链，目录入口会被拒绝。校验或软链切换失败时原入口不变，已经写入的 SHA 文件可留待重试。仅当声明 `version` 且版本探测满足条件时跳过上传；未声明时不做版本探测。
+- 本地 Docker 模式（`e2b.local_port_lookup: true`）下，如果工作树栈通过 `e2b-local` 的 `docker.extra_mounts` 将已写入 `/<sha256>/environment-manager` 的只读命名卷挂载到 `/opt/env-runner-ro`，Runner 在本地加载校验 SHA-256 后会优先尝试直接从 `/opt/env-runner-ro/<sha256>/environment-manager` 校检可执行性与声明版本并原子切换软链，从而跳过每次冷启动的 Files API 上传；若只读路径不存在或版本不匹配，仍自动回退到上述上传激活流程。
 - E2B 暂停后自动恢复的 Sandbox 会恢复原进程内存，正在运行的 Manager 不会被替换；新版本在该 Session 下一次创建 replacement Sandbox 时生效。
 - 安装日志记录 `sandbox_id`、`manager_sha256` 与大小；复用日志记录 `sandbox_id`、`manager_path`、`manager_version` 和 `required_manager_version`，不记录原始版本输出或制品 URL 中可能存在的查询参数。
 

@@ -16,6 +16,8 @@ type environmentSandboxMapperRow struct {
 	EnvironmentExternalID string     `db:"environment_external_id"`
 	WorkUUID              *string    `db:"work_uuid"`
 	WorkExternalID        *string    `db:"work_external_id"`
+	SessionUUID           *string    `db:"session_uuid"`
+	CodeSessionUUID       *string    `db:"code_session_uuid"`
 	Provider              string     `db:"provider"`
 	Template              string     `db:"template"`
 	ProviderSandboxID     *string    `db:"provider_sandbox_id"`
@@ -36,6 +38,8 @@ type environmentSandboxWriteParams struct {
 	EnvironmentExternalID string
 	WorkUUID              *string
 	WorkExternalID        *string
+	SessionUUID           *string
+	CodeSessionUUID       *string
 	Provider              string
 	Template              string
 	ProviderSandboxID     *string
@@ -62,10 +66,14 @@ type environmentSandboxRecoveryParams struct {
 }
 
 type EnvironmentSandboxMapper interface {
+	FindByUUID(ctx context.Context, workspaceUUID, sandboxUUID string) (environmentSandboxMapperRow, bool, error)
 	FindPendingForWork(ctx context.Context, organizationUUID, workspaceUUID, workUUID string) (environmentSandboxMapperRow, bool, error)
+	FindPendingForCodeSession(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string) (environmentSandboxMapperRow, bool, error)
 	Insert(ctx context.Context, params environmentSandboxWriteParams) (environmentSandboxMapperRow, error)
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
 	UpdateState(ctx context.Context, params environmentSandboxStateParams) error
+	RetireCreatingByUUID(ctx context.Context, workspaceUUID, sandboxUUID, lastError string, stoppedAt time.Time) (int64, error)
+	MarkRunningIfCreating(ctx context.Context, workspaceUUID, sandboxUUID, providerSandboxID string) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
 	FindActiveByCodeSessionExternalIDAndWorkerStatuses(ctx context.Context, codeSessionExternalID string, workerStatuses []string) (environmentSandboxMapperRow, error)
 	ScheduleRecoveryForCodeSession(ctx context.Context, params environmentSandboxRecoveryParams) (int64, error)

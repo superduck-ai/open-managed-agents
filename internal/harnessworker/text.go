@@ -7,17 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"strings"
 
-	"charm.land/fantasy"
-	"charm.land/fantasy/providers/anthropic"
-	"charm.land/fantasy/providers/openai"
-	"charm.land/fantasy/providers/openaicompat"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -45,7 +39,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		return err
 	}
 	var toolStep *cloudharness.ToolStep
-	var available []fantasy.Tool
+	var available []cloudharness.ToolSchema
 	var mcpInstructions []sessioncontract.HarnessMCPServerInstruction
 	mcpResolved := false
 	if toolCount < db.HarnessMaxToolCalls {
@@ -53,10 +47,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		if err != nil {
 			return err
 		}
-		available, err = fantasyadapter.ProjectToolStep(toolStep)
-		if err != nil {
-			return err
-		}
+		available = toolStep.Schemas()
 		mcpResolved = true
 	}
 	conversation := w.database.HarnessConversation(claim.Lease)
@@ -90,7 +81,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	}
 	stateStore := w.database.HarnessState(claim.Lease)
 	w.hydrateStepState(ctx, stateStore, threadID, summaryUpTo, loaded.MessageSeqs)
-	stepCtx := withStepScope(ctx, stepScope{
+	stepCtx := withStepScope(withClaimTraceContext(ctx, claim.TraceAnchor), stepScope{
 		session:         session,
 		claim:           claim,
 		token:           token,
@@ -160,9 +151,8 @@ func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, del
 }
 
 const (
-	defaultMaxOutputTokens           = 16 * 1024
-	defaultContextWindow             = 262_144
-	anthropicInterleavedThinkingBeta = "interleaved-thinking-2025-05-14"
+	defaultMaxOutputTokens = 16 * 1024
+	defaultContextWindow   = 262_144
 )
 
 type modelConfig struct {
@@ -223,56 +213,56 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 const directPlaceholderEndpoint = "http://oma.direct.internal"
 const directPlaceholderAPIKey = "oma-direct"
 
-func (w *Worker) languageModel(ctx context.Context, purpose string, config modelConfig, client *http.Client) (fantasy.LanguageModel, error) {
-	headers := map[string]string{}
-	if purpose != "" {
-		headers["X-OMA-Model-Purpose"] = purpose
-	}
-	if purpose == "" && config.apiBackend != llmproviders.ChatCompletions && config.effort != "" {
-		headers["anthropic-beta"] = anthropicInterleavedThinkingBeta
-	}
-	provider, err := w.modelProvider(config.apiBackend, headers, client)
-	if err != nil {
-		return nil, errors.New("configure harness model provider")
-	}
-	model, err := provider.LanguageModel(ctx, config.id)
-	if err != nil {
-		return nil, errors.New("configure harness session model")
-	}
-	return model, nil
+type workerBoundModel struct {
+	caller  llm.Caller
+	request llm.CallRequest
 }
 
-func (w *Worker) modelProvider(apiBackend string, headers map[string]string, client *http.Client) (fantasy.Provider, error) {
-	endpointBase := cmp.Or(w.apiURL, directPlaceholderEndpoint)
-	if apiBackend == llmproviders.ChatCompletions {
-		baseURL, err := chatCompletionsBaseURL(endpointBase)
-		if err != nil {
-			return nil, err
-		}
-		return openaicompat.New(
-			openaicompat.WithBaseURL(baseURL),
-			openaicompat.WithAPIKey(directPlaceholderAPIKey),
-			openaicompat.WithHTTPClient(client),
-			openaicompat.WithHeaders(headers),
-		)
+func (m *workerBoundModel) CompletePrompt(ctx context.Context, req cloudharness.ModelRequest) (cloudharness.ModelCompleted, error) {
+	bound := m.request
+	if req.Prompt.System != "" {
+		bound.Prompt.System = req.Prompt.System
 	}
-	return anthropic.New(
-		anthropic.WithBaseURL(endpointBase),
-		anthropic.WithAPIKey(directPlaceholderAPIKey),
-		anthropic.WithHTTPClient(client),
-		anthropic.WithHeaders(headers),
-	)
+	if req.Prompt.RuntimeReminder != "" {
+		bound.Prompt.RuntimeReminder = req.Prompt.RuntimeReminder
+	}
+	bound.History = req.History
+	return m.caller.Complete(ctx, bound)
 }
 
-func chatCompletionsBaseURL(apiURL string) (string, error) {
-	trimmed := strings.TrimRight(apiURL, "/")
-	if strings.HasSuffix(trimmed, "/v1") {
-		return trimmed, nil
-	}
-	return url.JoinPath(trimmed, "v1")
+func (m *workerBoundModel) Complete(ctx context.Context, history []cloudharness.Message) (cloudharness.ModelCompleted, error) {
+	bound := m.request
+	bound.History = history
+	return m.caller.Complete(ctx, bound)
 }
 
-func (w *Worker) model(ctx context.Context, config modelConfig, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, string, error) {
+func (w *Worker) buildCallRequest(
+	config modelConfig,
+	prompt cloudharness.AssembledPrompt,
+	tools []cloudharness.ToolSchema,
+	client *http.Client,
+	purpose string,
+	allowMaxTokens bool,
+) llm.CallRequest {
+	maxTokens := config.maxOutputTokens
+	return llm.CallRequest{
+		BaseURL:           cmp.Or(w.apiURL, directPlaceholderEndpoint),
+		APIKey:            directPlaceholderAPIKey,
+		APIBackend:        config.apiBackend,
+		Provider:          config.providerSlug(),
+		ModelID:           config.id,
+		Effort:            config.effort,
+		Purpose:           purpose,
+		Prompt:            prompt,
+		Tools:             tools,
+		MaxOutputTokens:   &maxTokens,
+		HTTPClient:        client,
+		AllowMaxTokens:    allowMaxTokens,
+		StreamIdleTimeout: w.effectiveStreamIdleTimeout(),
+	}
+}
+
+func (w *Worker) model(ctx context.Context, config modelConfig, tools []cloudharness.ToolSchema, client *http.Client) (*workerBoundModel, string, error) {
 	prompt, err := w.assemblePrompt(ctx, "", config, false)
 	if err != nil {
 		return nil, "", err
@@ -284,33 +274,9 @@ func (w *Worker) model(ctx context.Context, config modelConfig, tools []fantasy.
 	return adapter, prompt.RuntimeReminder, nil
 }
 
-func (w *Worker) modelWithPrompt(ctx context.Context, config modelConfig, prompt cloudharness.AssembledPrompt, tools []fantasy.Tool, client *http.Client) (*fantasyadapter.FantasyModel, error) {
-	model, err := w.languageModel(ctx, "", config, client)
-	if err != nil {
-		return nil, err
-	}
-	adapter := fantasyadapter.NewModel(model, tools).
-		WithSystemPrompt(prompt.System).
-		WithRuntimeReminder(prompt.RuntimeReminder).
-		WithMaxOutputTokens(&config.maxOutputTokens)
-	if options := modelProviderOptions(config); options != nil {
-		adapter = adapter.WithProviderOptions(options)
-	}
-	return adapter, nil
-}
-
-func modelProviderOptions(config modelConfig) fantasy.ProviderOptions {
-	if config.effort == "" {
-		return nil
-	}
-	if config.apiBackend == llmproviders.ChatCompletions {
-		effort := openai.ReasoningEffort(config.effort)
-		return openaicompat.NewProviderOptions(&openaicompat.ProviderOptions{
-			ReasoningEffort: &effort,
-		})
-	}
-	effort := anthropic.Effort(config.effort)
-	return anthropic.NewProviderOptions(&anthropic.ProviderOptions{
-		Effort: &effort,
-	})
+func (w *Worker) modelWithPrompt(_ context.Context, config modelConfig, prompt cloudharness.AssembledPrompt, tools []cloudharness.ToolSchema, client *http.Client) (*workerBoundModel, error) {
+	return &workerBoundModel{
+		caller:  w.effectiveLLMCaller(),
+		request: w.buildCallRequest(config, prompt, tools, client, "", false),
+	}, nil
 }

@@ -172,6 +172,7 @@ export type SessionApiResponse = {
   created_at: string;
   deployment_id?: string | null;
   environment_id: string;
+  execution_runtime?: string;
   resources: SessionResourceApiResponse[];
   stats?: unknown;
   status: string;
@@ -593,6 +594,7 @@ export type ManagedEntityFormValues = {
   description: string;
   agentId: string;
   environmentId: string;
+  executionRuntime?: string;
   initialMessage: string;
   triggerType: '' | 'manual' | 'schedule';
   cronExpression: string;
@@ -626,7 +628,7 @@ export type EntityOption = {
   label: string;
   icon?: ReactNode;
   secondary?: string;
-  /** Absolute created timestamp for vault pickers (CMA-aligned). */
+  configType?: string;
   createdAt?: string;
 };
 

@@ -241,11 +241,11 @@ Compose 的 init-envd 与 e2b-local 使用生成的 `stack.env` 中的 `OMA_E2B_
 
 ## 本地沙箱配置
 
-绑定环境的生成配置统一连接本环境 e2b-local，并启用 `e2b.local_port_lookup`。`e2b.local_service_host` 固定为 `127.0.0.1`，使后端通过宿主机回环地址访问 Docker 发布端口，不依赖网关返回的虚拟机或局域网 IP。当 `.run/config.yaml` 未显式设置 `e2b.sandbox_timeout` 时，生成配置默认写入 `120s`（显式值保留），避免本地 Docker 并发创建耗时偏长时沙箱刚创建即触发云端 30s 过期休眠。空 `e2b.api_key` 使用符合 SDK `e2b_` 加十六进制格式要求的本地占位值 `e2b_0000000000000000000000000000000000000000`，用于通过 SDK 创建请求前的凭据校验；显式 API key 保留。空模板或云端默认模板 `managed-agent-sandbox` 映射为本机镜像前缀下的 `managed-agent-sandbox:latest`，自定义镜像引用保留。初始化前应构建或拉取该镜像。
+绑定环境的生成配置统一连接本环境 e2b-local，并启用 `e2b.local_port_lookup`。`e2b.local_service_host` 固定为 `127.0.0.1`，使后端通过宿主机回环地址访问 Docker 发布端口，不依赖网关返回的虚拟机或局域网 IP。当 `e2b.local_port_lookup` 启用时，`E2BProvider.Create` 在返回句柄前会从宿主机侧短暂轮询沙箱 `envd` 的 `/health`（上限 5 秒，对瞬时 `ECONNREFUSED` / 传输建连错误指数退避重试，失败或超期时 best-effort 清理刚创建的容器），以屏蔽 e2b-local 在虚拟机内探测健康后 macOS 宿主机端口转发尚未完全就绪导致的首次直连失败。当 `.run/config.yaml` 未显式设置 `e2b.sandbox_timeout` 时，生成配置默认写入 `120s`（显式值保留），避免本地 Docker 并发创建耗时偏长时沙箱刚创建即触发云端 30s 过期休眠。空 `e2b.api_key` 使用符合 SDK `e2b_` 加十六进制格式要求的本地占位值 `e2b_0000000000000000000000000000000000000000`，用于通过 SDK 创建请求前的凭据校验；显式 API key 保留。空模板或云端默认模板 `managed-agent-sandbox` 映射为本机镜像前缀下的 `managed-agent-sandbox:latest`，自定义镜像引用保留。初始化前应构建或拉取该镜像。
 
 `code_session.sandbox_api_base_url` 生成为 `http://host.docker.internal:<当前 API 端口>`，每次重启后随动态端口更新。该地址用于本地容器回调宿主机 OMA，需要 Docker 提供 host.docker.internal 解析。
 
-生成 e2b-local 配置时读取沙箱镜像的 Docker architecture，选择对应的 `envd-linux-amd64` 或 `envd-linux-arm64`。镜像不存在或架构不支持时初始化报错。init-envd 逐个补齐缺失的 envd 文件。复用健康栈时仍重新生成配置，配置变化则重建本环境的 e2b-local 并等待健康状态。
+生成 e2b-local 配置时读取沙箱镜像的 Docker architecture，选择对应的 `envd-linux-amd64` 或 `envd-linux-arm64`，并绑定本环境命名卷 `oma-<name>-envdbin`，同时默认设置 `max_concurrent_creates: 4` 与 `max_concurrent_deletes: 4` 限制单环境并发容器创建/销毁对共享 Docker daemon 的争用。镜像不存在或架构不支持时初始化报错。init-envd 将缺失或版本不一致的 envd 文件同步写入 `oma-<name>-envdbin` 命名卷，沙箱容器直接从该卷以只读方式挂载 `/opt/envd`。当 `.run/config.yaml` 配置了 `environment_runner.manager_artifact.path` 时，生成配置额外为 e2b-local 添加 `docker.extra_mounts` 将命名卷 `oma-<name>-managerbin` 只读挂载到沙箱 `/opt/env-runner-ro`，并在栈启动或配置刷新时将本地制品按 `/<sha256>/environment-manager` 原子写入该卷；Runner 在本地模式下优先验证版本并原子切换软链，缺失或版本不匹配时仍回退到原有的 Files API 上传路径。本地 Caddy 反向代理在 `reverse_proxy` 中禁用上游空闲连接复用（`transport http { keepalive off }`），避免容器内 Caddy 跨宿主机回环复用连接与 `oma-server` 的空闲超时发生竞态导致瞬时 `502 unexpected EOF`。复用健康栈时仍重新生成配置，配置变化则重建本环境的 e2b-local 并等待健康状态（Caddy 配置变更通过 reload 或重建生效）。
 
 已有 workspace 的默认环境可能仍保存旧的 `managed-agent-sandbox` 模板。运行 `just dev-init --update` 会在 Yourbatis 事务中锁定已登记的默认环境，将仍使用已知默认模板且没有 build job 的 E2B 环境更新为当前本地模板。普通重复初始化和自定义模板保持原值。
 

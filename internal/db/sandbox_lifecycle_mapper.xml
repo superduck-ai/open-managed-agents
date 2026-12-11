@@ -1,31 +1,32 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mapper namespace="SandboxLifecycleMapper">
     <sql id="targetColumns">
-        work.organization_uuid, work.workspace_uuid, s.external_id AS session_external_id,
+        sandbox.organization_uuid, sandbox.workspace_uuid, s.external_id AS session_external_id,
         COALESCE(cs.external_id, '') AS code_session_external_id,
         COALESCE(CAST(cs.uuid AS text), '') AS code_session_uuid,
         sandbox.uuid AS sandbox_uuid,
         sandbox.provider_sandbox_id, sandbox.state, sandbox.stop_reason
     </sql>
     <sql id="targetTables">
-        FROM environment_work work
-        JOIN sessions s ON s.uuid = work.session_uuid
-            AND s.organization_uuid = work.organization_uuid AND s.workspace_uuid = work.workspace_uuid
-        JOIN environment_sandboxes sandbox ON sandbox.organization_uuid = work.organization_uuid
-            AND sandbox.workspace_uuid = work.workspace_uuid AND sandbox.environment_uuid = work.environment_uuid
-            AND sandbox.work_uuid = work.uuid
+        FROM environment_sandboxes sandbox
+        LEFT JOIN environment_work work ON work.uuid = sandbox.work_uuid
+            AND work.organization_uuid = sandbox.organization_uuid AND work.workspace_uuid = sandbox.workspace_uuid
+            AND work.environment_uuid = sandbox.environment_uuid
+        JOIN sessions s ON s.uuid = COALESCE(sandbox.session_uuid, work.session_uuid)
+            AND s.organization_uuid = sandbox.organization_uuid AND s.workspace_uuid = sandbox.workspace_uuid
         LEFT JOIN LATERAL (
             SELECT code.uuid, code.external_id, code.status, code.deleted_at,
                 code.worker_status, code.idle_since, code.port_last_access_at
             FROM code_sessions code
-            WHERE code.organization_uuid = work.organization_uuid
-                AND code.workspace_uuid = work.workspace_uuid AND code.environment_uuid = work.environment_uuid
-                AND code.session_uuid = work.session_uuid
+            WHERE code.organization_uuid = sandbox.organization_uuid
+                AND code.workspace_uuid = sandbox.workspace_uuid AND code.environment_uuid = sandbox.environment_uuid
+                AND code.session_uuid = s.uuid
+                AND (sandbox.code_session_uuid IS NULL OR code.uuid = sandbox.code_session_uuid)
             ORDER BY code.created_at DESC, code.uuid DESC LIMIT 1
         ) cs ON true
     </sql>
     <sql id="scope">
-        work.organization_uuid = #{scope.OrganizationUUID} AND work.workspace_uuid = #{scope.WorkspaceUUID}
+        sandbox.organization_uuid = #{scope.OrganizationUUID} AND sandbox.workspace_uuid = #{scope.WorkspaceUUID}
         AND sandbox.uuid = #{scope.SandboxUUID} AND sandbox.provider_sandbox_id IS NOT NULL
     </sql>
     <select id="ListCandidates" resultType="sandboxLifecycleRow">
@@ -39,20 +40,20 @@
                 AND cs.worker_status = 'idle' AND cs.idle_since &lt;= #{cutoff}
                 AND NOT EXISTS (
                     SELECT 1 FROM sandbox_tool_calls tc
-                    WHERE tc.organization_uuid = work.organization_uuid
-                        AND tc.workspace_uuid = work.workspace_uuid
+                    WHERE tc.organization_uuid = sandbox.organization_uuid
+                        AND tc.workspace_uuid = sandbox.workspace_uuid
                         AND tc.code_session_uuid = cs.uuid
                         AND tc.state IN ('pending','dispatched','running','cancel_requested')
                 )
                 AND (cs.port_last_access_at IS NULL OR cs.port_last_access_at &lt;= #{cutoff})
-                AND work.state = 'active' AND work.deleted_at IS NULL)
+                AND (sandbox.work_uuid IS NULL OR (work.state = 'active' AND work.deleted_at IS NULL)))
         </if>)
         ORDER BY sandbox.uuid LIMIT #{limit}
     </select>
     <select id="ListRemovedForSession" resultType="sandboxLifecycleRow">
         SELECT <include refid="targetColumns"/> <include refid="targetTables"/>
-        WHERE work.organization_uuid = #{organizationUUID} AND work.workspace_uuid = #{workspaceUUID}
-            AND work.session_uuid = #{sessionUUID} AND (s.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL)
+        WHERE sandbox.organization_uuid = #{organizationUUID} AND sandbox.workspace_uuid = #{workspaceUUID}
+            AND s.uuid = #{sessionUUID} AND (s.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL)
             AND sandbox.provider_sandbox_id IS NOT NULL
             AND sandbox.state = 'stopping' AND sandbox.stop_reason IN ('session_archived', 'session_deleted')
         ORDER BY sandbox.uuid
@@ -63,7 +64,7 @@
     </select>
     <select id="LockTarget" result="optional" resultType="sandboxLifecycleRow">
         SELECT <include refid="targetColumns"/> <include refid="targetTables"/>
-        WHERE <include refid="scope"/> FOR UPDATE OF work, sandbox
+        WHERE <include refid="scope"/> FOR UPDATE OF sandbox
     </select>
     <update id="Claim" result="rows">
         UPDATE code_sessions cs
@@ -80,13 +81,17 @@
                 WHERE s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid
                 AND s.workspace_uuid = cs.workspace_uuid AND s.status = 'idle'
                 AND s.deleted_at IS NULL AND s.archived_at IS NULL AND env.config-&gt;&gt;'type' = 'cloud')
-            AND EXISTS (SELECT 1 FROM environment_work work JOIN environment_sandboxes sandbox
-                ON sandbox.work_uuid = work.uuid AND sandbox.organization_uuid = work.organization_uuid
-                AND sandbox.workspace_uuid = work.workspace_uuid AND sandbox.environment_uuid = work.environment_uuid
+            AND EXISTS (SELECT 1 FROM environment_sandboxes sandbox LEFT JOIN environment_work work
+                ON work.uuid = sandbox.work_uuid AND work.organization_uuid = sandbox.organization_uuid
+                AND work.workspace_uuid = sandbox.workspace_uuid AND work.environment_uuid = sandbox.environment_uuid
                 WHERE sandbox.uuid = #{sandboxUUID} AND sandbox.state = 'running'
-                AND work.organization_uuid = cs.organization_uuid AND work.workspace_uuid = cs.workspace_uuid
-                AND work.environment_uuid = cs.environment_uuid AND work.session_uuid = cs.session_uuid
-                AND work.state = 'active' AND work.deleted_at IS NULL)
+                AND sandbox.organization_uuid = cs.organization_uuid AND sandbox.workspace_uuid = cs.workspace_uuid
+                AND sandbox.environment_uuid = cs.environment_uuid
+                AND (
+                    (sandbox.work_uuid IS NULL AND sandbox.code_session_uuid = cs.uuid)
+                    OR (sandbox.work_uuid IS NOT NULL AND work.session_uuid = cs.session_uuid
+                        AND work.state = 'active' AND work.deleted_at IS NULL)
+                ))
     </update>
     <update id="BeginStop">
         UPDATE environment_sandboxes SET state = 'stopping', stop_reason = 'idle_timeout', updated_at = NOW()
@@ -99,26 +104,35 @@
             AND uuid = #{scope.SandboxUUID} AND state = 'stopping' AND stop_reason IN ('idle_timeout', 'session_archived', 'session_deleted')
     </update>
     <update id="BeginRemovalStop" result="exec">
-        WITH stopping_work AS (
+        WITH target_session AS (
+            SELECT s.uuid, s.deleted_at
+            FROM sessions s
+            JOIN environments env ON env.uuid = s.environment_uuid
+                AND env.organization_uuid = s.organization_uuid AND env.workspace_uuid = s.workspace_uuid
+            WHERE s.organization_uuid = #{organizationUUID}
+                AND s.workspace_uuid = #{workspaceUUID}
+                AND s.uuid = #{sessionUUID}
+                AND (s.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL)
+                AND env.config-&gt;&gt;'type' = 'cloud'
+        ), stopping_work AS (
             UPDATE environment_work work
             SET state = 'stopped', stop_requested_at = COALESCE(work.stop_requested_at, NOW()),
                 stopped_at = COALESCE(work.stopped_at, NOW()), updated_at = NOW()
-            FROM sessions s JOIN environments env ON env.uuid = s.environment_uuid
-                AND env.organization_uuid = s.organization_uuid AND env.workspace_uuid = s.workspace_uuid
+            FROM target_session
             WHERE work.organization_uuid = #{organizationUUID} AND work.workspace_uuid = #{workspaceUUID}
-                AND work.session_uuid = #{sessionUUID}
-                AND s.uuid = work.session_uuid AND s.organization_uuid = work.organization_uuid
-                AND s.workspace_uuid = work.workspace_uuid AND (s.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL)
-                AND env.config-&gt;&gt;'type' = 'cloud'
-            RETURNING work.uuid, s.deleted_at
+                AND work.session_uuid = target_session.uuid
+            RETURNING work.uuid
         )
         UPDATE environment_sandboxes sandbox
         SET state = 'stopping',
-            stop_reason = CASE WHEN stopping_work.deleted_at IS NOT NULL THEN 'session_deleted' ELSE 'session_archived' END,
+            stop_reason = CASE WHEN target_session.deleted_at IS NOT NULL THEN 'session_deleted' ELSE 'session_archived' END,
             updated_at = NOW()
-        FROM stopping_work
+        FROM target_session
         WHERE sandbox.organization_uuid = #{organizationUUID} AND sandbox.workspace_uuid = #{workspaceUUID}
-            AND sandbox.work_uuid = stopping_work.uuid
+            AND (
+                sandbox.session_uuid = target_session.uuid
+                OR sandbox.work_uuid IN (SELECT uuid FROM stopping_work)
+            )
             AND sandbox.provider_sandbox_id IS NOT NULL AND sandbox.state &lt;&gt; 'stopped'
     </update>
 </mapper>

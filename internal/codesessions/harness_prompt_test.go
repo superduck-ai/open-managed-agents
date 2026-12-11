@@ -81,10 +81,8 @@ func TestHarnessModelConfigurationLayers(t *testing.T) {
 					t.Fatalf("unexpected prompt text %q", omitted)
 				}
 			}
-			if tt.child == nil && (!strings.Contains(prompt, "## Delegating to subagents") ||
-				!strings.Contains(prompt, "You cannot define inline agents.") ||
-				!strings.Contains(prompt, "does not list configured presets")) {
-				t.Fatal("root prompt lacks predefined-only delegation guidance")
+			if tt.child == nil && strings.Contains(prompt, "## Delegating to subagents") {
+				t.Fatal("delegation guidance should be supplied by tooldelegation ToolGuidance, not static L0 template")
 			}
 			if tt.name == "specialist" && !strings.Contains(prompt, "## Skills unavailable") {
 				t.Fatal("skill-less specialist prompt lacks unavailable skills guidance")

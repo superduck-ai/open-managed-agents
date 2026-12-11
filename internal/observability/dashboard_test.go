@@ -40,7 +40,7 @@ func TestDashboardCatalogRejectsInconsistentDefinitions(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			copied := &dashboardCatalog{Queries: map[string]querySpec{}, templates: catalog.templates}
+			copied := &dashboardCatalog{Queries: map[string]querySpec{}, templates: catalog.templates, spanTemplates: catalog.spanTemplates}
 			for name, query := range catalog.Queries {
 				copied.Queries[name] = query
 			}

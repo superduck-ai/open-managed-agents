@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
-	"strings"
 	"sync"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
 )
 
 const (
@@ -146,40 +145,15 @@ func NewEngine(opts Options) (*Engine, error) {
 	}, nil
 }
 
-var (
-	structuredContextOverflowPattern = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])context[\s_-](?:length|window)[\s_-](?:exceed(?:ed|s)?|overflow(?:ed)?|limit[\s_-]exceeded)(?:$|[^a-z0-9])`)
-	maxContextLengthPattern          = regexp.MustCompile(`(?i)\b(?:maximum|max)(?:\s+(?:allowed|supported))?\s+context\s+(?:length|window)\b`)
-	tooLargeForContextPattern        = regexp.MustCompile(`(?i)\b(?:request|prompt|input|messages?)\s+(?:is\s+|are\s+)?too\s+(?:large|long)\s+for\s+(?:(?:this|the)\s+)?(?:model(?:'s)?\s+)?context(?:\s+window)?\b`)
-	tooLargeForModelPattern          = regexp.MustCompile(`(?i)\b(?:input|prompt|request)\s+(?:is\s+)?too\s+(?:long|large)\s+for\s+(?:this|the)\s+model\b`)
-	exceedsModelContextPattern       = regexp.MustCompile(`(?i)\b(?:input|prompt|request|messages?)\b.{0,40}\b(?:exceed(?:s|ed)?|overflows?|is\s+larger\s+than)\b.{0,40}\b(?:the\s+)?(?:model(?:'s)?\s+)?context(?:\s+(?:length|window))?\b`)
-	inputRangeOverflowPattern        = regexp.MustCompile(`InternalError\.Algo\.InvalidParameter:\s*Range of input length should be \[1,\s*[1-9]\d*\]`)
-)
-
 func DefaultIsContextOverflow(err error, errorType string) bool {
-	if errorType == ContextWindowExceededCode || strings.EqualFold(errorType, "context_window_exceeded") {
+	if errorType == ContextWindowExceededCode {
 		return true
 	}
 	var overflowErr *ContextWindowExceededError
 	if errors.As(err, &overflowErr) {
 		return true
 	}
-	if err == nil {
-		return false
-	}
-	detail := err.Error()
-	lower := strings.ToLower(detail)
-	if strings.Contains(lower, "prompt is too long") ||
-		strings.Contains(lower, "context_length_exceeded") ||
-		strings.Contains(lower, "context window exceeded") ||
-		strings.Contains(lower, "maximum context length") {
-		return true
-	}
-	return structuredContextOverflowPattern.MatchString(detail) ||
-		maxContextLengthPattern.MatchString(detail) ||
-		tooLargeForContextPattern.MatchString(detail) ||
-		tooLargeForModelPattern.MatchString(detail) ||
-		exceedsModelContextPattern.MatchString(detail) ||
-		inputRangeOverflowPattern.MatchString(detail)
+	return llm.IsContextWindowExceededError(err, errorType)
 }
 
 func (e *Engine) Name() string {

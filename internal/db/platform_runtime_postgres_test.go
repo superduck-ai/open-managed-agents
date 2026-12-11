@@ -125,4 +125,21 @@ func TestPlatformRuntimeFilestoreScopePostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+	t.Run("无 environment_work 的沙箱按 session_uuid 校验作用域", func(t *testing.T) {
+		const sandbox = "63000000-0000-4000-8000-000000000012"
+		const otherSession = "63000000-0000-4000-8000-000000000013"
+		execFixture(`INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,session_uuid,provider,template,state) VALUES ($1,'envsbx_workless',$2,$3,'63000000-0000-4000-8000-000000000009','env_runtime',$4,'e2b','managed-agent-sandbox','running')`, sandbox, target, workspace, session)
+		defer execFixture(`DELETE FROM environment_sandboxes WHERE uuid=$1`, sandbox)
+		if _, err := store.ResolveFilestoreTokenScope(ctx, target, account, workspace, "wrkspc_runtime", "wrkspc_runtime", "claude_chat_runtime", sandbox); err != nil {
+			t.Fatalf("workless running sandbox err=%v", err)
+		}
+		execFixture(`UPDATE environment_sandboxes SET state='stopped' WHERE uuid=$1`, sandbox)
+		if _, err := store.ResolveFilestoreTokenScope(ctx, target, account, workspace, "wrkspc_runtime", "wrkspc_runtime", "claude_chat_runtime", sandbox); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("stopped sandbox err=%v, want ErrNotFound", err)
+		}
+		execFixture(`UPDATE environment_sandboxes SET state='running', session_uuid=$2 WHERE uuid=$1`, sandbox, otherSession)
+		if _, err := store.ResolveFilestoreTokenScope(ctx, target, account, workspace, "wrkspc_runtime", "wrkspc_runtime", "claude_chat_runtime", sandbox); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("other session sandbox err=%v, want ErrNotFound", err)
+		}
+	})
 }

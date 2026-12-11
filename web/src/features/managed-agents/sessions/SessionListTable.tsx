@@ -1,6 +1,7 @@
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef } from '@tanstack/react-table';
 import { Archive, Bot, Copy, Eye, Info, MessageSquare, Pencil, X } from 'lucide-react';
 import { useMemo, type MouseEvent } from 'react';
+import { useOptionalAuth } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
 import { cn } from '../../../shared/lib/utils';
 import { Button } from '../../../shared/ui/button';
@@ -43,6 +44,11 @@ import {
   navigateToInternalHref,
   objectRecord,
 } from '../utils';
+import {
+  CLOUD_HARNESS_RUNTIME,
+  executionRuntimeLabel,
+  hasSelectableExecutionRuntimes,
+} from './sessionExecutionRuntime';
 import { SessionStatusPill } from './sessionTimeline';
 
 export type SessionListActions = {
@@ -200,6 +206,7 @@ export function SessionListTable({
   actions: SessionListActions;
 }) {
   const { msg } = useI18n();
+  const showHarnessBadge = hasSelectableExecutionRuntimes(useOptionalAuth()?.sessionExecutionRuntimes?.available);
   const columns = useMemo<ColumnDef<SessionApiResponse>[]>(
     () => [
       {
@@ -235,13 +242,20 @@ export function SessionListTable({
         header: msg('common.status', 'Status'),
         size: 112,
         cell: ({ row }) => (
-          <SessionStatusPill
-            status={
-              row.original.archived_at
-                ? msg('common.archived', 'Archived')
-                : localizedEntityStatusLabel('sessions', row.original, msg)
-            }
-          />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <SessionStatusPill
+              status={
+                row.original.archived_at
+                  ? msg('common.archived', 'Archived')
+                  : localizedEntityStatusLabel('sessions', row.original, msg)
+              }
+            />
+            {(showHarnessBadge || row.original.execution_runtime === CLOUD_HARNESS_RUNTIME) && (
+              <span className="inline-flex items-center rounded-md border border-border/70 bg-muted/40 px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                {executionRuntimeLabel(row.original.execution_runtime, msg)}
+              </span>
+            )}
+          </div>
         ),
       },
       {
@@ -310,7 +324,7 @@ export function SessionListTable({
         ),
       },
     ],
-    [msg, workspaceId, busyAction, actions, agentNames],
+    [msg, workspaceId, busyAction, actions, agentNames, showHarnessBadge],
   );
   const table = useReactTable({
     data: sessions,

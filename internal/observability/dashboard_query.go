@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"sync"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 const dashboardQueryConcurrency = 6
@@ -13,9 +15,10 @@ const dashboardQueryConcurrency = 6
 type Row map[string]any
 
 type DashboardRequest struct {
-	Tab   string
-	Model string
-	Tool  string
+	Tab     string
+	Model   string
+	Tool    string
+	Runtime string
 }
 
 var dashboardIntervals = []time.Duration{
@@ -55,11 +58,57 @@ func (b *OpenObserve) Dashboard(ctx context.Context, scope Scope, window Window,
 	if err != nil {
 		return nil, invalidDashboard(err)
 	}
-	source, err := b.scopedQuery(scope)
+	hasSpans := b.config.SpansStream != ""
+	if hasSpans && request.Runtime == sessioncontract.CloudHarnessRuntime {
+		spanSource, spanErr := b.scopedSpanQuery(scope)
+		if spanErr != nil {
+			return nil, spanErr
+		}
+		return b.runDashboardQueries(ctx, queries, func(name string) ([]Row, error) {
+			return b.dashboardSpanQuery(ctx, catalog, name, window, sqlParams{Source: spanSource, Start: window.Start.UnixMilli(), End: window.End.UnixMilli(), Interval: dashboardInterval(window), Model: request.Model, Tool: request.Tool})
+		})
+	}
+	logSource, err := b.scopedQuery(scope)
 	if err != nil {
 		return nil, err
 	}
-	params := sqlParams{Source: source, Start: window.Start.UnixMilli(), End: window.End.UnixMilli(), Interval: dashboardInterval(window), Model: request.Model, Tool: request.Tool}
+	logParams := sqlParams{Source: logSource, Start: window.Start.UnixMilli(), End: window.End.UnixMilli(), Interval: dashboardInterval(window), Model: request.Model, Tool: request.Tool}
+	if !hasSpans || (request.Runtime != "" && request.Runtime != sessioncontract.CloudHarnessRuntime) {
+		return b.runDashboardQueries(ctx, queries, func(name string) ([]Row, error) {
+			return b.dashboardQuery(ctx, catalog, name, window, logParams)
+		})
+	}
+	spanSource, err := b.scopedSpanQuery(scope)
+	if err != nil {
+		return nil, err
+	}
+	spanParams := sqlParams{Source: spanSource, Start: window.Start.UnixMilli(), End: window.End.UnixMilli(), Interval: dashboardInterval(window), Model: request.Model, Tool: request.Tool}
+	return b.runDashboardQueries(ctx, queries, func(name string) ([]Row, error) {
+		var (
+			logRows  []Row
+			spanRows []Row
+			logErr   error
+			spanErr  error
+			group    sync.WaitGroup
+		)
+		group.Go(func() {
+			logRows, logErr = b.dashboardQuery(ctx, catalog, name, window, logParams)
+		})
+		group.Go(func() {
+			spanRows, spanErr = b.dashboardSpanQuery(ctx, catalog, name, window, spanParams)
+		})
+		group.Wait()
+		if logErr != nil {
+			return nil, logErr
+		}
+		if spanErr != nil {
+			return nil, spanErr
+		}
+		return mergeDashboardQueryRows(name, catalog.Queries[name].Size, logRows, spanRows), nil
+	})
+}
+
+func (b *OpenObserve) runDashboardQueries(ctx context.Context, queries []string, run func(string) ([]Row, error)) (map[string][]Row, error) {
 	results := make([][]Row, len(queries))
 	errs := make([]error, len(queries))
 	slots := make(chan struct{}, dashboardQueryConcurrency)
@@ -68,7 +117,7 @@ func (b *OpenObserve) Dashboard(ctx context.Context, scope Scope, window Window,
 		group.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
-			results[index], errs[index] = b.dashboardQuery(ctx, catalog, name, window, params)
+			results[index], errs[index] = run(name)
 		})
 	}
 	group.Wait()
@@ -96,6 +145,23 @@ func (b *OpenObserve) dashboardQuery(ctx context.Context, catalog *dashboardCata
 		return nil, invalidDashboard(err)
 	}
 	body, err := b.searchRaw(ctx, window, sql, spec.Size)
+	if err != nil {
+		return nil, err
+	}
+	return decodeRows(body)
+}
+
+func (b *OpenObserve) dashboardSpanQuery(ctx context.Context, catalog *dashboardCatalog, name string, window Window, params sqlParams) ([]Row, error) {
+	spec := catalog.Queries[name]
+	if spec.Window == windowCompare {
+		window = previousWindow(window)
+	}
+	params.From = window.Start.UnixMilli()
+	sql, err := catalog.renderSpan(name, params)
+	if err != nil {
+		return nil, invalidDashboard(err)
+	}
+	body, err := b.searchSpanRaw(ctx, window, sql, spec.Size)
 	if err != nil {
 		return nil, err
 	}

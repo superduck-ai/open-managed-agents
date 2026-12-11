@@ -188,7 +188,7 @@ func TestSandboxPreparationDoesNotRenewTerminalOwners(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := runner.renewSandboxPreparation(t.Context(), record, work, "preparation-fixture", provider.ttl)
+			err := runner.renewSandboxPreparation(t.Context(), record, &work, "preparation-fixture", provider.ttl)
 			if !errors.Is(err, db.ErrInvalidState) || provider.renewals != 0 {
 				t.Fatalf("terminal owner renewed: error=%v renewals=%d", err, provider.renewals)
 			}

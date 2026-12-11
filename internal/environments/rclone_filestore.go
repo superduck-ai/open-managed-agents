@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ const (
 	rcloneReadyPath           = rcloneStateDirectory + "/ready"
 	rcloneUploadsDestination  = "/mnt/session/uploads"
 	rcloneSkillsDestination   = "/root/.claude/skills"
-	rcloneReadyPollInterval   = 200 * time.Millisecond
+	rcloneReadyPollInterval   = 50 * time.Millisecond
 	rcloneReadyTimeout        = 20 * time.Second
 	rcloneCommandGraceTimeout = 5 * time.Second
 	rcloneConfigCleanupTries  = 3
@@ -164,4 +165,13 @@ func rcloneConfigPermissionsCommand() string {
 
 func rcloneConfigCleanupCommand() string {
 	return "rm -f " + shellQuote(rcloneConfigPath)
+}
+
+func rcloneWaitReadyCommand(pollInterval time.Duration) string {
+	if pollInterval <= 0 {
+		pollInterval = rcloneReadyPollInterval
+	}
+	seconds := float64(pollInterval) / float64(time.Second)
+	sleepArg := strconv.FormatFloat(seconds, 'f', -1, 64)
+	return "while [ ! -e " + shellQuote(rcloneReadyPath) + " ]; do sleep " + sleepArg + " 2>/dev/null || sleep 1; done"
 }

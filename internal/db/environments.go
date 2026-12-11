@@ -117,6 +117,8 @@ type EnvironmentSandbox struct {
 	EnvironmentExternalID string
 	WorkUUID              *string
 	WorkExternalID        *string
+	SessionUUID           *string
+	CodeSessionUUID       *string
 	Provider              string
 	Template              string
 	ProviderSandboxID     *string
@@ -493,6 +495,11 @@ func (d *DB) GetPendingEnvironmentSandboxForWork(ctx context.Context, work Envir
 	return row.sandbox(), found, err
 }
 
+func (d *DB) GetPendingEnvironmentSandboxForCodeSession(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string) (EnvironmentSandbox, bool, error) {
+	row, found, err := NewEnvironmentSandboxMapper(d.mapperDB).FindPendingForCodeSession(ctx, organizationUUID, workspaceUUID, codeSessionUUID)
+	return row.sandbox(), found, err
+}
+
 func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID string, externalID, state string, providerSandboxID *string, lastError *string, stoppedAt *time.Time) error {
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewEnvironmentSandboxMapper(executor)
@@ -504,6 +511,41 @@ func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID st
 			ProviderSandboxID: providerSandboxID, LastError: lastError, StoppedAt: stoppedAt,
 		})
 	})
+}
+
+func (d *DB) RetireStaleCreatingSandbox(ctx context.Context, workspaceUUID, sandboxUUID, reason string) (string, bool, error) {
+	if workspaceUUID == "" || sandboxUUID == "" {
+		return "", false, nil
+	}
+	var providerSandboxID string
+	var retired bool
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentSandboxMapper(executor)
+		row, found, err := mapper.FindByUUID(ctx, workspaceUUID, sandboxUUID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		if _, _, err := mapper.LockOwnerSession(ctx, workspaceUUID, row.ExternalID); err != nil {
+			return err
+		}
+		current, found, err := mapper.FindByUUID(ctx, workspaceUUID, sandboxUUID)
+		if err != nil || !found || current.State != "creating" {
+			return err
+		}
+		if current.ProviderSandboxID != nil {
+			providerSandboxID = *current.ProviderSandboxID
+		}
+		rows, err := mapper.RetireCreatingByUUID(ctx, workspaceUUID, sandboxUUID, reason, time.Now().UTC())
+		if err != nil {
+			return err
+		}
+		retired = rows == 1
+		return nil
+	})
+	return providerSandboxID, retired, err
 }
 
 func (d *DB) GetActiveEnvironmentSandboxForWork(ctx context.Context, workspaceUUID string, environmentExternalID, workExternalID string) (EnvironmentSandbox, error) {
@@ -632,7 +674,8 @@ func environmentSandboxWriteParamsFrom(sandbox EnvironmentSandbox) environmentSa
 		UUID: sandbox.UUID, ExternalID: sandbox.ExternalID, OrganizationUUID: sandbox.OrganizationUUID,
 		WorkspaceUUID: sandbox.WorkspaceUUID, EnvironmentUUID: sandbox.EnvironmentUUID,
 		EnvironmentExternalID: sandbox.EnvironmentExternalID, WorkUUID: sandbox.WorkUUID,
-		WorkExternalID: sandbox.WorkExternalID, Provider: sandbox.Provider, Template: sandbox.Template,
+		WorkExternalID: sandbox.WorkExternalID, SessionUUID: sandbox.SessionUUID,
+		CodeSessionUUID: sandbox.CodeSessionUUID, Provider: sandbox.Provider, Template: sandbox.Template,
 		ProviderSandboxID: sandbox.ProviderSandboxID, State: sandbox.State,
 		Metadata:  agentJSONArg(sandbox.Metadata),
 		LastError: sandbox.LastError, CreatedAt: sandbox.CreatedAt,
@@ -698,7 +741,8 @@ func (r environmentSandboxMapperRow) sandbox() EnvironmentSandbox {
 		UUID: r.UUID, ExternalID: r.ExternalID, OrganizationUUID: r.OrganizationUUID,
 		WorkspaceUUID: r.WorkspaceUUID, EnvironmentUUID: r.EnvironmentUUID,
 		EnvironmentExternalID: r.EnvironmentExternalID, WorkUUID: r.WorkUUID,
-		WorkExternalID: r.WorkExternalID, Provider: r.Provider, Template: r.Template,
+		WorkExternalID: r.WorkExternalID, SessionUUID: r.SessionUUID,
+		CodeSessionUUID: r.CodeSessionUUID, Provider: r.Provider, Template: r.Template,
 		ProviderSandboxID: r.ProviderSandboxID, State: r.State, Metadata: bytes.Clone(r.Metadata),
 		LastError: r.LastError, CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, StoppedAt: r.StoppedAt,
 	}

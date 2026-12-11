@@ -143,6 +143,15 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 		)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
+	end := call.UpdatedAt
+	if call.FinishedAt != nil && !call.FinishedAt.IsZero() {
+		end = *call.FinishedAt
+	}
+	errCode := ""
+	if call.ErrorCode != nil {
+		errCode = *call.ErrorCode
+	}
+	h.emitSettledHarnessToolSpan(ctx, code, settlement, inspection.Tool, call.ThreadID, "", call.CreatedAt, end, result, errCode, true)
 	h.notifyHarnessBatchReady(ctx, event.SessionUUID, event.ThreadUUID, settlement)
 	decision, _ := h.resolveToolEventStatus(ctx, event, settlement.Status, settlement.Wake)
 	return decision

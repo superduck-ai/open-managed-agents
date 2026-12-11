@@ -1,21 +1,24 @@
 # DSH 可观测性
 
-OMA 以 DSH Session v4 原生事件作为可观测数据合同，提供三项能力：
+OMA 兼容两类运行时观测模型：legacy `oma-brain-dsh` 会话继续使用 DSH Session v4 原生事件账本（`oma_dsh` 日志流）；`cloud_harness` 会话采用 Span-First 模式（`oma_agent_spans` Traces 流），在查询侧按需于内存中无库查询地投影为 DSH v4 轨迹供既有 `DshTrajectory` 组件消费，并对工作区/Agent 看板执行双流聚合，提供三项能力：
 
-1. **轨迹**：会话详情页按泳道查看单个会话的原生事件。
-2. **看板**：工作区与 Agent 范围的耗时、错误、调用量与 Token 聚合。
-3. **OTel 导出**：Brain 产出 span，由 OMA 推送到客户配置的 OTLP 目标，见 [DSH OTel 导出](dsh-otel-export.md)。
+1. **轨迹**：会话详情页按泳道查看单个会话的原生事件（legacy 直接回放 `oma_dsh`，`cloud_harness` 由 `oma_agent_spans` 投影）。
+2. **看板**：工作区与 Agent 范围的耗时、错误、调用量与 Token 聚合（自动按 `ExecutionRuntime` 路由或双流合并）。
+3. **OTel 导出**：Brain 与 `agentspans.Sink` 产出 span，由 OMA 推送到客户配置的 OTLP 目标，见 [DSH OTel 导出](dsh-otel-export.md)。
 
 ```mermaid
 flowchart LR
     App[业务应用] -->|traceparent| API[OMA API]
     API --> Brain[oma-brain-dsh]
+    API --> Harness[oma-harness-worker / codesessions]
     Brain -->|OTLP logs| LogIngress[OMA logs 入口]
     Brain -->|OTLP traces| TraceIngress[OMA traces 入口]
+    Harness -->|agentspans.Sink OTLP traces| OOSpans[(OpenObserve oma_agent_spans)]
+    Harness -->|ExportCustomer| Queue[JetStream 投递队列]
     LogIngress -->|注入可信身份 + 结构化属性| OO[(OpenObserve oma_dsh)]
-    OO --> Trajectory[会话轨迹]
-    OO --> Dashboard[看板]
-    TraceIngress --> Queue[JetStream 投递队列]
+    OO --> Trajectory[会话轨迹 / 看板]
+    OOSpans -->|SpanPage DSH v4 投影 / span_queries.sql| Trajectory
+    TraceIngress --> Queue
     Queue --> Dest[客户 OTLP 目标]
 ```
 
@@ -51,7 +54,7 @@ Reporter 队列 4096、单批 128、周期 250ms、请求超时 2s。关闭 Sess
 
 本地 dev-init 默认启用独立 OpenObserve，其他部署默认关闭。启用但配置不完整时输出结构化 warning 并关闭该组件，不影响启动与聊天。启动与 readiness 不探测 OpenObserve；运行中不可达只导致上报或查询失败，恢复后自动继续，失败期间的数据可能丢失。
 
-配置删除了 `observability.openobserve.traces_stream`，logs stream 默认 `oma_dsh`，严格解析拒绝旧字段。Brain 使用 `OMA_API_URL` 上报。根 Compose、dev-init 与 verify-be 的 OpenObserve 固定 v1.1.2，配置测试防止版本偏离。
+配置提供 `observability.openobserve.logs_stream`（默认 `oma_dsh`）与 `observability.openobserve.spans_stream`（默认 `oma_agent_spans`），严格解析仍拒绝废弃字段 `traces_stream`。`spans_stream` 为空时查询自动退化为仅访问 `oma_dsh`。Brain 使用 `OMA_API_URL` 上报；Cloud Harness 控制面与 Worker 通过 `agentspans.Sink` 直写 `oma_agent_spans`。根 Compose、dev-init 与 verify-be 的 OpenObserve 固定 v1.1.2，配置测试防止版本偏离。
 
 ## 4. 结构化属性
 
@@ -133,8 +136,11 @@ flowchart LR
   SV -->|按 render 类型映射；subagents 用 PostgreSQL 补全名称| UI
 ```
 
-- **接口**：`GET /api/organizations/{org}/observability/dashboards/{overview|models|tools|subagents}`，参数 `agent_id`、`session_id`、`agent_version`（多值）、`start_time`、`end_time`，模型 tab 可带 `model`，工具 tab 可带 `tool`。带 `session_id` 时先校验归属（否则 404）。一次返回该 tab 全部 panel。
-- **声明式目录**：`internal/observability/dashboard/catalog.json` 定义 tab → panel（`render`、`unit`、`span`、`query` 与字段、对比与副值、`trend`/`trend_series`、Top N、表格列、`requires: agent`）与每个查询的窗口、`lookback`、行数上限。SQL 在同目录 `queries.sql` 中以 `text/template` 的 `{{define}}` 块定义，块名与查询键一致。加载时校验全部引用；单测渲染每条查询并断言租户条件。
+- **接口**：`GET /api/organizations/{org}/observability/dashboards/{overview|models|tools|subagents}`，参数 `agent_id`、`session_id`、`agent_version`（多值）、`start_time`、`end_time`，模型 tab 可带 `model`，工具 tab 可带 `tool`。带 `session_id` 时先校验归属（否则 404）并读取其 `ExecutionRuntime`。一次返回该 tab 全部 panel。
+- **双流路由与合并**：
+  - 单会话看板且 `ExecutionRuntime == "cloud_harness"` 仅查 `oma_agent_spans`（`_search?type=traces`，模板位于 `internal/observability/dashboard/span_queries.sql`）；其他会话仅查 `oma_dsh`。
+  - 工作区或 Agent 范围看板与会话列表（`List`）在启用 `spans_stream` 时并发查询 `oma_dsh` 与 `oma_agent_spans` 并按查询语义合并（计数/Token/错误求合、比率重算、分位数仅一侧非空时原样透传）；`cloud_harness` 轨迹分页（`Service.Page` → `OpenObserve.SpanPage`）从 `oma_agent_spans` 读取分段 Span 在内存中无库投影为 DSH v4 `Page`（包括完整系统提示词 `system/message`、工具定义 `request/header` 与步级注入上下文 `developer/message`）。
+- **声明式目录**：`internal/observability/dashboard/catalog.json` 定义 tab → panel（`render`、`unit`、`span`、`query` 与字段、对比与副值、`trend`/`trend_series`、Top N、表格列、`requires: agent`）与每个查询的窗口、`lookback`、行数上限。SQL 在同目录 `queries.sql` 与 `span_queries.sql` 中以 `text/template` 的 `{{define}}` 块定义，块名与查询键一致。加载时校验全部引用；单测渲染每条查询并断言租户条件。
 - **租户与过滤**：`{{.Source}}` 由后端生成，固定带组织、工作区、可选 Agent 与版本；模型、工具筛选只接受 1–256 个可见 ASCII 字符并经 `q` 转义，客户端不能提交 SQL。
 - **上一周期**：`window: compare` 的查询把搜索窗口扩展为“上一同长窗口 + 当前窗口”，SQL 拆成 `x` 与 `x_previous` 两列；计数类字段空区间返回 0。
 - **开始事件回看**：turn 与工具调用需要配对开始事件，引用这两类 CTE 的查询声明 `lookback: true`（SQL 必须用 `.From` 限定统计下界），搜索起点再向前 24 小时，统计仍按结束时间落在窗口内；超过 24 小时的 turn 不计入。

@@ -14,6 +14,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/tracecontext"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -78,6 +79,56 @@ func (d *DB) StartHarnessSubagent(ctx context.Context, lease HarnessTurnLease, c
 	return events, nil
 }
 
+func (d *DB) InterruptHarnessSubagent(ctx context.Context, lease HarnessTurnLease, code CodeSession, threadExternalID string) ([]SessionEvent, *HarnessControlSignal, error) {
+	lease = lease.normalized()
+	var (
+		events []SessionEvent
+		signal *HarnessControlSignal
+	)
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		session, err := lockSessionForEvents(ctx, NewSessionMapper(executor), lease.Ref.WorkspaceUUID, code.SessionExternalID)
+		if err != nil {
+			return err
+		}
+		if !harnessSessionMatches(session, lease.Ref) || code.UUID != lease.CodeSessionUUID {
+			return ErrWorkerEpochMismatch
+		}
+		if _, _, err := NewCodeSessionMapper(executor).LockLatestInputState(ctx, session.WorkspaceUUID, session.UUID); err != nil {
+			return err
+		}
+		row, found, err := NewCloudHarnessMapper(executor).Lock(ctx, lease.Ref)
+		if err != nil {
+			return err
+		}
+		if !found || row.State != "running" || row.WorkerEpoch != lease.Epoch || row.TaskKind != HarnessToolTask || row.isChild() {
+			return ErrWorkerEpochMismatch
+		}
+		threadMapper := NewSessionThreadMapper(executor)
+		primaryRow, err := threadMapper.FindPrimary(ctx, session.WorkspaceUUID, session.ExternalID)
+		if err != nil {
+			return err
+		}
+		primary := primaryRow.thread()
+		childRow, err := threadMapper.FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, threadExternalID)
+		if err != nil {
+			return mapNoRows(err)
+		}
+		child := childRow.thread()
+		if child.ParentThreadUUID == nil || *child.ParentThreadUUID != primary.UUID {
+			return ErrNotFound
+		}
+		if child.ArchivedAt != nil || child.Status == "terminated" {
+			return ErrSessionInputConflict
+		}
+		events, signal, err = interruptHarnessChildTx(ctx, executor, session, primary, child, false, time.Now().UTC())
+		return err
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return events, signal, nil
+}
+
 func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, row harnessTurnRow, tool HarnessTool, delegation HarnessDelegation) ([]SessionEvent, error) {
 	mapper := NewSessionThreadMapper(executor)
 	primaryRow, err := mapper.FindPrimary(ctx, session.WorkspaceUUID, session.ExternalID)
@@ -94,7 +145,12 @@ func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, se
 	if err := requireHarnessLease(cloudMapper.MarkToolDelegated(ctx, lease.Ref, tool.UUID, child.UUID)); err != nil {
 		return nil, err
 	}
-	raw, err := json.Marshal(HarnessTurnMessage{Text: delegation.Prompt})
+	turnMsg := HarnessTurnMessage{Text: delegation.Prompt}
+	if row.TraceID != "" && row.TurnSpanID != "" {
+		turnMsg.TraceParent = tracecontext.Format(row.TraceID, row.TurnSpanID, row.TraceSampled)
+		turnMsg.TraceState = row.TraceState
+	}
+	raw, err := json.Marshal(turnMsg)
 	if err != nil {
 		return nil, err
 	}
@@ -173,6 +229,19 @@ func resolveHarnessDelegationThread(ctx context.Context, executor yourbatis.Exec
 			return SessionThread{}, ErrSessionInputConflict
 		}
 		return child, nil
+	}
+	existing, err := mapper.List(ctx, session.WorkspaceUUID, session.ExternalID)
+	if err != nil {
+		return SessionThread{}, err
+	}
+	activeChildren := 0
+	for _, item := range existing {
+		if item.ParentThreadUUID != nil && item.ArchivedAt == nil && item.Status != "terminated" {
+			activeChildren++
+		}
+	}
+	if activeChildren >= sessioncontract.HarnessMaxSubagentThreads {
+		return SessionThread{}, ErrSubagentCapacityReached
 	}
 	id, err := ids.New("sthr_")
 	if err != nil {

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"charm.land/fantasy"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
@@ -83,7 +82,7 @@ func TestHarnessModelReplaysAnthropicThinkingAndRedactedBlocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, _, err := worker.model(t.Context(), config, []fantasy.Tool{fantasy.FunctionTool{Name: "Bash"}}, server.Client())
+	model, _, err := worker.model(t.Context(), config, []cloudharness.ToolSchema{{Name: "Bash"}}, server.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,7 +175,7 @@ func TestHarnessModelReplaysChatCompletionsReasoningContent(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			model, _, err := worker.model(t.Context(), config, []fantasy.Tool{fantasy.FunctionTool{Name: "Bash"}}, server.Client())
+			model, _, err := worker.model(t.Context(), config, []cloudharness.ToolSchema{{Name: "Bash"}}, server.Client())
 			if err != nil {
 				t.Fatal(err)
 			}

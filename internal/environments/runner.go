@@ -331,7 +331,7 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 	providerSandboxID := sandbox.ID
 
 	parentCtx := ctx
-	preparationCtx, stopLease, err := r.startSandboxPreparation(ctx, record, *work, providerSandboxID)
+	preparationCtx, stopLease, err := r.startSandboxPreparation(ctx, record, work, providerSandboxID)
 	if err != nil {
 		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
 		return true, err
@@ -487,6 +487,16 @@ func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, re
 	if r.cfg.EnvironmentRunner.AgentMode != "brain" {
 		return nil
 	}
+	if err := r.waitForBrainSandboxReady(ctx, run, record); err != nil {
+		return err
+	}
+	return r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "running", &providerSandboxID, nil, nil)
+}
+
+func (r *Runner) waitForBrainSandboxReady(ctx context.Context, run *runnerRun, record db.EnvironmentSandbox) error {
+	if r.cfg.EnvironmentRunner.AgentMode != "brain" {
+		return nil
+	}
 	ctx = run.begin(ctx, "sandbox_tool_calls_ready")
 	readyCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -498,7 +508,7 @@ func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, re
 			return err
 		}
 		if ready {
-			break
+			return nil
 		}
 		select {
 		case <-readyCtx.Done():
@@ -506,8 +516,6 @@ func (r *Runner) markBrainSandboxRunning(ctx context.Context, run *runnerRun, re
 		case <-ticker.C:
 		}
 	}
-
-	return r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "running", &providerSandboxID, nil, nil)
 }
 
 func (r *Runner) provisionCreatedSandboxPackages(
@@ -710,8 +718,22 @@ func (r *Runner) prepareManagedAgentLaunch(
 	if !found {
 		return nil, fmt.Errorf("load managed agent Session: %w", db.ErrNotFound)
 	}
+	return r.prepareManagedAgentLaunchForSession(ctx, env, session)
+}
+
+func (r *Runner) prepareManagedAgentLaunchForSession(
+	ctx context.Context,
+	env db.Environment,
+	session db.Session,
+) (*managedAgentLaunchPreparation, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if !cloudEnvironment(env) && !selfHostedEnvironment(env) {
+		return nil, nil
+	}
 	recoveryCodeSessionID := ""
-	codeSession, err := r.db.GetActiveCodeSessionForEnvironmentWork(ctx, *work, session.UUID)
+	codeSession, err := r.db.GetActiveCodeSessionForSession(ctx, session.OrganizationUUID, session.WorkspaceUUID, env.UUID, session.UUID)
 	if err == nil {
 		recoveryCodeSessionID = codeSession.ExternalID
 	} else if !errors.Is(err, db.ErrNotFound) {
@@ -907,18 +929,22 @@ func (r *Runner) createManagedAgentRuntimeLaunch(
 	}, nil
 }
 
+func managedAgentRuntimeMetadataPatch(launch managedAgentRuntimeLaunch) (json.RawMessage, error) {
+	return json.Marshal(map[string]any{
+		"claude_code_session_id":        launch.CodeSessionID,
+		"claude_code_public_session_id": launch.PublicSessionID,
+		"claude_code_sdk_url_path":      launch.SDKURLPath,
+		"runtime":                       "claude_code_local",
+	})
+}
+
 func (r *Runner) publishManagedAgentRuntime(
 	ctx context.Context,
 	session db.Session,
 	work db.EnvironmentWork,
 	launch managedAgentRuntimeLaunch,
 ) error {
-	metadataPatch, err := json.Marshal(map[string]any{
-		"claude_code_session_id":        launch.CodeSessionID,
-		"claude_code_public_session_id": launch.PublicSessionID,
-		"claude_code_sdk_url_path":      launch.SDKURLPath,
-		"runtime":                       "claude_code_local",
-	})
+	metadataPatch, err := managedAgentRuntimeMetadataPatch(launch)
 	if err != nil {
 		return err
 	}
@@ -1020,14 +1046,18 @@ func (r *Runner) runSandboxCommand(ctx context.Context, sandboxID, command strin
 		return err
 	}
 	if result.ExitCode != 0 {
-		return fmt.Errorf(
-			"sandbox command exited with code %d: stdout=%q stderr=%q",
-			result.ExitCode,
-			truncateSandboxCommandOutput(result.Stdout),
-			truncateSandboxCommandOutput(result.Stderr),
-		)
+		return sandboxCommandExitError(result)
 	}
 	return nil
+}
+
+func sandboxCommandExitError(result e2bruntime.CommandResult) error {
+	return fmt.Errorf(
+		"sandbox command exited with code %d: stdout=%q stderr=%q",
+		result.ExitCode,
+		truncateSandboxCommandOutput(result.Stdout),
+		truncateSandboxCommandOutput(result.Stderr),
+	)
 }
 
 func truncateSandboxCommandOutput(value []byte) string {
@@ -1059,29 +1089,44 @@ func (r *Runner) waitForRcloneReady(
 	pollInterval time.Duration,
 	timeout time.Duration,
 ) error {
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
-	for {
-		ready, err := r.provider.FileExists(waitCtx, sandboxID, rcloneReadyPath)
-		if err != nil {
-			return fmt.Errorf("probe ready marker: %w", err)
+	result, err := r.provider.RunCommand(ctx, sandboxID, e2bruntime.CommandRequest{
+		Command: rcloneWaitReadyCommand(pollInterval),
+		Timeout: timeout,
+	})
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		if ready {
-			return nil
-		}
-
-		select {
-		case <-waitCtx.Done():
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+		if errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("timed out after %s", timeout)
-		case <-ticker.C:
+		}
+		return fmt.Errorf("wait for ready marker: %w", err)
+	}
+	if result.ExitCode != 0 {
+		return sandboxCommandExitError(result)
+	}
+	return nil
+}
+
+func (r *Runner) buildManagedAgentNetworkMetadata(ctx context.Context, env db.Environment, session *db.Session, baseMetadata json.RawMessage) (json.RawMessage, error) {
+	if !cloudEnvironment(env) {
+		return baseMetadata, nil
+	}
+	policyConfig, err := networkpolicy.ParseConfig(env.Config)
+	if err != nil {
+		return nil, err
+	}
+	hosts := []string{}
+	if policyConfig.Type == networkpolicy.TypeLimited && policyConfig.AllowMCPServers && session != nil {
+		hosts, err = networkpolicy.MCPAllowedHosts(session.AgentSnapshot)
+		if err != nil {
+			return nil, err
 		}
 	}
+	if hosts == nil {
+		hosts = []string{}
+	}
+	return networkpolicy.PatchWorkMetadataMCPAllowedHosts(baseMetadata, hosts)
 }
 
 // prepareManagedAgentNetworkMetadata 在 Provider Resolve 之前解析受开关约束的
@@ -1090,28 +1135,22 @@ func (r *Runner) prepareManagedAgentNetworkMetadata(ctx context.Context, env db.
 	if r == nil || work == nil || !cloudEnvironment(env) {
 		return nil
 	}
+	var session *db.Session
 	policyConfig, err := networkpolicy.ParseConfig(env.Config)
 	if err != nil {
 		return err
 	}
-	hosts := []string{}
 	if policyConfig.Type == networkpolicy.TypeLimited && policyConfig.AllowMCPServers {
-		session, found, err := r.db.GetSessionByUUID(ctx, work.WorkspaceUUID, work.SessionUUID)
+		loaded, found, err := r.db.GetSessionByUUID(ctx, work.WorkspaceUUID, work.SessionUUID)
 		if err != nil {
 			return err
 		}
 		if !found {
 			return db.ErrNotFound
 		}
-		hosts, err = networkpolicy.MCPAllowedHosts(session.AgentSnapshot)
-		if err != nil {
-			return err
-		}
+		session = &loaded
 	}
-	if hosts == nil {
-		hosts = []string{}
-	}
-	nextMetadata, err := networkpolicy.PatchWorkMetadataMCPAllowedHosts(work.Metadata, hosts)
+	nextMetadata, err := r.buildManagedAgentNetworkMetadata(ctx, env, session, work.Metadata)
 	if err != nil {
 		return err
 	}

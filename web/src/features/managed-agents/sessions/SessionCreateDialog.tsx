@@ -1,5 +1,6 @@
 import { X } from 'lucide-react';
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type Dispatch, type FormEvent, type SetStateAction } from 'react';
+import { useOptionalAuth } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
 import { Alert, AlertDescription } from '../../../shared/ui/alert';
 import { Button } from '../../../shared/ui/button';
@@ -26,6 +27,11 @@ import { ManagedVaultSelectField } from '../resources/vault-select-field';
 import type { AgentApiResponse, ManagedEntityFormValues, SessionApiResponse } from '../types';
 import { errorMessage } from '../utils';
 import { sessionEditErrorMessage } from './sessionEdit';
+import {
+  executionRuntimeOptions,
+  hasSelectableExecutionRuntimes,
+  resolveSelectedExecutionRuntime,
+} from './sessionExecutionRuntime';
 
 export function SessionCreateDialog({
   title,
@@ -49,6 +55,7 @@ export function SessionCreateDialog({
   }));
   const editing = Boolean(entity);
   const references = useManagedReferenceOptions(workspaceId, !editing || values.vaultIds.length > 0);
+  const harness = useSessionHarnessSelection(editing, references.environments, values.environmentId, setValues);
   const referenceError = editing ? null : references.error;
   const [acknowledged, setAcknowledged] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -174,6 +181,13 @@ export function SessionCreateDialog({
                     }
                     onChange={(environmentId) => patch({ environmentId })}
                   />
+                  <SessionHarnessField
+                    show={harness.show}
+                    available={harness.available}
+                    cloudEnvironment={harness.cloudEnvironment}
+                    value={values.executionRuntime}
+                    onChange={(executionRuntime) => patch({ executionRuntime })}
+                  />
                 </>
               )}
               <ManagedVaultSelectField
@@ -229,6 +243,65 @@ export function SessionCreateDialog({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function useSessionHarnessSelection(
+  editing: boolean,
+  environments: ReturnType<typeof useManagedReferenceOptions>['environments'],
+  environmentId: string,
+  setValues: Dispatch<SetStateAction<ManagedEntityFormValues>>,
+) {
+  const runtimeConfig = useOptionalAuth()?.sessionExecutionRuntimes;
+  const show = !editing && hasSelectableExecutionRuntimes(runtimeConfig?.available);
+  const selectedEnvironment = environments.find((option) => option.id === environmentId);
+  const cloudEnvironment = !selectedEnvironment?.configType || selectedEnvironment.configType === 'cloud';
+  useEffect(() => {
+    if (!show) return;
+    setValues((current) => {
+      const next = resolveSelectedExecutionRuntime(
+        current.executionRuntime,
+        runtimeConfig?.available,
+        runtimeConfig?.default,
+        cloudEnvironment,
+      );
+      return current.executionRuntime === next ? current : { ...current, executionRuntime: next };
+    });
+  }, [cloudEnvironment, runtimeConfig?.available, runtimeConfig?.default, setValues, show]);
+  return { show, available: runtimeConfig?.available, cloudEnvironment };
+}
+
+function SessionHarnessField({
+  show,
+  available,
+  cloudEnvironment,
+  value,
+  onChange,
+}: {
+  show: boolean;
+  available?: string[];
+  cloudEnvironment: boolean;
+  value?: string;
+  onChange: (value: string) => void;
+}) {
+  const { msg } = useI18n();
+  if (!show) return null;
+  const options = executionRuntimeOptions(available, cloudEnvironment, msg);
+  return (
+    <div className="space-y-1.5">
+      <ManagedSelectField
+        label={msg('managedAgents.sessions.harness.label', 'Harness')}
+        value={value ?? ''}
+        options={options}
+        placeholder={msg('managedAgents.sessions.harness.placeholder', 'Select a harness')}
+        onChange={onChange}
+      />
+      {!cloudEnvironment && (
+        <p className="text-xs text-muted-foreground">
+          {msg('managedAgents.sessions.harness.cloudOnlyHint', 'Cloud Harness requires a cloud environment.')}
+        </p>
+      )}
+    </div>
   );
 }
 

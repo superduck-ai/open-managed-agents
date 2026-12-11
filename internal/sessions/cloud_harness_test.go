@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -76,7 +77,7 @@ func TestFinishSessionRemovalPurgesHarnessOnlyWhenSessionRetired(t *testing.T) {
 		SessionUUID: session.UUID,
 		ThreadUUID:  childThreadUUID,
 	}
-	if len(controls) != 1 || controls[0] != wantChildControl {
+	if len(controls) != 1 || !reflect.DeepEqual(controls[0], wantChildControl) {
 		t.Fatalf("archiving child thread control = %+v, want [%+v]", controls, wantChildControl)
 	}
 
@@ -89,7 +90,52 @@ func TestFinishSessionRemovalPurgesHarnessOnlyWhenSessionRetired(t *testing.T) {
 		Reason:      db.HarnessControlReasonSessionTerminated,
 		SessionUUID: session.UUID,
 	}
-	if len(controls) != 2 || controls[1] != wantSessionControl {
+	if len(controls) != 2 || !reflect.DeepEqual(controls[1], wantSessionControl) {
 		t.Fatalf("retiring session control = %+v, want second [%+v]", controls, wantSessionControl)
+	}
+}
+
+func TestResolveExecutionRuntime(t *testing.T) {
+	cloudEnv := db.Environment{Config: json.RawMessage(`{"type":"cloud"}`)}
+	localEnv := db.Environment{Config: json.RawMessage(`{"type":"local"}`)}
+
+	enabledHandler := &Handler{cfg: config.Config{EnvironmentRunner: config.EnvironmentRunnerConfig{CloudHarness: true}}}
+	disabledHandler := &Handler{cfg: config.Config{EnvironmentRunner: config.EnvironmentRunnerConfig{CloudHarness: false}}}
+
+	cases := []struct {
+		name    string
+		handler *Handler
+		env     db.Environment
+		raw     string
+		want    string
+		wantErr error
+	}{
+		{name: "default_cloud_enabled", handler: enabledHandler, env: cloudEnv, raw: "", want: sessioncontract.CloudHarnessRuntime},
+		{name: "default_local_enabled", handler: enabledHandler, env: localEnv, raw: "", want: ""},
+		{name: "default_cloud_disabled", handler: disabledHandler, env: cloudEnv, raw: "", want: ""},
+		{name: "null_uses_default", handler: enabledHandler, env: cloudEnv, raw: "null", want: sessioncontract.CloudHarnessRuntime},
+		{name: "explicit_brain_when_cloud_harness_enabled", handler: enabledHandler, env: cloudEnv, raw: `"oma_brain_dsh"`, want: ""},
+		{name: "explicit_cloud_harness_when_enabled", handler: enabledHandler, env: cloudEnv, raw: `"cloud_harness"`, want: sessioncontract.CloudHarnessRuntime},
+		{name: "explicit_cloud_harness_when_disabled", handler: disabledHandler, env: cloudEnv, raw: `"cloud_harness"`, wantErr: errCloudHarnessDisabled},
+		{name: "explicit_cloud_harness_on_non_cloud_env", handler: enabledHandler, env: localEnv, raw: `"cloud_harness"`, wantErr: errCloudHarnessRequiresCloudEnvironment},
+		{name: "unknown_runtime", handler: enabledHandler, env: cloudEnv, raw: `"unknown"`, wantErr: errInvalidExecutionRuntime},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.handler.resolveExecutionRuntime(tc.env, json.RawMessage(tc.raw))
+			if tc.wantErr != nil {
+				if err != tc.wantErr {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("runtime = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

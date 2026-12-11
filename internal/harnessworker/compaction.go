@@ -4,13 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
 
@@ -51,7 +49,7 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	}
 	stateStore := w.database.HarnessState(claim.Lease)
 	w.hydrateImageOffloads(ctx, stateStore, threadID, loaded.SummaryUpTo, loaded.MessageSeqs)
-	compactionCtx := withStepScope(ctx, stepScope{
+	compactionCtx := withStepScope(withClaimTraceContext(ctx, claim.TraceAnchor), stepScope{
 		session:      session,
 		claim:        claim,
 		model:        modelCfg,
@@ -77,28 +75,15 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 			return err
 		}
 	}
-	if err := w.runCompactionStream(compactionCtx, claim, modelCfg, history); err != nil {
+	startedAt := w.now().UTC()
+	err = w.runCompactionStream(compactionCtx, claim, modelCfg, history)
+	w.emitCompactionSpan(compactionCtx, claim, session, startedAt, w.now().UTC(), err)
+	if err != nil {
 		return err
 	}
 	w.resetImageOffload(threadID)
 	w.resetLocalTokenAnchor(threadID)
 	return nil
-}
-
-func (w *Worker) compactionModel(ctx context.Context, threadID cloudharness.ThreadID, config modelConfig, client *http.Client) (*fantasyadapter.FantasyModel, error) {
-	prompt, err := w.assemblePrompt(ctx, threadID, config, true)
-	if err != nil {
-		return nil, err
-	}
-	model, err := w.languageModel(ctx, "compaction", config, client)
-	if err != nil {
-		return nil, err
-	}
-	return fantasyadapter.NewModel(model, nil).
-		WithSystemPrompt(prompt.System).
-		WithRuntimeReminder(prompt.RuntimeReminder).
-		WithMaxOutputTokens(&config.maxOutputTokens).
-		WithAllowMaxTokens(true), nil
 }
 
 func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnClaim, config modelConfig, history []cloudharness.Message) error {
@@ -109,11 +94,13 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 	defer direct.closeIfUnfinished(ctx)
 
 	threadID := cloudharness.ThreadID(claim.Lease.Ref.EffectiveThreadUUID())
-	model, err := w.compactionModel(ctx, threadID, config, direct.client)
+	prompt, err := w.assemblePrompt(ctx, threadID, config, true)
 	if err != nil {
 		return err
 	}
-	result, modelErr := model.Complete(ctx, history)
+	callReq := w.buildCallRequest(config, prompt, nil, direct.client, "compaction", true)
+	callReq.History = history
+	result, modelErr := w.effectiveLLMCaller().Complete(ctx, callReq)
 	facts, hasFacts := direct.facts()
 	if !hasFacts {
 		facts = codesessions.HarnessModelFacts{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}

@@ -100,7 +100,13 @@ func (c *DirectCall) Facts() (codesessions.HarnessModelFacts, bool) {
 		return codesessions.HarnessModelFacts{}, false
 	}
 	c.observation.finish()
+	var firstTokenAt time.Time
+	if !c.observation.firstTokenAt.IsZero() {
+		firstTokenAt = c.observation.firstTokenAt.UTC().Truncate(time.Microsecond)
+	}
 	return codesessions.HarnessModelFacts{
+		StartedAt:         c.observation.startedAt,
+		FirstTokenAt:      firstTokenAt,
 		EndedAt:           c.observation.result.EndedAt,
 		Usage:             c.observation.result.Usage,
 		UpstreamRequestID: c.observation.result.UpstreamRequestID,
@@ -277,7 +283,10 @@ func (t *directRoundTripper) beginTurn(ctx context.Context, qualifiedModelID str
 }
 
 func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http.Request, backend string, modelReq *codesessions.ModelRequest, telemetryCall *modelCall) (*http.Response, error) {
-	observation := &responseObservation{request: modelReq}
+	observation := &responseObservation{
+		startedAt: time.Now().UTC().Truncate(time.Microsecond),
+		request:   modelReq,
+	}
 	if backend == llmproviders.ChatCompletions {
 		observation.chat = &chatObservation{}
 	}

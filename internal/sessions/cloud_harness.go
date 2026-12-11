@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
@@ -18,17 +19,47 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
+func isCloudEnvironment(environment db.Environment) bool {
+	var cfg struct {
+		Type string `json:"type"`
+	}
+	return json.Unmarshal(environment.Config, &cfg) == nil && cfg.Type == "cloud"
+}
+
 func (h *Handler) executionRuntime(environment db.Environment) string {
 	if !h.cfg.EnvironmentRunner.CloudHarness {
 		return ""
 	}
-	var cfg struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(environment.Config, &cfg) == nil && cfg.Type == "cloud" {
+	if isCloudEnvironment(environment) {
 		return sessioncontract.CloudHarnessRuntime
 	}
 	return ""
+}
+
+func (h *Handler) resolveExecutionRuntime(environment db.Environment, raw json.RawMessage) (string, error) {
+	requested, err := nullableStringOrMissing(raw, "execution_runtime")
+	if err != nil {
+		return "", err
+	}
+	if requested == nil {
+		return h.executionRuntime(environment), nil
+	}
+	switch strings.TrimSpace(*requested) {
+	case "":
+		return h.executionRuntime(environment), nil
+	case sessioncontract.BrainRuntime:
+		return "", nil
+	case sessioncontract.CloudHarnessRuntime:
+		if !h.cfg.EnvironmentRunner.CloudHarness {
+			return "", errCloudHarnessDisabled
+		}
+		if !isCloudEnvironment(environment) {
+			return "", errCloudHarnessRequiresCloudEnvironment
+		}
+		return sessioncontract.CloudHarnessRuntime, nil
+	default:
+		return "", errInvalidExecutionRuntime
+	}
 }
 
 func validateHarnessInputs(session db.Session, events []db.SessionEvent) error {
@@ -92,6 +123,8 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 		if err != nil {
 			return err
 		}
+	} else if (phase == db.HarnessModelDeferRetry || phase == db.HarnessModelTerminalError) && completion != nil {
+		committed = completion
 	}
 	events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)
 	if err != nil {
@@ -243,6 +276,26 @@ func (h *Handler) PublishHarnessDelegation(ctx context.Context, code db.CodeSess
 		return err
 	}
 	h.codeSessions.TriggerHarnessTurnDispatch()
+	if len(published) > 0 {
+		h.enqueueWebhooksForSessionEvents(ctx, code.WorkspaceUUID, code.SessionExternalID, published)
+	}
+	return nil
+}
+
+func (h *Handler) PublishHarnessSubagentInterrupt(ctx context.Context, code db.CodeSession, lease db.HarnessTurnLease, threadExternalID string) error {
+	var signal *db.HarnessControlSignal
+	published, err := h.commitAndPublishHarnessEvents(ctx, lease.Ref.SessionUUID, func() ([]db.SessionEvent, error) {
+		var interruptErr error
+		var events []db.SessionEvent
+		events, signal, interruptErr = h.db.InterruptHarnessSubagent(ctx, lease, code, threadExternalID)
+		return events, interruptErr
+	})
+	if err != nil {
+		return err
+	}
+	if signal != nil {
+		h.codeSessions.PublishHarnessControl(ctx, *signal)
+	}
 	if len(published) > 0 {
 		h.enqueueWebhooksForSessionEvents(ctx, code.WorkspaceUUID, code.SessionExternalID, published)
 	}

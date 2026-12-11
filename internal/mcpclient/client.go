@@ -60,6 +60,8 @@ type CallRequest struct {
 	RemoteToolName string
 	Arguments      json.RawMessage
 	CloseTimeout   time.Duration
+	TraceParent    string
+	TraceState     string
 }
 
 type CallOutcome struct {
@@ -245,8 +247,18 @@ func CallTool(ctx context.Context, transport http.RoundTripper, req CallRequest,
 		args = req.Arguments
 	}
 	params := &mcp.CallToolParams{Name: req.RemoteToolName, Arguments: args}
-	if onDelta != nil {
-		params.Meta = mcp.Meta{"progressToken": uuid.NewString()}
+	if onDelta != nil || req.TraceParent != "" {
+		meta := mcp.Meta{}
+		if onDelta != nil {
+			meta["progressToken"] = uuid.NewString()
+		}
+		if req.TraceParent != "" {
+			meta["traceparent"] = req.TraceParent
+			if req.TraceState != "" {
+				meta["tracestate"] = req.TraceState
+			}
+		}
+		params.Meta = meta
 	}
 	res, err := session.CallTool(ctx, params)
 	if err != nil {

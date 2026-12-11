@@ -3,8 +3,11 @@ package config
 import "time"
 
 const (
-	DefaultE2BTemplate      = "managed-agent-sandbox"
-	DefaultDatabaseMaxConns = 30
+	DefaultE2BTemplate                   = "managed-agent-sandbox"
+	DefaultDatabaseMaxConns              = 30
+	DefaultSandboxToolExecuteConcurrency = 128
+	DefaultSandboxProvisionConcurrency   = 16
+	DefaultSandboxProvisionTimeout       = 4 * time.Minute
 )
 
 func defaultConfig() Config {
@@ -66,10 +69,13 @@ func defaultConfig() Config {
 			SandboxTimeout: 30 * time.Second,
 		},
 		EnvironmentRunner: EnvironmentRunnerConfig{
-			Enabled:                 true,
-			Concurrency:             4,
-			PackageProvisionTimeout: 2 * time.Minute,
-			ClaudePath:              "/opt/claude-code/bin/claude",
+			Enabled:                       true,
+			Concurrency:                   4,
+			SandboxProvisionConcurrency:   DefaultSandboxProvisionConcurrency,
+			SandboxProvisionTimeout:       DefaultSandboxProvisionTimeout,
+			SandboxToolExecuteConcurrency: DefaultSandboxToolExecuteConcurrency,
+			PackageProvisionTimeout:       2 * time.Minute,
+			ClaudePath:                    "/opt/claude-code/bin/claude",
 		},
 		Observability: ObservabilityConfig{
 			ContentCaptureEnabled: true,
@@ -82,6 +88,7 @@ func defaultConfig() Config {
 				BaseURL:      "http://openobserve:5080",
 				Organization: "oma",
 				LogsStream:   "oma_dsh",
+				SpansStream:  "oma_agent_spans",
 				Query: BackendQueryConfig{
 					Timeout: 15 * time.Second,
 				},

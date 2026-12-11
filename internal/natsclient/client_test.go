@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -49,8 +50,11 @@ func TestOpen(t *testing.T) {
 		if connection.Opts.ReconnectBufSize != -1 {
 			t.Fatal("NATS reconnect buffering must be disabled for live events")
 		}
-		if !connection.Opts.NoCallbacksAfterClientClose && !connection.Opts.IgnoreDiscoveredServers {
+		if !connection.Opts.IgnoreDiscoveredServers {
 			t.Fatal("NATS IgnoreDiscoveredServers must be enabled so container gossip IPs do not stall failover")
+		}
+		if connection.Opts.MaxReconnect != -1 {
+			t.Fatalf("NATS MaxReconnect = %d, want -1", connection.Opts.MaxReconnect)
 		}
 		if err := connection.Drain(); err != nil {
 			t.Fatalf("Drain() error = %v", err)
@@ -75,13 +79,65 @@ func TestOpen(t *testing.T) {
 			t.Fatalf("NATS server pool = %v, want both configured seeds", connection.Servers())
 		}
 	})
+
+	t.Run("reconnects after server restart without closing", func(t *testing.T) {
+		srv, port := startNATSTestServerOnPort(t, -1, true)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		connection, err := Open(ctx, testNATSConfig(srv.ClientURL()), testLogger())
+		if err != nil {
+			t.Fatalf("Open() error = %v", err)
+		}
+		defer connection.Close()
+
+		srv.Shutdown()
+
+		disconnectDeadline := time.Now().Add(3 * time.Second)
+		for connection.IsConnected() {
+			if connection.IsClosed() {
+				t.Fatal("NATS connection closed while waiting for disconnect")
+			}
+			if time.Now().After(disconnectDeadline) {
+				t.Fatal("NATS connection stayed connected after server shutdown")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if connection.IsClosed() {
+			t.Fatal("NATS connection closed after server shutdown")
+		}
+
+		restarted, _ := startNATSTestServerOnPort(t, port, true)
+		defer restarted.Shutdown()
+
+		reconnectDeadline := time.Now().Add(5 * time.Second)
+		for !connection.IsConnected() {
+			if connection.IsClosed() {
+				t.Fatal("NATS connection closed before server restarted")
+			}
+			if time.Now().After(reconnectDeadline) {
+				t.Fatal("NATS connection did not reconnect after server restart")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		if err := connection.FlushTimeout(2 * time.Second); err != nil {
+			t.Fatalf("FlushTimeout() after reconnect error = %v", err)
+		}
+	})
 }
 
 func startNATSTestServer(t *testing.T, jetStreamEnabled bool) string {
 	t.Helper()
+	testServer, _ := startNATSTestServerOnPort(t, -1, jetStreamEnabled)
+	return testServer.ClientURL()
+}
+
+func startNATSTestServerOnPort(t *testing.T, port int, jetStreamEnabled bool) (*server.Server, int) {
+	t.Helper()
 	options := &server.Options{
 		Host:      "127.0.0.1",
-		Port:      -1,
+		Port:      port,
 		NoSigs:    true,
 		JetStream: jetStreamEnabled,
 		StoreDir:  t.TempDir(),
@@ -96,7 +152,12 @@ func startNATSTestServer(t *testing.T, jetStreamEnabled bool) string {
 		t.Fatal("NATS test server did not become ready")
 	}
 	t.Cleanup(testServer.Shutdown)
-	return testServer.ClientURL()
+	addr, ok := testServer.Addr().(*net.TCPAddr)
+	if !ok {
+		testServer.Shutdown()
+		t.Fatalf("unexpected NATS server addr type %T", testServer.Addr())
+	}
+	return testServer, addr.Port
 }
 
 func testNATSConfig(serverURL string) config.NATSConfig {

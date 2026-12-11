@@ -348,3 +348,62 @@ func TestDiscoverInstructionsCaptureAndSizeLimit(t *testing.T) {
 		t.Fatalf("expected oversized instructions rejected before tools/list, got %+v listCalls=%d", got4, calls4.Load())
 	}
 }
+
+func TestCallToolPropagatesTraceContextInMeta(t *testing.T) {
+	var gotMeta map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var rpc struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Meta map[string]any `json:"_meta"`
+			} `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		switch rpc.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "sid-trace")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-11-25",
+					"capabilities":    map[string]any{"tools": map[string]any{}},
+					"serverInfo":      map[string]string{"name": "demo", "version": "1.0.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			gotMeta = rpc.Params.Meta
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      rpc.ID,
+				"result": map[string]any{
+					"content": []map[string]any{{"type": "text", "text": "ok"}},
+				},
+			})
+		}
+	}))
+	defer srv.Close()
+
+	outcome := CallTool(t.Context(), srv.Client().Transport, CallRequest{
+		ServerURL:      srv.URL,
+		RemoteToolName: "ping",
+		Arguments:      json.RawMessage(`{}`),
+		TraceParent:    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+		TraceState:     "vendor=1",
+	}, func([]byte) {})
+	if outcome.State != db.HarnessMCPCallStateSucceeded {
+		t.Fatalf("CallTool() state = %q (%s)", outcome.State, outcome.ErrorMessage)
+	}
+	if gotMeta["traceparent"] != "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" || gotMeta["tracestate"] != "vendor=1" || gotMeta["progressToken"] == nil {
+		t.Fatalf("unexpected tools/call _meta: %+v", gotMeta)
+	}
+}

@@ -1,0 +1,159 @@
+//go:build integration
+
+package db
+
+import (
+	"encoding/json"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+)
+
+func TestHarnessLLMRetryPersistenceAndResetPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	until := time.Now().Add(time.Minute)
+
+	if err := store.SaveHarnessLLMRetry(ctx, initial.Lease, HarnessLLMRetryState{
+		TurnUUID:   ref.UUID,
+		TaskUUID:   initial.Task.UUID,
+		StepNumber: initial.StepNumber,
+		Provider:   "anthropic",
+		PolicyKey:  "policy-a",
+		RetryID:    "rid-initial",
+		Retry:      1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	claim := initial
+	for retry := 2; retry <= HarnessModelAttempts+2; retry++ {
+		if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelDeferRetry, nil, &HarnessModelCompletion{
+			DeferredRetry: &HarnessLLMRetryState{
+				TurnUUID:   ref.UUID,
+				TaskUUID:   claim.Task.UUID,
+				StepNumber: claim.StepNumber,
+				Provider:   "anthropic",
+				PolicyKey:  "policy-a",
+				RetryID:    "rid-initial",
+				Retry:      retry,
+			},
+		}); err != nil {
+			t.Fatalf("defer retry %d: %v", retry, err)
+		}
+		state, err := store.HarnessTurnState(ctx, ref)
+		if err != nil || state != "pending" {
+			t.Fatalf("turn state after defer %d = %q, %v; want pending", retry, state, err)
+		}
+		reclaimed, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
+			TaskUUID: claim.Task.UUID,
+			ToolUUID: claim.Task.ToolUUID,
+			Kind:     claim.Task.Kind,
+		}, "worker-"+uuid.NewString(), until)
+		if err != nil {
+			t.Fatalf("reclaim after defer %d: %v", retry, err)
+		}
+		if reclaimed.LLMRetry == nil || reclaimed.LLMRetry.Retry != retry || reclaimed.LLMRetry.RetryID != "rid-initial" {
+			t.Fatalf("reclaimed LLMRetry = %+v, want retry=%d retry_id=rid-initial", reclaimed.LLMRetry, retry)
+		}
+		claim = reclaimed
+		if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	spec := HarnessTool{CallID: "toolu_step1", Name: "Read", Arguments: json.RawMessage(`{"file_path":"/tmp/a"}`)}
+	call := spec.conversationCall()
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{call}},
+		Pending:  harness.ToolWork{Calls: []harness.ToolCall{call}},
+		UserText: "hello",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	toolInfo, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "stale-hash", until)
+	if err != nil || !toolInfo.Superseded || toolInfo.Task.Kind != HarnessToolTask {
+		t.Fatalf("expected pending tool task, got %+v, %v", toolInfo, err)
+	}
+	toolClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
+		TaskUUID: toolInfo.Task.UUID,
+		ToolUUID: toolInfo.Task.ToolUUID,
+		Kind:     HarnessToolTask,
+	}, "tool-hash", until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, toolClaim.Lease, toolInfo.Task.ToolUUID, sessioncontract.HarnessToolResult{Text: "ok"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	nextModelInfo, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "stale-tool", until)
+	if err != nil || !nextModelInfo.Superseded || nextModelInfo.Task.Kind != HarnessModelTask {
+		t.Fatalf("expected next model task, got %+v, %v", nextModelInfo, err)
+	}
+	nextModel, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
+		TaskUUID: nextModelInfo.Task.UUID,
+		ToolUUID: nextModelInfo.Task.ToolUUID,
+		Kind:     HarnessModelTask,
+	}, "next-model-hash", until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nextModel.LLMRetry != nil {
+		t.Fatalf("expected llm_retry cleared on step advance, got %+v", nextModel.LLMRetry)
+	}
+}
+
+func TestHarnessLLMRetryTerminalErrorEmitsExhaustedOrderPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	events, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelTerminalError, nil, &HarnessModelCompletion{
+		ErrorType: "model_rate_limited_error",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.HarnessTurnState(ctx, ref)
+	if err != nil || state != "failed" {
+		t.Fatalf("turn state = %q, %v; want failed", state, err)
+	}
+
+	types := make([]string, 0, len(events))
+	var errPayload map[string]any
+	var idlePayload map[string]any
+	for _, ev := range events {
+		types = append(types, ev.EventType)
+		if ev.EventType == "session.error" {
+			_ = json.Unmarshal(ev.Payload, &errPayload)
+		}
+		if ev.EventType == "session.status_idle" {
+			_ = json.Unmarshal(ev.Payload, &idlePayload)
+		}
+	}
+	errIdx := slices.Index(types, "session.error")
+	usageIdx := slices.Index(types, "session.usage")
+	idleIdx := slices.Index(types, "session.status_idle")
+	if errIdx < 0 || usageIdx <= errIdx || idleIdx <= usageIdx {
+		t.Fatalf("unexpected settled event order: %v", types)
+	}
+	errBody, _ := errPayload["error"].(map[string]any)
+	retryStatus, _ := errBody["retry_status"].(map[string]any)
+	if errBody["type"] != "model_rate_limited_error" || retryStatus["type"] != "exhausted" {
+		t.Fatalf("unexpected session.error payload: %+v", errPayload)
+	}
+	stopReason, _ := idlePayload["stop_reason"].(map[string]any)
+	if stopReason["type"] != "retries_exhausted" {
+		t.Fatalf("unexpected session.status_idle payload: %+v", idlePayload)
+	}
+}

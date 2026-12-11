@@ -1,0 +1,468 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="HarnessSandboxProvisionMapper">
+    <sql id="columns">
+        uuid,
+        organization_uuid,
+        workspace_uuid,
+        session_uuid,
+        code_session_uuid,
+        generation,
+        state,
+        attempt,
+        max_attempts,
+        deadline_at,
+        worker_uuid,
+        sandbox_uuid,
+        next_retry_at,
+        published_at,
+        lease_expires_at,
+        last_error,
+        created_at,
+        updated_at
+    </sql>
+
+    <sql id="failedWaitingToolColumns">
+        s.organization_uuid,
+        s.workspace_uuid,
+        tc.session_uuid,
+        tc.thread_uuid,
+        st.external_id AS thread_external_id,
+        p.code_session_uuid,
+        tc.execution_turn_uuid,
+        tc.uuid AS tool_uuid,
+        tc.call_id,
+        tc.tool_name,
+        p.generation,
+        p.last_error
+    </sql>
+
+    <sql id="failedWaitingToolFrom">
+        FROM harness_tool_calls tc
+        JOIN sessions s
+          ON s.uuid = tc.session_uuid
+        JOIN harness_thread_state hts
+          ON hts.session_uuid = tc.session_uuid
+         AND hts.thread_uuid = tc.thread_uuid
+         AND hts.execution_input_uuid = tc.execution_turn_uuid
+        JOIN harness_sandbox_provisions p
+          ON p.session_uuid = tc.session_uuid
+         AND p.generation = tc.sandbox_provision_generation
+        LEFT JOIN session_threads st
+          ON tc.thread_uuid &lt;&gt; tc.session_uuid
+         AND st.uuid = tc.thread_uuid
+         AND st.session_uuid = s.uuid
+         AND st.workspace_uuid = s.workspace_uuid
+    </sql>
+
+    <select id="LockSessionByUUID" result="optional" resultType="harnessProvisionSessionRow">
+        SELECT uuid, external_id, organization_uuid, workspace_uuid, execution_runtime, status, archived_at, deleted_at
+        FROM sessions
+        WHERE uuid = #{sessionUUID}
+        FOR UPDATE
+    </select>
+
+    <select id="LockCodeSessionByUUID" result="optional" resultType="codeSessionRow">
+        SELECT
+            uuid,
+            external_id,
+            organization_uuid,
+            workspace_uuid,
+            session_uuid,
+            session_external_id,
+            environment_uuid,
+            environment_external_id,
+            work_dir,
+            permission_mode,
+            model,
+            status,
+            metadata,
+            connection_status,
+            last_internal_sequence_num,
+            last_worker_connected_at,
+            last_worker_activity_at,
+            current_worker_epoch,
+            worker_lease_expires_at,
+            worker_registered_at,
+            worker_last_heartbeat_at,
+            worker_token_session_id,
+            worker_binding,
+            worker_status,
+            worker_turn_started,
+            worker_external_metadata,
+            worker_requires_action_details,
+            created_at,
+            updated_at,
+            deleted_at
+        FROM code_sessions
+        WHERE uuid = #{codeSessionUUID}
+        FOR UPDATE
+    </select>
+
+    <select id="FindActiveForCodeSession" result="optional" resultType="harnessSandboxProvisionRow">
+        SELECT <include refid="columns"/>
+        FROM harness_sandbox_provisions
+        WHERE code_session_uuid = #{codeSessionUUID}
+          AND state IN ('queued', 'running')
+        LIMIT 1
+    </select>
+
+    <select id="LockByCodeSessionAndGeneration" result="optional" resultType="harnessSandboxProvisionRow">
+        SELECT <include refid="columns"/>
+        FROM harness_sandbox_provisions
+        WHERE code_session_uuid = #{codeSessionUUID}
+          AND generation = #{generation}
+        FOR UPDATE
+    </select>
+
+    <select id="LockByUUID" result="optional" resultType="harnessSandboxProvisionRow">
+        SELECT <include refid="columns"/>
+        FROM harness_sandbox_provisions
+        WHERE uuid = #{provisionUUID}
+        FOR UPDATE
+    </select>
+
+    <select id="MaxGenerationForCodeSession" result="scalar">
+        SELECT COALESCE(MAX(generation), 0)
+        FROM harness_sandbox_provisions
+        WHERE code_session_uuid = #{codeSessionUUID}
+    </select>
+
+    <insert id="Insert" result="returning" resultType="harnessSandboxProvisionRow">
+        INSERT INTO harness_sandbox_provisions (
+            uuid,
+            organization_uuid,
+            workspace_uuid,
+            session_uuid,
+            code_session_uuid,
+            generation,
+            state,
+            attempt,
+            max_attempts,
+            deadline_at,
+            next_retry_at
+        ) VALUES (
+            #{params.UUID},
+            #{params.OrganizationUUID},
+            #{params.WorkspaceUUID},
+            #{params.SessionUUID},
+            #{params.CodeSessionUUID},
+            #{params.Generation},
+            'queued',
+            0,
+            #{params.MaxAttempts},
+            #{params.DeadlineAt},
+            #{params.NextRetryAt}
+        )
+        RETURNING <include refid="columns"/>
+    </insert>
+
+    <update id="ParkToolWaitingSandbox" result="rows">
+        UPDATE harness_tool_calls
+        SET dispatch_state = 'waiting_sandbox',
+            sandbox_provision_generation = #{generation}
+        WHERE session_uuid = #{ref.SessionUUID}
+          AND thread_uuid = #{ref.ThreadUUID}
+          AND execution_turn_uuid = #{ref.UUID}
+          AND uuid = #{toolUUID}
+          AND pool = 'sandbox'
+          AND dispatch_state = 'queued'
+          AND dispatch_attempt = #{dispatchAttempt}
+          AND result_text IS NULL
+    </update>
+
+    <update id="MarkPublished" result="exec">
+        UPDATE harness_sandbox_provisions
+        SET published_at = NOW(),
+            updated_at = NOW()
+        WHERE code_session_uuid = #{codeSessionUUID}
+          AND generation = #{generation}
+          AND attempt = #{attempt}
+          AND state = 'queued'
+          AND published_at IS NULL
+    </update>
+
+    <select id="ListDispatchable" resultType="harnessSandboxProvisionRow">
+        SELECT <include refid="columns"/>
+        FROM harness_sandbox_provisions
+        WHERE state = 'queued'
+          AND published_at IS NULL
+          AND next_retry_at &lt;= NOW()
+        ORDER BY next_retry_at, id
+        LIMIT #{limit}
+    </select>
+
+    <update id="MarkRunning" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'running',
+            worker_uuid = #{params.WorkerUUID},
+            lease_expires_at = #{params.LeaseExpiresAt},
+            updated_at = NOW()
+        WHERE code_session_uuid = #{params.CodeSessionUUID}
+          AND generation = #{params.Generation}
+          AND attempt = #{params.Attempt}
+          AND state = 'queued'
+    </update>
+
+    <update id="BindSandboxUUID" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET sandbox_uuid = #{sandboxUUID},
+            updated_at = NOW()
+        WHERE uuid = #{provisionUUID}
+          AND generation = #{generation}
+          AND attempt = #{attempt}
+          AND worker_uuid = #{workerUUID}
+          AND state = 'running'
+    </update>
+
+    <update id="RenewLease" result="rows">
+        UPDATE harness_sandbox_provisions p
+        SET lease_expires_at = #{leaseExpiresAt},
+            updated_at = NOW()
+        WHERE p.uuid = #{provisionUUID}
+          AND p.generation = #{generation}
+          AND p.attempt = #{attempt}
+          AND p.worker_uuid = #{workerUUID}
+          AND p.state = 'running'
+          AND p.deadline_at &gt; NOW()
+          AND EXISTS (
+              SELECT 1 FROM sessions s
+              WHERE s.uuid = p.session_uuid
+                AND s.deleted_at IS NULL
+                AND s.archived_at IS NULL
+                AND s.status &lt;&gt; 'terminated'
+          )
+    </update>
+
+    <update id="MarkReady" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'ready',
+            lease_expires_at = NULL,
+            updated_at = NOW()
+        WHERE uuid = #{provisionUUID}
+          AND generation = #{generation}
+          AND attempt = #{attempt}
+          AND worker_uuid = #{workerUUID}
+          AND state = 'running'
+    </update>
+
+    <update id="MarkReadyFromQueued" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'ready',
+            lease_expires_at = NULL,
+            updated_at = NOW()
+        WHERE uuid = #{provisionUUID}
+          AND generation = #{generation}
+          AND attempt = #{attempt}
+          AND state = 'queued'
+    </update>
+
+    <update id="ReleaseWaitingToolsForGeneration" result="rows">
+        UPDATE harness_tool_calls
+        SET dispatch_state = 'queued',
+            dispatch_attempt = dispatch_attempt + 1,
+            published_at = NULL
+        WHERE session_uuid = #{sessionUUID}
+          AND pool = 'sandbox'
+          AND dispatch_state = 'waiting_sandbox'
+          AND sandbox_provision_generation = #{generation}
+          AND result_text IS NULL
+    </update>
+
+    <update id="ReleaseReadyWaitingTools" result="rows">
+        WITH candidates AS (
+            SELECT tc.id
+            FROM harness_tool_calls tc
+            JOIN sessions s
+              ON s.uuid = tc.session_uuid
+            JOIN code_sessions cs
+              ON cs.session_uuid = s.uuid
+             AND cs.organization_uuid = s.organization_uuid
+             AND cs.workspace_uuid = s.workspace_uuid
+             AND cs.status = 'active'
+             AND cs.deleted_at IS NULL
+            JOIN harness_sandbox_provisions p
+              ON p.code_session_uuid = cs.uuid
+             AND p.generation = tc.sandbox_provision_generation
+             AND p.state = 'ready'
+            WHERE tc.pool = 'sandbox'
+              AND tc.dispatch_state = 'waiting_sandbox'
+              AND tc.result_text IS NULL
+              AND s.deleted_at IS NULL
+              AND s.archived_at IS NULL
+              AND s.status &lt;&gt; 'terminated'
+            ORDER BY tc.id
+            LIMIT #{limit}
+            FOR UPDATE OF tc SKIP LOCKED
+        )
+        UPDATE harness_tool_calls tc
+        SET dispatch_state = 'queued',
+            dispatch_attempt = tc.dispatch_attempt + 1,
+            published_at = NULL
+        FROM candidates
+        WHERE tc.id = candidates.id
+    </update>
+
+    <update id="ScheduleRetry" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'queued',
+            attempt = attempt + 1,
+            worker_uuid = NULL,
+            lease_expires_at = NULL,
+            published_at = NULL,
+            next_retry_at = #{params.NextRetryAt},
+            last_error = #{params.LastError,sensitive=true},
+            updated_at = NOW()
+        WHERE uuid = #{params.UUID}
+          AND generation = #{params.Generation}
+          AND attempt = #{params.Attempt}
+          AND worker_uuid = #{params.WorkerUUID}
+          AND state = 'running'
+    </update>
+
+    <update id="MarkFailed" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'failed',
+            worker_uuid = NULL,
+            lease_expires_at = NULL,
+            last_error = #{params.LastError,sensitive=true},
+            updated_at = NOW()
+        WHERE uuid = #{params.UUID}
+          AND generation = #{params.Generation}
+          AND attempt = #{params.Attempt}
+          AND worker_uuid = #{params.WorkerUUID}
+          AND state = 'running'
+    </update>
+
+    <update id="CancelByUUID" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'cancelled',
+            worker_uuid = NULL,
+            lease_expires_at = NULL,
+            published_at = NULL,
+            updated_at = NOW()
+        WHERE uuid = #{provisionUUID}
+          AND generation = #{generation}
+          AND state IN ('queued', 'running')
+    </update>
+
+    <update id="FailQueuedByUUID" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'failed',
+            worker_uuid = NULL,
+            lease_expires_at = NULL,
+            last_error = #{lastError,sensitive=true},
+            updated_at = NOW()
+        WHERE uuid = #{provisionUUID}
+          AND generation = #{generation}
+          AND attempt = #{attempt}
+          AND state = 'queued'
+    </update>
+
+    <select id="ListExpiredRunning" resultType="harnessSandboxProvisionRow">
+        SELECT <include refid="columns"/>
+        FROM harness_sandbox_provisions
+        WHERE state = 'running'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at &lt;= NOW()
+        ORDER BY lease_expires_at, id
+        LIMIT #{limit}
+    </select>
+
+    <update id="RecoverExpiredToRetry" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'queued',
+            attempt = attempt + 1,
+            worker_uuid = NULL,
+            lease_expires_at = NULL,
+            published_at = NULL,
+            next_retry_at = #{nextRetryAt},
+            last_error = #{lastError,sensitive=true},
+            updated_at = NOW()
+        WHERE uuid = #{provisionUUID}
+          AND generation = #{generation}
+          AND attempt = #{attempt}
+          AND state = 'running'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at &lt;= NOW()
+    </update>
+
+    <update id="RecoverExpiredToFailed" result="rows">
+        UPDATE harness_sandbox_provisions
+        SET state = 'failed',
+            worker_uuid = NULL,
+            lease_expires_at = NULL,
+            last_error = #{lastError,sensitive=true},
+            updated_at = NOW()
+        WHERE uuid = #{provisionUUID}
+          AND generation = #{generation}
+          AND attempt = #{attempt}
+          AND state = 'running'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at &lt;= NOW()
+    </update>
+
+    <select id="ListFailedWaitingToolsForGeneration" resultType="harnessFailedWaitingToolRow">
+        SELECT <include refid="failedWaitingToolColumns"/>
+        <include refid="failedWaitingToolFrom"/>
+        WHERE tc.session_uuid = #{sessionUUID}
+          AND tc.sandbox_provision_generation = #{generation}
+          AND tc.pool = 'sandbox'
+          AND tc.dispatch_state = 'waiting_sandbox'
+          AND tc.result_text IS NULL
+          AND p.state = 'failed'
+          AND s.deleted_at IS NULL
+          AND s.archived_at IS NULL
+          AND s.status &lt;&gt; 'terminated'
+          AND hts.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_tool')
+        ORDER BY tc.id
+        LIMIT #{limit}
+    </select>
+
+    <select id="ListFailedWaitingTools" resultType="harnessFailedWaitingToolRow">
+        SELECT <include refid="failedWaitingToolColumns"/>
+        <include refid="failedWaitingToolFrom"/>
+        WHERE tc.pool = 'sandbox'
+          AND tc.dispatch_state = 'waiting_sandbox'
+          AND tc.result_text IS NULL
+          AND p.state = 'failed'
+          AND s.deleted_at IS NULL
+          AND s.archived_at IS NULL
+          AND s.status &lt;&gt; 'terminated'
+          AND hts.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_tool')
+        ORDER BY tc.id
+        LIMIT #{limit}
+    </select>
+
+    <update id="CancelActiveBySession" result="exec">
+        UPDATE harness_sandbox_provisions
+        SET state = 'cancelled',
+            worker_uuid = NULL,
+            lease_expires_at = NULL,
+            published_at = NULL,
+            updated_at = NOW()
+        WHERE session_uuid = #{sessionUUID}
+          AND state IN ('queued', 'running')
+    </update>
+
+    <update id="CancelQueuedWithoutWaitingTools" result="exec">
+        UPDATE harness_sandbox_provisions p
+        SET state = 'cancelled',
+            published_at = NULL,
+            updated_at = NOW()
+        WHERE p.session_uuid = #{sessionUUID}
+          AND p.state = 'queued'
+          AND NOT EXISTS (
+              SELECT 1 FROM harness_tool_calls tc
+              WHERE tc.session_uuid = p.session_uuid
+                AND tc.pool = 'sandbox'
+                AND tc.dispatch_state = 'waiting_sandbox'
+                AND tc.sandbox_provision_generation = p.generation
+                AND tc.result_text IS NULL
+          )
+    </update>
+
+    <delete id="DeleteBySession" result="exec">
+        DELETE FROM harness_sandbox_provisions
+        WHERE session_uuid = #{sessionUUID}
+    </delete>
+</mapper>

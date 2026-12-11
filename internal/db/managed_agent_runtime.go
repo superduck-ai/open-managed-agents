@@ -78,6 +78,26 @@ func (d *DB) BindManagedAgentRuntimeMetadata(
 	})
 }
 
+func (d *DB) BindManagedAgentSessionMetadata(
+	ctx context.Context,
+	session Session,
+	sessionPatch json.RawMessage,
+) error {
+	sessionRows, err := NewSessionMapper(d.mapperDB).MergeMetadata(ctx, sessionMetadataPatchParams{
+		OrganizationUUID:  session.OrganizationUUID,
+		WorkspaceUUID:     session.WorkspaceUUID,
+		SessionExternalID: session.ExternalID,
+		MetadataPatch:     []byte(sessionPatch),
+	})
+	if err != nil {
+		return err
+	}
+	if sessionRows == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // TerminateManagedAgentCodeSession revokes credentials for a launch that did
 // not complete. Repeating the operation is safe.
 func (d *DB) TerminateManagedAgentCodeSession(

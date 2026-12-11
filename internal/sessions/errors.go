@@ -20,6 +20,9 @@ var errSessionAgentUpdateRequiresIdle = errors.New("session must be idle to upda
 var errSessionUpdateTitleLength = errors.New("title must contain between 1 and 500 characters")
 var errSessionVaultUpdateUnsupported = errors.New("vault_ids updates are not supported")
 var errSessionUpdateCreateOnly = errors.New("environment_id and resources cannot be changed by a session update")
+var errInvalidExecutionRuntime = errors.New("execution_runtime must be one of cloud_harness, oma_brain_dsh")
+var errCloudHarnessDisabled = errors.New("cloud_harness execution runtime is not enabled")
+var errCloudHarnessRequiresCloudEnvironment = errors.New("cloud_harness execution runtime requires a cloud environment")
 
 func sessionUpdateConflict(err error) error {
 	return apperr.New(apperr.Conflict, "session changed during update; retry the request", err)

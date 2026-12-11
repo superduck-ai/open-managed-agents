@@ -5,6 +5,7 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -187,27 +188,24 @@ func TestCloudHarnessSessionSyncInitWithoutRunnerPolling(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("GetSession err=%v found=%t", err, found)
 	}
-	work, err := database.GetLatestEnvironmentWorkForSession(t.Context(), workspaceUUID, envID, session.UUID)
-	if err != nil {
-		t.Fatalf("GetLatestEnvironmentWorkForSession: %v", err)
-	}
-	if work.State != "active" {
-		t.Fatalf("work.State = %q, want active immediately after POST /v1/sessions", work.State)
-	}
-	codeSession, err := database.GetActiveCodeSessionForEnvironmentWork(t.Context(), work, session.UUID)
-	if err != nil {
-		t.Fatalf("GetActiveCodeSessionForEnvironmentWork: %v", err)
-	}
-	if codeSession.Status != "active" {
-		t.Fatalf("codeSession.Status = %q, want active", codeSession.Status)
+	if _, err := database.GetLatestEnvironmentWorkForSession(t.Context(), workspaceUUID, envID, session.UUID); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("GetLatestEnvironmentWorkForSession = %v, want db.ErrNotFound", err)
 	}
 
 	var storedMeta map[string]any
 	if err := json.Unmarshal(session.Metadata, &storedMeta); err != nil {
 		t.Fatalf("unmarshal session metadata: %v", err)
 	}
-	if storedMeta["claude_code_session_id"] != codeSession.ExternalID {
-		t.Fatalf("stored claude_code_session_id = %v, want %s", storedMeta["claude_code_session_id"], codeSession.ExternalID)
+	codeSessionID, _ := storedMeta["claude_code_session_id"].(string)
+	if codeSessionID == "" {
+		t.Fatalf("missing claude_code_session_id in session metadata: %v", storedMeta)
+	}
+	codeSession, found, err := database.GetCodeSession(t.Context(), codeSessionID)
+	if err != nil || !found {
+		t.Fatalf("GetCodeSession(%q) = (%t, %v)", codeSessionID, found, err)
+	}
+	if codeSession.Status != "active" || codeSession.SessionUUID != session.UUID {
+		t.Fatalf("codeSession = (status=%q, session=%q), want (active, %q)", codeSession.Status, codeSession.SessionUUID, session.UUID)
 	}
 
 	polled, err := database.PollNextEnvironmentWork(t.Context(), "test-poller", 5*time.Second)

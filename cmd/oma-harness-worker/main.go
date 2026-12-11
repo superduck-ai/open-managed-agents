@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
@@ -23,6 +24,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetryexport"
 	"github.com/superduck-ai/open-managed-agents/internal/webhooks"
 )
 
@@ -65,6 +68,25 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if err := config.ValidateObservabilityConfig(cfg.Observability); err != nil {
+		cfg.Observability.Enabled = false
+		logger.With("component", "observability").Warn("observability disabled", "error", err)
+	}
+	telCfg := cfg.Telemetry
+	if telCfg.ServiceName == "" || telCfg.ServiceName == "oma-server" {
+		telCfg.ServiceName = "oma-harness-worker"
+	}
+	telemetryRuntime, err := telemetry.Setup(ctx, telCfg, cfg.Env, logger)
+	if err != nil {
+		return fmt.Errorf("setup telemetry: %w", err)
+	}
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := telemetryRuntime.Shutdown(shutdownCtx); err != nil {
+			logger.WarnContext(shutdownCtx, "shutdown telemetry", "error", err)
+		}
+	}()
 	database, err := db.OpenExisting(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
 		return err
@@ -104,9 +126,18 @@ func run(logger *slog.Logger) error {
 		DiskDir: strings.TrimSpace(*cacheDir),
 		Logger:  logger.With("component", "history_cache"),
 	})
+	var traceExporter *telemetryexport.Exporter
+	if exportQueue, qErr := telemetryexport.NewQueue(ctx, connection, cfg.NATS.TelemetryExportStream, cfg.TelemetryExport); qErr != nil {
+		logger.WarnContext(ctx, "telemetry export queue unavailable in harness worker", "error", qErr)
+	} else {
+		traceExporter = telemetryexport.NewExporter(database, exportQueue)
+	}
+	spanSink := agentspans.NewSink(cfg.Observability, traceExporter, resolveWorkspaceExternalID(database), logger.With("component", "agent_spans"))
+	defer spanSink.Close(context.Background())
 	worker := harnessworker.New(database, queue, baseURL, logger.With("component", "harness_worker", "pid", os.Getpid())).
 		WithObjectStore(objectStore).
 		WithHistoryCache(historyCache).
+		WithAgentSpans(spanSink).
 		ConfigureDirectRuntime(harnessworker.DirectRuntimeDeps{
 			Config:          cfg,
 			Secrets:         vaultSecrets,
@@ -192,4 +223,14 @@ func loadWorkerToken(cfg config.Config) (string, error) {
 		return "", errors.New("worker token must contain at least 32 characters")
 	}
 	return token, nil
+}
+
+func resolveWorkspaceExternalID(database *db.DB) agentspans.WorkspaceResolver {
+	return func(ctx context.Context, organizationUUID, workspaceUUID string) (string, error) {
+		ids, err := database.TelemetryWorkspaceExternalIDs(ctx, organizationUUID, []string{workspaceUUID})
+		if err != nil {
+			return "", err
+		}
+		return ids[workspaceUUID], nil
+	}
 }

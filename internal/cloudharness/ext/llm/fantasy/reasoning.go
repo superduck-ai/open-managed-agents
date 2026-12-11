@@ -1,17 +1,17 @@
-package fantasyadapter
+package fantasy
 
 import (
 	"maps"
 	"slices"
 
-	"charm.land/fantasy"
+	fantasysdk "charm.land/fantasy"
 	"charm.land/fantasy/providers/anthropic"
 	"charm.land/fantasy/providers/openai"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
 
 type reasoningEntry struct {
-	content fantasy.ReasoningContent
+	content fantasysdk.ReasoningContent
 	ended   bool
 }
 
@@ -20,18 +20,18 @@ type reasoningBlocks struct {
 	ordered []*reasoningEntry
 }
 
-func (r *reasoningBlocks) start(id, delta string, metadata fantasy.ProviderMetadata) fantasy.ReasoningContent {
+func (r *reasoningBlocks) start(id, delta string, metadata fantasysdk.ProviderMetadata) fantasysdk.ReasoningContent {
 	if r.active == nil {
 		r.active = make(map[string]*reasoningEntry)
 	}
-	entry := &reasoningEntry{content: fantasy.ReasoningContent{Text: delta}}
+	entry := &reasoningEntry{content: fantasysdk.ReasoningContent{Text: delta}}
 	mergeReasoningMetadata(&entry.content, metadata, true)
 	r.active[id] = entry
 	r.ordered = append(r.ordered, entry)
 	return entry.content
 }
 
-func (r *reasoningBlocks) delta(id, text string, metadata fantasy.ProviderMetadata) {
+func (r *reasoningBlocks) delta(id, text string, metadata fantasysdk.ProviderMetadata) {
 	entry, ok := r.active[id]
 	if !ok {
 		return
@@ -40,10 +40,10 @@ func (r *reasoningBlocks) delta(id, text string, metadata fantasy.ProviderMetada
 	mergeReasoningMetadata(&entry.content, metadata, false)
 }
 
-func (r *reasoningBlocks) end(id string, metadata fantasy.ProviderMetadata) (fantasy.ReasoningContent, bool) {
+func (r *reasoningBlocks) end(id string, metadata fantasysdk.ProviderMetadata) (fantasysdk.ReasoningContent, bool) {
 	entry, ok := r.active[id]
 	if !ok {
-		return fantasy.ReasoningContent{}, false
+		return fantasysdk.ReasoningContent{}, false
 	}
 	delete(r.active, id)
 	mergeReasoningMetadata(&entry.content, metadata, true)
@@ -68,12 +68,12 @@ func (r *reasoningBlocks) blocks() []harness.ReasoningBlock {
 	return result
 }
 
-func mergeReasoningMetadata(target *fantasy.ReasoningContent, incoming fantasy.ProviderMetadata, replace bool) {
+func mergeReasoningMetadata(target *fantasysdk.ReasoningContent, incoming fantasysdk.ProviderMetadata, replace bool) {
 	if len(incoming) == 0 {
 		return
 	}
 	if target.ProviderMetadata == nil {
-		target.ProviderMetadata = make(fantasy.ProviderMetadata, len(incoming))
+		target.ProviderMetadata = make(fantasysdk.ProviderMetadata, len(incoming))
 	}
 	for provider, raw := range incoming {
 		switch meta := raw.(type) {
@@ -93,7 +93,7 @@ func mergeReasoningMetadata(target *fantasy.ReasoningContent, incoming fantasy.P
 	}
 }
 
-func mergeAnthropicReasoningMetadata(existing fantasy.ProviderOptionsData, incoming *anthropic.ReasoningOptionMetadata, replace bool) *anthropic.ReasoningOptionMetadata {
+func mergeAnthropicReasoningMetadata(existing fantasysdk.ProviderOptionsData, incoming *anthropic.ReasoningOptionMetadata, replace bool) *anthropic.ReasoningOptionMetadata {
 	prev, _ := existing.(*anthropic.ReasoningOptionMetadata)
 	out := &anthropic.ReasoningOptionMetadata{}
 	if prev != nil {
@@ -124,7 +124,7 @@ func cloneResponsesReasoningMetadata(meta *openai.ResponsesReasoningMetadata) *o
 	return out
 }
 
-func reasoningBlockFromContent(content fantasy.ReasoningContent) harness.ReasoningBlock {
+func reasoningBlockFromContent(content fantasysdk.ReasoningContent) harness.ReasoningBlock {
 	block := harness.ReasoningBlock{Text: content.Text}
 	if meta, ok := content.ProviderMetadata[anthropic.Name].(*anthropic.ReasoningOptionMetadata); ok && meta != nil {
 		block.Signature = meta.Signature
@@ -144,10 +144,10 @@ func reasoningBlockFromContent(content fantasy.ReasoningContent) harness.Reasoni
 	return block
 }
 
-func fantasyReasoningPart(block harness.ReasoningBlock) fantasy.ReasoningPart {
-	var options fantasy.ProviderOptions
+func fantasyReasoningPart(block harness.ReasoningBlock) fantasysdk.ReasoningPart {
+	var options fantasysdk.ProviderOptions
 	if block.Signature != "" || block.RedactedData != "" {
-		options = make(fantasy.ProviderOptions)
+		options = make(fantasysdk.ProviderOptions)
 		options[anthropic.Name] = &anthropic.ReasoningOptionMetadata{
 			Signature:    block.Signature,
 			RedactedData: block.RedactedData,
@@ -155,7 +155,7 @@ func fantasyReasoningPart(block harness.ReasoningBlock) fantasy.ReasoningPart {
 	}
 	if block.ResponsesData != nil {
 		if options == nil {
-			options = make(fantasy.ProviderOptions)
+			options = make(fantasysdk.ProviderOptions)
 		}
 		data := &openai.ResponsesReasoningMetadata{
 			ItemID:  block.ResponsesData.ItemID,
@@ -167,7 +167,7 @@ func fantasyReasoningPart(block harness.ReasoningBlock) fantasy.ReasoningPart {
 		}
 		options[openai.Name] = data
 	}
-	return fantasy.ReasoningPart{
+	return fantasysdk.ReasoningPart{
 		Text:            block.Text,
 		ProviderOptions: options,
 	}

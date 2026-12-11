@@ -454,3 +454,52 @@ func TestHarnessSubagentAdvancesToNextToolInBatchPostgres(t *testing.T) {
 		t.Fatalf("expected parent resume after child report, got %+v", parentResume.Subagent)
 	}
 }
+
+func TestHarnessSubagentInterruptByToolPostgres(t *testing.T) {
+	ctx, _, store, parent := newHarnessControlTurn(t)
+	ref := parent.Lease.Ref
+	delegateCall := harness.ToolCall{ID: "toolu_delegate_int", Name: "subagent", Arguments: `{"description":"Worker","prompt":"Work"}`}
+	interruptCall := harness.ToolCall{ID: "toolu_int_child", Name: "interrupt_agent", Arguments: `{"agent":"sthr_target"}`}
+	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		UserText: "Delegate then interrupt",
+		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{delegateCall, interruptCall}},
+		Pending:  harness.ToolWork{Calls: []harness.ToolCall{delegateCall, interruptCall}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	toolClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	delegateTool, err := store.ActiveHarnessTool(ctx, ref, toolClaim.Task.UUID, toolClaim.Lease.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.StartHarnessSubagent(ctx, toolClaim.Lease, toolClaim.CodeSession, delegateTool, HarnessDelegation{
+		AgentSnapshot: json.RawMessage(`{"type":"inline","name":"Worker"}`), Prompt: "Work",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	child := claimDispatchedChildTurn(t, store, delegateTool.UUID)
+	if child.Subagent == nil {
+		t.Fatal("missing child subagent")
+	}
+	intClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	if _, _, err := store.InterruptHarnessSubagent(ctx, intClaim.Lease, intClaim.CodeSession, "sthr_unknown"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown child interrupt error = %v, want ErrNotFound", err)
+	}
+	events, signal, err := store.InterruptHarnessSubagent(ctx, intClaim.Lease, intClaim.CodeSession, child.Subagent.ExternalID)
+	if err != nil {
+		t.Fatalf("InterruptHarnessSubagent() error = %v", err)
+	}
+	if signal == nil || signal.ThreadUUID != child.Subagent.UUID || signal.Action != HarnessControlActionCancel {
+		t.Fatalf("signal = %+v, want cancel for child %s", signal, child.Subagent.UUID)
+	}
+	if !slices.ContainsFunc(events, func(e SessionEvent) bool { return e.EventType == "session.thread_status_idle" }) {
+		t.Fatalf("expected session.thread_status_idle event, got %+v", events)
+	}
+	noopEvents, noopSignal, err := store.InterruptHarnessSubagent(ctx, intClaim.Lease, intClaim.CodeSession, child.Subagent.ExternalID)
+	if err != nil || len(noopEvents) != 0 || noopSignal != nil {
+		t.Fatalf("idle child interrupt should be accepted no-op: events=%d signal=%+v err=%v", len(noopEvents), noopSignal, err)
+	}
+}

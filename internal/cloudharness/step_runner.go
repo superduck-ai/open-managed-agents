@@ -8,7 +8,7 @@ import (
 	"slices"
 )
 
-const DefaultMaxModelErrorRetries = 3
+const DefaultMaxModelErrorRetries = 16
 
 type ModelRequest struct {
 	Prompt  AssembledPrompt

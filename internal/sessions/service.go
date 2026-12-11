@@ -125,10 +125,6 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 	if err != nil {
 		return db.Session{}, internalError("Could not generate thread ID", fmt.Errorf("generate thread ID: %w", err))
 	}
-	workID, err := ids.New("work_")
-	if err != nil {
-		return db.Session{}, internalError("Could not generate work ID", fmt.Errorf("generate work ID: %w", err))
-	}
 	now := time.Now().UTC()
 	resources, err := h.resourcesFromCreate(r, principal, sessionID, body.Resources, now)
 	if err != nil {
@@ -137,13 +133,13 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 	if err := validateEnvironmentSessionResources(env, resources); err != nil {
 		return db.Session{}, err
 	}
-	var workSecret *string
-	if selfHostedMemoryCredentialRequired(env, resources) {
-		secret, secretErr := auth.NewWorkSecret(auth.WorkTokenScope{WorkspaceUUID: principal.WorkspaceUUID, EnvironmentID: env.ExternalID, WorkID: workID})
-		if secretErr != nil {
-			return db.Session{}, internalError("Could not create work credential", secretErr)
-		}
-		workSecret = &secret
+	executionRuntime, err := h.resolveExecutionRuntime(env, body.ExecutionRuntime)
+	if err != nil {
+		return db.Session{}, invalidRequest(err)
+	}
+	environmentWork, err := h.buildInitialEnvironmentWork(r, principal, env, resources, executionRuntime, now)
+	if err != nil {
+		return db.Session{}, err
 	}
 	resourceInputs, err := sessionResourceWriteInputs(resources)
 	if err != nil {
@@ -158,7 +154,7 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 			WorkspaceUUID:         principal.WorkspaceUUID,
 			CreatedByAPIKeyUUID:   principal.APIKeyUUID,
 			RuntimeUserUUID:       principal.RuntimeUserUUID(),
-			ExecutionRuntime:      h.executionRuntime(env),
+			ExecutionRuntime:      executionRuntime,
 			EnvironmentUUID:       env.UUID,
 			EnvironmentExternalID: env.ExternalID,
 			AgentUUID:             agent.UUID,
@@ -189,33 +185,20 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 			UpdatedAt:        now,
 		},
 		Resources: resourceInputs,
-		Work: db.EnvironmentWork{
-			TraceParent:           telemetry.TraceParent(r.Context()),
-			UUID:                  uuid.NewV4().String(),
-			ExternalID:            workID,
-			OrganizationUUID:      principal.OrganizationUUID,
-			WorkspaceUUID:         principal.WorkspaceUUID,
-			EnvironmentUUID:       env.UUID,
-			EnvironmentExternalID: env.ExternalID,
-			Metadata:              json.RawMessage(`{}`),
-			State:                 h.initialWorkState(h.executionRuntime(env)),
-			Secret:                workSecret,
-			CreatedAt:             now,
-			UpdatedAt:             now,
-		},
+		Work:      environmentWork,
 	}
 	events, prepared, err := h.prepareCreateInitialEvents(r, principal, &input.Session, body.InitialEvents, now)
 	if err != nil {
 		return db.Session{}, err
 	}
-	created, _, _, work, persisted, err := h.db.CreateSessionWithEvents(r.Context(), input, prepared, h.enqueueTitle)
+	created, _, _, _, persisted, err := h.db.CreateSessionWithEvents(r.Context(), input, prepared, h.enqueueTitle)
 	if err != nil {
 		if mapped, ok := mapSessionCreateError(err); ok {
 			return db.Session{}, mapped
 		}
 		return db.Session{}, internalError("Could not create session", fmt.Errorf("create session %q: %w", sessionID, err))
 	}
-	if err := h.syncInitializeCloudHarness(r.Context(), env, created, work); err != nil {
+	if err := h.syncInitializeCloudHarness(r.Context(), env, created); err != nil {
 		return db.Session{}, err
 	}
 	if err := h.publishCreatedSessionEvents(r.Context(), principal, created, events, persisted); err != nil {
@@ -240,11 +223,43 @@ func (h *Handler) prepareCreateInitialEvents(r *http.Request, principal auth.Pri
 	return events, prepared, nil
 }
 
-func (h *Handler) initialWorkState(runtime string) string {
+func (h *Handler) buildInitialEnvironmentWork(
+	r *http.Request,
+	principal auth.Principal,
+	env db.Environment,
+	resources []normalizedSessionResource,
+	runtime string,
+	now time.Time,
+) (db.EnvironmentWork, error) {
 	if runtime == sessioncontract.CloudHarnessRuntime && h.cloudHarnessInitializer != nil {
-		return "starting"
+		return db.EnvironmentWork{}, nil
 	}
-	return "queued"
+	workID, err := ids.New("work_")
+	if err != nil {
+		return db.EnvironmentWork{}, internalError("Could not generate work ID", fmt.Errorf("generate work ID: %w", err))
+	}
+	var workSecret *string
+	if selfHostedMemoryCredentialRequired(env, resources) {
+		secret, secretErr := auth.NewWorkSecret(auth.WorkTokenScope{WorkspaceUUID: principal.WorkspaceUUID, EnvironmentID: env.ExternalID, WorkID: workID})
+		if secretErr != nil {
+			return db.EnvironmentWork{}, internalError("Could not create work credential", secretErr)
+		}
+		workSecret = &secret
+	}
+	return db.EnvironmentWork{
+		TraceParent:           telemetry.TraceParent(r.Context()),
+		UUID:                  uuid.NewV4().String(),
+		ExternalID:            workID,
+		OrganizationUUID:      principal.OrganizationUUID,
+		WorkspaceUUID:         principal.WorkspaceUUID,
+		EnvironmentUUID:       env.UUID,
+		EnvironmentExternalID: env.ExternalID,
+		Metadata:              json.RawMessage(`{}`),
+		State:                 "queued",
+		Secret:                workSecret,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+	}, nil
 }
 
 func (h *Handler) publishCreatedSessionEvents(ctx context.Context, principal auth.Principal, created db.Session, events, persisted []db.SessionEvent) error {
@@ -266,11 +281,11 @@ func (h *Handler) shouldSyncInitializeCloudHarness(session db.Session) bool {
 	return session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && h.cloudHarnessInitializer != nil
 }
 
-func (h *Handler) syncInitializeCloudHarness(ctx context.Context, env db.Environment, session db.Session, work db.EnvironmentWork) error {
+func (h *Handler) syncInitializeCloudHarness(ctx context.Context, env db.Environment, session db.Session) error {
 	if !h.shouldSyncInitializeCloudHarness(session) {
 		return nil
 	}
-	if err := h.cloudHarnessInitializer.InitializeCloudHarnessSession(ctx, env, work); err != nil {
+	if err := h.cloudHarnessInitializer.InitializeCloudHarnessSession(ctx, env, session); err != nil {
 		return internalError("Could not create session", fmt.Errorf("initialize cloud harness session %q: %w", session.ExternalID, err))
 	}
 	return nil

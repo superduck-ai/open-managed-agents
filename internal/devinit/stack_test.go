@@ -15,11 +15,12 @@ docker:
   container_name_prefix: "e2b-envd-"
   envd_binary: "__ENVD_BIN_DIR__/envd-linux-amd64"
 `
-	rendered := renderE2BConfigTemplate(template, "feature-x", 43123, "/work/envd-bin", "arm64")
+	rendered := renderE2BConfigTemplate(template, "feature-x", 43123, "arm64")
 	for _, want := range []string{
 		`addr: "0.0.0.0:43123"`,
 		`container_name_prefix: "e2b-envd-feature-x-"`,
-		`envd_binary: "/work/envd-bin/envd-linux-arm64"`,
+		`envd_volume: "oma-feature-x-envdbin"`,
+		`envd_binary: "envd-linux-arm64"`,
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("rendered config missing %q:\n%s", want, rendered)
@@ -27,6 +28,21 @@ docker:
 	}
 	if strings.Contains(rendered, "__ENVD_BIN_DIR__") || strings.Contains(rendered, ":3099") {
 		t.Errorf("unrendered placeholder left behind:\n%s", rendered)
+	}
+	if strings.Contains(rendered, "extra_mounts:") {
+		t.Errorf("unexpected extra_mounts when omitted:\n%s", rendered)
+	}
+
+	withManager := appendManagerExtraMount(rendered, "feature-x")
+	for _, want := range []string{
+		"  extra_mounts:\n",
+		`    - volume: "oma-feature-x-managerbin"`,
+		`      target: "/opt/env-runner-ro"`,
+		"      read_only: true",
+	} {
+		if !strings.Contains(withManager, want) {
+			t.Errorf("rendered config with manager mount missing %q:\n%s", want, withManager)
+		}
 	}
 }
 
@@ -57,6 +73,8 @@ func TestRenderCaddyConfigAndAdoptedPort(t *testing.T) {
 		"lb_policy round_robin",
 		"flush_interval -1",
 		"header_up Host {http.request.host}",
+		"transport http {",
+		"keepalive off",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Errorf("rendered Caddyfile missing %q:\n%s", want, rendered)

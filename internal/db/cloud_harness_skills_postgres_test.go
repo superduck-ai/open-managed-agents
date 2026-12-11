@@ -33,6 +33,7 @@ func TestHarnessSkillInjectedMessagesAndHiddenResultPostgres(t *testing.T) {
 	}
 	catalogSource := &harness.UserMessageSource{
 		Kind:    harness.MessageSourceSkillCatalog,
+		Form:    "catalog",
 		Entries: []harness.SkillCatalogEntry{{Name: "pdf", Description: "Read PDF"}},
 	}
 	injected := []harness.MessageWithID{

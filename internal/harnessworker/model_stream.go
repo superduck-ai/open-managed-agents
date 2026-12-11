@@ -1,6 +1,7 @@
 package harnessworker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -9,12 +10,13 @@ import (
 	"strings"
 	"time"
 
-	"charm.land/fantasy"
+	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
+	llmretry "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/retry"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 )
 
 type workerModelBlock struct {
@@ -171,7 +173,7 @@ type modelStepRequest struct {
 	prompt       cloudharness.AssembledPrompt
 	skipPrepare  bool
 	toolStep     *cloudharness.ToolStep
-	tools        []fantasy.Tool
+	tools        []cloudharness.ToolSchema
 	history      []cloudharness.Message
 	inputs       []cloudharness.StepInput
 	injected     []codesessions.HarnessInjectedMessage
@@ -182,7 +184,7 @@ func (w *Worker) runModelStream(
 	ctx context.Context,
 	claim db.HarnessTurnClaim,
 	config modelConfig,
-	tools []fantasy.Tool,
+	tools []cloudharness.ToolSchema,
 	history []cloudharness.Message,
 	inputs []cloudharness.StepInput,
 	injected []codesessions.HarnessInjectedMessage,
@@ -195,7 +197,7 @@ func (w *Worker) runModelStreamWithResult(
 	ctx context.Context,
 	claim db.HarnessTurnClaim,
 	config modelConfig,
-	tools []fantasy.Tool,
+	tools []cloudharness.ToolSchema,
 	history []cloudharness.Message,
 	inputs []cloudharness.StepInput,
 	injected []codesessions.HarnessInjectedMessage,
@@ -243,6 +245,8 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 	var stream workerModelStream
 	var facts codesessions.HarnessModelFacts
 	attempted, commitAttempted, committed := false, false, false
+	attemptIndex := 0
+	stepInjected := toCloudInjectedMessages(req.injected)
 
 	outcome, stepErr := pipeline.RunModelStep(ctx, cloudharness.ModelStepInput{
 		ThreadID:                 threadID,
@@ -265,6 +269,10 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		ModelPolicy: codesessions.HarnessModelWork(req.claim.Subagent != nil),
 	}, cloudharness.ModelStepHooks{
 		HasMessageID: req.hasMessageID,
+		OnInjected: func(_ context.Context, item cloudharness.InjectedMessage) error {
+			stepInjected = append(stepInjected, item)
+			return nil
+		},
 		OnModelStart: func(context.Context) error {
 			var openErr error
 			direct, openErr = w.beginDirectCall(req.claim, req.config, false)
@@ -272,6 +280,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		},
 		Attempt: func(attemptCtx context.Context, modelReq cloudharness.ModelRequest) (cloudharness.ModelAttemptResult, error) {
 			attempted = true
+			attemptIndex++
 			stream = workerModelStream{
 				emit: func(frame codesessions.HarnessModelFrame) error {
 					return direct.applyFrame(attemptCtx, frame)
@@ -280,13 +289,15 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, req.claim.Lease.Ref, direct, req.config, modelReq.Prompt, req.tools, modelReq.History, &stream)
 			facts = attemptFacts
 			if attemptErr != nil {
+				w.emitModelAttemptSpan(attemptCtx, req, modelReq.Prompt, stepInjected, attemptIndex, attemptFacts, result, attemptErr)
 				return cloudharness.ModelAttemptResult{
-					ErrorType: attemptFacts.ErrorType,
+					ErrorType: cmp.Or(attemptFacts.ErrorType, string(llm.CodeOf(attemptErr))),
 					Streamed:  stream.emitted,
 				}, attemptErr
 			}
 			result.Message = stream.assistantMessage(result.Message)
 			result.Usage = effectiveUsage(facts.Usage, result.Usage)
+			w.emitModelAttemptSpan(attemptCtx, req, modelReq.Prompt, stepInjected, attemptIndex, attemptFacts, result, nil)
 			return cloudharness.ModelAttemptResult{
 				Completed: result,
 				Streamed:  stream.emitted,
@@ -309,6 +320,14 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 				return err
 			}
 			committed = true
+			switch commit.Transition.Pending.(type) {
+			case cloudharness.UserChoiceWork, cloudharness.ApprovalWork:
+				w.emitModelTurnSpan(commitCtx, req, commit.FinalPrompt.System, "pause", "requires_action", agentspans.StatusUnset, "", "", facts.EndedAt)
+			case nil:
+				if !commit.PostModel.RequestCompaction {
+					w.emitModelTurnSpan(commitCtx, req, commit.FinalPrompt.System, "final", "end_turn", agentspans.StatusOK, "", outcomeOutputText(commit.Transition), facts.EndedAt)
+				}
+			}
 			return nil
 		},
 		OnContinue: func(continueCtx context.Context, messages []cloudharness.InjectedMessage) error {
@@ -324,7 +343,27 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		if facts.ErrorType == "" {
 			facts.ErrorType = "invalid_response"
 		}
-		finishErr = direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
+		var deferred *llmretry.DeferredRetryError
+		if errors.As(stepErr, &deferred) {
+			finishErr = direct.finish(ctx, codesessions.HarnessModelFinal{
+				Facts: facts,
+				DeferredRetry: &db.HarnessLLMRetryState{
+					TurnUUID:   req.claim.Lease.Ref.UUID,
+					TaskUUID:   req.claim.Task.UUID,
+					StepNumber: req.claim.StepNumber,
+					Provider:   deferred.State.Provider,
+					PolicyKey:  deferred.State.PolicyKey,
+					RetryID:    deferred.State.RetryID,
+					Retry:      deferred.State.Retry,
+				},
+			})
+		} else {
+			finishErr = direct.finish(ctx, codesessions.HarnessModelFinal{
+				Facts:           facts,
+				TerminalError:   true,
+				PublicErrorType: publicSessionErrorType(stepErr),
+			})
+		}
 	}
 	if err := errors.Join(stepErr, finishErr); err != nil {
 		if committed {
@@ -333,6 +372,19 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		return cloudharness.AssistantMessage{}, false, fmt.Errorf("harness model stream: %w", err)
 	}
 	return outcome.Completed.Message, committed, nil
+}
+
+func publicSessionErrorType(err error) string {
+	switch llm.CodeOf(err) {
+	case llm.CodeRateLimit:
+		return "model_rate_limited_error"
+	case llm.CodeQuota:
+		return "billing_error"
+	case llm.CodeServer:
+		return "model_overloaded_error"
+	default:
+		return "model_request_failed_error"
+	}
 }
 
 func mergeInjectedMessages(base []codesessions.HarnessInjectedMessage, added []cloudharness.InjectedMessage) []codesessions.HarnessInjectedMessage {
@@ -351,45 +403,50 @@ func mergeInjectedMessages(base []codesessions.HarnessInjectedMessage, added []c
 	return out
 }
 
+func (w *Worker) prepareOutboundModelHistory(
+	ctx context.Context,
+	workspaceUUID, sessionUUID string,
+	config modelConfig,
+	prompt cloudharness.AssembledPrompt,
+	history []cloudharness.Message,
+) ([]cloudharness.Message, error) {
+	if !modelSupportsImages(config) {
+		return imageoffload.ProjectTextOnlyImages(history, ""), nil
+	}
+	if err := checkImageRequestBudget(config, prompt, history); err != nil {
+		return nil, err
+	}
+	return w.resolveHistoryMedia(ctx, workspaceUUID, sessionUUID, history)
+}
+
 func (w *Worker) executeModelAttempt(
 	ctx context.Context,
 	ref db.HarnessTurnRef,
 	direct *directModelRun,
 	config modelConfig,
 	prompt cloudharness.AssembledPrompt,
-	tools []fantasy.Tool,
+	tools []cloudharness.ToolSchema,
 	history []cloudharness.Message,
 	stream *workerModelStream,
 ) (cloudharness.ModelCompleted, codesessions.HarnessModelFacts, error) {
-	var outboundHistory []cloudharness.Message
-	if !modelSupportsImages(config) {
-		outboundHistory = imageoffload.ProjectTextOnlyImages(history, "")
-	} else {
-		if err := checkImageRequestBudget(config, prompt, history); err != nil {
-			return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
-		}
-		var err error
-		outboundHistory, err = w.resolveHistoryMedia(ctx, ref.WorkspaceUUID, ref.SessionUUID, history)
-		if err != nil {
-			return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
-		}
-	}
-	model, err := w.modelWithPrompt(ctx, config, prompt, tools, direct.client)
+	outboundHistory, err := w.prepareOutboundModelHistory(ctx, ref.WorkspaceUUID, ref.SessionUUID, config, prompt, history)
 	if err != nil {
 		return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
 	}
-	model = model.WithStreamCallbacks(fantasyadapter.StreamCallbacks{
+	callReq := w.buildCallRequest(config, prompt, tools, direct.client, "", false)
+	callReq.History = outboundHistory
+	callReq.Callbacks = llm.StreamCallbacks{
 		OnTextDelta: func(id, text string) error {
 			return stream.observe(codesessions.HarnessTextDelta, id, text)
 		},
-		OnReasoningStart: func(id string, _ fantasy.ReasoningContent) error {
+		OnReasoningStart: func(id, _ string) error {
 			return stream.observe(codesessions.HarnessThinkingStart, id, "")
 		},
-		OnReasoningEnd: func(id string, _ fantasy.ReasoningContent) error {
+		OnReasoningEnd: func(id, _ string) error {
 			return stream.observe(codesessions.HarnessThinkingEnd, id, "")
 		},
-	})
-	result, modelErr := model.Complete(ctx, outboundHistory)
+	}
+	result, modelErr := w.effectiveLLMCaller().Complete(ctx, callReq)
 	facts, hasFacts := direct.facts()
 	if !hasFacts {
 		facts = codesessions.HarnessModelFacts{
@@ -420,4 +477,13 @@ func effectiveUsage(facts codesessions.ModelRequestUsage, stream *cloudharness.U
 		return usage
 	}
 	return stream
+}
+
+func outcomeOutputText(transition cloudharness.Transition) string {
+	for _, msg := range transition.Messages {
+		if assistant, ok := msg.(cloudharness.AssistantMessage); ok {
+			return assistant.Text
+		}
+	}
+	return ""
 }

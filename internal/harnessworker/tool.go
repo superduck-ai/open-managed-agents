@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -162,20 +163,33 @@ func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) 
 }
 
 func (w *Worker) buildToolStep(ctx context.Context, pipeline *cloudharness.StepPipeline, session db.Session, claim db.HarnessTurnClaim, token string) (*cloudharness.ToolStep, []sessioncontract.HarnessMCPServerInstruction, error) {
-	allowed, err := codesessions.HarnessExecutionTools(session, claim)
-	if err != nil {
-		return nil, nil, err
-	}
-	registry := pipeline.Tools()
-	for _, tool := range allowed {
-		if err := registry.Register(cloudharness.ToolDefinition{
-			Name:        tool.Name,
-			Description: tool.Description,
-			InputSchema: tool.InputSchema,
-			Pool:        harnessExecutionToolPool(tool.Name),
-		}); err != nil {
+	return composeToolStep(ctx, pipeline, session, claim, func(fetchCtx context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
+		return w.fetchMCPTools(fetchCtx, claim, token)
+	})
+}
+
+func composeToolStep(
+	ctx context.Context,
+	pipeline *cloudharness.StepPipeline,
+	session db.Session,
+	claim db.HarnessTurnClaim,
+	fetchMCP func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error),
+) (*cloudharness.ToolStep, []sessioncontract.HarnessMCPServerInstruction, error) {
+	base := tools.NewRegistry()
+	if pipeline != nil {
+		coreTools := pipeline.Tools()
+		if err := base.SetToolOrder(coreTools.ToolOrder()); err != nil {
 			return nil, nil, err
 		}
+		if err := base.Include(tools.CoreRegistrySource(coreTools)); err != nil {
+			return nil, nil, err
+		}
+	}
+	stepReg := base.Derive()
+	if err := stepReg.Include(tools.FuncSource(func(context.Context) ([]cloudharness.ToolDefinition, error) {
+		return codesessions.HarnessExecutionToolDefinitions(session, claim)
+	})); err != nil {
+		return nil, nil, err
 	}
 	snapshot := session.AgentSnapshot
 	if claim.Subagent != nil {
@@ -185,35 +199,33 @@ func (w *Worker) buildToolStep(ctx context.Context, pipeline *cloudharness.StepP
 	if err != nil {
 		return nil, nil, err
 	}
-	if !hasMCP {
-		return registry.Snapshot(), nil, nil
-	}
-	mcpCatalog, err := w.fetchMCPTools(ctx, claim, token)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, tool := range mcpCatalog.Tools {
-		if err := registry.Register(cloudharness.ToolDefinition{
-			Name:        tool.Name,
-			Description: tool.Description,
-			InputSchema: tool.InputSchema,
-			Pool:        cloudharness.ToolPoolMCP,
-		}); err != nil {
+	var mcpInstructions []sessioncontract.HarnessMCPServerInstruction
+	if hasMCP && fetchMCP != nil {
+		if err := stepReg.Include(tools.FuncSource(func(fetchCtx context.Context) ([]cloudharness.ToolDefinition, error) {
+			mcpCatalog, fetchErr := fetchMCP(fetchCtx)
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			mcpInstructions = mcpCatalog.ServerInstructions
+			defs := make([]cloudharness.ToolDefinition, 0, len(mcpCatalog.Tools))
+			for _, tool := range mcpCatalog.Tools {
+				defs = append(defs, cloudharness.ToolDefinition{
+					Name:        tool.Name,
+					Description: tool.Description,
+					InputSchema: tool.InputSchema,
+					Pool:        cloudharness.ToolPoolMCP,
+				})
+			}
+			return defs, nil
+		})); err != nil {
 			return nil, nil, err
 		}
 	}
-	return registry.Snapshot(), mcpCatalog.ServerInstructions, nil
-}
-
-func harnessExecutionToolPool(name string) cloudharness.ToolPool {
-	switch name {
-	case sessioncontract.HarnessSkillTool, "subagent", "send_message", "list_agents":
-		return cloudharness.ToolPoolControl
-	case sessioncontract.HarnessAskUserQuestion:
-		return cloudharness.ToolPoolBuiltin
-	default:
-		return cloudharness.ToolPoolSandbox
+	step, err := stepReg.Snapshot(ctx)
+	if err != nil {
+		return nil, nil, err
 	}
+	return step, mcpInstructions, nil
 }
 
 func (w *Worker) fetchMCPTools(ctx context.Context, claim db.HarnessTurnClaim, token string) (sessioncontract.HarnessMCPToolsResponse, error) {

@@ -13,6 +13,8 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill/toolskill"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
@@ -71,6 +73,9 @@ type ModelRequestResult struct {
 	harnessPreCompactionTokens int64
 	harnessCompactionSummary   string
 	harnessTokenAnchor         *db.HarnessTokenAnchor
+	harnessDeferredRetry       *db.HarnessLLMRetryState
+	harnessTerminalError       bool
+	harnessPublicErrorType     string
 }
 
 type ModelRequestToolUse struct {
@@ -387,6 +392,16 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 			PreCompactionTokens: result.harnessPreCompactionTokens,
 			TokenAnchor:         result.harnessTokenAnchor,
 		}
+	} else if request.harnessLease != nil && result.ErrorType != "" {
+		if result.harnessDeferredRetry != nil {
+			commit = &db.HarnessModelCompletion{DeferredRetry: result.harnessDeferredRetry}
+		} else if result.harnessTerminalError {
+			publicErrorType := result.harnessPublicErrorType
+			if publicErrorType == "" {
+				publicErrorType = "model_request_failed_error"
+			}
+			commit = &db.HarnessModelCompletion{ErrorType: publicErrorType}
+		}
 	}
 	payloads := make([]json.RawMessage, 0, len(result.Messages)+len(tools)+1)
 	if result.ErrorType == "" {
@@ -505,48 +520,59 @@ func (s *Service) harnessRequestHasSkills(ctx context.Context, request *ModelReq
 
 func validateHarnessInjectedMessages(messages []harness.MessageWithID) error {
 	for _, entry := range messages {
-		if entry.ID == "" {
-			return fmt.Errorf("%w: injected message requires an id", ErrProtocol)
+		if err := validateHarnessInjectedMessage(entry); err != nil {
+			return err
 		}
-		user, ok := entry.Message.(harness.UserMessage)
-		if !ok || user.Text == "" || user.Source == nil {
-			return fmt.Errorf("%w: injected message requires user text and source", ErrProtocol)
+	}
+	return nil
+}
+
+func validateHarnessInjectedMessage(entry harness.MessageWithID) error {
+	if entry.ID == "" {
+		return fmt.Errorf("%w: injected message requires an id", ErrProtocol)
+	}
+	user, ok := entry.Message.(harness.UserMessage)
+	if !ok || user.Text == "" || user.Source == nil {
+		return fmt.Errorf("%w: injected message requires user text and source", ErrProtocol)
+	}
+	switch user.Source.Kind {
+	case harness.MessageSourceSkillCatalog:
+		if user.Source.Form != toolskill.CatalogForm {
+			return fmt.Errorf("%w: invalid injected skill catalog metadata", ErrProtocol)
 		}
-		switch user.Source.Kind {
-		case harness.MessageSourceSkillCatalog:
-		case harness.MessageSourceSkillInvocation:
-			if !IsHarnessSkillName(user.Source.Name) {
-				return fmt.Errorf("%w: invalid injected skill invocation name", ErrProtocol)
+	case harness.MessageSourceSkillInvocation:
+		if user.Source.Form != skill.InvocationForm || !skill.IsName(user.Source.Name) {
+			return fmt.Errorf("%w: invalid injected skill invocation name", ErrProtocol)
+		}
+	case harness.MessageSourceMCPInstructions:
+		if len(user.Source.MCPServers) == 0 && !user.Source.Update {
+			return fmt.Errorf("%w: injected mcp instructions requires servers or update", ErrProtocol)
+		}
+		for _, item := range user.Source.MCPServers {
+			if item.ServerName == "" || item.Digest == "" {
+				return fmt.Errorf("%w: invalid injected mcp instruction entry", ErrProtocol)
 			}
-		case harness.MessageSourceMCPInstructions:
-			if len(user.Source.MCPServers) == 0 && !user.Source.Update {
-				return fmt.Errorf("%w: injected mcp instructions requires servers or update", ErrProtocol)
-			}
-			for _, item := range user.Source.MCPServers {
-				if item.ServerName == "" || item.Digest == "" {
-					return fmt.Errorf("%w: invalid injected mcp instruction entry", ErrProtocol)
-				}
-			}
-		case harness.MessageSourceTimeContext:
-			if user.Source.Form != "snapshot" || user.Source.SampledAtMs <= 0 || len(user.Source.Sections) == 0 {
-				return fmt.Errorf("%w: invalid injected time context metadata", ErrProtocol)
-			}
-			for _, section := range user.Source.Sections {
-				if section.Name == "" || section.Text == "" {
-					return fmt.Errorf("%w: invalid injected time context section", ErrProtocol)
-				}
-			}
-		case harness.MessageSourceRuntimeContext:
-			if user.Source.Form != "snapshot" || (len(user.Source.Sections) == 0 && !user.Source.Update) {
-				return fmt.Errorf("%w: invalid injected runtime context metadata", ErrProtocol)
-			}
-			for _, section := range user.Source.Sections {
-				if section.Name == "" || section.Text == "" {
-					return fmt.Errorf("%w: invalid injected runtime context section", ErrProtocol)
-				}
-			}
-		default:
-			return fmt.Errorf("%w: unsupported injected message source", ErrProtocol)
+		}
+	case harness.MessageSourceTimeContext:
+		if user.Source.Form != "snapshot" || user.Source.SampledAtMs <= 0 || len(user.Source.Sections) == 0 {
+			return fmt.Errorf("%w: invalid injected time context metadata", ErrProtocol)
+		}
+		return validateHarnessContextSections(user.Source.Sections, "time context")
+	case harness.MessageSourceRuntimeContext:
+		if user.Source.Form != "snapshot" || (len(user.Source.Sections) == 0 && !user.Source.Update) {
+			return fmt.Errorf("%w: invalid injected runtime context metadata", ErrProtocol)
+		}
+		return validateHarnessContextSections(user.Source.Sections, "runtime context")
+	default:
+		return fmt.Errorf("%w: unsupported injected message source", ErrProtocol)
+	}
+	return nil
+}
+
+func validateHarnessContextSections(sections []harness.ContextSection, label string) error {
+	for _, section := range sections {
+		if section.Name == "" || section.Text == "" {
+			return fmt.Errorf("%w: invalid injected %s section", ErrProtocol, label)
 		}
 	}
 	return nil
@@ -589,6 +615,13 @@ func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRe
 			phase = db.HarnessModelEnd
 			if event.Error != nil {
 				phase = db.HarnessModelError
+				if completion != nil {
+					if completion.DeferredRetry != nil {
+						phase = db.HarnessModelDeferRetry
+					} else if completion.ErrorType != "" {
+						phase = db.HarnessModelTerminalError
+					}
+				}
 			}
 		}
 		return sink.PublishHarnessModelEvents(ctx, request.codeSession, *request.harnessLease, phase, append(preceding, payload), completion)

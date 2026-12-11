@@ -8,8 +8,9 @@ import (
 	"sync"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/guard"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/toolpolicy"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools/executor"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -33,91 +34,102 @@ type harnessMCPRawPayload struct {
 	errMsg  string
 }
 
-type harnessToolPipelines struct {
-	dispatch *harness.ToolPipeline
-	sandbox  *harness.ToolPipeline
-	mcp      *harness.ToolPipeline
-}
-
 var (
-	defaultHarnessToolPipelinesOnce sync.Once
-	defaultHarnessToolPipelines     harnessToolPipelines
+	defaultHarnessToolExecutorOnce sync.Once
+	defaultHarnessToolExecutor     *executor.Executor
 )
 
-func harnessToolPipelinesInstance() harnessToolPipelines {
-	defaultHarnessToolPipelinesOnce.Do(func() {
-		defaultHarnessToolPipelines = buildHarnessToolPipelines()
+func harnessToolExecutorInstance() *executor.Executor {
+	defaultHarnessToolExecutorOnce.Do(func() {
+		defaultHarnessToolExecutor = buildHarnessToolExecutor()
 	})
-	return defaultHarnessToolPipelines
+	return defaultHarnessToolExecutor
 }
 
-func buildHarnessToolPipelines() harnessToolPipelines {
-	dispatchStep, _ := harness.NewExtensionBuilder().
-		Use(guard.NewToolApprovalExtension("oma-tool-permission", 100, func(ctx context.Context, _ harness.ToolExecution) (harness.PreToolDecision, error) {
-			policy, ok := ctx.Value(harnessDispatchPolicyKey{}).(harnessDispatchPolicy)
-			if !ok {
-				return harness.PreToolDecision{Kind: harness.PreToolAllow}, nil
-			}
-			switch policy.permission {
-			case resolvedToolPermissionDeny:
-				return harness.PreToolDecision{Kind: harness.PreToolDeny, Code: "POLICY_DENY", Reason: "Tool call denied by session policy."}, nil
-			case resolvedToolPermissionAsk:
-				return harness.PreToolDecision{Kind: harness.PreToolAsk, Reason: "Tool call requires confirmation."}, nil
-			default:
-				return harness.PreToolDecision{Kind: harness.PreToolAllow}, nil
-			}
-		})).
-		UseToolGuard("oma-execution-policy", func(ctx context.Context, _ harness.ToolExecution) *harness.ToolGuardDenial {
-			policy, ok := ctx.Value(harnessDispatchPolicyKey{}).(harnessDispatchPolicy)
-			if !ok {
+func buildHarnessToolExecutor() *executor.Executor {
+	pipeline, _ := tools.NewPipeline(tools.PipelineConfig{
+		Pre: []harness.NamedToolPreMiddleware{{
+			Name:     "oma-tool-permission",
+			Priority: 100,
+			Middleware: func(ctx context.Context, exec harness.ToolExecution, next harness.PreToolNext) (harness.PreToolDecision, error) {
+				policy, ok := ctx.Value(harnessDispatchPolicyKey{}).(harnessDispatchPolicy)
+				if !ok {
+					return next(ctx, exec)
+				}
+				switch policy.permission {
+				case resolvedToolPermissionDeny:
+					return harness.PreToolDecision{Kind: harness.PreToolDeny, Code: "POLICY_DENY", Reason: "Tool call denied by session policy."}, nil
+				case resolvedToolPermissionAsk:
+					return harness.PreToolDecision{Kind: harness.PreToolAsk, Reason: "Tool call requires confirmation."}, nil
+				default:
+					return next(ctx, exec)
+				}
+			},
+		}},
+		Guards: []harness.NamedToolGuard{{
+			Name: "oma-execution-policy",
+			Guard: func(ctx context.Context, _ harness.ToolExecution) *harness.ToolGuardDenial {
+				policy, ok := ctx.Value(harnessDispatchPolicyKey{}).(harnessDispatchPolicy)
+				if !ok {
+					return nil
+				}
+				if !policy.enabled || !harnessPermissionAllowsExecution(policy.permission, policy.decision) {
+					return &harness.ToolGuardDenial{Code: "POLICY_DENY", Reason: "Tool call is no longer allowed by the session policy."}
+				}
 				return nil
-			}
-			if !policy.enabled || !harnessPermissionAllowsExecution(policy.permission, policy.decision) {
-				return &harness.ToolGuardDenial{Code: "POLICY_DENY", Reason: "Tool call is no longer allowed by the session policy."}
-			}
-			return nil
-		}).
-		Build()
-
-	outputLimitExt := toolpolicy.NewToolOutputLimitExtension("oma-tool-output-limit", 200, toolpolicy.ToolOutputLimitConfig{
-		MaxBytes: sessioncontract.HarnessToolResultMaxBytes,
-		Suffix:   "\n[Tool result truncated]",
+			},
+		}},
+		Post: []harness.NamedToolPostMiddleware{
+			{
+				Name:     "oma-pool-result-normalize",
+				Priority: 100,
+				Middleware: func(ctx context.Context, exec harness.ToolExecution, result harness.ToolResult, next harness.PostToolNext) (harness.PostToolDecision, error) {
+					switch exec.Pool {
+					case harness.ToolPoolSandbox:
+						call, ok := ctx.Value(harnessSandboxRawKey{}).(db.SandboxToolCall)
+						if !ok {
+							return next(ctx, exec, result)
+						}
+						normalized := normalizeSandboxToolResult(call)
+						normalized.CallID = exec.Call.ID
+						return next(ctx, exec, normalized)
+					case harness.ToolPoolMCP:
+						raw, ok := ctx.Value(harnessMCPRawKey{}).(harnessMCPRawPayload)
+						if !ok {
+							return next(ctx, exec, result)
+						}
+						normalized, shouldTruncate := normalizeMCPToolResult(raw.state, raw.rawJSON, raw.errMsg)
+						normalized.CallID = exec.Call.ID
+						if !shouldTruncate {
+							return harness.PostToolDecision{Kind: harness.PostToolAccept, Result: normalized}, nil
+						}
+						return next(ctx, exec, normalized)
+					default:
+						return next(ctx, exec, result)
+					}
+				},
+			},
+			{
+				Name:     "oma-tool-output-limit",
+				Priority: 200,
+				Middleware: func(ctx context.Context, exec harness.ToolExecution, result harness.ToolResult, next harness.PostToolNext) (harness.PostToolDecision, error) {
+					decision, err := next(ctx, exec, result)
+					if err != nil {
+						return decision, err
+					}
+					if exec.Pool != harness.ToolPoolSandbox && exec.Pool != harness.ToolPoolMCP {
+						return decision, nil
+					}
+					if len(decision.Result.Text) > sessioncontract.HarnessToolResultMaxBytes {
+						decision.Result.Text = toolpolicy.TruncateToolOutput(decision.Result.Text, sessioncontract.HarnessToolResultMaxBytes, 0, "\n[Tool result truncated]")
+					}
+					return decision, nil
+				},
+			},
+		},
 	})
-
-	sandboxStep, _ := harness.NewExtensionBuilder().
-		UseToolPost("oma-sandbox-normalize", 100, func(ctx context.Context, exec harness.ToolExecution, result harness.ToolResult, next harness.PostToolNext) (harness.PostToolDecision, error) {
-			call, ok := ctx.Value(harnessSandboxRawKey{}).(db.SandboxToolCall)
-			if !ok {
-				return next(ctx, exec, result)
-			}
-			normalized := normalizeSandboxToolResult(call)
-			normalized.CallID = exec.Call.ID
-			return next(ctx, exec, normalized)
-		}).
-		Use(outputLimitExt).
-		Build()
-
-	mcpStep, _ := harness.NewExtensionBuilder().
-		UseToolPost("oma-mcp-normalize", 100, func(ctx context.Context, exec harness.ToolExecution, result harness.ToolResult, next harness.PostToolNext) (harness.PostToolDecision, error) {
-			raw, ok := ctx.Value(harnessMCPRawKey{}).(harnessMCPRawPayload)
-			if !ok {
-				return next(ctx, exec, result)
-			}
-			normalized, shouldTruncate := normalizeMCPToolResult(raw.state, raw.rawJSON, raw.errMsg)
-			normalized.CallID = exec.Call.ID
-			if !shouldTruncate {
-				return harness.PostToolDecision{Kind: harness.PostToolAccept, Result: normalized}, nil
-			}
-			return next(ctx, exec, normalized)
-		}).
-		Use(outputLimitExt).
-		Build()
-
-	return harnessToolPipelines{
-		dispatch: dispatchStep.ToolPipeline(),
-		sandbox:  sandboxStep.ToolPipeline(),
-		mcp:      mcpStep.ToolPipeline(),
-	}
+	exec, _ := executor.New(executor.Config{Pipeline: pipeline})
+	return exec
 }
 
 func evaluateHarnessToolBeforeDispatch(ctx context.Context, toolName string, pool harness.ToolPool, permission resolvedToolPermission) harness.PreToolDecision {
@@ -125,7 +137,7 @@ func evaluateHarnessToolBeforeDispatch(ctx context.Context, toolName string, poo
 		permission: permission,
 		enabled:    true,
 	})
-	decision, err := harnessToolPipelinesInstance().dispatch.BeforeDispatch(policyCtx, harness.ToolExecution{
+	decision, err := harnessToolExecutorInstance().Evaluate(policyCtx, harness.ToolExecution{
 		Call: harness.ToolCall{Name: toolName},
 		Pool: pool,
 	})
@@ -141,7 +153,7 @@ func checkHarnessToolExecutionGuard(ctx context.Context, toolName string, pool h
 		decision:   decision,
 		enabled:    enabled,
 	})
-	denial := harnessToolPipelinesInstance().dispatch.CheckGuards(policyCtx, harness.ToolExecution{
+	denial := harnessToolExecutorInstance().CheckGuards(policyCtx, harness.ToolExecution{
 		Call: harness.ToolCall{Name: toolName},
 		Pool: pool,
 	})
@@ -150,7 +162,7 @@ func checkHarnessToolExecutionGuard(ctx context.Context, toolName string, pool h
 
 func runSandboxResultPipeline(call db.SandboxToolCall) sessioncontract.HarnessToolResult {
 	ctx := context.WithValue(context.Background(), harnessSandboxRawKey{}, call)
-	outcome := harnessToolPipelinesInstance().sandbox.AfterResult(ctx, harness.ToolExecution{
+	outcome := harnessToolExecutorInstance().Settle(ctx, harness.ToolExecution{
 		Call: harness.ToolCall{ID: harness.ToolCallID(call.UUID), Name: call.ToolName},
 		Pool: harness.ToolPoolSandbox,
 	}, harness.ToolResult{})
@@ -167,10 +179,33 @@ func runMCPResultPipeline(state string, rawJSON json.RawMessage, errMsg string) 
 		rawJSON: rawJSON,
 		errMsg:  errMsg,
 	})
-	outcome := harnessToolPipelinesInstance().mcp.AfterResult(ctx, harness.ToolExecution{
+	outcome := harnessToolExecutorInstance().Settle(ctx, harness.ToolExecution{
 		Pool: harness.ToolPoolMCP,
 	}, harness.ToolResult{})
 	return toSessionContractToolResult(outcome.Result)
+}
+
+func fromSessionContractToolResult(callID harness.ToolCallID, result sessioncontract.HarnessToolResult) harness.ToolResult {
+	var media []harness.ToolMedia
+	if len(result.Media) > 0 {
+		media = make([]harness.ToolMedia, len(result.Media))
+		for i, item := range result.Media {
+			media[i] = harness.ToolMedia{
+				MediaType:        item.MediaType,
+				Data:             item.Data,
+				AttachmentSHA256: item.AttachmentSHA256,
+				SizeBytes:        item.SizeBytes,
+				Width:            item.Width,
+				Height:           item.Height,
+			}
+		}
+	}
+	return harness.ToolResult{
+		CallID: callID,
+		Text:   result.Text,
+		Media:  media,
+		Failed: result.Failed,
+	}
 }
 
 func toSessionContractToolResult(result harness.ToolResult) sessioncontract.HarnessToolResult {

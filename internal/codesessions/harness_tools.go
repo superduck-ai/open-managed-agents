@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -15,6 +16,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools/executor"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
@@ -62,27 +65,29 @@ func HarnessModelTools(session db.Session) ([]sandboxtools.Definition, error) {
 	if resolveAgentToolPermission(policies, "ask_user_question") != resolvedToolPermissionDeny {
 		tools = append(tools, sandboxtools.Definition{
 			Name:        sessioncontract.HarnessAskUserQuestion,
-			Description: "Ask the user to choose one of two to four options, then wait for their response.",
+			Description: "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. Wait for their answer before continuing.",
 			InputSchema: json.RawMessage(`{
     "type": "object",
     "required": ["questions"],
     "properties": {
      "questions": {
-      "type": "array", "minItems": 1, "maxItems": 1,
+      "type": "array", "minItems": 1,
       "items": {
        "type": "object",
-       "required": ["id", "question", "options"],
+       "required": ["id", "question"],
        "properties": {
-        "id": {"type": "string"},
-        "header": {"type": "string"},
-        "question": {"type": "string"},
+        "id": {"type": "string", "description": "Stable unique question id, echoed in the answer."},
+        "header": {"type": "string", "description": "Optional short heading for the question."},
+        "question": {"type": "string", "description": "The specific question to ask the user."},
         "options": {
-         "type": "array", "minItems": 2, "maxItems": 4,
+         "type": "array",
+         "description": "Optional choices. Put a recommended choice first and append (Recommended) to its label.",
          "items": {
           "type": "object", "required": ["label"],
           "properties": {"label": {"type": "string"}, "description": {"type": "string"}}
          }
-        }
+        },
+        "multi_select": {"type": "boolean", "description": "Whether more than one option may be selected. Defaults to false."}
        }
       }
      }
@@ -296,6 +301,82 @@ func (h *Handler) handleHarnessToolResult(w http.ResponseWriter, r *http.Request
 	w.WriteHeader(http.StatusNoContent)
 }
 
+type harnessCompletionRequestKey struct{}
+
+type harnessCompletionRequest struct {
+	handler *Handler
+	code    db.CodeSession
+	scope   db.SandboxToolCallScope
+	tool    db.HarnessTool
+	lease   db.HarnessTurnLease
+}
+
+var (
+	defaultHarnessCompleteExecutorOnce sync.Once
+	defaultHarnessCompleteExecutor     *executor.Executor
+)
+
+func harnessCompleteExecutorInstance() *executor.Executor {
+	defaultHarnessCompleteExecutorOnce.Do(func() {
+		defaultHarnessCompleteExecutor = buildHarnessCompleteExecutor()
+	})
+	return defaultHarnessCompleteExecutor
+}
+
+func buildHarnessCompleteExecutor() *executor.Executor {
+	exec, _ := executor.New(executor.Config{
+		Runners: []tools.PoolRunner{
+			tools.NewPoolRunner(harness.ToolPoolControl, func(ctx context.Context, callExec harness.ToolExecution) (tools.DispatchResult, error) {
+				req, ok := ctx.Value(harnessCompletionRequestKey{}).(harnessCompletionRequest)
+				if !ok {
+					return tools.DispatchResult{}, db.ErrInvalidState
+				}
+				if req.tool.Name == sessioncontract.HarnessSkillTool {
+					res, err := req.handler.harnessSkillOutcome(ctx, req.code, req.lease, req.tool)
+					if err != nil {
+						return tools.DispatchResult{}, err
+					}
+					return tools.ImmediateResultSkipPost(fromSessionContractToolResult(callExec.Call.ID, res)), nil
+				}
+				if isHarnessDelegationTool(req.tool.Name) {
+					res, started, err := req.handler.harnessDelegationOutcome(ctx, req.code, req.lease, req.tool)
+					if err != nil {
+						return tools.DispatchResult{}, err
+					}
+					if started {
+						return tools.ParkedResult(tools.PendingSubagent, ""), nil
+					}
+					return tools.ImmediateResultSkipPost(fromSessionContractToolResult(callExec.Call.ID, res)), nil
+				}
+				return tools.ImmediateResultSkipPost(harness.ToolResult{
+					CallID: callExec.Call.ID,
+					Text:   "Unsupported control tool.",
+					Failed: true,
+				}), nil
+			}),
+			tools.NewPoolRunner(harness.ToolPoolSandbox, func(ctx context.Context, callExec harness.ToolExecution) (tools.DispatchResult, error) {
+				req, ok := ctx.Value(harnessCompletionRequestKey{}).(harnessCompletionRequest)
+				if !ok {
+					return tools.DispatchResult{}, db.ErrInvalidState
+				}
+				res, err := req.handler.harnessToolOutcome(ctx, req.code, req.scope, req.tool)
+				if err != nil {
+					return tools.DispatchResult{}, err
+				}
+				return tools.ImmediateResultSkipPost(fromSessionContractToolResult(callExec.Call.ID, res)), nil
+			}),
+		},
+	})
+	return exec
+}
+
+func harnessCompletionPool(toolName string) harness.ToolPool {
+	if toolName == sessioncontract.HarnessSkillTool || isHarnessDelegationTool(toolName) {
+		return harness.ToolPoolControl
+	}
+	return harness.ToolPoolSandbox
+}
+
 func (h *Handler) completeHarnessTool(ctx context.Context, scope db.SandboxToolCallScope, tool db.HarnessTool, lease db.HarnessTurnLease) error {
 	sink, ok := h.service.sink.(harnessToolResultSink)
 	if !ok {
@@ -308,31 +389,41 @@ func (h *Handler) completeHarnessTool(ctx context.Context, scope db.SandboxToolC
 	if !found {
 		return db.ErrNotFound
 	}
-	var result sessioncontract.HarnessToolResult
-	if tool.Name == sessioncontract.HarnessSkillTool {
-		result, err = h.harnessSkillOutcome(ctx, code, lease, tool)
+	execCtx := context.WithValue(ctx, harnessCompletionRequestKey{}, harnessCompletionRequest{
+		handler: h,
+		code:    code,
+		scope:   scope,
+		tool:    tool,
+		lease:   lease,
+	})
+	outcome, err := harnessCompleteExecutorInstance().Execute(execCtx, harness.ToolExecution{
+		ThreadID: harness.ThreadID(lease.Ref.EffectiveThreadUUID()),
+		Call: harness.ToolCall{
+			ID:        harness.ToolCallID(tool.CallID),
+			Name:      tool.Name,
+			Arguments: string(tool.Arguments),
+		},
+		Pool: harnessCompletionPool(tool.Name),
+	})
+	if err != nil {
+		return err
+	}
+	if outcome.Kind == tools.DispatchParked {
+		return nil
+	}
+	result := toSessionContractToolResult(outcome.Outcome.Result)
+	var payload json.RawMessage
+	if tool.Name != sessioncontract.HarnessSkillTool {
+		payload, err = marshalHarnessToolResultPayload(scope.CodeSessionID, scope.ThreadID, tool, result)
 		if err != nil {
 			return err
 		}
-		return sink.PublishHarnessToolResult(ctx, code, lease, tool.UUID, result, nil)
 	}
-	if isHarnessDelegationTool(tool.Name) {
-		var started bool
-		result, started, err = h.harnessDelegationOutcome(ctx, code, lease, tool)
-		if started {
-			return nil
-		}
-	} else {
-		result, err = h.harnessToolOutcome(ctx, code, scope, tool)
-	}
-	if err != nil {
+	if err := sink.PublishHarnessToolResult(ctx, code, lease, tool.UUID, result, payload); err != nil {
 		return err
 	}
-	payload, err := marshalHarnessToolResultPayload(scope.CodeSessionID, scope.ThreadID, tool, result)
-	if err != nil {
-		return err
-	}
-	return sink.PublishHarnessToolResult(ctx, code, lease, tool.UUID, result, payload)
+	h.emitCompletedHarnessToolSpan(ctx, code, scope, lease, tool, result)
+	return nil
 }
 
 func marshalHarnessToolResultPayload(codeSessionID, scopeThreadID string, tool db.HarnessTool, result sessioncontract.HarnessToolResult) (json.RawMessage, error) {

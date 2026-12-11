@@ -35,9 +35,15 @@ export type OrganizationAccess = {
   workspace_role: string;
 };
 
+export type SessionExecutionRuntimes = {
+  available: string[];
+  default: string;
+};
+
 export type BootstrapResponse = {
   organization_access?: OrganizationAccess | null;
   platform_access?: PlatformAccess;
+  session_execution_runtimes?: SessionExecutionRuntimes;
   account: AuthAccount | null;
   csrf_token?: string;
 };

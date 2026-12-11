@@ -229,7 +229,7 @@ func validHarnessTools(result ModelRequestResult) bool {
 		seen[tool.ID] = struct{}{}
 		switch tool.Name {
 		case sessioncontract.HarnessAskUserQuestion:
-			if _, err := sessioncontract.ParseHarnessChoiceQuestion(tool.Input); err != nil {
+			if _, err := sessioncontract.ParseHarnessChoiceQuestionnaire(tool.Input); err != nil {
 				return false
 			}
 		case sessioncontract.HarnessSkillTool:

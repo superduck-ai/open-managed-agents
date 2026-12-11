@@ -10,6 +10,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 // ManagedAgentCreateInput 汇总为 managed agent 创建 code session 和签发 sandbox 凭证所需的上下文。
@@ -44,7 +45,7 @@ type ManagedAgentRecoverInput struct {
 // CreateManagedAgentCodeSession 原子地建立 code-session 身份上下文，并为 sandbox
 // 分别签发 Messages OAuth-compatible token 与 worker session-ingress JWT。
 func (s *Service) CreateManagedAgentCodeSession(ctx context.Context, input ManagedAgentCreateInput) (ManagedAgentCreateResult, error) {
-	if strings.TrimSpace(input.EnvironmentWork.UUID) == "" {
+	if input.Session.ExecutionRuntime != sessioncontract.CloudHarnessRuntime && strings.TrimSpace(input.EnvironmentWork.UUID) == "" {
 		return ManagedAgentCreateResult{}, errors.New("managed agent environment work is required")
 	}
 	codeSessionID, err := ids.New("cse_")

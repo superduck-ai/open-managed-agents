@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
@@ -56,6 +57,12 @@ type Service struct {
 	harnessToolEventPublisher   func(context.Context, db.HarnessToolEvent) error
 	harnessToolEventConsumer    HarnessToolEventConsumer
 	harnessBatchReadyPublisher  func(string, string, string) error
+	sandboxProvisionTimeout     time.Duration
+	harnessProvisionPublisher   func(context.Context, db.HarnessSandboxProvision) error
+	harnessProvisionConsumer    HarnessSandboxProvisionConsumer
+	harnessProvisionHandler     func(context.Context, db.HarnessSandboxProvision, func())
+	harnessProvisionRetirer     func(context.Context, string, string, string, string) error
+	agentSpans                  *agentspans.Sink
 	harnessWake                 chan struct{}
 	harnessTurnWake             chan struct{}
 	harnessToolExecuteWake      chan struct{}
@@ -180,6 +187,13 @@ func (s *Service) Billing() *billing.Calculator {
 		return nil
 	}
 	return s.billing
+}
+
+func (s *Service) WithAgentSpans(sink *agentspans.Sink) *Service {
+	if s != nil {
+		s.agentSpans = sink
+	}
+	return s
 }
 
 func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Session, events []db.SessionEvent) error {

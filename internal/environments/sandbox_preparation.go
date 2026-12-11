@@ -10,7 +10,7 @@ import (
 
 const sandboxPreparationMaxAge = 3 * time.Minute
 
-func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string) (context.Context, func(), error) {
+func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerID string) (context.Context, func(), error) {
 	if err := r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "creating", &providerID, nil, nil); err != nil {
 		return nil, nil, err
 	}
@@ -29,7 +29,13 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 	return leaseCtx, func() { stopLease(); cancelPreparation() }, nil
 }
 
-func (r *Runner) renewSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string, ttl time.Duration) error {
+func (r *Runner) renewSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerID string, ttl time.Duration) error {
+	if record.WorkUUID == nil {
+		return r.renewCloudHarnessSandboxPreparation(ctx, record, providerID, ttl)
+	}
+	if work == nil {
+		return db.ErrInvalidState
+	}
 	current, err := r.db.GetEnvironmentWork(ctx, work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID)
 	if err != nil {
 		return err
@@ -44,7 +50,35 @@ func (r *Runner) renewSandboxPreparation(ctx context.Context, record db.Environm
 	if !found || session.OrganizationUUID != work.OrganizationUUID || session.ArchivedAt != nil || session.DeletedAt != nil || session.Status == "terminated" {
 		return db.ErrInvalidState
 	}
-	sandbox, found, err := r.db.GetPendingEnvironmentSandboxForWork(ctx, work)
+	sandbox, found, err := r.db.GetPendingEnvironmentSandboxForWork(ctx, *work)
+	if err != nil {
+		return err
+	}
+	if !found || sandbox.UUID != record.UUID || (sandbox.State != "creating" && sandbox.State != "running") || sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID != providerID {
+		return db.ErrInvalidState
+	}
+	return r.provider.SetTimeout(ctx, providerID, ttl)
+}
+
+func (r *Runner) renewCloudHarnessSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, providerID string, ttl time.Duration) error {
+	if record.SessionUUID == nil || record.CodeSessionUUID == nil {
+		return db.ErrInvalidState
+	}
+	session, found, err := r.db.GetSessionByUUID(ctx, record.WorkspaceUUID, *record.SessionUUID)
+	if err != nil {
+		return err
+	}
+	if !found || session.OrganizationUUID != record.OrganizationUUID || session.ArchivedAt != nil || session.DeletedAt != nil || session.Status == "terminated" {
+		return db.ErrInvalidState
+	}
+	code, codeFound, err := r.db.GetScopedCodeSessionByUUID(ctx, record.OrganizationUUID, record.WorkspaceUUID, *record.CodeSessionUUID)
+	if err != nil {
+		return err
+	}
+	if !codeFound || code.Status != "active" || code.DeletedAt != nil || code.SessionUUID != session.UUID {
+		return db.ErrInvalidState
+	}
+	sandbox, found, err := r.db.GetPendingEnvironmentSandboxForCodeSession(ctx, record.OrganizationUUID, record.WorkspaceUUID, *record.CodeSessionUUID)
 	if err != nil {
 		return err
 	}

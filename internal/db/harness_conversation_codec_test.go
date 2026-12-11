@@ -71,13 +71,14 @@ func TestHarnessConversationCodecRoundTripsUserMessageSource(t *testing.T) {
 			Text: "<system-reminder>\n<available_skills>\n- `pdf`: Read PDF\n</available_skills>\n</system-reminder>",
 			Source: &harness.UserMessageSource{
 				Kind:    harness.MessageSourceSkillCatalog,
+				Form:    "catalog",
 				Update:  true,
 				Entries: []harness.SkillCatalogEntry{{Name: "pdf", Description: "Read PDF"}},
 			},
 		},
 		{
 			Text:   "<skill_content name=\"pdf\">body</skill_content>",
-			Source: &harness.UserMessageSource{Kind: harness.MessageSourceSkillInvocation, Name: "pdf"},
+			Source: &harness.UserMessageSource{Kind: harness.MessageSourceSkillInvocation, Name: "pdf", Form: "instructions"},
 		},
 		{
 			Text: "<system-reminder>\n### MCP server: github\n\nUse owner/repo.\n</system-reminder>",

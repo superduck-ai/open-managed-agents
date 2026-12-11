@@ -173,7 +173,7 @@ func TestFilestoreTokenScopeSandboxBinding(t *testing.T) {
 		bound:     buildFilestoreFilesystemMapperFindTokenScope(yourbatis.DialectPostgres, "org", "account", "workspace", "tagged", "tagged", "filesystem", "", "sandbox"),
 		wantID:    "FilestoreFilesystemMapper.FindTokenScope", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"organizationUUID", "accountUUID", "workspaceUUID", "workspaceTaggedID", "resolvedWorkspaceTaggedID", "filesystemID", "sandboxUUID", "filesystemID"},
-		wantSQLFragments:  []string{"sandbox.uuid = $7", "sandbox.workspace_uuid = w.uuid", "sandbox.state IN ('creating', 'running')", "work.session_uuid = s.uuid"},
+		wantSQLFragments:  []string{"sandbox.uuid = $7", "LEFT JOIN environment_work work", "sandbox.workspace_uuid = w.uuid", "sandbox.state IN ('creating', 'running')", "sandbox.work_uuid IS NULL AND sandbox.session_uuid = s.uuid", "work.session_uuid = s.uuid"},
 	})
 }
 

@@ -2,117 +2,167 @@ package harnessworker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
+	"sync"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill/toolskill"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
-const maxHarnessSkillResponseBytes = 16 << 20
+const (
+	maxHarnessSkillResponseBytes       = 16 << 20
+	defaultSkillCatalogCacheMaxEntries = 256
+)
 
-func (w *Worker) prepareSkillInjections(
-	ctx context.Context,
-	session db.Session,
-	claim db.HarnessTurnClaim,
-	token string,
-	history []cloudharness.Message,
-	summaryUpTo *int64,
-	inputs []cloudharness.StepInput,
-) ([]codesessions.HarnessInjectedMessage, error) {
-	snapshot := session.AgentSnapshot
+type skillCatalogCache struct {
+	mu      sync.Mutex
+	maxSize int
+	entries map[string][]skill.Summary
+	order   []string
+}
+
+func newSkillCatalogCache(maxSize int) *skillCatalogCache {
+	if maxSize <= 0 {
+		maxSize = defaultSkillCatalogCacheMaxEntries
+	}
+	return &skillCatalogCache{
+		maxSize: maxSize,
+		entries: make(map[string][]skill.Summary),
+	}
+}
+
+func (c *skillCatalogCache) get(key string) ([]skill.Summary, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cached, ok := c.entries[key]
+	if !ok {
+		return nil, false
+	}
+	return slices.Clone(cached), true
+}
+
+func (c *skillCatalogCache) set(key string, summaries []skill.Summary) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.entries[key]; !exists {
+		c.order = append(c.order, key)
+	}
+	c.entries[key] = slices.Clone(summaries)
+	for len(c.order) > c.maxSize {
+		oldest := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, oldest)
+	}
+}
+
+func skillCatalogCacheKey(claim db.HarnessTurnClaim, snapshot json.RawMessage) string {
+	subagentID := ""
 	if claim.Subagent != nil {
-		snapshot = claim.Subagent.AgentSnapshot
+		subagentID = claim.Subagent.ExternalID
 	}
-	hasSkills, err := codesessions.AgentSnapshotHasSkills(snapshot)
-	if err != nil || !hasSkills {
-		return nil, err
-	}
-	catalog, err := w.fetchHarnessSkills(ctx, claim, token, "")
-	incomplete := false
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		w.logger.WarnContext(ctx, "harness skill catalog discovery failed", "turn_id", claim.Lease.Ref.UUID, "error", err)
-		incomplete = true
-		catalog = nil
-	}
-	entries := codesessions.HarnessSkillCatalogEntries(catalog)
-	digest := codesessions.DigestHarnessSkillCatalog(entries, incomplete)
-	visibleDigest, visibleFound := visibleSkillCatalogDigest(history)
-	published := visibleFound || summaryUpTo != nil
-	var injected []codesessions.HarnessInjectedMessage
-	if !(visibleFound && visibleDigest == digest) && (visibleFound || len(entries) > 0 || incomplete) {
-		message := codesessions.RenderHarnessSkillCatalogMessage(entries, incomplete, published)
-		injected = append(injected, codesessions.HarnessInjectedMessage{
-			ID:     skillInjectionBaseID(claim, inputs) + ":skill-catalog:" + digest[:12],
-			Text:   message.Text,
-			Source: message.Source,
-		})
-	}
-	if claim.Subagent == nil && claim.Task.Kind == "" && len(catalog) > 0 && len(inputs) > 0 {
-		if user, ok := inputs[0].Message.Content.(cloudharness.UserMessage); ok {
-			invocations, err := w.loadExplicitSkillInvocations(ctx, claim, token, inputs[0].DedupID, user.Text, catalog)
+	sum := sha256.Sum256(snapshot)
+	encoded, _ := json.Marshal([4]string{
+		claim.CodeSession.ExternalID,
+		claim.Lease.Ref.EffectiveThreadUUID(),
+		subagentID,
+		hex.EncodeToString(sum[:]),
+	})
+	return string(encoded)
+}
+
+func (w *Worker) newSkillExtension() (cloudharness.Extension, error) {
+	cache := newSkillCatalogCache(defaultSkillCatalogCacheMaxEntries)
+	return toolskill.New(toolskill.Config{
+		PreStepPriority:         skillsPreStepPriority,
+		DisableToolRegistration: true,
+		OnDiscoveryError: func(ctx context.Context, err error) {
+			if w != nil && w.logger != nil {
+				turnID := ""
+				if scope, ok := stepScopeFromContext(ctx); ok {
+					turnID = scope.claim.Lease.Ref.UUID
+				}
+				w.logger.WarnContext(ctx, "harness skill catalog discovery failed", "turn_id", turnID, "error", err)
+			}
+		},
+		ResolveScope: func(ctx context.Context, req cloudharness.PreStepRequest) (toolskill.Scope, error) {
+			scope, ok := stepScopeFromContext(ctx)
+			if !ok || w == nil {
+				return toolskill.Scope{Disabled: true}, nil
+			}
+			snapshot := scope.session.AgentSnapshot
+			if scope.claim.Subagent != nil {
+				snapshot = scope.claim.Subagent.AgentSnapshot
+			}
+			hasSkills, err := codesessions.AgentSnapshotHasSkills(snapshot)
 			if err != nil {
-				return nil, err
+				return toolskill.Scope{}, err
 			}
-			injected = append(injected, invocations...)
-		}
-	}
-	return injected, nil
+			if !hasSkills {
+				return toolskill.Scope{Disabled: true}, nil
+			}
+			cacheKey := skillCatalogCacheKey(scope.claim, snapshot)
+			claim := scope.claim
+			token := scope.token
+			allowUser := claim.Subagent == nil && claim.Task.Kind == ""
+			return toolskill.Scope{
+				List: func(callCtx context.Context) (skill.CatalogSnapshot, error) {
+					if cached, hit := cache.get(cacheKey); hit {
+						return skill.CatalogSnapshot{
+							Skills:   cached,
+							Complete: true,
+						}, nil
+					}
+					docs, err := w.fetchHarnessSkillDocuments(callCtx, claim, token, "")
+					if err != nil {
+						return skill.CatalogSnapshot{}, err
+					}
+					summaries, err := codesessions.ParseHarnessSkillCatalog(docs)
+					if err != nil {
+						return skill.CatalogSnapshot{}, err
+					}
+					cache.set(cacheKey, summaries)
+					return skill.CatalogSnapshot{
+						Skills:   summaries,
+						Complete: true,
+					}, nil
+				},
+				Load: func(callCtx context.Context, target skill.Summary) (*skill.Definition, error) {
+					directory, err := codesessions.HarnessSkillDirectory(target.Path)
+					if err != nil {
+						return nil, err
+					}
+					docs, err := w.fetchHarnessSkillDocuments(callCtx, claim, token, directory)
+					if err != nil {
+						return nil, err
+					}
+					if len(docs) != 1 {
+						return nil, nil
+					}
+					def, _, err := codesessions.ParseHarnessSkillDocument(docs[0])
+					if err != nil {
+						return nil, err
+					}
+					return &def, nil
+				},
+				AllowUserInvocation: &allowUser,
+				HasPriorCompaction:  scope.summaryUpTo != nil,
+				InjectionBaseID:     skillInjectionBaseID(claim, req.Inputs),
+			}, nil
+		},
+	})
 }
 
-func (w *Worker) loadExplicitSkillInvocations(
-	ctx context.Context,
-	claim db.HarnessTurnClaim,
-	token string,
-	inputID string,
-	userText string,
-	catalog []codesessions.HarnessSkillDefinition,
-) ([]codesessions.HarnessInjectedMessage, error) {
-	gestures := codesessions.ExtractHarnessSkillGestures(userText)
-	if len(gestures) == 0 {
-		return nil, nil
-	}
-	byName := make(map[string]codesessions.HarnessSkillDefinition, len(catalog))
-	for _, skill := range catalog {
-		byName[skill.Name] = skill
-	}
-	var injected []codesessions.HarnessInjectedMessage
-	for _, name := range gestures {
-		summary, ok := byName[name]
-		if !ok || !summary.UserInvocable {
-			continue
-		}
-		loaded, err := w.fetchHarnessSkills(ctx, claim, token, summary.Directory)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			w.logger.WarnContext(ctx, "harness explicit skill invocation failed", "turn_id", claim.Lease.Ref.UUID, "skill", name, "error", err)
-			continue
-		}
-		if len(loaded) != 1 || loaded[0].Name != name || !loaded[0].UserInvocable {
-			continue
-		}
-		injected = append(injected, codesessions.HarnessInjectedMessage{
-			ID:   inputID + ":skill-invocation:" + name,
-			Text: codesessions.RenderHarnessSkillContent(loaded[0]),
-			Source: &cloudharness.UserMessageSource{
-				Kind: cloudharness.MessageSourceSkillInvocation,
-				Name: name,
-			},
-		})
-	}
-	return injected, nil
-}
-
-func (w *Worker) fetchHarnessSkills(ctx context.Context, claim db.HarnessTurnClaim, token string, directory string) ([]codesessions.HarnessSkillDefinition, error) {
+func (w *Worker) fetchHarnessSkillDocuments(ctx context.Context, claim db.HarnessTurnClaim, token string, directory string) ([]codesessions.HarnessSkillDocument, error) {
 	endpoint, err := url.JoinPath(w.apiURL, "v2", "ccr-sessions", claim.CodeSession.ExternalID, "harness", "turns", claim.Lease.Ref.UUID, "skills")
 	if err != nil {
 		return nil, err
@@ -132,18 +182,7 @@ func (w *Worker) fetchHarnessSkills(ctx context.Context, claim db.HarnessTurnCla
 	if err := json.NewDecoder(io.LimitReader(response.Body, maxHarnessSkillResponseBytes)).Decode(&payload); err != nil {
 		return nil, err
 	}
-	return codesessions.ParseHarnessSkillCatalog(payload.Skills)
-}
-
-func visibleSkillCatalogDigest(history []cloudharness.Message) (string, bool) {
-	for i := len(history) - 1; i >= 0; i-- {
-		user, ok := history[i].(cloudharness.UserMessage)
-		if !ok || user.Source == nil || user.Source.Kind != cloudharness.MessageSourceSkillCatalog {
-			continue
-		}
-		return codesessions.DigestHarnessSkillCatalog(user.Source.Entries, user.Source.Incomplete), true
-	}
-	return "", false
+	return payload.Skills, nil
 }
 
 func skillInjectionBaseID(claim db.HarnessTurnClaim, inputs []cloudharness.StepInput) string {

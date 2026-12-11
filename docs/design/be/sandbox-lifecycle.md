@@ -31,7 +31,8 @@ Worker 会把“是否允许新领取”作为显式条件传给事务；关闭�
 | --- | --- | --- |
 | code_sessions | idle_since | 连续 idle 起点；heartbeat 不刷新，重复 idle 保留，业务输入、非 idle 状态和凭证轮换清空 |
 | code_sessions | port_last_access_at | 最近一次经端口网关的访问（见 `session-port-access.md`）；在 `idle_timeout` 内的 Session 不被领取回收，端口访问不清空 `idle_since` |
-| environment_sandboxes | stop_reason | idle 回收使用 `idle_timeout`，Session 归档使用 `session_archived`，用于识别删除重试及已回收记录 |
+| environment_sandboxes | session_uuid / code_session_uuid | 迁移 `00196` 新增（无外键，回填既有 `work_uuid` 行），供无 `environment_work` 的 `cloud_harness` 沙箱直接关联所属 Session 与 Code Session |
+| environment_sandboxes | stop_reason | idle 回收使用 `idle_timeout`，Session 归档使用 `session_archived`，Session 删除使用 `session_deleted`，用于识别删除重试及已回收记录 |
 
 复用已有的沙箱状态：
 
@@ -44,8 +45,8 @@ stateDiagram-v2
 
 1. 扫描候选，仅作为提示，不授权删除。
 2. 按 organization UUID、workspace UUID、sandbox UUID 定位不可变的沙箱记录。
-3. 事务按 Session → Code Session → Work / Sandbox 锁定，复查 idle 时间、端口访问时间（`port_last_access_at` 为空或早于 cutoff）、cloud 类型、
-   活跃且未归档的父 Session和 Work 状态，并排除存在 pending、dispatched、running 或 cancel_requested 工具调用的会话；不查询 JetStream backlog。
+3. 事务按 Session → Code Session → Sandbox 锁定（`SandboxLifecycleMapper` 以 `environment_sandboxes` 为主表并 `LEFT JOIN environment_work`，`LockTarget` 仅锁定 `sandbox` 行），复查 idle 时间、端口访问时间（`port_last_access_at` 为空或早于 cutoff）、cloud 类型、
+   活跃且未归档的父 Session 以及（存在 `work_uuid` 时的）Work 状态，并排除存在 pending、dispatched、running 或 cancel_requested 工具调用的会话；不查询 JetStream backlog。
 4. 条件领取成功后保留 `idle_since` 作为并发输入 fence，递增 worker epoch、撤销旧 lease 和 OAuth hash，
    沙箱改为 stopping。
 5. 提交后执行 Provider DELETE，不在数据库事务中调用网络。
@@ -64,9 +65,9 @@ Debug 模式仍执行同一个 DELETE，不会在数据库已推进到 stopped �
 
 归档事务先锁定 Session。如果状态为 `running`，接口返回 HTTP 400（`invalid_request_error`），不会写终止事件或启动沙箱回收。调用方可以发送 `user.interrupt`，等会话进入 `idle` 后再次归档。
 
-Cloud Session 的 archive 在同一个 Yourbatis 事务内归档 Session、终止对应 Code Session，
-停止关联 Work，并将所有有 Provider ID 且未 stopped 的关联沙箱标记为
-`stopping + session_archived`。事务失败时这些状态一起回滚；重复 archive 不重新打开已删除的沙箱。
+Cloud Session 的 archive 与 delete 在同一个 Yourbatis 事务内归档或软删 Session、终止对应 Code Session，
+停止关联 Work（若存在），并将所有匹配 `session_uuid` 或 `work_uuid`、有 Provider ID 且未 stopped 的关联沙箱标记为
+`stopping + session_archived`（或 `session_deleted`）。事务失败时这些状态一起回滚；重复 archive 不重新打开已删除的沙箱。
 归档保持 Session 历史、Transcript 和已持久化 Filestore 文件不变，不执行文件或对象清理。
 沙箱本地临时文件和未上传缓存不保留。
 
@@ -86,11 +87,7 @@ archive 事务提交后，HTTP handler 清理 Worker 消费资源，并按 Sessi
 对 404 的成功处理使两者收敛。后台删除失败由 River 重试，任务耗尽后下一次 sweep 再次投递。
 已停止的 Work 不阻碍发现待删除沙箱。完成后仅更新沙箱为 stopped，不调用消息恢复路径。
 
-候选及删除目标按 Work 关联沙箱，Code Session 作为可选的最新 Worker 记录读取。因此 Worker
-尚未创建或记录已删除时仍能清理。归档立即停止 queued/starting Work；已在 Provider 创建中的
-Runner 后续写入沙箱状态时会重新检查归档标记，将迟到的 Provider ID 持久化为待删除状态，
-不能把归档沙箱重新标记为 running，也不能用 Runner 的失败清理覆盖后台删除重试状态。
-已完成归档清理的沙箱拒绝后续状态覆盖。自托管 Environment 不进入该归档清理协议。
+候选及删除目标主查询已由 `environment_work` 改挂 `environment_sandboxes` 并按 `COALESCE(sandbox.session_uuid, work.session_uuid)` 关联 Session，`CodeSession` 作为可选的最新 Worker 记录读取；因此无论是否存在 `environment_work`（包括迁移 `00196` 后无 `work_uuid` 的 `cloud_harness` 沙箱）或 Worker 记录尚未创建/已删除时都能正常回收与清理。归档立即停止 queued/starting Work（如有）；已在 Provider 创建中的 Runner 后续写入沙箱状态时会重新检查归档标记，将迟到的 Provider ID 持久化为待删除状态，不能把归档沙箱重新标记为 running，也不能用 Runner 的失败清理覆盖后台删除重试状态。已完成归档清理的沙箱拒绝后续状态覆盖。自托管 Environment 不进入该归档清理协议。
 
 ```mermaid
 sequenceDiagram
@@ -238,4 +235,6 @@ replacement 回归明确构造旧行仍为 creating 的场景，不先将其标�
 
 Manager 首次领取登记 tool_call_ready_at，Runner 据此完成准备。沙箱进入 stopping、stopped 或 failed 时，数据库触发器在同一事务把执行中的工具调用写为 lost。已保存结果的 finalizing 继续执行后处理。状态和租约规则见 [沙箱工具调用领取](sandbox-tool-call-claim.md)。
 
-工具调用提交触发的按需准备由提交入口在进程内按 Code Session 合并，传给 Runner 的父 context 脱离单个 HTTP 请求的取消，但保留 Runner 的 150 秒准备上限、续租失败、owner 失效与 deadline 取消。上文“父上下文取消始终有效”中的父上下文在该入口指这次合并后的准备调用，而非某次提交请求；否则准备耗时超过 DSH 35 秒请求超时时，每次重试都会取消并清理上一次准备，沙箱永远无法就绪。回归 `TestEnsureSessionSandboxSurvivesCallerCancellation` 验证调用方取消后准备继续、重试加入同一次准备。
+DSH Brain HTTP 提交入口触发的按需准备由提交入口在进程内按 Code Session 合并，传给 Runner 的父 context 脱离单个 HTTP 请求的取消，但保留 Runner 的 150 秒准备上限、续租失败、owner 失效与 deadline 取消。上文“父上下文取消始终有效”中的父上下文在该入口指这次合并后的准备调用，而非某次提交请求；否则准备耗时超过 DSH 35 秒请求超时时，每次重试都会取消并清理上一次准备，沙箱永远无法就绪。回归 `TestEnsureSessionSandboxSurvivesCallerCancellation` 验证调用方取消后准备继续、重试加入同一次准备。
+
+Cloud Harness 沙箱工具执行统一脱离同步 `singleflight` 等待，由持久化 `harness_sandbox_provisions`（按 `generation` 隔离，无外键，随会话删除显式清理）与 `OMA_HARNESS_SANDBOX_PROVISION` JetStream 队列异步驱动，消费端运行在 `oma-server` 进程内：`ParkHarnessToolWaitingSandbox` 与 `CompleteHarnessSandboxProvision` 统一遵循 `sessions -> code_sessions -> ...` 锁序防止丢唤醒；准备期 30 秒租约（10 秒续期）过期后可由维护循环开始接管并经 `RetireStaleCreatingSandbox` 仅退役旧 `creating` 记录（不依赖也不修改 `environment_work`），最终以 `state = 'creating'` CAS 推进到 `running` 防止迟到旧副本覆写；`sandbox_preparation` 租约续期也已兼容无 `work_uuid` 的沙箱（`renewCloudHarnessSandboxPreparation` 校验未归档 Session、活跃 Code Session 与 `FindPendingForCodeSession`）。

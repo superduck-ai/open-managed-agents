@@ -31,7 +31,7 @@ func (s *Service) publishDispatchableHarnessToolExecutions(ctx context.Context) 
 	for _, item := range items {
 		if err := s.harnessToolExecutePublisher(ctx, item); err != nil {
 			publishErr = errors.Join(publishErr, err)
-		} else if err := s.db.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID); err != nil {
+		} else if err := s.db.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID, item.DispatchAttempt); err != nil {
 			publishErr = errors.Join(publishErr, err)
 		}
 		if ctx.Err() != nil {
@@ -78,7 +78,7 @@ func (h *Handler) handleSandboxToolExecution(ctx context.Context, exec db.Harnes
 	if exec.Pool != sessioncontract.HarnessToolPoolSandbox {
 		return HarnessToolEventDecision{}
 	}
-	inspection, err := h.db.InspectHarnessToolExecution(ctx, exec.Turn, exec.ToolUUID)
+	inspection, err := h.db.InspectHarnessToolExecution(ctx, exec.Turn, exec.ToolUUID, exec.DispatchAttempt)
 	if err != nil {
 		h.logger.WarnContext(ctx, "inspect harness tool execution failed",
 			"session_uuid", exec.Turn.SessionUUID,
@@ -106,7 +106,6 @@ func (h *Handler) handleSandboxToolExecution(ctx context.Context, exec db.Harnes
 		return HarnessToolEventDecision{}
 	}
 	name := managedAgentToolName(item.ToolName)
-	threadID := item.SandboxThreadID()
 	policyThread := item.ThreadExternalID
 	allowed, err := h.service.harnessSandboxToolAllowed(ctx, code, policyThread, name, item.Decision)
 	if err != nil {
@@ -120,14 +119,12 @@ func (h *Handler) handleSandboxToolExecution(ctx context.Context, exec db.Harnes
 	if !allowed {
 		return h.settleDeniedHarnessToolExecution(ctx, code, item)
 	}
-	if err := h.ensureSessionSandbox(ctx, code, true); err != nil {
-		h.logger.WarnContext(ctx, "ensure sandbox for harness tool execute failed",
-			"session_uuid", item.Turn.SessionUUID,
-			"tool_uuid", item.ToolUUID,
-			"error", err,
-		)
-		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
+	return h.handleAsyncSandboxToolExecution(ctx, code, item)
+}
+
+func (h *Handler) dispatchSandboxToolCall(ctx context.Context, code db.CodeSession, item db.HarnessToolExecution) HarnessToolEventDecision {
+	name := managedAgentToolName(item.ToolName)
+	threadID := item.SandboxThreadID()
 	scope := db.SandboxToolCallScope{
 		OrganizationUUID: item.Turn.OrganizationUUID,
 		WorkspaceUUID:    item.Turn.WorkspaceUUID,
@@ -142,7 +139,7 @@ func (h *Handler) handleSandboxToolExecution(ctx context.Context, exec db.Harnes
 		TimeoutMS: harnessToolTimeout(name, item.Arguments),
 	}
 	timeout := min(max(request.TimeoutMS, 180000), 630000)
-	dispatch, err := h.db.DispatchHarnessSandboxToolCall(ctx, item.Turn, item.ToolUUID, db.SandboxToolCallSubmission{
+	dispatch, err := h.db.DispatchHarnessSandboxToolCall(ctx, item.Turn, item.ToolUUID, item.DispatchAttempt, db.SandboxToolCallSubmission{
 		Scope:        scope,
 		Tool:         request.Tool,
 		Input:        request.Input,

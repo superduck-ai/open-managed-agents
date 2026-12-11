@@ -68,7 +68,7 @@ func TestSandboxLifecycleMapperIdleSweepUsesWorkTenantScope(t *testing.T) {
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"after", "cutoff", "cutoff", "limit"},
-		wantSQLFragments:  []string{"sandbox.uuid > $1", "cs.idle_since <= $2", "tc.organization_uuid = work.organization_uuid", "tc.workspace_uuid = work.workspace_uuid", "tc.code_session_uuid = cs.uuid", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "LIMIT $4"},
+		wantSQLFragments:  []string{"sandbox.uuid > $1", "cs.idle_since <= $2", "tc.organization_uuid = sandbox.organization_uuid", "tc.workspace_uuid = sandbox.workspace_uuid", "tc.code_session_uuid = cs.uuid", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "sandbox.work_uuid IS NULL", "LIMIT $4"},
 	})
 }
 
@@ -104,10 +104,10 @@ func TestSandboxLifecycleMapperArchiveStopBindsTenantAndSession(t *testing.T) {
 		statement: sandboxLifecycleMapperBeginRemovalStopStatement,
 		bound:     buildSandboxLifecycleMapperBeginRemovalStop(yourbatis.DialectPostgres, "org", "workspace", "session"),
 		wantID:    "SandboxLifecycleMapper.BeginRemovalStop", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sessionUUID", "organizationUUID", "workspaceUUID"},
-		wantSQLFragments: []string{"work.organization_uuid = $1", "work.workspace_uuid = $2", "work.session_uuid = $3",
-			"s.archived_at IS NOT NULL", "env.config->>'type' = 'cloud'", "state = 'stopped'", "stop_reason = CASE WHEN stopping_work.deleted_at IS NOT NULL THEN 'session_deleted' ELSE 'session_archived' END",
-			"provider_sandbox_id IS NOT NULL", "state <> 'stopped'"},
+		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sessionUUID", "organizationUUID", "workspaceUUID", "organizationUUID", "workspaceUUID"},
+		wantSQLFragments: []string{"s.organization_uuid = $1", "s.workspace_uuid = $2", "s.uuid = $3",
+			"s.archived_at IS NOT NULL", "env.config->>'type' = 'cloud'", "state = 'stopped'", "stop_reason = CASE WHEN target_session.deleted_at IS NOT NULL THEN 'session_deleted' ELSE 'session_archived' END",
+			"sandbox.session_uuid = target_session.uuid", "provider_sandbox_id IS NOT NULL", "state <> 'stopped'"},
 	})
 }
 
@@ -127,6 +127,6 @@ func TestSandboxLifecycleMapperArchivedSessionCandidatesAreScoped(t *testing.T) 
 		bound:     buildSandboxLifecycleMapperListRemovedForSession(yourbatis.DialectPostgres, "org", "workspace", "session"),
 		wantID:    "SandboxLifecycleMapper.ListRemovedForSession", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sessionUUID"},
-		wantSQLFragments:  []string{"work.organization_uuid = $1", "work.workspace_uuid = $2", "work.session_uuid = $3", "s.archived_at IS NOT NULL", "sandbox.state = 'stopping'", "sandbox.stop_reason IN ('session_archived', 'session_deleted')", "ORDER BY sandbox.uuid"},
+		wantSQLFragments:  []string{"sandbox.organization_uuid = $1", "sandbox.workspace_uuid = $2", "s.uuid = $3", "s.archived_at IS NOT NULL", "sandbox.state = 'stopping'", "sandbox.stop_reason IN ('session_archived', 'session_deleted')", "ORDER BY sandbox.uuid"},
 	})
 }

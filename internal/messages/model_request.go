@@ -25,6 +25,7 @@ import (
 
 type responseObservation struct {
 	chat            *chatObservation
+	startedAt       time.Time
 	firstTokenAt    time.Time
 	publishThinking func(string, int) bool
 	finishThinking  func(string, int)

@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/tracecontext"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -128,19 +130,30 @@ func saveHarnessQuestions(ctx context.Context, executor yourbatis.Executor, sess
 		if entry.tool.Name != sessioncontract.HarnessAskUserQuestion {
 			continue
 		}
-		question, err := sessioncontract.ParseHarnessChoiceQuestion(entry.tool.Arguments)
+		questionnaire, err := sessioncontract.ParseHarnessChoiceQuestionnaire(entry.tool.Arguments)
 		if err != nil {
 			return err
 		}
-		options := make([]string, 0, len(question.Options))
-		for _, option := range question.Options {
-			options = append(options, option.Label)
+		questions := make([]harness.UserChoiceQuestion, 0, len(questionnaire.Questions))
+		for _, question := range questionnaire.Questions {
+			options := make([]string, 0, len(question.Options))
+			for _, option := range question.Options {
+				options = append(options, option.Label)
+			}
+			questions = append(questions, harness.UserChoiceQuestion{
+				ID:          question.ID,
+				Header:      question.Header,
+				Question:    question.Question,
+				Options:     options,
+				MultiSelect: question.IsMultiSelect(),
+			})
 		}
 		choices = append(choices, harness.UserChoice{
 			ID:          harness.ChoiceID(entry.event.ExternalID),
-			Prompt:      question.Question,
-			Choices:     options,
+			Prompt:      questions[0].Question,
+			Choices:     questions[0].Options,
 			ResponseURL: "/v1/sessions/" + session.ExternalID + "/events",
+			Questions:   questions,
 		})
 	}
 	if len(choices) == 0 {
@@ -297,17 +310,23 @@ func resumeResolvedHarnessChoiceTx(ctx context.Context, executor yourbatis.Execu
 		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(ref), row.UUID, batch); err != nil {
 			return err
 		}
-		return requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
+		if err := requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
 			Ref: ref, FromState: HarnessWaitingChoice, ResumeKind: HarnessChoiceResponse, TaskUUID: eventUUID, InputUUID: eventUUID,
-		}))
+		})); err != nil {
+			return err
+		}
+		return requireHarnessLease(mapper.UpdateTurnTraceSegment(ctx, ref, tracecontext.NewSpanID(), time.Now().UTC().UnixMilli()))
 	}
 	if nextKind == HarnessModelTask {
 		nextTaskUUID = eventUUID
 	}
-	return requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
+	if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
 		Ref: ref, FromState: HarnessWaitingChoice, ResumeKind: HarnessChoiceResponse,
 		TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: eventUUID,
-	}))
+	})); err != nil {
+		return err
+	}
+	return requireHarnessLease(mapper.UpdateTurnTraceSegment(ctx, ref, tracecontext.NewSpanID(), time.Now().UTC().UnixMilli()))
 }
 
 func harnessChoiceEventCopies(event SessionEvent, primary, target SessionThread) ([]SessionEvent, error) {
@@ -404,11 +423,11 @@ func finishHarnessQuestion(ctx context.Context, executor yourbatis.Executor, map
 	if tool.Name != sessioncontract.HarnessAskUserQuestion || tool.Result != nil {
 		return ErrSessionToolUseNotPending
 	}
-	question, err := sessioncontract.ParseHarnessChoiceQuestion(tool.Arguments)
+	questionnaire, err := sessioncontract.ParseHarnessChoiceQuestionnaire(tool.Arguments)
 	if err != nil {
 		return err
 	}
-	if !question.Accepts(answer) {
+	if !questionnaire.Accepts(answer) {
 		return ErrSessionInputConflict
 	}
 	if err := clearHarnessChoice(ctx, executor, ref, answer.ID); err != nil {

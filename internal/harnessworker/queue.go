@@ -21,10 +21,13 @@ const (
 	ToolExecuteMCPConsumerName     = "oma_harness_tool_execute_mcp"
 	ToolEventsStreamName           = "OMA_HARNESS_TOOL_EVENTS"
 	ToolEventsConsumerName         = "oma_harness_tool_events"
+	SandboxProvisionStreamName     = "OMA_HARNESS_SANDBOX_PROVISION"
+	SandboxProvisionConsumerName   = "oma_harness_sandbox_provision"
 	turnsSubjectPrefix             = "oma.harness.turns.v1."
 	resumesSubjectPrefix           = "oma.harness.resumes.v1."
 	toolExecuteSubjectPrefix       = "oma.harness.tool.execute.v1."
 	toolEventsSubjectPrefix        = "oma.harness.tool_events.v1."
+	sandboxProvisionSubjectPrefix  = "oma.harness.sandbox_provision.v1."
 	toolBatchReadySubjectPrefix    = "oma.harness.batch.v1."
 	turnsWildcardSubject           = turnsSubjectPrefix + ">"
 	resumesWildcardSubject         = resumesSubjectPrefix + ">"
@@ -32,6 +35,7 @@ const (
 	toolExecuteSandboxFilter       = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolSandbox + ".>"
 	toolExecuteMCPFilter           = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolMCP + ".>"
 	toolEventsTerminalFilter       = toolEventsSubjectPrefix + "*.*.*.terminal"
+	sandboxProvisionWildcard       = sandboxProvisionSubjectPrefix + ">"
 	maxDeliveryMessageSize         = 1 << 20
 	maxToolEventMessageSize        = 64 << 10
 	fetchOnePollStep               = 25 * time.Millisecond
@@ -49,6 +53,7 @@ type Queue struct {
 	toolExecuteSandbox jetstream.Consumer
 	toolExecuteMCP     jetstream.Consumer
 	toolEvents         jetstream.Consumer
+	sandboxProvision   jetstream.Consumer
 }
 
 type channelSpec struct {
@@ -64,6 +69,7 @@ var (
 	toolExecuteSandboxChannelSpec = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteSandboxFilter, consumer: ToolExecuteSandboxConsumerName, maxMsgSize: maxDeliveryMessageSize}
 	toolExecuteMCPChannelSpec     = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteMCPFilter, consumer: ToolExecuteMCPConsumerName, maxMsgSize: maxDeliveryMessageSize, ackWait: 10 * time.Second}
 	toolEventsChannelSpec         = channelSpec{stream: ToolEventsStreamName, subject: toolEventsTerminalFilter, filterSubject: toolEventsTerminalFilter, consumer: ToolEventsConsumerName, maxMsgSize: maxToolEventMessageSize}
+	sandboxProvisionChannelSpec   = channelSpec{stream: SandboxProvisionStreamName, subject: sandboxProvisionWildcard, filterSubject: sandboxProvisionWildcard, consumer: SandboxProvisionConsumerName, maxMsgSize: maxToolEventMessageSize, ackWait: 15 * time.Second}
 )
 
 func shardToken(shard int) string {
@@ -100,6 +106,10 @@ func toolExecuteSubject(pool, sessionUUID, threadUUID string) string {
 
 func toolEventSubject(sessionUUID, threadUUID, callUUID, kind string) string {
 	return toolEventsSubjectPrefix + sessionUUID + "." + threadUUID + "." + callUUID + "." + kind
+}
+
+func sandboxProvisionSubject(sessionUUID, codeSessionUUID string) string {
+	return sandboxProvisionSubjectPrefix + sessionUUID + "." + codeSessionUUID
 }
 
 func ToolBatchReadySubject(sessionUUID, threadUUID, messageID string) string {
@@ -145,6 +155,10 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
+	sandboxProvision, err := provisionChannel(ctx, js, sandboxProvisionChannelSpec, replicas)
+	if err != nil {
+		return nil, err
+	}
 	workersKV, err := provisionWorkersKV(ctx, js, replicas)
 	if err != nil {
 		return nil, err
@@ -160,6 +174,7 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 		toolExecuteSandbox: toolExecuteSandbox,
 		toolExecuteMCP:     toolExecuteMCP,
 		toolEvents:         toolEvents,
+		sandboxProvision:   sandboxProvision,
 	}, nil
 }
 
@@ -339,6 +354,7 @@ func (q *Queue) PurgeSession(ctx context.Context, sessionUUID string) error {
 		purgeTarget{ResumesStreamName, resumesSubjectPrefix + sessionUUID + ".>"},
 		purgeTarget{ToolExecuteStreamName, toolExecuteSubjectPrefix + "*." + sessionUUID + ".>"},
 		purgeTarget{ToolEventsStreamName, toolEventsSubjectPrefix + sessionUUID + ".>"},
+		purgeTarget{SandboxProvisionStreamName, sandboxProvisionSubjectPrefix + sessionUUID + ".>"},
 	)
 }
 
@@ -366,6 +382,9 @@ func (q *Queue) purgeTargets(ctx context.Context, targets ...purgeTarget) error 
 	for _, target := range targets {
 		stream, err := q.js.Stream(ctx, target.stream)
 		if err != nil {
+			if target.stream == SandboxProvisionStreamName && errors.Is(err, jetstream.ErrStreamNotFound) {
+				continue
+			}
 			purgeErr = errors.Join(purgeErr, err)
 			continue
 		}

@@ -18,12 +18,14 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/guard"
+	llmfantasy "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/fantasy"
+	llmretry "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/retry"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill/toolskill"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/systemprompt"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/timecontext"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tokenmeter"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -60,8 +62,8 @@ func TestWorkerStepPipelinePropagatesUnrecoveredModelError(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"upstream failed"}}`))
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"upstream rejected"}}`))
 	})
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -187,11 +189,12 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 	wantNames := []string{
 		systemprompt.ExtensionName,
 		timecontext.OMAExtensionName,
-		skillsExtensionName,
+		toolskill.ExtensionName,
 		mcpInstructionsExtensionName,
 		tokenmeter.ExtensionName,
 		imageoffload.ExtensionName,
 		compactionbasic.ExtensionName,
+		llmretry.ExtensionName,
 		"custom-pre-step",
 	}
 	if !slices.Equal(pipeline.ExtensionNames(), wantNames) {
@@ -406,7 +409,7 @@ func TestWorkerBuildToolStepProjectsToolsAndGuidance(t *testing.T) {
 	if bashDef, ok := step.Lookup("Bash"); !ok || bashDef.Pool != cloudharness.ToolPoolSandbox {
 		t.Fatalf("Bash tool definition = (%+v, %t), want sandbox pool", bashDef, ok)
 	}
-	projected, err := fantasyadapter.ProjectToolStep(step)
+	projected, err := llmfantasy.ProjectToolStep(step)
 	if err != nil || len(projected) != len(step.Schemas()) {
 		t.Fatalf("ProjectToolStep = (%d tools, %v), want %d", len(projected), err, len(step.Schemas()))
 	}
@@ -472,7 +475,7 @@ func TestWorkerLayeredSystemPromptAndDeterministicToolOrder(t *testing.T) {
 	wantNames := []string{
 		"Bash", "Read", "Write", "Edit", "Grep", "Glob",
 		"AskUserQuestion",
-		"list_agents", "send_message", "skill", "subagent",
+		"interrupt_agent", "list_agents", "send_message", "skill", "subagent",
 		"mcp__alpha__get", "mcp__zeta__query",
 	}
 	if !slices.Equal(gotNames, wantNames) {
@@ -509,7 +512,35 @@ func TestWorkerLayeredSystemPromptAndDeterministicToolOrder(t *testing.T) {
 		omaSessionSectionName,
 	}
 	if !slices.Equal(sectionNames, wantSections) {
-		t.Fatalf("assembled sections = %v, want %v", sectionNames, wantSections)
+		t.Fatalf("section order without tools = %v, want %v", sectionNames, wantSections)
+	}
+
+	assembledWithTools, err := worker.assemblePromptWithTools(t.Context(), "t1", modelConfig{
+		id:           "main-model",
+		prompt:       layers.Render(),
+		promptLayers: layers,
+	}, step, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolSectionNames := make([]string, 0, len(assembledWithTools.Sections))
+	for _, sec := range assembledWithTools.Sections {
+		toolSectionNames = append(toolSectionNames, sec.Name)
+	}
+	wantToolSections := []string{
+		omaPlatformSectionName,
+		omaEnvironmentSectionName,
+		"tool:subagent",
+		omaInstructionsSectionName,
+		omaSessionSectionName,
+	}
+	if !slices.Equal(toolSectionNames, wantToolSections) {
+		t.Fatalf("section order with tools = %v, want %v", toolSectionNames, wantToolSections)
+	}
+	if !strings.Contains(assembledWithTools.System, "## Delegating to subagents") ||
+		!strings.Contains(assembledWithTools.System, "interrupt_agent") ||
+		!strings.Contains(assembledWithTools.System, "send_message with agent") {
+		t.Fatalf("assembled prompt with tools missing migrated delegation guidance:\n%s", assembledWithTools.System)
 	}
 }
 

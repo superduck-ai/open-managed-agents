@@ -30,7 +30,7 @@ import {
   sessionListCost,
   toRecord,
 } from '../utils';
-import { Bot, Clock3, Cloud, LockKeyhole, ReceiptText, Timer } from 'lucide-react';
+import { Bot, Clock3, Cloud, Cpu, LockKeyhole, ReceiptText, Timer } from 'lucide-react';
 import { SESSION_ARCHIVED_LANES_STORAGE_KEY, SESSION_MAIN_LANE_ID } from './sessionTimeline';
 import {
   hasWallClockMs,
@@ -41,6 +41,7 @@ import {
 } from './sessionTraceModel';
 
 import { latestSessionIdlePresentationState, sessionExecutionStateLabel } from './sessionExecutionState';
+import { BRAIN_RUNTIME, CLOUD_HARNESS_RUNTIME, executionRuntimeLabel } from './sessionExecutionRuntime';
 
 export function buildSessionDetailSummary(
   session: SessionApiResponse,
@@ -68,6 +69,13 @@ export function buildSessionDetailSummary(
       copyValue: session.environment_id,
       tooltip: value === session.environment_id ? undefined : session.environment_id,
       value,
+    });
+  }
+  if (session.execution_runtime === CLOUD_HARNESS_RUNTIME || session.execution_runtime === BRAIN_RUNTIME) {
+    chips.push({
+      key: 'harness',
+      icon: Cpu,
+      value: executionRuntimeLabel(session.execution_runtime, msg),
     });
   }
   const vaults = entityVaultIds(session);

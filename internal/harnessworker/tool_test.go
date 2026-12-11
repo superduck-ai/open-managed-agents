@@ -1,10 +1,14 @@
 package harnessworker
 
 import (
+	"context"
+	"encoding/json"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/systemprompt"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
@@ -73,5 +77,79 @@ func TestHarnessContinuationPreservesToolMediaAttachmentMetadata(t *testing.T) {
 	got := continuation.stepInputs("session")[0].Message.Content.(cloudharness.ToolResult)
 	if len(got.Media) != 1 || got.Media[0].AttachmentSHA256 != tools[0].Media[0].AttachmentSHA256 || got.Media[0].SizeBytes != 18000 || got.Media[0].Width != 2000 || got.Media[0].Height != 1692 {
 		t.Fatalf("continuation media lost attachment metadata: %+v", got.Media)
+	}
+}
+
+func TestComposeToolStepPreservesOrderAndSkipsMCPFetchWhenUnconfigured(t *testing.T) {
+	pipeline, err := cloudharness.NewExtensionBuilder().
+		Use(systemprompt.New(systemprompt.Config{
+			ToolOrder: systemprompt.DefaultSandboxToolOrder(),
+		})).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	session := db.Session{
+		AgentSnapshot: json.RawMessage(`{
+			"tools": [{"type": "agent_toolset_20260401", "configs": [{"name": "ask_user_question", "enabled": true}]}],
+			"skills": [{"skill_id": "skill_1", "type": "custom"}]
+		}`),
+	}
+	mcpFetched := false
+	step, instructions, err := composeToolStep(t.Context(), pipeline, session, db.HarnessTurnClaim{}, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
+		mcpFetched = true
+		return sessioncontract.HarnessMCPToolsResponse{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mcpFetched {
+		t.Fatal("expected MCP fetch to be skipped when snapshot has no MCP servers")
+	}
+	if len(instructions) != 0 {
+		t.Fatalf("unexpected MCP instructions: %+v", instructions)
+	}
+	var names []string
+	for _, s := range step.Schemas() {
+		names = append(names, s.Name)
+	}
+	wantPrefix := []string{"Bash", "Read", "Write", "Edit", "Grep", "Glob", "AskUserQuestion", "skill"}
+	if !slices.Equal(names, wantPrefix) {
+		t.Fatalf("tool order = %v, want %v", names, wantPrefix)
+	}
+
+	sessionWithMCP := db.Session{
+		AgentSnapshot: json.RawMessage(`{
+			"tools": [{"type": "agent_toolset_20260401", "configs": [{"name": "ask_user_question", "enabled": true}]}],
+			"mcp_servers": [{"name": "docs", "type": "url", "url": "https://example.com/mcp"}]
+		}`),
+	}
+	stepWithMCP, instructionsWithMCP, err := composeToolStep(t.Context(), pipeline, sessionWithMCP, db.HarnessTurnClaim{}, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
+		return sessioncontract.HarnessMCPToolsResponse{
+			Tools: []sessioncontract.HarnessMCPToolDefinition{{
+				Name:        "mcp__docs__search",
+				Description: "Search docs",
+				InputSchema: json.RawMessage(`{"type":"object"}`),
+			}},
+			ServerInstructions: []sessioncontract.HarnessMCPServerInstruction{{
+				ServerName:   "docs",
+				Instructions: "Use docs search.",
+			}},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(instructionsWithMCP) != 1 || instructionsWithMCP[0].ServerName != "docs" {
+		t.Fatalf("unexpected MCP instructions = %+v", instructionsWithMCP)
+	}
+	var mcpNames []string
+	for _, s := range stepWithMCP.Schemas() {
+		mcpNames = append(mcpNames, s.Name)
+	}
+	wantWithMCP := []string{"Bash", "Read", "Write", "Edit", "Grep", "Glob", "AskUserQuestion", "mcp__docs__search"}
+	if !slices.Equal(mcpNames, wantWithMCP) {
+		t.Fatalf("tool order with MCP = %v, want %v", mcpNames, wantWithMCP)
 	}
 }

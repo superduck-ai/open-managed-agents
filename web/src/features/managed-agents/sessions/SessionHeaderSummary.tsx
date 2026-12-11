@@ -1,7 +1,11 @@
 import clsx from 'clsx';
+import { Cpu } from 'lucide-react';
+import { useOptionalAuth } from '../../../shared/auth/context';
+import { useI18n } from '../../../shared/i18n';
 import { ResourceIdButton } from '../components/ResourceIdButton';
-import type { SessionApiResponse } from '../types';
+import type { SessionApiResponse, SessionDetailSummaryChip } from '../types';
 import type { buildSessionDetailSummary } from './sessionDetailModel';
+import { executionRuntimeLabel, hasSelectableExecutionRuntimes } from './sessionExecutionRuntime';
 import { SessionStatusPill, SessionSummaryChip } from './sessionTimeline';
 
 export function SessionHeaderSummary({
@@ -13,6 +17,13 @@ export function SessionHeaderSummary({
   summary: ReturnType<typeof buildSessionDetailSummary>;
   archivedLabel: string;
 }) {
+  const { msg } = useI18n();
+  const showDefaultHarness =
+    hasSelectableExecutionRuntimes(useOptionalAuth()?.sessionExecutionRuntimes?.available) &&
+    !summary.chips.some((chip) => chip.key === 'harness');
+  const chips: SessionDetailSummaryChip[] = showDefaultHarness
+    ? [...summary.chips, { key: 'harness', icon: Cpu, value: executionRuntimeLabel(session.execution_runtime, msg) }]
+    : summary.chips;
   return (
     <div
       className="mt-3 flex min-w-0 items-center gap-x-3 overflow-x-auto scrollbar-none"
@@ -29,7 +40,7 @@ export function SessionHeaderSummary({
         </h1>
         <SessionStatusPill status={session.archived_at ? archivedLabel : summary.statusLabel} />
       </div>
-      {summary.chips.map((chip) => (
+      {chips.map((chip) => (
         <SessionSummaryChip key={chip.key} icon={chip.icon} tooltip={chip.copyValue ? undefined : chip.tooltip}>
           {chip.copyValue ? (
             <ResourceIdButton

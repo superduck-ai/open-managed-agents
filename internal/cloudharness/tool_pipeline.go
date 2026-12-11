@@ -78,12 +78,93 @@ type namedToolObserver struct {
 	observer ToolResultObserver
 }
 
+type NamedToolPreMiddleware struct {
+	Name       string
+	Priority   int
+	Middleware PreToolMiddleware
+}
+
+type NamedToolGuard struct {
+	Name  string
+	Guard ToolGuard
+}
+
+type NamedToolExecuteMiddleware struct {
+	Name       string
+	Priority   int
+	Middleware ToolExecuteMiddleware
+}
+
+type NamedToolPostMiddleware struct {
+	Name       string
+	Priority   int
+	Middleware PostToolMiddleware
+}
+
+type NamedToolObserver struct {
+	Name     string
+	Observer ToolResultObserver
+}
+
+type ToolPipelineConfig struct {
+	Pre       []NamedToolPreMiddleware
+	Guards    []NamedToolGuard
+	Around    []NamedToolExecuteMiddleware
+	Post      []NamedToolPostMiddleware
+	Observers []NamedToolObserver
+}
+
 type ToolPipeline struct {
 	pre       []middlewareEntry[PreToolMiddleware]
 	guards    []namedToolGuard
 	around    []middlewareEntry[ToolExecuteMiddleware]
 	post      []middlewareEntry[PostToolMiddleware]
 	observers []namedToolObserver
+}
+
+func NewToolPipeline(cfg ToolPipelineConfig) (*ToolPipeline, error) {
+	pre := make([]middlewareEntry[PreToolMiddleware], 0, len(cfg.Pre))
+	for i, item := range cfg.Pre {
+		if item.Name == "" || item.Middleware == nil {
+			return nil, fmt.Errorf("%w: tool pre-execute middleware %q requires a name and handler", ErrInvalidExtension, item.Name)
+		}
+		pre = append(pre, middlewareEntry[PreToolMiddleware]{name: item.Name, priority: item.Priority, seq: i, fn: item.Middleware})
+	}
+	guards := make([]namedToolGuard, 0, len(cfg.Guards))
+	for _, item := range cfg.Guards {
+		if item.Name == "" || item.Guard == nil {
+			return nil, fmt.Errorf("%w: tool guard %q requires a name and handler", ErrInvalidExtension, item.Name)
+		}
+		guards = append(guards, namedToolGuard{name: item.Name, guard: item.Guard})
+	}
+	around := make([]middlewareEntry[ToolExecuteMiddleware], 0, len(cfg.Around))
+	for i, item := range cfg.Around {
+		if item.Name == "" || item.Middleware == nil {
+			return nil, fmt.Errorf("%w: tool execute middleware %q requires a name and handler", ErrInvalidExtension, item.Name)
+		}
+		around = append(around, middlewareEntry[ToolExecuteMiddleware]{name: item.Name, priority: item.Priority, seq: i, fn: item.Middleware})
+	}
+	post := make([]middlewareEntry[PostToolMiddleware], 0, len(cfg.Post))
+	for i, item := range cfg.Post {
+		if item.Name == "" || item.Middleware == nil {
+			return nil, fmt.Errorf("%w: tool post-execute middleware %q requires a name and handler", ErrInvalidExtension, item.Name)
+		}
+		post = append(post, middlewareEntry[PostToolMiddleware]{name: item.Name, priority: item.Priority, seq: i, fn: item.Middleware})
+	}
+	observers := make([]namedToolObserver, 0, len(cfg.Observers))
+	for _, item := range cfg.Observers {
+		if item.Name == "" || item.Observer == nil {
+			return nil, fmt.Errorf("%w: tool result observer %q requires a name and handler", ErrInvalidExtension, item.Name)
+		}
+		observers = append(observers, namedToolObserver{name: item.Name, observer: item.Observer})
+	}
+	return &ToolPipeline{
+		pre:       sortMiddlewareEntries(pre),
+		guards:    guards,
+		around:    sortMiddlewareEntries(around),
+		post:      sortMiddlewareEntries(post),
+		observers: observers,
+	}, nil
 }
 
 func (p *ToolPipeline) resolveExecution(exec ToolExecution) (ToolExecution, bool) {
@@ -244,9 +325,17 @@ func (p *ToolPipeline) Execute(ctx context.Context, exec ToolExecution) ToolOutc
 	return p.AfterResult(ctx, resolved, raw)
 }
 
-func (p *ToolPipeline) runAround(ctx context.Context, exec ToolExecution) (ToolResult, error) {
+func (p *ToolPipeline) RunAround(ctx context.Context, exec ToolExecution, fn ToolExecuteFunc) (ToolResult, error) {
+	resolved, ok := p.resolveExecution(exec)
+	if !ok {
+		return ToolResult{
+			CallID: resolved.Call.ID,
+			Text:   fmt.Sprintf("%s %q", ErrUnknownTool, resolved.Call.Name),
+			Failed: true,
+		}, nil
+	}
 	next := func(runCtx context.Context, current ToolExecution) (ToolResult, error) {
-		return executeToolSafely(runCtx, current)
+		return executeToolSafely(runCtx, current, fn)
 	}
 	if p != nil {
 		for i := len(p.around) - 1; i >= 0; i-- {
@@ -257,10 +346,14 @@ func (p *ToolPipeline) runAround(ctx context.Context, exec ToolExecution) (ToolR
 			}
 		}
 	}
-	return next(ctx, exec)
+	return next(ctx, resolved)
 }
 
-func executeToolSafely(ctx context.Context, exec ToolExecution) (result ToolResult, err error) {
+func (p *ToolPipeline) runAround(ctx context.Context, exec ToolExecution) (ToolResult, error) {
+	return p.RunAround(ctx, exec, nil)
+}
+
+func executeToolSafely(ctx context.Context, exec ToolExecution, fn ToolExecuteFunc) (result ToolResult, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			result = ToolResult{
@@ -271,7 +364,17 @@ func executeToolSafely(ctx context.Context, exec ToolExecution) (result ToolResu
 			err = nil
 		}
 	}()
-	return exec.Definition.Execute(ctx, exec)
+	if fn == nil {
+		if exec.Definition == nil || exec.Definition.Execute == nil {
+			return ToolResult{
+				CallID: exec.Call.ID,
+				Text:   fmt.Sprintf("tool %q has no inline executor", exec.Call.Name),
+				Failed: true,
+			}, nil
+		}
+		fn = exec.Definition.Execute
+	}
+	return fn(ctx, exec)
 }
 
 func (p *ToolPipeline) runPost(ctx context.Context, exec ToolExecution, result ToolResult) (PostToolDecision, error) {
@@ -291,6 +394,11 @@ func (p *ToolPipeline) runPost(ctx context.Context, exec ToolExecution, result T
 		}
 	}
 	return next(ctx, exec, result)
+}
+
+func (p *ToolPipeline) FinalizeWithoutPost(ctx context.Context, exec ToolExecution, result ToolResult) ToolOutcome {
+	resolved, _ := p.resolveExecution(exec)
+	return p.finalizeWithoutPost(ctx, resolved, result)
 }
 
 func (p *ToolPipeline) finalizeWithoutPost(ctx context.Context, exec ToolExecution, result ToolResult) ToolOutcome {

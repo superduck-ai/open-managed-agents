@@ -1741,6 +1741,7 @@ export function createManagedEntityBody(section: ManagedEntitySection, values: M
         title: name || null,
         agent: values.agentId,
         environment_id: values.environmentId,
+        ...(values.executionRuntime ? { execution_runtime: values.executionRuntime } : {}),
         vault_ids: values.vaultIds,
         metadata: {},
         resources: managedResourcesBody(values, true),

@@ -332,7 +332,12 @@ session_ports:
 
 func assertGeneratedSandboxCreate(t *testing.T, cfg config.Config) {
 	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/health" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != "/sandboxes" {
 			http.NotFound(w, r)
 			return
@@ -344,7 +349,7 @@ func assertGeneratedSandboxCreate(t *testing.T, cfg config.Config) {
 			t.Errorf("sandbox create template = %q: %v", request.TemplateID, err)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, `{"sandboxID":"sbx_generated","templateID":"local","envdVersion":"0.1.0","envdURL":"http://127.0.0.1:1"}`)
+		_, _ = fmt.Fprintf(w, `{"sandboxID":"sbx_generated","templateID":"local","envdVersion":"0.1.0","envdURL":%q}`, server.URL)
 	}))
 	defer server.Close()
 	cfg.E2B.APIURL = server.URL

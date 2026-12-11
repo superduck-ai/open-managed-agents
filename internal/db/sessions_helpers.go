@@ -81,10 +81,14 @@ func insertSessionTx(
 		resources = append(resources, created)
 	}
 
-	input.Work.SessionUUID = session.UUID
-	workRow, err := workMapper.Insert(ctx, environmentWorkWriteParamsFrom(input.Work))
-	if err != nil {
-		return Session{}, SessionThread{}, nil, EnvironmentWork{}, err
+	var work EnvironmentWork
+	if input.Work.UUID != "" {
+		input.Work.SessionUUID = session.UUID
+		workRow, workErr := workMapper.Insert(ctx, environmentWorkWriteParamsFrom(input.Work))
+		if workErr != nil {
+			return Session{}, SessionThread{}, nil, EnvironmentWork{}, workErr
+		}
+		work = workRow.work()
 	}
 	if input.IdentityBinding != nil {
 		binding := *input.IdentityBinding
@@ -107,7 +111,7 @@ func insertSessionTx(
 			return Session{}, SessionThread{}, nil, EnvironmentWork{}, err
 		}
 	}
-	return session, thread, resources, workRow.work(), nil
+	return session, thread, resources, work, nil
 }
 
 // insertSessionResourceWithLockedSessionTx checks invariants and inserts a resource.

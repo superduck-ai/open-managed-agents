@@ -80,6 +80,20 @@ func startSandboxRun(ctx context.Context, work db.EnvironmentWork, trigger strin
 	return run.begin(ctx, "prepare"), run
 }
 
+func startSessionSandboxRun(ctx context.Context, session db.Session, env db.Environment, trigger string) (context.Context, *runnerRun) {
+	ctx, span := telemetry.Start(ctx, "oma.runner.run",
+		telemetry.AttrSessionID.String(session.ExternalID),
+		telemetry.AttrWorkspaceUUID.String(session.WorkspaceUUID),
+		telemetry.AttrEnvironmentID.String(env.ExternalID),
+		telemetry.AttrRunnerTrigger.String(trigger),
+	)
+	run := &runnerRun{span: span, sessionID: session.ExternalID, startedAt: time.Now(), trigger: trigger, endRun: func(err error) {
+		telemetry.SetErrorStatus(span, err)
+		span.End()
+	}}
+	return run.begin(ctx, "prepare"), run
+}
+
 func staleRecoveryAttributes(work db.EnvironmentWork, now time.Time) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{attribute.String("oma.environment_work.state", work.State)}
 	if work.LatestHeartbeatAt != nil {

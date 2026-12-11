@@ -2,10 +2,12 @@ package observability
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
@@ -46,29 +49,117 @@ func NewOpenObserve(cfg config.OpenObserveConfig, client *http.Client) *OpenObse
 func quote(value string) string { return "'" + strings.ReplaceAll(value, "'", "''") + "'" }
 
 func (b *OpenObserve) scopedQuery(scope Scope) (string, error) {
-	if !streamNamePattern.MatchString(b.config.LogsStream) || scope.OrganizationUUID == "" || scope.WorkspaceUUID == "" {
+	return scopedTenantQuery(
+		b.config.LogsStream,
+		scope,
+		"oma_organization_uuid",
+		"oma_workspace_uuid",
+		"oma_session_id",
+		"oma_agent_id",
+		"oma_agent_version",
+		"dsh_session_id IS NOT NULL",
+	)
+}
+
+func (b *OpenObserve) scopedSpanQuery(scope Scope) (string, error) {
+	return scopedTenantQuery(
+		b.config.SpansStream,
+		scope,
+		"service_oma_organization_uuid",
+		"service_oma_workspace_uuid",
+		"service_oma_session_id",
+		"service_oma_agent_id",
+		"service_oma_agent_version",
+	)
+}
+
+func scopedTenantQuery(stream string, scope Scope, orgCol, wsCol, sessCol, agentCol, verCol string, extra ...string) (string, error) {
+	if !streamNamePattern.MatchString(stream) || scope.OrganizationUUID == "" || scope.WorkspaceUUID == "" {
 		return "", invalidStorageScope()
 	}
-	conditions := []string{"oma_organization_uuid = " + quote(scope.OrganizationUUID), "oma_workspace_uuid = " + quote(scope.WorkspaceUUID), "dsh_session_id IS NOT NULL"}
+	conditions := []string{orgCol + " = " + quote(scope.OrganizationUUID), wsCol + " = " + quote(scope.WorkspaceUUID)}
+	conditions = append(conditions, extra...)
 	if scope.SessionID != "" {
-		conditions = append(conditions, "oma_session_id = "+quote(scope.SessionID))
+		conditions = append(conditions, sessCol+" = "+quote(scope.SessionID))
 	}
 	if scope.AgentID != "" {
-		conditions = append(conditions, "oma_agent_id = "+quote(scope.AgentID))
+		conditions = append(conditions, agentCol+" = "+quote(scope.AgentID))
 	}
 	if len(scope.AgentVersions) > 0 {
 		versions := make([]string, 0, len(scope.AgentVersions))
 		for _, version := range scope.AgentVersions {
 			versions = append(versions, strconv.Itoa(version))
 		}
-		conditions = append(conditions, "CAST(oma_agent_version AS BIGINT) IN ("+strings.Join(versions, ", ")+")")
+		conditions = append(conditions, "CAST("+verCol+" AS BIGINT) IN ("+strings.Join(versions, ", ")+")")
 	}
-	return " FROM " + b.config.LogsStream + " WHERE " + strings.Join(conditions, " AND "), nil
+	return " FROM " + stream + " WHERE " + strings.Join(conditions, " AND "), nil
 }
 
 var emptySearch = []byte(`{"hits":[]}`)
 
-var structuredFields = []string{"dsh_event_type", "dsh_turn", "dsh_step", "dsh_tool_call_id", "dsh_tool_name", "dsh_tool_is_error", "dsh_error_code", "dsh_turn_end_reason", "dsh_model_request_status", "oma_model_request_started_at", "oma_model_request_first_token_at", "gen_ai_request_model", "gen_ai_usage_input_tokens", "gen_ai_usage_output_tokens", "gen_ai_usage_cache_read_input_tokens", "gen_ai_usage_cache_creation_input_tokens", "gen_ai_usage_reasoning_output_tokens"}
+var structuredFields = []string{
+	"dsh_event_type",
+	"dsh_turn",
+	"dsh_step",
+	"dsh_tool_call_id",
+	"dsh_tool_name",
+	"dsh_tool_is_error",
+	"dsh_error_code",
+	"dsh_turn_end_reason",
+	"dsh_model_request_status",
+	"oma_model_request_started_at",
+	"oma_model_request_first_token_at",
+	"gen_ai_request_model",
+	"gen_ai_usage_input_tokens",
+	"gen_ai_usage_output_tokens",
+	"gen_ai_usage_cache_read_input_tokens",
+	"gen_ai_usage_cache_creation_input_tokens",
+	"gen_ai_usage_reasoning_output_tokens",
+	"operation_name",
+	"span_status",
+	"reference_parent_span_id",
+	"service_name",
+	"service_oma_organization_uuid",
+	"service_oma_workspace_uuid",
+	"service_oma_session_id",
+	"service_oma_code_session_id",
+	"service_oma_agent_id",
+	"service_oma_agent_version",
+	"gen_ai_operation_name",
+	"gen_ai_conversation_id",
+	"gen_ai_provider_name",
+	"gen_ai_tool_name",
+	"gen_ai_tool_call_id",
+	"gen_ai_agent_id",
+	"gen_ai_agent_name",
+	"gen_ai_system_instructions",
+	"gen_ai_input_messages",
+	"gen_ai_output_messages",
+	"gen_ai_tool_call_arguments",
+	"oma_turn",
+	"oma_step",
+	"oma_attempt",
+	"oma_segment_id",
+	"oma_thread_child",
+	"oma_turn_segment_kind",
+	"oma_session_turn_stop_reason",
+	"oma_model_request_ttft_ms",
+	"oma_model_request_status",
+	"oma_model_request_reasoning",
+	"oma_model_request_tool_calls",
+	"oma_mcp_server_name",
+	"oma_tool_raw_name",
+	"oma_tool_evaluated_permission",
+	"oma_tool_is_error",
+	"oma_tool_result_content",
+	"oma_system_instructions",
+	"oma_request_tools",
+	"oma_context_messages",
+	"oma_input_text",
+	"oma_output_text",
+	"oma_compaction_ok",
+	"error_type",
+}
 
 var unknownFieldPattern = regexp.MustCompile(`(?i)unknown field\s*['"]?([a-z0-9_]+)`)
 
@@ -91,13 +182,21 @@ func emptyStorage(body []byte) bool {
 }
 
 func (b *OpenObserve) searchRaw(ctx context.Context, window Window, sql string, size int) ([]byte, error) {
+	return b.searchRawType(ctx, window, "logs", sql, size)
+}
+
+func (b *OpenObserve) searchSpanRaw(ctx context.Context, window Window, sql string, size int) ([]byte, error) {
+	return b.searchRawType(ctx, window, "traces", sql, size)
+}
+
+func (b *OpenObserve) searchRawType(ctx context.Context, window Window, streamType, sql string, size int) ([]byte, error) {
 	payload, err := json.Marshal(struct {
 		Query searchQuery `json:"query"`
 	}{Query: searchQuery{SQL: sql, StartTime: window.Start.UnixMicro(), EndTime: window.End.UnixMicro(), Size: size}})
 	if err != nil {
 		return nil, invalidResponse(err)
 	}
-	endpoint := strings.TrimRight(b.config.BaseURL, "/") + "/api/" + url.PathEscape(b.config.Organization) + "/_search?type=logs"
+	endpoint := strings.TrimRight(b.config.BaseURL, "/") + "/api/" + url.PathEscape(b.config.Organization) + "/_search?type=" + url.QueryEscape(streamType)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, unavailable(err)
@@ -133,7 +232,11 @@ func decodeSearch(body []byte, result any) error {
 }
 
 func (b *OpenObserve) search(ctx context.Context, window Window, sql string, size int, result any) error {
-	body, err := b.searchRaw(ctx, window, sql, size)
+	return b.searchType(ctx, window, "logs", sql, size, result)
+}
+
+func (b *OpenObserve) searchType(ctx context.Context, window Window, streamType, sql string, size int, result any) error {
+	body, err := b.searchRawType(ctx, window, streamType, sql, size)
 	if err != nil {
 		return err
 	}
@@ -147,35 +250,131 @@ var listOrders = map[string]string{
 }
 
 func (b *OpenObserve) List(ctx context.Context, scope Scope, window Window, query ListQuery) (ActivityList, error) {
-	suffix, err := b.scopedQuery(scope)
-	if err != nil {
-		return ActivityList{}, err
-	}
 	order, found := listOrders[query.Sort]
 	if !found {
 		return ActivityList{}, InvalidSort()
 	}
-	offset := query.Offset
+	if b.config.SpansStream == "" {
+		hits, err := b.listLogActivities(ctx, scope, window, order, trajectoryListSize+1, query.Offset)
+		if err != nil {
+			return ActivityList{}, err
+		}
+		return sliceActivityList(hits, query.Offset, 0), nil
+	}
+	fetchLimit := query.Offset + trajectoryListSize + 1
+	var (
+		logHits  []SessionActivity
+		spanHits []SessionActivity
+		logErr   error
+		spanErr  error
+		group    sync.WaitGroup
+	)
+	group.Go(func() {
+		logHits, logErr = b.listLogActivities(ctx, scope, window, order, fetchLimit, 0)
+	})
+	group.Go(func() {
+		spanHits, spanErr = b.listSpanActivities(ctx, scope, window, order, fetchLimit)
+	})
+	group.Wait()
+	if logErr != nil {
+		return ActivityList{}, logErr
+	}
+	if spanErr != nil {
+		return ActivityList{}, spanErr
+	}
+	merged := mergeSessionActivities(logHits, spanHits, query.Sort)
+	return sliceActivityList(merged, query.Offset, query.Offset), nil
+}
+
+func (b *OpenObserve) listLogActivities(ctx context.Context, scope Scope, window Window, order string, limit, offset int) ([]SessionActivity, error) {
+	suffix, err := b.scopedQuery(scope)
+	if err != nil {
+		return nil, err
+	}
 	sql := "SELECT oma_session_id AS session_id, MIN(CAST(dsh_event_time AS BIGINT)) AS started_at, MAX(CAST(dsh_event_time AS BIGINT)) AS last_event_at, " +
 		"MAX(CAST(dsh_event_time AS BIGINT)) - MIN(CAST(dsh_event_time AS BIGINT)) AS duration_ms, " +
 		"COUNT(DISTINCT CASE WHEN dsh_event_type = 'turn/end' AND dsh_turn_end_reason = 'error' THEN concat(dsh_session_id, ':', CAST(dsh_event_seq AS VARCHAR)) END) AS error_turns" +
-		suffix + " AND oma_session_id IS NOT NULL GROUP BY oma_session_id ORDER BY " + order + fmt.Sprintf(" LIMIT %d OFFSET %d", trajectoryListSize+1, offset)
+		suffix + " AND oma_session_id IS NOT NULL GROUP BY oma_session_id ORDER BY " + order + fmt.Sprintf(" LIMIT %d OFFSET %d", limit, offset)
 	var result struct {
 		Hits []SessionActivity `json:"hits"`
 	}
-	if err := b.search(ctx, window, sql, trajectoryListSize+1, &result); err != nil {
-		return ActivityList{}, err
+	if err := b.search(ctx, window, sql, limit, &result); err != nil {
+		return nil, err
 	}
-	hasMore := len(result.Hits) > trajectoryListSize
-	if hasMore {
-		result.Hits = result.Hits[:trajectoryListSize]
+	return result.Hits, nil
+}
+
+func (b *OpenObserve) listSpanActivities(ctx context.Context, scope Scope, window Window, order string, limit int) ([]SessionActivity, error) {
+	suffix, err := b.scopedSpanQuery(scope)
+	if err != nil {
+		return nil, err
 	}
-	list := ActivityList{Items: result.Hits}
+	sql := "SELECT service_oma_session_id AS session_id, MIN(CAST(start_time / 1000000 AS BIGINT)) AS started_at, MAX(CAST(end_time / 1000000 AS BIGINT)) AS last_event_at, " +
+		"MAX(CAST(end_time / 1000000 AS BIGINT)) - MIN(CAST(start_time / 1000000 AS BIGINT)) AS duration_ms, " +
+		"COUNT(DISTINCT CASE WHEN operation_name = 'oma.session.turn' AND oma_turn_segment_kind != 'pause' AND (oma_session_turn_stop_reason = 'error' OR span_status = 'ERROR') THEN span_id END) AS error_turns" +
+		suffix + " AND service_oma_session_id != '' GROUP BY service_oma_session_id ORDER BY " + order + fmt.Sprintf(" LIMIT %d", limit)
+	var result struct {
+		Hits []SessionActivity `json:"hits"`
+	}
+	if err := b.searchType(ctx, window, "traces", sql, limit, &result); err != nil {
+		return nil, err
+	}
+	return result.Hits, nil
+}
+
+func mergeSessionActivities(left, right []SessionActivity, sortKey string) []SessionActivity {
+	byID := make(map[string]SessionActivity, len(left)+len(right))
+	for _, list := range [][]SessionActivity{left, right} {
+		for _, item := range list {
+			if item.SessionID == "" {
+				continue
+			}
+			existing, found := byID[item.SessionID]
+			if !found {
+				byID[item.SessionID] = item
+				continue
+			}
+			if item.StartedAt > 0 && (existing.StartedAt == 0 || item.StartedAt < existing.StartedAt) {
+				existing.StartedAt = item.StartedAt
+			}
+			if item.LastEventAt > existing.LastEventAt {
+				existing.LastEventAt = item.LastEventAt
+			}
+			existing.ErrorTurns += item.ErrorTurns
+			byID[item.SessionID] = existing
+		}
+	}
+	merged := slices.Collect(maps.Values(byID))
+	slices.SortFunc(merged, func(a, b SessionActivity) int {
+		switch sortKey {
+		case SortDuration:
+			durA := max(0, a.LastEventAt-a.StartedAt)
+			durB := max(0, b.LastEventAt-b.StartedAt)
+			return cmp.Or(cmp.Compare(durB, durA), cmp.Compare(b.LastEventAt, a.LastEventAt), cmp.Compare(a.SessionID, b.SessionID))
+		case SortErrors:
+			return cmp.Or(cmp.Compare(b.ErrorTurns, a.ErrorTurns), cmp.Compare(b.LastEventAt, a.LastEventAt), cmp.Compare(a.SessionID, b.SessionID))
+		default:
+			return cmp.Or(cmp.Compare(b.LastEventAt, a.LastEventAt), cmp.Compare(a.SessionID, b.SessionID))
+		}
+	})
+	return merged
+}
+
+func sliceActivityList(hits []SessionActivity, queryOffset, startIndex int) ActivityList {
+	if startIndex >= len(hits) {
+		return ActivityList{Items: []SessionActivity{}}
+	}
+	remaining := hits[startIndex:]
+	hasMore := len(remaining) > trajectoryListSize
 	if hasMore {
-		next := offset + len(result.Hits)
+		remaining = remaining[:trajectoryListSize]
+	}
+	list := ActivityList{Items: remaining}
+	if hasMore {
+		next := queryOffset + len(remaining)
 		list.NextOffset = &next
 	}
-	return list, nil
+	return list
 }
 
 type eventHit struct {

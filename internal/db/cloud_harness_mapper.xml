@@ -18,7 +18,15 @@
         COALESCE(CAST(execution->>'pre_compaction_tokens' AS bigint), 0) AS pre_compaction_tokens,
         COALESCE(CAST(execution->>'compactions' AS integer), 0) AS compactions,
         COALESCE(CAST(execution->>'compact_continue' AS boolean), false) AS compact_continue,
-        COALESCE(execution->>'compaction_report', '') AS compaction_report
+        COALESCE(execution->>'compaction_report', '') AS compaction_report,
+        COALESCE(execution->>'trace_id', '') AS trace_id,
+        COALESCE(execution->>'turn_span_id', '') AS turn_span_id,
+        COALESCE(execution->>'parent_span_id', '') AS parent_span_id,
+        COALESCE(execution->>'trace_state', '') AS trace_state,
+        COALESCE(CAST(execution->>'trace_sampled' AS boolean), false) AS trace_sampled,
+        COALESCE(CAST(execution->>'turn_started_at' AS bigint), 0) AS turn_started_at,
+        COALESCE(CAST(execution->>'segment_started_at' AS bigint), 0) AS segment_started_at,
+        execution->>'llm_retry' AS llm_retry
     </sql>
     <sql id="turnColumns">
         execution_input_uuid AS uuid, session_uuid, thread_uuid,
@@ -45,14 +53,29 @@
             session_uuid, thread_uuid, execution_input_uuid, execution)
         SELECT session_uuid, thread_uuid, turn_uuid,
             CASE WHEN thread_uuid = session_uuid THEN
-                jsonb_build_object('state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '', 'turn_number', 1, 'step_number', 1)
+                jsonb_build_object(
+                    'state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '', 'turn_number', 1, 'step_number', 1,
+                    'trace_id', CAST(#{params.Trace.TraceID} AS text),
+                    'turn_span_id', CAST(#{params.Trace.TurnSpanID} AS text),
+                    'parent_span_id', CAST(#{params.Trace.ParentSpanID} AS text),
+                    'trace_state', CAST(#{params.Trace.TraceState} AS text),
+                    'trace_sampled', CAST(#{params.Trace.Sampled} AS boolean),
+                    'turn_started_at', CAST(#{params.Trace.TurnStartedAt} AS bigint),
+                    'segment_started_at', CAST(#{params.Trace.SegmentStartedAt} AS bigint))
             ELSE
                 jsonb_build_object(
                     'state', 'pending', 'worker_epoch', 0, 'attempts', 0, 'task_kind', '', 'turn_number', 1, 'step_number', 1,
-                    'parent_turn_uuid', parent_turn_uuid, 'delegation_tool_uuid', delegation_tool_uuid)
+                    'parent_turn_uuid', parent_turn_uuid, 'delegation_tool_uuid', delegation_tool_uuid,
+                    'trace_id', CAST(#{params.Trace.TraceID} AS text),
+                    'turn_span_id', CAST(#{params.Trace.TurnSpanID} AS text),
+                    'parent_span_id', CAST(#{params.Trace.ParentSpanID} AS text),
+                    'trace_state', CAST(#{params.Trace.TraceState} AS text),
+                    'trace_sampled', CAST(#{params.Trace.Sampled} AS boolean),
+                    'turn_started_at', CAST(#{params.Trace.TurnStartedAt} AS bigint),
+                    'segment_started_at', CAST(#{params.Trace.SegmentStartedAt} AS bigint))
             END
         FROM harness_turns
-        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND state = 'queued'
+        WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID} AND turn_uuid = #{params.Ref.UUID} AND state = 'queued'
         ON CONFLICT (session_uuid, thread_uuid)
         DO UPDATE SET
             execution_input_uuid = EXCLUDED.execution_input_uuid,
@@ -64,11 +87,19 @@
         RETURNING <include refid="turnColumns"/>
     </insert>
 
+    <update id="UpdateTurnTraceSegment" result="rows">
+        UPDATE harness_thread_state
+        SET execution = execution || jsonb_build_object(
+            'turn_span_id', CAST(#{turnSpanID} AS text),
+            'segment_started_at', CAST(#{segmentStartedAt} AS bigint))
+        WHERE <include refid="scopedRef"/>
+    </update>
+
     <update id="InterruptTurn" result="rows">
         UPDATE harness_thread_state
         SET lease_token_hash = NULL, lease_expires_at = NULL,
             execution = execution
-                - ARRAY['wake_pending', 'compact_after_tools', 'pre_compaction_tokens', 'compactions', 'compact_continue', 'compaction_report']
+                - ARRAY['wake_pending', 'compact_after_tools', 'pre_compaction_tokens', 'compactions', 'compact_continue', 'compaction_report', 'llm_retry']
                 || jsonb_build_object(
                     'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
                     'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text),
@@ -135,7 +166,7 @@
 
     <update id="ResumeWaitingTools" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution || jsonb_build_object(
+        SET execution = (execution - 'llm_retry') || jsonb_build_object(
             'state', 'pending', 'task_kind', CAST(#{params.Kind} AS text),
             'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
             'resume_input_uuid', CAST(#{params.InputUUID} AS text),
@@ -149,7 +180,7 @@
     <update id="AdvanceRunningTools" result="rows">
         UPDATE harness_thread_state
         SET lease_token_hash = NULL, lease_expires_at = NULL,
-            execution = execution || jsonb_build_object(
+            execution = (execution - 'llm_retry') || jsonb_build_object(
                 'state', 'pending', 'task_kind', CAST(#{params.Kind} AS text),
                 'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
                 'lease_until', NULL, 'attempts', 0,
@@ -175,7 +206,7 @@
 
     <update id="ResumeWaitingCompaction" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution || jsonb_build_object(
+        SET execution = (execution - 'llm_retry') || jsonb_build_object(
             'state', 'pending', 'task_kind', 'compaction',
             'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', NULL,
             'compact_after_tools', false, 'compact_continue', true,
@@ -189,7 +220,7 @@
     <update id="AdvanceRunningCompaction" result="rows">
         UPDATE harness_thread_state
         SET lease_token_hash = NULL, lease_expires_at = NULL,
-            execution = execution || jsonb_build_object(
+            execution = (execution - 'llm_retry') || jsonb_build_object(
                 'state', 'pending', 'task_kind', 'compaction',
                 'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', NULL,
                 'lease_until', NULL, 'attempts', 0,
@@ -369,9 +400,24 @@
         FOR UPDATE OF hts
     </select>
 
-    <update id="Finish" result="rows">
+    <update id="SaveLLMRetry" result="rows">
+        UPDATE harness_thread_state
+        SET execution = execution || jsonb_build_object('llm_retry', CAST(#{params.RetryJSON} AS jsonb))
+        WHERE <include refid="paramsLease"/>
+    </update>
+
+    <update id="DeferModelRetry" result="rows">
         UPDATE harness_thread_state
         SET execution = execution || jsonb_build_object(
+            'state', 'pending',
+            'lease_until', NULL,
+            'llm_retry', CAST(#{params.RetryJSON} AS jsonb))
+        WHERE <include refid="paramsLease"/>
+    </update>
+
+    <update id="Finish" result="rows">
+        UPDATE harness_thread_state
+        SET execution = (execution - 'llm_retry') || jsonb_build_object(
             'state', CAST(#{params.State} AS text), 'lease_until', NULL)
         WHERE <include refid="paramsLease"/> AND execution->>'model_started_at' IS NOT NULL
     </update>
@@ -380,16 +426,25 @@
         tc.uuid, tc.message_id, tc.call_index, tc.call_id, tc.tool_name, tc.arguments,
         tc.approval_required, tc.decision, tc.deny_message,
         tc.result_text, tc.result_media, tc.result_failed, tc.subagent_thread_uuid,
-        tc.pool, tc.dispatch_state, tc.published_at, tc.dispatched_at, tc.sandbox_call_uuid
+        tc.pool, tc.dispatch_state, tc.dispatch_attempt, tc.sandbox_provision_generation,
+        tc.published_at, tc.dispatched_at, tc.created_at, tc.sandbox_call_uuid
     </sql>
     <sql id="toolExecutionColumns">
         s.organization_uuid, s.workspace_uuid, tc.session_uuid, s.external_id AS session_external_id,
         tc.thread_uuid, st.external_id AS thread_external_id,
         cs.uuid AS code_session_uuid, cs.external_id AS code_session_external_id,
         tc.execution_turn_uuid, tc.message_id, tc.uuid AS tool_uuid, tc.call_id,
-        tc.tool_name, tc.arguments, tc.decision, tc.pool, tc.dispatch_state, tc.result_text,
+        tc.tool_name, tc.arguments, tc.decision, tc.pool, tc.dispatch_state,
+        tc.dispatch_attempt, tc.sandbox_provision_generation, tc.result_text,
         hts.execution->>'state' AS turn_state,
-        hts.worker_epoch AS worker_epoch
+        hts.worker_epoch AS worker_epoch,
+        COALESCE(hts.execution->>'trace_id', '') AS trace_id,
+        COALESCE(hts.execution->>'turn_span_id', '') AS turn_span_id,
+        COALESCE(hts.execution->>'parent_span_id', '') AS parent_span_id,
+        COALESCE(hts.execution->>'trace_state', '') AS trace_state,
+        COALESCE(CAST(hts.execution->>'trace_sampled' AS boolean), false) AS trace_sampled,
+        COALESCE(CAST(hts.execution->>'turn_started_at' AS bigint), 0) AS turn_started_at,
+        COALESCE(CAST(hts.execution->>'segment_started_at' AS bigint), 0) AS segment_started_at
     </sql>
     <sql id="toolExecutionFrom">
         FROM harness_tool_calls tc
@@ -474,6 +529,7 @@
         SET published_at = NOW()
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
           AND execution_turn_uuid = #{ref.UUID} AND uuid = #{toolUUID}
+          AND dispatch_state = 'queued' AND dispatch_attempt = #{dispatchAttempt}
           AND published_at IS NULL
     </update>
     <update id="MarkToolExecutionDispatched" result="rows">
@@ -481,7 +537,7 @@
         SET dispatch_state = 'dispatched', dispatched_at = NOW(), sandbox_call_uuid = #{sandboxCallUUID}
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
           AND execution_turn_uuid = #{ref.UUID} AND uuid = #{toolUUID}
-          AND dispatch_state = 'queued' AND result_text IS NULL
+          AND dispatch_state = 'queued' AND dispatch_attempt = #{dispatchAttempt} AND result_text IS NULL
     </update>
     <update id="CancelTurnToolExecutions" result="exec">
         UPDATE harness_tool_calls
@@ -490,7 +546,7 @@
             mcp_finished_at = CASE WHEN mcp_state = 'running' THEN NOW() ELSE mcp_finished_at END
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
           AND execution_turn_uuid = #{ref.UUID}
-          AND dispatch_state IN ('pending_approval', 'queued', 'dispatched')
+          AND dispatch_state IN ('pending_approval', 'queued', 'waiting_sandbox', 'dispatched')
           AND result_text IS NULL
     </update>
     <select id="ListUnsettledSandboxToolEvents" resultType="harnessUnsettledSandboxEventRow">
@@ -564,7 +620,7 @@
     </update>
     <update id="AdvanceTask" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution - 'compaction_report'
+        SET execution = execution - ARRAY['compaction_report', 'llm_retry']
             || jsonb_build_object(
                 'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
                 'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text),
@@ -581,7 +637,7 @@
     </update>
     <update id="StartCompaction" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution || jsonb_build_object(
+        SET execution = (execution - 'llm_retry') || jsonb_build_object(
             'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
             'tool_uuid', NULL, 'task_kind', 'compaction', 'lease_until', NULL, 'attempts', 0,
             'compact_continue', CAST(#{params.CompactContinue} AS boolean),
@@ -592,7 +648,7 @@
     </update>
     <update id="AdvanceCompactionContinue" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution - ARRAY['compact_continue', 'compaction_report']
+        SET execution = execution - ARRAY['compact_continue', 'compaction_report', 'llm_retry']
             || jsonb_build_object(
                 'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
                 'tool_uuid', NULL, 'task_kind', 'compaction_continue', 'lease_until', NULL, 'attempts', 0,

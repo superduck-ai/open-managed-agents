@@ -32,9 +32,9 @@ type platformOrganizationUpdater interface {
 	UpdatePlatformOrganization(ctx context.Context, orgUUID string, patch OrganizationUpdatePatch) (*OrganizationRecord, error)
 }
 
-func RegisterPlatformAccountRoutes(r chi.Router, store OrganizationStore, resolveAccess PlatformAccessResolver) {
-	r.Get("/api/bootstrap", handleBootstrap(store, resolveAccess))
-	r.Get("/api/bootstrap/{orgUuid}/app_start", handleBootstrap(store, resolveAccess))
+func RegisterPlatformAccountRoutes(r chi.Router, store OrganizationStore, resolveAccess PlatformAccessResolver, opts ...BootstrapOption) {
+	r.Get("/api/bootstrap", handleBootstrap(store, resolveAccess, opts...))
+	r.Get("/api/bootstrap/{orgUuid}/app_start", handleBootstrap(store, resolveAccess, opts...))
 	r.Get("/api/banners", handleBanners)
 }
 

@@ -75,7 +75,7 @@ func TestHarnessChoiceWaitAndResumePostgres(t *testing.T) {
 		Payload: json.RawMessage(`{"name":"AskUserQuestion","input":{}}`)}
 	emitted := completeHarnessControlModel(t, store, claim, HarnessTool{
 		CallID: "toolu_pick", Name: sessioncontract.HarnessAskUserQuestion,
-		Arguments: json.RawMessage(`{"questions":[{"id":"color","question":"Which color?","options":[{"label":"Blue"},{"label":"Green"}]}]}`),
+		Arguments: json.RawMessage(`{"questions":[{"id":"color","header":"Color","question":"Which color?","options":[{"label":"Blue"},{"label":"Green"}]},{"id":"tags","question":"Which tags?","multi_select":true,"options":[{"label":"Fast"},{"label":"Safe"}]},{"id":"notes","question":"Extra notes?"}]}`),
 	}, asked)
 	if !slices.ContainsFunc(emitted, func(event SessionEvent) bool {
 		var status sessionStatusPayload
@@ -89,7 +89,7 @@ func TestHarnessChoiceWaitAndResumePostgres(t *testing.T) {
 		t.Fatalf("parked delivery was reclaimed: %+v, %v", duplicate, err)
 	}
 	choices, err := state.GetPendingUserChoices(ctx, thread)
-	if err != nil || len(choices) != 1 || string(choices[0].ID) != asked.ExternalID {
+	if err != nil || len(choices) != 1 || string(choices[0].ID) != asked.ExternalID || len(choices[0].Questions) != 3 || !choices[0].Questions[1].MultiSelect {
 		t.Fatalf("pending choices: %+v, %v", choices, err)
 	}
 
@@ -99,7 +99,7 @@ func TestHarnessChoiceWaitAndResumePostgres(t *testing.T) {
 	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{answer}, nil, nil, nil); !errors.Is(err, ErrSessionInputConflict) {
 		t.Fatalf("invalid option: %v", err)
 	}
-	answer.Payload = json.RawMessage(fmt.Sprintf(`{"custom_tool_use_id":%q,"content":[{"type":"text","text":"{\"answers\":[{\"id\":\"color\",\"selected\":[\"Blue\"]}]}"}]}`, asked.ExternalID))
+	answer.Payload = json.RawMessage(fmt.Sprintf(`{"custom_tool_use_id":%q,"content":[{"type":"text","text":"{\"answers\":[{\"id\":\"color\",\"selected\":[\"Blue\"]},{\"id\":\"tags\",\"selected\":[\"Fast\",\"Safe\"],\"custom\":\"Quiet\"},{\"id\":\"notes\",\"selected\":[],\"custom\":\"Ship it\"}]}"}]}`, asked.ExternalID))
 	changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{answer}, nil, nil, nil)
 	if err != nil || !slices.ContainsFunc(changes.Events, func(event SessionEvent) bool { return event.EventType == "session.status_running" }) {
 		t.Fatalf("accept answer: %+v, %v", changes.Events, err)

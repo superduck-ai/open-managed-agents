@@ -37,7 +37,10 @@ var toolSpanPrefixes = []string{"oma.tool_use ", "oma.mcp_tool_use "}
 var metadataAttributes = map[string]bool{
 	"gen_ai.operation.name": true, "gen_ai.agent.id": true, "gen_ai.agent.name": true, "gen_ai.agent.description": true,
 	"gen_ai.request.model": true, "gen_ai.provider.name": true, "gen_ai.tool.name": true,
-	"oma.session.turn.stop_reason": true, "oma.step": true, "oma.model_request.ttft_ms": true, "oma.mcp.server.name": true,
+	"gen_ai.usage.input_tokens": true, "gen_ai.usage.output_tokens": true,
+	"gen_ai.usage.cache_read.input_tokens": true, "gen_ai.usage.cache_creation.input_tokens": true,
+	"gen_ai.usage.reasoning.output_tokens": true,
+	"oma.session.turn.stop_reason":         true, "oma.step": true, "oma.model_request.ttft_ms": true, "oma.mcp.server.name": true,
 	"oma.tool.evaluated_permission": true, "error.type": true,
 }
 

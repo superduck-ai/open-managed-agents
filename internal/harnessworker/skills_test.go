@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill/toolskill"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -68,13 +70,53 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 	defer server.Close()
 
 	worker := &Worker{apiURL: server.URL, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	pipeline, err := worker.stepPipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-1"}},
 		CodeSession: db.CodeSession{ExternalID: "cse_1"},
 	}
 
+	runSkillPreStep := func(
+		session db.Session,
+		c db.HarnessTurnClaim,
+		history []cloudharness.Message,
+		summaryUpTo *int64,
+		inputs []cloudharness.StepInput,
+	) ([]cloudharness.InjectedMessage, error) {
+		scopeCtx := withStepScope(t.Context(), stepScope{
+			session:     session,
+			claim:       c,
+			token:       "tok",
+			model:       modelConfig{id: "test", prompt: "Base."},
+			summaryUpTo: summaryUpTo,
+		})
+		prompt, err := pipeline.AssemblePrompt(scopeCtx, cloudharness.PromptAssembleInput{ThreadID: "t", ModelID: "test"})
+		if err != nil {
+			return nil, err
+		}
+		decision, err := pipeline.RunPreStep(scopeCtx, cloudharness.PreStepRequest{
+			ThreadID: "t",
+			Inputs:   inputs,
+			History:  history,
+			Prompt:   prompt,
+		})
+		if err != nil {
+			return nil, err
+		}
+		var out []cloudharness.InjectedMessage
+		for _, item := range decision.InjectedMessages {
+			if item.Message.Source != nil && (item.Message.Source.Kind == cloudharness.MessageSourceSkillCatalog || item.Message.Source.Kind == cloudharness.MessageSourceSkillInvocation) {
+				out = append(out, item)
+			}
+		}
+		return out, nil
+	}
+
 	emptySession := db.Session{AgentSnapshot: json.RawMessage(`{"skills":[]}`)}
-	injected, err := worker.prepareSkillInjections(t.Context(), emptySession, claim, "tok", nil, nil, nil)
+	injected, err := runSkillPreStep(emptySession, claim, nil, nil, nil)
 	if err != nil || len(injected) != 0 || skillRequests.Load() != 0 {
 		t.Fatalf("empty skill session triggered discovery: %+v, %v, reqs=%d", injected, err, skillRequests.Load())
 	}
@@ -86,21 +128,23 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 	}}
 
 	failCatalog.Store(true)
-	incomplete, err := worker.prepareSkillInjections(t.Context(), session, claim, "tok", nil, nil, userInput)
-	if err != nil || len(incomplete) != 1 || incomplete[0].Source == nil || !incomplete[0].Source.Incomplete || incomplete[0].Source.Update {
+	incomplete, err := runSkillPreStep(session, claim, nil, nil, userInput)
+	if err != nil || len(incomplete) != 1 || incomplete[0].Message.Source == nil || !incomplete[0].Message.Source.Incomplete || incomplete[0].Message.Source.Update || incomplete[0].Message.Source.Form != toolskill.CatalogForm {
 		t.Fatalf("failed discovery did not publish incomplete catalog: %+v, %v", incomplete, err)
 	}
 
 	failCatalog.Store(false)
-	historyWithIncomplete := []cloudharness.Message{
-		cloudharness.UserMessage{Text: incomplete[0].Text, Source: incomplete[0].Source},
-	}
-	recovered, err := worker.prepareSkillInjections(t.Context(), session, claim, "tok", historyWithIncomplete, nil, userInput)
+	beforeRecoveryReqs := skillRequests.Load()
+	historyWithIncomplete := []cloudharness.Message{incomplete[0].Message}
+	recovered, err := runSkillPreStep(session, claim, historyWithIncomplete, nil, userInput)
 	if err != nil || len(recovered) != 2 {
 		t.Fatalf("expected updated catalog + manual invocation, got %+v, %v", recovered, err)
 	}
-	catalogMsg, invokeMsg := recovered[0], recovered[1]
-	if catalogMsg.Source.Kind != cloudharness.MessageSourceSkillCatalog || !catalogMsg.Source.Update || catalogMsg.Source.Incomplete {
+	if reqDelta := skillRequests.Load() - beforeRecoveryReqs; reqDelta != 2 {
+		t.Fatalf("expected 2 skill HTTP requests (1 catalog + 1 user-invocable gesture body), got %d", reqDelta)
+	}
+	catalogMsg, invokeMsg := recovered[0].Message, recovered[1].Message
+	if catalogMsg.Source.Kind != cloudharness.MessageSourceSkillCatalog || catalogMsg.Source.Form != toolskill.CatalogForm || !catalogMsg.Source.Update || catalogMsg.Source.Incomplete {
 		t.Fatalf("unexpected recovered catalog source: %+v", catalogMsg.Source)
 	}
 	if !strings.Contains(catalogMsg.Text, "- `pdf`: Read PDF documents") ||
@@ -108,33 +152,57 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 		strings.Contains(catalogMsg.Text, "manual") {
 		t.Fatalf("unexpected catalog entries:\n%s", catalogMsg.Text)
 	}
-	if invokeMsg.Source.Kind != cloudharness.MessageSourceSkillInvocation || invokeMsg.Source.Name != "manual" ||
+	if invokeMsg.Source.Kind != cloudharness.MessageSourceSkillInvocation || invokeMsg.Source.Form != skill.InvocationForm || invokeMsg.Source.Name != "manual" ||
 		!strings.Contains(invokeMsg.Text, "BODY_FOR_MANUAL") || strings.Contains(invokeMsg.Text, "BODY_FOR_MODEL-ONLY") {
 		t.Fatalf("unexpected explicit skill invocation: %+v", invokeMsg)
 	}
 
-	historyWithCatalog := []cloudharness.Message{
-		cloudharness.UserMessage{Text: catalogMsg.Text, Source: catalogMsg.Source},
+	historyWithCatalog := []cloudharness.Message{catalogMsg}
+	multimodalInput := []cloudharness.StepInput{{
+		Message: cloudharness.InputMessage{
+			GroupID: "t",
+			Content: cloudharness.UserMessage{
+				Blocks: []cloudharness.UserContentBlock{
+					{Type: "image", MediaType: "image/png"},
+					{Type: "text", Text: "Please run /manual"},
+				},
+			},
+		},
+		DedupID: "evt_mm",
+	}}
+	beforeMMReqs := skillRequests.Load()
+	mmInjected, err := runSkillPreStep(session, claim, historyWithCatalog, nil, multimodalInput)
+	if err != nil || len(mmInjected) != 1 || mmInjected[0].Message.Source.Kind != cloudharness.MessageSourceSkillInvocation || mmInjected[0].Message.Source.Name != "manual" {
+		t.Fatalf("expected multimodal gesture invocation, got %+v, %v", mmInjected, err)
 	}
+	if reqDelta := skillRequests.Load() - beforeMMReqs; reqDelta != 1 {
+		t.Fatalf("expected 1 skill HTTP request (0 cached catalog + 1 body), got %d", reqDelta)
+	}
+
 	secondTurnInput := []cloudharness.StepInput{{
 		Message: cloudharness.InputMessage{GroupID: "t", Content: cloudharness.UserMessage{Text: "Continue without gestures"}},
 		DedupID: "evt_2",
 	}}
-	deduped, err := worker.prepareSkillInjections(t.Context(), session, claim, "tok", historyWithCatalog, nil, secondTurnInput)
-	if err != nil || len(deduped) != 0 {
-		t.Fatalf("expected catalog dedup on unchanged history, got %+v, %v", deduped, err)
+	beforeDedupReqs := skillRequests.Load()
+	deduped, err := runSkillPreStep(session, claim, historyWithCatalog, nil, secondTurnInput)
+	if err != nil || len(deduped) != 0 || skillRequests.Load() != beforeDedupReqs {
+		t.Fatalf("expected catalog dedup and cache hit on unchanged history, got %+v, %v, reqDelta=%d", deduped, err, skillRequests.Load()-beforeDedupReqs)
 	}
 
 	summaryUpTo := int64(10)
-	afterCompaction, err := worker.prepareSkillInjections(t.Context(), session, claim, "tok", []cloudharness.Message{
+	beforeCompactReqs := skillRequests.Load()
+	afterCompaction, err := runSkillPreStep(session, claim, []cloudharness.Message{
 		cloudharness.UserMessage{Text: "[Compacted conversation summary]\nsummary"},
 	}, &summaryUpTo, secondTurnInput)
-	if err != nil || len(afterCompaction) != 1 || !afterCompaction[0].Source.Update {
-		t.Fatalf("expected replacement catalog after compaction, got %+v, %v", afterCompaction, err)
+	if err != nil || len(afterCompaction) != 1 || !afterCompaction[0].Message.Source.Update || skillRequests.Load() != beforeCompactReqs {
+		t.Fatalf("expected replacement catalog from cache after compaction, got %+v, %v, reqDelta=%d", afterCompaction, err, skillRequests.Load()-beforeCompactReqs)
 	}
 
 	subagentClaim := claim
-	subagentClaim.Subagent = &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"child","skills":[{"type":"custom","skill_id":"skill_pdf"}]}`)}
+	subagentClaim.Subagent = &db.SessionThread{
+		ExternalID:    "thr_child",
+		AgentSnapshot: json.RawMessage(`{"name":"child","skills":[{"type":"custom","skill_id":"skill_pdf"}]}`),
+	}
 	subagentWithParentCatalog := []cloudharness.Message{
 		cloudharness.UserMessage{
 			Text: "parent catalog",
@@ -144,9 +212,18 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 			},
 		},
 	}
-	subagentInjected, err := worker.prepareSkillInjections(t.Context(), session, subagentClaim, "tok", subagentWithParentCatalog, nil, userInput)
-	if err != nil || len(subagentInjected) != 1 || subagentInjected[0].Source.Kind != cloudharness.MessageSourceSkillCatalog || !subagentInjected[0].Source.Update {
+	beforeSubagentReqs := skillRequests.Load()
+	subagentInjected, err := runSkillPreStep(session, subagentClaim, subagentWithParentCatalog, nil, userInput)
+	if err != nil || len(subagentInjected) != 1 || subagentInjected[0].Message.Source.Kind != cloudharness.MessageSourceSkillCatalog || !subagentInjected[0].Message.Source.Update {
 		t.Fatalf("expected replacement catalog without user gesture on subagent, got %+v, %v", subagentInjected, err)
+	}
+	if reqDelta := skillRequests.Load() - beforeSubagentReqs; reqDelta != 1 {
+		t.Fatalf("expected isolated subagent catalog fetch (1 req), got %d", reqDelta)
+	}
+	beforeSubagentRepeatReqs := skillRequests.Load()
+	subagentRepeat, err := runSkillPreStep(session, subagentClaim, []cloudharness.Message{subagentInjected[0].Message}, nil, secondTurnInput)
+	if err != nil || len(subagentRepeat) != 0 || skillRequests.Load() != beforeSubagentRepeatReqs {
+		t.Fatalf("expected subagent catalog cache hit on repeat step, got %+v, %v, reqDelta=%d", subagentRepeat, err, skillRequests.Load()-beforeSubagentRepeatReqs)
 	}
 }
 
@@ -182,6 +259,7 @@ func TestRunModelStreamForwardsInjectedSkillMessages(t *testing.T) {
 		Text: "<system-reminder>\n<available_skills>\n- `pdf`: Read PDF\n</available_skills>\n</system-reminder>",
 		Source: &cloudharness.UserMessageSource{
 			Kind:    cloudharness.MessageSourceSkillCatalog,
+			Form:    toolskill.CatalogForm,
 			Entries: []cloudharness.SkillCatalogEntry{{Name: "pdf", Description: "Read PDF"}},
 		},
 	}}

@@ -3,6 +3,7 @@ package sessioncontract
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"slices"
 	"strings"
 
@@ -10,10 +11,12 @@ import (
 )
 
 const CloudHarnessRuntime = "cloud_harness"
+const BrainRuntime = "oma_brain_dsh"
 const HarnessInputMaxBytes = 512 << 10
 const HarnessImageInputMaxBytes = 4 << 20
 const HarnessToolResultMaxBytes = 64 << 10
 const HarnessToolMediaMaxBytes = 5 << 20
+const HarnessMaxSubagentThreads = 25
 
 const HarnessAskUserQuestion = "AskUserQuestion"
 const HarnessSkillTool = "skill"
@@ -82,15 +85,25 @@ func (u HarnessUserInput) HasImages() bool {
 }
 
 type HarnessChoiceOption struct {
-	Label string `json:"label"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
 }
 
 type HarnessChoiceQuestion struct {
 	ID                   string                `json:"id"`
+	Header               string                `json:"header,omitempty"`
 	AlternateMultiSelect bool                  `json:"multi_select"`
 	Question             string                `json:"question"`
-	Options              []HarnessChoiceOption `json:"options"`
+	Options              []HarnessChoiceOption `json:"options,omitempty"`
 	MultiSelect          bool                  `json:"multiSelect"`
+}
+
+func (q HarnessChoiceQuestion) IsMultiSelect() bool {
+	return q.MultiSelect || q.AlternateMultiSelect
+}
+
+type HarnessChoiceQuestionnaire struct {
+	Questions []HarnessChoiceQuestion
 }
 
 type HarnessChoiceResponse struct {
@@ -99,32 +112,38 @@ type HarnessChoiceResponse struct {
 	Text   string `json:"-"`
 }
 
-func ParseHarnessChoiceQuestion(payload json.RawMessage) (HarnessChoiceQuestion, error) {
+func ParseHarnessChoiceQuestionnaire(payload json.RawMessage) (HarnessChoiceQuestionnaire, error) {
 	var input struct {
 		Questions []HarnessChoiceQuestion `json:"questions"`
 	}
 	if err := json.Unmarshal(payload, &input); err != nil {
-		return HarnessChoiceQuestion{}, err
+		return HarnessChoiceQuestionnaire{}, err
 	}
-	if len(input.Questions) != 1 {
-		return HarnessChoiceQuestion{}, errors.New("cloud harness requires one question")
+	if len(input.Questions) == 0 {
+		return HarnessChoiceQuestionnaire{}, errors.New("cloud harness requires at least one question")
 	}
-	question := input.Questions[0]
-	if strings.TrimSpace(question.ID) == "" || strings.TrimSpace(question.Question) == "" || question.MultiSelect || question.AlternateMultiSelect || len(question.Options) < 2 || len(question.Options) > 4 {
-		return HarnessChoiceQuestion{}, errors.New("cloud harness requires a single-select question with two to four options")
-	}
-	labels := make(map[string]struct{}, len(question.Options))
-	for _, option := range question.Options {
-		label := strings.TrimSpace(option.Label)
-		if label == "" {
-			return HarnessChoiceQuestion{}, errors.New("question options must have labels")
+	questionIDs := make(map[string]struct{}, len(input.Questions))
+	for _, question := range input.Questions {
+		if strings.TrimSpace(question.ID) == "" || strings.TrimSpace(question.Question) == "" {
+			return HarnessChoiceQuestionnaire{}, errors.New("questions require non-empty ids and text")
 		}
-		if _, duplicate := labels[label]; duplicate {
-			return HarnessChoiceQuestion{}, errors.New("question options must be distinct")
+		if _, duplicate := questionIDs[question.ID]; duplicate {
+			return HarnessChoiceQuestionnaire{}, errors.New("question ids must be unique")
 		}
-		labels[label] = struct{}{}
+		questionIDs[question.ID] = struct{}{}
+		labels := make(map[string]struct{}, len(question.Options))
+		for _, option := range question.Options {
+			label := strings.TrimSpace(option.Label)
+			if label == "" {
+				return HarnessChoiceQuestionnaire{}, errors.New("question options must have labels")
+			}
+			if _, duplicate := labels[label]; duplicate {
+				return HarnessChoiceQuestionnaire{}, errors.New("question options must be distinct")
+			}
+			labels[label] = struct{}{}
+		}
 	}
-	return question, nil
+	return HarnessChoiceQuestionnaire{Questions: input.Questions}, nil
 }
 
 func ParseHarnessChoiceResponse(payload json.RawMessage) (HarnessChoiceResponse, error) {
@@ -231,30 +250,88 @@ func harnessInputText(payload json.RawMessage, allowEmpty bool) (string, error) 
 	return text.String(), nil
 }
 
-func (q HarnessChoiceQuestion) Accepts(response HarnessChoiceResponse) bool {
+type harnessChoiceAnswer struct {
+	ID       string   `json:"id"`
+	Selected []string `json:"selected"`
+	Custom   string   `json:"custom"`
+}
+
+type harnessChoiceAnswerForm struct {
+	Answers []harnessChoiceAnswer `json:"answers"`
+}
+
+func decodeHarnessChoiceAnswerForm(text string) (harnessChoiceAnswerForm, bool, bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "{") {
+		return harnessChoiceAnswerForm{}, false, false
+	}
+	var form harnessChoiceAnswerForm
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&form); err != nil || form.Answers == nil {
+		return harnessChoiceAnswerForm{}, true, false
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return harnessChoiceAnswerForm{}, true, false
+	}
+	return form, true, true
+}
+
+func (q HarnessChoiceQuestion) acceptsAnswer(answer harnessChoiceAnswer) bool {
+	if answer.Selected == nil {
+		return false
+	}
+	seen := make(map[string]struct{}, len(answer.Selected))
+	for _, label := range answer.Selected {
+		if _, duplicate := seen[label]; duplicate {
+			return false
+		}
+		if !slices.ContainsFunc(q.Options, func(option HarnessChoiceOption) bool { return option.Label == label }) {
+			return false
+		}
+		seen[label] = struct{}{}
+	}
+	if !q.IsMultiSelect() {
+		if len(answer.Selected) > 1 {
+			return false
+		}
+		if len(answer.Selected) > 0 && strings.TrimSpace(answer.Custom) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (q HarnessChoiceQuestionnaire) acceptsForm(form harnessChoiceAnswerForm) bool {
+	if len(form.Answers) != len(q.Questions) {
+		return false
+	}
+	byID := make(map[string]harnessChoiceAnswer, len(form.Answers))
+	for _, answer := range form.Answers {
+		if _, duplicate := byID[answer.ID]; duplicate {
+			return false
+		}
+		byID[answer.ID] = answer
+	}
+	for _, question := range q.Questions {
+		answer, found := byID[question.ID]
+		if !found || !question.acceptsAnswer(answer) {
+			return false
+		}
+	}
+	return true
+}
+
+func (q HarnessChoiceQuestionnaire) Accepts(response HarnessChoiceResponse) bool {
 	if response.Failed {
 		return true
 	}
-	label := response.Text
-	var form struct {
-		Answers []struct {
-			ID       string   `json:"id"`
-			Selected []string `json:"selected"`
-			Custom   string   `json:"custom"`
-		} `json:"answers"`
+	form, isObject, valid := decodeHarnessChoiceAnswerForm(response.Text)
+	if isObject {
+		return valid && q.acceptsForm(form)
 	}
-	if err := json.Unmarshal([]byte(label), &form); err == nil && len(form.Answers) == 1 {
-		answer := form.Answers[0]
-		if answer.ID != q.ID {
-			return false
-		}
-		if strings.TrimSpace(answer.Custom) != "" {
-			return len(answer.Selected) == 0
-		}
-		if len(answer.Selected) != 1 {
-			return false
-		}
-		label = answer.Selected[0]
+	if len(q.Questions) != 1 || q.Questions[0].IsMultiSelect() {
+		return false
 	}
-	return slices.ContainsFunc(q.Options, func(option HarnessChoiceOption) bool { return option.Label == label })
+	return slices.ContainsFunc(q.Questions[0].Options, func(option HarnessChoiceOption) bool { return option.Label == response.Text })
 }

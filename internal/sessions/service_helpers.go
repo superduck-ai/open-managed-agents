@@ -577,6 +577,7 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 		CreatedAt:          httpapi.FormatTime(session.CreatedAt),
 		DeploymentID:       session.DeploymentID,
 		EnvironmentID:      session.EnvironmentExternalID,
+		ExecutionRuntime:   session.ExecutionRuntime,
 		Metadata:           httpapi.RawOr(session.Metadata, `{}`),
 		OutcomeEvaluations: httpapi.RawOr(session.OutcomeEvaluations, `[]`),
 		Resources:          resourcesToResponses(resources),

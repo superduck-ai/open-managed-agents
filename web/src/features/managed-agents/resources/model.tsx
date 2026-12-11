@@ -342,6 +342,7 @@ export function initialFormValues(
     description: entityDescription(entity),
     agentId: entity ? entityAgentId(entity) : '',
     environmentId: entity && 'environment_id' in entity ? entity.environment_id : '',
+    executionRuntime: entity?.type === 'session' ? (entity.execution_runtime ?? '') : '',
     initialMessage: entity ? entityInitialMessage(entity) : '',
     triggerType: entity ? entityTriggerType(entity) : section === 'deployments' ? 'manual' : '',
     cronExpression: entity ? entityCronExpression(entity) : '0 9 * * 1-5',

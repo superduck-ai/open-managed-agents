@@ -10,12 +10,32 @@ import (
 
 func TestHarnessCreateTurnAndOrderBindings(t *testing.T) {
 	ref := HarnessTurnRef{UUID: "input", OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session", ThreadUUID: "thread"}
-	create := buildCloudHarnessMapperCreateForInput(yourbatis.DialectPostgres, ref)
+	trace := HarnessTraceAnchor{
+		TraceID:          "4bf92f3577b34da6a3ce929d0e0e4736",
+		TurnSpanID:       "00f067aa0ba902b7",
+		ParentSpanID:     "11f067aa0ba902b7",
+		TraceState:       "vendor=1",
+		Sampled:          true,
+		TurnStartedAt:    1000,
+		SegmentStartedAt: 1000,
+	}
+	create := buildCloudHarnessMapperCreateForInput(yourbatis.DialectPostgres, harnessCreateTurnParams{Ref: ref, Trace: trace})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperCreateForInputStatement, bound: create,
 		wantID: "CloudHarnessMapper.CreateForInput", wantKind: yourbatis.StatementInsert,
-		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},
-		wantSQLFragments:  []string{"INSERT INTO harness_thread_state", "FROM harness_turns", "thread_uuid = $2", "turn_uuid = $3", "state = 'queued'", "ON CONFLICT (session_uuid, thread_uuid)", "'turn_number'", "COALESCE(CAST(t.execution->>'turn_number' AS integer), 0) + 1", "AS turn_number", "RETURNING execution_input_uuid AS uuid, session_uuid, thread_uuid"},
+		wantArgumentNames: []string{
+			"params.Trace.TraceID", "params.Trace.TurnSpanID", "params.Trace.ParentSpanID", "params.Trace.TraceState", "params.Trace.Sampled", "params.Trace.TurnStartedAt", "params.Trace.SegmentStartedAt",
+			"params.Trace.TraceID", "params.Trace.TurnSpanID", "params.Trace.ParentSpanID", "params.Trace.TraceState", "params.Trace.Sampled", "params.Trace.TurnStartedAt", "params.Trace.SegmentStartedAt",
+			"params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID",
+		},
+		wantSQLFragments: []string{"INSERT INTO harness_thread_state", "FROM harness_turns", "thread_uuid = $16", "turn_uuid = $17", "state = 'queued'", "ON CONFLICT (session_uuid, thread_uuid)", "'turn_number'", "COALESCE(CAST(t.execution->>'turn_number' AS integer), 0) + 1", "AS turn_number", "RETURNING execution_input_uuid AS uuid, session_uuid, thread_uuid"},
+	})
+	updateSeg := buildCloudHarnessMapperUpdateTurnTraceSegment(yourbatis.DialectPostgres, ref, "22f067aa0ba902b7", 2000)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperUpdateTurnTraceSegmentStatement, bound: updateSeg,
+		wantID: "CloudHarnessMapper.UpdateTurnTraceSegment", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"turnSpanID", "segmentStartedAt", "ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},
+		wantSQLFragments:  []string{"UPDATE harness_thread_state", "turn_span_id", "segment_started_at"},
 	})
 	current := buildCloudHarnessMapperLockCurrentTurn(yourbatis.DialectPostgres, ref)
 	assertMapperBuilderContract(t, mapperBuilderContract{
@@ -24,7 +44,12 @@ func TestHarnessCreateTurnAndOrderBindings(t *testing.T) {
 		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID"},
 		wantSQLFragments:  []string{"session_uuid = $1", "thread_uuid = $2", "execution_input_uuid IS NOT NULL", "FOR UPDATE"},
 	})
-	if !reflect.DeepEqual(create.Values(), []any{"session", "thread", "input"}) || !reflect.DeepEqual(current.Values(), []any{"session", "thread"}) {
+	wantCreate := []any{
+		trace.TraceID, trace.TurnSpanID, trace.ParentSpanID, trace.TraceState, trace.Sampled, trace.TurnStartedAt, trace.SegmentStartedAt,
+		trace.TraceID, trace.TurnSpanID, trace.ParentSpanID, trace.TraceState, trace.Sampled, trace.TurnStartedAt, trace.SegmentStartedAt,
+		"session", "thread", "input",
+	}
+	if !reflect.DeepEqual(create.Values(), wantCreate) || !reflect.DeepEqual(current.Values(), []any{"session", "thread"}) {
 		t.Fatal("input scope parameters are out of order")
 	}
 }
@@ -341,19 +366,19 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         cloudHarnessMapperMarkToolExecutionPublishedStatement,
-		bound:             buildCloudHarnessMapperMarkToolExecutionPublished(yourbatis.DialectPostgres, ref, "tool"),
+		bound:             buildCloudHarnessMapperMarkToolExecutionPublished(yourbatis.DialectPostgres, ref, "tool", 1),
 		wantID:            "CloudHarnessMapper.MarkToolExecutionPublished",
 		wantKind:          yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID"},
-		wantSQLFragments:  []string{"SET published_at = NOW()", "published_at IS NULL"},
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID", "dispatchAttempt"},
+		wantSQLFragments:  []string{"SET published_at = NOW()", "dispatch_state = 'queued'", "dispatch_attempt = $5", "published_at IS NULL"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         cloudHarnessMapperMarkToolExecutionDispatchedStatement,
-		bound:             buildCloudHarnessMapperMarkToolExecutionDispatched(yourbatis.DialectPostgres, ref, "tool", "call"),
+		bound:             buildCloudHarnessMapperMarkToolExecutionDispatched(yourbatis.DialectPostgres, ref, "tool", 1, "call"),
 		wantID:            "CloudHarnessMapper.MarkToolExecutionDispatched",
 		wantKind:          yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"sandboxCallUUID", "ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID"},
-		wantSQLFragments:  []string{"SET dispatch_state = 'dispatched'", "sandbox_call_uuid = $1", "dispatch_state = 'queued'"},
+		wantArgumentNames: []string{"sandboxCallUUID", "ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID", "dispatchAttempt"},
+		wantSQLFragments:  []string{"SET dispatch_state = 'dispatched'", "sandbox_call_uuid = $1", "dispatch_state = 'queued'", "dispatch_attempt = $6"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         cloudHarnessMapperCancelTurnToolExecutionsStatement,
@@ -361,7 +386,7 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 		wantID:            "CloudHarnessMapper.CancelTurnToolExecutions",
 		wantKind:          yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},
-		wantSQLFragments:  []string{"SET dispatch_state = 'cancelled'", "dispatch_state IN ('pending_approval', 'queued', 'dispatched')"},
+		wantSQLFragments:  []string{"SET dispatch_state = 'cancelled'", "dispatch_state IN ('pending_approval', 'queued', 'waiting_sandbox', 'dispatched')"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperAdvanceRunningToolsStatement,
@@ -388,5 +413,28 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"limit"},
 		wantSQLFragments:  []string{"tc.pool = 'sandbox'", "tc.dispatch_state = 'dispatched'", "tc.result_text IS NULL", "LIMIT $1"},
+	})
+	lease := HarnessTurnLease{Ref: ref, CodeSessionUUID: "code", Epoch: 12}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperSaveLLMRetryStatement,
+		bound: buildCloudHarnessMapperSaveLLMRetry(yourbatis.DialectPostgres, harnessLLMRetryParams{
+			Lease:     lease,
+			RetryJSON: `{"retry_id":"rid-1","retry":1}`,
+		}),
+		wantID:            "CloudHarnessMapper.SaveLLMRetry",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.RetryJSON", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSQLFragments:  []string{"UPDATE harness_thread_state", "'llm_retry', CAST($1 AS jsonb)", "execution->>'state' = 'running'"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperDeferModelRetryStatement,
+		bound: buildCloudHarnessMapperDeferModelRetry(yourbatis.DialectPostgres, harnessLLMRetryParams{
+			Lease:     lease,
+			RetryJSON: `{"retry_id":"rid-1","retry":1}`,
+		}),
+		wantID:            "CloudHarnessMapper.DeferModelRetry",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.RetryJSON", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSQLFragments:  []string{"'state', 'pending'", "'lease_until', NULL", "'llm_retry', CAST($1 AS jsonb)"},
 	})
 }

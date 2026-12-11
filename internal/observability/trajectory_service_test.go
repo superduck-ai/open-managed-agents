@@ -14,6 +14,7 @@ var segmentBase = time.Date(2026, 10, 20, 0, 0, 0, 0, time.UTC)
 
 type fakeStore struct {
 	sessions     map[string]bool
+	runtimes     map[string]string
 	sessionErr   error
 	agentErr     error
 	threads      map[string]db.SessionThread
@@ -35,7 +36,7 @@ func (s *fakeStore) GetSession(_ context.Context, workspaceUUID, sessionID strin
 	if s.sessionErr != nil {
 		return db.Session{}, false, s.sessionErr
 	}
-	return db.Session{ExternalID: sessionID, WorkspaceUUID: workspaceUUID}, s.sessions[sessionID], nil
+	return db.Session{ExternalID: sessionID, WorkspaceUUID: workspaceUUID, ExecutionRuntime: s.runtimes[sessionID]}, s.sessions[sessionID], nil
 }
 
 func (s *fakeStore) GetAgent(context.Context, string, string) (db.Agent, error) {

@@ -28,12 +28,21 @@ type CompactionSummary struct {
 	UpToOrder int64  `json:"up_to_order"`
 }
 
+type UserChoiceQuestion struct {
+	ID          string   `json:"id"`
+	Header      string   `json:"header,omitempty"`
+	Question    string   `json:"question"`
+	Options     []string `json:"options,omitempty"`
+	MultiSelect bool     `json:"multi_select,omitempty"`
+}
+
 type UserChoice struct {
-	ID          ChoiceID `json:"id"`
-	Prompt      string   `json:"prompt"`
-	Choices     []string `json:"choices"`
-	Default     uint     `json:"default"`
-	ResponseURL string   `json:"response_url"`
+	ID          ChoiceID             `json:"id"`
+	Prompt      string               `json:"prompt"`
+	Choices     []string             `json:"choices,omitempty"`
+	Default     uint                 `json:"default"`
+	ResponseURL string               `json:"response_url"`
+	Questions   []UserChoiceQuestion `json:"questions,omitempty"`
 }
 
 type InputSender interface {

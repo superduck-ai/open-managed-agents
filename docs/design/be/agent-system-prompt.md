@@ -23,7 +23,7 @@ flowchart TB
 
 DSH 只注册一个 `complete: true` 的 section，各层在 `oma-brain-dsh/src/prompt/assemble.ts` 中按上表顺序用空行拼接。`dsh-system-prompt` 会把所有 section 拼成单一字符串，模型请求也以单个 `system` 字符串发送，因此缓存只能依赖前缀匹配：会话级数据必须位于 L3 之后，不能插入平台规则中间。
 
-Cloud Harness 的 Worker 经 `codesessions.HarnessModelPromptConfiguration` 将 L0（Go `text/template`，模板编译进二进制，进程启动时解析，文案在 `internal/codesessions/templates/harness_system.md.tpl` 维护）、L1（Code Session 的 `append_system_prompt`）、L3（主线程使用 `system_prompt`，缺失时使用 `custom_system_prompt`；子线程使用固定的子 Agent 快照，inline 子线程可省略 specialist 指令，均不做变量插值）与 L4（工作目录与 Memory 目录）拆分为 4 个独立层，通过 `internal/cloudharness/ext/systemprompt` 按中心化稀疏顺序（`oma:platform` -> `oma:environment` -> `oma:instructions` -> `oma:session`）在 `PromptAssembler` 中以空行拼接（与单串 `HarnessModelConfiguration` 逐字节一致）。Fantasy 将渲染结果作为一个 system 文本块发送。
+Cloud Harness 的 Worker 经 `codesessions.HarnessModelPromptConfiguration` 将 L0（Go `text/template`，模板编译进二进制，进程启动时解析，文案在 `internal/codesessions/templates/harness_system.md.tpl` 维护）、L1（Code Session 的 `append_system_prompt`）、L3（主线程使用 `system_prompt`，缺失时使用 `custom_system_prompt`；子线程使用固定的子 Agent 快照，inline 子线程可省略 specialist 指令，均不做变量插值）与 L4（工作目录与 Memory 目录）拆分为 4 个独立层，通过 `internal/cloudharness/ext/systemprompt` 按中心化稀疏顺序（`oma:platform` -> `oma:environment` -> 工具指导 `tool:subagent` -> `oma:instructions` -> `oma:session`）在 `PromptAssembler` 中以空行拼接。其中根线程启用委派时的 `## Delegating to subagents` 段落已从 L0 模板迁出至 `internal/cloudharness/ext/subagent/tooldelegation` 的 `ToolDefinition.Guidance`（`OrderToolGuidance = 3000`），仅当 `subagent` 工具在当前 `ToolStep` 可见时自动并入，子线程或禁用委派时自动消失；禁用委派时的 `## Subagents disabled` 仍保留在 L0。Fantasy 将渲染结果作为一个 system 文本块发送。
 
 ## Skill 目录与加载
 

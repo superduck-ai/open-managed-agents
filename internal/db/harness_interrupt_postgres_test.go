@@ -15,6 +15,15 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
+func harnessControlMatches(got, want HarnessControlSignal) bool {
+	return got.Action == want.Action &&
+		got.Reason == want.Reason &&
+		got.SessionUUID == want.SessionUUID &&
+		got.ThreadUUID == want.ThreadUUID &&
+		got.TurnUUID == want.TurnUUID &&
+		got.RootTurnUUID == want.RootTurnUUID
+}
+
 func TestHarnessInterruptFirstQueuedInputPostgres(t *testing.T) {
 	ctx, _, store, first := newHarnessControlInput(t)
 	second := appendHarnessTestInput(t, store, first.SessionUUID, harnessControlSessionID, "sevt_harness_queued_second")
@@ -77,7 +86,7 @@ func TestHarnessInterruptSubagentResumesParentPostgres(t *testing.T) {
 		ThreadUUID:  child.Subagent.UUID,
 		TurnUUID:    child.Lease.Ref.UUID,
 	}
-	if len(changes.HarnessControlSignals) != 1 || changes.HarnessControlSignals[0] != wantChildSignal {
+	if len(changes.HarnessControlSignals) != 1 || !harnessControlMatches(changes.HarnessControlSignals[0], wantChildSignal) {
 		t.Fatalf("child interrupt control signals = %+v, want [%+v]", changes.HarnessControlSignals, wantChildSignal)
 	}
 	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", child.Subagent.ExternalID)
@@ -142,7 +151,7 @@ func TestHarnessSessionStopCancelsChildSandboxToolPostgres(t *testing.T) {
 		SessionUUID:  ref.SessionUUID,
 		RootTurnUUID: ref.UUID,
 	}
-	if len(changes.HarnessControlSignals) != 1 || changes.HarnessControlSignals[0] != wantPrimarySignal {
+	if len(changes.HarnessControlSignals) != 1 || !harnessControlMatches(changes.HarnessControlSignals[0], wantPrimarySignal) {
 		t.Fatalf("primary interrupt control signals = %+v, want [%+v]", changes.HarnessControlSignals, wantPrimarySignal)
 	}
 	requireInterruptEndTurn(t, changes.Events, "session.status_idle", "")
@@ -270,7 +279,7 @@ func TestHarnessInterruptAndMessageBatchSteeringPostgres(t *testing.T) {
 		SessionUUID:  ref.SessionUUID,
 		RootTurnUUID: ref.UUID,
 	}
-	if len(changes.HarnessControlSignals) != 1 || changes.HarnessControlSignals[0] != wantSignal {
+	if len(changes.HarnessControlSignals) != 1 || !harnessControlMatches(changes.HarnessControlSignals[0], wantSignal) {
 		t.Fatalf("steering control signals = %+v, want [%+v]", changes.HarnessControlSignals, wantSignal)
 	}
 	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessInterrupted {

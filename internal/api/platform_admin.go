@@ -23,7 +23,7 @@ func (s *Server) registerPlatformAccountRoutes(router chi.Router) {
 			access = platformadmin.Permissions(err == nil)
 		}
 		return platformapi.PlatformAccess{Role: access.Role, Permissions: access.Permissions}, nil
-	})
+	}, platformapi.WithBootstrapCloudHarness(s.cfg.EnvironmentRunner.CloudHarness))
 }
 
 func (s *Server) registerPlatformAdminRoutes(router chi.Router) {

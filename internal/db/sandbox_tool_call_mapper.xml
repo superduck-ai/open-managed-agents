@@ -66,13 +66,14 @@
  <select id="LockSandbox" result="optional" resultType="string">
  SELECT cs.uuid AS uuid FROM code_sessions cs
  JOIN sessions s ON s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid AND s.workspace_uuid = cs.workspace_uuid
- JOIN environment_work work ON work.session_uuid = s.uuid AND work.organization_uuid = cs.organization_uuid AND work.workspace_uuid = cs.workspace_uuid AND work.environment_uuid = cs.environment_uuid AND work.state = 'active' AND work.deleted_at IS NULL
- JOIN environment_sandboxes sandbox ON sandbox.work_uuid = work.uuid AND sandbox.organization_uuid = cs.organization_uuid AND sandbox.workspace_uuid = cs.workspace_uuid AND sandbox.environment_uuid = cs.environment_uuid
+ JOIN environment_sandboxes sandbox ON sandbox.organization_uuid = cs.organization_uuid AND sandbox.workspace_uuid = cs.workspace_uuid AND sandbox.environment_uuid = cs.environment_uuid
+ LEFT JOIN environment_work work ON work.uuid = sandbox.work_uuid AND work.session_uuid = s.uuid AND work.organization_uuid = cs.organization_uuid AND work.workspace_uuid = cs.workspace_uuid AND work.environment_uuid = cs.environment_uuid AND work.state = 'active' AND work.deleted_at IS NULL
  WHERE cs.organization_uuid = #{scope.OrganizationUUID} AND cs.workspace_uuid = #{scope.WorkspaceUUID}
  AND cs.external_id = #{scope.CodeSessionID} AND sandbox.uuid = #{scope.SandboxUUID}
  AND cs.status = 'active' AND cs.deleted_at IS NULL AND s.deleted_at IS NULL AND s.status &lt;&gt; 'terminated'
  AND sandbox.state = 'running' AND sandbox.provider_sandbox_id IS NOT NULL
- FOR SHARE OF work, sandbox
+ AND ((sandbox.work_uuid IS NULL AND sandbox.code_session_uuid = cs.uuid AND s.execution_runtime = 'cloud_harness') OR (sandbox.work_uuid IS NOT NULL AND work.uuid IS NOT NULL))
+ FOR SHARE OF sandbox
  </select>
  <select id="Find" result="optional" resultType="sandboxToolCallRow">
  SELECT <include refid="columns"/> FROM sandbox_tool_calls

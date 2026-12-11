@@ -479,6 +479,9 @@ func (d *DB) ArchiveSession(ctx context.Context, workspaceUUID string, externalI
 		if err := NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, removal.Session.OrganizationUUID, workspaceUUID, removal.Session.UUID); err != nil {
 			return err
 		}
+		if err := NewHarnessSandboxProvisionMapper(executor).CancelActiveBySession(ctx, removal.Session.UUID); err != nil {
+			return err
+		}
 		return d.retireSessionWorkersTx(ctx, executor, &removal)
 	})
 	return removal, changed && err == nil, err
@@ -516,6 +519,9 @@ func (d *DB) DeleteSession(ctx context.Context, workspaceUUID string, externalID
 			return txErr
 		}
 		if txErr = NewSandboxLifecycleMapper(executor).BeginRemovalStop(ctx, session.OrganizationUUID, workspaceUUID, session.UUID); txErr != nil {
+			return txErr
+		}
+		if txErr = NewHarnessSandboxProvisionMapper(executor).CancelActiveBySession(ctx, session.UUID); txErr != nil {
 			return txErr
 		}
 		if _, txErr = workMapper.StopForDeletedSession(ctx, workspaceUUID, session.EnvironmentExternalID, session.UUID); txErr != nil {

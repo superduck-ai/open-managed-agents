@@ -15,8 +15,8 @@ func TestSessionPortMapperFindTargetResolvesLatestActiveRuntime(t *testing.T) {
 		wantID:    "SessionPortMapper.FindTarget", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"sessionUUID"},
 		wantSQLFragments: []string{"WHERE s.uuid = $1", "s.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL",
-			"code.organization_uuid = s.organization_uuid", "code.status = 'active'", "work.state = 'active'",
-			"sb.provider_sandbox_id IS NOT NULL", "ORDER BY sb.created_at DESC"},
+			"code.organization_uuid = s.organization_uuid", "code.status = 'active'", "LEFT JOIN environment_work work", "work.state = 'active'",
+			"sb.provider_sandbox_id IS NOT NULL", "sb.work_uuid IS NULL AND sb.session_uuid = s.uuid", "ORDER BY sb.created_at DESC"},
 	})
 }
 

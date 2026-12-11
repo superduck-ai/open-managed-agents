@@ -60,6 +60,19 @@ func TestHarnessToolExecuteStreamPoolFilterAndDedup(t *testing.T) {
 		t.Fatalf("expected 2 deduplicated execute messages (sandbox + mcp), got %d", info.State.Msgs)
 	}
 
+	sandboxReplay := sandboxExec
+	sandboxReplay.DispatchAttempt = 1
+	if err := queue.PublishToolExecute(ctx, sandboxReplay); err != nil {
+		t.Fatal(err)
+	}
+	info, err = stream.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.State.Msgs != 3 {
+		t.Fatalf("expected attempt 1 message to bypass dedup, got msgs=%d", info.State.Msgs)
+	}
+
 	message, err := fetchConsumer(ctx, queue.toolExecuteSandbox, time.Second)
 	if err != nil || message == nil {
 		t.Fatalf("fetch sandbox tool execute: present=%t err=%v", message != nil, err)
@@ -68,7 +81,7 @@ func TestHarnessToolExecuteStreamPoolFilterAndDedup(t *testing.T) {
 	if message.Subject() != wantSubject {
 		t.Fatalf("subject = %q, want %q", message.Subject(), wantSubject)
 	}
-	wantID := toolExecuteMessageID(sandboxExec.ToolUUID)
+	wantID := toolExecuteMessageID(sandboxExec.ToolUUID, sandboxExec.DispatchAttempt)
 	if gotID := message.Headers().Get(jetstream.MsgIDHeader); gotID != wantID {
 		t.Fatalf("message ID = %q, want %q", gotID, wantID)
 	}
@@ -80,6 +93,21 @@ func TestHarnessToolExecuteStreamPoolFilterAndDedup(t *testing.T) {
 		t.Fatalf("decoded execution = %+v, want %+v", decoded.execution(), sandboxExec)
 	}
 	if err := message.DoubleAck(ctx); err != nil {
+		t.Fatal(err)
+	}
+	replayMsg, err := fetchConsumer(ctx, queue.toolExecuteSandbox, time.Second)
+	if err != nil || replayMsg == nil {
+		t.Fatalf("fetch replayed attempt 1 message: present=%t err=%v", replayMsg != nil, err)
+	}
+	wantReplayID := toolExecuteMessageID(sandboxReplay.ToolUUID, sandboxReplay.DispatchAttempt)
+	if gotReplayID := replayMsg.Headers().Get(jetstream.MsgIDHeader); gotReplayID != wantReplayID {
+		t.Fatalf("replay message ID = %q, want %q", gotReplayID, wantReplayID)
+	}
+	replayDecoded, err := decodeToolExecute(replayMsg.Data())
+	if err != nil || replayDecoded.execution().DispatchAttempt != 1 {
+		t.Fatalf("replay decoded attempt = %+v, err=%v", replayDecoded, err)
+	}
+	if err := replayMsg.DoubleAck(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if extra, err := fetchConsumer(ctx, queue.toolExecuteSandbox, 100*time.Millisecond); err != nil || extra != nil {
@@ -142,7 +170,7 @@ func TestHarnessToolExecuteConsumerAckRetryAndTerm(t *testing.T) {
 
 	var attempts atomic.Int32
 	done := make(chan struct{})
-	go queue.ConsumeSandboxToolExecutions(ctx, slog.New(slog.DiscardHandler), func(_ context.Context, got db.HarnessToolExecution) codesessions.HarnessToolEventDecision {
+	go queue.ConsumeSandboxToolExecutions(ctx, 0, slog.New(slog.DiscardHandler), func(_ context.Context, got db.HarnessToolExecution) codesessions.HarnessToolEventDecision {
 		if got.ToolUUID != exec.ToolUUID {
 			return codesessions.HarnessToolEventDecision{}
 		}
@@ -158,13 +186,17 @@ func TestHarnessToolExecuteConsumerAckRetryAndTerm(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("sandbox tool execute consumer did not retry and ack (attempts=%d)", attempts.Load())
 	}
+	waitForToolExecuteStreamEmpty(t, queue)
 	cancel()
+}
 
+func waitForToolExecuteStreamEmpty(t *testing.T, queue *Queue) {
+	t.Helper()
 	stream, err := queue.js.Stream(t.Context(), ToolExecuteStreamName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		info, err := stream.Info(t.Context())
 		if err == nil && info.State.Msgs == 0 {
@@ -177,8 +209,50 @@ func TestHarnessToolExecuteConsumerAckRetryAndTerm(t *testing.T) {
 		t.Fatal(err)
 	}
 	if info.State.Msgs != 0 {
-		t.Fatalf("expected empty execute stream after term + double ack, got msgs=%d", info.State.Msgs)
+		t.Fatalf("expected empty execute stream, got msgs=%d", info.State.Msgs)
 	}
+}
+
+func TestMCPToolExecuteConsumerUnaffectedBySandboxSettings(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	queue := harnessTestQueue(t)
+
+	mcpInfo, err := queue.toolExecuteMCP.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mcpInfo.Config.AckWait != 10*time.Second {
+		t.Fatalf("mcp consumer AckWait = %s, want 10s", mcpInfo.Config.AckWait)
+	}
+
+	mcpExec := testToolExecution(sessioncontract.HarnessToolPoolMCP)
+	if err := queue.PublishToolExecute(ctx, mcpExec); err != nil {
+		t.Fatal(err)
+	}
+
+	ackedEarly := make(chan struct{})
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		queue.ConsumeMCPToolExecutions(ctx, 0, slog.New(slog.DiscardHandler), func(_ context.Context, got db.HarnessToolExecution, ackNow func()) codesessions.HarnessToolEventDecision {
+			if got.ToolUUID != mcpExec.ToolUUID {
+				return codesessions.HarnessToolEventDecision{}
+			}
+			ackNow()
+			close(ackedEarly)
+			return codesessions.HarnessToolEventDecision{Retry: true}
+		})
+	}()
+
+	select {
+	case <-ackedEarly:
+	case <-time.After(2 * time.Second):
+		t.Fatal("mcp consumer did not process message with fallback concurrency")
+	}
+	cancel()
+	<-loopDone
+	waitForToolExecuteStreamEmpty(t, queue)
 }
 
 func TestHarnessToolBatchReadySignal(t *testing.T) {

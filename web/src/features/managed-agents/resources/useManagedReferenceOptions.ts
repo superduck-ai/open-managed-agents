@@ -5,6 +5,16 @@ import { errorMessage } from '../utils';
 
 const emptyOptions: EntityOption[] = [];
 
+function environmentConfigType(config: unknown) {
+  if (config && typeof config === 'object' && 'type' in config) {
+    const type = (config as { type?: unknown }).type;
+    if (typeof type === 'string') {
+      return type;
+    }
+  }
+  return undefined;
+}
+
 async function loadManagedReferenceOptions(workspaceId: string) {
   const [environmentPage, vaultPage, memoryStorePage] = await Promise.all([
     listManagedEntities('environments', workspaceId),
@@ -16,6 +26,7 @@ async function loadManagedReferenceOptions(workspaceId: string) {
       id: environment.id,
       label: environment.name || environment.id,
       secondary: environment.id,
+      configType: environmentConfigType(environment.config),
     })),
     vaults: ((vaultPage.data ?? []) as VaultApiResponse[]).map((vault) => ({
       id: vault.id,

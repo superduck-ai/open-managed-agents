@@ -1,10 +1,10 @@
-package fantasyadapter
+package fantasy
 
 import (
 	"encoding/json"
 	"testing"
 
-	"charm.land/fantasy"
+	fantasysdk "charm.land/fantasy"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
 
@@ -36,7 +36,7 @@ func TestProjectToolsRejectsInvalidSchemaAndProjectsToolStep(t *testing.T) {
 	if len(projected) != 1 {
 		t.Fatalf("projected len = %d, want 1", len(projected))
 	}
-	fn, ok := projected[0].(fantasy.FunctionTool)
+	fn, ok := projected[0].(fantasysdk.FunctionTool)
 	if !ok || fn.Name != "Bash" || fn.Description != "Run shell command" || fn.InputSchema["type"] != "object" {
 		t.Fatalf("unexpected projected tool: %#v", projected[0])
 	}

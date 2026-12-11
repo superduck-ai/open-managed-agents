@@ -13,6 +13,9 @@
 	handle @backend {
 		reverse_proxy oma-server:8080 {
 			flush_interval -1
+			transport http {
+				keepalive 30s
+			}
 		}
 	}
 

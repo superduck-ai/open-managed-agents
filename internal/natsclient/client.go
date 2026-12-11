@@ -51,6 +51,7 @@ func connectionOptions(cfg config.NATSConfig, logger *slog.Logger) []nats.Option
 		// Use only configured NATS URLs so container-internal cluster gossip IPs
 		// (e.g. Docker bridge addresses) never stall host/external failover.
 		nats.IgnoreDiscoveredServers(),
+		nats.MaxReconnects(-1),
 		nats.ReconnectWait(200 * time.Millisecond),
 		nats.ReconnectJitter(50*time.Millisecond, 100*time.Millisecond),
 		// Live previews must not be replayed from a reconnect buffer after a gap.

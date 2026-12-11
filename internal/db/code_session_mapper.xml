@@ -394,21 +394,25 @@
           AND code_session.deleted_at IS NULL
           AND EXISTS (
               SELECT 1
-              FROM environment_work work
-              JOIN environment_sandboxes sandbox
-                ON sandbox.organization_uuid = work.organization_uuid
-               AND sandbox.workspace_uuid = work.workspace_uuid
-               AND sandbox.environment_uuid = work.environment_uuid
-               AND sandbox.work_uuid = work.uuid
-               AND sandbox.provider_sandbox_id = #{params.ProviderSandboxID}
-               AND sandbox.state = 'running'
-              WHERE work.organization_uuid = code_session.organization_uuid
-                AND work.workspace_uuid = code_session.workspace_uuid
-                AND work.environment_uuid = code_session.environment_uuid
-                AND work.environment_external_id = code_session.environment_external_id
-                AND work.session_uuid = code_session.session_uuid
-                AND work.state = 'active'
-                AND work.deleted_at IS NULL
+              FROM environment_sandboxes sandbox
+              LEFT JOIN environment_work work
+                ON work.uuid = sandbox.work_uuid
+               AND work.organization_uuid = code_session.organization_uuid
+               AND work.workspace_uuid = code_session.workspace_uuid
+               AND work.environment_uuid = code_session.environment_uuid
+               AND work.environment_external_id = code_session.environment_external_id
+               AND work.session_uuid = code_session.session_uuid
+               AND work.state = 'active'
+               AND work.deleted_at IS NULL
+              WHERE sandbox.organization_uuid = code_session.organization_uuid
+                AND sandbox.workspace_uuid = code_session.workspace_uuid
+                AND sandbox.environment_uuid = code_session.environment_uuid
+                AND sandbox.provider_sandbox_id = #{params.ProviderSandboxID}
+                AND sandbox.state = 'running'
+                AND (
+                    (sandbox.work_uuid IS NULL AND sandbox.code_session_uuid = code_session.uuid)
+                    OR (sandbox.work_uuid IS NOT NULL AND work.uuid IS NOT NULL)
+                )
           )
     </update>
 
@@ -514,28 +518,35 @@
             AND s.workspace_uuid = cs.workspace_uuid
             AND s.deleted_at IS NULL
             AND s.status &lt;&gt; 'terminated'
-        JOIN environment_work work ON work.session_uuid = cs.session_uuid
+        JOIN environment_sandboxes sandbox ON sandbox.organization_uuid = cs.organization_uuid
+            AND sandbox.workspace_uuid = cs.workspace_uuid
+            AND sandbox.environment_uuid = cs.environment_uuid
+            AND sandbox.provider_sandbox_id IS NOT NULL
+            AND sandbox.state IN ('creating', 'running')
+        LEFT JOIN environment_work work ON work.uuid = sandbox.work_uuid
+            AND work.session_uuid = cs.session_uuid
             AND work.organization_uuid = cs.organization_uuid
             AND work.workspace_uuid = cs.workspace_uuid
             AND work.environment_uuid = cs.environment_uuid
             AND work.state = 'active'
             AND work.deleted_at IS NULL
-        JOIN environment_sandboxes sandbox ON sandbox.work_uuid = work.uuid
-            AND sandbox.organization_uuid = cs.organization_uuid
-            AND sandbox.workspace_uuid = cs.workspace_uuid
-            AND sandbox.environment_uuid = cs.environment_uuid
-            AND sandbox.provider_sandbox_id IS NOT NULL
-            AND sandbox.state IN ('creating', 'running')
         WHERE cs.organization_uuid = #{organizationUUID}
           AND cs.workspace_uuid = #{workspaceUUID}
           AND cs.external_id = #{codeSessionExternalID}
           AND cs.status = 'active'
           AND cs.deleted_at IS NULL
           AND (
-              cs.metadata #&gt;&gt; '{config,worker_transport}' = 'claim'
+              (
+                  cs.metadata #&gt;&gt; '{config,worker_transport}' = 'claim'
+                  AND work.uuid IS NOT NULL
+              )
               OR (
                   s.execution_runtime = 'cloud_harness'
                   AND cs.metadata #&gt;&gt; '{config,worker_transport}' = 'cloud_harness'
+                  AND (
+                      (sandbox.work_uuid IS NULL AND sandbox.code_session_uuid = cs.uuid)
+                      OR (sandbox.work_uuid IS NOT NULL AND work.uuid IS NOT NULL)
+                  )
               )
           )
           AND sandbox.uuid = #{sandboxUUID}

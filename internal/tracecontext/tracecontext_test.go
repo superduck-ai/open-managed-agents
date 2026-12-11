@@ -54,3 +54,32 @@ func TestFromRequestRequiresOneTraceParent(t *testing.T) {
 		t.Fatal("accepted duplicate traceparent")
 	}
 }
+
+func TestPartsFormatAndIDs(t *testing.T) {
+	parts, ok := ParseParts("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "vendor=1")
+	if !ok || parts.TraceID != "4bf92f3577b34da6a3ce929d0e0e4736" || parts.SpanID != "00f067aa0ba902b7" || !parts.Sampled || parts.TraceState != "vendor=1" {
+		t.Fatalf("ParseParts() = %+v, %v", parts, ok)
+	}
+	unsampled, ok := ParseParts("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", "")
+	if !ok || unsampled.Sampled {
+		t.Fatalf("ParseParts(unsampled) = %+v, %v", unsampled, ok)
+	}
+	if got := Format(parts.TraceID, parts.SpanID, true); got != "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" {
+		t.Fatalf("Format(true) = %q", got)
+	}
+	if got := Format(parts.TraceID, parts.SpanID, false); got != "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00" {
+		t.Fatalf("Format(false) = %q", got)
+	}
+	if traceID := NewTraceID(); len(traceID) != 32 || strings.Trim(traceID, "0") == "" {
+		t.Fatalf("NewTraceID() = %q", traceID)
+	}
+	if spanID := NewSpanID(); len(spanID) != 16 || strings.Trim(spanID, "0") == "" {
+		t.Fatalf("NewSpanID() = %q", spanID)
+	}
+	if spanID := SpanIDFromUUID("4bf92f35-77b3-4da6-a3ce-929d0e0e4736"); spanID != "4bf92f3577b34da6" {
+		t.Fatalf("SpanIDFromUUID() = %q", spanID)
+	}
+	if spanID := SpanIDFromUUID("00000000-0000-0000-0000-000000000001"); len(spanID) != 16 || strings.Trim(spanID, "0") == "" {
+		t.Fatalf("SpanIDFromUUID(zero-prefix) = %q", spanID)
+	}
+}

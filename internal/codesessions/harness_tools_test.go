@@ -158,9 +158,14 @@ func TestHarnessChoiceToolUsesExistingQuestionEvent(t *testing.T) {
 		}
 	}
 	tool := ModelRequestToolUse{ID: "pick", Name: sessioncontract.HarnessAskUserQuestion,
-		Input: json.RawMessage(`{"questions":[{"id":"color","question":"Pick a color","options":[{"label":"Blue"},{"label":"Green"}]}]}`)}
+		Input: json.RawMessage(`{"questions":[{"id":"color","question":"Pick a color","options":[{"label":"Blue"},{"label":"Green"}]},{"id":"tags","question":"Pick tags","multi_select":true,"options":[{"label":"Fast"},{"label":"Safe"}]},{"id":"notes","question":"Any notes?"}]}`)}
 	if !validHarnessTools(ModelRequestResult{ToolUses: []ModelRequestToolUse{tool}, ToolUseIDs: []string{tool.ID}}) {
-		t.Fatal("valid question was rejected")
+		t.Fatal("valid multi-question input was rejected")
+	}
+	duplicateIDTool := ModelRequestToolUse{ID: "dup", Name: sessioncontract.HarnessAskUserQuestion,
+		Input: json.RawMessage(`{"questions":[{"id":"q1","question":"First?"},{"id":"q1","question":"Second?"}]}`)}
+	if validHarnessTools(ModelRequestResult{ToolUses: []ModelRequestToolUse{duplicateIDTool}, ToolUseIDs: []string{duplicateIDTool.ID}}) {
+		t.Fatal("duplicate question ids should be rejected")
 	}
 	request := &ModelRequest{CodeSessionID: "cse_test", harnessLease: &db.HarnessTurnLease{}}
 	identity := toolIdentity{Kind: "agent_toolset", ToolName: "ask_user_question"}

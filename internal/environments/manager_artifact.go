@@ -18,11 +18,14 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 )
 
 const (
 	managerArtifactInstallRoot   = "/opt/env-runner"
+	managerArtifactReadOnlyRoot  = "/opt/env-runner-ro"
 	managerArtifactBinaryName    = "environment-manager"
+	managerArtifactMissingCode   = 42
 	managerArtifactMaxBytes      = 512 << 20
 	managerArtifactIdleTimeout   = time.Minute
 	managerArtifactActivateLimit = 60 * time.Second
@@ -315,6 +318,10 @@ func managerArtifactInstallPath(sha string) string {
 	return path.Join(managerArtifactInstallRoot, sha, managerArtifactBinaryName)
 }
 
+func managerArtifactReadOnlyPath(sha string) string {
+	return path.Join(managerArtifactReadOnlyRoot, sha, managerArtifactBinaryName)
+}
+
 func managerArtifactActivateCommand(target, sha, version string) string {
 	staging := shellQuote(target + ".partial")
 	quoted := shellQuote(target)
@@ -330,13 +337,50 @@ func managerArtifactActivateCommand(target, sha, version string) string {
 	return command + "mv -f -- " + staging + " " + quoted
 }
 
-func managerArtifactLinkCommand(target, entry string) string {
-	return "set -eu\n" +
-		"test ! -d " + shellQuote(entry) + "\n" +
+func managerArtifactLinkBody(target, entry string) string {
+	return "test ! -d " + shellQuote(entry) + "\n" +
 		"staging=$(mktemp -d " + shellQuote(path.Join(path.Dir(entry), ".environment-manager-link.XXXXXX")) + ")\n" +
 		"trap 'rm -f -- \"$staging/link\"; rmdir -- \"$staging\"' EXIT\n" +
 		"ln -s -- " + shellQuote(target) + " \"$staging/link\"\n" +
 		"mv -f -- \"$staging/link\" " + shellQuote(entry)
+}
+
+func managerArtifactLinkCommand(target, entry string) string {
+	return "set -eu\n" + managerArtifactLinkBody(target, entry)
+}
+
+func managerArtifactLinkReadOnlyCommand(target, entry, version string) string {
+	quoted := shellQuote(target)
+	command := "set -eu\n" +
+		"if [ ! -x " + quoted + " ]; then exit 42; fi\n" +
+		"version=$(" + quoted + " --version)\n"
+	if version != "" {
+		command += "actual=$(printf '%s\\n' \"$version\" | cut -d ' ' -f 2)\n" +
+			"if [ \"$actual\" != " + shellQuote(version) + " ]; then exit 42; fi\n"
+	}
+	return command + managerArtifactLinkBody(target, entry)
+}
+
+func (r *Runner) tryLinkReadOnlyEnvironmentManager(ctx context.Context, sandboxID string, artifact managerArtifact) (bool, error) {
+	mounted := managerArtifactReadOnlyPath(artifact.SHA256)
+	result, err := r.provider.RunCommand(ctx, sandboxID, e2bruntime.CommandRequest{
+		Command: managerArtifactLinkReadOnlyCommand(mounted, environmentManagerPath, r.managerArtifacts.cfg.Version),
+		Timeout: managerArtifactActivateLimit,
+	})
+	if ctx.Err() != nil {
+		return false, r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_activate", errEnvironmentManagerInstall, ctx.Err())
+	}
+	if err != nil {
+		return false, r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_activate", errEnvironmentManagerInstall, err)
+	}
+	if result.ExitCode == managerArtifactMissingCode {
+		return false, nil
+	}
+	if result.ExitCode != 0 {
+		return false, r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_activate", errEnvironmentManagerInstall, sandboxCommandExitError(result))
+	}
+	r.logger.InfoContext(ctx, "environment manager artifact linked from read-only volume", "sandbox_id", sandboxID, "manager_path", mounted, "manager_sha256", artifact.SHA256)
+	return true, nil
 }
 
 func (r *Runner) installEnvironmentManager(ctx context.Context, sandboxID string) error {
@@ -353,6 +397,15 @@ func (r *Runner) installEnvironmentManager(ctx context.Context, sandboxID string
 		return r.logManagedAgentRuntimeStageFailure(ctx, "environment_manager_artifact_load", errEnvironmentManagerInstall, err)
 	}
 	defer artifact.File.Close()
+	if r.cfg.E2B.LocalPortLookup {
+		linked, err := r.tryLinkReadOnlyEnvironmentManager(ctx, sandboxID, artifact)
+		if err != nil {
+			return err
+		}
+		if linked {
+			return nil
+		}
+	}
 	target := managerArtifactInstallPath(artifact.SHA256)
 	reusable, err := r.reuseEnvironmentManager(ctx, sandboxID, target)
 	if err != nil {

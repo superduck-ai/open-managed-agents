@@ -38,6 +38,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () => ({
       account,
       platformAccess: bootstrapQuery.data?.platform_access,
+      sessionExecutionRuntimes: bootstrapQuery.data?.session_execution_runtimes,
       status,
       csrfToken: bootstrapQuery.data?.csrf_token,
       refresh: async () => {

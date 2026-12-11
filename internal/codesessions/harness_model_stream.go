@@ -12,6 +12,8 @@ import (
 )
 
 type HarnessModelFacts struct {
+	StartedAt         time.Time         `json:"started_at,omitzero"`
+	FirstTokenAt      time.Time         `json:"first_token_at,omitzero"`
 	EndedAt           time.Time         `json:"ended_at"`
 	Usage             ModelRequestUsage `json:"usage"`
 	UpstreamRequestID string            `json:"upstream_request_id,omitempty"`
@@ -65,6 +67,9 @@ type HarnessModelFinal struct {
 	PreCompactionTokens int64                    `json:"pre_compaction_tokens,omitempty"`
 	Summary             string                   `json:"summary,omitempty"`
 	TokenAnchor         *db.HarnessTokenAnchor   `json:"token_anchor,omitempty"`
+	DeferredRetry       *db.HarnessLLMRetryState `json:"deferred_retry,omitempty"`
+	TerminalError       bool                     `json:"terminal_error,omitempty"`
+	PublicErrorType     string                   `json:"public_error_type,omitempty"`
 }
 
 func (s *Service) ApplyHarnessModelFrame(ctx context.Context, request *ModelRequest, frame HarnessModelFrame) error {
@@ -110,6 +115,9 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		harnessPreCompactionTokens: f.PreCompactionTokens,
 		harnessCompactionSummary:   f.Summary,
 		harnessTokenAnchor:         f.TokenAnchor,
+		harnessDeferredRetry:       f.DeferredRetry,
+		harnessTerminalError:       f.TerminalError,
+		harnessPublicErrorType:     f.PublicErrorType,
 	}
 	if len(f.InjectedMessages) > 0 {
 		result.harnessInjectedMessages = make([]harness.MessageWithID, 0, len(f.InjectedMessages))

@@ -60,7 +60,7 @@ func TestHarnessMCPCatalogAndWorkerLeaseLifecyclePostgres(t *testing.T) {
 		if item.Pool != sessioncontract.HarnessToolPoolMCP || item.DispatchState != HarnessToolDispatchQueued {
 			t.Fatalf("unexpected execution item: %+v", item)
 		}
-		if err := store.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID); err != nil {
+		if err := store.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID, item.DispatchAttempt); err != nil {
 			t.Fatal(err)
 		}
 	}

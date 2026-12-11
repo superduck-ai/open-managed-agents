@@ -192,7 +192,7 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 		final.Facts.Usage.InputTokens == nil || *final.Facts.Usage.InputTokens != 3 ||
 		final.Facts.Usage.OutputTokens == nil || *final.Facts.Usage.OutputTokens != 5 ||
 		!slices.Equal(final.Blocks, []codesessions.HarnessModelBlock{{Index: 0, Thinking: true}, {Index: 1, Text: "answer"}}) ||
-		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "private"}}) ||
+		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "private", Provider: "default", Model: "default/test"}}) ||
 		strings.Contains(string(previewEncoded), "private") ||
 		strings.Contains(string(blocksEncoded), "private") {
 		t.Fatalf("unexpected final stream result: %+v", final)
@@ -324,7 +324,7 @@ func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) 
 		{Index: 1, Text: "hello world"},
 	}
 	if final == nil || final.Next != codesessions.HarnessModelDone || !slices.Equal(final.Blocks, wantBlocks) ||
-		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "secret-thought"}}) ||
+		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "secret-thought", Provider: "openai", Model: "openai/deepseek-flash"}}) ||
 		final.Facts.Usage.InputTokens == nil || *final.Facts.Usage.InputTokens != 18 ||
 		final.Facts.Usage.OutputTokens == nil || *final.Facts.Usage.OutputTokens != 7 {
 		t.Fatalf("chat final = %+v, want blocks %+v", final, wantBlocks)

@@ -19,6 +19,8 @@ type HarnessTurnMessage struct {
 	Metadata        json.RawMessage                           `json:"metadata,omitempty"`
 	PayloadBlobUUID *string                                   `json:"payload_blob_uuid,omitempty"`
 	LegacyEvent     json.RawMessage                           `json:"legacy_event,omitempty"`
+	TraceParent     string                                    `json:"trace_parent,omitempty"`
+	TraceState      string                                    `json:"trace_state,omitempty"`
 }
 
 type HarnessTurn struct {
@@ -47,6 +49,12 @@ func enqueueHarnessTurnTx(ctx context.Context, mapper HarnessTurnMapper, session
 		return nil
 	}
 	message := HarnessTurnMessage{PayloadBlobUUID: event.PayloadBlobUUID}
+	if event.TraceParent != nil {
+		message.TraceParent = *event.TraceParent
+	}
+	if event.TraceState != nil {
+		message.TraceState = *event.TraceState
+	}
 	if event.PayloadBlobUUID == nil {
 		input, err := sessioncontract.ParseHarnessUserInput(event.Payload)
 		if err != nil {

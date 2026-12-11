@@ -64,7 +64,7 @@ func (h *Handler) WithSessionEventObserver(observer SessionEventObserver) {
 }
 
 type CloudHarnessSessionInitializer interface {
-	InitializeCloudHarnessSession(context.Context, db.Environment, db.EnvironmentWork) error
+	InitializeCloudHarnessSession(context.Context, db.Environment, db.Session) error
 }
 
 func (h *Handler) WithCloudHarnessInitializer(initializer CloudHarnessSessionInitializer) *Handler {
@@ -95,6 +95,7 @@ type sessionResponse struct {
 	CreatedAt          string            `json:"created_at"`
 	DeploymentID       *string           `json:"deployment_id,omitempty"`
 	EnvironmentID      string            `json:"environment_id"`
+	ExecutionRuntime   string            `json:"execution_runtime,omitempty"`
 	Metadata           json.RawMessage   `json:"metadata"`
 	OutcomeEvaluations json.RawMessage   `json:"outcome_evaluations"`
 	Resources          []json.RawMessage `json:"resources"`
@@ -134,8 +135,9 @@ type sendEventsResponse struct {
 type sessionCreateRequest struct {
 	identityBinding *db.InsertSessionIdentityParams
 	sessionMutationRequest
-	InitialEvents json.RawMessage `json:"initial_events"`
-	IdentityID    json.RawMessage `json:"identity_id"`
+	InitialEvents    json.RawMessage `json:"initial_events"`
+	IdentityID       json.RawMessage `json:"identity_id"`
+	ExecutionRuntime json.RawMessage `json:"execution_runtime"`
 }
 
 type sessionMutationRequest struct {

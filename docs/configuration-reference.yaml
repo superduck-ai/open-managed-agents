@@ -153,6 +153,9 @@ environment_runner:
   agent_mode: ""
   # Select the one-shot JetStream Harness runtime for new cloud sessions.
   cloud_harness: false
+  sandbox_provision_concurrency: 16
+  sandbox_provision_timeout: 4m
+  sandbox_tool_execute_concurrency: 128
   brain_sandbox_prewarm: false
   sandbox_mcp_port: 3001
   sandbox_mcp_path: /mcp
@@ -196,6 +199,7 @@ observability:
     base_url: http://openobserve:5080
     organization: oma
     logs_stream: oma_dsh
+    spans_stream: oma_agent_spans
     ingestion:
       username: ""
       password: ""

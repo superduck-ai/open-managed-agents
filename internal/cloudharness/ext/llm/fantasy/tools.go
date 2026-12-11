@@ -1,27 +1,27 @@
-package fantasyadapter
+package fantasy
 
 import (
 	"encoding/json"
 	"fmt"
 
-	"charm.land/fantasy"
+	fantasysdk "charm.land/fantasy"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
 
-func ProjectToolStep(step *harness.ToolStep) ([]fantasy.Tool, error) {
+func ProjectToolStep(step *harness.ToolStep) ([]fantasysdk.Tool, error) {
 	if step == nil {
 		return nil, nil
 	}
 	return ProjectTools(step.Schemas())
 }
 
-func ProjectTools(schemas []harness.ToolSchema) ([]fantasy.Tool, error) {
+func ProjectTools(schemas []harness.ToolSchema) ([]fantasysdk.Tool, error) {
 	if len(schemas) == 0 {
 		return nil, nil
 	}
-	tools := make([]fantasy.Tool, 0, len(schemas))
+	tools := make([]fantasysdk.Tool, 0, len(schemas))
 	for _, schema := range schemas {
-		definition := fantasy.FunctionTool{
+		definition := fantasysdk.FunctionTool{
 			Name:        schema.Name,
 			Description: schema.Description,
 		}

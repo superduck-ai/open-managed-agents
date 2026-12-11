@@ -13,9 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
 	"github.com/riverqueue/river"
+	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/api"
 	"github.com/superduck-ai/open-managed-agents/internal/batches"
 	"github.com/superduck-ai/open-managed-agents/internal/cleanup"
@@ -124,29 +126,9 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("open nats client: %w", err)
 	}
 	defer drainNATS(natsConnection, logger)
-	var harnessInputSender codesessions.HarnessInputSenderFactory
-	var harnessSessionPurger func(context.Context, string) error
-	var harnessThreadPurger func(context.Context, string, string) error
-	var harnessControlPublisher func(context.Context, db.HarnessControlSignal) error
-	var harnessToolExecutePublisher func(context.Context, db.HarnessToolExecution) error
-	var harnessToolExecuteConsumer codesessions.HarnessToolExecuteConsumer
-	var harnessToolEventPublisher func(context.Context, db.HarnessToolEvent) error
-	var harnessToolEventConsumer codesessions.HarnessToolEventConsumer
-	var harnessBatchReadyPublisher func(string, string, string) error
-	if cfg.EnvironmentRunner.CloudHarness {
-		harnessQueue, err := harnessworker.Provision(ctx, natsConnection, cfg.NATS.WorkerEventStream.Replicas)
-		if err != nil {
-			return fmt.Errorf("configure harness task stream: %w", err)
-		}
-		harnessInputSender = harnessQueue.InputSender
-		harnessSessionPurger = harnessQueue.PurgeSession
-		harnessThreadPurger = harnessQueue.PurgeThread
-		harnessControlPublisher = harnessQueue.PublishControl
-		harnessToolExecutePublisher = harnessQueue.PublishToolExecute
-		harnessToolExecuteConsumer = harnessQueue.ConsumeSandboxToolExecutions
-		harnessToolEventPublisher = harnessQueue.PublishToolEvent
-		harnessToolEventConsumer = harnessQueue.ConsumeToolEvents
-		harnessBatchReadyPublisher = harnessQueue.PublishToolBatchReady
+	harnessWiring, err := provisionHarnessServerWiring(ctx, natsConnection, cfg)
+	if err != nil {
+		return err
 	}
 	sessionEventBus, err := sessionfanout.NewNATS(ctx, natsConnection, logger.With("component", "session_event_bus"))
 	if err != nil {
@@ -201,16 +183,24 @@ func run(bootstrap *slog.Logger) (err error) {
 		batches.NewHTTPUpstreamClient(database, vaultSecrets, cfg.Batch),
 		logger.With("component", "batches"),
 	).Start(ctx)
+	telemetryExporter, stopTelemetryWorker, err := startTelemetryExport(ctx, natsConnection, database, vaultSecrets, cfg, logger)
+	if err != nil {
+		return err
+	}
+	defer stopTelemetryWorker()
+	agentSpans, stopAgentSpans := startAgentSpans(database, telemetryExporter, cfg, logger)
+	defer stopAgentSpans()
 	environmentLogger := logger.With("component", "environment_runner")
 	sandboxProvider := e2bruntime.NewProvider(cfg.E2B, cfg.EnvironmentPackages.RegistryHosts()...)
 	// runner 与 worker-event 过期处置共享同一个 code-session Service，
 	// 过期策略只存在一份实现。
 	runnerCodeSessions := codesessions.NewServiceWithCredentials(database, codeRuntime.credentials, environmentLogger).
 		WithWorkerEventBroker(workerEventBroker).
-		WithHarnessInputSender(harnessInputSender).
+		WithHarnessInputSender(harnessWiring.inputSender).
 		WithWorkerEventState(workerEventAcks, objectStore).
 		WithSessionAttachments(filestoreService, cfg.Storage.MaxFileBytes).
-		WithSessionPorts(sessionPortSettings)
+		WithSessionPorts(sessionPortSettings).
+		WithAgentSpans(agentSpans)
 	codesessions.NewWorkerEventExpiryWorker(runnerCodeSessions, logger.With("component", "worker_event_expiry")).Start(ctx)
 	environmentRunner, err := environments.NewRunner(environments.RunnerDependencies{
 		DB:              database,
@@ -226,6 +216,17 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	stopRunner := environmentRunner.Start(ctx)
 	defer stopRunner()
+	var sandboxProvisionWorker *environments.SandboxProvisionWorker
+	if cfg.EnvironmentRunner.CloudHarness {
+		sandboxProvisionWorker = environments.NewSandboxProvisionWorker(
+			uuid.NewString(),
+			database,
+			environmentRunner,
+			nil,
+			harnessWiring.provisionWatch,
+			logger.With("component", "sandbox_provision"),
+		)
+	}
 	webhookQueue, err := webhooks.NewQueue(ctx, natsConnection, cfg.NATS.WebhookStream, cfg.Webhook)
 	if err != nil {
 		return fmt.Errorf("open webhook queue: %w", err)
@@ -236,11 +237,6 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("start webhook worker: %w", err)
 	}
 	defer stopWebhookWorker()
-	telemetryExporter, stopTelemetryWorker, err := startTelemetryExport(ctx, natsConnection, database, vaultSecrets, cfg, logger)
-	if err != nil {
-		return err
-	}
-	defer stopTelemetryWorker()
 	workers := river.NewWorkers()
 	queues := jobQueues(workers, database, cfg, logger, platformAuthProvider.VerifiedLoginEnabled())
 	prebuilds := environments.NewPrebuilds(database, cfg, logger.With("component", "environment_prebuild"))
@@ -280,48 +276,53 @@ func run(bootstrap *slog.Logger) (err error) {
 	defer stopReporter()
 
 	apiServer := api.NewServer(api.ServerDeps{
-		ToolCallNotifications:       natsConnection,
-		ToolCallContext:             ctx,
-		EvaluationRunner:            evaluationRunner,
-		SessionPorts:                sessionPortSettings,
-		SessionPortRegistry:         sessionPorts.Registry,
-		SessionPortRouter:           sessionPorts.Router,
-		InvitationJobs:              jobClient,
-		Prebuilds:                   prebuilds,
-		SandboxLifecycle:            lifecycle,
-		Config:                      cfg,
-		DB:                          database,
-		Deployments:                 deploymentStore,
-		WebhookEnqueuer:             webhookEnqueuer,
-		TelemetryExporter:           telemetryExporter,
-		ObjectStore:                 objectStore,
-		Logger:                      logger,
-		PlatformStore:               platformSessions,
-		PlatformAuth:                platformAuthProvider,
-		CodeSessionCredentials:      codeRuntime.credentials,
-		BrainClaims:                 codeRuntime.claims,
-		WebTools:                    codeRuntime.web,
-		SandboxTimeoutExtender:      sandboxProvider,
-		SandboxProvisioner:          environmentRunner,
-		CloudHarnessInitializer:     environmentRunner,
-		FilestoreCredentials:        filestoreCredentials,
-		FilestoreService:            filestoreService,
-		VaultSecrets:                vaultSecrets,
-		Redis:                       redisClient,
-		SessionEventBus:             sessionEventBus,
-		WorkerEventBroker:           workerEventBroker,
-		HarnessInputSender:          harnessInputSender,
-		HarnessSessionPurger:        harnessSessionPurger,
-		HarnessThreadPurger:         harnessThreadPurger,
-		HarnessControlPublisher:     harnessControlPublisher,
-		HarnessToolExecutePublisher: harnessToolExecutePublisher,
-		HarnessToolExecuteConsumer:  harnessToolExecuteConsumer,
-		HarnessToolEventPublisher:   harnessToolEventPublisher,
-		HarnessToolEventConsumer:    harnessToolEventConsumer,
-		HarnessBatchReadyPublisher:  harnessBatchReadyPublisher,
-		TunnelBroker:                tunnelBroker,
-		TunnelPresence:              tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
-		WorkerEventAcks:             workerEventAcks,
+		ToolCallNotifications:           natsConnection,
+		ToolCallContext:                 ctx,
+		EvaluationRunner:                evaluationRunner,
+		SessionPorts:                    sessionPortSettings,
+		SessionPortRegistry:             sessionPorts.Registry,
+		SessionPortRouter:               sessionPorts.Router,
+		InvitationJobs:                  jobClient,
+		Prebuilds:                       prebuilds,
+		SandboxLifecycle:                lifecycle,
+		Config:                          cfg,
+		DB:                              database,
+		Deployments:                     deploymentStore,
+		WebhookEnqueuer:                 webhookEnqueuer,
+		TelemetryExporter:               telemetryExporter,
+		AgentSpans:                      agentSpans,
+		ObjectStore:                     objectStore,
+		Logger:                          logger,
+		PlatformStore:                   platformSessions,
+		PlatformAuth:                    platformAuthProvider,
+		CodeSessionCredentials:          codeRuntime.credentials,
+		BrainClaims:                     codeRuntime.claims,
+		WebTools:                        codeRuntime.web,
+		SandboxTimeoutExtender:          sandboxProvider,
+		SandboxProvisioner:              environmentRunner,
+		CloudHarnessInitializer:         environmentRunner,
+		FilestoreCredentials:            filestoreCredentials,
+		FilestoreService:                filestoreService,
+		VaultSecrets:                    vaultSecrets,
+		Redis:                           redisClient,
+		SessionEventBus:                 sessionEventBus,
+		WorkerEventBroker:               workerEventBroker,
+		HarnessInputSender:              harnessWiring.inputSender,
+		HarnessSessionPurger:            harnessWiring.sessionPurger,
+		HarnessThreadPurger:             harnessWiring.threadPurger,
+		HarnessControlPublisher:         harnessWiring.controlPublisher,
+		HarnessToolExecutePublisher:     harnessWiring.toolExecutePublisher,
+		HarnessToolExecuteConsumer:      harnessWiring.toolExecuteConsumer,
+		HarnessToolEventPublisher:       harnessWiring.toolEventPublisher,
+		HarnessToolEventConsumer:        harnessWiring.toolEventConsumer,
+		HarnessBatchReadyPublisher:      harnessWiring.batchReadyPublisher,
+		HarnessSandboxProvisionPub:      harnessWiring.provisionPublisher,
+		HarnessSandboxProvisionConsumer: harnessWiring.provisionConsumer,
+		HarnessSandboxProvisionRetirer:  environmentRunner.RetireProvisionSandbox,
+		SandboxProvisionWorker:          sandboxProvisionWorker,
+		TunnelBroker:                    tunnelBroker,
+		TunnelPresence:                  tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
+		WorkerEventAcks:                 workerEventAcks,
 	})
 	apiServer.RegisterSessionTitleWorker(workers, jobClient)
 	if err := jobClient.Start(ctx); err != nil {
@@ -384,6 +385,57 @@ func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logge
 		platformadmin.RegisterDeliveryWorker(workers, database, invitations.NewMailer(cfg.Auth, database, logger.With("component", "platform_invitation_mail")))
 	}
 	return queues
+}
+
+type harnessServerWiring struct {
+	inputSender          codesessions.HarnessInputSenderFactory
+	sessionPurger        func(context.Context, string) error
+	threadPurger         func(context.Context, string, string) error
+	controlPublisher     func(context.Context, db.HarnessControlSignal) error
+	toolExecutePublisher func(context.Context, db.HarnessToolExecution) error
+	toolExecuteConsumer  codesessions.HarnessToolExecuteConsumer
+	toolEventPublisher   func(context.Context, db.HarnessToolEvent) error
+	toolEventConsumer    codesessions.HarnessToolEventConsumer
+	batchReadyPublisher  func(string, string, string) error
+	provisionPublisher   func(context.Context, db.HarnessSandboxProvision) error
+	provisionConsumer    codesessions.HarnessSandboxProvisionConsumer
+	provisionWatch       environments.SandboxProvisionControlWatchFunc
+}
+
+func provisionHarnessServerWiring(ctx context.Context, conn *nats.Conn, cfg config.Config) (harnessServerWiring, error) {
+	if !cfg.EnvironmentRunner.CloudHarness {
+		return harnessServerWiring{}, nil
+	}
+	harnessQueue, err := harnessworker.Provision(ctx, conn, cfg.NATS.WorkerEventStream.Replicas)
+	if err != nil {
+		return harnessServerWiring{}, fmt.Errorf("configure harness task stream: %w", err)
+	}
+	return harnessServerWiring{
+		inputSender:          harnessQueue.InputSender,
+		sessionPurger:        harnessQueue.PurgeSession,
+		threadPurger:         harnessQueue.PurgeThread,
+		controlPublisher:     harnessQueue.PublishControl,
+		toolExecutePublisher: harnessQueue.PublishToolExecute,
+		toolExecuteConsumer: func(consumeCtx context.Context, consumeLogger *slog.Logger, handle func(context.Context, db.HarnessToolExecution) codesessions.HarnessToolEventDecision) {
+			harnessQueue.ConsumeSandboxToolExecutions(consumeCtx, cfg.EnvironmentRunner.SandboxToolExecuteConcurrency, consumeLogger, handle)
+		},
+		toolEventPublisher:  harnessQueue.PublishToolEvent,
+		toolEventConsumer:   harnessQueue.ConsumeToolEvents,
+		batchReadyPublisher: harnessQueue.PublishToolBatchReady,
+		provisionPublisher:  harnessQueue.PublishSandboxProvision,
+		provisionConsumer: func(consumeCtx context.Context, consumeLogger *slog.Logger, handle func(context.Context, db.HarnessSandboxProvision, func())) {
+			harnessQueue.ConsumeSandboxProvisions(consumeCtx, cfg.EnvironmentRunner.SandboxProvisionConcurrency, consumeLogger, handle)
+		},
+		provisionWatch: func(watchCtx context.Context, sessionUUID string, watchLogger *slog.Logger) (func(context.CancelFunc) bool, func(), error) {
+			watcher, watchErr := harnessQueue.WatchControl(watchCtx, sessionUUID, watchLogger)
+			if watchErr != nil {
+				return nil, nil, watchErr
+			}
+			return func(cancel context.CancelFunc) bool {
+				return watcher.Bind(harnessworker.ControlTarget{SessionUUID: sessionUUID}, cancel)
+			}, watcher.Close, nil
+		},
+	}, nil
 }
 
 func serveHTTP(ctx context.Context, server *http.Server, logger *slog.Logger, stopChannels func()) error {
@@ -571,6 +623,24 @@ func startTelemetryExport(ctx context.Context, conn *nats.Conn, database *db.DB,
 		return nil, nil, fmt.Errorf("start telemetry export worker: %w", err)
 	}
 	return telemetryexport.NewExporter(database, queue), stop, nil
+}
+
+func startAgentSpans(database *db.DB, exporter *telemetryexport.Exporter, cfg config.Config, logger *slog.Logger) (*agentspans.Sink, func()) {
+	sink := agentspans.NewSink(cfg.Observability, exporter, func(resolveCtx context.Context, orgUUID, wsUUID string) (string, error) {
+		ids, err := database.TelemetryWorkspaceExternalIDs(resolveCtx, orgUUID, []string{wsUUID})
+		if err != nil {
+			return "", err
+		}
+		return ids[wsUUID], nil
+	}, logger.With("component", "agent_spans"))
+	if sink == nil {
+		return nil, func() {}
+	}
+	return sink, func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sink.Close(closeCtx)
+	}
 }
 
 func drainNATS(connection *nats.Conn, logger *slog.Logger) {

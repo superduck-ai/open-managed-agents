@@ -464,12 +464,16 @@ func (d *DB) ListCodeSessionSegments(ctx context.Context, workspaceUUID, session
 }
 
 func (d *DB) GetActiveCodeSessionForEnvironmentWork(ctx context.Context, work EnvironmentWork, sessionUUID string) (CodeSession, error) {
+	return d.GetActiveCodeSessionForSession(ctx, work.OrganizationUUID, work.WorkspaceUUID, work.EnvironmentUUID, sessionUUID)
+}
+
+func (d *DB) GetActiveCodeSessionForSession(ctx context.Context, organizationUUID, workspaceUUID, environmentUUID, sessionUUID string) (CodeSession, error) {
 	mapper := NewCodeSessionMapper(d.mapperDB)
 	rows, err := mapper.FindActiveForEnvironmentWork(
 		ctx,
-		work.OrganizationUUID,
-		work.WorkspaceUUID,
-		work.EnvironmentUUID,
+		organizationUUID,
+		workspaceUUID,
+		environmentUUID,
 		sessionUUID,
 	)
 	if err != nil {

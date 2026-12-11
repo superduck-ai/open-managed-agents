@@ -16,6 +16,8 @@ import (
 
 const DefaultAPIKey = "sk-ant-local-default"
 
+var observabilityStreamPattern = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
 func Load() (Config, error) {
 	configPath, found, err := findConfigFile()
 	if err != nil {
@@ -50,6 +52,11 @@ func Load() (Config, error) {
 	cfg.Telemetry.Logs.Level = strings.TrimSpace(cfg.Telemetry.Logs.Level)
 	cfg.Telemetry.OTLP.TracesStream = strings.TrimSpace(cfg.Telemetry.OTLP.TracesStream)
 	cfg.Telemetry.OTLP.LogsStream = strings.TrimSpace(cfg.Telemetry.OTLP.LogsStream)
+	cfg.Observability.OpenObserve.LogsStream = strings.TrimSpace(cfg.Observability.OpenObserve.LogsStream)
+	cfg.Observability.OpenObserve.SpansStream = strings.TrimSpace(cfg.Observability.OpenObserve.SpansStream)
+	if cfg.Observability.Enabled && cfg.Observability.OpenObserve.SpansStream == "" {
+		cfg.Observability.OpenObserve.SpansStream = "oma_agent_spans"
+	}
 
 	normalizeEnvironmentPrebuildConfig(&cfg.EnvironmentPrebuilds)
 	normalizeEnvironmentManagerArtifact(&cfg.EnvironmentRunner.ManagerArtifact)
@@ -544,6 +551,9 @@ func validatePositiveValues(cfg Config) error {
 		{name: "sandbox_lifecycle.idle_timeout", valid: cfg.SandboxLifecycle.IdleTimeout > 0},
 		{name: "e2b.sandbox_timeout", valid: cfg.E2B.SandboxTimeout > 0},
 		{name: "environment_runner.concurrency", valid: cfg.EnvironmentRunner.Concurrency > 0},
+		{name: "environment_runner.sandbox_provision_concurrency", valid: cfg.EnvironmentRunner.SandboxProvisionConcurrency > 0},
+		{name: "environment_runner.sandbox_provision_timeout", valid: cfg.EnvironmentRunner.SandboxProvisionTimeout > 0},
+		{name: "environment_runner.sandbox_tool_execute_concurrency", valid: cfg.EnvironmentRunner.SandboxToolExecuteConcurrency > 0},
 		{name: "environment_runner.package_provision_timeout", valid: cfg.EnvironmentRunner.PackageProvisionTimeout > 0},
 		{name: "webhook.concurrency", valid: cfg.Webhook.Concurrency > 0},
 		{name: "webhook.timeout", valid: cfg.Webhook.Timeout > 0},
@@ -608,6 +618,12 @@ func validateOpenObserveConfig(cfg OpenObserveConfig) error {
 	if err != nil || baseURL.Host == "" || (baseURL.Scheme != "http" && baseURL.Scheme != "https") ||
 		baseURL.User != nil || baseURL.RawQuery != "" || baseURL.Fragment != "" {
 		return errors.New("observability.openobserve.base_url must be an absolute HTTP(S) URL without userinfo, query, or fragment")
+	}
+	if !observabilityStreamPattern.MatchString(strings.TrimSpace(cfg.LogsStream)) {
+		return errors.New("observability.openobserve.logs_stream must be a valid stream identifier")
+	}
+	if spans := strings.TrimSpace(cfg.SpansStream); spans != "" && !observabilityStreamPattern.MatchString(spans) {
+		return errors.New("observability.openobserve.spans_stream must be a valid stream identifier")
 	}
 	return nil
 }

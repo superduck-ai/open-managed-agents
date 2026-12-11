@@ -37,6 +37,9 @@ docker:
 
   health_timeout_seconds: 30
 
+  max_concurrent_creates: 4
+  max_concurrent_deletes: 4
+
   # envd_binary 必须指向宿主机可访问的路径 — Docker daemon 在宿主机上运行。
   # 占位符 __ENVD_BIN_DIR__ 会被 docker-compose entrypoint wrapper 或
   # dev-init 渲染替换（per-worktree 环境见 development-worktree-environments.md）。

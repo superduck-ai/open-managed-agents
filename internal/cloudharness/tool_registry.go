@@ -26,6 +26,7 @@ const (
 	ToolPoolSandbox ToolPool = "sandbox"
 	ToolPoolMCP     ToolPool = "mcp"
 	ToolPoolControl ToolPool = "control"
+	ToolPoolHost    ToolPool = "host"
 )
 
 type ToolGuidance struct {
@@ -145,12 +146,14 @@ func toolPoolRank(pool ToolPool) int {
 		return 0
 	case ToolPoolBuiltin:
 		return 1
-	case ToolPoolControl:
+	case ToolPoolHost:
 		return 2
-	case ToolPoolMCP:
+	case ToolPoolControl:
 		return 3
-	default:
+	case ToolPoolMCP:
 		return 4
+	default:
+		return 5
 	}
 }
 
@@ -218,6 +221,14 @@ func (r *ToolRegistry) SetToolOrder(order []string) error {
 	return nil
 }
 
+func (r *ToolRegistry) ToolOrder() []string {
+	return r.resolvedToolOrder()
+}
+
+func (r *ToolRegistry) Definitions() []ToolDefinition {
+	return r.resolvedEntries()
+}
+
 func (r *ToolRegistry) resolvedToolOrder() []string {
 	if r == nil {
 		return nil
@@ -261,7 +272,7 @@ func (r *ToolRegistry) Register(def ToolDefinition) error {
 
 func validToolPool(pool ToolPool) bool {
 	switch pool {
-	case ToolPoolBuiltin, ToolPoolSandbox, ToolPoolMCP, ToolPoolControl:
+	case ToolPoolBuiltin, ToolPoolSandbox, ToolPoolMCP, ToolPoolControl, ToolPoolHost:
 		return true
 	default:
 		return false
@@ -326,11 +337,23 @@ func restrictionsPermit(restrictions []ToolRestriction, name string) bool {
 	return true
 }
 
+func NewToolStep(defs []ToolDefinition, order []string) (*ToolStep, error) {
+	ordered, err := OrderToolDefinitions(defs, order)
+	if err != nil {
+		return nil, err
+	}
+	return buildToolStep(ordered), nil
+}
+
 func (r *ToolRegistry) Snapshot() *ToolStep {
 	defs := r.resolvedEntries()
 	if ordered, err := OrderToolDefinitions(defs, r.resolvedToolOrder()); err == nil {
 		defs = ordered
 	}
+	return buildToolStep(defs)
+}
+
+func buildToolStep(defs []ToolDefinition) *ToolStep {
 	byName := make(map[string]ToolDefinition, len(defs))
 	schemas := make([]ToolSchema, 0, len(defs))
 	for _, def := range defs {

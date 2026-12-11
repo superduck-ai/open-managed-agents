@@ -12,27 +12,31 @@ import (
 const (
 	HarnessToolDispatchPendingApproval = "pending_approval"
 	HarnessToolDispatchQueued          = "queued"
+	HarnessToolDispatchWaitingSandbox  = "waiting_sandbox"
 	HarnessToolDispatchDispatched      = "dispatched"
 	HarnessToolDispatchCompleted       = "completed"
 	HarnessToolDispatchCancelled       = "cancelled"
 )
 
 type HarnessToolExecution struct {
-	Turn                  HarnessTurnRef
-	SessionExternalID     string
-	ThreadExternalID      string
-	CodeSessionUUID       string
-	CodeSessionExternalID string
-	MessageID             string
-	ToolUUID              string
-	CallID                string
-	ToolName              string
-	Arguments             json.RawMessage
-	Decision              string
-	Pool                  string
-	DispatchState         string
-	TurnState             string
-	WorkerEpoch           int64
+	Turn                       HarnessTurnRef
+	SessionExternalID          string
+	ThreadExternalID           string
+	CodeSessionUUID            string
+	CodeSessionExternalID      string
+	MessageID                  string
+	ToolUUID                   string
+	CallID                     string
+	ToolName                   string
+	Arguments                  json.RawMessage
+	Decision                   string
+	Pool                       string
+	DispatchState              string
+	DispatchAttempt            int
+	SandboxProvisionGeneration int64
+	TurnState                  string
+	WorkerEpoch                int64
+	TraceAnchor                HarnessTraceAnchor
 }
 
 type HarnessToolExecutionStatus string
@@ -65,20 +69,31 @@ func (r harnessToolExecutionRow) execution() HarnessToolExecution {
 			SessionUUID:      r.SessionUUID,
 			ThreadUUID:       r.ThreadUUID,
 		},
-		SessionExternalID:     r.SessionExternalID,
-		ThreadExternalID:      threadExternalID,
-		CodeSessionUUID:       r.CodeSessionUUID,
-		CodeSessionExternalID: r.CodeSessionExternalID,
-		MessageID:             r.MessageID,
-		ToolUUID:              r.ToolUUID,
-		CallID:                r.CallID,
-		ToolName:              r.ToolName,
-		Arguments:             r.Arguments,
-		Decision:              r.Decision,
-		Pool:                  r.Pool,
-		DispatchState:         r.DispatchState,
-		TurnState:             r.TurnState,
-		WorkerEpoch:           r.WorkerEpoch,
+		SessionExternalID:          r.SessionExternalID,
+		ThreadExternalID:           threadExternalID,
+		CodeSessionUUID:            r.CodeSessionUUID,
+		CodeSessionExternalID:      r.CodeSessionExternalID,
+		MessageID:                  r.MessageID,
+		ToolUUID:                   r.ToolUUID,
+		CallID:                     r.CallID,
+		ToolName:                   r.ToolName,
+		Arguments:                  r.Arguments,
+		Decision:                   r.Decision,
+		Pool:                       r.Pool,
+		DispatchState:              r.DispatchState,
+		DispatchAttempt:            r.DispatchAttempt,
+		SandboxProvisionGeneration: r.SandboxProvisionGeneration,
+		TurnState:                  r.TurnState,
+		WorkerEpoch:                r.WorkerEpoch,
+		TraceAnchor: HarnessTraceAnchor{
+			TraceID:          r.TraceID,
+			TurnSpanID:       r.TurnSpanID,
+			ParentSpanID:     r.ParentSpanID,
+			TraceState:       r.TraceState,
+			Sampled:          r.TraceSampled,
+			TurnStartedAt:    r.TurnStartedAt,
+			SegmentStartedAt: r.SegmentStartedAt,
+		},
 	}
 }
 
@@ -101,21 +116,21 @@ func (d *DB) ListDispatchableHarnessToolExecutions(ctx context.Context, limit in
 	return items, nil
 }
 
-func (d *DB) MarkHarnessToolExecutionPublished(ctx context.Context, ref HarnessTurnRef, toolUUID string) error {
-	return NewCloudHarnessMapper(d.mapperDB).MarkToolExecutionPublished(ctx, ref.normalized(), toolUUID)
+func (d *DB) MarkHarnessToolExecutionPublished(ctx context.Context, ref HarnessTurnRef, toolUUID string, dispatchAttempt int) error {
+	return NewCloudHarnessMapper(d.mapperDB).MarkToolExecutionPublished(ctx, ref.normalized(), toolUUID, dispatchAttempt)
 }
 
 func harnessToolExecutionTurnActive(state string) bool {
 	return state == "pending" || state == "running" || state == HarnessWaitingTool
 }
 
-func (d *DB) InspectHarnessToolExecution(ctx context.Context, ref HarnessTurnRef, toolUUID string) (HarnessToolExecutionInspection, error) {
+func (d *DB) InspectHarnessToolExecution(ctx context.Context, ref HarnessTurnRef, toolUUID string, dispatchAttempt int) (HarnessToolExecutionInspection, error) {
 	ref = ref.normalized()
 	row, found, err := NewCloudHarnessMapper(d.mapperDB).FindToolExecution(ctx, ref, toolUUID)
 	if err != nil {
 		return HarnessToolExecutionInspection{}, err
 	}
-	if !found || row.Result != nil || row.DispatchState != HarnessToolDispatchQueued {
+	if !found || row.Result != nil || row.DispatchState != HarnessToolDispatchQueued || row.DispatchAttempt != dispatchAttempt {
 		return HarnessToolExecutionInspection{Status: HarnessToolExecutionIgnored}, nil
 	}
 	if !harnessToolExecutionTurnActive(row.TurnState) {
@@ -127,7 +142,7 @@ func (d *DB) InspectHarnessToolExecution(ctx context.Context, ref HarnessTurnRef
 	}, nil
 }
 
-func (d *DB) DispatchHarnessSandboxToolCall(ctx context.Context, ref HarnessTurnRef, toolUUID string, submission SandboxToolCallSubmission) (HarnessToolDispatchResult, error) {
+func (d *DB) DispatchHarnessSandboxToolCall(ctx context.Context, ref HarnessTurnRef, toolUUID string, dispatchAttempt int, submission SandboxToolCallSubmission) (HarnessToolDispatchResult, error) {
 	ref = ref.normalized()
 	var dispatch HarnessToolDispatchResult
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
@@ -153,7 +168,7 @@ func (d *DB) DispatchHarnessSandboxToolCall(ctx context.Context, ref HarnessTurn
 		if err != nil {
 			return err
 		}
-		if !found || toolRow.Result != nil || toolRow.DispatchState != HarnessToolDispatchQueued || toolRow.Pool != sessioncontract.HarnessToolPoolSandbox {
+		if !found || toolRow.Result != nil || toolRow.DispatchState != HarnessToolDispatchQueued || toolRow.DispatchAttempt != dispatchAttempt || toolRow.Pool != sessioncontract.HarnessToolPoolSandbox {
 			dispatch = HarnessToolDispatchResult{Status: HarnessToolExecutionIgnored}
 			return nil
 		}
@@ -162,7 +177,7 @@ func (d *DB) DispatchHarnessSandboxToolCall(ctx context.Context, ref HarnessTurn
 		if err != nil {
 			return err
 		}
-		rows, err := cloudMapper.MarkToolExecutionDispatched(ctx, ref, toolUUID, call.UUID)
+		rows, err := cloudMapper.MarkToolExecutionDispatched(ctx, ref, toolUUID, dispatchAttempt, call.UUID)
 		if err != nil {
 			return err
 		}

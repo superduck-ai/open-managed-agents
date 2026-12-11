@@ -1,11 +1,11 @@
-package fantasyadapter
+package fantasy
 
 import (
 	"encoding/json"
-	"errors"
 	"strings"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
 )
 
 type toolInputBlock struct {
@@ -20,13 +20,18 @@ type toolInputs struct {
 	byID   map[harness.ToolCallID]*toolInputBlock
 }
 
+func isValidJSONObject(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed))
+}
+
 func (t *toolInputs) start(id, name string) error {
 	if id == "" || name == "" {
-		return errors.New("tool input started without an ID or name")
+		return llm.NewError(llm.CodeMalformedResponse, "tool input started without an ID or name", nil)
 	}
 	callID := harness.ToolCallID(id)
 	if t.byID[callID] != nil {
-		return errors.New("duplicate tool call ID in model stream")
+		return llm.NewError(llm.CodeMalformedResponse, "duplicate tool call ID in model stream", nil)
 	}
 	if t.byID == nil {
 		t.byID = make(map[harness.ToolCallID]*toolInputBlock)
@@ -40,7 +45,7 @@ func (t *toolInputs) start(id, name string) error {
 func (t *toolInputs) delta(id, delta string) error {
 	block := t.byID[harness.ToolCallID(id)]
 	if id == "" || block == nil || block.ended {
-		return errors.New("tool input delta has no open block")
+		return llm.NewError(llm.CodeMalformedResponse, "tool input delta has no open block", nil)
 	}
 	block.arguments.WriteString(delta)
 	return nil
@@ -49,18 +54,21 @@ func (t *toolInputs) delta(id, delta string) error {
 func (t *toolInputs) end(id string) error {
 	block := t.byID[harness.ToolCallID(id)]
 	if id == "" || block == nil || block.ended {
-		return errors.New("tool input end has no open block")
+		return llm.NewError(llm.CodeMalformedResponse, "tool input end has no open block", nil)
 	}
 	block.ended = true
 	return nil
 }
 
 func (t *toolInputs) confirm(call harness.ToolCall) error {
-	if call.ID == "" || call.Name == "" || !json.Valid([]byte(call.Arguments)) {
-		return errors.New("incomplete tool call in model stream")
+	if call.ID == "" || call.Name == "" {
+		return llm.NewError(llm.CodeMalformedResponse, "incomplete tool call in model stream", nil)
 	}
 	block := t.byID[call.ID]
 	if block == nil {
+		if !isValidJSONObject(call.Arguments) {
+			return llm.NewError(llm.CodeInvalidToolArguments, "invalid tool input arguments", nil)
+		}
 		if t.byID == nil {
 			t.byID = make(map[harness.ToolCallID]*toolInputBlock)
 		}
@@ -70,16 +78,16 @@ func (t *toolInputs) confirm(call harness.ToolCall) error {
 		return nil
 	}
 	if block.confirmed {
-		return errors.New("duplicate tool call ID in model stream")
+		return llm.NewError(llm.CodeMalformedResponse, "duplicate tool call ID in model stream", nil)
 	}
 	if !block.ended || block.call.Name != call.Name {
-		return errors.New("completed tool call does not match its input block")
+		return llm.NewError(llm.CodeMalformedResponse, "completed tool call does not match its input block", nil)
 	}
 	if block.arguments.Len() > 0 {
 		call.Arguments = block.arguments.String()
-		if !json.Valid([]byte(call.Arguments)) {
-			return errors.New("invalid tool input arguments")
-		}
+	}
+	if !isValidJSONObject(call.Arguments) {
+		return llm.NewError(llm.CodeInvalidToolArguments, "invalid tool input arguments", nil)
 	}
 	block.call = call
 	block.ended, block.confirmed = true, true

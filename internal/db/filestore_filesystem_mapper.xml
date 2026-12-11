@@ -163,13 +163,16 @@
             AND EXISTS (
             SELECT 1
             FROM environment_sandboxes sandbox
-            JOIN environment_work work
+            LEFT JOIN environment_work work
             ON work.uuid = sandbox.work_uuid
             AND work.workspace_uuid = sandbox.workspace_uuid
             WHERE sandbox.uuid = #{sandboxUUID}
             AND sandbox.workspace_uuid = w.uuid
             AND sandbox.state IN ('creating', 'running')
-            AND work.session_uuid = s.uuid
+            AND (
+                (sandbox.work_uuid IS NULL AND sandbox.session_uuid = s.uuid)
+                OR (sandbox.work_uuid IS NOT NULL AND work.session_uuid = s.uuid)
+            )
             )
         </if>
         ORDER BY (fs.external_id = #{filesystemID}) DESC

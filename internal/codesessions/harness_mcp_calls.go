@@ -112,6 +112,18 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 		h.logger.WarnContext(ctx, "settle waiting mcp tool failed", "session_uuid", event.SessionUUID, "tool_uuid", event.ToolUUID, "error", err)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
+	mcpEnd := time.Time{}
+	if call.FinishedAt != nil {
+		mcpEnd = *call.FinishedAt
+	}
+	mcpErrType := ""
+	switch call.State {
+	case db.HarnessMCPCallStateAuthFailed:
+		mcpErrType = "mcp_authentication_failed_error"
+	case db.HarnessMCPCallStateConnectionFailed:
+		mcpErrType = "mcp_connection_failed_error"
+	}
+	h.emitSettledHarnessToolSpan(ctx, code, settlement, inspection.Tool, threadExternalID, call.ServerName, time.Time{}, mcpEnd, result, mcpErrType, true)
 	if settlement.Status == db.HarnessToolEventSettled && (call.State == db.HarnessMCPCallStateAuthFailed || call.State == db.HarnessMCPCallStateConnectionFailed) {
 		errThread := ""
 		if threadExternalID != "root" {

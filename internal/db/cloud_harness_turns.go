@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/tracecontext"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -66,6 +68,8 @@ type HarnessTurnClaim struct {
 	Subagent       *SessionThread
 	Task           HarnessTask
 	Watermark      HarnessThreadWatermark
+	TraceAnchor    HarnessTraceAnchor
+	LLMRetry       *HarnessLLMRetryState
 	Superseded     bool
 }
 
@@ -83,6 +87,8 @@ const (
 	HarnessModelEnd
 	HarnessModelError
 	HarnessModelThinking
+	HarnessModelDeferRetry
+	HarnessModelTerminalError
 )
 
 type HarnessModelCompletion struct {
@@ -95,6 +101,8 @@ type HarnessModelCompletion struct {
 	PreCompactionTokens int64
 	CompactionSummary   string
 	TokenAnchor         *HarnessTokenAnchor
+	DeferredRetry       *HarnessLLMRetryState
+	ErrorType           string
 }
 
 func (r harnessTurnRow) isChild() bool {
@@ -236,6 +244,8 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		Subagent:       subagent,
 		Task:           task,
 		Watermark:      watermark,
+		TraceAnchor:    row.traceAnchor(),
+		LLMRetry:       row.llmRetry(task),
 	}, nil
 }
 
@@ -256,7 +266,11 @@ func lockHarnessDelivery(ctx context.Context, mapper CloudHarnessMapper, turns H
 			return harnessTurnRow{}, ErrNotFound
 		}
 		if first == ref.UUID {
-			row, err := mapper.CreateForInput(ctx, ref)
+			traceAnchor, err := resolveQueuedTurnTraceAnchor(ctx, turns, ref)
+			if err != nil {
+				return harnessTurnRow{}, err
+			}
+			row, err := mapper.CreateForInput(ctx, harnessCreateTurnParams{Ref: ref, Trace: traceAnchor})
 			if err != nil {
 				return harnessTurnRow{}, mapNoRows(err)
 			}
@@ -301,6 +315,27 @@ func (d *DB) ReleaseHarnessTurn(ctx context.Context, lease HarnessTurnLease) err
 	})
 }
 
+func (d *DB) SaveHarnessLLMRetry(ctx context.Context, lease HarnessTurnLease, state HarnessLLMRetryState) error {
+	lease = lease.normalized()
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewCloudHarnessMapper(executor)
+		if _, err := mapper.LockModelLease(ctx, lease); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrWorkerEpochMismatch
+			}
+			return err
+		}
+		return requireHarnessLease(mapper.SaveLLMRetry(ctx, harnessLLMRetryParams{
+			Lease:     lease,
+			RetryJSON: string(raw),
+		}))
+	})
+}
+
 func requireHarnessLease(count int64, err error) error {
 	if err == nil && count != 1 {
 		return ErrWorkerEpochMismatch
@@ -323,32 +358,9 @@ func (d *DB) RecordHarnessModelEvents(ctx context.Context, lease HarnessTurnLeas
 }
 
 func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lease HarnessTurnLease, codeSession CodeSession, phase HarnessModelPhase, events []SessionEvent, completion *HarnessModelCompletion) ([]SessionEvent, error) {
-	ref := lease.Ref
-	session, err := lockSessionForEvents(ctx, NewSessionMapper(executor), ref.WorkspaceUUID, codeSession.SessionExternalID)
+	session, row, err := lockHarnessEventRecordTx(ctx, executor, lease, codeSession, phase)
 	if err != nil {
 		return nil, err
-	}
-	if !harnessSessionMatches(session, ref) || codeSession.UUID != lease.CodeSessionUUID {
-		return nil, ErrWorkerEpochMismatch
-	}
-	mapper := NewCloudHarnessMapper(executor)
-	if _, err := mapper.LockModelLease(ctx, lease); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			err = ErrWorkerEpochMismatch
-		}
-		return nil, err
-	}
-	if phase == HarnessModelStart {
-		if err := requireHarnessLease(mapper.StartModel(ctx, lease)); err != nil {
-			return nil, err
-		}
-	}
-	row, found, err := mapper.Lock(ctx, ref)
-	if err != nil {
-		return nil, err
-	}
-	if !found || row.WorkerEpoch != lease.Epoch || row.State != "running" {
-		return nil, ErrWorkerEpochMismatch
 	}
 
 	var confirmed []SessionEvent
@@ -365,6 +377,9 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 	if phase == HarnessModelStart || phase == HarnessModelThinking {
 		return append(confirmed, batch.Events...), nil
 	}
+	if phase == HarnessModelDeferRetry {
+		return deferHarnessModelRetryTx(ctx, NewCloudHarnessMapper(executor), lease, batch.Events, completion)
+	}
 	if row.TaskKind == HarnessCompactionTask {
 		return completeHarnessCompactionTx(ctx, executor, session, codeSession, lease, row, phase, batch.Events, completion)
 	}
@@ -377,11 +392,70 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 			return resultEvents, err
 		}
 	}
-	if row.isChild() && (phase == HarnessModelEnd || row.Attempts >= HarnessModelAttempts) {
-		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, completion)
+	if row.isChild() && (phase == HarnessModelEnd || phase == HarnessModelTerminalError || row.Attempts >= HarnessModelAttempts) {
+		var childCompletion *HarnessModelCompletion
+		if phase == HarnessModelEnd {
+			childCompletion = completion
+		}
+		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, childCompletion)
 		return append(batch.Events, extra...), err
 	}
-	return finishHarnessEventsTx(ctx, executor, session, lease, row, phase, batch.Events)
+	errorType := ""
+	if completion != nil {
+		errorType = completion.ErrorType
+	}
+	return finishHarnessEventsTx(ctx, executor, session, lease, row, phase, errorType, batch.Events)
+}
+
+func lockHarnessEventRecordTx(ctx context.Context, executor yourbatis.Executor, lease HarnessTurnLease, codeSession CodeSession, phase HarnessModelPhase) (Session, harnessTurnRow, error) {
+	ref := lease.Ref
+	session, err := lockSessionForEvents(ctx, NewSessionMapper(executor), ref.WorkspaceUUID, codeSession.SessionExternalID)
+	if err != nil {
+		return Session{}, harnessTurnRow{}, err
+	}
+	if !harnessSessionMatches(session, ref) || codeSession.UUID != lease.CodeSessionUUID {
+		return Session{}, harnessTurnRow{}, ErrWorkerEpochMismatch
+	}
+	mapper := NewCloudHarnessMapper(executor)
+	if _, err := mapper.LockModelLease(ctx, lease); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = ErrWorkerEpochMismatch
+		}
+		return Session{}, harnessTurnRow{}, err
+	}
+	if phase == HarnessModelStart {
+		if err := requireHarnessLease(mapper.StartModel(ctx, lease)); err != nil {
+			return Session{}, harnessTurnRow{}, err
+		}
+	}
+	row, found, err := mapper.Lock(ctx, ref)
+	if err != nil {
+		return Session{}, harnessTurnRow{}, err
+	}
+	if !found || row.WorkerEpoch != lease.Epoch || row.State != "running" {
+		return Session{}, harnessTurnRow{}, ErrWorkerEpochMismatch
+	}
+	return session, row, nil
+}
+
+func deferHarnessModelRetryTx(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, stored []SessionEvent, completion *HarnessModelCompletion) ([]SessionEvent, error) {
+	if completion == nil || completion.DeferredRetry == nil {
+		return nil, ErrInvalidState
+	}
+	raw, err := json.Marshal(completion.DeferredRetry)
+	if err != nil {
+		return nil, err
+	}
+	if err := requireHarnessLease(mapper.DeferModelRetry(ctx, harnessLLMRetryParams{
+		Lease:     lease,
+		RetryJSON: string(raw),
+	})); err != nil {
+		return nil, err
+	}
+	if err := mapper.RevokeModelLease(ctx, lease); err != nil {
+		return nil, err
+	}
+	return stored, nil
 }
 
 func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, stored []SessionEvent, completion HarnessModelCompletion) (bool, []SessionEvent, error) {
@@ -464,7 +538,7 @@ func confirmHarnessModelInputTx(ctx context.Context, executor yourbatis.Executor
 	return confirmHarnessInputTx(ctx, mapper, input, time.Now().UTC())
 }
 
-func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent) ([]SessionEvent, error) {
+func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, errorType string, stored []SessionEvent) ([]SessionEvent, error) {
 	mapper := NewCloudHarnessMapper(executor)
 	result := harnessFinishParams{Lease: lease, State: "pending"}
 	stopReason := ""
@@ -474,7 +548,7 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 			return nil, ErrInvalidState
 		}
 		result.State, stopReason = "completed", "end_turn"
-	} else if row.Attempts >= HarnessModelAttempts {
+	} else if phase == HarnessModelTerminalError || row.Attempts >= HarnessModelAttempts {
 		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
 			return nil, err
 		}
@@ -489,11 +563,15 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	if stopReason == "" {
 		return stored, nil
 	}
-	settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, stopReason, time.Time{})
+	settled, err := settleHarnessTurnWithErrorTx(ctx, executor, session, row.InputEventUUID, stopReason, errorType, time.Time{})
 	return append(stored, settled...), err
 }
 
 func settleHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, turnUUID, stopReason string, at time.Time) ([]SessionEvent, error) {
+	return settleHarnessTurnWithErrorTx(ctx, executor, session, turnUUID, stopReason, "", at)
+}
+
+func settleHarnessTurnWithErrorTx(ctx context.Context, executor yourbatis.Executor, session Session, turnUUID, stopReason, errorType string, at time.Time) ([]SessionEvent, error) {
 	if err := NewHarnessTurnMapper(executor).Delete(ctx, harnessTurnRef(session, turnUUID)); err != nil {
 		return nil, err
 	}
@@ -508,6 +586,31 @@ func settleHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, sessi
 	result, err := confirmHarnessInputTx(ctx, mapper, input, at)
 	if err != nil {
 		return nil, err
+	}
+	if stopReason == "retries_exhausted" {
+		publicErrorType := cmp.Or(errorType, "model_request_failed_error")
+		errID := derivedStatusEventID(input.ExternalID, "session.error")
+		errPayload, err := json.Marshal(map[string]any{
+			"id":           errID,
+			"type":         "session.error",
+			"processed_at": at.UTC().Format(time.RFC3339Nano),
+			"error": map[string]any{
+				"type":         publicErrorType,
+				"message":      "The model request could not be completed.",
+				"retry_status": map[string]any{"type": "exhausted"},
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		errBatch, err := insertSessionHistoryTx(ctx, executor, session, []SessionEvent{{
+			UUID: uuid.NewString(), ExternalID: errID,
+			EventType: "session.error", Payload: errPayload, CreatedAt: at, ProcessedAt: at,
+		}})
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, errBatch.Events...)
 	}
 	payload, err := json.Marshal(sessionStatusPayload{StopReason: &sessionStopReason{Type: stopReason}})
 	if err != nil {
@@ -555,4 +658,32 @@ func confirmHarnessInputTx(ctx context.Context, mapper SessionEventMapper, input
 		return nil, err
 	}
 	return []SessionEvent{processed.event()}, nil
+}
+
+func resolveQueuedTurnTraceAnchor(ctx context.Context, turns HarnessTurnMapper, ref HarnessTurnRef) (HarnessTraceAnchor, error) {
+	nowMs := time.Now().UTC().UnixMilli()
+	anchor := HarnessTraceAnchor{
+		TurnSpanID:       tracecontext.NewSpanID(),
+		Sampled:          true,
+		TurnStartedAt:    nowMs,
+		SegmentStartedAt: nowMs,
+	}
+	row, found, err := turns.Find(ctx, ref)
+	if err != nil {
+		return HarnessTraceAnchor{}, err
+	}
+	if found && len(row.InputMessage) > 0 {
+		var message HarnessTurnMessage
+		if json.Unmarshal(row.InputMessage, &message) == nil {
+			if parts, ok := tracecontext.ParseParts(message.TraceParent, message.TraceState); ok {
+				anchor.TraceID = parts.TraceID
+				anchor.ParentSpanID = parts.SpanID
+				anchor.TraceState = parts.TraceState
+				anchor.Sampled = parts.Sampled
+				return anchor, nil
+			}
+		}
+	}
+	anchor.TraceID = tracecontext.NewTraceID()
+	return anchor, nil
 }

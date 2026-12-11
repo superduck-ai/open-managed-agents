@@ -220,3 +220,37 @@ func TestSanitizeUnrelatedUUIDDoesNotBecomeChildThread(t *testing.T) {
 		t.Fatalf("unrelated UUID changed public tool identity: %s", got)
 	}
 }
+
+func TestSanitizeKeepsGenAIUsageAttributesInMetadataOnly(t *testing.T) {
+	intAttr := func(key string, val int64) *commonpb.KeyValue {
+		return &commonpb.KeyValue{Key: key, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: val}}}
+	}
+	modelSpan := span("oma.model_request",
+		stringAttribute("gen_ai.operation.name", "chat"),
+		intAttr("gen_ai.usage.input_tokens", 100),
+		intAttr("gen_ai.usage.output_tokens", 40),
+		intAttr("gen_ai.usage.cache_read.input_tokens", 80),
+		intAttr("gen_ai.usage.cache_creation.input_tokens", 20),
+		intAttr("gen_ai.usage.reasoning.output_tokens", 12),
+		stringAttribute("gen_ai.output.messages", `[{"role":"assistant","parts":[{"type":"text","content":"hi"}]}]`),
+	)
+	deliveries, rejected, err := PrepareDeliveries(request(modelSpan), testSource, []db.TelemetryDestination{destination("meta", "metadata_only", DefaultBudget)})
+	if err != nil || rejected != 0 || len(deliveries) != 1 {
+		t.Fatalf("PrepareDeliveries() = %d, rejected=%d, err=%v", len(deliveries), rejected, err)
+	}
+	values := attributes(decode(t, deliveries[0].Payload).ResourceSpans[0].ScopeSpans[0].Spans[0])
+	if _, hasContent := values["gen_ai.output.messages"]; hasContent {
+		t.Fatal("metadata_only destination retained gen_ai.output.messages")
+	}
+	for key, want := range map[string]int64{
+		"gen_ai.usage.input_tokens":                100,
+		"gen_ai.usage.output_tokens":               40,
+		"gen_ai.usage.cache_read.input_tokens":     80,
+		"gen_ai.usage.cache_creation.input_tokens": 20,
+		"gen_ai.usage.reasoning.output_tokens":     12,
+	} {
+		if values[key].GetIntValue() != want {
+			t.Fatalf("%s = %d, want %d", key, values[key].GetIntValue(), want)
+		}
+	}
+}

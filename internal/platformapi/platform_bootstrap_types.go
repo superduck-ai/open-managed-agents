@@ -47,28 +47,34 @@ type OrganizationAccessOrganization struct {
 }
 
 type BootstrapCompatibilityResponse struct {
-	OrganizationAccess       *OrganizationAccess    `json:"organization_access"`
-	PlatformAccess           PlatformAccess         `json:"platform_access"`
-	CSRFToken                string                 `json:"csrf_token"`
-	Account                  *Account               `json:"account"`
-	Statsig                  *BootstrapStatsig      `json:"statsig,omitempty"`
-	Growthbook               *BootstrapGrowthbook   `json:"growthbook,omitempty"`
-	OrgStatsig               BootstrapStatsig       `json:"org_statsig"`
-	OrgGrowthbook            BootstrapGrowthbook    `json:"org_growthbook"`
-	CurrentUserAccess        CurrentUserAccess      `json:"current_user_access"`
-	IntercomAccountHash      any                    `json:"intercom_account_hash"`
-	Locale                   any                    `json:"locale"`
-	SystemPrompts            map[string]any         `json:"system_prompts"`
-	GatedMessages            BootstrapGatedMessages `json:"gated_messages"`
-	GatedImports             map[string]any         `json:"gated_imports"`
-	ServerLocalizations      map[string]string      `json:"server_localizations,omitempty"`
-	ClaudeAITranslationsPath string                 `json:"claude_ai_translations_path,omitempty"`
-	Metadata                 map[string]any         `json:"metadata,omitempty"`
+	OrganizationAccess       *OrganizationAccess       `json:"organization_access"`
+	PlatformAccess           PlatformAccess            `json:"platform_access"`
+	CSRFToken                string                    `json:"csrf_token"`
+	Account                  *Account                  `json:"account"`
+	SessionExecutionRuntimes *SessionExecutionRuntimes `json:"session_execution_runtimes,omitempty"`
+	Statsig                  *BootstrapStatsig         `json:"statsig,omitempty"`
+	Growthbook               *BootstrapGrowthbook      `json:"growthbook,omitempty"`
+	OrgStatsig               BootstrapStatsig          `json:"org_statsig"`
+	OrgGrowthbook            BootstrapGrowthbook       `json:"org_growthbook"`
+	CurrentUserAccess        CurrentUserAccess         `json:"current_user_access"`
+	IntercomAccountHash      any                       `json:"intercom_account_hash"`
+	Locale                   any                       `json:"locale"`
+	SystemPrompts            map[string]any            `json:"system_prompts"`
+	GatedMessages            BootstrapGatedMessages    `json:"gated_messages"`
+	GatedImports             map[string]any            `json:"gated_imports"`
+	ServerLocalizations      map[string]string         `json:"server_localizations,omitempty"`
+	ClaudeAITranslationsPath string                    `json:"claude_ai_translations_path,omitempty"`
+	Metadata                 map[string]any            `json:"metadata,omitempty"`
 }
 
 type PlatformAccess struct {
 	Role        *string  `json:"role"`
 	Permissions []string `json:"permissions"`
+}
+
+type SessionExecutionRuntimes struct {
+	Available []string `json:"available"`
+	Default   string   `json:"default"`
 }
 
 type BootstrapStatsig struct {

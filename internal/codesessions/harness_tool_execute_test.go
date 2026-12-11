@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -51,5 +52,29 @@ func TestPublishDispatchableHarnessToolExecutionsNoopsWithoutPublisher(t *testin
 	}
 	if err := handler.replayUnsettledHarnessToolEvents(context.Background()); err != nil {
 		t.Fatalf("unexpected error without tool event publisher: %v", err)
+	}
+	if err := handler.maintainHarnessSandboxProvisions(context.Background()); err != nil {
+		t.Fatalf("unexpected error without provision db: %v", err)
+	}
+}
+
+func TestAsyncSandboxProvisionConfigurationAndErrorFormatting(t *testing.T) {
+	svc := (&Service{}).WithSandboxProvisionTimeout(5 * time.Minute)
+	if svc.sandboxProvisionTimeout != 5*time.Minute {
+		t.Fatalf("unexpected provision timeout: %s", svc.sandboxProvisionTimeout)
+	}
+	if got := formatFailedSandboxProvisionToolText(""); got != "Sandbox provisioning failed." {
+		t.Fatalf("empty reason text = %q", got)
+	}
+	if got := formatFailedSandboxProvisionToolText("invalid package"); got != "Sandbox provisioning failed: invalid package" {
+		t.Fatalf("reason text = %q", got)
+	}
+	svc.harnessToolExecuteWake = make(chan struct{}, 1)
+	handler := &Handler{service: svc, logger: slog.New(slog.DiscardHandler)}
+	handler.OnSandboxProvisionReady(t.Context(), "cs-1", 1)
+	select {
+	case <-svc.harnessToolExecuteWake:
+	default:
+		t.Fatal("OnSandboxProvisionReady did not trigger harnessToolExecuteWake")
 	}
 }

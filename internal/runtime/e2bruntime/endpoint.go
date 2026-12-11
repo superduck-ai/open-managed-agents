@@ -28,15 +28,28 @@ func (p *E2BProvider) ServiceEndpoint(ctx context.Context, sandboxID string, por
 	ctx, finish := observeProviderCall(ctx, "service_endpoint", sandboxID)
 	defer func() { finish(err) }()
 	if p.cfg.LocalPortLookup {
-		if _, err := p.connect(ctx, sandboxID); err != nil {
+		sandbox, fromCache, err := p.getSandbox(ctx, sandboxID)
+		if err != nil {
 			return "", classifySandboxError(err)
 		}
-		return p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+		endpoint, err = p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+		if err != nil && fromCache && (errors.Is(err, sandboxruntime.ErrSandboxNotFound) || errors.Is(err, errInvalidServiceEndpoint)) {
+			reconnected, reconnErr := p.reconnectSandbox(ctx, sandboxID, sandbox)
+			if reconnErr != nil {
+				return "", classifySandboxError(reconnErr)
+			}
+			sandbox = reconnected
+			endpoint, err = p.publishedServiceEndpoint(ctx, sandboxID, port, path)
+		}
+		if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+			p.sandboxHandles.evictIfSame(sandboxID, sandbox)
+		}
+		return endpoint, err
 	}
 	key := sandboxID + ":" + strconv.Itoa(port)
 	host, ok := p.serviceHosts.get(key, time.Now())
 	if !ok {
-		sandbox, err := p.connect(ctx, sandboxID)
+		sandbox, _, err := p.getSandbox(ctx, sandboxID)
 		if err != nil {
 			return "", classifySandboxError(err)
 		}

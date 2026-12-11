@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 const (
@@ -22,6 +23,10 @@ type Backend interface {
 	List(context.Context, Scope, Window, ListQuery) (ActivityList, error)
 	Page(context.Context, Scope, Window, string, int64) (Page, error)
 	Dashboard(context.Context, Scope, Window, []string, DashboardRequest) (map[string][]Row, error)
+}
+
+type spanPageBackend interface {
+	SpanPage(context.Context, Scope, Window, string, int64) (Page, error)
 }
 
 type Store interface {
@@ -58,15 +63,22 @@ func (s *Service) authorize(ctx context.Context, scope Scope) error {
 }
 
 func (s *Service) authorizeFilters(ctx context.Context, scope Scope) error {
+	_, err := s.authorizeFiltersRuntime(ctx, scope)
+	return err
+}
+
+func (s *Service) authorizeFiltersRuntime(ctx context.Context, scope Scope) (string, error) {
 	if err := s.authorize(ctx, scope); err != nil || scope.SessionID == "" {
-		return err
+		return "", err
 	}
-	if _, found, err := s.store.GetSession(ctx, scope.WorkspaceUUID, scope.SessionID); err != nil {
-		return unavailable(err)
-	} else if !found {
-		return notFound()
+	session, found, err := s.store.GetSession(ctx, scope.WorkspaceUUID, scope.SessionID)
+	if err != nil {
+		return "", unavailable(err)
 	}
-	return nil
+	if !found {
+		return "", notFound()
+	}
+	return session.ExecutionRuntime, nil
 }
 
 func (s *Service) visibleSessions(ctx context.Context, workspaceUUID string, ids []string) (map[string]db.SessionTrajectorySummary, error) {
@@ -134,7 +146,7 @@ func (s *Service) Page(ctx context.Context, scope Scope, window Window, target T
 	if err := s.authorize(ctx, scope); err != nil {
 		return Page{}, err
 	}
-	segments, err := s.segments(ctx, scope.WorkspaceUUID, target)
+	session, segments, err := s.segments(ctx, scope.WorkspaceUUID, target)
 	if err != nil {
 		return Page{}, err
 	}
@@ -151,7 +163,16 @@ func (s *Service) Page(ctx context.Context, scope Scope, window Window, target T
 		}
 		selected = target.Segment
 	}
-	page, err := s.backend.Page(ctx, scope, window, selected, after)
+	var page Page
+	if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
+		if spanBackend, ok := s.backend.(spanPageBackend); ok {
+			page, err = spanBackend.SpanPage(ctx, scope, window, selected, after)
+		} else {
+			page, err = s.backend.Page(ctx, scope, window, selected, after)
+		}
+	} else {
+		page, err = s.backend.Page(ctx, scope, window, selected, after)
+	}
 	if err != nil {
 		return Page{}, err
 	}
@@ -160,33 +181,35 @@ func (s *Service) Page(ctx context.Context, scope Scope, window Window, target T
 	return page, nil
 }
 
-func (s *Service) segments(ctx context.Context, workspaceUUID string, target Target) ([]Segment, error) {
-	if _, found, err := s.store.GetSession(ctx, workspaceUUID, target.SessionID); err != nil {
-		return nil, unavailable(err)
-	} else if !found {
-		return nil, notFound()
+func (s *Service) segments(ctx context.Context, workspaceUUID string, target Target) (db.Session, []Segment, error) {
+	session, found, err := s.store.GetSession(ctx, workspaceUUID, target.SessionID)
+	if err != nil {
+		return db.Session{}, nil, unavailable(err)
+	}
+	if !found {
+		return db.Session{}, nil, notFound()
 	}
 	if target.ThreadID != "" {
 		thread, err := s.store.GetSessionThread(ctx, workspaceUUID, target.SessionID, target.ThreadID)
 		if errors.Is(err, db.ErrNotFound) {
-			return nil, notFound()
+			return db.Session{}, nil, notFound()
 		}
 		if err != nil {
-			return nil, unavailable(err)
+			return db.Session{}, nil, unavailable(err)
 		}
 		if thread.ParentThreadUUID != nil {
-			return []Segment{{ID: thread.ExternalID, StartedAt: thread.CreatedAt}}, nil
+			return session, []Segment{{ID: thread.ExternalID, StartedAt: thread.CreatedAt}}, nil
 		}
 	}
 	codeSessions, err := s.store.ListCodeSessionSegments(ctx, workspaceUUID, target.SessionID)
 	if err != nil {
-		return nil, unavailable(err)
+		return db.Session{}, nil, unavailable(err)
 	}
 	segments := make([]Segment, 0, len(codeSessions))
 	for _, codeSession := range codeSessions {
 		segments = append(segments, Segment{ID: codeSession.ExternalID, StartedAt: codeSession.CreatedAt})
 	}
-	return segments, nil
+	return session, segments, nil
 }
 
 func ParseWindow(start, end string) (Window, error) {

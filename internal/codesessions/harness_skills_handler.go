@@ -3,12 +3,13 @@ package codesessions
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill/toolskill"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -110,45 +111,46 @@ func (h *Handler) harnessSkillOutcome(ctx context.Context, code db.CodeSession, 
 }
 
 func (s *Service) resolveHarnessSkillOutcome(ctx context.Context, code db.CodeSession, snapshot json.RawMessage, threadID string, arguments json.RawMessage) sessioncontract.HarnessToolResult {
-	var args struct {
-		Name string `json:"name"`
+	listFn := func(callCtx context.Context) (skill.CatalogSnapshot, error) {
+		docs, err := s.sessionSkillDocuments(callCtx, code, snapshot, "", threadID)
+		if err != nil {
+			return skill.CatalogSnapshot{}, err
+		}
+		summaries, err := ParseHarnessSkillCatalog(toHarnessSkillDocuments(docs))
+		if err != nil {
+			return skill.CatalogSnapshot{}, err
+		}
+		return skill.CatalogSnapshot{
+			Skills:   summaries,
+			Complete: true,
+		}, nil
 	}
-	if err := json.Unmarshal(arguments, &args); err != nil {
-		return failedHarnessSkill("Invalid skill arguments.")
+	loadFn := func(callCtx context.Context, target skill.Summary) (*skill.Definition, error) {
+		directory, err := HarnessSkillDirectory(target.Path)
+		if err != nil {
+			return nil, err
+		}
+		docs, err := s.sessionSkillDocuments(callCtx, code, snapshot, directory, threadID)
+		if err != nil {
+			return nil, err
+		}
+		if len(docs) != 1 {
+			return nil, nil
+		}
+		def, _, err := ParseHarnessSkillDocument(toHarnessSkillDocuments(docs)[0])
+		if err != nil {
+			return nil, err
+		}
+		return &def, nil
 	}
-	if !IsHarnessSkillName(args.Name) {
-		return failedHarnessSkill(fmt.Sprintf("invalid skill name %q", args.Name))
+	res := toolskill.Execute(ctx, listFn, loadFn, nil, "", arguments)
+	return sessioncontract.HarnessToolResult{
+		Text:   res.Text,
+		Failed: res.Failed,
 	}
-	catalogDocs, err := s.sessionSkillDocuments(ctx, code, snapshot, "", threadID)
-	if err != nil {
-		return failedHarnessSkill(fmt.Sprintf("skill %q could not be loaded", args.Name))
-	}
-	catalog, err := parseRuntimeSkillDocuments(catalogDocs)
-	if err != nil {
-		return failedHarnessSkill(fmt.Sprintf("skill %q could not be loaded", args.Name))
-	}
-	summary, found := findHarnessSkill(catalog, args.Name)
-	if !found {
-		return failedHarnessSkill(fmt.Sprintf("skill %q is unknown or no longer available", args.Name))
-	}
-	if !summary.ModelInvocable {
-		return failedHarnessSkill(fmt.Sprintf("skill %q is not available for model invocation", args.Name))
-	}
-	loadedDocs, err := s.sessionSkillDocuments(ctx, code, snapshot, summary.Directory, threadID)
-	if err != nil {
-		return failedHarnessSkill(fmt.Sprintf("skill %q could not be loaded", args.Name))
-	}
-	loaded, err := parseRuntimeSkillDocuments(loadedDocs)
-	if err != nil || len(loaded) != 1 || loaded[0].Name != args.Name {
-		return failedHarnessSkill(fmt.Sprintf("skill %q is unknown or no longer available", args.Name))
-	}
-	if !loaded[0].ModelInvocable {
-		return failedHarnessSkill(fmt.Sprintf("skill %q is not available for model invocation", args.Name))
-	}
-	return sessioncontract.HarnessToolResult{Text: RenderHarnessSkillContent(loaded[0])}
 }
 
-func parseRuntimeSkillDocuments(docs []runtimeSkillDocument) ([]HarnessSkillDefinition, error) {
+func toHarnessSkillDocuments(docs []runtimeSkillDocument) []HarnessSkillDocument {
 	items := make([]HarnessSkillDocument, 0, len(docs))
 	for _, doc := range docs {
 		items = append(items, HarnessSkillDocument{
@@ -159,18 +161,5 @@ func parseRuntimeSkillDocuments(docs []runtimeSkillDocument) ([]HarnessSkillDefi
 			Document:    doc.Document,
 		})
 	}
-	return ParseHarnessSkillCatalog(items)
-}
-
-func findHarnessSkill(skills []HarnessSkillDefinition, name string) (HarnessSkillDefinition, bool) {
-	for _, skill := range skills {
-		if skill.Name == name {
-			return skill, true
-		}
-	}
-	return HarnessSkillDefinition{}, false
-}
-
-func failedHarnessSkill(text string) sessioncontract.HarnessToolResult {
-	return sessioncontract.HarnessToolResult{Text: text, Failed: true}
+	return items
 }

@@ -12,7 +12,6 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tokenmeter"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/fantasyadapter"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
 )
 
@@ -381,17 +380,16 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 	}
 	summaryMessages := compactionbasic.BuildSummarizationMessages(input.Messages)
 	summaryPrompt := cloudharness.AssembledPrompt{System: input.SystemPrompt}
-	if !modelSupportsImages(scope.model) {
-		summaryMessages = imageoffload.ProjectTextOnlyImages(summaryMessages, "")
-	} else {
-		if err := checkImageRequestBudget(scope.model, summaryPrompt, summaryMessages); err != nil {
-			return compactionbasic.SummaryResult{}, err
-		}
-		var err error
-		summaryMessages, err = w.resolveHistoryMedia(ctx, scope.claim.Lease.Ref.WorkspaceUUID, scope.claim.Lease.Ref.SessionUUID, summaryMessages)
-		if err != nil {
-			return compactionbasic.SummaryResult{}, err
-		}
+	summaryMessages, err := w.prepareOutboundModelHistory(
+		ctx,
+		scope.claim.Lease.Ref.WorkspaceUUID,
+		scope.claim.Lease.Ref.SessionUUID,
+		scope.model,
+		summaryPrompt,
+		summaryMessages,
+	)
+	if err != nil {
+		return compactionbasic.SummaryResult{}, err
 	}
 	summaryCfg := scope.model
 	summaryCfg.effort = ""
@@ -405,15 +403,9 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 		CodeSessionExternalID:   scope.claim.CodeSession.ExternalID,
 		SelectedModel:           summaryCfg.selected,
 	})
-	model, err := w.languageModel(ctx, "compaction", summaryCfg, client)
-	if err != nil {
-		return compactionbasic.SummaryResult{}, err
-	}
-	adapter := fantasyadapter.NewModel(model, nil).
-		WithSystemPrompt(input.SystemPrompt).
-		WithMaxOutputTokens(&summaryCfg.maxOutputTokens).
-		WithAllowMaxTokens(true)
-	completed, modelErr := adapter.Complete(ctx, summaryMessages)
+	callReq := w.buildCallRequest(summaryCfg, summaryPrompt, nil, client, "compaction", true)
+	callReq.History = summaryMessages
+	completed, modelErr := w.effectiveLLMCaller().Complete(ctx, callReq)
 	if modelErr != nil {
 		if isRequestBodyTooLargeError(modelErr) && countRetainedHistoryImages(input.Messages) > 0 {
 			return compactionbasic.SummaryResult{}, &imageoffload.RequiredError{

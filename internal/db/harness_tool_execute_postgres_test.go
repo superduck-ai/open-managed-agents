@@ -35,7 +35,7 @@ func TestHarnessToolExecuteOutboxRunningBatchAndReplayPostgres(t *testing.T) {
 		if item.Pool != sessioncontract.HarnessToolPoolSandbox || item.DispatchState != HarnessToolDispatchQueued {
 			t.Fatalf("unexpected execution item: %+v", item)
 		}
-		if err := store.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID); err != nil {
+		if err := store.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID, item.DispatchAttempt); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -43,7 +43,7 @@ func TestHarnessToolExecuteOutboxRunningBatchAndReplayPostgres(t *testing.T) {
 		t.Fatalf("published items remained dispatchable: (%+v, %v)", remaining, err)
 	}
 
-	inspection, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID)
+	inspection, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt)
 	if err != nil || inspection.Status != HarnessToolExecutionReady {
 		t.Fatalf("inspection = (%+v, %v), want ready", inspection, err)
 	}
@@ -56,16 +56,16 @@ func TestHarnessToolExecuteOutboxRunningBatchAndReplayPostgres(t *testing.T) {
 		Tool: "read", Input: json.RawMessage(`{"file_path":"/tmp/a"}`),
 		QueueTimeout: time.Minute, Timeout: time.Minute,
 	}
-	dispatch, err := store.DispatchHarnessSandboxToolCall(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, submission)
+	dispatch, err := store.DispatchHarnessSandboxToolCall(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt, submission)
 	if err != nil || dispatch.Status != HarnessToolExecutionReady || dispatch.Call.UUID == "" {
 		t.Fatalf("dispatch = (%+v, %v), want ready", dispatch, err)
 	}
 	sandboxCall := dispatch.Call
-	duplicateDispatch, err := store.DispatchHarnessSandboxToolCall(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, submission)
+	duplicateDispatch, err := store.DispatchHarnessSandboxToolCall(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt, submission)
 	if err != nil || duplicateDispatch.Status != HarnessToolExecutionIgnored {
 		t.Fatalf("duplicate dispatch = (%+v, %v), want ignored", duplicateDispatch, err)
 	}
-	duplicate, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID)
+	duplicate, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt)
 	if err != nil || duplicate.Status != HarnessToolExecutionIgnored {
 		t.Fatalf("duplicate inspection = (%+v, %v), want ignored", duplicate, err)
 	}
@@ -130,11 +130,11 @@ func TestHarnessToolExecuteInterruptCancelsQueuedToolPostgres(t *testing.T) {
 	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{interrupt}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	inspection, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID)
+	inspection, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt)
 	if err != nil || inspection.Status != HarnessToolExecutionIgnored {
 		t.Fatalf("interrupted tool execution inspection = (%+v, %v), want ignored", inspection, err)
 	}
-	dispatch, err := store.DispatchHarnessSandboxToolCall(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, SandboxToolCallSubmission{
+	dispatch, err := store.DispatchHarnessSandboxToolCall(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt, SandboxToolCallSubmission{
 		Scope: SandboxToolCallScope{
 			OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID,
 			CodeSessionID: initial.CodeSession.ExternalID, ThreadID: "root",
@@ -180,7 +180,7 @@ func TestDispatchHarnessSandboxToolCallSurvivesWorkerEpochRotationPostgres(t *te
 		t.Fatal(err)
 	}
 
-	dispatch, err := store.DispatchHarnessSandboxToolCall(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, SandboxToolCallSubmission{
+	dispatch, err := store.DispatchHarnessSandboxToolCall(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt, SandboxToolCallSubmission{
 		Scope: SandboxToolCallScope{
 			OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID,
 			CodeSessionID: initial.CodeSession.ExternalID, ThreadID: "root",
@@ -195,7 +195,7 @@ func TestDispatchHarnessSandboxToolCallSurvivesWorkerEpochRotationPostgres(t *te
 	if dispatch.Call.WorkerEpoch != claim.Lease.Epoch {
 		t.Fatalf("dispatched worker_epoch = %d, want live epoch %d", dispatch.Call.WorkerEpoch, claim.Lease.Epoch)
 	}
-	if inspection, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID); err != nil || inspection.Status != HarnessToolExecutionIgnored {
+	if inspection, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt); err != nil || inspection.Status != HarnessToolExecutionIgnored {
 		t.Fatalf("post-dispatch inspection = (%+v, %v), want ignored", inspection, err)
 	}
 }

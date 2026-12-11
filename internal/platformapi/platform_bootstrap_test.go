@@ -177,3 +177,30 @@ func TestBootstrapPlatformOrganizationWithoutMembership(t *testing.T) {
 		t.Fatalf("body=%+v", body)
 	}
 }
+
+func TestBootstrapSessionExecutionRuntimes(t *testing.T) {
+	store := &sessionBootstrapStore{}
+	disabledRecorder := httptest.NewRecorder()
+	handleBootstrap(store, nil, WithBootstrapCloudHarness(false))(disabledRecorder, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
+	var disabledBody BootstrapCompatibilityResponse
+	if err := json.Unmarshal(disabledRecorder.Body.Bytes(), &disabledBody); err != nil {
+		t.Fatal(err)
+	}
+	if disabledBody.SessionExecutionRuntimes == nil ||
+		disabledBody.SessionExecutionRuntimes.Default != "oma_brain_dsh" ||
+		!slices.Equal(disabledBody.SessionExecutionRuntimes.Available, []string{"oma_brain_dsh"}) {
+		t.Fatalf("disabled runtimes = %+v", disabledBody.SessionExecutionRuntimes)
+	}
+
+	enabledRecorder := httptest.NewRecorder()
+	handleBootstrap(store, nil, WithBootstrapCloudHarness(true))(enabledRecorder, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
+	var enabledBody BootstrapCompatibilityResponse
+	if err := json.Unmarshal(enabledRecorder.Body.Bytes(), &enabledBody); err != nil {
+		t.Fatal(err)
+	}
+	if enabledBody.SessionExecutionRuntimes == nil ||
+		enabledBody.SessionExecutionRuntimes.Default != "cloud_harness" ||
+		!slices.Equal(enabledBody.SessionExecutionRuntimes.Available, []string{"cloud_harness", "oma_brain_dsh"}) {
+		t.Fatalf("enabled runtimes = %+v", enabledBody.SessionExecutionRuntimes)
+	}
+}

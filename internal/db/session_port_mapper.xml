@@ -18,13 +18,17 @@
         ) cs ON true
         LEFT JOIN LATERAL (
             SELECT sb.provider_sandbox_id, sb.state
-            FROM environment_work work
-            JOIN environment_sandboxes sb ON sb.work_uuid = work.uuid
-                AND sb.organization_uuid = work.organization_uuid AND sb.workspace_uuid = work.workspace_uuid
-                AND sb.environment_uuid = work.environment_uuid
-            WHERE work.organization_uuid = s.organization_uuid AND work.workspace_uuid = s.workspace_uuid
+            FROM environment_sandboxes sb
+            LEFT JOIN environment_work work ON work.uuid = sb.work_uuid
+                AND work.organization_uuid = sb.organization_uuid AND work.workspace_uuid = sb.workspace_uuid
+                AND work.environment_uuid = sb.environment_uuid
                 AND work.session_uuid = s.uuid AND work.state = 'active' AND work.deleted_at IS NULL
+            WHERE sb.organization_uuid = s.organization_uuid AND sb.workspace_uuid = s.workspace_uuid
                 AND sb.provider_sandbox_id IS NOT NULL
+                AND (
+                    (sb.work_uuid IS NULL AND sb.session_uuid = s.uuid)
+                    OR (sb.work_uuid IS NOT NULL AND work.uuid IS NOT NULL)
+                )
             ORDER BY sb.created_at DESC, sb.uuid DESC LIMIT 1
         ) sandbox ON true
         WHERE s.uuid = #{sessionUUID}

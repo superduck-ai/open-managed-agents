@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -97,6 +98,8 @@ type HarnessTool struct {
 	SubagentThreadUUID *string
 	Pool               string
 	DispatchState      string
+	DispatchedAt       *time.Time
+	CreatedAt          time.Time
 	SandboxCallUUID    *string
 }
 
@@ -136,6 +139,8 @@ func (r harnessToolRow) tool() HarnessTool {
 		SubagentThreadUUID: r.SubagentThreadUUID,
 		Pool:               r.Pool,
 		DispatchState:      r.DispatchState,
+		DispatchedAt:       r.DispatchedAt,
+		CreatedAt:          r.CreatedAt,
 		SandboxCallUUID:    r.SandboxCallUUID,
 	}
 }
@@ -214,6 +219,24 @@ func (d *DB) HarnessTurnTask(ctx context.Context, ref HarnessTurnRef) (HarnessTa
 		err = ErrNotFound
 	}
 	return row.task(ref), row.State, err
+}
+
+type HarnessTurnTrace struct {
+	TurnNumber  int
+	StepNumber  int
+	TraceAnchor HarnessTraceAnchor
+}
+
+func (d *DB) FindHarnessTurnTrace(ctx context.Context, ref HarnessTurnRef) (HarnessTurnTrace, bool, error) {
+	row, found, err := NewCloudHarnessMapper(d.mapperDB).Find(ctx, ref.normalized())
+	if err != nil || !found {
+		return HarnessTurnTrace{}, found, err
+	}
+	return HarnessTurnTrace{
+		TurnNumber:  row.TurnNumber,
+		StepNumber:  row.StepNumber,
+		TraceAnchor: row.traceAnchor(),
+	}, true, nil
 }
 
 func (d *DB) HarnessTurnRootUUID(ctx context.Context, ref HarnessTurnRef) (string, error) {

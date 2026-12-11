@@ -6,15 +6,20 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment"
 	attremote "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/attachment/remote"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
+	llmfantasy "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/fantasy"
+	llmretry "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/retry"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
@@ -25,34 +30,41 @@ import (
 )
 
 const (
-	leaseDuration   = 75 * time.Second
-	heartbeatPeriod = 10 * time.Second
-	settleTimeout   = 5 * time.Second
-	retryDelay      = 5 * time.Second
+	leaseDuration                 = 75 * time.Second
+	heartbeatPeriod               = 10 * time.Second
+	settleTimeout                 = 5 * time.Second
+	retryDelay                    = 5 * time.Second
+	DefaultLLMRetryInlineMaxDelay = 5 * time.Second
 )
 
 var errNeedsRedelivery = errors.New("harness turn needs redelivery")
 
 type Worker struct {
-	database         *db.DB
-	objects          storage.ObjectStore
-	eventPayloads    *eventpayload.Store
-	queue            *Queue
-	apiURL           string
-	internalClient   *http.Client
-	directModels     *messages.DirectExecutor
-	turnStarter      modelTurnStarter
-	logger           *slog.Logger
-	status           *StatusTracker
-	historyCache     *ConversationCache
-	fileImageCache   *attremote.ByteCache[cachedImageValue]
-	imageStore       *attremote.Store
-	workerID         string
-	pipeline         *cloudharness.StepPipeline
-	compaction       *workerCompactionRuntime
-	compactionConfig *compactionbasic.Config
-	turnContinuation TurnContinuationHandler
-	clock            func() time.Time
+	database               *db.DB
+	objects                storage.ObjectStore
+	eventPayloads          *eventpayload.Store
+	queue                  *Queue
+	apiURL                 string
+	internalClient         *http.Client
+	directModels           *messages.DirectExecutor
+	turnStarter            modelTurnStarter
+	logger                 *slog.Logger
+	status                 *StatusTracker
+	historyCache           *ConversationCache
+	fileImageCache         *attremote.ByteCache[cachedImageValue]
+	imageStore             *attremote.Store
+	workerID               string
+	pipeline               *cloudharness.StepPipeline
+	compaction             *workerCompactionRuntime
+	compactionConfig       *compactionbasic.Config
+	llmCaller              llm.Caller
+	llmRetryPolicy         *llm.RetryPolicy
+	llmRetryInlineMaxDelay *time.Duration
+	streamIdleTimeout      time.Duration
+	turnContinuation       TurnContinuationHandler
+	clock                  func() time.Time
+	agentSpans             *agentspans.Sink
+	primaryThreads         *sync.Map
 }
 
 func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Worker {
@@ -65,6 +77,7 @@ func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Wor
 		logger:         logger,
 		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
 		fileImageCache: attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes),
+		primaryThreads: &sync.Map{},
 	}
 	if pipeline, rt, err := worker.buildStepPipeline(); err == nil {
 		worker.pipeline = pipeline
@@ -104,6 +117,44 @@ func (w *Worker) WithHistoryCache(cache *ConversationCache) *Worker {
 func (w *Worker) WithWorkerID(workerID string) *Worker {
 	w.workerID = workerID
 	return w
+}
+
+func (w *Worker) WithAgentSpans(sink *agentspans.Sink) *Worker {
+	w.agentSpans = sink
+	return w
+}
+
+func (w *Worker) WithLLMCaller(caller llm.Caller) *Worker {
+	w.llmCaller = caller
+	return w
+}
+
+func (w *Worker) effectiveLLMCaller() llm.Caller {
+	if w != nil && w.llmCaller != nil {
+		return w.llmCaller
+	}
+	return llmfantasy.NewClient(llmfantasy.ClientOptions{
+		StreamIdleTimeout: w.effectiveStreamIdleTimeout(),
+	})
+}
+
+func (w *Worker) WithStreamIdleTimeout(timeout time.Duration) *Worker {
+	w.streamIdleTimeout = timeout
+	return w
+}
+
+func (w *Worker) effectiveStreamIdleTimeout() time.Duration {
+	if w != nil && w.streamIdleTimeout > 0 {
+		return w.streamIdleTimeout
+	}
+	return llm.DefaultStreamIdleTimeout
+}
+
+func (w *Worker) effectiveLLMRetryInlineMaxDelay() time.Duration {
+	if w != nil && w.llmRetryInlineMaxDelay != nil {
+		return *w.llmRetryInlineMaxDelay
+	}
+	return DefaultLLMRetryInlineMaxDelay
 }
 
 func (w *Worker) WithClock(clock func() time.Time) *Worker {
@@ -256,6 +307,11 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 		return nil, redeliver(message, runErr, err)
 	}
 	if terminal(state) {
+		if state == "failed" {
+			w.emitSettledTurnSpan(ctx, claim, "error", agentspans.StatusError, "api_error")
+		} else if state == "completed" && claim.Task.Kind == db.HarnessCompactionTask {
+			w.emitSettledTurnSpan(ctx, claim, "end_turn", agentspans.StatusOK, "")
+		}
 		return nil, w.acknowledge(ctx, message, lease.Ref, state)
 	}
 	if task.UUID != claim.Task.UUID {
@@ -263,6 +319,10 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 	}
 	if state == "running" {
 		err = w.database.ReleaseHarnessTurn(ctx, lease)
+	}
+	var deferred *llmretry.DeferredRetryError
+	if errors.As(runErr, &deferred) && deferred.Delay > 0 {
+		return nil, redeliverWithDelay(message, deferred.Delay, runErr, err)
 	}
 	return nil, redeliver(message, runErr, err)
 }
@@ -298,5 +358,9 @@ func (w *Worker) acknowledge(ctx context.Context, message jetstream.Msg, ref db.
 }
 
 func redeliver(message jetstream.Msg, errs ...error) error {
-	return errors.Join(errNeedsRedelivery, errors.Join(errs...), message.NakWithDelay(retryDelay))
+	return redeliverWithDelay(message, retryDelay, errs...)
+}
+
+func redeliverWithDelay(message jetstream.Msg, delay time.Duration, errs ...error) error {
+	return errors.Join(errNeedsRedelivery, errors.Join(errs...), message.NakWithDelay(delay))
 }

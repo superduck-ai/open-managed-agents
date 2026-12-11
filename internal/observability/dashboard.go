@@ -78,8 +78,12 @@ func (s *Service) Dashboard(ctx context.Context, scope Scope, window Window, req
 	if err != nil {
 		return Dashboard{}, err
 	}
-	if err := s.authorizeFilters(ctx, scope); err != nil {
+	runtime, err := s.authorizeFiltersRuntime(ctx, scope)
+	if err != nil {
 		return Dashboard{}, err
+	}
+	if runtime != "" {
+		request.Runtime = runtime
 	}
 	panels := slices.DeleteFunc(slices.Clone(tab.Panels), func(panel panelSpec) bool {
 		return panel.Requires == requireAgent && scope.AgentID == ""
@@ -111,7 +115,7 @@ func (s *Service) Dashboard(ctx context.Context, scope Scope, window Window, req
 }
 
 func dashboardFilters(tab tabSpec, request DashboardRequest) (DashboardRequest, error) {
-	filtered := DashboardRequest{Tab: request.Tab}
+	filtered := DashboardRequest{Tab: request.Tab, Runtime: request.Runtime}
 	switch tab.Filter {
 	case filterModel:
 		filtered.Model = request.Model

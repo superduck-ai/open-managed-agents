@@ -252,6 +252,42 @@ func TestLoadDefaultsObservabilitySignalPolicy(t *testing.T) {
 	if cfg.Observability.OpenObserve.Query.Timeout != 15*time.Second {
 		t.Fatalf("OpenObserve.Query.Timeout = %s, want 15s", cfg.Observability.OpenObserve.Query.Timeout)
 	}
+	if cfg.Observability.OpenObserve.SpansStream != "oma_agent_spans" {
+		t.Fatalf("OpenObserve.SpansStream = %q, want %q", cfg.Observability.OpenObserve.SpansStream, "oma_agent_spans")
+	}
+}
+
+func TestLoadObservabilitySpansStreamOverrideAndFallback(t *testing.T) {
+	prepareLoadTest(t)
+	cfg, err := loadConfigTestYAML(t, `
+observability:
+  enabled: true
+  openobserve:
+    base_url: http://openobserve:5080
+    organization: oma
+    logs_stream: oma_dsh
+    spans_stream: custom_spans
+    ingestion:
+      username: ingest
+      password: secret
+    query:
+      username: query
+      password: secret
+`)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Observability.OpenObserve.SpansStream != "custom_spans" {
+		t.Fatalf("OpenObserve.SpansStream = %q, want custom_spans", cfg.Observability.OpenObserve.SpansStream)
+	}
+	legacy := enabledOpenObserveConfig()
+	if err := ValidateObservabilityConfig(legacy); err != nil {
+		t.Fatalf("ValidateObservabilityConfig(legacy without spans_stream) error = %v", err)
+	}
+	legacy.OpenObserve.SpansStream = "bad-stream!"
+	if err := ValidateObservabilityConfig(legacy); err == nil {
+		t.Fatal("ValidateObservabilityConfig accepted invalid spans_stream")
+	}
 }
 
 func TestLoadKeepsContentCaptureEnabledWhenObservabilityIsPartial(t *testing.T) {
@@ -869,13 +905,35 @@ func TestLoadDatabaseMaxConnsAndRunnerConcurrency(t *testing.T) {
 	if cfg.EnvironmentRunner.Concurrency != 4 {
 		t.Fatalf("EnvironmentRunner.Concurrency = %d, want 4", cfg.EnvironmentRunner.Concurrency)
 	}
+	if cfg.EnvironmentRunner.SandboxToolExecuteConcurrency != DefaultSandboxToolExecuteConcurrency {
+		t.Fatalf("EnvironmentRunner.SandboxToolExecuteConcurrency = %d, want %d", cfg.EnvironmentRunner.SandboxToolExecuteConcurrency, DefaultSandboxToolExecuteConcurrency)
+	}
+	if cfg.EnvironmentRunner.SandboxProvisionConcurrency != DefaultSandboxProvisionConcurrency {
+		t.Fatalf("EnvironmentRunner.SandboxProvisionConcurrency = %d, want %d", cfg.EnvironmentRunner.SandboxProvisionConcurrency, DefaultSandboxProvisionConcurrency)
+	}
+	if cfg.EnvironmentRunner.SandboxProvisionTimeout != DefaultSandboxProvisionTimeout {
+		t.Fatalf("EnvironmentRunner.SandboxProvisionTimeout = %s, want %s", cfg.EnvironmentRunner.SandboxProvisionTimeout, DefaultSandboxProvisionTimeout)
+	}
 
-	custom, err := loadConfigTestYAML(t, "database:\n  max_conns: 45\nenvironment_runner:\n  concurrency: 6\n")
+	if _, err := loadConfigTestYAML(t, "environment_runner:\n  sandbox_tool_execute_concurrency: 0\n"); err == nil {
+		t.Fatal("expected error for environment_runner.sandbox_tool_execute_concurrency = 0")
+	}
+	if _, err := loadConfigTestYAML(t, "environment_runner:\n  sandbox_provision_concurrency: 0\n"); err == nil {
+		t.Fatal("expected error for environment_runner.sandbox_provision_concurrency = 0")
+	}
+	if _, err := loadConfigTestYAML(t, "environment_runner:\n  sandbox_provision_timeout: 0s\n"); err == nil {
+		t.Fatal("expected error for environment_runner.sandbox_provision_timeout = 0s")
+	}
+
+	custom, err := loadConfigTestYAML(t, "database:\n  max_conns: 45\nenvironment_runner:\n  concurrency: 6\n  sandbox_provision_concurrency: 24\n  sandbox_provision_timeout: 5m\n  sandbox_tool_execute_concurrency: 16\n")
 	if err != nil {
 		t.Fatalf("Load(custom) error = %v", err)
 	}
-	if custom.Database.MaxConns != 45 || custom.EnvironmentRunner.Concurrency != 6 {
-		t.Fatalf("custom max_conns=%d concurrency=%d, want 45/6", custom.Database.MaxConns, custom.EnvironmentRunner.Concurrency)
+	if custom.Database.MaxConns != 45 || custom.EnvironmentRunner.Concurrency != 6 ||
+		custom.EnvironmentRunner.SandboxProvisionConcurrency != 24 ||
+		custom.EnvironmentRunner.SandboxProvisionTimeout != 5*time.Minute ||
+		custom.EnvironmentRunner.SandboxToolExecuteConcurrency != 16 {
+		t.Fatalf("custom config mismatch: %+v", custom.EnvironmentRunner)
 	}
 
 	if _, err := loadConfigTestYAML(t, "database:\n  max_conns: 0\n"); err == nil {

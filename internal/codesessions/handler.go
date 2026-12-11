@@ -3,6 +3,7 @@ package codesessions
 import (
 	"context"
 	"github.com/nats-io/nats.go"
+	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	"log/slog"
 	"net/http"
@@ -49,6 +50,7 @@ type Handler struct {
 	loadMemoryToolVersion     func(context.Context, db.CodeSession, string, string) (memoryToolVersion, error)
 	otlpSink                  otlpSink
 	otlpAdmission             *otlpAdmission
+	agentSpans                *agentspans.Sink
 	traceExporter             *telemetryexport.Exporter
 	traceAdmission            *otlpAdmission
 	brainClaims               BrainClaimAuthenticator
@@ -165,4 +167,24 @@ func (h *Handler) WithEnvOAuthProviders(providers vaults.EnvOAuthProviderDirecto
 func (h *Handler) WithTunnelInvoker(invoker TunnelInvoker) *Handler {
 	h.tunnelInvoker = invoker
 	return h
+}
+
+func (h *Handler) WithAgentSpans(sink *agentspans.Sink) *Handler {
+	if h != nil {
+		h.agentSpans = sink
+	}
+	return h
+}
+
+func (h *Handler) agentSpanSink() *agentspans.Sink {
+	if h == nil {
+		return nil
+	}
+	if h.agentSpans != nil {
+		return h.agentSpans
+	}
+	if h.service != nil {
+		return h.service.agentSpans
+	}
+	return nil
 }

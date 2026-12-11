@@ -290,6 +290,10 @@ case "$WORKER_RECIPE" in
       fi
       WORKER_SUMMARY="${WORKER_SUMMARY:+$WORKER_SUMMARY }$label=$pane"
     done
+    BRAIN_PANE="$(herdr pane split "$WEB_PANE" --direction right --cwd "$REPO_ROOT" --no-focus | pane_id)"
+    herdr pane rename "$BRAIN_PANE" oma-brain >/dev/null
+    start_service "$BRAIN_PANE" oma-brain restart-brain "oma-brain-dsh ready"
+    WORKER_SUMMARY="$WORKER_SUMMARY oma-brain=$BRAIN_PANE"
     ;;
   *) exit 1 ;;
 esac

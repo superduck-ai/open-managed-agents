@@ -5,9 +5,34 @@ import (
 	"net/http"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
-
 	"github.com/superduck-ai/open-managed-agents/internal/platformsession"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
+
+type bootstrapConfig struct {
+	cloudHarnessEnabled bool
+}
+
+type BootstrapOption func(*bootstrapConfig)
+
+func WithBootstrapCloudHarness(enabled bool) BootstrapOption {
+	return func(cfg *bootstrapConfig) {
+		cfg.cloudHarnessEnabled = enabled
+	}
+}
+
+func sessionExecutionRuntimesForBootstrap(cloudHarnessEnabled bool) *SessionExecutionRuntimes {
+	if cloudHarnessEnabled {
+		return &SessionExecutionRuntimes{
+			Available: []string{sessioncontract.CloudHarnessRuntime, sessioncontract.BrainRuntime},
+			Default:   sessioncontract.CloudHarnessRuntime,
+		}
+	}
+	return &SessionExecutionRuntimes{
+		Available: []string{sessioncontract.BrainRuntime},
+		Default:   sessioncontract.BrainRuntime,
+	}
+}
 
 type bootstrapAccountStore interface {
 	GetBootstrapUser(ctx context.Context, userExternalID string) (*UserRecord, error)
@@ -16,8 +41,14 @@ type bootstrapAccountStore interface {
 
 type PlatformAccessResolver func(context.Context, platformsession.Session) (PlatformAccess, error)
 
-func handleBootstrap(store OrganizationStore, resolveAccess PlatformAccessResolver) http.HandlerFunc {
+func handleBootstrap(store OrganizationStore, resolveAccess PlatformAccessResolver, opts ...BootstrapOption) http.HandlerFunc {
 	bootstrapStore, _ := store.(bootstrapAccountStore)
+	var cfg bootstrapConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		orgUUID := ""
@@ -57,6 +88,7 @@ func handleBootstrap(store OrganizationStore, resolveAccess PlatformAccessResolv
 		response := buildBootstrapCompatibilityResponse(account, orgUUID != "", bootstrapGrowthbookHashingAlgorithm(r))
 		response.PlatformAccess = platformAccess
 		response.OrganizationAccess = organizationAccess
+		response.SessionExecutionRuntimes = sessionExecutionRuntimesForBootstrap(cfg.cloudHarnessEnabled)
 		if principal, ok := auth.PrincipalFromContext(r.Context()); ok {
 			response.CurrentUserAccess = buildCurrentUserAccess(principal.WorkspaceAccess)
 			if account != nil {

@@ -88,6 +88,9 @@ type ReasoningBlock struct {
 	Signature     string                  `json:"signature,omitempty"`
 	RedactedData  string                  `json:"redacted_data,omitempty"`
 	ResponsesData *ReasoningResponsesData `json:"responses_data,omitempty"`
+	Provider      string                  `json:"provider,omitempty"`
+	Model         string                  `json:"model,omitempty"`
+	PrefixDigest  string                  `json:"prefix_digest,omitempty"`
 }
 
 type AssistantMessage struct {

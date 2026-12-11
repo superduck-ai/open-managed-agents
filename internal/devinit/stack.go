@@ -2,6 +2,8 @@ package devinit
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,6 +110,9 @@ func reconcileStack(ctx context.Context, repoRoot string, binding EnvBinding, pr
 		if err != nil {
 			lastErr = fmt.Errorf("compose up for %s: %s: %w", binding.Name, strings.TrimSpace(string(output)), err)
 		} else if err := awaitStack(ctx, repoRoot, binding, ports); err == nil {
+			if err := syncManagerArtifactVolume(ctx, repoRoot, binding); err != nil {
+				return StackPorts{}, err
+			}
 			return ports, nil
 		} else {
 			lastErr = err
@@ -337,10 +342,18 @@ func renderCaddyConfigContent(ports StackPorts) string {
 		max_fails 1
 		flush_interval -1
 		header_up Host {http.request.host}
+		transport http {
+			keepalive off
+		}
 	}
 }
 `, ports.APIPort, caddyHealthPath, strings.Join(targets, " "))
 }
+
+const (
+	managerArtifactReadOnlyTarget = "/opt/env-runner-ro"
+	managerArtifactStampFile      = "manager-volume.sha256"
+)
 
 func renderE2BConfig(ctx context.Context, repoRoot, name string, e2bPort int) error {
 	template, err := os.ReadFile(filepath.Join(repoRoot, "deploy", "docker-compose", "e2b-local.yaml"))
@@ -360,12 +373,101 @@ func renderE2BConfig(ctx context.Context, repoRoot, name string, e2bPort int) er
 	if architecture != "amd64" && architecture != "arm64" {
 		return fmt.Errorf("unsupported sandbox image architecture %q", architecture)
 	}
-	rendered := renderE2BConfigTemplate(string(template), name, e2bPort, filepath.Join(repoRoot, "envd-bin"), architecture)
+	rendered := renderE2BConfigTemplate(string(template), name, e2bPort, architecture)
+	if base.EnvironmentRunner.ManagerArtifact.Path != "" {
+		rendered = appendManagerExtraMount(rendered, name)
+	}
 	return os.WriteFile(filepath.Join(generatedDir(repoRoot), "e2b-local.yaml"), []byte(rendered), 0o600)
 }
 
-func renderE2BConfigTemplate(template, name string, e2bPort int, envdDir, architecture string) string {
-	rendered := strings.ReplaceAll(template, "__ENVD_BIN_DIR__", envdDir)
+func envdVolumeName(name string) string {
+	return "oma-" + name + "-envdbin"
+}
+
+func managerVolumeName(name string) string {
+	return "oma-" + name + "-managerbin"
+}
+
+func appendManagerExtraMount(rendered, name string) string {
+	base := strings.TrimRight(rendered, "\n")
+	if base != "" {
+		base += "\n"
+	}
+	return base + fmt.Sprintf("  extra_mounts:\n    - volume: %q\n      target: %q\n      read_only: true\n", managerVolumeName(name), managerArtifactReadOnlyTarget)
+}
+
+func syncManagerArtifactVolume(ctx context.Context, repoRoot string, binding EnvBinding) error {
+	base, err := loadBaseConfig(repoRoot)
+	if err != nil {
+		return err
+	}
+	artifactPath := base.EnvironmentRunner.ManagerArtifact.Path
+	if artifactPath == "" {
+		return nil
+	}
+	if !filepath.IsAbs(artifactPath) {
+		artifactPath = filepath.Join(repoRoot, artifactPath)
+	}
+	sha, err := hashFileSHA256(artifactPath)
+	if err != nil {
+		return fmt.Errorf("hash environment manager artifact %s: %w", artifactPath, err)
+	}
+	if expected := base.EnvironmentRunner.ManagerArtifact.SHA256; expected != "" && sha != expected {
+		return fmt.Errorf("environment manager artifact %s sha256 = %s, want %s", artifactPath, sha, expected)
+	}
+	volumeName := managerVolumeName(binding.Name)
+	stampPath := filepath.Join(generatedDir(repoRoot), managerArtifactStampFile)
+	wantStamp := volumeName + ":" + sha + "\n"
+	volumeExists := exec.CommandContext(ctx, "docker", "volume", "inspect", volumeName).Run() == nil
+	if volumeExists {
+		if stamp, readErr := os.ReadFile(stampPath); readErr == nil && string(stamp) == wantStamp {
+			return nil
+		}
+	} else {
+		output, upErr := composeCommand(ctx, repoRoot, binding, "up", "--detach", "init-envd").CombinedOutput()
+		if upErr != nil {
+			return fmt.Errorf("prepare manager artifact volume %s: %s: %w", volumeName, strings.TrimSpace(string(output)), upErr)
+		}
+	}
+	images, err := loadImagesConfig()
+	if err != nil {
+		return err
+	}
+	copyCmd := exec.CommandContext(
+		ctx,
+		"docker", "run", "--rm", "--entrypoint", "sh",
+		"-v", artifactPath+":/src/environment-manager:ro",
+		"-v", volumeName+":/dst",
+		images.reference("e2b-local"),
+		"-ec",
+		`mkdir -p "/dst/$1" && cp /src/environment-manager "/dst/$1/environment-manager.tmp" && chmod 0755 "/dst/$1/environment-manager.tmp" && mv -f "/dst/$1/environment-manager.tmp" "/dst/$1/environment-manager"`,
+		"_",
+		sha,
+	)
+	if output, err := copyCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("populate manager artifact volume %s: %s: %w", volumeName, strings.TrimSpace(string(output)), err)
+	}
+	return os.WriteFile(stampPath, []byte(wantStamp), 0o600)
+}
+
+func hashFileSHA256(filePath string) (string, error) {
+	file, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
+func renderE2BConfigTemplate(template, name string, e2bPort int, architecture string) string {
+	volumeLine := fmt.Sprintf("envd_volume: %q\n  envd_binary: %q", envdVolumeName(name), "envd-linux-"+architecture)
+	rendered := strings.ReplaceAll(template, `envd_binary: "__ENVD_BIN_DIR__/envd-linux-amd64"`, volumeLine)
+	rendered = strings.ReplaceAll(rendered, "envd_binary: __ENVD_BIN_DIR__/envd-linux-amd64", volumeLine)
+	rendered = strings.ReplaceAll(rendered, "__ENVD_BIN_DIR__/envd-linux-amd64", "envd-linux-"+architecture)
 	rendered = strings.ReplaceAll(rendered, "envd-linux-amd64", "envd-linux-"+architecture)
 	rendered = strings.ReplaceAll(rendered, `addr: "0.0.0.0:3099"`, fmt.Sprintf(`addr: "0.0.0.0:%d"`, e2bPort))
 	return strings.ReplaceAll(rendered, `container_name_prefix: "e2b-envd-"`, fmt.Sprintf(`container_name_prefix: "e2b-envd-%s-"`, name))
@@ -632,6 +734,9 @@ func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBindin
 	e2bChanged := envChanged || string(previousE2B) != string(currentE2B)
 	caddyChanged := envChanged || string(previousCaddy) != string(currentCaddy)
 	if !e2bChanged && !caddyChanged {
+		if err := syncManagerArtifactVolume(ctx, repoRoot, binding); err != nil {
+			return StackPorts{}, err
+		}
 		return ports, nil
 	}
 	if err := refreshStackServices(ctx, repoRoot, binding, ports, envChanged, e2bChanged, caddyChanged); err != nil {
@@ -641,6 +746,9 @@ func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBindin
 			restoreOptionalFile(envPath, previousEnv),
 			restoreOptionalFile(caddyPath, previousCaddy),
 		)
+	}
+	if err := syncManagerArtifactVolume(ctx, repoRoot, binding); err != nil {
+		return StackPorts{}, err
 	}
 	return ports, nil
 }

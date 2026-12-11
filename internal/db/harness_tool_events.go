@@ -40,18 +40,27 @@ type HarnessToolEvent struct {
 }
 
 type HarnessToolEventInspection struct {
-	Status HarnessToolEventStatus
-	Turn   HarnessTurnRef
-	Tool   HarnessTool
-	Wake   *HarnessWake
+	Status      HarnessToolEventStatus
+	Turn        HarnessTurnRef
+	TurnNumber  int
+	StepNumber  int
+	TraceAnchor HarnessTraceAnchor
+	Tool        HarnessTool
+	Wake        *HarnessWake
 }
 
 type HarnessToolEventSettlement struct {
-	Status     HarnessToolEventStatus
-	Wake       *HarnessWake
-	BatchReady bool
-	MessageID  string
-	Events     []SessionEvent
+	Status          HarnessToolEventStatus
+	Wake            *HarnessWake
+	BatchReady      bool
+	MessageID       string
+	Events          []SessionEvent
+	TurnNumber      int
+	StepNumber      int
+	TraceAnchor     HarnessTraceAnchor
+	AgentExternalID string
+	AgentVersion    int
+	Tool            HarnessTool
 }
 
 func (d *DB) ResolveHarnessToolEvent(ctx context.Context, call SandboxToolCall) (HarnessToolEvent, bool, error) {
@@ -147,7 +156,14 @@ func (d *DB) InspectHarnessToolEvent(ctx context.Context, event HarnessToolEvent
 	if row.State == "running" && toolRow.Pool == "" {
 		return HarnessToolEventInspection{Status: HarnessToolEventInFlight, Turn: turnRef}, nil
 	}
-	return HarnessToolEventInspection{Status: HarnessToolEventReady, Turn: turnRef, Tool: toolRow.tool()}, nil
+	return HarnessToolEventInspection{
+		Status:      HarnessToolEventReady,
+		Turn:        turnRef,
+		TurnNumber:  row.TurnNumber,
+		StepNumber:  row.StepNumber,
+		TraceAnchor: row.traceAnchor(),
+		Tool:        toolRow.tool(),
+	}, nil
 }
 
 func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref HarnessTurnRef, toolUUID string, result sessioncontract.HarnessToolResult, events []SessionEvent) (HarnessToolEventSettlement, error) {
@@ -219,11 +235,17 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 			return err
 		}
 		settlement = HarnessToolEventSettlement{
-			Status:     HarnessToolEventSettled,
-			Wake:       nextWake,
-			BatchReady: batchReady,
-			MessageID:  toolRow.MessageID,
-			Events:     stored.Events,
+			Status:          HarnessToolEventSettled,
+			Wake:            nextWake,
+			BatchReady:      batchReady,
+			MessageID:       toolRow.MessageID,
+			Events:          stored.Events,
+			TurnNumber:      row.TurnNumber,
+			StepNumber:      row.StepNumber,
+			TraceAnchor:     row.traceAnchor(),
+			AgentExternalID: session.AgentExternalID,
+			AgentVersion:    session.AgentVersion,
+			Tool:            toolRow.tool(),
 		}
 		return nil
 	})

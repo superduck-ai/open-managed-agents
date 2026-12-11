@@ -28,6 +28,7 @@ func DefaultRetryableCodes() []Code {
 		CodeInvalidToolArguments,
 		CodeRateLimit,
 		CodeServer,
+		CodeStreamClosed,
 		CodeTimeout,
 		CodeTransport,
 	}

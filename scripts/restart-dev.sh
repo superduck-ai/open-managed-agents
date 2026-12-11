@@ -24,7 +24,7 @@ if [[ "${1:-}" == --service ]]; then
   marker="$4"
   shift 4
   case "$recipe" in
-    restart-server|restart-brain|restart-harness|restart-web) run_service "$recipe" "$ready" "$marker" "$@" ;;
+    restart-server|restart-brain|restart-harness|restart-tool-worker|restart-web) run_service "$recipe" "$ready" "$marker" "$@" ;;
     *) exit 2 ;;
   esac
   exit
@@ -61,8 +61,8 @@ find_service_panes() {
     const { result } = JSON.parse(await Bun.stdin.text());
     const root = process.argv[1];
     const owns = cwd => Bun.spawnSync(["git", "-C", cwd, "rev-parse", "--show-toplevel"]).stdout.toString().trim() === root;
-    const names = ["oma-server", "oma-brain", "oma-harness", "harness-status", "web"];
-    const isService = label => names.includes(label) || /^oma-(?:server|harness)-\d+$/.test(label);
+    const names = ["oma-server", "oma-brain", "oma-harness", "oma-tool-worker", "harness-status", "web"];
+    const isService = label => names.includes(label) || /^oma-(?:server|harness|tool-worker)-\d+$/.test(label);
     for (const pane of result.panes) {
       const cwd = pane.foreground_cwd ?? pane.cwd;
       if (isService(pane.label) && cwd && owns(cwd)) {
@@ -98,6 +98,7 @@ pane_process_state() {
       if (recipe === "restart-server") return /go run \.|\/exe\/(?:open-managed-agents|oma-server)(?: |$)/.test(command);
       if (recipe === "restart-brain") return /bun (?:dist\/main\.js|src\/main\.ts)/.test(command);
       if (recipe === "restart-harness") return /\/exe\/oma-harness-worker(?: |$)/.test(command);
+      if (recipe === "restart-tool-worker") return /\/exe\/oma-tool-worker(?: |$)/.test(command);
       return /(?:^|\/)vite(?: |$)/.test(command);
     });
     if (!known) {
@@ -219,6 +220,7 @@ while IFS='|' read -r OLD_PANE OLD_LABEL; do
     oma-server|oma-server-*) OLD_RECIPE=restart-server ;;
     oma-brain) OLD_RECIPE=restart-brain ;;
     oma-harness|oma-harness-*) OLD_RECIPE=restart-harness ;;
+    oma-tool-worker|oma-tool-worker-*) OLD_RECIPE=restart-tool-worker ;;
     harness-status) OLD_RECIPE=harness-status ;;
     web) OLD_RECIPE=restart-web ;;
   esac
@@ -290,7 +292,11 @@ case "$WORKER_RECIPE" in
       fi
       WORKER_SUMMARY="${WORKER_SUMMARY:+$WORKER_SUMMARY }$label=$pane"
     done
-    BRAIN_PANE="$(herdr pane split "$WEB_PANE" --direction right --cwd "$REPO_ROOT" --no-focus | pane_id)"
+    TOOL_PANE="$(herdr pane split "$WEB_PANE" --direction right --cwd "$REPO_ROOT" --no-focus | pane_id)"
+    herdr pane rename "$TOOL_PANE" oma-tool-worker >/dev/null
+    start_service "$TOOL_PANE" oma-tool-worker restart-tool-worker "tool worker ready" 1
+    WORKER_SUMMARY="$WORKER_SUMMARY oma-tool-worker=$TOOL_PANE"
+    BRAIN_PANE="$(herdr pane split "$TOOL_PANE" --direction down --cwd "$REPO_ROOT" --no-focus | pane_id)"
     herdr pane rename "$BRAIN_PANE" oma-brain >/dev/null
     start_service "$BRAIN_PANE" oma-brain restart-brain "oma-brain-dsh ready"
     WORKER_SUMMARY="$WORKER_SUMMARY oma-brain=$BRAIN_PANE"

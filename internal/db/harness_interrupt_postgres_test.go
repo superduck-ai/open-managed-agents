@@ -119,6 +119,57 @@ func TestHarnessInterruptSubagentResumesParentPostgres(t *testing.T) {
 	}
 }
 
+func TestHarnessInterruptRequiresActionSubagentDoesNotResumeParentPostgres(t *testing.T) {
+	ctx, _, store, parent := newHarnessControlTurn(t)
+	ref := parent.Lease.Ref
+	child := startInterruptTestSubagent(t, store, parent)
+	if child.Subagent == nil {
+		t.Fatal("subagent checkpoint has no thread")
+	}
+	now := time.Now().UTC()
+	toolUseID := maevents.ToolUseEventID(child.CodeSession.ExternalID, "child-ask-read", child.Subagent.ExternalID)
+	asked := SessionEvent{
+		UUID:             uuid.NewString(),
+		ExternalID:       toolUseID,
+		EventType:        "agent.tool_use",
+		CreatedAt:        now,
+		ProcessedAt:      now,
+		ThreadExternalID: &child.Subagent.ExternalID,
+		Payload:          json.RawMessage(`{"name":"read","input":{"file_path":"/tmp/ask.txt"},"evaluated_permission":"ask"}`),
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, []SessionEvent{asked}, &HarnessModelCompletion{
+		Message: harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "child-ask-read", Name: "Read", Arguments: `{"file_path":"/tmp/ask.txt"}`}}},
+		Pending: harness.ApprovalWork{Calls: []harness.ToolCall{{ID: "child-ask-read", Name: "Read", Arguments: `{"file_path":"/tmp/ask.txt"}`}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessWaitingChoice {
+		t.Fatalf("child state = %q, %v, want %q", state, err, HarnessWaitingChoice)
+	}
+	event := newHarnessInterruptTestEvent(&child.Subagent.ExternalID)
+	changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{event}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", child.Subagent.ExternalID)
+	requireInterruptEndTurn(t, changes.Events, "session.thread_status_idle", "sthr_harness")
+	requireInterruptEndTurn(t, changes.Events, "session.status_idle", "")
+	requireInterruptedToolResult(t, changes.Events, child.Subagent.ExternalID, toolUseID)
+	requireInterruptedToolResult(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""))
+	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessInterrupted {
+		t.Fatalf("child state after interrupt = %q, %v", state, err)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != HarnessInterrupted {
+		t.Fatalf("parent state after requires_action child interrupt = %q, %v, want %q", state, err, HarnessInterrupted)
+	}
+	if due, err := store.ListReadyHarnessInputs(ctx, 64); err != nil || len(due) != 0 {
+		t.Fatalf("requires_action child interrupt must not wake parent resume: %+v, %v", due, err)
+	}
+}
+
 func TestHarnessSessionStopCancelsChildSandboxToolPostgres(t *testing.T) {
 	ctx, _, store, parent := newHarnessControlTurn(t)
 	ref := parent.Lease.Ref

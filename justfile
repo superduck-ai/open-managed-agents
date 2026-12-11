@@ -63,6 +63,9 @@ restart-brain:
 restart-harness *args:
   bash ./scripts/restart-harness.sh {{ args }}
 
+restart-tool-worker *args:
+  bash ./scripts/restart-tool-worker.sh {{ args }}
+
 # Restart frontend Vite dev server in foreground. Override with: PORT=4173 API_PORT=18080 just web
 # Only stops listeners from this checkout; uses the next port when another checkout/process owns the requested port.
 web:

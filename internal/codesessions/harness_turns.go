@@ -376,6 +376,43 @@ func (h *Handler) RunHarnessTurnMaintenance(ctx context.Context) {
 	h.runHarnessTurnMaintenance(ctx, time.Second, h.publishReadyHarnessResumes, h.publishDispatchableHarnessTurns)
 }
 
+func (h *Handler) RunHarnessToolWorkerMaintenance(ctx context.Context) {
+	if h == nil || h.service == nil {
+		return
+	}
+	h.runHarnessToolWorkerMaintenance(ctx, time.Second)
+}
+
+func (h *Handler) runHarnessToolWorkerMaintenance(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	resumeWake := h.service.harnessWake
+	toolExecuteWake := h.service.harnessToolExecuteWake
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-resumeWake:
+			if err := h.publishReadyHarnessResumes(ctx); err != nil {
+				h.logger.WarnContext(ctx, "harness resume publication failed", "error", err)
+			}
+		case <-toolExecuteWake:
+			if err := h.publishDispatchableHarnessToolExecutions(ctx); err != nil {
+				h.logger.WarnContext(ctx, "harness tool execute publication failed", "error", err)
+			}
+		case <-ticker.C:
+			if err := errors.Join(
+				h.publishDispatchableHarnessToolExecutions(ctx),
+				h.maintainHarnessMCPToolCalls(ctx),
+				h.maintainHarnessSandboxProvisions(ctx),
+				h.publishReadyHarnessResumes(ctx),
+			); err != nil {
+				h.logger.WarnContext(ctx, "harness tool worker maintenance failed", "error", err)
+			}
+		}
+	}
+}
+
 func (h *Handler) runHarnessTurnMaintenance(ctx context.Context, interval time.Duration, publishReady, publishDispatchable func(context.Context) error) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -402,12 +439,16 @@ func (h *Handler) runHarnessTurnMaintenance(ctx context.Context, interval time.D
 				h.logger.WarnContext(ctx, "harness tool execute publication failed", "error", err)
 			}
 		case <-ticker.C:
+			var provisionErr error
+			if h.service != nil && h.service.harnessProvisionHandler != nil {
+				provisionErr = h.maintainHarnessSandboxProvisions(ctx)
+			}
 			if err := errors.Join(
 				publishReady(ctx),
 				publishDispatchable(ctx),
 				h.publishDispatchableHarnessToolExecutions(ctx),
 				h.replayUnsettledHarnessToolEvents(ctx),
-				h.maintainHarnessSandboxProvisions(ctx),
+				provisionErr,
 			); err != nil {
 				h.logger.WarnContext(ctx, "harness turn publication failed", "error", err)
 			}

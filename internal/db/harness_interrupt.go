@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -323,8 +324,38 @@ func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor
 		events = append(events, batch.Events...)
 	}
 	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
-	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *row.DelegationToolUUID, harnessInterruptedToolText, HarnessInterrupted, true, wakeParent, at)
-	return append(events, reportEvents...), err
+	shouldWakeParent := wakeParent && row.State != HarnessWaitingChoice
+	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *row.DelegationToolUUID, harnessInterruptedToolText, HarnessInterrupted, true, shouldWakeParent, at)
+	if err != nil {
+		return nil, err
+	}
+	events = append(events, reportEvents...)
+	if wakeParent && row.State == HarnessWaitingChoice {
+		settledParent, settleErr := settleInterruptedWaitingParentTx(ctx, executor, mapper, session, parentRef, *row.DelegationToolUUID, at)
+		if settleErr != nil {
+			return nil, settleErr
+		}
+		events = append(events, settledParent...)
+	}
+	return events, nil
+}
+
+func settleInterruptedWaitingParentTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, parentRef HarnessTurnRef, toolUUID string, at time.Time) ([]SessionEvent, error) {
+	parentRow, parentFound, err := mapper.Lock(ctx, parentRef)
+	if err != nil || !parentFound || parentRow.State != HarnessWaitingSubagent {
+		return nil, err
+	}
+	parentBatch, err := mapper.ListToolBatch(ctx, parentRef, toolUUID)
+	if err != nil {
+		return nil, err
+	}
+	if slices.ContainsFunc(parentBatch, func(item harnessToolRow) bool { return item.Result == nil }) {
+		return nil, nil
+	}
+	if err := requireHarnessLease(mapper.InterruptTurn(ctx, harnessInterruptParams{Ref: parentRef, State: HarnessInterrupted})); err != nil {
+		return nil, err
+	}
+	return settleHarnessTurnTx(ctx, executor, session, parentRow.InputEventUUID, HarnessInterrupted, at)
 }
 
 func interruptQueuedChildTurnTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turns HarnessTurnMapper, session Session, primary SessionThread, code CodeSession, child SessionThread, queued harnessSessionTurnRow, wakeParent bool, at time.Time) ([]SessionEvent, error) {

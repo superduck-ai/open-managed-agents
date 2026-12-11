@@ -67,28 +67,6 @@ func (s *codeSessionTurnSession) Abort(ctx context.Context) {
 	s.service.AbortHarnessModelStream(ctx, s.request)
 }
 
-type publishOnlyEventBus struct {
-	base sessionfanout.EventBus
-}
-
-func (b publishOnlyEventBus) Publish(ctx context.Context, sessionID string, envelope sessionfanout.Envelope) error {
-	return b.base.Publish(ctx, sessionID, envelope)
-}
-
-func (b publishOnlyEventBus) Subscribe(ctx context.Context, sessionID string) error {
-	return b.base.Subscribe(ctx, sessionID)
-}
-
-func (b publishOnlyEventBus) Unsubscribe(sessionID string) error {
-	return b.base.Unsubscribe(sessionID)
-}
-
-func (b publishOnlyEventBus) Register(sessionfanout.Handler, sessionfanout.ResetHandler) {}
-
-func (b publishOnlyEventBus) Close() error {
-	return nil
-}
-
 func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 	logger := logging.LoggerOrDefault(w.logger)
 	billingCalculator := w.database.BillingCalculator()
@@ -108,10 +86,7 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 			WithHarnessToolEventPublisher(w.queue.PublishToolEvent).
 			WithHarnessBatchReadyPublisher(w.queue.PublishToolBatchReady)
 	}
-	var fanout sessionfanout.EventBus
-	if deps.SessionEventBus != nil {
-		fanout = publishOnlyEventBus{base: deps.SessionEventBus}
-	}
+	fanout := sessionfanout.PublishOnly(deps.SessionEventBus)
 	var webhookEnqueuer *webhooks.Enqueuer
 	if deps.Webhooks != nil {
 		webhookEnqueuer = webhooks.NewEnqueuer(w.database, deps.Webhooks, logger.With("component", "webhooks"))

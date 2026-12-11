@@ -78,6 +78,35 @@ func (b *LocalBus) Close() error {
 	return nil
 }
 
+type publishOnlyBus struct {
+	base EventBus
+}
+
+func PublishOnly(base EventBus) EventBus {
+	if base == nil {
+		return nil
+	}
+	return publishOnlyBus{base: base}
+}
+
+func (b publishOnlyBus) Publish(ctx context.Context, sessionID string, envelope Envelope) error {
+	return b.base.Publish(ctx, sessionID, envelope)
+}
+
+func (b publishOnlyBus) Subscribe(ctx context.Context, sessionID string) error {
+	return b.base.Subscribe(ctx, sessionID)
+}
+
+func (b publishOnlyBus) Unsubscribe(sessionID string) error {
+	return b.base.Unsubscribe(sessionID)
+}
+
+func (b publishOnlyBus) Register(Handler, ResetHandler) {}
+
+func (b publishOnlyBus) Close() error {
+	return nil
+}
+
 func validateEnvelope(envelope Envelope) error {
 	if !envelope.Kind.valid() {
 		return fmt.Errorf("unsupported session fanout kind %q", envelope.Kind)

@@ -73,6 +73,8 @@ func dispatchControlAction(ctx context.Context, env controlEnvironment, opts Con
 		return runServerControl(ctx, env, opts)
 	case "worker":
 		return runWorkerControl(ctx, env, opts)
+	case "tool-worker":
+		return runToolWorkerControl(ctx, env, opts)
 	case "sandbox":
 		return runSandboxControl(ctx, env, opts)
 	case "infra":
@@ -305,11 +307,26 @@ func awaitServerReplicaReady(ctx context.Context, env controlEnvironment, instan
 }
 
 func runWorkerControl(ctx context.Context, env controlEnvironment, opts ControlOptions) ([]ControlTargetResult, string, error) {
+	return runManagedWorkerControl(ctx, env, opts, false)
+}
+
+func runToolWorkerControl(ctx context.Context, env controlEnvironment, opts ControlOptions) ([]ControlTargetResult, string, error) {
+	if env.workerMode != "harness" {
+		return nil, "", errors.New("tool-worker requires environment_runner.cloud_harness: true")
+	}
+	return runManagedWorkerControl(ctx, env, opts, true)
+}
+
+func runManagedWorkerControl(ctx context.Context, env controlEnvironment, opts ControlOptions, toolWorker bool) ([]ControlTargetResult, string, error) {
 	status, err := collectEnvironmentStatus(ctx, env)
 	if err != nil {
 		return nil, "", err
 	}
-	indices, err := selectWorkerTargets(status.Workers, opts)
+	list := status.Workers
+	if toolWorker {
+		list = status.ToolWorkers
+	}
+	indices, err := selectWorkerTargets(list, opts)
 	if err != nil {
 		return nil, "", err
 	}
@@ -319,17 +336,17 @@ func runWorkerControl(ctx context.Context, env controlEnvironment, opts ControlO
 		if sigErr != nil {
 			return nil, "", sigErr
 		}
-		results, stopErr := terminateWorkerReplicas(ctx, env, status.Workers, indices, sig, effectiveStopTimeout(opts))
+		results, stopErr := terminateWorkerReplicas(ctx, env, list, indices, sig, effectiveStopTimeout(opts))
 		return results, sigName, stopErr
 	case "start":
-		results, startErr := startWorkerReplicas(ctx, env, status.Workers, indices, opts, nil)
+		results, startErr := startWorkerReplicas(ctx, env, list, indices, opts, nil, toolWorker)
 		return results, "", startErr
 	case "restart":
 		sig, sigName, sigErr := resolveRestartSignal(opts)
 		if sigErr != nil {
 			return nil, "", sigErr
 		}
-		stopped, stopErr := terminateWorkerReplicas(ctx, env, status.Workers, indices, sig, effectiveStopTimeout(opts))
+		stopped, stopErr := terminateWorkerReplicas(ctx, env, list, indices, sig, effectiveStopTimeout(opts))
 		if stopErr != nil {
 			return nil, "", stopErr
 		}
@@ -338,7 +355,11 @@ func runWorkerControl(ctx context.Context, env controlEnvironment, opts ControlO
 		if statusErr != nil {
 			return nil, "", statusErr
 		}
-		results, startErr := startWorkerReplicas(ctx, env, fresh.Workers, indices, opts, prevPIDs)
+		freshList := fresh.Workers
+		if toolWorker {
+			freshList = fresh.ToolWorkers
+		}
+		results, startErr := startWorkerReplicas(ctx, env, freshList, indices, opts, prevPIDs, toolWorker)
 		return results, sigName, startErr
 	default:
 		return nil, "", fmt.Errorf("unsupported worker action %q", opts.Action)
@@ -415,7 +436,7 @@ func terminateWorkerReplicas(ctx context.Context, env controlEnvironment, worker
 	return results, nil
 }
 
-func startWorkerReplicas(ctx context.Context, env controlEnvironment, workers []WorkerReplicaStatus, indices []int, opts ControlOptions, prevPIDs map[int]int) ([]ControlTargetResult, error) {
+func startWorkerReplicas(ctx context.Context, env controlEnvironment, workers []WorkerReplicaStatus, indices []int, opts ControlOptions, prevPIDs map[int]int, toolWorker bool) ([]ControlTargetResult, error) {
 	timeout := effectiveStartTimeout(opts)
 	results := make([]ControlTargetResult, 0, len(indices))
 	builtOnce := opts.ReuseBuild
@@ -436,7 +457,7 @@ func startWorkerReplicas(ctx context.Context, env controlEnvironment, workers []
 			return nil, err
 		}
 		builtOnce = true
-		started, err := awaitWorkerReplicaReady(ctx, env, idx, prevPIDs[idx], timeout, logLabel)
+		started, err := awaitWorkerReplicaReady(ctx, env, idx, prevPIDs[idx], timeout, logLabel, toolWorker)
 		if err != nil {
 			return nil, err
 		}
@@ -448,7 +469,7 @@ func startWorkerReplicas(ctx context.Context, env controlEnvironment, workers []
 			State:       started.State,
 		})
 	}
-	if env.workerMode == "harness" {
+	if env.workerMode == "harness" && !toolWorker {
 		ensureHerdrStatusMonitor(ctx, env)
 	}
 	return results, nil
@@ -486,17 +507,26 @@ func workerLaunchSpec(env controlEnvironment, wrk WorkerReplicaStatus, idx int, 
 	if reuseBuild {
 		extraArgs = append(extraArgs, "--reuse-build")
 	}
+	if wrk.Kind == "tool" {
+		return "restart-tool-worker", "tool worker ready", "./scripts/restart-tool-worker.sh", fmt.Sprintf("oma-tool-worker-%d", idx), extraArgs
+	}
 	return "restart-harness", "harness worker ready", "./scripts/restart-harness.sh", fmt.Sprintf("oma-harness-%d", idx), extraArgs
 }
 
-func awaitWorkerReplicaReady(ctx context.Context, env controlEnvironment, instance, previousPID int, timeout time.Duration, logLabel string) (WorkerReplicaStatus, error) {
+func awaitWorkerReplicaReady(ctx context.Context, env controlEnvironment, instance, previousPID int, timeout time.Duration, logLabel string, toolWorker bool) (WorkerReplicaStatus, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		status, err := collectEnvironmentStatus(ctx, env)
-		if err == nil && instance <= len(status.Workers) {
-			wrk := status.Workers[instance-1]
-			if wrk.State == "running" && wrk.Ready && wrk.PID > 0 && wrk.PID != previousPID {
-				return wrk, nil
+		if err == nil {
+			list := status.Workers
+			if toolWorker {
+				list = status.ToolWorkers
+			}
+			if instance <= len(list) {
+				wrk := list[instance-1]
+				if wrk.State == "running" && wrk.Ready && wrk.PID > 0 && wrk.PID != previousPID {
+					return wrk, nil
+				}
 			}
 		}
 		select {

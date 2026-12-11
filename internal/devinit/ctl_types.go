@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	WorkerReplicaCount    = 3
-	defaultControlTimeout = 60 * time.Second
-	defaultStopTimeout    = 30 * time.Second
+	WorkerReplicaCount     = 3
+	ToolWorkerReplicaCount = 1
+	defaultControlTimeout  = 60 * time.Second
+	defaultStopTimeout     = 30 * time.Second
 )
 
 type ControlOptions struct {
@@ -78,17 +79,18 @@ type SandboxStatus struct {
 }
 
 type ControlStatusReport struct {
-	Worktree   string                `json:"worktree"`
-	Enabled    bool                  `json:"enabled"`
-	Name       string                `json:"name,omitempty"`
-	EnvID      string                `json:"env_id,omitempty"`
-	APIURL     string                `json:"api_url,omitempty"`
-	LBPort     int                   `json:"lb_port,omitempty"`
-	LBHealthy  bool                  `json:"lb_healthy"`
-	WorkerMode string                `json:"worker_mode"`
-	Servers    []ServerReplicaStatus `json:"servers"`
-	Workers    []WorkerReplicaStatus `json:"workers"`
-	Sandboxes  []SandboxStatus       `json:"sandboxes"`
+	Worktree    string                `json:"worktree"`
+	Enabled     bool                  `json:"enabled"`
+	Name        string                `json:"name,omitempty"`
+	EnvID       string                `json:"env_id,omitempty"`
+	APIURL      string                `json:"api_url,omitempty"`
+	LBPort      int                   `json:"lb_port,omitempty"`
+	LBHealthy   bool                  `json:"lb_healthy"`
+	WorkerMode  string                `json:"worker_mode"`
+	Servers     []ServerReplicaStatus `json:"servers"`
+	Workers     []WorkerReplicaStatus `json:"workers"`
+	ToolWorkers []WorkerReplicaStatus `json:"tool_workers,omitempty"`
+	Sandboxes   []SandboxStatus       `json:"sandboxes"`
 }
 
 type ControlTargetResult struct {
@@ -163,6 +165,10 @@ func WriteControlStatus(report ControlStatusReport, out io.Writer) error {
 				latestWorker = wrk.Instance
 			}
 		}
+	}
+	for _, wrk := range report.ToolWorkers {
+		fmt.Fprintf(out, "%s-%d: state=%s ready=%t pid=%d launcher=%d mcp=%d pane=%s\n",
+			wrk.Kind, wrk.Instance, wrk.State, wrk.Ready, wrk.PID, wrk.LauncherPID, wrk.ActiveMCPCalls, dashIfEmpty(wrk.HerdrPane))
 	}
 	if latestLoad != nil {
 		fmt.Fprintf(out, "last_resume: worker=%d source=%s sync=%s reused_msgs=%d pg_rows=%d max_seq=%d elapsed_us=%d thread=%s\n",

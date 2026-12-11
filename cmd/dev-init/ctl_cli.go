@@ -144,7 +144,7 @@ func consumeControlFlag(opts *devinit.ControlOptions, args []string, index int) 
 
 func applyControlPositionals(opts *devinit.ControlOptions, positionals []string) error {
 	if len(positionals) == 0 {
-		return fmt.Errorf("missing control resource (status, server, worker, sandbox, or infra)")
+		return fmt.Errorf("missing control resource (status, server, worker, tool-worker, sandbox, or infra)")
 	}
 	opts.Resource = positionals[0]
 	if opts.Resource == "status" {
@@ -166,7 +166,7 @@ func applyControlPositionals(opts *devinit.ControlOptions, positionals []string)
 	}
 	third := positionals[2]
 	switch opts.Resource {
-	case "server", "worker":
+	case "server", "worker", "tool-worker":
 		if third == "all" {
 			opts.All = true
 			return nil
@@ -203,12 +203,12 @@ func validateControlOptions(opts devinit.ControlOptions) error {
 		default:
 			return fmt.Errorf("unsupported server action %q (expected kill, stop, start, or restart)", opts.Action)
 		}
-	case "worker":
+	case "worker", "tool-worker":
 		switch opts.Action {
 		case "kill", "crash", "stop", "start", "restart":
 			return nil
 		default:
-			return fmt.Errorf("unsupported worker action %q (expected kill, crash, stop, start, or restart)", opts.Action)
+			return fmt.Errorf("unsupported %s action %q (expected kill, crash, stop, start, or restart)", opts.Resource, opts.Action)
 		}
 	case "sandbox":
 		switch opts.Action {
@@ -241,6 +241,7 @@ func writeControlUsage(out io.Writer) {
 	fmt.Fprintln(out, "  dev-init ctl status [--worktree PATH] [--json]")
 	fmt.Fprintln(out, "  dev-init ctl server <kill|stop|start|restart> [1|2|3|all] [--instance N] [--port P] [--pid PID] [--all] [--signal KILL|TERM] [--reuse-build] [--json]")
 	fmt.Fprintln(out, "  dev-init ctl worker <kill|stop|start|restart> [1|2|3|all] [--instance N] [--session SESN_ID] [--pid PID] [--all] [--signal KILL|TERM] [--reuse-build] [--json]")
+	fmt.Fprintln(out, "  dev-init ctl tool-worker <kill|stop|start|restart> [1|all] [--instance N] [--pid PID] [--all] [--signal KILL|TERM] [--reuse-build] [--json]")
 	fmt.Fprintln(out, "  dev-init ctl sandbox <list|kill|pause|unpause> [SBX_ID|all] [--sandbox SBX_ID] [--session SESN_ID] [--all] [--container-only] [--signal KILL|TERM] [--json]")
 	fmt.Fprintln(out, "  dev-init ctl infra <stop|start|restart|kill> <caddy|e2b-local|nats|nats-2|nats-3|redis|minio|postgres> [--signal KILL|TERM] [--json]")
 }

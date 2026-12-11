@@ -8,7 +8,7 @@ Cloud Harness 已在 [云端 Harness Worker](cloud-harness-worker.md) 中落地�
 
 本期在 Cloud Harness 中接入外部 MCP（含普通远程 HTTP/SSE 与规范 Tunnel MCP），遵循 **CMA（Claude Managed Agents）官方 MCP 与 Vault OAuth 契约**：
 
-- **统一 Worker 进程内置异步 MCP 执行模块（`internal/mcpworker` 运行于 `oma-harness-worker`）**：与模型推理 loop 共用同一个 `cmd/oma-harness-worker` 二进制与 `just restart-harness` 启动入口，直接复用该进程已建立的 PostgreSQL 与 NATS 连接完成原子受理、租约保活与终态发布（省去控制面内部 HTTP RPC 往返）；同时仍保持 Vault 凭据与出网安全隔离——**不持有 Vault 主密钥（KEK/KMS）、也不直连上游 MCP Server，全部 MCP 流量统一经过 `oma-server` HTTP MCP 代理**。
+- **独立无状态工具 Worker 进程（`cmd/oma-tool-worker`）**：将异步工具执行与沙箱准备从推理分片进程 `oma-harness-worker` 与 API 网关 `oma-server` 中按角色解耦，统一由 `cmd/oma-tool-worker`（启动入口 `just restart-tool-worker`，并由 `just restart` 与 `just dev-ctl tool-worker` 管理）承载 `internal/mcpworker`（`pool = "mcp"`）、沙箱工具派发（`pool = "sandbox"`）与 `SandboxProvisionWorker`（`OMA_HARNESS_SANDBOX_PROVISION`）。MCP 流量仍保持出网安全隔离——**不直连上游 MCP Server，全部 MCP 流量统一经过 `oma-server` HTTP MCP 代理**。
 - **全异步执行池（`pool = "mcp"`）**：复用 `OMA_HARNESS_TOOL_EXECUTE`（新增互斥 consumer `oma_harness_tool_execute_mcp`）与 `OMA_HARNESS_TOOL_EVENTS`，与 `pool = "sandbox"` 状态机对称，原生支持单条助手消息内 `sandbox` + `mcp` + `subagent` 混合批次并行、1 秒整批短等待与 `waiting_tool` 挂起释放推理算力。
 - **按 CMA 契约处理鉴权与 OAuth（无会话内交互式 OAuth 弹窗挂起）**：
   - Agent 仅声明 `mcp_servers` 与 `mcp_toolset`，Session 通过 `vault_ids` 挂载 Vault 凭据（`static_bearer` / `mcp_oauth`），支持 `limited` 网络下的 `allowed_hosts` / `allow_mcp_servers` 校验。
@@ -25,7 +25,7 @@ flowchart LR
     API["oma-server\n(结算单写者 / 发现 / Vault / Tunnel / MCP Proxy)"]
     PG[("PostgreSQL\nharness_tool_calls\nharness_mcp_catalogs")]
     NATS["NATS JetStream + Core NATS"]
-    MW["oma-harness-worker\n(内置 internal/mcpworker 执行循环)"]
+    MW["oma-tool-worker\n(internal/mcpworker + sandbox 执行/启动池)"]
     UP["上游 MCP Server\n(Remote HTTP/SSE / Tunnel)"]
 
     HW -->|"GET .../mcp-tools (回合租约)"| API
@@ -46,11 +46,11 @@ flowchart LR
 | --- | --- | --- | --- |
 | `oma-harness-worker`（推理模块） | PG（读/领租约）、NATS、短期回合租约 Token | OMA API、NATS、PG | 模型推理、拉取已发现 MCP 工具列表、1 秒整批短等待与 `ParkHarnessTool` |
 | `oma-server` | PG、Vault KEK/KMS、NATS、Redis | 上游 MCP（经 SSRF/NetworkPolicy）与 Tunnel | `harness_tool_calls` Outbox、进程内 MCP 工具发现（`GET .../mcp-tools` 复用 `internal/mcpclient` 与直接上游 transport）、MCP HTTP Proxy（内部 Worker 鉴权 + 活跃调用状态校验 + Vault 注入/自动刷新与 Tunnel 转发）、超时/失联扫描与 `oma_harness_tool_events` 单写者结算、公开事件与 SSE 广播 |
-| `oma-harness-worker`（`internal/mcpworker` 模块） | PG、NATS、Worker 代理通信 Token（`code_session.brain_claim_token_file`） | OMA MCP Proxy、NATS、PG | 在同一 `oma-harness-worker` 进程内独立 goroutine 池异步执行 `tools/call`（复用 `internal/mcpclient` 处理 Streamable HTTP 握手、`Mcp-Session-Id` 与 SSE 流消费）；直连 PG 完成 `queued -> dispatched` 受理、租约续期与格式化终态写入，**不解封 Vault 信封、不直连外部网络** |
+| `oma-tool-worker`（`internal/mcpworker` + Sandbox 池） | PG、NATS、Worker 代理通信 Token（`code_session.brain_claim_token_file`）、E2B 凭据与沙箱签发私钥 | OMA MCP Proxy、E2B、NATS、PG | 在独立无状态进程中同时承载 `pool = "mcp"`（复用 `internal/mcpclient` 经 OMA MCP Proxy 执行，不直连上游 MCP Server）与 `pool = "sandbox"` 工具派发 / `SandboxProvisionWorker` 异步沙箱启动；直连 PG 完成受理、租约续期与终态写入 |
 
 ## MCP HTTP 代理鉴权扩展
 
-`oma-harness-worker`（`internal/mcpworker` 模块）的全部 MCP 网络流量统一复用 `oma-server` 既有代理端点（[mcp_proxy.go](../../../internal/codesessions/mcp_proxy.go)），确保 SSRF 防护、线程级 `mcp_servers` 白名单、`static_bearer` / `mcp_oauth` 注入与 401 自动刷新重试、Tunnel 路由与 `X-Oma-Mcp-Not-Forwarded: true` 语义完全一致：
+`oma-tool-worker`（`internal/mcpworker` 模块）的全部 MCP 网络流量统一复用 `oma-server` 既有代理端点（[mcp_proxy.go](../../../internal/codesessions/mcp_proxy.go)），确保 SSRF 防护、线程级 `mcp_servers` 白名单、`static_bearer` / `mcp_oauth` 注入与 401 自动刷新重试、Tunnel 路由与 `X-Oma-Mcp-Not-Forwarded: true` 语义完全一致：
 
 - 普通远程 MCP：`GET/POST/DELETE /v2/ccr-sessions/{code_session_id}/mcp?mcp_url=<target_url>`（子线程携带 `X-OMA-Session-Thread-ID`；当请求携带内部 `X-OMA-MCP-Call-ID` 时，代理按 `harness_tool_calls.mcp_server_name` 解析声明 URL 并做精确 canonical 绑定，防止跨服务器目标替换与凭据误注入）。
 - 规范 Tunnel MCP：`GET/POST/DELETE /v2/ccr-sessions/{code_session_id}/mcp/{server_name}`。

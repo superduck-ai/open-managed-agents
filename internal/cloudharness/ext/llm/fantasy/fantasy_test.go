@@ -436,7 +436,13 @@ func TestNormalizeErrorTaxonomyAndRetryAfter(t *testing.T) {
 		t.Fatalf("deadline code = %q, want TIMEOUT", got.Failure.Code)
 	}
 	if got := NormalizeError(io.ErrUnexpectedEOF, now); got.Failure.Code != llm.CodeStreamClosed {
-		t.Fatalf("eof code = %q, want STREAM_CLOSED", got.Failure.Code)
+		t.Fatalf("unexpected eof code = %q, want STREAM_CLOSED", got.Failure.Code)
+	}
+	if got := NormalizeError(io.EOF, now); got.Failure.Code != llm.CodeTransport {
+		t.Fatalf("eof code = %q, want TRANSPORT", got.Failure.Code)
+	}
+	if !llm.DefaultRetryPolicy().AllowsCode(llm.CodeStreamClosed) {
+		t.Fatal("default retry policy must allow STREAM_CLOSED before output is streamed")
 	}
 	if got := NormalizeError(http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal}, now); got.Failure.Code != llm.CodeTransport {
 		t.Fatalf("http2 code = %q, want TRANSPORT", got.Failure.Code)

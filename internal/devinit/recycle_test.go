@@ -210,6 +210,7 @@ func TestRecycleServiceCommandOwnership(t *testing.T) {
 	for _, command := range []string{
 		"go run ./cmd/dev-init recycle --yes", "bash", "node other.js", "bun test", "go test ./...",
 		"bash /other/scripts/restart-harness.sh", "/other/tmp/dev-harness/exe/oma-harness-worker",
+		"bash /other/scripts/restart-tool-worker.sh", "/other/tmp/dev-tool-worker/exe/oma-tool-worker",
 		"bash /other/scripts/restart-server.sh",
 	} {
 		if serviceCommand(root, command) {
@@ -221,8 +222,10 @@ func TestRecycleServiceCommandOwnership(t *testing.T) {
 		"node /fixture/web/node_modules/.bin/vite --port 61000", "bun run dev -- --host 127.0.0.1",
 		"/tmp/go-build123/b001/exe/open-managed-agents", "/tmp/go-build123/b001/exe/oma-server",
 		"bash ./scripts/restart-harness.sh", "bash /fixture/scripts/restart-harness.sh",
+		"bash ./scripts/restart-tool-worker.sh", "bash /fixture/scripts/restart-tool-worker.sh",
 		"bash ./scripts/restart-server.sh", "bash /fixture/scripts/restart-server.sh 2 --reuse-build",
 		"/fixture/tmp/dev-harness/exe/oma-harness-worker -api-url http://oma-fixture-api.localhost",
+		"/fixture/tmp/dev-tool-worker/exe/oma-tool-worker -api-url http://oma-fixture-api.localhost",
 	} {
 		if !serviceCommand(root, command) {
 			t.Fatalf("missing service: %s", command)

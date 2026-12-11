@@ -71,6 +71,10 @@ func serviceCommand(root, command string) bool {
 	if command == worker || strings.HasPrefix(command, worker+" ") {
 		return true
 	}
+	toolWorker := filepath.Join(root, "tmp", "dev-tool-worker", "exe", "oma-tool-worker")
+	if command == toolWorker || strings.HasPrefix(command, toolWorker+" ") {
+		return true
+	}
 	fields := strings.Fields(command)
 	if len(fields) == 0 {
 		return false
@@ -83,6 +87,7 @@ func serviceCommand(root, command string) bool {
 	switch executable {
 	case "bash":
 		return matchesScriptInvocation(arguments, "./scripts/restart-harness.sh", filepath.Join(root, "scripts", "restart-harness.sh")) ||
+			matchesScriptInvocation(arguments, "./scripts/restart-tool-worker.sh", filepath.Join(root, "scripts", "restart-tool-worker.sh")) ||
 			matchesScriptInvocation(arguments, "./scripts/restart-server.sh", filepath.Join(root, "scripts", "restart-server.sh"))
 	case "go":
 		return arguments == "run ." || arguments == "run ./cmd/oma-server"

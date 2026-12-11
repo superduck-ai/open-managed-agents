@@ -200,6 +200,7 @@ func collectEnvironmentStatus(ctx context.Context, env controlEnvironment) (Cont
 	}
 	report.Servers = assembleServerStatuses(ctx, env, procs, panes)
 	report.Workers = assembleWorkerStatuses(ctx, env, procs, panes)
+	report.ToolWorkers = assembleToolWorkerStatuses(ctx, env, procs, panes)
 	return report, nil
 }
 
@@ -270,6 +271,11 @@ func classifyControlCommand(root, command string) (string, int, string) {
 		inst, stateFile := parseWorkerFlags(strings.Fields(command)[1:])
 		return "harness-worker", inst, stateFile
 	}
+	toolWorkerBin := filepath.Join(root, "tmp", "dev-tool-worker", "exe", "oma-tool-worker")
+	if command == toolWorkerBin || strings.HasPrefix(command, toolWorkerBin+" ") {
+		inst, stateFile := parseWorkerFlags(strings.Fields(command)[1:])
+		return "tool-worker", inst, stateFile
+	}
 	fields := strings.Fields(command)
 	if len(fields) == 0 {
 		return "", 0, ""
@@ -287,6 +293,9 @@ func classifyControlCommand(root, command string) (string, int, string) {
 				return "", 0, ""
 			}
 			return "harness-launcher", parseReplicaArg(args[1:]), ""
+		}
+		if matchesScriptInvocation(joinedArgs, "./scripts/restart-tool-worker.sh", filepath.Join(root, "scripts", "restart-tool-worker.sh")) {
+			return "tool-launcher", parseReplicaArg(args[1:]), ""
 		}
 		if matchesScriptInvocation(joinedArgs, "./scripts/restart-server.sh", filepath.Join(root, "scripts", "restart-server.sh")) {
 			return "server-launcher", parseReplicaArg(args[1:]), ""
@@ -488,8 +497,53 @@ func assembleWorkerStatuses(ctx context.Context, env controlEnvironment, procs [
 			State:     "stopped",
 		}
 	}
-	assignHarnessProcesses(ctx, env, statuses, procs, panePIDInstance)
+	assignManagedWorkerProcesses(ctx, env, statuses, procs, panePIDInstance, "harness-launcher", "harness-worker", "worker")
 	return statuses
+}
+
+func assembleToolWorkerStatuses(ctx context.Context, env controlEnvironment, procs []discoveredProcess, panes map[string]string) []WorkerReplicaStatus {
+	if env.workerMode != "harness" {
+		return nil
+	}
+	statuses := make([]WorkerReplicaStatus, ToolWorkerReplicaCount)
+	paneLabels := make([]string, ToolWorkerReplicaCount)
+	for i := range ToolWorkerReplicaCount {
+		idx := i + 1
+		paneLabel := "oma-tool-worker"
+		if panes[paneLabel] == "" {
+			paneLabel = fmt.Sprintf("oma-tool-worker-%d", idx)
+		}
+		paneLabels[i] = paneLabel
+		statuses[i] = WorkerReplicaStatus{
+			Instance:  idx,
+			Kind:      "tool",
+			HerdrPane: panes[paneLabel],
+			State:     "stopped",
+		}
+	}
+	panePIDInstance := mapLabeledPanePIDs(ctx, env.root, panes, paneLabels)
+	assignManagedWorkerProcesses(ctx, env, statuses, procs, panePIDInstance, "tool-launcher", "tool-worker", "tool-worker")
+	return statuses
+}
+
+func mapLabeledPanePIDs(ctx context.Context, root string, panes map[string]string, labels []string) map[int]int {
+	mapping := make(map[int]int)
+	for i, label := range labels {
+		paneID := panes[label]
+		if paneID == "" {
+			continue
+		}
+		info, ok := readHerdrProcessInfo(ctx, paneID)
+		if !ok {
+			continue
+		}
+		for _, fg := range info.Result.ProcessInfo.ForegroundProcesses {
+			if fg.Cwd == root && fg.PID != info.Result.ProcessInfo.ShellPID {
+				mapping[fg.PID] = i + 1
+			}
+		}
+	}
+	return mapping
 }
 
 func assembleBrainStatuses(procs []discoveredProcess, panes map[string]string) []WorkerReplicaStatus {
@@ -511,30 +565,27 @@ func assembleBrainStatuses(procs []discoveredProcess, panes map[string]string) [
 }
 
 func mapPaneWorkerPIDs(ctx context.Context, root string, panes map[string]string, count int) map[int]int {
-	mapping := make(map[int]int)
-	for idx := 1; idx <= count; idx++ {
-		paneID := panes[fmt.Sprintf("oma-harness-%d", idx)]
-		if paneID == "" {
-			continue
-		}
-		info, ok := readHerdrProcessInfo(ctx, paneID)
-		if !ok {
-			continue
-		}
-		for _, fg := range info.Result.ProcessInfo.ForegroundProcesses {
-			if fg.Cwd == root && fg.PID != info.Result.ProcessInfo.ShellPID {
-				mapping[fg.PID] = idx
-			}
-		}
+	labels := make([]string, count)
+	for i := range count {
+		labels[i] = fmt.Sprintf("oma-harness-%d", i+1)
 	}
-	return mapping
+	return mapLabeledPanePIDs(ctx, root, panes, labels)
 }
 
-func assignHarnessProcesses(ctx context.Context, env controlEnvironment, statuses []WorkerReplicaStatus, procs []discoveredProcess, panePIDInstance map[int]int) {
+func assignManagedWorkerProcesses(
+	ctx context.Context,
+	env controlEnvironment,
+	statuses []WorkerReplicaStatus,
+	procs []discoveredProcess,
+	panePIDInstance map[int]int,
+	launcherKind string,
+	workerKind string,
+	statePrefix string,
+) {
 	launcherInstance := make(map[int]int)
 	var unassignedLaunchers []discoveredProcess
 	for _, proc := range procs {
-		if proc.kind != "harness-launcher" {
+		if proc.kind != launcherKind {
 			continue
 		}
 		idx := proc.instance
@@ -559,7 +610,7 @@ func assignHarnessProcesses(ctx context.Context, env controlEnvironment, statuse
 	}
 	var unassignedWorkers []discoveredProcess
 	for _, proc := range procs {
-		if proc.kind != "harness-worker" {
+		if proc.kind != workerKind {
 			continue
 		}
 		idx := proc.instance
@@ -570,7 +621,7 @@ func assignHarnessProcesses(ctx context.Context, env controlEnvironment, statuse
 			idx = launcherInstance[proc.ppid]
 		}
 		if idx >= 1 && idx <= len(statuses) && statuses[idx-1].PID == 0 {
-			populateHarnessWorker(ctx, env, &statuses[idx-1], proc)
+			populateManagedWorker(ctx, env, &statuses[idx-1], proc, statePrefix)
 		} else {
 			unassignedWorkers = append(unassignedWorkers, proc)
 		}
@@ -578,7 +629,7 @@ func assignHarnessProcesses(ctx context.Context, env controlEnvironment, statuse
 	for _, proc := range unassignedWorkers {
 		for i := range statuses {
 			if statuses[i].PID == 0 {
-				populateHarnessWorker(ctx, env, &statuses[i], proc)
+				populateManagedWorker(ctx, env, &statuses[i], proc, statePrefix)
 				break
 			}
 		}
@@ -590,11 +641,11 @@ func assignHarnessProcesses(ctx context.Context, env controlEnvironment, statuse
 	}
 }
 
-func populateHarnessWorker(ctx context.Context, env controlEnvironment, status *WorkerReplicaStatus, proc discoveredProcess) {
+func populateManagedWorker(ctx context.Context, env controlEnvironment, status *WorkerReplicaStatus, proc discoveredProcess, statePrefix string) {
 	status.PID = proc.pid
 	statePath := proc.stateFile
 	if statePath == "" && env.bound {
-		statePath = filepath.Join(env.layout.StateDir, "ctl", fmt.Sprintf("worker-%d.json", status.Instance))
+		statePath = filepath.Join(env.layout.StateDir, "ctl", fmt.Sprintf("%s-%d.json", statePrefix, status.Instance))
 	}
 	if runtimeState, ok := loadLiveWorkerStateFile(statePath, proc.pid); ok {
 		status.WorkerID = runtimeState.WorkerID
@@ -664,7 +715,7 @@ func populateWorkerFromHerdrLogs(ctx context.Context, status *WorkerReplicaStatu
 			continue
 		}
 		msg := match[1]
-		if msg == "harness worker ready" || strings.HasPrefix(msg, "harness worker ready ") {
+		if msg == "harness worker ready" || strings.HasPrefix(msg, "harness worker ready ") || msg == "tool worker ready" || strings.HasPrefix(msg, "tool worker ready ") {
 			ready = true
 			continue
 		}
@@ -760,6 +811,7 @@ func isManagedServicePaneLabel(label string) bool {
 	switch label {
 	case "oma-server", "oma-server-1", "oma-server-2", "oma-server-3",
 		"oma-harness", "oma-harness-1", "oma-harness-2", "oma-harness-3",
+		"oma-tool-worker", "oma-tool-worker-1", "oma-tool-worker-2", "oma-tool-worker-3",
 		"oma-brain", "web", "harness-status":
 		return true
 	default:

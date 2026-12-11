@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -19,7 +18,6 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
-	"github.com/superduck-ai/open-managed-agents/internal/mcpworker"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
 	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
@@ -42,7 +40,6 @@ func run(logger *slog.Logger) error {
 	apiURL := flag.String("api-url", os.Getenv("OMA_API_URL"), "OMA model gateway base URL")
 	wait := flag.Duration("wait", 30*time.Second, "Deadline for one input delivery")
 	timeout := flag.Duration("timeout", 2*time.Minute, "Deadline for processing one input delivery")
-	drainTimeout := flag.Duration("drain-timeout", 20*time.Second, "Deadline for draining in-flight MCP tool calls on shutdown")
 	instance := flag.Int("instance", 0, "Optional worker replica index")
 	workerIDFlag := flag.String("worker-id", os.Getenv("OMA_WORKER_ID"), "Optional stable worker identifier for affinity ownership")
 	cacheDir := flag.String("cache-dir", os.Getenv("OMA_HARNESS_CACHE_DIR"), "Optional directory for L2 JSONL conversation history cache")
@@ -53,8 +50,8 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("configure OMA gateway: %w", err)
 	}
-	if *wait <= 0 || *timeout <= 0 || *drainTimeout <= 0 {
-		return fmt.Errorf("wait, timeout, and drain-timeout must be positive")
+	if *wait <= 0 || *timeout <= 0 {
+		return fmt.Errorf("wait and timeout must be positive")
 	}
 	if *instance < 0 {
 		return errors.New("instance must be non-negative")
@@ -146,7 +143,7 @@ func run(logger *slog.Logger) error {
 		})
 	worker.SetStatusTracker(tracker)
 	if *serve {
-		return serveUnifiedWorker(ctx, cfg, database, queue, baseURL, worker, tracker, *instance, strings.TrimSpace(*workerIDFlag), *wait, *timeout, *drainTimeout, logger)
+		return serveHarnessWorker(ctx, worker, tracker, *instance, strings.TrimSpace(*workerIDFlag), *wait, *timeout, logger)
 	}
 	tracker.MarkReady("", "")
 	logger.InfoContext(ctx, "harness worker ready")
@@ -157,25 +154,16 @@ func run(logger *slog.Logger) error {
 	return err
 }
 
-func serveUnifiedWorker(
+func serveHarnessWorker(
 	ctx context.Context,
-	cfg config.Config,
-	database *db.DB,
-	queue *harnessworker.Queue,
-	baseURL string,
 	worker *harnessworker.Worker,
 	tracker *harnessworker.StatusTracker,
 	instance int,
 	explicitWorkerID string,
 	wait time.Duration,
 	timeout time.Duration,
-	drainTimeout time.Duration,
 	logger *slog.Logger,
 ) error {
-	workerToken, err := loadWorkerToken(cfg)
-	if err != nil {
-		return err
-	}
 	host, _ := os.Hostname()
 	workerID := explicitWorkerID
 	if workerID == "" {
@@ -186,43 +174,10 @@ func serveUnifiedWorker(
 		}
 	}
 	worker.WithWorkerID(workerID)
-	mcpRunner := mcpworker.New(database, queue, mcpworker.Options{
-		APIURL:        baseURL,
-		WorkerToken:   workerToken,
-		TunnelConfig:  cfg.Tunnel,
-		DrainTimeout:  drainTimeout,
-		StatusTracker: tracker,
-		Logger:        logger.With("component", "mcp_worker", "worker_id", workerID, "pid", os.Getpid()),
-	})
-	tracker.MarkReady(workerID, mcpRunner.WorkerUUID())
-	logger.InfoContext(ctx, "harness worker ready", "worker_id", workerID, "mcp_worker_uuid", mcpRunner.WorkerUUID())
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		worker.Serve(ctx, wait, timeout)
-	})
-	wg.Go(func() {
-		if err := mcpRunner.Serve(ctx); err != nil && ctx.Err() == nil {
-			logger.WarnContext(ctx, "mcp worker loop exited", "error", err)
-		}
-	})
-	wg.Wait()
+	tracker.MarkReady(workerID, "")
+	logger.InfoContext(ctx, "harness worker ready", "worker_id", workerID)
+	worker.Serve(ctx, wait, timeout)
 	return nil
-}
-
-func loadWorkerToken(cfg config.Config) (string, error) {
-	path := cfg.CodeSession.BrainClaimTokenFile
-	if path == "" {
-		return "", errors.New("code_session.brain_claim_token_file is required for oma-harness-worker")
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return "", fmt.Errorf("read worker token file: %w", err)
-	}
-	token := strings.TrimSpace(string(content))
-	if len(token) < 32 {
-		return "", errors.New("worker token must contain at least 32 characters")
-	}
-	return token, nil
 }
 
 func resolveWorkspaceExternalID(database *db.DB) agentspans.WorkspaceResolver {

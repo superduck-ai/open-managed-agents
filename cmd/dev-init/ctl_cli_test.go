@@ -57,6 +57,14 @@ func TestParseControlArgsAcceptsInterspersedFlags(t *testing.T) {
 			wantJSON:     true,
 		},
 		{
+			name:         "tool-worker restart all",
+			args:         []string{"tool-worker", "restart", "all", "--reuse-build"},
+			wantResource: "tool-worker",
+			wantAction:   "restart",
+			wantAll:      true,
+			wantReuse:    true,
+		},
+		{
 			name:         "sandbox kill positional",
 			args:         []string{"sandbox", "kill", "sbx_999", "--container-only"},
 			wantResource: "sandbox",

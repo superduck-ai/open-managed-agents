@@ -34,6 +34,9 @@ func NormalizeError(err error, now time.Time) *llm.Error {
 	if errors.Is(err, io.ErrUnexpectedEOF) {
 		return llm.NewError(llm.CodeStreamClosed, "", err)
 	}
+	if errors.Is(err, io.EOF) {
+		return llm.NewError(llm.CodeTransport, "", err)
+	}
 	if fantasysdk.IsTransportError(err) {
 		return llm.NewError(llm.CodeTransport, "", err)
 	}
@@ -90,6 +93,8 @@ func classifyProviderErrorCode(providerErr *fantasysdk.ProviderError) llm.Code {
 		return llm.CodeServer
 	case errors.Is(providerErr.Cause, io.ErrUnexpectedEOF):
 		return llm.CodeStreamClosed
+	case errors.Is(providerErr.Cause, io.EOF):
+		return llm.CodeTransport
 	case fantasysdk.IsTransportError(providerErr.Cause):
 		return llm.CodeTransport
 	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:

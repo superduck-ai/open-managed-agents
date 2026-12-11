@@ -285,3 +285,18 @@ func TestHarnessToolBatchReadySignal(t *testing.T) {
 		t.Fatal("batch ready notification was not delivered")
 	}
 }
+
+func TestBindToolWorkerBindsAllToolConsumers(t *testing.T) {
+	provisioned := harnessTestQueue(t)
+	bound, err := BindToolWorker(t.Context(), provisioned.conn)
+	if err != nil {
+		t.Fatalf("BindToolWorker() error = %v", err)
+	}
+	if bound.toolExecuteSandbox == nil || bound.toolExecuteMCP == nil || bound.sandboxProvision == nil {
+		t.Fatalf("BindToolWorker() left tool consumers unbound: sandbox=%v mcp=%v provision=%v",
+			bound.toolExecuteSandbox != nil, bound.toolExecuteMCP != nil, bound.sandboxProvision != nil)
+	}
+	if bound.turnsLegacy != nil || bound.resumesLegacy != nil || bound.workersKV != nil {
+		t.Fatal("BindToolWorker() should not bind harness turn/resume shard consumers or workers KV")
+	}
+}

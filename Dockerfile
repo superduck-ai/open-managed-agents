@@ -24,6 +24,7 @@ COPY . .
 RUN ./scripts/generate-go.sh
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /oma-server ./cmd/oma-server
 RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /oma-harness-worker ./cmd/oma-harness-worker
+RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /oma-tool-worker ./cmd/oma-tool-worker
 
 # ---- 前端构建 (Bun) ---------------------------------------------------------
 FROM ${REGISTRY}/node:22 AS web-builder
@@ -44,6 +45,7 @@ RUN apt-get update -qq \
 # Go 后端
 COPY --from=go-builder /oma-server /usr/local/bin/oma-server
 COPY --from=go-builder /oma-harness-worker /usr/local/bin/oma-harness-worker
+COPY --from=go-builder /oma-tool-worker /usr/local/bin/oma-tool-worker
 
 # 前端产物（Caddy 通过 compose volume 挂载使用）
 COPY --from=web-builder /web/dist /web-dist

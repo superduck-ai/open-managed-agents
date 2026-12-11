@@ -335,6 +335,36 @@ func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
 	return queue, nil
 }
 
+func BindToolWorker(ctx context.Context, connection *nats.Conn) (*Queue, error) {
+	js, err := jetstream.New(connection)
+	if err != nil {
+		return nil, err
+	}
+	toolExecuteSandbox, err := js.Consumer(ctx, ToolExecuteStreamName, ToolExecuteSandboxConsumerName)
+	if err != nil {
+		return nil, err
+	}
+	toolExecuteMCP, err := js.Consumer(ctx, ToolExecuteStreamName, ToolExecuteMCPConsumerName)
+	if err != nil {
+		return nil, err
+	}
+	sandboxProvision, err := js.Consumer(ctx, SandboxProvisionStreamName, SandboxProvisionConsumerName)
+	if err != nil {
+		return nil, err
+	}
+	queue := &Queue{
+		conn:               connection,
+		js:                 js,
+		toolExecuteSandbox: toolExecuteSandbox,
+		toolExecuteMCP:     toolExecuteMCP,
+		sandboxProvision:   sandboxProvision,
+	}
+	if err := queue.controls.ensureSynced(ctx, connection); err != nil {
+		return nil, err
+	}
+	return queue, nil
+}
+
 func optionalConsumer(ctx context.Context, js jetstream.JetStream, streamName, consumerName string) (jetstream.Consumer, error) {
 	consumer, err := js.Consumer(ctx, streamName, consumerName)
 	if errors.Is(err, jetstream.ErrConsumerNotFound) {

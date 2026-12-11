@@ -371,6 +371,10 @@ func collectCardText(node any, out *[]string) {
 			collectCardText(child, out)
 		}
 	case map[string]any:
+		if tag, _ := value["tag"].(string); tag == "table" {
+			collectCardTable(value, out)
+			return
+		}
 		if title, ok := value["title"]; ok {
 			if text, ok := title.(string); ok {
 				appendCardLine(text, out)
@@ -389,6 +393,36 @@ func collectCardText(node any, out *[]string) {
 				collectCardText(child, out)
 			}
 		}
+	}
+}
+
+func collectCardTable(table map[string]any, out *[]string) {
+	columns, _ := table["columns"].([]any)
+	names := make([]string, 0, len(columns))
+	for _, column := range columns {
+		entry, ok := column.(map[string]any)
+		if !ok {
+			continue
+		}
+		if label, ok := entry["display_name"].(string); ok {
+			appendCardLine(label, out)
+		}
+		if name, ok := entry["name"].(string); ok {
+			names = append(names, name)
+		}
+	}
+	rows, _ := table["rows"].([]any)
+	for _, row := range rows {
+		cells, ok := row.(map[string]any)
+		if !ok {
+			continue
+		}
+		values := make([]string, 0, len(names))
+		for _, name := range names {
+			cell, _ := cells[name].(string)
+			values = append(values, strings.TrimSpace(cell))
+		}
+		appendCardLine(strings.Join(values, " | "), out)
 	}
 }
 

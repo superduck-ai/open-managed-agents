@@ -315,6 +315,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			if buildErr != nil {
 				return buildErr
 			}
+			final.HitMaxTokens = commit.Completed.FinishReason == cloudharness.FinishReasonMaxTokens
 			final.TokenAnchor = w.currentTokenAnchor(threadID)
 			if err := direct.finish(commitCtx, final); err != nil {
 				return err
@@ -325,7 +326,11 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 				w.emitModelTurnSpan(commitCtx, req, commit.FinalPrompt.System, "pause", "requires_action", agentspans.StatusUnset, "", "", facts.EndedAt)
 			case nil:
 				if !commit.PostModel.RequestCompaction {
-					w.emitModelTurnSpan(commitCtx, req, commit.FinalPrompt.System, "final", "end_turn", agentspans.StatusOK, "", outcomeOutputText(commit.Transition), facts.EndedAt)
+					stopReason := "end_turn"
+					if req.claim.HitMaxTokens || commit.Completed.FinishReason == cloudharness.FinishReasonMaxTokens {
+						stopReason = "max_tokens"
+					}
+					w.emitModelTurnSpan(commitCtx, req, commit.FinalPrompt.System, "final", stopReason, agentspans.StatusOK, "", outcomeOutputText(commit.Transition), facts.EndedAt)
 				}
 			}
 			return nil
@@ -433,7 +438,7 @@ func (w *Worker) executeModelAttempt(
 	if err != nil {
 		return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
 	}
-	callReq := w.buildCallRequest(config, prompt, tools, direct.client, "", false)
+	callReq := w.buildCallRequest(config, prompt, tools, direct.client, "", true)
 	callReq.History = outboundHistory
 	callReq.Callbacks = llm.StreamCallbacks{
 		OnTextDelta: func(id, text string) error {

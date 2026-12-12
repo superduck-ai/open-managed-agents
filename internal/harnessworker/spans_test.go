@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -285,5 +287,158 @@ func TestEmitModelAttemptSpanContextOnlyOnFirstAttempt(t *testing.T) {
 	}
 	if got := attrValue(spans[0], "oma.system.instructions"); got != "" {
 		t.Fatalf("step 2 attempt 1 oma.system.instructions = %q, want empty", got)
+	}
+}
+
+func TestStickyMaxTokensAcrossCompactionTurnSpan(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		spans []*tracepb.Span
+	)
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var decoded coltracepb.ExportTraceServiceRequest
+		_ = proto.Unmarshal(body, &decoded)
+		mu.Lock()
+		for _, rs := range decoded.ResourceSpans {
+			for _, ss := range rs.ScopeSpans {
+				spans = append(spans, ss.Spans...)
+			}
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+
+	sink := agentspans.NewSink(config.ObservabilityConfig{
+		Enabled:               true,
+		ContentCaptureEnabled: true,
+		Backend:               config.ObservabilityBackendOpenObserve,
+		OpenObserve: config.OpenObserveConfig{
+			BaseURL:      collector.URL,
+			Organization: "oma",
+			SpansStream:  "oma_agent_spans",
+		},
+	}, nil, func(context.Context, string, string) (string, error) {
+		return "wrkspc_1", nil
+	}, nil)
+	if sink == nil {
+		t.Fatal("NewSink returned nil")
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		stopReason := "end_turn"
+		inputTokens := 100
+		if string(body) != "" && json.Valid(body) && strings.Contains(string(body), "TRIGGER_MAX_TOKENS_COMPACT") {
+			stopReason = "max_tokens"
+			inputTokens = 90_000
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sticky\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"test\",\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}}\n\n", inputTokens)
+		_, _ = fmt.Fprintf(w, "event: content_block_start\ndata: %s\n\n", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+		_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: %s\n\n", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial answer"}}`)
+		_, _ = fmt.Fprintf(w, "event: content_block_stop\ndata: %s\n\n", `{"type":"content_block_stop","index":0}`)
+		_, _ = fmt.Fprintf(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":%q},\"usage\":{\"output_tokens\":500}}\n\n", stopReason)
+		_, _ = fmt.Fprintf(w, "event: message_stop\ndata: %s\n\n", `{"type":"message_stop"}`)
+	})
+	llmServer := httptest.NewServer(mux)
+	defer llmServer.Close()
+
+	now := time.Unix(1700000100, 0).UTC()
+	baseWorker, starter := newDirectTestWorker(llmServer.URL)
+	worker := (&baseWorker).WithAgentSpans(sink).WithClock(func() time.Time { return now })
+
+	baseClaim := func(turnNumber int, hitMaxTokens bool) db.HarnessTurnClaim {
+		return db.HarnessTurnClaim{
+			Lease:        db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: fmt.Sprintf("turn-%d", turnNumber)}},
+			TurnNumber:   turnNumber,
+			StepNumber:   1,
+			HitMaxTokens: hitMaxTokens,
+			TraceAnchor: db.HarnessTraceAnchor{
+				TraceID:    tracecontext.NewTraceID(),
+				TurnSpanID: tracecontext.NewSpanID(),
+				Sampled:    true,
+			},
+			Session: db.Session{
+				UUID:             "sess-uuid",
+				ExternalID:       "sesn_1",
+				OrganizationUUID: "org-1",
+				WorkspaceUUID:    "ws-1",
+			},
+			CodeSession: db.CodeSession{ExternalID: "cs_1", Model: "test"},
+		}
+	}
+
+	cfg := modelConfig{id: "test", prompt: "Work.", maxOutputTokens: 1024, contextWindow: 100_000}
+	step1Msg := cloudharness.UserMessage{Text: "TRIGGER_MAX_TOKENS_COMPACT"}
+	step1Claim := baseClaim(1, false)
+	if _, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+		claim:   step1Claim,
+		config:  cfg,
+		history: []cloudharness.Message{step1Msg},
+		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "t1", Content: step1Msg}}},
+	}); err != nil || !committed {
+		t.Fatalf("step 1 runModelStep = (committed=%t, err=%v)", committed, err)
+	}
+	frames := starter.latestFrames()
+	final := frames[len(frames)-1].Result
+	if final == nil || !final.Compact || !final.HitMaxTokens {
+		t.Fatalf("step 1 final = %+v, want Compact=true and HitMaxTokens=true", final)
+	}
+
+	compactionClaim := baseClaim(1, final.HitMaxTokens)
+	compactionClaim.Task.Kind = db.HarnessCompactionTask
+	worker.emitCompletedCompactionTurnSpan(t.Context(), compactionClaim)
+
+	normalCompactionClaim := baseClaim(2, false)
+	normalCompactionClaim.Task.Kind = db.HarnessCompactionTask
+	worker.emitCompletedCompactionTurnSpan(t.Context(), normalCompactionClaim)
+
+	stickyStepClaim := baseClaim(3, true)
+	stickyMsg := cloudharness.UserMessage{Text: "follow up step in same turn"}
+	if _, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+		claim:   stickyStepClaim,
+		config:  cfg,
+		history: []cloudharness.Message{stickyMsg},
+		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "t3", Content: stickyMsg}}},
+	}); err != nil || !committed {
+		t.Fatalf("sticky step runModelStep = (committed=%t, err=%v)", committed, err)
+	}
+
+	freshTurnClaim := baseClaim(4, false)
+	freshMsg := cloudharness.UserMessage{Text: "fresh turn after reset"}
+	if _, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+		claim:   freshTurnClaim,
+		config:  cfg,
+		history: []cloudharness.Message{freshMsg},
+		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "t4", Content: freshMsg}}},
+	}); err != nil || !committed {
+		t.Fatalf("fresh turn runModelStep = (committed=%t, err=%v)", committed, err)
+	}
+
+	sink.Close(t.Context())
+
+	attrValue := func(sp *tracepb.Span, key string) string {
+		for _, attr := range sp.Attributes {
+			if attr.Key == key && attr.Value != nil {
+				return attr.Value.GetStringValue()
+			}
+		}
+		return ""
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	turnStopReasons := make([]string, 0, 4)
+	for _, sp := range spans {
+		if reason := attrValue(sp, "oma.session.turn.stop_reason"); reason != "" {
+			turnStopReasons = append(turnStopReasons, reason)
+		}
+	}
+	want := []string{"max_tokens", "end_turn", "max_tokens", "end_turn"}
+	if !reflect.DeepEqual(turnStopReasons, want) {
+		t.Fatalf("turn stop reasons = %v, want %v", turnStopReasons, want)
 	}
 }

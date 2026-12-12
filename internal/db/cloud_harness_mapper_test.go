@@ -259,13 +259,13 @@ func TestHarnessCompactionBindings(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperStartCompactionStatement,
 		bound: buildCloudHarnessMapperStartCompaction(yourbatis.DialectPostgres, harnessStartCompactionParams{
-			Lease: lease, TaskUUID: "cmp-task", CompactContinue: false, PreCompactionTokens: 100_000, Report: "secret report",
+			Lease: lease, TaskUUID: "cmp-task", CompactContinue: false, HitMaxTokens: true, PreCompactionTokens: 100_000, Report: "secret report",
 		}),
 		wantID:                     "CloudHarnessMapper.StartCompaction",
 		wantKind:                   yourbatis.StatementUpdate,
-		wantArgumentNames:          []string{"params.TaskUUID", "params.CompactContinue", "params.Report", "params.PreCompactionTokens", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantArgumentNames:          []string{"params.TaskUUID", "params.CompactContinue", "params.Report", "params.HitMaxTokens", "params.PreCompactionTokens", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
 		wantSensitiveArgumentNames: []string{"params.Report"},
-		wantSQLFragments:           []string{"'task_kind', 'compaction'", "'tool_uuid', NULL", "'compact_after_tools', false"},
+		wantSQLFragments:           []string{"'task_kind', 'compaction'", "'tool_uuid', NULL", "'compact_after_tools', false", "'hit_max_tokens'"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperAdvanceCompactionContinueStatement,

@@ -47,13 +47,19 @@ func readModelStream(
 	if err := validateFinish(finish.FinishReason, &tools, text.Len() > 0, allowMaxTokens); err != nil {
 		return harness.ModelCompleted{}, err
 	}
+	finishReason := mapFinishReason(finish.FinishReason)
+	var calls []harness.ToolCall
+	if finishReason != harness.FinishReasonMaxTokens {
+		calls = tools.calls()
+	}
 	return harness.ModelCompleted{
 		Message: harness.AssistantMessage{
 			Text:      text.String(),
 			Reasoning: reasoning.blocks(),
-			Calls:     tools.calls(),
+			Calls:     calls,
 		},
-		Usage: fantasyUsage(finish.Usage),
+		FinishReason: finishReason,
+		Usage:        fantasyUsage(finish.Usage),
 	}, nil
 }
 
@@ -126,7 +132,7 @@ func validateFinish(reason fantasysdk.FinishReason, tools *toolInputs, hasText, 
 	case fantasysdk.FinishReasonContentFilter:
 		return llm.NewError(llm.CodeContentRefused, "model refused to complete the request", nil)
 	case fantasysdk.FinishReasonLength:
-		if !allowMaxTokens || tools.anyStarted() {
+		if !allowMaxTokens {
 			return llm.NewError(llm.CodeMalformedResponse, fmt.Sprintf("unexpected model stream finish reason %q", reason), nil)
 		}
 	case fantasysdk.FinishReasonToolCalls:
@@ -137,4 +143,17 @@ func validateFinish(reason fantasysdk.FinishReason, tools *toolInputs, hasText, 
 		return llm.NewError(llm.CodeMalformedResponse, fmt.Sprintf("unexpected model stream finish reason %q", reason), nil)
 	}
 	return nil
+}
+
+func mapFinishReason(reason fantasysdk.FinishReason) harness.FinishReason {
+	switch reason {
+	case fantasysdk.FinishReasonStop:
+		return harness.FinishReasonStop
+	case fantasysdk.FinishReasonToolCalls:
+		return harness.FinishReasonToolCalls
+	case fantasysdk.FinishReasonLength:
+		return harness.FinishReasonMaxTokens
+	default:
+		return ""
+	}
 }

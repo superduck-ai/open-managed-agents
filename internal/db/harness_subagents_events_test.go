@@ -2,8 +2,11 @@ package db
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 func TestHarnessSubagentEventCMACompatibilityFields(t *testing.T) {
@@ -115,5 +118,80 @@ func TestHarnessChoiceEventCopies(t *testing.T) {
 	single, err := harnessChoiceEventCopies(source, primary, primary)
 	if err != nil || len(single) != 1 {
 		t.Fatalf("primary-only copies = %+v, %v", single, err)
+	}
+}
+
+func TestHarnessSubagentResultTextMaxTokensNotice(t *testing.T) {
+	plain := harnessSubagentResultText("sthr_child", "partial report", false)
+	if plain != "Subagent sthr_child:\npartial report" {
+		t.Fatalf("plain = %q", plain)
+	}
+
+	flagged := harnessSubagentResultText("sthr_child", "partial report", true)
+	if !strings.HasPrefix(flagged, "Subagent sthr_child:\npartial report") || !strings.HasSuffix(flagged, harnessSubagentMaxTokensNotice) {
+		t.Fatalf("flagged = %q", flagged)
+	}
+
+	oversized := harnessSubagentResultText("sthr_child", strings.Repeat("a", sessioncontract.HarnessToolResultMaxBytes+256), true)
+	if len(oversized) > sessioncontract.HarnessToolResultMaxBytes {
+		t.Fatalf("oversized len = %d, want <= %d", len(oversized), sessioncontract.HarnessToolResultMaxBytes)
+	}
+	if !strings.Contains(oversized, "\n[Subagent report truncated]") || !strings.HasSuffix(oversized, harnessSubagentMaxTokensNotice) {
+		t.Fatalf("oversized tail missing markers: %q", oversized[len(oversized)-160:])
+	}
+
+	primary := SessionThread{
+		ExternalID:    "sthr_primary",
+		AgentSnapshot: json.RawMessage(`{"type":"agent","id":"agent_lead","name":"lead-agent"}`),
+	}
+	child := SessionThread{
+		ExternalID:    "sthr_child",
+		AgentSnapshot: json.RawMessage(`{"type":"agent","id":"agent_worker","name":"worker-agent"}`),
+	}
+	events, err := harnessSubagentReportEvents(
+		CodeSession{ExternalID: "cs_1"},
+		primary,
+		child,
+		harnessToolRow{UUID: "tool-1", CallID: "call_1"},
+		"partial report",
+		flagged,
+		"end_turn",
+		time.Now().UTC(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawReceived, sawIdle, sawToolResult bool
+	for _, ev := range events {
+		var payload map[string]any
+		if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		switch ev.EventType {
+		case "agent.thread_message_received":
+			sawReceived = true
+			raw, _ := json.Marshal(payload["content"])
+			if strings.Contains(string(raw), "max output token limit") || !strings.Contains(string(raw), "partial report") {
+				t.Fatalf("thread_message_received content should preserve raw report = %s", raw)
+			}
+		case "session.thread_status_idle":
+			sawIdle = true
+			stopReason, _ := payload["stop_reason"].(map[string]any)
+			if stopReason["type"] != "end_turn" {
+				t.Fatalf("thread_status_idle stop_reason = %+v, want end_turn", stopReason)
+			}
+		case "agent.tool_result":
+			sawToolResult = true
+			if isErr, _ := payload["is_error"].(bool); isErr {
+				t.Fatalf("agent.tool_result is_error = true, want false")
+			}
+			raw, _ := json.Marshal(payload["content"])
+			if !strings.Contains(string(raw), "max output token limit") {
+				t.Fatalf("agent.tool_result content missing max_tokens notice = %s", raw)
+			}
+		}
+	}
+	if !sawReceived || !sawIdle || !sawToolResult {
+		t.Fatalf("missing report events: received=%t idle=%t tool_result=%t", sawReceived, sawIdle, sawToolResult)
 	}
 }

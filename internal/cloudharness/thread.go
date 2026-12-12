@@ -101,6 +101,7 @@ type StepOutcome interface {
 type Skipped struct{}
 
 type Completed struct {
+	FinishReason        FinishReason
 	Usage               *Usage
 	ContextWindow       uint
 	RequestCompaction   bool
@@ -389,6 +390,7 @@ func (t *threadExecution) completeModel(ctx context.Context, pending Work, notif
 	}
 	notify(t.id, AgentEvent{Kind: CompletionFinished, Usage: outcome.Completed.Usage})
 	return Completed{
+		FinishReason:        outcome.Completed.FinishReason,
 		Usage:               outcome.Completed.Usage,
 		ContextWindow:       outcome.Completed.ContextWindow,
 		RequestCompaction:   outcome.PostModel.RequestCompaction,

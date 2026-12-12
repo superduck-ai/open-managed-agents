@@ -310,7 +310,7 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 		if state == "failed" {
 			w.emitSettledTurnSpan(ctx, claim, "error", agentspans.StatusError, "api_error")
 		} else if state == "completed" && claim.Task.Kind == db.HarnessCompactionTask {
-			w.emitSettledTurnSpan(ctx, claim, "end_turn", agentspans.StatusOK, "")
+			w.emitCompletedCompactionTurnSpan(ctx, claim)
 		}
 		return nil, w.acknowledge(ctx, message, lease.Ref, state)
 	}
@@ -325,6 +325,14 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 		return nil, redeliverWithDelay(message, deferred.Delay, runErr, err)
 	}
 	return nil, redeliver(message, runErr, err)
+}
+
+func (w *Worker) emitCompletedCompactionTurnSpan(ctx context.Context, claim db.HarnessTurnClaim) {
+	stopReason := "end_turn"
+	if claim.HitMaxTokens {
+		stopReason = "max_tokens"
+	}
+	w.emitSettledTurnSpan(ctx, claim, stopReason, agentspans.StatusOK, "")
 }
 
 func terminal(state string) bool {

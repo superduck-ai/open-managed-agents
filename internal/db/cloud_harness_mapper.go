@@ -50,6 +50,7 @@ type harnessTurnRow struct {
 	PreCompactionTokens int64   `db:"pre_compaction_tokens"`
 	Compactions         int     `db:"compactions"`
 	CompactContinue     bool    `db:"compact_continue"`
+	HitMaxTokens        bool    `db:"hit_max_tokens"`
 	CompactionReport    string  `db:"compaction_report"`
 	TraceID             string  `db:"trace_id"`
 	TurnSpanID          string  `db:"turn_span_id"`
@@ -262,6 +263,7 @@ type harnessStartCompactionParams struct {
 	Lease               HarnessTurnLease
 	TaskUUID            string
 	CompactContinue     bool
+	HitMaxTokens        bool
 	PreCompactionTokens int64
 	Report              string
 }

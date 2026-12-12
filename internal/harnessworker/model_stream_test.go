@@ -330,3 +330,134 @@ func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) 
 		t.Fatalf("chat final = %+v, want blocks %+v", final, wantBlocks)
 	}
 }
+
+func TestHarnessWorkerCommitsMaxTokensStreamedText(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []string{
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_len\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial long answer\"}}\n\n",
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":16384}}\n\n",
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+		} {
+			_, _ = fmt.Fprint(w, event)
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	worker, starter := newDirectTestWorker(server.URL)
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "anthropic/claude-sonnet-4-6", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)},
+	}
+	catalog := llmproviders.NewCatalog([]db.LLMProvider{
+		{Slug: "anthropic", APIBackend: llmproviders.Messages, Models: db.LLMModels{{ID: "claude-sonnet-4-6"}}},
+	})
+	config, err := resolveModelConfig(claim, nil, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := cloudharness.UserMessage{Text: "Write a long document."}
+	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
+	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil)
+	if err != nil || !committed || msg.Text != "partial long answer" {
+		t.Fatalf("runModelStreamWithResult = (%+v, committed=%t, err=%v)", msg, committed, err)
+	}
+	received := starter.latestFrames()
+	final := received[len(received)-1].Result
+	wantBlocks := []codesessions.HarnessModelBlock{{Index: 0, Text: "partial long answer"}}
+	if final == nil || final.Next != codesessions.HarnessModelDone || !slices.Equal(final.Blocks, wantBlocks) {
+		t.Fatalf("max-tokens final = %+v, want blocks %+v", final, wantBlocks)
+	}
+}
+
+func TestHarnessWorkerCommitsMaxTokensThinkingOnlyStream(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []string{
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_think_len\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"long reasoning only\"}}\n\n",
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":16384}}\n\n",
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+		} {
+			_, _ = fmt.Fprint(w, event)
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	worker, starter := newDirectTestWorker(server.URL)
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "anthropic/claude-sonnet-4-6", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)},
+	}
+	catalog := llmproviders.NewCatalog([]db.LLMProvider{
+		{Slug: "anthropic", APIBackend: llmproviders.Messages, Models: db.LLMModels{{ID: "claude-sonnet-4-6"}}},
+	})
+	config, err := resolveModelConfig(claim, nil, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := cloudharness.UserMessage{Text: "Think deeply."}
+	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
+	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil)
+	if err != nil || !committed || msg.Text != "" || len(msg.Reasoning) != 1 || msg.Reasoning[0].Text != "long reasoning only" {
+		t.Fatalf("runModelStreamWithResult = (%+v, committed=%t, err=%v)", msg, committed, err)
+	}
+	received := starter.latestFrames()
+	final := received[len(received)-1].Result
+	wantBlocks := []codesessions.HarnessModelBlock{{Index: 0, Thinking: true}}
+	if final == nil || final.Next != codesessions.HarnessModelDone || !slices.Equal(final.Blocks, wantBlocks) {
+		t.Fatalf("thinking-only max-tokens final = %+v, want blocks %+v", final, wantBlocks)
+	}
+}
+
+func TestHarnessWorkerDropsCompleteToolCallOnMaxTokensWithoutError(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []string{
+			"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tool_len\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":12,\"output_tokens\":0}}}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{}}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo hi\\\"}\"}}\n\n",
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":16384}}\n\n",
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+		} {
+			_, _ = fmt.Fprint(w, event)
+		}
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	worker, starter := newDirectTestWorker(server.URL)
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "anthropic/claude-sonnet-4-6", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)},
+	}
+	catalog := llmproviders.NewCatalog([]db.LLMProvider{
+		{Slug: "anthropic", APIBackend: llmproviders.Messages, Models: db.LLMModels{{ID: "claude-sonnet-4-6"}}},
+	})
+	config, err := resolveModelConfig(claim, nil, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := cloudharness.UserMessage{Text: "Run bash."}
+	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
+	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil)
+	if err != nil || !committed || msg.Text != "" || len(msg.Calls) != 0 {
+		t.Fatalf("runModelStreamWithResult = (%+v, committed=%t, err=%v)", msg, committed, err)
+	}
+	received := starter.latestFrames()
+	final := received[len(received)-1].Result
+	if final == nil || final.Next != codesessions.HarnessModelDone || len(final.Calls) != 0 || len(final.Blocks) != 0 {
+		t.Fatalf("tool-only max-tokens final = %+v, want HarnessModelDone with 0 calls and 0 blocks", final)
+	}
+}

@@ -18,6 +18,7 @@
         COALESCE(CAST(execution->>'pre_compaction_tokens' AS bigint), 0) AS pre_compaction_tokens,
         COALESCE(CAST(execution->>'compactions' AS integer), 0) AS compactions,
         COALESCE(CAST(execution->>'compact_continue' AS boolean), false) AS compact_continue,
+        COALESCE(CAST(execution->>'hit_max_tokens' AS boolean), false) AS hit_max_tokens,
         COALESCE(execution->>'compaction_report', '') AS compaction_report,
         COALESCE(execution->>'trace_id', '') AS trace_id,
         COALESCE(execution->>'turn_span_id', '') AS turn_span_id,
@@ -643,6 +644,7 @@
             'compact_continue', CAST(#{params.CompactContinue} AS boolean),
             'compaction_report', CAST(#{params.Report,sensitive=true} AS text),
             'compact_after_tools', false,
+            'hit_max_tokens', COALESCE(CAST(execution->>'hit_max_tokens' AS boolean), false) OR CAST(#{params.HitMaxTokens} AS boolean),
             'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
         WHERE <include refid="paramsLease"/>
     </update>

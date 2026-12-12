@@ -70,6 +70,7 @@ type ModelRequestResult struct {
 	harnessReasoning           []harness.ReasoningBlock
 	harnessInjectedMessages    []harness.MessageWithID
 	harnessCompact             bool
+	harnessHitMaxTokens        bool
 	harnessPreCompactionTokens int64
 	harnessCompactionSummary   string
 	harnessTokenAnchor         *db.HarnessTokenAnchor
@@ -380,15 +381,20 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 		return err
 	}
 	if completion != nil {
-		assistant, ok := completion.Messages[0].(harness.AssistantMessage)
-		if !ok {
-			return db.ErrInvalidState
+		var assistant harness.AssistantMessage
+		if len(completion.Messages) > 0 {
+			parsed, ok := completion.Messages[0].(harness.AssistantMessage)
+			if !ok {
+				return db.ErrInvalidState
+			}
+			assistant = parsed
 		}
 		commit = &db.HarnessModelCompletion{
 			Message:             assistant,
 			Pending:             completion.Pending,
 			InjectedMessages:    result.harnessInjectedMessages,
 			Compact:             result.harnessCompact,
+			HitMaxTokens:        result.harnessHitMaxTokens,
 			PreCompactionTokens: result.harnessPreCompactionTokens,
 			TokenAnchor:         result.harnessTokenAnchor,
 		}
@@ -762,7 +768,10 @@ func harnessModelTransition(request *ModelRequest, result ModelRequestResult) (h
 	})
 	switch result.harnessNext {
 	case HarnessModelDone:
-		if len(calls) == 0 && message.Text != "" {
+		if len(calls) == 0 {
+			if message.Text == "" && len(message.Reasoning) == 0 {
+				return harness.Transition{}, nil
+			}
 			return transition, nil
 		}
 	case HarnessModelTool:

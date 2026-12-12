@@ -273,13 +273,14 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 		return nil, err
 	}
 	mapper := NewCloudHarnessMapper(executor)
-	childState, report, reason, failed := "failed", "The subagent exhausted its model retries.", "retries_exhausted", true
+	childState, report, reason, failed, hitMaxTokens := "failed", "The subagent exhausted its model retries.", "retries_exhausted", true, false
 	if completion == nil {
 		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
 			return nil, err
 		}
 	} else {
 		childState, report, reason, failed = "completed", completion.Message.Text, "end_turn", false
+		hitMaxTokens = row.HitMaxTokens || completion.HitMaxTokens
 	}
 	if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: childState})); err != nil {
 		return nil, err
@@ -291,10 +292,10 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 		return nil, err
 	}
 	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
-	return settleParentDelegationTx(ctx, executor, mapper, session, code, primaryRow.thread(), *child, parentRef, *row.DelegationToolUUID, report, reason, failed, true, time.Now().UTC())
+	return settleParentDelegationTx(ctx, executor, mapper, session, code, primaryRow.thread(), *child, parentRef, *row.DelegationToolUUID, report, reason, failed, hitMaxTokens, true, time.Now().UTC())
 }
 
-func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, code CodeSession, primary, child SessionThread, parentRef HarnessTurnRef, delegationToolUUID, report, reason string, failed, wakeParent bool, at time.Time) ([]SessionEvent, error) {
+func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, code CodeSession, primary, child SessionThread, parentRef HarnessTurnRef, delegationToolUUID, report, reason string, failed, hitMaxTokens, wakeParent bool, at time.Time) ([]SessionEvent, error) {
 	parentRow, parentFound, err := mapper.Lock(ctx, parentRef)
 	if err != nil {
 		return nil, err
@@ -306,7 +307,7 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 	if !found {
 		return nil, ErrInvalidState
 	}
-	result := harnessSubagentResultText(child.ExternalID, report)
+	result := harnessSubagentResultText(child.ExternalID, report, hitMaxTokens)
 	if reason == HarnessInterrupted {
 		result = report
 	}
@@ -365,17 +366,24 @@ func wakeParentWaitingSubagentTx(ctx context.Context, executor yourbatis.Executo
 	}))
 }
 
-func harnessSubagentResultText(threadID, report string) string {
+const harnessSubagentMaxTokensNotice = "\n[Subagent reached its max output token limit before finishing; send a follow-up message if needed.]"
+
+func harnessSubagentResultText(threadID, report string, hitMaxTokens bool) string {
 	text := "Subagent " + threadID + ":\n" + strings.ReplaceAll(report, "\x00", "")
-	if len(text) <= sessioncontract.HarnessToolResultMaxBytes {
-		return text
+	suffix := ""
+	if hitMaxTokens {
+		suffix = harnessSubagentMaxTokensNotice
 	}
-	const suffix = "\n[Subagent report truncated]"
-	end := sessioncontract.HarnessToolResultMaxBytes - len(suffix)
-	for !utf8.RuneStart(text[end]) {
+	if len(text)+len(suffix) <= sessioncontract.HarnessToolResultMaxBytes {
+		return text + suffix
+	}
+	const truncated = "\n[Subagent report truncated]"
+	tail := truncated + suffix
+	end := sessioncontract.HarnessToolResultMaxBytes - len(tail)
+	for end > 0 && !utf8.RuneStart(text[end]) {
 		end--
 	}
-	return text[:end] + suffix
+	return text[:end] + tail
 }
 
 type harnessThreadMessage struct {

@@ -162,3 +162,55 @@ func TestStandaloneAgentSystemRunsFullStepPipelineWithoutHostDependencies(t *tes
 		t.Fatalf("persisted history len = %d, want 3 (user + injected + assistant)", len(persisted))
 	}
 }
+
+func TestStepRunnerPropagatesMaxTokensFinishReasonWithoutToolDispatch(t *testing.T) {
+	model := &fakePromptModel{
+		handler: func(int, ModelRequest) (ModelCompleted, error) {
+			return ModelCompleted{
+				Message: AssistantMessage{
+					Text:  "truncated answer",
+					Calls: []ToolCall{{ID: "call-1", Name: "read", Arguments: "{}"}},
+				},
+				FinishReason: FinishReasonMaxTokens,
+			}, nil
+		},
+	}
+	var seenStopping TurnStoppingInput
+	pipeline, err := NewExtensionBuilder().
+		UseTurnStopping("inspect", 10, func(_ context.Context, input TurnStoppingInput) (TurnStoppingDecision, error) {
+			seenStopping = input
+			return TurnStoppingDecision{}, nil
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewMemoryStore()
+	system := NewAgentSystem(store, model, nil, nil).WithStepPipeline(pipeline)
+	outcomes, err := system.Step(t.Context(), []StepInput{{
+		Message: InputMessage{GroupID: "t1", Content: UserMessage{Text: "write long text"}},
+		DedupID: "u1",
+	}}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completed, ok := outcomes[0].Outcome.(Completed)
+	if !ok || completed.FinishReason != FinishReasonMaxTokens {
+		t.Fatalf("outcome = %+v, want Completed with FinishReasonMaxTokens", outcomes[0].Outcome)
+	}
+	if seenStopping.FinishReason != FinishReasonMaxTokens || len(seenStopping.Assistant.Calls) != 0 || seenStopping.Assistant.Text != "truncated answer" {
+		t.Fatalf("turn stopping input = %+v, want max_tokens with stripped calls", seenStopping)
+	}
+	persisted, _, err := store.LoadHistory(t.Context(), "t1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted) != 2 {
+		t.Fatalf("persisted history len = %d, want 2", len(persisted))
+	}
+	assistant, ok := persisted[1].(AssistantMessage)
+	if !ok || assistant.Text != "truncated answer" || len(assistant.Calls) != 0 {
+		t.Fatalf("persisted assistant = %#v, want text-only truncated answer", persisted[1])
+	}
+}

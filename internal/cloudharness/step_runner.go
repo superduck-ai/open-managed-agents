@@ -114,7 +114,15 @@ type ModelStepOutcome struct {
 	Attempts         int
 }
 
-func ComputeModelTransition(work ModelWork, message AssistantMessage) (Transition, error) {
+func ComputeModelTransition(work ModelWork, completed ModelCompleted) (Transition, error) {
+	message := completed.Message
+	if completed.FinishReason == FinishReasonMaxTokens {
+		message.Calls = nil
+		if message.Text == "" && len(message.Reasoning) == 0 {
+			return Transition{}, nil
+		}
+		return Transition{Messages: []Message{message}}, nil
+	}
 	transition := Transition{Messages: []Message{message}}
 	if len(message.Calls) == 0 {
 		if message.Text == "" {
@@ -182,7 +190,7 @@ func (p *StepPipeline) RunModelStep(ctx context.Context, input ModelStepInput, h
 	if err != nil {
 		return ModelStepOutcome{}, err
 	}
-	transition, err := ComputeModelTransition(input.ModelPolicy, execOutcome.Completed.Message)
+	transition, err := ComputeModelTransition(input.ModelPolicy, execOutcome.Completed)
 	if err != nil {
 		return ModelStepOutcome{}, err
 	}
@@ -285,12 +293,17 @@ func (p *StepPipeline) runTurnStopping(
 	execOutcome ModelExecutionOutcome,
 	onContinue func(ctx context.Context, messages []InjectedMessage) error,
 ) ([]InjectedMessage, error) {
-	fullHistory := append(slices.Clone(execOutcome.FinalHistory), execOutcome.Completed.Message)
+	assistant := execOutcome.Completed.Message
+	if execOutcome.Completed.FinishReason == FinishReasonMaxTokens {
+		assistant.Calls = nil
+	}
+	fullHistory := append(slices.Clone(execOutcome.FinalHistory), assistant)
 	decision, err := p.CheckTurnStopping(ctx, TurnStoppingInput{
-		ThreadID:  threadID,
-		Assistant: execOutcome.Completed.Message,
-		History:   fullHistory,
-		Usage:     execOutcome.Completed.Usage,
+		ThreadID:     threadID,
+		Assistant:    assistant,
+		FinishReason: execOutcome.Completed.FinishReason,
+		History:      fullHistory,
+		Usage:        execOutcome.Completed.Usage,
 	})
 	if err != nil {
 		return nil, err

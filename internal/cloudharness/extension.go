@@ -123,10 +123,11 @@ type HistoryProjectionInput struct {
 type HistoryProjector func(ctx context.Context, input HistoryProjectionInput, history []Message) ([]Message, error)
 
 type TurnStoppingInput struct {
-	ThreadID  ThreadID
-	Assistant AssistantMessage
-	History   []Message
-	Usage     *Usage
+	ThreadID     ThreadID
+	Assistant    AssistantMessage
+	FinishReason FinishReason
+	History      []Message
+	Usage        *Usage
 }
 
 type TurnStoppingDecision struct {

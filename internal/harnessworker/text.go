@@ -277,6 +277,6 @@ func (w *Worker) model(ctx context.Context, config modelConfig, tools []cloudhar
 func (w *Worker) modelWithPrompt(_ context.Context, config modelConfig, prompt cloudharness.AssembledPrompt, tools []cloudharness.ToolSchema, client *http.Client) (*workerBoundModel, error) {
 	return &workerBoundModel{
 		caller:  w.effectiveLLMCaller(),
-		request: w.buildCallRequest(config, prompt, tools, client, "", false),
+		request: w.buildCallRequest(config, prompt, tools, client, "", true),
 	}, nil
 }

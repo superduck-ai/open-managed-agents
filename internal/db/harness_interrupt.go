@@ -325,7 +325,7 @@ func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor
 	}
 	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
 	shouldWakeParent := wakeParent && row.State != HarnessWaitingChoice
-	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *row.DelegationToolUUID, harnessInterruptedToolText, HarnessInterrupted, true, shouldWakeParent, at)
+	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *row.DelegationToolUUID, harnessInterruptedToolText, HarnessInterrupted, true, false, shouldWakeParent, at)
 	if err != nil {
 		return nil, err
 	}
@@ -373,7 +373,7 @@ func interruptQueuedChildTurnTx(ctx context.Context, executor yourbatis.Executor
 		return nil, err
 	}
 	parentRef := harnessTurnRef(session, *queued.ParentTurnUUID)
-	return settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *queued.DelegationToolUUID, harnessInterruptedToolText, HarnessInterrupted, true, wakeParent, at)
+	return settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *queued.DelegationToolUUID, harnessInterruptedToolText, HarnessInterrupted, true, false, wakeParent, at)
 }
 
 func cancelQueuedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, at time.Time) ([]SessionEvent, error) {

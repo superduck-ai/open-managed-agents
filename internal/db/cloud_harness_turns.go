@@ -70,6 +70,7 @@ type HarnessTurnClaim struct {
 	Watermark      HarnessThreadWatermark
 	TraceAnchor    HarnessTraceAnchor
 	LLMRetry       *HarnessLLMRetryState
+	HitMaxTokens   bool
 	Superseded     bool
 }
 
@@ -98,6 +99,7 @@ type HarnessModelCompletion struct {
 	UserBlocks          []harness.UserContentBlock
 	InjectedMessages    []harness.MessageWithID
 	Compact             bool
+	HitMaxTokens        bool
 	PreCompactionTokens int64
 	CompactionSummary   string
 	TokenAnchor         *HarnessTokenAnchor
@@ -246,6 +248,7 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		Watermark:      watermark,
 		TraceAnchor:    row.traceAnchor(),
 		LLMRetry:       row.llmRetry(task),
+		HitMaxTokens:   row.HitMaxTokens,
 	}, nil
 }
 
@@ -497,7 +500,9 @@ func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, s
 	if !shouldCompact {
 		return false, nil, nil
 	}
-	if !row.isChild() && !slices.ContainsFunc(stored, func(event SessionEvent) bool { return event.EventType == "agent.message" }) {
+	if !row.isChild() && !slices.ContainsFunc(stored, func(event SessionEvent) bool {
+		return event.EventType == "agent.message" || event.EventType == "agent.thinking" || event.EventType == "span.model_request_end"
+	}) {
 		return false, nil, ErrInvalidState
 	}
 	report := ""
@@ -508,6 +513,7 @@ func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, s
 		Lease:               lease,
 		TaskUUID:            uuid.NewString(),
 		CompactContinue:     false,
+		HitMaxTokens:        completion.HitMaxTokens,
 		PreCompactionTokens: completion.PreCompactionTokens,
 		Report:              report,
 	})
@@ -543,7 +549,9 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	result := harnessFinishParams{Lease: lease, State: "pending"}
 	stopReason := ""
 	if phase == HarnessModelEnd {
-		index := slices.IndexFunc(stored, func(event SessionEvent) bool { return event.EventType == "agent.message" })
+		index := slices.IndexFunc(stored, func(event SessionEvent) bool {
+			return event.EventType == "agent.message" || event.EventType == "agent.thinking" || event.EventType == "span.model_request_end"
+		})
 		if index < 0 {
 			return nil, ErrInvalidState
 		}

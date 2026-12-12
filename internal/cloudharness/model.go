@@ -6,8 +6,17 @@ type Model interface {
 	Complete(context.Context, []Message) (ModelCompleted, error)
 }
 
+type FinishReason string
+
+const (
+	FinishReasonStop      FinishReason = "stop"
+	FinishReasonToolCalls FinishReason = "tool_calls"
+	FinishReasonMaxTokens FinishReason = "max_tokens"
+)
+
 type ModelCompleted struct {
 	Message       AssistantMessage
+	FinishReason  FinishReason
 	Usage         *Usage
 	ContextWindow uint
 }

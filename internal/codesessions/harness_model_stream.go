@@ -64,6 +64,7 @@ type HarnessModelFinal struct {
 	InjectedMessages    []HarnessInjectedMessage `json:"injected_messages,omitempty"`
 	Next                HarnessModelNext         `json:"next,omitempty"`
 	Compact             bool                     `json:"compact,omitempty"`
+	HitMaxTokens        bool                     `json:"hit_max_tokens,omitempty"`
 	PreCompactionTokens int64                    `json:"pre_compaction_tokens,omitempty"`
 	Summary             string                   `json:"summary,omitempty"`
 	TokenAnchor         *db.HarnessTokenAnchor   `json:"token_anchor,omitempty"`
@@ -112,6 +113,7 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		harnessNext:                f.Next,
 		harnessReasoning:           f.Reasoning,
 		harnessCompact:             f.Compact,
+		harnessHitMaxTokens:        f.HitMaxTokens,
 		harnessPreCompactionTokens: f.PreCompactionTokens,
 		harnessCompactionSummary:   f.Summary,
 		harnessTokenAnchor:         f.TokenAnchor,

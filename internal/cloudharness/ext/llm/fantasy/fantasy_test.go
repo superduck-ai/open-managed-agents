@@ -103,7 +103,7 @@ func TestFantasyStreamYieldsMultipleToolsInOrder(t *testing.T) {
 		{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`},
 		{ID: "toolu_2", Name: "Read", Arguments: `{"file_path":"/tmp/b"}`},
 	}
-	if err != nil || len(model.calls) != 1 || completion.Message.Text != "Reading both files." || !slices.Equal(completion.Message.Calls, want) {
+	if err != nil || len(model.calls) != 1 || completion.FinishReason != harness.FinishReasonToolCalls || completion.Message.Text != "Reading both files." || !slices.Equal(completion.Message.Calls, want) {
 		t.Fatalf("multi-tool completion = %+v, %v", completion, err)
 	}
 }
@@ -179,7 +179,7 @@ func TestFantasyStreamPreservesTextAndReasoningCallbacks(t *testing.T) {
 		},
 	}
 	result, err := NewModel(model, nil).WithStreamCallbacks(callbacks).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Reply."}})
-	if err != nil || len(model.calls) != 1 || result.Message.Text != "one\n\ntwo" || result.Usage == nil || result.Usage.OutputTokens != 5 {
+	if err != nil || len(model.calls) != 1 || result.FinishReason != harness.FinishReasonStop || result.Message.Text != "one\n\ntwo" || result.Usage == nil || result.Usage.OutputTokens != 5 {
 		t.Fatalf("completion = %+v, %v", result, err)
 	}
 	want := []string{"reasoning started with start", "reasoning ended with start end", "text delta one\n\n", "text delta two"}
@@ -205,8 +205,52 @@ func TestFantasyStreamMapsCacheCreationAndAllowsMaxTokensWhenConfigured(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Message.Text != "partial summary" || result.Usage == nil || result.Usage.CacheCreationTokens != 300 || result.Usage.CachedInputTokens != 200 {
+	if result.FinishReason != harness.FinishReasonMaxTokens || result.Message.Text != "partial summary" || result.Usage == nil || result.Usage.CacheCreationTokens != 300 || result.Usage.CachedInputTokens != 200 {
 		t.Fatalf("unexpected max-tokens completion = %+v", result)
+	}
+}
+
+func TestFantasyStreamMaxTokensWithTruncatedToolPreservesTextAndDropsCalls(t *testing.T) {
+	model := &stepTestModel{parts: []fantasysdk.StreamPart{
+		{Type: fantasysdk.StreamPartTypeTextDelta, ID: "0", Delta: "already streamed text"},
+		{Type: fantasysdk.StreamPartTypeToolInputStart, ID: "toolu_1", ToolCallName: "Read"},
+		{Type: fantasysdk.StreamPartTypeToolInputDelta, ID: "toolu_1", Delta: `{"file_path":"/tmp/`},
+		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonLength},
+	}}
+	result, err := NewModel(model, nil).WithAllowMaxTokens(true).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Inspect."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.FinishReason != harness.FinishReasonMaxTokens || result.Message.Text != "already streamed text" || len(result.Message.Calls) != 0 {
+		t.Fatalf("unexpected truncated-tool max-tokens completion = %+v", result)
+	}
+
+	toolOnly := &stepTestModel{parts: []fantasysdk.StreamPart{
+		{Type: fantasysdk.StreamPartTypeToolInputStart, ID: "toolu_1", ToolCallName: "Read"},
+		{Type: fantasysdk.StreamPartTypeToolInputDelta, ID: "toolu_1", Delta: `{"file_path":`},
+		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonLength, Usage: fantasysdk.Usage{InputTokens: 10, OutputTokens: 5}},
+	}}
+	toolOnlyResult, err := NewModel(toolOnly, nil).WithAllowMaxTokens(true).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Inspect."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if toolOnlyResult.FinishReason != harness.FinishReasonMaxTokens || toolOnlyResult.Message.Text != "" || len(toolOnlyResult.Message.Calls) != 0 || toolOnlyResult.Usage == nil || toolOnlyResult.Usage.OutputTokens != 5 {
+		t.Fatalf("unexpected tool-only max-tokens completion = %+v", toolOnlyResult)
+	}
+
+	completeTool := &stepTestModel{parts: []fantasysdk.StreamPart{
+		{Type: fantasysdk.StreamPartTypeToolInputStart, ID: "toolu_2", ToolCallName: "Read"},
+		{Type: fantasysdk.StreamPartTypeToolInputDelta, ID: "toolu_2", Delta: `{"file_path":"/tmp/a"}`},
+		{Type: fantasysdk.StreamPartTypeToolInputEnd, ID: "toolu_2"},
+		{Type: fantasysdk.StreamPartTypeToolCall, ID: "toolu_2", ToolCallName: "Read", ToolCallInput: `{"file_path":"/tmp/a"}`},
+		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonLength, Usage: fantasysdk.Usage{InputTokens: 12, OutputTokens: 8}},
+	}}
+	completeToolResult, err := NewModel(completeTool, nil).WithAllowMaxTokens(true).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Inspect."}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completeToolResult.FinishReason != harness.FinishReasonMaxTokens || len(completeToolResult.Message.Calls) != 0 || completeToolResult.Usage == nil || completeToolResult.Usage.OutputTokens != 8 {
+		t.Fatalf("complete tool call on max_tokens must be dropped: %+v", completeToolResult)
 	}
 }
 

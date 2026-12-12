@@ -388,6 +388,24 @@ flowchart TD
     S3 --> D2["写摘要 + agent.thread_context_compacted -> compaction_continue 续跑"]
 ```
 
+## 输出上限截断（`max_tokens`）语义与回合级粘滞状态
+
+对齐 DeepSeek Harness `dsh-agent-loop` 的 `FinishReasonLength` / `max_tokens` 语义，普通模型步骤在命中单次输出上限时正常保留已生成内容并干净收敛，不触发重试或失败错误：
+
+- **流式协议与转换层（`internal/cloudharness` + `ext/llm/fantasy`）**：
+  - `ModelCompleted.FinishReason` 显式透传 `FinishReasonStop` / `FinishReasonToolCalls` / `FinishReasonMaxTokens`（并同步传入 `TurnStoppingInput.FinishReason`）；普通模型请求开启 `allowMaxTokens=true`（压缩摘要请求仍保持关闭，防止摘要被截断后静默入库）。
+  - 命中 `FinishReasonMaxTokens` 时，无论工具调用 JSON 是否完整，`ext/llm/fantasy` 与 `ComputeModelTransition` 均丢弃当步全部 `Calls`（永不派发半截或截断前的工具调用）：
+    - 已产出正文文本（含 `thinking + text` 或 `text + 截断 tool_use`）：保留已流式文本并写入 `harness_conversation_history`，按终态收敛。
+    - 仅产出 `thinking`（零正文）：保留 `agent.thinking` 与 `span.model_request_end` + `usage`，按终态收敛。
+    - 仅产出 `tool_use`（零正文、零 thinking）：丢弃 `Calls`，不向 `harness_conversation_history` 追加空 `AssistantMessage`，仅落盘 `span.model_request_end` + `usage`，按终态收敛。
+- **公开事件与内部 Turn Span 契约**：
+  - 遵循 CMA 公开事件契约，公开 `session.status_idle` / `session.thread_status_idle` 仍使用 `stop_reason.type="end_turn"`，不向外部暴露非标准枚举；后续用户消息可基于已持久化历史正常续写。
+  - 内部可观测性 Turn Span（`oma.session.turn`）的 `oma.session.turn.stop_reason` 记为 `"max_tokens"`（与 `oma-brain-dsh` 对齐）。
+- **回合级粘滞（sticky `hit_max_tokens`）与子线程回报**：
+  - 当模型步骤命中 `FinishReasonMaxTokens` 且同回合触发后置自动压缩（`PostModelAutoCompact`）时，`StartCompaction` 将 `hit_max_tokens` 以单调逻辑或（`COALESCE((execution->>'hit_max_tokens')::boolean, false) OR ...`）持久化在 `harness_thread_state.execution` JSONB 中（零数据库 Schema 迁移），并随 `HarnessTurnClaim.HitMaxTokens` 传递至后续压缩或模型步骤。
+  - 压缩完成结算回合（`Worker.settle` -> `emitCompletedCompactionTurnSpan`）或后续模型步骤结束回合时，只要 `claim.HitMaxTokens` 为真或当步命中 `FinishReasonMaxTokens`，Turn Span 均保持 `oma.session.turn.stop_reason="max_tokens"`；开启新回合时 `CreateForInput` 重建 `execution` JSONB，自动重置 `hit_max_tokens`。
+  - 子线程命中 `max_tokens`（含经后置压缩后结算）并回报父线程时，`session.thread_status_idle` 保持 CMA 兼容的 `stop_reason.type="end_turn"`，`agent.thread_message_received` / `agent.thread_message_sent` 保持子线程原始 `report` 文本，仅在父线程 `harness_tool_calls.result_text` / `agent.tool_result`（`is_error=false`）包装末尾附加 `[Subagent reached its max output token limit before finishing; send a follow-up message if needed.]` 提示父 Agent 视需要继续追问。
+
 ## 停止执行与带外控制通道（`oma.harness.control.v1`）
 
 控制台的停止按钮通过 Session Events API 提交 `user.interrupt`。请求指定子线程的 `session_thread_id` 时，直接定位并停止该子线程的活跃或已排队委派轮次，释放其租约与 `harness_turns` 行，向父工具写入中断错误结果；若父线程处于 `waiting_subagent` 且该批次全部工具已结算，则通过 `subagent_result` 唤醒父线程继续。省略线程 ID 或指定主线程时，先级联停止该会话下所有活跃及排队子线程，再停止主线程当前回合（并闭合包含已委派子线程在内的批次工具历史）；如果主线程没有活跃回合，则取消第一条待领取的用户输入。待答问卷随回合中断清除，且支持单请求批次 `[user.interrupt, user.message]`（无论会话处于 `running` 或 `requires_action`）在一次事务内完成中断并立即转向新回合。

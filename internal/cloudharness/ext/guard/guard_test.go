@@ -11,17 +11,6 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/guard"
 )
 
-type fakeModel struct {
-	attempts int
-	handler  func(attempt int, history []harness.Message) (harness.ModelCompleted, error)
-}
-
-func (m *fakeModel) Complete(_ context.Context, history []harness.Message) (harness.ModelCompleted, error) {
-	attempt := m.attempts
-	m.attempts++
-	return m.handler(attempt, history)
-}
-
 func TestGuardExtensionsRejectInvalidRegistrations(t *testing.T) {
 	if _, err := harness.NewExtensionBuilder().Use(guard.NewToolApprovalExtension("approval", 10, nil)).Build(); !errors.Is(err, harness.ErrInvalidExtension) {
 		t.Fatalf("nil approval evaluator err = %v, want ErrInvalidExtension", err)
@@ -99,39 +88,45 @@ func TestGuardExtensionsApprovalRepeatReminderAndSerialTurnStopping(t *testing.T
 		t.Fatalf("repeat reminder contexts = first:%+v second:%+v", first.AdditionalContexts, second.AdditionalContexts)
 	}
 
-	model := &fakeModel{
-		handler: func(attempt int, _ []harness.Message) (harness.ModelCompleted, error) {
-			if attempt == 0 {
-				return harness.ModelCompleted{Message: harness.AssistantMessage{Text: "draft"}}, nil
-			}
-			return harness.ModelCompleted{Message: harness.AssistantMessage{Text: "final"}}, nil
+	var continued []harness.InjectedMessage
+	firstOutcome, err := pipeline.RunModelStep(t.Context(), harness.ModelStepInput{
+		ThreadID: "t1",
+		History:  []harness.Message{harness.UserMessage{Text: "go"}},
+	}, harness.ModelStepHooks{
+		Attempt: func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+			return harness.ModelAttemptResult{
+				Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "draft"}},
+			}, nil
 		},
-	}
-	queue := &harness.MemoryInputQueue{}
-	system := harness.NewAgentSystem(harness.NewMemoryStore(), model, nil, queue).WithStepPipeline(pipeline)
-	outcomes, err := system.Step(t.Context(), []harness.StepInput{{
-		Message: harness.InputMessage{GroupID: "t1", Content: harness.UserMessage{Text: "go"}},
-		DedupID: "u1",
-	}}, nil, nil)
+		OnContinue: func(_ context.Context, messages []harness.InjectedMessage) error {
+			continued = slices.Clone(messages)
+			return nil
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Equal(hookOrder, []string{"goal-check", "deliverable-check"}) {
 		t.Fatalf("serial hook order = %v", hookOrder)
 	}
-	completed := outcomes[0].Outcome.(harness.Completed)
-	if len(completed.ContinueMessages) != 1 || completed.ContinueMessages[0].ID != "cont-1" {
-		t.Fatalf("unexpected continuation messages: %+v", completed.ContinueMessages)
+	if len(firstOutcome.ContinueMessages) != 1 || firstOutcome.ContinueMessages[0].ID != "cont-1" || len(continued) != 1 || continued[0].ID != "cont-1" {
+		t.Fatalf("unexpected continuation messages: outcome=%+v callback=%+v", firstOutcome.ContinueMessages, continued)
 	}
-	var secondOutcomes []harness.ThreadStepOutcome
-	if err := queue.DeliverPending(t.Context(), 5, func(ctx context.Context, batch []harness.StepInput) error {
-		var stepErr error
-		secondOutcomes, stepErr = system.Step(ctx, batch, nil, nil)
-		return stepErr
-	}); err != nil {
+
+	secondOutcome, err := pipeline.RunModelStep(t.Context(), harness.ModelStepInput{
+		ThreadID: "t1",
+		History:  []harness.Message{harness.UserMessage{Text: "go"}, firstOutcome.Completed.Message, continued[0].Message},
+	}, harness.ModelStepHooks{
+		Attempt: func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+			return harness.ModelAttemptResult{
+				Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "final"}},
+			}, nil
+		},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(secondOutcomes[0].Outcome.(harness.Completed).ContinueMessages) != 0 {
-		t.Fatalf("expected second turn to stop naturally: %+v", secondOutcomes[0].Outcome)
+	if len(secondOutcome.ContinueMessages) != 0 {
+		t.Fatalf("expected second turn to stop naturally: %+v", secondOutcome)
 	}
 }

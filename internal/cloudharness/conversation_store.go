@@ -65,12 +65,6 @@ func summaryMessage(summary string) UserMessage {
 	return UserMessage{Text: "[Compacted conversation summary]\n" + summary}
 }
 
-func (s *MemoryStore) hasMessageID(threadID ThreadID, id string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return slices.ContainsFunc(s.threads[threadID].messages, func(message MessageWithID) bool { return message.ID == id })
-}
-
 func (s *MemoryStore) AppendMessages(_ context.Context, threadID ThreadID, messages []MessageWithID) error {
 	if len(messages) == 0 {
 		return nil

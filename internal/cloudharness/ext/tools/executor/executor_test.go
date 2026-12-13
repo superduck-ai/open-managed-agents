@@ -373,10 +373,4 @@ func TestExecutorBatchParallelismBarriersOrderingAndCancellation(t *testing.T) {
 		!strings.Contains(aborted[1].Outcome.Result.Text, "ABORTED_BEFORE_DISPATCH") {
 		t.Fatalf("expected synthesized ABORTED_BEFORE_DISPATCH outcomes, got %+v", aborted)
 	}
-
-	coreExec := exec.AsCoreToolExecutor(step, "t1")
-	coreRes := coreExec.Execute(t.Context(), harness.ToolCall{ID: "c-core", Name: "WriteExclusive", Arguments: "{}"})
-	if coreRes.Failed || coreRes.Text != "exc:c-core" {
-		t.Fatalf("core adapter result = %+v", coreRes)
-	}
 }

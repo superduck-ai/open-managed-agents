@@ -295,28 +295,3 @@ func resolveExecution(exec harness.ToolExecution) (harness.ToolExecution, bool) 
 	}
 	return exec, true
 }
-
-type coreToolExecutor struct {
-	executor *Executor
-	step     *harness.ToolStep
-	threadID harness.ThreadID
-}
-
-func (e *Executor) AsCoreToolExecutor(step *harness.ToolStep, threadID harness.ThreadID) harness.ToolExecutor {
-	return coreToolExecutor{executor: e, step: step, threadID: threadID}
-}
-
-func (c coreToolExecutor) Execute(ctx context.Context, call harness.ToolCall) harness.ToolResult {
-	outcome, err := c.executor.Execute(ctx, harness.ToolExecution{
-		ThreadID: c.threadID,
-		Call:     call,
-		Step:     c.step,
-	})
-	if err != nil {
-		return harness.ToolResult{CallID: call.ID, Text: err.Error(), Failed: true}
-	}
-	if outcome.Kind == tools.DispatchParked {
-		return harness.ToolResult{CallID: call.ID, Text: "Tool call is parked pending external completion.", Failed: true}
-	}
-	return outcome.Outcome.Result
-}

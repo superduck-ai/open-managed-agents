@@ -3,7 +3,6 @@ package cloudharness
 import (
 	"errors"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -72,45 +71,5 @@ func TestModelTransitionMaxTokensToolOnlyDropsCallsWithoutEmptyMessage(t *testin
 	})
 	if err != nil || got.Pending != nil || len(got.Messages) != 0 {
 		t.Fatalf("max tokens tool-only transition = (%#v, %v), want empty transition with nil pending", got, err)
-	}
-}
-
-func TestInterruptedToolResultsDistinguishDispatchState(t *testing.T) {
-	first := ToolCall{ID: "call-1", Name: "read", Arguments: "{}"}
-	second := ToolCall{ID: "call-2", Name: "write", Arguments: "{}"}
-
-	approvalMsgs := interruptedToolResults(ApprovalWork{Calls: []ToolCall{first}})
-	if len(approvalMsgs) != 1 {
-		t.Fatalf("approval interrupted results = %+v", approvalMsgs)
-	}
-	approvalRes := approvalMsgs[0].(ToolResult)
-	if !approvalRes.Failed || !strings.Contains(approvalRes.Text, "ABORTED_BEFORE_DISPATCH") {
-		t.Fatalf("approval interrupted result = %+v, want ABORTED_BEFORE_DISPATCH", approvalRes)
-	}
-
-	undispatchedMsgs := interruptedToolResults(ToolWork{
-		Calls:      []ToolCall{first, second},
-		Received:   []ToolResult{{CallID: first.ID, Text: "ok"}},
-		Dispatched: false,
-	})
-	if len(undispatchedMsgs) != 2 {
-		t.Fatalf("undispatched tool results = %+v", undispatchedMsgs)
-	}
-	undispatchedRes := undispatchedMsgs[1].(ToolResult)
-	if !undispatchedRes.Failed || !strings.Contains(undispatchedRes.Text, "ABORTED_BEFORE_DISPATCH") {
-		t.Fatalf("undispatched tool result = %+v, want ABORTED_BEFORE_DISPATCH", undispatchedRes)
-	}
-
-	dispatchedMsgs := interruptedToolResults(ToolWork{
-		Calls:      []ToolCall{first, second},
-		Received:   []ToolResult{{CallID: first.ID, Text: "ok"}},
-		Dispatched: true,
-	})
-	if len(dispatchedMsgs) != 2 {
-		t.Fatalf("dispatched tool results = %+v", dispatchedMsgs)
-	}
-	dispatchedRes := dispatchedMsgs[1].(ToolResult)
-	if !dispatchedRes.Failed || !strings.Contains(dispatchedRes.Text, "TOOL_OUTCOME_UNKNOWN") {
-		t.Fatalf("dispatched tool result = %+v, want TOOL_OUTCOME_UNKNOWN", dispatchedRes)
 	}
 }

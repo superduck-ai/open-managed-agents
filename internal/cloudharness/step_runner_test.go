@@ -7,21 +7,6 @@ import (
 	"testing"
 )
 
-type fakePromptModel struct {
-	requests []ModelRequest
-	handler  func(attempt int, req ModelRequest) (ModelCompleted, error)
-}
-
-func (m *fakePromptModel) Complete(ctx context.Context, history []Message) (ModelCompleted, error) {
-	return m.CompletePrompt(ctx, ModelRequest{History: history})
-}
-
-func (m *fakePromptModel) CompletePrompt(_ context.Context, req ModelRequest) (ModelCompleted, error) {
-	attempt := len(m.requests)
-	m.requests = append(m.requests, req)
-	return m.handler(attempt, req)
-}
-
 func TestStepRunnerRejectsPreStepAndPropagatesHookErrors(t *testing.T) {
 	if _, err := NewExtensionBuilder().UseHistoryProjector("", 10, func(_ context.Context, _ HistoryProjectionInput, h []Message) ([]Message, error) {
 		return h, nil
@@ -35,12 +20,6 @@ func TestStepRunnerRejectsPreStepAndPropagatesHookErrors(t *testing.T) {
 	}
 
 	called := false
-	model := &fakePromptModel{
-		handler: func(int, ModelRequest) (ModelCompleted, error) {
-			called = true
-			return ModelCompleted{Message: AssistantMessage{Text: "unexpected"}}, nil
-		},
-	}
 	pipeline, err := NewExtensionBuilder().
 		UsePreStep("reject", 10, func(context.Context, PreStepRequest, PreStepNext) (PreStepDecision, error) {
 			return PreStepDecision{Reject: true, RejectReason: "policy denied"}, nil
@@ -49,11 +28,19 @@ func TestStepRunnerRejectsPreStepAndPropagatesHookErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	system := NewAgentSystem(NewMemoryStore(), model, nil, nil).WithStepPipeline(pipeline)
-	_, err = system.Step(t.Context(), []StepInput{{
-		Message: InputMessage{GroupID: "t1", Content: UserMessage{Text: "hello"}},
-		DedupID: "u1",
-	}}, nil, nil)
+	_, err = pipeline.RunModelStep(t.Context(), ModelStepInput{
+		ThreadID: "t1",
+		Inputs: []StepInput{{
+			Message: InputMessage{GroupID: "t1", Content: UserMessage{Text: "hello"}},
+			DedupID: "u1",
+		}},
+		History: []Message{UserMessage{Text: "hello"}},
+	}, ModelStepHooks{
+		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
+			called = true
+			return ModelAttemptResult{Completed: ModelCompleted{Message: AssistantMessage{Text: "unexpected"}}}, nil
+		},
+	})
 	if !errors.Is(err, ErrStepRejected) || called {
 		t.Fatalf("rejected step err=%v called=%t, want ErrStepRejected and called=false", err, called)
 	}
@@ -63,19 +50,7 @@ func TestStepRunnerRejectsPreStepAndPropagatesHookErrors(t *testing.T) {
 	}
 }
 
-func TestStandaloneAgentSystemRunsFullStepPipelineWithoutHostDependencies(t *testing.T) {
-	model := &fakePromptModel{
-		handler: func(attempt int, req ModelRequest) (ModelCompleted, error) {
-			if attempt == 0 {
-				return ModelCompleted{}, errors.New("context overflow")
-			}
-			return ModelCompleted{
-				Message:       AssistantMessage{Text: "done"},
-				Usage:         &Usage{InputTokens: 82_000, OutputTokens: 2_000},
-				ContextWindow: 100_000,
-			}, nil
-		},
-	}
+func TestStepPipelineRunsFullLifecycleWithoutHostDependencies(t *testing.T) {
 	pipeline, err := NewExtensionBuilder().
 		PromptSection(PromptSection{
 			Name:  "system:base",
@@ -129,56 +104,60 @@ func TestStandaloneAgentSystemRunsFullStepPipelineWithoutHostDependencies(t *tes
 		t.Fatal(err)
 	}
 
-	store := NewMemoryStore()
-	system := NewAgentSystem(store, model, nil, nil).WithStepPipeline(pipeline)
-	outcomes, err := system.Step(t.Context(), []StepInput{{
-		Message: InputMessage{GroupID: "t1", Content: UserMessage{Text: "run task"}},
-		DedupID: "u1",
-	}}, nil, nil)
+	var requests []ModelRequest
+	var committed ModelStepCommit
+	outcome, err := pipeline.RunModelStep(t.Context(), ModelStepInput{
+		ThreadID: "t1",
+		Inputs: []StepInput{{
+			Message: InputMessage{GroupID: "t1", Content: UserMessage{Text: "run task"}},
+			DedupID: "u1",
+		}},
+		History: []Message{UserMessage{Text: "run task"}},
+	}, ModelStepHooks{
+		Attempt: func(_ context.Context, req ModelRequest) (ModelAttemptResult, error) {
+			attempt := len(requests)
+			requests = append(requests, req)
+			if attempt == 0 {
+				return ModelAttemptResult{}, errors.New("context overflow")
+			}
+			return ModelAttemptResult{
+				Completed: ModelCompleted{
+					Message:       AssistantMessage{Text: "done"},
+					Usage:         &Usage{InputTokens: 82_000, OutputTokens: 2_000},
+					ContextWindow: 100_000,
+				},
+			}, nil
+		},
+		Commit: func(_ context.Context, commit ModelStepCommit) error {
+			committed = commit
+			return nil
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(outcomes) != 1 {
-		t.Fatalf("outcomes len = %d, want 1", len(outcomes))
+	if !outcome.PostModel.RequestCompaction || outcome.PostModel.PreCompactionTokens != 84_000 {
+		t.Fatalf("unexpected post-model decision = %+v", outcome.PostModel)
 	}
-	completed, ok := outcomes[0].Outcome.(Completed)
-	if !ok || !completed.RequestCompaction || completed.PreCompactionTokens != 84_000 {
-		t.Fatalf("unexpected outcome = %+v", outcomes[0].Outcome)
+	if len(requests) != 2 {
+		t.Fatalf("model attempts = %d, want 2", len(requests))
 	}
-	if len(model.requests) != 2 {
-		t.Fatalf("model attempts = %d, want 2", len(model.requests))
-	}
-	firstReq := model.requests[0]
+	firstReq := requests[0]
 	if firstReq.Prompt.System != "Standalone harness base prompt." || firstReq.Prompt.RuntimeReminder != "2026-12-08T12:00:00Z" {
 		t.Fatalf("unexpected assembled prompt: %+v", firstReq.Prompt)
 	}
 	if len(firstReq.History) != 2 || !strings.Contains(firstReq.History[1].(UserMessage).Text, "injected catalog") {
 		t.Fatalf("first attempt history = %+v", firstReq.History)
 	}
-	if len(model.requests[1].History) != 1 {
-		t.Fatalf("retried attempt history len = %d, want 1", len(model.requests[1].History))
+	if len(requests[1].History) != 1 {
+		t.Fatalf("retried attempt history len = %d, want 1", len(requests[1].History))
 	}
-	persisted, _, err := store.LoadHistory(t.Context(), "t1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(persisted) != 3 {
-		t.Fatalf("persisted history len = %d, want 3 (user + injected + assistant)", len(persisted))
+	if len(committed.Injected) != 1 || len(committed.Transition.Messages) != 1 {
+		t.Fatalf("committed = %+v, want 1 injected and 1 assistant message", committed)
 	}
 }
 
 func TestStepRunnerPropagatesMaxTokensFinishReasonWithoutToolDispatch(t *testing.T) {
-	model := &fakePromptModel{
-		handler: func(int, ModelRequest) (ModelCompleted, error) {
-			return ModelCompleted{
-				Message: AssistantMessage{
-					Text:  "truncated answer",
-					Calls: []ToolCall{{ID: "call-1", Name: "read", Arguments: "{}"}},
-				},
-				FinishReason: FinishReasonMaxTokens,
-			}, nil
-		},
-	}
 	var seenStopping TurnStoppingInput
 	pipeline, err := NewExtensionBuilder().
 		UseTurnStopping("inspect", 10, func(_ context.Context, input TurnStoppingInput) (TurnStoppingDecision, error) {
@@ -190,32 +169,46 @@ func TestStepRunnerPropagatesMaxTokensFinishReasonWithoutToolDispatch(t *testing
 		t.Fatal(err)
 	}
 
-	store := NewMemoryStore()
-	system := NewAgentSystem(store, model, nil, nil).WithStepPipeline(pipeline)
-	outcomes, err := system.Step(t.Context(), []StepInput{{
-		Message: InputMessage{GroupID: "t1", Content: UserMessage{Text: "write long text"}},
-		DedupID: "u1",
-	}}, nil, nil)
+	var committed ModelStepCommit
+	outcome, err := pipeline.RunModelStep(t.Context(), ModelStepInput{
+		ThreadID: "t1",
+		Inputs: []StepInput{{
+			Message: InputMessage{GroupID: "t1", Content: UserMessage{Text: "write long text"}},
+			DedupID: "u1",
+		}},
+		History: []Message{UserMessage{Text: "write long text"}},
+	}, ModelStepHooks{
+		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
+			return ModelAttemptResult{
+				Completed: ModelCompleted{
+					Message: AssistantMessage{
+						Text:  "truncated answer",
+						Calls: []ToolCall{{ID: "call-1", Name: "read", Arguments: "{}"}},
+					},
+					FinishReason: FinishReasonMaxTokens,
+				},
+			}, nil
+		},
+		Commit: func(_ context.Context, commit ModelStepCommit) error {
+			committed = commit
+			return nil
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	completed, ok := outcomes[0].Outcome.(Completed)
-	if !ok || completed.FinishReason != FinishReasonMaxTokens {
-		t.Fatalf("outcome = %+v, want Completed with FinishReasonMaxTokens", outcomes[0].Outcome)
+	if outcome.Completed.FinishReason != FinishReasonMaxTokens || outcome.Transition.Pending != nil {
+		t.Fatalf("outcome = %+v, want FinishReasonMaxTokens with nil pending", outcome)
 	}
 	if seenStopping.FinishReason != FinishReasonMaxTokens || len(seenStopping.Assistant.Calls) != 0 || seenStopping.Assistant.Text != "truncated answer" {
 		t.Fatalf("turn stopping input = %+v, want max_tokens with stripped calls", seenStopping)
 	}
-	persisted, _, err := store.LoadHistory(t.Context(), "t1")
-	if err != nil {
-		t.Fatal(err)
+	if len(committed.Transition.Messages) != 1 {
+		t.Fatalf("committed messages len = %d, want 1", len(committed.Transition.Messages))
 	}
-	if len(persisted) != 2 {
-		t.Fatalf("persisted history len = %d, want 2", len(persisted))
-	}
-	assistant, ok := persisted[1].(AssistantMessage)
+	assistant, ok := committed.Transition.Messages[0].(AssistantMessage)
 	if !ok || assistant.Text != "truncated answer" || len(assistant.Calls) != 0 {
-		t.Fatalf("persisted assistant = %#v, want text-only truncated answer", persisted[1])
+		t.Fatalf("committed assistant = %#v, want text-only truncated answer", committed.Transition.Messages[0])
 	}
 }
 

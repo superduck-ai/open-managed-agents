@@ -77,7 +77,8 @@ func (w *Worker) defaultExtensions(rt *workerCompactionRuntime) ([]cloudharness.
 	}
 	exts := []cloudharness.Extension{
 		systemprompt.New(systemprompt.Config{
-			ToolOrder: systemprompt.DefaultSandboxToolOrder(),
+			ToolOrder:             systemprompt.DefaultSandboxToolOrder(),
+			PersistRuntimeContext: true,
 			Sections: []cloudharness.PromptSection{
 				{
 					Name:  omaPlatformSectionName,

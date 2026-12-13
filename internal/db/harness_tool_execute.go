@@ -11,11 +11,13 @@ import (
 
 const (
 	HarnessToolDispatchPendingApproval = "pending_approval"
+	HarnessToolDispatchStaged          = "staged"
 	HarnessToolDispatchQueued          = "queued"
 	HarnessToolDispatchWaitingSandbox  = "waiting_sandbox"
 	HarnessToolDispatchDispatched      = "dispatched"
 	HarnessToolDispatchCompleted       = "completed"
 	HarnessToolDispatchCancelled       = "cancelled"
+	HarnessMaxParallelToolCalls        = 10
 )
 
 type HarnessToolExecution struct {

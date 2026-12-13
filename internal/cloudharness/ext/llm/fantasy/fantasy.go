@@ -406,6 +406,9 @@ func fantasyMessages(message harness.Message) ([]fantasysdk.Message, error) {
 				})
 			}
 		}
+		if len(parts) == 0 {
+			return nil, nil
+		}
 		return []fantasysdk.Message{{Role: fantasysdk.MessageRoleAssistant, Content: parts}}, nil
 	case harness.ToolResult:
 		return fantasyToolResultMessages(value)

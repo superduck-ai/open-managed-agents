@@ -47,7 +47,6 @@ type CompactRequest struct {
 	Tools                    []harness.ToolSchema
 	Prompt                   harness.AssembledPrompt
 	History                  []harness.Message
-	LastAnsweredTarget       *ModelTarget
 }
 
 type CompactionEvent struct {
@@ -77,6 +76,10 @@ type Options struct {
 	PostModelAutoCompact bool
 }
 
+type overflowRetryStateKey struct {
+	engine *Engine
+}
+
 type Engine struct {
 	name                 string
 	priority             int
@@ -92,11 +95,9 @@ type Engine struct {
 	onCompacted          func(ctx context.Context, event CompactionEvent)
 	postModelAutoCompact bool
 
-	mu              sync.Mutex
-	overflowRetries map[harness.ThreadID]int
-	warnedTargets   map[string]struct{}
-	answeredTargets map[harness.ThreadID]ModelTarget
-	activeThreads   map[harness.ThreadID]struct{}
+	mu            sync.Mutex
+	warnedTargets map[string]struct{}
+	activeThreads map[harness.ThreadID]struct{}
 }
 
 func NewEngine(opts Options) (*Engine, error) {
@@ -138,9 +139,7 @@ func NewEngine(opts Options) (*Engine, error) {
 		onWarn:               opts.OnWarn,
 		onCompacted:          opts.OnCompacted,
 		postModelAutoCompact: opts.PostModelAutoCompact,
-		overflowRetries:      make(map[harness.ThreadID]int),
 		warnedTargets:        make(map[string]struct{}),
-		answeredTargets:      make(map[harness.ThreadID]ModelTarget),
 		activeThreads:        make(map[harness.ThreadID]struct{}),
 	}, nil
 }
@@ -168,8 +167,8 @@ func (e *Engine) Register(b *harness.ExtensionBuilder) error {
 	if e.config.Auto {
 		b.UsePreStep(e.name, e.preStepPriority, e.preStepMiddleware)
 		b.UseModelError(e.name, e.priority, e.modelErrorMiddleware)
-		b.UsePostModel(e.name, e.priority, e.postModelMiddleware)
-	} else if e.postModelAutoCompact {
+	}
+	if e.postModelAutoCompact {
 		b.UsePostModel(e.name, e.priority, e.postModelMiddleware)
 	}
 	return nil
@@ -211,7 +210,7 @@ func (e *Engine) modelErrorMiddleware(ctx context.Context, req harness.ModelErro
 		return next(ctx, req)
 	}
 	policy := ResolveTargetPolicy(e.config, target)
-	retries := e.OverflowRetries(req.ThreadID)
+	retries := e.overflowRetries(ctx)
 	if retries >= policy.MaxOverflowRetries {
 		return next(ctx, req)
 	}
@@ -232,7 +231,7 @@ func (e *Engine) modelErrorMiddleware(ctx context.Context, req harness.ModelErro
 	if err != nil {
 		if progressed {
 			e.warn(ctx, target.Key(), "context-overflow compaction failed after durable prune; retrying", err)
-			e.incrementOverflowRetries(req.ThreadID)
+			e.incrementOverflowRetries(ctx)
 			return harness.ModelErrorDecision{
 				Action:  harness.ModelErrorRetry,
 				History: updatedHistory,
@@ -245,7 +244,7 @@ func (e *Engine) modelErrorMiddleware(ctx context.Context, req harness.ModelErro
 	if !progressed {
 		return next(ctx, req)
 	}
-	e.incrementOverflowRetries(req.ThreadID)
+	e.incrementOverflowRetries(ctx)
 	return harness.ModelErrorDecision{
 		Action:  harness.ModelErrorRetry,
 		History: updatedHistory,
@@ -254,7 +253,6 @@ func (e *Engine) modelErrorMiddleware(ctx context.Context, req harness.ModelErro
 }
 
 func (e *Engine) postModelMiddleware(ctx context.Context, req harness.PostModelRequest, next harness.PostModelNext) (harness.PostModelDecision, error) {
-	e.ResetOverflowRetries(req.ThreadID)
 	decision, err := next(ctx, req)
 	if err != nil {
 		return decision, err
@@ -269,31 +267,26 @@ func (e *Engine) postModelMiddleware(ctx context.Context, req harness.PostModelR
 	return decision, nil
 }
 
-func (e *Engine) RecordAnsweredTarget(threadID harness.ThreadID, target ModelTarget) {
-	if threadID == "" || (target.Provider == "" && target.Model == "") {
+func (e *Engine) overflowRetries(ctx context.Context) int {
+	state := harness.ExecutionStateFromContext(ctx)
+	if state == nil {
+		return 0
+	}
+	value, ok := state.Get(overflowRetryStateKey{engine: e})
+	if !ok {
+		return 0
+	}
+	count, _ := value.(int)
+	return count
+}
+
+func (e *Engine) incrementOverflowRetries(ctx context.Context) {
+	state := harness.ExecutionStateFromContext(ctx)
+	if state == nil {
 		return
 	}
-	e.mu.Lock()
-	e.answeredTargets[threadID] = target
-	e.mu.Unlock()
-}
-
-func (e *Engine) OverflowRetries(threadID harness.ThreadID) int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.overflowRetries[threadID]
-}
-
-func (e *Engine) ResetOverflowRetries(threadID harness.ThreadID) {
-	e.mu.Lock()
-	delete(e.overflowRetries, threadID)
-	e.mu.Unlock()
-}
-
-func (e *Engine) incrementOverflowRetries(threadID harness.ThreadID) {
-	e.mu.Lock()
-	e.overflowRetries[threadID]++
-	e.mu.Unlock()
+	key := overflowRetryStateKey{engine: e}
+	state.Set(key, e.overflowRetries(ctx)+1)
 }
 
 func (e *Engine) CompactIfNeeded(ctx context.Context, req CompactRequest, trigger compaction.CompactionTrigger) (*compaction.CompactionResult, []harness.Message, error) {
@@ -302,16 +295,12 @@ func (e *Engine) CompactIfNeeded(ctx context.Context, req CompactRequest, trigge
 	}
 	switch trigger {
 	case compaction.TriggerPressure:
-		return e.compactPressure(ctx, req, false)
+		return e.compactPressure(ctx, req)
 	case compaction.TriggerContextOverflow:
 		return e.compactOverflow(ctx, req)
 	default:
 		return nil, nil, fmt.Errorf("unsupported compaction trigger %q", trigger)
 	}
-}
-
-func (e *Engine) CompactForModelSwitch(ctx context.Context, req CompactRequest) (*compaction.CompactionResult, []harness.Message, error) {
-	return e.compactPressure(ctx, req, true)
 }
 
 func (e *Engine) CompactRegion(ctx context.Context, req CompactRequest, start, end int) (*compaction.CompactionResult, error) {
@@ -378,7 +367,7 @@ func (e *Engine) CompactNow(ctx context.Context, req CompactRequest, sourceComma
 	})
 }
 
-func (e *Engine) compactPressure(ctx context.Context, req CompactRequest, requireBelowThreshold bool) (*compaction.CompactionResult, []harness.Message, error) {
+func (e *Engine) compactPressure(ctx context.Context, req CompactRequest) (*compaction.CompactionResult, []harness.Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -437,7 +426,7 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest, requir
 			return lastResult, history, rangeErr
 		}
 		if rng == nil {
-			if lastResult == nil && !requireBelowThreshold {
+			if lastResult == nil {
 				if pruned {
 					e.notifyCompacted(ctx, CompactionEvent{
 						Trigger:      compaction.TriggerPressure,
@@ -647,15 +636,6 @@ func (e *Engine) resolveCapacity(ctx context.Context, req CompactRequest) (int, 
 func (e *Engine) resolveSummaryTarget(req CompactRequest, policy ResolvedTargetPolicy) ModelTarget {
 	if policy.SummarizationProvider != "" && policy.SummarizationModel != "" {
 		return ModelTarget{Provider: policy.SummarizationProvider, Model: policy.SummarizationModel}
-	}
-	if req.LastAnsweredTarget != nil && (req.LastAnsweredTarget.Provider != "" || req.LastAnsweredTarget.Model != "") {
-		return *req.LastAnsweredTarget
-	}
-	e.mu.Lock()
-	answered, ok := e.answeredTargets[req.ThreadID]
-	e.mu.Unlock()
-	if ok {
-		return answered
 	}
 	return req.Target
 }

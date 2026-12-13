@@ -131,7 +131,7 @@ func (e *Executor) synthesizeAbortedOutcome(ctx context.Context, step *harness.T
 	if ctx != nil {
 		baseCtx = context.WithoutCancel(ctx)
 	}
-	return e.finalizeFailure(baseCtx, resolved, "Tool call aborted before dispatch.", false)
+	return e.finalizeFailure(baseCtx, resolved, harness.ToolAbortedBeforeDispatchText, false)
 }
 
 func isCallConcurrencySafe(step *harness.ToolStep, call harness.ToolCall) bool {

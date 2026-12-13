@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
@@ -32,14 +33,21 @@ type workerBlockKey struct {
 }
 
 type workerModelStream struct {
+	mu        sync.Mutex
 	emit      func(codesessions.HarnessModelFrame) error
 	blocks    map[int]*workerModelBlock
 	keys      map[workerBlockKey]*workerModelBlock
 	textOrder []int
 	emitted   bool
+	stopped   bool
 }
 
 func (s *workerModelStream) observe(kind, id, delta string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return context.Canceled
+	}
 	rawIndex, err := strconv.Atoi(id)
 	if err != nil || rawIndex < 0 || rawIndex >= 4096 {
 		return errors.New("model stream has an invalid block index")
@@ -81,14 +89,24 @@ func (s *workerModelStream) observe(kind, id, delta string) error {
 	return s.emit(frame)
 }
 
-func (s *workerModelStream) assistantMessage(base cloudharness.AssistantMessage) cloudharness.AssistantMessage {
-	out := cloudharness.AssistantMessage{
-		Reasoning: slices.Clone(base.Reasoning),
-		Calls:     slices.Clone(base.Calls),
+func (s *workerModelStream) interruptedText() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopped = true
+	texts := s.orderedTextsLocked()
+	if len(texts) == 0 {
+		return ""
 	}
+	joined := strings.Join(texts, "\n")
+	if strings.TrimSpace(joined) == "" {
+		return ""
+	}
+	return joined
+}
+
+func (s *workerModelStream) orderedTextsLocked() []string {
 	if len(s.blocks) == 0 {
-		out.Text = base.Text
-		return out
+		return nil
 	}
 	var texts []string
 	seen := make(map[int]struct{}, len(s.textOrder))
@@ -109,6 +127,17 @@ func (s *workerModelStream) assistantMessage(base cloudharness.AssistantMessage)
 	for _, idx := range remaining {
 		texts = append(texts, s.blocks[idx].text.String())
 	}
+	return texts
+}
+
+func (s *workerModelStream) assistantMessage(base cloudharness.AssistantMessage) cloudharness.AssistantMessage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := cloudharness.AssistantMessage{
+		Reasoning: slices.Clone(base.Reasoning),
+		Calls:     slices.Clone(base.Calls),
+	}
+	texts := s.orderedTextsLocked()
 	if len(texts) == 0 {
 		out.Text = base.Text
 		return out
@@ -122,6 +151,8 @@ func (s *workerModelStream) assistantMessage(base cloudharness.AssistantMessage)
 }
 
 func (s *workerModelStream) prepareFinal(final codesessions.HarnessModelFinal) codesessions.HarnessModelFinal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if final.Facts.ErrorType == "" && final.Next != codesessions.HarnessModelCompacted {
 		for _, block := range s.blocks {
 			final.Blocks = append(final.Blocks, codesessions.HarnessModelBlock{
@@ -242,11 +273,12 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 	}()
 
 	threadID := cloudharness.ThreadID(req.claim.Lease.Ref.EffectiveThreadUUID())
-	var stream workerModelStream
+	var stream *workerModelStream
 	var facts codesessions.HarnessModelFacts
 	attempted, commitAttempted, committed := false, false, false
 	attemptIndex := 0
 	stepInjected := toCloudInjectedMessages(req.injected)
+	watcher := controlWatcherFromContext(ctx)
 
 	outcome, stepErr := pipeline.RunModelStep(ctx, cloudharness.ModelStepInput{
 		ThreadID:                 threadID,
@@ -281,12 +313,14 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		Attempt: func(attemptCtx context.Context, modelReq cloudharness.ModelRequest) (cloudharness.ModelAttemptResult, error) {
 			attempted = true
 			attemptIndex++
-			stream = workerModelStream{
+			stream = &workerModelStream{
 				emit: func(frame codesessions.HarnessModelFrame) error {
 					return direct.applyFrame(attemptCtx, frame)
 				},
 			}
-			result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, req.claim.Lease.Ref, direct, req.config, modelReq.Prompt, req.tools, modelReq.History, &stream)
+			watcher.setCapture(stream.interruptedText)
+			defer watcher.setCapture(nil)
+			result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, req.claim.Lease.Ref, direct, req.config, modelReq.Prompt, req.tools, modelReq.History, stream)
 			facts = attemptFacts
 			if attemptErr != nil {
 				w.emitModelAttemptSpan(attemptCtx, req, modelReq.Prompt, stepInjected, attemptIndex, attemptFacts, result, attemptErr)
@@ -316,6 +350,18 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 				return buildErr
 			}
 			final.HitMaxTokens = commit.Completed.FinishReason == cloudharness.FinishReasonMaxTokens
+			if len(commit.ContinueMessages) > 0 {
+				if req.claim.CanContinueTurn() {
+					final.ContinueMessages = mergeInjectedMessages(nil, commit.ContinueMessages)
+				} else if w.logger != nil {
+					w.logger.WarnContext(commitCtx, "harness turn continuation limit reached",
+						"turn_id", req.claim.Lease.Ref.UUID,
+						"thread_id", string(threadID),
+						"turn_continuations", req.claim.TurnContinuations,
+						"max_turn_continuations", db.HarnessMaxTurnContinuations,
+					)
+				}
+			}
 			final.TokenAnchor = w.currentTokenAnchor(threadID)
 			if err := direct.finish(commitCtx, final); err != nil {
 				return err
@@ -325,7 +371,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			case cloudharness.UserChoiceWork, cloudharness.ApprovalWork:
 				w.emitModelTurnSpan(commitCtx, req, commit.FinalPrompt.System, "pause", "requires_action", agentspans.StatusUnset, "", "", facts.EndedAt)
 			case nil:
-				if !commit.PostModel.RequestCompaction {
+				if !commit.PostModel.RequestCompaction && len(final.ContinueMessages) == 0 {
 					stopReason := "end_turn"
 					if req.claim.HitMaxTokens || commit.Completed.FinishReason == cloudharness.FinishReasonMaxTokens {
 						stopReason = "max_tokens"

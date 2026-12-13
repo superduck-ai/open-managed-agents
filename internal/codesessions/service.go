@@ -52,6 +52,7 @@ type Service struct {
 	harnessSessionPurger        func(context.Context, string) error
 	harnessThreadPurger         func(context.Context, string, string) error
 	harnessControlPublisher     func(context.Context, db.HarnessControlSignal) error
+	harnessControlCapturer      func(context.Context, db.HarnessControlSignal) (*db.HarnessInterruptedPreview, error)
 	harnessToolExecutePublisher func(context.Context, db.HarnessToolExecution) error
 	harnessToolExecuteConsumer  HarnessToolExecuteConsumer
 	harnessToolEventPublisher   func(context.Context, db.HarnessToolEvent) error

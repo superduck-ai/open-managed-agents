@@ -85,24 +85,12 @@ func TestWorkerTransientHTTP429And500RecoverInStep(t *testing.T) {
 	}
 }
 
-func TestWorkerRetriesEmptyResponseAndInvalidToolArguments(t *testing.T) {
+func TestWorkerRetriesInvalidToolArguments(t *testing.T) {
 	var attempts atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
 		switch attempts.Add(1) {
 		case 1:
-			w.Header().Set("Content-Type", "text/event-stream")
-			for _, event := range []struct {
-				name string
-				data string
-			}{
-				{"message_start", `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","content":[],"model":"test","usage":{"input_tokens":10,"output_tokens":0}}}`},
-				{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}`},
-				{"message_stop", `{"type":"message_stop"}`},
-			} {
-				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data)
-			}
-		case 2:
 			w.Header().Set("Content-Type", "text/event-stream")
 			for _, event := range []struct {
 				name string
@@ -118,7 +106,7 @@ func TestWorkerRetriesEmptyResponseAndInvalidToolArguments(t *testing.T) {
 				_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data)
 			}
 		default:
-			writeTestMessagesSSE(w, "clean third attempt")
+			writeTestMessagesSSE(w, "clean second attempt")
 		}
 	})
 	server := httptest.NewServer(mux)
@@ -147,11 +135,94 @@ func TestWorkerRetriesEmptyResponseAndInvalidToolArguments(t *testing.T) {
 		history: []cloudharness.Message{userMsg},
 		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
 	})
-	if err != nil || !committed || msg.Text != "clean third attempt" {
+	if err != nil || !committed || msg.Text != "clean second attempt" {
 		t.Fatalf("runModelStep = (msg=%+v, committed=%t, err=%v)", msg, committed, err)
 	}
-	if attempts.Load() != 3 {
-		t.Fatalf("attempts = %d, want 3", attempts.Load())
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestWorkerAcceptsEmptyAndReasoningOnlyStop(t *testing.T) {
+	cases := []struct {
+		name      string
+		events    []struct{ name, data string }
+		wantThink bool
+	}{
+		{
+			name: "empty stop",
+			events: []struct{ name, data string }{
+				{"message_start", `{"type":"message_start","message":{"id":"msg_empty","type":"message","role":"assistant","content":[],"model":"test","usage":{"input_tokens":10,"output_tokens":0}}}`},
+				{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}`},
+				{"message_stop", `{"type":"message_stop"}`},
+			},
+		},
+		{
+			name: "reasoning only stop",
+			events: []struct{ name, data string }{
+				{"message_start", `{"type":"message_start","message":{"id":"msg_think","type":"message","role":"assistant","content":[],"model":"test","usage":{"input_tokens":10,"output_tokens":0}}}`},
+				{"content_block_start", `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`},
+				{"content_block_delta", `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"quietly done"}}`},
+				{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+				{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`},
+				{"message_stop", `{"type":"message_stop"}`},
+			},
+			wantThink: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, event := range tc.events {
+					_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.name, event.data)
+				}
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+
+			worker, starter := newDirectTestWorker(server.URL)
+			if _, err := worker.WithLLMRetryPolicy(fastWorkerRetryPolicy()); err != nil {
+				t.Fatal(err)
+			}
+			claim := db.HarnessTurnClaim{
+				Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-empty-stop"}},
+				CodeSession: db.CodeSession{ExternalID: "cs_empty", Model: "anthropic/test"},
+			}
+			cfg := modelConfig{
+				id:              "test",
+				prompt:          "Work.",
+				maxOutputTokens: 1024,
+				contextWindow:   128_000,
+				selected:        &llmproviders.CatalogModel{Provider: db.LLMProvider{Slug: "anthropic"}},
+			}
+			userMsg := cloudharness.UserMessage{Text: "hello"}
+			msg, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+				claim:   claim,
+				config:  cfg,
+				history: []cloudharness.Message{userMsg},
+				inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
+			})
+			if err != nil || !committed {
+				t.Fatalf("runModelStep = (msg=%+v, committed=%t, err=%v)", msg, committed, err)
+			}
+			if attempts.Load() != 1 {
+				t.Fatalf("attempts = %d, want 1", attempts.Load())
+			}
+			if tc.wantThink && (len(msg.Reasoning) != 1 || msg.Reasoning[0].Text != "quietly done") {
+				t.Fatalf("reasoning = %+v, want quietly done", msg.Reasoning)
+			}
+			if !tc.wantThink && (msg.Text != "" || len(msg.Reasoning) != 0 || len(msg.Calls) != 0) {
+				t.Fatalf("msg = %+v, want empty assistant message", msg)
+			}
+			frames := starter.latestFrames()
+			if len(frames) == 0 || frames[len(frames)-1].Result == nil || frames[len(frames)-1].Result.Next != codesessions.HarnessModelDone {
+				t.Fatalf("final frame = %+v, want HarnessModelDone", frames)
+			}
+		})
 	}
 }
 

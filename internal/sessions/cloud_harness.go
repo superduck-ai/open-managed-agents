@@ -123,7 +123,7 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 		if err != nil {
 			return err
 		}
-	} else if (phase == db.HarnessModelDeferRetry || phase == db.HarnessModelTerminalError) && completion != nil {
+	} else if (phase == db.HarnessModelDeferRetry || phase == db.HarnessModelTerminalError || phase == db.HarnessModelRejected) && completion != nil {
 		committed = completion
 	}
 	events, err = h.eventPayloads.PreparePublic(ctx, session.OrganizationUUID, session.WorkspaceUUID, events)
@@ -216,6 +216,9 @@ func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.C
 	if len(published) > 0 {
 		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, published)
 	}
+	if h.codeSessions != nil {
+		h.codeSessions.TriggerHarnessToolExecuteDispatch()
+	}
 	return nil
 }
 
@@ -242,6 +245,9 @@ func (h *Handler) SettleWaitingHarnessTool(ctx context.Context, codeSession db.C
 	}
 	if len(published) > 0 {
 		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, published)
+	}
+	if settlement.PromotedExecutions > 0 && h.codeSessions != nil {
+		h.codeSessions.TriggerHarnessToolExecuteDispatch()
 	}
 	return settlement, nil
 }

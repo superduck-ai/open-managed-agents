@@ -88,15 +88,6 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 	if err != nil {
 		return nil, err
 	}
-	if len(calls) > 0 {
-		existingTools, err := NewCloudHarnessMapper(executor).CountExecutionTools(ctx, ref)
-		if err != nil {
-			return nil, err
-		}
-		if existingTools+len(calls) > HarnessMaxToolCalls {
-			return nil, ErrInvalidState
-		}
-	}
 	inputs, err := harnessCompletionInputs(ctx, executor, sessionID, ref, turn, completion.UserText, completion.UserBlocks)
 	if err != nil {
 		return nil, err
@@ -120,17 +111,19 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 	}
 	mapper := NewCloudHarnessMapper(executor)
 	_, immediateDispatch := completion.Pending.(harness.ToolWork)
+	mcpReadOnly, err := resolveBatchMCPReadOnlyTx(ctx, executor, key.Scope.SessionUUID, key.UUID, calls)
+	if err != nil {
+		return nil, err
+	}
+	pools := make([]string, len(calls))
+	concurrencySafe := make([]bool, len(calls))
+	for index, call := range calls {
+		pools[index] = sessioncontract.HarnessToolPool(call.Name)
+		concurrencySafe[index] = resolveToolConcurrencySafe(call.Name, mcpReadOnly)
+	}
+	dispatchStates := initialBatchDispatchStates(pools, concurrencySafe, immediateDispatch, HarnessMaxParallelToolCalls)
 	tools := make([]HarnessTool, 0, len(calls))
 	for index, call := range calls {
-		pool := sessioncontract.HarnessToolPool(call.Name)
-		dispatchState := ""
-		if pool != "" {
-			if immediateDispatch {
-				dispatchState = HarnessToolDispatchQueued
-			} else {
-				dispatchState = HarnessToolDispatchPendingApproval
-			}
-		}
 		tool := HarnessTool{
 			MessageID:        messageID,
 			CallIndex:        index,
@@ -139,8 +132,9 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 			CallID:           string(call.ID),
 			Name:             call.Name,
 			Arguments:        json.RawMessage(call.Arguments),
-			Pool:             pool,
-			DispatchState:    dispatchState,
+			Pool:             pools[index],
+			ConcurrencySafe:  concurrencySafe[index],
+			DispatchState:    dispatchStates[index],
 		}
 		if err := requireHarnessLease(mapper.InsertTool(ctx, harnessToolInsertParams{
 			Key:               key,
@@ -154,6 +148,7 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 			Arguments:         call.Arguments,
 			ApprovalRequired:  tool.ApprovalRequired,
 			Pool:              tool.Pool,
+			ConcurrencySafe:   tool.ConcurrencySafe,
 			DispatchState:     tool.DispatchState,
 		})); err != nil {
 			return nil, err
@@ -204,6 +199,29 @@ func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, s
 			ID:      *turn.TaskUUID + ":continue",
 			Message: harness.UserMessage{Text: harness.CompactionContinuationPrompt(prompt)},
 		}}, nil
+	case HarnessTurnContinueTask:
+		if turn.TaskUUID == nil {
+			return nil, ErrInvalidState
+		}
+		continued, err := turn.decodeContinueMessages()
+		if err != nil || len(continued) == 0 {
+			return nil, ErrInvalidState
+		}
+		results := make([]harness.MessageWithID, 0, len(continued))
+		for index, item := range continued {
+			if item.Text == "" {
+				return nil, ErrInvalidState
+			}
+			id := item.ID
+			if id == "" {
+				id = fmt.Sprintf("%s:turn-continue:%d", *turn.TaskUUID, index)
+			}
+			results = append(results, harness.MessageWithID{
+				ID:      id,
+				Message: harness.UserMessage{Text: item.Text, Source: item.Source},
+			})
+		}
+		return results, nil
 	}
 	return nil, ErrInvalidState
 }

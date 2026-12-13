@@ -120,7 +120,7 @@ func (d *DB) InterruptHarnessSubagent(ctx context.Context, lease HarnessTurnLeas
 		if child.ArchivedAt != nil || child.Status == "terminated" {
 			return ErrSessionInputConflict
 		}
-		events, signal, err = interruptHarnessChildTx(ctx, executor, session, primary, child, false, time.Now().UTC())
+		events, signal, err = interruptHarnessChildTx(ctx, executor, session, primary, child, nil, false, time.Now().UTC())
 		return err
 	})
 	if err != nil {
@@ -263,7 +263,7 @@ func resolveHarnessDelegationThread(ctx context.Context, executor yourbatis.Exec
 	return child, nil
 }
 
-func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, completion *HarnessModelCompletion) ([]SessionEvent, error) {
+func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, completion *HarnessModelCompletion) ([]SessionEvent, error) {
 	child, err := harnessSubagentThread(ctx, executor, lease.Ref, row)
 	if err != nil || child == nil || row.ParentTurnUUID == nil || row.DelegationToolUUID == nil {
 		return nil, errors.Join(err, ErrInvalidState)
@@ -274,11 +274,20 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 	}
 	mapper := NewCloudHarnessMapper(executor)
 	childState, report, reason, failed, hitMaxTokens := "failed", "The subagent exhausted its model retries.", "retries_exhausted", true, false
-	if completion == nil {
+	switch {
+	case phase == HarnessModelRejected:
 		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
 			return nil, err
 		}
-	} else {
+		childState, report, reason, failed = "completed", "The subagent step was rejected.", "end_turn", true
+		if completion != nil && completion.RejectReason != "" {
+			report = completion.RejectReason
+		}
+	case completion == nil:
+		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
+			return nil, err
+		}
+	default:
 		childState, report, reason, failed = "completed", completion.Message.Text, "end_turn", false
 		hitMaxTokens = row.HitMaxTokens || completion.HitMaxTokens
 	}
@@ -323,6 +332,9 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 			if err != nil {
 				return nil, err
 			}
+			if _, err := promoteToolBatchFrontierTx(ctx, mapper, parentRef, parentBatch, HarnessMaxParallelToolCalls); err != nil {
+				return nil, err
+			}
 			if !slices.ContainsFunc(parentBatch, func(item harnessToolRow) bool { return item.Result == nil }) {
 				if err := wakeParentWaitingSubagentTx(ctx, executor, mapper, parentRef, parentRow, parentBatch, tool.UUID); err != nil {
 					return nil, err
@@ -332,6 +344,9 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 			if parentRow.TaskKind == HarnessToolTask {
 				parentBatch, err := mapper.ListToolBatch(ctx, parentRef, tool.UUID)
 				if err != nil {
+					return nil, err
+				}
+				if _, err := promoteToolBatchFrontierTx(ctx, mapper, parentRef, parentBatch, HarnessMaxParallelToolCalls); err != nil {
 					return nil, err
 				}
 				if !slices.ContainsFunc(parentBatch, func(item harnessToolRow) bool { return item.Result == nil }) {

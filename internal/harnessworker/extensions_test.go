@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -594,7 +595,7 @@ func TestWorkerTurnStoppingRunsOnNaturalStopAndSkipsToolCalls(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	worker, _ := newDirectTestWorker(server.URL)
+	worker, starter := newDirectTestWorker(server.URL)
 	if _, err := worker.WithExtensions(guard.NewTurnStoppingExtension("verify-goal", 100, func(_ context.Context, input cloudharness.TurnStoppingInput) (cloudharness.TurnStoppingDecision, error) {
 		if input.Assistant.Text == "draft" {
 			return cloudharness.TurnStoppingDecision{
@@ -624,6 +625,19 @@ func TestWorkerTurnStoppingRunsOnNaturalStopAndSkipsToolCalls(t *testing.T) {
 	}
 	if len(dispatched) != 1 || dispatched[0].ID != "goal:1" || dispatched[0].Message.Text != "check deliverables" {
 		t.Fatalf("dispatched continuations = %+v, want goal:1", dispatched)
+	}
+	frames := starter.latestFrames()
+	if len(frames) == 0 || frames[len(frames)-1].Result == nil || len(frames[len(frames)-1].Result.ContinueMessages) != 1 || frames[len(frames)-1].Result.ContinueMessages[0].ID != "goal:1" {
+		t.Fatalf("committed final ContinueMessages = %+v, want [goal:1]", frames)
+	}
+
+	claim.TurnContinuations = db.HarnessMaxTurnContinuations
+	if err := worker.runModelStream(t.Context(), claim, cfg, nil, []cloudharness.Message{msg}, []cloudharness.StepInput{input}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cappedFrames := starter.latestFrames()
+	if len(cappedFrames) == 0 || cappedFrames[len(cappedFrames)-1].Result == nil || len(cappedFrames[len(cappedFrames)-1].Result.ContinueMessages) != 0 {
+		t.Fatalf("at continuation cap, final ContinueMessages = %+v, want empty", cappedFrames)
 	}
 }
 
@@ -919,7 +933,65 @@ func TestWorkerRunModelStepPreStepRejectSkipsDirectCall(t *testing.T) {
 	if !errors.Is(err, cloudharness.ErrStepRejected) || committed {
 		t.Fatalf("rejected runModelStep = (committed=%t, err=%v), want ErrStepRejected", committed, err)
 	}
+	if reason := stepRejectReason(err); reason != "policy blocked" {
+		t.Fatalf("stepRejectReason = %q, want %q", reason, "policy blocked")
+	}
 	if upstreamCalls.Load() != 0 || len(starter.sessions) != 0 {
 		t.Fatalf("upstreamCalls=%d sessions=%d, want 0 and 0", upstreamCalls.Load(), len(starter.sessions))
+	}
+}
+
+type stubRejectTurnStarter struct {
+	modelTurnStarter
+	rejectedReasons []string
+	rejectErr       error
+}
+
+func (s *stubRejectTurnStarter) RejectHarnessStep(_ context.Context, _ db.HarnessTurnClaim, reason string) error {
+	s.rejectedReasons = append(s.rejectedReasons, reason)
+	return s.rejectErr
+}
+
+type stubSettleMsg struct {
+	stubNakDelayMsg
+	acked int
+}
+
+func (m *stubSettleMsg) DoubleAck(context.Context) error {
+	m.acked++
+	return nil
+}
+
+func TestWorkerSettleRejectedStepAcknowledgesWithoutRedelivery(t *testing.T) {
+	starter := &stubRejectTurnStarter{}
+	worker := &Worker{turnStarter: starter, logger: slog.Default()}
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-reject"}, Epoch: 1},
+		CodeSession: db.CodeSession{ExternalID: "cs-1"},
+	}
+	msg := &stubSettleMsg{}
+	acked, err := worker.settleRejectedRunning(t.Context(), claim, msg, fmt.Errorf("wrap: %w", &cloudharness.StepRejectedError{Reason: "policy blocked"}))
+	if !acked || err != nil {
+		t.Fatalf("settleRejectedRunning = (acked=%t, err=%v), want (true, nil)", acked, err)
+	}
+	if msg.acked != 1 || len(msg.delays) != 0 {
+		t.Fatalf("message acked=%d delays=%v, want acked=1 delays=[]", msg.acked, msg.delays)
+	}
+	if len(starter.rejectedReasons) != 1 || starter.rejectedReasons[0] != "policy blocked" {
+		t.Fatalf("rejectedReasons = %q, want [policy blocked]", starter.rejectedReasons)
+	}
+
+	starter.rejectErr = db.ErrWorkerEpochMismatch
+	msg2 := &stubSettleMsg{}
+	acked, err = worker.settleRejectedRunning(t.Context(), claim, msg2, &cloudharness.StepRejectedError{Reason: "stale"})
+	if !acked || err != nil || msg2.acked != 1 {
+		t.Fatalf("epoch mismatch settleRejectedRunning = (acked=%t, err=%v, msgAcked=%d), want (true, nil, 1)", acked, err, msg2.acked)
+	}
+
+	starter.rejectErr = errors.New("temporary db error")
+	msg3 := &stubSettleMsg{}
+	acked, err = worker.settleRejectedRunning(t.Context(), claim, msg3, &cloudharness.StepRejectedError{Reason: "transient"})
+	if acked || err == nil || msg3.acked != 0 {
+		t.Fatalf("transient error settleRejectedRunning = (acked=%t, err=%v, msgAcked=%d), want (false, non-nil, 0)", acked, err, msg3.acked)
 	}
 }

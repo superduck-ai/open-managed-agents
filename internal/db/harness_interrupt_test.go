@@ -1,6 +1,11 @@
 package db
 
-import "testing"
+import (
+	"testing"
+	"time"
+
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+)
 
 func TestOrderHarnessInterruptEventsPlacesSettledUserMessageFirst(t *testing.T) {
 	interrupt := SessionEvent{ExternalID: "sevt_interrupt", EventType: "user.interrupt"}
@@ -17,5 +22,105 @@ func TestOrderHarnessInterruptEventsPlacesSettledUserMessageFirst(t *testing.T) 
 		if got[i].ExternalID != id {
 			t.Fatalf("got[%d] = %q, want %q", i, got[i].ExternalID, id)
 		}
+	}
+}
+
+func TestMatchedInterruptedPreviewText(t *testing.T) {
+	row := harnessTurnRow{
+		UUID:        "turn-1",
+		ThreadUUID:  "thread-1",
+		State:       "running",
+		WorkerEpoch: 4,
+	}
+	valid := &HarnessInterruptedPreview{
+		TurnUUID:    "turn-1",
+		ThreadUUID:  "thread-1",
+		WorkerEpoch: 4,
+		Text:        "hello prefix",
+	}
+	if got := matchedInterruptedPreviewText(valid, row); got != "hello prefix" {
+		t.Fatalf("matchedInterruptedPreviewText(valid) = %q, want %q", got, "hello prefix")
+	}
+	if got := matchedInterruptedPreviewText(&HarnessInterruptedPreview{TurnUUID: "turn-1", Text: "   \n\t "}, row); got != "" {
+		t.Fatalf("whitespace preview should be ignored, got %q", got)
+	}
+	if got := matchedInterruptedPreviewText(&HarnessInterruptedPreview{TurnUUID: "turn-2", ThreadUUID: "thread-1", WorkerEpoch: 4, Text: "x"}, row); got != "" {
+		t.Fatalf("mismatched turn should be ignored, got %q", got)
+	}
+	if got := matchedInterruptedPreviewText(&HarnessInterruptedPreview{TurnUUID: "turn-1", ThreadUUID: "thread-1", WorkerEpoch: 5, Text: "x"}, row); got != "" {
+		t.Fatalf("mismatched epoch should be ignored, got %q", got)
+	}
+	toolRow := row
+	toolRow.TaskKind = HarnessToolTask
+	if got := matchedInterruptedPreviewText(valid, toolRow); got != "" {
+		t.Fatalf("tool task should ignore preview, got %q", got)
+	}
+}
+
+func TestHarnessInterruptedToolHistoryTextDistinguishesDispatchState(t *testing.T) {
+	now := time.Now().UTC()
+	sandboxCall := "call-1"
+	subagentThread := "thread-1"
+
+	for _, tc := range []struct {
+		name       string
+		row        harnessToolRow
+		userCancel bool
+		want       string
+	}{
+		{
+			name:       "pending approval on user cancel is aborted before dispatch",
+			row:        harnessToolRow{DispatchState: HarnessToolDispatchPendingApproval},
+			userCancel: true,
+			want:       harness.ToolAbortedBeforeDispatchText,
+		},
+		{
+			name:       "queued without dispatch on user cancel is aborted before dispatch",
+			row:        harnessToolRow{DispatchState: HarnessToolDispatchQueued},
+			userCancel: true,
+			want:       harness.ToolAbortedBeforeDispatchText,
+		},
+		{
+			name:       "waiting sandbox without dispatch on user cancel is aborted before dispatch",
+			row:        harnessToolRow{DispatchState: HarnessToolDispatchWaitingSandbox},
+			userCancel: true,
+			want:       harness.ToolAbortedBeforeDispatchText,
+		},
+		{
+			name:       "queued without dispatch on non-cancel recovery is not started",
+			row:        harnessToolRow{DispatchState: HarnessToolDispatchQueued},
+			userCancel: false,
+			want:       harness.ToolNotStartedText,
+		},
+		{
+			name:       "dispatched state is outcome unknown",
+			row:        harnessToolRow{DispatchState: HarnessToolDispatchDispatched},
+			userCancel: true,
+			want:       harness.ToolOutcomeUnknownText,
+		},
+		{
+			name:       "dispatched timestamp is outcome unknown",
+			row:        harnessToolRow{DispatchedAt: &now},
+			userCancel: true,
+			want:       harness.ToolOutcomeUnknownText,
+		},
+		{
+			name:       "sandbox call uuid is outcome unknown",
+			row:        harnessToolRow{SandboxCallUUID: &sandboxCall},
+			userCancel: false,
+			want:       harness.ToolOutcomeUnknownText,
+		},
+		{
+			name:       "subagent thread uuid is outcome unknown",
+			row:        harnessToolRow{SubagentThreadUUID: &subagentThread},
+			userCancel: true,
+			want:       harness.ToolOutcomeUnknownText,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := harnessInterruptedToolHistoryText(tc.row, tc.userCancel); got != tc.want {
+				t.Fatalf("harnessInterruptedToolHistoryText() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

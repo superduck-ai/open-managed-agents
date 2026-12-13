@@ -16,14 +16,15 @@ import (
 )
 
 const (
-	controlVersion            = 1
-	controlSubjectPrefix      = "oma.harness.control.v1."
-	controlAllWildcardSubject = controlSubjectPrefix + ">"
-	controlAllToken           = "all"
-	controlFlushTimeout       = 2 * time.Second
-	maxBufferedControls       = 64
-	controlPendingMsgLimit    = 262144
-	controlPendingBytesLimit  = 128 << 20
+	controlVersion              = 1
+	controlSubjectPrefix        = "oma.harness.control.v1."
+	controlAllWildcardSubject   = controlSubjectPrefix + ">"
+	controlAllToken             = "all"
+	controlFlushTimeout         = 2 * time.Second
+	controlCancelCaptureTimeout = 750 * time.Millisecond
+	maxBufferedControls         = 64
+	controlPendingMsgLimit      = 262144
+	controlPendingBytesLimit    = 128 << 20
 )
 
 type controlEnvelope struct {
@@ -42,6 +43,21 @@ type controlTarget struct {
 	threadUUID   string
 	turnUUID     string
 	rootTurnUUID string
+	workerEpoch  int64
+}
+
+type controlWatcherKey struct{}
+
+func withControlWatcher(ctx context.Context, watcher *controlWatcher) context.Context {
+	if watcher == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, controlWatcherKey{}, watcher)
+}
+
+func controlWatcherFromContext(ctx context.Context) *controlWatcher {
+	watcher, _ := ctx.Value(controlWatcherKey{}).(*controlWatcher)
+	return watcher
 }
 
 type controlRouter struct {
@@ -62,8 +78,18 @@ type controlWatcher struct {
 	closed      bool
 	target      controlTarget
 	cancel      context.CancelFunc
+	capture     func() string
 	buffered    []controlEnvelope
 	matched     *controlEnvelope
+}
+
+func (w *controlWatcher) setCapture(fn func() string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.capture = fn
+	w.mu.Unlock()
 }
 
 func controlSessionSubject(sessionUUID string) string {
@@ -133,6 +159,43 @@ func (q *Queue) PublishControl(ctx context.Context, signal db.HarnessControlSign
 	if q == nil || q.conn == nil {
 		return nil
 	}
+	envelope, payload, err := encodeControlSignal(signal)
+	if err != nil {
+		return err
+	}
+	if err := q.conn.Publish(envelope.subject(), payload); err != nil {
+		return err
+	}
+	flushCtx, cancel := context.WithTimeout(ctx, controlFlushTimeout)
+	defer cancel()
+	return q.conn.FlushWithContext(flushCtx)
+}
+
+func (q *Queue) RequestCancel(ctx context.Context, signal db.HarnessControlSignal) (*db.HarnessInterruptedPreview, error) {
+	if q == nil || q.conn == nil {
+		return nil, nil
+	}
+	envelope, payload, err := encodeControlSignal(signal)
+	if err != nil {
+		return nil, err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, controlCancelCaptureTimeout)
+	defer cancel()
+	reply, err := q.conn.RequestWithContext(reqCtx, envelope.subject(), payload)
+	if err != nil {
+		return nil, nil
+	}
+	var preview db.HarnessInterruptedPreview
+	if err := json.Unmarshal(reply.Data, &preview); err != nil {
+		return nil, nil
+	}
+	if strings.TrimSpace(preview.Text) == "" {
+		return nil, nil
+	}
+	return &preview, nil
+}
+
+func encodeControlSignal(signal db.HarnessControlSignal) (controlEnvelope, []byte, error) {
 	envelope := controlEnvelope{
 		Version:      controlVersion,
 		Action:       signal.Action,
@@ -144,18 +207,13 @@ func (q *Queue) PublishControl(ctx context.Context, signal db.HarnessControlSign
 		IssuedAt:     time.Now().UTC().Truncate(time.Microsecond),
 	}
 	if err := envelope.validate(); err != nil {
-		return err
+		return controlEnvelope{}, nil, err
 	}
 	payload, err := marshalJSONPayload(envelope)
 	if err != nil {
-		return err
+		return controlEnvelope{}, nil, err
 	}
-	if err := q.conn.Publish(envelope.subject(), payload); err != nil {
-		return err
-	}
-	flushCtx, cancel := context.WithTimeout(ctx, controlFlushTimeout)
-	defer cancel()
-	return q.conn.FlushWithContext(flushCtx)
+	return envelope, payload, nil
 }
 
 func (q *Queue) watchControl(ctx context.Context, sessionUUID string, logger *slog.Logger) (*controlWatcher, error) {
@@ -280,36 +338,55 @@ func (r *controlRouter) handleMessage(msg *nats.Msg) {
 	if err != nil {
 		return
 	}
+	var captured *db.HarnessInterruptedPreview
 	for _, watcher := range targets {
-		watcher.deliver(envelope)
+		if preview := watcher.deliver(envelope); preview != nil && captured == nil {
+			captured = preview
+		}
+	}
+	if msg.Reply != "" && captured != nil {
+		if raw, err := json.Marshal(captured); err == nil {
+			_ = msg.Respond(raw)
+		}
 	}
 }
 
-func (w *controlWatcher) deliver(envelope controlEnvelope) {
+func (w *controlWatcher) deliver(envelope controlEnvelope) *db.HarnessInterruptedPreview {
 	w.mu.Lock()
 	if w.closed || w.matched != nil {
 		w.mu.Unlock()
-		return
+		return nil
 	}
 	if !w.bound {
 		if len(w.buffered) < maxBufferedControls {
 			w.buffered = append(w.buffered, envelope)
 		}
 		w.mu.Unlock()
-		return
+		return nil
 	}
 	if !matchesControl(envelope, w.target) {
 		w.mu.Unlock()
-		return
+		return nil
 	}
 	w.matched = &envelope
 	cancel := w.cancel
+	capture := w.capture
 	target := w.target
 	w.mu.Unlock()
+	var text string
+	if capture != nil {
+		text = capture()
+	}
 	if cancel != nil {
 		cancel()
 	}
 	w.logCancelled(envelope, target)
+	return &db.HarnessInterruptedPreview{
+		TurnUUID:    target.turnUUID,
+		ThreadUUID:  target.threadUUID,
+		WorkerEpoch: target.workerEpoch,
+		Text:        text,
+	}
 }
 
 func (w *controlWatcher) bind(target controlTarget, cancel context.CancelFunc) bool {

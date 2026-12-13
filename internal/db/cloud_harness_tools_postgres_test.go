@@ -208,14 +208,14 @@ func TestHarnessMultiToolBatchCheckpointPostgres(t *testing.T) {
 	}
 }
 
-func TestHarnessMultiToolBatchEnforcesMaxToolLimitPostgres(t *testing.T) {
+func TestHarnessMultiToolBatchAllowsLargeToolCountsPostgres(t *testing.T) {
 	ctx, _, store, initial := newHarnessControlTurn(t)
 	ref := initial.Lease.Ref
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	firstBatch := make([]harness.ToolCall, 0, HarnessMaxToolCalls-1)
-	for index := range HarnessMaxToolCalls - 1 {
+	firstBatch := make([]harness.ToolCall, 0, 15)
+	for index := range 15 {
 		firstBatch = append(firstBatch, harness.ToolCall{
 			ID:        harness.ToolCallID(fmt.Sprintf("toolu_init_%d", index)),
 			Name:      "Read",
@@ -239,33 +239,23 @@ func TestHarnessMultiToolBatchEnforcesMaxToolLimitPostgres(t *testing.T) {
 	if _, err := store.RecordHarnessModelEvents(ctx, modelClaim.Lease, modelClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	oversized := make([]harness.ToolCall, 0, 4)
+	nextBatch := make([]harness.ToolCall, 0, 4)
 	for index := range 4 {
-		oversized = append(oversized, harness.ToolCall{
-			ID:        harness.ToolCallID(fmt.Sprintf("toolu_over_%d", index)),
+		nextBatch = append(nextBatch, harness.ToolCall{
+			ID:        harness.ToolCallID(fmt.Sprintf("toolu_next_%d", index)),
 			Name:      "Read",
 			Arguments: `{"file_path":"/tmp/b"}`,
 		})
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, modelClaim.Lease, modelClaim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		Message: harness.AssistantMessage{Calls: oversized},
-		Pending: harness.ToolWork{Calls: oversized},
-	}); !errors.Is(err, ErrInvalidState) {
-		t.Fatalf("oversized tool batch error = %v, want ErrInvalidState", err)
-	}
-	if count, err := store.HarnessExecutionToolCount(ctx, modelClaim.Lease); err != nil || count != HarnessMaxToolCalls-1 {
-		t.Fatalf("tool count after rejected batch = %d, %v", count, err)
-	}
-	finalCall := []harness.ToolCall{{ID: "toolu_final", Name: "Read", Arguments: `{"file_path":"/tmp/c"}`}}
-	if _, err := store.RecordHarnessModelEvents(ctx, modelClaim.Lease, modelClaim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		Message: harness.AssistantMessage{Calls: finalCall},
-		Pending: harness.ToolWork{Calls: finalCall},
+		Message: harness.AssistantMessage{Calls: nextBatch},
+		Pending: harness.ToolWork{Calls: nextBatch},
 	}); err != nil {
-		t.Fatalf("final tool within limit failed: %v", err)
+		t.Fatalf("second tool batch failed: %v", err)
 	}
-	finalClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
-	if count, err := store.HarnessExecutionToolCount(ctx, finalClaim.Lease); err != nil || count != HarnessMaxToolCalls {
-		t.Fatalf("tool count after final tool = %d, %v", count, err)
+	nextClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+	if count, err := store.HarnessExecutionToolCount(ctx, nextClaim.Lease); err != nil || count != len(firstBatch)+len(nextBatch) {
+		t.Fatalf("tool count after second batch = %d, %v", count, err)
 	}
 }
 

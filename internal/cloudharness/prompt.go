@@ -52,12 +52,27 @@ type AssembledContext struct {
 }
 
 type AssembledPrompt struct {
-	System          string
-	RuntimeReminder string
-	Sections        []AssembledSection
-	Contexts        []AssembledContext
-	HasComplete     bool
-	emptyContexts   []string
+	System            string
+	RuntimeReminder   string
+	Sections          []AssembledSection
+	Contexts          []AssembledContext
+	HasComplete       bool
+	emptyContexts     []string
+	persistedContexts []string
+}
+
+func (p AssembledPrompt) ClearPersistedContexts() AssembledPrompt {
+	names := make([]string, 0, len(p.persistedContexts)+len(p.Contexts))
+	names = append(names, p.persistedContexts...)
+	for _, item := range p.Contexts {
+		if !slices.Contains(names, item.Name) {
+			names = append(names, item.Name)
+		}
+	}
+	p.Contexts = nil
+	p.RuntimeReminder = ""
+	p.persistedContexts = names
+	return p
 }
 
 type PromptAssembler struct {
@@ -145,8 +160,11 @@ func (a *PromptAssembler) RefreshContexts(ctx context.Context, assembled Assembl
 	slices.SortFunc(ordered, comparePromptContexts)
 	byName := make(map[string]PromptContext, len(ordered))
 	pending := make(map[string]PromptContext)
-	emptySet := make(map[string]struct{}, len(assembled.emptyContexts))
+	emptySet := make(map[string]struct{}, len(assembled.emptyContexts)+len(assembled.persistedContexts))
 	for _, name := range assembled.emptyContexts {
+		emptySet[name] = struct{}{}
+	}
+	for _, name := range assembled.persistedContexts {
 		emptySet[name] = struct{}{}
 	}
 	for _, pc := range ordered {
@@ -225,6 +243,7 @@ func (a *PromptAssembler) RefreshContexts(ctx context.Context, assembled Assembl
 	updated.Contexts = refreshed
 	updated.RuntimeReminder = joinContextText(refreshed)
 	updated.emptyContexts = nextEmpty
+	updated.persistedContexts = nil
 	return updated, nil
 }
 

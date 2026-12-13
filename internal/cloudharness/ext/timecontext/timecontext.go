@@ -148,11 +148,7 @@ func registerNative(b *harness.ExtensionBuilder, cfg Config) error {
 	if priority == 0 {
 		priority = defaultNativePriority
 	}
-	b.UsePreStep(ExtensionName, priority, func(ctx context.Context, req harness.PreStepRequest, next harness.PreStepNext) (harness.PreStepDecision, error) {
-		decision, err := next(ctx, req)
-		if err != nil || decision.Reject || ctx.Err() != nil {
-			return decision, err
-		}
+	buildSnapshot := func(ctx context.Context, req harness.PreStepRequest, attempt int) *harness.InjectedMessage {
 		var meta StepMetadata
 		if cfg.ResolveStep != nil {
 			meta = cfg.ResolveStep(ctx, req)
@@ -164,7 +160,7 @@ func registerNative(b *harness.ExtensionBuilder, cfg Config) error {
 		nowMs := now.UnixMilli()
 		lastSampledAtMs, hasLast := latestTimeContextSampledAtMs(req.History)
 		if refreshInterval > 0 && hasLast && nowMs-lastSampledAtMs < refreshInterval.Milliseconds() {
-			return decision, nil
+			return nil
 		}
 		if meta.Turn <= 0 {
 			meta.Turn = inferTurnCount(req.History, req.Inputs)
@@ -186,7 +182,10 @@ func registerNative(b *harness.ExtensionBuilder, cfg Config) error {
 		if msgID == "" {
 			msgID = defaultInjectedID(req.Inputs, nowMs)
 		}
-		injected := harness.InjectedMessage{
+		if attempt > 0 {
+			msgID = msgID + ":r" + strconv.Itoa(attempt)
+		}
+		return &harness.InjectedMessage{
 			ID: msgID,
 			Message: harness.UserMessage{
 				Text: text,
@@ -201,7 +200,39 @@ func registerNative(b *harness.ExtensionBuilder, cfg Config) error {
 				},
 			},
 		}
-		decision.InjectedMessages = append(slices.Clone(decision.InjectedMessages), injected)
+	}
+	b.UsePreStep(ExtensionName, priority, func(ctx context.Context, req harness.PreStepRequest, next harness.PreStepNext) (harness.PreStepDecision, error) {
+		decision, err := next(ctx, req)
+		if err != nil || decision.Reject || ctx.Err() != nil {
+			return decision, err
+		}
+		if injected := buildSnapshot(ctx, req, 0); injected != nil {
+			decision.InjectedMessages = append(slices.Clone(decision.InjectedMessages), *injected)
+		}
+		return decision, nil
+	})
+	b.UseRetryContext(ExtensionName, priority, func(ctx context.Context, req harness.RetryContextRequest, next harness.RetryContextNext) (harness.RetryContextDecision, error) {
+		decision, err := next(ctx, req)
+		if err != nil || ctx.Err() != nil {
+			return decision, err
+		}
+		preReq := harness.PreStepRequest{
+			ThreadID:                 req.ThreadID,
+			Provider:                 req.Provider,
+			ModelID:                  req.ModelID,
+			APIBackend:               req.APIBackend,
+			Effort:                   req.Effort,
+			ContextWindow:            req.ContextWindow,
+			ReservedCompletionTokens: req.ReservedCompletionTokens,
+			Tools:                    req.Tools,
+			Inputs:                   req.Inputs,
+			History:                  req.History,
+			Prompt:                   decision.Prompt,
+			RefreshContexts:          req.RefreshContexts,
+		}
+		if injected := buildSnapshot(ctx, preReq, req.Attempt); injected != nil {
+			decision.InjectedMessages = append(slices.Clone(decision.InjectedMessages), *injected)
+		}
 		return decision, nil
 	})
 	return nil
@@ -228,20 +259,32 @@ func (e omaWrapperExtension) Register(b *harness.ExtensionBuilder) error {
 	return nil
 }
 
+func wrapInjectedTimeMessages(messages []harness.InjectedMessage) []harness.InjectedMessage {
+	if len(messages) == 0 {
+		return messages
+	}
+	wrapped := slices.Clone(messages)
+	for i, item := range wrapped {
+		wrapped[i].Message = FormatOMAMessage(item.Message)
+	}
+	return wrapped
+}
+
 func registerOMAWrapper(b *harness.ExtensionBuilder, priority int) {
 	b.UsePreStep(OMAExtensionName, priority, func(ctx context.Context, req harness.PreStepRequest, next harness.PreStepNext) (harness.PreStepDecision, error) {
 		decision, err := next(ctx, req)
 		if err != nil || decision.Reject || ctx.Err() != nil {
 			return decision, err
 		}
-		if len(decision.InjectedMessages) == 0 {
-			return decision, nil
+		decision.InjectedMessages = wrapInjectedTimeMessages(decision.InjectedMessages)
+		return decision, nil
+	})
+	b.UseRetryContext(OMAExtensionName, priority, func(ctx context.Context, req harness.RetryContextRequest, next harness.RetryContextNext) (harness.RetryContextDecision, error) {
+		decision, err := next(ctx, req)
+		if err != nil || ctx.Err() != nil {
+			return decision, err
 		}
-		wrapped := slices.Clone(decision.InjectedMessages)
-		for i, item := range wrapped {
-			wrapped[i].Message = FormatOMAMessage(item.Message)
-		}
-		decision.InjectedMessages = wrapped
+		decision.InjectedMessages = wrapInjectedTimeMessages(decision.InjectedMessages)
 		return decision, nil
 	})
 }
@@ -275,7 +318,13 @@ func (e omaExtension) Register(b *harness.ExtensionBuilder) error {
 func latestTimeContextSampledAtMs(history []harness.Message) (int64, bool) {
 	for i := len(history) - 1; i >= 0; i-- {
 		user, ok := history[i].(harness.UserMessage)
-		if !ok || user.Source == nil || user.Source.Kind != harness.MessageSourceTimeContext || user.Source.SampledAtMs <= 0 {
+		if !ok || user.Source == nil {
+			continue
+		}
+		if user.Source.Kind == harness.MessageSourceCompactionCheckpoint {
+			return 0, false
+		}
+		if user.Source.Kind != harness.MessageSourceTimeContext || user.Source.SampledAtMs <= 0 {
 			continue
 		}
 		return user.Source.SampledAtMs, true
@@ -291,7 +340,13 @@ func latestTurnTimeContextSampledAtMs(history []harness.Message) (int64, bool) {
 				return 0, false
 			}
 		case harness.UserMessage:
-			if msg.Source != nil && msg.Source.Kind == harness.MessageSourceTimeContext && msg.Source.SampledAtMs > 0 {
+			if msg.Source == nil {
+				continue
+			}
+			if msg.Source.Kind == harness.MessageSourceCompactionCheckpoint {
+				return 0, false
+			}
+			if msg.Source.Kind == harness.MessageSourceTimeContext && msg.Source.SampledAtMs > 0 {
 				return msg.Source.SampledAtMs, true
 			}
 		}

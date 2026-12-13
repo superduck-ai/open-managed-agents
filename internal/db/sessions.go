@@ -132,30 +132,31 @@ type SessionResourceMemoryStore struct {
 }
 
 type SessionEvent struct {
-	threadStatusMirror bool
-	CrossPostedCopy    bool
-	TargetThreadUUID   string
-	StatusThreadID     string
-	UsageIncrement     *SessionUsageIncrement
-	PayloadBlobUUID    *string
-	ToolUseID          *string
-	TraceParent        *string
-	TraceState         *string
-	WriteID            int64
-	ThreadSeq          int64
-	UUID               string
-	ExternalID         string
-	OrganizationUUID   string
-	WorkspaceUUID      string
-	SessionUUID        string
-	SessionExternalID  string
-	ThreadUUID         *string
-	ThreadExternalID   *string
-	EventType          string
-	Payload            json.RawMessage
-	ProcessedAt        time.Time
-	CreatedAt          time.Time
-	DeletedAt          *time.Time
+	threadStatusMirror     bool
+	CrossPostedCopy        bool
+	TargetThreadUUID       string
+	StatusThreadID         string
+	UsageIncrement         *SessionUsageIncrement
+	HarnessInterruptedText *HarnessInterruptedPreview
+	PayloadBlobUUID        *string
+	ToolUseID              *string
+	TraceParent            *string
+	TraceState             *string
+	WriteID                int64
+	ThreadSeq              int64
+	UUID                   string
+	ExternalID             string
+	OrganizationUUID       string
+	WorkspaceUUID          string
+	SessionUUID            string
+	SessionExternalID      string
+	ThreadUUID             *string
+	ThreadExternalID       *string
+	EventType              string
+	Payload                json.RawMessage
+	ProcessedAt            time.Time
+	CreatedAt              time.Time
+	DeletedAt              *time.Time
 }
 
 // SessionUsageIncrement contains measured counters; nil means unavailable.

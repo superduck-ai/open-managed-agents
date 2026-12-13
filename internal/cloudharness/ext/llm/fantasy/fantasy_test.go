@@ -554,10 +554,43 @@ func TestNormalizeErrorTaxonomyAndRetryAfter(t *testing.T) {
 
 func TestFantasyStreamEmptyRefusalAndInvalidToolArguments(t *testing.T) {
 	emptyModel := &stepTestModel{parts: []fantasysdk.StreamPart{
-		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonStop},
+		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonStop, Usage: fantasysdk.Usage{InputTokens: 10, OutputTokens: 0}},
 	}}
-	if _, err := NewModel(emptyModel, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "hi"}}); llm.CodeOf(err) != llm.CodeEmptyResponse {
-		t.Fatalf("empty stop code = %q, err=%v", llm.CodeOf(err), err)
+	emptyCompleted, err := NewModel(emptyModel, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "hi"}})
+	if err != nil {
+		t.Fatalf("empty stop error = %v, want nil", err)
+	}
+	if emptyCompleted.FinishReason != harness.FinishReasonStop || emptyCompleted.Message.Text != "" || len(emptyCompleted.Message.Reasoning) != 0 || len(emptyCompleted.Message.Calls) != 0 {
+		t.Fatalf("empty stop completed = %+v, want empty stop completion", emptyCompleted)
+	}
+	if emptyCompleted.Usage == nil || emptyCompleted.Usage.InputTokens != 10 {
+		t.Fatalf("empty stop usage = %+v, want input_tokens=10", emptyCompleted.Usage)
+	}
+
+	reasoningOnlyModel := &stepTestModel{parts: []fantasysdk.StreamPart{
+		{Type: fantasysdk.StreamPartTypeReasoningStart, ID: "r0", Delta: "thinking"},
+		{Type: fantasysdk.StreamPartTypeReasoningEnd, ID: "r0"},
+		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonStop, Usage: fantasysdk.Usage{InputTokens: 12, OutputTokens: 4}},
+	}}
+	reasoningCompleted, err := NewModel(reasoningOnlyModel, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "hi"}})
+	if err != nil {
+		t.Fatalf("reasoning-only stop error = %v, want nil", err)
+	}
+	if reasoningCompleted.FinishReason != harness.FinishReasonStop || reasoningCompleted.Message.Text != "" || len(reasoningCompleted.Message.Reasoning) != 1 || reasoningCompleted.Message.Reasoning[0].Text != "thinking" {
+		t.Fatalf("reasoning-only stop completed = %+v", reasoningCompleted)
+	}
+
+	prompt, err := NewModel(emptyModel, nil).WithRoute("openai", "gpt-5").buildPrompt([]harness.Message{
+		harness.UserMessage{Text: "turn 1"},
+		harness.AssistantMessage{},
+		harness.AssistantMessage{Reasoning: []harness.ReasoningBlock{{Text: "claude thought", Provider: "anthropic", Model: "claude-sonnet"}}},
+		harness.UserMessage{Text: "turn 2"},
+	})
+	if err != nil {
+		t.Fatalf("buildPrompt error = %v", err)
+	}
+	if len(prompt) != 2 || prompt[0].Role != fantasysdk.MessageRoleUser || prompt[1].Role != fantasysdk.MessageRoleUser {
+		t.Fatalf("buildPrompt omitted empty assistant messages = %+v, want only 2 user messages", prompt)
 	}
 
 	refusedModel := &stepTestModel{parts: []fantasysdk.StreamPart{

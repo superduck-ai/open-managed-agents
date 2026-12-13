@@ -128,7 +128,7 @@ func (e *Executor) prepareCall(ctx context.Context, exec harness.ToolExecution) 
 		return preparedCall{
 			exec:    resolved,
 			settled: true,
-			outcome: e.finalizeFailure(context.WithoutCancel(ctx), resolved, "Tool call aborted before dispatch.", false),
+			outcome: e.finalizeFailure(context.WithoutCancel(ctx), resolved, harness.ToolAbortedBeforeDispatchText, false),
 		}
 	}
 	if e.validateJSONArgs {

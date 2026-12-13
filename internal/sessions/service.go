@@ -868,6 +868,7 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	attachTraceContext(r, events)
+	h.captureHarnessInterruptPreviews(r.Context(), session, events)
 	var outcomeEvaluations json.RawMessage
 	if outcomesChanged {
 		outcomeEvaluations = normalizedSession.OutcomeEvaluations

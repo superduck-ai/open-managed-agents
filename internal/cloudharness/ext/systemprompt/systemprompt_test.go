@@ -392,3 +392,90 @@ func TestInterpolateRejectsMalformedAndUnknownReferences(t *testing.T) {
 		t.Fatalf("invalid variable registration err = %v, want ErrInvalidTemplate", err)
 	}
 }
+
+func TestPersistRuntimeContextReinjectsAfterOverflowCompactionRetry(t *testing.T) {
+	cwd := "/workspace/v1"
+	pipeline, err := harness.NewExtensionBuilder().
+		Use(New(Config{
+			PersistRuntimeContext: true,
+			Contexts: []harness.PromptContext{
+				{
+					Name:     "cwd",
+					Order:    10,
+					Required: false,
+					Render:   func(context.Context, harness.PromptAssembleInput) (string, error) { return "cwd=" + cwd, nil },
+				},
+			},
+		})).
+		UseModelError("overflow-compact", 10, func(_ context.Context, req harness.ModelErrorRequest, _ harness.ModelErrorNext) (harness.ModelErrorDecision, error) {
+			cwd = "/workspace/v2"
+			return harness.ModelErrorDecision{
+				Action: harness.ModelErrorRetry,
+				History: []harness.Message{
+					harness.UserMessage{
+						Text:   "summary",
+						Source: &harness.UserMessageSource{Kind: harness.MessageSourceCompactionCheckpoint, CompactionID: "cmp-1"},
+					},
+					harness.UserMessage{Text: "turn 2"},
+				},
+				Prompt: req.Prompt,
+			}, nil
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	initialHistory := []harness.Message{
+		harness.UserMessage{Text: "turn 1"},
+		harness.UserMessage{
+			Text: SnapshotHeader + "\n\ncwd=/workspace/v1",
+			Source: &harness.UserMessageSource{
+				Kind:     harness.MessageSourceRuntimeContext,
+				Form:     SnapshotForm,
+				Sections: []harness.ContextSection{{Name: "cwd", Text: "cwd=/workspace/v1"}},
+			},
+		},
+		harness.AssistantMessage{Text: "ack"},
+		harness.UserMessage{Text: "turn 2"},
+	}
+
+	var attempts []harness.ModelRequest
+	var committed harness.ModelStepCommit
+	_, err = pipeline.RunModelStep(t.Context(), harness.ModelStepInput{
+		ThreadID: "t-sys-retry",
+		ModelID:  "model-a",
+		History:  initialHistory,
+	}, harness.ModelStepHooks{
+		Attempt: func(_ context.Context, req harness.ModelRequest) (harness.ModelAttemptResult, error) {
+			attempts = append(attempts, req)
+			if len(attempts) == 1 {
+				return harness.ModelAttemptResult{}, errors.New("prompt is too long")
+			}
+			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "done"}}}, nil
+		},
+		Commit: func(_ context.Context, commit harness.ModelStepCommit) error {
+			committed = commit
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(attempts))
+	}
+	if attempts[1].Prompt.RuntimeReminder != "" || len(attempts[1].Prompt.Contexts) != 0 {
+		t.Fatalf("retry prompt should keep persisted reminder cleared: %+v", attempts[1].Prompt)
+	}
+	if len(attempts[1].History) != 3 {
+		t.Fatalf("retry history len = %d, want 3 (checkpoint + turn 2 + refreshed runtime context)", len(attempts[1].History))
+	}
+	refreshed, ok := attempts[1].History[2].(harness.UserMessage)
+	if !ok || refreshed.Source == nil || refreshed.Source.Kind != harness.MessageSourceRuntimeContext || !strings.Contains(refreshed.Text, "cwd=/workspace/v2") {
+		t.Fatalf("retry refreshed context = %#v, want runtime-context with cwd=/workspace/v2", attempts[1].History[2])
+	}
+	if len(committed.Injected) != 1 || !strings.Contains(committed.Injected[0].Message.Text, "cwd=/workspace/v2") {
+		t.Fatalf("committed injected = %+v, want 1 refreshed runtime-context", committed.Injected)
+	}
+}

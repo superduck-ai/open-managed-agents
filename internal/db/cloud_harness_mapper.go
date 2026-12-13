@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
 
 //go:generate go tool sqlmapgen -dir $PWD -mapper CloudHarnessMapper -sql ./cloud_harness_mapper.xml -out ./cloud_harness_mapper.sqlmap.gen.go -dialect postgres
@@ -16,6 +18,12 @@ type HarnessLLMRetryState struct {
 	PolicyKey  string `json:"policy_key"`
 	RetryID    string `json:"retry_id"`
 	Retry      int    `json:"retry"`
+}
+
+type HarnessContinuationMessage struct {
+	ID     string                     `json:"id"`
+	Text   string                     `json:"text"`
+	Source *harness.UserMessageSource `json:"source,omitempty"`
 }
 
 type HarnessTraceAnchor struct {
@@ -60,6 +68,34 @@ type harnessTurnRow struct {
 	TurnStartedAt       int64   `db:"turn_started_at"`
 	SegmentStartedAt    int64   `db:"segment_started_at"`
 	LLMRetryRaw         *string `db:"llm_retry"`
+	TurnContinuations   int     `db:"turn_continuations"`
+	ContinueMessagesRaw *string `db:"continue_messages"`
+}
+
+func (r harnessTurnRow) canContinueTurn() bool {
+	return r.TurnContinuations < HarnessMaxTurnContinuations
+}
+
+func (r harnessTurnRow) continueMessages(task HarnessTask) []HarnessContinuationMessage {
+	if task.Kind != HarnessTurnContinueTask {
+		return nil
+	}
+	messages, err := r.decodeContinueMessages()
+	if err != nil {
+		return nil
+	}
+	return messages
+}
+
+func (r harnessTurnRow) decodeContinueMessages() ([]HarnessContinuationMessage, error) {
+	if r.ContinueMessagesRaw == nil || *r.ContinueMessagesRaw == "" {
+		return nil, nil
+	}
+	var messages []HarnessContinuationMessage
+	if err := json.Unmarshal([]byte(*r.ContinueMessagesRaw), &messages); err != nil {
+		return nil, err
+	}
+	return messages, nil
 }
 
 func (r harnessTurnRow) llmRetry(task HarnessTask) *HarnessLLMRetryState {
@@ -148,6 +184,7 @@ type harnessToolRow struct {
 	Failed                     bool       `db:"result_failed"`
 	SubagentThreadUUID         *string    `db:"subagent_thread_uuid"`
 	Pool                       string     `db:"pool"`
+	ConcurrencySafe            bool       `db:"concurrency_safe"`
 	DispatchState              string     `db:"dispatch_state"`
 	DispatchAttempt            int        `db:"dispatch_attempt"`
 	SandboxProvisionGeneration int64      `db:"sandbox_provision_generation"`
@@ -177,6 +214,7 @@ type harnessToolInsertParams struct {
 	Arguments         string
 	ApprovalRequired  bool
 	Pool              string
+	ConcurrencySafe   bool
 	DispatchState     string
 }
 
@@ -273,6 +311,13 @@ type harnessCompactionContinueParams struct {
 	TaskUUID string
 }
 
+type harnessTurnContinueParams struct {
+	Lease        HarnessTurnLease
+	TaskUUID     string
+	MessagesJSON string
+	HitMaxTokens bool
+}
+
 type harnessToolEventScopeRow struct {
 	SessionUUID           string `db:"session_uuid"`
 	SessionExternalID     string `db:"session_external_id"`
@@ -299,7 +344,8 @@ type CloudHarnessMapper interface {
 	FindToolEventScope(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID, threadID string) (harnessToolEventScopeRow, bool, error)
 	ListDispatchableToolExecutions(ctx context.Context, limit int) ([]harnessToolExecutionRow, error)
 	FindToolExecution(ctx context.Context, ref HarnessTurnRef, toolUUID string) (harnessToolExecutionRow, bool, error)
-	QueueBatchToolExecutions(ctx context.Context, ref HarnessTurnRef, toolUUID string) (int64, error)
+	StageBatchToolExecutions(ctx context.Context, ref HarnessTurnRef, toolUUID string) (int64, error)
+	PromoteStagedToolExecution(ctx context.Context, ref HarnessTurnRef, toolUUID string) (int64, error)
 	MarkToolExecutionPublished(ctx context.Context, ref HarnessTurnRef, toolUUID string, dispatchAttempt int) error
 	MarkToolExecutionDispatched(ctx context.Context, ref HarnessTurnRef, toolUUID string, dispatchAttempt int, sandboxCallUUID string) (int64, error)
 	CancelTurnToolExecutions(ctx context.Context, ref HarnessTurnRef) error
@@ -330,5 +376,6 @@ type CloudHarnessMapper interface {
 	MarkCompactAfterTools(ctx context.Context, params harnessCompactionMarkParams) (int64, error)
 	StartCompaction(ctx context.Context, params harnessStartCompactionParams) (int64, error)
 	AdvanceCompactionContinue(ctx context.Context, params harnessCompactionContinueParams) (int64, error)
+	AdvanceTurnContinue(ctx context.Context, params harnessTurnContinueParams) (int64, error)
 	DeleteToolCalls(ctx context.Context, scope harnessConversationScope) error
 }

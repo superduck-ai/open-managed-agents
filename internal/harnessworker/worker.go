@@ -264,12 +264,13 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 		threadUUID:   claim.Lease.Ref.EffectiveThreadUUID(),
 		turnUUID:     claim.Lease.Ref.UUID,
 		rootTurnUUID: claim.RootTurnUUID(),
+		workerEpoch:  claim.Lease.Epoch,
 	}
 	var runErr, heartbeatErr error
 	if !watcher.bind(target, cancel) {
 		done := make(chan error, 1)
 		go w.heartbeat(runCtx, cancel, claim.Lease, message, done)
-		runErr = w.executeWork(runCtx, claim, token, input)
+		runErr = w.executeWork(withControlWatcher(runCtx, watcher), claim, token, input)
 		cancel()
 		heartbeatErr = <-done
 	}
@@ -318,6 +319,13 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 		return &task, nil
 	}
 	if state == "running" {
+		if errors.Is(runErr, cloudharness.ErrStepRejected) {
+			if acked, settleErr := w.settleRejectedRunning(ctx, claim, message, runErr); acked {
+				return nil, settleErr
+			} else if settleErr != nil {
+				runErr = errors.Join(runErr, settleErr)
+			}
+		}
 		err = w.database.ReleaseHarnessTurn(ctx, lease)
 	}
 	var deferred *llmretry.DeferredRetryError
@@ -325,6 +333,39 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 		return nil, redeliverWithDelay(message, deferred.Delay, runErr, err)
 	}
 	return nil, redeliver(message, runErr, err)
+}
+
+func (w *Worker) settleRejectedRunning(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, runErr error) (bool, error) {
+	rejectErr := w.settleRejectedStep(ctx, claim, stepRejectReason(runErr))
+	if rejectErr == nil {
+		w.emitSettledTurnSpan(ctx, claim, "blocked", agentspans.StatusOK, "")
+		return true, w.acknowledge(ctx, message, claim.Lease.Ref, "completed")
+	}
+	if errors.Is(rejectErr, db.ErrWorkerEpochMismatch) {
+		return true, w.acknowledge(ctx, message, claim.Lease.Ref, db.HarnessInterrupted)
+	}
+	return false, rejectErr
+}
+
+func (w *Worker) settleRejectedStep(ctx context.Context, claim db.HarnessTurnClaim, reason string) error {
+	if settler, ok := w.turnStarter.(stepRejectionSettler); ok {
+		return settler.RejectHarnessStep(ctx, claim, reason)
+	}
+	if w.database == nil {
+		return db.ErrInvalidState
+	}
+	_, err := w.database.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, db.HarnessModelRejected, nil, &db.HarnessModelCompletion{
+		RejectReason: reason,
+	})
+	return err
+}
+
+func stepRejectReason(err error) string {
+	var rejected *cloudharness.StepRejectedError
+	if errors.As(err, &rejected) {
+		return rejected.Reason
+	}
+	return ""
 }
 
 func (w *Worker) emitCompletedCompactionTurnSpan(ctx context.Context, claim db.HarnessTurnClaim) {

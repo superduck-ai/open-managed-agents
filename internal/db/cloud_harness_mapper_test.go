@@ -97,6 +97,7 @@ func TestHarnessToolCheckpointBindings(t *testing.T) {
 		Arguments:         `{"file_path":"/tmp/a"}`,
 		ApprovalRequired:  true,
 		Pool:              "sandbox",
+		ConcurrencySafe:   true,
 		DispatchState:     HarnessToolDispatchPendingApproval,
 	}
 	assertMapperBuilderContract(t, mapperBuilderContract{
@@ -107,10 +108,10 @@ func TestHarnessToolCheckpointBindings(t *testing.T) {
 			"params.ToolUUID", "params.Key.Scope.SessionUUID", "params.Key.UUID",
 			"params.ExecutionTurnUUID", "params.TurnUUID",
 			"params.MessageID", "params.CallIndex", "params.CallID", "params.Name", "params.Arguments",
-			"params.ApprovalRequired", "params.Pool", "params.DispatchState",
+			"params.ApprovalRequired", "params.Pool", "params.ConcurrencySafe", "params.DispatchState",
 		},
 		wantSensitiveArgumentNames: []string{"params.Arguments"},
-		wantSQLFragments:           []string{"INSERT INTO harness_tool_calls", "VALUES (", "approval_required", "pool", "dispatch_state"},
+		wantSQLFragments:           []string{"INSERT INTO harness_tool_calls", "VALUES (", "approval_required", "pool", "concurrency_safe", "dispatch_state"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperListToolBatchStatement,
@@ -357,12 +358,20 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 		wantSQLFragments:  []string{"tc.uuid = $4", "s.organization_uuid = $5", "s.workspace_uuid = $6"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement:         cloudHarnessMapperQueueBatchToolExecutionsStatement,
-		bound:             buildCloudHarnessMapperQueueBatchToolExecutions(yourbatis.DialectPostgres, ref, "tool"),
-		wantID:            "CloudHarnessMapper.QueueBatchToolExecutions",
+		statement:         cloudHarnessMapperStageBatchToolExecutionsStatement,
+		bound:             buildCloudHarnessMapperStageBatchToolExecutions(yourbatis.DialectPostgres, ref, "tool"),
+		wantID:            "CloudHarnessMapper.StageBatchToolExecutions",
 		wantKind:          yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID"},
-		wantSQLFragments:  []string{"SET dispatch_state = 'queued', published_at = NULL", "tc.dispatch_state = 'pending_approval'", "tc.decision <> 'deny'"},
+		wantSQLFragments:  []string{"SET dispatch_state = 'staged', published_at = NULL", "tc.dispatch_state = 'pending_approval'", "tc.decision <> 'deny'"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperPromoteStagedToolExecutionStatement,
+		bound:             buildCloudHarnessMapperPromoteStagedToolExecution(yourbatis.DialectPostgres, ref, "tool"),
+		wantID:            "CloudHarnessMapper.PromoteStagedToolExecution",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID"},
+		wantSQLFragments:  []string{"SET dispatch_state = 'queued', published_at = NULL", "dispatch_state = 'staged'", "decision <> 'deny'"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         cloudHarnessMapperMarkToolExecutionPublishedStatement,
@@ -386,7 +395,7 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 		wantID:            "CloudHarnessMapper.CancelTurnToolExecutions",
 		wantKind:          yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},
-		wantSQLFragments:  []string{"SET dispatch_state = 'cancelled'", "dispatch_state IN ('pending_approval', 'queued', 'waiting_sandbox', 'dispatched')"},
+		wantSQLFragments:  []string{"SET dispatch_state = 'cancelled'", "dispatch_state IN ('pending_approval', 'staged', 'queued', 'waiting_sandbox', 'dispatched')"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperAdvanceRunningToolsStatement,
@@ -436,5 +445,19 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 		wantKind:          yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"params.RetryJSON", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
 		wantSQLFragments:  []string{"'state', 'pending'", "'lease_until', NULL", "'llm_retry', CAST($1 AS jsonb)"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperAdvanceTurnContinueStatement,
+		bound: buildCloudHarnessMapperAdvanceTurnContinue(yourbatis.DialectPostgres, harnessTurnContinueParams{
+			Lease:        lease,
+			TaskUUID:     "task-cont",
+			MessagesJSON: `[{"id":"goal:1","text":"check deliverables"}]`,
+			HitMaxTokens: true,
+		}),
+		wantID:                     "CloudHarnessMapper.AdvanceTurnContinue",
+		wantKind:                   yourbatis.StatementUpdate,
+		wantArgumentNames:          []string{"params.TaskUUID", "params.MessagesJSON", "params.HitMaxTokens", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSensitiveArgumentNames: []string{"params.MessagesJSON"},
+		wantSQLFragments:           []string{"'task_kind', 'turn_continue'", "'continue_messages', CAST($2 AS jsonb)", "'turn_continuations'", "'hit_max_tokens'", "'step_number'"},
 	})
 }

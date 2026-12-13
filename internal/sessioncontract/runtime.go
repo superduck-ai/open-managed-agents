@@ -43,6 +43,15 @@ func HarnessToolPool(name string) string {
 	}
 }
 
+func HarnessToolConcurrencySafe(name string) bool {
+	switch strings.ToLower(name) {
+	case "read", "grep", "glob":
+		return true
+	default:
+		return false
+	}
+}
+
 type HarnessToolMedia struct {
 	MediaType        string `json:"media_type"`
 	Data             string `json:"data,omitempty"`

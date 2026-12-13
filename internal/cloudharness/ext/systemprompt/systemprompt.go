@@ -102,6 +102,7 @@ func (e extension) Register(b *harness.ExtensionBuilder) error {
 			priority = defaultSnapshotPriority
 		}
 		b.UsePreStep(e.Name()+"-runtime-context", priority, persistRuntimeContextMiddleware)
+		b.UseRetryContext(e.Name()+"-runtime-context", priority, retryRuntimeContextMiddleware)
 	}
 	return nil
 }
@@ -129,31 +130,62 @@ func persistRuntimeContextMiddleware(ctx context.Context, req harness.PreStepReq
 	if err != nil || decision.Reject || ctx.Err() != nil {
 		return decision, err
 	}
-	prompt := decision.Prompt
-	if req.RefreshContexts != nil {
-		refreshed, refreshErr := req.RefreshContexts(ctx, prompt)
+	prompt, injected, err := projectRuntimeContextSnapshot(ctx, decision.Prompt, req.RefreshContexts, decision.Inputs, decision.History)
+	if err != nil {
+		return harness.PreStepDecision{}, err
+	}
+	decision.Prompt = prompt
+	if injected != nil {
+		decision.InjectedMessages = append(slices.Clone(decision.InjectedMessages), *injected)
+	}
+	return decision, nil
+}
+
+func retryRuntimeContextMiddleware(ctx context.Context, req harness.RetryContextRequest, next harness.RetryContextNext) (harness.RetryContextDecision, error) {
+	decision, err := next(ctx, req)
+	if err != nil || ctx.Err() != nil {
+		return decision, err
+	}
+	prompt, injected, err := projectRuntimeContextSnapshot(ctx, decision.Prompt, req.RefreshContexts, req.Inputs, req.History)
+	if err != nil {
+		return harness.RetryContextDecision{}, err
+	}
+	decision.Prompt = prompt
+	if injected != nil {
+		decision.InjectedMessages = append(slices.Clone(decision.InjectedMessages), *injected)
+	}
+	return decision, nil
+}
+
+func projectRuntimeContextSnapshot(
+	ctx context.Context,
+	prompt harness.AssembledPrompt,
+	refresh harness.PromptContextRefreshFunc,
+	inputs []harness.StepInput,
+	history []harness.Message,
+) (harness.AssembledPrompt, *harness.InjectedMessage, error) {
+	if refresh != nil {
+		refreshed, refreshErr := refresh(ctx, prompt)
 		if refreshErr != nil {
-			return harness.PreStepDecision{}, refreshErr
+			return harness.AssembledPrompt{}, nil, refreshErr
 		}
 		prompt = refreshed
 	}
 	body, sections := FormatContextSnapshot(prompt.Contexts)
-	prompt.Contexts = nil
-	prompt.RuntimeReminder = ""
-	decision.Prompt = prompt
-	previous, found := latestRuntimeContextSections(decision.History)
+	prompt = prompt.ClearPersistedContexts()
+	previous, found := latestRuntimeContextSections(history)
 	update := false
 	if len(sections) == 0 {
 		if !found || len(previous) == 0 {
-			return decision, nil
+			return prompt, nil, nil
 		}
 		body = SnapshotClearedNotice
 		update = true
 	} else if found && contextSectionsEqual(previous, sections) {
-		return decision, nil
+		return prompt, nil, nil
 	}
 	injected := harness.InjectedMessage{
-		ID: snapshotMessageID(decision.Inputs, decision.History, body),
+		ID: snapshotMessageID(inputs, history, body),
 		Message: harness.UserMessage{
 			Text: body,
 			Source: &harness.UserMessageSource{
@@ -164,6 +196,5 @@ func persistRuntimeContextMiddleware(ctx context.Context, req harness.PreStepReq
 			},
 		},
 	}
-	decision.InjectedMessages = append(slices.Clone(decision.InjectedMessages), injected)
-	return decision, nil
+	return prompt, &injected, nil
 }

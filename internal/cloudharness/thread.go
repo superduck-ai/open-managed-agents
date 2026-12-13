@@ -248,15 +248,19 @@ func interruptedToolResults(pending Work) []Message {
 		results := slices.Clone(work.Results)
 		for _, call := range work.Calls {
 			if !hasResult(results, call.ID) {
-				results = append(results, ToolResult{CallID: call.ID, Text: "The user interrupted this call.", Failed: true})
+				results = append(results, ToolResult{CallID: call.ID, Text: ToolAbortedBeforeDispatchText, Failed: true})
 			}
 		}
 		return orderedResults(work.Calls, results)
 	case ToolWork:
 		results := slices.Clone(work.Received)
+		text := ToolAbortedBeforeDispatchText
+		if work.Dispatched {
+			text = ToolOutcomeUnknownText
+		}
 		for _, call := range work.Calls {
 			if !hasResult(results, call.ID) {
-				results = append(results, ToolResult{CallID: call.ID, Text: "The user interrupted this call.", Failed: true})
+				results = append(results, ToolResult{CallID: call.ID, Text: text, Failed: true})
 			}
 		}
 		return orderedResults(work.Calls, results)

@@ -104,10 +104,10 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 	if subject != wantTurnSubject {
 		t.Fatalf("turn subject = %q, want %q", subject, wantTurnSubject)
 	}
-	steps, count, err := (&Worker{}).modelInputs(ctx, db.HarnessTurnClaim{InputEventUUID: ref.UUID}, text)
-	if err != nil || text.Kind != userInputKind || text.Turn.ThreadUUID != ref.SessionUUID || count != 0 || len(steps) != 1 || steps[0].DedupID != ref.UUID ||
+	steps, err := (&Worker{}).modelInputs(ctx, db.HarnessTurnClaim{InputEventUUID: ref.UUID}, text)
+	if err != nil || text.Kind != userInputKind || text.Turn.ThreadUUID != ref.SessionUUID || len(steps) != 1 || steps[0].DedupID != ref.UUID ||
 		steps[0].Message.GroupID != input.GroupID || !reflect.DeepEqual(steps[0].Message.Content, input.Content) || string(steps[0].Message.Metadata) != string(input.Metadata) {
-		t.Fatalf("user delivery kind = %q, tool count = %d, steps = %+v, error = %v", text.Kind, count, steps, err)
+		t.Fatalf("user delivery kind = %q, steps = %+v, error = %v", text.Kind, steps, err)
 	}
 
 	subThread := uuid.NewString()

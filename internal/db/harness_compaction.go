@@ -74,6 +74,9 @@ func appendToolBatchResultsTx(ctx context.Context, executor yourbatis.Executor, 
 }
 
 func finishToolBatchTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, lease HarnessTurnLease, row harnessTurnRow, batch []harnessToolRow, fallbackToolUUID string) error {
+	if _, err := promoteToolBatchFrontierTx(ctx, mapper, lease.Ref, batch, HarnessMaxParallelToolCalls); err != nil {
+		return err
+	}
 	nextTaskUUID, nextToolUUID, nextKind, nextState := nextBatchTask(batch, fallbackToolUUID)
 	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
 		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(lease.Ref), row.UUID, batch); err != nil {
@@ -108,7 +111,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 			return stored, mapper.RevokeModelLease(ctx, lease)
 		}
 		if row.isChild() {
-			extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, nil)
+			extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, phase, nil)
 			return append(stored, extra...), err
 		}
 		if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: "failed"})); err != nil {
@@ -157,7 +160,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 	}
 	if row.isChild() {
 		report := &HarnessModelCompletion{Message: harness.AssistantMessage{Text: row.CompactionReport}}
-		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, report)
+		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, HarnessModelEnd, report)
 		return append(stored, extra...), err
 	}
 	if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: "completed"})); err != nil {

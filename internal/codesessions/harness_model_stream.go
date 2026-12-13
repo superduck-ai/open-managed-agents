@@ -62,6 +62,7 @@ type HarnessModelFinal struct {
 	Reasoning           []harness.ReasoningBlock `json:"reasoning,omitempty"`
 	Calls               []harness.ToolCall       `json:"calls,omitempty"`
 	InjectedMessages    []HarnessInjectedMessage `json:"injected_messages,omitempty"`
+	ContinueMessages    []HarnessInjectedMessage `json:"continue_messages,omitempty"`
 	Next                HarnessModelNext         `json:"next,omitempty"`
 	Compact             bool                     `json:"compact,omitempty"`
 	HitMaxTokens        bool                     `json:"hit_max_tokens,omitempty"`
@@ -122,13 +123,10 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		harnessPublicErrorType:     f.PublicErrorType,
 	}
 	if len(f.InjectedMessages) > 0 {
-		result.harnessInjectedMessages = make([]harness.MessageWithID, 0, len(f.InjectedMessages))
-		for _, injected := range f.InjectedMessages {
-			result.harnessInjectedMessages = append(result.harnessInjectedMessages, harness.MessageWithID{
-				ID:      injected.ID,
-				Message: harness.UserMessage{Text: injected.Text, Source: injected.Source},
-			})
-		}
+		result.harnessInjectedMessages = toHarnessMessagesWithID(f.InjectedMessages)
+	}
+	if len(f.ContinueMessages) > 0 {
+		result.harnessContinueMessages = toHarnessMessagesWithID(f.ContinueMessages)
 	}
 	if len(f.Calls) > 0 {
 		result.ToolUseIDs = make([]string, 0, len(f.Calls))
@@ -148,4 +146,15 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		result.Messages = append(result.Messages, message)
 	}
 	return result
+}
+
+func toHarnessMessagesWithID(items []HarnessInjectedMessage) []harness.MessageWithID {
+	out := make([]harness.MessageWithID, 0, len(items))
+	for _, item := range items {
+		out = append(out, harness.MessageWithID{
+			ID:      item.ID,
+			Message: harness.UserMessage{Text: item.Text, Source: item.Source},
+		})
+	}
+	return out
 }

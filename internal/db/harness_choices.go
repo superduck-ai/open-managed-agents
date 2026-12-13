@@ -297,13 +297,16 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 }
 
 func resumeResolvedHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, ref HarnessTurnRef, row harnessTurnRow, batch []harnessToolRow, eventUUID string) error {
-	if _, err := mapper.QueueBatchToolExecutions(ctx, ref, batch[0].UUID); err != nil {
+	if _, err := mapper.StageBatchToolExecutions(ctx, ref, batch[0].UUID); err != nil {
 		return err
 	}
 	for index := range batch {
 		if batch[index].Result == nil && batch[index].Pool != "" && batch[index].DispatchState == HarnessToolDispatchPendingApproval && batch[index].Decision != "deny" {
-			batch[index].DispatchState = HarnessToolDispatchQueued
+			batch[index].DispatchState = HarnessToolDispatchStaged
 		}
+	}
+	if _, err := promoteToolBatchFrontierTx(ctx, mapper, ref, batch, HarnessMaxParallelToolCalls); err != nil {
+		return err
 	}
 	nextTaskUUID, nextToolUUID, nextKind, _ := nextBatchTask(batch, batch[len(batch)-1].UUID)
 	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {

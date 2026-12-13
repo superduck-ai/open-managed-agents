@@ -100,3 +100,25 @@ func queueSessionInputChanges(ctx context.Context, session db.Session, changes d
 	}
 	return nil
 }
+
+func (h *Handler) captureHarnessInterruptPreviews(ctx context.Context, session db.Session, events []db.SessionEvent) {
+	if h.codeSessions == nil || session.ExecutionRuntime != sessioncontract.CloudHarnessRuntime || session.Status != "running" {
+		return
+	}
+	for i := range events {
+		if events[i].EventType != "user.interrupt" {
+			continue
+		}
+		threadUUID := session.UUID
+		if events[i].ThreadExternalID != nil {
+			thread, err := h.db.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, *events[i].ThreadExternalID)
+			if err != nil {
+				continue
+			}
+			if thread.ParentThreadUUID != nil {
+				threadUUID = thread.UUID
+			}
+		}
+		events[i].HarnessInterruptedText = h.codeSessions.CaptureHarnessInterruptPreview(ctx, session, threadUUID)
+	}
+}

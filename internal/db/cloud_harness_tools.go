@@ -18,8 +18,9 @@ const (
 	HarnessSubagentTask           = "subagent"
 	HarnessCompactionTask         = "compaction"
 	HarnessCompactionContinueTask = "compaction_continue"
-	HarnessMaxToolCalls           = 16
+	HarnessTurnContinueTask       = "turn_continue"
 	HarnessMaxCompactions         = 3
+	HarnessMaxTurnContinuations   = 8
 	HarnessWaitingChoice          = "waiting_choice"
 	HarnessWaitingTool            = "waiting_tool"
 	HarnessWaitingSubagent        = "waiting_subagent"
@@ -97,6 +98,7 @@ type HarnessTool struct {
 	Failed             bool
 	SubagentThreadUUID *string
 	Pool               string
+	ConcurrencySafe    bool
 	DispatchState      string
 	DispatchedAt       *time.Time
 	CreatedAt          time.Time
@@ -138,6 +140,7 @@ func (r harnessToolRow) tool() HarnessTool {
 		Failed:             r.Failed,
 		SubagentThreadUUID: r.SubagentThreadUUID,
 		Pool:               r.Pool,
+		ConcurrencySafe:    r.ConcurrencySafe,
 		DispatchState:      r.DispatchState,
 		DispatchedAt:       r.DispatchedAt,
 		CreatedAt:          r.CreatedAt,
@@ -167,7 +170,10 @@ func nextBatchTask(batch []harnessToolRow, fallbackToolUUID string) (taskUUID, t
 			continue
 		}
 		if !item.isAsyncExecute() {
-			return item.UUID, item.UUID, HarnessToolTask, "pending"
+			if item.Decision == "deny" || asyncTool == nil {
+				return item.UUID, item.UUID, HarnessToolTask, "pending"
+			}
+			return asyncTool.UUID, asyncTool.UUID, HarnessToolTask, "pending"
 		}
 		if asyncTool == nil {
 			asyncTool = item

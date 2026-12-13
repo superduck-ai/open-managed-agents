@@ -18,14 +18,19 @@ func TestHarnessMCPCatalogAndWorkerLeaseLifecyclePostgres(t *testing.T) {
 
 	turnUUID := ref.UUID
 	err := store.UpsertHarnessMCPCatalog(ctx, HarnessMCPCatalog{
-		SessionUUID:         ref.SessionUUID,
-		ThreadUUID:          ref.EffectiveThreadUUID(),
-		ServerName:          "github",
-		ServerPrefix:        "github",
-		ServerURL:           "https://mcp.github.example/v1",
-		ConfigSHA256:        "cfg-sha-1",
-		Status:              HarnessMCPCatalogReady,
-		Tools:               []HarnessMCPCatalogTool{{Name: "mcp__github__list_issues", RemoteName: "list_issues", Description: "List", InputSchema: json.RawMessage(`{"type":"object"}`), ReadOnly: true}},
+		SessionUUID:  ref.SessionUUID,
+		ThreadUUID:   ref.EffectiveThreadUUID(),
+		ServerName:   "github",
+		ServerPrefix: "github",
+		ServerURL:    "https://mcp.github.example/v1",
+		ConfigSHA256: "cfg-sha-1",
+		Status:       HarnessMCPCatalogReady,
+		Tools: []HarnessMCPCatalogTool{
+			{Name: "mcp__github__list_issues", RemoteName: "list_issues", Description: "List", InputSchema: json.RawMessage(`{"type":"object"}`), ReadOnly: true},
+			{Name: "mcp__github__create_issue", RemoteName: "create_issue", Description: "Create", InputSchema: json.RawMessage(`{"type":"object"}`), ReadOnly: true},
+			{Name: "mcp__github__close_issue", RemoteName: "close_issue", Description: "Close", InputSchema: json.RawMessage(`{"type":"object"}`), ReadOnly: true},
+			{Name: "mcp__github__reopen_issue", RemoteName: "reopen_issue", Description: "Reopen", InputSchema: json.RawMessage(`{"type":"object"}`), ReadOnly: true},
+		},
 		Instructions:        "Use repo owner/name format.",
 		LastAttemptTurnUUID: &turnUUID,
 	})
@@ -33,7 +38,7 @@ func TestHarnessMCPCatalogAndWorkerLeaseLifecyclePostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	cats, err := store.ListHarnessMCPCatalogs(ctx, ref.SessionUUID, ref.EffectiveThreadUUID())
-	if err != nil || len(cats) != 1 || cats[0].Status != HarnessMCPCatalogReady || len(cats[0].Tools) != 1 || !cats[0].Tools[0].ReadOnly || cats[0].Instructions != "Use repo owner/name format." {
+	if err != nil || len(cats) != 1 || cats[0].Status != HarnessMCPCatalogReady || len(cats[0].Tools) != 4 || !cats[0].Tools[0].ReadOnly || cats[0].Instructions != "Use repo owner/name format." {
 		t.Fatalf("ListHarnessMCPCatalogs = (%+v, %v)", cats, err)
 	}
 

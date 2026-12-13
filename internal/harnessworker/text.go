@@ -13,11 +13,10 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
-	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) error {
-	inputs, toolCount, err := w.modelInputs(ctx, claim, delivery)
+	inputs, err := w.modelInputs(ctx, claim, delivery)
 	if err != nil {
 		return err
 	}
@@ -38,18 +37,11 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
-	var toolStep *cloudharness.ToolStep
-	var available []cloudharness.ToolSchema
-	var mcpInstructions []sessioncontract.HarnessMCPServerInstruction
-	mcpResolved := false
-	if toolCount < db.HarnessMaxToolCalls {
-		toolStep, mcpInstructions, err = w.buildToolStep(ctx, pipeline, session, claim, token)
-		if err != nil {
-			return err
-		}
-		available = toolStep.Schemas()
-		mcpResolved = true
+	toolStep, mcpInstructions, err := w.buildToolStep(ctx, pipeline, session, claim, token)
+	if err != nil {
+		return err
 	}
+	available := toolStep.Schemas()
 	conversation := w.database.HarnessConversation(claim.Lease)
 	threadID := inputs[0].Message.GroupID
 	loaded, err := w.loadThreadHistory(ctx, conversation, claim, threadID)
@@ -90,7 +82,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		summaryStore:    conversation,
 		offloadStore:    stateStore,
 		loadedSeqs:      loaded.MessageSeqs,
-		mcpResolved:     mcpResolved,
+		mcpResolved:     true,
 		mcpInstructions: mcpInstructions,
 	})
 	_, committed, err := w.runModelStep(stepCtx, modelStepRequest{
@@ -114,7 +106,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	return nil
 }
 
-func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, delivery deliveryEnvelope) ([]cloudharness.StepInput, int, error) {
+func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, delivery deliveryEnvelope) ([]cloudharness.StepInput, error) {
 	threadID := claim.Lease.Ref.EffectiveThreadUUID()
 	if claim.Task.Kind == db.HarnessCompactionContinueTask {
 		var prompt string
@@ -125,11 +117,7 @@ func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, del
 			prompt, err = w.database.HarnessOriginalUserPrompt(ctx, claim.Lease)
 		}
 		if err != nil {
-			return nil, 0, err
-		}
-		toolCount, err := w.database.HarnessExecutionToolCount(ctx, claim.Lease)
-		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		return []cloudharness.StepInput{{
 			Message: cloudharness.InputMessage{
@@ -137,17 +125,38 @@ func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, del
 				Content: cloudharness.UserMessage{Text: cloudharness.CompactionContinuationPrompt(prompt)},
 			},
 			DedupID: claim.Task.UUID + ":continue",
-		}}, toolCount, nil
+		}}, nil
+	}
+	if claim.Task.Kind == db.HarnessTurnContinueTask {
+		if len(claim.ContinueMessages) == 0 {
+			return nil, errors.New("harness turn continuation messages are missing")
+		}
+		inputs := make([]cloudharness.StepInput, 0, len(claim.ContinueMessages))
+		for index, item := range claim.ContinueMessages {
+			dedupID := item.ID
+			if dedupID == "" {
+				dedupID = fmt.Sprintf("%s:turn-continue:%d", claim.Task.UUID, index)
+			}
+			inputs = append(inputs, cloudharness.StepInput{
+				Message: cloudharness.InputMessage{
+					GroupID:   cloudharness.ThreadID(threadID),
+					Content:   cloudharness.UserMessage{Text: item.Text, Source: item.Source},
+					Synthetic: true,
+				},
+				DedupID: dedupID,
+			})
+		}
+		return inputs, nil
 	}
 	if claim.Task.Kind == db.HarnessModelTask {
 		continuation, err := w.loadContinuation(ctx, claim.Task)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
-		return continuation.stepInputs(threadID), continuation.ToolCount, nil
+		return continuation.stepInputs(threadID), nil
 	}
 	input, err := w.loadTurnStepInput(ctx, claim, delivery)
-	return []cloudharness.StepInput{input}, 0, err
+	return []cloudharness.StepInput{input}, err
 }
 
 const (

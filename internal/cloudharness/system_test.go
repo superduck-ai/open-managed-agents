@@ -36,11 +36,13 @@ func (f observerFunc) OnEvent(threadID ThreadID, event AgentEvent) {
 
 func TestRunModelStepStopsWhenCommitFails(t *testing.T) {
 	commitErr := errors.New("lease revoked")
-	stopCalled := false
+	continueCalled := false
+	var committedContinue []InjectedMessage
 	pipeline, err := NewExtensionBuilder().
 		UseTurnStopping("verify", 10, func(context.Context, TurnStoppingInput) (TurnStoppingDecision, error) {
-			stopCalled = true
-			return TurnStoppingDecision{}, nil
+			return TurnStoppingDecision{
+				ContinueMessages: []InjectedMessage{{ID: "cont-1", Message: UserMessage{Text: "keep going"}}},
+			}, nil
 		}).
 		Build()
 	if err != nil {
@@ -54,12 +56,17 @@ func TestRunModelStepStopsWhenCommitFails(t *testing.T) {
 		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
 			return ModelAttemptResult{Completed: ModelCompleted{Message: AssistantMessage{Text: "done"}}}, nil
 		},
-		Commit: func(context.Context, ModelStepCommit) error {
+		Commit: func(_ context.Context, commit ModelStepCommit) error {
+			committedContinue = commit.ContinueMessages
 			return commitErr
 		},
+		OnContinue: func(context.Context, []InjectedMessage) error {
+			continueCalled = true
+			return nil
+		},
 	})
-	if !errors.Is(err, commitErr) || stopCalled {
-		t.Fatalf("err=%v stopCalled=%t, want commitErr and stopCalled=false", err, stopCalled)
+	if !errors.Is(err, commitErr) || continueCalled || len(committedContinue) != 1 || committedContinue[0].ID != "cont-1" {
+		t.Fatalf("err=%v continueCalled=%t committedContinue=%+v, want commitErr, continueCalled=false, and [cont-1]", err, continueCalled, committedContinue)
 	}
 }
 

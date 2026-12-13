@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,6 +293,131 @@ func TestHarnessInterruptMidMultiToolBatchPostgres(t *testing.T) {
 	}
 }
 
+func TestHarnessInterruptToolRecoveryStatesPostgres(t *testing.T) {
+	t.Run("mixed batch distinguishes completed dispatched and undispatched in history and public events", func(t *testing.T) {
+		ctx, _, store, parent := newHarnessControlTurn(t)
+		ref := parent.Lease.Ref
+		doneCall := harness.ToolCall{ID: "toolu_done", Name: "Read", Arguments: `{"file_path":"/tmp/done"}`}
+		dispatchedCall := harness.ToolCall{ID: "toolu_dispatched", Name: "Write", Arguments: `{"file_path":"/tmp/out"}`}
+		queuedCall := harness.ToolCall{ID: "toolu_queued", Name: "Bash", Arguments: `{"command":"echo hi"}`}
+		if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelStart, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+			UserText: "Run three tools",
+			Message:  harness.AssistantMessage{Calls: []harness.ToolCall{doneCall, dispatchedCall, queuedCall}},
+			Pending:  harness.ToolWork{Calls: []harness.ToolCall{doneCall, dispatchedCall, queuedCall}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		doneClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+		if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, doneClaim.Lease, doneClaim.Task.UUID, sessioncontract.HarnessToolResult{Text: "done-ok"}, nil); err != nil {
+			t.Fatal(err)
+		}
+		dispatchedClaim := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+		if _, err := store.DispatchHarnessSandboxToolCall(ctx, ref, dispatchedClaim.Task.UUID, 0, SandboxToolCallSubmission{
+			Scope: SandboxToolCallScope{
+				OrganizationUUID: ref.OrganizationUUID,
+				WorkspaceUUID:    ref.WorkspaceUUID,
+				CodeSessionID:    dispatchedClaim.CodeSession.ExternalID,
+				ThreadID:         "root",
+				CallID:           dispatchedClaim.Task.UUID,
+				WorkerEpoch:      dispatchedClaim.Lease.Epoch,
+			},
+			Tool:         "write",
+			Input:        []byte(`{"file_path":"/tmp/out"}`),
+			QueueTimeout: time.Minute,
+			Timeout:      time.Minute,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{newHarnessInterruptTestEvent(nil)}, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		history, err := store.HarnessConversation(parent.Lease).LoadHistoryUpTo(ctx, harness.ThreadID(ref.SessionUUID), nil, nil)
+		if err != nil || len(history) != 5 {
+			t.Fatalf("interrupted mixed batch history = %+v, %v", history, err)
+		}
+		doneRes, ok1 := history[2].(harness.ToolResult)
+		dispatchedRes, ok2 := history[3].(harness.ToolResult)
+		queuedRes, ok3 := history[4].(harness.ToolResult)
+		if !ok1 || !ok2 || !ok3 {
+			t.Fatalf("unexpected history types: %T %T %T", history[2], history[3], history[4])
+		}
+		if doneRes.Failed || doneRes.Text != "done-ok" {
+			t.Fatalf("completed tool result = %+v, want done-ok", doneRes)
+		}
+		if !dispatchedRes.Failed || !strings.Contains(dispatchedRes.Text, "TOOL_OUTCOME_UNKNOWN") || strings.Contains(dispatchedRes.Text, "Please retry.") {
+			t.Fatalf("dispatched tool history result = %q, want TOOL_OUTCOME_UNKNOWN without blind retry", dispatchedRes.Text)
+		}
+		if !queuedRes.Failed || !strings.Contains(queuedRes.Text, "ABORTED_BEFORE_DISPATCH") || strings.Contains(queuedRes.Text, "Please retry.") {
+			t.Fatalf("undispatched tool history result = %q, want ABORTED_BEFORE_DISPATCH", queuedRes.Text)
+		}
+		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, string(dispatchedCall.ID), ""), "TOOL_OUTCOME_UNKNOWN")
+		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, string(queuedCall.ID), ""), "ABORTED_BEFORE_DISPATCH")
+	})
+
+	t.Run("active subagent interrupt reports TOOL_OUTCOME_UNKNOWN to parent", func(t *testing.T) {
+		ctx, _, store, parent := newHarnessControlTurn(t)
+		ref := parent.Lease.Ref
+		child := startInterruptTestSubagent(t, store, parent)
+		event := newHarnessInterruptTestEvent(&child.Subagent.ExternalID)
+		changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{event}, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tool, found, err := NewCloudHarnessMapper(store.mapperDB).FindTool(ctx, ref, child.Lease.Ref.UUID)
+		if err != nil || !found || !tool.Failed || tool.Result == nil {
+			t.Fatalf("parent delegation tool = (%+v, %t, %v)", tool, found, err)
+		}
+		if !strings.Contains(*tool.Result, "TOOL_OUTCOME_UNKNOWN") || strings.Contains(*tool.Result, "Please retry.") {
+			t.Fatalf("active child interrupt parent tool result = %q, want TOOL_OUTCOME_UNKNOWN", *tool.Result)
+		}
+		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""), "TOOL_OUTCOME_UNKNOWN")
+	})
+
+	t.Run("queued subagent interrupt reports ABORTED_BEFORE_DISPATCH to parent", func(t *testing.T) {
+		ctx, _, store, parent := newHarnessControlTurn(t)
+		ref := parent.Lease.Ref
+		completeHarnessControlModel(t, store, parent, HarnessTool{CallID: "delegate", Name: "subagent", Arguments: json.RawMessage(`{}`)})
+		delegated := claimHarnessSubagentTask(t, store, ref, HarnessToolTask)
+		tool, err := store.ActiveHarnessTool(ctx, ref, delegated.Task.UUID, delegated.Lease.Epoch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started, err := store.StartHarnessSubagent(ctx, delegated.Lease, delegated.CodeSession, tool, HarnessDelegation{
+			AgentSnapshot: json.RawMessage(`{"name":"Helper","type":"inline"}`), Prompt: "Help the parent.",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var childThreadExternalID string
+		for _, ev := range started {
+			if ev.ThreadExternalID != nil && *ev.ThreadExternalID != "sthr_harness" {
+				childThreadExternalID = *ev.ThreadExternalID
+				break
+			}
+		}
+		if childThreadExternalID == "" {
+			t.Fatalf("missing child thread external id in start events: %+v", started)
+		}
+		event := newHarnessInterruptTestEvent(&childThreadExternalID)
+		changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{event}, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parentTool, found, err := NewCloudHarnessMapper(store.mapperDB).FindTool(ctx, ref, tool.UUID)
+		if err != nil || !found || !parentTool.Failed || parentTool.Result == nil {
+			t.Fatalf("parent delegation tool = (%+v, %t, %v)", parentTool, found, err)
+		}
+		if !strings.Contains(*parentTool.Result, "ABORTED_BEFORE_DISPATCH") || strings.Contains(*parentTool.Result, "Please retry.") {
+			t.Fatalf("queued child interrupt parent tool result = %q, want ABORTED_BEFORE_DISPATCH", *parentTool.Result)
+		}
+		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""), "ABORTED_BEFORE_DISPATCH")
+	})
+}
+
 func TestHarnessInterruptAndMessageBatchSteeringPostgres(t *testing.T) {
 	ctx, _, store, parent := newHarnessControlTurn(t)
 	ref := parent.Lease.Ref
@@ -511,8 +637,38 @@ func requireInterruptedToolResult(t *testing.T, events []SessionEvent, threadID,
 		if payload.ToolUseID != toolUseID {
 			continue
 		}
-		if !payload.IsError || len(payload.Content) != 1 || payload.Content[0].Text != harnessInterruptedToolText {
+		if !payload.IsError || len(payload.Content) != 1 ||
+			(payload.Content[0].Text != harness.ToolOutcomeUnknownText && payload.Content[0].Text != harness.ToolAbortedBeforeDispatchText) {
 			t.Fatalf("interrupted agent.tool_result for %s = %+v", toolUseID, payload)
+		}
+		return i
+	}
+	t.Fatalf("missing interrupted agent.tool_result on thread %q for tool_use_id %q", threadID, toolUseID)
+	return -1
+}
+
+func requireInterruptedToolResultContaining(t *testing.T, events []SessionEvent, threadID, toolUseID, wantSubstr string) int {
+	t.Helper()
+	for i, event := range events {
+		if event.EventType != "agent.tool_result" {
+			continue
+		}
+		if threadID != "" && (event.ThreadExternalID == nil || *event.ThreadExternalID != threadID) {
+			continue
+		}
+		var payload struct {
+			ToolUseID string              `json:"tool_use_id"`
+			IsError   bool                `json:"is_error"`
+			Content   []harnessThreadText `json:"content"`
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.ToolUseID != toolUseID {
+			continue
+		}
+		if !payload.IsError || len(payload.Content) != 1 || !strings.Contains(payload.Content[0].Text, wantSubstr) {
+			t.Fatalf("interrupted agent.tool_result for %s = %+v, want text containing %q", toolUseID, payload, wantSubstr)
 		}
 		return i
 	}

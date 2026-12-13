@@ -317,3 +317,75 @@ func TestHarnessCompactionInterruptDoesNotPersistSummaryPostgres(t *testing.T) {
 		t.Fatalf("interrupted compaction altered history = %#v cutoff=%v err=%v", history, cutoff, err)
 	}
 }
+
+func TestHarnessTurnStoppingContinuationPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	now := time.Now().UTC()
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	draft := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_draft_cont", EventType: "agent.message",
+		Payload:   json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"draft"}]}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	firstEvents, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{draft}, &HarnessModelCompletion{
+		Message:  harness.AssistantMessage{Text: "draft"},
+		UserText: "Build report",
+		ContinueMessages: []harness.MessageWithID{{
+			ID:      "goal:1",
+			Message: harness.UserMessage{Text: "check deliverables"},
+		}},
+		HitMaxTokens: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(firstEvents, func(e SessionEvent) bool { return e.EventType == "session.status_idle" }) {
+		t.Fatalf("continuation step emitted premature session.status_idle: %+v", firstEvents)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != "pending" {
+		t.Fatalf("turn state after continuation = %q, %v; want pending", state, err)
+	}
+
+	contClaim := claimNextHarnessTask(t, store, ref, HarnessTurnContinueTask)
+	if contClaim.StepNumber != 2 || contClaim.TurnContinuations != 1 || !contClaim.HitMaxTokens {
+		t.Fatalf("continuation claim = step:%d cont:%d hitMax:%t, want 2/1/true", contClaim.StepNumber, contClaim.TurnContinuations, contClaim.HitMaxTokens)
+	}
+	if len(contClaim.ContinueMessages) != 1 || contClaim.ContinueMessages[0].ID != "goal:1" || contClaim.ContinueMessages[0].Text != "check deliverables" {
+		t.Fatalf("continuation messages = %+v, want [goal:1]", contClaim.ContinueMessages)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, contClaim.Lease, contClaim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	finalMsg := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: "sevt_final_cont", EventType: "agent.message",
+		Payload:   json.RawMessage(`{"type":"agent.message","content":[{"type":"text","text":"final report"}]}`),
+		CreatedAt: now.Add(time.Second), ProcessedAt: now.Add(time.Second),
+	}
+	finalEvents, err := store.RecordHarnessModelEvents(ctx, contClaim.Lease, contClaim.CodeSession, HarnessModelEnd, []SessionEvent{finalMsg}, &HarnessModelCompletion{
+		Message: harness.AssistantMessage{Text: "final report"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(finalEvents, func(e SessionEvent) bool { return e.EventType == "session.status_idle" }) {
+		t.Fatalf("final step missing session.status_idle: %+v", finalEvents)
+	}
+	if state, err := store.HarnessTurnState(ctx, ref); err != nil || state != "completed" {
+		t.Fatalf("final turn state = %q, %v; want completed", state, err)
+	}
+	history, cutoff, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
+	if err != nil || cutoff != nil || len(history) != 4 {
+		t.Fatalf("post-continuation history = %#v cutoff=%v err=%v", history, cutoff, err)
+	}
+	contUser, ok := history[2].(harness.UserMessage)
+	if !ok || contUser.Text != "check deliverables" {
+		t.Fatalf("history[2] = %#v, want continuation user message", history[2])
+	}
+	finalAssistant, ok := history[3].(harness.AssistantMessage)
+	if !ok || finalAssistant.Text != "final report" {
+		t.Fatalf("history[3] = %#v, want final report", history[3])
+	}
+}

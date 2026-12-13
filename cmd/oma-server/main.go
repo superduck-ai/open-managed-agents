@@ -299,6 +299,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		HarnessSessionPurger:        harnessWiring.sessionPurger,
 		HarnessThreadPurger:         harnessWiring.threadPurger,
 		HarnessControlPublisher:     harnessWiring.controlPublisher,
+		HarnessControlCapturer:      harnessWiring.controlCapturer,
 		HarnessToolExecutePublisher: harnessWiring.toolExecutePublisher,
 		HarnessToolEventPublisher:   harnessWiring.toolEventPublisher,
 		HarnessToolEventConsumer:    harnessWiring.toolEventConsumer,
@@ -375,6 +376,7 @@ type harnessServerWiring struct {
 	sessionPurger        func(context.Context, string) error
 	threadPurger         func(context.Context, string, string) error
 	controlPublisher     func(context.Context, db.HarnessControlSignal) error
+	controlCapturer      func(context.Context, db.HarnessControlSignal) (*db.HarnessInterruptedPreview, error)
 	toolExecutePublisher func(context.Context, db.HarnessToolExecution) error
 	toolEventPublisher   func(context.Context, db.HarnessToolEvent) error
 	toolEventConsumer    codesessions.HarnessToolEventConsumer
@@ -394,6 +396,7 @@ func provisionHarnessServerWiring(ctx context.Context, conn *nats.Conn, cfg conf
 		sessionPurger:        harnessQueue.PurgeSession,
 		threadPurger:         harnessQueue.PurgeThread,
 		controlPublisher:     harnessQueue.PublishControl,
+		controlCapturer:      harnessQueue.RequestCancel,
 		toolExecutePublisher: harnessQueue.PublishToolExecute,
 		toolEventPublisher:   harnessQueue.PublishToolEvent,
 		toolEventConsumer:    harnessQueue.ConsumeToolEvents,

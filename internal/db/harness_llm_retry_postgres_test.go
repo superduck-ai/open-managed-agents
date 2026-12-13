@@ -157,3 +157,35 @@ func TestHarnessLLMRetryTerminalErrorEmitsExhaustedOrderPostgres(t *testing.T) {
 		t.Fatalf("unexpected session.status_idle payload: %+v", idlePayload)
 	}
 }
+
+func TestHarnessStepRejectedSettlesWithoutModelStartPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+
+	events, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelRejected, nil, &HarnessModelCompletion{
+		RejectReason: "policy blocked",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.HarnessTurnState(ctx, ref)
+	if err != nil || state != "completed" {
+		t.Fatalf("turn state = %q, %v; want completed", state, err)
+	}
+	if _, found, err := store.FindHarnessTurn(ctx, ref); err != nil || found {
+		t.Fatalf("harness_turns after reject = (found=%t, err=%v), want deleted", found, err)
+	}
+	var idlePayload map[string]any
+	for _, ev := range events {
+		if ev.EventType == "session.error" || ev.EventType == "span.model_request_start" || ev.EventType == "span.model_request_end" {
+			t.Fatalf("unexpected event %q for rejected step", ev.EventType)
+		}
+		if ev.EventType == "session.status_idle" {
+			_ = json.Unmarshal(ev.Payload, &idlePayload)
+		}
+	}
+	stopReason, _ := idlePayload["stop_reason"].(map[string]any)
+	if stopReason["type"] != "end_turn" {
+		t.Fatalf("unexpected session.status_idle payload: %+v", idlePayload)
+	}
+}

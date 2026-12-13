@@ -749,7 +749,6 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 		t.Fatalf("expected TargetPressureConfigError to warn once per target, got %v", warns)
 	}
 
-	engine.RecordAnsweredTarget("t-overflow", basic.ModelTarget{Provider: "big", Model: "big"})
 	summaryCalls = 0
 	summaryTargets = nil
 	attempts := 0
@@ -772,11 +771,8 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 	if err != nil || outcome.Attempts != 2 || summaryCalls != 1 {
 		t.Fatalf("overflow recovery = (attempts=%d, summaryCalls=%d, err=%v)", outcome.Attempts, summaryCalls, err)
 	}
-	if len(summaryTargets) != 1 || summaryTargets[0] != (basic.ModelTarget{Provider: "big", Model: "big"}) {
-		t.Fatalf("expected summary to use last answered route big/big, got %+v", summaryTargets)
-	}
-	if engine.OverflowRetries("t-overflow") != 0 {
-		t.Fatalf("successful PostModel should reset overflow retries, got %d", engine.OverflowRetries("t-overflow"))
+	if len(summaryTargets) != 1 || summaryTargets[0] != (basic.ModelTarget{Provider: "small", Model: "small"}) {
+		t.Fatalf("expected summary to use current route small/small, got %+v", summaryTargets)
 	}
 
 	summaryErr = errors.New("summarizer down")
@@ -860,8 +856,8 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 		t.Fatalf("route-priced visual compaction = (%+v, %v), want compacted", visualRes, err)
 	}
 
-	switchSum, _ := stubSummarizer("SWITCH CHECKPOINT", nil)
-	switchEngine, err := basic.NewEngine(basic.Options{
+	recompactSum, _ := stubSummarizer("RECOMPACT CHECKPOINT", nil)
+	recompactEngine, err := basic.NewEngine(basic.Options{
 		Config: basic.Config{
 			Auto: boolPtr(false),
 			PolicyConfig: basic.PolicyConfig{
@@ -871,29 +867,107 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 				RetainTokens:   intPtr(50),
 			},
 		},
-		Summarizer: switchSum,
+		Summarizer: recompactSum,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	switchRes, switchedHistory, err := switchEngine.CompactForModelSwitch(t.Context(), basic.CompactRequest{
-		ThreadID:           "t-switch",
-		Target:             basic.ModelTarget{Provider: "small", Model: "small"},
-		ContextWindow:      1_000,
-		History:            testConversationHistory(4, ""),
-		LastAnsweredTarget: &basic.ModelTarget{Provider: "big", Model: "big"},
-	})
-	if err != nil || switchRes == nil || switchRes.Provider != "big" || len(switchedHistory) >= 8 {
-		t.Fatalf("model switch compaction = (%+v, len=%d, err=%v)", switchRes, len(switchedHistory), err)
+	initialCompacted, initialHistory, err := recompactEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-recompact",
+		Target:        basic.ModelTarget{Provider: "small", Model: "small"},
+		ContextWindow: 1_000,
+		History:       testConversationHistory(4, ""),
+	}, compaction.TriggerPressure)
+	if err != nil || initialCompacted == nil || initialCompacted.Provider != "small" || len(initialHistory) >= 8 {
+		t.Fatalf("initial compaction = (%+v, len=%d, err=%v)", initialCompacted, len(initialHistory), err)
 	}
 
-	recompact, err := switchEngine.CompactNow(t.Context(), basic.CompactRequest{
-		ThreadID: "t-switch",
+	recompact, err := recompactEngine.CompactNow(t.Context(), basic.CompactRequest{
+		ThreadID: "t-recompact",
 		Target:   basic.ModelTarget{Provider: "small", Model: "small"},
-		History:  append(switchedHistory, harness.UserMessage{Text: strings.Repeat("more ", 200)}, harness.AssistantMessage{Text: "done"}),
+		History:  append(initialHistory, harness.UserMessage{Text: strings.Repeat("more ", 200)}, harness.AssistantMessage{Text: "done"}),
 	}, "cmd-recompact")
 	if err != nil || recompact == nil || recompact.SourceCommandID != "cmd-recompact" {
 		t.Fatalf("re-compacting checkpoint head = (%+v, %v)", recompact, err)
+	}
+}
+
+func TestOverflowRetriesScopedPerExecutionAndIndependentOfOtherRetries(t *testing.T) {
+	summaryCalls := 0
+	engine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			Auto: boolPtr(true),
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens:     intPtr(0),
+				MaxTokens:          intPtr(8192),
+				ThresholdRatio:     floatPtr(0.5),
+				RetainTokens:       intPtr(100),
+				CompactionRetries:  intPtr(1),
+				MaxOverflowRetries: intPtr(1),
+			},
+		},
+		Summarizer: basic.SummarizerFunc(func(_ context.Context, input basic.SummarizationInput) (basic.SummaryResult, error) {
+			summaryCalls++
+			return basic.SummaryResult{Summary: "RECOVERY CHECKPOINT", Provider: input.Provider, Model: input.Model}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errTransient := errors.New("transient 503")
+	pipeline, err := harness.NewExtensionBuilder().
+		Use(engine).
+		UseModelError("transient-retry", 300, func(ctx context.Context, req harness.ModelErrorRequest, next harness.ModelErrorNext) (harness.ModelErrorDecision, error) {
+			if errors.Is(req.Error, errTransient) {
+				return harness.ModelErrorDecision{
+					Action:  harness.ModelErrorRetry,
+					History: req.History,
+					Prompt:  req.Prompt,
+				}, nil
+			}
+			return next(ctx, req)
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	firstAttempts := 0
+	_, err = pipeline.ExecuteModel(t.Context(), harness.ModelExecutionInput{
+		ThreadID:      "t-step-scoped",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 100_000,
+		History:       testConversationHistory(4, ""),
+	}, func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		firstAttempts++
+		return harness.ModelAttemptResult{}, &basic.ContextWindowExceededError{}
+	})
+	var overflowErr *basic.ContextWindowExceededError
+	if !errors.As(err, &overflowErr) || firstAttempts != 2 || summaryCalls != 1 {
+		t.Fatalf("first capped execution = (attempts=%d, summaryCalls=%d, err=%v), want 2 attempts, 1 summary, overflow error", firstAttempts, summaryCalls, err)
+	}
+
+	secondAttempts := 0
+	outcome, err := pipeline.ExecuteModel(t.Context(), harness.ModelExecutionInput{
+		ThreadID:      "t-step-scoped",
+		Provider:      "mock",
+		ModelID:       "mock",
+		ContextWindow: 100_000,
+		History:       testConversationHistory(4, ""),
+	}, func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
+		secondAttempts++
+		switch secondAttempts {
+		case 1, 2:
+			return harness.ModelAttemptResult{}, errTransient
+		case 3:
+			return harness.ModelAttemptResult{}, &basic.ContextWindowExceededError{}
+		default:
+			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "recovered"}}}, nil
+		}
+	})
+	if err != nil || outcome.Attempts != 4 || summaryCalls != 2 {
+		t.Fatalf("second execution after failed cap + transient retries = (attempts=%d, summaryCalls=%d, err=%v), want 4 attempts, 2 summaries, nil error", outcome.Attempts, summaryCalls, err)
 	}
 }
 

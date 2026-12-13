@@ -368,8 +368,10 @@ func TestExecutorBatchParallelismBarriersOrderingAndCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("aborted ExecuteBatch err = %v", err)
 	}
-	if len(aborted) != 2 || !aborted[0].Outcome.Result.Failed || !aborted[1].Outcome.Result.Failed {
-		t.Fatalf("expected synthesized aborted outcomes, got %+v", aborted)
+	if len(aborted) != 2 || !aborted[0].Outcome.Result.Failed || !aborted[1].Outcome.Result.Failed ||
+		!strings.Contains(aborted[0].Outcome.Result.Text, "ABORTED_BEFORE_DISPATCH") ||
+		!strings.Contains(aborted[1].Outcome.Result.Text, "ABORTED_BEFORE_DISPATCH") {
+		t.Fatalf("expected synthesized ABORTED_BEFORE_DISPATCH outcomes, got %+v", aborted)
 	}
 
 	coreExec := exec.AsCoreToolExecutor(step, "t1")

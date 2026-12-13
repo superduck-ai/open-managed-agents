@@ -50,17 +50,18 @@ type HarnessToolEventInspection struct {
 }
 
 type HarnessToolEventSettlement struct {
-	Status          HarnessToolEventStatus
-	Wake            *HarnessWake
-	BatchReady      bool
-	MessageID       string
-	Events          []SessionEvent
-	TurnNumber      int
-	StepNumber      int
-	TraceAnchor     HarnessTraceAnchor
-	AgentExternalID string
-	AgentVersion    int
-	Tool            HarnessTool
+	Status             HarnessToolEventStatus
+	Wake               *HarnessWake
+	BatchReady         bool
+	PromotedExecutions int
+	MessageID          string
+	Events             []SessionEvent
+	TurnNumber         int
+	StepNumber         int
+	TraceAnchor        HarnessTraceAnchor
+	AgentExternalID    string
+	AgentVersion       int
+	Tool               HarnessTool
 }
 
 func (d *DB) ResolveHarnessToolEvent(ctx context.Context, call SandboxToolCall) (HarnessToolEvent, bool, error) {
@@ -150,7 +151,8 @@ func (d *DB) InspectHarnessToolEvent(ctx context.Context, event HarnessToolEvent
 	}
 	if !toolFound || toolRow.Result != nil ||
 		toolRow.DispatchState == HarnessToolDispatchCancelled ||
-		toolRow.DispatchState == HarnessToolDispatchPendingApproval {
+		toolRow.DispatchState == HarnessToolDispatchPendingApproval ||
+		toolRow.DispatchState == HarnessToolDispatchStaged {
 		return HarnessToolEventInspection{Status: HarnessToolEventIgnored}, nil
 	}
 	if row.State == "running" && toolRow.Pool == "" {
@@ -197,7 +199,8 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 		}
 		if !toolFound || toolRow.Result != nil ||
 			toolRow.DispatchState == HarnessToolDispatchCancelled ||
-			toolRow.DispatchState == HarnessToolDispatchPendingApproval {
+			toolRow.DispatchState == HarnessToolDispatchPendingApproval ||
+			toolRow.DispatchState == HarnessToolDispatchStaged {
 			settlement = HarnessToolEventSettlement{Status: HarnessToolEventIgnored}
 			return nil
 		}
@@ -223,6 +226,10 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 		if err != nil {
 			return err
 		}
+		promoted, err := promoteToolBatchFrontierTx(ctx, mapper, turnRef, batch, HarnessMaxParallelToolCalls)
+		if err != nil {
+			return err
+		}
 		nextWake, batchReady, err := advanceToolEventBatchTx(ctx, executor, mapper, turnRef, row, batch, toolUUID)
 		if err != nil {
 			return err
@@ -235,17 +242,18 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 			return err
 		}
 		settlement = HarnessToolEventSettlement{
-			Status:          HarnessToolEventSettled,
-			Wake:            nextWake,
-			BatchReady:      batchReady,
-			MessageID:       toolRow.MessageID,
-			Events:          stored.Events,
-			TurnNumber:      row.TurnNumber,
-			StepNumber:      row.StepNumber,
-			TraceAnchor:     row.traceAnchor(),
-			AgentExternalID: session.AgentExternalID,
-			AgentVersion:    session.AgentVersion,
-			Tool:            toolRow.tool(),
+			Status:             HarnessToolEventSettled,
+			Wake:               nextWake,
+			BatchReady:         batchReady,
+			PromotedExecutions: promoted,
+			MessageID:          toolRow.MessageID,
+			Events:             stored.Events,
+			TurnNumber:         row.TurnNumber,
+			StepNumber:         row.StepNumber,
+			TraceAnchor:        row.traceAnchor(),
+			AgentExternalID:    session.AgentExternalID,
+			AgentVersion:       session.AgentVersion,
+			Tool:               toolRow.tool(),
 		}
 		return nil
 	})

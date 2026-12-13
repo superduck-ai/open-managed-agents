@@ -411,3 +411,88 @@ func TestTimeContextUsesAuthoritativeServerNowAndStepFallbackBaseline(t *testing
 		t.Fatalf("unexpected authoritative compaction-continue time context: %q (source=%+v)", msg.Text, msg.Source)
 	}
 }
+
+func TestTimeContextReinjectsOnRetryAfterOverflowCompaction(t *testing.T) {
+	now := time.Date(2026, 12, 9, 6, 5, 0, 0, time.UTC)
+	pipeline, err := harness.NewExtensionBuilder().
+		Use(timecontext.NewOMAExtension(timecontext.Config{
+			TimeZone: timecontext.DefaultTimeZone,
+			Now:      func() time.Time { return now },
+		})).
+		UseModelError("overflow-compact", 10, func(_ context.Context, req harness.ModelErrorRequest, _ harness.ModelErrorNext) (harness.ModelErrorDecision, error) {
+			return harness.ModelErrorDecision{
+				Action: harness.ModelErrorRetry,
+				History: []harness.Message{
+					harness.UserMessage{
+						Text:   "checkpoint summary",
+						Source: &harness.UserMessageSource{Kind: harness.MessageSourceCompactionCheckpoint, CompactionID: "cmp-1"},
+					},
+					harness.UserMessage{Text: "turn 2"},
+				},
+				Prompt: req.Prompt,
+			}, nil
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	turn1History := []harness.Message{
+		harness.UserMessage{Text: "turn 1"},
+		harness.UserMessage{
+			Text: "earlier snapshot",
+			Source: &harness.UserMessageSource{
+				Kind:        harness.MessageSourceTimeContext,
+				Form:        timecontext.SnapshotForm,
+				SampledAtMs: now.Add(-1 * time.Minute).UnixMilli(),
+			},
+		},
+		harness.AssistantMessage{Text: "ack"},
+		harness.UserMessage{Text: "turn 2"},
+	}
+
+	var attempts []harness.ModelRequest
+	var committed harness.ModelStepCommit
+	_, err = pipeline.RunModelStep(t.Context(), harness.ModelStepInput{
+		ThreadID: "t-time-retry",
+		ModelID:  "model-a",
+		Inputs: []harness.StepInput{{
+			DedupID: "u2",
+			Message: harness.InputMessage{GroupID: "t-time-retry", Content: harness.UserMessage{Text: "turn 2"}},
+		}},
+		History: turn1History,
+	}, harness.ModelStepHooks{
+		Attempt: func(_ context.Context, req harness.ModelRequest) (harness.ModelAttemptResult, error) {
+			attempts = append(attempts, req)
+			if len(attempts) == 1 {
+				return harness.ModelAttemptResult{}, context.DeadlineExceeded
+			}
+			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "ok"}}}, nil
+		},
+		Commit: func(_ context.Context, commit harness.ModelStepCommit) error {
+			committed = commit
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(attempts) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(attempts))
+	}
+	if len(attempts[0].History) != 4 {
+		t.Fatalf("attempt 1 history len = %d, want 4 (throttled within 10m)", len(attempts[0].History))
+	}
+	if len(attempts[1].History) != 3 {
+		t.Fatalf("attempt 2 history len = %d, want 3 (checkpoint + turn 2 + refreshed time-context)", len(attempts[1].History))
+	}
+	refreshed, ok := attempts[1].History[2].(harness.UserMessage)
+	if !ok || refreshed.Source == nil || refreshed.Source.Kind != harness.MessageSourceTimeContext ||
+		!strings.Contains(refreshed.Text, "<system-reminder>") ||
+		!strings.Contains(refreshed.Text, "Runtime time context") {
+		t.Fatalf("attempt 2 refreshed time-context = %#v", attempts[1].History[2])
+	}
+	if len(committed.Injected) != 1 || committed.Injected[0].Message.Source == nil || committed.Injected[0].Message.Source.Kind != harness.MessageSourceTimeContext {
+		t.Fatalf("committed injected = %+v, want 1 refreshed time-context", committed.Injected)
+	}
+}

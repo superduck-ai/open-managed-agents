@@ -108,25 +108,6 @@ func TestHarnessModelTransitionRejectsDispatchOfUserChoice(t *testing.T) {
 	}
 }
 
-func TestHarnessToolLimitIncludesIncomingBatch(t *testing.T) {
-	cases := []struct {
-		existing int
-		incoming int
-		exceeded bool
-	}{
-		{existing: 0, incoming: db.HarnessMaxToolCalls, exceeded: false},
-		{existing: 0, incoming: db.HarnessMaxToolCalls + 1, exceeded: true},
-		{existing: db.HarnessMaxToolCalls - 1, incoming: 1, exceeded: false},
-		{existing: db.HarnessMaxToolCalls - 1, incoming: 4, exceeded: true},
-		{existing: db.HarnessMaxToolCalls, incoming: 1, exceeded: true},
-	}
-	for _, tc := range cases {
-		if got := harnessToolLimitExceeded(tc.existing, tc.incoming); got != tc.exceeded {
-			t.Fatalf("harnessToolLimitExceeded(%d, %d) = %t, want %t", tc.existing, tc.incoming, got, tc.exceeded)
-		}
-	}
-}
-
 func TestHarnessSummaryPromptMatchesCrushSections(t *testing.T) {
 	prompt, err := HarnessSummaryPrompt()
 	if err != nil {

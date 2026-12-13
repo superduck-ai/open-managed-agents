@@ -69,6 +69,7 @@ type ModelRequestResult struct {
 	harnessNext                HarnessModelNext
 	harnessReasoning           []harness.ReasoningBlock
 	harnessInjectedMessages    []harness.MessageWithID
+	harnessContinueMessages    []harness.MessageWithID
 	harnessCompact             bool
 	harnessHitMaxTokens        bool
 	harnessPreCompactionTokens int64
@@ -334,6 +335,16 @@ func modelMessagePayload(request *ModelRequest, message ModelRequestMessage, pro
 	}{ModelRequestMessage: message, OwnerThreadID: request.ThreadID, StartID: request.StartID, ProcessedAt: processedAt})
 }
 
+func (s *Service) RejectHarnessStep(ctx context.Context, claim db.HarnessTurnClaim, reason string) error {
+	sink, ok := s.sink.(harnessModelEventSink)
+	if !ok {
+		return db.ErrInvalidState
+	}
+	return sink.PublishHarnessModelEvents(ctx, claim.CodeSession, claim.Lease, db.HarnessModelRejected, nil, &db.HarnessModelCompletion{
+		RejectReason: reason,
+	})
+}
+
 func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, result ModelRequestResult) error {
 	var completion *harness.Transition
 	var commit *db.HarnessModelCompletion
@@ -347,6 +358,9 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 			}
 		} else {
 			if err := validateHarnessInjectedMessages(result.harnessInjectedMessages); err != nil {
+				return err
+			}
+			if err := validateHarnessContinueMessages(result.harnessContinueMessages); err != nil {
 				return err
 			}
 			if err := s.validateHarnessModelTools(ctx, request, &result); err != nil {
@@ -393,6 +407,7 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 			Message:             assistant,
 			Pending:             completion.Pending,
 			InjectedMessages:    result.harnessInjectedMessages,
+			ContinueMessages:    result.harnessContinueMessages,
 			Compact:             result.harnessCompact,
 			HitMaxTokens:        result.harnessHitMaxTokens,
 			PreCompactionTokens: result.harnessPreCompactionTokens,
@@ -427,15 +442,6 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 }
 
 func (s *Service) validateHarnessModelTools(ctx context.Context, request *ModelRequest, result *ModelRequestResult) error {
-	if result.ErrorType == "" && len(result.ToolUses) > 0 {
-		tools, err := s.db.HarnessExecutionToolCount(ctx, *request.harnessLease)
-		if err != nil {
-			return err
-		}
-		if harnessToolLimitExceeded(tools, len(result.ToolUses)) {
-			result.ErrorType = "invalid_response"
-		}
-	}
 	if result.ErrorType == "" && slices.ContainsFunc(result.ToolUses, func(tool ModelRequestToolUse) bool {
 		return tool.Name == sessioncontract.HarnessAskUserQuestion
 	}) {
@@ -533,6 +539,16 @@ func validateHarnessInjectedMessages(messages []harness.MessageWithID) error {
 	return nil
 }
 
+func validateHarnessContinueMessages(messages []harness.MessageWithID) error {
+	for _, entry := range messages {
+		user, ok := entry.Message.(harness.UserMessage)
+		if !ok || user.Text == "" {
+			return fmt.Errorf("%w: turn continuation message requires non-empty user text", ErrProtocol)
+		}
+	}
+	return nil
+}
+
 func validateHarnessInjectedMessage(entry harness.MessageWithID) error {
 	if entry.ID == "" {
 		return fmt.Errorf("%w: injected message requires an id", ErrProtocol)
@@ -582,10 +598,6 @@ func validateHarnessContextSections(sections []harness.ContextSection, label str
 		}
 	}
 	return nil
-}
-
-func harnessToolLimitExceeded(existing, incoming int) bool {
-	return existing+incoming > db.HarnessMaxToolCalls
 }
 
 func modelRequestPublicTools(result ModelRequestResult) []ModelRequestToolUse {

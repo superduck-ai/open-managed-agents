@@ -16,7 +16,7 @@ func TestHarnessToolExecuteOutboxRunningBatchAndReplayPostgres(t *testing.T) {
 	ctx, database, store, initial := newHarnessControlTurn(t)
 	ref := initial.Lease.Ref
 	callA := harness.ToolCall{ID: "toolu_par_a", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`}
-	callB := harness.ToolCall{ID: "toolu_par_b", Name: "Bash", Arguments: `{"command":"echo b"}`}
+	callB := harness.ToolCall{ID: "toolu_par_b", Name: "Grep", Arguments: `{"pattern":"b"}`}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -197,5 +197,88 @@ func TestDispatchHarnessSandboxToolCallSurvivesWorkerEpochRotationPostgres(t *te
 	}
 	if inspection, err := store.InspectHarnessToolExecution(ctx, dispatchable[0].Turn, dispatchable[0].ToolUUID, dispatchable[0].DispatchAttempt); err != nil || inspection.Status != HarnessToolExecutionIgnored {
 		t.Fatalf("post-dispatch inspection = (%+v, %v), want ignored", inspection, err)
+	}
+}
+
+func TestHarnessToolFrontierBarriersPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	calls := []harness.ToolCall{
+		{ID: "toolu_f_r1", Name: "Read", Arguments: `{"file_path":"/tmp/1"}`},
+		{ID: "toolu_f_r2", Name: "Grep", Arguments: `{"pattern":"x"}`},
+		{ID: "toolu_f_w1", Name: "Write", Arguments: `{"file_path":"/tmp/2","content":"hi"}`},
+		{ID: "toolu_f_r3", Name: "Glob", Arguments: `{"pattern":"*"}`},
+		{ID: "toolu_f_b1", Name: "Bash", Arguments: `{"command":"echo done"}`},
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		UserText: "Run wave", Message: harness.AssistantMessage{Calls: calls},
+		Pending: harness.ToolWork{Calls: calls},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	wave1, err := store.ListDispatchableHarnessToolExecutions(ctx, 16)
+	if err != nil || len(wave1) != 2 || wave1[0].CallID != "toolu_f_r1" || wave1[1].CallID != "toolu_f_r2" {
+		t.Fatalf("wave1 dispatchable = (%+v, %v), want [r1, r2]", wave1, err)
+	}
+	for _, item := range wave1 {
+		if err := store.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID, item.DispatchAttempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	s1, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, wave1[0].ToolUUID, sessioncontract.HarnessToolResult{Text: "r1"}, nil)
+	if err != nil || s1.Status != HarnessToolEventSettled || s1.PromotedExecutions != 0 {
+		t.Fatalf("settle r1 = (%+v, %v), want 0 promotions while r2 in flight", s1, err)
+	}
+	s2, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, wave1[1].ToolUUID, sessioncontract.HarnessToolResult{Text: "r2"}, nil)
+	if err != nil || s2.Status != HarnessToolEventSettled || s2.PromotedExecutions != 1 {
+		t.Fatalf("settle r2 = (%+v, %v), want 1 promotion for write barrier", s2, err)
+	}
+
+	wave2, err := store.ListDispatchableHarnessToolExecutions(ctx, 16)
+	if err != nil || len(wave2) != 1 || wave2[0].CallID != "toolu_f_w1" {
+		t.Fatalf("wave2 dispatchable = (%+v, %v), want [w1]", wave2, err)
+	}
+	if err := store.MarkHarnessToolExecutionPublished(ctx, wave2[0].Turn, wave2[0].ToolUUID, wave2[0].DispatchAttempt); err != nil {
+		t.Fatal(err)
+	}
+
+	s3, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, wave2[0].ToolUUID, sessioncontract.HarnessToolResult{Text: "write failed", Failed: true}, nil)
+	if err != nil || s3.Status != HarnessToolEventSettled || s3.PromotedExecutions != 1 {
+		t.Fatalf("settle failed w1 = (%+v, %v), want 1 promotion for r3", s3, err)
+	}
+
+	wave3, err := store.ListDispatchableHarnessToolExecutions(ctx, 16)
+	if err != nil || len(wave3) != 1 || wave3[0].CallID != "toolu_f_r3" {
+		t.Fatalf("wave3 dispatchable = (%+v, %v), want [r3]", wave3, err)
+	}
+	if err := store.MarkHarnessToolExecutionPublished(ctx, wave3[0].Turn, wave3[0].ToolUUID, wave3[0].DispatchAttempt); err != nil {
+		t.Fatal(err)
+	}
+
+	s4, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, wave3[0].ToolUUID, sessioncontract.HarnessToolResult{Text: "r3"}, nil)
+	if err != nil || s4.Status != HarnessToolEventSettled || s4.PromotedExecutions != 1 {
+		t.Fatalf("settle r3 = (%+v, %v), want 1 promotion for b1", s4, err)
+	}
+
+	wave4, err := store.ListDispatchableHarnessToolExecutions(ctx, 16)
+	if err != nil || len(wave4) != 1 || wave4[0].CallID != "toolu_f_b1" {
+		t.Fatalf("wave4 dispatchable = (%+v, %v), want [b1]", wave4, err)
+	}
+	if err := store.MarkHarnessToolExecutionPublished(ctx, wave4[0].Turn, wave4[0].ToolUUID, wave4[0].DispatchAttempt); err != nil {
+		t.Fatal(err)
+	}
+
+	s5, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, wave4[0].ToolUUID, sessioncontract.HarnessToolResult{Text: "done"}, nil)
+	if err != nil || s5.Status != HarnessToolEventSettled || s5.PromotedExecutions != 0 {
+		t.Fatalf("settle b1 = (%+v, %v), want settled", s5, err)
+	}
+	nextTask, state, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil || state != "pending" || nextTask.Kind != HarnessModelTask {
+		t.Fatalf("next task after final wave = (%+v, %q, %v), want pending model", nextTask, state, err)
 	}
 }

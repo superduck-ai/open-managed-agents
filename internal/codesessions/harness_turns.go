@@ -109,6 +109,11 @@ func (s *Service) WithHarnessControlPublisher(publish func(context.Context, db.H
 	return s
 }
 
+func (s *Service) WithHarnessControlCapturer(capture func(context.Context, db.HarnessControlSignal) (*db.HarnessInterruptedPreview, error)) *Service {
+	s.harnessControlCapturer = capture
+	return s
+}
+
 func (s *Service) WithHarnessToolExecutePublisher(publish func(context.Context, db.HarnessToolExecution) error) *Service {
 	s.harnessToolExecutePublisher = publish
 	return s
@@ -157,6 +162,27 @@ func (s *Service) WithHarnessSandboxProvisionHandler(handle func(context.Context
 func (s *Service) WithHarnessSandboxProvisionRetirer(retire func(context.Context, string, string, string, string) error) *Service {
 	s.harnessProvisionRetirer = retire
 	return s
+}
+
+func (s *Service) CaptureHarnessInterruptPreview(ctx context.Context, session db.Session, threadUUID string) *db.HarnessInterruptedPreview {
+	if s == nil || s.harnessControlCapturer == nil || session.UUID == "" {
+		return nil
+	}
+	preview, err := s.harnessControlCapturer(ctx, db.HarnessControlSignal{
+		Action:      db.HarnessControlActionCancel,
+		Reason:      db.HarnessControlReasonUserInterrupt,
+		SessionUUID: session.UUID,
+		ThreadUUID:  threadUUID,
+	})
+	if err != nil {
+		s.logger.WarnContext(ctx, "capture harness interrupt preview",
+			"session_uuid", session.UUID,
+			"thread_uuid", threadUUID,
+			"error", err,
+		)
+		return nil
+	}
+	return preview
 }
 
 func (s *Service) PublishHarnessControl(ctx context.Context, signal db.HarnessControlSignal) {

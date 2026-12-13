@@ -142,6 +142,7 @@ type ServerDeps struct {
 	HarnessSessionPurger        func(context.Context, string) error
 	HarnessThreadPurger         func(context.Context, string, string) error
 	HarnessControlPublisher     func(context.Context, db.HarnessControlSignal) error
+	HarnessControlCapturer      func(context.Context, db.HarnessControlSignal) (*db.HarnessInterruptedPreview, error)
 	HarnessToolExecutePublisher func(context.Context, db.HarnessToolExecution) error
 	HarnessToolEventPublisher   func(context.Context, db.HarnessToolEvent) error
 	HarnessToolEventConsumer    codesessions.HarnessToolEventConsumer
@@ -184,6 +185,7 @@ func NewServer(deps ServerDeps) *Server {
 		WithHarnessSessionPurger(deps.HarnessSessionPurger).
 		WithHarnessThreadPurger(deps.HarnessThreadPurger).
 		WithHarnessControlPublisher(deps.HarnessControlPublisher).
+		WithHarnessControlCapturer(deps.HarnessControlCapturer).
 		WithHarnessToolExecutePublisher(deps.HarnessToolExecutePublisher).
 		WithHarnessToolEventPublisher(deps.HarnessToolEventPublisher).
 		WithHarnessToolEventConsumer(deps.HarnessToolEventConsumer).

@@ -44,7 +44,7 @@ func readModelStream(
 		}
 		return harness.ModelCompleted{}, llm.NewError(llm.CodeStreamClosed, "model stream ended without a finish reason", io.ErrUnexpectedEOF)
 	}
-	if err := validateFinish(finish.FinishReason, &tools, text.Len() > 0, allowMaxTokens); err != nil {
+	if err := validateFinish(finish.FinishReason, &tools, allowMaxTokens); err != nil {
 		return harness.ModelCompleted{}, err
 	}
 	finishReason := mapFinishReason(finish.FinishReason)
@@ -120,14 +120,11 @@ func processStreamPart(
 	return nil
 }
 
-func validateFinish(reason fantasysdk.FinishReason, tools *toolInputs, hasText, allowMaxTokens bool) error {
+func validateFinish(reason fantasysdk.FinishReason, tools *toolInputs, allowMaxTokens bool) error {
 	switch reason {
 	case fantasysdk.FinishReasonStop:
 		if tools.anyStarted() {
 			return llm.NewError(llm.CodeMalformedResponse, "model stopped with a tool call", nil)
-		}
-		if !hasText {
-			return llm.NewError(llm.CodeEmptyResponse, "model stopped with an empty response", nil)
 		}
 	case fantasysdk.FinishReasonContentFilter:
 		return llm.NewError(llm.CodeContentRefused, "model refused to complete the request", nil)

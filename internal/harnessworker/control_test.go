@@ -3,6 +3,7 @@ package harnessworker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -551,6 +552,92 @@ func TestHarnessControlReconnectResyncsAndDisconnectCleansUp(t *testing.T) {
 		t.Fatalf("PublishControl after reconnect failed: %v", err)
 	}
 	waitContextCanceled(t, runCtx, "cancel delivery after NATS reconnect")
+}
+
+func TestRequestCancelCapturesStreamedPreviewAndStopsLateDeltas(t *testing.T) {
+	ctx := t.Context()
+	server, err := natsserver.NewServer(&natsserver.Options{
+		Host: "127.0.0.1", Port: -1, NoSigs: true, JetStream: true, StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		server.Shutdown()
+		server.WaitForShutdown()
+	})
+	go server.Start()
+	if !server.ReadyForConnections(5 * time.Second) {
+		t.Fatal("JetStream server did not start")
+	}
+	conn, err := nats.Connect(server.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Close)
+	if _, err := Provision(ctx, conn, 1); err != nil {
+		t.Fatal(err)
+	}
+	workerQueue, err := Bind(ctx, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubQueue, err := Bind(ctx, conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessionUUID := uuid.NewString()
+	turnUUID := uuid.NewString()
+	watcher, err := workerQueue.watchControl(ctx, sessionUUID, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("watchControl failed: %v", err)
+	}
+	defer watcher.close()
+
+	stream := &workerModelStream{}
+	if err := stream.observe(codesessions.HarnessTextDelta, "0", "PREFIX-1\n"); err != nil {
+		t.Fatalf("observe delta 1: %v", err)
+	}
+	if err := stream.observe(codesessions.HarnessTextDelta, "0", "LINE-0001\n"); err != nil {
+		t.Fatalf("observe delta 2: %v", err)
+	}
+	watcher.setCapture(stream.interruptedText)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if watcher.bind(controlTarget{
+		sessionUUID:  sessionUUID,
+		threadUUID:   sessionUUID,
+		turnUUID:     turnUUID,
+		rootTurnUUID: turnUUID,
+		workerEpoch:  7,
+	}, cancel) {
+		t.Fatal("unexpected early cancel")
+	}
+
+	preview, err := pubQueue.RequestCancel(ctx, db.HarnessControlSignal{
+		Action:      db.HarnessControlActionCancel,
+		Reason:      db.HarnessControlReasonUserInterrupt,
+		SessionUUID: sessionUUID,
+		ThreadUUID:  sessionUUID,
+	})
+	if err != nil {
+		t.Fatalf("RequestCancel failed: %v", err)
+	}
+	if preview == nil {
+		t.Fatal("expected non-nil interrupted preview")
+	}
+	if preview.TurnUUID != turnUUID || preview.ThreadUUID != sessionUUID || preview.WorkerEpoch != 7 {
+		t.Fatalf("unexpected preview scope: %+v", preview)
+	}
+	if preview.Text != "PREFIX-1\nLINE-0001\n" {
+		t.Fatalf("preview.Text = %q, want %q", preview.Text, "PREFIX-1\nLINE-0001\n")
+	}
+	waitContextCanceled(t, runCtx, "RequestCancel should cancel runCtx")
+	if err := stream.observe(codesessions.HarnessTextDelta, "0", "LATE-DELTA"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("late delta after capture err = %v, want context.Canceled", err)
+	}
 }
 
 func BenchmarkWatchControlSteadyState(b *testing.B) {

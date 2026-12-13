@@ -13,6 +13,21 @@ var (
 	ErrStepRejected     = errors.New("harness step rejected")
 )
 
+type StepRejectedError struct {
+	Reason string
+}
+
+func (e *StepRejectedError) Error() string {
+	if e == nil || e.Reason == "" {
+		return ErrStepRejected.Error()
+	}
+	return fmt.Sprintf("%s: %s", ErrStepRejected, e.Reason)
+}
+
+func (e *StepRejectedError) Unwrap() error {
+	return ErrStepRejected
+}
+
 type Extension interface {
 	Name() string
 	Register(b *ExtensionBuilder) error
@@ -114,6 +129,31 @@ type ModelErrorNext func(ctx context.Context, req ModelErrorRequest) (ModelError
 
 type ModelErrorMiddleware func(ctx context.Context, req ModelErrorRequest, next ModelErrorNext) (ModelErrorDecision, error)
 
+type RetryContextRequest struct {
+	ThreadID                 ThreadID
+	Provider                 string
+	ModelID                  string
+	APIBackend               string
+	Effort                   string
+	Attempt                  int
+	ContextWindow            int64
+	ReservedCompletionTokens int64
+	Tools                    []ToolSchema
+	Inputs                   []StepInput
+	History                  []Message
+	Prompt                   AssembledPrompt
+	RefreshContexts          PromptContextRefreshFunc
+}
+
+type RetryContextDecision struct {
+	Prompt           AssembledPrompt
+	InjectedMessages []InjectedMessage
+}
+
+type RetryContextNext func(ctx context.Context, req RetryContextRequest) (RetryContextDecision, error)
+
+type RetryContextMiddleware func(ctx context.Context, req RetryContextRequest, next RetryContextNext) (RetryContextDecision, error)
+
 type HistoryProjectionInput struct {
 	ThreadID   ThreadID
 	ModelID    string
@@ -159,6 +199,7 @@ type ExtensionBuilder struct {
 	prompt            *PromptAssembler
 	tools             *ToolRegistry
 	preSteps          []middlewareEntry[PreStepMiddleware]
+	retryContexts     []middlewareEntry[RetryContextMiddleware]
 	historyProjectors []middlewareEntry[HistoryProjector]
 	postModels        []middlewareEntry[PostModelMiddleware]
 	modelErrors       []middlewareEntry[ModelErrorMiddleware]
@@ -233,6 +274,15 @@ func (b *ExtensionBuilder) UsePreStep(name string, priority int, mw PreStepMiddl
 		return b
 	}
 	b.preSteps = append(b.preSteps, middlewareEntry[PreStepMiddleware]{name: name, priority: priority, seq: len(b.preSteps), fn: mw})
+	return b
+}
+
+func (b *ExtensionBuilder) UseRetryContext(name string, priority int, mw RetryContextMiddleware) *ExtensionBuilder {
+	if name == "" || mw == nil {
+		b.errs = append(b.errs, fmt.Errorf("%w: retry-context middleware %q requires a name and handler", ErrInvalidExtension, name))
+		return b
+	}
+	b.retryContexts = append(b.retryContexts, middlewareEntry[RetryContextMiddleware]{name: name, priority: priority, seq: len(b.retryContexts), fn: mw})
 	return b
 }
 
@@ -330,6 +380,7 @@ type StepPipeline struct {
 	tools             *ToolRegistry
 	toolPipeline      *ToolPipeline
 	preSteps          []middlewareEntry[PreStepMiddleware]
+	retryContexts     []middlewareEntry[RetryContextMiddleware]
 	historyProjectors []middlewareEntry[HistoryProjector]
 	postModels        []middlewareEntry[PostModelMiddleware]
 	modelErrors       []middlewareEntry[ModelErrorMiddleware]
@@ -352,6 +403,7 @@ func (b *ExtensionBuilder) Build() (*StepPipeline, error) {
 			observers: slices.Clone(b.toolObservers),
 		},
 		preSteps:          sortMiddlewareEntries(b.preSteps),
+		retryContexts:     sortMiddlewareEntries(b.retryContexts),
 		historyProjectors: sortMiddlewareEntries(b.historyProjectors),
 		postModels:        sortMiddlewareEntries(b.postModels),
 		modelErrors:       sortMiddlewareEntries(b.modelErrors),
@@ -416,6 +468,25 @@ func (p *StepPipeline) RunPreStep(ctx context.Context, req PreStepRequest) (PreS
 		entry := p.preSteps[i]
 		downstream := next
 		next = func(stepCtx context.Context, current PreStepRequest) (PreStepDecision, error) {
+			return entry.fn(stepCtx, current, downstream)
+		}
+	}
+	return next(ctx, req)
+}
+
+func (p *StepPipeline) RunRetryContext(ctx context.Context, req RetryContextRequest) (RetryContextDecision, error) {
+	next := func(_ context.Context, current RetryContextRequest) (RetryContextDecision, error) {
+		return RetryContextDecision{
+			Prompt: current.Prompt,
+		}, nil
+	}
+	if p == nil {
+		return next(ctx, req)
+	}
+	for i := len(p.retryContexts) - 1; i >= 0; i-- {
+		entry := p.retryContexts[i]
+		downstream := next
+		next = func(stepCtx context.Context, current RetryContextRequest) (RetryContextDecision, error) {
 			return entry.fn(stepCtx, current, downstream)
 		}
 	}

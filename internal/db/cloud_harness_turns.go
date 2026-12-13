@@ -57,21 +57,27 @@ type HarnessTurnDelivery struct {
 }
 
 type HarnessTurnClaim struct {
-	Lease          HarnessTurnLease
-	Session        Session
-	CodeSession    CodeSession
-	State          string
-	TurnNumber     int
-	StepNumber     int
-	InputEventUUID string
-	ParentTurnUUID string
-	Subagent       *SessionThread
-	Task           HarnessTask
-	Watermark      HarnessThreadWatermark
-	TraceAnchor    HarnessTraceAnchor
-	LLMRetry       *HarnessLLMRetryState
-	HitMaxTokens   bool
-	Superseded     bool
+	Lease             HarnessTurnLease
+	Session           Session
+	CodeSession       CodeSession
+	State             string
+	TurnNumber        int
+	StepNumber        int
+	InputEventUUID    string
+	ParentTurnUUID    string
+	Subagent          *SessionThread
+	Task              HarnessTask
+	Watermark         HarnessThreadWatermark
+	TraceAnchor       HarnessTraceAnchor
+	LLMRetry          *HarnessLLMRetryState
+	HitMaxTokens      bool
+	TurnContinuations int
+	ContinueMessages  []HarnessContinuationMessage
+	Superseded        bool
+}
+
+func (c HarnessTurnClaim) CanContinueTurn() bool {
+	return c.TurnContinuations < HarnessMaxTurnContinuations
 }
 
 func (c HarnessTurnClaim) RootTurnUUID() string {
@@ -90,6 +96,7 @@ const (
 	HarnessModelThinking
 	HarnessModelDeferRetry
 	HarnessModelTerminalError
+	HarnessModelRejected
 )
 
 type HarnessModelCompletion struct {
@@ -98,6 +105,7 @@ type HarnessModelCompletion struct {
 	UserText            string
 	UserBlocks          []harness.UserContentBlock
 	InjectedMessages    []harness.MessageWithID
+	ContinueMessages    []harness.MessageWithID
 	Compact             bool
 	HitMaxTokens        bool
 	PreCompactionTokens int64
@@ -105,6 +113,7 @@ type HarnessModelCompletion struct {
 	TokenAnchor         *HarnessTokenAnchor
 	DeferredRetry       *HarnessLLMRetryState
 	ErrorType           string
+	RejectReason        string
 }
 
 func (r harnessTurnRow) isChild() bool {
@@ -235,20 +244,22 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		parentTurnUUID = *row.ParentTurnUUID
 	}
 	return HarnessTurnClaim{
-		Lease:          lease,
-		Session:        session,
-		CodeSession:    code.session(),
-		State:          "running",
-		TurnNumber:     row.TurnNumber,
-		StepNumber:     row.StepNumber,
-		InputEventUUID: row.historyInputID(),
-		ParentTurnUUID: parentTurnUUID,
-		Subagent:       subagent,
-		Task:           task,
-		Watermark:      watermark,
-		TraceAnchor:    row.traceAnchor(),
-		LLMRetry:       row.llmRetry(task),
-		HitMaxTokens:   row.HitMaxTokens,
+		Lease:             lease,
+		Session:           session,
+		CodeSession:       code.session(),
+		State:             "running",
+		TurnNumber:        row.TurnNumber,
+		StepNumber:        row.StepNumber,
+		InputEventUUID:    row.historyInputID(),
+		ParentTurnUUID:    parentTurnUUID,
+		Subagent:          subagent,
+		Task:              task,
+		Watermark:         watermark,
+		TraceAnchor:       row.traceAnchor(),
+		LLMRetry:          row.llmRetry(task),
+		HitMaxTokens:      row.HitMaxTokens,
+		TurnContinuations: row.TurnContinuations,
+		ContinueMessages:  row.continueMessages(task),
 	}, nil
 }
 
@@ -395,12 +406,12 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 			return resultEvents, err
 		}
 	}
-	if row.isChild() && (phase == HarnessModelEnd || phase == HarnessModelTerminalError || row.Attempts >= HarnessModelAttempts) {
+	if row.isChild() && (phase == HarnessModelEnd || phase == HarnessModelRejected || phase == HarnessModelTerminalError || row.Attempts >= HarnessModelAttempts) {
 		var childCompletion *HarnessModelCompletion
-		if phase == HarnessModelEnd {
+		if phase == HarnessModelEnd || phase == HarnessModelRejected {
 			childCompletion = completion
 		}
-		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, childCompletion)
+		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, phase, childCompletion)
 		return append(batch.Events, extra...), err
 	}
 	errorType := ""
@@ -497,6 +508,15 @@ func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, s
 		}
 		return true, stored, checkpointHarnessTool(ctx, mapper, lease, first, "pending")
 	}
+	if len(completion.ContinueMessages) > 0 && row.canContinueTurn() {
+		if !row.isChild() && !slices.ContainsFunc(stored, func(event SessionEvent) bool {
+			return event.EventType == "agent.message" || event.EventType == "agent.thinking" || event.EventType == "span.model_request_end"
+		}) {
+			return false, nil, ErrInvalidState
+		}
+		err = advanceHarnessTurnContinueTx(ctx, mapper, lease, completion.ContinueMessages, completion.HitMaxTokens)
+		return true, stored, err
+	}
 	if !shouldCompact {
 		return false, nil, nil
 	}
@@ -529,6 +549,34 @@ func markHarnessCompactAfterToolsTx(ctx context.Context, mapper CloudHarnessMapp
 	}))
 }
 
+func advanceHarnessTurnContinueTx(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, messages []harness.MessageWithID, hitMaxTokens bool) error {
+	payload := make([]HarnessContinuationMessage, 0, len(messages))
+	for _, entry := range messages {
+		user, ok := entry.Message.(harness.UserMessage)
+		if !ok || user.Text == "" {
+			return ErrInvalidState
+		}
+		payload = append(payload, HarnessContinuationMessage{
+			ID:     entry.ID,
+			Text:   user.Text,
+			Source: user.Source,
+		})
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if err := requireHarnessLease(mapper.AdvanceTurnContinue(ctx, harnessTurnContinueParams{
+		Lease:        lease,
+		TaskUUID:     uuid.NewString(),
+		MessagesJSON: string(raw),
+		HitMaxTokens: hitMaxTokens,
+	})); err != nil {
+		return err
+	}
+	return mapper.RevokeModelLease(ctx, lease)
+}
+
 func confirmHarnessModelInputTx(ctx context.Context, executor yourbatis.Executor, session Session, row harnessTurnRow, events []SessionEvent) ([]SessionEvent, error) {
 	mapper := NewSessionEventMapper(executor)
 	input, err := mapper.FindByUUID(ctx, session.WorkspaceUUID, session.UUID, row.InputEventUUID)
@@ -554,6 +602,11 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 		})
 		if index < 0 {
 			return nil, ErrInvalidState
+		}
+		result.State, stopReason = "completed", "end_turn"
+	} else if phase == HarnessModelRejected {
+		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
+			return nil, err
 		}
 		result.State, stopReason = "completed", "end_turn"
 	} else if phase == HarnessModelTerminalError || row.Attempts >= HarnessModelAttempts {

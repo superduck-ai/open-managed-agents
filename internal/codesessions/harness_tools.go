@@ -16,6 +16,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/toolpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools/executor"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -534,10 +535,14 @@ func (h *Handler) harnessToolOutcome(ctx context.Context, code db.CodeSession, s
 	if err := h.restoreToolCallResult(ctx, &call); err != nil {
 		return sessioncontract.HarnessToolResult{}, err
 	}
-	return harnessSandboxResult(call), nil
+	return harnessSandboxResultWithSpill(ctx, call, h.toolSpillStore(code), code.SessionExternalID), nil
 }
 
 func harnessSandboxResult(call db.SandboxToolCall) sessioncontract.HarnessToolResult {
+	return harnessSandboxResultWithSpill(context.Background(), call, nil, "")
+}
+
+func harnessSandboxResultWithSpill(ctx context.Context, call db.SandboxToolCall, spillStore toolpolicy.SpillStore, sessionExternalID string) sessioncontract.HarnessToolResult {
 	result := sessioncontract.HarnessToolResult{Failed: true}
 	switch call.State {
 	case "expired":
@@ -547,7 +552,7 @@ func harnessSandboxResult(call db.SandboxToolCall) sessioncontract.HarnessToolRe
 	case "lost":
 		result.Text = "Remote tool outcome is unknown. Verify external state before repeating operations with side effects."
 	default:
-		return harnessSandboxContent(call)
+		return runSandboxResultPipelineWithSpill(ctx, call, spillStore, sessionExternalID)
 	}
 	return result
 }
@@ -587,7 +592,7 @@ func successfulSandboxBashStdout(content []ModelRequestContent, structured json.
 		}
 	}
 	stdout, preview := *summary.Stdout, *content[0].Text
-	if len(stdout) > sessioncontract.HarnessToolResultMaxBytes || preview != stdout && !(stdout == "" && preview == "(no output)") {
+	if preview != stdout && !(stdout == "" && preview == "(no output)") {
 		return "", false
 	}
 	if len(content) == 2 && !matchesSandboxExecutionSummary(content[1], structured) {

@@ -16,10 +16,12 @@ const (
 	// FileSource 是 managed-agent File resource 唯一允许的 Filestore source。
 	FileSource = "/uploads"
 	// SandboxUploadsMount 是 FileSource 在 Sandbox 中的挂载点。
-	SandboxUploadsMount    = "/mnt/session/uploads"
-	OutputsRoot            = "/outputs"
-	MessageAttachmentsRoot = FileSource + "/message_attachments"
-	SandboxOutputsMount    = "/mnt/user-data/outputs"
+	SandboxUploadsMount     = "/mnt/session/uploads"
+	OutputsRoot             = "/outputs"
+	MessageAttachmentsRoot  = FileSource + "/message_attachments"
+	ToolResultsRoot         = "/tool_results"
+	SandboxOutputsMount     = "/mnt/user-data/outputs"
+	SandboxToolResultsMount = "/mnt/user-data/tool_results"
 )
 
 func SandboxPath(namespacePath string) string {
@@ -29,6 +31,7 @@ func SandboxPath(namespacePath string) string {
 	}{
 		{namespace: FileSource, mount: SandboxUploadsMount},
 		{namespace: OutputsRoot, mount: SandboxOutputsMount},
+		{namespace: ToolResultsRoot, mount: SandboxToolResultsMount},
 	} {
 		if namespacePath == mapping.namespace {
 			return mapping.mount

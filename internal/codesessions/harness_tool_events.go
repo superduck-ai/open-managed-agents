@@ -123,7 +123,7 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 	if !found {
 		return HarnessToolEventDecision{}
 	}
-	result := harnessSandboxResult(call)
+	result := harnessSandboxResultWithSpill(ctx, call, h.toolSpillStore(code), code.SessionExternalID)
 	payload, err := marshalHarnessToolResultPayload(code.ExternalID, call.ThreadID, inspection.Tool, result)
 	if err != nil {
 		h.logger.WarnContext(ctx, "marshal harness tool result payload failed", "call_uuid", event.CallUUID, "error", err)

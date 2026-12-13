@@ -3,6 +3,7 @@ package toolpolicy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -12,11 +13,17 @@ const ToolTimeoutExtensionName = "tool-timeout"
 
 type ToolSpillFunc func(ctx context.Context, exec harness.ToolExecution, text string) (string, error)
 
+type ToolSpillOwnerFunc func(ctx context.Context, exec harness.ToolExecution) (SpillOwner, bool)
+
 type ToolOutputLimitConfig struct {
-	MaxBytes int
-	MaxRunes int
-	Suffix   string
-	Spill    ToolSpillFunc
+	MaxBytes          int
+	MaxRunes          int
+	Suffix            string
+	Spill             ToolSpillFunc
+	SpillStore        SpillStore
+	SpillPreviewBytes int
+	SpillOwner        ToolSpillOwnerFunc
+	SkipSpillTools    []string
 }
 
 type toolOutputLimitExtension struct {
@@ -31,6 +38,72 @@ func NewToolOutputLimitExtension(name string, priority int, cfg ToolOutputLimitC
 
 func (e toolOutputLimitExtension) Name() string {
 	return e.name
+}
+
+func (e toolOutputLimitExtension) shouldSkipSpill(toolName string) bool {
+	for _, skipped := range e.config.SkipSpillTools {
+		if strings.EqualFold(skipped, toolName) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e toolOutputLimitExtension) effectiveSpillPreviewLimits() (int, int, bool) {
+	maxBytes := e.config.SpillPreviewBytes
+	if maxBytes <= 0 {
+		maxBytes = e.config.MaxBytes
+	}
+	if e.config.MaxBytes > 0 && maxBytes > e.config.MaxBytes {
+		maxBytes = e.config.MaxBytes
+	}
+	maxRunes := e.config.MaxRunes
+	if maxBytes <= 0 && maxRunes <= 0 {
+		return 0, 0, false
+	}
+	return maxBytes, maxRunes, true
+}
+
+func (e toolOutputLimitExtension) spillWithStore(ctx context.Context, exec harness.ToolExecution, text string) (string, bool) {
+	if e.config.SpillStore == nil || e.shouldSkipSpill(exec.Call.Name) {
+		return "", false
+	}
+	previewBytes, previewRunes, ok := e.effectiveSpillPreviewLimits()
+	if !ok {
+		return "", false
+	}
+	var owner SpillOwner
+	if e.config.SpillOwner != nil {
+		resolved, ok := e.config.SpillOwner(ctx, exec)
+		if !ok {
+			return "", false
+		}
+		owner = resolved
+	} else {
+		owner = SpillOwner{SessionID: string(exec.ThreadID)}
+	}
+	if owner.SessionID == "" {
+		return "", false
+	}
+	toolName := exec.Call.Name
+	if toolName == "" {
+		toolName = "tool"
+	}
+	ref, err := e.config.SpillStore.SaveText(ctx, SaveTextSpill{
+		Owner: owner,
+		Source: SpillSource{
+			Kind:     "tool",
+			ToolName: toolName,
+			CallID:   string(exec.Call.ID),
+			Label:    "result",
+		},
+		SuggestedName: toolName + ".txt",
+		Content:       text,
+	})
+	if err != nil {
+		return "", false
+	}
+	return FormatSpilledTextWithLimits(text, previewBytes, previewRunes, ref)
 }
 
 func (e toolOutputLimitExtension) Register(b *harness.ExtensionBuilder) error {
@@ -50,12 +123,16 @@ func (e toolOutputLimitExtension) Register(b *harness.ExtensionBuilder) error {
 		if !exceedsToolOutputLimit(text, e.config.MaxBytes, e.config.MaxRunes) {
 			return decision, nil
 		}
-		if e.config.Spill != nil {
+		if e.config.Spill != nil && !e.shouldSkipSpill(exec.Call.Name) {
 			spilled, spillErr := e.config.Spill(ctx, exec, text)
 			if spillErr == nil {
 				decision.Result.Text = spilled
 				return decision, nil
 			}
+		}
+		if spilled, ok := e.spillWithStore(ctx, exec, text); ok {
+			decision.Result.Text = spilled
+			return decision, nil
 		}
 		decision.Result.Text = TruncateToolOutput(text, e.config.MaxBytes, e.config.MaxRunes, suffix)
 		return decision, nil

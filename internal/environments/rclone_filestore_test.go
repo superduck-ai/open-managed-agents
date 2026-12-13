@@ -30,7 +30,7 @@ func TestBuildRcloneMultimountConfig(t *testing.T) {
 	}
 	wantSources := []string{"/outputs", "/uploads", "/transcripts", "/tool_results", "/skills"}
 	wantDestinations := []string{"/mnt/user-data/outputs", "/mnt/session/uploads", "/mnt/transcripts", "/mnt/user-data/tool_results", "/root/.claude/skills"}
-	wantCaches := []float64{3600, 1, 10, 3, 60}
+	wantCaches := []float64{3600, 1, 10, 1, 60}
 	for index, mount := range got.Mounts[:4] {
 		if mount.Source != wantSources[index] || mount.Destination != wantDestinations[index] || mount.CacheDurationSeconds != wantCaches[index] {
 			t.Fatalf("mount %d = %+v", index, mount)

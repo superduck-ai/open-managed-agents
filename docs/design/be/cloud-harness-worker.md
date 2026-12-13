@@ -78,7 +78,7 @@ flowchart LR
   - 提供不可变 `Executor`（构造期预构建只读 `PoolRunner` 映射表与预排序中间件切片，零运行期锁与重复分配），统一承接 `Evaluate`（策略前置评估）、`CheckGuards`（单调守卫复检）、`Execute`（解析定义 -> 可选 JSON 参数校验 -> `BeforeDispatch` -> 按 `ToolPool` 路由到对应 `PoolRunner` 或可选 `FallbackInline` -> `DispatchImmediate` 自动进 `AfterResult`，`PreToolAsk`/`DispatchParked` 直接返回挂起态）、`Settle`（供异步池终端结果回流后统一走 `AfterResult`）与 `ExecuteBatch`（按 `IsConcurrencySafe` 并发池 + 排他屏障 + 按模型顺序结算）。
 - **OMA 宿主收敛与 NATS 异步派发边界不变**：
   - `oma-harness-worker` 在 `buildToolStep` 中通过 `ext/tools.Registry` + `Include(CoreRegistrySource, HarnessExecutionToolDefinitions, lazy MCP FuncSource)` 组合并冻结本步 `ToolStep`（无 MCP 配置时不发起 HTTP 查询），保持 KV Cache 前缀与工具排序逐字节不变。
-  - `internal/codesessions` 使用缓存的不可变 `*executor.Executor` 单例收敛 `harness_tool_pipeline.go`（`Evaluate` / `CheckGuards` / `Settle`：Sandbox 与 MCP 各自归一化并共享 64 KiB 输出截断，Control 池不截断）与 `completeHarnessTool`（`ToolPoolControl` 路由 `skill` 与 `subagent` 委派、`ToolPoolSandbox` 路由沙箱结果结算）。
+  - `internal/codesessions` 使用缓存的不可变 `*executor.Executor` 单例收敛 `harness_tool_pipeline.go`（`Evaluate` / `CheckGuards` / `Settle`：Sandbox 与 MCP 各自归一化并共享 64 KiB 输出上限——超限时优先经 `FilestoreToolSpillStore` 落盘至 Session Filestore `/tool_results/` 并返回 ≤ 16 KiB 头尾预览与 `/mnt/user-data/tool_results/...` 路径提示，`Read` 工具、无沙箱读取能力的 MCP-only 线程或落盘失败自动降级为 64 KiB 硬截断；Control 池不截断）与 `completeHarnessTool`（`ToolPoolControl` 路由 `skill` 与 `subagent` 委派、`ToolPoolSandbox` 路由沙箱结果结算）。
   - NATS JetStream 异步工具派发与回传链路（`OMA_HARNESS_TOOL_EXECUTE`、`OMA_HARNESS_TOOL_EVENTS`、PG Outbox `publishDispatchableHarnessToolExecutions`、`handleSandboxToolExecution` 与 `internal/mcpworker` 执行循环）保持完全不变，异步终态结果继续通过 `executor.Settle` 统一结算。
 
 ```mermaid

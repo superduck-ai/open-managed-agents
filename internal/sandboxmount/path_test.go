@@ -142,6 +142,8 @@ func TestSandboxPath(t *testing.T) {
 		{name: "input file", namespacePath: "/uploads/reports/input.csv", want: "/mnt/session/uploads/reports/input.csv"},
 		{name: "outputs root", namespacePath: "/outputs", want: "/mnt/user-data/outputs"},
 		{name: "output file", namespacePath: "/outputs/reports/result.csv", want: "/mnt/user-data/outputs/reports/result.csv"},
+		{name: "tool results root", namespacePath: "/tool_results", want: "/mnt/user-data/tool_results"},
+		{name: "tool result file", namespacePath: "/tool_results/bash-call1.txt", want: "/mnt/user-data/tool_results/bash-call1.txt"},
 		{name: "similar prefix", namespacePath: "/uploads-copy/file.txt", want: "/uploads-copy/file.txt"},
 		{name: "other namespace", namespacePath: "/transcripts/session.jsonl", want: "/transcripts/session.jsonl"},
 	} {

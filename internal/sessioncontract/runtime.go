@@ -15,6 +15,7 @@ const BrainRuntime = "oma_brain_dsh"
 const HarnessInputMaxBytes = 512 << 10
 const HarnessImageInputMaxBytes = 4 << 20
 const HarnessToolResultMaxBytes = 64 << 10
+const HarnessToolResultSpillPreviewMaxBytes = 16 << 10
 const HarnessToolMediaMaxBytes = 5 << 20
 const HarnessMaxSubagentThreads = 25
 

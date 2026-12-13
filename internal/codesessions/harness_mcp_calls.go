@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/toolpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -138,6 +139,10 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 
 func FormatHarnessMCPResult(state string, rawJSON json.RawMessage, errMsg string) sessioncontract.HarnessToolResult {
 	return runMCPResultPipeline(state, rawJSON, errMsg)
+}
+
+func FormatHarnessMCPResultWithSpill(ctx context.Context, state string, rawJSON json.RawMessage, errMsg, toolName, callID string, spillStore toolpolicy.SpillStore, sessionExternalID string) sessioncontract.HarnessToolResult {
+	return runMCPResultPipelineWithSpill(ctx, state, rawJSON, errMsg, toolName, callID, spillStore, sessionExternalID)
 }
 
 func (h *Handler) maintainHarnessMCPToolCalls(ctx context.Context) error {

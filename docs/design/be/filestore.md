@@ -150,7 +150,7 @@ filesystem 的数据库 namespace 在 Session/resource 写事务完成时已经�
 | `/outputs`      | `/mnt/user-data/outputs`      | 读写 | 3600s          |
 | `/uploads`      | `/mnt/session/uploads`        | 只读 | 1s             |
 | `/transcripts`  | `/mnt/transcripts`            | 只读 | 10s            |
-| `/tool_results` | `/mnt/user-data/tool_results` | 只读 | 3s             |
+| `/tool_results` | `/mnt/user-data/tool_results` | 只读 | 1s             |
 | `/skills`       | `/root/.claude/skills`        | 只读 | 60s            |
 | `/memory/{slug}` | `/mnt/memory/{slug}`        | 快照 `read_write` / `read_only` | 1s |
 

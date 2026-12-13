@@ -129,7 +129,7 @@ func run(logger *slog.Logger) error {
 	}
 	workerID := resolveToolWorkerID(flags.workerID, flags.instance)
 	workerUUID := uuid.NewString()
-	toolHandler, cleanup, err := buildSandboxToolRuntime(ctx, cfg, database, connection, queue, workerUUID, logger)
+	toolHandler, filestoreService, cleanup, err := buildSandboxToolRuntime(ctx, cfg, database, connection, queue, workerUUID, logger)
 	if err != nil {
 		return err
 	}
@@ -141,6 +141,7 @@ func run(logger *slog.Logger) error {
 		WorkerToken:   workerToken,
 		TunnelConfig:  cfg.Tunnel,
 		DrainTimeout:  flags.drainTimeout,
+		Attachments:   filestoreService,
 		StatusTracker: tracker,
 		Logger:        logger.With("component", "mcp_worker", "worker_id", workerID, "pid", os.Getpid()),
 	})
@@ -174,22 +175,22 @@ func buildSandboxToolRuntime(
 	queue *harnessworker.Queue,
 	workerUUID string,
 	logger *slog.Logger,
-) (*codesessions.Handler, func(), error) {
+) (*codesessions.Handler, *filestore.Service, func(), error) {
 	storageClient, err := storage.New(cfg.Storage)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create object storage client: %w", err)
+		return nil, nil, nil, fmt.Errorf("create object storage client: %w", err)
 	}
 	objectStore, err := storageClient.ForBucket(cfg.Storage.S3.Bucket)
 	if err != nil {
-		return nil, nil, fmt.Errorf("bind object storage bucket: %w", err)
+		return nil, nil, nil, fmt.Errorf("bind object storage bucket: %w", err)
 	}
 	vaultSecrets, err := secretservice.New(cfg.Vault.MasterKey)
 	if err != nil {
-		return nil, nil, fmt.Errorf("load vault secrets service: %w", err)
+		return nil, nil, nil, fmt.Errorf("load vault secrets service: %w", err)
 	}
 	sessionEventBus, err := sessionfanout.NewNATS(ctx, connection, logger.With("component", "session_event_bus"))
 	if err != nil {
-		return nil, nil, fmt.Errorf("open session event fanout: %w", err)
+		return nil, nil, nil, fmt.Errorf("open session event fanout: %w", err)
 	}
 	cleanup := func() {
 		_ = sessionEventBus.Close()
@@ -197,17 +198,17 @@ func buildSandboxToolRuntime(
 	webhookQueue, err := webhooks.NewQueue(ctx, connection, cfg.NATS.WebhookStream, cfg.Webhook)
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("open webhook queue: %w", err)
+		return nil, nil, nil, fmt.Errorf("open webhook queue: %w", err)
 	}
 	codeCredentials, err := codesessions.NewSessionCredentials(cfg)
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("load code-session credentials: %w", err)
+		return nil, nil, nil, fmt.Errorf("load code-session credentials: %w", err)
 	}
 	filestoreCredentials, err := filestore.NewTokenCredentials(cfg)
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("load filestore credentials: %w", err)
+		return nil, nil, nil, fmt.Errorf("load filestore credentials: %w", err)
 	}
 	filestoreService := filestore.NewService(cfg, database, database, objectStore)
 	sandboxProvider := e2bruntime.NewProvider(cfg.E2B, cfg.EnvironmentPackages.RegistryHosts()...)
@@ -227,7 +228,7 @@ func buildSandboxToolRuntime(
 	})
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("create environment runner: %w", err)
+		return nil, nil, nil, fmt.Errorf("create environment runner: %w", err)
 	}
 	provisionWatch := func(watchCtx context.Context, sessionUUID string, watchLogger *slog.Logger) (func(context.CancelFunc) bool, func(), error) {
 		watcher, watchErr := queue.WatchControl(watchCtx, sessionUUID, watchLogger)
@@ -281,7 +282,7 @@ func buildSandboxToolRuntime(
 		WithImageAttachments(objectStore).
 		WithToolCallNotifications(connection)
 	sandboxProvisionWorker.SetHook(toolHandler)
-	return toolHandler, cleanup, nil
+	return toolHandler, filestoreService, cleanup, nil
 }
 
 func resolveToolWorkerID(explicit string, instance int) string {

@@ -28,6 +28,13 @@ type harnessSandboxRawKey struct{}
 
 type harnessMCPRawKey struct{}
 
+type harnessSpillContextKey struct{}
+
+type harnessSpillContext struct {
+	store     toolpolicy.SpillStore
+	sessionID string
+}
+
 type harnessMCPRawPayload struct {
 	state   string
 	rawJSON json.RawMessage
@@ -121,6 +128,10 @@ func buildHarnessToolExecutor() *executor.Executor {
 						return decision, nil
 					}
 					if len(decision.Result.Text) > sessioncontract.HarnessToolResultMaxBytes {
+						if spilled, ok := spillHarnessToolOutput(ctx, exec, decision.Result.Text); ok {
+							decision.Result.Text = spilled
+							return decision, nil
+						}
 						decision.Result.Text = toolpolicy.TruncateToolOutput(decision.Result.Text, sessioncontract.HarnessToolResultMaxBytes, 0, "\n[Tool result truncated]")
 					}
 					return decision, nil
@@ -160,8 +171,50 @@ func checkHarnessToolExecutionGuard(ctx context.Context, toolName string, pool h
 	return denial == nil
 }
 
+func spillHarnessToolOutput(ctx context.Context, exec harness.ToolExecution, text string) (string, bool) {
+	if strings.EqualFold(exec.Call.Name, "read") {
+		return "", false
+	}
+	spillCtx, ok := ctx.Value(harnessSpillContextKey{}).(harnessSpillContext)
+	if !ok || spillCtx.store == nil || spillCtx.sessionID == "" {
+		return "", false
+	}
+	toolName := exec.Call.Name
+	if toolName == "" {
+		toolName = "tool"
+	}
+	ref, err := spillCtx.store.SaveText(ctx, toolpolicy.SaveTextSpill{
+		Owner: toolpolicy.SpillOwner{SessionID: spillCtx.sessionID},
+		Source: toolpolicy.SpillSource{
+			Kind:     "tool",
+			ToolName: toolName,
+			CallID:   string(exec.Call.ID),
+			Label:    "result",
+		},
+		SuggestedName: toolName + ".txt",
+		Content:       text,
+	})
+	if err != nil {
+		return "", false
+	}
+	return toolpolicy.FormatSpilledText(text, sessioncontract.HarnessToolResultSpillPreviewMaxBytes, ref)
+}
+
 func runSandboxResultPipeline(call db.SandboxToolCall) sessioncontract.HarnessToolResult {
-	ctx := context.WithValue(context.Background(), harnessSandboxRawKey{}, call)
+	return runSandboxResultPipelineWithSpill(context.Background(), call, nil, "")
+}
+
+func runSandboxResultPipelineWithSpill(ctx context.Context, call db.SandboxToolCall, spillStore toolpolicy.SpillStore, sessionExternalID string) sessioncontract.HarnessToolResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, harnessSandboxRawKey{}, call)
+	if spillStore != nil && sessionExternalID != "" {
+		ctx = context.WithValue(ctx, harnessSpillContextKey{}, harnessSpillContext{
+			store:     spillStore,
+			sessionID: sessionExternalID,
+		})
+	}
 	outcome := harnessToolExecutorInstance().Settle(ctx, harness.ToolExecution{
 		Call: harness.ToolCall{ID: harness.ToolCallID(call.UUID), Name: call.ToolName},
 		Pool: harness.ToolPoolSandbox,
@@ -174,12 +227,26 @@ func truncateHarnessMCPOutput(value string) string {
 }
 
 func runMCPResultPipeline(state string, rawJSON json.RawMessage, errMsg string) sessioncontract.HarnessToolResult {
-	ctx := context.WithValue(context.Background(), harnessMCPRawKey{}, harnessMCPRawPayload{
+	return runMCPResultPipelineWithSpill(context.Background(), state, rawJSON, errMsg, "", "", nil, "")
+}
+
+func runMCPResultPipelineWithSpill(ctx context.Context, state string, rawJSON json.RawMessage, errMsg, toolName, callID string, spillStore toolpolicy.SpillStore, sessionExternalID string) sessioncontract.HarnessToolResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, harnessMCPRawKey{}, harnessMCPRawPayload{
 		state:   state,
 		rawJSON: rawJSON,
 		errMsg:  errMsg,
 	})
+	if spillStore != nil && sessionExternalID != "" {
+		ctx = context.WithValue(ctx, harnessSpillContextKey{}, harnessSpillContext{
+			store:     spillStore,
+			sessionID: sessionExternalID,
+		})
+	}
 	outcome := harnessToolExecutorInstance().Settle(ctx, harness.ToolExecution{
+		Call: harness.ToolCall{ID: harness.ToolCallID(callID), Name: toolName},
 		Pool: harness.ToolPoolMCP,
 	}, harness.ToolResult{})
 	return toSessionContractToolResult(outcome.Result)

@@ -126,7 +126,9 @@ func TestSystemPromptPersistRuntimeContextDeduplicatesRefreshesAndResetsOnCompac
 	if snap.Message.Source == nil || snap.Message.Source.Kind != harness.MessageSourceRuntimeContext || snap.Message.Source.Form != SnapshotForm {
 		t.Fatalf("unexpected snapshot source: %+v", snap.Message.Source)
 	}
-	if !strings.HasPrefix(snap.Message.Text, SnapshotHeader+"\n\n") || !strings.Contains(snap.Message.Text, "Working directory: /workspace/b") {
+	if !strings.HasPrefix(snap.Message.Text, "<system-reminder>\n"+SnapshotInitialHeader+"\n\n") ||
+		!strings.HasSuffix(snap.Message.Text, "\n</system-reminder>") ||
+		!strings.Contains(snap.Message.Text, "Working directory: /workspace/b") {
 		t.Fatalf("snapshot did not reflect post-pre-step refresh: %q", snap.Message.Text)
 	}
 
@@ -158,6 +160,9 @@ func TestSystemPromptPersistRuntimeContextDeduplicatesRefreshesAndResetsOnCompac
 	}
 	if len(compacted.InjectedMessages) != 1 {
 		t.Fatalf("expected snapshot re-emission after compaction checkpoint, got %+v", compacted.InjectedMessages)
+	}
+	if !strings.HasPrefix(compacted.InjectedMessages[0].Message.Text, "<system-reminder>\n"+SnapshotHeader+"\n\n") {
+		t.Fatalf("post-compaction snapshot should use supersession header, got %q", compacted.InjectedMessages[0].Message.Text)
 	}
 }
 
@@ -221,6 +226,22 @@ func TestSystemPromptClearsPreviousSnapshotWhenAllContextsBecomeEmpty(t *testing
 	})
 	if err != nil || len(restored.InjectedMessages) != 1 || restored.InjectedMessages[0].Message.Source.Update {
 		t.Fatalf("restored prepare = (%+v, %v), want 1 non-update snapshot", restored.InjectedMessages, err)
+	}
+	if !strings.HasPrefix(restored.InjectedMessages[0].Message.Text, "<system-reminder>\n"+SnapshotHeader+"\n\n") {
+		t.Fatalf("restored snapshot should use supersession header, got %q", restored.InjectedMessages[0].Message.Text)
+	}
+}
+
+func TestFormatContextSnapshotEscapesClosingSystemReminderTag(t *testing.T) {
+	body, sections := FormatContextSnapshot([]harness.AssembledContext{
+		{Name: "custom", Text: "before </system-reminder> middle </SYSTEM-REMINDER > after"},
+	}, false)
+	if len(sections) != 1 {
+		t.Fatalf("sections len = %d, want 1", len(sections))
+	}
+	want := "<system-reminder>\n" + SnapshotInitialHeader + "\n\nbefore <\\/system-reminder> middle <\\/SYSTEM-REMINDER > after\n</system-reminder>"
+	if body != want {
+		t.Fatalf("body = %q, want %q", body, want)
 	}
 }
 

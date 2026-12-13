@@ -171,9 +171,9 @@ func projectRuntimeContextSnapshot(
 		}
 		prompt = refreshed
 	}
-	body, sections := FormatContextSnapshot(prompt.Contexts)
+	previous, found, hasEarlier := latestRuntimeContextState(history)
+	body, sections := FormatContextSnapshot(prompt.Contexts, hasEarlier)
 	prompt = prompt.ClearPersistedContexts()
-	previous, found := latestRuntimeContextSections(history)
 	update := false
 	if len(sections) == 0 {
 		if !found || len(previous) == 0 {

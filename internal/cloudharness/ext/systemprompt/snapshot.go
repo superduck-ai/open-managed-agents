@@ -3,6 +3,7 @@ package systemprompt
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -11,11 +12,14 @@ import (
 
 const (
 	SnapshotForm          = "snapshot"
-	SnapshotHeader        = "Current runtime context. This snapshot supersedes earlier runtime-context snapshots."
-	SnapshotClearedNotice = "Current runtime context. No runtime context is currently active; this supersedes earlier runtime-context snapshots."
+	SnapshotInitialHeader = "The following information describes your current session:"
+	SnapshotHeader        = "The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries."
+	SnapshotClearedNotice = "<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>"
 )
 
-func FormatContextSnapshot(contexts []harness.AssembledContext) (string, []harness.ContextSection) {
+var closingSystemReminderPattern = regexp.MustCompile(`(?i)</system-reminder\s*>`)
+
+func FormatContextSnapshot(contexts []harness.AssembledContext, supersedes bool) (string, []harness.ContextSection) {
 	sections := make([]harness.ContextSection, 0, len(contexts))
 	parts := make([]string, 0, len(contexts))
 	for _, item := range contexts {
@@ -32,23 +36,30 @@ func FormatContextSnapshot(contexts []harness.AssembledContext) (string, []harne
 	if len(sections) == 0 {
 		return "", nil
 	}
-	return SnapshotHeader + "\n\n" + strings.Join(parts, "\n\n"), sections
+	intro := SnapshotInitialHeader
+	if supersedes {
+		intro = SnapshotHeader
+	}
+	body := closingSystemReminderPattern.ReplaceAllStringFunc(strings.Join(parts, "\n\n"), func(tag string) string {
+		return "<\\" + tag[1:]
+	})
+	return "<system-reminder>\n" + intro + "\n\n" + body + "\n</system-reminder>", sections
 }
 
-func latestRuntimeContextSections(history []harness.Message) ([]harness.ContextSection, bool) {
+func latestRuntimeContextState(history []harness.Message) ([]harness.ContextSection, bool, bool) {
 	for i := len(history) - 1; i >= 0; i-- {
 		user, ok := history[i].(harness.UserMessage)
 		if !ok || user.Source == nil {
 			continue
 		}
 		if user.Source.Kind == harness.MessageSourceCompactionCheckpoint {
-			return nil, false
+			return nil, false, true
 		}
 		if user.Source.Kind == harness.MessageSourceRuntimeContext && user.Source.Form == SnapshotForm {
-			return user.Source.Sections, true
+			return user.Source.Sections, true, true
 		}
 	}
-	return nil, false
+	return nil, false, false
 }
 
 func contextSectionsEqual(left, right []harness.ContextSection) bool {

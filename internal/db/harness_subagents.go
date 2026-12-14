@@ -489,6 +489,10 @@ func harnessSubagentReportEvents(code CodeSession, primary, child SessionThread,
 	if err != nil {
 		return nil, err
 	}
+	publicText := result
+	if reason == HarnessInterrupted {
+		publicText = harnessInterruptedToolPublicText
+	}
 	id := derivedStatusEventID(tool.UUID, "tool_result")
 	payload := struct {
 		ID          string              `json:"id"`
@@ -497,7 +501,7 @@ func harnessSubagentReportEvents(code CodeSession, primary, child SessionThread,
 		Content     []harnessThreadText `json:"content"`
 		IsError     bool                `json:"is_error"`
 		ProcessedAt time.Time           `json:"processed_at"`
-	}{id, "agent.tool_result", maevents.ToolUseEventID(code.ExternalID, tool.CallID, ""), []harnessThreadText{{Type: "text", Text: result}}, reason != "end_turn", at}
+	}{id, "agent.tool_result", maevents.ToolUseEventID(code.ExternalID, tool.CallID, ""), []harnessThreadText{{Type: "text", Text: publicText}}, reason != "end_turn", at}
 	event, err := newHarnessSubagentEvent(id, payload.Type, &primary.ExternalID, payload, at)
 	return append(events, idle, event), err
 }

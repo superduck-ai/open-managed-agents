@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"unicode/utf8"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -122,16 +123,82 @@ func (p *Pruner) MeasureBlocks(blocks []harness.UserContentBlock) int {
 }
 
 func (p *Pruner) PruneText(text string) (string, bool) {
-	runes := []rune(text)
-	if len(runes) <= p.config.ThresholdChars {
+	if len(text) <= p.config.ThresholdChars {
 		return "", false
 	}
-	head := string(runes[:p.config.HeadChars])
-	tail := ""
-	if p.config.TailChars > 0 {
-		tail = string(runes[len(runes)-p.config.TailChars:])
+	if utf8.RuneCountInString(text) <= p.config.ThresholdChars {
+		return "", false
 	}
-	return head + Marker + tail, true
+	return PruneTextWithBudget(text, p.config.HeadChars, p.config.TailChars)
+}
+
+func PruneTextWithBudget(text string, headChars, tailChars int) (string, bool) {
+	if headChars < 0 || tailChars < 0 || len(text) == 0 {
+		return "", false
+	}
+	headEnd, headCount := headByteOffset(text, headChars)
+	if headCount < headChars {
+		return "", false
+	}
+	tailStart, tailCount := tailByteOffset(text, tailChars)
+	if tailCount < tailChars || headEnd >= tailStart {
+		return "", false
+	}
+	middle := text[headEnd:tailStart]
+	if middle == Marker || !hasMoreRunesThan(middle, utf8.RuneCountInString(Marker)) {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(headEnd + len(Marker) + (len(text) - tailStart))
+	b.WriteString(text[:headEnd])
+	b.WriteString(Marker)
+	b.WriteString(text[tailStart:])
+	return b.String(), true
+}
+
+func headByteOffset(text string, maxRunes int) (int, int) {
+	if maxRunes <= 0 {
+		return 0, 0
+	}
+	offset := 0
+	count := 0
+	for offset < len(text) && count < maxRunes {
+		_, size := utf8.DecodeRuneInString(text[offset:])
+		offset += size
+		count++
+	}
+	return offset, count
+}
+
+func tailByteOffset(text string, maxRunes int) (int, int) {
+	if maxRunes <= 0 {
+		return len(text), 0
+	}
+	offset := len(text)
+	count := 0
+	for offset > 0 && count < maxRunes {
+		_, size := utf8.DecodeLastRuneInString(text[:offset])
+		offset -= size
+		count++
+	}
+	return offset, count
+}
+
+func hasMoreRunesThan(text string, limit int) bool {
+	if len(text) <= limit {
+		return false
+	}
+	offset := 0
+	count := 0
+	for offset < len(text) {
+		_, size := utf8.DecodeRuneInString(text[offset:])
+		offset += size
+		count++
+		if count > limit {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *Pruner) PruneBlocks(blocks []harness.UserContentBlock) ([]harness.UserContentBlock, bool) {
@@ -198,11 +265,24 @@ func (p *Pruner) PruneToolResult(result harness.ToolResult) (harness.ToolResult,
 	return updated, true
 }
 
+func PruneToolResultWithBudget(result harness.ToolResult, headChars, tailChars int) (harness.ToolResult, bool) {
+	prunedText, changed := PruneTextWithBudget(result.Text, headChars, tailChars)
+	if !changed {
+		return result, false
+	}
+	updated := result
+	updated.Text = prunedText
+	if len(result.Media) > 0 {
+		updated.Media = slices.Clone(result.Media)
+	}
+	return updated, true
+}
+
 func (p *Pruner) PruneHistory(history []harness.Message) ([]harness.Message, compaction.PruneResult) {
 	if len(history) == 0 {
 		return compaction.CloneHistory(history), compaction.PruneResult{}
 	}
-	next := compaction.CloneHistory(history)
+	var next []harness.Message
 	var out compaction.PruneResult
 	meter := p.meter
 	if meter == nil {
@@ -213,10 +293,16 @@ func (p *Pruner) PruneHistory(history []harness.Message) ([]harness.Message, com
 		if !ok {
 			continue
 		}
+		if len(toolRes.Text) <= p.config.ThresholdChars {
+			continue
+		}
 		charsBefore := p.MeasureToolResult(toolRes)
 		updated, changed := p.PruneToolResult(toolRes)
 		if !changed {
 			continue
+		}
+		if next == nil {
+			next = compaction.CloneHistory(history)
 		}
 		charsAfter := p.MeasureToolResult(updated)
 		next[index] = updated
@@ -228,6 +314,9 @@ func (p *Pruner) PruneHistory(history []harness.Message) ([]harness.Message, com
 			ShadowedTokens: meter.EstimateMessage(toolRes),
 		})
 		out.CharsRemoved += charsBefore - charsAfter
+	}
+	if next == nil {
+		return compaction.CloneHistory(history), out
 	}
 	return next, out
 }

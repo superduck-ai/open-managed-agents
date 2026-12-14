@@ -5,6 +5,7 @@
             t.metadata,
             COALESCE(t.pending_user_choices, '[]') AS pending_user_choices,
             COALESCE(t.image_offloads, '[]') AS image_offloads,
+            COALESCE(t.tool_prunes, '[]') AS tool_prunes,
             COALESCE(t.token_anchor, '{}') AS token_anchor
         FROM harness_thread_hierarchy h
         LEFT JOIN harness_thread_state t
@@ -14,14 +15,15 @@
     <insert id="SaveState" result="exec">
         INSERT INTO harness_thread_state
             (session_uuid, thread_uuid, version,
-             metadata, pending_user_choices, image_offloads, token_anchor)
+             metadata, pending_user_choices, image_offloads, tool_prunes, token_anchor)
         VALUES (#{key.Scope.SessionUUID}, #{key.UUID}, #{state.Version},
-                #{state.Metadata,sensitive=true}, #{state.PendingUserChoices,sensitive=true}, #{state.ImageOffloads}, #{state.TokenAnchor})
+                #{state.Metadata,sensitive=true}, #{state.PendingUserChoices,sensitive=true}, #{state.ImageOffloads}, #{state.ToolPrunes}, #{state.TokenAnchor})
         ON CONFLICT (session_uuid, thread_uuid)
         DO UPDATE SET version = EXCLUDED.version,
             metadata = EXCLUDED.metadata,
             pending_user_choices = EXCLUDED.pending_user_choices,
             image_offloads = EXCLUDED.image_offloads,
+            tool_prunes = EXCLUDED.tool_prunes,
             token_anchor = EXCLUDED.token_anchor
     </insert>
     <delete id="DeleteStates" result="exec">

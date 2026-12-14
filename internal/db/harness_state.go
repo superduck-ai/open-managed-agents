@@ -25,6 +25,13 @@ type HarnessImageOffloadTarget struct {
 	ImageIndexes []int `json:"image_indexes"`
 }
 
+type HarnessToolPruneTarget struct {
+	MessageSeq int64  `json:"seq"`
+	CallID     string `json:"call_id,omitempty"`
+	HeadChars  int    `json:"head_chars"`
+	TailChars  int    `json:"tail_chars"`
+}
+
 type HarnessTokenAnchor struct {
 	EnvelopeDigest      string `json:"envelope_digest"`
 	HasUsage            bool   `json:"has_usage,omitempty"`
@@ -38,6 +45,7 @@ type HarnessTokenAnchor struct {
 
 type HarnessStepState struct {
 	ImageOffloads []HarnessImageOffloadTarget
+	ToolPrunes    []HarnessToolPruneTarget
 	TokenAnchor   *HarnessTokenAnchor
 }
 
@@ -47,6 +55,7 @@ type harnessThreadState struct {
 	Metadata      json.RawMessage
 	Choices       []harness.UserChoice
 	ImageOffloads []HarnessImageOffloadTarget
+	ToolPrunes    []HarnessToolPruneTarget
 	TokenAnchor   *HarnessTokenAnchor
 }
 
@@ -87,6 +96,11 @@ func loadHarnessThreadState(ctx context.Context, mapper HarnessStateMapper, key 
 			return harnessThreadState{}, err
 		}
 	}
+	if len(row.ToolPrunes) > 0 {
+		if err := json.Unmarshal(row.ToolPrunes, &state.ToolPrunes); err != nil {
+			return harnessThreadState{}, err
+		}
+	}
 	if len(row.TokenAnchor) > 0 {
 		var anchor HarnessTokenAnchor
 		if err := json.Unmarshal(row.TokenAnchor, &anchor); err != nil {
@@ -120,6 +134,14 @@ func saveHarnessState(ctx context.Context, mapper HarnessStateMapper, key harnes
 		return err
 	}
 	row.ImageOffloads = offloads
+	if state.ToolPrunes == nil {
+		state.ToolPrunes = []HarnessToolPruneTarget{}
+	}
+	prunes, err := json.Marshal(state.ToolPrunes)
+	if err != nil {
+		return err
+	}
+	row.ToolPrunes = prunes
 	if state.TokenAnchor == nil || state.TokenAnchor.EnvelopeDigest == "" {
 		row.TokenAnchor = json.RawMessage(`{}`)
 	} else {
@@ -210,6 +232,7 @@ func (s *HarnessStateStore) GetStepState(ctx context.Context, threadID harness.T
 	}
 	out := HarnessStepState{
 		ImageOffloads: cloneImageOffloadTargets(state.ImageOffloads),
+		ToolPrunes:    cloneToolPruneTargets(state.ToolPrunes),
 	}
 	if state.TokenAnchor != nil {
 		copied := *state.TokenAnchor
@@ -238,6 +261,29 @@ func (s *HarnessStateStore) RecordImageOffloads(ctx context.Context, threadID ha
 func (s *HarnessStateStore) PruneImageOffloadsUpTo(ctx context.Context, threadID harness.ThreadID, upToSeq int64) error {
 	return s.updateState(ctx, threadID, func(state *harnessThreadState) {
 		state.ImageOffloads = slices.DeleteFunc(state.ImageOffloads, func(target HarnessImageOffloadTarget) bool {
+			return target.MessageSeq <= upToSeq
+		})
+	})
+}
+
+func (s *HarnessStateStore) RecordToolPrunes(ctx context.Context, threadID harness.ThreadID, targets []HarnessToolPruneTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	return s.updateState(ctx, threadID, func(state *harnessThreadState) {
+		state.ToolPrunes = mergeToolPruneTargets(state.ToolPrunes, targets)
+	})
+}
+
+func (s *HarnessStateStore) ApplyCompactionProjections(ctx context.Context, threadID harness.ThreadID, addedToolPrunes []HarnessToolPruneTarget, upToSeq int64) error {
+	return s.updateState(ctx, threadID, func(state *harnessThreadState) {
+		state.ImageOffloads = slices.DeleteFunc(state.ImageOffloads, func(target HarnessImageOffloadTarget) bool {
+			return target.MessageSeq <= upToSeq
+		})
+		if len(addedToolPrunes) > 0 {
+			state.ToolPrunes = mergeToolPruneTargets(state.ToolPrunes, addedToolPrunes)
+		}
+		state.ToolPrunes = slices.DeleteFunc(state.ToolPrunes, func(target HarnessToolPruneTarget) bool {
 			return target.MessageSeq <= upToSeq
 		})
 	})
@@ -322,4 +368,44 @@ func mergeImageIndexes(base, added []int) []int {
 	}
 	slices.Sort(combined)
 	return slices.Compact(combined)
+}
+
+func cloneToolPruneTargets(targets []HarnessToolPruneTarget) []HarnessToolPruneTarget {
+	if len(targets) == 0 {
+		return nil
+	}
+	return slices.Clone(targets)
+}
+
+func mergeToolPruneTargets(existing, added []HarnessToolPruneTarget) []HarnessToolPruneTarget {
+	bySeq := make(map[int64]HarnessToolPruneTarget, len(existing)+len(added))
+	for _, target := range existing {
+		if target.MessageSeq <= 0 || target.HeadChars < 0 || target.TailChars < 0 {
+			continue
+		}
+		if _, exists := bySeq[target.MessageSeq]; !exists {
+			bySeq[target.MessageSeq] = target
+		}
+	}
+	for _, target := range added {
+		if target.MessageSeq <= 0 || target.HeadChars < 0 || target.TailChars < 0 {
+			continue
+		}
+		if _, exists := bySeq[target.MessageSeq]; !exists {
+			bySeq[target.MessageSeq] = target
+		}
+	}
+	if len(bySeq) == 0 {
+		return nil
+	}
+	seqs := make([]int64, 0, len(bySeq))
+	for seq := range bySeq {
+		seqs = append(seqs, seq)
+	}
+	slices.Sort(seqs)
+	merged := make([]HarnessToolPruneTarget, 0, len(seqs))
+	for _, seq := range seqs {
+		merged = append(merged, bySeq[seq])
+	}
+	return merged
 }

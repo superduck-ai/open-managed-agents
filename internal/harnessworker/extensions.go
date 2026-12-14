@@ -42,6 +42,7 @@ type stepScope struct {
 	summaryUpTo     *int64
 	summaryStore    compactionSummaryStore
 	offloadStore    imageOffloadStateStore
+	toolPruneStore  toolPruneStateStore
 	loadedSeqs      []int64
 	mcpResolved     bool
 	mcpInstructions []sessioncontract.HarnessMCPServerInstruction
@@ -171,6 +172,9 @@ func (w *Worker) defaultExtensions(rt *workerCompactionRuntime) ([]cloudharness.
 	}
 	if rt != nil && rt.imageOffload != nil {
 		exts = append(exts, rt.imageOffload)
+	}
+	if rt != nil && rt.toolPrune != nil {
+		exts = append(exts, rt.toolPrune)
 	}
 	if rt != nil && rt.basic != nil {
 		exts = append(exts, rt.basic)

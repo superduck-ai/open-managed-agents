@@ -354,8 +354,8 @@ func TestHarnessInterruptToolRecoveryStatesPostgres(t *testing.T) {
 		if !queuedRes.Failed || !strings.Contains(queuedRes.Text, "ABORTED_BEFORE_DISPATCH") || strings.Contains(queuedRes.Text, "Please retry.") {
 			t.Fatalf("undispatched tool history result = %q, want ABORTED_BEFORE_DISPATCH", queuedRes.Text)
 		}
-		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, string(dispatchedCall.ID), ""), "TOOL_OUTCOME_UNKNOWN")
-		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, string(queuedCall.ID), ""), "ABORTED_BEFORE_DISPATCH")
+		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, string(dispatchedCall.ID), ""), harnessInterruptedToolPublicText)
+		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, string(queuedCall.ID), ""), harnessInterruptedToolPublicText)
 	})
 
 	t.Run("active subagent interrupt reports TOOL_OUTCOME_UNKNOWN to parent", func(t *testing.T) {
@@ -374,7 +374,7 @@ func TestHarnessInterruptToolRecoveryStatesPostgres(t *testing.T) {
 		if !strings.Contains(*tool.Result, "TOOL_OUTCOME_UNKNOWN") || strings.Contains(*tool.Result, "Please retry.") {
 			t.Fatalf("active child interrupt parent tool result = %q, want TOOL_OUTCOME_UNKNOWN", *tool.Result)
 		}
-		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""), "TOOL_OUTCOME_UNKNOWN")
+		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""), harnessInterruptedToolPublicText)
 	})
 
 	t.Run("queued subagent interrupt reports ABORTED_BEFORE_DISPATCH to parent", func(t *testing.T) {
@@ -414,7 +414,7 @@ func TestHarnessInterruptToolRecoveryStatesPostgres(t *testing.T) {
 		if !strings.Contains(*parentTool.Result, "ABORTED_BEFORE_DISPATCH") || strings.Contains(*parentTool.Result, "Please retry.") {
 			t.Fatalf("queued child interrupt parent tool result = %q, want ABORTED_BEFORE_DISPATCH", *parentTool.Result)
 		}
-		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""), "ABORTED_BEFORE_DISPATCH")
+		requireInterruptedToolResultContaining(t, changes.Events, "sthr_harness", maevents.ToolUseEventID(parent.CodeSession.ExternalID, "delegate", ""), harnessInterruptedToolPublicText)
 	})
 }
 
@@ -637,8 +637,7 @@ func requireInterruptedToolResult(t *testing.T, events []SessionEvent, threadID,
 		if payload.ToolUseID != toolUseID {
 			continue
 		}
-		if !payload.IsError || len(payload.Content) != 1 ||
-			(payload.Content[0].Text != harness.ToolOutcomeUnknownText && payload.Content[0].Text != harness.ToolAbortedBeforeDispatchText) {
+		if !payload.IsError || len(payload.Content) != 1 || payload.Content[0].Text != harnessInterruptedToolPublicText {
 			t.Fatalf("interrupted agent.tool_result for %s = %+v", toolUseID, payload)
 		}
 		return i

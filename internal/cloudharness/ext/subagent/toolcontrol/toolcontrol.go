@@ -133,7 +133,7 @@ func BuildToolDefinitions(cfg Config) ([]harness.ToolDefinition, error) {
 	if err != nil {
 		return nil, err
 	}
-	sendDesc := "Give an existing subagent another task in its original thread and receive its report."
+	sendDesc := "Give an existing subagent another task in its original thread and wait for its final report, which is returned directly in the tool result."
 	if rc.deliveryMode == subagent.DeliveryAsyncNotice {
 		sendDesc = "Send a message to an agent. A working agent receives it at its next step; an idle agent starts a new turn with it. Returns delivery confirmation."
 	}

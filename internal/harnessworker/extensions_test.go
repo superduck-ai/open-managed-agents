@@ -194,6 +194,7 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 		mcpInstructionsExtensionName,
 		tokenmeter.ExtensionName,
 		imageoffload.ExtensionName,
+		pruner.ProjectionExtensionName,
 		compactionbasic.ExtensionName,
 		llmretry.ExtensionName,
 		"custom-pre-step",

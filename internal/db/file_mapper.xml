@@ -12,6 +12,7 @@
                 SELECT 1
                 FROM session_resources owner
                 WHERE owner.file_uuid = files.uuid
+                    AND owner.file_uuid IS NOT NULL
                     AND owner.workspace_uuid = files.workspace_uuid
                     AND (owner.file_ownership IN ('owned', 'referenced') OR owner.resource_type = 'skill_archive')
             )
@@ -22,6 +23,7 @@
                     AND session.workspace_uuid = owner.workspace_uuid
                     AND session.deleted_at IS NULL
                 WHERE owner.file_uuid = files.uuid
+                    AND owner.file_uuid IS NOT NULL
                     AND owner.workspace_uuid = files.workspace_uuid
                     AND owner.deleted_at IS NULL
                     AND (owner.expires_at IS NULL OR owner.expires_at &gt; now())

@@ -238,7 +238,7 @@ func buildGuidanceText(rc resolvedConfig, available []string) string {
 	if rc.provider.DeliveryMode() == subagent.DeliveryAsyncNotice {
 		b.WriteString("- Delegations return immediately and completion notices arrive asynchronously; collect required results before answering the user.")
 	} else {
-		b.WriteString("- Wait for the report before treating delegated work as complete.")
+		b.WriteString("- Delegations and send_message wait for the subagent to finish and return its final report directly in the tool result; once the tool result arrives, use it directly to answer the user rather than sending a placeholder waiting reply.")
 	}
 	if rc.maxDepth != nil && *rc.maxDepth <= 1 {
 		b.WriteString(" Subagents cannot delegate further.")

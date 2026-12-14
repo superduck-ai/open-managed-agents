@@ -24,6 +24,8 @@ const (
 	HarnessControlReasonSessionTerminated = "session_terminated"
 	HarnessControlReasonThreadArchived    = "thread_archived"
 	HarnessControlReasonBudgetReached     = "budget_reached"
+
+	harnessInterruptedToolPublicText = "Tool execution was interrupted before completion. Please retry."
 )
 
 type HarnessInterruptedTurnSpan struct {
@@ -734,10 +736,7 @@ func harnessInterruptedToolEvents(code CodeSession, primary SessionThread, child
 		if tool.Name == sessioncontract.HarnessSkillTool {
 			continue
 		}
-		resultText := harnessInterruptedToolHistoryText(tool, true)
-		if tool.Result != nil && *tool.Result != "" {
-			resultText = *tool.Result
-		}
+		resultText := harnessInterruptedToolPublicText
 		eventID := maevents.StablePublicEventID(code.ExternalID, tool.UUID+":result")
 		toolUseID := maevents.ToolUseEventID(code.ExternalID, tool.CallID, toolThreadID)
 		eventType := "agent.tool_result"

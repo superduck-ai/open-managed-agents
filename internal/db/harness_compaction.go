@@ -141,6 +141,9 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 	state.ImageOffloads = slices.DeleteFunc(state.ImageOffloads, func(target HarnessImageOffloadTarget) bool {
 		return target.MessageSeq <= state.MessageCount
 	})
+	state.ToolPrunes = slices.DeleteFunc(state.ToolPrunes, func(target HarnessToolPruneTarget) bool {
+		return target.MessageSeq <= state.MessageCount
+	})
 	if err := saveHarnessState(ctx, NewHarnessStateMapper(executor), key, state); err != nil {
 		return nil, err
 	}

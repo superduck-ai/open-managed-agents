@@ -86,11 +86,12 @@ func NewModelSummarizer(model harness.Model) Summarizer {
 		if err != nil {
 			return SummaryResult{}, err
 		}
-		if err := ValidateSummaryText(completed.Message.Text); err != nil {
+		summaryText := completed.Message.TextContent("\n")
+		if err := ValidateSummaryText(summaryText); err != nil {
 			return SummaryResult{}, err
 		}
 		return SummaryResult{
-			Summary:   completed.Message.Text,
+			Summary:   summaryText,
 			Provider:  input.Provider,
 			Model:     input.Model,
 			MaxTokens: input.MaxTokens,

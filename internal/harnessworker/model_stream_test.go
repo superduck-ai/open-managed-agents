@@ -364,7 +364,7 @@ func TestHarnessWorkerCommitsMaxTokensStreamedText(t *testing.T) {
 	user := cloudharness.UserMessage{Text: "Write a long document."}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
 	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil)
-	if err != nil || !committed || msg.Text != "partial long answer" {
+	if err != nil || !committed || msg.TextContent("\n") != "partial long answer" {
 		t.Fatalf("runModelStreamWithResult = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	received := starter.latestFrames()
@@ -408,7 +408,8 @@ func TestHarnessWorkerCommitsMaxTokensThinkingOnlyStream(t *testing.T) {
 	user := cloudharness.UserMessage{Text: "Think deeply."}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
 	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil)
-	if err != nil || !committed || msg.Text != "" || len(msg.Reasoning) != 1 || msg.Reasoning[0].Text != "long reasoning only" {
+	reasoning := msg.ReasoningBlocks()
+	if err != nil || !committed || msg.TextContent("\n") != "" || len(reasoning) != 1 || reasoning[0].Text != "long reasoning only" {
 		t.Fatalf("runModelStreamWithResult = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	received := starter.latestFrames()
@@ -452,7 +453,7 @@ func TestHarnessWorkerDropsCompleteToolCallOnMaxTokensWithoutError(t *testing.T)
 	user := cloudharness.UserMessage{Text: "Run bash."}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: user}}
 	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, config, nil, []cloudharness.Message{user}, []cloudharness.StepInput{input}, nil)
-	if err != nil || !committed || msg.Text != "" || len(msg.Calls) != 0 {
+	if err != nil || !committed || msg.TextContent("\n") != "" || len(msg.ToolCalls()) != 0 {
 		t.Fatalf("runModelStreamWithResult = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	received := starter.latestFrames()

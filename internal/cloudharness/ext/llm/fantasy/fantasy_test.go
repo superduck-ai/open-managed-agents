@@ -103,7 +103,7 @@ func TestFantasyStreamYieldsMultipleToolsInOrder(t *testing.T) {
 		{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`},
 		{ID: "toolu_2", Name: "Read", Arguments: `{"file_path":"/tmp/b"}`},
 	}
-	if err != nil || len(model.calls) != 1 || completion.FinishReason != harness.FinishReasonToolCalls || completion.Message.Text != "Reading both files." || !slices.Equal(completion.Message.Calls, want) {
+	if err != nil || len(model.calls) != 1 || completion.FinishReason != harness.FinishReasonToolCalls || completion.Message.TextContent("") != "Reading both files." || !slices.Equal(completion.Message.ToolCalls(), want) {
 		t.Fatalf("multi-tool completion = %+v, %v", completion, err)
 	}
 }
@@ -149,8 +149,8 @@ func TestFantasyStreamUsesFinalToolArgumentsWithoutDeltas(t *testing.T) {
 		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonToolCalls},
 	}}
 	result, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Call add."}})
-	if err != nil || len(result.Message.Calls) != 1 || result.Message.Calls[0].Arguments != "{}" {
-		t.Fatalf("tool call with no input deltas = %+v, %v", result.Message.Calls, err)
+	if err != nil || len(result.Message.ToolCalls()) != 1 || result.Message.ToolCalls()[0].Arguments != "{}" {
+		t.Fatalf("tool call with no input deltas = %+v, %v", result.Message.ToolCalls(), err)
 	}
 }
 
@@ -179,7 +179,7 @@ func TestFantasyStreamPreservesTextAndReasoningCallbacks(t *testing.T) {
 		},
 	}
 	result, err := NewModel(model, nil).WithStreamCallbacks(callbacks).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Reply."}})
-	if err != nil || len(model.calls) != 1 || result.FinishReason != harness.FinishReasonStop || result.Message.Text != "one\n\ntwo" || result.Usage == nil || result.Usage.OutputTokens != 5 {
+	if err != nil || len(model.calls) != 1 || result.FinishReason != harness.FinishReasonStop || result.Message.TextContent("") != "one\n\ntwo" || result.Usage == nil || result.Usage.OutputTokens != 5 {
 		t.Fatalf("completion = %+v, %v", result, err)
 	}
 	want := []string{"reasoning started with start", "reasoning ended with start end", "text delta one\n\n", "text delta two"}
@@ -205,7 +205,7 @@ func TestFantasyStreamMapsCacheCreationAndAllowsMaxTokensWhenConfigured(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.FinishReason != harness.FinishReasonMaxTokens || result.Message.Text != "partial summary" || result.Usage == nil || result.Usage.CacheCreationTokens != 300 || result.Usage.CachedInputTokens != 200 {
+	if result.FinishReason != harness.FinishReasonMaxTokens || result.Message.TextContent("") != "partial summary" || result.Usage == nil || result.Usage.CacheCreationTokens != 300 || result.Usage.CachedInputTokens != 200 {
 		t.Fatalf("unexpected max-tokens completion = %+v", result)
 	}
 }
@@ -221,7 +221,7 @@ func TestFantasyStreamMaxTokensWithTruncatedToolPreservesTextAndDropsCalls(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.FinishReason != harness.FinishReasonMaxTokens || result.Message.Text != "already streamed text" || len(result.Message.Calls) != 0 {
+	if result.FinishReason != harness.FinishReasonMaxTokens || result.Message.TextContent("") != "already streamed text" || len(result.Message.ToolCalls()) != 0 {
 		t.Fatalf("unexpected truncated-tool max-tokens completion = %+v", result)
 	}
 
@@ -234,7 +234,7 @@ func TestFantasyStreamMaxTokensWithTruncatedToolPreservesTextAndDropsCalls(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if toolOnlyResult.FinishReason != harness.FinishReasonMaxTokens || toolOnlyResult.Message.Text != "" || len(toolOnlyResult.Message.Calls) != 0 || toolOnlyResult.Usage == nil || toolOnlyResult.Usage.OutputTokens != 5 {
+	if toolOnlyResult.FinishReason != harness.FinishReasonMaxTokens || toolOnlyResult.Message.TextContent("") != "" || len(toolOnlyResult.Message.ToolCalls()) != 0 || toolOnlyResult.Usage == nil || toolOnlyResult.Usage.OutputTokens != 5 {
 		t.Fatalf("unexpected tool-only max-tokens completion = %+v", toolOnlyResult)
 	}
 
@@ -249,7 +249,7 @@ func TestFantasyStreamMaxTokensWithTruncatedToolPreservesTextAndDropsCalls(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if completeToolResult.FinishReason != harness.FinishReasonMaxTokens || len(completeToolResult.Message.Calls) != 0 || completeToolResult.Usage == nil || completeToolResult.Usage.OutputTokens != 8 {
+	if completeToolResult.FinishReason != harness.FinishReasonMaxTokens || len(completeToolResult.Message.ToolCalls()) != 0 || completeToolResult.Usage == nil || completeToolResult.Usage.OutputTokens != 8 {
 		t.Fatalf("complete tool call on max_tokens must be dropped: %+v", completeToolResult)
 	}
 }
@@ -283,8 +283,8 @@ func TestFantasyStreamPreservesReasoningAndReplaysMetadata(t *testing.T) {
 		{ResponsesData: &harness.ReasoningResponsesData{ItemID: "rs_1", EncryptedContent: &encrypted, Summary: []string{"s1"}}},
 		{},
 	}
-	if !reflect.DeepEqual(first.Message.Reasoning, wantReasoning) {
-		t.Fatalf("collected reasoning = %#v, want %#v", first.Message.Reasoning, wantReasoning)
+	if !reflect.DeepEqual(first.Message.ReasoningBlocks(), wantReasoning) {
+		t.Fatalf("collected reasoning = %#v, want %#v", first.Message.ReasoningBlocks(), wantReasoning)
 	}
 	model.parts = []fantasysdk.StreamPart{
 		{Type: fantasysdk.StreamPartTypeTextDelta, ID: "0", Delta: "done"},
@@ -576,7 +576,7 @@ func TestFantasyStreamEmptyRefusalAndInvalidToolArguments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reasoning-only stop error = %v, want nil", err)
 	}
-	if reasoningCompleted.FinishReason != harness.FinishReasonStop || reasoningCompleted.Message.Text != "" || len(reasoningCompleted.Message.Reasoning) != 1 || reasoningCompleted.Message.Reasoning[0].Text != "thinking" {
+	if reasoningCompleted.FinishReason != harness.FinishReasonStop || reasoningCompleted.Message.TextContent("") != "" || len(reasoningCompleted.Message.ReasoningBlocks()) != 1 || reasoningCompleted.Message.ReasoningBlocks()[0].Text != "thinking" {
 		t.Fatalf("reasoning-only stop completed = %+v", reasoningCompleted)
 	}
 
@@ -663,7 +663,7 @@ func TestFantasyModelStreamIdleTimeoutAndKeepalive(t *testing.T) {
 	completed, err := NewModel(keepalive, nil).
 		WithStreamIdleTimeout(40*time.Millisecond).
 		Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "hi"}})
-	if err != nil || completed.Message.Text != "alive" {
+	if err != nil || completed.Message.TextContent("") != "alive" {
 		t.Fatalf("keepalive stream = (%+v, %v), want text=alive", completed, err)
 	}
 
@@ -700,9 +700,10 @@ func TestFantasyModelReplayIsolationAndAnthropicPrefixDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first.Message.Reasoning) != 1 || first.Message.Reasoning[0].Provider != "anthropic" ||
-		first.Message.Reasoning[0].Model != "claude-sonnet-4-6" || first.Message.Reasoning[0].PrefixDigest == "" {
-		t.Fatalf("expected stamped provenance and prefix digest, got %+v", first.Message.Reasoning)
+	gotReasoning := first.Message.ReasoningBlocks()
+	if len(gotReasoning) != 1 || gotReasoning[0].Provider != "anthropic" ||
+		gotReasoning[0].Model != "claude-sonnet-4-6" || gotReasoning[0].PrefixDigest == "" {
+		t.Fatalf("expected stamped provenance and prefix digest, got %+v", gotReasoning)
 	}
 
 	model.parts = []fantasysdk.StreamPart{
@@ -743,5 +744,152 @@ func TestFantasyModelReplayIsolationAndAnthropicPrefixDigest(t *testing.T) {
 	}
 	if len(model.calls[4].Prompt[2].Content) != 1 {
 		t.Fatalf("cross-model switch should drop foreign reasoning blocks, got %#v", model.calls[4].Prompt[2].Content)
+	}
+}
+
+func TestFantasyPreservesInterleavedAssistantBlocksAcrossTurnsAndFiltering(t *testing.T) {
+	model := &stepTestModel{parts: []fantasysdk.StreamPart{
+		{Type: fantasysdk.StreamPartTypeReasoningStart, ID: "r1", Delta: "Thinking A"},
+		{Type: fantasysdk.StreamPartTypeReasoningDelta, ID: "r1", ProviderMetadata: fantasysdk.ProviderMetadata{anthropic.Name: &anthropic.ReasoningOptionMetadata{Signature: "sig_a"}}},
+		{Type: fantasysdk.StreamPartTypeReasoningEnd, ID: "r1"},
+		{Type: fantasysdk.StreamPartTypeTextStart, ID: "t1"},
+		{Type: fantasysdk.StreamPartTypeTextDelta, ID: "t1", Delta: "Text A"},
+		{Type: fantasysdk.StreamPartTypeTextEnd, ID: "t1"},
+		{Type: fantasysdk.StreamPartTypeReasoningStart, ID: "r2", Delta: "Thinking B"},
+		{Type: fantasysdk.StreamPartTypeReasoningDelta, ID: "r2", ProviderMetadata: fantasysdk.ProviderMetadata{anthropic.Name: &anthropic.ReasoningOptionMetadata{Signature: "sig_b"}}},
+		{Type: fantasysdk.StreamPartTypeReasoningEnd, ID: "r2"},
+		{Type: fantasysdk.StreamPartTypeTextStart, ID: "t2"},
+		{Type: fantasysdk.StreamPartTypeTextDelta, ID: "t2", Delta: "Text B"},
+		{Type: fantasysdk.StreamPartTypeTextEnd, ID: "t2"},
+		{Type: fantasysdk.StreamPartTypeToolInputStart, ID: "call_1", ToolCallName: "Read"},
+		{Type: fantasysdk.StreamPartTypeToolInputDelta, ID: "call_1", Delta: `{"path":"a"}`},
+		{Type: fantasysdk.StreamPartTypeToolInputEnd, ID: "call_1"},
+		{Type: fantasysdk.StreamPartTypeToolCall, ID: "call_1", ToolCallName: "Read", ToolCallInput: `{"path":"a"}`},
+		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonToolCalls},
+	}}
+	configured := NewModel(model, nil).
+		WithSystemPrompt("sys").
+		WithRoute("anthropic", "claude-sonnet-4-6").
+		WithPrefixBinding(true)
+	first, err := configured.Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "go"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := first.Message.ContentBlocks()
+	if len(blocks) != 5 ||
+		blocks[0].Type != harness.AssistantBlockTypeReasoning || blocks[0].Reasoning.Text != "Thinking A" ||
+		blocks[1].Type != harness.AssistantBlockTypeText || blocks[1].Text != "Text A" ||
+		blocks[2].Type != harness.AssistantBlockTypeReasoning || blocks[2].Reasoning.Text != "Thinking B" ||
+		blocks[3].Type != harness.AssistantBlockTypeText || blocks[3].Text != "Text B" ||
+		blocks[4].Type != harness.AssistantBlockTypeToolCall || blocks[4].Call.ID != "call_1" {
+		t.Fatalf("interleaved blocks = %#v", blocks)
+	}
+
+	model.parts = []fantasysdk.StreamPart{
+		{Type: fantasysdk.StreamPartTypeTextDelta, ID: "0", Delta: "done"},
+		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonStop},
+	}
+	history := []harness.Message{
+		harness.UserMessage{Text: "go"},
+		first.Message,
+		harness.ToolResult{CallID: "call_1", Text: "ok"},
+	}
+	if _, err := configured.Complete(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	replayed := model.calls[1].Prompt[2].Content
+	wantReplayed := []fantasysdk.MessagePart{
+		fantasyReasoningPart(*blocks[0].Reasoning),
+		fantasysdk.TextPart{Text: "Text A"},
+		fantasyReasoningPart(*blocks[2].Reasoning),
+		fantasysdk.TextPart{Text: "Text B"},
+		fantasysdk.ToolCallPart{ToolCallID: "call_1", ToolName: "Read", Input: `{"path":"a"}`},
+	}
+	if !reflect.DeepEqual(replayed, wantReplayed) {
+		t.Fatalf("replayed interleaved parts = %#v, want %#v", replayed, wantReplayed)
+	}
+
+	if _, err := configured.WithRoute("openai", "gpt-5").WithPrefixBinding(false).Complete(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	filtered := model.calls[2].Prompt[2].Content
+	wantFiltered := []fantasysdk.MessagePart{
+		fantasysdk.TextPart{Text: "Text A"},
+		fantasysdk.TextPart{Text: "Text B"},
+		fantasysdk.ToolCallPart{ToolCallID: "call_1", ToolName: "Read", Input: `{"path":"a"}`},
+	}
+	if !reflect.DeepEqual(filtered, wantFiltered) {
+		t.Fatalf("filtered interleaved parts = %#v, want %#v", filtered, wantFiltered)
+	}
+}
+
+func TestAssistantBlockAssemblerInterruptedBlocks(t *testing.T) {
+	var assembler assistantBlockAssembler
+	var finish *fantasysdk.StreamPart
+	var reasoningDeltas []string
+	callbacks := StreamCallbacks{
+		OnReasoningDelta: func(_ string, delta string) error {
+			reasoningDeltas = append(reasoningDeltas, delta)
+			return nil
+		},
+	}
+	for _, part := range []fantasysdk.StreamPart{
+		{Type: fantasysdk.StreamPartTypeReasoningStart, ID: "r0", Delta: "think "},
+		{Type: fantasysdk.StreamPartTypeReasoningDelta, ID: "r0", Delta: "open"},
+		{Type: fantasysdk.StreamPartTypeTextStart, ID: "t0"},
+		{Type: fantasysdk.StreamPartTypeTextDelta, ID: "t0", Delta: "   \n\t "},
+		{Type: fantasysdk.StreamPartTypeTextStart, ID: "t1"},
+		{Type: fantasysdk.StreamPartTypeTextDelta, ID: "t1", Delta: "visible prefix"},
+		{Type: fantasysdk.StreamPartTypeToolInputStart, ID: "call_1", ToolCallName: "Bash"},
+		{Type: fantasysdk.StreamPartTypeToolInputDelta, ID: "call_1", Delta: `{"command":"ls"}`},
+		{Type: fantasysdk.StreamPartTypeToolInputEnd, ID: "call_1"},
+		{Type: fantasysdk.StreamPartTypeToolCall, ID: "call_1", ToolCallName: "Bash", ToolCallInput: `{"command":"ls"}`},
+		{Type: fantasysdk.StreamPartTypeToolInputStart, ID: "call_2", ToolCallName: "Read"},
+		{Type: fantasysdk.StreamPartTypeToolInputDelta, ID: "call_2", Delta: `{"path":"a`},
+	} {
+		if err := processStreamPart(part, &assembler, &finish, callbacks); err != nil {
+			t.Fatalf("processStreamPart(%v): %v", part.Type, err)
+		}
+	}
+	if !reflect.DeepEqual(reasoningDeltas, []string{"open"}) {
+		t.Fatalf("reasoningDeltas = %#v, want [open]", reasoningDeltas)
+	}
+	got := assembler.interruptedBlocks()
+	if len(got) != 2 {
+		t.Fatalf("interruptedBlocks len = %d, want 2: %#v", len(got), got)
+	}
+	if got[0].Type != harness.AssistantBlockTypeReasoning || got[0].Reasoning == nil || got[0].Reasoning.Text != "think open" {
+		t.Fatalf("got[0] = %#v, want open reasoning block", got[0])
+	}
+	if got[1].Type != harness.AssistantBlockTypeText || got[1].Text != "visible prefix" {
+		t.Fatalf("got[1] = %#v, want text block", got[1])
+	}
+}
+
+func TestFantasyModelDropsUnsignedInterruptedReasoningOnReplay(t *testing.T) {
+	model := &stepTestModel{
+		parts: []fantasysdk.StreamPart{
+			{Type: fantasysdk.StreamPartTypeTextDelta, ID: "0", Delta: "continued"},
+			{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonStop},
+		},
+	}
+	history := []harness.Message{
+		harness.UserMessage{Text: "first"},
+		harness.NewInterruptedAssistantMessage([]harness.AssistantBlock{
+			harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "partial unsigned thought"}),
+			harness.TextAssistantBlock("partial answer"),
+		}),
+		harness.UserMessage{Text: "second"},
+	}
+	if _, err := NewModel(model, nil).Complete(t.Context(), history); err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if len(model.calls) != 1 || len(model.calls[0].Prompt) != 3 {
+		t.Fatalf("unexpected prompt messages: %#v", model.calls)
+	}
+	replayed := model.calls[0].Prompt[1].Content
+	want := []fantasysdk.MessagePart{fantasysdk.TextPart{Text: "partial answer"}}
+	if !reflect.DeepEqual(replayed, want) {
+		t.Fatalf("replayed interrupted assistant = %#v, want %#v", replayed, want)
 	}
 }

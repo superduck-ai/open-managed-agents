@@ -205,12 +205,20 @@ func estimateMessageNonImageBytes(msg cloudharness.Message) int64 {
 		}
 		return size
 	case cloudharness.AssistantMessage:
-		size := int64(len(value.Text) + 64)
-		for _, r := range value.Reasoning {
-			size += int64(len(r.Text) + len(r.Signature) + len(r.RedactedData) + 64)
-		}
-		for _, call := range value.Calls {
-			size += int64(len(call.ID) + len(call.Name) + len(call.Arguments) + 64)
+		size := int64(64)
+		for _, block := range value.ContentBlocks() {
+			switch block.Type {
+			case cloudharness.AssistantBlockTypeText:
+				size += int64(len(block.Text))
+			case cloudharness.AssistantBlockTypeReasoning:
+				if block.Reasoning != nil {
+					size += int64(len(block.Reasoning.Text) + len(block.Reasoning.Signature) + len(block.Reasoning.RedactedData) + 64)
+				}
+			case cloudharness.AssistantBlockTypeToolCall:
+				if block.Call != nil {
+					size += int64(len(block.Call.ID) + len(block.Call.Name) + len(block.Call.Arguments) + 64)
+				}
+			}
 		}
 		return size
 	case cloudharness.ToolResult:

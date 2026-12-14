@@ -64,6 +64,40 @@ func TestHarnessConversationCodecRoundTripsReasoningBlocks(t *testing.T) {
 	}
 }
 
+func TestHarnessConversationCodecRoundTripsOrderedAssistantBlocks(t *testing.T) {
+	original := harness.NewAssistantMessage([]harness.AssistantBlock{
+		harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "Thinking A", Signature: "sig_a"}),
+		harness.TextAssistantBlock("Text A"),
+		harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "Thinking B", Signature: "sig_b"}),
+		harness.TextAssistantBlock("Text B"),
+		harness.ToolCallAssistantBlock(harness.ToolCall{ID: "toolu_1", Name: "Read", Arguments: `{"path":"a"}`}),
+	})
+	encoded, err := encodeHarnessMessage(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeHarnessMessage(encoded)
+	if err != nil || !reflect.DeepEqual(decoded, original) {
+		t.Fatalf("ordered blocks round-trip = %#v, %v, want %#v", decoded, err, original)
+	}
+}
+
+func TestHarnessConversationCodecRoundTripsInterruptedAssistantBlocks(t *testing.T) {
+	original := harness.NewInterruptedAssistantMessage([]harness.AssistantBlock{
+		harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "Partial thinking"}),
+		harness.TextAssistantBlock("Partial text A"),
+		harness.TextAssistantBlock("Partial text B"),
+	})
+	encoded, err := encodeHarnessMessage(original)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeHarnessMessage(encoded)
+	if err != nil || !reflect.DeepEqual(decoded, original) {
+		t.Fatalf("interrupted blocks round-trip = %#v, %v, want %#v", decoded, err, original)
+	}
+}
+
 func TestHarnessConversationCodecRoundTripsUserMessageSource(t *testing.T) {
 	cases := []harness.UserMessage{
 		{Text: "plain input"},

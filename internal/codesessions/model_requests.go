@@ -67,6 +67,7 @@ type ModelRequestResult struct {
 	UpstreamRequestID          string
 	ErrorType                  string
 	harnessNext                HarnessModelNext
+	harnessAssistantBlocks     []harness.AssistantBlock
 	harnessReasoning           []harness.ReasoningBlock
 	harnessInjectedMessages    []harness.MessageWithID
 	harnessContinueMessages    []harness.MessageWithID
@@ -737,6 +738,9 @@ func modelRequestBilling(calculator *billing.Calculator, model string, usage Mod
 }
 
 func harnessAssistantMessage(result ModelRequestResult) harness.AssistantMessage {
+	if len(result.harnessAssistantBlocks) > 0 {
+		return harness.NewAssistantMessage(result.harnessAssistantBlocks)
+	}
 	completion := harness.AssistantMessage{Reasoning: slices.Clone(result.harnessReasoning)}
 	separator := "\n"
 	if len(result.ToolUses) > 0 {
@@ -771,7 +775,7 @@ func HarnessModelWork(subagent bool) harness.ModelWork {
 func harnessModelTransition(request *ModelRequest, result ModelRequestResult) (harness.Transition, error) {
 	message := harnessAssistantMessage(result)
 	transition := harness.Transition{Messages: []harness.Message{message}}
-	calls := message.Calls
+	calls := message.ToolCalls()
 	hasChoice := slices.ContainsFunc(calls, func(call harness.ToolCall) bool {
 		return call.Name == sessioncontract.HarnessAskUserQuestion
 	})
@@ -781,7 +785,7 @@ func harnessModelTransition(request *ModelRequest, result ModelRequestResult) (h
 	switch result.harnessNext {
 	case HarnessModelDone:
 		if len(calls) == 0 {
-			if message.Text == "" && len(message.Reasoning) == 0 {
+			if !message.HasContent() {
 				return harness.Transition{}, nil
 			}
 			return transition, nil

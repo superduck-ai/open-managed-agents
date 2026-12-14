@@ -16,19 +16,17 @@ type reasoningEntry struct {
 }
 
 type reasoningBlocks struct {
-	active  map[string]*reasoningEntry
-	ordered []*reasoningEntry
+	active map[string]*reasoningEntry
 }
 
-func (r *reasoningBlocks) start(id, delta string, metadata fantasysdk.ProviderMetadata) fantasysdk.ReasoningContent {
+func (r *reasoningBlocks) start(id, delta string, metadata fantasysdk.ProviderMetadata) (*reasoningEntry, fantasysdk.ReasoningContent) {
 	if r.active == nil {
 		r.active = make(map[string]*reasoningEntry)
 	}
 	entry := &reasoningEntry{content: fantasysdk.ReasoningContent{Text: delta}}
 	mergeReasoningMetadata(&entry.content, metadata, true)
 	r.active[id] = entry
-	r.ordered = append(r.ordered, entry)
-	return entry.content
+	return entry, entry.content
 }
 
 func (r *reasoningBlocks) delta(id, text string, metadata fantasysdk.ProviderMetadata) {
@@ -49,23 +47,6 @@ func (r *reasoningBlocks) end(id string, metadata fantasysdk.ProviderMetadata) (
 	mergeReasoningMetadata(&entry.content, metadata, true)
 	entry.ended = true
 	return entry.content, true
-}
-
-func (r *reasoningBlocks) blocks() []harness.ReasoningBlock {
-	if len(r.ordered) == 0 {
-		return nil
-	}
-	result := make([]harness.ReasoningBlock, 0, len(r.ordered))
-	for _, entry := range r.ordered {
-		if !entry.ended {
-			continue
-		}
-		result = append(result, reasoningBlockFromContent(entry.content))
-	}
-	if len(result) == 0 {
-		return nil
-	}
-	return result
 }
 
 func mergeReasoningMetadata(target *fantasysdk.ReasoningContent, incoming fantasysdk.ProviderMetadata, replace bool) {

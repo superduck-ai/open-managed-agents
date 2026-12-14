@@ -288,7 +288,7 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 			return nil, err
 		}
 	default:
-		childState, report, reason, failed = "completed", completion.Message.Text, "end_turn", false
+		childState, report, reason, failed = "completed", completion.Message.TextContent("\n"), "end_turn", false
 		hitMaxTokens = row.HitMaxTokens || completion.HitMaxTokens
 	}
 	if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: childState})); err != nil {

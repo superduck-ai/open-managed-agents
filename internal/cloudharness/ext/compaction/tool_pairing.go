@@ -115,7 +115,7 @@ func computeToolPairingCuts(tail []harness.Message, baseIndex int, initialOpen i
 func toolPairingDelta(msg harness.Message) int {
 	switch value := msg.(type) {
 	case harness.AssistantMessage:
-		return len(value.Calls)
+		return len(value.ToolCalls())
 	case harness.ToolResult:
 		return -1
 	default:

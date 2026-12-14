@@ -25,35 +25,56 @@ func TestOrderHarnessInterruptEventsPlacesSettledUserMessageFirst(t *testing.T) 
 	}
 }
 
-func TestMatchedInterruptedPreviewText(t *testing.T) {
+func TestMatchedInterruptedPreviewBlocks(t *testing.T) {
 	row := harnessTurnRow{
 		UUID:        "turn-1",
 		ThreadUUID:  "thread-1",
 		State:       "running",
 		WorkerEpoch: 4,
 	}
-	valid := &HarnessInterruptedPreview{
+	legacy := &HarnessInterruptedPreview{
 		TurnUUID:    "turn-1",
 		ThreadUUID:  "thread-1",
 		WorkerEpoch: 4,
 		Text:        "hello prefix",
 	}
-	if got := matchedInterruptedPreviewText(valid, row); got != "hello prefix" {
-		t.Fatalf("matchedInterruptedPreviewText(valid) = %q, want %q", got, "hello prefix")
+	gotLegacy := matchedInterruptedPreviewBlocks(legacy, row)
+	if len(gotLegacy) != 1 || gotLegacy[0].Type != harness.AssistantBlockTypeText || gotLegacy[0].Text != "hello prefix" {
+		t.Fatalf("matchedInterruptedPreviewBlocks(legacy) = %+v, want single text block", gotLegacy)
 	}
-	if got := matchedInterruptedPreviewText(&HarnessInterruptedPreview{TurnUUID: "turn-1", Text: "   \n\t "}, row); got != "" {
-		t.Fatalf("whitespace preview should be ignored, got %q", got)
+	structured := &HarnessInterruptedPreview{
+		TurnUUID:    "turn-1",
+		ThreadUUID:  "thread-1",
+		WorkerEpoch: 4,
+		Text:        "part 1\npart 2",
+		Blocks: []HarnessInterruptedBlock{
+			{Index: 0, Type: harness.AssistantBlockTypeReasoning, Text: "thinking prefix"},
+			{Index: 1, Type: harness.AssistantBlockTypeText, Text: "   \n "},
+			{Index: 2, Type: harness.AssistantBlockTypeText, Text: "part 1"},
+			{Index: 3, Type: harness.AssistantBlockTypeToolCall, Text: "ignored"},
+			{Index: 4, Type: harness.AssistantBlockTypeText, Text: "part 2"},
+		},
 	}
-	if got := matchedInterruptedPreviewText(&HarnessInterruptedPreview{TurnUUID: "turn-2", ThreadUUID: "thread-1", WorkerEpoch: 4, Text: "x"}, row); got != "" {
-		t.Fatalf("mismatched turn should be ignored, got %q", got)
+	gotStructured := matchedInterruptedPreviewBlocks(structured, row)
+	if len(gotStructured) != 3 ||
+		gotStructured[0].Type != harness.AssistantBlockTypeReasoning || gotStructured[0].Text != "thinking prefix" ||
+		gotStructured[1].Type != harness.AssistantBlockTypeText || gotStructured[1].Text != "part 1" ||
+		gotStructured[2].Type != harness.AssistantBlockTypeText || gotStructured[2].Text != "part 2" {
+		t.Fatalf("matchedInterruptedPreviewBlocks(structured) = %+v", gotStructured)
 	}
-	if got := matchedInterruptedPreviewText(&HarnessInterruptedPreview{TurnUUID: "turn-1", ThreadUUID: "thread-1", WorkerEpoch: 5, Text: "x"}, row); got != "" {
-		t.Fatalf("mismatched epoch should be ignored, got %q", got)
+	if got := matchedInterruptedPreviewBlocks(&HarnessInterruptedPreview{TurnUUID: "turn-1", Text: "   \n\t "}, row); len(got) != 0 {
+		t.Fatalf("whitespace preview should be ignored, got %+v", got)
+	}
+	if got := matchedInterruptedPreviewBlocks(&HarnessInterruptedPreview{TurnUUID: "turn-2", ThreadUUID: "thread-1", WorkerEpoch: 4, Text: "x"}, row); len(got) != 0 {
+		t.Fatalf("mismatched turn should be ignored, got %+v", got)
+	}
+	if got := matchedInterruptedPreviewBlocks(&HarnessInterruptedPreview{TurnUUID: "turn-1", ThreadUUID: "thread-1", WorkerEpoch: 5, Text: "x"}, row); len(got) != 0 {
+		t.Fatalf("mismatched epoch should be ignored, got %+v", got)
 	}
 	toolRow := row
 	toolRow.TaskKind = HarnessToolTask
-	if got := matchedInterruptedPreviewText(valid, toolRow); got != "" {
-		t.Fatalf("tool task should ignore preview, got %q", got)
+	if got := matchedInterruptedPreviewBlocks(legacy, toolRow); len(got) != 0 {
+		t.Fatalf("tool task should ignore preview, got %+v", got)
 	}
 }
 

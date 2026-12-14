@@ -12,6 +12,154 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
 )
 
+type streamTextBlock struct {
+	id    string
+	text  strings.Builder
+	ended bool
+}
+
+type assembledStreamBlock struct {
+	kind      string
+	text      *streamTextBlock
+	reasoning *reasoningEntry
+	tool      *toolInputBlock
+}
+
+type assistantBlockAssembler struct {
+	entries    []assembledStreamBlock
+	activeText map[string]*streamTextBlock
+	reasoning  reasoningBlocks
+	tools      toolInputs
+}
+
+func (a *assistantBlockAssembler) startText(id string) *streamTextBlock {
+	if id != "" {
+		if a.activeText == nil {
+			a.activeText = make(map[string]*streamTextBlock)
+		}
+		if existing, ok := a.activeText[id]; ok {
+			return existing
+		}
+		block := &streamTextBlock{id: id}
+		a.activeText[id] = block
+		a.entries = append(a.entries, assembledStreamBlock{kind: harness.AssistantBlockTypeText, text: block})
+		return block
+	}
+	if len(a.entries) > 0 {
+		last := a.entries[len(a.entries)-1]
+		if last.kind == harness.AssistantBlockTypeText && last.text != nil && last.text.id == "" && !last.text.ended {
+			return last.text
+		}
+	}
+	block := &streamTextBlock{}
+	a.entries = append(a.entries, assembledStreamBlock{kind: harness.AssistantBlockTypeText, text: block})
+	return block
+}
+
+func (a *assistantBlockAssembler) appendTextDelta(id, delta string) {
+	block := a.startText(id)
+	if block.ended {
+		return
+	}
+	block.text.WriteString(delta)
+}
+
+func (a *assistantBlockAssembler) endText(id string) {
+	if id != "" {
+		if block, ok := a.activeText[id]; ok {
+			block.ended = true
+		}
+		return
+	}
+	if len(a.entries) > 0 {
+		last := a.entries[len(a.entries)-1]
+		if last.kind == harness.AssistantBlockTypeText && last.text != nil && last.text.id == "" {
+			last.text.ended = true
+		}
+	}
+}
+
+func (a *assistantBlockAssembler) startReasoning(id, delta string, metadata fantasysdk.ProviderMetadata) fantasysdk.ReasoningContent {
+	entry, content := a.reasoning.start(id, delta, metadata)
+	a.entries = append(a.entries, assembledStreamBlock{kind: harness.AssistantBlockTypeReasoning, reasoning: entry})
+	return content
+}
+
+func (a *assistantBlockAssembler) startToolInput(id, name string) error {
+	block, err := a.tools.start(id, name)
+	if err != nil {
+		return err
+	}
+	a.entries = append(a.entries, assembledStreamBlock{kind: harness.AssistantBlockTypeToolCall, tool: block})
+	return nil
+}
+
+func (a *assistantBlockAssembler) confirmToolCall(call harness.ToolCall) error {
+	block, added, err := a.tools.confirm(call)
+	if err != nil {
+		return err
+	}
+	if added {
+		a.entries = append(a.entries, assembledStreamBlock{kind: harness.AssistantBlockTypeToolCall, tool: block})
+	}
+	return nil
+}
+
+func (a *assistantBlockAssembler) blocks(finishReason harness.FinishReason) []harness.AssistantBlock {
+	if len(a.entries) == 0 {
+		return nil
+	}
+	dropToolCalls := finishReason == harness.FinishReasonMaxTokens
+	blocks := make([]harness.AssistantBlock, 0, len(a.entries))
+	for _, entry := range a.entries {
+		switch entry.kind {
+		case harness.AssistantBlockTypeText:
+			if entry.text != nil && entry.text.text.Len() > 0 {
+				blocks = append(blocks, harness.TextAssistantBlock(entry.text.text.String()))
+			}
+		case harness.AssistantBlockTypeReasoning:
+			if entry.reasoning != nil && entry.reasoning.ended {
+				blocks = append(blocks, harness.ReasoningAssistantBlock(reasoningBlockFromContent(entry.reasoning.content)))
+			}
+		case harness.AssistantBlockTypeToolCall:
+			if !dropToolCalls && entry.tool != nil && entry.tool.confirmed {
+				blocks = append(blocks, harness.ToolCallAssistantBlock(entry.tool.call))
+			}
+		}
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	return blocks
+}
+
+func (a *assistantBlockAssembler) interruptedBlocks() []harness.AssistantBlock {
+	if len(a.entries) == 0 {
+		return nil
+	}
+	blocks := make([]harness.AssistantBlock, 0, len(a.entries))
+	for _, entry := range a.entries {
+		switch entry.kind {
+		case harness.AssistantBlockTypeText:
+			if entry.text != nil && strings.TrimSpace(entry.text.text.String()) != "" {
+				blocks = append(blocks, harness.TextAssistantBlock(entry.text.text.String()))
+			}
+		case harness.AssistantBlockTypeReasoning:
+			if entry.reasoning == nil {
+				continue
+			}
+			block := reasoningBlockFromContent(entry.reasoning.content)
+			if strings.TrimSpace(block.Text) != "" || block.RedactedData != "" || block.ResponsesData != nil {
+				blocks = append(blocks, harness.ReasoningAssistantBlock(block))
+			}
+		}
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	return blocks
+}
+
 func readModelStream(
 	parentCtx context.Context,
 	stream fantasysdk.StreamResponse,
@@ -20,15 +168,13 @@ func readModelStream(
 	watchdog *streamWatchdog,
 	idleTimeout time.Duration,
 ) (harness.ModelCompleted, error) {
-	var text strings.Builder
-	var tools toolInputs
-	var reasoning reasoningBlocks
+	var assembler assistantBlockAssembler
 	var finish *fantasysdk.StreamPart
 	for part := range stream {
 		if watchdog != nil {
 			watchdog.beat()
 		}
-		if err := processStreamPart(part, &text, &tools, &reasoning, &finish, callbacks); err != nil {
+		if err := processStreamPart(part, &assembler, &finish, callbacks); err != nil {
 			if watchdog != nil && watchdog.timedOut.Load() && parentCtx.Err() == nil {
 				return harness.ModelCompleted{}, idleTimeoutError(idleTimeout)
 			}
@@ -44,20 +190,12 @@ func readModelStream(
 		}
 		return harness.ModelCompleted{}, llm.NewError(llm.CodeStreamClosed, "model stream ended without a finish reason", io.ErrUnexpectedEOF)
 	}
-	if err := validateFinish(finish.FinishReason, &tools, allowMaxTokens); err != nil {
+	if err := validateFinish(finish.FinishReason, &assembler.tools, allowMaxTokens); err != nil {
 		return harness.ModelCompleted{}, err
 	}
 	finishReason := mapFinishReason(finish.FinishReason)
-	var calls []harness.ToolCall
-	if finishReason != harness.FinishReasonMaxTokens {
-		calls = tools.calls()
-	}
 	return harness.ModelCompleted{
-		Message: harness.AssistantMessage{
-			Text:      text.String(),
-			Reasoning: reasoning.blocks(),
-			Calls:     calls,
-		},
+		Message:      harness.NewAssistantMessage(assembler.blocks(finishReason)),
 		FinishReason: finishReason,
 		Usage:        fantasyUsage(finish.Usage),
 	}, nil
@@ -65,45 +203,50 @@ func readModelStream(
 
 func processStreamPart(
 	part fantasysdk.StreamPart,
-	text *strings.Builder,
-	tools *toolInputs,
-	reasoning *reasoningBlocks,
+	assembler *assistantBlockAssembler,
 	finish **fantasysdk.StreamPart,
 	callbacks StreamCallbacks,
 ) error {
 	switch part.Type {
 	case fantasysdk.StreamPartTypeKeepalive:
 		return nil
+	case fantasysdk.StreamPartTypeTextStart:
+		assembler.startText(part.ID)
 	case fantasysdk.StreamPartTypeTextDelta:
-		text.WriteString(part.Delta)
+		assembler.appendTextDelta(part.ID, part.Delta)
 		if callbacks.OnTextDelta != nil {
 			return callbacks.OnTextDelta(part.ID, part.Delta)
 		}
+	case fantasysdk.StreamPartTypeTextEnd:
+		assembler.endText(part.ID)
 	case fantasysdk.StreamPartTypeReasoningStart:
-		content := reasoning.start(part.ID, part.Delta, part.ProviderMetadata)
+		content := assembler.startReasoning(part.ID, part.Delta, part.ProviderMetadata)
 		if callbacks.OnReasoningStart != nil {
 			return callbacks.OnReasoningStart(part.ID, content)
 		}
 	case fantasysdk.StreamPartTypeReasoningDelta:
-		reasoning.delta(part.ID, part.Delta, part.ProviderMetadata)
+		assembler.reasoning.delta(part.ID, part.Delta, part.ProviderMetadata)
+		if callbacks.OnReasoningDelta != nil {
+			return callbacks.OnReasoningDelta(part.ID, part.Delta)
+		}
 	case fantasysdk.StreamPartTypeReasoningEnd:
-		if content, ok := reasoning.end(part.ID, part.ProviderMetadata); ok && callbacks.OnReasoningEnd != nil {
+		if content, ok := assembler.reasoning.end(part.ID, part.ProviderMetadata); ok && callbacks.OnReasoningEnd != nil {
 			return callbacks.OnReasoningEnd(part.ID, content)
 		}
 	case fantasysdk.StreamPartTypeToolInputStart:
 		if part.ProviderExecuted {
 			return llm.NewError(llm.CodeMalformedResponse, "harness supports client tool calls only", nil)
 		}
-		return tools.start(part.ID, part.ToolCallName)
+		return assembler.startToolInput(part.ID, part.ToolCallName)
 	case fantasysdk.StreamPartTypeToolInputDelta:
-		return tools.delta(part.ID, part.Delta)
+		return assembler.tools.delta(part.ID, part.Delta)
 	case fantasysdk.StreamPartTypeToolInputEnd:
-		return tools.end(part.ID)
+		return assembler.tools.end(part.ID)
 	case fantasysdk.StreamPartTypeToolCall:
 		if part.ProviderExecuted {
 			return llm.NewError(llm.CodeMalformedResponse, "harness supports client tool calls only", nil)
 		}
-		return tools.confirm(harness.ToolCall{
+		return assembler.confirmToolCall(harness.ToolCall{
 			ID:        harness.ToolCallID(part.ID),
 			Name:      part.ToolCallName,
 			Arguments: part.ToolCallInput,

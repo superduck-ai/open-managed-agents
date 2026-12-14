@@ -9,16 +9,18 @@ import (
 )
 
 type harnessMessageData struct {
-	Kind      string                     `json:"kind"`
-	Text      string                     `json:"text,omitempty"`
-	Blocks    []harness.UserContentBlock `json:"blocks,omitempty"`
-	Reasoning []harness.ReasoningBlock   `json:"reasoning,omitempty"`
-	Source    *harness.UserMessageSource `json:"source,omitempty"`
-	Call      harness.ToolCall           `json:"call,omitzero"`
-	Calls     []harness.ToolCall         `json:"calls,omitempty"`
-	CallID    harness.ToolCallID         `json:"call_id,omitempty"`
-	Media     []harness.ToolMedia        `json:"media,omitempty"`
-	Failed    bool                       `json:"failed,omitempty"`
+	Kind            string                     `json:"kind"`
+	Text            string                     `json:"text,omitempty"`
+	Blocks          []harness.UserContentBlock `json:"blocks,omitempty"`
+	AssistantBlocks []harness.AssistantBlock   `json:"assistant_blocks,omitempty"`
+	Reasoning       []harness.ReasoningBlock   `json:"reasoning,omitempty"`
+	Interrupted     bool                       `json:"interrupted,omitempty"`
+	Source          *harness.UserMessageSource `json:"source,omitempty"`
+	Call            harness.ToolCall           `json:"call,omitzero"`
+	Calls           []harness.ToolCall         `json:"calls,omitempty"`
+	CallID          harness.ToolCallID         `json:"call_id,omitempty"`
+	Media           []harness.ToolMedia        `json:"media,omitempty"`
+	Failed          bool                       `json:"failed,omitempty"`
 }
 
 func encodeHarnessToolMedia(media []sessioncontract.HarnessToolMedia) (*string, error) {
@@ -62,7 +64,11 @@ func encodeHarnessMessage(message harness.Message) (string, error) {
 	case harness.UserMessage:
 		data = harnessMessageData{Kind: "user", Text: value.Text, Blocks: value.Blocks, Source: value.Source}
 	case harness.AssistantMessage:
-		data = harnessMessageData{Kind: "assistant", Text: value.Text, Reasoning: value.Reasoning, Calls: value.Calls}
+		if len(value.Blocks) > 0 {
+			data = harnessMessageData{Kind: "assistant", AssistantBlocks: value.Blocks, Interrupted: value.Interrupted}
+		} else {
+			data = harnessMessageData{Kind: "assistant", Text: value.Text, Reasoning: value.Reasoning, Calls: value.Calls, Interrupted: value.Interrupted}
+		}
 	case harness.ToolResult:
 		data = harnessMessageData{Kind: "tool_result", CallID: value.CallID, Text: value.Text, Media: value.Media, Failed: value.Failed}
 	default:
@@ -85,11 +91,16 @@ func decodeHarnessMessageBytes(raw []byte) (harness.Message, error) {
 	case "user":
 		return harness.UserMessage{Text: data.Text, Blocks: data.Blocks, Source: data.Source}, nil
 	case "assistant":
+		if len(data.AssistantBlocks) > 0 {
+			msg := harness.NewAssistantMessage(data.AssistantBlocks)
+			msg.Interrupted = data.Interrupted
+			return msg, nil
+		}
 		calls := data.Calls
 		if len(calls) == 0 && data.Call != (harness.ToolCall{}) {
 			calls = []harness.ToolCall{data.Call}
 		}
-		return harness.AssistantMessage{Text: data.Text, Reasoning: data.Reasoning, Calls: calls}, nil
+		return harness.AssistantMessage{Text: data.Text, Reasoning: data.Reasoning, Calls: calls, Interrupted: data.Interrupted}, nil
 	case "tool_result":
 		return harness.ToolResult{CallID: data.CallID, Text: data.Text, Media: data.Media, Failed: data.Failed}, nil
 	default:

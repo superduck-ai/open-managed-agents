@@ -17,6 +17,7 @@ const (
 type StreamCallbacks struct {
 	OnTextDelta      func(id, delta string) error
 	OnReasoningStart func(id, text string) error
+	OnReasoningDelta func(id, delta string) error
 	OnReasoningEnd   func(id, text string) error
 }
 

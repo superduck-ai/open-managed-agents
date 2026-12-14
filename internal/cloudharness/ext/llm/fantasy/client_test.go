@@ -97,7 +97,7 @@ func TestClientCompleteAnthropicAndOpenAICompat(t *testing.T) {
 		if gotBody.OutputConfig == nil || gotBody.OutputConfig.Effort != "high" || len(gotBody.Tools) != 1 || gotBody.Tools[0].Name != "Bash" {
 			t.Fatalf("unexpected request body: %+v", gotBody)
 		}
-		if completed.Message.Text != "hello" || len(completed.Message.Reasoning) != 1 || completed.Message.Reasoning[0].PrefixDigest == "" {
+		if completed.Message.TextContent("") != "hello" || len(completed.Message.ReasoningBlocks()) != 1 || completed.Message.ReasoningBlocks()[0].PrefixDigest == "" {
 			t.Fatalf("unexpected completed message: %+v", completed)
 		}
 		if !slices.Equal(events, []string{"r_start:", "r_end:step", "t:hello"}) {
@@ -149,7 +149,7 @@ func TestClientCompleteAnthropicAndOpenAICompat(t *testing.T) {
 		if gotPath != "/v1/chat/completions" || gotBody.ReasoningEffort != "medium" {
 			t.Fatalf("path=%q effort=%q", gotPath, gotBody.ReasoningEffort)
 		}
-		if completed.Message.Text != "done" || len(completed.Message.Reasoning) != 1 || completed.Message.Reasoning[0].Provider != "openai" {
+		if completed.Message.TextContent("") != "done" || len(completed.Message.ReasoningBlocks()) != 1 || completed.Message.ReasoningBlocks()[0].Provider != "openai" {
 			t.Fatalf("unexpected completed message: %+v", completed)
 		}
 	})

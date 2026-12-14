@@ -33,19 +33,20 @@ func (t HarnessTool) conversationCall() harness.ToolCall {
 }
 
 func harnessPendingCalls(completion HarnessModelCompletion) ([]harness.ToolCall, []harness.ToolCallID, error) {
+	messageCalls := completion.Message.ToolCalls()
 	switch pending := completion.Pending.(type) {
 	case nil:
-		if len(completion.Message.Calls) != 0 {
+		if len(messageCalls) != 0 {
 			return nil, nil, ErrInvalidState
 		}
 		return nil, nil, nil
 	case harness.ToolWork:
-		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, completion.Message.Calls) {
+		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, messageCalls) {
 			return nil, nil, ErrInvalidState
 		}
 		return pending.Calls, nil, nil
 	case harness.ApprovalWork:
-		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, completion.Message.Calls) {
+		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, messageCalls) {
 			return nil, nil, ErrInvalidState
 		}
 		approvalIDs := pending.ApprovalIDs
@@ -57,7 +58,7 @@ func harnessPendingCalls(completion HarnessModelCompletion) ([]harness.ToolCall,
 		}
 		return pending.Calls, approvalIDs, nil
 	case harness.UserChoiceWork:
-		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, completion.Message.Calls) {
+		if len(pending.Calls) == 0 || !slices.Equal(pending.Calls, messageCalls) {
 			return nil, nil, ErrInvalidState
 		}
 		return pending.Calls, pending.ApprovalIDs, nil
@@ -96,7 +97,7 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 	messages := make([]harness.MessageWithID, 0, len(inputs)+len(completion.InjectedMessages)+1)
 	messages = append(messages, inputs...)
 	messages = append(messages, completion.InjectedMessages...)
-	if completion.Message.Text != "" || len(completion.Message.Reasoning) > 0 || len(completion.Message.Calls) > 0 {
+	if completion.Message.HasContent() {
 		messages = append(messages, harness.MessageWithID{ID: messageID, Message: completion.Message})
 	}
 	if completion.TokenAnchor != nil && completion.TokenAnchor.EnvelopeDigest != "" {

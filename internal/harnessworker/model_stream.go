@@ -33,13 +33,43 @@ type workerBlockKey struct {
 }
 
 type workerModelStream struct {
-	mu        sync.Mutex
-	emit      func(codesessions.HarnessModelFrame) error
-	blocks    map[int]*workerModelBlock
-	keys      map[workerBlockKey]*workerModelBlock
-	textOrder []int
-	emitted   bool
-	stopped   bool
+	mu         sync.Mutex
+	emit       func(codesessions.HarnessModelFrame) error
+	blocks     map[int]*workerModelBlock
+	keys       map[workerBlockKey]*workerModelBlock
+	blockOrder []int
+	textOrder  []int
+	emitted    bool
+	stopped    bool
+}
+
+func (s *workerModelStream) resolveBlockLocked(id string, thinking bool) (*workerModelBlock, error) {
+	rawIndex, err := strconv.Atoi(id)
+	if err != nil || rawIndex < 0 || rawIndex >= 4096 {
+		return nil, errors.New("model stream has an invalid block index")
+	}
+	if s.blocks == nil {
+		s.blocks = make(map[int]*workerModelBlock)
+	}
+	if s.keys == nil {
+		s.keys = make(map[workerBlockKey]*workerModelBlock)
+	}
+	key := workerBlockKey{id: id, thinking: thinking}
+	if block := s.keys[key]; block != nil {
+		return block, nil
+	}
+	index := rawIndex
+	for s.blocks[index] != nil {
+		index++
+		if index >= 4096 {
+			return nil, errors.New("model stream has an invalid block index")
+		}
+	}
+	block := &workerModelBlock{index: index, thinking: thinking}
+	s.blocks[index] = block
+	s.keys[key] = block
+	s.blockOrder = append(s.blockOrder, index)
+	return block, nil
 }
 
 func (s *workerModelStream) observe(kind, id, delta string) error {
@@ -48,39 +78,28 @@ func (s *workerModelStream) observe(kind, id, delta string) error {
 	if s.stopped {
 		return context.Canceled
 	}
-	rawIndex, err := strconv.Atoi(id)
-	if err != nil || rawIndex < 0 || rawIndex >= 4096 {
-		return errors.New("model stream has an invalid block index")
-	}
 	thinking := kind != codesessions.HarnessTextDelta
-	if s.blocks == nil {
-		s.blocks = make(map[int]*workerModelBlock)
-	}
-	if s.keys == nil {
-		s.keys = make(map[workerBlockKey]*workerModelBlock)
-	}
-	key := workerBlockKey{id: id, thinking: thinking}
-	block := s.keys[key]
-	if block == nil {
-		index := rawIndex
-		for s.blocks[index] != nil {
-			index++
-			if index >= 4096 {
-				return errors.New("model stream has an invalid block index")
-			}
-		}
-		block = &workerModelBlock{index: index, thinking: thinking}
-		s.blocks[index] = block
-		s.keys[key] = block
+	block, err := s.resolveBlockLocked(id, thinking)
+	if err != nil {
+		return err
 	}
 	frame := codesessions.HarnessModelFrame{Type: kind, Index: block.index}
-	if kind == codesessions.HarnessTextDelta {
+	switch kind {
+	case codesessions.HarnessTextDelta:
 		if delta != "" && !block.previewed {
 			block.previewed = true
 			s.textOrder = append(s.textOrder, block.index)
 		}
 		block.text.WriteString(delta)
 		frame.Text = delta
+	case codesessions.HarnessThinkingStart:
+		if delta != "" && block.text.Len() == 0 {
+			block.text.WriteString(delta)
+		}
+	case codesessions.HarnessThinkingEnd:
+		if delta != "" && block.text.Len() == 0 {
+			block.text.WriteString(delta)
+		}
 	}
 	if s.emit == nil {
 		return nil
@@ -89,19 +108,84 @@ func (s *workerModelStream) observe(kind, id, delta string) error {
 	return s.emit(frame)
 }
 
-func (s *workerModelStream) interruptedText() string {
+func (s *workerModelStream) observeReasoningDelta(id, delta string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return context.Canceled
+	}
+	block, err := s.resolveBlockLocked(id, true)
+	if err != nil {
+		return err
+	}
+	if delta != "" {
+		block.text.WriteString(delta)
+	}
+	return nil
+}
+
+func (s *workerModelStream) interruptedPreview() interruptedCapture {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stopped = true
-	texts := s.orderedTextsLocked()
-	if len(texts) == 0 {
-		return ""
+	ordered := s.orderedBlocksLocked()
+	if len(ordered) == 0 {
+		return interruptedCapture{}
 	}
-	joined := strings.Join(texts, "\n")
-	if strings.TrimSpace(joined) == "" {
-		return ""
+	blocks := make([]db.HarnessInterruptedBlock, 0, len(ordered))
+	var visibleTexts []string
+	for _, block := range ordered {
+		text := block.text.String()
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		if block.thinking {
+			blocks = append(blocks, db.HarnessInterruptedBlock{
+				Index: block.index,
+				Type:  cloudharness.AssistantBlockTypeReasoning,
+				Text:  text,
+			})
+			continue
+		}
+		blocks = append(blocks, db.HarnessInterruptedBlock{
+			Index: block.index,
+			Type:  cloudharness.AssistantBlockTypeText,
+			Text:  text,
+		})
+		visibleTexts = append(visibleTexts, text)
 	}
-	return joined
+	if len(blocks) == 0 {
+		return interruptedCapture{}
+	}
+	return interruptedCapture{
+		text:   strings.Join(visibleTexts, "\n"),
+		blocks: blocks,
+	}
+}
+
+func (s *workerModelStream) orderedBlocksLocked() []*workerModelBlock {
+	if len(s.blocks) == 0 {
+		return nil
+	}
+	ordered := make([]*workerModelBlock, 0, len(s.blocks))
+	seen := make(map[int]struct{}, len(s.blockOrder))
+	for _, idx := range s.blockOrder {
+		if block := s.blocks[idx]; block != nil {
+			ordered = append(ordered, block)
+			seen[idx] = struct{}{}
+		}
+	}
+	var remaining []int
+	for idx := range s.blocks {
+		if _, ok := seen[idx]; !ok {
+			remaining = append(remaining, idx)
+		}
+	}
+	slices.Sort(remaining)
+	for _, idx := range remaining {
+		ordered = append(ordered, s.blocks[idx])
+	}
+	return ordered
 }
 
 func (s *workerModelStream) orderedTextsLocked() []string {
@@ -131,6 +215,9 @@ func (s *workerModelStream) orderedTextsLocked() []string {
 }
 
 func (s *workerModelStream) assistantMessage(base cloudharness.AssistantMessage) cloudharness.AssistantMessage {
+	if len(base.Blocks) > 0 {
+		return cloudharness.NewAssistantMessage(base.Blocks)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := cloudharness.AssistantMessage{
@@ -155,10 +242,14 @@ func (s *workerModelStream) prepareFinal(final codesessions.HarnessModelFinal) c
 	defer s.mu.Unlock()
 	if final.Facts.ErrorType == "" && final.Next != codesessions.HarnessModelCompacted {
 		for _, block := range s.blocks {
+			text := ""
+			if !block.thinking {
+				text = block.text.String()
+			}
 			final.Blocks = append(final.Blocks, codesessions.HarnessModelBlock{
 				Index:    block.index,
 				Thinking: block.thinking,
-				Text:     block.text.String(),
+				Text:     text,
 			})
 		}
 		slices.SortFunc(final.Blocks, func(a, b codesessions.HarnessModelBlock) int { return a.Index - b.Index })
@@ -181,7 +272,8 @@ func (s *workerModelStream) buildCommitFinal(
 	}
 	if len(transition.Messages) > 0 {
 		if assistant, ok := transition.Messages[0].(cloudharness.AssistantMessage); ok {
-			final.Reasoning = assistant.Reasoning
+			final.AssistantBlocks = assistant.ContentBlocks()
+			final.Reasoning = assistant.ReasoningBlocks()
 		}
 	}
 	switch work := transition.Pending.(type) {
@@ -318,7 +410,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 					return direct.applyFrame(attemptCtx, frame)
 				},
 			}
-			watcher.setCapture(stream.interruptedText)
+			watcher.setCapture(stream.interruptedPreview)
 			defer watcher.setCapture(nil)
 			result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, req.claim.Lease.Ref, direct, req.config, modelReq.Prompt, req.tools, modelReq.History, stream)
 			facts = attemptFacts
@@ -490,11 +582,14 @@ func (w *Worker) executeModelAttempt(
 		OnTextDelta: func(id, text string) error {
 			return stream.observe(codesessions.HarnessTextDelta, id, text)
 		},
-		OnReasoningStart: func(id, _ string) error {
-			return stream.observe(codesessions.HarnessThinkingStart, id, "")
+		OnReasoningStart: func(id, text string) error {
+			return stream.observe(codesessions.HarnessThinkingStart, id, text)
 		},
-		OnReasoningEnd: func(id, _ string) error {
-			return stream.observe(codesessions.HarnessThinkingEnd, id, "")
+		OnReasoningDelta: func(id, delta string) error {
+			return stream.observeReasoningDelta(id, delta)
+		},
+		OnReasoningEnd: func(id, text string) error {
+			return stream.observe(codesessions.HarnessThinkingEnd, id, text)
 		},
 	}
 	result, modelErr := w.effectiveLLMCaller().Complete(ctx, callReq)
@@ -533,7 +628,7 @@ func effectiveUsage(facts codesessions.ModelRequestUsage, stream *cloudharness.U
 func outcomeOutputText(transition cloudharness.Transition) string {
 	for _, msg := range transition.Messages {
 		if assistant, ok := msg.(cloudharness.AssistantMessage); ok {
-			return assistant.Text
+			return assistant.TextContent("\n")
 		}
 	}
 	return ""

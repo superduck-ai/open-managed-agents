@@ -596,13 +596,19 @@ func TestRequestCancelCapturesStreamedPreviewAndStopsLateDeltas(t *testing.T) {
 	defer watcher.close()
 
 	stream := &workerModelStream{}
-	if err := stream.observe(codesessions.HarnessTextDelta, "0", "PREFIX-1\n"); err != nil {
+	if err := stream.observe(codesessions.HarnessThinkingStart, "0", "think "); err != nil {
+		t.Fatalf("observe thinking start: %v", err)
+	}
+	if err := stream.observeReasoningDelta("0", "step 1"); err != nil {
+		t.Fatalf("observe thinking delta: %v", err)
+	}
+	if err := stream.observe(codesessions.HarnessTextDelta, "1", "PREFIX-1\n"); err != nil {
 		t.Fatalf("observe delta 1: %v", err)
 	}
-	if err := stream.observe(codesessions.HarnessTextDelta, "0", "LINE-0001\n"); err != nil {
+	if err := stream.observe(codesessions.HarnessTextDelta, "1", "LINE-0001\n"); err != nil {
 		t.Fatalf("observe delta 2: %v", err)
 	}
-	watcher.setCapture(stream.interruptedText)
+	watcher.setCapture(stream.interruptedPreview)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -634,9 +640,17 @@ func TestRequestCancelCapturesStreamedPreviewAndStopsLateDeltas(t *testing.T) {
 	if preview.Text != "PREFIX-1\nLINE-0001\n" {
 		t.Fatalf("preview.Text = %q, want %q", preview.Text, "PREFIX-1\nLINE-0001\n")
 	}
+	if len(preview.Blocks) != 2 ||
+		preview.Blocks[0].Index != 0 || preview.Blocks[0].Type != "reasoning" || preview.Blocks[0].Text != "think step 1" ||
+		preview.Blocks[1].Index != 1 || preview.Blocks[1].Type != "text" || preview.Blocks[1].Text != "PREFIX-1\nLINE-0001\n" {
+		t.Fatalf("preview.Blocks = %+v", preview.Blocks)
+	}
 	waitContextCanceled(t, runCtx, "RequestCancel should cancel runCtx")
-	if err := stream.observe(codesessions.HarnessTextDelta, "0", "LATE-DELTA"); !errors.Is(err, context.Canceled) {
+	if err := stream.observe(codesessions.HarnessTextDelta, "1", "LATE-DELTA"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("late delta after capture err = %v, want context.Canceled", err)
+	}
+	if err := stream.observeReasoningDelta("0", "LATE-THINKING"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("late thinking delta after capture err = %v, want context.Canceled", err)
 	}
 }
 

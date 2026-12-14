@@ -102,16 +102,17 @@ type LocalLogStore interface {
 }
 
 type storedMessageData struct {
-	Kind      string                     `json:"kind"`
-	Text      string                     `json:"text,omitempty"`
-	Blocks    []harness.UserContentBlock `json:"blocks,omitempty"`
-	Reasoning []harness.ReasoningBlock   `json:"reasoning,omitempty"`
-	Source    *harness.UserMessageSource `json:"source,omitempty"`
-	Call      harness.ToolCall           `json:"call,omitzero"`
-	Calls     []harness.ToolCall         `json:"calls,omitempty"`
-	CallID    harness.ToolCallID         `json:"call_id,omitempty"`
-	Media     []harness.ToolMedia        `json:"media,omitempty"`
-	Failed    bool                       `json:"failed,omitempty"`
+	Kind            string                     `json:"kind"`
+	Text            string                     `json:"text,omitempty"`
+	Blocks          []harness.UserContentBlock `json:"blocks,omitempty"`
+	AssistantBlocks []harness.AssistantBlock   `json:"assistant_blocks,omitempty"`
+	Reasoning       []harness.ReasoningBlock   `json:"reasoning,omitempty"`
+	Source          *harness.UserMessageSource `json:"source,omitempty"`
+	Call            harness.ToolCall           `json:"call,omitzero"`
+	Calls           []harness.ToolCall         `json:"calls,omitempty"`
+	CallID          harness.ToolCallID         `json:"call_id,omitempty"`
+	Media           []harness.ToolMedia        `json:"media,omitempty"`
+	Failed          bool                       `json:"failed,omitempty"`
 }
 
 type JSONMessageCodec struct{}
@@ -122,7 +123,11 @@ func (JSONMessageCodec) EncodeMessage(msg harness.Message) (string, error) {
 	case harness.UserMessage:
 		data = storedMessageData{Kind: "user", Text: value.Text, Blocks: value.Blocks, Source: value.Source}
 	case harness.AssistantMessage:
-		data = storedMessageData{Kind: "assistant", Text: value.Text, Reasoning: value.Reasoning, Calls: value.Calls}
+		if len(value.Blocks) > 0 {
+			data = storedMessageData{Kind: "assistant", AssistantBlocks: value.Blocks}
+		} else {
+			data = storedMessageData{Kind: "assistant", Text: value.Text, Reasoning: value.Reasoning, Calls: value.Calls}
+		}
 	case harness.ToolResult:
 		data = storedMessageData{Kind: "tool_result", CallID: value.CallID, Text: value.Text, Media: value.Media, Failed: value.Failed}
 	default:
@@ -141,6 +146,9 @@ func (JSONMessageCodec) DecodeMessage(raw []byte) (harness.Message, error) {
 	case "user":
 		return harness.UserMessage{Text: data.Text, Blocks: data.Blocks, Source: data.Source}, nil
 	case "assistant":
+		if len(data.AssistantBlocks) > 0 {
+			return harness.NewAssistantMessage(data.AssistantBlocks), nil
+		}
 		calls := data.Calls
 		if len(calls) == 0 && data.Call != (harness.ToolCall{}) {
 			calls = []harness.ToolCall{data.Call}

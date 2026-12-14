@@ -225,13 +225,7 @@ func TestReviewMultiBlockAssistantMessageMatchesServerCommittedHistory(t *testin
 		t.Fatalf("runModelStreamWithResult err=%v committed=%t serverFinal=%v", err, committed, serverFinal)
 	}
 
-	var serverBlocks []string
-	for _, b := range serverFinal.Blocks {
-		if !b.Thinking && b.Text != "" {
-			serverBlocks = append(serverBlocks, b.Text)
-		}
-	}
-	serverStored := cloudharness.AssistantMessage{Text: strings.Join(serverBlocks, "\n")}
+	serverStored := cloudharness.NewAssistantMessage(serverFinal.AssistantBlocks)
 	if !reflect.DeepEqual(gotAssistant, serverStored) {
 		t.Fatalf("worker cached assistant message = %#v, want server-committed %#v", gotAssistant, serverStored)
 	}

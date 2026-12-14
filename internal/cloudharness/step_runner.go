@@ -161,23 +161,24 @@ type ModelStepOutcome struct {
 func ComputeModelTransition(work ModelWork, completed ModelCompleted) (Transition, error) {
 	message := completed.Message
 	if completed.FinishReason == FinishReasonMaxTokens {
-		message.Calls = nil
-		if message.Text == "" && len(message.Reasoning) == 0 {
+		message = message.WithoutToolCalls()
+		if !message.HasContent() {
 			return Transition{}, nil
 		}
 		return Transition{Messages: []Message{message}}, nil
 	}
-	if len(message.Calls) == 0 {
-		if message.Text == "" && len(message.Reasoning) == 0 {
+	calls := message.ToolCalls()
+	if len(calls) == 0 {
+		if !message.HasContent() {
 			return Transition{}, nil
 		}
 		return Transition{Messages: []Message{message}}, nil
 	}
 	transition := Transition{Messages: []Message{message}}
-	seen := make(map[ToolCallID]struct{}, len(message.Calls))
+	seen := make(map[ToolCallID]struct{}, len(calls))
 	hasChoice := false
-	ids := make([]ToolCallID, 0, len(message.Calls))
-	for _, call := range message.Calls {
+	ids := make([]ToolCallID, 0, len(calls))
+	for _, call := range calls {
 		if call.ID == "" || call.Name == "" {
 			return Transition{}, fmt.Errorf("%w: incomplete model response", ErrUnexpectedInput)
 		}
@@ -190,7 +191,6 @@ func ComputeModelTransition(work ModelWork, completed ModelCompleted) (Transitio
 			hasChoice = true
 		}
 	}
-	calls := slices.Clone(message.Calls)
 	switch {
 	case hasChoice:
 		transition.Pending = UserChoiceWork{Calls: calls}
@@ -327,10 +327,10 @@ func (p *StepPipeline) checkTurnStoppingMessages(
 ) ([]InjectedMessage, error) {
 	assistant := execOutcome.Completed.Message
 	if execOutcome.Completed.FinishReason == FinishReasonMaxTokens {
-		assistant.Calls = nil
+		assistant = assistant.WithoutToolCalls()
 	}
 	fullHistory := slices.Clone(execOutcome.FinalHistory)
-	if assistant.Text != "" || len(assistant.Reasoning) > 0 || len(assistant.Calls) > 0 {
+	if assistant.HasContent() {
 		fullHistory = append(fullHistory, assistant)
 	}
 	decision, err := p.CheckTurnStopping(ctx, TurnStoppingInput{

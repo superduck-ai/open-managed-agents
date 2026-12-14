@@ -171,6 +171,9 @@ func bridgeStreamCallbacks(callbacks llm.StreamCallbacks) StreamCallbacks {
 			return callbacks.OnReasoningStart(id, content.Text)
 		}
 	}
+	if callbacks.OnReasoningDelta != nil {
+		bridged.OnReasoningDelta = callbacks.OnReasoningDelta
+	}
 	if callbacks.OnReasoningEnd != nil {
 		bridged.OnReasoningEnd = func(id string, content fantasysdk.ReasoningContent) error {
 			return callbacks.OnReasoningEnd(id, content.Text)

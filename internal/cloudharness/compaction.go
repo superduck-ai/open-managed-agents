@@ -70,12 +70,20 @@ func EstimateMessageTokens(message Message) int64 {
 		}
 		return tokens + approxTokenCount(value.Text)
 	case AssistantMessage:
-		tokens := approxTokenCount("assistant") + approxTokenCount(value.Text)
-		for _, reasoning := range value.Reasoning {
-			tokens += approxTokenCount(reasoning.Text)
-		}
-		for _, call := range value.Calls {
-			tokens += approxTokenCount(call.Name) + approxTokenCount(call.Arguments)
+		tokens := approxTokenCount("assistant")
+		for _, block := range value.ContentBlocks() {
+			switch block.Type {
+			case AssistantBlockTypeText:
+				tokens += approxTokenCount(block.Text)
+			case AssistantBlockTypeReasoning:
+				if block.Reasoning != nil {
+					tokens += approxTokenCount(block.Reasoning.Text)
+				}
+			case AssistantBlockTypeToolCall:
+				if block.Call != nil {
+					tokens += approxTokenCount(block.Call.Name) + approxTokenCount(block.Call.Arguments)
+				}
+			}
 		}
 		return tokens
 	case ToolResult:

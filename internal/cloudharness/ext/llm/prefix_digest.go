@@ -39,16 +39,21 @@ type digestToolMedia struct {
 	Offloaded        bool   `json:"offloaded,omitempty"`
 }
 
+type digestAssistantBlock struct {
+	Type string            `json:"type"`
+	Text string            `json:"text,omitempty"`
+	Call *harness.ToolCall `json:"call,omitempty"`
+}
+
 type digestMessage struct {
-	Kind      string                     `json:"kind"`
-	Text      string                     `json:"text,omitempty"`
-	Blocks    []digestUserBlock          `json:"blocks,omitempty"`
-	Source    *harness.UserMessageSource `json:"source,omitempty"`
-	Reasoning []string                   `json:"reasoning,omitempty"`
-	Calls     []harness.ToolCall         `json:"calls,omitempty"`
-	CallID    harness.ToolCallID         `json:"call_id,omitempty"`
-	Media     []digestToolMedia          `json:"media,omitempty"`
-	Failed    bool                       `json:"failed,omitempty"`
+	Kind            string                     `json:"kind"`
+	Text            string                     `json:"text,omitempty"`
+	Blocks          []digestUserBlock          `json:"blocks,omitempty"`
+	AssistantBlocks []digestAssistantBlock     `json:"assistant_blocks,omitempty"`
+	Source          *harness.UserMessageSource `json:"source,omitempty"`
+	CallID          harness.ToolCallID         `json:"call_id,omitempty"`
+	Media           []digestToolMedia          `json:"media,omitempty"`
+	Failed          bool                       `json:"failed,omitempty"`
 }
 
 type digestEnvelope struct {
@@ -115,18 +120,31 @@ func canonicalizeDigestMessage(msg harness.Message) digestMessage {
 			Source: value.Source,
 		}
 	case harness.AssistantMessage:
-		var reasoning []string
-		if len(value.Reasoning) > 0 {
-			reasoning = make([]string, 0, len(value.Reasoning))
-			for _, block := range value.Reasoning {
-				reasoning = append(reasoning, block.Text)
+		rawBlocks := value.ContentBlocks()
+		var blocks []digestAssistantBlock
+		if len(rawBlocks) > 0 {
+			blocks = make([]digestAssistantBlock, 0, len(rawBlocks))
+			for _, block := range rawBlocks {
+				switch block.Type {
+				case harness.AssistantBlockTypeText:
+					blocks = append(blocks, digestAssistantBlock{Type: block.Type, Text: block.Text})
+				case harness.AssistantBlockTypeReasoning:
+					var text string
+					if block.Reasoning != nil {
+						text = block.Reasoning.Text
+					}
+					blocks = append(blocks, digestAssistantBlock{Type: block.Type, Text: text})
+				case harness.AssistantBlockTypeToolCall:
+					if block.Call != nil {
+						copied := *block.Call
+						blocks = append(blocks, digestAssistantBlock{Type: block.Type, Call: &copied})
+					}
+				}
 			}
 		}
 		return digestMessage{
-			Kind:      "assistant",
-			Text:      value.Text,
-			Reasoning: reasoning,
-			Calls:     value.Calls,
+			Kind:            "assistant",
+			AssistantBlocks: blocks,
 		}
 	case harness.ToolResult:
 		var media []digestToolMedia

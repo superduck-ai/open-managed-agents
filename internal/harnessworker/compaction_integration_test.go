@@ -143,7 +143,7 @@ func TestDefaultWorkerPreStepPrunerAvoidsSummarization(t *testing.T) {
 		history: history,
 		inputs:  []cloudharness.StepInput{input},
 	})
-	if err != nil || !committed || msg.Text != "pruned answer" {
+	if err != nil || !committed || msg.TextContent("\n") != "pruned answer" {
 		t.Fatalf("pruned runModelStep = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if upstreamCalls.Load() != 1 {
@@ -247,7 +247,7 @@ func TestDefaultWorkerPreStepPressureCompactionCapsBudgetPersistsAndReinjectsTim
 		history: history,
 		inputs:  []cloudharness.StepInput{input},
 	})
-	if err != nil || !committed || msg.Text != "continued after pre-step compaction" {
+	if err != nil || !committed || msg.TextContent("\n") != "continued after pre-step compaction" {
 		t.Fatalf("pre-step compaction result = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if summaryCalls.Load() != 1 || mainCalls.Load() != 1 {
@@ -353,7 +353,7 @@ func TestDefaultWorkerRecoversHTTPContextOverflowAcrossProviders(t *testing.T) {
 				history: history,
 				inputs:  []cloudharness.StepInput{input},
 			})
-			if err != nil || !committed || msg.Text != "recovered from overflow" {
+			if err != nil || !committed || msg.TextContent("\n") != "recovered from overflow" {
 				t.Fatalf("overflow recovery = (%+v, committed=%t, err=%v)", msg, committed, err)
 			}
 			if mainAttempts.Load() != 2 || summaryAttempts.Load() != 1 {
@@ -457,7 +457,7 @@ func TestDefaultWorkerImageOffloadEnforcesBudgetRecoversSummaryAndResetsAfterCom
 		history: history,
 		inputs:  []cloudharness.StepInput{input},
 	})
-	if err != nil || !committed || msg.Text != "image ok" {
+	if err != nil || !committed || msg.TextContent("\n") != "image ok" {
 		t.Fatalf("image offload runModelStep = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if upstreamCalls.Load() != 1 {

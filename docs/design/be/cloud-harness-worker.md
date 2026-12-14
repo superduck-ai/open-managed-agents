@@ -420,10 +420,10 @@ flowchart TD
   - Worker 处理投递时，在调用 `ClaimHarnessTurn` 之前先将本地 `watcher` 注册到 `session_uuid` 路由表以缓存领取窗口内先到的控制消息；稳态下通过校验连接 `CONNECTED` 状态与 `Stats().Reconnects` 重连代次直接放行（零每轮 `SUB/UNSUB` 与零网络 RTT），仅当 NATS 发生过断线重连、重连代次递增时才加锁执行一次 `FlushWithContext` 重新对齐订阅同步屏障，结束后从路由表注销清理。
   - `ClaimHarnessTurn` 返回后，Worker 将自身 `(session_uuid, thread_uuid, turn_uuid, root_turn_uuid)` 绑定到 `watcher`（根线程 `root_turn_uuid = turn_uuid`，子线程 `root_turn_uuid = parent_turn_uuid`）。若缓存或后续消息命中（单线程比对 `thread_uuid` 与 `turn_uuid`；`.all` 广播比对 `root_turn_uuid == "" || root_turn_uuid == myRootTurnUUID`），立即取消 `runCtx`，毫秒级中止上游模型 HTTP 流、跳过错误结束帧并快速进入 `settle` 确认投递。
   - 利用 `root_turn_uuid` 精准隔离：主线程中断仅发 1 条 `.all` 消息即可同时命中主线程与该回合派生的全部并行子线程，且绝不会误杀同一 `[user.interrupt, user.message]` 批次刚启动的新回合 `T2`。
-- **流式中断已交付文本前缀捕获与原子持久化**：
-  - 当运行中的 `cloud_harness` 会话收到 `user.interrupt` 时，API Server 在进入 PG 中断事务前，先经同一控制主题通过 Core NATS Request-Reply（`Queue.RequestCancel`，750ms 有界超时、无响应或超时静默降级为空）通知目标线程的活跃 Worker 停止流式输出并回传已推给前端 SSE 的文本前缀（`HarnessInterruptedPreview{TurnUUID, ThreadUUID, WorkerEpoch, Text}`）。
-  - Worker 侧 `workerModelStream` 通过互斥锁将“向 SSE 推送 `event_delta`”与“取消时设置 `stopped=true` 并快照已交付非空白文本块（不含未派发的 `tool_call`）”严格串行化，保证回传前缀与用户所见逐字节对齐且中断后不再泄漏迟到 delta。
-  - PG 中断事务按 `(turn_uuid, thread_uuid, worker_epoch)` 校验快照归属后，在 `span.model_request_end(cancelled)` 之前原子写入复用稳定预览事件 ID 的公开 `agent.message`，并将本轮用户输入与该半截 `AssistantMessage{Text}` 一并写入 `harness_conversation_history`，确保刷新页面与下一轮模型续聊均保留已交付前缀；未产出可见文本时仍按原路径不写入空 `agent.message`。
+- **流式中断结构化前缀捕获与原子持久化**：
+  - 当运行中的 `cloud_harness` 会话收到 `user.interrupt` 时，API Server 在进入 PG 中断事务前，先经同一控制主题通过 Core NATS Request-Reply（`Queue.RequestCancel`，750ms 有界超时、无响应或超时静默降级为空）通知目标线程的活跃 Worker 停止流式输出并回传已交付的结构化前缀（`HarnessInterruptedPreview{TurnUUID, ThreadUUID, WorkerEpoch, Text, Blocks}`，按流式顺序保留已闭合与未闭合的非空白 `reasoning` / `text` 块，剔除所有 `tool_call`；保留 `Text` 兼容旧版载荷）。
+  - Worker 侧 `workerModelStream` 通过互斥锁将“向 SSE 推送 `event_delta` / 累积 `reasoning` 增量（不向 SSE 泄漏私密 thinking 正文）”与“取消时设置 `stopped=true` 并快照结构化块”严格串行化，保证回传前缀与用户所见逐字节对齐且中断后不再泄漏迟到 delta。
+  - PG 中断事务按 `(turn_uuid, thread_uuid, worker_epoch)` 校验快照归属后，在 `span.model_request_end(cancelled)` 之前原子写入复用稳定预览事件 ID 的公开 `agent.thinking`（不含私密正文、去重已落盘块）与按块保序的 `agent.message`，并将本轮用户输入与标记 `interrupted=true` 的结构化 `AssistantMessage` 一并写入 `harness_conversation_history`；后续模型回放时对 `interrupted=true` 且无上游签名/加密凭据的 `reasoning` 块自动过滤，确保刷新页面与多轮续聊均安全一致；未产出非空白块时仍不写入空事件。
 - **中断工具结果的模型侧双态语义（不改公开 CMA 契约）**：公开 `agent.tool_result` 继续保持 CMA 契约文案（`"Tool execution was interrupted before completion. Please retry."`），而写入 `harness_conversation_history` 的模型侧工具结果按 `harness_tool_calls` 中断前的派发状态区分：未派发/待审批/等待沙箱创建记为 `TOOL_NOT_STARTED`（可安全重试），已派发（`dispatch_state = 'dispatched'` 或已记录 `dispatched_at`/`sandbox_call_uuid`/`subagent_thread_uuid`）记为 `TOOL_OUTCOME_UNKNOWN`（提醒模型仅重试只读/幂等操作，有副作用须先检查状态或询问用户）。
 
 ```mermaid

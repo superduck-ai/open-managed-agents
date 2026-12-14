@@ -295,7 +295,7 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 		history: history,
 		inputs:  []cloudharness.StepInput{input},
 	})
-	if err != nil || !committed || msg.Text != "seen" {
+	if err != nil || !committed || msg.TextContent("\n") != "seen" {
 		t.Fatalf("runModelStep 1 = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if receivedImages != 1 || !strings.Contains(receivedBody, imageoffload.DefaultPlaceholder) {
@@ -317,7 +317,7 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 		history: history,
 		inputs:  []cloudharness.StepInput{input},
 	})
-	if err != nil || !committed || msg.Text != "seen" {
+	if err != nil || !committed || msg.TextContent("\n") != "seen" {
 		t.Fatalf("runModelStep 2 = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if got := objects.opens(brainattachments.ObjectKey("ws-1", "sess-1", imgNew.Ref.SHA256)); got != 1 {
@@ -461,7 +461,7 @@ func TestDefaultWorkerQuantumOffloadAndTextOnlyModelAndPixelMetering(t *testing.
 		history: imgHistory,
 		inputs:  []cloudharness.StepInput{{DedupID: "evt_txt", Message: cloudharness.InputMessage{GroupID: "t-txt", Content: imgHistory[0].(cloudharness.UserMessage)}}},
 	})
-	if err != nil || !committed || msg.Text != "text-only ok" {
+	if err != nil || !committed || msg.TextContent("\n") != "text-only ok" {
 		t.Fatalf("text-only runModelStep = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if strings.Contains(receivedBody, `"type":"image"`) || !strings.Contains(receivedBody, imageoffload.DefaultTextOnlyPlaceholder) {

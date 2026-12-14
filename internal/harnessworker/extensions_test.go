@@ -306,7 +306,7 @@ func TestWorkerModelErrorMiddlewareRecoversAndRetriesInStep(t *testing.T) {
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: cloudharness.UserMessage{Text: "latest"}}}
 	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, cfg, nil, history, []cloudharness.StepInput{input}, nil)
-	if err != nil || !committed || msg.Text != "recovered" {
+	if err != nil || !committed || msg.TextContent("\n") != "recovered" {
 		t.Fatalf("retry result = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if attempts.Load() != 2 || secondRequestMsgs != 1 {
@@ -597,7 +597,7 @@ func TestWorkerTurnStoppingRunsOnNaturalStopAndSkipsToolCalls(t *testing.T) {
 
 	worker, starter := newDirectTestWorker(server.URL)
 	if _, err := worker.WithExtensions(guard.NewTurnStoppingExtension("verify-goal", 100, func(_ context.Context, input cloudharness.TurnStoppingInput) (cloudharness.TurnStoppingDecision, error) {
-		if input.Assistant.Text == "draft" {
+		if input.Assistant.TextContent("\n") == "draft" {
 			return cloudharness.TurnStoppingDecision{
 				ContinueMessages: []cloudharness.InjectedMessage{{
 					ID:      "goal:1",
@@ -723,7 +723,7 @@ func TestWorkerBasicCompactionAndPrunerRecoverHTTPContextOverflow(t *testing.T) 
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: cloudharness.UserMessage{Text: "latest question"}}}
 	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, cfg, nil, history, []cloudharness.StepInput{input}, nil)
-	if err != nil || !committed || msg.Text != "compacted ok" {
+	if err != nil || !committed || msg.TextContent("\n") != "compacted ok" {
 		t.Fatalf("basic overflow result = (%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if attempts.Load() != 2 || secondRequestMsgs != 1 {

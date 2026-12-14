@@ -74,7 +74,7 @@ func TestWorkerTransientHTTP429And500RecoverInStep(t *testing.T) {
 		history: []cloudharness.Message{userMsg},
 		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
 	})
-	if err != nil || !committed || msg.Text != "recovered ok" {
+	if err != nil || !committed || msg.TextContent("\n") != "recovered ok" {
 		t.Fatalf("runModelStep = (msg=%+v, committed=%t, err=%v), want committed recovered ok", msg, committed, err)
 	}
 	if attempts.Load() != 3 {
@@ -135,7 +135,7 @@ func TestWorkerRetriesInvalidToolArguments(t *testing.T) {
 		history: []cloudharness.Message{userMsg},
 		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
 	})
-	if err != nil || !committed || msg.Text != "clean second attempt" {
+	if err != nil || !committed || msg.TextContent("\n") != "clean second attempt" {
 		t.Fatalf("runModelStep = (msg=%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if attempts.Load() != 2 {
@@ -212,10 +212,11 @@ func TestWorkerAcceptsEmptyAndReasoningOnlyStop(t *testing.T) {
 			if attempts.Load() != 1 {
 				t.Fatalf("attempts = %d, want 1", attempts.Load())
 			}
-			if tc.wantThink && (len(msg.Reasoning) != 1 || msg.Reasoning[0].Text != "quietly done") {
-				t.Fatalf("reasoning = %+v, want quietly done", msg.Reasoning)
+			reasoning := msg.ReasoningBlocks()
+			if tc.wantThink && (len(reasoning) != 1 || reasoning[0].Text != "quietly done") {
+				t.Fatalf("reasoning = %+v, want quietly done", reasoning)
 			}
-			if !tc.wantThink && (msg.Text != "" || len(msg.Reasoning) != 0 || len(msg.Calls) != 0) {
+			if !tc.wantThink && msg.HasContent() {
 				t.Fatalf("msg = %+v, want empty assistant message", msg)
 			}
 			frames := starter.latestFrames()
@@ -328,7 +329,7 @@ func TestWorkerStalledStreamTriggersIdleTimeoutAndRetries(t *testing.T) {
 		history: []cloudharness.Message{userMsg},
 		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
 	})
-	if err != nil || !committed || msg.Text != "after timeout" {
+	if err != nil || !committed || msg.TextContent("\n") != "after timeout" {
 		t.Fatalf("runModelStep after idle timeout = (msg=%+v, committed=%t, err=%v)", msg, committed, err)
 	}
 	if attempts.Load() != 2 {
@@ -598,7 +599,7 @@ func TestWorkerDeferredRetryAndCrossWorkerHydratedResume(t *testing.T) {
 		history: []cloudharness.Message{userMsg},
 		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
 	})
-	if err2 != nil || !committed2 || resumedMsg.Text != "resumed across worker" {
+	if err2 != nil || !committed2 || resumedMsg.TextContent("\n") != "resumed across worker" {
 		t.Fatalf("worker 2 runModelStep = (%+v, %t, %v)", resumedMsg, committed2, err2)
 	}
 	if attempts.Load() != 3 {

@@ -45,6 +45,7 @@ type FantasyModel struct {
 type StreamCallbacks struct {
 	OnTextDelta      fantasysdk.OnTextDeltaFunc
 	OnReasoningStart fantasysdk.OnReasoningStartFunc
+	OnReasoningDelta fantasysdk.OnReasoningDeltaFunc
 	OnReasoningEnd   fantasysdk.OnReasoningEndFunc
 }
 
@@ -227,9 +228,8 @@ func (m *FantasyModel) buildPrompt(history []harness.Message) (fantasysdk.Prompt
 	}
 	for i, message := range history {
 		effective := message
-		if assistant, ok := message.(harness.AssistantMessage); ok && len(assistant.Reasoning) > 0 && (m.routeProvider != "" || m.routeModel != "" || m.prefixBinding) {
-			assistant.Reasoning = m.filterReplayReasoning(assistant.Reasoning, history[:i], resolveSchemas)
-			effective = assistant
+		if assistant, ok := message.(harness.AssistantMessage); ok && (assistant.Interrupted || m.routeProvider != "" || m.routeModel != "" || m.prefixBinding) {
+			effective = m.filterReplayAssistant(assistant, history[:i], resolveSchemas)
 		}
 		converted, err := fantasyMessages(effective)
 		if err != nil {
@@ -243,35 +243,69 @@ func (m *FantasyModel) buildPrompt(history []harness.Message) (fantasysdk.Prompt
 	return prompt, nil
 }
 
-func (m *FantasyModel) filterReplayReasoning(
-	blocks []harness.ReasoningBlock,
+func (m *FantasyModel) filterReplayAssistant(
+	assistant harness.AssistantMessage,
 	prefix []harness.Message,
 	resolveSchemas func() []harness.ToolSchema,
-) []harness.ReasoningBlock {
+) harness.AssistantMessage {
+	blocks := assistant.ContentBlocks()
+	if len(blocks) == 0 {
+		return assistant
+	}
 	var currentDigest string
 	digestComputed := false
-	filtered := make([]harness.ReasoningBlock, 0, len(blocks))
+	filtered := make([]harness.AssistantBlock, 0, len(blocks))
 	for _, block := range blocks {
-		if (block.Provider != "" || block.Model != "") &&
-			(block.Provider != m.routeProvider || block.Model != m.routeModel) {
-			continue
-		}
-		if m.prefixBinding && (block.Signature != "" || block.RedactedData != "") && block.PrefixDigest != "" {
-			if !digestComputed {
-				currentDigest = llm.ComputePrefixDigest(m.systemPrompt, resolveSchemas(), prefix)
-				digestComputed = true
+		if block.Type == harness.AssistantBlockTypeReasoning && block.Reasoning != nil {
+			if assistant.Interrupted && !hasReplayReasoningCredentials(*block.Reasoning) {
+				continue
 			}
-			if block.PrefixDigest != currentDigest {
+			if !m.allowReplayReasoning(*block.Reasoning, prefix, resolveSchemas, &currentDigest, &digestComputed) {
 				continue
 			}
 		}
 		filtered = append(filtered, block)
 	}
-	return filtered
+	out := harness.NewAssistantMessage(filtered)
+	out.Interrupted = assistant.Interrupted
+	return out
+}
+
+func hasReplayReasoningCredentials(block harness.ReasoningBlock) bool {
+	if block.Signature != "" || block.RedactedData != "" {
+		return true
+	}
+	if block.ResponsesData != nil && (block.ResponsesData.ItemID != "" || block.ResponsesData.EncryptedContent != nil) {
+		return true
+	}
+	return false
+}
+
+func (m *FantasyModel) allowReplayReasoning(
+	block harness.ReasoningBlock,
+	prefix []harness.Message,
+	resolveSchemas func() []harness.ToolSchema,
+	currentDigest *string,
+	digestComputed *bool,
+) bool {
+	if (block.Provider != "" || block.Model != "") &&
+		(block.Provider != m.routeProvider || block.Model != m.routeModel) {
+		return false
+	}
+	if m.prefixBinding && (block.Signature != "" || block.RedactedData != "") && block.PrefixDigest != "" {
+		if !*digestComputed {
+			*currentDigest = llm.ComputePrefixDigest(m.systemPrompt, resolveSchemas(), prefix)
+			*digestComputed = true
+		}
+		if block.PrefixDigest != *currentDigest {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *FantasyModel) stampReasoningProvenance(msg *harness.AssistantMessage, history []harness.Message) {
-	if msg == nil || len(msg.Reasoning) == 0 {
+	if msg == nil {
 		return
 	}
 	if m.routeProvider == "" && m.routeModel == "" {
@@ -280,6 +314,19 @@ func (m *FantasyModel) stampReasoningProvenance(msg *harness.AssistantMessage, h
 	var prefixDigest string
 	if m.prefixBinding {
 		prefixDigest = llm.ComputePrefixDigest(m.systemPrompt, toolSchemasFromFantasy(m.tools), history)
+	}
+	if len(msg.Blocks) > 0 {
+		for i := range msg.Blocks {
+			if msg.Blocks[i].Type != harness.AssistantBlockTypeReasoning || msg.Blocks[i].Reasoning == nil {
+				continue
+			}
+			msg.Blocks[i].Reasoning.Provider = m.routeProvider
+			msg.Blocks[i].Reasoning.Model = m.routeModel
+			if prefixDigest != "" && (msg.Blocks[i].Reasoning.Signature != "" || msg.Blocks[i].Reasoning.RedactedData != "") {
+				msg.Blocks[i].Reasoning.PrefixDigest = prefixDigest
+			}
+		}
+		return
 	}
 	for i := range msg.Reasoning {
 		msg.Reasoning[i].Provider = m.routeProvider
@@ -392,18 +439,24 @@ func fantasyMessages(message harness.Message) ([]fantasysdk.Message, error) {
 		}
 		return []fantasysdk.Message{msg}, nil
 	case harness.AssistantMessage:
-		parts := make([]fantasysdk.MessagePart, 0, len(value.Reasoning)+len(value.Calls)+1)
-		for _, block := range value.Reasoning {
-			parts = append(parts, fantasyReasoningPart(block))
-		}
-		if value.Text != "" {
-			parts = append(parts, fantasysdk.TextPart{Text: value.Text})
-		}
-		for _, call := range value.Calls {
-			if call.ID != "" {
-				parts = append(parts, fantasysdk.ToolCallPart{
-					ToolCallID: string(call.ID), ToolName: call.Name, Input: call.Arguments,
-				})
+		blocks := value.ContentBlocks()
+		parts := make([]fantasysdk.MessagePart, 0, len(blocks))
+		for _, block := range blocks {
+			switch block.Type {
+			case harness.AssistantBlockTypeReasoning:
+				if block.Reasoning != nil {
+					parts = append(parts, fantasyReasoningPart(*block.Reasoning))
+				}
+			case harness.AssistantBlockTypeText:
+				if block.Text != "" {
+					parts = append(parts, fantasysdk.TextPart{Text: block.Text})
+				}
+			case harness.AssistantBlockTypeToolCall:
+				if block.Call != nil && block.Call.ID != "" {
+					parts = append(parts, fantasysdk.ToolCallPart{
+						ToolCallID: string(block.Call.ID), ToolName: block.Call.Name, Input: block.Call.Arguments,
+					})
+				}
 			}
 		}
 		if len(parts) == 0 {

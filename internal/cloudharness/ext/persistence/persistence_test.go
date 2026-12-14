@@ -50,6 +50,13 @@ func TestPersistenceCodecRoundTripsAllMessageTypes(t *testing.T) {
 			Reasoning: []harness.ReasoningBlock{{Text: "r1", Signature: "sig"}},
 			Calls:     []harness.ToolCall{{ID: "c1", Name: "Bash", Arguments: `{"cmd":"ls"}`}},
 		},
+		harness.NewAssistantMessage([]harness.AssistantBlock{
+			harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "Thinking A", Signature: "sig_a"}),
+			harness.TextAssistantBlock("Text A"),
+			harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "Thinking B", Signature: "sig_b"}),
+			harness.TextAssistantBlock("Text B"),
+			harness.ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "Bash", Arguments: `{"cmd":"ls"}`}),
+		}),
 		harness.ToolResult{
 			CallID: "c1",
 			Text:   "output",

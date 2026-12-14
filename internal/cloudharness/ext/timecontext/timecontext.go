@@ -336,7 +336,7 @@ func latestTurnTimeContextSampledAtMs(history []harness.Message) (int64, bool) {
 	for i := len(history) - 1; i >= 0; i-- {
 		switch msg := history[i].(type) {
 		case harness.AssistantMessage:
-			if len(msg.Calls) == 0 {
+			if len(msg.ToolCalls()) == 0 {
 				return 0, false
 			}
 		case harness.UserMessage:
@@ -357,7 +357,7 @@ func latestTurnTimeContextSampledAtMs(history []harness.Message) (int64, bool) {
 func inferTurnCount(history []harness.Message, inputs []harness.StepInput) int {
 	turns := 0
 	for _, msg := range history {
-		if assistant, ok := msg.(harness.AssistantMessage); ok && len(assistant.Calls) == 0 {
+		if assistant, ok := msg.(harness.AssistantMessage); ok && len(assistant.ToolCalls()) == 0 {
 			turns++
 		}
 	}
@@ -389,7 +389,7 @@ func inferStepCount(history []harness.Message, inputs []harness.StepInput) int {
 		if !ok {
 			continue
 		}
-		if len(assistant.Calls) == 0 {
+		if len(assistant.ToolCalls()) == 0 {
 			break
 		}
 		steps++

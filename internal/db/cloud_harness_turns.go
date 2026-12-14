@@ -527,7 +527,7 @@ func recordHarnessModelEndTx(ctx context.Context, executor yourbatis.Executor, s
 	}
 	report := ""
 	if row.isChild() {
-		report = completion.Message.Text
+		report = completion.Message.TextContent("\n")
 	}
 	err = startHarnessCompactionTx(ctx, mapper, harnessStartCompactionParams{
 		Lease:               lease,

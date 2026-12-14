@@ -69,6 +69,11 @@ type controlRouter struct {
 	syncedGen atomic.Uint64
 }
 
+type interruptedCapture struct {
+	text   string
+	blocks []db.HarnessInterruptedBlock
+}
+
 type controlWatcher struct {
 	router      *controlRouter
 	sessionUUID string
@@ -78,12 +83,12 @@ type controlWatcher struct {
 	closed      bool
 	target      controlTarget
 	cancel      context.CancelFunc
-	capture     func() string
+	capture     func() interruptedCapture
 	buffered    []controlEnvelope
 	matched     *controlEnvelope
 }
 
-func (w *controlWatcher) setCapture(fn func() string) {
+func (w *controlWatcher) setCapture(fn func() interruptedCapture) {
 	if w == nil {
 		return
 	}
@@ -189,7 +194,7 @@ func (q *Queue) RequestCancel(ctx context.Context, signal db.HarnessControlSigna
 	if err := json.Unmarshal(reply.Data, &preview); err != nil {
 		return nil, nil
 	}
-	if strings.TrimSpace(preview.Text) == "" {
+	if len(preview.Blocks) == 0 && strings.TrimSpace(preview.Text) == "" {
 		return nil, nil
 	}
 	return &preview, nil
@@ -373,9 +378,9 @@ func (w *controlWatcher) deliver(envelope controlEnvelope) *db.HarnessInterrupte
 	capture := w.capture
 	target := w.target
 	w.mu.Unlock()
-	var text string
+	var captured interruptedCapture
 	if capture != nil {
-		text = capture()
+		captured = capture()
 	}
 	if cancel != nil {
 		cancel()
@@ -385,7 +390,8 @@ func (w *controlWatcher) deliver(envelope controlEnvelope) *db.HarnessInterrupte
 		TurnUUID:    target.turnUUID,
 		ThreadUUID:  target.threadUUID,
 		WorkerEpoch: target.workerEpoch,
-		Text:        text,
+		Text:        captured.text,
+		Blocks:      captured.blocks,
 	}
 }
 

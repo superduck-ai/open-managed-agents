@@ -421,11 +421,12 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 		}
 		completed.Usage = effectiveUsage(facts.Usage, completed.Usage)
 	}
-	if err := compactionbasic.ValidateSummaryText(completed.Message.Text); err != nil {
+	summaryText := completed.Message.TextContent("\n")
+	if err := compactionbasic.ValidateSummaryText(summaryText); err != nil {
 		return compactionbasic.SummaryResult{}, err
 	}
 	return compactionbasic.SummaryResult{
-		Summary:   completed.Message.Text,
+		Summary:   summaryText,
 		Provider:  input.Provider,
 		Model:     input.Model,
 		MaxTokens: int(summaryCfg.maxOutputTokens),

@@ -123,7 +123,8 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 		finishErr := direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
 		return fmt.Errorf("harness compaction stream: %w", errors.Join(fmt.Errorf("model gateway reported %s", facts.ErrorType), finishErr))
 	}
-	if result.Message.Text == "" {
+	summaryText := result.Message.TextContent("\n")
+	if summaryText == "" {
 		facts.ErrorType = "invalid_response"
 		finishErr := direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
 		return fmt.Errorf("harness compaction stream: %w", errors.Join(errors.New("compaction summary is empty"), finishErr))
@@ -131,7 +132,7 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 	if err := direct.finish(ctx, codesessions.HarnessModelFinal{
 		Facts:   facts,
 		Next:    codesessions.HarnessModelCompacted,
-		Summary: result.Message.Text,
+		Summary: summaryText,
 	}); err != nil {
 		return fmt.Errorf("harness compaction stream: %w", err)
 	}

@@ -41,11 +41,18 @@ type HarnessInterruptedTurnSpan struct {
 	EndedAt               time.Time
 }
 
+type HarnessInterruptedBlock struct {
+	Index int    `json:"index"`
+	Type  string `json:"type"`
+	Text  string `json:"text,omitempty"`
+}
+
 type HarnessInterruptedPreview struct {
-	TurnUUID    string `json:"turn_uuid,omitempty"`
-	ThreadUUID  string `json:"thread_uuid,omitempty"`
-	WorkerEpoch int64  `json:"worker_epoch,omitempty"`
-	Text        string `json:"text,omitempty"`
+	TurnUUID    string                    `json:"turn_uuid,omitempty"`
+	ThreadUUID  string                    `json:"thread_uuid,omitempty"`
+	WorkerEpoch int64                     `json:"worker_epoch,omitempty"`
+	Text        string                    `json:"text,omitempty"`
+	Blocks      []HarnessInterruptedBlock `json:"blocks,omitempty"`
 }
 
 type HarnessControlSignal struct {
@@ -300,12 +307,12 @@ func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor
 	if err := cancelHarnessSandboxTask(ctx, executor, ref, row, code, &child); err != nil {
 		return nil, err
 	}
-	previewText := matchedInterruptedPreviewText(preview, row)
-	cancelledEvents, err := harnessCancelledModelEvents(ctx, executor, session, primary, code, row, &child, previewText, at)
+	previewBlocks := matchedInterruptedPreviewBlocks(preview, row)
+	cancelledEvents, err := harnessCancelledModelEvents(ctx, executor, session, primary, code, row, &child, previewBlocks, at)
 	if err != nil {
 		return nil, err
 	}
-	interruptedTools, err := stopHarnessHistory(ctx, executor, session.ExternalID, ref, row, previewText)
+	interruptedTools, err := stopHarnessHistory(ctx, executor, session.ExternalID, ref, row, previewBlocks)
 	if err != nil {
 		return nil, err
 	}
@@ -408,12 +415,12 @@ func interruptPrimaryHarnessTurnTx(ctx context.Context, executor yourbatis.Execu
 	if err := cancelHarnessSandboxTask(ctx, executor, ref, row, code, nil); err != nil {
 		return nil, nil, err
 	}
-	previewText := matchedInterruptedPreviewText(preview, row)
-	events, err := harnessCancelledModelEvents(ctx, executor, session, primary, code, row, nil, previewText, at)
+	previewBlocks := matchedInterruptedPreviewBlocks(preview, row)
+	events, err := harnessCancelledModelEvents(ctx, executor, session, primary, code, row, nil, previewBlocks, at)
 	if err != nil {
 		return nil, nil, err
 	}
-	interruptedTools, err := stopHarnessHistory(ctx, executor, session.ExternalID, ref, row, previewText)
+	interruptedTools, err := stopHarnessHistory(ctx, executor, session.ExternalID, ref, row, previewBlocks)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -498,26 +505,62 @@ func clearHarnessChildInterruptChoices(ctx context.Context, executor yourbatis.E
 	return err
 }
 
-func matchedInterruptedPreviewText(preview *HarnessInterruptedPreview, row harnessTurnRow) string {
-	if preview == nil || strings.TrimSpace(preview.Text) == "" {
-		return ""
+func matchedInterruptedPreviewBlocks(preview *HarnessInterruptedPreview, row harnessTurnRow) []HarnessInterruptedBlock {
+	if preview == nil {
+		return nil
 	}
 	if row.State != "running" || row.TaskKind == HarnessToolTask || row.TaskKind == HarnessCompactionTask {
-		return ""
+		return nil
 	}
 	if preview.TurnUUID != "" && preview.TurnUUID != row.UUID {
-		return ""
+		return nil
 	}
 	if preview.ThreadUUID != "" && preview.ThreadUUID != row.ThreadUUID {
-		return ""
+		return nil
 	}
 	if preview.WorkerEpoch != 0 && preview.WorkerEpoch != row.WorkerEpoch {
-		return ""
+		return nil
 	}
-	return preview.Text
+	if len(preview.Blocks) > 0 {
+		out := make([]HarnessInterruptedBlock, 0, len(preview.Blocks))
+		for _, block := range preview.Blocks {
+			if block.Type != harness.AssistantBlockTypeText && block.Type != harness.AssistantBlockTypeReasoning {
+				continue
+			}
+			if strings.TrimSpace(block.Text) == "" {
+				continue
+			}
+			out = append(out, block)
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	}
+	if strings.TrimSpace(preview.Text) == "" {
+		return nil
+	}
+	return []HarnessInterruptedBlock{{
+		Index: 0,
+		Type:  harness.AssistantBlockTypeText,
+		Text:  preview.Text,
+	}}
 }
 
-func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, sessionExternalID string, ref HarnessTurnRef, row harnessTurnRow, previewText string) ([]harnessToolRow, error) {
+func interruptedAssistantBlocks(blocks []HarnessInterruptedBlock) []harness.AssistantBlock {
+	out := make([]harness.AssistantBlock, 0, len(blocks))
+	for _, block := range blocks {
+		switch block.Type {
+		case harness.AssistantBlockTypeText:
+			out = append(out, harness.TextAssistantBlock(block.Text))
+		case harness.AssistantBlockTypeReasoning:
+			out = append(out, harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: block.Text}))
+		}
+	}
+	return out
+}
+
+func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, sessionExternalID string, ref HarnessTurnRef, row harnessTurnRow, blocks []HarnessInterruptedBlock) ([]harnessToolRow, error) {
 	key := row.historyKey(ref)
 	conversation := NewHarnessConversationMapper(executor)
 	state, err := lockHarnessThreadState(ctx, executor, key)
@@ -529,7 +572,7 @@ func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, sessio
 	}
 	state.Choices = nil
 	historyTurnUUID := row.historyTurnUUID()
-	if previewText != "" && row.State == "running" && row.TaskKind != HarnessToolTask && row.TaskKind != HarnessCompactionTask {
+	if len(blocks) > 0 && row.State == "running" && row.TaskKind != HarnessToolTask && row.TaskKind != HarnessCompactionTask {
 		inputs, inputErr := loadInterruptedTurnInputsTx(ctx, executor, sessionExternalID, ref, row)
 		if inputErr == nil {
 			messages := make([]harness.MessageWithID, 0, len(inputs)+1)
@@ -537,7 +580,7 @@ func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, sessio
 			messageID := fmt.Sprintf("transition:%s:%d:0", key.UUID, state.Version+1)
 			messages = append(messages, harness.MessageWithID{
 				ID:      messageID,
-				Message: harness.AssistantMessage{Text: previewText},
+				Message: harness.NewInterruptedAssistantMessage(interruptedAssistantBlocks(blocks)),
 			})
 			state.MessageCount, err = appendHarnessMessages(ctx, conversation, key, &historyTurnUUID, state.MessageCount, messages)
 			if err != nil {
@@ -757,7 +800,7 @@ func cancelHarnessSandboxTask(ctx context.Context, executor yourbatis.Executor, 
 	return err
 }
 
-func harnessCancelledModelEvents(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, code CodeSession, row harnessTurnRow, child *SessionThread, previewText string, at time.Time) ([]SessionEvent, error) {
+func harnessCancelledModelEvents(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, code CodeSession, row harnessTurnRow, child *SessionThread, blocks []HarnessInterruptedBlock, at time.Time) ([]SessionEvent, error) {
 	if code.UUID == "" || row.State != "running" || row.TaskKind == HarnessToolTask {
 		return nil, nil
 	}
@@ -787,25 +830,9 @@ func harnessCancelledModelEvents(ctx context.Context, executor yourbatis.Executo
 	var events []SessionEvent
 	var eventIDs []string
 	if row.TaskKind != HarnessCompactionTask {
-		messageID := maevents.StablePublicEventID(code.ExternalID, startID+":message")
-		eventIDs = []string{messageID}
-		if previewText != "" {
-			msgPayload := struct {
-				ID          string              `json:"id"`
-				Type        string              `json:"type"`
-				Content     []harnessThreadText `json:"content"`
-				ProcessedAt time.Time           `json:"processed_at"`
-			}{
-				ID:          messageID,
-				Type:        "agent.message",
-				Content:     []harnessThreadText{{Type: "text", Text: previewText}},
-				ProcessedAt: at,
-			}
-			msgEvent, err := newHarnessSubagentEvent(messageID, "agent.message", &owner, msgPayload, at)
-			if err != nil {
-				return nil, err
-			}
-			events = append(events, msgEvent)
+		events, eventIDs, err = buildCancelledModelPublicEvents(ctx, mapper, session, code.ExternalID, startID, owner, blocks, at)
+		if err != nil {
+			return nil, err
 		}
 	}
 	payload := struct {
@@ -828,4 +855,75 @@ func harnessCancelledModelEvents(ctx context.Context, executor yourbatis.Executo
 	}
 	events = append(events, event)
 	return events, nil
+}
+
+func buildCancelledModelPublicEvents(
+	ctx context.Context,
+	mapper SessionEventMapper,
+	session Session,
+	codeSessionExternalID string,
+	startID string,
+	owner string,
+	blocks []HarnessInterruptedBlock,
+	at time.Time,
+) ([]SessionEvent, []string, error) {
+	messageID := maevents.StablePublicEventID(codeSessionExternalID, startID+":message")
+	var events []SessionEvent
+	var eventIDs []string
+	var textContents []harnessThreadText
+	seenThinking := make(map[string]struct{})
+	for _, block := range blocks {
+		switch block.Type {
+		case harness.AssistantBlockTypeReasoning:
+			blockID := maevents.StableAssistantEventID(codeSessionExternalID, startID, block.Index, "agent.thinking")
+			thinkingID := maevents.StablePublicEventID(codeSessionExternalID, startID+":thinking:"+blockID)
+			if _, dup := seenThinking[thinkingID]; dup {
+				continue
+			}
+			seenThinking[thinkingID] = struct{}{}
+			eventIDs = append(eventIDs, thinkingID)
+			if _, findErr := mapper.FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, thinkingID); errors.Is(findErr, sql.ErrNoRows) {
+				thinkingPayload := struct {
+					ID          string    `json:"id"`
+					Type        string    `json:"type"`
+					ProcessedAt time.Time `json:"processed_at"`
+				}{
+					ID:          thinkingID,
+					Type:        "agent.thinking",
+					ProcessedAt: at,
+				}
+				thinkingEvent, err := newHarnessSubagentEvent(thinkingID, "agent.thinking", &owner, thinkingPayload, at)
+				if err != nil {
+					return nil, nil, err
+				}
+				events = append(events, thinkingEvent)
+			} else if findErr != nil {
+				return nil, nil, findErr
+			}
+		case harness.AssistantBlockTypeText:
+			textContents = append(textContents, harnessThreadText{Type: "text", Text: block.Text})
+		}
+	}
+	if len(textContents) > 0 {
+		eventIDs = append(eventIDs, messageID)
+		msgPayload := struct {
+			ID          string              `json:"id"`
+			Type        string              `json:"type"`
+			Content     []harnessThreadText `json:"content"`
+			ProcessedAt time.Time           `json:"processed_at"`
+		}{
+			ID:          messageID,
+			Type:        "agent.message",
+			Content:     textContents,
+			ProcessedAt: at,
+		}
+		msgEvent, err := newHarnessSubagentEvent(messageID, "agent.message", &owner, msgPayload, at)
+		if err != nil {
+			return nil, nil, err
+		}
+		events = append(events, msgEvent)
+	} else if len(eventIDs) == 0 {
+		eventIDs = []string{messageID}
+	}
+	return events, eventIDs, nil
 }

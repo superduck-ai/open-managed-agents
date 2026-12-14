@@ -183,24 +183,34 @@ func analyzeUserMessage(value harness.UserMessage) analyzedNode {
 }
 
 func analyzeAssistantMessage(value harness.AssistantMessage) analyzedNode {
-	if value.Text == "" && len(value.Reasoning) == 0 && len(value.Calls) == 0 {
+	blocks := value.ContentBlocks()
+	if len(blocks) == 0 {
 		return analyzedNode{}
 	}
 	var contentTokens int64
-	if value.Text != "" {
-		contentTokens += EstimateTextBlockTokens(value.Text)
-	}
-	for _, reasoning := range value.Reasoning {
-		if reasoning.Text != "" {
-			contentTokens += EstimateTextBlockTokens(reasoning.Text)
-			continue
+	for _, block := range blocks {
+		switch block.Type {
+		case harness.AssistantBlockTypeText:
+			if block.Text != "" {
+				contentTokens += EstimateTextBlockTokens(block.Text)
+			}
+		case harness.AssistantBlockTypeReasoning:
+			if block.Reasoning == nil {
+				continue
+			}
+			reasoning := *block.Reasoning
+			if reasoning.Text != "" {
+				contentTokens += EstimateTextBlockTokens(reasoning.Text)
+				continue
+			}
+			if reasoning.Signature != "" || reasoning.RedactedData != "" || reasoning.ResponsesData != nil {
+				contentTokens += estimateJSONBlock(reasoning)
+			}
+		case harness.AssistantBlockTypeToolCall:
+			if block.Call != nil {
+				contentTokens += EstimateTextTokens(block.Call.Name) + EstimateTextTokens(block.Call.Arguments) + BlockOverhead
+			}
 		}
-		if reasoning.Signature != "" || reasoning.RedactedData != "" || reasoning.ResponsesData != nil {
-			contentTokens += estimateJSONBlock(reasoning)
-		}
-	}
-	for _, call := range value.Calls {
-		contentTokens += EstimateTextTokens(call.Name) + EstimateTextTokens(call.Arguments) + BlockOverhead
 	}
 	return analyzedNode{heuristicTokens: contentTokens + RoleOverhead}
 }

@@ -3,27 +3,21 @@ package codesessions
 import (
 	"context"
 	"encoding/json"
-	"net/http"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
-	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill/toolskill"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
-func (h *Handler) handleHarnessSkills(w http.ResponseWriter, r *http.Request) {
-	code, _, snapshot, threadID, ok := h.harnessTurnRequestScope(w, r)
-	if !ok {
-		return
-	}
-	documents, err := h.service.sessionSkillDocuments(r.Context(), code, snapshot, r.URL.Query().Get("directory"), threadID)
+func (h *Handler) HarnessSkillDocuments(ctx context.Context, claim db.HarnessTurnClaim, directory string) ([]HarnessSkillDocument, error) {
+	snapshot, threadID, err := h.harnessSkillThreadSnapshot(ctx, claim.Lease)
 	if err != nil {
-		h.errorAdapter.Write(w, r, runtimeSkillsFailure(err))
-		return
+		return nil, err
+	}
+	documents, err := h.service.sessionSkillDocuments(ctx, claim.CodeSession, snapshot, directory, threadID)
+	if err != nil {
+		return nil, err
 	}
 	skills := make([]HarnessSkillDocument, 0, len(documents))
 	for _, doc := range documents {
@@ -35,49 +29,7 @@ func (h *Handler) handleHarnessSkills(w http.ResponseWriter, r *http.Request) {
 			Document:    doc.Document,
 		})
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	httpapi.WriteJSON(w, http.StatusOK, HarnessSkillCatalogResponse{Skills: skills})
-}
-
-func (h *Handler) harnessTurnRequestScope(w http.ResponseWriter, r *http.Request) (db.CodeSession, db.HarnessTurnLease, json.RawMessage, string, bool) {
-	credential, err := h.db.GetCodeSessionByOAuthAccessTokenHash(r.Context(), auth.HashAPIKey(auth.ExtractAPIKey(r)))
-	if err != nil || credential.ExecutionRuntime != sessioncontract.CloudHarnessRuntime ||
-		credential.CodeSessionExternalID != chi.URLParam(r, "code_session_id") {
-		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(err))
-		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
-	}
-	turn, err := uuid.Parse(chi.URLParam(r, "turn_uuid"))
-	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallInputError(err))
-		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
-	}
-	if credential.HarnessTurnUUID != "" && credential.HarnessTurnUUID != turn.String() {
-		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(db.ErrWorkerEpochMismatch))
-		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
-	}
-	ref := db.HarnessTurnRef{
-		UUID:             turn.String(),
-		OrganizationUUID: credential.OrganizationUUID,
-		WorkspaceUUID:    credential.WorkspaceUUID,
-		SessionUUID:      credential.PublicSessionUUID,
-		ThreadUUID:       credential.HarnessThreadUUID,
-	}
-	lease := db.HarnessTurnLease{Ref: ref, CodeSessionUUID: credential.CodeSessionUUID, Epoch: credential.WorkerEpoch}
-	code, found, err := h.db.GetScopedCodeSession(r.Context(), ref.OrganizationUUID, ref.WorkspaceUUID, credential.CodeSessionExternalID)
-	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
-	}
-	if !found {
-		h.errorAdapter.Write(w, r, toolCallOperationError(db.ErrNotFound))
-		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
-	}
-	snapshot, threadID, err := h.harnessSkillThreadSnapshot(r.Context(), lease)
-	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return db.CodeSession{}, db.HarnessTurnLease{}, nil, "", false
-	}
-	return code, lease, snapshot, threadID, true
+	return skills, nil
 }
 
 func (h *Handler) harnessSkillThreadSnapshot(ctx context.Context, lease db.HarnessTurnLease) (json.RawMessage, string, error) {

@@ -2,13 +2,9 @@ package harnessworker
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"slices"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools"
@@ -17,9 +13,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
-type sandboxToolReply struct {
-	State string `json:"state"`
-}
+const toolBatchWaitDuration = time.Second
 
 type toolBatchResult struct {
 	ToolUUID string
@@ -162,9 +156,9 @@ func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) 
 	return session, nil
 }
 
-func (w *Worker) buildToolStep(ctx context.Context, pipeline *cloudharness.StepPipeline, session db.Session, claim db.HarnessTurnClaim, token string) (*cloudharness.ToolStep, []sessioncontract.HarnessMCPServerInstruction, error) {
+func (w *Worker) buildToolStep(ctx context.Context, pipeline *cloudharness.StepPipeline, session db.Session, claim db.HarnessTurnClaim) (*cloudharness.ToolStep, []sessioncontract.HarnessMCPServerInstruction, error) {
 	return composeToolStep(ctx, pipeline, session, claim, func(fetchCtx context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
-		return w.fetchMCPTools(fetchCtx, claim, token)
+		return w.fetchMCPTools(fetchCtx, claim)
 	})
 }
 
@@ -228,52 +222,36 @@ func composeToolStep(
 	return step, mcpInstructions, nil
 }
 
-func (w *Worker) fetchMCPTools(ctx context.Context, claim db.HarnessTurnClaim, token string) (sessioncontract.HarnessMCPToolsResponse, error) {
-	endpoint, err := url.JoinPath(w.apiURL, "v2", "ccr-sessions", claim.CodeSession.ExternalID, "harness", "turns", claim.Lease.Ref.UUID, "mcp-tools")
-	if err != nil {
-		return sessioncontract.HarnessMCPToolsResponse{}, err
+func (w *Worker) fetchMCPTools(ctx context.Context, claim db.HarnessTurnClaim) (sessioncontract.HarnessMCPToolsResponse, error) {
+	if w.directRuntime == nil {
+		return sessioncontract.HarnessMCPToolsResponse{}, errors.New("harness direct runtime is not configured")
 	}
-	response, err := sendSandboxToolRequest(ctx, w.httpClient(), http.MethodGet, endpoint, token)
-	if err != nil {
-		return sessioncontract.HarnessMCPToolsResponse{}, err
-	}
-	defer closeHTTPResponseBody(response.Body)
-	if response.StatusCode != http.StatusOK {
-		return sessioncontract.HarnessMCPToolsResponse{}, fmt.Errorf("harness mcp tools endpoint returned HTTP %d", response.StatusCode)
-	}
-	var payload sessioncontract.HarnessMCPToolsResponse
-	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&payload); err != nil {
-		return sessioncontract.HarnessMCPToolsResponse{}, err
-	}
-	return payload, nil
+	return w.directRuntime.ResolveHarnessMCPTools(ctx, claim)
 }
 
-func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool, token string) error {
-	endpoint, err := url.JoinPath(w.apiURL, "v2", "ccr-sessions", claim.CodeSession.ExternalID, "harness", "turns", claim.Task.Ref.UUID, "tools", claim.Task.UUID)
-	if err != nil {
-		return err
+func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool) error {
+	if w.directRuntime == nil {
+		return errors.New("harness direct runtime is not configured")
 	}
-	client := w.httpClient()
 	if tool.IsAsyncExecute() {
-		return w.waitForToolBatch(ctx, client, claim, endpoint, token)
+		return w.waitForToolBatch(ctx, claim, tool)
 	}
-	response, err := sendSandboxToolRequest(ctx, client, http.MethodPost, endpoint+"/result", token)
-	if err != nil {
-		return err
+	err := w.directRuntime.CompleteHarnessTool(ctx, claim)
+	if errors.Is(err, db.ErrWorkerEpochMismatch) || errors.Is(err, db.ErrNotFound) {
+		return nil
 	}
-	defer closeHTTPResponseBody(response.Body)
-	if response.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("sandbox tool result gateway returned HTTP %d", response.StatusCode)
-	}
-	return nil
+	return err
 }
 
-func (w *Worker) waitForToolBatch(ctx context.Context, client *http.Client, claim db.HarnessTurnClaim, endpoint, token string) error {
-	reply, settled, err := requestToolBatchWait(ctx, client, endpoint+"/batch?wait_ms=1000", token)
+func (w *Worker) waitForToolBatch(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool) error {
+	ready, err := w.directRuntime.WaitHarnessToolBatch(ctx, claim.Lease, claim.Task.UUID, tool.MessageID, toolBatchWaitDuration)
 	if err != nil {
+		if errors.Is(err, db.ErrWorkerEpochMismatch) || errors.Is(err, db.ErrNotFound) {
+			return nil
+		}
 		return err
 	}
-	if settled || reply.State == "ready" {
+	if ready {
 		return nil
 	}
 	err = w.database.ParkHarnessTool(ctx, claim.Lease, claim.Task.ToolUUID)
@@ -281,41 +259,4 @@ func (w *Worker) waitForToolBatch(ctx context.Context, client *http.Client, clai
 		return nil
 	}
 	return err
-}
-
-func sendSandboxToolRequest(ctx context.Context, client *http.Client, method, endpoint, token string) (*http.Response, error) {
-	request, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	return client.Do(request)
-}
-
-func requestToolBatchWait(ctx context.Context, client *http.Client, endpoint, token string) (sandboxToolReply, bool, error) {
-	response, err := sendSandboxToolRequest(ctx, client, http.MethodGet, endpoint, token)
-	if err != nil {
-		return sandboxToolReply{}, false, err
-	}
-	defer closeHTTPResponseBody(response.Body)
-	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusNotFound {
-		return sandboxToolReply{}, true, nil
-	}
-	if response.StatusCode != http.StatusOK {
-		return sandboxToolReply{}, false, fmt.Errorf("harness tool batch wait returned HTTP %d", response.StatusCode)
-	}
-	var result sandboxToolReply
-	err = json.NewDecoder(io.LimitReader(response.Body, 16<<20)).Decode(&result)
-	if err == nil && result.State == "" {
-		err = errors.New("harness tool batch wait returned no state")
-	}
-	return result, false, err
-}
-
-func closeHTTPResponseBody(body io.ReadCloser) {
-	if body == nil {
-		return
-	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
-	_ = body.Close()
 }

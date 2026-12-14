@@ -400,7 +400,7 @@ func TestWorkerBuildToolStepProjectsToolsAndGuidance(t *testing.T) {
 	claim := db.HarnessTurnClaim{
 		CodeSession: db.CodeSession{Metadata: json.RawMessage(`{"config":{}}`)},
 	}
-	step, _, err := worker.buildToolStep(t.Context(), pipeline, session, claim, "tok")
+	step, _, err := worker.buildToolStep(t.Context(), pipeline, session, claim)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,13 +429,18 @@ func TestWorkerBuildToolStepProjectsToolsAndGuidance(t *testing.T) {
 }
 
 func TestWorkerLayeredSystemPromptAndDeterministicToolOrder(t *testing.T) {
-	mcpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"tools":[{"name":"mcp__zeta__query","description":"z","input_schema":{"type":"object"}},{"name":"mcp__alpha__get","description":"a","input_schema":{"type":"object"}}],"server_instructions":[]}`))
-	}))
-	defer mcpServer.Close()
-
-	worker := &Worker{apiURL: mcpServer.URL}
+	worker := &Worker{
+		directRuntime: fakeDirectRuntime{
+			mcpTools: func(_ context.Context, _ db.HarnessTurnClaim) (sessioncontract.HarnessMCPToolsResponse, error) {
+				return sessioncontract.HarnessMCPToolsResponse{
+					Tools: []sessioncontract.HarnessMCPToolDefinition{
+						{Name: "mcp__zeta__query", Description: "z", InputSchema: json.RawMessage(`{"type":"object"}`)},
+						{Name: "mcp__alpha__get", Description: "a", InputSchema: json.RawMessage(`{"type":"object"}`)},
+					},
+				}, nil
+			},
+		},
+	}
 	pipeline, err := worker.stepPipeline()
 	if err != nil {
 		t.Fatal(err)
@@ -465,7 +470,7 @@ func TestWorkerLayeredSystemPromptAndDeterministicToolOrder(t *testing.T) {
 		},
 	}
 
-	step, _, err := worker.buildToolStep(t.Context(), pipeline, session, claim, "tok")
+	step, _, err := worker.buildToolStep(t.Context(), pipeline, session, claim)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,6 +481,7 @@ func TestWorkerLayeredSystemPromptAndDeterministicToolOrder(t *testing.T) {
 	wantNames := []string{
 		"Bash", "Read", "Write", "Edit", "Grep", "Glob",
 		"AskUserQuestion",
+		"web_fetch", "web_search",
 		"interrupt_agent", "list_agents", "send_message", "skill", "subagent",
 		"mcp__alpha__get", "mcp__zeta__query",
 	}
@@ -855,9 +861,9 @@ func TestWorkerTimeContextPersistsAcrossResumeRefreshesAfterTenMinutesAndEncodes
 				_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"captured"}}`))
 			}))
 			defer server.Close()
-			w := &Worker{apiURL: server.URL}
+			w := &Worker{}
 			modelCfg := modelConfig{id: "test", apiBackend: backend, prompt: "Work.", maxOutputTokens: 1024}
-			adapter, err := w.modelWithPrompt(t.Context(), modelCfg, pre1.Prompt, nil, server.Client())
+			adapter, err := w.modelWithPrompt(t.Context(), modelCfg, pre1.Prompt, nil, redirectTestClient(server))
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -1,7 +1,6 @@
 package harnessworker
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,7 +36,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
-	toolStep, mcpInstructions, err := w.buildToolStep(ctx, pipeline, session, claim, token)
+	toolStep, mcpInstructions, err := w.buildToolStep(ctx, pipeline, session, claim)
 	if err != nil {
 		return err
 	}
@@ -255,7 +254,7 @@ func (w *Worker) buildCallRequest(
 ) llm.CallRequest {
 	maxTokens := config.maxOutputTokens
 	return llm.CallRequest{
-		BaseURL:           cmp.Or(w.apiURL, directPlaceholderEndpoint),
+		BaseURL:           directPlaceholderEndpoint,
 		APIKey:            directPlaceholderAPIKey,
 		APIBackend:        config.apiBackend,
 		Provider:          config.providerSlug(),

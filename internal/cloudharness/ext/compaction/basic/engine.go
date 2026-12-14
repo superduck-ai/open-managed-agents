@@ -459,6 +459,7 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest) (*comp
 		}
 		lastResult = res
 		history = res.History
+		e.resetMeterThread(req.ThreadID)
 		measurement, err = e.measureHistory(ctx, req, history)
 		if err != nil {
 			e.notifyPressureProgress(ctx, req, lastResult, pruneRes, originalEnd, tokensBefore)
@@ -589,6 +590,7 @@ func (e *Engine) runOverflowRecovery(ctx context.Context, req CompactRequest) (*
 		}
 		return nil, history, pruned, err
 	}
+	e.resetMeterThread(req.ThreadID)
 	e.notifyCompacted(ctx, CompactionEvent{
 		Trigger:       compaction.TriggerContextOverflow,
 		ThreadID:      req.ThreadID,
@@ -600,6 +602,12 @@ func (e *Engine) runOverflowRecovery(ctx context.Context, req CompactRequest) (*
 		TokensBefore:  tokensBefore,
 	})
 	return res, res.History, true, nil
+}
+
+func (e *Engine) resetMeterThread(threadID harness.ThreadID) {
+	if resetter, ok := e.meter.(compaction.ResettableTokenMeter); ok {
+		resetter.ResetThread(threadID)
+	}
 }
 
 func (e *Engine) notifyCompacted(ctx context.Context, event CompactionEvent) {

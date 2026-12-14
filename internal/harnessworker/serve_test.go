@@ -51,7 +51,7 @@ func TestHarnessServerKeepsOnePullOpenPerChannel(t *testing.T) {
 	queue := harnessTestQueue(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	worker := New(nil, queue, "", slog.New(slog.DiscardHandler))
+	worker := New(nil, queue, slog.New(slog.DiscardHandler))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -119,7 +119,7 @@ func TestHarnessConsumerStartsAllDeliveriesAcrossChannelsBeforeAnyFinish(t *test
 	release := make(chan struct{}, deliveryCount)
 	results := make(chan error, deliveryCount)
 	done := make(chan struct{})
-	worker := New(nil, queue, "", slog.New(slog.DiscardHandler))
+	worker := New(nil, queue, slog.New(slog.DiscardHandler))
 	go func() {
 		defer close(done)
 		worker.consume(ctx, time.Second, func(ctx context.Context, deliveryID int, message jetstream.Msg) {

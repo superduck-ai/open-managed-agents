@@ -75,14 +75,14 @@ func TestHarnessModelReplaysAnthropicThinkingAndRedactedBlocks(t *testing.T) {
 	}))
 	defer server.Close()
 
-	worker := Worker{apiURL: server.URL}
+	worker := Worker{}
 	claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Model: "default/test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
 	catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "default", Models: db.LLMModels{{ID: "test"}}}})
 	config, err := resolveModelConfig(claim, nil, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, _, err := worker.model(t.Context(), config, []cloudharness.ToolSchema{{Name: "Bash"}}, server.Client())
+	model, _, err := worker.model(t.Context(), config, []cloudharness.ToolSchema{{Name: "Bash"}}, redirectTestClient(server))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,14 +168,14 @@ func TestHarnessModelReplaysChatCompletionsReasoningContent(t *testing.T) {
 			}))
 			defer server.Close()
 
-			worker := Worker{apiURL: server.URL}
+			worker := Worker{}
 			claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Model: "openai/deepseek-reasoner", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
 			catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "openai", APIBackend: llmproviders.ChatCompletions, Models: db.LLMModels{{ID: "deepseek-reasoner"}}}})
 			config, err := resolveModelConfig(claim, nil, catalog)
 			if err != nil {
 				t.Fatal(err)
 			}
-			model, _, err := worker.model(t.Context(), config, []cloudharness.ToolSchema{{Name: "Bash"}}, server.Client())
+			model, _, err := worker.model(t.Context(), config, []cloudharness.ToolSchema{{Name: "Bash"}}, redirectTestClient(server))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -224,7 +224,7 @@ func TestHarnessModelPropagatesEffortAndInterleavedThinking(t *testing.T) {
 		}))
 		defer server.Close()
 
-		worker := Worker{apiURL: server.URL}
+		worker := Worker{}
 		claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Model: "anthropic/claude-sonnet-4-6", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
 		rootSnapshot := json.RawMessage(`{"model":{"id":"anthropic/claude-sonnet-4-6","speed":"standard","effort":{"type":"high"}}}`)
 		catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "anthropic", APIBackend: llmproviders.Messages, Models: db.LLMModels{{ID: "claude-sonnet-4-6"}}}})
@@ -232,7 +232,7 @@ func TestHarnessModelPropagatesEffortAndInterleavedThinking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		model, _, err := worker.model(t.Context(), config, nil, server.Client())
+		model, _, err := worker.model(t.Context(), config, nil, redirectTestClient(server))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,7 +262,7 @@ func TestHarnessModelPropagatesEffortAndInterleavedThinking(t *testing.T) {
 		}))
 		defer server.Close()
 
-		worker := Worker{apiURL: server.URL}
+		worker := Worker{}
 		claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Model: "openai/deepseek-reasoner", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
 		rootSnapshot := json.RawMessage(`{"model":{"id":"openai/deepseek-reasoner","speed":"standard","effort":{"type":"medium"}}}`)
 		catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "openai", APIBackend: llmproviders.ChatCompletions, Models: db.LLMModels{{ID: "deepseek-reasoner"}}}})
@@ -270,7 +270,7 @@ func TestHarnessModelPropagatesEffortAndInterleavedThinking(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		model, _, err := worker.model(t.Context(), config, nil, server.Client())
+		model, _, err := worker.model(t.Context(), config, nil, redirectTestClient(server))
 		if err != nil {
 			t.Fatal(err)
 		}

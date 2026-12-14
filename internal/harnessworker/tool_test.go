@@ -114,7 +114,7 @@ func TestComposeToolStepPreservesOrderAndSkipsMCPFetchWhenUnconfigured(t *testin
 	for _, s := range step.Schemas() {
 		names = append(names, s.Name)
 	}
-	wantPrefix := []string{"Bash", "Read", "Write", "Edit", "Grep", "Glob", "AskUserQuestion", "skill"}
+	wantPrefix := []string{"Bash", "Read", "Write", "Edit", "Grep", "Glob", "AskUserQuestion", "web_fetch", "web_search", "skill"}
 	if !slices.Equal(names, wantPrefix) {
 		t.Fatalf("tool order = %v, want %v", names, wantPrefix)
 	}
@@ -148,7 +148,7 @@ func TestComposeToolStepPreservesOrderAndSkipsMCPFetchWhenUnconfigured(t *testin
 	for _, s := range stepWithMCP.Schemas() {
 		mcpNames = append(mcpNames, s.Name)
 	}
-	wantWithMCP := []string{"Bash", "Read", "Write", "Edit", "Grep", "Glob", "AskUserQuestion", "mcp__docs__search"}
+	wantWithMCP := []string{"Bash", "Read", "Write", "Edit", "Grep", "Glob", "AskUserQuestion", "web_fetch", "web_search", "mcp__docs__search"}
 	if !slices.Equal(mcpNames, wantWithMCP) {
 		t.Fatalf("tool order with MCP = %v, want %v", mcpNames, wantWithMCP)
 	}

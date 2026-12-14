@@ -41,7 +41,7 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"request captured"}}`))
 	}))
 	defer server.Close()
-	worker := Worker{apiURL: server.URL}
+	worker := Worker{}
 	claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Model: "selected/test", Metadata: json.RawMessage(`{"config":{"system_prompt":"Work carefully."}}`)}}
 	catalog := llmproviders.NewCatalog([]db.LLMProvider{
 		{Slug: "other", Models: db.LLMModels{{ID: "test", MaxOutputTokens: new(2048)}}},
@@ -51,7 +51,7 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, _, err := worker.model(t.Context(), config, nil, server.Client())
+	model, _, err := worker.model(t.Context(), config, nil, redirectTestClient(server))
 	if err != nil {
 		t.Fatal(err)
 	}

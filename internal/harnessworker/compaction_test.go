@@ -45,8 +45,6 @@ func TestRunModelStreamFlagsAutoCompactionFromUsageAndFallback(t *testing.T) {
 		contextWindow int64
 		usage         codesessions.ModelRequestUsage
 		historyText   string
-		wantCompact   bool
-		wantMinTokens int64
 	}{
 		{
 			name:          "usage hits small window threshold",
@@ -57,9 +55,7 @@ func TestRunModelStreamFlagsAutoCompactionFromUsageAndFallback(t *testing.T) {
 				CacheCreationInputTokens: new(int64(18_000)),
 				OutputTokens:             new(int64(2_000)),
 			},
-			historyText:   "hello",
-			wantCompact:   true,
-			wantMinTokens: 80_000,
+			historyText: "hello",
 		},
 		{
 			name:          "usage below threshold",
@@ -69,15 +65,12 @@ func TestRunModelStreamFlagsAutoCompactionFromUsageAndFallback(t *testing.T) {
 				OutputTokens: new(int64(1_000)),
 			},
 			historyText: "hello",
-			wantCompact: false,
 		},
 		{
 			name:          "zero usage falls back to token estimate",
 			contextWindow: 100,
 			usage:         codesessions.ModelRequestUsage{},
 			historyText:   strings.Repeat("abcd", 90),
-			wantCompact:   true,
-			wantMinTokens: 80,
 		},
 		{
 			name:          "unknown context window skips compaction",
@@ -87,7 +80,6 @@ func TestRunModelStreamFlagsAutoCompactionFromUsageAndFallback(t *testing.T) {
 				OutputTokens: new(int64(50_000)),
 			},
 			historyText: "hello",
-			wantCompact: false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,13 +112,10 @@ func TestRunModelStreamFlagsAutoCompactionFromUsageAndFallback(t *testing.T) {
 			}
 			received := starter.latestFrames()
 			final := received[len(received)-1].Result
-			if final == nil || final.Compact != tc.wantCompact {
-				t.Fatalf("final = %+v, want compact=%t", final, tc.wantCompact)
+			if final == nil || final.Compact {
+				t.Fatalf("final = %+v, want compact=false", final)
 			}
-			if tc.wantCompact && final.PreCompactionTokens < tc.wantMinTokens {
-				t.Fatalf("pre_compaction_tokens = %d, want >= %d", final.PreCompactionTokens, tc.wantMinTokens)
-			}
-			if !tc.wantCompact && final.PreCompactionTokens != 0 {
+			if final.PreCompactionTokens != 0 {
 				t.Fatalf("unexpected pre_compaction_tokens = %d", final.PreCompactionTokens)
 			}
 		})

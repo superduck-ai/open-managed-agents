@@ -46,7 +46,7 @@ func HarnessToolPool(name string) string {
 
 func HarnessToolConcurrencySafe(name string) bool {
 	switch strings.ToLower(name) {
-	case "read", "grep", "glob":
+	case "read", "grep", "glob", "web_search", "web_fetch":
 		return true
 	default:
 		return false

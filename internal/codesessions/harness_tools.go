@@ -5,22 +5,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"reflect"
 	"slices"
 	"sync"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-	"github.com/google/uuid"
-	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/toolpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools/executor"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sandboxtools"
@@ -63,6 +58,7 @@ func HarnessModelTools(session db.Session) ([]sandboxtools.Definition, error) {
 	if err != nil {
 		return nil, err
 	}
+	tools = append(tools, harnessWebToolDefinitions(policies, true)...)
 	if resolveAgentToolPermission(policies, "ask_user_question") != resolvedToolPermissionDeny {
 		tools = append(tools, sandboxtools.Definition{
 			Name:        sessioncontract.HarnessAskUserQuestion,
@@ -141,124 +137,34 @@ func (s *Service) harnessSandboxToolAllowed(ctx context.Context, code db.CodeSes
 	return checkHarnessToolExecutionGuard(ctx, name, harness.ToolPoolSandbox, permission, decision, enabledMatch), nil
 }
 
-func (h *Handler) harnessToolScope(w http.ResponseWriter, r *http.Request) (db.SandboxToolCallScope, db.HarnessTool, db.HarnessTurnLease, bool) {
-	credential, err := h.db.GetCodeSessionByOAuthAccessTokenHash(r.Context(), auth.HashAPIKey(auth.ExtractAPIKey(r)))
-	if err != nil || credential.ExecutionRuntime != sessioncontract.CloudHarnessRuntime ||
-		credential.CodeSessionExternalID != chi.URLParam(r, "code_session_id") {
-		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(err))
-		return db.SandboxToolCallScope{}, db.HarnessTool{}, db.HarnessTurnLease{}, false
-	}
-	turn, turnErr := uuid.Parse(chi.URLParam(r, "turn_uuid"))
-	task, taskErr := uuid.Parse(chi.URLParam(r, "task_uuid"))
-	if turnErr != nil || taskErr != nil {
-		h.errorAdapter.Write(w, r, toolCallInputError(nil))
-		return db.SandboxToolCallScope{}, db.HarnessTool{}, db.HarnessTurnLease{}, false
-	}
-	if credential.HarnessTurnUUID != "" && credential.HarnessTurnUUID != turn.String() {
-		h.errorAdapter.Write(w, r, sessionIngressTokenInvalid(db.ErrWorkerEpochMismatch))
-		return db.SandboxToolCallScope{}, db.HarnessTool{}, db.HarnessTurnLease{}, false
-	}
-	ref := db.HarnessTurnRef{
-		UUID: turn.String(), OrganizationUUID: credential.OrganizationUUID,
-		WorkspaceUUID: credential.WorkspaceUUID, SessionUUID: credential.PublicSessionUUID,
-		ThreadUUID: credential.HarnessThreadUUID,
-	}
-	tool, err := h.db.ActiveHarnessTool(r.Context(), ref, task.String(), credential.WorkerEpoch)
+func (h *Handler) WaitHarnessToolBatch(ctx context.Context, lease db.HarnessTurnLease, taskUUID, fallbackMessageID string, wait time.Duration) (bool, error) {
+	messageID, ready, err := h.db.HarnessToolBatchReady(ctx, lease.Ref, taskUUID)
 	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return db.SandboxToolCallScope{}, db.HarnessTool{}, db.HarnessTurnLease{}, false
-	}
-	lease := db.HarnessTurnLease{Ref: ref, CodeSessionUUID: credential.CodeSessionUUID, Epoch: credential.WorkerEpoch}
-	child, err := h.db.HarnessSubagent(r.Context(), lease)
-	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return db.SandboxToolCallScope{}, db.HarnessTool{}, db.HarnessTurnLease{}, false
-	}
-	threadID := "root"
-	if child != nil {
-		threadID = child.ExternalID
-	}
-	return db.SandboxToolCallScope{
-		OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID,
-		CodeSessionID: credential.CodeSessionExternalID, WorkerEpoch: credential.WorkerEpoch,
-		ThreadID: threadID, CallID: tool.UUID,
-	}, tool, lease, true
-}
-
-func (h *Handler) handleHarnessToolSubmit(w http.ResponseWriter, r *http.Request) {
-	scope, tool, _, ok := h.harnessToolScope(w, r)
-	if !ok {
-		return
-	}
-	if isHarnessDelegationTool(tool.Name) || tool.Name == sessioncontract.HarnessSkillTool {
-		writeToolCallJSON(w, http.StatusOK, struct {
-			State string `json:"state"`
-		}{State: "succeeded"})
-		return
-	}
-	name := managedAgentToolName(tool.Name)
-	request := toolCallSubmission{CallID: tool.UUID, Tool: name, Input: tool.Arguments, TimeoutMS: harnessToolTimeout(name, tool.Arguments)}
-	h.submitToolCall(w, r, scope, request, &tool)
-}
-
-func (h *Handler) handleHarnessToolWait(w http.ResponseWriter, r *http.Request) {
-	scope, _, _, ok := h.harnessToolScope(w, r)
-	if ok {
-		h.waitForToolCall(w, r, scope)
-	}
-}
-
-func (h *Handler) handleHarnessToolBatchWait(w http.ResponseWriter, r *http.Request) {
-	_, tool, lease, ok := h.harnessToolScope(w, r)
-	if !ok {
-		return
-	}
-	taskUUID := chi.URLParam(r, "task_uuid")
-	messageID, ready, err := h.db.HarnessToolBatchReady(r.Context(), lease.Ref, taskUUID)
-	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return
+		return false, err
 	}
 	if ready {
-		writeToolCallJSON(w, http.StatusOK, struct {
-			State string `json:"state"`
-		}{State: "ready"})
-		return
+		return true, nil
 	}
 	if messageID == "" {
-		messageID = tool.MessageID
+		messageID = fallbackMessageID
 	}
-	streamCtx, stopStream := httpapi.StreamContext(r.Context())
-	defer stopStream()
 	subject := "oma.harness.batch.v1." + lease.Ref.SessionUUID + "." + lease.Ref.EffectiveThreadUUID() + "." + messageID + ".done"
-	next, closeWait := h.toolCallWake(streamCtx, []string{subject}, toolCallWait(r, "wait_ms"))
+	next, closeWait := h.toolCallWake(ctx, []string{subject}, wait)
 	defer closeWait()
 	for {
-		_, ready, err = h.db.HarnessToolBatchReady(r.Context(), lease.Ref, taskUUID)
+		_, ready, err = h.db.HarnessToolBatchReady(ctx, lease.Ref, taskUUID)
 		if err != nil {
-			h.errorAdapter.Write(w, r, toolCallOperationError(err))
-			return
+			return false, err
 		}
 		if ready {
-			writeToolCallJSON(w, http.StatusOK, struct {
-				State string `json:"state"`
-			}{State: "ready"})
-			return
+			return true, nil
 		}
 		if !next() {
-			_, ready, err = h.db.HarnessToolBatchReady(r.Context(), lease.Ref, taskUUID)
+			_, ready, err = h.db.HarnessToolBatchReady(ctx, lease.Ref, taskUUID)
 			if err != nil {
-				h.errorAdapter.Write(w, r, toolCallOperationError(err))
-				return
+				return false, err
 			}
-			state := "waiting"
-			if ready {
-				state = "ready"
-			}
-			writeToolCallJSON(w, http.StatusOK, struct {
-				State string `json:"state"`
-			}{State: state})
-			return
+			return ready, nil
 		}
 	}
 }
@@ -290,16 +196,28 @@ type harnessToolResultEvent struct {
 	OwnerThreadID string                `json:"_owner_session_thread_id,omitempty"`
 }
 
-func (h *Handler) handleHarnessToolResult(w http.ResponseWriter, r *http.Request) {
-	scope, tool, lease, ok := h.harnessToolScope(w, r)
-	if !ok {
-		return
+func (h *Handler) CompleteHarnessTool(ctx context.Context, claim db.HarnessTurnClaim) error {
+	activeTool, err := h.db.ActiveHarnessTool(ctx, claim.Lease.Ref, claim.Task.UUID, claim.Lease.Epoch)
+	if err != nil {
+		return err
 	}
-	if err := h.completeHarnessTool(r.Context(), scope, tool, lease); err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return
+	threadID := "root"
+	if claim.Subagent != nil && claim.Subagent.ExternalID != "" {
+		threadID = claim.Subagent.ExternalID
+	} else if child, err := h.db.HarnessSubagent(ctx, claim.Lease); err != nil {
+		return err
+	} else if child != nil {
+		threadID = child.ExternalID
 	}
-	w.WriteHeader(http.StatusNoContent)
+	scope := db.SandboxToolCallScope{
+		OrganizationUUID: claim.Lease.Ref.OrganizationUUID,
+		WorkspaceUUID:    claim.Lease.Ref.WorkspaceUUID,
+		CodeSessionID:    claim.CodeSession.ExternalID,
+		WorkerEpoch:      claim.Lease.Epoch,
+		ThreadID:         threadID,
+		CallID:           activeTool.UUID,
+	}
+	return h.completeHarnessTool(ctx, scope, activeTool, claim.Lease)
 }
 
 type harnessCompletionRequestKey struct{}
@@ -355,6 +273,17 @@ func buildHarnessCompleteExecutor() *executor.Executor {
 					Failed: true,
 				}), nil
 			}),
+			tools.NewPoolRunner(harness.ToolPoolHost, func(ctx context.Context, callExec harness.ToolExecution) (tools.DispatchResult, error) {
+				req, ok := ctx.Value(harnessCompletionRequestKey{}).(harnessCompletionRequest)
+				if !ok {
+					return tools.DispatchResult{}, db.ErrInvalidState
+				}
+				res, err := req.handler.harnessWebToolOutcome(ctx, req.code, req.scope, req.tool)
+				if err != nil {
+					return tools.DispatchResult{}, err
+				}
+				return tools.ImmediateResultSkipPost(fromSessionContractToolResult(callExec.Call.ID, res)), nil
+			}),
 			tools.NewPoolRunner(harness.ToolPoolSandbox, func(ctx context.Context, callExec harness.ToolExecution) (tools.DispatchResult, error) {
 				req, ok := ctx.Value(harnessCompletionRequestKey{}).(harnessCompletionRequest)
 				if !ok {
@@ -374,6 +303,9 @@ func buildHarnessCompleteExecutor() *executor.Executor {
 func harnessCompletionPool(toolName string) harness.ToolPool {
 	if toolName == sessioncontract.HarnessSkillTool || isHarnessDelegationTool(toolName) {
 		return harness.ToolPoolControl
+	}
+	if isWebToolName(managedAgentToolName(toolName)) {
+		return harness.ToolPoolHost
 	}
 	return harness.ToolPoolSandbox
 }

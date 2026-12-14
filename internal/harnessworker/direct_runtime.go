@@ -4,17 +4,26 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
+	"github.com/nats-io/nats.go"
+	"github.com/redis/go-redis/v9"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
+	"github.com/superduck-ai/open-managed-agents/internal/platformoauth"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 	"github.com/superduck-ai/open-managed-agents/internal/sessions"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetryexport"
+	"github.com/superduck-ai/open-managed-agents/internal/tunnels"
+	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 	"github.com/superduck-ai/open-managed-agents/internal/webhooks"
+	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 )
 
 type DirectRuntimeDeps struct {
@@ -22,6 +31,18 @@ type DirectRuntimeDeps struct {
 	Secrets         *secrets.Service
 	SessionEventBus sessionfanout.EventBus
 	Webhooks        webhooks.Publisher
+	NATSConn        *nats.Conn
+	Redis           *redis.Client
+	TunnelBroker    *tunnels.Broker
+	TraceExporter   *telemetryexport.Exporter
+	WebTools        *webtools.Client
+}
+
+type harnessDirectRuntime interface {
+	HarnessSkillDocuments(ctx context.Context, claim db.HarnessTurnClaim, directory string) ([]codesessions.HarnessSkillDocument, error)
+	ResolveHarnessMCPTools(ctx context.Context, claim db.HarnessTurnClaim) (sessioncontract.HarnessMCPToolsResponse, error)
+	WaitHarnessToolBatch(ctx context.Context, lease db.HarnessTurnLease, taskUUID, fallbackMessageID string, wait time.Duration) (bool, error)
+	CompleteHarnessTool(ctx context.Context, claim db.HarnessTurnClaim) error
 }
 
 type modelTurnSession interface {
@@ -110,10 +131,32 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 		logger.With("component", "sessions"),
 	).WithSessionAttachments(filestoreService)
 
+	var oauthRefreshLease vaults.OAuthRefreshLease
+	if deps.Redis != nil {
+		if lease, err := vaults.NewRedisOAuthRefreshLease(deps.Redis); err == nil {
+			oauthRefreshLease = lease
+		} else {
+			logger.Warn("configure oauth refresh lease", "error", err)
+		}
+	}
+	envOAuthProviders := platformoauth.NewResolver(w.database, deps.Secrets, logger.With("component", "env_oauth_providers"))
+	codeSessionHandler := codesessions.NewHandler(deps.Config, codeSessionService, nil, logger.With("component", "codesessions")).
+		WithEnvOAuthProviders(envOAuthProviders).
+		WithVaultSecrets(deps.Secrets, oauthRefreshLease, webhookEnqueuer).
+		WithTraceExporter(deps.TraceExporter).
+		WithAgentSpans(w.agentSpans).
+		WithImageAttachments(w.objects).
+		WithWebTools(deps.WebTools).
+		WithToolCallNotifications(deps.NATSConn)
+	if deps.TunnelBroker != nil {
+		codeSessionHandler.WithTunnelInvoker(tunnels.NewIngressHandler(deps.Config.Tunnel, w.database, deps.TunnelBroker, logger.With("component", "tunnel_ingress")))
+	}
+
 	w.directModels = messages.NewDirectExecutor(w.database, deps.Secrets, logger.With("component", "messages")).
 		WithMetering(billingCalculator).
 		WithFileStore(w.objects)
 	w.turnStarter = codeSessionTurnStarter{service: codeSessionService}
+	w.directRuntime = codeSessionHandler
 	return w
 }
 

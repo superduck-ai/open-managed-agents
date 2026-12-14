@@ -1327,3 +1327,64 @@ func TestContextualTokenMeterUsesRoutedShrinkAndHeuristicShadowedTokens(t *testi
 		t.Fatalf("expected contextual meter error to surface, got %v", err)
 	}
 }
+
+type resettableTestMeter struct {
+	compaction.DefaultTokenMeter
+	anchored  bool
+	resetCall int
+}
+
+func (m *resettableTestMeter) MeasureRequest(_ context.Context, input compaction.MeasureInput) (compaction.HistoryMeasurement, error) {
+	base := m.DefaultTokenMeter.MeasureHistory(input.Prompt, input.History)
+	if m.anchored {
+		base.TotalTokens += 50_000
+	}
+	return base, nil
+}
+
+func (m *resettableTestMeter) ResetThread(_ harness.ThreadID) {
+	m.anchored = false
+	m.resetCall++
+}
+
+func TestCompactPressureResetsMeterThreadAfterSummary(t *testing.T) {
+	meter := &resettableTestMeter{anchored: true}
+	summaryCalls := 0
+	engine, err := basic.NewEngine(basic.Options{
+		Config: basic.Config{
+			PolicyConfig: basic.PolicyConfig{
+				HeadroomTokens: intPtr(0),
+				RetainTokens:   intPtr(100),
+				MaxTokens:      intPtr(1024),
+			},
+		},
+		Summarizer: basic.SummarizerFunc(func(_ context.Context, _ basic.SummarizationInput) (basic.SummaryResult, error) {
+			summaryCalls++
+			return basic.SummaryResult{Summary: "short summary"}, nil
+		}),
+		Meter: meter,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []harness.Message{
+		harness.UserMessage{Text: strings.Repeat("turn1 ", 200)},
+		harness.AssistantMessage{Text: strings.Repeat("reply1 ", 200)},
+		harness.UserMessage{Text: strings.Repeat("turn2 ", 200)},
+	}
+	res, updated, err := engine.CompactIfNeeded(t.Context(), basic.CompactRequest{
+		ThreadID:      "t-reset",
+		Target:        basic.ModelTarget{Provider: "mock", Model: "m1"},
+		ContextWindow: 20_000,
+		History:       history,
+	}, compaction.TriggerPressure)
+	if err != nil {
+		t.Fatalf("CompactIfNeeded failed: %v", err)
+	}
+	if res == nil || len(updated) != 2 {
+		t.Fatalf("expected single compaction replacing first two messages, got res=%v len=%d", res, len(updated))
+	}
+	if summaryCalls != 1 || meter.resetCall != 1 {
+		t.Fatalf("expected 1 summary call and 1 meter reset, got summaryCalls=%d resetCall=%d", summaryCalls, meter.resetCall)
+	}
+}

@@ -65,6 +65,8 @@ func harnessToolAsks(request *ModelRequest, tool ModelRequestToolUse, permission
 	switch {
 	case isSandboxToolName(managedAgentToolName(tool.Name)):
 		pool = harness.ToolPoolSandbox
+	case isWebToolName(managedAgentToolName(tool.Name)):
+		pool = harness.ToolPoolHost
 	case sessioncontract.IsMCPToolName(tool.Name):
 		pool = harness.ToolPoolMCP
 	default:

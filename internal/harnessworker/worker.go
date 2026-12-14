@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net/http"
 	"sync"
 	"time"
 
@@ -23,7 +22,6 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
-	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
@@ -44,10 +42,9 @@ type Worker struct {
 	objects                storage.ObjectStore
 	eventPayloads          *eventpayload.Store
 	queue                  *Queue
-	apiURL                 string
-	internalClient         *http.Client
 	directModels           *messages.DirectExecutor
 	turnStarter            modelTurnStarter
+	directRuntime          harnessDirectRuntime
 	logger                 *slog.Logger
 	status                 *StatusTracker
 	historyCache           *ConversationCache
@@ -67,13 +64,11 @@ type Worker struct {
 	primaryThreads         *sync.Map
 }
 
-func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Worker {
+func New(database *db.DB, queue *Queue, logger *slog.Logger) *Worker {
 	worker := &Worker{
 		database:       database,
 		eventPayloads:  eventpayload.New(database, nil),
 		queue:          queue,
-		apiURL:         apiURL,
-		internalClient: llmproviders.NewHTTPClient(0),
 		logger:         logger,
 		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
 		fileImageCache: attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes),
@@ -84,13 +79,6 @@ func New(database *db.DB, queue *Queue, apiURL string, logger *slog.Logger) *Wor
 		worker.compaction = rt
 	}
 	return worker
-}
-
-func (w *Worker) httpClient() *http.Client {
-	if w.internalClient != nil {
-		return w.internalClient
-	}
-	return llmproviders.NewHTTPClient(0)
 }
 
 func (w *Worker) WithObjectStore(objects storage.ObjectStore) *Worker {
@@ -390,7 +378,7 @@ func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, tok
 		if err != nil {
 			return err
 		}
-		return w.executeTool(ctx, claim, tool, token)
+		return w.executeTool(ctx, claim, tool)
 	}
 	return w.executeTextTurn(ctx, claim, token, delivery)
 }

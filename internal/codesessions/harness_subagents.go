@@ -297,6 +297,11 @@ func HarnessExecutionToolDefinitions(session db.Session, claim db.HarnessTurnCla
 		if err != nil {
 			return nil, err
 		}
+		webTools, err := harnessWebToolsForSnapshot(claim.Subagent.AgentSnapshot, true)
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, webTools...)
 		defs := sandboxDefinitionsToHarness(tools)
 		hasSkills, err := AgentSnapshotHasSkills(claim.Subagent.AgentSnapshot)
 		if err != nil {
@@ -360,6 +365,8 @@ func sandboxDefinitionsToHarness(tools []sandboxtools.Definition) []harness.Tool
 		pool := harness.ToolPoolSandbox
 		if tool.Name == sessioncontract.HarnessAskUserQuestion {
 			pool = harness.ToolPoolBuiltin
+		} else if isWebToolName(tool.Name) {
+			pool = harness.ToolPoolHost
 		}
 		defs = append(defs, harness.ToolDefinition{
 			Name:        tool.Name,

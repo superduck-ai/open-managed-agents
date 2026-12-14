@@ -384,14 +384,14 @@ func TestWorkerAnthropicPrefixDigestStripsStaleThinkingAfterHistoryMutation(t *t
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	worker := Worker{apiURL: server.URL}
+	worker := Worker{}
 	claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Model: "anthropic/claude-sonnet-4-6", Metadata: json.RawMessage(`{"config":{"system_prompt":"Test."}}`)}}
 	catalog := llmproviders.NewCatalog([]db.LLMProvider{{Slug: "anthropic", APIBackend: llmproviders.Messages, Models: db.LLMModels{{ID: "claude-sonnet-4-6"}}}})
 	cfg, err := resolveModelConfig(claim, nil, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
-	model, _, err := worker.model(t.Context(), cfg, []cloudharness.ToolSchema{{Name: "Bash"}}, server.Client())
+	model, _, err := worker.model(t.Context(), cfg, []cloudharness.ToolSchema{{Name: "Bash"}}, redirectTestClient(server))
 	if err != nil {
 		t.Fatal(err)
 	}

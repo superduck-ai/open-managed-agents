@@ -1,7 +1,9 @@
 package harnessworker
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,53 +25,47 @@ import (
 func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 	var skillRequests atomic.Int32
 	var failCatalog atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer tok" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		skillRequests.Add(1)
-		if failCatalog.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
-		dir := r.URL.Query().Get("directory")
-		docs := []codesessions.HarnessSkillDocument{
-			{
-				Name:        "pdf",
-				Description: "Read PDF documents",
-				Path:        "/root/.claude/skills/pdf/SKILL.md",
-				Document:    "---\nname: pdf\ndescription: Read PDF documents\n---\n",
-			},
-			{
-				Name:        "manual",
-				Description: "Manual only",
-				Path:        "/root/.claude/skills/manual/SKILL.md",
-				Document:    "---\nname: manual\ndescription: Manual only\ndisable-model-invocation: true\n---\n",
-			},
-			{
-				Name:        "model-only",
-				Description: "Model only",
-				Path:        "/root/.claude/skills/model-only/SKILL.md",
-				Document:    "---\nname: model-only\ndescription: Model only\nuser-invocable: false\n---\n",
-			},
-		}
-		if dir != "" {
-			for _, doc := range docs {
-				if strings.Contains(doc.Path, "/"+dir+"/") {
-					doc.Document += "BODY_FOR_" + strings.ToUpper(dir)
-					_ = json.NewEncoder(w).Encode(codesessions.HarnessSkillCatalogResponse{Skills: []codesessions.HarnessSkillDocument{doc}})
-					return
+	worker := &Worker{
+		directRuntime: fakeDirectRuntime{
+			skillDocs: func(_ context.Context, _ db.HarnessTurnClaim, dir string) ([]codesessions.HarnessSkillDocument, error) {
+				skillRequests.Add(1)
+				if failCatalog.Load() {
+					return nil, errors.New("skill catalog unavailable")
 				}
-			}
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(codesessions.HarnessSkillCatalogResponse{Skills: docs})
-	}))
-	defer server.Close()
-
-	worker := &Worker{apiURL: server.URL, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+				docs := []codesessions.HarnessSkillDocument{
+					{
+						Name:        "pdf",
+						Description: "Read PDF documents",
+						Path:        "/root/.claude/skills/pdf/SKILL.md",
+						Document:    "---\nname: pdf\ndescription: Read PDF documents\n---\n",
+					},
+					{
+						Name:        "manual",
+						Description: "Manual only",
+						Path:        "/root/.claude/skills/manual/SKILL.md",
+						Document:    "---\nname: manual\ndescription: Manual only\ndisable-model-invocation: true\n---\n",
+					},
+					{
+						Name:        "model-only",
+						Description: "Model only",
+						Path:        "/root/.claude/skills/model-only/SKILL.md",
+						Document:    "---\nname: model-only\ndescription: Model only\nuser-invocable: false\n---\n",
+					},
+				}
+				if dir != "" {
+					for _, doc := range docs {
+						if strings.Contains(doc.Path, "/"+dir+"/") {
+							doc.Document += "BODY_FOR_" + strings.ToUpper(dir)
+							return []codesessions.HarnessSkillDocument{doc}, nil
+						}
+					}
+					return nil, db.ErrNotFound
+				}
+				return docs, nil
+			},
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
 	pipeline, err := worker.stepPipeline()
 	if err != nil {
 		t.Fatal(err)

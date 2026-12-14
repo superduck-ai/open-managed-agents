@@ -69,6 +69,10 @@ func (a compactionTokenMeterAdapter) EstimateMessage(msg cloudharness.Message) i
 	return a.meter.EstimateMessage(msg)
 }
 
+func (a compactionTokenMeterAdapter) ResetThread(threadID cloudharness.ThreadID) {
+	a.meter.ResetThread(threadID)
+}
+
 func (a compactionTokenMeterAdapter) MeasureRequest(ctx context.Context, input compaction.MeasureInput) (compaction.HistoryMeasurement, error) {
 	m, err := a.meter.Measure(ctx, tokenmeter.MeasureRequest{
 		ThreadID: input.ThreadID,
@@ -143,7 +147,7 @@ func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
 		SummaryRecoverer:     imgEngine.RecoverSummaryError,
 		Summarizer:           compactionbasic.SummarizerFunc(w.summarizeCompactionRegion),
 		Meter:                meterAdapter,
-		PostModelAutoCompact: true,
+		PostModelAutoCompact: false,
 		OnWarn: func(ctx context.Context, targetKey, msg string, warnErr error) {
 			if w != nil && w.logger != nil {
 				w.logger.WarnContext(ctx, msg, "target", targetKey, "error", warnErr)
@@ -463,6 +467,9 @@ func (w *Worker) handleInStepCompacted(ctx context.Context, rt *workerCompaction
 		return
 	}
 	rt.resetImageOffload(event.ThreadID)
+	if rt.tokenMeter != nil {
+		rt.tokenMeter.ResetThread(event.ThreadID)
+	}
 	scope, ok := stepScopeFromContext(ctx)
 	if !ok {
 		return

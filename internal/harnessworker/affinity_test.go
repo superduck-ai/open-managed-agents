@@ -151,7 +151,7 @@ func TestMultiWorkerAffinityRoutingAndGracefulFailover(t *testing.T) {
 		done := make(chan struct{})
 		workerDones[i] = done
 
-		worker := New(nil, wQueue, "", slog.New(slog.DiscardHandler)).WithWorkerID(wid)
+		worker := New(nil, wQueue, slog.New(slog.DiscardHandler)).WithWorkerID(wid)
 		worker.SetStatusTracker(tracker)
 		workerName := wid
 		go func() {

@@ -6,16 +6,19 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 type recordingTurnSession struct {
@@ -113,6 +116,68 @@ func newDirectTestWorker(upstreamURL string) (Worker, *recordingTurnStarter) {
 		directModels: direct,
 		turnStarter:  starter,
 	}, starter
+}
+
+type fakeDirectRuntime struct {
+	skillDocs    func(ctx context.Context, claim db.HarnessTurnClaim, directory string) ([]codesessions.HarnessSkillDocument, error)
+	mcpTools     func(ctx context.Context, claim db.HarnessTurnClaim) (sessioncontract.HarnessMCPToolsResponse, error)
+	waitBatch    func(ctx context.Context, lease db.HarnessTurnLease, taskUUID, fallbackMessageID string, wait time.Duration) (bool, error)
+	completeTool func(ctx context.Context, claim db.HarnessTurnClaim) error
+}
+
+func (f fakeDirectRuntime) HarnessSkillDocuments(ctx context.Context, claim db.HarnessTurnClaim, directory string) ([]codesessions.HarnessSkillDocument, error) {
+	if f.skillDocs == nil {
+		return nil, nil
+	}
+	return f.skillDocs(ctx, claim, directory)
+}
+
+func (f fakeDirectRuntime) ResolveHarnessMCPTools(ctx context.Context, claim db.HarnessTurnClaim) (sessioncontract.HarnessMCPToolsResponse, error) {
+	if f.mcpTools == nil {
+		return sessioncontract.HarnessMCPToolsResponse{}, nil
+	}
+	return f.mcpTools(ctx, claim)
+}
+
+func (f fakeDirectRuntime) WaitHarnessToolBatch(ctx context.Context, lease db.HarnessTurnLease, taskUUID, fallbackMessageID string, wait time.Duration) (bool, error) {
+	if f.waitBatch == nil {
+		return true, nil
+	}
+	return f.waitBatch(ctx, lease, taskUUID, fallbackMessageID, wait)
+}
+
+func (f fakeDirectRuntime) CompleteHarnessTool(ctx context.Context, claim db.HarnessTurnClaim) error {
+	if f.completeTool == nil {
+		return nil
+	}
+	return f.completeTool(ctx, claim)
+}
+
+type redirectRoundTripper struct {
+	target *url.URL
+	base   http.RoundTripper
+}
+
+func (r redirectRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	u := *req.URL
+	u.Scheme = r.target.Scheme
+	u.Host = r.target.Host
+	clone.URL = &u
+	clone.Host = r.target.Host
+	return r.base.RoundTrip(clone)
+}
+
+func redirectTestClient(server *httptest.Server) *http.Client {
+	target, err := url.Parse(server.URL)
+	if err != nil {
+		panic(err)
+	}
+	base := server.Client().Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &http.Client{Transport: redirectRoundTripper{target: target, base: base}}
 }
 
 func TestHarnessWorkerProducesModelStream(t *testing.T) {

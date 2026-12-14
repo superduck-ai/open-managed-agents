@@ -141,7 +141,7 @@ func TestReviewLegacyUnshardedDeliveriesConsumedAfterUpgrade(t *testing.T) {
 	received := make(chan string, 8)
 	wCtx, wCancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	worker := New(nil, wQueue, "", slog.New(slog.DiscardHandler)).WithWorkerID("worker-upgrade-1")
+	worker := New(nil, wQueue, slog.New(slog.DiscardHandler)).WithWorkerID("worker-upgrade-1")
 	go func() {
 		defer close(done)
 		worker.consume(wCtx, 100*time.Millisecond, func(c context.Context, _ int, msg jetstream.Msg) {

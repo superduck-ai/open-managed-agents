@@ -384,8 +384,8 @@ func TestStickyMaxTokensAcrossCompactionTurnSpan(t *testing.T) {
 	}
 	frames := starter.latestFrames()
 	final := frames[len(frames)-1].Result
-	if final == nil || !final.Compact || !final.HitMaxTokens {
-		t.Fatalf("step 1 final = %+v, want Compact=true and HitMaxTokens=true", final)
+	if final == nil || final.Compact || !final.HitMaxTokens {
+		t.Fatalf("step 1 final = %+v, want Compact=false and HitMaxTokens=true", final)
 	}
 
 	compactionClaim := baseClaim(1, final.HitMaxTokens)
@@ -437,7 +437,7 @@ func TestStickyMaxTokensAcrossCompactionTurnSpan(t *testing.T) {
 			turnStopReasons = append(turnStopReasons, reason)
 		}
 	}
-	want := []string{"max_tokens", "end_turn", "max_tokens", "end_turn"}
+	want := []string{"max_tokens", "max_tokens", "end_turn", "max_tokens", "end_turn"}
 	if !reflect.DeepEqual(turnStopReasons, want) {
 		t.Fatalf("turn stop reasons = %v, want %v", turnStopReasons, want)
 	}

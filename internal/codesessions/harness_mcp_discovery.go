@@ -17,7 +17,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpclient"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpnames"
@@ -122,18 +121,17 @@ func (s harnessMCPServerSpec) allowsTool(remoteName string) bool {
 	return s.DefaultEnabled
 }
 
-func (h *Handler) handleHarnessMCPTools(w http.ResponseWriter, r *http.Request) {
-	code, lease, snapshot, threadID, ok := h.harnessTurnRequestScope(w, r)
-	if !ok {
-		return
-	}
-	payload, err := h.resolveHarnessMCPTools(r.Context(), harnessMCPTurnScope{code: code, lease: lease, snapshot: snapshot, threadID: threadID})
+func (h *Handler) ResolveHarnessMCPTools(ctx context.Context, claim db.HarnessTurnClaim) (sessioncontract.HarnessMCPToolsResponse, error) {
+	snapshot, threadID, err := h.harnessSkillThreadSnapshot(ctx, claim.Lease)
 	if err != nil {
-		h.errorAdapter.Write(w, r, err)
-		return
+		return sessioncontract.HarnessMCPToolsResponse{}, err
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	httpapi.WriteJSON(w, http.StatusOK, payload)
+	return h.resolveHarnessMCPTools(ctx, harnessMCPTurnScope{
+		code:     claim.CodeSession,
+		lease:    claim.Lease,
+		snapshot: snapshot,
+		threadID: threadID,
+	})
 }
 
 func (h *Handler) resolveHarnessMCPTools(ctx context.Context, scope harnessMCPTurnScope) (sessioncontract.HarnessMCPToolsResponse, error) {

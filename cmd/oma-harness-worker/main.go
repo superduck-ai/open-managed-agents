@@ -16,15 +16,17 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
-	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
+	"github.com/superduck-ai/open-managed-agents/internal/redisclient"
 	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 	"github.com/superduck-ai/open-managed-agents/internal/telemetryexport"
+	"github.com/superduck-ai/open-managed-agents/internal/tunnels"
 	"github.com/superduck-ai/open-managed-agents/internal/webhooks"
+	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 )
 
 func main() {
@@ -37,7 +39,6 @@ func main() {
 }
 
 func run(logger *slog.Logger) error {
-	apiURL := flag.String("api-url", os.Getenv("OMA_API_URL"), "OMA model gateway base URL")
 	wait := flag.Duration("wait", 30*time.Second, "Deadline for one input delivery")
 	timeout := flag.Duration("timeout", 2*time.Minute, "Deadline for processing one input delivery")
 	instance := flag.Int("instance", 0, "Optional worker replica index")
@@ -46,10 +47,6 @@ func run(logger *slog.Logger) error {
 	stateFile := flag.String("state-file", "", "Optional runtime state JSON file path")
 	serve := flag.Bool("serve", false, "Keep polling for input deliveries")
 	flag.Parse()
-	baseURL, err := llmproviders.ValidateBaseURL(strings.TrimSpace(*apiURL))
-	if err != nil {
-		return fmt.Errorf("configure OMA gateway: %w", err)
-	}
 	if *wait <= 0 || *timeout <= 0 {
 		return fmt.Errorf("wait and timeout must be positive")
 	}
@@ -106,6 +103,16 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("bind object storage bucket: %w", err)
 	}
+	redisClient, err := redisclient.Open(ctx, cfg.Redis.URL)
+	if err != nil {
+		return fmt.Errorf("open redis client: %w", err)
+	}
+	defer redisClient.Close()
+	tunnelBroker, err := tunnels.NewBroker(ctx, connection, cfg.Tunnel, tunnels.NewPayloadStore(database, objectStore), tunnels.NewRequestBindings(redisClient, cfg.Tunnel.RequestTimeout+cfg.Tunnel.TombstoneTTL))
+	if err != nil {
+		return fmt.Errorf("open tunnel broker: %w", err)
+	}
+	defer tunnelBroker.Close()
 	vaultSecrets, err := secretservice.New(cfg.Vault.MasterKey)
 	if err != nil {
 		return fmt.Errorf("load vault secrets service: %w", err)
@@ -129,9 +136,13 @@ func run(logger *slog.Logger) error {
 	} else {
 		traceExporter = telemetryexport.NewExporter(database, exportQueue)
 	}
+	webToolsClient, err := webtools.Load(cfg.WebTools)
+	if err != nil {
+		return fmt.Errorf("load web tools: %w", err)
+	}
 	spanSink := agentspans.NewSink(cfg.Observability, traceExporter, resolveWorkspaceExternalID(database), logger.With("component", "agent_spans"))
 	defer spanSink.Close(context.Background())
-	worker := harnessworker.New(database, queue, baseURL, logger.With("component", "harness_worker", "pid", os.Getpid())).
+	worker := harnessworker.New(database, queue, logger.With("component", "harness_worker", "pid", os.Getpid())).
 		WithObjectStore(objectStore).
 		WithHistoryCache(historyCache).
 		WithAgentSpans(spanSink).
@@ -140,6 +151,11 @@ func run(logger *slog.Logger) error {
 			Secrets:         vaultSecrets,
 			SessionEventBus: sessionEventBus,
 			Webhooks:        webhookQueue,
+			NATSConn:        connection,
+			Redis:           redisClient,
+			TunnelBroker:    tunnelBroker,
+			TraceExporter:   traceExporter,
+			WebTools:        webToolsClient,
 		})
 	worker.SetStatusTracker(tracker)
 	if *serve {

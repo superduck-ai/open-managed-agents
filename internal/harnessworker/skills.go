@@ -5,10 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
-	"net/url"
+	"errors"
 	"slices"
 	"sync"
 
@@ -20,7 +17,6 @@ import (
 )
 
 const (
-	maxHarnessSkillResponseBytes       = 16 << 20
 	defaultSkillCatalogCacheMaxEntries = 256
 )
 
@@ -112,7 +108,6 @@ func (w *Worker) newSkillExtension() (cloudharness.Extension, error) {
 			}
 			cacheKey := skillCatalogCacheKey(scope.claim, snapshot)
 			claim := scope.claim
-			token := scope.token
 			allowUser := claim.Subagent == nil && claim.Task.Kind == ""
 			return toolskill.Scope{
 				List: func(callCtx context.Context) (skill.CatalogSnapshot, error) {
@@ -122,7 +117,7 @@ func (w *Worker) newSkillExtension() (cloudharness.Extension, error) {
 							Complete: true,
 						}, nil
 					}
-					docs, err := w.fetchHarnessSkillDocuments(callCtx, claim, token, "")
+					docs, err := w.fetchHarnessSkillDocuments(callCtx, claim, "")
 					if err != nil {
 						return skill.CatalogSnapshot{}, err
 					}
@@ -141,7 +136,7 @@ func (w *Worker) newSkillExtension() (cloudharness.Extension, error) {
 					if err != nil {
 						return nil, err
 					}
-					docs, err := w.fetchHarnessSkillDocuments(callCtx, claim, token, directory)
+					docs, err := w.fetchHarnessSkillDocuments(callCtx, claim, directory)
 					if err != nil {
 						return nil, err
 					}
@@ -162,27 +157,11 @@ func (w *Worker) newSkillExtension() (cloudharness.Extension, error) {
 	})
 }
 
-func (w *Worker) fetchHarnessSkillDocuments(ctx context.Context, claim db.HarnessTurnClaim, token string, directory string) ([]codesessions.HarnessSkillDocument, error) {
-	endpoint, err := url.JoinPath(w.apiURL, "v2", "ccr-sessions", claim.CodeSession.ExternalID, "harness", "turns", claim.Lease.Ref.UUID, "skills")
-	if err != nil {
-		return nil, err
+func (w *Worker) fetchHarnessSkillDocuments(ctx context.Context, claim db.HarnessTurnClaim, directory string) ([]codesessions.HarnessSkillDocument, error) {
+	if w.directRuntime == nil {
+		return nil, errors.New("harness direct runtime is not configured")
 	}
-	if directory != "" {
-		endpoint += "?directory=" + url.QueryEscape(directory)
-	}
-	response, err := sendSandboxToolRequest(ctx, w.httpClient(), http.MethodGet, endpoint, token)
-	if err != nil {
-		return nil, err
-	}
-	defer closeHTTPResponseBody(response.Body)
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("harness skill gateway returned HTTP %d", response.StatusCode)
-	}
-	var payload codesessions.HarnessSkillCatalogResponse
-	if err := json.NewDecoder(io.LimitReader(response.Body, maxHarnessSkillResponseBytes)).Decode(&payload); err != nil {
-		return nil, err
-	}
-	return payload.Skills, nil
+	return w.directRuntime.HarnessSkillDocuments(ctx, claim, directory)
 }
 
 func skillInjectionBaseID(claim db.HarnessTurnClaim, inputs []cloudharness.StepInput) string {

@@ -1,6 +1,7 @@
 # Brain 内置 Web 工具
 
 Brain 仅注册 `web_search({query})`、`web_fetch({url})` 并转发到 oma-server。
+在 `cloud_harness` 运行时中，模型工具列表同样暴露 `web_search`、`web_fetch`（`ToolPoolHost`，只读并发安全），由 `oma-harness-worker` 在进程内复用同一套 `webtools.Client` 与父子线程策略执行，正常短结果不创建沙箱，超预算全文通过会话 filestore spill 存储。
 模型调用参数是 OMA 合同；CMA 公开文档仅用于 Agent/Session 配置和权限行为，不能据此宣称模型 input schema 完全一致。
 不额外调用摘要模型，不实现 Messages API 的加密引用、server_tool_use 或 pause_turn。
 

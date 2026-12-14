@@ -69,22 +69,11 @@ if [[ "$BOUND" -eq 1 ]]; then
     echo "Environment initialization is not complete; run just dev-init before starting the Harness Worker." >&2
     exit 1
   fi
-  API_ROUTE="$(bun -e '
-    const binding = await Bun.file(".run/env.json").json();
-    if (typeof binding.name !== "string" || !binding.name) process.exit(1);
-    console.log("oma-" + binding.name + "-api");
-  ')"
-  OMA_API_URL="$(portless get "$API_ROUTE" --no-worktree)"
 else
   if [[ -n "$INSTANCE" && "$INSTANCE" != 1 ]]; then
     echo "Multi-instance oma-harness-worker requires a bound environment (run just dev-init first)" >&2
     exit 1
   fi
-  OMA_API_URL="${OMA_API_URL:-$(bun -e '
-    const cfg = Bun.YAML.parse(await Bun.file(process.env.CONFIG_FILE).text());
-    const address = cfg.server?.addr ?? "127.0.0.1:38080";
-    console.log("http://" + (address.startsWith(":") ? "127.0.0.1" : "") + address);
-  ')}"
 fi
 
 process_cwd() {
@@ -186,7 +175,7 @@ run_worker_loop() {
     sh -c '
       printf "harness worker process started pid=%s\n" "$$"
       exec "$@"
-    ' oma-harness-worker "$WORKER_BINARY" -api-url "$OMA_API_URL" -serve ${extra_args[@]+"${extra_args[@]}"} &
+    ' oma-harness-worker "$WORKER_BINARY" -serve ${extra_args[@]+"${extra_args[@]}"} &
     WORKER_PID=$!
     local status=0
     wait "$WORKER_PID" || status=$?

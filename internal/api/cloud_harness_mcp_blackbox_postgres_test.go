@@ -370,11 +370,12 @@ func newCloudHarnessMCPBlackboxEnv(t *testing.T, fakeLLM *fakeAnthropicServer) *
 		_ = database.DeleteLLMProvider(context.Background(), keyRec.OrganizationUUID.String(), provider.ExternalID)
 	})
 
-	hWorker := harnessworker.New(database, workerQueue, srv.URL, logger).
+	hWorker := harnessworker.New(database, workerQueue, logger).
 		ConfigureDirectRuntime(harnessworker.DirectRuntimeDeps{
 			Config:          cfg,
 			Secrets:         vaultSecrets,
 			SessionEventBus: eventBus,
+			NATSConn:        natsConn,
 		})
 	mWorker := mcpworker.New(database, workerQueue, mcpworker.Options{
 		APIURL:       srv.URL,

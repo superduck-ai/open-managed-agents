@@ -38,6 +38,11 @@ type ContextualTokenMeter interface {
 	MeasureRequest(ctx context.Context, input MeasureInput) (HistoryMeasurement, error)
 }
 
+type ResettableTokenMeter interface {
+	TokenMeter
+	ResetThread(threadID harness.ThreadID)
+}
+
 type HistoryMeasurement struct {
 	TotalTokens            int64
 	MessageTokens          []int64

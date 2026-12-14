@@ -319,8 +319,48 @@ func parseRepeatedQuery(r *http.Request, names ...string) []string {
 	return values
 }
 
-func encodeSessionCursor(session db.Session) string {
-	return encodeCursor(session.CreatedAt, session.UUID)
+type sessionCursorPayload struct {
+	CreatedAt    string `json:"created_at"`
+	UUID         string `json:"uuid"`
+	Direction    string `json:"direction,omitempty"`
+	Order        string `json:"order,omitempty"`
+	CreatedAtGT  string `json:"created_at_gt,omitempty"`
+	CreatedAtGTE string `json:"created_at_gte,omitempty"`
+	CreatedAtLT  string `json:"created_at_lt,omitempty"`
+	CreatedAtLTE string `json:"created_at_lte,omitempty"`
+}
+
+type sessionCursorBinding struct {
+	Order        string
+	CreatedAtGT  *time.Time
+	CreatedAtGTE *time.Time
+	CreatedAtLT  *time.Time
+	CreatedAtLTE *time.Time
+}
+
+func formatOptionalCursorTime(value *time.Time) string {
+	if value == nil {
+		return ""
+	}
+	return value.UTC().Format(time.RFC3339Nano)
+}
+
+func encodeSessionCursor(session db.Session, backward bool, binding sessionCursorBinding) string {
+	direction := "next"
+	if backward {
+		direction = "prev"
+	}
+	data, _ := json.Marshal(sessionCursorPayload{
+		CreatedAt:    session.CreatedAt.UTC().Format(time.RFC3339Nano),
+		UUID:         session.UUID,
+		Direction:    direction,
+		Order:        binding.Order,
+		CreatedAtGT:  formatOptionalCursorTime(binding.CreatedAtGT),
+		CreatedAtGTE: formatOptionalCursorTime(binding.CreatedAtGTE),
+		CreatedAtLT:  formatOptionalCursorTime(binding.CreatedAtLT),
+		CreatedAtLTE: formatOptionalCursorTime(binding.CreatedAtLTE),
+	})
+	return base64.RawURLEncoding.EncodeToString(data)
 }
 
 // The server resolves the event's processing position from its ID.
@@ -343,12 +383,44 @@ func encodeCursor(createdAt time.Time, resourceUUID string) string {
 	return base64.RawURLEncoding.EncodeToString(data)
 }
 
-func decodeSessionCursor(raw string) (*db.SessionPageCursor, error) {
-	createdAt, resourceUUID, err := decodeCursor(raw)
-	if err != nil || createdAt == nil {
-		return nil, err
+func decodeSessionCursor(raw string, binding sessionCursorBinding) (*db.SessionPageCursor, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
 	}
-	return &db.SessionPageCursor{CreatedAt: *createdAt, UUID: resourceUUID}, nil
+	data, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, errors.New("page cursor is invalid")
+	}
+	var payload sessionCursorPayload
+	if err := json.Unmarshal(data, &payload); err != nil || payload.CreatedAt == "" {
+		return nil, errors.New("page cursor is invalid")
+	}
+	if _, err := uuid.Parse(payload.UUID); err != nil {
+		return nil, errors.New("page cursor is invalid")
+	}
+	if payload.Direction != "" && payload.Direction != "next" && payload.Direction != "prev" {
+		return nil, errors.New("page cursor is invalid")
+	}
+	if payload.Order != "" && payload.Order != binding.Order {
+		return nil, errors.New("page cursor order does not match request order")
+	}
+	if payload.Order != "" {
+		if payload.CreatedAtGT != formatOptionalCursorTime(binding.CreatedAtGT) ||
+			payload.CreatedAtGTE != formatOptionalCursorTime(binding.CreatedAtGTE) ||
+			payload.CreatedAtLT != formatOptionalCursorTime(binding.CreatedAtLT) ||
+			payload.CreatedAtLTE != formatOptionalCursorTime(binding.CreatedAtLTE) {
+			return nil, errors.New("page cursor created_at filter does not match request")
+		}
+	}
+	createdAt, err := time.Parse(time.RFC3339Nano, payload.CreatedAt)
+	if err != nil {
+		return nil, errors.New("page cursor is invalid")
+	}
+	return &db.SessionPageCursor{
+		CreatedAt: createdAt.UTC(),
+		UUID:      payload.UUID,
+		Backward:  payload.Direction == "prev",
+	}, nil
 }
 
 func decodeEventCursor(raw, order string) (*db.SessionEventPageCursor, error) {

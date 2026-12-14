@@ -23,6 +23,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence/jsonl"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
@@ -323,8 +324,9 @@ func TestReviewSingleOversizedThreadRespectsDiskBudget(t *testing.T) {
 	diskDir := t.TempDir()
 	const budget = 1024
 	cache := NewConversationCache(HistoryCacheOptions{
-		DiskDir:      diskDir,
-		DiskMaxBytes: budget,
+		DiskDir:         diskDir,
+		DiskMaxBytes:    budget,
+		DiskCompression: jsonl.CompressionNone,
 	})
 	sessionUUID := uuid.NewString()
 	threadID := cloudharness.ThreadID(sessionUUID)
@@ -339,7 +341,7 @@ func TestReviewSingleOversizedThreadRespectsDiskBudget(t *testing.T) {
 
 	var actualDiskBytes int64
 	if err := filepath.WalkDir(diskDir, func(_ string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
+		if walkErr != nil || d.IsDir() || (!strings.HasSuffix(d.Name(), ".jsonl") && !strings.HasSuffix(d.Name(), ".jsonl.zstd")) {
 			return walkErr
 		}
 		info, statErr := d.Info()

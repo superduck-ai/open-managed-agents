@@ -17,12 +17,13 @@ import (
 )
 
 type Options struct {
-	Root       string
-	MaxBytes   int64
-	MaxAge     time.Duration
-	SyncWrites bool
-	LockWrites bool
-	Codec      persistence.MessageCodec
+	Root        string
+	MaxBytes    int64
+	MaxAge      time.Duration
+	SyncWrites  bool
+	LockWrites  bool
+	Compression Compression
+	Codec       persistence.MessageCodec
 }
 
 type ledgerEntry struct {
@@ -32,12 +33,13 @@ type ledgerEntry struct {
 }
 
 type Store struct {
-	root       string
-	maxBytes   int64
-	maxAge     time.Duration
-	syncWrites bool
-	codec      persistence.MessageCodec
-	lock       *dirLock
+	root        string
+	maxBytes    int64
+	maxAge      time.Duration
+	syncWrites  bool
+	compression Compression
+	codec       persistence.MessageCodec
+	lock        *dirLock
 
 	mu         sync.Mutex
 	closed     bool
@@ -50,6 +52,10 @@ var _ persistence.LocalLogStore = (*Store)(nil)
 func New(opts Options) (*Store, error) {
 	if opts.Root == "" {
 		return nil, nil
+	}
+	compression, err := ResolveCompression(opts.Compression)
+	if err != nil {
+		return nil, err
 	}
 	maxBytes := opts.MaxBytes
 	if maxBytes <= 0 {
@@ -75,25 +81,48 @@ func New(opts Options) (*Store, error) {
 		lock = acquired
 	}
 	store := &Store{
-		root:       opts.Root,
-		maxBytes:   maxBytes,
-		maxAge:     maxAge,
-		syncWrites: opts.SyncWrites,
-		codec:      codec,
-		lock:       lock,
-		entries:    make(map[string]ledgerEntry),
+		root:        opts.Root,
+		maxBytes:    maxBytes,
+		maxAge:      maxAge,
+		syncWrites:  opts.SyncWrites,
+		compression: compression,
+		codec:       codec,
+		lock:        lock,
+		entries:     make(map[string]ledgerEntry),
 	}
 	store.scanExisting()
 	return store, nil
 }
 
+func (s *Store) Compression() Compression {
+	if s == nil {
+		return CompressionZstd
+	}
+	return s.compression
+}
+
 func (s *Store) FilePath(threadUUID string) string {
 	encoded := EncodeThreadFilename(threadUUID)
-	return filepath.Join(s.root, bucketForEncoded(encoded), encoded+".jsonl")
+	return filepath.Join(s.root, bucketForEncoded(encoded), encoded+LogSuffix(s.compression))
+}
+
+func (s *Store) oppositeFilePath(threadUUID string) string {
+	encoded := EncodeThreadFilename(threadUUID)
+	return filepath.Join(s.root, bucketForEncoded(encoded), encoded+LogSuffix(oppositeCompression(s.compression)))
+}
+
+func (s *Store) checkOppositeArtifact(threadUUID string) error {
+	oppPath := s.oppositeFilePath(threadUUID)
+	if _, err := os.Stat(oppPath); err == nil {
+		oppSuffix := LogSuffix(oppositeCompression(s.compression))
+		return fmt.Errorf("%w: root configured for compression %q, but thread %q uses %s", persistence.ErrEncodingMismatch, s.compression, threadUUID, oppSuffix)
+	}
+	return nil
 }
 
 func (s *Store) scanExisting() {
 	cutoff := time.Now().Add(-s.maxAge)
+	suffix := LogSuffix(s.compression)
 	_ = filepath.WalkDir(s.root, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return nil
@@ -103,7 +132,7 @@ func (s *Store) scanExisting() {
 			_ = os.Remove(path)
 			return nil
 		}
-		if !strings.HasSuffix(name, ".jsonl") {
+		if !strings.HasSuffix(name, suffix) {
 			return nil
 		}
 		info, statErr := entry.Info()
@@ -114,7 +143,7 @@ func (s *Store) scanExisting() {
 			_ = os.Remove(path)
 			return nil
 		}
-		encoded := strings.TrimSuffix(name, ".jsonl")
+		encoded := strings.TrimSuffix(name, suffix)
 		threadUUID, ok := DecodeThreadFilename(encoded)
 		if !ok {
 			return nil
@@ -139,7 +168,17 @@ func (s *Store) Load(sessionUUID, threadUUID string) (*persistence.ThreadEntry, 
 	if s.isClosed() {
 		return nil, persistence.ErrHandleClosed
 	}
+	if err := s.checkOppositeArtifact(threadUUID); err != nil {
+		return nil, err
+	}
 	path := s.FilePath(threadUUID)
+	if s.compression == CompressionZstd {
+		return s.loadZstd(sessionUUID, threadUUID, path)
+	}
+	return s.loadPlain(sessionUUID, threadUUID, path)
+}
+
+func (s *Store) loadPlain(sessionUUID, threadUUID, path string) (*persistence.ThreadEntry, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -174,12 +213,79 @@ func (s *Store) Load(sessionUUID, threadUUID string) (*persistence.ThreadEntry, 
 	return entry, nil
 }
 
+func (s *Store) loadZstd(sessionUUID, threadUUID, path string) (*persistence.ThreadEntry, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, persistence.ErrNotFound
+		}
+		return nil, err
+	}
+	entry, committedEnd, recovered, readErr := readZstdDiskEntry(data, s.codec, sessionUUID, threadUUID, path)
+	if readErr != nil {
+		if errors.Is(readErr, persistence.ErrFormatUnsupported) {
+			return nil, readErr
+		}
+		s.Delete(threadUUID)
+		return nil, readErr
+	}
+	if committedEnd < len(data) {
+		if repairedSize, repairErr := s.repairZstdTail(path, int64(committedEnd), recovered); repairErr == nil {
+			s.recordSize(threadUUID, path, repairedSize)
+		} else {
+			s.Delete(threadUUID)
+		}
+		return entry, nil
+	}
+	s.recordSize(threadUUID, path, int64(len(data)))
+	return entry, nil
+}
+
+func (s *Store) repairZstdTail(path string, committedEnd int64, recovered []persistence.SequencedMessage) (int64, error) {
+	if err := os.Truncate(path, committedEnd); err != nil {
+		return 0, err
+	}
+	if len(recovered) == 0 {
+		return committedEnd, nil
+	}
+	var batch bytes.Buffer
+	for _, msg := range recovered {
+		line, err := encodeDiskRecord(s.codec, msg)
+		if err != nil {
+			return 0, err
+		}
+		batch.Write(line)
+	}
+	frame, err := CompressZstdFrame(batch.Bytes())
+	if err != nil {
+		return 0, err
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	n, writeErr := file.Write(frame)
+	var syncErr error
+	if writeErr == nil && s.syncWrites {
+		syncErr = file.Sync()
+	}
+	closeErr := file.Close()
+	if writeErr != nil || syncErr != nil || closeErr != nil {
+		_ = os.Truncate(path, committedEnd)
+		return 0, firstErr(writeErr, syncErr, closeErr)
+	}
+	return committedEnd + int64(n), nil
+}
+
 func (s *Store) Stat(threadUUID string) (persistence.Snapshot, error) {
 	if s == nil {
 		return persistence.Snapshot{}, persistence.ErrNotFound
 	}
 	if s.isClosed() {
 		return persistence.Snapshot{}, persistence.ErrHandleClosed
+	}
+	if err := s.checkOppositeArtifact(threadUUID); err != nil {
+		return persistence.Snapshot{}, err
 	}
 	path := s.FilePath(threadUUID)
 	return s.statPath(path, threadUUID)
@@ -198,7 +304,16 @@ func (s *Store) statPath(path, threadUUID string) (persistence.Snapshot, error) 
 	if err != nil {
 		return persistence.Snapshot{}, err
 	}
-	header, _, err := readHeaderLine(bufio.NewReaderSize(file, 8<<10), threadUUID, path)
+	var header diskHeaderLine
+	if s.compression == CompressionZstd {
+		frame, frameErr := readFirstZstdFrameFromFile(file, threadUUID, path)
+		if frameErr != nil {
+			return persistence.Snapshot{}, frameErr
+		}
+		header, err = readZstdHeaderLine(frame, threadUUID, path)
+	} else {
+		header, _, err = readHeaderLine(bufio.NewReaderSize(file, 8<<10), threadUUID, path)
+	}
 	if err != nil {
 		return persistence.Snapshot{}, err
 	}
@@ -220,16 +335,24 @@ func (s *Store) List() ([]persistence.Snapshot, error) {
 	if s.isClosed() {
 		return nil, persistence.ErrHandleClosed
 	}
+	suffix := LogSuffix(s.compression)
+	oppSuffix := LogSuffix(oppositeCompression(s.compression))
 	var snapshots []persistence.Snapshot
 	err := filepath.WalkDir(s.root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil || entry.IsDir() {
 			return nil
 		}
 		name := entry.Name()
-		if !strings.HasSuffix(name, ".jsonl") || strings.Contains(name, ".tmp.") {
+		if strings.Contains(name, ".tmp.") {
 			return nil
 		}
-		encoded := strings.TrimSuffix(name, ".jsonl")
+		if strings.HasSuffix(name, oppSuffix) {
+			return fmt.Errorf("%w: root configured for compression %q, found %s artifact %s", persistence.ErrEncodingMismatch, s.compression, oppSuffix, name)
+		}
+		if !strings.HasSuffix(name, suffix) {
+			return nil
+		}
+		encoded := strings.TrimSuffix(name, suffix)
 		threadUUID, ok := DecodeThreadFilename(encoded)
 		if !ok {
 			return nil
@@ -251,18 +374,27 @@ func (s *Store) Rewrite(entry *persistence.ThreadEntry) error {
 	if s.isClosed() {
 		return persistence.ErrHandleClosed
 	}
+	if err := s.checkOppositeArtifact(entry.ThreadUUID); err != nil {
+		return err
+	}
 	path := s.FilePath(entry.ThreadUUID)
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	encoded := EncodeThreadFilename(entry.ThreadUUID)
-	tmp, err := os.CreateTemp(dir, encoded+".jsonl.tmp.*")
+	tmp, err := os.CreateTemp(dir, encoded+LogSuffix(s.compression)+".tmp.*")
 	if err != nil {
 		return err
 	}
 	tmpPath := tmp.Name()
-	written, writeErr := writeFullDiskEntry(tmp, s.codec, entry)
+	var written int64
+	var writeErr error
+	if s.compression == CompressionZstd {
+		written, writeErr = writeFullZstdDiskEntry(tmp, s.codec, entry)
+	} else {
+		written, writeErr = writeFullDiskEntry(tmp, s.codec, entry)
+	}
 	var syncErr error
 	if writeErr == nil && s.syncWrites {
 		syncErr = tmp.Sync()
@@ -296,6 +428,9 @@ func (s *Store) Append(entry *persistence.ThreadEntry, delta []persistence.Seque
 	if s.isClosed() {
 		return persistence.ErrHandleClosed
 	}
+	if err := s.checkOppositeArtifact(entry.ThreadUUID); err != nil {
+		return err
+	}
 	path := s.FilePath(entry.ThreadUUID)
 	info, err := os.Stat(path)
 	if err != nil {
@@ -315,7 +450,15 @@ func (s *Store) Append(entry *persistence.ThreadEntry, delta []persistence.Seque
 		}
 		buf.Write(line)
 	}
-	if s.maxBytes > 0 && info.Size()+int64(buf.Len()) > s.maxBytes {
+	payload := buf.Bytes()
+	if s.compression == CompressionZstd {
+		frame, compErr := CompressZstdFrame(payload)
+		if compErr != nil {
+			return compErr
+		}
+		payload = frame
+	}
+	if s.maxBytes > 0 && info.Size()+int64(len(payload)) > s.maxBytes {
 		s.Delete(entry.ThreadUUID)
 		return nil
 	}
@@ -323,7 +466,7 @@ func (s *Store) Append(entry *persistence.ThreadEntry, delta []persistence.Seque
 	if err != nil {
 		return s.Rewrite(entry)
 	}
-	n, writeErr := file.Write(buf.Bytes())
+	n, writeErr := file.Write(payload)
 	var syncErr error
 	if writeErr == nil && s.syncWrites {
 		syncErr = file.Sync()

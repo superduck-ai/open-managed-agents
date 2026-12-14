@@ -20,17 +20,22 @@ func HarnessUserBlocks(blocks []sessioncontract.HarnessUserContentBlock) []cloud
 	converted := make([]cloudharness.UserContentBlock, len(blocks))
 	for i, block := range blocks {
 		converted[i] = cloudharness.UserContentBlock{
-			Type:             block.Type,
-			Text:             block.Text,
-			SourceType:       block.SourceType,
-			MediaType:        block.MediaType,
-			Data:             block.Data,
-			FileID:           block.FileID,
-			URL:              block.URL,
-			AttachmentSHA256: block.AttachmentSHA256,
-			SizeBytes:        block.SizeBytes,
-			Width:            block.Width,
-			Height:           block.Height,
+			Type:              block.Type,
+			Text:              block.Text,
+			SourceType:        block.SourceType,
+			MediaType:         block.MediaType,
+			Data:              block.Data,
+			FileID:            block.FileID,
+			URL:               block.URL,
+			Title:             block.Title,
+			Context:           block.Context,
+			AttachmentFileID:  block.AttachmentFileID,
+			SandboxPath:       block.SandboxPath,
+			UnavailableReason: block.UnavailableReason,
+			AttachmentSHA256:  block.AttachmentSHA256,
+			SizeBytes:         block.SizeBytes,
+			Width:             block.Width,
+			Height:            block.Height,
 		}
 	}
 	return converted
@@ -652,6 +657,18 @@ func (s *Service) publishHarnessTurn(ctx context.Context, turn db.HarnessTurn, m
 		message, err = s.eventPayloads.RestoreHarnessTurn(ctx, turn)
 		if err != nil {
 			return err
+		}
+	}
+	if preparedBlocks, changed, err := s.PrepareHarnessTurnDocuments(ctx, turn.Ref, message.EventExternalID, message.Blocks); err != nil {
+		return err
+	} else if changed {
+		message.Blocks = preparedBlocks
+		message.PayloadBlobUUID = nil
+		message.LegacyEvent = nil
+		if s.db != nil {
+			if err := s.db.UpdateHarnessTurnInputMessage(ctx, turn.Ref, message); err != nil {
+				return err
+			}
 		}
 	}
 	ref := turn.Ref

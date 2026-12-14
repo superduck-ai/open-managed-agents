@@ -41,14 +41,18 @@ func newMessageImageHTTPClient() *http.Client {
 }
 
 func (s *Service) downloadMessageImage(ctx context.Context, source string) (io.ReadCloser, string, error) {
-	return downloadMessageImageWithClient(ctx, s.attachmentHTTP, s.attachmentMaxBytes, source)
+	return downloadMessageMediaWithClient(ctx, s.attachmentHTTP, s.attachmentMaxBytes, messagemedia.BlockImage, source)
+}
+
+func (s *Service) downloadMessageDocument(ctx context.Context, source string) (io.ReadCloser, string, error) {
+	return downloadMessageMediaWithClient(ctx, s.attachmentHTTP, s.attachmentMaxBytes, messagemedia.BlockDocument, source)
 }
 
 func DownloadMessageImage(ctx context.Context, client *http.Client, maxBytes int64, source string) ([]byte, string, error) {
 	if client == nil {
 		client = newMessageImageHTTPClient()
 	}
-	body, mediaType, err := downloadMessageImageWithClient(ctx, client, maxBytes, source)
+	body, mediaType, err := downloadMessageMediaWithClient(ctx, client, maxBytes, messagemedia.BlockImage, source)
 	if err != nil {
 		return nil, "", err
 	}
@@ -63,7 +67,10 @@ func DownloadMessageImage(ctx context.Context, client *http.Client, maxBytes int
 	return data, mediaType, nil
 }
 
-func downloadMessageImageWithClient(ctx context.Context, client *http.Client, maxBytes int64, source string) (io.ReadCloser, string, error) {
+func downloadMessageMediaWithClient(ctx context.Context, client *http.Client, maxBytes int64, blockType, source string) (io.ReadCloser, string, error) {
+	if client == nil {
+		client = newMessageImageHTTPClient()
+	}
 	target, err := url.Parse(source)
 	if err != nil || !messageImageURLAllowed(target) {
 		return nil, "", errMessageImageRejected
@@ -72,7 +79,11 @@ func downloadMessageImageWithClient(ctx context.Context, client *http.Client, ma
 	if err != nil {
 		return nil, "", errMessageImageRejected
 	}
-	request.Header.Set("Accept", "image/png, image/jpeg, image/webp, image/gif")
+	if blockType == messagemedia.BlockDocument {
+		request.Header.Set("Accept", "application/pdf, text/plain")
+	} else {
+		request.Header.Set("Accept", "image/png, image/jpeg, image/webp, image/gif")
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		if failure, ok := errors.AsType[*url.Error](err); ok {
@@ -81,7 +92,7 @@ func downloadMessageImageWithClient(ctx context.Context, client *http.Client, ma
 		if failure, ok := errors.AsType[*upstreamProxyTargetError](err); ok && failure.status < 500 {
 			return nil, "", errMessageImageRejected
 		}
-		return nil, "", fmt.Errorf("download message image: %w", err)
+		return nil, "", fmt.Errorf("download message %s: %w", blockType, err)
 	}
 	accepted := false
 	defer func() {
@@ -90,7 +101,7 @@ func downloadMessageImageWithClient(ctx context.Context, client *http.Client, ma
 		}
 	}()
 	if response.StatusCode == http.StatusRequestTimeout || response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
-		return nil, "", fmt.Errorf("download message image: HTTP %d", response.StatusCode)
+		return nil, "", fmt.Errorf("download message %s: HTTP %d", blockType, response.StatusCode)
 	}
 	if response.StatusCode != http.StatusOK || (maxBytes > 0 && response.ContentLength > maxBytes) {
 		return nil, "", errMessageImageRejected
@@ -105,10 +116,10 @@ func downloadMessageImageWithClient(ctx context.Context, client *http.Client, ma
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			return nil, "", errMessageImageRejected
 		}
-		return nil, "", fmt.Errorf("read message image: %w", err)
+		return nil, "", fmt.Errorf("read message %s: %w", blockType, err)
 	}
-	mediaType := http.DetectContentType(head)
-	if !messagemedia.SupportedMediaType(messagemedia.BlockImage, mediaType) {
+	mediaType := detectedBaseMediaType(http.DetectContentType(head))
+	if !messagemedia.SupportedMediaType(blockType, mediaType) {
 		return nil, "", errMessageImageRejected
 	}
 	if declared := response.Header.Get("Content-Type"); declared != "" {
@@ -122,4 +133,12 @@ func downloadMessageImageWithClient(ctx context.Context, client *http.Client, ma
 		io.Reader
 		io.Closer
 	}{reader, response.Body}, mediaType, nil
+}
+
+func detectedBaseMediaType(detected string) string {
+	mediaType, _, err := mime.ParseMediaType(detected)
+	if err != nil {
+		return detected
+	}
+	return mediaType
 }

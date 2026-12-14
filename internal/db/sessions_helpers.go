@@ -228,9 +228,13 @@ func sessionEventWriteParameters(event SessionEvent) sessionEventWriteParams {
 }
 
 func sessionPageParameters(params ListSessionsPageParams) sessionPageMapperParams {
+	descending := params.Order != "asc"
+	if params.Cursor != nil && params.Cursor.Backward {
+		descending = !descending
+	}
 	return sessionPageMapperParams{
 		WorkspaceUUID: params.WorkspaceUUID, FetchLimit: params.Limit + 1,
-		Cursor: params.Cursor, Descending: params.Order != "asc", IncludeArchived: params.IncludeArchived,
+		Cursor: params.Cursor, Descending: descending, IncludeArchived: params.IncludeArchived,
 		AgentExternalID: params.AgentExternalID, AgentVersion: params.AgentVersion,
 		DeploymentID: params.DeploymentID, MemoryStoreID: params.MemoryStoreID, Statuses: params.Statuses,
 		CreatedAtGT: params.CreatedAtGT, CreatedAtGTE: params.CreatedAtGTE,

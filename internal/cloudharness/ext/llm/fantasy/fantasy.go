@@ -166,7 +166,7 @@ func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) 
 	if err != nil {
 		return harness.ModelCompleted{}, err
 	}
-	if len(history) == 0 && m.runtimeReminder == "" {
+	if len(prompt) == 0 || (len(history) == 0 && m.runtimeReminder == "") {
 		return harness.ModelCompleted{}, &fantasysdk.Error{Title: "invalid argument", Message: "prompt can't be empty when there are no messages"}
 	}
 	switch prompt[len(prompt)-1].Role {
@@ -465,6 +465,8 @@ func fantasyMessages(message harness.Message) ([]fantasysdk.Message, error) {
 		return []fantasysdk.Message{{Role: fantasysdk.MessageRoleAssistant, Content: parts}}, nil
 	case harness.ToolResult:
 		return fantasyToolResultMessages(value)
+	case harness.RequestHeader, harness.UnknownMessage:
+		return nil, nil
 	default:
 		return nil, fmt.Errorf("unsupported conversation message %T", message)
 	}
@@ -503,12 +505,70 @@ func fantasyUserMessage(value harness.UserMessage) (fantasysdk.Message, error) {
 				MediaType: block.MediaType,
 				Data:      decoded,
 			})
+		case "document":
+			parts = append(parts, fantasyDocumentPart(block))
 		}
 	}
 	if len(parts) == 0 {
 		parts = append(parts, fantasysdk.TextPart{Text: value.Text})
 	}
 	return fantasysdk.Message{Role: fantasysdk.MessageRoleUser, Content: parts}, nil
+}
+
+type inlineDocumentPayload struct {
+	Type    string `json:"type"`
+	Title   string `json:"title,omitempty"`
+	Context string `json:"context,omitempty"`
+	Content string `json:"content"`
+}
+
+func fantasyDocumentPart(block harness.UserContentBlock) fantasysdk.MessagePart {
+	if block.UnavailableReason != "" {
+		return fantasysdk.TextPart{Text: fmt.Sprintf("[The user attached a document that is unavailable: %s.]", block.UnavailableReason)}
+	}
+	if block.MediaType == "text/plain" && block.Data != "" {
+		encoded, err := json.Marshal(inlineDocumentPayload{
+			Type:    "document",
+			Title:   block.Title,
+			Context: block.Context,
+			Content: block.Data,
+		})
+		if err == nil {
+			return fantasysdk.TextPart{Text: string(encoded)}
+		}
+		return fantasysdk.TextPart{Text: block.Data}
+	}
+	if block.SandboxPath != "" {
+		meta := make([]string, 0, 4)
+		if block.MediaType != "" {
+			meta = append(meta, fmt.Sprintf("media_type: %s", block.MediaType))
+		}
+		if block.Title != "" {
+			meta = append(meta, fmt.Sprintf("title: %q", block.Title))
+		}
+		if block.Context != "" {
+			meta = append(meta, fmt.Sprintf("context: %q", block.Context))
+		}
+		if block.SizeBytes > 0 {
+			meta = append(meta, fmt.Sprintf("size: %d bytes", block.SizeBytes))
+		}
+		header := "Attached document"
+		if len(meta) > 0 {
+			header = fmt.Sprintf("Attached document (%s)", joinComma(meta))
+		}
+		return fantasysdk.TextPart{
+			Text: fmt.Sprintf("[%s is saved at %s. Use sandbox tools (such as Read or Bash with pypdf/pdftotext) to inspect its contents.]", header, block.SandboxPath),
+		}
+	}
+	return fantasysdk.TextPart{Text: "[The user attached a document that is unavailable.]"}
+}
+
+func joinComma(items []string) string {
+	out := items[0]
+	for _, item := range items[1:] {
+		out += ", " + item
+	}
+	return out
 }
 
 func fantasyToolResultMessages(value harness.ToolResult) ([]fantasysdk.Message, error) {

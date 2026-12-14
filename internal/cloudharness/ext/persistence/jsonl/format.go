@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"hash/crc32"
 	"io"
 	"strconv"
 	"strings"
@@ -16,7 +15,7 @@ import (
 )
 
 const (
-	SchemaVersion   = 2
+	SchemaVersion   = 3
 	DefaultMaxBytes = 2 << 30
 	DefaultMaxAge   = 72 * time.Hour
 	MaxLineBytes    = 16 << 20
@@ -32,10 +31,10 @@ type diskHeaderLine struct {
 }
 
 type diskRecordLine struct {
-	Seq int64           `json:"seq"`
-	ID  string          `json:"id"`
-	CRC uint32          `json:"crc"`
-	Raw json.RawMessage `json:"raw"`
+	Seq  int64           `json:"seq"`
+	ID   string          `json:"id"`
+	Time int64           `json:"time"`
+	Raw  json.RawMessage `json:"raw"`
 }
 
 func EncodeThreadFilename(threadUUID string) string {
@@ -125,6 +124,21 @@ func readHeaderLine(reader *bufio.Reader, threadUUID, path string) (diskHeaderLi
 	return header, int64(len(headerBytes)), nil
 }
 
+func newThreadEntryFromHeader(codec persistence.MessageCodec, sessionUUID, threadUUID string, header diskHeaderLine) *persistence.ThreadEntry {
+	var summaryDigest string
+	if header.SummarySeq > 0 {
+		summaryDigest = codec.SummaryDigest(header.Summary)
+	}
+	return &persistence.ThreadEntry{
+		SessionUUID:   sessionUUID,
+		ThreadUUID:    threadUUID,
+		SummarySeq:    header.SummarySeq,
+		SummaryText:   header.Summary,
+		SummaryDigest: summaryDigest,
+		MaxSeq:        header.SummarySeq,
+	}
+}
+
 func readDiskEntry(r io.Reader, codec persistence.MessageCodec, sessionUUID, threadUUID, path string) (*persistence.ThreadEntry, int64, int64, error) {
 	reader := bufio.NewReaderSize(r, 64<<10)
 	header, headerLen, err := readHeaderLine(reader, threadUUID, path)
@@ -138,18 +152,7 @@ func readDiskEntry(r io.Reader, codec persistence.MessageCodec, sessionUUID, thr
 			Reason:   "header session/thread identity mismatch",
 		}
 	}
-	var summaryDigest string
-	if header.SummarySeq > 0 {
-		summaryDigest = codec.SummaryDigest(header.Summary)
-	}
-	entry := &persistence.ThreadEntry{
-		SessionUUID:   sessionUUID,
-		ThreadUUID:    threadUUID,
-		SummarySeq:    header.SummarySeq,
-		SummaryText:   header.Summary,
-		SummaryDigest: summaryDigest,
-		MaxSeq:        header.SummarySeq,
-	}
+	entry := newThreadEntryFromHeader(codec, sessionUUID, threadUUID, header)
 	validOffset := headerLen
 	totalOffset := validOffset
 	expectedSeq := header.SummarySeq + 1
@@ -198,18 +201,15 @@ func readBoundedLine(reader *bufio.Reader) ([]byte, bool, error) {
 }
 
 func parseDiskRecord(codec persistence.MessageCodec, line []byte, expectedSeq int64) (persistence.SequencedMessage, bool) {
-	seq, id, crc, rawBytes, ok := scanCanonicalDiskRecord(line)
+	seq, id, timeMs, rawBytes, ok := scanCanonicalDiskRecord(line)
 	if !ok {
 		var rec diskRecordLine
 		if json.Unmarshal(line, &rec) != nil {
 			return persistence.SequencedMessage{}, false
 		}
-		seq, id, crc, rawBytes = rec.Seq, rec.ID, rec.CRC, bytes.TrimSpace(rec.Raw)
+		seq, id, timeMs, rawBytes = rec.Seq, rec.ID, rec.Time, bytes.TrimSpace(rec.Raw)
 	}
-	if seq != expectedSeq || id == "" || len(rawBytes) == 0 {
-		return persistence.SequencedMessage{}, false
-	}
-	if RecordChecksum(seq, id, rawBytes) != crc {
+	if seq != expectedSeq || id == "" || timeMs < 0 || len(rawBytes) == 0 {
 		return persistence.SequencedMessage{}, false
 	}
 	msg, err := codec.DecodeMessage(rawBytes)
@@ -219,49 +219,48 @@ func parseDiskRecord(codec persistence.MessageCodec, line []byte, expectedSeq in
 	return persistence.SequencedMessage{
 		Seq:     seq,
 		ID:      id,
+		TimeMs:  timeMs,
 		RawData: string(rawBytes),
 		Message: msg,
 	}, true
 }
 
-func scanCanonicalDiskRecord(line []byte) (int64, string, uint32, []byte, bool) {
+func scanCanonicalDiskRecord(line []byte) (int64, string, int64, []byte, bool) {
 	trimmed := bytes.TrimRight(line, "\r\n")
-	if len(trimmed) < 24 || !bytes.HasPrefix(trimmed, []byte(`{"seq":`)) || trimmed[len(trimmed)-1] != '}' {
+	if len(trimmed) < 28 || !bytes.HasPrefix(trimmed, []byte(`{"seq":`)) || trimmed[len(trimmed)-1] != '}' {
 		return 0, "", 0, nil, false
 	}
 	rest := trimmed[len(`{"seq":`):]
-	commaIdx := bytes.IndexByte(rest, ',')
-	if commaIdx <= 0 {
+	seq, rest, ok := consumeJSONInt64Field(rest, `,"id":`)
+	if !ok {
 		return 0, "", 0, nil, false
 	}
-	seq, err := strconv.ParseInt(string(rest[:commaIdx]), 10, 64)
-	if err != nil {
-		return 0, "", 0, nil, false
-	}
-	rest = rest[commaIdx:]
-	if !bytes.HasPrefix(rest, []byte(`,"id":`)) {
-		return 0, "", 0, nil, false
-	}
-	rest = rest[len(`,"id":`):]
 	id, afterID, ok := consumeJSONString(rest)
-	if !ok || !bytes.HasPrefix(afterID, []byte(`,"crc":`)) {
+	if !ok || !bytes.HasPrefix(afterID, []byte(`,"time":`)) {
 		return 0, "", 0, nil, false
 	}
-	rest = afterID[len(`,"crc":`):]
-	crcComma := bytes.IndexByte(rest, ',')
-	if crcComma <= 0 {
+	timeMs, rest, ok := consumeJSONInt64Field(afterID[len(`,"time":`):], `,"raw":`)
+	if !ok {
 		return 0, "", 0, nil, false
 	}
-	crc64, err := strconv.ParseUint(string(rest[:crcComma]), 10, 32)
+	rawBytes := rest[:len(rest)-1]
+	return seq, id, timeMs, rawBytes, len(rawBytes) > 0
+}
+
+func consumeJSONInt64Field(b []byte, nextPrefix string) (int64, []byte, bool) {
+	commaIdx := bytes.IndexByte(b, ',')
+	if commaIdx <= 0 {
+		return 0, nil, false
+	}
+	val, err := strconv.ParseInt(string(b[:commaIdx]), 10, 64)
 	if err != nil {
-		return 0, "", 0, nil, false
+		return 0, nil, false
 	}
-	rest = rest[crcComma:]
-	if !bytes.HasPrefix(rest, []byte(`,"raw":`)) {
-		return 0, "", 0, nil, false
+	rest := b[commaIdx:]
+	if !bytes.HasPrefix(rest, []byte(nextPrefix)) {
+		return 0, nil, false
 	}
-	rawBytes := rest[len(`,"raw":`) : len(rest)-1]
-	return seq, id, uint32(crc64), rawBytes, len(rawBytes) > 0
+	return val, rest[len(nextPrefix):], true
 }
 
 func consumeJSONString(b []byte) (string, []byte, bool) {
@@ -291,17 +290,6 @@ func consumeJSONString(b []byte) (string, []byte, bool) {
 		}
 	}
 	return "", nil, false
-}
-
-func RecordChecksum(seq int64, id string, raw []byte) uint32 {
-	var numBuf [24]byte
-	h := crc32.NewIEEE()
-	_, _ = h.Write(strconv.AppendInt(numBuf[:0], seq, 10))
-	_, _ = h.Write([]byte{'|'})
-	_, _ = io.WriteString(h, id)
-	_, _ = h.Write([]byte{'|'})
-	_, _ = h.Write(raw)
-	return h.Sum32()
 }
 
 func singleLineRawJSON(raw string) ([]byte, error) {
@@ -334,16 +322,16 @@ func encodeDiskRecord(codec persistence.MessageCodec, msg persistence.SequencedM
 	if err != nil {
 		return nil, err
 	}
-	crc := RecordChecksum(msg.Seq, msg.ID, rawBytes)
+	timeMs := max(int64(0), msg.TimeMs)
 	var buf bytes.Buffer
-	buf.Grow(len(rawBytes) + len(idJSON) + 48)
+	buf.Grow(len(rawBytes) + len(idJSON) + 56)
 	buf.WriteString(`{"seq":`)
 	var numBuf [24]byte
 	buf.Write(strconv.AppendInt(numBuf[:0], msg.Seq, 10))
 	buf.WriteString(`,"id":`)
 	buf.Write(idJSON)
-	buf.WriteString(`,"crc":`)
-	buf.Write(strconv.AppendUint(numBuf[:0], uint64(crc), 10))
+	buf.WriteString(`,"time":`)
+	buf.Write(strconv.AppendInt(numBuf[:0], timeMs, 10))
 	buf.WriteString(`,"raw":`)
 	buf.Write(rawBytes)
 	buf.WriteString("}\n")

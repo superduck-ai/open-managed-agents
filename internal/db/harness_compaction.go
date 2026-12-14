@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -52,10 +53,46 @@ func loadHarnessOriginalUserPrompt(ctx context.Context, executor yourbatis.Execu
 		return "", err
 	}
 	user, ok := message.(harness.UserMessage)
-	if !ok || user.Text == "" {
+	if !ok {
 		return "", ErrInvalidState
 	}
-	return user.Text, nil
+	if user.Text != "" {
+		return user.Text, nil
+	}
+	if len(user.Blocks) == 0 {
+		return "", ErrInvalidState
+	}
+	return summarizeHarnessUserBlocks(user.Blocks), nil
+}
+
+func summarizeHarnessUserBlocks(blocks []harness.UserContentBlock) string {
+	var parts []string
+	for _, block := range blocks {
+		switch block.Type {
+		case "text":
+			if block.Text != "" {
+				parts = append(parts, block.Text)
+			}
+		case "document":
+			label := "document"
+			if block.Title != "" {
+				label = "document (" + block.Title + ")"
+			}
+			if block.SandboxPath != "" {
+				parts = append(parts, "[Attached "+label+" at "+block.SandboxPath+"]")
+			} else if block.MediaType == "text/plain" && block.Data != "" {
+				parts = append(parts, block.Data)
+			} else {
+				parts = append(parts, "[Attached "+label+"]")
+			}
+		case "image":
+			parts = append(parts, "[Attached image]")
+		}
+	}
+	if len(parts) == 0 {
+		return "[Attached media]"
+	}
+	return strings.Join(parts, "\n")
 }
 
 func appendToolBatchResultsTx(ctx context.Context, executor yourbatis.Executor, key harnessThreadKey, turnUUID string, batch []harnessToolRow) error {

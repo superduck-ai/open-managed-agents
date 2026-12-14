@@ -269,4 +269,21 @@ func TestComputePrefixDigestStabilityAndSensitivity(t *testing.T) {
 	if dHist := llm.ComputePrefixDigest("sys", tools, changedHistory); dHist == d1 {
 		t.Fatal("expected history change to alter digest")
 	}
+
+	withHeader := append([]harness.Message{
+		harness.RequestHeader{
+			Reason: harness.RequestHeaderReasonInitial,
+			Digest: "abc",
+			Config: harness.RequestModelConfig{Model: "m1"},
+			System: "sys",
+			Tools:  tools,
+		},
+		harness.UnknownMessage{
+			Kind: "future_annotation",
+			Raw:  json.RawMessage(`{"kind":"future_annotation","ignorable":true}`),
+		},
+	}, prefix...)
+	if dWithHeader := llm.ComputePrefixDigest("sys", tools, withHeader); dWithHeader != d1 {
+		t.Fatalf("expected RequestHeader and UnknownMessage not to alter prefix digest: %s vs %s", d1, dWithHeader)
+	}
 }

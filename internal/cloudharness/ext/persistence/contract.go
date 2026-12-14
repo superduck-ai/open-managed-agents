@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -22,6 +23,7 @@ type Watermark struct {
 type SequencedMessage struct {
 	Seq     int64
 	ID      string
+	TimeMs  int64
 	RawData string
 	Message harness.Message
 }
@@ -103,16 +105,19 @@ type LocalLogStore interface {
 
 type storedMessageData struct {
 	Kind            string                     `json:"kind"`
+	Ignorable       bool                       `json:"ignorable,omitempty"`
 	Text            string                     `json:"text,omitempty"`
 	Blocks          []harness.UserContentBlock `json:"blocks,omitempty"`
 	AssistantBlocks []harness.AssistantBlock   `json:"assistant_blocks,omitempty"`
 	Reasoning       []harness.ReasoningBlock   `json:"reasoning,omitempty"`
+	Interrupted     bool                       `json:"interrupted,omitempty"`
 	Source          *harness.UserMessageSource `json:"source,omitempty"`
 	Call            harness.ToolCall           `json:"call,omitzero"`
 	Calls           []harness.ToolCall         `json:"calls,omitempty"`
 	CallID          harness.ToolCallID         `json:"call_id,omitempty"`
 	Media           []harness.ToolMedia        `json:"media,omitempty"`
 	Failed          bool                       `json:"failed,omitempty"`
+	RequestHeader   *harness.RequestHeader     `json:"request_header,omitempty"`
 }
 
 type JSONMessageCodec struct{}
@@ -124,12 +129,23 @@ func (JSONMessageCodec) EncodeMessage(msg harness.Message) (string, error) {
 		data = storedMessageData{Kind: "user", Text: value.Text, Blocks: value.Blocks, Source: value.Source}
 	case harness.AssistantMessage:
 		if len(value.Blocks) > 0 {
-			data = storedMessageData{Kind: "assistant", AssistantBlocks: value.Blocks}
+			data = storedMessageData{Kind: "assistant", AssistantBlocks: value.Blocks, Interrupted: value.Interrupted}
 		} else {
-			data = storedMessageData{Kind: "assistant", Text: value.Text, Reasoning: value.Reasoning, Calls: value.Calls}
+			data = storedMessageData{Kind: "assistant", Text: value.Text, Reasoning: value.Reasoning, Calls: value.Calls, Interrupted: value.Interrupted}
 		}
 	case harness.ToolResult:
 		data = storedMessageData{Kind: "tool_result", CallID: value.CallID, Text: value.Text, Media: value.Media, Failed: value.Failed}
+	case harness.RequestHeader:
+		copied := value
+		data = storedMessageData{Kind: "request_header", Ignorable: true, RequestHeader: &copied}
+	case harness.UnknownMessage:
+		if len(value.Raw) > 0 {
+			return string(value.Raw), nil
+		}
+		if value.Kind == "" {
+			return "", fmt.Errorf("stored harness unknown message missing kind and raw payload")
+		}
+		data = storedMessageData{Kind: value.Kind, Ignorable: true}
 	default:
 		return "", fmt.Errorf("unsupported harness conversation message %T", msg)
 	}
@@ -147,16 +163,29 @@ func (JSONMessageCodec) DecodeMessage(raw []byte) (harness.Message, error) {
 		return harness.UserMessage{Text: data.Text, Blocks: data.Blocks, Source: data.Source}, nil
 	case "assistant":
 		if len(data.AssistantBlocks) > 0 {
-			return harness.NewAssistantMessage(data.AssistantBlocks), nil
+			msg := harness.NewAssistantMessage(data.AssistantBlocks)
+			msg.Interrupted = data.Interrupted
+			return msg, nil
 		}
 		calls := data.Calls
 		if len(calls) == 0 && data.Call != (harness.ToolCall{}) {
 			calls = []harness.ToolCall{data.Call}
 		}
-		return harness.AssistantMessage{Text: data.Text, Reasoning: data.Reasoning, Calls: calls}, nil
+		return harness.AssistantMessage{Text: data.Text, Reasoning: data.Reasoning, Calls: calls, Interrupted: data.Interrupted}, nil
 	case "tool_result":
 		return harness.ToolResult{CallID: data.CallID, Text: data.Text, Media: data.Media, Failed: data.Failed}, nil
+	case "request_header":
+		if data.RequestHeader == nil {
+			return nil, fmt.Errorf("stored harness request_header message missing payload")
+		}
+		return *data.RequestHeader, nil
 	default:
+		if data.Ignorable && data.Kind != "" {
+			return harness.UnknownMessage{
+				Kind: data.Kind,
+				Raw:  slices.Clone(raw),
+			}, nil
+		}
 		return nil, fmt.Errorf("unsupported stored harness message kind %q", data.Kind)
 	}
 }

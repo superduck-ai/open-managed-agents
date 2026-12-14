@@ -110,3 +110,36 @@ func TestHarnessChoiceQuestionnaireAcceptsSingleSelectPlainTextCompat(t *testing
 		t.Fatal("unknown plain text option was accepted")
 	}
 }
+
+func TestParseHarnessUserInputDocuments(t *testing.T) {
+	raw := json.RawMessage(`{
+		"content": [
+			{"type": "document", "title": "Spec", "context": "v2", "source": {"type": "text", "media_type": "text/plain", "data": "notes"}},
+			{"type": "document", "title": "Report", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0xLjQK"}},
+			{"type": "document", "source": {"type": "file", "file_id": "file_123"}},
+			{"type": "document", "source": {"type": "url", "url": "https://example.com/a.pdf"}}
+		]
+	}`)
+	input, err := ParseHarnessUserInput(raw)
+	if err != nil {
+		t.Fatalf("ParseHarnessUserInput() error = %v", err)
+	}
+	if !input.HasDocuments() || !input.HasMedia() || input.HasImages() {
+		t.Fatalf("unexpected media flags: hasDocs=%v hasMedia=%v hasImages=%v", input.HasDocuments(), input.HasMedia(), input.HasImages())
+	}
+	if input.Text != "" || len(input.Blocks) != 4 {
+		t.Fatalf("got text=%q len(blocks)=%d, want empty text and 4 blocks", input.Text, len(input.Blocks))
+	}
+	if input.Blocks[0].Title != "Spec" || input.Blocks[0].Context != "v2" || input.Blocks[0].Data != "notes" || input.Blocks[0].MediaType != "text/plain" {
+		t.Fatalf("unexpected text document block: %+v", input.Blocks[0])
+	}
+	if input.Blocks[1].SourceType != "base64" || input.Blocks[1].MediaType != "application/pdf" || input.Blocks[1].Title != "Report" {
+		t.Fatalf("unexpected base64 pdf block: %+v", input.Blocks[1])
+	}
+	if input.Blocks[2].SourceType != "file" || input.Blocks[2].FileID != "file_123" {
+		t.Fatalf("unexpected file document block: %+v", input.Blocks[2])
+	}
+	if input.Blocks[3].SourceType != "url" || input.Blocks[3].URL != "https://example.com/a.pdf" {
+		t.Fatalf("unexpected url document block: %+v", input.Blocks[3])
+	}
+}

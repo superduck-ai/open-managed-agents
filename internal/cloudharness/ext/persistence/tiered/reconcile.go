@@ -194,6 +194,7 @@ func (c *Cache) AppendCommitted(
 		seqMsg := persistence.EnsureRawEncoded(c.codec, persistence.SequencedMessage{
 			Seq:     nextSeq,
 			ID:      item.ID,
+			TimeMs:  time.Now().UnixMilli(),
 			Message: item.Message,
 		})
 		entry.Messages = append(entry.Messages, seqMsg)

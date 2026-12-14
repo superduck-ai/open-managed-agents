@@ -44,9 +44,10 @@ type harnessWatermarkRow struct {
 }
 
 type harnessSequencedMessageRow struct {
-	MessageSeq  int64  `db:"message_seq"`
-	MessageID   string `db:"message_id"`
-	MessageData string `db:"message_data"`
+	MessageSeq  int64     `db:"message_seq"`
+	MessageID   string    `db:"message_id"`
+	MessageData string    `db:"message_data"`
+	CreatedAt   time.Time `db:"created_at"`
 }
 
 type HarnessConversationMapper interface {

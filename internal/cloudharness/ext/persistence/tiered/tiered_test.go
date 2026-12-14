@@ -28,9 +28,11 @@ func (f *fakeRemoteSource) appendMsg(id string, msg harness.Message) {
 	f.exists = true
 	codec := persistence.JSONMessageCodec{}
 	raw, _ := codec.EncodeMessage(msg)
+	seq := int64(len(f.messages) + 1)
 	f.messages = append(f.messages, persistence.SequencedMessage{
-		Seq:     int64(len(f.messages) + 1),
+		Seq:     seq,
 		ID:      id,
+		TimeMs:  1734000000000 + seq*1000,
 		RawData: raw,
 		Message: msg,
 	})
@@ -112,8 +114,11 @@ func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndRollback(t *testing.T) 
 	if err := os.MkdirAll(filepath.Dir(futurePath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	futureContent := `{"v":99,"session_uuid":"s1","thread_uuid":"t-future","summary_seq":0}` + "\n"
-	if err := os.WriteFile(futurePath, []byte(futureContent), 0o600); err != nil {
+	futureContent, err := jsonl.CompressZstdFrame([]byte(`{"v":99,"session_uuid":"s1","thread_uuid":"t-future","summary_seq":0}` + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(futurePath, futureContent, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	remote := &fakeRemoteSource{}
@@ -123,7 +128,7 @@ func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndRollback(t *testing.T) 
 		t.Fatalf("fallback on future disk version = (%+v, %v)", loaded, err)
 	}
 	stillFuture, err := os.ReadFile(futurePath)
-	if err != nil || string(stillFuture) != futureContent {
+	if err != nil || string(stillFuture) != string(futureContent) {
 		t.Fatalf("tiered cache overwrote newer-version disk file: %q", string(stillFuture))
 	}
 
@@ -159,7 +164,7 @@ func TestTieredCacheExactHitDeltaCompactionAndL2Hydration(t *testing.T) {
 	remote.appendMsg("m2", harness.AssistantMessage{Text: "a1"})
 
 	first, err := cache.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || len(first.Messages) != 2 || !reflect.DeepEqual(first.MessageSeqs, []int64{1, 2}) {
+	if err != nil || len(first.Messages) != 2 || !reflect.DeepEqual(first.MessageSeqs, []int64{1, 2}) || !reflect.DeepEqual(first.MessageTimesMs, []int64{1734000001000, 1734000002000}) {
 		t.Fatalf("cold load = (%+v, %v)", first, err)
 	}
 	remote.rangeCalls = 0
@@ -189,14 +194,14 @@ func TestTieredCacheExactHitDeltaCompactionAndL2Hydration(t *testing.T) {
 	remote.rangeCalls = 0
 
 	hydrated, err := restarted.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || remote.rangeCalls != 0 || len(hydrated.Messages) != 3 {
-		t.Fatalf("L2 hydration after restart = (rangeCalls=%d, len=%d, err=%v)", remote.rangeCalls, len(hydrated.Messages), err)
+	if err != nil || remote.rangeCalls != 0 || len(hydrated.Messages) != 3 || !reflect.DeepEqual(hydrated.MessageTimesMs, []int64{1734000001000, 1734000002000, 1734000003000}) {
+		t.Fatalf("L2 hydration after restart = (rangeCalls=%d, len=%d, times=%v, err=%v)", remote.rangeCalls, len(hydrated.Messages), hydrated.MessageTimesMs, err)
 	}
 
 	remote.summary = &harness.CompactionSummary{UpToOrder: 2, Summary: "summary-v1"}
 	compacted, err := restarted.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || len(compacted.Messages) != 2 || !reflect.DeepEqual(compacted.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(compacted.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v1")) {
-		t.Fatalf("compaction sync = (%+v, seqs=%v, err=%v)", compacted.Messages, compacted.MessageSeqs, err)
+	if err != nil || len(compacted.Messages) != 2 || !reflect.DeepEqual(compacted.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(compacted.MessageTimesMs, []int64{0, 1734000003000}) || !reflect.DeepEqual(compacted.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v1")) {
+		t.Fatalf("compaction sync = (%+v, seqs=%v, times=%v, err=%v)", compacted.Messages, compacted.MessageSeqs, compacted.MessageTimesMs, err)
 	}
 
 	remote.summary = &harness.CompactionSummary{UpToOrder: 2, Summary: "summary-v2"}

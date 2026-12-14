@@ -77,6 +77,7 @@ func (w *scheduledDeploymentWorker) Work(ctx context.Context, job *river.Job[dep
 		}
 		return w.recordFailure(ctx, deployment, runError("session_resource_not_found_error", err.Error()), scheduledAt, now)
 	}
+	w.store.applyCloudHarnessExecution(ctx, deployment, &preparedRun)
 	err = w.applyOccurrence(ctx, db.ApplyScheduledOccurrenceInput{
 		Deployment: deployment, ScheduledAt: scheduledAt,
 		Session: &preparedRun.Session, Events: preparedRun.Events,

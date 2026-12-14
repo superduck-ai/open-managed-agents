@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence/jsonl"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -69,6 +70,7 @@ func (f *fakeHistoryStore) appendText(id string, msg cloudharness.Message) {
 	f.messages = append(f.messages, db.HarnessSequencedMessage{
 		Seq:     seq,
 		ID:      id,
+		TimeMs:  1734000000000 + seq*1000,
 		Message: msg,
 		RawData: raw,
 	})
@@ -144,8 +146,8 @@ func TestConversationCacheExactHitDeltaAndHasMessageID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(loaded.Messages) != 3 || cache.Stats().ColdLoads != 1 || store.rangeCalls != 1 {
-		t.Fatalf("cold load unexpected: len=%d stats=%+v rangeCalls=%d", len(loaded.Messages), cache.Stats(), store.rangeCalls)
+	if len(loaded.Messages) != 3 || !reflect.DeepEqual(loaded.MessageTimesMs, []int64{1734000001000, 1734000002000, 1734000003000}) || cache.Stats().ColdLoads != 1 || store.rangeCalls != 1 {
+		t.Fatalf("cold load unexpected: len=%d times=%v stats=%+v rangeCalls=%d", len(loaded.Messages), loaded.MessageTimesMs, cache.Stats(), store.rangeCalls)
 	}
 
 	store.resetCounters()
@@ -243,7 +245,7 @@ func TestConversationCacheL1EvictionAndL2DiskHydrationWithCrashSelfHeal(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := file.WriteString(`{"seq":4,"id":"torn","raw":"{\"kind\":\"user\"`); err != nil {
+	if _, err := file.Write([]byte{0x28, 0xB5}); err != nil {
 		_ = file.Close()
 		t.Fatal(err)
 	}
@@ -387,7 +389,7 @@ func TestConversationCacheSubagentIsolationAndDiskBudgetEviction(t *testing.T) {
 func seedJSONLTestFixture(t *testing.T, count int, summaryUpTo int64) (string, string, cloudharness.ThreadID, *fakeHistoryStore, []cloudharness.Message, string) {
 	t.Helper()
 	diskDir := t.TempDir()
-	cache := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+	cache := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 	sessionUUID := uuid.NewString()
 	threadID := cloudharness.ThreadID(sessionUUID)
 	store := &fakeHistoryStore{}
@@ -428,7 +430,7 @@ func readJSONLLines(t *testing.T, path string) []string {
 func verifyRepairedJSONLExactHit(t *testing.T, diskDir, sessionUUID string, threadID cloudharness.ThreadID, store *fakeHistoryStore, want []cloudharness.Message) {
 	t.Helper()
 	store.resetCounters()
-	verifyCache := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+	verifyCache := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 	reloaded, err := verifyCache.Load(t.Context(), store, sessionUUID, threadID, store.watermark())
 	if err != nil {
 		t.Fatal(err)
@@ -454,7 +456,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		got, err := restarted.Load(ctx, store, sessionUUID, threadID, store.watermark())
 		if err != nil {
 			t.Fatal(err)
@@ -485,7 +487,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		got, err := restarted.Load(ctx, store, sessionUUID, threadID, store.watermark())
 		if err != nil {
 			t.Fatal(err)
@@ -508,7 +510,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		got, err := restarted.Load(ctx, store, sessionUUID, threadID, store.watermark())
 		if err != nil {
 			t.Fatal(err)
@@ -534,7 +536,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		got, err := restarted.Load(ctx, store, sessionUUID, threadID, store.watermark())
 		if err != nil {
 			t.Fatal(err)
@@ -552,7 +554,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		got, err := restarted.Load(ctx, store, sessionUUID, threadID, store.watermark())
 		if err != nil {
 			t.Fatal(err)
@@ -577,7 +579,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		got, err := restarted.Load(ctx, store, sessionUUID, threadID, store.watermark())
 		if err != nil {
 			t.Fatal(err)
@@ -602,7 +604,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		got, err := restarted.Load(ctx, store, sessionUUID, threadID, store.watermark())
 		if err != nil {
 			t.Fatal(err)
@@ -621,7 +623,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		restarted := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		got, err := restarted.Load(ctx, store, sessionUUID, threadID, store.watermark())
 		if err != nil {
 			t.Fatal(err)
@@ -637,7 +639,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 
 	t.Run("external_jsonl_line_deletion_while_l1_hot_heals_on_append_committed", func(t *testing.T) {
 		diskDir := t.TempDir()
-		liveCache := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir})
+		liveCache := NewConversationCache(HistoryCacheOptions{DiskDir: diskDir, DiskCompression: jsonl.CompressionNone})
 		sessionUUID := uuid.NewString()
 		threadID := cloudharness.ThreadID(sessionUUID)
 		store := &fakeHistoryStore{}

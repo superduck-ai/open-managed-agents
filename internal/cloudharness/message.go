@@ -1,6 +1,8 @@
 package cloudharness
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -53,18 +55,23 @@ type UserMessageSource struct {
 }
 
 type UserContentBlock struct {
-	Type             string `json:"type"`
-	Text             string `json:"text,omitempty"`
-	SourceType       string `json:"source_type,omitempty"`
-	MediaType        string `json:"media_type,omitempty"`
-	Data             string `json:"data,omitempty"`
-	FileID           string `json:"file_id,omitempty"`
-	URL              string `json:"url,omitempty"`
-	AttachmentSHA256 string `json:"attachment_sha256,omitempty"`
-	SizeBytes        int64  `json:"size_bytes,omitempty"`
-	Width            int    `json:"width,omitempty"`
-	Height           int    `json:"height,omitempty"`
-	Offloaded        bool   `json:"offloaded,omitempty"`
+	Type              string `json:"type"`
+	Text              string `json:"text,omitempty"`
+	SourceType        string `json:"source_type,omitempty"`
+	MediaType         string `json:"media_type,omitempty"`
+	Data              string `json:"data,omitempty"`
+	FileID            string `json:"file_id,omitempty"`
+	URL               string `json:"url,omitempty"`
+	Title             string `json:"title,omitempty"`
+	Context           string `json:"context,omitempty"`
+	AttachmentFileID  string `json:"attachment_file_id,omitempty"`
+	SandboxPath       string `json:"sandbox_path,omitempty"`
+	UnavailableReason string `json:"unavailable_reason,omitempty"`
+	AttachmentSHA256  string `json:"attachment_sha256,omitempty"`
+	SizeBytes         int64  `json:"size_bytes,omitempty"`
+	Width             int    `json:"width,omitempty"`
+	Height            int    `json:"height,omitempty"`
+	Offloaded         bool   `json:"offloaded,omitempty"`
 }
 
 type UserMessage struct {
@@ -343,9 +350,147 @@ type Approval struct {
 	Granted bool
 }
 
+type RequestHeaderReason string
+
+const (
+	RequestHeaderReasonInitial    RequestHeaderReason = "initial"
+	RequestHeaderReasonChange     RequestHeaderReason = "change"
+	RequestHeaderReasonCompaction RequestHeaderReason = "compaction"
+)
+
+type RequestModelConfig struct {
+	Provider         string   `json:"provider,omitempty"`
+	Model            string   `json:"model"`
+	APIBackend       string   `json:"api_backend,omitempty"`
+	Effort           string   `json:"effort,omitempty"`
+	MaxOutputTokens  int64    `json:"max_output_tokens,omitempty"`
+	Temperature      *float64 `json:"temperature,omitempty"`
+	TopP             *float64 `json:"top_p,omitempty"`
+	TopK             *int     `json:"top_k,omitempty"`
+	PresencePenalty  *float64 `json:"presence_penalty,omitempty"`
+	FrequencyPenalty *float64 `json:"frequency_penalty,omitempty"`
+	ContextWindow    int64    `json:"context_window,omitempty"`
+}
+
+type RequestHeader struct {
+	Reason RequestHeaderReason `json:"reason"`
+	Digest string              `json:"digest"`
+	Config RequestModelConfig  `json:"config"`
+	System string              `json:"system,omitempty"`
+	Tools  []ToolSchema        `json:"tools,omitempty"`
+}
+
+type requestHeaderDigestEnvelope struct {
+	Config RequestModelConfig `json:"config"`
+	System string             `json:"system,omitempty"`
+	Tools  []ToolSchema       `json:"tools,omitempty"`
+}
+
+func ComputeRequestHeaderDigest(config RequestModelConfig, system string, tools []ToolSchema) string {
+	encoded, err := json.Marshal(requestHeaderDigestEnvelope{
+		Config: config,
+		System: system,
+		Tools:  tools,
+	})
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+func LatestRequestHeader(history []Message) (*RequestHeader, bool) {
+	for i := len(history) - 1; i >= 0; i-- {
+		switch msg := history[i].(type) {
+		case RequestHeader:
+			copied := msg
+			return &copied, true
+		case UserMessage:
+			if msg.Source != nil && msg.Source.Kind == MessageSourceCompactionCheckpoint {
+				return nil, false
+			}
+		}
+	}
+	return nil, false
+}
+
+func historyHasCompactionBoundary(history []Message) bool {
+	for i := len(history) - 1; i >= 0; i-- {
+		user, ok := history[i].(UserMessage)
+		if !ok {
+			continue
+		}
+		if user.Source != nil && user.Source.Kind == MessageSourceCompactionCheckpoint {
+			return true
+		}
+		if strings.HasPrefix(user.Text, "[Compacted conversation summary]\n") {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneToolSchemas(tools []ToolSchema) []ToolSchema {
+	if len(tools) == 0 {
+		return nil
+	}
+	cloned := make([]ToolSchema, len(tools))
+	for i, tool := range tools {
+		cloned[i] = ToolSchema{
+			Name:        tool.Name,
+			Description: tool.Description,
+			InputSchema: slices.Clone(tool.InputSchema),
+		}
+	}
+	return cloned
+}
+
+func PrepareRequestHeader(
+	history []Message,
+	compacted bool,
+	config RequestModelConfig,
+	system string,
+	tools []ToolSchema,
+) (*RequestHeader, bool) {
+	digest := ComputeRequestHeaderDigest(config, system, tools)
+	if digest == "" {
+		return nil, false
+	}
+	if prev, found := LatestRequestHeader(history); found {
+		if prev.Digest == digest {
+			return nil, false
+		}
+		return &RequestHeader{
+			Reason: RequestHeaderReasonChange,
+			Digest: digest,
+			Config: config,
+			System: system,
+			Tools:  cloneToolSchemas(tools),
+		}, true
+	}
+	reason := RequestHeaderReasonInitial
+	if compacted || historyHasCompactionBoundary(history) {
+		reason = RequestHeaderReasonCompaction
+	}
+	return &RequestHeader{
+		Reason: reason,
+		Digest: digest,
+		Config: config,
+		System: system,
+		Tools:  cloneToolSchemas(tools),
+	}, true
+}
+
+type UnknownMessage struct {
+	Kind string
+	Raw  json.RawMessage
+}
+
 func (UserMessage) conversationMessage()      {}
 func (AssistantMessage) conversationMessage() {}
 func (ToolResult) conversationMessage()       {}
+func (RequestHeader) conversationMessage()    {}
+func (UnknownMessage) conversationMessage()   {}
 
 func (ChoiceResponse) stepInput()      {}
 func (ToolResultReady) stepInput()     {}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -171,6 +172,7 @@ type SessionUsageIncrement struct {
 type SessionPageCursor struct {
 	CreatedAt time.Time
 	UUID      string
+	Backward  bool
 }
 
 type SessionEventPageCursor struct {
@@ -555,6 +557,9 @@ func (d *DB) ListSessionsPage(ctx context.Context, params ListSessionsPageParams
 	hasMore := len(sessions) > params.Limit
 	if hasMore {
 		sessions = sessions[:params.Limit]
+	}
+	if params.Cursor != nil && params.Cursor.Backward {
+		slices.Reverse(sessions)
 	}
 	return sessions, hasMore, nil
 }

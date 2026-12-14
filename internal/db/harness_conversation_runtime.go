@@ -94,7 +94,10 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 		return nil, err
 	}
 	messageID := fmt.Sprintf("transition:%s:%d:0", key.UUID, state.Version+1)
-	messages := make([]harness.MessageWithID, 0, len(inputs)+len(completion.InjectedMessages)+1)
+	messages := make([]harness.MessageWithID, 0, len(inputs)+len(completion.InjectedMessages)+2)
+	if completion.RequestHeader != nil {
+		messages = append(messages, *completion.RequestHeader)
+	}
 	messages = append(messages, inputs...)
 	messages = append(messages, completion.InjectedMessages...)
 	if completion.Message.HasContent() {

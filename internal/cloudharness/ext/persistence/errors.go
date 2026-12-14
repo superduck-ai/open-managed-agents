@@ -13,6 +13,7 @@ var (
 	ErrHandleClosed      = errors.New("persistence: handle is closed")
 	ErrFormatUnsupported = errors.New("persistence: unsupported log format version")
 	ErrCorruption        = errors.New("persistence: stored log is corrupt")
+	ErrEncodingMismatch  = errors.New("persistence: log encoding mismatch")
 )
 
 type FormatUnsupportedError struct {

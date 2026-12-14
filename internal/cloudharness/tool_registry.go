@@ -37,9 +37,9 @@ type ToolGuidance struct {
 }
 
 type ToolSchema struct {
-	Name        string
-	Description string
-	InputSchema json.RawMessage
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
 }
 
 type ToolExecuteFunc func(ctx context.Context, exec ToolExecution) (ToolResult, error)

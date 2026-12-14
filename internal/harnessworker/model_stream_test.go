@@ -527,3 +527,61 @@ func TestHarnessWorkerDropsCompleteToolCallOnMaxTokensWithoutError(t *testing.T)
 		t.Fatalf("tool-only max-tokens final = %+v, want HarnessModelDone with 0 calls and 0 blocks", final)
 	}
 }
+
+func TestShouldPrepareRequestHeader(t *testing.T) {
+	header := cloudharness.RequestHeader{
+		Reason: cloudharness.RequestHeaderReasonInitial,
+		Digest: "abc",
+		Config: cloudharness.RequestModelConfig{Model: "claude-sonnet-4-6"},
+	}
+	compactionCheckpoint := cloudharness.UserMessage{
+		Text:   "[Compacted conversation summary]\nsummary",
+		Source: &cloudharness.UserMessageSource{Kind: cloudharness.MessageSourceCompactionCheckpoint},
+	}
+
+	cases := []struct {
+		name       string
+		stepNumber int
+		history    []cloudharness.Message
+		want       bool
+	}{
+		{
+			name:       "first step of turn evaluates even when header exists",
+			stepNumber: 1,
+			history:    []cloudharness.Message{header, cloudharness.UserMessage{Text: "next turn"}},
+			want:       true,
+		},
+		{
+			name:       "zero step evaluates",
+			stepNumber: 0,
+			history:    []cloudharness.Message{header},
+			want:       true,
+		},
+		{
+			name:       "mid-turn continuation skips when header already exists",
+			stepNumber: 2,
+			history:    []cloudharness.Message{header, cloudharness.UserMessage{Text: "hi"}},
+			want:       false,
+		},
+		{
+			name:       "mid-turn continuation evaluates when no header exists",
+			stepNumber: 2,
+			history:    []cloudharness.Message{cloudharness.UserMessage{Text: "hi"}},
+			want:       true,
+		},
+		{
+			name:       "mid-turn continuation evaluates after compaction checkpoint",
+			stepNumber: 3,
+			history:    []cloudharness.Message{header, compactionCheckpoint, cloudharness.UserMessage{Text: "after compact"}},
+			want:       true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldPrepareRequestHeader(tc.stepNumber, tc.history); got != tc.want {
+				t.Fatalf("shouldPrepareRequestHeader(%d, history) = %t, want %t", tc.stepNumber, got, tc.want)
+			}
+		})
+	}
+}

@@ -13,11 +13,12 @@ import (
 )
 
 type HistoryCacheOptions struct {
-	MemoryMaxBytes int64
-	DiskDir        string
-	DiskMaxBytes   int64
-	DiskMaxAge     time.Duration
-	Logger         *slog.Logger
+	MemoryMaxBytes  int64
+	DiskDir         string
+	DiskMaxBytes    int64
+	DiskMaxAge      time.Duration
+	DiskCompression jsonl.Compression
+	Logger          *slog.Logger
 }
 
 type HistoryLoadObservation struct {
@@ -57,10 +58,11 @@ type HistoryStore interface {
 }
 
 type LoadedThreadHistory struct {
-	Messages    []cloudharness.Message
-	MessageSeqs []int64
-	SummaryUpTo *int64
-	inner       tiered.LoadedHistory
+	Messages       []cloudharness.Message
+	MessageSeqs    []int64
+	MessageTimesMs []int64
+	SummaryUpTo    *int64
+	inner          tiered.LoadedHistory
 }
 
 func (l LoadedThreadHistory) HasMessageID(ctx context.Context, store HistoryStore, threadID cloudharness.ThreadID, id string) (bool, error) {
@@ -93,6 +95,7 @@ func (s pgHistorySource) LoadSequencedHistoryRange(ctx context.Context, threadID
 		out[i] = persistence.SequencedMessage{
 			Seq:     row.Seq,
 			ID:      row.ID,
+			TimeMs:  row.TimeMs,
 			RawData: row.RawData,
 			Message: row.Message,
 		}
@@ -130,10 +133,11 @@ type ConversationCache struct {
 func NewConversationCache(opts HistoryCacheOptions) *ConversationCache {
 	codec := dbMessageCodec{}
 	disk, err := jsonl.New(jsonl.Options{
-		Root:     opts.DiskDir,
-		MaxBytes: opts.DiskMaxBytes,
-		MaxAge:   opts.DiskMaxAge,
-		Codec:    codec,
+		Root:        opts.DiskDir,
+		MaxBytes:    opts.DiskMaxBytes,
+		MaxAge:      opts.DiskMaxAge,
+		Compression: opts.DiskCompression,
+		Codec:       codec,
 	})
 	if err != nil && opts.Logger != nil {
 		opts.Logger.Warn("harness disk cache disabled due to init failure", "cache_dir", opts.DiskDir, "error", err)
@@ -193,10 +197,11 @@ func (c *ConversationCache) Load(
 		return LoadedThreadHistory{}, err
 	}
 	return LoadedThreadHistory{
-		Messages:    loaded.Messages,
-		MessageSeqs: loaded.MessageSeqs,
-		SummaryUpTo: loaded.SummaryUpTo,
-		inner:       loaded,
+		Messages:       loaded.Messages,
+		MessageSeqs:    loaded.MessageSeqs,
+		MessageTimesMs: loaded.MessageTimesMs,
+		SummaryUpTo:    loaded.SummaryUpTo,
+		inner:          loaded,
 	}, nil
 }
 

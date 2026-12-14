@@ -14,6 +14,7 @@ const (
 )
 
 type HarnessTurnMessage struct {
+	EventExternalID string                                    `json:"event_external_id,omitempty"`
 	Text            string                                    `json:"text,omitempty"`
 	Blocks          []sessioncontract.HarnessUserContentBlock `json:"blocks,omitempty"`
 	Metadata        json.RawMessage                           `json:"metadata,omitempty"`
@@ -48,7 +49,7 @@ func enqueueHarnessTurnTx(ctx context.Context, mapper HarnessTurnMapper, session
 	if session.ExecutionRuntime != sessioncontract.CloudHarnessRuntime || event.EventType != "user.message" {
 		return nil
 	}
-	message := HarnessTurnMessage{PayloadBlobUUID: event.PayloadBlobUUID}
+	message := HarnessTurnMessage{EventExternalID: event.ExternalID, PayloadBlobUUID: event.PayloadBlobUUID}
 	if event.TraceParent != nil {
 		message.TraceParent = *event.TraceParent
 	}
@@ -159,4 +160,12 @@ func (d *DB) ListDispatchableHarnessTurns(ctx context.Context, limit int) ([]Har
 
 func (d *DB) MarkHarnessTurnPublished(ctx context.Context, ref HarnessTurnRef) error {
 	return NewHarnessTurnMapper(d.mapperDB).MarkPublished(ctx, ref.normalized())
+}
+
+func (d *DB) UpdateHarnessTurnInputMessage(ctx context.Context, ref HarnessTurnRef, message HarnessTurnMessage) error {
+	raw, err := json.Marshal(message)
+	if err != nil {
+		return err
+	}
+	return NewHarnessTurnMapper(d.mapperDB).UpdateInputMessage(ctx, ref.normalized(), string(raw))
 }

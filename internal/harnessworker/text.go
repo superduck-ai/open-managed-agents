@@ -182,6 +182,17 @@ func (c modelConfig) providerSlug() string {
 	return c.selected.Provider.Slug
 }
 
+func (c modelConfig) requestModelConfig() cloudharness.RequestModelConfig {
+	return cloudharness.RequestModelConfig{
+		Provider:        c.providerSlug(),
+		Model:           c.id,
+		APIBackend:      c.apiBackend,
+		Effort:          c.effort,
+		MaxOutputTokens: c.maxOutputTokens,
+		ContextWindow:   c.contextWindow,
+	}
+}
+
 func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage, catalog llmproviders.Catalog) (modelConfig, error) {
 	modelID, promptLayers, err := codesessions.HarnessModelPromptConfiguration(claim, rootSnapshot)
 	if err != nil {

@@ -64,8 +64,9 @@ type updateCredentialRequest struct {
 }
 
 type pageCursorPayload struct {
-	CreatedAt string `json:"created_at"`
-	UUID      string `json:"uuid"`
+	CreatedAt     string `json:"created_at"`
+	UUID          string `json:"uuid"`
+	WorkspaceUUID string `json:"workspace_uuid,omitempty"`
 }
 
 type vaultResponse struct {
@@ -229,13 +230,17 @@ func (h *Handler) listVaults(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return invalidRequest(err)
 	}
-	cursor, err := decodeVaultCursor(r.URL.Query().Get("page"))
+	cursor, workspaceMismatch, err := decodeVaultCursor(r.URL.Query().Get("page"), principal.WorkspaceUUID)
 	if err != nil {
 		return invalidRequest(err)
 	}
 	includeArchived, err := parseOptionalBool(r, "include_archived")
 	if err != nil {
 		return invalidRequest(err)
+	}
+	if workspaceMismatch {
+		httpapi.WriteJSON(w, http.StatusOK, vaultPageResponse{Data: []vaultResponse{}, NextPage: nil})
+		return nil
 	}
 	records, hasMore, err := h.db.ListVaultsPage(r.Context(), db.ListVaultsPageParams{
 		WorkspaceUUID:   principal.WorkspaceUUID,
@@ -847,30 +852,37 @@ func parseOptionalBool(r *http.Request, name string) (bool, error) {
 }
 
 func encodeVaultCursor(vault db.Vault) string {
-	data, _ := json.Marshal(pageCursorPayload{CreatedAt: formatTime(vault.CreatedAt), UUID: vault.UUID})
+	data, _ := json.Marshal(pageCursorPayload{
+		CreatedAt:     formatTime(vault.CreatedAt),
+		UUID:          vault.UUID,
+		WorkspaceUUID: vault.WorkspaceUUID,
+	})
 	return base64.RawURLEncoding.EncodeToString(data)
 }
 
-func decodeVaultCursor(raw string) (*db.VaultPageCursor, error) {
+func decodeVaultCursor(raw, workspaceUUID string) (*db.VaultPageCursor, bool, error) {
 	if strings.TrimSpace(raw) == "" {
-		return nil, nil
+		return nil, false, nil
 	}
 	data, err := base64.RawURLEncoding.DecodeString(raw)
 	if err != nil {
-		return nil, errors.New("page is invalid")
+		return nil, false, errors.New("page is invalid")
 	}
 	var payload pageCursorPayload
 	if err := json.Unmarshal(data, &payload); err != nil || payload.CreatedAt == "" {
-		return nil, errors.New("page is invalid")
+		return nil, false, errors.New("page is invalid")
 	}
 	if _, err := uuid.Parse(payload.UUID); err != nil {
-		return nil, errors.New("page is invalid")
+		return nil, false, errors.New("page is invalid")
 	}
 	createdAt, err := time.Parse(time.RFC3339Nano, payload.CreatedAt)
 	if err != nil {
-		return nil, errors.New("page is invalid")
+		return nil, false, errors.New("page is invalid")
 	}
-	return &db.VaultPageCursor{CreatedAt: createdAt.UTC(), UUID: payload.UUID}, nil
+	if payload.WorkspaceUUID != "" && payload.WorkspaceUUID != workspaceUUID {
+		return nil, true, nil
+	}
+	return &db.VaultPageCursor{CreatedAt: createdAt.UTC(), UUID: payload.UUID}, false, nil
 }
 
 func encodeCredentialCursor(credential db.VaultCredential) string {

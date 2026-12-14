@@ -56,12 +56,18 @@ type HarnessInjectedMessage struct {
 	Source *harness.UserMessageSource `json:"source"`
 }
 
+type HarnessRequestHeader struct {
+	ID     string                `json:"id"`
+	Header harness.RequestHeader `json:"header"`
+}
+
 type HarnessModelFinal struct {
 	Facts               HarnessModelFacts        `json:"facts"`
 	Blocks              []HarnessModelBlock      `json:"blocks,omitempty"`
 	AssistantBlocks     []harness.AssistantBlock `json:"assistant_blocks,omitempty"`
 	Reasoning           []harness.ReasoningBlock `json:"reasoning,omitempty"`
 	Calls               []harness.ToolCall       `json:"calls,omitempty"`
+	RequestHeader       *HarnessRequestHeader    `json:"request_header,omitempty"`
 	InjectedMessages    []HarnessInjectedMessage `json:"injected_messages,omitempty"`
 	ContinueMessages    []HarnessInjectedMessage `json:"continue_messages,omitempty"`
 	Next                HarnessModelNext         `json:"next,omitempty"`
@@ -123,6 +129,12 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		harnessDeferredRetry:       f.DeferredRetry,
 		harnessTerminalError:       f.TerminalError,
 		harnessPublicErrorType:     f.PublicErrorType,
+	}
+	if f.RequestHeader != nil {
+		result.harnessRequestHeader = &harness.MessageWithID{
+			ID:      f.RequestHeader.ID,
+			Message: f.RequestHeader.Header,
+		}
 	}
 	if len(f.InjectedMessages) > 0 {
 		result.harnessInjectedMessages = toHarnessMessagesWithID(f.InjectedMessages)

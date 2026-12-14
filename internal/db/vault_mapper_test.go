@@ -37,8 +37,8 @@ func TestVaultMapperBuilders(t *testing.T) {
 		}),
 		wantID:            "VaultMapper.ListPage",
 		wantKind:          yourbatis.StatementSelect,
-		wantArgumentNames: []string{"params.WorkspaceUUID", "params.Cursor.CreatedAt", "params.Cursor.UUID", "params.WorkspaceUUID", "params.Cursor.UUID", "params.Cursor.CreatedAt", "params.Limit"},
-		wantSQLFragments:  []string{"archived_at IS NULL", "(created_at, uuid) < ($2, $3)", "EXISTS ( SELECT 1 FROM vaults AS cursor_vault", "cursor_vault.workspace_uuid = $4", "cursor_vault.uuid = $5", "cursor_vault.created_at = $6", "LIMIT $7"},
+		wantArgumentNames: []string{"params.WorkspaceUUID", "params.Cursor.CreatedAt", "params.Cursor.UUID", "params.Limit"},
+		wantSQLFragments:  []string{"archived_at IS NULL", "(created_at, uuid) < ($2, $3)", "LIMIT $4"},
 	})
 	withoutCursor := buildVaultMapperListPage(yourbatis.DialectPostgres, listVaultsMapperParams{
 		WorkspaceUUID: "workspace", Limit: 21, IncludeArchived: true,

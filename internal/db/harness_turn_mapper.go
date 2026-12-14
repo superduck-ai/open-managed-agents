@@ -48,6 +48,7 @@ type HarnessTurnMapper interface {
 	ListDispatchableForSession(ctx context.Context, ref HarnessTurnRef) ([]harnessSessionTurnRow, error)
 	ListQueuedChildren(ctx context.Context, sessionUUID string) ([]harnessSessionTurnRow, error)
 	MarkPublished(ctx context.Context, ref HarnessTurnRef) error
+	UpdateInputMessage(ctx context.Context, ref HarnessTurnRef, inputMessage string) error
 	SetQueuedState(ctx context.Context, ref HarnessTurnRef, state string) (int64, error)
 	Delete(ctx context.Context, ref HarnessTurnRef) error
 	DeleteQueued(ctx context.Context, ref HarnessTurnRef) (int64, error)

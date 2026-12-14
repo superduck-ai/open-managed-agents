@@ -1,6 +1,7 @@
 package persistence_test
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -14,6 +15,9 @@ func TestPersistenceCodecAndContiguityRejectInvalidInputs(t *testing.T) {
 	codec := persistence.JSONMessageCodec{}
 	if _, err := codec.DecodeMessage([]byte(`{"kind":"unknown"}`)); err == nil {
 		t.Fatal("expected unknown kind to fail")
+	}
+	if _, err := codec.DecodeMessage([]byte(`{"kind":"","ignorable":true}`)); err == nil {
+		t.Fatal("expected empty ignorable kind to fail")
 	}
 	if _, err := codec.DecodeMessage([]byte(`{bad json`)); err == nil {
 		t.Fatal("expected malformed JSON to fail")
@@ -57,11 +61,45 @@ func TestPersistenceCodecRoundTripsAllMessageTypes(t *testing.T) {
 			harness.TextAssistantBlock("Text B"),
 			harness.ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "Bash", Arguments: `{"cmd":"ls"}`}),
 		}),
+		harness.NewInterruptedAssistantMessage([]harness.AssistantBlock{
+			harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "Partial thought"}),
+			harness.TextAssistantBlock("Partial reply"),
+		}),
+		harness.AssistantMessage{
+			Text:        "legacy interrupted",
+			Reasoning:   []harness.ReasoningBlock{{Text: "r2"}},
+			Interrupted: true,
+		},
 		harness.ToolResult{
 			CallID: "c1",
 			Text:   "output",
 			Media:  []harness.ToolMedia{{MediaType: "image/png", Data: "img", Offloaded: true}},
 			Failed: true,
+		},
+		harness.RequestHeader{
+			Reason: harness.RequestHeaderReasonInitial,
+			Digest: harness.ComputeRequestHeaderDigest(
+				harness.RequestModelConfig{
+					Provider:        "anthropic",
+					Model:           "anthropic/claude-sonnet-4-6",
+					APIBackend:      "messages",
+					Effort:          "high",
+					MaxOutputTokens: 16384,
+					ContextWindow:   200000,
+				},
+				"system prompt",
+				[]harness.ToolSchema{{Name: "Bash", Description: "Run shell", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+			),
+			Config: harness.RequestModelConfig{
+				Provider:        "anthropic",
+				Model:           "anthropic/claude-sonnet-4-6",
+				APIBackend:      "messages",
+				Effort:          "high",
+				MaxOutputTokens: 16384,
+				ContextWindow:   200000,
+			},
+			System: "system prompt",
+			Tools:  []harness.ToolSchema{{Name: "Bash", Description: "Run shell", InputSchema: json.RawMessage(`{"type":"object"}`)}},
 		},
 	}
 	for i, original := range msgs {
@@ -94,5 +132,34 @@ func TestPersistenceCodecRoundTripsAllMessageTypes(t *testing.T) {
 	}
 	if d := persistence.SummaryDigest("hello"); len(d) != 64 {
 		t.Fatalf("digest len = %d, want 64", len(d))
+	}
+
+	rawHeader, err := codec.EncodeMessage(harness.RequestHeader{
+		Reason: harness.RequestHeaderReasonInitial,
+		Digest: "d1",
+		Config: harness.RequestModelConfig{Model: "m1"},
+	})
+	if err != nil {
+		t.Fatalf("encode request header: %v", err)
+	}
+	if !strings.Contains(rawHeader, `"ignorable":true`) {
+		t.Fatalf("expected request_header JSON to carry ignorable=true: %s", rawHeader)
+	}
+
+	futureRaw := `{"kind":"future_annotation","ignorable":true,"payload":{"note":"hi"}}`
+	decodedFuture, err := codec.DecodeMessage([]byte(futureRaw))
+	if err != nil {
+		t.Fatalf("decode ignorable unknown kind: %v", err)
+	}
+	unknown, ok := decodedFuture.(harness.UnknownMessage)
+	if !ok || unknown.Kind != "future_annotation" || string(unknown.Raw) != futureRaw {
+		t.Fatalf("unexpected decoded unknown message: %#v", decodedFuture)
+	}
+	reencodedFuture, err := codec.EncodeMessage(unknown)
+	if err != nil {
+		t.Fatalf("re-encode unknown message: %v", err)
+	}
+	if reencodedFuture != futureRaw {
+		t.Fatalf("re-encoded unknown message = %s, want %s", reencodedFuture, futureRaw)
 	}
 }

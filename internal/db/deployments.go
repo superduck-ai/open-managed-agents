@@ -309,6 +309,12 @@ func (d *DB) CreateManualDeploymentRun(ctx context.Context, input CreateManualDe
 			return err
 		}
 		events = result.Events
+		harnessTurnMapper := NewHarnessTurnMapper(executor)
+		for _, event := range events {
+			if err := enqueueHarnessTurnTx(ctx, harnessTurnMapper, session, event); err != nil {
+				return err
+			}
+		}
 
 		run := deploymentRunFromDeployment(input.Run, deployment)
 		run.SessionExternalID = &session.ExternalID
@@ -365,8 +371,15 @@ func (d *DB) ApplyScheduledOccurrenceTx(ctx context.Context, tx *yourbatis.Tx, i
 		if err != nil {
 			return DeploymentRun{}, err
 		}
-		if _, err = insertSessionHistoryTx(ctx, tx, session, input.Events); err != nil {
+		result, err := insertSessionHistoryTx(ctx, tx, session, input.Events)
+		if err != nil {
 			return DeploymentRun{}, err
+		}
+		harnessTurnMapper := NewHarnessTurnMapper(tx)
+		for _, event := range result.Events {
+			if err := enqueueHarnessTurnTx(ctx, harnessTurnMapper, session, event); err != nil {
+				return DeploymentRun{}, err
+			}
 		}
 		run.SessionExternalID = &session.ExternalID
 		run.Error = nil
@@ -415,21 +428,52 @@ func sameDeploymentExecution(left Deployment, right Deployment) bool {
 func (d *DB) CreateDeploymentRunFailure(ctx context.Context, deployment Deployment, run DeploymentRun) (DeploymentRun, error) {
 	var created DeploymentRun
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		runMapper := NewDeploymentRunMapper(executor)
-		deploymentMapper := NewDeploymentMapper(executor)
-		run = deploymentRunFromDeployment(run, deployment)
-		run.SessionExternalID = nil
-		createdRow, err := runMapper.Insert(ctx, deploymentRunWriteParamsFrom(run))
-		if err != nil {
-			return err
-		}
-		if err := updateDeploymentLastRun(ctx, deploymentMapper, deployment.WorkspaceUUID, deployment.ExternalID, run.CreatedAt); err != nil {
-			return err
-		}
-		created = createdRow.run()
-		return nil
+		var err error
+		created, err = d.createDeploymentRunFailureWithExecutor(ctx, executor, deployment, run, nil)
+		return err
 	})
 	return created, err
+}
+
+func (d *DB) CreateDeploymentRunFailureTx(
+	ctx context.Context,
+	tx *yourbatis.Tx,
+	deployment Deployment,
+	run DeploymentRun,
+	autoPauseReason json.RawMessage,
+) (DeploymentRun, error) {
+	return d.createDeploymentRunFailureWithExecutor(ctx, tx, deployment, run, autoPauseReason)
+}
+
+func (d *DB) createDeploymentRunFailureWithExecutor(
+	ctx context.Context,
+	executor yourbatis.Executor,
+	deployment Deployment,
+	run DeploymentRun,
+	autoPauseReason json.RawMessage,
+) (DeploymentRun, error) {
+	runMapper := NewDeploymentRunMapper(executor)
+	deploymentMapper := NewDeploymentMapper(executor)
+	run = deploymentRunFromDeployment(run, deployment)
+	run.SessionExternalID = nil
+	createdRow, err := runMapper.Insert(ctx, deploymentRunWriteParamsFrom(run))
+	if err != nil {
+		return DeploymentRun{}, err
+	}
+	if len(autoPauseReason) > 0 {
+		_, err = deploymentMapper.PauseAfterScheduledRun(ctx, pauseScheduledDeploymentParams{
+			WorkspaceUUID: deployment.WorkspaceUUID,
+			ExternalID:    deployment.ExternalID,
+			PausedReason:  agentJSONArg(autoPauseReason),
+			LastRunAt:     run.CreatedAt,
+		})
+	} else {
+		err = updateDeploymentLastRun(ctx, deploymentMapper, deployment.WorkspaceUUID, deployment.ExternalID, run.CreatedAt)
+	}
+	if err != nil {
+		return DeploymentRun{}, err
+	}
+	return createdRow.run(), nil
 }
 
 func (d *DB) GetDeploymentRun(ctx context.Context, workspaceUUID string, externalID string) (DeploymentRun, error) {

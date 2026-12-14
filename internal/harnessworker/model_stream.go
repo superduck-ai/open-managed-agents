@@ -455,6 +455,20 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 				}
 			}
 			final.TokenAnchor = w.currentTokenAnchor(threadID)
+			if shouldPrepareRequestHeader(req.claim.StepNumber, commit.FinalHistory) {
+				if header, changed := cloudharness.PrepareRequestHeader(
+					commit.FinalHistory,
+					req.claim.Watermark.LatestSummaryAt > 0,
+					req.config.requestModelConfig(),
+					commit.FinalPrompt.System,
+					req.tools,
+				); changed {
+					final.RequestHeader = &codesessions.HarnessRequestHeader{
+						ID:     fmt.Sprintf("%s:%d:request_header", req.claim.Lease.Ref.UUID, req.claim.StepNumber),
+						Header: *header,
+					}
+				}
+			}
 			if err := direct.finish(commitCtx, final); err != nil {
 				return err
 			}
@@ -623,6 +637,14 @@ func effectiveUsage(facts codesessions.ModelRequestUsage, stream *cloudharness.U
 		return usage
 	}
 	return stream
+}
+
+func shouldPrepareRequestHeader(stepNumber int, history []cloudharness.Message) bool {
+	if stepNumber <= 1 {
+		return true
+	}
+	_, hasHeader := cloudharness.LatestRequestHeader(history)
+	return !hasHeader
 }
 
 func outcomeOutputText(transition cloudharness.Transition) string {

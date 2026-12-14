@@ -69,17 +69,22 @@ type HarnessToolResult struct {
 }
 
 type HarnessUserContentBlock struct {
-	Type             string `json:"type"`
-	Text             string `json:"text,omitempty"`
-	SourceType       string `json:"source_type,omitempty"`
-	MediaType        string `json:"media_type,omitempty"`
-	Data             string `json:"data,omitempty"`
-	FileID           string `json:"file_id,omitempty"`
-	URL              string `json:"url,omitempty"`
-	AttachmentSHA256 string `json:"attachment_sha256,omitempty"`
-	SizeBytes        int64  `json:"size_bytes,omitempty"`
-	Width            int    `json:"width,omitempty"`
-	Height           int    `json:"height,omitempty"`
+	Type              string `json:"type"`
+	Text              string `json:"text,omitempty"`
+	SourceType        string `json:"source_type,omitempty"`
+	MediaType         string `json:"media_type,omitempty"`
+	Data              string `json:"data,omitempty"`
+	FileID            string `json:"file_id,omitempty"`
+	URL               string `json:"url,omitempty"`
+	Title             string `json:"title,omitempty"`
+	Context           string `json:"context,omitempty"`
+	AttachmentFileID  string `json:"attachment_file_id,omitempty"`
+	SandboxPath       string `json:"sandbox_path,omitempty"`
+	UnavailableReason string `json:"unavailable_reason,omitempty"`
+	AttachmentSHA256  string `json:"attachment_sha256,omitempty"`
+	SizeBytes         int64  `json:"size_bytes,omitempty"`
+	Width             int    `json:"width,omitempty"`
+	Height            int    `json:"height,omitempty"`
 }
 
 type HarnessUserInput struct {
@@ -92,6 +97,16 @@ func (u HarnessUserInput) HasImages() bool {
 	return slices.ContainsFunc(u.Blocks, func(block HarnessUserContentBlock) bool {
 		return block.Type == messagemedia.BlockImage
 	})
+}
+
+func (u HarnessUserInput) HasDocuments() bool {
+	return slices.ContainsFunc(u.Blocks, func(block HarnessUserContentBlock) bool {
+		return block.Type == messagemedia.BlockDocument
+	})
+}
+
+func (u HarnessUserInput) HasMedia() bool {
+	return u.HasImages() || u.HasDocuments()
 }
 
 type HarnessChoiceOption struct {
@@ -189,6 +204,7 @@ func ParseHarnessUserInput(payload json.RawMessage) (HarnessUserInput, error) {
 	var text strings.Builder
 	blocks := make([]HarnessUserContentBlock, 0, len(input.Content))
 	hasImage := false
+	hasDocument := false
 	for _, raw := range input.Content {
 		var header struct {
 			Type string `json:"type"`
@@ -221,14 +237,38 @@ func ParseHarnessUserInput(payload json.RawMessage) (HarnessUserInput, error) {
 				FileID:     block.Source.FileID,
 				URL:        block.Source.URL,
 			})
+		case messagemedia.BlockDocument:
+			block, err := messagemedia.ParseBlock(raw)
+			if err != nil {
+				return HarnessUserInput{}, err
+			}
+			if err := messagemedia.ValidateInline(block); err != nil {
+				return HarnessUserInput{}, err
+			}
+			hasDocument = true
+			entry := HarnessUserContentBlock{
+				Type:       messagemedia.BlockDocument,
+				SourceType: block.Source.Type,
+				MediaType:  block.InlineMediaType(),
+				Data:       block.Source.Data,
+				FileID:     block.Source.FileID,
+				URL:        block.Source.URL,
+			}
+			if block.Title != nil {
+				entry.Title = *block.Title
+			}
+			if block.Context != nil {
+				entry.Context = *block.Context
+			}
+			blocks = append(blocks, entry)
 		default:
-			return HarnessUserInput{}, errors.New("cloud harness supports text and image blocks only")
+			return HarnessUserInput{}, errors.New("cloud harness supports text, image, and document blocks only")
 		}
 	}
-	if text.Len() == 0 && !hasImage {
-		return HarnessUserInput{}, errors.New("cloud harness requires nonempty text or image content")
+	if text.Len() == 0 && !hasImage && !hasDocument {
+		return HarnessUserInput{}, errors.New("cloud harness requires nonempty text, image, or document content")
 	}
-	if !hasImage {
+	if !hasImage && !hasDocument {
 		blocks = nil
 	}
 	return HarnessUserInput{Text: text.String(), Blocks: blocks, Metadata: input.Metadata}, nil

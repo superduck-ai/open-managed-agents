@@ -39,6 +39,7 @@ func watermarkFromRow(row harnessWatermarkRow) HarnessThreadWatermark {
 type HarnessSequencedMessage struct {
 	Seq     int64
 	ID      string
+	TimeMs  int64
 	RawData string
 	Message harness.Message
 }
@@ -69,9 +70,14 @@ func (s *HarnessConversationStore) LoadSequencedHistoryRange(ctx context.Context
 		if err != nil {
 			return nil, err
 		}
+		var timeMs int64
+		if !row.CreatedAt.IsZero() {
+			timeMs = row.CreatedAt.UnixMilli()
+		}
 		result = append(result, HarnessSequencedMessage{
 			Seq:     row.MessageSeq,
 			ID:      row.MessageID,
+			TimeMs:  timeMs,
 			RawData: row.MessageData,
 			Message: msg,
 		})

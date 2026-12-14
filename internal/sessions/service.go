@@ -308,10 +308,6 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return invalidRequest(err)
 	}
-	cursor, err := decodeSessionCursor(r.URL.Query().Get("page"))
-	if err != nil {
-		return invalidRequest(err)
-	}
 	order, err := parseOrder(r, "desc")
 	if err != nil {
 		return invalidRequest(err)
@@ -337,6 +333,17 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 		return invalidRequest(err)
 	}
 	createdAtLTE, err := httpapi.ParseOptionalTime(r, "created_at[lte]")
+	if err != nil {
+		return invalidRequest(err)
+	}
+	cursorBinding := sessionCursorBinding{
+		Order:        order,
+		CreatedAtGT:  createdAtGT,
+		CreatedAtGTE: createdAtGTE,
+		CreatedAtLT:  createdAtLT,
+		CreatedAtLTE: createdAtLTE,
+	}
+	cursor, err := decodeSessionCursor(r.URL.Query().Get("page"), cursorBinding)
 	if err != nil {
 		return invalidRequest(err)
 	}
@@ -372,11 +379,27 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 		data = append(data, response)
 	}
 	var nextPage *string
-	if hasMore && len(records) > 0 {
-		value := encodeSessionCursor(records[len(records)-1])
-		nextPage = &value
+	var prevPage *string
+	if len(records) > 0 {
+		if cursor != nil && cursor.Backward {
+			value := encodeSessionCursor(records[len(records)-1], false, cursorBinding)
+			nextPage = &value
+			if hasMore {
+				prevValue := encodeSessionCursor(records[0], true, cursorBinding)
+				prevPage = &prevValue
+			}
+		} else {
+			if hasMore {
+				value := encodeSessionCursor(records[len(records)-1], false, cursorBinding)
+				nextPage = &value
+			}
+			if cursor != nil {
+				prevValue := encodeSessionCursor(records[0], true, cursorBinding)
+				prevPage = &prevValue
+			}
+		}
 	}
-	httpapi.WriteJSON(w, http.StatusOK, pageResponse[sessionResponse]{Data: data, NextPage: nextPage})
+	httpapi.WriteJSON(w, http.StatusOK, sessionListPageResponse{Data: data, NextPage: nextPage, PrevPage: prevPage})
 	return nil
 }
 

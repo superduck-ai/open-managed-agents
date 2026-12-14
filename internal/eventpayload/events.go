@@ -98,7 +98,14 @@ func (s *Store) RestoreHarnessTurn(ctx context.Context, turn db.HarnessTurn) (db
 	if err != nil {
 		return db.HarnessTurnMessage{}, err
 	}
-	return db.HarnessTurnMessage{Text: user.Text, Blocks: user.Blocks, Metadata: user.Metadata}, nil
+	return db.HarnessTurnMessage{
+		EventExternalID: message.EventExternalID,
+		Text:            user.Text,
+		Blocks:          user.Blocks,
+		Metadata:        user.Metadata,
+		TraceParent:     message.TraceParent,
+		TraceState:      message.TraceState,
+	}, nil
 }
 
 func assistantEchoKey(raw json.RawMessage, eventType string) (requestID, source, key string, err error) {

@@ -275,3 +275,60 @@ func TestHarnessModelStreamCommitsRuntimeContextSnapshot(t *testing.T) {
 		t.Fatalf("captured runtime-context message = %#v", captured.InjectedMessages[0].Message)
 	}
 }
+
+func TestHarnessModelStreamCommitsAndValidatesRequestHeader(t *testing.T) {
+	var captured *db.HarnessModelCompletion
+	sink := &capturingHarnessCompactionSink{
+		onPublish: func(_ []json.RawMessage, commit *db.HarnessModelCompletion) {
+			captured = commit
+		},
+	}
+	service := &Service{sink: sink}
+	request := &ModelRequest{
+		StartID:       "sevt_start",
+		CodeSessionID: "cse_test",
+		ThreadID:      "sthr_primary",
+		Model:         "claude-sonnet-4-6",
+		harnessLease:  &db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-hdr"}, Epoch: 1},
+	}
+	cfg := harness.RequestModelConfig{
+		Provider:        "anthropic",
+		Model:           "anthropic/claude-sonnet-4-6",
+		APIBackend:      "messages",
+		MaxOutputTokens: 16384,
+	}
+	header := harness.RequestHeader{
+		Reason: harness.RequestHeaderReasonInitial,
+		Digest: harness.ComputeRequestHeaderDigest(cfg, "system prompt", nil),
+		Config: cfg,
+		System: "system prompt",
+	}
+	final := HarnessModelFinal{
+		Facts:  HarnessModelFacts{EndedAt: time.Date(2026, 12, 10, 1, 0, 0, 0, time.UTC)},
+		Blocks: []HarnessModelBlock{{Index: 0, Text: "done"}},
+		RequestHeader: &HarnessRequestHeader{
+			ID:     "turn-hdr:1:request_header",
+			Header: header,
+		},
+		Next: HarnessModelDone,
+	}
+	if err := service.EndModelRequest(t.Context(), request, final.requestResult(request)); err != nil {
+		t.Fatalf("EndModelRequest with request header failed: %v", err)
+	}
+	if captured == nil || captured.RequestHeader == nil || captured.RequestHeader.ID != "turn-hdr:1:request_header" {
+		t.Fatalf("captured request header = %#v", captured)
+	}
+	gotHeader, ok := captured.RequestHeader.Message.(harness.RequestHeader)
+	if !ok || gotHeader.Digest != header.Digest || gotHeader.System != "system prompt" {
+		t.Fatalf("captured request header message = %#v", captured.RequestHeader.Message)
+	}
+
+	invalid := final
+	invalid.RequestHeader = &HarnessRequestHeader{
+		ID:     "turn-hdr:1:request_header",
+		Header: harness.RequestHeader{Reason: "invalid"},
+	}
+	if err := service.EndModelRequest(t.Context(), request, invalid.requestResult(request)); err == nil {
+		t.Fatal("expected invalid request header to fail validation")
+	}
+}

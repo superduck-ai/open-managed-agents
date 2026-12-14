@@ -69,6 +69,7 @@ type ModelRequestResult struct {
 	harnessNext                HarnessModelNext
 	harnessAssistantBlocks     []harness.AssistantBlock
 	harnessReasoning           []harness.ReasoningBlock
+	harnessRequestHeader       *harness.MessageWithID
 	harnessInjectedMessages    []harness.MessageWithID
 	harnessContinueMessages    []harness.MessageWithID
 	harnessCompact             bool
@@ -358,6 +359,9 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 				commit = &db.HarnessModelCompletion{CompactionSummary: result.harnessCompactionSummary}
 			}
 		} else {
+			if err := validateHarnessRequestHeader(result.harnessRequestHeader); err != nil {
+				return err
+			}
 			if err := validateHarnessInjectedMessages(result.harnessInjectedMessages); err != nil {
 				return err
 			}
@@ -407,6 +411,7 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 		commit = &db.HarnessModelCompletion{
 			Message:             assistant,
 			Pending:             completion.Pending,
+			RequestHeader:       result.harnessRequestHeader,
 			InjectedMessages:    result.harnessInjectedMessages,
 			ContinueMessages:    result.harnessContinueMessages,
 			Compact:             result.harnessCompact,
@@ -529,6 +534,28 @@ func (s *Service) harnessRequestHasSkills(ctx context.Context, request *ModelReq
 		return false, err
 	}
 	return AgentSnapshotHasSkills(snapshot)
+}
+
+func validateHarnessRequestHeader(record *harness.MessageWithID) error {
+	if record == nil {
+		return nil
+	}
+	if record.ID == "" {
+		return fmt.Errorf("%w: harness request header requires an id", ErrProtocol)
+	}
+	header, ok := record.Message.(harness.RequestHeader)
+	if !ok {
+		return fmt.Errorf("%w: harness request header must carry a request header message", ErrProtocol)
+	}
+	switch header.Reason {
+	case harness.RequestHeaderReasonInitial, harness.RequestHeaderReasonChange, harness.RequestHeaderReasonCompaction:
+	default:
+		return fmt.Errorf("%w: invalid harness request header reason %q", ErrProtocol, header.Reason)
+	}
+	if header.Digest == "" || header.Config.Model == "" {
+		return fmt.Errorf("%w: harness request header requires digest and model", ErrProtocol)
+	}
+	return nil
 }
 
 func validateHarnessInjectedMessages(messages []harness.MessageWithID) error {

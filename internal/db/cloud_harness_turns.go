@@ -104,6 +104,7 @@ type HarnessModelCompletion struct {
 	Pending             harness.Work
 	UserText            string
 	UserBlocks          []harness.UserContentBlock
+	RequestHeader       *harness.MessageWithID
 	InjectedMessages    []harness.MessageWithID
 	ContinueMessages    []harness.MessageWithID
 	Compact             bool

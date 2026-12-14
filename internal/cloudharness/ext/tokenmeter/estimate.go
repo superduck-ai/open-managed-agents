@@ -174,6 +174,25 @@ func analyzeUserMessage(value harness.UserMessage) analyzedNode {
 			node.files = append(node.files, file)
 			node.fileStructuralTokens += structural
 			contentTokens += structural
+		case "document":
+			if block.MediaType == "text/plain" && block.Data != "" {
+				contentTokens += EstimateTextBlockTokens(block.Data)
+				if block.Title != "" {
+					contentTokens += EstimateTextTokens(block.Title)
+				}
+				if block.Context != "" {
+					contentTokens += EstimateTextTokens(block.Context)
+				}
+				continue
+			}
+			file := fileOccurrenceFromUserBlock(block)
+			if file.FileID == "" {
+				file.FileID = block.AttachmentFileID
+			}
+			structural := EstimateFileReference(file)
+			node.files = append(node.files, file)
+			node.fileStructuralTokens += structural
+			contentTokens += structural
 		default:
 			contentTokens += estimateJSONBlock(block)
 		}

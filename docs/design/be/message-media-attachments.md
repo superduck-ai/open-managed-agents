@@ -68,6 +68,15 @@ Brain 收到 `file` 来源图片后，通过当前 worker 凭证读取本 Sessio
 
 源图片缺失、解码或大小拒绝时单张降级为附件不可用文本；网络或远端服务失败不确认输入，允许恢复重投。原生图片支持能力过滤、视觉 token 估算和预算卸载；详细接口、范围和黑盒验收见 [Brain 远端图片附件](brain-image-attachments.md)。
 
+## Cloud Harness 文档表示
+
+Cloud Harness 支持 `user.message` 中的 `document` 块（`text`、`base64` PDF、`file`、`url` 四种来源及 `title`、`context` 属性，与 CMA `BetaManagedAgentsDocumentBlock` 契约一致；含文档或图片的消息放宽至 4 MiB 单事件上限）。
+
+- **事务外幂等物化与持久化**：`publishHarnessTurn`（覆盖 `send events`、`initial_events` 及 outbox 重试）在投递前于事务外将 `base64`/`file`/`url` 文档幂等物化到会话私有 Filestore `/uploads/message_attachments/<event>/<index><ext>`，填充 `attachment_file_id` 与沙箱只读路径 `sandbox_path`（`/mnt/session/uploads/message_attachments/...`）、清空 PDF 原始 `data`，并将规范化后的 `blocks` 回写持久化到 `harness_turns.input_message`，避免后续重放、中断恢复或完成写历史时重复携带原始字节或丢失快照语义。
+- **纯文本文档内联**：`source.type=text` 及物化后 `media_type=text/plain` 且不超过 256 KiB 的有效 UTF-8 文件，在模型请求中序列化为结构化 JSON `TextPart`（`{"type":"document","title":...,"context":...,"content":...}`），对 Anthropic 与 OpenAI-compat 路由一致可用。
+- **PDF 与大文档按普通文件挂载**：PDF 不直接走多模态 `FilePart`，而是以携带 `media_type`、`title`、`context`、`size` 和 `sandbox_path` 的文本提示投影给模型，由 Agent 通过沙箱工具（如 `Read` / `Bash`）读取只读挂载文件。永久性失败（文件缺失、非 UTF-8、URL 拒绝）单块降级为不可用占位文本；瞬时存储/网络错误向上返回走重试。
+- **压缩兼容**：纯文档消息（无普通 `text` 块）在触发 compaction continuation 时由文档块合成非空原始用户提示摘要。
+
 ## 验收覆盖
 
 - `internal/messagemedia`：来源与 URL 校验、文件头匹配、候选类型、路径与引用。

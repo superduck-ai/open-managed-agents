@@ -61,7 +61,7 @@
         ORDER BY message_seq
     </select>
     <select id="LoadSequencedMessages" resultType="harnessSequencedMessageRow">
-        SELECT message_seq, message_id, message_data FROM harness_conversation_history WHERE <include refid="thread"/>
+        SELECT message_seq, message_id, message_data, created_at FROM harness_conversation_history WHERE <include refid="thread"/>
         <if test="startFrom != nil">AND message_seq &gt; #{startFrom}</if>
         <if test="upTo != nil">AND message_seq &lt;= #{upTo}</if>
         ORDER BY message_seq

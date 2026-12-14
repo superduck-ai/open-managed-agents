@@ -33,6 +33,7 @@ func makeEntry(sessionUUID, threadUUID string, texts ...string) *persistence.Thr
 		msgs = append(msgs, persistence.SequencedMessage{
 			Seq:     int64(i + 1),
 			ID:      "m-" + text,
+			TimeMs:  1734000000000 + int64(i+1)*1000,
 			RawData: raw,
 			Message: msg,
 		})
@@ -47,7 +48,7 @@ func makeEntry(sessionUUID, threadUUID string, texts ...string) *persistence.Thr
 
 func TestJSONLStoreRejectsUnsupportedVersionCorruptHeaderAndClosedHandle(t *testing.T) {
 	root := t.TempDir()
-	store := mustStore(t, jsonl.Options{Root: root})
+	store := mustStore(t, jsonl.Options{Root: root, Compression: jsonl.CompressionNone})
 
 	if _, err := store.Load("s1", "missing-thread"); !errors.Is(err, persistence.ErrNotFound) {
 		t.Fatalf("missing Load err = %v, want ErrNotFound", err)
@@ -133,7 +134,7 @@ func TestJSONLStoreEnforcesCrossProcessLockOnUnix(t *testing.T) {
 
 func TestJSONLStorePathSafetyRoundTripStatListAndTornTailSelfHeal(t *testing.T) {
 	root := t.TempDir()
-	store := mustStore(t, jsonl.Options{Root: root, SyncWrites: true})
+	store := mustStore(t, jsonl.Options{Root: root, SyncWrites: true, Compression: jsonl.CompressionNone})
 
 	traversalID := "../../../etc/passwd"
 	safePath := store.FilePath(traversalID)
@@ -150,18 +151,22 @@ func TestJSONLStorePathSafetyRoundTripStatListAndTornTailSelfHeal(t *testing.T) 
 		t.Fatal(err)
 	}
 	loaded, err := store.Load("s1", traversalID)
-	if err != nil || len(loaded.Messages) != 2 || loaded.MaxSeq != 2 {
+	if err != nil || len(loaded.Messages) != 2 || loaded.MaxSeq != 2 || loaded.Messages[0].TimeMs != 1734000001000 || loaded.Messages[1].TimeMs != 1734000002000 {
 		t.Fatalf("loaded traversal entry = (%+v, %v)", loaded, err)
 	}
 
 	codec := persistence.JSONMessageCodec{}
 	msg3 := harness.AssistantMessage{Text: "three"}
 	raw3, _ := codec.EncodeMessage(msg3)
-	delta := []persistence.SequencedMessage{{Seq: 3, ID: "m-three", RawData: raw3, Message: msg3}}
+	delta := []persistence.SequencedMessage{{Seq: 3, ID: "m-three", TimeMs: 1734000003000, RawData: raw3, Message: msg3}}
 	entry.Messages = append(entry.Messages, delta...)
 	entry.MaxSeq = 3
 	if err := store.Append(entry, delta); err != nil {
 		t.Fatal(err)
+	}
+	reloaded, err := store.Load("s1", traversalID)
+	if err != nil || len(reloaded.Messages) != 3 || reloaded.Messages[2].TimeMs != 1734000003000 {
+		t.Fatalf("reloaded after append = (%+v, %v)", reloaded, err)
 	}
 
 	snap, err := store.Stat(traversalID)
@@ -177,7 +182,7 @@ func TestJSONLStorePathSafetyRoundTripStatListAndTornTailSelfHeal(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = f.WriteString(`{"seq":4,"id":"torn","crc":123`)
+	_, _ = f.WriteString(`{"seq":4,"id":"torn","time":1734000004000,"raw":{"kind":"user"`)
 	_ = f.Close()
 
 	healed, err := store.Load("s1", traversalID)
@@ -190,7 +195,7 @@ func TestJSONLStorePathSafetyRoundTripStatListAndTornTailSelfHeal(t *testing.T) 
 	}
 
 	budgetRoot := t.TempDir()
-	budgetStore := mustStore(t, jsonl.Options{Root: budgetRoot, MaxBytes: 600, MaxAge: time.Hour})
+	budgetStore := mustStore(t, jsonl.Options{Root: budgetRoot, MaxBytes: 600, MaxAge: time.Hour, Compression: jsonl.CompressionNone})
 	small1 := makeEntry("s1", "thread-1", "short-1")
 	small2 := makeEntry("s1", "thread-2", "short-2")
 	small3 := makeEntry("s1", "thread-3", strings.Repeat("long-", 20))
@@ -202,5 +207,43 @@ func TestJSONLStorePathSafetyRoundTripStatListAndTornTailSelfHeal(t *testing.T) 
 	_, usedBytes := budgetStore.Usage()
 	if usedBytes > 600 {
 		t.Fatalf("disk budget exceeded: usedBytes=%d > 600", usedBytes)
+	}
+}
+
+func TestJSONLStoreInvalidTimestampAndPreviousVersionRejection(t *testing.T) {
+	root := t.TempDir()
+	store := mustStore(t, jsonl.Options{Root: root, Compression: jsonl.CompressionNone})
+
+	entry := makeEntry("s1", "thread-ts", "one", "two")
+	if err := store.Rewrite(entry); err != nil {
+		t.Fatal(err)
+	}
+	path := store.FilePath("thread-ts")
+	rawBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(rawBytes), `"time":1734000002000`, `"time":-1`, 1)
+	if tampered == string(rawBytes) {
+		t.Fatalf("expected canonical time field in %s", string(rawBytes))
+	}
+	if err := os.WriteFile(path, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	healed, err := store.Load("s1", "thread-ts")
+	if err != nil || len(healed.Messages) != 1 || healed.Messages[0].TimeMs != 1734000001000 {
+		t.Fatalf("invalid time self-heal = (%+v, %v), want 1 valid message", healed, err)
+	}
+
+	legacyPath := store.FilePath("legacy-v2")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyPath, []byte(`{"v":2,"session_uuid":"s1","thread_uuid":"legacy-v2","summary_seq":0}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var fmtErr *persistence.FormatUnsupportedError
+	if _, err := store.Load("s1", "legacy-v2"); !errors.As(err, &fmtErr) || fmtErr.Version != 2 || fmtErr.SupportedVersion != jsonl.SchemaVersion {
+		t.Fatalf("legacy v2 Load err = %v, want FormatUnsupportedError(2 -> %d)", err, jsonl.SchemaVersion)
 	}
 }

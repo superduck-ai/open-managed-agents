@@ -64,6 +64,13 @@ func TestHarnessTurnMapperBindings(t *testing.T) {
 			wantSQLFragments: []string{"UPDATE harness_turns SET published_at = now()", "thread_uuid = $2", "turn_uuid = $3", "published_at IS NULL"},
 		},
 		{
+			statement: harnessTurnMapperUpdateInputMessageStatement, bound: buildHarnessTurnMapperUpdateInputMessage(dialect, ref, `{"text":"updated"}`),
+			wantID: "HarnessTurnMapper.UpdateInputMessage", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames:          []string{"inputMessage", "ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},
+			wantSensitiveArgumentNames: []string{"inputMessage"},
+			wantSQLFragments:           []string{"UPDATE harness_turns SET input_message = $1", "session_uuid = $2", "thread_uuid = $3", "turn_uuid = $4"},
+		},
+		{
 			statement: harnessTurnMapperSetQueuedStateStatement, bound: buildHarnessTurnMapperSetQueuedState(dialect, ref, harnessTurnClaimed),
 			wantID: "HarnessTurnMapper.SetQueuedState", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"state", "ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},

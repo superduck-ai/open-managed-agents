@@ -31,7 +31,7 @@ func TestHarnessConversationHistoryBindings(t *testing.T) {
 		statement: harnessConversationMapperLoadSequencedMessagesStatement, bound: seqBound,
 		wantID: "HarnessConversationMapper.LoadSequencedMessages", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID", "startFrom", "upTo"},
-		wantSQLFragments:  []string{"SELECT message_seq, message_id, message_data FROM harness_conversation_history", "thread_uuid = $2", "message_seq > $3", "message_seq <= $4", "ORDER BY message_seq"},
+		wantSQLFragments:  []string{"SELECT message_seq, message_id, message_data, created_at FROM harness_conversation_history", "thread_uuid = $2", "message_seq > $3", "message_seq <= $4", "ORDER BY message_seq"},
 	})
 	seqUnbounded := buildHarnessConversationMapperLoadSequencedMessages(yourbatis.DialectPostgres, key, nil, nil)
 	if len(seqUnbounded.Values()) != 2 {

@@ -77,6 +77,10 @@
         UPDATE harness_turns SET published_at = now()
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND published_at IS NULL
     </update>
+    <update id="UpdateInputMessage" result="exec">
+        UPDATE harness_turns SET input_message = #{inputMessage,sensitive=true}
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID}
+    </update>
     <update id="SetQueuedState" result="rows">
         UPDATE harness_turns SET state = #{state}
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND state = 'queued'

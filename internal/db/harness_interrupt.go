@@ -659,17 +659,22 @@ func convertHarnessUserContentBlocks(blocks []sessioncontract.HarnessUserContent
 	converted := make([]harness.UserContentBlock, len(blocks))
 	for i, block := range blocks {
 		converted[i] = harness.UserContentBlock{
-			Type:             block.Type,
-			Text:             block.Text,
-			SourceType:       block.SourceType,
-			MediaType:        block.MediaType,
-			Data:             block.Data,
-			URL:              block.URL,
-			FileID:           block.FileID,
-			AttachmentSHA256: block.AttachmentSHA256,
-			SizeBytes:        block.SizeBytes,
-			Width:            block.Width,
-			Height:           block.Height,
+			Type:              block.Type,
+			Text:              block.Text,
+			SourceType:        block.SourceType,
+			MediaType:         block.MediaType,
+			Data:              block.Data,
+			URL:               block.URL,
+			FileID:            block.FileID,
+			Title:             block.Title,
+			Context:           block.Context,
+			AttachmentFileID:  block.AttachmentFileID,
+			SandboxPath:       block.SandboxPath,
+			UnavailableReason: block.UnavailableReason,
+			AttachmentSHA256:  block.AttachmentSHA256,
+			SizeBytes:         block.SizeBytes,
+			Width:             block.Width,
+			Height:            block.Height,
 		}
 	}
 	return converted

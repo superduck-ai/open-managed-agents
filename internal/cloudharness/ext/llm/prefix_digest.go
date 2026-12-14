@@ -76,6 +76,10 @@ func ComputePrefixDigest(systemPrompt string, tools []harness.ToolSchema, prefix
 		})
 	}
 	for _, msg := range prefix {
+		switch msg.(type) {
+		case harness.RequestHeader, harness.UnknownMessage:
+			continue
+		}
 		env.Prefix = append(env.Prefix, canonicalizeDigestMessage(msg))
 	}
 	encoded, err := json.Marshal(env)

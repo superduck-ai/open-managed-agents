@@ -2,6 +2,7 @@ package fantasy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -891,5 +892,33 @@ func TestFantasyModelDropsUnsignedInterruptedReasoningOnReplay(t *testing.T) {
 	want := []fantasysdk.MessagePart{fantasysdk.TextPart{Text: "partial answer"}}
 	if !reflect.DeepEqual(replayed, want) {
 		t.Fatalf("replayed interrupted assistant = %#v, want %#v", replayed, want)
+	}
+}
+
+func TestFantasyModelSkipsLogOnlyRequestHeader(t *testing.T) {
+	model := &stepTestModel{
+		parts: []fantasysdk.StreamPart{
+			{Type: fantasysdk.StreamPartTypeTextDelta, ID: "0", Delta: "ok"},
+			{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonStop},
+		},
+	}
+	history := []harness.Message{
+		harness.RequestHeader{
+			Reason: harness.RequestHeaderReasonInitial,
+			Digest: "digest-1",
+			Config: harness.RequestModelConfig{Model: "m1"},
+			System: "sys",
+		},
+		harness.UnknownMessage{
+			Kind: "future_annotation",
+			Raw:  json.RawMessage(`{"kind":"future_annotation","ignorable":true}`),
+		},
+		harness.UserMessage{Text: "hello"},
+	}
+	if _, err := NewModel(model, nil).Complete(t.Context(), history); err != nil {
+		t.Fatalf("Complete failed: %v", err)
+	}
+	if len(model.calls) != 1 || len(model.calls[0].Prompt) != 1 || model.calls[0].Prompt[0].Role != fantasysdk.MessageRoleUser {
+		t.Fatalf("unexpected outbound prompt: %#v", model.calls)
 	}
 }

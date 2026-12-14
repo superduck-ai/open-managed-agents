@@ -29,9 +29,8 @@ import (
 )
 
 const (
-	maxDeploymentBodySize      = 4 << 20
-	managedAgentsBeta          = "managed-agents-2026-04-01"
-	defaultAnthropicAPIVersion = "2023-06-01"
+	maxDeploymentBodySize = 4 << 20
+	managedAgentsBeta     = "managed-agents-2026-04-01"
 )
 
 type Handler struct {
@@ -645,6 +644,7 @@ func (h *Handler) runRoute(w http.ResponseWriter, r *http.Request) error {
 		}
 		return h.writeRunReferenceFailure(w, r, principal, deployment, runError("session_resource_not_found_error", err.Error()))
 	}
+	h.deployments.applyCloudHarnessExecution(r.Context(), deployment, &preparedRun)
 	run, _, _, _, err := h.deployments.CreateManualRun(r.Context(), db.CreateManualDeploymentRunInput{
 		DeploymentExternalID: deployment.ExternalID,
 		Session:              preparedRun.Session,
@@ -686,14 +686,27 @@ func (h *Handler) writeRunReferenceFailure(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		return internalError("Could not create deployment run", fmt.Errorf("encode failed deployment run %q error: %w", runID, err))
 	}
-	run, err := h.db.CreateDeploymentRunFailure(r.Context(), deployment, db.DeploymentRun{
+	var pausedReasonJSON json.RawMessage
+	if shouldAutoPause(runError) {
+		pausedReasonJSON, err = jsonx.Encode(deploymentPausedReason{Type: "error", Error: runError})
+		if err != nil {
+			return internalError("Could not create deployment run", fmt.Errorf("encode failed deployment run %q pause reason: %w", runID, err))
+		}
+	}
+	failedRun := db.DeploymentRun{
 		UUID:                uuid.NewV4().String(),
 		ExternalID:          runID,
 		CreatedByAPIKeyUUID: principal.APIKeyUUID,
 		Error:               runErrorJSON,
 		TriggerType:         "manual",
 		CreatedAt:           now,
-	})
+	}
+	var run db.DeploymentRun
+	if h.deployments != nil {
+		run, err = h.deployments.CreateManualRunFailure(r.Context(), deployment, failedRun, pausedReasonJSON)
+	} else {
+		run, err = h.db.CreateDeploymentRunFailure(r.Context(), deployment, failedRun)
+	}
 	if err != nil {
 		return internalError("Could not create deployment run", fmt.Errorf("create failed deployment run %q: %w", runID, err))
 	}
@@ -1079,6 +1092,20 @@ func sessionEventsFromInitialEvents(raw json.RawMessage, now time.Time) ([]db.Se
 			ProcessedAt: now,
 			CreatedAt:   now,
 		})
+	}
+	if len(events) > 0 {
+		statusID, err := ids.New("sevt_")
+		if err != nil {
+			return nil, nil, markRunPreparationRetryable(err)
+		}
+		runningEvent := db.SessionEvent{
+			UUID:        uuid.NewV4().String(),
+			ExternalID:  statusID,
+			EventType:   "session.status_running",
+			ProcessedAt: now,
+			CreatedAt:   now,
+		}
+		events = append([]db.SessionEvent{runningEvent}, events...)
 	}
 	outcomesRaw, err := jsonx.Encode(outcomes)
 	if err != nil {
@@ -1533,7 +1560,7 @@ func deploymentAPIContractEnabled(r *http.Request) bool {
 	if ok && principal.CredentialType == auth.CredentialTypePlatformSession && r.URL.Query().Get("beta") == "true" {
 		return true
 	}
-	if strings.TrimSpace(r.Header.Get("anthropic-version")) != defaultAnthropicAPIVersion {
+	if strings.TrimSpace(r.Header.Get("anthropic-version")) == "" {
 		return false
 	}
 	for _, value := range r.Header.Values("anthropic-beta") {

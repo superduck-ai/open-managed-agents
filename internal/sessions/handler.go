@@ -87,6 +87,12 @@ type pageResponse[T any] struct {
 	NextPage *string `json:"next_page"`
 }
 
+type sessionListPageResponse struct {
+	Data     []sessionResponse `json:"data"`
+	NextPage *string           `json:"next_page"`
+	PrevPage *string           `json:"prev_page"`
+}
+
 type sessionResponse struct {
 	ID                 string            `json:"id"`
 	Agent              json.RawMessage   `json:"agent"`

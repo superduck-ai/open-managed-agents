@@ -74,9 +74,9 @@ func validateHarnessInputs(session db.Session, events []db.SessionEvent) error {
 			if parseErr != nil {
 				return parseErr
 			}
-			if input.HasImages() {
+			if input.HasMedia() {
 				if len(event.Payload) > sessioncontract.HarnessImageInputMaxBytes {
-					return errors.New("cloud harness accepts image input events up to 4 MiB")
+					return errors.New("cloud harness accepts image or document input events up to 4 MiB")
 				}
 			} else if len(event.Payload) > sessioncontract.HarnessInputMaxBytes {
 				return errors.New("cloud harness accepts input events up to 512 KiB")
@@ -91,7 +91,7 @@ func validateHarnessInputs(session db.Session, events []db.SessionEvent) error {
 			}
 			_, err = sessioncontract.ParseHarnessChoiceResponse(event.Payload)
 		default:
-			return errors.New("cloud harness accepts text or image messages, interrupts, tool confirmations, and answers to pending questions")
+			return errors.New("cloud harness accepts text, image, or document messages, interrupts, tool confirmations, and answers to pending questions")
 		}
 		if err != nil {
 			return err
@@ -172,7 +172,15 @@ func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurn
 		return nil, err
 	}
 	completion.UserText = inputMessage.Text
-	blocks, err := h.externalizeHarnessUserBlocks(ctx, ref, codesessions.HarnessUserBlocks(inputMessage.Blocks))
+	userBlocks := codesessions.HarnessUserBlocks(inputMessage.Blocks)
+	if h.codeSessions != nil {
+		var prepErr error
+		userBlocks, prepErr = h.codeSessions.PrepareHarnessUserDocuments(ctx, ref, inputMessage.EventExternalID, userBlocks)
+		if prepErr != nil {
+			return nil, prepErr
+		}
+	}
+	blocks, err := h.externalizeHarnessUserBlocks(ctx, ref, userBlocks)
 	if err != nil {
 		return nil, err
 	}

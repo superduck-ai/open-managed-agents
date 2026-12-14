@@ -287,6 +287,9 @@ func NewServer(deps ServerDeps) *Server {
 	if cloudHarnessInitializer != nil {
 		s.sessions.WithCloudHarnessInitializer(cloudHarnessInitializer)
 	}
+	if deps.Deployments != nil {
+		deps.Deployments.WithCloudHarness(deps.Config.EnvironmentRunner.CloudHarness, cloudHarnessInitializer, codeSessionService)
+	}
 	evaluationHandler := newEvaluationHandler(deps, s.sessions, componentLogger("evaluations"))
 	s.configureTunnels(mcpCatalogHandler, rootLogger, deps.TunnelPresence)
 	router := chi.NewRouter()

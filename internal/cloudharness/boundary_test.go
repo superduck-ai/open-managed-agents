@@ -79,6 +79,9 @@ func TestCloudHarnessDependsOnlyOnStdlib(t *testing.T) {
 			if dir == "ext/llm/fantasy" && isAllowedFantasySDKImport(importPath) {
 				continue
 			}
+			if dir == "ext/persistence/jsonl" && isAllowedJSONLPersistenceImport(importPath) {
+				continue
+			}
 			t.Errorf("%s imports disallowed non-stdlib package %q", path, importPath)
 		}
 		return nil
@@ -92,4 +95,8 @@ func isAllowedFantasySDKImport(importPath string) bool {
 	return importPath == "charm.land/fantasy" ||
 		strings.HasPrefix(importPath, "charm.land/fantasy/") ||
 		importPath == "golang.org/x/net/http2"
+}
+
+func isAllowedJSONLPersistenceImport(importPath string) bool {
+	return importPath == "github.com/klauspost/compress/zstd"
 }

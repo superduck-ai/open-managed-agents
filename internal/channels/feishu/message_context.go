@@ -2,13 +2,10 @@ package feishu
 
 import (
 	"context"
-	"encoding/json"
-	"encoding/json/jsontext"
 	"strings"
 	"time"
 
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
-	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 )
 
@@ -44,7 +41,13 @@ func (f *Adapter) readMessageContext(ctx context.Context, chatID, messageID, lab
 		if larkcore.StringValue(item.ChatId) != chatID || larkcore.BoolValue(item.Deleted) {
 			break
 		}
-		body, err := f.referenceBody(ctx, item, items)
+		kind := larkcore.StringValue(item.MsgType)
+		var body string
+		if kind == "merge_forward" {
+			body, err = formatMergeForwardTree(ctx, messageID, items, f.fetchMessageItems)
+		} else {
+			body = formatMessageBody(kind, item)
+		}
 		if err != nil || body == "" {
 			break
 		}
@@ -58,26 +61,4 @@ func truncateMessageContext(body string) string {
 		return body
 	}
 	return strings.ToValidUTF8(body[:messageContextLimit], "") + "\n[其余内容已省略]"
-}
-
-func (f *Adapter) referenceBody(ctx context.Context, item *larkim.Message, items []*larkim.Message) (string, error) {
-	kind := larkcore.StringValue(item.MsgType)
-	switch {
-	case kind == "merge_forward":
-		return formatMergeForwardTree(ctx, larkcore.StringValue(item.MessageId), items, f.fetchMessageItems)
-	case kind == "interactive" && item.Body != nil:
-		return formatInteractiveCardContent(larkcore.StringValue(item.Body.Content)), nil
-	default:
-		return formatMergeForwardChildBody(kind, item), nil
-	}
-}
-
-func cardUserText(raw string) string {
-	var card struct {
-		UserDSL string `json:"user_dsl"`
-	}
-	if json.Unmarshal([]byte(raw), &card) != nil || jsontext.Value(card.UserDSL).Kind() != '{' {
-		return ""
-	}
-	return formatInteractiveCardContent(card.UserDSL)
 }

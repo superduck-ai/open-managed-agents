@@ -1,6 +1,7 @@
 package channels
 
 import (
+	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -36,6 +37,16 @@ func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 			want: []string{"飞书引用原文", "暂时无法读取", "本条正文"}, lookupStatus: http.StatusBadRequest,
 		},
 		{
+			name: "引用损坏卡片时保留提问", kind: "text", content: `{"text":"当前问题"}`, parent: "om_quote", lookup: "om_quote",
+			response: `{"code":0,"data":{"items":[{"message_id":"om_quote","chat_id":"oc_context","msg_type":"interactive","body":{"content":"{"}}]}}`,
+			want:     []string{"原消息不可读", "当前问题"}, absent: []string{"[interactive card]"},
+		},
+		{
+			name: "合并转发中损坏卡片保留占位", kind: "merge_forward", content: "Merged and Forwarded Message", lookup: "om_current",
+			response: `{"code":0,"data":{"items":[{"message_id":"om_current","chat_id":"oc_context","msg_type":"merge_forward"},{"message_id":"om_child","upper_message_id":"om_current","msg_type":"interactive","body":{"content":"{"}}]}}`,
+			want:     []string{"forwarded_messages", "[interactive card]"}, absent: []string{"原消息不可读"},
+		},
+		{
 			name: "先读卡片事件的原始DSL", kind: "interactive",
 			content: `{"elements":[[{"tag":"text","text":"升级客户端"}]],"user_dsl":"{\"schema\":\"2.0\",\"body\":{\"elements\":[{\"tag\":\"markdown\",\"content\":\"卡片正文\"}]}}"}`,
 			want:    []string{"飞书交互卡片", "卡片正文"}, absent: []string{"升级客户端", "[interactive card]", `"schema":`, `"tag":`},
@@ -58,7 +69,7 @@ func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 		{
 			name: "卡片事件保留表格列名与行内容", kind: "interactive",
 			content: `{"user_dsl":` + strconv.Quote(tableCard) + `}`,
-			want:    []string{"入库单", "商品", "数量", "状态", "商品A | 3", "已入库", `商品B | 5 | \n商品B | 5 |`, "合计 13 件"},
+			want:    []string{"入库单", "商品", "数量", "状态", "商品A | 3", "已入库", "商品B | 5 | \n商品B | 5 |", "合计 13 件"},
 		},
 		{
 			name: "引用卡片保留表格列名与行内容", kind: "text", content: `{"text":"表格里有什么"}`, parent: "om_quote", lookup: "om_quote",
@@ -144,7 +155,14 @@ func TestFeishuMessageContextReachesAssistant(t *testing.T) {
 			for len(recorder.snapshot()) == 0 && time.Now().Before(deadline) {
 				time.Sleep(time.Millisecond)
 			}
-			body := strings.Join(recorder.snapshot(), "")
+			requestsSent := recorder.snapshot()
+			var request struct {
+				Events []omaEvent `json:"events"`
+			}
+			if len(requestsSent) != 1 || json.Unmarshal([]byte(requestsSent[0]), &request) != nil || len(request.Events) != 1 || request.Events[0].Type != "user.message" {
+				t.Fatalf("预期提交一条用户消息，实际收到 %v", requestsSent)
+			}
+			body := eventText(request.Events[0])
 			for _, want := range tc.want {
 				if !strings.Contains(body, want) {
 					t.Fatalf("模型输入缺少 %q: %s", want, body)

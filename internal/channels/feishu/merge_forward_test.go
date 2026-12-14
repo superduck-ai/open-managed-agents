@@ -325,12 +325,12 @@ func TestFeishuMergeForwardRetriesTransientFailureAndRejectsEmptyOrPermanentErro
 
 func TestFormatInteractiveCardContentHandlesUserDSLAndRawFallback(t *testing.T) {
 	userDSL := `{"elements":[{"tag":"div","text":{"tag":"lark_md","content":"请升级客户端"}}],"user_dsl":"{\"schema\":\"2.0\",\"header\":{\"title\":{\"tag\":\"plain_text\",\"content\":\"审批结果\"}},\"body\":{\"elements\":[{\"tag\":\"markdown\",\"content\":\"已通过\"}]}}"}`
-	got := formatInteractiveCardContent(userDSL)
+	got := formatInteractiveCardContent(userDSL, false)
 	if !strings.Contains(got, "审批结果") || !strings.Contains(got, "已通过") || strings.Contains(got, "请升级客户端") {
 		t.Fatalf("expected user_dsl content, got: %s", got)
 	}
 	buttonOnly := `{"elements":[{"tag":"action","actions":[{"tag":"button","value":{"k":"v"}}]}]}`
-	gotFallback := formatInteractiveCardContent(buttonOnly)
+	gotFallback := formatInteractiveCardContent(buttonOnly, false)
 	if !strings.Contains(gotFallback, "<interactive_card>") || !strings.Contains(gotFallback, `"button"`) {
 		t.Fatalf("expected raw interactive_card fallback, got: %s", gotFallback)
 	}
@@ -343,7 +343,7 @@ func TestMergeForwardChildBodyReplacesWholeMentionTokens(t *testing.T) {
 		Body:     &larkim.MessageBody{Content: new(body)},
 		Mentions: []*larkim.Mention{{Key: new("@_user_1"), Name: new("甲")}, {Key: new("@_user_10"), Name: new("癸")}},
 	}
-	if got := formatMergeForwardChildBody("text", item); got != "@甲 和 @癸 都在" {
+	if got := formatMessageBody("text", item); got != "@甲 和 @癸 都在" {
 		t.Fatalf("mention tokens must be replaced as whole tokens, got: %q", got)
 	}
 }
@@ -357,7 +357,7 @@ func TestMergeForwardChildBodyKeepsAttachmentZoneFileNames(t *testing.T) {
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
 			item := &larkim.Message{MsgType: new("post"), Body: &larkim.MessageBody{Content: new(body)}}
-			got := formatMergeForwardChildBody("post", item)
+			got := formatMessageBody("post", item)
 			if strings.Count(got, "[文件: data.csv]") != 1 {
 				t.Fatalf("expected exactly one file placeholder, got: %q", got)
 			}
@@ -370,7 +370,7 @@ func TestMergeForwardChildBodyKeepsAttachmentZoneFileNames(t *testing.T) {
 
 func TestFormatInteractiveCardContentIncludesLegacyActionText(t *testing.T) {
 	card := `{"header":{"title":{"tag":"plain_text","content":"组织邀请"}},"elements":[{"tag":"action","actions":[{"tag":"button","text":{"tag":"plain_text","content":"查看邀请"}}]}]}`
-	got := formatInteractiveCardContent(card)
+	got := formatInteractiveCardContent(card, false)
 	if !strings.Contains(got, "组织邀请") || !strings.Contains(got, "查看邀请") {
 		t.Fatalf("legacy card action text missing, got: %q", got)
 	}
@@ -384,7 +384,7 @@ func TestFormatInteractiveCardContentTruncatesOnRuneBoundary(t *testing.T) {
 	if utf8.ValidString(raw[:maxMergeForwardCardRawBytes]) {
 		t.Fatal("test card must be cut inside a rune")
 	}
-	got := formatInteractiveCardContent(raw)
+	got := formatInteractiveCardContent(raw, false)
 	if !utf8.ValidString(got) || !strings.HasSuffix(got, "...\n</interactive_card>") || !strings.Contains(got, "中") {
 		t.Fatalf("truncated card must stay valid UTF-8, got: %q", got)
 	}

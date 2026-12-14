@@ -138,7 +138,7 @@ func NormalizeMessage(msg *channeltypes.NormalizedMessage) (*contracts.Message, 
 	message := Message(msg)
 	if msg.RawContentType == "interactive" {
 		if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw.Event != nil && raw.Event.Message != nil {
-			message.CardContent = cardUserText(larkcore.StringValue(raw.Event.Message.Content))
+			message.CardContent = formatInteractiveCardContent(larkcore.StringValue(raw.Event.Message.Content), true)
 		}
 	}
 	return message, nil
@@ -156,7 +156,7 @@ func (f *Adapter) QueueInput(ctx context.Context, msg *contracts.Message) error 
 	normalized := &channeltypes.NormalizedMessage{
 		MessageID: msg.MessageID, ChatID: msg.ChatID, ChatType: msg.ChatType, UserID: msg.UserID,
 		Content: msg.Content, RawContentType: msg.RawContentType,
-		RawEvent: map[string]any{"root_id": msg.RootID, "thread_id": msg.ThreadID, "parent_id": msg.QuoteID},
+		RawEvent: map[string]any{"root_id": msg.RootID, "thread_id": msg.ThreadID},
 	}
 	f.Incoming.scope(batchKey).Push(f.Config.Context(), normalized, func(ctx context.Context, batch *channeltypes.BatchedDispatch) error {
 		message := Message(batch.Message)

@@ -354,6 +354,7 @@ export type SessionThreadApiResponse = {
   archived_at?: string | null;
   created_at: string;
   parent_thread_id?: string | null;
+  status?: string;
   type: string;
   updated_at?: string;
 };

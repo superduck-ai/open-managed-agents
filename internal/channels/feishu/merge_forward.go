@@ -427,6 +427,7 @@ func (node *interactiveCardNode) collectTable(out *[]string) {
 	var columns []struct {
 		Name        string `json:"name"`
 		DisplayName string `json:"display_name"`
+		DataType    string `json:"data_type"`
 	}
 	if err := jsonv2.Unmarshal(node.Columns, &columns); err != nil || len(columns) == 0 {
 		return
@@ -444,6 +445,19 @@ func (node *interactiveCardNode) collectTable(out *[]string) {
 				_ = jsonv2.Unmarshal(cell, &text)
 			case 0, 'n':
 			default:
+				if column.DataType == "options" && cell.Kind() == '[' {
+					var options []struct {
+						Text string `json:"text"`
+					}
+					if jsonv2.Unmarshal(cell, &options) == nil {
+						labels := make([]string, len(options))
+						for i, option := range options {
+							labels[i] = option.Text
+						}
+						text = strings.Join(labels, "、")
+						break
+					}
+				}
 				_ = cell.Compact()
 				text = string(cell)
 			}

@@ -6,6 +6,7 @@ import type { OmaApi } from "./api.ts";
 import type { Assignment } from "./assignment.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS, MAX_MESSAGES_REQUEST_BODY_BYTES } from "./model-defaults.ts";
 import { normalizeChatReasoning } from "./chat-reasoning.ts";
+import { responsesFetch } from "./responses-effort.ts";
 import type { AiSdkRoute } from "./llm-ai-sdk/index.ts";
 import { isBudgetRejection, waitForModelBudget } from "./model-budget.ts";
 import { traceHeaders } from "./observability/trace-context.ts";
@@ -36,7 +37,8 @@ export function omaRoute(api: OmaApi, options: GenerateOptions): AiSdkRoute {
       providerOptions: { anthropic: { toolStreaming: false } } };
   }
   if (backend === "responses") {
-    const fetcher = proxyFetch(api, assignment, `${root}/responses`, extraHeaders, undefined, options);
+    const transport = proxyFetch(api, assignment, `${root}/responses`, extraHeaders, undefined, options);
+    const fetcher = responsesFetch(transport, options.reasoningEffort);
     return { model: createOpenAI({ baseURL: root, apiKey: assignment.model_token, fetch: fetcher }).responses(options.model),
       imageInput, maxRequestBodyBytes: MAX_MESSAGES_REQUEST_BODY_BYTES, maxOutputTokens: output, maxOutputTokensLimit,
       toolImagesAsUser: true, replayFormat: "oma-responses-v1", providerOptions: { openai: { store: false } } };

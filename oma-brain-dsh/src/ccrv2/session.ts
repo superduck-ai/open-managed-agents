@@ -5,6 +5,7 @@ import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import { SessionId, appendPluginRecord, pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
 import { createUserMessage, ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
 import { ToolNotForwardedError } from "../runtime/contracts.ts";
+import { selectedModel } from "../model-configs.ts";
 import { SessionRuntime } from "../runtime/session.ts";
 import { Subagents } from "../runtime/subagents.ts";
 import { CcrSubagentBridge, runtimeSubagentConfig } from "./subagents.ts";
@@ -237,7 +238,8 @@ export class CcrSession {
     this.modelOverride = model;
     this.config.model = model;
     this.runtime.config.model = model;
-    if (this.runtime.handle) this.agent.model.select({ provider: this.config.provider, model });
+    this.runtime.syncModelSelection();
+    this.config.reasoningEffort = this.runtime.config.reasoningEffort;
   }
 
   private async openState(setStage: (stage: string) => void): Promise<void> {
@@ -261,7 +263,7 @@ export class CcrSession {
       ?? Object.fromEntries([this.id, ...this.subagents.threads.map(thread => thread.id)].map(id => [id, acquired(id)]));
     setStage("runtime_open");
     await this.runtime.open();
-    if (this.modelOverride) this.agent.model.select({ provider: this.config.provider, model: this.modelOverride });
+    if (this.modelOverride) this.agent.model.select(selectedModel(this.runtime.config));
     if (!recorded) {
       appendPluginRecord(this.agent.session, "plugin:oma/subagent-runtime", { version: 1, runtime: "dsh" });
       await this.checkpoint();

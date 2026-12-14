@@ -783,7 +783,7 @@ func sessionContextFromCodeSession(record db.CodeSession, identity MCPRuntimeIde
 		}
 	}
 	config := codeSessionConfig(record.Metadata)
-	return map[string]any{
+	sessionContext := map[string]any{
 		"cwd":                      record.WorkDir,
 		"system_prompt":            stringField(config, "system_prompt"),
 		"runtime_skills":           config["runtime_skills"],
@@ -796,7 +796,11 @@ func sessionContextFromCodeSession(record db.CodeSession, identity MCPRuntimeIde
 		"memory_catalog_prompt":    stringField(config, "memory_catalog_prompt"),
 		"model":                    firstNonEmpty(record.Model, stringField(config, "model")),
 		"mcp_config":               mcpConfig,
-	}, nil
+	}
+	if effort := stringField(config, "model_effort"); effort != "" {
+		sessionContext["model_effort"] = effort
+	}
+	return sessionContext, nil
 }
 
 func (h *Handler) codeSessionWorkerState(record db.CodeSession, r *http.Request, epoch int64) map[string]any {

@@ -283,8 +283,7 @@ Agent 的 `model.effort` 接受 `low`、`medium`、`high`、`xhigh`、`max`
 省略或 `null` 使用模型默认值，不写入显式 effort；非法值拒绝保存。
 创建、更新及 Session model override 使用同一规范化入口。
 固定版本的专家配置随 Session roster 及子线程快照保留，更新专家后不回写旧版本。
-此处验证配置保存和快照，不用输出长度判断上游实际推理预算；
-实际 provider 的 effort 支持范围和上游参数应用不在本次快照回归覆盖内。
+运行时把该快照的 effort 级别写入子 Agent 定义的 `effort`。这是专家智能体自己的 `model.effort`，委派关系上没有单独的思考强度选择。子线程在 step 前按自己的级别和子模型目录调用 `model.select()`，未设置时不继承父 Agent。请求回调不改档位。目录允许的档位按协议写入 Messages 的 `output_config.effort`、Chat Completions 的 `reasoning_effort` 或 Responses 的 `reasoning.effort`；目录没有该档位时请求不带参数，保持提供商默认。
 
 
 ### 公共归档后的容量同步

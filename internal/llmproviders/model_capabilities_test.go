@@ -71,6 +71,48 @@ func TestRuntimeModelsFillCapacityPairFromCatalog(t *testing.T) {
 	}
 }
 
+func TestRuntimeModelsCopyEffortsIndependently(t *testing.T) {
+	models := runtimeModelsWithCapabilities(t, `{"version":1,"models":[
+		{"id":"glm-5.3","context_window":1000000,"max_output_tokens":131072,"efforts":{"messages":["low","high"],"chat_completions":["max"]}},
+		{"id":"plain","context_window":200000}
+	]}`, db.LLMModels{
+		{ID: "glm-5.3", ContextWindow: new(64000), MaxOutputTokens: new(8192)},
+		{ID: "plain"},
+	})
+	glm := models["glm/glm-5.3"]
+	if *glm.ContextWindow != 64000 || *glm.MaxOutputTokens != 8192 || !slices.Equal(glm.Efforts, []string{"low", "high"}) {
+		t.Fatalf("glm-5.3 = %+v", glm)
+	}
+	if models["glm/plain"].Efforts != nil {
+		t.Fatalf("plain = %+v", models["glm/plain"])
+	}
+}
+
+func TestRuntimeModelsSelectEffortsByBackend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "model-capabilities.json")
+	catalog := `{"version":1,"models":[{"id":"shared","efforts":{"messages":["low"],"chat_completions":["high"]}}]}`
+	if err := os.WriteFile(path, []byte(catalog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	capabilities, err := modelcaps.NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	models, err := NewCatalog([]db.LLMProvider{
+		{Slug: "kimi", APIBackend: Messages, Models: db.LLMModels{{ID: "shared"}}},
+		{Slug: "deepseek", APIBackend: ChatCompletions, Models: db.LLMModels{{ID: "shared"}}},
+	}).RuntimeModels(capabilities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(models["kimi/shared"].Efforts, []string{"low"}) || !slices.Equal(models["deepseek/shared"].Efforts, []string{"high"}) {
+		t.Fatalf("shared = messages %v chat %v", models["kimi/shared"].Efforts, models["deepseek/shared"].Efforts)
+	}
+	if _, ok := models["shared"]; ok {
+		t.Fatal("ambiguous bare id published")
+	}
+}
+
 func TestRuntimeModelsFillModalitiesIndependently(t *testing.T) {
 	models := runtimeModelsWithCapabilities(t, testCapabilitiesCatalog, db.LLMModels{
 		{ID: "kimi-for-coding", ContextWindow: new(64000), MaxOutputTokens: new(8192)},

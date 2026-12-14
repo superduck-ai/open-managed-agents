@@ -1,7 +1,8 @@
 import { documentationHref } from '../../../shared/documentation';
 import { useQuery } from '@tanstack/react-query';
-import { Check, ChevronDown, ExternalLink, X } from 'lucide-react';
-import { useContext, useEffect, useId, useMemo, useState, type ReactNode } from 'react';
+import { Check, ChevronDown, ChevronRight, ExternalLink, X } from 'lucide-react';
+import { useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { AuthContext } from '../../../shared/auth/context';
 import { useI18n } from '../../../shared/i18n';
 import { listAllWorkspaceMCPServers } from '../../../shared/api/workspaceMCPServers';
@@ -19,12 +20,22 @@ import {
 } from '../../../shared/ui/command';
 import { Input } from '../../../shared/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../../shared/ui/popover';
+import { RadioGroup, RadioGroupItem } from '../../../shared/ui/radio-group';
 import { Separator } from '../../../shared/ui/separator';
 import { Textarea } from '../../../shared/ui/textarea';
 import { type CreateAgentInput } from '../types';
 import { listMcpTunnels, probeMcpTunnel } from '../../mcp-tunnels/api';
 import { listCreateAgentSkills, loadMcpDirectoryServers } from './create-dialog-api';
 import { type AgentModelOption, selectedSkillReferences, toggleSkill, updateDraftModelID } from './create-dialog-model';
+import {
+  agentEffortLevel,
+  agentModelEffort,
+  effortChoices,
+  modelEffortLabel,
+  modelOptionKeepsEffort,
+  updateAgentModelEffort,
+  type AgentEffortLevel,
+} from './model-effort';
 import { CreateDialogPicker } from './create-dialog-picker';
 import { CreateDialogToolsEditor } from './create-dialog-tools-editor';
 import { CreatePageSection } from './create-page-section';
@@ -139,9 +150,9 @@ export function AgentConfigRenderedEditor({
             <span>{msg('managedAgents.common.model', 'Model')}</span>
             <ModelPicker
               compact={compact === true}
+              model={draft.model}
               options={modelOptions}
-              value={typeof draft.model === 'string' ? draft.model : draft.model.id}
-              onChange={(id) => onChange({ ...draft, model: updateDraftModelID(draft.model, id) })}
+              onChange={(model) => onChange({ ...draft, model })}
             />
           </label>
           <label className="grid gap-2 text-sm font-medium">
@@ -346,24 +357,41 @@ function CreateDialogSection({
 
 function ModelPicker({
   options,
-  value,
+  model,
   compact,
   onChange,
 }: {
   options: AgentModelOption[];
   compact: boolean;
-  value: string;
-  onChange: (id: string) => void;
+  model: CreateAgentInput['model'];
+  onChange: (model: CreateAgentInput['model']) => void;
 }) {
   const { msg } = useI18n();
   const [open, setOpen] = useState(false);
+  const value = typeof model === 'string' ? model : model.id;
+  const effort = agentModelEffort(model);
   const normalizedOptions = useMemo(
     () => (options.some((option) => option.id === value) ? options : [{ id: value, displayName: value }, ...options]),
     [options, value],
   );
   const selected = normalizedOptions.find((option) => option.id === value);
+  const effortLevels = effortChoices(selected?.efforts, effort);
+  const effortSuffix = effort
+    ? msg('managedAgents.agents.modelEffort.current', 'Thinking effort: {level}', {
+        level: modelEffortLabel(msg, effort),
+      })
+    : '';
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover
+      open={open}
+      onOpenChange={(next, details) => {
+        if (!next && details.reason !== 'escape-key' && eventTargetsEffortFlyout(details.event)) {
+          details.cancel();
+          return;
+        }
+        setOpen(next);
+      }}
+    >
       <PopoverTrigger
         render={
           <Button
@@ -379,7 +407,10 @@ function ModelPicker({
           />
         }
       >
-        <span className="truncate">{selected?.displayName || value}</span>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate">{selected?.displayName || value}</span>
+          {effortSuffix ? <span className="shrink-0 text-muted-foreground">{effortSuffix}</span> : null}
+        </span>
         <ChevronDown className="size-4 text-muted-foreground" aria-hidden />
       </PopoverTrigger>
       <PopoverContent align="start" className="w-[min(520px,calc(100vw-2rem))] gap-0 p-0">
@@ -396,7 +427,11 @@ function ModelPicker({
                   key={option.id}
                   value={`${option.displayName} ${option.id}`}
                   onSelect={() => {
-                    onChange(option.id);
+                    if (option.id !== value) {
+                      const next = updateDraftModelID(model, option.id);
+                      const kept = agentModelEffort(next);
+                      onChange(modelOptionKeepsEffort(option, kept) ? next : updateAgentModelEffort(next, null));
+                    }
                     setOpen(false);
                   }}
                 >
@@ -412,8 +447,216 @@ function ModelPicker({
             </CommandGroup>
           </CommandList>
         </Command>
+        {effortLevels.length ? (
+          <>
+            <Separator />
+            <ModelEffortSection
+              effort={effort}
+              levels={effortLevels}
+              onChange={(next) => onChange(updateAgentModelEffort(model, next))}
+              onDismiss={() => setOpen(false)}
+            />
+          </>
+        ) : null}
       </PopoverContent>
     </Popover>
+  );
+}
+
+function ModelEffortSection({
+  effort,
+  levels,
+  onChange,
+  onDismiss,
+}: {
+  effort: AgentEffortLevel | undefined;
+  levels: readonly AgentEffortLevel[];
+  onChange: (effort: AgentEffortLevel | null) => void;
+  onDismiss: () => void;
+}) {
+  const { msg } = useI18n();
+  const rowRef = useRef<HTMLDivElement>(null);
+  const flyoutRef = useRef<HTMLDivElement>(null);
+  const closeTimer = useRef<number | undefined>(undefined);
+  const movingToFlyout = useRef(false);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
+  const [open, setOpen] = useState(false);
+  const [place, setPlace] = useState<EffortFlyoutPlace | null>(null);
+  const current = effort ? modelEffortLabel(msg, effort) : msg('managedAgents.agents.modelEffort.default', 'Default');
+
+  function show() {
+    window.clearTimeout(closeTimer.current);
+    const row = rowRef.current;
+    if (row) {
+      setPlace(effortFlyoutPlace(row.getBoundingClientRect(), window.innerWidth, window.innerHeight));
+    }
+    setOpen(true);
+  }
+
+  function hideSoon() {
+    window.clearTimeout(closeTimer.current);
+    closeTimer.current = window.setTimeout(() => setOpen(false), 120);
+  }
+
+  useEffect(() => () => window.clearTimeout(closeTimer.current), []);
+
+  useEffect(() => {
+    const flyout = flyoutRef.current;
+    if (!open || !flyout) return;
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      onDismissRef.current();
+    }
+    flyout.addEventListener('keydown', onKeyDown, true);
+    return () => flyout.removeEventListener('keydown', onKeyDown, true);
+  }, [open]);
+
+  return (
+    <div ref={rowRef} className="p-1" onMouseEnter={show} onMouseLeave={hideSoon}>
+      <Button
+        type="button"
+        variant="ghost"
+        aria-expanded={open}
+        className="h-9 w-full justify-between px-2 font-normal"
+        onFocus={show}
+        onKeyDown={(event) => {
+          if (event.key !== 'Tab' || event.shiftKey) return;
+          const radio = effortRadio(flyoutRef.current);
+          if (!radio) return;
+          event.preventDefault();
+          movingToFlyout.current = true;
+          radio.focus();
+          movingToFlyout.current = false;
+        }}
+        onBlur={(event) => {
+          if (movingToFlyout.current) return;
+          const next = event.relatedTarget;
+          if (
+            next instanceof Node &&
+            (event.currentTarget.parentElement?.contains(next) || flyoutRef.current?.contains(next))
+          ) {
+            return;
+          }
+          setOpen(false);
+        }}
+      >
+        <span>{msg('managedAgents.agents.modelEffort', 'Thinking effort')}</span>
+        <span className="ml-auto flex items-center gap-1 text-muted-foreground">
+          {current}
+          <ChevronRight className={cn('size-4', place?.side === 'left' && 'rotate-180')} aria-hidden />
+        </span>
+      </Button>
+      {open && place
+        ? createPortal(
+            <div
+              ref={flyoutRef}
+              data-model-effort-flyout=""
+              style={{ top: place.top, left: place.left, width: place.width }}
+              className="fixed z-[60] rounded-md bg-popover p-1 shadow-md ring-[0.5px] ring-border"
+              onMouseEnter={show}
+              onMouseLeave={hideSoon}
+              onKeyDownCapture={(event) => {
+                if (event.key !== 'Tab' || !event.shiftKey) return;
+                event.preventDefault();
+                rowRef.current?.querySelector('button')?.focus();
+              }}
+            >
+              <RadioGroup
+                aria-label={msg('managedAgents.agents.modelEffort', 'Thinking effort')}
+                value={effort ?? 'default'}
+                onValueChange={(value) => onChange(agentEffortLevel(value) ?? null)}
+                className="gap-0"
+              >
+                <p className="px-2 py-1.5 text-xs leading-5 text-muted-foreground">
+                  {msg(
+                    'managedAgents.agents.modelEffort.hint',
+                    'How much the model thinks before replying. Lower effort uses fewer tokens.',
+                  )}
+                </p>
+                <ModelEffortChoice
+                  value="default"
+                  label={msg('managedAgents.agents.modelEffort.default', 'Default')}
+                  selected={!effort}
+                  onSelect={() => onChange(null)}
+                />
+                {levels.map((level) => (
+                  <ModelEffortChoice
+                    key={level}
+                    value={level}
+                    label={modelEffortLabel(msg, level)}
+                    selected={effort === level}
+                    onSelect={() => onChange(level)}
+                  />
+                ))}
+              </RadioGroup>
+            </div>,
+            document.body,
+          )
+        : null}
+    </div>
+  );
+}
+
+type EffortFlyoutPlace = { top: number; left: number; width: number; side: 'left' | 'right' };
+
+function effortFlyoutPlace(anchor: DOMRect, viewportWidth: number, viewportHeight: number): EffortFlyoutPlace {
+  const margin = 8;
+  const gap = 8;
+  const height = 280;
+  const width = Math.min(240, Math.max(0, viewportWidth - margin * 2));
+  const spaceRight = viewportWidth - anchor.right - gap;
+  const spaceLeft = anchor.left - gap;
+  const side = spaceRight >= width || (spaceLeft < width && spaceRight >= spaceLeft) ? 'right' : 'left';
+  const preferred = side === 'right' ? anchor.right + gap : anchor.left - gap - width;
+  const maxLeft = Math.max(margin, viewportWidth - margin - width);
+  const left = Math.min(Math.max(margin, preferred), maxLeft);
+  const top = Math.min(Math.max(margin, anchor.top), Math.max(margin, viewportHeight - height));
+  return { top, left, width, side };
+}
+
+function effortRadio(flyout: HTMLElement | null): HTMLElement | null {
+  if (!flyout) return null;
+  return (
+    flyout.querySelector<HTMLElement>('[role="radio"][data-checked]') ??
+    flyout.querySelector<HTMLElement>('[role="radio"]')
+  );
+}
+
+function eventTargetsEffortFlyout(event: Event) {
+  const nodes: Array<EventTarget | null> = [event.target];
+  if ('relatedTarget' in event && event.relatedTarget instanceof EventTarget) {
+    nodes.push(event.relatedTarget);
+  }
+  return nodes.some((node) => node instanceof Element && node.closest('[data-model-effort-flyout]'));
+}
+
+function ModelEffortChoice({
+  value,
+  label,
+  selected,
+  onSelect,
+}: {
+  value: string;
+  label: string;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <RadioGroupItem
+      value={value}
+      onPointerDown={(event) => {
+        if (event.button !== 0) {
+          return;
+        }
+        onSelect();
+      }}
+      className="aspect-auto h-8 w-full items-center justify-start gap-2 rounded-md border-transparent bg-transparent px-2 text-left text-sm font-normal text-foreground shadow-none after:hidden hover:bg-accent focus-visible:outline-foreground data-checked:border-transparent data-checked:bg-transparent data-checked:text-foreground data-checked:shadow-none dark:bg-transparent dark:data-checked:bg-transparent"
+    >
+      <Check className={cn('size-4', selected ? 'opacity-100' : 'opacity-0')} aria-hidden />
+      <span>{label}</span>
+    </RadioGroupItem>
   );
 }
 

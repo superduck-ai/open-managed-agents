@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/superduck-ai/open-managed-agents/internal/agents"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
@@ -64,6 +65,9 @@ func managedAgentSessionConfig(
 		"runtime_skills":        skills,
 		"worker_transport":      runtimeResources.workerTransport,
 		"sandbox_memory_stores": memoryStoreDefinitions(runtimeResources.memoryMounts),
+	}
+	if effort := agents.SnapshotModelEffort(session.AgentSnapshot); effort != "" {
+		body["model_effort"] = effort
 	}
 	if system, ok := agentSnapshot["system"].(string); ok && system != "" {
 		body["system_prompt"] = system

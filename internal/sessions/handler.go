@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
@@ -24,29 +25,35 @@ const maxSessionBodySize = 4 << 20
 const maxSessionCreateBodySize = sessioncontract.MaxCreateBodyBytes
 
 type Handler struct {
-	attachments     codesessions.SessionAttachmentStore
-	secretService   *secrets.Service
-	eventPayloads   *eventpayload.Store
-	cfg             config.Config
-	db              *db.DB
-	codeSessions    *codesessions.Service
-	webhooks        webhookEnqueuer
-	sandboxReclaims sandboxReclaimer
-	logger          *slog.Logger
-	errorAdapter    *httpapi.ErrorAdapter
-	router          chi.Router
-	streams         *streamHub
-	eventBus        sessionfanout.EventBus
-	previews        *workerPreviewConverter
-	eventObserver   SessionEventObserver
-	admitExecution  func(context.Context, string, string, string, bool) error
-	resolveIdentity func(context.Context, auth.Principal, string) (string, error)
-	enqueueTitle    db.SessionTitleEnqueuer
-	ports           *sessionports.Settings
+	attachments       codesessions.SessionAttachmentStore
+	secretService     *secrets.Service
+	eventPayloads     *eventpayload.Store
+	cfg               config.Config
+	db                *db.DB
+	codeSessions      *codesessions.Service
+	webhooks          webhookEnqueuer
+	sandboxReclaims   sandboxReclaimer
+	logger            *slog.Logger
+	errorAdapter      *httpapi.ErrorAdapter
+	router            chi.Router
+	streams           *streamHub
+	eventBus          sessionfanout.EventBus
+	previews          *workerPreviewConverter
+	eventObserver     SessionEventObserver
+	admitExecution    func(context.Context, string, string, string, bool) error
+	resolveIdentity   func(context.Context, auth.Principal, string) (string, error)
+	enqueueTitle      db.SessionTitleEnqueuer
+	ports             *sessionports.Settings
+	modelCapabilities *modelcaps.Store
 }
 
 type SessionEventObserver interface {
 	ObserveSessionEvents(context.Context, []db.SessionEvent)
+}
+
+func (h *Handler) WithModelCapabilities(capabilities *modelcaps.Store) *Handler {
+	h.modelCapabilities = capabilities
+	return h
 }
 
 func (h *Handler) WithSessionEventObserver(observer SessionEventObserver) {

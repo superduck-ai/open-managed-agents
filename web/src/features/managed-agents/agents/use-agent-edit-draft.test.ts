@@ -39,11 +39,18 @@ describe('agent edit rendered compatibility', () => {
   });
 
   test('preserves supported pinned references and model modifiers', () => {
-    const result = renderedAgentEditDraft(editConfig);
+    const result = renderedAgentEditDraft({
+      ...editConfig,
+      model: { id: 'claude-sonnet-4-6', speed: 'fast', effort: { type: 'xhigh' } },
+    });
 
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.draft.model).toEqual({ id: 'claude-sonnet-4-6', speed: 'fast' });
+      expect(result.draft.model).toEqual({
+        id: 'claude-sonnet-4-6',
+        speed: 'fast',
+        effort: { type: 'xhigh' },
+      });
       expect(result.draft.multiagent).toEqual(editConfig.multiagent);
       expect(result.draft.skills).toEqual(editConfig.skills);
     }

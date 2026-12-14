@@ -17,6 +17,7 @@ import {
 } from './types';
 import { cloneJsonValue, objectRecord, parseToolInput, toRecord } from './utils';
 import { createAgentDraftSchema, normalizeCreateAgentDraft } from './agents/create-dialog-model';
+import { agentEffortSchema, agentModelEffort, normalizeAgentModel } from './agents/model-effort';
 
 export {
   agentTemplates,
@@ -32,6 +33,7 @@ export const agentModelInputSchema = z.union([
     .object({
       id: z.string().min(1, 'Model id is required.'),
       speed: z.string().optional(),
+      effort: agentEffortSchema.nullish(),
     })
     .strict(),
 ]);
@@ -693,10 +695,12 @@ export function agentEditModelInput(model: AgentApiResponse['model']): AgentMode
   if (typeof model === 'string') {
     return model;
   }
-  return {
+  const speed = typeof model.speed === 'string' && model.speed.trim() ? model.speed : undefined;
+  return normalizeAgentModel({
     id: agentModelName(model),
-    ...(typeof model.speed === 'string' && model.speed.trim() ? { speed: model.speed } : {}),
-  };
+    ...(speed ? { speed } : {}),
+    effort: agentModelEffort(model),
+  });
 }
 
 export function agentEditConfigText(config: AgentEditConfig, format: CodeFormat) {
@@ -740,23 +744,13 @@ export function buildAgentUpdateInput(version: number, config: AgentEditConfig):
     version,
     name: config.name.trim(),
     description: nullableTrimmedString(config.description),
-    model: normalizeAgentEditModel(config.model),
+    model: normalizeAgentModel(config.model),
     system: nullableTrimmedString(config.system),
     tools: canonicalizeAgentEditTools(config.tools ?? []),
     mcp_servers: cloneJsonValue(config.mcp_servers ?? []),
     skills: cloneJsonValue(config.skills ?? []),
     metadata: { ...(config.metadata ?? {}) },
     multiagent: config.multiagent ?? null,
-  };
-}
-
-export function normalizeAgentEditModel(model: AgentModelInput): AgentModelInput {
-  if (typeof model === 'string') {
-    return model;
-  }
-  return {
-    id: model.id,
-    ...(model.speed ? { speed: model.speed } : {}),
   };
 }
 

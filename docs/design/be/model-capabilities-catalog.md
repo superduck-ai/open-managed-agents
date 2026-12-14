@@ -40,10 +40,11 @@ Provider 条目上任一容量有值时，两个容量都不从目录补，缺�
 
 - 版本为 1，`models` 为数组，拒绝未知字段，文件不超过 1 MiB。
 - ID 非空、无首尾空白、不超过 255 字符，且文件内唯一。
-- 三个能力字段均可选，但 `max_output_tokens` 必须与 `context_window` 一起出现（可单独设置 `context_window`）；容量为正的 JavaScript 安全整数，`max_output_tokens` 必须小于 `context_window`；`input_modalities` 为 `text`/`image` 的非空不重复集合；三个能力字段可以缺省，但不接受显式 `null`。
+- 能力字段均可选，但 `max_output_tokens` 必须与 `context_window` 一起出现（可单独设置 `context_window`）；容量为正的 JavaScript 安全整数，`max_output_tokens` 必须小于 `context_window`；`input_modalities` 为 `text`/`image` 的非空不重复集合。`efforts` 是按 `messages`、`chat_completions`、`responses` 分列的对象，每一列都是 `low`、`medium`、`high`、`xhigh`、`max` 的非空不重复子集。对象至少要有一列。这些字段可以缺省，但不接受显式 `null`，也不接受旧的档位数组、空对象或未知后端键。
 - 目录中的容量组合需满足 Brain 压缩预算（`context_window − max_output_tokens` 需留出足够预算），由目录维护者保证；输出上限占上下文比例过大的条目应省略 `max_output_tokens`。
+- `efforts` 与容量独立解析。运行时按 Provider 的 `api_backend` 取出对应列，作为字符串数组交给 Brain，不要求 Provider 条目保存思考强度，也不回写数据库。某个后端没有这一列时，该路由不能设置思考强度，请求也不带该参数。不能用另一个后端的列表填上。
 
-模板只收录能在厂商官方文档核实的数值；无法确认的字段不写，无法确认的条目不加入。单测校验模板始终合法。
+模板的容量和输入类型只收录能在厂商官方文档核实的数值。`efforts` 按接口收录：该档位在该接口返回 200 且响应里能看到思考，同时非法档位会被拒绝。某一档 400 只去掉该档。非法值也返回 200、整条接口失败、或 200 但没有看到思考的档位不写入。无法确认的字段不写，无法确认的条目不加入。单测校验模板始终合法。
 
 ## 加载与热更新
 

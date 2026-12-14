@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { agentEditConfigSchema } from './agentConfig';
 import { type AgentModelDraft } from './agents/model-effort';
 
-export type { AgentModelDraft as AgentModelInput };
+export type AgentModelInput = AgentModelDraft;
 
 export type ManagedAgentSection =
   | 'quickstart'

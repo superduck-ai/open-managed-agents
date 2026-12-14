@@ -27,7 +27,7 @@ export async function listCreateAgentModels(workspaceId: string, orgUuid?: strin
     anthropicApi.models.list({ limit: 1000 }, workspaceId) as Promise<ModelsResponse>,
     modelEffortCatalog(orgUuid),
   ]);
-  return (response.data ?? []).flatMap((model) => {
+  return (response.data ?? []).flatMap((model): AgentModelOption[] => {
     if (!model.id) {
       return [];
     }

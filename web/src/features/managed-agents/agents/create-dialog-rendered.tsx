@@ -370,10 +370,12 @@ function ModelPicker({
   const [open, setOpen] = useState(false);
   const value = typeof model === 'string' ? model : model.id;
   const effort = agentModelEffort(model);
-  const normalizedOptions = useMemo(
-    () => (options.some((option) => option.id === value) ? options : [{ id: value, displayName: value }, ...options]),
-    [options, value],
-  );
+  const normalizedOptions = useMemo((): AgentModelOption[] => {
+    if (options.some((option) => option.id === value)) {
+      return options;
+    }
+    return [{ id: value, displayName: value }, ...options];
+  }, [options, value]);
   const selected = normalizedOptions.find((option) => option.id === value);
   const effortLevels = effortChoices(selected?.efforts, effort);
   const effortSuffix = effort

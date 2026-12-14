@@ -1694,7 +1694,7 @@ export function registerManagedAgentsResourceTests() {
     expect(screen.queryByText('/workspace/main.json')).toBeNull();
   });
 
-  test('streams only the active child while keeping the primary stream open', async () => {
+  test('subscribes to session streams after a running session detail loads', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_one123456');
     const api = mockManagedResourceApi();
     api.resources.sessions[0].status = 'running';
@@ -1710,6 +1710,9 @@ export function registerManagedAgentsResourceTests() {
       ),
     );
     await waitFor(() =>
+      expect(api.requests.some((request) => request.url.includes('/threads/sthr_reporter123456/stream?'))).toBe(true),
+    );
+    await waitFor(() =>
       expect(api.requests.some((request) => request.url.startsWith('/v1/sessions/sesn_one123456/events?'))).toBe(true),
     );
     await waitFor(() =>
@@ -1723,18 +1726,9 @@ export function registerManagedAgentsResourceTests() {
     expect(urls.findIndex((url) => url.startsWith('/v1/sessions/sesn_one123456/events/stream?'))).toBeLessThan(
       urls.findIndex((url) => url.startsWith('/v1/sessions/sesn_one123456/events?')),
     );
-    expect(urls.filter((url) => url.includes('/stream?'))).toHaveLength(1);
-
-    fireEvent.click(screen.getByRole('tab', { name: 'reporter' }));
-    await waitFor(() =>
-      expect(api.requests.some((request) => request.url.includes('/threads/sthr_reporter123456/stream?'))).toBe(true),
+    expect(urls.findIndex((url) => url.includes('/threads/sthr_reporter123456/stream?'))).toBeLessThan(
+      urls.findIndex((url) => url.includes('/threads/sthr_reporter123456/events?')),
     );
-    fireEvent.click(screen.getByRole('tab', { name: 'analyst' }));
-    await waitFor(() =>
-      expect(api.requests.some((request) => request.url.includes('/threads/sthr_analyst123456/stream?'))).toBe(true),
-    );
-    fireEvent.click(screen.getByRole('tab', { name: 'Orchestrator' }));
-    expect(api.requests.filter((request) => request.url.includes('/stream?'))).toHaveLength(3);
   });
 
   test('Refresh rescans events while a live session stream stays open', async () => {

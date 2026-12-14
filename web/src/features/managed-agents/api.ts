@@ -797,7 +797,7 @@ export function sessionThreadListSignature(threads: SessionThreadApiResponse[]) 
   return threads
     .map(
       (thread) =>
-        `${thread.id}:${thread.type}:${thread.status ?? ''}:${thread.archived_at ?? ''}:${thread.parent_thread_id ?? ''}:${thread.updated_at ?? ''}`,
+        `${thread.id}:${thread.type}:${thread.archived_at ?? ''}:${thread.parent_thread_id ?? ''}:${thread.updated_at ?? ''}`,
     )
     .join('|');
 }
@@ -1055,7 +1055,7 @@ export async function syncSessionEventHistory({
   workspaceId: string;
   threadId?: string;
   signal?: AbortSignal;
-  mode: 'resume' | 'reset' | 'refresh' | 'poll';
+  mode: 'resume' | 'reset' | 'refresh';
 }) {
   const cacheKey = sessionDetailEventCacheKey(workspaceId, sessionId, threadId);
   const requestKey = `events:${workspaceId}:${sessionId}:${threadId}`;
@@ -1067,7 +1067,7 @@ export async function syncSessionEventHistory({
     if (mode === 'resume' && current?.historyComplete) {
       return current;
     }
-    const initialPage = mode === 'resume' || mode === 'poll' ? (current?.syncedThrough ?? null) : null;
+    const initialPage = mode === 'resume' ? (current?.syncedThrough ?? null) : null;
     if (mode === 'reset') {
       queryClient.setQueryData(cacheKey, emptySessionDetailEventCache());
       queryClient.setQueryData(sessionDetailDeltaFramesKey(workspaceId, sessionId, threadId), {});
@@ -1105,10 +1105,13 @@ export async function syncSessionEventHistory({
           }
         }
         queryClient.setQueryData<SessionDetailEventCache>(cacheKey, (cache) => {
-          const merged = mergeSessionEventCache(cache, response.data, {
-            historyComplete: !nextPage,
-            syncedThrough: nextPage ?? page,
-          });
+          const merged = mergeSessionEventCache(
+            cache,
+            response.data,
+            nextPage
+              ? { historyComplete: false, syncedThrough: nextPage }
+              : { historyComplete: true, syncedThrough: null },
+          );
           if (initialPage !== null) return merged;
           const byId = new Map(merged.events.map((event) => [sessionStableEventId(event), event]));
           return {

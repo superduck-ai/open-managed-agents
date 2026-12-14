@@ -1,0 +1,28 @@
+docs/design/be/allowed-hosts-strict-validation.md
+  h_ca57cc5e402234 1-362
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.9.6",
+  "base_commit_sha": "bad9a123d23d0dc711ff3296ab299cd4c264dc0b",
+  "prompts": {
+    "fbd0a7434a0e56c7": {
+      "agent_id": {
+        "tool": "known_human",
+        "id": "known_human_session",
+        "model": "unknown"
+      },
+      "human_author": "lihucheng <3571509968@qq.com>",
+      "messages": [],
+      "total_additions": 1496,
+      "total_deletions": 569,
+      "accepted_lines": 0,
+      "overriden_lines": 0
+    }
+  },
+  "humans": {
+    "h_ca57cc5e402234": {
+      "author": "lihucheng"
+    }
+  }
+}

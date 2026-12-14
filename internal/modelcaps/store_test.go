@@ -28,6 +28,14 @@ func TestDecodeCatalogRejectsInvalidCatalogs(t *testing.T) {
 		"null context":           `{"version":1,"models":[{"id":"a","context_window":null}]}`,
 		"null output":            `{"version":1,"models":[{"id":"a","max_output_tokens":null}]}`,
 		"null modalities":        `{"version":1,"models":[{"id":"a","input_modalities":null}]}`,
+		"empty efforts":          `{"version":1,"models":[{"id":"a","efforts":{}}]}`,
+		"array efforts":          `{"version":1,"models":[{"id":"a","efforts":["low"]}]}`,
+		"unknown backend":        `{"version":1,"models":[{"id":"a","efforts":{"completions":["low"]}}]}`,
+		"empty effort list":      `{"version":1,"models":[{"id":"a","efforts":{"messages":[]}}]}`,
+		"unknown effort":         `{"version":1,"models":[{"id":"a","efforts":{"messages":["turbo"]}}]}`,
+		"duplicate effort":       `{"version":1,"models":[{"id":"a","efforts":{"messages":["low","low"]}}]}`,
+		"null efforts":           `{"version":1,"models":[{"id":"a","efforts":null}]}`,
+		"null effort level":      `{"version":1,"models":[{"id":"a","efforts":{"messages":null}}]}`,
 	}
 	for name, body := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -145,7 +153,7 @@ func TestExampleCatalogIsValid(t *testing.T) {
 }
 
 func TestLookupReturnsIndependentCopies(t *testing.T) {
-	path := writeCatalog(t, t.TempDir(), `{"version":1,"models":[{"id":"vision","context_window":64000,"input_modalities":["text","image"]}]}`)
+	path := writeCatalog(t, t.TempDir(), `{"version":1,"models":[{"id":"vision","context_window":64000,"input_modalities":["text","image"],"efforts":{"messages":["low"]}}]}`)
 	store, err := NewStore(path, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -153,12 +161,13 @@ func TestLookupReturnsIndependentCopies(t *testing.T) {
 	first, _ := store.Lookup("vision")
 	*first.ContextWindow = 1
 	first.InputModalities[0] = "changed"
+	first.Efforts.Messages[0] = "changed"
 	listed := store.Models()
 	*listed[0].ContextWindow = 2
 	assertContextWindow(t, store, "vision", 64000)
 	second, _ := store.Lookup("vision")
-	if second.InputModalities[0] != "text" {
-		t.Fatalf("modalities = %v", second.InputModalities)
+	if second.InputModalities[0] != "text" || second.Efforts.Messages[0] != "low" {
+		t.Fatalf("copy = %#v", second)
 	}
 }
 

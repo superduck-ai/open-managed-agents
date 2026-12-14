@@ -25,6 +25,18 @@ test("Responses 加密推理状态经持久化后按协议恢复", async () => {
   }
 });
 
+test("selected effort is forwarded on every replay format", async () => {
+  const options = { model: "test-model", messages: [], reasoningEffort: "low" } as unknown as GenerateOptions;
+  const messages = await callOptions(options, { replayFormat: "oma-messages-v1", providerOptions: { anthropic: { toolStreaming: false } } } as unknown as AiSdkRoute);
+  expect(messages.reasoning).toBeUndefined();
+  expect(messages.providerOptions).toEqual({ anthropic: { toolStreaming: false, effort: "low" } });
+  for (const replayFormat of ["oma-chat-completions-v1", "oma-responses-v1"]) {
+    expect((await callOptions(options, { replayFormat } as AiSdkRoute)).reasoning).toBe("low");
+  }
+  expect((await callOptions({ ...options, reasoningEffort: undefined }, { replayFormat: "oma-messages-v1" } as AiSdkRoute)).providerOptions).toBeUndefined();
+  expect((await callOptions({ ...options, reasoningEffort: undefined }, { replayFormat: "oma-chat-completions-v1" } as AiSdkRoute)).reasoning).toBeUndefined();
+});
+
 test("其他协议忽略 OpenAI 推理元数据并保留 Anthropic 签名", () => {
   const stream = new AiSdkStream("oma-messages-v1");
   stream.accept({ type: "reasoning-start", id: "reason", providerMetadata: { openai: { itemId: "rs_other" }, anthropic: { signature: "first" } } });

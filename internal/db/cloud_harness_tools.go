@@ -7,7 +7,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/google/uuid"
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
 )
@@ -56,32 +56,31 @@ func (d *DB) ParkHarnessTool(ctx context.Context, lease HarnessTurnLease, toolUU
 		if err != nil {
 			return err
 		}
-		if len(batch) > 0 {
-			nextTaskUUID, nextToolUUID, nextKind, nextState := nextBatchTask(batch, toolUUID)
-			if nextKind != HarnessToolTask {
-				return finishToolBatchTx(ctx, executor, mapper, lease, row, batch, toolUUID)
-			}
-			if !batchToolIsAsync(batch, nextToolUUID) {
-				return advanceHarnessTask(ctx, mapper, harnessTaskParams{
-					Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: nextState,
-				})
-			}
-			toolUUID = nextToolUUID
-		}
-		if err := requireHarnessLease(mapper.ParkTool(ctx, harnessLeaseParams{Lease: lease}, toolUUID)); err != nil {
+		decision, err := reduceHarnessTurn(row.turnState(true), harness.ToolBatchEvent{
+			Trigger:        harness.ToolBatchTriggerParkAsync,
+			Items:          harnessToolBatchItems(batch),
+			FallbackToolID: toolUUID,
+		})
+		if err != nil {
 			return err
 		}
-		return mapper.RevokeModelLease(ctx, lease)
-	})
-}
-
-func batchToolIsAsync(batch []harnessToolRow, toolUUID string) bool {
-	for index := range batch {
-		if batch[index].UUID == toolUUID {
-			return batch[index].isAsyncExecute()
+		switch decision.Action {
+		case harness.TurnActionRunTool:
+			return advanceHarnessTask(ctx, mapper, harnessTaskParams{
+				Lease: lease, TaskUUID: decision.NextToolID, ToolUUID: decision.NextToolID, Kind: string(decision.NextTaskKind), State: string(decision.NextPhase),
+			})
+		case harness.TurnActionWaitSubagent, harness.TurnActionStartCompaction, harness.TurnActionRunModel:
+			if _, err := promoteToolBatchFrontierTx(ctx, mapper, lease.Ref, batch, HarnessMaxParallelToolCalls); err != nil {
+				return err
+			}
+			return applySyncToolBatchDecisionTx(ctx, executor, mapper, lease, row, batch, decision)
+		default:
+			if err := requireHarnessLease(mapper.ParkTool(ctx, harnessLeaseParams{Lease: lease}, decision.NextToolID)); err != nil {
+				return err
+			}
+			return mapper.RevokeModelLease(ctx, lease)
 		}
-	}
-	return false
+	})
 }
 
 type HarnessTool struct {
@@ -154,39 +153,6 @@ func (r harnessToolRow) awaitsUserAction() bool {
 		return false
 	}
 	return r.Name == sessioncontract.HarnessAskUserQuestion || (r.ApprovalRequired && r.Decision == "")
-}
-
-func nextBatchTask(batch []harnessToolRow, fallbackToolUUID string) (taskUUID, toolUUID, kind, state string) {
-	var asyncTool *harnessToolRow
-	var waitingSubagent *harnessToolRow
-	for index := range batch {
-		item := &batch[index]
-		if item.Result != nil {
-			continue
-		}
-		if item.SubagentThreadUUID != nil {
-			if waitingSubagent == nil {
-				waitingSubagent = item
-			}
-			continue
-		}
-		if !item.isAsyncExecute() {
-			if item.Decision == "deny" || asyncTool == nil {
-				return item.UUID, item.UUID, HarnessToolTask, "pending"
-			}
-			return asyncTool.UUID, asyncTool.UUID, HarnessToolTask, "pending"
-		}
-		if asyncTool == nil {
-			asyncTool = item
-		}
-	}
-	if asyncTool != nil {
-		return asyncTool.UUID, asyncTool.UUID, HarnessToolTask, "pending"
-	}
-	if waitingSubagent != nil {
-		return waitingSubagent.UUID, waitingSubagent.UUID, HarnessSubagentTask, HarnessWaitingSubagent
-	}
-	return uuid.NewString(), fallbackToolUUID, HarnessModelTask, "pending"
 }
 
 func (d *DB) HarnessToolBatchReady(ctx context.Context, ref HarnessTurnRef, taskUUID string) (string, bool, error) {

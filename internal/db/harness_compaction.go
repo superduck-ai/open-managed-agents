@@ -114,20 +114,37 @@ func finishToolBatchTx(ctx context.Context, executor yourbatis.Executor, mapper 
 	if _, err := promoteToolBatchFrontierTx(ctx, mapper, lease.Ref, batch, HarnessMaxParallelToolCalls); err != nil {
 		return err
 	}
-	nextTaskUUID, nextToolUUID, nextKind, nextState := nextBatchTask(batch, fallbackToolUUID)
-	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
-		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(lease.Ref), row.UUID, batch); err != nil {
-			return err
+	decision, err := reduceHarnessTurn(row.turnState(true), harness.ToolBatchEvent{
+		Trigger:        harness.ToolBatchTriggerSyncComplete,
+		Items:          harnessToolBatchItems(batch),
+		FallbackToolID: fallbackToolUUID,
+	})
+	if err != nil {
+		return err
+	}
+	return applySyncToolBatchDecisionTx(ctx, executor, mapper, lease, row, batch, decision)
+}
+
+func applySyncToolBatchDecisionTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, lease HarnessTurnLease, row harnessTurnRow, batch []harnessToolRow, decision harness.TurnDecision) error {
+	if decision.Action == harness.TurnActionStartCompaction {
+		if decision.AppendToolResults {
+			if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(lease.Ref), row.UUID, batch); err != nil {
+				return err
+			}
 		}
 		return startHarnessCompactionTx(ctx, mapper, harnessStartCompactionParams{
 			Lease:               lease,
 			TaskUUID:            uuid.NewString(),
-			CompactContinue:     true,
+			CompactContinue:     decision.CompactContinue,
 			PreCompactionTokens: row.PreCompactionTokens,
 		})
 	}
+	nextTaskUUID := decision.NextToolID
+	if decision.Action == harness.TurnActionRunModel {
+		nextTaskUUID = uuid.NewString()
+	}
 	return advanceHarnessTask(ctx, mapper, harnessTaskParams{
-		Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, State: nextState,
+		Lease: lease, TaskUUID: nextTaskUUID, ToolUUID: decision.NextToolID, Kind: string(decision.NextTaskKind), State: string(decision.NextPhase),
 	})
 }
 
@@ -140,25 +157,34 @@ func startHarnessCompactionTx(ctx context.Context, mapper CloudHarnessMapper, pa
 
 func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent, completion *HarnessModelCompletion) ([]SessionEvent, error) {
 	mapper := NewCloudHarnessMapper(executor)
+	decision, err := reduceHarnessTurn(row.turnState(true), harness.CompactionOutcomeEvent{
+		Succeeded:   phase == HarnessModelEnd,
+		Attempts:    row.Attempts,
+		MaxAttempts: HarnessModelAttempts,
+	})
+	if err != nil {
+		return nil, err
+	}
 	if phase != HarnessModelEnd {
-		if row.Attempts < HarnessModelAttempts {
-			if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: "pending"})); err != nil {
+		switch decision.Action {
+		case harness.TurnActionRetryTurn:
+			if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: string(decision.NextPhase)})); err != nil {
 				return nil, err
 			}
 			return stored, mapper.RevokeModelLease(ctx, lease)
-		}
-		if row.isChild() {
+		case harness.TurnActionCompleteSubagent:
 			extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, phase, nil)
 			return append(stored, extra...), err
+		default:
+			if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: string(decision.NextPhase)})); err != nil {
+				return nil, err
+			}
+			if err := mapper.RevokeModelLease(ctx, lease); err != nil {
+				return nil, err
+			}
+			settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, time.Time{})
+			return append(stored, settled...), err
 		}
-		if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: "failed"})); err != nil {
-			return nil, err
-		}
-		if err := mapper.RevokeModelLease(ctx, lease); err != nil {
-			return nil, err
-		}
-		settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, "retries_exhausted", time.Time{})
-		return append(stored, settled...), err
 	}
 	if completion == nil || completion.CompactionSummary == "" || row.TaskUUID == nil {
 		return nil, ErrInvalidState
@@ -189,7 +215,8 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 		return nil, err
 	}
 	stored = append(stored, compacted...)
-	if row.CompactContinue {
+	switch decision.Action {
+	case harness.TurnActionContinueCompaction:
 		if err := requireHarnessLease(mapper.AdvanceCompactionContinue(ctx, harnessCompactionContinueParams{
 			Lease:    lease,
 			TaskUUID: uuid.NewString(),
@@ -197,20 +224,20 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 			return nil, err
 		}
 		return stored, mapper.RevokeModelLease(ctx, lease)
-	}
-	if row.isChild() {
+	case harness.TurnActionCompleteSubagent:
 		report := &HarnessModelCompletion{Message: harness.AssistantMessage{Text: row.CompactionReport}}
 		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, HarnessModelEnd, report)
 		return append(stored, extra...), err
+	default:
+		if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: string(decision.NextPhase)})); err != nil {
+			return nil, err
+		}
+		if err := mapper.RevokeModelLease(ctx, lease); err != nil {
+			return nil, err
+		}
+		settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, time.Time{})
+		return append(stored, settled...), err
 	}
-	if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: "completed"})); err != nil {
-		return nil, err
-	}
-	if err := mapper.RevokeModelLease(ctx, lease); err != nil {
-		return nil, err
-	}
-	settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, "end_turn", time.Time{})
-	return append(stored, settled...), err
 }
 
 func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Executor, session Session, ref HarnessTurnRef, row harnessTurnRow, at time.Time) ([]SessionEvent, error) {

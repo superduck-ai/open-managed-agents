@@ -111,6 +111,11 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 	if primary.Status == "terminated" {
 		return nil, nil, ErrSessionInterruptTargetInvalid
 	}
+	clamped := []SessionEvent{event}
+	if err := clampHarnessSettledEventTimesTx(ctx, executor, *session, clamped); err != nil {
+		return nil, nil, err
+	}
+	event = clamped[0]
 	write, err := insertSessionEventTx(ctx, executor, session, primary, event)
 	if err != nil || !write.Inserted {
 		return nil, nil, err
@@ -129,7 +134,11 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 	if err != nil {
 		return events, nil, err
 	}
-	if !found || !row.active() {
+	decision, err := reduceHarnessTurn(row.turnState(found), harness.TurnInterruptEvent{})
+	if err != nil {
+		return events, nil, err
+	}
+	if decision.Action == harness.TurnActionCancelQueued {
 		stopped, err := cancelQueuedHarnessTurnTx(ctx, executor, *session, event.ProcessedAt)
 		var signal *HarnessControlSignal
 		if hadActiveChildren || len(childSpans) > 0 {
@@ -216,8 +225,12 @@ func interruptHarnessChildTx(ctx context.Context, executor yourbatis.Executor, s
 	if err != nil {
 		return nil, nil, err
 	}
-	if found && row.active() {
-		events, err := interruptActiveChildTurnTx(ctx, executor, mapper, session, primary, code, child, row, preview, wakeParent, at)
+	decision, err := reduceHarnessTurn(row.turnState(found), harness.TurnInterruptEvent{WakeParent: wakeParent})
+	if err != nil {
+		return nil, nil, err
+	}
+	if decision.Action == harness.TurnActionInterruptActive {
+		events, err := interruptActiveChildTurnTx(ctx, executor, mapper, session, primary, code, child, row, preview, decision, at)
 		var interrupted []HarnessInterruptedTurnSpan
 		if span := interruptedTurnSpan(session, code, &child, row, at); span != nil {
 			interrupted = append(interrupted, *span)
@@ -273,7 +286,11 @@ func interruptAllHarnessChildrenTx(ctx context.Context, executor yourbatis.Execu
 			return nil, nil, false, mapNoRows(err)
 		}
 		child := threadRow.thread()
-		stopped, err := interruptActiveChildTurnTx(ctx, executor, mapper, session, primary, code, child, row, nil, false, at)
+		decision, err := reduceHarnessTurn(row.turnState(true), harness.TurnInterruptEvent{WakeParent: false})
+		if err != nil {
+			return nil, nil, false, err
+		}
+		stopped, err := interruptActiveChildTurnTx(ctx, executor, mapper, session, primary, code, child, row, nil, decision, at)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -296,7 +313,7 @@ func interruptAllHarnessChildrenTx(ctx context.Context, executor yourbatis.Execu
 	return events, spans, len(activeChildren) > 0, nil
 }
 
-func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, primary SessionThread, code CodeSession, child SessionThread, row harnessTurnRow, preview *HarnessInterruptedPreview, wakeParent bool, at time.Time) ([]SessionEvent, error) {
+func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, primary SessionThread, code CodeSession, child SessionThread, row harnessTurnRow, preview *HarnessInterruptedPreview, decision harness.TurnDecision, at time.Time) ([]SessionEvent, error) {
 	if row.ParentTurnUUID == nil || row.DelegationToolUUID == nil {
 		return nil, ErrInvalidState
 	}
@@ -341,13 +358,12 @@ func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor
 		events = append(events, batch.Events...)
 	}
 	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
-	shouldWakeParent := wakeParent && row.State != HarnessWaitingChoice
-	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *row.DelegationToolUUID, harness.ToolOutcomeUnknownText, HarnessInterrupted, true, false, shouldWakeParent, at)
+	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *row.DelegationToolUUID, harness.ToolOutcomeUnknownText, HarnessInterrupted, true, false, decision.WakeParent, at)
 	if err != nil {
 		return nil, err
 	}
 	events = append(events, reportEvents...)
-	if wakeParent && row.State == HarnessWaitingChoice {
+	if decision.SettleWaitingParent {
 		settledParent, settleErr := settleInterruptedWaitingParentTx(ctx, executor, mapper, session, parentRef, *row.DelegationToolUUID, at)
 		if settleErr != nil {
 			return nil, settleErr

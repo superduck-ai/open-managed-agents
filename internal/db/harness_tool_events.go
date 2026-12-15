@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
 )
@@ -278,70 +279,45 @@ func classifyHarnessToolTurn(row harnessTurnRow, found bool, scope HarnessTurnRe
 }
 
 func advanceToolEventBatchTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turnRef HarnessTurnRef, row harnessTurnRow, batch []harnessToolRow, toolUUID string) (*HarnessWake, bool, error) {
-	nextTaskUUID, nextToolUUID, nextKind, nextState := nextBatchTask(batch, toolUUID)
-	if nextKind == HarnessToolTask {
-		if row.State == HarnessWaitingTool && !batchToolIsAsync(batch, nextToolUUID) {
-			if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
-				Ref: turnRef, FromState: HarnessWaitingTool, ResumeKind: HarnessToolResult,
-				TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: toolUUID,
-			})); err != nil {
+	decision, err := reduceHarnessTurn(row.turnState(true), harness.ToolBatchEvent{
+		Trigger:        harness.ToolBatchTriggerAsyncEvent,
+		Items:          harnessToolBatchItems(batch),
+		FallbackToolID: toolUUID,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	switch decision.Action {
+	case harness.TurnActionNoop:
+		return nil, false, nil
+	case harness.TurnActionWaitSubagent:
+		if err := requireHarnessLease(mapper.ParkWaitingSubagent(ctx, harnessResumeWaitingParams{
+			Ref: turnRef, FromState: row.State, ResumeKind: HarnessToolResult,
+			TaskUUID: decision.NextToolID, ToolUUID: decision.NextToolID, Kind: string(decision.NextTaskKind), InputUUID: toolUUID,
+		})); err != nil {
+			return nil, false, err
+		}
+		return nil, decision.BatchReady, nil
+	default:
+		switch decision.Advance {
+		case harness.AdvanceInPlace:
+			if err := applyInPlaceToolBatchDecisionTx(ctx, executor, mapper, turnRef, row, batch, decision); err != nil {
+				return nil, false, err
+			}
+			return nil, decision.BatchReady, nil
+		case harness.AdvanceWithWake:
+			taskUUID := uuid.NewString()
+			if decision.Action == harness.TurnActionResumeTool {
+				taskUUID = decision.NextToolID
+			}
+			if err := applyWaitingToolBatchDecisionTx(ctx, executor, mapper, turnRef, row, batch, decision, HarnessToolResult, taskUUID, toolUUID); err != nil {
 				return nil, false, err
 			}
 			return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, false, nil
+		default:
+			return nil, false, ErrInvalidState
 		}
-		return nil, false, nil
 	}
-	if nextState == HarnessWaitingSubagent {
-		if row.State == HarnessWaitingSubagent {
-			return nil, false, nil
-		}
-		if err := requireHarnessLease(mapper.ParkWaitingSubagent(ctx, harnessResumeWaitingParams{
-			Ref: turnRef, FromState: row.State, ResumeKind: HarnessToolResult,
-			TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: toolUUID,
-		})); err != nil {
-			return nil, false, err
-		}
-		return nil, row.State == "running", nil
-	}
-	if row.State == "running" || row.State == "pending" {
-		if err := advanceRunningBatchTx(ctx, executor, mapper, turnRef, row, batch, toolUUID); err != nil {
-			return nil, false, err
-		}
-		return nil, row.State == "running", nil
-	}
-	if row.CompactAfterTools && row.canAutoCompact() {
-		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(turnRef), row.UUID, batch); err != nil {
-			return nil, false, err
-		}
-		if err := requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
-			Ref: turnRef, FromState: row.State, ResumeKind: HarnessToolResult,
-			TaskUUID: uuid.NewString(), InputUUID: toolUUID,
-		})); err != nil {
-			return nil, false, err
-		}
-		return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, false, nil
-	}
-	if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
-		Ref: turnRef, FromState: row.State, ResumeKind: HarnessToolResult,
-		TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: toolUUID,
-	})); err != nil {
-		return nil, false, err
-	}
-	return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, false, nil
-}
-
-func advanceRunningBatchTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turnRef HarnessTurnRef, row harnessTurnRow, batch []harnessToolRow, fallbackToolUUID string) error {
-	if row.CompactAfterTools && row.canAutoCompact() {
-		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(turnRef), row.UUID, batch); err != nil {
-			return err
-		}
-		return requireHarnessLease(mapper.AdvanceRunningCompaction(ctx, harnessResumeWaitingParams{
-			Ref: turnRef, FromState: row.State, TaskUUID: uuid.NewString(),
-		}))
-	}
-	return requireHarnessLease(mapper.AdvanceRunningTools(ctx, harnessResumeWaitingParams{
-		Ref: turnRef, FromState: row.State, TaskUUID: uuid.NewString(), ToolUUID: fallbackToolUUID, Kind: HarnessModelTask,
-	}))
 }
 
 func clampHarnessSettledEventTimesTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent) error {

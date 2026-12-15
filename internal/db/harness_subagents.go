@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -327,7 +326,10 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 	}
 	if wakeParent && parentFound {
 		switch parentRow.State {
-		case HarnessWaitingSubagent, HarnessWaitingTool:
+		case HarnessWaitingSubagent, HarnessWaitingTool, "running", "pending":
+			if (parentRow.State == "running" || parentRow.State == "pending") && parentRow.TaskKind != HarnessToolTask {
+				break
+			}
 			parentBatch, err := mapper.ListToolBatch(ctx, parentRef, tool.UUID)
 			if err != nil {
 				return nil, err
@@ -335,24 +337,22 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 			if _, err := promoteToolBatchFrontierTx(ctx, mapper, parentRef, parentBatch, HarnessMaxParallelToolCalls); err != nil {
 				return nil, err
 			}
-			if !slices.ContainsFunc(parentBatch, func(item harnessToolRow) bool { return item.Result == nil }) {
-				if err := wakeParentWaitingSubagentTx(ctx, executor, mapper, parentRef, parentRow, parentBatch, tool.UUID); err != nil {
-					return nil, err
-				}
+			decision, err := reduceHarnessTurn(parentRow.turnState(true), harness.ToolBatchEvent{
+				Trigger:        harness.ToolBatchTriggerSubagentSettled,
+				Items:          harnessToolBatchItems(parentBatch),
+				FallbackToolID: tool.UUID,
+			})
+			if err != nil {
+				return nil, err
 			}
-		case "running", "pending":
-			if parentRow.TaskKind == HarnessToolTask {
-				parentBatch, err := mapper.ListToolBatch(ctx, parentRef, tool.UUID)
-				if err != nil {
+			switch decision.Advance {
+			case harness.AdvanceInPlace:
+				if err := applyInPlaceToolBatchDecisionTx(ctx, executor, mapper, parentRef, parentRow, parentBatch, decision); err != nil {
 					return nil, err
 				}
-				if _, err := promoteToolBatchFrontierTx(ctx, mapper, parentRef, parentBatch, HarnessMaxParallelToolCalls); err != nil {
+			case harness.AdvanceWithWake:
+				if err := applyWaitingToolBatchDecisionTx(ctx, executor, mapper, parentRef, parentRow, parentBatch, decision, HarnessSubagentResult, tool.UUID, tool.UUID); err != nil {
 					return nil, err
-				}
-				if !slices.ContainsFunc(parentBatch, func(item harnessToolRow) bool { return item.Result == nil }) {
-					if err := advanceRunningBatchTx(ctx, executor, mapper, parentRef, parentRow, parentBatch, tool.UUID); err != nil {
-						return nil, err
-					}
 				}
 			}
 		}
@@ -363,22 +363,6 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 	}
 	batch, err := insertSessionHistoryTx(ctx, executor, session, events)
 	return batch.Events, err
-}
-
-func wakeParentWaitingSubagentTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, parentRef HarnessTurnRef, parentRow harnessTurnRow, parentBatch []harnessToolRow, delegationToolUUID string) error {
-	if parentRow.CompactAfterTools && parentRow.canAutoCompact() {
-		if err := appendToolBatchResultsTx(ctx, executor, harnessRootKey(parentRef), parentRow.UUID, parentBatch); err != nil {
-			return err
-		}
-		return requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
-			Ref: parentRef, FromState: parentRow.State, ResumeKind: HarnessSubagentResult,
-			TaskUUID: delegationToolUUID, InputUUID: delegationToolUUID,
-		}))
-	}
-	return requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
-		Ref: parentRef, FromState: parentRow.State, ResumeKind: HarnessSubagentResult,
-		TaskUUID: delegationToolUUID, ToolUUID: delegationToolUUID, Kind: HarnessModelTask, InputUUID: delegationToolUUID,
-	}))
 }
 
 const harnessSubagentMaxTokensNotice = "\n[Subagent reached its max output token limit before finishing; send a follow-up message if needed.]"

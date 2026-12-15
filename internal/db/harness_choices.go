@@ -308,25 +308,19 @@ func resumeResolvedHarnessChoiceTx(ctx context.Context, executor yourbatis.Execu
 	if _, err := promoteToolBatchFrontierTx(ctx, mapper, ref, batch, HarnessMaxParallelToolCalls); err != nil {
 		return err
 	}
-	nextTaskUUID, nextToolUUID, nextKind, _ := nextBatchTask(batch, batch[len(batch)-1].UUID)
-	if nextKind == HarnessModelTask && row.CompactAfterTools && row.canAutoCompact() {
-		if err := appendToolBatchResultsTx(ctx, executor, row.historyKey(ref), row.UUID, batch); err != nil {
-			return err
-		}
-		if err := requireHarnessLease(mapper.ResumeWaitingCompaction(ctx, harnessResumeWaitingParams{
-			Ref: ref, FromState: HarnessWaitingChoice, ResumeKind: HarnessChoiceResponse, TaskUUID: eventUUID, InputUUID: eventUUID,
-		})); err != nil {
-			return err
-		}
-		return requireHarnessLease(mapper.UpdateTurnTraceSegment(ctx, ref, tracecontext.NewSpanID(), time.Now().UTC().UnixMilli()))
+	decision, err := reduceHarnessTurn(row.turnState(true), harness.ToolBatchEvent{
+		Trigger:        harness.ToolBatchTriggerChoiceResolved,
+		Items:          harnessToolBatchItems(batch),
+		FallbackToolID: batch[len(batch)-1].UUID,
+	})
+	if err != nil {
+		return err
 	}
-	if nextKind == HarnessModelTask {
-		nextTaskUUID = eventUUID
+	taskUUID := decision.NextToolID
+	if decision.Action == harness.TurnActionStartCompaction || decision.Action == harness.TurnActionRunModel {
+		taskUUID = eventUUID
 	}
-	if err := requireHarnessLease(mapper.ResumeWaitingTools(ctx, harnessResumeWaitingParams{
-		Ref: ref, FromState: HarnessWaitingChoice, ResumeKind: HarnessChoiceResponse,
-		TaskUUID: nextTaskUUID, ToolUUID: nextToolUUID, Kind: nextKind, InputUUID: eventUUID,
-	})); err != nil {
+	if err := applyWaitingToolBatchDecisionTx(ctx, executor, mapper, ref, row, batch, decision, HarnessChoiceResponse, taskUUID, eventUUID); err != nil {
 		return err
 	}
 	return requireHarnessLease(mapper.UpdateTurnTraceSegment(ctx, ref, tracecontext.NewSpanID(), time.Now().UTC().UnixMilli()))

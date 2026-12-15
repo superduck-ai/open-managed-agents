@@ -742,3 +742,47 @@ func newHarnessInterruptTestEvent(threadID *string) SessionEvent {
 	return SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_" + uuid.NewString(), CreatedAt: now, ProcessedAt: now,
 		ThreadExternalID: threadID, EventType: "user.interrupt", Payload: json.RawMessage(`{"type":"user.interrupt"}`)}
 }
+
+func TestHarnessInterruptClampsStaleTimestampAfterModelStartPostgres(t *testing.T) {
+	ctx, _, store, turn := newHarnessControlTurn(t)
+	ref := turn.Lease.Ref
+	startID := maevents.HarnessModelRequestID(turn.CodeSession.ExternalID, ref.UUID, turn.Lease.Epoch)
+	startAt := time.Now().UTC().Add(500 * time.Millisecond).Truncate(time.Microsecond)
+	start := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  startID,
+		EventType:   "span.model_request_start",
+		CreatedAt:   startAt,
+		ProcessedAt: startAt,
+		Payload:     json.RawMessage(`{"model":"model"}`),
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, turn.Lease, turn.CodeSession, HarnessModelStart, []SessionEvent{start}, nil); err != nil {
+		t.Fatal(err)
+	}
+	staleAt := startAt.Add(-200 * time.Millisecond)
+	interrupt := newHarnessInterruptTestEvent(nil)
+	interrupt.CreatedAt = staleAt
+	interrupt.ProcessedAt = staleAt
+	changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{interrupt}, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireNonDecreasingProcessedAt(t, changes.Events)
+	historyPage, _, err := store.ListSessionEventsPage(ctx, ListSessionEventsPageParams{
+		ExcludePending:    true,
+		WorkspaceUUID:     ref.WorkspaceUUID,
+		SessionExternalID: harnessControlSessionID,
+		Limit:             100,
+		Order:             "asc",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startIdx := slices.IndexFunc(historyPage, func(event SessionEvent) bool { return event.ExternalID == startID })
+	endIdx := slices.IndexFunc(historyPage, func(event SessionEvent) bool { return event.ExternalID == startID+"_end" })
+	interruptIdx := slices.IndexFunc(historyPage, func(event SessionEvent) bool { return event.ExternalID == interrupt.ExternalID })
+	idleIdx := slices.IndexFunc(historyPage, func(event SessionEvent) bool { return event.EventType == "session.status_idle" })
+	if startIdx < 0 || interruptIdx <= startIdx || endIdx <= startIdx || idleIdx <= endIdx {
+		t.Fatalf("unexpected history order: start=%d interrupt=%d end=%d idle=%d", startIdx, interruptIdx, endIdx, idleIdx)
+	}
+}

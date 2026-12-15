@@ -43,6 +43,7 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
+	modelCfg.effort = ""
 	pipeline, err := w.stepPipeline()
 	if err != nil {
 		return err
@@ -89,11 +90,16 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 }
 
 func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnClaim, config modelConfig, history []cloudharness.Message) error {
+	watcher := controlWatcherFromContext(ctx)
 	direct, err := w.beginDirectCall(claim, config, true)
 	if err != nil {
 		return err
 	}
-	defer direct.closeIfUnfinished(ctx)
+	defer func() {
+		if !watcher.cancelled() {
+			direct.closeIfUnfinished(ctx)
+		}
+	}()
 
 	threadID := cloudharness.ThreadID(claim.Lease.Ref.EffectiveThreadUUID())
 	prompt, err := w.assemblePrompt(ctx, threadID, config, true)

@@ -54,3 +54,13 @@ func TestAgentMutationErrorPreservesConfiguredModelStatus(t *testing.T) {
 		t.Fatalf("error = %#v, want Unavailable", err)
 	}
 }
+
+func TestAgentVersionConflictUsesInvalidStateKind(t *testing.T) {
+	var appErr *apperr.Error
+	if !errors.As(agentVersionConflict(errors.New("stale")), &appErr) {
+		t.Fatal("expected application error")
+	}
+	if appErr.Kind != apperr.InvalidState {
+		t.Fatalf("kind = %v, want %v", appErr.Kind, apperr.InvalidState)
+	}
+}

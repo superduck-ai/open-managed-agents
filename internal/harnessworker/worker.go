@@ -262,7 +262,7 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 		cancel()
 		heartbeatErr = <-done
 	}
-	return w.settle(ctx, claim, message, errors.Join(runErr, heartbeatErr))
+	return w.settle(ctx, claim, message, watcher.cancelled(), errors.Join(runErr, heartbeatErr))
 }
 
 func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, lease db.HarnessTurnLease, message jetstream.Msg, done chan<- error) {
@@ -287,7 +287,7 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, lease
 	}
 }
 
-func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, runErr error) (*db.HarnessTask, error) {
+func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, cancelledByControl bool, runErr error) (*db.HarnessTask, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 	lease := claim.Lease
@@ -324,7 +324,9 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 				runErr = errors.Join(runErr, settleErr)
 			}
 		}
-		err = w.database.ReleaseHarnessTurn(ctx, lease)
+		if !cancelledByControl {
+			err = w.database.ReleaseHarnessTurn(ctx, lease)
+		}
 	}
 	var deferred *llmretry.DeferredRetryError
 	if errors.As(runErr, &deferred) && deferred.Delay > 0 {

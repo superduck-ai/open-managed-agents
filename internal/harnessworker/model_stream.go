@@ -357,9 +357,10 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			model: req.config,
 		})
 	}
+	watcher := controlWatcherFromContext(ctx)
 	var direct *directModelRun
 	defer func() {
-		if direct != nil {
+		if direct != nil && !watcher.cancelled() {
 			direct.closeIfUnfinished(ctx)
 		}
 	}()
@@ -370,7 +371,6 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 	attempted, commitAttempted, committed := false, false, false
 	attemptIndex := 0
 	stepInjected := toCloudInjectedMessages(req.injected)
-	watcher := controlWatcherFromContext(ctx)
 
 	outcome, stepErr := pipeline.RunModelStep(ctx, cloudharness.ModelStepInput{
 		ThreadID:                 threadID,

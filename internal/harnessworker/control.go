@@ -438,6 +438,15 @@ func (w *controlWatcher) logCancelled(envelope controlEnvelope, target controlTa
 	)
 }
 
+func (w *controlWatcher) cancelled() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.matched != nil
+}
+
 func (w *controlWatcher) close() {
 	w.mu.Lock()
 	if w.closed {

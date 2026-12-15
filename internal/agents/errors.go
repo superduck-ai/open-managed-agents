@@ -70,5 +70,5 @@ func archivedAgentCannotBeUpdated(cause error) error {
 }
 
 func agentVersionConflict(cause error) error {
-	return apperr.New(apperr.Conflict, "Agent version does not match current version", cause)
+	return apperr.New(apperr.InvalidState, "Agent version does not match current version", cause)
 }

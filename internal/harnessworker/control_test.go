@@ -646,6 +646,9 @@ func TestRequestCancelCapturesStreamedPreviewAndStopsLateDeltas(t *testing.T) {
 		t.Fatalf("preview.Blocks = %+v", preview.Blocks)
 	}
 	waitContextCanceled(t, runCtx, "RequestCancel should cancel runCtx")
+	if !watcher.cancelled() {
+		t.Fatal("expected watcher.cancelled() to be true after RequestCancel")
+	}
 	if err := stream.observe(codesessions.HarnessTextDelta, "1", "LATE-DELTA"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("late delta after capture err = %v, want context.Canceled", err)
 	}

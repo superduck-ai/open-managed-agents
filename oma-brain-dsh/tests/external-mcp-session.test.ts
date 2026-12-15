@@ -32,7 +32,7 @@ function statefulPeer(rejection: number, issueSession = true, rejectFresh = fals
     }
     return new Response(null, { status: 404 });
   } });
-  const client = new ExternalMcpClient({ name: "peer", prefix: "peer", type: "http", url: server.url, headers: {}, disabledTools: new Set() });
+  const client = new ExternalMcpClient({ name: "peer", prefix: "peer", type: "http", url: server.url, headers: {}, disabledTools: new Set(), interactiveOAuth: false });
   return { client, initializes, calls, expire: () => { expired = true; }, executed: () => executed, close: async () => { await client.close(); server.stop(true); } };
 }
 

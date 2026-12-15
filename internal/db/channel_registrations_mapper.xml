@@ -17,6 +17,7 @@
         heartbeat_at,
         device_code_envelope::text AS device_code_envelope,
         app_id,
+        menu_setup_message,
         app_secret_envelope::text AS app_secret_envelope,
         created_at,
         updated_at
@@ -74,6 +75,7 @@
     <update id="TransitionRegistration" result="returning" resultType="ChannelRegistrationRecord">
         UPDATE channel_registrations
         SET phase = #{params.Phase},
+            menu_setup_message = #{params.MenuSetupMessage},
             url = #{params.URL},
             expires_at = #{params.ExpiresAt},
             interval_seconds = #{params.IntervalSeconds},
@@ -83,6 +85,8 @@
             device_code_envelope = CAST(#{params.DeviceCodeEnvelope} AS jsonb),
             updated_at = now()
         WHERE external_id = #{params.ExternalID}
+        AND organization_uuid = #{params.OrganizationUUID}
+        AND workspace_uuid = #{params.WorkspaceUUID}
         AND phase = 'waiting'
         RETURNING <include refid="registrationColumns"/>
     </update>

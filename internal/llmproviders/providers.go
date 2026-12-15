@@ -181,16 +181,12 @@ func ListModelIDs(ctx context.Context, database *db.DB, organizationUUID string)
 	return catalog.ModelIDs(), nil
 }
 
-func CanonicalModelID(ctx context.Context, database *db.DB, organizationUUID, modelID string) (string, error) {
+func LookupConfiguredModel(ctx context.Context, database *db.DB, organizationUUID, modelID string) (CatalogModel, error) {
 	catalog, err := LoadCatalog(ctx, database, organizationUUID)
 	if err != nil {
-		return "", err
+		return CatalogModel{}, err
 	}
-	selected, err := catalog.Lookup(modelID)
-	if err != nil {
-		return "", err
-	}
-	return selected.QualifiedModelID(), nil
+	return catalog.Lookup(modelID)
 }
 
 func SecretBinding(provider db.LLMProvider) secrets.Binding {
@@ -215,7 +211,7 @@ func ValidateBaseURL(rawURL string) (string, error) {
 		return "", ErrUnsafeBaseURL
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	for _, suffix := range []string{"/v1/messages", "/v1/chat/completions", "/v1"} {
+	for _, suffix := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1"} {
 		if prefix, found := strings.CutSuffix(parsed.Path, suffix); found {
 			parsed.Path = prefix
 			parsed.RawPath = ""

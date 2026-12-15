@@ -167,7 +167,7 @@ Runner 先通过 E2B Files API 完整写入强类型 JSON，再将 `/tmp/rclone-
 /opt/rclone/rclone-filestore multimount --config /tmp/rclone-mount-config.json
 ```
 
-Runner 启动 rclone 后只使用 E2B Files API 探测 `/tmp/rclone-mounts/ready`，每 `200ms` 一次，最长 `20s`，不执行 Sandbox shell wait 命令，也不探测进程 PID。ready 后立即删除包含 Token 的配置文件；删除命令失败时最多重试三次，并用 E2B Files API 验证文件是否已经不存在。三次都无法确认删除时记录只含阶段、尝试次数与错误类型的告警，但不杀掉已经 ready 的 Sandbox；残留读写 Token 在该 Sandbox 停止前拥有所绑定 filesystem 的完整写权限，因此该告警属于安全审计信号。Token 不进入 shell command、环境变量、Session metadata 或 Environment Work metadata。mount Token 不刷新，其有效性完全由 Sandbox 状态决定。
+Runner 启动 rclone 后只使用 E2B Files API 探测 `/tmp/rclone-mounts/ready`，每 `50ms` 一次，最长 `20s`，不执行 Sandbox shell wait 命令，也不探测进程 PID。ready 后立即删除包含 Token 的配置文件；删除命令失败时最多重试三次，并用 E2B Files API 验证文件是否已经不存在。三次都无法确认删除时记录只含阶段、尝试次数与错误类型的告警，但不杀掉已经 ready 的 Sandbox；残留读写 Token 在该 Sandbox 停止前拥有所绑定 filesystem 的完整写权限，因此该告警属于安全审计信号。Token 不进入 shell command、环境变量、Session metadata 或 Environment Work metadata。mount Token 不刷新，其有效性完全由 Sandbox 状态决定。
 
 ```mermaid
 sequenceDiagram
@@ -186,7 +186,7 @@ sequenceDiagram
     R->>E: Write 0600 rclone config
     R->>E: Remove legacy skill symlink and create mountpoint
     R->>E: Start fixed rclone binary
-    loop Every 200ms, up to 20s
+    loop Every 50ms, up to 20s
         R->>E: Files.Exists(/tmp/rclone-mounts/ready)
     end
     R->>E: Delete token config, retry up to 3 times

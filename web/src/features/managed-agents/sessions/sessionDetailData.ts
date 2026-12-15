@@ -8,6 +8,8 @@ import {
   sessionIncompleteStreamEventIds,
   sessionStreamBackoff,
   sessionStreamShouldStop,
+  SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS,
+  sessionThreadIsArchived,
   sessionThreadShouldFetchEvents,
   sleepWithAbort,
   streamSessionEvents,
@@ -16,17 +18,39 @@ import {
 import { type QuickstartSessionEvent, type SessionDetailDeltaFrames, type SessionThreadApiResponse } from '../types';
 import { errorMessage } from '../utils';
 import { sessionEventType } from './sessionTraceModel';
-import { type QueryClient, skipToken, useQueries, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, queryOptions, skipToken, useQueries, useQueryClient } from '@tanstack/react-query';
 import { createContext, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export const SessionDetailDeltaFramesContext = createContext<SessionDetailDeltaFrames>({});
 
 const SESSION_IDLE_RECONCILIATION_GRACE_MS = 1500;
 
+function createChildHistoryQueue() {
+  const waiting: Array<() => void> = [];
+  let active = 0;
+  return async (load: () => Promise<void>) => {
+    if (active < 2) active++;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      await load();
+      return true;
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+  };
+}
+
+function childHistoryOnly(thread: SessionThreadApiResponse) {
+  return sessionThreadIsArchived(thread) || thread.status === 'terminated';
+}
+
 export function useSessionDetailEventData({
   sessionId,
   workspaceId,
   threads,
+  selectedThreadId,
   includeArchivedThreads,
   live,
   onPrimaryEvent,
@@ -35,6 +59,7 @@ export function useSessionDetailEventData({
   sessionId: string | null;
   workspaceId: string;
   threads: SessionThreadApiResponse[];
+  selectedThreadId?: string;
   includeArchivedThreads: boolean;
   live: boolean;
   onPrimaryEvent?: (event: QuickstartSessionEvent) => void;
@@ -44,17 +69,17 @@ export function useSessionDetailEventData({
   const [version, setVersion] = useState(0);
   const [loading, setLoading] = useState(false);
   const [childLoading, setChildLoading] = useState(false);
+  const [childError, setChildError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [connectedScope, setConnectedScope] = useState<string | null>(null);
   const previousRefreshKeyRef = useRef(refreshKey);
-  const childThreadIds = useMemo(
-    () =>
-      threads
-        .filter((thread) => sessionThreadShouldFetchEvents(thread, includeArchivedThreads))
-        .map((thread) => thread.id),
+  const children = useMemo(
+    () => threads.filter((thread) => sessionThreadShouldFetchEvents(thread, includeArchivedThreads)),
     [includeArchivedThreads, threads],
   );
-  const scopeThreadIds = useMemo(() => ['', ...childThreadIds], [childThreadIds]);
+  const selected = children.find((thread) => thread.id === selectedThreadId);
+  const streamThreadId = live && selected && !childHistoryOnly(selected) ? selected.id : undefined;
+  const scopeThreadIds = useMemo(() => ['', ...children.map((thread) => thread.id)], [children]);
   const scopeKey = scopeThreadIds.join('\0');
   // Keep manually populated event caches observed while this page is open.
   useQueries({
@@ -77,94 +102,74 @@ export function useSessionDetailEventData({
     [bump, queryClient, sessionId, workspaceId],
   );
 
+  const [queueHistory] = useState(createChildHistoryQueue);
+  const background = children.filter((thread) => thread.id !== streamThreadId);
+  const histories = useQueries({
+    queries: sessionId
+      ? background.map((thread) => {
+          const threadId = thread.id;
+          const readOnly = !live || childHistoryOnly(thread);
+          const idle = thread.status === 'idle';
+          const cacheKey = sessionDetailEventCacheKey(workspaceId, sessionId, threadId);
+          return queryOptions({
+            queryKey: [...cacheKey, 'history', refreshKey, readOnly, thread.status, idle && thread.updated_at],
+            queryFn: ({ signal, queryKey }) =>
+              queueHistory(async () => {
+                signal.throwIfAborted();
+                const current = queryClient.getQueryData(cacheKey);
+                const updated = await syncSessionEventHistory({
+                  queryClient,
+                  sessionId,
+                  workspaceId,
+                  threadId,
+                  signal,
+                  mode: queryClient.getQueryData(queryKey) ? 'poll' : 'refresh',
+                });
+                if (!signal.aborted && current !== updated) bump();
+              }),
+            refetchInterval: (query) => {
+              if (readOnly) return false;
+              if (!idle) return SESSION_DETAIL_CHILD_REFETCH_INTERVAL_MS;
+              return query.state.dataUpdateCount <= 1 ? 15_000 : 60_000;
+            },
+            refetchOnWindowFocus: true,
+            staleTime: 0,
+            gcTime: 0,
+            retry: 1,
+          });
+        })
+      : [],
+  });
+  const selectedHistory = histories[background.findIndex((thread) => thread.id === selectedThreadId)];
+
   useEffect(() => {
-    if (!sessionId || live) {
-      return;
-    }
+    if (!sessionId || live) return;
     const controller = new AbortController();
-    let active = true;
-    const fromStart = refreshKey !== previousRefreshKeyRef.current;
-    previousRefreshKeyRef.current = refreshKey;
-    const syncScope = async (threadId = '') => {
-      await syncSessionEventHistory({
-        queryClient,
-        sessionId,
-        workspaceId,
-        threadId,
-        signal: controller.signal,
-        mode: fromStart ? 'reset' : 'resume',
-      });
-      if (active) {
-        bump();
-      }
-    };
-
+    const sync = (mode: 'reset' | 'resume' | 'refresh') =>
+      syncSessionEventHistory({ queryClient, sessionId, workspaceId, signal: controller.signal, mode })
+        .then(() => {
+          if (!controller.signal.aborted) bump();
+        })
+        .catch((syncError) => {
+          if (!controller.signal.aborted) setError(errorMessage(syncError));
+        });
     setLoading(true);
-    setChildLoading(childThreadIds.length > 0);
     setError(null);
-    void (async () => {
-      try {
-        await syncScope('');
-      } catch (syncError) {
-        if (!controller.signal.aborted && active) {
-          setError(errorMessage(syncError));
-        }
-      } finally {
-        if (active) {
-          setLoading(false);
-        }
-      }
-
-      try {
-        await Promise.all(childThreadIds.map((threadId) => syncScope(threadId)));
-      } catch (syncError) {
-        if (!controller.signal.aborted && active) {
-          setError(errorMessage(syncError));
-        }
-      } finally {
-        if (active) {
-          setChildLoading(false);
-        }
-      }
-    })();
-
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [bump, childThreadIds, live, queryClient, refreshKey, sessionId, workspaceId]);
-
-  useEffect(() => {
-    if (!sessionId || live) {
-      return;
-    }
+    void sync(refreshKey !== previousRefreshKeyRef.current ? 'reset' : 'resume').finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    previousRefreshKeyRef.current = refreshKey;
     const handleRefetch = () => {
-      if (document.visibilityState && document.visibilityState !== 'visible') {
-        return;
-      }
-      const controller = new AbortController();
-      void Promise.all(
-        scopeThreadIds.map((threadId) =>
-          syncSessionEventHistory({
-            queryClient,
-            sessionId,
-            workspaceId,
-            threadId,
-            signal: controller.signal,
-            mode: 'refresh',
-          }),
-        ),
-      )
-        .then(bump)
-        .catch(() => undefined);
+      if (document.visibilityState === 'visible') void sync('refresh');
     };
     window.addEventListener('online', handleRefetch);
     document.addEventListener('visibilitychange', handleRefetch);
     return () => {
+      controller.abort();
       window.removeEventListener('online', handleRefetch);
       document.removeEventListener('visibilitychange', handleRefetch);
     };
-  }, [bump, live, queryClient, scopeThreadIds, sessionId, workspaceId]);
+  }, [bump, live, queryClient, refreshKey, sessionId, workspaceId]);
 
   useEffect(() => {
     if (!sessionId || !live) {
@@ -200,48 +205,36 @@ export function useSessionDetailEventData({
       active = false;
       setConnectedScope(null);
       controller.abort();
-      cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, '');
-      bump();
     };
   }, [bump, live, onPrimaryEvent, queryClient, refreshKey, sessionId, workspaceId]);
 
   useEffect(() => {
-    if (!sessionId || !live || !childThreadIds.length) {
+    setChildError(null);
+    if (!sessionId || !streamThreadId) {
+      setChildLoading(false);
       return;
     }
     const controller = new AbortController();
-    const pending = new Set(childThreadIds);
     setChildLoading(true);
-    for (const threadId of childThreadIds) {
-      void runSessionEventStreamLoop({
-        queryClient,
-        sessionId,
-        workspaceId,
-        threadId,
-        signal: controller.signal,
-        onCacheChange: bump,
-        onHistorySynced: () => {
-          pending.delete(threadId);
-          if (!pending.size) setChildLoading(false);
-          bump();
-        },
+    void runSessionEventStreamLoop({
+      queryClient,
+      sessionId,
+      workspaceId,
+      threadId: streamThreadId,
+      signal: controller.signal,
+      onCacheChange: bump,
+      onHistorySynced: () => setChildLoading(false),
+    })
+      .catch((streamError: unknown) => {
+        if (!controller.signal.aborted) setChildError(errorMessage(streamError));
       })
-        .catch((streamError: unknown) => {
-          if (!controller.signal.aborted) setError(errorMessage(streamError));
-        })
-        .finally(() => {
-          if (controller.signal.aborted) return;
-          pending.delete(threadId);
-          if (!pending.size) setChildLoading(false);
-        });
-    }
+      .finally(() => {
+        if (!controller.signal.aborted) setChildLoading(false);
+      });
     return () => {
       controller.abort();
-      childThreadIds.forEach((threadId) =>
-        cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId),
-      );
     };
-  }, [bump, childThreadIds, live, queryClient, refreshKey, sessionId, workspaceId]);
+  }, [bump, streamThreadId, queryClient, refreshKey, sessionId, workspaceId]);
 
   const events = useMemo(
     () => (sessionId ? sessionDetailScopeEvents(queryClient, workspaceId, sessionId, scopeThreadIds) : []),
@@ -256,8 +249,8 @@ export function useSessionDetailEventData({
     events,
     deltaFrames,
     loading,
-    childLoading,
-    error,
+    childLoading: childLoading || Boolean(selectedHistory?.isLoading),
+    error: error ?? childError ?? (selectedHistory?.error ? errorMessage(selectedHistory.error) : null),
     appendPrimaryEvents,
     connected: connectedScope === `${workspaceId}:${sessionId}`,
   };
@@ -309,13 +302,18 @@ export async function runSessionEventStreamLoop({
   };
   while (!signal.aborted) {
     const attempt = new AbortController();
-    const abortAttempt = () => attempt.abort(signal.reason);
+    const abortAttempt = () => {
+      attempt.abort(signal.reason);
+      cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
+      onCacheChange();
+    };
     signal.addEventListener('abort', abortAttempt, { once: true });
     let historyScan: Promise<void> | undefined;
     let historyError: unknown;
     try {
       if (consecutiveFailures >= 3) {
         await syncSessionEventHistory({ queryClient, sessionId, workspaceId, threadId, signal, mode: 'refresh' });
+        if (signal.aborted) return;
         onCacheChange();
         onHistorySynced?.();
         consecutiveFailures = 0;
@@ -370,9 +368,9 @@ export async function runSessionEventStreamLoop({
       attempt.abort(streamError);
       await historyScan;
       cancelIdleReconciliation();
+      if (signal.aborted) return;
       cleanupIncompleteSessionStreamEvents(queryClient, workspaceId, sessionId, threadId);
       onCacheChange();
-      if (signal.aborted) return;
       if (sessionStreamShouldStop(streamError)) throw streamError;
       consecutiveFailures += 1;
       backoff = sessionStreamBackoff(streamError, backoff);

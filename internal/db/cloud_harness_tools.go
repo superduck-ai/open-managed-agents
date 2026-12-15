@@ -312,7 +312,7 @@ func (d *DB) FinishHarnessTool(ctx context.Context, sessionID string, lease Harn
 		if err := clampHarnessSettledEventTimesTx(ctx, executor, session, events); err != nil {
 			return err
 		}
-		batch, err := insertSessionHistoryTx(ctx, executor, session, events)
+		batch, err := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
 		stored = batch.Events
 		return err
 	})

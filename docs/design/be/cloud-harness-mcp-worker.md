@@ -184,6 +184,6 @@ sequenceDiagram
    - `internal/mcpclient/client_test.go` 与 `internal/mcpworker/worker_test.go`：验证官方 `go-sdk/mcp` Streamable HTTP 分页发现、代理 URL 重写与 SSE `progress` 通知、重定向拦截、401/403 与 `X-Oma-Mcp-Not-Forwarded`、JSON-RPC 错误分类及在途调用取消对账。
    - `internal/codesessions/harness_mcp_test.go`：验证 `BrainClaimAuthenticator` 代理鉴权、`ResolveHarnessMCPExecutionTarget` 策略过滤、`FormatHarnessMCPResult` 与 `agent.mcp_tool_result` 载荷。
 2. **PostgreSQL 集成测试（`internal/db/harness_mcp_postgres_test.go`、`internal/codesessions/harness_mcp_postgres_test.go`）**：
-   - 验证 `00189_harness_mcp_worker.sql` 迁移、目录缓存、单表 CAS 派发与重复忽略、跨服务器代理绑定与凭据隔离、`mcp_lease_expires_at` / `mcp_deadline_at` 过期收敛、未结算事件重放扫描、子线程 `HarnessTurnRootUUID`，以及 `user.interrupt` 取消在途 MCP 调用并发出 `agent.mcp_tool_result`。
+   - 验证 `00197_harness_mcp_worker.sql` 迁移、目录缓存、单表 CAS 派发与重复忽略、跨服务器代理绑定与凭据隔离、`mcp_lease_expires_at` / `mcp_deadline_at` 过期收敛、未结算事件重放扫描、子线程 `HarnessTurnRootUUID`，以及 `user.interrupt` 取消在途 MCP 调用并发出 `agent.mcp_tool_result`。
 3. **全链路黑盒集成测试（`internal/api/cloud_harness_mcp_blackbox_postgres_test.go`）**：
    - 隔离临时 PostgreSQL 库 + 真实 Vault + 嵌入式 NATS JetStream + 真实 `api.NewServer` + 真实 `harnessworker.Worker` + 真实 `mcpworker.Worker` + 可控 Fake Anthropic LLM 与 Fake MCP Server，端到端验证 Vault 注入、并行长 SSE 挂起/恢复、认证失败→Vault 轮换→下回合自动重连、非文本内容拒绝与 `user.interrupt` 实时取消。

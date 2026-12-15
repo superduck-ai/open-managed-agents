@@ -111,6 +111,10 @@ func sessionModelBackendsFailure(cause error) error {
 	return internalError("Could not resolve model API backends", cause)
 }
 
+func sessionBillingContextFailure(cause error) error {
+	return internalError("Could not build session billing context", cause)
+}
+
 func sessionMCPConfigFailure(cause error) error {
 	return internalError("Could not build session MCP configuration", cause)
 }
@@ -121,6 +125,12 @@ func mcpUpstreamAuthenticationRejected() *httpapi.Error {
 
 func mcpWorkerUnauthenticated() error {
 	return apperr.New(apperr.Unauthenticated, "Invalid MCP worker token", nil)
+}
+
+var errInteractiveToolOAuthUnavailable = errors.New("interactive tool OAuth is unavailable for this session")
+
+func toolOAuthAuthenticationFailed() *httpapi.Error {
+	return httpapi.NewError(http.StatusUnauthorized, "authentication_error", "工具认证失败，请在凭据保险库配置或更新 OAuth 凭据")
 }
 
 func codeSessionRouteNotFound() error {
@@ -263,6 +273,8 @@ func tunnelCredentialFailure(cause error) error {
 	}
 	return cause
 }
+
+var ErrModelPriceUnavailable = errors.New("model price unavailable for budgeted session")
 
 func toolOAuthCredentialError(err error) error {
 	if _, ok := errors.AsType[*apperr.Error](err); !ok {

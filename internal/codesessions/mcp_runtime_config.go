@@ -17,6 +17,7 @@ type MCPRuntimeIdentity struct {
 	CodeSessionID       string
 	SessionIngressToken string
 	APIBaseURL          string
+	InteractiveOAuth    bool
 }
 
 type mcpRuntimeInput struct {
@@ -105,6 +106,10 @@ func BuildMCPRuntimeConfig(source json.RawMessage, identity MCPRuntimeIdentity, 
 	}
 	if fields == nil {
 		fields = make(map[string]json.RawMessage)
+	}
+	delete(fields, "interactive_oauth")
+	if identity.InteractiveOAuth {
+		fields["interactive_oauth"] = json.RawMessage("true")
 	}
 	fields["mcpServers"], err = json.Marshal(document.Servers)
 	if err != nil {

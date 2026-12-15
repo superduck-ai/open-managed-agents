@@ -479,7 +479,9 @@ Probe 在同一个初始化会话及总超时内按 `nextCursor` 完整读取 `t
 
 ### MCP 凭据被上游拒绝时的错误传播
 
-HTTP MCP 代理区分上游认证拒绝与本地凭据解析故障。只有本轮匹配候选全部实际收到上游401、完成已有候选回退/刷新规则后，注入层才附带 `ErrUpstreamAuthenticationRejected`。MCP代理将该标记映射为401 `authentication_error`，使用固定公开消息，不回显上游正文、认证头或私有原因。Brain已有401/403发现错误处理负责发布具名 `mcp_authentication_failed_error`，并允许会话在没有该服务工具时继续交互。
+HTTP MCP 代理区分上游认证拒绝与本地凭据解析故障。只有本轮匹配候选全部实际收到上游 401、完成已有候选回退和刷新规则后，注入层才附带 `ErrUpstreamAuthenticationRejected`。代理将该标记映射为 401 `authentication_error`，使用固定公开消息，不补发 OAuth 挑战，也不回显上游正文、认证头或私有原因。Brain 发布具名 `mcp_authentication_failed_error`，会话可以继续交互。
+
+Vault 确认已有 MCP OAuth 授权需要重连时，代理在 401 上附带 `X-Oma-Mcp-OAuth-Required: true`。代理移除直接上游和 Tunnel 返回的同名头。渠道允许工具交互授权的会话携带运行时字段 `mcp_config.interactive_oauth=true`。Brain 在这些会话中依据该响应头或上游 401 中 Bearer、DPoP 挑战的有效 `resource_metadata` 进入 OAuth 流程。Web 会话收到这两种响应时同样报告 MCP 认证失败。单独的 `Bearer` 挑战按普通认证拒绝处理。
 
 没有URL匹配、密钥解封/存储故障以及仅部分候选被上游拒绝不产生该标记，继续使用既有注入失败502。通用出站代理的fail-closed分类及候选优先级保持原有规则；不能把基础设施故障伪装成无效token。回归覆盖全部候选拒绝、空候选、缺失secret、混合拒绝/解封故障、MCP401安全响应、原502与成功候选回退。
 

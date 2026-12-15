@@ -300,7 +300,7 @@ function ChannelListRow({
   onNavigate: (href: string) => void;
 }) {
   const { msg } = useI18n();
-  const detailHref = channelDetailPath(workspaceId, row.agentId, row.id);
+  const detailHref = channelDetailPath(workspaceId, row.id);
   const editHref = channelEditPath(workspaceId, row.agentId, row.id);
   const openDetail = () => onNavigate(detailHref);
   return (

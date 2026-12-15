@@ -8,12 +8,14 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/redis/go-redis/v9"
+	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/platformoauth"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -27,15 +29,17 @@ import (
 )
 
 type DirectRuntimeDeps struct {
-	Config          config.Config
-	Secrets         *secrets.Service
-	SessionEventBus sessionfanout.EventBus
-	Webhooks        webhooks.Publisher
-	NATSConn        *nats.Conn
-	Redis           *redis.Client
-	TunnelBroker    *tunnels.Broker
-	TraceExporter   *telemetryexport.Exporter
-	WebTools        *webtools.Client
+	ModelCapabilities *modelcaps.Store
+	Billing           *billing.Calculator
+	Config            config.Config
+	Secrets           *secrets.Service
+	SessionEventBus   sessionfanout.EventBus
+	Webhooks          webhooks.Publisher
+	NATSConn          *nats.Conn
+	Redis             *redis.Client
+	TunnelBroker      *tunnels.Broker
+	TraceExporter     *telemetryexport.Exporter
+	WebTools          *webtools.Client
 }
 
 type harnessDirectRuntime interface {
@@ -98,10 +102,11 @@ func (s *codeSessionTurnSession) Abort(ctx context.Context) {
 
 func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 	logger := logging.LoggerOrDefault(w.logger)
-	billingCalculator := w.database.BillingCalculator()
+	billingCalculator := deps.Billing
 	filestoreService := filestore.NewService(deps.Config, w.database, w.database, w.objects)
 	codeSessionService := codesessions.NewHarnessService(w.database, logger.With("component", "codesessions")).
 		WithBilling(billingCalculator).
+		WithModelCapabilities(deps.ModelCapabilities).
 		WithWorkerEventState(nil, w.objects).
 		WithSessionAttachments(filestoreService, deps.Config.Storage.MaxFileBytes).
 		WithSessionSkills(filestoreService)

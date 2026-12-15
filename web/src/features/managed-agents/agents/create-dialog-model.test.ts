@@ -153,7 +153,7 @@ describe('create agent draft model', () => {
     expect(createAgentDraftSchema.safeParse(duplicateMcpToolsets).success).toBe(false);
   });
 
-  test('round trips supported YAML and JSON fields without accepting model effort', () => {
+  test('round trips supported YAML and JSON fields including model effort', () => {
     const input: CreateAgentInput = {
       ...baseDraft,
       metadata: { source: 'test' },
@@ -168,8 +168,16 @@ describe('create agent draft model', () => {
       }
     }
 
+    const withEffort = parseCreateAgentConfigText(
+      JSON.stringify({ ...baseDraft, model: { id: 'claude-sonnet-4-6', speed: 'fast', effort: 'high' } }),
+      'JSON',
+    );
+    expect(withEffort.ok).toBe(true);
+    if (withEffort.ok) {
+      expect(withEffort.input.model).toEqual({ id: 'claude-sonnet-4-6', speed: 'fast', effort: { type: 'high' } });
+    }
     const invalid = parseCreateAgentConfigText(
-      JSON.stringify({ ...baseDraft, model: { id: 'claude-sonnet-4-6', effort: 'high' } }),
+      JSON.stringify({ ...baseDraft, model: { id: 'claude-sonnet-4-6', effort: 'none' } }),
       'JSON',
     );
     expect(invalid.ok).toBe(false);

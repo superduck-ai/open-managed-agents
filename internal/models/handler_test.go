@@ -182,7 +182,7 @@ func TestRetrieveModelReturnsQualifiedModel(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			status, body := serveModels(t, staticCatalog, true, test.path)
 			if status != http.StatusOK || body["type"] != "model" || body["id"] != test.wantID ||
-				body["display_name"] != test.wantDisplayName || body["created_at"] != unknownModelCreatedAt {
+				body["display_name"] != test.wantDisplayName || body["created_at"] != unknownModelCreatedAt || body["api_backend"] != "" {
 				t.Fatalf("status = %d, body = %#v", status, body)
 			}
 			for _, field := range []string{"capabilities", "max_input_tokens", "max_tokens"} {

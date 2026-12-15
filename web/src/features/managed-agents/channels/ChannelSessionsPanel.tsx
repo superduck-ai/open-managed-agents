@@ -93,7 +93,7 @@ export function ChannelSessionsPanel({
               <TableHead>{msg('managedAgents.channels.sessionStatus', '状态')}</TableHead>
               <TableHead>{msg('managedAgents.channels.agentVersion', '智能体版本')}</TableHead>
               <TableHead>{msg('managedAgents.channels.sessionSource', '会话来源')}</TableHead>
-              <TableHead>{msg('managedAgents.channels.sourceUser', '来源用户 / 飞书 Open ID')}</TableHead>
+              <TableHead>{msg('managedAgents.channels.sourceUser', '来源用户')}</TableHead>
               <TableHead>{msg('managedAgents.channels.createdAt', '创建时间')}</TableHead>
               <TableHead>{msg('managedAgents.channels.updatedAt', '更新时间')}</TableHead>
               <TableHead>{msg('managedAgents.channels.columnActions', '操作')}</TableHead>
@@ -118,7 +118,6 @@ export function ChannelSessionsPanel({
                   key={session.id}
                   session={session}
                   workspaceId={workspaceId}
-                  agentId={agentId}
                   channelId={channel.id}
                   channelName={channel.name}
                 />
@@ -147,13 +146,11 @@ export function ChannelSessionsPanel({
 function ChannelSessionRow({
   session,
   workspaceId,
-  agentId,
   channelId,
   channelName,
 }: {
   session: SessionApiResponse;
   workspaceId: string;
-  agentId: string;
   channelId: string;
   channelName: string;
 }) {
@@ -167,7 +164,7 @@ function ChannelSessionRow({
       : sourceKind === 'group'
         ? msg('managedAgents.channels.sessionChatGroup', '群聊')
         : msg('managedAgents.channels.sessionSourceFeishu', '飞书');
-  const sessionHref = `${managedEntityDetailHref(workspaceId, 'sessions', session.id)}?returnTo=${encodeURIComponent(channelSessionsTabPath(workspaceId, agentId, channelId))}`;
+  const sessionHref = `${managedEntityDetailHref(workspaceId, 'sessions', session.id)}?returnTo=${encodeURIComponent(channelSessionsTabPath(workspaceId, channelId))}`;
   return (
     <TableRow>
       <TableCell>

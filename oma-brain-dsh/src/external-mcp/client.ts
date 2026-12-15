@@ -27,6 +27,23 @@ export function connectedTools(tools: RemoteTool[]): string {
   return JSON.stringify({tools:tools.map(({name,description}) => ({name,description}))});
 }
 
+function hasOAuthResourceMetadata(header: string): boolean {
+  let oauthChallenge = false;
+  for (const [, entry = ""] of header.matchAll(/((?:[^",]|"(?:[^"\\]|\\.)*")*)(?:,|$)/gy)) {
+    const field = entry.trim();
+    if (!field) continue;
+    const challenge = /^([^\s=]+)(?:[ \t]+(?![ \t=])(.+))?$/.exec(field);
+    if (challenge) {
+      const scheme = challenge[1]?.toLowerCase();
+      oauthChallenge = scheme === "bearer" || scheme === "dpop";
+    }
+    if (!oauthChallenge) continue;
+    const metadata = /^resource_metadata[ \t]*=[ \t]*(?:"((?:[^"\\]|\\.)*)"|([^\s",]+))$/i.exec(challenge?.[2] ?? field);
+    if (metadata && URL.canParse(metadata[1]?.replace(/\\(.)/g, "$1") ?? metadata[2] ?? "")) return true;
+  }
+  return false;
+}
+
 export class ExternalMcpClient {
   private client: Client;
   private transport: SSEClientTransport | StreamableHTTPClientTransport;
@@ -54,7 +71,11 @@ export class ExternalMcpClient {
           throw error;
         }
         if (response.status === 401 || response.status === 403) this.authenticationRejected = true;
-        if (response.status === 401 && /\bBearer\b/i.test(response.headers.get("WWW-Authenticate") ?? "")) this.oauthRejected = true;
+        if (response.status === 401 && server.interactiveOAuth) {
+          if (response.headers.get("X-Oma-Mcp-OAuth-Required") === "true" ||
+              hasOAuthResourceMetadata(response.headers.get("WWW-Authenticate") ?? ""))
+            this.oauthRejected = true;
+        }
         if (this.isRejectedSessionCall(response, init)) this.rejectedCallSession = true;
         if (toolCall && response.headers.get("X-Oma-Mcp-Not-Forwarded") === "true")
           this.notForwarded = await notForwardedDetail(response.clone());

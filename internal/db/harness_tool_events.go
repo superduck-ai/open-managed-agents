@@ -238,7 +238,7 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 		if err := clampHarnessSettledEventTimesTx(ctx, executor, session, events); err != nil {
 			return err
 		}
-		stored, err := insertSessionHistoryTx(ctx, executor, session, events)
+		stored, err := insertSessionHistoryTx(ctx, executor, session, events, d.RuntimeUSDPerHour())
 		if err != nil {
 			return err
 		}

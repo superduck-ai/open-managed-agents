@@ -14,6 +14,7 @@ import (
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
+	"math/big"
 )
 
 const (
@@ -107,7 +108,7 @@ func primaryHarnessInterruptPrecedesMessages(session Session, primary SessionThr
 	return seenInterrupt
 }
 
-func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent) ([]SessionEvent, *HarnessControlSignal, error) {
+func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent, usdPerHour *big.Rat) ([]SessionEvent, *HarnessControlSignal, error) {
 	if primary.Status == "terminated" {
 		return nil, nil, ErrSessionInterruptTargetInvalid
 	}
@@ -116,16 +117,16 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 		return nil, nil, err
 	}
 	event = clamped[0]
-	write, err := insertSessionEventTx(ctx, executor, session, primary, event)
+	write, err := insertSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil || !write.Inserted {
 		return nil, nil, err
 	}
 	events := []SessionEvent{write.Event}
 	if event.ThreadExternalID != nil && *event.ThreadExternalID != primary.ExternalID {
-		stopped, signal, err := interruptHarnessChildByIDTx(ctx, executor, *session, primary, *event.ThreadExternalID, event.HarnessInterruptedText, event.ProcessedAt)
+		stopped, signal, err := interruptHarnessChildByIDTx(ctx, executor, *session, primary, *event.ThreadExternalID, event.HarnessInterruptedText, event.ProcessedAt, usdPerHour)
 		return append(events, stopped...), signal, err
 	}
-	childStopped, childSpans, hadActiveChildren, err := interruptAllHarnessChildrenTx(ctx, executor, *session, primary, event.ProcessedAt)
+	childStopped, childSpans, hadActiveChildren, err := interruptAllHarnessChildrenTx(ctx, executor, *session, primary, event.ProcessedAt, usdPerHour)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -139,7 +140,7 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 		return events, nil, err
 	}
 	if decision.Action == harness.TurnActionCancelQueued {
-		stopped, err := cancelQueuedHarnessTurnTx(ctx, executor, *session, event.ProcessedAt)
+		stopped, err := cancelQueuedHarnessTurnTx(ctx, executor, *session, event.ProcessedAt, usdPerHour)
 		var signal *HarnessControlSignal
 		if hadActiveChildren || len(childSpans) > 0 {
 			signal = &HarnessControlSignal{
@@ -151,7 +152,7 @@ func insertHarnessInterruptTx(ctx context.Context, executor yourbatis.Executor, 
 		}
 		return orderHarnessInterruptEvents(write.Event, childStopped, stopped), signal, err
 	}
-	stopped, rootSpan, err := interruptPrimaryHarnessTurnTx(ctx, executor, *session, primary, worker, row, event.HarnessInterruptedText, event.ProcessedAt)
+	stopped, rootSpan, err := interruptPrimaryHarnessTurnTx(ctx, executor, *session, primary, worker, row, event.HarnessInterruptedText, event.ProcessedAt, usdPerHour)
 	var interrupted []HarnessInterruptedTurnSpan
 	if rootSpan != nil {
 		interrupted = append(interrupted, *rootSpan)
@@ -194,7 +195,7 @@ func latestHarnessCodeSessionTx(ctx context.Context, executor yourbatis.Executor
 	return record.session(), nil
 }
 
-func interruptHarnessChildByIDTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, threadExternalID string, preview *HarnessInterruptedPreview, at time.Time) ([]SessionEvent, *HarnessControlSignal, error) {
+func interruptHarnessChildByIDTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, threadExternalID string, preview *HarnessInterruptedPreview, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, *HarnessControlSignal, error) {
 	threadRow, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, threadExternalID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
@@ -206,10 +207,10 @@ func interruptHarnessChildByIDTx(ctx context.Context, executor yourbatis.Executo
 	if child.ParentThreadUUID == nil || *child.ParentThreadUUID != primary.UUID {
 		return nil, nil, nil
 	}
-	return interruptHarnessChildTx(ctx, executor, session, primary, child, preview, true, at)
+	return interruptHarnessChildTx(ctx, executor, session, primary, child, preview, true, at, usdPerHour)
 }
 
-func interruptHarnessChildTx(ctx context.Context, executor yourbatis.Executor, session Session, primary, child SessionThread, preview *HarnessInterruptedPreview, wakeParent bool, at time.Time) ([]SessionEvent, *HarnessControlSignal, error) {
+func interruptHarnessChildTx(ctx context.Context, executor yourbatis.Executor, session Session, primary, child SessionThread, preview *HarnessInterruptedPreview, wakeParent bool, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, *HarnessControlSignal, error) {
 	childScope := HarnessTurnRef{
 		OrganizationUUID: session.OrganizationUUID,
 		WorkspaceUUID:    session.WorkspaceUUID,
@@ -230,7 +231,7 @@ func interruptHarnessChildTx(ctx context.Context, executor yourbatis.Executor, s
 		return nil, nil, err
 	}
 	if decision.Action == harness.TurnActionInterruptActive {
-		events, err := interruptActiveChildTurnTx(ctx, executor, mapper, session, primary, code, child, row, preview, decision, at)
+		events, err := interruptActiveChildTurnTx(ctx, executor, mapper, session, primary, code, child, row, preview, decision, at, usdPerHour)
 		var interrupted []HarnessInterruptedTurnSpan
 		if span := interruptedTurnSpan(session, code, &child, row, at); span != nil {
 			interrupted = append(interrupted, *span)
@@ -255,11 +256,11 @@ func interruptHarnessChildTx(ctx context.Context, executor yourbatis.Executor, s
 	if err != nil || !found {
 		return nil, nil, err
 	}
-	events, err := interruptQueuedChildTurnTx(ctx, executor, mapper, turns, session, primary, code, child, queued, wakeParent, at)
+	events, err := interruptQueuedChildTurnTx(ctx, executor, mapper, turns, session, primary, code, child, queued, wakeParent, at, usdPerHour)
 	return events, nil, err
 }
 
-func interruptAllHarnessChildrenTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, at time.Time) ([]SessionEvent, []HarnessInterruptedTurnSpan, bool, error) {
+func interruptAllHarnessChildrenTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, []HarnessInterruptedTurnSpan, bool, error) {
 	mapper := NewCloudHarnessMapper(executor)
 	turns := NewHarnessTurnMapper(executor)
 	activeChildren, err := mapper.ListActiveChildTurns(ctx, session.UUID)
@@ -290,7 +291,7 @@ func interruptAllHarnessChildrenTx(ctx context.Context, executor yourbatis.Execu
 		if err != nil {
 			return nil, nil, false, err
 		}
-		stopped, err := interruptActiveChildTurnTx(ctx, executor, mapper, session, primary, code, child, row, nil, decision, at)
+		stopped, err := interruptActiveChildTurnTx(ctx, executor, mapper, session, primary, code, child, row, nil, decision, at, usdPerHour)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -304,7 +305,7 @@ func interruptAllHarnessChildrenTx(ctx context.Context, executor yourbatis.Execu
 		if err != nil {
 			return nil, nil, false, mapNoRows(err)
 		}
-		stopped, err := interruptQueuedChildTurnTx(ctx, executor, mapper, turns, session, primary, code, threadRow.thread(), queued, false, at)
+		stopped, err := interruptQueuedChildTurnTx(ctx, executor, mapper, turns, session, primary, code, threadRow.thread(), queued, false, at, usdPerHour)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -313,7 +314,7 @@ func interruptAllHarnessChildrenTx(ctx context.Context, executor yourbatis.Execu
 	return events, spans, len(activeChildren) > 0, nil
 }
 
-func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, primary SessionThread, code CodeSession, child SessionThread, row harnessTurnRow, preview *HarnessInterruptedPreview, decision harness.TurnDecision, at time.Time) ([]SessionEvent, error) {
+func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, primary SessionThread, code CodeSession, child SessionThread, row harnessTurnRow, preview *HarnessInterruptedPreview, decision harness.TurnDecision, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	if row.ParentTurnUUID == nil || row.DelegationToolUUID == nil {
 		return nil, ErrInvalidState
 	}
@@ -351,20 +352,20 @@ func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor
 	}
 	var events []SessionEvent
 	if len(cancelledEvents) > 0 {
-		batch, err := insertSessionHistoryTx(ctx, executor, session, cancelledEvents)
+		batch, err := insertSessionHistoryTx(ctx, executor, session, cancelledEvents, usdPerHour)
 		if err != nil {
 			return nil, err
 		}
 		events = append(events, batch.Events...)
 	}
 	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
-	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *row.DelegationToolUUID, harness.ToolOutcomeUnknownText, HarnessInterrupted, true, false, decision.WakeParent, at)
+	reportEvents, err := settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *row.DelegationToolUUID, harness.ToolOutcomeUnknownText, HarnessInterrupted, true, false, decision.WakeParent, at, usdPerHour)
 	if err != nil {
 		return nil, err
 	}
 	events = append(events, reportEvents...)
 	if decision.SettleWaitingParent {
-		settledParent, settleErr := settleInterruptedWaitingParentTx(ctx, executor, mapper, session, parentRef, *row.DelegationToolUUID, at)
+		settledParent, settleErr := settleInterruptedWaitingParentTx(ctx, executor, mapper, session, parentRef, *row.DelegationToolUUID, at, usdPerHour)
 		if settleErr != nil {
 			return nil, settleErr
 		}
@@ -373,7 +374,7 @@ func interruptActiveChildTurnTx(ctx context.Context, executor yourbatis.Executor
 	return events, nil
 }
 
-func settleInterruptedWaitingParentTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, parentRef HarnessTurnRef, toolUUID string, at time.Time) ([]SessionEvent, error) {
+func settleInterruptedWaitingParentTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, parentRef HarnessTurnRef, toolUUID string, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	parentRow, parentFound, err := mapper.Lock(ctx, parentRef)
 	if err != nil || !parentFound || parentRow.State != HarnessWaitingSubagent {
 		return nil, err
@@ -388,10 +389,10 @@ func settleInterruptedWaitingParentTx(ctx context.Context, executor yourbatis.Ex
 	if err := requireHarnessLease(mapper.InterruptTurn(ctx, harnessInterruptParams{Ref: parentRef, State: HarnessInterrupted})); err != nil {
 		return nil, err
 	}
-	return settleHarnessTurnTx(ctx, executor, session, parentRow.InputEventUUID, HarnessInterrupted, at)
+	return settleHarnessTurnTx(ctx, executor, session, parentRow.InputEventUUID, HarnessInterrupted, at, usdPerHour)
 }
 
-func interruptQueuedChildTurnTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turns HarnessTurnMapper, session Session, primary SessionThread, code CodeSession, child SessionThread, queued harnessSessionTurnRow, wakeParent bool, at time.Time) ([]SessionEvent, error) {
+func interruptQueuedChildTurnTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turns HarnessTurnMapper, session Session, primary SessionThread, code CodeSession, child SessionThread, queued harnessSessionTurnRow, wakeParent bool, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	if queued.ParentTurnUUID == nil || queued.DelegationToolUUID == nil {
 		return nil, ErrInvalidState
 	}
@@ -406,10 +407,10 @@ func interruptQueuedChildTurnTx(ctx context.Context, executor yourbatis.Executor
 		return nil, err
 	}
 	parentRef := harnessTurnRef(session, *queued.ParentTurnUUID)
-	return settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *queued.DelegationToolUUID, harness.ToolAbortedBeforeDispatchText, HarnessInterrupted, true, false, wakeParent, at)
+	return settleParentDelegationTx(ctx, executor, mapper, session, code, primary, child, parentRef, *queued.DelegationToolUUID, harness.ToolAbortedBeforeDispatchText, HarnessInterrupted, true, false, wakeParent, at, usdPerHour)
 }
 
-func cancelQueuedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, at time.Time) ([]SessionEvent, error) {
+func cancelQueuedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	ref := harnessTurnRef(session, "")
 	mapper := NewHarnessTurnMapper(executor)
 	turnUUID, exists, err := mapper.FindFirstPending(ctx, ref)
@@ -420,10 +421,10 @@ func cancelQueuedHarnessTurnTx(ctx context.Context, executor yourbatis.Executor,
 	if err := requireHarnessLease(mapper.DeleteQueued(ctx, ref)); err != nil {
 		return nil, err
 	}
-	return settleHarnessTurnTx(ctx, executor, session, turnUUID, HarnessInterrupted, at)
+	return settleHarnessTurnTx(ctx, executor, session, turnUUID, HarnessInterrupted, at, usdPerHour)
 }
 
-func interruptPrimaryHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, row harnessTurnRow, preview *HarnessInterruptedPreview, at time.Time) ([]SessionEvent, *HarnessInterruptedTurnSpan, error) {
+func interruptPrimaryHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, row harnessTurnRow, preview *HarnessInterruptedPreview, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, *HarnessInterruptedTurnSpan, error) {
 	mapper := NewCloudHarnessMapper(executor)
 	ref := row.reference(harnessTurnRef(session, ""))
 	code, err := latestHarnessCodeSessionTx(ctx, executor, session)
@@ -453,11 +454,11 @@ func interruptPrimaryHarnessTurnTx(ctx context.Context, executor yourbatis.Execu
 	if err := requireHarnessLease(mapper.InterruptTurn(ctx, harnessInterruptParams{Ref: ref, State: HarnessInterrupted})); err != nil {
 		return nil, nil, err
 	}
-	batch, err := insertSessionHistoryTx(ctx, executor, session, events)
+	batch, err := insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)
 	if err != nil {
 		return nil, nil, err
 	}
-	final, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, HarnessInterrupted, at)
+	final, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, HarnessInterrupted, at, usdPerHour)
 	return append(batch.Events, final...), interruptedTurnSpan(session, code, nil, row, at), err
 }
 

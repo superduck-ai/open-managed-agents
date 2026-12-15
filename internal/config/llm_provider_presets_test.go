@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -63,5 +65,51 @@ func TestLLMProviderPresetConfiguredFile(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || string(data) != string(defaultLLMProviderPresets) {
 		t.Fatalf("catalog changed: %v", err)
+	}
+}
+
+func TestLLMProviderPresetRejectsInvalidLegacyCapabilities(t *testing.T) {
+	for _, model := range []string{
+		`{"id":"m","context_window":0}`,
+		`{"id":"m","max_output_tokens":-1}`,
+		`{"id":"m","input_modalities":[]}`,
+		`{"id":"m","input_modalities":["audio"]}`,
+	} {
+		t.Run(model, func(t *testing.T) {
+			data := `{"version":1,"providers":[{"id":"a","name":"A","api_backend":"messages","base_url":"https://example.com","models":[` + model + `]}]}`
+			if _, err := decodeLLMProviderPresets([]byte(data)); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestLLMProviderPresetEmbeddedModelsCarryOnlyIdentity(t *testing.T) {
+	catalog, err := ReadLLMProviderPresetCatalog("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"context_window", "max_output_tokens", "input_modalities"} {
+		if strings.Contains(string(data), field) || strings.Contains(string(defaultLLMProviderPresets), field) {
+			t.Fatalf("embedded presets contain %s", field)
+		}
+	}
+}
+
+func TestLLMProviderPresetAcceptsAndDropsLegacyCapabilities(t *testing.T) {
+	providers, err := decodeLLMProviderPresets([]byte(`{"version":1,"providers":[{"id":"a","name":"A","api_backend":"messages","base_url":"https://example.com","models":[{"id":"m","name":"Model","context_window":200000,"max_output_tokens":8192,"input_modalities":["text","image"]}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(providers[0].Models)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `[{"id":"m","name":"Model"}]` {
+		t.Fatalf("models = %s", data)
 	}
 }

@@ -85,3 +85,26 @@ func TestManagerArtifactLinkSwitchesEntryAndPreservesImageBinary(t *testing.T) {
 		})
 	}
 }
+
+func TestManagerArtifactActivateAndLinkRunAsOneCommand(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "sha", "environment-manager")
+	entry := filepath.Join(dir, "bin", "environment-manager")
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(entry), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("#!/bin/sh\necho 'environment-runner 0.1.0'\n")
+	if err := os.WriteFile(target+".partial", data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	command := managerArtifactActivateCommand(target, testArtifactSHA256(data), "0.1.0") + "\n" + managerArtifactLinkCommand(target, entry)
+	if err := runManagerArtifactShell(t, command); err != nil {
+		t.Fatal(err)
+	}
+	if link, err := os.Readlink(entry); err != nil || link != target {
+		t.Fatalf("entry link = %q, %v", link, err)
+	}
+}

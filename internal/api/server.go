@@ -19,6 +19,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/batches"
+	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/channels"
 	channelcontracts "github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/channels/feishu"
@@ -34,11 +35,13 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/identities"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/invitations"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpcatalogs"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpservers"
 	memoryapi "github.com/superduck-ai/open-managed-agents/internal/memory"
 	messagesapi "github.com/superduck-ai/open-managed-agents/internal/messages"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	modelsapi "github.com/superduck-ai/open-managed-agents/internal/models"
 	"github.com/superduck-ai/open-managed-agents/internal/observability"
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
@@ -48,6 +51,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/platformoauth"
 	"github.com/superduck-ai/open-managed-agents/internal/platformsession"
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
@@ -68,6 +72,8 @@ import (
 type Server struct {
 	platformAccess       *platformadmin.Service
 	invitationJobs       *river.Client[*sql.Tx]
+	billing              *billing.Calculator
+	modelCapabilities    *modelcaps.Store
 	workspaceAccess      *workspaceaccess.Service
 	cfg                  config.Config
 	db                   *db.DB
@@ -153,6 +159,8 @@ type ServerDeps struct {
 	SessionPorts                *sessionports.Settings
 	SessionPortRegistry         *porttunnel.Registry
 	SessionPortRouter           porttunnel.Router
+	Prices                      *pricing.Store
+	ModelCapabilities           *modelcaps.Store
 }
 
 // NewServer 用显式依赖组装 HTTP API Server。
@@ -177,9 +185,14 @@ func NewServer(deps ServerDeps) *Server {
 	if workerEventAcks == nil {
 		workerEventAcks = workerevents.NewMemoryAcknowledgementStore()
 	}
-	billingCalculator := deps.DB.BillingCalculator()
+	billingCalculator := llmproviders.BillingCalculator(func(ctx context.Context, org, workspace string) (llmproviders.Catalog, error) {
+		return llmproviders.LoadCatalog(ctx, deps.DB, org)
+	}, deps.Prices)
+	optionalConfig := loadOptionalConfig(deps.Config, rootLogger)
+	billingCalculator.ResponseCosts = optionalConfig.Pricing.ResponseCosts
 	codeSessionService := codesessions.NewServiceWithCredentials(deps.DB, deps.CodeSessionCredentials, codeSessionLogger).
 		WithSandboxProvisioner(deps.SandboxProvisioner).
+		WithModelCapabilities(deps.ModelCapabilities).
 		WithWorkerEventBroker(deps.WorkerEventBroker).
 		WithHarnessInputSender(deps.HarnessInputSender).
 		WithHarnessSessionPurger(deps.HarnessSessionPurger).
@@ -208,11 +221,12 @@ func NewServer(deps ServerDeps) *Server {
 	filestoreHandler := filestoreapi.NewHandler(deps.Config, filestoreService, componentLogger("filestore"))
 	channelLogger := componentLogger("channels")
 	channelService := channels.NewService(deps.Config, deps.DB, channelLogger, deps.VaultSecrets, channels.Dependencies{
-		Adapters:         map[string]channelcontracts.AdapterFactory{"feishu": feishu.New},
-		Registrar:        feishu.Registrar{},
-		TokenURL:         feishu.TokenURL,
-		ValidAppID:       feishu.ValidAppID,
-		CheckCredentials: feishu.MatchCredentials,
+		Adapters:          map[string]channelcontracts.AdapterFactory{"feishu": feishu.New},
+		Registrar:         feishu.Registrar{},
+		TokenURL:          feishu.TokenURL,
+		ValidAppID:        feishu.ValidAppID,
+		CheckCredentials:  feishu.MatchCredentials,
+		EnsureDefaultMenu: feishu.EnsureNewSessionMenu,
 	})
 	identityService := identities.NewService(deps.DB, componentLogger("identities"))
 	if deps.InvitationJobs != nil {
@@ -235,6 +249,8 @@ func NewServer(deps ServerDeps) *Server {
 		platformAccess:       platformadmin.New(deps.DB, componentLogger("platform_access")),
 		envOAuthProviders:    envOAuthProviders,
 		invitationJobs:       deps.InvitationJobs,
+		billing:              billingCalculator,
+		modelCapabilities:    deps.ModelCapabilities,
 		workspaceAccess:      workspaceaccess.New(deps.DB),
 		cfg:                  deps.Config,
 		db:                   deps.DB,
@@ -247,7 +263,7 @@ func NewServer(deps ServerDeps) *Server {
 			telemetrydestinations.NewService(deps.DB, deps.VaultSecrets, telemetryexport.NewTester(deps.VaultSecrets, telemetryexport.Config{AllowInsecure: deps.Config.TelemetryExport.AllowInsecure, Timeout: deps.Config.TelemetryExport.Timeout}), deps.Config.TelemetryExport.AllowInsecure),
 			componentLogger("telemetry_destinations"),
 		)),
-		agents:            agents.NewHandler(deps.DB, deps.Deployments, componentLogger("agents")).WithWebhooks(webhookEnqueuer).WithChannels(agentChannels),
+		agents:            agents.NewHandler(deps.DB, deps.Deployments, componentLogger("agents")).WithModelCapabilities(deps.ModelCapabilities).WithWebhooks(webhookEnqueuer).WithChannels(agentChannels),
 		workspaceChannels: workspaceChannels,
 		channelService:    channelService,
 		batch:             batches.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("batches")),
@@ -260,7 +276,7 @@ func NewServer(deps ServerDeps) *Server {
 		memory:            memoryapi.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("memory")).WithWebhooks(webhookEnqueuer),
 		messages:          messagesapi.NewHandler(deps.DB, deps.VaultSecrets, codeSessionService, componentLogger("messages")).WithMetering(billingCalculator).WithFileStore(deps.ObjectStore),
 		models:            modelsapi.NewHandler(deps.DB),
-		sessions:          sessionsapi.NewHandler(deps.Config, deps.DB, codeSessionService, webhookEnqueuer, deps.SessionEventBus, deps.VaultSecrets, componentLogger("sessions")).WithSessionAttachments(filestoreService).WithIdentityGate(identityService.AdmitExecution, identityService.ResolveConsoleSessionIdentity),
+		sessions:          sessionsapi.NewHandler(deps.Config, deps.DB, codeSessionService, webhookEnqueuer, deps.SessionEventBus, deps.VaultSecrets, componentLogger("sessions")).WithModelCapabilities(deps.ModelCapabilities).WithSessionAttachments(filestoreService).WithIdentityGate(identityService.AdmitExecution, identityService.ResolveConsoleSessionIdentity),
 		identities:        identityHandler,
 		skills:            skillsapi.NewHandler(deps.DB, deps.ObjectStore, componentLogger("skills")),
 		vaults:            vaultsapi.NewHandler(deps.Config, deps.DB, deps.VaultSecrets, webhookEnqueuer, componentLogger("vaults")).WithRefreshLease(oauthRefreshLease),
@@ -277,6 +293,7 @@ func NewServer(deps ServerDeps) *Server {
 	})
 	s.codeSessions.WithOAuthCredentials(s.sessions.WaitForOAuthCredential)
 	channelService.WithOAuthProviders(envOAuthProviders, s.startChannelMCPOAuth)
+	codeSessionService.WithToolOAuthAvailability(channelService.AllowsToolOAuth)
 	if deps.SandboxLifecycle != nil {
 		s.sessions.WithSandboxReclaimer(deps.SandboxLifecycle)
 	}
@@ -434,10 +451,11 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterOrganizationOnboardingRoutes(r)
 			platformapi.RegisterOrganizationExperienceRoutes(r)
 			platformapi.RegisterOrganizationBillingRoutes(r)
+			platformapi.RegisterOrganizationRuntimeCostRoutes(r, s.db)
 			platformapi.RegisterOrganizationUsageRoutes(r, s.db)
 			platformapi.RegisterWorkspaceOverviewRoute(r, s.db)
-			platformapi.RegisterOrganizationProxyRoutes(r, s.db, s.vaultSecrets, s.db.BillingCalculator(), s.logger.With("component", "console_metering"))
-			workbenchapi.RegisterOrgWorkbenchRoutes(r, s.db, s.vaultSecrets, workbenchLogger, s.db.BillingCalculator())
+			platformapi.RegisterOrganizationProxyRoutes(r, s.db, s.vaultSecrets, s.billing, s.logger.With("component", "console_metering"))
+			workbenchapi.RegisterOrgWorkbenchRoutes(r, s.db, s.vaultSecrets, workbenchLogger, s.billing)
 			r.Post("/mcp/vault-auth/start", s.handlePlatformMCPVaultAuthStart)
 			r.Get("/env-oauth/providers", s.handleEnvOAuthProviders)
 			r.Post("/env-oauth/vault-auth/start", s.handleEnvOAuthVaultAuthStart)
@@ -457,7 +475,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterConsoleOrganizationWorkspaceRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAdminRequestRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAPIKeyRoutes(r, s.db, s.logger.With("component", "console_api_keys"))
-			platformapi.RegisterConsoleLLMProviderRoutes(r, s.db, s.vaultSecrets, s.cfg.LLMProviderPresetsFile)
+			platformapi.RegisterConsoleLLMProviderRoutes(r, s.db, s.vaultSecrets, s.cfg.LLMProviderPresetsFile, s.modelCapabilities)
 			platformapi.RegisterConsoleOrganizationMemberRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationInviteRoutes(r, s.db, invitations.NewMailer(s.cfg.Auth, s.db, s.logger.With("component", "invitation_mail")))
 			platformapi.RegisterConsoleWorkspaceMemberRoutes(r, s.db)
@@ -527,6 +545,7 @@ func (s *Server) registerAuthenticatedV1Routes(r chi.Router) {
 	}
 	r.Post("/messages", s.messages.Create)
 	r.Post("/chat/completions", s.messages.ChatCompletions)
+	r.Post("/responses", s.messages.Responses)
 	r.Mount("/messages/batches", s.batch)
 	r.Mount("/models", s.models)
 	r.Mount("/organizations", s.admin)
@@ -671,6 +690,12 @@ func (s *Server) authenticated(next http.Handler, authenticate func(*http.Reques
 			return
 		}
 		annotatePrincipalSpan(r.Context(), principal)
+		if principal.OrganizationUUID != "" {
+			w.Header().Set("anthropic-organization-id", principal.OrganizationUUID)
+		}
+		if principal.WorkspaceExternalID != "" {
+			w.Header().Set("anthropic-workspace-id", principal.WorkspaceExternalID)
+		}
 		next.ServeHTTP(w, r.WithContext(auth.WithPrincipal(r.Context(), principal)))
 	})
 }

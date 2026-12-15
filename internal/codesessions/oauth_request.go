@@ -5,13 +5,23 @@ import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
-	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
-	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
+	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
+
+func (s *Service) WithToolOAuthAvailability(available func(context.Context, db.CodeSession) bool) {
+	s.toolOAuthAvailable = available
+}
+
+func (s *Service) allowsToolOAuth(ctx context.Context, code db.CodeSession) bool {
+	return s.toolOAuthAvailable != nil && s.toolOAuthAvailable(ctx, code)
+}
 
 type OAuthRequest struct {
 	ResumeThreadID string `json:"-"`

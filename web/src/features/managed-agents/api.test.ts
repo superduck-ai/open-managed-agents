@@ -115,6 +115,39 @@ describe('managed agents API', () => {
     expect(event).not.toHaveProperty('created_at');
   });
 
+  test('polls from the last child page, merging updates and following new pages in server order', async () => {
+    const scope = {
+      queryClient: new QueryClient(),
+      workspaceId: 'workspace_123',
+      sessionId: 'sesn_123',
+      threadId: 'sthr_child',
+    };
+    const pages: string[] = [];
+    const event = (id: string, text: string) => ({
+      id,
+      type: 'agent.message',
+      text,
+      processed_at: '2026-08-26T13:13:00Z',
+    });
+    const responses = [
+      { data: [event('first', 'one')], next_page: 'second' },
+      { data: [event('last', 'two')] },
+      { data: [event('last', 'updated'), event('third', 'three')], next_page: 'more' },
+      { data: [event('fourth', 'four')] },
+      { data: [event('fourth', 'four')] },
+    ];
+    globalThis.fetch = async (input) => {
+      pages.push(new URL(String(input), 'https://oma.duck.ai').searchParams.get('page') ?? '');
+      return Response.json(responses.shift());
+    };
+
+    await syncSessionEventHistory({ ...scope, mode: 'poll' });
+    await syncSessionEventHistory({ ...scope, mode: 'poll' });
+    const cache = await syncSessionEventHistory({ ...scope, mode: 'poll' });
+    expect(pages).toEqual(['', 'second', 'second', 'more', 'more']);
+    expect(cache.events.map((item) => item.text)).toEqual(['one', 'updated', 'three', 'four']);
+  });
+
   test('refresh history sync scans from the first page without clearing cached events', async () => {
     const queryClient = new QueryClient();
     const workspaceId = 'workspace_123';

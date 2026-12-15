@@ -11,8 +11,7 @@ export function channelSessionsReturnTo(value: string | null | undefined, worksp
   }
   if (target.origin !== returnOrigin) return null;
   const parts = target.pathname.split('/').filter(Boolean);
-  if (parts.length !== 5 || parts[0] !== 'workspaces' || parts[2] !== 'channels') return null;
-  if (!parts[1] || !parts[3] || !parts[4]) return null;
+  if ((parts.length !== 4 && parts.length !== 5) || parts[0] !== 'workspaces' || parts[2] !== 'channels') return null;
   if (workspaceId) {
     try {
       if (decodeURIComponent(parts[1]) !== workspaceId) return null;

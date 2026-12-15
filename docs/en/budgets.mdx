@@ -24,7 +24,7 @@ SESSION_ID=$(printf '%s' "$session" | jq -er '.id')
 
 ## Metering and the limit
 
-OMA prices input, output, and cache tokens using configured model prices; each model request's cost is rounded to cents. Web search is metered at one cent per request, and active time at eight cents per hour, rounded to cents. The session's `usage.list_cost` is the accumulated amount used for budget enforcement; it may differ from the provider's bill.
+OMA prices input, output, and cache tokens from the price snapshot on each model request, and prices successful web searches from the rate recorded on the tool result. Sandbox runtime is frozen into `usage.runtime_cost_usd` when the session leaves running, using `runtime_cost.usd_per_hour`. `usage.list_cost` is the sum of model, tool, and runtime cost in USD with six decimal places. The budget cap remains an integer number of cents.
 
 After worker events are persisted, OMA aggregates usage. On reaching the budget it emits `session.usage` and `session.status_idle` with `stop_reason` of `budget_reached`. Because the check follows request completion, the final total can exceed the limit. At the limit, new work-starting events such as `user.message` are rejected; settlement events such as tool confirmations, tool results, and interrupts remain accepted.
 

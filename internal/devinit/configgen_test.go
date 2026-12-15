@@ -58,7 +58,7 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 	if err := os.WriteFile(presetPath, []byte(`{"version":1,"providers":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	contents += "\nllm_provider_presets_file: ./providers.json\n"
+	contents += "\nllm_provider_presets_file: ./providers.json\noptional_config_file: ./optional.yaml\n"
 	if err := os.WriteFile(baseConfigPath, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +120,9 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 	cfg, err := config.Load()
 	if err != nil {
 		t.Fatalf("generated config must load: %v\n%s", err, generated)
+	}
+	if cfg.OptionalConfigFile != filepath.Join(configDir, "optional.yaml") {
+		t.Errorf("OptionalConfigFile = %q", cfg.OptionalConfigFile)
 	}
 	for name, path := range map[string]string{"brain-claim-token": cfg.CodeSession.BrainClaimTokenFile, "code-session-jwt-ed25519.pem": cfg.CodeSession.JWTSigningPrivateKeyFile, "upstream-proxy-ca-key.pem": cfg.CodeSession.UpstreamProxyCAKeyFile} {
 		if path != filepath.Join(layout.SecretsDir, name) {
@@ -250,7 +253,7 @@ server:
   addr: 127.0.0.1:38080
   diagnostics_addr: 127.0.0.1:38081
 session_ports:
-  domain_suffix: preview.localhost
+  host_pattern: "*.preview.localhost"
   label_key_file: %q
   url_scheme: http
   internal_listen_addr: 127.0.0.1:39100

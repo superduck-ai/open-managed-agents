@@ -90,6 +90,10 @@ func (h *Handler) handleSandboxOAuth(w http.ResponseWriter, r *http.Request) {
 		err = resumeErr
 	}
 	if err != nil {
+		if errors.Is(err, errInteractiveToolOAuthUnavailable) {
+			httpapi.WriteError(w, r, toolOAuthAuthenticationFailed())
+			return
+		}
 		message := "OAuth 未完成，当前操作未继续"
 		if errors.Is(err, vaults.ErrCredentialAuthorizationManaged) {
 			message = vaults.ErrCredentialAuthorizationManaged.Error()
@@ -169,6 +173,9 @@ func (h *Handler) resolveSandboxOAuthProvider(ctx context.Context, input OAuthRe
 func (s *Service) RequestSandboxOAuth(ctx context.Context, code db.CodeSession, input OAuthRequest) (string, error) {
 	if err := input.Validate(); err != nil {
 		return "", err
+	}
+	if !s.allowsToolOAuth(ctx, code) {
+		return "", errInteractiveToolOAuthUnavailable
 	}
 	data, err := jsonv2.Marshal(input)
 	if err != nil {

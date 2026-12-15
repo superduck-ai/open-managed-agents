@@ -2,6 +2,7 @@ package messages
 
 import (
 	"errors"
+	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,14 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 )
 
 func TestChatRequestRejectsUnsupportedModes(t *testing.T) {
-	for _, body := range []string{`{}`, `{"stream":false}`, `{"stream":true,"n":2}`, `{"stream":true,"n":0}`, `{"stream":"true"}`, `{"stream":true,"n":"1"}`} {
-		if err := validateChatRequest([]byte(body)); !errors.Is(err, errChatStreamRequired) {
+	for _, body := range []string{`{"stream":true,"n":2}`, `{"stream":true,"n":0}`, `{"stream":"true"}`, `{"stream":true,"n":"1"}`} {
+		if err := validateChatRequest([]byte(body)); !errors.Is(err, errChatChoiceCount) {
 			t.Fatalf("body=%s err=%v", body, err)
 		}
 	}

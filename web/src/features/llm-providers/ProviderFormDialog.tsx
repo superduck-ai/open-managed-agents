@@ -1,10 +1,18 @@
-import { useEffect, useRef, useState, type FormEvent, type SetStateAction } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type SetStateAction } from 'react';
 import { useI18n } from '../../shared/i18n';
 import { Button } from '../../shared/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '../../shared/ui/dialog';
 import { FieldError } from '../../shared/ui/field';
 import { toast } from '../../shared/ui/sonner';
-import type { APIBackend, LLMProvider, LLMProviderInput, ProviderPresetCatalog, LLMProviderPreset } from './api';
+import type {
+  APIBackend,
+  LLMProvider,
+  LLMProviderInput,
+  ModelCapability,
+  ProviderPresetCatalog,
+  LLMProviderPreset,
+} from './api';
+import { modelCapabilityIndex } from './model-capabilities';
 import { ProviderModelsEditor, newModelDraft, type ProviderModelDraft } from './ProviderModelsEditor';
 import { ProviderConnectionFields, ProviderAPIKeyField } from './ProviderConnectionFields';
 import { readableError } from './catalog';
@@ -37,7 +45,9 @@ export function ProviderFormDialog({
   presetCatalog,
   presetError,
   onReloadPresets,
+  modelCapabilities,
 }: {
+  modelCapabilities?: ModelCapability[];
   presetCatalog?: ProviderPresetCatalog;
   presetError?: string;
   onReloadPresets?: () => void;
@@ -64,6 +74,7 @@ export function ProviderFormDialog({
   const drafts = useRef<Record<string, ProviderDraft>>({});
   const busy = isPending;
   const presetMode = mode === 'preset' && !provider;
+  const capabilities = useMemo(() => modelCapabilityIndex(modelCapabilities), [modelCapabilities]);
 
   const [form, setForm] = useState<ProviderForm>(() => ({
     ...providerForm(provider),
@@ -274,6 +285,7 @@ export function ProviderFormDialog({
                         ) : null
                       }
                       models={form.models}
+                      capabilities={capabilities}
                       discovering={discovering}
                       onChange={(models) => setForm((value) => ({ ...value, models }))}
                       onFetch={() => void fetchModels()}

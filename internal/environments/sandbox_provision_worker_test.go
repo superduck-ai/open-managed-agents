@@ -16,7 +16,6 @@ func TestClassifySandboxProvisionErrorAndSanitization(t *testing.T) {
 	}{
 		{name: "not_found", err: db.ErrNotFound},
 		{name: "invalid_state", err: db.ErrInvalidState},
-		{name: "template_not_ready", err: errEnvironmentTemplateNotReady},
 		{name: "git_mitm", err: errGitResourcesRequireMITM},
 		{name: "memory_snapshot", err: errMemorySnapshotInvalid},
 		{name: "package_failed", err: errors.New("provision environment packages: status=failed category=registry manager=pip stage=install package_count=1 duration_ms=100 exit_code=1")},

@@ -2,10 +2,7 @@ package feishu
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"slices"
 	"strings"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -13,7 +10,9 @@ import (
 	"github.com/larksuite/oapi-sdk-go/v3/channel/normalize"
 	"github.com/larksuite/oapi-sdk-go/v3/channel/safety"
 	channeltypes "github.com/larksuite/oapi-sdk-go/v3/channel/types"
+	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
 	larkevent "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher"
+	larkapplication "github.com/larksuite/oapi-sdk-go/v3/service/application/v6"
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
@@ -40,60 +39,29 @@ func Message(msg *channeltypes.NormalizedMessage) *contracts.Message {
 	for i, r := range msg.Resources {
 		resources[i] = contracts.Attachment{Type: r.Type, FileKey: r.FileKey, FileName: r.FileName}
 	}
-	rootID, threadID := "", ""
-	if msg.ChatType != "p2p" {
-		rootID = messageID(msg, []string{"root_id"})
-		threadID = messageID(msg, []string{"thread_id", "root_id"})
+	rootID, threadID, quoteID := messageReplyIDs(msg.RawEvent)
+	if threadID != "" && quoteID == rootID {
+		quoteID = ""
 	}
-	return &contracts.Message{MessageID: msg.MessageID, MessageIDs: []string{msg.MessageID}, ChatID: msg.ChatID, ChatType: msg.ChatType, UserID: msg.UserID, Content: strings.TrimSpace(msg.Content), RawContentType: msg.RawContentType, RootID: rootID, ThreadID: threadID, Resources: resources}
+	if msg.ChatType != "p2p" && threadID == "" {
+		threadID = rootID
+	}
+	return &contracts.Message{MessageID: msg.MessageID, MessageIDs: []string{msg.MessageID}, ChatID: msg.ChatID, ChatType: msg.ChatType, UserID: msg.UserID, Content: strings.TrimSpace(msg.Content), RawContentType: msg.RawContentType, QuoteID: quoteID, RootID: rootID, ThreadID: threadID, Resources: resources}
 }
 
-func messageID(msg *channeltypes.NormalizedMessage, keys []string) string {
-	if raw, ok := msg.RawEvent.(map[string]any); ok {
-		return messageIDFromPayload(raw, keys)
-	}
-	if msg.RawEvent == nil {
-		return ""
-	}
-	encoded, err := json.Marshal(msg.RawEvent)
-	if err != nil {
-		return ""
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(encoded, &payload); err != nil {
-		return ""
-	}
-	return messageIDFromPayload(payload, keys)
-}
-
-func messageIDFromPayload(payload map[string]any, keys []string) string {
-	if value := messageIDFromMessage(payload, keys); value != "" {
-		return value
-	}
-	for _, key := range []string{"message", "event"} {
-		nested, ok := payload[key].(map[string]any)
-		if !ok {
-			continue
+func messageReplyIDs(event any) (rootID, threadID, quoteID string) {
+	switch raw := event.(type) {
+	case *larkim.P2MessageReceiveV1:
+		if raw != nil && raw.Event != nil && raw.Event.Message != nil {
+			msg := raw.Event.Message
+			return larkcore.StringValue(msg.RootId), larkcore.StringValue(msg.ThreadId), larkcore.StringValue(msg.ParentId)
 		}
-		if value := messageIDFromMessage(nested, keys); value != "" {
-			return value
-		}
-		if message, ok := nested["message"].(map[string]any); ok {
-			if value := messageIDFromMessage(message, keys); value != "" {
-				return value
-			}
-		}
+	case map[string]any:
+		rootID, _ = raw["root_id"].(string)
+		threadID, _ = raw["thread_id"].(string)
+		quoteID, _ = raw["parent_id"].(string)
 	}
-	return ""
-}
-
-func messageIDFromMessage(payload map[string]any, keys []string) string {
-	for _, key := range keys {
-		if value, ok := payload[key].(string); ok && value != "" {
-			return value
-		}
-	}
-	return ""
+	return rootID, threadID, quoteID
 }
 
 func newWSClient(appID, secret string) *larkws.Client {
@@ -121,10 +89,30 @@ func New(config Config) (contracts.Adapter, error) {
 	bot.OnReconnected(func() { config.Online(true) })
 	bot.OnDisconnected(func() { config.Online(false) })
 	wsClient.EventHandler().OnP2MessageReceiveV1(adapter.ReceiveEvent)
+	wsClient.EventHandler().OnP2BotMenuV6(adapter.receiveMenuEvent)
 	bot.OnCardAction(func(ctx context.Context, event *channeltypes.CardActionEvent) error {
 		return config.Action(ctx, NormalizeAction(event))
 	})
 	return adapter, nil
+}
+
+func (f *Adapter) receiveMenuEvent(ctx context.Context, event *larkapplication.P2BotMenuV6) error {
+	if event.EventV2Base == nil {
+		return nil
+	}
+	header := event.EventV2Base.Header
+	if header == nil || header.AppID != f.Config.AppID || header.EventID == "" {
+		return nil
+	}
+	menu := event.Event
+	if menu == nil || menu.EventKey == nil || *menu.EventKey != newSessionEventKey || menu.Operator == nil || menu.Operator.OperatorId == nil {
+		return nil
+	}
+	openID := menu.Operator.OperatorId.OpenId
+	if openID == nil || *openID == "" {
+		return nil
+	}
+	return f.Config.NewSession(ctx, header.EventID, *openID)
 }
 
 func NormalizeMessage(msg *channeltypes.NormalizedMessage) (*contracts.Message, error) {
@@ -135,43 +123,11 @@ func NormalizeMessage(msg *channeltypes.NormalizedMessage) (*contracts.Message, 
 	msg = &normalized
 	if msg.RawContentType == "post" {
 		if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw.Event != nil && raw.Event.Message != nil && raw.Event.Message.Content != nil {
-			var body struct {
-				Title     string          `json:"title"`
-				Content   json.RawMessage `json:"content"`
-				ContentV2 json.RawMessage `json:"content_v2"`
-				Files     []struct {
-					FileKey  string `json:"file_key"`
-					FileName string `json:"file_name"`
-					IsFolder bool   `json:"is_folder"`
-				} `json:"files"`
+			content, resources, err := parsePostContent(*raw.Event.Message.Content, msg.Content, msg.Resources)
+			if err != nil {
+				return nil, err
 			}
-			content := *raw.Event.Message.Content
-			if err := json.Unmarshal([]byte(content), &body); err != nil {
-				return nil, fmt.Errorf("解析飞书富文本失败: %w", err)
-			}
-			if len(body.Content) > 0 || len(body.ContentV2) > 0 {
-				msg.Content, msg.Resources = normalize.ParseContent("post", `{"zh_cn":`+content+`}`)
-			}
-			if len(body.Files) > 0 && msg.Content == "[rich text message]" {
-				msg.Content = body.Title
-			}
-			for _, file := range body.Files {
-				kind := "file"
-				if file.IsFolder {
-					kind = "folder"
-				}
-				index := slices.IndexFunc(msg.Resources, func(resource channeltypes.Resource) bool {
-					return resource.FileKey == file.FileKey && resource.Type != "image"
-				})
-				if index >= 0 {
-					msg.Resources[index].Type = kind
-					if msg.Resources[index].FileName == "" {
-						msg.Resources[index].FileName = file.FileName
-					}
-					continue
-				}
-				msg.Resources = append(msg.Resources, channeltypes.Resource{Type: kind, FileKey: file.FileKey, FileName: file.FileName})
-			}
+			msg.Content, msg.Resources = content, resources
 		}
 	}
 	for _, mention := range msg.Mentions {
@@ -179,14 +135,20 @@ func NormalizeMessage(msg *channeltypes.NormalizedMessage) (*contracts.Message, 
 			msg.Content = strings.ReplaceAll(msg.Content, mention.Key, "")
 		}
 	}
-	return Message(msg), nil
+	message := Message(msg)
+	if msg.RawContentType == "interactive" {
+		if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw.Event != nil && raw.Event.Message != nil {
+			message.CardContent = formatInteractiveCardContent(larkcore.StringValue(raw.Event.Message.Content), true)
+		}
+	}
+	return message, nil
 }
 
 func (f *Adapter) QueueInput(ctx context.Context, msg *contracts.Message) error {
 	scopeKey := msg.Input.ScopeKey
 	batchKey := scopeKey + "\x00" + msg.UserID
 	busy := f.Config.Busy(scopeKey)
-	if !busy || len(msg.Resources) > 0 || strings.HasPrefix(msg.Content, "/") {
+	if !busy || len(msg.Resources) > 0 || msg.QuoteID != "" || msg.RawContentType == "interactive" || msg.RawContentType == "merge_forward" || strings.HasPrefix(msg.Content, "/") {
 		return f.Incoming.scope(batchKey).Run(f.Config.Context(), func() error {
 			return f.Config.Prepare(ctx, msg, scopeKey)
 		})
@@ -229,6 +191,11 @@ func (f *Adapter) ReceiveEvent(ctx context.Context, event *larkim.P2MessageRecei
 	message, err := NormalizeMessage(msg)
 	if err != nil {
 		return err
+	}
+	if message != nil && message.RawContentType == "merge_forward" && f.Client != nil {
+		if err := f.expandMergeForward(ctx, message); err != nil {
+			return err
+		}
 	}
 	return f.Config.Receive(ctx, message)
 }

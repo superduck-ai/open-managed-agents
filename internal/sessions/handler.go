@@ -14,6 +14,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
@@ -51,10 +52,16 @@ type Handler struct {
 	enqueueTitle            db.SessionTitleEnqueuer
 	ports                   *sessionports.Settings
 	eventLocks              sessionEventLock
+	modelCapabilities       *modelcaps.Store
 }
 
 type SessionEventObserver interface {
 	ObserveSessionEvents(context.Context, []db.SessionEvent)
+}
+
+func (h *Handler) WithModelCapabilities(capabilities *modelcaps.Store) *Handler {
+	h.modelCapabilities = capabilities
+	return h
 }
 
 func (h *Handler) WithSessionEventObserver(observer SessionEventObserver) {

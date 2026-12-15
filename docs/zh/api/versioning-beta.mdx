@@ -9,21 +9,20 @@ OMA 的 `/v1` 同时包含稳定兼容接口和多个来源不同的 Beta 合同
 
 | 资源 | 查询参数 | 请求头 |
 | --- | --- | --- |
-| 模型、稳定版消息 | 无 | 消息建议 `anthropic-version: 2023-06-01` |
-| Beta 消息 | `beta=true` | `anthropic-version: 2023-06-01`；把所选字段要求的 Beta 功能标识加入 `anthropic-beta` |
+| 模型、稳定版消息 | 无 | 消息建议发送 `anthropic-version`（如 `2023-06-01` 或 `2026-10-21`） |
+| Beta 消息 | `beta=true` | `anthropic-version`；把所选字段要求的 Beta 功能标识加入 `anthropic-beta` |
 | 消息批处理稳定形状 | 无 | `anthropic-version` |
 | 消息批处理 Beta 形状 | `beta=true` | `anthropic-beta: message-batches-2024-09-24` |
-| 智能体、普通会话接口 | 无 | 无统一 Beta 要求 |
+| 智能体、环境、记忆存储、密钥库与普通会话接口 | 可选 `beta=true` | OMA 不强制额外 Beta 头；兼容官方 CLI/SDK 发送的 `anthropic-beta: managed-agents-2026-04-01`、`agent-memory-2026-07-22` |
 | 会话线程（API 密钥） | 无 | `anthropic-beta: managed-agents-2026-04-01` |
-| 环境、记忆存储、密钥库 | `beta=true` | 无额外 Beta 请求头 |
 | 文件 | 无 | 旧版 Files Beta 头可用于兼容，但不是必需 |
 | 技能 | 无统一要求 | `skills-2025-10-02` 选择旧版兼容行为 |
-| 部署、部署运行 | 无 | `anthropic-version: 2023-06-01` 和 `anthropic-beta: managed-agents-2026-04-01` |
+| 部署、部署运行（API 密钥） | 无（控制台 Cookie 会话可使用 `?beta=true`） | 合法 `YYYY-MM-DD` 格式的 `anthropic-version`（如 `2023-06-01` 或 `2026-10-21`）和 `anthropic-beta: managed-agents-2026-04-01` |
 | Webhooks | 无 | `anthropic-beta: webhooks-2026-03-01` |
 | MCP Tunnel 管理 | 无 | `anthropic-beta: mcp-tunnels-2026-06-22`（也接受 `mcp-tunnels-2026-05-19`） |
 
 <Warning>
-  控制台 Cookie 会话在部分路由上可使用 `?beta=true`；API 密钥客户端请按具体资源要求配置。
+  控制台 Cookie 会话在部分路由上可使用 `?beta=true`；API 密钥客户端请按具体资源要求配置。若 API 密钥或服务凭证客户端显式发送 `anthropic-workspace-id`，该值必须与凭证所属工作区一致，否则返回 `400 invalid_request_error`。
 </Warning>
 
 ## 多个 Beta 值
@@ -34,4 +33,4 @@ OMA 的 `/v1` 同时包含稳定兼容接口和多个来源不同的 Beta 合同
 anthropic-beta: managed-agents-2026-04-01, another-preview
 ```
 
-部署合同当前严格要求 `anthropic-version: 2023-06-01`。消息接口会把查询字符串和调用方的兼容请求头转发给配置的上游。升级前，请在测试环境验证 SDK 实际发送的请求头。
+通过 API 密钥或服务凭证鉴权的 `/v1` 响应（不含控制台 Cookie 会话与 Filestore JWT 接口）会返回 `anthropic-organization-id` 和 `anthropic-workspace-id` 响应头，供 `ant apply` 等客户端识别并记录工作区来源。对于 API 密钥请求，部署合同接受任意合法 `YYYY-MM-DD` 格式的 `anthropic-version`（同时要求 `anthropic-beta: managed-agents-2026-04-01`；控制台 Cookie 会话可使用 `?beta=true` 例外）。消息接口会把查询字符串和调用方的兼容请求头转发给配置的上游，同时确保 OMA 自身的组织和工作区响应头不被上游覆盖或追加。升级前，请在测试环境验证 SDK 实际发送的请求头。

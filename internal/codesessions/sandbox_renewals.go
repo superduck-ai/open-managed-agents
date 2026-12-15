@@ -28,6 +28,9 @@ func (r *sandboxRenewals) record(sandboxID string, now time.Time, window time.Du
 			delete(r.renewedAt, id)
 		}
 	}
+	if renewedAt, ok := r.renewedAt[sandboxID]; ok && renewedAt.After(now) {
+		return
+	}
 	r.renewedAt[sandboxID] = now
 }
 

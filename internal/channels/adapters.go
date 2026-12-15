@@ -13,7 +13,8 @@ func adapterConfig(worker *channelWorker, secret string) contracts.AdapterConfig
 		IncludeThinking: worker.record.IncludeThinking, ReplyInThread: worker.record.ReplyInThread,
 		FileMaxBytes: worker.supervisor.fileMaxBytes,
 		Online:       worker.observeOnline, Receive: worker.receiveChannelMessage, Action: worker.handleAction,
-		Prepare: worker.prepareInputMessage, Context: worker.baseContext,
+		NewSession: worker.receiveNewSessionMenu,
+		Prepare:    worker.prepareInputMessage, Context: worker.baseContext,
 		Busy: func(scope string) bool {
 			worker.mu.Lock()
 			defer worker.mu.Unlock()
@@ -24,9 +25,10 @@ func adapterConfig(worker *channelWorker, secret string) contracts.AdapterConfig
 }
 
 type Dependencies struct {
-	Adapters         map[string]contracts.AdapterFactory
-	Registrar        contracts.Registrar
-	TokenURL         string
-	ValidAppID       func(string) bool
-	CheckCredentials func(context.Context, *http.Client, string, string, string) (bool, error)
+	Adapters          map[string]contracts.AdapterFactory
+	Registrar         contracts.Registrar
+	EnsureDefaultMenu contracts.MenuSetup
+	TokenURL          string
+	ValidAppID        func(string) bool
+	CheckCredentials  func(context.Context, *http.Client, string, string, string) (bool, error)
 }

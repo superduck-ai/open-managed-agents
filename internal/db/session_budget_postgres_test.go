@@ -89,6 +89,17 @@ func TestSessionBudgetTransitionPostgres(t *testing.T) {
 		t.Fatalf("已开始的请求不能结算：%v", err)
 	}
 
+	for _, late := range []SessionEvent{
+		event("late_running", "session.status_running", `{"type":"session.status_running"}`, now),
+		event("late_idle", "session.status_idle", `{"type":"session.status_idle","stop_reason":{"type":"end_turn"}}`, now),
+		event("late_primary_running", "session.thread_status_running", `{"type":"session.thread_status_running"}`, now),
+	} {
+		changes, err := store.AppendSessionEventsIfAbsent(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{late})
+		if err != nil || len(changes.Events) != 0 {
+			t.Fatalf("迟到状态覆盖预算暂停: %s, %+v, %v", late.EventType, changes, err)
+		}
+	}
+
 	setBudget(json.RawMessage(`{"type":"limit","max_list_cost":{"amount":"100","currency":"USD"}}`), 100, nil)
 	changes, err = store.AppendSessionBudgetReachedEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{usage, idle}, transition)
 	if err != nil || len(changes.Events) != 0 {
@@ -133,22 +144,30 @@ func TestSessionBudgetTransitionPostgres(t *testing.T) {
 	if err != nil || session.Status != "running" {
 		t.Fatalf("子线程结束时，主线程仍在执行，会话状态为 %q：%v", session.Status, err)
 	}
+	finished := event("resumed_idle", "session.status_idle", `{"type":"session.status_idle","stop_reason":{"type":"end_turn"}}`, now)
+	if changes, err := store.AppendSessionEventsIfAbsent(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{finished}); err != nil || len(changes.Events) == 0 {
+		t.Fatalf("提高预算后无法正常结束: %+v, %v", changes, err)
+	}
 	setBudget(nil, 0, &now)
 	if _, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{message}, nil); err != nil {
 		t.Fatalf("移除预算后消息仍被暂停：%v", err)
 	}
 
 	metered := event("sevt_search_end", "span.model_request_end", `{"model_usage":{"server_tool_use":{"web_search_requests":3}},"billing":{"list_cost":"2","currency":"USD"}}`, now)
-	if _, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{metered}, nil); err != nil {
+	search := event("sevt_web_search", "agent.tool_use", `{"name":"web_search"}`, now)
+	failed := event("sevt_web_search_failed", "agent.tool_result", `{"tool_use_id":"sevt_web_search","is_error":true}`, now)
+	successUse := event("sevt_web_search_ok", "agent.tool_use", `{"name":"web_search"}`, now)
+	success := event("sevt_web_search_result", "agent.tool_result", `{"tool_use_id":"sevt_web_search_ok","is_error":false}`, now)
+	if _, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{metered, search, failed, successUse, success}, nil); err != nil {
 		t.Fatal(err)
 	}
 	totals, err := store.SumSessionUsageTotals(t.Context(), scope.WorkspaceUUID, sessionID)
-	if err != nil || totals.WebSearchRequests != 3 || totals.ListCostCents != 2 {
+	if err != nil || totals.WebSearchRequests != 1 || totals.ListCostCents != 2 {
 		t.Fatalf("搜索计量聚合错误：%+v，%v", totals, err)
 	}
 
 	analytics, err := store.AggregateUsage(t.Context(), UsageQuery{OrganizationUUID: scope.OrganizationUUID, WorkspaceUUIDs: []string{scope.WorkspaceUUID}, SessionID: sessionID, Start: now.Add(-time.Hour), End: now.Add(time.Hour), AsOf: time.Now().Add(time.Hour), Timezone: "UTC"})
-	if err != nil || len(analytics) != 1 || analytics[0].ModelCents != totals.ListCostCents || analytics[0].SearchRequests != totals.WebSearchRequests {
+	if err != nil || len(analytics) != 1 || analytics[0].ModelCents != totals.ListCostCents || analytics[0].SearchRequests != 0 {
 		t.Fatalf("分析与会话分项不一致：%+v %+v %v", analytics, totals, err)
 	}
 	if count, err := store.BackfillUsageRecords(t.Context(), 500); err != nil || count != 0 {

@@ -16,6 +16,7 @@ export const settingsSections = [
   'organization',
   'members',
   'workspaces',
+  'cost',
   'telemetry',
   'api-keys',
 ] as const;

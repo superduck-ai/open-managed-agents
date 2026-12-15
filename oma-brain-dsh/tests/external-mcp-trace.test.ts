@@ -18,7 +18,7 @@ test("MCP tools/call carries the tool span trace context only inside a traced di
     }
     return new Response(null, { status: 404 });
   } });
-  const client = new ExternalMcpClient({ name: "Trace Peer", prefix: "trace_peer", type: "http", url: server.url, headers: {}, disabledTools: new Set() });
+  const client = new ExternalMcpClient({ name: "Trace Peer", prefix: "trace_peer", type: "http", url: server.url, headers: {}, disabledTools: new Set(), interactiveOAuth: false });
   const previous = traceHooks.target;
   try {
     const signal = new AbortController().signal;

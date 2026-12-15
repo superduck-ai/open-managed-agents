@@ -90,7 +90,7 @@ The Code Session JWT key also signs CCRv2 Git commits. For GitHub to display `Ve
 
 Set `llm_provider_presets_file: ./model-provider-presets.json` in the server YAML. Relative paths resolve against that YAML file. Copy `internal/config/model-provider-presets.json` from the repository as a starting point, then add suppliers as needed.
 
-The JSON schema is `{"version":1,"providers":[{"id":"gateway","name":"Gateway","api_backend":"chat_completions","base_url":"https://gateway.example.com","models":[]}]}`. Supported backends are `messages` and `chat_completions`. Models may be empty and support `id`, optional `name`, `context_window`, `max_output_tokens`, and `input_modalities`. Array order is the default display order. Credentials and unknown fields are rejected.
+The JSON schema is `{"version":1,"providers":[{"id":"gateway","name":"Gateway","api_backend":"chat_completions","base_url":"https://gateway.example.com","models":[]}]}`. Supported backends are `messages` and `chat_completions`. Models may be empty and support `id` and optional `name`. Array order is the default display order. Credentials and unknown fields are rejected. Older files with `context_window`, `max_output_tokens`, or `input_modalities` on models are still accepted, but those fields are ignored; model capabilities come from the model capabilities catalog below.
 
 The Console only reads this deployment configuration. Discovered or edited models are saved to a connection in the current organization; saving a connection never writes to the supplier JSON. Saved connections retain independent database snapshots. The catalog requires no write permission. A missing or invalid explicit file fails startup; omitting the path uses the built-in catalog. Do not put organization-private data in this shared deployment catalog.
 
@@ -100,4 +100,27 @@ Run `./scripts/init-model-provider-presets.sh --dry-run` to preview, then `./scr
 
 Supplier `order` is a nonnegative safe integer, ascending, defaulting to zero. Equal priorities retain file order. Built-ins use 10, 20, 30 and so on; set an internal gateway to zero to place it first. This orders supplier choices, not individual model rows. Model display names are optional and fall back to IDs.
 
-Presets include DeepSeek API, Kimi Coding, GLM Coding Plan, MiniMax China/international, OpenAI and Anthropic. Model metadata follows the installed DeepSeek Harness/pi-ai catalog snapshot. Kimi, GLM and MiniMax use Anthropic-compatible endpoints; GLM uses `https://open.bigmodel.cn/api/anthropic` because OMA appends `/v1` and cannot directly use Harness's `/api/coding/paas/v4` OpenAI endpoint. Supply the appropriate plan credentials through the Console. The script does not implement subscription login, quota accounting or provider-specific runtime adapters.
+Presets include DeepSeek API, Kimi Coding, GLM Coding Plan, MiniMax China/international, OpenAI and Anthropic. Model names follow the installed DeepSeek Harness/pi-ai catalog snapshot; capacities and input types live in the model capabilities catalog. Kimi, GLM and MiniMax use Anthropic-compatible endpoints; GLM uses `https://open.bigmodel.cn/api/anthropic` because OMA appends `/v1` and cannot directly use Harness's `/api/coding/paas/v4` OpenAI endpoint. Supply the appropriate plan credentials through the Console. The script does not implement subscription login, quota accounting or provider-specific runtime adapters.
+
+## Model capabilities catalog
+
+When a provider model leaves `context_window`, `max_output_tokens`, or `input_modalities` unset, OMA fills them from a catalog keyed by the upstream model ID (for example `glm-5.3`, not `glm/glm-5.3`) before sending it to Brain. The two token limits are filled as a pair and input modalities independently. Values saved on the provider model, such as those entered in the Console, always win, and once either token limit is saved the other falls back to the platform default instead of the catalog; model discovery and sync only add IDs and never write capabilities; fields missing from both fall back to 262144 context tokens, 32768 output tokens, and text input. The catalog is never written back to saved providers.
+
+The catalog is a deployment file; no catalog data is compiled into the binary. Without `llm_model_capabilities_file`, existing providers are unchanged, but providers created from built-in presets after upgrading no longer carry capability values; mount a catalog to keep the context, output, and image support the old presets supplied, and move capability fields from custom presets into the catalog file. Start from `config/model-capabilities.example.json` and upload it to the mounted directory:
+
+```yaml
+llm_model_capabilities_file: /data/llmconfig/model-capabilities.json
+```
+
+```json
+{
+  "version": 1,
+  "models": [
+    { "id": "gateway-glm-5.3", "context_window": 1000000, "max_output_tokens": 131072, "input_modalities": ["text"] }
+  ]
+}
+```
+
+Matching is exact, so list date suffixes and gateway aliases explicitly. All three capability fields are optional, but `max_output_tokens` must appear together with `context_window`. Token limits must be positive safe integers, `max_output_tokens` must be less than `context_window`, and the pair must leave enough room for Brain compaction, which catalog maintainers are responsible for (omit `max_output_tokens` when it takes too large a share of the window); `input_modalities` is a nonempty set of `text` and `image`. Unknown fields and duplicate IDs are rejected.
+
+A missing or invalid file fails startup. While running, OMA rereads the file every 10 seconds and applies valid changes without a restart; an invalid or deleted file keeps the last valid catalog and logs a warning. On Kubernetes, mount the ConfigMap as a whole directory rather than with `subPath`, otherwise updates do not reach the file.

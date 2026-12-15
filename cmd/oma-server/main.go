@@ -35,6 +35,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/invitations"
 	"github.com/superduck-ai/open-managed-agents/internal/listeners"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
 	"github.com/superduck-ai/open-managed-agents/internal/platformadmin"
 	"github.com/superduck-ai/open-managed-agents/internal/platformauth"
@@ -103,6 +104,12 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	defer func() { _ = closeDiagnostics() }()
 
+	modelCapabilities, err := modelcaps.NewStore(cfg.LLMModelCapabilitiesFile, logger.With("component", "model_capabilities"))
+	if err != nil {
+		return fmt.Errorf("load model capabilities: %w", err)
+	}
+	defer modelCapabilities.Start(ctx)()
+
 	database, err := db.Open(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -112,7 +119,8 @@ func run(bootstrap *slog.Logger) (err error) {
 	if err := initializeDatabase(ctx, cfg, database, logger); err != nil {
 		return err
 	}
-	syncModelPrices(ctx, database, logger)
+	prices, stopPrices := startPricing(ctx, cfg, logger)
+	defer stopPrices()
 	redisClient, err := redisclient.Open(ctx, cfg.Redis.URL)
 	if err != nil {
 		return fmt.Errorf("open redis client: %w", err)
@@ -307,6 +315,8 @@ func run(bootstrap *slog.Logger) (err error) {
 		TunnelBroker:                tunnelBroker,
 		TunnelPresence:              tunnels.NewConnectorPresence(redisClient, cfg.Tunnel.PresenceTTL),
 		WorkerEventAcks:             workerEventAcks,
+		Prices:                      prices,
+		ModelCapabilities:           modelCapabilities,
 	})
 	apiServer.RegisterSessionTitleWorker(workers, jobClient)
 	if err := jobClient.Start(ctx); err != nil {
@@ -465,6 +475,14 @@ func shutdownTelemetry(telemetryRuntime *telemetry.Runtime, bootstrap *slog.Logg
 	}
 }
 
+func startPricing(ctx context.Context, cfg config.Config, logger *slog.Logger) (*pricing.Store, func()) {
+	prices := pricing.NewStore(cfg.Pricing, logger.With("component", "pricing"))
+	if err := prices.Reload(); err != nil {
+		logger.WarnContext(ctx, "load model prices failed", "snapshot_file", cfg.Pricing.SnapshotFile, "error", err)
+	}
+	return prices, prices.Start(ctx)
+}
+
 func startStateMetrics(ctx context.Context, cfg config.Config, database *db.DB, natsConnection *nats.Conn, logger *slog.Logger) (func(), error) {
 	if !cfg.Telemetry.StateMetricsActive() {
 		return func() {}, nil
@@ -539,15 +557,6 @@ func initializeDatabase(ctx context.Context, cfg config.Config, database *db.DB,
 		return fmt.Errorf("seed database: %w", err)
 	}
 	return nil
-}
-
-func syncModelPrices(ctx context.Context, database *db.DB, logger *slog.Logger) {
-	if err := pricing.Sync(ctx, database); err != nil {
-		logger.Warn("sync model prices", "source", "openrouter", "error", err)
-	}
-	if err := pricing.SyncNarrows(ctx, database); err != nil {
-		logger.Warn("sync model prices", "source", "narrows", "error", err)
-	}
 }
 
 func shutdownHTTP(ctx context.Context, server *http.Server) error {

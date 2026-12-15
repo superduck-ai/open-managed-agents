@@ -72,7 +72,7 @@ func TestOrganizationCatalogBackendsOmitAmbiguousAliases(t *testing.T) {
 		{Slug: "second", APIBackend: ChatCompletions, Models: db.LLMModels{{ID: "ambiguous"}}},
 	})
 	catalog.providers = append(catalog.providers, []db.LLMProvider{{Slug: OrganizationSlug, APIBackend: ChatCompletions, Models: db.LLMModels{{ID: "shared"}, {ID: "org-only"}, {ID: "ambiguous"}, {ID: "first/shared"}}}}...)
-	backends, err := catalog.RuntimeModels()
+	backends, err := catalog.RuntimeModels(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestMultipleOrganizationProvidersRejectAmbiguousBareModels(t *testing.T) {
 			t.Fatalf("Lookup(%q)=%v", id, err)
 		}
 	}
-	models, err := catalog.RuntimeModels()
+	models, err := catalog.RuntimeModels(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

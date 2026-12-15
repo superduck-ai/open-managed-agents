@@ -45,7 +45,10 @@ export async function registerWorkerTask(api: OmaApi, claimed: BrainTask, signal
       ? { trace_export: { content: (registered.trace_export as { content?: unknown }).content === true } } : {}),
     external_mcp_config: context.mcp_config,
     launch: {
-      version: 2, models: context.models, model: context.model, work_dir: context.cwd,
+      billing: context.billing,
+      version: 2, models: context.models, model: context.model,
+      ...(typeof context.model_effort === "string" ? { model_effort: context.model_effort } : {}),
+      work_dir: context.cwd,
       system: context.system_prompt || context.custom_system_prompt || "",
       environment_prompt: context.append_system_prompt ?? "",
       memory_catalog_prompt: context.memory_catalog_prompt ?? "",

@@ -13,6 +13,25 @@ import (
 
 const runtimeTestTunnelURL = "https://oma.example/v1/mcp/tunnel_0123456789abcdef0123456789abcdef"
 
+func TestMCPRuntimeConfigUsesTrustedInteractiveOAuthCapability(t *testing.T) {
+	source := json.RawMessage(`{"mcp_config":{"interactive_oauth":true,"mcpServers":{"peer":{"type":"http","url":"https://docs.example/mcp"}}}}`)
+	for _, enabled := range []bool{false, true} {
+		raw, err := BuildMCPRuntimeConfig(source, MCPRuntimeIdentity{InteractiveOAuth: enabled}, runtimeMCPTestConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var runtime struct {
+			InteractiveOAuth bool `json:"interactive_oauth"`
+		}
+		if err := json.Unmarshal(raw, &runtime); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.InteractiveOAuth != enabled {
+			t.Fatalf("会话工具授权能力 = %v，应为 %v", runtime.InteractiveOAuth, enabled)
+		}
+	}
+}
+
 func TestMCPRuntimeConfigRejectsInvalidDeclarations(t *testing.T) {
 	for _, source := range []string{
 		`{"mcp_servers":[{"name":"bad","type":"url","url":"https://oma.example/v1/mcp/invalid/sse"}]}`,

@@ -35,33 +35,37 @@ func (o optional[T]) valueOr(fallback T) T {
 }
 
 type yamlConfig struct {
-	BrainImageAttachments  BrainImageAttachmentConfig `yaml:"brain_image_attachments"`
-	Channels               ChannelsConfig             `yaml:"channels"`
-	LLMProviderPresetsFile string                     `yaml:"llm_provider_presets_file"`
-	WebTools               WebToolsConfig             `yaml:"web_tools"`
-	EnvironmentPackages    EnvironmentPackageConfig   `yaml:"environment_packages"`
-	EnvironmentPrebuilds   EnvironmentPrebuildConfig  `yaml:"environment_prebuilds"`
-	TranscriptArchive      TranscriptArchiveConfig    `yaml:"transcript_archive"`
-	Env                    string                     `yaml:"env"`
-	Server                 ServerConfig               `yaml:"server"`
-	Database               yamlDatabaseConfig         `yaml:"database"`
-	Redis                  RedisConfig                `yaml:"redis"`
-	NATS                   yamlNATSConfig             `yaml:"nats"`
-	Auth                   AuthConfig                 `yaml:"auth"`
-	Tunnel                 TunnelConfig               `yaml:"tunnel"`
-	Storage                StorageConfig              `yaml:"storage"`
-	Batch                  BatchConfig                `yaml:"batch"`
-	SandboxLifecycle       SandboxLifecycleConfig     `yaml:"sandbox_lifecycle"`
-	SessionPorts           SessionPortsConfig         `yaml:"session_ports"`
-	E2B                    E2BConfig                  `yaml:"e2b"`
-	EnvironmentRunner      EnvironmentRunnerConfig    `yaml:"environment_runner"`
-	CodeSession            yamlCodeSessionConfig      `yaml:"code_session"`
-	Observability          ObservabilityConfig        `yaml:"observability"`
-	Telemetry              TelemetryConfig            `yaml:"telemetry"`
-	Webhook                yamlWebhookConfig          `yaml:"webhook"`
-	TelemetryExport        yamlWebhookConfig          `yaml:"telemetry_export"`
-	Vault                  VaultConfig                `yaml:"vault"`
-	Bootstrap              yamlBootstrapConfig        `yaml:"bootstrap"`
+	BrainImageAttachments    BrainImageAttachmentConfig `yaml:"brain_image_attachments"`
+	Channels                 ChannelsConfig             `yaml:"channels"`
+	LLMProviderPresetsFile   string                     `yaml:"llm_provider_presets_file"`
+	LLMModelCapabilitiesFile string                     `yaml:"llm_model_capabilities_file"`
+	OptionalConfigFile       string                     `yaml:"optional_config_file"`
+	WebTools                 WebToolsConfig             `yaml:"web_tools"`
+	EnvironmentPackages      EnvironmentPackageConfig   `yaml:"environment_packages"`
+	EnvironmentPrebuilds     EnvironmentPrebuildConfig  `yaml:"environment_prebuilds"`
+	TranscriptArchive        TranscriptArchiveConfig    `yaml:"transcript_archive"`
+	Env                      string                     `yaml:"env"`
+	Server                   ServerConfig               `yaml:"server"`
+	Database                 yamlDatabaseConfig         `yaml:"database"`
+	Redis                    RedisConfig                `yaml:"redis"`
+	NATS                     yamlNATSConfig             `yaml:"nats"`
+	Auth                     AuthConfig                 `yaml:"auth"`
+	Tunnel                   TunnelConfig               `yaml:"tunnel"`
+	Storage                  StorageConfig              `yaml:"storage"`
+	Batch                    BatchConfig                `yaml:"batch"`
+	SandboxLifecycle         SandboxLifecycleConfig     `yaml:"sandbox_lifecycle"`
+	SessionPorts             SessionPortsConfig         `yaml:"session_ports"`
+	E2B                      E2BConfig                  `yaml:"e2b"`
+	EnvironmentRunner        EnvironmentRunnerConfig    `yaml:"environment_runner"`
+	CodeSession              yamlCodeSessionConfig      `yaml:"code_session"`
+	Observability            ObservabilityConfig        `yaml:"observability"`
+	Telemetry                TelemetryConfig            `yaml:"telemetry"`
+	Webhook                  yamlWebhookConfig          `yaml:"webhook"`
+	TelemetryExport          yamlWebhookConfig          `yaml:"telemetry_export"`
+	Vault                    VaultConfig                `yaml:"vault"`
+	Bootstrap                yamlBootstrapConfig        `yaml:"bootstrap"`
+	Pricing                  PricingConfig              `yaml:"pricing"`
+	RuntimeCost              RuntimeCostConfig          `yaml:"runtime_cost"`
 }
 
 // Legacy flat fields exist only at the YAML boundary. All consumers use Local.
@@ -175,6 +179,7 @@ func newYAMLConfig() yamlConfig {
 		SandboxLifecycle:      defaults.SandboxLifecycle,
 		SessionPorts:          defaults.SessionPorts,
 		EnvironmentRunner:     defaults.EnvironmentRunner,
+		Pricing:               defaults.Pricing,
 		CodeSession: yamlCodeSessionConfig{
 			SandboxAPIBaseURL:                  defaults.CodeSession.SandboxAPIBaseURL,
 			JWTSigningPrivateKeyFile:           defaults.CodeSession.JWTSigningPrivateKeyFile,
@@ -199,7 +204,8 @@ func newYAMLConfig() yamlConfig {
 			FailureDisableAfter: defaults.TelemetryExport.FailureDisableAfter,
 			AllowInsecure:       defaults.TelemetryExport.AllowInsecure,
 		},
-		Vault: defaults.Vault,
+		Vault:       defaults.Vault,
+		RuntimeCost: defaults.RuntimeCost,
 		Bootstrap: yamlBootstrapConfig{
 			WorkspaceName:       defaults.Bootstrap.WorkspaceName,
 			OrganizationName:    defaults.Bootstrap.OrganizationName,
@@ -214,12 +220,14 @@ func newYAMLConfig() yamlConfig {
 
 func (input yamlConfig) resolve() Config {
 	cfg := Config{
-		Channels:               input.Channels,
-		LLMProviderPresetsFile: input.LLMProviderPresetsFile,
-		Env:                    input.Env,
-		Server:                 input.Server,
-		Database:               DatabaseConfig{URL: input.Database.URL, MaxConns: input.Database.MaxConns},
-		Redis:                  input.Redis,
+		Channels:                 input.Channels,
+		LLMProviderPresetsFile:   input.LLMProviderPresetsFile,
+		LLMModelCapabilitiesFile: input.LLMModelCapabilitiesFile,
+		OptionalConfigFile:       input.OptionalConfigFile,
+		Env:                      input.Env,
+		Server:                   input.Server,
+		Database:                 DatabaseConfig{URL: input.Database.URL, MaxConns: input.Database.MaxConns},
+		Redis:                    input.Redis,
 		NATS: NATSConfig{
 			WorkerEventStream:     input.NATS.WorkerEventStream,
 			WebhookStream:         input.NATS.WebhookStream,
@@ -241,6 +249,7 @@ func (input yamlConfig) resolve() Config {
 		SandboxLifecycle:      input.SandboxLifecycle,
 		SessionPorts:          input.SessionPorts,
 		EnvironmentRunner:     input.EnvironmentRunner,
+		Pricing:               input.Pricing,
 		CodeSession: CodeSessionConfig{
 			SandboxAPIBaseURL:                  input.CodeSession.SandboxAPIBaseURL,
 			JWTSigningPrivateKeyFile:           input.CodeSession.JWTSigningPrivateKeyFile,
@@ -265,7 +274,8 @@ func (input yamlConfig) resolve() Config {
 			FailureDisableAfter: input.TelemetryExport.FailureDisableAfter,
 			AllowInsecure:       input.TelemetryExport.AllowInsecure,
 		},
-		Vault: input.Vault,
+		Vault:       input.Vault,
+		RuntimeCost: input.RuntimeCost,
 		Bootstrap: BootstrapConfig{
 			WorkspaceName:       input.Bootstrap.WorkspaceName,
 			OrganizationName:    input.Bootstrap.OrganizationName,

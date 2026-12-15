@@ -4,24 +4,28 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"math/big"
 	"strconv"
+	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/yourbatis"
 )
 
 type sessionUsageEvent struct {
-	PriceSnapshot *billing.ModelPrice  `json:"_model_price"`
-	Model         string               `json:"model"`
-	Usage         *billing.Usage       `json:"model_usage"`
-	LegacyUsage   *billing.Usage       `json:"usage"`
-	IsError       bool                 `json:"is_error"`
-	Billing       *sessionUsageBilling `json:"billing"`
+	ProviderCost  *billing.ProviderCost `json:"_provider_cost"`
+	PriceSnapshot *billing.ModelPrice   `json:"_model_price"`
+	Model         string                `json:"model"`
+	Usage         *billing.Usage        `json:"model_usage"`
+	LegacyUsage   *billing.Usage        `json:"usage"`
+	IsError       bool                  `json:"is_error"`
+	Billing       *sessionUsageBilling  `json:"billing"`
 }
 
 type sessionUsageBilling struct {
-	ListCost string `json:"list_cost"`
-	Currency string `json:"currency"`
+	ListCostMicroCents string `json:"list_cost_micro_cents"`
+	ListCost           string `json:"list_cost"`
+	Currency           string `json:"currency"`
 }
 
 func insertSessionUsageRecord(ctx context.Context, executor yourbatis.Executor, event SessionEvent) error {
@@ -45,6 +49,9 @@ func sessionUsageRecord(event SessionEvent) (UsageRecord, error) {
 		return UsageRecord{}, fmt.Errorf("decode session usage event: %w", err)
 	}
 	record.Model = payload.Model
+	if payload.ProviderCost != nil {
+		record.ProviderCost, _ = json.Marshal(payload.ProviderCost)
+	}
 	if payload.PriceSnapshot != nil {
 		var err error
 		record.PriceSnapshot, err = json.Marshal(payload.PriceSnapshot)
@@ -60,13 +67,22 @@ func sessionUsageRecord(event SessionEvent) (UsageRecord, error) {
 		ApplyUsage(&record, *usage)
 		record.Complete = usage.Complete() && !payload.IsError
 	}
-	if payload.PriceSnapshot != nil {
+	if payload.ProviderCost != nil {
+		record.ModelCents = new(payload.ProviderCost.USDCents)
+	} else if payload.PriceSnapshot != nil {
 		calculator := billing.NewCalculator(map[string]billing.ModelPrice{record.Model: *payload.PriceSnapshot})
-		if usage != nil && usage.InputTokens != nil {
-			if cents, ok := calculator.ModelRequestCents(record.Model, usage.Tokens()); ok {
-				record.ModelCents = new(cents)
+		if usage != nil {
+			if amount, ok := calculator.BudgetRequestAmount(record.Model, usage.Tokens()); ok {
+				record.ModelCostUSD = amount
+			}
+			if usage.InputTokens != nil {
+				if cents, ok := calculator.ModelRequestCents(record.Model, usage.Tokens()); ok {
+					record.ModelCents = new(cents)
+				}
 			}
 		}
+	} else if payload.Billing != nil && payload.Billing.Currency == "USD" && strings.Contains(payload.Billing.ListCost, ".") {
+		record.ModelCostUSD = payload.Billing.ListCost
 	} else if payload.Billing != nil && payload.Billing.Currency == "USD" {
 		cents, err := strconv.ParseInt(payload.Billing.ListCost, 10, 64)
 		if err == nil && cents >= 0 {
@@ -74,6 +90,40 @@ func sessionUsageRecord(event SessionEvent) (UsageRecord, error) {
 		}
 	}
 	return record, nil
+}
+
+func modelRequestDollars(raw []byte) *big.Rat {
+	var payload sessionUsageEvent
+	if len(raw) == 0 || json.Unmarshal(raw, &payload) != nil {
+		return new(big.Rat)
+	}
+	usage := payload.Usage
+	if usage == nil {
+		usage = payload.LegacyUsage
+	}
+	if payload.Billing != nil && payload.Billing.Currency == "USD" && payload.Billing.ListCostMicroCents != "" {
+		if amount, ok := new(big.Rat).SetString(payload.Billing.ListCostMicroCents); ok && amount.Sign() >= 0 {
+			return amount.Quo(amount, big.NewRat(100*billing.MicroCentsPerCent, 1))
+		}
+	}
+	if payload.Billing != nil && payload.Billing.Currency == "USD" && strings.Contains(payload.Billing.ListCost, ".") {
+		if dollars, ok := new(big.Rat).SetString(payload.Billing.ListCost); ok && dollars.Sign() >= 0 {
+			return dollars
+		}
+	}
+	if payload.PriceSnapshot != nil && usage != nil {
+		if dollars, ok := payload.PriceSnapshot.BudgetDollars(usage.Tokens()); ok {
+			return dollars
+		}
+	}
+	if payload.Billing == nil || payload.Billing.Currency != "USD" || strings.Contains(payload.Billing.ListCost, ".") {
+		return new(big.Rat)
+	}
+	cents, err := strconv.ParseInt(payload.Billing.ListCost, 10, 64)
+	if err != nil || cents <= 0 {
+		return new(big.Rat)
+	}
+	return new(big.Rat).SetFrac64(cents, 100)
 }
 
 func ApplyUsage(record *UsageRecord, usage billing.Usage) {
@@ -84,6 +134,4 @@ func ApplyUsage(record *UsageRecord, usage billing.Usage) {
 		record.CacheWrite5mTokens = billing.UsageCount(usage.CacheCreation.FiveMinutes)
 		record.CacheWrite1hTokens = billing.UsageCount(usage.CacheCreation.OneHour)
 	}
-	record.SearchRequests = usage.Searches()
-	record.SearchCents = record.SearchRequests * billing.WebSearchCentsPerRequest
 }

@@ -29,6 +29,16 @@ func (w *channelWorker) messageContent(ctx context.Context, apiKey, sessionID st
 		text = strings.TrimSpace(text)
 	}
 	content := make([]map[string]any, 0, 2)
+	if adapter, ok := w.adapter.(interface {
+		MessageContext(context.Context, *channelMessage) string
+	}); ok {
+		if reference := adapter.MessageContext(ctx, msg); reference != "" {
+			content = append(content, map[string]any{"type": "text", "text": reference})
+			if msg.RawContentType == "interactive" {
+				text = ""
+			}
+		}
+	}
 	if text != "" {
 		content = append(content, map[string]any{"type": "text", "text": text})
 	}
@@ -43,7 +53,7 @@ func (w *channelWorker) messageContent(ctx context.Context, apiKey, sessionID st
 	}()
 	mounted := make(map[string]struct{})
 	paths := make([]string, 0)
-	encodedText, _ := json.Marshal(text)
+	encodedText, _ := json.Marshal(content)
 	imageBudget := (4 << 20) - len(encodedText) - (64 << 10)
 	if prepared == nil {
 		prepared = &channelPreparedInput{Preparing: true}

@@ -4,6 +4,7 @@ import (
 	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"math/big"
 	"slices"
 	"time"
 
@@ -29,7 +30,7 @@ type sessionEventWriteResult struct {
 
 // The caller holds the Session lock. Lock the Worker second, decide acceptance,
 // then persist each action's events and state in their public order.
-func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent) (sessionEventBatchResult, error) {
+func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
 	primary, worker, err := lockSessionEventStateTx(ctx, executor, session)
 	if err != nil {
 		return sessionEventBatchResult{}, err
@@ -61,7 +62,7 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	var lastProcessedAt time.Time
 	for _, event := range events {
 		if harnessInterruptEvent(session, event) {
-			if err := applyHarnessInterruptEventTx(ctx, executor, &session, &primary, &worker, event, &result, &lastProcessedAt); err != nil {
+			if err := applyHarnessInterruptEventTx(ctx, executor, &session, &primary, &worker, event, &result, &lastProcessedAt, usdPerHour); err != nil {
 				return sessionEventBatchResult{}, err
 			}
 			continue
@@ -76,7 +77,7 @@ func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 			return sessionEventBatchResult{}, err
 		}
 		for _, next := range batch {
-			write, err := insertSessionEventTx(ctx, executor, &session, primary, next)
+			write, err := insertSessionEventTx(ctx, executor, &session, primary, next, usdPerHour)
 			if err != nil {
 				return sessionEventBatchResult{}, err
 			}
@@ -119,9 +120,9 @@ func applyHarnessInterruptEventTx(
 	worker *codeSessionInputStateRow,
 	event SessionEvent,
 	result *sessionEventBatchResult,
-	lastProcessedAt *time.Time,
+	lastProcessedAt *time.Time, usdPerHour *big.Rat,
 ) error {
-	stored, signal, err := insertHarnessInterruptTx(ctx, executor, session, *primary, worker, event)
+	stored, signal, err := insertHarnessInterruptTx(ctx, executor, session, *primary, worker, event, usdPerHour)
 	if err != nil {
 		return err
 	}
@@ -166,7 +167,7 @@ func sessionClientEventBatchTx(ctx context.Context, executor yourbatis.Executor,
 
 // History includes events seeded with a new Session and idempotent Worker reports.
 // Neither admits a new client turn.
-func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent) (sessionEventBatchResult, error) {
+func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
 	primary, worker, err := lockSessionEventStateTx(ctx, executor, session)
 	if err != nil {
 		return sessionEventBatchResult{}, err
@@ -228,7 +229,7 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 			return sessionEventBatchResult{}, err
 		}
 		for _, next := range batch {
-			write, err := insertSessionEventIfAbsentTx(ctx, executor, &session, primary, next)
+			write, err := insertSessionEventIfAbsentTx(ctx, executor, &session, primary, next, usdPerHour)
 			if err != nil {
 				return sessionEventBatchResult{}, err
 			}
@@ -378,8 +379,8 @@ func validateSessionInputBatch(primary SessionThread, worker codeSessionInputSta
 	return acceptedID, nil
 }
 
-func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (sessionEventWriteResult, error) {
-	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event)
+func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
+	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil || !write {
 		return sessionEventWriteResult{}, err
 	}
@@ -387,7 +388,7 @@ func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, sess
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
-	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event)
+	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
@@ -397,8 +398,8 @@ func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, sess
 	return sessionEventWriteResult{Event: written, Inserted: true, SessionTerminated: terminated}, nil
 }
 
-func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (sessionEventWriteResult, error) {
-	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event)
+func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
+	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil || !write {
 		return sessionEventWriteResult{}, err
 	}
@@ -406,7 +407,7 @@ func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Execut
 	if err != nil || !inserted {
 		return sessionEventWriteResult{}, err
 	}
-	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event)
+	terminated, err := applySessionEventWriteTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil {
 		return sessionEventWriteResult{}, err
 	}
@@ -416,9 +417,15 @@ func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Execut
 	return sessionEventWriteResult{Event: written, Inserted: true, SessionTerminated: terminated}, nil
 }
 
-func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (SessionEvent, bool, error) {
+func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (SessionEvent, bool, error) {
 	if event.EventType == "span.model_request_start" && session.BudgetReachedAt != nil {
 		return SessionEvent{}, false, ErrSessionBudgetReached
+	}
+	if session.BudgetReachedAt != nil {
+		allowed, err := budgetAllowsStatus(primary, event)
+		if err != nil || !allowed {
+			return SessionEvent{}, false, err
+		}
 	}
 	write, err := shouldWriteSessionStatus(ctx, executor, *session, primary, event)
 	if err != nil || !write {
@@ -435,6 +442,9 @@ func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	event.ThreadUUID = &thread.UUID
 	if event.EventType == "session.usage" {
+		if err := closeSessionRunningInterval(ctx, executor, session, event.ProcessedAt, usdPerHour); err != nil {
+			return SessionEvent{}, false, err
+		}
 		row, found, readErr := NewSessionMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID)
 		if readErr != nil {
 			return SessionEvent{}, false, readErr
@@ -443,21 +453,34 @@ func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, ses
 			return SessionEvent{}, false, ErrNotFound
 		}
 		session.Usage = row.session().Usage
+		usage, costErr := usageListCostWithRuntime(ctx, executor, session.WorkspaceUUID, session.ExternalID, session.Usage)
+		if costErr != nil {
+			return SessionEvent{}, false, costErr
+		}
+		replaced, costErr := NewSessionMapper(executor).ReplaceUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage)
+		if costErr != nil {
+			return SessionEvent{}, false, costErr
+		}
+		session.Usage = replaced.Usage
 		if event.Payload, err = sessionUsagePayload(event, session.Usage); err != nil {
 			return SessionEvent{}, false, err
 		}
 	}
+	event, err = stampWebSearchPrice(ctx, executor, event)
+	if err != nil {
+		return SessionEvent{}, false, err
+	}
 	return event, true, nil
 }
 
-func applySessionEventWriteTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent) (bool, error) {
+func applySessionEventWriteTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (bool, error) {
 	if err := insertSessionUsageRecord(ctx, executor, event); err != nil {
 		return false, err
 	}
 	if err := attachEventPayloadBlob(ctx, executor, session.WorkspaceUUID, event.PayloadBlobUUID); err != nil {
 		return false, err
 	}
-	return applySessionEventState(ctx, executor, session, primary.ExternalID, event)
+	return applySessionEventState(ctx, executor, session, primary.ExternalID, event, usdPerHour)
 }
 
 func sessionToolResultInputAccepted(primary SessionThread, worker codeSessionInputStateRow, event SessionEvent) (bool, error) {

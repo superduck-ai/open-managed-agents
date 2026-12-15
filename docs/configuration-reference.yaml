@@ -1,4 +1,8 @@
 llm_provider_presets_file: ""
+llm_model_capabilities_file: ""
+# 可选运行配置文件，默认读取主配置目录下的 optional/optional.yaml。
+# 默认文件缺失时静默使用默认行为。显式文件缺失或文件无效时记录警告并继续启动。
+optional_config_file: ""
 
 # Open Managed Agents complete process-configuration reference.
 #
@@ -20,6 +24,16 @@ database:
   # Derived default: true for dev and false for prod.
   auto_migrate: true
   max_conns: 30
+
+pricing:
+  # Relative paths resolve from the config file directory. The process user must be able
+  # to create and atomically replace this file; otherwise prices are never published and
+  # budgeted model requests fail with 503 model_price_unavailable.
+  snapshot_file: ./data/model-prices.json
+  # Read-only instances reload snapshot_file instead of fetching the upstream catalogs.
+  read_only: false
+  refresh_interval: 6h
+  reload_interval: 30s
 
 redis:
   url: redis://localhost:6379
@@ -326,13 +340,17 @@ sandbox_lifecycle:
   dry_run: true
   idle_timeout: 24h
 
-# External access to HTTP ports inside cloud Session sandboxes via
-# session port URLs {port}-{label}.{domain_suffix}, where {port}-{label} is one DNS label.
-# Empty domain_suffix disables the feature:
+# External access to HTTP ports inside cloud Session sandboxes via session port URLs.
+# host_pattern uses the ingress wildcard host syntax: a leading "*" followed by "." or "-"
+# and a lowercase DNS name. "*" becomes {port}-{label} (one DNS label), e.g.
+# "*.preview.example.com" -> 4000-<label>.preview.example.com,
+# "*-oma.example.com"     -> 4000-<label>-oma.example.com.
+# Copy the wildcard host from the ingress route; the console host must not match it.
+# Empty host_pattern disables the feature:
 # GET /v1/sessions/{id}/ports/{port} returns 404 and sandboxes do not receive TUNNEL_ENABLED.
-# domain_suffix must be a hostname separate from the console (local: preview.localhost).
+# Local development: "*.preview.localhost".
 session_ports:
-  domain_suffix: ""
+  host_pattern: ""
   # File holding 32 random bytes in base64. Required in prod; dev uses an
   # ephemeral key when empty. Rotating it invalidates every issued address.
   # Relative paths resolve against this config file's directory; ~ expands.
@@ -430,6 +448,11 @@ transcript_archive:
   target_segment_raw_bytes: 8388608
   delete_batch_rows: 500
   max_rows_per_job: 50000
+
+# Omit this block to leave runtime cost unconfigured. The cost page then says it is not configured.
+# usd_per_hour is USD per sandbox hour. Convert yuan and the exchange rate before writing this value.
+runtime_cost:
+  usd_per_hour: "0.01652866"
 
 telemetry:
   enabled: false

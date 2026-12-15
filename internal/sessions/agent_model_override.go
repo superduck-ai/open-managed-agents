@@ -35,24 +35,34 @@ func (h *Handler) applySessionModelOverride(r *http.Request, principal auth.Prin
 	if len(raw) == 0 {
 		return agent, nil
 	}
+	var selected llmproviders.CatalogModel
 	model, err := agents.NormalizeSessionModelOverride(raw, func(modelID string) (string, error) {
-		canonicalID, err := llmproviders.CanonicalModelID(
+		found, lookupErr := llmproviders.LookupConfiguredModel(
 			r.Context(),
 			h.db,
 			principal.OrganizationUUID,
 			modelID,
 		)
 		switch {
-		case errors.Is(err, llmproviders.ErrModelNotConfigured):
+		case errors.Is(lookupErr, llmproviders.ErrModelNotConfigured):
 			return "", errSessionOverrideModelNotConfigured
-		case errors.Is(err, llmproviders.ErrAmbiguousModel):
-			return "", err
-		case err != nil:
+		case errors.Is(lookupErr, llmproviders.ErrAmbiguousModel):
+			return "", lookupErr
+		case lookupErr != nil:
 			return "", errSessionOverrideModelsUnavailable
 		}
-		return canonicalID, nil
+		selected = found
+		return found.QualifiedModelID(), nil
 	})
 	if err != nil {
+		return db.Agent{}, err
+	}
+	if err := agents.RejectUnsupportedModelEffort(
+		h.modelCapabilities,
+		selected.UpstreamModelID,
+		selected.Provider.APIBackend,
+		agents.ModelEffortLevel(model),
+	); err != nil {
 		return db.Agent{}, err
 	}
 	agent.Model = model

@@ -5,6 +5,7 @@ import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import { SessionId, appendPluginRecord, pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
 import { createUserMessage, ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
 import { ToolNotForwardedError } from "../runtime/contracts.ts";
+import { selectedModel } from "../model-configs.ts";
 import { SessionRuntime } from "../runtime/session.ts";
 import { Subagents } from "../runtime/subagents.ts";
 import { CcrSubagentBridge, runtimeSubagentConfig } from "./subagents.ts";
@@ -63,6 +64,7 @@ export class CcrSession {
   private readonly proxyCompletions = new Map<string, Payload[]>();
   private readonly toolResults = new CcrToolResults();
   private turnErrorMessage?: string;
+  private budgetPaused = false;
   private interrupted = false;
   private draining = false;
   private readonly dispatchWaiters = new Set<() => void>();
@@ -236,7 +238,8 @@ export class CcrSession {
     this.modelOverride = model;
     this.config.model = model;
     this.runtime.config.model = model;
-    if (this.runtime.handle) this.agent.model.select({ provider: this.config.provider, model });
+    this.runtime.syncModelSelection();
+    this.config.reasoningEffort = this.runtime.config.reasoningEffort;
   }
 
   private async openState(setStage: (stage: string) => void): Promise<void> {
@@ -260,7 +263,7 @@ export class CcrSession {
       ?? Object.fromEntries([this.id, ...this.subagents.threads.map(thread => thread.id)].map(id => [id, acquired(id)]));
     setStage("runtime_open");
     await this.runtime.open();
-    if (this.modelOverride) this.agent.model.select({ provider: this.config.provider, model: this.modelOverride });
+    if (this.modelOverride) this.agent.model.select(selectedModel(this.runtime.config));
     if (!recorded) {
       appendPluginRecord(this.agent.session, "plugin:oma/subagent-runtime", { version: 1, runtime: "dsh" });
       await this.checkpoint();
@@ -380,7 +383,10 @@ export class CcrSession {
         this.inputId = inputId;
         if (nativeRoot) unfinished.add(inputId);
       }
-      if (nativeRoot && event.type === "turn/end") continue;
+      if (nativeRoot && event.type === "turn/end") {
+        if (turnOutcome(event.data.reason).kind === "budget_paused") unfinished.delete(inputId);
+        continue;
+      }
       const toolName = tools.record(event, threadId ?? this.id);
       if (unpublished) this.pendingEvents.push(...sessionEventOutput(this.id, inputId, event, toolName, threadId));
     }
@@ -432,6 +438,9 @@ export class CcrSession {
       }
       this.activity.endThread(threadId ?? this.id);
       const reason = event.data.reason;
+      if (reason?.kind === "error" && reason.error.code === "SESSION_BUDGET_REACHED") this.budgetPaused = true;
+      if (!threadId && reason?.kind === "error" && reason.error.code === "MODEL_PRICE_UNAVAILABLE")
+        this.turnErrorMessage = "Model pricing is unavailable. Retry after pricing recovers.";
       if (!threadId && reason?.kind === "error"
         && [QUOTA_EXCEEDED_CODE, ACCOUNT_QUOTA_EXCEEDED_CODE].includes(reason.error.code)) {
         this.turnErrorMessage = "Model provider balance or quota is exhausted. Top up the provider account or switch model credentials.";
@@ -708,6 +717,7 @@ export class CcrSession {
           this.inputFinished = false;
           this.rootTurnReason = undefined;
           this.turnErrorMessage = undefined;
+          this.budgetPaused = false;
           this.interrupted = false;
           this.waitingOnInterruptedChild = false;
           this.inputId = inputId;
@@ -722,16 +732,20 @@ export class CcrSession {
         },
         afterRun: async () => {
           this.inputFinished = true;
-          if (!this.receivedInputIds.has(inputId)) {
-            if (this.interrupted) this.pendingEvents.push({ type: "result", uuid: `${inputId}_result`, subtype: "success", is_error: false });
-            else this.addError(this.turnErrorMessage ?? "The turn stopped before successful completion.", "failed");
-          }
-          else {
-            const outcome = this.turnErrorMessage ? { kind: "failed" as const, text: this.turnErrorMessage }
-              : this.interrupted ? turnOutcome({ kind: "aborted", reason: { kind: "user" } })
-              : this.rootTurnReason ? turnOutcome(this.rootTurnReason) : turnOutcome({ kind: "interrupted" });
-            appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId, outcome });
-            this.pendingEvents.push(...completionOutput(inputId, outcome));
+          if (this.budgetPaused) {
+            appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId, outcome: { kind: "budget_paused" } });
+          } else {
+            if (!this.receivedInputIds.has(inputId)) {
+              if (this.interrupted) this.pendingEvents.push({ type: "result", uuid: `${inputId}_result`, subtype: "success", is_error: false });
+              else this.addError(this.turnErrorMessage ?? "The turn stopped before successful completion.", "failed");
+            }
+            else {
+              const outcome = this.turnErrorMessage ? { kind: "failed" as const, text: this.turnErrorMessage }
+                : this.interrupted ? turnOutcome({ kind: "aborted", reason: { kind: "user" } })
+                : this.rootTurnReason ? turnOutcome(this.rootTurnReason) : turnOutcome({ kind: "interrupted" });
+              appendPluginRecord(this.agent.session, "plugin:oma/input-completion", { version: 1, inputId, outcome });
+              this.pendingEvents.push(...completionOutput(inputId, outcome));
+            }
           }
           this.receivedInputIds.add(inputId);
           await this.checkpoint();
@@ -837,6 +851,7 @@ export class CcrSession {
     this.stop();
     // Drain children before disposing the root agent and its shared providers.
     const results = await Promise.allSettled([this.subagents.close(), this.heartbeat?.close(), this.activity.close()]);
+    results.push(...await Promise.allSettled([this.ctx.ccrReplication.flush(this.id)]));
     results.push(...await Promise.allSettled([this.runtime.close()]));
     results.push(...await Promise.allSettled([this.ctx.ccrReplication.flush(this.id)]));
     await this.ctx.ccrReplication.drain(this.id);

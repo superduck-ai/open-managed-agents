@@ -440,8 +440,8 @@ describe('LLM models page', () => {
     let dialog = screen.getByRole('dialog', { name: 'Edit provider' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
     for (const [name, hint] of [
-      ['Context window 1', '256K'],
-      ['Maximum output tokens 1', '32K'],
+      ['Context window 1', '262144'],
+      ['Maximum output tokens 1', '32768'],
     ]) {
       const input = within(dialog).getByLabelText(name!) as HTMLInputElement;
       expect(input.value).toBe('');
@@ -450,12 +450,60 @@ describe('LLM models page', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     const body = api.requests.findLast((request) => request.method === 'PUT')?.body;
-    expect(body?.models).toEqual([{ id: 'shared-model', input_modalities: ['text'] }]);
+    expect(body?.models).toEqual([{ id: 'shared-model' }]);
     fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
     dialog = screen.getByRole('dialog', { name: 'Edit provider' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
     expect((within(dialog).getByLabelText('Context window 1') as HTMLInputElement).value).toBe('');
     expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).value).toBe('');
+  });
+
+  test('follows catalog capabilities until input types are chosen explicitly', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const api = mockProvidersApi([], { organizationProvider: organizationProvider() });
+    renderPage('en', 'admin', 'organization');
+    fireEvent.click(await screen.findByRole('button', { name: 'Organization default', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
+    const image = () => within(dialog).getByRole('checkbox', { name: 'Image' });
+    expect(image().getAttribute('aria-checked')).toBe('false');
+    fireEvent.change(within(dialog).getByLabelText('Model ID 1'), { target: { value: 'glm-5.3' } });
+    await waitFor(() =>
+      expect((within(dialog).getByLabelText('Context window 1') as HTMLInputElement).placeholder).toBe('1M'),
+    );
+    expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).placeholder).toBe('131072');
+    fireEvent.change(within(dialog).getByLabelText('Context window 1'), { target: { value: '128000' } });
+    expect((within(dialog).getByLabelText('Maximum output tokens 1') as HTMLInputElement).placeholder).toBe('32768');
+    fireEvent.change(within(dialog).getByLabelText('Context window 1'), { target: { value: '' } });
+    expect(image().getAttribute('aria-checked')).toBe('true');
+    expect(within(dialog).queryByRole('button', { name: 'Use recommended' })).toBeNull();
+    fireEvent.click(image());
+    expect(image().getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Use recommended' }));
+    expect(image().getAttribute('aria-checked')).toBe('true');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.requests.findLast((request) => request.method === 'PUT')?.body?.models).toEqual([{ id: 'glm-5.3' }]);
+  });
+
+  test('saves input types chosen against the catalog recommendation', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const api = mockProvidersApi([], { organizationProvider: organizationProvider() });
+    renderPage('en', 'admin', 'organization');
+    fireEvent.click(await screen.findByRole('button', { name: 'Organization default', exact: true }));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit', exact: true }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Model parameters 1' }));
+    fireEvent.change(within(dialog).getByLabelText('Model ID 1'), { target: { value: 'glm-5.3' } });
+    const image = within(dialog).getByRole('checkbox', { name: 'Image' });
+    await waitFor(() => expect(image.getAttribute('aria-checked')).toBe('true'));
+    fireEvent.click(image);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.requests.findLast((request) => request.method === 'PUT')?.body?.models).toEqual([
+      { id: 'glm-5.3', input_modalities: ['text'] },
+    ]);
   });
 
   test('starts with collapsed directories in both provider views without writing configuration', async () => {
@@ -731,55 +779,76 @@ describe('LLM models page', () => {
     );
   });
 
-  test('creates and edits a Chat Completions provider and discovers using its backend', async () => {
-    resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
-    const api = mockProvidersApi(['chat-model']);
-    renderPage();
-    await screen.findByText('No providers yet');
-    fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
-    const dialog = screen.getByRole('dialog', { name: 'Add provider' });
-    fireEvent.click(within(dialog).getByRole('tab', { name: 'Custom model API' }));
-    fireEvent.click(within(dialog).getByRole('combobox', { name: 'API backend' }));
-    const option = await screen.findByRole('option', { name: 'OpenAI Chat Completions' });
-    fireEvent.pointerDown(option);
-    fireEvent.mouseDown(option);
-    fireEvent.pointerUp(option);
-    fireEvent.mouseUp(option);
-    fireEvent.click(option);
-    expect(within(dialog).getByText('—')).toBeTruthy();
-    expect(within(dialog).getByText('Chat Completions is supported in brain mode only.')).toBeTruthy();
-    expect(screen.queryByRole('option', { name: 'Responses' })).toBeNull();
-    fireEvent.change(within(dialog).getByLabelText('Provider ID'), { target: { value: 'chat-gateway' } });
-    fireEvent.change(within(dialog).getByLabelText('Display name'), { target: { value: 'Chat Gateway' } });
-    fireEvent.change(within(dialog).getByLabelText('Base URL'), {
-      target: { value: 'https://chat.example.com/v1/chat/completions' },
+  for (const [backend, label, path] of [
+    ['messages', 'Anthropic Messages', 'messages'],
+    ['chat_completions', 'OpenAI Chat Completions', 'chat/completions'],
+  ] as const) {
+    test(`creates and edits a ${label} provider and discovers using its backend`, async () => {
+      resetTestDom('https://oma.duck.ai/workspaces/default/llm-models');
+      const api = mockProvidersApi(['chat-model']);
+      renderPage();
+      await screen.findByText('No providers yet');
+      fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
+      const dialog = screen.getByRole('dialog', { name: 'Add provider' });
+      fireEvent.click(within(dialog).getByRole('tab', { name: 'Custom model API' }));
+      fireEvent.click(within(dialog).getByRole('combobox', { name: 'API backend' }));
+      expect(screen.queryByRole('option', { name: 'OpenAI Responses' })).toBeNull();
+      const option = await screen.findByRole('option', { name: label });
+      fireEvent.pointerDown(option);
+      fireEvent.mouseDown(option);
+      fireEvent.pointerUp(option);
+      fireEvent.mouseUp(option);
+      fireEvent.click(option);
+      expect(within(dialog).getByText('—')).toBeTruthy();
+      fireEvent.change(within(dialog).getByLabelText('Provider ID'), { target: { value: 'chat-gateway' } });
+      fireEvent.change(within(dialog).getByLabelText('Display name'), { target: { value: 'Chat Gateway' } });
+      fireEvent.change(within(dialog).getByLabelText('Base URL'), {
+        target: { value: `https://chat.example.com/v1/${path}` },
+      });
+      fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'chat-key' } });
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Get available models' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
+      await waitFor(() =>
+        expect((within(dialog).getByRole('textbox', { name: 'Model ID 1' }) as HTMLInputElement).value).toBe(
+          'chat-model',
+        ),
+      );
+      expect(api.requests.find((request) => request.url.endsWith('/preview_models'))?.body?.api_backend).toBe(backend);
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+      await screen.findByRole('button', { name: 'Chat Gateway models' });
+      expect(
+        api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body
+          ?.api_backend,
+      ).toBe(backend);
+      fireEvent.click(screen.getByRole('button', { name: 'Chat Gateway' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+      const editDialog = screen.getByRole('dialog', { name: 'Edit provider' });
+      expect(within(editDialog).getByRole('combobox', { name: 'API backend' }).textContent).toContain(label);
+      fireEvent.click(within(editDialog).getByRole('button', { name: 'Save' }));
+      await waitFor(() =>
+        expect(api.requests.find((request) => request.method === 'PUT')?.body?.api_backend).toBe(backend),
+      );
     });
-    fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'chat-key' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Get available models' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
-    await waitFor(() =>
-      expect((within(dialog).getByRole('textbox', { name: 'Model ID 1' }) as HTMLInputElement).value).toBe(
-        'chat-model',
-      ),
-    );
-    expect(api.requests.find((request) => request.url.endsWith('/preview_models'))?.body?.api_backend).toBe(
-      'chat_completions',
-    );
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
-    await screen.findByRole('button', { name: 'Chat Gateway models' });
-    expect(
-      api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body
-        ?.api_backend,
-    ).toBe('chat_completions');
-    fireEvent.click(screen.getByRole('button', { name: 'Chat Gateway' }));
+  }
+
+  test('preserves an existing Responses provider without offering Responses as an option', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const provider = { ...organizationProvider(), api_backend: 'responses' as const };
+    const api = mockProvidersApi([], { organizationProvider: provider });
+    renderPage();
+    fireEvent.click(await screen.findByRole('button', { name: provider.name, exact: true }));
     fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    const editDialog = screen.getByRole('dialog', { name: 'Edit provider' });
-    expect(within(editDialog).getByRole('combobox', { name: 'API backend' }).textContent).toContain(
-      'OpenAI Chat Completions',
-    );
-    fireEvent.click(within(editDialog).getByRole('button', { name: 'Save' }));
+    const dialog = screen.getByRole('dialog', { name: 'Edit provider' });
+    const backend = within(dialog).getByRole('combobox', { name: 'API backend' });
+    expect(backend.textContent).toContain('OpenAI Responses');
+    fireEvent.click(backend);
+    expect(await screen.findByRole('option', { name: 'Anthropic Messages' })).toBeTruthy();
+    expect(screen.getByRole('option', { name: 'OpenAI Chat Completions' })).toBeTruthy();
+    expect(screen.queryByRole('option', { name: 'OpenAI Responses' })).toBeNull();
+    fireEvent.keyDown(screen.getByPlaceholderText('Search options...'), { key: 'Escape' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
     await waitFor(() =>
-      expect(api.requests.find((request) => request.method === 'PUT')?.body?.api_backend).toBe('chat_completions'),
+      expect(api.requests.find((request) => request.method === 'PUT')?.body?.api_backend).toBe('responses'),
     );
   });
 
@@ -1412,6 +1481,13 @@ function mockProvidersApi(
     requests.push({ url, method, body });
 
     if (url.endsWith('/llm_provider_presets') && method === 'GET') return jsonResponse({ providers: [] });
+    if (url.endsWith('/llm_model_capabilities') && method === 'GET') {
+      return jsonResponse({
+        models: [
+          { id: 'glm-5.3', context_window: 1000000, max_output_tokens: 131072, input_modalities: ['text', 'image'] },
+        ],
+      });
+    }
     const targetProviders = organizations;
     const setProviders = (next: LLMProvider[]) => {
       organizations = next;
@@ -1476,7 +1552,12 @@ function providerFromBody(id: string, body?: Record<string, unknown>, existingLa
     id,
     name: String(body?.name ?? ''),
     slug: typeof body?.slug === 'string' ? body.slug : 'default',
-    api_backend: body?.api_backend === 'chat_completions' ? 'chat_completions' : 'messages',
+    api_backend:
+      body?.api_backend === 'responses'
+        ? 'responses'
+        : body?.api_backend === 'chat_completions'
+          ? 'chat_completions'
+          : 'messages',
     base_url: String(body?.base_url ?? ''),
     has_api_key: Boolean(apiKey || existingLast4),
     api_key_last4: apiKey ? apiKey.slice(-4) : existingLast4,

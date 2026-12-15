@@ -9,22 +9,11 @@
       "models": [
         {
           "id": "deepseek-flash",
-          "name": "DeepSeek V4.1 Flash",
-          "context_window": 1000000,
-          "max_output_tokens": 384000,
-          "input_modalities": [
-            "text",
-            "image"
-          ]
+          "name": "DeepSeek V4.1 Flash"
         },
         {
           "id": "deepseek-v4-pro",
-          "name": "DeepSeek V4 Pro",
-          "context_window": 1000000,
-          "max_output_tokens": 384000,
-          "input_modalities": [
-            "text"
-          ]
+          "name": "DeepSeek V4 Pro"
         }
       ],
       "order": 10
@@ -37,23 +26,11 @@
       "models": [
         {
           "id": "kimi-for-coding",
-          "name": "kimi-for-coding",
-          "context_window": 1048576,
-          "max_output_tokens": 32768,
-          "input_modalities": [
-            "text",
-            "image"
-          ]
+          "name": "kimi-for-coding"
         },
         {
           "id": "kimi-for-coding-highspeed",
-          "name": "Kimi For Coding HighSpeed",
-          "context_window": 262144,
-          "max_output_tokens": 32768,
-          "input_modalities": [
-            "text",
-            "image"
-          ]
+          "name": "Kimi For Coding HighSpeed"
         }
       ],
       "order": 20
@@ -66,22 +43,11 @@
       "models": [
         {
           "id": "glm-5.3-flash",
-          "name": "GLM-5.3-Flash",
-          "context_window": 1000000,
-          "max_output_tokens": 131072,
-          "input_modalities": [
-            "text",
-            "image"
-          ]
+          "name": "GLM-5.3-Flash"
         },
         {
           "id": "glm-5.3",
-          "name": "GLM-5.3",
-          "context_window": 1000000,
-          "max_output_tokens": 131072,
-          "input_modalities": [
-            "text"
-          ]
+          "name": "GLM-5.3"
         }
       ],
       "order": 30
@@ -94,31 +60,15 @@
       "models": [
         {
           "id": "MiniMax-M3",
-          "name": "MiniMax-M3",
-          "context_window": 1000000,
-          "max_output_tokens": 512000,
-          "input_modalities": [
-            "text",
-            "image"
-          ]
+          "name": "MiniMax-M3"
         },
         {
           "id": "MiniMax-M2.7",
-          "name": "MiniMax-M2.7",
-          "context_window": 204800,
-          "max_output_tokens": 131072,
-          "input_modalities": [
-            "text"
-          ]
+          "name": "MiniMax-M2.7"
         },
         {
           "id": "MiniMax-M2.7-highspeed",
-          "name": "MiniMax-M2.7-highspeed",
-          "context_window": 204800,
-          "max_output_tokens": 131072,
-          "input_modalities": [
-            "text"
-          ]
+          "name": "MiniMax-M2.7-highspeed"
         }
       ],
       "order": 40
@@ -131,31 +81,15 @@
       "models": [
         {
           "id": "MiniMax-M3",
-          "name": "MiniMax-M3",
-          "context_window": 1000000,
-          "max_output_tokens": 512000,
-          "input_modalities": [
-            "text",
-            "image"
-          ]
+          "name": "MiniMax-M3"
         },
         {
           "id": "MiniMax-M2.7",
-          "name": "MiniMax-M2.7",
-          "context_window": 204800,
-          "max_output_tokens": 131072,
-          "input_modalities": [
-            "text"
-          ]
+          "name": "MiniMax-M2.7"
         },
         {
           "id": "MiniMax-M2.7-highspeed",
-          "name": "MiniMax-M2.7-highspeed",
-          "context_window": 204800,
-          "max_output_tokens": 131072,
-          "input_modalities": [
-            "text"
-          ]
+          "name": "MiniMax-M2.7-highspeed"
         }
       ],
       "order": 50

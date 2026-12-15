@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { canManageMembers } from './members';
+import { canManageMembers, canViewMembers } from './members';
+import { canViewOrganization, canViewWorkspaces } from './organization';
 
 test('unsupported and user roles cannot manage organization members', () => {
   expect(canManageMembers(undefined)).toBe(false);
@@ -42,4 +43,28 @@ test('其他组织的管理员身份不能管理当前组织成员', () => {
       'org_admin',
     ),
   ).toBe(true);
+});
+
+test('canViewMembers checks organization scope and members:view permission', () => {
+  expect(canViewMembers(undefined, 'org_a')).toBe(false);
+  expect(
+    canViewMembers({ uuid: 'acct', effectiveOrganizationUuid: 'org_a', permissions: ['members:view'] }, 'org_a'),
+  ).toBe(true);
+  expect(
+    canViewMembers({ uuid: 'acct', effectiveOrganizationUuid: 'org_a', permissions: ['members:view'] }, 'org_b'),
+  ).toBe(false);
+});
+
+test('canViewWorkspaces and canViewOrganization check organization scope and read permissions', () => {
+  const member = { uuid: 'acct', effectiveOrganizationUuid: 'org_a', permissions: ['workspaces:view', 'members:view'] };
+  expect(canViewWorkspaces(undefined, 'org_a')).toBe(false);
+  expect(canViewWorkspaces({ uuid: 'acct', effectiveOrganizationUuid: 'org_a', permissions: [] }, 'org_a')).toBe(false);
+  expect(canViewWorkspaces(member, 'org_a')).toBe(true);
+  expect(canViewWorkspaces(member, 'org_b')).toBe(false);
+  expect(canViewOrganization(undefined, 'org_a')).toBe(false);
+  expect(canViewOrganization({ uuid: 'acct', effectiveOrganizationUuid: 'org_a', permissions: [] }, 'org_a')).toBe(
+    false,
+  );
+  expect(canViewOrganization(member, 'org_a')).toBe(true);
+  expect(canViewOrganization(member, 'org_b')).toBe(false);
 });

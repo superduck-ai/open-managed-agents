@@ -214,18 +214,6 @@ describe('Dashboard i18n', () => {
     }
   });
 
-  test('directs default workspace member management to organization settings', async () => {
-    resetTestDom('https://oma.duck.ai/members');
-    const api = mockOrganizationMembersApi();
-    renderDashboardPage(<DashboardPage section="members" />);
-    expect(await screen.findByRole('heading', { name: 'Members' })).toBeTruthy();
-    expect(screen.getByRole('link', { name: 'Go to organization settings' }).getAttribute('href')).toBe(
-      '/settings/members',
-    );
-    expect(screen.queryByRole('button', { name: 'Invite' })).toBeNull();
-    expect(api.requests).toEqual([]);
-  });
-
   test('uses the shared workspace webhooks surface on the manage webhooks route', async () => {
     resetTestDom('https://oma.duck.ai/webhooks');
     setConsoleRequestContext({

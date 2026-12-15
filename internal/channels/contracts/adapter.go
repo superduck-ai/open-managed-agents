@@ -22,8 +22,11 @@ type Message struct {
 	UserID          string           `json:"user_id"`
 	Content         string           `json:"content"`
 	RawContentType  string           `json:"raw_content_type"`
+	CardContent     string           `json:"card_content,omitempty"`
+	QuoteID         string           `json:"quote_id,omitempty"`
 	RootID          string           `json:"root_id"`
 	ThreadID        string           `json:"thread_id"`
+	ThreadReplyTo   string           `json:"-"`
 	PairingProvider string           `json:"oauth_provider,omitempty"`
 	PairingCard     string           `json:"oauth_card,omitempty"`
 	PairingID       string           `json:"pairing_id,omitempty"`
@@ -120,6 +123,7 @@ type AdapterConfig struct {
 	FileMaxBytes                   int64
 	Online                         func(bool)
 	Receive                        func(context.Context, *Message) error
+	NewSession                     func(ctx context.Context, eventID, actorID string) error
 	Action                         func(context.Context, *ActionEvent) error
 	Prepare                        func(context.Context, *Message, string) error
 	Busy                           func(string) bool

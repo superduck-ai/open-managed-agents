@@ -157,7 +157,7 @@ func TestBrainSandboxUsesEnvironmentLifecycle(t *testing.T) {
 			failures := make([]error, 2)
 			var calls sync.WaitGroup
 			for i := range 2 {
-				calls.Go(func() { sandboxes[i], failures[i] = runners[i].EnsureSessionSandbox(ctx, code) })
+				calls.Go(func() { sandboxes[i], _, failures[i] = runners[i].EnsureSessionSandbox(ctx, code) })
 			}
 			calls.Wait()
 			if failures[0] != nil || failures[1] != nil || sandboxes[0].UUID == "" || sandboxes[0].UUID != sandboxes[1].UUID || sandboxes[0].State != "running" || creates.Load() != 1 {
@@ -186,7 +186,7 @@ func TestBrainSandboxUsesEnvironmentLifecycle(t *testing.T) {
 					}
 				}
 			}
-			_, err = runners[1].EnsureSessionSandbox(ctx, code)
+			_, _, err = runners[1].EnsureSessionSandbox(ctx, code)
 			if err != nil || creates.Load() != 1 {
 				t.Fatalf("warm reuse: %v creates=%d", err, creates.Load())
 			}
@@ -196,7 +196,7 @@ func TestBrainSandboxUsesEnvironmentLifecycle(t *testing.T) {
 			if response.StatusCode != http.StatusOK {
 				t.Fatalf("delete session: %d", response.StatusCode)
 			}
-			if _, err := runners[0].EnsureSessionSandbox(ctx, code); err == nil {
+			if _, _, err := runners[0].EnsureSessionSandbox(ctx, code); err == nil {
 				t.Fatal("deleted session provisioned sandbox")
 			}
 		})

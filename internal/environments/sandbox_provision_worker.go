@@ -259,7 +259,6 @@ func classifySandboxProvisionError(err error) (bool, string) {
 func isPermanentSandboxProvisionError(err error, msg string) bool {
 	if errors.Is(err, db.ErrNotFound) ||
 		errors.Is(err, db.ErrInvalidState) ||
-		errors.Is(err, errEnvironmentTemplateNotReady) ||
 		errors.Is(err, errGitResourcesRequireMITM) ||
 		errors.Is(err, errMemorySnapshotInvalid) {
 		return true

@@ -77,7 +77,7 @@ import {
   type PageCursor,
   type SessionApiResponse,
 } from '../types';
-import { agentDetailHref, compactEntityId, copyText, errorMessage, objectRecord } from '../utils';
+import { agentDetailHref, compactEntityId, copyText, errorMessage } from '../utils';
 import {
   agentDetailDeploymentFromSearch,
   agentDetailSessionCreatedFromSearch,
@@ -86,7 +86,6 @@ import {
   agentDetailSessionVersionFromSearch,
   agentDetailTabFromSearch,
   agentDetailVersionFromSearch,
-  agentModelName,
   agentSkillId,
   agentSkillLabel,
   agentSkillRequestedVersion,
@@ -110,6 +109,7 @@ import { hasConfiguredAgentTools } from './tools/model';
 import { listCreateAgentModels } from './create-dialog-api';
 import { CreateDialogConfigEditor } from './create-dialog-config-editor';
 import { AgentConfigRenderedEditor } from './create-dialog-rendered';
+import { AgentModelSummary } from './model-summary';
 import { useAgentEditDraft } from './use-agent-edit-draft';
 import { AgentStartSessionDialog } from './AgentStartSessionDialog';
 
@@ -515,9 +515,6 @@ export function AgentConfigTab({
   const [skillDetailsById, setSkillDetailsById] = useState<Record<string, AgentSkillApiResponse>>({});
   const [skillDetailErrorsById, setSkillDetailErrorsById] = useState<Record<string, true>>({});
   const [skillDetailsLoading, setSkillDetailsLoading] = useState(false);
-  const modelRecord = objectRecord(agent.model);
-  const fastModel = modelRecord.speed === 'fast';
-
   useEffect(() => {
     const skillIds = skillIdsKey ? skillIdsKey.split('\u0000') : [];
     if (!skillIds.length) {
@@ -573,17 +570,7 @@ export function AgentConfigTab({
       </div>
 
       <AgentDetailSection title={msg('analytics.table.model', 'Model')}>
-        <div className="flex items-center gap-2 font-sans text-sm leading-6 text-foreground">
-          {agentModelName(agent.model) || '-'}
-          {fastModel ? (
-            <Badge
-              variant="secondary"
-              className="h-auto rounded-md px-2 py-0.5 text-xs font-semibold text-secondary-foreground"
-            >
-              Fast
-            </Badge>
-          ) : null}
-        </div>
+        <AgentModelSummary model={agent.model} />
       </AgentDetailSection>
 
       <AgentDetailSection title={msg('managedAgents.agents.detail.systemPrompt', 'System prompt')}>
@@ -1535,8 +1522,8 @@ export function AgentEditDialog({
   const [submitting, setSubmitting] = useState(false);
   const [mcpTunnelChannelPending, setMcpTunnelChannelPending] = useState(false);
   const modelsQuery = useQuery({
-    queryKey: ['agent-config', 'models', workspaceId],
-    queryFn: () => listCreateAgentModels(workspaceId),
+    queryKey: ['agent-config', 'models', workspaceId, orgUuid],
+    queryFn: () => listCreateAgentModels(workspaceId, orgUuid),
     retry: false,
   });
   const initialUpdate = useMemo(

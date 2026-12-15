@@ -45,6 +45,7 @@ func (h *Handler) streamDeltaEventFromCodeSessionPayload(ctx context.Context, se
 	for _, field := range []string{"id", "uuid", "created_at", "processed_at", "timestamp"} {
 		delete(payload, field)
 	}
+	stripInternalCodeSessionID(payload, codeSessionID)
 	threadID := streamDeltaOwnerThreadID(payload)
 	delete(payload, "owner_session_thread_id")
 	delete(payload, "_owner_session_thread_id")
@@ -84,6 +85,27 @@ func streamDeltaOwnerThreadID(payload map[string]any) string {
 		return firstSessionPayloadString(nested, "owner_session_thread_id", "_owner_session_thread_id", "session_thread_id", "thread_id")
 	}
 	return ""
+}
+
+func stripInternalCodeSessionID(payload map[string]any, codeSessionID string) {
+	if payload == nil {
+		return
+	}
+	if isInternalCodeSessionID(sessionPayloadString(payload, "session_id"), codeSessionID) {
+		delete(payload, "session_id")
+	}
+	if nested, ok := payload["event"].(map[string]any); ok {
+		if isInternalCodeSessionID(sessionPayloadString(nested, "session_id"), codeSessionID) {
+			delete(nested, "session_id")
+		}
+	}
+}
+
+func isInternalCodeSessionID(value, codeSessionID string) bool {
+	if value == "" {
+		return false
+	}
+	return (codeSessionID != "" && value == codeSessionID) || strings.HasPrefix(value, "cse_")
 }
 
 type sessionEventCopySpec struct {
@@ -130,6 +152,7 @@ func (h *Handler) sessionEventsFromCodeSessionPayload(ctx context.Context, sessi
 	}
 	createdAt = eventTime(createdAt)
 	delete(payload, "created_at")
+	stripInternalCodeSessionID(payload, codeSessionID)
 	if err := h.populateThreadCoordinationAgentNames(ctx, session, eventType, payload); err != nil {
 		return nil, err
 	}

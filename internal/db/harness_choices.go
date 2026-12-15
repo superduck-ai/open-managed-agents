@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/tracecontext"
 	"github.com/superduck-ai/yourbatis"
+	"math/big"
 )
 
 type harnessBlockingTool struct {
@@ -19,7 +20,7 @@ type harnessBlockingTool struct {
 	event SessionEvent
 }
 
-func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, tools []HarnessTool, events []SessionEvent) ([]SessionEvent, error) {
+func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, tools []HarnessTool, events []SessionEvent, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	if len(tools) == 0 {
 		return nil, ErrInvalidState
 	}
@@ -61,7 +62,7 @@ func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, sessi
 			UUID: uuid.NewString(), ExternalID: derivedStatusEventID(first.ExternalID, "session.thread_status_idle"),
 			EventType: "session.thread_status_idle", StatusThreadID: childThreadID, Payload: payload,
 			CreatedAt: first.CreatedAt, ProcessedAt: first.CreatedAt,
-		}})
+		}}, usdPerHour)
 		return batch.Events, err
 	}
 	payload, err := json.Marshal(sessionStatusPayload{StopReason: &sessionStopReason{Type: "requires_action", EventIDs: eventIDs}})
@@ -71,7 +72,7 @@ func parkHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, sessi
 	batch, err := insertSessionHistoryTx(ctx, executor, session, []SessionEvent{{
 		UUID: uuid.NewString(), ExternalID: derivedStatusEventID(first.ExternalID, "session.status_idle"),
 		EventType: "session.status_idle", Payload: payload, CreatedAt: first.CreatedAt, ProcessedAt: first.CreatedAt,
-	}})
+	}}, usdPerHour)
 	return batch.Events, err
 }
 

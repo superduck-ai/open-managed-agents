@@ -333,7 +333,11 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
             : currentSession,
         );
       }
-      if (type === 'session.thread_created' || type === 'session.status_idle') {
+      if (
+        type === 'session.thread_created' ||
+        type.startsWith('session.thread_status_') ||
+        type === 'session.status_idle'
+      ) {
         refreshSessionThreads();
       }
       if (sessionIsToolResultEvent(event)) {
@@ -437,6 +441,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     sessionId: session?.id ?? null,
     workspaceId: activeWorkspaceId,
     threads,
+    selectedThreadId: activeLane,
     includeArchivedThreads: showArchivedLanes,
     live: sessionShouldStreamEvents(session),
     onPrimaryEvent: handlePrimaryStreamEvent,

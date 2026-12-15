@@ -69,7 +69,7 @@ func (d *DB) SaveGeneratedSessionTitle(ctx context.Context, session Session, tit
 		if err != nil {
 			return err
 		}
-		write, err := insertSessionEventTx(ctx, executor, &current, primary.thread(), event)
+		write, err := insertSessionEventTx(ctx, executor, &current, primary.thread(), event, d.RuntimeUSDPerHour())
 		stored, saved = write.Event, write.Inserted
 		return err
 	})

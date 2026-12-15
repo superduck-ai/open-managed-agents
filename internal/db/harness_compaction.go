@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/yourbatis"
+	"math/big"
 )
 
 func (r harnessTurnRow) canAutoCompact() bool {
@@ -155,7 +156,7 @@ func startHarnessCompactionTx(ctx context.Context, mapper CloudHarnessMapper, pa
 	return mapper.RevokeModelLease(ctx, params.Lease)
 }
 
-func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent, completion *HarnessModelCompletion) ([]SessionEvent, error) {
+func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent, completion *HarnessModelCompletion, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	mapper := NewCloudHarnessMapper(executor)
 	decision, err := reduceHarnessTurn(row.turnState(true), harness.CompactionOutcomeEvent{
 		Succeeded:   phase == HarnessModelEnd,
@@ -173,7 +174,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 			}
 			return stored, mapper.RevokeModelLease(ctx, lease)
 		case harness.TurnActionCompleteSubagent:
-			extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, phase, nil)
+			extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, phase, nil, usdPerHour)
 			return append(stored, extra...), err
 		default:
 			if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: string(decision.NextPhase)})); err != nil {
@@ -182,7 +183,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 			if err := mapper.RevokeModelLease(ctx, lease); err != nil {
 				return nil, err
 			}
-			settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, time.Time{})
+			settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, time.Time{}, usdPerHour)
 			return append(stored, settled...), err
 		}
 	}
@@ -210,7 +211,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 	if err := saveHarnessState(ctx, NewHarnessStateMapper(executor), key, state); err != nil {
 		return nil, err
 	}
-	compacted, err := insertHarnessCompactedEventTx(ctx, executor, session, lease.Ref, row, time.Now().UTC())
+	compacted, err := insertHarnessCompactedEventTx(ctx, executor, session, lease.Ref, row, time.Now().UTC(), usdPerHour)
 	if err != nil {
 		return nil, err
 	}
@@ -226,7 +227,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 		return stored, mapper.RevokeModelLease(ctx, lease)
 	case harness.TurnActionCompleteSubagent:
 		report := &HarnessModelCompletion{Message: harness.AssistantMessage{Text: row.CompactionReport}}
-		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, HarnessModelEnd, report)
+		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, HarnessModelEnd, report, usdPerHour)
 		return append(stored, extra...), err
 	default:
 		if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: string(decision.NextPhase)})); err != nil {
@@ -235,12 +236,12 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 		if err := mapper.RevokeModelLease(ctx, lease); err != nil {
 			return nil, err
 		}
-		settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, time.Time{})
+		settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, time.Time{}, usdPerHour)
 		return append(stored, settled...), err
 	}
 }
 
-func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Executor, session Session, ref HarnessTurnRef, row harnessTurnRow, at time.Time) ([]SessionEvent, error) {
+func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Executor, session Session, ref HarnessTurnRef, row harnessTurnRow, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	threadID, err := harnessCompactedThreadExternalID(ctx, executor, session, ref, row)
 	if err != nil {
 		return nil, err
@@ -267,7 +268,7 @@ func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Execu
 		Payload:          data,
 		CreatedAt:        at,
 		ProcessedAt:      at,
-	}})
+	}}, usdPerHour)
 	return batch.Events, err
 }
 

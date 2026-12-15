@@ -419,6 +419,9 @@ func writeIngressResponse(w http.ResponseWriter, response TunnelResponse, oauthM
 
 func writeIngressHeaders(destination, source http.Header, oauthMetadataURL string) {
 	for name, values := range source {
+		if strings.EqualFold(name, OAuthRequiredHeader) {
+			continue
+		}
 		for _, value := range values {
 			if strings.EqualFold(name, "WWW-Authenticate") {
 				value = rewriteResourceMetadata(value, oauthMetadataURL)

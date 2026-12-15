@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net"
 	"net/mail"
 	"net/url"
@@ -44,6 +45,7 @@ func Load() (Config, error) {
 	cfg.E2B.APIURL = strings.TrimSpace(cfg.E2B.APIURL)
 	cfg.E2B.SandboxURL = strings.TrimSpace(cfg.E2B.SandboxURL)
 	cfg.E2B.Template = strings.TrimSpace(cfg.E2B.Template)
+	cfg.RuntimeCost.USDPerHour = strings.TrimSpace(cfg.RuntimeCost.USDPerHour)
 
 	cfg.Telemetry.OTLP.BaseURL = strings.TrimSpace(cfg.Telemetry.OTLP.BaseURL)
 	cfg.Telemetry.OTLP.Organization = strings.TrimSpace(cfg.Telemetry.OTLP.Organization)
@@ -142,6 +144,9 @@ func validate(cfg Config) error {
 	if err := validatePositiveValues(cfg); err != nil {
 		return err
 	}
+	if err := validatePricing(cfg.Pricing); err != nil {
+		return err
+	}
 	if err := ValidateTranscriptArchive(cfg.TranscriptArchive); err != nil {
 		return err
 	}
@@ -176,6 +181,17 @@ func validate(cfg Config) error {
 		return err
 	}
 	return validateCodeSessionUpstreamProxyMITMConfig(cfg.CodeSession)
+}
+
+func (cfg RuntimeCostConfig) HourlyUSD() (*big.Rat, error) {
+	if cfg.USDPerHour == "" {
+		return nil, nil
+	}
+	rate, ok := new(big.Rat).SetString(cfg.USDPerHour)
+	if !ok || rate.Sign() <= 0 {
+		return nil, errors.New("runtime_cost.usd_per_hour must be a positive decimal")
+	}
+	return rate, nil
 }
 
 func validateNATSStreams(cfg NATSConfig) error {
@@ -571,6 +587,9 @@ func validatePositiveValues(cfg Config) error {
 	}
 	if cfg.Tunnel.CommandStream.MaxMsgs != -1 && cfg.Tunnel.CommandStream.MaxMsgs <= 0 {
 		return errors.New("tunnel.command_stream.max_msgs must be -1 or greater than zero")
+	}
+	if _, err := cfg.RuntimeCost.HourlyUSD(); err != nil {
+		return err
 	}
 	return nil
 }

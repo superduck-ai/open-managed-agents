@@ -1,7 +1,21 @@
-import { describe, expect, test } from 'bun:test';
-import { chooseWorkspace, fallbackOrganization, isBusinessQuery, scopedAccount, scopePermissions } from './scope';
+import { afterEach, describe, expect, test } from 'bun:test';
+import { resetTestDom } from '../../test/setup';
+import {
+  chooseWorkspace,
+  fallbackOrganization,
+  isBusinessQuery,
+  readPreference,
+  savePreference,
+  scopedAccount,
+  scopePermissions,
+} from './scope';
 import { canManageMembers } from '../permissions/members';
 import type { AuthAccount } from '../auth/api';
+
+afterEach(() => {
+  window.sessionStorage.clear();
+  window.localStorage.clear();
+});
 
 const account: AuthAccount = {
   uuid: 'account',
@@ -98,4 +112,51 @@ test('普通成员使用工作区目录的当前有效角色而不是 Default bo
   );
   expect(scoped?.permissions).toContain('workspace:members:manage');
   expect(scoped?.permissions).not.toContain('members:manage');
+});
+
+describe('组织与工作区偏好持久化', () => {
+  test('保存组织偏好同时写入 sessionStorage 与 localStorage，重开浏览器可从 localStorage 恢复', () => {
+    resetTestDom('https://oma.duck.ai/');
+    savePreference('account', 'org-b', 'ws-b');
+    expect(window.sessionStorage.getItem('oma.organization.account')).toBe('org-b');
+    expect(window.localStorage.getItem('oma.organization.account')).toBe('org-b');
+    expect(window.localStorage.getItem('oma.workspace.account.org-b')).toBe('ws-b');
+    window.sessionStorage.clear();
+    expect(readPreference('account')).toBe('org-b');
+    expect(readPreference('account', 'org-b')).toBe('ws-b');
+  });
+
+  test('当前标签页已有 sessionStorage 组织时优先保留，不被 localStorage 覆盖', () => {
+    resetTestDom('https://oma.duck.ai/');
+    window.sessionStorage.setItem('oma.organization.account', 'org-tab-1');
+    window.localStorage.setItem('oma.organization.account', 'org-tab-2');
+    expect(readPreference('account')).toBe('org-tab-1');
+  });
+
+  test('storage 属性 getter 抛出 SecurityError 时安全回退不崩溃', () => {
+    resetTestDom('https://oma.duck.ai/');
+    window.localStorage.setItem('oma.organization.account', 'org-persisted');
+    const sessionDescriptor = Object.getOwnPropertyDescriptor(window, 'sessionStorage');
+    const localDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    try {
+      Object.defineProperty(window, 'sessionStorage', {
+        configurable: true,
+        get() {
+          throw new DOMException('Blocked', 'SecurityError');
+        },
+      });
+      expect(readPreference('account')).toBe('org-persisted');
+      Object.defineProperty(window, 'localStorage', {
+        configurable: true,
+        get() {
+          throw new DOMException('Blocked', 'SecurityError');
+        },
+      });
+      expect(readPreference('account')).toBe('');
+      expect(readPreference('account', 'org-persisted')).toBe('');
+    } finally {
+      if (sessionDescriptor) Object.defineProperty(window, 'sessionStorage', sessionDescriptor);
+      if (localDescriptor) Object.defineProperty(window, 'localStorage', localDescriptor);
+    }
+  });
 });

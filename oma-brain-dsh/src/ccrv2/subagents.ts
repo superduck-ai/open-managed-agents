@@ -16,7 +16,9 @@ export function runtimeSubagentConfig(config?: CcrSubagentConfig): SubagentConfi
   if (!config) return undefined;
   return {
     inlineAgents: config.inlineAgents,
-    agents: config.agents?.map(({ name, description, systemPrompt, model, tools }) => ({ name, description, systemPrompt, model, tools })),
+    agents: config.agents?.map(({ name, description, systemPrompt, model, tools, effort }) => ({
+      name, description, systemPrompt, model, tools, ...(effort ? { effort } : {}),
+    })),
   };
 }
 
@@ -69,6 +71,7 @@ export class CcrSubagentBridge implements SubagentBridge {
         id, name: dshConfig.name ?? descriptor.label,
         inline: dshConfig.inline ?? descriptor.provider === "oma-dsh-inline",
         systemPrompt: dshConfig.systemPrompt, model: dshConfig.model ?? descriptor.agentModel ?? this.session.config.model,
+        ...(dshConfig.effort ? { effort: dshConfig.effort } : {}),
         tools: dshConfig.tools,
         status: state.archived || state.status === "terminated" ? "terminated" : state.status === "idle" && !interrupted ? "idle" : "running",
       });

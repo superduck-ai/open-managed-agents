@@ -3,6 +3,7 @@ import { resetTestDom } from '../../../test/setup';
 import type { Channel, ChannelResource } from './api';
 import type { WizardValue } from './ChannelWizardForm';
 import { resourceFormValues } from '../resources/git-resource';
+import type { Locale } from '../../../shared/i18n';
 
 const { render, screen, fireEvent, cleanup, waitFor, within } = await import('@testing-library/react');
 const { QueryClient, QueryClientProvider } = await import('@tanstack/react-query');
@@ -39,11 +40,12 @@ function mount(
   saved: Channel | null = null,
   value = initialValue,
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  locale: Locale = 'zh-CN',
 ) {
   const navigated = mock(() => undefined);
   render(
     <QueryClientProvider client={client}>
-      <I18nProvider initialLocale="zh-CN">
+      <I18nProvider initialLocale={locale}>
         <ChannelWizardFormPage
           mode={saved ? 'edit' : 'create'}
           workspaceId="workspace-test"
@@ -145,6 +147,10 @@ test('第一步独立完成授权，第三步选择目标后才能保存正式�
   expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: '下一步' }));
   expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull();
+  const directReply = screen.getByRole('combobox', { name: '单聊 回复方式' });
+  expect(directReply.textContent).toContain('主会话回复');
+  fireEvent.click(directReply);
+  fireEvent.click(await screen.findByRole('option', { name: '话题回复' }));
   fireEvent.click(screen.getByRole('button', { name: '下一步' }));
   expect(screen.getByRole('button', { name: '保存配置' }).hasAttribute('disabled')).toBe(true);
   await selectTargets();
@@ -163,6 +169,8 @@ test('第一步独立完成授权，第三步选择目标后才能保存正式�
       authorization_id: 'authorization-test',
       environment_id: 'env-test',
       mode: 'open',
+      direct_reply_in_thread: true,
+      reply_in_thread: true,
       memory_store_id: 'mem-test',
       vault_ids: ['vault-test'],
     }),
@@ -183,7 +191,14 @@ test('手动凭据在第一步输入，扫码入口不打开新窗口', async ()
   fireEvent.click(credentials);
   expect(credentials.getAttribute('aria-checked')).toBe('true');
   expect(authorization.getAttribute('aria-checked')).toBe('false');
+  const emptyDraft = screen.getByRole('checkbox', { name: '此应用尚无版本，且未配置过机器人菜单' });
+  fireEvent.click(emptyDraft);
+  expect(emptyDraft.getAttribute('aria-checked')).toBe('false');
+  fireEvent.change(screen.getByPlaceholderText('应用密钥'), { target: { value: 'test-secret' } });
+  fireEvent.click(emptyDraft);
+  await waitFor(() => expect(emptyDraft.getAttribute('aria-checked')).toBe('true'));
   fireEvent.change(screen.getByPlaceholderText('应用 ID'), { target: { value: 'cli_manual' } });
+  expect(emptyDraft.getAttribute('aria-checked')).toBe('false');
   fireEvent.change(screen.getByPlaceholderText('应用密钥'), { target: { value: 'manual-secret' } });
   expect(screen.getByRole('button', { name: '下一步' }).hasAttribute('disabled')).toBe(false);
   expect(screen.queryByRole('button', { name: '保存配置' })).toBeNull();
@@ -205,6 +220,7 @@ test('已有未绑定渠道在短暂断网后继续同步完整绑定状态', as
   let attempts = 0;
   globalThis.fetch = (async (input) => {
     const url = String(input).split('?')[0];
+    if (url.endsWith('/qr')) return Response.json({ status: 'bound', url: '', expires_at: '' });
     if (url.endsWith('/channels')) {
       attempts += 1;
       if (attempts === 1) throw new TypeError('暂时断网');
@@ -219,6 +235,47 @@ test('已有未绑定渠道在短暂断网后继续同步完整绑定状态', as
   expect(screen.queryByRole('alert')).toBeNull();
   fireEvent.click(screen.getByRole('radio', { name: '手动输入' }));
   expect(screen.getByDisplayValue('cli_resumed')).toBeTruthy();
+});
+
+test('旧渠道绑定后等待菜单配置完成，再按英文界面提示重试', async () => {
+  resetTestDom('/');
+  const { toast } = await import('../../../shared/ui/sonner');
+  const notice = spyOn(toast, 'message').mockReturnValue('notice');
+  let tick: (() => void) | undefined;
+  spyOn(window, 'setInterval').mockImplementation((callback) => {
+    tick = callback as () => void;
+    return 1;
+  });
+  spyOn(window, 'clearInterval').mockImplementation(() => undefined);
+  let pending = true;
+  let polls = 0;
+  globalThis.fetch = (async (input) => {
+    const url = String(input).split('?')[0];
+    if (url.endsWith('/channels'))
+      return Response.json({ data: [{ ...channel, binding_status: 'bound', app_id: 'cli_test' }] });
+    if (url.endsWith('/qr')) {
+      polls++;
+      return Response.json(
+        pending
+          ? { status: 'pending', url: authorizationUrl }
+          : {
+              status: 'bound',
+              menu_setup_message: '渠道已绑定。飞书保存机器人菜单失败（99991672），请检查应用管理权限和版本状态',
+            },
+      );
+    }
+    return Response.json(targets(url));
+  }) as typeof fetch;
+  mount(channel, { ...initialValue, agentId: 'agent-test', environmentId: 'env-test' }, undefined, 'en');
+  await waitFor(() => expect(polls).toBeGreaterThan(0));
+  expect(notice).not.toHaveBeenCalled();
+  pending = false;
+  tick!();
+  await waitFor(() =>
+    expect(notice).toHaveBeenCalledWith(
+      'Channel bound. Feishu menu setup failed (code 99991672). Check the app management permissions and version status, then save the credentials again.',
+    ),
+  );
 });
 
 test('编辑回显默认资源，并可分别切回不挂载后保存', async () => {
@@ -584,6 +641,38 @@ test('渠道保存失败时只发送一份含环境的请求，不先修改环�
   expect(posts[0].path).not.toContain('/settings');
   expect(posts[0].body.environment_id).toBe('env-new');
   expect(navigated).not.toHaveBeenCalled();
+});
+
+test.each([
+  {
+    locale: 'zh-CN',
+    saveLabel: '保存配置',
+    expected: '该应用已绑定到其他渠道，请换一个应用。',
+  },
+  {
+    locale: 'en',
+    saveLabel: 'Save configuration',
+    expected: 'This app is already bound to another channel. Use a different app.',
+  },
+] as const)('渠道绑定冲突使用界面语言 $locale', async ({ locale, saveLabel, expected }) => {
+  resetTestDom('/');
+  globalThis.fetch = (async (input, init) => {
+    if (init?.method === 'POST') {
+      return Response.json(
+        { error: { type: 'conflict_error', code: 'channel_app_already_bound', message: '服务端冲突文案' } },
+        { status: 409 },
+      );
+    }
+    return Response.json(targets(String(input)));
+  }) as typeof fetch;
+  mount(
+    { ...channel, binding_status: 'bound', app_id: 'cli_test' },
+    { ...initialValue, app_id: 'cli_test', agentId: 'agent-test', environmentId: 'env-test' },
+    undefined,
+    locale,
+  );
+  fireEvent.click(screen.getByRole('button', { name: saveLabel }));
+  expect((await screen.findByRole('alert')).textContent).toBe(expected);
 });
 
 test('多Vault编辑完整回显，取消其中一项后只提交剩余列表', async () => {

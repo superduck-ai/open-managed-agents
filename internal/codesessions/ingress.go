@@ -589,10 +589,11 @@ func (h *Handler) renewSandboxTimeout(ctx context.Context, sandbox db.Environmen
 	if sandbox.ProviderSandboxID == nil || strings.TrimSpace(*sandbox.ProviderSandboxID) == "" {
 		return errors.New("active sandbox is missing provider sandbox id")
 	}
+	renewedAt := time.Now()
 	if err := h.sandboxTimeoutExtender.SetTimeout(ctx, *sandbox.ProviderSandboxID, h.cfg.E2B.SandboxTimeout); err != nil {
 		return fmt.Errorf("set provider sandbox timeout: %w", err)
 	}
-	h.sandboxRenewals.record(*sandbox.ProviderSandboxID, time.Now(), sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
+	h.sandboxRenewals.record(*sandbox.ProviderSandboxID, renewedAt, sandboxRenewalWindow(h.cfg.E2B.SandboxTimeout))
 	return nil
 }
 
@@ -725,6 +726,7 @@ func (h *Handler) handleSessionContext(w http.ResponseWriter, r *http.Request) {
 		CodeSessionID:       record.ExternalID,
 		SessionIngressToken: auth.ExtractAPIKey(r),
 		APIBaseURL:          h.cfg.CodeSession.SandboxAPIBaseURL,
+		InteractiveOAuth:    h.service.allowsToolOAuth(r.Context(), record),
 	}, h.cfg, h.service.builtinTools())
 	if err != nil {
 		h.errorAdapter.Write(w, r, sessionMCPConfigFailure(err))
@@ -746,6 +748,12 @@ func (h *Handler) handleSessionContext(w http.ResponseWriter, r *http.Request) {
 		}
 		sessionContext["models"] = models
 	}
+	billingContext, err := h.service.billingContext(r.Context(), record)
+	if err != nil {
+		h.errorAdapter.Write(w, r, sessionBillingContextFailure(err))
+		return
+	}
+	sessionContext["billing"] = billingContext
 	w.Header().Set("Cache-Control", "no-store")
 	httpapi.WriteJSON(w, http.StatusOK, map[string]any{
 		"session_context": sessionContext,
@@ -775,7 +783,7 @@ func sessionContextFromCodeSession(record db.CodeSession, identity MCPRuntimeIde
 		}
 	}
 	config := codeSessionConfig(record.Metadata)
-	return map[string]any{
+	sessionContext := map[string]any{
 		"cwd":                      record.WorkDir,
 		"system_prompt":            stringField(config, "system_prompt"),
 		"runtime_skills":           config["runtime_skills"],
@@ -788,7 +796,11 @@ func sessionContextFromCodeSession(record db.CodeSession, identity MCPRuntimeIde
 		"memory_catalog_prompt":    stringField(config, "memory_catalog_prompt"),
 		"model":                    firstNonEmpty(record.Model, stringField(config, "model")),
 		"mcp_config":               mcpConfig,
-	}, nil
+	}
+	if effort := stringField(config, "model_effort"); effort != "" {
+		sessionContext["model_effort"] = effort
+	}
+	return sessionContext, nil
 }
 
 func (h *Handler) codeSessionWorkerState(record db.CodeSession, r *http.Request, epoch int64) map[string]any {

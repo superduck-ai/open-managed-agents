@@ -1,6 +1,6 @@
 import { consoleApi } from '../../shared/api/client';
 
-export type APIBackend = 'messages' | 'chat_completions';
+export type APIBackend = 'messages' | 'chat_completions' | 'responses';
 
 export type ImageInput = {
   max_images?: number;
@@ -11,13 +11,19 @@ export type ImageInput = {
   tokens_per_megapixel?: number;
 };
 
+export type InputModality = 'text' | 'image';
+
 export type LLMModel = {
   image_input?: ImageInput;
   name?: string;
   id: string;
   context_window?: number;
   max_output_tokens?: number;
-  input_modalities?: ('text' | 'image')[];
+  input_modalities?: InputModality[];
+};
+
+export type ModelCapability = Pick<LLMModel, 'id' | 'context_window' | 'max_output_tokens' | 'input_modalities'> & {
+  efforts?: Partial<Record<APIBackend, Array<'low' | 'medium' | 'high' | 'xhigh' | 'max'>>>;
 };
 
 export type LLMProvider = {
@@ -119,3 +125,9 @@ export function listProviderPresets(orgUuid: string) {
 export type ProviderPresetCatalog = {
   providers: LLMProviderPreset[];
 };
+
+export function listModelCapabilities(orgUuid: string) {
+  return consoleApi<{ models: ModelCapability[] }>(
+    `/api/console/organizations/${encodeURIComponent(orgUuid)}/llm_model_capabilities`,
+  );
+}

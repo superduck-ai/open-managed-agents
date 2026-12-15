@@ -23,7 +23,9 @@ flowchart LR
 可选字段的代码默认值 < config/config.yaml
 ```
 
-未设置 `CONFIG_FILE` 时，`config.Load` 从当前目录向上查找 `config/config.yaml`，最多查找到 `go.mod` 所在目录。设置 `CONFIG_FILE` 后只读取指定文件；未找到配置文件、路径不存在、不是普通文件或内容无效时都拒绝启动。
+未设置 `CONFIG_FILE` 时，`config.Load` 从当前目录向上查找 `config/config.yaml`，最多查找到 `go.mod` 所在目录。设置 `CONFIG_FILE` 后以指定文件作为主配置；未找到主配置文件、路径不存在、不是普通文件或内容无效时都拒绝启动。
+
+HTTP 服务组装时默认读取主配置目录下的 `optional/optional.yaml`，目前支持 `pricing.response_costs`。`optional_config_file` 可覆盖默认路径，相对路径以主配置目录为基准。默认文件缺失时直接使用默认行为；显式文件缺失、文件不可读或校验失败时记录警告后使用默认行为。可选文件使用单独的配置结构，不参与主配置合并。部署示例见[供应商实际费用](session-budget.md#供应商实际费用)。
 
 `env`、`server.addr`、`database.url`、`redis.url`、`nats.url`、`storage.type` 以及 S3 endpoint、bucket、region 和静态凭证属于部署必填项，不提供代码默认值。Batch、Webhook、Environment Runner、NATS 连接/排空超时和容量限制等运行策略继续使用稳定代码默认值，因此正常启动无需在最小 YAML 中逐项配置。
 
@@ -137,6 +139,7 @@ Docker Compose 同样只挂载一份完整 YAML，不再通过 `.env` 插值业�
 - `environment_runner.claude_path`
 - `code_session.jwt_signing_private_key_file`
 - `code_session.upstream_proxy_ca_key_file`
+- `optional_config_file`
 
 这些字段支持 `${VAR}`、`$VAR` 和 `~/` 展开。引用不存在的路径展开变量会拒绝启动，避免把错误路径静默解析为空。相对路径（包括代码默认路径）以必需的 YAML 文件所在目录为基准。
 
@@ -171,7 +174,7 @@ HTTPS。它用于生成 canonical Tunnel MCP URL 和 RFC 9728 metadata URL，也
 内识别“这个 Agent Snapshot URL 属于本进程 Tunnel”。它不能用 `server.addr` 推导，也不能用只在 sandbox
 内部可见的 `code_session.sandbox_api_base_url` 代替。
 
-Cloud Session 的固定 Filestore 挂载也使用 `code_session.sandbox_api_base_url` 作为 rclone `service_url`，因此启用 Environment Runner 时该地址必须同时能从 E2B Sandbox 访问 Filestore HTTP 路由。Runner 通过 E2B Files API 每 `200ms` 探测 `/tmp/rclone-mounts/ready`，最长 `20s`；这两个值是运行时合同，不提供 YAML 配置。
+Cloud Session 的固定 Filestore 挂载也使用 `code_session.sandbox_api_base_url` 作为 rclone `service_url`，因此启用 Environment Runner 时该地址必须同时能从 E2B Sandbox 访问 Filestore HTTP 路由。Runner 通过 E2B Files API 每 `50ms` 探测 `/tmp/rclone-mounts/ready`，最长 `20s`；这两个值是运行时合同，不提供 YAML 配置。
 
 `rclone-filestore` 的路径不是配置项。E2B 镜像合同固定要求可执行文件位于 `/opt/rclone/rclone-filestore`；缺失或不可执行会使该次 Sandbox 启动失败。五个 source、destination、cache、权限、ready/config/state 路径同样属于版本化运行时合同，不能通过租户数据、Session resource 或 YAML 改写。第五个 source 固定为 Filestore `/skills`，以只读方式直接挂载到 `/root/.claude/skills`；destination 由 `rclone-filestore multimount` 内部创建，Runner 不执行独立准备命令。
 

@@ -18,11 +18,35 @@ export function ProtectedConsoleLayout() {
   const location = useLocation();
   const navigate = useNavigate();
   const redirecting = useRef(false);
+  const previousOrgRef = useRef<string | undefined>(organizations?.orgUuid);
   useEffect(() => {
     if (status !== 'anonymous' || redirecting.current || location.pathname === '/login') return;
     redirecting.current = true;
     void navigate({ to: '/login', search: { returnTo: normalizeReturnTo(location.href) }, replace: true });
   }, [location.href, location.pathname, navigate, status]);
+  useEffect(() => {
+    const nextOrgUuid = organizations?.orgUuid;
+    const prevOrgUuid = previousOrgRef.current;
+    if (prevOrgUuid && nextOrgUuid && prevOrgUuid !== nextOrgUuid && location.pathname === '/settings/members') {
+      const params = new URLSearchParams(location.searchStr);
+      if (params.has('workspace')) {
+        params.delete('workspace');
+        const query = params.toString();
+        const normalizedHash = location.hash
+          ? location.hash.startsWith('#')
+            ? location.hash
+            : `#${location.hash}`
+          : '';
+        void navigate({
+          href: `${location.pathname}${query ? `?${query}` : ''}${normalizedHash}`,
+          replace: true,
+        });
+      }
+    }
+    if (nextOrgUuid) {
+      previousOrgRef.current = nextOrgUuid;
+    }
+  }, [location.hash, location.pathname, location.searchStr, navigate, organizations?.orgUuid]);
 
   if (status === 'loading') {
     return (

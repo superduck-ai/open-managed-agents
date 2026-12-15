@@ -1,3 +1,4 @@
+import { sessionBilling } from "./billing.ts";
 import type { Context } from "@deepseek-ai/cordis";
 import { OmaApi } from "./api.ts";
 import { externalMcpFetch } from "./external-mcp/proxy.ts";
@@ -7,7 +8,7 @@ import type { CcrSession } from "./ccrv2/index.ts";
 import { childSystemPrompt, rootSystemPrompt } from "./prompt/assemble.ts";
 import * as LlmAiSdk from "./llm-ai-sdk/index.ts";
 import { omaModelOptions } from "./model.ts";
-import { configureOmaModel } from "./model-configs.ts";
+import { configureOmaModel, reasoningEffortFor } from "./model-configs.ts";
 import { SandboxCalls } from "./oma-sandbox/client.ts";
 import { recoverSandboxCalls } from "./oma-sandbox/recovery.ts";
 import { WebClient } from "./web-tools/client.ts";
@@ -32,6 +33,15 @@ export function createOmaSession(
     ),
     configureModel: call => configureOmaModel(assignment, provider, call),
     model: assignment.launch.model,
+    modelEffort: assignment.launch.model_effort,
+    modelEfforts: (model) => assignment.launch.models?.[model]?.efforts,
+    retainModelEffort: (model, effort) => {
+      const current = assignment.launch.models?.[model];
+      if (!current) return;
+      const efforts = current.efforts ?? [];
+      if (!efforts.includes(effort)) current.efforts = [...efforts, effort];
+    },
+    reasoningEffort: reasoningEffortFor(assignment.launch.model_effort, assignment.launch.models?.[assignment.launch.model]?.efforts),
     workDir: assignment.launch.work_dir,
     tools: assignment.launch.tools,
     externalMcpConfig: assignment.external_mcp_config,
@@ -50,6 +60,8 @@ export function createOmaSession(
         assignment.ingress_token, "GET", undefined, threadId ? { "X-OMA-Session-Thread-ID": threadId } : undefined, signal);
       const models = response.session_context?.models;
       validateModels(models);
+      const billing = sessionBilling(response.session_context?.billing);
+      assignment.launch.billing = billing;
       const permissions = response.session_context?.runtime_tool_permissions;
       validateToolPermissions(permissions);
       assignment.launch.models = models;

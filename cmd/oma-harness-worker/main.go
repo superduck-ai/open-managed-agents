@@ -16,8 +16,11 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
+	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 	"github.com/superduck-ai/open-managed-agents/internal/redisclient"
 	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
@@ -140,6 +143,23 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("load web tools: %w", err)
 	}
+	prices := pricing.NewStore(cfg.Pricing, logger.With("component", "pricing"))
+	if err := prices.Reload(); err != nil {
+		logger.WarnContext(ctx, "load model prices failed", "error", err)
+	}
+	defer prices.Start(ctx)()
+	capabilities, err := modelcaps.NewStore(cfg.LLMModelCapabilitiesFile, logger.With("component", "model_capabilities"))
+	if err != nil {
+		return err
+	}
+	calculator := llmproviders.BillingCalculator(func(ctx context.Context, org, workspace string) (llmproviders.Catalog, error) {
+		return llmproviders.LoadCatalog(ctx, database, org)
+	}, prices)
+	optional, err := cfg.ReadOptionalConfig()
+	if err != nil {
+		return err
+	}
+	calculator.ResponseCosts = optional.Pricing.ResponseCosts
 	spanSink := agentspans.NewSink(cfg.Observability, traceExporter, resolveWorkspaceExternalID(database), logger.With("component", "agent_spans"))
 	defer spanSink.Close(context.Background())
 	worker := harnessworker.New(database, queue, logger.With("component", "harness_worker", "pid", os.Getpid())).
@@ -147,15 +167,17 @@ func run(logger *slog.Logger) error {
 		WithHistoryCache(historyCache).
 		WithAgentSpans(spanSink).
 		ConfigureDirectRuntime(harnessworker.DirectRuntimeDeps{
-			Config:          cfg,
-			Secrets:         vaultSecrets,
-			SessionEventBus: sessionEventBus,
-			Webhooks:        webhookQueue,
-			NATSConn:        connection,
-			Redis:           redisClient,
-			TunnelBroker:    tunnelBroker,
-			TraceExporter:   traceExporter,
-			WebTools:        webToolsClient,
+			Config:            cfg,
+			Billing:           calculator,
+			ModelCapabilities: capabilities,
+			Secrets:           vaultSecrets,
+			SessionEventBus:   sessionEventBus,
+			Webhooks:          webhookQueue,
+			NATSConn:          connection,
+			Redis:             redisClient,
+			TunnelBroker:      tunnelBroker,
+			TraceExporter:     traceExporter,
+			WebTools:          webToolsClient,
 		})
 	worker.SetStatusTracker(tracker)
 	if *serve {

@@ -49,14 +49,15 @@ flowchart LR
 
 ## API backend
 
-Provider 表单使用共享 shadcn Select 选择 `messages` 或 `chat_completions`。已有配置默认为
-Messages，编辑时保留当前值；Responses 暂不展示也不接受保存。选择 Chat Completions 时显示仅支持
-Brain 模式，并显示服务端追加的 `/v1/chat/completions` 路径，Messages 显示 `/v1/messages`。
+Provider 表单使用共享 shadcn Select 选择 `messages` 或 `chat_completions`，暂不开放选择 `responses`。
+底层保留 Responses 适配；已有 Responses 配置编辑时显示并保留当前协议，不作为下拉选项提供。
+未指定协议时默认为 Messages。三个协议分别显示服务端追加的 `/v1/messages`、
+`/v1/chat/completions`、`/v1/responses` 路径。
 Base URL 仍填写 API 根地址，允许路径前缀，不重复填写 `/v1`。
 
 创建、编辑和模型预览请求均携带 `api_backend`；模型同步由后端使用已保存的 backend。
 模型增删等局部操作的完整 Provider 更新也必须保留该字段，避免将 Chat Completions 配置重置为 Messages。
-组件测试覆盖选择 backend、模型发现、创建与编辑保留，并断言 Responses 选项不可用。
+组件测试覆盖可选 backend、模型发现、创建与编辑保留，并确认 Responses 不可选、已有配置编辑保存仍保留该协议；请求地址归一化继续覆盖 Responses。
 
 ## 组织 LLM 配置
 
@@ -86,9 +87,13 @@ CRUD 使用组织集合 `/api/console/organizations/{orgUuid}/llm_providers` 和
 
 ## 模型编辑与默认值
 
-每行模型提供折叠参数区：并排的上下文窗口、最大输出 token 数，下方是文本/图片选项。默认文本且至少保留一项。两个 token 字段支持十进制 K/M（256K=256000），空值仅显示 256K/32K 的近似占位，不自动保存数值。ID 修改时参数跟随该行。
+每行模型提供折叠参数区：并排的上下文窗口、最大输出 token 数，下方是文本/图片选项，至少保留一项。两个 token 字段支持十进制 K/M（256K=256000）。ID 修改时参数跟随该行。
 
-普通 Provider 未配置时使用 DeepSeek Harness 兜底：上下文 262144、输出能力 32768、输入 text。显式模型参数覆盖兜底；调用方显式输出预算优先。`defaultMaxTokens` 只报告管理员显式配置的预算。模型发现只提供 ID 时不猜测容量或图像能力，不新增静态能力目录。
+未配置的字段按[模型能力目录](../be/model-capabilities-catalog.md)取推荐值：编辑弹窗打开时读取 `GET .../llm_model_capabilities`，按当前行的模型 ID 在本地查询，未保存的新行和修改后的 ID 同样跟随。两个容量成对解析：当前行两个容量都为空时，占位符显示目录值（未命中目录显示平台默认）；任一容量已填写时，另一个空字段的占位符显示平台默认，与运行时一致。默认占位符显示 262144 / 32768，只有能整除 1000000 或 1000 的数才缩写为 M 或 K，其余显示完整整数。占位符不写入草稿，也不随保存提交。
+
+输入类型区分「未设置」与「已选择」。条目没有 `input_modalities` 时勾选框按目录推荐值或默认文本显示，保存时不提交该字段；用户改变勾选后变为已选择并随保存提交，此时显示「使用推荐值」，点击后恢复未设置。读取目录失败时按平台默认显示，不阻止编辑。
+
+普通 Provider 未配置且目录未收录时使用 DeepSeek Harness 兜底：上下文 262144、输出能力 32768、输入 text。显式模型参数覆盖目录与兜底；调用方显式输出预算优先。`defaultMaxTokens` 只报告管理员显式配置的预算。模型发现只提供 ID，不解析上游返回的容量或图像能力。
 
 Brain 的 `session_context.models` 为派生的模型路由索引，值包含同一模型记录和 Provider 的 `api_backend`；完整 ID 按连接解析，裸 ID 仅在组织内无歧义时可用。每轮请求前替换当前 Session 的整个索引，子线程沿用父 Session，避免同名模型串用参数。删除或清空参数后下一轮恢复默认行为。模型容量声明不会扩大上游实际能力。
 
@@ -105,15 +110,15 @@ Brain 的 `session_context.models` 为派生的模型路由索引，值包含同
 
 ## 请求地址预览
 
-Provider 表单在 Base URL 下用简短的“请求地址：”展示当前 URL 与协议路径的组合预览，避免说明句挤压实际路径。Messages 与 Chat Completions 的路径仍分别为 `/v1/messages` 和 `/v1/chat/completions`，输入允许基础地址、以 `/v1` 结尾的地址或完整 `/v1/messages`、`/v1/chat/completions` 请求地址；预览、保存和模型发现去除这些标准后缀后再拼接目标路径，保留 `/anthropic` 等供应商前缀。空地址显示缺省符号。后端 URL 校验和 Endpoint 同样归一化，覆盖直接 API 写入及已有完整地址配置。DeepSeek 官方 `https://api.deepseek.com/anthropic` 是有效 Messages 基础地址；模型发现仅对该官方主机的 `/anthropic` 路径使用 `https://api.deepseek.com/models`，其他网关继续在保留前缀的地址下请求 `/v1/models`。窄屏检查短路径保持连续，长 URL 在表单宽度内换行。
+Provider 表单在 Base URL 下用简短的“请求地址：”展示当前 URL 与协议路径的组合预览，避免说明句挤压实际路径。Messages 与 Chat Completions 的路径仍分别为 `/v1/messages` 和 `/v1/chat/completions`，输入允许基础地址、以 `/v1` 结尾的地址或完整 `/v1/messages`、`/v1/chat/completions`、`/v1/responses` 请求地址；预览、保存和模型发现去除这些标准后缀后再拼接目标路径，保留 `/anthropic` 等供应商前缀。空地址显示缺省符号。后端 URL 校验和 Endpoint 同样归一化，覆盖直接 API 写入及已有完整地址配置。DeepSeek 官方 `https://api.deepseek.com/anthropic` 是有效 Messages 基础地址；模型发现仅对该官方主机的 `/anthropic` 路径使用 `https://api.deepseek.com/models`，其他网关继续在保留前缀的地址下请求 `/v1/models`。窄屏检查短路径保持连续，长 URL 在表单宽度内换行。
 
 ## 供应商目录与添加入口
 
 新增连接采用方案 A：`模型供应商` / `自定义模型 API` 两个入口。供应商选择从服务端目录读取，选择后填入 ID、显示名称、地址、协议和默认模型；通常只需填写 API 密钥。自定义设置展开后可调整连接与模型参数。编辑已有连接时直接展示已保存配置。
 
-目录格式为版本 1 的 JSON：`{"version":1,"providers":[{"id":"gateway","name":"Gateway","api_backend":"chat_completions","base_url":"https://gateway.example.com","models":[]}]}`。目录供应商与已保存连接是不同对象；目录更新不修改已有连接。模型 `name` 是可选显示名称，路由、计费、复制和权限仍使用 ID。模型显示名称留空时显示模型 ID；编辑器可删除最后一行得到空列表，不提供模型行上下移动操作。供应商的 `order` 为非负安全整数，数值越小越靠前，未填写为 0，相同值保持文件中的先后顺序。内置供应商使用 10、20、30 等顺序值，公司网关可设为 0 排在最前。
+目录格式为版本 1 的 JSON：`{"version":1,"providers":[{"id":"gateway","name":"Gateway","api_backend":"chat_completions","base_url":"https://gateway.example.com","models":[]}]}`。目录供应商与已保存连接是不同对象；目录更新不修改已有连接。模板模型只提供 ID 与显示名称，能力数值由模型能力目录在运行时提供，自定义模板中的旧能力字段被接受但不下发。模型 `name` 是可选显示名称，路由、计费、复制和权限仍使用 ID。模型显示名称留空时显示模型 ID；编辑器可删除最后一行得到空列表，不提供模型行上下移动操作。供应商的 `order` 为非负安全整数，数值越小越靠前，未填写为 0，相同值保持文件中的先后顺序。内置供应商使用 10、20、30 等顺序值，公司网关可设为 0 排在最前。
 
-“获取模型列表”仅请求上游列表，随后在当前编辑弹窗的模型目录区域展开可搜索、多选的选择列表；连接字段和弹窗标题始终可见，不切换整个表单或叠加第二个弹窗。选择期间禁用保存与重复获取；取消和 Escape 收起候选列表，保留连接草稿、模型参数与展开状态，并恢复到获取模型按钮的焦点。修改连接配置或切换供应商时放弃当前候选，避免将旧连接的模型加入新配置。确认后按上游顺序追加缺少的 ID，保留已有同 ID 的名称和参数；取消候选弹窗不修改草稿。空响应不清除模型，也不猜测上下文或图像能力。
+“获取模型列表”仅请求上游列表，随后在当前编辑弹窗的模型目录区域展开可搜索、多选的选择列表；连接字段和弹窗标题始终可见，不切换整个表单或叠加第二个弹窗。选择期间禁用保存与重复获取；取消和 Escape 收起候选列表，保留连接草稿、模型参数与展开状态，并恢复到获取模型按钮的焦点。修改连接配置或切换供应商时放弃当前候选，避免将旧连接的模型加入新配置。确认后按上游顺序追加缺少的 ID，保留已有同 ID 的名称和参数；取消候选弹窗不修改草稿。空响应不清除模型；新加入的模型不带能力字段，由模型能力目录提供推荐值。
 
 供应商目录只读。控制台仅提供目录读取接口，不提供修改供应商默认模型的入口或写入 API。保存只影响当前组织的指定连接，发现和编辑的模型不会写回部署级供应商 JSON。未配置文件路径时使用内置目录。目录读取要求组织可见；目录没有凭据，也不应该放组织私有信息。
 
@@ -125,3 +130,5 @@ Provider 表单在 Base URL 下用简短的“请求地址：”展示当前 URL
 供应商未选时仅展示选择器占位，不添加重复操作说明。自定义 API 中，Provider ID 使用 `deepseek` 示例，模型 ID 使用 `kimi-k3` 占位。显示名称可选：输入框直接绑定名称草稿值，允许清空并重新输入，未填写时通过占位提示显示当前 Provider ID（编辑已有连接时同样保留已保存名称，清空后占位显示该连接 ID，不向输入框强行回填）。提交与 Console API 在名称为空或仅含空白时均使用最终 Provider ID，API 自动生成 ID 时也使用生成后的值。显示名称长度校验保留。
 
 API 地址下仅保留实际请求地址预览，去除协议路径的说明段落；完整地址归一化和 DeepSeek 模型发现行为保持不变。中英文保持相同信息密度。
+
+Responses 可用于 API 调用及 Brain 会话；Agent Builder 当前仅支持 Messages 和 Chat Completions，选择 Responses 时明确报错，不转发为其他协议。

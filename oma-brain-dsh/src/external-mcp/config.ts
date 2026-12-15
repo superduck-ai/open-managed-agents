@@ -8,6 +8,7 @@ export interface ExternalServer {
   url: URL;
   headers: Record<string, string>;
   disabledTools: Set<string>;
+  interactiveOAuth: boolean;
 }
 
 export function externalServers(config: unknown): ExternalServer[] {
@@ -54,6 +55,7 @@ export function externalServers(config: unknown): ExternalServer[] {
       type: server.type === "sse" ? "sse" : "http",
       url,
       headers,
+      interactiveOAuth: document.interactive_oauth === true,
       disabledTools: new Set(
         tools.filter((tool) => tool.enabled === false).map((tool) => tool.name),
       ),

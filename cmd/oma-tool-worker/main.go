@@ -25,6 +25,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/mcpworker"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
@@ -248,8 +249,18 @@ func buildSandboxToolRuntime(
 		logger.With("component", "sandbox_provision"),
 	)
 	codeSessionLogger := logger.With("component", "codesessions")
+	prices := pricing.NewStore(cfg.Pricing, logger.With("component", "pricing"))
+	if err := prices.Reload(); err != nil {
+		logger.WarnContext(ctx, "load model prices failed", "error", err)
+	}
+	stopPrices := prices.Start(ctx)
+	priorCleanup := cleanup
+	cleanup = func() { stopPrices(); priorCleanup() }
+	calculator := llmproviders.BillingCalculator(func(ctx context.Context, org, workspace string) (llmproviders.Catalog, error) {
+		return llmproviders.LoadCatalog(ctx, database, org)
+	}, prices)
 	codeSessionService := codesessions.NewHarnessService(database, codeSessionLogger).
-		WithBilling(database.BillingCalculator()).
+		WithBilling(calculator).
 		WithWorkerEventState(nil, objectStore).
 		WithSessionAttachments(filestoreService, cfg.Storage.MaxFileBytes).
 		WithSessionSkills(filestoreService).

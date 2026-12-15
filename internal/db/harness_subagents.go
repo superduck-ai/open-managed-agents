@@ -15,6 +15,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/tracecontext"
 	"github.com/superduck-ai/yourbatis"
+	"math/big"
 )
 
 type HarnessDelegation struct {
@@ -69,7 +70,7 @@ func (d *DB) StartHarnessSubagent(ctx context.Context, lease HarnessTurnLease, c
 			row.task(lease.Ref).UUID != tool.UUID || row.isChild() {
 			return ErrWorkerEpochMismatch
 		}
-		events, err = startHarnessSubagentTx(ctx, executor, session, lease, row, tool, delegation)
+		events, err = startHarnessSubagentTx(ctx, executor, session, lease, row, tool, delegation, d.RuntimeUSDPerHour())
 		return err
 	})
 	if err != nil {
@@ -119,7 +120,7 @@ func (d *DB) InterruptHarnessSubagent(ctx context.Context, lease HarnessTurnLeas
 		if child.ArchivedAt != nil || child.Status == "terminated" {
 			return ErrSessionInputConflict
 		}
-		events, signal, err = interruptHarnessChildTx(ctx, executor, session, primary, child, nil, false, time.Now().UTC())
+		events, signal, err = interruptHarnessChildTx(ctx, executor, session, primary, child, nil, false, time.Now().UTC(), d.RuntimeUSDPerHour())
 		return err
 	})
 	if err != nil {
@@ -128,7 +129,7 @@ func (d *DB) InterruptHarnessSubagent(ctx context.Context, lease HarnessTurnLeas
 	return events, signal, nil
 }
 
-func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, row harnessTurnRow, tool HarnessTool, delegation HarnessDelegation) ([]SessionEvent, error) {
+func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, row harnessTurnRow, tool HarnessTool, delegation HarnessDelegation, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	mapper := NewSessionThreadMapper(executor)
 	primaryRow, err := mapper.FindPrimary(ctx, session.WorkspaceUUID, session.ExternalID)
 	if err != nil {
@@ -180,7 +181,7 @@ func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, se
 	if err != nil {
 		return nil, err
 	}
-	batch, err := insertSessionHistoryTx(ctx, executor, session, events)
+	batch, err := insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)
 	return batch.Events, err
 }
 
@@ -262,7 +263,7 @@ func resolveHarnessDelegationThread(ctx context.Context, executor yourbatis.Exec
 	return child, nil
 }
 
-func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, completion *HarnessModelCompletion) ([]SessionEvent, error) {
+func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, completion *HarnessModelCompletion, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	child, err := harnessSubagentThread(ctx, executor, lease.Ref, row)
 	if err != nil || child == nil || row.ParentTurnUUID == nil || row.DelegationToolUUID == nil {
 		return nil, errors.Join(err, ErrInvalidState)
@@ -300,10 +301,10 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 		return nil, err
 	}
 	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
-	return settleParentDelegationTx(ctx, executor, mapper, session, code, primaryRow.thread(), *child, parentRef, *row.DelegationToolUUID, report, reason, failed, hitMaxTokens, true, time.Now().UTC())
+	return settleParentDelegationTx(ctx, executor, mapper, session, code, primaryRow.thread(), *child, parentRef, *row.DelegationToolUUID, report, reason, failed, hitMaxTokens, true, time.Now().UTC(), usdPerHour)
 }
 
-func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, code CodeSession, primary, child SessionThread, parentRef HarnessTurnRef, delegationToolUUID, report, reason string, failed, hitMaxTokens, wakeParent bool, at time.Time) ([]SessionEvent, error) {
+func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, code CodeSession, primary, child SessionThread, parentRef HarnessTurnRef, delegationToolUUID, report, reason string, failed, hitMaxTokens, wakeParent bool, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	parentRow, parentFound, err := mapper.Lock(ctx, parentRef)
 	if err != nil {
 		return nil, err
@@ -361,7 +362,7 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 	if err != nil {
 		return nil, err
 	}
-	batch, err := insertSessionHistoryTx(ctx, executor, session, events)
+	batch, err := insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)
 	return batch.Events, err
 }
 

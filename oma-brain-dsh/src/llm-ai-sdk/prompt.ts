@@ -7,16 +7,24 @@ import {
 } from "@deepseek-ai/dsh-llm";
 import type { AiSdkRoute } from "./route.ts";
 
+const wireEffortLevels = ["low", "medium", "high", "xhigh", "max"] as const;
+
+function isWireEffort(value: unknown): value is (typeof wireEffortLevels)[number] {
+  return typeof value === "string" && (wireEffortLevels as readonly string[]).includes(value);
+}
+
 type AssistantPart = Extract<LanguageModelV4Message, { role: "assistant" }>["content"][number];
 
 interface ReplayBlocks {
   response?: { format?: string };
-  blocks?: { signature?: string; redactedData?: string }[];
+  blocks?: SignedReasoning[];
 }
 
 interface SignedReasoning {
   signature?: string;
   redactedData?: string;
+  itemId?: string;
+  reasoningEncryptedContent?: string;
 }
 
 export async function callOptions(options: GenerateOptions, route: AiSdkRoute, attachments?: AttachmentStore): Promise<LanguageModelV4CallOptions> {
@@ -52,8 +60,23 @@ export async function callOptions(options: GenerateOptions, route: AiSdkRoute, a
     ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
     ...(options.stop?.length ? { stopSequences: options.stop } : {}),
     ...(options.signal ? { abortSignal: options.signal } : {}),
-    ...(route.providerOptions ? { providerOptions: route.providerOptions } : {}),
+    ...providerOptionsFor(options, route),
+    ...messageReasoning(options, route),
   };
+}
+
+function providerOptionsFor(options: GenerateOptions, route: AiSdkRoute): Pick<LanguageModelV4CallOptions, "providerOptions"> {
+  const effort = options.reasoningEffort;
+  if (route.replayFormat !== "oma-messages-v1" || !isWireEffort(effort)) {
+    return route.providerOptions ? { providerOptions: route.providerOptions } : {};
+  }
+  return { providerOptions: { ...route.providerOptions, anthropic: { ...route.providerOptions?.anthropic, effort } } };
+}
+
+function messageReasoning(options: GenerateOptions, route: AiSdkRoute): Pick<LanguageModelV4CallOptions, "reasoning"> {
+  const effort = options.reasoningEffort;
+  if (route.replayFormat === "oma-messages-v1" || !isWireEffort(effort)) return {};
+  return { reasoning: effort };
 }
 
 async function prompt(options: GenerateOptions, route: AiSdkRoute, versions: Map<string, RequestImageAttachment>): Promise<LanguageModelV4Prompt> {
@@ -123,6 +146,10 @@ function assistantParts(message: AssistantMessage, route: AiSdkRoute, toolNames:
 }
 
 function reasoningPart(text: string, replay: SignedReasoning, route: AiSdkRoute): AssistantPart {
+  if (route.replayFormat === "oma-responses-v1") return { type: "reasoning", text, providerOptions: { openai: {
+    ...(replay.itemId ? { itemId: replay.itemId } : {}),
+    ...(replay.reasoningEncryptedContent !== undefined ? { reasoningEncryptedContent: replay.reasoningEncryptedContent } : {}),
+  } } };
   if (!route.signedReasoning) return { type: "reasoning", text };
   if (replay.signature) return { type: "reasoning", text, providerOptions: { anthropic: { signature: replay.signature } } };
   if (replay.redactedData) return { type: "reasoning", text, providerOptions: { anthropic: { redactedData: replay.redactedData } } };

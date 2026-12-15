@@ -1,7 +1,7 @@
 import { RoleSelect } from '../../shared/permissions/RoleSelect';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertCircle, MoreVertical, Plus, Send, Trash2 } from 'lucide-react';
-import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { AlertCircle, Info, MoreVertical, Plus, Send, Trash2, UserPlus } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -26,7 +26,9 @@ import {
   DropdownMenuTrigger,
 } from '../../shared/ui/dropdown-menu';
 import { Label } from '../../shared/ui/label';
+import { Skeleton } from '../../shared/ui/skeleton';
 import { Textarea } from '../../shared/ui/textarea';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '../../shared/ui/tooltip';
 import { toast } from '../../shared/ui/sonner';
 import { useAuth } from '../../shared/auth/context';
 import { useWorkspace } from '../../shared/workspaces/context';
@@ -37,6 +39,17 @@ import { canManageMembers, canViewMembers } from '../../shared/permissions/membe
 import { roleOptions, type PlatformRole } from '../../shared/permissions/roles';
 import { OrganizationMemberList } from './OrganizationMemberList';
 import { OrganizationMemberRemoval } from './OrganizationMemberRemoval';
+import { AddWorkspaceMemberDialog } from './workspace-members/AddWorkspaceMemberDialog';
+import { changeWorkspaceMember } from './workspace-members/api';
+import {
+  nonDefaultActiveWorkspaces,
+  readWorkspaceFilterFromLocation,
+  readWorkspaceFilterFromSearch,
+  resolveWorkspaceFilter,
+  syncWorkspaceFilterInLocation,
+  workspaceFilterId,
+} from './workspace-members/memberWorkspaceFilter';
+import { WorkspaceMembersSection } from './workspace-members/WorkspaceMembersSection';
 import {
   createOrganizationInvite,
   deleteOrganizationInvite,
@@ -51,7 +64,13 @@ import {
 type OrganizationMemberRow = OrganizationMember | OrganizationInvite;
 type InviteValidationError = { type: 'invalid-email'; emails: string[] } | { type: 'too-many' };
 
-export function OrganizationMembersPage() {
+export function OrganizationMembersPage({
+  routeSearch,
+  onWorkspaceFilterChange,
+}: {
+  routeSearch?: string;
+  onWorkspaceFilterChange?: (workspaceId: string) => void;
+} = {}) {
   const { msg } = useI18n();
   const { account } = useAuth();
   const { orgUuid } = useWorkspace();
@@ -77,198 +96,249 @@ export function OrganizationMembersPage() {
     <OrganizationMembersAdminPage
       key={`${activeOrgUuid}:${canManageMembers(account, activeOrgUuid)}`}
       activeOrgUuid={activeOrgUuid}
+      routeSearch={routeSearch}
+      onWorkspaceFilterChange={onWorkspaceFilterChange}
     />
   );
 }
 
-function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string }) {
+function pendingInvitesQueryKey(orgUuid: string) {
+  return ['console', 'organization-invites', orgUuid, 'pending'] as const;
+}
+
+function OrganizationMembersAdminPage({
+  activeOrgUuid,
+  routeSearch,
+  onWorkspaceFilterChange,
+}: {
+  activeOrgUuid: string;
+  routeSearch?: string;
+  onWorkspaceFilterChange?: (workspaceId: string) => void;
+}) {
   const { msg } = useI18n();
   const { account, csrfToken, organizationAccess } = useAuth();
   const canManage = canManageMembers(account, activeOrgUuid);
-  const { activeWorkspace } = useWorkspace();
+  const { activeWorkspace, workspaces, isLoading: workspacesLoading } = useWorkspace();
   const queryClient = useQueryClient();
-  const bootstrapOrganization = account?.memberships?.find((membership) => membership.organization?.uuid)?.organization;
-  const activeOrganization =
-    organizationAccess?.organization.uuid === activeOrgUuid
-      ? organizationAccess.organization
-      : (account?.memberships?.find((membership) => membership.organization?.uuid === activeOrgUuid)?.organization ??
-        bootstrapOrganization);
+  const activeOrganization = resolveActiveOrganization(account, organizationAccess, activeOrgUuid);
+  const nonDefaultWorkspaces = useMemo(() => nonDefaultActiveWorkspaces(workspaces), [workspaces]);
+  const manageableWorkspaces = useMemo(
+    () =>
+      canManage
+        ? nonDefaultWorkspaces
+        : nonDefaultWorkspaces.filter((workspace) => workspace.effective_role === 'workspace_admin'),
+    [canManage, nonDefaultWorkspaces],
+  );
+  const [requestedWorkspaceId, setRequestedWorkspaceId] = useState(() =>
+    routeSearch !== undefined ? readWorkspaceFilterFromSearch(routeSearch) : readWorkspaceFilterFromLocation(),
+  );
+  const requestedWorkspaceRef = useRef(requestedWorkspaceId);
+  const [workspaceMemberCount, setWorkspaceMemberCount] = useState<number | null>(null);
   const [memberSearch, setMemberSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
   const [inviteOpen, setInviteOpen] = useState(false);
-  const [inviteActionError, setInviteActionError] = useState<string | null>(null);
-  const [inviteToRevoke, setInviteToRevoke] = useState<OrganizationInvite | null>(null);
-  const [pendingRoleMemberId, setPendingRoleMemberId] = useState<string | null>(null);
-  const membersQueryKey = ['console', 'organization-members', activeOrgUuid] as const;
-  const invitesQueryKey = ['console', 'organization-invites', activeOrgUuid, 'pending'] as const;
+  const [addToWorkspaceOpen, setAddToWorkspaceOpen] = useState(false);
+  const addToWorkspaceTriggerRef = useRef<HTMLButtonElement>(null);
+  const invitesQueryKey = pendingInvitesQueryKey(activeOrgUuid);
 
-  const membersQuery = useQuery({
-    queryKey: membersQueryKey,
-    queryFn: () => listOrganizationMembers(activeOrgUuid ?? ''),
-    enabled: Boolean(activeOrgUuid),
-    retry: false,
-  });
-
-  const invitesQuery = useQuery({
-    queryKey: invitesQueryKey,
-    queryFn: () => listOrganizationInvites(activeOrgUuid ?? '', 'pending'),
-    enabled: canManage,
-    retry: false,
-  });
-
-  const updateRoleMutation = useMutation({
-    mutationFn: ({ member, role }: { member: OrganizationMember; role: PlatformRole }) =>
-      updateOrganizationMemberRole(activeOrgUuid ?? '', member.id, role, csrfToken),
-    onMutate: ({ member }) => {
-      setPendingRoleMemberId(member.id);
+  const selectWorkspaceFilter = useCallback(
+    (nextWorkspaceId: string) => {
+      const normalized = nextWorkspaceId === 'all' ? '' : nextWorkspaceId;
+      requestedWorkspaceRef.current = normalized;
+      setRequestedWorkspaceId(normalized);
+      setMemberSearch('');
+      setRoleFilter('all');
+      setWorkspaceMemberCount(null);
+      if (onWorkspaceFilterChange) {
+        onWorkspaceFilterChange(normalized);
+      } else {
+        syncWorkspaceFilterInLocation(normalized);
+      }
     },
-    onSuccess: (updatedMember) => {
-      queryClient.setQueryData<OrganizationMember[]>(
-        membersQueryKey,
-        (current) =>
-          current?.map((member) => (member.id === updatedMember.id ? updatedMember : member)) ?? [updatedMember],
-      );
-    },
-    onSettled: () => {
-      setPendingRoleMemberId(null);
-    },
-  });
-
-  const resendInviteMutation = useMutation({
-    mutationFn: (invite: OrganizationInvite) => resendOrganizationInvite(activeOrgUuid ?? '', invite.id, csrfToken),
-    onSuccess: (updatedInvite) => {
-      queryClient.setQueryData<OrganizationInvite[]>(
-        invitesQueryKey,
-        (current) =>
-          current?.map((invite) => (invite.id === updatedInvite.id ? updatedInvite : invite)) ?? [updatedInvite],
-      );
-      setInviteActionError(null);
-      notifyInvitationDelivery([updatedInvite], msg);
-    },
-    onError: (error) => {
-      setInviteActionError(errorMessage(error));
-    },
-  });
-
-  const deleteInviteMutation = useMutation({
-    mutationFn: (invite: OrganizationInvite) => deleteOrganizationInvite(activeOrgUuid ?? '', invite.id, csrfToken),
-    onSuccess: (_deletedInvite, invite) => {
-      queryClient.setQueryData<OrganizationInvite[]>(
-        invitesQueryKey,
-        (current) => current?.filter((existingInvite) => existingInvite.id !== invite.id) ?? [],
-      );
-      setInviteToRevoke(null);
-      setInviteActionError(null);
-      toast.success(msg('members.revoked', 'Invitation revoked.'));
-    },
-    onError: (error) => {
-      setInviteActionError(errorMessage(error));
-    },
-  });
-
-  const tableRows = useMemo<OrganizationMemberRow[]>(
-    () => [...(canManage ? (invitesQuery.data ?? []) : []), ...(membersQuery.data ?? [])],
-    [canManage, invitesQuery.data, membersQuery.data],
+    [onWorkspaceFilterChange],
   );
-  const filteredRows = useMemo(
-    () =>
-      tableRows.filter((row) => {
-        if (roleFilter !== 'all' && normalizePlatformRole(row.role) !== roleFilter) return false;
-        const keyword = memberSearch.trim().toLowerCase();
-        return (
-          !keyword ||
-          (!isInviteRow(row) && row.name?.toLowerCase().includes(keyword)) ||
-          row.email.toLowerCase().includes(keyword)
-        );
-      }),
-    [tableRows, roleFilter, memberSearch],
-  );
-  const isInitialLoading = membersQuery.isPending || (canManage && invitesQuery.isPending);
-  const inviteError = canManage ? invitesQuery.error : null;
-  const hasTableError = membersQuery.isError || Boolean(inviteError);
-  const handleRetry = () => {
-    membersQuery.refetch();
-    if (canManage) invitesQuery.refetch();
-  };
 
-  if ([membersQuery.error, inviteError].some(isPermissionDenied)) {
+  useEffect(() => {
+    if (routeSearch === undefined) {
+      return;
+    }
+    const nextFromRoute = readWorkspaceFilterFromSearch(routeSearch);
+    if (nextFromRoute === requestedWorkspaceRef.current) {
+      return;
+    }
+    requestedWorkspaceRef.current = nextFromRoute;
+    setRequestedWorkspaceId(nextFromRoute);
+    setMemberSearch('');
+    setRoleFilter('all');
+    setWorkspaceMemberCount(null);
+  }, [routeSearch]);
+
+  useEffect(() => {
+    if (routeSearch !== undefined) {
+      return;
+    }
+    const handlePopState = () => {
+      const nextFromLocation = readWorkspaceFilterFromLocation();
+      requestedWorkspaceRef.current = nextFromLocation;
+      setRequestedWorkspaceId(nextFromLocation);
+      setMemberSearch('');
+      setRoleFilter('all');
+      setWorkspaceMemberCount(null);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [routeSearch]);
+
+  const filterState = useMemo(
+    () => resolveWorkspaceFilter(requestedWorkspaceId, workspaces, workspacesLoading),
+    [requestedWorkspaceId, workspaces, workspacesLoading],
+  );
+  const isWorkspaceView = filterState.kind === 'workspace';
+  const showOrganizationTable = filterState.kind === 'all' || filterState.kind === 'default_notice';
+  const directory = useOrganizationDirectory({
+    activeOrgUuid,
+    enabled: showOrganizationTable,
+    csrfToken,
+    memberSearch,
+    roleFilter,
+  });
+
+  const addWorkspaceMemberMutation = useMutation({
+    mutationFn: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
+      changeWorkspaceMember(activeOrgUuid, workspaceId, 'create', userId, 'workspace_user', csrfToken),
+    onSuccess: async (_result, { workspaceId }) => {
+      setAddToWorkspaceOpen(false);
+      await queryClient.invalidateQueries({ queryKey: ['console', 'workspace-members', activeOrgUuid, workspaceId] });
+      await queryClient.invalidateQueries({
+        queryKey: ['console', 'workspace-member-candidates', activeOrgUuid, workspaceId],
+      });
+      toast.success(msg('members.addedToWorkspaceToast', 'Member added to workspace.'));
+    },
+  });
+
+  if (showOrganizationTable && directory.permissionDenied) {
     return <OrganizationMembersAccessDenied />;
   }
+
+  const workspaceFilter = {
+    value: isWorkspaceView ? workspaceFilterId(filterState.workspace) : 'all',
+    workspaces: nonDefaultWorkspaces,
+    onChange: selectWorkspaceFilter,
+  };
+  const headerCount = isWorkspaceView ? workspaceMemberCount : directory.badgeCount;
+  const headerDescription = isWorkspaceView
+    ? msg(
+        'members.workspaceNotice',
+        'Organization admins automatically have access to every workspace. Other organization members must be added to this workspace.',
+      )
+    : memberScopeLabel(activeOrganization, activeWorkspace.name, msg);
+  const organizationName = activeOrganization?.name ?? msg('members.fallbackOrgName', 'this organization');
 
   return (
     <section data-testid="organization-members-page">
       <ResourcePageHeader
         contentGap="content"
         title={msg('members.title', 'Members')}
-        description={memberScopeLabel(activeOrganization, activeWorkspace.name, msg)}
+        description={headerDescription}
         titleAdornment={
-          !isInitialLoading && !hasTableError ? (
+          headerCount !== null ? (
             <Badge variant="secondary" className="min-w-5 rounded-full px-1.5">
-              {tableRows.length}
+              {headerCount}
             </Badge>
           ) : null
         }
         actions={
-          canManage ? (
-            <Button
-              size="lg"
-              onClick={() => {
-                setInviteActionError(null);
+          canManage || manageableWorkspaces.length > 0 ? (
+            <MembersPageActions
+              addToWorkspaceTriggerRef={addToWorkspaceTriggerRef}
+              canInvite={canManage}
+              hasManageableWorkspaces={manageableWorkspaces.length > 0}
+              onAddToWorkspace={() => {
+                addWorkspaceMemberMutation.reset();
+                setAddToWorkspaceOpen(true);
+              }}
+              onInvite={() => {
+                directory.clearInviteError();
                 setInviteOpen(true);
               }}
-            >
-              <Plus className="size-4" aria-hidden />
-              {msg('members.invite', 'Invite')}
-            </Button>
+            />
           ) : null
         }
       />
 
-      {updateRoleMutation.isError ? <InlineNotice>{errorMessage(updateRoleMutation.error)}</InlineNotice> : null}
-      {inviteActionError ? <InlineNotice>{inviteActionError}</InlineNotice> : null}
+      <WorkspaceFilterNotice kind={filterState.kind} onClear={() => selectWorkspaceFilter('all')} />
 
-      <OrganizationMemberList
-        rows={filteredRows}
-        canManage={canManage}
-        canEdit={(member) => !isCurrentAccountMember(account, member)}
-        onRole={(member, role) => updateRoleMutation.mutate({ member, role })}
-        pendingRoleMemberId={pendingRoleMemberId}
-        rolePending={updateRoleMutation.isPending}
-        renderActions={(row) =>
-          !canManage ? null : isInviteRow(row) ? (
-            <InviteActionsMenu
-              invite={row}
-              disabled={resendInviteMutation.isPending || deleteInviteMutation.isPending}
-              onResend={(invite) => {
-                setInviteActionError(null);
-                resendInviteMutation.mutate(invite);
-              }}
-              onRevoke={(invite) => {
-                setInviteActionError(null);
-                setInviteToRevoke(invite);
-              }}
-            />
-          ) : isCurrentAccountMember(account, row) ? (
-            <span aria-hidden className="block h-8 w-8" />
-          ) : (
-            <OrganizationMemberRemoval
-              orgUuid={activeOrgUuid}
-              organizationName={activeOrganization?.name ?? msg('members.fallbackOrgName', 'this organization')}
-              member={row}
-              csrfToken={csrfToken}
-              disabled={updateRoleMutation.isPending}
-            />
-          )
-        }
-        loading={isInitialLoading}
-        hasError={hasTableError}
-        filtered={Boolean(memberSearch.trim()) || roleFilter !== 'all'}
-        onRetry={handleRetry}
-        search={memberSearch}
-        onSearch={setMemberSearch}
-        role={roleFilter}
-        onFilterRole={setRoleFilter}
-      />
+      {filterState.kind === 'loading' ? (
+        <div className="space-y-3" aria-label={msg('workspace.loading', 'Loading workspaces...')}>
+          <Skeleton className="h-9 w-full max-w-md" />
+          <Skeleton className="h-12 w-full" />
+          <Skeleton className="h-12 w-full" />
+        </div>
+      ) : null}
+
+      {isWorkspaceView ? (
+        <WorkspaceMembersSection
+          key={workspaceFilterId(filterState.workspace)}
+          orgUuid={activeOrgUuid}
+          workspace={filterState.workspace}
+          csrfToken={csrfToken}
+          workspaceFilter={workspaceFilter}
+          search={memberSearch}
+          onSearch={setMemberSearch}
+          roleFilter={roleFilter}
+          onRoleFilter={setRoleFilter}
+          onCountChange={setWorkspaceMemberCount}
+        />
+      ) : null}
+
+      {showOrganizationTable ? (
+        <>
+          {directory.roleError ? <InlineNotice>{directory.roleError}</InlineNotice> : null}
+          {directory.inviteActionError ? <InlineNotice>{directory.inviteActionError}</InlineNotice> : null}
+          <OrganizationMemberList
+            workspaceFilter={workspaceFilter}
+            rows={directory.filteredRows}
+            canManage={canManage}
+            canEdit={(member) => !isCurrentAccountMember(account, member)}
+            onRole={directory.updateRole}
+            pendingRoleMemberId={directory.pendingRoleMemberId}
+            rolePending={directory.rolePending}
+            renderActions={(row) =>
+              renderOrganizationRowAction({
+                row,
+                canManage,
+                account,
+                activeOrgUuid,
+                organizationName,
+                csrfToken,
+                directory,
+              })
+            }
+            loading={directory.isInitialLoading}
+            hasError={directory.hasTableError}
+            filtered={Boolean(memberSearch.trim()) || roleFilter !== 'all'}
+            onRetry={directory.retry}
+            search={memberSearch}
+            onSearch={setMemberSearch}
+            role={roleFilter}
+            onFilterRole={setRoleFilter}
+          />
+        </>
+      ) : null}
+
+      {addToWorkspaceOpen ? (
+        <AddWorkspaceMemberDialog
+          orgUuid={activeOrgUuid}
+          workspaces={manageableWorkspaces}
+          initialWorkspaceId={isWorkspaceView ? workspaceFilterId(filterState.workspace) : undefined}
+          returnFocus={addToWorkspaceTriggerRef}
+          open
+          onClose={() => setAddToWorkspaceOpen(false)}
+          pending={addWorkspaceMemberMutation.isPending}
+          error={addWorkspaceMemberMutation.error ? errorMessage(addWorkspaceMemberMutation.error) : undefined}
+          onAdd={(workspaceId, userId) => addWorkspaceMemberMutation.mutate({ workspaceId, userId })}
+        />
+      ) : null}
 
       <InviteMembersDialog
         open={inviteOpen}
@@ -284,20 +354,288 @@ function OrganizationMembersAdminPage({ activeOrgUuid }: { activeOrgUuid: string
         }}
       />
       <InviteRevokeDialog
-        invite={inviteToRevoke}
-        isSubmitting={deleteInviteMutation.isPending}
-        onCancel={() => {
-          if (!deleteInviteMutation.isPending) {
-            setInviteToRevoke(null);
-          }
-        }}
-        onConfirm={() => {
-          if (inviteToRevoke) {
-            deleteInviteMutation.mutate(inviteToRevoke);
-          }
-        }}
+        invite={directory.inviteToRevoke}
+        isSubmitting={directory.deleteInvitePending}
+        onCancel={directory.cancelRevoke}
+        onConfirm={directory.confirmRevoke}
       />
     </section>
+  );
+}
+
+function useOrganizationDirectory({
+  activeOrgUuid,
+  enabled,
+  csrfToken,
+  memberSearch,
+  roleFilter,
+}: {
+  activeOrgUuid: string;
+  enabled: boolean;
+  csrfToken?: string;
+  memberSearch: string;
+  roleFilter: string;
+}) {
+  const { msg } = useI18n();
+  const queryClient = useQueryClient();
+  const [inviteActionError, setInviteActionError] = useState<string | null>(null);
+  const [inviteToRevoke, setInviteToRevoke] = useState<OrganizationInvite | null>(null);
+  const [pendingRoleMemberId, setPendingRoleMemberId] = useState<string | null>(null);
+  const membersQueryKey = ['console', 'organization-members', activeOrgUuid] as const;
+  const invitesQueryKey = pendingInvitesQueryKey(activeOrgUuid);
+
+  const membersQuery = useQuery({
+    queryKey: membersQueryKey,
+    queryFn: () => listOrganizationMembers(activeOrgUuid),
+    enabled: Boolean(activeOrgUuid) && enabled,
+    retry: false,
+  });
+
+  const invitesQuery = useQuery({
+    queryKey: invitesQueryKey,
+    queryFn: () => listOrganizationInvites(activeOrgUuid, 'pending'),
+    enabled: Boolean(activeOrgUuid) && enabled,
+    retry: false,
+  });
+
+  const updateRoleMutation = useMutation({
+    mutationFn: ({ member, role }: { member: OrganizationMember; role: PlatformRole }) =>
+      updateOrganizationMemberRole(activeOrgUuid, member.id, role, csrfToken),
+    onMutate: ({ member }) => setPendingRoleMemberId(member.id),
+    onSuccess: (updatedMember) => {
+      queryClient.setQueryData<OrganizationMember[]>(
+        membersQueryKey,
+        (current) =>
+          current?.map((member) => (member.id === updatedMember.id ? updatedMember : member)) ?? [updatedMember],
+      );
+      void queryClient.invalidateQueries({ queryKey: ['console', 'workspace-members', activeOrgUuid] });
+      void queryClient.invalidateQueries({ queryKey: ['console', 'workspace-member-candidates', activeOrgUuid] });
+    },
+    onSettled: () => setPendingRoleMemberId(null),
+  });
+
+  const resendInviteMutation = useMutation({
+    mutationFn: (invite: OrganizationInvite) => resendOrganizationInvite(activeOrgUuid, invite.id, csrfToken),
+    onSuccess: (updatedInvite) => {
+      queryClient.setQueryData<OrganizationInvite[]>(
+        invitesQueryKey,
+        (current) =>
+          current?.map((invite) => (invite.id === updatedInvite.id ? updatedInvite : invite)) ?? [updatedInvite],
+      );
+      setInviteActionError(null);
+      notifyInvitationDelivery([updatedInvite], msg);
+    },
+    onError: (error) => setInviteActionError(errorMessage(error)),
+  });
+
+  const deleteInviteMutation = useMutation({
+    mutationFn: (invite: OrganizationInvite) => deleteOrganizationInvite(activeOrgUuid, invite.id, csrfToken),
+    onSuccess: (_deletedInvite, invite) => {
+      queryClient.setQueryData<OrganizationInvite[]>(
+        invitesQueryKey,
+        (current) => current?.filter((existingInvite) => existingInvite.id !== invite.id) ?? [],
+      );
+      setInviteToRevoke(null);
+      setInviteActionError(null);
+      toast.success(msg('members.revoked', 'Invitation revoked.'));
+    },
+    onError: (error) => setInviteActionError(errorMessage(error)),
+  });
+
+  const tableRows = useMemo<OrganizationMemberRow[]>(
+    () => [...(invitesQuery.data ?? []), ...(membersQuery.data ?? [])],
+    [invitesQuery.data, membersQuery.data],
+  );
+  const filteredRows = useMemo(
+    () => filterOrganizationRows(tableRows, memberSearch, roleFilter),
+    [tableRows, roleFilter, memberSearch],
+  );
+  const inviteError = invitesQuery.error;
+  const isInitialLoading = membersQuery.isPending || invitesQuery.isPending;
+  const hasTableError = membersQuery.isError || Boolean(inviteError);
+
+  return {
+    filteredRows,
+    badgeCount: enabled && !isInitialLoading && !hasTableError ? tableRows.length : null,
+    isInitialLoading,
+    hasTableError,
+    permissionDenied: [membersQuery.error, inviteError].some(isPermissionDenied),
+    roleError: updateRoleMutation.isError ? errorMessage(updateRoleMutation.error) : null,
+    inviteActionError,
+    clearInviteError: () => setInviteActionError(null),
+    pendingRoleMemberId,
+    rolePending: updateRoleMutation.isPending,
+    invitePending: resendInviteMutation.isPending || deleteInviteMutation.isPending,
+    deleteInvitePending: deleteInviteMutation.isPending,
+    inviteToRevoke,
+    updateRole: (member: OrganizationMember, role: PlatformRole) => updateRoleMutation.mutate({ member, role }),
+    resendInvite: (invite: OrganizationInvite) => {
+      setInviteActionError(null);
+      resendInviteMutation.mutate(invite);
+    },
+    requestRevoke: (invite: OrganizationInvite) => {
+      setInviteActionError(null);
+      setInviteToRevoke(invite);
+    },
+    cancelRevoke: () => {
+      if (!deleteInviteMutation.isPending) setInviteToRevoke(null);
+    },
+    confirmRevoke: () => {
+      if (inviteToRevoke) deleteInviteMutation.mutate(inviteToRevoke);
+    },
+    retry: () => {
+      membersQuery.refetch();
+      invitesQuery.refetch();
+    },
+  };
+}
+
+function renderOrganizationRowAction({
+  row,
+  canManage,
+  account,
+  activeOrgUuid,
+  organizationName,
+  csrfToken,
+  directory,
+}: {
+  row: OrganizationMemberRow;
+  canManage: boolean;
+  account: ReturnType<typeof useAuth>['account'];
+  activeOrgUuid: string;
+  organizationName: string;
+  csrfToken?: string;
+  directory: ReturnType<typeof useOrganizationDirectory>;
+}) {
+  if (!canManage) return null;
+  if (isInviteRow(row)) {
+    return (
+      <InviteActionsMenu
+        invite={row}
+        disabled={directory.invitePending}
+        onResend={directory.resendInvite}
+        onRevoke={directory.requestRevoke}
+      />
+    );
+  }
+  if (isCurrentAccountMember(account, row)) return <span aria-hidden className="block h-8 w-8" />;
+  return (
+    <OrganizationMemberRemoval
+      orgUuid={activeOrgUuid}
+      organizationName={organizationName}
+      member={row}
+      csrfToken={csrfToken}
+      disabled={directory.rolePending}
+    />
+  );
+}
+
+function resolveActiveOrganization(
+  account: ReturnType<typeof useAuth>['account'],
+  organizationAccess: ReturnType<typeof useAuth>['organizationAccess'],
+  activeOrgUuid: string,
+) {
+  if (organizationAccess?.organization.uuid === activeOrgUuid) return organizationAccess.organization;
+  return (
+    account?.memberships?.find((membership) => membership.organization?.uuid === activeOrgUuid)?.organization ??
+    account?.memberships?.find((membership) => membership.organization?.uuid)?.organization
+  );
+}
+
+function WorkspaceFilterNotice({
+  kind,
+  onClear,
+}: {
+  kind: 'all' | 'loading' | 'workspace' | 'default_notice' | 'unavailable';
+  onClear: () => void;
+}) {
+  const { msg } = useI18n();
+  if (kind !== 'default_notice' && kind !== 'unavailable') return null;
+  const isDefault = kind === 'default_notice';
+  const Icon = isDefault ? Info : AlertCircle;
+  return (
+    <Alert className="mb-4">
+      <Icon className="size-4" aria-hidden />
+      <AlertDescription className="flex flex-wrap items-center justify-between gap-2">
+        <span>
+          {isDefault
+            ? msg('members.defaultNotice', 'Members for the default workspace are managed at the organization level.')
+            : msg(
+                'members.workspaceUnavailable',
+                'This workspace is unavailable or you do not have permission to view its members.',
+              )}
+        </span>
+        <Button type="button" variant="outline" size="sm" onClick={onClear}>
+          {isDefault
+            ? msg('members.workspaceFilterClear', 'Clear workspace filter')
+            : msg('members.backToOrganizationMembers', 'View organization members')}
+        </Button>
+      </AlertDescription>
+    </Alert>
+  );
+}
+
+function filterOrganizationRows(rows: OrganizationMemberRow[], search: string, roleFilter: string) {
+  const keyword = search.trim().toLowerCase();
+  return rows.filter((row) => {
+    if (roleFilter !== 'all' && normalizePlatformRole(row.role) !== roleFilter) return false;
+    return (
+      !keyword ||
+      (!isInviteRow(row) && row.name?.toLowerCase().includes(keyword)) ||
+      row.email.toLowerCase().includes(keyword)
+    );
+  });
+}
+
+function MembersPageActions({
+  addToWorkspaceTriggerRef,
+  canInvite,
+  hasManageableWorkspaces,
+  onAddToWorkspace,
+  onInvite,
+}: {
+  addToWorkspaceTriggerRef: RefObject<HTMLButtonElement | null>;
+  canInvite: boolean;
+  hasManageableWorkspaces: boolean;
+  onAddToWorkspace: () => void;
+  onInvite: () => void;
+}) {
+  const { msg } = useI18n();
+  const addButton = (
+    <Button
+      ref={addToWorkspaceTriggerRef}
+      type="button"
+      variant="outline"
+      size="lg"
+      disabled={!hasManageableWorkspaces}
+      onClick={onAddToWorkspace}
+    >
+      <UserPlus className="size-4" aria-hidden />
+      {msg('members.addToWorkspace', 'Add to Workspace')}
+    </Button>
+  );
+
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {hasManageableWorkspaces ? (
+        addButton
+      ) : (
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger render={<span className="inline-flex">{addButton}</span>} />
+            <TooltipContent>
+              {msg('members.noNonDefaultWorkspacesHint', 'Create a workspace first to add members.')}
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      )}
+      {canInvite ? (
+        <Button size="lg" onClick={onInvite}>
+          <Plus className="size-4" aria-hidden />
+          {msg('members.inviteToOrganization', 'Invite to organization')}
+        </Button>
+      ) : null}
+    </div>
   );
 }
 
@@ -444,6 +782,14 @@ function InviteMembersDialog({
                   inviteMutation.reset();
                 }}
               />
+              {role === 'user' ? (
+                <p className="mt-2 text-xs leading-5 text-muted-foreground">
+                  {msg(
+                    'members.inviteUserWorkspaceHint',
+                    'Users can access the default workspace by default. Add them to other workspaces after they join.',
+                  )}
+                </p>
+              ) : null}
             </div>
 
             {submitValidationError ? <InviteValidationNotice error={submitValidationError} /> : null}

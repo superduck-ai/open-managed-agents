@@ -15,6 +15,7 @@ var errInvalidAgentNameLength = errors.New("name must contain 1 to 256 character
 var errInvalidInferenceGeo = errors.New("model.inference_geo must be us or global")
 
 var errInvalidModelEffort = errors.New("model.effort must be low, medium, high, xhigh or max, as a string or an object with type")
+var errUnsupportedModelEffort = errors.New("model.effort is not supported by this model")
 
 var errSessionSkillReadRequired = errors.New("session tools must enable read while effective skills are configured")
 

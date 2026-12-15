@@ -4,11 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 )
 
+const SessionPortAddressMaxLength = len("65535-") + 26
+
 type SessionPortsConfig struct {
-	DomainSuffix          string        `yaml:"domain_suffix"`
+	HostPattern           string        `yaml:"host_pattern"`
 	LabelKeyFile          string        `yaml:"label_key_file"`
 	URLScheme             string        `yaml:"url_scheme"`
 	URLPort               int           `yaml:"url_port"`
@@ -25,7 +28,7 @@ type SessionPortsConfig struct {
 }
 
 func (c SessionPortsConfig) Enabled() bool {
-	return c.DomainSuffix != ""
+	return c.HostPattern != ""
 }
 
 func (c SessionPortsConfig) ForwardingEnabled() bool {
@@ -46,12 +49,12 @@ func defaultSessionPortsConfig() SessionPortsConfig {
 }
 
 func validateSessionPorts(environment string, cfg SessionPortsConfig) error {
-	if cfg.DomainSuffix != "" {
-		if err := validateLowercaseDNSName("session_ports.domain_suffix", cfg.DomainSuffix); err != nil {
+	if cfg.HostPattern != "" {
+		if err := validateSessionPortHostPattern(cfg.HostPattern); err != nil {
 			return err
 		}
 		if environment == EnvironmentProd && cfg.LabelKeyFile == "" {
-			return errors.New("session_ports.label_key_file is required in production when domain_suffix is set")
+			return errors.New("session_ports.label_key_file is required in production when host_pattern is set")
 		}
 	}
 	if cfg.URLScheme != "http" && cfg.URLScheme != "https" {
@@ -103,6 +106,19 @@ func validateSessionPortForwarding(cfg SessionPortsConfig) error {
 	}
 	if cfg.Enabled() && cfg.LabelKeyFile == "" {
 		return errors.New("session_ports.label_key_file is required when cross-instance forwarding is enabled")
+	}
+	return nil
+}
+
+func validateSessionPortHostPattern(pattern string) error {
+	invalid := errors.New(`session_ports.host_pattern must be "*" followed by "." or "-" and a lowercase DNS name, such as "*.preview.example.com" or "*-oma.example.com", and the longest address label must fit in 63 characters`)
+	suffix, ok := strings.CutPrefix(pattern, "*")
+	if !ok || suffix == "" || (suffix[0] != '.' && suffix[0] != '-') {
+		return invalid
+	}
+	longestHost := strings.Repeat("a", SessionPortAddressMaxLength) + suffix
+	if validateLowercaseDNSName("session_ports.host_pattern", longestHost) != nil {
+		return invalid
 	}
 	return nil
 }

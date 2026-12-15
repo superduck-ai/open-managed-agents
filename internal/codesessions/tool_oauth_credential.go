@@ -2,7 +2,9 @@ package codesessions
 
 import (
 	"context"
-	"encoding/json/v2"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
+	"errors"
 	"net/http"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -53,12 +55,27 @@ func (h *Handler) handleToolOAuthCredential(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	result, err := h.oauthCredentials(ctx, code, *input, h.prepareEnvOAuth)
+	result, err := h.resumeToolOAuth(ctx, code, *input)
+	if errors.Is(err, errInteractiveToolOAuthUnavailable) {
+		httpapi.WriteError(w, r, toolOAuthAuthenticationFailed())
+		return
+	}
 	if err != nil {
 		h.errorAdapter.Write(w, r, toolOAuthCredentialError(err))
 		return
 	}
 	httpapi.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) resumeToolOAuth(ctx context.Context, code db.CodeSession, input OAuthRequest) (json.RawMessage, error) {
+	if !h.service.allowsToolOAuth(ctx, code) {
+		return nil, errInteractiveToolOAuthUnavailable
+	}
+	result, err := h.oauthCredentials(ctx, code, input, h.prepareEnvOAuth)
+	if err == nil && !h.service.allowsToolOAuth(ctx, code) {
+		return nil, errInteractiveToolOAuthUnavailable
+	}
+	return result, err
 }
 
 func (h *Handler) toolOAuthResumeEvent(ctx context.Context, code db.CodeSession, input OAuthRequest, threadID string) (string, error) {
@@ -71,7 +88,7 @@ func (h *Handler) toolOAuthResumeEvent(ctx context.Context, code db.CodeSession,
 		Name  string       `json:"name"`
 		Input OAuthRequest `json:"input"`
 	}
-	if json.Unmarshal(event.Payload, &original) != nil || event.EventType != "agent.custom_tool_use" || original.Name != "RequestOAuth" {
+	if jsonv2.Unmarshal(event.Payload, &original) != nil || event.EventType != "agent.custom_tool_use" || original.Name != "RequestOAuth" {
 		return "", sandboxToolDenied()
 	}
 	input.ProviderName = original.Input.ProviderName

@@ -35,6 +35,7 @@ type ModelRequest struct {
 	harnessLease         *db.HarnessTurnLease
 	harnessPreview       harnessModelPreview
 	harnessCompaction    bool
+	ResponseCost         *billing.ResponseCostRule
 }
 
 // ModelRequestUsage is cumulative within one provider response, never a turn total.
@@ -58,6 +59,7 @@ type ModelRequestCacheUsage struct {
 }
 
 type ModelRequestResult struct {
+	ProviderCost               *billing.ProviderCost
 	Messages                   []ModelRequestMessage
 	ToolUseIDs                 []string
 	ToolUses                   []ModelRequestToolUse
@@ -104,22 +106,23 @@ type ModelRequestContent struct {
 }
 
 type modelRequestEvent struct {
-	PriceSnapshot     *billing.ModelPrice `json:"_model_price,omitzero"`
-	Billing           map[string]string   `json:"billing,omitempty"`
-	IsError           *bool               `json:"is_error,omitzero"`
-	ToolUseIDs        []string            `json:"tool_use_ids,omitempty"`
-	ID                string              `json:"id"`
-	Type              string              `json:"type"`
-	OwnerThreadID     string              `json:"_owner_session_thread_id,omitempty"`
-	Model             string              `json:"model"`
-	RequestID         string              `json:"request_id"`
-	CreatedAt         time.Time           `json:"created_at"`
-	ProcessedAt       time.Time           `json:"processed_at"`
-	StartID           string              `json:"model_request_start_id,omitempty"`
-	Usage             *ModelRequestUsage  `json:"model_usage,omitzero"`
-	EventIDs          []string            `json:"event_ids,omitempty"`
-	UpstreamRequestID string              `json:"upstream_request_id,omitempty"`
-	Error             *modelRequestError  `json:"error,omitzero"`
+	ProviderCost      *billing.ProviderCost `json:"_provider_cost,omitzero"`
+	PriceSnapshot     *billing.ModelPrice   `json:"_model_price,omitzero"`
+	Billing           map[string]string     `json:"billing,omitempty"`
+	IsError           *bool                 `json:"is_error,omitzero"`
+	ToolUseIDs        []string              `json:"tool_use_ids,omitempty"`
+	ID                string                `json:"id"`
+	Type              string                `json:"type"`
+	OwnerThreadID     string                `json:"_owner_session_thread_id,omitempty"`
+	Model             string                `json:"model"`
+	RequestID         string                `json:"request_id"`
+	CreatedAt         time.Time             `json:"created_at"`
+	ProcessedAt       time.Time             `json:"processed_at"`
+	StartID           string                `json:"model_request_start_id,omitempty"`
+	Usage             *ModelRequestUsage    `json:"model_usage,omitzero"`
+	EventIDs          []string              `json:"event_ids,omitempty"`
+	UpstreamRequestID string                `json:"upstream_request_id,omitempty"`
+	Error             *modelRequestError    `json:"error,omitzero"`
 }
 
 type modelRequestError struct {
@@ -153,8 +156,12 @@ func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTur
 	if err != nil {
 		return nil, err
 	}
+	if err := s.validateModelRequestBudget(ctx, codeSession, calculator, model); err != nil {
+		return nil, err
+	}
 	request := &ModelRequest{
 		calculator:           calculator,
+		ResponseCost:         calculator.ResponseCost(model),
 		SuppressPublicOutput: compaction,
 		StartID:              startID,
 		CodeSessionID:        codeSession.ExternalID,
@@ -276,7 +283,10 @@ func (s *Service) modelRequest(ctx context.Context, codeSession db.CodeSession, 
 	if err != nil {
 		return nil, err
 	}
-	request := &ModelRequest{calculator: calculator, StartID: startID, CodeSessionID: codeSession.ExternalID, ThreadID: threadID, Model: model, codeSession: codeSession, harnessLease: lease}
+	if err := s.validateModelRequestBudget(ctx, codeSession, calculator, model); err != nil {
+		return nil, err
+	}
+	request := &ModelRequest{ResponseCost: calculator.ResponseCost(model), calculator: calculator, StartID: startID, CodeSessionID: codeSession.ExternalID, ThreadID: threadID, Model: model, codeSession: codeSession, harnessLease: lease}
 	if agentID != "" || child {
 		request.toolThreadID = threadID
 	}
@@ -394,6 +404,10 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 		event.Error = &modelRequestError{Type: result.ErrorType}
 	}
 	event.Billing = modelRequestBilling(request.calculator, request.Model, result.Usage)
+	if result.ProviderCost != nil {
+		event.ProviderCost = result.ProviderCost
+		event.Billing = map[string]string{"list_cost": strconv.FormatInt(result.ProviderCost.USDCents, 10), "currency": "USD", "source": "provider"}
+	}
 	event.PriceSnapshot = request.calculator.PriceSnapshot(request.Model)
 	tools, err := s.modelToolUsePayloads(ctx, request, modelRequestPublicTools(result), processedAt, completion)
 	if err != nil {
@@ -741,6 +755,9 @@ func (s *Service) subagentThreadMappings(ctx context.Context, codeSession db.Cod
 }
 
 func modelRequestBilling(calculator *billing.Calculator, model string, usage ModelRequestUsage) map[string]string {
+	if usage.InputTokens == nil || usage.OutputTokens == nil {
+		return nil
+	}
 	counters := billing.TokenUsage{}
 	for _, field := range []struct{ target, value *int64 }{
 		{&counters.InputTokens, usage.InputTokens}, {&counters.OutputTokens, usage.OutputTokens},
@@ -757,16 +774,11 @@ func modelRequestBilling(calculator *billing.Calculator, model string, usage Mod
 			counters.CacheCreationInputTokens = counters.CacheWrite5mTokens + counters.CacheWrite1hTokens
 		}
 	}
-	microCents, priced := calculator.BudgetRequestMicroCents(model, counters)
+	amount, priced := calculator.BudgetRequestAmount(model, counters)
 	if !priced {
 		return nil
 	}
-	cents := billing.RoundMicroCentsToCents(microCents)
-	return map[string]string{
-		"list_cost":             strconv.FormatInt(cents, 10),
-		"list_cost_micro_cents": strconv.FormatInt(microCents, 10),
-		"currency":              "USD",
-	}
+	return map[string]string{"list_cost": amount, "currency": "USD"}
 }
 
 func harnessAssistantMessage(result ModelRequestResult) harness.AssistantMessage {
@@ -834,4 +846,21 @@ func harnessModelTransition(request *ModelRequest, result ModelRequestResult) (h
 		}
 	}
 	return harness.Transition{}, fmt.Errorf("%w: model action does not match the completion", ErrProtocol)
+}
+
+func (s *Service) validateModelRequestBudget(ctx context.Context, code db.CodeSession, calculator *billing.Calculator, model string) error {
+	session, found, err := s.db.GetSession(ctx, code.WorkspaceUUID, code.SessionExternalID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return db.ErrNotFound
+	}
+	if session.BudgetReachedAt != nil {
+		return db.ErrSessionBudgetReached
+	}
+	if len(session.Budget) > 0 && !calculator.HasModel(model) {
+		return ErrModelPriceUnavailable
+	}
+	return nil
 }

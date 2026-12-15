@@ -72,7 +72,6 @@ test('loads empty supplier models, selects fetched models, saves only the connec
     id: 'second',
     name: 'Second model',
     context_window: 128000,
-    input_modalities: ['text'],
   });
 });
 

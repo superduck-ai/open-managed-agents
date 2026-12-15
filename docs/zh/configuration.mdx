@@ -109,7 +109,7 @@ llm_provider_presets_file: ./model-provider-presets.json
 }
 ```
 
-可追加公司自己的供应商。供应商可配置 `order`：非负安全整数，越小越靠前，缺省为 0，相同值按文件顺序。内置条目使用 10、20、30 等数值，内部 AI 网关设为 0 即排在最前。协议仅支持 `messages` 和 `chat_completions`；`models` 可为空。每个模型支持 `id`、可选 `name`、`context_window`、`max_output_tokens` 和 `input_modalities`，数组顺序就是默认顺序。不要放 API 密钥或组织私有信息，未知字段会被拒绝。
+可追加公司自己的供应商。供应商可配置 `order`：非负安全整数，越小越靠前，缺省为 0，相同值按文件顺序。内置条目使用 10、20、30 等数值，内部 AI 网关设为 0 即排在最前。协议仅支持 `messages` 和 `chat_completions`；`models` 可为空。每个模型支持 `id` 和可选 `name`，数组顺序就是默认顺序。不要放 API 密钥或组织私有信息，未知字段会被拒绝。旧文件中模型上的 `context_window`、`max_output_tokens`、`input_modalities` 仍可解析但不再使用，模型能力由下文的模型能力目录提供。
 
 供应商目录是部署配置，只供控制台读取。添加连接时发现或编辑的模型仅保存到当前组织的连接，不写回供应商 JSON。已保存连接使用独立的数据库快照，不会被目录变化自动修改。目录无需写权限；显式配置的文件缺失或不合法时启动失败，未配置路径使用内置目录。不要在部署级共享目录中放入组织私有信息。
 
@@ -122,8 +122,31 @@ llm_provider_presets_file: ./model-provider-presets.json
 ./scripts/init-model-provider-presets.sh config/model-provider-presets.json
 ```
 
-脚本从与服务内置目录相同的 JSON 初始化独立文件，包含 DeepSeek API、Kimi Coding、智谱 GLM Coding Plan、MiniMax 国内/国际、OpenAI 和 Anthropic。模型名、容量和输入类型来自 DeepSeek Harness 的已安装 pi-ai 目录快照；不保存套餐价格、密钥或登录状态。现有目标文件（包括符号链接）保持原样，重复执行不会覆盖后续配置的模型、排序和公司网关。需要补充条目时编辑已有 JSON。
+脚本从与服务内置目录相同的 JSON 初始化独立文件，包含 DeepSeek API、Kimi Coding、智谱 GLM Coding Plan、MiniMax 国内/国际、OpenAI 和 Anthropic。模型名来自 DeepSeek Harness 的已安装 pi-ai 目录快照；容量和输入类型由模型能力目录维护；不保存套餐价格、密钥或登录状态。现有目标文件（包括符号链接）保持原样，重复执行不会覆盖后续配置的模型、排序和公司网关。需要补充条目时编辑已有 JSON。
 
 Coding Plan 必须使用对应套餐的密钥，普通 API 密钥与套餐密钥可能不通用。DeepSeek API 不冒充 DeepSeek 账号订阅登录。Kimi 使用 `https://api.kimi.com/coding`，MiniMax 使用国内 `https://api.minimaxi.com/anthropic` 或国际 `https://api.minimax.io/anthropic`。智谱采用官方 `https://open.bigmodel.cn/api/anthropic` 兼容入口；DeepSeek Harness 自身使用的 `/api/coding/paas/v4` OpenAI 入口不直接复制到 OMA，因为 OMA 的请求路径会追加 `/v1`。套餐权益、账号授权、配额和厂商请求兼容行为不属于此初始化脚本。
 
 参考：[Kimi Code 官方文档](https://www.kimi.com/code/docs/)、[智谱 GLM Coding Plan 官方配置](https://docs.bigmodel.cn/cn/coding-plan/tool/claude)、[DeepSeek API 模型目录](https://api-docs.deepseek.com/quick_start/pricing)。模型目录可能随厂商变更，可在控制台获取当前账号可用模型后保存。
+
+## 模型能力目录
+
+Provider 模型未设置 `context_window`、`max_output_tokens` 或 `input_modalities` 时，OMA 在下发给 Brain 前按上游模型 ID（如 `glm-5.3`，不是 `glm/glm-5.3`）补齐推荐值：两个容量成对补齐，输入类型独立补齐。Provider 模型上保存的值（如在控制台填写的值）始终优先，只要已保存任一容量，另一个容量就不取目录值而回退到平台默认；获取或同步模型只添加 ID，不写入能力字段；两边都没有的字段回退到上下文 262144、输出 32768、仅文本输入。目录值不会写回已保存的连接。
+
+目录是部署文件，代码不内置目录数据。未配置 `llm_model_capabilities_file` 时，已有连接不变；升级后从内置模板新建的连接不再带能力数值，需挂载能力目录才能延续旧模板的容量与图片支持；自定义模板里的旧能力字段需迁入目录文件。可从仓库的 `config/model-capabilities.example.json` 开始，上传到挂载目录：
+
+```yaml
+llm_model_capabilities_file: /data/llmconfig/model-capabilities.json
+```
+
+```json
+{
+  "version": 1,
+  "models": [
+    { "id": "gateway-glm-5.3", "context_window": 1000000, "max_output_tokens": 131072, "input_modalities": ["text"] }
+  ]
+}
+```
+
+匹配为精确匹配，带日期后缀或网关别名的 ID 需要显式列出。三个能力字段均可选，但 `max_output_tokens` 须与 `context_window` 一起出现；容量须为正的安全整数，`max_output_tokens` 须小于 `context_window`，且两者组合需为 Brain 压缩留出足够预算（由目录维护者保证，输出占比过大时应省略 `max_output_tokens`）；`input_modalities` 为 `text`/`image` 的非空集合。未知字段和重复 ID 会被拒绝。
+
+文件缺失或不合法时启动失败。运行中每 10 秒重新读取，合法的修改无需重启即生效；文件变为非法或被删除时保留上一份有效目录并记录警告。Kubernetes 中须整目录挂载 ConfigMap，不能使用 `subPath`，否则更新不会同步到文件。

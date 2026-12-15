@@ -71,6 +71,10 @@ function selectPlatformScope(
   return { orgUuid, workspaces, activeWorkspaceId: selected.id, account, access, platform };
 }
 
+function matchesRequestedOrganization(installed: boolean, requested: string | undefined, resolved: string) {
+  return installed && (!requested || resolved === requested);
+}
+
 const emptyScope: Scope = { workspaces: [], activeWorkspaceId: '' };
 
 export function WorkspaceProvider({
@@ -158,7 +162,7 @@ export function WorkspaceProvider({
         const preferred = workspacePreference(account.uuid, orgUuid, workspaceId, navigate);
         const selected = chooseWorkspace(workspaces, preferred);
         const shouldNavigate = navigate || workspaceTargetChanged(workspaceId, selected?.id);
-        return await installScope(
+        const installed = await installScope(
           {
             orgUuid,
             workspaces,
@@ -170,6 +174,7 @@ export function WorkspaceProvider({
           ticket,
           shouldNavigate,
         );
+        return matchesRequestedOrganization(installed, requested, orgUuid);
       } catch (cause) {
         if (ticket !== generation.current) return false;
         if (!previous.platform)

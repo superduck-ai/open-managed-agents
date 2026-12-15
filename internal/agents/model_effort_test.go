@@ -63,3 +63,39 @@ func TestNormalizeModelOmittedOrNullEffortUsesDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestRetainEffortOnSameModelUpdate(t *testing.T) {
+	current := json.RawMessage(`{"id":"default/deepseek/deepseek-flash","speed":"standard","effort":{"type":"high"}}`)
+
+	for _, request := range []string{
+		`{"id":"default/deepseek/deepseek-flash","speed":"fast"}`,
+		`"default/deepseek/deepseek-flash"`,
+	} {
+		next, err := normalizeModel(json.RawMessage(request))
+		if err != nil {
+			t.Fatalf("%s failed: %v", request, err)
+		}
+		got := retainEffortOnSameModelUpdate(current, json.RawMessage(request), next)
+		if got.Effort == nil || got.Effort.Type != "high" {
+			t.Fatalf("request %s effort = %+v, want high", request, got.Effort)
+		}
+	}
+
+	clearedReq := json.RawMessage(`{"id":"default/deepseek/deepseek-flash","effort":null}`)
+	clearedNext, err := normalizeModel(clearedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := retainEffortOnSameModelUpdate(current, clearedReq, clearedNext); got.Effort != nil {
+		t.Fatalf("explicit null effort was retained: %+v", got.Effort)
+	}
+
+	changedReq := json.RawMessage(`{"id":"openai/deepseek/deepseek-flash"}`)
+	changedNext, err := normalizeModel(changedReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := retainEffortOnSameModelUpdate(current, changedReq, changedNext); got.Effort != nil {
+		t.Fatalf("different model id retained old effort: %+v", got.Effort)
+	}
+}

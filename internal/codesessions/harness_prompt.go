@@ -118,57 +118,59 @@ func HarnessModelConfiguration(claim db.HarnessTurnClaim, rootSnapshot json.RawM
 }
 
 func HarnessModelEffort(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage) (string, error) {
-	if claim.Subagent != nil && len(claim.Subagent.AgentSnapshot) > 0 {
-		effort, hasModel, err := snapshotModelEffort(claim.Subagent.AgentSnapshot)
-		if err != nil {
-			return "", err
-		}
-		if hasModel {
-			return effort, nil
-		}
+	if claim.Subagent != nil {
+		effort, err := snapshotModelEffort(claim.Subagent.AgentSnapshot)
+		return effort, err
 	}
-	effort, _, err := snapshotModelEffort(rootSnapshot)
-	return effort, err
+	return snapshotModelEffort(rootSnapshot)
 }
 
-func snapshotModelEffort(raw json.RawMessage) (string, bool, error) {
+func normalizeHarnessEffort(level string) string {
+	switch level {
+	case "low", "medium", "high", "xhigh", "max":
+		return level
+	default:
+		return ""
+	}
+}
+
+func snapshotModelEffort(raw json.RawMessage) (string, error) {
 	if len(raw) == 0 {
-		return "", false, nil
+		return "", nil
 	}
 	var snapshot struct {
 		Model json.RawMessage `json:"model"`
 	}
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
-		return "", false, err
+		return "", err
 	}
 	if len(snapshot.Model) == 0 || string(snapshot.Model) == "null" {
-		return "", false, nil
+		return "", nil
 	}
 	var modelID string
 	if json.Unmarshal(snapshot.Model, &modelID) == nil {
-		return "", modelID != "", nil
+		return "", nil
 	}
 	var model struct {
-		ID     string          `json:"id"`
 		Effort json.RawMessage `json:"effort"`
 	}
 	if err := json.Unmarshal(snapshot.Model, &model); err != nil {
-		return "", false, err
+		return "", err
 	}
 	if len(model.Effort) == 0 || string(model.Effort) == "null" {
-		return "", model.ID != "", nil
+		return "", nil
 	}
 	var effort string
 	if json.Unmarshal(model.Effort, &effort) == nil {
-		return effort, model.ID != "" || effort != "", nil
+		return normalizeHarnessEffort(effort), nil
 	}
 	var effortObject struct {
 		Type string `json:"type"`
 	}
 	if err := json.Unmarshal(model.Effort, &effortObject); err != nil {
-		return "", false, err
+		return "", err
 	}
-	return effortObject.Type, model.ID != "" || effortObject.Type != "", nil
+	return normalizeHarnessEffort(effortObject.Type), nil
 }
 
 func HarnessSummaryPrompt() (string, error) {

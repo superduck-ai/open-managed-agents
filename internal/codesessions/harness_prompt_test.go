@@ -127,9 +127,10 @@ func TestHarnessModelEffortResolution(t *testing.T) {
 	}{
 		{name: "root object effort", root: rootHigh, want: "high"},
 		{name: "root string effort", root: rootString, want: "xhigh"},
-		{name: "inline inherits root effort", root: rootHigh, child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"helper"}`)}, want: "high"},
+		{name: "subagent without model does not inherit root effort", root: rootHigh, child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"helper"}`)}, want: ""},
 		{name: "specialist overrides effort", root: rootHigh, child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"researcher","model":{"id":"child","effort":{"type":"low"}}}`)}, want: "low"},
 		{name: "specialist model without effort clears root effort", root: rootHigh, child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"researcher","model":{"id":"child"}}`)}, want: ""},
+		{name: "invalid effort value normalized to empty", root: json.RawMessage(`{"model":{"id":"claude-sonnet-4-6","effort":"none"}}`), want: ""},
 		{name: "string model snapshot", root: json.RawMessage(`{"model":"claude-sonnet-4-6"}`), want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,5 +139,12 @@ func TestHarnessModelEffortResolution(t *testing.T) {
 				t.Fatalf("HarnessModelEffort = %q, %v, want %q", got, err, tc.want)
 			}
 		})
+	}
+	inlineSnapshot, err := harnessInlineSnapshot(rootHigh, "helper")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := HarnessModelEffort(db.HarnessTurnClaim{Subagent: &db.SessionThread{AgentSnapshot: inlineSnapshot}}, rootHigh); err != nil || got != "" {
+		t.Fatalf("inline snapshot inherited parent effort: %q, %v", got, err)
 	}
 }

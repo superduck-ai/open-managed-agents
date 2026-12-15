@@ -237,8 +237,8 @@ func TestHarnessModelPropagatesEffortAndInterleavedThinking(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _ = model.Complete(t.Context(), []cloudharness.Message{cloudharness.UserMessage{Text: "Think hard."}})
-		if !strings.Contains(gotBeta, "interleaved-thinking-2025-05-14") {
-			t.Fatalf("anthropic-beta = %q, want interleaved-thinking-2025-05-14", gotBeta)
+		if strings.Contains(gotBeta, "interleaved-thinking-2025-05-14") {
+			t.Fatalf("anthropic-beta = %q, want no interleaved-thinking-2025-05-14 for effort", gotBeta)
 		}
 		if gotBody.OutputConfig == nil || gotBody.OutputConfig.Effort != "high" {
 			t.Fatalf("output_config = %+v, want effort high", gotBody.OutputConfig)

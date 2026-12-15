@@ -91,7 +91,7 @@ func TestClientCompleteAnthropicAndOpenAICompat(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(gotBeta, "interleaved-thinking-2025-05-14") || gotUserAgent != "oma-test/1.0" {
+		if strings.Contains(gotBeta, "interleaved-thinking-2025-05-14") || gotUserAgent != "oma-test/1.0" {
 			t.Fatalf("headers beta=%q ua=%q", gotBeta, gotUserAgent)
 		}
 		if gotBody.OutputConfig == nil || gotBody.OutputConfig.Effort != "high" || len(gotBody.Tools) != 1 || gotBody.Tools[0].Name != "Bash" {
@@ -151,6 +151,58 @@ func TestClientCompleteAnthropicAndOpenAICompat(t *testing.T) {
 		}
 		if completed.Message.TextContent("") != "done" || len(completed.Message.ReasoningBlocks()) != 1 || completed.Message.ReasoningBlocks()[0].Provider != "openai" {
 			t.Fatalf("unexpected completed message: %+v", completed)
+		}
+	})
+
+	t.Run("responses_non_openai_and_openai_models", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			modelID string
+			effort  string
+		}{
+			{name: "non-openai model preserves reasoning.effort via transport", modelID: "glm-5.3-flash", effort: "low"},
+			{name: "openai reasoning model sends reasoning.effort", modelID: "gpt-5.4", effort: "high"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotPath string
+				var gotBody struct {
+					Model     string `json:"model"`
+					Reasoning *struct {
+						Effort string `json:"effort"`
+					} `json:"reasoning"`
+				}
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotPath = r.URL.Path
+					if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+						t.Errorf("decode responses body: %v", err)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":{"message":"captured"}}`))
+				}))
+				defer server.Close()
+
+				caller := llmfantasy.NewClient()
+				maxTok := int64(1024)
+				_, _ = caller.Complete(t.Context(), llm.CallRequest{
+					BaseURL:         server.URL,
+					APIKey:          "test-key",
+					APIBackend:      llm.APIBackendResponses,
+					Provider:        "responses",
+					ModelID:         tc.modelID,
+					Effort:          tc.effort,
+					MaxOutputTokens: &maxTok,
+					Prompt:          harness.AssembledPrompt{System: "Sys."},
+					History:         []harness.Message{harness.UserMessage{Text: "hi"}},
+					HTTPClient:      server.Client(),
+				})
+				if gotPath != "/v1/responses" || gotBody.Model != tc.modelID {
+					t.Fatalf("path=%q model=%q", gotPath, gotBody.Model)
+				}
+				if gotBody.Reasoning == nil || gotBody.Reasoning.Effort != tc.effort {
+					t.Fatalf("reasoning = %+v, want effort %q", gotBody.Reasoning, tc.effort)
+				}
+			})
 		}
 	})
 

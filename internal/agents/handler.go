@@ -489,6 +489,7 @@ func (h *Handler) stateFromUpdate(r *http.Request, principal auth.Principal, cur
 		if err != nil {
 			return agentState{}, err
 		}
+		model = retainEffortOnSameModelUpdate(current.Model, body.Model, model)
 		modelRaw, err = jsonx.Encode(model)
 		if err != nil {
 			return agentState{}, err

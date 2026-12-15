@@ -433,11 +433,30 @@ func harnessInlineSnapshot(parent json.RawMessage, name string) (json.RawMessage
 	if err := json.Unmarshal(parent, &snapshot); err != nil {
 		return nil, err
 	}
+	if len(snapshot.Model) > 0 {
+		snapshot.Model = stripModelEffort(snapshot.Model)
+	}
 	if len(snapshot.MCPServers) == 0 {
 		snapshot.MCPServers = json.RawMessage(`[]`)
 	}
 	snapshot.Type, snapshot.Name, snapshot.System = "inline", name, ""
 	return json.Marshal(snapshot)
+}
+
+func stripModelEffort(raw json.RawMessage) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return raw
+	}
+	if _, hasEffort := fields["effort"]; !hasEffort {
+		return raw
+	}
+	delete(fields, "effort")
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return encoded
 }
 
 func failedHarnessDelegation(text string) sessioncontract.HarnessToolResult {

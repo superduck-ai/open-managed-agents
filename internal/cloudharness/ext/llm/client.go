@@ -11,6 +11,7 @@ import (
 const (
 	APIBackendMessages        = "messages"
 	APIBackendChatCompletions = "chat_completions"
+	APIBackendResponses       = "responses"
 	DefaultStreamIdleTimeout  = 5 * time.Minute
 )
 

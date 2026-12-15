@@ -27,3 +27,28 @@ func normalizeModelEffort(raw json.RawMessage) (*modelEffort, error) {
 		return nil, errInvalidModelEffort
 	}
 }
+
+func modelRawHasEffortField(raw json.RawMessage) bool {
+	if len(raw) == 0 || httpapi.IsJSONNull(raw) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	_, ok := fields["effort"]
+	return ok
+}
+
+func retainEffortOnSameModelUpdate(currentRaw, requestRaw json.RawMessage, next normalizedAgentModel) normalizedAgentModel {
+	if modelRawHasEffortField(requestRaw) {
+		return next
+	}
+	current, err := normalizeModel(currentRaw)
+	if err != nil || current.ID != next.ID || current.Effort == nil {
+		return next
+	}
+	effortCopy := *current.Effort
+	next.Effort = &effortCopy
+	return next
+}

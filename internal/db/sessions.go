@@ -383,8 +383,16 @@ func (d *DB) UpdateSession(ctx context.Context, next Session, event SessionEvent
 			return err
 		}
 		write, err := insertSessionEventTx(ctx, executor, &updated, primary.thread(), event)
+		if err != nil {
+			return err
+		}
 		stored = write.Event
-		return err
+		if updated.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && updated.BudgetReachedAt == nil {
+			if _, err := resumeHarnessBudgetTx(ctx, executor, updated); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	return updated, stored, err
 }

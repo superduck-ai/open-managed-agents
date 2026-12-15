@@ -21,6 +21,7 @@ const (
 	choiceResponseKind     = db.HarnessChoiceResponse
 	toolResultKind         = db.HarnessToolResult
 	subagentResultKind     = db.HarnessSubagentResult
+	budgetResumedKind      = db.HarnessBudgetResumed
 	natsErrDupInProcess    = jetstream.ErrorCode(10158)
 	publishDupRetryAttempt = 4
 	publishDupRetryDelay   = 50 * time.Millisecond
@@ -77,6 +78,8 @@ func (s natsInputSender) SendToInputQueue(ctx context.Context, message cloudharn
 		envelope.Kind = toolResultKind
 	case cloudharness.SubagentResultReady:
 		envelope.Kind = subagentResultKind
+	case cloudharness.BudgetResumed:
+		envelope.Kind = budgetResumedKind
 	default:
 		return errors.New("unsupported harness NATS input")
 	}
@@ -180,7 +183,7 @@ func (e deliveryEnvelope) claim() db.HarnessTurnDelivery {
 
 func (e deliveryEnvelope) resumeKind() string {
 	switch e.Kind {
-	case choiceResponseKind, toolResultKind, subagentResultKind:
+	case choiceResponseKind, toolResultKind, subagentResultKind, budgetResumedKind:
 		return e.Kind
 	default:
 		return ""

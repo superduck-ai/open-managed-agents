@@ -9,6 +9,7 @@ import (
 
 type SessionUsageTotals struct {
 	ListCostCents            int64
+	ListCostMicroCents       int64
 	InputTokens              int64
 	OutputTokens             int64
 	CacheReadInputTokens     int64
@@ -37,7 +38,8 @@ func sumUsageTotals(ctx context.Context, mapper SessionUsageMapper, params sessi
 		return SessionUsageTotals{}, err
 	}
 	return SessionUsageTotals{
-		ListCostCents:            row.ListCostCents,
+		ListCostCents:            billing.RoundMicroCentsToCents(row.ListCostMicroCents),
+		ListCostMicroCents:       row.ListCostMicroCents,
 		InputTokens:              row.InputTokens,
 		OutputTokens:             row.OutputTokens,
 		CacheReadInputTokens:     row.CacheReadInputTokens,
@@ -61,7 +63,7 @@ func checkSessionBudget(ctx context.Context, executor yourbatis.Executor, sessio
 	if err != nil {
 		return err
 	}
-	if limit <= billing.TotalListCostCents(totals.ListCostCents, totals.WebSearchRequests, totals.ActiveSeconds) {
+	if billing.BudgetLimitMicroCents(limit) <= billing.TotalListCostMicroCents(totals.ListCostMicroCents, totals.WebSearchRequests, totals.ActiveSeconds) {
 		return ErrSessionBudgetNotRaised
 	}
 	return nil

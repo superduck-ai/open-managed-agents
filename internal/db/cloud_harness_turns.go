@@ -137,7 +137,7 @@ func (r harnessTurnRow) reference(scope HarnessTurnRef) HarnessTurnRef {
 
 func (r harnessTurnRow) active() bool {
 	switch r.State {
-	case "pending", "running", HarnessWaitingChoice, HarnessWaitingTool, HarnessWaitingSubagent:
+	case "pending", "running", HarnessWaitingChoice, HarnessWaitingTool, HarnessWaitingSubagent, HarnessWaitingBudget:
 		return true
 	default:
 		return false
@@ -186,7 +186,7 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	if err != nil {
 		return HarnessTurnClaim{}, err
 	}
-	if row.State == "completed" || row.State == "failed" || row.State == HarnessWaitingChoice || row.State == HarnessWaitingSubagent || row.State == HarnessInterrupted {
+	if row.State == "completed" || row.State == "failed" || row.State == HarnessWaitingChoice || row.State == HarnessWaitingSubagent || row.State == HarnessWaitingBudget || row.State == HarnessInterrupted {
 		return HarnessTurnClaim{State: row.State}, nil
 	}
 	if row.ResumeInputUUID != nil && delivery.InputUUID != *row.ResumeInputUUID {
@@ -748,4 +748,63 @@ func resolveQueuedTurnTraceAnchor(ctx context.Context, turns HarnessTurnMapper, 
 	}
 	anchor.TraceID = tracecontext.NewTraceID()
 	return anchor, nil
+}
+
+func (d *DB) ParkHarnessBudget(ctx context.Context, lease HarnessTurnLease) (bool, error) {
+	lease = lease.normalized()
+	var parked bool
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		session, found, txErr := NewSessionMapper(executor).FindByUUID(ctx, lease.Ref.WorkspaceUUID, lease.Ref.SessionUUID)
+		if txErr != nil {
+			return txErr
+		}
+		if !found {
+			return ErrNotFound
+		}
+		locked, txErr := lockSessionForEvents(ctx, NewSessionMapper(executor), lease.Ref.WorkspaceUUID, session.ExternalID)
+		if txErr != nil {
+			return txErr
+		}
+		mapper := NewCloudHarnessMapper(executor)
+		if locked.BudgetReachedAt == nil {
+			if _, txErr := mapper.ReleaseTurn(ctx, lease); txErr != nil {
+				return txErr
+			}
+			return mapper.RevokeModelLease(ctx, lease)
+		}
+		if txErr := requireHarnessLease(mapper.ParkBudget(ctx, lease)); txErr != nil {
+			return txErr
+		}
+		if txErr := mapper.RevokeModelLease(ctx, lease); txErr != nil {
+			return txErr
+		}
+		parked = true
+		return nil
+	})
+	return parked, err
+}
+
+func resumeHarnessBudgetTx(ctx context.Context, executor yourbatis.Executor, session Session) (bool, error) {
+	mapper := NewCloudHarnessMapper(executor)
+	rows, err := mapper.ListWaitingBudget(ctx, session.UUID)
+	if err != nil || len(rows) == 0 {
+		return false, err
+	}
+	resumed := false
+	for _, row := range rows {
+		count, err := mapper.ResumeBudget(ctx, harnessBudgetResumeParams{
+			SessionUUID: row.SessionUUID,
+			ThreadUUID:  row.ThreadUUID,
+			TurnUUID:    row.UUID,
+			InputUUID:   uuid.NewString(),
+			ResumeKind:  HarnessBudgetResumed,
+		})
+		if err != nil {
+			return false, err
+		}
+		if count > 0 {
+			resumed = true
+		}
+	}
+	return resumed, nil
 }

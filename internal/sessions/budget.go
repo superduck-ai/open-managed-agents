@@ -16,7 +16,6 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
-	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 func (h *Handler) prepareCreateBudget(ctx context.Context, principal auth.Principal, snapshot, raw json.RawMessage) (json.RawMessage, error) {
@@ -77,10 +76,15 @@ func budgetGate(eventType string) error {
 	)
 }
 
-// sessionUsageJSON renders the contract-shaped usage object for a session or
-// thread. budget is echoed verbatim (null when absent).
+func sessionUsageModelMicroCents(totals db.SessionUsageTotals) int64 {
+	if totals.ListCostMicroCents != 0 {
+		return totals.ListCostMicroCents
+	}
+	return totals.ListCostCents * billing.MicroCentsPerCent
+}
+
 func sessionUsageJSON(totals db.SessionUsageTotals, budget json.RawMessage) json.RawMessage {
-	totalCents := billing.TotalListCostCents(totals.ListCostCents, totals.WebSearchRequests, totals.ActiveSeconds)
+	totalCents := billing.TotalDisplayListCostCents(sessionUsageModelMicroCents(totals), totals.WebSearchRequests, totals.ActiveSeconds)
 	payload := map[string]any{
 		"input_tokens":            totals.InputTokens,
 		"output_tokens":           totals.OutputTokens,
@@ -143,18 +147,32 @@ func sessionBudgetAmount(session db.Session) (int64, bool) {
 	return budget.MaxListCost.Amount, true
 }
 
-// enforceBudgetAfterEvents is called after a worker batch is persisted. It
-// refreshes the session usage projection and, when a budgeted session first
-// reaches its cap, marks the cap reached and emits the CMA budget_reached
-// event sequence: session.usage immediately followed by session.status_idle
-// with stop_reason budget_reached.
+func (h *Handler) refreshSessionUsageProjection(ctx context.Context, workspaceUUID, sessionID string) error {
+	if h == nil {
+		return nil
+	}
+	session, found, err := h.db.GetSession(ctx, workspaceUUID, sessionID)
+	if err != nil || !found {
+		return err
+	}
+	totals, err := h.db.SumSessionUsageTotals(ctx, workspaceUUID, sessionID)
+	if err != nil {
+		return fmt.Errorf("sum session usage: %w", err)
+	}
+	usage := sessionUsageJSON(totals, session.Budget)
+	if err := h.db.SetSessionUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage); err != nil {
+		return fmt.Errorf("set session usage: %w", err)
+	}
+	return nil
+}
+
 func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent) error {
 	if h == nil || len(events) == 0 {
 		return nil
 	}
 	interesting := false
 	for _, event := range events {
-		if event.EventType == "span.model_request_end" || event.EventType == "session.status_idle" || event.EventType == "session.thread_status_idle" {
+		if event.EventType == "span.model_request_end" || event.EventType == "agent.tool_result" || event.EventType == "session.status_idle" || event.EventType == "session.thread_status_idle" {
 			interesting = true
 			break
 		}
@@ -178,26 +196,21 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 	if !budgeted || session.BudgetReachedAt != nil {
 		return nil
 	}
-	if billing.TotalListCostCents(totals.ListCostCents, totals.WebSearchRequests, totals.ActiveSeconds) < budgetAmount {
+	if billing.TotalListCostMicroCents(sessionUsageModelMicroCents(totals), totals.WebSearchRequests, totals.ActiveSeconds) < billing.BudgetLimitMicroCents(budgetAmount) {
 		return nil
 	}
 	now := time.Now().UTC()
-	usageAt := now
-	idleAt := now.Add(time.Microsecond)
+	threadIdleAt := now
+	usageAt := now.Add(time.Microsecond)
+	idleAt := now.Add(2 * time.Microsecond)
+	threadIdleEvent := h.budgetReachedThreadIdleEvent(session, threadIdleAt)
 	usageEvent := h.sessionUsageEvent(session, usage, usageAt)
 	idleEvent := h.budgetReachedIdleEvent(session, idleAt)
-	created, err := h.eventPayloads.AppendSessionBudgetReachedEvents(ctx, session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{usageEvent, idleEvent}, db.SessionBudgetTransition{Budget: session.Budget, ReachedAt: now})
+	created, err := h.eventPayloads.AppendSessionBudgetReachedEvents(ctx, session.WorkspaceUUID, session.ExternalID, []db.SessionEvent{threadIdleEvent, usageEvent, idleEvent}, db.SessionBudgetTransition{Budget: session.Budget, ReachedAt: now})
 	if err != nil {
 		return fmt.Errorf("append budget reached events: %w", err)
 	}
 	h.codeSessions.PurgeWorkerEvents(ctx, created.RetiredCodeSessionIDs)
-	if session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && len(created.Events) > 0 {
-		h.codeSessions.PublishHarnessControl(ctx, db.HarnessControlSignal{
-			Action:      db.HarnessControlActionCancel,
-			Reason:      db.HarnessControlReasonBudgetReached,
-			SessionUUID: session.UUID,
-		})
-	}
 	h.publishSessionEvents(ctx, created.Events)
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, created.Events)
 	return nil
@@ -231,8 +244,32 @@ func (h *Handler) sessionUsageEvent(session db.Session, usage json.RawMessage, n
 	}
 }
 
-// budgetReachedIdleEvent builds the terminal session.status_idle event with
-// stop_reason budget_reached.
+func (h *Handler) budgetReachedThreadIdleEvent(session db.Session, now time.Time) db.SessionEvent {
+	eventID, _ := ids.New("sevt_")
+	payload, err := httpapi.MarshalRaw(map[string]any{
+		"id":           eventID,
+		"type":         "session.thread_status_idle",
+		"stop_reason":  map[string]any{"type": "budget_reached"},
+		"created_at":   httpapi.FormatTime(now),
+		"processed_at": now.Format(time.RFC3339),
+	})
+	if err != nil {
+		payload = json.RawMessage(`{"type":"session.thread_status_idle"}`)
+	}
+	return db.SessionEvent{
+		UUID:              uuid.NewV4().String(),
+		ExternalID:        eventID,
+		OrganizationUUID:  session.OrganizationUUID,
+		WorkspaceUUID:     session.WorkspaceUUID,
+		SessionUUID:       session.UUID,
+		SessionExternalID: session.ExternalID,
+		EventType:         "session.thread_status_idle",
+		Payload:           payload,
+		ProcessedAt:       now,
+		CreatedAt:         now,
+	}
+}
+
 func (h *Handler) budgetReachedIdleEvent(session db.Session, now time.Time) db.SessionEvent {
 	eventID, _ := ids.New("sevt_")
 	payload, err := httpapi.MarshalRaw(map[string]any{

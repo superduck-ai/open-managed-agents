@@ -160,8 +160,8 @@ func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, del
 }
 
 const (
-	defaultMaxOutputTokens = 16 * 1024
-	defaultContextWindow   = 262_144
+	defaultMaxOutputTokens = 256_000
+	defaultContextWindow   = 1_000_000
 )
 
 type modelConfig struct {

@@ -139,6 +139,8 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 	if phase == db.HarnessModelEnd && committed != nil {
 		if _, hasTools := committed.Pending.(cloudharness.ToolWork); hasTools {
 			h.codeSessions.TriggerHarnessToolExecuteDispatch()
+			h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
+			return h.refreshSessionUsageProjection(ctx, session.WorkspaceUUID, session.ExternalID)
 		}
 	}
 	if slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) {
@@ -227,6 +229,9 @@ func (h *Handler) PublishHarnessToolResult(ctx context.Context, codeSession db.C
 	if h.codeSessions != nil {
 		h.codeSessions.TriggerHarnessToolExecuteDispatch()
 	}
+	if len(published) > 0 {
+		return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, published)
+	}
 	return nil
 }
 
@@ -256,6 +261,10 @@ func (h *Handler) SettleWaitingHarnessTool(ctx context.Context, codeSession db.C
 	}
 	if settlement.PromotedExecutions > 0 && h.codeSessions != nil {
 		h.codeSessions.TriggerHarnessToolExecuteDispatch()
+	} else if len(published) > 0 {
+		if err := h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, published); err != nil {
+			return settlement, err
+		}
 	}
 	return settlement, nil
 }

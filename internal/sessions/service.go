@@ -492,6 +492,10 @@ func (h *Handler) updateSession(r *http.Request, principal auth.Principal, sessi
 	}
 	stored.Payload = event.Payload
 	h.publishSessionEvents(ctx, []db.SessionEvent{stored})
+	if updated.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && len(body.Budget) > 0 && updated.BudgetReachedAt == nil {
+		h.codeSessions.TriggerHarnessWake()
+		h.codeSessions.TriggerHarnessTurnDispatch()
+	}
 	h.enqueuePrincipalWebhook(ctx, principal, stored.EventType, updated.ExternalID, nil, updated.UpdatedAt)
 	return updated, nil
 }

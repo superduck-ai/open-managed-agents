@@ -6,8 +6,12 @@
 <mapper namespace="SessionUsageMapper">
     <select id="SumUsageTotals" result="optional" resultType="sessionUsageTotalsRow">
         SELECT
-            COALESCE(SUM(CASE WHEN e.payload->'billing'->>'list_cost' ~ '^[0-9]+$'
-                THEN CAST(e.payload->'billing'->>'list_cost' AS bigint) END), 0) AS list_cost_cents,
+            COALESCE(SUM(CASE
+                WHEN e.payload->'billing'->>'list_cost_micro_cents' ~ '^[0-9]+$'
+                    THEN CAST(e.payload->'billing'->>'list_cost_micro_cents' AS bigint)
+                WHEN e.payload->'billing'->>'list_cost' ~ '^[0-9]+$'
+                    THEN CAST(e.payload->'billing'->>'list_cost' AS bigint) * 1000000
+                END), 0) AS list_cost_micro_cents,
             COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->>'input_tokens' ~ '^[0-9]+$'
                 THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->>'input_tokens' AS bigint) END), 0) AS input_tokens,
             COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->>'output_tokens' ~ '^[0-9]+$'

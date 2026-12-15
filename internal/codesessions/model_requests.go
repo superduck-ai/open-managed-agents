@@ -757,11 +757,16 @@ func modelRequestBilling(calculator *billing.Calculator, model string, usage Mod
 			counters.CacheCreationInputTokens = counters.CacheWrite5mTokens + counters.CacheWrite1hTokens
 		}
 	}
-	cents, priced := calculator.BudgetRequestCents(model, counters)
+	microCents, priced := calculator.BudgetRequestMicroCents(model, counters)
 	if !priced {
 		return nil
 	}
-	return map[string]string{"list_cost": strconv.FormatInt(cents, 10), "currency": "USD"}
+	cents := billing.RoundMicroCentsToCents(microCents)
+	return map[string]string{
+		"list_cost":             strconv.FormatInt(cents, 10),
+		"list_cost_micro_cents": strconv.FormatInt(microCents, 10),
+		"currency":              "USD",
+	}
 }
 
 func harnessAssistantMessage(result ModelRequestResult) harness.AssistantMessage {

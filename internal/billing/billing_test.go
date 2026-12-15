@@ -183,11 +183,40 @@ func TestMeteringCents(t *testing.T) {
 }
 
 func TestTotalListCostCents(t *testing.T) {
-	// 1800 active seconds = 0.5h at $0.08/h = 4 cents.
 	got := TotalListCostCents(1800, 5, 1800)
 	want := int64(1800 + 5*WebSearchCentsPerRequest + 4)
 	if got != want {
 		t.Fatalf("TotalListCostCents = %d, want %d", got, want)
+	}
+}
+
+func TestSubCentAccumulationAndDisplayRounding(t *testing.T) {
+	calculator := NewCalculator(map[string]ModelPrice{
+		"cheap": {Rates: &Rates{Input: new("1"), Output: new("0")}},
+	})
+	perRequest, ok := calculator.BudgetRequestMicroCents("cheap", TokenUsage{InputTokens: 1500})
+	if !ok || perRequest != 150_000 {
+		t.Fatalf("BudgetRequestMicroCents = (%d, %v), want (150000, true)", perRequest, ok)
+	}
+	if got := RoundMicroCentsToCents(perRequest); got != 0 {
+		t.Fatalf("single sub-cent request display = %d, want 0", got)
+	}
+	tenRequests := perRequest * 10
+	if TotalListCostMicroCents(tenRequests, 0, 0) < BudgetLimitMicroCents(1) {
+		t.Fatalf("ten 0.15-cent requests did not reach 1-cent budget: %d", tenRequests)
+	}
+	if got := TotalDisplayListCostCents(tenRequests, 0, 0); got != 2 {
+		t.Fatalf("ten 0.15-cent requests display = %d, want 2", got)
+	}
+	eightTenths, ok := calculator.BudgetRequestMicroCents("cheap", TokenUsage{InputTokens: 8000})
+	if !ok || eightTenths != 800_000 {
+		t.Fatalf("BudgetRequestMicroCents(0.8c) = (%d, %v), want (800000, true)", eightTenths, ok)
+	}
+	if got := TotalDisplayListCostCents(eightTenths, 0, 0); got != 1 {
+		t.Fatalf("0.8-cent request display = %d, want 1", got)
+	}
+	if TotalListCostMicroCents(eightTenths, 0, 0) >= BudgetLimitMicroCents(1) {
+		t.Fatalf("0.8-cent request prematurely reached 1-cent budget: %d", eightTenths)
 	}
 }
 

@@ -84,6 +84,8 @@ type ChoiceResponse struct{}
 
 type ToolResultReady struct{}
 
+type BudgetResumed struct{}
+
 type SubagentResultReady struct{}
 
 type ResumeThread struct{}
@@ -494,6 +496,7 @@ func (UnknownMessage) conversationMessage()   {}
 
 func (ChoiceResponse) stepInput()      {}
 func (ToolResultReady) stepInput()     {}
+func (BudgetResumed) stepInput()       {}
 func (SubagentResultReady) stepInput() {}
 
 func (UserMessage) stepInput()  {}

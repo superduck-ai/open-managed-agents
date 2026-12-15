@@ -170,8 +170,46 @@ func (c *Calculator) ModelRequestCents(model string, usage TokenUsage) (cents in
 	return c.modelRequestCents(model, usage, false)
 }
 
+const MicroCentsPerCent int64 = 1_000_000
+
 func (c *Calculator) BudgetRequestCents(model string, usage TokenUsage) (cents int64, ok bool) {
 	return c.modelRequestCents(model, usage, true)
+}
+
+func (c *Calculator) BudgetRequestMicroCents(model string, usage TokenUsage) (microCents int64, ok bool) {
+	if c == nil {
+		return 0, false
+	}
+	price, priced := c.Models[normalizeModelName(model)]
+	if !priced || price.Rates == nil {
+		return 0, false
+	}
+	rates := price.effectiveRates(usage).fillMissingCacheRates()
+	return rates.costMicroCents(usage, price.ExchangeRate)
+}
+
+func RoundMicroCentsToCents(microCents int64) int64 {
+	if microCents <= 0 {
+		return 0
+	}
+	return (microCents + MicroCentsPerCent/2) / MicroCentsPerCent
+}
+
+func MeteringMicroCents(webSearchRequests int64, activeSeconds float64) int64 {
+	activeMicroCents := int64(math.Round(activeSeconds / 3600 * ActiveTimeCentsPerHour * float64(MicroCentsPerCent)))
+	return webSearchRequests*WebSearchCentsPerRequest*MicroCentsPerCent + activeMicroCents
+}
+
+func TotalListCostMicroCents(modelMicroCents, webSearchRequests int64, activeSeconds float64) int64 {
+	return modelMicroCents + MeteringMicroCents(webSearchRequests, activeSeconds)
+}
+
+func TotalDisplayListCostCents(modelMicroCents, webSearchRequests int64, activeSeconds float64) int64 {
+	return RoundMicroCentsToCents(TotalListCostMicroCents(modelMicroCents, webSearchRequests, activeSeconds))
+}
+
+func BudgetLimitMicroCents(limitCents int64) int64 {
+	return limitCents * MicroCentsPerCent
 }
 
 func (c *Calculator) modelRequestCents(model string, usage TokenUsage, fillMissingCache bool) (cents int64, ok bool) {

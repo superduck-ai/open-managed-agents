@@ -307,6 +307,16 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 		return &task, nil
 	}
 	if state == "running" {
+		if errors.Is(runErr, db.ErrSessionBudgetReached) {
+			parked, parkErr := w.database.ParkHarnessBudget(ctx, lease)
+			if parkErr == nil {
+				if parked {
+					return nil, w.acknowledge(ctx, message, lease.Ref, db.HarnessWaitingBudget)
+				}
+				return nil, redeliver(message, nil)
+			}
+			runErr = errors.Join(runErr, parkErr)
+		}
 		if errors.Is(runErr, cloudharness.ErrStepRejected) {
 			if acked, settleErr := w.settleRejectedRunning(ctx, claim, message, runErr); acked {
 				return nil, settleErr

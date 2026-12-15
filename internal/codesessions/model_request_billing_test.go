@@ -25,7 +25,20 @@ func TestModelRequestBillingCountsMissingCacheRead(t *testing.T) {
 		t.Fatal("HasModel(priced) = false")
 	}
 	got := modelRequestBilling(calculator, "priced", ModelRequestUsage{CacheReadInputTokens: new(int64(1_000_000))})
-	if got["list_cost"] != "300" || got["currency"] != "USD" {
+	if got["list_cost"] != "300" || got["list_cost_micro_cents"] != "300000000" || got["currency"] != "USD" {
 		t.Fatalf("缺失缓存读取单价被记成 %v，期望 300 USD", got)
+	}
+}
+
+func TestModelRequestBillingPreservesSubCentMicroCents(t *testing.T) {
+	calculator := billing.NewCalculator(map[string]billing.ModelPrice{
+		"deepseek/deepseek-v4-pro": {Rates: &billing.Rates{Input: new("0.789356"), Output: new("1.5687"), CacheRead: new("0.2")}},
+	})
+	got := modelRequestBilling(calculator, "deepseek/deepseek-v4-pro", ModelRequestUsage{
+		InputTokens:  new(int64(2339)),
+		OutputTokens: new(int64(134)),
+	})
+	if got["list_cost"] != "0" || got["list_cost_micro_cents"] != "205651" || got["currency"] != "USD" {
+		t.Fatalf("sub-cent billing = %v", got)
 	}
 }

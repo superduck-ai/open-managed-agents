@@ -19,7 +19,7 @@
               SELECT 1 FROM harness_thread_state st
               WHERE st.session_uuid = t.session_uuid
                 AND st.thread_uuid = t.thread_uuid
-                AND st.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent')
+                AND st.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent', 'waiting_budget')
           )
     </sql>
     <insert id="Insert" result="exec">

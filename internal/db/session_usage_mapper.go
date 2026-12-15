@@ -5,7 +5,7 @@ import "context"
 //go:generate go tool sqlmapgen -dir $PWD -mapper SessionUsageMapper -sql ./session_usage_mapper.xml -out ./session_usage_mapper.sqlmap.gen.go -dialect postgres
 
 type sessionUsageTotalsRow struct {
-	ListCostCents            int64 `db:"list_cost_cents"`
+	ListCostMicroCents       int64 `db:"list_cost_micro_cents"`
 	InputTokens              int64 `db:"input_tokens"`
 	OutputTokens             int64 `db:"output_tokens"`
 	CacheReadInputTokens     int64 `db:"cache_read_input_tokens"`

@@ -325,6 +325,14 @@ type harnessToolEventScopeRow struct {
 	ThreadUUID            string `db:"thread_uuid"`
 }
 
+type harnessBudgetResumeParams struct {
+	SessionUUID string
+	ThreadUUID  string
+	TurnUUID    string
+	InputUUID   string
+	ResumeKind  string
+}
+
 type CloudHarnessMapper interface {
 	CreateForInput(ctx context.Context, params harnessCreateTurnParams) (harnessTurnRow, error)
 	UpdateTurnTraceSegment(ctx context.Context, ref HarnessTurnRef, turnSpanID string, segmentStartedAt int64) (int64, error)
@@ -351,6 +359,9 @@ type CloudHarnessMapper interface {
 	CancelTurnToolExecutions(ctx context.Context, ref HarnessTurnRef) error
 	ListUnsettledSandboxToolEvents(ctx context.Context, limit int) ([]harnessUnsettledSandboxEventRow, error)
 	ParkTool(ctx context.Context, params harnessLeaseParams, toolUUID string) (int64, error)
+	ParkBudget(ctx context.Context, lease HarnessTurnLease) (int64, error)
+	ListWaitingBudget(ctx context.Context, sessionUUID string) ([]harnessTurnRow, error)
+	ResumeBudget(ctx context.Context, params harnessBudgetResumeParams) (int64, error)
 	ListReadyInputs(ctx context.Context, limit int) ([]harnessWakeRow, error)
 	MarkInputPublished(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
 	GrantModelLease(ctx context.Context, params harnessClaimParams) (int64, error)

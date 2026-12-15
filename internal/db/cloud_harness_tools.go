@@ -24,6 +24,7 @@ const (
 	HarnessWaitingChoice          = "waiting_choice"
 	HarnessWaitingTool            = "waiting_tool"
 	HarnessWaitingSubagent        = "waiting_subagent"
+	HarnessWaitingBudget          = "waiting_budget"
 	HarnessInterrupted            = "interrupted"
 )
 

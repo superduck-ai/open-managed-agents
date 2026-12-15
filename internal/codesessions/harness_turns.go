@@ -523,6 +523,8 @@ func (s *Service) publishHarnessWake(ctx context.Context, input db.HarnessWake) 
 		content = cloudharness.ToolResultReady{}
 	case db.HarnessSubagentResult:
 		content = cloudharness.SubagentResultReady{}
+	case db.HarnessBudgetResumed:
+		content = cloudharness.BudgetResumed{}
 	default:
 		return db.ErrInvalidState
 	}

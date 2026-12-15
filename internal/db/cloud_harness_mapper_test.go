@@ -243,7 +243,33 @@ func TestHarnessInterruptTurnBindings(t *testing.T) {
 		bound:     buildCloudHarnessMapperInterruptTurn(yourbatis.DialectPostgres, harnessInterruptParams{Ref: ref, State: HarnessInterrupted}),
 		wantID:    "CloudHarnessMapper.InterruptTurn", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"params.State", "params.TaskUUID", "params.ToolUUID", "params.Kind", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID"},
-		wantSQLFragments:  []string{"lease_token_hash = NULL", "'lease_until', NULL", "thread_uuid = $6", "execution->>'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent')"},
+		wantSQLFragments:  []string{"lease_token_hash = NULL", "'lease_until', NULL", "thread_uuid = $6", "execution->>'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent', 'waiting_budget')"},
+	})
+}
+
+func TestHarnessBudgetParkAndResumeBindings(t *testing.T) {
+	ref := HarnessTurnRef{UUID: "turn", OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session", ThreadUUID: "thread"}
+	lease := HarnessTurnLease{Ref: ref, CodeSessionUUID: "code", Epoch: 4}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperParkBudgetStatement,
+		bound:     buildCloudHarnessMapperParkBudget(yourbatis.DialectPostgres, lease),
+		wantID:    "CloudHarnessMapper.ParkBudget", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"lease.Ref.SessionUUID", "lease.Ref.ThreadUUID", "lease.Ref.UUID", "lease.Epoch"},
+		wantSQLFragments:  []string{"'state', 'waiting_budget'", "'lease_until', NULL", "'model_started_at', NULL"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperListWaitingBudgetStatement,
+		bound:     buildCloudHarnessMapperListWaitingBudget(yourbatis.DialectPostgres, "session"),
+		wantID:    "CloudHarnessMapper.ListWaitingBudget", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"sessionUUID"},
+		wantSQLFragments:  []string{"execution->>'state' = 'waiting_budget'", "FOR UPDATE"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperResumeBudgetStatement,
+		bound:     buildCloudHarnessMapperResumeBudget(yourbatis.DialectPostgres, harnessBudgetResumeParams{SessionUUID: "session", ThreadUUID: "thread", TurnUUID: "turn", InputUUID: "resume-1", ResumeKind: HarnessBudgetResumed}),
+		wantID:    "CloudHarnessMapper.ResumeBudget", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.InputUUID", "params.ResumeKind", "params.SessionUUID", "params.ThreadUUID", "params.TurnUUID"},
+		wantSQLFragments:  []string{"'state', 'pending'", "'wake_pending', true", "execution->>'state' = 'waiting_budget'"},
 	})
 }
 

@@ -191,8 +191,8 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Errorf("decode model request: %v", err)
-		} else if request.MaxTokens != 16384 {
-			t.Errorf("model output budget = %d, want 16384", request.MaxTokens)
+		} else if request.MaxTokens != 256_000 {
+			t.Errorf("model output budget = %d, want 256000", request.MaxTokens)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, event := range []struct {

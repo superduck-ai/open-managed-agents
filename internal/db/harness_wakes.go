@@ -6,6 +6,7 @@ const (
 	HarnessChoiceResponse = "choice_response"
 	HarnessToolResult     = "tool_result"
 	HarnessSubagentResult = "subagent_result"
+	HarnessBudgetResumed  = "budget_resumed"
 )
 
 type HarnessWake struct {

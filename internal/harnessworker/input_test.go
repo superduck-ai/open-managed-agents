@@ -129,6 +129,7 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 		{choiceResponseKind, cloudharness.ChoiceResponse{}},
 		{toolResultKind, cloudharness.ToolResultReady{}},
 		{subagentResultKind, cloudharness.SubagentResultReady{}},
+		{budgetResumedKind, cloudharness.BudgetResumed{}},
 	} {
 		id := uuid.NewString()
 		message := cloudharness.InputMessage{GroupID: thread, Content: wake.content}

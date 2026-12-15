@@ -582,8 +582,11 @@ func TestWorkerCompactionConfigValidationAndOutputBudgetHelper(t *testing.T) {
 	if got := effectiveCompactionMaxOutputTokens(8192, 1234); got != 1234 {
 		t.Fatalf("effectiveCompactionMaxOutputTokens(8192, 1234) = %d, want 1234", got)
 	}
-	if got := effectiveCompactionMaxOutputTokens(0, 65536); got != defaultMaxOutputTokens {
-		t.Fatalf("effectiveCompactionMaxOutputTokens(0, 65536) = %d, want %d", got, defaultMaxOutputTokens)
+	if got := effectiveCompactionMaxOutputTokens(0, 65536); got != 65536 {
+		t.Fatalf("effectiveCompactionMaxOutputTokens(0, 65536) = %d, want 65536", got)
+	}
+	if got := effectiveCompactionMaxOutputTokens(0, 300_000); got != defaultMaxOutputTokens {
+		t.Fatalf("effectiveCompactionMaxOutputTokens(0, 300000) = %d, want %d", got, defaultMaxOutputTokens)
 	}
 	if got := effectiveCompactionMaxOutputTokens(131072, 65536); got != 65536 {
 		t.Fatalf("effectiveCompactionMaxOutputTokens(131072, 65536) = %d, want 65536", got)

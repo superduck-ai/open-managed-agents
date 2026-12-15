@@ -2,7 +2,7 @@
 
 会话和部署可以在创建时设置 USD 预算，金额使用整数字符串表示美分。部署创建的会话继承预算；会话预算修改必须高于累计费用，移除后不能重新添加。带预算的最终 Agent 快照中的 `model.id`（兼容字符串 `model`）必须引用已配置价格的模型；metadata 和工具配置中的同名字段不参与校验。
 
-模型费用由模型代理完成每次请求时生成预算费用，写入 `span.model_request_end.billing`；不再从 Worker 的回合汇总结果合成计费事件，避免重复计费。预算查询优先读取主分支的 `model_usage` 协议，同时兼容旧事件的 `usage`；外置事件摘要保留计量字段。计费入口只接收固定的四项整数 Token 计数，不解析 Worker 汇总格式。输入、输出、缓存读写分别按请求开始时固定的价格目录快照计算，使用十进制有理数汇总，每次请求按半分向上舍入到美分，避免二进制浮点导致少计。上游流式和非流式响应中的 `server_tool_use.web_search_requests` 保留到 `model_usage`，由费用聚合计入搜索费用。活跃时间与 Token/请求费用分别聚合：`usage.active_seconds` 使用自有线程 running/idle 状态区间的并集，Session 包含 primary 与全部 child，单线程按自己的区间计算；`stats.active_seconds` 保留各线程区间之和。单会话和单线程 GET 刷新用量时使用同一活动时长函数，不用并发模型请求时长之和覆盖公开活动时长。未初始化 usage 的线程 GET 保留 null，与 List 和 SDK presence 一致，不把空聚合伪装为真实零值。
+模型费用由模型代理完成每次请求时生成预算费用，写入 `span.model_request_end.billing`；不再从 Worker 的回合汇总结果合成计费事件，避免重复计费。预算查询优先读取主分支的 `model_usage` 协议，同时兼容旧事件的 `usage`；外置事件摘要保留计量字段。计费入口只接收固定的四项整数 Token 计数，不解析 Worker 汇总格式。输入、输出、缓存读写分别按请求开始时固定的价格目录快照计算，使用十进制有理数计算精确的 micro-cents（1 美分 = `1_000_000` micro-cents）并写入 `billing.list_cost_micro_cents`（同时保留整美分 `billing.list_cost` 兼容历史读路径），跨请求累加、预算触顶判断和提高预算下限校验均基于精确 micro-cents 汇总，仅在对外序列化 `usage.list_cost.amount` 时按半分向上舍入到整美分，避免低单价模型多次小请求每次舍入为 0 绕过预算上限，也保证展示舍入值与精确触顶判断分离。上游流式和非流式响应中的 `server_tool_use.web_search_requests` 保留到 `model_usage`，由费用聚合计入搜索费用。活跃时间与 Token/请求费用分别聚合：`usage.active_seconds` 使用自有线程 running/idle 状态区间的并集，Session 包含 primary 与全部 child，单线程按自己的区间计算；`stats.active_seconds` 保留各线程区间之和。单会话和单线程 GET 刷新用量时使用同一活动时长函数，不用并发模型请求时长之和覆盖公开活动时长。未初始化 usage 的线程 GET 保留 null，与 List 和 SDK presence 一致，不把空聚合伪装为真实零值。
 
 `ModelRequestCents` 在任一非零用量缺少对应单价时保持未知，不把缺价写成 0，分析账本仍据此把请求标为未定价。会话预算使用 `BudgetRequestCents`：模型已有输入和输出单价时，非零缓存读取若缺少读取单价，按输入单价计入 `list_cost`；非零缓存写入若缺少对应单价，优先沿用已有的 5 分钟写入价（Anthropic 目录把通用写入价挪到 5 分钟后会留下空的通用写入价），否则按输入单价计入。因此这类请求不会从预算汇总中消失，达到上限后仍停止新的模型请求。思考输出、图像输出等仍无法区分的类别继续保持未知，不按普通单价猜测。
 
@@ -43,6 +43,8 @@
 DSH Brain 的 Messages 和 Chat Completions 共用模型代理。只有模型请求在转发前被 OMA 的预算门禁拒绝时，Brain 才保留当前步骤和已序列化的请求。等待期间，Brain 持当前 Worker 凭据，通过 `HEAD /v2/sessions/{code_session_id}/budget` 查询状态。提高或移除预算后，它重新提交同一请求，由后端在 Session 行锁内再次检查预算。预算查询遇到临时连接失败时，Brain 继续等待。当因预算暂停的线程重新开始模型请求时，服务端在同一事务中恢复该线程的运行状态并写入请求开始事件，即使其他线程已使会话进入运行状态。工具结果和用户输入保留在原回合中。
 
 等待可以取消，期间占用一个 Brain 执行槽位。若 Brain 在等待时退出，未完成的输入沿用现有的中断恢复逻辑。滚动升级时先更新所有 API 副本，再更新 Brain。沙箱内独立运行的 Claude Code Worker 沿用自身的错误处理。
+
+Cloud Harness 触顶时不再发送会话级 cancel 取消活跃回合，而是按 CMA 顺序写入 `session.thread_status_idle(budget_reached)`、`session.usage` 和 `session.status_idle(budget_reached)`。已返回的工具调用正常完成并写入历史，下一次模型请求在 `span.model_request_start` 处被预算门禁拒绝（`ErrSessionBudgetReached`）时，`harnessworker` 通过 `ParkHarnessBudget` 将 `harness_thread_state` 置为 `waiting_budget` 并释放模型租约与消费槽位（不消耗失败重试次数）。提高或移除预算时，`UpdateSession` 在同一数据库事务内清除 `budget_reached_at` 并将该会话下所有 `waiting_budget` 线程唤醒为 `pending` + `wake_pending=true`（分配新的 `resume_input_uuid` 与 `resume_input_kind=budget_resumed`），随后触发 `TriggerHarnessWake` 与 `TriggerHarnessTurnDispatch`；Worker 领取同一回合与任务继续发起下一次模型请求，并在写入 `span.model_request_start` 时自动恢复 `session.status_running` 与 `session.thread_status_running`，无需用户重发输入。
 
 回归覆盖供应商限定模型的价格与预算校验、同名模型的供应商隔离、触顶后新请求拒绝及迟到结算、提高和移除预算后的消息接纳，以及详情页旧 idle 事件下的发送恢复。
 

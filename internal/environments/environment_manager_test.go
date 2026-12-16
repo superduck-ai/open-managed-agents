@@ -278,7 +278,7 @@ func TestBuildEnvironmentManagerPayloadAndCommand(t *testing.T) {
 		t.Fatalf("environment leaked upstream model credentials: %#v", environment)
 	}
 
-	allCommands := environmentManagerShellCommand("cse_session with 'quote'/and/slash", cfg)
+	allCommands := environmentManagerShellCommand("cse_session with 'quote'/and/slash", cfg, nil)
 	for _, want := range []string{
 		"environment-manager binary missing or not executable: /usr/local/bin/environment-manager",
 		"Claude binary missing or not executable: /opt/claude path/bin/claude",
@@ -312,7 +312,7 @@ func TestBuildEnvironmentManagerPayloadAndCommand(t *testing.T) {
 	}
 	if strings.Contains(allCommands, "nohup") ||
 		strings.Contains(allCommands, "environment-manager.v0.json") ||
-		strings.Contains(allCommands, "rm -f") {
+		strings.Contains(strings.Replace(allCommands, shellQuote(aptCATrustScript), "", 1), "rm -f") {
 		t.Fatalf("command should rely on E2B background stdin without a temporary payload file:\n%s", allCommands)
 	}
 	if strings.Contains(allCommands, "installed managed agent skills") ||
@@ -592,11 +592,11 @@ func testGitRepository(raw json.RawMessage) *db.SessionResourceGitHubRepository 
 func TestEnvironmentManagerShellCommandExportsTunnelOnlyWhenSessionPortsEnabled(t *testing.T) {
 	cfg := config.Config{}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	if command := environmentManagerShellCommand("cse_disabled", cfg); strings.Contains(command, "TUNNEL_ENABLED") {
+	if command := environmentManagerShellCommand("cse_disabled", cfg, nil); strings.Contains(command, "TUNNEL_ENABLED") {
 		t.Fatalf("disabled session ports exported tunnel flag:\n%s", command)
 	}
 	cfg.SessionPorts.HostPattern = "*.preview.localhost"
-	command := environmentManagerShellCommand("cse_enabled", cfg)
+	command := environmentManagerShellCommand("cse_enabled", cfg, nil)
 	if !strings.Contains(command, "\nexport TUNNEL_ENABLED=true\n") {
 		t.Fatalf("enabled session ports did not export tunnel flag:\n%s", command)
 	}

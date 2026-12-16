@@ -473,7 +473,7 @@ func TestInstallEnvironmentManagerStreamsAndActivates(t *testing.T) {
 		t.Fatalf("commands = %v", provider.commands)
 	}
 	cfg := runner.cfg
-	if command := environmentManagerShellCommand("cse_test", cfg); !strings.Contains(command, "exec '"+want+"' task-run") {
+	if command := environmentManagerShellCommand("cse_test", cfg, nil); !strings.Contains(command, "exec '"+want+"' task-run") {
 		t.Fatalf("manager command does not use installed artifact:\n%s", command)
 	}
 	if !strings.HasPrefix(buildPackageProvisionCommand(cfg), "'"+want+"' provision-packages") {

@@ -118,7 +118,7 @@ func TestBrainSandboxUsesEnvironmentLifecycle(t *testing.T) {
 					providers[i].resolveErr = errors.New("prewarm unavailable")
 				}
 				var err error
-				runners[i], err = environments.NewRunner(environments.RunnerDependencies{DB: app.db, Provider: providers[i], Config: cfg, CodeSessions: service, Skills: skillsapi.NewRuntimeResolver(app.db), FilestoreTokens: app.filestoreCredentials, Logger: slog.Default()})
+				runners[i], err = environments.NewRunner(environments.RunnerDependencies{DB: app.db, Provider: providers[i], Config: cfg, CodeSessions: service, Skills: skillsapi.NewRuntimeResolver(app.db), FilestoreTokens: app.filestoreCredentials, Logger: slog.Default(), UpstreamProxyCACertificatePEM: runnerUpstreamProxyCAPEM(t, cfg)})
 				if err != nil {
 					t.Fatal(err)
 				}

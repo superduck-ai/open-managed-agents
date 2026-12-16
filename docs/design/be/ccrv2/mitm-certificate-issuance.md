@@ -183,6 +183,45 @@ CURL_CA_BUNDLE
 
 因此当前信任模型是“Claude 启动时下载并通过环境变量注入”，不是把根 CA 永久烘焙进 sandbox 镜像，也不是修改系统全局 trust store。不同语言运行时只有在遵守对应 CA 环境变量时才会信任 MITM leaf。
 
+### 沙箱内 apt 信任
+
+apt 的 TLS 走 GnuTLS，CA 来源只有 `Acquire::https[::<host>]::CaInfo`，未设置时使用系统默认 bundle；它忽略上述环境变量，所以只靠环境变量注入时 `apt-get update` 会报 `The certificate issuer is unknown`。OMA 在启动 environment-manager 前补上 apt 专用配置：
+
+```mermaid
+flowchart TD
+    S["oma-server 启动"] -->|"MITM 开启"| P["UpstreamProxyMITMCACertificatePEM：同钥另签根证书，只取 PEM"]
+    S -->|"MITM 关闭"| E["PEM 为空"]
+    P --> R["RunnerDependencies.UpstreamProxyCACertificatePEM"]
+    E --> R
+    R --> C["environmentManagerShellCommand：exec 之前的 /bin/sh -c apt 步骤"]
+    C --> D{"/etc/apt/apt.conf.d 存在且安全？"}
+    D -->|"不存在"| X["跳过"]
+    D -->|"PEM 为空"| RM["删 conf，再删 bundle 目录"]
+    D -->|"PEM 非空"| W["同目录临时文件 + rename：先 bundle，再 conf"]
+    W -->|"任一步失败"| F["清临时文件；仅当 bundle 缺失/为空时删 conf；写告警"]
+    X --> M["exec environment-manager"]
+    RM --> M
+    W --> M
+    F --> M
+```
+
+- **CA 来源**：Runner 与 Handler 解耦，不读取 Handler 内存中的根证书。`main.go` 用同一把私钥再签一张根证书，与 Handler 的根同 key、同 `RawSubject`、同 SKI，属于上文多实例一节定义的等价根；`managed-agent-sandbox` 中已实测 apt 只信任根 X 时可以验证服务端出示的 `[leaf, 根 Y]`。证书以 `sh -c` 位置参数内嵌，约 1–2 KiB；它是公开材料，出现在 envd 日志或 `/proc/*/cmdline` 中不构成泄露，私钥不进入命令。
+- **写入条件**：只在 `code_session.upstream_proxy_mitm_enabled: true` 时写入。MITM 关闭时代理对 CONNECT 透传，apt 看到真实证书，系统 CA 已足够；此时每次启动都清理旧文件，apt 行为与未引入本功能时一致。不与 `CCR_UPSTREAM_PROXY_ENABLED` 对齐，因为它在 OMA 中恒为 `1`。
+- **文件**：bundle 为 `/etc/apt/oma-upstream-proxy/ca-bundle.crt`，内容是启动时的 `/etc/ssl/certs/ca-certificates.crt` 加代理根。`CaInfo` 会替换而不是追加 GnuTLS 默认信任，因此必须包含系统 CA，普通 `sudo` 直连时才不会失去系统信任。apt 下载 method 降权为 `_apt`，所以 bundle 放在 `0755` 目录、权限 `0644`，不放在 `/root`。conf 为 `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca`，两份文件同在 `/etc` 下，生命周期一致。
+- **原子性**：bundle 的临时文件建在 bundle 目录内，conf 的临时文件建在 `apt.conf.d` 内并以 `.` 开头（apt 跳过点文件），都在同目录 `rename`，即使 `apt.conf.d` 是独立挂载也不会读到半写文件。写入顺序是先 bundle 后 conf，删除顺序是先 conf 后 bundle，任何时刻都不出现指向缺失文件的 `CaInfo`。
+- **失败不阻塞**：apt 步骤在独立的 `/bin/sh` 进程里以 `set -eu` 执行，外层为 `… </dev/null >/dev/null 2>&1 || true`，任何失败都继续 `exec environment-manager`。失败时只清理临时文件；如果之前已有完整的 bundle，保留旧 conf（同钥旧根仍然有效），只有 bundle 缺失或为空时才删 conf。原因和告警写入 `/tmp/claude-code-sessions/<session>/apt-ca.log`；日志不可写时退回 `/dev/null`。
+- **前提与安全边界**：启动命令以 root 运行（envd 当前如此），否则写不了 `/etc`，只记告警，也无法清理或轮换。`/etc/apt/apt.conf.d` 不存在或不是目录时视为没有安装 apt，静默跳过，不创建目录；它存在但是软链或不属于当前 euid 时拒绝写入并告警。bundle 目录 `/etc/apt/oma-upstream-proxy` 已存在却不是目录、是软链或不属于当前 euid 时同样拒绝并告警。这样可以避免 root 脚本经预置的软链写到别处。脚本只依赖 `/bin/sh` 与 `cat`、`mktemp`、`chmod`、`mv`、`rm`、`mkdir`。
+- **覆盖路径**：sandbox 模式、brain 模式和 resume-cached replacement Sandbox 都经 `runner.go` 中唯一的 Session Manager `task-run` 启动点执行。暂停后恢复不重跑命令，文件原样保留。prebuild 不启动 Manager，不会把文件写进模板；即使有模板来自会话快照，两份文件也成对存在，下次启动时会覆盖或清理。
+- **轮换**：同一私钥重新签发根证书（服务重启或年度续签）随下一次 Manager 启动自动覆盖。已运行或恢复的 Sandbox 继续使用旧根，旧根到期前同钥 leaf 都能验证，与 `SSL_CERT_FILE` 的生命周期模型相同。更换私钥不在支持范围内（见下文“已知限制”）：已运行的 Sandbox 必须由 replacement Sandbox 取代。
+- **与 environment-manager 的关系**：Manager 仍然设置 `SSL_CERT_FILE` 等变量，apt 不读这些变量，两者互不影响。若 Manager 另外注入 `APT_CONFIG`，apt 先读它，再读 `apt.conf.d`，本配置会覆盖其中的 `CaInfo`；两份 bundle 都是系统 CA 加同钥代理根，效果等价。
+
+已知限制：
+
+- 普通 `sudo apt-get`（非 `-E`）会因 `env_reset` 丢掉 `https_proxy`，apt 直接连源站而不经过 OMA 代理，此时只保证 CA 校验仍然正常。如果部署只允许经 OMA 代理出网，普通 `sudo` 会失败，需要改用 `sudo -E`。root 直接执行和 `sudo -E` 都经代理访问。
+- `zz-` 只覆盖按字节序排在它之前的 `apt.conf.d` 文件（包括 `70debconf`、`99*`、`docker-*`）。以下配置会覆盖本配置，导致 MITM 下证书校验失败：排在它之后的文件（如 `zz0-*`、`zzz-*`）、`/etc/apt/apt.conf`、按 host 写的 `Acquire::https::<host>::CaInfo`、命令行 `-o`，以及修改了 `Dir::Etc::parts` 的 `APT_CONFIG`。这些情况不做检测。
+- bundle 是启动时的系统 CA 快照。会话中通过 `update-ca-certificates` 新增的 CA，要到下次 Manager 启动后 apt 才会信任。
+- `add-apt-repository` 中的 Python 部分（查询 Launchpad、拉取 key）不走 apt 的 TLS，不受本配置影响。
+
 ## 动态 leaf 签发
 
 ### 签发触发点

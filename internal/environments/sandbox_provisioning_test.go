@@ -16,7 +16,7 @@ func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shellCommand := environmentManagerShellCommand("cse_test", cfg)
+	shellCommand := environmentManagerShellCommand("cse_test", cfg, nil)
 	if !strings.Contains(shellCommand, "export ENVRUNNER_SKIP_CLAUDE_CODE=true") ||
 		!strings.Contains(shellCommand, "export MCP_ALLOWED_HOSTS=") ||
 		!strings.Contains(shellCommand, "'/usr/local/bin/environment-manager' task-run") ||

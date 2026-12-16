@@ -64,7 +64,7 @@ When restoring a session, OMA verifies the channel app, chat scope, execution ta
 
 OMA uses the platform app configured under `auth.feishu` to look up names for the identity directory and channel sessions. This app also delivers login codes and invitations. Grant it the **app** permission `contact:user.basic_profile:readonly`, publish the change, and make sure the users are visible to it. The platform and channel apps must share a developer so they can use the same `union_id`. Name lookup requires no directory permission on the channel bot and no personal authorization.
 
-OMA shows the original ID when a name is unavailable. For older messages without a `union_id`, the next message from the user in that channel can supply the mapping. The next direct conversation can fill in a missing personal identity name. OMA preserves custom display names.
+In direct chats and group chats with personal authorization enabled, OMA looks up missing identity names in the background so messages can proceed immediately. OMA shows the original ID until it finds a name and preserves custom display names. For older messages without a `union_id`, a new message from the user in that channel can supply the mapping. If a lookup fails, a new message after one minute can trigger a retry.
 
 ### Scan to bind
 

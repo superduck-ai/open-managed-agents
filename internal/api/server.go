@@ -198,8 +198,9 @@ func NewServer(deps ServerDeps) *Server {
 	codeSessionService.WithSessionSkills(filestoreService)
 	filestoreHandler := filestoreapi.NewHandler(deps.Config, filestoreService, componentLogger("filestore"))
 	channelLogger := componentLogger("channels")
+	feishuNames := feishu.NewActorNameResolver(deps.Config.Auth.Feishu.AppID, deps.Config.Auth.Feishu.AppSecret)
 	channelService := channels.NewService(deps.Config, deps.DB, channelLogger, deps.VaultSecrets, channels.Dependencies{
-		FeishuNames:       feishu.NewActorNameResolver(deps.Config.Auth.Feishu.AppID, deps.Config.Auth.Feishu.AppSecret),
+		FeishuNames:       feishuNames,
 		Adapters:          map[string]channelcontracts.AdapterFactory{"feishu": feishu.New},
 		Registrar:         feishu.Registrar{},
 		TokenURL:          feishu.TokenURL,
@@ -211,7 +212,9 @@ func NewServer(deps ServerDeps) *Server {
 	if deps.InvitationJobs != nil {
 		identityService.UseCleanupQueue(identities.NewRiverCleanup(deps.InvitationJobs))
 	}
-	identityService.UseActorNameResolver(channelService.ActorName)
+	if feishuNames != nil {
+		identityService.UseActorNameResolver(channelService.ActorName)
+	}
 	channelService.UseIdentities(identityService)
 	identityHandler := identities.NewHandler(identityService, componentLogger("identities"))
 	agentChannels := channelService.AgentHandler()

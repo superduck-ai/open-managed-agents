@@ -22,14 +22,14 @@ const (
 )
 
 type Service struct {
-	store     Store
-	logger    *slog.Logger
-	jobs      CleanupEnqueuer
-	actorName func(context.Context, Ingress) string
+	store      Store
+	logger     *slog.Logger
+	jobs       CleanupEnqueuer
+	actorNames actorNameLookups
 }
 
 func NewService(store Store, logger *slog.Logger) *Service {
-	return &Service{store: store, logger: logging.LoggerOrDefault(logger)}
+	return &Service{store: store, logger: logging.LoggerOrDefault(logger), actorNames: newActorNameLookups()}
 }
 
 type IdentityInput struct {

@@ -3,8 +3,11 @@ package identities
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -232,38 +235,124 @@ func (s *selfPairingStore) IsPersonalIdentity(_ context.Context, _, identity str
 	return false, nil
 }
 
-func TestPersonalActorDisplayName(t *testing.T) {
-	store := &selfPairingStore{acceptanceStore: newAcceptanceStore(), links: map[string]string{}}
-	s := NewService(store, nil)
-	in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelType: "feishu", AppID: "app", ActorID: "ou_a", DisplayName: "ou_a"}
-	name := ""
-	calls := 0
-	s.UseActorNameResolver(func(context.Context, Ingress) string {
-		calls++
-		return name
-	})
-	check := func(create bool, want string) db.IdentityRecord {
-		t.Helper()
-		row, err := s.PersonalActorIdentity(t.Context(), in, create)
-		if err != nil || row.DisplayName != want || row.ExternalSubjectID != in.ActorID {
-			t.Fatalf("个人身份姓名错误: %+v %v", row, err)
+func TestPersonalActorNameBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &selfPairingStore{acceptanceStore: newAcceptanceStore(), links: map[string]string{}}
+		s := NewService(store, nil)
+		in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelType: "feishu", AppID: "app"}
+		started := make(chan string, maxActorNameLookups+1)
+		s.UseActorNameResolver(func(ctx context.Context, actor Ingress) string {
+			started <- actor.ActorID
+			<-ctx.Done()
+			return ""
+		})
+		for i := range maxActorNameLookups + 1 {
+			in.ActorID = "ou_" + strconv.Itoa(i)
+			if _, err := s.PersonalActorIdentity(t.Context(), in, true); err != nil {
+				t.Fatal(err)
+			}
 		}
-		return row
-	}
-	first := check(true, "ou_a")
-	name = "张三"
-	check(false, "ou_a")
-	if check(true, name).UUID != first.UUID {
-		t.Fatal("补齐姓名不应新建身份")
-	}
-	check(false, name)
-	name = "新名字"
-	check(true, "张三")
-	if calls != 2 {
-		t.Fatalf("读取或已有姓名时不应再查飞书，调用 %d 次", calls)
-	}
-	in.ActorID, in.DisplayName = "ou_b", "ou_b"
-	check(true, name)
+		synctest.Wait()
+		if len(started) != maxActorNameLookups {
+			t.Fatalf("后台查名并发数错误: %d", len(started))
+		}
+		for range maxActorNameLookups {
+			if <-started == in.ActorID {
+				t.Fatal("满载时应跳过最后一次查名")
+			}
+		}
+		time.Sleep(6 * time.Second)
+		if _, err := s.PersonalActorIdentity(t.Context(), in, true); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(6 * time.Second)
+		if len(started) != 1 || <-started != in.ActorID {
+			t.Fatal("空闲后新消息未重新触发查名")
+		}
+	})
+}
+
+func TestPersonalActorDisplayNameRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &selfPairingStore{acceptanceStore: newAcceptanceStore(), links: map[string]string{}}
+		s := NewService(store, nil)
+		in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelType: "feishu", AppID: "app", ActorID: "ou_a", DisplayName: "ou_a"}
+		calls := 0
+		s.UseActorNameResolver(func(context.Context, Ingress) string {
+			calls++
+			if calls == 1 {
+				return ""
+			}
+			return "张三"
+		})
+		check := func(create bool, want string) db.IdentityRecord {
+			t.Helper()
+			row, err := s.PersonalActorIdentity(t.Context(), in, create)
+			synctest.Wait()
+			if err != nil || row.DisplayName != want || row.ExternalSubjectID != in.ActorID {
+				t.Fatalf("个人身份姓名错误: %+v %v", row, err)
+			}
+			return row
+		}
+		first := check(true, "ou_a")
+		for range 4 {
+			check(true, "ou_a")
+		}
+		if calls != 1 {
+			t.Fatalf("连续 5 条消息查名 %d 次", calls)
+		}
+		time.Sleep(time.Minute)
+		check(false, "ou_a")
+		if calls != 1 {
+			t.Fatal("只读操作触发了查名")
+		}
+		if check(true, "ou_a").UUID != first.UUID {
+			t.Fatal("补齐姓名不应新建身份")
+		}
+		time.Sleep(time.Minute)
+		check(true, "张三")
+		in.ActorID, in.DisplayName = "ou_b", "自定义"
+		check(true, "自定义")
+		if calls != 2 {
+			t.Fatalf("已有姓名时不应再查飞书，调用 %d 次", calls)
+		}
+	})
+}
+
+func TestPersonalActorNameDoesNotBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &selfPairingStore{acceptanceStore: newAcceptanceStore(), links: map[string]string{}}
+		s := NewService(store, nil)
+		in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelType: "feishu", AppID: "app", ActorID: "ou_a"}
+		release := make(chan struct{})
+		calls := 0
+		s.UseActorNameResolver(func(ctx context.Context, _ Ingress) string {
+			calls++
+			<-release
+			if ctx.Err() != nil {
+				t.Error("消息结束不应取消后台查名")
+			}
+			return "张三"
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		first, err := s.PersonalActorIdentity(ctx, in, true)
+		cancel()
+		synctest.Wait()
+		if err != nil || first.DisplayName != in.ActorID || calls != 1 {
+			t.Fatalf("首次创建应立即返回原始 ID 并启动查名: %+v %v, 调用 %d 次", first, err, calls)
+		}
+		next, err := s.PersonalActorIdentity(t.Context(), in, true)
+		synctest.Wait()
+		if err != nil || next.UUID != first.UUID || next.DisplayName != in.ActorID || calls != 1 {
+			t.Fatalf("查询期间未复用已有身份: %+v %v, 调用 %d 次", next, err, calls)
+		}
+		close(release)
+		synctest.Wait()
+		row, err := s.PersonalActorIdentity(t.Context(), in, false)
+		if err != nil || row.DisplayName != "张三" || first.DisplayName != in.ActorID {
+			t.Fatalf("后台回填姓名错误: %+v %v", row, err)
+		}
+	})
 }
 
 func TestGroupSelfPairing(t *testing.T) {

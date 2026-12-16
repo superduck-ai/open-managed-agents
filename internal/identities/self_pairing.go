@@ -103,48 +103,22 @@ func sameScopeTarget(row db.ScopePairingRecord, identityUUID, agentID string, ve
 	return row.IdentityUUID != nil && *row.IdentityUUID == identityUUID && row.AgentExternalID == agentID && sameVersion(row.AgentVersion, version)
 }
 
-func (s *Service) UseActorNameResolver(resolve func(context.Context, Ingress) string) {
-	s.actorName = resolve
-}
-
-func (s *Service) personalDisplayName(ctx context.Context, ingress Ingress) string {
-	if ingress.DisplayName != "" && ingress.DisplayName != ingress.ActorID {
-		return ingress.DisplayName
-	}
-	if s.actorName != nil {
-		if name := s.actorName(ctx, ingress); name != "" {
-			return name
-		}
-	}
-	return ingress.ActorID
-}
-
-func (s *Service) fillActorName(ctx context.Context, ingress Ingress, identity *db.IdentityRecord) {
-	name := s.personalDisplayName(ctx, ingress)
-	if name == ingress.ActorID {
-		return
-	}
-	updated, err := s.store.FillPersonalIdentityName(ctx, ingress.WorkspaceUUID, identity.UUID, ingress.ActorID, name)
-	if err != nil {
-		s.logger.WarnContext(ctx, "更新渠道个人身份名称失败", "identity_id", identity.ExternalID, "error", err)
-	} else if updated {
-		identity.DisplayName = name
-	}
-}
-
 func (s *Service) PersonalActorIdentity(ctx context.Context, ingress Ingress, create bool) (db.IdentityRecord, error) {
 	identity, err := s.store.FindPersonalIdentityByActor(ctx, ingress.OrganizationUUID, ingress.WorkspaceUUID, ingress.ChannelType, ingress.AppID, ingress.ActorID)
-	if !create || err != nil && !errors.Is(err, db.ErrNotFound) {
-		return identity, err
+	if create && errors.Is(err, db.ErrNotFound) {
+		identity, err = s.claimPersonalActor(ctx, ingress)
 	}
-	if err == nil {
-		if identity.DisplayName == ingress.ActorID {
-			s.fillActorName(ctx, ingress, &identity)
-		}
-		return identity, nil
+	if create && err == nil && identity.DisplayName == ingress.ActorID {
+		s.scheduleActorName(ingress, identity)
 	}
-	ingress.DisplayName = s.personalDisplayName(ctx, ingress)
-	identity, err = s.channelIdentity(ctx, ingress, ingress.ChannelType+":"+ingress.AppID, ingress.ActorID)
+	return identity, err
+}
+
+func (s *Service) claimPersonalActor(ctx context.Context, ingress Ingress) (db.IdentityRecord, error) {
+	if ingress.DisplayName == "" {
+		ingress.DisplayName = ingress.ActorID
+	}
+	identity, err := s.channelIdentity(ctx, ingress, ingress.ChannelType+":"+ingress.AppID, ingress.ActorID)
 	if err != nil {
 		return db.IdentityRecord{}, err
 	}

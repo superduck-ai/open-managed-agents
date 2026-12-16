@@ -16,8 +16,8 @@ func TestRegistrationAddonsSeparateCallbacks(t *testing.T) {
 	if !slices.Contains(addons.Scopes.Tenant, "application:application:patch") || !slices.Contains(addons.Scopes.Tenant, "application:application:self_manage") {
 		t.Fatal("应用权限预置缺失")
 	}
-	if !slices.Contains(addons.Scopes.Tenant, "contact:user.basic_profile:readonly") {
-		t.Fatal("缺少飞书用户姓名读取权限")
+	if slices.Contains(addons.Scopes.Tenant, "contact:user.basic_profile:readonly") || slices.Contains(addons.Scopes.Tenant, "contact:contact.base:readonly") {
+		t.Fatal("渠道无需申请平台姓名查询权限")
 	}
 	if slices.Contains(addons.Events.Items.Tenant, "card.action.trigger") {
 		t.Fatal("card.action.trigger 不应放在事件订阅里")

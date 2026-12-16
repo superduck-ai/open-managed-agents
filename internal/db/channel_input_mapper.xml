@@ -17,6 +17,15 @@
       RETURNING uuid,message_id,scope_key,payload,state,session_external_id,prepared_content,input_event_id,lease_owner,lease_until
     ) SELECT <include refid="columns"/> FROM changed i
   </select>
+  <select id="ListActorUnionIDs">
+    SELECT actor_id, union_id FROM (
+      SELECT DISTINCT ON (i.payload->>'user_id') i.payload->>'user_id' AS actor_id, i.payload->>'union_id' AS union_id
+      FROM channel_inputs i WHERE <include refid="scope"/>
+        AND i.payload->>'user_id' IN <foreach collection="actorIDs" item="actor" open="(" separator="," close=")">#{actor}</foreach>
+        AND i.payload->>'union_id'&lt;&gt;''
+      ORDER BY i.payload->>'user_id', i.created_at DESC, i.uuid DESC
+    ) AS latest
+  </select>
   <select id="FindDirectChat" result="scalar">
     SELECT COALESCE(
       (SELECT i.payload->>'chat_id' FROM channel_inputs i WHERE <include refid="scope"/>

@@ -14,23 +14,30 @@ import (
 )
 
 func (s *Service) ActorName(ctx context.Context, in identities.Ingress) string {
-	return s.supervisor.actorNames(ctx, in.ChannelExternalID, in.WorkspaceUUID, in.AppID, []string{in.ActorID})[in.ActorID]
+	scope := db.ChannelInputScope{OrganizationUUID: in.OrganizationUUID, WorkspaceUUID: in.WorkspaceUUID, ChannelUUID: in.ChannelUUID, ChannelType: in.ChannelType, AccountID: in.AppID}
+	return s.local.actorNames(ctx, scope, []string{in.ActorID})[in.ActorID]
 }
 
-func (s *runtimeSupervisor) actorNames(ctx context.Context, channelID, workspace, appID string, ids []string) map[string]string {
-	s.mu.Lock()
-	worker := s.workers[channelID]
-	s.mu.Unlock()
-	if worker == nil || worker.record.WorkspaceUUID != workspace || worker.record.AppID != appID {
+func (s *localService) actorNames(ctx context.Context, scope db.ChannelInputScope, ids []string) map[string]string {
+	if scope.ChannelType != "feishu" || s.feishuNames == nil {
 		return nil
 	}
-	resolver, ok := worker.adapter.(interface {
-		ActorNames(context.Context, []string) map[string]string
-	})
-	if !ok {
+	actors, err := s.store.ListChannelActorUnionIDs(ctx, scope, ids)
+	if err != nil || len(actors) == 0 {
 		return nil
 	}
-	return resolver.ActorNames(ctx, ids)
+	unionIDs := make([]string, len(actors))
+	for i, actor := range actors {
+		unionIDs[i] = actor.UnionID
+	}
+	resolved := s.feishuNames(ctx, unionIDs)
+	names := make(map[string]string, len(resolved))
+	for _, actor := range actors {
+		if name := resolved[actor.UnionID]; name != "" {
+			names[actor.ActorID] = name
+		}
+	}
+	return names
 }
 
 func (h *localHandler) sessionActorNames(w http.ResponseWriter, r *http.Request) error {
@@ -74,7 +81,7 @@ func (s *localService) sessionActorNames(ctx context.Context, principal auth.Pri
 		}
 	}
 	if len(missing) > 0 {
-		maps.Copy(names, s.runtime.actorNames(ctx, channelID, channel.WorkspaceUUID, channel.AppID, missing))
+		maps.Copy(names, s.actorNames(ctx, channelInputScope(channel), missing))
 	}
 	return names, nil
 }

@@ -2,6 +2,7 @@ package channels
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"slices"
 	"testing"
@@ -75,7 +76,7 @@ func TestFeishuBusyInputKeepsBatchWindow(t *testing.T) {
 			ticket := worker.enqueueScope("chat:oc_1")
 			defer worker.releaseScope(ticket)
 			for _, id := range []string{"second", "third"} {
-				if err := adapter.QueueInput(t.Context(), &channelMessage{MessageID: id, MessageIDs: []string{id}, ChatID: "oc_1", ChatType: "p2p", UserID: "actor", Content: id, Input: &db.ChannelInput{ScopeKey: "chat:oc_1"}}); err != nil {
+				if err := adapter.QueueInput(t.Context(), &channelMessage{MessageID: id, MessageIDs: []string{id}, ChatID: "oc_1", ChatType: "p2p", UserID: "actor", UnionID: "on_user", Content: id, Input: &db.ChannelInput{ScopeKey: "chat:oc_1"}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -86,6 +87,10 @@ func TestFeishuBusyInputKeepsBatchWindow(t *testing.T) {
 			}
 			adapter.Incoming.FlushAll(t.Context())
 			batch := <-store.prepared
+			var merged channelMessage
+			if err := json.Unmarshal([]byte(batch.Payload), &merged); err != nil || merged.UnionID != "on_user" {
+				t.Fatalf("合批后未保留 union_id: %v", err)
+			}
 			if !slices.Equal(batch.MessageIDs, []string{"second", "third"}) {
 				t.Fatalf("后续消息未按原顺序合并: %v", batch.MessageIDs)
 			}

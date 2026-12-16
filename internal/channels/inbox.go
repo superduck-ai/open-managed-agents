@@ -10,7 +10,11 @@ import (
 )
 
 func (w *channelWorker) inputScope() db.ChannelInputScope {
-	return db.ChannelInputScope{OrganizationUUID: w.record.OrganizationUUID, WorkspaceUUID: w.record.WorkspaceUUID, ChannelUUID: w.record.UUID, ChannelType: w.record.ChannelType, AccountID: w.record.AppID}
+	return channelInputScope(w.record)
+}
+
+func channelInputScope(record db.ChannelRecord) db.ChannelInputScope {
+	return db.ChannelInputScope{OrganizationUUID: record.OrganizationUUID, WorkspaceUUID: record.WorkspaceUUID, ChannelUUID: record.UUID, ChannelType: record.ChannelType, AccountID: record.AppID}
 }
 
 func (w *channelWorker) receiveNewSessionMenu(ctx context.Context, eventID, actorID string) error {

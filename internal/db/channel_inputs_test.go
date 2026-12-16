@@ -64,6 +64,13 @@ func TestChannelInputMapperScopesAndPayloadBindings(t *testing.T) {
 	}
 }
 
+func TestChannelActorUnionIDBindings(t *testing.T) {
+	q := buildChannelInputMapperListActorUnionIDs(yourbatis.DialectPostgres, ChannelInputScope{}, []string{"ou_1", "ou_2"})
+	assertMapperArgumentNames(t, q, []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.ChannelUUID", "scope.ChannelType", "scope.AccountID", "actor", "actor"})
+	assertMapperSQLContains(t, q, "i.payload->>'user_id' IN ( $6 , $7 )")
+	assertMapperSQLContains(t, q, "i.payload->>'union_id'<>''")
+}
+
 func TestChannelInputMapperFindsDirectChatsForOneActor(t *testing.T) {
 	scope := ChannelInputScope{OrganizationUUID: "org", WorkspaceUUID: "workspace", ChannelUUID: "channel", ChannelType: "feishu", AccountID: "app"}
 	query := buildChannelInputMapperFindDirectChat(yourbatis.DialectPostgres, scope, "chnl_1", "ou_1")

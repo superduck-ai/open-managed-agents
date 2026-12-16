@@ -199,6 +199,7 @@ func NewServer(deps ServerDeps) *Server {
 	filestoreHandler := filestoreapi.NewHandler(deps.Config, filestoreService, componentLogger("filestore"))
 	channelLogger := componentLogger("channels")
 	channelService := channels.NewService(deps.Config, deps.DB, channelLogger, deps.VaultSecrets, channels.Dependencies{
+		FeishuNames:       feishu.NewActorNameResolver(deps.Config.Auth.Feishu.AppID, deps.Config.Auth.Feishu.AppSecret),
 		Adapters:          map[string]channelcontracts.AdapterFactory{"feishu": feishu.New},
 		Registrar:         feishu.Registrar{},
 		TokenURL:          feishu.TokenURL,

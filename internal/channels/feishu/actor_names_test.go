@@ -4,17 +4,31 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/larksuite/oapi-sdk-go/v3/channel/normalize"
 )
+
+func TestSenderUnionIDDoesNotReplaceOpenID(t *testing.T) {
+	event := mergeForwardReceiveEvent("om_test")
+	sender := event.Event.Sender.SenderId
+	for _, id := range []string{"", " on_user "} {
+		sender.UnionId = &id
+		msg, err := NormalizeMessage(normalize.ParseMessage(event))
+		if err != nil || msg.UserID != "ou_user" || msg.UnionID != strings.TrimSpace(id) {
+			t.Fatalf("发送者标识不匹配: %+v %v", msg, err)
+		}
+	}
+}
 
 func TestActorNamesPartialResultsAndCache(t *testing.T) {
 	var calls int
 	adapter := newTestFeishuAdapter(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if r.Method != http.MethodPost || r.URL.Path != "/open-apis/contact/v3/users/basic_batch" || r.URL.Query().Get("user_id_type") != "open_id" || r.Header.Get("Authorization") != "Bearer token" {
+		if r.Method != http.MethodPost || r.URL.Path != "/open-apis/contact/v3/users/basic_batch" || r.URL.Query().Get("user_id_type") != "union_id" || r.Header.Get("Authorization") != "Bearer token" {
 			t.Errorf("姓名查询请求不符合飞书接口约定")
 		}
 		var req struct {
@@ -27,22 +41,23 @@ func TestActorNamesPartialResultsAndCache(t *testing.T) {
 			_, _ = w.Write([]byte(`{"code":99991672,"msg":"forbidden"}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"code":0,"data":{"users":[{"user_id":"ou_10","name":" 张三 "},{"user_id":"ou_other","name":"李四"},{"user_id":"ou_11","name":" "}]}}`))
+		_, _ = w.Write([]byte(`{"code":0,"data":{"users":[{"user_id":"on_10","name":" 张三 "},{"user_id":"on_other","name":"李四"},{"user_id":"on_11","name":" "}]}}`))
 	}, nil)
-	adapter.actorNames, _ = lru.New[string, cachedActorName](8)
+	cache, _ := lru.New[string, cachedActorName](8)
+	d := directory{client: adapter.Client, names: cache}
 	var ids []string
 	for i := range 12 {
-		ids = append(ids, "ou_"+strconv.Itoa(i))
+		ids = append(ids, "on_"+strconv.Itoa(i))
 	}
-	names := adapter.ActorNames(t.Context(), ids)
-	if len(names) != 1 || names["ou_10"] != "张三" || calls != 2 {
+	names := d.actorNames(t.Context(), ids)
+	if len(names) != 1 || names["on_10"] != "张三" || calls != 2 {
 		t.Fatalf("缺少权限或部分结果错误: %v, %d", names, calls)
 	}
-	if adapter.ActorNames(t.Context(), []string{"ou_10"})["ou_10"] != "张三" || calls != 2 {
+	if d.actorNames(t.Context(), []string{"on_10"})["on_10"] != "张三" || calls != 2 {
 		t.Fatal("未使用姓名缓存")
 	}
-	adapter.actorNames.Add("ou_10", cachedActorName{"旧名", time.Now().Add(-time.Second)})
-	if adapter.ActorNames(t.Context(), []string{"ou_10"})["ou_10"] != "张三" || calls != 3 {
+	cache.Add("on_10", cachedActorName{"旧名", time.Now().Add(-time.Second)})
+	if d.actorNames(t.Context(), []string{"on_10"})["on_10"] != "张三" || calls != 3 {
 		t.Fatal("未刷新过期姓名")
 	}
 }

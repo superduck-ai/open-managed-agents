@@ -12,6 +12,28 @@ import (
 	"uuid"
 )
 
+func TestChannelActorUnionIDsPostgres(t *testing.T) {
+	store, database := newTranscriptArchiveTestDB(t)
+	ctx := t.Context()
+	scope := ChannelInputScope{OrganizationUUID: uuid.NewV4().String(), WorkspaceUUID: uuid.NewV4().String(), ChannelUUID: uuid.NewV4().String(), ChannelType: "feishu", AccountID: "app"}
+	if _, err := database.ExecContext(ctx, `INSERT INTO channel_inputs(organization_uuid,workspace_uuid,channel_uuid,channel_type,account_id,message_id,scope_key,payload)
+	VALUES ($1,$2,$3,'feishu','app','msg1','chat:a','{"user_id":"ou_a","union_id":"on_a"}'),
+	($1,$2,$3,'feishu','app','msg2','chat:a','{"user_id":"ou_b"}'),
+	($1,$2,$3,'feishu','other','msg3','chat:a','{"user_id":"ou_b","union_id":"on_other"}')`, scope.OrganizationUUID, scope.WorkspaceUUID, scope.ChannelUUID); err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{"ou_a", "ou_b"}
+	other := scope
+	other.WorkspaceUUID = uuid.NewV4().String()
+	if got, err := store.ListChannelActorUnionIDs(ctx, other, ids); err != nil || len(got) != 0 {
+		t.Fatalf("不能跨工作区读取映射: %v %v", got, err)
+	}
+	got, err := store.ListChannelActorUnionIDs(ctx, scope, ids)
+	if err != nil || len(got) != 1 || got[0] != (ChannelActorUnionID{ActorID: "ou_a", UnionID: "on_a"}) {
+		t.Fatalf("来源用户映射错误: %v %v", got, err)
+	}
+}
+
 func TestChannelDirectChatPostgres(t *testing.T) {
 	store, database := newTranscriptArchiveTestDB(t)
 	ctx := t.Context()

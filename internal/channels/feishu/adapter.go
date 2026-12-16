@@ -5,7 +5,6 @@ import (
 	"errors"
 	"strings"
 
-	lru "github.com/hashicorp/golang-lru/v2"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/channel"
 	"github.com/larksuite/oapi-sdk-go/v3/channel/normalize"
@@ -20,11 +19,10 @@ import (
 )
 
 type Adapter struct {
-	actorNames *lru.Cache[string, cachedActorName]
-	Config     Config
-	Client     *lark.Client
-	Channel    channeltypes.Channel
-	Incoming   *InputPipelines
+	Config   Config
+	Client   *lark.Client
+	Channel  channeltypes.Channel
+	Incoming *InputPipelines
 }
 
 func (f *Adapter) Start(ctx context.Context) error { return f.Channel.Start(ctx) }
@@ -85,11 +83,7 @@ func New(config Config) (contracts.Adapter, error) {
 		RespondToMentionAll: &respondToMentionAll,
 		DMMode:              "open",
 	}), channeltypes.WithSafetyConfig(safetyConfig))
-	names, err := lru.New[string, cachedActorName](1024)
-	if err != nil {
-		return nil, err
-	}
-	adapter := &Adapter{actorNames: names, Config: config, Client: client, Channel: bot, Incoming: NewInputPipelines(channeltypes.DefaultBatchConfig())}
+	adapter := &Adapter{Config: config, Client: client, Channel: bot, Incoming: NewInputPipelines(channeltypes.DefaultBatchConfig())}
 	bot.OnReady(func() { config.Online(true) })
 	bot.OnReconnecting(func() { config.Online(false) })
 	bot.OnReconnected(func() { config.Online(true) })
@@ -142,6 +136,9 @@ func NormalizeMessage(msg *channeltypes.NormalizedMessage) (*contracts.Message, 
 		}
 	}
 	message := Message(msg)
+	if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw != nil && raw.Event != nil && raw.Event.Sender != nil && raw.Event.Sender.SenderId != nil {
+		message.UnionID = strings.TrimSpace(larkcore.StringValue(raw.Event.Sender.SenderId.UnionId))
+	}
 	if msg.RawContentType == "interactive" {
 		if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw.Event != nil && raw.Event.Message != nil {
 			message.CardContent = formatInteractiveCardContent(larkcore.StringValue(raw.Event.Message.Content), true)
@@ -167,6 +164,7 @@ func (f *Adapter) QueueInput(ctx context.Context, msg *contracts.Message) error 
 	f.Incoming.scope(batchKey).Push(f.Config.Context(), normalized, func(ctx context.Context, batch *channeltypes.BatchedDispatch) error {
 		message := Message(batch.Message)
 		message.MessageIDs = batch.SourceIDs
+		message.UnionID = msg.UnionID
 		return f.Config.Prepare(ctx, message, scopeKey)
 	})
 	return nil

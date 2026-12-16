@@ -2,6 +2,7 @@ package db
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/superduck-ai/yourbatis"
@@ -19,7 +20,7 @@ func TestSessionUsageMapperBoundScope(t *testing.T) {
 }
 
 func TestSetUsageListCostKeepsRuntime(t *testing.T) {
-	raw, err := setUsageCosts([]byte(`{"list_cost":{"amount":"0.003438","currency":"USD"},"runtime_cost_usd":"0.000046"}`), "0.003484", "0.002000", "0.001438")
+	raw, err := setUsageCosts([]byte(`{"list_cost":{"amount":"0.003438","currency":"USD"},"runtime_cost_usd":"0.000046","unpriced_model_requests":2}`), usageCosts{listCost: "0.003484", modelCost: "0.002000", toolCost: "0.001438"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +33,25 @@ func TestSetUsageListCostKeepsRuntime(t *testing.T) {
 		Runtime string `json:"runtime_cost_usd"`
 	}
 	if json.Unmarshal(raw, &payload) != nil || payload.ListCost.Amount != "0.003484" || payload.Model != "0.002000" || payload.Tool != "0.001438" || payload.Runtime != "0.000046" {
+		t.Fatalf("usage = %s", raw)
+	}
+	if strings.Contains(string(raw), "unpriced_model_requests") {
+		t.Fatalf("stale unpriced count kept: %s", raw)
+	}
+}
+
+func TestSetUsageCostsMarksUnpricedModelRequests(t *testing.T) {
+	raw, err := setUsageCosts([]byte(`{}`), usageCosts{listCost: "0.000000", modelCost: "0.000000", toolCost: "0.000000", unpricedModelRequests: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload struct {
+		ListCost struct {
+			Amount string `json:"amount"`
+		} `json:"list_cost"`
+		Unpriced int64 `json:"unpriced_model_requests"`
+	}
+	if json.Unmarshal(raw, &payload) != nil || payload.ListCost.Amount != "0.000000" || payload.Unpriced != 3 {
 		t.Fatalf("usage = %s", raw)
 	}
 }

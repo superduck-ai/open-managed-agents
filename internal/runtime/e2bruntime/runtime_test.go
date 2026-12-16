@@ -379,3 +379,35 @@ func TestResolveLimitedNetworkIncludesMCPHostsWhenAllowed(t *testing.T) {
 		t.Fatalf("AllowOut = %#v, want %#v", resolution.Network.AllowOut, want)
 	}
 }
+
+func TestResolveTagsSandboxCostAllocation(t *testing.T) {
+	provider := NewProvider(config.E2BConfig{})
+	env := db.Environment{
+		ExternalID:       "env_cost_tags",
+		OrganizationUUID: "00000000-0000-0000-0000-000000000041",
+		WorkspaceUUID:    "00000000-0000-0000-0000-000000000042",
+		Config:           json.RawMessage(`{"type":"cloud"}`),
+		ResolvedTemplate: "template_test",
+	}
+	withoutWork, err := provider.Resolve(env, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := withoutWork.Metadata["session_uuid"]; ok {
+		t.Fatalf("metadata without work = %#v", withoutWork.Metadata)
+	}
+	resolved, err := provider.Resolve(env, &db.EnvironmentWork{ExternalID: "work_cost_tags", SessionUUID: "00000000-0000-0000-0000-000000000043"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"environment_id":    "env_cost_tags",
+		"workspace_id":      "00000000-0000-0000-0000-000000000042",
+		"organization_uuid": "00000000-0000-0000-0000-000000000041",
+		"work_id":           "work_cost_tags",
+		"session_uuid":      "00000000-0000-0000-0000-000000000043",
+	}
+	if !reflect.DeepEqual(resolved.Metadata, want) {
+		t.Fatalf("metadata = %#v", resolved.Metadata)
+	}
+}

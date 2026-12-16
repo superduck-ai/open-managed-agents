@@ -10,17 +10,40 @@ import (
 
 func TestModelRequestDollarsKeepsSixPlaces(t *testing.T) {
 	raw := []byte(`{"_model_price":{"exchange_rate":"7.2","rates":{"input":"0.14","output":"0.42","cache_read":"0.0042"}},"model_usage":{"input_tokens":369,"output_tokens":127,"cache_read_input_tokens":3968}}`)
-	if got := billing.FormatDollars(modelRequestDollars(raw)); got != "0.000017" {
-		t.Fatalf("snapshot dollars = %s", got)
+	if got, priced := modelRequestDollars(raw); billing.FormatDollars(got) != "0.000017" || !priced {
+		t.Fatalf("snapshot dollars = %s priced=%v", billing.FormatDollars(got), priced)
 	}
 	legacy := []byte(`{"billing":{"list_cost":"2","currency":"USD"}}`)
-	if got := billing.FormatDollars(modelRequestDollars(legacy)); got != "0.020000" {
-		t.Fatalf("legacy cents = %s", got)
+	if got, priced := modelRequestDollars(legacy); billing.FormatDollars(got) != "0.020000" || !priced {
+		t.Fatalf("legacy cents = %s priced=%v", billing.FormatDollars(got), priced)
+	}
+}
+
+func TestModelRequestDollarsMarksUnpriced(t *testing.T) {
+	for _, payload := range []string{
+		`{"model":"free","model_usage":{"input_tokens":10,"output_tokens":5}}`,
+		`{"model":"eur","model_usage":{"input_tokens":10},"billing":{"list_cost":"2","currency":"EUR"}}`,
+	} {
+		if got, priced := modelRequestDollars([]byte(payload)); priced || got.Sign() != 0 {
+			t.Fatalf("%s priced=%v dollars=%s", payload, priced, got)
+		}
+	}
+	for _, payload := range []string{`{"is_error":true}`, `{"model":"zero","model_usage":{"input_tokens":1},"billing":{"list_cost":"0.000000","currency":"USD"}}`} {
+		if _, priced := modelRequestDollars([]byte(payload)); !priced {
+			t.Fatalf("%s counted as unpriced", payload)
+		}
+	}
+	model, _, unpriced := sessionUsageParts([]sessionModelPayloadRow{
+		{Payload: []byte(`{"model_usage":{"input_tokens":1}}`)},
+		{Payload: []byte(`{"model_usage":{"input_tokens":1},"billing":{"list_cost":"0.500000","currency":"USD"}}`)},
+	}, nil)
+	if unpriced != 1 || billing.FormatDollars(model) != "0.500000" {
+		t.Fatalf("unpriced = %d model = %s", unpriced, billing.FormatDollars(model))
 	}
 }
 
 func TestSessionUsageDollarsAddsRecordedToolPrice(t *testing.T) {
-	_, tool := sessionUsageParts(nil, []toolPriceCountRow{{CNY: "5", Per: "1000", Exchange: "7.2", Searches: 2}})
+	_, tool, _ := sessionUsageParts(nil, []toolPriceCountRow{{CNY: "5", Per: "1000", Exchange: "7.2", Searches: 2}})
 	if got := billing.FormatDollars(tool); got != "0.001389" {
 		t.Fatalf("tool dollars = %s", got)
 	}

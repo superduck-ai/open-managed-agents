@@ -456,6 +456,22 @@ transcript_archive:
 runtime_cost:
   usd_per_hour: "0.01652866"
 
+# Sandbox infrastructure cost read from a cost source.
+# A separate line item in the sandbox's own currency: never added to list_cost, budgets or runtime_cost.
+# Disabled by default; when disabled, session usage and the cost page behave as before.
+# Once it is live, leave runtime_cost.usd_per_hour unset if the sandbox should not also be counted as runtime cost
+# (0 is rejected at startup; an empty value stops writing new runtime cost).
+sandbox_cost:
+  source: none # none (or empty) disables; e2b_router reads the e2b-router billing API
+  e2b_router: # used only when source is e2b_router; e2b.* is not read
+    api_url: "" # e2b-router base URL, e.g. https://router.example.com
+    api_key: "" # 敏感值：e2b-router tenant API key (X-API-Key)
+    late_days: 7 # match e2b-router usage.late_days; amounts are re-read for late_days + 1 days
+  sync_interval: 15m # whole minutes that divide 60; runs as River cron */N
+  request_timeout: 800ms # session detail and list current-cost timeout; falls back to the cached value
+  sync_request_timeout: 30s # per daily-cost source request (one cost:query page for e2b_router)
+  cache_ttl: 30s # in-process session cost cache
+
 telemetry:
   enabled: false
   service_name: oma-server

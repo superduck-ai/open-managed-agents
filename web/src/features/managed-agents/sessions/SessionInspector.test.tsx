@@ -78,6 +78,21 @@ describe('SessionInspector', () => {
     expect(screen.getByText('No cost tracked yet.')).toBeTruthy();
   });
 
+  test('shows a dash instead of a zero cost when the model has no list price', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
+
+    renderInspector({
+      session: {
+        ...session(),
+        usage: { list_cost: { amount: '0.000000', currency: 'USD' }, unpriced_model_requests: 2 },
+      },
+    });
+    await act(async () => Promise.resolve());
+
+    expect(screen.getByText('Cost').parentElement?.textContent).toBe('Cost—');
+    expect(screen.getByLabelText('Model has no list price')).toBeTruthy();
+  });
+
   test('renders cumulative session cost and usage snapshots with event linkage', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
     const onHoverEvent = mock(() => {});

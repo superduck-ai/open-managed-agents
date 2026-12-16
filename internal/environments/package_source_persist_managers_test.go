@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -159,7 +160,7 @@ func TestPackageSourcePersistScriptSetsBundlerMirror(t *testing.T) {
 	if !strings.Contains(bundle, "BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/: https://packages.example.internal/gems/") || strings.Contains(bundle, "tencent") || !strings.Contains(bundle, "BUNDLE_JOBS") {
 		t.Fatalf("bundle config =\n%s", bundle)
 	}
-	if gem := readTestFile(t, gemrc); !strings.Contains(gem, "- https://other.example.internal/gems/") || !strings.Contains(gem, "gem: --no-document") {
+	if gem := readTestFile(t, gemrc); !strings.Contains(gem, "- https://other.example.internal/gems/") || !regexp.MustCompile(`(?m)^gem: "?--no-document"?$`).MatchString(gem) {
 		t.Fatalf("gemrc =\n%s", gem)
 	}
 }

@@ -241,11 +241,13 @@ func TestPersonalActorNameBusy(t *testing.T) {
 		s := NewService(store, nil)
 		in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelType: "feishu", AppID: "app"}
 		started := make(chan string, maxActorNameLookups+1)
-		s.UseActorNameResolver(func(ctx context.Context, actor Ingress) string {
+		if err := s.UseActorNameResolver(func(ctx context.Context, actor Ingress) string {
 			started <- actor.ActorID
 			<-ctx.Done()
 			return ""
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
 		for i := range maxActorNameLookups + 1 {
 			in.ActorID = "ou_" + strconv.Itoa(i)
 			if _, err := s.PersonalActorIdentity(t.Context(), in, true); err != nil {
@@ -278,13 +280,15 @@ func TestPersonalActorDisplayNameRetry(t *testing.T) {
 		s := NewService(store, nil)
 		in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelType: "feishu", AppID: "app", ActorID: "ou_a", DisplayName: "ou_a"}
 		calls := 0
-		s.UseActorNameResolver(func(context.Context, Ingress) string {
+		if err := s.UseActorNameResolver(func(context.Context, Ingress) string {
 			calls++
 			if calls == 1 {
 				return ""
 			}
 			return "张三"
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
 		check := func(create bool, want string) db.IdentityRecord {
 			t.Helper()
 			row, err := s.PersonalActorIdentity(t.Context(), in, create)
@@ -326,14 +330,16 @@ func TestPersonalActorNameDoesNotBlock(t *testing.T) {
 		in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelType: "feishu", AppID: "app", ActorID: "ou_a"}
 		release := make(chan struct{})
 		calls := 0
-		s.UseActorNameResolver(func(ctx context.Context, _ Ingress) string {
+		if err := s.UseActorNameResolver(func(ctx context.Context, _ Ingress) string {
 			calls++
 			<-release
 			if ctx.Err() != nil {
 				t.Error("消息结束不应取消后台查名")
 			}
 			return "张三"
-		})
+		}); err != nil {
+			t.Fatal(err)
+		}
 		ctx, cancel := context.WithCancel(t.Context())
 		first, err := s.PersonalActorIdentity(ctx, in, true)
 		cancel()
@@ -358,10 +364,12 @@ func TestPersonalActorNameDoesNotBlock(t *testing.T) {
 func TestGroupSelfPairing(t *testing.T) {
 	store := &selfPairingStore{acceptanceStore: newAcceptanceStore(), pairings: map[string]db.ScopePairingRecord{}, version: new(4)}
 	service := NewService(store, nil)
-	service.UseActorNameResolver(func(context.Context, Ingress) string {
+	if err := service.UseActorNameResolver(func(context.Context, Ingress) string {
 		t.Fatal("群身份不应查询发送者姓名")
 		return ""
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	in := Ingress{
 		OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelUUID: "channel", ChannelExternalID: "chn_self",
 		ChannelType: "feishu", ChannelMode: "pairing", AppID: "app", ChatType: "group", RemoteID: "oc_left",

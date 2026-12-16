@@ -29,7 +29,7 @@ type Service struct {
 }
 
 func NewService(store Store, logger *slog.Logger) *Service {
-	return &Service{store: store, logger: logging.LoggerOrDefault(logger), actorNames: newActorNameLookups()}
+	return &Service{store: store, logger: logging.LoggerOrDefault(logger)}
 }
 
 type IdentityInput struct {

@@ -48,6 +48,7 @@ func TestChannelInputMapperScopesAndPayloadBindings(t *testing.T) {
 	assertMapperSQLContains(t, queries[0], "ON CONFLICT(channel_uuid,channel_type,account_id,message_id) DO NOTHING")
 	assertMapperSQLContains(t, queries[3], "ORDER BY i.created_at,i.uuid FOR UPDATE")
 	assertMapperSQLContains(t, queries[7], "payload=payload-'content'-'resources'")
+	assertMapperSQLContains(t, queries[7], "i.lease_until>now() AND i.state IN ('buffering','prepared','accepted','command_sending')")
 	for _, query := range queries[10:12] {
 		for _, part := range []string{"i.state='pairing_wait'", "i.message_id=$9", "i.scope_key=$8", "i.payload->>'user_id'=$6", "i.payload->>'pairing_id'=$7"} {
 			assertMapperSQLContains(t, query, part)

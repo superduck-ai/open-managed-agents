@@ -3,14 +3,15 @@ package channels
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/channels/feishu"
-
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/identities"
+	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
 func TestGroupOAuthUsesActorScopeAndPrivateVault(t *testing.T) {
@@ -52,6 +53,52 @@ type actorIngress struct{ holdIngress }
 
 func (actorIngress) Resolve(_ context.Context, in identities.Ingress) (identities.Decision, error) {
 	return identities.Decision{PersonalVaultID: in.PersonalVaultID, PairingExternalID: in.ConfirmedPairingID}, nil
+}
+
+type pairingTestProvider struct {
+	provider vaults.EnvOAuthProviderSnapshot
+	err      error
+}
+
+func (p pairingTestProvider) ResolveEnvOAuthProvider(context.Context, string) (vaults.EnvOAuthProviderSnapshot, error) {
+	return p.provider, p.err
+}
+
+type disabledActorIngress struct{ autoPairingIngress }
+
+func (disabledActorIngress) PersonalActorIdentity(context.Context, identities.Ingress, bool) (db.IdentityRecord, error) {
+	return db.IdentityRecord{Enabled: false}, nil
+}
+
+func TestPairingOAuthRejectsOnce(t *testing.T) {
+	for _, tc := range []struct {
+		provider pairingTestProvider
+		notice   string
+	}{
+		{pairingTestProvider{err: vaults.ErrEnvOAuthProviderUnavailable}, "授权"},
+		{pairingTestProvider{}, "授权"},
+		{pairingTestProvider{provider: vaults.EnvOAuthProviderSnapshot{Enabled: true, Configured: true, DefaultSecretName: "TOKEN", NetworkingType: "unrestricted"}}, "已停用"},
+	} {
+		store := &fakeRuntimeStore{}
+		w, _ := testWorker(t, store, "")
+		w.record.Mounts = `{"pairing_oauth_provider":"custom:example"}`
+		w.record.Mode = "pairing"
+		w.record.ExecutionMode = new("pairing")
+		w.supervisor.ingress = disabledActorIngress{}
+		adapter := &groupCardAdapter{}
+		w.adapter = adapter
+		s := &Service{supervisor: w.supervisor, oauthProviders: tc.provider}
+		w.supervisor.pairingPrompt = s.promptPairingOAuth
+		msg := &channelMessage{ChatType: "group", ChatID: "group", UserID: "alice", MessageID: "one", Content: "查询"}
+		if err := w.receiveChannelMessage(t.Context(), msg); err != nil {
+			t.Errorf("拒绝消息失败: %v", err)
+			continue
+		}
+		w.restoreInputs(t.Context())
+		if len(adapter.texts) != 1 || !strings.Contains(adapter.texts[0], tc.notice) || adapter.opens != 0 || len(store.inputOrder) != 1 || store.inputs[store.inputOrder[0]].State != "handed_off" {
+			t.Errorf("应提示一次并结束消息: %v %+v", adapter.texts, store.inputs)
+		}
+	}
 }
 
 func TestGroupPairingWaitsForActorOAuth(t *testing.T) {
@@ -103,6 +150,43 @@ func (a *groupCardAdapter) OpenReply(_ context.Context, msg *channelMessage, ini
 	a.card = feishu.Render(initial[0])
 	a.opens++
 	return a, nil
+}
+
+type unavailablePrivateCard struct {
+	groupCardAdapter
+	updates   int
+	continued bool
+}
+
+func (a *unavailablePrivateCard) ResumeReply(id string) channelReplyStream {
+	if id == "private" {
+		return a
+	}
+	return a.groupCardAdapter.ResumeReply(id)
+}
+
+func (a *unavailablePrivateCard) Update(context.Context, contracts.Reply) error {
+	a.updates++
+	a.continued = a.recipient.ChatType == "group"
+	return errors.New("私聊卡片已删除")
+}
+
+func TestGroupOAuthContinuesWithoutPrivateCard(t *testing.T) {
+	w, _, _, _, task, msg := artifactDeliveryFixture(t)
+	adapter := &unavailablePrivateCard{}
+	w.adapter = adapter
+	msg.ChatType, msg.RootID = "group", "topic"
+	runner := newReplyRunner(w, task, msg)
+	runner.stream = &durableReplyStream{worker: w, task: task, stream: adapter}
+	runner.oauthCards = map[string]string{"request": "private"}
+	runner.reply.consumeInteraction(omaEvent{ID: "request", Type: "agent.custom_tool_use", Name: "RequestOAuth", Input: []byte(`{"kind":"mcp_oauth","mcp_server_name":"catalog"}`)})
+	event := omaEvent{Type: "user.custom_tool_result", CustomToolUseID: "request", Content: []byte(`"{\"authorized\":true}"`)}
+	if err := runner.write(t.Context(), event); err != nil || adapter.opens != 1 || adapter.recipient.ChatID != msg.ChatID || adapter.recipient.RootID != msg.RootID {
+		t.Fatalf("私聊卡片不可用时群聊未续答: %+v %v", adapter.recipient, err)
+	}
+	if !adapter.continued || adapter.updates != 1 {
+		t.Fatal("群聊应先续答，再尝试更新一次私聊卡片")
+	}
 }
 
 func TestGroupToolOAuthContinuesInOriginalThread(t *testing.T) {

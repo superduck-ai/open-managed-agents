@@ -213,7 +213,9 @@ func NewServer(deps ServerDeps) *Server {
 		identityService.UseCleanupQueue(identities.NewRiverCleanup(deps.InvitationJobs))
 	}
 	if feishuNames != nil {
-		identityService.UseActorNameResolver(channelService.ActorName)
+		if err := identityService.UseActorNameResolver(channelService.ActorName); err != nil {
+			channelLogger.Warn("初始化个人身份查名失败", "error", err)
+		}
 	}
 	channelService.UseIdentities(identityService)
 	identityHandler := identities.NewHandler(identityService, componentLogger("identities"))

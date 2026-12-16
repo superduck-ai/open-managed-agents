@@ -181,6 +181,12 @@
             ) OR EXISTS (
                 SELECT 1 FROM channel_sessions cs WHERE cs.channel_external_id = #{channel.ExternalID}
                 AND cs.session_external_id = s.external_id
+            ) OR EXISTS (
+                SELECT 1 FROM channel_inputs ci
+                WHERE ci.organization_uuid = s.organization_uuid AND ci.workspace_uuid = s.workspace_uuid
+                AND ci.channel_uuid = #{channel.UUID} AND ci.channel_type = #{channel.ChannelType}
+                AND ci.account_id = s.metadata->>'app_id' AND ci.session_external_id = s.external_id
+                AND s.metadata->>'channel_id' = #{channel.ExternalID}
             ))
         )
         SELECT a.actor_id, COALESCE(NULLIF(i.display_name, a.actor_id), '') AS display_name

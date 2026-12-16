@@ -106,6 +106,19 @@ func TestChannelInputsPostgres(t *testing.T) {
 		}
 		return row
 	}
+	rejected := receive("rejected")
+	if _, found, err := store.ClaimChannelInput(t.Context(), scope, rejected.UUID, "worker"); err != nil || !found {
+		t.Fatalf("无法认领拒绝的消息: %v %v", found, err)
+	}
+	if err := store.CompleteChannelInput(t.Context(), scope, rejected.UUID, "other"); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("非租约持有者不应完成消息: %v", err)
+	}
+	if err := store.CompleteChannelInput(t.Context(), scope, rejected.UUID, "worker"); err != nil {
+		t.Fatalf("拒绝的消息无法结束: %v", err)
+	}
+	if _, found, err := store.ClaimChannelInput(t.Context(), scope, rejected.UUID, "restart"); err != nil || found {
+		t.Fatalf("拒绝的消息被重新处理: %v %v", found, err)
+	}
 	wait, fresh, err := store.ReceiveChannelInput(t.Context(), scope, ChannelInput{
 		MessageID: "waiting", ScopeKey: "chat:fixture", Payload: `{"user_id":"actor","pairing_id":"pair"}`,
 	})

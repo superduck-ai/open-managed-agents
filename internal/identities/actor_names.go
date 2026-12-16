@@ -18,16 +18,13 @@ type actorNameLookups struct {
 	retryAt *simplelru.LRU[string, time.Time]
 }
 
-func newActorNameLookups() actorNameLookups {
+func (s *Service) UseActorNameResolver(resolve func(context.Context, Ingress) string) error {
 	retryAt, err := simplelru.NewLRU[string, time.Time](1024, nil)
 	if err != nil {
-		panic(err)
+		return err
 	}
-	return actorNameLookups{retryAt: retryAt}
-}
-
-func (s *Service) UseActorNameResolver(resolve func(context.Context, Ingress) string) {
-	s.actorNames.resolve = resolve
+	s.actorNames = actorNameLookups{resolve: resolve, retryAt: retryAt}
+	return nil
 }
 
 func (s *Service) scheduleActorName(in Ingress, identity db.IdentityRecord) {

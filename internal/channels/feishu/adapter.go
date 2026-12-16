@@ -1,6 +1,7 @@
 package feishu
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -159,13 +160,17 @@ func (f *Adapter) QueueInput(ctx context.Context, msg *contracts.Message) error 
 	normalized := &channeltypes.NormalizedMessage{
 		MessageID: msg.MessageID, ChatID: msg.ChatID, ChatType: msg.ChatType, UserID: msg.UserID,
 		Content: msg.Content, RawContentType: msg.RawContentType,
-		RawEvent: map[string]any{"root_id": msg.RootID, "thread_id": msg.ThreadID},
+		RawEvent: *msg,
 	}
 	f.Incoming.scope(batchKey).Push(f.Config.Context(), normalized, func(ctx context.Context, batch *channeltypes.BatchedDispatch) error {
-		message := Message(batch.Message)
+		message, ok := batch.Message.RawEvent.(contracts.Message)
+		if !ok {
+			return errors.New("飞书合批缺少原消息")
+		}
+		message.Content = batch.Message.Content
 		message.MessageIDs = batch.SourceIDs
-		message.UnionID = msg.UnionID
-		return f.Config.Prepare(ctx, message, scopeKey)
+		message.UnionID = cmp.Or(message.UnionID, msg.UnionID)
+		return f.Config.Prepare(ctx, &message, scopeKey)
 	})
 	return nil
 }

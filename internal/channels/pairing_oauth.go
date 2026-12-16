@@ -30,8 +30,11 @@ func (s *Service) promptPairingOAuth(ctx context.Context, w *channelWorker, msg 
 		return true, db.ErrInvalidState
 	}
 	allowed, err := w.authorize(ctx, msg)
-	if err != nil || !allowed {
+	if err != nil {
 		return true, err
+	}
+	if !allowed {
+		return true, w.completeInput(ctx, msg)
 	}
 	recipient := privateOAuthRecipient(msg)
 	ingress := channelIngress(w.record, recipient, msg.Input.ScopeKey)
@@ -42,18 +45,15 @@ func (s *Service) promptPairingOAuth(ctx context.Context, w *channelWorker, msg 
 	mounts := parseChannelMounts(w.record.Mounts)
 	provider := mounts.PairingProvider
 	p, err := s.oauthProviders.ResolveEnvOAuthProvider(ctx, provider)
-	if err != nil {
+	if err != nil && !errors.Is(err, vaults.ErrEnvOAuthProviderUnavailable) {
 		return true, err
 	}
-	if p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
-		return true, db.ErrInvalidState
+	if err != nil || p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
+		return true, w.rejectPairingOAuth(ctx, msg, "个人授权暂不可用，请联系管理员检查渠道授权配置后重发。")
 	}
 	vaultID, active, err := s.lookupPersonalVault(ctx, w.record, msg.UserID)
 	if errors.Is(err, errChannelPersonalIdentityDisabled) {
-		if err := w.replyText(ctx, msg, "个人执行身份已停用，请联系管理员。"); err != nil {
-			return true, err
-		}
-		return true, w.completeInput(ctx, msg)
+		return true, w.rejectPairingOAuth(ctx, msg, "个人执行身份已停用，请联系管理员。")
 	}
 	if err != nil {
 		return true, err
@@ -76,6 +76,13 @@ func (s *Service) promptPairingOAuth(ctx context.Context, w *channelWorker, msg 
 	}
 	receipt := pairingOAuthReceipt{PairingID: pair.ExternalID, Provider: provider, Reconnect: pair.Status == "active"}
 	return true, w.sendPairingOAuth(ctx, msg, p.Name, receipt)
+}
+
+func (w *channelWorker) rejectPairingOAuth(ctx context.Context, msg *channelMessage, notice string) error {
+	if err := w.replyText(ctx, msg, notice); err != nil {
+		return err
+	}
+	return w.completeInput(ctx, msg)
 }
 
 func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessage, name string, receipt pairingOAuthReceipt) error {

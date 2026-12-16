@@ -178,5 +178,6 @@ WeChat channels are not yet available in OMA.
 | The bot receives no messages | Check that the channel is enabled, bound, and connected. For Feishu, also check the app availability scope, the message event subscription, and whether the bot is @-mentioned in group chats. |
 | A message reports pending pairing or a disabled identity | Check the access rules, pairing status, and execution identity status for that chat. |
 | Saving the channel reports that the app is already bound | Another undeleted channel holds that App ID, and disabled channels still hold it. Delete the channel that holds it, or use a different Feishu app. |
+| The bot says personal authorization is unavailable | Ask an administrator to check that the channel’s OAuth client is enabled and has a secret and a default variable name. Resend your message after the administrator fixes the configuration. |
 | The authorization card cannot be completed | Use the original sender account and check the OAuth client's allowed domains and callback URL. |
 | The agent cannot find a mounted file | The channel API default file path is `/uploads/{file_id}`, read inside the sandbox from `/mnt/session/uploads/{file_id}`. Git repositories live under the mount path configured under `/workspace/`. |

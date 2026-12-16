@@ -102,12 +102,20 @@ func (r *replyRunner) settleOAuthCards(ctx context.Context, event omaEvent) erro
 			return err
 		}
 		stream := r.worker.adapter.ResumeReply(receipt)
-		if err := updateChannelReply(ctx, stream, contracts.Reply{Title: "连接 " + oauthServiceName(input), Status: status, Ended: true, Blocks: []contracts.ReplyBlock{{Text: status}}}); err != nil {
-			return err
+		view := contracts.Reply{Title: "连接 " + oauthServiceName(input), Status: status, Ended: true, Blocks: []contracts.ReplyBlock{{Text: status}}}
+		if r.msg.ChatType != "group" {
+			if err := updateChannelReply(ctx, stream, view); err != nil {
+				return err
+			}
 		}
 		if status == "已连接" {
 			if err := r.continueAfterOAuth(ctx, pending.ID); err != nil {
 				return err
+			}
+		}
+		if r.msg.ChatType == "group" {
+			if err := stream.Update(ctx, view); err != nil {
+				r.worker.supervisor.logger.WarnContext(ctx, "更新群聊授权私卡失败", "session_id", r.task.sessionID, "error", err)
 			}
 		}
 	}

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/environments"
@@ -1320,17 +1321,27 @@ func newManagedAgentRunner(
 ) *environments.Runner {
 	t.Helper()
 	runner, err := environments.NewRunner(environments.RunnerDependencies{
-		DB:              app.db,
-		Provider:        provider,
-		Config:          cfg,
-		CodeSessions:    newCodeSessionService(app, nil, nil),
-		Skills:          skillsapi.NewRuntimeResolver(app.db),
-		FilestoreTokens: app.filestoreCredentials,
+		DB:                            app.db,
+		Provider:                      provider,
+		Config:                        cfg,
+		CodeSessions:                  newCodeSessionService(app, nil, nil),
+		Skills:                        skillsapi.NewRuntimeResolver(app.db),
+		FilestoreTokens:               app.filestoreCredentials,
+		UpstreamProxyCACertificatePEM: runnerUpstreamProxyCAPEM(t, cfg),
 	})
 	if err != nil {
 		t.Fatalf("create environment runner: %v", err)
 	}
 	return runner
+}
+
+func runnerUpstreamProxyCAPEM(t *testing.T, cfg config.Config) []byte {
+	t.Helper()
+	pem, err := codesessions.UpstreamProxyMITMCACertificatePEM(cfg)
+	if err != nil {
+		t.Fatalf("load upstream proxy CA certificate: %v", err)
+	}
+	return pem
 }
 
 func (p *recordingRunnerProvider) Resolve(env db.Environment, work *db.EnvironmentWork) (e2bruntime.Resolution, error) {

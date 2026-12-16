@@ -114,6 +114,17 @@ func loadOrGenerateUpstreamProxyCA(cfg config.Config) (*upstreamProxyCertificate
 	return issueUpstreamProxyCertificateAuthority(signer, time.Now().UTC().Truncate(time.Second))
 }
 
+func UpstreamProxyMITMCACertificatePEM(cfg config.Config) ([]byte, error) {
+	if !cfg.CodeSession.UpstreamProxyMITMEnabled {
+		return nil, nil
+	}
+	authority, err := loadOrGenerateUpstreamProxyCA(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), authority.certificatePEM...), nil
+}
+
 // parseUpstreamProxyCAPrivateKey 只接受单个、未加密的 PEM 私钥。
 // 部署中既可能使用 OpenSSL 常见的 SEC1 EC/PKCS#1 RSA，也可能使用统一的 PKCS#8，
 // 因此显式支持三种编码，最终再收敛为 x509.CreateCertificate 所需的 crypto.Signer。

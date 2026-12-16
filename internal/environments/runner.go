@@ -68,24 +68,26 @@ type FilestoreTokenIssuer interface {
 // Runner. NewRunner validates these once so runtime branches do not silently
 // disable Code Session, skill, or filestore behavior when a dependency is nil.
 type RunnerDependencies struct {
-	DB              *db.DB
-	Provider        e2bruntime.Provider
-	Config          config.Config
-	CodeSessions    CodeSessionRuntime
-	Skills          RuntimeSkillResolver
-	FilestoreTokens FilestoreTokenIssuer
-	Logger          *slog.Logger
+	DB                            *db.DB
+	Provider                      e2bruntime.Provider
+	Config                        config.Config
+	CodeSessions                  CodeSessionRuntime
+	Skills                        RuntimeSkillResolver
+	FilestoreTokens               FilestoreTokenIssuer
+	Logger                        *slog.Logger
+	UpstreamProxyCACertificatePEM []byte
 }
 
 type Runner struct {
-	db               *db.DB
-	provider         e2bruntime.Provider
-	cfg              config.Config
-	codeSessions     CodeSessionRuntime
-	skills           RuntimeSkillResolver
-	filestoreTokens  FilestoreTokenIssuer
-	managerArtifacts *managerArtifactSource
-	logger           *slog.Logger
+	db                 *db.DB
+	provider           e2bruntime.Provider
+	cfg                config.Config
+	codeSessions       CodeSessionRuntime
+	skills             RuntimeSkillResolver
+	filestoreTokens    FilestoreTokenIssuer
+	managerArtifacts   *managerArtifactSource
+	logger             *slog.Logger
+	upstreamProxyCAPEM []byte
 }
 
 type managedAgentLaunchPreparation struct {
@@ -125,18 +127,25 @@ func NewRunner(deps RunnerDependencies) (*Runner, error) {
 		return nil, errors.New("environment runner skill resolver is required")
 	case deps.FilestoreTokens == nil:
 		return nil, errors.New("environment runner filestore token issuer is required")
+	case deps.Config.CodeSession.UpstreamProxyMITMEnabled && len(deps.UpstreamProxyCACertificatePEM) == 0:
+		return nil, errors.New("environment runner upstream proxy CA certificate is required when MITM is enabled")
+	}
+	var upstreamProxyCAPEM []byte
+	if deps.Config.CodeSession.UpstreamProxyMITMEnabled {
+		upstreamProxyCAPEM = append([]byte(nil), deps.UpstreamProxyCACertificatePEM...)
 	}
 
 	logger := logging.LoggerOrDefault(deps.Logger)
 	return &Runner{
-		db:               deps.DB,
-		provider:         deps.Provider,
-		cfg:              deps.Config,
-		codeSessions:     deps.CodeSessions,
-		skills:           deps.Skills,
-		filestoreTokens:  deps.FilestoreTokens,
-		managerArtifacts: newManagerArtifactSource(deps.Config.EnvironmentRunner.ManagerArtifact, nil, logger),
-		logger:           logger,
+		db:                 deps.DB,
+		provider:           deps.Provider,
+		cfg:                deps.Config,
+		codeSessions:       deps.CodeSessions,
+		skills:             deps.Skills,
+		filestoreTokens:    deps.FilestoreTokens,
+		managerArtifacts:   newManagerArtifactSource(deps.Config.EnvironmentRunner.ManagerArtifact, nil, logger),
+		logger:             logger,
+		upstreamProxyCAPEM: upstreamProxyCAPEM,
 	}, nil
 }
 
@@ -380,7 +389,7 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 		}
 		ctx = run.begin(ctx, "manager_start")
 		managerCtx := trace.ContextWithSpan(runtimeCtx, trace.SpanFromContext(ctx))
-		managerCommand := environmentManagerShellCommand(launch.CodeSessionID, r.cfg)
+		managerCommand := environmentManagerShellCommand(launch.CodeSessionID, r.cfg, r.upstreamProxyCAPEM)
 		if err := r.provider.StartBackgroundCommand(managerCtx, providerSandboxID, managerCommand, launch.Manager.Payload); err != nil {
 			publicError := r.logManagedAgentRuntimeStageFailure(
 				ctx,

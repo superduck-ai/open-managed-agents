@@ -15,6 +15,7 @@
 - `rclone-filestore multimount` 可以创建 `/mnt/user-data/outputs`、`/mnt/session/uploads`、`/mnt/transcripts`、`/mnt/user-data/tool_results` 和 `/root/.claude/skills` 的挂载点，并能在配置包含 memory store 时创建 `/mnt/memory/{slug}`；同时必须能写入 `/tmp`，且允许 Runner 在本地盘创建 `/mnt/memory`。
 - Runner 必须能创建 `/mnt/session`，并将 `/mnt/session/outputs` 软链到 `/mnt/user-data/outputs`。标准输出路径若已存在，只接受目标一致的软链或空目录；其他内容停止启动并保留数据。
 - 镜像和 Environment Manager 不能重新创建 `/root/.claude/skills` 软链，也不能依赖 `/mnt/skills` 或 `/workspace/skills` 解压目录。
+- Environment Manager 启动命令以 root 执行，并依赖 `/bin/sh`、`cat`、`mktemp`、`chmod`、`mv`、`rm`、`mkdir` 维护 apt 的代理 CA 信任；安装了 apt 的镜像须提供非空的 `/etc/ssl/certs/ca-certificates.crt`，且 `/etc/apt/apt.conf.d` 不能是软链，并由 root 所有。这些条件不满足时只记录告警，不阻塞 Manager 启动。见 [《CCRv2 MITM 证书签发设计》](./ccrv2/mitm-certificate-issuance.md#沙箱内-apt-信任)。
 
 `rclone-filestore` 路径固定为 `/opt/rclone/rclone-filestore`，不提供 `rclone_filestore_path` 配置。镜像若缺失该文件或没有执行权限，后台命令启动失败或 ready marker 在 `20s` 内不会出现；Runner 会把 Sandbox 标记为失败并 Kill，不会启动 Environment Manager。
 
@@ -123,6 +124,9 @@ flowchart TD
 | `/tmp/rclone-mounts/ready` | rclone-filestore | 配置中的全部 mount（五个固定盘 + N 个 memory）ready 后创建 |
 | `/mnt/memory` | Runner | 有 memory store 时 `mkdir -p` 出的本地盘；不是 Filestore mount |
 | `/mnt/memory/MEMORY.md` | Runner | rclone ready 后由 E2B Files API 写入；只在本 Session 有效 |
+| `/etc/apt/oma-upstream-proxy/ca-bundle.crt` | Manager 启动命令 | MITM 开启时每次启动原子覆盖（系统 CA + 代理根，`0644`）；MITM 关闭时删除 |
+| `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca` | Manager 启动命令 | 与 bundle 成对：先写 bundle 后写 conf，先删 conf 后删 bundle |
+| `/tmp/claude-code-sessions/<session>/apt-ca.log` | Manager 启动命令 | 仅在 apt 信任配置失败时写入原因与告警 |
 
 Runner 每次创建新的 Sandbox，通过 E2B 后台进程 API 启动 rclone，不在 Sandbox 中写 PID 或 exit marker。Runner 只通过 E2B Files API 每 `50ms` 探测 ready marker，最长 `20s`，不探测 rclone PID。`/tmp/rclone-mounts/ready` 必须只表示配置里的全部 mount 均已可用（五个固定盘，加上 Session 快照中的 N 个 `/mnt/memory/{slug}`）；部分就绪不能创建 marker。父目录 `/mnt/memory` 不是第 N+1 条 rclone 挂载。
 
@@ -170,7 +174,8 @@ flowchart TD
     MD -->|no| G["Mark Sandbox running and heartbeat Work"]
     WMD --> G
     G --> I["Create local Code Session"]
-    I --> H["Start Environment Manager"]
+    I --> AP["Configure or clean apt CA trust (failure only warns)"]
+    AP --> H["Start Environment Manager"]
     H --> J["Publish runtime metadata atomically"]
 ```
 

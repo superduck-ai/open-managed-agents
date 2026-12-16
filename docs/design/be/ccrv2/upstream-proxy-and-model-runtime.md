@@ -108,7 +108,7 @@ environment-manager 只在 remote CCRv2 proxy 开关开启时，原子写入 `/r
 
 Claude worker 与 upstream proxy 端点由长生命周期的 `codesessions.Handler.RegisterV1Routes` 注册到统一的 `/v1` chi 子路由并执行 code-session 鉴权；`/v1/messages` 由 `internal/messages` 注册在通用凭据感知中间件内。`internal/api` 只负责版本路由组装、依赖注入和鉴权入口选择。
 
-`codesessions.Handler` 持有 WebSocket、MITM CA/leaf cache 与 OTLP 文件锁等协议状态；不参与 HTTP 的 `codesessions.Service` 只持有数据库与公开事件 sink。API server 创建一个 Service，并同时注入 code-session Handler 与 sessions Handler，保证 worker 输出仍能发布到公开 session stream。environment runner 也只依赖 Service，因此不会耦合 HTTP 或 MITM 生命周期。
+`codesessions.Handler` 持有 WebSocket、MITM CA/leaf cache 与 OTLP 文件锁等协议状态；不参与 HTTP 的 `codesessions.Service` 只持有数据库与公开事件 sink。API server 创建一个 Service，并同时注入 code-session Handler 与 sessions Handler，保证 worker 输出仍能发布到公开 session stream。environment runner 也只依赖 Service，因此不会耦合 HTTP 或 MITM 生命周期；MITM 开启时它额外接收一份静态的根证书 PEM 字节（见下文“沙箱内 apt 信任”），不引用 Handler。
 
 `main.go` 是 environment runner 的组合根：它创建 sandbox provider、code-session service、runtime skill resolver 和 Filestore token issuer，再通过一个 `RunnerDependencies` 结构体注入。`NewRunner` 在启动 worker 前校验所有必需协作者，不保留只注入 database/provider 的半初始化构造路径，也不把 nil 依赖当作关闭某项运行时行为的隐式开关。
 
@@ -144,6 +144,13 @@ code_session:
 MITM 开启时，private key 必须已经存在并以只读 Secret 挂载。Handler 构造阶段立即解析 key、自签根证书，并把 certificate、PEM 和 signer 保存在进程内存；任一解析或签名错误都会在启动期拒绝启动。MITM 关闭时不会检查或读取该路径。私钥文件永远不会由 HTTP 接口返回，根证书也不会写入本地文件。
 
 使用相同 key、完全相同的 `RawSubject` DER、SKI 和 CA/`CertSign` 约束后，已运行 Claude 只信任旧根证书时仍可以验证服务重启或其他实例新签发的 leaf，但只能持续到旧根证书自身过期。SKI 只是链候选匹配辅助，不能替代 issuer/subject、签名、有效期和 CA 约束校验。服务端重新签发不会延长已下载旧根的 `NotAfter`，因此 code session 生命周期必须远小于一年，API server 需要至少每年、并在当前根到期前计划重启。本方案只处理证书有效期更新，不处理 private key 泄露、更换 key 或双根过渡。
+
+### 沙箱内 apt 信任
+
+apt 使用 GnuTLS，只认 `Acquire::https::CaInfo`，不读 `SSL_CERT_FILE` 等变量，因此 environment-manager 合并的 `/root/.ccr/ca-bundle.crt` 对它无效。MITM 开启时由 OMA 在启动 environment-manager 之前以 root 写入 apt 自己的配置，只影响 apt，不改系统 trust store：
+
+- CA 来源：`main.go` 启动时调用 `codesessions.UpstreamProxyMITMCACertificatePEM`，用同一把稳定私钥另签一张等价根证书，只把 certificate PEM 通过 `RunnerDependencies.UpstreamProxyCACertificatePEM` 交给 Runner；MITM 开启而 PEM 为空时 `NewRunner` 拒绝构造。PEM 以位置参数内嵌进启动命令，不发网络请求；私钥不离开 API 进程。
+- 写入：`/etc/apt/oma-upstream-proxy/ca-bundle.crt`（系统 CA + 代理根，目录 `0755`、文件 `0644`，降权后的 `_apt` 可读）和 `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca`（`Acquire::https::CaInfo "<bundle>";`）。详细合同、失败语义和已知限制见 [《CCRv2 MITM 证书签发设计》](./mitm-certificate-issuance.md#沙箱内-apt-信任)。
 
 ### `GET /v1/code/upstreamproxy/ws`
 

@@ -195,13 +195,14 @@ func run(bootstrap *slog.Logger) (err error) {
 		WithSessionPorts(sessionPortSettings)
 	codesessions.NewWorkerEventExpiryWorker(runnerCodeSessions, logger.With("component", "worker_event_expiry")).Start(ctx)
 	environmentRunner, err := environments.NewRunner(environments.RunnerDependencies{
-		DB:              database,
-		Provider:        sandboxProvider,
-		Config:          cfg,
-		CodeSessions:    runnerCodeSessions,
-		Skills:          skillsapi.NewRuntimeResolver(database),
-		FilestoreTokens: filestoreCredentials,
-		Logger:          environmentLogger,
+		DB:                            database,
+		Provider:                      sandboxProvider,
+		Config:                        cfg,
+		CodeSessions:                  runnerCodeSessions,
+		Skills:                        skillsapi.NewRuntimeResolver(database),
+		FilestoreTokens:               filestoreCredentials,
+		Logger:                        environmentLogger,
+		UpstreamProxyCACertificatePEM: codeRuntime.upstreamProxyCAPEM,
 	})
 	if err != nil {
 		return fmt.Errorf("create environment runner: %w", err)
@@ -494,9 +495,10 @@ func shutdownHTTP(ctx context.Context, server *http.Server) error {
 }
 
 type codeRuntime struct {
-	credentials *codesessions.SessionCredentials
-	claims      codesessions.BrainClaimAuthenticator
-	web         *webtools.Client
+	credentials        *codesessions.SessionCredentials
+	claims             codesessions.BrainClaimAuthenticator
+	web                *webtools.Client
+	upstreamProxyCAPEM []byte
 }
 
 func loadCodeRuntime(cfg config.Config) (codeRuntime, error) {
@@ -513,6 +515,10 @@ func loadCodeRuntime(cfg config.Config) (codeRuntime, error) {
 	runtime.web, err = webtools.Load(cfg.WebTools)
 	if err != nil {
 		return runtime, fmt.Errorf("load web tools: %w", err)
+	}
+	runtime.upstreamProxyCAPEM, err = codesessions.UpstreamProxyMITMCACertificatePEM(cfg)
+	if err != nil {
+		return runtime, fmt.Errorf("load upstream proxy CA certificate: %w", err)
 	}
 	return runtime, nil
 }

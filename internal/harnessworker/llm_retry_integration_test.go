@@ -31,6 +31,52 @@ func fastWorkerRetryPolicy() llm.RetryPolicy {
 	}
 }
 
+func TestWorkerInlineRetryDenied(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		deny   error
+		denyAt int32
+	}{
+		{"budget", db.ErrSessionBudgetReached, 1},
+		{"expired", db.ErrWorkerEpochMismatch, 1},
+		{"lostAfterRetry", db.ErrWorkerEpochMismatch, 2},
+		{"unavailable", errors.New("retry check unavailable"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts, checks atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"type":"error","error":{"type":"rate_limit_error","message":"retry"}}`))
+			}))
+			defer server.Close()
+			worker, starter := newDirectTestWorker(server.URL)
+			starter.checkRetry = func() error {
+				if checks.Add(1) == tc.denyAt {
+					return tc.deny
+				}
+				return nil
+			}
+			if _, err := worker.WithLLMRetryPolicy(fastWorkerRetryPolicy()); err != nil {
+				t.Fatal(err)
+			}
+			_, committed, err := worker.runModelStep(t.Context(), retryStepRequest())
+			if !errors.Is(err, tc.deny) || committed || attempts.Load() != tc.denyAt || checks.Load() != tc.denyAt || len(starter.sessions) != 1 {
+				t.Fatalf("committed=%t sends=%d checks=%d sessions=%d err=%v", committed, attempts.Load(), checks.Load(), len(starter.sessions), err)
+			}
+			frames := starter.latestFrames()
+			if errors.Is(tc.deny, db.ErrSessionBudgetReached) {
+				if len(frames) != 2 || frames[1].Result == nil || frames[1].Result.TerminalError || frames[1].Result.Facts.ErrorType == "" {
+					t.Fatalf("budget close: %+v", frames)
+				}
+			} else if len(frames) != 1 {
+				t.Fatalf("unexpected commit: %+v", frames)
+			}
+		})
+	}
+}
+
 func TestWorkerTransientHTTP429And500RecoverInStep(t *testing.T) {
 	var attempts atomic.Int32
 	mux := http.NewServeMux()
@@ -53,9 +99,27 @@ func TestWorkerTransientHTTP429And500RecoverInStep(t *testing.T) {
 	defer server.Close()
 
 	worker, starter := newDirectTestWorker(server.URL)
+	var checks atomic.Int32
+	starter.checkRetry = func() error { checks.Add(1); return nil }
 	if _, err := worker.WithLLMRetryPolicy(fastWorkerRetryPolicy()); err != nil {
 		t.Fatal(err)
 	}
+	msg, committed, err := worker.runModelStep(t.Context(), retryStepRequest())
+	if err != nil || !committed || msg.TextContent("\n") != "recovered ok" {
+		t.Fatalf("runModelStep = (msg=%+v, committed=%t, err=%v), want committed recovered ok", msg, committed, err)
+	}
+	if checks.Load() != 2 {
+		t.Fatalf("retry checks = %d", checks.Load())
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("upstream attempts = %d, want 3", attempts.Load())
+	}
+	if len(starter.sessions) != 1 {
+		t.Fatalf("turn sessions opened = %d, want 1", len(starter.sessions))
+	}
+}
+
+func retryStepRequest() modelStepRequest {
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-retry-http"}},
 		CodeSession: db.CodeSession{ExternalID: "cs_1", Model: "anthropic/test"},
@@ -68,20 +132,11 @@ func TestWorkerTransientHTTP429And500RecoverInStep(t *testing.T) {
 		selected:        &llmproviders.CatalogModel{Provider: db.LLMProvider{Slug: "anthropic"}},
 	}
 	userMsg := cloudharness.UserMessage{Text: "hello"}
-	msg, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+	return modelStepRequest{
 		claim:   claim,
 		config:  cfg,
 		history: []cloudharness.Message{userMsg},
 		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
-	})
-	if err != nil || !committed || msg.TextContent("\n") != "recovered ok" {
-		t.Fatalf("runModelStep = (msg=%+v, committed=%t, err=%v), want committed recovered ok", msg, committed, err)
-	}
-	if attempts.Load() != 3 {
-		t.Fatalf("upstream attempts = %d, want 3", attempts.Load())
-	}
-	if len(starter.sessions) != 1 {
-		t.Fatalf("turn sessions opened = %d, want 1", len(starter.sessions))
 	}
 }
 
@@ -112,7 +167,7 @@ func TestWorkerRetriesInvalidToolArguments(t *testing.T) {
 	server := httptest.NewServer(mux)
 	defer server.Close()
 
-	worker, _ := newDirectTestWorker(server.URL)
+	worker, starter := newDirectTestWorker(server.URL)
 	if _, err := worker.WithLLMRetryPolicy(fastWorkerRetryPolicy()); err != nil {
 		t.Fatal(err)
 	}
@@ -128,13 +183,26 @@ func TestWorkerRetriesInvalidToolArguments(t *testing.T) {
 		selected:        &llmproviders.CatalogModel{Provider: db.LLMProvider{Slug: "anthropic"}},
 	}
 	userMsg := cloudharness.UserMessage{Text: "hello"}
-	msg, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+	step := modelStepRequest{
 		claim:   claim,
 		config:  cfg,
 		tools:   []cloudharness.ToolSchema{{Name: "Bash"}},
 		history: []cloudharness.Message{userMsg},
 		inputs:  []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: "thread", Content: userMsg}}},
-	})
+	}
+	_, committed, err := worker.runModelStep(t.Context(), step)
+	var deferred *llmretry.DeferredRetryError
+	if committed || !errors.As(err, &deferred) || attempts.Load() != 1 {
+		t.Fatalf("metered failure must settle before retry: committed=%t attempts=%d err=%v", committed, attempts.Load(), err)
+	}
+	frames := starter.latestFrames()
+	last := frames[len(frames)-1].Result
+	if last == nil || last.DeferredRetry == nil || int64Value(last.Facts.Usage.InputTokens) != 10 || int64Value(last.Facts.Usage.OutputTokens) != 3 {
+		t.Fatalf("missing failed attempt usage: %+v", last)
+	}
+	step.claim.LLMRetry = last.DeferredRetry
+	step.claim.Lease.Epoch++
+	msg, committed, err := worker.runModelStep(t.Context(), step)
 	if err != nil || !committed || msg.TextContent("\n") != "clean second attempt" {
 		t.Fatalf("runModelStep = (msg=%+v, committed=%t, err=%v)", msg, committed, err)
 	}

@@ -42,12 +42,12 @@ type textInput struct {
 }
 
 type natsInputSender struct {
-	js    jetstream.JetStream
+	queue *Queue
 	scope db.HarnessTurnRef
 }
 
 func (q *Queue) InputSender(session db.Session) cloudharness.InputSender {
-	return natsInputSender{js: q.js, scope: db.HarnessTurnRef{
+	return natsInputSender{queue: q, scope: db.HarnessTurnRef{
 		OrganizationUUID: session.OrganizationUUID,
 		WorkspaceUUID:    session.WorkspaceUUID,
 		SessionUUID:      session.UUID,
@@ -83,10 +83,10 @@ func (s natsInputSender) SendToInputQueue(ctx context.Context, message cloudharn
 	default:
 		return errors.New("unsupported harness NATS input")
 	}
-	return publishDelivery(ctx, s.js, envelope)
+	return s.queue.publishDelivery(ctx, envelope)
 }
 
-func publishDelivery(ctx context.Context, js jetstream.JetStream, envelope deliveryEnvelope) error {
+func (q *Queue) publishDelivery(ctx context.Context, envelope deliveryEnvelope) error {
 	if err := envelope.validate(); err != nil {
 		return err
 	}
@@ -94,21 +94,26 @@ func publishDelivery(ctx context.Context, js jetstream.JetStream, envelope deliv
 	if err != nil {
 		return err
 	}
+	stream := TurnsStreamName
 	subject := turnSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
 	messageID := envelope.Turn.UUID
 	if kind := envelope.resumeKind(); kind != "" {
+		stream = ResumesStreamName
 		subject = resumeSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
 		messageID = kind + ":" + messageID
 	}
-	return publishWithDedup(ctx, js, subject, payload, messageID)
+	return q.publishWithDedup(ctx, stream, subject, payload, messageID)
 }
 
-func publishWithDedup(ctx context.Context, js jetstream.JetStream, subject string, payload []byte, messageID string) error {
+func (q *Queue) publishWithDedup(ctx context.Context, stream, subject string, payload []byte, messageID string) error {
+	if q == nil || q.js == nil {
+		return errors.New("harness JetStream publisher unavailable")
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var err error
 	for attempt := range publishDupRetryAttempt {
-		_, err = js.Publish(ctx, subject, payload, jetstream.WithMsgID(messageID))
+		_, err = q.js.Publish(ctx, subject, payload, jetstream.WithMsgID(messageID), jetstream.WithExpectStream(stream))
 		if !isDuplicateInProcessError(err) || attempt == publishDupRetryAttempt-1 {
 			return err
 		}

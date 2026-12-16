@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:17
+    command: ["postgres", "-c", "max_connections=200"]
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+    ports: ["127.0.0.1::5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "bench"]
+      interval: 1s
+      retries: 45
+  redis:
+    image: redis:8
+    ports: ["127.0.0.1::6379"]
+  nats1:
+    image: nats:2.14.6-alpine
+    command: ["-js", "-c", "/etc/nats/oma.conf", "--name", "nats1", "--cluster_name", "bench", "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://nats2:6222,nats://nats3:6222", "-m", "8222"]
+    volumes: ["./nats.conf:/etc/nats/oma.conf:ro"]
+    ports: ["127.0.0.1::4222"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 1s
+      retries: 45
+  nats2:
+    image: nats:2.14.6-alpine
+    command: ["-js", "-c", "/etc/nats/oma.conf", "--name", "nats2", "--cluster_name", "bench", "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://nats1:6222,nats://nats3:6222", "-m", "8222"]
+    volumes: ["./nats.conf:/etc/nats/oma.conf:ro"]
+    ports: ["127.0.0.1::4222"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 1s
+      retries: 45
+  nats3:
+    image: nats:2.14.6-alpine
+    command: ["-js", "-c", "/etc/nats/oma.conf", "--name", "nats3", "--cluster_name", "bench", "--cluster", "nats://0.0.0.0:6222", "--routes", "nats://nats1:6222,nats://nats2:6222", "-m", "8222"]
+    volumes: ["./nats.conf:/etc/nats/oma.conf:ro"]
+    ports: ["127.0.0.1::4222"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8222/healthz"]
+      interval: 1s
+      retries: 45
+  minio:
+    image: pgsty/minio:latest
+    command: ["server", "/data"]
+    ports: ["127.0.0.1::9000"]
+    environment:
+      MINIO_ROOT_USER: benchlocal
+      MINIO_ROOT_PASSWORD: benchlocalonly
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 1s
+      retries: 45

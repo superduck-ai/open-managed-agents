@@ -45,6 +45,8 @@ func TestBuildOpenObserveRequestEmitsTypedDefaultsAndContentPolicy(t *testing.T)
 			Attempt:             1,
 			Model:               "openai/deepseek-chat",
 			Provider:            "openai",
+			ModelPurpose:        "main",
+			PromptCacheBucket:   "warm",
 			TTFTMs:              &ttft,
 			InputTokens:         100,
 			OutputTokens:        25,
@@ -80,6 +82,7 @@ func TestBuildOpenObserveRequestEmitsTypedDefaultsAndContentPolicy(t *testing.T)
 		"gen_ai.usage.cache_creation.input_tokens", "gen_ai.usage.reasoning.output_tokens",
 		"oma.turn", "oma.step", "oma.attempt", "oma.segment.id", "oma.thread.child",
 		"oma.turn.segment_kind", "oma.session.turn.stop_reason", "oma.model_request.ttft_ms",
+		"oma.model_request.purpose", "oma.prompt_cache.bucket", "oma.prompt_cache.total_input_tokens", "oma.prompt_cache.hit_ratio",
 		"oma.mcp.server.name", "oma.tool.raw_name", "oma.tool.evaluated_permission",
 		"error.type", "oma.tool.is_error", "oma.model_request.status", "oma.compaction.ok",
 	}
@@ -87,6 +90,14 @@ func TestBuildOpenObserveRequestEmitsTypedDefaultsAndContentPolicy(t *testing.T)
 		if _, ok := attrs[key]; !ok {
 			t.Fatalf("missing required typed attribute %q", key)
 		}
+	}
+	if attrs["oma.model_request.purpose"].GetStringValue() != "main" ||
+		attrs["oma.prompt_cache.bucket"].GetStringValue() != "warm" ||
+		attrs["oma.prompt_cache.total_input_tokens"].GetIntValue() != 190 {
+		t.Fatalf("unexpected prompt cache attrs: %+v", attrs)
+	}
+	if gotRatio := attrs["oma.prompt_cache.hit_ratio"].GetDoubleValue(); gotRatio < 0.42 || gotRatio > 0.43 {
+		t.Fatalf("hit_ratio = %v, want ~0.421", gotRatio)
 	}
 	if attrs["gen_ai.output.messages"].GetStringValue() == "" || attrs["oma.output.text"].GetStringValue() != "hello world" ||
 		attrs["oma.model_request.reasoning"].GetStringValue() != "thinking" ||

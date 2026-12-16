@@ -22,6 +22,16 @@ func TestUsageMapperBoundScope(t *testing.T) {
 	if strings.Contains(bound.SQL, query.Model) || !reflect.DeepEqual(bound.Values(), []any{"UTC", "org", "first", "second", now, now.Add(time.Hour), now, query.Model, "api", "session", "key"}) {
 		t.Fatalf("筛选未正确绑定：%+v", bound)
 	}
+	models := buildUsageRecordMapperListModelUsage(yourbatis.DialectPostgres, query)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: usageRecordMapperListModelUsageStatement, bound: models,
+		wantID: "UsageRecordMapper.ListModelUsage", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"query.Timezone", "query.OrganizationUUID", "workspace", "workspace", "query.Start", "query.End", "query.AsOf", "query.Model", "query.Source", "query.SessionID", "query.APIKeyUUID"},
+		wantSQLFragments:  []string{"provider_cost IS NOT NULL AND model_cents IS NOT NULL", "CAST(model_cents * 0.01 AS text)", "price_snapshot IS NOT NULL OR provider_cost IS NOT NULL", "organization_uuid = $2", "workspace_uuid IN ( $3 , $4 )", "AND finalized"},
+	})
+	if !reflect.DeepEqual(models.Values(), bound.Values()) {
+		t.Fatal("model usage filters differ from aggregate")
+	}
 	dimensions := buildUsageRecordMapperDimensions(yourbatis.DialectPostgres, query)
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: usageRecordMapperDimensionsStatement, bound: dimensions, wantID: "UsageRecordMapper.Dimensions", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"query.OrganizationUUID", "workspace", "workspace"}, wantSQLFragments: []string{"organization_uuid = $1", "workspace_uuid IN ( $2 , $3 )", "AND finalized"}})
 }

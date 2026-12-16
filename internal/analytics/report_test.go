@@ -39,6 +39,12 @@ func TestReportTotalsAndDailyBuckets(t *testing.T) {
 	if report.Summary.InputTokens != 100 || report.Summary.CacheWriteTokens != 300 {
 		t.Fatal("缓存被重复累计到非缓存输入")
 	}
+	if report.Summary.CacheHitRatio < 0.33 || report.Summary.CacheHitRatio > 0.34 || report.Summary.CacheWriteRatio != 0.5 {
+		t.Fatalf("汇总缓存比率错误：hit=%v write=%v", report.Summary.CacheHitRatio, report.Summary.CacheWriteRatio)
+	}
+	if report.Daily[0].Metrics.CacheHitRatio < 0.33 || report.Daily[0].Metrics.CacheWriteRatio != 0.5 || report.Daily[2].Metrics.CacheHitRatio != 0 {
+		t.Fatalf("分日缓存比率错误：day0=%+v day2=%+v", report.Daily[0].Metrics, report.Daily[2].Metrics)
+	}
 	priced := ApplyWebSearchCounts(report, []db.WebSearchDay{{Day: "2026-10-01", Name: "web_search", Searches: 1000}})
 	if priced.Summary.SearchRequests != 1000 || priced.Summary.SearchCost != "0.694444" || priced.Summary.SearchCents != 69 || priced.Summary.SubtotalCents != 86 || priced.Daily[0].Metrics.SearchCost != "0.694444" || len(priced.Daily[0].Metrics.ToolCosts) != 1 || priced.Daily[0].Metrics.ToolCosts[0].Name != "web_search" {
 		t.Fatalf("搜索费用未按成功调用汇总：%+v", priced.Summary)

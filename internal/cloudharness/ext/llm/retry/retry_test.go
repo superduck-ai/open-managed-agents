@@ -443,7 +443,7 @@ func TestRetryExtensionAlwaysDownstreamErrorCallbackAndDeadlineGuard(t *testing.
 		MaxDelay:     time.Second,
 	}
 	sleepCalled := false
-	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	now := time.Now().Add(time.Hour)
 	ext, err := retry.New(retry.Options{
 		Priority: 10,
 		Policy:   &always,

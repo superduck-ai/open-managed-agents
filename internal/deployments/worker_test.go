@@ -1,7 +1,9 @@
 package deployments
 
 import (
+	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -70,5 +72,33 @@ func TestShouldAutoPauseUsesOfficialAllowlist(t *testing.T) {
 		if shouldAutoPause(runError(errorType, "test")) {
 			t.Errorf("shouldAutoPause(%q) = true", errorType)
 		}
+	}
+}
+
+func TestDeploymentAgentSnapshotReferencedSubagentIDs(t *testing.T) {
+	raw := `{
+		"multiagent": {
+			"type": "multiagent_20261001",
+			"agents": [
+				{"id": "agent_legacy", "type": "agent"},
+				{"id": "agent_self", "type": "self"}
+			],
+			"subagents": {
+				"type": "enabled",
+				"predefined_agents": [
+					{"id": "agent_child", "type": "agent", "version": 1},
+					{"id": "agent_legacy", "type": "agent", "version": 1}
+				]
+			}
+		}
+	}`
+	var snapshot deploymentAgentSnapshot
+	if err := json.Unmarshal([]byte(raw), &snapshot); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+	got := snapshot.referencedSubagentIDs()
+	want := []string{"agent_legacy", "agent_child"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("referencedSubagentIDs() = %v, want %v", got, want)
 	}
 }

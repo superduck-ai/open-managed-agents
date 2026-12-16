@@ -14,6 +14,10 @@ func (r *Runner) startSandboxPreparation(ctx context.Context, record db.Environm
 	if err := r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "creating", &providerID, nil, nil); err != nil {
 		return nil, nil, err
 	}
+	return r.maintainSandboxPreparation(ctx, record, work, providerID)
+}
+
+func (r *Runner) maintainSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work *db.EnvironmentWork, providerID string) (context.Context, func(), error) {
 	preparationCtx, cancelPreparation := context.WithDeadline(ctx, record.CreatedAt.Add(sandboxPreparationMaxAge))
 	ttl := r.cfg.E2B.SandboxTimeout
 	if ttl <= 0 {

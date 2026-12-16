@@ -41,7 +41,7 @@ func prepareLocal(repoRoot, sharedDir string) error {
 		return err
 	}
 	if configExists && initExists {
-		return prepareImagesConfig(repoRoot, sharedDir)
+		return prepareSharedConfigs(repoRoot, sharedDir)
 	}
 	if _, bound, err := LoadBinding(envFilePath(repoRoot)); err != nil {
 		return err
@@ -66,7 +66,7 @@ func prepareLocal(repoRoot, sharedDir string) error {
 			return err
 		}
 	}
-	if err := prepareImagesConfig(repoRoot, sharedDir); err != nil {
+	if err := prepareSharedConfigs(repoRoot, sharedDir); err != nil {
 		return err
 	}
 	sharedProviders := filepath.Join(sharedDir, "model-providers.yaml")
@@ -84,6 +84,13 @@ func prepareLocal(repoRoot, sharedDir string) error {
 		})
 	}
 	return nil
+}
+
+func prepareSharedConfigs(repoRoot, sharedDir string) error {
+	if err := prepareImagesConfig(repoRoot, sharedDir); err != nil {
+		return err
+	}
+	return prepareWebSearchConfig(repoRoot, sharedDir)
 }
 
 func privateInputExists(path string) (bool, error) {

@@ -179,6 +179,10 @@ func TestHarnessSandboxResultWakesParkedTurnPostgres(t *testing.T) {
 		t.Fatalf("unfinished sandbox call woke the turn: %+v, %v", due, err)
 	}
 	execClaimTest(t, ctx, database, `UPDATE sandbox_tool_calls SET state = 'succeeded', finished_at = now() WHERE uuid = $1`, call.UUID)
+	if due, err := store.ListReadyHarnessInputs(ctx, 64); err != nil || len(due) != 0 {
+		t.Fatalf("async sandbox tool should not wake prematurely before settlement: %+v, %v", due, err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE harness_tool_calls SET pool = '' WHERE uuid = $1`, task.ToolUUID)
 	wake := HarnessWake{Turn: ref, InputUUID: task.ToolUUID, Kind: HarnessToolResult}
 	if due, err := store.ListReadyHarnessInputs(ctx, 64); err != nil || !slices.Equal(due, []HarnessWake{wake}) {
 		t.Fatalf("missing sandbox completion wake: %+v, %v", due, err)

@@ -78,7 +78,7 @@ func hasIncompleteToolBatchItem(items []ToolBatchItem) bool {
 func reduceToolBatch(state TurnState, event ToolBatchEvent) (TurnDecision, error) {
 	switch event.Trigger {
 	case ToolBatchTriggerSyncComplete:
-		if state.Phase != TurnPhaseRunning {
+		if state.Phase != TurnPhaseRunning || (state.TaskKind != TurnTaskNone && state.TaskKind != TurnTaskTool) {
 			return TurnDecision{}, ErrUnexpectedEvent
 		}
 		return reduceSyncToolBatch(state, event), nil
@@ -149,7 +149,11 @@ func reduceParkAsyncToolBatch(state TurnState, event ToolBatchEvent) TurnDecisio
 
 func reduceAsyncToolBatchEvent(state TurnState, event ToolBatchEvent) (TurnDecision, error) {
 	switch state.Phase {
-	case TurnPhaseRunning, TurnPhasePending, TurnPhaseWaitingTool, TurnPhaseWaitingSubagent:
+	case TurnPhaseRunning, TurnPhasePending:
+		if state.TaskKind != TurnTaskNone && state.TaskKind != TurnTaskTool {
+			return TurnDecision{}, ErrUnexpectedEvent
+		}
+	case TurnPhaseWaitingTool, TurnPhaseWaitingSubagent:
 	default:
 		return TurnDecision{}, ErrUnexpectedEvent
 	}

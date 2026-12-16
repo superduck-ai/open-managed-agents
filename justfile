@@ -169,3 +169,123 @@ hooks-install:
 # Run every configured pre-commit check against all tracked files.
 hooks-run: generate
   ./scripts/pre-commit.sh run --all-files
+
+[positional-arguments]
+harness-bench *args: generate
+  go run ./cmd/harness-bench "$@"
+
+model-check:
+  bash scripts/check-harness-model.sh test
+
+model-verify: model-check
+  bash scripts/check-harness-model.sh verify
+
+model-traces:
+  node scripts/harness-traces.mjs run
+
+model-traces-check:
+  node --test scripts/harness-traces.test.mjs scripts/harness-search.test.mjs
+  node scripts/harness-traces.mjs check
+
+model-traces-update:
+  node scripts/harness-traces.mjs update
+
+model-traces-pg:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration -p 1 ./internal/db ./internal/harnessworker -run '^TestHarnessTrace' -v
+
+model-search: generate
+  node scripts/harness-search.mjs search
+
+model-search-calibrate: generate
+  node scripts/harness-search.mjs calibrate
+
+model-search-replay path: generate
+  node scripts/harness-search.mjs replay {{quote(path)}}
+
+model-traces-calibrate: model-traces-pg
+  node scripts/harness-trace-calibration.mjs
+
+model-traces-outbox:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarnessTraceOutbox$' -v
+
+model-token-batch:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  HARNESS_RECOVERY_BATCH=1 just test-integration ./internal/db -run '^TestHarnessRecoveryBatchPostgres$' -v
+
+model-token-scale:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  HARNESS_RECOVERY_SCALE=1 just test-integration ./internal/db -run '^TestHarnessRecoveryScalePostgres$' -v
+
+model-token-processes:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  HARNESS_RECOVERY_PROCESSES=4 just test-integration ./internal/db -run '^TestHarnessRecoveryProcessPostgres$' -v
+
+model-token-mixed samples="400":
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  HARNESS_TOKEN_SAMPLES={{quote(samples)}} just test-integration ./internal/db -run '^TestHarnessTokenMixedPostgres$' -v
+
+model-token-load samples="400":
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  HARNESS_TOKEN_SAMPLES={{quote(samples)}} just test-integration ./internal/db -run '^TestHarness(TokenLoad|TokenCycle|RecoveryLimits)Postgres$' -v
+
+model-ledger-baseline samples="20":
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  HARNESS_LEDGER_SAMPLES={{quote(samples)}} just test-integration ./internal/db -run '^TestHarnessLedgerBaselinePostgres$' -v
+
+model-traces-request-crash:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/harnessworker -run '^TestHarness(TraceRequestCrash|TokenRecoveryPostgres)$' -v
+
+model-traces-soft-budget:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration -p 1 ./internal/db ./internal/harnessworker -run '^TestHarness(TraceSoftBudget|BudgetParkAfterLockPostgres)$' -v
+
+model-traces-metering:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^(TestHarnessTraceMetering|TestHarnessMeteringGapPostgres|TestProviderCostSummaryMatchesBudgetPostgres)$' -v
+
+model-traces-renewal:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceRenewal|(RenewAfterLock|ExpiredTarget|StartAfterLock|FinishAfterLock)Postgres)$' -v
+
+model-traces-commit-unknown:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceCommitUnknown|UnstartedRetryBudgetPostgres|AbandonUnstartedPostgres|AbandonWhileCommittingPostgres)$' -v
+
+model-traces-shard-outbox:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceShardOutbox|ShardOutboxConcurrentPostgres)$' -v
+
+model-traces-compaction-queue:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceCompactionQueue|CompactionQueueConcurrentPostgres)$' -v
+
+model-traces-budget-harness:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceBudgetHarness|BudgetConcurrentPostgres)$' -v
+
+model-traces-subagent-wake:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceSubagentWake|SubagentWakeConcurrentPostgres)$' -v
+
+model-traces-approval-execution:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceApprovalExecution|ApprovalExecutionConcurrentPostgres)$' -v
+
+model-traces-queue-cancel:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceQueueCancel|QueueCancelConcurrentPostgres)$' -v
+
+model-traces-main:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarness(TraceMain|TerminalErrorRequiresStartPostgres|StepRejectedSettlesWithoutModelStartPostgres|LLMRetryPersistenceAndResetPostgres)$' -v
+
+model-traces-execution:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^Test(HarnessTraceToolExecution|SandboxToolCallLate(OAuth|Object)Postgres)$' -v
+
+# Audit all PostgreSQL Yourbatis SQL queries and indexes against an isolated PG 17 database.
+sql-audit *args:
+  go run ./cmd/oma-sql-audit {{ args }}

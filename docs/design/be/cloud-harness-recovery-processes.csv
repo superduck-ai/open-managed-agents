@@ -1,0 +1,7 @@
+variant,round,processes,cold_ms,drain_ms,rows,rows_per_second
+oldscan,1,4,1344,1393,1028,737.75
+newscan,1,4,25,1375,1028,747.38
+newscan,2,4,25,1233,1028,833.59
+oldscan,2,4,1161,1204,1028,853.76
+oldscan,3,4,1051,1093,1028,940.51
+newscan,3,4,25,1101,1028,933.55

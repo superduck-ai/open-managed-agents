@@ -287,7 +287,7 @@ func (e *Extension) modelErrorMiddleware(ctx context.Context, req harness.ModelE
 	if e.onRetryScheduled != nil {
 		e.onRetryScheduled(ctx, event)
 	}
-	if e.inlineMaxDelay > 0 && delay > e.inlineMaxDelay {
+	if req.RequiresSettlement || (e.inlineMaxDelay > 0 && delay > e.inlineMaxDelay) {
 		e.setState(req.ThreadID, stateKey, nextState)
 		return propagateDecision(req, &DeferredRetryError{
 			Delay: delay,

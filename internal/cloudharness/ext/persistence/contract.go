@@ -18,6 +18,8 @@ type Watermark struct {
 	StateVersion        uint64
 	LatestSummaryAt     int64
 	LatestSummaryDigest string
+	LatestMessageID     string
+	HistoryEpoch        uint64
 }
 
 type SequencedMessage struct {
@@ -34,6 +36,7 @@ type ThreadEntry struct {
 	SummarySeq    int64
 	SummaryText   string
 	SummaryDigest string
+	HistoryEpoch  uint64
 	Messages      []SequencedMessage
 	MaxSeq        int64
 }

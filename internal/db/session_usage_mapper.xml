@@ -4,6 +4,29 @@
         "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 
 <mapper namespace="SessionUsageMapper">
+    <select id="ReadRollup" result="optional">
+        SELECT r.list_cost_micro_cents, r.input_tokens, r.output_tokens, r.cache_read_input_tokens,
+            r.cache_creation_input_tokens, r.cache_write_5m_tokens, r.cache_write_1h_tokens,
+            r.web_search_requests, r.model_base, CAST(r.model_delta AS text) AS model_delta,
+            r.tool_base, r.model_request_ms, s.usage,
+            COALESCE(CAST(oma_session_activity_metrics(s.workspace_uuid,s.uuid,NULL,NOW())->>'active_seconds' AS double precision),0) AS active_seconds
+        FROM sessions s JOIN session_cost_rollups r ON r.workspace_uuid=s.workspace_uuid AND r.session_uuid=s.uuid
+        WHERE s.workspace_uuid=#{params.WorkspaceUUID} AND s.external_id=#{params.SessionExternalID}
+            AND s.deleted_at IS NULL AND r.model_base IS NOT NULL AND r.tool_base IS NOT NULL
+            AND r.input_tokens IS NOT NULL AND r.web_search_requests IS NOT NULL
+    </select>
+    <update id="SaveRollup" result="exec">
+        UPDATE session_cost_rollups SET
+            list_cost_micro_cents=#{row.ListCostMicroCents},
+            input_tokens=#{row.InputTokens},
+            output_tokens=#{row.OutputTokens},
+            cache_read_input_tokens=#{row.CacheReadInputTokens},
+            cache_creation_input_tokens=#{row.CacheCreationInputTokens},
+            cache_write_5m_tokens=#{row.CacheWrite5mTokens},
+            cache_write_1h_tokens=#{row.CacheWrite1hTokens},
+            model_request_ms=#{milliseconds}
+        WHERE workspace_uuid=#{workspaceUUID} AND session_uuid=#{sessionUUID}
+    </update>
     <select id="SumUsageTotals" result="optional" resultType="sessionUsageTotalsRow">
         SELECT
             COALESCE(SUM(CASE

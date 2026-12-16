@@ -111,6 +111,13 @@ func buildOpenObserveSpan(record Record, contentCapture bool, maxContentBytes in
 	if span.TTFTMs != nil && *span.TTFTMs >= 0 {
 		ttft = *span.TTFTMs
 	}
+	totalInput := span.InputTokens + span.CacheReadTokens + span.CacheWriteTokens
+	hitRatio := float64(-1)
+	if span.PromptCacheHitRatio != nil {
+		hitRatio = *span.PromptCacheHitRatio
+	} else if totalInput > 0 {
+		hitRatio = float64(span.CacheReadTokens) / float64(totalInput)
+	}
 	attrs := []*commonpb.KeyValue{
 		stringAttr("gen_ai.operation.name", operationName(span.Kind)),
 		stringAttr("gen_ai.conversation.id", conversationID(scope)),
@@ -133,6 +140,10 @@ func buildOpenObserveSpan(record Record, contentCapture bool, maxContentBytes in
 		stringAttr("oma.turn.segment_kind", span.TurnSegmentKind),
 		stringAttr("oma.session.turn.stop_reason", span.StopReason),
 		intAttr("oma.model_request.ttft_ms", ttft),
+		stringAttr("oma.model_request.purpose", span.ModelPurpose),
+		stringAttr("oma.prompt_cache.bucket", span.PromptCacheBucket),
+		intAttr("oma.prompt_cache.total_input_tokens", totalInput),
+		floatAttr("oma.prompt_cache.hit_ratio", hitRatio),
 		stringAttr("oma.mcp.server.name", span.MCPServerName),
 		stringAttr("oma.tool.raw_name", span.ToolRawName),
 		stringAttr("oma.tool.evaluated_permission", span.EvaluatedPermission),
@@ -418,6 +429,10 @@ func stringAttr(key, value string) *commonpb.KeyValue {
 
 func intAttr(key string, value int64) *commonpb.KeyValue {
 	return &commonpb.KeyValue{Key: key, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: value}}}
+}
+
+func floatAttr(key string, value float64) *commonpb.KeyValue {
+	return &commonpb.KeyValue{Key: key, Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_DoubleValue{DoubleValue: value}}}
 }
 
 func boolAttr(key string, value bool) *commonpb.KeyValue {

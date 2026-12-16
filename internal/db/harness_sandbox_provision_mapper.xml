@@ -224,6 +224,7 @@
           AND p.worker_uuid = #{workerUUID}
           AND p.state = 'running'
           AND p.deadline_at &gt; NOW()
+          AND p.lease_expires_at &gt; clock_timestamp()
           AND EXISTS (
               SELECT 1 FROM sessions s
               WHERE s.uuid = p.session_uuid

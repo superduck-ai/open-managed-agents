@@ -296,7 +296,7 @@ func TestBindToolWorkerBindsAllToolConsumers(t *testing.T) {
 		t.Fatalf("BindToolWorker() left tool consumers unbound: sandbox=%v mcp=%v provision=%v",
 			bound.toolExecuteSandbox != nil, bound.toolExecuteMCP != nil, bound.sandboxProvision != nil)
 	}
-	if bound.turnsLegacy != nil || bound.resumesLegacy != nil || bound.workersKV != nil {
+	if bound.turnsShards[0] != nil || bound.resumesShards[0] != nil || bound.workersKV != nil {
 		t.Fatal("BindToolWorker() should not bind harness turn/resume shard consumers or workers KV")
 	}
 }

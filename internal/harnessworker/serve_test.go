@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -47,6 +50,100 @@ func TestHarnessLoopCountsOnlyClaimedDeliveries(t *testing.T) {
 	}
 }
 
+type waitingDeliveryMessage struct {
+	jetstream.Msg
+	progress int
+}
+
+func (m *waitingDeliveryMessage) InProgress() error {
+	m.progress++
+	return nil
+}
+
+func TestWaitingDeliveryRenewsUntilShardCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		worker := New(nil, nil, slog.New(slog.DiscardHandler)).WithMaxConcurrentDeliveries(1)
+		worker.deliverySlots <- struct{}{}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		msg := &waitingDeliveryMessage{}
+		result := make(chan bool, 1)
+		go func() { result <- worker.reserveDelivery(ctx, msg) }()
+		synctest.Wait()
+		time.Sleep(defaultWorkQueueAckWait + time.Millisecond)
+		synctest.Wait()
+		cancel()
+		if <-result || len(worker.deliverySlots) != 1 {
+			t.Fatal("cancelled waiter changed active delivery capacity")
+		}
+		if msg.progress != int(defaultWorkQueueAckWait/heartbeatPeriod) {
+			t.Fatalf("waiting progress updates = %d", msg.progress)
+		}
+	})
+}
+
+func TestDeliveryLimitStopsPullingUntilHandlerReturns(t *testing.T) {
+	queue := harnessTestQueue(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	worker := New(nil, queue, slog.New(slog.DiscardHandler)).WithMaxConcurrentDeliveries(1)
+	session := uuid.NewString()
+	subject := turnSubject(session, session)
+	for range 3 {
+		if _, err := queue.js.Publish(ctx, subject, []byte("turn")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	started := make(chan int, 4)
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.consume(ctx, 100*time.Millisecond, func(ctx context.Context, id int, msg jetstream.Msg) {
+			started <- id
+			select {
+			case <-ctx.Done():
+			case <-release:
+				if err := msg.DoubleAck(ctx); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	waitHarnessDelivery(t, ctx, started)
+	if _, err := queue.js.Publish(ctx, resumeSubject(session, session), []byte("resume")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case id := <-started:
+		t.Fatalf("delivery %d exceeded shared capacity", id)
+	case <-time.After(250 * time.Millisecond):
+	}
+	infoConsumer, err := queue.js.Consumer(ctx, TurnsStreamName, TurnsShardConsumerName(SessionShard(session)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := infoConsumer.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.NumPending != 2 || info.NumAckPending != 1 {
+		t.Fatalf("saturated consumer pending=%d unacked=%d", info.NumPending, info.NumAckPending)
+	}
+	for range 3 {
+		select {
+		case release <- struct{}{}:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		waitHarnessDelivery(t, ctx, started)
+	}
+}
+
 func TestHarnessServerKeepsOnePullOpenPerChannel(t *testing.T) {
 	queue := harnessTestQueue(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -72,15 +169,20 @@ func TestHarnessServerKeepsOnePullOpenPerChannel(t *testing.T) {
 		case <-ticker.C:
 		}
 		for _, check := range []struct {
-			name      string
-			consumers []jetstream.Consumer
-			count     *int
+			name   string
+			stream string
+			cname  func(int) string
+			count  *int
 		}{
-			{"turns", queue.turnsShards[:], &turnsPolling},
-			{"resumes", queue.resumesShards[:], &resumesPolling},
+			{"turns", TurnsStreamName, TurnsShardConsumerName, &turnsPolling},
+			{"resumes", ResumesStreamName, ResumesShardConsumerName, &resumesPolling},
 		} {
 			allWaiting := true
-			for shard, consumer := range check.consumers {
+			for shard := range AffinityShardCount {
+				consumer, err := queue.js.Consumer(ctx, check.stream, check.cname(shard))
+				if err != nil {
+					t.Fatal(err)
+				}
 				info, err := consumer.Info(ctx)
 				if err != nil {
 					t.Fatal(err)
@@ -168,4 +270,172 @@ func waitHarnessDelivery(t *testing.T, ctx context.Context, started <-chan int) 
 		t.Fatal("consumer did not start a delivery")
 		return 0
 	}
+}
+
+type fakeMessagesConsumer struct {
+	jetstream.Consumer
+	open func() (jetstream.MessagesContext, error)
+}
+
+func (c *fakeMessagesConsumer) Messages(...jetstream.PullMessagesOpt) (jetstream.MessagesContext, error) {
+	return c.open()
+}
+
+type fakeMessagesContext struct {
+	next    func(context.Context) (jetstream.Msg, error)
+	drained bool
+	stopped bool
+}
+
+func (m *fakeMessagesContext) Next(opts ...jetstream.NextOpt) (jetstream.Msg, error) {
+	return m.next(context.Background())
+}
+
+func (m *fakeMessagesContext) Stop() {
+	m.stopped = true
+}
+
+func (m *fakeMessagesContext) Drain() {
+	m.drained = true
+}
+
+type nakTrackingMessage struct {
+	jetstream.Msg
+	naks int
+}
+
+func (m *nakTrackingMessage) Nak() error {
+	m.naks++
+	return nil
+}
+
+func TestDrainIteratorNaksBufferedMessagesOnShutdown(t *testing.T) {
+	worker := New(nil, nil, slog.New(slog.DiscardHandler))
+	buffered := &nakTrackingMessage{}
+	step := 0
+	iter := &fakeMessagesContext{
+		next: func(context.Context) (jetstream.Msg, error) {
+			step++
+			if step == 1 {
+				return buffered, nil
+			}
+			return nil, jetstream.ErrMsgIteratorClosed
+		},
+	}
+	worker.drainIterator(t.Context(), iter)
+	if !iter.drained {
+		t.Fatal("expected iterator to be drained")
+	}
+	if iter.stopped {
+		t.Fatal("cleanly drained iterator should not fall back to Stop")
+	}
+	if buffered.naks != 1 {
+		t.Fatalf("buffered message nak count = %d, want 1", buffered.naks)
+	}
+}
+
+func TestPollerCancelsPromptlyBeforePullExpiry(t *testing.T) {
+	queue := harnessTestQueue(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	worker := New(nil, queue, slog.New(slog.DiscardHandler))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		worker.consume(ctx, 30*time.Second, func(context.Context, int, jetstream.Msg) {})
+	}()
+
+	waitReadyCtx, cancelReady := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelReady()
+	observer, err := queue.js.Consumer(waitReadyCtx, TurnsStreamName, TurnsShardConsumerName(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		info, err := observer.Info(waitReadyCtx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.NumWaiting == 1 {
+			break
+		}
+		select {
+		case <-waitReadyCtx.Done():
+			t.Fatal("poller did not open pull request")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+
+	startedAt := time.Now()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("poller did not stop promptly on context cancellation")
+	}
+	if elapsed := time.Since(startedAt); elapsed >= 3*time.Second {
+		t.Fatalf("poller cancellation took %s", elapsed)
+	}
+}
+
+func TestPollerRebuildsClosedIteratorAfterBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		worker := New(nil, nil, slog.New(slog.DiscardHandler))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var opens int
+		delivered := make(chan jetstream.Msg, 1)
+		secondMsg := &nakTrackingMessage{}
+		consumer := &fakeMessagesConsumer{
+			open: func() (jetstream.MessagesContext, error) {
+				opens++
+				if opens == 1 {
+					return &fakeMessagesContext{
+						next: func(context.Context) (jetstream.Msg, error) {
+							return nil, jetstream.ErrMsgIteratorClosed
+						},
+					}, nil
+				}
+				sent := false
+				return &fakeMessagesContext{
+					next: func(context.Context) (jetstream.Msg, error) {
+						if !sent {
+							sent = true
+							return secondMsg, nil
+						}
+						cancel()
+						return nil, context.Canceled
+					},
+				}, nil
+			},
+		}
+
+		var nextID atomic.Int64
+		var deliveries sync.WaitGroup
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			worker.runConsumerPoller(ctx, ctx, consumer, 30*time.Second, 10*time.Second, &nextID, &deliveries, func(_ context.Context, _ int, msg jetstream.Msg) {
+				delivered <- msg
+			})
+		}()
+
+		synctest.Wait()
+		time.Sleep(iteratorRetryBackoff)
+		synctest.Wait()
+
+		<-done
+		deliveries.Wait()
+		if opens != 2 {
+			t.Fatalf("iterator open count = %d, want 2", opens)
+		}
+		select {
+		case got := <-delivered:
+			if got != secondMsg {
+				t.Fatalf("unexpected delivered message: %v", got)
+			}
+		default:
+			t.Fatal("expected delivery after iterator rebuild")
+		}
+	})
 }

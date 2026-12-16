@@ -31,7 +31,7 @@ type sessionEventWriteResult struct {
 // The caller holds the Session lock. Lock the Worker second, decide acceptance,
 // then persist each action's events and state in their public order.
 func insertSessionEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
-	primary, worker, err := lockSessionEventStateTx(ctx, executor, session)
+	primary, worker, err := lockSessionEventStateTx(ctx, executor, session, true)
 	if err != nil {
 		return sessionEventBatchResult{}, err
 	}
@@ -168,7 +168,8 @@ func sessionClientEventBatchTx(ctx context.Context, executor yourbatis.Executor,
 // History includes events seeded with a new Session and idempotent Worker reports.
 // Neither admits a new client turn.
 func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, session Session, events []SessionEvent, usdPerHour *big.Rat) (sessionEventBatchResult, error) {
-	primary, worker, err := lockSessionEventStateTx(ctx, executor, session)
+	onlyModelEnd := session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && len(events) == 1 && events[0].EventType == "span.model_request_end"
+	primary, worker, err := lockSessionEventStateTx(ctx, executor, session, !onlyModelEnd)
 	if err != nil {
 		return sessionEventBatchResult{}, err
 	}
@@ -210,19 +211,21 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 				continue
 			}
 		}
-		existing, err := NewSessionEventMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, event.ExternalID)
-		if err == nil {
-			updated, applied, err := processExistingSessionInputTx(ctx, executor, session, existing, event)
-			if err != nil {
+		if event.EventType != "span.model_request_end" {
+			existing, err := NewSessionEventMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, event.ExternalID)
+			if err == nil {
+				updated, applied, err := processExistingSessionInputTx(ctx, executor, session, existing, event)
+				if err != nil {
+					return sessionEventBatchResult{}, err
+				}
+				if applied {
+					result.Events = append(result.Events, updated)
+				}
+				continue
+			}
+			if !errors.Is(mapNoRows(err), ErrNotFound) {
 				return sessionEventBatchResult{}, err
 			}
-			if applied {
-				result.Events = append(result.Events, updated)
-			}
-			continue
-		}
-		if !errors.Is(mapNoRows(err), ErrNotFound) {
-			return sessionEventBatchResult{}, err
 		}
 		batch, err := sessionEventBatchTx(ctx, executor, session, primary, &worker, event)
 		if err != nil {
@@ -249,7 +252,19 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 	return result, nil
 }
 
-func lockSessionEventStateTx(ctx context.Context, executor yourbatis.Executor, session Session) (SessionThread, codeSessionInputStateRow, error) {
+func primaryForTokenEvent(ctx context.Context, executor yourbatis.Executor, session Session) (SessionThread, error) {
+	row, found, err := NewSessionThreadMapper(executor).FindPrimaryIdentity(ctx, session.WorkspaceUUID, session.ExternalID)
+	if err == nil && !found {
+		return SessionThread{}, ErrNotFound
+	}
+	return SessionThread{UUID: row.UUID, ExternalID: row.ExternalID}, err
+}
+
+func lockSessionEventStateTx(ctx context.Context, executor yourbatis.Executor, session Session, lockWorker bool) (SessionThread, codeSessionInputStateRow, error) {
+	if !lockWorker {
+		primary, err := primaryForTokenEvent(ctx, executor, session)
+		return primary, codeSessionInputStateRow{}, err
+	}
 	primaryRow, err := NewSessionThreadMapper(executor).FindPrimary(ctx, session.WorkspaceUUID, session.ExternalID)
 	if err != nil {
 		return SessionThread{}, codeSessionInputStateRow{}, mapNoRows(err)
@@ -436,11 +451,15 @@ func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, ses
 	if event.ThreadExternalID == nil {
 		event.ThreadExternalID = &primary.ExternalID
 	}
-	thread, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, *event.ThreadExternalID)
-	if err != nil {
-		return SessionEvent{}, false, mapNoRows(err)
+	if (event.EventType == "span.model_request_end" || event.EventType == "span.model_request_start") && *event.ThreadExternalID == primary.ExternalID && primary.UUID != "" {
+		event.ThreadUUID = &primary.UUID
+	} else {
+		thread, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, *event.ThreadExternalID)
+		if err != nil {
+			return SessionEvent{}, false, mapNoRows(err)
+		}
+		event.ThreadUUID = &thread.UUID
 	}
-	event.ThreadUUID = &thread.UUID
 	if event.EventType == "session.usage" {
 		if err := closeSessionRunningInterval(ctx, executor, session, event.ProcessedAt, usdPerHour); err != nil {
 			return SessionEvent{}, false, err
@@ -453,7 +472,7 @@ func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, ses
 			return SessionEvent{}, false, ErrNotFound
 		}
 		session.Usage = row.session().Usage
-		usage, costErr := usageListCostWithRuntime(ctx, executor, session.WorkspaceUUID, session.ExternalID, session.Usage)
+		usage, costErr := usageListCostWithRuntime(ctx, executor, *session)
 		if costErr != nil {
 			return SessionEvent{}, false, costErr
 		}

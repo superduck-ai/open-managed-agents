@@ -48,10 +48,14 @@ func run(logger *slog.Logger) error {
 	workerIDFlag := flag.String("worker-id", os.Getenv("OMA_WORKER_ID"), "Optional stable worker identifier for affinity ownership")
 	cacheDir := flag.String("cache-dir", os.Getenv("OMA_HARNESS_CACHE_DIR"), "Optional directory for L2 JSONL conversation history cache")
 	stateFile := flag.String("state-file", "", "Optional runtime state JSON file path")
+	maxDeliveries := flag.Int("max-concurrent-deliveries", harnessworker.DefaultMaxConcurrentDeliveries, "Maximum concurrent deliveries in serve mode")
 	serve := flag.Bool("serve", false, "Keep polling for input deliveries")
 	flag.Parse()
 	if *wait <= 0 || *timeout <= 0 {
 		return fmt.Errorf("wait and timeout must be positive")
+	}
+	if *maxDeliveries <= 0 {
+		return errors.New("max-concurrent-deliveries must be positive")
 	}
 	if *instance < 0 {
 		return errors.New("instance must be non-negative")
@@ -84,7 +88,7 @@ func run(logger *slog.Logger) error {
 			logger.WarnContext(shutdownCtx, "shutdown telemetry", "error", err)
 		}
 	}()
-	database, err := db.OpenExisting(ctx, cfg, logger.With("component", "database"))
+	database, err := db.OpenHarnessWorker(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
 		return err
 	}
@@ -163,6 +167,7 @@ func run(logger *slog.Logger) error {
 	spanSink := agentspans.NewSink(cfg.Observability, traceExporter, resolveWorkspaceExternalID(database), logger.With("component", "agent_spans"))
 	defer spanSink.Close(context.Background())
 	worker := harnessworker.New(database, queue, logger.With("component", "harness_worker", "pid", os.Getpid())).
+		WithMaxConcurrentDeliveries(*maxDeliveries).
 		WithObjectStore(objectStore).
 		WithHistoryCache(historyCache).
 		WithAgentSpans(spanSink).

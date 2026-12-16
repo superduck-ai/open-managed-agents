@@ -22,10 +22,18 @@ import (
 )
 
 type recordingTurnSession struct {
-	mu      sync.Mutex
-	request *codesessions.ModelRequest
-	frames  []codesessions.HarnessModelFrame
-	aborted bool
+	mu         sync.Mutex
+	request    *codesessions.ModelRequest
+	frames     []codesessions.HarnessModelFrame
+	aborted    bool
+	checkRetry func() error
+}
+
+func (s *recordingTurnSession) CheckRetry(context.Context) error {
+	if s.checkRetry != nil {
+		return s.checkRetry()
+	}
+	return nil
 }
 
 func (s *recordingTurnSession) Request() *codesessions.ModelRequest {
@@ -39,7 +47,7 @@ func (s *recordingTurnSession) ApplyFrame(_ context.Context, frame codesessions.
 	return nil
 }
 
-func (s *recordingTurnSession) Abort(context.Context) {
+func (s *recordingTurnSession) Abort(context.Context, codesessions.HarnessModelFacts) {
 	s.mu.Lock()
 	s.aborted = true
 	s.mu.Unlock()
@@ -52,12 +60,14 @@ func (s *recordingTurnSession) snapshot() []codesessions.HarnessModelFrame {
 }
 
 type recordingTurnStarter struct {
-	mu       sync.Mutex
-	sessions []*recordingTurnSession
+	mu         sync.Mutex
+	sessions   []*recordingTurnSession
+	checkRetry func() error
 }
 
 func (s *recordingTurnStarter) StartModelTurn(_ context.Context, claim db.HarnessTurnClaim, qualifiedModelID string, compaction bool) (modelTurnSession, error) {
 	rec := &recordingTurnSession{
+		checkRetry: s.checkRetry,
 		request: &codesessions.ModelRequest{
 			CodeSessionID:        claim.CodeSession.ExternalID,
 			StartID:              "sevt_test_start",
@@ -113,8 +123,9 @@ func newDirectTestWorker(upstreamURL string) (Worker, *recordingTurnStarter) {
 		}, nil
 	})
 	return Worker{
-		directModels: direct,
-		turnStarter:  starter,
+		threadPrefixes: newThreadPrefixCache(defaultThreadPrefixCacheEntries),
+		directModels:   direct,
+		turnStarter:    starter,
 	}, starter
 }
 

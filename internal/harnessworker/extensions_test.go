@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
@@ -969,6 +971,119 @@ func (m *stubSettleMsg) DoubleAck(context.Context) error {
 	return nil
 }
 
+func TestWorkerRejectedStepSettlementErrors(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		err     error
+		handled bool
+	}{
+		{"lost lease", fmt.Errorf("rejected: %w", db.ErrWorkerEpochMismatch), true},
+		{"transient", errors.New("temporary db error"), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			worker := &Worker{turnStarter: &stubRejectTurnStarter{rejectErr: tt.err}, logger: slog.Default()}
+			msg := &stubSettleMsg{}
+			handled, err := worker.settleRejectedRunning(t.Context(), db.HarnessTurnClaim{}, msg, cloudharness.ErrStepRejected)
+			if handled != tt.handled || !errors.Is(err, tt.err) || errors.Is(err, errNeedsRedelivery) != tt.handled {
+				t.Fatalf("handled=%t err=%v", handled, err)
+			}
+			if msg.acked != 0 || len(msg.delays) != 0 {
+				t.Fatalf("unexpected delivery mutation: acked=%d delays=%v", msg.acked, msg.delays)
+			}
+		})
+	}
+}
+
+func TestWorkerStaleRejectionPreservesRedelivery(t *testing.T) {
+	ctx := t.Context()
+	queue := harnessTestQueue(t)
+	ref := testDeliveryRef()
+	info, err := queue.turnsShards[SessionShard(ref.SessionUUID)].Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := info.Config
+	cfg.AckWait = 100 * time.Millisecond
+	consumer, err := queue.js.UpdateConsumer(ctx, TurnsStreamName, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := queue.js.Publish(ctx, turnSubject(ref.SessionUUID, ref.ThreadUUID), []byte("turn")); err != nil {
+		t.Fatal(err)
+	}
+	first, err := consumer.Next(jetstream.FetchMaxWait(3 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := consumer.Next(jetstream.FetchMaxWait(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	worker := &Worker{turnStarter: &stubRejectTurnStarter{rejectErr: db.ErrWorkerEpochMismatch}, logger: slog.Default()}
+	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: ref, Epoch: 1}}
+	handled, err := worker.settleRejectedRunning(ctx, claim, first, cloudharness.ErrStepRejected)
+	if !handled || !errors.Is(err, errNeedsRedelivery) {
+		t.Fatalf("stale settlement handled=%t err=%v", handled, err)
+	}
+	recovered, err := consumer.Next(jetstream.FetchMaxWait(3 * time.Second))
+	if err != nil {
+		t.Fatalf("unsettled turn lost after takeover: %v", err)
+	}
+	if err := recovered.DoubleAck(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkerBudgetParkEndsDelivery(t *testing.T) {
+	if !terminal(db.HarnessWaitingBudget) || terminal("running") || terminal("pending") {
+		t.Fatal("only the parked claim should end delivery")
+	}
+}
+
+func TestWorkerToolResumeWakeDistinctIDSurvivesPriorWakeAck(t *testing.T) {
+	ctx := t.Context()
+	queue := harnessTestQueue(t)
+	ref := testDeliveryRef()
+	session := db.Session{UUID: ref.SessionUUID, OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID}
+	sender := queue.InputSender(session)
+	consumer := queue.resumesShards[SessionShard(ref.SessionUUID)]
+	message := cloudharness.InputMessage{GroupID: cloudharness.ThreadID(ref.ThreadUUID), Content: cloudharness.ToolResultReady{}}
+
+	toolID := uuid.NewString()
+	if err := sender.SendToInputQueue(ctx, message, toolID); err != nil {
+		t.Fatal(err)
+	}
+	first, err := consumer.Next(jetstream.FetchMaxWait(3 * time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.DoubleAck(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sender.SendToInputQueue(ctx, message, toolID); err != nil {
+		t.Fatal(err)
+	}
+	if dup, err := consumer.Next(jetstream.FetchMaxWait(150 * time.Millisecond)); err == nil {
+		t.Fatalf("expected JetStream to deduplicate reused tool wake ID, got delivery %s", string(dup.Data()))
+	}
+
+	wakeID := uuid.NewString()
+	if err := sender.SendToInputQueue(ctx, message, wakeID); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := consumer.Next(jetstream.FetchMaxWait(3 * time.Second))
+	if err != nil {
+		t.Fatalf("distinct tool resume wake lost: %v", err)
+	}
+	envelope, err := decodeDelivery(resumed.Data())
+	if err != nil || envelope.Kind != toolResultKind || envelope.Turn.UUID != wakeID {
+		t.Fatalf("resumed delivery = (%+v, %v), want kind=%q uuid=%q", envelope, err, toolResultKind, wakeID)
+	}
+	if err := resumed.DoubleAck(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWorkerSettleRejectedStepAcknowledgesWithoutRedelivery(t *testing.T) {
 	starter := &stubRejectTurnStarter{}
 	worker := &Worker{turnStarter: starter, logger: slog.Default()}
@@ -977,28 +1092,14 @@ func TestWorkerSettleRejectedStepAcknowledgesWithoutRedelivery(t *testing.T) {
 		CodeSession: db.CodeSession{ExternalID: "cs-1"},
 	}
 	msg := &stubSettleMsg{}
-	acked, err := worker.settleRejectedRunning(t.Context(), claim, msg, fmt.Errorf("wrap: %w", &cloudharness.StepRejectedError{Reason: "policy blocked"}))
-	if !acked || err != nil {
-		t.Fatalf("settleRejectedRunning = (acked=%t, err=%v), want (true, nil)", acked, err)
+	handled, err := worker.settleRejectedRunning(t.Context(), claim, msg, fmt.Errorf("wrap: %w", &cloudharness.StepRejectedError{Reason: "policy blocked"}))
+	if !handled || err != nil {
+		t.Fatalf("settleRejectedRunning = (handled=%t, err=%v), want (true, nil)", handled, err)
 	}
 	if msg.acked != 1 || len(msg.delays) != 0 {
 		t.Fatalf("message acked=%d delays=%v, want acked=1 delays=[]", msg.acked, msg.delays)
 	}
 	if len(starter.rejectedReasons) != 1 || starter.rejectedReasons[0] != "policy blocked" {
 		t.Fatalf("rejectedReasons = %q, want [policy blocked]", starter.rejectedReasons)
-	}
-
-	starter.rejectErr = db.ErrWorkerEpochMismatch
-	msg2 := &stubSettleMsg{}
-	acked, err = worker.settleRejectedRunning(t.Context(), claim, msg2, &cloudharness.StepRejectedError{Reason: "stale"})
-	if !acked || err != nil || msg2.acked != 1 {
-		t.Fatalf("epoch mismatch settleRejectedRunning = (acked=%t, err=%v, msgAcked=%d), want (true, nil, 1)", acked, err, msg2.acked)
-	}
-
-	starter.rejectErr = errors.New("temporary db error")
-	msg3 := &stubSettleMsg{}
-	acked, err = worker.settleRejectedRunning(t.Context(), claim, msg3, &cloudharness.StepRejectedError{Reason: "transient"})
-	if acked || err == nil || msg3.acked != 0 {
-		t.Fatalf("transient error settleRejectedRunning = (acked=%t, err=%v, msgAcked=%d), want (false, non-nil, 0)", acked, err, msg3.acked)
 	}
 }

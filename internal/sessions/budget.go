@@ -161,25 +161,6 @@ func sessionBudgetAmount(session db.Session) (int64, bool) {
 	return budget.MaxListCost.Amount, true
 }
 
-func (h *Handler) refreshSessionUsageProjection(ctx context.Context, workspaceUUID, sessionID string) error {
-	if h == nil {
-		return nil
-	}
-	session, found, err := h.db.GetSession(ctx, workspaceUUID, sessionID)
-	if err != nil || !found {
-		return err
-	}
-	totals, err := h.db.SumSessionUsageTotals(ctx, workspaceUUID, sessionID)
-	if err != nil {
-		return fmt.Errorf("sum session usage: %w", err)
-	}
-	usage := sessionUsageJSON(totals, session.Budget)
-	if err := h.db.SetSessionUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage); err != nil {
-		return fmt.Errorf("set session usage: %w", err)
-	}
-	return nil
-}
-
 func sessionCostReached(totals db.SessionUsageTotals, budgetCents int64) bool {
 	if totals.ListCostUSD == "" {
 		return false
@@ -205,6 +186,10 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 	if !interesting {
 		return nil
 	}
+	return h.reconcileSessionBudget(ctx, workspaceUUID, sessionID)
+}
+
+func (h *Handler) reconcileSessionBudget(ctx context.Context, workspaceUUID, sessionID string) error {
 	session, found, err := h.db.GetSession(ctx, workspaceUUID, sessionID)
 	if err != nil || !found {
 		return err

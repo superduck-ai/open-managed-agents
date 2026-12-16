@@ -114,6 +114,7 @@ func buildGeneratedConfigNode(data []byte, baseConfigPath string, layout Layout,
 	setMappingValue(root, "code_session", "sandbox_api_base_url", "http://host.docker.internal:"+strconv.Itoa(runtime.APIPort))
 	setMappingValue(root, "tunnel", "public_base_url", "http://"+lbAddr)
 	setMappingValue(root, "auth", "console_url", layout.WebPublicURL)
+	applyWebToolsConfig(root, base.WebTools)
 
 	absolutizeConfigPaths(root, base)
 

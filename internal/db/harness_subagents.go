@@ -291,10 +291,7 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 		childState, report, reason, failed = "completed", completion.Message.TextContent("\n"), "end_turn", false
 		hitMaxTokens = row.HitMaxTokens || completion.HitMaxTokens
 	}
-	if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: childState})); err != nil {
-		return nil, err
-	}
-	if err := mapper.RevokeModelLease(ctx, lease); err != nil {
+	if err := finishHarnessModelTx(ctx, mapper, lease, phase, childState); err != nil {
 		return nil, err
 	}
 	if err := NewHarnessTurnMapper(executor).Delete(ctx, lease.Ref); err != nil {

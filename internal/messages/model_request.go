@@ -182,12 +182,16 @@ func (h *Handler) finishModelRequest(ctx context.Context, observation *responseO
 	}
 }
 
+func (o *responseObservation) observationEnded() bool {
+	return o.malformed || o.complete || o.result.ErrorType == "provider_error"
+}
+
 func (o *responseObservation) Write(data []byte) (int, error) {
 	// ponytail: observe at most 4 MiB per frame (or JSON response); larger
 	// payloads keep forwarding and close with observation_limit. Use a token
 	// decoder if providers need larger non-streaming responses.
 	const maxFrameBytes = 4 * 1024 * 1024
-	if o.malformed || o.complete {
+	if o.observationEnded() {
 		return len(data), nil
 	}
 	if !o.streaming {
@@ -217,6 +221,9 @@ func (o *responseObservation) Write(data []byte) (int, error) {
 			if len(o.buffer) > 0 {
 				o.observeFrame(o.buffer)
 				o.buffer = o.buffer[:0]
+				if o.observationEnded() {
+					return len(data), nil
+				}
 			}
 		} else if value, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			value = bytes.TrimPrefix(value, []byte{' '})

@@ -63,3 +63,14 @@ func (u Usage) Complete() bool {
 	}
 	return true
 }
+
+func TokenAmount(price *ModelPrice, u Usage) (string, bool) {
+	if price == nil || (u.InputTokens == nil && u.OutputTokens == nil && u.CacheReadTokens == nil && u.CacheWriteTokens == nil && (u.CacheCreation == nil || (u.CacheCreation.FiveMinutes == nil && u.CacheCreation.OneHour == nil))) {
+		return "", false
+	}
+	amount, ok := price.BudgetDollars(u.Tokens())
+	if !ok {
+		return "", false
+	}
+	return FormatDollars(amount), true
+}

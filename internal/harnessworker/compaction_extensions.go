@@ -2,6 +2,7 @@ package harnessworker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -27,7 +28,7 @@ const (
 )
 
 type compactionSummaryStore interface {
-	SaveCompactionSummary(ctx context.Context, threadID cloudharness.ThreadID, summary string, upToOrder int64) error
+	LoadLatestCompactionSummaryUpTo(context.Context, cloudharness.ThreadID, *int64) (*cloudharness.CompactionSummary, error)
 }
 
 type imageOffloadStateStore interface {
@@ -49,7 +50,7 @@ type stepStateStore interface {
 }
 
 type compactionEventPublisher interface {
-	PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64) error
+	PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64, summary *db.HarnessStepSummary) error
 }
 
 type workerCompactionRuntime struct {
@@ -474,8 +475,20 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 	if !ok || w == nil || w.directModels == nil {
 		return compactionbasic.SummaryResult{}, compactionbasic.ErrNoSummaryModel
 	}
+	threadID := cloudharness.ThreadID(scope.claim.Lease.Ref.EffectiveThreadUUID())
+	cachedPrefix := w.resolveCompactionPrefix(threadID, input.Messages)
+	summaryPrompt := cloudharness.AssembledPrompt{System: cachedPrefix.system}
+	if summaryPrompt.System == "" {
+		if assembled, assembleErr := w.assemblePrompt(ctx, threadID, scope.model, true); assembleErr == nil && assembled.System != "" {
+			summaryPrompt = assembled
+		}
+	}
 	summaryMessages := compactionbasic.BuildSummarizationMessages(input.Messages)
-	summaryPrompt := cloudharness.AssembledPrompt{System: input.SystemPrompt}
+	if summaryPrompt.System == "" {
+		summaryPrompt = cloudharness.AssembledPrompt{System: input.SystemPrompt}
+	} else if input.SystemPrompt != "" && input.SystemPrompt != summaryPrompt.System {
+		summaryMessages = prependCompactionInstructions(summaryMessages, input.SystemPrompt)
+	}
 	summaryMessages, err := w.prepareOutboundModelHistory(
 		ctx,
 		scope.claim.Lease.Ref.WorkspaceUUID,
@@ -488,10 +501,10 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 		return compactionbasic.SummaryResult{}, err
 	}
 	summaryCfg := scope.model
-	summaryCfg.effort = ""
 	summaryCfg.maxOutputTokens = effectiveCompactionMaxOutputTokens(scope.model.maxOutputTokens, int64(input.MaxTokens))
 
 	client, call := w.directModels.NewClient(messages.DirectScope{
+		Lease:                   scope.claim.Lease,
 		OrganizationUUID:        scope.claim.Lease.Ref.OrganizationUUID,
 		WorkspaceUUID:           scope.claim.Lease.Ref.WorkspaceUUID,
 		PublicSessionUUID:       scope.claim.Lease.Ref.SessionUUID,
@@ -499,9 +512,12 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 		CodeSessionExternalID:   scope.claim.CodeSession.ExternalID,
 		SelectedModel:           summaryCfg.selected,
 	})
-	callReq := w.buildCallRequest(summaryCfg, summaryPrompt, nil, client, "compaction", true)
+	callReq := w.buildCallRequest(summaryCfg, summaryPrompt, cachedPrefix.tools, client, "compaction", true)
+	callReq.ThreadID = string(threadID)
 	callReq.History = summaryMessages
 	completed, modelErr := w.effectiveLLMCaller().Complete(ctx, callReq)
+	facts, hasFacts := call.Facts()
+	w.emitCompactionModelSpan(ctx, scope.claim, scope.session, summaryCfg, "in_step_compaction", facts, completed.Usage, modelErr)
 	if modelErr != nil {
 		if isRequestBodyTooLargeError(modelErr) && countRetainedHistoryImages(input.Messages) > 0 {
 			return compactionbasic.SummaryResult{}, &imageoffload.RequiredError{
@@ -511,11 +527,14 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 		}
 		return compactionbasic.SummaryResult{}, modelErr
 	}
-	if facts, hasFacts := call.Facts(); hasFacts {
+	if hasFacts {
 		if facts.ErrorType != "" {
 			return compactionbasic.SummaryResult{}, fmt.Errorf("compaction summarization reported %s", facts.ErrorType)
 		}
 		completed.Usage = effectiveUsage(facts.Usage, completed.Usage)
+	}
+	if len(completed.Message.Calls) > 0 {
+		return compactionbasic.SummaryResult{}, fmt.Errorf("compaction summarization returned unexpected tool calls (%d)", len(completed.Message.Calls))
 	}
 	summaryText := completed.Message.TextContent("\n")
 	if err := compactionbasic.ValidateSummaryText(summaryText); err != nil {
@@ -539,6 +558,24 @@ func effectiveCompactionMaxOutputTokens(modelLimit, requested int64) int64 {
 		return requested
 	}
 	return limit
+}
+
+func prependCompactionInstructions(messages []cloudharness.Message, instructions string) []cloudharness.Message {
+	if instructions == "" || len(messages) == 0 {
+		return messages
+	}
+	last, ok := messages[len(messages)-1].(cloudharness.UserMessage)
+	if !ok {
+		return messages
+	}
+	out := append([]cloudharness.Message(nil), messages...)
+	if last.Text != "" {
+		last.Text = instructions + "\n\n" + last.Text
+	} else {
+		last.Text = instructions
+	}
+	out[len(out)-1] = last
+	return out
 }
 
 func (w *Worker) handleInStepCompacted(ctx context.Context, rt *workerCompactionRuntime, event compactionbasic.CompactionEvent) {
@@ -607,42 +644,49 @@ func (w *Worker) persistInStepToolPrunes(
 	w.publishInStepCompactedEvent(ctx, scope.claim, pruneCompactionID(event.ThreadID, dbTargets), event.TokensBefore)
 }
 
+func confirmSummarySave(ctx context.Context, store compactionSummaryStore, threadID cloudharness.ThreadID, framed string, upToSeq int64, saveErr error) bool {
+	if ctx.Err() != nil || errors.Is(saveErr, db.ErrWorkerEpochMismatch) {
+		return false
+	}
+	if store == nil {
+		return false
+	}
+	latest, err := store.LoadLatestCompactionSummaryUpTo(ctx, threadID, nil)
+	return err == nil && latest != nil && latest.UpToOrder == upToSeq && latest.Summary == framed
+}
+
 func (w *Worker) persistInStepSummary(
 	ctx context.Context,
 	rt *workerCompactionRuntime,
 	scope stepScope,
 	event compactionbasic.CompactionEvent,
 ) {
-	persisted := false
-	if scope.summaryStore != nil && event.OriginalEnd >= 0 && event.OriginalEnd < len(scope.loadedSeqs) {
-		upToSeq := scope.loadedSeqs[event.OriginalEnd]
-		if upToSeq > 0 {
-			framed := compaction.FrameSummary(event.Result.Summary)
-			if err := scope.summaryStore.SaveCompactionSummary(ctx, event.ThreadID, framed, upToSeq); err != nil {
-				if w != nil && w.logger != nil {
-					w.logger.WarnContext(ctx, "persist harness in-step compaction summary failed",
-						"thread_id", string(event.ThreadID),
-						"up_to_seq", upToSeq,
-						"error", err,
-					)
-				}
-			} else {
-				persisted = true
-				rt.recordSummaryEpoch(event.ThreadID, upToSeq)
-				cfg := pruner.DefaultConfig()
-				if rt != nil && rt.pruner != nil {
-					cfg = rt.pruner.Config()
-				}
-				retainedDBTargets, _ := buildToolPruneTargets(cfg, scope.loadedSeqs, event.Pruned, upToSeq)
-				w.applyPostSummaryProjections(ctx, scope, event.ThreadID, retainedDBTargets, upToSeq)
-				if w != nil && w.historyCache != nil {
-					w.historyCache.EvictThread(string(event.ThreadID))
-				}
-			}
-		}
+	if w == nil || event.OriginalEnd < 0 || event.OriginalEnd >= len(scope.loadedSeqs) {
+		return
 	}
-	if persisted {
-		w.publishInStepCompactedEvent(ctx, scope.claim, event.Result.CompactionID, event.TokensBefore)
+	publisher, ok := w.turnStarter.(compactionEventPublisher)
+	upToSeq := scope.loadedSeqs[event.OriginalEnd]
+	if !ok || upToSeq <= 0 {
+		return
+	}
+	framed := compaction.FrameSummary(event.Result.Summary)
+	summary := &db.HarnessStepSummary{ThreadID: event.ThreadID, Summary: framed, UpToSeq: upToSeq}
+	err := publisher.PublishHarnessCompactedEvent(ctx, scope.claim, event.Result.CompactionID, event.TokensBefore, summary)
+	if err != nil && !confirmSummarySave(ctx, scope.summaryStore, event.ThreadID, framed, upToSeq, err) {
+		if w.logger != nil {
+			w.logger.WarnContext(ctx, "persist harness in-step compaction summary failed", "thread_id", string(event.ThreadID), "up_to_seq", upToSeq, "error", err)
+		}
+		return
+	}
+	rt.recordSummaryEpoch(event.ThreadID, upToSeq)
+	cfg := pruner.DefaultConfig()
+	if rt != nil && rt.pruner != nil {
+		cfg = rt.pruner.Config()
+	}
+	retainedDBTargets, _ := buildToolPruneTargets(cfg, scope.loadedSeqs, event.Pruned, upToSeq)
+	w.applyPostSummaryProjections(ctx, scope, event.ThreadID, retainedDBTargets, upToSeq)
+	if w.historyCache != nil {
+		w.historyCache.EvictThread(string(event.ThreadID))
 	}
 }
 
@@ -765,7 +809,7 @@ func (w *Worker) publishInStepCompactedEvent(ctx context.Context, claim db.Harne
 	if !ok {
 		return
 	}
-	if err := publisher.PublishHarnessCompactedEvent(ctx, claim, compactionID, preCompactionTokens); err != nil && w.logger != nil {
+	if err := publisher.PublishHarnessCompactedEvent(ctx, claim, compactionID, preCompactionTokens, nil); err != nil && w.logger != nil {
 		w.logger.WarnContext(ctx, "publish harness in-step compaction event failed",
 			"turn_id", claim.Lease.Ref.UUID,
 			"compaction_id", compactionID,

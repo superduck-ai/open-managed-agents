@@ -151,17 +151,46 @@
  AND e.sequence_num BETWEEN a.from_sequence_num AND a.to_sequence_num)
  </sql>
  <select id="ListArchiveCandidates" resultType="transcriptScopeRow">
- SELECT cs.organization_uuid, cs.workspace_uuid, cs.uuid AS code_session_uuid, cs.external_id AS code_session_external_id
- FROM code_sessions cs WHERE true
- <if test="query.AfterUUID != ''">AND cs.uuid &gt; #{query.AfterUUID}</if>
- <if test="query.Terminal">AND <include refid="archiveTerminalEligible"/></if>
- AND (EXISTS (SELECT 1 FROM code_session_internal_events e
- WHERE e.organization_uuid = cs.organization_uuid AND e.workspace_uuid = cs.workspace_uuid AND e.code_session_uuid = cs.uuid
- AND <include refid="unregisteredArchiveEvent"/>
- <if test="!query.Terminal">AND <include refid="archiveBoundaryEligible"/></if>)
- OR EXISTS (SELECT 1 FROM transcript_archives a WHERE a.organization_uuid = cs.organization_uuid
- AND a.workspace_uuid = cs.workspace_uuid AND a.code_session_uuid = cs.uuid AND a.state &lt;&gt; 'deleting'))
- ORDER BY cs.uuid LIMIT #{query.Limit}
+ SELECT organization_uuid, workspace_uuid, code_session_uuid, code_session_external_id
+ FROM (
+  (
+   SELECT cs.organization_uuid, cs.workspace_uuid, cs.uuid AS code_session_uuid, cs.external_id AS code_session_external_id
+   FROM code_sessions cs
+   <if test="!query.Terminal">
+   JOIN (
+    SELECT DISTINCT b.code_session_uuid
+    FROM code_session_internal_events b
+    WHERE b.deleted_at IS NULL AND b.is_compaction
+    <if test="query.AfterUUID != ''">AND b.code_session_uuid &gt; #{query.AfterUUID}</if>
+   ) cb ON cb.code_session_uuid = cs.uuid
+   </if>
+   WHERE true
+   <if test="query.AfterUUID != ''">AND cs.uuid &gt; #{query.AfterUUID}</if>
+   <if test="query.Terminal">AND <include refid="archiveTerminalEligible"/></if>
+   AND EXISTS (SELECT 1 FROM code_session_internal_events e
+   WHERE e.organization_uuid = cs.organization_uuid AND e.workspace_uuid = cs.workspace_uuid AND e.code_session_uuid = cs.uuid
+   AND <include refid="unregisteredArchiveEvent"/>
+   <if test="!query.Terminal">AND <include refid="archiveBoundaryEligible"/></if>)
+   ORDER BY cs.uuid LIMIT #{query.Limit}
+  )
+  UNION
+  (
+   SELECT cs.organization_uuid, cs.workspace_uuid, cs.uuid AS code_session_uuid, cs.external_id AS code_session_external_id
+   FROM (
+    SELECT DISTINCT a.code_session_uuid
+    FROM transcript_archives a
+    WHERE a.state &lt;&gt; 'deleting'
+    <if test="query.AfterUUID != ''">AND a.code_session_uuid &gt; #{query.AfterUUID}</if>
+   ) ta
+   JOIN code_sessions cs ON cs.uuid = ta.code_session_uuid
+   WHERE EXISTS (SELECT 1 FROM transcript_archives a WHERE a.organization_uuid = cs.organization_uuid
+   AND a.workspace_uuid = cs.workspace_uuid AND a.code_session_uuid = cs.uuid AND a.state &lt;&gt; 'deleting')
+   <if test="query.AfterUUID != ''">AND cs.uuid &gt; #{query.AfterUUID}</if>
+   <if test="query.Terminal">AND <include refid="archiveTerminalEligible"/></if>
+   ORDER BY cs.uuid LIMIT #{query.Limit}
+  )
+ ) candidates
+ ORDER BY code_session_uuid LIMIT #{query.Limit}
  </select>
  <select id="ListArchivable" resultType="codeSessionInternalEventRow">
  SELECT <include refid="aliasedEventColumns"/> FROM code_session_internal_events e

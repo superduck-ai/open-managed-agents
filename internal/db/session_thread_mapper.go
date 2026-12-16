@@ -29,6 +29,11 @@ type sessionThreadRow struct {
 	DeletedAt              *time.Time                `db:"deleted_at"`
 }
 
+type primaryThreadIdentity struct {
+	UUID       string `db:"uuid"`
+	ExternalID string `db:"external_id"`
+}
+
 type sessionThreadNameRow struct {
 	ExternalID string `db:"external_id"`
 	Name       string `db:"name"`
@@ -66,7 +71,7 @@ type SessionThreadMapper interface {
 	Insert(ctx context.Context, params sessionThreadWriteParams) (sessionThreadRow, error)
 	InsertIfAbsent(ctx context.Context, params sessionThreadWriteParams) (sessionThreadRow, bool, error)
 	FindPrimary(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionThreadRow, error)
-	FindPrimaryExternalID(ctx context.Context, workspaceUUID, sessionExternalID string) (string, bool, error)
+	FindPrimaryIdentity(ctx context.Context, workspaceUUID, sessionExternalID string) (primaryThreadIdentity, bool, error)
 	FindByUUID(ctx context.Context, orgUUID, workspaceUUID, sessionUUID, threadUUID string) (sessionThreadRow, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (sessionThreadRow, error)
 	ListPage(ctx context.Context, params sessionThreadPageMapperParams) ([]sessionThreadRow, error)

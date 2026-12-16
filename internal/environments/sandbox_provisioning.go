@@ -291,7 +291,7 @@ func (r *Runner) ProvisionSessionSandboxForAttempt(
 		return "", "", false, err
 	}
 
-	providerSandboxID, err := r.executeAttemptSandboxSetup(runCtx, run, inputs.env, record, inputs.resolution, inputs.preinstalled, inputs.preparation, managedAgentRuntimeLaunch{
+	providerSandboxID, err := r.executeAttemptSandboxSetup(runCtx, run, inputs.env, record, provision, workerUUID, inputs.resolution, inputs.preinstalled, inputs.preparation, managedAgentRuntimeLaunch{
 		CodeSessionID: code.ExternalID,
 		Recovered:     true,
 		Manager:       inputs.manager,
@@ -386,6 +386,7 @@ func (r *Runner) executeAttemptSandboxSetup(
 	run *runnerRun,
 	env db.Environment,
 	record db.EnvironmentSandbox,
+	provision db.HarnessSandboxProvision, workerUUID string,
 	resolution e2bruntime.Resolution,
 	preinstalled bool,
 	preparation *managedAgentLaunchPreparation,
@@ -398,6 +399,7 @@ func (r *Runner) executeAttemptSandboxSetup(
 		EnvironmentExternalID: record.EnvironmentExternalID,
 		Metadata:              record.Metadata,
 	}
+	resolution = resolution.WithProvision(record, provision.UUID)
 	sandbox, err := r.provider.Create(run.begin(ctx, "e2b_create"), env, &syntheticWork, resolution)
 	if err != nil {
 		return "", err
@@ -405,7 +407,10 @@ func (r *Runner) executeAttemptSandboxSetup(
 	providerSandboxID := sandbox.ID
 
 	parentCtx := ctx
-	preparationCtx, stopLease, err := r.startSandboxPreparation(ctx, record, nil, providerSandboxID)
+	if err := r.db.RecordHarnessSandboxCreation(ctx, provision, workerUUID, record.UUID, providerSandboxID); err != nil {
+		return providerSandboxID, err
+	}
+	preparationCtx, stopLease, err := r.maintainSandboxPreparation(ctx, record, nil, providerSandboxID)
 	if err != nil {
 		return providerSandboxID, err
 	}

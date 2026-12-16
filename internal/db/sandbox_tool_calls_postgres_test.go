@@ -3,7 +3,10 @@
 package db
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
@@ -14,7 +17,8 @@ import (
 	"github.com/google/uuid"
 )
 
-func TestSandboxToolCallsPostgres(t *testing.T) {
+func pendingSandboxCall(t *testing.T) (*sql.DB, *DB, SandboxToolCallScope, SandboxToolCall) {
+	t.Helper()
 	ctx, database, store := newCodeSessionClaimTestStore(t)
 	codeID := seedClaimCodeSession(t, ctx, database, 91, "claim", "idle")
 	work, sandbox := uuid.NewString(), uuid.NewString()
@@ -25,6 +29,103 @@ func TestSandboxToolCallsPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return database, store, scope, call
+}
+
+func lostOAuthCall(t *testing.T) (*DB, SandboxToolCallReport) {
+	t.Helper()
+	ctx := t.Context()
+	database, store, scope, call := pendingSandboxCall(t)
+	calls, err := store.ClaimSandboxToolCalls(ctx, scope, 1)
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("claim: %v", err)
+	}
+	report := SandboxToolCallReport{Scope: scope, CallUUID: call.UUID, Attempt: calls[0].Attempt}
+	for _, event := range []string{"started", "oauth_wait"} {
+		report.Event = event
+		if _, err := store.ReportSandboxToolCall(ctx, report); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execClaimTest(t, ctx, database, `UPDATE sandbox_tool_calls SET lease_expires_at=NOW()-INTERVAL '2 minutes' WHERE uuid=$1`, call.UUID)
+	changed, err := store.SweepSandboxToolCalls(ctx)
+	if err != nil || len(changed) != 1 || changed[0].State != "lost" {
+		t.Fatalf("sweep: %v", err)
+	}
+	return store, report
+}
+
+func TestSandboxToolCallLateObjectPostgres(t *testing.T) {
+	ctx := t.Context()
+	store, base := lostOAuthCall(t)
+	size := int64(50000)
+	reports := [2]SandboxToolCallReport{base, base}
+	results := [2]error{}
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for i := range reports {
+		key, digest := uuid.NewString(), uuid.NewString()
+		reports[i].Event = "succeeded"
+		reports[i].ResultBytes = &size
+		reports[i].ResultObjectKey = &key
+		reports[i].ResultSHA256 = &digest
+		group.Go(func() {
+			<-start
+			_, results[i] = store.ReportSandboxToolCall(ctx, reports[i])
+		})
+	}
+	close(start)
+	group.Wait()
+	winner := 0
+	if results[0] != nil {
+		winner = 1
+	}
+	if results[winner] != nil || !errors.Is(results[1-winner], ErrToolCallConflict) {
+		t.Fatalf("expected one winner: %v", results)
+	}
+	retry := reports[winner]
+	otherKey := uuid.NewString()
+	retry.ResultObjectKey = &otherKey
+	if _, err := store.ReportSandboxToolCall(ctx, retry); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetSandboxToolCall(ctx, base.Scope)
+	var audit lateToolCallObject
+	if err != nil || got.State != "lost" || got.ResultObjectKey != nil || json.Unmarshal(got.LateResult, &audit) != nil || audit.ObjectKey != *reports[winner].ResultObjectKey {
+		t.Fatalf("original audit object not preserved: %v", err)
+	}
+}
+
+func TestSandboxToolCallLateOAuthPostgres(t *testing.T) {
+	ctx := t.Context()
+	store, report := lostOAuthCall(t)
+	scope := report.Scope
+	report.Event = "succeeded"
+	report.Result = []byte(`{"content":[]}`)
+	if _, err := store.ReportSandboxToolCall(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.GetSandboxToolCall(ctx, scope)
+	if err != nil || len(before.LateResult) == 0 {
+		t.Fatalf("missing late result: %v", err)
+	}
+	report.Result = nil
+	for _, event := range []string{"oauth_resume", "oauth_wait"} {
+		report.Event = event
+		if _, err := store.ReportSandboxToolCall(ctx, report); !errors.Is(err, ErrToolCallConflict) {
+			t.Errorf("lost call accepted %s: %v", event, err)
+		}
+		got, err := store.GetSandboxToolCall(ctx, scope)
+		if err != nil || got.State != "lost" || !bytes.Equal(before.LateResult, got.LateResult) {
+			t.Fatalf("%s changed lost audit result: before=%d after=%d err=%v", event, len(before.LateResult), len(got.LateResult), err)
+		}
+	}
+}
+
+func TestSandboxToolCallsPostgres(t *testing.T) {
+	ctx := t.Context()
+	database, store, scope, call := pendingSandboxCall(t)
+	codeID, sandbox := scope.CodeSessionID, scope.SandboxUUID
 	foreign := scope
 	foreign.WorkspaceUUID = uuid.NewString()
 	if _, err := store.GetSandboxToolCall(ctx, foreign); !errors.Is(err, ErrWorkerEpochMismatch) {

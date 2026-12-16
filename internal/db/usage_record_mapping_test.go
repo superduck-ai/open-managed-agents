@@ -3,6 +3,8 @@ package db
 import (
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
+	"fmt"
+	"math/big"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
@@ -104,5 +106,24 @@ func TestSessionUsageRecordUsesStrictSnapshotPrice(t *testing.T) {
 				t.Fatal("price snapshot was lost")
 			}
 		})
+	}
+}
+
+func TestModelRequestDollarsProviderPrecedence(t *testing.T) {
+	for _, price := range []int{100, 0} {
+		raw := fmt.Appendf(nil, `{"model_usage":{"input_tokens":1000,"output_tokens":0},"_model_price":{"rates":{"input":"10","output":"0"}},"_provider_cost":{"usd_cents":%d},"billing":{"list_cost":"%d","currency":"USD","source":"provider"}}`, price, price)
+		if got := modelRequestDollars(raw); got.Cmp(big.NewRat(int64(price), 100)) != 0 {
+			t.Errorf("provider=%d cents: got %s USD", price, got)
+		}
+	}
+}
+
+func TestRecordedModelCostWithLegacyUsage(t *testing.T) {
+	raw := []byte(`{"model_usage":{"input_tokens":"9"},"billing":{"currency":"USD","list_cost":"0.010000"}}`)
+	if _, err := sessionUsageRecord(SessionEvent{Payload: raw}); err == nil {
+		t.Fatal("unexpected acceptance of malformed usage")
+	}
+	if got := billing.FormatDollars(modelRequestDollars(raw)); got != "0.010000" {
+		t.Fatalf("recorded cost %s", got)
 	}
 }

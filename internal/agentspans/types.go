@@ -59,6 +59,9 @@ type Span struct {
 	StopReason          string
 	Model               string
 	Provider            string
+	ModelPurpose        string
+	PromptCacheBucket   string
+	PromptCacheHitRatio *float64
 	TTFTMs              *int64
 	InputTokens         int64
 	OutputTokens        int64

@@ -68,8 +68,8 @@ func TestFileMapperBuildsPostgresArguments(t *testing.T) {
 		{
 			name:         "after page",
 			bound:        buildFileMapperListFilesPage(yourbatis.DialectPostgres, pageParams),
-			wantArgCount: 6,
-			wantClauses:  []string{"created_at < $3", "uuid < $5", "ORDER BY created_at DESC", "LIMIT $6"},
+			wantArgCount: 5,
+			wantClauses:  []string{"(created_at, uuid) < ($3, $4)", "ORDER BY created_at DESC", "LIMIT $5"},
 		},
 		{
 			name: "before page",
@@ -78,8 +78,8 @@ func TestFileMapperBuildsPostgresArguments(t *testing.T) {
 				params.Before = true
 				return buildFileMapperListFilesPage(yourbatis.DialectPostgres, params)
 			}(),
-			wantArgCount: 6,
-			wantClauses:  []string{"created_at > $3", "uuid > $5", "ORDER BY created_at ASC"},
+			wantArgCount: 5,
+			wantClauses:  []string{"(created_at, uuid) > ($3, $4)", "ORDER BY created_at ASC", "LIMIT $5"},
 		},
 		{
 			name:         "session page cursor",
@@ -375,8 +375,8 @@ func TestFileMapperFileAndSkillBuilderContracts(t *testing.T) {
 			bound:             buildFileMapperListFilesPage(yourbatis.DialectPostgres, listParams),
 			wantID:            "FileMapper.ListFilesPage",
 			wantKind:          yourbatis.StatementSelect,
-			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ScopeID", "params.CursorCreatedAt", "params.CursorCreatedAt", "params.CursorUUID", "params.Limit"},
-			wantSQLFragments:  []string{"created_at < $3", "uuid < $5", "LIMIT $6"},
+			wantArgumentNames: []string{"params.WorkspaceUUID", "params.ScopeID", "params.CursorCreatedAt", "params.CursorUUID", "params.Limit"},
+			wantSQLFragments:  []string{"(created_at, uuid) < ($3, $4)", "LIMIT $5"},
 		}},
 		{name: "list session files page", contract: mapperBuilderContract{
 			statement:         fileMapperListSessionFilesPageStatement,

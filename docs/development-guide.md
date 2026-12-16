@@ -172,6 +172,7 @@ just dev-init --update
 | `.run/generated/secrets/` | 复制的固定密钥与生成的 Brain token |
 | `.run/config.yaml`、`.run/dev-init.yaml` | 本环境运行配置输入和初始化定义 |
 | `~/.oma-dev/model-providers.yaml` | 本机跨 worktree 共享的 LLM provider 配置与凭证 |
+| `~/.oma-dev/web-search.yaml` | 本机跨 worktree 共享的 Web Search 厂商与凭证（可选，`.run/config.yaml` 显式配置时优先） |
 | `.run/secrets/` | 本环境的固定私钥和 Vault KEK，清理环境时保留 |
 
 初始化环境使用生成的客户端 API key，不要假定默认 key `sk-ant-local-default` 可用。provider API key 用于调用上游模型，与客户端 API key、Brain claim token 是不同凭证。

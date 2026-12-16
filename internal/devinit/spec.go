@@ -191,6 +191,21 @@ func rejectUnknownNestedYAMLFields(node *yaml.Node, fieldType reflect.Type, path
 				return err
 			}
 		}
+	case reflect.Map:
+		if node.Kind != yaml.MappingNode {
+			return fmt.Errorf("%s: %s must be a mapping", path, prefix)
+		}
+		element := fieldType.Elem()
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			key := node.Content[i].Value
+			value := node.Content[i+1]
+			if value.Tag == "!!null" {
+				return fmt.Errorf("%s: %s.%s must not be null", path, prefix, key)
+			}
+			if err := rejectUnknownNestedYAMLFields(value, element, path, prefix+"."+key); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

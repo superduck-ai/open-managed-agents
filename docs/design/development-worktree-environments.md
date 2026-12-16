@@ -239,6 +239,21 @@ Compose 的 init-envd 与 e2b-local 使用生成的 `stack.env` 中的 `OMA_E2B_
 
 普通单测覆盖公开默认值、私有前缀映射、自定义模板保留、输入校验、配置权限与重复准备，以及只变更镜像引用时的网关刷新与失败重试。
 
+## 本机 Web Search 共享配置
+
+`~/.oma-dev/web-search.yaml` 是所有 worktree 共用的本机 Web Search 配置，权限为 `0600`。默认入口从 `config/web-search.example.yaml` 补齐缺失文件，已有内容不覆盖，包括已经准备好 `.run/` 的环境。
+
+```yaml
+search_provider: deepseek
+providers:
+  deepseek:
+    api_key: "your-deepseek-api-key"
+```
+
+文件缺失或保持模板空值（`search_provider: ""`、`providers: {}`）时不启用搜索厂商。非法输入、未知字段、`null` 值、符号链接、多份 YAML 文档或不符合 `webtools.Load` 约束的厂商/密钥配置会被拒绝。
+
+`dev-init` 与 `set-runtime` 加载基础配置时合并共享配置：如果当前 worktree 的 `.run/config.yaml` 未显式设置 `web_tools`，则使用 `~/.oma-dev/web-search.yaml` 并写入 `.run/generated/config.yaml`（及多副本 `config.server-*.yaml`）；`.run/config.yaml` 显式配置了 `web_tools` 时优先保留本 worktree 的覆盖值，且共享密钥不回写进 `.run/config.yaml`。修改 `~/.oma-dev/web-search.yaml` 后执行 `just restart-server`（或 `just dev-init`）即可刷新生成配置并生效。
+
 ## 本地沙箱配置
 
 绑定环境的生成配置统一连接本环境 e2b-local，并启用 `e2b.local_port_lookup`。`e2b.local_service_host` 固定为 `127.0.0.1`，使后端通过宿主机回环地址访问 Docker 发布端口，不依赖网关返回的虚拟机或局域网 IP。当 `e2b.local_port_lookup` 启用时，`E2BProvider.Create` 在返回句柄前会从宿主机侧短暂轮询沙箱 `envd` 的 `/health`（上限 5 秒，对瞬时 `ECONNREFUSED` / 传输建连错误指数退避重试，失败或超期时 best-effort 清理刚创建的容器），以屏蔽 e2b-local 在虚拟机内探测健康后 macOS 宿主机端口转发尚未完全就绪导致的首次直连失败。当 `.run/config.yaml` 未显式设置 `e2b.sandbox_timeout` 时，生成配置默认写入 `120s`（显式值保留），避免本地 Docker 并发创建耗时偏长时沙箱刚创建即触发云端 30s 过期休眠。空 `e2b.api_key` 使用符合 SDK `e2b_` 加十六进制格式要求的本地占位值 `e2b_0000000000000000000000000000000000000000`，用于通过 SDK 创建请求前的凭据校验；显式 API key 保留。空模板或云端默认模板 `managed-agent-sandbox` 映射为本机镜像前缀下的 `managed-agent-sandbox:latest`，自定义镜像引用保留。初始化前应构建或拉取该镜像。

@@ -134,6 +134,7 @@ type SessionResourceMemoryStore struct {
 
 type SessionEvent struct {
 	threadStatusMirror     bool
+	ledgerAttemptUUID      string
 	CrossPostedCopy        bool
 	TargetThreadUUID       string
 	StatusThreadID         string
@@ -612,7 +613,8 @@ func (d *DB) ListSubagentThreadNames(ctx context.Context, workspaceUUID string, 
 }
 
 func (d *DB) GetPrimarySessionThreadExternalID(ctx context.Context, workspaceUUID, sessionExternalID string) (string, bool, error) {
-	return NewSessionThreadMapper(d.mapperDB).FindPrimaryExternalID(ctx, workspaceUUID, sessionExternalID)
+	row, found, err := NewSessionThreadMapper(d.mapperDB).FindPrimaryIdentity(ctx, workspaceUUID, sessionExternalID)
+	return row.ExternalID, found, err
 }
 
 func (d *DB) GetPrimarySessionThread(ctx context.Context, workspaceUUID string, sessionExternalID string) (SessionThread, bool, error) {

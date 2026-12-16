@@ -36,7 +36,11 @@ func insertSessionUsageRecord(ctx context.Context, executor yourbatis.Executor, 
 	if err != nil {
 		return err
 	}
-	return NewUsageRecordMapper(executor).Insert(ctx, record)
+	mapper := NewUsageRecordMapper(executor)
+	if event.ledgerAttemptUUID != "" {
+		return requireTokenWrite(mapper.BindEvent(ctx, event.WorkspaceUUID, event.SessionUUID, event.ledgerAttemptUUID, event.ExternalID, &record))
+	}
+	return mapper.Insert(ctx, record)
 }
 
 func sessionUsageRecord(event SessionEvent) (UsageRecord, error) {
@@ -94,8 +98,18 @@ func sessionUsageRecord(event SessionEvent) (UsageRecord, error) {
 
 func modelRequestDollars(raw []byte) *big.Rat {
 	var payload sessionUsageEvent
-	if len(raw) == 0 || json.Unmarshal(raw, &payload) != nil {
-		return new(big.Rat)
+	if json.Unmarshal(raw, &payload) != nil {
+		var recorded struct {
+			ProviderCost *billing.ProviderCost `json:"_provider_cost"`
+			Billing      *sessionUsageBilling  `json:"billing"`
+		}
+		if json.Unmarshal(raw, &recorded) != nil {
+			return new(big.Rat)
+		}
+		payload = sessionUsageEvent{ProviderCost: recorded.ProviderCost, Billing: recorded.Billing}
+	}
+	if payload.ProviderCost != nil && payload.ProviderCost.USDCents >= 0 {
+		return new(big.Rat).SetFrac64(payload.ProviderCost.USDCents, 100)
 	}
 	usage := payload.Usage
 	if usage == nil {

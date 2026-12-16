@@ -28,6 +28,7 @@ type CallRequest struct {
 	APIBackend        string
 	Provider          string
 	ModelID           string
+	ThreadID          string
 	Effort            string
 	Purpose           string
 	Prompt            harness.AssembledPrompt
@@ -44,6 +45,7 @@ type CallRequest struct {
 	HTTPClient        *http.Client
 	Callbacks         StreamCallbacks
 	AllowMaxTokens    bool
+	DisableToolCalls  bool
 	PrefixBinding     *bool
 	StreamIdleTimeout time.Duration
 }

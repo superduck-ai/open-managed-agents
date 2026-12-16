@@ -3,6 +3,7 @@
 package db
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -25,11 +26,74 @@ func harnessControlMatches(got, want HarnessControlSignal) bool {
 		got.RootTurnUUID == want.RootTurnUUID
 }
 
+func TestHarnessModelReleasedPostgres(t *testing.T) {
+	ctx, _, store, ref := newHarnessControlInput(t)
+	claim := func() HarnessTurnClaim {
+		c, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "owner", time.Now().Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	owner := claim()
+	check := func(c HarnessTurnClaim, want bool) {
+		t.Helper()
+		got, err := store.HarnessModelReleased(ctx, c.Lease, c.Task)
+		if err != nil || got != want {
+			t.Fatalf("released=%v, want %v, err=%v", got, want, err)
+		}
+	}
+	check(owner, false)
+	if err := store.ReleaseHarnessTurn(ctx, owner.Lease); err != nil {
+		t.Fatal(err)
+	}
+	changed := owner
+	changed.Task.UUID = uuid.NewString()
+	check(changed, false)
+	changed = owner
+	changed.Lease.Ref.UUID = uuid.NewString()
+	check(changed, false)
+	check(owner, true)
+	next := claim()
+	if err := store.ReleaseHarnessTurn(ctx, next.Lease); err != nil {
+		t.Fatal(err)
+	}
+	check(owner, false)
+	check(next, true)
+}
+
+func TestHarnessClaimConflictPostgres(t *testing.T) {
+	ctx, database, store, ref := newHarnessControlInput(t)
+	until := time.Now().Add(time.Minute)
+	owner, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "owner", until)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET lease_expires_at=NOW()+interval '15 seconds', execution=execution || jsonb_build_object('lease_until',NOW()+interval '60 seconds') WHERE session_uuid=$1 AND thread_uuid=$2`, ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
+	check := func(reason string) {
+		t.Helper()
+		_, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "other", until)
+		var conflict *HarnessClaimConflict
+		if !errors.Is(err, ErrWorkerEpochMismatch) || !errors.As(err, &conflict) || conflict.Reason != reason || conflict.RemainingLease <= 15*time.Second || conflict.RemainingLease > time.Minute {
+			t.Fatalf("unexpected claim conflict %#v: %v", conflict, err)
+		}
+	}
+	check("model_lease_held")
+	execClaimTest(t, ctx, database, "UPDATE harness_thread_state SET lease_expires_at = NULL WHERE session_uuid = $1 AND thread_uuid = $2", ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
+	check("turn_lease_held")
+	execClaimTest(t, ctx, database, "UPDATE harness_thread_state SET execution = execution || jsonb_build_object('state','pending') WHERE session_uuid = $1 AND thread_uuid = $2", ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
+	row, found, err := NewCloudHarnessMapper(store.mapperDB).LockCurrentTurn(ctx, owner.Lease.Ref)
+	if err != nil || !found || row.TurnLeaseMS != 0 || row.ModelLeaseMS != 0 {
+		t.Fatalf("unexpected pending lease %+v %v", row, err)
+	}
+}
+
 func TestHarnessInterruptFirstQueuedInputPostgres(t *testing.T) {
 	ctx, _, store, first := newHarnessControlInput(t)
 	second := appendHarnessTestInput(t, store, first.SessionUUID, harnessControlSessionID, "sevt_harness_queued_second")
 	until := time.Now().Add(time.Minute)
-	if _, err := store.ClaimHarnessTurn(ctx, second, HarnessTurnDelivery{}, "second-hash", until); !errors.Is(err, ErrWorkerEpochMismatch) {
+	var conflict *HarnessClaimConflict
+	if _, err := store.ClaimHarnessTurn(ctx, second, HarnessTurnDelivery{}, "second-hash", until); !errors.Is(err, ErrWorkerEpochMismatch) || !errors.As(err, &conflict) || conflict.Reason != "turn_queued" || conflict.RemainingLease != 0 {
 		t.Fatalf("later input bypassed the queue: %v", err)
 	}
 	interrupt := newHarnessInterruptTestEvent(nil)
@@ -784,5 +848,104 @@ func TestHarnessInterruptClampsStaleTimestampAfterModelStartPostgres(t *testing.
 	idleIdx := slices.IndexFunc(historyPage, func(event SessionEvent) bool { return event.EventType == "session.status_idle" })
 	if startIdx < 0 || interruptIdx <= startIdx || endIdx <= startIdx || idleIdx <= endIdx {
 		t.Fatalf("unexpected history order: start=%d interrupt=%d end=%d idle=%d", startIdx, interruptIdx, endIdx, idleIdx)
+	}
+}
+
+func TestHarnessClaimCanceledPostgres(t *testing.T) {
+	ctx, _, store, ref := newHarnessControlInput(t)
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	_, err := store.ClaimHarnessTurn(canceled, ref, HarnessTurnDelivery{}, "old", time.Now().Add(time.Minute))
+	var failure *HarnessClaimFailure
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &failure) || failure.Phase != "lookup" || !failure.BeforeCommit() {
+		t.Fatalf("unexpected cancellation %v", err)
+	}
+	next, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "new", time.Now().Add(time.Minute))
+	if err != nil || next.Lease.Epoch != 1 {
+		t.Fatalf("unexpected next epoch %d, error %v", next.Lease.Epoch, err)
+	}
+}
+
+func TestHarnessAbandonUnstartedPostgres(t *testing.T) {
+	ctx, _, store, ref := newHarnessControlInput(t)
+	claim := func(hash string) HarnessTurnLease {
+		t.Helper()
+		c, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, hash, time.Now().Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c.Lease
+	}
+	abandon := func(lease HarnessTurnLease, hash string, want bool) {
+		t.Helper()
+		ok, err := store.AbandonUnstartedHarnessClaim(ctx, harnessControlSessionID, lease, hash)
+		if err != nil || ok != want {
+			t.Fatalf("abandon=%v want=%v err=%v", ok, want, err)
+		}
+	}
+	first := claim("first")
+	abandon(first, "other", false)
+	for _, alter := range []func(*HarnessTurnLease){
+		func(l *HarnessTurnLease) { l.Ref.WorkspaceUUID = uuid.NewString() },
+		func(l *HarnessTurnLease) { l.Ref.OrganizationUUID = uuid.NewString() },
+		func(l *HarnessTurnLease) { l.Ref.UUID = uuid.NewString() },
+		func(l *HarnessTurnLease) { l.Epoch++ },
+	} {
+		changed := first
+		alter(&changed)
+		abandon(changed, "first", false)
+	}
+	abandon(first, "first", true)
+	abandon(first, "first", false)
+	second := claim("second")
+	if second.Epoch <= first.Epoch {
+		t.Fatal("epoch did not advance")
+	}
+	abandon(first, "first", false)
+	abandon(second, "first", false)
+	if rows, err := NewCloudHarnessMapper(store.mapperDB).StartModel(ctx, second); err != nil || rows != 1 {
+		t.Fatalf("start=%d err=%v", rows, err)
+	}
+	abandon(second, "second", false)
+	if err := store.RenewHarnessTurn(ctx, second, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHarnessAbandonWhileCommittingPostgres(t *testing.T) {
+	ctx, _, store, ref := newHarnessControlInput(t)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	tx, err := store.mapperDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	claim, err := claimHarnessTurnTx(ctx, tx, ref, HarnessTurnDelivery{}, harnessControlSessionID, "owner", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		ok, err := store.AbandonUnstartedHarnessClaim(ctx, harnessControlSessionID, claim.Lease, "owner")
+		if !ok && err == nil {
+			err = errors.New("missed pending commit")
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("release returned before commit: %v", err)
+	case <-time.After(250 * time.Millisecond):
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	next, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "next", time.Now().Add(time.Minute))
+	if err != nil || next.Lease.Epoch != claim.Lease.Epoch+1 {
+		t.Fatalf("epoch=%d err=%v", next.Lease.Epoch, err)
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"maps"
@@ -58,7 +60,8 @@ func (c *Client) Complete(ctx context.Context, req llm.CallRequest) (harness.Mod
 		headers["X-OMA-Model-Purpose"] = req.Purpose
 	}
 
-	httpClient := req.HTTPClient
+	httpClient, closeResponses := scopeResponses(req.HTTPClient)
+	defer closeResponses()
 	if req.APIBackend == llm.APIBackendResponses && req.Effort != "" {
 		httpClient = wrapResponsesEffortClient(httpClient, req.Effort)
 	}
@@ -81,6 +84,7 @@ func (c *Client) Complete(ctx context.Context, req llm.CallRequest) (harness.Mod
 	}
 	idleTimeout := c.resolveIdleTimeout(req.StreamIdleTimeout)
 
+	promptCaching := req.APIBackend == "" || req.APIBackend == llm.APIBackendMessages
 	adapter := NewModel(langModel, tools).
 		WithSystemPrompt(req.Prompt.System).
 		WithRuntimeReminder(req.Prompt.RuntimeReminder).
@@ -92,11 +96,13 @@ func (c *Client) Complete(ctx context.Context, req llm.CallRequest) (harness.Mod
 		WithFrequencyPenalty(req.FrequencyPenalty).
 		WithUserAgent(cmp.Or(req.UserAgent, c.defaultUserAgent)).
 		WithAllowMaxTokens(req.AllowMaxTokens).
+		WithDisableToolCalls(req.DisableToolCalls).
 		WithRoute(req.Provider, req.ModelID).
 		WithPrefixBinding(prefixBinding).
+		WithPromptCaching(promptCaching).
 		WithStreamIdleTimeout(idleTimeout)
 
-	if options := effortProviderOptions(req.APIBackend, req.Effort); options != nil {
+	if options := requestProviderOptions(req); options != nil {
 		adapter = adapter.WithProviderOptions(options)
 	}
 	adapter = adapter.WithStreamCallbacks(bridgeStreamCallbacks(req.Callbacks))
@@ -160,30 +166,99 @@ func openAIBaseURL(rawURL string) (string, error) {
 	return url.JoinPath(trimmed, "v1")
 }
 
-func effortProviderOptions(apiBackend, effort string) fantasysdk.ProviderOptions {
-	if effort == "" {
-		return nil
-	}
-	switch apiBackend {
+func requestProviderOptions(req llm.CallRequest) fantasysdk.ProviderOptions {
+	switch req.APIBackend {
 	case llm.APIBackendChatCompletions:
-		e := openai.ReasoningEffort(effort)
-		return openaicompat.NewProviderOptions(&openaicompat.ProviderOptions{
-			ReasoningEffort: &e,
-		})
+		opts := &openaicompat.ProviderOptions{}
+		if req.Effort != "" {
+			e := openai.ReasoningEffort(req.Effort)
+			opts.ReasoningEffort = &e
+		}
+		if cacheKey := derivePromptCacheKey(req); cacheKey != "" {
+			opts.ExtraBody = map[string]any{
+				"prompt_cache_key": cacheKey,
+			}
+		}
+		if opts.ReasoningEffort == nil && len(opts.ExtraBody) == 0 {
+			return nil
+		}
+		return openaicompat.NewProviderOptions(opts)
 	case llm.APIBackendResponses:
-		e := openai.ReasoningEffort(effort)
-		summary := "auto"
-		return openai.NewResponsesProviderOptions(&openai.ResponsesProviderOptions{
-			ReasoningEffort:  &e,
-			ReasoningSummary: &summary,
-			Include:          []openai.IncludeType{openai.IncludeReasoningEncryptedContent},
-		})
+		opts := &openai.ResponsesProviderOptions{}
+		if req.Effort != "" {
+			e := openai.ReasoningEffort(req.Effort)
+			summary := "auto"
+			opts.ReasoningEffort = &e
+			opts.ReasoningSummary = &summary
+			opts.Include = []openai.IncludeType{openai.IncludeReasoningEncryptedContent}
+		}
+		if cacheKey := derivePromptCacheKey(req); cacheKey != "" {
+			opts.PromptCacheKey = &cacheKey
+		}
+		if opts.ReasoningEffort == nil && opts.PromptCacheKey == nil {
+			return nil
+		}
+		return openai.NewResponsesProviderOptions(opts)
 	default:
-		e := anthropic.Effort(effort)
+		if req.Effort == "" {
+			return nil
+		}
+		e := anthropic.Effort(req.Effort)
 		return anthropic.NewProviderOptions(&anthropic.ProviderOptions{
 			Effort: &e,
 		})
 	}
+}
+
+func derivePromptCacheKey(req llm.CallRequest) string {
+	if req.Prompt.System == "" && len(req.Tools) == 0 && req.ThreadID == "" {
+		return ""
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(req.Provider))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(req.ModelID))
+	_, _ = h.Write([]byte{0})
+	if req.ThreadID != "" {
+		_, _ = h.Write([]byte("thread:"))
+		_, _ = h.Write([]byte(req.ThreadID))
+		_, _ = h.Write([]byte{0})
+	} else if first := firstHistoryCacheScope(req.History); first != "" {
+		_, _ = h.Write([]byte("first:"))
+		_, _ = h.Write([]byte(first))
+		_, _ = h.Write([]byte{0})
+	}
+	_, _ = h.Write([]byte(req.Prompt.System))
+	for _, tool := range req.Tools {
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(tool.Name))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write([]byte(tool.Description))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(tool.InputSchema)
+	}
+	return "oma:" + hex.EncodeToString(h.Sum(nil))[:32]
+}
+
+func firstHistoryCacheScope(history []harness.Message) string {
+	for _, msg := range history {
+		switch typed := msg.(type) {
+		case harness.UserMessage:
+			if typed.Text != "" {
+				return "user:" + typed.Text
+			}
+			for _, block := range typed.Blocks {
+				if block.Text != "" {
+					return "user:" + block.Text
+				}
+			}
+		case harness.AssistantMessage:
+			if text := typed.TextContent("\n"); text != "" {
+				return "assistant:" + text
+			}
+		}
+	}
+	return ""
 }
 
 type responsesEffortTransport struct {

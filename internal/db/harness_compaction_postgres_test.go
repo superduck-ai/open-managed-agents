@@ -4,6 +4,7 @@ package db
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -387,5 +388,52 @@ func TestHarnessTurnStoppingContinuationPostgres(t *testing.T) {
 	finalAssistant, ok := history[3].(harness.AssistantMessage)
 	if !ok || finalAssistant.Text != "final report" {
 		t.Fatalf("history[3] = %#v, want final report", history[3])
+	}
+}
+
+func TestHarnessStepSummaryAtomicPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	lease := claim.Lease
+	thread := harness.ThreadID(lease.Ref.SessionUUID)
+	conv := store.HarnessConversation(lease)
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{{ID: "u1", Message: harness.UserMessage{Text: "question"}}, {ID: "a1", Message: harness.AssistantMessage{Text: "answer"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	event := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_step_compact", EventType: "agent.thread_context_compacted", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"id":"sevt_step_compact","type":"agent.thread_context_compacted","pre_compaction_tokens":2048}`)}
+	save := func(l HarnessTurnLease, seq int64) error {
+		_, err := store.RecordHarnessModelEvents(ctx, l, claim.CodeSession, HarnessModelThinking, []SessionEvent{event}, &HarnessModelCompletion{StepSummary: &HarnessStepSummary{ThreadID: thread, Summary: "checkpoint", UpToSeq: seq}})
+		return err
+	}
+	checkEmpty := func() {
+		t.Helper()
+		if _, err := store.GetSessionEvent(ctx, lease.Ref.WorkspaceUUID, harnessControlSessionID, event.ExternalID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unexpected event after failure: %v", err)
+		}
+		if s, err := conv.LoadLatestCompactionSummaryUpTo(ctx, thread, nil); err != nil || s != nil {
+			t.Fatalf("unexpected summary after failure: %+v %v", s, err)
+		}
+	}
+	stale := lease
+	stale.Epoch++
+	if err := save(stale, 2); !errors.Is(err, ErrWorkerEpochMismatch) {
+		t.Fatalf("stale lease: %v", err)
+	}
+	checkEmpty()
+	if err := save(lease, 3); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("invalid prefix: %v", err)
+	}
+	checkEmpty()
+	if err := save(lease, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.GetSessionEvent(ctx, lease.Ref.WorkspaceUUID, harnessControlSessionID, event.ExternalID); err != nil || got.EventType != event.EventType || strings.Contains(string(got.Payload), "checkpoint") {
+		t.Fatalf("event: %+v %v", got, err)
+	}
+	if s, err := conv.LoadLatestCompactionSummaryUpTo(ctx, thread, nil); err != nil || s == nil || s.Summary != "checkpoint" || s.UpToOrder != 2 {
+		t.Fatalf("summary: %+v %v", s, err)
 	}
 }

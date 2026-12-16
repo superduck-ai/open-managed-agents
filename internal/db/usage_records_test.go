@@ -98,6 +98,7 @@ func TestProviderCostFinalizationPostgres(t *testing.T) {
 	}
 	record.Finalized = true
 	record.ModelCents = new(int64(100))
+	record.ModelCostUSD = "0.010000"
 	record.ProviderCost = []byte(`{"amount":"7.2","currency":"CNY","exchange_rate":"7.2","usd_cents":100}`)
 	if err := store.InsertUsageRecord(t.Context(), record); err != nil {
 		t.Fatal(err)
@@ -114,6 +115,11 @@ func TestProviderCostFinalizationPostgres(t *testing.T) {
 	if amount != "7.2" || cents != 100 {
 		t.Fatalf("原币费用丢失或重复结算：%s %d", amount, cents)
 	}
+	rows, err := store.ListModelUsage(t.Context(), UsageQuery{OrganizationUUID: record.OrganizationUUID, WorkspaceUUIDs: []string{record.WorkspaceUUID}, Timezone: "UTC", Start: now.Add(-time.Hour), End: now.Add(time.Hour), AsOf: now.Add(time.Hour)})
+	if err != nil || len(rows) != 1 || rows[0].ModelCostUSD != "1.00" || rows[0].ModelCents != 100 {
+		t.Fatalf("provider cost without snapshot: %+v, %v", rows, err)
+	}
+
 }
 
 func TestProviderCostSummaryMatchesBudgetPostgres(t *testing.T) {
@@ -139,7 +145,7 @@ func TestProviderCostSummaryMatchesBudgetPostgres(t *testing.T) {
 	if err := database.QueryRowContext(t.Context(), "SELECT model_cents, provider_cost->>'amount' FROM usage_records WHERE attempt_id=$1", event.ExternalID).Scan(&cents, &amount); err != nil {
 		t.Fatal(err)
 	}
-	if cents != 100 || totals.ListCostCents != cents || amount != "7.2" {
+	if cents != 100 || totals.ListCostCents != cents || totals.ModelCostUSD != "1.000000" || totals.ListCostUSD != "1.000000" || amount != "7.2" {
 		t.Fatalf("摘要账本与预算不一致：%d/%d/%s", cents, totals.ListCostCents, amount)
 	}
 }

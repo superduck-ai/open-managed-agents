@@ -15,6 +15,8 @@ import (
 var ErrStreamReset = errors.New("session stream interrupted; replay required")
 var ErrStreamHeartbeat = errors.New("session stream heartbeat due")
 
+var errHarnessSettlementExhausted = errors.New("harness model settlement retries exhausted")
+
 var errSessionUpdateInactive = errors.New("session must be non-terminated and unarchived to update")
 var errSessionAgentUpdateRequiresIdle = errors.New("session must be idle to update the agent")
 var errSessionUpdateTitleLength = errors.New("title must contain between 1 and 500 characters")

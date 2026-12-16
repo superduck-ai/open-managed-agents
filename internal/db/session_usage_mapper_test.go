@@ -46,3 +46,19 @@ func TestSessionUsageActivityUsesScopedThreadStatusUnion(t *testing.T) {
 		wantSQLFragments:  []string{"oma_session_activity_metrics(", "NULLIF($1, '')", "s.workspace_uuid = $2", "s.external_id = $3", "s.deleted_at IS NULL"},
 	})
 }
+
+func TestSessionUsageRollupBindings(t *testing.T) {
+	d := yourbatis.DialectPostgres
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionUsageMapperReadRollupStatement, bound: buildSessionUsageMapperReadRollup(d, usageTotalsParams("w", "s", "")),
+		wantID: "SessionUsageMapper.ReadRollup", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID"},
+		wantSQLFragments:  []string{"r.session_uuid=s.uuid", "s.workspace_uuid=$1", "s.external_id=$2", "r.input_tokens IS NOT NULL", "oma_session_activity_metrics"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionUsageMapperSaveRollupStatement, bound: buildSessionUsageMapperSaveRollup(d, "w", "s", sessionUsageTotalsRow{}, 9),
+		wantID: "SessionUsageMapper.SaveRollup", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"row.ListCostMicroCents", "row.InputTokens", "row.OutputTokens", "row.CacheReadInputTokens", "row.CacheCreationInputTokens", "row.CacheWrite5mTokens", "row.CacheWrite1hTokens", "milliseconds", "workspaceUUID", "sessionUUID"},
+		wantSQLFragments:  []string{"model_request_ms=$8", "workspace_uuid=$9", "session_uuid=$10"},
+	})
+}

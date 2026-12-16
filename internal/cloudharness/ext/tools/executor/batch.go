@@ -76,18 +76,12 @@ func (e *Executor) executeParallelGroup(ctx context.Context, step *harness.ToolS
 		if prepared.settled {
 			continue
 		}
-		if ctx != nil {
-			select {
-			case sem <- struct{}{}:
-			case <-ctx.Done():
-				for j := i; j < len(calls); j++ {
-					slots[j].skipped = true
-				}
-				wg.Wait()
-				return e.collectGroupOutcomes(ctx, step, threadID, calls, slots)
+		if !acquireParallelSlot(ctx, sem) {
+			for j := i; j < len(calls); j++ {
+				slots[j].skipped = true
 			}
-		} else {
-			sem <- struct{}{}
+			wg.Wait()
+			return e.collectGroupOutcomes(ctx, step, threadID, calls, slots)
 		}
 		wg.Add(1)
 		go func(slotIndex int, exec harness.ToolExecution) {
@@ -100,6 +94,26 @@ func (e *Executor) executeParallelGroup(ctx context.Context, step *harness.ToolS
 	}
 	wg.Wait()
 	return e.collectGroupOutcomes(ctx, step, threadID, calls, slots)
+}
+
+func acquireParallelSlot(ctx context.Context, sem chan struct{}) bool {
+	if ctx == nil {
+		sem <- struct{}{}
+		return true
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case sem <- struct{}{}:
+		if ctx.Err() != nil {
+			<-sem
+			return false
+		}
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (e *Executor) collectGroupOutcomes(ctx context.Context, step *harness.ToolStep, threadID harness.ThreadID, calls []harness.ToolCall, slots []batchSlot) ([]tools.ExecutionOutcome, error) {

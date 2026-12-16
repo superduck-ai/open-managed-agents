@@ -121,6 +121,8 @@ goose migration `00131_sandbox_tool_calls.sql` 新建表 `sandbox_tool_calls`，
 
 ## 状态机
 
+Cloud Harness 中断时，同批并行工具的调用可以处于不同阶段。中断事务按每项持久关联的沙箱调用 UUID 执行停止转换，不能只取消当前工具。pending 与 dispatched 转 cancelled，running 转 cancel_requested，保留 finalizing 和已完成的结果。参见[审批与执行回归](cloud-harness-trace-conformance.md#p3-审批与工具执行)。
+
 所有转换在锁定 `sandbox_tool_calls` 行的事务内完成，规则集中在写入路径。
 
 ```mermaid
@@ -158,7 +160,7 @@ stateDiagram-v2
 | 领取 | 请求沙箱必须是该 Code Session 当前 `running` 的沙箱记录；按 `code_session_uuid` 选择 `pending` 行，`FOR UPDATE SKIP LOCKED`，按 `id` 顺序；写入 `sandbox_uuid`、`attempt+1`、`lease_expires_at` 并返回 `attempt` |
 | reject | 仅接受 `dispatched`、`sandbox_uuid` 与 `attempt` 都等于当前值的请求；回到 `pending` 并清空 `sandbox_uuid`。旧代次或已离开 `dispatched` 的重试返回成功但不改变状态 |
 | started / heartbeat | 必须匹配当前 `sandbox_uuid` 与 `attempt`；started 只在 `dispatched` 且领取租约未到期时把调用推进为 `running`，是唯一的提交点；领取租约已到期时调用退回 `pending`，迟到的 started 返回冲突；重复上报幂等；续约 `lease_expires_at`；响应携带当前停止请求 |
-| 结果 | 必须匹配当前 `sandbox_uuid` 与 `attempt`，状态为 `dispatched`、`running` 或 `cancel_requested`；结果状态只描述发生了什么（`succeeded`、`failed`、`interrupted`），`interrupted` 必须带原因，按下表映射，不依赖服务端此刻是否已进入 `cancel_requested`；成功结果且登记了 `finalizer` 时进入 `finalizing`，否则写终态；进入 `finalizing` 或终态后重复上报相同的 SHA-256 与字节数返回成功，不同结果拒绝；状态为 `lost` 时写入 `late_result` 并返回已终态 |
+| 结果 | 必须匹配当前 `sandbox_uuid` 与 `attempt`，状态为 `dispatched`、`running` 或 `cancel_requested`；结果状态只描述发生了什么（`succeeded`、`failed`、`interrupted`），`interrupted` 必须带原因，按下表映射，不依赖服务端此刻是否已进入 `cancel_requested`；成功结果且登记了 `finalizer` 时进入 `finalizing`，否则写终态；进入 `finalizing` 或终态后重复上报相同的 SHA-256 与字节数返回成功，不同结果拒绝；状态为 `lost` 时仅首份结果写入 `late_result`，重传规则见下文 |
 | 结果后处理 | 见 [扩展点](#扩展点)；用户取消对 `finalizing` 不生效 |
 | 用户取消 | `pending` 与 `dispatched` 直接 `cancelled`；`running` 写 `cancel_requested`、`cancel_reason=user`、`stop_grace_until`；终态幂等返回终态 |
 | deadline | `pending` 与 `dispatched` 的排队期限到期写 `expired`，此后不可领取；`running` 的执行期限到期写 `cancel_requested`、`cancel_reason=deadline`、`stop_grace_until`，不直接写 `failed` |
@@ -405,7 +407,9 @@ shutdown 不能写入现有的“Brain worker shut down; its outcome is unknown�
 - 小工具多一次 PostgreSQL 写入和一次唤醒，需与现有直连路径做延迟基线对比。若敏感，可在领取响应中合并下发，减少一次往返。
 - 每个活跃沙箱持有一个长轮询连接，需评估 HTTP 连接数与 Core NATS 订阅数；订阅仅在长轮询期间存在。
 - 本地 ledger 随沙箱替换丢失，进行中的调用只能 `lost`，与现有语义一致。
-- `lost` 之后到达的实际结果只写入 `late_result` 供审计，不改变已交付给 DSH 的终态。
+- `lost` 后同一 sandbox、attempt 的首份实际结果只写入 `late_result`，不改变已交付给 DSH 的终态。相互竞争的上报通过现有调用行锁串行化。内联 JSON 按解析后重新编码的内容比较，忽略对象键顺序和空白。对象结果按 SHA-256 与字节数比较，重复上传不替换原对象键。不同结果返回 `ErrToolCallConflict`，原审计记录保持不变。
+- 进入终态或 finalizing 后，`oauth_wait`、`oauth_resume` 与未知事件返回冲突。重复的 reject、heartbeat、started、inspect 保持原有幂等语义。只有 succeeded、failed 和 interrupted 能报告实际结果。
+- 使用隔离 PostgreSQL 执行 `just model-traces-execution`，覆盖[工具重放](cloud-harness-trace-conformance.md#p2-toolexecution-重放)、迟到 OAuth 和并发对象上报。对象回归只验证元数据及引用，未连接真实对象存储。
 
 ## 验收
 

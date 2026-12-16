@@ -1,0 +1,25 @@
+version,round,backlog,hot_sessions,rounds,p50_us,p95_us,p99_us,rows_per_s,fresh_ms,fresh_first_scan,list_ms,lock_ms,filtered,shared_hits,index
+largebase,1,10000,1,100,6300,9103,11228,749.04,4.947,Bitmap Heap Scan,0.097,0.042,0,14,harness_token_recovery_due
+largebase,1,10000,2,100,11659,14448,16120,753.42,7.631,Bitmap Heap Scan,0.104,0.871,5000,4885,harness_token_recovery_due
+largebase,1,100000,1,100,5195,7786,12881,891.04,352.067,Seq Scan,0.098,0.045,0,15,harness_token_recovery_due
+largebase,1,100000,2,100,21818,25448,26860,408.8,967.747,Bitmap Heap Scan,0.106,9.424,50000,48687,harness_token_recovery_due
+largefinal,1,10000,1,100,5514,8214,8749,860.29,0.141,Index Scan using harness_token_recovery_order,0.116,0.041,0,14,harness_token_recovery_order
+largefinal,1,10000,2,100,8909,11697,12768,971.57,0.147,Index Scan using harness_token_recovery_order,0.104,0.055,0,15,harness_token_recovery_order
+largefinal,1,100000,1,100,5822,9113,9696,789.47,0.173,Index Scan using harness_token_recovery_order,0.128,0.042,0,14,harness_token_recovery_order
+largefinal,1,100000,2,100,11232,15043,19334,776.36,0.15,Index Scan using harness_token_recovery_order,0.11,0.08,0,15,harness_token_recovery_order
+largefinal,2,10000,1,100,4988,6284,7225,978.0,0.144,Index Scan using harness_token_recovery_order,0.092,0.038,0,14,harness_token_recovery_order
+largefinal,2,10000,2,100,14679,18632,20233,625.65,0.218,Index Scan using harness_token_recovery_order,0.137,0.07,0,15,harness_token_recovery_order
+largefinal,2,100000,1,100,6791,9227,10662,720.25,0.186,Index Scan using harness_token_recovery_order,0.17,0.048,0,15,harness_token_recovery_order
+largefinal,2,100000,2,100,9083,18131,20334,812.59,0.182,Index Scan using harness_token_recovery_order,0.14,0.042,0,15,harness_token_recovery_order
+largebase,2,10000,1,100,4993,6253,8596,974.22,5.14,Bitmap Heap Scan,0.099,0.04,0,14,harness_token_recovery_due
+largebase,2,10000,2,100,13681,19743,20492,639.4,7.567,Bitmap Heap Scan,0.113,0.938,5000,4886,harness_token_recovery_due
+largebase,2,100000,1,100,7293,9028,10644,683.37,708.092,Bitmap Heap Scan,0.093,0.072,0,14,harness_token_recovery_due
+largebase,2,100000,2,100,19010,25181,26867,454.33,804.662,Bitmap Heap Scan,0.095,8.475,50000,48772,harness_token_recovery_due
+largebase,3,10000,1,100,5809,11683,16876,783.16,5.911,Bitmap Heap Scan,0.124,0.045,0,14,harness_token_recovery_due
+largebase,3,10000,2,100,9243,14049,25131,883.15,9.726,Bitmap Heap Scan,0.315,3.547,5000,4884,harness_token_recovery_due
+largebase,3,100000,1,100,5406,7281,10324,877.96,363.414,Seq Scan,0.093,0.043,0,15,harness_token_recovery_due
+largebase,3,100000,2,100,23089,27277,29000,387.8,853.017,Bitmap Heap Scan,0.118,9.455,50000,48697,harness_token_recovery_due
+largefinal,3,10000,1,100,5448,7118,7712,883.24,0.143,Index Scan using harness_token_recovery_order,0.081,0.038,0,15,harness_token_recovery_order
+largefinal,3,10000,2,100,9806,13507,15021,856.58,0.155,Index Scan using harness_token_recovery_order,0.103,0.042,0,14,harness_token_recovery_order
+largefinal,3,100000,1,100,4451,5388,5591,1107.23,0.146,Index Scan using harness_token_recovery_order,0.081,0.034,0,15,harness_token_recovery_order
+largefinal,3,100000,2,100,8257,11262,13262,1037.78,0.185,Index Scan using harness_token_recovery_order,0.114,0.029,0,15,harness_token_recovery_order

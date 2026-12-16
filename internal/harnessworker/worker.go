@@ -28,16 +28,20 @@ import (
 )
 
 const (
-	leaseDuration                 = 75 * time.Second
-	heartbeatPeriod               = 10 * time.Second
-	settleTimeout                 = 5 * time.Second
-	retryDelay                    = 5 * time.Second
-	DefaultLLMRetryInlineMaxDelay = 5 * time.Second
+	DefaultMaxConcurrentDeliveries  = 64
+	TurnLeaseDuration               = 30 * time.Second
+	leaseDuration                   = TurnLeaseDuration
+	heartbeatPeriod                 = 5 * time.Second
+	settleTimeout                   = 5 * time.Second
+	retryDelay                      = 2 * time.Second
+	DefaultLLMRetryInlineMaxDelay   = 5 * time.Second
+	defaultThreadPrefixCacheEntries = 1024
 )
 
 var errNeedsRedelivery = errors.New("harness turn needs redelivery")
 
 type Worker struct {
+	deliverySlots          chan struct{}
 	database               *db.DB
 	objects                storage.ObjectStore
 	eventPayloads          *eventpayload.Store
@@ -62,10 +66,12 @@ type Worker struct {
 	clock                  func() time.Time
 	agentSpans             *agentspans.Sink
 	primaryThreads         *sync.Map
+	threadPrefixes         *threadPrefixCache
 }
 
 func New(database *db.DB, queue *Queue, logger *slog.Logger) *Worker {
 	worker := &Worker{
+		deliverySlots:  make(chan struct{}, DefaultMaxConcurrentDeliveries),
 		database:       database,
 		eventPayloads:  eventpayload.New(database, nil),
 		queue:          queue,
@@ -73,6 +79,7 @@ func New(database *db.DB, queue *Queue, logger *slog.Logger) *Worker {
 		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
 		fileImageCache: attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes),
 		primaryThreads: &sync.Map{},
+		threadPrefixes: newThreadPrefixCache(defaultThreadPrefixCacheEntries),
 	}
 	if pipeline, rt, err := worker.buildStepPipeline(); err == nil {
 		worker.pipeline = pipeline
@@ -224,11 +231,19 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 		w.logger.WarnContext(ctx, "harness control subscription failed", "session_uuid", ref.SessionUUID, "turn_id", ref.UUID, "error", watchErr)
 	}
 	defer watcher.close()
-	claim, err := w.database.ClaimHarnessTurn(ctx, ref, work, auth.HashAPIKey(token), time.Now().Add(leaseDuration))
+	tokenHash := auth.HashAPIKey(token)
+	claim, err := w.database.ClaimHarnessTurn(ctx, ref, work, tokenHash, time.Now().Add(leaseDuration))
 	if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState) {
 		return nil, message.DoubleAck(ctx)
 	}
 	if err != nil {
+		retry, releaseErr := w.shutdownClaim(ctx, loop != nil, input, work, claim, tokenHash, err)
+		if releaseErr != nil {
+			return nil, redeliver(message, err, releaseErr)
+		}
+		if retry {
+			return nil, handoffModel(message, err)
+		}
 		return nil, redeliver(message, err)
 	}
 	if claim.Superseded {
@@ -262,7 +277,7 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 		cancel()
 		heartbeatErr = <-done
 	}
-	return w.settle(ctx, claim, message, watcher.cancelled(), errors.Join(runErr, heartbeatErr))
+	return w.settle(ctx, claim, message, workResult{serving: loop != nil, controlled: watcher.cancelled(), runErr: runErr, heartbeatErr: heartbeatErr})
 }
 
 func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, lease db.HarnessTurnLease, message jetstream.Msg, done chan<- error) {
@@ -287,11 +302,32 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, lease
 	}
 }
 
-func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, cancelledByControl bool, runErr error) (*db.HarnessTask, error) {
+func (r workResult) canReleaseTurn(err error) bool {
+	return !r.controlled && !errors.Is(err, db.ErrWorkerEpochMismatch)
+}
+
+func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, result workResult) (*db.HarnessTask, error) {
+	shutdown := result.shutdownModel(ctx, claim)
+	runErr := errors.Join(result.runErr, result.heartbeatErr)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 	lease := claim.Lease
-	task, state, err := w.database.HarnessTurnTask(ctx, lease.Ref)
+	release := func(ctx context.Context) error {
+		return w.database.ReleaseHarnessTurn(ctx, lease)
+	}
+	prepare := func(ctx context.Context) (db.HarnessTask, string, error) {
+		task, state, err := w.database.HarnessTurnTask(ctx, lease.Ref)
+		if shutdown && err == nil && state == "running" && task == claim.Task {
+			err = release(ctx)
+		}
+		return task, state, err
+	}
+	task, state, err := prepare(ctx)
+	if shutdown && retryShutdownRelease(ctx, err) {
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+		defer cancel()
+		task, state, err = prepare(ctx)
+	}
 	if err != nil {
 		return nil, redeliver(message, runErr, err)
 	}
@@ -306,7 +342,7 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 	if task.UUID != claim.Task.UUID {
 		return &task, nil
 	}
-	if state == "running" {
+	if state == "running" && !shutdown {
 		if errors.Is(runErr, db.ErrSessionBudgetReached) {
 			parked, parkErr := w.database.ParkHarnessBudget(ctx, lease)
 			if parkErr == nil {
@@ -318,19 +354,28 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 			runErr = errors.Join(runErr, parkErr)
 		}
 		if errors.Is(runErr, cloudharness.ErrStepRejected) {
-			if acked, settleErr := w.settleRejectedRunning(ctx, claim, message, runErr); acked {
+			if handled, settleErr := w.settleRejectedRunning(ctx, claim, message, runErr); handled {
 				return nil, settleErr
 			} else if settleErr != nil {
 				runErr = errors.Join(runErr, settleErr)
 			}
 		}
-		if !cancelledByControl {
-			err = w.database.ReleaseHarnessTurn(ctx, lease)
+		if result.canReleaseTurn(runErr) {
+			err = release(ctx)
 		}
 	}
 	var deferred *llmretry.DeferredRetryError
 	if errors.As(runErr, &deferred) && deferred.Delay > 0 {
 		return nil, redeliverWithDelay(message, deferred.Delay, runErr, err)
+	}
+	if shutdown && task == claim.Task && (state == "pending" || state == "running") {
+		released, checkErr := w.database.HarnessModelReleased(ctx, lease, claim.Task)
+		if checkErr != nil {
+			return nil, redeliver(message, runErr, checkErr)
+		}
+		if released {
+			return nil, handoffModel(message, runErr)
+		}
 	}
 	return nil, redeliver(message, runErr, err)
 }
@@ -342,7 +387,7 @@ func (w *Worker) settleRejectedRunning(ctx context.Context, claim db.HarnessTurn
 		return true, w.acknowledge(ctx, message, claim.Lease.Ref, "completed")
 	}
 	if errors.Is(rejectErr, db.ErrWorkerEpochMismatch) {
-		return true, w.acknowledge(ctx, message, claim.Lease.Ref, db.HarnessInterrupted)
+		return true, errors.Join(errNeedsRedelivery, rejectErr)
 	}
 	return false, rejectErr
 }
@@ -378,7 +423,7 @@ func (w *Worker) emitCompletedCompactionTurnSpan(ctx context.Context, claim db.H
 
 func terminal(state string) bool {
 	return state == "completed" || state == "failed" || state == db.HarnessWaitingChoice ||
-		state == db.HarnessWaitingTool || state == db.HarnessWaitingSubagent || state == db.HarnessInterrupted
+		state == db.HarnessWaitingTool || state == db.HarnessWaitingSubagent || state == db.HarnessWaitingBudget || state == db.HarnessInterrupted
 }
 
 func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) error {

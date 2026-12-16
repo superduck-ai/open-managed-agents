@@ -366,6 +366,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 	}()
 
 	threadID := cloudharness.ThreadID(req.claim.Lease.Ref.EffectiveThreadUUID())
+	w.recordThreadPrefix(threadID, req.prompt.System, req.tools)
 	var stream *workerModelStream
 	var facts codesessions.HarnessModelFacts
 	attempted, commitAttempted, committed := false, false, false
@@ -412,13 +413,18 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			}
 			watcher.setCapture(stream.interruptedPreview)
 			defer watcher.setCapture(nil)
+			w.recordThreadPrefix(threadID, modelReq.Prompt.System, req.tools)
 			result, attemptFacts, attemptErr := w.executeModelAttempt(attemptCtx, req.claim.Lease.Ref, direct, req.config, modelReq.Prompt, req.tools, modelReq.History, stream)
+			if direct.admissionErr != nil {
+				return cloudharness.ModelAttemptResult{AdmissionDenied: true}, direct.admissionErr
+			}
 			facts = attemptFacts
 			if attemptErr != nil {
 				w.emitModelAttemptSpan(attemptCtx, req, modelReq.Prompt, stepInjected, attemptIndex, attemptFacts, result, attemptErr)
 				return cloudharness.ModelAttemptResult{
-					ErrorType: cmp.Or(attemptFacts.ErrorType, string(llm.CodeOf(attemptErr))),
-					Streamed:  stream.emitted,
+					ErrorType:          cmp.Or(attemptFacts.ErrorType, string(llm.CodeOf(attemptErr))),
+					RequiresSettlement: requiresAttemptSettlement(attemptFacts),
+					Streamed:           stream.emitted,
 				}, attemptErr
 			}
 			result.Message = stream.assistantMessage(result.Message)
@@ -495,32 +501,12 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		},
 	})
 
+	if direct != nil && direct.admissionErr != nil {
+		return cloudharness.AssistantMessage{}, false, direct.admissionFailure(ctx)
+	}
 	var finishErr error
 	if !commitAttempted && attempted && direct.opened() && ctx.Err() == nil {
-		if facts.ErrorType == "" {
-			facts.ErrorType = "invalid_response"
-		}
-		var deferred *llmretry.DeferredRetryError
-		if errors.As(stepErr, &deferred) {
-			finishErr = direct.finish(ctx, codesessions.HarnessModelFinal{
-				Facts: facts,
-				DeferredRetry: &db.HarnessLLMRetryState{
-					TurnUUID:   req.claim.Lease.Ref.UUID,
-					TaskUUID:   req.claim.Task.UUID,
-					StepNumber: req.claim.StepNumber,
-					Provider:   deferred.State.Provider,
-					PolicyKey:  deferred.State.PolicyKey,
-					RetryID:    deferred.State.RetryID,
-					Retry:      deferred.State.Retry,
-				},
-			})
-		} else {
-			finishErr = direct.finish(ctx, codesessions.HarnessModelFinal{
-				Facts:           facts,
-				TerminalError:   true,
-				PublicErrorType: publicSessionErrorType(stepErr),
-			})
-		}
+		finishErr = direct.finishFailedAttempt(ctx, req.claim, facts, stepErr)
 	}
 	if err := errors.Join(stepErr, finishErr); err != nil {
 		if committed {
@@ -529,6 +515,32 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		return cloudharness.AssistantMessage{}, false, fmt.Errorf("harness model stream: %w", err)
 	}
 	return outcome.Completed.Message, committed, nil
+}
+
+func (r *directModelRun) finishFailedAttempt(ctx context.Context, claim db.HarnessTurnClaim, facts codesessions.HarnessModelFacts, stepErr error) error {
+	if facts.ErrorType == "" {
+		facts.ErrorType = "invalid_response"
+	}
+	var deferred *llmretry.DeferredRetryError
+	if errors.As(stepErr, &deferred) {
+		return r.finish(ctx, codesessions.HarnessModelFinal{
+			Facts: facts,
+			DeferredRetry: &db.HarnessLLMRetryState{
+				TurnUUID:   claim.Lease.Ref.UUID,
+				TaskUUID:   claim.Task.UUID,
+				StepNumber: claim.StepNumber,
+				Provider:   deferred.State.Provider,
+				PolicyKey:  deferred.State.PolicyKey,
+				RetryID:    deferred.State.RetryID,
+				Retry:      deferred.State.Retry,
+			},
+		})
+	}
+	return r.finish(ctx, codesessions.HarnessModelFinal{
+		Facts:           facts,
+		TerminalError:   true,
+		PublicErrorType: publicSessionErrorType(stepErr),
+	})
 }
 
 func publicSessionErrorType(err error) string {
@@ -591,6 +603,7 @@ func (w *Worker) executeModelAttempt(
 		return cloudharness.ModelCompleted{}, codesessions.HarnessModelFacts{}, err
 	}
 	callReq := w.buildCallRequest(config, prompt, tools, direct.client, "", true)
+	callReq.ThreadID = ref.EffectiveThreadUUID()
 	callReq.History = outboundHistory
 	callReq.Callbacks = llm.StreamCallbacks{
 		OnTextDelta: func(id, text string) error {
@@ -630,6 +643,10 @@ func (w *Worker) executeModelAttempt(
 		return cloudharness.ModelCompleted{}, facts, fmt.Errorf("model gateway reported %s", facts.ErrorType)
 	}
 	return result, facts, nil
+}
+
+func requiresAttemptSettlement(facts codesessions.HarnessModelFacts) bool {
+	return usageFromModelFacts(facts.Usage) != nil || facts.Usage.CacheCreation != nil
 }
 
 func effectiveUsage(facts codesessions.ModelRequestUsage, stream *cloudharness.Usage) *cloudharness.Usage {

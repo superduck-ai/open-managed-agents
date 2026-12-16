@@ -615,10 +615,10 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 		verifyRepairedJSONLExactHit(t, diskDir, sessionUUID, threadID, store, want)
 	})
 
-	t.Run("crlf_line_endings_with_corrupt_middle_crc", func(t *testing.T) {
+	t.Run("crlf_line_endings_with_corrupt_middle_record", func(t *testing.T) {
 		diskDir, sessionUUID, threadID, store, want, path := seedJSONLTestFixture(t, 6, 0)
 		lines := readJSONLLines(t, path)
-		lines[4] = strings.Replace(lines[4], `"crc":`, `"crc":9`, 1)
+		lines[4] = strings.Replace(lines[4], `"raw":`, `"raw":{corrupt`, 1)
 		if err := os.WriteFile(path, []byte(strings.Join(lines, "\r\n")+"\r\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -629,7 +629,7 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(got.Messages, want) {
-			t.Fatalf("CRLF bad-CRC recovery mismatch: %+v vs %+v", got.Messages, want)
+			t.Fatalf("CRLF corrupt-record recovery mismatch: %+v vs %+v", got.Messages, want)
 		}
 		if store.rangeCalls != 1 || store.lastRangeStart == nil || *store.lastRangeStart != 3 {
 			t.Fatalf("expected CRLF truncation right after seq=3: calls=%d start=%v", store.rangeCalls, store.lastRangeStart)

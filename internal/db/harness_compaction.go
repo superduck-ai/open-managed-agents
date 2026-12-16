@@ -286,3 +286,22 @@ func harnessCompactedThreadExternalID(ctx context.Context, executor yourbatis.Ex
 	}
 	return primary.ExternalID, nil
 }
+
+func saveHarnessStepSummary(ctx context.Context, executor yourbatis.Executor, key harnessThreadKey, summary HarnessStepSummary, events []SessionEvent) error {
+	if !summary.validFor(key, events) {
+		return ErrInvalidState
+	}
+	mapper := NewHarnessConversationMapper(executor)
+	thread, err := mapper.LockThread(ctx, key)
+	if err != nil {
+		return mapNoRows(err)
+	}
+	if summary.UpToSeq > thread.MessageCount {
+		return ErrInvalidState
+	}
+	return mapper.SaveSummary(ctx, key, summary.Summary, summary.UpToSeq)
+}
+
+func (s HarnessStepSummary) validFor(key harnessThreadKey, events []SessionEvent) bool {
+	return key.UUID != "" && string(s.ThreadID) == key.UUID && s.Summary != "" && s.UpToSeq > 0 && len(events) == 1 && events[0].EventType == "agent.thread_context_compacted"
+}

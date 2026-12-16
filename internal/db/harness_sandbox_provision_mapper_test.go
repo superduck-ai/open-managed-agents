@@ -65,7 +65,7 @@ func TestHarnessSandboxProvisionMapperBindings(t *testing.T) {
 		wantID:            "HarnessSandboxProvisionMapper.RenewLease",
 		wantKind:          yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"leaseExpiresAt", "provisionUUID", "generation", "attempt", "workerUUID"},
-		wantSQLFragments:  []string{"SET lease_expires_at = $1", "p.deadline_at > NOW()", "EXISTS ("},
+		wantSQLFragments:  []string{"SET lease_expires_at = $1", "p.deadline_at > NOW()", "p.lease_expires_at > clock_timestamp()", "EXISTS ("},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         harnessSandboxProvisionMapperReleaseWaitingToolsForGenerationStatement,
@@ -123,7 +123,7 @@ func TestHarnessSandboxProvisionMapperBindings(t *testing.T) {
 		bound:             buildEnvironmentSandboxMapperMarkRunningIfCreating(yourbatis.DialectPostgres, "ws-1", "sbx-1", "e2b-1"),
 		wantID:            "EnvironmentSandboxMapper.MarkRunningIfCreating",
 		wantKind:          yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"providerSandboxID", "workspaceUUID", "sandboxUUID"},
-		wantSQLFragments:  []string{"SET state = 'running'", "state = 'creating'"},
+		wantArgumentNames: []string{"workspaceUUID", "sandboxUUID", "providerSandboxID"},
+		wantSQLFragments:  []string{"SET state = 'running'", "state = 'creating'", "provider_sandbox_id = $3"},
 	})
 }

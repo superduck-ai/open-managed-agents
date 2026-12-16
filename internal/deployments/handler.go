@@ -214,18 +214,50 @@ type deploymentOutcomeEvaluation struct {
 	UpdatedAt     string `json:"updated_at"`
 }
 
+type deploymentSubagentReference struct {
+	ID   string `json:"id"`
+	Type string `json:"type"`
+}
+
 type deploymentAgentSnapshot struct {
 	Multiagent *struct {
-		Agents []struct {
-			ID   string `json:"id"`
-			Type string `json:"type"`
-		} `json:"agents"`
+		Agents    []deploymentSubagentReference `json:"agents"`
+		Subagents *struct {
+			PredefinedAgents []deploymentSubagentReference `json:"predefined_agents"`
+		} `json:"subagents"`
 	} `json:"multiagent"`
 	Skills []struct {
 		ID      string `json:"skill_id"`
 		Type    string `json:"type"`
 		Version string `json:"version"`
 	} `json:"skills"`
+}
+
+func (s deploymentAgentSnapshot) referencedSubagentIDs() []string {
+	if s.Multiagent == nil {
+		return nil
+	}
+	var refs []deploymentSubagentReference
+	refs = append(refs, s.Multiagent.Agents...)
+	if s.Multiagent.Subagents != nil {
+		refs = append(refs, s.Multiagent.Subagents.PredefinedAgents...)
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(refs))
+	ids := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		if ref.Type == "self" || ref.ID == "" {
+			continue
+		}
+		if _, dup := seen[ref.ID]; dup {
+			continue
+		}
+		seen[ref.ID] = struct{}{}
+		ids = append(ids, ref.ID)
+	}
+	return ids
 }
 
 func NewHandler(database *db.DB, deploymentStore *Store, secretService *secrets.Service, billingCalculator *billing.Calculator, logger *slog.Logger) *Handler {
@@ -731,20 +763,15 @@ func validateRunDependencies(ctx context.Context, database *db.DB, workspaceUUID
 	if err := json.Unmarshal(deployment.AgentSnapshot, &snapshot); err != nil {
 		return nil, runError("unknown_error", "Stored agent snapshot is invalid"), nil
 	}
-	if snapshot.Multiagent != nil {
-		for _, reference := range snapshot.Multiagent.Agents {
-			if reference.Type == "self" {
-				continue
-			}
-			subagent, err := database.GetAgent(ctx, workspaceUUID, reference.ID)
-			if err != nil {
-				failure, err := classifyReferenceFailure("agent", err, false)
-				return nil, failure, err
-			}
-			if subagent.ArchivedAt != nil {
-				failure, err := classifyReferenceFailure("agent", nil, true)
-				return nil, failure, err
-			}
+	for _, subagentID := range snapshot.referencedSubagentIDs() {
+		subagent, err := database.GetAgent(ctx, workspaceUUID, subagentID)
+		if err != nil {
+			failure, err := classifyReferenceFailure("agent", err, false)
+			return nil, failure, err
+		}
+		if subagent.ArchivedAt != nil {
+			failure, err := classifyReferenceFailure("agent", nil, true)
+			return nil, failure, err
 		}
 	}
 	for _, skill := range snapshot.Skills {

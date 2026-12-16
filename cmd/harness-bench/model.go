@@ -1,0 +1,344 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/superduck-ai/open-managed-agents/cmd/harness-bench/probe"
+)
+
+type plan struct {
+	CrashLoad bool     `json:"-"`
+	Traffic   bool     `json:"-"`
+	ID        string   `json:"ID"`
+	Fault     string   `json:"Fault"`
+	Turns     int      `json:"Turns"`
+	Inputs    []string `json:"Inputs"`
+	Expected  []string `json:"Expected"`
+}
+
+func task(id, fault string, turns int) plan {
+	p := plan{ID: id, Fault: fault, Turns: turns}
+	for i := 1; i <= turns; i++ {
+		p.Inputs = append(p.Inputs, fmt.Sprintf("BENCH-%s-%d", id, i))
+		digest := sha256.Sum256([]byte(strings.Join(p.Inputs, "/")))
+		p.Expected = append(p.Expected, fmt.Sprintf("OK-%x", digest[:8]))
+	}
+	return p
+}
+
+type block struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type message struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+var marker = regexp.MustCompile(`BENCH-([a-f0-9]+)-([1-4])|OK-[a-f0-9]{16}`)
+
+func derive(messages []message) (string, string, error) {
+	var id, history, answer string
+	turns := 0
+	want := "user"
+	for _, m := range messages {
+		var parts []block
+		if err := json.Unmarshal(m.Content, &parts); err != nil {
+			var text string
+			if err = json.Unmarshal(m.Content, &text); err != nil {
+				return "", "", err
+			}
+			parts = []block{{Text: text}}
+		}
+		for _, part := range parts {
+			if m.Role == "assistant" && (part.Text != answer || answer == "") {
+				return id, "", errors.New("unexpected assistant content")
+			}
+			for _, match := range marker.FindAllStringSubmatch(part.Text, -1) {
+				if m.Role != want {
+					return id, "", errors.New("role order mismatch")
+				}
+				if want == "assistant" {
+					if match[0] != answer {
+						return id, "", errors.New("previous reply mismatch")
+					}
+					want = "user"
+					continue
+				}
+				if turns == 0 {
+					id = match[1]
+				} else {
+					history += "/"
+				}
+				turns++
+				if match[0] != fmt.Sprintf("BENCH-%s-%d", id, turns) {
+					return id, "", errors.New("out of order input")
+				}
+				history += match[0]
+				answer = fmt.Sprintf("OK-%.8x", sha256.Sum256([]byte(history)))
+				want = "assistant"
+			}
+		}
+	}
+	if want != "assistant" || id == "" {
+		return id, "", errors.New("missing user input")
+	}
+	return id, answer, nil
+}
+
+type trial struct {
+	compact      *compactProof
+	compactSaved atomic.Int32
+	rollbackArms atomic.Int32
+	settlement   *settlementProof
+	resumed      atomic.Int32
+	batchProof   *batchProof
+	sandbox      *sandboxProof
+	toolLoss     *toolLossProof
+	timeline
+	plan
+	events       chan probe.Event
+	queued       chan struct{}
+	gate         chan struct{}
+	release      func()
+	started      time.Time
+	attempts     atomic.Int32
+	allowed      atomic.Bool
+	redeliveries int
+	arrivals     chan lookupRequest
+	parallel     *parallelProof
+	canaries     []int64
+	replacements []replacement
+	crashes      []crashStep
+	fenceGate    chan struct{}
+	infra        *infraProof
+	partition    *partitionProof
+}
+
+func newTrial(p plan) *trial {
+	t := &trial{plan: p, events: make(chan probe.Event, 128), queued: make(chan struct{}), gate: make(chan struct{}), started: time.Now()}
+	if slices.Contains(partitionCases, p.Fault) {
+		t.fenceGate = make(chan struct{})
+	}
+	if p.Fault == "F10" {
+		t.arrivals = make(chan lookupRequest, 2)
+	}
+	t.release = sync.OnceFunc(func() { close(t.gate) })
+	return t
+}
+
+type simulator struct {
+	active  sync.Map
+	log     *ledger
+	effects effectStore
+	kvCache kvCacheTracker
+}
+
+func (t *trial) barrier(ctx context.Context) bool {
+	select {
+	case <-t.gate:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-time.After(190 * time.Second):
+		return false
+	}
+}
+
+func (s *simulator) receiveProbe(w http.ResponseWriter, r *http.Request) {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
+	var e probe.Event
+	if dec.Decode(&e) != nil {
+		w.WriteHeader(400)
+		return
+	}
+	if v, ok := s.active.Load(e.Lease.Ref.SessionUUID); ok {
+		t := v.(*trial)
+		s.log.add("observations", t.ID, e)
+		t.observe(e)
+		if t.dropReply(e.Point) {
+			w.WriteHeader(http.StatusAccepted)
+		}
+		if (t.Fault == "graceful" || t.Fault == "rolling") && e.Point == "released" {
+			t.release()
+		}
+		if !t.Traffic || e.Point == "model-commit" || t.infra != nil && outageCompletion(e) {
+			t.events <- e
+		}
+		if e.Point == "model-commit" && t.Fault == hookGap || e.Point == "compact-saved" && t.Fault == compactCommit && t.compactSaved.Load() == int32(t.rounds()) {
+			<-r.Context().Done()
+			return
+		}
+		if e.Point == "F07" && t.Fault == "F11-completed" || e.Point == t.Fault || e.Point == "claim" && t.Fault == "F03" {
+			t.barrier(r.Context())
+		}
+	}
+}
+
+func (s *simulator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/sandboxes/bench-") {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"sandboxID":%q,"envdURL":"http://127.0.0.1:1"}`, strings.Split(r.URL.Path, "/")[2])
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/fence/") {
+		s.fenceRequest(w, r)
+		return
+	}
+	if r.URL.Path == "/mcp" {
+		s.mcp(w, r)
+		return
+	}
+	if r.URL.Path == "/probe" {
+		s.receiveProbe(w, r)
+		return
+	}
+	rawBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+	if err != nil {
+		w.WriteHeader(400)
+		return
+	}
+	var req struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+		Messages []message `json:"messages"`
+	}
+	if json.Unmarshal(rawBody, &req) != nil {
+		w.WriteHeader(400)
+		return
+	}
+	matchedTrial := s.modelTrial(req.Messages)
+	if matchedTrial != nil {
+		s.kvCache.record(matchedTrial.ID, rawBody)
+	}
+	if matchedTrial != nil {
+		if matchedTrial.compactCase() {
+			s.compactModel(w, r, matchedTrial, req.Messages)
+			return
+		}
+		if s.longModel(w, r, matchedTrial, req.Messages) {
+			return
+		}
+		if matchedTrial.isSandbox() {
+			s.sandboxModel(w, matchedTrial, req.Messages)
+			return
+		}
+		if isTool(matchedTrial.Fault) {
+			found := slices.ContainsFunc(req.Tools, func(tool struct {
+				Name string `json:"name"`
+			}) bool {
+				return tool.Name == matchedTrial.remoteTool()
+			})
+			s.toolModel(w, matchedTrial, req.Messages, found)
+			return
+		}
+		if s.modelFault(w, r, matchedTrial, req.Messages) {
+			return
+		}
+	}
+	id, answer, err := derive(req.Messages)
+	if matchedTrial != nil && matchedTrial.Fault == "F11" {
+		id, answer, err = interruptedReply(matchedTrial.plan, req.Messages)
+	}
+	if matchedTrial == nil && id != "" {
+		s.kvCache.record(id, rawBody)
+	}
+	v, ok := s.active.Load(id)
+	if err != nil || !ok {
+		s.log.fail(fmt.Errorf("invalid model history %q: %v", id, err))
+		w.WriteHeader(400)
+		return
+	}
+	t := v.(*trial)
+	if t.settlement != nil {
+		n := t.attempts.Add(1)
+		if n > 4 {
+			s.log.fail(fmt.Errorf("settlement model request limit exceeded for %s", id))
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		s.log.add("observations", id, fmt.Sprintf("model-request-%d", n))
+	} else if slices.Contains(lossCases, t.Fault) {
+		t.attempts.Add(1)
+	}
+	s.log.add("observations", id, answer)
+	s.sendAnswer(w, r, t, id, answer)
+}
+
+func (s *simulator) sendAnswer(w http.ResponseWriter, r *http.Request, t *trial, id, answer string) {
+	first := len(t.Expected) > 0 && answer == t.Expected[0]
+	if first && t.Fault == "F04" {
+		t.events <- probe.Event{Point: "F04"}
+		if !t.barrier(r.Context()) {
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	send := func(kind, fields string) {
+		fmt.Fprintf(w, "event: %s\ndata: {\"type\":%q,%s}\n\n", kind, kind, fields)
+		w.(http.Flusher).Flush()
+	}
+	if t.settlement != nil {
+		id = fmt.Sprintf("%s_%d", id, t.attempts.Load())
+	}
+	send("message_start", `"message":{"id":"msg_`+id+`","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":10,"output_tokens":0}}`)
+	send("content_block_start", `"index":0,"content_block":{"type":"text","text":""}`)
+	delta := func(text string) {
+		send("content_block_delta", `"index":0,"delta":{"type":"text_delta","text":"`+text+`"}`)
+	}
+	delta(answer[:7])
+	if t.Traffic {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(loadModelDelay):
+		}
+	}
+	if strings.HasPrefix(t.Fault, "failback") {
+		if answer == t.Expected[3] {
+			t.events <- probe.Event{Point: "load"}
+			if !t.barrier(r.Context()) {
+				return
+			}
+		}
+	} else if first && !t.compactCase() && !strings.HasPrefix(t.Fault, "F12") && t.Fault != "F06" && t.Fault != "F11-completed" {
+		if !t.Traffic {
+			t.events <- probe.Event{Point: "partial"}
+		}
+		if t.Fault == "F07" {
+			select {
+			case <-t.queued:
+			case <-r.Context().Done():
+				return
+			case <-t.gate:
+				return
+			}
+		} else if !t.barrier(r.Context()) {
+			return
+		}
+	}
+	delta(answer[7:])
+	send("content_block_stop", `"index":0`)
+	send("message_delta", `"delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}`)
+	if t.Fault == "F06" {
+		t.events <- probe.Event{Point: "F06"}
+		if !t.barrier(r.Context()) {
+			return
+		}
+	}
+	send("message_stop", `"stop_sequence":null`)
+}

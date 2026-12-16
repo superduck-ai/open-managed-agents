@@ -82,6 +82,9 @@ func TestCloudHarnessDependsOnlyOnStdlib(t *testing.T) {
 			if dir == "ext/persistence/jsonl" && isAllowedJSONLPersistenceImport(importPath) {
 				continue
 			}
+			if isTestFile && isAllowedTestImport(importPath) {
+				continue
+			}
 			t.Errorf("%s imports disallowed non-stdlib package %q", path, importPath)
 		}
 		return nil
@@ -89,6 +92,10 @@ func TestCloudHarnessDependsOnlyOnStdlib(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func isAllowedTestImport(importPath string) bool {
+	return importPath == "pgregory.net/rapid"
 }
 
 func isAllowedFantasySDKImport(importPath string) bool {

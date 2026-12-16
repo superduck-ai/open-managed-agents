@@ -97,9 +97,6 @@ func decodeToolEvent(data []byte) (toolEventEnvelope, error) {
 }
 
 func (q *Queue) PublishToolEvent(ctx context.Context, event db.HarnessToolEvent) error {
-	if q == nil || q.js == nil {
-		return nil
-	}
 	occurredAt := event.OccurredAt.UTC()
 	if occurredAt.IsZero() {
 		occurredAt = time.Now().UTC()
@@ -130,7 +127,7 @@ func (q *Queue) PublishToolEvent(ctx context.Context, event db.HarnessToolEvent)
 		return err
 	}
 	subject := toolEventSubject(envelope.SessionUUID, envelope.ThreadUUID, envelope.CallUUID, envelope.Kind)
-	return publishWithDedup(ctx, q.js, subject, payload, toolEventMessageID(envelope.CallUUID, envelope.Kind))
+	return q.publishWithDedup(ctx, ToolEventsStreamName, subject, payload, toolEventMessageID(envelope.CallUUID, envelope.Kind))
 }
 
 func (q *Queue) ConsumeToolEvents(ctx context.Context, logger *slog.Logger, handle func(context.Context, db.HarnessToolEvent) codesessions.HarnessToolEventDecision) {

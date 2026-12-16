@@ -102,6 +102,7 @@ const (
 )
 
 type ModelErrorRequest struct {
+	RequiresSettlement       bool
 	ThreadID                 ThreadID
 	Provider                 string
 	ModelID                  string

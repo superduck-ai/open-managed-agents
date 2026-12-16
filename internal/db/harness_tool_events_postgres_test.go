@@ -4,13 +4,117 @@ package db
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/testutil/harnesstrace"
 )
+
+func parkedMixedTools(t *testing.T) (*DB, HarnessTurnRef, []HarnessTool) {
+	t.Helper()
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	calls := []harness.ToolCall{
+		{ID: "toolu_a", Name: "Read", Arguments: `{"file_path":"a"}`},
+		{ID: "toolu_b", Name: "web_search", Arguments: `{"query":"topic"}`},
+		{ID: "toolu_c", Name: "Read", Arguments: `{"file_path":"c"}`},
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
+		UserText: "mixed", Message: harness.AssistantMessage{Calls: calls}, Pending: harness.ToolWork{Calls: calls},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tools, err := store.ListHarnessTools(ctx, ref)
+	if err != nil || len(tools) != 3 {
+		t.Fatalf("tools = %+v, %v", tools, err)
+	}
+	task, _, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
+		InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind,
+	}, "mixed", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ParkHarnessTool(ctx, claim.Lease, task.ToolUUID); err != nil {
+		t.Fatal(err)
+	}
+	return store, ref, tools
+}
+func TestMixedToolEventDuringPendingWakePostgres(t *testing.T) {
+	ctx := t.Context()
+	store, ref, tools := parkedMixedTools(t)
+	event := HarnessToolEvent{
+		OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID,
+		SessionUUID: ref.SessionUUID, ThreadUUID: ref.ThreadUUID, ToolUUID: tools[2].UUID,
+	}
+	before, err := store.InspectHarnessToolEvent(ctx, event)
+	if err != nil || before.Status != HarnessToolEventReady {
+		t.Fatalf("C before A = %+v, %v", before, err)
+	}
+	settle := func(toolUUID, text string) HarnessToolEventSettlement {
+		t.Helper()
+		got, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, toolUUID, sessioncontract.HarnessToolResult{Text: text}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	first := settle(tools[0].UUID, "first")
+	if first.Status != HarnessToolEventSettled || first.Wake == nil {
+		t.Fatalf("A should wake B: %+v", first)
+	}
+	after, err := store.InspectHarnessToolEvent(ctx, event)
+	if err != nil || after.Status != HarnessToolEventReady || after.Wake != nil {
+		t.Errorf("C after A = %+v, %v, want ready", after, err)
+	}
+	if last := settle(before.Tool.UUID, "last"); last.Status != HarnessToolEventSettled || last.Wake != nil {
+		t.Fatalf("C should settle without replacing B wake: %+v", last)
+	}
+	if replay := settle(tools[0].UUID, "duplicate"); replay.Status != HarnessToolEventNeedsWake || replay.Wake == nil || *replay.Wake != *first.Wake {
+		t.Fatalf("A replay should reuse B wake: %+v", replay)
+	}
+	if err := store.MarkHarnessInputPublished(ctx, *first.Wake); err != nil {
+		t.Fatal(err)
+	}
+	if replay := settle(tools[2].UUID, "duplicate"); replay.Status != HarnessToolEventIgnored {
+		t.Fatalf("C replay after publish = %+v", replay)
+	}
+	tools, err = store.ListHarnessTools(ctx, ref)
+	if err != nil || len(tools) != 3 || tools[0].Result == nil || *tools[0].Result != "first" ||
+		tools[1].Result != nil || tools[2].Result == nil || *tools[2].Result != "last" {
+		t.Fatalf("stored results = %+v, %v", tools, err)
+	}
+	resume := ref
+	resume.UUID = first.Wake.InputUUID
+	next, found, err := store.HarnessResumeWork(ctx, resume, HarnessToolResult)
+	if err != nil || !found || next.ToolUUID != tools[1].UUID || next.Kind != HarnessToolTask {
+		t.Fatalf("expected B on original wake, got %+v, %v", next, err)
+	}
+	inline, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
+		InputUUID: resume.UUID, TaskUUID: next.UUID, ToolUUID: next.ToolUUID, Kind: next.Kind,
+	}, "inline", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, inline.Lease, next.UUID, sessioncontract.HarnessToolResult{Text: "inline"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if next, state, err := store.HarnessTurnTask(ctx, ref); err != nil || state != "pending" || next.Kind != HarnessModelTask {
+		t.Fatalf("expected model after B, got %+v, %s, %v", next, state, err)
+	}
+}
 
 func TestResolveHarnessToolEventScopePostgres(t *testing.T) {
 	ctx, database, store, claim := newHarnessControlTurn(t)
@@ -95,14 +199,25 @@ func TestSettleWaitingHarnessToolTransitionsAndIdempotencyPostgres(t *testing.T)
 	if err != nil || settlement.Status != HarnessToolEventSettled || settlement.Wake == nil || len(settlement.Events) != 1 {
 		t.Fatalf("settlement = (%+v, %v)", settlement, err)
 	}
-	wantWake := HarnessWake{Turn: ref, InputUUID: task.ToolUUID, Kind: HarnessToolResult}
-	if *settlement.Wake != wantWake {
-		t.Fatalf("wake = %+v, want %+v", *settlement.Wake, wantWake)
+	if settlement.Wake.Turn != ref || settlement.Wake.Kind != HarnessToolResult || settlement.Wake.InputUUID == "" || settlement.Wake.InputUUID == task.ToolUUID {
+		t.Fatalf("wake = %+v, want fresh tool_result wake distinct from tool %q", *settlement.Wake, task.ToolUUID)
 	}
+	wantWake := *settlement.Wake
 
 	needsWake, err := store.InspectHarnessToolEvent(ctx, event)
 	if err != nil || needsWake.Status != HarnessToolEventNeedsWake || needsWake.Wake == nil || *needsWake.Wake != wantWake {
 		t.Fatalf("post-commit inspection = (%+v, %v), want needs_wake", needsWake, err)
+	}
+	stale := wantWake
+	stale.InputUUID = uuid.NewString()
+	if err := store.MarkHarnessInputPublished(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		ready, err := store.ListReadyHarnessInputs(ctx, 64)
+		if err != nil || !slices.Contains(ready, wantWake) {
+			t.Fatalf("wake missing on outbox rescan: %v, %v", ready, err)
+		}
 	}
 	if err := store.MarkHarnessInputPublished(ctx, wantWake); err != nil {
 		t.Fatal(err)
@@ -113,13 +228,13 @@ func TestSettleWaitingHarnessToolTransitionsAndIdempotencyPostgres(t *testing.T)
 	}
 
 	resumeRef := ref
-	resumeRef.UUID = task.ToolUUID
+	resumeRef.UUID = wantWake.InputUUID
 	resumeTask, found, err := store.HarnessResumeWork(ctx, resumeRef, HarnessToolResult)
 	if err != nil || !found || resumeTask.Kind != HarnessModelTask || resumeTask.ToolUUID != task.ToolUUID {
 		t.Fatalf("resume work after event settlement = (%+v, %t, %v), want model task", resumeTask, found, err)
 	}
 	resumed, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
-		InputUUID: task.ToolUUID, TaskUUID: resumeTask.UUID, ToolUUID: resumeTask.ToolUUID, Kind: resumeTask.Kind,
+		InputUUID: wantWake.InputUUID, TaskUUID: resumeTask.UUID, ToolUUID: resumeTask.ToolUUID, Kind: resumeTask.Kind,
 	}, "ev-model-hash", time.Now().Add(time.Minute))
 	if err != nil || resumed.Task.Kind != HarnessModelTask {
 		t.Fatalf("claim model continuation = (%+v, %v)", resumed, err)
@@ -130,8 +245,8 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 	t.Run("fans in parallel async tools without premature wake", func(t *testing.T) {
 		ctx, _, store, initial := newHarnessControlTurn(t)
 		ref := initial.Lease.Ref
-		firstCall := harness.ToolCall{ID: "toolu_1", Name: "Bash", Arguments: `{"command":"echo 1"}`}
-		secondCall := harness.ToolCall{ID: "toolu_2", Name: "Bash", Arguments: `{"command":"echo 2"}`}
+		firstCall := harness.ToolCall{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/1"}`}
+		secondCall := harness.ToolCall{ID: "toolu_2", Name: "Read", Arguments: `{"file_path":"/tmp/2"}`}
 		if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -144,6 +259,9 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		tools, err := store.ListHarnessTools(ctx, ref)
 		if err != nil || len(tools) != 2 {
 			t.Fatalf("tools = (%+v, %v)", tools, err)
+		}
+		if tools[0].DispatchState != HarnessToolDispatchQueued || tools[1].DispatchState != HarnessToolDispatchQueued {
+			t.Fatalf("both parallel tools must be queued: %+v", tools)
 		}
 		task, _, err := store.HarnessTurnTask(ctx, ref)
 		if err != nil {
@@ -253,4 +371,303 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 			t.Fatalf("next task = (%+v, %q, %v), want compaction pending", nextTask, state, err)
 		}
 	})
+}
+
+type wakeObservation struct {
+	Inspected []string `json:"inspected"`
+	Stored    []string `json:"stored"`
+	Acked     []string `json:"acked"`
+	Phase     string   `json:"phase"`
+	Pending   string   `json:"pending"`
+	Published []string `json:"published"`
+	Retries   int      `json:"retries"`
+}
+
+type wakeReplay struct {
+	t                *testing.T
+	store            *DB
+	ref              HarnessTurnRef
+	tools            []HarnessTool
+	checks           map[string]string
+	wakes            map[string]HarnessWake
+	acked, published []string
+	retries          int
+}
+
+func TestHarnessTraceToolWake(t *testing.T) {
+	RunHarnessTraces(t, "toolWake", func(t *testing.T, source, data []byte) error {
+		r := wakeReplay{t: t, checks: map[string]string{}, wakes: map[string]HarnessWake{}, acked: []string{}, published: []string{}, retries: 1}
+		return harnesstrace.Replay("toolWake", source, data, r.apply, r.observe)
+	})
+}
+
+func (r *wakeReplay) publish(w HarnessWake) error {
+	name, err := r.wakeName(w)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(r.published, name) {
+		return nil
+	}
+	if err := r.store.MarkHarnessInputPublished(r.t.Context(), w); err != nil {
+		return err
+	}
+	r.published = append(r.published, name)
+	return nil
+}
+
+func (r *wakeReplay) wakeName(w HarnessWake) (string, error) {
+	for id, known := range r.wakes {
+		if known == w {
+			if id == "A" {
+				return "wakeB", nil
+			}
+			return "wakeModel", nil
+		}
+	}
+	return "", fmt.Errorf("unknown wake identity")
+}
+
+func (r *wakeReplay) apply(c harnesstrace.Command) error {
+	ctx := r.t.Context()
+	switch c.Op {
+	case "init":
+		r.store, r.ref, r.tools = parkedMixedTools(r.t)
+	case "publish":
+		ready, err := r.store.ListReadyHarnessInputs(ctx, 16)
+		if err != nil || len(ready) != 1 {
+			return fmt.Errorf("pending wakes=%d: %v", len(ready), err)
+		}
+		return r.publish(ready[0])
+	case "runB", "resumeModel":
+		return r.resume(c.Op)
+	default:
+		if len(c.Args) != 1 || c.Args[0] != "A" && c.Args[0] != "C" {
+			return fmt.Errorf("bad tool identity")
+		}
+		return r.event(c.Op, c.Args[0])
+	}
+	return nil
+}
+
+func (r *wakeReplay) event(op, id string) error {
+	ctx := r.t.Context()
+	ref := r.ref
+	tool := r.tools[0].UUID
+	if id == "C" {
+		tool = r.tools[2].UUID
+	}
+	switch op {
+	case "inspect", "replay":
+		got, err := r.store.InspectHarnessToolEvent(ctx, HarnessToolEvent{OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID, SessionUUID: ref.SessionUUID, ThreadUUID: ref.ThreadUUID, ToolUUID: tool})
+		if err != nil {
+			return err
+		}
+		if op == "inspect" {
+			if got.Status != HarnessToolEventReady || got.Tool.UUID != tool || got.Wake != nil {
+				return fmt.Errorf("expected ready for %s, got %s", id, got.Status)
+			}
+			r.checks[id] = got.Tool.UUID
+			return nil
+		}
+		if got.Status == HarnessToolEventNeedsWake && got.Wake != nil {
+			if err := r.publish(*got.Wake); err != nil {
+				return err
+			}
+		} else if got.Status != HarnessToolEventIgnored {
+			return fmt.Errorf("unexpected replay %s", got.Status)
+		}
+	case "settle":
+		got, err := r.store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, r.checks[id], sessioncontract.HarnessToolResult{Text: id}, nil)
+		if err != nil || got.Status != HarnessToolEventSettled {
+			return fmt.Errorf("expected settled for %s, got %s: %v", id, got.Status, err)
+		}
+		if got.Wake != nil {
+			r.wakes[id] = *got.Wake
+		}
+		return nil
+	case "confirm":
+		if w, ok := r.wakes[id]; ok {
+			if err := r.publish(w); err != nil {
+				return err
+			}
+		}
+	case "retry":
+		delete(r.checks, id)
+		r.retries--
+		return nil
+	default:
+		return fmt.Errorf("unknown tool event %s", op)
+	}
+	r.acked = append(r.acked, id)
+	slices.Sort(r.acked)
+	return nil
+}
+
+func (r *wakeReplay) resume(op string) error {
+	ctx := r.t.Context()
+	resume := r.ref
+	resume.UUID = r.wakes["A"].InputUUID
+	if op == "resumeModel" {
+		resume.UUID = r.wakes["C"].InputUUID
+	}
+	task, found, err := r.store.HarnessResumeWork(ctx, resume, HarnessToolResult)
+	if err != nil || !found {
+		return fmt.Errorf("cannot resume: %v", err)
+	}
+	if op == "resumeModel" && task.Kind != HarnessModelTask || op == "runB" && task.ToolUUID != r.tools[1].UUID {
+		return fmt.Errorf("wrong resume task")
+	}
+	claim, err := r.store.ClaimHarnessTurn(ctx, r.ref, HarnessTurnDelivery{InputUUID: resume.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "inline", time.Now().Add(time.Minute))
+	if err != nil || op == "resumeModel" {
+		return err
+	}
+	if _, err = r.store.FinishHarnessTool(ctx, harnessControlSessionID, claim.Lease, task.UUID, sessioncontract.HarnessToolResult{Text: "B"}, nil); err != nil {
+		return err
+	}
+	next, state, err := r.store.HarnessTurnTask(ctx, r.ref)
+	if err != nil || state != "pending" || next.ToolUUID != r.tools[2].UUID {
+		return err
+	}
+	follow, err := r.store.ClaimHarnessTurn(ctx, r.ref, HarnessTurnDelivery{InputUUID: resume.UUID, TaskUUID: next.UUID, ToolUUID: next.ToolUUID, Kind: next.Kind}, "park", time.Now().Add(time.Minute))
+	if err != nil {
+		return err
+	}
+	return r.store.ParkHarnessTool(ctx, follow.Lease, next.ToolUUID)
+}
+
+func (r *wakeReplay) observe() (wakeObservation, error) {
+	ctx := r.t.Context()
+	s := wakeObservation{Inspected: []string{}, Stored: []string{}, Acked: r.acked, Published: r.published, Retries: r.retries}
+	tools, err := r.store.ListHarnessTools(ctx, r.ref)
+	if err != nil || len(tools) != 3 {
+		return s, fmt.Errorf("tools=%d: %v", len(tools), err)
+	}
+	for i, id := range []string{"A", "B", "C"} {
+		if tools[i].UUID != r.tools[i].UUID {
+			return s, fmt.Errorf("tool %s replaced", id)
+		}
+		if r.checks[id] != "" {
+			s.Inspected = append(s.Inspected, id)
+		}
+		if result := tools[i].Result; result != nil {
+			if *result != id {
+				return s, fmt.Errorf("wrong result for %s", id)
+			}
+			if id != "B" {
+				s.Stored = append(s.Stored, id)
+			}
+		}
+	}
+	task, state, err := r.store.HarnessTurnTask(ctx, r.ref)
+	if err != nil {
+		return s, err
+	}
+	switch {
+	case state == "waiting_tool" && task.ToolUUID == tools[0].UUID:
+		s.Phase = "waitingA"
+	case state == "waiting_tool" && task.ToolUUID == tools[2].UUID:
+		s.Phase = "waitingC"
+	case state == "pending" && task.Kind == HarnessToolTask && task.ToolUUID == tools[1].UUID:
+		s.Phase = "pendingB"
+	case state == "pending" && task.Kind == HarnessModelTask && r.wakes["C"].InputUUID != "":
+		s.Phase = "pendingModel"
+	case (state == "pending" || state == "running") && task.Kind == HarnessModelTask:
+		s.Phase = "model"
+	default:
+		return s, fmt.Errorf("unexpected task %s/%s", state, task.Kind)
+	}
+	ready, err := r.store.ListReadyHarnessInputs(ctx, 16)
+	if err != nil || len(ready) > 1 {
+		return s, fmt.Errorf("pending wakes=%d: %v", len(ready), err)
+	}
+	if len(ready) == 1 {
+		s.Pending, err = r.wakeName(ready[0])
+	}
+	return s, err
+}
+
+type OutboxFixture struct {
+	replay wakeReplay
+}
+
+func NewOutboxFixture(t *testing.T) *OutboxFixture {
+	store, ref, tools := parkedMixedTools(t)
+	return &OutboxFixture{replay: wakeReplay{t: t, store: store, ref: ref, tools: tools, checks: map[string]string{}, wakes: map[string]HarnessWake{}}}
+}
+
+func (f *OutboxFixture) Enqueue(id string) (HarnessWake, error) {
+	r := &f.replay
+	if err := r.event("inspect", id); err != nil {
+		return HarnessWake{}, err
+	}
+	if err := r.event("settle", id); err != nil {
+		return HarnessWake{}, err
+	}
+	wake, ok := r.wakes[id]
+	if !ok || wake.InputUUID == "" {
+		return HarnessWake{}, fmt.Errorf("no wake for %s", id)
+	}
+	return wake, nil
+}
+
+func (f *OutboxFixture) Pending() ([]HarnessWake, error) {
+	return f.replay.store.ListReadyHarnessInputs(f.replay.t.Context(), 16)
+}
+
+func (f *OutboxFixture) Mark(w HarnessWake) error {
+	return f.replay.store.MarkHarnessInputPublished(f.replay.t.Context(), w)
+}
+
+func (f *OutboxFixture) Commit(gen int) error {
+	if gen == 1 {
+		return f.replay.resume("runB")
+	}
+	return f.replay.resume("resumeModel")
+}
+
+func (f *OutboxFixture) Effects() (map[int]int, error) {
+	r := &f.replay
+	ctx := r.t.Context()
+	tools, err := r.store.ListHarnessTools(ctx, r.ref)
+	if err != nil || len(tools) != 3 {
+		return nil, fmt.Errorf("tool count %d: %v", len(tools), err)
+	}
+	task, state, err := r.store.HarnessTurnTask(ctx, r.ref)
+	if err != nil {
+		return nil, err
+	}
+	effects := map[int]int{1: 0, 2: 0}
+	if tools[1].Result != nil {
+		if *tools[1].Result != "B" {
+			return nil, fmt.Errorf("wrong B result")
+		}
+		effects[1] = 1
+	}
+	if state == "running" && task.Kind == HarnessModelTask {
+		effects[2] = 1
+	}
+	return effects, nil
+}
+
+func (f *OutboxFixture) CheckRedelivery(w HarnessWake, gen int) error {
+	r := &f.replay
+	ctx := r.t.Context()
+	ref := w.Turn
+	ref.UUID = w.InputUUID
+	task, found, err := r.store.HarnessResumeWork(ctx, ref, w.Kind)
+	if err != nil || !found {
+		return err
+	}
+	if gen == 1 && task.Kind == HarnessToolTask && task.ToolUUID == r.tools[1].UUID {
+		return fmt.Errorf("completed B still dispatchable")
+	}
+	if gen == 2 {
+		claim, err := r.store.ClaimHarnessTurn(ctx, r.ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, Kind: task.Kind, ToolUUID: task.ToolUUID}, "duplicate", time.Now().Add(time.Minute))
+		var conflict *HarnessClaimConflict
+		if !errors.As(err, &conflict) || conflict.RemainingLease <= 0 || claim.Lease.Epoch != 0 {
+			return fmt.Errorf("duplicate model claim did not encounter the current lease: %v", err)
+		}
+	}
+	return nil
 }

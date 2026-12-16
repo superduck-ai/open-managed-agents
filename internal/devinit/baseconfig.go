@@ -21,7 +21,11 @@ func loadBaseConfig(repoRoot string) (config.Config, error) {
 	if err != nil {
 		return config.Config{}, err
 	}
-	return loadBaseConfigWithImages(repoRoot, images)
+	webSearch, err := loadWebSearchConfig()
+	if err != nil {
+		return config.Config{}, err
+	}
+	return loadBaseConfigWithShared(repoRoot, images, webSearch)
 }
 
 func loadConfigAtPath(configPath string) (config.Config, error) {
@@ -40,6 +44,10 @@ func loadConfigAtPath(configPath string) (config.Config, error) {
 }
 
 func loadBaseConfigWithImages(repoRoot string, images imagesConfig) (config.Config, error) {
+	return loadBaseConfigWithShared(repoRoot, images, config.WebToolsConfig{})
+}
+
+func loadBaseConfigWithShared(repoRoot string, images imagesConfig, webSearch config.WebToolsConfig) (config.Config, error) {
 	configPath := baseConfigPath(repoRoot)
 	if _, err := os.Stat(configPath); err != nil {
 		return config.Config{}, fmt.Errorf("base config %s is required: %w", configPath, err)
@@ -49,6 +57,7 @@ func loadBaseConfigWithImages(repoRoot string, images imagesConfig) (config.Conf
 		return config.Config{}, err
 	}
 	base.E2B.Template = images.sandboxTemplate(base.E2B.Template)
+	base.WebTools = mergeWebToolsConfig(base.WebTools, webSearch)
 	return base, nil
 }
 

@@ -40,9 +40,10 @@ func (r HarnessTurnRef) normalized() HarnessTurnRef {
 }
 
 type HarnessTurnLease struct {
-	Ref             HarnessTurnRef
-	CodeSessionUUID string
-	Epoch           int64
+	LedgerAttemptUUID string `json:"-"`
+	Ref               HarnessTurnRef
+	CodeSessionUUID   string
+	Epoch             int64
 }
 
 func (l HarnessTurnLease) normalized() HarnessTurnLease {
@@ -98,9 +99,17 @@ const (
 	HarnessModelDeferRetry
 	HarnessModelTerminalError
 	HarnessModelRejected
+	HarnessModelRetryBlocked
 )
 
+type HarnessStepSummary struct {
+	ThreadID harness.ThreadID
+	Summary  string
+	UpToSeq  int64
+}
+
 type HarnessModelCompletion struct {
+	StepSummary         *HarnessStepSummary
 	Message             harness.AssistantMessage
 	Pending             harness.Work
 	UserText            string
@@ -153,22 +162,68 @@ func (d *DB) HarnessTurnState(ctx context.Context, ref HarnessTurnRef) (string, 
 	return turn.State, err
 }
 
+type HarnessClaimConflict struct {
+	Reason         string
+	RemainingLease time.Duration
+}
+
+func (e *HarnessClaimConflict) Error() string { return ErrWorkerEpochMismatch.Error() }
+func (e *HarnessClaimConflict) Unwrap() error { return ErrWorkerEpochMismatch }
+
+func (r harnessTurnRow) grantConflict() error {
+	if r.ModelLeaseMS <= 0 {
+		return &HarnessClaimConflict{Reason: "lease_grant_rejected"}
+	}
+	return &HarnessClaimConflict{Reason: "model_lease_held", RemainingLease: time.Duration(max(r.ModelLeaseMS, r.TurnLeaseMS)) * time.Millisecond}
+}
+
+func (r harnessTurnRow) claimConflict() error {
+	if r.State != "running" || r.TurnLeaseMS <= 0 {
+		return &HarnessClaimConflict{Reason: "turn_claim_rejected"}
+	}
+	return &HarnessClaimConflict{Reason: "turn_lease_held", RemainingLease: time.Duration(r.TurnLeaseMS) * time.Millisecond}
+}
+
+type HarnessClaimFailure struct {
+	Phase string
+	Cause error
+}
+
+func (e *HarnessClaimFailure) Error() string { return e.Cause.Error() }
+func (e *HarnessClaimFailure) Unwrap() error { return e.Cause }
+
+func (e *HarnessClaimFailure) BeforeCommit() bool {
+	return e.Phase == "lookup" || e.Phase == "begin" || e.Phase == "transaction"
+}
+
+func claimFailure(ctx context.Context, phase string, err error) error {
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	return &HarnessClaimFailure{Phase: phase, Cause: err}
+}
+
 func (d *DB) ClaimHarnessTurn(ctx context.Context, ref HarnessTurnRef, delivery HarnessTurnDelivery, tokenHash string, leaseUntil time.Time) (HarnessTurnClaim, error) {
 	ref = ref.normalized()
 	session, found, err := d.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
 	if err != nil {
-		return HarnessTurnClaim{}, err
+		return HarnessTurnClaim{}, claimFailure(ctx, "lookup", err)
 	}
 	if !found {
 		return HarnessTurnClaim{}, ErrNotFound
 	}
 	var claim HarnessTurnClaim
+	phase := "begin"
 	err = d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		phase = "transaction"
 		var txErr error
 		claim, txErr = claimHarnessTurnTx(ctx, executor, ref, delivery, session.ExternalID, tokenHash, leaseUntil)
+		if txErr == nil {
+			phase = "commit"
+		}
 		return txErr
 	})
-	return claim, err
+	return claim, claimFailure(ctx, phase, err)
 }
 
 func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, delivery HarnessTurnDelivery, sessionID, tokenHash string, leaseUntil time.Time) (HarnessTurnClaim, error) {
@@ -203,7 +258,7 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	ref = task.Ref
 	code, err := NewCodeSessionMapper(executor).FindLatestBySessionExternalID(ctx, ref.WorkspaceUUID, sessionID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return HarnessTurnClaim{}, ErrWorkerEpochMismatch
+		return HarnessTurnClaim{}, &HarnessClaimConflict{Reason: "code_session_missing"}
 	}
 	if err != nil {
 		return HarnessTurnClaim{}, err
@@ -212,7 +267,7 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		Ref: ref, CodeSessionUUID: code.UUID, TokenHash: tokenHash, LeaseUntil: leaseUntil,
 	})
 	if errors.Is(err, sql.ErrNoRows) {
-		return HarnessTurnClaim{}, ErrWorkerEpochMismatch
+		return HarnessTurnClaim{}, row.grantConflict()
 	}
 	if err != nil {
 		return HarnessTurnClaim{}, err
@@ -223,7 +278,10 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		return HarnessTurnClaim{}, err
 	}
 	count, err := mapper.Claim(ctx, harnessLeaseParams{Lease: lease, LeaseUntil: leaseUntil})
-	if err := requireHarnessLease(count, err); err != nil {
+	if err == nil && count != 1 {
+		return HarnessTurnClaim{}, row.claimConflict()
+	}
+	if err != nil {
 		return HarnessTurnClaim{}, err
 	}
 	convMapper := NewHarnessConversationMapper(executor)
@@ -298,7 +356,7 @@ func lockHarnessDelivery(ctx context.Context, mapper CloudHarnessMapper, turns H
 		return harnessTurnRow{}, err
 	}
 	if found && turn.State == harnessTurnQueued {
-		return harnessTurnRow{}, ErrWorkerEpochMismatch
+		return harnessTurnRow{}, &HarnessClaimConflict{Reason: "turn_queued"}
 	}
 	return harnessTurnRow{}, ErrNotFound
 }
@@ -309,15 +367,48 @@ func harnessSessionMatches(session Session, ref HarnessTurnRef) bool {
 }
 
 func (d *DB) RenewHarnessTurn(ctx context.Context, lease HarnessTurnLease, leaseUntil time.Time) error {
-	lease = lease.normalized()
-	params := harnessLeaseParams{Lease: lease, LeaseUntil: leaseUntil}
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewCloudHarnessMapper(executor)
-		if err := requireHarnessLease(mapper.RenewModelLease(ctx, params)); err != nil {
+		return renewHarnessTurnTx(ctx, executor, lease.normalized(), leaseUntil)
+	})
+}
+
+func renewHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, lease HarnessTurnLease, leaseUntil time.Time) error {
+	mapper := NewCloudHarnessMapper(executor)
+	if err := lockHarnessModelLease(ctx, mapper, lease); err != nil {
+		return err
+	}
+	return requireHarnessLease(mapper.RenewTurn(ctx, harnessLeaseParams{Lease: lease, LeaseUntil: leaseUntil}))
+}
+
+func (d *DB) HarnessModelReleased(ctx context.Context, lease HarnessTurnLease, task HarnessTask) (bool, error) {
+	lease = lease.normalized()
+	row, found, err := NewCloudHarnessMapper(d.mapperDB).LockCurrentTurn(ctx, lease.Ref)
+	if err != nil || !found {
+		return false, err
+	}
+	return row.UUID == lease.Ref.UUID && row.State == "pending" && row.WorkerEpoch == lease.Epoch && row.ModelLeaseMS == 0 && row.LLMRetryRaw == nil && !row.WakePending && row.task(lease.Ref) == task, nil
+}
+
+func (d *DB) AbandonUnstartedHarnessClaim(ctx context.Context, sessionID string, lease HarnessTurnLease, tokenHash string) (bool, error) {
+	if tokenHash == "" || lease.Epoch <= 0 {
+		return false, nil
+	}
+	var count int64
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		session, err := lockSessionForEvents(ctx, NewSessionMapper(executor), lease.Ref.WorkspaceUUID, sessionID)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		return requireHarnessLease(mapper.RenewTurn(ctx, params))
+		if !harnessSessionMatches(session, lease.Ref) {
+			return nil
+		}
+		count, err = NewCloudHarnessMapper(executor).AbandonUnstartedClaim(ctx, harnessAbandonParams{Lease: lease.normalized(), TokenHash: tokenHash})
+		return err
 	})
+	return err == nil && count == 1, err
 }
 
 func (d *DB) ReleaseHarnessTurn(ctx context.Context, lease HarnessTurnLease) error {
@@ -339,10 +430,7 @@ func (d *DB) SaveHarnessLLMRetry(ctx context.Context, lease HarnessTurnLease, st
 	}
 	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewCloudHarnessMapper(executor)
-		if _, err := mapper.LockModelLease(ctx, lease); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return ErrWorkerEpochMismatch
-			}
+		if err := lockHarnessModelLease(ctx, mapper, lease); err != nil {
 			return err
 		}
 		return requireHarnessLease(mapper.SaveLLMRetry(ctx, harnessLLMRetryParams{
@@ -352,6 +440,14 @@ func (d *DB) SaveHarnessLLMRetry(ctx context.Context, lease HarnessTurnLease, st
 	})
 }
 
+func lockHarnessModelLease(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease) error {
+	_, err := mapper.LockModelLease(ctx, lease)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrWorkerEpochMismatch
+	}
+	return err
+}
+
 func requireHarnessLease(count int64, err error) error {
 	if err == nil && count != 1 {
 		return ErrWorkerEpochMismatch
@@ -359,12 +455,40 @@ func requireHarnessLease(count int64, err error) error {
 	return err
 }
 
+var errRecoveredBudget = errors.New("recovered model usage reached budget")
+var errMoreRecovery = errors.New("recheck budget after recovery batch")
+
+func (d *DB) modelTransaction(ctx context.Context, key tokenSessionKey, run func(yourbatis.Executor) error) error {
+	for {
+		var decision error
+		err := d.tokenTransaction(ctx, key, func(tx yourbatis.Executor) error {
+			decision = run(tx)
+			if errors.Is(decision, errMoreRecovery) || errors.Is(decision, errRecoveredBudget) {
+				return nil
+			}
+			return decision
+		})
+		if err != nil {
+			return err
+		}
+		if errors.Is(decision, errRecoveredBudget) {
+			return ErrSessionBudgetReached
+		}
+		if !errors.Is(decision, errMoreRecovery) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+}
+
 func (d *DB) RecordHarnessModelEvents(ctx context.Context, lease HarnessTurnLease, codeSession CodeSession, phase HarnessModelPhase, events []SessionEvent, completion *HarnessModelCompletion) ([]SessionEvent, error) {
 	lease = lease.normalized()
 	var stored []SessionEvent
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+	err := d.modelTransaction(ctx, tokenSessionKey{WorkspaceUUID: lease.Ref.WorkspaceUUID, SessionID: codeSession.SessionExternalID}, func(tx yourbatis.Executor) error {
 		var txErr error
-		stored, txErr = recordHarnessEventsTx(ctx, executor, lease, codeSession, phase, events, completion, d.RuntimeUSDPerHour())
+		stored, txErr = recordHarnessEventsTx(ctx, tx, lease, codeSession, phase, events, completion, d.RuntimeUSDPerHour())
 		return txErr
 	})
 	if err != nil {
@@ -386,11 +510,27 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 			return nil, err
 		}
 	}
+	if lease.LedgerAttemptUUID != "" {
+		events = slices.Clone(events)
+		for i := range events {
+			if events[i].EventType == "span.model_request_end" {
+				events[i].ledgerAttemptUUID = lease.LedgerAttemptUUID
+			}
+		}
+	}
 	batch, err := insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)
 	if err != nil {
 		return nil, err
 	}
-	if phase == HarnessModelStart || phase == HarnessModelThinking {
+	if completion != nil && completion.StepSummary != nil {
+		if phase != HarnessModelThinking {
+			return nil, ErrInvalidState
+		}
+		if err := saveHarnessStepSummary(ctx, executor, row.historyKey(lease.Ref), *completion.StepSummary, batch.Events); err != nil {
+			return nil, err
+		}
+	}
+	if phase == HarnessModelStart || phase == HarnessModelThinking || phase == HarnessModelRetryBlocked {
 		return append(confirmed, batch.Events...), nil
 	}
 	if phase == HarnessModelDeferRetry {
@@ -426,20 +566,88 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 	return applyHarnessModelDecisionTx(ctx, executor, session, codeSession, lease, row, phase, batch.Events, completion, tools, decision, usdPerHour)
 }
 
+func (d *DB) CheckHarnessModelRetry(ctx context.Context, lease HarnessTurnLease, codeSession CodeSession) error {
+	lease = lease.normalized()
+	return d.modelTransaction(ctx, tokenSessionKey{WorkspaceUUID: lease.Ref.WorkspaceUUID, SessionID: codeSession.SessionExternalID}, func(tx yourbatis.Executor) error {
+		session, err := lockHarnessModelSession(ctx, tx, lease, codeSession, true)
+		if err != nil {
+			return err
+		}
+		budgetErr := recoverAndCheckBudget(ctx, tx, session)
+		if budgetErr != nil && !errors.Is(budgetErr, ErrSessionBudgetReached) && !errors.Is(budgetErr, errRecoveredBudget) && !errors.Is(budgetErr, errMoreRecovery) {
+			return budgetErr
+		}
+		if _, err = NewCloudHarnessMapper(tx).LockModelRetry(ctx, lease); errors.Is(err, sql.ErrNoRows) {
+			return ErrWorkerEpochMismatch
+		} else if err != nil {
+			return err
+		}
+		return budgetErr
+	})
+}
+
+func recoverAndCheckBudget(ctx context.Context, tx yourbatis.Executor, session Session) error {
+	if len(session.Budget) == 0 || session.BudgetReachedAt != nil {
+		return checkHarnessModelBudget(ctx, tx, session)
+	}
+	pending, err := NewHarnessLLMMapper(tx).LockCosts(ctx, session.WorkspaceUUID, session.UUID)
+	if err != nil {
+		return err
+	}
+	if pending.Count != 1 && pending.Amount != "" {
+		safe, err := pending.fitsBudget(ctx, tx, session)
+		if err != nil || safe {
+			return err
+		}
+		if pending.Count == 0 {
+			return ErrSessionBudgetReached
+		}
+	}
+	count, err := recoverHarnessUsageTx(ctx, tx, session, tokenRecoveryBatch)
+	if err != nil {
+		return err
+	}
+	err = checkHarnessModelBudget(ctx, tx, session)
+	if count > 0 && errors.Is(err, ErrSessionBudgetReached) {
+		return errRecoveredBudget
+	}
+	if err == nil && count == tokenRecoveryBatch {
+		return errMoreRecovery
+	}
+	return err
+}
+
+func lockHarnessModelSession(ctx context.Context, executor yourbatis.Executor, lease HarnessTurnLease, codeSession CodeSession, tokenOnly bool) (Session, error) {
+	ref := lease.Ref
+	var session Session
+	var err error
+	if tokenOnly {
+		session, err = lockTokenSession(ctx, executor, ref.WorkspaceUUID, codeSession.SessionExternalID)
+	} else {
+		session, err = lockSessionForEvents(ctx, NewSessionMapper(executor), ref.WorkspaceUUID, codeSession.SessionExternalID)
+	}
+	if err != nil {
+		return Session{}, err
+	}
+	if !harnessSessionMatches(session, ref) || codeSession.UUID != lease.CodeSessionUUID {
+		return Session{}, ErrWorkerEpochMismatch
+	}
+	return session, nil
+}
+
 func lockHarnessEventRecordTx(ctx context.Context, executor yourbatis.Executor, lease HarnessTurnLease, codeSession CodeSession, phase HarnessModelPhase) (Session, harnessTurnRow, error) {
 	ref := lease.Ref
-	session, err := lockSessionForEvents(ctx, NewSessionMapper(executor), ref.WorkspaceUUID, codeSession.SessionExternalID)
+	session, err := lockHarnessModelSession(ctx, executor, lease, codeSession, phase == HarnessModelStart || phase == HarnessModelDeferRetry)
 	if err != nil {
 		return Session{}, harnessTurnRow{}, err
 	}
-	if !harnessSessionMatches(session, ref) || codeSession.UUID != lease.CodeSessionUUID {
-		return Session{}, harnessTurnRow{}, ErrWorkerEpochMismatch
+	if phase == HarnessModelStart {
+		if err := recoverAndCheckBudget(ctx, executor, session); err != nil {
+			return Session{}, harnessTurnRow{}, err
+		}
 	}
 	mapper := NewCloudHarnessMapper(executor)
-	if _, err := mapper.LockModelLease(ctx, lease); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			err = ErrWorkerEpochMismatch
-		}
+	if err := lockHarnessModelLease(ctx, mapper, lease); err != nil {
 		return Session{}, harnessTurnRow{}, err
 	}
 	if phase == HarnessModelStart {
@@ -593,6 +801,14 @@ func confirmHarnessModelInputTx(ctx context.Context, executor yourbatis.Executor
 	return confirmHarnessInputTx(ctx, mapper, input, time.Now().UTC())
 }
 
+func finishHarnessModelTx(ctx context.Context, mapper CloudHarnessMapper, lease HarnessTurnLease, phase HarnessModelPhase, state string) error {
+	params := harnessFinishParams{Lease: lease, State: state, Rejected: phase == HarnessModelRejected}
+	if err := requireHarnessLease(mapper.Finish(ctx, params)); err != nil {
+		return err
+	}
+	return mapper.RevokeModelLease(ctx, lease)
+}
+
 func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, errorType string, stored []SessionEvent, decision harness.TurnDecision, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	mapper := NewCloudHarnessMapper(executor)
 	if phase == HarnessModelEnd && !hasStoredModelOutput(stored) {
@@ -603,11 +819,7 @@ func finishHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 			return nil, err
 		}
 	}
-	result := harnessFinishParams{Lease: lease, State: string(decision.NextPhase)}
-	if err := requireHarnessLease(mapper.Finish(ctx, result)); err != nil {
-		return nil, err
-	}
-	if err := mapper.RevokeModelLease(ctx, lease); err != nil {
+	if err := finishHarnessModelTx(ctx, mapper, lease, phase, string(decision.NextPhase)); err != nil {
 		return nil, err
 	}
 	if decision.StopReason == "" {
@@ -754,22 +966,16 @@ func (d *DB) ParkHarnessBudget(ctx context.Context, lease HarnessTurnLease) (boo
 			return txErr
 		}
 		mapper := NewCloudHarnessMapper(executor)
-		if locked.BudgetReachedAt == nil {
-			if _, txErr := mapper.ReleaseTurn(ctx, lease); txErr != nil {
-				return txErr
-			}
-			return mapper.RevokeModelLease(ctx, lease)
+		if err := lockHarnessModelLease(ctx, mapper, lease); err != nil {
+			return err
 		}
-		if txErr := requireHarnessLease(mapper.ParkBudget(ctx, lease)); txErr != nil {
+		parked = locked.BudgetReachedAt != nil
+		if txErr := requireHarnessLease(mapper.ParkBudget(ctx, lease, parked)); txErr != nil {
 			return txErr
 		}
-		if txErr := mapper.RevokeModelLease(ctx, lease); txErr != nil {
-			return txErr
-		}
-		parked = true
-		return nil
+		return mapper.RevokeModelLease(ctx, lease)
 	})
-	return parked, err
+	return parked && err == nil, err
 }
 
 func resumeHarnessBudgetTx(ctx context.Context, executor yourbatis.Executor, session Session) (bool, error) {

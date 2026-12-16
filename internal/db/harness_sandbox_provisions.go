@@ -83,9 +83,9 @@ type HarnessSandboxProvisionFailureResult struct {
 }
 
 type HarnessSandboxProvisionRecovery struct {
-	Outcome          HarnessSandboxProvisionFailureOutcome
-	Provision        HarnessSandboxProvision
-	StaleSandboxUUID string
+	Outcome         HarnessSandboxProvisionFailureOutcome
+	Provision       HarnessSandboxProvision
+	StaleProviderID string
 }
 
 type HarnessFailedWaitingSandboxTool struct {
@@ -422,6 +422,13 @@ func (d *DB) ClaimHarnessSandboxProvision(
 	return claim, err
 }
 
+func (r harnessSandboxProvisionRow) ownedBy(sessionUUID, codeSessionUUID string, generation int64, attempt int, workerUUID string) bool {
+	now := time.Now()
+	return r.SessionUUID == sessionUUID && r.CodeSessionUUID == codeSessionUUID && r.Generation == generation &&
+		r.Attempt == attempt && r.State == HarnessSandboxProvisionRunning && r.WorkerUUID != nil && *r.WorkerUUID == workerUUID &&
+		r.LeaseExpiresAt != nil && r.LeaseExpiresAt.After(now) && r.DeadlineAt.After(now)
+}
+
 func (d *DB) BindCreatingSandboxToProvision(
 	ctx context.Context,
 	provisionUUID string,
@@ -447,7 +454,7 @@ func (d *DB) BindCreatingSandboxToProvision(
 		if err != nil || !found {
 			return ErrInvalidState
 		}
-		if row.CodeSessionUUID != codeSessionUUID || row.State != HarnessSandboxProvisionRunning || row.Generation != generation || row.Attempt != attempt || row.WorkerUUID == nil || *row.WorkerUUID != workerUUID {
+		if !row.ownedBy(sessionUUID, codeSessionUUID, generation, attempt, workerUUID) {
 			return ErrInvalidState
 		}
 		sandboxMapper := NewEnvironmentSandboxMapper(executor)
@@ -529,8 +536,10 @@ func (d *DB) CompleteHarnessSandboxProvision(
 		if err != nil {
 			return err
 		}
-		if !found || row.CodeSessionUUID != codeSessionUUID || row.Generation != generation || row.Attempt != attempt ||
-			row.State != HarnessSandboxProvisionRunning || row.WorkerUUID == nil || *row.WorkerUUID != workerUUID {
+		if !found || !row.ownedBy(sessionUUID, codeSessionUUID, generation, attempt, workerUUID) {
+			return errProvisionCASConflict
+		}
+		if row.SandboxUUID == nil || *row.SandboxUUID != sandboxUUID || row.WorkspaceUUID != workspaceUUID {
 			return errProvisionCASConflict
 		}
 		sandboxRows, err := NewEnvironmentSandboxMapper(executor).MarkRunningIfCreating(ctx, workspaceUUID, sandboxUUID, providerSandboxID)
@@ -591,8 +600,7 @@ func (d *DB) CompleteHarnessSandboxProvisionAlreadyRunning(
 		if err != nil {
 			return err
 		}
-		if !found || row.CodeSessionUUID != codeSessionUUID || row.Generation != generation || row.Attempt != attempt ||
-			row.State != HarnessSandboxProvisionRunning || row.WorkerUUID == nil || *row.WorkerUUID != workerUUID {
+		if !found || !row.ownedBy(sessionUUID, codeSessionUUID, generation, attempt, workerUUID) {
 			return errProvisionCASConflict
 		}
 		provisionRows, err := provisionMapper.MarkReady(ctx, provisionUUID, generation, attempt, workerUUID)
@@ -640,8 +648,7 @@ func (d *DB) ScheduleHarnessSandboxProvisionRetryOrFail(
 			result = HarnessSandboxProvisionFailureResult{Outcome: HarnessSandboxProvisionOutcomeIgnored}
 			return err
 		}
-		if row.Generation != generation || row.Attempt != attempt || row.State != HarnessSandboxProvisionRunning ||
-			row.WorkerUUID == nil || *row.WorkerUUID != workerUUID {
+		if !row.ownedBy(sessionUUID, codeSessionUUID, generation, attempt, workerUUID) {
 			result = HarnessSandboxProvisionFailureResult{Outcome: HarnessSandboxProvisionOutcomeIgnored}
 			return nil
 		}
@@ -726,7 +733,7 @@ func (d *DB) RecoverExpiredHarnessSandboxProvisions(
 		if err != nil {
 			return recoveries, err
 		}
-		if recovery.Outcome != HarnessSandboxProvisionOutcomeIgnored {
+		if recovery.Outcome != HarnessSandboxProvisionOutcomeIgnored || recovery.StaleProviderID != "" {
 			recoveries = append(recoveries, recovery)
 		}
 	}
@@ -757,20 +764,28 @@ func (d *DB) recoverSingleExpiredSandboxProvision(
 			recovery = HarnessSandboxProvisionRecovery{Outcome: HarnessSandboxProvisionOutcomeIgnored}
 			return nil
 		}
-		staleSandboxUUID := ""
-		if row.SandboxUUID != nil {
-			staleSandboxUUID = *row.SandboxUUID
+		finish := func(outcome HarnessSandboxProvisionFailureOutcome) error {
+			recovery.Outcome = outcome
+			recovery.Provision = row.provision()
+			if row.SandboxUUID == nil {
+				return nil
+			}
+			sandboxes := NewEnvironmentSandboxMapper(executor)
+			sandbox, ok, err := sandboxes.FindByUUID(ctx, row.WorkspaceUUID, *row.SandboxUUID)
+			if err != nil || !ok || sandbox.State != "creating" || !matchesProvisionSandbox(sandbox, row) {
+				return err
+			}
+			n, err := sandboxes.RetireCreatingByUUID(ctx, row.WorkspaceUUID, sandbox.UUID, leaseExpiredMessage, now)
+			if err == nil && n == 1 && sandbox.ProviderSandboxID != nil {
+				recovery.StaleProviderID = *sandbox.ProviderSandboxID
+			}
+			return err
 		}
 		if !active {
 			if _, err := mapper.CancelByUUID(ctx, row.UUID, row.Generation); err != nil {
 				return err
 			}
-			recovery = HarnessSandboxProvisionRecovery{
-				Outcome:          HarnessSandboxProvisionOutcomeIgnored,
-				Provision:        row.provision(),
-				StaleSandboxUUID: staleSandboxUUID,
-			}
-			return nil
+			return finish(HarnessSandboxProvisionOutcomeIgnored)
 		}
 		if row.Attempt+1 < row.MaxAttempts && now.Add(retryDelay+minRemainingBudget).Before(row.DeadlineAt) {
 			nextRetry := now.Add(retryDelay)
@@ -789,12 +804,7 @@ func (d *DB) recoverSingleExpiredSandboxProvision(
 			row.PublishedAt = nil
 			row.NextRetryAt = nextRetry
 			row.LastError = leaseExpiredMessage
-			recovery = HarnessSandboxProvisionRecovery{
-				Outcome:          HarnessSandboxProvisionOutcomeRetryScheduled,
-				Provision:        row.provision(),
-				StaleSandboxUUID: staleSandboxUUID,
-			}
-			return nil
+			return finish(HarnessSandboxProvisionOutcomeRetryScheduled)
 		}
 		rows, err := mapper.RecoverExpiredToFailed(ctx, row.UUID, row.Generation, row.Attempt, leaseExpiredMessage)
 		if err != nil {
@@ -808,12 +818,7 @@ func (d *DB) recoverSingleExpiredSandboxProvision(
 		row.WorkerUUID = nil
 		row.LeaseExpiresAt = nil
 		row.LastError = leaseExpiredMessage
-		recovery = HarnessSandboxProvisionRecovery{
-			Outcome:          HarnessSandboxProvisionOutcomeFailed,
-			Provision:        row.provision(),
-			StaleSandboxUUID: staleSandboxUUID,
-		}
-		return nil
+		return finish(HarnessSandboxProvisionOutcomeFailed)
 	})
 	return recovery, err
 }

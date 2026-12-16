@@ -453,7 +453,7 @@ func (d *DB) SweepSandboxToolCalls(ctx context.Context) ([]SandboxToolCall, erro
 			if err != nil {
 				return err
 			}
-			rows, err := mapper.ClaimDue(ctx, now, sandboxToolCallSweepBatch)
+			rows, err := mapper.ClaimDue(ctx, now, now.Add(-sandboxToolCallLeaseGrace), sandboxToolCallSweepBatch)
 			if err != nil {
 				return err
 			}
@@ -566,11 +566,11 @@ type SandboxToolCallValidation struct {
 }
 
 func toolCallSubmissionResult(row sandboxToolCallRow, submission SandboxToolCallSubmission, result *SandboxToolCall) error {
-	a, err := canonicalToolCallInput(row.Input)
+	a, err := canonicalToolCallJSON(row.Input)
 	if err != nil {
 		return ErrToolCallConflict
 	}
-	b, err := canonicalToolCallInput(submission.Input)
+	b, err := canonicalToolCallJSON(submission.Input)
 	if err != nil {
 		return ErrToolCallConflict
 	}
@@ -589,22 +589,61 @@ func recordCompletedToolCallReport(row *sandboxToolCallRow, report SandboxToolCa
 	switch report.Event {
 	case "reject", "heartbeat", "started", "inspect":
 		return nil
+	case "succeeded", "failed", "interrupted":
+	default:
+		return ErrToolCallConflict
 	}
 	if row.State == "lost" {
-		row.LateResult = report.Result
-		if report.ResultObjectKey != nil {
-			row.LateResult, _ = json.Marshal(struct {
-				ObjectKey string  `json:"object_key"`
-				Bytes     *int64  `json:"bytes"`
-				SHA256    *string `json:"sha256"`
-			}{*report.ResultObjectKey, report.ResultBytes, report.ResultSHA256})
-		}
-		return nil
+		return recordLateToolCallResult(row, report)
 	}
 	if sameToolCallResult(row, report) {
 		return nil
 	}
 	return ErrToolCallConflict
+}
+
+type lateToolCallObject struct {
+	ObjectKey string  `json:"object_key"`
+	Bytes     *int64  `json:"bytes"`
+	SHA256    *string `json:"sha256"`
+}
+
+func recordLateToolCallResult(row *sandboxToolCallRow, report SandboxToolCallReport) error {
+	if len(row.LateResult) != 0 {
+		if sameLateToolCallResult(row.LateResult, report) {
+			return nil
+		}
+		return ErrToolCallConflict
+	}
+	if report.ResultObjectKey == nil {
+		if len(report.Result) == 0 {
+			return ErrToolCallConflict
+		}
+		row.LateResult = report.Result
+		return nil
+	}
+	data, err := json.Marshal(lateToolCallObject{ObjectKey: *report.ResultObjectKey, Bytes: report.ResultBytes, SHA256: report.ResultSHA256})
+	if err != nil {
+		return err
+	}
+	row.LateResult = data
+	return nil
+}
+
+func sameLateToolCallResult(saved []byte, report SandboxToolCallReport) bool {
+	if report.ResultObjectKey != nil {
+		var prior lateToolCallObject
+		if json.Unmarshal(saved, &prior) != nil || prior.ObjectKey == "" {
+			return false
+		}
+		return prior.Bytes != nil && report.ResultBytes != nil && *prior.Bytes == *report.ResultBytes && prior.SHA256 != nil && report.ResultSHA256 != nil && *prior.SHA256 == *report.ResultSHA256
+	}
+	before, err := canonicalToolCallJSON(saved)
+	if err != nil {
+		return false
+	}
+	after, err := canonicalToolCallJSON(report.Result)
+	return err == nil && bytes.Equal(before, after)
 }
 
 func lockToolCallWorker(ctx context.Context, mapper SandboxToolCallMapper, scope SandboxToolCallScope) (string, bool, error) {
@@ -626,7 +665,7 @@ func lockToolCallSandbox(ctx context.Context, mapper SandboxToolCallMapper, scop
 	return mapper.LockSandbox(ctx, scope)
 }
 
-func canonicalToolCallInput(input []byte) ([]byte, error) {
+func canonicalToolCallJSON(input []byte) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(input))
 	decoder.UseNumber()
 	var value any

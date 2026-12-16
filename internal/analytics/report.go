@@ -19,6 +19,8 @@ type Metrics struct {
 	CacheWriteTokens   int64      `json:"cache_creation_input_tokens"`
 	CacheWrite5mTokens int64      `json:"cache_write_5m_tokens"`
 	CacheWrite1hTokens int64      `json:"cache_write_1h_tokens"`
+	CacheHitRatio      float64    `json:"cache_hit_ratio"`
+	CacheWriteRatio    float64    `json:"cache_write_ratio"`
 	SearchRequests     int64      `json:"web_search_requests"`
 	ModelCents         int64      `json:"model_cost_cents,string"`
 	SearchCents        int64      `json:"search_cost_cents,string"`
@@ -211,5 +213,9 @@ func add(m Metrics, row db.UsageAggregate) Metrics {
 	m.SubtotalCents = m.ModelCents
 	m.Unpriced += row.Unpriced
 	m.Incomplete += row.Incomplete
+	if totalInput := m.InputTokens + m.CacheReadTokens + m.CacheWriteTokens; totalInput > 0 {
+		m.CacheHitRatio = float64(m.CacheReadTokens) / float64(totalInput)
+		m.CacheWriteRatio = float64(m.CacheWriteTokens) / float64(totalInput)
+	}
 	return m
 }

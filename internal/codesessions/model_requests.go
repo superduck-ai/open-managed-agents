@@ -24,6 +24,8 @@ import (
 
 // ModelRequest owns one proxy attempt. Each worker retry gets a new span.
 type ModelRequest struct {
+	LedgerAttemptUUID    string `json:"-"`
+	frozenPrice          *billing.ModelPrice
 	calculator           *billing.Calculator
 	SuppressPublicOutput bool
 	StartID              string
@@ -35,6 +37,7 @@ type ModelRequest struct {
 	harnessLease         *db.HarnessTurnLease
 	harnessPreview       harnessModelPreview
 	harnessCompaction    bool
+	harnessRetryBlocked  bool
 	ResponseCost         *billing.ResponseCostRule
 }
 
@@ -133,6 +136,15 @@ func (s *Service) BeginModelRequest(ctx context.Context, workspaceID, sessionID,
 	return s.beginModelRequest(ctx, workspaceID, sessionID, codeSessionID, agentID, model, nil)
 }
 
+func (s *Service) CheckHarnessModelRetry(ctx context.Context, request *ModelRequest) error {
+	if request == nil || request.harnessLease == nil {
+		return db.ErrInvalidState
+	}
+	err := s.db.CheckHarnessModelRetry(ctx, *request.harnessLease, request.codeSession)
+	request.harnessRetryBlocked = errors.Is(err, db.ErrSessionBudgetReached)
+	return err
+}
+
 func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTurnClaim, model string, compaction bool) (*ModelRequest, error) {
 	codeSession := claim.CodeSession
 	if codeSession.Status != "active" || s.sink == nil {
@@ -161,6 +173,7 @@ func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTur
 	}
 	request := &ModelRequest{
 		calculator:           calculator,
+		frozenPrice:          calculator.PriceSnapshot(model),
 		ResponseCost:         calculator.ResponseCost(model),
 		SuppressPublicOutput: compaction,
 		StartID:              startID,
@@ -175,14 +188,14 @@ func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTur
 		request.toolThreadID = threadID
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	err = s.publishModelRequestEvent(ctx, request, modelRequestEvent{ID: request.StartID, Type: "span.model_request_start", CreatedAt: now, ProcessedAt: now}, nil, nil)
+	err = s.publishModelRequestEvent(ctx, request, modelRequestEvent{ID: request.StartID, Type: "span.model_request_start", PriceSnapshot: request.frozenPrice, CreatedAt: now, ProcessedAt: now}, nil, nil)
 	if err != nil {
 		return nil, err
 	}
 	return request, nil
 }
 
-func (s *Service) PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64) error {
+func (s *Service) PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64, summary *db.HarnessStepSummary) error {
 	codeSession := claim.CodeSession
 	if codeSession.Status != "active" || s.sink == nil {
 		return db.ErrInvalidState
@@ -219,7 +232,11 @@ func (s *Service) PublishHarnessCompactedEvent(ctx context.Context, claim db.Har
 	if err != nil {
 		return err
 	}
-	return sink.PublishHarnessModelEvents(ctx, codeSession, lease, db.HarnessModelThinking, []json.RawMessage{payload}, nil)
+	var commit *db.HarnessModelCompletion
+	if summary != nil {
+		commit = &db.HarnessModelCompletion{StepSummary: summary}
+	}
+	return sink.PublishHarnessModelEvents(ctx, codeSession, lease, db.HarnessModelThinking, []json.RawMessage{payload}, commit)
 }
 
 func (s *Service) resolveClaimedHarnessThread(ctx context.Context, claim db.HarnessTurnClaim) (string, bool, error) {
@@ -403,12 +420,7 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 	if result.ErrorType != "" {
 		event.Error = &modelRequestError{Type: result.ErrorType}
 	}
-	event.Billing = modelRequestBilling(request.calculator, request.Model, result.Usage)
-	if result.ProviderCost != nil {
-		event.ProviderCost = result.ProviderCost
-		event.Billing = map[string]string{"list_cost": strconv.FormatInt(result.ProviderCost.USDCents, 10), "currency": "USD", "source": "provider"}
-	}
-	event.PriceSnapshot = request.calculator.PriceSnapshot(request.Model)
+	event.applyRequestPricing(request, result)
 	tools, err := s.modelToolUsePayloads(ctx, request, modelRequestPublicTools(result), processedAt, completion)
 	if err != nil {
 		return err
@@ -675,7 +687,9 @@ func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRe
 			phase = db.HarnessModelEnd
 			if event.Error != nil {
 				phase = db.HarnessModelError
-				if completion != nil {
+				if request.harnessRetryBlocked {
+					phase = db.HarnessModelRetryBlocked
+				} else if completion != nil {
 					if completion.DeferredRetry != nil {
 						phase = db.HarnessModelDeferRetry
 					} else if completion.ErrorType != "" {
@@ -684,7 +698,11 @@ func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRe
 				}
 			}
 		}
-		return sink.PublishHarnessModelEvents(ctx, request.codeSession, *request.harnessLease, phase, append(preceding, payload), completion)
+		lease := *request.harnessLease
+		if event.Type == "span.model_request_end" {
+			lease.LedgerAttemptUUID = request.LedgerAttemptUUID
+		}
+		return sink.PublishHarnessModelEvents(ctx, request.codeSession, lease, phase, append(preceding, payload), completion)
 	}
 	return s.sink.PublishCodeSessionEvents(ctx, request.codeSession, append(preceding, payload))
 }
@@ -754,26 +772,42 @@ func (s *Service) subagentThreadMappings(ctx context.Context, codeSession db.Cod
 	}
 }
 
+func (event *modelRequestEvent) applyRequestPricing(request *ModelRequest, result ModelRequestResult) {
+	if request.harnessLease != nil {
+		event.PriceSnapshot = request.frozenPrice
+		if amount, ok := billing.TokenAmount(request.frozenPrice, result.Usage.BillingUsage()); ok {
+			event.Billing = map[string]string{"list_cost": amount, "currency": "USD"}
+		}
+	} else {
+		event.Billing = modelRequestBilling(request.calculator, request.Model, result.Usage)
+		if result.ProviderCost != nil {
+			event.ProviderCost = result.ProviderCost
+			event.Billing = map[string]string{"list_cost": strconv.FormatInt(result.ProviderCost.USDCents, 10), "currency": "USD", "source": "provider"}
+		}
+		event.PriceSnapshot = request.calculator.PriceSnapshot(request.Model)
+	}
+}
+
+func (r *ModelRequest) TokenPrice() *billing.ModelPrice {
+	if r.frozenPrice == nil {
+		return nil
+	}
+	return r.frozenPrice.Clone()
+}
+
+func (u ModelRequestUsage) BillingUsage() billing.Usage {
+	v := billing.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens, CacheReadTokens: u.CacheReadInputTokens, CacheWriteTokens: u.CacheCreationInputTokens}
+	if u.CacheCreation != nil {
+		v.CacheCreation = &billing.CacheUsage{FiveMinutes: u.CacheCreation.Ephemeral5mInputTokens, OneHour: u.CacheCreation.Ephemeral1hInputTokens}
+	}
+	return v
+}
+
 func modelRequestBilling(calculator *billing.Calculator, model string, usage ModelRequestUsage) map[string]string {
 	if usage.InputTokens == nil || usage.OutputTokens == nil {
 		return nil
 	}
-	counters := billing.TokenUsage{}
-	for _, field := range []struct{ target, value *int64 }{
-		{&counters.InputTokens, usage.InputTokens}, {&counters.OutputTokens, usage.OutputTokens},
-		{&counters.CacheReadInputTokens, usage.CacheReadInputTokens}, {&counters.CacheCreationInputTokens, usage.CacheCreationInputTokens},
-	} {
-		if field.value != nil {
-			*field.target = *field.value
-		}
-	}
-	if usage.CacheCreation != nil {
-		counters.CacheWrite5mTokens = billing.UsageCount(usage.CacheCreation.Ephemeral5mInputTokens)
-		counters.CacheWrite1hTokens = billing.UsageCount(usage.CacheCreation.Ephemeral1hInputTokens)
-		if usage.CacheCreationInputTokens == nil {
-			counters.CacheCreationInputTokens = counters.CacheWrite5mTokens + counters.CacheWrite1hTokens
-		}
-	}
+	counters := usage.BillingUsage().Tokens()
 	amount, priced := calculator.BudgetRequestAmount(model, counters)
 	if !priced {
 		return nil

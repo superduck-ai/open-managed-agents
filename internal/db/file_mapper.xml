@@ -212,18 +212,10 @@
                 AND scope_id = #{params.ScopeID}
             </if>
             <if test="params.HasCursor">
-                AND (
                 <choose>
-                    <when test="params.Before">
-                        created_at &gt; #{params.CursorCreatedAt}
-                        OR (created_at = #{params.CursorCreatedAt} AND uuid &gt; #{params.CursorUUID})
-                    </when>
-                    <otherwise>
-                        created_at &lt; #{params.CursorCreatedAt}
-                        OR (created_at = #{params.CursorCreatedAt} AND uuid &lt; #{params.CursorUUID})
-                    </otherwise>
+                    <when test="params.Before">AND (created_at, uuid) &gt; (#{params.CursorCreatedAt}, #{params.CursorUUID})</when>
+                    <otherwise>AND (created_at, uuid) &lt; (#{params.CursorCreatedAt}, #{params.CursorUUID})</otherwise>
                 </choose>
-                )
             </if>
         <choose>
             <when test="params.Before">

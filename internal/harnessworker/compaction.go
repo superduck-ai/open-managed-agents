@@ -43,7 +43,6 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
-	modelCfg.effort = ""
 	pipeline, err := w.stepPipeline()
 	if err != nil {
 		return err
@@ -69,6 +68,15 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	assembledPrompt, err := w.assemblePrompt(compactionCtx, threadID, modelCfg, true)
 	if err != nil {
 		return err
+	}
+	if prefix := w.resolveCompactionPrefix(threadID, history); len(prefix.tools) == 0 {
+		if toolStep, _, toolErr := w.buildToolStep(compactionCtx, pipeline, session, claim); toolErr == nil && toolStep != nil {
+			system := prefix.system
+			if system == "" {
+				system = assembledPrompt.System
+			}
+			w.recordThreadPrefix(threadID, system, toolStep.Schemas())
+		}
 	}
 	history = offloadImagesToFitBudget(modelCfg, assembledPrompt, history)
 	if modelSupportsImages(modelCfg) {
@@ -102,17 +110,30 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 	}()
 
 	threadID := cloudharness.ThreadID(claim.Lease.Ref.EffectiveThreadUUID())
+	cachedPrefix := w.resolveCompactionPrefix(threadID, history)
 	prompt, err := w.assemblePrompt(ctx, threadID, config, true)
 	if err != nil {
 		return err
 	}
-	callReq := w.buildCallRequest(config, prompt, nil, direct.client, "compaction", true)
+	if cachedPrefix.system != "" {
+		prompt.System = cachedPrefix.system
+	}
+	callReq := w.buildCallRequest(config, prompt, cachedPrefix.tools, direct.client, "compaction", true)
+	callReq.ThreadID = string(threadID)
 	callReq.History = history
 	result, modelErr := w.effectiveLLMCaller().Complete(ctx, callReq)
+	if direct.admissionErr != nil {
+		return direct.admissionFailure(ctx)
+	}
 	facts, hasFacts := direct.facts()
 	if !hasFacts {
 		facts = codesessions.HarnessModelFacts{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}
 	}
+	session := claim.Session
+	if scope, ok := stepScopeFromContext(ctx); ok && scope.session.UUID != "" {
+		session = scope.session
+	}
+	w.emitCompactionModelSpan(ctx, claim, session, config, "compaction", facts, result.Usage, modelErr)
 	if modelErr != nil || !hasFacts {
 		cause := modelErr
 		if cause == nil {
@@ -130,6 +151,11 @@ func (w *Worker) runCompactionStream(ctx context.Context, claim db.HarnessTurnCl
 	if facts.ErrorType != "" {
 		finishErr := direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
 		return fmt.Errorf("harness compaction stream: %w", errors.Join(fmt.Errorf("model gateway reported %s", facts.ErrorType), finishErr))
+	}
+	if len(result.Message.Calls) > 0 {
+		facts.ErrorType = "invalid_response"
+		finishErr := direct.finish(ctx, codesessions.HarnessModelFinal{Facts: facts})
+		return fmt.Errorf("harness compaction returned unexpected tool calls (%d): %w", len(result.Message.Calls), finishErr)
 	}
 	summaryText := result.Message.TextContent("\n")
 	if summaryText == "" {

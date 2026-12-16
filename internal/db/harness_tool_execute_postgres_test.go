@@ -282,3 +282,45 @@ func TestHarnessToolFrontierBarriersPostgres(t *testing.T) {
 		t.Fatalf("next task after final wave = (%+v, %q, %v), want pending model", nextTask, state, err)
 	}
 }
+
+type ToolExecutionFixture struct {
+	Store     *DB
+	Item      HarnessToolExecution
+	Scope     SandboxToolCallScope
+	SessionID string
+	Expire    func(string)
+}
+
+func NewToolExecutionFixture(t *testing.T, tool string) ToolExecutionFixture {
+	t.Helper()
+	ctx, database, store, initial := newHarnessControlTurn(t)
+	ref := initial.Lease.Ref
+	input := HarnessTool{CallID: "toolu_trace", Name: "Write", Arguments: json.RawMessage(`{"file_path":"trace","content":"one"}`)}
+	if tool == "bash" {
+		input.Name = "Bash"
+		input.Arguments = json.RawMessage(`{"command":"true"}`)
+	}
+	completeHarnessControlModel(t, store, initial, input)
+	items, err := store.ListDispatchableHarnessToolExecutions(ctx, 16)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("dispatchable count %d: %v", len(items), err)
+	}
+	task, _, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "trace", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.ParkHarnessTool(ctx, claim.Lease, task.ToolUUID); err != nil {
+		t.Fatal(err)
+	}
+	sandbox := uuid.NewString()
+	execClaimTest(t, ctx, database, `INSERT INTO environment_sandboxes(uuid,external_id,organization_uuid,workspace_uuid,environment_uuid,environment_external_id,code_session_uuid,provider,template,provider_sandbox_id,state) SELECT $1,'sandbox_trace',organization_uuid,workspace_uuid,environment_uuid,environment_external_id,uuid,'e2b','test','trace-provider','running' FROM code_sessions WHERE uuid=$2`, sandbox, initial.CodeSession.UUID)
+	return ToolExecutionFixture{Store: store, Item: items[0], SessionID: harnessControlSessionID,
+		Scope: SandboxToolCallScope{OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID, CodeSessionID: initial.CodeSession.ExternalID, WorkerEpoch: claim.Lease.Epoch, ThreadID: items[0].SandboxThreadID(), CallID: items[0].ToolUUID, SandboxUUID: sandbox},
+		Expire: func(call string) {
+			execClaimTest(t, ctx, database, `UPDATE sandbox_tool_calls SET lease_expires_at=NOW()-INTERVAL '2 minutes' WHERE uuid=$1`, call)
+		}}
+}

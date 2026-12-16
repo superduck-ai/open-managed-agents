@@ -53,6 +53,7 @@ var (
 )
 
 type DB struct {
+	tokenQueue        tokenQueue
 	pool              *pgxpool.Pool
 	mapperDB          *yourbatis.DB
 	runtimeUSDPerHour *big.Rat
@@ -169,11 +170,23 @@ func resolvePoolMaxConns(maxConns int) int32 {
 }
 
 func openPool(ctx context.Context, databaseURL string, maxConns int) (*pgxpool.Pool, error) {
+	cfg, err := poolConfig(databaseURL, maxConns)
+	if err != nil {
+		return nil, err
+	}
+	return connectPool(ctx, cfg)
+}
+
+func poolConfig(databaseURL string, maxConns int) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
 	poolCfg.MaxConns = resolvePoolMaxConns(maxConns)
+	return poolCfg, nil
+}
+
+func connectPool(ctx context.Context, poolCfg *pgxpool.Config) (*pgxpool.Pool, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, err

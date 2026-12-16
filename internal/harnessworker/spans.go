@@ -170,6 +170,9 @@ func (w *Worker) emitModelAttemptSpan(
 			Attempt:             attempt,
 			Model:               req.config.id,
 			Provider:            provider,
+			ModelPurpose:        "main",
+			PromptCacheBucket:   promptCacheBucket(req.claim, req.history),
+			PromptCacheHitRatio: promptCacheHitRatio(inputTok, cacheReadTok, cacheWriteTok),
 			TTFTMs:              ttftMs,
 			InputTokens:         inputTok,
 			OutputTokens:        outputTok,
@@ -316,6 +319,137 @@ func (w *Worker) emitCompactionSpan(ctx context.Context, claim db.HarnessTurnCla
 			ExportCustomer: true,
 		},
 	})
+}
+
+func (w *Worker) emitCompactionModelSpan(
+	ctx context.Context,
+	claim db.HarnessTurnClaim,
+	session db.Session,
+	config modelConfig,
+	purpose string,
+	facts codesessions.HarnessModelFacts,
+	usage *cloudharness.Usage,
+	runErr error,
+) {
+	if w.agentSpans == nil {
+		return
+	}
+	trace := claim.TraceAnchor
+	if trace.TraceID == "" {
+		if tc, ok := telemetry.TraceContextFromContext(ctx); ok && tc.TraceID != "" {
+			trace = db.HarnessTraceAnchor{
+				TraceID:      tc.TraceID,
+				TurnSpanID:   tc.SpanID,
+				ParentSpanID: tc.ParentSpanID,
+				TraceState:   tc.TraceState,
+				Sampled:      tc.Sampled,
+			}
+		}
+	}
+	if trace.TraceID == "" {
+		return
+	}
+	start := facts.StartedAt
+	if start.IsZero() {
+		start = w.now().UTC()
+	}
+	end := facts.EndedAt
+	if end.IsZero() || end.Before(start) {
+		end = w.now().UTC()
+	}
+	var ttftMs *int64
+	if !facts.FirstTokenAt.IsZero() && !facts.FirstTokenAt.Before(start) && !facts.FirstTokenAt.After(end) {
+		v := facts.FirstTokenAt.Sub(start).Milliseconds()
+		ttftMs = &v
+	}
+	resolved := effectiveUsage(facts.Usage, usage)
+	var inputTok, outputTok, cacheReadTok, cacheWriteTok int64
+	if resolved != nil {
+		inputTok = resolved.InputTokens
+		outputTok = resolved.OutputTokens
+		cacheReadTok = resolved.CachedInputTokens
+		cacheWriteTok = resolved.CacheCreationTokens
+	}
+	status := agentspans.StatusOK
+	errorType := ""
+	if runErr != nil {
+		if ctx.Err() != nil {
+			status = agentspans.StatusUnset
+		} else {
+			status = agentspans.StatusError
+			errorType = cmp.Or(agentspans.NormalizeModelErrorType(facts.ErrorType), "compaction_error")
+		}
+	}
+	provider := config.providerSlug()
+	if provider == "" && strings.Contains(config.id, "/") {
+		provider, _, _ = strings.Cut(config.id, "/")
+	}
+	w.agentSpans.Emit(agentspans.Record{
+		Scope: w.workerSpanScope(ctx, claim, session),
+		Span: agentspans.Span{
+			Kind:                agentspans.KindModelRequest,
+			TraceID:             trace.TraceID,
+			SpanID:              tracecontext.NewSpanID(),
+			ParentSpanID:        trace.TurnSpanID,
+			TraceState:          trace.TraceState,
+			Sampled:             trace.Sampled,
+			Name:                "oma.model_request",
+			Start:               start,
+			End:                 end,
+			Status:              status,
+			ErrorType:           errorType,
+			Turn:                claim.TurnNumber,
+			Step:                claim.StepNumber,
+			Attempt:             1,
+			Model:               config.id,
+			Provider:            provider,
+			ModelPurpose:        purpose,
+			PromptCacheBucket:   "warm",
+			PromptCacheHitRatio: promptCacheHitRatio(inputTok, cacheReadTok, cacheWriteTok),
+			TTFTMs:              ttftMs,
+			InputTokens:         inputTok,
+			OutputTokens:        outputTok,
+			CacheReadTokens:     cacheReadTok,
+			CacheWriteTokens:    cacheWriteTok,
+			ExportCustomer:      false,
+		},
+	})
+}
+
+func promptCacheHitRatio(inputTokens, cacheReadTokens, cacheWriteTokens int64) *float64 {
+	total := inputTokens + cacheReadTokens + cacheWriteTokens
+	if total <= 0 {
+		return nil
+	}
+	ratio := float64(cacheReadTokens) / float64(total)
+	return &ratio
+}
+
+func promptCacheBucket(claim db.HarnessTurnClaim, history []cloudharness.Message) string {
+	if claim.Task.Kind == db.HarnessCompactionContinueTask || isFirstTurnAfterCompaction(claim, history) {
+		return "post_compaction"
+	}
+	if claim.TurnNumber <= 1 && claim.StepNumber <= 1 {
+		return "cold"
+	}
+	return "warm"
+}
+
+func isFirstTurnAfterCompaction(claim db.HarnessTurnClaim, history []cloudharness.Message) bool {
+	if claim.Watermark.LatestSummaryAt <= 0 || claim.StepNumber > 1 {
+		return false
+	}
+	if len(history) == 0 {
+		return false
+	}
+	first, ok := history[0].(cloudharness.UserMessage)
+	if !ok {
+		return false
+	}
+	if first.Source != nil && first.Source.Kind == cloudharness.MessageSourceCompactionCheckpoint {
+		return true
+	}
+	return strings.HasPrefix(first.Text, "[Compacted conversation summary]\n")
 }
 
 func turnSpanStart(trace db.HarnessTraceAnchor, segmentKind string, fallback time.Time) time.Time {

@@ -29,7 +29,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
 
-func TestReviewLegacyUnshardedDeliveriesConsumedAfterUpgrade(t *testing.T) {
+func TestProvisionDeletesLegacyUnshardedConsumers(t *testing.T) {
 	server, err := natsserver.NewServer(&natsserver.Options{
 		Host: "127.0.0.1", Port: -1, NoSigs: true, JetStream: true, StoreDir: t.TempDir(),
 	})
@@ -58,14 +58,15 @@ func TestReviewLegacyUnshardedDeliveriesConsumedAfterUpgrade(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 
-	for _, spec := range []struct {
+	legacySpecs := []struct {
 		stream   string
 		prefix   string
 		consumer string
 	}{
-		{TurnsStreamName, turnsSubjectPrefix, TurnsConsumerName},
-		{ResumesStreamName, resumesSubjectPrefix, ResumesConsumerName},
-	} {
+		{TurnsStreamName, turnsSubjectPrefix, turnsConsumerPrefix},
+		{ResumesStreamName, resumesSubjectPrefix, resumesConsumerPrefix},
+	}
+	for _, spec := range legacySpecs {
 		if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 			Name: spec.stream, Subjects: []string{spec.prefix + ">"}, Retention: jetstream.WorkQueuePolicy,
 			Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, Replicas: 1,
@@ -81,101 +82,18 @@ func TestReviewLegacyUnshardedDeliveriesConsumedAfterUpgrade(t *testing.T) {
 		}
 	}
 
-	preUpgradeTurn := testDeliveryRef()
-	preTurnPayload, err := marshalJSONPayload(deliveryEnvelope{
-		Version: deliveryVersion,
-		Turn:    preUpgradeTurn,
-		Kind:    userInputKind,
-		Input:   &textInput{GroupID: cloudharness.ThreadID(preUpgradeTurn.ThreadUUID), Text: "pre-upgrade turn"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyTurnSubj := turnsSubjectPrefix + preUpgradeTurn.SessionUUID + "." + preUpgradeTurn.ThreadUUID
-	if _, err := js.Publish(ctx, legacyTurnSubj, preTurnPayload, jetstream.WithMsgID(preUpgradeTurn.UUID)); err != nil {
-		t.Fatal(err)
-	}
-
-	preUpgradeResume := testDeliveryRef()
-	preResumePayload, err := marshalJSONPayload(deliveryEnvelope{
-		Version: deliveryVersion,
-		Turn:    preUpgradeResume,
-		Kind:    toolResultKind,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacyResumeSubj := resumesSubjectPrefix + preUpgradeResume.SessionUUID + "." + preUpgradeResume.ThreadUUID
-	if _, err := js.Publish(ctx, legacyResumeSubj, preResumePayload, jetstream.WithMsgID(toolResultKind+":"+preUpgradeResume.UUID)); err != nil {
-		t.Fatal(err)
-	}
-
 	if _, err := Provision(ctx, conn, 1); err != nil {
 		t.Fatal(err)
 	}
 
-	rollingTurn := testDeliveryRef()
-	rollingPayload, err := marshalJSONPayload(deliveryEnvelope{
-		Version: deliveryVersion,
-		Turn:    rollingTurn,
-		Kind:    userInputKind,
-		Input:   &textInput{GroupID: cloudharness.ThreadID(rollingTurn.ThreadUUID), Text: "rolling old-publisher turn"},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rollingLegacySubj := turnsSubjectPrefix + rollingTurn.SessionUUID + "." + rollingTurn.ThreadUUID
-	if _, err := js.Publish(ctx, rollingLegacySubj, rollingPayload, jetstream.WithMsgID(rollingTurn.UUID)); err != nil {
-		t.Fatal(err)
-	}
-
-	wConn, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(wConn.Close)
-	wQueue, err := Bind(ctx, wConn)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	received := make(chan string, 8)
-	wCtx, wCancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	worker := New(nil, wQueue, slog.New(slog.DiscardHandler)).WithWorkerID("worker-upgrade-1")
-	go func() {
-		defer close(done)
-		worker.consume(wCtx, 100*time.Millisecond, func(c context.Context, _ int, msg jetstream.Msg) {
-			env, decErr := decodeDelivery(msg.Data())
-			if decErr == nil {
-				_ = msg.DoubleAck(c)
-				received <- env.Turn.UUID
-			}
-		})
-	}()
-	defer func() {
-		wCancel()
-		<-done
-	}()
-
-	wantIDs := map[string]bool{
-		preUpgradeTurn.UUID:   false,
-		preUpgradeResume.UUID: false,
-		rollingTurn.UUID:      false,
-	}
-	deadline := time.After(2 * time.Second)
-	for remaining := len(wantIDs); remaining > 0; {
-		select {
-		case gotID := <-received:
-			if seen, ok := wantIDs[gotID]; ok && !seen {
-				wantIDs[gotID] = true
-				remaining--
-			}
-		case <-deadline:
-			turnsStream, _ := js.Stream(ctx, TurnsStreamName)
-			turnsInfo, _ := turnsStream.Info(ctx)
-			t.Fatalf("legacy messages left unconsumed after upgrade: received=%v turnsStreamMsgs=%d", wantIDs, turnsInfo.State.Msgs)
+	for _, spec := range legacySpecs {
+		if _, err := js.Consumer(ctx, spec.stream, spec.consumer); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+			t.Fatalf("legacy consumer %s/%s should be deleted on Provision, got err=%v", spec.stream, spec.consumer, err)
 		}
+	}
+
+	if _, err := Bind(ctx, conn); err != nil {
+		t.Fatalf("Bind() after Provision() error = %v", err)
 	}
 }
 

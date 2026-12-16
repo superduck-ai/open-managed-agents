@@ -238,3 +238,19 @@ Manager 首次领取登记 tool_call_ready_at，Runner 据此完成准备。沙�
 DSH Brain HTTP 提交入口触发的按需准备由提交入口在进程内按 Code Session 合并，传给 Runner 的父 context 脱离单个 HTTP 请求的取消，但保留 Runner 的 150 秒准备上限、续租失败、owner 失效与 deadline 取消。上文“父上下文取消始终有效”中的父上下文在该入口指这次合并后的准备调用，而非某次提交请求；否则准备耗时超过 DSH 35 秒请求超时时，每次重试都会取消并清理上一次准备，沙箱永远无法就绪。回归 `TestEnsureSessionSandboxSurvivesCallerCancellation` 验证调用方取消后准备继续、重试加入同一次准备。
 
 Cloud Harness 沙箱工具执行统一脱离同步 `singleflight` 等待，由持久化 `harness_sandbox_provisions`（按 `generation` 隔离，无外键，随会话删除显式清理）与 `OMA_HARNESS_SANDBOX_PROVISION` JetStream 队列异步驱动，消费端运行在 `oma-server` 进程内：`ParkHarnessToolWaitingSandbox` 与 `CompleteHarnessSandboxProvision` 统一遵循 `sessions -> code_sessions -> ...` 锁序防止丢唤醒；准备期 30 秒租约（10 秒续期）过期后可由维护循环开始接管并经 `RetireStaleCreatingSandbox` 仅退役旧 `creating` 记录（不依赖也不修改 `environment_work`），最终以 `state = 'creating'` CAS 推进到 `running` 防止迟到旧副本覆写；`sandbox_preparation` 租约续期也已兼容无 `work_uuid` 的沙箱（`renewCloudHarnessSandboxPreparation` 校验未归档 Session、活跃 Code Session 与 `FindPendingForCodeSession`）。
+
+## Cloud Harness 创建失败后的补偿清理
+
+Tool Worker 先将本次创建的沙箱 UUID 绑定到 Provision，再向 E2B 发出 Create。请求的 metadata 包含 `oma_harness_provision=v1`、`workspace_id`、`oma_provision_uuid` 和 `oma_sandbox_uuid`。最后一个 UUID 对应本次尝试独有的 PG 行。外部 ID 未落库时仍可按该行识别实例。
+
+租约恢复时，`recoverSingleExpiredSandboxProvision` 在同一 Yourbatis 事务内锁定会话、Code Session 和 Provision，更新重试、失败或取消状态，并把本次绑定且归属匹配的 creating 行退役为 failed。仅当退役成功且已登记 provider ID 时才返回该 ID，提交后由维护循环直接调用 Kill。若 Worker 在发出 Create 前退出，PG 事务已经解除旧行对下一代的阻塞。若 Create 实际已成功但没有保存响应，或维护进程在提交后退出，仍可依靠外部扫描清理。该变化不回填历史上已经失败且没有任何外部实例的残留行。
+
+每分钟的 River sweep 在原有回收任务入队后，另行分页查询 E2B 中带标记的 running 和 paused 实例。每个有效标记需要一次 PG 查询。仅对 creating 或 failed 候选加锁，重新检查会话、工作区、组织、沙箱、Provision 归属及已知的 provider ID。以下情况允许清理。
+
+- PG 沙箱已失败，之前的删除可能失败或未执行。
+- PG 沙箱仍为 creating，绑定的 Provision 已重新排队、失败或取消。
+- 所属会话已归档或软删除，仍有创建中的沙箱。软删除可能已经清除了 Provision 行，此时以锁内会话归属和沙箱记录为准。
+
+先在 PG 事务中条件退役 creating 行，提交后再调用 E2B Kill。404 视为已清理，失败或进程退出后可再次发现。合法的 running 沙箱、归属不明或 ID 冲突的记录不会由此路径删除。该补偿延续创建失败时的清理语义，独立于 idle 回收的 `enabled` 和 `dry_run`。没有启用 E2B 的环境不发起列表请求。
+
+需要 E2B 支持保存 metadata、按 metadata 分页列举 running 和 paused 实例及删除实例。历史上没有携带该标记且未写入 provider ID 的孤儿无法自动归属。协议时序见 [Quint P1 沙箱模型](cloud-harness-protocol-model.md#p1-沙箱创建回写和回收)。

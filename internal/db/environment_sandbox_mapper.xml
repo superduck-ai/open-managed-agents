@@ -238,10 +238,10 @@
     <update id="MarkRunningIfCreating" result="rows">
         UPDATE environment_sandboxes
         SET state = 'running',
-            provider_sandbox_id = COALESCE(#{providerSandboxID}, provider_sandbox_id),
             updated_at = NOW()
         WHERE workspace_uuid = #{workspaceUUID}
           AND uuid = #{sandboxUUID}
           AND state = 'creating'
+          AND provider_sandbox_id = #{providerSandboxID}
     </update>
 </mapper>

@@ -90,10 +90,16 @@ func TestHarnessSubagentDelegatesAndResumesPostgres(t *testing.T) {
 		OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID, CodeSessionID: childTool.CodeSession.ExternalID,
 		ThreadID: child.Subagent.ExternalID, CallID: childTool.Task.ToolUUID, WorkerEpoch: childTool.Lease.Epoch,
 	}
-	if _, err := store.SubmitSandboxToolCall(ctx, SandboxToolCallSubmission{
-		Scope: scope, Tool: "read", Input: []byte(`{"file_path":"/tmp/example"}`), QueueTimeout: time.Minute, Timeout: time.Minute,
-	}); err != nil {
-		t.Fatal(err)
+	items, err := store.ListDispatchableHarnessToolExecutions(ctx, 10)
+	if err != nil || len(items) != 1 || items[0].ToolUUID != scope.CallID || items[0].Turn != child.Lease.Ref {
+		t.Fatalf("child dispatch = %+v: %v", items, err)
+	}
+	item := items[0]
+	dispatch, err := store.DispatchHarnessSandboxToolCall(ctx, item.Turn, item.ToolUUID, item.DispatchAttempt, SandboxToolCallSubmission{
+		Scope: scope, Tool: "read", Input: item.Arguments, QueueTimeout: time.Minute, Timeout: time.Minute,
+	})
+	if err != nil || dispatch.Status != HarnessToolExecutionReady {
+		t.Fatalf("child dispatch status %s: %v", dispatch.Status, err)
 	}
 	if err := store.ParkHarnessTool(ctx, childTool.Lease, childTool.Task.ToolUUID); err != nil {
 		t.Fatal(err)
@@ -101,15 +107,22 @@ func TestHarnessSubagentDelegatesAndResumesPostgres(t *testing.T) {
 	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessWaitingTool {
 		t.Fatalf("child parked state = %q, want %q: %v", state, HarnessWaitingTool, err)
 	}
-	if _, err := store.CancelSandboxToolCall(ctx, scope); err != nil {
-		t.Fatal(err)
+	cancelled, err := store.CancelSandboxToolCall(ctx, scope)
+	if err != nil || cancelled.State != "cancelled" || cancelled.UUID != dispatch.Call.UUID {
+		t.Fatalf("child call state %s: %v", cancelled.State, err)
 	}
-	childToolResumed := claimReadyWake(t, store, child.Lease.Ref, HarnessToolResult, HarnessToolTask)
-	outcome := sessioncontract.HarnessToolResult{Text: "project files"}
-	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, childToolResumed.Lease, childToolResumed.Task.UUID, outcome, nil); err != nil {
-		t.Fatal(err)
+	if wakes, err := store.ListReadyHarnessInputs(ctx, 10); err != nil || len(wakes) != 0 {
+		t.Fatalf("wake before settlement: %+v, %v", wakes, err)
 	}
-	resumed := claimHarnessSubagentTaskWithInput(t, store, child.Lease.Ref, HarnessModelTask, childTool.Task.ToolUUID)
+	event, found, err := store.ResolveHarnessToolEvent(ctx, cancelled)
+	if err != nil || !found || event.ThreadUUID != item.Turn.ThreadUUID || event.ToolUUID != item.ToolUUID {
+		t.Fatalf("child event = %+v: %v", event, err)
+	}
+	settlement, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, item.Turn, event.ToolUUID, sessioncontract.HarnessToolResult{Text: "cancelled", Failed: true}, nil)
+	if err != nil || settlement.Status != HarnessToolEventSettled || settlement.Wake == nil || settlement.Wake.InputUUID == item.ToolUUID {
+		t.Fatalf("child settlement = %+v: %v", settlement, err)
+	}
+	resumed := claimReadyWake(t, store, child.Lease.Ref, HarnessToolResult, HarnessModelTask)
 	if resumed.Subagent == nil || resumed.Subagent.UUID != child.Subagent.UUID {
 		t.Fatalf("child lost its thread after tool: %+v", resumed.Subagent)
 	}

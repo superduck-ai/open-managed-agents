@@ -42,7 +42,7 @@ func TestHarnessCreateTurnAndOrderBindings(t *testing.T) {
 		statement: cloudHarnessMapperLockCurrentTurnStatement, bound: current,
 		wantID: "CloudHarnessMapper.LockCurrentTurn", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID"},
-		wantSQLFragments:  []string{"session_uuid = $1", "thread_uuid = $2", "execution_input_uuid IS NOT NULL", "FOR UPDATE"},
+		wantSQLFragments:  []string{"session_uuid = $1", "thread_uuid = $2", "execution_input_uuid IS NOT NULL", "FOR UPDATE", "lease_expires_at - NOW()", "AS model_lease_ms", "CASE WHEN execution->>'state' = 'running'", "CAST(execution->>'lease_until' AS timestamptz) - NOW()", "AS turn_lease_ms"},
 	})
 	wantCreate := []any{
 		trace.TraceID, trace.TurnSpanID, trace.ParentSpanID, trace.TraceState, trace.Sampled, trace.TurnStartedAt, trace.SegmentStartedAt,
@@ -63,10 +63,30 @@ func TestHarnessModelLeaseBindings(t *testing.T) {
 		statement: cloudHarnessMapperLockModelLeaseStatement, bound: lock,
 		wantID: "CloudHarnessMapper.LockModelLease", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"lease.CodeSessionUUID", "lease.Ref.OrganizationUUID", "lease.Ref.WorkspaceUUID", "lease.Ref.SessionUUID", "lease.Ref.ThreadUUID", "lease.Ref.UUID", "lease.Epoch"},
-		wantSQLFragments:  []string{"FROM harness_thread_state hts", "hts.thread_uuid = $5", "hts.worker_epoch = $7", "hts.lease_expires_at > NOW()", "FOR UPDATE OF hts"},
+		wantSQLFragments:  []string{"FROM harness_thread_state hts", "hts.thread_uuid = $5", "hts.worker_epoch = $7", "WITH locked AS MATERIALIZED", "FOR UPDATE OF hts", "lease_expires_at > clock_timestamp()", "CAST(execution->>'lease_until' AS timestamptz) > clock_timestamp()"},
 	})
 	if want := []any{"code", "org", "workspace", "session", "thread", "turn", int64(17)}; !reflect.DeepEqual(lock.Values(), want) {
 		t.Fatalf("lock parameters = %#v, want %#v", lock.Values(), want)
+	}
+	retry := buildCloudHarnessMapperLockModelRetry(yourbatis.DialectPostgres, lease)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperLockModelRetryStatement, bound: retry,
+		wantID: "CloudHarnessMapper.LockModelRetry", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"lease.CodeSessionUUID", "lease.Ref.OrganizationUUID", "lease.Ref.WorkspaceUUID", "lease.Ref.SessionUUID", "lease.Ref.ThreadUUID", "lease.Ref.UUID", "lease.Epoch"},
+		wantSQLFragments:  []string{"hts.worker_epoch = $7", "FOR UPDATE OF hts", "lease_expires_at > clock_timestamp()", "CAST(execution->>'lease_until' AS timestamptz) > clock_timestamp()", "CAST(execution->>'worker_epoch' AS bigint) = worker_epoch", "execution->>'state' = 'running'", "execution->>'model_started_at' IS NOT NULL", "execution->>'task_kind' <> 'tool'"},
+	})
+	if !reflect.DeepEqual(lock.Values(), retry.Values()) {
+		t.Fatal("retry lease scope mismatch")
+	}
+	renew := buildCloudHarnessMapperRenewTurn(yourbatis.DialectPostgres, harnessLeaseParams{Lease: lease, LeaseUntil: until})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperRenewTurnStatement, bound: renew,
+		wantID: "CloudHarnessMapper.RenewTurn", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.LeaseUntil", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch", "params.Lease.Epoch", "params.Lease.CodeSessionUUID", "params.Lease.Ref.OrganizationUUID", "params.Lease.Ref.WorkspaceUUID", "params.Lease.Ref.SessionUUID"},
+		wantSQLFragments:  []string{"SET lease_expires_at = target.until_at", "jsonb_build_object('lease_until', target.until_at)", "CAST($1 AS timestamptz)", "target.until_at > clock_timestamp()", "lease_expires_at > clock_timestamp()", "CAST(execution->>'lease_until' AS timestamptz) > clock_timestamp()", "worker_epoch = $6"},
+	})
+	if !reflect.DeepEqual(renew.Values(), []any{until, "session", "thread", "turn", int64(17), int64(17), "code", "org", "workspace", "session"}) {
+		t.Fatal("renew parameters are out of order")
 	}
 	grant := buildCloudHarnessMapperGrantModelLease(yourbatis.DialectPostgres, harnessClaimParams{
 		Ref: ref, CodeSessionUUID: "code", TokenHash: "test hash", LeaseUntil: until,
@@ -126,7 +146,7 @@ func TestHarnessToolCheckpointBindings(t *testing.T) {
 		wantID:    "CloudHarnessMapper.FinishTool", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames:          []string{"params.Text", "params.Media", "params.Failed", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.Ref.UUID", "params.ToolUUID"},
 		wantSensitiveArgumentNames: []string{"params.Text", "params.Media"},
-		wantSQLFragments:           []string{"UPDATE harness_tool_calls", "result_text = $1", "result_media = $2", "thread_uuid = $5", "execution_turn_uuid = $6", "uuid = $7", "result_text IS NULL"},
+		wantSQLFragments:           []string{"UPDATE harness_tool_calls", "result_text = $1", "result_media = $2", "AND dispatch_state <> 'cancelled' THEN 'completed'", "thread_uuid = $5", "execution_turn_uuid = $6", "uuid = $7", "result_text IS NULL"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperMarkToolDelegatedStatement,
@@ -200,7 +220,7 @@ func TestHarnessExternalWakeBindings(t *testing.T) {
 		statement: cloudHarnessMapperListReadyInputsStatement, bound: buildCloudHarnessMapperListReadyInputs(yourbatis.DialectPostgres, 64),
 		wantID: "CloudHarnessMapper.ListReadyInputs", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"limit"},
-		wantSQLFragments:  []string{"call.organization_uuid = s.organization_uuid", "call.workspace_uuid = s.workspace_uuid", "LIMIT $1"},
+		wantSQLFragments:  []string{"tc.pool = ''", "call.organization_uuid = s.organization_uuid", "call.workspace_uuid = s.workspace_uuid", "LIMIT $1"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperMarkInputPublishedStatement, bound: buildCloudHarnessMapperMarkInputPublished(yourbatis.DialectPostgres, ref, "input"),
@@ -252,10 +272,10 @@ func TestHarnessBudgetParkAndResumeBindings(t *testing.T) {
 	lease := HarnessTurnLease{Ref: ref, CodeSessionUUID: "code", Epoch: 4}
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperParkBudgetStatement,
-		bound:     buildCloudHarnessMapperParkBudget(yourbatis.DialectPostgres, lease),
+		bound:     buildCloudHarnessMapperParkBudget(yourbatis.DialectPostgres, lease, true),
 		wantID:    "CloudHarnessMapper.ParkBudget", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"lease.Ref.SessionUUID", "lease.Ref.ThreadUUID", "lease.Ref.UUID", "lease.Epoch"},
-		wantSQLFragments:  []string{"'state', 'waiting_budget'", "'lease_until', NULL", "'model_started_at', NULL"},
+		wantArgumentNames: []string{"parked", "lease.Ref.SessionUUID", "lease.Ref.ThreadUUID", "lease.Ref.UUID", "lease.Epoch"},
+		wantSQLFragments:  []string{"CASE WHEN $1 THEN 'waiting_budget' ELSE 'pending' END", "'attempts', GREATEST(0", "1) - 1", "execution->>'state' = 'running'", "worker_epoch", "'lease_until', NULL", "'model_started_at', NULL"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperListWaitingBudgetStatement,
@@ -486,4 +506,28 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 		wantSensitiveArgumentNames: []string{"params.MessagesJSON"},
 		wantSQLFragments:           []string{"'task_kind', 'turn_continue'", "'continue_messages', CAST($2 AS jsonb)", "'turn_continuations'", "'hit_max_tokens'", "'step_number'"},
 	})
+}
+
+func TestHarnessFinishBindings(t *testing.T) {
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperFinishStatement, bound: buildCloudHarnessMapperFinish(yourbatis.DialectPostgres, harnessFinishParams{State: "completed", Rejected: true}),
+		wantID: "CloudHarnessMapper.Finish", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.State", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch", "params.Rejected"},
+		wantSQLFragments:  []string{"execution->>'state' = 'running'", "AND ($6 OR execution->>'model_started_at' IS NOT NULL)"},
+	})
+}
+
+func TestHarnessAbandonUnstartedClaimBindings(t *testing.T) {
+	lease := HarnessTurnLease{Ref: HarnessTurnRef{SessionUUID: "session", ThreadUUID: "thread", UUID: "turn", OrganizationUUID: "org", WorkspaceUUID: "workspace"}, CodeSessionUUID: "code", Epoch: 3}
+	bound := buildCloudHarnessMapperAbandonUnstartedClaim(yourbatis.DialectPostgres, harnessAbandonParams{Lease: lease, TokenHash: "hash"})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperAbandonUnstartedClaimStatement, bound: bound,
+		wantID: "CloudHarnessMapper.AbandonUnstartedClaim", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames:          []string{"params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch", "params.Lease.Epoch", "params.TokenHash", "params.Lease.CodeSessionUUID", "params.Lease.Ref.OrganizationUUID", "params.Lease.Ref.WorkspaceUUID", "params.Lease.Ref.SessionUUID"},
+		wantSensitiveArgumentNames: []string{"params.TokenHash"},
+		wantSQLFragments:           []string{"UPDATE harness_thread_state", "lease_token_hash = NULL", "execution->>'state' = 'running'", "worker_epoch = $5", "lease_token_hash = $6", "'attempts', GREATEST(0", "1) - 1", "execution->>'model_started_at' IS NULL", "cs.organization_uuid = $8", "cs.workspace_uuid = $9"},
+	})
+	if !reflect.DeepEqual(bound.Values(), []any{"session", "thread", "turn", int64(3), int64(3), "hash", "code", "org", "workspace", "session"}) {
+		t.Fatal("unexpected binding order")
+	}
 }

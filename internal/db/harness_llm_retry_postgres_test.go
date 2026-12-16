@@ -3,7 +3,9 @@
 package db
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -187,5 +189,19 @@ func TestHarnessStepRejectedSettlesWithoutModelStartPostgres(t *testing.T) {
 	stopReason, _ := idlePayload["stop_reason"].(map[string]any)
 	if stopReason["type"] != "end_turn" {
 		t.Fatalf("unexpected session.status_idle payload: %+v", idlePayload)
+	}
+}
+
+func NewMainTraceFixture(t *testing.T) (*DB, HarnessTurnRef, *sql.DB) {
+	t.Helper()
+	_, database, store, ref := newHarnessControlInput(t)
+	return store, ref, database
+}
+
+func TestHarnessTerminalErrorRequiresStartPostgres(t *testing.T) {
+	ctx, _, store, initial := newHarnessControlTurn(t)
+	_, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelTerminalError, nil, &HarnessModelCompletion{ErrorType: "model_rate_limited_error"})
+	if !errors.Is(err, ErrWorkerEpochMismatch) {
+		t.Fatalf("terminal error without start: %v", err)
 	}
 }

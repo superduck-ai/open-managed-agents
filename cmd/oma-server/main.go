@@ -498,8 +498,6 @@ func startStateMetrics(ctx context.Context, cfg config.Config, database *db.DB, 
 			)
 		}
 		consumers = append(consumers,
-			statemetrics.ConsumerTarget{Stream: harnessworker.TurnsStreamName, Consumer: harnessworker.TurnsConsumerName},
-			statemetrics.ConsumerTarget{Stream: harnessworker.ResumesStreamName, Consumer: harnessworker.ResumesConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ToolExecuteStreamName, Consumer: harnessworker.ToolExecuteSandboxConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ToolExecuteStreamName, Consumer: harnessworker.ToolExecuteMCPConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ToolEventsStreamName, Consumer: harnessworker.ToolEventsConsumerName},

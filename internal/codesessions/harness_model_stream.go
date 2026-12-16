@@ -6,18 +6,20 @@ import (
 	"errors"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 )
 
 type HarnessModelFacts struct {
-	StartedAt         time.Time         `json:"started_at,omitzero"`
-	FirstTokenAt      time.Time         `json:"first_token_at,omitzero"`
-	EndedAt           time.Time         `json:"ended_at"`
-	Usage             ModelRequestUsage `json:"usage"`
-	UpstreamRequestID string            `json:"upstream_request_id,omitempty"`
-	ErrorType         string            `json:"error_type,omitempty"`
+	ProviderCost      *billing.ProviderCost `json:"-"`
+	StartedAt         time.Time             `json:"started_at,omitzero"`
+	FirstTokenAt      time.Time             `json:"first_token_at,omitzero"`
+	EndedAt           time.Time             `json:"ended_at"`
+	Usage             ModelRequestUsage     `json:"usage"`
+	UpstreamRequestID string                `json:"upstream_request_id,omitempty"`
+	ErrorType         string                `json:"error_type,omitempty"`
 }
 
 const (
@@ -105,10 +107,14 @@ func (s *Service) ApplyHarnessModelFrame(ctx context.Context, request *ModelRequ
 	return nil
 }
 
-func (s *Service) AbortHarnessModelStream(ctx context.Context, request *ModelRequest) {
+func (s *Service) AbortHarnessModelStream(ctx context.Context, request *ModelRequest, facts HarnessModelFacts) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	result := ModelRequestResult{EndedAt: time.Now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}
+	if facts.EndedAt.IsZero() {
+		facts.EndedAt = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	facts.ErrorType = "incomplete_response"
+	result := (HarnessModelFinal{Facts: facts}).requestResult(request)
 	if err := s.EndModelRequest(ctx, request, result); err != nil && !errors.Is(err, db.ErrWorkerEpochMismatch) {
 		s.logger.WarnContext(ctx, "close interrupted harness model stream", "model_request_start_id", request.StartID, "error", err)
 	}
@@ -116,7 +122,7 @@ func (s *Service) AbortHarnessModelStream(ctx context.Context, request *ModelReq
 
 func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResult {
 	result := ModelRequestResult{
-		EndedAt: f.Facts.EndedAt, Usage: f.Facts.Usage,
+		EndedAt: f.Facts.EndedAt, Usage: f.Facts.Usage, ProviderCost: f.Facts.ProviderCost,
 		UpstreamRequestID: f.Facts.UpstreamRequestID, ErrorType: f.Facts.ErrorType,
 		harnessNext:                f.Next,
 		harnessAssistantBlocks:     f.AssistantBlocks,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"time"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -99,5 +100,13 @@ func (s *HarnessConversationStore) LoadHistory(ctx context.Context, threadID har
 }
 
 func harnessSummaryMessage(summary string) harness.UserMessage {
+	if strings.Contains(summary, "<compacted-summary>") {
+		return harness.UserMessage{
+			Text: summary,
+			Source: &harness.UserMessageSource{
+				Kind: harness.MessageSourceCompactionCheckpoint,
+			},
+		}
+	}
 	return harness.UserMessage{Text: "[Compacted conversation summary]\n" + summary}
 }

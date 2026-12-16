@@ -22,40 +22,11 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
 
-type recordingSummaryStore struct {
-	mu      sync.Mutex
-	records []savedSummaryRecord
-}
-
-type savedSummaryRecord struct {
-	threadID cloudharness.ThreadID
-	summary  string
-	upToSeq  int64
-}
-
-func (s *recordingSummaryStore) SaveCompactionSummary(_ context.Context, threadID cloudharness.ThreadID, summary string, upToOrder int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.records = append(s.records, savedSummaryRecord{
-		threadID: threadID,
-		summary:  summary,
-		upToSeq:  upToOrder,
-	})
-	return nil
-}
-
-func (s *recordingSummaryStore) snapshot() []savedSummaryRecord {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]savedSummaryRecord, len(s.records))
-	copy(out, s.records)
-	return out
-}
-
 type recordingCompactionStarter struct {
 	*recordingTurnStarter
 	mu        sync.Mutex
 	compacted []recordedCompactedEvent
+	summaries []db.HarnessStepSummary
 }
 
 type recordedCompactedEvent struct {
@@ -63,9 +34,12 @@ type recordedCompactedEvent struct {
 	preCompactionTokens int64
 }
 
-func (s *recordingCompactionStarter) PublishHarnessCompactedEvent(_ context.Context, _ db.HarnessTurnClaim, compactionID string, preCompactionTokens int64) error {
+func (s *recordingCompactionStarter) PublishHarnessCompactedEvent(_ context.Context, _ db.HarnessTurnClaim, compactionID string, preCompactionTokens int64, summary *db.HarnessStepSummary) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if summary != nil {
+		s.summaries = append(s.summaries, *summary)
+	}
 	s.compacted = append(s.compacted, recordedCompactedEvent{
 		compactionID:        compactionID,
 		preCompactionTokens: preCompactionTokens,
@@ -200,7 +174,6 @@ func TestDefaultWorkerPreStepPressureCompactionCapsBudgetPersistsAndReinjectsTim
 	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
 	baseWorker.WithClock(func() time.Time { return now })
 
-	summaryStore := &recordingSummaryStore{}
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-pre-compact", SessionUUID: "sess-pre"}},
 		CodeSession: db.CodeSession{ExternalID: "cs_pre", Model: "test"},
@@ -236,10 +209,10 @@ func TestDefaultWorkerPreStepPressureCompactionCapsBudgetPersistsAndReinjectsTim
 	}
 
 	stepCtx := withStepScope(t.Context(), stepScope{
-		claim:        claim,
-		model:        cfg,
-		summaryStore: summaryStore,
-		loadedSeqs:   loadedSeqs,
+		claim: claim,
+		model: cfg,
+
+		loadedSeqs: loadedSeqs,
 	})
 	msg, committed, err := baseWorker.runModelStep(stepCtx, modelStepRequest{
 		claim:   claim,
@@ -264,8 +237,8 @@ func TestDefaultWorkerPreStepPressureCompactionCapsBudgetPersistsAndReinjectsTim
 	if !strings.Contains(mainRequestBody, "Time sampled while preparing turn 3, step 1:") {
 		t.Fatalf("expected time-context to re-inject after pre-step compaction removed earlier snapshot: %s", mainRequestBody)
 	}
-	saved := summaryStore.snapshot()
-	if len(saved) != 1 || saved[0].upToSeq <= 0 || saved[0].upToSeq > 5 || !strings.Contains(saved[0].summary, compaction.SummaryOpenTag) {
+	saved := compStarter.summaries
+	if len(saved) != 1 || saved[0].UpToSeq <= 0 || saved[0].UpToSeq > 5 || !strings.Contains(saved[0].Summary, compaction.SummaryOpenTag) {
 		t.Fatalf("persisted summaries = %+v, want 1 framed summary within committed seqs", saved)
 	}
 	compEvents := compStarter.compactedEvents()
@@ -326,7 +299,8 @@ func TestDefaultWorkerRecoversHTTPContextOverflowAcrossProviders(t *testing.T) {
 			defer server.Close()
 
 			worker, starter := newDirectTestWorker(server.URL)
-			summaryStore := &recordingSummaryStore{}
+			compStarter := &recordingCompactionStarter{recordingTurnStarter: starter}
+			worker.turnStarter = compStarter
 			claim := db.HarnessTurnClaim{
 				Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-ovf"}},
 				CodeSession: db.CodeSession{ExternalID: "cs_ovf", Model: "test"},
@@ -342,10 +316,10 @@ func TestDefaultWorkerRecoversHTTPContextOverflowAcrossProviders(t *testing.T) {
 				Message: cloudharness.InputMessage{GroupID: "t-ovf", Content: cloudharness.UserMessage{Text: "latest question"}},
 			}
 			stepCtx := withStepScope(t.Context(), stepScope{
-				claim:        claim,
-				model:        cfg,
-				summaryStore: summaryStore,
-				loadedSeqs:   []int64{1, 2},
+				claim: claim,
+				model: cfg,
+
+				loadedSeqs: []int64{1, 2},
 			})
 			msg, committed, err := worker.runModelStep(stepCtx, modelStepRequest{
 				claim:   claim,
@@ -365,8 +339,8 @@ func TestDefaultWorkerRecoversHTTPContextOverflowAcrossProviders(t *testing.T) {
 			if len(starter.sessions) != 1 {
 				t.Fatalf("turn sessions = %d, want 1", len(starter.sessions))
 			}
-			saved := summaryStore.snapshot()
-			if len(saved) != 1 || saved[0].upToSeq != 2 {
+			saved := compStarter.summaries
+			if len(saved) != 1 || saved[0].UpToSeq != 2 {
 				t.Fatalf("saved summaries = %+v, want upToSeq=2", saved)
 			}
 		})

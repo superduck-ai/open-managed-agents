@@ -142,31 +142,7 @@ func (d *DB) InspectHarnessToolEvent(ctx context.Context, event HarnessToolEvent
 	if err != nil {
 		return HarnessToolEventInspection{}, err
 	}
-	status, turnRef, wake := classifyHarnessToolTurn(row, found, scope, event.ToolUUID)
-	if status != HarnessToolEventReady {
-		return HarnessToolEventInspection{Status: status, Turn: turnRef, Wake: wake}, nil
-	}
-	toolRow, toolFound, err := mapper.FindTool(ctx, turnRef, event.ToolUUID)
-	if err != nil {
-		return HarnessToolEventInspection{}, err
-	}
-	if !toolFound || toolRow.Result != nil ||
-		toolRow.DispatchState == HarnessToolDispatchCancelled ||
-		toolRow.DispatchState == HarnessToolDispatchPendingApproval ||
-		toolRow.DispatchState == HarnessToolDispatchStaged {
-		return HarnessToolEventInspection{Status: HarnessToolEventIgnored}, nil
-	}
-	if row.State == "running" && toolRow.Pool == "" {
-		return HarnessToolEventInspection{Status: HarnessToolEventInFlight, Turn: turnRef}, nil
-	}
-	return HarnessToolEventInspection{
-		Status:      HarnessToolEventReady,
-		Turn:        turnRef,
-		TurnNumber:  row.TurnNumber,
-		StepNumber:  row.StepNumber,
-		TraceAnchor: row.traceAnchor(),
-		Tool:        toolRow.tool(),
-	}, nil
+	return inspectHarnessEventTool(ctx, mapper, row, found, scope, event.ToolUUID)
 }
 
 func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref HarnessTurnRef, toolUUID string, result sessioncontract.HarnessToolResult, events []SessionEvent) (HarnessToolEventSettlement, error) {
@@ -189,26 +165,15 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 		if err != nil {
 			return err
 		}
-		status, turnRef, wake := classifyHarnessToolTurn(row, found, ref, toolUUID)
-		if status != HarnessToolEventReady || (ref.UUID != "" && turnRef.UUID != ref.UUID) {
-			settlement = HarnessToolEventSettlement{Status: status, Wake: wake}
-			return nil
-		}
-		toolRow, toolFound, err := mapper.FindTool(ctx, turnRef, toolUUID)
+		inspection, err := inspectHarnessEventTool(ctx, mapper, row, found, ref, toolUUID)
 		if err != nil {
 			return err
 		}
-		if !toolFound || toolRow.Result != nil ||
-			toolRow.DispatchState == HarnessToolDispatchCancelled ||
-			toolRow.DispatchState == HarnessToolDispatchPendingApproval ||
-			toolRow.DispatchState == HarnessToolDispatchStaged {
-			settlement = HarnessToolEventSettlement{Status: HarnessToolEventIgnored}
+		if inspection.Status != HarnessToolEventReady {
+			settlement = HarnessToolEventSettlement{Status: inspection.Status, Wake: inspection.Wake}
 			return nil
 		}
-		if row.State == "running" && toolRow.Pool == "" {
-			settlement = HarnessToolEventSettlement{Status: HarnessToolEventInFlight}
-			return nil
-		}
+		turnRef := inspection.Turn
 		mediaJSON, err := encodeHarnessToolMedia(result.Media)
 		if err != nil {
 			return err
@@ -247,35 +212,61 @@ func (d *DB) SettleWaitingHarnessTool(ctx context.Context, sessionID string, ref
 			Wake:               nextWake,
 			BatchReady:         batchReady,
 			PromotedExecutions: promoted,
-			MessageID:          toolRow.MessageID,
+			MessageID:          inspection.Tool.MessageID,
 			Events:             stored.Events,
 			TurnNumber:         row.TurnNumber,
 			StepNumber:         row.StepNumber,
 			TraceAnchor:        row.traceAnchor(),
 			AgentExternalID:    session.AgentExternalID,
 			AgentVersion:       session.AgentVersion,
-			Tool:               toolRow.tool(),
+			Tool:               inspection.Tool,
 		}
 		return nil
 	})
 	return settlement, err
 }
 
-func classifyHarnessToolTurn(row harnessTurnRow, found bool, scope HarnessTurnRef, toolUUID string) (HarnessToolEventStatus, HarnessTurnRef, *HarnessWake) {
-	if !found {
-		return HarnessToolEventIgnored, HarnessTurnRef{}, nil
-	}
-	turnRef := row.reference(scope)
-	if row.State == "pending" && row.WakePending && row.ResumeInputKind == HarnessToolResult &&
-		row.ResumeInputUUID != nil && *row.ResumeInputUUID == toolUUID {
-		return HarnessToolEventNeedsWake, turnRef, &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}
+func inspectHarnessEventTool(ctx context.Context, mapper CloudHarnessMapper, row harnessTurnRow, found bool, scope HarnessTurnRef, toolUUID string) (HarnessToolEventInspection, error) {
+	ignored := HarnessToolEventInspection{Status: HarnessToolEventIgnored}
+	if !found || (scope.UUID != "" && scope.UUID != row.UUID) {
+		return ignored, nil
 	}
 	switch row.State {
 	case HarnessWaitingTool, "running", "pending", HarnessWaitingSubagent:
-		return HarnessToolEventReady, turnRef, nil
 	default:
-		return HarnessToolEventIgnored, HarnessTurnRef{}, nil
+		return ignored, nil
 	}
+	ref := row.reference(scope)
+	tool, ok, err := mapper.FindTool(ctx, ref, toolUUID)
+	if err != nil || !ok {
+		return ignored, err
+	}
+	status, wake := classifyHarnessToolEvent(row, ref, tool)
+	if status != HarnessToolEventReady {
+		return HarnessToolEventInspection{Status: status, Turn: ref, Wake: wake}, nil
+	}
+	return HarnessToolEventInspection{
+		Status: status, Turn: ref, Tool: tool.tool(),
+		TurnNumber: row.TurnNumber, StepNumber: row.StepNumber, TraceAnchor: row.traceAnchor(),
+	}, nil
+}
+
+func classifyHarnessToolEvent(row harnessTurnRow, ref HarnessTurnRef, tool harnessToolRow) (HarnessToolEventStatus, *HarnessWake) {
+	switch tool.DispatchState {
+	case HarnessToolDispatchCancelled, HarnessToolDispatchPendingApproval, HarnessToolDispatchStaged:
+		return HarnessToolEventIgnored, nil
+	}
+	if tool.Result != nil {
+		if row.State == "pending" && row.WakePending && row.ResumeInputKind == HarnessToolResult &&
+			row.ResumeInputUUID != nil && *row.ResumeInputUUID != "" {
+			return HarnessToolEventNeedsWake, &HarnessWake{Turn: ref, InputUUID: *row.ResumeInputUUID, Kind: HarnessToolResult}
+		}
+		return HarnessToolEventIgnored, nil
+	}
+	if row.State == "running" && tool.Pool == "" {
+		return HarnessToolEventInFlight, nil
+	}
+	return HarnessToolEventReady, nil
 }
 
 func advanceToolEventBatchTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, turnRef HarnessTurnRef, row harnessTurnRow, batch []harnessToolRow, toolUUID string) (*HarnessWake, bool, error) {
@@ -310,10 +301,11 @@ func advanceToolEventBatchTx(ctx context.Context, executor yourbatis.Executor, m
 			if decision.Action == harness.TurnActionResumeTool {
 				taskUUID = decision.NextToolID
 			}
-			if err := applyWaitingToolBatchDecisionTx(ctx, executor, mapper, turnRef, row, batch, decision, HarnessToolResult, taskUUID, toolUUID); err != nil {
+			wakeUUID := uuid.NewString()
+			if err := applyWaitingToolBatchDecisionTx(ctx, executor, mapper, turnRef, row, batch, decision, HarnessToolResult, taskUUID, wakeUUID); err != nil {
 				return nil, false, err
 			}
-			return &HarnessWake{Turn: turnRef, InputUUID: toolUUID, Kind: HarnessToolResult}, false, nil
+			return &HarnessWake{Turn: turnRef, InputUUID: wakeUUID, Kind: HarnessToolResult}, false, nil
 		default:
 			return nil, false, ErrInvalidState
 		}

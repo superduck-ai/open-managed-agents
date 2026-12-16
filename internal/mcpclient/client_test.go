@@ -407,3 +407,72 @@ func TestCallToolPropagatesTraceContextInMeta(t *testing.T) {
 		t.Fatalf("unexpected tools/call _meta: %+v", gotMeta)
 	}
 }
+
+func TestCallToolReportsUncertainOutcomeOnlyAfterPossibleDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name                      string
+		status                    int
+		notForwarded, initFailure bool
+		state                     string
+		unknown                   bool
+	}{
+		{"dropped reply", 502, false, false, db.HarnessMCPCallStateConnectionFailed, true},
+		{"connection closed", 0, false, false, db.HarnessMCPCallStateConnectionFailed, true},
+		{"rpc error", 200, false, false, db.HarnessMCPCallStateFailed, false},
+		{"not forwarded", 502, true, false, db.HarnessMCPCallStateFailed, false},
+		{"handshake", 502, false, true, db.HarnessMCPCallStateConnectionFailed, false},
+		{"authentication", 401, false, false, db.HarnessMCPCallStateAuthFailed, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+				}
+				if json.NewDecoder(r.Body).Decode(&req) != nil {
+					w.WriteHeader(400)
+					return
+				}
+				switch req.Method {
+				case "initialize":
+					if !tc.initFailure {
+						w.Header().Set("Content-Type", "application/json")
+						_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{"tools": struct{}{}}, "serverInfo": map[string]string{"name": "bench", "version": "1"}}})
+						return
+					}
+				case "tools/call":
+					calls.Add(1)
+				default:
+					w.WriteHeader(202)
+					return
+				}
+				if tc.status == 200 {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32602, "message": "invalid arguments"}})
+					return
+				}
+				if tc.notForwarded {
+					w.Header().Set(headerNotForwarded, "true")
+				}
+				if tc.status == 0 {
+					panic(http.ErrAbortHandler)
+				}
+				http.Error(w, "upstream unavailable", tc.status)
+			}))
+			defer srv.Close()
+			result := CallTool(t.Context(), srv.Client().Transport, CallRequest{ServerURL: srv.URL, RemoteToolName: "record"}, nil)
+			want := int32(1)
+			if tc.initFailure {
+				want = 0
+			}
+			if calls.Load() != want || result.State != tc.state || strings.Contains(result.ErrorMessage, "outcome is unknown") != tc.unknown || strings.Contains(result.ErrorMessage, "Verify external state") != tc.unknown {
+				t.Fatalf("calls=%d result=%+v", calls.Load(), result)
+			}
+		})
+	}
+}

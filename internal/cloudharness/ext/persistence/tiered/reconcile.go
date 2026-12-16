@@ -259,6 +259,12 @@ func isEntryValidAgainstWatermark(entry *cachedEntry, wm persistence.Watermark) 
 	if wm.MessageCount < entry.MaxSeq || wm.LatestSummaryAt < entry.SummarySeq {
 		return false
 	}
+	if wm.HistoryEpoch != 0 && entry.HistoryEpoch != wm.HistoryEpoch {
+		return false
+	}
+	if wm.LatestMessageID != "" && wm.MessageCount == entry.MaxSeq && len(entry.Messages) > 0 && entry.Messages[len(entry.Messages)-1].ID != wm.LatestMessageID {
+		return false
+	}
 	expectedStart := entry.SummarySeq + 1
 	if len(entry.Messages) > 0 && entry.Messages[0].Seq != expectedStart {
 		return false
@@ -450,8 +456,9 @@ func (c *Cache) coldBuild(
 ) (*cachedEntry, int, error) {
 	entry := &cachedEntry{
 		ThreadEntry: persistence.ThreadEntry{
-			SessionUUID: sessionUUID,
-			ThreadUUID:  string(threadID),
+			SessionUUID:  sessionUUID,
+			ThreadUUID:   string(threadID),
+			HistoryEpoch: wm.HistoryEpoch,
 		},
 		messageIDs: make(map[string]struct{}),
 	}

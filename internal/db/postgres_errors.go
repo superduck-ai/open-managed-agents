@@ -27,3 +27,13 @@ func isUniqueViolationOnConstraint(err error, constraintName string) bool {
 		pgErr.Code == postgresUniqueViolationCode &&
 		pgErr.ConstraintName == constraintName
 }
+
+func IsRetryableTransactionRollback(err error) bool {
+	for err != nil {
+		if pg, ok := err.(*pgconn.PgError); ok {
+			return pg.Code == "40001" || pg.Code == "40P01"
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}

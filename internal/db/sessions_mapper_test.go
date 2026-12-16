@@ -10,19 +10,19 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
-func TestSessionThreadMapperPrimaryExternalID(t *testing.T) {
+func TestSessionThreadMapperPrimaryIdentity(t *testing.T) {
 	for _, found := range []bool{false, true} {
-		response := mapperTestResponse{columns: []string{"external_id"}}
+		response := mapperTestResponse{columns: []string{"uuid", "external_id"}}
 		if found {
-			response.rows = [][]driver.Value{{"sthr_primary"}}
+			response.rows = [][]driver.Value{{"thread", "sthr_primary"}}
 		}
 		executor := newMapperTestExecutor(t, response)
-		id, gotFound, err := NewSessionThreadMapper(executor).FindPrimaryExternalID(t.Context(), "workspace", "session")
-		if err != nil || gotFound != found || (found && id != "sthr_primary") {
+		id, gotFound, err := NewSessionThreadMapper(executor).FindPrimaryIdentity(t.Context(), "workspace", "session")
+		if err != nil || gotFound != found || (found && (id.UUID != "thread" || id.ExternalID != "sthr_primary")) {
 			t.Fatalf("primary identity = %q, %t, %v", id, gotFound, err)
 		}
-		assertMapperTestExecution(t, executor, "SessionThreadMapper.FindPrimaryExternalID", yourbatis.StatementSelect, []any{"workspace", "session"})
-		want := "SELECT external_id FROM session_threads WHERE workspace_uuid = $1 AND session_external_id = $2 AND parent_thread_uuid IS NULL AND deleted_at IS NULL ORDER BY created_at ASC, uuid ASC LIMIT 1"
+		assertMapperTestExecution(t, executor, "SessionThreadMapper.FindPrimaryIdentity", yourbatis.StatementSelect, []any{"workspace", "session"})
+		want := "SELECT uuid, external_id FROM session_threads WHERE workspace_uuid = $1 AND session_external_id = $2 AND parent_thread_uuid IS NULL AND deleted_at IS NULL ORDER BY created_at ASC, uuid ASC LIMIT 1"
 		if got := strings.Join(strings.Fields(executor.bound.SQL), " "); got != want {
 			t.Fatalf("primary identity SQL = %s", got)
 		}
@@ -476,4 +476,30 @@ func TestHarnessEventPageUsesInsertionOrderForCursorAndOrdering(t *testing.T) {
 		wantArgumentNames: []string{"workspaceUUID", "sessionExternalID"},
 		wantSQLFragments:  []string{"SELECT processed_at", "workspace_uuid = $1", "session_external_id = $2", "ORDER BY processed_at DESC, id DESC", "LIMIT 1"},
 	})
+}
+
+func TestTokenSessionStatements(t *testing.T) {
+	d := yourbatis.DialectPostgres
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: harnessLLMMapperLockTokenSessionStatement, bound: buildHarnessLLMMapperLockTokenSession(d, "w", "s"),
+		wantID: "HarnessLLMMapper.LockTokenSession", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"workspaceUUID", "sessionID"},
+		wantSQLFragments:  []string{"workspace_uuid=$1", "external_id=$2", "deleted_at IS NULL", "FOR UPDATE", "budget_reached_at", "'active_seconds'"},
+		wantSQLAbsent:     []string{"oma_session_activity_projection", "agent_snapshot"},
+	})
+	for _, cache := range []bool{false, true} {
+		usage := SessionUsageIncrement{}
+		args := []string{"usage.InputTokens", "usage.OutputTokens", "usage.CacheReadInputTokens"}
+		if cache {
+			usage.CacheCreation5mInputTokens = new(int64(1))
+			args = append(args, "usage.CacheCreation5mInputTokens", "usage.CacheCreation1hInputTokens")
+		}
+		names := append([]string{}, args...)
+		names = append(names, "workspaceUUID", "threadUUID", "sessionUUID")
+		names = append(names, args...)
+		names = append(names, "workspaceUUID", "sessionUUID")
+		assertMapperBuilderContract(t, mapperBuilderContract{statement: sessionMapperAddUsageStatement, bound: buildSessionMapperAddUsage(d, "w", "s", "t", usage),
+			wantID: "SessionMapper.AddUsage", wantKind: yourbatis.StatementUpdate, wantArgumentNames: names,
+			wantSQLFragments: []string{"UPDATE session_threads", "UPDATE sessions", "RETURNING COALESCE(usage", "'active_seconds' AS usage"}, wantSQLAbsent: []string{"oma_session_activity_projection", "agent_snapshot"}})
+	}
 }

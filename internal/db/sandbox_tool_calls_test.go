@@ -8,6 +8,43 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
+func TestLostSandboxToolCallPreservesFirstAudit(t *testing.T) {
+	size := int64(40000)
+	key, digest := "retry", "same"
+	for _, tc := range []struct {
+		name, audit string
+		report      SandboxToolCallReport
+		conflict    bool
+	}{
+		{"different inline", `{"content": []}`, SandboxToolCallReport{Result: []byte(`{"content":[{"type":"text","text":"new"}]}`)}, true},
+		{"different object", `{"object_key":"original","bytes":40000,"sha256":"other"}`, SandboxToolCallReport{ResultObjectKey: &key, ResultSHA256: &digest, ResultBytes: &size}, true},
+		{"inline after object", `{"object_key":"original","bytes":40000,"sha256":"same"}`, SandboxToolCallReport{Result: []byte(`{"content":[]}`)}, true},
+		{"same object uploaded again", `{"object_key":"original","bytes":40000,"sha256":"same"}`, SandboxToolCallReport{ResultObjectKey: &key, ResultSHA256: &digest, ResultBytes: &size}, false},
+		{"same inline JSONB", `{"content": [], "isError": false}`, SandboxToolCallReport{Result: []byte(`{"isError":false,"content":[]}`)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := sandboxToolCallRow{State: "lost", LateResult: []byte(tc.audit)}
+			report := tc.report
+			report.Event = "succeeded"
+			err := recordCompletedToolCallReport(&row, report)
+			if tc.conflict && !errors.Is(err, ErrToolCallConflict) || !tc.conflict && err != nil || string(row.LateResult) != tc.audit {
+				t.Fatalf("audit preserved=%t err=%v", string(row.LateResult) == tc.audit, err)
+			}
+		})
+	}
+}
+
+func TestLostSandboxToolCallRejectsNonResultReports(t *testing.T) {
+	const audit = `{"object_key":"audit"}`
+	for _, event := range []string{"oauth_wait", "oauth_resume", "unknown"} {
+		row := sandboxToolCallRow{State: "lost", LateResult: []byte(audit)}
+		err := applySandboxToolCallReport(&row, SandboxToolCallReport{Event: event}, time.Now())
+		if !errors.Is(err, ErrToolCallConflict) || string(row.LateResult) != audit {
+			t.Errorf("%s: audit preserved=%t, err=%v", event, string(row.LateResult) == audit, err)
+		}
+	}
+}
+
 func TestSandboxToolCallOAuthWaitKeepsLeaseAndCancellation(t *testing.T) {
 	now := time.Now().UTC()
 	lease := now.Add(time.Minute)
@@ -201,7 +238,7 @@ func TestSandboxToolCallClaimSQLAndBindings(t *testing.T) {
 	now := time.Date(2026, time.November, 13, 0, 0, 0, 0, time.UTC)
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperLockHarnessSessionStatement, bound: buildSandboxToolCallMapperLockHarnessSession(yourbatis.DialectPostgres, scope, "session-uuid"), wantID: "SandboxToolCallMapper.LockHarnessSession", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "sessionUUID"}, wantSQLFragments: []string{"cs.organization_uuid = $1", "cs.workspace_uuid = $2", "cs.external_id = $3", "s.uuid = $4", "s.execution_runtime = 'cloud_harness'", "s.archived_at IS NULL", "FOR SHARE OF cs"}})
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperClaimStatement, bound: buildSandboxToolCallMapperClaim(yourbatis.DialectPostgres, scope, "session", now, 3), wantID: "SandboxToolCallMapper.Claim", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "codeSessionUUID", "now", "limit"}, wantSQLFragments: []string{"organization_uuid = $1", "workspace_uuid = $2", "state = 'pending'", "deadline_at > $4", "ORDER BY id", "FOR UPDATE SKIP LOCKED"}})
-	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperClaimDueStatement, bound: buildSandboxToolCallMapperClaimDue(yourbatis.DialectPostgres, now, 64), wantID: "SandboxToolCallMapper.ClaimDue", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"now", "now", "now", "now", "now", "now", "limit"}, wantSQLFragments: []string{"state = 'cancel_requested' AND (lease_expires_at + INTERVAL '30 seconds' <= $5 OR stop_grace_until <= $6)", "ORDER BY LEAST(", "FOR UPDATE SKIP LOCKED"}})
+	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperClaimDueStatement, bound: buildSandboxToolCallMapperClaimDue(yourbatis.DialectPostgres, now, now.Add(-30*time.Second), 64), wantID: "SandboxToolCallMapper.ClaimDue", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"now", "now", "now", "leaseCutoff", "leaseCutoff", "now", "limit"}, wantSQLFragments: []string{"state IN ('pending','dispatched','running','cancel_requested')", "state = 'cancel_requested' AND (lease_expires_at <= $5 OR stop_grace_until <= $6)", "ORDER BY LEAST(", "FOR UPDATE SKIP LOCKED"}})
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperClaimDueFinalizationsStatement, bound: buildSandboxToolCallMapperClaimDueFinalizations(yourbatis.DialectPostgres, now, 64), wantID: "SandboxToolCallMapper.ClaimDueFinalizations", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"now", "limit"}, wantSQLFragments: []string{"state = 'finalizing' AND finalize_until <= $1", "FOR UPDATE SKIP LOCKED"}})
 }
 

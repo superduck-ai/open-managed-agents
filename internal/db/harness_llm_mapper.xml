@@ -1,0 +1,216 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="HarnessLLMMapper">
+  <sql id="tokenSessionLock">
+    SELECT uuid,organization_uuid,status,execution_runtime,archived_at,budget,budget_reached_at,budget_removed_at,
+      COALESCE(usage, CAST('{}' AS jsonb)) - 'active_seconds' AS usage
+    FROM sessions WHERE workspace_uuid=#{workspaceUUID} AND external_id=#{sessionID} AND deleted_at IS NULL
+    FOR UPDATE
+  </sql>
+  <select id="LockTokenSession" result="optional" resultType="tokenSessionRow">
+    <include refid="tokenSessionLock"/>
+  </select>
+  <select id="TryLockTokenSession" result="optional" resultType="tokenSessionRow">
+    <include refid="tokenSessionLock"/> SKIP LOCKED
+  </select>
+  <insert id="Arm" result="rows">
+    WITH armed AS (
+      INSERT INTO harness_llm_attempts
+        (uuid, operation_uuid, organization_uuid, workspace_uuid, session_uuid, thread_uuid,
+         turn_uuid, worker_epoch, start_event_id, model, price_snapshot, token_state,recoverable)
+      VALUES (#{a.UUID}, #{a.OperationUUID}, #{a.Ref.OrganizationUUID}, #{a.Ref.WorkspaceUUID},
+              #{a.Ref.SessionUUID}, #{a.Ref.ThreadUUID}, #{a.Ref.UUID}, #{a.Epoch}, #{a.StartID}, #{a.Model}, #{price}, 'started',#{a.Recoverable})
+      ON CONFLICT (uuid) DO NOTHING
+      RETURNING organization_uuid, workspace_uuid, session_uuid
+    )
+    INSERT INTO harness_token_totals AS t (organization_uuid, workspace_uuid, session_uuid, pending)
+    SELECT organization_uuid, workspace_uuid, session_uuid, 1 FROM armed
+    ON CONFLICT (organization_uuid, workspace_uuid, session_uuid) DO UPDATE SET pending = t.pending + 1
+  </insert>
+  <select id="LockAttempt" result="optional">
+    SELECT COALESCE(price_snapshot, CAST('null' AS jsonb)) AS price_snapshot,COALESCE(token_usage, CAST('{}' AS jsonb)) AS token_usage,token_state FROM harness_llm_attempts
+    WHERE uuid=#{a.UUID} AND operation_uuid=#{a.OperationUUID}
+      AND organization_uuid=#{a.Ref.OrganizationUUID} AND workspace_uuid=#{a.Ref.WorkspaceUUID}
+      AND session_uuid=#{a.Ref.SessionUUID} AND token_state IS NOT NULL
+    FOR UPDATE
+  </select>
+  <update id="Observe" result="rows">
+    WITH prior AS (
+      SELECT uuid,pricing,cost_usd FROM harness_llm_attempts AS attempt
+      WHERE uuid=#{a.UUID} AND operation_uuid=#{a.OperationUUID}
+        AND organization_uuid=#{a.Ref.OrganizationUUID} AND workspace_uuid=#{a.Ref.WorkspaceUUID}
+        AND session_uuid=#{a.Ref.SessionUUID} AND token_state IN ('started','unknown','partial')
+        <if test="e.FirstPrice != nil">
+          AND token_state='started' AND token_usage IS NULL AND price_snapshot=#{e.FirstPrice}
+          AND EXISTS (SELECT 1 FROM harness_token_totals t WHERE t.organization_uuid=attempt.organization_uuid
+            AND t.workspace_uuid=attempt.workspace_uuid AND t.session_uuid=attempt.session_uuid)
+        </if>
+      FOR UPDATE
+    ), changed AS (
+      UPDATE harness_llm_attempts a SET state=#{e.Outcome},pricing=#{e.Pricing},cost_usd=#{e.Cost},
+        token_state=#{e.State},token_usage=#{e.Usage},input_tokens=#{e.Input},output_tokens=#{e.Output},
+        observed_at=now(), settlement_due=CASE WHEN a.recoverable AND #{e.State} IN ('partial','settled') THEN now() END
+      FROM prior p WHERE a.uuid=p.uuid
+      RETURNING a.organization_uuid, a.workspace_uuid, a.session_uuid,
+        COALESCE(a.cost_usd, 0) - COALESCE(p.cost_usd, 0) AS delta,
+        CAST((a.pricing = 'unresolved') AS int) - CAST((p.pricing = 'unresolved') AS int) AS pending_delta,
+        CAST((a.pricing = 'estimated') AS int) - CAST((p.pricing = 'estimated') AS int) AS estimated_delta
+    )
+    UPDATE harness_token_totals AS t
+    SET cost_usd = t.cost_usd + c.delta, pending = t.pending + c.pending_delta, estimated = t.estimated + c.estimated_delta
+    FROM changed c WHERE t.organization_uuid = c.organization_uuid AND t.workspace_uuid = c.workspace_uuid
+      AND t.session_uuid = c.session_uuid
+  </update>
+  <sql id="recoverable">
+    a.settlement_due IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM harness_thread_state h
+      WHERE h.session_uuid=a.session_uuid AND h.thread_uuid=a.thread_uuid
+        AND h.execution_input_uuid=a.turn_uuid AND h.worker_epoch=a.worker_epoch
+        AND h.execution->>'state'='running' AND h.lease_expires_at &gt; statement_timestamp()
+        AND CAST(h.execution->>'lease_until' AS timestamptz) &gt; statement_timestamp()
+    )
+  </sql>
+  <sql id="recoveryCandidate">
+    SELECT a.workspace_uuid,a.session_uuid,s.external_id AS session_external_id
+    FROM harness_llm_attempts a
+    CROSS JOIN LATERAL (
+      SELECT owner_session.external_id FROM sessions owner_session
+      WHERE owner_session.uuid=a.session_uuid AND owner_session.workspace_uuid=a.workspace_uuid
+        AND owner_session.organization_uuid=a.organization_uuid AND owner_session.deleted_at IS NULL
+      LIMIT 1
+    ) s
+    WHERE <include refid="recoverable"/>
+  </sql>
+  <select id="ListRecovery" resultType="tokenCandidate">
+    WITH RECURSIVE candidates AS (
+      (
+        <include refid="recoveryCandidate"/>
+        <if test="after != nil">
+          AND (a.workspace_uuid,a.session_uuid) &gt; (#{after.WorkspaceUUID},#{after.SessionUUID})
+        </if>
+        ORDER BY a.workspace_uuid,a.session_uuid LIMIT 1
+      )
+      UNION ALL
+      SELECT n.workspace_uuid,n.session_uuid,n.session_external_id
+      FROM candidates c CROSS JOIN LATERAL (
+        <include refid="recoveryCandidate"/>
+        AND (a.workspace_uuid,a.session_uuid) &gt; (c.workspace_uuid,c.session_uuid)
+        ORDER BY a.workspace_uuid,a.session_uuid LIMIT 1
+      ) n
+    )
+    SELECT page.workspace_uuid,page.session_uuid,page.session_external_id,
+      CASE WHEN #{probe} AND count(*) OVER () &lt;= 4 THEN NOT EXISTS (
+          SELECT 1 FROM sessions target
+          WHERE target.workspace_uuid=page.workspace_uuid AND target.uuid=page.session_uuid
+            AND target.deleted_at IS NULL FOR UPDATE OF target SKIP LOCKED
+      ) ELSE false END AS locked
+    FROM (SELECT workspace_uuid,session_uuid,session_external_id FROM candidates LIMIT #{limit}) page
+    ORDER BY workspace_uuid,session_uuid
+  </select>
+  <select id="LockRecovery" resultType="tokenRecoveryRow">
+    SELECT a.uuid,a.thread_uuid,a.start_event_id,COALESCE(a.settlement_event_id,'') AS settlement_event_id,
+      a.model,a.price_snapshot,a.token_usage,a.observed_at,a.token_state
+    FROM harness_llm_attempts a
+    WHERE a.workspace_uuid=#{workspaceUUID} AND a.session_uuid=#{sessionUUID}
+      AND a.settlement_due IS NOT NULL
+      AND NOT EXISTS (
+        WITH locked AS MATERIALIZED (
+          SELECT h.execution,h.lease_expires_at FROM harness_thread_state h
+          WHERE h.session_uuid=a.session_uuid AND h.thread_uuid=a.thread_uuid
+            AND h.execution_input_uuid=a.turn_uuid AND h.worker_epoch=a.worker_epoch
+          FOR UPDATE OF h
+        )
+        SELECT 1 FROM locked WHERE execution->>'state'='running'
+          AND lease_expires_at &gt; clock_timestamp()
+          AND CAST(execution->>'lease_until' AS timestamptz) &gt; clock_timestamp()
+      )
+    ORDER BY a.settlement_due,a.uuid LIMIT #{limit} FOR UPDATE OF a
+    <if test="skipBusy">SKIP LOCKED</if>
+  </select>
+  <update id="BeginRecovery" result="exec">SAVEPOINT token_recovery</update>
+  <update id="UndoRecovery" result="exec">ROLLBACK TO SAVEPOINT token_recovery</update>
+  <update id="ReleaseRecovery" result="exec">RELEASE SAVEPOINT token_recovery</update>
+  <update id="RotateRecovery" result="rows">
+    UPDATE harness_llm_attempts SET settlement_due=clock_timestamp()
+    WHERE workspace_uuid=#{workspaceUUID} AND session_uuid=#{sessionUUID}
+      AND uuid=#{attemptUUID} AND settlement_due IS NOT NULL
+  </update>
+  <update id="WriteRecovery" result="rows">
+    WITH entries AS MATERIALIZED (
+      SELECT x.attempt,x.position,x.payload,x.observed,x.amount,x.cents,x.complete,
+        x.input_tokens,x.output_tokens,x.cache_read,x.cache_write,x.short_cache,x.long_cache,x.searches
+      FROM jsonb_to_recordset(CAST(#{batch.Entries,sensitive=true} AS jsonb)) AS x(
+        attempt uuid,position integer,payload jsonb,observed timestamptz,amount text,cents bigint,complete boolean,
+        input_tokens bigint,output_tokens bigint,cache_read bigint,cache_write bigint,
+        short_cache bigint,long_cache bigint,searches bigint)
+    ), bumped AS (
+      UPDATE session_threads t SET public_event_seq=t.public_event_seq+(SELECT count(*) FROM entries)
+      FROM sessions s
+      WHERE s.organization_uuid=#{batch.OrganizationUUID} AND s.workspace_uuid=#{batch.WorkspaceUUID}
+        AND s.uuid=#{batch.SessionUUID} AND s.deleted_at IS NULL
+        AND t.workspace_uuid=s.workspace_uuid AND t.session_uuid=s.uuid AND t.uuid=#{batch.ThreadUUID}
+        AND t.deleted_at IS NULL
+      RETURNING t.public_event_seq,t.uuid,t.external_id,s.uuid AS session_uuid,s.external_id AS session_external_id,
+        s.organization_uuid,s.workspace_uuid,s.created_by_api_key_uuid
+    ), events AS (
+      INSERT INTO session_events(uuid,external_id,organization_uuid,workspace_uuid,session_uuid,
+        session_external_id,thread_uuid,thread_external_id,event_type,payload,processed_at,created_at,thread_seq)
+      SELECT gen_random_uuid(),x.payload->>'id',b.organization_uuid,b.workspace_uuid,b.session_uuid,
+        b.session_external_id,b.uuid,b.external_id,'span.model_request_end',x.payload,x.observed,x.observed,
+        b.public_event_seq-(SELECT count(*) FROM entries)+x.position
+      FROM bumped b CROSS JOIN entries x ORDER BY x.position
+      ON CONFLICT (workspace_uuid,external_id) DO NOTHING
+      RETURNING workspace_uuid,session_uuid,external_id,payload
+    ), records AS (
+      INSERT INTO usage_records(price_snapshot,finalized,organization_uuid,workspace_uuid,attempt_id,
+        source,session_uuid,session_external_id,api_key_uuid,model,started_at,ended_at,input_tokens,
+        output_tokens,cache_read_tokens,cache_write_tokens,cache_write_5m_tokens,cache_write_1h_tokens,
+        search_requests,model_cents,model_cost_usd,complete,version)
+      SELECT e.payload->'_model_price',true,b.organization_uuid,b.workspace_uuid,e.external_id,
+        'managed_agents',b.session_uuid,b.session_external_id,b.created_by_api_key_uuid,e.payload->>'model',
+        x.observed,x.observed,x.input_tokens,x.output_tokens,x.cache_read,x.cache_write,x.short_cache,x.long_cache,
+        x.searches,x.cents,x.amount,x.complete,'request_cents_v1'
+      FROM events e JOIN entries x ON x.payload->>'id'=e.external_id CROSS JOIN bumped b
+      ON CONFLICT (workspace_uuid,source,attempt_id) DO NOTHING
+      RETURNING attempt_id
+    )
+    UPDATE harness_llm_attempts a SET settlement_event_id=e.external_id,settlement_due=NULL
+    FROM entries x JOIN events e ON x.payload->>'id'=e.external_id JOIN records r ON r.attempt_id=e.external_id
+    WHERE a.uuid=x.attempt AND a.workspace_uuid=e.workspace_uuid AND a.session_uuid=e.session_uuid
+      AND a.recoverable AND a.settlement_due IS NOT NULL AND a.settlement_event_id IS NULL
+      AND (a.start_event_id='' OR e.payload->>'model_request_start_id'=a.start_event_id)
+      AND e.payload->'model_usage' @&gt; a.token_usage
+  </update>
+  <update id="CorrectEvent" result="rows">
+    UPDATE session_events SET payload=#{event.Payload}
+    WHERE workspace_uuid=#{event.WorkspaceUUID} AND session_uuid=#{event.SessionUUID}
+      AND uuid=#{event.UUID} AND event_type='span.model_request_end' AND deleted_at IS NULL
+  </update>
+  <update id="CorrectRecord" result="rows">
+    UPDATE usage_records SET price_snapshot=#{record.PriceSnapshot},model=#{record.Model},
+      input_tokens=#{record.InputTokens},output_tokens=#{record.OutputTokens},
+      cache_read_tokens=#{record.CacheReadTokens},cache_write_tokens=#{record.CacheWriteTokens},
+      cache_write_5m_tokens=#{record.CacheWrite5mTokens},cache_write_1h_tokens=#{record.CacheWrite1hTokens},
+      model_cents=#{record.ModelCents},model_cost_usd=#{record.ModelCostUSD},complete=#{record.Complete}
+    WHERE workspace_uuid=#{record.WorkspaceUUID} AND session_uuid=#{record.SessionUUID}
+      AND attempt_id=#{record.AttemptID} AND source='managed_agents'
+  </update>
+  <select id="LockCosts" resultType="costRollupRow">
+    SELECT CASE WHEN web_search_requests IS NULL THEN '' ELSE COALESCE(model_base,'') END AS model_base,
+      CASE WHEN web_search_requests IS NULL THEN '' ELSE COALESCE(tool_base,'') END AS tool_base,
+      COALESCE(web_search_requests,0) AS web_search_requests, CAST(COALESCE(model_delta,0) AS text) AS model_delta,
+      COALESCE(p.attempts,0) AS attempts,
+      CASE WHEN p.unpriced &gt; 0 THEN '' ELSE CAST(COALESCE(p.amount,0) AS text) END AS amount
+    FROM (SELECT 1 AS seed) seed
+    LEFT JOIN (
+      SELECT model_base,tool_base,web_search_requests,model_delta FROM session_cost_rollups
+      WHERE workspace_uuid=#{workspaceUUID} AND session_uuid=#{sessionUUID} FOR UPDATE
+    ) costs ON true
+    LEFT JOIN harness_pending_costs p ON p.workspace_uuid=#{workspaceUUID} AND p.session_uuid=#{sessionUUID}
+  </select>
+  <insert id="SaveCosts" result="exec">
+    INSERT INTO session_cost_rollups(workspace_uuid,session_uuid,model_base,tool_base,web_search_requests)
+    VALUES(#{workspaceUUID},#{sessionUUID},#{model},#{tool},#{searches})
+    ON CONFLICT(workspace_uuid,session_uuid) DO UPDATE SET
+      model_base=excluded.model_base,web_search_requests=excluded.web_search_requests,tool_base=excluded.tool_base,model_delta=0
+  </insert>
+</mapper>

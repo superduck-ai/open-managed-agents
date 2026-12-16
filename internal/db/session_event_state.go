@@ -433,7 +433,7 @@ func applySessionEventState(ctx context.Context, executor yourbatis.Executor, se
 		if err != nil {
 			return false, err
 		}
-		session.Usage = row.session().Usage
+		session.Usage = row.Usage
 	}
 	if status, ok := maevents.ThreadStatus(event.EventType); ok {
 		threadID := event.StatusThreadID

@@ -71,9 +71,6 @@ func decodeSandboxProvision(data []byte) (sandboxProvisionEnvelope, error) {
 }
 
 func (q *Queue) PublishSandboxProvision(ctx context.Context, provision db.HarnessSandboxProvision) error {
-	if q == nil || q.js == nil {
-		return nil
-	}
 	envelope := sandboxProvisionEnvelope{
 		Version:          sandboxProvisionVersion,
 		OrganizationUUID: provision.OrganizationUUID,
@@ -93,7 +90,7 @@ func (q *Queue) PublishSandboxProvision(ctx context.Context, provision db.Harnes
 	}
 	subject := sandboxProvisionSubject(envelope.SessionUUID, envelope.CodeSessionUUID)
 	msgID := sandboxProvisionMessageID(envelope.CodeSessionUUID, envelope.Generation, envelope.Attempt)
-	return publishWithDedup(ctx, q.js, subject, payload, msgID)
+	return q.publishWithDedup(ctx, SandboxProvisionStreamName, subject, payload, msgID)
 }
 
 func (q *Queue) ConsumeSandboxProvisions(

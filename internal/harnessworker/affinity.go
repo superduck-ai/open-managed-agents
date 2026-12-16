@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
+	"math/rand/v2"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
@@ -15,12 +18,41 @@ import (
 )
 
 const (
-	AffinityShardCount       = 32
-	WorkersKVBucketName      = "OMA_HARNESS_WORKERS"
-	workerPresenceTTL        = 6 * time.Second
-	workerHeartbeatInterval  = 2 * time.Second
-	workerDeregisterDeadline = 2 * time.Second
+	AffinityShardCount        = 32
+	WorkersKVBucketName       = "OMA_HARNESS_WORKERS"
+	workerPresenceTTL         = 10 * time.Second
+	workerHeartbeatInterval   = 3 * time.Second
+	workerMinHeartbeatWait    = 200 * time.Millisecond
+	workerLimitMarkerTTL      = 30 * time.Second
+	workerInitialSyncTimeout  = 3 * time.Second
+	workerReconcileInterval   = 60 * time.Second
+	workerHeartbeatJitter     = 0.1
+	workerKVOpTimeout         = 2 * time.Second
+	workerDeregisterDeadline  = 2 * time.Second
+	minShardPullExpiry        = time.Second
+	minShardPullHeartbeat     = 500 * time.Millisecond
+	defaultShardPullExpiry    = 5 * time.Second
+	maxShardPullExpiry        = 5 * time.Second
+	defaultShardPullHeartbeat = 1500 * time.Millisecond
 )
+
+func shardPullTimings(wait time.Duration) (time.Duration, time.Duration) {
+	expiry := wait
+	if expiry <= 0 {
+		expiry = defaultShardPullExpiry
+	}
+	if expiry < minShardPullExpiry {
+		expiry = minShardPullExpiry
+	}
+	if expiry > maxShardPullExpiry {
+		expiry = maxShardPullExpiry
+	}
+	heartbeat := min(defaultShardPullHeartbeat, expiry/3)
+	if heartbeat < minShardPullHeartbeat {
+		heartbeat = minShardPullHeartbeat
+	}
+	return expiry, heartbeat
+}
 
 func SessionShard(sessionUUID string) int {
 	return int(xxhash.Sum64String(sessionUUID) % AffinityShardCount)
@@ -108,6 +140,144 @@ func heartbeatPayload() []byte {
 	return []byte(strconv.FormatInt(time.Now().UnixMilli(), 10))
 }
 
+type presenceOptions struct {
+	heartbeatInterval  time.Duration
+	initialSyncTimeout time.Duration
+	reconcileInterval  time.Duration
+	jitter             float64
+	kvOpTimeout        time.Duration
+}
+
+func defaultPresenceOptions() presenceOptions {
+	return presenceOptions{
+		heartbeatInterval:  workerHeartbeatInterval,
+		initialSyncTimeout: workerInitialSyncTimeout,
+		reconcileInterval:  workerReconcileInterval,
+		jitter:             workerHeartbeatJitter,
+		kvOpTimeout:        workerKVOpTimeout,
+	}
+}
+
+func jitteredDuration(base time.Duration, fraction float64) time.Duration {
+	if base <= 0 || fraction <= 0 {
+		return base
+	}
+	factor := 1 + (rand.Float64()*2-1)*fraction
+	d := time.Duration(float64(base) * factor)
+	if d <= 0 {
+		return base
+	}
+	return d
+}
+
+func updateMembership(members map[string]struct{}, selfKey string, entry jetstream.KeyValueEntry) bool {
+	key := entry.Key()
+	if key == "" || key == selfKey {
+		return false
+	}
+	_, exists := members[key]
+	switch entry.Operation() {
+	case jetstream.KeyValueDelete, jetstream.KeyValuePurge:
+		if !exists {
+			return false
+		}
+		delete(members, key)
+	default:
+		if exists {
+			return false
+		}
+		members[key] = struct{}{}
+	}
+	return true
+}
+
+func reconcileMemberSet(members map[string]struct{}, selfKey string, keys []string) bool {
+	next := make(map[string]struct{}, len(keys)+1)
+	next[selfKey] = struct{}{}
+	for _, k := range keys {
+		if k != "" {
+			next[k] = struct{}{}
+		}
+	}
+	if maps.Equal(members, next) {
+		return false
+	}
+	clear(members)
+	maps.Copy(members, next)
+	return true
+}
+
+func putWorkerPresence(ctx context.Context, kv jetstream.KeyValue, selfKey string, timeout time.Duration) error {
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, err := kv.Put(opCtx, selfKey, heartbeatPayload())
+	return err
+}
+
+func sendHeartbeatStatus(ch chan bool, healthy bool) {
+	select {
+	case ch <- healthy:
+	default:
+		select {
+		case <-ch:
+		default:
+		}
+		select {
+		case ch <- healthy:
+		default:
+		}
+	}
+}
+
+func resetTimer(timer *time.Timer, d time.Duration) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timer.Reset(d)
+}
+
+func nextHeartbeatWait(target, elapsed time.Duration) time.Duration {
+	minWait := min(workerMinHeartbeatWait, target)
+	if remaining := target - elapsed; remaining > minWait {
+		return remaining
+	}
+	return minWait
+}
+
+func runWorkerHeartbeatLoop(
+	ctx context.Context,
+	kv jetstream.KeyValue,
+	selfKey string,
+	initialHealthy bool,
+	opts presenceOptions,
+	statusCh chan bool,
+) {
+	healthy := initialHealthy
+	timer := time.NewTimer(jitteredDuration(opts.heartbeatInterval, opts.jitter))
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			startedAt := time.Now()
+			nextHealthy := putWorkerPresence(ctx, kv, selfKey, opts.kvOpTimeout) == nil
+			if ctx.Err() != nil {
+				return
+			}
+			if nextHealthy != healthy {
+				healthy = nextHealthy
+				sendHeartbeatStatus(statusCh, healthy)
+			}
+			target := jitteredDuration(opts.heartbeatInterval, opts.jitter)
+			timer.Reset(nextHeartbeatWait(target, time.Since(startedAt)))
+		}
+	}
+}
+
 func watchShardOwnership(
 	ctx context.Context,
 	kv jetstream.KeyValue,
@@ -115,13 +285,27 @@ func watchShardOwnership(
 	logger *slog.Logger,
 	onChange func([]int),
 ) {
+	watchShardOwnershipWithOptions(ctx, kv, rawWorkerID, logger, onChange, defaultPresenceOptions())
+}
+
+func watchShardOwnershipWithOptions(
+	ctx context.Context,
+	kv jetstream.KeyValue,
+	rawWorkerID string,
+	logger *slog.Logger,
+	onChange func([]int),
+	opts presenceOptions,
+) {
 	if kv == nil {
 		onChange(allAffinityShards())
 		<-ctx.Done()
 		return
 	}
+	if opts.initialSyncTimeout <= 0 {
+		opts.initialSyncTimeout = workerInitialSyncTimeout
+	}
 	selfKey := sanitizeWorkerKVKey(rawWorkerID)
-	defer deregisterWorkerPresence(kv, selfKey)
+	deregister := sync.OnceFunc(func() { deregisterWorkerPresence(kv, selfKey) })
 
 	var current []int
 	apply := func(next []int) {
@@ -131,54 +315,75 @@ func watchShardOwnership(
 		}
 	}
 
-	registered := false
-	if _, err := kv.Put(ctx, selfKey, heartbeatPayload()); err != nil {
+	degraded := false
+	if err := putWorkerPresence(ctx, kv, selfKey, opts.kvOpTimeout); err != nil {
 		if logger != nil && ctx.Err() == nil {
 			logger.WarnContext(ctx, "harness worker presence registration failed; falling back to all shards", "worker_id", selfKey, "error", err)
 		}
+		degraded = true
 		apply(allAffinityShards())
-	} else {
-		registered = true
 	}
 
-	for ctx.Err() == nil {
-		if !registered {
-			if !waitHeartbeatTick(ctx) {
-				return
-			}
-			if _, err := kv.Put(ctx, selfKey, heartbeatPayload()); err != nil {
-				apply(allAffinityShards())
-				continue
-			}
-		}
+	initialHealthy := !degraded
+	hbCtx, stopHeartbeat := context.WithCancel(ctx)
+	hbStatusCh := make(chan bool, 1)
+	var hbWG sync.WaitGroup
+	hbWG.Go(func() {
+		runWorkerHeartbeatLoop(hbCtx, kv, selfKey, initialHealthy, opts, hbStatusCh)
+	})
+	shutdownHeartbeatAndDeregister := func() {
+		stopHeartbeat()
+		hbWG.Wait()
+		deregister()
+	}
+	defer shutdownHeartbeatAndDeregister()
 
-		watcher, err := kv.WatchAll(ctx)
+	for ctx.Err() == nil {
+		watcher, err := kv.WatchAll(ctx, jetstream.MetaOnly())
 		if err != nil {
-			apply(refreshOwnedFromKeys(ctx, kv, selfKey))
-			if !waitHeartbeatTick(ctx) {
-				return
+			if !degraded {
+				apply(refreshOwnedFromKeys(ctx, kv, selfKey, opts.kvOpTimeout))
 			}
-			_, putErr := kv.Put(ctx, selfKey, heartbeatPayload())
-			registered = putErr == nil
-			if !registered {
-				apply(allAffinityShards())
-			}
+			degraded = waitRetryWatch(ctx, selfKey, logger, opts, degraded, hbStatusCh, apply)
 			continue
 		}
 
-		registered = runWatchedMembershipLoop(ctx, kv, watcher, selfKey, apply)
+		degraded = runWatchedMembershipLoop(ctx, kv, watcher, selfKey, logger, degraded, opts, hbStatusCh, apply)
+		if ctx.Err() != nil {
+			shutdownHeartbeatAndDeregister()
+		}
 		_ = watcher.Stop()
 	}
 }
 
-func waitHeartbeatTick(ctx context.Context) bool {
-	timer := time.NewTimer(workerHeartbeatInterval)
+func waitRetryWatch(
+	ctx context.Context,
+	selfKey string,
+	logger *slog.Logger,
+	opts presenceOptions,
+	degraded bool,
+	hbStatusCh <-chan bool,
+	apply func([]int),
+) bool {
+	timer := time.NewTimer(jitteredDuration(opts.heartbeatInterval, opts.jitter))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
+		return degraded
+	case healthy := <-hbStatusCh:
+		if !healthy {
+			if !degraded && logger != nil && ctx.Err() == nil {
+				logger.WarnContext(ctx, "harness worker heartbeat failed; falling back to all shards", "worker_id", selfKey)
+			}
+			apply(allAffinityShards())
+			return true
+		}
+		if degraded && logger != nil && ctx.Err() == nil {
+			logger.InfoContext(ctx, "harness worker heartbeat recovered; resuming shard affinity", "worker_id", selfKey)
+		}
 		return false
 	case <-timer.C:
-		return true
+		return degraded
 	}
 }
 
@@ -187,65 +392,120 @@ func runWatchedMembershipLoop(
 	kv jetstream.KeyValue,
 	watcher jetstream.KeyWatcher,
 	selfKey string,
+	logger *slog.Logger,
+	degraded bool,
+	opts presenceOptions,
+	hbStatusCh <-chan bool,
 	apply func([]int),
 ) bool {
 	members := map[string]struct{}{selfKey: {}}
 	initialSynced := false
-	ticker := time.NewTicker(workerHeartbeatInterval)
-	defer ticker.Stop()
+	reconcileTimer := time.NewTimer(opts.initialSyncTimeout)
+	defer reconcileTimer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return true
+			return degraded
+		case healthy := <-hbStatusCh:
+			degraded = handleHeartbeatStatus(ctx, kv, selfKey, logger, members, degraded, healthy, initialSynced, opts.kvOpTimeout, apply)
 		case entry, ok := <-watcher.Updates():
 			if !ok {
-				return true
+				if logger != nil && ctx.Err() == nil {
+					logger.WarnContext(ctx, "harness worker membership watch closed; reconnecting", "worker_id", selfKey)
+				}
+				return degraded
 			}
 			if entry == nil {
 				initialSynced = true
-				apply(ownedFromMemberSet(selfKey, members))
+				resetTimer(reconcileTimer, jitteredDuration(opts.reconcileInterval, opts.jitter))
+				if !degraded {
+					apply(ownedFromMemberSet(selfKey, members))
+				}
 				continue
 			}
-			switch entry.Operation() {
-			case jetstream.KeyValueDelete, jetstream.KeyValuePurge:
-				if entry.Key() != selfKey {
-					delete(members, entry.Key())
-				}
-			default:
-				members[entry.Key()] = struct{}{}
-			}
-			if initialSynced {
+			if updateMembership(members, selfKey, entry) && initialSynced && !degraded {
 				apply(ownedFromMemberSet(selfKey, members))
 			}
-		case <-ticker.C:
-			if _, err := kv.Put(ctx, selfKey, heartbeatPayload()); err != nil {
-				apply(allAffinityShards())
-				return false
+		case <-reconcileTimer.C:
+			changed, ok := reconcileFromKV(ctx, kv, selfKey, members, opts.kvOpTimeout)
+			if !initialSynced && !ok {
+				if logger != nil && ctx.Err() == nil {
+					logger.WarnContext(ctx, "harness worker initial membership sync timed out; reconnecting watch", "worker_id", selfKey)
+				}
+				return degraded
 			}
-			syncMemberMapFromKV(ctx, kv, selfKey, members)
-			initialSynced = true
-			apply(ownedFromMemberSet(selfKey, members))
+			if ok {
+				if initialSynced && changed && logger != nil && ctx.Err() == nil {
+					logger.InfoContext(ctx, "harness worker membership reconciled drift", "worker_id", selfKey, "member_count", len(members))
+				}
+				if changed || !initialSynced {
+					initialSynced = true
+					if !degraded {
+						apply(ownedFromMemberSet(selfKey, members))
+					}
+				}
+			}
+			reconcileTimer.Reset(jitteredDuration(opts.reconcileInterval, opts.jitter))
 		}
 	}
 }
 
-func syncMemberMapFromKV(ctx context.Context, kv jetstream.KeyValue, selfKey string, members map[string]struct{}) {
-	keys, err := kv.Keys(ctx)
-	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
-		return
-	}
-	clear(members)
-	members[selfKey] = struct{}{}
-	for _, k := range keys {
-		if k != "" {
-			members[k] = struct{}{}
+func handleHeartbeatStatus(
+	ctx context.Context,
+	kv jetstream.KeyValue,
+	selfKey string,
+	logger *slog.Logger,
+	members map[string]struct{},
+	degraded bool,
+	healthy bool,
+	initialSynced bool,
+	timeout time.Duration,
+	apply func([]int),
+) bool {
+	if !healthy {
+		if !degraded && logger != nil && ctx.Err() == nil {
+			logger.WarnContext(ctx, "harness worker heartbeat failed; falling back to all shards", "worker_id", selfKey)
 		}
+		apply(allAffinityShards())
+		return true
 	}
+	if !degraded {
+		return false
+	}
+	if logger != nil && ctx.Err() == nil {
+		logger.InfoContext(ctx, "harness worker heartbeat recovered; resuming shard affinity", "worker_id", selfKey)
+	}
+	_, ok := reconcileFromKV(ctx, kv, selfKey, members, timeout)
+	if initialSynced || ok {
+		apply(ownedFromMemberSet(selfKey, members))
+	}
+	return false
 }
 
-func refreshOwnedFromKeys(ctx context.Context, kv jetstream.KeyValue, selfKey string) []int {
-	keys, err := kv.Keys(ctx)
+func reconcileFromKV(
+	ctx context.Context,
+	kv jetstream.KeyValue,
+	selfKey string,
+	members map[string]struct{},
+	timeout time.Duration,
+) (bool, bool) {
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	keys, err := kv.Keys(opCtx)
+	if err != nil {
+		if errors.Is(err, jetstream.ErrNoKeysFound) {
+			return reconcileMemberSet(members, selfKey, nil), true
+		}
+		return false, false
+	}
+	return reconcileMemberSet(members, selfKey, keys), true
+}
+
+func refreshOwnedFromKeys(ctx context.Context, kv jetstream.KeyValue, selfKey string, timeout time.Duration) []int {
+	opCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	keys, err := kv.Keys(opCtx)
 	if err != nil && !errors.Is(err, jetstream.ErrNoKeysFound) {
 		return allAffinityShards()
 	}

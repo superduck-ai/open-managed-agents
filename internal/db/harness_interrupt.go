@@ -714,9 +714,40 @@ func harnessInterruptedToolHistoryText(tool harnessToolRow, userCancel bool) str
 	return harness.ToolNotStartedText
 }
 
+func stopHarnessSandboxBatch(ctx context.Context, mapper SandboxToolCallMapper, ref HarnessTurnRef, batch []harnessToolRow) error {
+	for _, tool := range batch {
+		if tool.SandboxCallUUID == nil || tool.Result != nil {
+			continue
+		}
+		call, found, err := mapper.Lock(ctx, ref.OrganizationUUID, ref.WorkspaceUUID, *tool.SandboxCallUUID)
+		if err != nil {
+			return err
+		}
+		if !found || call.ExternalID != tool.UUID {
+			return ErrInvalidState
+		}
+		if call.State != "pending" && call.State != "dispatched" && call.State != "running" {
+			continue
+		}
+		now, err := mapper.Now(ctx)
+		if err != nil {
+			return err
+		}
+		stopSandboxToolCall(&call, "user", now)
+		call.UpdatedAt = now
+		if err := mapper.Update(ctx, call); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func stopHarnessPendingTools(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, ref HarnessTurnRef, row harnessTurnRow) ([]harness.MessageWithID, []harnessToolRow, error) {
 	batch, err := harnessHistoryToolBatch(ctx, mapper, ref, row)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := stopHarnessSandboxBatch(ctx, NewSandboxToolCallMapper(executor), ref, batch); err != nil {
 		return nil, nil, err
 	}
 	if err := mapper.CancelTurnToolExecutions(ctx, ref); err != nil {

@@ -50,9 +50,10 @@ type harnessDirectRuntime interface {
 }
 
 type modelTurnSession interface {
+	CheckRetry(ctx context.Context) error
 	Request() *codesessions.ModelRequest
 	ApplyFrame(ctx context.Context, frame codesessions.HarnessModelFrame) error
-	Abort(ctx context.Context)
+	Abort(ctx context.Context, facts codesessions.HarnessModelFacts)
 }
 
 type modelTurnStarter interface {
@@ -80,12 +81,16 @@ type stepRejectionSettler interface {
 	RejectHarnessStep(ctx context.Context, claim db.HarnessTurnClaim, reason string) error
 }
 
-func (s codeSessionTurnStarter) PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64) error {
-	return s.service.PublishHarnessCompactedEvent(ctx, claim, compactionID, preCompactionTokens)
+func (s codeSessionTurnStarter) PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64, summary *db.HarnessStepSummary) error {
+	return s.service.PublishHarnessCompactedEvent(ctx, claim, compactionID, preCompactionTokens, summary)
 }
 
 func (s codeSessionTurnStarter) RejectHarnessStep(ctx context.Context, claim db.HarnessTurnClaim, reason string) error {
 	return s.service.RejectHarnessStep(ctx, claim, reason)
+}
+
+func (s *codeSessionTurnSession) CheckRetry(ctx context.Context) error {
+	return s.service.CheckHarnessModelRetry(ctx, s.request)
 }
 
 func (s *codeSessionTurnSession) Request() *codesessions.ModelRequest {
@@ -96,8 +101,8 @@ func (s *codeSessionTurnSession) ApplyFrame(ctx context.Context, frame codesessi
 	return s.service.ApplyHarnessModelFrame(ctx, s.request, frame)
 }
 
-func (s *codeSessionTurnSession) Abort(ctx context.Context) {
-	s.service.AbortHarnessModelStream(ctx, s.request)
+func (s *codeSessionTurnSession) Abort(ctx context.Context, facts codesessions.HarnessModelFacts) {
+	s.service.AbortHarnessModelStream(ctx, s.request, facts)
 }
 
 func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
@@ -160,16 +165,18 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 	w.directModels = messages.NewDirectExecutor(w.database, deps.Secrets, logger.With("component", "messages")).
 		WithMetering(billingCalculator).
 		WithFileStore(w.objects)
+	w.directModels.WithTokenLedger(w.database)
 	w.turnStarter = codeSessionTurnStarter{service: codeSessionService}
 	w.directRuntime = codeSessionHandler
 	return w
 }
 
 type directModelRun struct {
-	client   *http.Client
-	call     *messages.DirectCall
-	session  modelTurnSession
-	finished bool
+	client       *http.Client
+	call         *messages.DirectCall
+	session      modelTurnSession
+	finished     bool
+	admissionErr error
 }
 
 func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, compaction bool) (*directModelRun, error) {
@@ -178,6 +185,7 @@ func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, 
 	}
 	run := &directModelRun{}
 	scope := messages.DirectScope{
+		Lease:                   claim.Lease,
 		OrganizationUUID:        claim.Lease.Ref.OrganizationUUID,
 		WorkspaceUUID:           claim.Lease.Ref.WorkspaceUUID,
 		PublicSessionUUID:       claim.Lease.Ref.SessionUUID,
@@ -185,11 +193,19 @@ func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, 
 		CodeSessionExternalID:   claim.CodeSession.ExternalID,
 		SelectedModel:           config.selected,
 		OnStart: func(ctx context.Context, qualifiedModelID string) (*codesessions.ModelRequest, error) {
+			if run.admissionErr != nil {
+				return nil, run.admissionErr
+			}
 			if run.session != nil {
+				if err := run.session.CheckRetry(ctx); err != nil {
+					run.admissionErr = err
+					return nil, err
+				}
 				return run.session.Request(), nil
 			}
 			started, err := w.turnStarter.StartModelTurn(ctx, claim, qualifiedModelID, compaction)
 			if err != nil {
+				run.admissionErr = err
 				return nil, err
 			}
 			run.session = started
@@ -198,6 +214,20 @@ func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, 
 	}
 	run.client, run.call = w.directModels.NewClient(scope)
 	return run, nil
+}
+
+func (r *directModelRun) admissionFailure(ctx context.Context) error {
+	if !r.opened() || !errors.Is(r.admissionErr, db.ErrSessionBudgetReached) {
+		return r.admissionErr
+	}
+	facts, _ := r.facts()
+	if facts.EndedAt.IsZero() {
+		facts.EndedAt = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	if facts.ErrorType == "" {
+		facts.ErrorType = "incomplete_response"
+	}
+	return errors.Join(r.admissionErr, r.finish(ctx, codesessions.HarnessModelFinal{Facts: facts}))
 }
 
 func (r *directModelRun) opened() bool {
@@ -237,6 +267,7 @@ func (r *directModelRun) closeIfUnfinished(ctx context.Context) {
 	}
 	r.finished = true
 	if ctx.Err() != nil {
-		r.session.Abort(ctx)
+		facts, _ := r.facts()
+		r.session.Abort(ctx, facts)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	fantasysdk "charm.land/fantasy"
+	"charm.land/fantasy/providers/anthropic"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
 )
@@ -36,9 +37,11 @@ type FantasyModel struct {
 	providerOptions   fantasysdk.ProviderOptions
 	callbacks         StreamCallbacks
 	allowMaxTokens    bool
+	disableToolCalls  bool
 	routeProvider     string
 	routeModel        string
 	prefixBinding     bool
+	promptCaching     bool
 	streamIdleTimeout time.Duration
 }
 
@@ -131,6 +134,12 @@ func (m *FantasyModel) WithAllowMaxTokens(allow bool) *FantasyModel {
 	return &model
 }
 
+func (m *FantasyModel) WithDisableToolCalls(disable bool) *FantasyModel {
+	model := *m
+	model.disableToolCalls = disable
+	return &model
+}
+
 func (m *FantasyModel) WithRoute(provider, modelID string) *FantasyModel {
 	model := *m
 	model.routeProvider = provider
@@ -141,6 +150,12 @@ func (m *FantasyModel) WithRoute(provider, modelID string) *FantasyModel {
 func (m *FantasyModel) WithPrefixBinding(enabled bool) *FantasyModel {
 	model := *m
 	model.prefixBinding = enabled
+	return &model
+}
+
+func (m *FantasyModel) WithPromptCaching(enabled bool) *FantasyModel {
+	model := *m
+	model.promptCaching = enabled
 	return &model
 }
 
@@ -176,13 +191,21 @@ func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) 
 	}
 	var toolChoice *fantasysdk.ToolChoice
 	if len(m.tools) > 0 {
-		toolChoice = new(fantasysdk.ToolChoiceAuto)
+		if m.disableToolCalls {
+			toolChoice = new(fantasysdk.ToolChoiceNone)
+		} else {
+			toolChoice = new(fantasysdk.ToolChoiceAuto)
+		}
 	}
 	streamCtx := ctx
 	var watchdog *streamWatchdog
 	if m.streamIdleTimeout > 0 {
 		streamCtx, watchdog = startStreamWatchdog(ctx, m.streamIdleTimeout)
 		defer watchdog.stop()
+	}
+	tools := m.tools
+	if m.promptCaching {
+		tools = withAnthropicToolCacheControl(tools)
 	}
 	stream, err := m.model.Stream(streamCtx, fantasysdk.Call{
 		Prompt:           prompt,
@@ -192,7 +215,7 @@ func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) 
 		TopK:             m.topK,
 		PresencePenalty:  m.presencePenalty,
 		FrequencyPenalty: m.frequencyPenalty,
-		Tools:            m.tools,
+		Tools:            tools,
 		ToolChoice:       toolChoice,
 		UserAgent:        m.userAgent,
 		Headers:          cloneHeaders(m.headers),
@@ -215,7 +238,11 @@ func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) 
 func (m *FantasyModel) buildPrompt(history []harness.Message) (fantasysdk.Prompt, error) {
 	prompt := make(fantasysdk.Prompt, 0, len(history)+2)
 	if m.systemPrompt != "" {
-		prompt = append(prompt, fantasysdk.NewSystemMessage(m.systemPrompt))
+		sysMsg := fantasysdk.NewSystemMessage(m.systemPrompt)
+		if m.promptCaching {
+			sysMsg.ProviderOptions = anthropicEphemeralCacheControl()
+		}
+		prompt = append(prompt, sysMsg)
 	}
 	var cachedSchemas []harness.ToolSchema
 	schemasResolved := false
@@ -240,7 +267,34 @@ func (m *FantasyModel) buildPrompt(history []harness.Message) (fantasysdk.Prompt
 	if m.runtimeReminder != "" {
 		prompt = append(prompt, fantasysdk.NewUserMessage(m.runtimeReminder))
 	}
+	if m.promptCaching && len(prompt) > 0 && prompt[len(prompt)-1].Role != fantasysdk.MessageRoleSystem {
+		prompt[len(prompt)-1].ProviderOptions = anthropicEphemeralCacheControl()
+	}
 	return prompt, nil
+}
+
+func anthropicEphemeralCacheControl() fantasysdk.ProviderOptions {
+	return anthropic.NewProviderCacheControlOptions(&anthropic.ProviderCacheControlOptions{
+		CacheControl: anthropic.CacheControl{Type: "ephemeral"},
+	})
+}
+
+func withAnthropicToolCacheControl(tools []fantasysdk.Tool) []fantasysdk.Tool {
+	if len(tools) == 0 {
+		return tools
+	}
+	for i := len(tools) - 1; i >= 0; i-- {
+		ft, ok := tools[i].(fantasysdk.FunctionTool)
+		if !ok {
+			continue
+		}
+		cloned := make([]fantasysdk.Tool, len(tools))
+		copy(cloned, tools)
+		ft.ProviderOptions = anthropicEphemeralCacheControl()
+		cloned[i] = ft
+		return cloned
+	}
+	return tools
 }
 
 func (m *FantasyModel) filterReplayAssistant(

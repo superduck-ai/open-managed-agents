@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode"
@@ -262,7 +263,11 @@ func CallTool(ctx context.Context, transport http.RoundTripper, req CallRequest,
 	}
 	res, err := session.CallTool(ctx, params)
 	if err != nil {
-		return classifyCallError(ctx, err)
+		outcome := classifyCallError(ctx, err)
+		if outcome.State == db.HarnessMCPCallStateConnectionFailed {
+			outcome.ErrorMessage = "Remote tool outcome is unknown. Verify external state before repeating operations with side effects. " + outcome.ErrorMessage
+		}
+		return outcome
 	}
 	raw, err := json.Marshal(res)
 	if err != nil {
@@ -292,6 +297,10 @@ func classifyCallError(ctx context.Context, err error) CallOutcome {
 			return CallOutcome{State: db.HarnessMCPCallStateFailed, ErrorMessage: "MCP tool call was not executed: " + httpErr.Error()}
 		}
 		return CallOutcome{State: db.HarnessMCPCallStateConnectionFailed, ErrorMessage: httpErr.Error()}
+	}
+	var networkErr *url.Error
+	if errors.As(err, &networkErr) {
+		return CallOutcome{State: db.HarnessMCPCallStateConnectionFailed, ErrorMessage: networkErr.Err.Error()}
 	}
 	var rpcErr *jsonrpc.Error
 	if errors.As(err, &rpcErr) {

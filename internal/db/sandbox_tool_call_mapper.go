@@ -58,6 +58,6 @@ type SandboxToolCallMapper interface {
 	Update(ctx context.Context, row sandboxToolCallRow) error
 	Now(ctx context.Context) (time.Time, error)
 	Claim(ctx context.Context, scope SandboxToolCallScope, codeSessionUUID string, now time.Time, limit int) ([]sandboxToolCallRow, error)
-	ClaimDue(ctx context.Context, now time.Time, limit int) ([]sandboxToolCallRow, error)
+	ClaimDue(ctx context.Context, now, leaseCutoff time.Time, limit int) ([]sandboxToolCallRow, error)
 	ClaimDueFinalizations(ctx context.Context, now time.Time, limit int) ([]sandboxToolCallRow, error)
 }

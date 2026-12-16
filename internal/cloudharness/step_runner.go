@@ -59,9 +59,11 @@ type PromptModel interface {
 }
 
 type ModelAttemptResult struct {
-	Completed ModelCompleted
-	ErrorType string
-	Streamed  bool
+	AdmissionDenied    bool
+	RequiresSettlement bool
+	Completed          ModelCompleted
+	ErrorType          string
+	Streamed           bool
 }
 
 type ModelAttemptFunc func(ctx context.Context, req ModelRequest) (ModelAttemptResult, error)
@@ -435,7 +437,7 @@ func (p *StepPipeline) ExecuteModel(ctx context.Context, input ModelExecutionInp
 				Injected:     retryInjected,
 			}, nil
 		}
-		if ctx.Err() != nil || attemptIndex >= maxRetries {
+		if result.AdmissionDenied || ctx.Err() != nil || attemptIndex >= maxRetries {
 			return ModelExecutionOutcome{}, attemptErr
 		}
 		decision, err := p.RunModelError(ctx, ModelErrorRequest{
@@ -446,6 +448,7 @@ func (p *StepPipeline) ExecuteModel(ctx context.Context, input ModelExecutionInp
 			Effort:                   input.Effort,
 			Attempt:                  attemptIndex,
 			Streamed:                 result.Streamed,
+			RequiresSettlement:       result.RequiresSettlement,
 			Error:                    attemptErr,
 			ErrorType:                result.ErrorType,
 			ContextWindow:            input.ContextWindow,

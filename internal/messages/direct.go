@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
@@ -27,6 +28,7 @@ import (
 type UpstreamResolverFunc func(ctx context.Context, scope DirectScope, modelID string) (llmproviders.Upstream, error)
 
 type DirectScope struct {
+	Lease                   db.HarnessTurnLease
 	OrganizationUUID        string
 	WorkspaceUUID           string
 	PublicSessionUUID       string
@@ -37,6 +39,8 @@ type DirectScope struct {
 }
 
 type DirectExecutor struct {
+	ledger      TokenLedger
+	calculator  *billing.Calculator
 	fileObjects storage.ObjectStore
 	database    *db.DB
 	secrets     *secrets.Service
@@ -55,6 +59,7 @@ func NewDirectExecutor(database *db.DB, secretService *secrets.Service, logger *
 }
 
 func (e *DirectExecutor) WithMetering(calculator *billing.Calculator) *DirectExecutor {
+	e.calculator = calculator
 	e.client.Transport = &metering.Transport{
 		Base:       e.client.Transport,
 		Store:      e.database,
@@ -109,6 +114,7 @@ func (c *DirectCall) Facts() (codesessions.HarnessModelFacts, bool) {
 		FirstTokenAt:      firstTokenAt,
 		EndedAt:           c.observation.result.EndedAt,
 		Usage:             c.observation.result.Usage,
+		ProviderCost:      c.observation.result.ProviderCost,
 		UpstreamRequestID: c.observation.result.UpstreamRequestID,
 		ErrorType:         c.observation.result.ErrorType,
 	}, true
@@ -121,6 +127,9 @@ func (e *DirectExecutor) NewClient(scope DirectScope) (*http.Client, *DirectCall
 		scope:    scope,
 		state:    call,
 	}
+	if e.ledger != nil {
+		transport.operation = uuid.NewString()
+	}
 	return &http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -130,9 +139,10 @@ func (e *DirectExecutor) NewClient(scope DirectScope) (*http.Client, *DirectCall
 }
 
 type directRoundTripper struct {
-	executor *DirectExecutor
-	scope    DirectScope
-	state    *DirectCall
+	operation string
+	executor  *DirectExecutor
+	scope     DirectScope
+	state     *DirectCall
 }
 
 func (t *directRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -179,7 +189,7 @@ func (t *directRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		telemetryCall.end()
 		return nil, err
 	}
-	return t.sendUpstream(ctx, upstreamReq, backend, modelReq, telemetryCall)
+	return t.sendUpstream(ctx, upstreamReq, backend, upstream.QualifiedModelID, modelReq, telemetryCall)
 }
 
 func directBackendAndPath(requestPath string) (string, string) {
@@ -282,7 +292,7 @@ func (t *directRoundTripper) beginTurn(ctx context.Context, qualifiedModelID str
 	return modelReq, nil
 }
 
-func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http.Request, backend string, modelReq *codesessions.ModelRequest, telemetryCall *modelCall) (*http.Response, error) {
+func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http.Request, backend, model string, modelReq *codesessions.ModelRequest, telemetryCall *modelCall) (*http.Response, error) {
 	observation := &responseObservation{
 		startedAt: time.Now().UTC().Truncate(time.Microsecond),
 		request:   modelReq,
@@ -295,6 +305,13 @@ func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http
 	t.state.observation = observation
 	t.state.mu.Unlock()
 
+	settle := t.armTokenAttempt(ctx, observation, model)
+	endCall := sync.OnceFunc(func() {
+		telemetryCall.end()
+		if settle != nil {
+			settle()
+		}
+	})
 	response, err := t.executor.client.Do(upstreamReq)
 	if err != nil {
 		t.state.mu.Lock()
@@ -305,7 +322,7 @@ func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http
 		}
 		observation.result.EndedAt = time.Now().UTC().Truncate(time.Microsecond)
 		t.state.mu.Unlock()
-		telemetryCall.end()
+		endCall()
 		return nil, err
 	}
 	telemetryCall.received(response.StatusCode)
@@ -319,13 +336,15 @@ func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http
 		ReadCloser:  response.Body,
 		state:       t.state,
 		observation: observation,
-		endCall:     sync.OnceFunc(telemetryCall.end),
+		endCall:     endCall,
 	}
 	return response, nil
 }
 
 type directObservedBody struct {
-	ctx context.Context
+	closeOnce sync.Once
+	closeErr  error
+	ctx       context.Context
 	io.ReadCloser
 	state       *DirectCall
 	observation *responseObservation
@@ -354,15 +373,19 @@ func (b *directObservedBody) Read(data []byte) (int, error) {
 }
 
 func (b *directObservedBody) Close() error {
+	b.closeOnce.Do(b.closeResponse)
+	return b.closeErr
+}
+
+func (b *directObservedBody) closeResponse() {
 	if b.ctx != nil && b.ctx.Err() == nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(b.ReadCloser, 64<<10))
+		_, _ = io.Copy(io.Discard, io.LimitReader(b, 64<<10))
 	}
-	closeErr := b.ReadCloser.Close()
+	b.closeErr = b.ReadCloser.Close()
 	b.state.mu.Lock()
 	b.observation.finish()
 	b.state.mu.Unlock()
 	if b.endCall != nil {
 		b.endCall()
 	}
-	return closeErr
 }

@@ -37,6 +37,8 @@ type HarnessTraceAnchor struct {
 }
 
 type harnessTurnRow struct {
+	ModelLeaseMS        int64   `db:"model_lease_ms"`
+	TurnLeaseMS         int64   `db:"turn_lease_ms"`
 	UUID                string  `db:"uuid"`
 	SessionUUID         string  `db:"session_uuid"`
 	ThreadUUID          string  `db:"thread_uuid"`
@@ -154,14 +156,20 @@ type harnessClaimParams struct {
 	LeaseUntil      time.Time
 }
 
+type harnessAbandonParams struct {
+	Lease     HarnessTurnLease
+	TokenHash string
+}
+
 type harnessLeaseParams struct {
 	Lease      HarnessTurnLease
 	LeaseUntil time.Time
 }
 
 type harnessFinishParams struct {
-	Lease HarnessTurnLease
-	State string
+	Rejected bool
+	Lease    HarnessTurnLease
+	State    string
 }
 
 type harnessLLMRetryParams struct {
@@ -359,7 +367,7 @@ type CloudHarnessMapper interface {
 	CancelTurnToolExecutions(ctx context.Context, ref HarnessTurnRef) error
 	ListUnsettledSandboxToolEvents(ctx context.Context, limit int) ([]harnessUnsettledSandboxEventRow, error)
 	ParkTool(ctx context.Context, params harnessLeaseParams, toolUUID string) (int64, error)
-	ParkBudget(ctx context.Context, lease HarnessTurnLease) (int64, error)
+	ParkBudget(ctx context.Context, lease HarnessTurnLease, parked bool) (int64, error)
 	ListWaitingBudget(ctx context.Context, sessionUUID string) ([]harnessTurnRow, error)
 	ResumeBudget(ctx context.Context, params harnessBudgetResumeParams) (int64, error)
 	ListReadyInputs(ctx context.Context, limit int) ([]harnessWakeRow, error)
@@ -367,11 +375,12 @@ type CloudHarnessMapper interface {
 	GrantModelLease(ctx context.Context, params harnessClaimParams) (int64, error)
 	Claim(ctx context.Context, params harnessLeaseParams) (int64, error)
 	RenewTurn(ctx context.Context, params harnessLeaseParams) (int64, error)
-	RenewModelLease(ctx context.Context, params harnessLeaseParams) (int64, error)
+	AbandonUnstartedClaim(ctx context.Context, params harnessAbandonParams) (int64, error)
 	RevokeModelLease(ctx context.Context, lease HarnessTurnLease) error
 	ReleaseTurn(ctx context.Context, lease HarnessTurnLease) (int64, error)
 	StartModel(ctx context.Context, lease HarnessTurnLease) (int64, error)
 	LockModelLease(ctx context.Context, lease HarnessTurnLease) (int64, error)
+	LockModelRetry(ctx context.Context, lease HarnessTurnLease) (int64, error)
 	SaveLLMRetry(ctx context.Context, params harnessLLMRetryParams) (int64, error)
 	DeferModelRetry(ctx context.Context, params harnessLLMRetryParams) (int64, error)
 	Finish(ctx context.Context, params harnessFinishParams) (int64, error)

@@ -48,6 +48,8 @@ type usageDimensionRow struct {
 }
 
 type UsageRecordMapper interface {
+	BindEvent(ctx context.Context, workspaceUUID, sessionUUID, attemptUUID, eventID string, record *UsageRecord) (int64, error)
+
 	Dimensions(ctx context.Context, query UsageQuery) ([]usageDimensionRow, error)
 	Insert(ctx context.Context, record UsageRecord) error
 	Aggregate(ctx context.Context, query UsageQuery) ([]usageAggregateRow, error)

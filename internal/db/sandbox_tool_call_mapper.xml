@@ -190,10 +190,13 @@
  </select>
  <select id="ClaimDue" resultType="sandboxToolCallRow">
  SELECT <include refid="columns"/> FROM sandbox_tool_calls
- WHERE (state IN ('pending','dispatched') AND deadline_at &lt;= #{now})
- OR (state = 'dispatched' AND lease_expires_at &lt;= #{now})
- OR (state = 'running' AND ((oauth_wait_started_at IS NULL AND deadline_at &lt;= #{now}) OR lease_expires_at + INTERVAL '30 seconds' &lt;= #{now}))
- OR (state = 'cancel_requested' AND (lease_expires_at + INTERVAL '30 seconds' &lt;= #{now} OR stop_grace_until &lt;= #{now}))
+ WHERE state IN ('pending','dispatched','running','cancel_requested')
+ AND (
+    (state IN ('pending','dispatched') AND deadline_at &lt;= #{now})
+    OR (state = 'dispatched' AND lease_expires_at &lt;= #{now})
+    OR (state = 'running' AND ((oauth_wait_started_at IS NULL AND deadline_at &lt;= #{now}) OR lease_expires_at &lt;= #{leaseCutoff}))
+    OR (state = 'cancel_requested' AND (lease_expires_at &lt;= #{leaseCutoff} OR stop_grace_until &lt;= #{now}))
+ )
  ORDER BY LEAST(
     deadline_at,
     oauth_wait_started_at,

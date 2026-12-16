@@ -164,7 +164,8 @@ sequenceDiagram
    - Core NATS `oma.harness.control.v1.<session_uuid>.>`（按 `thread_uuid` / `turn_uuid` / `root_turn_uuid` 过滤）收到取消信号时立刻 `cancel()` 整个 MCP Client 的 HTTP context，毫秒级断开上游/代理 SSE 连接并写入 `cancelled`。
    - 每个 `mcpworker` 实例仅运行 **1 个续租协程**，每 5 秒对名下在途调用执行单条 `RenewWorkerLease`（`UPDATE harness_tool_calls SET mcp_lease_expires_at = now + 15s WHERE mcp_worker_uuid = ... AND mcp_state = 'running' RETURNING uuid`），返回仍活跃的 `tool_uuid` 集合并与本地在途快照对账，作为 NATS 控制广播偶发丢失的无竞态兜底。
 3. **崩溃、退出与超时收敛（严禁静默重跑副作用）**：
-   - Worker 优雅排空退出时调用 `ReleaseHarnessMCPWorkerLease`，将残留 `running` 调用置为 `lost` / `expired` 并发布 `OMA_HARNESS_TOOL_EVENTS`。
+   - `tools/call` 发出后收到连接错误，且没有代理明确未转发的证据时，保留 `connection_failed` 分类，并在工具结果中提示远端结果未知，重复有副作用的操作前应核对外部状态。SDK 将 HTTP 传输失败包装为 JSON-RPC 拒绝时，优先识别其中的网络错误。握手失败不追加这一提示，明确未转发、认证失败和上游明确返回的 JSON-RPC 错误按各自合同处理。调用链不会据此自动重发。复现与验收见 [可靠性基准 V3.17](cloud-harness-reliability-benchmark.md)。
+  - Worker 优雅排空退出时调用 `ReleaseHarnessMCPWorkerLease`，将残留 `running` 调用置为 `lost` / `expired` 并发布 `OMA_HARNESS_TOOL_EVENTS`。
    - `oma-server` 1 秒维护循环调用 `ExpireStaleHarnessMCPToolCalls`（`FOR UPDATE SKIP LOCKED`）检测 `mcp_deadline_at <= now()`（置 `expired`）或 `mcp_lease_expires_at <= now()`（置 `lost`），以及扫描已落终态超过 2 秒但尚未结算的 `harness_tool_calls` 行重放 `OMA_HARNESS_TOOL_EVENTS` 兜底。对可能已转发到上游的调用返回明确不确定诊断文本，**绝不自动重试**。
 
 ## MCP 协议、传输层与结算格式

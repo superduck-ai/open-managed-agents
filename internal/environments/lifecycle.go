@@ -167,7 +167,17 @@ type sandboxSweepWorker struct {
 
 func (w *sandboxSweepWorker) Work(ctx context.Context, _ *river.Job[sandboxSweepArgs]) error {
 	client := river.ClientFromContext[*sql.Tx](ctx)
-	return w.lifecycle.enqueueReclaims(ctx, client)
+	return errors.Join(w.lifecycle.enqueueReclaims(ctx, client), w.lifecycle.reapProvisionSandboxes(ctx))
+}
+
+func (l *SandboxLifecycle) reapProvisionSandboxes(ctx context.Context) error {
+	return l.provider.VisitProvisionSandboxes(ctx, func(creation db.HarnessSandboxCreation) error {
+		retired, err := l.database.RetireOrphanedHarnessSandbox(ctx, creation)
+		if err != nil || !retired {
+			return err
+		}
+		return l.provider.Kill(ctx, creation.ProviderSandboxID)
+	})
 }
 
 func (l *SandboxLifecycle) enqueueReclaims(ctx context.Context, client *river.Client[*sql.Tx]) error {

@@ -102,9 +102,6 @@ func decodeToolExecute(data []byte) (toolExecuteEnvelope, error) {
 }
 
 func (q *Queue) PublishToolExecute(ctx context.Context, execution db.HarnessToolExecution) error {
-	if q == nil || q.js == nil {
-		return nil
-	}
 	ref := execution.Turn
 	envelope := toolExecuteEnvelope{
 		Version:          toolExecuteVersion,
@@ -129,7 +126,7 @@ func (q *Queue) PublishToolExecute(ctx context.Context, execution db.HarnessTool
 		return err
 	}
 	subject := toolExecuteSubject(envelope.Pool, envelope.SessionUUID, envelope.ThreadUUID)
-	return publishWithDedup(ctx, q.js, subject, payload, toolExecuteMessageID(envelope.ToolUUID, envelope.DispatchAttempt))
+	return q.publishWithDedup(ctx, ToolExecuteStreamName, subject, payload, toolExecuteMessageID(envelope.ToolUUID, envelope.DispatchAttempt))
 }
 
 func (q *Queue) ConsumeSandboxToolExecutions(ctx context.Context, concurrency int, logger *slog.Logger, handle func(context.Context, db.HarnessToolExecution) codesessions.HarnessToolEventDecision) {

@@ -167,6 +167,7 @@ environment_runner:
   agent_mode: ""
   # Select the one-shot JetStream Harness runtime for new cloud sessions.
   cloud_harness: false
+  harness_llm_shadow: false
   sandbox_provision_concurrency: 16
   sandbox_provision_timeout: 4m
   sandbox_tool_execute_concurrency: 128

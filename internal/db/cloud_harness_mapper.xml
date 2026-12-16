@@ -133,7 +133,13 @@
     </select>
 
     <select id="LockCurrentTurn" resultType="harnessTurnRow" result="optional">
-        SELECT <include refid="turnColumns"/>
+        SELECT <include refid="turnColumns"/>,
+            CASE WHEN lease_expires_at &gt; NOW()
+                THEN CAST(CEIL(EXTRACT(EPOCH FROM (lease_expires_at - NOW())) * 1000) AS bigint)
+                ELSE 0 END AS model_lease_ms,
+            CASE WHEN execution->>'state' = 'running' THEN
+                GREATEST(0, CAST(CEIL(EXTRACT(EPOCH FROM (CAST(execution->>'lease_until' AS timestamptz) - NOW())) * 1000) AS bigint))
+                ELSE 0 END AS turn_lease_ms
         FROM harness_thread_state
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
           AND execution_input_uuid IS NOT NULL
@@ -269,7 +275,7 @@
     <update id="ParkBudget" result="rows">
         UPDATE harness_thread_state
         SET execution = (execution - 'wake_pending') || jsonb_build_object(
-            'state', 'waiting_budget',
+            'state', CASE WHEN #{parked} THEN 'waiting_budget' ELSE 'pending' END,
             'lease_until', NULL,
             'model_started_at', NULL,
             'attempts', GREATEST(0, COALESCE(CAST(execution->>'attempts' AS integer), 1) - 1))
@@ -319,6 +325,7 @@
                  AND tc.execution_turn_uuid = t.execution_input_uuid
                  AND tc.uuid = CAST(t.execution->>'resume_input_uuid' AS uuid)
                  AND tc.result_text IS NULL
+                 AND tc.pool = ''
                 WHERE cs.session_uuid = t.session_uuid AND call.workspace_uuid = s.workspace_uuid
                   AND call.organization_uuid = s.organization_uuid AND call.external_id = t.execution->>'resume_input_uuid'
                   AND call.state IN ('succeeded', 'failed', 'cancelled', 'expired', 'lost')
@@ -377,18 +384,38 @@
 
     <update id="RenewTurn" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution || jsonb_build_object('lease_until', CAST(#{params.LeaseUntil} AS timestamptz))
+        SET lease_expires_at = target.until_at,
+            execution = execution || jsonb_build_object('lease_until', target.until_at)
+        FROM (SELECT CAST(#{params.LeaseUntil} AS timestamptz) AS until_at) AS target
         WHERE <include refid="paramsLease"/>
+          AND worker_epoch = #{params.Lease.Epoch}
+          AND lease_expires_at &gt; clock_timestamp()
+          AND CAST(execution->>'lease_until' AS timestamptz) &gt; clock_timestamp()
+          AND target.until_at &gt; clock_timestamp()
+          AND EXISTS (
+              SELECT 1 FROM code_sessions cs
+              WHERE cs.uuid = #{params.Lease.CodeSessionUUID}
+                AND cs.organization_uuid = #{params.Lease.Ref.OrganizationUUID}
+                AND cs.workspace_uuid = #{params.Lease.Ref.WorkspaceUUID}
+                AND cs.session_uuid = #{params.Lease.Ref.SessionUUID}
+                AND cs.status = 'active' AND cs.deleted_at IS NULL
+          )
     </update>
 
-    <update id="RenewModelLease" result="rows">
+    <update id="AbandonUnstartedClaim" result="rows">
         UPDATE harness_thread_state
-        SET lease_expires_at = #{params.LeaseUntil}
-        WHERE session_uuid = #{params.Lease.Ref.SessionUUID}
-          AND thread_uuid = #{params.Lease.Ref.ThreadUUID}
-          AND execution_input_uuid = #{params.Lease.Ref.UUID}
+        SET lease_token_hash = NULL, lease_expires_at = NULL,
+            execution = execution || jsonb_build_object(
+                'state', 'pending', 'lease_until', NULL,
+                'attempts', GREATEST(0, COALESCE(CAST(execution->>'attempts' AS integer), 1) - 1))
+        WHERE <include refid="paramsLease"/>
           AND worker_epoch = #{params.Lease.Epoch}
           AND lease_expires_at &gt; NOW()
+          AND lease_token_hash = #{params.TokenHash,sensitive=true}
+          AND execution->>'model_started_at' IS NULL
+          AND execution->>'task_kind' = ''
+          AND execution->>'task_uuid' IS NULL AND execution->>'tool_uuid' IS NULL
+          AND execution->>'llm_retry' IS NULL AND execution->>'resume_input_uuid' IS NULL
           AND EXISTS (
               SELECT 1 FROM code_sessions cs
               WHERE cs.uuid = #{params.Lease.CodeSessionUUID}
@@ -420,21 +447,37 @@
           AND execution->>'model_started_at' IS NULL AND execution->>'task_kind' &lt;&gt; 'tool'
     </update>
 
+    <sql id="lockedModelLease">
+        WITH locked AS MATERIALIZED (
+            SELECT hts.worker_epoch, hts.lease_expires_at, hts.execution
+            FROM harness_thread_state hts
+            JOIN code_sessions cs
+              ON cs.uuid = #{lease.CodeSessionUUID}
+             AND cs.organization_uuid = #{lease.Ref.OrganizationUUID}
+             AND cs.workspace_uuid = #{lease.Ref.WorkspaceUUID}
+             AND cs.session_uuid = hts.session_uuid
+            WHERE hts.session_uuid = #{lease.Ref.SessionUUID}
+              AND hts.thread_uuid = #{lease.Ref.ThreadUUID}
+              AND hts.execution_input_uuid = #{lease.Ref.UUID}
+              AND hts.worker_epoch = #{lease.Epoch}
+              AND cs.status = 'active' AND cs.deleted_at IS NULL
+            FOR UPDATE OF hts
+        )
+        SELECT worker_epoch FROM locked
+        WHERE lease_expires_at &gt; clock_timestamp()
+          AND CAST(execution->>'lease_until' AS timestamptz) &gt; clock_timestamp()
+    </sql>
+
     <select id="LockModelLease" result="scalar" resultType="int64">
-        SELECT hts.worker_epoch
-        FROM harness_thread_state hts
-        JOIN code_sessions cs
-          ON cs.uuid = #{lease.CodeSessionUUID}
-         AND cs.organization_uuid = #{lease.Ref.OrganizationUUID}
-         AND cs.workspace_uuid = #{lease.Ref.WorkspaceUUID}
-         AND cs.session_uuid = hts.session_uuid
-        WHERE hts.session_uuid = #{lease.Ref.SessionUUID}
-          AND hts.thread_uuid = #{lease.Ref.ThreadUUID}
-          AND hts.execution_input_uuid = #{lease.Ref.UUID}
-          AND hts.worker_epoch = #{lease.Epoch}
-          AND hts.lease_expires_at &gt; NOW()
-          AND cs.status = 'active' AND cs.deleted_at IS NULL
-        FOR UPDATE OF hts
+        <include refid="lockedModelLease"/>
+    </select>
+
+    <select id="LockModelRetry" result="scalar" resultType="int64">
+        <include refid="lockedModelLease"/>
+          AND CAST(execution->>'worker_epoch' AS bigint) = worker_epoch
+          AND execution->>'state' = 'running'
+          AND execution->>'model_started_at' IS NOT NULL
+          AND execution->>'task_kind' &lt;&gt; 'tool'
     </select>
 
     <update id="SaveLLMRetry" result="rows">
@@ -456,7 +499,7 @@
         UPDATE harness_thread_state
         SET execution = (execution - ARRAY['llm_retry', 'continue_messages']) || jsonb_build_object(
             'state', CAST(#{params.State} AS text), 'lease_until', NULL)
-        WHERE <include refid="paramsLease"/> AND execution->>'model_started_at' IS NOT NULL
+        WHERE <include refid="paramsLease"/> AND (#{params.Rejected} OR execution->>'model_started_at' IS NOT NULL)
     </update>
 
     <sql id="toolColumns">
@@ -659,7 +702,7 @@
         UPDATE harness_tool_calls
         SET result_text = #{params.Text,sensitive=true}, result_media = #{params.Media,sensitive=true},
             result_failed = #{params.Failed},
-            dispatch_state = CASE WHEN pool &lt;&gt; '' THEN 'completed' ELSE dispatch_state END
+            dispatch_state = CASE WHEN pool &lt;&gt; '' AND dispatch_state &lt;&gt; 'cancelled' THEN 'completed' ELSE dispatch_state END
         WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_turn_uuid = #{params.Ref.UUID}
           AND uuid = #{params.ToolUUID} AND result_text IS NULL

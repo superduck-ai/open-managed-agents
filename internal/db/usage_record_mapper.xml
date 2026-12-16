@@ -1,11 +1,29 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="UsageRecordMapper">
- <insert id="Insert" result="exec">
+ <sql id="writeRecord">
  INSERT INTO usage_records (provider_cost, price_snapshot, finalized, organization_uuid, workspace_uuid, attempt_id, source, session_uuid, session_external_id, api_key_uuid, user_uuid, model, started_at, ended_at, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_write_5m_tokens, cache_write_1h_tokens, search_requests, model_cents, model_cost_usd, search_cents, complete, version)
  VALUES (#{record.ProviderCost}, #{record.PriceSnapshot}, #{record.Finalized}, #{record.OrganizationUUID}, #{record.WorkspaceUUID}, #{record.AttemptID}, #{record.Source}, #{record.SessionUUID}, #{record.SessionExternalID}, COALESCE(#{record.APIKeyUUID}, (SELECT s.created_by_api_key_uuid FROM sessions s WHERE s.organization_uuid = #{record.OrganizationUUID} AND s.workspace_uuid = #{record.WorkspaceUUID} AND s.uuid = #{record.SessionUUID})), #{record.UserUUID}, #{record.Model}, #{record.StartedAt}, #{record.EndedAt}, #{record.InputTokens}, #{record.OutputTokens}, #{record.CacheReadTokens}, #{record.CacheWriteTokens}, #{record.CacheWrite5mTokens}, #{record.CacheWrite1hTokens}, #{record.SearchRequests}, #{record.ModelCents}, #{record.ModelCostUSD}, #{record.SearchCents}, #{record.Complete}, #{record.Version})
  ON CONFLICT (workspace_uuid, source, attempt_id) DO UPDATE SET provider_cost = EXCLUDED.provider_cost, model = EXCLUDED.model, ended_at = EXCLUDED.ended_at, input_tokens = EXCLUDED.input_tokens, output_tokens = EXCLUDED.output_tokens, cache_read_tokens = EXCLUDED.cache_read_tokens, cache_write_tokens = EXCLUDED.cache_write_tokens, cache_write_5m_tokens = EXCLUDED.cache_write_5m_tokens, cache_write_1h_tokens = EXCLUDED.cache_write_1h_tokens, search_requests = EXCLUDED.search_requests, model_cents = EXCLUDED.model_cents, model_cost_usd = EXCLUDED.model_cost_usd, search_cents = EXCLUDED.search_cents, complete = EXCLUDED.complete, finalized = EXCLUDED.finalized WHERE NOT usage_records.finalized
+ </sql>
+ <insert id="Insert" result="exec">
+   <include refid="writeRecord"/>
  </insert>
+  <update id="BindEvent" result="rows">
+    <if test="record != nil">
+      WITH written AS (<include refid="writeRecord"/>)
+    </if>
+    UPDATE harness_llm_attempts a SET settlement_event_id=e.external_id,
+      settlement_due=CASE WHEN a.token_state IN ('partial','settled')
+        AND NOT COALESCE(e.payload->'model_usage' @&gt; a.token_usage,false) THEN now() END
+    FROM session_events e
+    WHERE a.workspace_uuid=#{workspaceUUID} AND a.session_uuid=#{sessionUUID} AND a.uuid=#{attemptUUID}
+      AND a.recoverable AND (a.settlement_event_id IS NULL OR a.settlement_event_id=e.external_id)
+      AND e.workspace_uuid=a.workspace_uuid AND e.session_uuid=a.session_uuid
+      AND e.external_id=#{eventID} AND e.event_type='span.model_request_end' AND e.deleted_at IS NULL
+      AND (a.start_event_id='' OR e.payload->>'model_request_start_id'=a.start_event_id)
+  </update>
+
  <select id="Aggregate" resultType="usageAggregateRow">
  SELECT to_char(ended_at AT TIME ZONE #{query.Timezone}, 'YYYY-MM-DD') AS day,
  model, workspace_uuid, source, COALESCE(CAST(api_key_uuid AS text), '') AS api_key_uuid,
@@ -41,14 +59,15 @@
  input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
  cache_write_5m_tokens, cache_write_1h_tokens,
  COALESCE(model_cents, 0) AS model_cents,
- COALESCE(model_cost_usd, '') AS model_cost_usd
+ CASE WHEN provider_cost IS NOT NULL AND model_cents IS NOT NULL THEN CAST(model_cents * 0.01 AS text)
+      ELSE COALESCE(model_cost_usd, '') END AS model_cost_usd
  FROM usage_records
  WHERE organization_uuid = #{query.OrganizationUUID}
  AND workspace_uuid IN <foreach collection="query.WorkspaceUUIDs" item="workspace" open="(" separator="," close=")">#{workspace}</foreach>
  AND ended_at &gt;= #{query.Start} AND ended_at &lt; #{query.End}
  AND recorded_at &lt;= #{query.AsOf}
  AND finalized
- AND price_snapshot IS NOT NULL
+ AND (price_snapshot IS NOT NULL OR provider_cost IS NOT NULL)
  <if test="query.Model != ''">AND model = #{query.Model}</if>
  <if test="query.Source != ''">AND source = #{query.Source}</if>
  <if test="query.SessionID != ''">AND session_external_id = #{query.SessionID}</if>

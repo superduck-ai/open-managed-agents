@@ -123,6 +123,8 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 		if err != nil {
 			return err
 		}
+	} else if phase == db.HarnessModelThinking && completion != nil && completion.StepSummary != nil {
+		committed = completion
 	} else if (phase == db.HarnessModelDeferRetry || phase == db.HarnessModelTerminalError || phase == db.HarnessModelRejected) && completion != nil {
 		committed = completion
 	}
@@ -130,17 +132,21 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 	if err != nil {
 		return err
 	}
-	events, err = h.commitAndPublishHarnessEvents(ctx, session.UUID, func() ([]db.SessionEvent, error) {
+	record := func(ctx context.Context, phase db.HarnessModelPhase, events []db.SessionEvent, committed *db.HarnessModelCompletion) ([]db.SessionEvent, error) {
 		return h.db.RecordHarnessModelEvents(ctx, lease, codeSession, phase, events, committed)
-	})
+	}
+	events, exhausted, err := h.commitHarnessModel(ctx, lease.Ref, phase, events, committed, record)
 	if err != nil {
+		if phase == db.HarnessModelStart && errors.Is(err, db.ErrSessionBudgetReached) && session.BudgetReachedAt == nil {
+			return errors.Join(err, h.reconcileSessionBudget(ctx, session.WorkspaceUUID, session.ExternalID))
+		}
 		return err
 	}
 	if phase == db.HarnessModelEnd && committed != nil {
 		if _, hasTools := committed.Pending.(cloudharness.ToolWork); hasTools {
 			h.codeSessions.TriggerHarnessToolExecuteDispatch()
 			h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
-			return h.refreshSessionUsageProjection(ctx, session.WorkspaceUUID, session.ExternalID)
+			return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 		}
 	}
 	if slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) {
@@ -151,7 +157,11 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 		h.codeSessions.TriggerHarnessTurnDispatch()
 	}
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
-	return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
+	err = h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
+	if exhausted {
+		return errors.Join(errHarnessSettlementExhausted, err)
+	}
+	return err
 }
 
 func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurnRef, completion db.HarnessModelCompletion) (*db.HarnessModelCompletion, error) {

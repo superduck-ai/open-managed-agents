@@ -442,3 +442,131 @@ func TestStickyMaxTokensAcrossCompactionTurnSpan(t *testing.T) {
 		t.Fatalf("turn stop reasons = %v, want %v", turnStopReasons, want)
 	}
 }
+
+func TestPromptCacheBucketAndCompactionModelSpan(t *testing.T) {
+	if got := promptCacheBucket(db.HarnessTurnClaim{TurnNumber: 1, StepNumber: 1}, nil); got != "cold" {
+		t.Fatalf("turn1 step1 bucket = %q, want cold", got)
+	}
+	if got := promptCacheBucket(db.HarnessTurnClaim{TurnNumber: 1, StepNumber: 2}, nil); got != "warm" {
+		t.Fatalf("turn1 step2 bucket = %q, want warm", got)
+	}
+	if got := promptCacheBucket(db.HarnessTurnClaim{TurnNumber: 2, StepNumber: 1}, nil); got != "warm" {
+		t.Fatalf("turn2 step1 bucket = %q, want warm", got)
+	}
+	postClaim := db.HarnessTurnClaim{
+		TurnNumber: 3,
+		StepNumber: 1,
+		Watermark:  db.HarnessThreadWatermark{LatestSummaryAt: 10},
+	}
+	checkpointHistory := []cloudharness.Message{
+		cloudharness.UserMessage{
+			Text:   "<compacted-summary>done</compacted-summary>",
+			Source: &cloudharness.UserMessageSource{Kind: cloudharness.MessageSourceCompactionCheckpoint},
+		},
+	}
+	if got := promptCacheBucket(postClaim, checkpointHistory); got != "post_compaction" {
+		t.Fatalf("post-compaction bucket = %q, want post_compaction", got)
+	}
+	continueClaim := db.HarnessTurnClaim{
+		TurnNumber: 2,
+		StepNumber: 3,
+		Task:       db.HarnessTask{Kind: db.HarnessCompactionContinueTask},
+	}
+	if got := promptCacheBucket(continueClaim, nil); got != "post_compaction" {
+		t.Fatalf("compaction continue bucket = %q, want post_compaction", got)
+	}
+
+	var mu sync.Mutex
+	var spans []*tracepb.Span
+	otlpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read otlp body: %v", err)
+			return
+		}
+		var req coltracepb.ExportTraceServiceRequest
+		if err := proto.Unmarshal(raw, &req); err != nil {
+			t.Errorf("unmarshal otlp: %v", err)
+			return
+		}
+		mu.Lock()
+		for _, rs := range req.ResourceSpans {
+			for _, ss := range rs.ScopeSpans {
+				spans = append(spans, ss.Spans...)
+			}
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otlpServer.Close()
+
+	sink := agentspans.NewSink(config.ObservabilityConfig{
+		Enabled: true,
+		Backend: config.ObservabilityBackendOpenObserve,
+		OpenObserve: config.OpenObserveConfig{
+			BaseURL:      otlpServer.URL,
+			Organization: "oma",
+			SpansStream:  "oma_agent_spans",
+		},
+	}, nil, func(context.Context, string, string) (string, error) {
+		return "wrkspc_1", nil
+	}, nil)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	worker := (&Worker{}).WithAgentSpans(sink).WithClock(func() time.Time { return now })
+	claim := db.HarnessTurnClaim{
+		Lease:      db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-c", SessionUUID: "sess-c"}},
+		TurnNumber: 4,
+		StepNumber: 2,
+		TraceAnchor: db.HarnessTraceAnchor{
+			TraceID:    tracecontext.NewTraceID(),
+			TurnSpanID: tracecontext.NewSpanID(),
+			Sampled:    true,
+		},
+		Session:     db.Session{UUID: "sess-c", ExternalID: "sesn_c", OrganizationUUID: "org-1", WorkspaceUUID: "ws-1"},
+		CodeSession: db.CodeSession{ExternalID: "cs_c", Model: "default/claude-sonnet-4-6"},
+	}
+	worker.emitCompactionModelSpan(
+		t.Context(),
+		claim,
+		claim.Session,
+		modelConfig{id: "default/claude-sonnet-4-6"},
+		"in_step_compaction",
+		codesessions.HarnessModelFacts{
+			StartedAt:    now,
+			FirstTokenAt: now.Add(120 * time.Millisecond),
+			EndedAt:      now.Add(800 * time.Millisecond),
+		},
+		&cloudharness.Usage{InputTokens: 200, CachedInputTokens: 7800, OutputTokens: 50},
+		nil,
+	)
+	sink.Close(t.Context())
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(spans) != 1 {
+		t.Fatalf("captured %d spans, want 1", len(spans))
+	}
+	var gotPurpose, gotBucket string
+	var gotTotal, gotTTFT int64
+	var gotRatio float64
+	for _, attr := range spans[0].Attributes {
+		switch attr.Key {
+		case "oma.model_request.purpose":
+			gotPurpose = attr.Value.GetStringValue()
+		case "oma.prompt_cache.bucket":
+			gotBucket = attr.Value.GetStringValue()
+		case "oma.prompt_cache.total_input_tokens":
+			gotTotal = attr.Value.GetIntValue()
+		case "oma.model_request.ttft_ms":
+			gotTTFT = attr.Value.GetIntValue()
+		case "oma.prompt_cache.hit_ratio":
+			gotRatio = attr.Value.GetDoubleValue()
+		}
+	}
+	if gotPurpose != "in_step_compaction" || gotBucket != "warm" || gotTotal != 8000 || gotTTFT != 120 {
+		t.Fatalf("unexpected compaction model span attrs: purpose=%q bucket=%q total=%d ttft=%d", gotPurpose, gotBucket, gotTotal, gotTTFT)
+	}
+	if gotRatio < 0.97 || gotRatio > 0.98 {
+		t.Fatalf("hit_ratio = %v, want 0.975", gotRatio)
+	}
+}

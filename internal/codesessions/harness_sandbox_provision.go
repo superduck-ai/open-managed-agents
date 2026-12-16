@@ -161,9 +161,9 @@ func (h *Handler) recoverExpiredSandboxProvisions(ctx context.Context) error {
 	}
 	var recoverErr error
 	for _, rec := range recoveries {
-		if rec.StaleSandboxUUID != "" && h.service.harnessProvisionRetirer != nil {
+		if rec.StaleProviderID != "" && h.service.harnessProvisionRetirer != nil {
 			if retireErr := h.service.harnessProvisionRetirer(
-				ctx, rec.Provision.WorkspaceUUID, rec.StaleSandboxUUID, "", "provision worker lease expired",
+				ctx, rec.Provision.WorkspaceUUID, "", rec.StaleProviderID, "provision worker lease expired",
 			); retireErr != nil {
 				recoverErr = errors.Join(recoverErr, retireErr)
 			}

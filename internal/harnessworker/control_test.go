@@ -458,12 +458,19 @@ func TestHarnessControlReconnectResyncsAndDisconnectCleansUp(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	disconnected := make(chan struct{}, 4)
 	reconnected := make(chan struct{}, 4)
 	workerConn, err := nats.Connect(
 		clientURL,
 		nats.ReconnectWait(20*time.Millisecond),
 		nats.MaxReconnects(-1),
 		nats.ReconnectBufSize(-1),
+		nats.DisconnectErrHandler(func(*nats.Conn, error) {
+			select {
+			case disconnected <- struct{}{}:
+			default:
+			}
+		}),
 		nats.ReconnectHandler(func(*nats.Conn) {
 			select {
 			case reconnected <- struct{}{}:
@@ -486,6 +493,12 @@ func TestHarnessControlReconnectResyncsAndDisconnectCleansUp(t *testing.T) {
 	stopped1 = true
 	srv1.Shutdown()
 	srv1.WaitForShutdown()
+
+	select {
+	case <-disconnected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker connection did not observe disconnect after NATS shutdown")
+	}
 
 	disconnectedSession := uuid.NewString()
 	failCtx, failCancel := context.WithTimeout(ctx, 150*time.Millisecond)

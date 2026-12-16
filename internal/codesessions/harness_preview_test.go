@@ -180,3 +180,19 @@ func assertHarnessPreviewPayload(t *testing.T, publication workerStreamPublicati
 		t.Fatalf("preview=%+v %s, want sequence %d and payload %s", publication.route, publication.payload, sequence, want)
 	}
 }
+
+func TestHarnessRetryBlockedClosesOriginalSpan(t *testing.T) {
+	service := newTestService(t, nil)
+	sink := &recordingHarnessModelSink{}
+	service.SetPublicEventSink(sink)
+	request := previewTestRequest()
+	request.harnessRetryBlocked = true
+	err := service.ApplyHarnessModelFrame(t.Context(), request, HarnessModelFrame{Type: HarnessModelFinish, Result: &HarnessModelFinal{Facts: HarnessModelFacts{ErrorType: "rate_limit_error", EndedAt: time.Now().UTC()}}})
+	if err != nil || !slices.Equal(sink.phases, []db.HarnessModelPhase{db.HarnessModelRetryBlocked}) || len(sink.events[0]) != 1 {
+		t.Fatalf("phases=%v err=%v", sink.phases, err)
+	}
+	var end modelRequestEvent
+	if err := json.Unmarshal(sink.events[0][0], &end); err != nil || end.Type != "span.model_request_end" || end.StartID != request.StartID || end.Error == nil {
+		t.Fatalf("end=%+v err=%v", end, err)
+	}
+}

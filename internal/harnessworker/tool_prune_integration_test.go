@@ -296,7 +296,7 @@ func TestToolPruneAndSummaryCoalesceNotificationAndRetainTailPrunes(t *testing.T
 	worker, baseStarter := newDirectTestWorker(server.URL)
 	compStarter := &recordingCompactionStarter{recordingTurnStarter: baseStarter}
 	worker.turnStarter = compStarter
-	summaryStore := &recordingSummaryStore{}
+
 	stateStore := newMemoryCompactionStateStore()
 
 	threadID := cloudharness.ThreadID("sess-coalesce")
@@ -325,9 +325,9 @@ func TestToolPruneAndSummaryCoalesceNotificationAndRetainTailPrunes(t *testing.T
 	loadedSeqs := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}
 
 	stepCtx := withStepScope(t.Context(), stepScope{
-		claim:          claim,
-		model:          cfg,
-		summaryStore:   summaryStore,
+		claim: claim,
+		model: cfg,
+
 		offloadStore:   stateStore,
 		toolPruneStore: stateStore,
 		loadedSeqs:     loadedSeqs,
@@ -344,11 +344,11 @@ func TestToolPruneAndSummaryCoalesceNotificationAndRetainTailPrunes(t *testing.T
 	if summaryCalls.Load() == 0 {
 		t.Fatal("expected summarization after pruning failed to clear pressure")
 	}
-	savedSummaries := summaryStore.snapshot()
+	savedSummaries := compStarter.summaries
 	if len(savedSummaries) != 1 {
 		t.Fatalf("saved summaries = %+v, want 1", savedSummaries)
 	}
-	upToSeq := savedSummaries[0].upToSeq
+	upToSeq := savedSummaries[0].UpToSeq
 
 	compEvents := compStarter.compactedEvents()
 	if len(compEvents) != 1 || strings.HasPrefix(compEvents[0].compactionID, "prune:") || compEvents[0].preCompactionTokens <= 0 {

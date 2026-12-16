@@ -21,7 +21,10 @@ type ModelOutcomeEvent struct {
 func (ModelOutcomeEvent) turnEvent() {}
 
 func reduceModelOutcome(state TurnState, event ModelOutcomeEvent) (TurnDecision, error) {
-	if state.Phase != TurnPhaseRunning || state.TaskKind == TurnTaskCompaction {
+	if state.Phase != TurnPhaseRunning ||
+		state.TaskKind == TurnTaskCompaction ||
+		state.TaskKind == TurnTaskTool ||
+		state.TaskKind == TurnTaskSubagent {
 		return TurnDecision{}, ErrUnexpectedEvent
 	}
 	switch event.Outcome {

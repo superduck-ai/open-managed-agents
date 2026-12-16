@@ -237,3 +237,28 @@ func TestResponseObservationPreservesServerToolUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestTerminalUsageIndependentOfReadBoundary(t *testing.T) {
+	start := "data: " + `{"type":"message_start","message":{"id":"msg_a","usage":{"input_tokens":3,"output_tokens":0}}}` + "\n\n"
+	tail := "data: " + `{"type":"message_delta","usage":{"input_tokens":0,"output_tokens":9}}` + "\n\n"
+	for _, tc := range []struct{ terminal, wantError string }{
+		{`{"type":"error","error":{"type":"overloaded_error"}}`, "provider_error"},
+		{`{broken}`, "invalid_response"},
+		{`{"type":"message_stop"}`, ""},
+	} {
+		body := start + "data: " + tc.terminal + "\n\n" + tail
+		for split := 0; split <= len(body); split++ {
+			o := &responseObservation{streaming: true}
+			for _, part := range []string{body[:split], body[split:]} {
+				if n, err := o.Write([]byte(part)); n != len(part) || err != nil {
+					t.Fatalf("write %d: %v", n, err)
+				}
+			}
+			o.finish()
+			u := o.result.Usage
+			if u.InputTokens == nil || *u.InputTokens != 3 || u.OutputTokens == nil || *u.OutputTokens != 0 || o.result.ErrorType != tc.wantError {
+				t.Fatalf("terminal=%s split=%d error=%q usage=%+v", tc.terminal, split, o.result.ErrorType, u)
+			}
+		}
+	}
+}

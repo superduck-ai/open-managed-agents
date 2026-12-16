@@ -16,27 +16,24 @@ func (s *Service) AllowsSelfPairing(ctx context.Context, ingress Ingress) (bool,
 	return execution.Mode == "pairing" && !execution.EntryClosed, err
 }
 
-func (s *Service) PrepareSelfPairing(ctx context.Context, in Ingress) (string, error) {
+func (s *Service) PrepareSelfPairing(ctx context.Context, in Ingress) (db.ScopePairingRecord, error) {
 	allows, err := s.AllowsSelfPairing(ctx, in)
 	if err != nil {
-		return "", err
+		return db.ScopePairingRecord{}, err
 	}
 	if !allows {
-		return "", db.ErrInvalidState
+		return db.ScopePairingRecord{}, db.ErrInvalidState
 	}
 	in.ScopeKind = "direct"
 	in.RemoteID = in.ActorID
 	p, _, _, err := s.ensurePendingPairing(ctx, in)
 	if err != nil {
-		return "", err
+		return db.ScopePairingRecord{}, err
 	}
-	if p.Status == "active" {
-		return "", nil
+	if p.Status != "pending" && p.Status != "active" {
+		return db.ScopePairingRecord{}, db.ErrInvalidState
 	}
-	if p.Status != "pending" {
-		return "", db.ErrInvalidState
-	}
-	return p.ExternalID, nil
+	return p, nil
 }
 
 func (s *Service) ConfirmSelfPairing(ctx context.Context, ingress Ingress, pairingID string, version *int) error {
@@ -65,15 +62,21 @@ func (s *Service) ConfirmSelfPairing(ctx context.Context, ingress Ingress, pairi
 		}
 		return nil
 	}
-	return s.activatePersonalPairing(ctx, ingress, row, version)
+	return s.activateSelfPairing(ctx, ingress, row, version)
 }
 
-func (s *Service) activatePersonalPairing(ctx context.Context, ingress Ingress, row db.ScopePairingRecord, version *int) error {
+func (s *Service) activateSelfPairing(ctx context.Context, ingress Ingress, row db.ScopePairingRecord, version *int) error {
 	principal := auth.Principal{OrganizationUUID: ingress.OrganizationUUID, WorkspaceUUID: ingress.WorkspaceUUID}
 	if err := s.validatePairingAgent(ctx, principal, ingress.AgentExternalID, version); err != nil {
 		return err
 	}
-	identity, err := s.PersonalActorIdentity(ctx, ingress, true)
+	var identity db.IdentityRecord
+	var err error
+	if ingress.ChatType == "group" {
+		identity, err = s.channelIdentity(ctx, ingress, "feishu:group:"+ingress.AppID, ingress.RemoteID)
+	} else {
+		identity, err = s.PersonalActorIdentity(ctx, ingress, true)
+	}
 	if err != nil {
 		return err
 	}
@@ -141,21 +144,7 @@ func (s *Service) PersonalActorIdentity(ctx context.Context, ingress Ingress, cr
 		return identity, nil
 	}
 	ingress.DisplayName = s.personalDisplayName(ctx, ingress)
-	principal := auth.Principal{OrganizationUUID: ingress.OrganizationUUID, WorkspaceUUID: ingress.WorkspaceUUID}
-	namespace := ingress.ChannelType + ":" + ingress.AppID
-	identity, err = s.createIdentity(ctx, principal, IdentityInput{Namespace: namespace, SubjectID: ingress.ActorID, DisplayName: ingress.DisplayName})
-	if errors.Is(err, db.ErrDuplicate) {
-		rows, findErr := s.store.ListBusinessIdentities(ctx, db.ListIdentityParams{
-			WorkspaceUUID: ingress.WorkspaceUUID, Namespace: namespace, Subject: ingress.ActorID, Limit: 1,
-		})
-		if findErr != nil {
-			return db.IdentityRecord{}, unavailable(findErr)
-		}
-		if len(rows) == 0 {
-			return db.IdentityRecord{}, conflict("执行身份发生变化，请重试", nil)
-		}
-		identity, err = rows[0], nil
-	}
+	identity, err = s.channelIdentity(ctx, ingress, ingress.ChannelType+":"+ingress.AppID, ingress.ActorID)
 	if err != nil {
 		return db.IdentityRecord{}, err
 	}
@@ -163,4 +152,22 @@ func (s *Service) PersonalActorIdentity(ctx context.Context, ingress Ingress, cr
 		return db.IdentityRecord{}, unavailable(err)
 	}
 	return s.store.FindPersonalIdentityByActor(ctx, ingress.OrganizationUUID, ingress.WorkspaceUUID, ingress.ChannelType, ingress.AppID, ingress.ActorID)
+}
+
+func (s *Service) channelIdentity(ctx context.Context, ingress Ingress, namespace, subject string) (db.IdentityRecord, error) {
+	principal := auth.Principal{OrganizationUUID: ingress.OrganizationUUID, WorkspaceUUID: ingress.WorkspaceUUID}
+	identity, err := s.createIdentity(ctx, principal, IdentityInput{Namespace: namespace, SubjectID: subject, DisplayName: ingress.DisplayName})
+	if errors.Is(err, db.ErrDuplicate) {
+		rows, findErr := s.store.ListBusinessIdentities(ctx, db.ListIdentityParams{
+			WorkspaceUUID: ingress.WorkspaceUUID, Namespace: namespace, Subject: subject, Limit: 1,
+		})
+		if findErr != nil {
+			return db.IdentityRecord{}, unavailable(findErr)
+		}
+		if len(rows) == 0 {
+			return db.IdentityRecord{}, conflict("执行身份发生变化，请重试", nil)
+		}
+		return rows[0], nil
+	}
+	return identity, err
 }

@@ -29,6 +29,7 @@ type Ingress struct {
 	DisplayName        string
 	PersonalVaultID    string
 	PersonalActive     bool
+	PersonalOAuth      bool
 	SharedVaultIDs     []string
 }
 
@@ -59,6 +60,9 @@ func (s *Service) Preview(ctx context.Context, ingress Ingress) (Decision, error
 func (s *Service) resolve(ctx context.Context, ingress Ingress, create bool) (Decision, error) {
 	execution, err := s.store.FindExecutionContext(ctx, ingress.WorkspaceUUID, ingress.ChannelExternalID)
 	if errors.Is(err, db.ErrNotFound) {
+		if ingress.ChannelType == "feishu" && ingress.ChatType == "group" && ingress.ChannelMode == "pairing" {
+			return s.resolvePaired(ctx, ingress, create)
+		}
 		if create && ingress.ConfirmedPairingID != "" && ingress.ChannelMode == "pairing" && ingress.ChannelType == "feishu" && ingress.ChatType == "p2p" {
 			return s.resolvePaired(ctx, ingress, false)
 		}
@@ -104,6 +108,8 @@ func (s *Service) resolvePaired(ctx context.Context, ingress Ingress, create boo
 	ingress.ScopeKind = ScopeKind(ingress.ChatType)
 	if ingress.ChatType == "p2p" {
 		ingress.RemoteID = ingress.ActorID
+	} else if ingress.ChannelType == "feishu" && ingress.ChatType == "group" {
+		ingress.DisplayName = "飞书群 " + ingress.RemoteID
 	}
 	pairing, code, created, err := s.openPairing(ctx, ingress, create && ingress.ConfirmedPairingID == "")
 	if err != nil {
@@ -112,8 +118,8 @@ func (s *Service) resolvePaired(ctx context.Context, ingress Ingress, create boo
 	if ingress.ConfirmedPairingID != "" && (pairing.ExternalID != ingress.ConfirmedPairingID || pairing.Status != "active") {
 		return Decision{Mode: "hold", Notice: "旧配对已失效，本条消息未执行。"}, nil
 	}
-	if create && ingress.ChannelType == "feishu" && ingress.ChatType == "p2p" && pairing.Status == "pending" {
-		if err := s.activatePersonalPairing(ctx, ingress, pairing, ingress.AgentVersion); err != nil {
+	if create && ingress.ChannelType == "feishu" && (ingress.ChatType == "p2p" || ingress.ChatType == "group") && pairing.Status == "pending" {
+		if err := s.activateSelfPairing(ctx, ingress, pairing, ingress.AgentVersion); err != nil {
 			if public, ok := errors.AsType[*apperr.Error](err); ok && public.Kind != apperr.Unavailable {
 				return Decision{Mode: "hold", Notice: public.PublicMessage}, nil
 			}
@@ -173,7 +179,7 @@ func (s *Service) finishDecision(ctx context.Context, ingress Ingress, identity 
 	}
 	credentials, err := PlanCredentials(CredentialInput{
 		ChatType: ingress.ChatType, SharedMounts: mounts, Availability: availability,
-		PersonalVault: ingress.PersonalVaultID, PersonalActive: ingress.PersonalActive,
+		PersonalVault: ingress.PersonalVaultID, PersonalActive: ingress.PersonalActive, PersonalOAuth: ingress.PersonalOAuth,
 	})
 	if errors.Is(err, errPersonalVaultUnavailable) {
 		return Decision{Mode: "hold", Notice: "个人凭据不可用，本条消息未执行。"}, nil

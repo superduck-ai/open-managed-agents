@@ -250,12 +250,20 @@ func TestPairingOAuthResumesMatchingInputsOnce(t *testing.T) {
 	for _, input := range []struct{ id, chat, actor, provider string }{
 		{"one", "chat", "actor", "client"},
 		{"two", "chat", "actor", "client"},
+		{"group", "room", "actor", "client"},
+		{"group_other", "room", "another", "client"},
+		{"group_old", "room", "actor", "previous"},
 		{"late", "chat", "actor", "client"},
 		{"other_chat", "different", "actor", "client"},
 		{"other", "chat", "another", "client"},
 		{"old", "chat", "actor", "previous"},
 	} {
-		row, _, err := store.ReceiveChannelInput(t.Context(), scope, ChannelInput{MessageID: input.id, ScopeKey: "thread:" + input.chat + ":" + input.id, Payload: fmt.Sprintf(`{"chat_id":%q,"user_id":%q,"pairing_id":"pair","oauth_provider":%q}`, input.chat, input.actor, input.provider)})
+		kind, key := "p2p", "thread:"+input.chat+":"+input.id
+		if input.chat == "room" {
+			kind = "group"
+			key += ":actor:" + input.actor
+		}
+		row, _, err := store.ReceiveChannelInput(t.Context(), scope, ChannelInput{MessageID: input.id, ScopeKey: key, Payload: fmt.Sprintf(`{"chat_id":%q,"chat_type":%q,"user_id":%q,"pairing_id":"pair","oauth_provider":%q}`, input.chat, kind, input.actor, input.provider)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -277,11 +285,15 @@ func TestPairingOAuthResumesMatchingInputsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := store.ListRecoverableChannelInputs(t.Context(), scope)
-	if err != nil || len(rows) != 2 || rows[0].MessageID != "one" || rows[1].MessageID != "two" {
+	if err != nil || len(rows) != 3 || rows[0].MessageID != "one" || rows[1].MessageID != "two" || rows[2].MessageID != "group" {
 		t.Fatalf("激活后首次恢复前退出，等待消息不匹配：%+v %v", rows, err)
 	}
 	for _, row := range rows {
-		if row.ScopeKey != "thread:chat:"+row.MessageID || row.State != "received" {
+		want := "thread:chat:" + row.MessageID
+		if row.MessageID == "group" {
+			want = "thread:room:group:actor:actor"
+		}
+		if row.ScopeKey != want || row.State != "received" {
 			t.Fatalf("等待消息恢复到了错误的作用域或状态：%+v", row)
 		}
 		if _, ok, err := store.ClaimChannelInput(t.Context(), scope, row.UUID, "restart"); err != nil || !ok {
@@ -301,5 +313,16 @@ func TestPairingOAuthResumesMatchingInputsOnce(t *testing.T) {
 	again, err := store.ResumeOAuthWaiters(t.Context(), scope, ChannelPairingResume{ActorID: "actor", PairingID: "pair"}, "chat", "client")
 	if err != nil || len(again) != 0 {
 		t.Fatalf("重复回调恢复了已受理的消息：%+v %v", again, err)
+	}
+	if err := store.HoldPairingOAuth(t.Context(), scope, lateInput.UUID, "restart", `{"pairing_id":"pair","oauth_reconnect":true}`); err != nil {
+		t.Fatal(err)
+	}
+	held, err := store.PairingOAuthInput(t.Context(), scope, lateInput.UUID)
+	if err != nil || held.State != "pairing_wait" {
+		t.Fatalf("重新授权前不能执行：%+v %v", held, err)
+	}
+	resumed, err := store.ResumeOAuthWaiters(t.Context(), scope, ChannelPairingResume{ActorID: "actor", PairingID: "pair"}, "chat", "client")
+	if err != nil || len(resumed) != 1 || resumed[0].UUID != lateInput.UUID {
+		t.Fatalf("重新授权恢复错误：%+v %v", resumed, err)
 	}
 }

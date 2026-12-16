@@ -32,12 +32,13 @@ func oauthElements(origin string, value contracts.ActionValue, inputJSON string,
 	if pairing {
 		target = origin + "/oauth/channels/" + url.PathEscape(value.ChannelID) + "/pairing/" + url.PathEscape(value.SourceID)
 	}
+	linkOnly := pairing || value.Kind == "group_oauth"
 	value.Kind = "cancel_oauth"
 	buttons := []map[string]any{
 		{"tag": "button", "type": "primary", "text": map[string]any{"tag": "plain_text", "content": "前往授权"}, "behaviors": []any{map[string]any{"type": "open_url", "default_url": target}}},
 		{"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "取消"}, "value": value},
 	}
-	if pairing {
+	if linkOnly {
 		buttons = buttons[:1]
 	}
 	if stop != nil {

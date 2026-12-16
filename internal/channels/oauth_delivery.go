@@ -15,7 +15,7 @@ import (
 
 // 发送回执随原回复保存。重放 RequestOAuth 时继续使用同一张飞书卡片。
 func (r *replyRunner) detachOAuthCard(ctx context.Context, view *contracts.Reply) error {
-	if r.task.delivery == nil || r.msg.ChatType != "p2p" || view.OAuthOrigin == "" || view.Ended || view.Interrupted {
+	if r.task.delivery == nil || !allowsPersonalOAuth(r.worker.record, r.msg.ChatType, r.msg.ChatID, r.msg.UserID, r.task.scopeKey) || view.OAuthOrigin == "" || view.Ended || view.Interrupted {
 		return nil
 	}
 	for _, action := range view.Interactions {
@@ -30,13 +30,17 @@ func (r *replyRunner) detachOAuthCard(ctx context.Context, view *contracts.Reply
 		id := action.Value.ToolUseID
 		if r.oauthCards[id] == "" {
 			action.Value.SourceID = r.task.delivery.ReplyMessageID
+			if r.msg.ChatType == "group" {
+				action.Value.ChatType = "p2p"
+				action.Value.Kind = "group_oauth"
+			}
 			card := contracts.Reply{Title: "连接 " + name, Status: "等待授权", OAuthOrigin: view.OAuthOrigin, Interactions: []contracts.Interaction{action}, DeliveryKey: id}
-			if view.StopValue != nil {
+			if view.StopValue != nil && r.msg.ChatType == "p2p" {
 				stop := *view.StopValue
 				stop.SourceID = action.Value.SourceID
 				card.StopValue = &stop
 			}
-			stream, err := r.worker.adapter.OpenReply(ctx, r.msg, card)
+			stream, err := r.worker.adapter.OpenReply(ctx, privateOAuthRecipient(r.msg), card)
 			if err != nil {
 				return err
 			}
@@ -61,7 +65,11 @@ func (r *replyRunner) detachOAuthCard(ctx context.Context, view *contracts.Reply
 			r.oauthCards = receipts.OAuthCards
 		}
 		view.Status = "已请求 " + name + " 授权"
-		view.StopValue = nil
+		if r.msg.ChatType == "group" {
+			view.Status = "已私聊发送授权卡片，授权后会在这里继续回复。"
+		} else {
+			view.StopValue = nil
+		}
 	}
 	view.Interactions = slices.DeleteFunc(view.Interactions, func(action contracts.Interaction) bool { return r.oauthCards[action.Value.ToolUseID] != "" })
 	return nil

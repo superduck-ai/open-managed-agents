@@ -49,8 +49,12 @@ func (w *Adapter) OpenReply(ctx context.Context, msg *contracts.Message, initial
 		}
 		messageID = id
 	} else if deliveryKey != "" {
-		body := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(msg.ChatID).MsgType("interactive").Content(card).Uuid(deliveryKey).Build()
-		sent, err := w.Client.Im.V1.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().ReceiveIdType("chat_id").Body(body).Build())
+		idType, recipient := "chat_id", msg.ChatID
+		if msg.ChatType == "p2p" && msg.ChatID == "" {
+			idType, recipient = "open_id", msg.UserID
+		}
+		body := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(recipient).MsgType("interactive").Content(card).Uuid(deliveryKey).Build()
+		sent, err := w.Client.Im.V1.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().ReceiveIdType(idType).Body(body).Build())
 		if err != nil {
 			return nil, err
 		}

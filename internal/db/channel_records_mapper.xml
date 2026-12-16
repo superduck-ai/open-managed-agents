@@ -155,9 +155,10 @@
     </select>
 
     <insert id="InsertPairing" result="exec">
-        INSERT INTO channel_access_pairings (external_id, channel_external_id, kind, target, display_name)
-        VALUES (#{params.ExternalID}, #{params.ChannelExternalID}, #{params.Kind}, #{params.Target}, #{params.DisplayName})
-        ON CONFLICT (channel_external_id, kind, target) DO NOTHING
+        INSERT INTO channel_access_pairings (external_id, channel_external_id, kind, target, display_name, status)
+        VALUES (#{params.ExternalID}, #{params.ChannelExternalID}, #{params.Kind}, #{params.Target}, #{params.DisplayName}, #{params.Status})
+        ON CONFLICT (channel_external_id, kind, target) DO UPDATE SET status = excluded.status, updated_at = now()
+        WHERE channel_access_pairings.status = 'pending' AND excluded.status = 'approved'
     </insert>
 
     <update id="UpdatePairingStatus" result="exec">

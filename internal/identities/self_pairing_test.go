@@ -2,6 +2,7 @@ package identities
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,15 +27,16 @@ func TestSelfPairingUsesActorIdentityAndKeepsOriginalTarget(t *testing.T) {
 	if err != nil || preview.Mode != "hold" || len(store.pairings) != 0 || len(store.links) != 0 {
 		t.Fatalf("预览创建了配对或身份：%+v %v", preview, err)
 	}
-	pending, err := service.PrepareSelfPairing(t.Context(), ingress)
+	prepared, err := service.PrepareSelfPairing(t.Context(), ingress)
+	pending := prepared.ExternalID
 	if err != nil || pending == "" || store.pairings[pending].Status != "pending" || len(store.links) != 0 {
 		t.Fatalf("授权前应仅保存待配对记录：%q %v", pending, err)
 	}
 	if err := service.ConfirmSelfPairing(t.Context(), ingress, pending, store.version); err != nil {
 		t.Fatal(err)
 	}
-	if again, err := service.PrepareSelfPairing(t.Context(), ingress); err != nil || again != "" {
-		t.Fatalf("已有配对仍要求重新授权：%q %v", again, err)
+	if again, err := service.PrepareSelfPairing(t.Context(), ingress); err != nil || again.Status != "active" || again.ExternalID != pending {
+		t.Fatalf("未找到已有配对：%+v %v", again, err)
 	}
 	owner, err := service.PersonalActorIdentity(t.Context(), ingress, true)
 	if err != nil {
@@ -147,10 +149,14 @@ type selfPairingStore struct {
 	pairings    map[string]db.ScopePairingRecord
 	links       map[string]string
 	version     *int
+	legacy      bool
 	activateErr error
 }
 
 func (s *selfPairingStore) FindExecutionContext(context.Context, string, string) (db.ExecutionContextRecord, error) {
+	if s.legacy {
+		return db.ExecutionContextRecord{}, db.ErrNotFound
+	}
 	return db.ExecutionContextRecord{Mode: "pairing", AgentVersion: s.version}, nil
 }
 func (s *selfPairingStore) FindOpenScopePairing(_ context.Context, channel, kind, app, actor string) (db.ScopePairingRecord, error) {
@@ -174,9 +180,22 @@ func (s *selfPairingStore) FindScopePairing(_ context.Context, _, id string) (db
 	return db.ScopePairingRecord{}, db.ErrNotFound
 }
 func (s *selfPairingStore) CreateBusinessIdentity(_ context.Context, p db.InsertIdentityParams) (db.IdentityRecord, error) {
-	row := db.IdentityRecord{ExternalID: p.ExternalID, UUID: p.UUID, Enabled: p.Enabled, DisplayName: p.DisplayName, ExternalSubjectID: p.ExternalSubjectID}
+	for _, row := range s.identities {
+		if row.Namespace == p.Namespace && row.ExternalSubjectID == p.ExternalSubjectID {
+			return db.IdentityRecord{}, db.ErrDuplicate
+		}
+	}
+	row := db.IdentityRecord{ExternalID: p.ExternalID, UUID: p.UUID, Enabled: p.Enabled, Namespace: p.Namespace, ExternalSubjectID: p.ExternalSubjectID, DisplayName: p.DisplayName}
 	s.identities[p.UUID] = row
 	return row, nil
+}
+func (s *selfPairingStore) ListBusinessIdentities(_ context.Context, p db.ListIdentityParams) ([]db.IdentityRecord, error) {
+	for _, row := range s.identities {
+		if row.Namespace == p.Namespace && row.ExternalSubjectID == p.Subject {
+			return []db.IdentityRecord{row}, nil
+		}
+	}
+	return nil, nil
 }
 func (s *selfPairingStore) ActivateScopePairingByID(_ context.Context, p db.ActivateScopePairingParams) error {
 	if s.activateErr != nil {
@@ -245,4 +264,96 @@ func TestPersonalActorDisplayName(t *testing.T) {
 	}
 	in.ActorID, in.DisplayName = "ou_b", "ou_b"
 	check(true, name)
+}
+
+func TestGroupSelfPairing(t *testing.T) {
+	store := &selfPairingStore{acceptanceStore: newAcceptanceStore(), pairings: map[string]db.ScopePairingRecord{}, version: new(4)}
+	service := NewService(store, nil)
+	service.UseActorNameResolver(func(context.Context, Ingress) string {
+		t.Fatal("群身份不应查询发送者姓名")
+		return ""
+	})
+	in := Ingress{
+		OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelUUID: "channel", ChannelExternalID: "chn_self",
+		ChannelType: "feishu", ChannelMode: "pairing", AppID: "app", ChatType: "group", RemoteID: "oc_left",
+		ActorID: "ou_a", DisplayName: "ou_a", AgentExternalID: "agent_catalog", ScopeKey: "chat:oc_left",
+		PersonalVaultID: "vlt_alice", PersonalActive: true, SharedVaultIDs: []string{"vlt_left"},
+	}
+	preview, err := service.Preview(t.Context(), in)
+	if err != nil || preview.Mode != "hold" || len(store.pairings) != 0 {
+		t.Fatalf("预览不应创建群配对：%+v %v", preview, err)
+	}
+	store.pairingEnvironmentErr = db.ErrNotFound
+	held, err := service.Resolve(t.Context(), in)
+	if err != nil || held.Mode != "hold" || len(store.pairings) != 1 || !strings.Contains(held.Notice, "环境") {
+		t.Fatalf("没有环境时应保留待配对记录：%+v %v", held, err)
+	}
+	store.pairingEnvironmentErr = nil
+	first, err := service.Resolve(t.Context(), in)
+	if err != nil || first.Mode != "execute" || first.AgentVersion != 4 || first.PersonalVaultID != "" || len(first.VaultIDs) != 1 || first.VaultIDs[0] != "vlt_left" {
+		t.Fatalf("群聊未使用渠道版本和共享凭据执行：%+v %v", first, err)
+	}
+	identity := store.identities[first.IdentityUUID]
+	if identity.ExternalSubjectID != in.RemoteID || identity.DisplayName == in.ActorID || len(store.links) != 0 {
+		t.Fatalf("群身份错误：%+v", identity)
+	}
+	in.ActorID, in.ScopeKey, in.AgentExternalID = "ou_b", "thread:oc_left:topic", "agent_new"
+	again, err := service.Resolve(t.Context(), in)
+	if err != nil || again.IdentityUUID != first.IdentityUUID || again.PairingExternalID != first.PairingExternalID || again.AgentExternalID != first.AgentExternalID || again.ScopeKey == first.ScopeKey {
+		t.Fatalf("跨成员和话题未复用群配对：%+v %v", again, err)
+	}
+	in.PersonalOAuth = true
+	for _, actor := range []string{"alice", "bob"} {
+		in.ActorID, in.PersonalVaultID, in.ScopeKey = actor, "vlt_"+actor, "thread:oc_left:topic:actor:"+actor
+		d, err := service.Resolve(t.Context(), in)
+		if err != nil || d.Mode != "execute" || d.PairingExternalID != first.PairingExternalID || d.PersonalVaultID != in.PersonalVaultID || !slices.Equal(d.VaultIDs, []string{in.PersonalVaultID, "vlt_left"}) {
+			t.Fatalf("群成员未使用自己的个人授权：%+v %v", d, err)
+		}
+	}
+	in.PersonalActive = false
+	if d, err := service.Resolve(t.Context(), in); err != nil || d.Mode != "hold" {
+		t.Fatalf("个人授权缺失仍能执行：%+v %v", d, err)
+	}
+	in.PersonalOAuth = false
+	in.RemoteID, in.ScopeKey = "oc_right", "chat:oc_right"
+	other, err := service.Resolve(t.Context(), in)
+	if err != nil || other.Mode != "execute" || other.IdentityUUID == first.IdentityUUID {
+		t.Fatalf("不同群未隔离：%+v %v", other, err)
+	}
+	identity.Enabled = false
+	store.identities[first.IdentityUUID] = identity
+	row := store.pairings[first.PairingExternalID]
+	row.Status = "unbound"
+	store.pairings[first.PairingExternalID] = row
+	in.RemoteID, in.ScopeKey = "oc_left", "chat:oc_left"
+	held, err = service.Resolve(t.Context(), in)
+	if err != nil || held.Mode != "hold" || !strings.Contains(held.Notice, "停用") {
+		t.Fatalf("重新配对绕过群身份停用：%+v %v", held, err)
+	}
+}
+
+func TestLegacyFeishuGroupPairingKeepsDirectMode(t *testing.T) {
+	store := &selfPairingStore{acceptanceStore: newAcceptanceStore(), pairings: map[string]db.ScopePairingRecord{}, legacy: true}
+	service := NewService(store, nil)
+	in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelUUID: "channel", ChannelExternalID: "chn_legacy",
+		ChannelType: "feishu", ChannelMode: "pairing", AppID: "app", ChatType: "p2p", ActorID: "ou_a", RemoteID: "oc_group",
+		AgentExternalID: "agent_catalog", AgentVersion: new(2)}
+	direct, err := service.Resolve(t.Context(), in)
+	if err != nil || direct.Mode != "legacy" {
+		t.Fatalf("旧渠道私聊被改变：%+v %v", direct, err)
+	}
+	in.ChatType, in.ChannelMode = "group", "open"
+	open, err := service.Resolve(t.Context(), in)
+	if err != nil || open.Mode != "legacy" {
+		t.Fatalf("开放渠道被改变：%+v %v", open, err)
+	}
+	in.ChannelMode = "pairing"
+	group, err := service.Resolve(t.Context(), in)
+	if err != nil || group.Mode != "execute" || group.AgentVersion != 2 || group.PairingExternalID == "" {
+		t.Fatalf("配对渠道没有自动绑定群身份：%+v %v", group, err)
+	}
+	preview, err := service.Preview(t.Context(), in)
+	if err != nil || preview.IdentityUUID != group.IdentityUUID {
+		t.Fatalf("历史预览未沿用群身份：%+v %v", preview, err)
+	}
 }

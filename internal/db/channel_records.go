@@ -130,6 +130,7 @@ func (d *DB) CountChannelPairingRecords(ctx context.Context, channelExternalID s
 func (d *DB) InsertChannelPairingRecord(ctx context.Context, channelExternalID string, pairing ChannelPairingInput) error {
 	return NewChannelRecordMapper(d.mapperDB).InsertPairing(ctx, insertChannelPairingParams{
 		ExternalID:        pairing.ExternalID,
+		Status:            pairing.Status,
 		ChannelExternalID: channelExternalID,
 		Kind:              pairing.Kind,
 		Target:            pairing.Target,
@@ -214,6 +215,7 @@ type ChannelRecordUpdate struct {
 }
 
 type ChannelPairingInput struct {
+	Status      string
 	ExternalID  string
 	Kind        string
 	Target      string

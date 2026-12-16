@@ -25,7 +25,7 @@ Connecting a bot grants the channel permission to send and receive messages. To 
 | --- | --- |
 | Channel access (`mode`) | Choose open (`open`) or pairing (`pairing`) to decide which chats can connect. |
 | Execution identity (`identity_resolution.mode`) | Choose a fixed identity (`fixed`) so approved messages use a specified identity, or scope pairing (`pairing`) to derive the identity and agent from the direct-chat user or group inside the channel. |
-| Tool credentials | Use direct-chat personal authorization when people need access to external services as themselves. Mount a shared vault explicitly when several people share a service account. |
+| Tool credentials | Use personal authorization when people need access to external services as themselves. Mount a shared vault explicitly when several people share a service account. |
 
 You can set the identity resolution mode when creating the channel through the [channel API](/docs/en/api/channels/create-channel). When a message arrives, OMA uses the channel configuration to decide session ownership.
 
@@ -33,7 +33,13 @@ You can set the identity resolution mode when creating the channel through the [
 
 With scope pairing, the first direct-chat message that matches the access rules triggers self pairing. OMA creates or reuses a personal identity for the sender, binds that direct chat to the default agent, and then processes the original message. Later messages use the existing pairing with its agent and version.
 
-When both access and execution identity are set to `pairing`, you can also choose an existing ENV OAuth client in **Direct-chat pairing authorization**. This suits services that need personal credentials before first use. The user receives an authorization card first; after the user authorizes, OMA writes the credentials to the personal vault, activates the pairing, and continues processing the first message. After unpairing, a still-approved user can pair again and keeps the original personal identity and vault.
+When both access and execution identity are set to `pairing`, you can also choose an existing ENV OAuth client in **Personal authorization for direct and group chats**. This suits services that need personal credentials before first use. The user receives an authorization card first; after the user authorizes, OMA writes the credentials to the personal vault, activates the pairing, and continues processing the first message. After unpairing, a still-approved user can pair again and keeps the original personal identity and vault.
+
+### Automatic pairing in Feishu groups
+
+In pairing mode, a Feishu group without a fixed identity pairs automatically when someone first mentions the bot. The bot processes that message. Access that an administrator denied or revoked stays blocked.
+
+If the channel requires personal authorization, the bot checks whether the sender has already authorized the client in the same workspace and Feishu app. Direct and group chats share that person's grant. Each member who needs to authorize receives a private card, even if they have never messaged the bot directly. The group sees only a notice. After authorization the bot answers in the original group or thread without asking the sender to repeat the message. **Group members can see the answer.**
 
 ### Authorize on demand during a conversation
 
@@ -111,7 +117,6 @@ In **Channels → New channel**, choose **Feishu**, then scan and confirm the au
          "wiki:node:read"
        ],
        "user": [
-         "contact:user.employee_id:readonly",
          "offline_access"
        ]
      }
@@ -150,7 +155,7 @@ This menu is for direct chats with the bot and behaves like `/new`. After the bo
 
 Run **Connection check** on the OMA channel detail page. Send a direct message to the bot from an account in the app availability scope and confirm that you get a reply. For group chats, optionally choose a fixed identity, add the bot to the group, and @-mention it.
 
-With **Thread replies** enabled, group chats use a separate session per thread. With **Main session replies**, the bot replies in the group's main session. Group chats use the shared vaults explicitly mounted on the current execution target.
+With **Thread replies** enabled, group chats use a separate session per thread. With **Main session replies**, the bot replies in the group's main session. With personal authorization enabled, each sender has a separate session within the group or thread. Otherwise, group chats use only the shared vaults explicitly mounted on the current execution target.
 
 Direct chats use **Main session replies** by default. You can choose **Thread replies** separately under **Identity and replies** in the channel configuration. With thread replies enabled, a new task in the direct-chat main window creates a new thread, and a message inside a thread continues that thread's session.
 

@@ -32,3 +32,14 @@ func TestRegistrationAddonsSeparateCallbacks(t *testing.T) {
 		t.Fatal("机器人菜单事件订阅缺失")
 	}
 }
+
+func TestActorCheckUsesLoginOnly(t *testing.T) {
+	provider := (&Adapter{Config: Config{AppID: "cli_test"}}).OAuthProvider()
+	if provider.Scope != "" || provider.ClientID != "cli_test" {
+		t.Fatalf("操作者核验应仅使用当前应用登录，实际 scope=%q", provider.Scope)
+	}
+	user := registrationOptions(&contracts.RegistrationOptions{Name: "验收机器人"}).Addons.Scopes.User
+	if !slices.Equal(user, []string{"offline_access"}) {
+		t.Fatalf("个人连接仅需离线授权，实际 %v", user)
+	}
+}

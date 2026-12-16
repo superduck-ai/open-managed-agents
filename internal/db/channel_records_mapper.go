@@ -85,6 +85,7 @@ type updateChannelRecordParams struct {
 }
 
 type insertChannelPairingParams struct {
+	Status            string
 	ExternalID        string
 	ChannelExternalID string
 	Kind              string

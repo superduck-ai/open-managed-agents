@@ -52,7 +52,8 @@
       FOR UPDATE
     )
     UPDATE channel_inputs i SET
-      state=CASE WHEN EXISTS (SELECT 1 FROM pairing p WHERE p.status='active' AND p.remote_id=i.payload->>'user_id')
+      state=CASE WHEN EXISTS (SELECT 1 FROM pairing p WHERE p.status='active' AND p.remote_id=i.payload->>'user_id'
+          AND NOT (CAST(#{patch} AS jsonb) @> '{"oauth_reconnect":true}'::jsonb))
         THEN 'received' ELSE 'pairing_wait' END,
       lease_owner='',lease_until=now(),payload=payload || CAST(#{patch} AS jsonb),updated_at=now()
     WHERE <include refid="owned"/> AND i.state='buffering'
@@ -78,7 +79,8 @@
   <select id="ResumeOAuthWaiters">
     WITH resumed AS (
       UPDATE channel_inputs i SET state='received',lease_until=now(),updated_at=now()
-      WHERE <include refid="pairingWait"/> AND i.payload->>'chat_id'=#{chatID} AND i.payload->>'oauth_provider'=#{provider}
+      WHERE <include refid="pairingWait"/> AND (i.payload->>'chat_id'=#{chatID} OR i.payload->>'chat_type'='group')
+        AND i.payload->>'oauth_provider'=#{provider}
       RETURNING i.*
     ) SELECT <include refid="columns"/> FROM resumed i ORDER BY i.created_at,i.uuid
   </select>

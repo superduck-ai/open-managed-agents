@@ -72,7 +72,7 @@ func (s *localService) applyChannelMounts(ctx context.Context, principal auth.Pr
 	}
 	if mounts.PairingProvider != "" {
 		if record.Mode != "pairing" || record.ExecutionMode == nil || *record.ExecutionMode != "pairing" {
-			return invalidChannelMounts(errors.New("个人授权需要私聊配对模式"))
+			return invalidChannelMounts(errors.New("个人授权需要渠道和执行身份均为配对模式"))
 		}
 	}
 	if changedProvider && mounts.PairingProvider != "" {

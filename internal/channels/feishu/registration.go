@@ -55,10 +55,7 @@ func registrationOptions(options *contracts.RegistrationOptions) *registration.O
 					"im:resource",
 					"wiki:node:read",
 				},
-				User: []string{
-					"contact:user.employee_id:readonly",
-					"offline_access",
-				},
+				User: []string{"offline_access"},
 			},
 			Events:    registration.AppAddonsEvents{Items: registration.AppAddonsEventItems{Tenant: []string{"im.message.receive_v1", menuSubscription}}},
 			Callbacks: registration.AppAddonsCallbacks{Items: []string{"card.action.trigger"}},

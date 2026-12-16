@@ -53,10 +53,10 @@ func TestChannelInputMapperScopesAndPayloadBindings(t *testing.T) {
 			assertMapperSQLContains(t, query, part)
 		}
 	}
-	for _, part := range []string{"i.state='pairing_wait'", "i.payload->>'user_id'=$6", "i.payload->>'pairing_id'=$7", "i.payload->>'chat_id'=$8", "i.payload->>'oauth_provider'=$9"} {
+	for _, part := range []string{"i.state='pairing_wait'", "i.payload->>'user_id'=$6", "i.payload->>'pairing_id'=$7", "(i.payload->>'chat_id'=$8 OR i.payload->>'chat_type'='group')", "i.payload->>'oauth_provider'=$9"} {
 		assertMapperSQLContains(t, queries[12], part)
 	}
-	for _, part := range []string{"FOR UPDATE", "p.remote_id=i.payload->>'user_id'", "THEN 'received' ELSE 'pairing_wait' END"} {
+	for _, part := range []string{"FOR UPDATE", "p.remote_id=i.payload->>'user_id'", "oauth_reconnect", "THEN 'received' ELSE 'pairing_wait' END"} {
 		assertMapperSQLContains(t, queries[13], part)
 	}
 	if strings.Contains(queries[2].SQL, "command_sending") {

@@ -180,6 +180,10 @@ model-check:
 model-verify: model-check
   bash scripts/check-harness-model.sh verify
 
+model-verify-routing:
+  bash scripts/check-harness-model.sh test routing
+  bash scripts/check-harness-model.sh verify routing
+
 model-traces:
   node scripts/harness-traces.mjs run
 

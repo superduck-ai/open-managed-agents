@@ -104,7 +104,7 @@ func (r *mainReplay) initBroker() (traceBroker, error) {
 	if err != nil {
 		return b, err
 	}
-	c, err := r.stream.Consumer(ctx, harnessworker.TurnsConsumerNameForSession(r.ref.SessionUUID))
+	c, err := r.stream.Consumer(ctx, harnessworker.TurnsConsumerName)
 	if err != nil {
 		return b, err
 	}

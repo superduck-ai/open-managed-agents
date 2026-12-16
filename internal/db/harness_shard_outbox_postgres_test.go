@@ -5,7 +5,6 @@ package db_test
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"testing"
 
 	"github.com/nats-io/nats.go"
@@ -50,11 +49,10 @@ func TestHarnessTraceShardOutbox(t *testing.T) {
 }
 
 func (r *shardOutboxReplay) owns(key string, both bool) bool {
-	members := []string{key}
 	if both {
-		members = []string{r.oldKey, r.newKey}
+		return key == r.newKey
 	}
-	return slices.Contains(harnessworker.ComputeOwnedShards(key, members), harnessworker.SessionShard(r.ref.SessionUUID))
+	return true
 }
 
 func (r *shardOutboxReplay) init() error {
@@ -113,7 +111,7 @@ func (r *shardOutboxReplay) join() error {
 	if err != nil {
 		return err
 	}
-	r.newConsumer, err = js.Consumer(r.t.Context(), harnessworker.TurnsStreamName, harnessworker.TurnsConsumerNameForSession(r.ref.SessionUUID))
+	r.newConsumer, err = js.Consumer(r.t.Context(), harnessworker.TurnsStreamName, harnessworker.TurnsConsumerName)
 	r.joined = err == nil
 	return err
 }

@@ -29,10 +29,15 @@ const (
 )
 
 type HarnessTask struct {
-	Ref      HarnessTurnRef
-	UUID     string
-	ToolUUID string
-	Kind     string
+	Ref       HarnessTurnRef
+	UUID      string
+	ToolUUID  string
+	Kind      string
+	InputUUID string
+}
+
+func (t HarnessTask) SameIdentity(other HarnessTask) bool {
+	return t.Ref == other.Ref && t.UUID == other.UUID && t.ToolUUID == other.ToolUUID && t.Kind == other.Kind
 }
 
 func (d *DB) ParkHarnessTool(ctx context.Context, lease HarnessTurnLease, toolUUID string) error {
@@ -120,6 +125,9 @@ func (r harnessTurnRow) task(scope HarnessTurnRef) HarnessTask {
 	}
 	if r.ToolUUID != nil {
 		task.ToolUUID = *r.ToolUUID
+	}
+	if r.ResumeInputUUID != nil {
+		task.InputUUID = *r.ResumeInputUUID
 	}
 	return task
 }

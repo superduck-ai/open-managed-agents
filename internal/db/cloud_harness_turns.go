@@ -386,7 +386,7 @@ func (d *DB) HarnessModelReleased(ctx context.Context, lease HarnessTurnLease, t
 	if err != nil || !found {
 		return false, err
 	}
-	return row.UUID == lease.Ref.UUID && row.State == "pending" && row.WorkerEpoch == lease.Epoch && row.ModelLeaseMS == 0 && row.LLMRetryRaw == nil && !row.WakePending && row.task(lease.Ref) == task, nil
+	return row.UUID == lease.Ref.UUID && row.State == "pending" && row.WorkerEpoch == lease.Epoch && row.ModelLeaseMS == 0 && row.LLMRetryRaw == nil && (!row.WakePending || row.ResumeInputKind == HarnessTurnRecovery) && row.task(lease.Ref).SameIdentity(task), nil
 }
 
 func (d *DB) AbandonUnstartedHarnessClaim(ctx context.Context, sessionID string, lease HarnessTurnLease, tokenHash string) (bool, error) {
@@ -674,8 +674,9 @@ func deferHarnessModelRetryTx(ctx context.Context, mapper CloudHarnessMapper, le
 		return nil, err
 	}
 	if err := requireHarnessLease(mapper.DeferModelRetry(ctx, harnessLLMRetryParams{
-		Lease:     lease,
-		RetryJSON: string(raw),
+		Lease:          lease,
+		RetryJSON:      string(raw),
+		NextDispatchAt: completion.DeferredRetry.NextDispatchAt,
 	})); err != nil {
 		return nil, err
 	}

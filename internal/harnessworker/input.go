@@ -22,6 +22,7 @@ const (
 	toolResultKind         = db.HarnessToolResult
 	subagentResultKind     = db.HarnessSubagentResult
 	budgetResumedKind      = db.HarnessBudgetResumed
+	turnRecoveryKind       = db.HarnessTurnRecovery
 	natsErrDupInProcess    = jetstream.ErrorCode(10158)
 	publishDupRetryAttempt = 4
 	publishDupRetryDelay   = 50 * time.Millisecond
@@ -56,11 +57,16 @@ func (q *Queue) InputSender(session db.Session) cloudharness.InputSender {
 }
 
 func (s natsInputSender) SendToInputQueue(ctx context.Context, message cloudharness.InputMessage, dedupID string) error {
+	_, err := s.SendToInputQueueWithRoute(ctx, message, dedupID, false)
+	return err
+}
+
+func (s natsInputSender) SendToInputQueueWithRoute(ctx context.Context, message cloudharness.InputMessage, dedupID string, allowDirect bool) (bool, error) {
 	ref := s.scope
 	ref.UUID = dedupID
 	threadUUID := string(message.GroupID)
 	if message.Synthetic || !canonicalUUID(threadUUID) {
-		return errors.New("invalid harness input group or origin")
+		return false, errors.New("invalid harness input group or origin")
 	}
 	ref.ThreadUUID = threadUUID
 	envelope := deliveryEnvelope{Version: deliveryVersion, Turn: ref}
@@ -80,19 +86,25 @@ func (s natsInputSender) SendToInputQueue(ctx context.Context, message cloudharn
 		envelope.Kind = subagentResultKind
 	case cloudharness.BudgetResumed:
 		envelope.Kind = budgetResumedKind
+	case cloudharness.TurnRecovery:
+		envelope.Kind = turnRecoveryKind
 	default:
-		return errors.New("unsupported harness NATS input")
+		return false, errors.New("unsupported harness NATS input")
 	}
-	return s.queue.publishDelivery(ctx, envelope)
+	return s.queue.publishDeliveryWithRoute(ctx, envelope, allowDirect)
 }
 
-func (q *Queue) publishDelivery(ctx context.Context, envelope deliveryEnvelope) error {
+func (q *Queue) publishDeliveryWithRoute(ctx context.Context, envelope deliveryEnvelope, allowDirect bool) (bool, error) {
 	if err := envelope.validate(); err != nil {
-		return err
+		return false, err
 	}
 	payload, err := marshalJSONPayload(envelope)
 	if err != nil {
-		return err
+		return false, err
+	}
+	isResume := envelope.resumeKind() != ""
+	if allowDirect && q.tryDirectDispatch(ctx, envelope.Turn.SessionUUID, isResume, payload) {
+		return true, nil
 	}
 	stream := TurnsStreamName
 	subject := turnSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
@@ -102,7 +114,7 @@ func (q *Queue) publishDelivery(ctx context.Context, envelope deliveryEnvelope) 
 		subject = resumeSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
 		messageID = kind + ":" + messageID
 	}
-	return q.publishWithDedup(ctx, stream, subject, payload, messageID)
+	return false, q.publishWithDedup(ctx, stream, subject, payload, messageID)
 }
 
 func (q *Queue) publishWithDedup(ctx context.Context, stream, subject string, payload []byte, messageID string) error {
@@ -188,7 +200,7 @@ func (e deliveryEnvelope) claim() db.HarnessTurnDelivery {
 
 func (e deliveryEnvelope) resumeKind() string {
 	switch e.Kind {
-	case choiceResponseKind, toolResultKind, subagentResultKind, budgetResumedKind:
+	case choiceResponseKind, toolResultKind, subagentResultKind, budgetResumedKind, turnRecoveryKind:
 		return e.Kind
 	default:
 		return ""

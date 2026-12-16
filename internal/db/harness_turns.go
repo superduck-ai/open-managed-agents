@@ -158,6 +158,10 @@ func (d *DB) ListDispatchableHarnessTurns(ctx context.Context, limit int) ([]Har
 	return decodeHarnessTurns(NewHarnessTurnMapper(d.mapperDB).ListDispatchable(ctx, limit))
 }
 
+func (d *DB) ListDispatchableHarnessTurnsBefore(ctx context.Context, limit int, createdBefore time.Time) ([]HarnessTurn, error) {
+	return decodeHarnessTurns(NewHarnessTurnMapper(d.mapperDB).ListDispatchableBefore(ctx, limit, createdBefore))
+}
+
 func (d *DB) MarkHarnessTurnPublished(ctx context.Context, ref HarnessTurnRef) error {
 	return NewHarnessTurnMapper(d.mapperDB).MarkPublished(ctx, ref.normalized())
 }

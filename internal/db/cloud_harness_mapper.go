@@ -11,13 +11,14 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper CloudHarnessMapper -sql ./cloud_harness_mapper.xml -out ./cloud_harness_mapper.sqlmap.gen.go -dialect postgres
 
 type HarnessLLMRetryState struct {
-	TurnUUID   string `json:"turn_uuid"`
-	TaskUUID   string `json:"task_uuid"`
-	StepNumber int    `json:"step_number"`
-	Provider   string `json:"provider"`
-	PolicyKey  string `json:"policy_key"`
-	RetryID    string `json:"retry_id"`
-	Retry      int    `json:"retry"`
+	TurnUUID       string     `json:"turn_uuid"`
+	TaskUUID       string     `json:"task_uuid"`
+	StepNumber     int        `json:"step_number"`
+	Provider       string     `json:"provider"`
+	PolicyKey      string     `json:"policy_key"`
+	RetryID        string     `json:"retry_id"`
+	Retry          int        `json:"retry"`
+	NextDispatchAt *time.Time `json:"next_dispatch_at,omitempty"`
 }
 
 type HarnessContinuationMessage struct {
@@ -173,8 +174,9 @@ type harnessFinishParams struct {
 }
 
 type harnessLLMRetryParams struct {
-	Lease     HarnessTurnLease
-	RetryJSON string
+	Lease          HarnessTurnLease
+	RetryJSON      string
+	NextDispatchAt *time.Time
 }
 
 type harnessToolRow struct {
@@ -341,6 +343,20 @@ type harnessBudgetResumeParams struct {
 	ResumeKind  string
 }
 
+type harnessExpiredRunningRow struct {
+	SessionUUID string `db:"session_uuid"`
+	ThreadUUID  string `db:"thread_uuid"`
+	TurnUUID    string `db:"turn_uuid"`
+}
+
+type harnessRecoveryScheduleParams struct {
+	SessionUUID    string
+	ThreadUUID     string
+	TurnUUID       string
+	InputUUID      string
+	NextDispatchAt *time.Time
+}
+
 type CloudHarnessMapper interface {
 	CreateForInput(ctx context.Context, params harnessCreateTurnParams) (harnessTurnRow, error)
 	UpdateTurnTraceSegment(ctx context.Context, ref HarnessTurnRef, turnSpanID string, segmentStartedAt int64) (int64, error)
@@ -372,6 +388,8 @@ type CloudHarnessMapper interface {
 	ResumeBudget(ctx context.Context, params harnessBudgetResumeParams) (int64, error)
 	ListReadyInputs(ctx context.Context, limit int) ([]harnessWakeRow, error)
 	MarkInputPublished(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
+	LockExpiredRunningTurns(ctx context.Context, limit int) ([]harnessExpiredRunningRow, error)
+	ScheduleTurnRecovery(ctx context.Context, params harnessRecoveryScheduleParams) (int64, error)
 	GrantModelLease(ctx context.Context, params harnessClaimParams) (int64, error)
 	Claim(ctx context.Context, params harnessLeaseParams) (int64, error)
 	RenewTurn(ctx context.Context, params harnessLeaseParams) (int64, error)

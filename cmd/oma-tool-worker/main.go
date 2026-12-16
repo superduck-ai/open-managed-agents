@@ -26,6 +26,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/mcpworker"
 	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
 	"github.com/superduck-ai/open-managed-agents/internal/pricing"
+	"github.com/superduck-ai/open-managed-agents/internal/redisclient"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
@@ -127,6 +128,15 @@ func run(logger *slog.Logger) error {
 	queue, err := harnessworker.BindToolWorker(ctx, connection)
 	if err != nil {
 		return fmt.Errorf("bind tool worker queue: %w", err)
+	}
+	if cfg.Redis.URL != "" {
+		redisClient, redisErr := redisclient.Open(ctx, cfg.Redis.URL)
+		if redisErr != nil {
+			logger.WarnContext(ctx, "open redis client for harness affinity failed; continuing without direct dispatch", "error", redisErr)
+		} else {
+			defer redisClient.Close()
+			queue.WithAffinityStore(harnessworker.NewRedisAffinityStore(redisClient))
+		}
 	}
 	workerID := resolveToolWorkerID(flags.workerID, flags.instance)
 	workerUUID := uuid.NewString()

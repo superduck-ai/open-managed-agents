@@ -133,7 +133,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("open nats client: %w", err)
 	}
 	defer drainNATS(natsConnection, logger)
-	harnessWiring, err := provisionHarnessServerWiring(ctx, natsConnection, cfg)
+	harnessWiring, err := provisionHarnessServerWiring(ctx, natsConnection, redisClient, cfg)
 	if err != nil {
 		return err
 	}
@@ -393,13 +393,16 @@ type harnessServerWiring struct {
 	batchReadyPublisher  func(string, string, string) error
 }
 
-func provisionHarnessServerWiring(ctx context.Context, conn *nats.Conn, cfg config.Config) (harnessServerWiring, error) {
+func provisionHarnessServerWiring(ctx context.Context, conn *nats.Conn, redisClient *redis.Client, cfg config.Config) (harnessServerWiring, error) {
 	if !cfg.EnvironmentRunner.CloudHarness {
 		return harnessServerWiring{}, nil
 	}
 	harnessQueue, err := harnessworker.Provision(ctx, conn, cfg.NATS.WorkerEventStream.Replicas)
 	if err != nil {
 		return harnessServerWiring{}, fmt.Errorf("configure harness task stream: %w", err)
+	}
+	if redisClient != nil {
+		harnessQueue.WithAffinityStore(harnessworker.NewRedisAffinityStore(redisClient))
 	}
 	return harnessServerWiring{
 		inputSender:          harnessQueue.InputSender,
@@ -491,13 +494,9 @@ func startStateMetrics(ctx context.Context, cfg config.Config, database *db.DB, 
 	consumers := []statemetrics.ConsumerTarget{{Stream: webhooks.StreamName, Consumer: webhooks.DeliveryConsumerName}}
 	if cfg.EnvironmentRunner.CloudHarness {
 		streams = append(streams, harnessworker.TurnsStreamName, harnessworker.ResumesStreamName, harnessworker.ToolExecuteStreamName, harnessworker.ToolEventsStreamName, harnessworker.SandboxProvisionStreamName)
-		for shard := range harnessworker.AffinityShardCount {
-			consumers = append(consumers,
-				statemetrics.ConsumerTarget{Stream: harnessworker.TurnsStreamName, Consumer: harnessworker.TurnsShardConsumerName(shard)},
-				statemetrics.ConsumerTarget{Stream: harnessworker.ResumesStreamName, Consumer: harnessworker.ResumesShardConsumerName(shard)},
-			)
-		}
 		consumers = append(consumers,
+			statemetrics.ConsumerTarget{Stream: harnessworker.TurnsStreamName, Consumer: harnessworker.TurnsConsumerName},
+			statemetrics.ConsumerTarget{Stream: harnessworker.ResumesStreamName, Consumer: harnessworker.ResumesConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ToolExecuteStreamName, Consumer: harnessworker.ToolExecuteSandboxConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ToolExecuteStreamName, Consumer: harnessworker.ToolExecuteMCPConsumerName},
 			statemetrics.ConsumerTarget{Stream: harnessworker.ToolEventsStreamName, Consumer: harnessworker.ToolEventsConsumerName},

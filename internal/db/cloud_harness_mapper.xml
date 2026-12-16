@@ -100,7 +100,7 @@
 
     <update id="InterruptTurn" result="rows">
         UPDATE harness_thread_state
-        SET lease_token_hash = NULL, lease_expires_at = NULL,
+        SET lease_token_hash = NULL, lease_expires_at = NULL, next_dispatch_at = NULL, fallback_at = NULL,
             execution = execution
                 - ARRAY['wake_pending', 'compact_after_tools', 'pre_compaction_tokens', 'compactions', 'compact_continue', 'compaction_report', 'llm_retry', 'turn_continuations', 'continue_messages']
                 || jsonb_build_object(
@@ -175,7 +175,8 @@
 
     <update id="ResumeWaitingTools" result="rows">
         UPDATE harness_thread_state
-        SET execution = (execution - 'llm_retry') || jsonb_build_object(
+        SET next_dispatch_at = NULL, fallback_at = NULL,
+            execution = (execution - 'llm_retry') || jsonb_build_object(
             'state', 'pending', 'task_kind', CAST(#{params.Kind} AS text),
             'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
             'resume_input_uuid', CAST(#{params.InputUUID} AS text),
@@ -189,10 +190,13 @@
     <update id="AdvanceRunningTools" result="rows">
         UPDATE harness_thread_state
         SET lease_token_hash = NULL, lease_expires_at = NULL,
+            next_dispatch_at = NULL, fallback_at = NOW() + interval '2 seconds',
             execution = (execution - 'llm_retry') || jsonb_build_object(
                 'state', 'pending', 'task_kind', CAST(#{params.Kind} AS text),
                 'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', CAST(#{params.ToolUUID} AS text),
                 'lease_until', NULL, 'attempts', 0,
+                'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                'resume_input_kind', 'turn_recovery', 'wake_pending', true,
                 'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + CASE WHEN CAST(#{params.Kind} AS text) = 'model' THEN 1 ELSE 0 END)
         WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Ref.UUID}
@@ -215,7 +219,8 @@
 
     <update id="ResumeWaitingCompaction" result="rows">
         UPDATE harness_thread_state
-        SET execution = (execution - 'llm_retry') || jsonb_build_object(
+        SET next_dispatch_at = NULL, fallback_at = NULL,
+            execution = (execution - 'llm_retry') || jsonb_build_object(
             'state', 'pending', 'task_kind', 'compaction',
             'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', NULL,
             'compact_after_tools', false, 'compact_continue', true,
@@ -229,10 +234,13 @@
     <update id="AdvanceRunningCompaction" result="rows">
         UPDATE harness_thread_state
         SET lease_token_hash = NULL, lease_expires_at = NULL,
+            next_dispatch_at = NULL, fallback_at = NOW() + interval '2 seconds',
             execution = (execution - 'llm_retry') || jsonb_build_object(
                 'state', 'pending', 'task_kind', 'compaction',
                 'task_uuid', CAST(#{params.TaskUUID} AS text), 'tool_uuid', NULL,
                 'lease_until', NULL, 'attempts', 0,
+                'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                'resume_input_kind', 'turn_recovery', 'wake_pending', true,
                 'compact_after_tools', false, 'compact_continue', true)
         WHERE session_uuid = #{params.Ref.SessionUUID} AND thread_uuid = #{params.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Ref.UUID}
@@ -274,11 +282,16 @@
 
     <update id="ParkBudget" result="rows">
         UPDATE harness_thread_state
-        SET execution = (execution - 'wake_pending') || jsonb_build_object(
-            'state', CASE WHEN #{parked} THEN 'waiting_budget' ELSE 'pending' END,
-            'lease_until', NULL,
-            'model_started_at', NULL,
-            'attempts', GREATEST(0, COALESCE(CAST(execution->>'attempts' AS integer), 1) - 1))
+        SET next_dispatch_at = NULL,
+            fallback_at = CASE WHEN #{parked} THEN NULL ELSE NOW() + interval '2 seconds' END,
+            execution = (execution - 'wake_pending') || jsonb_build_object(
+                'state', CASE WHEN #{parked} THEN 'waiting_budget' ELSE 'pending' END,
+                'lease_until', NULL,
+                'model_started_at', NULL,
+                'attempts', GREATEST(0, COALESCE(CAST(execution->>'attempts' AS integer), 1) - 1))
+                || CASE WHEN #{parked} THEN CAST('{}' AS jsonb) ELSE jsonb_build_object(
+                    'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                    'resume_input_kind', 'turn_recovery', 'wake_pending', true) END
         WHERE <include refid="scopedLease"/>
     </update>
 
@@ -294,7 +307,8 @@
 
     <update id="ResumeBudget" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution || jsonb_build_object(
+        SET next_dispatch_at = NULL, fallback_at = NULL,
+            execution = execution || jsonb_build_object(
             'state', 'pending',
             'lease_until', NULL,
             'resume_input_uuid', CAST(#{params.InputUUID} AS text),
@@ -313,6 +327,8 @@
         FROM harness_thread_state t
         JOIN sessions s ON s.uuid = t.session_uuid
         WHERE t.execution->>'wake_pending' = 'true'
+          AND (t.fallback_at IS NULL OR t.fallback_at &lt;= NOW())
+          AND (t.next_dispatch_at IS NULL OR t.next_dispatch_at &lt;= NOW())
           AND (
             t.execution->>'state' = 'pending'
             OR (t.execution->>'state' = 'waiting_tool' AND EXISTS (
@@ -345,9 +361,44 @@
 
     <update id="MarkInputPublished" result="exec">
         UPDATE harness_thread_state
-        SET execution = execution - 'wake_pending'
+        SET next_dispatch_at = NULL,
+            fallback_at = NULL,
+            execution = execution - 'wake_pending'
         WHERE <include refid="scopedRef"/> AND execution->>'resume_input_uuid' = #{inputUUID}
           AND execution->>'wake_pending' = 'true'
+    </update>
+
+    <select id="LockExpiredRunningTurns" resultType="harnessExpiredRunningRow">
+        SELECT t.session_uuid, t.thread_uuid, t.execution_input_uuid AS turn_uuid
+        FROM harness_thread_state t
+        JOIN sessions s ON s.uuid = t.session_uuid
+        WHERE (t.execution->>'state') = 'running'
+          AND t.lease_expires_at IS NOT NULL
+          AND t.lease_expires_at &lt;= clock_timestamp()
+          AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
+        ORDER BY t.lease_expires_at ASC
+        LIMIT #{limit}
+        FOR UPDATE OF t SKIP LOCKED
+    </select>
+
+    <update id="ScheduleTurnRecovery" result="rows">
+        UPDATE harness_thread_state
+        SET lease_token_hash = NULL,
+            lease_expires_at = NULL,
+            next_dispatch_at = #{params.NextDispatchAt},
+            fallback_at = #{params.NextDispatchAt},
+            execution = execution || jsonb_build_object(
+                'state', 'pending',
+                'lease_until', NULL,
+                'resume_input_uuid', CAST(#{params.InputUUID} AS text),
+                'resume_input_kind', 'turn_recovery',
+                'wake_pending', true)
+        WHERE session_uuid = #{params.SessionUUID}
+          AND thread_uuid = #{params.ThreadUUID}
+          AND execution_input_uuid = #{params.TurnUUID}
+          AND (execution->>'state') = 'running'
+          AND lease_expires_at IS NOT NULL
+          AND lease_expires_at &lt;= clock_timestamp()
     </update>
 
     <update id="GrantModelLease" result="returning" resultType="int64">
@@ -372,12 +423,15 @@
 
     <update id="Claim" result="rows">
         UPDATE harness_thread_state
-        SET execution = (execution - 'wake_pending') || jsonb_build_object(
-            'state', 'running', 'worker_epoch', CAST(#{params.Lease.Epoch} AS bigint),
-            'lease_until', CAST(#{params.LeaseUntil} AS timestamptz), 'model_started_at', NULL,
-            'attempts', CAST(execution->>'attempts' AS integer) + 1)
+        SET next_dispatch_at = NULL,
+            fallback_at = NULL,
+            execution = (execution - 'wake_pending') || jsonb_build_object(
+                'state', 'running', 'worker_epoch', CAST(#{params.Lease.Epoch} AS bigint),
+                'lease_until', CAST(#{params.LeaseUntil} AS timestamptz), 'model_started_at', NULL,
+                'attempts', CAST(execution->>'attempts' AS integer) + 1)
         WHERE session_uuid = #{params.Lease.Ref.SessionUUID} AND thread_uuid = #{params.Lease.Ref.ThreadUUID}
           AND execution_input_uuid = #{params.Lease.Ref.UUID}
+          AND (next_dispatch_at IS NULL OR next_dispatch_at &lt;= clock_timestamp())
           AND (execution->>'state' IN ('pending', 'waiting_tool') OR
             (execution->>'state' = 'running' AND CAST(execution->>'lease_until' AS timestamptz) &lt;= NOW()))
     </update>
@@ -405,8 +459,11 @@
     <update id="AbandonUnstartedClaim" result="rows">
         UPDATE harness_thread_state
         SET lease_token_hash = NULL, lease_expires_at = NULL,
+            next_dispatch_at = NULL, fallback_at = NULL,
             execution = execution || jsonb_build_object(
                 'state', 'pending', 'lease_until', NULL,
+                'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                'resume_input_kind', 'turn_recovery', 'wake_pending', true,
                 'attempts', GREATEST(0, COALESCE(CAST(execution->>'attempts' AS integer), 1) - 1))
         WHERE <include refid="paramsLease"/>
           AND worker_epoch = #{params.Lease.Epoch}
@@ -436,7 +493,12 @@
 
     <update id="ReleaseTurn" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution || CAST('{"state":"pending","lease_until":null}' AS jsonb)
+        SET next_dispatch_at = NULL,
+            fallback_at = NOW() + interval '2 seconds',
+            execution = execution || jsonb_build_object(
+                'state', 'pending', 'lease_until', NULL,
+                'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                'resume_input_kind', 'turn_recovery', 'wake_pending', true)
         WHERE <include refid="scopedLease"/>
     </update>
 
@@ -488,10 +550,14 @@
 
     <update id="DeferModelRetry" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution || jsonb_build_object(
-            'state', 'pending',
-            'lease_until', NULL,
-            'llm_retry', CAST(#{params.RetryJSON} AS jsonb))
+        SET next_dispatch_at = #{params.NextDispatchAt},
+            fallback_at = COALESCE(CAST(#{params.NextDispatchAt} AS timestamptz), NOW() + interval '2 seconds'),
+            execution = execution || jsonb_build_object(
+                'state', 'pending',
+                'lease_until', NULL,
+                'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                'resume_input_kind', 'turn_recovery', 'wake_pending', true,
+                'llm_retry', CAST(#{params.RetryJSON} AS jsonb))
         WHERE <include refid="paramsLease"/>
     </update>
 
@@ -709,12 +775,17 @@
     </update>
     <update id="AdvanceTask" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution - ARRAY['compaction_report', 'llm_retry', 'continue_messages']
-            || jsonb_build_object(
-                'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
-                'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text),
-                'lease_until', NULL, 'attempts', 0,
-                'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + CASE WHEN CAST(#{params.Kind} AS text) = 'model' THEN 1 ELSE 0 END)
+        SET next_dispatch_at = NULL,
+            fallback_at = CASE WHEN CAST(#{params.State} AS text) = 'pending' THEN NOW() + interval '2 seconds' ELSE NULL END,
+            execution = execution - ARRAY['compaction_report', 'llm_retry', 'continue_messages']
+                || jsonb_build_object(
+                    'state', CAST(#{params.State} AS text), 'task_uuid', CAST(#{params.TaskUUID} AS text),
+                    'tool_uuid', CAST(#{params.ToolUUID} AS text), 'task_kind', CAST(#{params.Kind} AS text),
+                    'lease_until', NULL, 'attempts', 0,
+                    'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + CASE WHEN CAST(#{params.Kind} AS text) = 'model' THEN 1 ELSE 0 END)
+                || CASE WHEN CAST(#{params.State} AS text) = 'pending' THEN jsonb_build_object(
+                    'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                    'resume_input_kind', 'turn_recovery', 'wake_pending', true) ELSE CAST('{}' AS jsonb) END
         WHERE <include refid="paramsLease"/>
     </update>
     <update id="MarkCompactAfterTools" result="rows">
@@ -726,37 +797,49 @@
     </update>
     <update id="StartCompaction" result="rows">
         UPDATE harness_thread_state
-        SET execution = (execution - ARRAY['llm_retry', 'continue_messages']) || jsonb_build_object(
-            'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
-            'tool_uuid', NULL, 'task_kind', 'compaction', 'lease_until', NULL, 'attempts', 0,
-            'compact_continue', CAST(#{params.CompactContinue} AS boolean),
-            'compaction_report', CAST(#{params.Report,sensitive=true} AS text),
-            'compact_after_tools', false,
-            'hit_max_tokens', COALESCE(CAST(execution->>'hit_max_tokens' AS boolean), false) OR CAST(#{params.HitMaxTokens} AS boolean),
-            'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
+        SET next_dispatch_at = NULL,
+            fallback_at = NOW() + interval '2 seconds',
+            execution = (execution - ARRAY['llm_retry', 'continue_messages']) || jsonb_build_object(
+                'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
+                'tool_uuid', NULL, 'task_kind', 'compaction', 'lease_until', NULL, 'attempts', 0,
+                'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                'resume_input_kind', 'turn_recovery', 'wake_pending', true,
+                'compact_continue', CAST(#{params.CompactContinue} AS boolean),
+                'compaction_report', CAST(#{params.Report,sensitive=true} AS text),
+                'compact_after_tools', false,
+                'hit_max_tokens', COALESCE(CAST(execution->>'hit_max_tokens' AS boolean), false) OR CAST(#{params.HitMaxTokens} AS boolean),
+                'pre_compaction_tokens', CAST(#{params.PreCompactionTokens} AS bigint))
         WHERE <include refid="paramsLease"/>
     </update>
     <update id="AdvanceCompactionContinue" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution - ARRAY['compact_continue', 'compaction_report', 'llm_retry', 'continue_messages']
-            || jsonb_build_object(
-                'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
-                'tool_uuid', NULL, 'task_kind', 'compaction_continue', 'lease_until', NULL, 'attempts', 0,
-                'pre_compaction_tokens', 0,
-                'compactions', COALESCE(CAST(execution->>'compactions' AS integer), 0) + 1,
-                'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + 1)
+        SET next_dispatch_at = NULL,
+            fallback_at = NOW() + interval '2 seconds',
+            execution = execution - ARRAY['compact_continue', 'compaction_report', 'llm_retry', 'continue_messages']
+                || jsonb_build_object(
+                    'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
+                    'tool_uuid', NULL, 'task_kind', 'compaction_continue', 'lease_until', NULL, 'attempts', 0,
+                    'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                    'resume_input_kind', 'turn_recovery', 'wake_pending', true,
+                    'pre_compaction_tokens', 0,
+                    'compactions', COALESCE(CAST(execution->>'compactions' AS integer), 0) + 1,
+                    'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + 1)
         WHERE <include refid="paramsLease"/>
     </update>
     <update id="AdvanceTurnContinue" result="rows">
         UPDATE harness_thread_state
-        SET execution = execution - ARRAY['compaction_report', 'llm_retry']
-            || jsonb_build_object(
-                'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
-                'tool_uuid', NULL, 'task_kind', 'turn_continue', 'lease_until', NULL, 'attempts', 0,
-                'continue_messages', CAST(#{params.MessagesJSON,sensitive=true} AS jsonb),
-                'turn_continuations', COALESCE(CAST(execution->>'turn_continuations' AS integer), 0) + 1,
-                'hit_max_tokens', COALESCE(CAST(execution->>'hit_max_tokens' AS boolean), false) OR CAST(#{params.HitMaxTokens} AS boolean),
-                'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + 1)
+        SET next_dispatch_at = NULL,
+            fallback_at = NOW() + interval '2 seconds',
+            execution = execution - ARRAY['compaction_report', 'llm_retry']
+                || jsonb_build_object(
+                    'state', 'pending', 'task_uuid', CAST(#{params.TaskUUID} AS text),
+                    'tool_uuid', NULL, 'task_kind', 'turn_continue', 'lease_until', NULL, 'attempts', 0,
+                    'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                    'resume_input_kind', 'turn_recovery', 'wake_pending', true,
+                    'continue_messages', CAST(#{params.MessagesJSON,sensitive=true} AS jsonb),
+                    'turn_continuations', COALESCE(CAST(execution->>'turn_continuations' AS integer), 0) + 1,
+                    'hit_max_tokens', COALESCE(CAST(execution->>'hit_max_tokens' AS boolean), false) OR CAST(#{params.HitMaxTokens} AS boolean),
+                    'step_number', COALESCE(CAST(execution->>'step_number' AS integer), 1) + 1)
         WHERE <include refid="paramsLease"/>
     </update>
     <delete id="DeleteToolCalls" result="exec">

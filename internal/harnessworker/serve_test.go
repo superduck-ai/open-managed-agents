@@ -68,7 +68,7 @@ func TestWaitingDeliveryRenewsUntilShardCancellation(t *testing.T) {
 		defer cancel()
 		msg := &waitingDeliveryMessage{}
 		result := make(chan bool, 1)
-		go func() { result <- worker.reserveDelivery(ctx, msg) }()
+		go func() { result <- worker.reserveDelivery(ctx, msg, nil) }()
 		synctest.Wait()
 		time.Sleep(defaultWorkQueueAckWait + time.Millisecond)
 		synctest.Wait()
@@ -99,7 +99,7 @@ func TestDeliveryLimitStopsPullingUntilHandlerReturns(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		worker.consume(ctx, 100*time.Millisecond, func(ctx context.Context, id int, msg jetstream.Msg) {
+		worker.consume(ctx, 100*time.Millisecond, func(ctx context.Context, id int, msg jetstream.Msg, _ []byte) {
 			started <- id
 			select {
 			case <-ctx.Done():
@@ -123,7 +123,7 @@ func TestDeliveryLimitStopsPullingUntilHandlerReturns(t *testing.T) {
 		t.Fatalf("delivery %d exceeded shared capacity", id)
 	case <-time.After(250 * time.Millisecond):
 	}
-	infoConsumer, err := queue.js.Consumer(ctx, TurnsStreamName, TurnsShardConsumerName(SessionShard(session)))
+	infoConsumer, err := queue.js.Consumer(ctx, TurnsStreamName, TurnsConsumerName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,32 +169,26 @@ func TestHarnessServerKeepsOnePullOpenPerChannel(t *testing.T) {
 		case <-ticker.C:
 		}
 		for _, check := range []struct {
-			name   string
-			stream string
-			cname  func(int) string
-			count  *int
+			name     string
+			stream   string
+			consumer string
+			count    *int
 		}{
-			{"turns", TurnsStreamName, TurnsShardConsumerName, &turnsPolling},
-			{"resumes", ResumesStreamName, ResumesShardConsumerName, &resumesPolling},
+			{"turns", TurnsStreamName, TurnsConsumerName, &turnsPolling},
+			{"resumes", ResumesStreamName, ResumesConsumerName, &resumesPolling},
 		} {
-			allWaiting := true
-			for shard := range AffinityShardCount {
-				consumer, err := queue.js.Consumer(ctx, check.stream, check.cname(shard))
-				if err != nil {
-					t.Fatal(err)
-				}
-				info, err := consumer.Info(ctx)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if info.NumWaiting > 1 {
-					t.Fatalf("worker opened %d pull requests on %s shard %d while idle", info.NumWaiting, check.name, shard)
-				}
-				if info.NumWaiting != 1 {
-					allWaiting = false
-				}
+			consumer, err := queue.js.Consumer(ctx, check.stream, check.consumer)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if allWaiting {
+			info, err := consumer.Info(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.NumWaiting > 1 {
+				t.Fatalf("worker opened %d pull requests on %s while idle", info.NumWaiting, check.name)
+			}
+			if info.NumWaiting == 1 {
 				*check.count++
 			}
 		}
@@ -224,7 +218,7 @@ func TestHarnessConsumerStartsAllDeliveriesAcrossChannelsBeforeAnyFinish(t *test
 	worker := New(nil, queue, slog.New(slog.DiscardHandler))
 	go func() {
 		defer close(done)
-		worker.consume(ctx, time.Second, func(ctx context.Context, deliveryID int, message jetstream.Msg) {
+		worker.consume(ctx, time.Second, func(ctx context.Context, deliveryID int, message jetstream.Msg, _ []byte) {
 			started <- deliveryID
 			select {
 			case <-release:
@@ -341,12 +335,12 @@ func TestPollerCancelsPromptlyBeforePullExpiry(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		worker.consume(ctx, 30*time.Second, func(context.Context, int, jetstream.Msg) {})
+		worker.consume(ctx, 30*time.Second, func(context.Context, int, jetstream.Msg, []byte) {})
 	}()
 
 	waitReadyCtx, cancelReady := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancelReady()
-	observer, err := queue.js.Consumer(waitReadyCtx, TurnsStreamName, TurnsShardConsumerName(0))
+	observer, err := queue.js.Consumer(waitReadyCtx, TurnsStreamName, TurnsConsumerName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -415,7 +409,7 @@ func TestPollerRebuildsClosedIteratorAfterBackoff(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			worker.runConsumerPoller(ctx, ctx, consumer, 30*time.Second, 10*time.Second, &nextID, &deliveries, func(_ context.Context, _ int, msg jetstream.Msg) {
+			worker.runConsumerPoller(ctx, consumer, nil, 30*time.Second, 10*time.Second, &nextID, &deliveries, func(_ context.Context, _ int, msg jetstream.Msg, _ []byte) {
 				delivered <- msg
 			})
 		}()

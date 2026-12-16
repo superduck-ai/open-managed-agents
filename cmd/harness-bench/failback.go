@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"syscall"
 	"time"
 
@@ -25,24 +24,11 @@ func (b *bench) runtime(name string) (harnessworker.RuntimeState, error) {
 	return state, json.Unmarshal(data, &state)
 }
 
-func (b *bench) waitOwner(ctx context.Context, session, name string, back bool) error {
-	shard := harnessworker.SessionShard(session)
+func (b *bench) waitOwner(ctx context.Context, _, name string, back bool) error {
 	return poll(ctx, 25*time.Second, func() (bool, error) {
-		keys, err := b.kv.Keys(ctx)
-		if err != nil {
-			return false, err
-		}
-		if slices.Contains(keys, name) != back || len(keys) != map[bool]int{true: 3, false: 2}[back] {
-			return false, nil
-		}
-		for _, key := range keys {
-			owns := slices.Contains(harnessworker.ComputeOwnedShards(key, keys), shard)
-			state, e := b.runtime(key)
-			if e != nil || !state.Ready || b.children[state.PID] == nil || owns != slices.Contains(state.OwnedShards, shard) {
-				return false, nil
-			}
-		}
-		return true, nil
+		state, e := b.runtime(name)
+		alive := e == nil && state.Ready && b.children[state.PID] != nil
+		return alive == back, nil
 	})
 }
 

@@ -4,18 +4,31 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 )
 
 func (w *Worker) WithMaxConcurrentDeliveries(limit int) *Worker {
 	if limit > 0 {
 		w.deliverySlots = make(chan struct{}, limit)
+		w.resumesSlots = newResumesQuotaSlots(limit)
 	}
 	return w
+}
+
+func newResumesQuotaSlots(limit int) chan struct{} {
+	if limit < 5 {
+		return nil
+	}
+	turnsReserve := (limit + 4) / 5
+	resumesCap := max(1, limit-turnsReserve)
+	return make(chan struct{}, resumesCap)
 }
 
 func (w *Worker) Serve(ctx context.Context, wait, timeout time.Duration) {
@@ -26,19 +39,22 @@ func (w *Worker) Serve(ctx context.Context, wait, timeout time.Duration) {
 	if w.database != nil {
 		recovery.Go(func() { w.recoverTokenUsage(ctx) })
 	}
+	if w.incarnation == "" {
+		w.incarnation = uuid.NewString()
+	}
 	var activity loopActivity
-	w.consume(ctx, wait, func(ctx context.Context, deliveryID int, message jetstream.Msg) {
+	w.consume(ctx, wait, func(ctx context.Context, deliveryID int, message jetstream.Msg, directPayload []byte) {
 		worker := *w
 		worker.logger = w.logger.With("loop_id", deliveryID)
 		loop := deliveryLoop{activity: &activity, id: deliveryID, status: w.status}
-		err := worker.executeDelivery(ctx, message, timeout, &loop)
+		var err error
+		if message != nil {
+			err = worker.executeDelivery(ctx, message, timeout, &loop)
+		} else {
+			err = worker.executeDirectDelivery(ctx, directPayload, timeout, &loop)
+		}
 		loop.finish(ctx, worker.logger, err)
 	})
-}
-
-type shardPoller struct {
-	cancel context.CancelFunc
-	wg     *sync.WaitGroup
 }
 
 const (
@@ -46,121 +62,147 @@ const (
 	iteratorRetryBackoff = time.Second
 )
 
-func (w *Worker) consume(ctx context.Context, wait time.Duration, handle func(context.Context, int, jetstream.Msg)) {
+func (w *Worker) consume(ctx context.Context, wait time.Duration, handle func(context.Context, int, jetstream.Msg, []byte)) {
 	var deliveries sync.WaitGroup
 	var nextID atomic.Int64
 	defer deliveries.Wait()
 
-	pullExpiry, pullHeartbeat := shardPullTimings(wait)
+	pullExpiry, pullHeartbeat := globalPullTimings(wait)
+
+	var draining atomic.Bool
+	directSub := w.subscribeDirectDispatch(ctx, &draining, &nextID, &deliveries, handle)
+	defer func() {
+		draining.Store(true)
+		if directSub != nil {
+			_ = directSub.Unsubscribe()
+		}
+	}()
 
 	var pollers sync.WaitGroup
-	var shardMu sync.Mutex
-	activeShards := make(map[int]*shardPoller, AffinityShardCount)
-
-	startConsumerPoller := func(shardCtx context.Context, shardWG *sync.WaitGroup, consumer jetstream.Consumer) {
+	startConsumerPoller := func(consumer jetstream.Consumer, quota chan struct{}) {
 		if consumer == nil {
 			return
 		}
-		if shardWG != nil {
-			shardWG.Add(1)
-		}
 		pollers.Go(func() {
-			if shardWG != nil {
-				defer shardWG.Done()
-			}
-			w.runConsumerPoller(ctx, shardCtx, consumer, pullExpiry, pullHeartbeat, &nextID, &deliveries, handle)
+			w.runConsumerPoller(ctx, consumer, quota, pullExpiry, pullHeartbeat, &nextID, &deliveries, handle)
 		})
 	}
 
-	stopAllShards := func() {
-		shardMu.Lock()
-		for shard, poller := range activeShards {
-			poller.cancel()
-			delete(activeShards, shard)
-		}
-		shardMu.Unlock()
+	if w.queue != nil {
+		startConsumerPoller(w.queue.resumes, w.resumesSlots)
+		startConsumerPoller(w.queue.turns, nil)
 	}
 
-	applyOwnedShards := func(owned []int) {
-		if ctx.Err() != nil {
+	<-ctx.Done()
+	draining.Store(true)
+	if directSub != nil {
+		_ = directSub.Unsubscribe()
+	}
+	pollers.Wait()
+}
+
+func (w *Worker) subscribeDirectDispatch(
+	ctx context.Context,
+	draining *atomic.Bool,
+	nextID *atomic.Int64,
+	deliveries *sync.WaitGroup,
+	handle func(context.Context, int, jetstream.Msg, []byte),
+) *nats.Subscription {
+	if w.queue == nil || w.queue.conn == nil || w.workerID == "" || w.incarnation == "" {
+		return nil
+	}
+	subject := directDispatchWildcardSubject(w.workerID, w.incarnation)
+	sub, err := w.queue.conn.Subscribe(subject, func(msg *nats.Msg) {
+		if draining.Load() || ctx.Err() != nil {
+			respondDirectStatus(msg, directStatusDraining)
 			return
 		}
-		wanted := make(map[int]struct{}, len(owned))
-		for _, shard := range owned {
-			if shard >= 0 && shard < AffinityShardCount {
-				wanted[shard] = struct{}{}
+		var quota chan struct{}
+		if strings.HasSuffix(msg.Subject, "."+directRouteResume) {
+			quota = w.resumesSlots
+		}
+		if quota != nil {
+			select {
+			case quota <- struct{}{}:
+			default:
+				respondDirectStatus(msg, directStatusBusy)
+				return
 			}
 		}
-		var removed []*shardPoller
-		shardMu.Lock()
-		for shard, poller := range activeShards {
-			if _, keep := wanted[shard]; !keep {
-				poller.cancel()
-				delete(activeShards, shard)
-				removed = append(removed, poller)
+		select {
+		case w.deliverySlots <- struct{}{}:
+		default:
+			if quota != nil {
+				<-quota
 			}
+			respondDirectStatus(msg, directStatusBusy)
+			return
 		}
-		for _, shard := range owned {
-			if shard < 0 || shard >= AffinityShardCount {
-				continue
+		if draining.Load() || ctx.Err() != nil {
+			<-w.deliverySlots
+			if quota != nil {
+				<-quota
 			}
-			if _, running := activeShards[shard]; running {
-				continue
-			}
-			shardCtx, cancelShard := context.WithCancel(ctx)
-			shardWG := &sync.WaitGroup{}
-			activeShards[shard] = &shardPoller{cancel: cancelShard, wg: shardWG}
-			startConsumerPoller(shardCtx, shardWG, w.queue.resumesShards[shard])
-			startConsumerPoller(shardCtx, shardWG, w.queue.turnsShards[shard])
+			respondDirectStatus(msg, directStatusDraining)
+			return
 		}
-		shardMu.Unlock()
-		for _, poller := range removed {
-			poller.wg.Wait()
+		payload := append([]byte(nil), msg.Data...)
+		respondDirectStatus(msg, directStatusAccepted)
+		deliveryID := int(nextID.Add(1))
+		deliveries.Go(func() {
+			defer func() {
+				if quota != nil {
+					<-quota
+				}
+				<-w.deliverySlots
+			}()
+			handle(ctx, deliveryID, nil, payload)
+		})
+	})
+	if err != nil {
+		if w.logger != nil {
+			w.logger.WarnContext(ctx, "harness worker could not subscribe direct dispatch", "subject", subject, "error", err)
 		}
-		w.status.SetOwnedShards(owned)
+		return nil
 	}
-
-	var kv jetstream.KeyValue
-	if w.queue != nil {
-		kv = w.queue.workersKV
+	if flushErr := w.queue.conn.FlushTimeout(2 * time.Second); flushErr != nil && w.logger != nil {
+		w.logger.WarnContext(ctx, "harness worker direct dispatch flush failed", "subject", subject, "error", flushErr)
 	}
-	watchShardOwnership(ctx, kv, w.workerID, w.logger, applyOwnedShards)
-	stopAllShards()
-	pollers.Wait()
+	return sub
 }
 
 func (w *Worker) runConsumerPoller(
 	ctx context.Context,
-	shardCtx context.Context,
 	consumer jetstream.Consumer,
+	quota chan struct{},
 	expiry time.Duration,
 	heartbeat time.Duration,
 	nextID *atomic.Int64,
 	deliveries *sync.WaitGroup,
-	handle func(context.Context, int, jetstream.Msg),
+	handle func(context.Context, int, jetstream.Msg, []byte),
 ) {
 	var iter jetstream.MessagesContext
 	defer func() {
 		w.drainIterator(ctx, iter)
 	}()
-	for ctx.Err() == nil && shardCtx.Err() == nil {
-		if !w.waitDeliveryCapacity(shardCtx) {
+	for ctx.Err() == nil {
+		if !w.waitDeliveryCapacity(ctx, quota) {
 			return
 		}
 		if iter == nil {
 			var err error
-			iter, err = openShardIterator(consumer, expiry, heartbeat)
+			iter, err = openGlobalIterator(consumer, expiry, heartbeat)
 			if err != nil {
 				w.logger.WarnContext(ctx, "harness worker could not open consumer iterator", "error", err)
-				if !waitIteratorRetry(ctx, shardCtx) {
+				if !waitIteratorRetry(ctx) {
 					return
 				}
 				continue
 			}
 		}
-		message, err := iter.Next(jetstream.NextContext(shardCtx))
+		message, err := iter.Next(jetstream.NextContext(ctx))
 		if err != nil {
-			if ctx.Err() != nil || shardCtx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 			if errors.Is(err, jetstream.ErrNoHeartbeat) {
@@ -170,24 +212,29 @@ func (w *Worker) runConsumerPoller(
 			w.drainIterator(ctx, iter)
 			iter = nil
 			w.logger.WarnContext(ctx, "harness worker could not fetch input", "error", err)
-			if !waitIteratorRetry(ctx, shardCtx) {
+			if !waitIteratorRetry(ctx) {
 				return
 			}
 			continue
 		}
-		if !w.reserveDelivery(shardCtx, message) {
+		if !w.reserveDelivery(ctx, message, quota) {
 			w.nakUnstartedDelivery(ctx, message)
 			continue
 		}
 		deliveryID := int(nextID.Add(1))
 		deliveries.Go(func() {
-			defer func() { <-w.deliverySlots }()
-			handle(ctx, deliveryID, message)
+			defer func() {
+				if quota != nil {
+					<-quota
+				}
+				<-w.deliverySlots
+			}()
+			handle(ctx, deliveryID, message, nil)
 		})
 	}
 }
 
-func openShardIterator(consumer jetstream.Consumer, expiry, heartbeat time.Duration) (jetstream.MessagesContext, error) {
+func openGlobalIterator(consumer jetstream.Consumer, expiry, heartbeat time.Duration) (jetstream.MessagesContext, error) {
 	opts := []jetstream.PullMessagesOpt{
 		jetstream.PullMaxMessages(1),
 		jetstream.PullExpiry(expiry),
@@ -198,13 +245,21 @@ func openShardIterator(consumer jetstream.Consumer, expiry, heartbeat time.Durat
 	return consumer.Messages(opts...)
 }
 
-func (w *Worker) waitDeliveryCapacity(shardCtx context.Context) bool {
+func (w *Worker) waitDeliveryCapacity(ctx context.Context, quota chan struct{}) bool {
+	if quota != nil {
+		select {
+		case <-ctx.Done():
+			return false
+		case quota <- struct{}{}:
+			<-quota
+		}
+	}
 	select {
-	case <-shardCtx.Done():
+	case <-ctx.Done():
 		return false
 	case w.deliverySlots <- struct{}{}:
 		<-w.deliverySlots
-		return shardCtx.Err() == nil
+		return ctx.Err() == nil
 	}
 }
 
@@ -233,34 +288,56 @@ func (w *Worker) nakUnstartedDelivery(ctx context.Context, message jetstream.Msg
 	}
 }
 
-func waitIteratorRetry(ctx, shardCtx context.Context) bool {
+func waitIteratorRetry(ctx context.Context) bool {
 	timer := time.NewTimer(iteratorRetryBackoff)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return false
-	case <-shardCtx.Done():
 		return false
 	case <-timer.C:
 		return true
 	}
 }
 
-func (w *Worker) reserveDelivery(ctx context.Context, message jetstream.Msg) bool {
+func (w *Worker) reserveDelivery(ctx context.Context, message jetstream.Msg, quota chan struct{}) bool {
 	ticker := time.NewTicker(heartbeatPeriod)
 	defer ticker.Stop()
+	quotaAcquired := quota == nil
 	for {
+		if !quotaAcquired {
+			select {
+			case <-ctx.Done():
+				return false
+			case quota <- struct{}{}:
+				quotaAcquired = true
+			case <-ticker.C:
+				if err := message.InProgress(); err != nil {
+					w.logger.WarnContext(ctx, "harness worker could not extend waiting delivery", "error", err)
+					return false
+				}
+			}
+			continue
+		}
 		select {
 		case <-ctx.Done():
+			if quota != nil {
+				<-quota
+			}
 			return false
 		case w.deliverySlots <- struct{}{}:
 			if ctx.Err() != nil {
 				<-w.deliverySlots
+				if quota != nil {
+					<-quota
+				}
 				return false
 			}
 			return true
 		case <-ticker.C:
 			if err := message.InProgress(); err != nil {
+				if quota != nil {
+					<-quota
+				}
 				w.logger.WarnContext(ctx, "harness worker could not extend waiting delivery", "error", err)
 				return false
 			}

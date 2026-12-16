@@ -5,7 +5,14 @@ quint() {
 }
 
 cd specs/cloud-harness
-models=(harness toolWake outbox sandbox turnQueue queueCancel toolExecution cancellation subagent subagentWake approval approvalExecution budgetHarness budget requestCrash softBudget compactionQueue compaction commitUnknown renewal metering ledger usageRollup pendingCosts settlementLock tokenQueue recoveryQueue recoveryScan recoveryChurn recoveryBatch recoveryIsolation recoveryWorkers recoveryScheduler shardOutbox shardOwnership)
+routing=(stickyDispatch resumeQuota leaseSweep)
+legacy=(shardOutbox shardOwnership)
+models=(harness toolWake outbox sandbox turnQueue queueCancel toolExecution cancellation subagent subagentWake approval approvalExecution budgetHarness budget requestCrash softBudget compactionQueue compaction commitUnknown renewal metering ledger usageRollup pendingCosts settlementLock tokenQueue recoveryQueue recoveryScan recoveryChurn recoveryBatch recoveryIsolation recoveryWorkers recoveryScheduler "${routing[@]}" "${legacy[@]}")
+case "${2:-all}" in
+  all) ;;
+  routing) models=("${routing[@]}") ;;
+  *) exit 2 ;;
+esac
 case "$1" in
   test)
     for model in "${models[@]}"; do

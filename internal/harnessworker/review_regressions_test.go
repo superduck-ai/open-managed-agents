@@ -1,101 +1,24 @@
 package harnessworker
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
-	natsserver "github.com/nats-io/nats-server/v2/server"
-	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence/jsonl"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
-
-func TestProvisionDeletesLegacyUnshardedConsumers(t *testing.T) {
-	server, err := natsserver.NewServer(&natsserver.Options{
-		Host: "127.0.0.1", Port: -1, NoSigs: true, JetStream: true, StoreDir: t.TempDir(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		server.Shutdown()
-		server.WaitForShutdown()
-	})
-	go server.Start()
-	if !server.ReadyForConnections(5 * time.Second) {
-		t.Fatal("JetStream server did not start")
-	}
-
-	conn, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(conn.Close)
-	js, err := jetstream.New(conn)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-
-	legacySpecs := []struct {
-		stream   string
-		prefix   string
-		consumer string
-	}{
-		{TurnsStreamName, turnsSubjectPrefix, turnsConsumerPrefix},
-		{ResumesStreamName, resumesSubjectPrefix, resumesConsumerPrefix},
-	}
-	for _, spec := range legacySpecs {
-		if _, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-			Name: spec.stream, Subjects: []string{spec.prefix + ">"}, Retention: jetstream.WorkQueuePolicy,
-			Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, Replicas: 1,
-			MaxBytes: 64 << 20, MaxMsgSize: maxDeliveryMessageSize, Duplicates: time.Hour,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := js.CreateOrUpdateConsumer(ctx, spec.stream, jetstream.ConsumerConfig{
-			Durable: spec.consumer, FilterSubject: spec.prefix + ">", AckPolicy: jetstream.AckExplicitPolicy,
-			AckWait: 45 * time.Second, MaxRequestBatch: 1, MaxDeliver: -1,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if _, err := Provision(ctx, conn, 1); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, spec := range legacySpecs {
-		if _, err := js.Consumer(ctx, spec.stream, spec.consumer); !errors.Is(err, jetstream.ErrConsumerNotFound) {
-			t.Fatalf("legacy consumer %s/%s should be deleted on Provision, got err=%v", spec.stream, spec.consumer, err)
-		}
-	}
-
-	if _, err := Bind(ctx, conn); err != nil {
-		t.Fatalf("Bind() after Provision() error = %v", err)
-	}
-}
 
 func TestReviewMultiBlockAssistantMessageMatchesServerCommittedHistory(t *testing.T) {
 	mux := http.NewServeMux()
@@ -289,93 +212,5 @@ func TestReviewSingleOversizedThreadRespectsDiskBudget(t *testing.T) {
 	})
 	if cache.Stats().DiskBytes > budget || cache.Stats().DiskEntries != 0 {
 		t.Fatalf("oversized append should remove existing disk copy: entries=%d bytes=%d", cache.Stats().DiskEntries, cache.Stats().DiskBytes)
-	}
-}
-
-type flakyFirstPutKV struct {
-	jetstream.KeyValue
-	failedOnce atomic.Bool
-}
-
-func (f *flakyFirstPutKV) Put(ctx context.Context, key string, value []byte) (uint64, error) {
-	if f.failedOnce.CompareAndSwap(false, true) {
-		return 0, errors.New("transient NATS KV put failure")
-	}
-	return f.KeyValue.Put(ctx, key, value)
-}
-
-func TestReviewInitialKVRegistrationFailureRecoversAndConverges(t *testing.T) {
-	server, err := natsserver.NewServer(&natsserver.Options{
-		Host: "127.0.0.1", Port: -1, NoSigs: true, JetStream: true, StoreDir: t.TempDir(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		server.Shutdown()
-		server.WaitForShutdown()
-	})
-	go server.Start()
-	if !server.ReadyForConnections(5 * time.Second) {
-		t.Fatal("JetStream server did not start")
-	}
-
-	conn, err := nats.Connect(server.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(conn.Close)
-	js, err := jetstream.New(conn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
-	defer cancel()
-
-	kv, err := provisionWorkersKV(ctx, js, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := kv.Put(ctx, "worker-2", []byte("1")); err != nil {
-		t.Fatal(err)
-	}
-
-	flaky := &flakyFirstPutKV{KeyValue: kv}
-	var mu sync.Mutex
-	var history [][]int
-	watchCtx, cancelWatch := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		watchShardOwnership(watchCtx, flaky, "worker-1", slog.New(slog.DiscardHandler), func(owned []int) {
-			mu.Lock()
-			history = append(history, slices.Clone(owned))
-			mu.Unlock()
-		})
-	}()
-	defer func() {
-		cancelWatch()
-		<-done
-	}()
-
-	wantConverged := ComputeOwnedShards("worker-1", []string{"worker-1", "worker-2"})
-	deadline := time.After(5 * time.Second)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		mu.Lock()
-		var latest []int
-		if len(history) > 0 {
-			latest = history[len(history)-1]
-		}
-		mu.Unlock()
-		if slices.Equal(latest, wantConverged) {
-			return
-		}
-		select {
-		case <-deadline:
-			t.Fatalf("worker-1 stuck after initial KV Put failure; latest owned shards = %v (len=%d), want %v (len=%d)", latest, len(latest), wantConverged, len(wantConverged))
-		case <-ticker.C:
-		}
 	}
 }

@@ -49,6 +49,11 @@ func TestHarnessTurnMapperBindings(t *testing.T) {
 			wantSQLFragments: []string{"FROM harness_turns t JOIN sessions s", "t.state = 'queued'", "t.published_at IS NULL", "earlier.id < t.id", "harness_thread_state st", "c.workspace_uuid = s.workspace_uuid", "= 'active'"},
 		},
 		{
+			statement: harnessTurnMapperListDispatchableBeforeStatement, bound: buildHarnessTurnMapperListDispatchableBefore(dialect, 64, time.Time{}),
+			wantID: "HarnessTurnMapper.ListDispatchableBefore", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"createdBefore", "limit"},
+			wantSQLFragments: []string{"FROM harness_turns t JOIN sessions s", "t.created_at <= $1", "LIMIT $2"},
+		},
+		{
 			statement: harnessTurnMapperListDispatchableForSessionStatement, bound: buildHarnessTurnMapperListDispatchableForSession(dialect, ref),
 			wantID: "HarnessTurnMapper.ListDispatchableForSession", wantKind: yourbatis.StatementSelect, wantArgumentNames: sessionOnly,
 			wantSQLFragments: []string{"FROM harness_turns t", "t.session_uuid = $1", "t.state = 'queued'", "t.published_at IS NULL", "earlier.id < t.id", "harness_thread_state st", "ORDER BY t.id"},

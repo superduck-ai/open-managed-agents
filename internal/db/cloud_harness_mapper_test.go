@@ -238,9 +238,9 @@ func TestHarnessSubagentTaskBindings(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperAdvanceTaskStatement, bound: buildCloudHarnessMapperAdvanceTask(yourbatis.DialectPostgres, params),
 		wantID: "CloudHarnessMapper.AdvanceTask", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"params.State", "params.TaskUUID", "params.ToolUUID", "params.Kind", "params.Kind",
+		wantArgumentNames: []string{"params.State", "params.State", "params.TaskUUID", "params.ToolUUID", "params.Kind", "params.Kind", "params.State",
 			"params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
-		wantSQLFragments: []string{"'state', CAST($1 AS text)", "'task_kind', CAST($4 AS text)", "'step_number'", "CAST(execution->>'worker_epoch' AS bigint) = $9"},
+		wantSQLFragments: []string{"'state', CAST($2 AS text)", "'task_kind', CAST($5 AS text)", "'step_number'", "'wake_pending', true", "CAST(execution->>'worker_epoch' AS bigint) = $11"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperCountExecutionToolsStatement, bound: buildCloudHarnessMapperCountExecutionTools(yourbatis.DialectPostgres, params.Lease.Ref),
@@ -274,8 +274,8 @@ func TestHarnessBudgetParkAndResumeBindings(t *testing.T) {
 		statement: cloudHarnessMapperParkBudgetStatement,
 		bound:     buildCloudHarnessMapperParkBudget(yourbatis.DialectPostgres, lease, true),
 		wantID:    "CloudHarnessMapper.ParkBudget", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"parked", "lease.Ref.SessionUUID", "lease.Ref.ThreadUUID", "lease.Ref.UUID", "lease.Epoch"},
-		wantSQLFragments:  []string{"CASE WHEN $1 THEN 'waiting_budget' ELSE 'pending' END", "'attempts', GREATEST(0", "1) - 1", "execution->>'state' = 'running'", "worker_epoch", "'lease_until', NULL", "'model_started_at', NULL"},
+		wantArgumentNames: []string{"parked", "parked", "parked", "lease.Ref.SessionUUID", "lease.Ref.ThreadUUID", "lease.Ref.UUID", "lease.Epoch"},
+		wantSQLFragments:  []string{"CASE WHEN $2 THEN 'waiting_budget' ELSE 'pending' END", "'attempts', GREATEST(0", "1) - 1", "execution->>'state' = 'running'", "worker_epoch", "'lease_until', NULL", "'model_started_at', NULL", "'wake_pending', true"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperListWaitingBudgetStatement,
@@ -290,6 +290,33 @@ func TestHarnessBudgetParkAndResumeBindings(t *testing.T) {
 		wantID:    "CloudHarnessMapper.ResumeBudget", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"params.InputUUID", "params.ResumeKind", "params.SessionUUID", "params.ThreadUUID", "params.TurnUUID"},
 		wantSQLFragments:  []string{"'state', 'pending'", "'wake_pending', true", "execution->>'state' = 'waiting_budget'"},
+	})
+}
+
+func TestHarnessExecutionRecoveryMapperBindings(t *testing.T) {
+	nextAt := time.Now().UTC()
+	params := harnessRecoveryScheduleParams{
+		SessionUUID:    "session",
+		ThreadUUID:     "thread",
+		TurnUUID:       "turn",
+		InputUUID:      "recovery-1",
+		NextDispatchAt: &nextAt,
+	}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperLockExpiredRunningTurnsStatement,
+		bound:             buildCloudHarnessMapperLockExpiredRunningTurns(yourbatis.DialectPostgres, 64),
+		wantID:            "CloudHarnessMapper.LockExpiredRunningTurns",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"limit"},
+		wantSQLFragments:  []string{"(t.execution->>'state') = 'running'", "t.lease_expires_at <= clock_timestamp()", "FOR UPDATE OF t SKIP LOCKED"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperScheduleTurnRecoveryStatement,
+		bound:             buildCloudHarnessMapperScheduleTurnRecovery(yourbatis.DialectPostgres, params),
+		wantID:            "CloudHarnessMapper.ScheduleTurnRecovery",
+		wantKind:          yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.NextDispatchAt", "params.NextDispatchAt", "params.InputUUID", "params.SessionUUID", "params.ThreadUUID", "params.TurnUUID"},
+		wantSQLFragments:  []string{"lease_token_hash = NULL", "lease_expires_at = NULL", "fallback_at = $2", "'resume_input_kind', 'turn_recovery'", "'wake_pending', true", "lease_expires_at <= clock_timestamp()"},
 	})
 }
 
@@ -489,8 +516,8 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 		}),
 		wantID:            "CloudHarnessMapper.DeferModelRetry",
 		wantKind:          yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"params.RetryJSON", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
-		wantSQLFragments:  []string{"'state', 'pending'", "'lease_until', NULL", "'llm_retry', CAST($1 AS jsonb)"},
+		wantArgumentNames: []string{"params.NextDispatchAt", "params.NextDispatchAt", "params.RetryJSON", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch"},
+		wantSQLFragments:  []string{"next_dispatch_at = $1", "fallback_at = COALESCE(CAST($2 AS timestamptz)", "'state', 'pending'", "'lease_until', NULL", "'wake_pending', true", "'llm_retry', CAST($3 AS jsonb)"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperAdvanceTurnContinueStatement,

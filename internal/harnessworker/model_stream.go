@@ -523,16 +523,22 @@ func (r *directModelRun) finishFailedAttempt(ctx context.Context, claim db.Harne
 	}
 	var deferred *llmretry.DeferredRetryError
 	if errors.As(stepErr, &deferred) {
+		var nextDispatchAt *time.Time
+		if deferred.Delay > 0 {
+			target := time.Now().UTC().Add(deferred.Delay)
+			nextDispatchAt = &target
+		}
 		return r.finish(ctx, codesessions.HarnessModelFinal{
 			Facts: facts,
 			DeferredRetry: &db.HarnessLLMRetryState{
-				TurnUUID:   claim.Lease.Ref.UUID,
-				TaskUUID:   claim.Task.UUID,
-				StepNumber: claim.StepNumber,
-				Provider:   deferred.State.Provider,
-				PolicyKey:  deferred.State.PolicyKey,
-				RetryID:    deferred.State.RetryID,
-				Retry:      deferred.State.Retry,
+				TurnUUID:       claim.Lease.Ref.UUID,
+				TaskUUID:       claim.Task.UUID,
+				StepNumber:     claim.StepNumber,
+				Provider:       deferred.State.Provider,
+				PolicyKey:      deferred.State.PolicyKey,
+				RetryID:        deferred.State.RetryID,
+				Retry:          deferred.State.Retry,
+				NextDispatchAt: nextDispatchAt,
 			},
 		})
 	}

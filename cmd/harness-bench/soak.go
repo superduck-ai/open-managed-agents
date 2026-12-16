@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
-	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -29,17 +28,6 @@ func (b *bench) sample(ctx context.Context, s *suite, id string) error {
 		return err
 	}
 	r.pgActivity = pg
-	if s.Profile == "crash" || s.Profile == "rolling" {
-		kv, err := b.js.Stream(ctx, "KV_"+harnessworker.WorkersKVBucketName)
-		if err != nil {
-			return err
-		}
-		info, err := kv.Info(ctx)
-		if err != nil {
-			return err
-		}
-		r.KVConsumers = info.State.Consumers
-	}
 	for _, stream := range slices.Concat([]jetstream.Stream{b.stream}, b.queues) {
 		info, e := stream.Info(ctx)
 		if e != nil {

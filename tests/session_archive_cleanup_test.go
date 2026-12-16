@@ -548,7 +548,7 @@ func TestChildThreadArchiveKeepsPublishedHarnessTurn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consumer, err := js.Consumer(ctx, harnessworker.TurnsStreamName, harnessworker.TurnsConsumerNameForSession(primary.SessionUUID))
+	consumer, err := js.Consumer(ctx, harnessworker.TurnsStreamName, harnessworker.TurnsConsumerName)
 	if err != nil {
 		t.Fatal(err)
 	}

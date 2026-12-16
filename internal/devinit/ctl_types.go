@@ -61,7 +61,6 @@ type WorkerReplicaStatus struct {
 	ActiveSessions    []string                         `json:"active_sessions,omitempty"`
 	RecentSessions    []string                         `json:"recent_sessions,omitempty"`
 	SessionTimestamps map[string]int64                 `json:"session_timestamps,omitempty"`
-	OwnedShards       []int                            `json:"owned_shards,omitempty"`
 	HistoryCache      *harnessworker.HistoryCacheStats `json:"history_cache,omitempty"`
 	ActiveTurns       []string                         `json:"active_turns,omitempty"`
 }
@@ -155,8 +154,8 @@ func WriteControlStatus(report ControlStatusReport, out io.Writer) error {
 			sessions = strings.Join(wrk.ActiveSessions, ",")
 		}
 		cacheSummary := formatWorkerCacheSummary(wrk.HistoryCache)
-		fmt.Fprintf(out, "%s-%d: state=%s ready=%t pid=%d launcher=%d shards=%d loops=%d mcp=%d cache=%s sessions=%s pane=%s\n",
-			wrk.Kind, wrk.Instance, wrk.State, wrk.Ready, wrk.PID, wrk.LauncherPID, len(wrk.OwnedShards),
+		fmt.Fprintf(out, "%s-%d: state=%s ready=%t pid=%d launcher=%d loops=%d mcp=%d cache=%s sessions=%s pane=%s\n",
+			wrk.Kind, wrk.Instance, wrk.State, wrk.Ready, wrk.PID, wrk.LauncherPID,
 			wrk.ActiveLoops, wrk.ActiveMCPCalls, cacheSummary, sessions, dashIfEmpty(wrk.HerdrPane))
 		if wrk.HistoryCache != nil && wrk.HistoryCache.LastLoad != nil {
 			cand := wrk.HistoryCache.LastLoad

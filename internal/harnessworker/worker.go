@@ -42,10 +42,13 @@ var errNeedsRedelivery = errors.New("harness turn needs redelivery")
 
 type Worker struct {
 	deliverySlots          chan struct{}
+	resumesSlots           chan struct{}
 	database               *db.DB
 	objects                storage.ObjectStore
 	eventPayloads          *eventpayload.Store
 	queue                  *Queue
+	affinity               AffinityStore
+	affinityWrites         *affinityWriteCache
 	directModels           *messages.DirectExecutor
 	turnStarter            modelTurnStarter
 	directRuntime          harnessDirectRuntime
@@ -55,6 +58,7 @@ type Worker struct {
 	fileImageCache         *attremote.ByteCache[cachedImageValue]
 	imageStore             *attremote.Store
 	workerID               string
+	incarnation            string
 	pipeline               *cloudharness.StepPipeline
 	compaction             *workerCompactionRuntime
 	compactionConfig       *compactionbasic.Config
@@ -72,9 +76,11 @@ type Worker struct {
 func New(database *db.DB, queue *Queue, logger *slog.Logger) *Worker {
 	worker := &Worker{
 		deliverySlots:  make(chan struct{}, DefaultMaxConcurrentDeliveries),
+		resumesSlots:   newResumesQuotaSlots(DefaultMaxConcurrentDeliveries),
 		database:       database,
 		eventPayloads:  eventpayload.New(database, nil),
 		queue:          queue,
+		affinityWrites: newAffinityWriteCache(defaultAffinityWriteThrottle),
 		logger:         logger,
 		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
 		fileImageCache: attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes),
@@ -112,6 +118,41 @@ func (w *Worker) WithHistoryCache(cache *ConversationCache) *Worker {
 func (w *Worker) WithWorkerID(workerID string) *Worker {
 	w.workerID = workerID
 	return w
+}
+
+func (w *Worker) WithIncarnation(incarnation string) *Worker {
+	w.incarnation = incarnation
+	return w
+}
+
+func (w *Worker) WithAffinityStore(store AffinityStore) *Worker {
+	w.affinity = store
+	return w
+}
+
+func (w *Worker) recordSessionAffinity(sessionUUID, threadUUID string, isDirect bool) {
+	if w == nil || w.affinity == nil || w.workerID == "" || w.incarnation == "" || sessionUUID == "" {
+		return
+	}
+	if threadUUID != "" && threadUUID != sessionUUID {
+		return
+	}
+	now := w.now()
+	if isDirect && w.affinityWrites.shouldSkipDirectRefresh(sessionUUID, now) {
+		return
+	}
+	store := w.affinity
+	writes := w.affinityWrites
+	entry := AffinityEntry{
+		WorkerID:    w.workerID,
+		Incarnation: w.incarnation,
+		UpdatedAt:   now.UTC(),
+	}
+	go func() {
+		if err := store.Set(context.Background(), sessionUUID, entry); err == nil {
+			writes.markWritten(sessionUUID, now)
+		}
+	}()
 }
 
 func (w *Worker) WithAgentSpans(sink *agentspans.Sink) *Worker {
@@ -186,14 +227,24 @@ func (w *Worker) RunOnce(ctx context.Context, wait, timeout time.Duration) (bool
 func (w *Worker) executeDelivery(ctx context.Context, message jetstream.Msg, timeout time.Duration, loop *deliveryLoop) error {
 	execute, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return w.runDelivery(execute, message, loop)
-}
-
-func (w *Worker) runDelivery(ctx context.Context, message jetstream.Msg, loop *deliveryLoop) error {
 	delivery, err := decodeDelivery(message.Data())
 	if err != nil {
 		return errors.Join(err, message.Term())
 	}
+	return w.runDelivery(execute, delivery, message, loop)
+}
+
+func (w *Worker) executeDirectDelivery(ctx context.Context, payload []byte, timeout time.Duration, loop *deliveryLoop) error {
+	execute, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	delivery, err := decodeDelivery(payload)
+	if err != nil {
+		return err
+	}
+	return w.runDelivery(execute, delivery, nil, loop)
+}
+
+func (w *Worker) runDelivery(ctx context.Context, delivery deliveryEnvelope, message jetstream.Msg, loop *deliveryLoop) error {
 	ref, work := delivery.Turn, delivery.claim()
 	if kind := delivery.resumeKind(); kind != "" {
 		task, found, err := w.database.HarnessResumeWork(ctx, ref, kind)
@@ -201,7 +252,7 @@ func (w *Worker) runDelivery(ctx context.Context, message jetstream.Msg, loop *d
 			return redeliver(message, err)
 		}
 		if !found {
-			return message.DoubleAck(ctx)
+			return ackMessage(ctx, message)
 		}
 		ref = task.Ref
 		work = nextWork(work, task)
@@ -213,11 +264,14 @@ func (w *Worker) runDelivery(ctx context.Context, message jetstream.Msg, loop *d
 		}
 		work = nextWork(work, *next)
 	}
-	return redeliver(message, ctx.Err())
+	return w.redeliverDelivery(ctx, message, ref, retryDelay, ctx.Err())
 }
 
 func nextWork(delivery db.HarnessTurnDelivery, task db.HarnessTask) db.HarnessTurnDelivery {
 	delivery.TaskUUID, delivery.ToolUUID, delivery.Kind = task.UUID, task.ToolUUID, task.Kind
+	if task.InputUUID != "" {
+		delivery.InputUUID = task.InputUUID
+	}
 	return delivery
 }
 
@@ -234,28 +288,29 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 	tokenHash := auth.HashAPIKey(token)
 	claim, err := w.database.ClaimHarnessTurn(ctx, ref, work, tokenHash, time.Now().Add(leaseDuration))
 	if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState) {
-		return nil, message.DoubleAck(ctx)
+		return nil, ackMessage(ctx, message)
 	}
 	if err != nil {
 		retry, releaseErr := w.shutdownClaim(ctx, loop != nil, input, work, claim, tokenHash, err)
 		if releaseErr != nil {
-			return nil, redeliver(message, err, releaseErr)
+			return nil, w.redeliverDelivery(ctx, message, ref, retryDelay, err, releaseErr)
 		}
 		if retry {
-			return nil, handoffModel(message, err)
+			return nil, w.handoffDelivery(ctx, message, ref, err)
 		}
-		return nil, redeliver(message, err)
+		return nil, w.redeliverDelivery(ctx, message, ref, retryDelay, err)
 	}
 	if claim.Superseded {
 		return &claim.Task, nil
 	}
 	if terminal(claim.State) {
-		if err := message.DoubleAck(ctx); err != nil {
+		if err := ackMessage(ctx, message); err != nil {
 			return nil, err
 		}
 		w.logger.InfoContext(ctx, "harness settled delivery acknowledged", "turn_id", ref.UUID, "state", claim.State)
 		return nil, nil
 	}
+	w.recordSessionAffinity(claim.Lease.Ref.SessionUUID, claim.Lease.Ref.EffectiveThreadUUID(), message == nil)
 	loop.logClaim(ctx, w.logger,
 		slog.String("task_id", cmp.Or(claim.Task.UUID, claim.Lease.Ref.UUID)),
 		slog.String("task_kind", cmp.Or(claim.Task.Kind, db.HarnessModelTask)),
@@ -290,7 +345,7 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, lease
 			return
 		case <-ticker.C:
 			err := w.database.RenewHarnessTurn(ctx, lease, time.Now().Add(leaseDuration))
-			if err == nil {
+			if err == nil && message != nil {
 				err = message.InProgress()
 			}
 			if err != nil {
@@ -317,7 +372,7 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 	}
 	prepare := func(ctx context.Context) (db.HarnessTask, string, error) {
 		task, state, err := w.database.HarnessTurnTask(ctx, lease.Ref)
-		if shutdown && err == nil && state == "running" && task == claim.Task {
+		if shutdown && err == nil && state == "running" && task.SameIdentity(claim.Task) {
 			err = release(ctx)
 		}
 		return task, state, err
@@ -329,7 +384,7 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 		task, state, err = prepare(ctx)
 	}
 	if err != nil {
-		return nil, redeliver(message, runErr, err)
+		return nil, w.redeliverDelivery(ctx, message, lease.Ref, retryDelay, runErr, err)
 	}
 	if terminal(state) {
 		if state == "failed" {
@@ -349,7 +404,7 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 				if parked {
 					return nil, w.acknowledge(ctx, message, lease.Ref, db.HarnessWaitingBudget)
 				}
-				return nil, redeliver(message, nil)
+				return nil, w.redeliverDelivery(ctx, message, lease.Ref, retryDelay, nil)
 			}
 			runErr = errors.Join(runErr, parkErr)
 		}
@@ -366,18 +421,18 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 	}
 	var deferred *llmretry.DeferredRetryError
 	if errors.As(runErr, &deferred) && deferred.Delay > 0 {
-		return nil, redeliverWithDelay(message, deferred.Delay, runErr, err)
+		return nil, w.redeliverDelivery(ctx, message, lease.Ref, deferred.Delay, runErr, err)
 	}
-	if shutdown && task == claim.Task && (state == "pending" || state == "running") {
+	if shutdown && task.SameIdentity(claim.Task) && (state == "pending" || state == "running") {
 		released, checkErr := w.database.HarnessModelReleased(ctx, lease, claim.Task)
 		if checkErr != nil {
-			return nil, redeliver(message, runErr, checkErr)
+			return nil, w.redeliverDelivery(ctx, message, lease.Ref, retryDelay, runErr, checkErr)
 		}
 		if released {
-			return nil, handoffModel(message, runErr)
+			return nil, w.handoffDelivery(ctx, message, lease.Ref, runErr)
 		}
 	}
-	return nil, redeliver(message, runErr, err)
+	return nil, w.redeliverDelivery(ctx, message, lease.Ref, retryDelay, runErr, err)
 }
 
 func (w *Worker) settleRejectedRunning(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, runErr error) (bool, error) {
@@ -441,7 +496,7 @@ func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, tok
 }
 
 func (w *Worker) acknowledge(ctx context.Context, message jetstream.Msg, ref db.HarnessTurnRef, state string) error {
-	if err := message.DoubleAck(ctx); err != nil {
+	if err := ackMessage(ctx, message); err != nil {
 		return err
 	}
 	w.logger.InfoContext(ctx, "harness turn acknowledged", "turn_id", ref.UUID, "state", state)
@@ -451,10 +506,31 @@ func (w *Worker) acknowledge(ctx context.Context, message jetstream.Msg, ref db.
 	return nil
 }
 
+func ackMessage(ctx context.Context, message jetstream.Msg) error {
+	if message == nil {
+		return nil
+	}
+	return message.DoubleAck(ctx)
+}
+
+func (w *Worker) redeliverDelivery(_ context.Context, message jetstream.Msg, _ db.HarnessTurnRef, delay time.Duration, errs ...error) error {
+	return redeliverWithDelay(message, delay, errs...)
+}
+
+func (w *Worker) handoffDelivery(_ context.Context, message jetstream.Msg, _ db.HarnessTurnRef, runErr error) error {
+	if message != nil {
+		return handoffModel(message, runErr)
+	}
+	return errors.Join(errNeedsRedelivery, runErr)
+}
+
 func redeliver(message jetstream.Msg, errs ...error) error {
 	return redeliverWithDelay(message, retryDelay, errs...)
 }
 
 func redeliverWithDelay(message jetstream.Msg, delay time.Duration, errs ...error) error {
+	if message == nil {
+		return errors.Join(errNeedsRedelivery, errors.Join(errs...))
+	}
 	return errors.Join(errNeedsRedelivery, errors.Join(errs...), message.NakWithDelay(delay))
 }

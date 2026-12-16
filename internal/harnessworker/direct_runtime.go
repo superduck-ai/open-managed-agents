@@ -115,6 +115,13 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 		WithWorkerEventState(nil, w.objects).
 		WithSessionAttachments(filestoreService, deps.Config.Storage.MaxFileBytes).
 		WithSessionSkills(filestoreService)
+	if deps.Redis != nil {
+		store := NewRedisAffinityStore(deps.Redis)
+		w.WithAffinityStore(store)
+		if w.queue != nil {
+			w.queue.WithAffinityStore(store)
+		}
+	}
 	if w.queue != nil {
 		codeSessionService.
 			WithHarnessInputSender(w.queue.InputSender).

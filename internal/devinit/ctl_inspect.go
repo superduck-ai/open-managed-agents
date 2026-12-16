@@ -656,7 +656,6 @@ func populateManagedWorker(ctx context.Context, env controlEnvironment, status *
 		status.ActiveSessions = runtimeState.ActiveSessions
 		status.RecentSessions = runtimeState.RecentSessions
 		status.SessionTimestamps = runtimeState.SessionTimestamps
-		status.OwnedShards = runtimeState.OwnedShards
 		status.HistoryCache = runtimeState.HistoryCache
 		status.ActiveTurns = runtimeState.ActiveTurns
 		if runtimeState.Ready {

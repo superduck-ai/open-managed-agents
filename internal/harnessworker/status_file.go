@@ -24,7 +24,6 @@ type RuntimeState struct {
 	ActiveSessions    []string           `json:"active_sessions,omitempty"`
 	RecentSessions    []string           `json:"recent_sessions,omitempty"`
 	SessionTimestamps map[string]int64   `json:"session_timestamps,omitempty"`
-	OwnedShards       []int              `json:"owned_shards,omitempty"`
 	HistoryCache      *HistoryCacheStats `json:"history_cache,omitempty"`
 	ActiveTurns       []string           `json:"active_turns,omitempty"`
 	UpdatedAt         time.Time          `json:"updated_at"`
@@ -46,7 +45,6 @@ type StatusTracker struct {
 	loops         map[int]loopClaim
 	mcpCalls      map[string]loopClaim
 	recentClaimAt map[string]int64
-	ownedShards   []int
 	historyCache  *HistoryCacheStats
 }
 
@@ -82,21 +80,6 @@ func (t *StatusTracker) MarkReady(workerID, mcpWorkerUUID string) {
 	t.workerID = workerID
 	t.mcpWorkerUUID = mcpWorkerUUID
 	t.ready = true
-	t.writeLocked()
-}
-
-func (t *StatusTracker) SetOwnedShards(shards []int) {
-	if t == nil {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	copied := slices.Clone(shards)
-	slices.Sort(copied)
-	if slices.Equal(t.ownedShards, copied) {
-		return
-	}
-	t.ownedShards = copied
 	t.writeLocked()
 }
 
@@ -237,7 +220,6 @@ func (t *StatusTracker) writeLocked() {
 		ActiveSessions:    sessions,
 		RecentSessions:    recent,
 		SessionTimestamps: timestamps,
-		OwnedShards:       slices.Clone(t.ownedShards),
 		HistoryCache:      cloneHistoryCacheStats(t.historyCache),
 		ActiveTurns:       turns,
 		UpdatedAt:         time.Now().UTC(),

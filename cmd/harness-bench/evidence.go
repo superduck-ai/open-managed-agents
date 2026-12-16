@@ -44,21 +44,17 @@ func (b *bench) manifest(ctx context.Context, s *suite) (map[string]any, error) 
 	}
 	evidence["local_mcp_overlay"] = "exact ephemeral loopback endpoint only"
 	evidence["kv_ttl_ms"] = kv.TTL().Milliseconds()
-	for i := 0; i < harnessworker.AffinityShardCount; i++ {
-		consumer, err := b.stream.Consumer(ctx, harnessworker.TurnsShardConsumerName(i))
-		if err != nil {
-			return nil, err
-		}
-		info, err := consumer.Info(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if i == 0 {
-			b.ackWait = info.Config.AckWait
-		}
-		if b.ackWait <= 0 || b.ackWait != info.Config.AckWait {
-			return nil, errors.New("inconsistent AckWait")
-		}
+	consumer, err := b.stream.Consumer(ctx, harnessworker.TurnsConsumerName)
+	if err != nil {
+		return nil, err
+	}
+	info, err := consumer.Info(ctx)
+	if err != nil {
+		return nil, err
+	}
+	b.ackWait = info.Config.AckWait
+	if b.ackWait <= 0 {
+		return nil, errors.New("inconsistent AckWait")
 	}
 	evidence["ack_wait_ms"] = b.ackWait.Milliseconds()
 	return evidence, nil

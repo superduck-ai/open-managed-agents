@@ -45,6 +45,7 @@ type HarnessTurnMapper interface {
 	FindFirstPending(ctx context.Context, ref HarnessTurnRef) (string, bool, error)
 	FindDispatchable(ctx context.Context, ref HarnessTurnRef) (harnessSessionTurnRow, bool, error)
 	ListDispatchable(ctx context.Context, limit int) ([]harnessTurnQueueRow, error)
+	ListDispatchableBefore(ctx context.Context, limit int, createdBefore time.Time) ([]harnessTurnQueueRow, error)
 	ListDispatchableForSession(ctx context.Context, ref HarnessTurnRef) ([]harnessSessionTurnRow, error)
 	ListQueuedChildren(ctx context.Context, sessionUUID string) ([]harnessSessionTurnRow, error)
 	MarkPublished(ctx context.Context, ref HarnessTurnRef) error

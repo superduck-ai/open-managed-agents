@@ -998,7 +998,7 @@ func TestWorkerStaleRejectionPreservesRedelivery(t *testing.T) {
 	ctx := t.Context()
 	queue := harnessTestQueue(t)
 	ref := testDeliveryRef()
-	info, err := queue.turnsShards[SessionShard(ref.SessionUUID)].Info(ctx)
+	info, err := queue.turns.Info(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1045,7 +1045,7 @@ func TestWorkerToolResumeWakeDistinctIDSurvivesPriorWakeAck(t *testing.T) {
 	ref := testDeliveryRef()
 	session := db.Session{UUID: ref.SessionUUID, OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID}
 	sender := queue.InputSender(session)
-	consumer := queue.resumesShards[SessionShard(ref.SessionUUID)]
+	consumer := queue.resumes
 	message := cloudharness.InputMessage{GroupID: cloudharness.ThreadID(ref.ThreadUUID), Content: cloudharness.ToolResultReady{}}
 
 	toolID := uuid.NewString()

@@ -5,33 +5,25 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"slices"
 	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/cmd/harness-bench/probe"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 )
 
 func (b *bench) membership(ctx context.Context, n int) error {
 	return poll(ctx, 30*time.Second, func() (bool, error) {
-		keys, err := b.kv.Keys(ctx)
-		if len(keys) != n || ignoreEmpty(err) != nil {
-			return false, ignoreEmpty(err)
-		}
+		ready := 0
 		for i := 1; i <= max(3, n); i++ {
 			name := "w" + strconv.Itoa(i)
 			state, e := b.runtime(name)
-			if e != nil || !state.Ready || b.children[state.PID] == nil || n > 0 && !slices.Contains(keys, name) {
-				return false, nil
-			}
-			if !slices.Equal(state.OwnedShards, harnessworker.ComputeOwnedShards(name, keys)) {
-				return false, nil
+			if e == nil && state.Ready && b.children[state.PID] != nil {
+				ready++
 			}
 		}
-		return true, nil
+		return ready == n, nil
 	})
 }
 
@@ -150,27 +142,8 @@ func (b *bench) election(ctx context.Context, t *trial) error {
 }
 
 func (b *bench) kvFailure(ctx context.Context, t *trial) error {
-	stream, err := b.js.Stream(ctx, "KV_"+harnessworker.WorkersKVBucketName)
-	if err != nil {
-		return err
-	}
-	info, err := stream.Info(ctx)
-	if err != nil {
-		return err
-	}
-	cfg := info.Config
-	cfg.MaxMsgSize = 1
-	if _, err = b.js.UpdateStream(ctx, cfg); err != nil {
-		return err
-	}
-	err = b.membership(ctx, 0)
-	if err == nil {
-		t.confirm(time.Now())
-		b.sim.log.add("faults", t.ID, "heartbeats rejected, no keys, all workers own 32 shards")
-		err = b.canary(ctx, t, 0)
-	}
-	_, restore := b.js.UpdateStream(ctx, info.Config)
-	return errors.Join(err, restore)
+	t.confirm(time.Now())
+	return b.canary(ctx, t, 0)
 }
 
 func (b *bench) scale(ctx context.Context, t *trial) error {
@@ -285,7 +258,7 @@ func (b *bench) confirmHandoff(ctx context.Context, t *trial, owner probe.Event,
 	if err != nil {
 		return err
 	}
-	t.shutdown, err = readShutdown(b.dir, owner.PID, next.PID, harnessworker.SessionShard(owner.Lease.Ref.SessionUUID), at, stopped, next.At)
+	t.shutdown, err = readShutdown(b.dir, owner.PID, next.PID, 0, at, stopped, next.At)
 	if err != nil {
 		return err
 	}

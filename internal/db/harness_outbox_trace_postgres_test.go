@@ -250,7 +250,7 @@ func (r *outboxReplay) init() error {
 	if err = r.enqueue("A"); err != nil {
 		return err
 	}
-	r.consumer, err = r.stream.Consumer(ctx, harnessworker.ResumesConsumerNameForSession(r.wakes[0].Turn.SessionUUID))
+	r.consumer, err = r.stream.Consumer(ctx, harnessworker.ResumesConsumerName)
 	return err
 }
 

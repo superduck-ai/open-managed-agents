@@ -1,0 +1,22 @@
+module stickyDispatchScenarios {
+  import stickyDispatch.* from "./stickyDispatch"
+  run prematureMarkTest = init.then(routeWith(true,false,true)).then(dropDirect).expect(not(safe))
+  run missingWakeTest = init.then(accepted).then(claim(1)).then(advanceWith(false,false)).expect(not(safe))
+  run oldReceiptTest = init.then(lostReply).then(claim(1)).then(expire).then(sweep).then(markWith(1,false)).expect(not(safe))
+  run oldInputTest = init.then(lostReply).then(claim(2)).then(expire).then(sweep).then(claimWith(1,1,false,true)).expect(not(safe))
+  run earlyTest = init.then(accepted).then(claim(1)).then(advanceWith(true,true))
+    .then(claimWith(3,2,true,false)).expect(not(safe))
+  run expiredCommitTest = init.then(accepted).then(claim(1)).then(expire).then(commitWith(false)).expect(not(safe))
+  run doubleCommitTest = init.then(accepted).then(claim(1)).then(expire).then(sweep).then(publish)
+    .then(claim(2)).then(commit).then(lateWith(false)).expect(not(safe))
+  run acceptedCrashTest = init.then(accepted).then(dropDirect).expect(safe and s.wake)
+    .then(due).then(publish).then(markWith(1,true)).then(claim(2)).then(commit).expect(done and safe)
+  run timeoutRaceTest = init.then(lostReply).then(claim(1)).then(expire).then(sweep).then(markWith(1,true))
+    .expect(s.wake and safe).then(publish).then(claim(2)).then(lateWith(true)).then(commit).expect(done and safe)
+  run continueTest = init.then(fallbackNow).then(claim(2)).then(advanceWith(false,true))
+    .then(claim(3)).then(commit).expect(done and safe)
+  run localCrashTest = init.then(accepted).then(claim(1)).then(advanceWith(false,true)).then(loseLocal)
+    .then(due).then(publish).then(claim(2)).then(commit).expect(done and safe)
+  run delayedTest = init.then(accepted).then(claim(1)).then(advanceWith(true,true))
+    .then(due).then(publish).then(claim(2)).then(commit).expect(done and safe)
+}

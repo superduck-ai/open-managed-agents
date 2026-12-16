@@ -3,7 +3,6 @@ package harnessworker
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -13,9 +12,9 @@ import (
 
 const (
 	TurnsStreamName                = "OMA_HARNESS_TURNS"
-	turnsConsumerPrefix            = "oma_harness_turns"
+	TurnsConsumerName              = "oma_harness_turns"
 	ResumesStreamName              = "OMA_HARNESS_RESUMES"
-	resumesConsumerPrefix          = "oma_harness_resumes"
+	ResumesConsumerName            = "oma_harness_resumes"
 	ToolExecuteStreamName          = "OMA_HARNESS_TOOL_EXECUTE"
 	ToolExecuteSandboxConsumerName = "oma_harness_tool_execute_sandbox"
 	ToolExecuteMCPConsumerName     = "oma_harness_tool_execute_mcp"
@@ -30,7 +29,9 @@ const (
 	sandboxProvisionSubjectPrefix  = "oma.harness.sandbox_provision.v1."
 	toolBatchReadySubjectPrefix    = "oma.harness.batch.v1."
 	turnsWildcardSubject           = turnsSubjectPrefix + ">"
+	turnsConsumerFilter            = turnsSubjectPrefix + "*.*"
 	resumesWildcardSubject         = resumesSubjectPrefix + ">"
+	resumesConsumerFilter          = resumesSubjectPrefix + "*.*"
 	toolExecuteWildcardSubject     = toolExecuteSubjectPrefix + ">"
 	toolExecuteSandboxFilter       = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolSandbox + ".>"
 	toolExecuteMCPFilter           = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolMCP + ".>"
@@ -39,20 +40,23 @@ const (
 	maxDeliveryMessageSize         = 1 << 20
 	maxToolEventMessageSize        = 64 << 10
 	defaultWorkQueueAckWait        = 15 * time.Second
+	globalConsumerMaxWaiting       = 2048
 	fetchOnePollStep               = 25 * time.Millisecond
 )
 
 type Queue struct {
-	conn               *nats.Conn
-	js                 jetstream.JetStream
-	workersKV          jetstream.KeyValue
-	controls           controlRouter
-	turnsShards        [AffinityShardCount]jetstream.Consumer
-	resumesShards      [AffinityShardCount]jetstream.Consumer
-	toolExecuteSandbox jetstream.Consumer
-	toolExecuteMCP     jetstream.Consumer
-	toolEvents         jetstream.Consumer
-	sandboxProvision   jetstream.Consumer
+	conn                  *nats.Conn
+	js                    jetstream.JetStream
+	controls              controlRouter
+	affinity              AffinityStore
+	directDispatchEnabled bool
+	directTimeout         time.Duration
+	turns                 jetstream.Consumer
+	resumes               jetstream.Consumer
+	toolExecuteSandbox    jetstream.Consumer
+	toolExecuteMCP        jetstream.Consumer
+	toolEvents            jetstream.Consumer
+	sandboxProvision      jetstream.Consumer
 }
 
 type channelSpec struct {
@@ -62,41 +66,43 @@ type channelSpec struct {
 	consumer      string
 	maxMsgSize    int32
 	ackWait       time.Duration
+	maxWaiting    int
 }
 
 var (
+	turnsChannelSpec              = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, filterSubject: turnsConsumerFilter, consumer: TurnsConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting}
+	resumesChannelSpec            = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: resumesConsumerFilter, consumer: ResumesConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting}
 	toolExecuteSandboxChannelSpec = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteSandboxFilter, consumer: ToolExecuteSandboxConsumerName, maxMsgSize: maxDeliveryMessageSize}
 	toolExecuteMCPChannelSpec     = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteMCPFilter, consumer: ToolExecuteMCPConsumerName, maxMsgSize: maxDeliveryMessageSize, ackWait: 10 * time.Second}
 	toolEventsChannelSpec         = channelSpec{stream: ToolEventsStreamName, subject: toolEventsTerminalFilter, filterSubject: toolEventsTerminalFilter, consumer: ToolEventsConsumerName, maxMsgSize: maxToolEventMessageSize}
 	sandboxProvisionChannelSpec   = channelSpec{stream: SandboxProvisionStreamName, subject: sandboxProvisionWildcard, filterSubject: sandboxProvisionWildcard, consumer: SandboxProvisionConsumerName, maxMsgSize: maxToolEventMessageSize, ackWait: 15 * time.Second}
 )
 
-func shardToken(shard int) string {
-	return fmt.Sprintf("s%02d", shard)
+func (q *Queue) WithAffinityStore(store AffinityStore) *Queue {
+	if q == nil {
+		return nil
+	}
+	q.affinity = store
+	if store != nil {
+		q.directDispatchEnabled = true
+	}
+	return q
 }
 
-func TurnsShardConsumerName(shard int) string {
-	return fmt.Sprintf("%s_s%02d", turnsConsumerPrefix, shard)
-}
-
-func ResumesShardConsumerName(shard int) string {
-	return fmt.Sprintf("%s_s%02d", resumesConsumerPrefix, shard)
-}
-
-func TurnsConsumerNameForSession(sessionUUID string) string {
-	return TurnsShardConsumerName(SessionShard(sessionUUID))
-}
-
-func ResumesConsumerNameForSession(sessionUUID string) string {
-	return ResumesShardConsumerName(SessionShard(sessionUUID))
+func (q *Queue) WithDirectDispatch(enabled bool) *Queue {
+	if q == nil {
+		return nil
+	}
+	q.directDispatchEnabled = enabled
+	return q
 }
 
 func turnSubject(sessionUUID, threadUUID string) string {
-	return turnsSubjectPrefix + shardToken(SessionShard(sessionUUID)) + "." + sessionUUID + "." + threadUUID
+	return turnsSubjectPrefix + sessionUUID + "." + threadUUID
 }
 
 func resumeSubject(sessionUUID, threadUUID string) string {
-	return resumesSubjectPrefix + shardToken(SessionShard(sessionUUID)) + "." + sessionUUID + "." + threadUUID
+	return resumesSubjectPrefix + sessionUUID + "." + threadUUID
 }
 
 func toolExecuteSubject(pool, sessionUUID, threadUUID string) string {
@@ -134,11 +140,11 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
-	turnsShards, err := provisionShardedStream(ctx, js, TurnsStreamName, turnsSubjectPrefix, turnsConsumerPrefix, replicas)
+	turns, err := provisionChannel(ctx, js, turnsChannelSpec, replicas)
 	if err != nil {
 		return nil, err
 	}
-	resumesShards, err := provisionShardedStream(ctx, js, ResumesStreamName, resumesSubjectPrefix, resumesConsumerPrefix, replicas)
+	resumes, err := provisionChannel(ctx, js, resumesChannelSpec, replicas)
 	if err != nil {
 		return nil, err
 	}
@@ -158,138 +164,17 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
-	workersKV, err := provisionWorkersKV(ctx, js, replicas)
-	if err != nil {
-		return nil, err
-	}
 	return &Queue{
 		conn:               connection,
 		js:                 js,
-		workersKV:          workersKV,
-		turnsShards:        turnsShards,
-		resumesShards:      resumesShards,
+		directTimeout:      defaultDirectDispatchTimeout,
+		turns:              turns,
+		resumes:            resumes,
 		toolExecuteSandbox: toolExecuteSandbox,
 		toolExecuteMCP:     toolExecuteMCP,
 		toolEvents:         toolEvents,
 		sandboxProvision:   sandboxProvision,
 	}, nil
-}
-
-func provisionShardedStream(
-	ctx context.Context,
-	js jetstream.JetStream,
-	streamName string,
-	subjectPrefix string,
-	consumerPrefix string,
-	replicas int,
-) ([AffinityShardCount]jetstream.Consumer, error) {
-	var consumers [AffinityShardCount]jetstream.Consumer
-	_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
-		Name: streamName, Subjects: []string{subjectPrefix + ">"}, Retention: jetstream.WorkQueuePolicy,
-		Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, Replicas: replicas,
-		MaxBytes: 64 << 20, MaxMsgSize: maxDeliveryMessageSize, Duplicates: time.Hour,
-	})
-	if err != nil {
-		return consumers, err
-	}
-	if delErr := js.DeleteConsumer(ctx, streamName, consumerPrefix); delErr != nil && !errors.Is(delErr, jetstream.ErrConsumerNotFound) {
-		return consumers, delErr
-	}
-	for shard := range AffinityShardCount {
-		name := fmt.Sprintf("%s_s%02d", consumerPrefix, shard)
-		filter := subjectPrefix + shardToken(shard) + ".*.*"
-		consumer, createErr := upsertWorkQueueConsumer(ctx, js, streamName, name, filter)
-		if createErr != nil {
-			return consumers, createErr
-		}
-		consumers[shard] = consumer
-	}
-	return consumers, nil
-}
-
-func upsertWorkQueueConsumer(
-	ctx context.Context,
-	js jetstream.JetStream,
-	streamName string,
-	durable string,
-	filterSubject string,
-) (jetstream.Consumer, error) {
-	cfg := jetstream.ConsumerConfig{
-		Durable: durable, FilterSubject: filterSubject, AckPolicy: jetstream.AckExplicitPolicy,
-		AckWait: defaultWorkQueueAckWait, MaxRequestBatch: 1, MaxDeliver: -1,
-	}
-	consumer, err := js.CreateOrUpdateConsumer(ctx, streamName, cfg)
-	if err == nil {
-		return consumer, nil
-	}
-	if existing, lookupErr := js.Consumer(ctx, streamName, durable); lookupErr == nil {
-		if info, infoErr := existing.Info(ctx); infoErr == nil && info.Config.FilterSubject != filterSubject {
-			_ = js.DeleteConsumer(ctx, streamName, durable)
-			return js.CreateOrUpdateConsumer(ctx, streamName, cfg)
-		}
-	}
-	return nil, err
-}
-
-func provisionWorkersKV(ctx context.Context, js jetstream.JetStream, replicas int) (jetstream.KeyValue, error) {
-	if replicas <= 0 {
-		replicas = 1
-	}
-	cfg := jetstream.KeyValueConfig{
-		Bucket:         WorkersKVBucketName,
-		TTL:            workerPresenceTTL,
-		LimitMarkerTTL: workerLimitMarkerTTL,
-		Storage:        jetstream.MemoryStorage,
-		Replicas:       replicas,
-		History:        1,
-	}
-	kv, err := js.CreateOrUpdateKeyValue(ctx, cfg)
-	if err == nil {
-		return kv, nil
-	}
-	if !shouldRebuildIncompatibleWorkersKV(ctx, js, cfg, err) {
-		return nil, err
-	}
-	if deleteErr := js.DeleteKeyValue(ctx, WorkersKVBucketName); deleteErr != nil && !errors.Is(deleteErr, jetstream.ErrBucketNotFound) {
-		return nil, err
-	}
-	return js.CreateOrUpdateKeyValue(ctx, cfg)
-}
-
-func shouldRebuildIncompatibleWorkersKV(
-	ctx context.Context,
-	js jetstream.JetStream,
-	desired jetstream.KeyValueConfig,
-	createErr error,
-) bool {
-	if !isKVConfigConflictError(createErr) {
-		return false
-	}
-	existing, err := js.KeyValue(ctx, desired.Bucket)
-	if err != nil {
-		return false
-	}
-	status, err := existing.Status(ctx)
-	if err != nil {
-		return false
-	}
-	return workersKVConfigDiffers(status.Config(), desired)
-}
-
-func isKVConfigConflictError(err error) bool {
-	if errors.Is(err, jetstream.ErrStreamNameAlreadyInUse) {
-		return true
-	}
-	var apiErr *jetstream.APIError
-	return errors.As(err, &apiErr) && apiErr.Code == 400
-}
-
-func workersKVConfigDiffers(existing, desired jetstream.KeyValueConfig) bool {
-	return existing.TTL != desired.TTL ||
-		existing.LimitMarkerTTL != desired.LimitMarkerTTL ||
-		existing.Storage != desired.Storage ||
-		existing.Replicas != desired.Replicas ||
-		existing.History != desired.History
 }
 
 func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelSpec, replicas int) (jetstream.Consumer, error) {
@@ -305,10 +190,21 @@ func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelS
 	if ackWait <= 0 {
 		ackWait = defaultWorkQueueAckWait
 	}
-	return js.CreateOrUpdateConsumer(ctx, spec.stream, jetstream.ConsumerConfig{
+	cfg := jetstream.ConsumerConfig{
 		Durable: spec.consumer, FilterSubject: spec.filterSubject, AckPolicy: jetstream.AckExplicitPolicy,
-		AckWait: ackWait, MaxRequestBatch: 1, MaxDeliver: -1,
-	})
+		AckWait: ackWait, MaxRequestBatch: 1, MaxDeliver: -1, MaxWaiting: spec.maxWaiting,
+	}
+	consumer, err := js.CreateOrUpdateConsumer(ctx, spec.stream, cfg)
+	if err == nil {
+		return consumer, nil
+	}
+	if existing, lookupErr := js.Consumer(ctx, spec.stream, spec.consumer); lookupErr == nil {
+		if info, infoErr := existing.Info(ctx); infoErr == nil && info.Config.FilterSubject != spec.filterSubject {
+			_ = js.DeleteConsumer(ctx, spec.stream, spec.consumer)
+			return js.CreateOrUpdateConsumer(ctx, spec.stream, cfg)
+		}
+	}
+	return nil, err
 }
 
 func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
@@ -316,43 +212,24 @@ func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
-	var turnsShards [AffinityShardCount]jetstream.Consumer
-	var resumesShards [AffinityShardCount]jetstream.Consumer
-	for shard := range AffinityShardCount {
-		tc, tErr := js.Consumer(ctx, TurnsStreamName, TurnsShardConsumerName(shard))
-		if tErr != nil {
-			return nil, tErr
-		}
-		rc, rErr := js.Consumer(ctx, ResumesStreamName, ResumesShardConsumerName(shard))
-		if rErr != nil {
-			return nil, rErr
-		}
-		turnsShards[shard] = tc
-		resumesShards[shard] = rc
-	}
-	toolExecuteMCP, err := js.Consumer(ctx, ToolExecuteStreamName, ToolExecuteMCPConsumerName)
+	turns, err := js.Consumer(ctx, TurnsStreamName, TurnsConsumerName)
 	if err != nil {
 		return nil, err
 	}
-	workersKV, err := js.KeyValue(ctx, WorkersKVBucketName)
-	if errors.Is(err, jetstream.ErrBucketNotFound) {
-		replicas := 1
-		if stream, sErr := js.Stream(ctx, TurnsStreamName); sErr == nil {
-			if info, iErr := stream.Info(ctx); iErr == nil && info.Config.Replicas > 0 {
-				replicas = info.Config.Replicas
-			}
-		}
-		workersKV, err = provisionWorkersKV(ctx, js, replicas)
+	resumes, err := js.Consumer(ctx, ResumesStreamName, ResumesConsumerName)
+	if err != nil {
+		return nil, err
 	}
+	toolExecuteMCP, err := js.Consumer(ctx, ToolExecuteStreamName, ToolExecuteMCPConsumerName)
 	if err != nil {
 		return nil, err
 	}
 	queue := &Queue{
 		conn:           connection,
 		js:             js,
-		workersKV:      workersKV,
-		turnsShards:    turnsShards,
-		resumesShards:  resumesShards,
+		directTimeout:  defaultDirectDispatchTimeout,
+		turns:          turns,
+		resumes:        resumes,
 		toolExecuteMCP: toolExecuteMCP,
 	}
 	if err := queue.controls.ensureSynced(ctx, connection); err != nil {
@@ -381,6 +258,7 @@ func BindToolWorker(ctx context.Context, connection *nats.Conn) (*Queue, error) 
 	queue := &Queue{
 		conn:               connection,
 		js:                 js,
+		directTimeout:      defaultDirectDispatchTimeout,
 		toolExecuteSandbox: toolExecuteSandbox,
 		toolExecuteMCP:     toolExecuteMCP,
 		sandboxProvision:   sandboxProvision,
@@ -396,8 +274,8 @@ func (q *Queue) PurgeSession(ctx context.Context, sessionUUID string) error {
 		return nil
 	}
 	return q.purgeTargets(ctx,
-		purgeTarget{TurnsStreamName, turnsSubjectPrefix + "*." + sessionUUID + ".>"},
-		purgeTarget{ResumesStreamName, resumesSubjectPrefix + "*." + sessionUUID + ".>"},
+		purgeTarget{TurnsStreamName, turnsSubjectPrefix + sessionUUID + ".>"},
+		purgeTarget{ResumesStreamName, resumesSubjectPrefix + sessionUUID + ".>"},
 		purgeTarget{ToolExecuteStreamName, toolExecuteSubjectPrefix + "*." + sessionUUID + ".>"},
 		purgeTarget{ToolEventsStreamName, toolEventsSubjectPrefix + sessionUUID + ".>"},
 		purgeTarget{SandboxProvisionStreamName, sandboxProvisionSubjectPrefix + sessionUUID + ".>"},
@@ -467,20 +345,16 @@ func fetchConsumerNoWait(consumer jetstream.Consumer) (jetstream.Msg, error) {
 }
 
 func (q *Queue) tryFetchAnyNoWait() (jetstream.Msg, error) {
-	for shard := range AffinityShardCount {
-		if consumer := q.resumesShards[shard]; consumer != nil {
-			msg, err := fetchConsumerNoWait(consumer)
-			if err != nil || msg != nil {
-				return msg, err
-			}
+	if q.resumes != nil {
+		msg, err := fetchConsumerNoWait(q.resumes)
+		if err != nil || msg != nil {
+			return msg, err
 		}
 	}
-	for shard := range AffinityShardCount {
-		if consumer := q.turnsShards[shard]; consumer != nil {
-			msg, err := fetchConsumerNoWait(consumer)
-			if err != nil || msg != nil {
-				return msg, err
-			}
+	if q.turns != nil {
+		msg, err := fetchConsumerNoWait(q.turns)
+		if err != nil || msg != nil {
+			return msg, err
 		}
 	}
 	return nil, nil

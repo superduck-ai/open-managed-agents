@@ -212,6 +212,7 @@ func TestDeploymentSourcesEachManagerChangesProviderKey(t *testing.T) {
 		{NPM: sources.NPM}, {PIP: sources.PIP}, {Go: sources.Go}, {Cargo: sources.Cargo}, {Gem: sources.Gem},
 		{Maven: config.MavenRegistryConfig{MirrorURL: "https://packages.example.internal/maven/"}},
 		{Composer: config.ComposerRegistryConfig{RepositoryURL: "https://packages.example.internal/composer/"}},
+		{APT: config.APTRegistryConfig{MirrorURL: "https://packages.example.internal/ubuntu/"}},
 	} {
 		originalKey := prebuildProviderKey(config.Config{})
 		cfg := config.Config{EnvironmentPackages: source}
@@ -277,5 +278,37 @@ func TestDeploymentSourcesWithoutNewManagersKeepLegacyProviderKeyInput(t *testin
 	withMaven.Maven.MirrorURL = "https://packages.example.internal/maven/"
 	if prebuildProviderKey(config.Config{EnvironmentPackages: withMaven}) == prebuildProviderKey(config.Config{EnvironmentPackages: sources}) {
 		t.Fatal("maven mirror did not change provider key")
+	}
+}
+
+func TestDeploymentSourcesWithoutAPTKeepPreviousProviderKeyInput(t *testing.T) {
+	sources := config.EnvironmentPackageConfig{
+		NPM:   config.NPMRegistryConfig{Registry: "https://packages.example.internal/npm/"},
+		Maven: config.MavenRegistryConfig{MirrorURL: "https://packages.example.internal/maven/"},
+	}
+	previous := struct {
+		NPM      config.NPMRegistryConfig      `json:"npm"`
+		PIP      config.PIPRegistryConfig      `json:"pip"`
+		Go       config.GoRegistryConfig       `json:"go"`
+		Cargo    config.CargoRegistryConfig    `json:"cargo"`
+		Gem      config.GemRegistryConfig      `json:"gem"`
+		Maven    config.MavenRegistryConfig    `json:"maven,omitzero"`
+		Composer config.ComposerRegistryConfig `json:"composer,omitzero"`
+	}{NPM: sources.NPM, Maven: sources.Maven}
+	got, err := json.Marshal(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(previous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) || strings.Contains(string(got), `"apt"`) {
+		t.Fatalf("package sources JSON = %s, want previous %s", got, want)
+	}
+	withAPT := sources
+	withAPT.APT.MirrorURL = "https://packages.example.internal/ubuntu/"
+	if prebuildProviderKey(config.Config{EnvironmentPackages: withAPT}) == prebuildProviderKey(config.Config{EnvironmentPackages: sources}) {
+		t.Fatal("apt mirror did not change provider key")
 	}
 }

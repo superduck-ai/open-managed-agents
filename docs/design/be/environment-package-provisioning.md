@@ -18,7 +18,7 @@ Sandbox 镜像或自定义 E2B template 必须提供 `/usr/local/bin/environment
 
 ## 部署配置的软件源与内网例外
 
-`config.yaml` 的 `environment_packages` 由部署管理员管理，不属于 Environment API 的可写字段。增量覆盖 npm、pip、go、cargo、gem 声明过的源；未声明的管理器与字段继续使用镜像已有配置。空配置不改变安装行为，也不产生 CONNECT 私网例外。Environment API 的包列表只接收 package spec，拒绝 registry 字段、未知管理器和命令行选项。
+`config.yaml` 的 `environment_packages` 由部署管理员管理，不属于 Environment API 的可写字段。增量覆盖 npm、pip、go、cargo、gem、maven、composer 声明过的源（uv、bun、bundler、Gradle 跟随已有字段，见下文）；未声明的管理器与字段继续使用镜像已有配置。空配置不改变安装行为，也不产生 CONNECT 私网例外。Environment API 的包列表只接收 package spec，拒绝 registry 字段、未知管理器和命令行选项。
 
 ```yaml
 environment_packages:
@@ -38,6 +38,12 @@ environment_packages:
   gem:
     sources:
       - "https://packages.example.internal/rubygems/"
+  maven:
+    # Maven mirrorOf=*，同时作为 Gradle 的首个仓库。
+    mirror_url: "https://packages.example.internal/maven-public/"
+  composer:
+    # 替换 packagist.org。
+    repository_url: "https://packages.example.internal/composer/"
 ```
 
 所有 URL 仅允许 HTTPS 443，禁止 userinfo、query、fragment、`$`、反斜杠、空白与控制字符，包括路径中的编码形式。npm scope、Cargo registry 名与 hostname 在启动时校验。未知字段或未实现的管理器（包括 `apt`）使启动失败；APT 软件包列表仍可用，但动态 APT 源由基础镜像或预构建节点管理。原 `environment_packages.network.private_endpoints` 已移除，旧配置会明确报错，不提供 CIDR 配置项。
@@ -56,24 +62,43 @@ Cargo 不改变镜像的 `registry.default`，不自动查找私有源或回退�
 
 临时目录由 `mktemp -d` 创建，npmrc、Cargo TOML、Cargo 包装命令与 gemrc 在同一安装进程中使用，通过 EXIT 和信号 trap 清理；成功、失败与信号退出均保留 Manager 的 stdin、stdout、stderr 和退出码合同。原 npm 配置依次读取非空的 `NPM_CONFIG_USERCONFIG`、`npm_config_userconfig`，仅在 `HOME` 非空时回退到 `$HOME/.npmrc`；均未指定时直接使用临时配置。安装命令中的 ENV 与临时配置仅作用于对应进程，不写 Dockerfile ENV，也不留下包装命令。
 
-同一份软件源还会写入 Sandbox 内各管理器的生效配置，使 Agent 在会话中自行执行的 `npm install`、`pip install` 等也走部署配置的源（例如私有制品仓库的代理源）：
+Maven、Gradle 与 Composer 没有 Environment API 的安装列表，只参与下面的运行期写入，不进入安装 prelude，也不加入 Environment API 的 `packages`。
 
-| 管理器 | 写入位置 | 方式 |
-| --- | --- | --- |
-| npm | 生效的 userconfig（`NPM_CONFIG_USERCONFIG`，否则 `npm config get userconfig`） | 追加带标记的块，后写的 `registry` 与 `@scope:registry` 覆盖镜像默认值 |
-| pip | `PIP_CONFIG_FILE`，否则 `/etc/pip.conf` | 用 `configparser` 设置 `[global] index-url`，保留其他配置 |
-| go | `/etc/profile.d/zz-oma-package-sources.sh` 与 `/etc/environment` | 导出 `GOPROXY`，排在镜像 profile 之后 |
-| cargo | `${CARGO_HOME:-$HOME/.cargo}/config.toml` | 追加带标记的 `[registries.<name>]` 块 |
-| gem | `GEMRC` 的最后一项，否则 `~/.gemrc` | 替换 `:sources:` |
+同一份软件源还会写入 Sandbox 内各管理器的生效配置，使 Agent 在会话中自行执行的 `npm install`、`pip install`、`mvn`、`gradle`、`composer install` 等也走部署配置的源（例如私有制品仓库的代理源）。运行期写入以 Sandbox 模板默认用户（镜像为 root）在 login shell 中执行，`HOME` 为 `/root`，因此路径优先取镜像导出的 `MAVEN_ARGS`、`GRADLE_USER_HOME`、`COMPOSER_HOME`、`BUNDLE_USER_CONFIG`，`$HOME` 只作兜底：
 
-写入脚本以标记块实现幂等，重复执行只替换 OMA 写入的部分。预构建在软件包安装之后、`init_script` 之前执行该脚本，因此初始化脚本同样使用这些源。每次创建 Sandbox 时，Runner 都按当前部署配置在安装软件包前执行一次，包括使用已完成预构建模板的 Sandbox；失败只记录告警，不阻止 Session 启动，此时沿用镜像或模板中的旧值。写入脚本按 `set -eu` 执行，中途失败时前面的管理器可能已经写入，后面的没有写入。运行期以平台配置为准：模板内构建时写入的源只服务于构建与 `init_script`，修改 `environment_packages` 后新建的 Sandbox 立即使用新源，无需重新预构建；平台源只覆盖 OMA 写入的这些文件中的同名项，会话里设置的环境变量（如 `NPM_CONFIG_REGISTRY`、`PIP_INDEX_URL`）、项目级 `.npmrc` 以及指向其他文件的 `GEMRC` 仍优先于平台源。对仍在配置中的管理器，运行期配置文件与按当前配置计算的 `RegistryHosts()` 出站授权保持一致。该写入不会清除旧值：从 `environment_packages` 删除某个管理器的源或清空全部源后，新建的 Sandbox 仍保留模板或镜像中以前写入的值，此时运行期配置可能与 `RegistryHosts()` 不一致。已成功的模板不提供强制重建，需修改该环境的软件包触发新构建，或新建环境；基础镜像自带的源不会因重新构建而清除。恢复已暂停的 Sandbox 时也不会重新写入，沿用暂停前的值。缺少 `python3` 或 `ruby` 时跳过对应管理器并输出提示。部署 YAML 不包含认证；认证由镜像原配置或流水线私密配置提供。整份 `environment_packages` 计入预构建 provider key，源变更会改变标识；已完成模板仍按既有合同复用。
+| 管理器 | 配置字段 | 写入位置 | 方式 |
+| --- | --- | --- | --- |
+| npm | `npm.*` | 生效的 userconfig（`NPM_CONFIG_USERCONFIG`，否则 `npm config get userconfig`） | 追加带标记的块，后写的 `registry` 与 `@scope:registry` 覆盖镜像默认值 |
+| yarn 1 / pnpm | `npm.*` | 不单独写入 | 读取同一 npm userconfig（含 scope），随 npm 生效；yarn 1 的 `yarn config get registry` 仍显示自身默认值，实际请求使用 npmrc 的 `registry` |
+| bun | `npm.registry` | `/etc/profile.d/zz-oma-package-sources.sh` 与 `/etc/environment` | 导出 `BUN_CONFIG_REGISTRY`，覆盖镜像 profile 中的值；scope 不写入 |
+| pip | `pip.index_url` | `PIP_CONFIG_FILE`，否则 `/etc/pip.conf` | 用 `configparser` 设置 `[global] index-url`，保留其他配置 |
+| uv | `pip.index_url` | 同 bun | 导出 `UV_DEFAULT_INDEX` |
+| go | `go.proxy` | 同 bun | 导出 `GOPROXY` |
+| cargo | `cargo.registries` | `${CARGO_HOME:-$HOME/.cargo}/config.toml` | 追加带标记的 `[registries.<name>]` 块 |
+| gem | `gem.sources` | `GEMRC` 的最后一项，否则 `~/.gemrc` | 替换 `:sources:` |
+| bundler | `gem.sources[0]` | `${BUNDLE_USER_CONFIG:-$HOME/.bundle/config}` | 用 Ruby YAML 设置 `BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/`，保留其他键 |
+| Maven | `maven.mirror_url` | `MAVEN_ARGS` 中 `-s`/`--settings` 指定的文件，否则 `$HOME/.m2/settings.xml` | 用 python3 `xml.etree` 删除 `mirrorOf` 恰为 `*` 的 mirror 与 OMA 自己的 `oma-package-sources`，把 OMA mirror 插到 `<mirrors>` 第一位；保留命名空间前缀、注释、`<servers>` 等其他配置 |
+| Gradle | `maven.mirror_url` | `${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/oma-package-sources.gradle` | 整文件覆盖；在 `pluginManagement`、`dependencyResolutionManagement`、各项目 `buildscript` 与 `repositories` 中用 `addFirst` 把该仓库排在镜像 `init.gradle` 的 aliyun 仓库与项目自身仓库之前 |
+| Composer | `composer.repository_url` | `${COMPOSER_HOME:-$HOME/.config/composer}/config.json` | 用 python3 `json` 设置 `repositories["packagist.org"]`，保留其他字段；`repositories` 为数组时提示并跳过 |
+
+Gradle 与 Maven 共用同一个 Maven 仓库 URL，不单设配置项。环境变量类覆盖（`GOPROXY`、`UV_DEFAULT_INDEX`、`BUN_CONFIG_REGISTRY`）写入同一个标记块：`zz-` 前缀的 profile 排在镜像 `oma-sandbox.sh` 之后；`/etc/environment` 的块追加在镜像原有行之后。root 运行时新建的文件与各级目录（如 `.gradle/init.d`、`.gemrc`）统一改为最近已存在祖先目录的属主，已有文件原地改写以保留属主。
+
+写入脚本以标记块或整文件覆盖实现幂等，重复执行只替换 OMA 写入的部分。预构建在软件包安装之后、`init_script` 之前执行该脚本，因此初始化脚本同样使用这些源；配置了软件源时，`init_script` 层在脚本前加一行 `[ ! -f /etc/profile.d/zz-oma-package-sources.sh ] || . /etc/profile.d/zz-oma-package-sources.sh`，使非 login 的 `bash -eo pipefail -c` 也读到 `GOPROXY`、`UV_DEFAULT_INDEX`、`BUN_CONFIG_REGISTRY` 的覆盖值，其余执行方式不变。每次创建 Sandbox 时，Runner 都按当前部署配置在安装软件包前执行一次，包括使用已完成预构建模板的 Sandbox；失败只记录告警，不阻止 Session 启动，此时沿用镜像或模板中的旧值。写入脚本按 `set -eu` 执行，中途失败时前面的管理器可能已经写入，后面的没有写入。运行期以平台配置为准：模板内构建时写入的源只服务于构建与 `init_script`，修改 `environment_packages` 后新建的 Sandbox 立即使用新源，无需重新预构建；平台源只覆盖 OMA 写入的这些文件中的同名项，会话里设置的环境变量（如 `NPM_CONFIG_REGISTRY`、`PIP_INDEX_URL`）、项目级 `.npmrc` 以及指向其他文件的 `GEMRC` 仍优先于平台源。对仍在配置中的管理器，运行期配置文件与按当前配置计算的 `RegistryHosts()` 出站授权保持一致。该写入不会清除旧值：从 `environment_packages` 删除某个管理器的源或清空全部源后，新建的 Sandbox 仍保留模板或镜像中以前写入的值，此时运行期配置可能与 `RegistryHosts()` 不一致。已成功的模板不提供强制重建，需修改该环境的软件包触发新构建，或新建环境；基础镜像自带的源不会因重新构建而清除。恢复已暂停的 Sandbox 时也不会重新写入，沿用暂停前的值。缺少 `python3`（pip、Maven、Composer）或 `ruby`（gem、bundler）时跳过对应管理器并输出提示。部署 YAML 不包含认证；认证由镜像原配置或流水线私密配置提供。整份 `environment_packages` 计入预构建 provider key，源变更会改变标识；已完成模板仍按既有合同复用。
+
+仍不支持、需由基础镜像或预构建节点管理的源：
+
+- APT 源；Environment API 的 apt 列表仍走镜像配置。
+- Gradle wrapper 发行包下载（项目 `gradle-wrapper.properties` 的 `distributionUrl`，镜像已预装 Gradle）。
+- Maven 已有的非 `*` mirror（如 `external:*`、`*,!repo`）保持不动；OMA mirror 位于第一位，Maven 按声明顺序匹配通配 mirror，`*` 先命中。
+- Gradle 项目使用 `RepositoriesMode.FAIL_ON_PROJECT_REPOS` 时，项目级仓库注入会失败；镜像自带 `init.gradle` 已有相同限制。
+- Composer `repositories` 为数组形式的全局配置；bun 的 scoped registry；conda、NuGet、CocoaPods、Swift PM、Hex 等其他管理器。
 
 所有管理器的 URL 抽取并规范化 host，经 `RegistryHosts()` 去重后，在 Environment 的 `allow_package_managers: true` 下纳入 Sandbox AllowOut 与 CONNECT host 策略；关闭时仍需显式 `allowed_hosts`。完成 Environment 授权后，只有配置过的精确 host、443 端口、RFC1918 / ULA / CGNAT 地址可获得自动私网例外。loopback、link-local、metadata 地址仍拒绝，包括 CGNAT 与 ULA 内的已知 metadata 地址。DNS 只解析一次，随后拨号已校验 IP。MCP proxy 与其他使用 `PublicAddress` 的服务不继承此例外。
 
 ```mermaid
 flowchart TD
     Config["管理员 config.yaml"] --> Install["预构建 argv / ENV / 临时配置"]
-    Config --> Catalog["五种管理器的 RegistryHosts"]
+    Config --> Catalog["七类源配置的 RegistryHosts"]
     Catalog --> Environment["Environment 域名授权"]
     Environment --> DNS["一次 DNS 解析"]
     DNS --> Address{"公网地址或配置 host + 443 + 合规私网 IP"}
@@ -149,7 +174,7 @@ Cloud Environment 的 `config` 在 `packages` 之外接受三个字段，构成�
 | 字段 | 生效位置 | 是否触发重建 | 当前构建未完成时 |
 | --- | --- | --- | --- |
 | `packages` | Dockerfile `RUN`，按 apt → cargo → gem → go → npm → pip | 是（同一包管理器内调换顺序除外） | 与上次成功模板相同则沿用；不同或从未成功时用默认模板并启动期安装 |
-| `init_script` | 软件包之后追加 `RUN ["bash","-eo","pipefail","-c", script]`，以 root 在 `/home/user` 执行，脚本作为 JSON 数据传入 | 是 | 沿用上次成功模板中的旧脚本产物；退回默认模板时不生效 |
+| `init_script` | 软件包之后追加 `RUN ["bash","-eo","pipefail","-c", script]`，以 root 在 `/home/user` 执行，脚本作为 JSON 数据传入；配置了软件源时先加载存在的 `zz-oma-package-sources.sh` | 是 | 沿用上次成功模板中的旧脚本产物；退回默认模板时不生效 |
 | `resources` | CubeSandbox 模板的 `cpu`（毫核）、`memory`（MiB）、`writableLayerSize`（`disk` GiB） | 是 | 沿用上次成功模板的规格；退回默认模板时使用默认规格 |
 | `environment` | 创建 Sandbox 时的 `envVars`，与平台注入变量同名时平台值优先 | 否 | 直接生效 |
 

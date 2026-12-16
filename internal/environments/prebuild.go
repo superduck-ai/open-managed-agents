@@ -406,14 +406,16 @@ func templateDockerfile(base string, spec *environmentBuildSpec, sources config.
 		packages = emptyPackages()
 	}
 	dockerfile := packageDockerfile(base, packages, sources)
+	initScript := spec.InitScript
 	if persist := packageSourcePersistScript(sources); persist != "" {
 		encoded, _ := json.Marshal([]string{"sh", "-c", persist})
 		dockerfile += "RUN " + string(encoded) + "\n"
+		initScript = "[ ! -f " + packageSourceProfile + " ] || . " + packageSourceProfile + "\n" + initScript
 	}
 	if spec.InitScript == "" {
 		return dockerfile
 	}
-	encoded, _ := json.Marshal([]string{"bash", "-eo", "pipefail", "-c", spec.InitScript})
+	encoded, _ := json.Marshal([]string{"bash", "-eo", "pipefail", "-c", initScript})
 	return dockerfile + "RUN " + string(encoded) + "\n"
 }
 

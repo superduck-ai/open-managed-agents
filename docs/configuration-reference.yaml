@@ -371,11 +371,13 @@ session_ports:
 environment_packages:
   npm:
     registry: ""
+    # Also BUN_CONFIG_REGISTRY for bun; yarn and pnpm read the npm userconfig.
     scoped_registries: {}
     # Example: {"@example": "https://registry.example.internal/npm/"}
   pip:
     index_url: ""
     # Example: "https://packages.example.internal/pypi/simple/"
+    # Also UV_DEFAULT_INDEX for uv.
   go:
     proxy: ""
     # Example: "https://packages.example.internal/goproxy/"
@@ -385,6 +387,14 @@ environment_packages:
   gem:
     sources: []
     # Example: ["https://packages.example.internal/rubygems/"]
+    # The first source is also Bundler's mirror for https://rubygems.org/.
+  maven:
+    mirror_url: ""
+    # Example: "https://packages.example.internal/maven-public/"
+    # Maven mirrorOf=* and the first Gradle repository.
+  composer:
+    repository_url: ""
+    # Example: "https://packages.example.internal/composer/"
 
 # Copy this section into the active OMA configuration. Disabled by default.
 # Template creation uses the existing e2b.api_url and e2b.api_key.

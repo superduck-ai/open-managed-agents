@@ -210,6 +210,8 @@ func TestDeploymentSourcesEachManagerChangesProviderKey(t *testing.T) {
 	sources := deploymentSourceFixture()
 	for _, source := range []config.EnvironmentPackageConfig{
 		{NPM: sources.NPM}, {PIP: sources.PIP}, {Go: sources.Go}, {Cargo: sources.Cargo}, {Gem: sources.Gem},
+		{Maven: config.MavenRegistryConfig{MirrorURL: "https://packages.example.internal/maven/"}},
+		{Composer: config.ComposerRegistryConfig{RepositoryURL: "https://packages.example.internal/composer/"}},
 	} {
 		originalKey := prebuildProviderKey(config.Config{})
 		cfg := config.Config{EnvironmentPackages: source}
@@ -245,5 +247,35 @@ func assertSourceConfigurationRemoved(t *testing.T, dir string) {
 	}
 	if _, err := os.Stat(temporary); !os.IsNotExist(err) {
 		t.Fatalf("temporary configuration survived provisioning: %v", err)
+	}
+}
+
+func TestDeploymentSourcesWithoutNewManagersKeepLegacyProviderKeyInput(t *testing.T) {
+	sources := config.EnvironmentPackageConfig{
+		NPM: config.NPMRegistryConfig{Registry: "https://packages.example.internal/npm/", ScopedRegistries: map[string]string{"@example": "https://packages.example.internal/npm-private/"}},
+		PIP: config.PIPRegistryConfig{IndexURL: "https://packages.example.internal/pypi/simple/"},
+	}
+	legacy := struct {
+		NPM   config.NPMRegistryConfig   `json:"npm"`
+		PIP   config.PIPRegistryConfig   `json:"pip"`
+		Go    config.GoRegistryConfig    `json:"go"`
+		Cargo config.CargoRegistryConfig `json:"cargo"`
+		Gem   config.GemRegistryConfig   `json:"gem"`
+	}{NPM: sources.NPM, PIP: sources.PIP}
+	got, err := json.Marshal(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(want) || strings.Contains(string(got), `"maven"`) || strings.Contains(string(got), `"composer"`) {
+		t.Fatalf("package sources JSON = %s, want legacy %s", got, want)
+	}
+	withMaven := sources
+	withMaven.Maven.MirrorURL = "https://packages.example.internal/maven/"
+	if prebuildProviderKey(config.Config{EnvironmentPackages: withMaven}) == prebuildProviderKey(config.Config{EnvironmentPackages: sources}) {
+		t.Fatal("maven mirror did not change provider key")
 	}
 }

@@ -56,6 +56,8 @@ When restoring a session, OMA verifies the channel app, chat scope, execution ta
 
 ## Connect Feishu
 
+To show Feishu names in the identity directory and the source user column of channel sessions, grant the app `contact:user.basic_profile:readonly` and publish the change. No personal authorization is required. OMA shows the original ID when a name is unavailable and fills in missing names on the next direct conversation. Existing custom display names are preserved.
+
 ### Scan to bind
 
 In **Channels → New channel**, choose **Feishu**, then scan and confirm the authorization in **Connect app**.
@@ -78,6 +80,7 @@ In **Channels → New channel**, choose **Feishu**, then scan and confirm the au
          "cardkit:card:read",
          "cardkit:card:write",
          "contact:contact.base:readonly",
+         "contact:user.basic_profile:readonly",
          "docs:document.comment:create",
          "docs:document.comment:delete",
          "docs:document.comment:read",

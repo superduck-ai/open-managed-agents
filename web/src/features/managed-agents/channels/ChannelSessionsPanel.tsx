@@ -3,12 +3,13 @@ import { useState } from 'react';
 import { useFormatters, useI18n } from '../../../shared/i18n';
 import { Alert, AlertDescription } from '../../../shared/ui/alert';
 import { Button, ButtonLink } from '../../../shared/ui/button';
+import { CopyButton } from '../../../shared/ui/copy-button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../../shared/ui/table';
 import { localizedEntityStatusLabel } from '../resources/model';
 import type { SessionApiResponse } from '../types';
 import { errorMessage, handleInternalLinkClick, managedEntityDetailHref } from '../utils';
 import { channelSessionsTabPath } from './paths';
-import type { Channel } from './api';
+import { channelApi, type Channel } from './api';
 import { ChannelTablePager } from './ChannelTablePager';
 import {
   channelSessionActor,
@@ -42,6 +43,19 @@ export function ChannelSessionsPanel({
   const page = Math.min(pageIndex, pageCount);
   const visible = sessions.slice((page - 1) * pageSize, page * pageSize);
   const stats = query.data?.stats;
+  const sessionIds = visible
+    .filter((session) => channelSessionActor(session).kind === 'user')
+    .map((session) => session.id);
+  const { data: actorNames } = useQuery({
+    queryKey: ['channel-session-actors', workspaceId, agentId, channel.id, channel.app_id, sessionIds],
+    queryFn: () =>
+      channelApi<Record<string, string>>(agentId, workspaceId, `/${channel.id}/session_actor_names`, 'POST', {
+        session_ids: sessionIds,
+      }),
+    enabled: sessionIds.length > 0,
+    retry: false,
+    staleTime: 60_000,
+  });
 
   return (
     <div className="space-y-4">
@@ -117,6 +131,7 @@ export function ChannelSessionsPanel({
                 <ChannelSessionRow
                   key={session.id}
                   session={session}
+                  actorNames={actorNames}
                   workspaceId={workspaceId}
                   channelId={channel.id}
                   channelName={channel.name}
@@ -145,11 +160,13 @@ export function ChannelSessionsPanel({
 
 function ChannelSessionRow({
   session,
+  actorNames,
   workspaceId,
   channelId,
   channelName,
 }: {
   session: SessionApiResponse;
+  actorNames?: Record<string, string>;
   workspaceId: string;
   channelId: string;
   channelName: string;
@@ -157,6 +174,8 @@ function ChannelSessionRow({
   const { msg } = useI18n();
   const format = useFormatters();
   const actor = channelSessionActor(session);
+  const name =
+    actor.kind === 'user' && actorNames && Object.hasOwn(actorNames, actor.id) ? actorNames[actor.id] : undefined;
   const sourceKind = channelSessionSourceKind(session);
   const sourceDetail =
     sourceKind === 'direct'
@@ -196,7 +215,19 @@ function ChannelSessionRow({
       </TableCell>
       <TableCell>
         {actor.kind === 'user' ? (
-          <span className="font-mono text-xs">{actor.id}</span>
+          <div className="max-w-[220px]">
+            {name ? (
+              <div className="truncate text-sm" title={name}>
+                {name}
+              </div>
+            ) : null}
+            <div className="flex items-center gap-1 text-muted-foreground">
+              <code className="truncate text-xs" title={actor.id}>
+                {actor.id}
+              </code>
+              <CopyButton value={actor.id} label={msg('managedAgents.identities.copySubject', '复制外部用户 ID')} />
+            </div>
+          </div>
         ) : actor.kind === 'scope' ? (
           <div className="max-w-[220px]">
             <div className="truncate font-mono text-xs" title={actor.id}>

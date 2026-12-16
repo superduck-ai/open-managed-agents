@@ -35,6 +35,8 @@ Go 是控制台唯一后端入口。`internal/channels` 通过现有 Mapper 验�
 
 详情页使用 `/workspaces/{workspace_id}/channels/{channel_id}`，从工作区渠道数据按渠道 ID 取记录。列表刷新结束且成功确认无匹配记录时，详情页显示未找到。详情中的检测、启停、配对和编辑使用渠道记录上的智能体 ID，该字段独立于智能体名称查询。已有带智能体 ID 的工作区详情链接会跳转到新地址，并保留会话管理标签页。
 
+会话表按当前页的会话 ID 批量读取来源用户姓名。服务端核对组织、工作区、智能体、渠道、应用及会话绑定，按会话创建时记录的来源用户查询个人身份展示名。缺少名称时，运行中的渠道通过飞书 `basic_batch` 每批最多查询 10 人，查询预算为 2 秒，每个适配器缓存成功结果 10 分钟。群聊不为展示姓名创建个人身份。表格保留可复制的用户 ID，未能解析姓名时只显示 ID。
+
 智能体渠道路径挂在 `/v1/agents/{agent_id}/channels` 下，不要求 `beta=true`。工作区级列表、授权及凭据校验位于 `/v1/channels`。浏览器 Cookie 变更请求必须携带合法的 `X-CSRF-Token`；API Key 调用不要求 Cookie 或 CSRF。
 
 工作区 API Key 可以调用渠道列表、创建、更新和连接检查，工作区列表、扫码授权、凭据校验，以及 `/v1/channel_pairings` 的查询和解除绑定。渠道删除、执行环境读写、渠道内旧配对审批，以及渠道二维码 `/qr` 与 `/qr_sessions`，只接受平台登录会话。工作区 API Key 访问这些路径返回 HTTP 404 和 `not_found_error`。这是相对原先这些路径同时接受 API Key 的收窄；公开合同以 `openapi/oma.zh.json` 与 `openapi/oma.en.json` 为准，两者保持同一组路径，不包含这些控制台路径。
@@ -49,6 +51,7 @@ Go 是控制台唯一后端入口。`internal/channels` 通过现有 Mapper 验�
 | `/v1/channels/{channel_id}/qr_sessions` | POST | 控制台发起扫码会话 |
 | `/v1/channels/{channel_id}/qr_sessions/{qr_id}` | GET | 控制台查询扫码会话 |
 | `/v1/agents/{agent_id}/channels` | GET / POST | 智能体列表与创建，API Key 可调用 |
+| `/v1/agents/{agent_id}/channels/{channel_id}/session_actor_names` | POST | 仅控制台。请求体 `session_ids` 含 1 至 20 个会话 ID，返回用户 ID 到姓名的映射 |
 | `/v1/agents/{agent_id}/channels/settings` | GET / POST | 控制台读取与保存执行环境 |
 | `/v1/agents/{agent_id}/channels/{channel_id}` | POST | 更新渠道，API Key 可调用 |
 | `/v1/agents/{agent_id}/channels/{channel_id}` | DELETE | 控制台停止并软删除 |

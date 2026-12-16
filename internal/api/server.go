@@ -210,6 +210,7 @@ func NewServer(deps ServerDeps) *Server {
 	if deps.InvitationJobs != nil {
 		identityService.UseCleanupQueue(identities.NewRiverCleanup(deps.InvitationJobs))
 	}
+	identityService.UseActorNameResolver(channelService.ActorName)
 	channelService.UseIdentities(identityService)
 	identityHandler := identities.NewHandler(identityService, componentLogger("identities"))
 	agentChannels := channelService.AgentHandler()

@@ -22,9 +22,10 @@ const (
 )
 
 type Service struct {
-	store  Store
-	logger *slog.Logger
-	jobs   CleanupEnqueuer
+	store     Store
+	logger    *slog.Logger
+	jobs      CleanupEnqueuer
+	actorName func(context.Context, Ingress) string
 }
 
 func NewService(store Store, logger *slog.Logger) *Service {

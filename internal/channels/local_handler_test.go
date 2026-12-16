@@ -56,6 +56,7 @@ func TestConsoleOnlyChannelRoutesRejectAPIKey(t *testing.T) {
 		{http.MethodGet, "/agents/agt/channels/settings", agent},
 		{http.MethodPost, "/agents/agt/channels/settings", agent},
 		{http.MethodDelete, "/agents/agt/channels/chn", agent},
+		{http.MethodPost, "/agents/agt/channels/chn/session_actor_names", agent},
 		{http.MethodGet, "/agents/agt/channels/chn/pairings", agent},
 		{http.MethodPost, "/agents/agt/channels/chn/pairings/pair", agent},
 		{http.MethodGet, "/channels/chn/qr", workspace},

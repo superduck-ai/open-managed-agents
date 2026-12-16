@@ -6,6 +6,13 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
+func (d *DB) ListChannelSessionActors(ctx context.Context, channel ChannelRecord, sessionIDs []string) ([]ChannelSessionActor, error) {
+	if len(sessionIDs) == 0 {
+		return nil, nil
+	}
+	return NewChannelRecordMapper(d.mapperDB).ListSessionActors(ctx, channel, sessionIDs)
+}
+
 func (d *DB) CreateChannelRecord(ctx context.Context, params ChannelRecordInput) (ChannelRecord, error) {
 	var record ChannelRecord
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {

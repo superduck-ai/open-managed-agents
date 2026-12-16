@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	lark "github.com/larksuite/oapi-sdk-go/v3"
 	"github.com/larksuite/oapi-sdk-go/v3/channel"
 	"github.com/larksuite/oapi-sdk-go/v3/channel/normalize"
@@ -19,10 +20,11 @@ import (
 )
 
 type Adapter struct {
-	Config   Config
-	Client   *lark.Client
-	Channel  channeltypes.Channel
-	Incoming *InputPipelines
+	actorNames *lru.Cache[string, cachedActorName]
+	Config     Config
+	Client     *lark.Client
+	Channel    channeltypes.Channel
+	Incoming   *InputPipelines
 }
 
 func (f *Adapter) Start(ctx context.Context) error { return f.Channel.Start(ctx) }
@@ -83,7 +85,11 @@ func New(config Config) (contracts.Adapter, error) {
 		RespondToMentionAll: &respondToMentionAll,
 		DMMode:              "open",
 	}), channeltypes.WithSafetyConfig(safetyConfig))
-	adapter := &Adapter{Config: config, Client: client, Channel: bot, Incoming: NewInputPipelines(channeltypes.DefaultBatchConfig())}
+	names, err := lru.New[string, cachedActorName](1024)
+	if err != nil {
+		return nil, err
+	}
+	adapter := &Adapter{actorNames: names, Config: config, Client: client, Channel: bot, Incoming: NewInputPipelines(channeltypes.DefaultBatchConfig())}
 	bot.OnReady(func() { config.Online(true) })
 	bot.OnReconnecting(func() { config.Online(false) })
 	bot.OnReconnected(func() { config.Online(true) })

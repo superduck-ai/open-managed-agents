@@ -92,7 +92,13 @@ type insertChannelPairingParams struct {
 	DisplayName       string
 }
 
+type ChannelSessionActor struct {
+	ActorID     string `db:"actor_id"`
+	DisplayName string `db:"display_name"`
+}
+
 type ChannelRecordMapper interface {
+	ListSessionActors(ctx context.Context, channel ChannelRecord, sessionIDs []string) ([]ChannelSessionActor, error)
 	InsertReplyDelivery(ctx context.Context, scope ChannelDeliveryScope, input ChannelReplyDelivery) (ChannelReplyDelivery, bool, error)
 	FindReplyDeliveryByReceipt(ctx context.Context, scope ChannelDeliveryScope, receipt string) (ChannelReplyDelivery, bool, error)
 	FindReplyDelivery(ctx context.Context, scope ChannelDeliveryScope, inputID string) (ChannelReplyDelivery, error)

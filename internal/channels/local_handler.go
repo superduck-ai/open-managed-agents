@@ -37,6 +37,7 @@ func (h *localHandler) agentRouter() http.Handler {
 	router.Post("/{channel_id}", wrap(h.update))
 	router.Get("/{channel_id}/check", wrap(h.check))
 	router.With(channelConsoleOnly).Delete("/{channel_id}", wrap(h.remove))
+	router.With(channelConsoleOnly).Post("/{channel_id}/session_actor_names", wrap(h.sessionActorNames))
 	router.With(channelConsoleOnly).Get("/{channel_id}/pairings", wrap(h.pairings))
 	router.With(channelConsoleOnly).Post("/{channel_id}/pairings/{pairing_id}", wrap(h.decidePairing))
 	return router

@@ -38,6 +38,7 @@ type localStore interface {
 	ListWorkspaceChannelRecords(context.Context, string, string) ([]db.ChannelRecord, error)
 	UpdateChannelRecord(context.Context, db.ChannelRecordUpdate) (db.ChannelRecord, error)
 	SoftDeleteChannelRecord(context.Context, string, string) error
+	ListChannelSessionActors(context.Context, db.ChannelRecord, []string) ([]db.ChannelSessionActor, error)
 	ListChannelPairingRecords(context.Context, string) ([]db.ChannelPairingRecord, error)
 	UpdateChannelPairingStatus(context.Context, string, string, string) error
 	GetChannelAgentEnvironment(context.Context, string, string, string) (string, error)

@@ -5,6 +5,7 @@ package db
 import (
 	json "encoding/json/v2"
 	"fmt"
+	"slices"
 	"testing"
 	"uuid"
 )
@@ -119,4 +120,57 @@ func TestIdentityAgentUsagePaginationPostgres(t *testing.T) {
 	if err != nil || len(second) != 1 || second[0].AgentExternalID != "agent_100" {
 		t.Fatalf("第二页应返回第 101 个 Agent，实际 %+v，错误 %v", second, err)
 	}
+}
+
+func TestChannelActorNamesPostgres(t *testing.T) {
+	ctx := t.Context()
+	store, database := newTranscriptArchiveTestDB(t)
+	scope := transcriptTestScope()
+	channel := ChannelRecord{OrganizationUUID: scope.OrganizationUUID, WorkspaceUUID: scope.WorkspaceUUID, ExternalID: "chnl_names", ChannelType: "feishu", AppID: "app"}
+	sessionUUID := seedTranscriptArchiveSession(t, database, scope)
+	sessionID := "ses_" + sessionUUID
+	if _, err := database.ExecContext(ctx, `UPDATE sessions SET metadata='{"app_id":"app","open_id":"ou_user","chat_type":"group"}' WHERE uuid=$1`, sessionUUID); err != nil {
+		t.Fatal(err)
+	}
+	check := func(c ChannelRecord, want []ChannelSessionActor) {
+		t.Helper()
+		got, err := store.ListChannelSessionActors(ctx, c, []string{sessionID, "not_found"})
+		if err != nil || !slices.Equal(got, want) {
+			t.Fatalf("来源用户不匹配: %v %v", got, err)
+		}
+	}
+	check(channel, nil)
+	owner, err := store.CreateBusinessIdentity(ctx, InsertIdentityParams{UUID: uuid.NewV4().String(), ExternalID: "idn_user", OrganizationUUID: scope.OrganizationUUID, WorkspaceUUID: scope.WorkspaceUUID, Namespace: "feishu:app", ExternalSubjectID: "ou_user", DisplayName: "ou_user", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bindSessionIdentityTx(ctx, store.mapperDB, InsertSessionIdentityParams{
+		UUID: uuid.NewV4().String(), OrganizationUUID: scope.OrganizationUUID, WorkspaceUUID: scope.WorkspaceUUID,
+		SessionUUID: sessionUUID, SessionExternalID: sessionID, IdentityUUID: uuid.NewV4().String(), AgentExternalID: "agent_archive_test", ScopeKind: "room", ChannelExternalID: channel.ExternalID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(channel, []ChannelSessionActor{{ActorID: "ou_user"}})
+	if err := store.ClaimPersonalIdentityByActor(ctx, scope.OrganizationUUID, scope.WorkspaceUUID, "feishu", "app", "ou_user", owner.UUID); err != nil {
+		t.Fatal(err)
+	}
+	check(channel, []ChannelSessionActor{{ActorID: "ou_user"}})
+	for _, tc := range []struct {
+		workspace, name string
+		want            bool
+	}{{uuid.NewV4().String(), "其他工作区", false}, {scope.WorkspaceUUID, "张三", true}, {scope.WorkspaceUUID, "覆盖", false}} {
+		if filled, err := store.FillPersonalIdentityName(ctx, tc.workspace, owner.UUID, "ou_user", tc.name); err != nil || filled != tc.want {
+			t.Fatalf("补齐姓名: %v %v", filled, err)
+		}
+	}
+	check(channel, []ChannelSessionActor{{ActorID: "ou_user", DisplayName: "张三"}})
+	other := channel
+	other.AppID = "other"
+	check(other, nil)
+	other = channel
+	other.ExternalID = "other"
+	check(other, nil)
+	other = channel
+	other.WorkspaceUUID = uuid.NewV4().String()
+	check(other, nil)
 }

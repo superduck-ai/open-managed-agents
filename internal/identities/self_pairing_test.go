@@ -174,7 +174,7 @@ func (s *selfPairingStore) FindScopePairing(_ context.Context, _, id string) (db
 	return db.ScopePairingRecord{}, db.ErrNotFound
 }
 func (s *selfPairingStore) CreateBusinessIdentity(_ context.Context, p db.InsertIdentityParams) (db.IdentityRecord, error) {
-	row := db.IdentityRecord{ExternalID: p.ExternalID, UUID: p.UUID, Enabled: p.Enabled}
+	row := db.IdentityRecord{ExternalID: p.ExternalID, UUID: p.UUID, Enabled: p.Enabled, DisplayName: p.DisplayName, ExternalSubjectID: p.ExternalSubjectID}
 	s.identities[p.UUID] = row
 	return row, nil
 }
@@ -211,4 +211,38 @@ func (s *selfPairingStore) IsPersonalIdentity(_ context.Context, _, identity str
 		}
 	}
 	return false, nil
+}
+
+func TestPersonalActorDisplayName(t *testing.T) {
+	store := &selfPairingStore{acceptanceStore: newAcceptanceStore(), links: map[string]string{}}
+	s := NewService(store, nil)
+	in := Ingress{OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelType: "feishu", AppID: "app", ActorID: "ou_a", DisplayName: "ou_a"}
+	name := ""
+	calls := 0
+	s.UseActorNameResolver(func(context.Context, Ingress) string {
+		calls++
+		return name
+	})
+	check := func(create bool, want string) db.IdentityRecord {
+		t.Helper()
+		row, err := s.PersonalActorIdentity(t.Context(), in, create)
+		if err != nil || row.DisplayName != want || row.ExternalSubjectID != in.ActorID {
+			t.Fatalf("个人身份姓名错误: %+v %v", row, err)
+		}
+		return row
+	}
+	first := check(true, "ou_a")
+	name = "张三"
+	check(false, "ou_a")
+	if check(true, name).UUID != first.UUID {
+		t.Fatal("补齐姓名不应新建身份")
+	}
+	check(false, name)
+	name = "新名字"
+	check(true, "张三")
+	if calls != 2 {
+		t.Fatalf("读取或已有姓名时不应再查飞书，调用 %d 次", calls)
+	}
+	in.ActorID, in.DisplayName = "ou_b", "ou_b"
+	check(true, name)
 }

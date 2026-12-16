@@ -55,6 +55,8 @@ description: "连接消息平台，选择私聊和群聊的执行身份，并通
 
 ## 飞书接入
 
+身份列表和渠道会话的「来源用户」可显示飞书姓名。已有应用需开通应用身份权限 `contact:user.basic_profile:readonly`（获取用户的基本信息）并发布生效，无需个人授权。未取得姓名时显示原始 ID。已有个人身份在下次私聊时补齐姓名，已设置的展示名保持不变。
+
 如果智能体还需要以飞书用户身份读取文档或调用其他飞书 API，请继续配置[飞书 CLI 接入](/docs/zh/feishu-cli)。渠道负责机器人的消息收发，CLI 使用单独授权的用户身份访问飞书资源。
 
 ### 扫码绑定
@@ -79,6 +81,7 @@ description: "连接消息平台，选择私聊和群聊的执行身份，并通
          "cardkit:card:read",
          "cardkit:card:write",
          "contact:contact.base:readonly",
+         "contact:user.basic_profile:readonly",
          "docs:document.comment:create",
          "docs:document.comment:delete",
          "docs:document.comment:read",

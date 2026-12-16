@@ -25,6 +25,7 @@ func registrationOptions(options *contracts.RegistrationOptions) *registration.O
 					"cardkit:card:read",
 					"cardkit:card:write",
 					"contact:contact.base:readonly",
+					"contact:user.basic_profile:readonly",
 					"docs:document.comment:create",
 					"docs:document.comment:delete",
 					"docs:document.comment:read",

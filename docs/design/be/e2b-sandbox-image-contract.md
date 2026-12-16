@@ -16,6 +16,7 @@
 - Runner 必须能创建 `/mnt/session`，并将 `/mnt/session/outputs` 软链到 `/mnt/user-data/outputs`。标准输出路径若已存在，只接受目标一致的软链或空目录；其他内容停止启动并保留数据。
 - 镜像和 Environment Manager 不能重新创建 `/root/.claude/skills` 软链，也不能依赖 `/mnt/skills` 或 `/workspace/skills` 解压目录。
 - Environment Manager 启动命令以 root 执行，并依赖 `/bin/sh`、`cat`、`mktemp`、`chmod`、`mv`、`rm`、`mkdir` 维护 apt 的代理 CA 信任；安装了 apt 的镜像须提供非空的 `/etc/ssl/certs/ca-certificates.crt`，且 `/etc/apt/apt.conf.d` 不能是软链，并由 root 所有。这些条件不满足时只记录告警，不阻塞 Manager 启动。见 [《CCRv2 MITM 证书签发设计》](./ccrv2/mitm-certificate-issuance.md#沙箱内-apt-信任)。
+- 配置 `environment_packages.apt.mirror_url` 时，Runner 在 `packages` 阶段以 root 执行改写脚本，镜像须提供 `/bin/sh`、`awk`、`mktemp`、`cp`、`cmp`、`mv`、`rm`，且 root 可写 `/etc/apt/sources.list` 与 `/etc/apt/sources.list.d/`；源文件为软链时跳过。失败只记录告警，不阻塞启动。见 [《Environment Package 安装》](./environment-package-provisioning.md#apt-源)。
 
 `rclone-filestore` 路径固定为 `/opt/rclone/rclone-filestore`，不提供 `rclone_filestore_path` 配置。镜像若缺失该文件或没有执行权限，后台命令启动失败或 ready marker 在 `20s` 内不会出现；Runner 会把 Sandbox 标记为失败并 Kill，不会启动 Environment Manager。
 

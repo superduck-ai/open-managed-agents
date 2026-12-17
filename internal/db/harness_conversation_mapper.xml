@@ -16,7 +16,7 @@
         SELECT <include refid="threadColumns"/> FROM harness_thread_hierarchy WHERE <include refid="thread"/>
     </select>
     <select id="FindWatermark" result="optional" resultType="harnessWatermarkRow">
-        SELECT h.message_count,
+        SELECT h.message_count, h.history_epoch,
                COALESCE(t.version, 0) AS state_version,
                COALESCE(s.up_to_seq, 0) AS latest_summary_seq,
                CASE WHEN s.up_to_seq IS NULL THEN '' ELSE encode(sha256(convert_to(s.summary, 'UTF8')), 'hex') END AS latest_summary_digest,
@@ -82,8 +82,15 @@
     <insert id="AppendMessages" result="rows">
         INSERT INTO harness_conversation_history
             (session_uuid, thread_uuid, turn_uuid, message_id, message_data, message_seq)
-        VALUES (#{key.Scope.SessionUUID}, #{key.UUID}, #{turnUUID}, #{messageID}, #{data,sensitive=true}, #{messageSeq})
-        ON CONFLICT (session_uuid, thread_uuid, message_id) DO NOTHING
+        SELECT #{key.Scope.SessionUUID}, #{key.UUID}, #{turnUUID}, incoming.message_id,
+               incoming.message_data, #{baseSeq} + row_number() OVER (ORDER BY incoming.ord)
+        FROM unnest(CAST(#{messageIDs} AS text[]), CAST(#{data,sensitive=true} AS text[]))
+            WITH ORDINALITY AS incoming(message_id, message_data, ord)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM harness_conversation_history prior
+            WHERE prior.session_uuid = #{key.Scope.SessionUUID} AND prior.thread_uuid = #{key.UUID}
+              AND prior.message_id = incoming.message_id
+        )
     </insert>
     <update id="UpdateMessageCount" result="exec">
         UPDATE harness_thread_hierarchy SET message_count = #{messageCount}

@@ -133,15 +133,25 @@ func (s *HarnessConversationStore) AppendMessages(ctx context.Context, threadID 
 }
 
 func appendHarnessMessages(ctx context.Context, mapper HarnessConversationMapper, key harnessThreadKey, turnUUID *string, order int64, messages []harness.MessageWithID) (int64, error) {
-	for _, message := range messages {
-		data, err := encodeHarnessMessage(message.Message)
-		if err != nil {
-			return order, err
+	for batch := range slices.Chunk(messages, 64) {
+		ids := make([]string, 0, len(batch))
+		payloads := make([]string, 0, len(batch))
+		seen := make(map[string]bool, len(batch))
+		for _, message := range batch {
+			data, err := encodeHarnessMessage(message.Message)
+			if err != nil {
+				return order, err
+			}
+			if message.ID == "" {
+				return order, errors.New("harness conversation message ID is required")
+			}
+			if !seen[message.ID] {
+				ids = append(ids, message.ID)
+				payloads = append(payloads, data)
+				seen[message.ID] = true
+			}
 		}
-		if message.ID == "" {
-			return order, errors.New("harness conversation message ID is required")
-		}
-		written, err := mapper.AppendMessages(ctx, key, turnUUID, message.ID, data, order+1)
+		written, err := mapper.AppendMessages(ctx, key, turnUUID, ids, payloads, order)
 		if err != nil {
 			return order, err
 		}

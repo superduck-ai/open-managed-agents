@@ -1,0 +1,22 @@
+module confirmedExitScenarios {
+  import confirmedExit.* from "./confirmedExit"
+  action expire = tick.then(tick).then(tick)
+  action waited = crash.then(waitChild)
+  run heartbeatIsNotDeathTest = init.then(suspect("partition")).then(attempt(false,true,true,true)).expect(not(safe))
+  run pidOnlyTest = init.then(reusedPID).then(attempt(true,false,true,true)).expect(not(safe))
+  run missingFenceTest = init.then(waited).then(expire).then(sweep).then(take)
+    .then(attempt(true,true,false,true)).expect(not(safe))
+  run startedRefundTest = init.then(start).then(waited).then(attempt(true,true,true,false)).expect(not(safe))
+  run pauseTest = init.then(suspect("paused")).then(notify).then(resume).then(start).then(oldCommit)
+    .expect(s.wakes == 0 and safe)
+  run partitionTest = init.then(suspect("partition")).then(notify).then(start).then(oldCommit)
+    .expect(s.wakes == 0 and safe)
+  run reusedTest = init.then(reusedPID).then(notify).then(start).then(oldCommit).expect(s.wakes == 0 and safe)
+  run delayedTest = init.then(crash).then(expire).then(sweep).then(take).then(waitChild).then(notify)
+    .then(finish).expect(not(s.early) and safe)
+  run fallbackTest = init.then(start).then(waited).then(notify).then(expire).then(sweep).then(take)
+    .then(finish).expect(not(s.early) and safe)
+  run lostTest = init.then(crash).then(expire).then(sweep).then(take).then(finish).expect(safe)
+  run fastTest = init.then(waited).then(notify).then(take).then(notify).then(finish)
+    .expect(s.early and s.wakes == 1 and safe)
+}

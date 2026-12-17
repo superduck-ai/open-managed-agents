@@ -503,3 +503,16 @@ func TestTokenSessionStatements(t *testing.T) {
 			wantSQLFragments: []string{"UPDATE session_threads", "UPDATE sessions", "RETURNING COALESCE(usage", "'active_seconds' AS usage"}, wantSQLAbsent: []string{"oma_session_activity_projection", "agent_snapshot"}})
 	}
 }
+
+func TestSessionMapperLockByUUID(t *testing.T) {
+	executor := newMapperTestExecutor(t, mapperTestResponse{columns: []string{"uuid"}})
+	_, found, err := NewSessionMapper(executor).LockByUUID(t.Context(), "workspace", "session")
+	if err != nil || found {
+		t.Fatalf("missing session: found=%t err=%v", found, err)
+	}
+	assertMapperTestExecution(t, executor, "SessionMapper.LockByUUID", yourbatis.StatementSelect, []any{"workspace", "session"})
+	want := "FROM sessions WHERE workspace_uuid = $1 AND uuid = $2 AND deleted_at IS NULL FOR UPDATE"
+	if got := strings.Join(strings.Fields(executor.bound.SQL), " "); !strings.HasSuffix(got, want) {
+		t.Fatalf("lock SQL = %s", got)
+	}
+}

@@ -51,11 +51,11 @@ func (b *bench) cancelClaim(ctx context.Context, t *trial, s db.Session, id stri
 func claimWindowCase(name string) bool { return name == "claim-cancel" || name == "claim-committed" }
 
 func canceledClaimRecovered(fault string, pending, failed, next probe.Event) bool {
-	if failed.PID != pending.PID || failed.Lease.Ref != pending.Lease.Ref || failed.Delivery != 1 || failed.Failure != "canceled" || next.Lease.Ref != pending.Lease.Ref || next.PID == pending.PID || next.Delivery != 2 {
+	if failed.PID != pending.PID || failed.Lease.Ref != pending.Lease.Ref || failed.Delivery != 1 || failed.Failure != "canceled" || next.Lease.Ref != pending.Lease.Ref || next.PID == pending.PID || next.Route != "global" {
 		return false
 	}
 	if fault == "claim-committed" {
-		return failed.ClaimPhase == "commit" && failed.Lease.Epoch == 1 && next.Lease.Epoch == 2
+		return next.ResumeKind == db.HarnessTurnRecovery && next.Delivery == 1 && failed.ClaimPhase == "commit" && failed.Lease.Epoch == 1 && next.Lease.Epoch == 2
 	}
-	return fault == "claim-cancel" && failed.ClaimPhase == "transaction" && failed.Lease.Epoch == 0 && next.Lease.Epoch == 1
+	return fault == "claim-cancel" && next.ResumeKind == "" && next.Delivery == 2 && failed.ClaimPhase == "transaction" && failed.Lease.Epoch == 0 && next.Lease.Epoch == 1
 }

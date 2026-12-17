@@ -21,7 +21,29 @@ type replacement struct {
 	Ready  time.Time `json:"converged_at"`
 }
 
+func (s *suite) checkLoadRounds(explicit bool) error {
+	if s.Profile != "crash" {
+		if explicit {
+			return fmt.Errorf("%s does not support --rounds", s.Profile)
+		}
+		return nil
+	}
+	if !explicit {
+		s.Rounds = 1
+	}
+	if s.Rounds < 1 || s.Rounds > math.MaxInt/crashReplacements() {
+		return errors.New("invalid crash cycle count")
+	}
+	return nil
+}
+
 func (s *suite) checkRounds(flags *flag.FlagSet, command, scenario string) error {
+	if s.Profile == localityProfile {
+		if command != "run" || scenario != "" || s.RecoveryOnly {
+			return errors.New("locality requires run without --case or --recovery-only")
+		}
+		return nil
+	}
 	explicit, rate := false, false
 	flags.Visit(func(f *flag.Flag) {
 		if f.Name == "rps" {
@@ -31,23 +53,11 @@ func (s *suite) checkRounds(flags *flag.FlagSet, command, scenario string) error
 			explicit = true
 		}
 	})
-	if s.Profile == "infra-load" || s.Profile == "crash" {
-		if command != "run" || scenario != "" || s.Rate < 1 || s.Rate > maxRate || s.Strategy != "production" || s.RecoveryOnly {
-			return fmt.Errorf("%s requires run, production strategy and --rps 1..64 without --case", s.Profile)
+	if s.Profile == "infra-load" || s.Profile == "crash" || s.Profile == apiFailoverProfile || s.Profile == oomProfile || s.Profile == netChaosProfile || rate && s.Profile == stormLoadProfile {
+		if command != "run" || scenario != "" || s.Rate < 1 || s.Rate > maxRate || !s.fixedStrategy() || s.RecoveryOnly {
+			return fmt.Errorf("%s requires run, a supported strategy and --rps 1..64 without --case", s.Profile)
 		}
-		if s.Profile == "infra-load" {
-			if explicit {
-				return errors.New("infra-load does not support --rounds")
-			}
-			return nil
-		}
-		if !explicit {
-			s.Rounds = 1
-		}
-		if s.Rounds < 1 || s.Rounds > math.MaxInt/crashReplacements() {
-			return errors.New("invalid crash cycle count")
-		}
-		return nil
+		return s.checkLoadRounds(explicit)
 	}
 	if rate && (s.Profile != "rolling" || s.Rate < 1 || s.Rate > maxRate) {
 		return fmt.Errorf("--rps requires rolling and a rate of 1 to %d", maxRate)
@@ -201,7 +211,7 @@ func (s *suite) rollingReport() string {
 		name   string
 		values []int64
 	}{
-		{"Owner SIGTERM to takeover", takeovers}, {"Worker SIGTERM to shard convergence", restarts}, {"Independent session", canaries},
+		{"Owner SIGTERM to takeover", takeovers}, {"Worker SIGTERM to worker readiness", restarts}, {"Independent session", canaries},
 	} {
 		if len(metric.values) > 0 {
 			st := summarize(metric.values)

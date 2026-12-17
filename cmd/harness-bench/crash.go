@@ -23,11 +23,15 @@ type crashStep struct {
 	Delivery, NextDelivery uint64
 	LeaseBlocks            int
 	Takeover               time.Time
+	RecoveryWake           bool
 }
 
 func verifyLeaseBlock(prev, block, next probe.Event) error {
-	if block.ReceivedAt == nil || block.ReceivedAt.Before(prev.At) || block.At.Before(*block.ReceivedAt) || block.At.After(next.At) || block.Delivery <= prev.Delivery || block.Delivery >= next.Delivery {
+	if block.ReceivedAt == nil || block.ReceivedAt.Before(prev.At) || block.At.Before(*block.ReceivedAt) || block.At.After(next.At) {
 		return errors.New("lease conflict outside takeover interval")
+	}
+	if block.Lease.Ref != prev.Lease.Ref || block.Lease.Ref != next.Lease.Ref || !redelivered(prev, block) || !(recoveryWake(prev, next) || redelivered(block, next)) {
+		return errors.New("lease conflict on unrelated delivery")
 	}
 	earliest := block.ReceivedAt.Add(time.Duration(block.RemainingMS-1) * time.Millisecond)
 	if next.At.Before(earliest) {
@@ -63,7 +67,7 @@ func crashEvidence(events, owners []probe.Event) ([]crashStep, error) {
 				if !isTakeover(prev, e) || blocked == 0 {
 					return nil, errors.New("missing lease conflict or fenced takeover")
 				}
-				steps = append(steps, crashStep{prev.PID, e.PID, prev.Lease.Epoch, e.Lease.Epoch, prev.Delivery, e.Delivery, blocked, e.At})
+				steps = append(steps, crashStep{prev.PID, e.PID, prev.Lease.Epoch, e.Lease.Epoch, prev.Delivery, e.Delivery, blocked, e.At, recoveryWake(prev, e)})
 				blocked = 0
 			}
 			claims++
@@ -152,24 +156,30 @@ func (b *bench) crashWave(ctx context.Context, t *trial, owner probe.Event, widt
 		}
 		steps[i] = replacement{Name: name, Old: state.PID}
 	}
-	if err := b.killWave(ctx, t, steps); err != nil {
+	if err := b.killAtInput(ctx, t, steps); err != nil {
 		return err
 	}
-	if err := poll(ctx, 15*time.Second, func() (bool, error) {
-		keys, err := b.kv.Keys(ctx)
-		return len(keys) == 3-width && !slices.ContainsFunc(names, func(n string) bool { return slices.Contains(keys, n) }), ignoreEmpty(err)
-	}); err != nil {
+	if err := b.membership(ctx, 3-width); err != nil {
 		return err
 	}
-	for _, name := range names {
-		if err := b.start(ctx, name); err != nil {
+	if err := b.restoreWave(ctx, steps); err != nil {
+		return err
+	}
+	t.replacements = append(t.replacements, steps...)
+	return nil
+}
+
+func (b *bench) restoreWave(ctx context.Context, steps []replacement) error {
+	for _, step := range steps {
+		if err := b.start(ctx, step.Name); err != nil {
 			return err
 		}
 	}
 	if err := b.membership(ctx, 3); err != nil {
 		return err
 	}
-	for i, name := range names {
+	for i, step := range steps {
+		name := step.Name
 		state, err := b.runtime(name)
 		if err != nil {
 			return err
@@ -180,7 +190,6 @@ func (b *bench) crashWave(ctx context.Context, t *trial, owner probe.Event, widt
 		steps[i].New = state.PID
 		steps[i].Ready = time.Now()
 	}
-	t.replacements = append(t.replacements, steps...)
 	return nil
 }
 
@@ -261,7 +270,7 @@ func (r outcome) validCrash() bool {
 	}
 	for i, c := range r.Crashes {
 		group := r.Replacements[i*width : (i+1)*width]
-		if c.Owner != group[0].Old || c.Next == c.Owner || c.LeaseBlocks < 1 || c.NextEpoch <= c.Epoch || c.NextDelivery <= c.Delivery || c.Takeover.Before(group[0].Exit) {
+		if c.Owner != group[0].Old || c.Next == c.Owner || c.LeaseBlocks < 1 || c.NextEpoch <= c.Epoch || c.NextDelivery == 0 || !c.RecoveryWake && c.NextDelivery <= c.Delivery || c.Takeover.Before(group[0].Exit) {
 			return false
 		}
 		if i > 0 {

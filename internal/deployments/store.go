@@ -24,8 +24,8 @@ type CloudHarnessSessionInitializer interface {
 }
 
 type CloudHarnessWaker interface {
-	TriggerHarnessWake()
-	TriggerHarnessTurnDispatch()
+	TriggerHarnessSessionWake(db.HarnessTurnRef)
+	TriggerHarnessSessionTurnDispatch(db.HarnessTurnRef)
 }
 
 type Store struct {
@@ -261,8 +261,13 @@ func (s *Store) activateCloudHarnessSession(ctx context.Context, session db.Sess
 		}
 	}
 	if hasInitialEvents && s.cloudHarnessWaker != nil {
-		s.cloudHarnessWaker.TriggerHarnessWake()
-		s.cloudHarnessWaker.TriggerHarnessTurnDispatch()
+		scope := db.HarnessTurnRef{
+			OrganizationUUID: session.OrganizationUUID,
+			WorkspaceUUID:    session.WorkspaceUUID,
+			SessionUUID:      session.UUID,
+		}
+		s.cloudHarnessWaker.TriggerHarnessSessionWake(scope)
+		s.cloudHarnessWaker.TriggerHarnessSessionTurnDispatch(scope)
 	}
 }
 

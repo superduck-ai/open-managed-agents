@@ -1,0 +1,22 @@
+module historyCacheScenarios {
+  import historyCache.* from "./historyCache"
+  action first = loadWith(1,true,true).then(commit(true,true))
+  action replaced = first.then(rewrite).then(restart(true))
+  run countOnlyTest = init.then(replaced).then(loadWith(1,false,true)).expect(not(safe))
+  run epochTest = init.then(replaced).then(loadWith(1,true,true)).expect(safe and s.loaded == 5)
+  run interruptedTest = init.then(first).then(loadWith(1,true,true)).then(restart(false))
+    .then(loadWith(2,true,true)).then(commit(false,false)).expect(safe and s.count == 2)
+  run staleDiskTest = init.then(first).then(loadWith(2,true,true)).then(commit(true,false))
+    .then(restart(true)).then(loadWith(1,true,true)).expect(safe and s.loaded == 2)
+  run gapTest = init.then(first).then(loadWith(2,true,true)).then(commit(true,false))
+    .then(restart(true)).then(loadWith(1,true,false)).expect(safe and s.loaded == 2)
+  action late = loadWith(1,true,true).then(commit(false,false)).then(discard)
+    .then(loadWith(1,true,true)).then(commit(false,false))
+  run lateCountOnlyTest = init.then(late).then(finishWarm(false))
+    .then(loadWith(1,true,true)).expect(not(safe))
+  run lateGuardTest = init.then(late).then(finishWarm(true))
+    .then(loadWith(1,true,true)).expect(safe and s.loaded == 5)
+  action peerReplaced = first.then(rewrite).then(loadWith(2,true,true)).then(commit(true,false))
+  run stalePrefixTest = init.then(peerReplaced).then(loadWith(1,false,true)).expect(not(safe))
+  run freshPrefixTest = init.then(peerReplaced).then(loadWith(1,true,true)).expect(safe and s.loaded == 6)
+}

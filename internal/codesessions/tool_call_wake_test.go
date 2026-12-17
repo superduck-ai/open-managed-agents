@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,6 +190,155 @@ func TestRunHarnessTurnMaintenanceWakesImmediatelyOnToolCompletionAndTurnSettlem
 	case <-time.After(200 * time.Millisecond):
 		t.Fatal("harness maintenance did not wake immediately after turn settlement")
 	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("harness maintenance did not exit after cancellation")
+	}
+}
+
+func TestOutboxGateCoalescesConcurrentTriggers(t *testing.T) {
+	var gate outboxGate
+	entered := make(chan int32, 4)
+	release := make(chan struct{})
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var runs atomic.Int32
+
+	run := func() {
+		cur := active.Add(1)
+		for {
+			prev := maxActive.Load()
+			if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		n := runs.Add(1)
+		entered <- n
+		if n == 1 {
+			<-release
+		}
+		active.Add(-1)
+	}
+
+	gate.trigger(run)
+	select {
+	case n := <-entered:
+		if n != 1 {
+			t.Fatalf("first run = %d, want 1", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first run did not start")
+	}
+
+	for range 10 {
+		gate.trigger(run)
+	}
+	close(release)
+
+	select {
+	case n := <-entered:
+		if n != 2 {
+			t.Fatalf("coalesced rerun = %d, want 2", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("pending trigger did not rerun after active scan completed")
+	}
+
+	select {
+	case n := <-entered:
+		t.Fatalf("unexpected extra run %d", n)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	if got := maxActive.Load(); got != 1 {
+		t.Fatalf("max concurrent runs = %d, want 1", got)
+	}
+	if got := runs.Load(); got != 2 {
+		t.Fatalf("total runs = %d, want 2", got)
+	}
+
+	gate.trigger(run)
+	select {
+	case n := <-entered:
+		if n != 3 {
+			t.Fatalf("subsequent run = %d, want 3", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("gate did not accept trigger after returning to idle")
+	}
+}
+
+func TestRunHarnessTurnMaintenanceSweeperNotBlockedBySlowPublication(t *testing.T) {
+	service := &Service{
+		harnessWake:     make(chan struct{}, 1),
+		harnessTurnWake: make(chan struct{}, 1),
+	}
+	handler := &Handler{service: service, logger: slog.New(slog.DiscardHandler)}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	dispatchStarted := make(chan struct{}, 1)
+	releaseDispatch := make(chan struct{})
+	var dispatchBlockOnce atomic.Bool
+	dispatchBlockOnce.Store(true)
+
+	readyCalled := make(chan struct{}, 16)
+	swept := make(chan int32, 16)
+	var sweepCount atomic.Int32
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		handler.runHarnessTurnMaintenanceLoop(ctx, 15*time.Millisecond, func(context.Context) (int, error) {
+			n := sweepCount.Add(1)
+			swept <- n
+			if n == 2 {
+				return 1, nil
+			}
+			return 0, nil
+		}, func(context.Context) error {
+			select {
+			case readyCalled <- struct{}{}:
+			default:
+			}
+			return nil
+		}, func(context.Context) error {
+			if dispatchBlockOnce.CompareAndSwap(true, false) {
+				select {
+				case dispatchStarted <- struct{}{}:
+				default:
+				}
+				<-releaseDispatch
+			}
+			return nil
+		})
+	}()
+
+	service.TriggerHarnessTurnDispatch()
+	select {
+	case <-dispatchStarted:
+	case <-time.After(time.Second):
+		t.Fatal("publication did not start")
+	}
+
+	deadline := time.After(time.Second)
+	for sweepCount.Load() < 3 {
+		select {
+		case <-swept:
+		case <-deadline:
+			t.Fatalf("sweeper blocked by slow publication: sweeps=%d", sweepCount.Load())
+		}
+	}
+
+	close(releaseDispatch)
+	select {
+	case <-readyCalled:
+	case <-time.After(time.Second):
+		t.Fatal("publishReady was not called after recovery wake")
+	}
+
 	cancel()
 	select {
 	case <-done:

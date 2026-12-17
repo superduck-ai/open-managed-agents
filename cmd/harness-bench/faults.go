@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"syscall"
 	"time"
 
@@ -23,7 +22,7 @@ func (t *trial) wait(ctx context.Context, point string, limit time.Duration) (pr
 		case <-timer.C:
 			return probe.Event{}, fmt.Errorf("missed %s", point)
 		case e := <-t.events:
-			if e.Point == point || point == "outage-completion" && outageCompletion(e) {
+			if t.settlement != nil && (point == "ack-confirmed" || point == "failed-ack") && e.Point == "direct-end" || e.Point == point || point == "outage-completion" && outageCompletion(e) {
 				return e, nil
 			}
 		}
@@ -107,7 +106,7 @@ func (t *trial) redelivery(ctx context.Context, old probe.Event, point string) (
 		if e.Lease.Ref.UUID != old.Lease.Ref.UUID {
 			continue
 		}
-		if e.PID == old.PID || e.Delivery <= old.Delivery || point == "claim" && !isTakeover(old, e) {
+		if e.PID == old.PID || !nextDelivery(old, e) || point == "claim" && !isTakeover(old, e) {
 			return e, errors.New("invalid takeover evidence")
 		}
 		if point == "claim" {
@@ -153,11 +152,6 @@ func (b *bench) pause(ctx context.Context, t *trial, p *process, claim probe.Eve
 	if err != nil {
 		return zero, err
 	}
-	keys, err := b.kv.Keys(ctx)
-	if err != nil || len(keys) != 2 || slices.Contains(keys, p.name) {
-		return zero, errors.Join(err, errors.New("shard handoff not confirmed"))
-	}
-	b.sim.log.add("faults", t.ID, keys)
 	b.sim.log.add("faults", t.ID, busy)
 	if t.Fault == "after-lease" {
 		next, err := t.redelivery(ctx, claim, "claim")

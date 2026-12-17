@@ -5,6 +5,8 @@ import (
 	"encoding/json/v2"
 	"math/big"
 	"reflect"
+	"slices"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/yourbatis"
@@ -50,24 +52,76 @@ func (d *DB) ObserveHarnessLLM(ctx context.Context, a HarnessLLMAttempt, e Harne
 		return err
 	}
 	return d.mapperDB.Transaction(ctx, func(tx yourbatis.Executor) error {
-		m := NewHarnessLLMMapper(tx)
-		row, found, err := m.LockAttempt(ctx, a)
+		return observeLockedAttempt(ctx, NewHarnessLLMMapper(tx), a, e)
+	})
+}
+
+type HarnessLedgerReplay struct {
+	Attempt  HarnessLLMAttempt
+	Evidence HarnessLLMEvidence
+}
+
+func (d *DB) waitForLedgerReplay(ctx context.Context, lease HarnessTurnLease) error {
+	a := lease.LedgerReplay.Attempt
+	if !a.Recoverable || a.UUID != lease.LedgerAttemptUUID || a.Epoch != lease.Epoch || a.Ref.normalized() != lease.Ref {
+		return nil
+	}
+	m := NewHarnessLLMMapper(d.mapperDB)
+	delay := 5 * time.Millisecond
+	until := time.Now().Add(2 * time.Second)
+	for time.Now().Before(until) {
+		busy, err := m.ReplayBusy(ctx, a)
+		if err != nil || !busy {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(min(delay, time.Until(until))):
+			delay = min(delay*2, 100*time.Millisecond)
+		}
+	}
+	return ctx.Err()
+}
+
+func replayHarnessLedger(ctx context.Context, tx yourbatis.Executor, lease HarnessTurnLease, events []SessionEvent) error {
+	replay := lease.LedgerReplay
+	a := replay.Attempt
+	if !a.Recoverable || a.Ref.normalized() != lease.Ref.normalized() || a.Epoch != lease.Epoch || a.UUID == "" || a.OperationUUID == "" || !slices.ContainsFunc(events, func(e SessionEvent) bool { return e.EventType == "span.model_request_end" }) {
+		return ErrInvalidState
+	}
+	m := NewHarnessLLMMapper(tx)
+	if lease.LedgerAttemptUUID == "" {
+		price, err := json.Marshal(a.Price)
 		if err != nil {
 			return err
 		}
-		if !found {
-			return ErrInvalidState
-		}
-		settlement, err := tokenEvidence(row, e)
-		if err != nil || row.State == "settled" {
+		if _, err = m.Arm(ctx, a, price); err != nil {
 			return err
 		}
-		n, err := m.Observe(ctx, a, settlement)
-		if err == nil && n != 1 {
-			return ErrInvalidState
-		}
+	} else if a.UUID != lease.LedgerAttemptUUID {
+		return ErrInvalidState
+	}
+	return observeLockedAttempt(ctx, m, a, replay.Evidence)
+}
+
+func observeLockedAttempt(ctx context.Context, m HarnessLLMMapper, a HarnessLLMAttempt, e HarnessLLMEvidence) error {
+	row, found, err := m.LockAttempt(ctx, a)
+	if err != nil {
 		return err
-	})
+	}
+	if !found {
+		return ErrInvalidState
+	}
+	settlement, err := tokenEvidence(row, e)
+	if err != nil || row.State == "settled" {
+		return err
+	}
+	n, err := m.Observe(ctx, a, settlement)
+	if err == nil && n != 1 {
+		return ErrInvalidState
+	}
+	return err
 }
 
 func tokenEvidence(row tokenAttemptRow, e HarnessLLMEvidence) (tokenSettlement, error) {

@@ -23,6 +23,9 @@ type trafficWindow struct {
 }
 
 type trafficReport struct {
+	VerifiedGaps           int
+	PGConfirmed            int
+	RecoveredWriters       int
 	Handoffs               int
 	Rate, PeakConcurrent   int
 	Windows                []trafficWindow
@@ -104,12 +107,21 @@ func (l *trafficRun) summarize(s *suite, start, rolling, recovery, end time.Time
 	r := &trafficReport{Rate: s.Rate, PeakConcurrent: peakConcurrent(l.rows)}
 	for _, a := range l.rows {
 		r.Handoffs += a.Handoffs
+		if a.Writer != nil {
+			r.PGConfirmed++
+			if a.Writer.Recovered {
+				r.RecoveredWriters++
+			}
+		}
 	}
 	boundaries := []time.Time{start, rolling, recovery, end}
 	for i, name := range []string{"before", "rolling", "after"} {
 		r.Windows = append(r.Windows, windowStats(name, boundaries[i], boundaries[i+1], l.rows, l.queues))
 	}
 	for _, result := range s.Results {
+		if result.Withheld != "" && verifiedGap(result, l.rows) {
+			r.VerifiedGaps++
+		}
 		for _, step := range result.Replacements {
 			n := 0
 			for _, a := range l.rows {
@@ -125,7 +137,13 @@ func (l *trafficRun) summarize(s *suite, start, rolling, recovery, end time.Time
 
 func (s *suite) checkLoad() error {
 	if s.Profile == "crash" {
-		return s.Traffic.validateCount(crashReplacements() * s.Rounds)
+		if err := s.Traffic.validateCount(crashReplacements() * s.Rounds); err != nil {
+			return err
+		}
+		if s.Traffic.VerifiedGaps != s.Rounds {
+			return errors.New("missing confirmed commit gap")
+		}
+		return nil
 	}
 	return s.Traffic.validate(s.Rounds)
 }
@@ -147,6 +165,9 @@ func (r *trafficReport) validateCount(count int) error {
 func (r *trafficReport) markdown() string {
 	var out strings.Builder
 	fmt.Fprintf(&out, "\n### Concurrent sessions · %d/s · peak %d in flight\n\n", r.Rate, r.PeakConcurrent)
+	if r.PGConfirmed > 0 {
+		fmt.Fprintf(&out, "PG epoch matched: %d, including %d without commit notification.\n\n", r.PGConfirmed, r.RecoveredWriters)
+	}
 	covered := 0
 	for _, n := range r.ReceiptsPerReplacement {
 		if n > 0 {

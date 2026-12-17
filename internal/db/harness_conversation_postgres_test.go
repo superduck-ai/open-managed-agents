@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -13,6 +14,41 @@ import (
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/yourbatis"
 )
+
+func TestHarnessConversationBatchPostgres(t *testing.T) {
+	ctx, _, database := newCodeSessionClaimTestStore(t)
+	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: uuid.NewString()}
+	store := database.HarnessConversation(HarnessTurnLease{Ref: ref})
+	root := harness.ThreadID(ref.SessionUUID)
+	var batch []harness.MessageWithID
+	var want []harness.Message
+	for range 67 {
+		id := uuid.NewString()
+		msg := harness.UserMessage{Text: id + "\x00\"\\,"}
+		batch = append(batch, harness.MessageWithID{ID: id, Message: msg})
+		want = append(want, msg)
+	}
+	invalid := append(slices.Clone(batch), harness.MessageWithID{Message: want[0]})
+	if err := store.AppendMessages(ctx, root, invalid); err == nil {
+		t.Fatal("accepted empty ID in last batch")
+	}
+	if found, err := store.HasMessageID(ctx, root, batch[0].ID); err != nil || found {
+		t.Fatalf("rolled back first batch = %t, %v", found, err)
+	}
+	if err := store.AppendMessages(ctx, root, batch[:1]); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := harness.MessageWithID{ID: batch[1].ID, Message: want[2]}
+	batch = slices.Insert(batch, 2, duplicate)
+	batch = slices.Insert(batch, 65, duplicate)
+	if err := store.AppendMessages(ctx, root, batch); err != nil {
+		t.Fatal(err)
+	}
+	history, err := store.LoadHistoryUpTo(ctx, root, nil, new(int64(len(want))))
+	if err != nil || !reflect.DeepEqual(history, want) {
+		t.Fatalf("ordered history with duplicates has %d of %d messages, %v", len(history), len(want), err)
+	}
+}
 
 func TestHarnessConversationStorePostgres(t *testing.T) {
 	ctx, sqlDB, database := newCodeSessionClaimTestStore(t)
@@ -344,4 +380,35 @@ func TestHarnessConversationThreadAndSummaryMigrationPostgres(t *testing.T) {
 	if err != nil || !threadRestored || !summaryRestored {
 		t.Fatalf("thread and summary after rollback = %v, %v, %v", threadRestored, summaryRestored, err)
 	}
+}
+
+func TestHarnessHistoryEpochRewritePostgres(t *testing.T) {
+	ctx, pg, database := newCodeSessionClaimTestStore(t)
+	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: uuid.NewString()}
+	store := database.HarnessConversation(HarnessTurnLease{Ref: ref})
+	thread := harness.ThreadID(ref.SessionUUID)
+	appendText := func(text string) {
+		t.Helper()
+		if err := store.AppendMessages(ctx, thread, []harness.MessageWithID{{ID: text, Message: harness.UserMessage{Text: text}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(epoch uint64, count int64) {
+		t.Helper()
+		wm, err := store.LoadWatermark(ctx, thread)
+		if err != nil || wm.HistoryEpoch != epoch || wm.MessageCount != count {
+			t.Fatalf("watermark %+v, %v", wm, err)
+		}
+	}
+	appendText("old")
+	appendText("tail")
+	check(1, 2)
+	data, err := EncodeHarnessConversationMessage(harness.UserMessage{Text: "replacement"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	execClaimTest(t, ctx, pg, `UPDATE harness_conversation_history SET message_data=$2 WHERE session_uuid=$1 AND message_seq=1`, ref.SessionUUID, data)
+	check(2, 2)
+	appendText("extra")
+	check(2, 3)
 }

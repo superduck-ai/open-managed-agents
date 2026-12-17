@@ -210,3 +210,33 @@ func TestTieredCacheExactHitDeltaCompactionAndL2Hydration(t *testing.T) {
 		t.Fatalf("same-seq summary digest refresh = (%+v, %v)", revised.Messages, err)
 	}
 }
+
+func TestRestartAfterHistoryRewrite(t *testing.T) {
+	root := t.TempDir()
+	openCache := func() *tiered.Cache {
+		disk, err := jsonl.New(jsonl.Options{Root: root})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tiered.New(tiered.Options{Local: disk})
+	}
+	first := openCache()
+	old := &fakeRemoteSource{}
+	old.appendMsg("old", harness.UserMessage{Text: "old"})
+	if _, err := first.Load(t.Context(), old, "s", "s", old.watermark()); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	remote := &fakeRemoteSource{}
+	remote.appendMsg("new", harness.UserMessage{Text: "new"})
+	wm := remote.watermark()
+	wm.HistoryEpoch = 1
+	restarted := openCache()
+	defer func() { _ = restarted.Close() }()
+	got, err := restarted.Load(t.Context(), remote, "s", "s", wm)
+	if err != nil || len(got.Messages) != 1 || !reflect.DeepEqual(got.Messages[0], harness.UserMessage{Text: "new"}) || remote.rangeCalls != 1 {
+		t.Fatalf("replaced history %+v, reads %d, err %v", got.Messages, remote.rangeCalls, err)
+	}
+}

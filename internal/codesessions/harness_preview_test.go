@@ -196,3 +196,60 @@ func TestHarnessRetryBlockedClosesOriginalSpan(t *testing.T) {
 		t.Fatalf("end=%+v err=%v", end, err)
 	}
 }
+
+func TestHarnessModelStartOwner(t *testing.T) {
+	for _, tc := range []struct{ thread, owner string }{
+		{"child", "sthr_child"},
+		{"session", ""},
+		{"", ""},
+	} {
+		sink := &recordingHarnessModelSink{}
+		s := &Service{sink: sink}
+		req := &ModelRequest{ThreadID: "sthr_child", harnessLease: &db.HarnessTurnLease{Ref: db.HarnessTurnRef{SessionUUID: "session", ThreadUUID: tc.thread}}}
+		if tc.thread != "child" {
+			req.ThreadID = "sthr_primary"
+		}
+		for _, kind := range []string{"span.model_request_start", "span.model_request_end"} {
+			if err := s.publishModelRequestEvent(t.Context(), req, modelRequestEvent{Type: kind}, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			var event modelRequestEvent
+			if err := json.Unmarshal(sink.events[len(sink.events)-1][0], &event); err != nil {
+				t.Fatal(err)
+			}
+			want := tc.owner
+			if kind == "span.model_request_end" {
+				want = req.ThreadID
+			}
+			if event.OwnerThreadID != want {
+				t.Fatalf("%s thread %q owner %q, want %q", kind, tc.thread, event.OwnerThreadID, want)
+			}
+		}
+	}
+}
+
+func TestHarnessDrainDistinguishesCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		cause error
+		want  db.HarnessModelPhase
+	}{
+		{context.Canceled, db.HarnessModelError},
+		{context.DeadlineExceeded, db.HarnessModelError},
+		{ErrHarnessDrainTimeout, db.HarnessModelDrained},
+	} {
+		service := newTestService(t, nil)
+		sink := &recordingHarnessModelSink{}
+		service.SetPublicEventSink(sink)
+		request := previewTestRequest()
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(tc.cause)
+		service.AbortHarnessModelStream(ctx, request, HarnessModelFacts{Usage: ModelRequestUsage{InputTokens: new(int64(17))}})
+		if !slices.Equal(sink.phases, []db.HarnessModelPhase{tc.want}) || len(sink.events[0]) != 1 {
+			t.Fatalf("cause=%v phases=%v", tc.cause, sink.phases)
+		}
+		var end modelRequestEvent
+		if err := json.Unmarshal(sink.events[0][0], &end); err != nil || end.StartID != request.StartID || end.Error == nil || end.Error.Type != "incomplete_response" || end.Usage == nil || end.Usage.InputTokens == nil || *end.Usage.InputTokens != 17 {
+			t.Fatalf("aborted request lost facts: %+v err=%v", end, err)
+		}
+	}
+}

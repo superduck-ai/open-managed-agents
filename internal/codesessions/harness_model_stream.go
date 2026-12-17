@@ -108,6 +108,7 @@ func (s *Service) ApplyHarnessModelFrame(ctx context.Context, request *ModelRequ
 }
 
 func (s *Service) AbortHarnessModelStream(ctx context.Context, request *ModelRequest, facts HarnessModelFacts) {
+	request.harnessDrained = errors.Is(context.Cause(ctx), ErrHarnessDrainTimeout)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if facts.EndedAt.IsZero() {

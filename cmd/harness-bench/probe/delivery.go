@@ -58,6 +58,17 @@ func Fetched(msg jetstream.Msg, turn string, start, received time.Time) jetstrea
 }
 
 func Trace(msg jetstream.Msg, stage string, err error) {
+	if m, ok := msg.(*stormMessage); ok {
+		switch stage {
+		case "reserved":
+			m.times.Reserved = time.Now()
+		case "claim_start":
+			m.times.ClaimStart = time.Now()
+		case "claim_end":
+			m.times.ClaimEnd = time.Now()
+		}
+		msg = m.Msg
+	}
 	if m, ok := msg.(*deliveryTrace); ok {
 		m.write(stage, time.Now(), err, 0)
 	}

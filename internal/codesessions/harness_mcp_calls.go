@@ -156,8 +156,13 @@ func (h *Handler) maintainHarnessMCPToolCalls(ctx context.Context) error {
 	} else {
 		for _, call := range expired {
 			if h.service != nil && h.service.harnessToolEventPublisher != nil {
-				if pubErr := h.service.harnessToolEventPublisher(ctx, db.ResolveHarnessMCPToolEvent(call)); pubErr != nil {
-					h.service.TriggerHarnessWake()
+				event := db.ResolveHarnessMCPToolEvent(call)
+				if pubErr := h.service.harnessToolEventPublisher(ctx, event); pubErr != nil {
+					h.service.TriggerHarnessSessionWake(db.HarnessTurnRef{
+						OrganizationUUID: event.OrganizationUUID,
+						WorkspaceUUID:    event.WorkspaceUUID,
+						SessionUUID:      event.SessionUUID,
+					})
 				}
 			}
 		}

@@ -83,7 +83,11 @@ func TestHarnessCanceledTransactionReleasesLockPostgres(t *testing.T) {
 	if err := store.ReleaseHarnessTurn(settle, claim.Lease); err != nil {
 		t.Fatalf("release blocked behind canceled transaction: %v", err)
 	}
-	next, err := worker.ClaimHarnessTurn(settle, ref, HarnessTurnDelivery{}, "new-owner", time.Now().Add(time.Minute))
+	delivery, err := recoveryTestDelivery(settle, store, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := worker.ClaimHarnessTurn(settle, ref, delivery, "new-owner", time.Now().Add(time.Minute))
 	if err != nil || next.Lease.Epoch <= claim.Lease.Epoch {
 		t.Fatalf("takeover epoch %d after %d: %v", next.Lease.Epoch, claim.Lease.Epoch, err)
 	}

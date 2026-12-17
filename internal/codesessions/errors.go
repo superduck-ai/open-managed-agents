@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
+var ErrHarnessDrainTimeout = errors.New("harness worker drain timeout")
 var errMessageImageRejected = errors.New("message image source rejected")
 var errNativeTrajectoryPayload = errors.New("invalid DSH event envelope")
 

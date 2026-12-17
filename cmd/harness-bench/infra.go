@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +15,10 @@ import (
 var infraCases = []string{"pg-restart", "nats-election", "redis-unavailable"}
 
 type infraProof struct {
+	Quorum                           *quorumProof     `json:",omitempty"`
+	StreamFull                       *streamFullProof `json:",omitempty"`
+	PGFailover                       *pgFailoverProof `json:",omitempty"`
+	Combined                         *combinedProof   `json:",omitempty"`
 	Elected                          time.Time
 	OldLeader, NewLeader             string
 	BeforePG, AfterPG                int
@@ -25,7 +30,7 @@ type infraProof struct {
 }
 
 func (b *bench) restartService(ctx context.Context, t *trial) error {
-	const boot = "SELECT (EXTRACT(EPOCH FROM pg_postmaster_start_time())*1000)::bigint"
+
 	p := t.infra
 	name, port := "postgres", "5432"
 	var err error
@@ -99,6 +104,12 @@ func (b *bench) startService(ctx context.Context, name, port string) error {
 	if err != nil || !strings.HasPrefix(target, "127.0.0.1:") {
 		return errors.Join(err, errors.New("missing local service port"))
 	}
+	if name == "redis" && (b.strategy == combinedStrategy || b.strategy == redisOutage || redisCrashFault(b.strategy)) {
+		size, e := b.compose(ctx, "exec", "-T", "redis", "redis-cli", "DBSIZE")
+		if e != nil || size != "0" {
+			return errors.Join(e, fmt.Errorf("expected empty Redis before reconnect, got %q", size))
+		}
+	}
 	link := b.services[name]
 	link.mu.Lock()
 	link.target = target
@@ -137,7 +148,7 @@ func (t *trial) verifyWriter(first probe.Event) error {
 				p.Conflicts++
 			}
 			blocks = nil
-			if p.Commits > 0 || p.Claims > 0 && (e.Delivery <= last.Delivery || e.Lease.Epoch <= last.Lease.Epoch) {
+			if p.Commits > 0 || p.Claims > 0 && (!nextDelivery(last, e) || e.Lease.Epoch <= last.Lease.Epoch) {
 				return errors.New("invalid infrastructure reclaim")
 			}
 			last = e
@@ -166,13 +177,26 @@ func (p *infraProof) valid(fault string) bool {
 	if p.Down.IsZero() || p.RestartRequested.Sub(p.Down) < 6*time.Second || p.Restored.Before(p.RestartRequested) {
 		return false
 	}
-	if fault == "nats-kill" {
+	return p.validOutageFault(fault)
+}
+
+func (p *infraProof) validOutageFault(fault string) bool {
+	switch {
+	case fault == quorumFault:
+		return p.validQuorum()
+	case fault == streamFullFault:
+		return p.validStreamFull()
+	case fault == pgFailoverFault:
+		return p.validPGFailover()
+	case slices.Contains(combinedCases, fault):
+		return p.validCombined(fault)
+	case fault == "nats-kill":
 		return p.OldLeader != "" && p.NewLeader != "" && p.OldLeader != p.NewLeader && p.DuringOutage && p.Elected.After(p.Down) && p.Elected.Before(p.RestartRequested)
-	}
-	if fault == "pg-restart" {
+	case fault == "pg-restart":
 		return p.Claims == 2 && p.FinalEpoch > p.FirstEpoch && p.BeforePG > 0 && p.AfterPG > p.BeforePG && p.Completed.After(p.RestartRequested)
+	default:
+		return fault == "redis-unavailable" && p.DuringOutage && p.Completed.After(p.Down) && p.Completed.Before(p.RestartRequested)
 	}
-	return fault == "redis-unavailable" && p.DuringOutage && p.Completed.After(p.Down) && p.Completed.Before(p.RestartRequested)
 }
 
 func (s *suite) checkInfra() error {

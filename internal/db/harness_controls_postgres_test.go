@@ -137,9 +137,18 @@ func TestHarnessChoiceWaitAndResumePostgres(t *testing.T) {
 	if result, ok := history[2].(harness.ToolResult); !ok || result.Failed || result.CallID != "toolu_pick" {
 		t.Fatalf("unexpected conversation result: %+v", history[2])
 	}
-	continued, found, err := store.HarnessResumeWork(ctx, answerRef, HarnessChoiceResponse)
-	if err != nil || !found || continued.Ref != ref || continued.Kind != HarnessToolTask || continued.UUID == answer.UUID {
-		t.Fatalf("redelivery after the next model committed: %+v, %t, %v", continued, found, err)
+	if _, found, err := store.HarnessResumeWork(ctx, answerRef, HarnessChoiceResponse); err != nil || found {
+		t.Fatalf("stale answer resolved after the next model committed: %t, %v", found, err)
+	}
+	task, phase, err := store.HarnessTurnTask(ctx, ref)
+	if err != nil || phase != "pending" || task.Ref != ref || task.Kind != HarnessToolTask || task.UUID == "" || task.UUID == answer.UUID || task.InputUUID == "" || task.InputUUID == answer.UUID {
+		t.Fatalf("next tool task: %+v, %s, %v", task, phase, err)
+	}
+	wake := ref
+	wake.UUID = task.InputUUID
+	continued, found, err := store.HarnessResumeWork(ctx, wake, HarnessTurnRecovery)
+	if err != nil || !found || continued != task {
+		t.Fatalf("recovery after the next model committed: %+v, %t, %v", continued, found, err)
 	}
 }
 
@@ -503,4 +512,44 @@ func TestHarnessSubagentApprovalCrossPostAndResumePostgres(t *testing.T) {
 	if err != nil || tool.CallID != string(bashCall.ID) || tool.Decision != "allow" {
 		t.Fatalf("approved child tool = %+v, %v", tool, err)
 	}
+}
+
+func TestHarnessDrainsPreserveModelFailuresPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	ref := claim.Lease.Ref
+	mapper := NewCloudHarnessMapper(store.mapperDB)
+	failures := 0
+	for i, phase := range []HarnessModelPhase{HarnessModelError, HarnessModelDrained, HarnessModelError, HarnessModelDrained, HarnessModelDrained, HarnessModelDrained, HarnessModelError} {
+		if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, phase, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		if phase == HarnessModelError {
+			failures++
+		}
+		row, found, err := mapper.Find(ctx, ref.normalized())
+		if err != nil || !found || row.Attempts != failures {
+			t.Fatalf("step %d attempts=%d want=%d found=%t err=%v", i, row.Attempts, failures, found, err)
+		}
+		if failures == HarnessModelAttempts {
+			if row.State != "failed" {
+				t.Fatalf("expected exhaustion, got %s", row.State)
+			}
+			return
+		}
+		if row.State != "pending" {
+			t.Fatalf("step %d state=%s", i, row.State)
+		}
+		old := claim
+		claim, err = store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "next-hash", time.Now().Add(time.Minute))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = store.RecordHarnessModelEvents(ctx, old.Lease, old.CodeSession, HarnessModelDrained, nil, nil); !errors.Is(err, ErrWorkerEpochMismatch) {
+			t.Fatalf("stale drain accepted: %v", err)
+		}
+	}
+	t.Fatal("real model failures did not exhaust retries")
 }

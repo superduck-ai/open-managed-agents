@@ -24,7 +24,8 @@ import (
 
 // ModelRequest owns one proxy attempt. Each worker retry gets a new span.
 type ModelRequest struct {
-	LedgerAttemptUUID    string `json:"-"`
+	LedgerReplay         *db.HarnessLedgerReplay `json:"-"`
+	LedgerAttemptUUID    string                  `json:"-"`
 	frozenPrice          *billing.ModelPrice
 	calculator           *billing.Calculator
 	SuppressPublicOutput bool
@@ -38,6 +39,7 @@ type ModelRequest struct {
 	harnessPreview       harnessModelPreview
 	harnessCompaction    bool
 	harnessRetryBlocked  bool
+	harnessDrained       bool
 	ResponseCost         *billing.ResponseCostRule
 }
 
@@ -672,6 +674,9 @@ func modelRequestPublicTools(result ModelRequestResult) []ModelRequestToolUse {
 
 func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRequest, event modelRequestEvent, preceding []json.RawMessage, completion *db.HarnessModelCompletion) error {
 	event.OwnerThreadID, event.Model = request.ThreadID, request.Model
+	if lease := request.harnessLease; lease != nil && event.Type == "span.model_request_start" && lease.Ref.EffectiveThreadUUID() == lease.Ref.SessionUUID {
+		event.OwnerThreadID = ""
+	}
 	event.RequestID = request.StartID
 	payload, err := jsonv2.Marshal(event)
 	if err != nil {
@@ -689,6 +694,8 @@ func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRe
 				phase = db.HarnessModelError
 				if request.harnessRetryBlocked {
 					phase = db.HarnessModelRetryBlocked
+				} else if request.harnessDrained {
+					phase = db.HarnessModelDrained
 				} else if completion != nil {
 					if completion.DeferredRetry != nil {
 						phase = db.HarnessModelDeferRetry
@@ -701,6 +708,7 @@ func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRe
 		lease := *request.harnessLease
 		if event.Type == "span.model_request_end" {
 			lease.LedgerAttemptUUID = request.LedgerAttemptUUID
+			lease.LedgerReplay = request.LedgerReplay
 		}
 		return sink.PublishHarnessModelEvents(ctx, request.codeSession, lease, phase, append(preceding, payload), completion)
 	}
@@ -713,14 +721,14 @@ type harnessModelEventSink interface {
 
 func (s *Service) modelRequestThread(ctx context.Context, codeSession db.CodeSession, agentID string) (string, error) {
 	if agentID == "" {
-		primary, found, err := s.db.GetPrimarySessionThread(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
+		primary, found, err := s.db.GetPrimarySessionThreadExternalID(ctx, codeSession.WorkspaceUUID, codeSession.SessionExternalID)
 		if err != nil {
 			return "", err
 		}
 		if !found {
 			return "", db.ErrNotFound
 		}
-		return primary.ExternalID, nil
+		return primary, nil
 	}
 	// CCR task_started and HTTP requests travel independently. Wait before dispatch,
 	// so a delayed task mapping never sends a child request into the primary lane.

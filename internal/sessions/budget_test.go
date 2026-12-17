@@ -83,8 +83,8 @@ func TestSessionUsageJSON(t *testing.T) {
 		t.Fatalf("usage json invalid: %v", err)
 	}
 	listCost, ok := parsed["list_cost"].(map[string]any)
-	if !ok || listCost["amount"] != "25.000000" || listCost["currency"] != "USD" {
-		t.Fatalf("list_cost = %v, want amount 25.000000 USD", parsed["list_cost"])
+	if !ok || listCost["amount"] != "2500" || listCost["currency"] != "USD" {
+		t.Fatalf("list_cost = %v, want amount 2500 USD", parsed["list_cost"])
 	}
 	budget, ok := parsed["budget"].(map[string]any)
 	if !ok || budget["type"] != "limit" {
@@ -100,7 +100,7 @@ func TestSessionUsageJSON(t *testing.T) {
 	if !has || budgetValue != nil {
 		t.Fatalf("budget = %v (present=%v), want explicit null without a configured budget", budgetValue, has)
 	}
-	if parsedNoBudget["list_cost"].(map[string]any)["amount"] != "25.000000" || parsedNoBudget["model_cost_usd"] != "0.000000" || parsedNoBudget["tool_cost_usd"] != "0.000000" {
+	if parsedNoBudget["list_cost"].(map[string]any)["amount"] != "2500" || parsedNoBudget["model_cost_usd"] != "0.000000" || parsedNoBudget["tool_cost_usd"] != "0.000000" {
 		t.Fatalf("cost fields = list %v model %v tool %v", parsedNoBudget["list_cost"], parsedNoBudget["model_cost_usd"], parsedNoBudget["tool_cost_usd"])
 	}
 
@@ -114,8 +114,29 @@ func TestSessionUsageJSON(t *testing.T) {
 	if parsedRuntime["runtime_cost_usd"] != "0.025451" {
 		t.Fatalf("runtime_cost_usd = %v", parsedRuntime["runtime_cost_usd"])
 	}
-	if parsedRuntime["list_cost"].(map[string]any)["amount"] != "25.000000" {
-		t.Fatalf("list_cost.amount = %v, want 25.000000", parsedRuntime["list_cost"])
+	if parsedRuntime["list_cost"].(map[string]any)["amount"] != "2500" {
+		t.Fatalf("list_cost.amount = %v, want 2500", parsedRuntime["list_cost"])
+	}
+
+	for _, tc := range []struct {
+		usd  string
+		want string
+	}{
+		{usd: "", want: "0"},
+		{usd: "0.000000", want: "0"},
+		{usd: "0.004999", want: "0"},
+		{usd: "0.005000", want: "1"},
+		{usd: "0.014999", want: "1"},
+		{usd: "0.015000", want: "2"},
+		{usd: "1.870000", want: "187"},
+	} {
+		var out map[string]any
+		if err := json.Unmarshal(sessionUsageJSON(db.SessionUsageTotals{ListCostUSD: tc.usd}, nil), &out); err != nil {
+			t.Fatalf("usd %q unmarshal: %v", tc.usd, err)
+		}
+		if got := out["list_cost"].(map[string]any)["amount"]; got != tc.want {
+			t.Fatalf("usd %q list_cost.amount = %v, want %s", tc.usd, got, tc.want)
+		}
 	}
 }
 

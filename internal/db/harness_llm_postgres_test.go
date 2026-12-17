@@ -3,6 +3,7 @@
 package db
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
+	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -388,5 +390,59 @@ func TestHarnessSettlementLockPostgres(t *testing.T) {
 	totals, err = store.SumSessionUsageTotals(ctx, ref.WorkspaceUUID, harnessControlSessionID)
 	if err != nil || totals.InputTokens != 2000 || totals.ModelCostUSD != "0.020000" {
 		t.Fatalf("overflow totals=%+v err=%v", totals, err)
+	}
+}
+
+func TestHarnessCancelledModelEndImmutableOnRecoveryPostgres(t *testing.T) {
+	ctx, database, store, c := newHarnessControlTurn(t)
+	ref := c.Lease.Ref
+	ref.ThreadUUID = ref.EffectiveThreadUUID()
+	startID := maevents.HarnessModelRequestID(c.CodeSession.ExternalID, ref.UUID, c.Lease.Epoch)
+	now := time.Now().UTC()
+	startEvent := SessionEvent{
+		UUID: uuid.NewString(), ExternalID: startID, EventType: "span.model_request_start",
+		Payload:   []byte(fmt.Sprintf(`{"id":%q,"type":"span.model_request_start","model":"priced"}`, startID)),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelStart, []SessionEvent{startEvent}, nil); err != nil {
+		t.Fatal(err)
+	}
+	attempt := HarnessLLMAttempt{
+		UUID: uuid.NewString(), OperationUUID: uuid.NewString(), Ref: ref, Epoch: c.Lease.Epoch,
+		StartID: startID, Model: "priced", Recoverable: true,
+		Price: &billing.ModelPrice{Rates: &billing.Rates{Input: new("10"), Output: new("20")}},
+	}
+	if err := store.ArmHarnessLLM(ctx, attempt); err != nil {
+		t.Fatal(err)
+	}
+	interrupt := newHarnessInterruptTestEvent(nil)
+	if _, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{interrupt}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	cancelledID := startID + "_end"
+	var beforePayload []byte
+	if err := database.QueryRowContext(ctx, `SELECT payload FROM session_events WHERE workspace_uuid=$1 AND external_id=$2`, ref.WorkspaceUUID, cancelledID).Scan(&beforePayload); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ObserveHarnessLLM(ctx, attempt, HarnessLLMEvidence{
+		Interrupted: true,
+		Usage:       billing.Usage{InputTokens: new(int64(384)), OutputTokens: new(int64(167))},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := store.RecoverHarnessUsage(ctx, 4); err != nil || result.Settled != 1 {
+		t.Fatalf("RecoverHarnessUsage = %+v, err=%v", result, err)
+	}
+	var afterPayload []byte
+	if err := database.QueryRowContext(ctx, `SELECT payload FROM session_events WHERE workspace_uuid=$1 AND external_id=$2`, ref.WorkspaceUUID, cancelledID).Scan(&afterPayload); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforePayload, afterPayload) {
+		t.Fatalf("cancelled span.model_request_end mutated: before=%s after=%s", beforePayload, afterPayload)
+	}
+	wantRecoveredID := maevents.StablePublicEventID(attempt.UUID, "usage") + "_end"
+	var boundID string
+	if err := database.QueryRowContext(ctx, `SELECT COALESCE(settlement_event_id,'') FROM harness_llm_attempts WHERE uuid=$1`, attempt.UUID).Scan(&boundID); err != nil || boundID != wantRecoveredID {
+		t.Fatalf("settlement_event_id = %q, want %q, err=%v", boundID, wantRecoveredID, err)
 	}
 }

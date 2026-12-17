@@ -16,22 +16,18 @@ import (
 )
 
 func (w *Worker) primaryThreadExternalID(ctx context.Context, session db.Session) string {
-	if session.UUID == "" || w.database == nil {
+	if session.UUID == "" {
 		return ""
 	}
-	if w.primaryThreads != nil {
-		if cached, ok := w.primaryThreads.Load(session.UUID); ok {
-			if id, valid := cached.(string); valid {
-				return id
-			}
-		}
+	if w.spanPrimary != nil {
+		return w.spanPrimary(ctx, session.WorkspaceUUID, session.UUID, session.ExternalID)
 	}
-	primary, _, err := w.database.GetPrimarySessionThreadExternalID(ctx, session.WorkspaceUUID, session.ExternalID)
-	if err != nil || primary == "" {
+	if w.database == nil {
 		return ""
 	}
-	if w.primaryThreads != nil {
-		w.primaryThreads.Store(session.UUID, primary)
+	primary, found, err := w.database.GetPrimarySessionThreadExternalID(ctx, session.WorkspaceUUID, session.ExternalID)
+	if err != nil || !found {
+		return ""
 	}
 	return primary
 }

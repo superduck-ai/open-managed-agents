@@ -157,6 +157,10 @@ func (c *Cache) SyncCommitted(
 	if c == nil || source == nil || threadID == "" {
 		return
 	}
+	base := c.lookupMemory(sessionUUID, string(threadID))
+	if base == nil {
+		return
+	}
 	rows, err := source.LoadSequencedHistoryRange(ctx, threadID, &expectedBaseSeq, nil)
 	if err != nil || len(rows) == 0 {
 		return
@@ -164,7 +168,7 @@ func (c *Cache) SyncCommitted(
 	if !persistence.IsContiguousRange(rows, expectedBaseSeq+1, rows[len(rows)-1].Seq) {
 		return
 	}
-	c.appendSequencedRows(sessionUUID, string(threadID), expectedBaseSeq, rows)
+	c.appendSequencedRows(base, expectedBaseSeq, rows)
 }
 
 func (c *Cache) AppendCommitted(
@@ -178,7 +182,7 @@ func (c *Cache) AppendCommitted(
 	stripe := c.stripeFor(threadUUID)
 	stripe.Lock()
 	entry := c.lookupMemory(sessionUUID, threadUUID)
-	if entry == nil || entry.MaxSeq != expectedBaseSeq {
+	if entry == nil || entry.HistoryEpoch != 0 || entry.MaxSeq != expectedBaseSeq {
 		stripe.Unlock()
 		return
 	}
@@ -216,14 +220,14 @@ func (c *Cache) AppendCommitted(
 }
 
 func (c *Cache) appendSequencedRows(
-	sessionUUID, threadUUID string,
+	base *cachedEntry,
 	expectedBaseSeq int64,
 	rows []persistence.SequencedMessage,
 ) {
-	stripe := c.stripeFor(threadUUID)
+	stripe := c.stripeFor(base.ThreadUUID)
 	stripe.Lock()
-	entry := c.lookupMemory(sessionUUID, threadUUID)
-	if entry == nil || entry.MaxSeq != expectedBaseSeq {
+	entry := c.lookupMemory(base.SessionUUID, base.ThreadUUID)
+	if entry != base || entry.MaxSeq != expectedBaseSeq {
 		stripe.Unlock()
 		return
 	}

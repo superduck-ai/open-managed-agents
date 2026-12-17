@@ -9,6 +9,10 @@ import (
 func TestHarnessLLMMapper(t *testing.T) {
 	a := HarnessLLMAttempt{}
 	e := tokenSettlement{}
+	assertMapperExecutionError(t, mapperExecutionErrorContract{statementID: "HarnessLLMMapper.ReplayBusy", kind: yourbatis.StatementSelect, query: true, call: func(ex yourbatis.Executor) error {
+		_, err := NewHarnessLLMMapper(ex).ReplayBusy(t.Context(), a)
+		return err
+	}})
 	assertMapperExecutionError(t, mapperExecutionErrorContract{statementID: "HarnessLLMMapper.Arm", kind: yourbatis.StatementInsert, call: func(ex yourbatis.Executor) error {
 		_, err := NewHarnessLLMMapper(ex).Arm(t.Context(), a, nil)
 		return err
@@ -48,6 +52,7 @@ func TestHarnessLLMMapper(t *testing.T) {
 		{statement: usageRecordMapperBindEventStatement, bound: buildUsageRecordMapperBindEvent(d, "w", "s", "a", "e", nil), wantID: "UsageRecordMapper.BindEvent", wantKind: yourbatis.StatementUpdate, wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "attemptUUID", "eventID"}, wantSQLFragments: []string{"settlement_due=CASE", "a.token_usage"}},
 		{statement: harnessLLMMapperCorrectEventStatement, bound: buildHarnessLLMMapperCorrectEvent(d, SessionEvent{}), wantID: "HarnessLLMMapper.CorrectEvent", wantKind: yourbatis.StatementUpdate, wantArgumentNames: []string{"event.Payload", "event.WorkspaceUUID", "event.SessionUUID", "event.UUID"}, wantSQLFragments: []string{"deleted_at IS NULL"}},
 		{statement: harnessLLMMapperCorrectRecordStatement, bound: buildHarnessLLMMapperCorrectRecord(d, UsageRecord{}), wantID: "HarnessLLMMapper.CorrectRecord", wantKind: yourbatis.StatementUpdate, wantArgumentNames: []string{"record.PriceSnapshot", "record.Model", "record.InputTokens", "record.OutputTokens", "record.CacheReadTokens", "record.CacheWriteTokens", "record.CacheWrite5mTokens", "record.CacheWrite1hTokens", "record.ModelCents", "record.ModelCostUSD", "record.Complete", "record.WorkspaceUUID", "record.SessionUUID", "record.AttemptID"}, wantSQLFragments: []string{"source='managed_agents'"}},
+		{statement: harnessLLMMapperReplayBusyStatement, bound: buildHarnessLLMMapperReplayBusy(d, a), wantID: "HarnessLLMMapper.ReplayBusy", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"a.UUID", "a.OperationUUID", "a.Ref.OrganizationUUID", "a.Ref.WorkspaceUUID", "a.Ref.SessionUUID"}, wantSQLFragments: []string{"a.token_state <> 'settled'", "NOT EXISTS", "FOR UPDATE OF b SKIP LOCKED", "b.session_uuid=a.session_uuid"}},
 		{statement: harnessLLMMapperLockAttemptStatement, bound: buildHarnessLLMMapperLockAttempt(d, a), wantID: "HarnessLLMMapper.LockAttempt", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"a.UUID", "a.OperationUUID", "a.Ref.OrganizationUUID", "a.Ref.WorkspaceUUID", "a.Ref.SessionUUID"}, wantSQLFragments: []string{"FOR UPDATE", "token_state IS NOT NULL"}},
 		{statement: harnessLLMMapperLockCostsStatement, bound: buildHarnessLLMMapperLockCosts(d, "w", "s"), wantID: "HarnessLLMMapper.LockCosts", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "workspaceUUID", "sessionUUID"}, wantSQLFragments: []string{"FOR UPDATE", "session_cost_rollups", "harness_pending_costs", "p.unpriced"}},
 		{statement: harnessLLMMapperSaveCostsStatement, bound: buildHarnessLLMMapperSaveCosts(d, "w", "s", "0", "0", 0), wantID: "HarnessLLMMapper.SaveCosts", wantKind: yourbatis.StatementInsert, wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "model", "tool", "searches"}, wantSQLFragments: []string{"ON CONFLICT", "model_delta=0"}},

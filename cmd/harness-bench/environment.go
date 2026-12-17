@@ -22,12 +22,14 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesssupervisor"
 )
 
 type process struct {
-	name string
-	cmd  *exec.Cmd
-	done chan struct{}
+	supervisor *harnesssupervisor.Child
+	name       string
+	cmd        *exec.Cmd
+	done       <-chan struct{}
 }
 
 func (p *process) stop() error {
@@ -49,6 +51,8 @@ func (p *process) stop() error {
 }
 
 type stack struct {
+	stormPressureMode           bool
+	accepted                    bool
 	compaction                  bool
 	peerURL                     string
 	withPeer                    bool
@@ -59,9 +63,16 @@ type stack struct {
 	settlement                  bool
 	ledger, priced              bool
 	loadedInfra                 bool
+	netChaos                    bool
+	oomMode                     bool
+	oomContainer                string
+	pgPrimary                   string
+	standbyAddr                 string
 	services                    map[string]*partitionLink
 	links                       map[string]*workerLinks
 	pauseClaim                  string
+	stormLoad                   bool
+	stormSlots                  bool
 	traceShutdown               bool
 	recoveryOnly                bool
 	strategy                    string
@@ -76,6 +87,12 @@ func (s *stack) start(ctx context.Context, name string) error {
 	} else if name != "server" && name != "peer" {
 		bin = "oma-harness-worker"
 		args = []string{"-serve", "-worker-id", name, "-state-file", s.dir + "/" + name + ".json", "-cache-dir", filepath.Join(s.dir, name)}
+		if s.strategy == scaleMigrationStrategy {
+			args = append(args, "-max-concurrent-deliveries", "4")
+		}
+	}
+	if s.stormPressureMode && bin == "oma-harness-worker" {
+		args = append(args, "-timeout", pressureDeliveryTimeout)
 	}
 	cmd := exec.Command(filepath.Join(s.dir, bin), args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
@@ -89,6 +106,18 @@ func (s *stack) start(ctx context.Context, name string) error {
 	if s.strategy == "api-only" && bin == "oma-server" {
 		cmd.Env = append(cmd.Env, "BENCH_API_SCAN_DIR="+s.dir)
 	}
+	if bin == "oma-harness-worker" {
+		if runtimeExperiment(s.strategy) {
+			cmd.Env = append(cmd.Env, "GOMAXPROCS=2")
+		}
+		if s.oomMode {
+			cmd.Env = append(cmd.Env, "GOMEMLIMIT="+oomSurvivorMemoryLimit)
+		}
+		cmd.Env = append(cmd.Env, "BENCH_READY_DIR="+s.dir)
+		if s.stormPressureMode && name == "w3" {
+			cmd.Env = append(cmd.Env, "BENCH_STORM_PRESSURE=1")
+		}
+	}
 	if s.traceShutdown && bin == "oma-harness-worker" {
 		cmd.Env = append(cmd.Env, "BENCH_SHUTDOWN_DIR="+s.dir)
 	}
@@ -98,12 +127,19 @@ func (s *stack) start(ctx context.Context, name string) error {
 	}
 	defer log.Close()
 	cmd.Stderr, cmd.Stdout = log, log
-	if err = cmd.Start(); err != nil {
+	claims, err := startObservedChild(cmd, s.strategy == confirmedExit && bin == "oma-harness-worker")
+	if err != nil {
 		return err
 	}
-	p := &process{name, cmd, make(chan struct{})}
+	p := &process{name: name, cmd: cmd, supervisor: claims}
 	s.children[cmd.Process.Pid] = p
-	go func() { _ = cmd.Wait(); close(p.done) }()
+	if claims != nil {
+		p.done = claims.Done()
+	} else {
+		done := make(chan struct{})
+		p.done = done
+		go func() { _ = cmd.Wait(); close(done) }()
+	}
 	if err = os.WriteFile(filepath.Join(s.dir, name+".pid"), []byte(strconv.Itoa(cmd.Process.Pid)), 0600); err != nil {
 		return err
 	}
@@ -152,6 +188,9 @@ func poll(ctx context.Context, limit time.Duration, check func() (bool, error)) 
 
 func (s *stack) compose(ctx context.Context, args ...string) (string, error) {
 	base := []string{"compose", "-p", s.project, "-f", "deploy/docker-compose/harness-bench.yaml"}
+	if s.strategy == pgFailoverStrategy {
+		base = append(base, "-f", "deploy/docker-compose/harness-bench-pg-ha.yaml")
+	}
 	cmd := exec.CommandContext(ctx, "docker", append(base, args...)...)
 	cmd.Stderr = os.Stderr
 	b, err := cmd.Output()
@@ -165,6 +204,9 @@ func (s *stack) cleanup() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
+	if s.oomContainer != "" {
+		_, _ = exec.CommandContext(ctx, "docker", "rm", "-f", s.oomContainer).CombinedOutput()
+	}
 	_, down := s.compose(ctx, "down", "-v", "--timeout", "3")
 	if e := errors.Join(err, down); e != nil {
 		return e
@@ -175,6 +217,11 @@ func (s *stack) cleanup() error {
 func (s *stack) configure(ctx context.Context) error {
 	if _, err := s.compose(ctx, "up", "-d", "--wait", "--wait-timeout", "60"); err != nil {
 		return err
+	}
+	if s.strategy == pgFailoverStrategy {
+		if err := s.enablePGSyncReplication(ctx); err != nil {
+			return err
+		}
 	}
 	addr := map[string]string{}
 	for name, port := range map[string]string{"postgres": "5432", "redis": "6379", "nats1": "4222", "nats2": "4222", "nats3": "4222", "minio": "9000"} {
@@ -187,19 +234,8 @@ func (s *stack) configure(ctx context.Context) error {
 		}
 		addr[name] = a
 	}
-	if s.services != nil {
-		names := []string{"postgres", "redis"}
-		if s.loadedInfra {
-			names = []string{"postgres", "nats1", "nats2", "nats3"}
-		}
-		for _, name := range names {
-			link, err := openLink(addr[name])
-			if err != nil {
-				return err
-			}
-			s.services[name] = link
-			addr[name] = link.addr()
-		}
+	if err := s.configureServiceProxies(addr); err != nil {
+		return err
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -223,11 +259,15 @@ func (s *stack) configure(ctx context.Context) error {
 	if err = os.WriteFile(s.dir+"/claim", []byte(base64.StdEncoding.EncodeToString(token)), 0600); err != nil {
 		return err
 	}
+	dbCfg := map[string]any{"url": "postgresql://bench:bench@" + addr["postgres"] + "/bench?sslmode=disable"}
+	if s.strategy == scaleMigrationStrategy {
+		dbCfg["max_conns"] = 12
+	}
 	settings := map[string]any{
 		"pricing": map[string]bool{"read_only": true},
 		"env":     "dev", "server": map[string]string{"addr": api},
 		"environment_runner": map[string]bool{"enabled": true, "cloud_harness": true},
-		"database":           map[string]string{"url": "postgresql://bench:bench@" + addr["postgres"] + "/bench?sslmode=disable"},
+		"database":           dbCfg,
 		"redis":              map[string]string{"url": "redis://" + addr["redis"]},
 		"nats":               map[string]any{"url": "nats://" + addr["nats1"] + ",nats://" + addr["nats2"] + ",nats://" + addr["nats3"]},
 		"tunnel":             map[string]string{"public_base_url": s.url},
@@ -261,6 +301,38 @@ func (s *stack) configure(ctx context.Context) error {
 		}
 	}
 	return os.Setenv("CONFIG_FILE", path)
+}
+
+func (s *stack) configureServiceProxies(addr map[string]string) error {
+	if s.services == nil {
+		return nil
+	}
+	names := []string{"postgres", "redis"}
+	if s.strategy == stickyStall || wireExperiment(s.strategy) {
+		names = []string{"postgres"}
+	} else if redisFault(s.strategy) {
+		names = []string{"redis"}
+	} else if s.netChaos {
+		names = []string{"postgres", "redis", "nats1", "nats2", "nats3"}
+	} else if s.loadedInfra {
+		names = []string{"postgres", "nats1", "nats2", "nats3"}
+		if s.strategy == combinedStrategy {
+			names = append(names, "redis")
+		}
+	}
+	for _, name := range names {
+		link, err := newPartitionLink(addr[name], s.strategy == redisSlow || s.strategy == redisBlackhole || s.strategy == stickyStall)
+		if err != nil {
+			return err
+		}
+		link.allowChaos = s.netChaos
+		if wireExperiment(s.strategy) {
+			link.capture.Store(&pgCapture{})
+		}
+		s.services[name] = link
+		addr[name] = link.addr()
+	}
+	return nil
 }
 
 func keys(dir string) error {

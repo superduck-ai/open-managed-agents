@@ -50,6 +50,15 @@ type Service struct {
 	attachmentMaxBytes          int64
 	sessionPorts                *sessionports.Settings
 	harnessInputs               HarnessInputSenderFactory
+	resumeScanMu                sync.Mutex
+	resumeScan                  db.HarnessDispatchScan
+	directResumeScanMu          sync.Mutex
+	directResumeScan            db.HarnessDispatchScan
+	turnScanMu                  sync.Mutex
+	turnScan                    db.HarnessDispatchScan
+	resumeOutbox                outboxGate
+	turnOutbox                  outboxGate
+	toolExecuteOutbox           outboxGate
 	harnessSessionPurger        func(context.Context, string) error
 	harnessThreadPurger         func(context.Context, string, string) error
 	harnessControlPublisher     func(context.Context, db.HarnessControlSignal) error

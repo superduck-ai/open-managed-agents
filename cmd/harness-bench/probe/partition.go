@@ -61,3 +61,9 @@ func PartitionRenewal(lease db.HarnessTurnLease, err error) {
 	}
 	Send("partition-renew-ok", lease, 0)
 }
+
+func HoldDirect(store *db.DB, claim db.HarnessTurnClaim) {
+	if post(Event{Point: "direct-held", Lease: Lease(claim.Lease)}, 100*time.Second) {
+		testStaleWrites(store, claim)
+	}
+}

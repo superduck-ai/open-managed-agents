@@ -3,54 +3,37 @@
 package db
 
 import (
-	"context"
 	"database/sql"
-	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"testing"
 	"time"
 )
 
 func TestChildStatusMirrorSurvivesAppliedStatePostgres(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-	defer cancel()
-	cfg, err := config.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	store, err := Open(ctx, cfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.Close()
+	ctx, _, store := newCodeSessionClaimTestStore(t)
 	tx, err := store.mapperDB.BeginTx(ctx, &sql.TxOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	execMapperFixtureSQL(t, ctx, tx, `CREATE TEMP TABLE session_threads (
- uuid uuid PRIMARY KEY, external_id text,organization_uuid uuid,workspace_uuid uuid,session_uuid uuid,session_external_id text,
- parent_thread_uuid uuid,parent_thread_external_id text,agent_snapshot jsonb,status text,usage jsonb,stats jsonb,
- stats_initialized boolean DEFAULT false,usage_initialized boolean DEFAULT false,created_at timestamptz,updated_at timestamptz,archived_at timestamptz,deleted_at timestamptz
- ) ON COMMIT DROP`)
-	execMapperFixtureSQL(t, ctx, tx, `CREATE TEMP TABLE session_events (
- id bigint GENERATED ALWAYS AS IDENTITY,uuid uuid,external_id text,organization_uuid uuid,workspace_uuid uuid,session_uuid uuid,session_external_id text,
- thread_uuid uuid,thread_external_id text,event_type text,payload jsonb,payload_blob_uuid uuid,tool_use_id text,processed_at timestamptz,created_at timestamptz,deleted_at timestamptz,
- UNIQUE(workspace_uuid,external_id)
- ) ON COMMIT DROP`)
 	const org = "88000000-0000-0000-0000-000000000001"
 	const workspace = "88000000-0000-0000-0000-000000000002"
 	const sid = "88000000-0000-0000-0000-000000000003"
 	primary := SessionThread{UUID: "88000000-0000-0000-0000-000000000004", ExternalID: "primary"}
 	child := SessionThread{UUID: "88000000-0000-0000-0000-000000000005", ExternalID: "child"}
 	for _, thread := range []SessionThread{primary, child} {
-		execMapperFixtureSQL(t, ctx, tx, `INSERT INTO session_threads(uuid,external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,agent_snapshot,status,usage,stats,created_at,updated_at) VALUES($1,$2,$3,$4,$5,'own-session','{}','idle','{}','{}',NOW(),NOW())`, thread.UUID, thread.ExternalID, org, workspace, sid)
+		var parentUUID *string
+		if thread.UUID == child.UUID {
+			parentUUID = &primary.UUID
+		}
+		execMapperFixtureSQL(t, ctx, tx, `INSERT INTO session_threads(uuid,external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,parent_thread_uuid,agent_snapshot,status,usage,stats,created_at,updated_at) VALUES($1,$2,$3,$4,$5,'own-session',$6,'{}','idle','{}','{}',NOW(),NOW())`, thread.UUID, thread.ExternalID, org, workspace, sid, parentUUID)
 	}
 	session := Session{UUID: sid, ExternalID: "own-session", OrganizationUUID: org, WorkspaceUUID: workspace, Status: "idle"}
 	payload := []byte(`{"id":"original-status","type":"session.thread_status_idle","session_thread_id":"child","agent_name":"worker","stop_reason":{"type":"end_turn"}}`)
 	now := time.Now().UTC()
 	source := SessionEvent{UUID: "88000000-0000-0000-0000-000000000006", ExternalID: "original-status", EventType: "session.thread_status_idle", StatusThreadID: child.ExternalID, ThreadExternalID: &primary.ExternalID, Payload: payload, ProcessedAt: now, CreatedAt: now}
 	execMapperFixtureSQL(t, ctx, tx, `INSERT INTO session_events(uuid,external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,thread_uuid,thread_external_id,event_type,payload,processed_at,created_at) VALUES($1,$2,$3,$4,$5,'own-session',$6,'primary','session.thread_status_idle',CAST($7 AS jsonb),$8,$8)`, source.UUID, source.ExternalID, org, workspace, sid, primary.UUID, string(payload), now)
-	ordinary, err := shouldWriteSessionStatus(ctx, tx, session, primary, source)
+	var checks eventThreadChecks
+	ordinary, err := checks.shouldWriteSessionStatus(ctx, tx, session, primary, source)
 	if err != nil || ordinary {
 		t.Fatal("ordinary duplicate status suppression changed", err)
 	}
@@ -58,11 +41,11 @@ func TestChildStatusMirrorSurvivesAppliedStatePostgres(t *testing.T) {
 	if err != nil || len(copies) != 2 {
 		t.Fatal(err)
 	}
-	write, err := insertSessionEventIfAbsentTx(ctx, tx, &session, primary, copies[1], nil)
+	write, err := checks.insertSessionEventIfAbsentTx(ctx, tx, &session, primary, copies[1], nil)
 	if err != nil || !write.Inserted || write.Event.ThreadExternalID == nil || *write.Event.ThreadExternalID != child.ExternalID {
 		t.Fatal("own lifecycle mirror filtered after state transition", err)
 	}
-	again, err := insertSessionEventIfAbsentTx(ctx, tx, &session, primary, copies[1], nil)
+	again, err := checks.insertSessionEventIfAbsentTx(ctx, tx, &session, primary, copies[1], nil)
 	if err != nil || again.Inserted {
 		t.Fatal("replayed mirror duplicated", err)
 	}
@@ -72,5 +55,59 @@ func TestChildStatusMirrorSurvivesAppliedStatePostgres(t *testing.T) {
 	}
 	if session.Status != "idle" {
 		t.Fatal("mirror changed session state")
+	}
+}
+
+func TestSessionEventThreadActivityPostgres(t *testing.T) {
+	ctx, _, store := newCodeSessionClaimTestStore(t)
+	tx, err := store.mapperDB.BeginTx(ctx, &sql.TxOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	mapper := NewSessionThreadMapper(tx)
+	s := Session{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, UUID: "88000000-0000-0000-0000-000000000003", ExternalID: "ses_scope", Status: "running"}
+	primary := SessionThread{UUID: "88000000-0000-0000-0000-000000000004", ExternalID: "primary", OrganizationUUID: s.OrganizationUUID, WorkspaceUUID: s.WorkspaceUUID, SessionUUID: s.UUID, SessionExternalID: s.ExternalID, Status: "idle", AgentSnapshot: []byte(`{"name":"root"}`), Usage: []byte("{}"), Stats: []byte("{}"), CreatedAt: time.Now().UTC()}
+	child := primary
+	child.UUID = "88000000-0000-0000-0000-000000000005"
+	child.ExternalID = "child"
+	child.ParentThreadUUID = &primary.UUID
+	child.ParentThreadExternalID = &primary.ExternalID
+	child.Status = "running"
+	for _, thread := range []SessionThread{primary, child} {
+		if _, err = mapper.Insert(ctx, sessionThreadWriteParameters(thread)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, scope := range [][2]string{{s.WorkspaceUUID, child.UUID}, {child.UUID, s.UUID}} {
+		if active, err := mapper.HasActiveThread(ctx, scope[0], scope[1]); err != nil || active {
+			t.Fatal(active, err)
+		}
+	}
+	root, err := mapper.FindEventPrimary(ctx, s.WorkspaceUUID, s.UUID)
+	if err != nil || root.UUID != primary.UUID {
+		t.Fatal(root, err)
+	}
+	check := func(want bool) {
+		t.Helper()
+		for _, kind := range []string{"session.usage", "session.status_idle"} {
+			ok, err := new(eventThreadChecks).shouldWriteSessionStatus(ctx, tx, s, primary, SessionEvent{EventType: kind})
+			if err != nil || ok != want {
+				t.Fatalf("%s allowed = %t, want %t: %v", kind, ok, want, err)
+			}
+		}
+	}
+	check(false)
+	for _, status := range []string{"rescheduling", "idle", "running", "terminated"} {
+		if n, err := mapper.SetStatus(ctx, s.WorkspaceUUID, s.ExternalID, child.ExternalID, status); err != nil || n != 1 {
+			t.Fatal(n, err)
+		}
+		check(status == "idle" || status == "terminated")
+	}
+	if n, err := mapper.SetStatus(ctx, s.WorkspaceUUID, s.ExternalID, primary.ExternalID, "running"); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if ok, err := new(eventThreadChecks).shouldWriteSessionStatus(ctx, tx, s, primary, SessionEvent{EventType: "session.thread_status_running"}); err != nil || ok {
+		t.Fatalf("stale primary status reused: %t, %v", ok, err)
 	}
 }

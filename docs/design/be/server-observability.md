@@ -407,6 +407,17 @@ Warn 日志（`collect operational state counts`、`collect NATS stream|consumer
 | `oma.nats.consumer.redelivered` | `oma.nats.stream`、`oma.nats.consumer` | `NumRedelivered` |
 | `oma.db.pool.connections` | `oma.state`=`acquired`、`idle`、`total`、`max` | `pgxpool.Stat`，按实例求和 |
 
+#### Cloud Harness 全局消息恢复
+
+服务端启用 Harness 的状态采集后，按 `OMA_HARNESS_TURNS`、`OMA_HARNESS_RESUMES` 分别观察上述最老消息年龄、待确认量和当前重投量。Worker 额外记录以下指标，按 `oma.harness.queue`（turn、resume）和 `oma.harness.attempt`（2、3+）分组。
+
+| 名称 | 类型 | 统计口径 |
+| --- | --- | --- |
+| `oma.harness.redeliveries` | Int64Counter | 解码成功并进入执行的每一次重投，包含延迟重试 |
+| `oma.harness.redelivery.ack_age` | Float64Histogram，秒 | 重投消息从首次发布到 DoubleAck 成功的年龄，包含等待和执行 |
+
+跨 Worker 汇总桶增量后按队列求 P99，同时观察 3+ 计数增量和最老消息年龄。等待中的消息尚未进入直方图。确认也可能是过期消息清理，不表示业务完成。普通重试与崩溃重投共用 JetStream 投递计数，不能从该指标反推故障发生时间。Sticky 直投绕过 JetStream，不计入两项指标。
+
 ### 6.7 Go 运行时
 
 开启 `telemetry.metrics` 时，`go.opentelemetry.io/contrib/instrumentation/runtime`（与 OTel SDK 同一发布批次的版本）

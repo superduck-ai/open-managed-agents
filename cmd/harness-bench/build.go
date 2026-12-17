@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -48,22 +49,24 @@ func instrument(path string, loss, compact bool) (string, error) {
  if _,found,err:=NewCloudHarnessMapper(blocker).LockCurrentTurn(lockCtx,lease.Ref);err!=nil||!found{return ErrNotFound}
  window.ReleaseLocked()
  }`
-	} else if file := filepath.Base(path); file == "affinity.go" || file == "serve.go" || file == "main.go" {
+	} else if file := filepath.Base(path); file == "serve.go" || file == "main.go" {
 		shutdownEdits(file, edits)
 	} else if file == "worker.go" {
 		anchor := "claim, err := w.database.ClaimHarnessTurn(ctx, ref, work, tokenHash, time.Now().Add(leaseDuration))"
-		edits["delivery, err := decodeDelivery(message.Data())"] = `received:=time.Now()
- delivery, err := decodeDelivery(message.Data())`
+		start := "ref, work := delivery.Turn, delivery.claim(message != nil)"
+		edits[start] = "received:=time.Now();" + start
 		edits["w.runWork(ctx, message, ref, work, delivery, loop)"] = "w.runWork(ctx, message, ref, work, delivery, loop,received)"
 		edits["input deliveryEnvelope, loop *deliveryLoop)"] = "input deliveryEnvelope, loop *deliveryLoop,received time.Time)"
 		edits[anchor] = `ctx=probe.ClaimContext(ctx,message,ref)
  probe.Trace(message,"claim_start",nil)
- ` + anchor + `
+ ` + anchor
+		registered := "defer w.registry.Track(claim.CodeSession.SessionExternalID, claim.Lease, tokenHash)()\n\t}"
+		edits[registered] = registered + `
  probe.Trace(message,"claim_end",err)
- benchDelay:=probe.Delivery(message,ref,claim,err,received,retryDelay)
+ benchDelay:=probe.Delivery(message,input.resumeKind(),ref,claim,err,received,retryDelay)
  if err==nil{probe.ArmFence(w.database,claim)}`
 		renew := "err := w.database.RenewHarnessTurn(ctx, lease, time.Now().Add(leaseDuration))"
-		edits[renew] = renew + "\n probe.PartitionRenewal(lease,err)"
+		edits[renew] = renew + "\n probe.PartitionRenewal(lease,err);if err==nil{probe.Mark(\"renewed\")}"
 		edits["shutdown := result.shutdownModel(ctx, claim)"] = `probe.Trace(message,"settle",result.runErr)
  shutdown := result.shutdownModel(ctx, claim)`
 		edits["task, state, err := w.database.HarnessTurnTask(ctx, lease.Ref)"] = `task, state, err := w.database.HarnessTurnTask(ctx, lease.Ref)
@@ -77,18 +80,23 @@ func instrument(path string, loss, compact bool) (string, error) {
  probe.ReleaseResult(releaseCtx,err)
  probe.Trace(message,"release_end",err)
  return err`
-		edits["return nil, handoffModel(message, err)"] = `if probe.FixedShutdown(){return nil,redeliver(message,err)}
+		edits["return nil, w.handoffDelivery(ctx, message, ref, err)"] = `if message==nil{return nil, w.handoffDelivery(ctx, message, ref, err)};if probe.FixedShutdown(){return nil,redeliver(message,err)}
  return nil,handoffModel(probe.HandoffMessage{Msg:message,Lease:db.HarnessTurnLease{Ref:ref}},err)`
-		edits["return nil, redeliver(message, err)\n\t}\n\tif claim.Superseded"] = `return nil, redeliverWithDelay(message,benchDelay,err)
+		edits["return nil, w.redeliverDelivery(ctx, message, ref, retryDelay, err)\n\t}\n\tif claim.Superseded"] = `return nil,w.redeliverDelivery(ctx,message,ref,benchDelay,err)
  }
  if claim.Superseded`
-		edits["return nil, handoffModel(message, runErr)"] = `probe.Send("released",lease,0)
- if probe.FixedShutdown(){return nil,redeliver(message,runErr)}
+		edits["return nil, w.handoffDelivery(ctx, message, lease.Ref, runErr)"] = `probe.Send("released",lease,0)
+ if message==nil{return nil, w.handoffDelivery(ctx, message, lease.Ref, runErr)};if probe.FixedShutdown(){return nil,redeliver(message,runErr)}
  return nil, handoffModel(probe.HandoffMessage{Msg:message, Lease:lease},runErr)`
-		ack := "\n\tif err := message.DoubleAck(ctx); err != nil {"
+		ack := "\n\tif err := ackMessage(ctx, message); err != nil {"
 		edits[ack] = `
- if state=="completed" { probe.Send("F07",db.HarnessTurnLease{Ref:ref},0) }
+ if message==nil {probe.DirectEnd(ref,state)} else if state=="completed" { probe.Send("F07",db.HarnessTurnLease{Ref:ref},0) }
  ` + ack
+		if !loss {
+			done := "w.logger.InfoContext(ctx, \"harness turn acknowledged\""
+			edits[done] = `if message!=nil&&state=="completed"{probe.Send("global-ack",db.HarnessTurnLease{Ref:ref},0)}
+ ` + done
+		}
 	} else if filepath.Base(path) == "cloud_harness.go" {
 		edits["return h.db.RecordHarnessModelEvents(ctx, lease, codeSession, phase, events, committed)"] = `stored,saveErr:=h.db.RecordHarnessModelEvents(ctx, lease, codeSession, phase, events, committed)
  if saveErr==nil&&phase==db.HarnessModelEnd{probe.Send("model-commit",lease,0)}
@@ -114,17 +122,22 @@ func instrument(path string, loss, compact bool) (string, error) {
 		edits[anchor] = anchor + `
  if local:=probe.LocalMCP(target);local!=nil{transport=local}`
 	} else {
-		dispatch := `s.runImmediateOutboxStep("harness turn publication failed", s.publishDispatchableHarnessTurns)`
-		edits["go "+dispatch] = "probe.Dispatch(func(){" + dispatch + "})"
-		scan := "func (s *Service) publishDispatchableHarnessTurns(ctx context.Context) error {"
+		dispatch := `s.runImmediateOutboxStep("harness turn publication failed", func(ctx context.Context) error {
+			return s.publishDispatchableHarnessTurnsWithRoute(ctx, true, scope)
+		})`
+		edits["go "+dispatch] = "if probe.GlobalScan(){scope=nil};probe.Dispatch(func(){" + dispatch + "})"
+		scan := "func (s *Service) publishDispatchableHarnessTurnsWithRoute(ctx context.Context, allowDirect bool, scope *db.HarnessTurnRef) error {"
 		edits[scan] = scan + "\n defer probe.StartScan()()"
-		wake := "func (s *Service) publishHarnessWake(ctx context.Context, input db.HarnessWake) error {"
+		wake := "func (s *Service) publishHarnessWake(ctx context.Context, input db.HarnessWake, allowDirect bool) error {"
 		edits[wake] = wake + `
  if input.Kind==db.HarnessSubagentResult {probe.Send("F13",db.HarnessTurnLease{Ref:input.Turn},0)}`
-		publish := "if err := s.harnessInputs(session).SendToInputQueue(ctx, inputMessage, ref.UUID); err != nil {"
+		publish := "directAccepted, err := sendHarnessInput(ctx, s.harnessInputs(session), inputMessage, ref.UUID, allowDirect)"
 		edits[publish] = `probe.Send("F01",db.HarnessTurnLease{Ref:ref},0)
  ` + publish
-		edits["return markPublished(ctx, ref)"] = `probe.Send("F02",db.HarnessTurnLease{Ref:ref},0)
+		accepted := "if directAccepted {\n\t\treturn nil\n\t}\n\treturn markPublished(ctx, ref)"
+
+		edits[accepted] = `if directAccepted {probe.Send("accepted",db.HarnessTurnLease{Ref:ref},0);return nil}
+ probe.Send("F02",db.HarnessTurnLease{Ref:ref},0)
  return markPublished(ctx,ref)`
 	}
 	if loss && !strings.HasSuffix(path, toolWorkerPath) {
@@ -142,10 +155,29 @@ func instrument(path string, loss, compact bool) (string, error) {
 
 const outageCommitPath = "internal/sessions/cloud_harness.go"
 
+func (s *stack) instrumentTurnDispatch(src string) (string, error) {
+	if redisCrashFault(s.strategy) && strings.Count(src, "total += recovered") != 1 {
+		return "", errors.New("missing or ambiguous expired turn counter")
+	}
+	if redisCrashFault(s.strategy) {
+		src = strings.Replace(src, "total += recovered", `if recovered>0 {probe.Send("expired-sweep",db.HarnessTurnLease{},uint64(recovered))};total += recovered`, 1)
+	}
+	src = strings.Replace(src, "import (", `import (
+ "github.com/superduck-ai/open-managed-agents/cmd/harness-bench/pooltrace"`, 1)
+	src = strings.Replace(src, "defer probe.StartScan()()", `defer probe.StartScan()()
+ if allowDirect {var finish func();ctx,finish=pooltrace.Start(ctx);defer finish()}`, 1)
+	return src, nil
+}
+
 func (s *stack) build(ctx context.Context) error {
 	dir := s.dir
 	files := map[string]string{}
 	paths := overlayPaths
+	if s.stormLoad {
+		if err := addPoolOverlay(dir, files); err != nil {
+			return err
+		}
+	}
 	if s.ledger {
 		paths = append([]string{directPath, ledgerPath}, paths...)
 	}
@@ -156,29 +188,64 @@ func (s *stack) build(ctx context.Context) error {
 		paths = append([]string{toolWorkerPath}, paths...)
 	}
 	for _, path := range paths {
-		if (s.loadedInfra || s.responseLoss) && path == "internal/harnessworker/model_stream.go" {
-			path = outageCommitPath
-		}
-		src, err := instrument(path, s.responseLoss, s.compaction)
-		if err == nil && s.settlement {
-			src, err = settlementOverlay(path, src)
-		}
-		if err != nil {
+		if err := s.writeOverlayTarget(dir, path, files); err != nil {
 			return err
 		}
-		target := filepath.Join(dir, filepath.Base(filepath.Dir(path))+"-"+filepath.Base(path))
-		if err = os.WriteFile(target, []byte(src), 0600); err != nil {
-			return err
-		}
-		files[path] = target
+	}
+	if err := s.localityOverlay(files); err != nil {
+		return err
 	}
 	overlay := filepath.Join(dir, "overlay.json")
 	if err := writeJSON(overlay, map[string]any{"Replace": files}); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "go", "build", "-overlay", overlay, "-o", dir+"/", "./cmd/oma-server", "./cmd/oma-harness-worker", "./cmd/oma-tool-worker")
+	args, err := s.buildArguments(ctx, overlay)
+	if err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if s.oomMode {
+		return s.buildLinuxWorker(ctx, overlay)
+	}
+	return nil
 }
 
-var overlayPaths = []string{"internal/db/cloud_harness_turns.go", "internal/harnessworker/model_stream.go", "internal/harnessworker/compaction_extensions.go", "internal/harnessworker/worker.go", "internal/codesessions/harness_turns.go", "internal/codesessions/mcp_proxy.go", "internal/harnessworker/affinity.go", "internal/harnessworker/serve.go", "cmd/oma-harness-worker/main.go"}
+func (s *stack) writeOverlayTarget(dir, path string, files map[string]string) error {
+	if (s.loadedInfra || s.responseLoss) && path == "internal/harnessworker/model_stream.go" {
+		path = outageCommitPath
+	}
+	src, err := instrument(path, s.responseLoss, s.compaction)
+	if err == nil && s.stormSlots && path == "internal/harnessworker/serve.go" {
+		src, err = stormSlotOverlay(src, s.strategy)
+	}
+	if err == nil && s.stormLoad {
+		src, err = stormStages(path, src)
+	}
+	if err == nil && s.stormLoad && path == "internal/codesessions/harness_turns.go" {
+		src, err = s.instrumentTurnDispatch(src)
+	}
+	if err == nil && s.stormLoad && path == "cmd/oma-harness-worker/main.go" {
+		src = strings.Replace(src, "defer database.Close()", "defer database.Close();go probe.SamplePool(ctx,database)", 1)
+	}
+	if err == nil && s.accepted {
+		src, err = acceptedOverlay(path, src)
+	}
+	if err == nil && s.settlement {
+		src, err = settlementOverlay(path, src)
+	}
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(dir, filepath.Base(filepath.Dir(path))+"-"+filepath.Base(path))
+	if err = os.WriteFile(target, []byte(src), 0600); err != nil {
+		return err
+	}
+	files[path] = target
+	return nil
+}
+
+var overlayPaths = []string{"internal/db/cloud_harness_turns.go", "internal/harnessworker/model_stream.go", "internal/harnessworker/compaction_extensions.go", "internal/harnessworker/worker.go", "internal/codesessions/harness_turns.go", "internal/codesessions/mcp_proxy.go", "internal/harnessworker/serve.go", "cmd/oma-harness-worker/main.go"}

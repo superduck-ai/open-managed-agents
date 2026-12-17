@@ -11,9 +11,10 @@ func lossEdits(file string, edits map[string]string) {
  return nil,context.DeadlineExceeded
  }`, 1)
 	case "worker.go":
-		ack := "\n\tif err := message.DoubleAck(ctx); err != nil {"
+		ack := "\n\tif err := ackMessage(ctx, message); err != nil {"
 		delete(edits, ack)
 		edits[ack+"\n\t\treturn err\n\t}"] = `
+ if message==nil{probe.DirectEnd(ref,state)}else{
  proofLease:=db.HarnessTurnLease{Ref:ref}
  if state=="completed" && probe.DropReply("F07",proofLease){
  probe.Send("ack-lost",proofLease,0)
@@ -23,9 +24,9 @@ func lossEdits(file string, edits map[string]string) {
  if state=="completed" && probe.DropReply("ack-confirmed",proofLease){
  probe.Send("ack-reply-lost",proofLease,0)
  return context.DeadlineExceeded
- }`
+ } }`
 		settled := `w.logger.InfoContext(ctx, "harness settled delivery acknowledged"`
-		edits[settled] = `if claim.State=="completed"{probe.Send("settled-ack",db.HarnessTurnLease{Ref:ref},0)}
+		edits[settled] = `if message!=nil&&claim.State=="completed"{probe.Send("settled-ack",db.HarnessTurnLease{Ref:ref},0)}
  ` + settled
 	}
 }

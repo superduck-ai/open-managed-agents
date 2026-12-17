@@ -17,11 +17,11 @@ type claimWindow struct {
 }
 
 func ClaimContext(ctx context.Context, msg jetstream.Msg, ref db.HarnessTurnRef) context.Context {
-	if os.Getenv("BENCH_PAUSE_CLAIM") == "" {
+	if msg == nil || os.Getenv("BENCH_PAUSE_CLAIM") == "" {
 		return ctx
 	}
 	meta, err := msg.Metadata()
-	if err != nil || meta.NumDelivered != 1 {
+	if err != nil || meta.Stream != "OMA_HARNESS_TURNS" || meta.NumDelivered != 1 {
 		return ctx
 	}
 	return claimWindow{ctx, ref}

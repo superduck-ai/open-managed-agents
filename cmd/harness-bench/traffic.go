@@ -20,6 +20,8 @@ const (
 )
 
 type arrival struct {
+	ID                                             string        `json:"-"`
+	Writer                                         *commitWriter `json:"writer,omitempty"`
 	Publications                                   publications
 	Handoffs                                       int
 	Due, Start, Submitted, Accepted, Verified, End time.Time
@@ -100,6 +102,7 @@ func (l *trafficRun) schedule(gen, ctx context.Context, b *bench, start time.Tim
 				r, _ := b.runOne(ctx, p)
 				a.End = time.Now()
 				a.Handoffs = r.Handoffs
+				a.Writer = r.Writer
 				a.Publications = r.Publications
 				a.Verified = r.VerifiedAt
 				a.Submitted, a.Accepted, a.Failure = r.SubmittedAt, r.AcceptedAt, r.Failure
@@ -112,6 +115,7 @@ func (l *trafficRun) schedule(gen, ctx context.Context, b *bench, start time.Tim
 }
 
 func (l *trafficRun) record(b *bench, id string, a arrival) {
+	a.ID = id
 	l.mu.Lock()
 	l.rows = append(l.rows, a)
 	l.mu.Unlock()
@@ -153,6 +157,10 @@ func (t *trial) awaitTrafficEvidence(ctx context.Context) (int, error) {
 }
 
 func (t *trial) trafficEvidence() (int, error) {
+	return t.commitEvidence(nil)
+}
+
+func (t *trial) commitEvidence(killed func(int) time.Time) (int, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var last probe.Event
@@ -169,13 +177,29 @@ func (t *trial) trafficEvidence() (int, error) {
 			last = e
 			claims++
 		case "model-commit":
-			if claims == 0 || e.PID != last.PID || e.Lease.Epoch != last.Lease.Epoch {
+			if claims == 0 || e.PID != last.PID || e.Lease != last.Lease {
 				return 0, errors.New("unexpected load session writer")
 			}
 			commits++
 		}
 	}
-	if commits != 1 {
+	if t.CrashLoad {
+		if claims == 0 || last.PID <= 0 || t.finalTurn == "" || t.finalEpoch <= 0 || last.Lease.Epoch != t.finalEpoch {
+			return 0, errors.New("terminal epoch does not match last claim")
+		}
+		proof := &commitWriter{Turn: t.finalTurn, PID: last.PID, Epoch: t.finalEpoch}
+		if commits == 0 && killed != nil {
+			exit := killed(last.PID)
+			if last.At.IsZero() || !exit.After(last.At) {
+				return 0, errors.New("missing confirmed writer exit")
+			}
+			proof.Recovered = true
+			proof.Exit = &exit
+		} else if commits != 1 {
+			return 0, fmt.Errorf("unexpected commit count %d", commits)
+		}
+		t.writer = proof
+	} else if commits != 1 {
 		return 0, fmt.Errorf("expected one load session model commit, got %d", commits)
 	}
 	return claims - 1, nil

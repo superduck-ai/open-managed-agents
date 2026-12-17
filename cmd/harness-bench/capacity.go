@@ -13,8 +13,12 @@ import (
 	"github.com/superduck-ai/open-managed-agents/cmd/harness-bench/probe"
 )
 
+func (s *suite) fixedStrategy() bool {
+	return s.quorum() || s.streamFull() || s.pgFailover() || s.combined() || s.directSettlement() || s.Strategy == "production" || s.Profile == stormProfile && quotaFault(s.Strategy) || s.stormProfileEnabled() && s.Strategy == confirmedExit || s.Profile == stormLoadProfile && s.rollingStrategy()
+}
+
 func (s *suite) rollingStrategy() bool {
-	return s.Strategy == "production" || (s.Strategy == "coalesce" || s.Strategy == "api-only") && s.Rate > 0
+	return s.Strategy == "production" || s.Strategy == confirmedExit || (s.Strategy == "coalesce" || s.Strategy == "api-only") && s.Rate > 0
 }
 
 type pgActivity struct {
@@ -32,7 +36,7 @@ func (b *bench) pgActivity(ctx context.Context) (pgActivity, error) {
  'PGIdle',count(*) FILTER (WHERE state='idle'),
  'PGIdleTx',count(*) FILTER (WHERE state LIKE 'idle in transaction%'),
  'PGLockWait',count(*) FILTER (WHERE wait_event_type='Lock'))` + clients
-	v, err := b.compose(ctx, "exec", "-T", "postgres", "psql", "-U", "bench", "-Atc", query)
+	v, err := b.compose(ctx, "exec", "-T", b.activePG(), "psql", "-U", "bench", "-Atc", query)
 	if err != nil {
 		return pgActivity{}, err
 	}

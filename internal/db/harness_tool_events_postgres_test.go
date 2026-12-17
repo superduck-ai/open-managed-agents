@@ -42,7 +42,7 @@ func parkedMixedTools(t *testing.T) (*DB, HarnessTurnRef, []HarnessTool) {
 		t.Fatal(err)
 	}
 	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
-		InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind,
+		InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind,
 	}, "mixed", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +164,7 @@ func TestSettleWaitingHarnessToolTransitionsAndIdempotencyPostgres(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	delivery := HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}
+	delivery := HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}
 	claim, err := store.ClaimHarnessTurn(ctx, ref, delivery, "ev-dispatch-hash", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
@@ -267,7 +267,7 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "multi-1", time.Now().Add(time.Minute))
+		claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "multi-1", time.Now().Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -309,7 +309,7 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		firstClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: firstTask.UUID, ToolUUID: firstTask.ToolUUID, Kind: firstTask.Kind}, "mix-1", time.Now().Add(time.Minute))
+		firstClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: firstTask.InputUUID, TaskUUID: firstTask.UUID, ToolUUID: firstTask.ToolUUID, Kind: firstTask.Kind}, "mix-1", time.Now().Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -326,7 +326,7 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		bashClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: bashTask.UUID, ToolUUID: bashTask.ToolUUID, Kind: bashTask.Kind}, "mix-2", time.Now().Add(time.Minute))
+		bashClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: bashTask.InputUUID, TaskUUID: bashTask.UUID, ToolUUID: bashTask.ToolUUID, Kind: bashTask.Kind}, "mix-2", time.Now().Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -354,7 +354,7 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "cmp-1", time.Now().Add(time.Minute))
+		claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "cmp-1", time.Now().Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -529,7 +529,7 @@ func (r *wakeReplay) resume(op string) error {
 	if err != nil || state != "pending" || next.ToolUUID != r.tools[2].UUID {
 		return err
 	}
-	follow, err := r.store.ClaimHarnessTurn(ctx, r.ref, HarnessTurnDelivery{InputUUID: resume.UUID, TaskUUID: next.UUID, ToolUUID: next.ToolUUID, Kind: next.Kind}, "park", time.Now().Add(time.Minute))
+	follow, err := r.store.ClaimHarnessTurn(ctx, r.ref, HarnessTurnDelivery{InputUUID: next.InputUUID, TaskUUID: next.UUID, ToolUUID: next.ToolUUID, Kind: next.Kind}, "park", time.Now().Add(time.Minute))
 	if err != nil {
 		return err
 	}

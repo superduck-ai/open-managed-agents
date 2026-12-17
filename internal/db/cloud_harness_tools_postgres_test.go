@@ -50,18 +50,34 @@ func TestHarnessToolTaskCheckpointPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stale, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "stale-hash", until)
-	if err != nil || !stale.Superseded || stale.Task.Kind != HarnessToolTask {
-		t.Fatalf("redelivery lost the pending tool task: %+v, %v", stale, err)
+	superseded := func(delivery HarnessTurnDelivery) HarnessTurnClaim {
+		t.Helper()
+		current, _, err := store.HarnessTurnTask(ctx, ref)
+		if err != nil || current.InputUUID == "" || current.InputUUID == delivery.InputUUID {
+			t.Fatalf("missing new resume input: %+v, %v", current, err)
+		}
+		if _, err = store.ClaimHarnessTurn(ctx, ref, delivery, "old-input", until); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("old input accepted: %v", err)
+		}
+		delivery.InputUUID = current.InputUUID
+		stale, err := store.ClaimHarnessTurn(ctx, ref, delivery, "stale-task", until)
+		if err != nil || !stale.Superseded || stale.Task != current {
+			t.Fatalf("missing current task: %+v %v", stale, err)
+		}
+		return stale
+	}
+	stale := superseded(HarnessTurnDelivery{})
+	if stale.Task.Kind != HarnessToolTask {
+		t.Fatal(stale.Task)
 	}
 	nextRef := appendHarnessTestInput(t, store, sessionUUID, sessionID, "sevt_harness_next")
 	if _, err := store.ClaimHarnessTurn(ctx, nextRef, HarnessTurnDelivery{}, "out-of-order-hash", until); !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("later input displaced the outstanding execution: %v", err)
 	}
-	toolDelivery := HarnessTurnDelivery{TaskUUID: stale.Task.UUID, ToolUUID: stale.Task.ToolUUID, Kind: HarnessToolTask}
+	toolDelivery := HarnessTurnDelivery{InputUUID: stale.Task.InputUUID, TaskUUID: stale.Task.UUID, ToolUUID: stale.Task.ToolUUID, Kind: HarnessToolTask}
 	for _, mismatched := range []HarnessTurnDelivery{
-		{TaskUUID: toolDelivery.TaskUUID, ToolUUID: toolDelivery.ToolUUID, Kind: HarnessModelTask},
-		{TaskUUID: toolDelivery.TaskUUID, ToolUUID: uuid.NewString(), Kind: HarnessToolTask},
+		{InputUUID: toolDelivery.InputUUID, TaskUUID: toolDelivery.TaskUUID, ToolUUID: toolDelivery.ToolUUID, Kind: HarnessModelTask},
+		{InputUUID: toolDelivery.InputUUID, TaskUUID: toolDelivery.TaskUUID, ToolUUID: uuid.NewString(), Kind: HarnessToolTask},
 	} {
 		if _, err := store.ClaimHarnessTurn(ctx, ref, mismatched, "invalid-hash", until); !errors.Is(err, ErrInvalidState) {
 			t.Fatalf("claimed task with mismatched delivery metadata: %v", err)
@@ -86,11 +102,11 @@ func TestHarnessToolTaskCheckpointPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	staleTool, err := store.ClaimHarnessTurn(ctx, ref, toolDelivery, "stale-tool-hash", until)
-	if err != nil || !staleTool.Superseded || staleTool.Task.Kind != HarnessModelTask {
-		t.Fatalf("tool redelivery lost the model continuation: %+v, %v", staleTool, err)
+	staleTool := superseded(toolDelivery)
+	if staleTool.Task.Kind != HarnessModelTask {
+		t.Fatal(staleTool.Task)
 	}
-	modelDelivery := HarnessTurnDelivery{TaskUUID: staleTool.Task.UUID, ToolUUID: tool.UUID, Kind: HarnessModelTask}
+	modelDelivery := HarnessTurnDelivery{InputUUID: staleTool.Task.InputUUID, TaskUUID: staleTool.Task.UUID, ToolUUID: tool.UUID, Kind: HarnessModelTask}
 	continuation, err := store.ClaimHarnessTurn(ctx, ref, modelDelivery, "next-model-hash", until)
 	if err != nil {
 		t.Fatalf("claim model delivery = %+v, %v", continuation.Task, err)
@@ -263,7 +279,6 @@ func verifyHarnessFailedTurn(t *testing.T, store *DB, claim HarnessTurnClaim, th
 	t.Helper()
 	ctx := t.Context()
 	ref := claim.Lease.Ref
-	delivery := HarnessTurnDelivery{TaskUUID: claim.Task.UUID, ToolUUID: claim.Task.ToolUUID, Kind: claim.Task.Kind}
 	for attempt := 1; attempt <= HarnessModelAttempts; attempt++ {
 		if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
 			t.Fatal(err)
@@ -272,11 +287,7 @@ func verifyHarnessFailedTurn(t *testing.T, store *DB, claim HarnessTurnClaim, th
 			t.Fatal(err)
 		}
 		if attempt < HarnessModelAttempts {
-			retry, err := store.ClaimHarnessTurn(ctx, ref, delivery, "retry-hash", time.Now().Add(time.Minute))
-			if err != nil {
-				t.Fatal(err)
-			}
-			claim = retry
+			claim = claimHarnessSubagentTask(t, store, ref, claim.Task.Kind)
 		}
 	}
 	state, err := store.HarnessTurnState(ctx, ref)

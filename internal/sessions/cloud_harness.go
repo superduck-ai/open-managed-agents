@@ -100,13 +100,25 @@ func validateHarnessInputs(session db.Session, events []db.SessionEvent) error {
 	return nil
 }
 
+func (h *Handler) harnessModelSession(ctx context.Context, code db.CodeSession, lease db.HarnessTurnLease, phase db.HarnessModelPhase) (db.Session, error) {
+	ref := lease.Ref
+	if phase == db.HarnessModelStart && ref.EffectiveThreadUUID() == ref.SessionUUID {
+		if code.UUID != lease.CodeSessionUUID || code.OrganizationUUID != ref.OrganizationUUID || code.WorkspaceUUID != ref.WorkspaceUUID || code.SessionUUID != ref.SessionUUID || code.SessionExternalID == "" {
+			return db.Session{}, db.ErrWorkerEpochMismatch
+		}
+		return db.Session{UUID: ref.SessionUUID, ExternalID: code.SessionExternalID, OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID}, nil
+	}
+	session, found, err := h.db.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
+	if err == nil && (!found || session.OrganizationUUID != ref.OrganizationUUID) {
+		return db.Session{}, db.ErrNotFound
+	}
+	return session, err
+}
+
 func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.CodeSession, lease db.HarnessTurnLease, phase db.HarnessModelPhase, payloads []json.RawMessage, completion *db.HarnessModelCompletion) error {
-	session, found, err := h.db.GetSessionByUUID(ctx, lease.Ref.WorkspaceUUID, lease.Ref.SessionUUID)
+	session, err := h.harnessModelSession(ctx, codeSession, lease, phase)
 	if err != nil {
 		return err
-	}
-	if !found || session.OrganizationUUID != lease.Ref.OrganizationUUID {
-		return db.ErrNotFound
 	}
 	var events []db.SessionEvent
 	now := time.Now().UTC()
@@ -149,19 +161,36 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 			return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 		}
 	}
-	if slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.status_idle" }) {
-		h.codeSessions.TriggerHarnessTurnDispatch()
-	}
-	if slices.ContainsFunc(events, func(event db.SessionEvent) bool { return event.EventType == "session.thread_status_idle" }) {
-		h.codeSessions.TriggerHarnessWake()
-		h.codeSessions.TriggerHarnessTurnDispatch()
-	}
+	wakeAfterHarnessCommit(h.codeSessions, session, events, false)
 	h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 	err = h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
 	if exhausted {
 		return errors.Join(errHarnessSettlementExhausted, err)
 	}
 	return err
+}
+
+type harnessCommitWaker interface {
+	TriggerHarnessSessionWake(db.HarnessTurnRef)
+	TriggerHarnessSessionTurnDispatch(db.HarnessTurnRef)
+}
+
+func wakeAfterHarnessCommit(waker harnessCommitWaker, session db.Session, events []db.SessionEvent, dispatched bool) {
+	scope := db.HarnessTurnRef{OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID}
+	turnReady := false
+	for _, event := range events {
+		if event.EventType == "session.thread_status_idle" {
+			waker.TriggerHarnessSessionWake(scope)
+			turnReady = true
+			break
+		}
+		if event.EventType == "session.status_idle" {
+			turnReady = true
+		}
+	}
+	if turnReady && !dispatched {
+		waker.TriggerHarnessSessionTurnDispatch(scope)
+	}
 }
 
 func (h *Handler) harnessModelCompletion(ctx context.Context, ref db.HarnessTurnRef, completion db.HarnessModelCompletion) (*db.HarnessModelCompletion, error) {
@@ -308,7 +337,11 @@ func (h *Handler) PublishHarnessDelegation(ctx context.Context, code db.CodeSess
 	if err != nil {
 		return err
 	}
-	h.codeSessions.TriggerHarnessTurnDispatch()
+	h.codeSessions.TriggerHarnessSessionTurnDispatch(db.HarnessTurnRef{
+		OrganizationUUID: lease.Ref.OrganizationUUID,
+		WorkspaceUUID:    lease.Ref.WorkspaceUUID,
+		SessionUUID:      lease.Ref.SessionUUID,
+	})
 	if len(published) > 0 {
 		h.enqueueWebhooksForSessionEvents(ctx, code.WorkspaceUUID, code.SessionExternalID, published)
 	}

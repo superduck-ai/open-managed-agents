@@ -1045,7 +1045,7 @@ func TestWorkerToolResumeWakeDistinctIDSurvivesPriorWakeAck(t *testing.T) {
 	ref := testDeliveryRef()
 	session := db.Session{UUID: ref.SessionUUID, OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID}
 	sender := queue.InputSender(session)
-	consumer := queue.resumes
+	consumer := queue.continuations
 	message := cloudharness.InputMessage{GroupID: cloudharness.ThreadID(ref.ThreadUUID), Content: cloudharness.ToolResultReady{}}
 
 	toolID := uuid.NewString()

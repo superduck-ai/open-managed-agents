@@ -1,0 +1,43 @@
+services:
+  postgres:
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        mkdir -p /docker-entrypoint-initdb.d
+        cat <<'EOF' > /docker-entrypoint-initdb.d/10-replication-hba.sh
+        #!/bin/bash
+        echo "host replication all all scram-sha-256" >> "$$PGDATA/pg_hba.conf"
+        EOF
+        chmod +x /docker-entrypoint-initdb.d/10-replication-hba.sh
+        exec docker-entrypoint.sh "$@"
+    command: ["postgres", "-c", "max_connections=200", "-c", "wal_level=replica", "-c", "max_wal_senders=10", "-c", "max_replication_slots=10", "-c", "synchronous_commit=on"]
+  postgres-standby:
+    image: postgres:17
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: bench
+      POSTGRES_PASSWORD: bench
+      PGPASSWORD: bench
+    ports: ["127.0.0.1::5432"]
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        until psql -h postgres -p 5432 -U bench -d bench -c 'SELECT 1' >/dev/null 2>&1; do
+          sleep 0.2
+        done
+        if [ ! -f /var/lib/postgresql/data/PG_VERSION ]; then
+          rm -rf /var/lib/postgresql/data/*
+          pg_basebackup -h postgres -p 5432 -U bench -D /var/lib/postgresql/data -Fp -Xs -P -R
+          echo "primary_conninfo = 'host=postgres port=5432 user=bench password=bench application_name=standby1'" >> /var/lib/postgresql/data/postgresql.auto.conf
+          chown -R postgres:postgres /var/lib/postgresql/data
+          chmod 700 /var/lib/postgresql/data
+        fi
+        exec docker-entrypoint.sh postgres -c max_connections=200 -c hot_standby=on
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bench -d bench"]
+      interval: 1s
+      retries: 45

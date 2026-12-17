@@ -29,6 +29,13 @@ type sessionThreadRow struct {
 	DeletedAt              *time.Time                `db:"deleted_at"`
 }
 
+type sessionEventThreadRow struct {
+	UUID          string `db:"uuid"`
+	ExternalID    string `db:"external_id"`
+	Status        string `db:"status"`
+	AgentSnapshot []byte `db:"agent_snapshot"`
+}
+
 type primaryThreadIdentity struct {
 	UUID       string `db:"uuid"`
 	ExternalID string `db:"external_id"`
@@ -70,6 +77,9 @@ type SessionThreadMapper interface {
 	ListSubagentNames(ctx context.Context, workspaceUUID string, externalIDs []string) ([]sessionThreadNameRow, error)
 	Insert(ctx context.Context, params sessionThreadWriteParams) (sessionThreadRow, error)
 	InsertIfAbsent(ctx context.Context, params sessionThreadWriteParams) (sessionThreadRow, bool, error)
+	FindEventPrimary(ctx context.Context, workspaceUUID, sessionUUID string) (sessionEventThreadRow, error)
+	FindEventThread(ctx context.Context, workspaceUUID, sessionUUID, threadExternalID string) (sessionEventThreadRow, error)
+	HasActiveThread(ctx context.Context, workspaceUUID, sessionUUID string) (bool, error)
 	FindPrimary(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionThreadRow, error)
 	FindPrimaryIdentity(ctx context.Context, workspaceUUID, sessionExternalID string) (primaryThreadIdentity, bool, error)
 	FindByUUID(ctx context.Context, orgUUID, workspaceUUID, sessionUUID, threadUUID string) (sessionThreadRow, error)

@@ -29,25 +29,31 @@ func newMemoryAffinityStore() *memoryAffinityStore {
 }
 
 func (s *memoryAffinityStore) Get(_ context.Context, sessionUUID string) (AffinityEntry, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.gets.Add(1)
 	if s.getErr != nil {
 		return AffinityEntry{}, false, s.getErr
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	entry, ok := s.entries[sessionUUID]
 	return entry, ok, nil
 }
 
 func (s *memoryAffinityStore) Set(_ context.Context, sessionUUID string, entry AffinityEntry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.sets.Add(1)
 	if s.setErr != nil {
 		return s.setErr
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.entries[sessionUUID] = entry
 	return nil
+}
+
+func (s *memoryAffinityStore) setWriteError(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setErr = err
 }
 
 func TestAffinityWriteCacheThrottlesOnlyDirectAndRetriesFailures(t *testing.T) {
@@ -68,11 +74,11 @@ func TestAffinityWriteCacheThrottlesOnlyDirectAndRetriesFailures(t *testing.T) {
 		t.Fatalf("subagent thread should not update session affinity, got %d writes", store.sets.Load())
 	}
 
-	store.setErr = errors.New("transient redis error")
+	store.setWriteError(errors.New("transient redis error"))
 	worker.recordSessionAffinity(session, session, true)
 	waitForAffinitySets(t, store, 1)
 
-	store.setErr = nil
+	store.setWriteError(nil)
 	worker.recordSessionAffinity(session, session, true)
 	waitForAffinitySets(t, store, 2)
 
@@ -176,7 +182,11 @@ func TestDirectDispatchAcceptedBypassesGlobalQueue(t *testing.T) {
 		t.Fatal("timed out waiting for direct delivery")
 	}
 
-	info, err := queue.turns.Info(ctx)
+	observer, err := queue.js.Consumer(ctx, TurnsStreamName, TurnsConsumerName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := observer.Info(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -313,6 +323,14 @@ func TestDirectDispatchOfflineOrFailOpenFallsBackToGlobalQueue(t *testing.T) {
 }
 
 func TestDirectResumeEnforcesTurnsQuota(t *testing.T) {
+	t.Run("four", func(t *testing.T) { checkDirectResumeQuota(t, 4, 3, false) })
+	t.Run("mixed", func(t *testing.T) { checkDirectResumeQuota(t, 4, 3, true) })
+	t.Run("five", func(t *testing.T) { checkDirectResumeQuota(t, 5, 4, false) })
+	t.Run("mixed64", func(t *testing.T) { checkDirectResumeQuota(t, 64, 51, true) })
+}
+
+func checkDirectResumeQuota(t *testing.T, limit, resumeLimit int, globalFirst bool) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -321,19 +339,19 @@ func TestDirectResumeEnforcesTurnsQuota(t *testing.T) {
 	queue.WithAffinityStore(store)
 
 	worker := New(nil, queue, slog.New(slog.DiscardHandler)).
-		WithMaxConcurrentDeliveries(5).
+		WithMaxConcurrentDeliveries(limit).
 		WithWorkerID("worker-quota").
 		WithIncarnation("inc-quota")
 
-	startedResumes := make(chan struct{}, 5)
-	startedTurn := make(chan struct{}, 1)
+	startedResumes := make(chan struct{}, limit)
+	startedTurn := make(chan struct{}, limit)
 	release := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		worker.consume(ctx, time.Second, func(_ context.Context, _ int, msg jetstream.Msg, payload []byte) {
 			if msg != nil {
-				return
+				payload = msg.Data()
 			}
 			env, err := decodeDelivery(payload)
 			if err != nil {
@@ -346,6 +364,7 @@ func TestDirectResumeEnforcesTurnsQuota(t *testing.T) {
 				return
 			}
 			startedTurn <- struct{}{}
+			<-release
 		})
 	}()
 	t.Cleanup(func() {
@@ -364,15 +383,20 @@ func TestDirectResumeEnforcesTurnsQuota(t *testing.T) {
 		WorkspaceUUID:    ref.WorkspaceUUID,
 	}).(natsInputSender)
 
-	for range 4 {
+	for i := range resumeLimit {
+		direct := i != 0 || !globalFirst
 		accepted, err := sender.SendToInputQueueWithRoute(ctx, cloudharness.InputMessage{
 			GroupID: cloudharness.ThreadID(ref.SessionUUID),
 			Content: cloudharness.ToolResultReady{},
-		}, uuid.NewString(), true)
-		if err != nil || !accepted {
-			t.Fatalf("expected direct resume within 80%% quota to be accepted: accepted=%t err=%v", accepted, err)
+		}, uuid.NewString(), direct)
+		if err != nil || accepted != direct {
+			t.Fatalf("direct=%t accepted=%t err=%v", direct, accepted, err)
 		}
-		<-startedResumes
+		select {
+		case <-startedResumes:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
 
 	overflowResume, err := sender.SendToInputQueueWithRoute(ctx, cloudharness.InputMessage{
@@ -383,17 +407,29 @@ func TestDirectResumeEnforcesTurnsQuota(t *testing.T) {
 		t.Fatal(err)
 	}
 	if overflowResume {
-		t.Fatal("5th concurrent direct resume should be rejected to preserve 20% turns quota")
+		t.Fatal("excess concurrent direct resume should be rejected to preserve 20% turns quota")
 	}
 
-	turnAccepted, err := sender.SendToInputQueueWithRoute(ctx, cloudharness.InputMessage{
-		GroupID: cloudharness.ThreadID(ref.SessionUUID),
-		Content: cloudharness.UserMessage{Text: "reserved turn slot"},
-	}, uuid.NewString(), true)
-	if err != nil || !turnAccepted {
-		t.Fatalf("direct turn should use reserved 20%% slot: accepted=%t err=%v", turnAccepted, err)
+	for i := range limit - resumeLimit {
+		direct := i%2 == 0
+		turnAccepted, err := sender.SendToInputQueueWithRoute(ctx, cloudharness.InputMessage{
+			GroupID: cloudharness.ThreadID(ref.SessionUUID),
+			Content: cloudharness.UserMessage{Text: "reserved turn slot"},
+		}, uuid.NewString(), direct)
+		if err != nil || turnAccepted != direct {
+			t.Fatalf("turn %d direct=%t accepted=%t err=%v", i, direct, turnAccepted, err)
+		}
+		select {
+		case <-startedTurn:
+		case <-startedResumes:
+			t.Fatal("overflow resume used a reserved turn slot")
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
-	<-startedTurn
+	if len(worker.deliverySlots) != limit || len(worker.resumesSlots) != resumeLimit {
+		t.Fatalf("active=%d resumes=%d", len(worker.deliverySlots), len(worker.resumesSlots))
+	}
 }
 
 func TestResumesQuotaPreservesTurnsCapacity(t *testing.T) {
@@ -401,6 +437,9 @@ func TestResumesQuotaPreservesTurnsCapacity(t *testing.T) {
 		limit      int
 		wantResume int
 	}{
+		{2, 1},
+		{3, 2},
+		{4, 3},
 		{5, 4},
 		{6, 4},
 		{32, 25},
@@ -435,9 +474,13 @@ func TestNextWorkPropagatesRecoveryInputUUID(t *testing.T) {
 
 func waitForDirectSubscriber(t *testing.T, ctx context.Context, queue *Queue, _, _ string) {
 	t.Helper()
+	observer, err := queue.js.Consumer(ctx, TurnsStreamName, TurnsConsumerName)
+	if err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.After(3 * time.Second)
 	for {
-		info, err := queue.turns.Info(ctx)
+		info, err := observer.Info(ctx)
 		if err == nil && info.NumWaiting >= 1 {
 			return
 		}

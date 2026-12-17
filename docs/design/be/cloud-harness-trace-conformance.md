@@ -1,6 +1,6 @@
 # Cloud Harness 轨迹一致性测试
 
-目前可导出 25 个[协议模型](cloud-harness-protocol-model.md)的 ITF 轨迹。P1 用 9 条固定轨迹重放 sandbox 和 toolWake。P2 已接入 6 条 Outbox、10 条 ToolExecution 和 10 条主回合固定轨迹，使用嵌入式 JetStream、可终止的子进程和本地 HTTP 替身。P3 已接入队列与取消的 23 条、审批与执行的 9 条、子代理与异步工具的 10 条、预算与回合的 8 条、压缩与队列的 10 条、分片交接与发布的 9 条固定轨迹，以及六组并发事务测试。P4 增加提交结果未知的 7 条、续租与接管的 8 条、用量结算的 7 条、软预算的 17 条和模型请求崩溃的 14 条固定轨迹，在预算恢复、队列中断、提交结果未知、续租和用量结算五个模型上搜索双事务交错，并自动缩减状态偏差。
+目前可导出 25 个[协议模型](cloud-harness-protocol-model.md)的随机 ITF 轨迹，另有 stickyDispatch 的 3 条固定轨迹。P1 用 9 条固定轨迹重放 sandbox 和 toolWake。P2 已接入 6 条 Outbox、10 条 ToolExecution 和 10 条主回合固定轨迹，使用嵌入式 JetStream、可终止的子进程和本地 HTTP 替身。P3 已接入队列与取消的 23 条、审批与执行的 9 条、子代理与异步工具的 10 条、预算与回合的 8 条、压缩与队列的 10 条、旧分片交接与发布的 9 条兼容轨迹，以及六组并发事务测试。P4 增加提交结果未知的 7 条、续租与接管的 8 条、用量结算的 7 条、软预算的 17 条和模型请求崩溃的 14 条固定轨迹，在预算恢复、队列中断、提交结果未知、续租和用量结算五个模型上搜索双事务交错，并自动缩减状态偏差。
 
 [Token 账本](cloud-harness-llm-ledger.md#协议验证)的 ledger 和 usageRollup 模型仅导出抽象 ITF 轨迹。用量汇总另有 PostgreSQL 测试逐步对照全量查询。metering 模型重放公开计量和预算事务。softBudget 模型重放 Worker 直连发送、准入、结算与换代。
 
@@ -18,7 +18,8 @@
 | `just model-traces-outbox` | 只重放 Outbox，使用隔离 PostgreSQL 和本机临时 JetStream |
 | `just model-traces-execution` | 重放工具执行轨迹并运行迟到 OAuth、并发对象结果的 PG 回归 |
 | `just model-traces-main` | 重放主回合，并验证策略拒绝、启动前终态保护和重试状态恢复 |
-| `just model-traces-shard-outbox` | 用隔离 PG、嵌入式 JetStream 和两个独立连接检查分片交接、发布回写和接管提交 |
+| `just model-traces-sticky` | 在隔离 PG 重放 3 条固定轨迹，使用 miniredis、嵌入式 NATS 和可终止的直投接收子进程 |
+| `just model-traces-shard-outbox` | 用隔离 PG、嵌入式 JetStream 和两个独立连接检查模拟交接、发布回写和接管提交 |
 | `just model-traces-compaction-queue` | 检查压缩和后继输入的派发顺序，并让工具结果压缩与用户中断并发提交 |
 | `just model-traces-budget-harness` | 重放预算触顶、回合挂起和恢复，并发执行挂起与提额或移除预算 |
 | `just model-traces-subagent-wake` | 重放子代理与异步工具的完成顺序，并发提交子代理拒绝和 Read 结果 |
@@ -29,7 +30,7 @@
 | `just model-traces-renewal` | 重放心跳结果未知、等锁过期和接管，检查过期目标、启动和完成时的权限 |
 | `just model-traces-commit-unknown` | 重放领取与结果写入的未知提交结果，检查重试计数、令牌隔离和补偿等待原事务结束 |
 | `just model-traces-queue-cancel` | 重放 queueCancel，并发提交第一个回合和用户中断，检查两种合法结果 |
-| `just model-traces-calibrate` | 先跑正常 PG 回归，再用 Go overlay 分别注入沙箱、混合工具、旧唤醒回写、迟到 OAuth、盲重试、冲突审计覆盖、启动前拒绝失败、重试丢失、中断后未恢复运行、漏取消同批调用、子代理拒绝失败、漏唤醒父回合、预算拒绝后未退还尝试次数、摘要越界和刷新后分片重叠，以及预算挂起失租、失租后释放和结束帧后用量覆盖、漏补记和正常提交未绑定共二十个错误变体。必须命中指定的首个分歧，跳过或编译失败均不计成功 |
+| `just model-traces-calibrate` | 先跑正常 PG 回归，再用 Go overlay 分别注入沙箱、混合工具、旧唤醒回写、迟到 OAuth、盲重试、冲突审计覆盖、启动前拒绝失败、重试丢失、中断后未恢复运行、漏取消同批调用、子代理拒绝失败、漏唤醒父回合、预算拒绝后未退还尝试次数、摘要越界和刷新后分片重叠，以及预算挂起失租、失租后释放和结束帧后用量覆盖、漏补记和正常提交未绑定共二十个错误变体。旧唤醒回写变体同时检查 Outbox 和 Sticky 换代，后者必须在第 5 步发现新唤醒被清除。必须命中指定的首个分歧，跳过或编译失败均不计成功 |
 
 [导出器](../../../scripts/harness-traces.mjs)把每次运行放在 `tmp/harness-traces/` 的独立目录。随机探索固定 seed 42、最多 24 步。每个可重放模型按新增的相邻动作对贪心挑选最多 4 条，平局优先较长者。沙箱在 `remove` 或从 ready 进入下一代前截断，文件名标为 `-prefix`，控制台单列未支持边界。完整轨迹保留在上级运行目录。初次样本中的 64 条沙箱轨迹全都触及 remove，必须保留定向回归覆盖完成和跨代恢复。
 
@@ -116,11 +117,23 @@ Worker 单测使用本地 HTTP 响应重放曾被内联重试覆盖的 10 个输
 
 校准样例从 9 个动作缩到 `reach → start → raiseLimit → park`。历史变体把没有发出的模型请求记作一次尝试，第四步实际为 1、预期为 0。用正常实现重放同一文件应通过。当前仅覆盖上述无参数动作对及状态投影偏差，多事务内部暂停点和任意运行时异常的缩减尚未接入。
 
+## Sticky 直投重放
+
+[Go 驱动](../../../internal/db/harness_sticky_dispatch_postgres_test.go)从真实租约过期后生成的第一代 `turn_recovery` 唤醒开始，扣除准备阶段的 epoch。它用测试时钟条件将首次维护推迟，允许即时直投。发送端走生产 Redis 亲和目录和 Core NATS 请求，目标端用子进程控制接收和回包，父进程驱动生产 PG 领取、模型开始和提交方法。固定轨迹由 `just model-traces-update` 生成，`just model-traces-check` 校验，设置 `HARNESS_TRACE_DIR` 时本模型仍只跑固定轨迹。
+
+| 轨迹 | 故障与断言 |
+| --- | --- |
+| acceptedCrash | 接收端返回 Accepted，领取前被信号终止。PG 保留唤醒，维护时间到达后经全局队列领取并提交。 |
+| lostReply | 子进程收到输入但不回复，发送端超时回退。直投副本先领取，同代重复领取必须返回冲突。 |
+| lateReceipt | 第一代直投领取后租约过期，Sweeper 生成第二代输入。延后第一代 PubAck 的 PG 回写，检查新唤醒仍可发布、旧输入无法解析、旧 epoch 提交被拒绝。 |
+
+每步检查 PG 的租约、唤醒、业务时间、回复数量和 JetStream 消息身份。已被当前执行者领取的消息从可领取集合扣除，提交成功后才 Ack。直接接收、回执集合和调用顺序由驱动维护。测试未启动完整 Worker 或维护循环，也没有模拟真实 Redis 网络分区。容量竞争由 [Worker 单测](../../../internal/harnessworker/affinity_test.go)覆盖。
+
 ## P3 分片交接与发布重放
 
-[组合模型](../../../specs/cloud-harness/shardOutbox.qnt)从单个用户输入已收到 PubAck、尚未写入 `published_at` 开始。新 Worker 加入后，旧 Worker 刷新视图前两者都可拉取。刷新只改变后续拉取权。旧 Worker 持有有效租约时仍可提交，新 Worker 遇到冲突应延迟重投。旧租约过期后，新 Worker 领取更高 epoch，旧结果必须被拒绝。允许两次模型调用，只允许一条持久化回复。
+这组历史轨迹只保留发布、交接与提交回归。当前路由的验证边界见[协议模型](cloud-harness-protocol-model.md#sticky-直投与全局回退)。
 
-[重放器](../../../internal/db/harness_shard_outbox_postgres_test.go)使用实际 32 分片算法选择发生交接的一个会话分片，两个 NATS 连接共享其持久消费者。发布子进程可在 PubAck 后被终止。若回合仍可派发，重扫快照可在去重窗口内重发，或等到原消息已确认且去重窗口过期再重发。后者产生新消息，必须通过数据库终态确认，不能再调用模型。并发回归在第二次领取后同时提交两个 epoch 的结果，再重放旧快照。负向校准让两名 Worker 都领取全部分片，要求 `oldOwnerTest` 第 4 步检测到视图未收敛。
+[重放器](../../../internal/db/harness_shard_outbox_postgres_test.go)在测试中模拟新旧拉取者的交接，两个 NATS 连接共享全局持久消费者。发布子进程可在 PubAck 后被终止。若回合仍可派发，重扫快照可在去重窗口内重发，或等到原消息已确认且去重窗口过期再重发。后者产生新消息，必须通过数据库终态确认，不能再调用模型。并发回归在第二次领取后同时提交两个 epoch 的结果，再重放旧快照。负向校准修改重放器的 `owns`，让两个逻辑 Worker 在刷新后都能拉取，要求 `oldOwnerTest` 第 4 步检测到视图未收敛。
 
 成员加入和刷新由命令驱动，直接调整数据库租约时间，缩短测试消费者 AckWait 和去重窗口。外部模型由本地 HTTP 替身响应。检查范围为一次加入、一次换代或延迟重试、一次重扫。未启动生产 Worker 主循环，未验证 KV 心跳失效、跨节点网络分区或多副本选主。活性依赖视图最终刷新、重投可达和后续事务成功。
 
@@ -180,7 +193,7 @@ Worker 单测使用本地 HTTP 响应重放曾被内联重试覆盖的 10 个输
 
 ## P2 主回合重放
 
-[主回合测试](../../../internal/db/harness_main_trace_postgres_test.go)在隔离 PG 创建一个已发布的文本回合。父进程调用生产队列和 DB 方法，按命令切换两个逻辑 Worker，子进程请求本地模型替身并持有响应。`crash` 杀死子进程，`expire` 使 PG 租约过期，`redeliver` 和 `wake` 从同一消费者等待 AckWait 或 NakWithDelay 后的真实重投。提交后丢 Ack 用暂缓确认模拟。分片归属和故障预算由驱动维护，不启动完整 Worker 服务。随机轨迹遇到 `parkTool` 或 `parkBudget` 时仅选择此前的前缀。
+[主回合测试](../../../internal/db/harness_main_trace_postgres_test.go)在隔离 PG 创建一个已发布的文本回合。父进程调用生产队列和 DB 方法，按命令切换两个逻辑 Worker，子进程请求本地模型替身并持有响应。`crash` 杀死子进程，`expire` 使 PG 租约过期，`redeliver` 和 `wake` 从同一消费者等待 AckWait 或 NakWithDelay 后的真实重投。提交后丢 Ack 用暂缓确认模拟。下一位消费者和故障预算由驱动维护，不启动完整 Worker 服务。随机轨迹遇到 `parkTool` 或 `parkBudget` 时仅选择此前的前缀。
 
 | 轨迹 | 逐步核对的结果 |
 | --- | --- |
@@ -193,7 +206,7 @@ Worker 单测使用本地 HTTP 响应重放曾被内联重试覆盖的 10 个输
 
 ## P2 Outbox 重放
 
-[集成测试](../../../internal/db/harness_outbox_trace_postgres_test.go)复用混合工具 fixture。A 结算生成第一代 wake，唤醒内联 B。B 提交结果后等待 C，C 结算产生第二代 wake，唤醒模型。两个输入 UUID 必须不同。每条轨迹独享 PG schema、仅绑定 loopback 的 NATS Server 和临时文件存储。子进程通过 stdin 接收唤醒快照和调度指令，不传数据库连接串。
+[集成测试](../../../internal/db/harness_outbox_trace_postgres_test.go)复用混合工具 fixture。每次进程内续跑都从下一任务读取 `InputUUID`，沿用原 Turn UUID 或前一次唤醒 UUID 会被 PG 拒绝。A 结算生成第一代 wake，唤醒内联 B。B 提交结果后等待 C，C 结算产生第二代 wake，唤醒模型。两个输入 UUID 必须不同。每条轨迹独享 PG schema、仅绑定 loopback 的 NATS Server 和临时文件存储。子进程通过 stdin 接收唤醒快照和调度指令，不传数据库连接串。
 
 ```mermaid
 sequenceDiagram
@@ -214,7 +227,7 @@ sequenceDiagram
     P->>J: ack 双向确认
 ```
 
-图中是正常顺序。固定轨迹还覆盖扫描后发送前杀进程、入队后确认前杀进程、确认后回写前杀进程、两个发布者同时扫描、旧回写跨代迟到和去重过期后同代两份消息。崩溃要求子进程实际被信号终止。过期通过暂时缩短当前 Stream 的去重窗口实现，另发一个独立探针，直到相同 ID 被重新接受才移除探针并恢复窗口。探针不匹配工作分片的消费过滤器。
+图中是正常顺序。固定轨迹还覆盖扫描后发送前杀进程、入队后确认前杀进程、确认后回写前杀进程、两个发布者同时扫描、旧回写跨代迟到和去重过期后同代两份消息。崩溃要求子进程实际被信号终止。过期通过暂时缩短当前 Stream 的去重窗口实现，另发一个独立探针，直到相同 ID 被重新接受才移除探针并恢复窗口。探针不匹配全局工作队列的消费过滤器。
 
 每步读取 PG 的待发布项、B 的结果、模型任务状态，并枚举 Stream 中仍保存的消息，检查作用域、输入 UUID、去重键及每代数量。第二代提交只表示模型任务已领取，确认前再尝试重复领取，必须被现有租约拒绝。发布者阶段来自进程屏障，seen 是按接受与过期事件记录的历史。真实发布调用为 `Queue.InputSender`，调度器直接执行扫描、回写、消费和 DoubleAck。未启动完整的后台扫描循环、模型调用或生产 Worker 主程序。Ack 和 Mark 相对顺序由轨迹指定，无法据此证明线上调用顺序始终正确。
 
@@ -322,7 +335,7 @@ flowchart TD
 | 0 轨迹合同 | 在 `specs/cloud-harness` 增加测试用动作包装或显式选择参数，保持原 TLC 状态空间。Node 解析 ITF，`internal/testutil/harnesstrace` 负责重放合同、版本校验和诊断 | 12 个模型均可导出。所有支持的分支能仅凭前态和命令区分。缺失参数、未知动作和版本漂移明确失败。对照包装前后的可达边，不能只比状态数 |
 | 1 PG 重放 | 在 `internal/db` 的 integration 测试中复用 `newHarnessControlTurn`、`boundProvisionForTest` 和现有工具事件 fixture。先实现 sandbox、toolWake 的少量完整路径，不支持的路径单列 | 能重新发现沙箱双崩溃和混合工具过早确认。修复版重复 20 次结果相同，能指出第一条错误边。先跑固定轨迹，再引入生成样本 |
 | 2 跨系统 | 加入 outbox、toolExecution、harness。用嵌入式 JetStream、本地 HTTP E2B/MCP 替身、隔离 PG 和可退出的 Worker 子进程 | 区分外部未执行、已执行响应丢失、PG 已提交返回丢失。能检测重复副作用、无持久受理的 Ack、过期写入及无法继续推进 |
-| 3 组合交错 | 依次覆盖 turnQueue + cancellation、approval + toolExecution、subagent + toolWake、budget + harness、compaction + turnQueue、shardOwnership + harness | 每组至少有一个确定性竞态、一个故障恢复场景和一个能触发失败的错误变体。每次只关联共享身份和必要字段 |
+| 3 组合交错 | 依次覆盖 turnQueue + cancellation、approval + toolExecution、subagent + toolWake、budget + harness、compaction + turnQueue、stickyDispatch + harness | 每组至少有一个确定性竞态、一个故障恢复场景和一个能触发失败的错误变体。每次只关联共享身份和必要字段 |
 | 4 持续探索 | 固定回归集、按变更挑选的短探索和夜间扩大搜索分开。仅在获得授权的 CI 或本地隔离环境执行 | 报告已执行、跳过、未支持、超时、未判定和失败。固定回归零跳过，失败可从归档直接重放 |
 
 ### 最小轨迹合同

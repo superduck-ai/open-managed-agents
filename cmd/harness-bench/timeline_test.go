@@ -27,7 +27,7 @@ func TestExperimentalScope(t *testing.T) {
 			t.Fatal(args, err)
 		}
 	}
-	if _, err := parse([]string{"run", "--case", "graceful", "--strategy", "watch-first"}); err != nil {
+	if _, err := parse([]string{"run", "--case", "graceful", "--strategy", "watch-first"}); err == nil {
 		t.Fatal(err)
 	}
 	for _, strategy := range []string{"fixed", "lease-tail"} {

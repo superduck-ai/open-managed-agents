@@ -4,8 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"hash/crc32"
 	"log/slog"
-	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
@@ -22,6 +22,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesssupervisor"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
@@ -41,14 +42,19 @@ const (
 var errNeedsRedelivery = errors.New("harness turn needs redelivery")
 
 type Worker struct {
+	registry               *harnesssupervisor.Registry
+	drainTimeout           time.Duration
 	deliverySlots          chan struct{}
 	resumesSlots           chan struct{}
+	continuationsSlots     chan struct{}
+	resumeArbiter          *resumeQuotaArbiter
 	database               *db.DB
 	objects                storage.ObjectStore
 	eventPayloads          *eventpayload.Store
 	queue                  *Queue
 	affinity               AffinityStore
 	affinityWrites         *affinityWriteCache
+	affinityState          *affinityLifecycle
 	directModels           *messages.DirectExecutor
 	turnStarter            modelTurnStarter
 	directRuntime          harnessDirectRuntime
@@ -69,23 +75,26 @@ type Worker struct {
 	turnContinuation       TurnContinuationHandler
 	clock                  func() time.Time
 	agentSpans             *agentspans.Sink
-	primaryThreads         *sync.Map
+	spanPrimary            func(context.Context, string, string, string) string
 	threadPrefixes         *threadPrefixCache
 }
 
 func New(database *db.DB, queue *Queue, logger *slog.Logger) *Worker {
+	resumesSlots, continuationsSlots, resumeArbiter := newResumesQuota(DefaultMaxConcurrentDeliveries)
 	worker := &Worker{
-		deliverySlots:  make(chan struct{}, DefaultMaxConcurrentDeliveries),
-		resumesSlots:   newResumesQuotaSlots(DefaultMaxConcurrentDeliveries),
-		database:       database,
-		eventPayloads:  eventpayload.New(database, nil),
-		queue:          queue,
-		affinityWrites: newAffinityWriteCache(defaultAffinityWriteThrottle),
-		logger:         logger,
-		historyCache:   NewConversationCache(HistoryCacheOptions{Logger: logger}),
-		fileImageCache: attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes),
-		primaryThreads: &sync.Map{},
-		threadPrefixes: newThreadPrefixCache(defaultThreadPrefixCacheEntries),
+		deliverySlots:      make(chan struct{}, DefaultMaxConcurrentDeliveries),
+		resumesSlots:       resumesSlots,
+		continuationsSlots: continuationsSlots,
+		resumeArbiter:      resumeArbiter,
+		database:           database,
+		eventPayloads:      eventpayload.New(database, nil),
+		queue:              queue,
+		affinityWrites:     newAffinityWriteCache(defaultAffinityWriteThrottle),
+		affinityState:      newAffinityLifecycle(),
+		logger:             logger,
+		historyCache:       NewConversationCache(HistoryCacheOptions{Logger: logger}),
+		fileImageCache:     attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes),
+		threadPrefixes:     newThreadPrefixCache(defaultThreadPrefixCacheEntries),
 	}
 	if pipeline, rt, err := worker.buildStepPipeline(); err == nil {
 		worker.pipeline = pipeline
@@ -115,6 +124,11 @@ func (w *Worker) WithHistoryCache(cache *ConversationCache) *Worker {
 	return w
 }
 
+func (w *Worker) WithRegistry(r *harnesssupervisor.Registry) *Worker {
+	w.registry = r
+	return w
+}
+
 func (w *Worker) WithWorkerID(workerID string) *Worker {
 	w.workerID = workerID
 	return w
@@ -134,6 +148,9 @@ func (w *Worker) recordSessionAffinity(sessionUUID, threadUUID string, isDirect 
 	if w == nil || w.affinity == nil || w.workerID == "" || w.incarnation == "" || sessionUUID == "" {
 		return
 	}
+	if w.affinityState != nil && w.affinityState.isDraining() {
+		return
+	}
 	if threadUUID != "" && threadUUID != sessionUUID {
 		return
 	}
@@ -148,11 +165,11 @@ func (w *Worker) recordSessionAffinity(sessionUUID, threadUUID string, isDirect 
 		Incarnation: w.incarnation,
 		UpdatedAt:   now.UTC(),
 	}
-	go func() {
-		if err := store.Set(context.Background(), sessionUUID, entry); err == nil {
+	w.affinityState.launch(func(writeCtx context.Context) {
+		if err := store.Set(writeCtx, sessionUUID, entry); err == nil {
 			writes.markWritten(sessionUUID, now)
 		}
-	}()
+	})
 }
 
 func (w *Worker) WithAgentSpans(sink *agentspans.Sink) *Worker {
@@ -231,6 +248,7 @@ func (w *Worker) executeDelivery(ctx context.Context, message jetstream.Msg, tim
 	if err != nil {
 		return errors.Join(err, message.Term())
 	}
+	message = observeDelivery(execute, message, delivery.resumeKind() != "", w.now)
 	return w.runDelivery(execute, delivery, message, loop)
 }
 
@@ -245,7 +263,7 @@ func (w *Worker) executeDirectDelivery(ctx context.Context, payload []byte, time
 }
 
 func (w *Worker) runDelivery(ctx context.Context, delivery deliveryEnvelope, message jetstream.Msg, loop *deliveryLoop) error {
-	ref, work := delivery.Turn, delivery.claim()
+	ref, work := delivery.Turn, delivery.claim(message != nil)
 	if kind := delivery.resumeKind(); kind != "" {
 		task, found, err := w.database.HarnessResumeWork(ctx, ref, kind)
 		if err != nil {
@@ -268,6 +286,7 @@ func (w *Worker) runDelivery(ctx context.Context, delivery deliveryEnvelope, mes
 }
 
 func nextWork(delivery db.HarnessTurnDelivery, task db.HarnessTask) db.HarnessTurnDelivery {
+	delivery.FromTurnsQueue = false
 	delivery.TaskUUID, delivery.ToolUUID, delivery.Kind = task.UUID, task.ToolUUID, task.Kind
 	if task.InputUUID != "" {
 		delivery.InputUUID = task.InputUUID
@@ -287,6 +306,10 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 	defer watcher.close()
 	tokenHash := auth.HashAPIKey(token)
 	claim, err := w.database.ClaimHarnessTurn(ctx, ref, work, tokenHash, time.Now().Add(leaseDuration))
+	claim.Lease.DirectDelivery = message == nil
+	if w.registry != nil && message == nil && err == nil && input.resumeKind() == "" && !claim.Superseded && !terminal(claim.State) {
+		defer w.registry.Track(claim.CodeSession.SessionExternalID, claim.Lease, tokenHash)()
+	}
 	if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState) {
 		return nil, ackMessage(ctx, message)
 	}
@@ -302,6 +325,9 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 	}
 	if claim.Superseded {
 		return &claim.Task, nil
+	}
+	if claim.RecoveryScheduled {
+		return nil, ackMessage(ctx, message)
 	}
 	if terminal(claim.State) {
 		if err := ackMessage(ctx, message); err != nil {
@@ -335,15 +361,29 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 	return w.settle(ctx, claim, message, workResult{serving: loop != nil, controlled: watcher.cancelled(), runErr: runErr, heartbeatErr: heartbeatErr})
 }
 
+func firstHeartbeatDelay(turnID string) time.Duration {
+	if turnID == "" {
+		return heartbeatPeriod
+	}
+	const earliest = 2 * time.Second
+	const phases = uint32((heartbeatPeriod-earliest)/time.Millisecond + 1)
+	return earliest + time.Duration(crc32.ChecksumIEEE([]byte(turnID))%phases)*time.Millisecond
+}
+
 func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, lease db.HarnessTurnLease, message jetstream.Msg, done chan<- error) {
-	ticker := time.NewTicker(heartbeatPeriod)
+	ticker := time.NewTicker(firstHeartbeatDelay(lease.Ref.UUID))
 	defer ticker.Stop()
+	first := true
 	for {
 		select {
 		case <-ctx.Done():
 			done <- nil
 			return
 		case <-ticker.C:
+			if first {
+				ticker.Reset(heartbeatPeriod)
+				first = false
+			}
 			err := w.database.RenewHarnessTurn(ctx, lease, time.Now().Add(leaseDuration))
 			if err == nil && message != nil {
 				err = message.InProgress()

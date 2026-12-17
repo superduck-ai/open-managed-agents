@@ -78,7 +78,7 @@ func TestShutdownCanceledClaim(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stop()
 	input := deliveryEnvelope{Kind: userInputKind, Turn: db.HarnessTurnRef{UUID: "turn"}}
-	work := input.claim()
+	work := input.claim(true)
 	shutdownClaim := func(ctx context.Context, serving bool, input deliveryEnvelope, work db.HarnessTurnDelivery, err error) bool {
 		retry, checkErr := (&Worker{}).shutdownClaim(ctx, serving, input, work, db.HarnessTurnClaim{}, "", err)
 		if checkErr != nil {
@@ -101,7 +101,7 @@ func TestShutdownCanceledClaim(t *testing.T) {
 			t.Fatal(other)
 		}
 	}
-	for _, phase := range []string{"lookup", "begin", "transaction"} {
+	for _, phase := range []string{"begin", "transaction"} {
 		if !shutdownClaim(ctx, true, input, work, canceled(phase, context.Canceled)) {
 			t.Fatal(phase)
 		}

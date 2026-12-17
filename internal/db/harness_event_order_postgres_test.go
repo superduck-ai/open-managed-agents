@@ -124,6 +124,9 @@ func TestHarnessInputConfirmationPrecedesModelStartPostgres(t *testing.T) {
 		!started[0].ProcessedAt.Equal(startedAt) || started[1].UUID != start.UUID || !started[1].ProcessedAt.Equal(startedAt) {
 		t.Fatalf("model start did not follow input confirmation: %+v, %v", started, err)
 	}
+	if started[1].ThreadExternalID == nil || *started[1].ThreadExternalID != "sthr_harness" || started[1].ThreadUUID == nil || *started[1].ThreadUUID == "" {
+		t.Fatalf("missing primary thread identity on model start: %+v", started[1])
+	}
 	if started[0].ThreadSeq <= 0 || started[1].ThreadSeq != started[0].ThreadSeq+1 {
 		t.Fatalf("expected dense thread_seq across MarkInputProcessed and Insert: input=%d start=%d", started[0].ThreadSeq, started[1].ThreadSeq)
 	}

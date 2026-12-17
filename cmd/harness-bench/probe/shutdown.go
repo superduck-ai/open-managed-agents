@@ -1,22 +1,18 @@
 package probe
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
+
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
-
-	"github.com/nats-io/nats.go"
 )
 
 type Stage struct {
-	At    time.Time `json:"at"`
-	Name  string    `json:"name"`
-	Shard int       `json:"shard"`
+	At   time.Time `json:"at"`
+	Name string    `json:"name"`
 }
 
 func StagePath(dir string, pid int) string {
@@ -32,23 +28,17 @@ var stageFile = sync.OnceValue(func() *os.File {
 	return f
 })
 
-func Mark(name string, shard int) {
+func Mark(name string) {
 	if f := stageFile(); f != nil {
-		_ = json.NewEncoder(f).Encode(Stage{At: time.Now(), Name: name, Shard: shard})
+		_ = json.NewEncoder(f).Encode(Stage{At: time.Now(), Name: name})
 	}
 }
 
-func WatchFirst() bool { return os.Getenv("BENCH_STRATEGY") == "watch-first" }
-
-func WatchResult(err error) {
-	switch {
-	case err == nil:
-		return
-	case errors.Is(err, nats.ErrBadSubscription):
-		Mark("watch_already_closed", -1)
-	case errors.Is(err, nats.ErrTimeout), errors.Is(err, context.DeadlineExceeded):
-		Mark("watch_stop_timeout", -1)
-	default:
-		Mark("watch_stop_failed", -1)
+func ReadyPath(dir string, pid int) string {
+	return filepath.Join(dir, "direct-"+strconv.Itoa(pid))
+}
+func DirectReady(incarnation string) {
+	if dir := os.Getenv("BENCH_READY_DIR"); dir != "" {
+		_ = os.WriteFile(ReadyPath(dir, os.Getpid()), []byte(incarnation), 0600)
 	}
 }

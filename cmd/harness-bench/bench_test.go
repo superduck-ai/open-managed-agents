@@ -93,7 +93,7 @@ func TestProfilesAndReplay(t *testing.T) {
 }
 
 func TestModelOnlyUsesHistory(t *testing.T) {
-	p := task("abc", "baseline", 3)
+	p := task("abc", "baseline", 30)
 	var history []message
 	for i, text := range p.Inputs {
 		history = append(history, textMessage("user", text))

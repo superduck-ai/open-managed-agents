@@ -177,7 +177,7 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 	// The Session lock makes proxy finals and Worker echoes compare against one
 	// committed source at a time, even when they arrive on different API instances.
 	echoKeys := make(map[string]map[string]int)
-	for _, event := range events {
+	for index, event := range events {
 		var echo struct {
 			RequestID string `json:"model_request_start_id"`
 			Source    string `json:"_echo_source"`
@@ -231,8 +231,9 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 		if err != nil {
 			return sessionEventBatchResult{}, err
 		}
+		checks := historyThreadChecks(index, session.ExecutionRuntime, primary.Status)
 		for _, next := range batch {
-			write, err := insertSessionEventIfAbsentTx(ctx, executor, &session, primary, next, usdPerHour)
+			write, err := checks.insertSessionEventIfAbsentTx(ctx, executor, &session, primary, next, usdPerHour)
 			if err != nil {
 				return sessionEventBatchResult{}, err
 			}
@@ -252,12 +253,17 @@ func insertSessionHistoryTx(ctx context.Context, executor yourbatis.Executor, se
 	return result, nil
 }
 
+func (r sessionEventThreadRow) thread(session Session) SessionThread {
+	return SessionThread{UUID: r.UUID, ExternalID: r.ExternalID, Status: r.Status, AgentSnapshot: r.AgentSnapshot,
+		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID, SessionExternalID: session.ExternalID}
+}
+
 func primaryForTokenEvent(ctx context.Context, executor yourbatis.Executor, session Session) (SessionThread, error) {
 	row, found, err := NewSessionThreadMapper(executor).FindPrimaryIdentity(ctx, session.WorkspaceUUID, session.ExternalID)
 	if err == nil && !found {
 		return SessionThread{}, ErrNotFound
 	}
-	return SessionThread{UUID: row.UUID, ExternalID: row.ExternalID}, err
+	return SessionThread{UUID: row.UUID, ExternalID: row.ExternalID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID}, err
 }
 
 func lockSessionEventStateTx(ctx context.Context, executor yourbatis.Executor, session Session, lockWorker bool) (SessionThread, codeSessionInputStateRow, error) {
@@ -265,12 +271,12 @@ func lockSessionEventStateTx(ctx context.Context, executor yourbatis.Executor, s
 		primary, err := primaryForTokenEvent(ctx, executor, session)
 		return primary, codeSessionInputStateRow{}, err
 	}
-	primaryRow, err := NewSessionThreadMapper(executor).FindPrimary(ctx, session.WorkspaceUUID, session.ExternalID)
+	primaryRow, err := NewSessionThreadMapper(executor).FindEventPrimary(ctx, session.WorkspaceUUID, session.UUID)
 	if err != nil {
 		return SessionThread{}, codeSessionInputStateRow{}, mapNoRows(err)
 	}
 	worker, _, err := NewCodeSessionMapper(executor).LockLatestInputState(ctx, session.WorkspaceUUID, session.UUID)
-	return primaryRow.thread(), worker, err
+	return primaryRow.thread(session), worker, err
 }
 
 func sessionEventBatchTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent) ([]SessionEvent, error) {
@@ -395,7 +401,8 @@ func validateSessionInputBatch(primary SessionThread, worker codeSessionInputSta
 }
 
 func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
-	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
+	var checks eventThreadChecks
+	event, write, err := checks.prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil || !write {
 		return sessionEventWriteResult{}, err
 	}
@@ -413,8 +420,8 @@ func insertSessionEventTx(ctx context.Context, executor yourbatis.Executor, sess
 	return sessionEventWriteResult{Event: written, Inserted: true, SessionTerminated: terminated}, nil
 }
 
-func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
-	event, write, err := prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
+func (checks *eventThreadChecks) insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (sessionEventWriteResult, error) {
+	event, write, err := checks.prepareSessionEventTx(ctx, executor, session, primary, event, usdPerHour)
 	if err != nil || !write {
 		return sessionEventWriteResult{}, err
 	}
@@ -432,7 +439,7 @@ func insertSessionEventIfAbsentTx(ctx context.Context, executor yourbatis.Execut
 	return sessionEventWriteResult{Event: written, Inserted: true, SessionTerminated: terminated}, nil
 }
 
-func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (SessionEvent, bool, error) {
+func (checks *eventThreadChecks) prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, session *Session, primary SessionThread, event SessionEvent, usdPerHour *big.Rat) (SessionEvent, bool, error) {
 	if event.EventType == "span.model_request_start" && session.BudgetReachedAt != nil {
 		return SessionEvent{}, false, ErrSessionBudgetReached
 	}
@@ -442,7 +449,7 @@ func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, ses
 			return SessionEvent{}, false, err
 		}
 	}
-	write, err := shouldWriteSessionStatus(ctx, executor, *session, primary, event)
+	write, err := checks.shouldWriteSessionStatus(ctx, executor, *session, primary, event)
 	if err != nil || !write {
 		return SessionEvent{}, false, err
 	}
@@ -451,10 +458,10 @@ func prepareSessionEventTx(ctx context.Context, executor yourbatis.Executor, ses
 	if event.ThreadExternalID == nil {
 		event.ThreadExternalID = &primary.ExternalID
 	}
-	if (event.EventType == "span.model_request_end" || event.EventType == "span.model_request_start") && *event.ThreadExternalID == primary.ExternalID && primary.UUID != "" {
+	if *event.ThreadExternalID == primary.ExternalID && primary.UUID != "" && primary.WorkspaceUUID == session.WorkspaceUUID && primary.SessionUUID == session.UUID {
 		event.ThreadUUID = &primary.UUID
 	} else {
-		thread, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, *event.ThreadExternalID)
+		thread, err := NewSessionThreadMapper(executor).FindEventThread(ctx, session.WorkspaceUUID, session.UUID, *event.ThreadExternalID)
 		if err != nil {
 			return SessionEvent{}, false, mapNoRows(err)
 		}

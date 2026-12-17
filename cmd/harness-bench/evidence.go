@@ -15,7 +15,7 @@ import (
 )
 
 func (b *bench) manifest(ctx context.Context, s *suite) (map[string]any, error) {
-	evidence := map[string]any{"strategy": s.Strategy, "recovery_only": s.RecoveryOnly, "seed": s.Seed, "profile": s.Profile, "build": "go-overlay", "timing": "prod-timing"}
+	evidence := map[string]any{"strategy": s.Strategy, "recovery_only": s.RecoveryOnly, "seed": s.Seed, "profile": s.Profile, "build": "go-overlay", "timing": s.benchTiming()}
 	if s.Rate > 0 {
 		evidence["traffic_rps"] = s.Rate
 		evidence["traffic_model_ms"] = loadModelDelay.Milliseconds()
@@ -38,12 +38,7 @@ func (b *bench) manifest(ctx context.Context, s *suite) (map[string]any, error) 
 		return nil, err
 	}
 	evidence["tracked_diff_sha256"] = fmt.Sprintf("%x", sha256.Sum256(diff))
-	kv, err := b.kv.Status(ctx)
-	if err != nil {
-		return nil, err
-	}
-	evidence["local_mcp_overlay"] = "exact ephemeral loopback endpoint only"
-	evidence["kv_ttl_ms"] = kv.TTL().Milliseconds()
+	evidence["routing"] = "sticky-global"
 	consumer, err := b.stream.Consumer(ctx, harnessworker.TurnsConsumerName)
 	if err != nil {
 		return nil, err

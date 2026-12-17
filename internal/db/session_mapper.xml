@@ -110,12 +110,21 @@
         <foreach collection="externalIDs" item="externalID" open="(" separator="," close=")">#{externalID}</foreach>
     </select>
 
-    <select id="FindByUUID" resultType="sessionRow">
+    <sql id="sessionByUUID">
         SELECT <include refid="columns"/>
         FROM sessions
         WHERE workspace_uuid = #{workspaceUUID}
         AND uuid = #{sessionUUID}
         AND deleted_at IS NULL
+    </sql>
+
+    <select id="FindByUUID" resultType="sessionRow">
+        <include refid="sessionByUUID"/>
+    </select>
+
+    <select id="LockByUUID" resultType="sessionRow">
+        <include refid="sessionByUUID"/>
+        FOR UPDATE
     </select>
 
     <update id="UpdateByExternalID" result="returning" resultType="sessionRow">

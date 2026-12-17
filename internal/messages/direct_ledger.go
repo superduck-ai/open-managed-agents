@@ -2,6 +2,7 @@ package messages
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,6 +31,7 @@ func (t *directRoundTripper) armTokenAttempt(ctx context.Context, o *responseObs
 	ref := lease.Ref
 	ref.ThreadUUID = ref.EffectiveThreadUUID()
 	o.request.LedgerAttemptUUID = ""
+	o.request.LedgerReplay = nil
 	a := db.HarnessLLMAttempt{Recoverable: true, UUID: uuid.NewString(), OperationUUID: t.operation, StartID: o.request.StartID, Model: model, Ref: ref, Epoch: lease.Epoch}
 	writeCtx, cancel := context.WithTimeout(ctx, tokenWriteTimeout)
 	defer cancel()
@@ -42,18 +44,26 @@ func (t *directRoundTripper) armTokenAttempt(ctx context.Context, o *responseObs
 			a.Price = calculator.PriceSnapshot(model)
 		}
 	}
-	if err := e.ledger.ArmHarnessLLM(writeCtx, a); err != nil {
-		e.logger.WarnContext(ctx, "arm LLM token attempt", "attempt_uuid", a.UUID, "error", err)
-		return nil
+	armErr := e.ledger.ArmHarnessLLM(writeCtx, a)
+	if armErr != nil {
+		e.logger.WarnContext(ctx, "arm LLM token attempt", "attempt_uuid", a.UUID, "error", armErr)
+	} else {
+		o.request.LedgerAttemptUUID = a.UUID
 	}
-	o.request.LedgerAttemptUUID = a.UUID
 	return func() {
 		t.state.mu.Lock()
 		evidence := tokenEvidence(o.result)
 		t.state.mu.Unlock()
+		if armErr != nil {
+			o.request.LedgerReplay = &db.HarnessLedgerReplay{Attempt: a, Evidence: evidence}
+			return
+		}
 		settleCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), tokenWriteTimeout)
 		defer stop()
 		if err := e.ledger.ObserveHarnessLLM(settleCtx, a, evidence); err != nil {
+			if !errors.Is(err, db.ErrInvalidState) {
+				o.request.LedgerReplay = &db.HarnessLedgerReplay{Attempt: a, Evidence: evidence}
+			}
 			e.logger.WarnContext(ctx, "observe LLM token attempt", "attempt_uuid", a.UUID, "error", err)
 		}
 	}

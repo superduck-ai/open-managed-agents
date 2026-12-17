@@ -123,14 +123,15 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 	}
 
 	for _, wake := range []struct {
-		kind    string
-		content cloudharness.Input
+		kind        string
+		content     cloudharness.Input
+		interactive bool
 	}{
-		{choiceResponseKind, cloudharness.ChoiceResponse{}},
-		{toolResultKind, cloudharness.ToolResultReady{}},
-		{subagentResultKind, cloudharness.SubagentResultReady{}},
-		{budgetResumedKind, cloudharness.BudgetResumed{}},
-		{turnRecoveryKind, cloudharness.TurnRecovery{}},
+		{choiceResponseKind, cloudharness.ChoiceResponse{}, true},
+		{toolResultKind, cloudharness.ToolResultReady{}, true},
+		{subagentResultKind, cloudharness.SubagentResultReady{}, true},
+		{budgetResumedKind, cloudharness.BudgetResumed{}, true},
+		{turnRecoveryKind, cloudharness.TurnRecovery{}, false},
 	} {
 		id := uuid.NewString()
 		message := cloudharness.InputMessage{GroupID: thread, Content: wake.content}
@@ -139,9 +140,15 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		delivery, gotSubject := takeTestDeliveryFrom(t, queue.resumes, wake.kind+":"+id)
-		if gotSubject != resumeSubject(ref.SessionUUID, ref.SessionUUID) {
-			t.Fatalf("resume subject = %q, want %q", gotSubject, resumeSubject(ref.SessionUUID, ref.SessionUUID))
+		consumer := queue.resumes
+		wantSubject := resumeSubject(ref.SessionUUID, ref.SessionUUID)
+		if wake.interactive {
+			consumer = queue.continuations
+			wantSubject = continuationSubject(ref.SessionUUID, ref.SessionUUID)
+		}
+		delivery, gotSubject := takeTestDeliveryFrom(t, consumer, wake.kind+":"+id)
+		if gotSubject != wantSubject {
+			t.Fatalf("resume subject = %q, want %q", gotSubject, wantSubject)
 		}
 		if delivery.resumeKind() != wake.kind || delivery.Turn.UUID != id || delivery.Input != nil {
 			t.Fatalf("wake delivery = %+v", delivery)
@@ -277,5 +284,43 @@ func testDeliveryRef() db.HarnessTurnRef {
 		WorkspaceUUID:    uuid.NewString(),
 		SessionUUID:      sessionUUID,
 		ThreadUUID:       sessionUUID,
+	}
+}
+
+func TestRecoveryUsesClaimedTurnInput(t *testing.T) {
+	ref := testDeliveryRef()
+	for _, kind := range []string{userInputKind, toolResultKind, choiceResponseKind, subagentResultKind, budgetResumedKind} {
+		if (deliveryEnvelope{Kind: kind}).turnInput(ref) != nil {
+			t.Fatalf("unexpected fallback for %s", kind)
+		}
+	}
+	wake := ref
+	wake.UUID = uuid.NewString()
+	delivery := deliveryEnvelope{Turn: wake, Kind: turnRecoveryKind, Version: deliveryVersion}
+	if err := delivery.validate(); err != nil {
+		t.Fatal(err)
+	}
+	input := delivery.turnInput(ref)
+	if input == nil || !input.LoadFromDB || input.GroupID != cloudharness.ThreadID(ref.EffectiveThreadUUID()) || delivery.claim(true).InputUUID != wake.UUID {
+		t.Fatal(input)
+	}
+}
+
+func TestQueueClaimSource(t *testing.T) {
+	input := deliveryEnvelope{Kind: userInputKind, Turn: testDeliveryRef()}
+	if input.claim(false).FromTurnsQueue {
+		t.Fatal("direct input flagged as queued")
+	}
+	resume := input
+	resume.Kind = turnRecoveryKind
+	if resume.claim(true).FromTurnsQueue {
+		t.Fatal("resume flagged as ordinary input")
+	}
+	work := input.claim(true)
+	if nextWork(work, db.HarnessTask{}).FromTurnsQueue {
+		t.Fatal("continuation inherited initial queue flag")
+	}
+	if !work.FromTurnsQueue || work.InputUUID != input.Turn.UUID {
+		t.Fatal("missing ordinary queue source")
 	}
 }

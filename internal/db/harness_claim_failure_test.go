@@ -12,7 +12,7 @@ func TestClaimFailurePhase(t *testing.T) {
 	if claimFailure(ctx, "commit", nil) != nil || claimFailure(t.Context(), "transaction", ErrWorkerEpochMismatch) != ErrWorkerEpochMismatch {
 		t.Fatal("unexpected wrapper")
 	}
-	for _, phase := range []string{"commit", "unknown", "transaction", "begin", "lookup"} {
+	for _, phase := range []string{"commit", "unknown", "transaction", "begin"} {
 		err := claimFailure(ctx, phase, context.Canceled)
 		var failure *HarnessClaimFailure
 		if !errors.As(err, &failure) || !errors.Is(err, context.Canceled) || err.Error() != context.Canceled.Error() || failure.Phase != phase || failure.BeforeCommit() != (phase != "commit" && phase != "unknown") {

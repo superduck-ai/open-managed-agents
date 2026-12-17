@@ -222,7 +222,15 @@ func (r *softBudgetReplay) seed() error {
 }
 
 func (r *softBudgetReplay) claimTurn(newWorker bool) error {
-	c, err := r.store.ClaimHarnessTurn(r.ctx, r.ref, db.HarnessTurnDelivery{}, uuid.NewString(), time.Now().Add(time.Minute))
+	delivery := db.HarnessTurnDelivery{InputUUID: r.ref.UUID}
+	if r.final.DeferredRetry != nil {
+		task, state, err := r.store.HarnessTurnTask(r.ctx, r.ref)
+		if err != nil || state != "pending" || task.InputUUID == "" || task.InputUUID == r.ref.UUID {
+			return fmt.Errorf("deferred retry state %s, input %q: %v", state, task.InputUUID, err)
+		}
+		delivery.InputUUID = task.InputUUID
+	}
+	c, err := r.store.ClaimHarnessTurn(r.ctx, r.ref, delivery, uuid.NewString(), time.Now().Add(time.Minute))
 	if err != nil {
 		return err
 	}

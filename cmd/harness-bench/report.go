@@ -20,19 +20,21 @@ import (
 
 var faults = []string{"F01", "F02", "F03", "F04", "F05", "F07", "during-handoff", "after-lease"}
 
-var v3Cases = []string{"F12-before", "F12-after", "F13", "failback-corrupt", "kv-unavailable", "nats-election", "pg-disconnect", "scale", "rolling"}
+var v3Cases = []string{"F12-before", "F12-after", "F13", "failback-corrupt", stickyRecovery, "nats-election", "pg-disconnect", "scale", "rolling"}
 
 var v2Cases = []string{"F08", "F08-deny", "F09", "F09-idempotent", "F10", "F11", "F11-completed", "failback-l1", "failback-l2", "rate-limit", "exhausted", "F06"}
 
 func known(name string) bool {
-	return claimWindowCase(name) || name == "graceful" || slices.Contains(faults, name) || slices.Contains(v2Cases, name) || slices.Contains(v3Cases, name) || name == "baseline"
+	return claimWindowCase(name) || drainCase(name) || slices.Contains(faults, name) || slices.Contains(v2Cases, name) || slices.Contains(v3Cases, name) || name == "baseline"
 }
 func v2Task(id, name string) plan {
 	turns := 1
 	switch name {
+	case stickyRecovery:
+		turns = 3
 	case "failback-corrupt", "failback-l1", "failback-l2":
 		turns = 4
-	case "F12-before", "F12-after", "F11", "F11-completed":
+	case "F12-before", "F12-after", "F11", "F11-completed", drainDirect, drainDirectTimeout, repeatDirect:
 		turns = 2
 	}
 	p := task(id, name, turns)
@@ -47,40 +49,51 @@ func v2Task(id, name string) plan {
 }
 
 type suite struct {
-	Rate               int
-	Traffic            *trafficReport
-	KVCache            *kvCacheSummary
-	Rounds             int
-	RecoveryOnly       bool
-	Strategy           string
-	ConvergedAt        *time.Time
-	Duration, Interval time.Duration
-	Samples            []resources
-	MCPPreflight       bool
-	Profile            string
-	Seed               uint64
-	Tasks              []plan
-	Results            []outcome
+	Sessions               int
+	Locality               *localityReport
+	StormPressure          bool
+	StormSnapshotInBarrier bool
+	Rate                   int
+	Traffic                *trafficReport
+	KVCache                *kvCacheSummary
+	Rounds                 int
+	RecoveryOnly           bool
+	Strategy               string
+	ConvergedAt            *time.Time
+	Duration, Interval     time.Duration
+	Samples                []resources
+	MCPPreflight           bool
+	Profile                string
+	Seed                   uint64
+	Tasks                  []plan
+	Results                []outcome
 }
 type outcome struct {
-	Webhook                 *hookProof      `json:"webhook,omitempty"`
-	Compact                 *compactProof   `json:"compaction,omitempty"`
-	Batch                   *batchProof     `json:"batch,omitempty"`
-	Sandbox                 *sandboxProof   `json:"sandbox,omitempty"`
-	ToolLoss                *toolLossProof  `json:"tool_loss,omitempty"`
-	Loss                    *lossProof      `json:"loss,omitempty"`
-	Outage                  *outageStats    `json:"outage,omitempty"`
-	Infra                   *infraProof     `json:"infra,omitempty"`
-	Partition               *partitionProof `json:"partition,omitempty"`
-	Publications            publications    `json:"-"`
-	VerifiedAt              time.Time       `json:"-"`
-	Handoffs                int             `json:"-"`
-	SubmittedAt, AcceptedAt time.Time       `json:"-"`
-	Crashes                 []crashStep     `json:"crashes,omitempty"`
-	Replacements            []replacement   `json:"replacements,omitempty"`
-	Phases                  *phases         `json:"phases,omitempty"`
-	CanaryMS                []int64         `json:"canary_ms,omitempty"`
-	Parallel                *parallelProof  `json:"parallel,omitempty"`
+	Withheld                string            `json:"withheld,omitempty"`
+	Writer                  *commitWriter     `json:"-"`
+	Storm                   *stormProof       `json:"storm,omitempty"`
+	Accepted                *acceptedProof    `json:"accepted,omitempty"`
+	Webhook                 *hookProof        `json:"webhook,omitempty"`
+	Compact                 *compactProof     `json:"compaction,omitempty"`
+	Batch                   *batchProof       `json:"batch,omitempty"`
+	Sandbox                 *sandboxProof     `json:"sandbox,omitempty"`
+	ToolLoss                *toolLossProof    `json:"tool_loss,omitempty"`
+	Loss                    *lossProof        `json:"loss,omitempty"`
+	Outage                  *outageStats      `json:"outage,omitempty"`
+	Infra                   *infraProof       `json:"infra,omitempty"`
+	Partition               *partitionProof   `json:"partition,omitempty"`
+	APIFailover             *apiFailoverProof `json:"api_failover,omitempty"`
+	OOM                     *oomProof         `json:"oom,omitempty"`
+	NetChaos                *netChaosProof    `json:"net_chaos,omitempty"`
+	Publications            publications      `json:"-"`
+	VerifiedAt              time.Time         `json:"-"`
+	Handoffs                int               `json:"-"`
+	SubmittedAt, AcceptedAt time.Time         `json:"-"`
+	Crashes                 []crashStep       `json:"crashes,omitempty"`
+	Replacements            []replacement     `json:"replacements,omitempty"`
+	Phases                  *phases           `json:"phases,omitempty"`
+	CanaryMS                []int64           `json:"canary_ms,omitempty"`
+	Parallel                *parallelProof    `json:"parallel,omitempty"`
 	ID, Fault, Failure      string
 	FirstClaimRedelivered   int
 	Hit                     bool
@@ -116,10 +129,13 @@ func parse(args []string) (*suite, error) {
 	s := &suite{Duration: 24 * time.Hour, Interval: 10 * time.Second}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.BoolVar(&s.RecoveryOnly, "recovery-only", false, "targeted F12 without independent sessions")
-	flags.StringVar(&s.Strategy, "strategy", "production", "production, coalesce or api-only (rolling load), fixed shutdown delay, watch-first, release-timeout, lease-tail or immediate")
-	flags.StringVar(&s.Profile, "profile", "smoke", "smoke, standard, release, v2, v3, rolling, crash, partition, infra, infra-load, ledger, ledger-priced, settlement, response-loss, tool-loss, sandbox-loss, sandbox-cancel, sandbox-batch, compaction, compact-chain, compact-commit, sse-recovery, webhook or soak")
-	flags.IntVar(&s.Rate, "rps", 0, "fixed-rate concurrent sessions per second during rolling, crash or infra-load")
-	flags.IntVar(&s.Rounds, "rounds", 10, "rotations for rolling or four-case cycles for crash")
+	flags.StringVar(&s.Strategy, "strategy", "production", "production, combined, quorum, jetstream-full or pg-failover (infra-load), direct (settlement or ledger), global-only, rotate, scale-migration, redis-outage, redis-slow, redis-blackhole, redis-crash, redis-cold-start, sticky-trace, sticky-pg, sticky-ack, sticky-stall, runtime-base, runtime-cpu, runtime-gc, runtime-queue, wire-base, wire-cpu, wire-long, wire-lock or wire-lock-long (locality), quota-loss or quota-pair (storm), coalesce or api-only (rolling load or fixed-rate storm-load), fixed shutdown delay, release-timeout, lease-tail, immediate or confirmed-exit (sticky-recovery, storm, storm-load, rolling)")
+	flags.StringVar(&s.Profile, "profile", "smoke", "smoke, locality, storm, storm-load, accepted, standard, release, v2, v3, rolling, crash, partition, infra, infra-load, api-failover, oom, net-chaos, ledger, ledger-priced, settlement, response-loss, tool-loss, sandbox-loss, sandbox-cancel, sandbox-batch, compaction, compact-chain, compact-commit, sse-recovery, webhook or soak")
+	flags.BoolVar(&s.StormSnapshotInBarrier, "storm-snapshot-in-barrier", false, "storm control run: sample PG before releasing new turns instead of after their ACKs")
+	flags.BoolVar(&s.StormPressure, "storm-pressure", false, "ten-minute fixed-rate storm-load with alternating Worker query delay and pool contention")
+	flags.IntVar(&s.Rate, "rps", 0, "turns per second for locality, sessions per second during rolling, crash, infra-load or one 60s storm-load stage")
+	flags.IntVar(&s.Sessions, "sessions", 0, "locality session count (default 9000 divided by rounds)")
+	flags.IntVar(&s.Rounds, "rounds", 10, "turns per session for locality, rotations for rolling or four-case cycles for crash")
 	flags.Uint64Var(&s.Seed, "seed", 42, "plan seed")
 	flags.DurationVar(&s.Duration, "duration", s.Duration, "soak duration (default 24h)")
 	flags.DurationVar(&s.Interval, "interval", s.Interval, "soak start interval (default 10s)")
@@ -131,6 +147,15 @@ func parse(args []string) (*suite, error) {
 	}
 	if err := flags.Parse(rest); err != nil {
 		return nil, err
+	}
+	if s.StormSnapshotInBarrier && s.Profile != stormProfile {
+		return nil, errors.New("--storm-snapshot-in-barrier requires storm")
+	}
+	if s.StormPressure && (s.Profile != stormLoadProfile || s.Rate == 0 || s.Rate > 20) {
+		return nil, errors.New("--storm-pressure requires storm-load and --rps 1..20")
+	}
+	if s.Profile != localityProfile && s.Sessions != 0 {
+		return nil, errors.New("--sessions requires locality")
 	}
 	if err := s.checkRounds(flags, args[0], *scenario); err != nil {
 		return nil, err
@@ -169,11 +194,18 @@ func parse(args []string) (*suite, error) {
 	default:
 		return nil, errors.New("unknown command")
 	}
+	if s.Profile == localityProfile {
+		return s.localityPlan()
+	}
 	return s.buildPlan(*scenario)
 }
 
 func (s *suite) fixedCases() []string {
 	switch s.Profile {
+	case stormProfile, stormLoadProfile:
+		return []string{s.Profile}
+	case acceptedProfile:
+		return acceptedCases
 	case hookProfile:
 		return hookCases
 	case "compaction", "compact-chain":
@@ -195,7 +227,25 @@ func (s *suite) fixedCases() []string {
 	case "response-loss":
 		return lossCases
 	case "infra-load":
+		if s.quorum() {
+			return []string{quorumFault}
+		}
+		if s.streamFull() {
+			return []string{streamFullFault}
+		}
+		if s.pgFailover() {
+			return []string{pgFailoverFault}
+		}
+		if s.combined() {
+			return combinedCases
+		}
 		return outageCases
+	case apiFailoverProfile:
+		return []string{apiFailoverProfile}
+	case oomProfile:
+		return []string{oomProfile}
+	case netChaosProfile:
+		return []string{netChaosProfile}
 	case "infra":
 		return infraCases
 	case "partition":
@@ -206,8 +256,8 @@ func (s *suite) fixedCases() []string {
 
 func (s *suite) planSize(scenario string) (int, int, error) {
 	if cases := s.fixedCases(); cases != nil {
-		if scenario != "" || s.Strategy != "production" || s.RecoveryOnly {
-			return 0, 0, fmt.Errorf("%s requires production without --case", s.Profile)
+		if scenario != "" || !s.fixedStrategy() || s.RecoveryOnly {
+			return 0, 0, fmt.Errorf("%s requires a supported strategy without --case or --recovery-only", s.Profile)
 		}
 		return len(cases), 1, nil
 	}
@@ -259,6 +309,9 @@ func (s *suite) buildPlan(scenario string) (*suite, error) {
 			turns = 1
 		case fixed != nil:
 			fault, turns = fixed[i], 1
+			if s.Profile == acceptedProfile {
+				turns = 2
+			}
 		case s.Profile == "crash":
 			fault, turns = crashCases[i%len(crashCases)], 1
 		case s.Profile == "rolling":
@@ -281,7 +334,7 @@ func (s *suite) buildPlan(scenario string) (*suite, error) {
 		} else if s.Profile == "compaction" {
 			p = compactTask(id, fault)
 		}
-		if claimWindowCase(fault) || fault == "graceful" || slices.Contains(v2Cases, fault) || slices.Contains(v3Cases, fault) {
+		if claimWindowCase(fault) || drainCase(fault) || slices.Contains(v2Cases, fault) || slices.Contains(v3Cases, fault) {
 			p = v2Task(id, fault)
 		}
 		s.Tasks = append(s.Tasks, p)
@@ -292,13 +345,48 @@ func (s *suite) buildPlan(scenario string) (*suite, error) {
 	return s, nil
 }
 
+func (s *suite) checkConfirmedExit() error {
+	if !s.RecoveryOnly && (s.stormProfileEnabled() || s.Profile == "rolling") {
+		return nil
+	}
+	if s.Profile != "targeted" || len(s.Tasks) != 1 || s.Tasks[0].Fault != stickyRecovery || s.RecoveryOnly {
+		return errors.New("confirmed-exit requires one targeted sticky-recovery case")
+	}
+	return nil
+}
+
 func (s *suite) checkStrategy() error {
-	if s.Profile == "rolling" && s.rollingStrategy() {
+	if s.Profile == stormProfile && quotaFault(s.Strategy) && !s.RecoveryOnly {
+		return nil
+	}
+	if s.Strategy == confirmedExit {
+		return s.checkConfirmedExit()
+	}
+	if (s.Profile == "rolling" || s.Profile == stormLoadProfile) && s.rollingStrategy() {
 		return nil
 	}
 	if s.RecoveryOnly && slices.ContainsFunc(s.Tasks, func(p plan) bool { return !strings.HasPrefix(p.Fault, "F12-") }) {
 		return errors.New("recovery-only requires targeted F12 cases")
 	}
+	if err := s.validateTaskStrategies(); err != nil {
+		return err
+	}
+	if (s.Profile == apiFailoverProfile || s.Profile == oomProfile || s.Profile == netChaosProfile) && s.Strategy != "production" {
+		return fmt.Errorf("%s requires production strategy", s.Profile)
+	}
+	if s.fixedStrategy() || s.Strategy == "fixed" {
+		return nil
+	}
+	for _, p := range s.Tasks {
+		if s.Strategy == "lease-tail" && (p.Fault == "F12-before" || p.Fault == "F12-after") || (s.Strategy == "immediate" || s.Strategy == "release-timeout") && p.Fault == "graceful" {
+			continue
+		}
+		return errors.New("use lease-tail with F12 cases or immediate/release-timeout with graceful")
+	}
+	return nil
+}
+
+func (s *suite) validateTaskStrategies() error {
 	for _, p := range s.Tasks {
 		if p.Fault != s.Tasks[0].Fault && (claimWindowCase(p.Fault) || claimWindowCase(s.Tasks[0].Fault)) {
 			return errors.New("claim windows require separate runs")
@@ -306,15 +394,6 @@ func (s *suite) checkStrategy() error {
 		if p.Fault == "claim-committed" && s.Strategy != "production" {
 			return errors.New("claim-committed requires production")
 		}
-	}
-	if s.Strategy == "production" || s.Strategy == "fixed" {
-		return nil
-	}
-	for _, p := range s.Tasks {
-		if s.Strategy == "lease-tail" && (p.Fault == "F12-before" || p.Fault == "F12-after") || (s.Strategy == "immediate" || s.Strategy == "watch-first" || s.Strategy == "release-timeout") && p.Fault == "graceful" {
-			continue
-		}
-		return errors.New("use lease-tail with F12 cases or immediate/watch-first/release-timeout with graceful")
 	}
 	return nil
 }
@@ -338,7 +417,7 @@ func replay(path, id string) (plan, error) {
 			return p, errors.New("invalid case")
 		}
 		want := task(id, p.Fault, p.Turns)
-		if claimWindowCase(p.Fault) || p.Fault == "graceful" || slices.Contains(v2Cases, p.Fault) || slices.Contains(v3Cases, p.Fault) {
+		if claimWindowCase(p.Fault) || drainCase(p.Fault) || slices.Contains(v2Cases, p.Fault) || slices.Contains(v3Cases, p.Fault) {
 			want = v2Task(id, p.Fault)
 		} else if p.Turns != 1 && p.Turns != 3 {
 			return p, errors.New("invalid turns")
@@ -353,6 +432,8 @@ func replay(path, id string) (plan, error) {
 
 func (s *suite) validateProfile() error {
 	switch s.Profile {
+	case acceptedProfile:
+		return s.checkAccepted()
 	case hookProfile:
 		return s.checkHooks()
 	case "sandbox-loss":
@@ -379,8 +460,18 @@ func (s *suite) validateProfile() error {
 		return s.validateCrashes()
 	case "rolling":
 		return s.validateRotations()
+	case apiFailoverProfile:
+		return s.checkAPIFailover()
+	case oomProfile:
+		return s.checkOOM()
+	case netChaosProfile:
+		return s.checkNetChaos()
 	}
 	return nil
+}
+
+func (p phases) validStickyRoutes() bool {
+	return p.DirectClaims == 2 && p.GlobalClaims == 2 && p.RecoveryClaims == 1 && p.RecoveryReceived != nil
 }
 
 func (s *suite) validate() error {
@@ -407,7 +498,7 @@ func (s *suite) validate() error {
 				return fmt.Errorf("%s missing independent sessions", p.ID)
 			}
 		}
-		if claimWindowCase(p.Fault) || p.Fault == "graceful" || strings.HasPrefix(p.Fault, "F12-") {
+		if p.Fault == stickyRecovery || claimWindowCase(p.Fault) || p.Fault == "graceful" || p.Fault == drainDirectTimeout || strings.HasPrefix(p.Fault, "F12-") {
 			if !r.Phases.validTakeover() {
 				return fmt.Errorf("%s missing ordered takeover evidence", p.ID)
 			}
@@ -415,8 +506,14 @@ func (s *suite) validate() error {
 				return fmt.Errorf("%s no shortened retry observed", p.ID)
 			}
 		}
+		if p.Fault == stickyRecovery && !r.Phases.validStickyRoutes() {
+			return fmt.Errorf("%s invalid sticky recovery routes", p.ID)
+		}
 		if p.Fault == "F10" && !r.Parallel.valid() {
 			return fmt.Errorf("%s missing F10 concurrency evidence", p.ID)
+		}
+		if (p.Fault == stormProfile || p.Fault == stormLoadProfile) && !r.Storm.validProfile(p.Fault, s.Rate, s.StormPressure) {
+			return errors.New("missing storm evidence")
 		}
 		if p.ID != r.ID || p.Fault != r.Fault || r.Failure != "" || r.Hit != (p.Fault != "baseline") {
 			return fmt.Errorf("missing or inconsistent evidence for %s", p.ID)
@@ -456,16 +553,22 @@ func report(dir string, s *suite, d time.Duration, runErr, cleanup error) error 
 			groups[r.Fault] = append(groups[r.Fault], r.RecoveryMS)
 		}
 	}
-	body := fmt.Sprintf("# Harness benchmark · %s\n\n%s / prod-timing / 3 NATS / 3 Harness Workers\n\n%d of %d cases passed, %d confirmed faults, elapsed %s.\n", status, s.Profile, passed, len(s.Tasks), hits, d.Round(time.Millisecond))
+	if s.Locality != nil && s.Locality.Redis != nil && s.Locality.Redis.validWindow() {
+		hits++
+	}
+	body := fmt.Sprintf("# Harness benchmark · %s\n\n%s / %s / 3 NATS / 3 Harness Workers\n\n%d of %d cases passed, %d confirmed faults, elapsed %s.\n", status, s.Profile, s.benchTiming(), passed, len(s.Tasks), hits, d.Round(time.Millisecond))
 	if s.Profile == "soak" {
 		body += fmt.Sprintf("\nScheduled %s at one session per %s. Completed 24–72h soak: %t.\n", s.Duration, s.Interval, runErr == nil && s.Duration >= 24*time.Hour)
 	}
-	body += s.rollingReport() + s.crashReport() + s.partitionReport() + s.infraReport() + s.outageReport() + s.lossReport() + s.settlementReport() + s.ledgerReport() + s.toolLossReport() + s.sandboxReport() + s.cancelReport() + s.batchReport() + s.compactReport() + s.hookReport()
+	body += s.rollingReport() + s.apiFailoverReport() + s.oomReport() + s.netChaosReport() + s.crashReport() + s.partitionReport() + s.infraReport() + s.outageReport() + s.lossReport() + s.settlementReport() + s.ledgerReport() + s.toolLossReport() + s.sandboxReport() + s.cancelReport() + s.batchReport() + s.compactReport() + s.hookReport() + s.acceptedReport() + s.stormReport()
 	if s.Traffic != nil {
 		body += s.Traffic.markdown()
 		body += s.capacityMarkdown()
 	}
 	body += s.KVCache.markdown()
+	if s.Locality != nil {
+		body += s.Locality.markdown()
+	}
 	if len(s.Samples) > 1 {
 		first, last := s.Samples[0], s.Samples[len(s.Samples)-1]
 		body += fmt.Sprintf("\nWorker RSS (KiB) %d → %d, PG connections %d → %d, final queue bytes %d.\n", first.WorkerRSSKiB, last.WorkerRSSKiB, first.PGConnections, last.PGConnections, last.QueueBytes)
@@ -477,7 +580,7 @@ func report(dir string, s *suite, d time.Duration, runErr, cleanup error) error 
 		body += "\nMCP preflight passed with a real Tool Worker.\n"
 	}
 	stats := map[string]sample{}
-	for _, point := range slices.Concat(faults, v2Cases, v3Cases, []string{"graceful", "claim-cancel", "claim-committed", "pg-restart", "redis-unavailable"}) {
+	for _, point := range slices.Concat(faults, v2Cases, v3Cases, []string{"graceful", drainGlobal, drainDirect, drainDirectTimeout, repeatDirect, repeatGlobal, "claim-cancel", "claim-committed", "pg-restart", "redis-unavailable"}) {
 		values := groups[point]
 		if len(values) == 0 {
 			continue
@@ -502,5 +605,5 @@ func report(dir string, s *suite, d time.Duration, runErr, cleanup error) error 
 	}
 	body += "\n"
 	fmt.Print(body)
-	return errors.Join(writeJSON(filepath.Join(dir, "report.json"), map[string]any{"traffic": s.Traffic, "kv_cache": s.KVCache, "mcp_preflight_passed": s.MCPPreflight, "status": status, "strategy": s.Strategy, "recovery_only": s.RecoveryOnly, "converged_at": s.ConvergedAt, "profile": s.Profile, "duration_target_ms": s.Duration.Milliseconds(), "interval_ms": s.Interval.Milliseconds(), "resource_samples": len(s.Samples), "planned": len(s.Tasks), "passed": passed, "hits": hits, "results": s.Results, "recovery": stats, "cleanup_ok": cleanup == nil, "error": reason, "duration_ms": d.Milliseconds()}), os.WriteFile(filepath.Join(dir, "report.md"), []byte(body), 0600))
+	return errors.Join(writeJSON(filepath.Join(dir, "report.json"), map[string]any{"locality": s.Locality, "traffic": s.Traffic, "kv_cache": s.KVCache, "mcp_preflight_passed": s.MCPPreflight, "status": status, "strategy": s.Strategy, "recovery_only": s.RecoveryOnly, "converged_at": s.ConvergedAt, "profile": s.Profile, "duration_target_ms": s.Duration.Milliseconds(), "interval_ms": s.Interval.Milliseconds(), "resource_samples": len(s.Samples), "planned": len(s.Tasks), "passed": passed, "hits": hits, "results": s.Results, "recovery": stats, "cleanup_ok": cleanup == nil, "error": reason, "duration_ms": d.Milliseconds()}), os.WriteFile(filepath.Join(dir, "report.md"), []byte(body), 0600))
 }

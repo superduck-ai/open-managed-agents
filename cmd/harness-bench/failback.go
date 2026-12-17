@@ -10,9 +10,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/cmd/harness-bench/probe"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence/jsonl"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
+	"github.com/superduck-ai/open-managed-agents/internal/redisclient"
 )
 
 func (b *bench) runtime(name string) (harnessworker.RuntimeState, error) {
@@ -24,11 +26,28 @@ func (b *bench) runtime(name string) (harnessworker.RuntimeState, error) {
 	return state, json.Unmarshal(data, &state)
 }
 
-func (b *bench) waitOwner(ctx context.Context, _, name string, back bool) error {
-	return poll(ctx, 25*time.Second, func() (bool, error) {
-		state, e := b.runtime(name)
-		alive := e == nil && state.Ready && b.children[state.PID] != nil
-		return alive == back, nil
+func (b *bench) pinCacheOwner(ctx context.Context, t *trial, session, name string) error {
+	client, err := redisclient.Open(ctx, b.redisURL)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	store := harnessworker.NewRedisAffinityStore(client)
+	return poll(ctx, 10*time.Second, func() (bool, error) {
+		state, err := b.runtime(name)
+		if err != nil || !state.Ready || state.WorkerID != name || b.children[state.PID] == nil {
+			return false, nil
+		}
+		incarnation, err := os.ReadFile(probe.ReadyPath(b.dir, state.PID))
+		if err != nil || len(incarnation) == 0 {
+			return false, nil
+		}
+		entry := harnessworker.AffinityEntry{WorkerID: name, Incarnation: string(incarnation), UpdatedAt: time.Now()}
+		if err = store.Set(ctx, session, entry); err != nil {
+			return false, err
+		}
+		b.sim.log.add("faults", t.ID, "test affinity target "+name)
+		return true, nil
 	})
 }
 
@@ -64,7 +83,18 @@ func (b *bench) cacheRound(ctx context.Context, t *trial, s db.Session, n int) (
 		}
 		t.release()
 	}
-	if _, err = t.wait(ctx, "F07", 15*time.Second); err != nil {
+	point := "global-ack"
+	if claim.Route == "direct" {
+		point = "direct-end"
+	}
+	if n > 0 && point != "direct-end" {
+		return nil, id, errors.New("expected cache owner direct delivery")
+	}
+	end, err := t.wait(ctx, point, 15*time.Second)
+	if err == nil && (end.PID != claim.PID || end.Lease.Ref != claim.Lease.Ref || point == "direct-end" && end.SettledState != "completed") {
+		err = errors.New("invalid cache round completion")
+	}
+	if err != nil {
 		return nil, id, err
 	}
 	err = poll(ctx, 5*time.Second, func() (bool, error) { state, e := b.runtime(p.name); return e == nil && state.ActiveLoops == 0, nil })
@@ -127,7 +157,11 @@ func (b *bench) failback(ctx context.Context, t *trial, s db.Session) (time.Time
 		}
 		b.sim.log.add("faults", t.ID, fmt.Sprintf("corrupted %s cache (%d bytes)", name, info.Size()))
 	}
-	if err = b.waitOwner(ctx, s.UUID, original.name, false); err != nil {
+	target := "w1"
+	if original.name == target {
+		target = "w2"
+	}
+	if err = b.pinCacheOwner(ctx, t, s.UUID, target); err != nil {
 		return zero, err
 	}
 	if t.Fault == "failback-corrupt" {
@@ -142,7 +176,7 @@ func (b *bench) failback(ctx context.Context, t *trial, s db.Session) (time.Time
 		if e != nil {
 			return zero, e
 		}
-		if other.name == original.name || second != nil && second != other {
+		if other.name != target || second != nil && second != other {
 			return zero, errors.New("failed to establish stable replacement")
 		}
 		second = other
@@ -156,7 +190,7 @@ func (b *bench) failback(ctx context.Context, t *trial, s db.Session) (time.Time
 	if err != nil {
 		return zero, err
 	}
-	if err = b.waitOwner(ctx, s.UUID, original.name, true); err != nil {
+	if err = b.pinCacheOwner(ctx, t, s.UUID, original.name); err != nil {
 		return zero, err
 	}
 	owner, last, err := b.cacheRound(ctx, t, s, 3)

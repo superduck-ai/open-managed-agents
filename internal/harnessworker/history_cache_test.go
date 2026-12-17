@@ -669,3 +669,89 @@ func TestConversationCachePartialJSONLDeletionMatrix(t *testing.T) {
 		verifyRepairedJSONLExactHit(t, diskDir, sessionUUID, threadID, store, wantAll)
 	})
 }
+
+type delayedHistoryRead struct {
+	*fakeHistoryStore
+	afterRead func()
+}
+
+func (s delayedHistoryRead) LoadSequencedHistoryRange(ctx context.Context, thread cloudharness.ThreadID, start, end *int64) ([]db.HarnessSequencedMessage, error) {
+	rows, err := s.fakeHistoryStore.LoadSequencedHistoryRange(ctx, thread, start, end)
+	s.afterRead()
+	return rows, err
+}
+
+func TestHistoryEpochDelayedWarmup(t *testing.T) {
+	session := uuid.NewString()
+	thread := cloudharness.ThreadID(session)
+	cache := NewConversationCache(HistoryCacheOptions{DiskDir: t.TempDir()})
+	load := func(store *fakeHistoryStore, epoch uint64) LoadedThreadHistory {
+		t.Helper()
+		wm := store.watermark()
+		wm.HistoryEpoch = epoch
+		got, err := cache.Load(t.Context(), store, session, thread, wm)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	old, current := &fakeHistoryStore{}, &fakeHistoryStore{}
+	old.appendText("old", cloudharness.UserMessage{Text: "old"})
+	load(old, 1)
+	old.appendText("discarded", cloudharness.UserMessage{Text: "discarded"})
+	current.appendText("new", cloudharness.UserMessage{Text: "new"})
+	slow := delayedHistoryRead{old, func() { load(current, 2) }}
+	cache.SyncCommitted(t.Context(), slow, session, thread, 1)
+	current.appendText("fresh", cloudharness.UserMessage{Text: "fresh"})
+	got := load(current, 2)
+	if !reflect.DeepEqual(got.Messages, []cloudharness.Message{current.messages[0].Message, current.messages[1].Message}) {
+		t.Fatalf("late warmup polluted new history: %+v", got.Messages)
+	}
+}
+
+func TestHistoryEpochDiskAndPeer(t *testing.T) {
+	for _, compression := range []jsonl.Compression{jsonl.CompressionNone, jsonl.CompressionZstd} {
+		t.Run(string(compression), func(t *testing.T) {
+			session := uuid.NewString()
+			thread := cloudharness.ThreadID(session)
+			opts := HistoryCacheOptions{DiskDir: t.TempDir(), DiskCompression: compression}
+			peer := NewConversationCache(HistoryCacheOptions{DiskDir: t.TempDir()})
+			store := &fakeHistoryStore{}
+			load := func(c *ConversationCache, epoch uint64) {
+				t.Helper()
+				wm := store.watermark()
+				wm.HistoryEpoch = epoch
+				got, err := c.Load(t.Context(), store, session, thread, wm)
+				if err != nil || len(got.Messages) != len(store.messages) {
+					t.Fatalf("history=%v err=%v", got.Messages, err)
+				}
+				for i, row := range store.messages {
+					if !reflect.DeepEqual(got.Messages[i], row.Message) {
+						t.Fatalf("stale row %d: %+v", i, got.Messages)
+					}
+				}
+			}
+			store.appendText("same", cloudharness.UserMessage{Text: "discarded"})
+			load(NewConversationCache(opts), 0)
+			store.messages = nil
+			store.appendText("same", cloudharness.UserMessage{Text: "first"})
+			load(NewConversationCache(opts), 1)
+			load(peer, 1)
+			store.resetCounters()
+			load(NewConversationCache(opts), 1)
+			if store.rangeCalls != 0 {
+				t.Fatal("unchanged epoch missed disk cache")
+			}
+			store.messages = nil
+			store.appendText("same", cloudharness.UserMessage{Text: "replacement"})
+			load(NewConversationCache(opts), 2)
+			store.appendText("tail", cloudharness.UserMessage{Text: "tail"})
+			load(peer, 2)
+			restarted := NewConversationCache(opts)
+			load(restarted, 2)
+			if restarted.Stats().DeltaSyncs != 1 {
+				t.Fatal("same generation did not reuse prefix")
+			}
+		})
+	}
+}

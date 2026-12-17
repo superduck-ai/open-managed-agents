@@ -101,7 +101,8 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		return err
 	}
 	if committed && claim.Watermark.Exists && w.historyCache != nil {
-		w.historyCache.SyncCommitted(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, claim.Watermark.MessageCount)
+		stats := w.database.PoolStat()
+		w.historyCache.warmCommitted(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, claim.Watermark.MessageCount, stats.MaxConns()-stats.AcquiredConns()-stats.ConstructingConns())
 	}
 	return nil
 }

@@ -68,7 +68,7 @@ check(
     "toolWake/pendingWakeTest seed=fixed step=3 inspect[C]: expected ready for C, got needs_wake",
   ],
 );
-check(
+const staleWake = [
   "harness_wakes",
   "return NewCloudHarnessMapper(d.mapperDB).MarkInputPublished(ctx, input.Turn.normalized(), input.InputUUID)",
   `ready, err := d.ListReadyHarnessInputs(ctx, 16)
@@ -77,8 +77,17 @@ check(
   if wake.Turn == input.Turn { input.InputUUID = wake.InputUUID }
  }
  return NewCloudHarnessMapper(d.mapperDB).MarkInputPublished(ctx, input.Turn.normalized(), input.InputUUID)`,
+];
+check(
+  ...staleWake,
   "^TestHarnessTraceOutbox$/staleMark",
   ["outbox/staleMarkTest seed=fixed step=7 mark[1]: want", '"pending":false'],
+);
+check(
+  ...staleWake,
+  "^TestHarnessTraceStickyDispatch$/stickyDispatch-lateReceiptTest",
+  ['stickyDispatch/lateReceiptTest seed=fixed step=5 markWith[1]: want', '"wake":false'],
+  "sticky-stale-receipt",
 );
 check(
   "sandbox_tool_calls",
@@ -194,9 +203,9 @@ check(
   "compaction-covers-next-input",
 );
 check(
-  "../harnessworker/affinity",
-  "return owned\n}",
-  "return allAffinityShards()\n}",
+  "harness_shard_outbox_postgres_test",
+  "return key == r.newKey",
+  "return true",
   "^TestHarnessTraceShardOutbox$/shardOutbox-oldOwnerTest",
   [
     "shardOutbox/oldOwnerTest seed=fixed step=4 refresh[]: want",

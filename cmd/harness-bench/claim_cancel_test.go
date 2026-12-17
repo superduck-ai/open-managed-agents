@@ -14,7 +14,7 @@ func TestCanceledClaimRequiresRollbackEvidence(t *testing.T) {
 	failed := pending
 	failed.ClaimPhase = "transaction"
 	failed.Failure = "canceled"
-	next := probe.Event{PID: 2, Delivery: 2, Lease: probe.Lease{Epoch: 1}}
+	next := probe.Event{PID: 2, Route: "global", Delivery: 2, Lease: probe.Lease{Epoch: 1}}
 	for _, change := range []func(*probe.Event, *probe.Event){
 		func(f, n *probe.Event) { f.ClaimPhase = "commit" },
 		func(f, n *probe.Event) { f.Failure = "other" },
@@ -39,6 +39,11 @@ func TestCanceledClaimRequiresRollbackEvidence(t *testing.T) {
 		t.Fatal("accepted reused epoch")
 	}
 	next.Lease.Epoch = 2
+	if canceledClaimRecovered("claim-committed", pending, failed, next) {
+		t.Fatal("accepted obsolete turn redelivery")
+	}
+	next.Delivery = 1
+	next.ResumeKind = "turn_recovery"
 	if !canceledClaimRecovered("claim-committed", pending, failed, next) {
 		t.Fatal("missing committed recovery")
 	}

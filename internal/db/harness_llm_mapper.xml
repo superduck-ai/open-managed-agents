@@ -26,6 +26,20 @@
     SELECT organization_uuid, workspace_uuid, session_uuid, 1 FROM armed
     ON CONFLICT (organization_uuid, workspace_uuid, session_uuid) DO UPDATE SET pending = t.pending + 1
   </insert>
+  <select id="ReplayBusy" result="scalar">
+    SELECT EXISTS (
+      SELECT 1 FROM harness_llm_attempts a
+      WHERE a.uuid=#{a.UUID} AND a.operation_uuid=#{a.OperationUUID}
+        AND a.organization_uuid=#{a.Ref.OrganizationUUID} AND a.workspace_uuid=#{a.Ref.WorkspaceUUID}
+        AND a.session_uuid=#{a.Ref.SessionUUID} AND a.token_state &lt;&gt; 'settled'
+        AND NOT EXISTS (
+          SELECT 1 FROM harness_llm_attempts b
+          WHERE b.uuid=a.uuid AND b.workspace_uuid=a.workspace_uuid AND b.organization_uuid=a.organization_uuid
+            AND b.session_uuid=a.session_uuid
+          FOR UPDATE OF b SKIP LOCKED
+        )
+    ) AS busy
+  </select>
   <select id="LockAttempt" result="optional">
     SELECT COALESCE(price_snapshot, CAST('null' AS jsonb)) AS price_snapshot,COALESCE(token_usage, CAST('{}' AS jsonb)) AS token_usage,token_state FROM harness_llm_attempts
     WHERE uuid=#{a.UUID} AND operation_uuid=#{a.OperationUUID}

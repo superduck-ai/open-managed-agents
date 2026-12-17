@@ -5,16 +5,20 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesssupervisor"
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
@@ -41,6 +45,22 @@ func main() {
 	}
 }
 
+func validateWorkerOptions(wait, timeout, drainTimeout time.Duration, maxDeliveries, instance int) error {
+	if wait <= 0 || timeout <= 0 {
+		return fmt.Errorf("wait and timeout must be positive")
+	}
+	if drainTimeout < 0 {
+		return errors.New("drain-timeout must be non-negative")
+	}
+	if maxDeliveries <= 0 {
+		return errors.New("max-concurrent-deliveries must be positive")
+	}
+	if instance < 0 {
+		return errors.New("instance must be non-negative")
+	}
+	return nil
+}
+
 func run(logger *slog.Logger) error {
 	wait := flag.Duration("wait", 30*time.Second, "Deadline for one input delivery")
 	timeout := flag.Duration("timeout", 2*time.Minute, "Deadline for processing one input delivery")
@@ -49,16 +69,19 @@ func run(logger *slog.Logger) error {
 	cacheDir := flag.String("cache-dir", os.Getenv("OMA_HARNESS_CACHE_DIR"), "Optional directory for L2 JSONL conversation history cache")
 	stateFile := flag.String("state-file", "", "Optional runtime state JSON file path")
 	maxDeliveries := flag.Int("max-concurrent-deliveries", harnessworker.DefaultMaxConcurrentDeliveries, "Maximum concurrent deliveries in serve mode")
+	drainTimeout := flag.Duration("drain-timeout", 10*time.Second, "Grace period for admitted deliveries on shutdown (zero cancels immediately)")
 	serve := flag.Bool("serve", false, "Keep polling for input deliveries")
+	supervise := flag.Bool("supervise", false, "Supervise direct claims until worker exit")
 	flag.Parse()
-	if *wait <= 0 || *timeout <= 0 {
-		return fmt.Errorf("wait and timeout must be positive")
+	if err := validateWorkerOptions(*wait, *timeout, *drainTimeout, *maxDeliveries, *instance); err != nil {
+		return err
 	}
-	if *maxDeliveries <= 0 {
-		return errors.New("max-concurrent-deliveries must be positive")
+	registry, err := harnesssupervisor.Inherited()
+	if err != nil {
+		return err
 	}
-	if *instance < 0 {
-		return errors.New("instance must be non-negative")
+	if *supervise && registry == nil {
+		return superviseWorker(logger)
 	}
 	tracker := harnessworker.NewStatusTracker(strings.TrimSpace(*stateFile), os.Getpid(), *instance)
 	tracker.MarkStarting()
@@ -110,7 +133,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("bind object storage bucket: %w", err)
 	}
-	redisClient, err := redisclient.Open(ctx, cfg.Redis.URL)
+	redisClient, err := openWorkerRedis(ctx, cfg.Redis.URL, logger)
 	if err != nil {
 		return fmt.Errorf("open redis client: %w", err)
 	}
@@ -167,7 +190,9 @@ func run(logger *slog.Logger) error {
 	spanSink := agentspans.NewSink(cfg.Observability, traceExporter, resolveWorkspaceExternalID(database), logger.With("component", "agent_spans"))
 	defer spanSink.Close(context.Background())
 	worker := harnessworker.New(database, queue, logger.With("component", "harness_worker", "pid", os.Getpid())).
+		WithRegistry(registry).
 		WithMaxConcurrentDeliveries(*maxDeliveries).
+		WithDrainTimeout(*drainTimeout).
 		WithObjectStore(objectStore).
 		WithHistoryCache(historyCache).
 		WithAgentSpans(spanSink).
@@ -195,6 +220,26 @@ func run(logger *slog.Logger) error {
 		logger.InfoContext(ctx, "no harness input available")
 	}
 	return err
+}
+
+func openWorkerRedis(ctx context.Context, url string, logger *slog.Logger) (*redis.Client, error) {
+	client, err := redisclient.New(url)
+	if err != nil {
+		return nil, err
+	}
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	err = client.Ping(probe).Err()
+	if err == nil {
+		return client, nil
+	}
+	var network net.Error
+	if ctx.Err() == nil && (errors.As(err, &network) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		logger.WarnContext(ctx, "Redis unreachable at worker startup, continuing with global queue", "error", err)
+		return client, nil
+	}
+	_ = client.Close()
+	return nil, fmt.Errorf("connect redis: %w", err)
 }
 
 func serveHarnessWorker(

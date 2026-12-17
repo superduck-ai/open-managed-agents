@@ -35,6 +35,7 @@ type harnessSummaryRow struct {
 }
 
 type harnessWatermarkRow struct {
+	HistoryEpoch        uint64     `db:"history_epoch"`
 	MessageCount        int64      `db:"message_count"`
 	StateVersion        uint64     `db:"state_version"`
 	LatestSummarySeq    int64      `db:"latest_summary_seq"`
@@ -63,7 +64,7 @@ type HarnessConversationMapper interface {
 	FindMessageByID(ctx context.Context, key harnessThreadKey, messageID string) (string, bool, error)
 	HasMessageID(ctx context.Context, key harnessThreadKey, messageID string) (bool, error)
 	ListTurnMessages(ctx context.Context, key harnessThreadKey, turnUUID string) ([]string, error)
-	AppendMessages(ctx context.Context, key harnessThreadKey, turnUUID *string, messageID, data string, messageSeq int64) (int64, error)
+	AppendMessages(ctx context.Context, key harnessThreadKey, turnUUID *string, messageIDs, data []string, baseSeq int64) (int64, error)
 	UpdateMessageCount(ctx context.Context, key harnessThreadKey, messageCount int64) error
 	DiscardTurn(ctx context.Context, key harnessThreadKey, turnUUID string) (int64, error)
 	SaveSummary(ctx context.Context, key harnessThreadKey, summary string, upToSeq int64) error

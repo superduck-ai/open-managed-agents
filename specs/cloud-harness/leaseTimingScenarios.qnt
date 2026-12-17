@@ -1,0 +1,21 @@
+module leaseTimingScenarios {
+  import leaseTiming.* from "./leaseTiming"
+  action two = advance.then(advance)
+  action five = two.then(two).then(advance)
+  action ten = five.then(five)
+  action retry = sweep.then(takeover).then(repeatStart).then(finish)
+  run unguardedTest = beginWith(10,8).then(ten).then(retry).then(oldWith(false))
+    .expect(s.commits == 2 and not(safe))
+  run expiryBeforeSweepTest = beginWith(10,8).then(ten).then(old)
+    .expect(s.commits == 0).then(retry).expect(complete and safe)
+  run expiryDuringPauseTest = beginWith(15,13).then(ten).then(five).then(retry).then(advance).then(old)
+    .expect(s.starts == 2 and complete and safe)
+  run baselineBoundaryTest = beginWith(30,25).then(ten).then(ten).then(ten).then(retry).then(old)
+    .expect(s.starts == 2 and complete and safe)
+  run shortMarginTest = beginWith(10,7).then(five).then(two).then(two).then(renew).then(old)
+    .expect(s.starts == 1 and complete and safe)
+  run middleMarginTest = beginWith(15,11).then(ten).then(two).then(two).then(renew).then(old)
+    .expect(s.starts == 1 and complete and safe)
+  run baselineMarginTest = beginWith(30,24).then(ten).then(ten).then(five).then(two).then(two).then(renew).then(old)
+    .expect(s.starts == 1 and complete and safe)
+}

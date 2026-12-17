@@ -139,3 +139,80 @@ func TestResolveExecutionRuntime(t *testing.T) {
 		})
 	}
 }
+
+type harnessWakeCounts struct {
+	turns       int
+	resumes     int
+	scope       db.HarnessTurnRef
+	resumeScope db.HarnessTurnRef
+}
+
+func (c *harnessWakeCounts) TriggerHarnessSessionTurnDispatch(scope db.HarnessTurnRef) {
+	c.turns++
+	c.scope = scope
+}
+func (c *harnessWakeCounts) TriggerHarnessSessionWake(scope db.HarnessTurnRef) {
+	c.resumes++
+	c.resumeScope = scope
+}
+
+func TestWakeAfterHarnessCommit(t *testing.T) {
+	idle := db.SessionEvent{EventType: "session.status_idle"}
+	thread := db.SessionEvent{EventType: "session.thread_status_idle"}
+	other := db.SessionEvent{EventType: "session.status_running"}
+	for _, tc := range []struct {
+		name   string
+		events []db.SessionEvent
+		want   harnessWakeCounts
+	}{
+		{"empty", nil, harnessWakeCounts{}},
+		{"unrelated", []db.SessionEvent{other}, harnessWakeCounts{}},
+		{"both", []db.SessionEvent{idle, thread}, harnessWakeCounts{turns: 1, resumes: 1}},
+		{"repeated", []db.SessionEvent{thread, other, idle, thread, idle}, harnessWakeCounts{turns: 1, resumes: 1}},
+		{"thread", []db.SessionEvent{thread}, harnessWakeCounts{turns: 1, resumes: 1}},
+		{"session", []db.SessionEvent{idle, idle}, harnessWakeCounts{turns: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got harnessWakeCounts
+			session := db.Session{OrganizationUUID: "org", WorkspaceUUID: "ws", UUID: "session"}
+			wakeAfterHarnessCommit(&got, session, tc.events, true)
+			if got.turns != 0 || got.resumes != tc.want.resumes {
+				t.Fatalf("already dispatched: %+v", got)
+			}
+			got = harnessWakeCounts{}
+			wakeAfterHarnessCommit(&got, session, tc.events, false)
+			if tc.want.turns > 0 {
+				tc.want.scope = db.HarnessTurnRef{OrganizationUUID: "org", WorkspaceUUID: "ws", SessionUUID: "session"}
+			}
+			if tc.want.resumes > 0 {
+				tc.want.resumeScope = db.HarnessTurnRef{OrganizationUUID: "org", WorkspaceUUID: "ws", SessionUUID: "session"}
+			}
+			if got != tc.want {
+				t.Fatalf("got %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHarnessRootStartSession(t *testing.T) {
+	h := &Handler{}
+	lease := db.HarnessTurnLease{CodeSessionUUID: "code", Ref: db.HarnessTurnRef{OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session"}}
+	code := db.CodeSession{UUID: "code", OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session", SessionExternalID: "ses_1"}
+	for _, change := range []func(*db.CodeSession){
+		func(c *db.CodeSession) { c.OrganizationUUID = "other" },
+		func(c *db.CodeSession) { c.WorkspaceUUID = "other" },
+		func(c *db.CodeSession) { c.UUID = "other" },
+		func(c *db.CodeSession) { c.SessionUUID = "other" },
+		func(c *db.CodeSession) { c.SessionExternalID = "" },
+	} {
+		wrong := code
+		change(&wrong)
+		if _, err := h.harnessModelSession(t.Context(), wrong, lease, db.HarnessModelStart); err != db.ErrWorkerEpochMismatch {
+			t.Fatalf("scope mismatch: %v", err)
+		}
+	}
+	got, err := h.harnessModelSession(t.Context(), code, lease, db.HarnessModelStart)
+	if err != nil || got.UUID != code.SessionUUID || got.WorkspaceUUID != code.WorkspaceUUID || got.OrganizationUUID != code.OrganizationUUID || got.ExternalID != code.SessionExternalID {
+		t.Fatalf("session scope %+v: %v", got, err)
+	}
+}

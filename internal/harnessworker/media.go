@@ -24,6 +24,7 @@ type cachedImageValue struct {
 }
 
 func (w *Worker) loadTurnStepInput(ctx context.Context, claim db.HarnessTurnClaim, delivery deliveryEnvelope) (cloudharness.StepInput, error) {
+	delivery.Input = delivery.turnInput(claim.Lease.Ref)
 	if delivery.Input == nil {
 		return cloudharness.StepInput{}, errors.New("missing harness turn input")
 	}

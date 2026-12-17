@@ -41,7 +41,7 @@ func unknownHarnessClaim(t *testing.T, store *DB, ref HarnessTurnRef, token stri
 	var c HarnessTurnClaim
 	err := hideHarnessCommit(t, store, commit, func(tx yourbatis.Executor) error {
 		var err error
-		c, err = claimHarnessTurnTx(t.Context(), tx, ref, HarnessTurnDelivery{}, harnessControlSessionID, token, time.Now().Add(time.Minute))
+		c, err = claimHarnessTurnTx(t.Context(), tx, ref, HarnessTurnDelivery{}, token, time.Now().Add(time.Minute))
 		return err
 	})
 	return c, err
@@ -49,25 +49,32 @@ func unknownHarnessClaim(t *testing.T, store *DB, ref HarnessTurnRef, token stri
 
 func TestHarnessUnstartedRetryBudgetPostgres(t *testing.T) {
 	ctx, _, store, ref := newHarnessControlInput(t)
-	abandon := func() {
+	token := uuid.NewString()
+	lost, err := unknownHarnessClaim(t, store, ref, token, true)
+	if err != errHiddenHarnessCommit {
+		t.Fatal(err)
+	}
+	abandon := func(want bool) {
 		t.Helper()
-		token := uuid.NewString()
-		c, err := unknownHarnessClaim(t, store, ref, token, true)
-		if err != errHiddenHarnessCommit {
-			t.Fatal(err)
-		}
-		ok, err := store.AbandonUnstartedHarnessClaim(ctx, harnessControlSessionID, c.Lease, token)
-		if !ok || err != nil {
-			t.Fatalf("abandon=%t: %v", ok, err)
+		ok, err := store.AbandonUnstartedHarnessClaim(ctx, harnessControlSessionID, lost.Lease, token)
+		if ok != want || err != nil {
+			t.Fatalf("abandon=%t, want %t: %v", ok, want, err)
 		}
 	}
-	for range HarnessModelAttempts - 1 {
-		abandon()
+	abandon(true)
+	stale := HarnessTurnDelivery{InputUUID: ref.UUID, FromTurnsQueue: true}
+	if _, err := store.ClaimHarnessTurn(ctx, ref, stale, uuid.NewString(), time.Now().Add(time.Minute)); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("stale delivery: %v", err)
 	}
-	c, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, uuid.NewString(), time.Now().Add(time.Minute))
+	delivery, err := recoveryTestDelivery(ctx, store, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
+	c, err := store.ClaimHarnessTurn(ctx, ref, delivery, uuid.NewString(), time.Now().Add(time.Minute))
+	if err != nil || c.Lease.Epoch != lost.Lease.Epoch+1 {
+		t.Fatalf("recovery epoch=%d: %v", c.Lease.Epoch, err)
+	}
+	abandon(false)
 	if _, err = store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelStart, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -78,9 +85,9 @@ func TestHarnessUnstartedRetryBudgetPostgres(t *testing.T) {
 	if err != nil || !found || row.State != "pending" || row.Attempts != 1 {
 		t.Fatalf("after first model failure state=%s attempts=%d: %v", row.State, row.Attempts, err)
 	}
-	abandon()
+	abandon(false)
 	next, found, err := NewCloudHarnessMapper(store.mapperDB).Find(ctx, ref)
-	if err != nil || !found || next.Attempts != 1 || next.WorkerEpoch != row.WorkerEpoch+1 {
+	if err != nil || !found || next.Attempts != 1 || next.WorkerEpoch != row.WorkerEpoch {
 		t.Fatalf("after compensation attempts=%d epoch=%d: %v", next.Attempts, next.WorkerEpoch, err)
 	}
 }
@@ -154,7 +161,15 @@ func (r *unknownCommitReplay) apply(cmd harnesstrace.Command) error {
 			r.resolved, r.refunded = true, ok
 		}
 	case "claim", "ack":
-		c, err := r.store.ClaimHarnessTurn(ctx, r.ref, HarnessTurnDelivery{InputUUID: r.ref.UUID}, uuid.NewString(), time.Now().Add(time.Minute))
+		delivery := HarnessTurnDelivery{InputUUID: r.ref.UUID}
+		if cmd.Op == "claim" && (r.writeResult == "rolledBack" || r.claimResult == "committed" && r.refunded) {
+			var err error
+			delivery, err = recoveryTestDelivery(ctx, r.store, r.ref)
+			if err != nil {
+				return err
+			}
+		}
+		c, err := r.store.ClaimHarnessTurn(ctx, r.ref, delivery, uuid.NewString(), time.Now().Add(time.Minute))
 		if err != nil {
 			return err
 		}

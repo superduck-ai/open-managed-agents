@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/cmd/harness-bench/pooltrace"
 )
 
 type scanGate struct {
@@ -62,16 +64,23 @@ var scanLog = sync.OnceValue(func() *os.File {
 	return f
 })
 
-func allowImmediateScan() bool {
-	return os.Getenv("BENCH_STRATEGY") != "api-only" || os.Getenv("BENCH_SHUTDOWN_DIR") == ""
+func workerProcess() bool {
+	return os.Getenv("BENCH_READY_DIR") != "" || os.Getenv("BENCH_SHUTDOWN_DIR") != ""
 }
 
+func allowImmediateScan() bool {
+	return os.Getenv("BENCH_STRATEGY") != "api-only" || !workerProcess()
+}
+
+func GlobalScan() bool { return os.Getenv("BENCH_STRATEGY") == "coalesce" }
+
 func Dispatch(run func()) {
+	pooltrace.Trigger()
 	if !allowImmediateScan() {
 		return
 	}
 	launch := func(f func()) { go f() }
-	if os.Getenv("BENCH_STRATEGY") == "coalesce" {
+	if GlobalScan() {
 		turnScans.schedule(run, launch)
 		return
 	}

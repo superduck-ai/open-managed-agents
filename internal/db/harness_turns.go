@@ -155,11 +155,25 @@ func (d *DB) FindDispatchableHarnessTurn(ctx context.Context, ref HarnessTurnRef
 }
 
 func (d *DB) ListDispatchableHarnessTurns(ctx context.Context, limit int) ([]HarnessTurn, error) {
-	return decodeHarnessTurns(NewHarnessTurnMapper(d.mapperDB).ListDispatchable(ctx, limit))
+	return decodeHarnessTurns(NewHarnessTurnMapper(d.mapperDB).ListDispatchable(ctx, 0, nil, nil, nil, limit))
 }
 
-func (d *DB) ListDispatchableHarnessTurnsBefore(ctx context.Context, limit int, createdBefore time.Time) ([]HarnessTurn, error) {
-	return decodeHarnessTurns(NewHarnessTurnMapper(d.mapperDB).ListDispatchableBefore(ctx, limit, createdBefore))
+func (d *DB) ListSessionDispatchableHarnessTurns(ctx context.Context, scope HarnessTurnRef, limit int) ([]HarnessTurn, error) {
+	return decodeHarnessTurns(NewHarnessTurnMapper(d.mapperDB).ListDispatchable(ctx, 0, nil, nil, &scope, limit))
+}
+
+func (d *DB) NextDispatchableHarnessTurns(ctx context.Context, limit int, createdBefore time.Time, scan *HarnessDispatchScan) ([]HarnessTurn, error) {
+	rows, err := NewHarnessTurnMapper(d.mapperDB).ListDispatchable(ctx, scan.after, scan.through, &createdBefore, nil, limit)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		*scan = HarnessDispatchScan{}
+		return nil, nil
+	}
+	last := rows[len(rows)-1]
+	scan.advance(last.Position, last.Ceiling, len(rows) == limit)
+	return decodeHarnessTurns(rows, nil)
 }
 
 func (d *DB) MarkHarnessTurnPublished(ctx context.Context, ref HarnessTurnRef) error {

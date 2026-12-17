@@ -174,6 +174,17 @@ hooks-run: generate
 harness-bench *args: generate
   go run ./cmd/harness-bench "$@"
 
+[positional-arguments]
+harness-load *args: generate
+  go run ./cmd/harness-load "$@"
+
+model-regressions: generate
+  go test -race -count=1 ./internal/harnessworker ./internal/harnesssupervisor -run '^TestQuintCounterexample'
+
+schedule-gate: model-regressions
+  go test -race -count=1 ./internal/harnessworker -run '^(TestJetStreamConsumerMaxAckPendingSupportsOverThousandInFlight|TestLargeScale256WorkerPullFanOutAndScaleChurn)$'
+  go run ./cmd/harness-load -profile quick -mode all -lane mixed -check-baseline
+
 model-check:
   bash scripts/check-harness-model.sh test
 
@@ -257,6 +268,14 @@ model-traces-renewal:
 model-traces-commit-unknown:
   test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
   just test-integration ./internal/db -run '^TestHarness(TraceCommitUnknown|UnstartedRetryBudgetPostgres|AbandonUnstartedPostgres|AbandonWhileCommittingPostgres)$' -v
+
+model-sweep-pg:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/codesessions -run '^TestHarnessSweep' -v
+
+model-traces-sticky:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/db -run '^TestHarnessTraceStickyDispatch$' -v
 
 model-traces-shard-outbox:
   test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"

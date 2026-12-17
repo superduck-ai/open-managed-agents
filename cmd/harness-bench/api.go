@@ -160,8 +160,12 @@ func (a *api) session(ctx context.Context, agent, vault string) (db.Session, err
 }
 
 func (a *api) submit(ctx context.Context, path, text string) (string, error) {
+	return a.submitWithKey(ctx, path, text, text)
+}
+
+func (a *api) submitWithKey(ctx context.Context, path, key, text string) (string, error) {
 	body := map[string]any{"events": []any{map[string]any{"type": "user.message", "content": []block{{Type: "text", Text: text}}}}}
-	r, err := a.call(ctx, path+"/events?beta=true", text, body)
+	r, err := a.call(ctx, path+"/events?beta=true", key, body)
 	if err != nil {
 		return "", err
 	}

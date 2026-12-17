@@ -163,6 +163,12 @@ func (r *budgetHarnessReplay) apply(c harnesstrace.Command) error {
 			if err != nil || !found || task.Ref.UUID != r.initial.Ref.UUID {
 				return fmt.Errorf("resume found=%t task=%+v: %v", found, task, err)
 			}
+		} else {
+			recovery, err := recoveryTestDelivery(ctx, r.store, ref)
+			if err != nil {
+				return err
+			}
+			ref.UUID = recovery.InputUUID
 		}
 		claim, err := r.deliver(ref.UUID)
 		if err != nil {

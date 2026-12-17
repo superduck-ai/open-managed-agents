@@ -217,16 +217,45 @@ func TestHarnessExternalWakeBindings(t *testing.T) {
 		wantSQLFragments:  []string{"'state', 'waiting_tool'", "'tool_uuid', CAST($1 AS text)", "execution->>'task_kind' = 'tool'"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: cloudHarnessMapperListReadyInputsStatement, bound: buildCloudHarnessMapperListReadyInputs(yourbatis.DialectPostgres, 64),
+		statement: cloudHarnessMapperListReadyInputsStatement, bound: buildCloudHarnessMapperListReadyInputs(yourbatis.DialectPostgres, 0, nil, nil, 64),
 		wantID: "CloudHarnessMapper.ListReadyInputs", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"limit"},
-		wantSQLFragments:  []string{"tc.pool = ''", "call.organization_uuid = s.organization_uuid", "call.workspace_uuid = s.workspace_uuid", "LIMIT $1"},
+		wantArgumentNames: []string{"through", "after", "limit"},
+		wantSQLFragments:  []string{"COALESCE($1, (SELECT max(id) FROM harness_thread_state))", "t.id > $2 AND t.id <= scan.ceiling", "tc.pool = ''", "call.organization_uuid = s.organization_uuid", "call.workspace_uuid = s.workspace_uuid", "ORDER BY t.id LIMIT $3"},
+		wantSQLAbsent:     []string{"t.session_uuid = $"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperListReadyInputsStatement, bound: buildCloudHarnessMapperListReadyInputs(yourbatis.DialectPostgres, 0, nil, &ref, 64),
+		wantID: "CloudHarnessMapper.ListReadyInputs", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"through", "after", "scope.SessionUUID", "scope.WorkspaceUUID", "scope.OrganizationUUID", "limit"},
+		wantSQLFragments:  []string{"t.session_uuid = $3", "s.workspace_uuid = $4", "s.organization_uuid = $5", "ORDER BY t.id LIMIT $6"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: cloudHarnessMapperMarkInputPublishedStatement, bound: buildCloudHarnessMapperMarkInputPublished(yourbatis.DialectPostgres, ref, "input"),
 		wantID: "CloudHarnessMapper.MarkInputPublished", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "inputUUID"},
-		wantSQLFragments:  []string{"execution - 'wake_pending'", "execution->>'resume_input_uuid' = $4"},
+		wantSQLFragments:  []string{"execution - 'wake_pending'", "AND execution_input_uuid = $3", "execution->>'resume_input_uuid' = $4"},
+	})
+	unscopedRef := ref
+	unscopedRef.UUID = ""
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperMarkInputPublishedStatement, bound: buildCloudHarnessMapperMarkInputPublished(yourbatis.DialectPostgres, unscopedRef, "input"),
+		wantID: "CloudHarnessMapper.MarkInputPublished", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "inputUUID"},
+		wantSQLFragments:  []string{"execution - 'wake_pending'", "execution->>'resume_input_uuid' = $3"},
+		wantSQLAbsent:     []string{"execution_input_uuid"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperDeferInputFallbackStatement, bound: buildCloudHarnessMapperDeferInputFallback(yourbatis.DialectPostgres, ref, "input"),
+		wantID: "CloudHarnessMapper.DeferInputFallback", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "inputUUID"},
+		wantSQLFragments:  []string{"SET fallback_at = NOW() + interval '2 seconds'", "AND execution_input_uuid = $3", "execution->>'resume_input_uuid' = $4", "(fallback_at IS NULL OR fallback_at <= NOW())"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: cloudHarnessMapperDeferInputFallbackStatement, bound: buildCloudHarnessMapperDeferInputFallback(yourbatis.DialectPostgres, unscopedRef, "input"),
+		wantID: "CloudHarnessMapper.DeferInputFallback", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "inputUUID"},
+		wantSQLFragments:  []string{"SET fallback_at = NOW() + interval '2 seconds'", "execution->>'resume_input_uuid' = $3"},
+		wantSQLAbsent:     []string{"execution_input_uuid"},
 	})
 }
 
@@ -536,12 +565,25 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 }
 
 func TestHarnessFinishBindings(t *testing.T) {
-	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: cloudHarnessMapperFinishStatement, bound: buildCloudHarnessMapperFinish(yourbatis.DialectPostgres, harnessFinishParams{State: "completed", Rejected: true}),
-		wantID: "CloudHarnessMapper.Finish", wantKind: yourbatis.StatementUpdate,
-		wantArgumentNames: []string{"params.State", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch", "params.Rejected"},
-		wantSQLFragments:  []string{"execution->>'state' = 'running'", "AND ($6 OR execution->>'model_started_at' IS NOT NULL)"},
-	})
+	contract := mapperBuilderContract{
+		statement: cloudHarnessMapperFinishStatement,
+		wantID:    "CloudHarnessMapper.Finish", wantKind: yourbatis.StatementUpdate,
+		wantArgumentNames: []string{"params.State", "params.Lease.Ref.SessionUUID", "params.Lease.Ref.ThreadUUID", "params.Lease.Ref.UUID", "params.Lease.Epoch", "params.Lease.Epoch", "params.Rejected"},
+		wantSQLFragments:  []string{"lease_token_hash = NULL, lease_expires_at = NULL", "worker_epoch = $6", "execution->>'state' = 'running'", "AND ($7 OR execution->>'model_started_at' IS NOT NULL)"},
+	}
+	contract.wantSQLAbsent = []string{"wake_pending", "fallback_at", "GREATEST"}
+	for _, params := range []harnessFinishParams{{State: "pending"}, {State: "completed", Rejected: true}, {State: "failed", Lease: HarnessTurnLease{DirectDelivery: true}}} {
+		contract.bound = buildCloudHarnessMapperFinish(yourbatis.DialectPostgres, params)
+		assertMapperBuilderContract(t, contract)
+	}
+	contract.wantSQLAbsent = nil
+	contract.wantSQLFragments = append(contract.wantSQLFragments, "fallback_at = NOW() + interval '2 seconds'", "'resume_input_uuid', CAST(gen_random_uuid() AS text)", "'resume_input_kind', 'turn_recovery'", "'wake_pending', true")
+	contract.bound = buildCloudHarnessMapperFinish(yourbatis.DialectPostgres, harnessFinishParams{State: "pending", Lease: HarnessTurnLease{DirectDelivery: true}})
+	assertMapperBuilderContract(t, contract)
+	contract.wantSQLAbsent = []string{"llm_retry", "continue_messages"}
+	contract.wantSQLFragments = append(contract.wantSQLFragments, "GREATEST(0, CAST(execution->>'attempts' AS integer) - 1)")
+	contract.bound = buildCloudHarnessMapperFinish(yourbatis.DialectPostgres, harnessFinishParams{State: "pending", Drained: true, Lease: HarnessTurnLease{DirectDelivery: true}})
+	assertMapperBuilderContract(t, contract)
 }
 
 func TestHarnessAbandonUnstartedClaimBindings(t *testing.T) {

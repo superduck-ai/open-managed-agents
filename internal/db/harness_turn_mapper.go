@@ -16,6 +16,8 @@ type harnessTurnInsertParams struct {
 }
 
 type harnessTurnQueueRow struct {
+	Position           int64      `db:"position"`
+	Ceiling            int64      `db:"ceiling"`
 	TurnUUID           string     `db:"turn_uuid"`
 	SessionUUID        string     `db:"session_uuid"`
 	ThreadUUID         string     `db:"thread_uuid"`
@@ -44,8 +46,7 @@ type HarnessTurnMapper interface {
 	Find(ctx context.Context, ref HarnessTurnRef) (harnessSessionTurnRow, bool, error)
 	FindFirstPending(ctx context.Context, ref HarnessTurnRef) (string, bool, error)
 	FindDispatchable(ctx context.Context, ref HarnessTurnRef) (harnessSessionTurnRow, bool, error)
-	ListDispatchable(ctx context.Context, limit int) ([]harnessTurnQueueRow, error)
-	ListDispatchableBefore(ctx context.Context, limit int, createdBefore time.Time) ([]harnessTurnQueueRow, error)
+	ListDispatchable(ctx context.Context, after int64, through *int64, createdBefore *time.Time, scope *HarnessTurnRef, limit int) ([]harnessTurnQueueRow, error)
 	ListDispatchableForSession(ctx context.Context, ref HarnessTurnRef) ([]harnessSessionTurnRow, error)
 	ListQueuedChildren(ctx context.Context, sessionUUID string) ([]harnessSessionTurnRow, error)
 	MarkPublished(ctx context.Context, ref HarnessTurnRef) error

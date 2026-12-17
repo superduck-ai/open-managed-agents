@@ -13,11 +13,16 @@ import (
 
 const settlementProfile = "settlement"
 
+func (s *suite) directSettlement() bool {
+	return s.Strategy == "direct" && (s.Profile == settlementProfile || s.ledgerProfile())
+}
+
 const rollbackLimit = "rollback-limit"
 
 var settlementCases = []string{"baseline", "model-reply", "rollback-once", "rollback-sustained", rollbackLimit}
 
 type settlementProof struct {
+	Direct        bool         `json:"direct,omitempty"`
 	Ledger        *ledgerProof `json:"ledger,omitempty"`
 	Input         int64        `json:"input_tokens"`
 	Output        int64        `json:"output_tokens"`
@@ -92,9 +97,10 @@ func (p *lossProof) auditSettlement(fault, turn string, events []probe.Event) er
 	for _, e := range events {
 		switch e.Point {
 		case "claim":
-			if e.Delivery <= owner.Delivery || e.StreamSequence == 0 || e.PID <= 0 || e.Lease.Epoch <= owner.Lease.Epoch || p.Claims > 0 && (owner.StreamSequence != e.StreamSequence || owner.Lease.Ref != e.Lease.Ref) {
+			if !validSettlementClaim(owner, e, p.Claims) {
 				return errors.New("invalid settlement redelivery")
 			}
+			q.Direct = e.Route == "direct"
 			owner = e
 			p.Claims++
 			p.StreamSequence = e.StreamSequence
@@ -111,8 +117,12 @@ func (p *lossProof) auditSettlement(fault, turn string, events []probe.Event) er
 			} else if e.Point == "model-commit" {
 				p.Commits++
 			}
+		case "direct-end":
+			if !q.Direct || e.Route != "direct" || e.PID != owner.PID || e.SettledState != settlementState(fault) {
+				return errors.New("invalid direct completion")
+			}
 		case "failed-ack", "F07", "ack-confirmed":
-			if e.PID != owner.PID {
+			if q.Direct || e.PID != owner.PID {
 				return errors.New("unexpected settlement ACK owner")
 			}
 		case "claim_error", "settled", "superseded", "busy":
@@ -148,7 +158,7 @@ func (p *lossProof) validSettlement(fault string) bool {
 		if q.FailedCommits != 1 || p.Commits != 0 {
 			return false
 		}
-		want = append(want, "terminal-commit", "failed-ack")
+		want = append(want, "terminal-commit")
 	} else {
 		if q.FailedCommits != 0 || p.Commits != 1 {
 			return false
@@ -157,9 +167,15 @@ func (p *lossProof) validSettlement(fault string) bool {
 		if fault == "model-reply" {
 			want = append(want, "model-reply-lost")
 		}
+	}
+	if q.Direct {
+		want = append(want, "direct-end")
+	} else if fault == rollbackLimit {
+		want = append(want, "failed-ack")
+	} else {
 		want = append(want, "F07", "ack-confirmed")
 	}
-	return p.StreamSequence > 0 && p.Claims == len(q.Epochs) && len(q.Deliveries) == p.Claims && p.Claims > 0 && p.Claims == countClaims(want) && p.ModelCalls >= 1 && p.ModelCalls <= n+1 && q.Rollbacks == n && (q.Ledger != nil || q.Input == 10*int64(p.ModelCalls) && q.Output == 5*int64(p.ModelCalls)) && slices.Equal(p.Sequence, want)
+	return p.validSettlementRoute() && p.Claims == len(q.Epochs) && len(q.Deliveries) == p.Claims && p.Claims > 0 && p.Claims == countClaims(want) && p.ModelCalls >= 1 && p.ModelCalls <= n+1 && q.Rollbacks == n && (q.Ledger != nil || q.Input == 10*int64(p.ModelCalls) && q.Output == 5*int64(p.ModelCalls)) && slices.Equal(p.Sequence, want)
 }
 
 func countClaims(points []string) int {
@@ -182,6 +198,9 @@ func (s *suite) checkSettlement() error {
 		if r.Fault != s.fixedCases()[i] || !p.validSettlement(r.Fault) || p.Receipt == "" || p.ReceiptChecks != 2 || p.RecoveredAt.IsZero() || p.RecoveredAt.Before(p.FaultAt) || s.ConvergedAt.Before(p.RecoveredAt) {
 			return fmt.Errorf("missing settlement evidence for %s", r.Fault)
 		}
+		if s.directSettlement() && !p.Settlement.Direct {
+			return fmt.Errorf("missing direct settlement for %s", r.Fault)
+		}
 		err := p.checkCallBudget()
 		if p.ModelCalls != 1 || p.Claims != 1 {
 			err = errors.Join(err, fmt.Errorf("expected one model request and claim, got %d and %d", p.ModelCalls, p.Claims))
@@ -202,7 +221,7 @@ func (s *suite) settlementReport() string {
 	if s.Profile != settlementProfile {
 		return ""
 	}
-	out := "\n## Settlement\n\n| Case | Model calls | Rollbacks | Success/failure commits | Mock input/output | PG input/output | Epochs | Deliveries | First fault to ACK (ms) |\n|---|---|---|---|---|---|---|---|---|\n"
+	out := "\n## Settlement\n\n| Case | Model calls | Rollbacks | Success/failure commits | Mock input/output | PG input/output | Epochs | Deliveries | First fault to completion (ms) |\n|---|---|---|---|---|---|---|---|---|\n"
 	for _, r := range s.Results {
 		if p := r.Loss; p != nil && p.Settlement != nil {
 			q := p.Settlement
@@ -235,4 +254,28 @@ func checkFailedSettlement(events []event, thread bool) error {
 		return fmt.Errorf("unexpected failed settlement errors=%d exhausted=%d", failures, exhausted)
 	}
 	return nil
+}
+
+func validSettlementClaim(owner, e probe.Event, claims int) bool {
+	if e.PID <= 0 || e.Lease.Epoch <= owner.Lease.Epoch {
+		return false
+	}
+	if e.Route == "direct" {
+		return claims == 0 && e.StreamSequence == 0 && e.Delivery == 0
+	}
+	return (e.Route == "" || e.Route == "global") && e.StreamSequence > 0 && e.Delivery > owner.Delivery && (claims == 0 || owner.StreamSequence == e.StreamSequence && owner.Lease.Ref == e.Lease.Ref)
+}
+func settlementState(fault string) string {
+	if fault == rollbackLimit {
+		return "failed"
+	}
+	return "completed"
+}
+
+func (p *lossProof) validSettlementRoute() bool {
+	q := p.Settlement
+	if !q.Direct {
+		return p.StreamSequence > 0
+	}
+	return p.StreamSequence == 0 && p.Claims == 1 && len(q.Deliveries) == 1 && q.Deliveries[0] == 0
 }

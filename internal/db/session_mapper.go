@@ -164,6 +164,7 @@ type SessionMapper interface {
 	Insert(ctx context.Context, params sessionWriteParams) (sessionRow, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionRow, bool, error)
 	FindByUUID(ctx context.Context, workspaceUUID, sessionUUID string) (sessionRow, bool, error)
+	LockByUUID(ctx context.Context, workspaceUUID, sessionUUID string) (sessionRow, bool, error)
 	ListTrajectorySummaries(ctx context.Context, workspaceUUID string, externalIDs []string) ([]sessionTrajectoryRow, error)
 	UpdateByExternalID(ctx context.Context, params sessionUpdateParams) (sessionRow, error)
 	PatchMetadata(ctx context.Context, workspaceUUID, sessionExternalID string, metadataPatch []byte) (sessionRow, error)

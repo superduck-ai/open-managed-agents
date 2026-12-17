@@ -12,23 +12,80 @@ import (
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 )
 
 func (w *Worker) WithMaxConcurrentDeliveries(limit int) *Worker {
 	if limit > 0 {
 		w.deliverySlots = make(chan struct{}, limit)
-		w.resumesSlots = newResumesQuotaSlots(limit)
+		w.resumesSlots, w.continuationsSlots, w.resumeArbiter = newResumesQuota(limit)
 	}
 	return w
 }
 
 func newResumesQuotaSlots(limit int) chan struct{} {
-	if limit < 5 {
+	if limit < 2 {
 		return nil
 	}
 	turnsReserve := (limit + 4) / 5
 	resumesCap := max(1, limit-turnsReserve)
 	return make(chan struct{}, resumesCap)
+}
+
+func newResumesQuota(limit int) (chan struct{}, chan struct{}, *resumeQuotaArbiter) {
+	slots := newResumesQuotaSlots(limit)
+	if slots == nil {
+		return nil, nil, nil
+	}
+	return slots, make(chan struct{}), newResumeQuotaArbiter(slots)
+}
+
+func (w *Worker) isInteractiveQuota(quota chan struct{}) bool {
+	return quota != nil && quota == w.continuationsSlots
+}
+
+func (w *Worker) tryAcquireResumeQuota(quota chan struct{}) bool {
+	if quota == nil {
+		return true
+	}
+	if w.resumeArbiter != nil && (quota == w.resumesSlots || quota == w.continuationsSlots) {
+		return w.resumeArbiter.tryAcquire(w.isInteractiveQuota(quota))
+	}
+	select {
+	case quota <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *Worker) acquireResumeQuota(ctx context.Context, quota chan struct{}, peek bool) bool {
+	if quota == nil {
+		return ctx.Err() == nil
+	}
+	if w.resumeArbiter != nil && (quota == w.resumesSlots || quota == w.continuationsSlots) {
+		return w.resumeArbiter.acquire(ctx, w.isInteractiveQuota(quota), peek)
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case quota <- struct{}{}:
+		if peek {
+			<-quota
+		}
+		return ctx.Err() == nil
+	}
+}
+
+func (w *Worker) releaseResumeQuota(quota chan struct{}) {
+	if quota == nil {
+		return
+	}
+	if w.resumeArbiter != nil && (quota == w.resumesSlots || quota == w.continuationsSlots) {
+		w.resumeArbiter.release(w.isInteractiveQuota(quota))
+		return
+	}
+	<-quota
 }
 
 func (w *Worker) Serve(ctx context.Context, wait, timeout time.Duration) {
@@ -62,48 +119,96 @@ const (
 	iteratorRetryBackoff = time.Second
 )
 
+func (w *Worker) WithDrainTimeout(timeout time.Duration) *Worker {
+	w.drainTimeout = timeout
+	return w
+}
+
+func deliveryContext(parent context.Context, grace time.Duration) (context.Context, context.CancelFunc) {
+	if grace <= 0 {
+		return context.WithCancel(parent)
+	}
+	detached := context.WithoutCancel(parent)
+	var work context.Context
+	var stop context.CancelFunc
+	if deadline, ok := parent.Deadline(); ok {
+		work, stop = context.WithDeadline(detached, deadline)
+	} else {
+		work, stop = context.WithCancel(detached)
+	}
+	work, expire := context.WithCancelCause(work)
+	go func() {
+		defer expire(nil)
+		select {
+		case <-work.Done():
+			return
+		case <-parent.Done():
+		}
+		defer stop()
+		if parent.Err() == context.DeadlineExceeded {
+			<-work.Done()
+			return
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case <-work.Done():
+		case <-timer.C:
+			expire(codesessions.ErrHarnessDrainTimeout)
+		}
+	}()
+	return work, stop
+}
+
 func (w *Worker) consume(ctx context.Context, wait time.Duration, handle func(context.Context, int, jetstream.Msg, []byte)) {
+	if w.affinityState != nil {
+		stopAffinity := w.affinityState.start(ctx)
+		defer stopAffinity()
+	}
+	work, stop := deliveryContext(ctx, w.drainTimeout)
+	defer stop()
+	execute := func(_ context.Context, id int, msg jetstream.Msg, payload []byte) {
+		handle(work, id, msg, payload)
+	}
 	var deliveries sync.WaitGroup
 	var nextID atomic.Int64
 	defer deliveries.Wait()
 
 	pullExpiry, pullHeartbeat := globalPullTimings(wait)
 
-	var draining atomic.Bool
-	directSub := w.subscribeDirectDispatch(ctx, &draining, &nextID, &deliveries, handle)
-	defer func() {
-		draining.Store(true)
-		if directSub != nil {
-			_ = directSub.Unsubscribe()
-		}
-	}()
-
+	var admission sync.Mutex
+	directSub := w.subscribeDirectDispatch(ctx, &admission, &nextID, &deliveries, execute)
 	var pollers sync.WaitGroup
 	startConsumerPoller := func(consumer jetstream.Consumer, quota chan struct{}) {
 		if consumer == nil {
 			return
 		}
 		pollers.Go(func() {
-			w.runConsumerPoller(ctx, consumer, quota, pullExpiry, pullHeartbeat, &nextID, &deliveries, handle)
+			w.runConsumerPoller(ctx, consumer, quota, pullExpiry, pullHeartbeat, &nextID, &deliveries, execute)
 		})
 	}
 
 	if w.queue != nil {
+		startConsumerPoller(w.queue.continuations, w.continuationsSlots)
 		startConsumerPoller(w.queue.resumes, w.resumesSlots)
 		startConsumerPoller(w.queue.turns, nil)
 	}
 
 	<-ctx.Done()
-	draining.Store(true)
 	if directSub != nil {
+		admission.Lock()
 		_ = directSub.Unsubscribe()
+		admission.Unlock()
+		if w.queue != nil && w.queue.conn != nil {
+			_ = w.queue.conn.FlushTimeout(200 * time.Millisecond)
+		}
 	}
 	pollers.Wait()
 }
 
 func (w *Worker) subscribeDirectDispatch(
 	ctx context.Context,
-	draining *atomic.Bool,
+	admission *sync.Mutex,
 	nextID *atomic.Int64,
 	deliveries *sync.WaitGroup,
 	handle func(context.Context, int, jetstream.Msg, []byte),
@@ -113,36 +218,32 @@ func (w *Worker) subscribeDirectDispatch(
 	}
 	subject := directDispatchWildcardSubject(w.workerID, w.incarnation)
 	sub, err := w.queue.conn.Subscribe(subject, func(msg *nats.Msg) {
-		if draining.Load() || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			respondDirectStatus(msg, directStatusDraining)
 			return
 		}
 		var quota chan struct{}
-		if strings.HasSuffix(msg.Subject, "."+directRouteResume) {
+		switch {
+		case strings.HasSuffix(msg.Subject, "."+directRouteContinuation):
+			quota = w.continuationsSlots
+		case strings.HasSuffix(msg.Subject, "."+directRouteResume):
 			quota = w.resumesSlots
 		}
-		if quota != nil {
-			select {
-			case quota <- struct{}{}:
-			default:
-				respondDirectStatus(msg, directStatusBusy)
-				return
-			}
+		if !w.tryAcquireResumeQuota(quota) {
+			respondDirectStatus(msg, directStatusBusy)
+			return
 		}
 		select {
 		case w.deliverySlots <- struct{}{}:
 		default:
-			if quota != nil {
-				<-quota
-			}
+			w.releaseResumeQuota(quota)
 			respondDirectStatus(msg, directStatusBusy)
 			return
 		}
-		if draining.Load() || ctx.Err() != nil {
-			<-w.deliverySlots
-			if quota != nil {
-				<-quota
-			}
+		admission.Lock()
+		defer admission.Unlock()
+		if ctx.Err() != nil {
+			w.releaseDelivery(quota)
 			respondDirectStatus(msg, directStatusDraining)
 			return
 		}
@@ -150,12 +251,7 @@ func (w *Worker) subscribeDirectDispatch(
 		respondDirectStatus(msg, directStatusAccepted)
 		deliveryID := int(nextID.Add(1))
 		deliveries.Go(func() {
-			defer func() {
-				if quota != nil {
-					<-quota
-				}
-				<-w.deliverySlots
-			}()
+			defer w.releaseDelivery(quota)
 			handle(ctx, deliveryID, nil, payload)
 		})
 	})
@@ -223,12 +319,7 @@ func (w *Worker) runConsumerPoller(
 		}
 		deliveryID := int(nextID.Add(1))
 		deliveries.Go(func() {
-			defer func() {
-				if quota != nil {
-					<-quota
-				}
-				<-w.deliverySlots
-			}()
+			defer w.releaseDelivery(quota)
 			handle(ctx, deliveryID, message, nil)
 		})
 	}
@@ -246,13 +337,8 @@ func openGlobalIterator(consumer jetstream.Consumer, expiry, heartbeat time.Dura
 }
 
 func (w *Worker) waitDeliveryCapacity(ctx context.Context, quota chan struct{}) bool {
-	if quota != nil {
-		select {
-		case <-ctx.Done():
-			return false
-		case quota <- struct{}{}:
-			<-quota
-		}
+	if !w.acquireResumeQuota(ctx, quota, true) {
+		return false
 	}
 	select {
 	case <-ctx.Done():
@@ -300,43 +386,61 @@ func waitIteratorRetry(ctx context.Context) bool {
 }
 
 func (w *Worker) reserveDelivery(ctx context.Context, message jetstream.Msg, quota chan struct{}) bool {
-	ticker := time.NewTicker(heartbeatPeriod)
-	defer ticker.Stop()
-	quotaAcquired := quota == nil
-	for {
-		if !quotaAcquired {
-			select {
-			case <-ctx.Done():
-				return false
-			case quota <- struct{}{}:
-				quotaAcquired = true
-			case <-ticker.C:
-				if err := message.InProgress(); err != nil {
-					w.logger.WarnContext(ctx, "harness worker could not extend waiting delivery", "error", err)
-					return false
-				}
-			}
-			continue
+	if ctx.Err() != nil {
+		return false
+	}
+	if !w.tryAcquireResumeQuota(quota) {
+		return w.waitForDelivery(ctx, message, quota, false)
+	}
+	select {
+	case w.deliverySlots <- struct{}{}:
+		if ctx.Err() == nil {
+			return true
+		}
+		w.releaseDelivery(quota)
+		return false
+	default:
+		return w.waitForDelivery(ctx, message, quota, true)
+	}
+}
+
+func (w *Worker) releaseDelivery(quota chan struct{}) {
+	w.releaseResumeQuota(quota)
+	<-w.deliverySlots
+}
+
+func (w *Worker) waitForDelivery(ctx context.Context, message jetstream.Msg, quota chan struct{}, hasQuota bool) bool {
+	waiting, cancel := context.WithCancel(ctx)
+	defer cancel()
+	acquired := make(chan bool, 1)
+	go func() {
+		if !hasQuota && !w.acquireResumeQuota(waiting, quota, false) {
+			acquired <- false
+			return
 		}
 		select {
-		case <-ctx.Done():
-			if quota != nil {
-				<-quota
-			}
-			return false
+		case <-waiting.Done():
+			w.releaseResumeQuota(quota)
+			acquired <- false
 		case w.deliverySlots <- struct{}{}:
-			if ctx.Err() != nil {
-				<-w.deliverySlots
-				if quota != nil {
-					<-quota
-				}
+			acquired <- true
+		}
+	}()
+	ticker := time.NewTicker(heartbeatPeriod)
+	defer ticker.Stop()
+	for {
+		select {
+		case ok := <-acquired:
+			if ok && ctx.Err() != nil {
+				w.releaseDelivery(quota)
 				return false
 			}
-			return true
+			return ok
 		case <-ticker.C:
 			if err := message.InProgress(); err != nil {
-				if quota != nil {
-					<-quota
+				cancel()
+				if <-acquired {
+					w.releaseDelivery(quota)
 				}
 				w.logger.WarnContext(ctx, "harness worker could not extend waiting delivery", "error", err)
 				return false

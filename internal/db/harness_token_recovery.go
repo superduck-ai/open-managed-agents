@@ -185,6 +185,12 @@ func settleTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, 
 		if err != nil || inserted {
 			return err
 		}
+		p.ID = maevents.StablePublicEventID(row.UUID, "usage") + "_end"
+		inserted, err = insertTokenEvidence(ctx, tx, s, primary, row, p)
+		if err == nil && !inserted {
+			return ErrInvalidState
+		}
+		return err
 	}
 	stored, err := NewSessionEventMapper(tx).FindByExternalID(ctx, s.WorkspaceUUID, s.ExternalID, p.ID)
 	if err != nil {
@@ -194,18 +200,10 @@ func settleTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, 
 	if err := jsonv2.Unmarshal(stored.Payload, &old); err != nil {
 		return errTokenEvidence
 	}
-	if row.EventID != "" || old.Usage == nil {
-		if err := correctTokenEvidence(ctx, tx, stored.event(), old, p); err != nil {
-			return err
-		}
-		return requireTokenWrite(NewUsageRecordMapper(tx).BindEvent(ctx, s.WorkspaceUUID, s.UUID, row.UUID, p.ID, nil))
+	if err := correctTokenEvidence(ctx, tx, stored.event(), old, p); err != nil {
+		return err
 	}
-	p.ID = maevents.StablePublicEventID(row.UUID, "usage") + "_end"
-	inserted, err := insertTokenEvidence(ctx, tx, s, primary, row, p)
-	if err == nil && !inserted {
-		return ErrInvalidState
-	}
-	return err
+	return requireTokenWrite(NewUsageRecordMapper(tx).BindEvent(ctx, s.WorkspaceUUID, s.UUID, row.UUID, p.ID, nil))
 }
 
 func insertTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, primary SessionThread, row tokenRecoveryRow, p recoveredTokenPayload) (bool, error) {
@@ -222,7 +220,8 @@ func insertTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, 
 		return false, err
 	}
 	event := SessionEvent{UUID: uuid.NewString(), ExternalID: p.ID, EventType: p.Type, ThreadExternalID: &owner, Payload: raw, CreatedAt: p.CreatedAt, ProcessedAt: p.ProcessedAt, UsageIncrement: tokenIncrement(nil, p.Usage), ledgerAttemptUUID: row.UUID}
-	result, err := insertSessionEventIfAbsentTx(ctx, tx, &s, primary, event, nil)
+	var checks eventThreadChecks
+	result, err := checks.insertSessionEventIfAbsentTx(ctx, tx, &s, primary, event, nil)
 	return result.Inserted, err
 }
 

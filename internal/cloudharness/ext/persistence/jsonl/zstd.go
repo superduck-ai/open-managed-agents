@@ -312,11 +312,12 @@ func readZstdHeaderLine(frame []byte, threadUUID, path string) (diskHeaderLine, 
 
 func writeFullZstdDiskEntry(w io.Writer, codec persistence.MessageCodec, entry *persistence.ThreadEntry) (int64, error) {
 	header := diskHeaderLine{
-		Version:     SchemaVersion,
-		SessionUUID: entry.SessionUUID,
-		ThreadUUID:  entry.ThreadUUID,
-		SummarySeq:  entry.SummarySeq,
-		Summary:     entry.SummaryText,
+		Version:      SchemaVersion,
+		SessionUUID:  entry.SessionUUID,
+		ThreadUUID:   entry.ThreadUUID,
+		HistoryEpoch: entry.HistoryEpoch,
+		SummarySeq:   entry.SummarySeq,
+		Summary:      entry.SummaryText,
 	}
 	hLine, err := marshalJSONLine(header)
 	if err != nil {

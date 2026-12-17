@@ -1,0 +1,21 @@
+module rollingDurationScenarios {
+  import rollingDuration.* from "./rollingDuration"
+  action start(service: int, window: int): bool = setup(service,window,11)
+  action hit = interval(true,0)
+  action clear = interval(false,0)
+  action wave = hit.then(hit).then(hit).then(hit)
+  run repeatedRollTest = start(30,8).then(wave)
+    .expect(s.remaining == 30 and s.interrupted and s.handoffs == 4 and not(s.pulse))
+    .then(wave)
+    .expect(s.remaining == 30 and s.interrupted and s.handoffs == 4 and not(s.pulse))
+  run slowHandoffTest = start(5,2).then(hit).then(interval(true,7)).expect(not(safe))
+  run finiteRollTest = start(30,8).then(wave).then(interval(false,5)).then(clear).then(clear)
+    .expect(s.remaining == 2 and safe).then(clear).expect(done and safe)
+  run observedTest = start(30,13).then(hit).then(clear).then(hit).then(hit)
+    .expect(s.handoffs == 3 and s.remaining == 30 and safe)
+    .then(clear).then(clear).then(clear).expect(done and safe)
+  run spacedTest = setup(30,8,36).then(hit).then(interval(true,5))
+    .expect(s.handoffs == 1 and done and safe)
+  run shortDrainTest = start(1,1).then(hit).expect(done and safe)
+  run retryTest = start(5,2).then(hit).then(interval(true,5)).expect(done and safe)
+}

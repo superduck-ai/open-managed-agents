@@ -28,14 +28,14 @@ func harnessControlMatches(got, want HarnessControlSignal) bool {
 
 func TestHarnessModelReleasedPostgres(t *testing.T) {
 	ctx, _, store, ref := newHarnessControlInput(t)
-	claim := func() HarnessTurnClaim {
-		c, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "owner", time.Now().Add(time.Minute))
+	claim := func(delivery HarnessTurnDelivery) HarnessTurnClaim {
+		c, err := store.ClaimHarnessTurn(ctx, ref, delivery, "owner", time.Now().Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
 		return c
 	}
-	owner := claim()
+	owner := claim(HarnessTurnDelivery{})
 	check := func(c HarnessTurnClaim, want bool) {
 		t.Helper()
 		got, err := store.HarnessModelReleased(ctx, c.Lease, c.Task)
@@ -54,7 +54,11 @@ func TestHarnessModelReleasedPostgres(t *testing.T) {
 	changed.Lease.Ref.UUID = uuid.NewString()
 	check(changed, false)
 	check(owner, true)
-	next := claim()
+	delivery, err := recoveryTestDelivery(ctx, store, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := claim(delivery)
 	if err := store.ReleaseHarnessTurn(ctx, next.Lease); err != nil {
 		t.Fatal(err)
 	}
@@ -857,7 +861,7 @@ func TestHarnessClaimCanceledPostgres(t *testing.T) {
 	stop()
 	_, err := store.ClaimHarnessTurn(canceled, ref, HarnessTurnDelivery{}, "old", time.Now().Add(time.Minute))
 	var failure *HarnessClaimFailure
-	if !errors.Is(err, context.Canceled) || !errors.As(err, &failure) || failure.Phase != "lookup" || !failure.BeforeCommit() {
+	if !errors.Is(err, context.Canceled) || !errors.As(err, &failure) || failure.Phase != "begin" || !failure.BeforeCommit() {
 		t.Fatalf("unexpected cancellation %v", err)
 	}
 	next, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "new", time.Now().Add(time.Minute))
@@ -866,11 +870,25 @@ func TestHarnessClaimCanceledPostgres(t *testing.T) {
 	}
 }
 
+func TestHarnessAbandonStartedPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := store.AbandonUnstartedHarnessClaim(ctx, harnessControlSessionID, claim.Lease, "initial-hash")
+	if err != nil || ok {
+		t.Fatalf("started claim compensated: %t %v", ok, err)
+	}
+	if err := store.RenewHarnessTurn(ctx, claim.Lease, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHarnessAbandonUnstartedPostgres(t *testing.T) {
 	ctx, _, store, ref := newHarnessControlInput(t)
-	claim := func(hash string) HarnessTurnLease {
+	claim := func(hash string, delivery HarnessTurnDelivery) HarnessTurnLease {
 		t.Helper()
-		c, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, hash, time.Now().Add(time.Minute))
+		c, err := store.ClaimHarnessTurn(ctx, ref, delivery, hash, time.Now().Add(time.Minute))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -883,7 +901,7 @@ func TestHarnessAbandonUnstartedPostgres(t *testing.T) {
 			t.Fatalf("abandon=%v want=%v err=%v", ok, want, err)
 		}
 	}
-	first := claim("first")
+	first := claim("first", HarnessTurnDelivery{})
 	abandon(first, "other", false)
 	for _, alter := range []func(*HarnessTurnLease){
 		func(l *HarnessTurnLease) { l.Ref.WorkspaceUUID = uuid.NewString() },
@@ -897,7 +915,11 @@ func TestHarnessAbandonUnstartedPostgres(t *testing.T) {
 	}
 	abandon(first, "first", true)
 	abandon(first, "first", false)
-	second := claim("second")
+	delivery, err := recoveryTestDelivery(ctx, store, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := claim("second", delivery)
 	if second.Epoch <= first.Epoch {
 		t.Fatal("epoch did not advance")
 	}
@@ -921,7 +943,7 @@ func TestHarnessAbandonWhileCommittingPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	claim, err := claimHarnessTurnTx(ctx, tx, ref, HarnessTurnDelivery{}, harnessControlSessionID, "owner", time.Now().Add(time.Minute))
+	claim, err := claimHarnessTurnTx(ctx, tx, ref, HarnessTurnDelivery{}, "owner", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -944,8 +966,38 @@ func TestHarnessAbandonWhileCommittingPostgres(t *testing.T) {
 	if err = <-done; err != nil {
 		t.Fatal(err)
 	}
-	next, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "next", time.Now().Add(time.Minute))
+	delivery, err := recoveryTestDelivery(ctx, store, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := store.ClaimHarnessTurn(ctx, ref, delivery, "next", time.Now().Add(time.Minute))
 	if err != nil || next.Lease.Epoch != claim.Lease.Epoch+1 {
 		t.Fatalf("epoch=%d err=%v", next.Lease.Epoch, err)
+	}
+}
+
+func TestHarnessClaimSingleCheckoutPostgres(t *testing.T) {
+	ctx, database, store, ref := newHarnessControlInput(t)
+	claim := func(target HarnessTurnRef) (HarnessTurnClaim, error) {
+		return store.ClaimHarnessTurn(ctx, target, HarnessTurnDelivery{}, "owner", time.Now().Add(time.Minute))
+	}
+	wrong := ref
+	wrong.WorkspaceUUID = uuid.NewString()
+	if _, err := claim(wrong); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("wrong workspace: %v", err)
+	}
+	wrong = ref
+	wrong.OrganizationUUID = uuid.NewString()
+	if _, err := claim(wrong); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("wrong organization: %v", err)
+	}
+	database.SetMaxIdleConns(0)
+	before := database.Stats().MaxIdleClosed
+	result, err := claim(ref)
+	if err != nil || result.Lease.Epoch != 1 || result.Session.ExternalID != harnessControlSessionID {
+		t.Fatalf("unexpected claim epoch %d, session %q, error %v", result.Lease.Epoch, result.Session.ExternalID, err)
+	}
+	if count := database.Stats().MaxIdleClosed - before; count != 1 {
+		t.Fatalf("claim released %d connections, want 1", count)
 	}
 }

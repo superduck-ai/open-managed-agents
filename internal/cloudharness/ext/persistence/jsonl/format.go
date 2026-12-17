@@ -23,11 +23,12 @@ const (
 )
 
 type diskHeaderLine struct {
-	Version     int    `json:"v"`
-	SessionUUID string `json:"session_uuid"`
-	ThreadUUID  string `json:"thread_uuid"`
-	SummarySeq  int64  `json:"summary_seq"`
-	Summary     string `json:"summary,omitempty"`
+	HistoryEpoch uint64 `json:"history_epoch,omitempty"`
+	Version      int    `json:"v"`
+	SessionUUID  string `json:"session_uuid"`
+	ThreadUUID   string `json:"thread_uuid"`
+	SummarySeq   int64  `json:"summary_seq"`
+	Summary      string `json:"summary,omitempty"`
 }
 
 type diskRecordLine struct {
@@ -132,6 +133,7 @@ func newThreadEntryFromHeader(codec persistence.MessageCodec, sessionUUID, threa
 	return &persistence.ThreadEntry{
 		SessionUUID:   sessionUUID,
 		ThreadUUID:    threadUUID,
+		HistoryEpoch:  header.HistoryEpoch,
 		SummarySeq:    header.SummarySeq,
 		SummaryText:   header.Summary,
 		SummaryDigest: summaryDigest,
@@ -351,11 +353,12 @@ func marshalJSONLine(v any) ([]byte, error) {
 func writeFullDiskEntry(w io.Writer, codec persistence.MessageCodec, entry *persistence.ThreadEntry) (int64, error) {
 	bw := bufio.NewWriterSize(w, 64<<10)
 	header := diskHeaderLine{
-		Version:     SchemaVersion,
-		SessionUUID: entry.SessionUUID,
-		ThreadUUID:  entry.ThreadUUID,
-		SummarySeq:  entry.SummarySeq,
-		Summary:     entry.SummaryText,
+		Version:      SchemaVersion,
+		SessionUUID:  entry.SessionUUID,
+		ThreadUUID:   entry.ThreadUUID,
+		HistoryEpoch: entry.HistoryEpoch,
+		SummarySeq:   entry.SummarySeq,
+		Summary:      entry.SummaryText,
 	}
 	hLine, err := marshalJSONLine(header)
 	if err != nil {

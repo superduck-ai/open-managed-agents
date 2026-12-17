@@ -11,6 +11,7 @@ import (
 )
 
 type HarnessThreadWatermark struct {
+	HistoryEpoch        uint64
 	Exists              bool
 	MessageCount        int64
 	StateVersion        uint64
@@ -28,6 +29,7 @@ func HarnessSummaryDigest(summary string) string {
 func watermarkFromRow(row harnessWatermarkRow) HarnessThreadWatermark {
 	return HarnessThreadWatermark{
 		Exists:              true,
+		HistoryEpoch:        row.HistoryEpoch,
 		MessageCount:        row.MessageCount,
 		StateVersion:        row.StateVersion,
 		LatestSummaryAt:     row.LatestSummarySeq,

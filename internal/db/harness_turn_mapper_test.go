@@ -10,6 +10,7 @@ import (
 func TestHarnessTurnMapperBindings(t *testing.T) {
 	ref := HarnessTurnRef{UUID: "turn", OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session", ThreadUUID: "thread"}
 	dialect := yourbatis.DialectPostgres
+	through := int64(128)
 	sessionOnly := []string{"ref.SessionUUID"}
 	sessionThread := []string{"ref.SessionUUID", "ref.ThreadUUID"}
 	sessionThreadTurn := []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"}
@@ -44,16 +45,22 @@ func TestHarnessTurnMapperBindings(t *testing.T) {
 			wantSQLFragments: []string{"FROM harness_turns t", "t.thread_uuid = $2", "t.turn_uuid = $3", "t.state = 'queued'", "t.published_at IS NULL", "earlier.id < t.id", "harness_thread_state st", "'waiting_subagent'"},
 		},
 		{
-			statement: harnessTurnMapperListDispatchableStatement, bound: buildHarnessTurnMapperListDispatchable(dialect, 64),
-			wantID: "HarnessTurnMapper.ListDispatchable", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"limit"},
+			statement: harnessTurnMapperListDispatchableStatement, bound: buildHarnessTurnMapperListDispatchable(dialect, 0, nil, nil, nil, 64),
+			wantID: "HarnessTurnMapper.ListDispatchable", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"through", "after", "limit"},
+			wantSQLAbsent:    []string{"t.created_at <="},
 			wantSQLFragments: []string{"FROM harness_turns t JOIN sessions s", "t.state = 'queued'", "t.published_at IS NULL", "earlier.id < t.id", "harness_thread_state st", "c.workspace_uuid = s.workspace_uuid", "= 'active'"},
 		},
 		{
-			statement: harnessTurnMapperListDispatchableBeforeStatement, bound: buildHarnessTurnMapperListDispatchableBefore(dialect, 64, time.Time{}),
-			wantID: "HarnessTurnMapper.ListDispatchableBefore", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"createdBefore", "limit"},
-			wantSQLFragments: []string{"FROM harness_turns t JOIN sessions s", "t.created_at <= $1", "LIMIT $2"},
+			statement: harnessTurnMapperListDispatchableStatement, bound: buildHarnessTurnMapperListDispatchable(dialect, 64, &through, &time.Time{}, nil, 64),
+			wantID: "HarnessTurnMapper.ListDispatchable", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"through", "after", "createdBefore", "limit"},
+			wantSQLFragments: []string{"FROM harness_turns t JOIN sessions s", "COALESCE($1, (SELECT max(id) FROM harness_turns))", "t.id > $2 AND t.id <= scan.ceiling", "t.created_at <= $3", "ORDER BY t.id LIMIT $4"},
 		},
 		{
+			statement: harnessTurnMapperListDispatchableStatement, bound: buildHarnessTurnMapperListDispatchable(dialect, 0, nil, nil, &ref, 64),
+			wantID: "HarnessTurnMapper.ListDispatchable", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"through", "after", "scope.SessionUUID", "scope.WorkspaceUUID", "scope.OrganizationUUID", "limit"},
+			wantSQLAbsent:    []string{"t.created_at <="},
+			wantSQLFragments: []string{"t.session_uuid = $3", "s.workspace_uuid = $4", "s.organization_uuid = $5", "ORDER BY t.id LIMIT $6", "c.workspace_uuid = s.workspace_uuid", "= 'active'"},
+		}, {
 			statement: harnessTurnMapperListDispatchableForSessionStatement, bound: buildHarnessTurnMapperListDispatchableForSession(dialect, ref),
 			wantID: "HarnessTurnMapper.ListDispatchableForSession", wantKind: yourbatis.StatementSelect, wantArgumentNames: sessionOnly,
 			wantSQLFragments: []string{"FROM harness_turns t", "t.session_uuid = $1", "t.state = 'queued'", "t.published_at IS NULL", "earlier.id < t.id", "harness_thread_state st", "ORDER BY t.id"},

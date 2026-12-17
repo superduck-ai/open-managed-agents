@@ -46,25 +46,18 @@
           AND <include refid="dispatchableCondition"/>
     </select>
     <select id="ListDispatchable" resultType="harnessTurnQueueRow">
-        SELECT t.turn_uuid, t.session_uuid, t.thread_uuid, s.organization_uuid, s.workspace_uuid,
+        SELECT t.id AS position, scan.ceiling, t.turn_uuid, t.session_uuid, t.thread_uuid, s.organization_uuid, s.workspace_uuid,
             t.parent_turn_uuid, t.delegation_tool_uuid, t.input_message, t.state, t.published_at
         FROM harness_turns t JOIN sessions s ON s.uuid = t.session_uuid
-        WHERE <include refid="dispatchableCondition"/>
-          AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
-          AND (
-              SELECT c.status FROM code_sessions c
-              WHERE c.session_uuid = s.uuid AND c.workspace_uuid = s.workspace_uuid
-                AND c.organization_uuid = s.organization_uuid AND c.deleted_at IS NULL
-              ORDER BY c.created_at DESC, c.uuid DESC LIMIT 1
-          ) = 'active'
-        ORDER BY t.id LIMIT #{limit}
-    </select>
-    <select id="ListDispatchableBefore" resultType="harnessTurnQueueRow">
-        SELECT t.turn_uuid, t.session_uuid, t.thread_uuid, s.organization_uuid, s.workspace_uuid,
-            t.parent_turn_uuid, t.delegation_tool_uuid, t.input_message, t.state, t.published_at
-        FROM harness_turns t JOIN sessions s ON s.uuid = t.session_uuid
-        WHERE <include refid="dispatchableCondition"/>
-          AND t.created_at &lt;= #{createdBefore}
+        CROSS JOIN (SELECT COALESCE(#{through}, (SELECT max(id) FROM harness_turns)) AS ceiling) scan
+        WHERE t.id &gt; #{after} AND t.id &lt;= scan.ceiling
+          AND <include refid="dispatchableCondition"/>
+          <if test="scope != nil">
+              AND t.session_uuid = #{scope.SessionUUID}
+              AND s.workspace_uuid = #{scope.WorkspaceUUID}
+              AND s.organization_uuid = #{scope.OrganizationUUID}
+          </if>
+          <if test="createdBefore != nil">AND t.created_at &lt;= #{createdBefore}</if>
           AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
           AND (
               SELECT c.status FROM code_sessions c

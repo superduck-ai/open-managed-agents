@@ -16,7 +16,7 @@ import (
 var outageCases = []string{"pg-restart", "nats-kill"}
 
 func isInfra(name string) bool {
-	return slices.Contains(infraCases, name) || slices.Contains(outageCases, name)
+	return name == quorumFault || name == streamFullFault || name == pgFailoverFault || slices.Contains(combinedCases, name) || slices.Contains(infraCases, name) || slices.Contains(outageCases, name)
 }
 
 func (b *bench) killLeader(ctx context.Context, t *trial) error {
@@ -94,11 +94,27 @@ func (b *bench) killLeader(ctx context.Context, t *trial) error {
 
 const outageSeconds = 40
 
+func outageWindow(fault string) int {
+	if fault == quorumFault || fault == streamFullFault {
+		return 70
+	}
+	if fault == combinedExpiry || fault == pgFailoverFault {
+		return 60
+	}
+	return outageSeconds
+}
+
 func outageCompletion(e probe.Event) bool {
+	if e.Point == "direct-end" {
+		return e.SettledState == "completed" && e.Failure == "" && e.Route == "direct" && e.Delivery == 0 && e.StreamSequence == 0
+	}
 	return e.Point == "F07" || e.Point == "settled" && e.SettledState == "completed" && e.Delivery > 1 && e.Failure == ""
 }
 
 type outageRequest struct {
+	Target                     string    `json:",omitempty"`
+	Route                      string    `json:",omitempty"`
+	Claimed                    time.Time `json:",omitzero"`
 	CompletedOnRedelivery      bool
 	Start, Accepted, Completed time.Time
 	FirstError, Failure        string
@@ -135,7 +151,7 @@ type outageControl struct {
 }
 
 func (b *bench) loadedOutage(ctx context.Context, p plan, rate int) (outcome, error) {
-	sessions := make([]db.Session, rate*outageSeconds)
+	sessions := make([]db.Session, rate*outageWindow(p.Fault))
 	var setup errgroup.Group
 	setup.SetLimit(8)
 	for i := range sessions {
@@ -153,6 +169,18 @@ func (b *bench) loadedOutage(ctx context.Context, p plan, rate int) (outcome, er
 	driver.resumeLoad = sync.OnceFunc(func() { close(ready) })
 	stats := &outageStats{Rate: rate}
 	rows := make([]outageRequest, len(sessions))
+	if p.Fault == quorumFault || p.Fault == streamFullFault {
+		seed := newTrial(p)
+		for i, session := range sessions {
+			target := []string{"w1", "w2", ""}[i%3]
+			rows[i].Target = target
+			if target != "" {
+				if err := b.pinCacheOwner(ctx, seed, session.UUID, target); err != nil {
+					return outcome{ID: p.ID, Fault: p.Fault}, err
+				}
+			}
+		}
+	}
 	watch, stop := context.WithCancel(ctx)
 	defer stop()
 	var sampling, sending sync.WaitGroup
@@ -195,7 +223,7 @@ func (b *bench) loadedOutage(ctx context.Context, p plan, rate int) (outcome, er
 	stop()
 	sampling.Wait()
 	run.Outage = stats
-	return run, errors.Join(faultErr, stats.evaluate(run.Infra, rows))
+	return run, errors.Join(faultErr, stats.evaluate(run.Infra, rows, p.Fault))
 }
 
 func (b *bench) outageInput(ctx context.Context, session db.Session, id string, control outageControl, row *outageRequest) error {
@@ -265,10 +293,29 @@ func (b *bench) outageInput(ctx context.Context, session db.Session, id string, 
 	t.mu.Lock()
 	events := slices.Clone(t.eventsSeen)
 	t.mu.Unlock()
-	for _, e := range events {
-		if e.Point == "claim" && e.Lease.Ref.UUID == t.finalTurn {
-			return t.verifyWriter(e)
+	first, last := outageWriters(events, t.finalTurn)
+	if first.Point == "" {
+		return errors.New("missing load writer")
+	}
+	if b.strategy == quorumStrategy || b.strategy == streamFullStrategy {
+		row.Route = last.Route
+		row.Claimed = last.At
+		if !quorumDelivery(last, done) {
+			return errors.New("invalid outage route")
 		}
 	}
-	return errors.New("missing load writer")
+	return t.verifyWriter(first)
+}
+
+func outageWriters(events []probe.Event, turn string) (first, last probe.Event) {
+	for _, e := range events {
+		if e.Point != "claim" || e.Lease.Ref.UUID != turn {
+			continue
+		}
+		if first.Point == "" {
+			first = e
+		}
+		last = e
+	}
+	return first, last
 }

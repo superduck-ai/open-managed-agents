@@ -47,7 +47,7 @@ func handoffModel(message jetstream.Msg, runErr error) error {
 }
 
 func (w *Worker) shutdownClaim(ctx context.Context, serving bool, input deliveryEnvelope, work db.HarnessTurnDelivery, claim db.HarnessTurnClaim, tokenHash string, err error) (bool, error) {
-	if !serving || ctx.Err() != context.Canceled || input.Kind != userInputKind || work != input.claim() {
+	if !serving || ctx.Err() != context.Canceled || input.Kind != userInputKind || work != input.claim(work.FromTurnsQueue) {
 		return false, nil
 	}
 	var failure *db.HarnessClaimFailure

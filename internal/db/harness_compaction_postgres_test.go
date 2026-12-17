@@ -26,7 +26,7 @@ func claimNextHarnessTask(t *testing.T, store *DB, ref HarnessTurnRef, wantKind 
 		t.Fatalf("turn task = %+v state=%q, want pending %q", task, state, wantKind)
 	}
 	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
-		TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind,
+		InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind,
 	}, "hash-"+task.UUID, time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)

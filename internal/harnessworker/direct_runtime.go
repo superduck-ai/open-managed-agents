@@ -174,6 +174,7 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 		WithFileStore(w.objects)
 	w.directModels.WithTokenLedger(w.database)
 	w.turnStarter = codeSessionTurnStarter{service: codeSessionService}
+	w.spanPrimary = codeSessionService.HarnessPrimaryThreadID
 	w.directRuntime = codeSessionHandler
 	return w
 }

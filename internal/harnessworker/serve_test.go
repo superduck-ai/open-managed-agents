@@ -60,7 +60,7 @@ func (m *waitingDeliveryMessage) InProgress() error {
 	return nil
 }
 
-func TestWaitingDeliveryRenewsUntilShardCancellation(t *testing.T) {
+func TestWaitingDeliveryRenewsUntilCancellation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		worker := New(nil, nil, slog.New(slog.DiscardHandler)).WithMaxConcurrentDeliveries(1)
 		worker.deliverySlots <- struct{}{}
@@ -432,4 +432,152 @@ func TestPollerRebuildsClosedIteratorAfterBackoff(t *testing.T) {
 			t.Fatal("expected delivery after iterator rebuild")
 		}
 	})
+}
+
+type contendedDelivery struct {
+	jetstream.Msg
+	permit    chan struct{}
+	overtakes int
+	fail      bool
+}
+
+func (m *contendedDelivery) InProgress() error {
+	<-m.permit
+	select {
+	case m.permit <- struct{}{}:
+		m.overtakes++
+	default:
+	}
+	if m.fail {
+		return jetstream.ErrMsgIteratorClosed
+	}
+	return nil
+}
+
+func TestGlobalDeliveryKeepsPositionDuringHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		resume, quota bool
+	}{
+		{"turn", false, false}, {"resume", true, false}, {"resumeQuota", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := New(nil, nil, nil).WithMaxConcurrentDeliveries(2)
+				var quota chan struct{}
+				if tc.resume {
+					quota = w.resumesSlots
+				}
+				permit := w.deliverySlots
+				if tc.quota {
+					permit = quota
+				}
+				for range cap(permit) {
+					permit <- struct{}{}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				msg := &contendedDelivery{permit: permit}
+				result := make(chan bool, 1)
+				go func() { result <- w.reserveDelivery(ctx, msg, quota) }()
+				synctest.Wait()
+				time.Sleep(heartbeatPeriod*4 + time.Millisecond)
+				synctest.Wait()
+				cancel()
+				if !<-result || msg.overtakes != 0 {
+					t.Fatalf("global waiter displaced by %d newer admissions", msg.overtakes)
+				}
+				<-w.deliverySlots
+				if quota != nil {
+					<-quota
+				}
+			})
+		})
+	}
+}
+
+func TestWaitingHeartbeatFailureReturnsBothPermits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := New(nil, nil, slog.New(slog.DiscardHandler)).WithMaxConcurrentDeliveries(2)
+		w.deliverySlots <- struct{}{}
+		w.deliverySlots <- struct{}{}
+		msg := &contendedDelivery{permit: w.deliverySlots, fail: true}
+		if w.reserveDelivery(t.Context(), msg, w.resumesSlots) || len(w.resumesSlots) != 0 || len(w.deliverySlots) != 1 {
+			t.Fatalf("failed heartbeat left %d total and %d resume permits", len(w.deliverySlots), len(w.resumesSlots))
+		}
+	})
+}
+
+func TestRollingRestartHandsOffWaitingResume(t *testing.T) {
+	q := harnessTestQueue(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	oldCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	w := New(nil, q, nil).WithMaxConcurrentDeliveries(2)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		w.consume(oldCtx, time.Second, func(context.Context, int, jetstream.Msg, []byte) { t.Error("old worker executed a blocked resume") })
+	}()
+	defer func() { stop(); <-stopped }()
+	wait := func(ready func() bool) {
+		t.Helper()
+		for !ready() {
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}
+	observer, err := q.js.Consumer(ctx, ResumesStreamName, ResumesConsumerName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(func() bool {
+		info, err := observer.Info(ctx)
+		return err == nil && info.NumWaiting == 1
+	})
+	w.deliverySlots <- struct{}{}
+	w.deliverySlots <- struct{}{}
+	session := uuid.NewString()
+	if _, err := q.js.Publish(ctx, resumeSubject(session, session), []byte("waiting")); err != nil {
+		t.Fatal(err)
+	}
+	wait(func() bool { return len(w.resumesSlots) == 1 })
+	stop()
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("old worker did not drain")
+	}
+	if len(w.resumesSlots) != 0 || len(w.deliverySlots) != 2 {
+		t.Fatal("draining worker leaked or stole a permit")
+	}
+	successor := New(nil, q, nil).WithMaxConcurrentDeliveries(2)
+	received := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		successor.consume(ctx, time.Second, func(ctx context.Context, _ int, msg jetstream.Msg, _ []byte) {
+			meta, err := msg.Metadata()
+			if err == nil && (meta.NumDelivered < 2 || string(msg.Data()) != "waiting") {
+				t.Error("unexpected resume after handoff")
+			}
+			if err == nil {
+				err = msg.DoubleAck(ctx)
+			}
+			received <- err
+		})
+	}()
+	defer func() { cancel(); <-finished }()
+	select {
+	case err := <-received:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("waiting resume was not returned before AckWait")
+	}
 }

@@ -65,7 +65,7 @@ func TestRepeatedCrashNeedsContinuousOwnership(t *testing.T) {
 	first, second := now.Add(30*time.Second), now.Add(61*time.Second)
 	r := outcome{Fault: "crash-repeat", Phases: &phases{Attempts: 3, Fault: &now, Redelivery: &first, Takeover: &second, Progress: &second, Completed: &second}, Replacements: []replacement{
 		{"w1", 1, 4, now, now, first}, {"w2", 2, 5, first, first, second},
-	}, Crashes: []crashStep{{1, 2, 1, 2, 1, 9, 7, first}, {2, 3, 2, 3, 9, 17, 7, second}}}
+	}, Crashes: []crashStep{{1, 2, 1, 2, 1, 9, 7, first, false}, {2, 3, 2, 3, 9, 17, 7, second, false}}}
 	r.Crashes[1].Epoch = 1
 	if r.validCrash() {
 		t.Fatal("accepted disconnected epochs")
@@ -73,6 +73,18 @@ func TestRepeatedCrashNeedsContinuousOwnership(t *testing.T) {
 	r.Crashes[1].Epoch = 2
 	if !r.validCrash() {
 		t.Fatal("rejected repeated crash")
+	}
+	r.Crashes[1].NextDelivery = 1
+	if r.validCrash() {
+		t.Fatal("accepted reset on same message")
+	}
+	r.Crashes[1].RecoveryWake = true
+	if !r.validCrash() {
+		t.Fatal("rejected new recovery message")
+	}
+	r.Crashes[1].NextDelivery = 0
+	if r.validCrash() {
+		t.Fatal("accepted missing recovery delivery")
 	}
 }
 

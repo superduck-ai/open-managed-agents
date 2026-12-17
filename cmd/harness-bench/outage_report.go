@@ -34,7 +34,7 @@ func (b *bench) sampleOutage(ctx context.Context, id string, stats *outageStats)
 	}
 }
 
-func (s *outageStats) evaluate(p *infraProof, rows []outageRequest) error {
+func (s *outageStats) evaluate(p *infraProof, rows []outageRequest, fault string) error {
 	if p == nil || p.Down.IsZero() || p.Restored.IsZero() {
 		return errors.New("missing fault window")
 	}
@@ -70,6 +70,12 @@ func (s *outageStats) evaluate(p *infraProof, rows []outageRequest) error {
 		if r.Start.Before(p.Restored) && r.Completed.After(last) {
 			last = r.Completed
 		}
+		if c := p.Combined; ok && c.bufferedReceipt(r, p.Down) {
+			c.Buffered++
+		}
+		if ok {
+			p.countOutageStrategies(r)
+		}
 		s.Verified++
 		latency = append(latency, r.Completed.Sub(r.Start).Milliseconds())
 		ends = append(ends, r.Completed)
@@ -78,31 +84,51 @@ func (s *outageStats) evaluate(p *infraProof, rows []outageRequest) error {
 		s.P99MS = summarize(latency).P99MS
 	}
 	s.RecoveryMS = max(0, last.Sub(p.Restored).Milliseconds())
-	slices.SortFunc(ends, time.Time.Compare)
-	slices.SortFunc(rows, func(a, b outageRequest) int { return a.Start.Compare(b.Start) })
-	finished := 0
-	for i, r := range rows {
-		for finished < len(ends) && !ends[finished].After(r.Start) {
-			finished++
-		}
-		s.PendingPeak = max(s.PendingPeak, i+1-finished)
-	}
-	if !s.valid() || rows[0].Start.After(p.Down) || !rows[len(rows)-1].Start.After(p.Restored) {
+	s.PendingPeak = computePendingPeak(rows, ends)
+	if !s.valid(fault) || rows[0].Start.After(p.Down) || !rows[len(rows)-1].Start.After(p.Restored) {
 		return fmt.Errorf("insufficient outage coverage or failed inputs: %+v %s", s, first)
 	}
 	return nil
 }
 
-func (s *outageStats) valid() bool {
-	return s != nil && s.Rate > 0 && s.Total == s.Rate*outageSeconds && s.Verified == s.Total && s.Missed == 0 && s.During >= s.Rate*5 && s.Samples > 0 && s.FirstOK > 0
+func (p *infraProof) countOutageStrategies(r outageRequest) {
+	if p.Quorum != nil {
+		p.countQuorum(r)
+	}
+	if p.StreamFull != nil {
+		p.countStreamFull(r)
+	}
+}
+
+func computePendingPeak(rows []outageRequest, ends []time.Time) int {
+	slices.SortFunc(ends, time.Time.Compare)
+	slices.SortFunc(rows, func(a, b outageRequest) int { return a.Start.Compare(b.Start) })
+	peak := 0
+	finished := 0
+	for i, r := range rows {
+		for finished < len(ends) && !ends[finished].After(r.Start) {
+			finished++
+		}
+		peak = max(peak, i+1-finished)
+	}
+	return peak
+}
+
+func (s *outageStats) valid(fault string) bool {
+	return s != nil && s.Rate > 0 && s.Total == s.Rate*outageWindow(fault) && s.Verified == s.Total && s.Missed == 0 && s.During >= s.Rate*5 && s.Samples > 0 && s.FirstOK > 0
 }
 
 func (s *suite) checkOutages() error {
-	if len(s.Results) != len(outageCases) || s.ConvergedAt == nil {
+	cases := s.fixedCases()
+	if len(s.Results) != len(cases) || s.ConvergedAt == nil {
 		return errors.New("incomplete outage suite")
 	}
 	for i, r := range s.Results {
-		if r.Fault != outageCases[i] || !r.Infra.valid(r.Fault) || !r.Outage.valid() || r.Outage.Rate != s.Rate || len(r.CanaryMS) != i+1 {
+		want := i + 1
+		if s.combined() {
+			want = 1
+		}
+		if r.Fault != cases[i] || !r.Infra.valid(r.Fault) || !r.Outage.valid(r.Fault) || r.Outage.Rate != s.Rate || len(r.CanaryMS) != want {
 			return fmt.Errorf("invalid outage evidence for %s", r.Fault)
 		}
 	}

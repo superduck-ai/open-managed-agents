@@ -119,7 +119,29 @@ type renewalState struct {
 	Probed  bool   `json:"probed"`
 }
 
+func recoveryTestDelivery(ctx context.Context, store *DB, ref HarnessTurnRef) (HarnessTurnDelivery, error) {
+	var delivery HarnessTurnDelivery
+	row, found, err := NewCloudHarnessMapper(store.mapperDB).Find(ctx, ref)
+	if err != nil {
+		return delivery, err
+	}
+	if !found || row.State != "pending" || !row.WakePending || row.ResumeInputKind != HarnessTurnRecovery || row.ResumeInputUUID == nil || *row.ResumeInputUUID == "" || *row.ResumeInputUUID == ref.UUID {
+		return delivery, errors.New("missing pending recovery wake")
+	}
+	input := ref
+	input.UUID = *row.ResumeInputUUID
+	task, found, err := store.HarnessResumeWork(ctx, input, HarnessTurnRecovery)
+	if err != nil {
+		return delivery, err
+	}
+	if !found || task.Ref != ref || task.InputUUID != input.UUID {
+		return delivery, errors.New("recovery wake did not resolve original turn")
+	}
+	return HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, Kind: task.Kind, ToolUUID: task.ToolUUID}, nil
+}
+
 type renewalReplay struct {
+	delivery               HarnessTurnDelivery
 	t                      *testing.T
 	database               *sql.DB
 	store                  *DB
@@ -174,7 +196,7 @@ func (r *renewalReplay) apply(cmd harnesstrace.Command) error {
 		}
 		r.result = cmd.Op
 	case "probe", "takeover":
-		c, err := r.store.ClaimHarnessTurn(ctx, r.old.Lease.Ref, HarnessTurnDelivery{}, "next", time.Now().Add(time.Minute))
+		c, err := r.store.ClaimHarnessTurn(ctx, r.old.Lease.Ref, r.delivery, "next", time.Now().Add(time.Minute))
 		if cmd.Op == "probe" {
 			var conflict *HarnessClaimConflict
 			if !errors.As(err, &conflict) || conflict.RemainingLease <= 0 {
@@ -188,7 +210,16 @@ func (r *renewalReplay) apply(cmd harnesstrace.Command) error {
 		}
 		r.next = c
 	case "release":
-		return r.store.ReleaseHarnessTurn(ctx, r.old.Lease)
+		if err := r.store.ReleaseHarnessTurn(ctx, r.old.Lease); err != nil {
+			return err
+		}
+		ref := r.old.Lease.Ref
+		_, err := r.store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID}, "obsolete", time.Now().Add(time.Minute))
+		if !errors.Is(err, ErrInvalidState) {
+			return fmt.Errorf("obsolete input after release: %v", err)
+		}
+		r.delivery, err = recoveryTestDelivery(ctx, r.store, ref)
+		return err
 	case "expire":
 		_, err := r.database.ExecContext(ctx, expireHarnessLeasesSQL, r.old.Lease.Ref.UUID)
 		return err
@@ -266,5 +297,150 @@ func TestHarnessBudgetParkAfterLockPostgres(t *testing.T) {
 	})
 	if !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("expired worker changed budget wait after lock: %v", err)
+	}
+}
+
+func TestHarnessQueueHandoffPostgres(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("commit_%t_response_lost", commit), func(t *testing.T) {
+			ctx, database, store, c := newHarnessControlTurn(t)
+			ref := c.Lease.Ref
+			input := HarnessTurnDelivery{FromTurnsQueue: true, InputUUID: ref.UUID}
+			execClaimTest(t, ctx, database, expireHarnessLeasesSQL, ref.UUID)
+			err := hideHarnessCommit(t, store, commit, func(tx yourbatis.Executor) error {
+				result, err := claimHarnessTurnTx(ctx, tx, ref, input, "duplicate", time.Now().Add(time.Minute))
+				if err == nil && (!result.RecoveryScheduled || result.Lease.Epoch != 0) {
+					return fmt.Errorf("ordinary delivery took over at epoch %d", result.Lease.Epoch)
+				}
+				return err
+			})
+			if !errors.Is(err, errHiddenHarnessCommit) {
+				t.Fatal(err)
+			}
+			before, err := store.ListReadyHarnessInputs(ctx, 64)
+			if err != nil || (commit && len(before) != 1) || (!commit && len(before) != 0) {
+				t.Fatalf("after hidden commit: wakes=%d err=%v", len(before), err)
+			}
+			got, err := store.ClaimHarnessTurn(ctx, ref, input, "retry", time.Now().Add(time.Minute))
+			if commit {
+				if !errors.Is(err, ErrInvalidState) {
+					t.Fatalf("expected stale input after commit: %v", err)
+				}
+			} else if err != nil || !got.RecoveryScheduled {
+				t.Fatalf("retry failed to schedule: %v", err)
+			}
+			wake := VerifyQueueHandoff(t, store, c)
+			if commit && wake.InputUUID != before[0].InputUUID {
+				t.Fatal("duplicate replaced the recovery wake")
+			}
+		})
+	}
+}
+
+func VerifyQueueHandoff(t *testing.T, store *DB, c HarnessTurnClaim) HarnessWake {
+	t.Helper()
+	ctx := t.Context()
+	ref := c.Lease.Ref
+	if n, err := store.RecoverExpiredHarnessTurns(ctx, 64); err != nil || n != 0 {
+		t.Fatalf("second sweep: %d %v", n, err)
+	}
+	ready, err := store.ListReadyHarnessInputs(ctx, 64)
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("ready=%d err=%v", len(ready), err)
+	}
+	wake := ready[0]
+	if wake.Kind != HarnessTurnRecovery || wake.Turn.UUID != ref.UUID || wake.InputUUID == "" || wake.InputUUID == ref.UUID {
+		t.Fatalf("unexpected recovery %+v", wake)
+	}
+	m := NewCloudHarnessMapper(store.mapperDB)
+	row, found, err := m.Find(ctx, ref)
+	if err != nil || !found || row.State != "pending" || row.WorkerEpoch != c.Lease.Epoch || row.Attempts != 1 {
+		t.Fatalf("handoff state=%s epoch=%d attempts=%d err=%v", row.State, row.WorkerEpoch, row.Attempts, err)
+	}
+	if err = store.RenewHarnessTurn(ctx, c.Lease, time.Now().Add(time.Minute)); !errors.Is(err, ErrWorkerEpochMismatch) {
+		t.Fatalf("stale owner renewed: %v", err)
+	}
+	recovered, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: wake.InputUUID}, "recovered", time.Now().Add(time.Minute))
+	if err != nil || recovered.RecoveryScheduled || recovered.Lease.Epoch != c.Lease.Epoch+1 {
+		t.Fatalf("recovery epoch=%d err=%v", recovered.Lease.Epoch, err)
+	}
+	return wake
+}
+
+func TestHarnessQueueLeaseBoundariesPostgres(t *testing.T) {
+	ctx, database, store, c := newHarnessControlTurn(t)
+	ref := c.Lease.Ref
+	input := HarnessTurnDelivery{FromTurnsQueue: true, InputUUID: ref.UUID}
+	for _, query := range []string{
+		"",
+		"UPDATE harness_thread_state SET lease_expires_at=now() WHERE execution_input_uuid=$1",
+		"UPDATE harness_thread_state SET lease_expires_at=now()+interval '1 minute',execution=execution||jsonb_build_object('lease_until',now()) WHERE execution_input_uuid=$1",
+		"UPDATE harness_thread_state SET lease_expires_at=NULL WHERE execution_input_uuid=$1",
+	} {
+		if query != "" {
+			execClaimTest(t, ctx, database, query, ref.UUID)
+		}
+		got, err := store.ClaimHarnessTurn(ctx, ref, input, "duplicate", time.Now().Add(time.Minute))
+		if !errors.Is(err, ErrWorkerEpochMismatch) || got.RecoveryScheduled || got.Lease.Epoch != 0 {
+			t.Fatalf("unexpected handoff %q: %v", query, err)
+		}
+	}
+	execClaimTest(t, ctx, database, expireHarnessLeasesSQL, ref.UUID)
+	input.FromTurnsQueue = false
+	direct, err := store.ClaimHarnessTurn(ctx, ref, input, "direct", time.Now().Add(time.Minute))
+	if err != nil || direct.RecoveryScheduled || direct.Lease.Epoch != c.Lease.Epoch+1 {
+		t.Fatalf("non-queue takeover: epoch=%d err=%v", direct.Lease.Epoch, err)
+	}
+}
+
+func TestHarnessQueueRacePostgres(t *testing.T) {
+	for _, sweep := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sweeper_%t", sweep), func(t *testing.T) {
+			ctx, database, store, c := newHarnessControlTurn(t)
+			ref := c.Lease.Ref
+			execClaimTest(t, ctx, database, expireHarnessLeasesSQL, ref.UUID)
+			type result struct {
+				scheduled int
+				err       error
+			}
+			start := make(chan struct{})
+			const workers = 8
+			results := make(chan result, workers)
+			for i := range workers {
+				go func() {
+					<-start
+					if sweep && i == 0 {
+						n, err := store.RecoverExpiredHarnessTurns(ctx, 64)
+						results <- result{n, err}
+						return
+					}
+					input := HarnessTurnDelivery{FromTurnsQueue: true, InputUUID: ref.UUID}
+					got, err := store.ClaimHarnessTurn(ctx, ref, input, "duplicate", time.Now().Add(time.Minute))
+					switch {
+					case errors.Is(err, ErrInvalidState):
+						results <- result{}
+					case err != nil:
+						results <- result{err: err}
+					case got.RecoveryScheduled && got.Lease.Epoch == 0:
+						results <- result{scheduled: 1}
+					default:
+						results <- result{err: fmt.Errorf("unexpected epoch %d", got.Lease.Epoch)}
+					}
+				}()
+			}
+			close(start)
+			scheduled := 0
+			for range workers {
+				r := <-results
+				if r.err != nil {
+					t.Error(r.err)
+				}
+				scheduled += r.scheduled
+			}
+			if scheduled != 1 {
+				t.Fatalf("scheduled %d times", scheduled)
+			}
+			VerifyQueueHandoff(t, store, c)
+		})
 	}
 }

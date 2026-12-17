@@ -11,34 +11,43 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
+	"github.com/superduck-ai/open-managed-agents/cmd/harness-bench/pooltrace"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 type Lease struct {
-	LedgerAttemptUUID string            `json:"-"`
-	Ref               db.HarnessTurnRef `json:"Ref"`
-	CodeSessionUUID   string            `json:"CodeSessionUUID"`
-	Epoch             int64             `json:"Epoch"`
+	DirectDelivery    bool                    `json:"-"`
+	LedgerReplay      *db.HarnessLedgerReplay `json:"-"`
+	LedgerAttemptUUID string                  `json:"-"`
+	Ref               db.HarnessTurnRef       `json:"Ref"`
+	CodeSessionUUID   string                  `json:"CodeSessionUUID"`
+	Epoch             int64                   `json:"Epoch"`
 }
 
 type Event struct {
-	ToolUUID       string     `json:"tool_uuid,omitempty"`
-	StreamSequence uint64     `json:"stream_sequence,omitempty"`
-	SettledState   string     `json:"settled_state,omitempty"`
-	WorkerPublish  bool       `json:"worker_publish,omitempty"`
-	ClaimPhase     string     `json:"claim_phase,omitempty"`
-	FixedMS        int64      `json:"fixed_ms,omitempty"`
-	ReceivedAt     *time.Time `json:"received_at,omitempty"`
-	Failure        string     `json:"failure,omitempty"`
-	RemainingMS    int64      `json:"remaining_lease_ms,omitempty"`
-	DelayMS        int64      `json:"delay_ms,omitempty"`
-	CandidateMS    int64      `json:"candidate_ms,omitempty"`
-	Goroutines     int        `json:"Goroutines"`
-	Point          string     `json:"Point"`
-	PID            int        `json:"PID"`
-	Lease          Lease      `json:"Lease"`
-	Delivery       uint64     `json:"Delivery"`
-	At             time.Time  `json:"At"`
+	Setup          *pooltrace.Setup `json:"setup,omitempty"`
+	Poll           *PollTimes       `json:"poll,omitempty"`
+	CommitStart    *time.Time       `json:"commit_start,omitempty"`
+	AckStart       *time.Time       `json:"ack_start,omitempty"`
+	Route          string           `json:"route,omitempty"`
+	ResumeKind     string           `json:"resume_kind,omitempty"`
+	ToolUUID       string           `json:"tool_uuid,omitempty"`
+	StreamSequence uint64           `json:"stream_sequence,omitempty"`
+	SettledState   string           `json:"settled_state,omitempty"`
+	WorkerPublish  bool             `json:"worker_publish,omitempty"`
+	ClaimPhase     string           `json:"claim_phase,omitempty"`
+	FixedMS        int64            `json:"fixed_ms,omitempty"`
+	ReceivedAt     *time.Time       `json:"received_at,omitempty"`
+	Failure        string           `json:"failure,omitempty"`
+	RemainingMS    int64            `json:"remaining_lease_ms,omitempty"`
+	DelayMS        int64            `json:"delay_ms,omitempty"`
+	CandidateMS    int64            `json:"candidate_ms,omitempty"`
+	Goroutines     int              `json:"Goroutines"`
+	Point          string           `json:"Point"`
+	PID            int              `json:"PID"`
+	Lease          Lease            `json:"Lease"`
+	Delivery       uint64           `json:"Delivery"`
+	At             time.Time        `json:"At"`
 }
 
 func Candidate(remaining, normal time.Duration) time.Duration {
@@ -48,14 +57,26 @@ func Candidate(remaining, normal time.Duration) time.Duration {
 	return min(normal, remaining+50*time.Millisecond)
 }
 
-func Delivery(msg jetstream.Msg, ref db.HarnessTurnRef, claim db.HarnessTurnClaim, err error, received time.Time, normal time.Duration) time.Duration {
-	meta, e := msg.Metadata()
-	if e != nil {
-		return normal
-	}
+func DirectEnd(ref db.HarnessTurnRef, state string) {
+	send(Event{Point: "direct-end", Route: "direct", SettledState: state, Lease: Lease{Ref: ref}})
+}
+func Delivery(msg jetstream.Msg, kind string, ref db.HarnessTurnRef, claim db.HarnessTurnClaim, err error, received time.Time, normal time.Duration) time.Duration {
 	lease := claim.Lease
 	lease.Ref = ref
-	event := Event{StreamSequence: meta.Sequence.Stream, Point: "claim", Lease: Lease(lease), Delivery: meta.NumDelivered, ReceivedAt: &received}
+	event := Event{Point: "claim", Route: "direct", ResumeKind: kind, Lease: Lease(lease), ReceivedAt: &received}
+	if msg != nil {
+		meta, e := msg.Metadata()
+		if e != nil {
+			return normal
+		}
+		if m, ok := msg.(*stormMessage); ok {
+			times := m.times
+			event.Poll = &times
+		}
+		event.Route = "global"
+		event.StreamSequence = meta.Sequence.Stream
+		event.Delivery = meta.NumDelivered
+	}
 	delay := normal
 	switch {
 	case errors.Is(err, db.ErrWorkerEpochMismatch):
@@ -84,6 +105,9 @@ func Delivery(msg jetstream.Msg, ref db.HarnessTurnRef, claim db.HarnessTurnClai
 	case err != nil:
 		event.Point = "claim_error"
 		event.Failure, event.ClaimPhase = claimFailure(err)
+	case claim.RecoveryScheduled:
+		event.Point = "settled"
+		event.SettledState = "recovery_scheduled"
 	case claim.Superseded:
 		event.Point = "superseded"
 	case claim.Lease.Epoch == 0:
@@ -104,8 +128,9 @@ func Send(point string, lease db.HarnessTurnLease, delivery uint64) {
 func DropReply(point string, lease db.HarnessTurnLease) bool {
 	return send(Event{Point: point, Lease: Lease(lease)})
 }
-func send(event Event) bool {
-	event.WorkerPublish = event.Point == "F01" && os.Getenv("BENCH_SHUTDOWN_DIR") != ""
+func send(event Event) bool { return post(event, 25*time.Second) }
+func post(event Event, timeout time.Duration) bool {
+	event.WorkerPublish = event.Point == "F01" && workerProcess()
 	event.Goroutines = runtime.NumGoroutine()
 	event.PID = os.Getpid()
 	event.At = time.Now()
@@ -113,7 +138,7 @@ func send(event Event) bool {
 	if err != nil {
 		return false
 	}
-	client := http.Client{Timeout: 25 * time.Second}
+	client := http.Client{Timeout: timeout}
 	res, err := client.Post(os.Getenv("BENCH_ENDPOINT")+"/probe", "application/json", bytes.NewReader(data))
 	if err != nil {
 		return false

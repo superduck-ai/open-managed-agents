@@ -321,14 +321,21 @@
     </update>
 
     <select id="ListReadyInputs" resultType="harnessWakeRow">
-        SELECT t.execution_input_uuid AS uuid, s.organization_uuid, s.workspace_uuid, t.session_uuid, t.thread_uuid,
+        SELECT t.id AS position, scan.ceiling, t.execution_input_uuid AS uuid, s.organization_uuid, s.workspace_uuid, t.session_uuid, t.thread_uuid,
             t.execution->>'resume_input_uuid' AS resume_input_uuid,
             t.execution->>'resume_input_kind' AS resume_input_kind
         FROM harness_thread_state t
         JOIN sessions s ON s.uuid = t.session_uuid
-        WHERE t.execution->>'wake_pending' = 'true'
+        CROSS JOIN (SELECT COALESCE(#{through}, (SELECT max(id) FROM harness_thread_state)) AS ceiling) scan
+        WHERE t.id &gt; #{after} AND t.id &lt;= scan.ceiling
+          AND t.execution->>'wake_pending' = 'true'
           AND (t.fallback_at IS NULL OR t.fallback_at &lt;= NOW())
           AND (t.next_dispatch_at IS NULL OR t.next_dispatch_at &lt;= NOW())
+          <if test="scope != nil">
+              AND t.session_uuid = #{scope.SessionUUID}
+              AND s.workspace_uuid = #{scope.WorkspaceUUID}
+              AND s.organization_uuid = #{scope.OrganizationUUID}
+          </if>
           AND (
             t.execution->>'state' = 'pending'
             OR (t.execution->>'state' = 'waiting_tool' AND EXISTS (
@@ -364,8 +371,20 @@
         SET next_dispatch_at = NULL,
             fallback_at = NULL,
             execution = execution - 'wake_pending'
-        WHERE <include refid="scopedRef"/> AND execution->>'resume_input_uuid' = #{inputUUID}
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
+          <if test="ref.UUID != ''">AND execution_input_uuid = #{ref.UUID}</if>
+          AND execution->>'resume_input_uuid' = #{inputUUID}
           AND execution->>'wake_pending' = 'true'
+    </update>
+
+    <update id="DeferInputFallback" result="exec">
+        UPDATE harness_thread_state
+        SET fallback_at = NOW() + interval '2 seconds'
+        WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID}
+          <if test="ref.UUID != ''">AND execution_input_uuid = #{ref.UUID}</if>
+          AND execution->>'resume_input_uuid' = #{inputUUID}
+          AND execution->>'wake_pending' = 'true'
+          AND (fallback_at IS NULL OR fallback_at &lt;= NOW())
     </update>
 
     <select id="LockExpiredRunningTurns" resultType="harnessExpiredRunningRow">
@@ -563,9 +582,28 @@
 
     <update id="Finish" result="rows">
         UPDATE harness_thread_state
-        SET execution = (execution - ARRAY['llm_retry', 'continue_messages']) || jsonb_build_object(
-            'state', CAST(#{params.State} AS text), 'lease_until', NULL)
-        WHERE <include refid="paramsLease"/> AND (#{params.Rejected} OR execution->>'model_started_at' IS NOT NULL)
+        SET lease_token_hash = NULL, lease_expires_at = NULL,
+            <if test="params.Lease.DirectDelivery &amp;&amp; params.State == 'pending'">
+                next_dispatch_at = NULL, fallback_at = NOW() + interval '2 seconds',
+            </if>
+            execution =
+            <choose>
+                <when test="params.Drained">
+                    execution || jsonb_build_object('attempts', GREATEST(0, CAST(execution->>'attempts' AS integer) - 1))
+                </when>
+                <otherwise>
+                    (execution - ARRAY['llm_retry', 'continue_messages'])
+                </otherwise>
+            </choose>
+            || jsonb_build_object(
+                'state', CAST(#{params.State} AS text), 'lease_until', NULL
+                <if test="params.Lease.DirectDelivery &amp;&amp; params.State == 'pending'">
+                    , 'resume_input_uuid', CAST(gen_random_uuid() AS text),
+                    'resume_input_kind', 'turn_recovery', 'wake_pending', true
+                </if>
+            )
+        WHERE <include refid="paramsLease"/> AND worker_epoch = #{params.Lease.Epoch}
+          AND (#{params.Rejected} OR execution->>'model_started_at' IS NOT NULL)
     </update>
 
     <sql id="toolColumns">

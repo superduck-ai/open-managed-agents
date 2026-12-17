@@ -533,10 +533,10 @@ func mixedTokenStore(t *testing.T) (context.Context, *sql.DB, *DB) {
 	if err := database.QueryRowContext(ctx, "SELECT current_schema()").Scan(&schema); err != nil {
 		t.Fatal(err)
 	}
-	return t.Context(), database, tokenWorkerStore(t, schema)
+	return t.Context(), database, NewTraceWorkerStore(t, schema)
 }
 
-func tokenWorkerStore(t *testing.T, schema string) *DB {
+func NewTraceWorkerStore(t *testing.T, schema string) *DB {
 	t.Helper()
 	ctx := t.Context()
 	cfg, err := harnessWorkerPoolConfig(os.Getenv("TEST_MIGRATION_DATABASE_URL"), 8)
@@ -772,7 +772,7 @@ func TestHarnessRecoveryProcessPostgres(t *testing.T) {
 		t.Skip("opt-in recovery load")
 	}
 	if dir := os.Getenv("HARNESS_RECOVERY_DIR"); dir != "" {
-		store := tokenWorkerStore(t, os.Getenv("HARNESS_RECOVERY_SCHEMA"))
+		store := NewTraceWorkerStore(t, os.Getenv("HARNESS_RECOVERY_SCHEMA"))
 		id := os.Getenv("HARNESS_RECOVERY_INDEX")
 		if err := os.WriteFile(filepath.Join(dir, id), nil, 0600); err != nil {
 			t.Fatal(err)
@@ -954,4 +954,174 @@ func TestHarnessRecoveryProbePostgres(t *testing.T) {
 		}
 	}
 	hot.checkMixed(1)
+}
+
+func TestHarnessLedgerReplayPostgres(t *testing.T) {
+	for _, mode := range []string{"observe_timeout", "arm_unknown", "arm_missing", "observe_unknown"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, database, store, c := newHarnessControlTurn(t)
+			r := tokenLoad{&budgetHarnessReplay{t: t, store: store, database: database, initial: c.Lease, claim: c}, true}
+			a, end := r.attempt()
+			start := r.event("span.model_request_start", `{"model":"priced"}`)
+			start.ExternalID = a.StartID
+			if _, err := store.RecordHarnessModelEvents(ctx, r.initial, c.CodeSession, HarnessModelStart, []SessionEvent{start}, nil); err != nil {
+				t.Fatal(err)
+			}
+			ev := HarnessLLMEvidence{Usage: billing.Usage{InputTokens: new(int64(1000)), OutputTokens: new(int64(0))}}
+			if mode != "arm_missing" {
+				if err := store.ArmHarnessLLM(ctx, a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "observe_timeout" {
+				lock, err := database.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Rollback()
+				if _, err = lock.ExecContext(ctx, "SELECT 1 FROM harness_llm_attempts WHERE uuid=$1 FOR UPDATE", a.UUID); err != nil {
+					t.Fatal(err)
+				}
+				limited, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+				err = store.ObserveHarnessLLM(limited, a, ev)
+				cancel()
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal("expected blocked observation", err)
+				}
+				if err = lock.Rollback(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "observe_unknown" {
+				if err := store.ObserveHarnessLLM(ctx, a, ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "observe_timeout" || mode == "observe_unknown" {
+				r.initial.LedgerAttemptUUID = a.UUID
+			}
+			r.initial.LedgerReplay = &HarnessLedgerReplay{Attempt: a, Evidence: ev}
+			if mode == "observe_timeout" {
+				stale := r.initial
+				stale.Epoch++
+				if _, err := store.RecordHarnessModelEvents(ctx, stale, c.CodeSession, HarnessModelError, []SessionEvent{end}, nil); !errors.Is(err, ErrWorkerEpochMismatch) {
+					t.Fatalf("stale lease: %v", err)
+				}
+			}
+			err := hideHarnessCommit(t, store, false, func(tx yourbatis.Executor) error {
+				_, err := recordHarnessEventsTx(ctx, tx, r.initial, c.CodeSession, HarnessModelError, []SessionEvent{end}, nil, store.RuntimeUSDPerHour())
+				return err
+			})
+			if !errors.Is(err, errHiddenHarnessCommit) {
+				t.Fatal(err)
+			}
+			var count int
+			if err = database.QueryRowContext(ctx, "SELECT count(*) FROM harness_llm_attempts WHERE uuid=$1 AND settlement_event_id IS NOT NULL", a.UUID).Scan(&count); err != nil || count != 0 {
+				t.Fatal("binding survived rollback", count, err)
+			}
+			replay := meteringReplay{budgetHarnessReplay: *r.budgetHarnessReplay, firstEnd: end}
+			if err := replay.settle(); err != nil {
+				t.Fatal(err)
+			}
+			var state string
+			var ok bool
+			err = database.QueryRowContext(ctx, `SELECT a.token_state, a.settlement_event_id=$2 AND a.settlement_due IS NULL AND a.input_tokens=1000 AND a.output_tokens=0 AND t.pending=0 AND t.cost_usd=0.01 AND (SELECT count(*) FROM usage_records WHERE attempt_id=$2)=1 FROM harness_llm_attempts a JOIN harness_token_totals t USING (organization_uuid,workspace_uuid,session_uuid) WHERE a.uuid=$1`, a.UUID, end.ExternalID).Scan(&state, &ok)
+			if err != nil || state != "settled" || !ok {
+				t.Fatalf("state=%s consistent=%t err=%v", state, ok, err)
+			}
+		})
+	}
+}
+
+func TestReplayContentionPostgres(t *testing.T) {
+	ctx, database, store, c := newHarnessControlTurn(t)
+	r := tokenLoad{&budgetHarnessReplay{t: t, store: store, database: database, initial: c.Lease, claim: c}, true}
+	a, end := r.attempt()
+	start := r.event("span.model_request_start", `{"model":"priced"}`)
+	start.ExternalID = a.StartID
+	if _, err := store.RecordHarnessModelEvents(ctx, r.initial, c.CodeSession, HarnessModelStart, []SessionEvent{start}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ArmHarnessLLM(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	r.initial.LedgerAttemptUUID = a.UUID
+	r.initial.LedgerReplay = &HarnessLedgerReplay{Attempt: a, Evidence: HarnessLLMEvidence{Usage: billing.Usage{InputTokens: new(int64(1000)), OutputTokens: new(int64(0))}}}
+	lock, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Rollback()
+	if _, err = lock.ExecContext(ctx, "SELECT 1 FROM harness_llm_attempts WHERE uuid=$1 FOR UPDATE", a.UUID); err != nil {
+		t.Fatal(err)
+	}
+	m := NewHarnessLLMMapper(store.mapperDB)
+	other := a
+	other.Ref.WorkspaceUUID = uuid.NewString()
+	if busy, err := m.ReplayBusy(ctx, other); err != nil || busy {
+		t.Fatal("attempt visible outside workspace", busy, err)
+	}
+	if busy, err := m.ReplayBusy(ctx, a); err != nil || !busy {
+		t.Fatal("attempt lock not detected", busy, err)
+	}
+	limited, cancelWait := context.WithTimeout(ctx, 30*time.Millisecond)
+	err = store.waitForLedgerReplay(limited, r.initial.normalized())
+	cancelWait()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("replay wait ignored cancellation", err)
+	}
+	database.SetMaxOpenConns(2)
+	database.SetMaxIdleConns(0)
+	closed := database.Stats().MaxIdleClosed
+	done := make(chan error, 1)
+	replay := meteringReplay{budgetHarnessReplay: *r.budgetHarnessReplay, firstEnd: end}
+	go func() { done <- replay.settle() }()
+	deadline := time.After(time.Second)
+	for database.Stats().MaxIdleClosed == closed {
+		select {
+		case err := <-done:
+			t.Fatal("replay did not wait", err)
+		case <-deadline:
+			t.Fatal("replay did not release its connection")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case err := <-done:
+		t.Fatal("replay completed while attempt locked", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	var unlocked bool
+	if err = lock.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sessions WHERE uuid=$1 FOR UPDATE SKIP LOCKED)", a.Ref.SessionUUID).Scan(&unlocked); err != nil {
+		t.Fatal(err)
+	}
+	probe, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	pingErr := database.PingContext(probe)
+	t.Logf("session available=%t, second connection wait=%v, err=%v", unlocked, time.Since(started), pingErr)
+	if err = lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !unlocked || pingErr != nil {
+		t.Fatal("ledger wait occupied session or connection")
+	}
+	var bound bool
+	if err = database.QueryRowContext(ctx, "SELECT token_state='settled' AND settlement_event_id=$2 FROM harness_llm_attempts WHERE uuid=$1", a.UUID, end.ExternalID).Scan(&bound); err != nil || !bound {
+		t.Fatal(bound, err)
+	}
+	settled, err := database.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer settled.Rollback()
+	if _, err = settled.ExecContext(ctx, "SELECT 1 FROM harness_llm_attempts WHERE uuid=$1 FOR UPDATE", a.UUID); err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := m.ReplayBusy(ctx, a); err != nil || busy {
+		t.Fatal("settled attempt should bypass preflight lock", busy, err)
+	}
 }

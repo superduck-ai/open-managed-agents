@@ -19,9 +19,10 @@ import (
 const shadowResponse = `{"id":"msg_cost","type":"message","usage":{"input_tokens":3,"output_tokens":1},"gateway":{"amount":"0.125"}}`
 
 type testTokenLedger struct {
-	fail     bool
-	attempts []db.HarnessLLMAttempt
-	evidence []db.HarnessLLMEvidence
+	fail       bool
+	observeErr error
+	attempts   []db.HarnessLLMAttempt
+	evidence   []db.HarnessLLMEvidence
 }
 
 func (l *testTokenLedger) ArmHarnessLLM(_ context.Context, a db.HarnessLLMAttempt) error {
@@ -36,7 +37,7 @@ func (l *testTokenLedger) ObserveHarnessLLM(ctx context.Context, _ db.HarnessLLM
 		return ctx.Err()
 	}
 	l.evidence = append(l.evidence, e)
-	return nil
+	return l.observeErr
 }
 
 func shadowTestClient(endpoint string, store TokenLedger) *http.Client {
@@ -117,5 +118,32 @@ func TestShadowInterruptedStream(t *testing.T) {
 	e := ledger.evidence[0]
 	if !e.Interrupted || e.Usage.InputTokens == nil || *e.Usage.InputTokens != 7 {
 		t.Fatal(e)
+	}
+}
+
+func TestLedgerReplayOnClose(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, shadowResponse) }))
+	defer server.Close()
+	ledger := &testTokenLedger{fail: true}
+	client := shadowTestClient(server.URL, ledger)
+	transport := client.Transport.(*directRoundTripper)
+	request := &codesessions.ModelRequest{StartID: "same-start"}
+	transport.scope.OnStart = func(context.Context, string) (*codesessions.ModelRequest, error) { return request, nil }
+	for i := range 2 {
+		sendShadowRequest(t, client)
+		replay := request.LedgerReplay
+		if replay == nil || replay.Attempt.UUID != ledger.attempts[i].UUID || replay.Attempt.OperationUUID != transport.operation || replay.Evidence.Interrupted || !replay.Evidence.Usage.Complete() {
+			t.Fatalf("attempt %d: missing response evidence", i)
+		}
+		if (request.LedgerAttemptUUID == "") != ledger.fail {
+			t.Fatal("incorrect registration status")
+		}
+		ledger.fail = false
+		ledger.observeErr = context.DeadlineExceeded
+	}
+	ledger.observeErr = nil
+	sendShadowRequest(t, client)
+	if request.LedgerReplay != nil || request.LedgerAttemptUUID != ledger.attempts[2].UUID {
+		t.Fatal("stale evidence on retry")
 	}
 }

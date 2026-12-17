@@ -46,3 +46,16 @@ func TestTurnScanBacklog(t *testing.T) {
 		t.Fatal("idle gate did not restart")
 	}
 }
+
+func TestStormWorkerWithoutShutdownTracing(t *testing.T) {
+	t.Setenv("BENCH_STRATEGY", "api-only")
+	t.Setenv("BENCH_SHUTDOWN_DIR", "")
+	t.Setenv("BENCH_READY_DIR", t.TempDir())
+	if allowImmediateScan() {
+		t.Fatal("worker scan enabled")
+	}
+	t.Setenv("BENCH_STRATEGY", "production")
+	if !allowImmediateScan() {
+		t.Fatal("production scan disabled")
+	}
+}

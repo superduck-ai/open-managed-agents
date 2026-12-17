@@ -172,15 +172,12 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 			if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: string(decision.NextPhase)})); err != nil {
 				return nil, err
 			}
-			return stored, mapper.RevokeModelLease(ctx, lease)
+			return stored, nil
 		case harness.TurnActionCompleteSubagent:
 			extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, phase, nil, usdPerHour)
 			return append(stored, extra...), err
 		default:
 			if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: string(decision.NextPhase)})); err != nil {
-				return nil, err
-			}
-			if err := mapper.RevokeModelLease(ctx, lease); err != nil {
 				return nil, err
 			}
 			settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, time.Time{}, usdPerHour)
@@ -231,9 +228,6 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 		return append(stored, extra...), err
 	default:
 		if err := requireHarnessLease(mapper.Finish(ctx, harnessFinishParams{Lease: lease, State: string(decision.NextPhase)})); err != nil {
-			return nil, err
-		}
-		if err := mapper.RevokeModelLease(ctx, lease); err != nil {
 			return nil, err
 		}
 		settled, err := settleHarnessTurnTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, time.Time{}, usdPerHour)

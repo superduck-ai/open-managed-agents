@@ -102,8 +102,7 @@ func (q *Queue) publishDeliveryWithRoute(ctx context.Context, envelope deliveryE
 	if err != nil {
 		return false, err
 	}
-	isResume := envelope.resumeKind() != ""
-	if allowDirect && q.tryDirectDispatch(ctx, envelope.Turn.SessionUUID, isResume, payload) {
+	if allowDirect && q.tryDirectDispatch(ctx, envelope.Turn.SessionUUID, envelope.directRouteKind(), payload) {
 		return true, nil
 	}
 	stream := TurnsStreamName
@@ -111,7 +110,11 @@ func (q *Queue) publishDeliveryWithRoute(ctx context.Context, envelope deliveryE
 	messageID := envelope.Turn.UUID
 	if kind := envelope.resumeKind(); kind != "" {
 		stream = ResumesStreamName
-		subject = resumeSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
+		if envelope.interactiveResume() {
+			subject = continuationSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
+		} else {
+			subject = resumeSubject(envelope.Turn.SessionUUID, envelope.Turn.ThreadUUID)
+		}
 		messageID = kind + ":" + messageID
 	}
 	return false, q.publishWithDedup(ctx, stream, subject, payload, messageID)
@@ -190,12 +193,31 @@ func canonicalUUID(id string) bool {
 	return err == nil && parsed.String() == id
 }
 
-func (e deliveryEnvelope) claim() db.HarnessTurnDelivery {
+func (e deliveryEnvelope) claim(queued bool) db.HarnessTurnDelivery {
 	kind := e.Kind
 	if kind == userInputKind {
 		kind = ""
 	}
-	return db.HarnessTurnDelivery{InputUUID: e.Turn.UUID, Kind: kind}
+	return db.HarnessTurnDelivery{InputUUID: e.Turn.UUID, Kind: kind, FromTurnsQueue: queued && e.Kind == userInputKind}
+}
+
+func (e deliveryEnvelope) interactiveResume() bool {
+	switch e.Kind {
+	case choiceResponseKind, toolResultKind, subagentResultKind, budgetResumedKind:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e deliveryEnvelope) directRouteKind() string {
+	if e.interactiveResume() {
+		return directRouteContinuation
+	}
+	if e.resumeKind() != "" {
+		return directRouteResume
+	}
+	return directRouteTurn
 }
 
 func (e deliveryEnvelope) resumeKind() string {
@@ -219,4 +241,11 @@ func (e deliveryEnvelope) stepInput(dedupID string) (cloudharness.StepInput, err
 		},
 		DedupID: dedupID,
 	}, nil
+}
+
+func (e deliveryEnvelope) turnInput(ref db.HarnessTurnRef) *textInput {
+	if e.Kind == turnRecoveryKind && e.Input == nil {
+		return &textInput{GroupID: cloudharness.ThreadID(ref.EffectiveThreadUUID()), LoadFromDB: true}
+	}
+	return e.Input
 }

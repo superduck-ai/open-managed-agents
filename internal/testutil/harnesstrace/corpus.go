@@ -18,7 +18,7 @@ func Run(t *testing.T, model string, run func(*testing.T, []byte, []byte) error)
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("missing traces for %s: %v", model, err)
 	}
-	if dir := os.Getenv("HARNESS_TRACE_DIR"); dir != "" {
+	if dir := os.Getenv("HARNESS_TRACE_DIR"); dir != "" && model != "stickyDispatch" {
 		extra, err := filepath.Glob(filepath.Join(dir, model, model+"-*.json"))
 		if err != nil || len(extra) == 0 {
 			t.Fatalf("missing generated traces for %s: %v", model, err)

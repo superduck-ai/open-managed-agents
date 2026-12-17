@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,11 +19,13 @@ const (
 	defaultAffinityTTL           = 30 * time.Minute
 	defaultAffinityOpTimeout     = 50 * time.Millisecond
 	defaultAffinityWriteThrottle = 5 * time.Minute
+	affinityWriteCacheMaxEntries = 4096
 	defaultDirectDispatchTimeout = 50 * time.Millisecond
 	DefaultDirectFallbackGrace   = 2 * time.Second
 	directDispatchSubjectPrefix  = "oma.harness.dispatch.v1."
 	directRouteTurn              = "turn"
 	directRouteResume            = "resume"
+	directRouteContinuation      = "continuation"
 	directStatusAccepted         = "accepted"
 	directStatusBusy             = "busy"
 	directStatusDraining         = "draining"
@@ -160,6 +163,84 @@ type affinityWriteCache struct {
 	written  map[string]time.Time
 }
 
+type affinityLifecycle struct {
+	draining atomic.Bool
+	mu       sync.Mutex
+	writeCtx context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+}
+
+func newAffinityLifecycle() *affinityLifecycle {
+	return &affinityLifecycle{}
+}
+
+func (l *affinityLifecycle) start(parent context.Context) func() {
+	if l == nil {
+		return func() {}
+	}
+	l.mu.Lock()
+	l.draining.Store(false)
+	writeCtx, cancel := context.WithCancel(parent)
+	l.writeCtx = writeCtx
+	l.cancel = cancel
+	l.mu.Unlock()
+
+	stopAfter := context.AfterFunc(parent, l.beginDrain)
+	return func() {
+		stopAfter()
+		l.beginDrain()
+		l.wg.Wait()
+		l.mu.Lock()
+		l.writeCtx = nil
+		l.cancel = nil
+		l.mu.Unlock()
+	}
+}
+
+func (l *affinityLifecycle) beginDrain() {
+	if l == nil {
+		return
+	}
+	l.draining.Store(true)
+	l.mu.Lock()
+	cancel := l.cancel
+	l.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (l *affinityLifecycle) isDraining() bool {
+	return l != nil && l.draining.Load()
+}
+
+func (l *affinityLifecycle) launch(fn func(context.Context)) bool {
+	if fn == nil || l.isDraining() {
+		return false
+	}
+	if l == nil {
+		go fn(context.Background())
+		return true
+	}
+	l.mu.Lock()
+	if l.draining.Load() {
+		l.mu.Unlock()
+		return false
+	}
+	writeCtx := l.writeCtx
+	if writeCtx == nil {
+		writeCtx = context.Background()
+	}
+	l.wg.Add(1)
+	l.mu.Unlock()
+	go func() {
+		defer l.wg.Done()
+		fn(writeCtx)
+	}()
+	return true
+}
+
 func newAffinityWriteCache(throttle time.Duration) *affinityWriteCache {
 	if throttle <= 0 {
 		throttle = defaultAffinityWriteThrottle
@@ -186,17 +267,25 @@ func (c *affinityWriteCache) markWritten(sessionUUID string, now time.Time) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.written) >= 4096 {
+	if len(c.written) >= affinityWriteCacheMaxEntries {
 		for k, ts := range c.written {
 			if now.Sub(ts) >= c.throttle {
 				delete(c.written, k)
+			}
+		}
+		if len(c.written) >= affinityWriteCacheMaxEntries {
+			for k := range c.written {
+				delete(c.written, k)
+				if len(c.written) < affinityWriteCacheMaxEntries/2 {
+					break
+				}
 			}
 		}
 	}
 	c.written[sessionUUID] = now
 }
 
-func (q *Queue) tryDirectDispatch(ctx context.Context, sessionUUID string, isResume bool, payload []byte) bool {
+func (q *Queue) tryDirectDispatch(ctx context.Context, sessionUUID, routeKind string, payload []byte) bool {
 	if q == nil || q.conn == nil || q.affinity == nil || !q.directDispatchEnabled || sessionUUID == "" {
 		return false
 	}
@@ -208,9 +297,8 @@ func (q *Queue) tryDirectDispatch(ctx context.Context, sessionUUID string, isRes
 	if timeout <= 0 {
 		timeout = defaultDirectDispatchTimeout
 	}
-	routeKind := directRouteTurn
-	if isResume {
-		routeKind = directRouteResume
+	if routeKind == "" {
+		routeKind = directRouteTurn
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

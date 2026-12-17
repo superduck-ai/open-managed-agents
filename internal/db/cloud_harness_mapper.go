@@ -133,6 +133,8 @@ type harnessCreateTurnParams struct {
 }
 
 type harnessWakeRow struct {
+	Position         int64  `db:"position"`
+	Ceiling          int64  `db:"ceiling"`
 	UUID             string `db:"uuid"`
 	OrganizationUUID string `db:"organization_uuid"`
 	WorkspaceUUID    string `db:"workspace_uuid"`
@@ -168,6 +170,7 @@ type harnessLeaseParams struct {
 }
 
 type harnessFinishParams struct {
+	Drained  bool
 	Rejected bool
 	Lease    HarnessTurnLease
 	State    string
@@ -386,8 +389,9 @@ type CloudHarnessMapper interface {
 	ParkBudget(ctx context.Context, lease HarnessTurnLease, parked bool) (int64, error)
 	ListWaitingBudget(ctx context.Context, sessionUUID string) ([]harnessTurnRow, error)
 	ResumeBudget(ctx context.Context, params harnessBudgetResumeParams) (int64, error)
-	ListReadyInputs(ctx context.Context, limit int) ([]harnessWakeRow, error)
+	ListReadyInputs(ctx context.Context, after int64, through *int64, scope *HarnessTurnRef, limit int) ([]harnessWakeRow, error)
 	MarkInputPublished(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
+	DeferInputFallback(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
 	LockExpiredRunningTurns(ctx context.Context, limit int) ([]harnessExpiredRunningRow, error)
 	ScheduleTurnRecovery(ctx context.Context, params harnessRecoveryScheduleParams) (int64, error)
 	GrantModelLease(ctx context.Context, params harnessClaimParams) (int64, error)

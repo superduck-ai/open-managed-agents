@@ -101,7 +101,7 @@ func (b *bench) partition(ctx context.Context, t *trial, s db.Session, id string
 	}
 	b.sim.log.add("faults", t.ID, *p)
 	pgOnly := t.Fault == "partition-pg"
-	if err = b.waitOwner(ctx, s.UUID, child.name, pgOnly); err != nil {
+	if err = b.membership(ctx, 3); err != nil {
 		return p.Cut, err
 	}
 	if pgOnly {
@@ -122,7 +122,7 @@ func (b *bench) partition(ctx context.Context, t *trial, s db.Session, id string
 	}
 	p.Next, p.NextEpoch, p.Takeover = next.PID, next.Lease.Epoch, next.At
 	t.takeover = next.At
-	if next.Lease.Ref != owner.Lease.Ref || next.Lease.CodeSessionUUID != owner.Lease.CodeSessionUUID || next.Delivery <= owner.Delivery || next.Lease.Epoch <= owner.Lease.Epoch || pgOnly != (next.PID == owner.PID) {
+	if next.Lease.Ref != owner.Lease.Ref || next.Lease.CodeSessionUUID != owner.Lease.CodeSessionUUID || !nextDelivery(owner, next) || next.Lease.Epoch <= owner.Lease.Epoch || pgOnly != (next.PID == owner.PID) {
 		return p.Cut, errors.New("unexpected takeover identity")
 	}
 	if _, err = t.wait(ctx, "partial", 15*time.Second); err != nil {

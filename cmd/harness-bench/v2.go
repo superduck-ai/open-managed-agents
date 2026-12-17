@@ -44,7 +44,7 @@ func (b *bench) runV2(ctx context.Context, t *trial) (outcome, error) {
 	}
 	at, err := b.exercise(ctx, t, session)
 	t.confirm(at)
-	r := outcome{ToolLoss: t.toolLoss, Infra: t.infra, Partition: t.partition, Crashes: t.crashes, Replacements: t.replacements, CanaryMS: t.canaries, Parallel: t.parallel, FirstClaimRedelivered: t.redeliveries, Hit: !at.IsZero()}
+	r := outcome{Withheld: t.withheld, ToolLoss: t.toolLoss, Infra: t.infra, Partition: t.partition, Crashes: t.crashes, Replacements: t.replacements, CanaryMS: t.canaries, Parallel: t.parallel, FirstClaimRedelivered: t.redeliveries, Hit: !at.IsZero()}
 	if r.Hit {
 		r.RecoveryMS = time.Since(at).Milliseconds()
 	}
@@ -53,8 +53,16 @@ func (b *bench) runV2(ctx context.Context, t *trial) (outcome, error) {
 
 func (b *bench) exercise(ctx context.Context, t *trial, s db.Session) (time.Time, error) {
 	var zero time.Time
+	if t.Fault == stickyRecovery {
+		return b.stickyRecovery(ctx, t, s)
+	}
 	if strings.HasPrefix(t.Fault, "failback") {
 		return b.failback(ctx, t, s)
+	}
+	if t.Fault == combinedExpiry || t.Fault == quorumFault || t.Fault == streamFullFault {
+		if err := b.pinCacheOwner(ctx, t, s.UUID, "w1"); err != nil {
+			return zero, err
+		}
 	}
 	path := "/v1/sessions/" + s.ExternalID
 	id, err := b.submit(ctx, path, t.Inputs[0])
@@ -79,7 +87,7 @@ func (b *bench) exercise(ctx context.Context, t *trial, s db.Session) (time.Time
 		return b.throttle(ctx, t, s, id)
 	case "claim-cancel", "claim-committed":
 		return b.cancelClaim(ctx, t, s, id)
-	case "graceful":
+	case "graceful", drainGlobal, drainDirect, drainDirectTimeout, repeatDirect, repeatGlobal:
 		return b.graceful(ctx, t, s, id)
 	case "F06":
 		at, err := b.inject(ctx, t, nil)

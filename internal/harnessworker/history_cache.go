@@ -205,6 +205,12 @@ func (c *ConversationCache) Load(
 	}, nil
 }
 
+func (c *ConversationCache) warmCommitted(ctx context.Context, store HistoryStore, sessionUUID string, threadID cloudharness.ThreadID, base int64, available int32) {
+	if available > 1 {
+		c.SyncCommitted(ctx, store, sessionUUID, threadID, base)
+	}
+}
+
 func (c *ConversationCache) SyncCommitted(
 	ctx context.Context,
 	store HistoryStore,
@@ -232,6 +238,7 @@ func (c *ConversationCache) AppendCommitted(
 func toPersistenceWatermark(wm db.HarnessThreadWatermark) persistence.Watermark {
 	return persistence.Watermark{
 		Exists:              wm.Exists,
+		HistoryEpoch:        wm.HistoryEpoch,
 		MessageCount:        wm.MessageCount,
 		StateVersion:        wm.StateVersion,
 		LatestSummaryAt:     wm.LatestSummaryAt,

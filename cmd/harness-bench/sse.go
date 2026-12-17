@@ -11,6 +11,7 @@ import (
 	"net"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -165,6 +166,55 @@ func (f *sseFeed) until(ctx context.Context, id string) (time.Time, error) {
 			}
 			if frame.e.ID == id {
 				return frame.at, nil
+			}
+		}
+	}
+}
+
+func (f *sseFeed) untilType(ctx context.Context, kind string, limit time.Duration) (event, error) {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return event{}, fmt.Errorf("waiting for SSE type %s after %d events: %w", kind, len(f.events), ctx.Err())
+		case frame, ok := <-f.frames:
+			if !ok || frame.err != nil {
+				return event{}, errors.Join(errors.New("unexpected SSE disconnect"), frame.err)
+			}
+			if err := f.record(frame.e); err != nil {
+				return event{}, err
+			}
+			if frame.e.Type == kind {
+				return frame.e, nil
+			}
+		}
+	}
+}
+
+func (f *sseFeed) untilIdle(ctx context.Context, limit time.Duration) (event, error) {
+	return f.untilType(ctx, "session.status_idle", limit)
+}
+
+func (f *sseFeed) drainUntilDisconnect(ctx context.Context, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("expected SSE disconnect after %d events: %w", len(f.events), ctx.Err())
+		case frame, ok := <-f.frames:
+			if !ok {
+				return nil
+			}
+			if frame.err != nil {
+				if errors.Is(frame.err, io.ErrUnexpectedEOF) || errors.Is(frame.err, io.EOF) || errors.Is(frame.err, syscall.ECONNRESET) || errors.Is(frame.err, net.ErrClosed) {
+					return nil
+				}
+				return fmt.Errorf("unexpected SSE disconnect error: %w", frame.err)
+			}
+			if err := f.record(frame.e); err != nil {
+				return err
 			}
 		}
 	}

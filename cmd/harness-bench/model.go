@@ -19,6 +19,7 @@ import (
 )
 
 type plan struct {
+	Locality  bool     `json:"locality,omitempty"`
 	CrashLoad bool     `json:"-"`
 	Traffic   bool     `json:"-"`
 	ID        string   `json:"ID"`
@@ -48,10 +49,11 @@ type message struct {
 	Content json.RawMessage `json:"content"`
 }
 
-var marker = regexp.MustCompile(`BENCH-([a-f0-9]+)-([1-4])|OK-[a-f0-9]{16}`)
+var marker = regexp.MustCompile(`BENCH-([a-f0-9]+)-([1-9][0-9]*)|OK-[a-f0-9]{16}`)
 
 func derive(messages []message) (string, string, error) {
-	var id, history, answer string
+	var id, answer string
+	history := sha256.New()
 	turns := 0
 	want := "user"
 	for _, m := range messages {
@@ -81,14 +83,14 @@ func derive(messages []message) (string, string, error) {
 				if turns == 0 {
 					id = match[1]
 				} else {
-					history += "/"
+					history.Write([]byte("/"))
 				}
 				turns++
 				if match[0] != fmt.Sprintf("BENCH-%s-%d", id, turns) {
 					return id, "", errors.New("out of order input")
 				}
-				history += match[0]
-				answer = fmt.Sprintf("OK-%.8x", sha256.Sum256([]byte(history)))
+				history.Write([]byte(match[0]))
+				answer = fmt.Sprintf("OK-%x", history.Sum(nil)[:8])
 				want = "assistant"
 			}
 		}
@@ -100,6 +102,11 @@ func derive(messages []message) (string, string, error) {
 }
 
 type trial struct {
+	withheld     string
+	finalEpoch   int64
+	writer       *commitWriter
+	longBarrier  bool
+	pauseDirect  atomic.Bool
 	compact      *compactProof
 	compactSaved atomic.Int32
 	rollbackArms atomic.Int32
@@ -141,10 +148,15 @@ func newTrial(p plan) *trial {
 }
 
 type simulator struct {
-	active  sync.Map
-	log     *ledger
-	effects effectStore
-	kvCache kvCacheTracker
+	strategy   string
+	swept      atomic.Uint64
+	inputReady chan chan struct{}
+	holdCommit chan string
+	killed     sync.Map
+	active     sync.Map
+	log        *ledger
+	effects    effectStore
+	kvCache    kvCacheTracker
 }
 
 func (t *trial) barrier(ctx context.Context) bool {
@@ -165,20 +177,38 @@ func (s *simulator) receiveProbe(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
+	if e.Point == "expired-sweep" {
+		s.swept.Add(e.Delivery)
+		s.log.add("faults", s.strategy, e)
+		return
+	}
 	if v, ok := s.active.Load(e.Lease.Ref.SessionUUID); ok {
 		t := v.(*trial)
+		if t.CrashLoad && e.Point == "model-commit" {
+			select {
+			case s.holdCommit <- t.ID:
+				s.log.add("faults", t.ID, "commit notification withheld")
+				<-r.Context().Done()
+				return
+			default:
+			}
+		}
 		s.log.add("observations", t.ID, e)
 		t.observe(e)
 		if t.dropReply(e.Point) {
 			w.WriteHeader(http.StatusAccepted)
 		}
-		if (t.Fault == "graceful" || t.Fault == "rolling") && e.Point == "released" {
+		if t.acceptedBarrier(r.Context(), e) {
+			return
+		}
+		if (drainCase(t.Fault) || t.Fault == "rolling") && e.Point == "released" {
 			t.release()
 		}
+		pause := e.Point == "claim" && e.Route == "direct" && t.pauseDirect.CompareAndSwap(true, false)
 		if !t.Traffic || e.Point == "model-commit" || t.infra != nil && outageCompletion(e) {
 			t.events <- e
 		}
-		if e.Point == "model-commit" && t.Fault == hookGap || e.Point == "compact-saved" && t.Fault == compactCommit && t.compactSaved.Load() == int32(t.rounds()) {
+		if pause || e.Point == "model-commit" && t.Fault == hookGap || e.Point == "compact-saved" && t.Fault == compactCommit && t.compactSaved.Load() == int32(t.rounds()) {
 			<-r.Context().Done()
 			return
 		}
@@ -272,15 +302,25 @@ func (s *simulator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.log.add("observations", id, fmt.Sprintf("model-request-%d", n))
-	} else if slices.Contains(lossCases, t.Fault) {
+	} else if t.Locality || t.Fault == stormLoadProfile || t.Fault == stormProfile || t.Fault == stickyRecovery || slices.Contains(acceptedCases, t.Fault) || slices.Contains(lossCases, t.Fault) {
 		t.attempts.Add(1)
+	}
+	if t.Locality || t.Fault == stormLoadProfile {
+		t.observe(probe.Event{Point: "provider-in", At: time.Now()})
 	}
 	s.log.add("observations", id, answer)
 	s.sendAnswer(w, r, t, id, answer)
 }
 
+func (t *trial) holdPartialAnswer() bool {
+	return !t.Locality && !slices.Contains(acceptedCases, t.Fault) && t.Fault != stickyRecovery && t.Fault != oomSpikeFault && !t.compactCase() && !strings.HasPrefix(t.Fault, "F12") && t.Fault != "F06" && t.Fault != "F11-completed"
+}
+
 func (s *simulator) sendAnswer(w http.ResponseWriter, r *http.Request, t *trial, id, answer string) {
 	first := len(t.Expected) > 0 && answer == t.Expected[0]
+	if directDrain(t.Fault) || t.Fault == apiFailoverProfile {
+		first = len(t.Expected) > 1 && answer == t.Expected[1]
+	}
 	if first && t.Fault == "F04" {
 		t.events <- probe.Event{Point: "F04"}
 		if !t.barrier(r.Context()) {
@@ -297,27 +337,42 @@ func (s *simulator) sendAnswer(w http.ResponseWriter, r *http.Request, t *trial,
 	}
 	send("message_start", `"message":{"id":"msg_`+id+`","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":10,"output_tokens":0}}`)
 	send("content_block_start", `"index":0,"content_block":{"type":"text","text":""}`)
+	if s.maybeStreamOOMSpike(w, r, t) {
+		return
+	}
+	s.deliverAnswerTail(w, r, t, answer, first, send)
+}
+
+func (s *simulator) deliverAnswerTail(w http.ResponseWriter, r *http.Request, t *trial, answer string, first bool, send func(string, string)) {
 	delta := func(text string) {
 		send("content_block_delta", `"index":0,"delta":{"type":"text_delta","text":"`+text+`"}`)
 	}
 	delta(answer[:7])
-	if t.Traffic {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-time.After(loadModelDelay):
-		}
+	if !t.waitModelDelay(r.Context()) {
+		return
 	}
-	if strings.HasPrefix(t.Fault, "failback") {
+	remaining := answer[7:]
+	if first && repeatDrain(t.Fault) {
+		if !s.repeatAttempt(r.Context(), t) {
+			return
+		}
+	} else if t.longBarrier {
+		t.events <- probe.Event{Point: "partial"}
+		tick := time.NewTicker(time.Minute)
+		defer tick.Stop()
+		if !streamPressure(r.Context(), t.gate, tick.C, remaining, delta) {
+			return
+		}
+	} else if strings.HasPrefix(t.Fault, "failback") {
 		if answer == t.Expected[3] {
 			t.events <- probe.Event{Point: "load"}
 			if !t.barrier(r.Context()) {
 				return
 			}
 		}
-	} else if first && !t.compactCase() && !strings.HasPrefix(t.Fault, "F12") && t.Fault != "F06" && t.Fault != "F11-completed" {
+	} else if first && t.holdPartialAnswer() {
 		if !t.Traffic {
-			t.events <- probe.Event{Point: "partial"}
+			t.events <- probe.Event{Point: "partial", At: time.Now()}
 		}
 		if t.Fault == "F07" {
 			select {
@@ -331,7 +386,9 @@ func (s *simulator) sendAnswer(w http.ResponseWriter, r *http.Request, t *trial,
 			return
 		}
 	}
-	delta(answer[7:])
+	if !t.longBarrier {
+		delta(remaining)
+	}
 	send("content_block_stop", `"index":0`)
 	send("message_delta", `"delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}`)
 	if t.Fault == "F06" {
@@ -341,4 +398,43 @@ func (s *simulator) sendAnswer(w http.ResponseWriter, r *http.Request, t *trial,
 		}
 	}
 	send("message_stop", `"stop_sequence":null`)
+}
+
+func (s *simulator) maybeStreamOOMSpike(w http.ResponseWriter, r *http.Request, t *trial) bool {
+	if t.Fault != oomSpikeFault || t.attempts.Add(1) != 1 {
+		return false
+	}
+	s.streamOOMSpike(w, r)
+	return true
+}
+
+func (s *simulator) streamOOMSpike(w http.ResponseWriter, r *http.Request) {
+	chunk := strings.Repeat("O", 4096)
+	flusher, _ := w.(http.Flusher)
+	for range 40000 {
+		if r.Context().Err() != nil {
+			return
+		}
+		if _, err := fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":%q}}\n\n", chunk); err != nil {
+			return
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+}
+
+func (t *trial) waitModelDelay(ctx context.Context) bool {
+	if !t.Locality && !t.Traffic && t.Fault != stormLoadProfile {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(loadModelDelay):
+		if t.Fault == stormLoadProfile {
+			t.observe(probe.Event{Point: "provider-out", At: time.Now()})
+		}
+		return true
+	}
 }

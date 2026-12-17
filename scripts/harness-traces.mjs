@@ -58,7 +58,18 @@ const actions = {
     "publish:t:id claim:t waitTool:t wake:t finish:t:id interrupt:t loseHint:t rescan:t",
 };
 const nextWake = "advance scan:2 accept:2 pubAck:2 mark:2 commit:2 ack:2";
+const fixedActions = {
+  stickyDispatch:
+    "accepted lostReply dropDirect due publish markWith:g claim:w expire sweep lateWith commit",
+};
+
 const schedules = {
+  stickyDispatch: {
+    acceptedCrash: "accepted dropDirect due publish markWith:1 claim:2 commit",
+    lostReply: "lostReply claim:1 markWith:1 commit",
+    lateReceipt:
+      "lostReply claim:1 expire sweep markWith:1 publish markWith:2 claim:2 lateWith commit",
+  },
   requestCrash: {
     trailing: "send trailing commit redeliver",
     stale: "send switchWorker late send receive commit redeliver",
@@ -358,9 +369,10 @@ export function normalize(value) {
 }
 
 export function compileTrace(model, itf, commands, edges = new Map()) {
-  assert(Object.hasOwn(actions, model), "unknown model " + model);
+  const vocabulary = actions[model] ?? (commands && fixedActions[model]);
+  assert.equal(typeof vocabulary, "string", "unknown model " + model);
   const ops = new Map(
-    ("init idleStep " + actions[model]).split(" ").map((token) => {
+    ("init idleStep " + vocabulary).split(" ").map((token) => {
       const [op, ...names] = token.split(":");
       return [op, names];
     }),
@@ -882,13 +894,15 @@ function main(mode) {
           if (model === "toolExecution" && op === "ack") return "ack(true)";
           if (model === "toolExecution" && op === "recover")
             return "recover(false)";
+          if (model === "stickyDispatch" && op === "lateWith")
+            return "lateWith(true)";
           if (!arg) return op;
           const param = model === "toolWake" ? JSON.stringify(arg) : arg;
           return (
             op +
             "(" +
             param +
-            (["created", "record", "mark"].includes(op)
+            (["created", "record", "mark", "markWith"].includes(op)
               ? ",true"
               : op === "pubAck"
                 ? ",false"

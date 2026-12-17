@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/cmd/harness-bench/probe"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 type timeline struct {
@@ -19,6 +20,10 @@ type timeline struct {
 }
 
 type phases struct {
+	DirectClaims      int            `json:"direct_claims"`
+	GlobalClaims      int            `json:"global_claims"`
+	RecoveryClaims    int            `json:"recovery_claims"`
+	RecoveryReceived  *time.Time     `json:"recovery_received_at,omitempty"`
 	Shutdown          *shutdownTrace `json:"shutdown,omitempty"`
 	TailApplied       int            `json:"shortened_retries"`
 	Fault             *time.Time     `json:"fault_confirmed_at"`
@@ -72,24 +77,17 @@ func (t *trial) summary() *phases {
 	owners := map[string]probe.Event{}
 	for _, e := range t.eventsSeen {
 		p.countClaim(e)
-		if e.Point == "claim" && p.Fault != nil {
-			key := e.Lease.Ref.UUID
-			if e.At.Before(*p.Fault) {
-				owners[key] = e
-			} else if prior, ok := owners[key]; ok && p.Takeover == nil && isTakeover(prior, e) {
-				p.Takeover = observed(e.At)
-			}
-		}
+		p.observeOwner(e, owners)
 		if p.Fault == nil || e.At.Before(*p.Fault) {
 			continue
 		}
 		if e.ReceivedAt != nil && e.Delivery > 1 && !e.ReceivedAt.Before(*p.Fault) && (p.Redelivery == nil || e.ReceivedAt.Before(*p.Redelivery)) {
 			p.Redelivery = e.ReceivedAt
 		}
-		if (e.Point == "F12-after" || e.Point == "model-commit" || e.Point == "F07") && (p.Progress == nil || e.At.Before(*p.Progress)) {
+		if (e.Point == "F12-after" || e.Point == "model-commit" || e.Point == "F07" || e.Point == "direct-end") && (p.Progress == nil || e.At.Before(*p.Progress)) {
 			p.Progress = observed(e.At)
 		}
-		if e.Point == "F07" && e.Lease.Ref.UUID == t.finalTurn && p.Completed != nil && e.At.Before(*p.Completed) {
+		if (e.Point == "F07" || e.Point == "direct-end") && e.Lease.Ref.UUID == t.finalTurn && p.Completed != nil && e.At.Before(*p.Completed) {
 			p.Completed = observed(e.At)
 		}
 	}
@@ -99,8 +97,34 @@ func (t *trial) summary() *phases {
 	return p
 }
 
+func (p *phases) observeOwner(e probe.Event, owners map[string]probe.Event) {
+	if e.Point != "claim" {
+		return
+	}
+	switch e.Route {
+	case "direct":
+		p.DirectClaims++
+	case "global":
+		p.GlobalClaims++
+	}
+	if e.ResumeKind == db.HarnessTurnRecovery {
+		p.RecoveryClaims++
+		if p.Fault != nil && e.ReceivedAt != nil && !e.ReceivedAt.Before(*p.Fault) && p.RecoveryReceived == nil {
+			p.RecoveryReceived = e.ReceivedAt
+		}
+	}
+	if p.Fault != nil {
+		key := e.Lease.Ref.UUID
+		if e.At.Before(*p.Fault) {
+			owners[key] = e
+		} else if prior, ok := owners[key]; ok && p.Takeover == nil && isTakeover(prior, e) {
+			p.Takeover = observed(e.At)
+		}
+	}
+}
+
 func isTakeover(prior, current probe.Event) bool {
-	return current.Lease.Ref == prior.Lease.Ref && prior.Lease.Epoch > 0 && current.Lease.Epoch > prior.Lease.Epoch && prior.PID != current.PID && current.Delivery > prior.Delivery
+	return current.Lease.Ref == prior.Lease.Ref && prior.Lease.Epoch > 0 && current.Lease.Epoch > prior.Lease.Epoch && prior.PID != current.PID && nextDelivery(prior, current)
 }
 
 func (p *phases) validTakeover() bool {
@@ -108,7 +132,11 @@ func (p *phases) validTakeover() bool {
 		return false
 	}
 	var prev *time.Time
-	for _, at := range []*time.Time{p.Fault, p.Redelivery, p.Takeover, p.Progress, p.Completed} {
+	received := p.Redelivery
+	if received == nil {
+		received = p.RecoveryReceived
+	}
+	for _, at := range []*time.Time{p.Fault, received, p.Takeover, p.Progress, p.Completed} {
 		if at == nil || prev != nil && at.Before(*prev) {
 			return false
 		}
@@ -133,9 +161,9 @@ func (s *suite) phaseReport() string {
 		}
 		if out.Len() == 0 {
 			fmt.Fprintf(&out, "\n\n### Recovery stages · %s · recovery only %t\n\nMilliseconds after confirmed fault. Missing observations use —.\n\n", s.Strategy, s.RecoveryOnly)
-			out.WriteString("| Case | Redelivery | Takeover | Progress | Completed | Claims | Failures | Shortened retries |\n|---|---:|---:|---:|---:|---:|---|---:|\n")
+			out.WriteString("| Case | Direct claims | Global claims | Recovery claims | Recovery received | Redelivery | Takeover | Progress | Completed | Claims | Failures | Shortened retries |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|\n")
 		}
-		fmt.Fprintf(&out, "| %s | %s | %s | %s | %s | %d | %v | %d |\n", r.Fault, p.offset(p.Redelivery), p.offset(p.Takeover), p.offset(p.Progress), p.offset(p.Completed), p.Attempts, p.failureCounts(), p.TailApplied)
+		fmt.Fprintf(&out, "| %s | %d | %d | %d | %s | %s | %s | %s | %s | %d | %v | %d |\n", r.Fault, p.DirectClaims, p.GlobalClaims, p.RecoveryClaims, p.offset(p.RecoveryReceived), p.offset(p.Redelivery), p.offset(p.Takeover), p.offset(p.Progress), p.offset(p.Completed), p.Attempts, p.failureCounts(), p.TailApplied)
 	}
 	s.writeShutdown(&out)
 	if out.Len() > 0 && s.ConvergedAt != nil {

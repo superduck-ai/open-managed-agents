@@ -295,8 +295,13 @@ func (h *Handler) wakeCloudHarnessInitialEvents(session db.Session) {
 	if session.ExecutionRuntime != sessioncontract.CloudHarnessRuntime || h.codeSessions == nil {
 		return
 	}
-	h.codeSessions.TriggerHarnessWake()
-	h.codeSessions.TriggerHarnessTurnDispatch()
+	scope := db.HarnessTurnRef{
+		OrganizationUUID: session.OrganizationUUID,
+		WorkspaceUUID:    session.WorkspaceUUID,
+		SessionUUID:      session.UUID,
+	}
+	h.codeSessions.TriggerHarnessSessionWake(scope)
+	h.codeSessions.TriggerHarnessSessionTurnDispatch(scope)
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
@@ -493,8 +498,13 @@ func (h *Handler) updateSession(r *http.Request, principal auth.Principal, sessi
 	stored.Payload = event.Payload
 	h.publishSessionEvents(ctx, []db.SessionEvent{stored})
 	if updated.ExecutionRuntime == sessioncontract.CloudHarnessRuntime && len(body.Budget) > 0 && updated.BudgetReachedAt == nil {
-		h.codeSessions.TriggerHarnessWake()
-		h.codeSessions.TriggerHarnessTurnDispatch()
+		scope := db.HarnessTurnRef{
+			OrganizationUUID: updated.OrganizationUUID,
+			WorkspaceUUID:    updated.WorkspaceUUID,
+			SessionUUID:      updated.UUID,
+		}
+		h.codeSessions.TriggerHarnessSessionWake(scope)
+		h.codeSessions.TriggerHarnessSessionTurnDispatch(scope)
 	}
 	h.enqueuePrincipalWebhook(ctx, principal, stored.EventType, updated.ExternalID, nil, updated.UpdatedAt)
 	return updated, nil

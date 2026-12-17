@@ -46,11 +46,11 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	thread := primary
 	if isThread && source.StatusThreadID != "" && source.StatusThreadID != primary.ExternalID {
-		row, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, source.StatusThreadID)
+		row, err := NewSessionThreadMapper(executor).FindEventThread(ctx, session.WorkspaceUUID, session.UUID, source.StatusThreadID)
 		if err != nil {
 			return nil, mapNoRows(err)
 		}
-		thread = row.thread()
+		thread = row.thread(session)
 	}
 	if thread.Status == "terminated" && isThread {
 		return nil, nil
@@ -312,23 +312,41 @@ func newSessionStatusEvent(source SessionEvent, eventType string, thread Session
 	}, nil
 }
 
-func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, event SessionEvent) (bool, error) {
-	if event.threadStatusMirror {
-		return true, nil
+type eventThreadChecks struct {
+	primaryStatus string
+	usageIdle     *bool
+}
+
+func historyThreadChecks(index int, runtime, primaryStatus string) eventThreadChecks {
+	if index == 0 && runtime == sessioncontract.CloudHarnessRuntime {
+		return eventThreadChecks{primaryStatus: primaryStatus}
 	}
-	if event.EventType == "session.deleted" {
+	return eventThreadChecks{}
+}
+
+func sessionThreadsIdle(ctx context.Context, executor yourbatis.Executor, session Session) (bool, error) {
+	active, err := NewSessionThreadMapper(executor).HasActiveThread(ctx, session.WorkspaceUUID, session.UUID)
+	if err != nil {
+		return false, err
+	}
+	return !active, nil
+}
+
+func (checks *eventThreadChecks) shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, event SessionEvent) (bool, error) {
+	prior := *checks
+	*checks = eventThreadChecks{}
+	if event.threadStatusMirror || event.EventType == "session.deleted" {
 		return true, nil
 	}
 	if event.EventType == "session.usage" {
-		// Usage closes a turn: skip repeated idle reports and idles while another thread still runs.
 		if session.Status == "idle" {
 			return false, nil
 		}
-		threads, err := NewSessionThreadMapper(executor).List(ctx, session.WorkspaceUUID, session.ExternalID)
-		if err != nil {
-			return false, err
+		idle, err := sessionThreadsIdle(ctx, executor, session)
+		if err == nil && session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
+			checks.usageIdle = &idle
 		}
-		return !slices.ContainsFunc(threads, func(t sessionThreadRow) bool { return t.Status == "running" || t.Status == "rescheduling" }), nil
+		return idle, err
 	}
 	status, isThread := maevents.ThreadStatus(event.EventType)
 	current, threadID := session.Status, ""
@@ -337,11 +355,14 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 		if threadID == "" {
 			threadID = primary.ExternalID
 		}
-		row, err := NewSessionThreadMapper(executor).FindByExternalID(ctx, session.WorkspaceUUID, session.ExternalID, threadID)
-		if err != nil {
-			return false, mapNoRows(err)
+		current = prior.primaryStatus
+		if current == "" || threadID != primary.ExternalID {
+			row, err := NewSessionThreadMapper(executor).FindEventThread(ctx, session.WorkspaceUUID, session.UUID, threadID)
+			if err != nil {
+				return false, mapNoRows(err)
+			}
+			current = row.Status
 		}
-		current = row.Status
 	} else {
 		var isStatus bool
 		status, isStatus = maevents.SessionStatus(event.EventType)
@@ -349,11 +370,12 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 			return true, nil
 		}
 		if status == "idle" {
-			threads, err := NewSessionThreadMapper(executor).List(ctx, session.WorkspaceUUID, session.ExternalID)
-			if err != nil {
-				return false, err
-			}
-			if slices.ContainsFunc(threads, func(t sessionThreadRow) bool { return t.Status == "running" || t.Status == "rescheduling" }) {
+			if prior.usageIdle == nil {
+				idle, err := sessionThreadsIdle(ctx, executor, session)
+				if err != nil || !idle {
+					return false, err
+				}
+			} else if !*prior.usageIdle {
 				return false, nil
 			}
 		}
@@ -364,6 +386,10 @@ func shouldWriteSessionStatus(ctx context.Context, executor yourbatis.Executor, 
 	if status != "idle" {
 		return false, nil
 	}
+	return idleReasonChanged(ctx, executor, session, threadID, event)
+}
+
+func idleReasonChanged(ctx context.Context, executor yourbatis.Executor, session Session, threadID string, event SessionEvent) (bool, error) {
 	previous, found, err := NewSessionEventMapper(executor).FindLatestStatus(ctx, session.WorkspaceUUID, session.ExternalID, threadID)
 	if err != nil {
 		return false, err

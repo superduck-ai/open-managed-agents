@@ -55,6 +55,13 @@ func (c Command) valid(model string) bool {
 		return len(c.Args) == 0 && slices.Contains(ops, c.Op)
 	}
 	switch model {
+	case "stickyDispatch":
+		switch c.Op {
+		case "init", "accepted", "lostReply", "dropDirect", "due", "publish", "expire", "sweep", "lateWith", "commit":
+			return len(c.Args) == 0
+		case "claim", "markWith":
+			return c.hasArgument("1", "2")
+		}
 	case "harness":
 		switch c.Op {
 		case "init", "move", "expire", "redeliver", "delayedNak", "wake", "ack":

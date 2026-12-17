@@ -61,6 +61,28 @@
           <foreach collection="externalIDs" item="externalID" open="(" separator="," close=")">#{externalID}</foreach>
     </select>
 
+    <sql id="eventScope">
+        workspace_uuid = #{workspaceUUID} AND session_uuid = #{sessionUUID} AND deleted_at IS NULL
+    </sql>
+
+    <select id="FindEventPrimary" resultType="sessionEventThreadRow">
+        SELECT uuid, external_id, status, agent_snapshot FROM session_threads
+        WHERE <include refid="eventScope"/> AND parent_thread_uuid IS NULL
+        ORDER BY created_at ASC, uuid ASC LIMIT 1
+    </select>
+
+    <select id="FindEventThread" resultType="sessionEventThreadRow">
+        SELECT uuid, external_id, status, agent_snapshot FROM session_threads
+        WHERE <include refid="eventScope"/> AND external_id = #{threadExternalID}
+    </select>
+
+    <select id="HasActiveThread" result="scalar">
+        SELECT EXISTS (
+            SELECT 1 FROM session_threads
+            WHERE <include refid="eventScope"/> AND status IN ('running', 'rescheduling')
+        ) AS active
+    </select>
+
     <select id="FindPrimaryIdentity" result="optional" resultType="primaryThreadIdentity">
         SELECT uuid, external_id FROM session_threads
         WHERE workspace_uuid = #{workspaceUUID}

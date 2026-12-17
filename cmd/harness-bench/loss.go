@@ -38,6 +38,10 @@ type lossRun struct {
 
 func (t *trial) dropReply(point string) bool {
 	switch point {
+	case "direct-slot":
+		return t.Fault == acceptedLost
+	case "direct-held":
+		return t.Fault == acceptedStale
 	case "ledger-facts":
 		return forceClose(t.Fault)
 	case "rollback-arm":
@@ -114,6 +118,11 @@ func (b *bench) runLoss(ctx context.Context, s *suite) error {
 		session, err := b.session(ctx, b.agent, "")
 		if err != nil {
 			return err
+		}
+		if s.directSettlement() {
+			if err = b.pinCacheOwner(ctx, t, session.UUID, "w1"); err != nil {
+				return err
+			}
 		}
 		b.sim.active.Store(session.UUID, t)
 		b.sim.active.Store(t.ID, t)

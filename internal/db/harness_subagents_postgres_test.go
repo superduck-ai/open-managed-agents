@@ -349,6 +349,9 @@ func claimHarnessSubagentTaskWithInput(t *testing.T, store *DB, ref HarnessTurnR
 	if err != nil || task.Kind != kind {
 		t.Fatalf("current task = %+v, want %s: %v", task, kind, err)
 	}
+	if task.InputUUID != "" {
+		inputUUID = task.InputUUID
+	}
 	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: inputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, uuid.NewString(), time.Now().Add(time.Minute))
 	if err != nil || claim.State != "running" {
 		t.Fatalf("claim task %s: %+v, %v", task.UUID, claim, err)

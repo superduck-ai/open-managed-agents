@@ -32,7 +32,7 @@ type harnessToolSpanInput struct {
 	ExportCustomer   bool
 }
 
-func (s *Service) primaryThreadExternalID(ctx context.Context, workspaceUUID, sessionUUID, sessionExternalID string) string {
+func (s *Service) HarnessPrimaryThreadID(ctx context.Context, workspaceUUID, sessionUUID, sessionExternalID string) string {
 	if s == nil || s.db == nil || sessionUUID == "" || workspaceUUID == "" || sessionExternalID == "" {
 		return ""
 	}
@@ -63,7 +63,7 @@ func (s *Service) emitHarnessInterruptedTurnSpans(ctx context.Context, turns []d
 		}
 		start := spanTimeFromMillis(turn.TraceAnchor.TurnStartedAt, turn.TraceAnchor.SegmentStartedAt, end)
 		customerStart := spanTimeFromMillis(turn.TraceAnchor.SegmentStartedAt, 0, start)
-		primary := s.primaryThreadExternalID(ctx, turn.WorkspaceUUID, turn.SessionExternalID, turn.SessionExternalID)
+		primary := s.HarnessPrimaryThreadID(ctx, turn.WorkspaceUUID, turn.SessionExternalID, turn.SessionExternalID)
 		threadID := primary
 		segmentID := turn.CodeSessionExternalID
 		var subagentIDs []string
@@ -144,7 +144,7 @@ func (h *Handler) emitHarnessToolSpan(ctx context.Context, input harnessToolSpan
 	}
 	var primary string
 	if h.service != nil {
-		primary = h.service.primaryThreadExternalID(ctx, input.Code.WorkspaceUUID, input.Code.SessionUUID, input.Code.SessionExternalID)
+		primary = h.service.HarnessPrimaryThreadID(ctx, input.Code.WorkspaceUUID, input.Code.SessionUUID, input.Code.SessionExternalID)
 	}
 	scope := agentspans.Scope{
 		OrganizationUUID: input.Code.OrganizationUUID,

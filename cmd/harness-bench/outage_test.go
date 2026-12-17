@@ -34,7 +34,7 @@ func TestOutageWindow(t *testing.T) {
 		rows := makeRows()
 		rows[4].Failure = failure
 		stats := outageStats{Rate: 1, Samples: 1}
-		if stats.evaluate(p, rows) == nil {
+		if stats.evaluate(p, rows, "pg-restart") == nil {
 			t.Fatal(failure)
 		}
 	}
@@ -45,7 +45,7 @@ func TestOutageWindow(t *testing.T) {
 		rows[i].Completed = p.Restored.Add(time.Second)
 	}
 	stats := outageStats{Rate: 1, Samples: 1}
-	if err := stats.evaluate(p, rows); err != nil || stats.During != 6 || stats.DuringOK != 0 || stats.DuringCompleted != 0 || stats.FirstOK != outageSeconds-7 || stats.Verified != outageSeconds || stats.RecoveryMS != 1000 || stats.PendingPeak != 8 || stats.P99MS != 8000 {
+	if err := stats.evaluate(p, rows, "pg-restart"); err != nil || stats.During != 6 || stats.DuringOK != 0 || stats.DuringCompleted != 0 || stats.FirstOK != outageSeconds-7 || stats.Verified != outageSeconds || stats.RecoveryMS != 1000 || stats.PendingPeak != 8 || stats.P99MS != 8000 {
 		t.Fatal(stats, err)
 	}
 }

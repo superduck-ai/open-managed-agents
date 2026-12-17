@@ -1,0 +1,72 @@
+{
+  "entries": [
+    {
+      "profile": "quick",
+      "mode": "steady",
+      "lane": "mixed",
+      "max_over_slot": 0,
+      "max_over_resume_cap": 0,
+      "min_turn_at_cap": 1,
+      "min_utilization": 70.0,
+      "max_turn_zero_windows": 0,
+      "max_turn_global_wait_p99_ms": 50.0,
+      "max_short_zero_windows": 0,
+      "max_short_global_wait_p99_ms": 1000.0,
+      "min_short_direct_hits": 1000,
+      "min_recovery_completed": 50,
+      "max_repeat_interruptions": -1,
+      "max_resume_after_cancel_p99_ms": 0.0
+    },
+    {
+      "profile": "quick",
+      "mode": "roll",
+      "lane": "mixed",
+      "max_over_slot": 0,
+      "max_over_resume_cap": 0,
+      "min_turn_at_cap": 1,
+      "min_utilization": 65.0,
+      "max_turn_zero_windows": 0,
+      "max_turn_global_wait_p99_ms": 50.0,
+      "max_short_zero_windows": 0,
+      "max_short_global_wait_p99_ms": 1200.0,
+      "min_short_direct_hits": 1000,
+      "min_recovery_completed": 50,
+      "max_repeat_interruptions": 0,
+      "max_resume_after_cancel_p99_ms": 250.0
+    },
+    {
+      "profile": "full",
+      "mode": "steady",
+      "lane": "mixed",
+      "max_over_slot": 0,
+      "max_over_resume_cap": 0,
+      "min_turn_at_cap": 100,
+      "min_utilization": 75.0,
+      "max_turn_zero_windows": 0,
+      "max_turn_global_wait_p99_ms": 50.0,
+      "max_short_zero_windows": 0,
+      "max_short_global_wait_p99_ms": 1500.0,
+      "min_short_direct_hits": 2000,
+      "min_recovery_completed": 50,
+      "max_repeat_interruptions": -1,
+      "max_resume_after_cancel_p99_ms": 0.0
+    },
+    {
+      "profile": "full",
+      "mode": "roll",
+      "lane": "mixed",
+      "max_over_slot": 0,
+      "max_over_resume_cap": 0,
+      "min_turn_at_cap": 100,
+      "min_utilization": 70.0,
+      "max_turn_zero_windows": 0,
+      "max_turn_global_wait_p99_ms": 50.0,
+      "max_short_zero_windows": 0,
+      "max_short_global_wait_p99_ms": 1500.0,
+      "min_short_direct_hits": 2000,
+      "min_recovery_completed": 25,
+      "max_repeat_interruptions": 12,
+      "max_resume_after_cancel_p99_ms": 250.0
+    }
+  ]
+}

@@ -14,7 +14,7 @@ func TestShutdownTraceFiltersStages(t *testing.T) {
 	start := time.Now()
 	exit := start.Add(5 * time.Second)
 	claim := start.Add(30 * time.Millisecond)
-	read := func() (*shutdownTrace, error) { return readShutdown(dir, 1, 2, 0, start, exit, claim) }
+	read := func() (*shutdownTrace, error) { return readShutdown(dir, 1, 2, start, exit, claim) }
 	write := func(pid int, events ...probe.Stage) {
 		t.Helper()
 		f, err := os.Create(probe.StagePath(dir, pid))
@@ -32,35 +32,41 @@ func TestShutdownTraceFiltersStages(t *testing.T) {
 		t.Fatal("accepted missing files")
 	}
 	var owner []probe.Stage
-	for _, name := range []string{"kv_delete_start", "kv_deleted", "watch_stop_start", "watch_stop_end", "pollers_wait", "pollers_done", "deliveries_done", "serve_done", "connection_closing", "connection_closed", "database_closed"} {
-		owner = append(owner, probe.Stage{At: start.Add(time.Millisecond), Name: name, Shard: -1})
+	for _, name := range []string{"draining", "unsubscribed", "pollers_wait", "pollers_done", "deliveries_done", "serve_done", "connection_closing", "connection_closed", "database_closed"} {
+		owner = append(owner, probe.Stage{At: start.Add(time.Millisecond), Name: name})
 	}
 	write(1, owner...)
-	wrong := probe.Stage{At: start, Name: "shard_start", Shard: 1}
-	late := probe.Stage{At: exit, Name: "shard_start", Shard: 0}
+	wrong := probe.Stage{At: start, Name: "other"}
+	late := probe.Stage{At: exit, Name: "consumers_started"}
 	write(2, wrong, late)
 	if _, err := read(); err == nil {
-		t.Fatal("accepted unrelated shard starts")
+		t.Fatal("accepted unrelated poller starts")
 	}
-	right := probe.Stage{At: start.Add(2 * time.Millisecond), Name: "shard_start", Shard: 0}
-	stale := probe.Stage{At: start.Add(-time.Second), Name: "shard_start", Shard: 0}
+	right := probe.Stage{At: start.Add(2 * time.Millisecond), Name: "consumers_started"}
+	stale := probe.Stage{At: start.Add(-time.Second), Name: "consumers_started"}
+	write(1, append(owner, stale)...)
+	same, err := readShutdown(dir, 1, 1, start, exit, start.Add(-time.Millisecond))
+	if err != nil || !same.Stages["consumers_started"].Equal(stale.At) {
+		t.Fatal(same, err)
+	}
 	write(2, right, stale, wrong, late)
 	tr, err := read()
-	if err != nil || !tr.Stages["shard_start"].Equal(right.At) {
+	if err != nil || !tr.Stages["consumers_started"].Equal(right.At) {
 		t.Fatal(tr, err)
 	}
 }
 
 func TestShutdownOrder(t *testing.T) {
+	tr := shutdownTrace{Stages: map[string]time.Time{}}
 	start := time.Now()
-	later := start.Add(time.Second)
-	tr := shutdownTrace{Stages: map[string]time.Time{"watch_stop_start": start, "watch_stop_end": later, "kv_delete_start": later, "kv_deleted": later}}
-	if tr.ordered("production") || !tr.ordered("watch-first") {
+	for i, key := range []string{"draining", "unsubscribed", "pollers_wait", "pollers_done", "deliveries_done", "serve_done", "exit"} {
+		tr.Stages[key] = start.Add(time.Duration(i) * time.Millisecond)
+	}
+	if !tr.ordered() {
 		t.Fatal(tr)
 	}
-	tr.Stages["kv_delete_start"] = start
-	tr.Stages["kv_deleted"] = start
-	if tr.ordered("watch-first") || !tr.ordered("production") {
+	tr.Stages["unsubscribed"] = start.Add(time.Second)
+	if tr.ordered() {
 		t.Fatal(tr)
 	}
 }

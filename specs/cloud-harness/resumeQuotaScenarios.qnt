@@ -1,7 +1,15 @@
 module resumeQuotaScenarios {
   import resumeQuota.* from "./resumeQuota"
+  run split64Test = mixed64.then(globalReserve).then(directWith(false,true))
+    .expect(not(safe) and quotaUsed == 52)
+  run mixed64Test = mixed64.then(globalReserve).then(turn).then(globalStart)
+    .expect(active == 64 and s.turns == 13 and resumes == 51 and safe)
+  run cancel64Test = mixed64.then(globalReserve).then(cancelWait).then(directResume).then(turn)
+    .expect(active == 64 and quotaUsed == capacity(64) and safe)
   run smallLimitTest = start(4).then(directResume).then(directResume).then(directResume)
-    .then(globalReserve).then(globalStart).expect(safe and not(strictReserve) and active == 4)
+    .expect(safe and strictReserve and quotaUsed == capacity(4)).then(turn).expect(active == 4 and safe)
+  run smallSplitTest = start(4).then(globalReserve).then(globalStart).then(directResume)
+    .then(directResume).then(directWith(false,true)).expect(not(safe))
   run splitQuotaTest = start(5).then(globalReserve).then(globalStart).then(directResume)
     .then(directResume).then(directResume).then(directWith(false,true)).expect(not(safe))
   run lateAdmissionTest = start(5).then(drain).then(directWith(true,false)).expect(not(safe))

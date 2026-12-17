@@ -22,6 +22,7 @@ import (
 )
 
 type bench struct {
+	redisURL       string
 	sandboxService *codesessions.Service
 	resumeLoad     func()
 	*stack
@@ -34,11 +35,14 @@ type bench struct {
 	ackWait time.Duration
 	tools   map[string]string
 	vault   string
-	kv      jetstream.KeyValue
 }
 
 func (s *stack) applySuite(suite *suite) {
-	s.withPeer = suite.Profile == sseProfile
+	s.stormSlots = suite.Profile == stormProfile
+	s.stormLoad = suite.Profile == stormLoadProfile || suite.Profile == localityProfile
+	s.stormPressureMode = suite.StormPressure
+	s.accepted = suite.Profile == acceptedProfile
+	s.withPeer = suite.Profile == sseProfile || suite.Profile == apiFailoverProfile
 	s.strategy = suite.Strategy
 	s.compaction = suite.Profile == "compaction" || suite.chainProfile()
 	s.sandboxLoss = suite.Profile == "sandbox-loss" || suite.Profile == "sandbox-cancel" || suite.Profile == "sandbox-batch" || s.compaction
@@ -49,7 +53,9 @@ func (s *stack) applySuite(suite *suite) {
 	s.settlement = suite.Profile == settlementProfile || s.ledger
 	s.responseLoss = suite.Profile == "response-loss" || s.webhook || s.settlement
 	s.loadedInfra = suite.Profile == "infra-load"
-	if suite.Profile == "infra" || suite.Profile == "infra-load" {
+	s.netChaos = suite.Profile == netChaosProfile
+	s.oomMode = suite.Profile == oomProfile
+	if suite.Profile == "infra" || suite.Profile == "infra-load" || suite.Profile == netChaosProfile || redisFault(suite.Strategy) || suite.Strategy == stickyStall || wireExperiment(suite.Strategy) {
 		s.services = map[string]*partitionLink{}
 	}
 	if suite.Profile == "partition" {
@@ -58,13 +64,22 @@ func (s *stack) applySuite(suite *suite) {
 	if len(suite.Tasks) > 0 && claimWindowCase(suite.Tasks[0].Fault) {
 		s.pauseClaim = suite.Tasks[0].Fault
 	}
-	s.traceShutdown = suite.Profile == "crash" || slices.ContainsFunc(suite.Tasks, func(p plan) bool { return p.Fault == "graceful" || p.Fault == "rolling" })
+	s.traceShutdown = suite.Profile == "crash" || slices.ContainsFunc(suite.Tasks, func(p plan) bool { return drainCase(p.Fault) || p.Fault == "rolling" })
 	s.recoveryOnly = suite.RecoveryOnly
+}
+
+func (s *suite) newSimulator(dir string) *simulator {
+	sim := &simulator{strategy: s.Strategy, log: &ledger{dir: dir}}
+	if s.Profile == "crash" {
+		sim.inputReady = make(chan chan struct{})
+		sim.holdCommit = make(chan string)
+	}
+	return sim
 }
 
 func execute(ctx context.Context, s *stack, suite *suite) error {
 	dir := filepath.Dir(s.dir)
-	sim := &simulator{log: &ledger{dir: dir}}
+	sim := suite.newSimulator(dir)
 	server := httptest.NewServer(sim)
 	defer server.Close()
 	s.endpoint = server.URL
@@ -84,7 +99,7 @@ func execute(ctx context.Context, s *stack, suite *suite) error {
 		return err
 	}
 	defer database.Close()
-	conn, err := nats.Connect(cfg.NATS.URL)
+	conn, err := nats.Connect(cfg.NATS.URL, nats.IgnoreDiscoveredServers())
 	if err != nil {
 		return err
 	}
@@ -93,18 +108,8 @@ func execute(ctx context.Context, s *stack, suite *suite) error {
 	if err != nil {
 		return err
 	}
-	b := &bench{js: js, conn: conn, stack: s, sim: sim, api: api{base: s.url, database: database}}
-	if b.stream, err = js.Stream(ctx, "OMA_HARNESS_TURNS"); err != nil {
-		return err
-	}
-	for _, name := range []string{harnessworker.ResumesStreamName, harnessworker.ToolExecuteStreamName, harnessworker.ToolEventsStreamName} {
-		queue, e := js.Stream(ctx, name)
-		if e != nil {
-			return e
-		}
-		b.queues = append(b.queues, queue)
-	}
-	if b.kv, err = js.KeyValue(ctx, "OMA_HARNESS_WORKERS"); err != nil {
+	b := &bench{redisURL: cfg.Redis.URL, js: js, conn: conn, stack: s, sim: sim, api: api{base: s.url, database: database}}
+	if err = b.bindStreams(ctx, js); err != nil {
 		return err
 	}
 	if err = b.ready(ctx); err != nil {
@@ -129,7 +134,7 @@ func execute(ctx context.Context, s *stack, suite *suite) error {
 		}
 	}
 	suite.MCPPreflight = needsTools(suite)
-	observe := s.services != nil || suite.Profile == "partition" || suite.Profile == "crash" || suite.Profile == "soak" || slices.ContainsFunc(suite.Tasks, func(p plan) bool { return slices.Contains(v3Cases, p.Fault) })
+	observe := shouldObserveSuite(suite, s)
 	if observe {
 		if err = b.sample(ctx, suite, "start"); err != nil {
 			return err
@@ -155,6 +160,25 @@ func execute(ctx context.Context, s *stack, suite *suite) error {
 	return errors.Join(err, sim.log.err)
 }
 
+func (b *bench) bindStreams(ctx context.Context, js jetstream.JetStream) error {
+	var err error
+	if b.stream, err = js.Stream(ctx, "OMA_HARNESS_TURNS"); err != nil {
+		return err
+	}
+	for _, name := range []string{harnessworker.ResumesStreamName, harnessworker.ToolExecuteStreamName, harnessworker.ToolEventsStreamName} {
+		queue, e := js.Stream(ctx, name)
+		if e != nil {
+			return e
+		}
+		b.queues = append(b.queues, queue)
+	}
+	return nil
+}
+
+func shouldObserveSuite(suite *suite, s *stack) bool {
+	return suite.stormProfileEnabled() || s.services != nil || suite.Profile == "partition" || suite.Profile == "crash" || suite.Profile == "soak" || suite.Profile == apiFailoverProfile || suite.Profile == oomProfile || suite.Profile == netChaosProfile || slices.ContainsFunc(suite.Tasks, func(p plan) bool { return slices.Contains(v3Cases, p.Fault) })
+}
+
 func (b *bench) ready(ctx context.Context) error {
 	return poll(ctx, 20*time.Second, func() (bool, error) {
 		for _, p := range b.children {
@@ -164,17 +188,9 @@ func (b *bench) ready(ctx context.Context) error {
 			default:
 			}
 		}
-		keys, err := b.kv.Keys(ctx)
-		return len(keys) == 3, ignoreEmpty(err)
+		return b.workersReady(3), nil
 	})
 }
-func ignoreEmpty(err error) error {
-	if errors.Is(err, jetstream.ErrNoKeysFound) {
-		return nil
-	}
-	return err
-}
-
 func (b *bench) record(ctx context.Context, dir string, s *suite) error {
 	info, err := b.stream.Info(ctx)
 	if err != nil {
@@ -210,6 +226,15 @@ func (b *bench) record(ctx context.Context, dir string, s *suite) error {
 }
 
 func (b *bench) runCases(ctx context.Context, s *suite) error {
+	if s.Profile == localityProfile {
+		return b.runLocality(ctx, s)
+	}
+	if s.stormProfileEnabled() {
+		return b.runStorm(ctx, s)
+	}
+	if b.accepted {
+		return b.runAccepted(ctx, s)
+	}
 	if s.Profile == hookProfile {
 		return b.runHooks(ctx, s)
 	}
@@ -240,6 +265,15 @@ func (b *bench) runCases(ctx context.Context, s *suite) error {
 	var err error
 	if s.Profile == "infra-load" {
 		return b.runOutages(ctx, s)
+	}
+	if s.Profile == apiFailoverProfile {
+		return b.runAPIFailover(ctx, s)
+	}
+	if s.Profile == oomProfile {
+		return b.runOOM(ctx, s)
+	}
+	if s.Profile == netChaosProfile {
+		return b.runNetChaos(ctx, s)
 	}
 	if s.Rate > 0 {
 		err = b.runLoaded(ctx, s)
@@ -298,6 +332,11 @@ func (b *bench) batch(ctx context.Context, s *suite, plans []plan) error {
 	return errors.Join(errs...)
 }
 
+func (p plan) usesV2Runner() bool {
+	return p.isSandbox() || p.compactCase() ||
+		isInfra(p.Fault) || slices.Contains(partitionCases, p.Fault) || slices.Contains(crashCases, p.Fault) || claimWindowCase(p.Fault) || drainCase(p.Fault) || slices.Contains(v3Cases, p.Fault) || slices.Contains(v2Cases, p.Fault) || isTool(p.Fault)
+}
+
 func (b *bench) runOne(ctx context.Context, p plan) (r outcome, err error) {
 	t := newTrial(p)
 	ctx, cancel := context.WithTimeout(ctx, 210*time.Second)
@@ -319,10 +358,7 @@ func (b *bench) runOne(ctx context.Context, p plan) (r outcome, err error) {
 			r.Failure = err.Error()
 		}
 	}()
-	if p.isSandbox() || p.compactCase() {
-		return b.runV2(ctx, t)
-	}
-	if isInfra(p.Fault) || slices.Contains(partitionCases, p.Fault) || slices.Contains(crashCases, p.Fault) || claimWindowCase(p.Fault) || p.Fault == "graceful" || slices.Contains(v3Cases, p.Fault) || slices.Contains(v2Cases, p.Fault) || isTool(p.Fault) {
+	if p.usesV2Runner() {
 		return b.runV2(ctx, t)
 	}
 	session, err := b.session(ctx, b.agent, "")
@@ -338,6 +374,11 @@ func (b *bench) runOne(ctx context.Context, p plan) (r outcome, err error) {
 	if p.Fault == "F05" {
 		preview, err = b.preview(ctx, path, t.Expected[0][:7])
 		if err != nil {
+			return r, err
+		}
+	}
+	if p.CrashLoad {
+		if err = b.sim.beforeInput(ctx); err != nil {
 			return r, err
 		}
 	}
@@ -378,7 +419,12 @@ func (b *bench) runOne(ctx context.Context, p plan) (r outcome, err error) {
 	err = b.verify(ctx, t, session, ids)
 	if err == nil && p.Traffic {
 		r.VerifiedAt = time.Now()
-		r.Handoffs, err = t.awaitTrafficEvidence(ctx)
+		if p.CrashLoad {
+			r.Handoffs, err = t.awaitCrashCommit(ctx, b.sim)
+			r.Writer = t.writer
+		} else {
+			r.Handoffs, err = t.awaitTrafficEvidence(ctx)
+		}
 	}
 	if r.Hit {
 		r.RecoveryMS = time.Since(at).Milliseconds()
@@ -394,7 +440,7 @@ func (b *bench) verify(ctx context.Context, t *trial, session db.Session, ids []
 	}
 	ref := db.HarnessTurnRef{UUID: last.UUID, OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID, ThreadUUID: session.UUID}
 	limit := 30 * time.Second
-	if t.CrashLoad || b.toolLoss || t.Fault == "F10" || slices.Contains(v3Cases, t.Fault) {
+	if t.CrashLoad || b.toolLoss || t.Fault == "F10" || t.Fault == apiFailoverProfile || t.Fault == oomProfile || t.Fault == oomVictimFault || t.Fault == oomSpikeFault || t.Fault == netChaosProfile || t.Fault == netChaosHalfOpenFault || slices.Contains(v3Cases, t.Fault) {
 		limit = 180 * time.Second
 	}
 	if err := poll(ctx, limit, func() (bool, error) {
@@ -409,7 +455,7 @@ func (b *bench) verify(ctx context.Context, t *trial, session db.Session, ids []
 	}); err != nil {
 		return err
 	}
-	state, err := b.database.HarnessTurnState(ctx, ref)
+	state, epoch, err := b.database.HarnessTurnStateAndEpoch(ctx, ref)
 	if err != nil || state != t.expectedTurn() {
 		events, _ := b.call(ctx, path+"/events?order=asc&limit=100", "", nil)
 		b.sim.log.add("observations", t.ID, events.Data)
@@ -417,6 +463,7 @@ func (b *bench) verify(ctx context.Context, t *trial, session db.Session, ids []
 	}
 	t.completed = time.Now()
 	t.finalTurn = ref.UUID
+	t.finalEpoch = epoch
 	thread, ok, err := b.database.GetPrimarySessionThreadExternalID(ctx, b.workspace, session.ExternalID)
 	if err != nil || !ok {
 		return errors.Join(err, errors.New("missing primary thread"))

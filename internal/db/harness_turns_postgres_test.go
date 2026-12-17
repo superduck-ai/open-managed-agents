@@ -74,7 +74,7 @@ func TestHarnessTurnQueueDispatchGateAndTerminalCleanupPostgres(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if subPending, err := store.ListDispatchableHarnessTurns(ctx, 64); err != nil || len(subPending) != 1 || subPending[0].Ref != subRef {
+	if subPending, err := store.ListSessionDispatchableHarnessTurns(ctx, first, 64); err != nil || len(subPending) != 1 || subPending[0].Ref != subRef {
 		t.Fatalf("child thread turn should be independently dispatchable: %+v, %v", subPending, err)
 	}
 	if err := NewHarnessTurnMapper(store.mapperDB).Delete(ctx, subRef); err != nil {
@@ -109,10 +109,15 @@ func TestHarnessTurnQueueDispatchGateAndTerminalCleanupPostgres(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	var revoked bool
+	if err := database.QueryRowContext(ctx, `SELECT lease_token_hash IS NULL AND lease_expires_at IS NULL
+ FROM harness_thread_state WHERE session_uuid=$1 AND thread_uuid=$2`, first.SessionUUID, first.ThreadUUID).Scan(&revoked); err != nil || !revoked {
+		t.Fatalf("model lease revoked = %t, %v", revoked, err)
+	}
 	if _, found, err := store.FindHarnessTurn(ctx, first); err != nil || found {
 		t.Fatalf("completed turn was not removed from harness_turns: %t, %v", found, err)
 	}
-	nextPending, err := store.ListDispatchableHarnessTurns(ctx, 64)
+	nextPending, err := store.ListSessionDispatchableHarnessTurns(ctx, first, 64)
 	if err != nil || len(nextPending) != 1 || nextPending[0].Ref != second {
 		t.Fatalf("second turn did not become dispatchable after first turn completed: %+v, %v", nextPending, err)
 	}
@@ -300,5 +305,57 @@ func TestAppendSessionUserEventsSingleTxHarnessDispatchAndHandoffPostgres(t *tes
 	}
 	if !changes3.HarnessEvaluated || changes3.HarnessActive || len(changes3.DispatchableHarnessTurns) != 0 {
 		t.Fatalf("initializing code_session must report HarnessActive=false: %+v", changes3)
+	}
+}
+
+func TestHarnessThreadChecksPostgres(t *testing.T) {
+	ctx, database, store, ref := newHarnessControlInput(t)
+	primary, found, err := store.GetPrimarySessionThread(ctx, ref.WorkspaceUUID, harnessControlSessionID)
+	if err != nil || !found {
+		t.Fatal("missing primary", err)
+	}
+	childID := "sthr_active_child"
+	execClaimTest(t, ctx, database, `INSERT INTO session_threads(external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,parent_thread_uuid,agent_snapshot,status)
+ VALUES ($1,$2,$3,$4,$5,$6,'{}','rescheduling')`, childID, ref.OrganizationUUID, ref.WorkspaceUUID, ref.SessionUUID, harnessControlSessionID, primary.UUID)
+	tx, err := store.mapperDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	session, err := lockSessionForEvents(ctx, NewSessionMapper(tx), ref.WorkspaceUUID, harnessControlSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session.Status = "running"
+	checks := eventThreadChecks{primaryStatus: primary.Status}
+	child := SessionEvent{EventType: "session.thread_status_running", StatusThreadID: childID, ThreadExternalID: &childID}
+	got, write, err := checks.prepareSessionEventTx(ctx, tx, &session, primary, child, nil)
+	if err != nil || !write || got.ThreadUUID == nil || *got.ThreadUUID == primary.UUID {
+		t.Fatalf("wrong child identity or status: %+v %v", got, err)
+	}
+	setIdle := func(id string) {
+		n, err := NewSessionThreadMapper(tx).SetStatus(ctx, session.WorkspaceUUID, session.ExternalID, id, "idle")
+		if err != nil || n != 1 {
+			t.Fatal(id, n, err)
+		}
+	}
+	setIdle(primary.ExternalID)
+	for _, want := range []bool{false, true} {
+		if want {
+			setIdle(childID)
+		}
+		for _, kind := range []string{"session.usage", "session.status_idle"} {
+			write, err := checks.shouldWriteSessionStatus(ctx, tx, session, primary, SessionEvent{EventType: kind})
+			if err != nil || write != want {
+				t.Fatalf("%s with all idle=%t: write=%t err=%v", kind, want, write, err)
+			}
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := store.GetSessionThread(ctx, session.WorkspaceUUID, session.ExternalID, childID)
+	if err != nil || restored.Status != "rescheduling" {
+		t.Fatal("rollback did not restore child", restored.Status, err)
 	}
 }

@@ -8,25 +8,35 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type partitionLink struct {
-	target   string
-	listener net.Listener
-	mu       sync.Mutex
-	closed   bool
-	refused  int
-	active   map[net.Conn]net.Conn
-	wg       sync.WaitGroup
+	capture        atomic.Pointer[pgCapture]
+	controlReplies bool
+	allowChaos     bool
+	gate           atomic.Pointer[redisGate]
+	chaos          atomic.Pointer[chaosPolicy]
+	target         string
+	listener       net.Listener
+	mu             sync.Mutex
+	closed         bool
+	refused        int
+	active         map[net.Conn]net.Conn
+	wg             sync.WaitGroup
 }
 
 func openLink(target string) (*partitionLink, error) {
+	return newPartitionLink(target, false)
+}
+
+func newPartitionLink(target string, controlReplies bool) (*partitionLink, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	p := &partitionLink{target: target, listener: l, active: make(map[net.Conn]net.Conn)}
+	p := &partitionLink{controlReplies: controlReplies, target: target, listener: l, active: make(map[net.Conn]net.Conn)}
 	p.wg.Go(func() {
 		for {
 			client, err := l.Accept()
@@ -70,13 +80,30 @@ func (p *partitionLink) forward(client net.Conn, target string) {
 	}
 	p.active[client] = upstream
 	p.mu.Unlock()
+	var request io.Writer = upstream
+	var response io.Writer = client
+	if c := p.capture.Load(); c != nil {
+		stream := &pgStream{capture: c}
+		request = pgTap{upstream, stream, false}
+		response = pgTap{client, stream, true}
+	}
 	done := make(chan struct{})
+	if p.allowChaos {
+		request = chaosWriter{dst: request, link: p, conn: client, peer: upstream, reply: false, done: done}
+	}
 	go func() {
-		_, _ = io.Copy(upstream, client)
+		_, _ = io.Copy(request, client)
 		_ = upstream.Close()
 		close(done)
 	}()
-	_, _ = io.Copy(client, upstream)
+	dst := response
+	if p.controlReplies {
+		dst = replyWriter{client, p, done}
+	}
+	if p.allowChaos {
+		dst = chaosWriter{dst: dst, link: p, conn: client, peer: upstream, reply: true, done: done}
+	}
+	_, _ = io.Copy(dst, upstream)
 	_ = client.Close()
 	<-done
 }
@@ -111,6 +138,8 @@ func (p *partitionLink) heal() {
 
 func (p *partitionLink) close() {
 	_ = p.listener.Close()
+	p.clearChaos()
+	p.releaseReplies()
 	p.cut()
 	p.wg.Wait()
 }

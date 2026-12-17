@@ -15,6 +15,7 @@ const (
 	TurnsConsumerName              = "oma_harness_turns"
 	ResumesStreamName              = "OMA_HARNESS_RESUMES"
 	ResumesConsumerName            = "oma_harness_resumes"
+	ContinuationsConsumerName      = "oma_harness_continuations"
 	ToolExecuteStreamName          = "OMA_HARNESS_TOOL_EXECUTE"
 	ToolExecuteSandboxConsumerName = "oma_harness_tool_execute_sandbox"
 	ToolExecuteMCPConsumerName     = "oma_harness_tool_execute_mcp"
@@ -32,6 +33,8 @@ const (
 	turnsConsumerFilter            = turnsSubjectPrefix + "*.*"
 	resumesWildcardSubject         = resumesSubjectPrefix + ">"
 	resumesConsumerFilter          = resumesSubjectPrefix + "*.*"
+	continuationsSubjectSuffix     = ".interactive"
+	continuationsConsumerFilter    = resumesConsumerFilter + continuationsSubjectSuffix
 	toolExecuteWildcardSubject     = toolExecuteSubjectPrefix + ">"
 	toolExecuteSandboxFilter       = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolSandbox + ".>"
 	toolExecuteMCPFilter           = toolExecuteSubjectPrefix + sessioncontract.HarnessToolPoolMCP + ".>"
@@ -41,6 +44,7 @@ const (
 	maxToolEventMessageSize        = 64 << 10
 	defaultWorkQueueAckWait        = 15 * time.Second
 	globalConsumerMaxWaiting       = 2048
+	globalConsumerMaxAckPending    = -1
 	fetchOnePollStep               = 25 * time.Millisecond
 )
 
@@ -53,6 +57,7 @@ type Queue struct {
 	directTimeout         time.Duration
 	turns                 jetstream.Consumer
 	resumes               jetstream.Consumer
+	continuations         jetstream.Consumer
 	toolExecuteSandbox    jetstream.Consumer
 	toolExecuteMCP        jetstream.Consumer
 	toolEvents            jetstream.Consumer
@@ -67,11 +72,13 @@ type channelSpec struct {
 	maxMsgSize    int32
 	ackWait       time.Duration
 	maxWaiting    int
+	maxAckPending int
 }
 
 var (
-	turnsChannelSpec              = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, filterSubject: turnsConsumerFilter, consumer: TurnsConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting}
-	resumesChannelSpec            = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: resumesConsumerFilter, consumer: ResumesConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting}
+	turnsChannelSpec              = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, filterSubject: turnsConsumerFilter, consumer: TurnsConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting, maxAckPending: globalConsumerMaxAckPending}
+	resumesChannelSpec            = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: resumesConsumerFilter, consumer: ResumesConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting, maxAckPending: globalConsumerMaxAckPending}
+	continuationsChannelSpec      = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: continuationsConsumerFilter, consumer: ContinuationsConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting, maxAckPending: globalConsumerMaxAckPending}
 	toolExecuteSandboxChannelSpec = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteSandboxFilter, consumer: ToolExecuteSandboxConsumerName, maxMsgSize: maxDeliveryMessageSize}
 	toolExecuteMCPChannelSpec     = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteMCPFilter, consumer: ToolExecuteMCPConsumerName, maxMsgSize: maxDeliveryMessageSize, ackWait: 10 * time.Second}
 	toolEventsChannelSpec         = channelSpec{stream: ToolEventsStreamName, subject: toolEventsTerminalFilter, filterSubject: toolEventsTerminalFilter, consumer: ToolEventsConsumerName, maxMsgSize: maxToolEventMessageSize}
@@ -103,6 +110,10 @@ func turnSubject(sessionUUID, threadUUID string) string {
 
 func resumeSubject(sessionUUID, threadUUID string) string {
 	return resumesSubjectPrefix + sessionUUID + "." + threadUUID
+}
+
+func continuationSubject(sessionUUID, threadUUID string) string {
+	return resumeSubject(sessionUUID, threadUUID) + continuationsSubjectSuffix
 }
 
 func toolExecuteSubject(pool, sessionUUID, threadUUID string) string {
@@ -148,6 +159,10 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 	if err != nil {
 		return nil, err
 	}
+	continuations, err := provisionChannel(ctx, js, continuationsChannelSpec, replicas)
+	if err != nil {
+		return nil, err
+	}
 	toolExecuteSandbox, err := provisionChannel(ctx, js, toolExecuteSandboxChannelSpec, replicas)
 	if err != nil {
 		return nil, err
@@ -170,6 +185,7 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 		directTimeout:      defaultDirectDispatchTimeout,
 		turns:              turns,
 		resumes:            resumes,
+		continuations:      continuations,
 		toolExecuteSandbox: toolExecuteSandbox,
 		toolExecuteMCP:     toolExecuteMCP,
 		toolEvents:         toolEvents,
@@ -192,14 +208,14 @@ func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelS
 	}
 	cfg := jetstream.ConsumerConfig{
 		Durable: spec.consumer, FilterSubject: spec.filterSubject, AckPolicy: jetstream.AckExplicitPolicy,
-		AckWait: ackWait, MaxRequestBatch: 1, MaxDeliver: -1, MaxWaiting: spec.maxWaiting,
+		AckWait: ackWait, MaxRequestBatch: 1, MaxDeliver: -1, MaxWaiting: spec.maxWaiting, MaxAckPending: spec.maxAckPending,
 	}
 	consumer, err := js.CreateOrUpdateConsumer(ctx, spec.stream, cfg)
 	if err == nil {
 		return consumer, nil
 	}
 	if existing, lookupErr := js.Consumer(ctx, spec.stream, spec.consumer); lookupErr == nil {
-		if info, infoErr := existing.Info(ctx); infoErr == nil && info.Config.FilterSubject != spec.filterSubject {
+		if info, infoErr := existing.Info(ctx); infoErr == nil && (info.Config.FilterSubject != spec.filterSubject || (spec.maxWaiting > 0 && info.Config.MaxWaiting != spec.maxWaiting) || (spec.maxAckPending != 0 && info.Config.MaxAckPending != spec.maxAckPending)) {
 			_ = js.DeleteConsumer(ctx, spec.stream, spec.consumer)
 			return js.CreateOrUpdateConsumer(ctx, spec.stream, cfg)
 		}
@@ -220,6 +236,12 @@ func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
 	if err != nil {
 		return nil, err
 	}
+	continuations, err := js.Consumer(ctx, ResumesStreamName, ContinuationsConsumerName)
+	if errors.Is(err, jetstream.ErrConsumerNotFound) {
+		continuations = nil
+	} else if err != nil {
+		return nil, err
+	}
 	toolExecuteMCP, err := js.Consumer(ctx, ToolExecuteStreamName, ToolExecuteMCPConsumerName)
 	if err != nil {
 		return nil, err
@@ -230,6 +252,7 @@ func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {
 		directTimeout:  defaultDirectDispatchTimeout,
 		turns:          turns,
 		resumes:        resumes,
+		continuations:  continuations,
 		toolExecuteMCP: toolExecuteMCP,
 	}
 	if err := queue.controls.ensureSynced(ctx, connection); err != nil {
@@ -289,6 +312,7 @@ func (q *Queue) PurgeThread(ctx context.Context, sessionUUID, threadUUID string)
 	return q.purgeTargets(ctx,
 		purgeTarget{TurnsStreamName, turnSubject(sessionUUID, threadUUID)},
 		purgeTarget{ResumesStreamName, resumeSubject(sessionUUID, threadUUID)},
+		purgeTarget{ResumesStreamName, continuationSubject(sessionUUID, threadUUID)},
 		purgeTarget{ToolExecuteStreamName, toolExecuteSubjectPrefix + "*." + sessionUUID + "." + threadUUID},
 		purgeTarget{ToolEventsStreamName, toolEventsSubjectPrefix + sessionUUID + "." + threadUUID + ".>"},
 	)
@@ -345,6 +369,12 @@ func fetchConsumerNoWait(consumer jetstream.Consumer) (jetstream.Msg, error) {
 }
 
 func (q *Queue) tryFetchAnyNoWait() (jetstream.Msg, error) {
+	if q.continuations != nil {
+		msg, err := fetchConsumerNoWait(q.continuations)
+		if err != nil || msg != nil {
+			return msg, err
+		}
+	}
 	if q.resumes != nil {
 		msg, err := fetchConsumerNoWait(q.resumes)
 		if err != nil || msg != nil {

@@ -43,23 +43,24 @@ func TestHarnessConversationHistoryBindings(t *testing.T) {
 		statement: harnessConversationMapperFindWatermarkStatement, bound: wmBound,
 		wantID: "HarnessConversationMapper.FindWatermark", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID"},
-		wantSQLFragments:  []string{"SELECT h.message_count", "COALESCE(t.version, 0) AS state_version", "latest_summary_digest", "m.created_at AS latest_message_at", "NOW() AS server_now", "FROM harness_compaction_summaries s", "FROM harness_conversation_history m", "FROM harness_thread_hierarchy h"},
+		wantSQLFragments:  []string{"SELECT h.message_count, h.history_epoch", "COALESCE(t.version, 0) AS state_version", "latest_summary_digest", "m.created_at AS latest_message_at", "NOW() AS server_now", "FROM harness_compaction_summaries s", "FROM harness_conversation_history m", "FROM harness_thread_hierarchy h"},
 	})
 }
 
 func TestHarnessConversationAppendBindings(t *testing.T) {
 	key := harnessThreadKey{Scope: harnessConversationScope{OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session"}, UUID: "thread"}
-	bound := buildHarnessConversationMapperAppendMessages(yourbatis.DialectPostgres, key, nil, "message", `{"kind":"user","text":"example"}`, 2)
+	bound := buildHarnessConversationMapperAppendMessages(yourbatis.DialectPostgres, key, nil, []string{"message"}, []string{`{"kind":"user","text":"example"}`}, 2)
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessConversationMapperAppendMessagesStatement, bound: bound,
 		wantID: "HarnessConversationMapper.AppendMessages", wantKind: yourbatis.StatementInsert,
-		wantArgumentNames:          []string{"key.Scope.SessionUUID", "key.UUID", "turnUUID", "messageID", "data", "messageSeq"},
+		wantArgumentNames:          []string{"key.Scope.SessionUUID", "key.UUID", "turnUUID", "baseSeq", "messageIDs", "data", "key.Scope.SessionUUID", "key.UUID"},
 		wantSensitiveArgumentNames: []string{"data"},
 		wantSQLFragments: []string{
 			"INSERT INTO harness_conversation_history",
 			"(session_uuid, thread_uuid, turn_uuid, message_id, message_data, message_seq)",
-			"VALUES ($1, $2, $3, $4, $5, $6)",
-			"ON CONFLICT (session_uuid, thread_uuid, message_id) DO NOTHING",
+			"$4 + row_number() OVER (ORDER BY incoming.ord)",
+			"unnest(CAST($5 AS text[]), CAST($6 AS text[]))",
+			"WHERE NOT EXISTS", "prior.session_uuid = $7 AND prior.thread_uuid = $8", "prior.message_id = incoming.message_id",
 		},
 	})
 }

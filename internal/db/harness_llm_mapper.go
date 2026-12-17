@@ -87,6 +87,7 @@ type HarnessLLMMapper interface {
 	CorrectRecord(ctx context.Context, record UsageRecord) (int64, error)
 	Arm(ctx context.Context, a HarnessLLMAttempt, price json.RawMessage) (int64, error)
 	LockAttempt(ctx context.Context, a HarnessLLMAttempt) (tokenAttemptRow, bool, error)
+	ReplayBusy(ctx context.Context, a HarnessLLMAttempt) (bool, error)
 	Observe(ctx context.Context, a HarnessLLMAttempt, e tokenSettlement) (int64, error)
 	LockCosts(ctx context.Context, workspaceUUID, sessionUUID string) (costRollupRow, error)
 	SaveCosts(ctx context.Context, workspaceUUID, sessionUUID, model, tool string, searches int64) error

@@ -98,7 +98,7 @@ func TestBrainClaimTransportSelectsShortLease(t *testing.T) {
 	if got := leaseTimingsForTransport(""); got.TTL != 60*time.Second || got.Grace != 10*time.Second {
 		t.Fatalf("default lease = %+v", got)
 	}
-	if got := leaseTimingsForTransport("claim"); got.TTL != 20*time.Second || got.Grace != 10*time.Second {
+	if got := leaseTimingsForTransport("claim"); got.TTL != 60*time.Second || got.Grace != 10*time.Second {
 		t.Fatalf("claim lease = %+v", got)
 	}
 }

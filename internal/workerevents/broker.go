@@ -37,9 +37,10 @@ const (
 	LogicalRetention         = 30 * 24 * time.Hour
 	// AcknowledgementStoreTTL 是事件到 ACK subject 临时映射的有效期：20 分钟。
 	// received/processing 回执会续期；映射过期后依靠消息重投重建，不代表消息已完成。
-	AcknowledgementStoreTTL = 20 * time.Minute
-	duplicateWindow         = 24 * time.Hour
-	memoryMaxAckPending     = 1000
+	AcknowledgementStoreTTL     = 20 * time.Minute
+	duplicateWindow             = 24 * time.Hour
+	memoryMaxAckPending         = 1000
+	maxConcurrentConsumerEnsure = 8
 )
 
 type PayloadReference struct {
@@ -138,6 +139,7 @@ type JetStreamBroker struct {
 	maxMessageBytes           int32
 	connection                *nats.Conn
 	js                        jetstream.JetStream
+	ensureSem                 chan struct{}
 }
 
 func NewJetStream(ctx context.Context, connection *nats.Conn, cfg config.WorkerEventStreamConfig) (*JetStreamBroker, error) {
@@ -170,7 +172,13 @@ func NewJetStream(ctx context.Context, connection *nats.Conn, cfg config.WorkerE
 	if err != nil {
 		return nil, fmt.Errorf("ensure worker event stream: %w", err)
 	}
-	return &JetStreamBroker{connection: connection, js: js, maxMessageBytes: cfg.MaxMsgSize, consumerInactiveThreshold: cfg.ConsumerInactiveThreshold}, nil
+	return &JetStreamBroker{
+		connection:                connection,
+		js:                        js,
+		maxMessageBytes:           cfg.MaxMsgSize,
+		consumerInactiveThreshold: cfg.ConsumerInactiveThreshold,
+		ensureSem:                 make(chan struct{}, maxConcurrentConsumerEnsure),
+	}, nil
 }
 
 func (b *JetStreamBroker) Publish(ctx context.Context, messageID string, envelope EnvelopeV1) (err error) {
@@ -209,13 +217,19 @@ func (b *JetStreamBroker) Publish(ctx context.Context, messageID string, envelop
 }
 
 func (b *JetStreamBroker) Subscribe(ctx context.Context, codeSessionID string) (Subscription, error) {
-	consumers := make([]jetstream.Consumer, 0, len(deliveryLanes))
-	for _, lane := range deliveryLanes {
-		consumer, err := b.laneConsumer(ctx, codeSessionID, lane)
+	consumers := make([]jetstream.Consumer, len(deliveryLanes))
+	errs := make([]error, len(deliveryLanes))
+	var initGroup sync.WaitGroup
+	for i, lane := range deliveryLanes {
+		initGroup.Go(func() {
+			consumers[i], errs[i] = b.laneConsumer(ctx, codeSessionID, lane)
+		})
+	}
+	initGroup.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return nil, err
 		}
-		consumers = append(consumers, consumer)
 	}
 	subCtx, cancel := context.WithCancel(ctx)
 	s := &jetStreamSubscription{ctx: subCtx, cancel: cancel, messages: make(chan Delivery), errors: make(chan error, 1)}
@@ -236,6 +250,14 @@ func (b *JetStreamBroker) laneConsumer(ctx context.Context, codeSessionID string
 	if err != nil {
 		return nil, err
 	}
+	if b.ensureSem != nil {
+		select {
+		case b.ensureSem <- struct{}{}:
+			defer func() { <-b.ensureSem }()
+		case <-ctx.Done():
+			return nil, fmt.Errorf("ensure worker event consumer: %w", ctx.Err())
+		}
+	}
 	name := lane.consumerName(codeSessionID)
 	consumer, err := b.js.CreateOrUpdateConsumer(ctx, StreamName, jetstream.ConsumerConfig{
 		Name:              name,
@@ -247,11 +269,26 @@ func (b *JetStreamBroker) laneConsumer(ctx context.Context, codeSessionID string
 		BackOff:           []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute},
 		MaxRequestBatch:   1,
 		InactiveThreshold: b.consumerInactiveThreshold,
+		MemoryStorage:     true,
 	})
 	if err != nil {
+		if ctx.Err() == nil && isImmutableConsumerUpdateError(err) {
+			if existing, lookupErr := b.js.Consumer(ctx, StreamName, name); lookupErr == nil {
+				return existing, nil
+			}
+		}
 		return nil, fmt.Errorf("ensure worker event consumer: %w", err)
 	}
 	return consumer, nil
+}
+
+func isImmutableConsumerUpdateError(err error) bool {
+	var apiErr *jetstream.APIError
+	if errors.As(err, &apiErr) && apiErr.ErrorCode == 10148 {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "can not be updated") || strings.Contains(msg, "cannot be updated")
 }
 
 func (b *JetStreamBroker) InProgress(_ context.Context, ackSubject string) error {

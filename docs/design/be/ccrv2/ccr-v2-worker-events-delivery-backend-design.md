@@ -98,7 +98,8 @@ Publish initialize 和历史，并在全部 PubAck 后更新 active。部分发�
 - `MaxAckPending`：不显式指定，当前 NATS 2.14.6 默认 1000；
 - `MaxDeliver=-1`；
 - backoff 为 1 分钟、5 分钟、15 分钟，之后保持 15 分钟；
-- 单次 pull batch 为 1。
+- 单次 pull batch 为 1；
+- `MemoryStorage=true`：消息本身继续由 3 副本 FileStorage Stream 持久化，per-session consumer 采用内存存储以避免大量并发会话在 3 节点 Raft 集群中产生高额磁盘 fsync；订阅时对 consumer 创建做进程内并发限流（单实例最多 8 并发），并在 `brain/claims/{id}/release`（`reason=idle`）时异步清理 `NumPending=0 && NumAckPending=0` 的空闲 consumer，避免高并发短会话导致 consumer 堆积。升级窗口内若已存在旧版 FileStorage consumer，订阅时直接复用。
 
 SSE 断开只关闭当前 pull subscription，不删除 consumer。新的 API 实例重新绑定同名 consumer 后继续
 未 ACK 消息。

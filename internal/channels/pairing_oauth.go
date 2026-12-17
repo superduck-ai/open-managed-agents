@@ -68,11 +68,7 @@ func (s *Service) promptPairingOAuth(ctx context.Context, w *channelWorker, msg 
 	}
 	if connected {
 		if pair.Status == "pending" {
-			var version *int
-			if mounts.AgentVersion > 0 {
-				version = &mounts.AgentVersion
-			}
-			err = s.supervisor.ingress.ConfirmSelfPairing(ctx, ingress, pair.ExternalID, version)
+			err = s.supervisor.ingress.ConfirmSelfPairing(ctx, ingress, pair.ExternalID, nil)
 		}
 		return false, err
 	}
@@ -233,10 +229,6 @@ func (s *Service) CompletePairingOAuth(ctx context.Context, workspace string, c 
 		return nil
 	}
 	msg := &channelMessage{UserID: t.Scope.ActorID, ChatID: t.Scope.ChatID, ChatType: "p2p"}
-	var version *int
-	if v := parseChannelMounts(t.Scope.Channel.Mounts).AgentVersion; v > 0 {
-		version = &v
-	}
 	if t.Scope.ChatType == "group" {
 		msg.ChatID, err = s.store.FindChannelDirectChat(ctx, w.inputScope(), t.Scope.Channel.ExternalID, msg.UserID)
 		if err != nil {
@@ -246,7 +238,7 @@ func (s *Service) CompletePairingOAuth(ctx context.Context, workspace string, c 
 	ingress := channelIngress(t.Scope.Channel, msg, row.ScopeKey)
 	resume := db.ChannelOAuthResume{Scope: w.inputScope(), ActorID: msg.UserID, ChatID: msg.ChatID, Provider: t.Request.Provider}
 	ingress.ResumeOAuth = &resume
-	if err = s.supervisor.ingress.ConfirmSelfPairing(ctx, ingress, receipt.PairingID, version); err != nil {
+	if err = s.supervisor.ingress.ConfirmSelfPairing(ctx, ingress, receipt.PairingID, nil); err != nil {
 		return err
 	}
 	waiters, err := s.store.ResumeOAuthWaiters(ctx, resume.Scope, db.ChannelPairingResume{ActorID: resume.ActorID, PairingID: receipt.PairingID}, resume.ChatID, resume.Provider)

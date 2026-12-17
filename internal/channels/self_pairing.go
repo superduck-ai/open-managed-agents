@@ -47,7 +47,7 @@ func (w *channelWorker) confirmSelfPairing(ctx context.Context, event *contracts
 		return w.replyText(ctx, msg, "这条消息已处理或配对已失效。")
 	}
 	var version *int
-	if fixed := parseChannelMounts(record.Mounts).AgentVersion; fixed > 0 {
+	if fixed := parseChannelMounts(record.Mounts).AgentVersion; record.ExecutionMode == nil && fixed > 0 {
 		version = &fixed
 	}
 	err = w.supervisor.ingress.ConfirmSelfPairing(ctx, channelIngress(record, msg, value.ScopeKey), value.PairingID, version)

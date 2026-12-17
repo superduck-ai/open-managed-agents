@@ -21,6 +21,7 @@ import (
 const (
 	portAccessInterval  = time.Minute
 	backgroundOpTimeout = 10 * time.Second
+	wakeCoalesceWindow  = time.Second
 )
 
 type Store interface {
@@ -53,6 +54,7 @@ type Gateway struct {
 	writeTimeout   time.Duration
 	flowTimeout    time.Duration
 	wakes          singleflight.Group
+	recentWakes    *throttle
 	renewals       *throttle
 	touches        *throttle
 	upgrader       websocket.Upgrader
@@ -74,6 +76,7 @@ func New(deps Deps) *Gateway {
 		logger:         logging.LoggerOrDefault(deps.Logger),
 		writeTimeout:   cmp.Or(deps.CallerWriteTimeout, porttunnel.StallTimeout),
 		flowTimeout:    cmp.Or(deps.FlowControlCallerWriteTimeout, porttunnel.FlowControlledWriteTimeout),
+		recentWakes:    newThrottle(wakeCoalesceWindow),
 		renewals:       newThrottle(deps.SandboxTimeout / 3),
 		touches:        newThrottle(portAccessInterval),
 		upgrader: websocket.Upgrader{

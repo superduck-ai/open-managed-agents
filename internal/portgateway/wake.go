@@ -70,12 +70,23 @@ func (g *Gateway) wake(resolved target) error {
 		if !ok {
 			return nil, sandboxruntime.ErrSandboxNotFound
 		}
+		if latest.SandboxState == sandboxRunning && !g.recentWakes.allow(providerSandboxID, time.Now()) {
+			return nil, nil
+		}
 		err := g.renewPortServingLease(ctx, latest)
 		if err == nil {
-			g.renewals.allow(providerSandboxID, time.Now())
-		} else if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
-			g.renewals.forget(providerSandboxID)
-			g.logger.WarnContext(ctx, "wake session port sandbox", "session_id", resolved.session.SessionExternalID, "error", err)
+			now := time.Now()
+			g.renewals.allow(providerSandboxID, now)
+			if latest.SandboxState == sandboxPaused {
+				g.recentWakes.forget(providerSandboxID)
+				g.recentWakes.allow(providerSandboxID, now)
+			}
+		} else {
+			g.recentWakes.forget(providerSandboxID)
+			if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+				g.renewals.forget(providerSandboxID)
+				g.logger.WarnContext(ctx, "wake session port sandbox", "session_id", resolved.session.SessionExternalID, "error", err)
+			}
 		}
 		return nil, err
 	})

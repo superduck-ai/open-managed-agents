@@ -71,11 +71,18 @@ func (s *fakeStore) TouchCodeSessionPortAccess(context.Context, string, string, 
 type fakeSandboxes struct {
 	calls   atomic.Int64
 	err     error
+	started chan struct{}
 	release chan struct{}
 }
 
 func (s *fakeSandboxes) SetTimeout(context.Context, string, time.Duration) error {
 	s.calls.Add(1)
+	if s.started != nil {
+		select {
+		case s.started <- struct{}{}:
+		default:
+		}
+	}
 	if s.release != nil {
 		<-s.release
 	}
@@ -315,21 +322,26 @@ func TestGatewayPassesThroughOtherHosts(t *testing.T) {
 func TestGatewaySharesOneWakeAcrossConcurrentRequests(t *testing.T) {
 	h := newHarness(t)
 	h.gateway.cfg.WakeTimeout = 5 * time.Second
+	h.sandboxes.started = make(chan struct{}, 1)
 	h.sandboxes.release = make(chan struct{})
 	h.router.online = make(chan struct{})
 	const callers = 5
-	var released sync.Once
+	allWaiting := make(chan struct{})
+	var waitOnce sync.Once
 	h.router.onWait = func(count int64) {
 		if count == callers {
-			released.Do(func() {
-				close(h.sandboxes.release)
-				h.router.mu.Lock()
-				h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("ok")}} }}
-				h.router.mu.Unlock()
-				close(h.router.online)
-			})
+			waitOnce.Do(func() { close(allWaiting) })
 		}
 	}
+	go func() {
+		<-allWaiting
+		<-h.sandboxes.started
+		close(h.sandboxes.release)
+		h.router.mu.Lock()
+		h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("ok")}} }}
+		h.router.mu.Unlock()
+		close(h.router.online)
+	}()
 	var wait sync.WaitGroup
 	statuses := make(chan int, callers)
 	for range callers {
@@ -568,5 +580,32 @@ func TestGatewayRenewsPausedSandboxWithRegisteredTunnelDespiteThrottle(t *testin
 	h.store.mu.Unlock()
 	if gotPhase != db.SandboxPhasePortServing {
 		t.Fatalf("last phase = %q, want %q", gotPhase, db.SandboxPhasePortServing)
+	}
+}
+
+func TestGatewayWakeCoalescesRecentRunningButAlwaysWakesPaused(t *testing.T) {
+	h := newHarness(t)
+	h.store.target.SandboxUUID = "sbx-uuid-wake-coalesce"
+	snapshot := h.store.target
+
+	if err := h.gateway.wake(target{session: snapshot}); err != nil {
+		t.Fatalf("first wake() error = %v", err)
+	}
+	if err := h.gateway.wake(target{session: snapshot}); err != nil {
+		t.Fatalf("coalesced wake() error = %v", err)
+	}
+	if calls := h.sandboxes.calls.Load(); calls != 1 {
+		t.Fatalf("SetTimeout calls after coalesced running wake = %d, want 1", calls)
+	}
+
+	h.store.mu.Lock()
+	h.store.target.SandboxState = sandboxPaused
+	h.store.mu.Unlock()
+
+	if err := h.gateway.wake(target{session: snapshot}); err != nil {
+		t.Fatalf("paused wake() error = %v", err)
+	}
+	if calls := h.sandboxes.calls.Load(); calls != 2 {
+		t.Fatalf("SetTimeout calls after paused wake = %d, want 2", calls)
 	}
 }

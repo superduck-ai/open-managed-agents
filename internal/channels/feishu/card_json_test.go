@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -36,7 +37,7 @@ func hasMarkdown(content, text string) bool {
 }
 
 func TestNativeCardRecognition(t *testing.T) {
-	for _, text := range []string{nativeExample, " \n" + nativeExample + " ", "```json\n" + nativeExample + "\n```", "```\n" + nativeExample + "\n```"} {
+	for _, text := range []string{nativeExample, " \n" + nativeExample + " ", "```json\n" + nativeExample + "\n```", "```\n" + nativeExample + "\n```", "```json\n" + nativeExample + "\n````", "~~~~json\r\n" + nativeExample + "\r\n~~~~~"} {
 		reply := nativeReply(text)
 		reply.Blocks = append([]contracts.ReplyBlock{{Tool: &contracts.ReplyTool{Name: "Read"}}}, reply.Blocks...)
 		reply.Blocks = append(reply.Blocks, contracts.ReplyBlock{Text: " "})
@@ -46,7 +47,7 @@ func TestNativeCardRecognition(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
-	for _, text := range []string{"正文", `{"body":{"elements":[{"tag":"hr"}]}}`, `{"schema":"2.0","body":{"elements":[]}}`, strings.Replace(nativeExample, "2.0", "1.0", 1), nativeExample + " 后记", "说明 " + nativeExample, "```js\n" + nativeExample + "\n```", "```json\n" + nativeExample, `{"schema":"2.0",`} {
+	for _, text := range []string{"正文", `{"body":{"elements":[{"tag":"hr"}]}}`, `{"schema":"2.0","body":{"elements":[]}}`, strings.Replace(nativeExample, "2.0", "1.0", 1), nativeExample + " 后记", "说明 " + nativeExample, "```js\n" + nativeExample + "\n```", "```json\n" + nativeExample, "````json\n" + nativeExample + "\n```", "~~~json\n" + nativeExample + "\n```", "```json\n" + nativeExample + "```", `{"schema":"2.0",`} {
 		reply := nativeReply(text)
 		if got, ok := RenderWithMeta(reply); ok || !hasMarkdown(got, text) {
 			t.Fatal(got)
@@ -55,7 +56,7 @@ func TestNativeCardRecognition(t *testing.T) {
 }
 
 func TestNativeCardStreaming(t *testing.T) {
-	for _, partial := range []string{`{`, `{"sch`, `{"schema":`, "```json\n{\"body\":{", "```\n" + nativeExample} {
+	for _, partial := range []string{`{`, `{"sch`, `{"schema":`, "```json\n{\"body\":{\"elements\":[{", "```\n" + nativeExample} {
 		r := nativeReply(partial)
 		r.Ended = false
 		r.StopValue = &contracts.ActionValue{Kind: "stop"}
@@ -92,7 +93,7 @@ func TestNativeCardStreaming(t *testing.T) {
 
 func TestNativeCardLimits(t *testing.T) {
 	repeated := func(item string, n int) string { return strings.TrimSuffix(strings.Repeat(item+",", n), ",") }
-	chart := `{"tag":"chart","chart_spec":{"type":"line"}}`
+	chart := `{"tag":"chart","chart_spec":{"type":"line","data":{"values":[{"x":"A","y":42}]},"xField":"x","yField":"y"}}`
 	wrap := func(elements string) string { return `{"schema":"2.0","body":{"elements":[` + elements + `]}}` }
 	for _, elements := range []string{
 		`{}`, `{"tag":"form"}`, `{"tag":"input"}`, `{"tag":"select_static"}`, `{"tag":"date_picker"}`, `{"tag":"chart","chart_spec":{"type":" "}}`,
@@ -128,10 +129,14 @@ func (c *cardTestChannel) Send(_ context.Context, input *channeltypes.SendInput)
 
 func TestNativeCardPatch(t *testing.T) {
 	for _, test := range []struct {
-		name, chat           string
-		reject, failFallback bool
+		name, chat            string
+		code                  int
+		failFallback, changed bool
 	}{
-		{"direct", "p2p", false, false}, {"thread", "group", false, false}, {"rejected", "group", true, false}, {"both rejected", "p2p", true, true},
+		{"direct", "p2p", 0, false, false}, {"thread", "group", 0, false, false},
+		{"rejected", "group", 230099, false, false}, {"too large", "p2p", 230025, false, false},
+		{"both rejected", "p2p", 230099, true, false}, {"rate limited", "group", 230020, false, false},
+		{"changed card", "group", 230099, false, true}, {"other error", "p2p", 230001, false, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var patches []string
@@ -156,8 +161,8 @@ func TestNativeCardPatch(t *testing.T) {
 					_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"om_test"}}`))
 				case r.Method == "PATCH" && r.URL.Path == "/open-apis/im/v1/messages/om_test":
 					patches = append(patches, body.Content)
-					if test.reject && (strings.Contains(body.Content, `"tag":"chart"`) || test.failFallback && len(patches) > 1) {
-						_, _ = w.Write([]byte(`{"code":230099,"msg":"invalid chart_spec"}`))
+					if test.code != 0 && (len(patches) == 2 || test.failFallback && len(patches) > 2) {
+						_, _ = fmt.Fprintf(w, `{"code":%d,"msg":"test error"}`, test.code)
 						return
 					}
 					_, _ = w.Write([]byte(`{"code":0}`))
@@ -179,17 +184,99 @@ func TestNativeCardPatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			reply := nativeReply(nativeExample)
-			err = a.ResumeReply(stream.Receipt()).Update(t.Context(), reply)
-			if (err != nil) != test.failFallback || len(patches) < 2 || !strings.Contains(patches[0], "正在生成卡片") || !strings.Contains(patches[1], `"tag":"chart"`) {
+			reply.Ended = false
+			reply.StopValue = &contracts.ActionValue{Kind: "stop"}
+			resumed := a.ResumeReply(stream.Receipt())
+			err = resumed.Update(t.Context(), reply)
+			if (err != nil) != (test.code != 0) || len(patches) != 2 || !strings.Contains(patches[0], "正在生成卡片") || !strings.Contains(patches[1], `"tag":"chart"`) {
 				t.Fatal(err, patches)
 			}
-			if test.reject {
-				if len(patches) != 3 || !hasMarkdown(patches[2], nativeExample) {
-					t.Fatal(patches)
-				}
-			} else if len(patches) != 2 {
+			if test.code == 0 {
+				return
+			}
+			if test.changed {
+				reply.Ended = true
+			}
+			err = resumed.Update(t.Context(), reply)
+			if (err != nil) != test.failFallback || len(patches) != 3 {
+				t.Fatal(err, patches)
+			}
+			fallback := !test.changed && (test.code == 230099 || test.code == 230025)
+			if strings.Contains(patches[2], `"tag":"chart"`) == fallback || strings.Contains(patches[2], "停止对话") == test.changed {
 				t.Fatal(patches)
 			}
 		})
+	}
+}
+
+func TestCardProseAndNotices(t *testing.T) {
+	r := nativeReply(nativeExample)
+	r.Blocks = append([]contracts.ReplyBlock{{Text: "仅供参考"}}, r.Blocks...)
+	if got, ok := RenderWithMeta(r); !ok || !strings.Contains(got, "仅供参考") {
+		t.Fatal(got)
+	}
+	r.Status = "已暂停"
+	r.Blocks = append(r.Blocks, contracts.ReplyBlock{Text: "统计截止昨日"}, contracts.ReplyBlock{Tool: &contracts.ReplyTool{Name: "Read"}}, contracts.ReplyBlock{Text: "请用 /new 或 /reset 新建会话。"})
+	got, ok := RenderWithMeta(r)
+	if !ok || !strings.Contains(got, "统计截止昨日") || !strings.Contains(got, "/reset") || !strings.Contains(got, "chart_spec") || strings.Contains(got, "Read") {
+		t.Fatal(got)
+	}
+}
+
+func TestOrdinaryStreamingJSON(t *testing.T) {
+	for _, text := range []string{`{"schema":"example",`, `{"body":{"text":"hi`, `{"example":"schema","body":`, `{"properties":{"schema":{`} {
+		r := nativeReply(text)
+		r.Ended = false
+		if got, ok := RenderWithMeta(r); ok || !hasMarkdown(got, text) {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestCardRuntimeBudget(t *testing.T) {
+	r := nativeReply(`{"schema":"2.0","body":{"elements":[` + strings.Repeat(`{"tag":"hr"},`, 189) + `{"tag":"hr"}]}}`)
+	r.Ended = false
+	r.StopValue = &contracts.ActionValue{Kind: "stop"}
+	if _, ok := RenderWithMeta(r); !ok {
+		t.Fatal("stop control should fit")
+	}
+	r.Interactions = []contracts.Interaction{{Kind: "question", Questions: make([]contracts.Question, 5)}}
+	if got, ok := RenderWithMeta(r); ok || !strings.Contains(got, "提交") || !strings.Contains(got, "停止对话") {
+		t.Fatal(got)
+	}
+	r = nativeReply(strings.Replace(nativeExample, "结果", strings.Repeat("x", 27<<10), 1))
+	if _, ok := RenderWithMeta(r); !ok {
+		t.Fatal("original card should fit")
+	}
+	r.Ended = false
+	r.Interactions = []contracts.Interaction{{Kind: "approval", Input: strings.Repeat("y", 3000)}}
+	if got, ok := RenderWithMeta(r); ok || !strings.Contains(got, "允许") || len(got) > maxCardBytes || !strings.Contains(got, "完整报告") {
+		t.Fatal("approval didn't fit")
+	}
+}
+
+func TestNativeBudgetIgnoresTableData(t *testing.T) {
+	rows := strings.Repeat(`{"tag":"test"},`, 201) + `{"tag":"test"}`
+	text := strings.Replace(nativeExample, `{"day":"A"}`, rows, 1)
+	if _, ok := RenderWithMeta(nativeReply(text)); !ok {
+		t.Fatal("table values are not card components")
+	}
+}
+
+func TestCardChartPreflight(t *testing.T) {
+	for _, pair := range [][2]string{
+		{`"line"`, `"invalid_for_test"`}, {`"tag":"chart"`, `"tag":"chart","aspect_ratio":"invalid_ratio"`},
+		{`"data":{"values":[{"x":"A","y":1}]}`, `"data":false`}, {`"xField":"x"`, `"xField":{}`}, {`"yField":"y"`, `"yField":42`},
+		{`"yField":"y"`, `"yField":[]`}, {`"values":[{"x":"A","y":1}]`, `"values":[]`},
+		{`"tag":"hr"},{"tag":"chart"`, `"tag":"hr","element_id":"same"},{"tag":"chart","element_id":"same"`},
+	} {
+		text := strings.Replace(nativeExample, pair[0], pair[1], 1)
+		if got, ok := RenderWithMeta(nativeReply(text)); ok || !hasMarkdown(got, text) {
+			t.Fatal(got)
+		}
+	}
+	combo := `{"schema":"2.0","body":{"elements":[{"tag":"chart","aspect_ratio":"16:9","chart_spec":{"type":"common","data":[{"values":[{"x":"A","y":42}]}],"series":[{"type":"bar","xField":["x"],"yField":"y"},{"type":"line","xField":"x","yField":"y"}]}}]}}`
+	if _, ok := RenderWithMeta(nativeReply(combo)); !ok {
+		t.Fatal("valid combo chart rejected")
 	}
 }

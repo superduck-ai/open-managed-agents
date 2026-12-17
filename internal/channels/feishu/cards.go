@@ -1,7 +1,9 @@
 package feishu
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"slices"
@@ -17,7 +19,6 @@ func Render(r contracts.Reply) string {
 
 func RenderWithMeta(r contracts.Reply) (string, bool) {
 	abnormal := r.Interrupted || r.Ended && r.Status != "" && r.Status != "已完成"
-	var notice string
 	for i := len(r.Blocks) - 1; i >= 0; i-- {
 		block := r.Blocks[i]
 		if block.Tool != nil || strings.TrimSpace(block.Text) == "" {
@@ -25,16 +26,21 @@ func RenderWithMeta(r contracts.Reply) (string, bool) {
 		}
 		card, pending := parseCard(block.Text, r.Status)
 		if card != nil {
-			if abnormal {
-				notice = cmp.Or(notice, r.Status, "已停止本轮任务。")
+			if rendered, ok := renderNativeCard(r, card, i, abnormal); ok {
+				return rendered, true
 			}
-			return renderNativeCard(r, card, notice), true
+			fallback := RenderFallback(r)
+			if len(fallback) > maxCardBytes {
+				r.Blocks = slices.Clone(r.Blocks)
+				r.Blocks[i].Text = "卡片内容过长，请在 OMA 会话中查看完整报告。"
+				fallback = RenderFallback(r)
+			}
+			return fallback, false
 		}
-		if abnormal && r.Ended && notice == "" {
-			notice = block.Text
+		if abnormal && r.Ended {
 			continue
 		}
-		if pending && !r.Ended && !r.Interrupted {
+		if pending && !r.Ended {
 			r.Blocks = slices.Clone(r.Blocks)
 			r.Blocks[i].Text = "_🎨 正在生成卡片…_"
 		}
@@ -43,22 +49,43 @@ func RenderWithMeta(r contracts.Reply) (string, bool) {
 	return RenderFallback(r), false
 }
 
-func renderNativeCard(r contracts.Reply, card *cardDocument, notice string) string {
+func replyProse(blocks []contracts.ReplyBlock) string {
+	var lines []string
+	for _, block := range blocks {
+		if block.Tool == nil && strings.TrimSpace(block.Text) != "" {
+			lines = append(lines, block.Text)
+		}
+	}
+	return strings.Join(lines, "\n\n")
+}
+
+func renderNativeCard(r contracts.Reply, card *cardDocument, index int, abnormal bool) (string, bool) {
 	controls, stop := replyControls(r)
 	if stop != nil {
 		controls = append(controls, stop)
 	}
-	if notice != "" {
+	if abnormal {
+		notice := cmp.Or(replyProse(r.Blocks[index+1:]), r.Status, "已停止本轮任务。")
 		controls = []map[string]any{{"tag": "hr"}, {"tag": "markdown", "content": notice}}
 	} else if !r.Ended && len(card.Header) == 0 {
-		card.Header, _ = json.Marshal(map[string]any{"template": "blue", "title": map[string]string{"tag": "plain_text", "content": cmp.Or(r.Status, "正在处理")}})
+		card.components++
+		card.Header, _ = json.Marshal(map[string]any{"template": "blue", "title": map[string]string{"tag": "plain_text", "content": cmp.Or(r.Status, "正在处理")}}, json.Deterministic(true))
+	}
+	if intro := replyProse(r.Blocks[:index]); intro != "" {
+		data, _ := json.Marshal(map[string]string{"tag": "markdown", "content": intro}, json.Deterministic(true))
+		card.components++
+		card.Body.Elements = slices.Insert(card.Body.Elements, 0, jsontext.Value(data))
 	}
 	for _, control := range controls {
-		data, _ := json.Marshal(control)
+		data, _ := json.Marshal(control, json.Deterministic(true))
+		card.components += bytes.Count(data, []byte(`"tag":`))
 		card.Body.Elements = append(card.Body.Elements, data)
 	}
-	encoded, _ := json.Marshal(card)
-	return string(encoded)
+	encoded, err := json.Marshal(card)
+	if err != nil || len(encoded) > maxCardBytes || card.components > maxCardComponents {
+		return "", false
+	}
+	return string(encoded), true
 }
 
 func RenderFallback(r contracts.Reply) string {

@@ -13,22 +13,30 @@ import (
 )
 
 type ReplyStream struct {
-	Client    *lark.Client
-	messageID string
+	Client       *lark.Client
+	messageID    string
+	rejectedCard string
 }
 
 func (s *ReplyStream) Update(ctx context.Context, reply contracts.Reply) error {
 	content, custom := RenderWithMeta(reply)
-	response, err := s.patch(ctx, content)
-	if err == nil && custom && !response.Success() {
-		response, err = s.patch(ctx, RenderFallback(reply))
+	fallback := custom && content == s.rejectedCard
+	if fallback {
+		content = RenderFallback(reply)
+	} else {
+		s.rejectedCard = ""
 	}
+	response, err := s.patch(ctx, content)
 	if err != nil {
 		return err
 	}
 	if !response.Success() {
+		if custom && !fallback && (response.Code == 230099 || response.Code == 230025) {
+			s.rejectedCard = content
+		}
 		return fmt.Errorf("飞书更新卡片失败: %d %s", response.Code, response.Msg)
 	}
+	s.rejectedCard = ""
 	return nil
 }
 

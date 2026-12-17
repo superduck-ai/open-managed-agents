@@ -9,7 +9,9 @@ description: 在飞书对话中，用原生 Card JSON 2.0 展示巡检报告、�
 
 - 使用真实查询结果，缺失数据标明未知，不要当成零。仅在明确要求模拟时使用示例数据并标注模拟。
 - 标题用 `header.title.content`。按摘要、表格、趋势、结论排列，表格建议 3 到 5 列，长说明移到表格外。
-- 卡片控制在 28 KiB、190 个组件和 5 个图表以内。图表用静态 VChart JSON，填写 `chart_spec.type`，字段名与数据一致。不要使用 JS、回调、纹理 `texture`、圆锥渐变 `conical` 或 SVG 背景。
+- 卡片控制在 28 KiB、190 个组件和 5 个图表以内。组件的 `element_id` 如有填写，整张卡片内必须唯一。不要使用 JS、回调、纹理 `texture`、圆锥渐变 `conical` 或 SVG 背景。
+- 使用静态 VChart JSON。`chart_spec.type` 可选 `line`、`area`、`bar`、`pie`、`common`、`funnel`、`scatter`、`radar`、`linearProgress`、`circularProgress` 或 `wordCloud`。可选宽高比为 `1:1`、`2:1`、`4:3`、`16:9`。
+- `data` 使用含非空 `values` 数组的数据集对象或数据集数组。折线、面积、柱状和散点图的 `xField` 与 `yField` 使用字段名或字段名数组，字段名须与数据一致。组合图在 `series` 中逐项指定图表类型和字段。没有数据时用文字说明，省略图表。
 - 仅使用展示组件。图片需要已有的飞书 `img_key`。链接使用 HTTP 或 HTTPS 的 `open_url`。禁止表单、`callback` 和自行构造的停止或审批按钮。
 
 ## 示例

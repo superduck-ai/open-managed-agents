@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -15,7 +16,7 @@ import (
 
 type identityIngress interface {
 	PersonalActorIdentity(context.Context, identities.Ingress, bool) (db.IdentityRecord, error)
-	PrepareSelfPairing(context.Context, identities.Ingress) (string, error)
+	PrepareSelfPairing(context.Context, identities.Ingress) (db.ScopePairingRecord, error)
 	AllowsSelfPairing(context.Context, identities.Ingress) (bool, error)
 	ConfirmSelfPairing(context.Context, identities.Ingress, string, *int) error
 	Resolve(context.Context, identities.Ingress) (identities.Decision, error)
@@ -55,7 +56,11 @@ func (w *channelWorker) executionDecision(ctx context.Context, msg *channelMessa
 	}
 	personalID := ""
 	personalActive := false
-	if msg.ChatType == "p2p" {
+	personalGroup := groupOAuth(w.record, msg.ChatType)
+	if personalGroup && !strings.HasSuffix(scopeKey, actorScopeSuffix(msg.UserID)) {
+		return identities.Decision{Mode: "hold", Notice: "群聊授权配置已变化，请重新发送。"}, nil
+	}
+	if msg.ChatType == "p2p" || personalGroup {
 		var err error
 		if create && w.supervisor.personalVault != nil {
 			personalID, err = w.supervisor.personalVault(ctx, w.record, msg.UserID)
@@ -73,13 +78,14 @@ func (w *channelWorker) executionDecision(ctx context.Context, msg *channelMessa
 	ingress := channelIngress(w.record, msg, scopeKey)
 	ingress.PersonalVaultID = personalID
 	ingress.PersonalActive = personalActive
+	ingress.PersonalOAuth = personalGroup || msg.ChatType == "p2p" && parseChannelMounts(w.record.Mounts).PairingProvider != ""
 	mounts := parseChannelMounts(w.record.Mounts)
 	ingress.SharedVaultIDs = mounts.VaultIDs
 	if mounts.AgentVersion > 0 {
 		ingress.AgentVersion = new(mounts.AgentVersion)
 	}
 	if create {
-		if msg.Input != nil {
+		if msg.Input != nil && msg.ChatType == "p2p" {
 			ingress.ConfirmedPairingID = msg.PairingID
 		}
 		return w.supervisor.ingress.Resolve(ctx, ingress)

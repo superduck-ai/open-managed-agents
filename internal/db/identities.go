@@ -248,6 +248,11 @@ func (d *DB) UnbindIdentityPairings(ctx context.Context, workspaceUUID, identity
 	return NewIdentityMapper(d.mapperDB).UnbindIdentityPairings(ctx, workspaceUUID, identityUUID)
 }
 
+func (d *DB) FillPersonalIdentityName(ctx context.Context, workspaceUUID, identityUUID, actorID, name string) (bool, error) {
+	count, err := NewIdentityMapper(d.mapperDB).FillActorName(ctx, workspaceUUID, identityUUID, actorID, name)
+	return count == 1, err
+}
+
 func (d *DB) FindPersonalIdentityByActor(ctx context.Context, organizationUUID, workspaceUUID, channelType, appID, actorID string) (IdentityRecord, error) {
 	row, found, err := NewIdentityMapper(d.mapperDB).FindActorIdentity(ctx, organizationUUID, workspaceUUID, channelType, appID, actorID)
 	if err == nil && !found {

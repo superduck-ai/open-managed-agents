@@ -153,8 +153,8 @@ func TestExecutionModeMapsFixedContextWithoutInventingIdentity(t *testing.T) {
 
 type inactiveSelfPairing struct{}
 
-func (inactiveSelfPairing) PrepareSelfPairing(context.Context, identities.Ingress) (string, error) {
-	return "", nil
+func (inactiveSelfPairing) PrepareSelfPairing(context.Context, identities.Ingress) (db.ScopePairingRecord, error) {
+	return db.ScopePairingRecord{}, nil
 }
 
 func (inactiveSelfPairing) PersonalActorIdentity(context.Context, identities.Ingress, bool) (db.IdentityRecord, error) {

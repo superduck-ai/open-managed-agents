@@ -19,7 +19,7 @@ import (
 
 func (w *Adapter) DownloadAttachment(ctx context.Context, messageID string, resource contracts.Attachment, destination io.Writer) (string, error) {
 	if resource.FileKey == "" || messageID == "" {
-		return "", fmt.Errorf("附件缺少原消息或文件标识")
+		return "", contracts.AttachmentRejection("附件缺少原消息或文件标识")
 	}
 	kind := "file"
 	if resource.Type == "image" {
@@ -42,14 +42,14 @@ func (w *Adapter) DownloadAttachment(ctx context.Context, messageID string, reso
 	}
 	mediaType := http.DetectContentType(header)
 	if resource.Type == "image" && !slices.Contains([]string{"image/png", "image/jpeg", "image/gif", "image/webp"}, mediaType) {
-		return "", fmt.Errorf("图片格式暂不支持，仅支持 PNG、JPEG、GIF 和 WebP")
+		return "", contracts.AttachmentRejection("图片格式暂不支持，仅支持 PNG、JPEG、GIF 和 WebP")
 	}
 	size, err := io.Copy(destination, io.LimitReader(reader, w.Config.FileMaxBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("读取附件失败: %w", err)
 	}
 	if size > w.Config.FileMaxBytes {
-		return "", fmt.Errorf("附件超过 OMA 文件大小限制")
+		return "", contracts.AttachmentRejection("附件超过 OMA 文件大小限制")
 	}
 	return mediaType, nil
 }

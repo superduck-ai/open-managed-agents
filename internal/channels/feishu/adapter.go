@@ -1,6 +1,7 @@
 package feishu
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -136,6 +137,9 @@ func NormalizeMessage(msg *channeltypes.NormalizedMessage) (*contracts.Message, 
 		}
 	}
 	message := Message(msg)
+	if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw != nil && raw.Event != nil && raw.Event.Sender != nil && raw.Event.Sender.SenderId != nil {
+		message.UnionID = strings.TrimSpace(larkcore.StringValue(raw.Event.Sender.SenderId.UnionId))
+	}
 	if msg.RawContentType == "interactive" {
 		if raw, ok := msg.RawEvent.(*larkim.P2MessageReceiveV1); ok && raw.Event != nil && raw.Event.Message != nil {
 			message.CardContent = formatInteractiveCardContent(larkcore.StringValue(raw.Event.Message.Content), true)
@@ -156,12 +160,17 @@ func (f *Adapter) QueueInput(ctx context.Context, msg *contracts.Message) error 
 	normalized := &channeltypes.NormalizedMessage{
 		MessageID: msg.MessageID, ChatID: msg.ChatID, ChatType: msg.ChatType, UserID: msg.UserID,
 		Content: msg.Content, RawContentType: msg.RawContentType,
-		RawEvent: map[string]any{"root_id": msg.RootID, "thread_id": msg.ThreadID},
+		RawEvent: *msg,
 	}
 	f.Incoming.scope(batchKey).Push(f.Config.Context(), normalized, func(ctx context.Context, batch *channeltypes.BatchedDispatch) error {
-		message := Message(batch.Message)
+		message, ok := batch.Message.RawEvent.(contracts.Message)
+		if !ok {
+			return errors.New("飞书合批缺少原消息")
+		}
+		message.Content = batch.Message.Content
 		message.MessageIDs = batch.SourceIDs
-		return f.Config.Prepare(ctx, message, scopeKey)
+		message.UnionID = cmp.Or(message.UnionID, msg.UnionID)
+		return f.Config.Prepare(ctx, &message, scopeKey)
 	})
 	return nil
 }

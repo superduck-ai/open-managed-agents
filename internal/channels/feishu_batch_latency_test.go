@@ -2,6 +2,7 @@ package channels
 
 import (
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"slices"
 	"testing"
@@ -56,8 +57,8 @@ func TestFeishuIdleInputBypassesBatchDelay(t *testing.T) {
 }
 
 func TestFeishuBusyInputKeepsBatchWindow(t *testing.T) {
-	for _, initial := range []string{"空闲首条", "/help"} {
-		t.Run(initial, func(t *testing.T) {
+	for _, tc := range []struct{ initial, withID string }{{"空闲首条", "third"}, {"/help", "second"}} {
+		t.Run(tc.initial, func(t *testing.T) {
 			worker, _ := testWorker(t, &fakeRuntimeStore{}, "http://unused")
 			store := &batchLatencyStore{fakeRuntimeStore: &fakeRuntimeStore{}, prepared: make(chan db.ChannelInputBatch, 3), failure: errors.New("停止准备")}
 			worker.supervisor.store = store
@@ -67,7 +68,7 @@ func TestFeishuBusyInputKeepsBatchWindow(t *testing.T) {
 			config.DelayMs, config.LongDelayMs = time.Hour, time.Hour
 			adapter.Incoming = newFeishuInputPipelines(config)
 			t.Cleanup(adapter.Incoming.Dispose)
-			first := &channelMessage{MessageID: "first", MessageIDs: []string{"first"}, ChatID: "oc_1", ChatType: "p2p", UserID: "actor", Content: initial, Input: &db.ChannelInput{ScopeKey: "chat:oc_1"}}
+			first := &channelMessage{MessageID: "first", MessageIDs: []string{"first"}, ChatID: "oc_1", ChatType: "p2p", UserID: "actor", Content: tc.initial, Input: &db.ChannelInput{ScopeKey: "chat:oc_1"}}
 			if err := adapter.QueueInput(t.Context(), first); !errors.Is(err, store.failure) {
 				t.Fatalf("首条未准备: %v", err)
 			}
@@ -75,7 +76,11 @@ func TestFeishuBusyInputKeepsBatchWindow(t *testing.T) {
 			ticket := worker.enqueueScope("chat:oc_1")
 			defer worker.releaseScope(ticket)
 			for _, id := range []string{"second", "third"} {
-				if err := adapter.QueueInput(t.Context(), &channelMessage{MessageID: id, MessageIDs: []string{id}, ChatID: "oc_1", ChatType: "p2p", UserID: "actor", Content: id, Input: &db.ChannelInput{ScopeKey: "chat:oc_1"}}); err != nil {
+				unionID := ""
+				if id == tc.withID {
+					unionID = "on_user"
+				}
+				if err := adapter.QueueInput(t.Context(), &channelMessage{MessageID: id, MessageIDs: []string{id}, ChatID: "oc_1", ChatType: "p2p", UserID: "actor", UnionID: unionID, Content: id, Input: &db.ChannelInput{ScopeKey: "chat:oc_1"}}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -86,6 +91,10 @@ func TestFeishuBusyInputKeepsBatchWindow(t *testing.T) {
 			}
 			adapter.Incoming.FlushAll(t.Context())
 			batch := <-store.prepared
+			var merged channelMessage
+			if err := json.Unmarshal([]byte(batch.Payload), &merged); err != nil || merged.UnionID != "on_user" {
+				t.Fatalf("合批后未保留 union_id: %v", err)
+			}
 			if !slices.Equal(batch.MessageIDs, []string{"second", "third"}) {
 				t.Fatalf("后续消息未按原顺序合并: %v", batch.MessageIDs)
 			}

@@ -11,12 +11,17 @@ import (
 )
 
 type OAuthContext struct {
-	Channel db.ChannelRecord
-	Session db.Session
-	ActorID string
-	ChatID  string
-	APIKey  string
-	adapter channelAdapter
+	Channel  db.ChannelRecord
+	Session  db.Session
+	ActorID  string
+	ChatID   string
+	ChatType string
+	APIKey   string
+	adapter  channelAdapter
+}
+
+func allowsPersonalOAuth(channel db.ChannelRecord, chatType, chatID, actorID, scopeKey string) bool {
+	return chatType == "p2p" || groupOAuth(channel, chatType) && chatID != "" && actorID != "" && scopeMatchesChat(scopeKey, chatID) && strings.HasSuffix(scopeKey, actorScopeSuffix(actorID))
 }
 
 func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool {
@@ -35,9 +40,11 @@ func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool
 		ChannelID string `json:"channel_id"`
 		ScopeKey  string `json:"scope_id"`
 		ChatType  string `json:"chat_type"`
+		ActorID   string `json:"actor_id"`
+		ChatID    string `json:"chat_id"`
 		VaultID   string `json:"oauth_vault_id"`
 	}
-	if json.Unmarshal(session.Metadata, &metadata) != nil || metadata.ChatType != "p2p" ||
+	if json.Unmarshal(session.Metadata, &metadata) != nil ||
 		metadata.ChannelID == "" || metadata.ScopeKey == "" || metadata.VaultID == "" || !slices.Contains(session.VaultIDs, metadata.VaultID) {
 		return false
 	}
@@ -48,7 +55,7 @@ func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool
 		}
 		return false
 	}
-	if !channel.Enabled || channel.DeletedAt != nil || channel.BindingStatus != "bound" {
+	if !channel.Enabled || channel.DeletedAt != nil || channel.BindingStatus != "bound" || !allowsPersonalOAuth(channel, metadata.ChatType, metadata.ChatID, metadata.ActorID, metadata.ScopeKey) {
 		return false
 	}
 	boundSession, err := s.store.GetChannelSessionBinding(ctx, channel.ExternalID, metadata.ScopeKey)
@@ -81,13 +88,13 @@ func (s *Service) OAuthContext(ctx context.Context, channelID, sessionID string)
 	if legacyChatID, ok := strings.CutPrefix(scopeKey, "chat:"); chatID == "" && ok {
 		chatID = legacyChatID
 	}
-	if metadata["channel_id"] != channelID || metadata["app_id"] != worker.record.AppID || metadata["chat_type"] != "p2p" || metadata["actor_id"] == "" || chatID == "" || !scopeMatchesChat(scopeKey, chatID) {
-		return OAuthContext{}, errors.New("个人 OAuth 只能用于原操作者的私聊会话")
+	if metadata["channel_id"] != channelID || metadata["app_id"] != worker.record.AppID || !allowsPersonalOAuth(worker.record, metadata["chat_type"], chatID, metadata["actor_id"], scopeKey) || metadata["actor_id"] == "" || chatID == "" || !scopeMatchesChat(scopeKey, chatID) {
+		return OAuthContext{}, errors.New("个人 OAuth 只能用于原消息发送者的会话")
 	}
 	if worker.currentSession(ctx, scopeKey) != sessionID {
 		return OAuthContext{}, db.ErrNotFound
 	}
-	allowed, err := worker.cardAuthorized(ctx, channelActionValue{ChatType: "p2p", OpenID: metadata["actor_id"]}, metadata["actor_id"], chatID)
+	allowed, err := worker.cardAuthorized(ctx, channelActionValue{ChatType: metadata["chat_type"], OpenID: metadata["actor_id"]}, metadata["actor_id"], chatID)
 	if err != nil || !allowed {
 		return OAuthContext{}, errors.Join(db.ErrNotFound, err)
 	}
@@ -95,5 +102,5 @@ func (s *Service) OAuthContext(ctx context.Context, channelID, sessionID string)
 	if err != nil {
 		return OAuthContext{}, err
 	}
-	return OAuthContext{Channel: worker.record, Session: session, ActorID: metadata["actor_id"], ChatID: chatID, APIKey: key, adapter: worker.adapter}, nil
+	return OAuthContext{Channel: worker.record, Session: session, ActorID: metadata["actor_id"], ChatID: chatID, ChatType: metadata["chat_type"], APIKey: key, adapter: worker.adapter}, nil
 }

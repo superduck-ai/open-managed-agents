@@ -349,7 +349,7 @@ function PairingProviderField({
   const options = (query.data ?? []).filter((p) => p.enabled && p.configured && p.default_secret_name);
   return (
     <div className="space-y-2">
-      <Label htmlFor={fieldId}>{msg('managedAgents.channels.pairingProvider', '私聊配对授权')}</Label>
+      <Label htmlFor={fieldId}>{msg('managedAgents.channels.pairingProvider', '个人授权（私聊和群聊共用）')}</Label>
       <Select
         value={value || 'none'}
         onValueChange={(v) => onChange(v === 'none' ? '' : (v ?? ''))}
@@ -370,6 +370,14 @@ function PairingProviderField({
           ))}
         </SelectContent>
       </Select>
+      {value && (
+        <p className="text-xs text-muted-foreground">
+          {msg(
+            'managedAgents.channels.pairingProviderHint',
+            '群成员首次 @ 机器人时，如需授权，机器人会私发授权卡片。授权后自动回复到原群，群成员可见。',
+          )}
+        </p>
+      )}
       {query.isError && (
         <p role="alert">
           {msg(

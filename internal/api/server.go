@@ -198,7 +198,9 @@ func NewServer(deps ServerDeps) *Server {
 	codeSessionService.WithSessionSkills(filestoreService)
 	filestoreHandler := filestoreapi.NewHandler(deps.Config, filestoreService, componentLogger("filestore"))
 	channelLogger := componentLogger("channels")
+	feishuNames := feishu.NewActorNameResolver(deps.Config.Auth.Feishu.AppID, deps.Config.Auth.Feishu.AppSecret)
 	channelService := channels.NewService(deps.Config, deps.DB, channelLogger, deps.VaultSecrets, channels.Dependencies{
+		FeishuNames:       feishuNames,
 		Adapters:          map[string]channelcontracts.AdapterFactory{"feishu": feishu.New},
 		Registrar:         feishu.Registrar{},
 		TokenURL:          feishu.TokenURL,
@@ -209,6 +211,11 @@ func NewServer(deps ServerDeps) *Server {
 	identityService := identities.NewService(deps.DB, componentLogger("identities"))
 	if deps.InvitationJobs != nil {
 		identityService.UseCleanupQueue(identities.NewRiverCleanup(deps.InvitationJobs))
+	}
+	if feishuNames != nil {
+		if err := identityService.UseActorNameResolver(channelService.ActorName); err != nil {
+			channelLogger.Warn("初始化个人身份查名失败", "error", err)
+		}
 	}
 	channelService.UseIdentities(identityService)
 	identityHandler := identities.NewHandler(identityService, componentLogger("identities"))

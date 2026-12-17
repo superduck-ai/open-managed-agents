@@ -18,8 +18,11 @@ type ReplyStream struct {
 }
 
 func (s *ReplyStream) Update(ctx context.Context, reply contracts.Reply) error {
-	request := larkim.NewPatchMessageReqBuilder().MessageId(s.messageID).Body(larkim.NewPatchMessageReqBodyBuilder().Content(Render(reply)).Build()).Build()
-	response, err := s.Client.Im.V1.Message.Patch(ctx, request)
+	content, custom := RenderWithMeta(reply)
+	response, err := s.patch(ctx, content)
+	if err == nil && custom && !response.Success() {
+		response, err = s.patch(ctx, RenderFallback(reply))
+	}
 	if err != nil {
 		return err
 	}
@@ -28,6 +31,12 @@ func (s *ReplyStream) Update(ctx context.Context, reply contracts.Reply) error {
 	}
 	return nil
 }
+
+func (s *ReplyStream) patch(ctx context.Context, content string) (*larkim.PatchMessageResp, error) {
+	request := larkim.NewPatchMessageReqBuilder().MessageId(s.messageID).Body(larkim.NewPatchMessageReqBodyBuilder().Content(content).Build()).Build()
+	return s.Client.Im.V1.Message.Patch(ctx, request)
+}
+
 func (s *ReplyStream) Receipt() string { return s.messageID }
 func (w *Adapter) ResumeReply(receipt string) contracts.ReplyStream {
 	return &ReplyStream{Client: w.Client, messageID: receipt}

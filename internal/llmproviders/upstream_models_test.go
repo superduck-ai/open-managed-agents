@@ -9,10 +9,13 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/config"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func TestListUpstreamModelsRejectsMissingClientAndNonSuccess(t *testing.T) {
-	if _, err := ListUpstreamModels(context.Background(), nil, Upstream{BaseURL: "https://example.com"}); !errors.Is(err, ErrUpstreamModels) {
+	if _, err := ListUpstreamModels(context.Background(), nil, Upstream{BaseURL: "https://example.com"}, config.OptionalLLMProvidersConfig{}); !errors.Is(err, ErrUpstreamModels) {
 		t.Fatalf("ListUpstreamModels() error = %v, want ErrUpstreamModels", err)
 	}
 
@@ -20,7 +23,7 @@ func TestListUpstreamModelsRejectsMissingClientAndNonSuccess(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	t.Cleanup(server.Close)
-	_, err := ListUpstreamModels(context.Background(), server.Client(), Upstream{BaseURL: server.URL, APIKey: "secret"})
+	_, err := ListUpstreamModels(context.Background(), server.Client(), Upstream{BaseURL: server.URL, APIKey: "secret"}, config.OptionalLLMProvidersConfig{})
 	if !errors.Is(err, ErrUpstreamModels) {
 		t.Fatalf("ListUpstreamModels() error = %v, want ErrUpstreamModels", err)
 	}
@@ -41,14 +44,14 @@ func TestListUpstreamModelsReadsAnthropicModelIDs(t *testing.T) {
 	modelIDs, err := ListUpstreamModels(context.Background(), NewHTTPClient(time.Second), Upstream{
 		BaseURL: server.URL + "/anthropic",
 		APIKey:  "live-secret",
-	})
+	}, config.OptionalLLMProvidersConfig{})
 	if err != nil {
 		t.Fatalf("ListUpstreamModels() error = %v", err)
 	}
 	if gotPath != "/anthropic/v1/models" || gotKey != "live-secret" || gotBearer != "Bearer live-secret" || gotVersion != anthropicVersion {
 		t.Fatalf("upstream request path=%q key=%q bearer=%q version=%q", gotPath, gotKey, gotBearer, gotVersion)
 	}
-	if len(modelIDs) != 2 || modelIDs[0] != "glm-4.7" || modelIDs[1] != "kimi-k2.5" {
+	if len(modelIDs) != 2 || modelIDs[0].ID != "glm-4.7" || modelIDs[1].ID != "kimi-k2.5" {
 		t.Fatalf("model IDs = %#v", modelIDs)
 	}
 }
@@ -111,36 +114,36 @@ func TestListUpstreamModelsAcceptsBearerAndRejectsErrorEnvelope(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	if _, err := parseUpstreamModelIDs([]byte(`{"code":1001,"msg":"missing Authorization","success":false}`)); !errors.Is(err, ErrUpstreamModels) {
-		t.Fatalf("parseUpstreamModelIDs(error envelope) error = %v, want ErrUpstreamModels", err)
+	if _, err := parseUpstreamModels([]byte(`{"code":1001,"msg":"missing Authorization","success":false}`), config.ModelListFields{}); !errors.Is(err, ErrUpstreamModels) {
+		t.Fatalf("parseUpstreamModels(error envelope) error = %v, want ErrUpstreamModels", err)
 	}
 
 	modelIDs, err := ListUpstreamModels(context.Background(), NewHTTPClient(time.Second), Upstream{
 		BaseURL: server.URL + "/api/anthropic",
 		APIKey:  "live-secret",
-	})
+	}, config.OptionalLLMProvidersConfig{})
 	if err != nil {
 		t.Fatalf("ListUpstreamModels() error = %v", err)
 	}
-	if len(modelIDs) != 2 || modelIDs[0] != "glm-4.7" || modelIDs[1] != "glm-5.3" {
+	if len(modelIDs) != 2 || modelIDs[0].ID != "glm-4.7" || modelIDs[1].ID != "glm-5.3" {
 		t.Fatalf("model IDs = %#v", modelIDs)
 	}
 }
 
 func TestParseUpstreamModelIDsDistinguishesEmptyAndMalformedPages(t *testing.T) {
-	modelIDs, err := parseUpstreamModelIDs([]byte(`{"data":[]}`))
+	modelIDs, err := parseUpstreamModels([]byte(`{"data":[]}`), config.ModelListFields{})
 	if err != nil || len(modelIDs) != 0 {
-		t.Fatalf("parseUpstreamModelIDs(empty) = (%#v, %v), want empty success", modelIDs, err)
+		t.Fatalf("parseUpstreamModels(empty) = (%#v, %v), want empty success", modelIDs, err)
 	}
-	if _, err := parseUpstreamModelIDs([]byte(`{"object":"list"}`)); !errors.Is(err, ErrUpstreamModels) {
-		t.Fatalf("parseUpstreamModelIDs(missing data) error = %v, want ErrUpstreamModels", err)
+	if _, err := parseUpstreamModels([]byte(`{"object":"list"}`), config.ModelListFields{}); !errors.Is(err, ErrUpstreamModels) {
+		t.Fatalf("parseUpstreamModels(missing data) error = %v, want ErrUpstreamModels", err)
 	}
 }
 
-func TestMergeModelIDsKeepsExistingOrderAndCaps(t *testing.T) {
-	merged := MergeModelIDs([]string{"kimi-k2.5", ""}, []string{"glm-4.7", "kimi-k2.5", "qwen-max"}, 2)
-	if len(merged) != 2 || merged[0] != "kimi-k2.5" || merged[1] != "glm-4.7" {
-		t.Fatalf("MergeModelIDs() = %#v", merged)
+func TestMergeModelsKeepsExistingOrderAndCaps(t *testing.T) {
+	merged := MergeModels(db.LLMModels{{ID: "kimi-k2.5"}, {}}, db.LLMModels{{ID: "glm-4.7"}, {ID: "kimi-k2.5"}, {ID: "qwen-max"}}, 2)
+	if len(merged) != 2 || merged[0].ID != "kimi-k2.5" || merged[1].ID != "glm-4.7" {
+		t.Fatalf("MergeModels() = %#v", merged)
 	}
 }
 
@@ -161,8 +164,8 @@ func TestDeepSeekAnthropicModelsUseDocumentedListEndpoint(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"deepseek-v4-pro"}]}`)), Header: make(http.Header)}, nil
 	})}
 	for _, base := range []string{"https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1/messages"} {
-		ids, err := ListUpstreamModels(t.Context(), client, Upstream{BaseURL: base, APIKey: "test-key"})
-		if err != nil || len(ids) != 1 || ids[0] != "deepseek-v4-pro" {
+		ids, err := ListUpstreamModels(t.Context(), client, Upstream{BaseURL: base, APIKey: "test-key"}, config.OptionalLLMProvidersConfig{})
+		if err != nil || len(ids) != 1 || ids[0].ID != "deepseek-v4-pro" {
 			t.Fatalf("ListUpstreamModels() = %v, %v", ids, err)
 		}
 	}

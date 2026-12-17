@@ -1,5 +1,5 @@
 import type { useI18n } from '../../shared/i18n';
-import type { APIBackend, LLMProvider, LLMProviderInput } from './api';
+import type { APIBackend, LLMModel, LLMProvider, LLMProviderInput } from './api';
 import { newModelDraft, parseContextWindow, type ProviderModelDraft } from './ProviderModelsEditor';
 import { isValidSlug } from './catalog';
 
@@ -26,17 +26,7 @@ export function providerForm(
         slug: provider.slug,
         baseUrl: provider.base_url,
         apiKey: '',
-        models:
-          provider.models.length > 0
-            ? provider.models.map((model) => ({
-                ...newModelDraft(model.id),
-                imageInput: model.image_input,
-                name: model.name ?? '',
-                maxOutputTokens: String(model.max_output_tokens ?? ''),
-                inputModalities: model.input_modalities,
-                contextWindow: String(model.context_window ?? ''),
-              }))
-            : [newModelDraft()],
+        models: provider.models.length > 0 ? provider.models.map(providerModelDraft) : [newModelDraft()],
       }
     : {
         apiBackend: 'messages',
@@ -46,6 +36,17 @@ export function providerForm(
         apiKey: '',
         models: [newModelDraft()],
       };
+}
+
+export function providerModelDraft(model: LLMModel): ProviderModelDraft {
+  return {
+    ...newModelDraft(model.id),
+    imageInput: model.image_input,
+    name: model.name ?? '',
+    maxOutputTokens: String(model.max_output_tokens ?? ''),
+    inputModalities: model.input_modalities,
+    contextWindow: String(model.context_window ?? ''),
+  };
 }
 
 function hasModelParameters(model: ProviderModelDraft): boolean {

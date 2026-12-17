@@ -16,7 +16,7 @@ import { defaultWorkspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
 import { resetTestDom } from '../../test/setup';
 import { LLMModelsPage } from './LLMModelsPage';
-import type { LLMProvider } from './api';
+import type { LLMModel, LLMProvider } from './api';
 
 const testingLibrary = await import('@testing-library/react');
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
@@ -641,7 +641,13 @@ describe('LLM models page', () => {
 
   test('creates an organization default using organization preview and persistence endpoints', async () => {
     resetTestDom('https://oma.duck.ai/settings/llm');
-    const api = mockProvidersApi(['shared-model']);
+    const discovered: LLMModel = {
+      id: 'shared-model',
+      context_window: 200000,
+      max_output_tokens: 32768,
+      input_modalities: ['text', 'image'],
+    };
+    const api = mockProvidersApi(['shared-model'], { previewModels: [discovered] });
     renderPage('en', 'admin', 'organization');
     await screen.findByText('No providers yet');
     fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
@@ -668,13 +674,20 @@ describe('LLM models page', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Organization default models' }));
     expect(await screen.findByText('org-gateway/shared-model')).toBeTruthy();
-    expect(
-      api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body?.slug,
-    ).toBe('org-gateway');
+    const saved = api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'));
+    expect(saved?.body?.slug).toBe('org-gateway');
+    expect(saved?.body?.models).toEqual([discovered]);
     expect(api.requests.every((request) => !request.url.includes('/workspaces/'))).toBe(true);
     fireEvent.click(screen.getByRole('button', { name: 'Organization default' }));
     expect(screen.getByRole('button', { name: 'Edit' })).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Delete' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    const editor = within(screen.getByRole('dialog', { name: 'Edit provider' }));
+    fireEvent.click(editor.getByRole('button', { name: 'Model parameters 1' }));
+    expect(editor.getByLabelText('Context window 1')).toHaveProperty('value', '200000');
+    expect(editor.getByLabelText('Maximum output tokens 1')).toHaveProperty('value', '32768');
+    expect(editor.getByRole('checkbox', { name: 'Text' }).getAttribute('aria-checked')).toBe('true');
+    expect(editor.getByRole('checkbox', { name: 'Image' }).getAttribute('aria-checked')).toBe('true');
   });
 
   test('目录读取被拒绝时显示无权限而不是通用失败', async () => {
@@ -1456,6 +1469,7 @@ function mockProvidersApi(
     initialProviders?: LLMProvider[];
     organizationProvider?: LLMProvider;
     organizationProviders?: LLMProvider[];
+    previewModels?: LLMModel[];
     previewStatus?: number;
     previewCode?: string;
     previewMessage?: string;
@@ -1496,7 +1510,7 @@ function mockProvidersApi(
       if (options.previewStatus && options.previewStatus >= 400) {
         return jsonResponse(providerError(options.previewCode, options.previewMessage), options.previewStatus);
       }
-      return jsonResponse({ models: liveModelIds.map((id) => ({ id })) });
+      return jsonResponse({ models: options.previewModels ?? liveModelIds.map((id) => ({ id })) });
     }
     if (url.includes('/models/sync') && method === 'POST') {
       const providerID = url.match(/\/llm_providers\/([^/?]+)\/models\/sync$/)?.[1];

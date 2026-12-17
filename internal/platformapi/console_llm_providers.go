@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
@@ -53,35 +54,35 @@ type llmProviderResponse struct {
 	Scope       string                      `json:"scope,omitempty"`
 }
 
-func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, presetsFile string, capabilities *modelcaps.Store) {
+func RegisterConsoleLLMProviderRoutes(r chi.Router, database *db.DB, secretService *secrets.Service, presetsFile string, capabilities *modelcaps.Store, settings config.OptionalLLMProvidersConfig) {
 	registerConsoleLLMProviderPresets(r, presetsFile)
 	registerConsoleLLMModelCapabilities(r, capabilities)
-	client := llmproviders.NewHTTPClient(15 * time.Second)
+	discovery := providerModelDiscovery{client: llmproviders.NewHTTPClient(15 * time.Second), capabilities: capabilities, settings: settings}
 	r.Route("/llm_provider", func(r chi.Router) {
 		r.Get("/", getConsoleOrganizationLLMProvider(database))
-		r.Put("/", putConsoleOrganizationLLMProvider(database, secretService))
+		r.Put("/", putConsoleOrganizationLLMProvider(database, secretService, capabilities))
 		r.Delete("/", deleteConsoleOrganizationLLMProvider(database))
-		r.Post("/preview_models", previewConsoleOrganizationLLMProviderModels(database, client))
-		r.Post("/models/sync", syncConsoleOrganizationLLMProviderModels(database, secretService, client, true))
-		r.Post("/models/preview", syncConsoleOrganizationLLMProviderModels(database, secretService, client, false))
+		r.Post("/preview_models", discovery.preview(database))
+		r.Post("/models/sync", discovery.syncOrganization(database, secretService, true))
+		r.Post("/models/preview", discovery.syncOrganization(database, secretService, false))
 	})
 	r.Route("/llm_providers", func(r chi.Router) {
 		r.Get("/", listConsoleLLMProviders(database))
-		r.Post("/", createConsoleLLMProvider(database, secretService))
-		r.Post("/preview_models", previewConsoleLLMProviderModels(database, client))
-		r.Put("/{providerId}", updateConsoleLLMProvider(database, secretService))
+		r.Post("/", createConsoleLLMProvider(database, secretService, capabilities))
+		r.Post("/preview_models", discovery.preview(database))
+		r.Put("/{providerId}", updateConsoleLLMProvider(database, secretService, capabilities))
 		r.Delete("/{providerId}", deleteConsoleLLMProvider(database))
-		r.Post("/{providerId}/models/sync", syncConsoleLLMProviderModels(database, secretService, client, true))
-		r.Post("/{providerId}/models/preview", syncConsoleLLMProviderModels(database, secretService, client, false))
+		r.Post("/{providerId}/models/sync", discovery.sync(database, secretService, true))
+		r.Post("/{providerId}/models/preview", discovery.sync(database, secretService, false))
 	})
 	r.Route("/workspaces/{workspaceId}/llm_providers", func(r chi.Router) {
 		r.Get("/", listConsoleLLMProviders(database))
-		r.Post("/", createConsoleLLMProvider(database, secretService))
-		r.Post("/preview_models", previewConsoleLLMProviderModels(database, client))
-		r.Put("/{providerId}", updateConsoleLLMProvider(database, secretService))
+		r.Post("/", createConsoleLLMProvider(database, secretService, capabilities))
+		r.Post("/preview_models", discovery.preview(database))
+		r.Put("/{providerId}", updateConsoleLLMProvider(database, secretService, capabilities))
 		r.Delete("/{providerId}", deleteConsoleLLMProvider(database))
-		r.Post("/{providerId}/models/sync", syncConsoleLLMProviderModels(database, secretService, client, true))
-		r.Post("/{providerId}/models/preview", syncConsoleLLMProviderModels(database, secretService, client, false))
+		r.Post("/{providerId}/models/sync", discovery.sync(database, secretService, true))
+		r.Post("/{providerId}/models/preview", discovery.sync(database, secretService, false))
 	})
 }
 
@@ -104,7 +105,7 @@ func listConsoleLLMProviders(database *db.DB) http.HandlerFunc {
 	}
 }
 
-func createConsoleLLMProvider(database *db.DB, secretService *secrets.Service) http.HandlerFunc {
+func createConsoleLLMProvider(database *db.DB, secretService *secrets.Service, capabilities *modelcaps.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
@@ -146,7 +147,7 @@ func createConsoleLLMProvider(database *db.DB, secretService *secrets.Service) h
 			Slug:                 slug,
 			BaseURL:              baseURL,
 			APIKeyLast4:          lastFour(apiKey),
-			Models:               models,
+			Models:               llmproviders.ApplyNewModelDefaults(models, nil, capabilities),
 			CreatedAt:            now,
 			UpdatedAt:            now,
 		}
@@ -170,7 +171,7 @@ func createConsoleLLMProvider(database *db.DB, secretService *secrets.Service) h
 	}
 }
 
-func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service) http.HandlerFunc {
+func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service, capabilities *modelcaps.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
@@ -207,7 +208,7 @@ func updateConsoleLLMProvider(database *db.DB, secretService *secrets.Service) h
 		if body.Models == nil {
 			models = current.Models.WithIDs(body.ModelIDs)
 		}
-		current.Models = models
+		current.Models = llmproviders.ApplyNewModelDefaults(models, current.Models, capabilities)
 		current.UpdatedAt = time.Now().UTC()
 		if body.APIKey != nil && strings.TrimSpace(*body.APIKey) != "" {
 			apiKey := strings.TrimSpace(*body.APIKey)

@@ -107,11 +107,10 @@ function OrganizationModelsPage() {
         throw new Error(
           msg('llmModels.manageDenied', 'Only the creator or an organization administrator can manage this provider.'),
         );
-      if (!apiKey && provider)
-        return (await previewSavedProviderModels(orgUuid, provider, csrfToken)).models.map((model) => model.id);
+      if (!apiKey && provider) return (await previewSavedProviderModels(orgUuid, provider, csrfToken)).models;
       const input = { base_url: baseUrl, api_key: apiKey, api_backend: apiBackend };
       const preview = await previewOrganizationProviderModels(orgUuid, input, csrfToken);
-      return preview.models.map((model) => model.id);
+      return preview.models;
     },
     [csrfToken, msg, orgUuid],
   );

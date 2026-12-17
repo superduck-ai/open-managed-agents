@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
+	"slices"
 	"strings"
+
+	"github.com/superduck-ai/open-managed-agents/internal/config"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 const (
@@ -19,29 +22,29 @@ const (
 var ErrUpstreamModels = errors.New("failed to list models from provider")
 
 type upstreamModelsResponse struct {
-	Data    *[]upstreamModel `json:"data"`
-	Success *bool            `json:"success"`
-	Error   json.RawMessage  `json:"error"`
+	Data    []json.RawMessage `json:"data"`
+	Success *bool             `json:"success"`
+	Error   json.RawMessage   `json:"error"`
 }
 
 type upstreamModel struct {
 	ID string `json:"id"`
 }
 
-func ListUpstreamModels(ctx context.Context, client *http.Client, upstream Upstream) ([]string, error) {
+func ListUpstreamModels(ctx context.Context, client *http.Client, upstream Upstream, settings config.OptionalLLMProvidersConfig) (db.LLMModels, error) {
 	if client == nil {
 		return nil, ErrUpstreamModels
 	}
-	endpoint, err := Endpoint(upstream.BaseURL, "/v1/models", "")
+	parsed, err := config.ParseLLMProviderBaseURL(upstream.BaseURL)
 	if err != nil {
 		return nil, err
 	}
-	parsed, _ := url.Parse(endpoint)
+	fields := settings.FieldsForBaseURL(parsed)
+	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/v1/models"
 	if parsed.Host == "api.deepseek.com" && parsed.Path == "/anthropic/v1/models" {
 		parsed.Path = "/models"
-		endpoint = parsed.String()
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", ErrUpstreamModels, err.Error())
 	}
@@ -63,10 +66,10 @@ func ListUpstreamModels(ctx context.Context, client *http.Client, upstream Upstr
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, fmt.Errorf("%w: status %d", ErrUpstreamModels, response.StatusCode)
 	}
-	return parseUpstreamModelIDs(body)
+	return parseUpstreamModels(body, fields)
 }
 
-func parseUpstreamModelIDs(body []byte) ([]string, error) {
+func parseUpstreamModels(body []byte, fields config.ModelListFields) (db.LLMModels, error) {
 	var page upstreamModelsResponse
 	if err := json.Unmarshal(body, &page); err != nil {
 		return nil, fmt.Errorf("%w: invalid JSON", ErrUpstreamModels)
@@ -77,38 +80,96 @@ func parseUpstreamModelIDs(body []byte) ([]string, error) {
 	if page.Data == nil {
 		return nil, fmt.Errorf("%w: response is missing data", ErrUpstreamModels)
 	}
-	rawModelIDs := make([]string, 0, len(*page.Data))
-	for _, model := range *page.Data {
-		rawModelIDs = append(rawModelIDs, model.ID)
+	models := make(db.LLMModels, 0, len(page.Data))
+	seen := make(map[string]bool, len(page.Data))
+	for _, raw := range page.Data {
+		var item upstreamModel
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return nil, fmt.Errorf("%w: invalid model", ErrUpstreamModels)
+		}
+		if item.ID == "" || seen[item.ID] {
+			continue
+		}
+		seen[item.ID] = true
+		model := db.LLMModel{ID: item.ID}
+		if fields != (config.ModelListFields{}) {
+			readUpstreamCapabilities(raw, fields, &model)
+		}
+		models = append(models, model)
 	}
-	if len(rawModelIDs) == 0 {
-		return []string{}, nil
-	}
-	return MergeModelIDs(nil, rawModelIDs, len(rawModelIDs)), nil
+	return models, nil
 }
 
-func MergeModelIDs(existing, incoming []string, max int) []string {
-	if max < 1 {
-		return nil
+func readUpstreamCapabilities(raw json.RawMessage, fields config.ModelListFields, model *db.LLMModel) {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return
 	}
-	merged := make([]string, 0, len(existing)+len(incoming))
-	seen := make(map[string]struct{}, len(existing)+len(incoming))
-	for _, values := range [][]string{existing, incoming} {
-		for _, value := range values {
-			if value == "" {
-				continue
-			}
-			if _, exists := seen[value]; exists {
-				continue
-			}
-			seen[value] = struct{}{}
-			merged = append(merged, value)
-			if len(merged) == max {
-				return merged
-			}
+	model.ContextWindow = upstreamTokenLimit(object, fields.ContextWindow)
+	model.MaxOutputTokens = upstreamTokenLimit(object, fields.MaxOutputTokens)
+	if model.ContextWindow != nil && model.MaxOutputTokens != nil && *model.MaxOutputTokens >= *model.ContextWindow {
+		model.MaxOutputTokens = nil
+	}
+	var modalities []string
+	if err := json.Unmarshal(upstreamField(object, fields.InputModalities), &modalities); err != nil {
+		return
+	}
+	for _, modality := range modalities {
+		if (modality == "text" || modality == "image") && !slices.Contains(model.InputModalities, modality) {
+			model.InputModalities = append(model.InputModalities, modality)
 		}
 	}
-	return merged
+}
+
+func upstreamTokenLimit(object map[string]json.RawMessage, path string) *int {
+	var tokens int
+	if err := json.Unmarshal(upstreamField(object, path), &tokens); err == nil && validModelTokenLimit(tokens) {
+		return &tokens
+	}
+	return nil
+}
+
+func upstreamField(object map[string]json.RawMessage, path string) json.RawMessage {
+	if path == "" {
+		return nil
+	}
+	field, rest, nested := strings.Cut(path, ".")
+	for nested {
+		var child map[string]json.RawMessage
+		if err := json.Unmarshal(object[field], &child); err != nil {
+			return nil
+		}
+		object = child
+		field, rest, nested = strings.Cut(rest, ".")
+	}
+	return object[field]
+}
+
+func MergeModels(existing, incoming db.LLMModels, limit int) db.LLMModels {
+	if limit < 1 {
+		return nil
+	}
+	size := min(limit, len(existing)+len(incoming))
+	models := make(db.LLMModels, 0, size)
+	positions := make(map[string]int, size)
+	for _, model := range existing {
+		if position, saved := positions[model.ID]; saved {
+			models[position] = model
+		} else if model.ID != "" && len(models) < limit {
+			positions[model.ID] = len(models)
+			models = append(models, model)
+		}
+	}
+	for _, model := range incoming {
+		if len(models) == limit {
+			break
+		}
+		if _, saved := positions[model.ID]; !saved && model.ID != "" {
+			positions[model.ID] = len(models)
+			models = append(models, model)
+		}
+	}
+	return models
 }
 
 func (page upstreamModelsResponse) rejected() bool {

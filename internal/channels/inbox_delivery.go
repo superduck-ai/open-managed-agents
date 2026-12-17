@@ -4,9 +4,8 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
-	"strings"
 
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -42,7 +41,7 @@ func (w *channelWorker) inputContent(ctx context.Context, apiKey, sessionID stri
 			return nil, nil, err
 		}
 		if len(prepared.Skipped) > 0 {
-			return nil, nil, fmt.Errorf("原批次存在跳过的附件，本轮未提交：%s", strings.Join(prepared.Skipped, "、"))
+			return nil, nil, contracts.AttachmentRejection("原批次存在跳过的附件，请重新发送完整消息。")
 		}
 		if !prepared.Preparing {
 			return prepared.Content, prepared.Mounted, nil

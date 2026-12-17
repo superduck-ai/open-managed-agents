@@ -1,6 +1,8 @@
 package codesessions
 
 import (
+	"context"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -100,5 +102,39 @@ func TestBrainClaimTransportSelectsShortLease(t *testing.T) {
 	}
 	if got := leaseTimingsForTransport("claim"); got.TTL != 20*time.Second || got.Grace != 10*time.Second {
 		t.Fatalf("claim lease = %+v", got)
+	}
+}
+
+func TestBrainClaimSemaphoreRespectsDeadlineAndNonBlocking(t *testing.T) {
+	service := &Service{brainClaimSem: make(chan struct{}, 2)}
+	service.brainClaimSem <- struct{}{}
+	service.brainClaimSem <- struct{}{}
+
+	if release, ok, err := service.acquireBrainClaimSlot(t.Context(), time.Now(), true); err != nil || ok || release != nil {
+		t.Fatalf("non-blocking full slot = (releaseNil=%t, %t, %v), want (true, false, nil)", release == nil, ok, err)
+	}
+
+	start := time.Now()
+	if release, ok, err := service.acquireBrainClaimSlot(t.Context(), start.Add(40*time.Millisecond), false); err != nil || ok || release != nil {
+		t.Fatalf("deadline full slot = (releaseNil=%t, %t, %v), want (true, false, nil)", release == nil, ok, err)
+	}
+	if elapsed := time.Since(start); elapsed < 30*time.Millisecond || elapsed > time.Second {
+		t.Fatalf("deadline wait = %s, want ~40ms", elapsed)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, ok, err := service.acquireBrainClaimSlot(ctx, time.Now().Add(time.Second), false); !errors.Is(err, context.Canceled) || ok {
+		t.Fatalf("canceled slot = (%t, %v), want (false, context.Canceled)", ok, err)
+	}
+
+	<-service.brainClaimSem
+	release, ok, err := service.acquireBrainClaimSlot(t.Context(), time.Now().Add(time.Second), false)
+	if err != nil || !ok || release == nil {
+		t.Fatalf("available slot = (releaseNil=%t, %t, %v), want acquired", release == nil, ok, err)
+	}
+	release()
+	if got := len(service.brainClaimSem); got != 1 {
+		t.Fatalf("occupied slots after release = %d, want 1", got)
 	}
 }

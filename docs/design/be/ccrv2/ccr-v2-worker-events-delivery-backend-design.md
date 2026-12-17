@@ -98,7 +98,8 @@ Publish initialize 和历史，并在全部 PubAck 后更新 active。部分发�
 - `MaxAckPending`：不显式指定，当前 NATS 2.14.6 默认 1000；
 - `MaxDeliver=-1`；
 - backoff 为 1 分钟、5 分钟、15 分钟，之后保持 15 分钟；
-- 单次 pull batch 为 1。
+- 单次 pull batch 为 1；
+- 订阅时两条 lane 并行创建/绑定 consumer，单进程通过信号量限制最多 8 路并发 ensure；当前版本保持默认 FileStorage 创建，同时在遇到 NATS `storage` 不可变冲突时校验 `FilterSubject` / `AckPolicy` / `DeliverPolicy` 后按已有 consumer 的存储类型更新可变配置（含 `InactiveThreshold`），作为后续两阶段切换 `MemoryStorage=true` 且支持无停机回滚的兼容基线。空闲 consumer 继续依赖 `InactiveThreshold` 自动回收，公开会话退役时由 `reclaimClosedSubscription` 清理。
 
 SSE 断开只关闭当前 pull subscription，不删除 consumer。新的 API 实例重新绑定同名 consumer 后继续
 未 ACK 消息。

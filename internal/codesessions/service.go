@@ -47,6 +47,7 @@ type Service struct {
 	attachmentHTTP         *http.Client
 	attachmentMaxBytes     int64
 	sessionPorts           *sessionports.Settings
+	brainClaimSem          chan struct{}
 	toolOAuthAvailable     func(context.Context, db.CodeSession) bool
 }
 
@@ -99,6 +100,7 @@ func NewServiceWithCredentials(database *db.DB, credentials *SessionCredentials,
 		attachmentHTTP:  newMessageImageHTTPClient(),
 		db:              database, credentials: credentials, logger: logger,
 		workerEvents: broker, workerEventAcks: workerevents.NewMemoryAcknowledgementStore(),
+		brainClaimSem: make(chan struct{}, brainClaimMaxConcurrentDB),
 	}
 }
 

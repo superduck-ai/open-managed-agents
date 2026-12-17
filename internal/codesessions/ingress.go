@@ -147,8 +147,13 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", err.Error()))
 		return
 	}
+	if record.LastInternalSequenceNum <= cursor {
+		httpapi.WriteJSON(w, http.StatusOK, codeSessionInternalEventsPageResponse{Data: []any{}})
+		return
+	}
 	events, hasMore, err := h.service.eventPayloads.ListCodeSessionInternalEventsPage(r.Context(), db.ListCodeSessionInternalEventsPageParams{
 		WorkspaceUUID:         record.WorkspaceUUID,
+		CodeSessionUUID:       record.UUID,
 		CodeSessionExternalID: codeSessionID,
 		Subagents:             strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("subagents")), "true"),
 		AfterSequence:         cursor,
@@ -163,14 +168,17 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 	for _, event := range events {
 		data = append(data, codeSessionInternalEventResponse(event))
 	}
-	var nextCursor any
+	var nextCursor *string
 	if hasMore && len(events) > 0 {
-		nextCursor = strconv.FormatInt(events[len(events)-1].SequenceNum, 10)
+		v := strconv.FormatInt(events[len(events)-1].SequenceNum, 10)
+		nextCursor = &v
 	}
-	httpapi.WriteJSON(w, http.StatusOK, map[string]any{
-		"data":        data,
-		"next_cursor": nextCursor,
-	})
+	httpapi.WriteJSON(w, http.StatusOK, codeSessionInternalEventsPageResponse{Data: data, NextCursor: nextCursor})
+}
+
+type codeSessionInternalEventsPageResponse struct {
+	Data       []any   `json:"data"`
+	NextCursor *string `json:"next_cursor"`
 }
 
 func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *http.Request) {

@@ -25,6 +25,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/deploymentjobs"
 	"github.com/superduck-ai/open-managed-agents/internal/deployments"
 	"github.com/superduck-ai/open-managed-agents/internal/diagnostics"
+	"github.com/superduck-ai/open-managed-agents/internal/e2bbilling"
 	"github.com/superduck-ai/open-managed-agents/internal/environments"
 	"github.com/superduck-ai/open-managed-agents/internal/evaluations"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
@@ -43,6 +44,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/redisclient"
 	"github.com/superduck-ai/open-managed-agents/internal/riverjobs"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
+	"github.com/superduck-ai/open-managed-agents/internal/sandboxcost"
 	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
@@ -244,6 +246,11 @@ func run(bootstrap *slog.Logger) (err error) {
 	evaluationJobs := evaluations.NewJobs(evaluationRunner)
 	evaluationJobs.Register(workers)
 	identities.RegisterWorkers(workers, database, logger.With("component", "identities"))
+	sandboxCosts, sandboxCostSync, err := newSandboxCost(cfg, database, logger)
+	if err != nil {
+		return err
+	}
+	sandboxCostSync.Register(workers)
 
 	jobClient, err := riverjobs.NewClient(database, logger.With("component", "river_jobs"), workers, queues)
 	if err != nil {
@@ -251,6 +258,7 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	if err := configurePeriodicJobs(ctx, jobClient, []periodicJob{
 		{"sandbox lifecycle", lifecycle}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
+		{"sandbox cost", sandboxCostSync},
 	}); err != nil {
 		return err
 	}
@@ -274,6 +282,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		InvitationJobs:         jobClient,
 		Prebuilds:              prebuilds,
 		SandboxLifecycle:       lifecycle,
+		SandboxCosts:           sandboxCosts,
 		Config:                 cfg,
 		DB:                     database,
 		Deployments:            deploymentStore,
@@ -335,6 +344,25 @@ type periodicJob struct {
 	configurer periodicJobConfigurer
 }
 
+func newSandboxCost(cfg config.Config, database *db.DB, logger *slog.Logger) (*sandboxcost.SessionCosts, *sandboxcost.Syncer, error) {
+	syncLogger := logger.With("component", "sandbox_cost_sync")
+	if !cfg.SandboxCost.Enabled() {
+		return nil, sandboxcost.NewSyncer(database, nil, cfg.SandboxCost, syncLogger), nil
+	}
+	router := cfg.SandboxCost.E2BRouter
+	source, err := e2bbilling.NewSource(e2bbilling.SourceConfig{
+		APIURL:      router.APIURL,
+		APIKey:      router.APIKey,
+		LateDays:    router.LateDays,
+		PageTimeout: cfg.SandboxCost.SyncRequestTimeout,
+	}, &http.Client{}, logger.With("component", "e2b_billing"))
+	if err != nil {
+		return nil, nil, fmt.Errorf("create e2b-router sandbox cost source: %w", err)
+	}
+	sessionCosts := sandboxcost.NewSessionCosts(database, source, cfg.SandboxCost, logger.With("component", "sandbox_cost"))
+	return sessionCosts, sandboxcost.NewSyncer(database, source, cfg.SandboxCost, syncLogger), nil
+}
+
 func configurePeriodicJobs(ctx context.Context, client *river.Client[*sql.Tx], jobs []periodicJob) error {
 	for _, job := range jobs {
 		if err := job.configurer.Configure(ctx, client); err != nil {
@@ -350,6 +378,7 @@ func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logge
 		deploymentjobs.Queue:               {MaxWorkers: 10},
 		environments.SandboxLifecycleQueue: {MaxWorkers: 4},
 		transcriptretention.Queue:          {MaxWorkers: 2},
+		sandboxcost.Queue:                  {MaxWorkers: 1},
 		evaluations.JobQueue:               {MaxWorkers: 4},
 		identities.CleanupQueue:            {MaxWorkers: 2},
 		sessions.TitleQueue:                {MaxWorkers: 2},

@@ -10,7 +10,7 @@ import type { UsageMetrics, UsageReport } from './usage-api';
 const { cleanup, render, screen, fireEvent, waitFor } = await import('@testing-library/react');
 
 function usageRequests(requests: URL[]) {
-  return requests.filter((url) => !url.pathname.includes('/runtime_cost'));
+  return requests.filter((url) => !url.pathname.includes('/runtime_cost') && !url.pathname.includes('/sandbox_cost'));
 }
 const originalFetch = globalThis.fetch;
 const clients: QueryClient[] = [];
@@ -127,7 +127,7 @@ test('非零费用随模型筛选重新查询且保留 URL', async () => {
   expect(screen.getAllByText('$0.000000')).toHaveLength(1);
   expect(screen.queryByText('—')).toBeNull();
   expect(screen.queryByText('Model and search subtotal')).toBeNull();
-  expect(screen.getAllByRole('article')).toHaveLength(4);
+  expect(screen.getAllByRole('article')).toHaveLength(5);
   fireEvent.click(screen.getByRole('combobox', { name: 'Model: All' }));
   const option = screen.getByRole('option', { name: 'other-model' });
   fireEvent.pointerDown(option);
@@ -322,4 +322,62 @@ test('默认工作区沿用控制台 ID 并显示本地化名称', async () => {
   globalThis.fetch = (async () => Response.json(result)) as typeof fetch;
   mount(true, 'zh-CN');
   await screen.findByRole('combobox', { name: '工作区: 默认' });
+});
+
+function sandboxFetch(sandbox: (url: URL) => Response) {
+  return (async (input) => {
+    const url = new URL(String(input), 'https://oma.duck.ai');
+    if (url.pathname.endsWith('/sandbox_cost')) return sandbox(url);
+    if (url.pathname.endsWith('/runtime_cost')) return Response.json({ configured: false, total: '0.00', daily: [] });
+    return Response.json(report());
+  }) as typeof fetch;
+}
+
+test('沙箱成本请求失败时不显示沙箱卡片', async () => {
+  resetTestDom('https://oma.duck.ai/cost?month=2026-10');
+  globalThis.fetch = sandboxFetch(() => new Response('{}', { status: 403 }));
+  mount(true);
+  await screen.findByText('$1.250000');
+  await waitFor(() => expect(screen.queryByText('Sandbox cost')).toBeNull());
+});
+
+test('沙箱成本未启用时显示未配置', async () => {
+  resetTestDom('https://oma.duck.ai/cost?month=2026-10');
+  globalThis.fetch = sandboxFetch(() =>
+    Response.json({ configured: false, synced_at: null, totals: [], daily: [], groups: [] }),
+  );
+  mount(true);
+  await screen.findByText('Sandbox cost');
+  await waitFor(() => expect(screen.getAllByText('Not configured').length).toBeGreaterThan(1));
+  expect(screen.queryByText('Daily sandbox cost')).toBeNull();
+});
+
+test('沙箱成本按原币种展示且不计入总费用', async () => {
+  resetTestDom('https://oma.duck.ai/cost?month=2026-10');
+  const sandboxRequests: URL[] = [];
+  globalThis.fetch = sandboxFetch((url) => {
+    sandboxRequests.push(url);
+    return Response.json({
+      configured: true,
+      synced_at: '2026-10-14T00:00:00Z',
+      totals: [{ currency: 'CNY', amount: '3.500000' }],
+      daily: [
+        {
+          date: '2026-10-01',
+          currency: 'CNY',
+          amount: '3.500000',
+          provisional: true,
+          groups: [{ id: 'default', label: 'Default', currency: 'CNY', amount: '3.500000' }],
+        },
+      ],
+      groups: [{ id: 'default', label: 'Default', currency: 'CNY', amount: '3.500000' }],
+    });
+  });
+  mount(true);
+  await screen.findByText('¥3.50');
+  expect(screen.getByText('Estimated')).toBeTruthy();
+  expect(screen.getByText('Daily sandbox cost')).toBeTruthy();
+  expect(screen.getByText('$1.270000')).toBeTruthy();
+  expect(sandboxRequests[0]?.searchParams.get('starting_on')).toBe('2026-10-01');
+  expect(sandboxRequests[0]?.searchParams.get('ending_before')).toBe('2026-11-01');
 });

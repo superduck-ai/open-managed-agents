@@ -3,6 +3,7 @@ package platformapi
 import (
 	"errors"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -17,16 +18,9 @@ func RegisterOrganizationRuntimeCostRoutes(r chi.Router, database *db.DB) {
 
 func handleRuntimeCost(database *db.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		orgUUID, ok := visibleOrgUUID(w, r)
+		orgUUID, ok := costReportOrgUUID(w, r)
 		if !ok {
 			return
-		}
-		if r.URL.Query().Get("workspace_id") == "" {
-			principal, allowed := auth.PrincipalFromContext(r.Context())
-			if !allowed || !principal.WorkspaceAccess.ManageOrganization() {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "organization administrator required"})
-				return
-			}
 		}
 		query, err := runtimeCostQuery(r, orgUUID)
 		if err != nil {
@@ -61,11 +55,7 @@ func handleRuntimeCost(database *db.DB) http.HandlerFunc {
 
 func runtimeCostQuery(r *http.Request, organizationUUID string) (db.RuntimeCostQuery, error) {
 	values := r.URL.Query()
-	starting, err := time.Parse("2006-01-02", values.Get("starting_on"))
-	if err != nil {
-		return db.RuntimeCostQuery{}, err
-	}
-	ending, err := time.Parse("2006-01-02", values.Get("ending_before"))
+	starting, ending, err := costReportDates(values)
 	if err != nil {
 		return db.RuntimeCostQuery{}, err
 	}
@@ -75,9 +65,36 @@ func runtimeCostQuery(r *http.Request, organizationUUID string) (db.RuntimeCostQ
 		Model:               values.Get("model"),
 		ServiceAccountID:    values.Get("service_account_id"),
 		GroupBy:             values.Get("group_by"),
-		StartingAt:          starting.UTC(),
-		EndingBefore:        ending.UTC(),
+		StartingAt:          starting,
+		EndingBefore:        ending,
 	}, nil
+}
+
+func costReportOrgUUID(w http.ResponseWriter, r *http.Request) (string, bool) {
+	orgUUID, ok := visibleOrgUUID(w, r)
+	if !ok {
+		return "", false
+	}
+	if r.URL.Query().Get("workspace_id") == "" {
+		principal, allowed := auth.PrincipalFromContext(r.Context())
+		if !allowed || !principal.WorkspaceAccess.ManageOrganization() {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "organization administrator required"})
+			return "", false
+		}
+	}
+	return orgUUID, true
+}
+
+func costReportDates(values url.Values) (time.Time, time.Time, error) {
+	starting, err := time.Parse("2006-01-02", values.Get("starting_on"))
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	ending, err := time.Parse("2006-01-02", values.Get("ending_before"))
+	if err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	return starting.UTC(), ending.UTC(), nil
 }
 
 func runtimeCostResponse(result db.RuntimeCost) map[string]any {

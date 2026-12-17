@@ -14,7 +14,7 @@ Sessions 列表点击「创建会话」并提交成功后，直接进入刚创�
 
 - 2026-10-13 提供的 `session.har` 中，`2nzfpvkf-rq47.js` 的 `ClippedId` 使用 CSS 裁剪，`CopyableId` 的点击和键盘处理始终向剪贴板传入原始 ID，并通过 Tooltip 与勾选反馈复制结果。`4264g0ol0a34b.js` 使用 `RowEndQuickview` / `SessionSlideOverContent` 展示侧边预览；新建成功后导航到带 `interactive=true` 的 Session 页面。HAR 仅用于核对这些交互，不提交原文件或其中的请求、凭据和账户数据。
 - OMA 使用 shadcn Button + Tooltip 实现 `ResourceIdButton`。面包屑、无标题 Session 的标题、摘要中的 Agent/Environment/Vault 和 Inspector 的 Session ID 都可直接复制完整原始值。文本以 CSS 裁剪而非把字符串改成含省略号的 ID；Inspector 和快速查看标题支持完整 ID 换行。点击或 Enter/空格复制，Tooltip 显示完整值，成功后显示勾选与 toast；失败不显示成功状态，传统剪贴板降级路径始终清理临时元素。
-- Session 列表使用独立的 TanStack Table + shadcn Table，以 `ID / Name / Status / Agent / Cost / Tokens in-out / Created` 排列，行高 44px、表头 36px，采用细分隔线与 hover 反馈。Agent 优先展示快照或已加载 Agent 列表中的名称和版本，未知时使用真实 ID。ID/Name 链接打开完整会话，行内非交互区域打开快速查看。Cost 保留现有计算，并提示公开定价口径；未知用量和费用保持 `—`。加载使用同尺寸 Skeleton；无会话、无匹配结果和请求失败分别提供创建、重置筛选和重试入口。
+- Session 列表使用独立的 TanStack Table + shadcn Table，以 `ID / Name / Status / Agent / Cost / Sandbox cost / Tokens in-out / Created` 排列，行高 44px、表头 36px，采用细分隔线与 hover 反馈。Agent 优先展示快照或已加载 Agent 列表中的名称和版本，未知时使用真实 ID。ID/Name 链接打开完整会话，行内非交互区域打开快速查看。Cost 保留现有计算，表头提示它只含模型和工具调用的公开定价、沙箱成本单独一列；未知用量和费用保持 `—`，模型缺少定价（`usage.unpriced_model_requests` 大于 0 且没有任何计价金额）时也显示 `—` 并悬停说明。Sandbox cost 显示 `usage.sandbox_cost` 的原币种金额，未定稿时前缀 `≈`，缺失时为 `—`，见 [沙箱成本](../../be/sandbox-cost.md)。加载使用同尺寸 Skeleton；无会话、无匹配结果和请求失败分别提供创建、重置筛选和重试入口。
 - 搜索框移除重复的 ID 前缀；输入完整 `sesn_*` ID 且当前页没有该条目时，防抖 300ms 后按 Workspace 调用 retrieve，在原列表位置显示找到的会话，查询期间展示 Skeleton，找不到或失败时展示错误和重试。按 ID 获取的结果独立于列表分页，查询期间隐藏分页；清除搜索恢复原列表页和筛选。Created/Agent/Deployment/Status 继续使用现有筛选参数和状态预设。
 - 列表行尾提供可见的「快速查看」按钮，菜单也提供「快速查看」和「进入对话」。预览使用 shadcn Sheet，读取当前 Workspace 下的 Session 元数据和最新 20 条事件，按后端返回顺序反向展示为正序，不导航、不重置列表筛选、选择或分页。提供加载、错误、空活动与刷新状态；关闭时中止事件请求并忽略迟到结果。切换 Workspace 时关闭预览，禁止将旧预览带入新作用域。
 - 快速查看的「对话预览」复用 Session 转录模型的 `platformTranscriptFiltering`，在最新 20 条事件范围内展示消息正文、可展开的灰色思考和工具名称/路径/命令摘要；消息使用现有 Markdown 组件。用量、正常模型请求和线程状态等内部事件不逐条展示，执行错误仍可见。消息间使用留白，不添加逐条分隔线，Header/Footer 也不增加横线。窗口内只有内部事件时明确提示进入完整会话查看历史，与从未有活动的空状态区分；这不是完整轮次加载或 Claude 的轮次切换功能。
@@ -228,7 +228,7 @@ stateDiagram-v2
 
 ## 会话列表列宽与页头
 
-会话列表保留 ID、名称、状态、智能体、费用、输入 / 输出 Token、创建时间和行操作。1280px 视口且侧栏展开时，表格应落在 960px 内容区域内：ID 152px、状态 112px、智能体 120px、费用 80px、Token 128px、创建时间 124px、操作 80px，名称使用剩余空间。保留完整 ID 复制和资源链接，长文本在单元格内截断；窄屏由表格自身横向滚动，不使整个页面横向溢出。页头只保留会话标题、创建入口及搜索筛选，不重复解释页面用途。
+会话列表保留 ID、名称、状态、智能体、费用、沙箱成本、输入 / 输出 Token、创建时间和行操作。1280px 视口且侧栏展开时，表格应落在 960px 内容区域内：ID 152px、状态 112px、智能体 120px、费用 80px、沙箱成本 128px、Token 128px、创建时间 124px、操作 80px，名称使用剩余空间；加入沙箱成本列后这个宽度下名称会明显收窄，放不下时由表格自身横向滚动。保留完整 ID 复制和资源链接，长文本在单元格内截断；窄屏由表格自身横向滚动，不使整个页面横向溢出。页头只保留会话标题、创建入口及搜索筛选，不重复解释页面用途。
 
 ## 快速查看页头
 

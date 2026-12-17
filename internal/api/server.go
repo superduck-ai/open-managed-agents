@@ -51,6 +51,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/platformsession"
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
 	"github.com/superduck-ai/open-managed-agents/internal/pricing"
+	"github.com/superduck-ai/open-managed-agents/internal/sandboxcost"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
@@ -124,6 +125,7 @@ type ServerDeps struct {
 	SandboxProvisioner     codesessions.SandboxProvisioner
 	Prebuilds              *environments.Prebuilds
 	SandboxLifecycle       *environments.SandboxLifecycle
+	SandboxCosts           *sandboxcost.SessionCosts
 	Config                 config.Config
 	DB                     *db.DB
 	Deployments            *deploymentsapi.Store
@@ -279,6 +281,9 @@ func NewServer(deps ServerDeps) *Server {
 	s.codeSessions.WithOAuthCredentials(s.sessions.WaitForOAuthCredential)
 	channelService.WithOAuthProviders(envOAuthProviders, s.startChannelMCPOAuth)
 	codeSessionService.WithToolOAuthAvailability(channelService.AllowsToolOAuth)
+	if deps.SandboxCosts != nil {
+		s.sessions.WithSandboxCosts(deps.SandboxCosts)
+	}
 	if deps.SandboxLifecycle != nil {
 		s.sessions.WithSandboxReclaimer(deps.SandboxLifecycle)
 	}
@@ -425,6 +430,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 			platformapi.RegisterOrganizationExperienceRoutes(r)
 			platformapi.RegisterOrganizationBillingRoutes(r)
 			platformapi.RegisterOrganizationRuntimeCostRoutes(r, s.db)
+			platformapi.RegisterOrganizationSandboxCostRoutes(r, s.db, s.cfg.SandboxCost.Enabled())
 			platformapi.RegisterOrganizationUsageRoutes(r, s.db)
 			platformapi.RegisterWorkspaceOverviewRoute(r, s.db)
 			platformapi.RegisterOrganizationProxyRoutes(r, s.db, s.vaultSecrets, s.billing, s.logger.With("component", "console_metering"))

@@ -43,6 +43,9 @@ func Load() (Config, error) {
 	cfg.E2B.SandboxURL = strings.TrimSpace(cfg.E2B.SandboxURL)
 	cfg.E2B.Template = strings.TrimSpace(cfg.E2B.Template)
 	cfg.RuntimeCost.USDPerHour = strings.TrimSpace(cfg.RuntimeCost.USDPerHour)
+	cfg.SandboxCost.Source = strings.TrimSpace(cfg.SandboxCost.Source)
+	cfg.SandboxCost.E2BRouter.APIURL = strings.TrimSpace(cfg.SandboxCost.E2BRouter.APIURL)
+	cfg.SandboxCost.E2BRouter.APIKey = strings.TrimSpace(cfg.SandboxCost.E2BRouter.APIKey)
 
 	cfg.Telemetry.OTLP.BaseURL = strings.TrimSpace(cfg.Telemetry.OTLP.BaseURL)
 	cfg.Telemetry.OTLP.Organization = strings.TrimSpace(cfg.Telemetry.OTLP.Organization)
@@ -140,6 +143,9 @@ func validate(cfg Config) error {
 		return err
 	}
 	if err := ValidateTranscriptArchive(cfg.TranscriptArchive); err != nil {
+		return err
+	}
+	if err := ValidateSandboxCost(cfg.SandboxCost); err != nil {
 		return err
 	}
 	if err := validateTunnelDomainSuffix(cfg.Tunnel.DomainSuffix); err != nil {

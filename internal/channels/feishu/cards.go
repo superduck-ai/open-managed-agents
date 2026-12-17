@@ -1,15 +1,94 @@
 package feishu
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 )
 
 func Render(r contracts.Reply) string {
+	content, _ := RenderWithMeta(r)
+	return content
+}
+
+func RenderWithMeta(r contracts.Reply) (string, bool) {
+	abnormal := r.Interrupted || r.Ended && r.Status != "" && r.Status != "已完成"
+	for i := len(r.Blocks) - 1; i >= 0; i-- {
+		block := r.Blocks[i]
+		if block.Tool != nil || strings.TrimSpace(block.Text) == "" {
+			continue
+		}
+		card, pending := parseCard(block.Text, r.Status)
+		if card != nil {
+			if rendered, ok := renderNativeCard(r, card, i, abnormal); ok {
+				return rendered, true
+			}
+			fallback := RenderFallback(r)
+			if len(fallback) > maxCardBytes {
+				r.Blocks = slices.Clone(r.Blocks)
+				r.Blocks[i].Text = "卡片内容过长，请在 OMA 会话中查看完整报告。"
+				fallback = RenderFallback(r)
+			}
+			return fallback, false
+		}
+		if abnormal && r.Ended {
+			continue
+		}
+		if pending && !r.Ended {
+			r.Blocks = slices.Clone(r.Blocks)
+			r.Blocks[i].Text = "_🎨 正在生成卡片…_"
+		}
+		break
+	}
+	return RenderFallback(r), false
+}
+
+func replyProse(blocks []contracts.ReplyBlock) string {
+	var lines []string
+	for _, block := range blocks {
+		if block.Tool == nil && strings.TrimSpace(block.Text) != "" {
+			lines = append(lines, block.Text)
+		}
+	}
+	return strings.Join(lines, "\n\n")
+}
+
+func renderNativeCard(r contracts.Reply, card *cardDocument, index int, abnormal bool) (string, bool) {
+	controls, stop := replyControls(r)
+	if stop != nil {
+		controls = append(controls, stop)
+	}
+	if abnormal {
+		notice := cmp.Or(replyProse(r.Blocks[index+1:]), r.Status, "已停止本轮任务。")
+		controls = []map[string]any{{"tag": "hr"}, {"tag": "markdown", "content": notice}}
+	} else if !r.Ended && len(card.Header) == 0 {
+		card.components++
+		card.Header, _ = json.Marshal(map[string]any{"template": "blue", "title": map[string]string{"tag": "plain_text", "content": cmp.Or(r.Status, "正在处理")}}, json.Deterministic(true))
+	}
+	if intro := replyProse(r.Blocks[:index]); intro != "" {
+		data, _ := json.Marshal(map[string]string{"tag": "markdown", "content": intro}, json.Deterministic(true))
+		card.components++
+		card.Body.Elements = slices.Insert(card.Body.Elements, 0, jsontext.Value(data))
+	}
+	for _, control := range controls {
+		data, _ := json.Marshal(control, json.Deterministic(true))
+		card.components += bytes.Count(data, []byte(`"tag":`))
+		card.Body.Elements = append(card.Body.Elements, data)
+	}
+	encoded, err := json.Marshal(card)
+	if err != nil || len(encoded) > maxCardBytes || card.components > maxCardComponents {
+		return "", false
+	}
+	return string(encoded), true
+}
+
+func RenderFallback(r contracts.Reply) string {
 	elements := make([]map[string]any, 0, len(r.Blocks)+2)
 	for i := 0; i < len(r.Blocks); {
 		block := r.Blocks[i]
@@ -29,19 +108,8 @@ func Render(r contracts.Reply) string {
 		elements = append(elements, ToolGroup(tools, r.Ended)...)
 	}
 	active := !r.Ended && !r.Interrupted
-	var stop map[string]any
-	if active && r.StopValue != nil {
-		stop = button("停止对话", "danger", *r.StopValue, false)
-	}
-	if active {
-		if stop != nil && len(r.Interactions) == 1 && r.Interactions[0].Kind == "oauth" {
-			oauth := r.Interactions[0]
-			elements = append(elements, oauthElements(r.OAuthOrigin, oauth.Value, oauth.Input, stop)...)
-			stop = nil
-		} else {
-			elements = append(elements, InteractionElements(r)...)
-		}
-	}
+	controls, stop := replyControls(r)
+	elements = append(elements, controls...)
 	if r.Thinking && len(r.Interactions) == 0 {
 		elements = append(elements, map[string]any{"tag": "markdown", "content": "_🧠 正在思考…_", "text_size": "notation"})
 	}
@@ -78,6 +146,21 @@ func Render(r contracts.Reply) string {
 	card := map[string]any{"schema": "2.0", "config": map[string]any{"update_multi": true, "summary": map[string]string{"content": status}}, "header": map[string]any{"title": map[string]string{"tag": "plain_text", "content": title}, "template": color}, "body": map[string]any{"elements": elements}}
 	encoded, _ := json.Marshal(card)
 	return string(encoded)
+}
+
+func replyControls(r contracts.Reply) ([]map[string]any, map[string]any) {
+	if r.Ended || r.Interrupted {
+		return nil, nil
+	}
+	var stop map[string]any
+	if r.StopValue != nil {
+		stop = button("停止对话", "danger", *r.StopValue, false)
+	}
+	if stop != nil && len(r.Interactions) == 1 && r.Interactions[0].Kind == "oauth" {
+		oauth := r.Interactions[0]
+		return oauthElements(r.OAuthOrigin, oauth.Value, oauth.Input, stop), nil
+	}
+	return InteractionElements(r), stop
 }
 
 func Card(text string, thinking bool) string {

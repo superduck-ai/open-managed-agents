@@ -117,7 +117,7 @@ func TestGroupPairingWaitsForActorOAuth(t *testing.T) {
 		if msg.UserID != "alice" || msg.ChatID != "group" || msg.Input == nil {
 			t.Fatal("授权前丢失原群消息")
 		}
-		return true, w.sendPairingOAuth(t.Context(), msg, "Example", pairingOAuthReceipt{PairingID: "direct", Provider: "custom:example"})
+		return true, w.sendPairingOAuth(t.Context(), msg, "Example", pairingOAuthReceipt{PairingID: "direct", Provider: "custom:example"}, nil)
 	}
 	msg := &channelMessage{ChatType: "group", ChatID: "group", UserID: "alice", MessageID: "one", RootID: "topic", Content: "查询"}
 	w.record.ReplyInThread = true
@@ -137,6 +137,81 @@ func TestGroupPairingWaitsForActorOAuth(t *testing.T) {
 	if err := w.receiveChannelMessage(t.Context(), msg); err != nil || len(store.inputs) != 1 {
 		t.Fatalf("已拒绝的个人仍进入授权流程 %v", err)
 	}
+}
+
+func TestPairingOAuthReconnectDuringCardDelivery(t *testing.T) {
+	for _, timing := range []string{"before_hold", "after_hold", "still_missing"} {
+		t.Run(timing, func(t *testing.T) {
+			store := &fakeRuntimeStore{}
+			w, _ := testWorker(t, store, "")
+			w.record.Mounts = `{"pairing_oauth_provider":"custom:example"}`
+			w.record.Mode, w.record.ExecutionMode = "pairing", new("pairing")
+			w.supervisor.ingress = autoPairingIngress{}
+			adapter := &reconnectAdapter{}
+			w.adapter = adapter
+			ctx := t.Context()
+			var wait db.ChannelPairingResume
+			resume := func() bool {
+				_, resumed, err := store.ResumeChannelInputAfterPairing(ctx, w.inputScope(), wait)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return resumed
+			}
+			w.supervisor.pairingPrompt = func(ctx context.Context, w *channelWorker, msg *channelMessage) (bool, error) {
+				wait = db.ChannelPairingResume{ActorID: msg.UserID, MessageID: msg.MessageID, PairingID: "direct", ScopeKey: msg.Input.ScopeKey}
+				receipt := pairingOAuthReceipt{PairingID: wait.PairingID, Provider: "custom:example", Reconnect: true}
+				adapter.onOpen = func() {
+					if timing == "before_hold" && resume() {
+						t.Fatal("发卡期间不应认领尚未登记的消息")
+					}
+				}
+				return true, w.sendPairingOAuth(ctx, msg, "Example", receipt, func() (bool, error) {
+					if timing == "after_hold" && !resume() {
+						t.Fatal("授权回调未能抢先恢复已登记的消息")
+					}
+					return timing != "still_missing", nil
+				})
+			}
+			msg := &channelMessage{ChatType: "group", ChatID: "room", UserID: "alice", MessageID: "second", Content: "查询"}
+			if err := w.receiveChannelMessage(ctx, msg); err != nil {
+				t.Fatal(err)
+			}
+			w.restoreInputs(ctx)
+			if timing == "still_missing" {
+				if len(adapter.queued) != 0 || len(adapter.texts) != 1 || !resume() {
+					t.Fatal("缺少凭据时应保留等待状态并提示授权")
+				}
+			}
+			if timing != "still_missing" && len(adapter.texts) != 0 {
+				t.Fatal("已连接后不应再提示群成员等待授权")
+			}
+			if resume() {
+				t.Fatal("已完成授权的输入仍在等待")
+			}
+			w.restoreInputs(ctx)
+			w.restoreInputs(ctx)
+			if len(adapter.queued) != 1 || adapter.queued[0] != msg.MessageID || adapter.opens != 1 {
+				t.Fatalf("发卡 %d 次，入队消息 %v", adapter.opens, adapter.queued)
+			}
+		})
+	}
+}
+
+type reconnectAdapter struct {
+	groupCardAdapter
+	onOpen func()
+	queued []string
+}
+
+func (a *reconnectAdapter) OpenReply(ctx context.Context, msg *channelMessage, initial ...contracts.Reply) (channelReplyStream, error) {
+	a.onOpen()
+	return a.groupCardAdapter.OpenReply(ctx, msg, initial...)
+}
+
+func (a *reconnectAdapter) QueueInput(_ context.Context, msg *channelMessage) error {
+	a.queued = append(a.queued, msg.MessageID)
+	return nil
 }
 
 type groupCardAdapter struct {

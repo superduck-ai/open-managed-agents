@@ -51,31 +51,33 @@ func (s *Service) promptPairingOAuth(ctx context.Context, w *channelWorker, msg 
 	if err != nil || p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
 		return true, w.rejectPairingOAuth(ctx, msg, "个人授权暂不可用，请联系管理员检查渠道授权配置后重发。")
 	}
-	vaultID, active, err := s.lookupPersonalVault(ctx, w.record, msg.UserID)
+	ready := func() (bool, error) {
+		vaultID, active, err := s.lookupPersonalVault(ctx, w.record, msg.UserID)
+		if err != nil || !active {
+			return false, err
+		}
+		cred, err := s.matchingEnvCredential(ctx, w.record.WorkspaceUUID, vaultID, p.DefaultSecretName, provider)
+		return cred != nil, err
+	}
+	connected, err := ready()
 	if errors.Is(err, errChannelPersonalIdentityDisabled) {
 		return true, w.rejectPairingOAuth(ctx, msg, "个人执行身份已停用，请联系管理员。")
 	}
 	if err != nil {
 		return true, err
 	}
-	if active {
-		cred, err := s.matchingEnvCredential(ctx, w.record.WorkspaceUUID, vaultID, p.DefaultSecretName, provider)
-		if err != nil {
-			return true, err
-		}
-		if cred != nil {
-			if pair.Status == "pending" {
-				var version *int
-				if mounts.AgentVersion > 0 {
-					version = &mounts.AgentVersion
-				}
-				err = s.supervisor.ingress.ConfirmSelfPairing(ctx, ingress, pair.ExternalID, version)
+	if connected {
+		if pair.Status == "pending" {
+			var version *int
+			if mounts.AgentVersion > 0 {
+				version = &mounts.AgentVersion
 			}
-			return false, err
+			err = s.supervisor.ingress.ConfirmSelfPairing(ctx, ingress, pair.ExternalID, version)
 		}
+		return false, err
 	}
 	receipt := pairingOAuthReceipt{PairingID: pair.ExternalID, Provider: provider, Reconnect: pair.Status == "active"}
-	return true, w.sendPairingOAuth(ctx, msg, p.Name, receipt)
+	return true, w.sendPairingOAuth(ctx, msg, p.Name, receipt, ready)
 }
 
 func (w *channelWorker) rejectPairingOAuth(ctx context.Context, msg *channelMessage, notice string) error {
@@ -85,7 +87,7 @@ func (w *channelWorker) rejectPairingOAuth(ctx context.Context, msg *channelMess
 	return w.completeInput(ctx, msg)
 }
 
-func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessage, name string, receipt pairingOAuthReceipt) error {
+func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessage, name string, receipt pairingOAuthReceipt, ready func() (bool, error)) error {
 	data, err := json.Marshal(map[string]string{"provider_name": name})
 	if err != nil {
 		return err
@@ -103,8 +105,20 @@ func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessag
 	if err = w.supervisor.store.HoldPairingOAuth(ctx, w.inputScope(), msg.Input.UUID, w.deliveryOwner, string(patch)); err != nil {
 		return err
 	}
-	if err := stream.Close(ctx); err != nil {
-		return err
+	closeErr := stream.Close(ctx)
+	if receipt.Reconnect {
+		connected, err := ready()
+		if err != nil {
+			return errors.Join(closeErr, err)
+		}
+		if connected {
+			input := db.ChannelPairingResume{MessageID: msg.MessageID, ScopeKey: msg.Input.ScopeKey, ActorID: msg.UserID, PairingID: receipt.PairingID}
+			_, err = w.resumePairingInput(ctx, input)
+			return errors.Join(closeErr, err)
+		}
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	if msg.ChatType == "group" {
 		return w.replyText(ctx, msg, "已私聊发送授权卡片。授权后会在这里继续回复，无需重发。")

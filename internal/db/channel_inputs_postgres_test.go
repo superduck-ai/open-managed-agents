@@ -360,4 +360,29 @@ func TestPairingOAuthResumesMatchingInputsOnce(t *testing.T) {
 	if err != nil || len(resumed) != 1 || resumed[0].UUID != lateInput.UUID {
 		t.Fatalf("重新授权恢复错误：%+v %v", resumed, err)
 	}
+	if _, ok, err := store.ClaimChannelInput(t.Context(), scope, lateInput.UUID, "reconnect"); err != nil || !ok {
+		t.Fatalf("重新授权后认领失败：%v", err)
+	}
+	if err := store.HoldPairingOAuth(t.Context(), scope, lateInput.UUID, "reconnect", `{"pairing_id":"pair","oauth_reconnect":true}`); err != nil {
+		t.Fatal(err)
+	}
+	input := ChannelPairingResume{ActorID: "actor", PairingID: "pair", MessageID: lateInput.MessageID, ScopeKey: lateInput.ScopeKey}
+	var wg sync.WaitGroup
+	var callback []ChannelInput
+	var callbackErr error
+	wg.Go(func() {
+		callback, callbackErr = store.ResumeOAuthWaiters(t.Context(), scope, input, "chat", "client")
+	})
+	id, restored, checkErr := store.ResumeChannelInputAfterPairing(t.Context(), scope, input)
+	wg.Wait()
+	if checkErr != nil || callbackErr != nil {
+		t.Fatalf("并发恢复失败：%v %v", checkErr, callbackErr)
+	}
+	if restored {
+		if id != lateInput.UUID || len(callback) != 0 {
+			t.Fatalf("凭据复查与回调重复恢复：%s %+v", id, callback)
+		}
+	} else if len(callback) != 1 || callback[0].UUID != lateInput.UUID {
+		t.Fatalf("回调未恢复等待消息：%+v", callback)
+	}
 }

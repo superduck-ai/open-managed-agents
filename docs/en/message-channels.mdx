@@ -60,6 +60,8 @@ When **Waiting for authorization** appears in a direct chat, the original sender
 
 When restoring a session, OMA verifies the channel app, chat scope, execution target, version, and mounted resources. In a fixed-identity channel, after `/new` the next message creates a session from the current channel configuration. For a paired chat, `/new` only resets the session binding, and the next message still uses the agent and version from the pairing record.
 
+When a Feishu group starts using identity pairing, OMA keeps the history of older group sessions that had no execution identity. The `/resume` command cannot list or restore those sessions by ID. The next regular message starts a new session with the current pairing.
+
 ## Connect Feishu
 
 OMA uses the platform app configured under `auth.feishu` to look up names for the identity directory and channel sessions. This app also delivers login codes and invitations. Grant it the **app** permission `contact:user.basic_profile:readonly`, publish the change, and make sure the users are visible to it. The platform and channel apps must share a developer so they can use the same `union_id`. Name lookup requires no directory permission on the channel bot and no personal authorization.

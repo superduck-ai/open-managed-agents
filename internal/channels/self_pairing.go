@@ -57,19 +57,24 @@ func (w *channelWorker) confirmSelfPairing(ctx context.Context, event *contracts
 	if err != nil {
 		return err
 	}
-	id, resumed, err := w.supervisor.store.ResumeChannelInputAfterPairing(ctx, w.inputScope(), input)
+	resumed, err := w.resumePairingInput(ctx, input)
 	if err != nil {
 		return err
 	}
 	text := "身份已绑定。"
 	if resumed {
-		if err := w.claimAndDispatchInput(ctx, id); err != nil {
-			return err
-		}
 		text = "已继续处理刚才的消息。"
 	}
 	return w.adapter.ResumeReply(event.MessageID).Update(ctx, contracts.Reply{
 		Status: "绑定成功", Ended: true,
 		Blocks: []contracts.ReplyBlock{{Text: text}},
 	})
+}
+
+func (w *channelWorker) resumePairingInput(ctx context.Context, input db.ChannelPairingResume) (bool, error) {
+	id, resumed, err := w.supervisor.store.ResumeChannelInputAfterPairing(ctx, w.inputScope(), input)
+	if err != nil || !resumed {
+		return false, err
+	}
+	return true, w.claimAndDispatchInput(ctx, id)
 }

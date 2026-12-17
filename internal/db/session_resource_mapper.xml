@@ -319,6 +319,23 @@
         RETURNING id
     </insert>
 
+    <insert id="InsertDirectories" result="exec">
+        INSERT INTO session_resources (
+        uuid, external_id, organization_uuid, workspace_uuid, session_uuid,
+        session_external_id, resource_type, secret_payload,
+        path, parent_path, file_ownership, created_at, updated_at
+        )
+        VALUES
+        <foreach collection="entries" item="entry" separator=",">
+            (
+                #{entry.ResourceUUID}, #{entry.ResourceExternalID},
+                #{entry.OrganizationUUID}, #{entry.WorkspaceUUID}, #{entry.SessionUUID},
+                #{entry.SessionExternalID}, 'directory', NULL,
+                #{entry.EntryPath}, #{entry.ParentPath}, NULL, #{entry.Now}, #{entry.Now}
+            )
+        </foreach>
+    </insert>
+
     <update id="UpdateResourceFile" result="exec">
         UPDATE session_resources
         SET resource_type = 'file', path = #{params.EntryPath},

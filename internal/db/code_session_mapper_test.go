@@ -113,12 +113,19 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 				"SELECT COUNT(*)", "current_worker_epoch = $4", "status = 'active'",
 			},
 		}},
+		{"sandbox issue credential", mapperBuilderContract{
+			statement: codeSessionMapperFindCredentialForSandboxIssueStatement,
+			bound:     buildCodeSessionMapperFindCredentialForSandboxIssue(yourbatis.DialectPostgres, "org-uuid", "workspace-uuid", "codeses_test", "sandbox-uuid"),
+			wantID:    "CodeSessionMapper.FindCredentialForSandboxIssue", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"codeSessionExternalID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
+			wantSQLFragments:  []string{"JOIN environment_sandboxes sandbox", "sandbox.provider_sandbox_id IS NOT NULL", "sandbox.state IN ('creating', 'running')", "sandbox.uuid = $4", "work.state = 'active'", "'{config,worker_transport}' = 'claim'"},
+		}},
 		{"active sandbox credential", mapperBuilderContract{
 			statement: codeSessionMapperCountActiveSandboxStatement,
 			bound:     buildCodeSessionMapperCountActiveSandbox(yourbatis.DialectPostgres, "org-uuid", "workspace-uuid", "codeses_test", "sandbox-uuid"),
 			wantID:    "CodeSessionMapper.CountActiveSandbox", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionExternalID", "sandboxUUID"},
-			wantSQLFragments:  []string{"SELECT COUNT(*)", "sandbox.uuid = $4", "sandbox.state IN ('creating', 'running')", "work.state = 'active'", "'{config,worker_transport}' = 'claim'"},
+			wantSQLFragments:  []string{"SELECT COUNT(*)", "sandbox.uuid = $4", "sandbox.provider_sandbox_id IS NOT NULL", "sandbox.state IN ('creating', 'running')", "work.state = 'active'", "'{config,worker_transport}' = 'claim'"},
 		}},
 		{"network policy context", mapperBuilderContract{
 			statement: codeSessionMapperFindNetworkPolicyContextStatement,
@@ -246,17 +253,34 @@ func TestCodeSessionEventMapperBuilderContracts(t *testing.T) {
 
 func TestCodeSessionInternalEventMapperBuildsScopePages(t *testing.T) {
 	for _, subagents := range []bool{false, true} {
+		agentPredicate := "c.agent_id IS NULL"
+		if subagents {
+			agentPredicate = "c.agent_id IS NOT NULL"
+		}
 		bound := buildCodeSessionInternalEventMapperListPage(yourbatis.DialectPostgres, listCodeSessionInternalEventsParams{
-			WorkspaceUUID: "workspace-uuid", CodeSessionExternalID: "codeses_test",
+			WorkspaceUUID: "workspace-uuid", CodeSessionUUID: "cs-uuid", CodeSessionExternalID: "codeses_test",
 			Subagents: subagents, AfterSequence: 10, Limit: 501,
 		})
 		assertMapperArgumentNames(t, bound, []string{
-			"params.WorkspaceUUID", "params.CodeSessionExternalID", "params.Subagents", "params.Subagents",
-			"params.WorkspaceUUID", "params.CodeSessionExternalID", "params.Subagents", "params.Subagents",
+			"params.WorkspaceUUID", "params.CodeSessionUUID",
+			"params.WorkspaceUUID", "params.CodeSessionUUID",
 			"params.AfterSequence", "params.Limit",
 		})
+		assertMapperSQLContains(t, bound, "c.code_session_uuid = $2")
+		assertMapperSQLContains(t, bound, agentPredicate)
 		assertMapperSQLContains(t, bound, "b.agent_id IS NOT DISTINCT FROM e.agent_id")
-		assertMapperSQLContains(t, bound, "GREATEST( CAST($9 AS bigint), COALESCE(b.sequence_num - 1, 0) )")
+		assertMapperSQLContains(t, bound, "GREATEST( CAST($5 AS bigint), COALESCE(b.sequence_num - 1, 0) )")
+
+		fallback := buildCodeSessionInternalEventMapperListPage(yourbatis.DialectPostgres, listCodeSessionInternalEventsParams{
+			WorkspaceUUID: "workspace-uuid", CodeSessionExternalID: "codeses_test",
+			Subagents: subagents, AfterSequence: 10, Limit: 501,
+		})
+		assertMapperArgumentNames(t, fallback, []string{
+			"params.WorkspaceUUID", "params.CodeSessionExternalID",
+			"params.WorkspaceUUID", "params.CodeSessionExternalID",
+			"params.AfterSequence", "params.Limit",
+		})
+		assertMapperSQLContains(t, fallback, "c.code_session_external_id = $2")
 	}
 }
 

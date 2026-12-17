@@ -433,5 +433,187 @@ func TestOAuthHandoffCommitsBeforeWorkerClaim(t *testing.T) {
 	if err := database.QueryRowContext(ctx, `select worker_external_metadata ? 'managed_agent_tool_permission_request:grant' from code_sessions where external_id=$1`, id).Scan(&pending); err != nil || pending {
 		t.Fatalf("交接后仍有待授权请求 %v, %v", pending, err)
 	}
+}
 
+func TestCodeSessionClaimsPostgresEPQRecheck(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	for round := range 10 {
+		codeSessionID := seedClaimCodeSession(t, ctx, database, 200+round, "claim", "idle")
+		if err := store.RequestCodeSessionWorker(ctx, claimTestOrganization, claimTestWorkspace, codeSessionID, ""); err != nil {
+			t.Fatal(err)
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		results := make(chan bool, 16)
+		for worker := range 16 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				if id == 0 && round%2 == 1 {
+					_, err := database.ExecContext(ctx, `UPDATE code_sessions SET status = 'terminated' WHERE external_id = $1`, codeSessionID)
+					if err != nil {
+						t.Error(err)
+					}
+					results <- false
+					return
+				}
+				_, found, err := store.ClaimNextCodeSession(ctx, claimTestInput(fmt.Sprintf("epq-worker-%d-%d", round, id)))
+				if err != nil {
+					t.Error(err)
+				}
+				results <- found
+			}(worker)
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+		claimed := 0
+		for found := range results {
+			if found {
+				claimed++
+			}
+		}
+		if round%2 == 0 && claimed != 1 {
+			t.Fatalf("round %d claimed = %d, want 1", round, claimed)
+		}
+		if round%2 == 1 && claimed > 1 {
+			t.Fatalf("round %d claimed = %d, want <= 1", round, claimed)
+		}
+		if round%2 == 1 {
+			var status string
+			if err := database.QueryRowContext(ctx, `SELECT status FROM code_sessions WHERE external_id = $1`, codeSessionID).Scan(&status); err != nil {
+				t.Fatal(err)
+			}
+			if status != "terminated" {
+				t.Fatalf("round %d status = %q, want terminated", round, status)
+			}
+		}
+	}
+}
+
+func TestEnvironmentWorkClaimNextPostgresEPQRecheck(t *testing.T) {
+	ctx, database, store := newCodeSessionClaimTestStore(t)
+	cloudEnvUUID := "53000000-0000-0000-0000-000000000101"
+	selfHostedEnvUUID := "53000000-0000-0000-0000-000000000102"
+	execClaimTest(t, ctx, database, `
+		INSERT INTO environments (uuid, external_id, organization_uuid, workspace_uuid, name, config)
+		VALUES
+			($1, 'env_epq_cloud', $3, $4, 'cloud', '{"type":"cloud"}'::jsonb),
+			($2, 'env_epq_self', $3, $4, 'self', '{"type":"self_hosted"}'::jsonb)`,
+		cloudEnvUUID, selfHostedEnvUUID, claimTestOrganization, claimTestWorkspace,
+	)
+	seedWork := func(index int, envUUID, envExternalID, state string, acknowledged bool) (string, string) {
+		sessionUUID := fmt.Sprintf("53000000-0000-0000-0002-%012d", index)
+		workUUID := fmt.Sprintf("53000000-0000-0000-0003-%012d", index)
+		workExt := fmt.Sprintf("work_epq_%d", index)
+		execClaimTest(t, ctx, database, `
+			INSERT INTO sessions (
+				uuid, external_id, organization_uuid, workspace_uuid, created_by_api_key_uuid,
+				environment_uuid, environment_external_id, agent_uuid, agent_external_id,
+				agent_version, agent_snapshot, status
+			) VALUES ($1, $2, $3, $4, '53000000-0000-0000-0000-000000000004',
+				$5, $6, '53000000-0000-0000-0000-000000000005', 'agent_epq', 1, '{}', 'running')`,
+			sessionUUID, fmt.Sprintf("sesn_epq_%d", index), claimTestOrganization, claimTestWorkspace, envUUID, envExternalID,
+		)
+		var ackAt any
+		if acknowledged {
+			ackAt = time.Now().UTC()
+		}
+		execClaimTest(t, ctx, database, `
+			INSERT INTO environment_work (
+				uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
+				session_uuid, state, acknowledged_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			workUUID, workExt, claimTestOrganization, claimTestWorkspace, envUUID, envExternalID, sessionUUID, state, ackAt,
+		)
+		return workUUID, workExt
+	}
+
+	mapper := NewEnvironmentWorkMapper(store.mapperDB)
+	for round := range 8 {
+		workUUID, workExt := seedWork(round, cloudEnvUUID, "env_epq_cloud", "queued", false)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		results := make(chan bool, 16)
+		for worker := range 16 {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				<-start
+				if id == 0 && round%2 == 1 {
+					_, err := mapper.AckByExternalID(ctx, claimTestWorkspace, "env_epq_cloud", workExt)
+					if err != nil {
+						t.Error(err)
+					}
+					results <- false
+					return
+				}
+				workerID := fmt.Sprintf("work-epq-%d-%d", round, id)
+				_, err := mapper.ClaimNext(ctx, &workerID, time.Now().UTC().Add(time.Minute))
+				if errors.Is(err, sql.ErrNoRows) {
+					results <- false
+					return
+				}
+				if err != nil {
+					t.Error(err)
+					results <- false
+					return
+				}
+				results <- true
+			}(worker)
+		}
+		close(start)
+		wg.Wait()
+		close(results)
+		claimed := 0
+		for ok := range results {
+			if ok {
+				claimed++
+			}
+		}
+		if round%2 == 0 && claimed != 1 {
+			t.Fatalf("cloud round %d claimed = %d, want 1", round, claimed)
+		}
+		if round%2 == 1 && claimed > 1 {
+			t.Fatalf("cloud round %d claimed = %d, want <= 1", round, claimed)
+		}
+		execClaimTest(t, ctx, database, `UPDATE environment_work SET state = 'stopped' WHERE uuid = $1`, workUUID)
+	}
+
+	selfUUID, _ := seedWork(100, selfHostedEnvUUID, "env_epq_self", "active", true)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make(chan bool, 16)
+	for worker := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			workerID := fmt.Sprintf("self-epq-%d", id)
+			row, err := mapper.ClaimNext(ctx, &workerID, time.Now().UTC().Add(time.Minute))
+			if errors.Is(err, sql.ErrNoRows) {
+				results <- false
+				return
+			}
+			if err != nil {
+				t.Error(err)
+				results <- false
+				return
+			}
+			results <- row.UUID == selfUUID
+		}(worker)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	claimed := 0
+	for ok := range results {
+		if ok {
+			claimed++
+		}
+	}
+	if claimed != 1 {
+		t.Fatalf("self_hosted concurrent claims = %d, want 1", claimed)
+	}
 }

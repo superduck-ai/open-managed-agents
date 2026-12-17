@@ -27,7 +27,7 @@ func insertSessionTx(
 	if err != nil {
 		return Session{}, SessionThread{}, nil, EnvironmentWork{}, err
 	}
-	if err = ensureFilestoreFixedRootsTx(ctx, executor, filesystem, session.CreatedAt); err != nil {
+	if err = insertFilestoreFixedRootsBatchTx(ctx, executor, session, session.CreatedAt); err != nil {
 		return Session{}, SessionThread{}, nil, EnvironmentWork{}, err
 	}
 

@@ -11,10 +11,11 @@ import (
 
 const (
 	sandboxRunning  = "running"
+	sandboxPaused   = "paused"
 	sandboxCreating = "creating"
 )
 
-func (g *Gateway) connect(ctx context.Context, resolved target) (porttunnel.Tunnel, *gatewayError) {
+func (g *Gateway) connect(ctx context.Context, resolved *target) (porttunnel.Tunnel, *gatewayError) {
 	codeSessionUUID := resolved.session.CodeSessionUUID
 	tunnel, err := g.router.Lookup(ctx, codeSessionUUID)
 	if err == nil {
@@ -27,9 +28,13 @@ func (g *Gateway) connect(ctx context.Context, resolved target) (porttunnel.Tunn
 	defer cancel()
 	online := make(chan error, 1)
 	go func() { online <- g.router.WaitOnline(waitCtx, codeSessionUUID) }()
-	if resolved.session.SandboxState == sandboxRunning {
-		if err := g.wake(resolved); errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+	if resolved.session.SandboxState == sandboxRunning || resolved.session.SandboxState == sandboxPaused {
+		err := g.wake(*resolved)
+		if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
 			return nil, sandboxUnavailable(err)
+		}
+		if err == nil {
+			resolved.session.SandboxState = sandboxRunning
 		}
 	}
 	if err := <-online; err != nil {
@@ -47,7 +52,7 @@ func retryWhenOwnerGone[T any](ctx context.Context, g *Gateway, resolved target,
 	if !errors.Is(err, porttunnel.ErrTunnelGone) {
 		return result, tunnel, err
 	}
-	tunnel, failure := g.connect(ctx, resolved)
+	tunnel, failure := g.connect(ctx, &resolved)
 	if failure != nil {
 		var zero T
 		return zero, nil, failure
@@ -61,10 +66,15 @@ func (g *Gateway) wake(resolved target) error {
 	_, err, _ := g.wakes.Do(providerSandboxID, func() (any, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), g.cfg.WakeTimeout)
 		defer cancel()
-		err := g.sandboxes.SetTimeout(ctx, providerSandboxID, g.sandboxTimeout)
+		latest, ok := g.canRenewSandbox(ctx, resolved.session)
+		if !ok {
+			return nil, sandboxruntime.ErrSandboxNotFound
+		}
+		err := g.renewPortServingLease(ctx, latest)
 		if err == nil {
 			g.renewals.allow(providerSandboxID, time.Now())
 		} else if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+			g.renewals.forget(providerSandboxID)
 			g.logger.WarnContext(ctx, "wake session port sandbox", "session_id", resolved.session.SessionExternalID, "error", err)
 		}
 		return nil, err

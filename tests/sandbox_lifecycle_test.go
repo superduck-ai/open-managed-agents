@@ -91,8 +91,6 @@ func TestSandboxReclamationRejectsUnsafeCandidates(t *testing.T) {
 		{"requires action", `UPDATE code_sessions SET worker_status = 'requires_action' WHERE uuid = $1`},
 		{"recent idle", `UPDATE code_sessions SET idle_since = NOW() WHERE uuid = $1`},
 		{"input reset idle clock", `UPDATE code_sessions SET idle_since = NULL WHERE uuid = $1`},
-		{"terminated", `UPDATE code_sessions SET status = 'terminated' WHERE uuid = $1`},
-		{"archived session", `UPDATE sessions SET archived_at = NOW() WHERE uuid = (SELECT session_uuid FROM code_sessions WHERE uuid = $1)`},
 		{"self hosted", `UPDATE environments SET config = '{"type":"self_hosted"}' WHERE uuid = (SELECT environment_uuid FROM code_sessions WHERE uuid = $1)`},
 	}
 	for _, tc := range cases {
@@ -105,6 +103,25 @@ func TestSandboxReclamationRejectsUnsafeCandidates(t *testing.T) {
 			}
 			if workState, sandbox := f.state(t); workState != "active" || sandbox != "running" {
 				t.Fatalf("state = %s/%s", workState, sandbox)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, query, wantReason string }{
+		{"terminated", `UPDATE code_sessions SET status = 'terminated' WHERE uuid = $1`, "code_session_terminated"},
+		{"archived session", `UPDATE sessions SET archived_at = NOW() WHERE uuid = (SELECT session_uuid FROM code_sessions WHERE uuid = $1)`, "session_archived"},
+	} {
+		t.Run("orphan "+tc.name, func(t *testing.T) {
+			f := newSandboxLifecycleFixture(t)
+			f.exec(t, tc.query, f.code.UUID)
+			claimed, ok, err := f.app.db.BeginSandboxReclamation(context.Background(), f.target, time.Now().Add(-24*time.Hour), false)
+			if err != nil || !ok {
+				t.Fatalf("orphan claim = %t, %v", ok, err)
+			}
+			if claimed.OrphanReason != tc.wantReason {
+				t.Fatalf("orphan reason = %q, want %q", claimed.OrphanReason, tc.wantReason)
+			}
+			if _, sandbox := f.state(t); sandbox != "stopping" {
+				t.Fatalf("sandbox state = %s, want stopping", sandbox)
 			}
 		})
 	}

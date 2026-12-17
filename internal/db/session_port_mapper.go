@@ -15,6 +15,7 @@ type sessionPortTargetRow struct {
 	Removed               bool   `db:"removed"`
 	CodeSessionUUID       string `db:"code_session_uuid"`
 	CodeSessionExternalID string `db:"code_session_external_id"`
+	SandboxUUID           string `db:"sandbox_uuid"`
 	ProviderSandboxID     string `db:"provider_sandbox_id"`
 	SandboxState          string `db:"sandbox_state"`
 }

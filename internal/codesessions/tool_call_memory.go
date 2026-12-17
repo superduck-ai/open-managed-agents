@@ -51,7 +51,7 @@ func (h *Handler) prepareToolCallMemory(r *http.Request, session db.CodeSession,
 	return nil, &name, state, err
 }
 
-func (h *Handler) finalizeToolCall(ctx context.Context, call db.SandboxToolCall, wait bool) {
+func (h *Handler) finalizeToolCall(ctx context.Context, call db.SandboxToolCall, scope db.SandboxToolCallScope, wait bool) {
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	var state memoryToolCallState
@@ -83,4 +83,7 @@ func (h *Handler) finalizeToolCall(ctx context.Context, call db.SandboxToolCall,
 		return
 	}
 	h.notifyToolCall(result)
+	if toolCallDone(result.State) {
+		h.scheduleSandboxQuiesceIfIdle(ctx, scope)
+	}
 }

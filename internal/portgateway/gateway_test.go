@@ -25,12 +25,18 @@ import (
 const testSessionUUID = "8c2b3f61-5a4e-4d2c-9f1a-7b6e5d4c3b2a"
 
 type fakeStore struct {
-	target  db.SessionPortTarget
-	err     error
-	touches atomic.Int64
+	mu            sync.Mutex
+	target        db.SessionPortTarget
+	err           error
+	transitionErr error
+	touches       atomic.Int64
+	transitions   atomic.Int64
+	lastPhase     string
 }
 
 func (s *fakeStore) FindSessionPortTarget(_ context.Context, sessionUUID string) (db.SessionPortTarget, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.err != nil {
 		return db.SessionPortTarget{}, s.err
 	}
@@ -38,6 +44,23 @@ func (s *fakeStore) FindSessionPortTarget(_ context.Context, sessionUUID string)
 		return db.SessionPortTarget{}, db.ErrNotFound
 	}
 	return s.target, nil
+}
+
+func (s *fakeStore) GetEnvironmentSandboxByUUID(context.Context, string, string, string) (db.EnvironmentSandbox, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return db.EnvironmentSandbox{UUID: s.target.SandboxUUID, ProviderSandboxID: &s.target.ProviderSandboxID, State: s.target.SandboxState, PhaseStartedAt: time.Now()}, nil
+}
+
+func (s *fakeStore) TransitionSandboxPhase(_ context.Context, transition db.SandboxPhaseTransition) (db.SandboxPhaseDelta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.transitions.Add(1)
+	s.lastPhase = transition.NextPhase
+	if s.transitionErr != nil {
+		return db.SandboxPhaseDelta{}, s.transitionErr
+	}
+	return db.SandboxPhaseDelta{}, nil
 }
 
 func (s *fakeStore) TouchCodeSessionPortAccess(context.Context, string, string, string, time.Time, time.Duration) error {
@@ -403,5 +426,147 @@ func TestGatewayCancelsTunnelWhenCallerDisconnects(t *testing.T) {
 	}
 	if !body.closed.Load() {
 		t.Fatal("tunnel stream not cancelled")
+	}
+}
+
+func TestGatewaySkipsRenewalWhenSandboxTransitionsToStopping(t *testing.T) {
+	h := newHarness(t)
+	h.store.target.SandboxUUID = "sbx-uuid-stopping"
+	snapshot := h.store.target
+	h.store.mu.Lock()
+	h.store.target.SandboxState = "stopping"
+	h.store.mu.Unlock()
+
+	h.gateway.renewIfDue(snapshot, time.Now())
+	time.Sleep(50 * time.Millisecond)
+	if calls := h.sandboxes.calls.Load(); calls != 0 {
+		t.Fatalf("SetTimeout calls for stopping sandbox = %d, want 0", calls)
+	}
+
+	if err := h.gateway.wake(target{session: snapshot}); !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+		t.Fatalf("wake stopping sandbox err = %v, want ErrSandboxNotFound", err)
+	}
+	if calls := h.sandboxes.calls.Load(); calls != 0 {
+		t.Fatalf("SetTimeout calls after wake on stopping sandbox = %d, want 0", calls)
+	}
+}
+
+func TestGatewayWakesPausedSandboxAndRecordsPortServingPhase(t *testing.T) {
+	h := newHarness(t)
+	h.store.target.SandboxUUID = "sbx-uuid-paused"
+	h.store.target.SandboxState = sandboxPaused
+	h.router.online = make(chan struct{})
+	h.router.onWait = func(int64) {
+		h.router.mu.Lock()
+		h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("woken")}} }}
+		h.router.mu.Unlock()
+		close(h.router.online)
+	}
+
+	recorder := h.serve(h.request(http.MethodGet, ""))
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "woken" {
+		t.Fatalf("response = %d %q", recorder.Code, recorder.Body.String())
+	}
+	if calls := h.sandboxes.calls.Load(); calls != 1 {
+		t.Fatalf("SetTimeout calls = %d, want 1", calls)
+	}
+	if h.store.transitions.Load() < 1 {
+		t.Fatalf("expected port_serving phase transition, got %d", h.store.transitions.Load())
+	}
+	h.store.mu.Lock()
+	gotPhase := h.store.lastPhase
+	h.store.mu.Unlock()
+	if gotPhase != db.SandboxPhasePortServing {
+		t.Fatalf("last phase = %q, want %q", gotPhase, db.SandboxPhasePortServing)
+	}
+}
+
+func waitForCount(t *testing.T, counter *atomic.Int64, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for counter.Load() < want && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := counter.Load(); got < want {
+		t.Fatalf("counter = %d, want at least %d", got, want)
+	}
+}
+
+func TestGatewayPropagatesRecordPortServingLeaseErrors(t *testing.T) {
+	h := newHarness(t)
+	h.store.target.SandboxUUID = "sbx-uuid-err"
+	h.store.target.SandboxState = sandboxRunning
+	h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("o"), []byte("k")}} }}
+
+	if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
+		t.Fatalf("warm status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	waitForCount(t, &h.store.transitions, 1)
+
+	dbErr := errors.New("phase write failed")
+	h.store.mu.Lock()
+	h.store.transitionErr = dbErr
+	snapshot := h.store.target
+	h.store.mu.Unlock()
+
+	err := h.gateway.wake(target{session: snapshot})
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("wake() error = %v, want %v", err, dbErr)
+	}
+
+	h.gateway.renewIfDue(snapshot, time.Now())
+	waitForCount(t, &h.store.transitions, 3)
+
+	h.store.mu.Lock()
+	h.store.transitionErr = nil
+	h.store.mu.Unlock()
+	deadline := time.Now().Add(2 * time.Second)
+	for h.store.transitions.Load() < 4 && time.Now().Before(deadline) {
+		h.gateway.renewIfDue(snapshot, time.Now())
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := h.store.transitions.Load(); got != 4 {
+		t.Fatalf("transitions after background failure recovery = %d, want 4", got)
+	}
+	if calls := h.sandboxes.calls.Load(); calls != 4 {
+		t.Fatalf("SetTimeout calls = %d, want 4", calls)
+	}
+}
+
+func TestGatewayRenewsPausedSandboxWithRegisteredTunnelDespiteThrottle(t *testing.T) {
+	h := newHarness(t)
+	h.store.target.SandboxUUID = "sbx-uuid-paused-tunnel"
+	h.store.target.SandboxState = sandboxRunning
+	h.router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte("o"), []byte("k")}} }}
+
+	if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
+		t.Fatalf("initial status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	waitForCount(t, &h.store.transitions, 1)
+
+	if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
+		t.Fatalf("throttled status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if calls := h.sandboxes.calls.Load(); calls != 1 {
+		t.Fatalf("throttled SetTimeout calls = %d, want 1", calls)
+	}
+
+	h.store.mu.Lock()
+	h.store.target.SandboxState = sandboxPaused
+	h.store.mu.Unlock()
+
+	if recorder := h.serve(h.request(http.MethodGet, "")); recorder.Code != http.StatusOK {
+		t.Fatalf("paused tunnel status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	waitForCount(t, &h.store.transitions, 2)
+	if calls := h.sandboxes.calls.Load(); calls != 2 {
+		t.Fatalf("SetTimeout calls after paused tunnel request = %d, want 2", calls)
+	}
+	h.store.mu.Lock()
+	gotPhase := h.store.lastPhase
+	h.store.mu.Unlock()
+	if gotPhase != db.SandboxPhasePortServing {
+		t.Fatalf("last phase = %q, want %q", gotPhase, db.SandboxPhasePortServing)
 	}
 }

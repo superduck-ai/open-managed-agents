@@ -121,6 +121,43 @@
           AND deleted_at IS NULL
     </select>
 
+    <select id="FindOpenModelRequestStarts" resultType="sessionEventRow">
+        SELECT
+            start_event.id,
+            start_event.thread_seq,
+            start_event.uuid,
+            start_event.external_id,
+            start_event.organization_uuid,
+            start_event.workspace_uuid,
+            start_event.session_uuid,
+            start_event.session_external_id,
+            start_event.thread_uuid,
+            start_event.thread_external_id,
+            start_event.event_type,
+            start_event.payload,
+            start_event.payload_blob_uuid,
+            start_event.tool_use_id,
+            start_event.processed_at,
+            start_event.created_at,
+            start_event.deleted_at
+        FROM session_events AS start_event
+        WHERE start_event.workspace_uuid = #{workspaceUUID}
+          AND start_event.session_uuid = #{sessionUUID}
+          AND start_event.thread_external_id = #{threadExternalID}
+          AND start_event.deleted_at IS NULL
+          AND start_event.event_type = 'span.model_request_start'
+          AND NOT EXISTS (
+              SELECT 1
+              FROM session_events AS end_event
+              WHERE end_event.workspace_uuid = start_event.workspace_uuid
+                AND end_event.session_uuid = start_event.session_uuid
+                AND end_event.deleted_at IS NULL
+                AND end_event.event_type = 'span.model_request_end'
+                AND end_event.payload-&gt;&gt;'model_request_start_id' = start_event.external_id
+          )
+        ORDER BY start_event.id ASC
+    </select>
+
     <select id="FindCursor" result="optional" resultType="sessionEventCursorRow">
         SELECT id, processed_at, created_at
         FROM session_events
@@ -177,6 +214,7 @@
         workspace_uuid = #{params.WorkspaceUUID}
         AND session_external_id = #{params.SessionExternalID}
         AND deleted_at IS NULL
+        AND payload-&gt;&gt;'_internal_usage_only' IS NULL
         <if test="params.ThreadExternalID != ''">
             AND thread_external_id = #{params.ThreadExternalID}
         </if>

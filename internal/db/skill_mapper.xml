@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mapper namespace="SkillMapper">
     <update id="LockWorkspace" result="exec">
-        SELECT pg_advisory_xact_lock(hashtextextended(CAST(#{workspaceUUID} AS text), 0))
+        SELECT pg_advisory_xact_lock(hashtextextended(concat('skill', chr(58), CAST(#{workspaceUUID} AS text)), 0))
     </update>
 
     <sql id="columns">

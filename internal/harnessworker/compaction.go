@@ -39,7 +39,7 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
-	modelCfg, err := resolveModelConfig(claim, session.AgentSnapshot, catalog)
+	modelCfg, err := resolveModelConfigWithCapabilities(claim, session.AgentSnapshot, catalog, w.modelCapabilities)
 	if err != nil {
 		return err
 	}

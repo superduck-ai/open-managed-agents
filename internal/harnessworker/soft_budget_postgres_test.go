@@ -459,7 +459,7 @@ func (r *softBudgetReplay) observe() (softBudgetState, error) {
 		return *s, err
 	}
 	s.Tokens = totals.InputTokens
-	var starts, ends, records, ledgerTokens, ledgerCents int64
+	var starts, ends, nonOrphanEnds, records, ledgerTokens, ledgerCents int64
 	var first, second string
 	if len(r.starts) > 0 {
 		first = r.starts[0]
@@ -473,11 +473,12 @@ func (r *softBudgetReplay) observe() (softBudgetState, error) {
 	err = r.pg.QueryRow(r.ctx, `SELECT
  count(*) FILTER (WHERE event_type='span.model_request_start'),
  count(*) FILTER (WHERE event_type='span.model_request_end'),
+ count(*) FILTER (WHERE event_type='span.model_request_end' AND (payload ? 'model_usage' OR COALESCE(payload->'error'->>'type','') <> 'incomplete_response')),
  count(*) FILTER (WHERE external_id='sevt_other')=1,
  COALESCE(sum((payload->'billing'->>'list_cost')::numeric*100),0)::bigint,
  COALESCE(sum((payload->'model_usage'->>'input_tokens')::bigint) FILTER(WHERE payload->>'model_request_start_id'=$2),0),
  COALESCE(sum((payload->'model_usage'->>'input_tokens')::bigint) FILTER(WHERE payload->>'model_request_start_id'=$3),0)
- FROM session_events WHERE session_uuid=$1 AND deleted_at IS NULL AND event_type IN ('span.model_request_start','span.model_request_end')`, r.ref.SessionUUID, first, second).Scan(&starts, &ends, &s.Other, &s.Spent, &s.First, &s.Second)
+ FROM session_events WHERE session_uuid=$1 AND deleted_at IS NULL AND event_type IN ('span.model_request_start','span.model_request_end')`, r.ref.SessionUUID, first, second).Scan(&starts, &ends, &nonOrphanEnds, &s.Other, &s.Spent, &s.First, &s.Second)
 	if err != nil {
 		return *s, err
 	}
@@ -486,8 +487,8 @@ func (r *softBudgetReplay) observe() (softBudgetState, error) {
 	if err != nil {
 		return *s, err
 	}
-	if records != ends || ledgerTokens != s.Tokens || ledgerCents != s.Spent || totals.ModelCostUSD != fmt.Sprintf("%.6f", float64(s.Spent)/100) {
-		return *s, fmt.Errorf("ledger records=%d tokens=%d cents=%d, ends=%d tokens=%d cents=%d cost=%s", records, ledgerTokens, ledgerCents, ends, s.Tokens, s.Spent, totals.ModelCostUSD)
+	if records != ends || starts-ends > 1 || ledgerTokens != s.Tokens || ledgerCents != s.Spent || totals.ModelCostUSD != fmt.Sprintf("%.6f", float64(s.Spent)/100) {
+		return *s, fmt.Errorf("ledger records=%d tokens=%d cents=%d, starts=%d ends=%d tokens=%d cents=%d cost=%s", records, ledgerTokens, ledgerCents, starts, ends, s.Tokens, s.Spent, totals.ModelCostUSD)
 	}
 	wantStarts := s.Sends
 	if s.Sends == 2 && s.Owner == 1 {
@@ -506,8 +507,8 @@ func (r *softBudgetReplay) observe() (softBudgetState, error) {
 	if s.Phase == "finished" || r.closedInline {
 		wantEnds++
 	}
-	if ends != wantEnds {
-		return *s, fmt.Errorf("model ends=%d want %d", ends, wantEnds)
+	if nonOrphanEnds != wantEnds {
+		return *s, fmt.Errorf("model ends=%d (total=%d) want %d", nonOrphanEnds, ends, wantEnds)
 	}
 	return *s, nil
 }

@@ -143,7 +143,7 @@ func TestWorkspaceStorageUsageLedger(t *testing.T) {
 			t.Fatalf("remove Filestore file: %v", err)
 		}
 		assertWorkspaceStorageBytes(t, fixture, 6)
-		if err := fixture.app.db.SoftDeleteFile(context.Background(), fixture.workspaceUUID, file.ExternalID); err != nil {
+		if _, err := fixture.app.db.SoftDeleteFile(context.Background(), fixture.workspaceUUID, file.ExternalID); err != nil {
 			t.Fatalf("delete Files API file: %v", err)
 		}
 		assertWorkspaceStorageBytes(t, fixture, 0)

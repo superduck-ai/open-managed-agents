@@ -454,6 +454,17 @@ func verifySandboxAndInfraActions(t *testing.T, fx ctlClusterFixture) {
 	}
 }
 
+func TestE2BSandboxMetadataLabelParsesHarnessSandboxUUID(t *testing.T) {
+	var meta e2bSandboxMetadataLabel
+	raw := `{"environment_id":"env_1","oma_sandbox_uuid":"sbx_uuid_123","workspace_id":"ws_1"}`
+	if err := json.Unmarshal([]byte(raw), &meta); err != nil {
+		t.Fatalf("unmarshal metadata label: %v", err)
+	}
+	if meta.EnvironmentID != "env_1" || meta.WorkspaceID != "ws_1" || meta.SandboxUUID != "sbx_uuid_123" || meta.WorkID != "" {
+		t.Fatalf("unexpected parsed metadata: %+v", meta)
+	}
+}
+
 func awaitClusterReady(t *testing.T, root string) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)

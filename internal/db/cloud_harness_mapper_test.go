@@ -332,12 +332,12 @@ func TestHarnessExecutionRecoveryMapperBindings(t *testing.T) {
 		NextDispatchAt: &nextAt,
 	}
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement:         cloudHarnessMapperLockExpiredRunningTurnsStatement,
-		bound:             buildCloudHarnessMapperLockExpiredRunningTurns(yourbatis.DialectPostgres, 64),
-		wantID:            "CloudHarnessMapper.LockExpiredRunningTurns",
+		statement:         cloudHarnessMapperListExpiredRunningTurnsStatement,
+		bound:             buildCloudHarnessMapperListExpiredRunningTurns(yourbatis.DialectPostgres, 64),
+		wantID:            "CloudHarnessMapper.ListExpiredRunningTurns",
 		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"limit"},
-		wantSQLFragments:  []string{"(t.execution->>'state') = 'running'", "t.lease_expires_at <= clock_timestamp()", "FOR UPDATE OF t SKIP LOCKED"},
+		wantSQLFragments:  []string{"s.workspace_uuid", "(t.execution->>'state') = 'running'", "t.lease_expires_at <= clock_timestamp()"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         cloudHarnessMapperScheduleTurnRecoveryStatement,
@@ -458,6 +458,14 @@ func TestHarnessToolExecuteBindings(t *testing.T) {
 		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "toolUUID", "ref.OrganizationUUID", "ref.WorkspaceUUID"},
 		wantSQLFragments:  []string{"tc.uuid = $4", "s.organization_uuid = $5", "s.workspace_uuid = $6"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         cloudHarnessMapperFindLatestSandboxToolExecutionBySessionExternalIDStatement,
+		bound:             buildCloudHarnessMapperFindLatestSandboxToolExecutionBySessionExternalID(yourbatis.DialectPostgres, "sesn_1", "toolu_1"),
+		wantID:            "CloudHarnessMapper.FindLatestSandboxToolExecutionBySessionExternalID",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"sessionExternalID", "callID"},
+		wantSQLFragments:  []string{"s.external_id = $1", "tc.pool = 'sandbox'", "tc.call_id = $2"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement:         cloudHarnessMapperStageBatchToolExecutionsStatement,

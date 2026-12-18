@@ -390,17 +390,17 @@ func TestHarnessTurnPerSessionQueueLimitPostgres(t *testing.T) {
 		refs = append(refs, ref)
 	}
 
-	ninthRoot := first
-	ninthRoot.UUID = uuid.NewString()
-	if err := insertTurn(ninthRoot); !errors.Is(err, ErrHarnessTurnQueueFull) {
-		t.Fatalf("9th root turn = %v, want ErrHarnessTurnQueueFull", err)
+	overflowRoot := first
+	overflowRoot.UUID = uuid.NewString()
+	if err := insertTurn(overflowRoot); !errors.Is(err, ErrHarnessTurnQueueFull) {
+		t.Fatalf("%dth root turn = %v, want ErrHarnessTurnQueueFull", sessioncontract.HarnessMaxQueuedTurnsPerSession+1, err)
 	}
 
-	ninthChild := first
-	ninthChild.UUID = uuid.NewString()
-	ninthChild.ThreadUUID = uuid.NewString()
-	if err := insertTurn(ninthChild); !errors.Is(err, ErrHarnessTurnQueueFull) {
-		t.Fatalf("9th child turn = %v, want ErrHarnessTurnQueueFull", err)
+	overflowChild := first
+	overflowChild.UUID = uuid.NewString()
+	overflowChild.ThreadUUID = uuid.NewString()
+	if err := insertTurn(overflowChild); !errors.Is(err, ErrHarnessTurnQueueFull) {
+		t.Fatalf("%dth child turn = %v, want ErrHarnessTurnQueueFull", sessioncontract.HarnessMaxQueuedTurnsPerSession+1, err)
 	}
 
 	otherSession := first
@@ -414,7 +414,74 @@ func TestHarnessTurnPerSessionQueueLimitPostgres(t *testing.T) {
 	if err := mapper.Delete(ctx, refs[1]); err != nil {
 		t.Fatal(err)
 	}
-	if err := insertTurn(ninthChild); err != nil {
+	if err := insertTurn(overflowChild); err != nil {
 		t.Fatalf("insertTurn after freeing 1 slot failed: %v", err)
+	}
+}
+
+func TestHarnessInStepCompactionConfirmsTurnInputBeforeSpanPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	makeSpanEvent := func(id, eventType, payload string, at time.Time) SessionEvent {
+		return SessionEvent{
+			UUID:              uuid.NewString(),
+			ExternalID:        id,
+			OrganizationUUID:  claim.Lease.Ref.OrganizationUUID,
+			WorkspaceUUID:     claim.Lease.Ref.WorkspaceUUID,
+			SessionUUID:       claim.Lease.Ref.SessionUUID,
+			SessionExternalID: claim.CodeSession.SessionExternalID,
+			EventType:         eventType,
+			Payload:           json.RawMessage(payload),
+			CreatedAt:         at,
+			ProcessedAt:       at,
+		}
+	}
+
+	compStart := makeSpanEvent("sevt_compact_start", "span.model_request_start", `{"id":"sevt_compact_start","type":"span.model_request_start","model":"priced"}`, now)
+	firstStored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{compStart}, nil)
+	if err != nil {
+		t.Fatalf("RecordHarnessModelEvents compaction start: %v", err)
+	}
+	if len(firstStored) != 2 || firstStored[0].EventType != "user.message" || firstStored[1].EventType != "span.model_request_start" {
+		t.Fatalf("compaction start stored = %+v, want [user.message span.model_request_start]", firstStored)
+	}
+
+	compEnd := makeSpanEvent("sevt_compact_start_end", "span.model_request_end", `{"id":"sevt_compact_start_end","type":"span.model_request_end","model_request_start_id":"sevt_compact_start","model":"priced"}`, now.Add(time.Millisecond))
+	compEvent := makeSpanEvent("sevt_compact_done", "agent.thread_context_compacted", `{"id":"sevt_compact_done","type":"agent.thread_context_compacted"}`, now.Add(2*time.Millisecond))
+	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{compEnd, compEvent}, nil); err != nil {
+		t.Fatalf("RecordHarnessModelEvents compaction end: %v", err)
+	}
+
+	turnStart := makeSpanEvent("sevt_turn_start", "span.model_request_start", `{"id":"sevt_turn_start","type":"span.model_request_start","model":"priced"}`, now.Add(3*time.Millisecond))
+	secondStored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, []SessionEvent{turnStart}, nil)
+	if err != nil {
+		t.Fatalf("RecordHarnessModelEvents turn start: %v", err)
+	}
+	if len(secondStored) != 1 || secondStored[0].EventType != "span.model_request_start" {
+		t.Fatalf("turn start stored = %+v, want single [span.model_request_start]", secondStored)
+	}
+
+	page, more, err := store.ListSessionEventsPage(ctx, ListSessionEventsPageParams{
+		WorkspaceUUID:     claim.Lease.Ref.WorkspaceUUID,
+		SessionExternalID: claim.CodeSession.SessionExternalID,
+		ExcludePending:    true,
+		Limit:             50,
+		Order:             "asc",
+	})
+	if err != nil || more {
+		t.Fatalf("ListSessionEventsPage = (len=%d, more=%t, err=%v)", len(page), more, err)
+	}
+	types := make([]string, 0, len(page))
+	for _, ev := range page {
+		types = append(types, ev.EventType)
+	}
+	want := []string{"user.message", "span.model_request_start", "span.model_request_end", "agent.thread_context_compacted", "span.model_request_start"}
+	if len(types) != len(want) {
+		t.Fatalf("history types = %v, want %v", types, want)
+	}
+	for i := range want {
+		if types[i] != want[i] {
+			t.Fatalf("history types[%d] = %q, want %q (all=%v)", i, types[i], want[i], types)
+		}
 	}
 }

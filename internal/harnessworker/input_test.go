@@ -1,7 +1,9 @@
 package harnessworker
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -322,5 +324,119 @@ func TestQueueClaimSource(t *testing.T) {
 	}
 	if !work.FromTurnsQueue || work.InputUUID != input.Turn.UUID {
 		t.Fatal("missing ordinary queue source")
+	}
+}
+
+func TestProvisionDeletesLegacyShardedConsumersBeforeCreatingContinuations(t *testing.T) {
+	server, err := natsserver.NewServer(&natsserver.Options{
+		Host: "127.0.0.1", Port: -1, NoSigs: true, JetStream: true, StoreDir: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		server.Shutdown()
+		server.WaitForShutdown()
+	})
+	go server.Start()
+	if !server.ReadyForConnections(5 * time.Second) {
+		t.Fatal("JetStream server did not start")
+	}
+	connection, err := nats.Connect(server.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(connection.Close)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	js, err := jetstream.New(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	legacyStreams := []struct {
+		stream    string
+		subject   string
+		consumers []struct {
+			name   string
+			filter string
+		}
+	}{
+		{
+			stream:  TurnsStreamName,
+			subject: turnsWildcardSubject,
+			consumers: []struct {
+				name   string
+				filter string
+			}{
+				{name: TurnsConsumerName + "_s00", filter: turnsSubjectPrefix + "s00.*.*"},
+				{name: TurnsConsumerName + "_s31", filter: turnsSubjectPrefix + "s31.*.*"},
+			},
+		},
+		{
+			stream:  ResumesStreamName,
+			subject: resumesWildcardSubject,
+			consumers: []struct {
+				name   string
+				filter string
+			}{
+				{name: ResumesConsumerName + "_s00", filter: resumesSubjectPrefix + "s00.*.*"},
+				{name: ResumesConsumerName + "_s31", filter: resumesSubjectPrefix + "s31.*.*"},
+			},
+		},
+	}
+
+	for _, entry := range legacyStreams {
+		stream, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+			Name: entry.stream, Subjects: []string{entry.subject}, Retention: jetstream.WorkQueuePolicy,
+			Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, Replicas: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range entry.consumers {
+			if _, err := stream.CreateOrUpdateConsumer(ctx, jetstream.ConsumerConfig{
+				Durable: c.name, FilterSubject: c.filter, AckPolicy: jetstream.AckExplicitPolicy,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	queue, err := Provision(ctx, connection, 1)
+	if err != nil {
+		t.Fatalf("Provision with legacy shard consumers: %v", err)
+	}
+	for _, want := range []struct {
+		name     string
+		consumer jetstream.Consumer
+		filter   string
+	}{
+		{name: TurnsConsumerName, consumer: queue.turns, filter: turnsConsumerFilter},
+		{name: ResumesConsumerName, consumer: queue.resumes, filter: resumesConsumerFilter},
+		{name: ContinuationsConsumerName, consumer: queue.continuations, filter: continuationsConsumerFilter},
+	} {
+		info, err := want.consumer.Info(ctx)
+		if err != nil {
+			t.Fatalf("%s info: %v", want.name, err)
+		}
+		if info.Config.FilterSubject != want.filter {
+			t.Fatalf("%s FilterSubject = %q, want %q", want.name, info.Config.FilterSubject, want.filter)
+		}
+		if info.Config.MaxAckPending != globalConsumerMaxAckPending {
+			t.Fatalf("%s MaxAckPending = %d, want %d", want.name, info.Config.MaxAckPending, globalConsumerMaxAckPending)
+		}
+	}
+	for _, entry := range legacyStreams {
+		for _, c := range entry.consumers {
+			if _, err := js.Consumer(ctx, entry.stream, c.name); !errors.Is(err, jetstream.ErrConsumerNotFound) {
+				t.Fatalf("legacy consumer %s/%s still exists or unexpected error: %v", entry.stream, c.name, err)
+			}
+		}
+	}
+
+	if _, err := Provision(ctx, connection, 1); err != nil {
+		t.Fatalf("idempotent Provision: %v", err)
 	}
 }

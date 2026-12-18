@@ -26,3 +26,21 @@ func TestHarnessStepSummary(t *testing.T) {
 		t.Fatal("valid summary rejected")
 	}
 }
+
+func TestShouldConfirmHarnessModelInput(t *testing.T) {
+	if !shouldConfirmHarnessModelInput(HarnessModelStart, nil) {
+		t.Fatal("HarnessModelStart should always confirm input")
+	}
+	if !shouldConfirmHarnessModelInput(HarnessModelThinking, []SessionEvent{{EventType: "span.model_request_start"}}) {
+		t.Fatal("HarnessModelThinking with span.model_request_start should confirm input")
+	}
+	if shouldConfirmHarnessModelInput(HarnessModelThinking, []SessionEvent{{EventType: "agent.thinking"}}) {
+		t.Fatal("HarnessModelThinking without span.model_request_start should not confirm input")
+	}
+	if shouldConfirmHarnessModelInput(HarnessModelThinking, []SessionEvent{{EventType: "span.model_request_end"}}) {
+		t.Fatal("HarnessModelThinking with only span.model_request_end should not confirm input")
+	}
+	if shouldConfirmHarnessModelInput(HarnessModelEnd, []SessionEvent{{EventType: "span.model_request_start"}}) {
+		t.Fatal("HarnessModelEnd should not confirm input")
+	}
+}

@@ -32,6 +32,7 @@ func TestSessionActivityMetricsPostgres(t *testing.T) {
 	for _, name := range []string{
 		"migrations/00088_session_activity_metrics.sql",
 		"migrations/00171_session_usage_drop_active_seconds.sql",
+		"migrations/00221_session_usage_restore_active_seconds.sql",
 	} {
 		raw, err := os.ReadFile(name)
 		if err != nil {
@@ -124,8 +125,8 @@ func TestSessionActivityMetricsPostgres(t *testing.T) {
 	if err := json.Unmarshal(projection.Usage, &usage); err != nil || usage["input_tokens"] != float64(19) {
 		t.Fatal("lost counters", usage, err)
 	}
-	if _, ok := usage["active_seconds"]; ok {
-		t.Fatal("usage still has active_seconds", usage)
+	if usage["active_seconds"] != float64(11) {
+		t.Fatal("usage active_seconds mismatch", usage)
 	}
 	var stats map[string]any
 	if err := json.Unmarshal(projection.Stats, &stats); err != nil || stats["other"] != float64(1) {
@@ -156,6 +157,7 @@ func TestSessionActivityNewWorkerFactAndReplayPostgres(t *testing.T) {
 	for _, name := range []string{
 		"migrations/00088_session_activity_metrics.sql",
 		"migrations/00171_session_usage_drop_active_seconds.sql",
+		"migrations/00221_session_usage_restore_active_seconds.sql",
 	} {
 		raw, err := os.ReadFile(name)
 		if err != nil {

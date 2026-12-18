@@ -15,7 +15,10 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
+	"github.com/superduck-ai/open-managed-agents/internal/natsclient"
 )
 
 type dockerSandboxInspectLine struct {
@@ -29,6 +32,7 @@ type e2bSandboxMetadataLabel struct {
 	EnvironmentID string `json:"environment_id"`
 	WorkID        string `json:"work_id"`
 	WorkspaceID   string `json:"workspace_id"`
+	SandboxUUID   string `json:"oma_sandbox_uuid"`
 }
 
 func sandboxContainerPrefix(envName string) string {
@@ -52,32 +56,34 @@ func inspectEnvironmentSandboxes(ctx context.Context, env controlEnvironment) ([
 		return []SandboxStatus{}, nil
 	}
 	sandboxes := make([]SandboxStatus, 0, len(ids))
+	sandboxUUIDs := make([]string, 0, len(ids))
 	for _, id := range ids {
-		sbx, ok := inspectSingleSandboxContainer(ctx, id, prefix)
+		sbx, sandboxUUID, ok := inspectSingleSandboxContainer(ctx, id, prefix)
 		if ok {
 			sandboxes = append(sandboxes, sbx)
+			sandboxUUIDs = append(sandboxUUIDs, sandboxUUID)
 		}
 	}
-	enrichSandboxSessions(ctx, env, sandboxes)
+	enrichSandboxSessions(ctx, env, sandboxes, sandboxUUIDs)
 	slices.SortFunc(sandboxes, func(a, b SandboxStatus) int {
 		return strings.Compare(a.ContainerName, b.ContainerName)
 	})
 	return sandboxes, nil
 }
 
-func inspectSingleSandboxContainer(ctx context.Context, containerID, prefix string) (SandboxStatus, bool) {
+func inspectSingleSandboxContainer(ctx context.Context, containerID, prefix string) (SandboxStatus, string, bool) {
 	format := `{"id":{{json .Id}},"name":{{json .Name}},"status":{{json .State.Status}},"labels":{{json .Config.Labels}}}`
 	raw, err := exec.CommandContext(ctx, "docker", "inspect", "-f", format, containerID).Output()
 	if err != nil {
-		return SandboxStatus{}, false
+		return SandboxStatus{}, "", false
 	}
 	var inspected dockerSandboxInspectLine
 	if err := json.Unmarshal([]byte(strings.TrimSpace(string(raw))), &inspected); err != nil {
-		return SandboxStatus{}, false
+		return SandboxStatus{}, "", false
 	}
 	name := strings.TrimPrefix(inspected.Name, "/")
 	if !strings.HasPrefix(name, prefix) {
-		return SandboxStatus{}, false
+		return SandboxStatus{}, "", false
 	}
 	sandboxID := inspected.Labels["e2b.local.sandbox_id"]
 	if sandboxID == "" {
@@ -93,44 +99,61 @@ func inspectSingleSandboxContainer(ctx context.Context, containerID, prefix stri
 		ContainerName: name,
 		State:         inspected.Status,
 	}
+	sandboxUUID := ""
 	if metaRaw := inspected.Labels["e2b.local.sandbox.metadata"]; metaRaw != "" {
 		var meta e2bSandboxMetadataLabel
 		if json.Unmarshal([]byte(metaRaw), &meta) == nil {
 			status.EnvironmentID = meta.EnvironmentID
 			status.WorkID = meta.WorkID
 			status.WorkspaceID = meta.WorkspaceID
+			sandboxUUID = meta.SandboxUUID
 		}
 	}
-	return status, true
+	return status, sandboxUUID, true
 }
 
-func enrichSandboxSessions(ctx context.Context, env controlEnvironment, sandboxes []SandboxStatus) {
-	if len(sandboxes) == 0 {
-		return
-	}
+func openControlDB(ctx context.Context, env controlEnvironment) (config.Config, *db.DB, error) {
 	cfg, err := loadConfigAtPath(env.configPath)
 	if err != nil {
+		return config.Config{}, nil, err
+	}
+	database, err := db.OpenExisting(ctx, cfg, slog.New(slog.DiscardHandler))
+	if err != nil {
+		return config.Config{}, nil, err
+	}
+	return cfg, database, nil
+}
+
+func enrichSandboxSessions(ctx context.Context, env controlEnvironment, sandboxes []SandboxStatus, sandboxUUIDs []string) {
+	if len(sandboxes) == 0 {
 		return
 	}
 	dbCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	database, err := db.OpenExisting(dbCtx, cfg, slog.New(slog.DiscardHandler))
+	_, database, err := openControlDB(dbCtx, env)
 	if err != nil {
 		return
 	}
 	defer database.Close()
 	for i := range sandboxes {
 		sbx := &sandboxes[i]
-		if sbx.WorkspaceID == "" || sbx.EnvironmentID == "" || sbx.WorkID == "" {
+		if sbx.WorkspaceID == "" {
 			continue
 		}
-		work, workErr := database.GetEnvironmentWork(dbCtx, sbx.WorkspaceID, sbx.EnvironmentID, sbx.WorkID)
-		if workErr != nil {
-			continue
+		if sbx.EnvironmentID != "" && sbx.WorkID != "" {
+			if work, workErr := database.GetEnvironmentWork(dbCtx, sbx.WorkspaceID, sbx.EnvironmentID, sbx.WorkID); workErr == nil {
+				sbx.SessionID = work.SessionExternalID
+			}
 		}
-		sbx.SessionID = work.SessionExternalID
-		if work.SessionExternalID != "" {
-			if code, codeErr := database.GetCodeSessionBySessionExternalID(dbCtx, sbx.WorkspaceID, work.SessionExternalID); codeErr == nil {
+		if sbx.SessionID == "" && i < len(sandboxUUIDs) && sandboxUUIDs[i] != "" {
+			if record, found, sErr := database.GetEnvironmentSandboxByUUID(dbCtx, sbx.WorkspaceID, sandboxUUIDs[i]); sErr == nil && found && record.SessionUUID != nil && *record.SessionUUID != "" {
+				if sess, sessFound, sessErr := database.GetSessionByUUID(dbCtx, sbx.WorkspaceID, *record.SessionUUID); sessErr == nil && sessFound {
+					sbx.SessionID = sess.ExternalID
+				}
+			}
+		}
+		if sbx.SessionID != "" {
+			if code, codeErr := database.GetCodeSessionBySessionExternalID(dbCtx, sbx.WorkspaceID, sbx.SessionID); codeErr == nil {
 				sbx.CodeSessionID = code.ExternalID
 			}
 		}
@@ -164,6 +187,9 @@ func selectTargetSandboxes(sandboxes []SandboxStatus, opts ControlOptions) ([]Sa
 }
 
 func runSandboxControl(ctx context.Context, env controlEnvironment, opts ControlOptions) ([]ControlTargetResult, string, error) {
+	if opts.Action == "duplicate-execute" {
+		return runSandboxDuplicateExecute(ctx, env, opts)
+	}
 	sandboxes, err := inspectEnvironmentSandboxes(ctx, env)
 	if err != nil {
 		return nil, "", err
@@ -263,4 +289,68 @@ func deleteSandboxFromLocalGateway(ctx context.Context, env controlEnvironment, 
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
+}
+
+func runSandboxDuplicateExecute(ctx context.Context, env controlEnvironment, opts ControlOptions) ([]ControlTargetResult, string, error) {
+	if !env.bound {
+		return nil, "", fmt.Errorf("duplicate-execute requires a bound environment")
+	}
+	if opts.SessionID == "" {
+		return nil, "", fmt.Errorf("duplicate-execute requires --session <session_id>")
+	}
+	copies := opts.Count
+	if copies <= 0 {
+		copies = 2
+	}
+	opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cfg, database, err := openControlDB(opCtx, env)
+	if err != nil {
+		return nil, "", err
+	}
+	defer database.Close()
+	execRecord, err := waitLatestSandboxExecution(opCtx, database, opts.SessionID, opts.CallID)
+	if err != nil {
+		return nil, "", err
+	}
+	conn, err := natsclient.Open(opCtx, cfg.NATS, slog.New(slog.DiscardHandler))
+	if err != nil {
+		return nil, "", err
+	}
+	defer conn.Close()
+	if err := harnessworker.PublishDuplicateToolExecutions(opCtx, conn, execRecord, copies); err != nil {
+		return nil, "", err
+	}
+	return []ControlTargetResult{{
+		Kind:  "tool_execute",
+		ID:    execRecord.ToolUUID,
+		State: fmt.Sprintf("published_%d_duplicates", copies),
+	}}, "", nil
+}
+
+func waitLatestSandboxExecution(ctx context.Context, database *db.DB, sessionID, callID string) (db.HarnessToolExecution, error) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		execRecord, found, err := database.LatestSandboxToolExecutionBySessionExternalID(ctx, sessionID, callID)
+		if err != nil {
+			return db.HarnessToolExecution{}, err
+		}
+		if !found && callID != "" {
+			execRecord, found, err = database.LatestSandboxToolExecutionBySessionExternalID(ctx, sessionID, "")
+			if err != nil {
+				return db.HarnessToolExecution{}, err
+			}
+		}
+		if found {
+			return execRecord, nil
+		}
+		if time.Now().After(deadline) {
+			return db.HarnessToolExecution{}, fmt.Errorf("no sandbox tool execution found for session %s", sessionID)
+		}
+		select {
+		case <-ctx.Done():
+			return db.HarnessToolExecution{}, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }

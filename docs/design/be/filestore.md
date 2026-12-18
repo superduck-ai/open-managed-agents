@@ -387,7 +387,7 @@ Files metadata/download 只解析真实 File ID。Input 实例沿用 Source File
 
 上传保持流式：请求 body 不落本地临时文件，AWS v2 multipart uploader 使用有限 part size 和并发度；读取过程中同时计算实际字节数、MD5 和 SHA-256。`storage.max_file_bytes` 在流式边界执行，`storage.workspace_limit_bytes` 配额同时统计普通 Files API 对象和 `file_ownership='owned'` 的 Session File；`referenced` Input 不重复计费，Skill Archive 继续不进入 Files 或 Filestore 用量。
 
-正常配额检查只锁定并读取当前工作区的一行 `workspace_storage_usage`，成本不随文件数量增长。文件创建、覆盖、覆盖式移动、删除和递归删除分别计算字节增量，并与资源变更在同一个 PostgreSQL 事务内提交；事务失败时预留或释放的用量也一并回滚。账本列带有非负约束，避免重复扣减静默掩盖一致性问题。`ReconcileWorkspaceStorageUsage` 可在迁移校验或低频运维任务中持有同一工作区锁后重新聚合事实表并修正账本，但不进入普通请求路径。
+正常配额检查不依赖工作区级 advisory lock 串行化全部文件上传与删除，而是直接在当前事务内单条原子更新 `workspace_storage_usage` 的对应工作区行（`ReserveWorkspaceStorageDelta` 与 `ApplyWorkspaceStorageDelta`），成本不随文件数量增长。普通 Files API 上传通过单条可写 CTE（`InsertFileWithStorageLimit`）在同一隐式事务内原子完成配额预扣与 `files` 插入；普通 Files API 删除在同一事务内先以 `GetFileForDelete`（`FOR UPDATE`）锁定并校验可见性，再以条件 `SoftDeleteFile`（`NOT EXISTS` 活动引用）防御并发 `FOR SHARE` 挂载竞争，最后单条原子归还配额。同时进程内 `workspaceStorageGate` 限制单工作区并发写数据库数量，避免高并发写入占满 `pgxpool` 饿死读请求与鉴权。文件创建、覆盖、覆盖式移动、删除和递归删除分别计算字节增量，并与资源变更在同一个 PostgreSQL 事务内提交；事务失败时预留或释放的用量也一并回滚。账本列带有非负约束，避免重复扣减静默掩盖一致性问题。`ReconcileWorkspaceStorageUsage` 可在迁移校验或低频运维任务中持有工作区锁及 `workspace_storage_usage` 行 `FOR UPDATE` 锁后重新聚合事实表并修正账本，但不进入普通请求路径。
 
 ```mermaid
 sequenceDiagram

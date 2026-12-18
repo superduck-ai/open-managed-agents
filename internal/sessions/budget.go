@@ -28,7 +28,7 @@ func (h *Handler) prepareCreateBudget(ctx context.Context, principal auth.Princi
 		return nil, nil
 	}
 	if err := h.codeSessions.Billing().ValidateSnapshot(ctx, principal.OrganizationUUID, principal.WorkspaceUUID, snapshot); err != nil {
-		return nil, invalidRequest(err)
+		return nil, budgetValidationError(err)
 	}
 	encoded, err := httpapi.MarshalRaw(budget)
 	if err != nil {
@@ -86,19 +86,6 @@ func costOrZero(amount string) string {
 	return amount
 }
 
-func listCostCents(amount string) int64 {
-	if amount == "" {
-		return 0
-	}
-	dollars, ok := new(big.Rat).SetString(amount)
-	if !ok || dollars.Sign() <= 0 {
-		return 0
-	}
-	cents := new(big.Rat).Mul(dollars, big.NewRat(100, 1))
-	cents.Add(cents, big.NewRat(1, 2))
-	return new(big.Int).Quo(cents.Num(), cents.Denom()).Int64()
-}
-
 func sessionUsageJSON(totals db.SessionUsageTotals, budget json.RawMessage) json.RawMessage {
 	payload := map[string]any{
 		"input_tokens":            totals.InputTokens,
@@ -108,10 +95,11 @@ func sessionUsageJSON(totals db.SessionUsageTotals, budget json.RawMessage) json
 			"ephemeral_5m_input_tokens": totals.CacheWrite5mTokens,
 			"ephemeral_1h_input_tokens": totals.CacheWrite1hTokens,
 		},
-		"list_cost":                  billing.CostAmount{Amount: listCostCents(totals.ListCostUSD), Currency: billing.CurrencyUSD},
+		"list_cost":                  billing.CostAmount{Amount: billing.RoundDollarsToCents(totals.ListCostUSD), Currency: billing.CurrencyUSD},
 		"model_cost_usd":             costOrZero(totals.ModelCostUSD),
 		"tool_cost_usd":              costOrZero(totals.ToolCostUSD),
 		"model_request_milliseconds": totals.ModelRequestMilliseconds,
+		"active_seconds":             totals.ActiveSeconds,
 		"server_tool_use": map[string]any{
 			"web_search_requests": totals.WebSearchRequests,
 			"web_fetch_requests":  0,

@@ -1,6 +1,23 @@
 package billing
 
-import "errors"
+import (
+	"errors"
+	"strings"
+)
+
+var ErrModelNotBudgetable = errors.New("model_not_budgetable")
+
+type UnpricedModelsError struct {
+	Models []string
+}
+
+func (e *UnpricedModelsError) Error() string {
+	return "budget requires models with a list price; no list price configured for: " + strings.Join(e.Models, ", ")
+}
+
+func (e *UnpricedModelsError) Is(target error) bool {
+	return target == ErrModelNotBudgetable
+}
 
 var (
 	errResponseNotTerminal = errors.New("响应未处于终态")

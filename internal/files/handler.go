@@ -298,17 +298,8 @@ func (h *Handler) retrieveMetadata(w http.ResponseWriter, r *http.Request, fileI
 
 func (h *Handler) delete(w http.ResponseWriter, r *http.Request, fileID string) {
 	principal, _ := auth.PrincipalFromContext(r.Context())
-	record, err := h.db.GetFile(r.Context(), principal.WorkspaceUUID, fileID)
+	record, err := h.db.SoftDeleteFile(r.Context(), principal.WorkspaceUUID, fileID)
 	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			httpapi.WriteError(w, r, httpapi.NewError(http.StatusNotFound, "not_found_error", "File not found: "+fileID))
-			return
-		}
-		h.logger.ErrorContext(r.Context(), "get file before delete", "error", err)
-		httpapi.WriteError(w, r, httpapi.NewError(http.StatusInternalServerError, "api_error", "Could not delete file"))
-		return
-	}
-	if err := h.db.SoftDeleteFile(r.Context(), principal.WorkspaceUUID, fileID); err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			httpapi.WriteError(w, r, httpapi.NewError(http.StatusNotFound, "not_found_error", "File not found: "+fileID))
 			return

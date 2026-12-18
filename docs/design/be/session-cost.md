@@ -41,7 +41,7 @@ sequenceDiagram
 
 累计会话运行时长只放一个键：`sessions.usage.session_active_milliseconds`，单位是毫秒整数。模型请求耗时另记为 `usage.model_request_milliseconds`，是各次模型请求起止时间之差的毫秒合计，重叠请求分别累加，不参与运行时金额。token 累加使用 `usage || jsonb_build_object(...)`，只覆盖 token 键，不会清掉这个键。线程 `usage` 不加它。没有这段时长时不要写 0。
 
-读路径上的 `oma_session_activity_projection` 不再把实时算出的 `active_seconds` 叠进 `usage`（只继续叠进 `stats`）。对外的会话响应和 `session.usage` 快照因此只带存储里的 `session_active_milliseconds`；投影还会去掉遗留的 `usage.active_seconds`。
+为对齐 CMA 契约，读路径上的 `oma_session_activity_projection`、`GET` 会话/线程响应与 `session.usage` 快照会同时在 `usage` 中输出 `active_seconds`（会话级为所有线程活跃区间并集，线程级为单线程活跃时长）以及存储的 `session_active_milliseconds`（而 `stats.active_seconds` 继续保留各线程活跃时长之和）。
 
 当前这段 `running` 的起点是最近一条已写入的 `session.status_running` 的 `processed_at`。会话还不是 `running` 时才会写入这条事件，重复上报不会再插一条，所以不需要额外的列。会话响应和 `session.usage` 事件都原样输出 `sessions.usage`，起点放进这份 JSON 会变成公开字段。
 

@@ -320,3 +320,16 @@ func (c *Calculator) UnpricedSnapshotModels(snapshot json.RawMessage) []string {
 func normalizeModelName(model string) string {
 	return strings.TrimSpace(model)
 }
+
+func RoundDollarsToCents(amount string) int64 {
+	if amount == "" {
+		return 0
+	}
+	dollars, ok := new(big.Rat).SetString(amount)
+	if !ok || dollars.Sign() <= 0 {
+		return 0
+	}
+	cents := new(big.Rat).Mul(dollars, big.NewRat(100, 1))
+	cents.Add(cents, big.NewRat(1, 2))
+	return new(big.Int).Quo(cents.Num(), cents.Denom()).Int64()
+}

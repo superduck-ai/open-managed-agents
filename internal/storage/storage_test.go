@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -98,6 +99,23 @@ func TestS3ClientObjectStoresRouteOperationsIndependently(t *testing.T) {
 	}
 	if !slices.Equal(deletedBuckets, []string{"first-bucket", "second-bucket"}) {
 		t.Fatalf("DeleteObject buckets = %v, want first-bucket/second-bucket", deletedBuckets)
+	}
+}
+
+func TestNewS3HTTPClientPoolConfig(t *testing.T) {
+	client, ok := newS3HTTPClient().(*awshttp.BuildableClient)
+	if !ok {
+		t.Fatalf("newS3HTTPClient() type = %T, want *awshttp.BuildableClient", client)
+	}
+	transport := client.GetTransport()
+	if transport.MaxIdleConns != s3MaxIdleConns {
+		t.Fatalf("MaxIdleConns = %d, want %d", transport.MaxIdleConns, s3MaxIdleConns)
+	}
+	if transport.MaxIdleConnsPerHost != s3MaxIdleConnsPerHost {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want %d", transport.MaxIdleConnsPerHost, s3MaxIdleConnsPerHost)
+	}
+	if transport.ResponseHeaderTimeout != s3ResponseHeaderTimeout {
+		t.Fatalf("ResponseHeaderTimeout = %v, want %v", transport.ResponseHeaderTimeout, s3ResponseHeaderTimeout)
 	}
 }
 

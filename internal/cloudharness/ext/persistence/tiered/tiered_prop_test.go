@@ -429,6 +429,11 @@ func (m *tieredMachineBase) Check(t *rapid.T) {
 		if entry.accountedBytes != entry.approxBytes {
 			t.Fatalf("entry %s accountedBytes=%d != approxBytes=%d", key, entry.accountedBytes, entry.approxBytes)
 		}
+		for i, msg := range entry.Messages {
+			if msg.RawData != "" {
+				t.Fatalf("entry %s message[%d] retained non-empty RawData (%d bytes)", key, i, len(msg.RawData))
+			}
+		}
 		sum += entry.accountedBytes
 	}
 	if sum != m.cache.totalBytes {
@@ -436,6 +441,9 @@ func (m *tieredMachineBase) Check(t *rapid.T) {
 	}
 	if len(m.cache.items) > 1 && m.cache.totalBytes > m.cache.maxBytes {
 		t.Fatalf("LRU budget exceeded with %d items: totalBytes=%d > maxBytes=%d", len(m.cache.items), m.cache.totalBytes, m.cache.maxBytes)
+	}
+	if m.cache.maxEntries > 0 && len(m.cache.items) > m.cache.maxEntries {
+		t.Fatalf("LRU entry cap exceeded: items=%d > maxEntries=%d", len(m.cache.items), m.cache.maxEntries)
 	}
 }
 

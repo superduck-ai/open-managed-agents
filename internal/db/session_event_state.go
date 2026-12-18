@@ -130,12 +130,16 @@ func sessionStatusEventSequence(status string, source SessionEvent, threadEvents
 }
 
 // The usage snapshot is cumulative, so it is rendered from the usage read under the Session lock.
-func sessionUsagePayload(event SessionEvent, usage json.RawMessage) (json.RawMessage, error) {
+func sessionUsagePayload(event SessionEvent, usage, budget json.RawMessage) (json.RawMessage, error) {
 	if len(usage) == 0 {
 		usage = json.RawMessage(`{}`)
 	}
+	var topBudget any
+	if len(budget) > 0 && string(budget) != "null" {
+		topBudget = budget
+	}
 	return jsonv2.Marshal(map[string]any{
-		"id": event.ExternalID, "type": event.EventType, "processed_at": event.ProcessedAt, "usage": usage, "budget": nil,
+		"id": event.ExternalID, "type": event.EventType, "processed_at": event.ProcessedAt, "usage": usage, "budget": topBudget,
 	})
 }
 

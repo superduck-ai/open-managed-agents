@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tokenmeter"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
 )
@@ -25,6 +29,7 @@ const (
 	imageOffloadExtensionPriority  = 50
 	toolPruneExtensionPriority     = 55
 	compactionBasicPriority        = 200
+	defaultSummaryEpochMaxThreads  = 4096
 )
 
 type compactionSummaryStore interface {
@@ -61,7 +66,7 @@ type workerCompactionRuntime struct {
 	basic        *compactionbasic.Engine
 
 	mu           sync.Mutex
-	summaryEpoch map[cloudharness.ThreadID]int64
+	summaryEpoch *lru.Cache[cloudharness.ThreadID, int64]
 }
 
 type compactionTokenMeterAdapter struct {
@@ -156,7 +161,7 @@ func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
 		pruner:       toolPruner,
 		toolPrune:    toolPruneEngine,
 		imageOffload: imgEngine,
-		summaryEpoch: make(map[cloudharness.ThreadID]int64),
+		summaryEpoch: newSummaryEpochCache(),
 	}
 	basicEngine, err := compactionbasic.NewEngine(compactionbasic.Options{
 		Priority:             compactionBasicPriority,
@@ -183,6 +188,21 @@ func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
 	return rt, nil
 }
 
+func newSummaryEpochCache() *lru.Cache[cloudharness.ThreadID, int64] {
+	cache, err := lru.New[cloudharness.ThreadID, int64](defaultSummaryEpochMaxThreads)
+	if err != nil {
+		panic(fmt.Sprintf("create summary epoch cache: %v", err))
+	}
+	return cache
+}
+
+func (r *workerCompactionRuntime) ensureSummaryEpochLocked() *lru.Cache[cloudharness.ThreadID, int64] {
+	if r.summaryEpoch == nil {
+		r.summaryEpoch = newSummaryEpochCache()
+	}
+	return r.summaryEpoch
+}
+
 func (r *workerCompactionRuntime) syncSummaryEpoch(threadID cloudharness.ThreadID, summaryUpTo *int64) {
 	if r == nil || threadID == "" {
 		return
@@ -192,9 +212,14 @@ func (r *workerCompactionRuntime) syncSummaryEpoch(threadID cloudharness.ThreadI
 		seq = *summaryUpTo
 	}
 	r.mu.Lock()
-	prev := r.summaryEpoch[threadID]
+	cache := r.ensureSummaryEpochLocked()
+	prev, _ := cache.Get(threadID)
 	changed := prev != seq
-	r.summaryEpoch[threadID] = seq
+	if seq <= 0 {
+		cache.Remove(threadID)
+	} else {
+		cache.Add(threadID, seq)
+	}
 	r.mu.Unlock()
 	if changed {
 		r.resetImageOffload(threadID)
@@ -207,8 +232,25 @@ func (r *workerCompactionRuntime) recordSummaryEpoch(threadID cloudharness.Threa
 		return
 	}
 	r.mu.Lock()
-	r.summaryEpoch[threadID] = upToSeq
+	cache := r.ensureSummaryEpochLocked()
+	if upToSeq <= 0 {
+		cache.Remove(threadID)
+	} else {
+		cache.Add(threadID, upToSeq)
+	}
 	r.mu.Unlock()
+}
+
+func (r *workerCompactionRuntime) summaryEpochLen() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.summaryEpoch == nil {
+		return 0
+	}
+	return r.summaryEpoch.Len()
 }
 
 func (r *workerCompactionRuntime) resetImageOffload(threadID cloudharness.ThreadID) {
@@ -503,42 +545,74 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 	summaryCfg := scope.model
 	summaryCfg.maxOutputTokens = effectiveCompactionMaxOutputTokens(scope.model.maxOutputTokens, int64(input.MaxTokens))
 
-	client, call := w.directModels.NewClient(messages.DirectScope{
-		Lease:                   scope.claim.Lease,
-		OrganizationUUID:        scope.claim.Lease.Ref.OrganizationUUID,
-		WorkspaceUUID:           scope.claim.Lease.Ref.WorkspaceUUID,
-		PublicSessionUUID:       scope.claim.Lease.Ref.SessionUUID,
-		PublicSessionExternalID: scope.claim.CodeSession.SessionExternalID,
-		CodeSessionExternalID:   scope.claim.CodeSession.ExternalID,
-		SelectedModel:           summaryCfg.selected,
-	})
+	var client *http.Client
+	var call *messages.DirectCall
+	var direct *directModelRun
+	if run, runErr := w.beginInStepCompactionCall(scope.claim, summaryCfg); runErr == nil && run != nil {
+		direct = run
+		client = run.client
+		call = run.call
+		watcher := controlWatcherFromContext(ctx)
+		defer func() {
+			if !watcher.cancelled() {
+				direct.closeIfUnfinished(ctx)
+			}
+		}()
+	} else {
+		client, call = w.directModels.NewClient(messages.DirectScope{
+			Lease:                   scope.claim.Lease,
+			OrganizationUUID:        scope.claim.Lease.Ref.OrganizationUUID,
+			WorkspaceUUID:           scope.claim.Lease.Ref.WorkspaceUUID,
+			PublicSessionUUID:       scope.claim.Lease.Ref.SessionUUID,
+			PublicSessionExternalID: scope.claim.CodeSession.SessionExternalID,
+			CodeSessionExternalID:   scope.claim.CodeSession.ExternalID,
+			SelectedModel:           summaryCfg.selected,
+		})
+	}
 	callReq := w.buildCallRequest(summaryCfg, summaryPrompt, cachedPrefix.tools, client, "compaction", true)
 	callReq.ThreadID = string(threadID)
 	callReq.History = summaryMessages
 	completed, modelErr := w.effectiveLLMCaller().Complete(ctx, callReq)
+	if direct != nil && direct.admissionErr != nil {
+		return compactionbasic.SummaryResult{}, direct.admissionFailure(ctx)
+	}
 	facts, hasFacts := call.Facts()
+	if !hasFacts {
+		facts = codesessions.HarnessModelFacts{EndedAt: w.now().UTC().Truncate(time.Microsecond), ErrorType: "incomplete_response"}
+	}
 	w.emitCompactionModelSpan(ctx, scope.claim, scope.session, summaryCfg, "in_step_compaction", facts, completed.Usage, modelErr)
 	if modelErr != nil {
+		finishErr := w.finishInStepCompactionRun(ctx, direct, facts, "invalid_response")
 		if isRequestBodyTooLargeError(modelErr) && countRetainedHistoryImages(input.Messages) > 0 {
 			return compactionbasic.SummaryResult{}, &imageoffload.RequiredError{
-				Message:       modelErr.Error(),
+				Message:       errors.Join(modelErr, finishErr).Error(),
 				OffloadImages: 1,
 			}
 		}
-		return compactionbasic.SummaryResult{}, modelErr
+		return compactionbasic.SummaryResult{}, errors.Join(modelErr, finishErr)
+	}
+	if hasFacts && facts.ErrorType != "" {
+		finishErr := w.finishInStepCompactionRun(ctx, direct, facts, "")
+		return compactionbasic.SummaryResult{}, errors.Join(fmt.Errorf("compaction summarization reported %s", facts.ErrorType), finishErr)
+	}
+	if direct != nil && !hasFacts {
+		finishErr := w.finishInStepCompactionRun(ctx, direct, facts, "incomplete_response")
+		return compactionbasic.SummaryResult{}, errors.Join(errors.New("compaction summarization did not return completion facts"), finishErr)
 	}
 	if hasFacts {
-		if facts.ErrorType != "" {
-			return compactionbasic.SummaryResult{}, fmt.Errorf("compaction summarization reported %s", facts.ErrorType)
-		}
 		completed.Usage = effectiveUsage(facts.Usage, completed.Usage)
 	}
 	if len(completed.Message.Calls) > 0 {
-		return compactionbasic.SummaryResult{}, fmt.Errorf("compaction summarization returned unexpected tool calls (%d)", len(completed.Message.Calls))
+		finishErr := w.finishInStepCompactionRun(ctx, direct, facts, "invalid_response")
+		return compactionbasic.SummaryResult{}, errors.Join(fmt.Errorf("compaction summarization returned unexpected tool calls (%d)", len(completed.Message.Calls)), finishErr)
 	}
 	summaryText := completed.Message.TextContent("\n")
 	if err := compactionbasic.ValidateSummaryText(summaryText); err != nil {
-		return compactionbasic.SummaryResult{}, err
+		finishErr := w.finishInStepCompactionRun(ctx, direct, facts, "invalid_response")
+		return compactionbasic.SummaryResult{}, errors.Join(err, finishErr)
+	}
+	if finishErr := w.finishInStepCompactionRun(ctx, direct, facts, ""); finishErr != nil {
+		return compactionbasic.SummaryResult{}, finishErr
 	}
 	return compactionbasic.SummaryResult{
 		Summary:   summaryText,
@@ -547,6 +621,22 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, input compaction
 		MaxTokens: int(summaryCfg.maxOutputTokens),
 		Usage:     completed.Usage,
 	}, nil
+}
+
+func (w *Worker) finishInStepCompactionRun(ctx context.Context, direct *directModelRun, facts codesessions.HarnessModelFacts, errType string) error {
+	if direct == nil || !direct.opened() {
+		return nil
+	}
+	if facts.EndedAt.IsZero() {
+		facts.EndedAt = w.now().UTC().Truncate(time.Microsecond)
+	}
+	if errType != "" && facts.ErrorType == "" {
+		facts.ErrorType = errType
+	}
+	return direct.finish(ctx, codesessions.HarnessModelFinal{
+		Facts: facts,
+		Next:  codesessions.HarnessModelCompacted,
+	})
 }
 
 func effectiveCompactionMaxOutputTokens(modelLimit, requested int64) int64 {

@@ -55,6 +55,7 @@ var (
 
 type DB struct {
 	tokenQueue        tokenQueue
+	storageGate       workspaceStorageGate
 	pool              *pgxpool.Pool
 	mapperDB          *yourbatis.DB
 	runtimeUSDPerHour *big.Rat

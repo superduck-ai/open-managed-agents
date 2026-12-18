@@ -57,6 +57,10 @@ func sumTokenUsage(total *SessionUsageIncrement, usage billing.Usage) error {
 }
 
 func tokenBatchWrite(ctx context.Context, tx yourbatis.Executor, s Session, primary SessionThread, rows []tokenRecoveryRow) error {
+	floor, err := latestRecoveredEventTime(ctx, tx, s)
+	if err != nil {
+		return err
+	}
 	entries := make([]tokenBatchEntry, 0, len(rows))
 	var total SessionUsageIncrement
 	seen := make(map[string]bool, len(rows))
@@ -64,6 +68,11 @@ func tokenBatchWrite(ctx context.Context, tx yourbatis.Executor, s Session, prim
 		p, err := row.payload()
 		if err != nil {
 			return err
+		}
+		if p.ProcessedAt.Before(floor) {
+			p.ProcessedAt = floor
+		} else {
+			floor = p.ProcessedAt
 		}
 		if seen[p.ID] {
 			return errTokenConflict
@@ -81,7 +90,7 @@ func tokenBatchWrite(ctx context.Context, tx yourbatis.Executor, s Session, prim
 			return err
 		}
 		entries = append(entries, tokenBatchEntry{
-			Attempt: row.UUID, Position: len(entries) + 1, Payload: raw, Observed: row.Observed,
+			Attempt: row.UUID, Position: len(entries) + 1, Payload: raw, Observed: p.ProcessedAt,
 			Amount: record.ModelCostUSD, Cents: record.ModelCents, Complete: record.Complete,
 			Input: record.InputTokens, Output: record.OutputTokens, CacheRead: record.CacheReadTokens,
 			CacheWrite: record.CacheWriteTokens, ShortCache: record.CacheWrite5mTokens, LongCache: record.CacheWrite1hTokens, Searches: record.SearchRequests,

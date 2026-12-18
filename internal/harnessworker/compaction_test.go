@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
 func TestResolveModelConfigReadsContextWindow(t *testing.T) {
@@ -36,6 +39,35 @@ func TestResolveModelConfigReadsContextWindow(t *testing.T) {
 	}
 	if defaultCfg.contextWindow != defaultContextWindow || defaultCfg.maxOutputTokens != defaultMaxOutputTokens {
 		t.Fatalf("default resolved config = %+v", defaultCfg)
+	}
+	capsPath := filepath.Join(t.TempDir(), "caps.json")
+	if err := os.WriteFile(capsPath, []byte(`{"version":1,"models":[{"id":"deepseek/deepseek-flash","context_window":1000000,"max_output_tokens":384000}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	caps, err := modelcaps.NewStore(capsPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsClaim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Model: "default/deepseek/deepseek-flash", Metadata: json.RawMessage(`{"config":{"system_prompt":"Work."}}`)}}
+	capsCatalog := llmproviders.NewCatalog([]db.LLMProvider{
+		{Slug: "default", Models: db.LLMModels{{ID: "deepseek/deepseek-flash"}}},
+	})
+	capsCfg, err := resolveModelConfigWithCapabilities(capsClaim, nil, capsCatalog, caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capsCfg.contextWindow != 1_000_000 || capsCfg.maxOutputTokens != 384_000 {
+		t.Fatalf("capabilities resolved config = %+v, want 1000000/384000", capsCfg)
+	}
+	savedCatalog := llmproviders.NewCatalog([]db.LLMProvider{
+		{Slug: "default", Models: db.LLMModels{{ID: "deepseek/deepseek-flash", ContextWindow: new(200_000), MaxOutputTokens: new(16_384)}}},
+	})
+	savedCfg, err := resolveModelConfigWithCapabilities(capsClaim, nil, savedCatalog, caps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if savedCfg.contextWindow != 200_000 || savedCfg.maxOutputTokens != 16_384 {
+		t.Fatalf("saved override config = %+v, want 200000/16384", savedCfg)
 	}
 }
 

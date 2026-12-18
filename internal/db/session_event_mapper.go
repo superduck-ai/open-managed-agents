@@ -132,6 +132,7 @@ type SessionEventMapper interface {
 	Insert(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, error)
 	InsertIfAbsent(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, bool, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string) (sessionEventRow, error)
+	FindOpenModelRequestStarts(ctx context.Context, workspaceUUID, sessionUUID, threadExternalID string) ([]sessionEventRow, error)
 	FindAssistantEchoKeys(ctx context.Context, workspaceUUID, sessionExternalID, requestID, source string) ([]string, error)
 	ListPage(ctx context.Context, params sessionEventPageMapperParams) ([]sessionEventRow, error)
 	ListPageByWriteOrder(ctx context.Context, params sessionEventPageMapperParams) ([]sessionEventRow, error)

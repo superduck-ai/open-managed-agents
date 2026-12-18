@@ -61,19 +61,45 @@
         )
     </sql>
 
-    <insert id="InsertFile" result="exec">
+    <insert id="InsertFileWithStorageLimit" result="rows">
+        WITH reserved AS (
+            INSERT INTO workspace_storage_usage (
+                workspace_uuid, files_bytes, filestore_bytes, updated_at
+            )
+            SELECT #{params.WorkspaceUUID}, #{params.SizeBytes}, 0, now()
+            WHERE CAST(#{workspaceStorageLimitBytes} AS bigint) &lt;= 0
+                OR CAST(CAST(#{params.SizeBytes} AS bigint) AS numeric)
+                   &lt;= CAST(CAST(#{workspaceStorageLimitBytes} AS bigint) AS numeric)
+            ON CONFLICT (workspace_uuid) DO UPDATE
+            SET files_bytes = workspace_storage_usage.files_bytes + EXCLUDED.files_bytes,
+                updated_at = now()
+            WHERE (
+                CAST(workspace_storage_usage.files_bytes AS numeric)
+                + CAST(workspace_storage_usage.filestore_bytes AS numeric)
+                + CAST(EXCLUDED.files_bytes AS numeric)
+                &lt;= 9223372036854775807
+            )
+            AND (
+                CAST(#{workspaceStorageLimitBytes} AS bigint) &lt;= 0
+                OR CAST(workspace_storage_usage.files_bytes AS numeric)
+                   + CAST(workspace_storage_usage.filestore_bytes AS numeric)
+                   + CAST(EXCLUDED.files_bytes AS numeric)
+                   &lt;= CAST(CAST(#{workspaceStorageLimitBytes} AS bigint) AS numeric)
+            )
+            RETURNING workspace_uuid
+        )
         INSERT INTO files (
             uuid, external_id, workspace_uuid, filename, mime_type, size_bytes, sha256,
             s3_bucket, s3_key, downloadable, scope_type, scope_id,
             created_by_api_key_uuid, created_at
         )
-        VALUES (
+        SELECT
             #{params.FileUUID}, #{params.FileExternalID}, #{params.WorkspaceUUID},
             #{params.Filename}, #{params.MimeType}, #{params.SizeBytes}, #{params.SHA256},
             #{params.S3Bucket}, #{params.S3Key}, #{params.Downloadable},
             #{params.ScopeType}, #{params.ScopeID}, #{params.CreatedByAPIKeyUUID},
             #{params.CreatedAt}
-        )
+        FROM reserved
     </insert>
 
     <select id="GetFile" resultType="fileRecordRow">
@@ -307,19 +333,10 @@
         SELECT <include refid="fileColumns"/>
         FROM files
         WHERE workspace_uuid = #{workspaceUUID}
-            AND uuid = #{fileUUID}
+            AND external_id = #{fileExternalID}
             AND deleted_at IS NULL
+            <include refid="visibleFilePredicate"/>
         FOR UPDATE
-    </select>
-
-    <select id="HasActiveReference" result="scalar">
-        SELECT EXISTS (
-            SELECT 1
-            FROM session_resources resource
-            WHERE resource.workspace_uuid = #{workspaceUUID}
-                AND (resource.file_uuid = #{fileUUID} OR resource.source_file_uuid = #{fileUUID})
-                AND resource.deleted_at IS NULL
-        ) AS referenced
     </select>
 
     <select id="HasMountedSourceReference" result="scalar">
@@ -332,12 +349,19 @@
         ) AS referenced
     </select>
 
-    <update id="SoftDeleteFile" result="exec">
+    <update id="SoftDeleteFile" result="rows">
         UPDATE files
         SET deleted_at = now()
         WHERE workspace_uuid = #{workspaceUUID}
             AND uuid = #{fileUUID}
             AND deleted_at IS NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM session_resources resource
+                WHERE resource.workspace_uuid = #{workspaceUUID}
+                    AND (resource.file_uuid = #{fileUUID} OR resource.source_file_uuid = #{fileUUID})
+                    AND resource.deleted_at IS NULL
+            )
     </update>
 
     <update id="UpdateOwnedFile" result="exec">

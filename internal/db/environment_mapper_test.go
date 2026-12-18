@@ -143,11 +143,11 @@ func TestEnvironmentKeyAndWorkerPollMapperBuilderContracts(t *testing.T) {
 			wantSQLFragments:           []string{"INSERT INTO environment_keys", "ON CONFLICT", "key_hash = EXCLUDED.key_hash"},
 		}},
 		{"find key", mapperBuilderContract{
-			statement: environmentKeyMapperFindAndTouchByHashStatement,
-			bound:     buildEnvironmentKeyMapperFindAndTouchByHash(yourbatis.DialectPostgres, params.KeyHash),
-			wantID:    "EnvironmentKeyMapper.FindAndTouchByHash", wantKind: yourbatis.StatementSelect,
+			statement: environmentKeyMapperFindByHashStatement,
+			bound:     buildEnvironmentKeyMapperFindByHash(yourbatis.DialectPostgres, params.KeyHash),
+			wantID:    "EnvironmentKeyMapper.FindByHash", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"keyHash"}, wantSensitiveArgumentNames: []string{"keyHash"},
-			wantSQLFragments: []string{"UPDATE environment_keys", "JOIN workspaces", "workspace_external_id"},
+			wantSQLFragments: []string{"FROM environment_keys", "JOIN workspaces", "workspace_external_id"},
 		}},
 		{"record poll", mapperBuilderContract{
 			statement: environmentWorkerPollMapperUpsertStatement,

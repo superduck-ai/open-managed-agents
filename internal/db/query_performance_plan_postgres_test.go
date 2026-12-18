@@ -366,10 +366,10 @@ func TestBatch1QueryPerformancePlansPostgres(t *testing.T) {
 			INSERT INTO harness_turns (turn_uuid, organization_uuid, session_uuid, thread_uuid, input_message, state, created_at)
 			SELECT gen_random_uuid(), gen_random_uuid(), s_id, s_id, '{}'::jsonb, 'queued', now()
 			FROM (
-				SELECT CASE WHEN gs <= 8 THEN $1::uuid ELSE gen_random_uuid() END AS s_id
+				SELECT CASE WHEN gs <= $2::int THEN $1::uuid ELSE gen_random_uuid() END AS s_id
 				FROM generate_series(1, 10000) gs
 			) rows
-		`, targetSess)
+		`, targetSess, sessioncontract.HarnessMaxQueuedTurnsPerSession)
 		execClaimTest(t, ctx, database, `VACUUM ANALYZE harness_turns`)
 
 		bound := buildHarnessTurnMapperCountQueuedForSession(yourbatis.DialectPostgres, targetSess, sessioncontract.HarnessMaxQueuedTurnsPerSession)

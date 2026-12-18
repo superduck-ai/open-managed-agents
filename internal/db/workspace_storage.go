@@ -47,6 +47,12 @@ func reconcileWorkspaceStorageUsageTx(
 	workspaceUUID string,
 ) (workspaceStorageUsage, error) {
 	mapper := NewWorkspaceStorageUsageMapper(tx)
+	if err := mapper.EnsureWorkspaceStorageUsage(ctx, workspaceUUID); err != nil {
+		return workspaceStorageUsage{}, err
+	}
+	if _, err := mapper.GetWorkspaceStorageUsageForUpdate(ctx, workspaceUUID); err != nil {
+		return workspaceStorageUsage{}, err
+	}
 	usage, err := mapper.ReconcileWorkspaceStorageUsage(ctx, workspaceUUID)
 	if err != nil {
 		return workspaceStorageUsage{}, err
@@ -70,30 +76,58 @@ func applyWorkspaceStorageDeltaTx(
 	workspaceUUID string,
 	filesDelta, filestoreDelta, workspaceStorageLimitBytes int64,
 ) error {
+	if filesDelta == 0 && filestoreDelta == 0 && workspaceStorageLimitBytes <= 0 {
+		return nil
+	}
 	mapper := NewWorkspaceStorageUsageMapper(tx)
+	params := workspaceStorageDeltaParams{
+		WorkspaceUUID:  workspaceUUID,
+		FilesDelta:     filesDelta,
+		FilestoreDelta: filestoreDelta,
+		LimitBytes:     workspaceStorageLimitBytes,
+	}
+	if filesDelta >= 0 && filestoreDelta >= 0 {
+		if filesDelta > math.MaxInt64-filestoreDelta {
+			return ErrStorageLimitExceeded
+		}
+		if workspaceStorageLimitBytes > 0 && filesDelta+filestoreDelta > workspaceStorageLimitBytes {
+			return ErrStorageLimitExceeded
+		}
+		affected, err := mapper.ReserveWorkspaceStorageDelta(ctx, params)
+		if err != nil {
+			return err
+		}
+		if affected == 0 {
+			return ErrStorageLimitExceeded
+		}
+		return nil
+	}
+
+	affected, err := mapper.ApplyWorkspaceStorageDelta(ctx, params)
+	if err != nil {
+		return err
+	}
+	if affected > 0 {
+		return nil
+	}
+
 	if err := mapper.EnsureWorkspaceStorageUsage(ctx, workspaceUUID); err != nil {
 		return err
 	}
-
 	usage, err := mapper.GetWorkspaceStorageUsageForUpdate(ctx, workspaceUUID)
 	if err != nil {
 		return err
 	}
-	nextFilesBytes, nextFilestoreBytes, err := nextWorkspaceStorageUsage(
+	if _, _, err := nextWorkspaceStorageUsage(
 		workspaceUUID,
 		usage,
 		filesDelta,
 		filestoreDelta,
 		workspaceStorageLimitBytes,
-	)
-	if err != nil {
+	); err != nil {
 		return err
 	}
-	return mapper.UpdateWorkspaceStorageUsage(ctx, workspaceStorageUsageParams{
-		WorkspaceUUID:  workspaceUUID,
-		FilesBytes:     nextFilesBytes,
-		FilestoreBytes: nextFilestoreBytes,
-	})
+	return ErrStorageUsageUnderflow
 }
 
 func nextWorkspaceStorageUsage(

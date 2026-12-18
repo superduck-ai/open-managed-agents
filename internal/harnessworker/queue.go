@@ -3,6 +3,7 @@ package harnessworker
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -65,19 +66,20 @@ type Queue struct {
 }
 
 type channelSpec struct {
-	stream        string
-	subject       string
-	filterSubject string
-	consumer      string
-	maxMsgSize    int32
-	ackWait       time.Duration
-	maxWaiting    int
-	maxAckPending int
+	stream            string
+	subject           string
+	filterSubject     string
+	consumer          string
+	legacyShardPrefix string
+	maxMsgSize        int32
+	ackWait           time.Duration
+	maxWaiting        int
+	maxAckPending     int
 }
 
 var (
-	turnsChannelSpec              = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, filterSubject: turnsConsumerFilter, consumer: TurnsConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting, maxAckPending: globalConsumerMaxAckPending}
-	resumesChannelSpec            = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: resumesConsumerFilter, consumer: ResumesConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting, maxAckPending: globalConsumerMaxAckPending}
+	turnsChannelSpec              = channelSpec{stream: TurnsStreamName, subject: turnsWildcardSubject, filterSubject: turnsConsumerFilter, consumer: TurnsConsumerName, legacyShardPrefix: TurnsConsumerName + "_s", maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting, maxAckPending: globalConsumerMaxAckPending}
+	resumesChannelSpec            = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: resumesConsumerFilter, consumer: ResumesConsumerName, legacyShardPrefix: ResumesConsumerName + "_s", maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting, maxAckPending: globalConsumerMaxAckPending}
 	continuationsChannelSpec      = channelSpec{stream: ResumesStreamName, subject: resumesWildcardSubject, filterSubject: continuationsConsumerFilter, consumer: ContinuationsConsumerName, maxMsgSize: maxDeliveryMessageSize, maxWaiting: globalConsumerMaxWaiting, maxAckPending: globalConsumerMaxAckPending}
 	toolExecuteSandboxChannelSpec = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteSandboxFilter, consumer: ToolExecuteSandboxConsumerName, maxMsgSize: maxDeliveryMessageSize}
 	toolExecuteMCPChannelSpec     = channelSpec{stream: ToolExecuteStreamName, subject: toolExecuteWildcardSubject, filterSubject: toolExecuteMCPFilter, consumer: ToolExecuteMCPConsumerName, maxMsgSize: maxDeliveryMessageSize, ackWait: 10 * time.Second}
@@ -194,13 +196,18 @@ func Provision(ctx context.Context, connection *nats.Conn, replicas int) (*Queue
 }
 
 func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelSpec, replicas int) (jetstream.Consumer, error) {
-	_, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
+	stream, err := js.CreateOrUpdateStream(ctx, jetstream.StreamConfig{
 		Name: spec.stream, Subjects: []string{spec.subject}, Retention: jetstream.WorkQueuePolicy,
 		Storage: jetstream.FileStorage, Discard: jetstream.DiscardNew, Replicas: replicas,
 		MaxBytes: 64 << 20, MaxMsgSize: spec.maxMsgSize, Duplicates: time.Hour,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if spec.legacyShardPrefix != "" {
+		if err := deleteLegacyShardConsumers(ctx, stream, spec.legacyShardPrefix); err != nil {
+			return nil, err
+		}
 	}
 	ackWait := spec.ackWait
 	if ackWait <= 0 {
@@ -221,6 +228,38 @@ func provisionChannel(ctx context.Context, js jetstream.JetStream, spec channelS
 		}
 	}
 	return nil, err
+}
+
+func deleteLegacyShardConsumers(ctx context.Context, stream jetstream.Stream, prefix string) error {
+	lister := stream.ConsumerNames(ctx)
+	var stale []string
+	for name := range lister.Name() {
+		if isLegacyShardConsumerName(name, prefix) {
+			stale = append(stale, name)
+		}
+	}
+	if err := lister.Err(); err != nil {
+		return err
+	}
+	for _, name := range stale {
+		if err := stream.DeleteConsumer(ctx, name); err != nil && !errors.Is(err, jetstream.ErrConsumerNotFound) {
+			return err
+		}
+	}
+	return nil
+}
+
+func isLegacyShardConsumerName(name, prefix string) bool {
+	suffix, ok := strings.CutPrefix(name, prefix)
+	if !ok || suffix == "" {
+		return false
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func Bind(ctx context.Context, connection *nats.Conn) (*Queue, error) {

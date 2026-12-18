@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
 func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) error {
@@ -66,7 +67,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return fmt.Errorf("load harness model catalog: %w", err)
 	}
-	model, err := resolveModelConfig(claim, session.AgentSnapshot, catalog)
+	model, err := resolveModelConfigWithCapabilities(claim, session.AgentSnapshot, catalog, w.modelCapabilities)
 	if err != nil {
 		return err
 	}
@@ -195,6 +196,10 @@ func (c modelConfig) requestModelConfig() cloudharness.RequestModelConfig {
 }
 
 func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage, catalog llmproviders.Catalog) (modelConfig, error) {
+	return resolveModelConfigWithCapabilities(claim, rootSnapshot, catalog, nil)
+}
+
+func resolveModelConfigWithCapabilities(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage, catalog llmproviders.Catalog, capabilities *modelcaps.Store) (modelConfig, error) {
 	modelID, promptLayers, err := codesessions.HarnessModelPromptConfiguration(claim, rootSnapshot)
 	if err != nil {
 		return modelConfig{}, err
@@ -212,6 +217,7 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 		apiBackend = llmproviders.Messages
 	}
 	selectedCopy := selected
+	def := llmproviders.WithCatalogCapabilities(selected.Definition(), capabilities)
 	config := modelConfig{
 		id:              selected.QualifiedModelID(),
 		apiBackend:      apiBackend,
@@ -222,10 +228,10 @@ func resolveModelConfig(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage,
 		contextWindow:   defaultContextWindow,
 		selected:        &selectedCopy,
 	}
-	if limit := selected.Definition().MaxOutputTokens; limit != nil {
+	if limit := def.MaxOutputTokens; limit != nil {
 		config.maxOutputTokens = int64(*limit)
 	}
-	if window := selected.Definition().ContextWindow; window != nil {
+	if window := def.ContextWindow; window != nil {
 		config.contextWindow = int64(*window)
 	}
 	return config, nil

@@ -117,6 +117,12 @@ func buildGeneratedConfigNode(data []byte, baseConfigPath string, layout Layout,
 	applyWebToolsConfig(root, base.WebTools)
 
 	absolutizeConfigPaths(root, base)
+	if base.LLMModelCapabilitiesFile == "" {
+		defaultCaps := filepath.Join(layout.RepoRoot, "config", "model-capabilities.example.json")
+		if _, statErr := os.Stat(defaultCaps); statErr == nil {
+			setMappingValue(root, "llm_model_capabilities_file", defaultCaps)
+		}
+	}
 
 	setMappingValue(root, "code_session", "brain_claim_token_file", filepath.Join(layout.SecretsDir, "brain-claim-token"))
 	setMappingValue(root, "code_session", "jwt_signing_private_key_file", filepath.Join(layout.SecretsDir, "code-session-jwt-ed25519.pem"))

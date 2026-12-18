@@ -201,7 +201,7 @@ func (r *requestCrashReplay) observeCrash() (requestCrashState, error) {
 	s := &r.snapshot
 	s.Sends = r.sends.Load()
 	var phase string
-	var attempts, records, distinctEnds, shadowCost int64
+	var attempts, totalEnds, records, distinctEnds, shadowCost int64
 	err := r.pg.QueryRow(r.ctx, `SELECT worker_epoch,execution->>'state' FROM harness_thread_state WHERE execution_input_uuid=$1`, r.ref.UUID).Scan(&s.Epoch, &phase)
 	if err != nil {
 		return *s, err
@@ -218,8 +218,8 @@ func (r *requestCrashReplay) observeCrash() (requestCrashState, error) {
 	if err != nil {
 		return *s, err
 	}
-	err = r.pg.QueryRow(r.ctx, `SELECT count(*) FILTER (WHERE event_type='span.model_request_start'),count(*) FILTER (WHERE event_type='span.model_request_end'),count(DISTINCT payload->>'model_request_start_id') FILTER (WHERE event_type='span.model_request_end')
- FROM session_events WHERE session_uuid=$1 AND deleted_at IS NULL`, r.ref.SessionUUID).Scan(&s.Starts, &s.Ends, &distinctEnds)
+	err = r.pg.QueryRow(r.ctx, `SELECT count(*) FILTER (WHERE event_type='span.model_request_start'),count(*) FILTER (WHERE event_type='span.model_request_end' AND payload ? 'model_usage'),count(*) FILTER (WHERE event_type='span.model_request_end'),count(DISTINCT payload->>'model_request_start_id') FILTER (WHERE event_type='span.model_request_end')
+ FROM session_events WHERE session_uuid=$1 AND deleted_at IS NULL`, r.ref.SessionUUID).Scan(&s.Starts, &s.Ends, &totalEnds, &distinctEnds)
 	if err != nil {
 		return *s, err
 	}
@@ -231,8 +231,8 @@ func (r *requestCrashReplay) observeCrash() (requestCrashState, error) {
 	if err != nil {
 		return *s, err
 	}
-	if s.Sends != attempts || shadowCost != 2*s.Observed || records != s.Ends || distinctEnds != s.Ends || totals.InputTokens != s.Tokens || totals.ModelCostUSD != fmt.Sprintf("%.6f", float64(s.Cents)/100) {
-		return *s, fmt.Errorf("attempts=%d shadow=%d records=%d distinct=%d tokens=%d cost=%s snapshot=%+v", attempts, shadowCost, records, distinctEnds, totals.InputTokens, totals.ModelCostUSD, *s)
+	if s.Sends != attempts || shadowCost != 2*s.Observed || records != totalEnds || distinctEnds != totalEnds || s.Starts-totalEnds > 1 || totals.InputTokens != s.Tokens || totals.ModelCostUSD != fmt.Sprintf("%.6f", float64(s.Cents)/100) {
+		return *s, fmt.Errorf("attempts=%d shadow=%d records=%d totalEnds=%d distinct=%d tokens=%d cost=%s snapshot=%+v", attempts, shadowCost, records, totalEnds, distinctEnds, totals.InputTokens, totals.ModelCostUSD, *s)
 	}
 	return *s, nil
 }

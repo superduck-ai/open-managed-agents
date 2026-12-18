@@ -18,7 +18,7 @@ const HarnessToolResultMaxBytes = 64 << 10
 const HarnessToolResultSpillPreviewMaxBytes = 16 << 10
 const HarnessToolMediaMaxBytes = 5 << 20
 const HarnessMaxSubagentThreads = 25
-const HarnessMaxQueuedTurnsPerSession = 8
+const HarnessMaxQueuedTurnsPerSession = 64
 
 const HarnessAskUserQuestion = "AskUserQuestion"
 const HarnessSkillTool = "skill"

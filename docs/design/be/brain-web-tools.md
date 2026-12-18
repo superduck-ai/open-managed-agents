@@ -69,7 +69,7 @@ OMA 过滤每条来源及其附属内容，不转发 provider 综合总结或原
 各级工具允许列表不存在共同域名/路径范围时，在调用 Provider 前返回 url_not_allowed；这与合法检索经过来源过滤后得到空 sources 不同。
 
 Fetch 只访问公开 HTTP(S) 主机和标准端口；禁凭据及本地目标。
-DNS 解析一次、检查全部地址、只拨号已验证的 IP，保留原始 Host/TLS 身份；禁止环境代理绕过此路径。
+DNS 解析一次、检查全部地址、只拨号已验证的 IP，保留原始 Host/TLS 身份；禁止环境代理绕过此路径。受控本地 fake-IP/TUN 排障可复用 `code_session.upstream_proxy_disable_ssrf_protection: true` 跳过拨号层公网 IP 校验（生产默认保持 `false`，URL 层主机名、端口和域名规则仍照常执行），与 `upstream-proxy-and-model-runtime.md` 一致。
 每次重定向重新执行环境与各级工具规则，最多跟随 5 次。白名单内正常抓取；越界返回 url_not_allowed。
 30 秒 deadline 覆盖连接、响应体读取和跳转，取消向 HTTP 传播。下载/解码最多 5,000,000 字节；二进制和超限明确报错。
 网页标题最多返回 256 个 Unicode 字符，独立于正文预算。HTML 使用已有 golang.org/x/net/html 流式转换为基本 Markdown/文本，不执行 JS，不宣称浏览器渲染或智能正文提取。

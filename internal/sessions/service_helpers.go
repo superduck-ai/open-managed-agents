@@ -24,9 +24,38 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 )
 
+type agentVersionReader interface {
+	GetAgent(ctx context.Context, workspaceUUID, externalID string) (db.Agent, error)
+	GetAgentVersion(ctx context.Context, workspaceUUID, externalID string, version int) (db.Agent, error)
+}
+
 func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw json.RawMessage) (db.Agent, json.RawMessage, error) {
+	agent, effective, err := resolveAgentConfig(r.Context(), h.db, principal.WorkspaceUUID, raw, h.applySessionModelOverrideForPrincipal(r, principal))
+	if err != nil {
+		return db.Agent{}, nil, err
+	}
+	snapshot, err := agentsnapshot.Resolve(r.Context(), h.db, effective)
+	if err != nil {
+		return db.Agent{}, nil, err
+	}
+	return agent, snapshot, nil
+}
+
+func (h *Handler) applySessionModelOverrideForPrincipal(r *http.Request, principal auth.Principal) func(db.Agent, json.RawMessage) (db.Agent, error) {
+	return func(agent db.Agent, modelOverride json.RawMessage) (db.Agent, error) {
+		return h.applySessionModelOverride(r, principal, agent, modelOverride)
+	}
+}
+
+func resolveAgentConfig(
+	ctx context.Context,
+	reader agentVersionReader,
+	workspaceUUID string,
+	raw json.RawMessage,
+	applyModelOverride func(db.Agent, json.RawMessage) (db.Agent, error),
+) (db.Agent, db.Agent, error) {
 	if len(raw) == 0 || httpapi.IsJSONNull(raw) {
-		return db.Agent{}, nil, errors.New("agent is required")
+		return db.Agent{}, db.Agent{}, errors.New("agent is required")
 	}
 	var agentID string
 	var version int
@@ -38,10 +67,10 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	if json.Unmarshal(raw, &agentID) != nil {
 		var object sessionAgentReference
 		if err := json.Unmarshal(raw, &object); err != nil {
-			return db.Agent{}, nil, errors.New("agent must be a string or object")
+			return db.Agent{}, db.Agent{}, errors.New("agent must be a string or object")
 		}
 		if err := object.validateType(); err != nil {
-			return db.Agent{}, nil, err
+			return db.Agent{}, db.Agent{}, err
 		}
 		if object.Type == "agent_with_overrides" {
 			modelOverride = object.Model
@@ -54,46 +83,46 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 		if object.Version != nil {
 			version = *object.Version
 			if version < 1 {
-				return db.Agent{}, nil, errors.New("agent.version must be at least 1")
+				return db.Agent{}, db.Agent{}, errors.New("agent.version must be at least 1")
 			}
 		}
 	}
 	if strings.TrimSpace(agentID) == "" {
-		return db.Agent{}, nil, errors.New("agent id must be non-empty")
+		return db.Agent{}, db.Agent{}, errors.New("agent id must be non-empty")
 	}
-	var agent db.Agent
-	var err error
-	if version > 0 {
-		agent, err = h.db.GetAgentVersion(r.Context(), principal.WorkspaceUUID, agentID, version)
-	} else {
-		agent, err = h.db.GetAgent(r.Context(), principal.WorkspaceUUID, agentID)
-	}
+	current, err := reader.GetAgent(ctx, workspaceUUID, agentID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
-			return db.Agent{}, nil, errors.New("agent not found")
+			return db.Agent{}, db.Agent{}, errors.New("agent not found")
 		}
-		return db.Agent{}, nil, err
+		return db.Agent{}, db.Agent{}, err
 	}
-	if agent.ArchivedAt != nil {
-		return db.Agent{}, nil, errors.New("agent must not be archived")
+	if current.ArchivedAt != nil {
+		return db.Agent{}, db.Agent{}, errors.New("agent must not be archived")
 	}
-	effective, err := h.applySessionModelOverride(r, principal, agent, modelOverride)
+	agent := current
+	if version > 0 {
+		agent, err = reader.GetAgentVersion(ctx, workspaceUUID, agentID, version)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				return db.Agent{}, db.Agent{}, errors.New("agent not found")
+			}
+			return db.Agent{}, db.Agent{}, err
+		}
+	}
+	effective, err := applyModelOverride(agent, modelOverride)
 	if err != nil {
-		return db.Agent{}, nil, err
+		return db.Agent{}, db.Agent{}, err
 	}
 	effective, err = applySessionSystemOverride(effective, systemOverride)
 	if err != nil {
-		return db.Agent{}, nil, err
+		return db.Agent{}, db.Agent{}, err
 	}
 	effective, err = applySessionConfigurationOverrides(effective, toolsOverride, mcpServersOverride, skillsOverride)
 	if err != nil {
-		return db.Agent{}, nil, err
+		return db.Agent{}, db.Agent{}, err
 	}
-	snapshot, err := agentsnapshot.Resolve(r.Context(), h.db, effective)
-	if err != nil {
-		return db.Agent{}, nil, err
-	}
-	return agent, snapshot, nil
+	return agent, effective, nil
 }
 
 func (h *Handler) normalizeVaultIDs(r *http.Request, principal auth.Principal, raw json.RawMessage) ([]string, error) {

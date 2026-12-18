@@ -290,3 +290,25 @@ func TestSnapshotModelPricing(t *testing.T) {
 		}
 	}
 }
+
+func TestRoundDollarsToCents(t *testing.T) {
+	cases := []struct {
+		amount string
+		want   int64
+	}{
+		{amount: "", want: 0},
+		{amount: "0.000000", want: 0},
+		{amount: "0.004999", want: 0},
+		{amount: "0.005000", want: 1},
+		{amount: "0.013456", want: 1},
+		{amount: "0.015000", want: 2},
+		{amount: "1.870000", want: 187},
+		{amount: "-1", want: 0},
+		{amount: "bad", want: 0},
+	}
+	for _, tc := range cases {
+		if got := RoundDollarsToCents(tc.amount); got != tc.want {
+			t.Fatalf("RoundDollarsToCents(%q) = %d, want %d", tc.amount, got, tc.want)
+		}
+	}
+}

@@ -127,6 +127,17 @@
         FOR UPDATE
     </select>
 
+    <select id="LockForRecovery" resultType="sessionRow">
+        SELECT <include refid="columns"/>
+        FROM sessions
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND uuid = #{sessionUUID}
+        AND deleted_at IS NULL
+        AND archived_at IS NULL
+        AND status &lt;&gt; 'terminated'
+        FOR UPDATE SKIP LOCKED
+    </select>
+
     <update id="UpdateByExternalID" result="returning" resultType="sessionRow">
         UPDATE sessions
         SET agent_snapshot = CAST(#{params.AgentSnapshot,sensitive=true} AS jsonb),
@@ -347,22 +358,39 @@
                 AND thread.session_uuid = event.session_uuid
                 AND thread.external_id = event.thread_external_id
         ),
-        activity_totals AS (
+        activity_spans AS (
             SELECT
                 session_uuid,
-                COALESCE(SUM(EXTRACT(EPOCH FROM (
-                    LEAST(NOW(), GREATEST(processed_at, LEAST(
-                        COALESCE(next_at, NOW()),
-                        COALESCE(session_deleted_at, NOW()),
-                        CASE WHEN session_status = 'terminated' THEN session_updated_at ELSE NOW() END,
-                        COALESCE(thread_deleted_at, NOW()),
-                        CASE WHEN thread_status &lt;&gt; 'running' THEN thread_updated_at ELSE NOW() END
-                    ))) - processed_at
-                ))), 0) AS stats_active_seconds
+                processed_at AS started_at,
+                LEAST(NOW(), GREATEST(processed_at, LEAST(
+                    COALESCE(next_at, NOW()),
+                    COALESCE(session_deleted_at, NOW()),
+                    CASE WHEN session_status = 'terminated' THEN session_updated_at ELSE NOW() END,
+                    COALESCE(thread_deleted_at, NOW()),
+                    CASE WHEN thread_status &lt;&gt; 'running' THEN thread_updated_at ELSE NOW() END
+                ))) AS finished_at
             FROM activity_transitions
             WHERE event_type = 'session.thread_status_running'
               AND processed_at &lt;= NOW()
+        ),
+        activity_combined AS (
+            SELECT
+                session_uuid,
+                range_agg(tstzrange(started_at, finished_at, '[)')) AS periods,
+                COALESCE(SUM(EXTRACT(EPOCH FROM (finished_at - started_at))), 0) AS stats_active_seconds
+            FROM activity_spans
             GROUP BY session_uuid
+        ),
+        activity_totals AS (
+            SELECT
+                c.session_uuid,
+                u.active_seconds,
+                c.stats_active_seconds
+            FROM activity_combined c
+            CROSS JOIN LATERAL (
+                SELECT COALESCE(SUM(EXTRACT(EPOCH FROM (UPPER(period) - LOWER(period)))), 0) AS active_seconds
+                FROM unnest(c.periods) AS period
+            ) u
         )
         SELECT
             p.uuid,
@@ -390,7 +418,7 @@
             p.usage,
             p.stats,
             jsonb_build_object(
-                'usage', COALESCE(p.usage, CAST('{}' AS jsonb)) - 'active_seconds',
+                'usage', COALESCE(p.usage, CAST('{}' AS jsonb)) || jsonb_build_object('active_seconds', COALESCE(a.active_seconds, 0)),
                 'stats', COALESCE(p.stats, CAST('{}' AS jsonb)) || jsonb_build_object('active_seconds', COALESCE(a.stats_active_seconds, 0))
             ) AS activity,
             p.outcome_evaluations,

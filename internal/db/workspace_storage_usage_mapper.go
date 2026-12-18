@@ -11,11 +11,19 @@ type WorkspaceStorageUsageMapper interface {
 	UpsertWorkspaceStorageUsage(ctx context.Context, params workspaceStorageUsageParams) error
 	EnsureWorkspaceStorageUsage(ctx context.Context, workspaceUUID string) error
 	GetWorkspaceStorageUsageForUpdate(ctx context.Context, workspaceUUID string) (workspaceStorageUsage, error)
-	UpdateWorkspaceStorageUsage(ctx context.Context, params workspaceStorageUsageParams) error
+	ReserveWorkspaceStorageDelta(ctx context.Context, params workspaceStorageDeltaParams) (int64, error)
+	ApplyWorkspaceStorageDelta(ctx context.Context, params workspaceStorageDeltaParams) (int64, error)
 }
 
 type workspaceStorageUsageParams struct {
 	WorkspaceUUID  string
 	FilesBytes     int64
 	FilestoreBytes int64
+}
+
+type workspaceStorageDeltaParams struct {
+	WorkspaceUUID  string
+	FilesDelta     int64
+	FilestoreDelta int64
+	LimitBytes     int64
 }

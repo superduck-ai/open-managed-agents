@@ -214,7 +214,7 @@ func sessionEventWriteParameters(event SessionEvent) sessionEventWriteParams {
 	if !event.ProcessedAt.IsZero() {
 		processedAt = &event.ProcessedAt
 	}
-	assignThreadSeq := processedAt != nil && event.ThreadExternalID != nil && *event.ThreadExternalID != "" &&
+	assignThreadSeq := !event.skipThreadSeq && processedAt != nil && event.ThreadExternalID != nil && *event.ThreadExternalID != "" &&
 		maevents.IsPublicSessionHistoryEvent(event.EventType)
 	return sessionEventWriteParams{
 		UUID: event.UUID, ExternalID: event.ExternalID, OrganizationUUID: event.OrganizationUUID,

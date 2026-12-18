@@ -181,6 +181,26 @@ func TestGenerateConfigProducesLoadableEnvironmentConfig(t *testing.T) {
 		t.Errorf("BrainClaimTokenFile = %q", cfg.CodeSession.BrainClaimTokenFile)
 	}
 	assertGeneratedSandboxCreate(t, cfg)
+	if cfg.LLMModelCapabilitiesFile != "" {
+		t.Fatalf("expected empty LLMModelCapabilitiesFile without example catalog, got %q", cfg.LLMModelCapabilitiesFile)
+	}
+	exampleCaps := filepath.Join(repoRoot, "config", "model-capabilities.example.json")
+	if err := os.MkdirAll(filepath.Dir(exampleCaps), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exampleCaps, []byte(`{"version":1,"models":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := GenerateConfig(baseConfigPath, layout, base, spec, state, runtime); err != nil {
+		t.Fatal(err)
+	}
+	withDefaultCaps, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withDefaultCaps.LLMModelCapabilitiesFile != exampleCaps {
+		t.Fatalf("LLMModelCapabilitiesFile = %q, want %q", withDefaultCaps.LLMModelCapabilitiesFile, exampleCaps)
+	}
 	base.E2B.APIKey = "configured-local-key"
 	base.E2B.Template = "custom/sandbox:dev"
 	if err := GenerateConfig(baseConfigPath, layout, base, spec, state, runtime); err != nil {

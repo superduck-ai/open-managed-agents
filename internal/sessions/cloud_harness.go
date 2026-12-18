@@ -158,7 +158,10 @@ func (h *Handler) PublishHarnessModelEvents(ctx context.Context, codeSession db.
 		if _, hasTools := committed.Pending.(cloudharness.ToolWork); hasTools {
 			h.codeSessions.TriggerHarnessToolExecuteDispatch()
 			h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
-			return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
+			if hasSessionIdleEvent(events) {
+				return h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, events)
+			}
+			return nil
 		}
 	}
 	wakeAfterHarnessCommit(h.codeSessions, session, events, false)
@@ -300,12 +303,18 @@ func (h *Handler) SettleWaitingHarnessTool(ctx context.Context, codeSession db.C
 	}
 	if settlement.PromotedExecutions > 0 && h.codeSessions != nil {
 		h.codeSessions.TriggerHarnessToolExecuteDispatch()
-	} else if len(published) > 0 {
+	} else if settlement.BatchReady && len(published) > 0 {
 		if err := h.enforceBudgetAfterEvents(ctx, session.WorkspaceUUID, session.ExternalID, published); err != nil {
 			return settlement, err
 		}
 	}
 	return settlement, nil
+}
+
+func hasSessionIdleEvent(events []db.SessionEvent) bool {
+	return slices.ContainsFunc(events, func(event db.SessionEvent) bool {
+		return event.EventType == "session.status_idle"
+	})
 }
 
 func (h *Handler) prepareHarnessToolResultEvents(ctx context.Context, codeSession db.CodeSession, ref db.HarnessTurnRef, payload json.RawMessage) (db.Session, []db.SessionEvent, error) {

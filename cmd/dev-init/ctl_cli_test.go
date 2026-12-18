@@ -79,6 +79,21 @@ func TestParseControlArgsAcceptsInterspersedFlags(t *testing.T) {
 			wantService:  "e2b-local",
 			wantJSON:     true,
 		},
+		{
+			name:         "sandbox duplicate execute",
+			args:         []string{"sandbox", "duplicate-execute", "--session", "sesn_abc", "--call-id", "toolu_1", "--count", "2", "--json"},
+			wantResource: "sandbox",
+			wantAction:   "duplicate-execute",
+			wantSession:  "sesn_abc",
+			wantJSON:     true,
+		},
+		{
+			name:         "llm provider upsert",
+			args:         []string{"llm-provider", "upsert", "--slug", "mock-chaos", "--base-url", "http://127.0.0.1:9999", "--model", "model-mock", "--json"},
+			wantResource: "llm-provider",
+			wantAction:   "upsert",
+			wantJSON:     true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

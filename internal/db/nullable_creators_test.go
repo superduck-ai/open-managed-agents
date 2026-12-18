@@ -13,7 +13,7 @@ func TestResourceCreatorNullableBindings(t *testing.T) {
 	for _, creator := range []*string{nil, nullableString("00000000-0000-4000-8000-000000000001")} {
 		for name, bound := range map[string]yourbatis.BoundSQL{
 			"agent":          buildAgentMapperInsert(dialect, insertAgentParams{CreatedByAPIKeyUUID: creator}),
-			"file":           buildFileMapperInsertFile(dialect, fileMapperRecordParams{CreatedByAPIKeyUUID: creator}),
+			"file":           buildFileMapperInsertFileWithStorageLimit(dialect, fileMapperRecordParams{CreatedByAPIKeyUUID: creator}, 0),
 			"environment":    buildEnvironmentMapperInsert(dialect, environmentWriteParams{CreatedByAPIKeyUUID: creator}),
 			"vault":          buildVaultMapperInsert(dialect, insertVaultParams{CreatedByAPIKeyUUID: creator}),
 			"memory":         buildMemoryStoreMapperInsert(dialect, insertMemoryStoreParams{CreatedByAPIKeyUUID: creator}),

@@ -39,11 +39,19 @@ func (d *DB) WorkspaceStorageBytes(ctx context.Context, workspaceUUID string) (i
 }
 
 func (d *DB) CreateFile(ctx context.Context, f FileRecord) error {
-	return createFile(ctx, d.mapperDB, f)
+	return d.CreateFileIfWithinLimit(ctx, f, 0)
 }
 
 func (d *DB) CreateFileIfWithinLimit(ctx context.Context, f FileRecord, workspaceStorageLimitBytes int64) error {
-	return createFileIfWithinLimit(ctx, d.mapperDB, f, workspaceStorageLimitBytes)
+	if f.SizeBytes < 0 {
+		return ErrStorageUsageUnderflow
+	}
+	if workspaceStorageLimitBytes > 0 && f.SizeBytes > workspaceStorageLimitBytes {
+		return ErrStorageLimitExceeded
+	}
+	return d.storageGate.run(ctx, f.WorkspaceUUID, func() error {
+		return createFileIfWithinLimit(ctx, d.mapperDB, f, workspaceStorageLimitBytes)
+	})
 }
 
 func (d *DB) GetFile(ctx context.Context, workspaceUUID string, fileExternalID string) (FileRecord, error) {
@@ -118,62 +126,34 @@ func (d *DB) ListFilesByIDs(ctx context.Context, workspaceUUID string, scopeID s
 	return fileRecordsFromMapperRows(rows, err)
 }
 
-func (d *DB) SoftDeleteFile(ctx context.Context, workspaceUUID string, fileExternalID string) error {
-	return softDeleteFile(ctx, d.mapperDB, workspaceUUID, fileExternalID)
-}
-
-// createFile 在同一个 Yourbatis 事务里写入文件记录并同步增加 workspace
-// 存储用量，保证元数据与配额统计一致。
-func createFile(ctx context.Context, database *yourbatis.DB, file FileRecord) error {
-	return withFileCreateTransaction(ctx, database, file.WorkspaceUUID, func(executor yourbatis.Executor) error {
-		if err := insertFileTx(ctx, executor, file); err != nil {
-			return err
-		}
-		return applyWorkspaceStorageDeltaTx(ctx, executor, file.WorkspaceUUID, file.SizeBytes, 0, 0)
+func (d *DB) SoftDeleteFile(ctx context.Context, workspaceUUID string, fileExternalID string) (FileRecord, error) {
+	var deleted FileRecord
+	err := d.storageGate.run(ctx, workspaceUUID, func() error {
+		var deleteErr error
+		deleted, deleteErr = softDeleteFile(ctx, d.mapperDB, workspaceUUID, fileExternalID)
+		return deleteErr
 	})
+	if err != nil {
+		return FileRecord{}, err
+	}
+	return deleted, nil
 }
 
-// createFileIfWithinLimit 先尝试预扣本次写入会消耗的存储额度，只有在
-// workspace 仍未超限时才真正插入文件记录。
 func createFileIfWithinLimit(
 	ctx context.Context,
 	database *yourbatis.DB,
 	file FileRecord,
 	workspaceStorageLimitBytes int64,
 ) error {
-	return withFileCreateTransaction(ctx, database, file.WorkspaceUUID, func(executor yourbatis.Executor) error {
-		if err := applyWorkspaceStorageDeltaTx(
-			ctx,
-			executor,
-			file.WorkspaceUUID,
-			file.SizeBytes,
-			0,
-			workspaceStorageLimitBytes,
-		); err != nil {
-			return err
-		}
-		return insertFileTx(ctx, executor, file)
-	})
-}
-
-func withFileCreateTransaction(
-	ctx context.Context,
-	database *yourbatis.DB,
-	workspaceUUID string,
-	fn func(yourbatis.Executor) error,
-) error {
-	return database.Transaction(ctx, func(executor yourbatis.Executor) error {
-		storageMapper := NewWorkspaceStorageUsageMapper(executor)
-		if err := storageMapper.LockWorkspace(ctx, workspaceUUID); err != nil {
-			return err
-		}
-		return fn(executor)
-	})
-}
-
-func insertFileTx(ctx context.Context, tx yourbatis.Executor, file FileRecord) error {
-	mapper := NewFileMapper(tx)
-	return mapper.InsertFile(ctx, fileMapperRecordParameters(file))
+	mapper := NewFileMapper(database)
+	affected, err := mapper.InsertFileWithStorageLimit(ctx, fileMapperRecordParameters(file), workspaceStorageLimitBytes)
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrStorageLimitExceeded
+	}
+	return nil
 }
 
 func listFilesPage(
@@ -251,33 +231,32 @@ func softDeleteFile(
 	database *yourbatis.DB,
 	workspaceUUID string,
 	fileExternalID string,
-) error {
-	return database.Transaction(ctx, func(executor yourbatis.Executor) error {
-		storageMapper := NewWorkspaceStorageUsageMapper(executor)
-		if err := storageMapper.LockWorkspace(ctx, workspaceUUID); err != nil {
-			return err
-		}
+) (FileRecord, error) {
+	var deleted FileRecord
+	err := database.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewFileMapper(executor)
-		resolvedRow, err := mapper.GetFile(ctx, workspaceUUID, fileExternalID)
-		resolved, err := fileRecordFromMapperRow(resolvedRow, err)
-		if err != nil {
-			return err
-		}
-		fileRow, err := mapper.GetFileForDelete(ctx, workspaceUUID, resolved.UUID)
+		fileRow, err := mapper.GetFileForDelete(ctx, workspaceUUID, fileExternalID)
 		file, err := fileRecordFromMapperRow(fileRow, err)
 		if err != nil {
 			return err
 		}
-		referenced, err := mapper.HasActiveReference(ctx, workspaceUUID, resolved.UUID)
+		affected, err := mapper.SoftDeleteFile(ctx, workspaceUUID, file.UUID)
 		if err != nil {
 			return err
 		}
-		if referenced {
+		if affected == 0 {
 			return ErrFileInUse
 		}
-		if err := mapper.SoftDeleteFile(ctx, workspaceUUID, resolved.UUID); err != nil {
-			return err
+		if file.SizeBytes > 0 {
+			if err := applyWorkspaceStorageDeltaTx(ctx, executor, workspaceUUID, -file.SizeBytes, 0, 0); err != nil {
+				return err
+			}
 		}
-		return applyWorkspaceStorageDeltaTx(ctx, executor, workspaceUUID, -file.SizeBytes, 0, 0)
+		deleted = file
+		return nil
 	})
+	if err != nil {
+		return FileRecord{}, err
+	}
+	return deleted, nil
 }

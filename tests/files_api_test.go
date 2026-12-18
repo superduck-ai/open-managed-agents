@@ -1635,7 +1635,7 @@ func softDeleteFile(t *testing.T, app *testApp, fileID string) {
 	} else if err != nil {
 		t.Fatalf("load file %s before soft delete: %v", fileID, err)
 	}
-	if err := app.db.SoftDeleteFile(context.Background(), workspaceUUID, fileID); err != nil {
+	if _, err := app.db.SoftDeleteFile(context.Background(), workspaceUUID, fileID); err != nil {
 		t.Fatalf("soft delete file %s: %v", fileID, err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
+	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -41,6 +42,13 @@ var errSessionOverrideModelNotConfigured = errors.New("session override model is
 
 func invalidRequest(err error) error {
 	return apperr.New(apperr.InvalidArgument, err.Error(), err)
+}
+
+func budgetValidationError(err error) error {
+	if errors.Is(err, billing.ErrModelNotBudgetable) {
+		return apperr.NewWithCode(apperr.InvalidArgument, "model_not_budgetable", err.Error(), err)
+	}
+	return invalidRequest(err)
 }
 
 func internalError(message string, cause error) error {

@@ -25,6 +25,8 @@ const (
 	multipartPartSizeBytes  int64 = 16 * 1024 * 1024
 	multipartAbortTimeout         = 10 * time.Second
 	s3ResponseHeaderTimeout       = 30 * time.Second
+	s3MaxIdleConns                = 128
+	s3MaxIdleConnsPerHost         = 128
 )
 
 // Object is a streamed S3 object. Size is -1 when the response omits Content-Length.
@@ -140,6 +142,8 @@ func newAWSConfig(cfg config.S3Config) aws.Config {
 func newS3HTTPClient() aws.HTTPClient {
 	return awshttp.NewBuildableClient().WithTransportOptions(func(transport *http.Transport) {
 		transport.ResponseHeaderTimeout = s3ResponseHeaderTimeout
+		transport.MaxIdleConns = s3MaxIdleConns
+		transport.MaxIdleConnsPerHost = s3MaxIdleConnsPerHost
 	})
 }
 

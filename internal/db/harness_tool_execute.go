@@ -118,6 +118,14 @@ func (d *DB) ListDispatchableHarnessToolExecutions(ctx context.Context, limit in
 	return items, nil
 }
 
+func (d *DB) LatestSandboxToolExecutionBySessionExternalID(ctx context.Context, sessionExternalID, callID string) (HarnessToolExecution, bool, error) {
+	row, found, err := NewCloudHarnessMapper(d.mapperDB).FindLatestSandboxToolExecutionBySessionExternalID(ctx, sessionExternalID, callID)
+	if err != nil || !found {
+		return HarnessToolExecution{}, false, err
+	}
+	return row.execution(), true, nil
+}
+
 func (d *DB) MarkHarnessToolExecutionPublished(ctx context.Context, ref HarnessTurnRef, toolUUID string, dispatchAttempt int) error {
 	return NewCloudHarnessMapper(d.mapperDB).MarkToolExecutionPublished(ctx, ref.normalized(), toolUUID, dispatchAttempt)
 }

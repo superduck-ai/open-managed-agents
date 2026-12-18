@@ -174,3 +174,124 @@ func TestSessionBudgetTransitionPostgres(t *testing.T) {
 		t.Fatalf("已计量事件被重复回填：%d %v", count, err)
 	}
 }
+
+func TestSessionUsageEventIncludesModelRequestMillisecondsPostgres(t *testing.T) {
+	store, database := newTranscriptArchiveTestDB(t)
+	scope := transcriptTestScope()
+	sessionUUID := seedTranscriptArchiveSession(t, database, scope)
+	sessionID := "ses_" + sessionUUID
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	insertedPrimary, err := NewSessionThreadMapper(store.mapperDB).Insert(t.Context(), sessionThreadWriteParameters(SessionThread{
+		UUID: uuid.NewV4().String(), ExternalID: "sthr_ms_primary", OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+		AgentSnapshot: json.RawMessage(`{}`), Usage: json.RawMessage(`{}`), Stats: json.RawMessage(`{}`),
+		Status: "idle", CreatedAt: now,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := insertedPrimary.thread()
+	event := func(id, kind, payload string, at time.Time) SessionEvent {
+		return SessionEvent{
+			UUID: uuid.NewV4().String(), ExternalID: id, OrganizationUUID: scope.OrganizationUUID,
+			WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+			ThreadUUID: &primary.UUID, ThreadExternalID: &primary.ExternalID,
+			EventType: kind, Payload: json.RawMessage(payload), CreatedAt: at, ProcessedAt: at,
+		}
+	}
+	running := event("sevt_ms_running", "session.thread_status_running", `{"type":"session.thread_status_running"}`, now)
+	start := event("sevt_ms_start", "span.model_request_start", `{"type":"span.model_request_start","model":"default/deepseek/deepseek-flash"}`, now)
+	endAt := now.Add(1500 * time.Millisecond)
+	end := event("sevt_ms_end", "span.model_request_end", `{"type":"span.model_request_end","model_request_start_id":"sevt_ms_start","model_usage":{"input_tokens":10,"output_tokens":5}}`, endAt)
+	idle := event("sevt_ms_idle", "session.thread_status_idle", `{"type":"session.thread_status_idle","stop_reason":{"type":"end_turn"}}`, endAt.Add(time.Millisecond))
+	if _, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{running, start}, nil); err != nil {
+		t.Fatal(err)
+	}
+	res, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{end, idle}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var usagePayload struct {
+		Usage struct {
+			ModelRequestMilliseconds int64 `json:"model_request_milliseconds"`
+		} `json:"usage"`
+	}
+	foundUsage := false
+	for _, ev := range res.Events {
+		if ev.EventType == "session.usage" {
+			foundUsage = true
+			if err := json.Unmarshal(ev.Payload, &usagePayload); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if !foundUsage {
+		t.Fatalf("missing session.usage in batch events: %+v", res.Events)
+	}
+	totals, err := store.SumSessionUsageTotals(t.Context(), scope.WorkspaceUUID, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usagePayload.Usage.ModelRequestMilliseconds != 1500 || totals.ModelRequestMilliseconds != 1500 {
+		t.Fatalf("usage event ms=%d totals ms=%d, want 1500", usagePayload.Usage.ModelRequestMilliseconds, totals.ModelRequestMilliseconds)
+	}
+}
+
+func TestCloudHarnessClosesOrphanedModelRequestStartPostgres(t *testing.T) {
+	store, database := newTranscriptArchiveTestDB(t)
+	scope := transcriptTestScope()
+	sessionUUID := seedTranscriptArchiveSession(t, database, scope)
+	sessionID := "ses_" + sessionUUID
+	if _, err := database.ExecContext(t.Context(), `UPDATE sessions SET execution_runtime = 'cloud_harness' WHERE uuid = $1`, sessionUUID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	insertedPrimary, err := NewSessionThreadMapper(store.mapperDB).Insert(t.Context(), sessionThreadWriteParameters(SessionThread{
+		UUID: uuid.NewV4().String(), ExternalID: "sthr_orphan_primary", OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+		AgentSnapshot: json.RawMessage(`{}`), Usage: json.RawMessage(`{}`), Stats: json.RawMessage(`{}`),
+		Status: "idle", CreatedAt: now,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := insertedPrimary.thread()
+	event := func(id, kind, payload string, at time.Time) SessionEvent {
+		return SessionEvent{
+			UUID: uuid.NewV4().String(), ExternalID: id, OrganizationUUID: scope.OrganizationUUID,
+			WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+			ThreadUUID: &primary.UUID, ThreadExternalID: &primary.ExternalID,
+			EventType: kind, Payload: json.RawMessage(payload), CreatedAt: at, ProcessedAt: at,
+		}
+	}
+	running := event("sevt_orphan_run", "session.thread_status_running", `{"type":"session.thread_status_running"}`, now)
+	start1 := event("sevt_orphan_s1", "span.model_request_start", `{"type":"span.model_request_start","model":"default/deepseek/deepseek-flash"}`, now.Add(time.Millisecond))
+	start2 := event("sevt_orphan_s2", "span.model_request_start", `{"type":"span.model_request_start","model":"default/deepseek/deepseek-flash"}`, now.Add(time.Second))
+	end2 := event("sevt_orphan_s2_end", "span.model_request_end", `{"type":"span.model_request_end","model_request_start_id":"sevt_orphan_s2","model_usage":{"input_tokens":5,"output_tokens":2}}`, now.Add(2*time.Second))
+	start3 := event("sevt_orphan_s3", "span.model_request_start", `{"type":"span.model_request_start","model":"default/deepseek/deepseek-flash"}`, now.Add(3*time.Second))
+
+	if _, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{running, start1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{start2}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Events) != 2 || res2.Events[0].EventType != "span.model_request_end" || res2.Events[0].ExternalID != "sevt_orphan_s1_end" || res2.Events[1].ExternalID != "sevt_orphan_s2" {
+		t.Fatalf("unexpected start2 batch: %+v", res2.Events)
+	}
+	res3, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{end2, start3}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res3.Events) != 2 || res3.Events[0].ExternalID != "sevt_orphan_s2_end" || res3.Events[1].ExternalID != "sevt_orphan_s3" {
+		t.Fatalf("unexpected end2+start3 batch: %+v", res3.Events)
+	}
+	var records int64
+	if err := database.QueryRowContext(t.Context(), `SELECT count(*) FROM usage_records WHERE session_uuid = $1 AND source = 'managed_agents'`, sessionUUID).Scan(&records); err != nil {
+		t.Fatal(err)
+	}
+	if records != 2 {
+		t.Fatalf("usage_records=%d, want 2", records)
+	}
+}

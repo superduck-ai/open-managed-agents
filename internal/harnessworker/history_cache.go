@@ -13,12 +13,13 @@ import (
 )
 
 type HistoryCacheOptions struct {
-	MemoryMaxBytes  int64
-	DiskDir         string
-	DiskMaxBytes    int64
-	DiskMaxAge      time.Duration
-	DiskCompression jsonl.Compression
-	Logger          *slog.Logger
+	MemoryMaxBytes   int64
+	MemoryMaxEntries int
+	DiskDir          string
+	DiskMaxBytes     int64
+	DiskMaxAge       time.Duration
+	DiskCompression  jsonl.Compression
+	Logger           *slog.Logger
 }
 
 type HistoryLoadObservation struct {
@@ -148,11 +149,12 @@ func NewConversationCache(opts HistoryCacheOptions) *ConversationCache {
 	}
 	return &ConversationCache{
 		cache: tiered.New(tiered.Options{
-			MemoryMaxBytes: opts.MemoryMaxBytes,
-			Local:          local,
-			Codec:          codec,
-			RemoteLabel:    "postgres",
-			LocalLabel:     "l2_jsonl",
+			MemoryMaxBytes:   opts.MemoryMaxBytes,
+			MemoryMaxEntries: opts.MemoryMaxEntries,
+			Local:            local,
+			Codec:            codec,
+			RemoteLabel:      "postgres",
+			LocalLabel:       "l2_jsonl",
 		}),
 		disk: disk,
 	}

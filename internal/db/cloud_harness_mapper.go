@@ -347,9 +347,10 @@ type harnessBudgetResumeParams struct {
 }
 
 type harnessExpiredRunningRow struct {
-	SessionUUID string `db:"session_uuid"`
-	ThreadUUID  string `db:"thread_uuid"`
-	TurnUUID    string `db:"turn_uuid"`
+	WorkspaceUUID string `db:"workspace_uuid"`
+	SessionUUID   string `db:"session_uuid"`
+	ThreadUUID    string `db:"thread_uuid"`
+	TurnUUID      string `db:"turn_uuid"`
 }
 
 type harnessRecoveryScheduleParams struct {
@@ -379,6 +380,7 @@ type CloudHarnessMapper interface {
 	FindToolEventScope(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID, threadID string) (harnessToolEventScopeRow, bool, error)
 	ListDispatchableToolExecutions(ctx context.Context, limit int) ([]harnessToolExecutionRow, error)
 	FindToolExecution(ctx context.Context, ref HarnessTurnRef, toolUUID string) (harnessToolExecutionRow, bool, error)
+	FindLatestSandboxToolExecutionBySessionExternalID(ctx context.Context, sessionExternalID, callID string) (harnessToolExecutionRow, bool, error)
 	StageBatchToolExecutions(ctx context.Context, ref HarnessTurnRef, toolUUID string) (int64, error)
 	PromoteStagedToolExecution(ctx context.Context, ref HarnessTurnRef, toolUUID string) (int64, error)
 	MarkToolExecutionPublished(ctx context.Context, ref HarnessTurnRef, toolUUID string, dispatchAttempt int) error
@@ -392,7 +394,7 @@ type CloudHarnessMapper interface {
 	ListReadyInputs(ctx context.Context, after int64, through *int64, scope *HarnessTurnRef, limit int) ([]harnessWakeRow, error)
 	MarkInputPublished(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
 	DeferInputFallback(ctx context.Context, ref HarnessTurnRef, inputUUID string) error
-	LockExpiredRunningTurns(ctx context.Context, limit int) ([]harnessExpiredRunningRow, error)
+	ListExpiredRunningTurns(ctx context.Context, limit int) ([]harnessExpiredRunningRow, error)
 	ScheduleTurnRecovery(ctx context.Context, params harnessRecoveryScheduleParams) (int64, error)
 	GrantModelLease(ctx context.Context, params harnessClaimParams) (int64, error)
 	Claim(ctx context.Context, params harnessLeaseParams) (int64, error)

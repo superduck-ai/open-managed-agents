@@ -34,6 +34,13 @@ type ControlOptions struct {
 	ContainerOnly  bool
 	JSON           bool
 	Timeout        time.Duration
+	CallID         string
+	Count          int
+	Slug           string
+	BaseURL        string
+	Model          string
+	APIKey         string
+	Backend        string
 }
 
 type ServerReplicaStatus struct {

@@ -195,7 +195,7 @@ flowchart LR
 
 ## 文件来源标价与缓存 TTL
 
-价格由服务端从 OpenRouter `https://openrouter.ai/api/v1/models` 获取，由后台周期刷新到 `pricing.snapshot_file` 指定的 JSON 文件，热路径读取内存快照。Provider slug 为 `narrows` 的 AI 网关（`default` 暂时兼容映射到同一价格源）使用独立的 `https://narrows.seewo.com/pricing/api/rules` 目录，固定以 1 USD = 7.2 CNY 换算；组织默认 Provider 固定使用 `organization` slug，BaseURL 主机名精确等于 `narrows-gateway.test.seewo.com` 时也使用 Narrows；端口和路径不影响匹配。其余组织 Provider 使用 OpenRouter。缺失 Narrows 价格时不回退至 OpenRouter。用户无需填写、选择或保存价格；原手工标价弹窗、参考价接口、YAML 导入接口均已移除。旧 `llm_model_prices` 表保留历史数据，但不参与新请求计费。
+价格由服务端从 OpenRouter `https://openrouter.ai/api/v1/models` 获取，由后台周期刷新到 `pricing.snapshot_file` 指定的 JSON 文件，热路径读取内存快照。Provider slug 为 `narrows` 的 AI 网关（`default` 暂时兼容映射到同一价格源）使用独立的 `https://narrows.seewo.com/pricing/api/rules` 目录，固定以 1 USD = 7.2 CNY 换算，查询 Narrows 规则时优先精确匹配上游模型 ID，未命中且包含 `/` 时回退到去除首个厂商前缀后的模型 ID（仍不跨来源回退）；组织默认 Provider 固定使用 `organization` slug，BaseURL 主机名精确等于 `narrows-gateway.test.seewo.com` 时也使用 Narrows；端口和路径不影响匹配。其余组织 Provider 使用 OpenRouter。缺失 Narrows 价格时不回退至 OpenRouter。用户无需填写、选择或保存价格；原手工标价弹窗、参考价接口、YAML 导入接口均已移除。旧 `llm_model_prices` 表保留历史数据，但不参与新请求计费。
 
 刷新保留原始 pricing JSON、每百万 Token 原币单价及价格内容摘要版本；Narrows 结算时按固定汇率换算为 USD。HTTP 超时 15 秒、响应最多 8 MiB；成功解析及校验后原子替换 JSON 文件，再切换内存快照。刷新失败保留上次成功数据并记录告警，不把未知价当成零，不回退到 YAML 或手工标价。两个来源独立周期刷新，不阻塞 HTTP 启动，不增加管理页面。
 

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
@@ -279,12 +280,109 @@ func lockSessionEventStateTx(ctx context.Context, executor yourbatis.Executor, s
 	return primaryRow.thread(session), worker, err
 }
 
+type modelStartPayload struct {
+	Model string `json:"model"`
+}
+
+type orphanedModelEndPayload struct {
+	ID            string               `json:"id"`
+	Type          string               `json:"type"`
+	OwnerThreadID string               `json:"_owner_session_thread_id,omitempty"`
+	Model         string               `json:"model"`
+	StartID       string               `json:"model_request_start_id"`
+	RequestID     string               `json:"request_id"`
+	CreatedAt     time.Time            `json:"created_at"`
+	ProcessedAt   time.Time            `json:"processed_at"`
+	IsError       bool                 `json:"is_error"`
+	Error         *recoveredTokenError `json:"error"`
+}
+
+func closeOrphanedModelStartsTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, event SessionEvent) ([]SessionEvent, error) {
+	if session.ExecutionRuntime != sessioncontract.CloudHarnessRuntime || session.Status == "terminated" || session.BudgetReachedAt != nil {
+		return nil, nil
+	}
+	threadID := primary.ExternalID
+	if event.ThreadExternalID != nil && *event.ThreadExternalID != "" {
+		threadID = *event.ThreadExternalID
+	}
+	mapper := NewSessionEventMapper(executor)
+	open, err := mapper.FindOpenModelRequestStarts(ctx, session.WorkspaceUUID, session.UUID, threadID)
+	if err != nil || len(open) == 0 {
+		return nil, err
+	}
+	if _, err := recoverHarnessUsageTx(ctx, executor, session, tokenRecoveryBatch); err != nil {
+		return nil, err
+	}
+	open, err = mapper.FindOpenModelRequestStarts(ctx, session.WorkspaceUUID, session.UUID, threadID)
+	if err != nil || len(open) == 0 {
+		return nil, err
+	}
+	baseAt := event.ProcessedAt.UTC()
+	if baseAt.IsZero() {
+		baseAt = event.CreatedAt.UTC()
+	}
+	if baseAt.IsZero() {
+		baseAt = time.Now().UTC().Truncate(time.Microsecond)
+	}
+	closed := make([]SessionEvent, 0, len(open))
+	for _, row := range open {
+		if row.ExternalID == event.ExternalID {
+			continue
+		}
+		var start modelStartPayload
+		if len(row.Payload) > 0 {
+			_ = jsonv2.Unmarshal(row.Payload, &start)
+		}
+		at := baseAt
+		if row.ProcessedAt != nil && row.ProcessedAt.After(at) {
+			at = row.ProcessedAt.UTC()
+		}
+		if row.CreatedAt.After(at) {
+			at = row.CreatedAt.UTC()
+		}
+		endID := row.ExternalID + "_end"
+		raw, err := jsonv2.Marshal(orphanedModelEndPayload{
+			ID:            endID,
+			Type:          "span.model_request_end",
+			OwnerThreadID: threadID,
+			Model:         start.Model,
+			StartID:       row.ExternalID,
+			RequestID:     row.ExternalID,
+			CreatedAt:     at,
+			ProcessedAt:   at,
+			IsError:       true,
+			Error:         &recoveredTokenError{Type: "incomplete_response"},
+		})
+		if err != nil {
+			return nil, err
+		}
+		closed = append(closed, SessionEvent{
+			UUID:             uuid.NewString(),
+			ExternalID:       endID,
+			EventType:        "span.model_request_end",
+			ThreadExternalID: &threadID,
+			Payload:          raw,
+			CreatedAt:        at,
+			ProcessedAt:      at,
+		})
+	}
+	return closed, nil
+}
+
 func sessionEventBatchTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, event SessionEvent) ([]SessionEvent, error) {
 	if err := settleCompletedToolRequestTx(ctx, executor, session, primary, worker, event); err != nil {
 		return nil, err
 	}
 	if event.EventType == "span.model_request_start" && session.Status != "terminated" && (worker.WorkerStatus == "running" || session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime) {
-		return resumeBudgetedModelStepTx(ctx, executor, session, primary, worker, event)
+		closed, err := closeOrphanedModelStartsTx(ctx, executor, session, primary, event)
+		if err != nil {
+			return nil, err
+		}
+		resumed, err := resumeBudgetedModelStepTx(ctx, executor, session, primary, worker, event)
+		if err != nil {
+			return nil, err
+		}
+		return append(closed, resumed...), nil
 	}
 	if maevents.CategoryFor(event.EventType) == maevents.CategorySessionStatus || maevents.CategoryFor(event.EventType) == maevents.CategoryThreadStatus {
 		return sessionStatusEventsTx(ctx, executor, session, primary, worker, event)
@@ -488,7 +586,7 @@ func (checks *eventThreadChecks) prepareSessionEventTx(ctx context.Context, exec
 			return SessionEvent{}, false, costErr
 		}
 		session.Usage = replaced.Usage
-		if event.Payload, err = sessionUsagePayload(event, session.Usage); err != nil {
+		if event.Payload, err = sessionUsagePayload(event, session.Usage, session.Budget); err != nil {
 			return SessionEvent{}, false, err
 		}
 	}

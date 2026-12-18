@@ -112,7 +112,7 @@ func TestHarnessSubagentPresetValidationAndInterrupt(t *testing.T) {
 		CallID:    "call_queue_full",
 		Arguments: json.RawMessage(`{"prompt":"Read the project","agent_preset":"Research"}`),
 	})
-	if err != nil || started || !res.Failed || !strings.Contains(res.Text, "8 queued turns") {
+	if err != nil || started || !res.Failed || !strings.Contains(res.Text, "64 queued turns") {
 		t.Fatalf("queue limit on delegate should fail cleanly: res=%+v started=%v err=%v", res, started, err)
 	}
 	res, started, err = handler.harnessDelegationOutcome(t.Context(), code, lease, db.HarnessTool{
@@ -120,7 +120,7 @@ func TestHarnessSubagentPresetValidationAndInterrupt(t *testing.T) {
 		CallID:    "call_send_queue_full",
 		Arguments: json.RawMessage(`{"agent":"sthr_child_1","message":"Continue"}`),
 	})
-	if err != nil || started || !res.Failed || !strings.Contains(res.Text, "8 queued turns") {
+	if err != nil || started || !res.Failed || !strings.Contains(res.Text, "64 queued turns") {
 		t.Fatalf("queue limit on send_message should fail cleanly: res=%+v started=%v err=%v", res, started, err)
 	}
 	sink.delegErr = nil

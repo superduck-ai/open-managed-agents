@@ -161,3 +161,15 @@ func TestRefreshHealthyStackRetriesFailedImageChange(t *testing.T) {
 		}
 	}
 }
+
+func TestE2BServiceReusableTreatsPausedContainerAsPreserved(t *testing.T) {
+	if !e2bServiceReusable(t.Context(), "paused", 43198) {
+		t.Fatal("expected paused e2b-local with valid port to be preserved")
+	}
+	if e2bServiceReusable(t.Context(), "paused", 0) {
+		t.Fatal("expected paused e2b-local without port to fail check")
+	}
+	if e2bServiceReusable(t.Context(), "exited", 43198) {
+		t.Fatal("expected exited e2b-local not to be treated as reusable")
+	}
+}

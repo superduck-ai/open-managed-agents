@@ -584,6 +584,7 @@ func loadCodeRuntime(cfg config.Config) (codeRuntime, error) {
 	if err != nil {
 		return runtime, fmt.Errorf("load web tools: %w", err)
 	}
+	runtime.web.WithDisableSSRFProtection(cfg.CodeSession.UpstreamProxyDisableSSRFProtection)
 	return runtime, nil
 }
 

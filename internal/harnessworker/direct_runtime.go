@@ -60,6 +60,10 @@ type modelTurnStarter interface {
 	StartModelTurn(ctx context.Context, claim db.HarnessTurnClaim, qualifiedModelID string, compaction bool) (modelTurnSession, error)
 }
 
+type inStepCompactionTurnStarter interface {
+	StartInStepCompaction(ctx context.Context, claim db.HarnessTurnClaim, qualifiedModelID string) (modelTurnSession, error)
+}
+
 type codeSessionTurnStarter struct {
 	service *codesessions.Service
 }
@@ -71,6 +75,14 @@ type codeSessionTurnSession struct {
 
 func (s codeSessionTurnStarter) StartModelTurn(ctx context.Context, claim db.HarnessTurnClaim, qualifiedModelID string, compaction bool) (modelTurnSession, error) {
 	req, err := s.service.BeginHarnessModelTurn(ctx, claim, qualifiedModelID, compaction)
+	if err != nil {
+		return nil, err
+	}
+	return &codeSessionTurnSession{service: s.service, request: req}, nil
+}
+
+func (s codeSessionTurnStarter) StartInStepCompaction(ctx context.Context, claim db.HarnessTurnClaim, qualifiedModelID string) (modelTurnSession, error) {
+	req, err := s.service.BeginHarnessInStepCompaction(ctx, claim, qualifiedModelID)
 	if err != nil {
 		return nil, err
 	}
@@ -107,6 +119,7 @@ func (s *codeSessionTurnSession) Abort(ctx context.Context, facts codesessions.H
 
 func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 	logger := logging.LoggerOrDefault(w.logger)
+	w.modelCapabilities = deps.ModelCapabilities
 	billingCalculator := deps.Billing
 	filestoreService := filestore.NewService(deps.Config, w.database, w.database, w.objects)
 	codeSessionService := codesessions.NewHarnessService(w.database, logger.With("component", "codesessions")).
@@ -138,7 +151,7 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 	if deps.Webhooks != nil {
 		webhookEnqueuer = webhooks.NewEnqueuer(w.database, deps.Webhooks, logger.With("component", "webhooks"))
 	}
-	sessions.NewHandler(
+	sessionsHandler := sessions.NewHandler(
 		deps.Config,
 		w.database,
 		codeSessionService,
@@ -146,7 +159,9 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 		fanout,
 		deps.Secrets,
 		logger.With("component", "sessions"),
-	).WithSessionAttachments(filestoreService)
+	)
+	sessionsHandler.WithSessionAttachments(filestoreService)
+	w.statusEventPublisher = sessionsHandler.PublishPersistedSessionEvents
 
 	var oauthRefreshLease vaults.OAuthRefreshLease
 	if deps.Redis != nil {
@@ -191,6 +206,25 @@ func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, 
 	if w.directModels == nil || w.turnStarter == nil {
 		return nil, errors.New("harness direct model runtime is not configured")
 	}
+	return w.newDirectModelRun(claim, config, func(ctx context.Context, qualifiedModelID string) (modelTurnSession, error) {
+		return w.turnStarter.StartModelTurn(ctx, claim, qualifiedModelID, compaction)
+	}), nil
+}
+
+func (w *Worker) beginInStepCompactionCall(claim db.HarnessTurnClaim, config modelConfig) (*directModelRun, error) {
+	if w.directModels == nil || w.turnStarter == nil {
+		return nil, errors.New("harness direct model runtime is not configured")
+	}
+	starter, ok := w.turnStarter.(inStepCompactionTurnStarter)
+	if !ok {
+		return nil, nil
+	}
+	return w.newDirectModelRun(claim, config, func(ctx context.Context, qualifiedModelID string) (modelTurnSession, error) {
+		return starter.StartInStepCompaction(ctx, claim, qualifiedModelID)
+	}), nil
+}
+
+func (w *Worker) newDirectModelRun(claim db.HarnessTurnClaim, config modelConfig, start func(context.Context, string) (modelTurnSession, error)) *directModelRun {
 	run := &directModelRun{}
 	scope := messages.DirectScope{
 		Lease:                   claim.Lease,
@@ -211,7 +245,7 @@ func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, 
 				}
 				return run.session.Request(), nil
 			}
-			started, err := w.turnStarter.StartModelTurn(ctx, claim, qualifiedModelID, compaction)
+			started, err := start(ctx, qualifiedModelID)
 			if err != nil {
 				run.admissionErr = err
 				return nil, err
@@ -221,7 +255,7 @@ func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, 
 		},
 	}
 	run.client, run.call = w.directModels.NewClient(scope)
-	return run, nil
+	return run
 }
 
 func (r *directModelRun) admissionFailure(ctx context.Context) error {

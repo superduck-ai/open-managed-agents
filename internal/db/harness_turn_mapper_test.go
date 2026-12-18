@@ -30,7 +30,7 @@ func TestHarnessTurnMapperBindings(t *testing.T) {
 			wantSQLFragments:           []string{"INSERT INTO harness_turns", "turn_uuid, organization_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid", "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"},
 		},
 		{
-			statement: harnessTurnMapperCountQueuedForSessionStatement, bound: buildHarnessTurnMapperCountQueuedForSession(dialect, "session", 8),
+			statement: harnessTurnMapperCountQueuedForSessionStatement, bound: buildHarnessTurnMapperCountQueuedForSession(dialect, "session", 64),
 			wantID: "HarnessTurnMapper.CountQueuedForSession", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"sessionUUID", "limit"},
 			wantSQLFragments: []string{"SELECT count(*)", "FROM harness_turns", "session_uuid = $1", "state = 'queued'", "LIMIT $2"},
 		},

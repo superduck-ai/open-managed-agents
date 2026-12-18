@@ -83,6 +83,7 @@ func run(logger *slog.Logger) error {
 	if *supervise && registry == nil {
 		return superviseWorker(logger)
 	}
+	configureWorkerMemoryLimit(logger)
 	tracker := harnessworker.NewStatusTracker(strings.TrimSpace(*stateFile), os.Getpid(), *instance)
 	tracker.MarkStarting()
 	defer tracker.Close()
@@ -170,6 +171,7 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("load web tools: %w", err)
 	}
+	webToolsClient.WithDisableSSRFProtection(cfg.CodeSession.UpstreamProxyDisableSSRFProtection)
 	prices := pricing.NewStore(cfg.Pricing, logger.With("component", "pricing"))
 	if err := prices.Reload(); err != nil {
 		logger.WarnContext(ctx, "load model prices failed", "error", err)

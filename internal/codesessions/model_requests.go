@@ -24,23 +24,24 @@ import (
 
 // ModelRequest owns one proxy attempt. Each worker retry gets a new span.
 type ModelRequest struct {
-	LedgerReplay         *db.HarnessLedgerReplay `json:"-"`
-	LedgerAttemptUUID    string                  `json:"-"`
-	frozenPrice          *billing.ModelPrice
-	calculator           *billing.Calculator
-	SuppressPublicOutput bool
-	StartID              string
-	CodeSessionID        string
-	ThreadID             string
-	Model                string
-	codeSession          db.CodeSession
-	toolThreadID         string
-	harnessLease         *db.HarnessTurnLease
-	harnessPreview       harnessModelPreview
-	harnessCompaction    bool
-	harnessRetryBlocked  bool
-	harnessDrained       bool
-	ResponseCost         *billing.ResponseCostRule
+	LedgerReplay            *db.HarnessLedgerReplay `json:"-"`
+	LedgerAttemptUUID       string                  `json:"-"`
+	frozenPrice             *billing.ModelPrice
+	calculator              *billing.Calculator
+	SuppressPublicOutput    bool
+	StartID                 string
+	CodeSessionID           string
+	ThreadID                string
+	Model                   string
+	codeSession             db.CodeSession
+	toolThreadID            string
+	harnessLease            *db.HarnessTurnLease
+	harnessPreview          harnessModelPreview
+	harnessCompaction       bool
+	harnessInStepCompaction bool
+	harnessRetryBlocked     bool
+	harnessDrained          bool
+	ResponseCost            *billing.ResponseCostRule
 }
 
 // ModelRequestUsage is cumulative within one provider response, never a turn total.
@@ -142,12 +143,33 @@ func (s *Service) CheckHarnessModelRetry(ctx context.Context, request *ModelRequ
 	if request == nil || request.harnessLease == nil {
 		return db.ErrInvalidState
 	}
-	err := s.db.CheckHarnessModelRetry(ctx, *request.harnessLease, request.codeSession)
+	var err error
+	if request.harnessInStepCompaction {
+		err = s.db.CheckHarnessModelLeaseRetry(ctx, *request.harnessLease, request.codeSession)
+	} else {
+		err = s.db.CheckHarnessModelRetry(ctx, *request.harnessLease, request.codeSession)
+	}
 	request.harnessRetryBlocked = errors.Is(err, db.ErrSessionBudgetReached)
 	return err
 }
 
+func (s *Service) BeginHarnessInStepCompaction(ctx context.Context, claim db.HarnessTurnClaim, model string) (*ModelRequest, error) {
+	startID, err := ids.New("sevt_")
+	if err != nil {
+		return nil, err
+	}
+	return s.beginHarnessModelTurn(ctx, claim, model, false, true, startID)
+}
+
 func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTurnClaim, model string, compaction bool) (*ModelRequest, error) {
+	startID, err := modelRequestStartID(claim.CodeSession.ExternalID, &claim.Lease)
+	if err != nil {
+		return nil, err
+	}
+	return s.beginHarnessModelTurn(ctx, claim, model, compaction, false, startID)
+}
+
+func (s *Service) beginHarnessModelTurn(ctx context.Context, claim db.HarnessTurnClaim, model string, compaction, inStepCompaction bool, startID string) (*ModelRequest, error) {
 	codeSession := claim.CodeSession
 	if codeSession.Status != "active" || s.sink == nil {
 		return nil, db.ErrInvalidState
@@ -162,10 +184,6 @@ func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTur
 	if err != nil {
 		return nil, err
 	}
-	startID, err := modelRequestStartID(codeSession.ExternalID, &lease)
-	if err != nil {
-		return nil, err
-	}
 	calculator, err := s.billing.Scope(ctx, codeSession.OrganizationUUID, codeSession.WorkspaceUUID, model)
 	if err != nil {
 		return nil, err
@@ -174,17 +192,18 @@ func (s *Service) BeginHarnessModelTurn(ctx context.Context, claim db.HarnessTur
 		return nil, err
 	}
 	request := &ModelRequest{
-		calculator:           calculator,
-		frozenPrice:          calculator.PriceSnapshot(model),
-		ResponseCost:         calculator.ResponseCost(model),
-		SuppressPublicOutput: compaction,
-		StartID:              startID,
-		CodeSessionID:        codeSession.ExternalID,
-		ThreadID:             threadID,
-		Model:                model,
-		codeSession:          codeSession,
-		harnessLease:         &lease,
-		harnessCompaction:    compaction,
+		calculator:              calculator,
+		frozenPrice:             calculator.PriceSnapshot(model),
+		ResponseCost:            calculator.ResponseCost(model),
+		SuppressPublicOutput:    compaction || inStepCompaction,
+		StartID:                 startID,
+		CodeSessionID:           codeSession.ExternalID,
+		ThreadID:                threadID,
+		Model:                   model,
+		codeSession:             codeSession,
+		harnessLease:            &lease,
+		harnessCompaction:       compaction,
+		harnessInStepCompaction: inStepCompaction,
 	}
 	if child {
 		request.toolThreadID = threadID
@@ -337,7 +356,7 @@ func (s *Service) StartModelThinking(ctx context.Context, request *ModelRequest,
 	if request.SuppressPublicOutput || usesBrainClaimTransport(request.codeSession) {
 		return nil
 	}
-	if request.harnessLease != nil {
+	if request.harnessLease != nil && !request.harnessInStepCompaction {
 		s.publishHarnessThinking(ctx, request, messageID, index)
 		return nil
 	}
@@ -379,7 +398,7 @@ func (s *Service) RejectHarnessStep(ctx context.Context, claim db.HarnessTurnCla
 func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, result ModelRequestResult) error {
 	var completion *harness.Transition
 	var commit *db.HarnessModelCompletion
-	if request.harnessLease != nil {
+	if request.harnessLease != nil && !request.harnessInStepCompaction {
 		if request.harnessCompaction {
 			if result.ErrorType == "" {
 				if result.harnessNext != HarnessModelCompacted || result.harnessCompactionSummary == "" {
@@ -688,7 +707,9 @@ func (s *Service) publishModelRequestEvent(ctx context.Context, request *ModelRe
 			return db.ErrInvalidState
 		}
 		phase := db.HarnessModelStart
-		if event.Type == "span.model_request_end" {
+		if request.harnessInStepCompaction {
+			phase = db.HarnessModelThinking
+		} else if event.Type == "span.model_request_end" {
 			phase = db.HarnessModelEnd
 			if event.Error != nil {
 				phase = db.HarnessModelError
@@ -781,7 +802,7 @@ func (s *Service) subagentThreadMappings(ctx context.Context, codeSession db.Cod
 }
 
 func (event *modelRequestEvent) applyRequestPricing(request *ModelRequest, result ModelRequestResult) {
-	if request.harnessLease != nil {
+	if request.harnessLease != nil && !request.harnessInStepCompaction {
 		event.PriceSnapshot = request.frozenPrice
 		if amount, ok := billing.TokenAmount(request.frozenPrice, result.Usage.BillingUsage()); ok {
 			event.Billing = map[string]string{"list_cost": amount, "currency": "USD"}

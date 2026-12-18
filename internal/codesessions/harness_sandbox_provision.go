@@ -55,7 +55,7 @@ func (h *Handler) OnSandboxProvisionFailed(ctx context.Context, sessionUUID, _ s
 func (h *Handler) handleAsyncSandboxToolExecution(ctx context.Context, code db.CodeSession, item db.HarnessToolExecution) HarnessToolEventDecision {
 	sandbox, err := h.db.GetResumableEnvironmentSandboxForCodeSession(ctx, code.ExternalID)
 	if err == nil && sandbox.ProviderSandboxID != nil {
-		renewErr := h.renewStaleSandboxTimeout(ctx, sandbox)
+		renewErr := h.renewSandboxTimeout(ctx, sandbox)
 		if renewErr == nil {
 			return h.dispatchSandboxToolCall(ctx, code, item)
 		}
@@ -64,6 +64,7 @@ func (h *Handler) handleAsyncSandboxToolExecution(ctx context.Context, code db.C
 				"session_uuid", item.Turn.SessionUUID, "tool_uuid", item.ToolUUID, "error", renewErr)
 			return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 		}
+		h.sandboxRenewals.forget(*sandbox.ProviderSandboxID)
 		now := time.Now().UTC()
 		message := "provider sandbox not found"
 		if updateErr := h.db.UpdateEnvironmentSandboxState(ctx, sandbox.WorkspaceUUID, sandbox.ExternalID, "failed", sandbox.ProviderSandboxID, &message, &now); updateErr != nil {

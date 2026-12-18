@@ -75,10 +75,11 @@ func (c *Cache) Load(
 		if err != nil {
 			return LoadedHistory{}, err
 		}
-		c.storeMemory(built, built.approxBytes)
 		if c.local != nil && !preserveUnsupportedDisk {
 			_ = c.local.Rewrite(&built.ThreadEntry)
 		}
+		built.stripRawData()
+		c.storeMemory(built, built.approxBytes)
 		if built.MaxSeq > 0 || remoteRows > 0 {
 			c.coldLoads.Add(1)
 			c.recordObservation(sessionUUID, threadUUID, c.remoteLabel, "cold_load", 0, remoteRows, built, started)
@@ -92,10 +93,13 @@ func (c *Cache) Load(
 	if err != nil {
 		return LoadedHistory{}, err
 	}
-	c.storeMemory(outcome.entry, outcome.entry.approxBytes)
-	if outcome.rebuilt && c.local != nil {
-		_ = c.local.Rewrite(&outcome.entry.ThreadEntry)
+	if outcome.rebuilt {
+		if c.local != nil {
+			_ = c.local.Rewrite(&outcome.entry.ThreadEntry)
+		}
+		outcome.entry.stripRawData()
 	}
+	c.storeMemory(outcome.entry, outcome.entry.approxBytes)
 	c.applyOutcomeCounters(sessionUUID, threadUUID, outcome, started)
 	return outcome.entry.cloneSnapshot(c.codec), nil
 }
@@ -186,7 +190,11 @@ func (c *Cache) AppendCommitted(
 		stripe.Unlock()
 		return
 	}
-	delta := make([]persistence.SequencedMessage, 0, len(committed))
+	var delta []persistence.SequencedMessage
+	if c.local != nil {
+		delta = make([]persistence.SequencedMessage, 0, len(committed))
+	}
+	added := 0
 	for _, item := range committed {
 		if item.ID == "" {
 			continue
@@ -195,18 +203,21 @@ func (c *Cache) AppendCommitted(
 			continue
 		}
 		nextSeq := entry.MaxSeq + 1
-		seqMsg := persistence.EnsureRawEncoded(c.codec, persistence.SequencedMessage{
+		seqMsg := persistence.SequencedMessage{
 			Seq:     nextSeq,
 			ID:      item.ID,
 			TimeMs:  time.Now().UnixMilli(),
 			Message: item.Message,
-		})
+		}
+		if c.local != nil {
+			delta = append(delta, persistence.EnsureRawEncoded(c.codec, seqMsg))
+		}
 		entry.Messages = append(entry.Messages, seqMsg)
 		entry.messageIDs[item.ID] = struct{}{}
 		entry.MaxSeq = nextSeq
-		delta = append(delta, seqMsg)
+		added++
 	}
-	if len(delta) == 0 {
+	if added == 0 {
 		stripe.Unlock()
 		return
 	}
@@ -231,19 +242,28 @@ func (c *Cache) appendSequencedRows(
 		stripe.Unlock()
 		return
 	}
-	delta := make([]persistence.SequencedMessage, 0, len(rows))
+	nextSeq := entry.MaxSeq + 1
 	for _, row := range rows {
-		if row.ID == "" || row.Seq != entry.MaxSeq+1 {
+		if row.ID == "" || row.Seq != nextSeq {
 			stripe.Unlock()
 			return
 		}
-		seqMsg := persistence.EnsureRawEncoded(c.codec, row)
-		entry.Messages = append(entry.Messages, seqMsg)
-		entry.messageIDs[seqMsg.ID] = struct{}{}
-		entry.MaxSeq = seqMsg.Seq
-		delta = append(delta, seqMsg)
+		nextSeq++
 	}
-	if len(delta) == 0 {
+	var delta []persistence.SequencedMessage
+	if c.local != nil {
+		delta = make([]persistence.SequencedMessage, 0, len(rows))
+	}
+	for _, row := range rows {
+		if c.local != nil {
+			delta = append(delta, persistence.EnsureRawEncoded(c.codec, row))
+		}
+		row.RawData = ""
+		entry.Messages = append(entry.Messages, row)
+		entry.messageIDs[row.ID] = struct{}{}
+		entry.MaxSeq = row.Seq
+	}
+	if len(rows) == 0 {
 		stripe.Unlock()
 		return
 	}
@@ -324,14 +344,18 @@ func (c *Cache) reconcileEntry(
 	if !persistence.IsContiguousRange(delta, startFrom+1, upTo) {
 		return c.coldOutcome(ctx, source, sessionUUID, threadID, wm)
 	}
-	for _, msg := range delta {
-		msg = persistence.EnsureRawEncoded(c.codec, msg)
-		entry.Messages = append(entry.Messages, msg)
-		entry.messageIDs[msg.ID] = struct{}{}
-		entry.MaxSeq = msg.Seq
-	}
-	entry.recomputeBytes()
 	if reused == 0 {
+		for _, msg := range delta {
+			if c.local != nil {
+				msg = persistence.EnsureRawEncoded(c.codec, msg)
+			} else {
+				msg.RawData = ""
+			}
+			entry.Messages = append(entry.Messages, msg)
+			entry.messageIDs[msg.ID] = struct{}{}
+			entry.MaxSeq = msg.Seq
+		}
+		entry.recomputeBytes()
 		return reconcileOutcome{
 			entry:      entry,
 			rebuilt:    true,
@@ -341,9 +365,23 @@ func (c *Cache) reconcileEntry(
 			remoteRows: len(delta),
 		}, nil
 	}
+	var diskDelta []persistence.SequencedMessage
+	if c.local != nil {
+		diskDelta = make([]persistence.SequencedMessage, 0, len(delta))
+	}
+	for _, msg := range delta {
+		if c.local != nil {
+			diskDelta = append(diskDelta, persistence.EnsureRawEncoded(c.codec, msg))
+		}
+		msg.RawData = ""
+		entry.Messages = append(entry.Messages, msg)
+		entry.messageIDs[msg.ID] = struct{}{}
+		entry.MaxSeq = msg.Seq
+	}
+	entry.recomputeBytes()
 	c.deltaSyncs.Add(1)
 	if c.local != nil {
-		_ = c.local.Append(&entry.ThreadEntry, delta)
+		_ = c.local.Append(&entry.ThreadEntry, diskDelta)
 	}
 	return reconcileOutcome{
 		entry:      entry,
@@ -402,7 +440,11 @@ func (c *Cache) syncCompaction(
 		}
 		fetchedRows += len(delta)
 		for _, msg := range delta {
-			msg = persistence.EnsureRawEncoded(c.codec, msg)
+			if c.local != nil {
+				msg = persistence.EnsureRawEncoded(c.codec, msg)
+			} else {
+				msg.RawData = ""
+			}
 			retained = append(retained, msg)
 			newIDs[msg.ID] = struct{}{}
 		}
@@ -495,7 +537,11 @@ func (c *Cache) coldBuild(
 		}
 		remoteRows += len(rows)
 		for _, row := range rows {
-			row = persistence.EnsureRawEncoded(c.codec, row)
+			if c.local != nil {
+				row = persistence.EnsureRawEncoded(c.codec, row)
+			} else {
+				row.RawData = ""
+			}
 			entry.Messages = append(entry.Messages, row)
 			entry.messageIDs[row.ID] = struct{}{}
 			entry.MaxSeq = row.Seq

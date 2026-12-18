@@ -384,7 +384,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	}
 	budget, err := h.scopedDeploymentBudgetPatch(r, principal, nil, body.Budget, agent.snapshot)
 	if err != nil {
-		return invalidRequest(err)
+		return budgetValidationError(err)
 	}
 	deploymentID, err := ids.New("depl_")
 	if err != nil {
@@ -586,7 +586,7 @@ func (h *Handler) updateRoute(w http.ResponseWriter, r *http.Request) error {
 	}
 	budget, err := h.scopedDeploymentBudgetPatch(r, principal, next.Budget, body.Budget, next.AgentSnapshot)
 	if err != nil {
-		return invalidRequest(err)
+		return budgetValidationError(err)
 	}
 	next.Budget = budget
 	scheduleProvided := body.Schedule != nil
@@ -915,20 +915,25 @@ func (h *Handler) resolveAgent(r *http.Request, principal auth.Principal, raw js
 	if err != nil {
 		return resolvedAgent{}, err
 	}
-	var agent db.Agent
-	if version > 0 {
-		agent, err = h.db.GetAgentVersion(r.Context(), principal.WorkspaceUUID, agentID, version)
-	} else {
-		agent, err = h.db.GetAgent(r.Context(), principal.WorkspaceUUID, agentID)
-	}
+	current, err := h.db.GetAgent(r.Context(), principal.WorkspaceUUID, agentID)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
 			return resolvedAgent{}, errors.New("agent not found")
 		}
 		return resolvedAgent{}, err
 	}
-	if agent.ArchivedAt != nil {
+	if current.ArchivedAt != nil {
 		return resolvedAgent{}, errors.New("agent must not be archived")
+	}
+	agent := current
+	if version > 0 {
+		agent, err = h.db.GetAgentVersion(r.Context(), principal.WorkspaceUUID, agentID, version)
+		if err != nil {
+			if errors.Is(err, db.ErrNotFound) {
+				return resolvedAgent{}, errors.New("agent not found")
+			}
+			return resolvedAgent{}, err
+		}
 	}
 	snapshot, err := agentsnapshot.Resolve(r.Context(), h.db, agent)
 	if err != nil {
@@ -1015,7 +1020,8 @@ func normalizeInitialEvents(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	events := make([]deploymentInitialEvent, 0, len(requests))
 	systemMessages := 0
-	for index, request := range requests {
+	hasNonSystemEvent := false
+	for _, request := range requests {
 		event := deploymentInitialEvent{
 			Type: request.Type, Description: request.Description, MaxIterations: request.MaxIterations,
 		}
@@ -1026,16 +1032,11 @@ func normalizeInitialEvents(raw json.RawMessage) (json.RawMessage, error) {
 				return nil, err
 			}
 			event.Content = content
+			hasNonSystemEvent = true
 		case "system.message":
 			systemMessages++
 			if systemMessages > 1 {
 				return nil, errors.New("initial_events may contain at most one system.message")
-			}
-			if index != len(requests)-1 {
-				return nil, errors.New("system.message must be the final initial event")
-			}
-			if index == 0 || requests[index-1].Type != "user.message" {
-				return nil, errors.New("system.message must immediately follow user.message")
 			}
 			content, err := normalizeMessageContent(request.Content, true)
 			if err != nil {
@@ -1059,10 +1060,14 @@ func normalizeInitialEvents(raw json.RawMessage) (json.RawMessage, error) {
 					return nil, errors.New("max_iterations must be at most 20")
 				}
 			}
+			hasNonSystemEvent = true
 		default:
 			return nil, errors.New("initial_events type must be user.message, user.define_outcome, or system.message")
 		}
 		events = append(events, event)
+	}
+	if systemMessages > 0 && !hasNonSystemEvent {
+		return nil, errors.New("initial_events with system.message must include another event")
 	}
 	return jsonx.Encode(events)
 }
@@ -1716,7 +1721,7 @@ func (h *Handler) deploymentBudgetPatch(current, raw, snapshot json.RawMessage) 
 		// cost, so the budget would silently never trigger.
 		if len(current) > 0 {
 			if unpriced := h.billing.UnpricedSnapshotModels(snapshot); len(unpriced) > 0 {
-				return nil, fmt.Errorf("budget requires models with a list price; no list price configured for: %s", strings.Join(unpriced, ", "))
+				return nil, &billing.UnpricedModelsError{Models: unpriced}
 			}
 		}
 		return current, nil
@@ -1726,7 +1731,7 @@ func (h *Handler) deploymentBudgetPatch(current, raw, snapshot json.RawMessage) 
 		return budget, err
 	}
 	if unpriced := h.billing.UnpricedSnapshotModels(snapshot); len(unpriced) > 0 {
-		return nil, fmt.Errorf("budget requires models with a list price; no list price configured for: %s", strings.Join(unpriced, ", "))
+		return nil, &billing.UnpricedModelsError{Models: unpriced}
 	}
 	return budget, nil
 }

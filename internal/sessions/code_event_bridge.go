@@ -25,6 +25,14 @@ func (h *Handler) ProcessCodeSessionInputs(ctx context.Context, codeSession db.C
 	return nil
 }
 
+func (h *Handler) PublishPersistedSessionEvents(ctx context.Context, workspaceUUID, sessionExternalID string, events []db.SessionEvent) {
+	if h == nil || len(events) == 0 {
+		return
+	}
+	h.publishSessionEvents(ctx, events)
+	h.enqueueWebhooksForSessionEvents(ctx, workspaceUUID, sessionExternalID, events)
+}
+
 func (h *Handler) PublishCodeSessionEvents(ctx context.Context, codeSession db.CodeSession, payloads []json.RawMessage) error {
 	if h == nil || len(payloads) == 0 {
 		return nil

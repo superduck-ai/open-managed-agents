@@ -76,11 +76,14 @@ func TestFilterEventsAtBudgetCap(t *testing.T) {
 }
 
 func TestSessionUsageJSON(t *testing.T) {
-	totals := db.SessionUsageTotals{ListCostUSD: "25.000000", InputTokens: 100, OutputTokens: 50}
+	totals := db.SessionUsageTotals{ListCostUSD: "25.000000", InputTokens: 100, OutputTokens: 50, ActiveSeconds: 12.5, SessionActiveMilliseconds: 12500}
 	usage := sessionUsageJSON(totals, json.RawMessage(`{"type":"limit","max_list_cost":{"amount":"2500","currency":"USD"}}`))
 	var parsed map[string]any
 	if err := json.Unmarshal(usage, &parsed); err != nil {
 		t.Fatalf("usage json invalid: %v", err)
+	}
+	if parsed["active_seconds"] != float64(12.5) || parsed["session_active_milliseconds"] != float64(12500) {
+		t.Fatalf("active durations = active_seconds:%v session_active_milliseconds:%v, want 12.5 / 12500", parsed["active_seconds"], parsed["session_active_milliseconds"])
 	}
 	listCost, ok := parsed["list_cost"].(map[string]any)
 	if !ok || listCost["amount"] != "2500" || listCost["currency"] != "USD" {

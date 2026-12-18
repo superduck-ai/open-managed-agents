@@ -2,25 +2,28 @@ package codesessions
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 )
 
 type countingSandboxTimeoutExtender struct {
 	calls   atomic.Int32
 	lastID  string
 	lastTTL time.Duration
+	err     error
 }
 
 func (e *countingSandboxTimeoutExtender) SetTimeout(_ context.Context, sandboxID string, timeout time.Duration) error {
 	e.calls.Add(1)
 	e.lastID = sandboxID
 	e.lastTTL = timeout
-	return nil
+	return e.err
 }
 
 func TestShouldRenewToolCallSandbox(t *testing.T) {
@@ -112,5 +115,35 @@ func TestSandboxRenewalsKeepNewerLowerBound(t *testing.T) {
 	renewals.record("sbx_a", now.Add(-time.Second), window)
 	if got := renewals.renewedAt["sbx_a"]; !got.Equal(now) {
 		t.Fatalf("renewedAt = %s, want %s", got, now)
+	}
+}
+
+func TestSandboxRenewalsForgetClearsFreshEntry(t *testing.T) {
+	var renewals sandboxRenewals
+	now := time.Unix(1_700_000_000, 0)
+	window := 10 * time.Second
+	renewals.record("sbx_a", now, window)
+	renewals.forget("sbx_a")
+	if renewals.fresh("sbx_a", now.Add(time.Second), window) {
+		t.Fatal("forgotten sandbox still reported fresh")
+	}
+}
+
+func TestRenewSandboxTimeoutBypassesFreshCacheAndSurfacesNotFound(t *testing.T) {
+	extender := &countingSandboxTimeoutExtender{}
+	cfg := config.Config{}
+	cfg.E2B.SandboxTimeout = 30 * time.Second
+	handler := &Handler{cfg: cfg, sandboxTimeoutExtender: extender}
+	providerID := "sbx_vanished"
+	sandbox := db.EnvironmentSandbox{UUID: "sandbox-uuid", ProviderSandboxID: &providerID}
+	handler.sandboxRenewals.record(providerID, time.Now(), sandboxRenewalWindow(cfg.E2B.SandboxTimeout))
+	extender.err = sandboxruntime.ErrSandboxNotFound
+
+	err := handler.renewSandboxTimeout(t.Context(), sandbox)
+	if !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+		t.Fatalf("err = %v, want ErrSandboxNotFound", err)
+	}
+	if extender.calls.Load() != 1 || extender.lastID != providerID {
+		t.Fatalf("calls=%d id=%q, want 1/%q", extender.calls.Load(), extender.lastID, providerID)
 	}
 }

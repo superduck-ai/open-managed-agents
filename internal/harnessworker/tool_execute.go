@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -101,7 +102,7 @@ func decodeToolExecute(data []byte) (toolExecuteEnvelope, error) {
 	return envelope, envelope.validate()
 }
 
-func (q *Queue) PublishToolExecute(ctx context.Context, execution db.HarnessToolExecution) error {
+func buildToolExecuteMessage(execution db.HarnessToolExecution) (string, []byte, toolExecuteEnvelope, error) {
 	ref := execution.Turn
 	envelope := toolExecuteEnvelope{
 		Version:          toolExecuteVersion,
@@ -119,14 +120,44 @@ func (q *Queue) PublishToolExecute(ctx context.Context, execution db.HarnessTool
 		IssuedAt:         time.Now().UTC().Truncate(time.Microsecond),
 	}
 	if err := envelope.validate(); err != nil {
-		return err
+		return "", nil, toolExecuteEnvelope{}, err
 	}
 	payload, err := marshalJSONPayload(envelope)
 	if err != nil {
+		return "", nil, toolExecuteEnvelope{}, err
+	}
+	return toolExecuteSubject(envelope.Pool, envelope.SessionUUID, envelope.ThreadUUID), payload, envelope, nil
+}
+
+func (q *Queue) PublishToolExecute(ctx context.Context, execution db.HarnessToolExecution) error {
+	subject, payload, envelope, err := buildToolExecuteMessage(execution)
+	if err != nil {
 		return err
 	}
-	subject := toolExecuteSubject(envelope.Pool, envelope.SessionUUID, envelope.ThreadUUID)
 	return q.publishWithDedup(ctx, ToolExecuteStreamName, subject, payload, toolExecuteMessageID(envelope.ToolUUID, envelope.DispatchAttempt))
+}
+
+func PublishDuplicateToolExecutions(ctx context.Context, conn *nats.Conn, execution db.HarnessToolExecution, copies int) error {
+	if conn == nil {
+		return errors.New("nats connection is required")
+	}
+	if copies <= 0 {
+		copies = 2
+	}
+	subject, payload, _, err := buildToolExecuteMessage(execution)
+	if err != nil {
+		return err
+	}
+	js, err := jetstream.New(conn)
+	if err != nil {
+		return err
+	}
+	for range copies {
+		if _, err := js.Publish(ctx, subject, payload); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (q *Queue) ConsumeSandboxToolExecutions(ctx context.Context, concurrency int, logger *slog.Logger, handle func(context.Context, db.HarnessToolExecution) codesessions.HarnessToolEventDecision) {

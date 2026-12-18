@@ -217,7 +217,7 @@ func (d *DB) CreateEnvironmentKey(ctx context.Context, key EnvironmentKey, keyHa
 
 func (d *DB) GetEnvironmentKey(ctx context.Context, keyHash string) (EnvironmentKey, error) {
 	mapper := NewEnvironmentKeyMapper(d.mapperDB)
-	row, err := mapper.FindAndTouchByHash(ctx, keyHash)
+	row, err := mapper.FindByHash(ctx, keyHash)
 	if err != nil {
 		return EnvironmentKey{}, mapNoRows(err)
 	}
@@ -494,6 +494,11 @@ func (d *DB) CreateEnvironmentSandbox(ctx context.Context, sandbox EnvironmentSa
 
 func (d *DB) GetPendingEnvironmentSandboxForWork(ctx context.Context, work EnvironmentWork) (EnvironmentSandbox, bool, error) {
 	row, found, err := NewEnvironmentSandboxMapper(d.mapperDB).FindPendingForWork(ctx, work.OrganizationUUID, work.WorkspaceUUID, work.UUID)
+	return row.sandbox(), found, err
+}
+
+func (d *DB) GetEnvironmentSandboxByUUID(ctx context.Context, workspaceUUID, sandboxUUID string) (EnvironmentSandbox, bool, error) {
+	row, found, err := NewEnvironmentSandboxMapper(d.mapperDB).FindByUUID(ctx, workspaceUUID, sandboxUUID)
 	return row.sandbox(), found, err
 }
 

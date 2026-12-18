@@ -1,6 +1,7 @@
 package imageoffload
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ const (
 	RequiredCode               = "IMAGE_OFFLOAD_REQUIRED"
 	DefaultPlaceholder         = "[Earlier image omitted to preserve context budget]"
 	DefaultTextOnlyPlaceholder = "[Image omitted: this model does not accept image inputs]"
+	DefaultMaxThreads          = 4096
 	defaultPriority            = 100
 )
 
@@ -336,23 +338,31 @@ type EngineOptions struct {
 	Name            string
 	Priority        int
 	PreStepPriority int
+	MaxThreads      int
 	ExtractCount    func(err error, errorType string) (int, bool)
 	OnDecision      func(ctx context.Context, threadID harness.ThreadID, decision Decision)
 	ProjectToText   bool
 	OffloadedText   string
 }
 
+type decisionThreadEntry struct {
+	threadID  harness.ThreadID
+	decisions []Decision
+}
+
 type Engine struct {
 	name            string
 	priority        int
 	preStepPriority int
+	maxThreads      int
 	extractCount    func(err error, errorType string) (int, bool)
 	onDecision      func(ctx context.Context, threadID harness.ThreadID, decision Decision)
 	projectToText   bool
 	offloadedText   string
 
-	mu        sync.Mutex
-	decisions map[harness.ThreadID][]Decision
+	mu      sync.Mutex
+	entries map[harness.ThreadID]*list.Element
+	order   *list.List
 }
 
 func NewEngine(opts EngineOptions) *Engine {
@@ -364,6 +374,10 @@ func NewEngine(opts EngineOptions) *Engine {
 	if priority == 0 {
 		priority = defaultPriority
 	}
+	maxThreads := opts.MaxThreads
+	if maxThreads <= 0 {
+		maxThreads = DefaultMaxThreads
+	}
 	extract := opts.ExtractCount
 	if extract == nil {
 		extract = defaultExtractCount
@@ -372,11 +386,13 @@ func NewEngine(opts EngineOptions) *Engine {
 		name:            name,
 		priority:        priority,
 		preStepPriority: opts.PreStepPriority,
+		maxThreads:      maxThreads,
 		extractCount:    extract,
 		onDecision:      opts.OnDecision,
 		projectToText:   opts.ProjectToText,
 		offloadedText:   opts.OffloadedText,
-		decisions:       make(map[harness.ThreadID][]Decision),
+		entries:         make(map[harness.ThreadID]*list.Element),
+		order:           list.New(),
 	}
 }
 
@@ -479,7 +495,16 @@ func (e *Engine) offload(
 	}
 	decision := Decision{Targets: cloneTargets(targets)}
 	e.mu.Lock()
-	e.decisions[threadID] = append(e.decisions[threadID], decision)
+	var next []Decision
+	if elem, ok := e.entries[threadID]; ok {
+		existing := elem.Value.(*decisionThreadEntry).decisions
+		next = make([]Decision, len(existing)+1)
+		copy(next, existing)
+		next[len(existing)] = decision
+	} else {
+		next = []Decision{decision}
+	}
+	e.putDecisionsLocked(threadID, next)
 	e.mu.Unlock()
 	if e.onDecision != nil {
 		e.onDecision(ctx, threadID, Decision{Targets: cloneTargets(targets)})
@@ -489,7 +514,11 @@ func (e *Engine) offload(
 
 func (e *Engine) ApplyRecorded(threadID harness.ThreadID, history []harness.Message) []harness.Message {
 	e.mu.Lock()
-	recorded := slices.Clone(e.decisions[threadID])
+	var recorded []Decision
+	if elem, ok := e.entries[threadID]; ok {
+		e.order.MoveToFront(elem)
+		recorded = slices.Clone(elem.Value.(*decisionThreadEntry).decisions)
+	}
 	e.mu.Unlock()
 	if len(recorded) == 0 {
 		return compaction.CloneHistory(history)
@@ -545,7 +574,11 @@ func applyUnmarkedImageIndexes(msg harness.Message, indexes []int) (harness.Mess
 func (e *Engine) Decisions(threadID harness.ThreadID) []Decision {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	src := e.decisions[threadID]
+	elem, ok := e.entries[threadID]
+	if !ok {
+		return nil
+	}
+	src := elem.Value.(*decisionThreadEntry).decisions
 	if len(src) == 0 {
 		return nil
 	}
@@ -559,21 +592,48 @@ func (e *Engine) Decisions(threadID harness.ThreadID) []Decision {
 func (e *Engine) ReplaceRecorded(threadID harness.ThreadID, decisions []Decision) {
 	e.mu.Lock()
 	if len(decisions) == 0 {
-		delete(e.decisions, threadID)
+		e.deleteDecisionsLocked(threadID)
 	} else {
 		copied := make([]Decision, len(decisions))
 		for i, decision := range decisions {
 			copied[i] = Decision{Targets: cloneTargets(decision.Targets)}
 		}
-		e.decisions[threadID] = copied
+		e.putDecisionsLocked(threadID, copied)
 	}
 	e.mu.Unlock()
 }
 
 func (e *Engine) Reset(threadID harness.ThreadID) {
 	e.mu.Lock()
-	delete(e.decisions, threadID)
+	e.deleteDecisionsLocked(threadID)
 	e.mu.Unlock()
+}
+
+func (e *Engine) putDecisionsLocked(threadID harness.ThreadID, decisions []Decision) {
+	if elem, ok := e.entries[threadID]; ok {
+		elem.Value.(*decisionThreadEntry).decisions = decisions
+		e.order.MoveToFront(elem)
+		return
+	}
+	elem := e.order.PushFront(&decisionThreadEntry{
+		threadID:  threadID,
+		decisions: decisions,
+	})
+	e.entries[threadID] = elem
+	for e.order.Len() > e.maxThreads {
+		victim := e.order.Back()
+		if victim == nil {
+			break
+		}
+		e.deleteDecisionsLocked(victim.Value.(*decisionThreadEntry).threadID)
+	}
+}
+
+func (e *Engine) deleteDecisionsLocked(threadID harness.ThreadID) {
+	if elem, ok := e.entries[threadID]; ok {
+		delete(e.entries, threadID)
+		e.order.Remove(elem)
+	}
 }
 
 func cloneTargets(targets []Target) []Target {

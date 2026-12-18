@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -80,6 +81,7 @@ type HarnessTurnClaim struct {
 	TurnContinuations int
 	ContinueMessages  []HarnessContinuationMessage
 	Superseded        bool
+	StatusEvents      []SessionEvent
 }
 
 func (c HarnessTurnClaim) CanContinueTurn() bool {
@@ -237,15 +239,19 @@ func (r harnessTurnRow) needsQueuedRecovery(delivery HarnessTurnDelivery) bool {
 		r.State == "running" && r.ResumeInputUUID == nil && r.TaskKind == "" && r.ModelLeaseMS == 0 && r.TurnLeaseMS == 0
 }
 
-func handoffExpiredTurn(ctx context.Context, mapper CloudHarnessMapper, ref HarnessTurnRef) (HarnessTurnClaim, error) {
-	affected, err := scheduleHarnessRecovery(ctx, mapper, harnessExpiredRunningRow{SessionUUID: ref.SessionUUID, ThreadUUID: ref.ThreadUUID, TurnUUID: ref.UUID})
+func handoffExpiredTurn(ctx context.Context, executor yourbatis.Executor, session Session, mapper CloudHarnessMapper, ref HarnessTurnRef) (HarnessTurnClaim, error) {
+	inputUUID, affected, err := scheduleHarnessRecovery(ctx, mapper, harnessExpiredRunningRow{SessionUUID: ref.SessionUUID, ThreadUUID: ref.ThreadUUID, TurnUUID: ref.UUID})
 	if err != nil {
 		return HarnessTurnClaim{}, err
 	}
 	if affected != 1 {
 		return HarnessTurnClaim{}, ErrWorkerEpochMismatch
 	}
-	return HarnessTurnClaim{RecoveryScheduled: true}, nil
+	statusEvents, err := emitHarnessThreadStatusTx(ctx, executor, session, ref.EffectiveThreadUUID(), "session.thread_status_rescheduled", "rescheduled:"+ref.UUID+":"+inputUUID)
+	if err != nil {
+		return HarnessTurnClaim{}, err
+	}
+	return HarnessTurnClaim{RecoveryScheduled: true, Session: session, StatusEvents: statusEvents}, nil
 }
 
 func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, delivery HarnessTurnDelivery, tokenHash string, leaseUntil time.Time) (HarnessTurnClaim, error) {
@@ -284,7 +290,7 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	}
 	ref = task.Ref
 	if row.needsQueuedRecovery(delivery) {
-		return handoffExpiredTurn(ctx, mapper, ref)
+		return handoffExpiredTurn(ctx, executor, session, mapper, ref)
 	}
 	code, err := NewCodeSessionMapper(executor).FindLatestBySessionExternalID(ctx, ref.WorkspaceUUID, session.ExternalID)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -311,6 +317,10 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 	if err == nil && count != 1 {
 		return HarnessTurnClaim{}, row.claimConflict()
 	}
+	if err != nil {
+		return HarnessTurnClaim{}, err
+	}
+	statusEvents, err := emitClaimRunningStatusTx(ctx, executor, &session, subagent, ref, epoch)
 	if err != nil {
 		return HarnessTurnClaim{}, err
 	}
@@ -350,7 +360,22 @@ func claimHarnessTurnTx(ctx context.Context, executor yourbatis.Executor, ref Ha
 		HitMaxTokens:      row.HitMaxTokens,
 		TurnContinuations: row.TurnContinuations,
 		ContinueMessages:  row.continueMessages(task),
+		StatusEvents:      statusEvents,
 	}, nil
+}
+
+func emitClaimRunningStatusTx(ctx context.Context, executor yourbatis.Executor, session *Session, subagent *SessionThread, ref HarnessTurnRef, epoch int64) ([]SessionEvent, error) {
+	if session.Status != "rescheduling" && (subagent == nil || subagent.Status != "rescheduling") {
+		return nil, nil
+	}
+	events, err := emitHarnessThreadStatusTx(ctx, executor, *session, ref.EffectiveThreadUUID(), "session.thread_status_running", fmt.Sprintf("running:%s:%d", ref.UUID, epoch))
+	if err != nil {
+		return nil, err
+	}
+	if len(events) > 0 {
+		session.Status = "running"
+	}
+	return events, nil
 }
 
 func lockHarnessDelivery(ctx context.Context, mapper CloudHarnessMapper, turns HarnessTurnMapper, ref HarnessTurnRef, delivery HarnessTurnDelivery) (harnessTurnRow, error) {
@@ -539,7 +564,7 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 	}
 
 	var confirmed []SessionEvent
-	if phase == HarnessModelStart && row.TaskKind == "" && !row.isChild() {
+	if shouldConfirmHarnessModelInput(phase, events) && row.TaskKind == "" && !row.isChild() {
 		confirmed, err = confirmHarnessModelInputTx(ctx, executor, session, row, events)
 		if err != nil {
 			return nil, err
@@ -611,6 +636,14 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 }
 
 func (d *DB) CheckHarnessModelRetry(ctx context.Context, lease HarnessTurnLease, codeSession CodeSession) error {
+	return d.checkHarnessModelRetry(ctx, lease, codeSession, true)
+}
+
+func (d *DB) CheckHarnessModelLeaseRetry(ctx context.Context, lease HarnessTurnLease, codeSession CodeSession) error {
+	return d.checkHarnessModelRetry(ctx, lease, codeSession, false)
+}
+
+func (d *DB) checkHarnessModelRetry(ctx context.Context, lease HarnessTurnLease, codeSession CodeSession, requireModelStarted bool) error {
 	lease = lease.normalized()
 	return d.modelTransaction(ctx, tokenSessionKey{WorkspaceUUID: lease.Ref.WorkspaceUUID, SessionID: codeSession.SessionExternalID}, func(tx yourbatis.Executor) error {
 		session, err := lockHarnessModelSession(ctx, tx, lease, codeSession, true)
@@ -621,10 +654,24 @@ func (d *DB) CheckHarnessModelRetry(ctx context.Context, lease HarnessTurnLease,
 		if budgetErr != nil && !errors.Is(budgetErr, ErrSessionBudgetReached) && !errors.Is(budgetErr, errRecoveredBudget) && !errors.Is(budgetErr, errMoreRecovery) {
 			return budgetErr
 		}
-		if _, err = NewCloudHarnessMapper(tx).LockModelRetry(ctx, lease); errors.Is(err, sql.ErrNoRows) {
-			return ErrWorkerEpochMismatch
-		} else if err != nil {
+		mapper := NewCloudHarnessMapper(tx)
+		if requireModelStarted {
+			if _, err = mapper.LockModelRetry(ctx, lease); errors.Is(err, sql.ErrNoRows) {
+				return ErrWorkerEpochMismatch
+			} else if err != nil {
+				return err
+			}
+			return budgetErr
+		}
+		if err = lockHarnessModelLease(ctx, mapper, lease); err != nil {
 			return err
+		}
+		row, found, err := mapper.Lock(ctx, lease.Ref)
+		if err != nil {
+			return err
+		}
+		if !found || row.WorkerEpoch != lease.Epoch || row.State != "running" {
+			return ErrWorkerEpochMismatch
 		}
 		return budgetErr
 	})
@@ -829,6 +876,18 @@ func advanceHarnessTurnContinueTx(ctx context.Context, mapper CloudHarnessMapper
 		return err
 	}
 	return mapper.RevokeModelLease(ctx, lease)
+}
+
+func shouldConfirmHarnessModelInput(phase HarnessModelPhase, events []SessionEvent) bool {
+	if phase == HarnessModelStart {
+		return true
+	}
+	if phase != HarnessModelThinking {
+		return false
+	}
+	return slices.ContainsFunc(events, func(event SessionEvent) bool {
+		return event.EventType == "span.model_request_start"
+	})
 }
 
 func confirmHarnessModelInputTx(ctx context.Context, executor yourbatis.Executor, session Session, row harnessTurnRow, events []SessionEvent) ([]SessionEvent, error) {

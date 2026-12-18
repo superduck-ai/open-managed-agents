@@ -126,6 +126,34 @@ func consumeControlFlag(opts *devinit.ControlOptions, args []string, index int) 
 		opts.Signal = val
 		opts.SignalExplicit = true
 		return next, err
+	case "call-id":
+		val, next, err := readValue()
+		opts.CallID = val
+		return next, err
+	case "count":
+		val, next, err := readPositiveInt()
+		opts.Count = val
+		return next, err
+	case "slug":
+		val, next, err := readValue()
+		opts.Slug = val
+		return next, err
+	case "base-url":
+		val, next, err := readValue()
+		opts.BaseURL = val
+		return next, err
+	case "model":
+		val, next, err := readValue()
+		opts.Model = val
+		return next, err
+	case "api-key":
+		val, next, err := readValue()
+		opts.APIKey = val
+		return next, err
+	case "backend":
+		val, next, err := readValue()
+		opts.Backend = val
+		return next, err
 	case "timeout":
 		val, next, err := readValue()
 		if err != nil {
@@ -212,10 +240,17 @@ func validateControlOptions(opts devinit.ControlOptions) error {
 		}
 	case "sandbox":
 		switch opts.Action {
-		case "list", "kill", "pause", "unpause":
+		case "list", "kill", "pause", "unpause", "duplicate-execute":
 			return nil
 		default:
-			return fmt.Errorf("unsupported sandbox action %q (expected list, kill, pause, or unpause)", opts.Action)
+			return fmt.Errorf("unsupported sandbox action %q (expected list, kill, pause, unpause, or duplicate-execute)", opts.Action)
+		}
+	case "llm-provider":
+		switch opts.Action {
+		case "upsert", "delete":
+			return nil
+		default:
+			return fmt.Errorf("unsupported llm-provider action %q (expected upsert or delete)", opts.Action)
 		}
 	case "infra":
 		switch opts.Action {
@@ -242,6 +277,7 @@ func writeControlUsage(out io.Writer) {
 	fmt.Fprintln(out, "  dev-init ctl server <kill|stop|start|restart> [1|2|3|all] [--instance N] [--port P] [--pid PID] [--all] [--signal KILL|TERM] [--reuse-build] [--json]")
 	fmt.Fprintln(out, "  dev-init ctl worker <kill|stop|start|restart> [1|2|3|all] [--instance N] [--session SESN_ID] [--pid PID] [--all] [--signal KILL|TERM] [--reuse-build] [--json]")
 	fmt.Fprintln(out, "  dev-init ctl tool-worker <kill|stop|start|restart> [1|all] [--instance N] [--pid PID] [--all] [--signal KILL|TERM] [--reuse-build] [--json]")
-	fmt.Fprintln(out, "  dev-init ctl sandbox <list|kill|pause|unpause> [SBX_ID|all] [--sandbox SBX_ID] [--session SESN_ID] [--all] [--container-only] [--signal KILL|TERM] [--json]")
+	fmt.Fprintln(out, "  dev-init ctl sandbox <list|kill|pause|unpause|duplicate-execute> [SBX_ID|all] [--sandbox SBX_ID] [--session SESN_ID] [--call-id ID] [--count N] [--all] [--container-only] [--signal KILL|TERM] [--json]")
+	fmt.Fprintln(out, "  dev-init ctl llm-provider <upsert|delete> --slug SLUG [--base-url URL] [--model ID] [--api-key KEY] [--backend messages] [--json]")
 	fmt.Fprintln(out, "  dev-init ctl infra <stop|start|restart|kill> <caddy|e2b-local|nats|nats-2|nats-3|redis|minio|postgres> [--signal KILL|TERM] [--json]")
 }

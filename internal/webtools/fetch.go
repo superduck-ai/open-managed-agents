@@ -39,8 +39,9 @@ func (c *Client) Fetch(ctx context.Context, input FetchRequest, policy Policy) (
 	defer cancel()
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	disableSSRF := c != nil && c.disableSSRFProtection
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		return publicDial(ctx, network, address)
+		return dialTarget(ctx, network, address, disableSSRF)
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(r *http.Request, via []*http.Request) error {
@@ -117,6 +118,10 @@ func (c *Client) Fetch(ctx context.Context, input FetchRequest, policy Policy) (
 }
 
 func publicDial(ctx context.Context, network, address string) (net.Conn, error) {
+	return dialTarget(ctx, network, address, false)
+}
+
+func dialTarget(ctx context.Context, network, address string, disableSSRF bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
@@ -129,7 +134,7 @@ func publicDial(ctx context.Context, network, address string) (net.Conn, error) 
 		return nil, denied("WebFetch target has no public address")
 	}
 	for _, ip := range addresses {
-		if ip.Zone() != "" || !networkpolicy.PublicAddress(ip) || blockedTranslatedAddress(ip) {
+		if ip.Zone() != "" || (!disableSSRF && (!networkpolicy.PublicAddress(ip) || blockedTranslatedAddress(ip))) {
 			return nil, denied("WebFetch target is not public")
 		}
 	}

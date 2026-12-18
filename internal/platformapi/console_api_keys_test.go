@@ -26,7 +26,7 @@ func TestListConsoleWorkspaceAPIKeysRejectsUnknownWorkspaceBeforeStoreQuery(t *t
 	request := consoleWorkspaceAPIKeyTestRequest("workspace_missing")
 	recorder := httptest.NewRecorder()
 
-	handleListConsoleWorkspaceAPIKeys(store, testLogger()).ServeHTTP(recorder, request)
+	handleListConsoleWorkspaceAPIKeys(store, testLogger(), nil).ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want %d: %s", recorder.Code, http.StatusNotFound, recorder.Body.String())
@@ -47,7 +47,7 @@ func TestListConsoleWorkspaceAPIKeysResolvesExternalIDOnceAtBoundary(t *testing.
 	request := consoleWorkspaceAPIKeyTestRequest("workspace_test")
 	recorder := httptest.NewRecorder()
 
-	handleListConsoleWorkspaceAPIKeys(store, testLogger()).ServeHTTP(recorder, request)
+	handleListConsoleWorkspaceAPIKeys(store, testLogger(), nil).ServeHTTP(recorder, request)
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d: %s", recorder.Code, http.StatusOK, recorder.Body.String())

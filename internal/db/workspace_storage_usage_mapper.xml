@@ -71,11 +71,52 @@
         FOR UPDATE
     </select>
 
-    <update id="UpdateWorkspaceStorageUsage" result="exec">
+    <insert id="ReserveWorkspaceStorageDelta" result="rows">
+        INSERT INTO workspace_storage_usage (
+            workspace_uuid, files_bytes, filestore_bytes, updated_at
+        )
+        SELECT #{params.WorkspaceUUID}, #{params.FilesDelta}, #{params.FilestoreDelta}, now()
+        WHERE CAST(#{params.LimitBytes} AS bigint) &lt;= 0
+            OR CAST(CAST(#{params.FilesDelta} AS bigint) AS numeric)
+               + CAST(CAST(#{params.FilestoreDelta} AS bigint) AS numeric)
+               &lt;= CAST(CAST(#{params.LimitBytes} AS bigint) AS numeric)
+        ON CONFLICT (workspace_uuid) DO UPDATE
+        SET files_bytes = workspace_storage_usage.files_bytes + EXCLUDED.files_bytes,
+            filestore_bytes = workspace_storage_usage.filestore_bytes + EXCLUDED.filestore_bytes,
+            updated_at = now()
+        WHERE (
+            CAST(workspace_storage_usage.files_bytes AS numeric)
+            + CAST(workspace_storage_usage.filestore_bytes AS numeric)
+            + CAST(EXCLUDED.files_bytes AS numeric)
+            + CAST(EXCLUDED.filestore_bytes AS numeric)
+            &lt;= 9223372036854775807
+        )
+        AND (
+            CAST(#{params.LimitBytes} AS bigint) &lt;= 0
+            OR CAST(workspace_storage_usage.files_bytes AS numeric)
+               + CAST(workspace_storage_usage.filestore_bytes AS numeric)
+               + CAST(EXCLUDED.files_bytes AS numeric)
+               + CAST(EXCLUDED.filestore_bytes AS numeric)
+               &lt;= CAST(CAST(#{params.LimitBytes} AS bigint) AS numeric)
+        )
+    </insert>
+
+    <update id="ApplyWorkspaceStorageDelta" result="rows">
         UPDATE workspace_storage_usage
-        SET files_bytes = #{params.FilesBytes},
-        filestore_bytes = #{params.FilestoreBytes},
-        updated_at = now()
+        SET files_bytes = files_bytes + #{params.FilesDelta},
+            filestore_bytes = filestore_bytes + #{params.FilestoreDelta},
+            updated_at = now()
         WHERE workspace_uuid = #{params.WorkspaceUUID}
+            AND CAST(files_bytes AS numeric) + CAST(CAST(#{params.FilesDelta} AS bigint) AS numeric) &gt;= 0
+            AND CAST(filestore_bytes AS numeric) + CAST(CAST(#{params.FilestoreDelta} AS bigint) AS numeric) &gt;= 0
+            AND CAST(files_bytes AS numeric) + CAST(CAST(#{params.FilesDelta} AS bigint) AS numeric)
+                + CAST(filestore_bytes AS numeric) + CAST(CAST(#{params.FilestoreDelta} AS bigint) AS numeric)
+                &lt;= 9223372036854775807
+            AND (
+                CAST(#{params.LimitBytes} AS bigint) &lt;= 0
+                OR CAST(files_bytes AS numeric) + CAST(CAST(#{params.FilesDelta} AS bigint) AS numeric)
+                   + CAST(filestore_bytes AS numeric) + CAST(CAST(#{params.FilestoreDelta} AS bigint) AS numeric)
+                   &lt;= CAST(CAST(#{params.LimitBytes} AS bigint) AS numeric)
+            )
     </update>
 </mapper>

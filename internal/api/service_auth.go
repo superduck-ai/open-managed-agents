@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -96,6 +97,9 @@ func (s *Server) authenticateWorkspaceAPIKeyContext(ctx context.Context, apiKey 
 		s.logger.ErrorContext(ctx, "authenticate api key", "error", err)
 		return auth.Principal{}, false, httpapi.NewError(http.StatusInternalServerError, "api_error", "Authentication failed")
 	}
+	if s.keyLastUsed != nil {
+		s.keyLastUsed.TouchAPIKey(ctx, key.UUID.String(), time.Now().UTC())
+	}
 	return auth.Principal{
 		CredentialType:      auth.CredentialTypeAPIKey,
 		APIKeyUUID:          key.UUID.String(),
@@ -127,6 +131,9 @@ func (s *Server) authenticateEnvironmentCredential(r *http.Request, apiKey strin
 	// found 用来区分“不是 environment key”和“查询失败”，前者允许继续尝试其他受限凭证。
 	envKey, err := s.db.GetEnvironmentKey(r.Context(), auth.HashAPIKey(apiKey))
 	if err == nil {
+		if s.keyLastUsed != nil {
+			s.keyLastUsed.TouchEnvironmentKey(r.Context(), envKey.UUID, time.Now().UTC())
+		}
 		return auth.Principal{
 			CredentialType:        auth.CredentialTypeEnvironmentKey,
 			EnvironmentKeyUUID:    envKey.UUID,

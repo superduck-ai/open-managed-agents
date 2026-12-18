@@ -216,3 +216,12 @@ func TestHarnessRootStartSession(t *testing.T) {
 		t.Fatalf("session scope %+v: %v", got, err)
 	}
 }
+
+func TestHasSessionIdleEvent(t *testing.T) {
+	if hasSessionIdleEvent([]db.SessionEvent{{EventType: "agent.tool_use"}, {EventType: "span.model_request_end"}}) {
+		t.Fatal("hasSessionIdleEvent returned true without session.status_idle")
+	}
+	if !hasSessionIdleEvent([]db.SessionEvent{{EventType: "agent.tool_use"}, {EventType: "session.status_idle"}}) {
+		t.Fatal("hasSessionIdleEvent returned false when session.status_idle was present")
+	}
+}

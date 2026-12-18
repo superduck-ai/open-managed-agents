@@ -213,7 +213,11 @@ func usageListCostWithRuntime(ctx context.Context, executor yourbatis.Executor, 
 	if err != nil {
 		return nil, err
 	}
-	return setUsageCosts(session.Usage, totals.ListCostUSD, totals.ModelCostUSD, totals.ToolCostUSD)
+	ms, err := NewSessionUsageMapper(executor).SumModelRequestMilliseconds(ctx, usageTotalsParams(session.WorkspaceUUID, session.ExternalID, ""))
+	if err != nil {
+		return nil, err
+	}
+	return setUsageCosts(session.Usage, totals.ListCostUSD, totals.ModelCostUSD, totals.ToolCostUSD, ms, session.Budget)
 }
 
 func sessionCostsTx(ctx context.Context, executor yourbatis.Executor, session Session) (SessionUsageTotals, error) {
@@ -233,14 +237,14 @@ func sessionCostTotals(session Session, model, tool *big.Rat) SessionUsageTotals
 	return SessionUsageTotals{ListCostUSD: billing.FormatDollars(dollars), ModelCostUSD: billing.FormatDollars(model), ToolCostUSD: billing.FormatDollars(tool)}
 }
 
-func setUsageCosts(usage json.RawMessage, listCost, modelCost, toolCost string) (json.RawMessage, error) {
+func setUsageCosts(usage json.RawMessage, listCost, modelCost, toolCost string, modelRequestMilliseconds int64, budget json.RawMessage) (json.RawMessage, error) {
 	payload := map[string]json.RawMessage{}
 	if len(usage) > 0 {
 		if err := json.Unmarshal(usage, &payload); err != nil {
 			return nil, err
 		}
 	}
-	raw, err := json.Marshal(map[string]string{"amount": listCost, "currency": "USD"})
+	raw, err := json.Marshal(billing.CostAmount{Amount: billing.RoundDollarsToCents(listCost), Currency: billing.CurrencyUSD})
 	if err != nil {
 		return nil, err
 	}
@@ -252,9 +256,19 @@ func setUsageCosts(usage json.RawMessage, listCost, modelCost, toolCost string) 
 	if err != nil {
 		return nil, err
 	}
+	msRaw, err := json.Marshal(modelRequestMilliseconds)
+	if err != nil {
+		return nil, err
+	}
 	payload["list_cost"] = raw
 	payload["model_cost_usd"] = modelRaw
 	payload["tool_cost_usd"] = toolRaw
+	payload["model_request_milliseconds"] = msRaw
+	if len(budget) > 0 && string(budget) != "null" {
+		payload["budget"] = budget
+	} else {
+		payload["budget"] = json.RawMessage("null")
+	}
 	return json.Marshal(payload)
 }
 

@@ -3,6 +3,7 @@ package tiered
 import (
 	"container/list"
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -11,19 +12,23 @@ import (
 )
 
 const (
-	DefaultMemoryMaxBytes  = 128 << 20
-	lockStripes            = 64
-	perMessageBaseOverhead = 128
-	fnvOffset64            = 14695981039346656037
-	fnvPrime64             = 1099511628211
+	DefaultMemoryMaxBytes   = 64 << 20
+	DefaultMemoryMaxEntries = 2048
+	lockStripes             = 64
+	entryBaseOverhead       = 256
+	perMessageBaseOverhead  = 160
+	heapOverheadMultiplier  = 2
+	fnvOffset64             = 14695981039346656037
+	fnvPrime64              = 1099511628211
 )
 
 type Options struct {
-	MemoryMaxBytes int64
-	Local          persistence.LocalLogStore
-	Codec          persistence.MessageCodec
-	RemoteLabel    string
-	LocalLabel     string
+	MemoryMaxBytes   int64
+	MemoryMaxEntries int
+	Local            persistence.LocalLogStore
+	Codec            persistence.MessageCodec
+	RemoteLabel      string
+	LocalLabel       string
 }
 
 type LoadedHistory struct {
@@ -62,21 +67,29 @@ func newCachedEntryFromThread(src *persistence.ThreadEntry) *cachedEntry {
 		ThreadEntry: *src,
 		messageIDs:  make(map[string]struct{}, len(src.Messages)),
 	}
-	for _, msg := range entry.Messages {
-		if msg.ID != "" {
-			entry.messageIDs[msg.ID] = struct{}{}
+	entry.Messages = slices.Clone(src.Messages)
+	for i := range entry.Messages {
+		entry.Messages[i].RawData = ""
+		if entry.Messages[i].ID != "" {
+			entry.messageIDs[entry.Messages[i].ID] = struct{}{}
 		}
 	}
 	entry.recomputeBytes()
 	return entry
 }
 
-func (e *cachedEntry) recomputeBytes() {
-	total := int64(len(e.SummaryText)) + 256
-	for _, msg := range e.Messages {
-		total += int64(len(msg.RawData)+len(msg.ID)) + perMessageBaseOverhead
+func (e *cachedEntry) stripRawData() {
+	for i := range e.Messages {
+		e.Messages[i].RawData = ""
 	}
-	e.approxBytes = total
+}
+
+func (e *cachedEntry) recomputeBytes() {
+	total := int64(len(e.SessionUUID)+len(e.ThreadUUID)+len(e.SummaryText)+len(e.SummaryDigest)) + entryBaseOverhead
+	for _, msg := range e.Messages {
+		total += int64(len(msg.ID)) + estimateMessageBytes(msg.Message) + perMessageBaseOverhead
+	}
+	e.approxBytes = total * heapOverheadMultiplier
 }
 
 func (e *cachedEntry) cloneSnapshot(codec persistence.MessageCodec) LoadedHistory {
@@ -128,6 +141,7 @@ func (e *cachedEntry) cloneSnapshot(codec persistence.MessageCodec) LoadedHistor
 
 type Cache struct {
 	maxBytes    int64
+	maxEntries  int
 	local       persistence.LocalLogStore
 	codec       persistence.MessageCodec
 	remoteLabel string
@@ -158,6 +172,10 @@ func New(opts Options) *Cache {
 	if memMax <= 0 {
 		memMax = DefaultMemoryMaxBytes
 	}
+	maxEntries := opts.MemoryMaxEntries
+	if maxEntries <= 0 {
+		maxEntries = DefaultMemoryMaxEntries
+	}
 	codec := opts.Codec
 	if codec == nil {
 		codec = persistence.JSONMessageCodec{}
@@ -172,6 +190,7 @@ func New(opts Options) *Cache {
 	}
 	return &Cache{
 		maxBytes:    memMax,
+		maxEntries:  maxEntries,
 		local:       opts.Local,
 		codec:       codec,
 		remoteLabel: remoteLabel,
@@ -310,7 +329,7 @@ func (c *Cache) storeMemory(entry *cachedEntry, newBytes int64) {
 		c.items[entry.ThreadUUID] = entry
 		c.totalBytes += newBytes
 	}
-	for c.totalBytes > c.maxBytes && c.lru.Len() > 1 {
+	for (c.totalBytes > c.maxBytes || (c.maxEntries > 0 && c.lru.Len() > c.maxEntries)) && c.lru.Len() > 1 {
 		back := c.lru.Back()
 		if back == nil {
 			break

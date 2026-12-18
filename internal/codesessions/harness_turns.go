@@ -653,18 +653,25 @@ func (h *Handler) recoverExpiredHarnessTurnsCount(ctx context.Context) (int, err
 	}
 	total := 0
 	var sweepErr error
+	var eventBatches []db.HarnessRecoveredSessionEvents
 	for range harnessRecoveryMaxBatchesTick {
 		if ctx.Err() != nil {
 			break
 		}
-		recovered, err := h.service.db.RecoverExpiredHarnessTurns(ctx, harnessRecoveryBatchSize)
+		recovered, batches, err := h.service.db.RecoverExpiredHarnessTurnsWithEvents(ctx, harnessRecoveryBatchSize)
 		if err != nil {
 			sweepErr = err
 			break
 		}
 		total += recovered
+		eventBatches = append(eventBatches, batches...)
 		if recovered < harnessRecoveryBatchSize {
 			break
+		}
+	}
+	if publisher, ok := h.service.sink.(PersistedEventPublisher); ok {
+		for _, batch := range eventBatches {
+			publisher.PublishPersistedSessionEvents(ctx, batch.WorkspaceUUID, batch.SessionExternalID, batch.Events)
 		}
 	}
 	if total > 0 && h.logger != nil {

@@ -69,7 +69,7 @@ func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]Runtim
 		runtime, ok := resolved[key]
 		if !ok {
 			index := slices.IndexFunc(selected.Provider.Models, func(model db.LLMModel) bool { return model.ID == selected.UpstreamModelID })
-			model := withCatalogCapabilities(selected.Provider.Models[index], capabilities)
+			model := WithCatalogCapabilities(selected.Provider.Models[index], capabilities)
 			runtime = RuntimeModel{LLMModel: model, APIBackend: selected.Provider.APIBackend, Efforts: catalogEfforts(capabilities, selected.UpstreamModelID, selected.Provider.APIBackend)}
 			resolved[key] = runtime
 		}
@@ -78,7 +78,7 @@ func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]Runtim
 	return models, nil
 }
 
-func withCatalogCapabilities(model db.LLMModel, capabilities *modelcaps.Store) db.LLMModel {
+func WithCatalogCapabilities(model db.LLMModel, capabilities *modelcaps.Store) db.LLMModel {
 	recommended, ok := capabilities.Lookup(model.ID)
 	if !ok {
 		return model

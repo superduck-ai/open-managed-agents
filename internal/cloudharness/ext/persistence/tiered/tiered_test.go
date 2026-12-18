@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -238,5 +239,150 @@ func TestRestartAfterHistoryRewrite(t *testing.T) {
 	got, err := restarted.Load(t.Context(), remote, "s", "s", wm)
 	if err != nil || len(got.Messages) != 1 || !reflect.DeepEqual(got.Messages[0], harness.UserMessage{Text: "new"}) || remote.rangeCalls != 1 {
 		t.Fatalf("replaced history %+v, reads %d, err %v", got.Messages, remote.rangeCalls, err)
+	}
+}
+
+func TestTieredCacheMemoryMaxEntriesAndL2RewriteWithoutRawData(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	disk, err := jsonl.New(jsonl.Options{Root: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := tiered.New(tiered.Options{
+		MemoryMaxBytes:   64 << 20,
+		MemoryMaxEntries: 2,
+		Local:            disk,
+	})
+	defer func() { _ = cache.Close() }()
+
+	loadThread := func(tid string, text string) *fakeRemoteSource {
+		remote := &fakeRemoteSource{}
+		remote.appendMsg("m1", harness.UserMessage{Text: text})
+		if _, err := cache.Load(ctx, remote, "s-"+tid, harness.ThreadID(tid), remote.watermark()); err != nil {
+			t.Fatal(err)
+		}
+		return remote
+	}
+
+	r1 := loadThread("t1", "one")
+	r2 := loadThread("t2", "two")
+	if stats := cache.Stats(); stats.MemoryEntries != 2 {
+		t.Fatalf("expected 2 entries in L1, got %d", stats.MemoryEntries)
+	}
+
+	if _, err := cache.Load(ctx, r1, "s-t1", "t1", r1.watermark()); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = loadThread("t3", "three")
+	if stats := cache.Stats(); stats.MemoryEntries != 2 {
+		t.Fatalf("expected L1 capped at 2 entries, got %d", stats.MemoryEntries)
+	}
+
+	r1.rangeCalls = 0
+	if _, err := cache.Load(ctx, r1, "s-t1", "t1", r1.watermark()); err != nil {
+		t.Fatal(err)
+	}
+	if r1.rangeCalls != 0 || cache.Stats().L1Hits == 0 {
+		t.Fatalf("expected t1 to stay in L1 after promotion, rangeCalls=%d stats=%+v", r1.rangeCalls, cache.Stats())
+	}
+
+	r2.rangeCalls = 0
+	if _, err := cache.Load(ctx, r2, "s-t2", "t2", r2.watermark()); err != nil {
+		t.Fatal(err)
+	}
+	if r2.rangeCalls != 0 || cache.Stats().L2Hydrations != 1 {
+		t.Fatalf("expected evicted t2 to hydrate from L2, rangeCalls=%d stats=%+v", r2.rangeCalls, cache.Stats())
+	}
+
+	disk.Delete("t2")
+	cache.AppendCommitted("s-t2", "t2", 1, []harness.MessageWithID{
+		{ID: "m2", Message: harness.AssistantMessage{Text: "appended-after-strip"}},
+	})
+	reloaded, err := disk.Load("s-t2", "t2")
+	if err != nil || len(reloaded.Messages) != 2 {
+		t.Fatalf("expected AppendCommitted to rewrite full entry without RawData: err=%v entry=%+v", err, reloaded)
+	}
+
+	r2.appendMsg("m2", harness.AssistantMessage{Text: "appended-after-strip"})
+	r2.appendMsg("m3", harness.UserMessage{Text: "synced-after-strip"})
+	disk.Delete("t2")
+	cache.SyncCommitted(ctx, r2, "s-t2", "t2", 2)
+	reloadedAfterSync, err := disk.Load("s-t2", "t2")
+	if err != nil || len(reloadedAfterSync.Messages) != 3 {
+		t.Fatalf("expected SyncCommitted to rewrite full entry without RawData: err=%v entry=%+v", err, reloadedAfterSync)
+	}
+}
+
+func TestTieredCacheAccountsDecodedMessageSizeAcrossTypes(t *testing.T) {
+	ctx := t.Context()
+	smallCache := tiered.New(tiered.Options{MemoryMaxBytes: 1 << 20})
+	largeCache := tiered.New(tiered.Options{MemoryMaxBytes: 8 << 20})
+
+	smallRemote := &fakeRemoteSource{}
+	smallRemote.appendMsg("m1", harness.UserMessage{Text: "hi"})
+	if _, err := smallCache.Load(ctx, smallRemote, "s1", "t1", smallRemote.watermark()); err != nil {
+		t.Fatal(err)
+	}
+
+	largeRemote := &fakeRemoteSource{}
+	largeRemote.appendMsg("m1", harness.UserMessage{
+		Text: strings.Repeat("u", 4096),
+		Blocks: []harness.UserContentBlock{{
+			Type:      "image",
+			MediaType: "image/png",
+			Data:      strings.Repeat("b", 4096),
+		}},
+		Source: &harness.UserMessageSource{
+			Kind:     "runtime-context",
+			Sections: []harness.ContextSection{{Name: "cwd", Text: strings.Repeat("c", 512)}},
+		},
+	})
+	largeRemote.appendMsg("m2", harness.AssistantMessage{
+		Blocks: []harness.AssistantBlock{
+			harness.ReasoningAssistantBlock(harness.ReasoningBlock{
+				Text:      strings.Repeat("r", 2048),
+				Signature: strings.Repeat("s", 512),
+			}),
+			harness.TextAssistantBlock(strings.Repeat("a", 2048)),
+			harness.ToolCallAssistantBlock(harness.ToolCall{
+				ID:        "call-1",
+				Name:      "bash",
+				Arguments: strings.Repeat("x", 1024),
+			}),
+		},
+	})
+	largeRemote.appendMsg("m3", harness.ToolResult{
+		CallID: "call-1",
+		Text:   strings.Repeat("t", 4096),
+		Media: []harness.ToolMedia{{
+			MediaType: "image/png",
+			Data:      strings.Repeat("m", 2048),
+		}},
+	})
+	largeRemote.appendMsg("m4", harness.RequestHeader{
+		Reason: harness.RequestHeaderReasonInitial,
+		Digest: "digest",
+		System: strings.Repeat("p", 4096),
+		Tools: []harness.ToolSchema{{
+			Name:        "bash",
+			Description: strings.Repeat("d", 512),
+			InputSchema: []byte(strings.Repeat("j", 512)),
+		}},
+	})
+	largeRemote.appendMsg("m5", harness.UnknownMessage{
+		Kind: "custom_ext",
+		Raw:  []byte(strings.Repeat("z", 1024)),
+	})
+
+	if _, err := largeCache.Load(ctx, largeRemote, "s2", "t2", largeRemote.watermark()); err != nil {
+		t.Fatal(err)
+	}
+
+	smallBytes := smallCache.Stats().MemoryBytes
+	largeBytes := largeCache.Stats().MemoryBytes
+	if smallBytes <= 0 || largeBytes < 50000 || largeBytes <= smallBytes*20 {
+		t.Fatalf("unexpected accounted memory bytes: small=%d large=%d", smallBytes, largeBytes)
 	}
 }

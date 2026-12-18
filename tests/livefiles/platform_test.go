@@ -197,7 +197,8 @@ func (e *filesEnv) verifyPlatformWorkspaceAccess(t *testing.T, adminCookies []*h
 	check("archived organization admin", privateFile, adminCookies, 403)
 	record, err := e.database.GetFileByUUIDInOrganization(e.ctx, org, privateFile.UUID)
 	requireOK(t, err)
-	requireOK(t, e.database.SoftDeleteFile(e.ctx, record.WorkspaceUUID, record.ExternalID))
+	_, err = e.database.SoftDeleteFile(e.ctx, record.WorkspaceUUID, record.ExternalID)
+	requireOK(t, err)
 	requireOK(t, e.objects.Delete(e.ctx, record.S3Key, storage.DeleteOptions{}))
 	requireOK(t, e.objects.Delete(e.ctx, path.Dir(record.S3Key)+"/variants/thumbnail.png", storage.DeleteOptions{}))
 	if !e.objectAbsent(t, record.S3Key) || !e.objectAbsent(t, path.Dir(record.S3Key)+"/variants/thumbnail.png") {

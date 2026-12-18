@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 )
 
@@ -223,5 +224,39 @@ func TestRefreshRejectsOversizeAndTimeout(t *testing.T) {
 				t.Fatal("失败刷新发布了目录")
 			}
 		})
+	}
+}
+
+func TestNarrowsVendorPrefixLookupFallback(t *testing.T) {
+	s := testStore(t)
+	narrowPrice := func(model, rate string) CatalogPrice {
+		return CatalogPrice{
+			Model:    model,
+			Original: []byte(`{}`),
+			Price: billing.ModelPrice{
+				Source:         "narrows",
+				SourceModel:    model,
+				SourceCurrency: "CNY",
+				ExchangeRate:   NarrowsCNYPerUSD,
+				Version:        "test-" + model,
+				Rates:          &billing.Rates{Input: new(rate), Output: new(rate)},
+			},
+		}
+	}
+	if err := s.Replace("narrows", []CatalogPrice{
+		narrowPrice("deepseek-v4-pro", "14.4"),
+		narrowPrice("vendor/exact", "28.8"),
+		narrowPrice("exact", "7.2"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Lookup("narrows", "deepseek/deepseek-v4-pro"); got == nil || *got.Rates.Input != "14.4" {
+		t.Fatalf("vendor-prefixed lookup = %+v, want 14.4", got)
+	}
+	if got := s.Lookup("narrows", "vendor/exact"); got == nil || *got.Rates.Input != "28.8" {
+		t.Fatalf("exact lookup = %+v, want 28.8", got)
+	}
+	if got := s.Lookup("narrows", "deepseek/deepseek-flash"); got != nil {
+		t.Fatalf("unpriced model lookup = %+v, want nil", got)
 	}
 }

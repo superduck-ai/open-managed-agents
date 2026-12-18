@@ -27,6 +27,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/mcpnames"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
+	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
 	"github.com/superduck-ai/open-managed-agents/internal/webtools"
 
 	"github.com/go-chi/chi/v5"
@@ -475,6 +476,9 @@ func (h *Handler) stateFromCreate(r *http.Request, principal auth.Principal, age
 	if state.Skills, err = normalizeSkills(rawOrDefault(body.Skills, `[]`)); err != nil {
 		return agentState{}, err
 	}
+	if err := h.validateSkills(r.Context(), principal.WorkspaceUUID, state.Skills); err != nil {
+		return agentState{}, err
+	}
 	if state.Tools, err = normalizeTools(rawOrDefault(body.Tools, `[]`), state.MCPServers); err != nil {
 		return agentState{}, err
 	}
@@ -544,6 +548,9 @@ func (h *Handler) stateFromUpdate(r *http.Request, principal auth.Principal, cur
 	if len(body.Skills) > 0 {
 		skills, err := normalizeSkills(clearableArray(body.Skills))
 		if err != nil {
+			return agentState{}, err
+		}
+		if err := h.validateSkills(r.Context(), principal.WorkspaceUUID, skills); err != nil {
 			return agentState{}, err
 		}
 		state.Skills = skills
@@ -968,6 +975,31 @@ func normalizeSkills(raw json.RawMessage) (json.RawMessage, error) {
 	return jsonx.Encode(normalized)
 }
 
+type skillSnapshotValidator interface {
+	ValidateAgentSnapshot(ctx context.Context, workspaceUUID string, snapshot json.RawMessage) error
+}
+
+func (h *Handler) validateSkills(ctx context.Context, workspaceUUID string, skillsRaw json.RawMessage) error {
+	if h.db == nil || len(skillsRaw) == 0 || string(skillsRaw) == "[]" {
+		return nil
+	}
+	return validateSkillRefs(ctx, skillsapi.NewRuntimeResolver(h.db), workspaceUUID, skillsRaw)
+}
+
+func validateSkillRefs(ctx context.Context, validator skillSnapshotValidator, workspaceUUID string, skillsRaw json.RawMessage) error {
+	if validator == nil || len(skillsRaw) == 0 || string(skillsRaw) == "[]" {
+		return nil
+	}
+	snapshot := []byte("{\"skills\":" + string(skillsRaw) + "}")
+	if err := validator.ValidateAgentSnapshot(ctx, workspaceUUID, snapshot); err != nil {
+		if errors.Is(err, skillsapi.ErrInvalidSkillReference) {
+			return invalidRequest(err)
+		}
+		return internalError("Could not validate agent skills", err)
+	}
+	return nil
+}
+
 func normalizeTools(raw json.RawMessage, mcpServers json.RawMessage) (json.RawMessage, error) {
 	if httpapi.IsJSONNull(raw) {
 		raw = json.RawMessage(`[]`)
@@ -1111,14 +1143,6 @@ func normalizeAgentToolConfigs(value any, defaultPolicy string) ([]map[string]an
 		}
 		normalized = append(normalized, entry)
 	}
-	if _, configured := seen["ask_user_question"]; !configured {
-		normalized = append(normalized, map[string]any{
-			"enabled":           false,
-			"name":              "ask_user_question",
-			"type":              "ask_user_question",
-			"permission_policy": map[string]string{"type": "always_allow"},
-		})
-	}
 	return normalized, nil
 }
 
@@ -1208,6 +1232,12 @@ func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
 	if strings.HasPrefix(name, "mcp__") {
 		return nil, errors.New("custom tool name must not start with mcp__ (reserved for MCP tools)")
 	}
+	if strings.HasPrefix(name, "ant__") {
+		return nil, errors.New("custom tool name must not start with ant__ (reserved)")
+	}
+	if isReservedBuiltinCustomToolName(name) {
+		return nil, errors.New("custom tool name must not match a built-in agent tool")
+	}
 	if !customToolNamePattern.MatchString(name) {
 		return nil, errors.New("custom tool name must match ^[A-Za-z0-9_-]{1,128}$")
 	}
@@ -1224,6 +1254,15 @@ func normalizeCustomTool(tool map[string]any) (map[string]any, error) {
 		return nil, errors.New("custom tool input_schema.type must be object")
 	}
 	return map[string]any{"description": description, "input_schema": schema, "name": name, "type": "custom"}, nil
+}
+
+func isReservedBuiltinCustomToolName(name string) bool {
+	switch strings.ToLower(strings.ReplaceAll(name, "_", "")) {
+	case "bash", "read", "write", "edit", "glob", "grep", "webfetch", "websearch", "askuserquestion", "getporturl":
+		return true
+	default:
+		return false
+	}
 }
 
 func mcpServerNames(raw json.RawMessage) (map[string]struct{}, error) {

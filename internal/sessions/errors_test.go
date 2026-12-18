@@ -2,10 +2,15 @@ package sessions
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
+	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 )
 
@@ -25,7 +30,7 @@ func TestMapSessionLoadError(t *testing.T) {
 		{name: "file path conflict", cause: db.ErrFilestorePathExists, kind: apperr.Conflict, message: "File resource mount_path conflicts with the session filesystem"},
 		{name: "memory store limit", cause: &db.SessionMemoryStoreLimitError{Limit: sessionresource.MaxMemoryStores}, kind: apperr.InvalidArgument, message: "at most 8 memory stores are allowed"},
 		{name: "memory store duplicate", cause: &db.SessionMemoryStoreDuplicateError{}, kind: apperr.InvalidArgument, message: "memory_store_id must be unique"},
-		{name: "turn queue full", cause: db.ErrHarnessTurnQueueFull, kind: apperr.RateLimited, message: "Session already has 8 queued turns; wait for pending turns to complete or interrupt the session before sending more messages"},
+		{name: "turn queue full", cause: db.ErrHarnessTurnQueueFull, kind: apperr.RateLimited, message: "Session already has 64 queued turns; wait for pending turns to complete or interrupt the session before sending more messages"},
 		{name: "unexpected failure", cause: errors.New("database failed"), kind: apperr.Internal, message: "Session operation failed"},
 	}
 	for _, test := range tests {
@@ -98,5 +103,20 @@ func TestMapSessionCreateErrorKeepsIdentityRaceOutOfInternal(t *testing.T) {
 	appErr, ok = errors.AsType[*apperr.Error](queued)
 	if !ok || appErr.Kind != apperr.RateLimited {
 		t.Fatalf("queued turn limit error = %v", queued)
+	}
+}
+
+func TestBudgetValidationErrorEmitsModelNotBudgetableCode(t *testing.T) {
+	mapped := budgetValidationError(&billing.UnpricedModelsError{Models: []string{"default/deepseek/deepseek-flash"}})
+	appErr, ok := errors.AsType[*apperr.Error](mapped)
+	if !ok || appErr.Kind != apperr.InvalidArgument || appErr.Code != "model_not_budgetable" {
+		t.Fatalf("budgetValidationError = %+v, want InvalidArgument/model_not_budgetable", mapped)
+	}
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/v1/sessions", nil)
+	httpapi.NewErrorAdapter(nil).Write(recorder, request, mapped)
+	body := recorder.Body.String()
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(body, `"code":"model_not_budgetable"`) || !strings.Contains(body, `"type":"invalid_request_error"`) || !strings.Contains(body, "budget requires models with a list price; no list price configured for: default/deepseek/deepseek-flash") {
+		t.Fatalf("status=%d body=%s", recorder.Code, body)
 	}
 }

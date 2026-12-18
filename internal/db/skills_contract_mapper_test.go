@@ -13,7 +13,7 @@ func TestSkillContractMapperBranches(t *testing.T) {
 		bound:     buildSkillMapperLockWorkspace(yourbatis.DialectPostgres, "workspace"),
 		wantID:    "SkillMapper.LockWorkspace", wantKind: yourbatis.StatementUpdate,
 		wantArgumentNames: []string{"workspaceUUID"},
-		wantSQLFragments:  []string{"pg_advisory_xact_lock", "hashtextextended", "CAST($1 AS text)"},
+		wantSQLFragments:  []string{"pg_advisory_xact_lock", "hashtextextended", "concat('skill', chr(58), CAST($1 AS text))"},
 	})
 	for _, stable := range []bool{false, true} {
 		bound := buildSkillMapperListPage(yourbatis.DialectPostgres, "workspace", 21, 0, stable)

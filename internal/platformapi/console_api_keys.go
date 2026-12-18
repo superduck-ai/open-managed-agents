@@ -61,17 +61,21 @@ type updateConsoleAPIKeyRequest struct {
 	Status string `json:"status"`
 }
 
-func RegisterConsoleOrganizationAPIKeyRoutes(r chi.Router, store OrganizationStore, logger *slog.Logger) {
-	registerConsoleOrganizationAPIKeyRoutes(r, store, logger)
+func RegisterConsoleOrganizationAPIKeyRoutes(r chi.Router, store OrganizationStore, logger *slog.Logger, lastUsed ...auth.KeyLastUsedStore) {
+	var keyLastUsed auth.KeyLastUsedStore
+	if len(lastUsed) > 0 {
+		keyLastUsed = lastUsed[0]
+	}
+	registerConsoleOrganizationAPIKeyRoutes(r, store, logger, keyLastUsed)
 }
 
-func registerConsoleOrganizationAPIKeyRoutes(r chi.Router, store OrganizationStore, logger *slog.Logger) {
+func registerConsoleOrganizationAPIKeyRoutes(r chi.Router, store OrganizationStore, logger *slog.Logger, keyLastUsed auth.KeyLastUsedStore) {
 	logger = logging.LoggerOrDefault(logger)
-	r.Get("/api_keys", handleListConsoleAPIKeys(store, logger))
+	r.Get("/api_keys", handleListConsoleAPIKeys(store, logger, keyLastUsed))
 	r.Post("/workspaces", handleCreateConsoleWorkspace(store))
 	r.Patch("/workspaces/{workspaceId}", handleUpdateConsoleWorkspace(store))
 	r.Post("/workspaces/{workspaceId}/archive", handleArchiveConsoleWorkspace(store))
-	r.Get("/workspaces/{workspaceId}/api_keys", handleListConsoleWorkspaceAPIKeys(store, logger))
+	r.Get("/workspaces/{workspaceId}/api_keys", handleListConsoleWorkspaceAPIKeys(store, logger, keyLastUsed))
 	r.Post("/workspaces/{workspaceId}/api_keys", handleCreateConsoleWorkspaceAPIKey(store, logger))
 	r.Post("/workspaces/{workspaceId}/api_keys/{apiKeyId}", handleUpdateConsoleWorkspaceAPIKey(store, logger))
 	r.Get("/workspaces/{workspaceId}/api_keys/policy", handleGetConsoleWorkspaceAPIKeyPolicy)
@@ -268,7 +272,7 @@ func handleArchiveConsoleWorkspace(store OrganizationStore) http.HandlerFunc {
 	}
 }
 
-func handleListConsoleAPIKeys(store OrganizationStore, logger *slog.Logger) http.HandlerFunc {
+func handleListConsoleAPIKeys(store OrganizationStore, logger *slog.Logger, keyLastUsed auth.KeyLastUsedStore) http.HandlerFunc {
 	apiKeyStore, _ := store.(consoleAPIKeyStore)
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, ok := visibleOrgUUID(w, r)
@@ -288,11 +292,12 @@ func handleListConsoleAPIKeys(store OrganizationStore, logger *slog.Logger) http
 			internalError(w, "failed to list api keys")
 			return
 		}
+		mergeConsoleAPIKeysLastUsed(r.Context(), keys, keyLastUsed, logger)
 		writeJSON(w, http.StatusOK, formatConsoleAPIKeys(keys))
 	}
 }
 
-func handleListConsoleWorkspaceAPIKeys(store OrganizationStore, logger *slog.Logger) http.HandlerFunc {
+func handleListConsoleWorkspaceAPIKeys(store OrganizationStore, logger *slog.Logger, keyLastUsed auth.KeyLastUsedStore) http.HandlerFunc {
 	apiKeyStore, _ := store.(consoleAPIKeyStore)
 	workspaceLister, _ := store.(consoleWorkspaceLister)
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -314,7 +319,38 @@ func handleListConsoleWorkspaceAPIKeys(store OrganizationStore, logger *slog.Log
 			internalError(w, "failed to list api keys")
 			return
 		}
+		mergeConsoleAPIKeysLastUsed(r.Context(), keys, keyLastUsed, logger)
 		writeJSON(w, http.StatusOK, formatConsoleAPIKeys(keys))
+	}
+}
+
+func mergeConsoleAPIKeysLastUsed(ctx context.Context, keys []ConsoleAPIKey, store auth.KeyLastUsedStore, logger *slog.Logger) {
+	if store == nil || len(keys) == 0 {
+		return
+	}
+	uuids := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if key.WorkspaceAPIKeyUUID != "" {
+			uuids = append(uuids, key.WorkspaceAPIKeyUUID)
+		}
+	}
+	if len(uuids) == 0 {
+		return
+	}
+	latest, err := store.GetAPIKeysLastUsed(ctx, uuids)
+	if err != nil {
+		logger.WarnContext(ctx, "read api key last_used_at from redis", "error", err)
+		return
+	}
+	for i := range keys {
+		at, ok := latest[keys[i].WorkspaceAPIKeyUUID]
+		if !ok {
+			continue
+		}
+		if keys[i].LastUsedAt == nil || at.After(*keys[i].LastUsedAt) {
+			copied := at
+			keys[i].LastUsedAt = &copied
+		}
 	}
 }
 

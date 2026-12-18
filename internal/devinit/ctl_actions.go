@@ -79,6 +79,8 @@ func dispatchControlAction(ctx context.Context, env controlEnvironment, opts Con
 		return runSandboxControl(ctx, env, opts)
 	case "infra":
 		return runInfraControl(ctx, env, opts)
+	case "llm-provider":
+		return runLLMProviderControl(ctx, env, opts)
 	default:
 		return nil, "", fmt.Errorf("unknown control resource %q", opts.Resource)
 	}

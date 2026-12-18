@@ -640,7 +640,7 @@ func stackHealthy(ctx context.Context, repoRoot string, binding EnvBinding, port
 		}
 	}
 	e2bStatus, err := composeServiceState(ctx, repoRoot, binding, "e2b-local")
-	if err != nil || e2bStatus != "running" || e2bHealthy(ctx, ports.E2BPort) != nil {
+	if err != nil || !e2bServiceReusable(ctx, e2bStatus, ports.E2BPort) {
 		return false, err
 	}
 	caddyStatus, err := composeServiceState(ctx, repoRoot, binding, "caddy")
@@ -648,6 +648,13 @@ func stackHealthy(ctx context.Context, repoRoot string, binding EnvBinding, port
 		return false, err
 	}
 	return caddyHealthy(ctx, ports.APIPort) == nil, nil
+}
+
+func e2bServiceReusable(ctx context.Context, state string, port int) bool {
+	if state == "paused" {
+		return port > 0
+	}
+	return state == "running" && e2bHealthy(ctx, port) == nil
 }
 
 func e2bHealthy(ctx context.Context, port int) error {
@@ -755,9 +762,12 @@ func refreshHealthyStack(ctx context.Context, repoRoot string, binding EnvBindin
 
 func refreshStackServices(ctx context.Context, repoRoot string, binding EnvBinding, ports StackPorts, envChanged, e2bChanged, caddyChanged bool) error {
 	if e2bChanged {
-		output, err := composeCommand(ctx, repoRoot, binding, "up", "--detach", "--force-recreate", "e2b-local").CombinedOutput()
-		if err != nil {
-			return fmt.Errorf("refresh e2b-local config: %s: %w", strings.TrimSpace(string(output)), err)
+		e2bStatus, statusErr := composeServiceState(ctx, repoRoot, binding, "e2b-local")
+		if statusErr != nil || e2bStatus != "paused" {
+			output, err := composeCommand(ctx, repoRoot, binding, "up", "--detach", "--force-recreate", "e2b-local").CombinedOutput()
+			if err != nil {
+				return fmt.Errorf("refresh e2b-local config: %s: %w", strings.TrimSpace(string(output)), err)
+			}
 		}
 	}
 	if caddyChanged {

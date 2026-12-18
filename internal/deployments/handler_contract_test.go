@@ -340,12 +340,8 @@ func TestNormalizeInitialEvents(t *testing.T) {
 		raw  string
 	}{
 		{
-			name: "system message without preceding user message",
+			name: "standalone system message",
 			raw:  `[{"type":"system.message","content":[{"type":"text","text":"context"}]}]`,
-		},
-		{
-			name: "system message before final event",
-			raw:  `[{"type":"user.message","content":[{"type":"text","text":"first"}]},{"type":"system.message","content":[{"type":"text","text":"context"}]},{"type":"user.message","content":[{"type":"text","text":"second"}]}]`,
 		},
 		{
 			name: "duplicate system messages",
@@ -360,11 +356,29 @@ func TestNormalizeInitialEvents(t *testing.T) {
 		})
 	}
 
-	t.Run("accepts final system message after user message", func(t *testing.T) {
-		if _, err := normalizeInitialEvents(json.RawMessage(`[{"type":"user.message","content":[{"type":"text","text":"hello"}]},{"type":"system.message","content":[{"type":"text","text":"context"}]}]`)); err != nil {
-			t.Fatalf("normalizeInitialEvents() error = %v", err)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "system message before user message",
+			raw:  `[{"type":"system.message","content":[{"type":"text","text":"context"}]},{"type":"user.message","content":[{"type":"text","text":"hello"}]}]`,
+		},
+		{
+			name: "final system message after user message",
+			raw:  `[{"type":"user.message","content":[{"type":"text","text":"hello"}]},{"type":"system.message","content":[{"type":"text","text":"context"}]}]`,
+		},
+		{
+			name: "system message between user messages",
+			raw:  `[{"type":"user.message","content":[{"type":"text","text":"first"}]},{"type":"system.message","content":[{"type":"text","text":"context"}]},{"type":"user.message","content":[{"type":"text","text":"second"}]}]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := normalizeInitialEvents(json.RawMessage(tc.raw)); err != nil {
+				t.Fatalf("normalizeInitialEvents() error = %v", err)
+			}
+		})
+	}
 }
 
 func TestDeploymentAPIContractAcceptsValidAnthropicVersions(t *testing.T) {

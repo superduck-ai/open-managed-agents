@@ -394,3 +394,32 @@ func TestSearchEncodedPathPolicies(t *testing.T) {
 		})
 	}
 }
+
+func TestDialTargetAndDisableSSRFProtection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+
+	if conn, err := dialTarget(t.Context(), "tcp", addr, false); err == nil {
+		conn.Close()
+		t.Fatal("expected dialTarget with disableSSRF=false to reject loopback")
+	} else if app, ok := errors.AsType[*apperr.Error](err); !ok || app.PublicMessage != "WebFetch target is not public" {
+		t.Fatalf("unexpected error for disableSSRF=false: %v", err)
+	}
+
+	conn, err := dialTarget(t.Context(), "tcp", addr, true)
+	if err != nil {
+		t.Fatalf("dialTarget with disableSSRF=true failed: %v", err)
+	}
+	conn.Close()
+
+	client := NewClient(nil, nil).WithDisableSSRFProtection(true)
+	p := network(t, `{}`)
+	for _, u := range []string{"http://127.0.0.1/", "http://169.254.169.254/latest/meta-data/"} {
+		if _, err := client.Fetch(t.Context(), FetchRequest{URL: u}, p); err == nil {
+			t.Fatalf("expected Fetch to reject literal URL %s even with disableSSRF=true", u)
+		}
+	}
+}

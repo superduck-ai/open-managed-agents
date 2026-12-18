@@ -48,10 +48,10 @@ func TestFileMapperBuildsPostgresArguments(t *testing.T) {
 		wantClauses  []string
 	}{
 		{
-			name:         "insert file",
-			bound:        buildFileMapperInsertFile(yourbatis.DialectPostgres, fileMapperRecordParameters(file)),
-			wantArgCount: 14,
-			wantClauses:  []string{"INSERT INTO files", "VALUES (", "$14"},
+			name:         "insert file with storage limit",
+			bound:        buildFileMapperInsertFileWithStorageLimit(yourbatis.DialectPostgres, fileMapperRecordParameters(file), 1024),
+			wantArgCount: 21,
+			wantClauses:  []string{"WITH reserved AS", "INSERT INTO workspace_storage_usage", "INSERT INTO files", "$21"},
 		},
 		{
 			name:         "get visible file",
@@ -116,8 +116,8 @@ func TestFileMapperBuildsPostgresArguments(t *testing.T) {
 		{
 			name:         "soft delete file",
 			bound:        buildFileMapperSoftDeleteFile(yourbatis.DialectPostgres, workspaceUUID, fileUUID),
-			wantArgCount: 2,
-			wantClauses:  []string{"UPDATE files", "deleted_at = now()"},
+			wantArgCount: 5,
+			wantClauses:  []string{"UPDATE files", "deleted_at = now()", "NOT EXISTS"},
 		},
 	}
 
@@ -217,11 +217,11 @@ func TestFileMapperOwnedBuilderContracts(t *testing.T) {
 			name: "get file for delete",
 			contract: mapperBuilderContract{
 				statement:         fileMapperGetFileForDeleteStatement,
-				bound:             buildFileMapperGetFileForDelete(yourbatis.DialectPostgres, "workspace-uuid", "file-uuid"),
+				bound:             buildFileMapperGetFileForDelete(yourbatis.DialectPostgres, "workspace-uuid", "file-external-id"),
 				wantID:            "FileMapper.GetFileForDelete",
 				wantKind:          yourbatis.StatementSelect,
-				wantArgumentNames: []string{"workspaceUUID", "fileUUID"},
-				wantSQLFragments:  []string{"workspace_uuid = $1", "uuid = $2", "FOR UPDATE"},
+				wantArgumentNames: []string{"workspaceUUID", "fileExternalID"},
+				wantSQLFragments:  []string{"workspace_uuid = $1", "external_id = $2", "owner.file_ownership = 'owned'", "FOR UPDATE"},
 			},
 		},
 		{
@@ -237,17 +237,6 @@ func TestFileMapperOwnedBuilderContracts(t *testing.T) {
 					"FOR SHARE",
 				},
 				wantSQLAbsent: []string{"owner.deleted_at IS NULL"},
-			},
-		},
-		{
-			name: "has active reference",
-			contract: mapperBuilderContract{
-				statement:         fileMapperHasActiveReferenceStatement,
-				bound:             buildFileMapperHasActiveReference(yourbatis.DialectPostgres, "workspace-uuid", "file-uuid"),
-				wantID:            "FileMapper.HasActiveReference",
-				wantKind:          yourbatis.StatementSelect,
-				wantArgumentNames: []string{"workspaceUUID", "fileUUID", "fileUUID"},
-				wantSQLFragments:  []string{"SELECT EXISTS", "resource.workspace_uuid = $1", "resource.file_uuid = $2"},
 			},
 		},
 		{
@@ -318,17 +307,19 @@ func TestFileMapperFileAndSkillBuilderContracts(t *testing.T) {
 		name     string
 		contract mapperBuilderContract
 	}{
-		{name: "insert file", contract: mapperBuilderContract{
-			statement: fileMapperInsertFileStatement,
-			bound:     buildFileMapperInsertFile(yourbatis.DialectPostgres, recordParams),
-			wantID:    "FileMapper.InsertFile",
+		{name: "insert file with storage limit", contract: mapperBuilderContract{
+			statement: fileMapperInsertFileWithStorageLimitStatement,
+			bound:     buildFileMapperInsertFileWithStorageLimit(yourbatis.DialectPostgres, recordParams, 1024),
+			wantID:    "FileMapper.InsertFileWithStorageLimit",
 			wantKind:  yourbatis.StatementInsert,
 			wantArgumentNames: []string{
+				"params.WorkspaceUUID", "params.SizeBytes", "workspaceStorageLimitBytes", "params.SizeBytes",
+				"workspaceStorageLimitBytes", "workspaceStorageLimitBytes", "workspaceStorageLimitBytes",
 				"params.FileUUID", "params.FileExternalID", "params.WorkspaceUUID", "params.Filename", "params.MimeType",
 				"params.SizeBytes", "params.SHA256", "params.S3Bucket", "params.S3Key", "params.Downloadable",
 				"params.ScopeType", "params.ScopeID", "params.CreatedByAPIKeyUUID", "params.CreatedAt",
 			},
-			wantSQLFragments: []string{"INSERT INTO files", "created_by_api_key_uuid", "VALUES ("},
+			wantSQLFragments: []string{"WITH reserved AS", "INSERT INTO workspace_storage_usage", "INSERT INTO files", "created_by_api_key_uuid", "FROM reserved"},
 		}},
 		{name: "get file", contract: mapperBuilderContract{
 			statement:         fileMapperGetFileStatement,
@@ -391,8 +382,8 @@ func TestFileMapperFileAndSkillBuilderContracts(t *testing.T) {
 			bound:             buildFileMapperSoftDeleteFile(yourbatis.DialectPostgres, "workspace-uuid", "file-uuid"),
 			wantID:            "FileMapper.SoftDeleteFile",
 			wantKind:          yourbatis.StatementUpdate,
-			wantArgumentNames: []string{"workspaceUUID", "fileUUID"},
-			wantSQLFragments:  []string{"UPDATE files", "deleted_at = now()", "uuid = $2"},
+			wantArgumentNames: []string{"workspaceUUID", "fileUUID", "workspaceUUID", "fileUUID", "fileUUID"},
+			wantSQLFragments:  []string{"UPDATE files", "deleted_at = now()", "uuid = $2", "NOT EXISTS"},
 		}},
 		{name: "retire skill files", contract: mapperBuilderContract{
 			statement:         fileMapperRetireSkillArchiveFilesStatement,
@@ -461,10 +452,6 @@ func TestFileMapperOwnedMethodsPropagateExecutionErrors(t *testing.T) {
 			_, err := NewFileMapper(executor).GetFileForShare(ctx, "", "")
 			return err
 		}}},
-		{name: "has active reference", contract: mapperExecutionErrorContract{statementID: "FileMapper.HasActiveReference", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
-			_, err := NewFileMapper(executor).HasActiveReference(ctx, "", "")
-			return err
-		}}},
 		{name: "update owned file", contract: mapperExecutionErrorContract{statementID: "FileMapper.UpdateOwnedFile", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
 			return NewFileMapper(executor).UpdateOwnedFile(ctx, writeParams)
 		}}},
@@ -490,8 +477,9 @@ func TestFileMapperFileAndSkillMethodsPropagateExecutionErrors(t *testing.T) {
 		name     string
 		contract mapperExecutionErrorContract
 	}{
-		{name: "insert file", contract: mapperExecutionErrorContract{statementID: "FileMapper.InsertFile", kind: yourbatis.StatementInsert, call: func(executor yourbatis.Executor) error {
-			return NewFileMapper(executor).InsertFile(ctx, fileMapperRecordParams{})
+		{name: "insert file with storage limit", contract: mapperExecutionErrorContract{statementID: "FileMapper.InsertFileWithStorageLimit", kind: yourbatis.StatementInsert, call: func(executor yourbatis.Executor) error {
+			_, err := NewFileMapper(executor).InsertFileWithStorageLimit(ctx, fileMapperRecordParams{}, 0)
+			return err
 		}}},
 		{name: "get file", contract: mapperExecutionErrorContract{statementID: "FileMapper.GetFile", kind: yourbatis.StatementSelect, query: true, call: func(executor yourbatis.Executor) error {
 			_, err := NewFileMapper(executor).GetFile(ctx, "", "")
@@ -514,7 +502,8 @@ func TestFileMapperFileAndSkillMethodsPropagateExecutionErrors(t *testing.T) {
 			return err
 		}}},
 		{name: "soft delete", contract: mapperExecutionErrorContract{statementID: "FileMapper.SoftDeleteFile", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
-			return NewFileMapper(executor).SoftDeleteFile(ctx, "", "")
+			_, err := NewFileMapper(executor).SoftDeleteFile(ctx, "", "")
+			return err
 		}}},
 		{name: "retire skill files", contract: mapperExecutionErrorContract{statementID: "FileMapper.RetireSkillArchiveFiles", kind: yourbatis.StatementUpdate, call: func(executor yourbatis.Executor) error {
 			return NewFileMapper(executor).RetireSkillArchiveFiles(ctx, sessionSkillArchiveRetireParams{})
@@ -583,17 +572,6 @@ func TestFileMapperResultSemantics(t *testing.T) {
 		rows, err := NewFileMapper(executor).ListSessionFiles(context.Background(), fileMapperListParams{})
 		if err != nil || len(rows) != 0 {
 			t.Fatalf("ListSessionFiles = (%#v, %v), want empty list and nil error", rows, err)
-		}
-	})
-
-	t.Run("active reference scalar", func(t *testing.T) {
-		executor := newMapperTestExecutor(t, mapperTestResponse{
-			columns: []string{"active_reference"},
-			rows:    [][]driver.Value{{true}},
-		})
-		active, err := NewFileMapper(executor).HasActiveReference(context.Background(), "workspace-uuid", "file-uuid")
-		if err != nil || !active {
-			t.Fatalf("HasActiveReference = (%t, %v), want (true, nil)", active, err)
 		}
 	})
 

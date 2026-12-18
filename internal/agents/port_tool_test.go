@@ -21,7 +21,7 @@ func TestToolsWithoutPortToolNormalizeAsBefore(t *testing.T) {
 	for _, testCase := range []struct{ input, want string }{
 		{
 			`[{"type":"agent_toolset_20260401"}]`,
-			`[{"configs":[{"enabled":false,"name":"ask_user_question","permission_policy":{"type":"always_allow"},"type":"ask_user_question"}],"default_config":{"enabled":true,"permission_policy":{"type":"always_allow"}},"type":"agent_toolset_20260401"}]`,
+			`[{"configs":[],"default_config":{"enabled":true,"permission_policy":{"type":"always_allow"}},"type":"agent_toolset_20260401"}]`,
 		},
 		{
 			`[{"type":"agent_toolset_20260401","default_config":{"enabled":true,"permission_policy":{"type":"always_ask"}},"configs":[{"name":"bash","enabled":false},{"name":"ask_user_question","enabled":true}]}]`,
@@ -29,7 +29,7 @@ func TestToolsWithoutPortToolNormalizeAsBefore(t *testing.T) {
 		},
 		{
 			`[{"type":"agent_toolset_20260401","default_config":{"enabled":false},"configs":[{"name":"web_fetch","allowed_domains":["example.com"]}]}]`,
-			`[{"configs":[{"allowed_domains":["example.com"],"enabled":true,"name":"web_fetch","permission_policy":{"type":"always_allow"},"type":"web_fetch"},{"enabled":false,"name":"ask_user_question","permission_policy":{"type":"always_allow"},"type":"ask_user_question"}],"default_config":{"enabled":false,"permission_policy":{"type":"always_allow"}},"type":"agent_toolset_20260401"}]`,
+			`[{"configs":[{"allowed_domains":["example.com"],"enabled":true,"name":"web_fetch","permission_policy":{"type":"always_allow"},"type":"web_fetch"}],"default_config":{"enabled":false,"permission_policy":{"type":"always_allow"}},"type":"agent_toolset_20260401"}]`,
 		},
 	} {
 		normalized, err := normalizeTools(json.RawMessage(testCase.input), json.RawMessage(`[]`))

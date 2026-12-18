@@ -25,5 +25,5 @@ type environmentKeyUpsertParams struct {
 
 type EnvironmentKeyMapper interface {
 	Upsert(ctx context.Context, params environmentKeyUpsertParams) error
-	FindAndTouchByHash(ctx context.Context, keyHash string) (environmentKeyMapperRow, error)
+	FindByHash(ctx context.Context, keyHash string) (environmentKeyMapperRow, error)
 }

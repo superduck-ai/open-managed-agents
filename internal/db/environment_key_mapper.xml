@@ -27,29 +27,18 @@
             status = 'active'
     </insert>
 
-    <select id="FindAndTouchByHash" resultType="environmentKeyMapperRow">
-        WITH updated AS (
-            UPDATE environment_keys
-            SET last_used_at = NOW()
-            WHERE key_hash = #{keyHash,sensitive=true}
-            AND status = 'active'
-            RETURNING
-                uuid,
-                external_id,
-                organization_uuid,
-                workspace_uuid,
-                environment_uuid,
-                environment_external_id
-        )
+    <select id="FindByHash" resultType="environmentKeyMapperRow">
         SELECT
-            updated.uuid,
-            updated.external_id,
-            updated.organization_uuid,
-            updated.workspace_uuid,
+            environment_keys.uuid,
+            environment_keys.external_id,
+            environment_keys.organization_uuid,
+            environment_keys.workspace_uuid,
             workspaces.external_id AS workspace_external_id,
-            updated.environment_uuid,
-            updated.environment_external_id
-        FROM updated
-        JOIN workspaces ON workspaces.uuid = updated.workspace_uuid
+            environment_keys.environment_uuid,
+            environment_keys.environment_external_id
+        FROM environment_keys
+        JOIN workspaces ON workspaces.uuid = environment_keys.workspace_uuid
+        WHERE environment_keys.key_hash = #{keyHash,sensitive=true}
+        AND environment_keys.status = 'active'
     </select>
 </mapper>

@@ -25,6 +25,10 @@ type PublicEventSink interface {
 	PublishCodeSessionStreamEvent(ctx context.Context, route CodeSessionStreamRoute, workerEpoch int64, payload json.RawMessage) error
 }
 
+type PersistedEventPublisher interface {
+	PublishPersistedSessionEvents(ctx context.Context, workspaceUUID, sessionExternalID string, events []db.SessionEvent)
+}
+
 // SetPublicEventSink 在服务组装阶段注入事件接收端。
 // 必须在 Service 开始处理请求或 worker 事件前调用，运行期不得替换。
 func (s *Service) SetPublicEventSink(sink PublicEventSink) {

@@ -34,6 +34,12 @@ func (r *sandboxRenewals) record(sandboxID string, now time.Time, window time.Du
 	r.renewedAt[sandboxID] = now
 }
 
+func (r *sandboxRenewals) forget(sandboxID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.renewedAt, sandboxID)
+}
+
 func sandboxRenewalWindow(timeout time.Duration) time.Duration {
 	return timeout / 3
 }

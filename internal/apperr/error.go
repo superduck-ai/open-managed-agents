@@ -43,6 +43,15 @@ func New(kind Kind, publicMessage string, cause error) *Error {
 	}
 }
 
+func NewWithCode(kind Kind, code, publicMessage string, cause error) *Error {
+	return &Error{
+		Kind:          kind,
+		Code:          code,
+		PublicMessage: publicMessage,
+		cause:         cause,
+	}
+}
+
 func (e *Error) Error() string {
 	if e == nil {
 		return ""

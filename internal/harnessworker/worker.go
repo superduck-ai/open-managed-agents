@@ -24,6 +24,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
 	"github.com/superduck-ai/open-managed-agents/internal/harnesssupervisor"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
@@ -56,6 +57,7 @@ type Worker struct {
 	affinityWrites         *affinityWriteCache
 	affinityState          *affinityLifecycle
 	directModels           *messages.DirectExecutor
+	modelCapabilities      *modelcaps.Store
 	turnStarter            modelTurnStarter
 	directRuntime          harnessDirectRuntime
 	logger                 *slog.Logger
@@ -76,6 +78,7 @@ type Worker struct {
 	clock                  func() time.Time
 	agentSpans             *agentspans.Sink
 	spanPrimary            func(context.Context, string, string, string) string
+	statusEventPublisher   func(context.Context, string, string, []db.SessionEvent)
 	threadPrefixes         *threadPrefixCache
 }
 
@@ -322,6 +325,9 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 			return nil, w.handoffDelivery(ctx, message, ref, err)
 		}
 		return nil, w.redeliverDelivery(ctx, message, ref, retryDelay, err)
+	}
+	if len(claim.StatusEvents) > 0 && w.statusEventPublisher != nil {
+		w.statusEventPublisher(ctx, claim.Session.WorkspaceUUID, claim.Session.ExternalID, claim.StatusEvents)
 	}
 	if claim.Superseded {
 		return &claim.Task, nil

@@ -387,8 +387,8 @@
           AND (fallback_at IS NULL OR fallback_at &lt;= NOW())
     </update>
 
-    <select id="LockExpiredRunningTurns" resultType="harnessExpiredRunningRow">
-        SELECT t.session_uuid, t.thread_uuid, t.execution_input_uuid AS turn_uuid
+    <select id="ListExpiredRunningTurns" resultType="harnessExpiredRunningRow">
+        SELECT s.workspace_uuid, t.session_uuid, t.thread_uuid, t.execution_input_uuid AS turn_uuid
         FROM harness_thread_state t
         JOIN sessions s ON s.uuid = t.session_uuid
         WHERE (t.execution->>'state') = 'running'
@@ -397,7 +397,6 @@
           AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
         ORDER BY t.lease_expires_at ASC
         LIMIT #{limit}
-        FOR UPDATE OF t SKIP LOCKED
     </select>
 
     <update id="ScheduleTurnRecovery" result="rows">
@@ -692,6 +691,15 @@
           AND tc.uuid = #{toolUUID}
           AND s.organization_uuid = #{ref.OrganizationUUID}
           AND s.workspace_uuid = #{ref.WorkspaceUUID}
+    </select>
+    <select id="FindLatestSandboxToolExecutionBySessionExternalID" resultType="harnessToolExecutionRow" result="optional">
+        SELECT <include refid="toolExecutionColumns"/>
+        <include refid="toolExecutionFrom"/>
+        WHERE s.external_id = #{sessionExternalID}
+          AND tc.pool = 'sandbox'
+          <if test="callID != ''">AND tc.call_id = #{callID}</if>
+        ORDER BY tc.created_at DESC, tc.id DESC
+        LIMIT 1
     </select>
     <update id="StageBatchToolExecutions" result="rows">
         UPDATE harness_tool_calls tc

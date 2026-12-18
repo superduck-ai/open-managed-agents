@@ -445,4 +445,27 @@ func TestHarnessCancelledModelEndImmutableOnRecoveryPostgres(t *testing.T) {
 	if err := database.QueryRowContext(ctx, `SELECT COALESCE(settlement_event_id,'') FROM harness_llm_attempts WHERE uuid=$1`, attempt.UUID).Scan(&boundID); err != nil || boundID != wantRecoveredID {
 		t.Fatalf("settlement_event_id = %q, want %q, err=%v", boundID, wantRecoveredID, err)
 	}
+	var recoveredSeq int64
+	var internalOnly string
+	if err := database.QueryRowContext(ctx, `SELECT thread_seq, COALESCE(payload->>'_internal_usage_only','') FROM session_events WHERE workspace_uuid=$1 AND external_id=$2`, ref.WorkspaceUUID, wantRecoveredID).Scan(&recoveredSeq, &internalOnly); err != nil {
+		t.Fatalf("recovered event query err=%v", err)
+	}
+	if recoveredSeq != 0 || internalOnly != "true" {
+		t.Fatalf("recovered thread_seq=%d internal_only=%q, want 0 and true", recoveredSeq, internalOnly)
+	}
+	page, _, err := store.ListSessionEventsPage(ctx, ListSessionEventsPageParams{
+		WorkspaceUUID: ref.WorkspaceUUID, SessionExternalID: harnessControlSessionID, Limit: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range page {
+		if ev.ExternalID == wantRecoveredID {
+			t.Fatalf("internal conflict recovery event %q leaked to public ListSessionEventsPage", wantRecoveredID)
+		}
+	}
+	totals, err := store.SumSessionUsageTotals(ctx, ref.WorkspaceUUID, harnessControlSessionID)
+	if err != nil || totals.InputTokens != 384 || totals.OutputTokens != 167 {
+		t.Fatalf("totals = %+v, err=%v", totals, err)
+	}
 }

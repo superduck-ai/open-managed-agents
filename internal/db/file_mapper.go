@@ -10,7 +10,7 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper FileMapper -sql ./file_mapper.xml -out ./file_mapper.sqlmap.gen.go -dialect postgres
 
 type FileMapper interface {
-	InsertFile(ctx context.Context, params fileMapperRecordParams) error
+	InsertFileWithStorageLimit(ctx context.Context, params fileMapperRecordParams, workspaceStorageLimitBytes int64) (int64, error)
 	GetFile(ctx context.Context, workspaceUUID, fileExternalID string) (fileRecordRow, error)
 	GetFileByUUID(ctx context.Context, workspaceUUID, fileUUID string) (fileRecordRow, error)
 	GetFileByUUIDInOrganization(ctx context.Context, organizationUUID, fileUUID string) (fileRecordRow, error)
@@ -22,13 +22,12 @@ type FileMapper interface {
 	ListSessionFilesPage(ctx context.Context, params fileMapperListParams) ([]fileRecordRow, error)
 	ListFilesByExternalIDs(ctx context.Context, params fileMapperListParams) ([]fileRecordRow, error)
 	ListSessionFilesByExternalIDs(ctx context.Context, params fileMapperListParams) ([]fileRecordRow, error)
-	GetFileForDelete(ctx context.Context, workspaceUUID, fileUUID string) (fileRecordRow, error)
+	GetFileForDelete(ctx context.Context, workspaceUUID, fileExternalID string) (fileRecordRow, error)
 	GetFileForShare(ctx context.Context, workspaceUUID, fileExternalID string) (fileRecordRow, error)
 	GetSessionAttachmentFileByPath(ctx context.Context, workspaceUUID, sessionUUID, entryPath string) (fileRecordRow, error)
 	GetSessionAttachmentFile(ctx context.Context, workspaceUUID, sessionUUID, fileExternalID string) (fileRecordRow, error)
 	HasMountedSourceReference(ctx context.Context, workspaceUUID, resourceUUID string) (bool, error)
-	HasActiveReference(ctx context.Context, workspaceUUID, fileUUID string) (bool, error)
-	SoftDeleteFile(ctx context.Context, workspaceUUID, fileUUID string) error
+	SoftDeleteFile(ctx context.Context, workspaceUUID, fileUUID string) (int64, error)
 	UpdateOwnedFile(ctx context.Context, params sessionResourceFileWriteParams) error
 	RetireOwnedFile(ctx context.Context, params sessionResourceRetireParams) error
 	RetireOwnedFilesInSubtree(ctx context.Context, params sessionResourceSubtreeParams) error

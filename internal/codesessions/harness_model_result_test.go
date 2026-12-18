@@ -332,3 +332,54 @@ func TestHarnessModelStreamCommitsAndValidatesRequestHeader(t *testing.T) {
 		t.Fatal("expected invalid request header to fail validation")
 	}
 }
+
+func TestHarnessInStepCompactionEndModelRequestUsesThinkingPhase(t *testing.T) {
+	var capturedPhase db.HarnessModelPhase
+	var capturedCommit *db.HarnessModelCompletion
+	var capturedEvents []json.RawMessage
+	sink := &capturingHarnessPhaseSink{
+		onPublish: func(phase db.HarnessModelPhase, events []json.RawMessage, commit *db.HarnessModelCompletion) {
+			capturedPhase = phase
+			capturedEvents = events
+			capturedCommit = commit
+		},
+	}
+	service := &Service{sink: sink}
+	request := &ModelRequest{
+		StartID:                 "sevt_instep",
+		CodeSessionID:           "cse_test",
+		ThreadID:                "sthr_primary",
+		Model:                   "default/deepseek/deepseek-flash",
+		SuppressPublicOutput:    true,
+		harnessInStepCompaction: true,
+		harnessLease:            &db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}, Epoch: 1},
+	}
+	err := service.EndModelRequest(t.Context(), request, ModelRequestResult{
+		EndedAt:     time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC),
+		harnessNext: HarnessModelCompacted,
+		Messages:    []ModelRequestMessage{{ID: "m1", Type: "agent.message"}},
+		Usage:       ModelRequestUsage{InputTokens: new(int64(120)), OutputTokens: new(int64(45))},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capturedPhase != db.HarnessModelThinking {
+		t.Fatalf("captured phase = %v, want HarnessModelThinking", capturedPhase)
+	}
+	if capturedCommit != nil {
+		t.Fatalf("expected nil completion commit, got %+v", capturedCommit)
+	}
+	if len(capturedEvents) != 1 || !strings.Contains(string(capturedEvents[0]), `"span.model_request_end"`) || !strings.Contains(string(capturedEvents[0]), `"sevt_instep"`) {
+		t.Fatalf("unexpected events: %s", capturedEvents)
+	}
+}
+
+type capturingHarnessPhaseSink struct {
+	recordingWorkerStreamSink
+	onPublish func(db.HarnessModelPhase, []json.RawMessage, *db.HarnessModelCompletion)
+}
+
+func (s *capturingHarnessPhaseSink) PublishHarnessModelEvents(_ context.Context, _ db.CodeSession, _ db.HarnessTurnLease, phase db.HarnessModelPhase, events []json.RawMessage, commit *db.HarnessModelCompletion) error {
+	s.onPublish(phase, events, commit)
+	return nil
+}

@@ -497,3 +497,47 @@ func (e testPreStepExtension) Register(b *harness.ExtensionBuilder) error {
 	b.UsePreStep(e.name, e.priority, e.fn)
 	return nil
 }
+
+func TestImageOffloadEngineBoundsDecisionsWithLRU(t *testing.T) {
+	engine := imageoffload.NewEngine(imageoffload.EngineOptions{
+		MaxThreads: 2,
+	})
+	pipeline, err := harness.NewExtensionBuilder().Use(engine).Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	history := []harness.Message{
+		harness.UserMessage{Blocks: []harness.UserContentBlock{testImageBlock("img")}},
+	}
+	if _, err := pipeline.RunModelError(t.Context(), harness.ModelErrorRequest{
+		ThreadID: "t1",
+		History:  history,
+		Error:    &imageoffload.RequiredError{OffloadImages: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	engine.ReplaceRecorded("t2", []imageoffload.Decision{{
+		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
+	}})
+
+	projected := engine.ApplyRecorded("t1", history)
+	if !markedImageFlags(projected)[0] {
+		t.Fatal("expected t1 recorded decision to apply before eviction")
+	}
+
+	engine.ReplaceRecorded("t3", []imageoffload.Decision{{
+		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
+	}})
+
+	if got := engine.Decisions("t2"); got != nil {
+		t.Fatalf("expected least-recently-used t2 to be evicted, got %+v", got)
+	}
+	if got := engine.Decisions("t1"); len(got) != 1 {
+		t.Fatalf("expected promoted t1 to remain cached, got %+v", got)
+	}
+	if got := engine.Decisions("t3"); len(got) != 1 {
+		t.Fatalf("expected newly inserted t3 to remain cached, got %+v", got)
+	}
+}

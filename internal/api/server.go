@@ -81,6 +81,7 @@ type Server struct {
 	router               chi.Router
 	platformStore        platformsession.Store
 	platformAuth         *platformauth.EmailProvider
+	keyLastUsed          auth.KeyLastUsedStore
 	filestoreCredentials *filestoreapi.TokenCredentials
 	vaultSecrets         *secrets.Service
 	envOAuthProviders    *platformoauth.Resolver
@@ -237,12 +238,14 @@ func NewServer(deps ServerDeps) *Server {
 	agentChannels := channelService.AgentHandler()
 	workspaceChannels := channelService.WorkspaceHandler()
 	var oauthRefreshLease vaultsapi.OAuthRefreshLease
+	var keyLastUsed auth.KeyLastUsedStore
 	if deps.Redis != nil {
 		lease, err := vaultsapi.NewRedisOAuthRefreshLease(deps.Redis)
 		if err != nil {
 			panic("api: oauth refresh lease: " + err.Error())
 		}
 		oauthRefreshLease = lease
+		keyLastUsed = auth.NewRedisKeyLastUsedStore(deps.Redis)
 	}
 	envOAuthProviders := platformoauth.NewResolver(deps.DB, deps.VaultSecrets, componentLogger("env_oauth_providers"))
 	s := &Server{
@@ -257,6 +260,7 @@ func NewServer(deps ServerDeps) *Server {
 		logger:               componentLogger("api"),
 		platformStore:        platformStore,
 		platformAuth:         deps.PlatformAuth,
+		keyLastUsed:          keyLastUsed,
 		filestoreCredentials: deps.FilestoreCredentials,
 		vaultSecrets:         deps.VaultSecrets,
 		admin: adminapi.NewHandler(deps.Config, deps.DB, componentLogger("admin")).WithTelemetryDestinations(telemetrydestinations.NewHandler(
@@ -474,7 +478,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 			r.Use(platformCSRFMiddleware)
 			platformapi.RegisterConsoleOrganizationWorkspaceRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationAdminRequestRoutes(r, s.db)
-			platformapi.RegisterConsoleOrganizationAPIKeyRoutes(r, s.db, s.logger.With("component", "console_api_keys"))
+			platformapi.RegisterConsoleOrganizationAPIKeyRoutes(r, s.db, s.logger.With("component", "console_api_keys"), s.keyLastUsed)
 			platformapi.RegisterConsoleLLMProviderRoutes(r, s.db, s.vaultSecrets, s.cfg.LLMProviderPresetsFile, s.modelCapabilities)
 			platformapi.RegisterConsoleOrganizationMemberRoutes(r, s.db)
 			platformapi.RegisterConsoleOrganizationInviteRoutes(r, s.db, invitations.NewMailer(s.cfg.Auth, s.db, s.logger.With("component", "invitation_mail")))

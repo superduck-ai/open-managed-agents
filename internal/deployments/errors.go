@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
+	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
@@ -17,6 +18,13 @@ var (
 
 func invalidRequest(err error) error {
 	return apperr.New(apperr.InvalidArgument, err.Error(), err)
+}
+
+func budgetValidationError(err error) error {
+	if errors.Is(err, billing.ErrModelNotBudgetable) {
+		return apperr.NewWithCode(apperr.InvalidArgument, "model_not_budgetable", err.Error(), err)
+	}
+	return invalidRequest(err)
 }
 
 func internalError(message string, cause error) error {

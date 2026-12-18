@@ -134,6 +134,7 @@ type SessionResourceMemoryStore struct {
 
 type SessionEvent struct {
 	threadStatusMirror     bool
+	skipThreadSeq          bool
 	ledgerAttemptUUID      string
 	CrossPostedCopy        bool
 	TargetThreadUUID       string

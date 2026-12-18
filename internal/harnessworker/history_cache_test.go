@@ -207,7 +207,7 @@ func TestConversationCacheL1EvictionAndL2DiskHydrationWithCrashSelfHeal(t *testi
 	ctx := t.Context()
 	diskDir := t.TempDir()
 	cache := NewConversationCache(HistoryCacheOptions{
-		MemoryMaxBytes: 1000,
+		MemoryMaxBytes: 2400,
 		DiskDir:        diskDir,
 	})
 
@@ -220,6 +220,9 @@ func TestConversationCacheL1EvictionAndL2DiskHydrationWithCrashSelfHeal(t *testi
 	if _, err := cache.Load(ctx, storeA, sessionA, threadA, storeA.watermark()); err != nil {
 		t.Fatal(err)
 	}
+	if cache.Stats().MemoryEntries != 1 {
+		t.Fatalf("expected 1 L1 entry after loading sessionA, got %d", cache.Stats().MemoryEntries)
+	}
 
 	sessionB := uuid.NewString()
 	threadB := cloudharness.ThreadID(sessionB)
@@ -229,6 +232,9 @@ func TestConversationCacheL1EvictionAndL2DiskHydrationWithCrashSelfHeal(t *testi
 	}
 	if _, err := cache.Load(ctx, storeB, sessionB, threadB, storeB.watermark()); err != nil {
 		t.Fatal(err)
+	}
+	if cache.Stats().MemoryEntries != 1 {
+		t.Fatalf("expected sessionA evicted when loading sessionB, got %d L1 entries", cache.Stats().MemoryEntries)
 	}
 
 	storeA.resetCounters()

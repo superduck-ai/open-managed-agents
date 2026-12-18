@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log/slog"
 	"maps"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,7 +57,13 @@ func (s *Store) Lookup(source, model string) *billing.ModelPrice {
 	if s == nil {
 		return nil
 	}
-	p, ok := s.current.Load().indexes[source][model]
+	prices := s.current.Load().indexes[source]
+	p, ok := prices[model]
+	if !ok && source == "narrows" {
+		if _, bare, cut := strings.Cut(model, "/"); cut {
+			p, ok = prices[bare]
+		}
+	}
 	if !ok {
 		return nil
 	}

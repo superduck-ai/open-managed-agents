@@ -53,22 +53,23 @@ type CreateConsoleWorkspaceInput struct {
 }
 
 type ConsoleAPIKey struct {
-	ID                 string
-	OrgUUID            string
-	WorkspaceUUID      string
-	WorkspaceDisplayID string
-	Name               string
-	KeyPrefix          string
-	KeySuffix          string
-	Status             string
-	CreatedByUserUUID  *string
-	LastUsedAt         *time.Time
-	ExpiresAt          *time.Time
-	ArchivedAt         *time.Time
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
-	CreatedByName      string
-	CreatedByEmail     string
+	ID                  string
+	WorkspaceAPIKeyUUID string
+	OrgUUID             string
+	WorkspaceUUID       string
+	WorkspaceDisplayID  string
+	Name                string
+	KeyPrefix           string
+	KeySuffix           string
+	Status              string
+	CreatedByUserUUID   *string
+	LastUsedAt          *time.Time
+	ExpiresAt           *time.Time
+	ArchivedAt          *time.Time
+	CreatedAt           time.Time
+	UpdatedAt           time.Time
+	CreatedByName       string
+	CreatedByEmail      string
 }
 
 type CreateConsoleAPIKeyInput struct {

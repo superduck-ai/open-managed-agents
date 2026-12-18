@@ -222,7 +222,6 @@ func parseDiskRecord(codec persistence.MessageCodec, line []byte, expectedSeq in
 		Seq:     seq,
 		ID:      id,
 		TimeMs:  timeMs,
-		RawData: string(rawBytes),
 		Message: msg,
 	}, true
 }

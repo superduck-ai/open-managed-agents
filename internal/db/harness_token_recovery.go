@@ -120,18 +120,19 @@ func requireTokenWrite(n int64, err error) error {
 }
 
 type recoveredTokenPayload struct {
-	ID          string               `json:"id"`
-	Type        string               `json:"type"`
-	Model       string               `json:"model"`
-	StartID     string               `json:"model_request_start_id"`
-	RequestID   string               `json:"request_id"`
-	CreatedAt   time.Time            `json:"created_at"`
-	ProcessedAt time.Time            `json:"processed_at"`
-	Usage       billing.Usage        `json:"model_usage"`
-	Price       *billing.ModelPrice  `json:"_model_price,omitzero"`
-	Billing     map[string]string    `json:"billing,omitempty"`
-	IsError     bool                 `json:"is_error"`
-	Error       *recoveredTokenError `json:"error,omitzero"`
+	ID                string               `json:"id"`
+	Type              string               `json:"type"`
+	Model             string               `json:"model"`
+	StartID           string               `json:"model_request_start_id"`
+	RequestID         string               `json:"request_id"`
+	CreatedAt         time.Time            `json:"created_at"`
+	ProcessedAt       time.Time            `json:"processed_at"`
+	Usage             billing.Usage        `json:"model_usage"`
+	Price             *billing.ModelPrice  `json:"_model_price,omitzero"`
+	Billing           map[string]string    `json:"billing,omitempty"`
+	IsError           bool                 `json:"is_error"`
+	Error             *recoveredTokenError `json:"error,omitzero"`
+	InternalUsageOnly bool                 `json:"_internal_usage_only,omitzero"`
 }
 
 type recoveredTokenError struct {
@@ -143,7 +144,8 @@ func (row tokenRecoveryRow) payload() (recoveredTokenPayload, error) {
 	if start == "" {
 		start = maevents.StablePublicEventID(row.UUID, "usage")
 	}
-	p := recoveredTokenPayload{ID: start + "_end", StartID: start, RequestID: start, Model: row.Model, Type: "span.model_request_end", CreatedAt: row.Observed, ProcessedAt: row.Observed}
+	observed := row.Observed.UTC()
+	p := recoveredTokenPayload{ID: start + "_end", StartID: start, RequestID: start, Model: row.Model, Type: "span.model_request_end", CreatedAt: observed, ProcessedAt: observed}
 	if row.EventID != "" {
 		p.ID = row.EventID
 	}
@@ -175,18 +177,39 @@ func (row tokenRecoveryRow) payload() (recoveredTokenPayload, error) {
 	return p, nil
 }
 
+func latestRecoveredEventTime(ctx context.Context, tx yourbatis.Executor, s Session) (time.Time, error) {
+	latest, found, err := NewSessionEventMapper(tx).FindLatestProcessedAt(ctx, s.WorkspaceUUID, s.ExternalID)
+	if err != nil || !found || latest.ProcessedAt == nil {
+		return time.Time{}, err
+	}
+	return latest.ProcessedAt.UTC(), nil
+}
+
+func clampRecoveredProcessedAt(ctx context.Context, tx yourbatis.Executor, s Session, observed time.Time) (time.Time, error) {
+	at := observed.UTC()
+	latest, err := latestRecoveredEventTime(ctx, tx, s)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !latest.IsZero() && latest.After(at) {
+		return latest, nil
+	}
+	return at, nil
+}
+
 func settleTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, primary SessionThread, row tokenRecoveryRow) error {
 	p, err := row.payload()
 	if err != nil {
 		return err
 	}
 	if row.EventID == "" {
-		inserted, err := insertTokenEvidence(ctx, tx, s, primary, row, p)
+		inserted, err := insertTokenEvidence(ctx, tx, s, primary, row, p, false)
 		if err != nil || inserted {
 			return err
 		}
 		p.ID = maevents.StablePublicEventID(row.UUID, "usage") + "_end"
-		inserted, err = insertTokenEvidence(ctx, tx, s, primary, row, p)
+		p.InternalUsageOnly = true
+		inserted, err = insertTokenEvidence(ctx, tx, s, primary, row, p, true)
 		if err == nil && !inserted {
 			return ErrInvalidState
 		}
@@ -206,7 +229,7 @@ func settleTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, 
 	return requireTokenWrite(NewUsageRecordMapper(tx).BindEvent(ctx, s.WorkspaceUUID, s.UUID, row.UUID, p.ID, nil))
 }
 
-func insertTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, primary SessionThread, row tokenRecoveryRow, p recoveredTokenPayload) (bool, error) {
+func insertTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, primary SessionThread, row tokenRecoveryRow, p recoveredTokenPayload, internalOnly bool) (bool, error) {
 	owner := primary.ExternalID
 	if row.ThreadUUID != s.UUID && row.ThreadUUID != primary.UUID {
 		thread, err := NewSessionThreadMapper(tx).FindByUUID(ctx, s.OrganizationUUID, s.WorkspaceUUID, s.UUID, row.ThreadUUID)
@@ -215,11 +238,29 @@ func insertTokenEvidence(ctx context.Context, tx yourbatis.Executor, s Session, 
 		}
 		owner = thread.ExternalID
 	}
+	if !internalOnly {
+		clamped, err := clampRecoveredProcessedAt(ctx, tx, s, p.ProcessedAt)
+		if err != nil {
+			return false, err
+		}
+		p.ProcessedAt = clamped
+	}
 	raw, err := jsonv2.Marshal(p)
 	if err != nil {
 		return false, err
 	}
-	event := SessionEvent{UUID: uuid.NewString(), ExternalID: p.ID, EventType: p.Type, ThreadExternalID: &owner, Payload: raw, CreatedAt: p.CreatedAt, ProcessedAt: p.ProcessedAt, UsageIncrement: tokenIncrement(nil, p.Usage), ledgerAttemptUUID: row.UUID}
+	event := SessionEvent{
+		UUID:              uuid.NewString(),
+		ExternalID:        p.ID,
+		EventType:         p.Type,
+		ThreadExternalID:  &owner,
+		Payload:           raw,
+		CreatedAt:         p.CreatedAt,
+		ProcessedAt:       p.ProcessedAt,
+		UsageIncrement:    tokenIncrement(nil, p.Usage),
+		ledgerAttemptUUID: row.UUID,
+		skipThreadSeq:     internalOnly,
+	}
 	var checks eventThreadChecks
 	result, err := checks.insertSessionEventIfAbsentTx(ctx, tx, &s, primary, event, nil)
 	return result.Inserted, err

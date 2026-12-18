@@ -4,10 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math/big"
 	"regexp"
-	"strings"
 )
 
 type Rates struct {
@@ -117,7 +115,7 @@ func (c *Calculator) ValidateSnapshot(ctx context.Context, org, workspace string
 		return err
 	}
 	if missing := scoped.UnpricedSnapshotModels(snapshot); len(missing) > 0 {
-		return fmt.Errorf("budget requires models with a list price; no list price configured for: %s", strings.Join(missing, ", "))
+		return &UnpricedModelsError{Models: missing}
 	}
 	return nil
 }

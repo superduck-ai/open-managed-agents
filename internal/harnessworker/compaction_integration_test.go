@@ -18,6 +18,7 @@ import (
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 )
@@ -568,5 +569,70 @@ func TestWorkerCompactionConfigValidationAndOutputBudgetHelper(t *testing.T) {
 	p, err := pruner.New(pruner.Config{})
 	if err != nil || p.Config().ThresholdChars != pruner.DefaultThresholdChars {
 		t.Fatalf("default pruner = (%+v, %v)", p, err)
+	}
+}
+
+type inStepCompactionStarter struct {
+	*recordingTurnStarter
+	mu          sync.Mutex
+	inStepCalls int
+	inStepSess  *recordingTurnSession
+}
+
+func (s *inStepCompactionStarter) StartInStepCompaction(_ context.Context, claim db.HarnessTurnClaim, qualifiedModelID string) (modelTurnSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inStepCalls++
+	sess := &recordingTurnSession{
+		request: &codesessions.ModelRequest{
+			StartID:       "sevt_instep_compaction",
+			CodeSessionID: claim.CodeSession.ExternalID,
+			Model:         qualifiedModelID,
+		},
+	}
+	s.inStepSess = sess
+	return sess, nil
+}
+
+func TestSummarizeCompactionRegionOpensAndFinishesInStepModelSpan(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeTestMessagesSSE(w, "## Current State\nCompacted summary.")
+	}))
+	defer server.Close()
+
+	worker, baseStarter := newDirectTestWorker(server.URL)
+	starter := &inStepCompactionStarter{recordingTurnStarter: baseStarter}
+	worker.turnStarter = starter
+
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-instep", SessionUUID: "sess-instep"}},
+		CodeSession: db.CodeSession{ExternalID: "cs-instep", Model: "test"},
+	}
+	cfg := modelConfig{
+		id:              "test",
+		prompt:          "Work.",
+		maxOutputTokens: 8192,
+		contextWindow:   128_000,
+	}
+	stepCtx := withStepScope(t.Context(), stepScope{claim: claim, model: cfg})
+	res, err := worker.summarizeCompactionRegion(stepCtx, compactionbasic.SummarizationInput{
+		SystemPrompt: "Summarize.",
+		Messages:     []cloudharness.Message{cloudharness.UserMessage{Text: "hello"}},
+		MaxTokens:    512,
+		Provider:     "anthropic",
+		Model:        cfg.id,
+	})
+	if err != nil || !strings.Contains(res.Summary, "Compacted summary.") {
+		t.Fatalf("summarizeCompactionRegion = (%+v, %v)", res, err)
+	}
+	if starter.inStepCalls != 1 || starter.inStepSess == nil {
+		t.Fatalf("expected 1 StartInStepCompaction call, got %d", starter.inStepCalls)
+	}
+	frames := starter.inStepSess.snapshot()
+	if len(frames) != 1 || frames[0].Type != codesessions.HarnessModelFinish || frames[0].Result == nil || frames[0].Result.Next != codesessions.HarnessModelCompacted {
+		t.Fatalf("unexpected in-step compaction frames: %+v", frames)
+	}
+	if frames[0].Result.Facts.Usage.InputTokens == nil || *frames[0].Result.Facts.Usage.InputTokens != 10 {
+		t.Fatalf("unexpected in-step compaction usage: %+v", frames[0].Result.Facts.Usage)
 	}
 }

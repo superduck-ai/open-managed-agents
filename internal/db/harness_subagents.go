@@ -161,7 +161,7 @@ func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, se
 		SessionUUID:      session.UUID,
 		ThreadUUID:       child.UUID,
 	}
-	if err := NewHarnessTurnMapper(executor).Insert(ctx, harnessTurnInsertParams{
+	if err := insertHarnessTurnCheckedTx(ctx, NewHarnessTurnMapper(executor), harnessTurnInsertParams{
 		Ref:                childRef,
 		ParentTurnUUID:     &lease.Ref.UUID,
 		DelegationToolUUID: &tool.UUID,

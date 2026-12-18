@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
 )
 
@@ -296,16 +297,16 @@ func TestBatch1QueryPerformancePlansPostgres(t *testing.T) {
 			threadB1 = sessB
 		)
 		execClaimTest(t, ctx, database, `
-			INSERT INTO harness_turns (turn_uuid, session_uuid, thread_uuid, input_message, state, created_at)
-			SELECT gen_random_uuid(), s_id, s_id, '{}'::jsonb, 'claimed', now()
+			INSERT INTO harness_turns (turn_uuid, organization_uuid, session_uuid, thread_uuid, input_message, state, created_at)
+			SELECT gen_random_uuid(), gen_random_uuid(), s_id, s_id, '{}'::jsonb, 'claimed', now()
 			FROM (SELECT gen_random_uuid() AS s_id FROM generate_series(1, 10000)) rows
 		`)
 		execClaimTest(t, ctx, database, `
-			INSERT INTO harness_turns (turn_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid, input_message, state, created_at) VALUES
-				(gen_random_uuid(), $1::uuid, $3::uuid, NULL, NULL, '{}'::jsonb, 'claimed', now()),
-				(gen_random_uuid(), $1::uuid, $4::uuid, gen_random_uuid(), gen_random_uuid(), '{}'::jsonb, 'claimed', now()),
-				(gen_random_uuid(), $1::uuid, $4::uuid, gen_random_uuid(), gen_random_uuid(), '{}'::jsonb, 'claimed', now()),
-				(gen_random_uuid(), $2::uuid, $5::uuid, NULL, NULL, '{}'::jsonb, 'claimed', now())
+			INSERT INTO harness_turns (turn_uuid, organization_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid, input_message, state, created_at) VALUES
+				(gen_random_uuid(), gen_random_uuid(), $1::uuid, $3::uuid, NULL, NULL, '{}'::jsonb, 'claimed', now()),
+				(gen_random_uuid(), gen_random_uuid(), $1::uuid, $4::uuid, gen_random_uuid(), gen_random_uuid(), '{}'::jsonb, 'claimed', now()),
+				(gen_random_uuid(), gen_random_uuid(), $1::uuid, $4::uuid, gen_random_uuid(), gen_random_uuid(), '{}'::jsonb, 'claimed', now()),
+				(gen_random_uuid(), gen_random_uuid(), $2::uuid, $5::uuid, NULL, NULL, '{}'::jsonb, 'claimed', now())
 		`, sessA, sessB, threadA1, threadA2, threadB1)
 		execClaimTest(t, ctx, database, `VACUUM ANALYZE harness_turns`)
 
@@ -356,6 +357,41 @@ func TestBatch1QueryPerformancePlansPostgres(t *testing.T) {
 		}
 		if got := countTurns(sessB, threadB1); got != 1 {
 			t.Fatalf("DeleteBySession unexpectedly affected (sessB, threadB1): count=%d", got)
+		}
+	})
+
+	t.Run("HarnessTurnMapper CountQueuedForSession uses queue partial index", func(t *testing.T) {
+		const targetSess = "a9000000-0000-4000-8000-000000000001"
+		execClaimTest(t, ctx, database, `
+			INSERT INTO harness_turns (turn_uuid, organization_uuid, session_uuid, thread_uuid, input_message, state, created_at)
+			SELECT gen_random_uuid(), gen_random_uuid(), s_id, s_id, '{}'::jsonb, 'queued', now()
+			FROM (
+				SELECT CASE WHEN gs <= 8 THEN $1::uuid ELSE gen_random_uuid() END AS s_id
+				FROM generate_series(1, 10000) gs
+			) rows
+		`, targetSess)
+		execClaimTest(t, ctx, database, `VACUUM ANALYZE harness_turns`)
+
+		bound := buildHarnessTurnMapperCountQueuedForSession(yourbatis.DialectPostgres, targetSess, sessioncontract.HarnessMaxQueuedTurnsPerSession)
+		plan := explainAnalyzeJSONPlan(t, bound.SQL, bound.Values(), queryExplain)
+		seqScans, indexes, _, removed := collectQueryPlanSummary(plan)
+		if containsString(seqScans, "harness_turns") {
+			t.Fatalf("CountQueuedForSession unexpectedly seq-scanned harness_turns: %s", bound.SQL)
+		}
+		if !containsString(indexes, "harness_turns_queue_idx") {
+			t.Fatalf("expected harness_turns_queue_idx, got %v", indexes)
+		}
+		if removed > 10 {
+			t.Fatalf("expected zero/minimal filtered rows, got %.0f", removed)
+		}
+
+		store := yourbatis.NewDB(database, yourbatis.DialectPostgres)
+		got, err := NewHarnessTurnMapper(store).CountQueuedForSession(ctx, targetSess, sessioncontract.HarnessMaxQueuedTurnsPerSession)
+		if err != nil {
+			t.Fatalf("CountQueuedForSession() error = %v", err)
+		}
+		if got != sessioncontract.HarnessMaxQueuedTurnsPerSession {
+			t.Fatalf("CountQueuedForSession() = %d, want %d", got, sessioncontract.HarnessMaxQueuedTurnsPerSession)
 		}
 	})
 

@@ -1,0 +1,1612 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>我们如何用 Quint 形式化验证，提前揪出分布式 Agent 调度的隐蔽缺陷</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,500;0,6..72,600;1,6..72,400&family=Noto+Sans+SC:wght@400;500;600;700&family=Noto+Serif+SC:wght@500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <style>
+    :root {
+      --bg: #FAF8F4;
+      --surface: #FFFFFF;
+      --surface-subtle: #F3EFE7;
+      --ink: #15181C;
+      --ink-secondary: #4B5563;
+      --ink-muted: #5C6573;
+      --rule: #E5E1D8;
+      --rule-strong: #CFC9BC;
+      --cobalt: #1D4ED8;
+      --cobalt-soft: #EEF3FF;
+      --teal: #0F766E;
+      --teal-soft: #ECFDF8;
+      --amber: #B45309;
+      --amber-soft: #FEF7EC;
+      --crimson: #B91C1C;
+      --radius: 14px;
+      --measure: 62ch;
+      --font-serif: "Newsreader", "Noto Serif SC", "Songti SC", "Source Han Serif SC", Georgia, serif;
+      --font-sans: "IBM Plex Sans", "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--ink);
+      font-size: 16.5px;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      scrollbar-width: thin;
+      scrollbar-color: var(--rule-strong) var(--bg);
+    }
+
+    ::-webkit-scrollbar {
+      width: 9px;
+      height: 9px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: var(--bg);
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: var(--rule-strong);
+      border-radius: 999px;
+      border: 2px solid var(--bg);
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background: var(--ink-muted);
+    }
+
+    ::selection {
+      background: #DBEAFE;
+      color: #1E3A8A;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--cobalt);
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      line-height: 1.85;
+      color: var(--ink);
+      background: var(--bg);
+    }
+
+    .progress-track {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: transparent;
+      z-index: 40;
+      pointer-events: none;
+    }
+
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: var(--cobalt);
+      transition: width 80ms linear;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(250, 248, 244, 0.95);
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0.72rem 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 0.65rem;
+      text-decoration: none;
+      color: var(--ink);
+      font-weight: 600;
+      font-size: 0.9375rem;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+
+    .topbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+      flex-wrap: wrap;
+    }
+
+    .status-pill {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--cobalt);
+      background: var(--cobalt-soft);
+      border: 1px solid #BFDBFE;
+      padding: 0.22rem 0.65rem;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .print-btn {
+      appearance: none;
+      border: 1px solid var(--rule-strong);
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      padding: 0.32rem 0.8rem;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.4rem;
+      transition: border-color 140ms ease, background-color 140ms ease;
+    }
+
+    .print-btn:hover {
+      background: var(--surface-subtle);
+      border-color: var(--ink-muted);
+    }
+
+    .page-shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 1.5rem 5rem;
+    }
+
+    .hero {
+      padding: 3.4rem 0 2.65rem;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .hero h1 {
+      margin: 0 0 1.2rem;
+      font-family: var(--font-serif);
+      font-size: clamp(2rem, 3.5vw, 2.95rem);
+      line-height: 1.24;
+      letter-spacing: -0.02em;
+      font-weight: 600;
+      max-width: 24ch;
+      color: var(--ink);
+    }
+
+    .hero-lead {
+      margin: 0 0 2.25rem;
+      max-width: 60ch;
+      font-size: 1.08rem;
+      line-height: 1.82;
+      color: var(--ink-secondary);
+    }
+
+    .meta-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-top: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+      background: var(--surface);
+    }
+
+    .meta-cell {
+      padding: 1.2rem 1.35rem;
+      border-right: 1px solid var(--rule);
+    }
+
+    .meta-cell:last-child {
+      border-right: none;
+    }
+
+    .meta-value {
+      font-family: var(--font-mono);
+      font-size: clamp(1.3rem, 2.1vw, 1.8rem);
+      font-weight: 600;
+      line-height: 1.15;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+      margin-bottom: 0.4rem;
+    }
+
+    .meta-value.accent-cobalt {
+      color: var(--cobalt);
+    }
+
+    .meta-value.accent-teal {
+      color: var(--teal);
+    }
+
+    .meta-label {
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 0.2rem;
+    }
+
+    .meta-sub {
+      font-size: 0.8125rem;
+      line-height: 1.5;
+      color: var(--ink-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .layout-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 224px;
+      gap: 3.5rem;
+      align-items: start;
+      padding-top: 3rem;
+    }
+
+    .layout-grid > * {
+      min-width: 0;
+    }
+
+    .article {
+      min-width: 0;
+    }
+
+    .toc-rail {
+      position: sticky;
+      top: 4.5rem;
+      padding-top: 0.25rem;
+    }
+
+    .toc-title {
+      font-size: 0.75rem;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+      margin: 0 0 0.75rem;
+      padding-bottom: 0.5rem;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .toc-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    .toc-list a {
+      display: block;
+      padding: 0.4rem 0 0.4rem 0.75rem;
+      font-size: 0.84rem;
+      line-height: 1.45;
+      color: var(--ink-secondary);
+      text-decoration: none;
+      border-left: 1px solid var(--rule);
+      transition: color 140ms ease, border-color 140ms ease;
+    }
+
+    .toc-list a:hover {
+      color: var(--ink);
+      border-left-color: var(--ink-muted);
+    }
+
+    .toc-list a.active {
+      color: var(--cobalt);
+      font-weight: 600;
+      border-left-color: var(--cobalt);
+    }
+
+    .toc-meta {
+      margin-top: 1.25rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--rule);
+      font-size: 0.8rem;
+      line-height: 1.6;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    section {
+      margin-bottom: 4rem;
+      scroll-margin-top: 4.5rem;
+    }
+
+    h2 {
+      margin: 0 0 1.25rem;
+      font-family: var(--font-serif);
+      font-size: clamp(1.45rem, 2.3vw, 1.88rem);
+      line-height: 1.3;
+      letter-spacing: -0.02em;
+      font-weight: 600;
+      color: var(--ink);
+      padding-bottom: 0.6rem;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    h3 {
+      margin: 2.35rem 0 0.85rem;
+      font-family: var(--font-sans);
+      font-size: 1.15rem;
+      line-height: 1.42;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--ink);
+    }
+
+    p {
+      margin: 0 0 1.1rem;
+      max-width: var(--measure);
+      color: var(--ink);
+    }
+
+    a {
+      color: var(--cobalt);
+      text-decoration-thickness: 1px;
+      text-underline-offset: 3px;
+      overflow-wrap: anywhere;
+    }
+
+    a:hover {
+      color: #1E40AF;
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      background: var(--surface-subtle);
+      border: 1px solid var(--rule);
+      padding: 0.1rem 0.35rem;
+      border-radius: 5px;
+      color: var(--ink);
+      overflow-wrap: break-word;
+    }
+
+    .analogy-box {
+      margin: 1.35rem 0 1.75rem;
+      padding: 1.15rem 1.35rem;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 12px;
+      max-width: var(--measure);
+    }
+
+    .analogy-box p {
+      margin-bottom: 0.7rem;
+      color: var(--ink);
+    }
+
+    .analogy-box p:last-child {
+      margin-bottom: 0;
+      color: var(--ink-secondary);
+    }
+
+    .role-list {
+      margin: 1.25rem 0 0;
+      padding: 0;
+      list-style: none;
+      max-width: var(--measure);
+      border-top: 1px solid var(--rule);
+    }
+
+    .role-list li {
+      padding: 0.95rem 0;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .role-title {
+      font-weight: 600;
+      color: var(--ink);
+      margin-bottom: 0.2rem;
+    }
+
+    .role-desc {
+      color: var(--ink-secondary);
+      font-size: 0.95rem;
+      line-height: 1.72;
+    }
+
+    .scenario-block {
+      margin: 2rem 0 2.5rem;
+      padding: 1.35rem 1.5rem 1.4rem;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius);
+      max-width: 66ch;
+    }
+
+    .scenario-block h3 {
+      margin: 0 0 0.35rem;
+      font-family: var(--font-serif);
+      font-size: 1.28rem;
+      line-height: 1.35;
+      color: var(--ink);
+    }
+
+    .scenario-ref {
+      margin: 0 0 1.1rem;
+      font-size: 0.8125rem;
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+    }
+
+    .beat-list {
+      display: grid;
+      gap: 0.85rem;
+    }
+
+    .beat {
+      display: grid;
+      grid-template-columns: 112px minmax(0, 1fr);
+      gap: 0.9rem;
+      align-items: baseline;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--rule);
+    }
+
+    .beat-label {
+      font-size: 0.8125rem;
+      font-weight: 600;
+      color: var(--ink-secondary);
+    }
+
+    .beat-label.found {
+      color: var(--crimson);
+    }
+
+    .beat-label.landed {
+      color: var(--teal);
+    }
+
+    .beat-body {
+      font-size: 0.96rem;
+      line-height: 1.75;
+      color: var(--ink);
+    }
+
+    .figure-frame {
+      margin: 1.45rem 0 1.85rem;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius);
+      padding: 1.25rem 1.35rem 1.05rem;
+    }
+
+    .figure-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      flex-wrap: wrap;
+      margin-bottom: 0.9rem;
+    }
+
+    .figure-title {
+      font-size: 0.9375rem;
+      font-weight: 600;
+      color: var(--ink);
+      margin: 0;
+    }
+
+    .figure-caption {
+      margin: 0.8rem 0 0;
+      font-size: 0.825rem;
+      line-height: 1.6;
+      color: var(--ink-secondary);
+      max-width: none;
+    }
+
+    .diagram-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .segmented {
+      display: inline-flex;
+      background: var(--surface-subtle);
+      border: 1px solid var(--rule);
+      border-radius: 999px;
+      padding: 3px;
+      gap: 2px;
+      flex-wrap: wrap;
+    }
+
+    .segmented button {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-family: var(--font-sans);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      padding: 0.3rem 0.82rem;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background-color 150ms ease, color 150ms ease;
+    }
+
+    .segmented button[aria-pressed="true"] {
+      background: var(--surface);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(21, 24, 28, 0.08);
+    }
+
+    .comparison-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 0.85rem;
+    }
+
+    .metric-row {
+      padding: 0.85rem 1rem;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      background: #FCFBF8;
+    }
+
+    .metric-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 0.75rem;
+      margin-bottom: 0.5rem;
+      flex-wrap: wrap;
+    }
+
+    .metric-name {
+      font-size: 0.875rem;
+      font-weight: 600;
+      color: var(--ink);
+    }
+
+    .metric-delta {
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      color: var(--teal);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .bar-pair {
+      display: grid;
+      gap: 0.42rem;
+    }
+
+    .bar-line {
+      display: grid;
+      grid-template-columns: 60px minmax(0, 1fr) 114px;
+      align-items: center;
+      gap: 0.65rem;
+    }
+
+    .bar-tag {
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--ink-secondary);
+    }
+
+    .bar-track {
+      height: 11px;
+      background: var(--surface-subtle);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 320ms var(--ease-out);
+    }
+
+    .bar-fill.before {
+      background: var(--crimson);
+    }
+
+    .bar-fill.after {
+      background: var(--cobalt);
+    }
+
+    .bar-fill.good {
+      background: var(--teal);
+    }
+
+    .bar-val {
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      font-weight: 500;
+      text-align: right;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .spec-details {
+      margin: 1.5rem 0 1.85rem;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius);
+      padding: 0.95rem 1.25rem;
+    }
+
+    .spec-details summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.95rem;
+      color: var(--ink);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .spec-details summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .spec-details summary::after {
+      content: "展开示例 ▾";
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: var(--cobalt);
+    }
+
+    .spec-details[open] summary::after {
+      content: "收起 ▴";
+    }
+
+    .spec-details-body {
+      margin-top: 1rem;
+      padding-top: 1rem;
+      border-top: 1px solid var(--rule);
+    }
+
+    .spec-viewer {
+      margin-top: 0.9rem;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      background: #FCFBF8;
+      overflow: hidden;
+    }
+
+    .spec-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 0.75rem;
+      padding: 0.55rem 0.9rem;
+      border-bottom: 1px solid var(--rule);
+      background: var(--surface-subtle);
+      font-family: var(--font-mono);
+      font-size: 0.76rem;
+      color: var(--ink-secondary);
+      flex-wrap: wrap;
+    }
+
+    .spec-pre {
+      margin: 0;
+      padding: 0.95rem 1.05rem;
+      font-family: var(--font-mono);
+      font-size: 0.8125rem;
+      line-height: 1.62;
+      color: var(--ink);
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .table-wrap {
+      margin: 1.35rem 0 1.65rem;
+      padding: 0.65rem 0.9rem;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--radius);
+      overflow-x: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.875rem;
+      font-variant-numeric: tabular-nums;
+    }
+
+    thead th {
+      text-align: left;
+      padding: 0.72rem 0.9rem;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-size: 0.8125rem;
+      font-weight: 600;
+      border-bottom: 1.5px solid var(--rule-strong);
+      white-space: nowrap;
+    }
+
+    tbody td {
+      padding: 0.76rem 0.9rem;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: top;
+      color: var(--ink);
+    }
+
+    tbody tr:last-child td {
+      border-bottom: none;
+    }
+
+    .badge {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.15rem 0.5rem;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .badge-pass {
+      background: var(--teal-soft);
+      color: var(--teal);
+      border: 1px solid #99F6E4;
+    }
+
+    .cmd-list {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 0.65rem;
+      margin: 1.25rem 0 1.75rem;
+    }
+
+    .cmd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      min-width: 0;
+      max-width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 0.75rem 1rem;
+    }
+
+    .cmd-main {
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .cmd-code {
+      display: block;
+      max-width: 100%;
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      font-weight: 500;
+      color: var(--ink);
+      background: none;
+      border: none;
+      padding: 0;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    .cmd-desc {
+      display: block;
+      font-size: 0.8125rem;
+      color: var(--ink-secondary);
+      margin-top: 0.2rem;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      appearance: none;
+      border: 1px solid var(--rule-strong);
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 0.78rem;
+      font-weight: 500;
+      padding: 0.3rem 0.7rem;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+
+    .copy-btn:hover {
+      background: var(--surface-subtle);
+      border-color: var(--ink-muted);
+    }
+
+    .copy-btn.copied {
+      background: var(--teal-soft);
+      color: var(--teal);
+      border-color: #99F6E4;
+    }
+
+    ul.clean-list {
+      margin: 0 0 1.15rem;
+      padding-left: 1.3rem;
+      max-width: var(--measure);
+    }
+
+    ul.clean-list li {
+      margin-bottom: 0.65rem;
+      color: var(--ink);
+    }
+
+    .footer {
+      border-top: 1px solid var(--rule);
+      padding-top: 1.75rem;
+      margin-top: 2rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: 1rem;
+      font-size: 0.8125rem;
+      color: var(--ink-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    @media (max-width: 980px) {
+      .layout-grid {
+        grid-template-columns: 1fr;
+        gap: 2rem;
+      }
+
+      .toc-rail {
+        position: static;
+        order: -1;
+        background: var(--surface);
+        border: 1px solid var(--rule);
+        border-radius: var(--radius);
+        padding: 1rem 1.25rem;
+      }
+
+      .toc-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.4rem 1rem;
+      }
+
+      .toc-list a {
+        border-left: none;
+        padding: 0.2rem 0;
+      }
+
+      .meta-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .meta-cell:nth-child(2) {
+        border-right: none;
+      }
+
+      .meta-cell:nth-child(1),
+      .meta-cell:nth-child(2) {
+        border-bottom: 1px solid var(--rule);
+      }
+    }
+
+    @media (max-width: 600px) {
+      .page-shell {
+        padding: 0 1rem 3.5rem;
+      }
+
+      .topbar-inner {
+        padding: 0.6rem 1rem;
+      }
+
+      .brand {
+        white-space: nowrap;
+        font-size: 0.875rem;
+      }
+
+      .brand-tag,
+      .status-pill {
+        display: none;
+      }
+
+      .print-btn {
+        font-size: 0.75rem;
+        padding: 0.28rem 0.65rem;
+        white-space: nowrap;
+      }
+
+      .meta-strip {
+        grid-template-columns: 1fr;
+      }
+
+      .meta-cell {
+        border-right: none;
+        border-bottom: 1px solid var(--rule);
+      }
+
+      .meta-cell:last-child {
+        border-bottom: none;
+      }
+
+      .scenario-block {
+        padding: 1.1rem 1.1rem 1.15rem;
+      }
+
+      .beat {
+        grid-template-columns: 1fr;
+        gap: 0.25rem;
+      }
+
+      .bar-line {
+        grid-template-columns: 52px minmax(0, 1fr) 98px;
+        gap: 0.45rem;
+      }
+
+      .cmd-row {
+        flex-direction: column;
+        align-items: stretch;
+      }
+
+      .cmd-code {
+        white-space: normal;
+        overflow-wrap: anywhere;
+      }
+
+      .copy-btn {
+        align-self: flex-start;
+      }
+    }
+
+    @media print {
+      .progress-track,
+      .topbar,
+      .toc-rail,
+      .copy-btn,
+      .segmented {
+        display: none !important;
+      }
+
+      body {
+        background: #FFFFFF;
+      }
+
+      .page-shell {
+        max-width: none;
+        padding: 0;
+      }
+
+      .layout-grid {
+        grid-template-columns: 1fr;
+        padding-top: 1.5rem;
+      }
+
+      .scenario-block,
+      .figure-frame,
+      .table-wrap {
+        break-inside: avoid;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="progress-track" aria-hidden="true">
+    <div class="progress-bar" id="progressBar"></div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <span>Open Managed Agents</span>
+        <span class="brand-tag">Quint 形式化验证落地实践</span>
+      </a>
+      <div class="topbar-actions">
+        <span class="status-pill">52 模型 · 12/19 已闭环</span>
+        <button class="print-btn" type="button" onclick="window.print()" aria-label="打印或导出 PDF">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 5V1.5h8V5M4 11.5H2.25A1.25 1.25 0 0 1 1 10.25V6.75A1.25 1.25 0 0 1 2.25 5.5h11.5A1.25 1.25 0 0 1 15 6.75v3.5a1.25 1.25 0 0 1-1.25 1.25H12M4 9.5h8v5H4v-5Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+          </svg>
+          打印 / PDF
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top" class="page-shell">
+    <section class="hero" aria-labelledby="page-title">
+      <h1 id="page-title">用 Quint 形式化验证，提前揪出分布式 Agent 调度的隐蔽缺陷</h1>
+      <p class="hero-lead">
+        运行一个长周期 AI Agent，背后同时牵动数据库租约、消息队列、Redis 路由缓存与多台执行节点。最头疼的故障，往往只在“万分之一的倒霉时序”下才会出现——普通测试很难撞见，线上一旦发生却很难排查。本文用通俗、具体的场景说明：<strong>Quint 在我们系统里到底扮演了什么角色、发现了哪些真实 Bug，以及我们是如何把它变成每天都能自动跑的工程防线。</strong>
+      </p>
+
+      <div class="meta-strip" role="region" aria-label="关键落地成果">
+        <div class="meta-cell">
+          <div class="meta-value accent-cobalt">52 个</div>
+          <div class="meta-label">独立协议小模型</div>
+          <div class="meta-sub">每个模型只盯一件事<br />写清正常路径，也写反例错路</div>
+        </div>
+        <div class="meta-cell">
+          <div class="meta-value">65 万+</div>
+          <div class="meta-label">自动穷举状态空间</div>
+          <div class="meta-sub">把并发、重启、慢网络排遍<br />主动替我们撞出“最倒霉顺序”</div>
+        </div>
+        <div class="meta-cell">
+          <div class="meta-value accent-teal">20 组</div>
+          <div class="meta-label">真实代码注错校准</div>
+          <div class="meta-sub">故意把老 Bug 注回真代码<br />倒逼测试证明自己抓得住</div>
+        </div>
+        <div class="meta-cell">
+          <div class="meta-value">12.9×</div>
+          <div class="meta-label">用户交互排队提速</div>
+          <div class="meta-sub">模型推导出动态配额仲裁<br />等待 P99 4,879 → 377.6 ms</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="layout-grid">
+      <article class="article">
+        <section id="what-quint-does">
+          <h2>一、Quint 到底起了什么作用？</h2>
+          <div class="analogy-box">
+            <p>
+              如果把传统的单元测试比作<strong>“按照写好的几个剧本抽查演员”</strong>，那么 Quint 加上背后的模型检查器 TLC，就是一位<strong>不知疲倦的并发找茬专家</strong>。
+            </p>
+            <p>
+              我们只需要向 Quint 描述清楚两件事：<strong>系统有哪些合法动作</strong>（比如领任务、发直投、节点下线、过期接管），以及<strong>绝对不能打破的底线</strong>（例如“绝不能回复两次”或“排队的请求最终一定能跑起来”）。之后它会像下围棋一样，把所有可能的先后顺序穷举一遍——只要存在哪怕一条极偏门的交错路径会打破底线，立刻把完整作案步骤一步不差地打印出来。
+            </p>
+          </div>
+
+          <p>
+            在整个项目中，Quint 并不是写完贴在墙上的理论摆设，而是实打实承担了四项工作：
+          </p>
+
+          <ul class="role-list">
+            <li>
+              <div class="role-title">1. 在改生产代码之前，先替架构方案“排雷”</div>
+              <div class="role-desc">遇到设计两难（比如高优先级交互任务与低优先级恢复任务怎么分名额）时，先花半小时改模型验证哪种规则会饿死哪一边，不再靠写完几百行 Go 代码后上线碰运气。</div>
+            </li>
+            <li>
+              <div class="role-title">2. 主动撞出“压测极难复现的最倒霉时序”</div>
+              <div class="role-desc">很多并发 Bug 需要“A 刚读完缓存还没写回 + B 恰巧完成消息删改 + 另一台机器延迟写 Redis”同时对齐。人类写测例很难想到这一步，而穷举搜索会在几秒内把它抓出来。</div>
+            </li>
+            <li>
+              <div class="role-title">3. 算清运维参数的安全边界，告别拍脑袋</div>
+              <div class="role-desc">比如发布滚动重启时，隔多久停一台机器才不会把 30 秒长任务反复打断在半路？续租心跳慢多少秒会触碰 30 秒租约红线？Quint 直接给出清晰的数学边界。</div>
+            </li>
+            <li>
+              <div class="role-title">4. 当真实数据库与 Worker 代码的“照妖镜”</div>
+              <div class="role-desc">把模型跑出来的操作序列导出成轨迹文件，直接在真实的 PostgreSQL 17 和 Worker 进程上一步步重演核对，确认代码真的严格按协议办事。</div>
+            </li>
+          </ul>
+        </section>
+
+        <section id="concrete-scenarios">
+          <h2>二、落在具体场景里：Quint 发现了哪些问题？</h2>
+          <p>
+            下面五个都是我们在研发中实实在在碰到的场景。每一个都完整经历了“业务痛点 → Quint 揪出病根 → 生产修复与压测验证”。
+          </p>
+
+          <div class="scenario-block">
+            <h3>场景 1 · 用户打断重说后，AI 差点读到“已经删掉”的旧对话</h3>
+            <p class="scenario-ref">对应模型：historyCache · 验证规模：TLC 穷举 10,847 个状态</p>
+            <div class="beat-list">
+              <div class="beat">
+                <div class="beat-label">真实场景</div>
+                <div class="beat-body">为了加速，Worker 会在内存和本地磁盘缓存对话历史。当用户中途打断 Agent 并重新发送一条长度恰好相同的新消息，或者某台机器的后台预热正在读取旧磁盘文件时，缓存里可能还留着作废消息。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label found">Quint 发现</div>
+                <div class="beat-body">起初缓存只靠“消息条数/序号”判断是否过期。Quint 的两个反例一口气戳穿了两个漏洞：一是删掉 1 条再插入 1 条等长消息，序号不变会导致直接误命中旧缓存；二是后台预热读完旧缓存后，写盘前一瞬间如果另一台机器刚刚重建了新历史，延迟写回会把已删除的旧消息拼在新历史尾巴上。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label landed">如何落地</div>
+                <div class="beat-body">数据库为每次删除或原位修改严格递增一个<strong>历史代次（HistoryEpoch）</strong>，内存、磁盘缓存和延迟预热写回必须核对代次与前缀一致。方案在真实 PostgreSQL 17 集成测试中 6 项全部通过。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h3>场景 2 · 用户点击“批准继续”后，为什么白白卡住近 5 秒？</h3>
+            <p class="scenario-ref">对应模型：resumeFairness · 验证规模：TLC 穷举 6,694 生成 / 1,202 不同状态</p>
+            <div class="beat-list">
+              <div class="beat">
+                <div class="beat-label">真实场景</div>
+                <div class="beat-body">高并发压测中，Worker 既要处理 250 毫秒就能完成的用户交互续跑（如批准工具、继续回答），也要处理机器崩溃留下的 5 秒、30 秒长耗时恢复任务。我们惊讶地发现：新对话响应快如闪电（0.68 毫秒），可用户交互续跑的 P99 排队却长达 <strong>4.88 秒</strong>。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label found">Quint 发现</div>
+                <div class="beat-body">我们用模型验证队列调度时，两条反例清楚画出了死胡同：所有恢复共用一条先来先服务（FIFO）队列时，交互请求一定被 30 秒慢任务堵死；而如果无上限让交互请求插队，后台恢复任务在流量高峰期就会永久饿死。只有“双通道隔离 + 交互热窗口内限制恢复并发 + 连续放行后必给恢复留保底名额 + 空闲 100 毫秒自动放满”才能两边兼顾。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label landed">如何落地</div>
+                <div class="beat-body">按模型在队列上拆分交互与后台两条独立消费者并上线动态配额仲裁器（同步修掉直投确认后未延迟兜底引起的重复投递，以及数据库巡检只扫前 64 条造成的队头阻塞）。下文实测显示短交互 P99 直接降到 <strong>377.6 毫秒</strong>。</div>
+              </div>
+            </div>
+
+            <div class="figure-frame" id="fairness-widget" style="margin: 1.25rem 0 0;">
+              <div class="figure-header">
+                <p class="figure-title">实测效果 · 4 台 Worker × 64 槽（520 会话混合压测）</p>
+                <div class="segmented" role="group" aria-label="切换压测场景">
+                  <button type="button" data-mode="steady" aria-pressed="true">稳态 60 秒</button>
+                  <button type="button" data-mode="roll" aria-pressed="false">滚动重启 60 秒</button>
+                </div>
+              </div>
+              <div class="comparison-grid">
+                <div class="metric-row">
+                  <div class="metric-head">
+                    <span class="metric-name">用户短交互排队等待时间 P99（越低越快）</span>
+                    <span class="metric-delta" id="deltaLatency">降低 92.3% · 快了 12.9 倍</span>
+                  </div>
+                  <div class="bar-pair">
+                    <div class="bar-line">
+                      <span class="bar-tag">修复前</span>
+                      <div class="bar-track"><div class="bar-fill before" id="barLatBefore" style="width: 100%"></div></div>
+                      <span class="bar-val" id="valLatBefore">4,879.04 ms</span>
+                    </div>
+                    <div class="bar-line">
+                      <span class="bar-tag">修复后</span>
+                      <div class="bar-track"><div class="bar-fill after" id="barLatAfter" style="width: 7.74%"></div></div>
+                      <span class="bar-val" id="valLatAfter">377.63 ms</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="metric-row">
+                  <div class="metric-head">
+                    <span class="metric-name">60 秒完成任务总量（越高越好）</span>
+                    <span class="metric-delta" id="deltaThroughput">提升约 3.0 倍 · 直投命中 7,733 次</span>
+                  </div>
+                  <div class="bar-pair">
+                    <div class="bar-line">
+                      <span class="bar-tag">修复前</span>
+                      <div class="bar-track"><div class="bar-fill before" id="barThruBefore" style="width: 33.86%"></div></div>
+                      <span class="bar-val" id="valThruBefore">14,764</span>
+                    </div>
+                    <div class="bar-line">
+                      <span class="bar-tag">修复后</span>
+                      <div class="bar-track"><div class="bar-fill good" id="barThruAfter" style="width: 100%"></div></div>
+                      <span class="bar-val" id="valThruAfter">43,605</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <figcaption class="figure-caption">
+                与此同时，20% 新对话保底名额（排队约 1 毫秒）与 5s/30s 后台恢复（稳态 150 次 / 滚动 114 次）均未出现任何饥饿。
+              </figcaption>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h3>场景 3 · 集群缩容时，即将下线的老机器把 Redis 路由“写回了自己”</h3>
+            <p class="scenario-ref">对应模型：affinityMigration · 验证规模：TLC 穷举 654,291 生成 / 160,247 不同状态</p>
+            <div class="beat-list">
+              <div class="beat">
+                <div class="beat-label">真实场景</div>
+                <div class="beat-body">为了复用本地缓存，系统会在 Redis 里记录“哪个会话优先派发给哪台 Worker”。当业务波峰过去、集群从 9 台缩容回 3 台时，正在下线的 Worker A 需要平滑迁移手里的会话到新机器 Worker B。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label found">Quint 发现</div>
+                <div class="beat-body">在模型里关掉“下线前冻结并取消后台写”这一保护时，TLC 立刻抓出了一条竞态路径：Worker A 在排空停机前异步发出的写 Redis 请求因为网络稍微慢了半拍，刚好赶在 Worker B 更新完 Redis 之后落地，结果把路由指针又覆盖回了已下线的 Worker A。后续请求一旦直投过去就会撞上无响应者。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label landed">如何落地</div>
+                <div class="beat-body">给 Worker 增加协同排空生命周期拦截与 4,096 条缓存上界，停机瞬间抑制并取消所有在途 Redis 写入（同步顺藤摸瓜解除了 JetStream 默认 1,000 条全局在途上限的扩容死锁）。在真实全栈 <strong>3 → 9 → 3 扩缩容</strong>压测中（120 个会话、并发优雅停 5 台 + 强杀 1 台），最终 Redis 目录 <strong>100%（120/120）收敛回在线节点</strong>，温前缀缓存命中 1,142/1,142。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h3>场景 4 · Worker 进程突然崩溃，想立刻抢救任务怎么防止“误伤正常任务”？</h3>
+            <p class="scenario-ref">对应模型：confirmedExit &amp; workerSupervisor · 验证规模：TLC 穷举 500 + 17,838 个状态</p>
+            <div class="beat-list">
+              <div class="beat">
+                <div class="beat-label">真实场景</div>
+                <div class="beat-body">Worker 的默认数据库租约是 30 秒。如果某个进程突然被系统强杀，等满 30 秒再重跑太慢了；于是引入父进程监控机制，希望一确认子进程挂了就提前退回并重派任务。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label found">Quint 发现</div>
+                <div class="beat-body">在分别关闭四项校验开关后，模型陆续复现了 4 个致命误判：仅仅心跳断开或进程暂停不能当成死亡（老任务恢复后会双倍提交）；只按操作系统 PID 识别会撞上新进程复用旧 PID；同一进程内同时登记多条租约不能互相覆盖，也不能拿着 A 进程的死亡凭证去撤销 B 进程还在跑的任务；一旦模型已经发出真实调用，就绝对不能把当前尝试当作“没开始过”退还额度。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label landed">如何落地</div>
+                <div class="beat-body">提前回收必须同时满足“确认子进程真实退出 + 进程管道身份一致 + 匹配对应租约代次 + 尚未发起模型调用”四道门锁。所有条件均已通过多进程 <code>SIGKILL</code> / <code>SIGTERM</code> 对照回归验证。</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="scenario-block">
+            <h3>场景 5 · 连续滚动发布新版本时，长任务为什么会在半路“反复被打断”？</h3>
+            <p class="scenario-ref">对应模型：rollingDuration &amp; workerFairness · 验证规模：固定场景 + 活性穷举</p>
+            <div class="beat-list">
+              <div class="beat">
+                <div class="beat-label">真实场景</div>
+                <div class="beat-body">发布系统每间隔十几秒优雅停掉一台旧 Worker 换新版本，此时手上超过 10 秒排空期限的长任务需要中断交接给下一台机器重跑。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label found">Quint 发现</div>
+                <div class="beat-body">一方面，模型用最朴素的加减法就证明了运维安全线：一旦连续换机的间隔短于“长任务运行时间 + 新节点接手耗时”，就会出现长任务每次快跑完就被下一台关机打断的死循环；另一方面，等待槽位期间如果因为处理心跳续期短暂丢掉排队名次，还会被后来的高频请求不断插队饿死。此外压测还伴随暴露“排空取消被误算作真实模型故障、连断 3 次永久失败”的缺陷。</div>
+              </div>
+              <div class="beat">
+                <div class="beat-label landed">如何落地</div>
+                <div class="beat-body">引入独立排空超时原因，做到“优雅排空不扣减 3 次真实失败额度”（验证连续 4 次滚停后第 5 次顺利提交）；同时严格依据模型时间边界设计自动化滚动压测门禁，确保正常滚动零重复中断。</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="how-we-landed">
+          <h2>三、我们是怎么一步步把 Quint 落进日常研发的？</h2>
+          <p>
+            很多团队尝试形式化验证半途而废，往往不是写不出第一版模型，而是模型跟很快迭代的业务代码越走越远，最后变成了无人维护的旧文档。我们用一条四步工程链路，把“写模型”真正接到了每天的 Go 测试与 CI 流水线上：
+          </p>
+
+          <figure class="figure-frame">
+            <div class="figure-header">
+              <p class="figure-title">图 1 · Quint 从数学规约到日常 CI 的四步落地链路</p>
+            </div>
+            <svg class="diagram-svg" viewBox="0 0 920 176" role="img" aria-label="Quint 四步工程落地链路">
+              <rect x="6" y="18" width="212" height="138" rx="10" fill="#FCFBF8" stroke="#CFC9BC" stroke-width="1.25"/>
+              <text x="22" y="45" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="13.5" font-weight="700" fill="#15181C">1. 拆成小模型 + 写反例</text>
+              <text x="22" y="68" font-family="JetBrains Mono, monospace" font-size="11.5" fill="#1D4ED8">52 个独立 .qnt 微模型</text>
+              <text x="22" y="94" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#4B5563">不画大而全，每个聚焦一件事</text>
+              <text x="22" y="114" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#4B5563">故意关掉保护并断言必报错</text>
+              <text x="22" y="134" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#B45309">先证明“尺子本身是准的”</text>
+
+              <line x1="218" y1="87" x2="236" y2="87" stroke="#1D4ED8" stroke-width="1.75"/>
+              <polygon points="236,82 244,87 236,92" fill="#1D4ED8"/>
+
+              <rect x="244" y="18" width="212" height="138" rx="10" fill="#EEF3FF" stroke="#BFDBFE" stroke-width="1.25"/>
+              <text x="260" y="45" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="13.5" font-weight="700" fill="#15181C">2. TLC 全自动穷举</text>
+              <text x="260" y="68" font-family="JetBrains Mono, monospace" font-size="11.5" fill="#1D4ED8">Check.tla + Check.cfg</text>
+              <text x="260" y="94" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#1E40AF">把全部并发交错跑个底朝天</text>
+              <text x="260" y="114" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#1E40AF">单模型最多检验 65 万+ 状态</text>
+              <text x="260" y="134" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#0F766E">无死锁 + 不饥饿双重过关</text>
+
+              <line x1="456" y1="87" x2="474" y2="87" stroke="#1D4ED8" stroke-width="1.75"/>
+              <polygon points="474,82 482,87 474,92" fill="#1D4ED8"/>
+
+              <rect x="482" y="18" width="212" height="138" rx="10" fill="#FEF7EC" stroke="#FDE68A" stroke-width="1.25"/>
+              <text x="498" y="45" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="13.5" font-weight="700" fill="#15181C">3. 真库重放与注错校准</text>
+              <text x="498" y="68" font-family="JetBrains Mono, monospace" font-size="11.5" fill="#B45309">25+ 轨迹 · 20 组反向注错</text>
+              <text x="498" y="94" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#92400E">把模型轨迹打到真 PG 17 重演</text>
+              <text x="498" y="114" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#92400E">故意注回 20 个老 Bug 做校验</text>
+              <text x="498" y="134" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#92400E">测试必须在指定那一步抓到错</text>
+
+              <line x1="694" y1="87" x2="712" y2="87" stroke="#0F766E" stroke-width="1.75"/>
+              <polygon points="712,82 720,87 712,92" fill="#0F766E"/>
+
+              <rect x="720" y="18" width="194" height="138" rx="10" fill="#ECFDF8" stroke="#99F6E4" stroke-width="1.25"/>
+              <text x="736" y="45" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="13.5" font-weight="700" fill="#15181C">4. 搬进 Go 单测与 CI</text>
+              <text x="736" y="68" font-family="JetBrains Mono, monospace" font-size="11.5" fill="#0F766E">just model-regressions</text>
+              <text x="736" y="94" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#0F766E">8 组关键反例转写为 Go 单测</text>
+              <text x="736" y="114" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#0F766E">4 秒跑完，每次 PR 自动守护</text>
+              <text x="736" y="134" font-family="IBM Plex Sans, Noto Sans SC, sans-serif" font-size="12" fill="#0F766E">联动 64 槽压测基线门禁</text>
+            </svg>
+            <figcaption class="figure-caption">
+              核心心法：小步建模防爆炸、反向注错防“假绿灯”、Go 单测固化防日常退化。
+            </figcaption>
+          </figure>
+
+          <ul class="role-list">
+            <li>
+              <div class="role-title">为什么一定要拆成 52 个“小模型”？</div>
+              <div class="role-desc">把工具执行、审批、预算计费、历史压缩、排队仲裁、扩缩容迁移各自独立成一个小文件，单个模型只有几百行、在几秒到几十秒内就能穷举完。全员共享同一个检查模板，改规则的心理门槛极低。</div>
+            </li>
+            <li>
+              <div class="role-title">为什么要做“20 组反向注错校准”？</div>
+              <div class="role-desc">测试最怕自欺欺人——代码本来写错了，测试断言太宽照样绿灯通过。我们专门维护了 20 个真实的“错误补丁”（比如漏退重试次数、漏唤醒父任务、用错时间判断租约锁等待），编译测试前临时注进代码，<strong>强制要求测试必须在对应的精确步骤报错失败</strong>，否则校准不通过。</div>
+            </li>
+            <li>
+              <div class="role-title">为什么要把关键反例重新写回 Go 单元测试？</div>
+              <div class="role-desc">全量穷举与真数据库重放依赖较多、耗时较长，不适合每次改两行代码都等一遍。我们把最有代表性的 8 组 Quint 反例用 Go 的竞态检测与虚拟时钟写成零依赖单元测试，每次运行 <code>go test</code> 仅需 <strong>4 秒</strong>就能在 CI 里守住底线。</div>
+            </li>
+          </ul>
+
+          <details class="spec-details">
+            <summary>好奇 Quint 模型长什么样？点此查看仓库里的 3 段真实代码示例</summary>
+            <div class="spec-details-body">
+              <div class="segmented" role="group" aria-label="切换规约片段">
+                <button type="button" data-spec="check" aria-pressed="true">7 行检查模板</button>
+                <button type="button" data-spec="affinity" aria-pressed="false">缩容写覆盖反例</button>
+                <button type="button" data-spec="fairness" aria-pressed="false">调度两难反例</button>
+              </div>
+              <div class="spec-viewer">
+                <div class="spec-bar">
+                  <span id="specFile">specs/cloud-harness/Check.tla + Check.cfg</span>
+                  <span id="specNote">所有 52 个模型共用同一套底线校验：安全不变量 + 弱公平推进</span>
+                </div>
+                <pre class="spec-pre" id="specCode">---------------- MODULE Check ----------------
+EXTENDS harness
+Spec == init /\ [][step]_s /\ WF_s(step)
+===============================================
+
+SPECIFICATION Spec
+INVARIANT safe
+PROPERTY progress</pre>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <section id="rest-and-boundaries">
+          <h2>四、配套全栈验收、门禁命令与坦诚边界</h2>
+          <p>
+            除了形式化建模之外，团队也完成了极端依赖故障下的真实全栈恢复验证，并把临时压测脚本升级为了仓库自带的工程门禁：
+          </p>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>配套工程资产</th>
+                  <th>解决的实际问题与验证数据</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>全栈故障注入（<code>harness-bench</code>）</strong></td>
+                  <td>覆盖默认 10 秒排空（9 ms Global / 2.3–2.7 s Sticky 接管）、Redis 离线冷启动（0.61 s 就绪、100/100 目录重建）及 PG + NATS + Redis 三依赖同时离线恢复（840/840 唯一提交）。</td>
+                  <td><span class="badge badge-pass">P0 · P1 通过</span></td>
+                </tr>
+                <tr>
+                  <td><strong>纯 Go 压测工具（<code>cmd/harness-load</code>）</strong></td>
+                  <td>取代原先零散的 overlay 与 Node 胶水脚本，支持零依赖本地模式及真实 Docker Redis 8（对照吞吐 1,599/s、P99 3.16 ms），内置容量越界与排队分位数扫描检查。</td>
+                  <td><span class="badge badge-pass">P3 已固化</span></td>
+                </tr>
+                <tr>
+                  <td><strong>日常与全仓库防线</strong></td>
+                  <td><code>just schedule-gate</code>（1 分 20 秒完成反例回归 + 千级在途/256 扩缩容单测 + 稳态/滚动基线校验）；全仓单测、零死代码、复杂度、重复代码与大文件门禁全绿。</td>
+                  <td><span class="badge badge-pass">全绿</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>研发日常一键复现入口</h3>
+          <div class="cmd-list" role="region" aria-label="核心验证命令">
+            <div class="cmd-row">
+              <div class="cmd-main">
+                <code class="cmd-code">just model-regressions</code>
+                <span class="cmd-desc">日常必跑（约 4 秒）：验证搬进 Go 单测的 8 组关键 Quint 反例</span>
+              </div>
+              <button class="copy-btn" type="button" data-copy="just model-regressions">复制</button>
+            </div>
+            <div class="cmd-row">
+              <div class="cmd-main">
+                <code class="cmd-code">just model-verify-routing</code>
+                <span class="cmd-desc">全量穷举 17 个调度、排空、配额与扩缩容亲和迁移模型</span>
+              </div>
+              <button class="copy-btn" type="button" data-copy="just model-verify-routing">复制</button>
+            </div>
+            <div class="cmd-row">
+              <div class="cmd-main">
+                <code class="cmd-code">just model-traces-calibrate</code>
+                <span class="cmd-desc">对真实隔离 PG 17 执行轨迹重放，并运行 20 组错误注错逆向校准</span>
+              </div>
+              <button class="copy-btn" type="button" data-copy="just model-traces-calibrate">复制</button>
+            </div>
+            <div class="cmd-row">
+              <div class="cmd-main">
+                <code class="cmd-code">just schedule-gate</code>
+                <span class="cmd-desc">串联反例回归、高并发扩缩容单测与稳态/滚动压测基线门禁</span>
+              </div>
+              <button class="copy-btn" type="button" data-copy="just schedule-gate">复制</button>
+            </div>
+          </div>
+
+          <h3>坦诚的边界说明</h3>
+          <p>
+            形式化验证威力很大，但它不是银弹。目前整套验证依然保持三条清晰的能力边界：
+          </p>
+          <ul class="clean-list">
+            <li><strong>有界校验不等同于无限生产规模</strong>：TLC 检查的是有限会话、有限节点和有限重启次数内的状态组合，不能直接替代跨机房物理丢包与多日持续长稳观察；目前测试中的大模型回复均由本地 HTTP 服务模拟，未接入真实第三方供应商故障与计费场景。</li>
+            <li><strong>同通道内部长耗时仍无法提前预测</strong>：调度器能精准区分“交互续跑”和“崩溃恢复”，但模型发起推理前不知道这一次究竟跑 250 毫秒还是 30 秒；若交互通道本身被同时发来的慢推理占满全部配额，同通道内仍需等待释放或靠横向扩容缓解。</li>
+            <li><strong>7 项 P2 性能议题按计划暂缓</strong>：包含启动记账长尾、数据库行锁持有时间、高直投命中下 GC、固定预留闲置优化、多机持续满载压测，以及新沉淀的“同子通道长耗时并发水位联动扩容”与“多租户/热点会话公平配额隔离（V3.70）”。</li>
+          </ul>
+        </section>
+
+        <footer class="footer">
+          <span>Open Managed Agents · Quint 形式化验证工程落地总结 · 2026-12-18</span>
+          <span>技术细节索引：<a href="file:///Users/arthur/.codex/worktrees/18c9/open-managed-agents/docs/design/be/cloud-harness-protocol-model.md">协议模型说明</a> · <a href="file:///Users/arthur/.codex/worktrees/18c9/open-managed-agents/docs/design/be/cloud-harness-trace-conformance.md">轨迹一致性文档</a></span>
+        </footer>
+      </article>
+
+      <aside class="toc-rail" aria-label="页面目录">
+        <p class="toc-title">阅读导航</p>
+        <ul class="toc-list">
+          <li><a href="#what-quint-does">一、Quint 起什么作用</a></li>
+          <li><a href="#concrete-scenarios">二、五个真实排雷场景</a></li>
+          <li><a href="#how-we-landed">三、四步工程落地链路</a></li>
+          <li><a href="#rest-and-boundaries">四、配套门禁与边界</a></li>
+        </ul>
+        <div class="toc-meta">
+          核心验证数字：<br />
+          52 个协议微模型<br />
+          654,291 最大穷举态<br />
+          20 组注错反向校准<br />
+          12.9× 排队 P99 降幅
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      const specs = {
+        check: {
+          file: "specs/cloud-harness/Check.tla + Check.cfg",
+          note: "所有 52 个模型共用同一套底线校验：安全不变量 + 弱公平推进",
+          code: `---------------- MODULE Check ----------------
+EXTENDS harness
+Spec == init /\\ [][step]_s /\\ WF_s(step)
+===============================================
+
+SPECIFICATION Spec
+INVARIANT safe
+PROPERTY progress`
+        },
+        affinity: {
+          file: "specs/cloud-harness/affinityMigrationScenarios.qnt",
+          note: "故意关闭排空写入拦截 (false)，负向测试立即捕获状态污染 not(safe)",
+          code: `  run drainingWriteMutantClobbersMigrationTest =
+    start(1, 1, 0, 0, 0)
+      .then(globalClaim(1))
+      .then(beginDrain(1, false))
+      .then(commitTurn)
+      .then(globalClaim(2))
+      .then(flushAffinityWrite(2, true))
+      .then(flushAffinityWrite(1, false))
+      .expect(s.dirOwner == 1 and s.drainingClobber and not(safe))`
+        },
+        fairness: {
+          file: "specs/cloud-harness/resumeFairnessScenarios.qnt",
+          note: "在写 Go 调度代码之前，先用两条互斥反例锁定配额仲裁的设计约束",
+          code: `  run fifoMutantStarvesInteractiveBehindRecoveryTest =
+    start(1, 0, 4)
+      .then(releaseTurnSlot(false, true, true))
+      .then(fifoMutantRelease(false)).expect(s.grant == 3 and s.interactive == 0)
+
+  run unboundedMutantStarvesRecoveryTest =
+    start(1, 4, 0)
+      .then(releaseTurnSlot(false, true, true))
+      .then(unboundedMutantRelease(true)).expect(s.grant == 2)
+      .then(unboundedMutantRelease(true)).expect(s.recovery == 0 and s.streak > maxStreak)`
+        }
+      };
+
+      const specBtns = document.querySelectorAll(".segmented button[data-spec]");
+      specBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const item = specs[btn.dataset.spec];
+          if (!item) return;
+          document.getElementById("specFile").textContent = item.file;
+          document.getElementById("specNote").textContent = item.note;
+          document.getElementById("specCode").textContent = item.code;
+          specBtns.forEach((b) => b.setAttribute("aria-pressed", b === btn ? "true" : "false"));
+        });
+      });
+
+      const fairnessData = {
+        steady: {
+          latDelta: "降低 92.3% · 快了 12.9 倍",
+          latBeforeVal: "4,879.04 ms",
+          latAfterVal: "377.63 ms",
+          latBeforePct: 100,
+          latAfterPct: 7.74,
+          thruDelta: "提升约 3.0 倍 · 直投命中 7,733 次",
+          thruBeforeVal: "14,764",
+          thruAfterVal: "43,605",
+          thruBeforePct: 33.86,
+          thruAfterPct: 100
+        },
+        roll: {
+          latDelta: "降低 85.5% · 快了 6.9 倍",
+          latBeforeVal: "4,514.18 ms",
+          latAfterVal: "654.80 ms",
+          latBeforePct: 92.52,
+          latAfterPct: 13.42,
+          thruDelta: "提升约 2.9 倍 · 直投命中 12,574 次",
+          thruBeforeVal: "14,619",
+          thruAfterVal: "42,845",
+          thruBeforePct: 33.53,
+          thruAfterPct: 98.26
+        }
+      };
+
+      const modeBtns = document.querySelectorAll(".segmented button[data-mode]");
+      modeBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const d = fairnessData[btn.dataset.mode];
+          if (!d) return;
+          document.getElementById("deltaLatency").textContent = d.latDelta;
+          document.getElementById("valLatBefore").textContent = d.latBeforeVal;
+          document.getElementById("valLatAfter").textContent = d.latAfterVal;
+          document.getElementById("barLatBefore").style.width = d.latBeforePct + "%";
+          document.getElementById("barLatAfter").style.width = d.latAfterPct + "%";
+          document.getElementById("deltaThroughput").textContent = d.thruDelta;
+          document.getElementById("valThruBefore").textContent = d.thruBeforeVal;
+          document.getElementById("valThruAfter").textContent = d.thruAfterVal;
+          document.getElementById("barThruBefore").style.width = d.thruBeforePct + "%";
+          document.getElementById("barThruAfter").style.width = d.thruAfterPct + "%";
+          modeBtns.forEach((b) => b.setAttribute("aria-pressed", b === btn ? "true" : "false"));
+        });
+      });
+
+      const progressBar = document.getElementById("progressBar");
+      function updateProgress() {
+        const doc = document.documentElement;
+        const max = doc.scrollHeight - window.innerHeight;
+        const pct = max > 0 ? Math.min(100, Math.max(0, (window.scrollY / max) * 100)) : 0;
+        if (progressBar) progressBar.style.width = pct.toFixed(1) + "%";
+      }
+      window.addEventListener("scroll", updateProgress, { passive: true });
+      updateProgress();
+
+      const tocLinks = Array.from(document.querySelectorAll(".toc-list a"));
+      const sections = tocLinks
+        .map((a) => document.querySelector(a.getAttribute("href")))
+        .filter(Boolean);
+
+      if ("IntersectionObserver" in window && sections.length > 0) {
+        const observer = new IntersectionObserver(
+          (entries) => {
+            entries.forEach((entry) => {
+              if (!entry.isIntersecting) return;
+              const id = "#" + entry.target.id;
+              tocLinks.forEach((link) => {
+                link.classList.toggle("active", link.getAttribute("href") === id);
+              });
+            });
+          },
+          { rootMargin: "-20% 0px -65% 0px", threshold: 0.01 }
+        );
+        sections.forEach((s) => observer.observe(s));
+      }
+
+      document.querySelectorAll(".copy-btn[data-copy]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const text = btn.getAttribute("data-copy") || "";
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(text);
+            }
+            const orig = btn.textContent;
+            btn.textContent = "已复制";
+            btn.classList.add("copied");
+            setTimeout(() => {
+              btn.textContent = orig;
+              btn.classList.remove("copied");
+            }, 1400);
+          } catch (_) {
+            btn.textContent = "复制失败";
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

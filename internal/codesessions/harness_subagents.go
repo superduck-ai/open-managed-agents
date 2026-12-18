@@ -155,6 +155,9 @@ func (b distributedSubagentBackend) Start(ctx context.Context, req subagent.Star
 	if errors.Is(err, db.ErrSubagentCapacityReached) {
 		return subagent.DispatchResult{}, subagent.Errorf(subagent.ErrCodeCapacityReached, "A session can have at most %d non-archived child threads; archive an idle thread through the session API first.", sessioncontract.HarnessMaxSubagentThreads)
 	}
+	if errors.Is(err, db.ErrHarnessTurnQueueFull) {
+		return subagent.DispatchResult{}, subagentTurnQueueFullError()
+	}
 	if err != nil {
 		return subagent.DispatchResult{}, err
 	}
@@ -178,6 +181,9 @@ func (b distributedSubagentBackend) SendMessage(ctx context.Context, req subagen
 	}
 	if errors.Is(err, db.ErrSessionInputConflict) {
 		return subagent.DispatchResult{}, subagent.NewError(subagent.ErrCodeAgentUnavailable, "The subagent thread is running or archived.")
+	}
+	if errors.Is(err, db.ErrHarnessTurnQueueFull) {
+		return subagent.DispatchResult{}, subagentTurnQueueFullError()
 	}
 	if err != nil {
 		return subagent.DispatchResult{}, err
@@ -215,6 +221,10 @@ func (b distributedSubagentBackend) ListAgents(ctx context.Context, _ subagent.L
 		Limit:  sessioncontract.HarnessMaxSubagentThreads,
 		Agents: agents,
 	}, nil
+}
+
+func subagentTurnQueueFullError() error {
+	return subagent.Errorf(subagent.ErrCodeCapacityReached, "A session can have at most %d queued turns across all threads; wait for active turns to finish before delegating more work.", sessioncontract.HarnessMaxQueuedTurnsPerSession)
 }
 
 func (b distributedSubagentBackend) Interrupt(ctx context.Context, req subagent.InterruptRequest) error {

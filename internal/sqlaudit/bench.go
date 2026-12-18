@@ -430,17 +430,18 @@ func seedSkewedBenchDataset(ctx context.Context, db *sql.DB, scale BenchScale) e
 		`, benchOrgUUID, benchHotWSUUID, benchHotCodeUUID, scale.XLargeRows),
 		fmt.Sprintf(`
 			INSERT INTO harness_turns (
-				turn_uuid, session_uuid, thread_uuid, input_message, state, created_at
+				turn_uuid, organization_uuid, session_uuid, thread_uuid, input_message, state, created_at
 			)
 			SELECT
 				gen_random_uuid(),
+				'%s'::uuid,
 				CASE WHEN gs <= 5 THEN '%s'::uuid ELSE ('30000000-0000-4000-8000-' || lpad(((gs %% %d) + 1)::text, 12, '0'))::uuid END,
 				CASE WHEN gs <= 5 THEN '%s'::uuid ELSE ('50000000-0000-4000-8000-' || lpad(((gs %% %d) + 1)::text, 12, '0'))::uuid END,
 				'{}'::jsonb,
 				'claimed',
 				now() - (gs || ' seconds')::interval
 			FROM generate_series(1, %d) gs
-		`, benchHotSessUUID, scale.BaseRows, benchHotThrdUUID, scale.BaseRows, scale.BaseRows),
+		`, benchOrgUUID, benchHotSessUUID, scale.BaseRows, benchHotThrdUUID, scale.BaseRows, scale.BaseRows),
 		fmt.Sprintf(`
 			INSERT INTO files (
 				uuid, external_id, workspace_uuid,

@@ -359,3 +359,62 @@ func TestHarnessThreadChecksPostgres(t *testing.T) {
 		t.Fatal("rollback did not restore child", restored.Status, err)
 	}
 }
+
+func TestHarnessTurnPerSessionQueueLimitPostgres(t *testing.T) {
+	ctx, _, store, first := newHarnessControlInput(t)
+	mapper := NewHarnessTurnMapper(store.mapperDB)
+	insertTurn := func(ref HarnessTurnRef) error {
+		params := harnessTurnInsertParams{
+			Ref:          ref,
+			InputMessage: `{"text":"queued"}`,
+			CreatedAt:    time.Now().UTC(),
+		}
+		if ref.ThreadUUID != ref.SessionUUID {
+			params.ParentTurnUUID = &first.UUID
+			params.DelegationToolUUID = &ref.UUID
+		}
+		return insertHarnessTurnCheckedTx(ctx, mapper, params)
+	}
+
+	refs := make([]HarnessTurnRef, 0, sessioncontract.HarnessMaxQueuedTurnsPerSession)
+	refs = append(refs, first)
+	for i := 1; i < sessioncontract.HarnessMaxQueuedTurnsPerSession; i++ {
+		ref := first
+		ref.UUID = uuid.NewString()
+		if i%2 == 1 {
+			ref.ThreadUUID = uuid.NewString()
+		}
+		if err := insertTurn(ref); err != nil {
+			t.Fatalf("insertTurn #%d across mixed threads failed: %v", i+1, err)
+		}
+		refs = append(refs, ref)
+	}
+
+	ninthRoot := first
+	ninthRoot.UUID = uuid.NewString()
+	if err := insertTurn(ninthRoot); !errors.Is(err, ErrHarnessTurnQueueFull) {
+		t.Fatalf("9th root turn = %v, want ErrHarnessTurnQueueFull", err)
+	}
+
+	ninthChild := first
+	ninthChild.UUID = uuid.NewString()
+	ninthChild.ThreadUUID = uuid.NewString()
+	if err := insertTurn(ninthChild); !errors.Is(err, ErrHarnessTurnQueueFull) {
+		t.Fatalf("9th child turn = %v, want ErrHarnessTurnQueueFull", err)
+	}
+
+	otherSession := first
+	otherSession.UUID = uuid.NewString()
+	otherSession.SessionUUID = uuid.NewString()
+	otherSession.ThreadUUID = otherSession.SessionUUID
+	if err := insertTurn(otherSession); err != nil {
+		t.Fatalf("unrelated session blocked by first session queue: %v", err)
+	}
+
+	if err := mapper.Delete(ctx, refs[1]); err != nil {
+		t.Fatal(err)
+	}
+	if err := insertTurn(ninthChild); err != nil {
+		t.Fatalf("insertTurn after freeing 1 slot failed: %v", err)
+	}
+}

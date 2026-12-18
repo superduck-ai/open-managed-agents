@@ -24,11 +24,13 @@ var ledgerCases = []string{"baseline", closeControl, "rollback-once", closeRollb
 func (s *suite) ledgerProfile() bool { return s.Profile == ledgerProfile || s.Profile == pricedProfile }
 
 func (s *stack) ledgerPricing(settings map[string]any) error {
-	const model = "claude-sonnet-4-6"
 	path := filepath.Join(s.dir, "bench-prices.json")
 	store := pricing.NewStore(config.PricingConfig{SnapshotFile: path}, nil)
-	price := billing.ModelPrice{Source: "openrouter", SourceModel: model, SourceCurrency: "USD", Version: "ledger-benchmark", Rates: &billing.Rates{Input: new("3"), Output: new("15")}}
-	if err := store.Replace(price.Source, []pricing.CatalogPrice{{Model: model, Price: price, Original: []byte("{}")}}); err != nil {
+	prices := []pricing.CatalogPrice{{Model: "claude-sonnet-4-6", Price: billing.ModelPrice{Source: "openrouter", SourceModel: "claude-sonnet-4-6", SourceCurrency: "USD", Version: "ledger-benchmark", Rates: &billing.Rates{Input: new("3"), Output: new("15")}}, Original: []byte("{}")}}
+	if s.providerChaos {
+		prices = providerChaosPrices(loadLocalModelIDs())
+	}
+	if err := store.Replace("openrouter", prices); err != nil {
 		return err
 	}
 	settings["pricing"] = map[string]any{"snapshot_file": path, "read_only": true}

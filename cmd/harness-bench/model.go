@@ -102,19 +102,22 @@ func derive(messages []message) (string, string, error) {
 }
 
 type trial struct {
-	withheld     string
-	finalEpoch   int64
-	writer       *commitWriter
-	longBarrier  bool
-	pauseDirect  atomic.Bool
-	compact      *compactProof
-	compactSaved atomic.Int32
-	rollbackArms atomic.Int32
-	settlement   *settlementProof
-	resumed      atomic.Int32
-	batchProof   *batchProof
-	sandbox      *sandboxProof
-	toolLoss     *toolLossProof
+	withheld        string
+	finalEpoch      int64
+	writer          *commitWriter
+	longCompact     *longCompactState
+	extra           any
+	lastInputTokens atomic.Int64
+	longBarrier     bool
+	pauseDirect     atomic.Bool
+	compact         *compactProof
+	compactSaved    atomic.Int32
+	rollbackArms    atomic.Int32
+	settlement      *settlementProof
+	resumed         atomic.Int32
+	batchProof      *batchProof
+	sandbox         *sandboxProof
+	toolLoss        *toolLossProof
 	timeline
 	plan
 	events       chan probe.Event
@@ -136,7 +139,7 @@ type trial struct {
 }
 
 func newTrial(p plan) *trial {
-	t := &trial{plan: p, events: make(chan probe.Event, 128), queued: make(chan struct{}), gate: make(chan struct{}), started: time.Now()}
+	t := &trial{plan: p, events: make(chan probe.Event, max(128, p.Turns*16)), queued: make(chan struct{}), gate: make(chan struct{}), started: time.Now()}
 	if slices.Contains(partitionCases, p.Fault) {
 		t.fenceGate = make(chan struct{})
 	}
@@ -148,15 +151,17 @@ func newTrial(p plan) *trial {
 }
 
 type simulator struct {
-	strategy   string
-	swept      atomic.Uint64
-	inputReady chan chan struct{}
-	holdCommit chan string
-	killed     sync.Map
-	active     sync.Map
-	log        *ledger
-	effects    effectStore
-	kvCache    kvCacheTracker
+	strategy       string
+	swept          atomic.Uint64
+	inputReady     chan chan struct{}
+	holdCommit     chan string
+	killed         sync.Map
+	active         sync.Map
+	log            *ledger
+	effects        effectStore
+	kvCache        kvCacheTracker
+	chaosBurst     atomic.Bool
+	chaosBurstHits atomic.Int64
 }
 
 func (t *trial) barrier(ctx context.Context) bool {
@@ -218,6 +223,38 @@ func (s *simulator) receiveProbe(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *simulator) dispatchSpecialModel(w http.ResponseWriter, r *http.Request, t *trial, rawBody []byte, reqMessages []message, toolNames []string) bool {
+	if t == nil {
+		return false
+	}
+	switch {
+	case t.Fault == chaosLoadItemFault:
+		return s.maybeInjectChaosBurst(w, t)
+	case t.providerChaosCase():
+		s.handleProviderChaos(w, r, t, reqMessages)
+		return true
+	case t.realSandboxCase():
+		s.realSandboxModel(w, r, t, reqMessages)
+		return true
+	case t.longCompactionCase():
+		s.longCompactionModel(w, r, t, rawBody, reqMessages)
+		return true
+	case t.compactCase():
+		s.compactModel(w, r, t, reqMessages)
+		return true
+	case s.longModel(w, r, t, reqMessages):
+		return true
+	case t.isSandbox():
+		s.sandboxModel(w, t, reqMessages)
+		return true
+	case isTool(t.Fault):
+		s.toolModel(w, t, reqMessages, slices.Contains(toolNames, t.remoteTool()))
+		return true
+	default:
+		return s.modelFault(w, r, t, reqMessages)
+	}
+}
+
 func (s *simulator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/sandboxes/bench-") {
 		w.Header().Set("Content-Type", "application/json")
@@ -252,33 +289,18 @@ func (s *simulator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	matchedTrial := s.modelTrial(req.Messages)
+	if matchedTrial == nil {
+		matchedTrial = s.longCompactTrial(req.Messages)
+	}
 	if matchedTrial != nil {
 		s.kvCache.record(matchedTrial.ID, rawBody)
 	}
-	if matchedTrial != nil {
-		if matchedTrial.compactCase() {
-			s.compactModel(w, r, matchedTrial, req.Messages)
-			return
-		}
-		if s.longModel(w, r, matchedTrial, req.Messages) {
-			return
-		}
-		if matchedTrial.isSandbox() {
-			s.sandboxModel(w, matchedTrial, req.Messages)
-			return
-		}
-		if isTool(matchedTrial.Fault) {
-			found := slices.ContainsFunc(req.Tools, func(tool struct {
-				Name string `json:"name"`
-			}) bool {
-				return tool.Name == matchedTrial.remoteTool()
-			})
-			s.toolModel(w, matchedTrial, req.Messages, found)
-			return
-		}
-		if s.modelFault(w, r, matchedTrial, req.Messages) {
-			return
-		}
+	toolNames := make([]string, len(req.Tools))
+	for i, tool := range req.Tools {
+		toolNames[i] = tool.Name
+	}
+	if s.dispatchSpecialModel(w, r, matchedTrial, rawBody, req.Messages, toolNames) {
+		return
 	}
 	id, answer, err := derive(req.Messages)
 	if matchedTrial != nil && matchedTrial.Fault == "F11" {
@@ -313,7 +335,7 @@ func (s *simulator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (t *trial) holdPartialAnswer() bool {
-	return !t.Locality && !slices.Contains(acceptedCases, t.Fault) && t.Fault != stickyRecovery && t.Fault != oomSpikeFault && !t.compactCase() && !strings.HasPrefix(t.Fault, "F12") && t.Fault != "F06" && t.Fault != "F11-completed"
+	return !t.Locality && !slices.Contains(acceptedCases, t.Fault) && t.Fault != stickyRecovery && t.Fault != oomSpikeFault && !t.realSandboxCase() && !t.providerChaosCase() && t.Fault != chaosLoadItemFault && !t.longCompactionCase() && t.Fault != longCompactLoadFault && !t.compactCase() && !strings.HasPrefix(t.Fault, "F12") && t.Fault != "F06" && t.Fault != "F11-completed"
 }
 
 func (s *simulator) sendAnswer(w http.ResponseWriter, r *http.Request, t *trial, id, answer string) {
@@ -335,7 +357,8 @@ func (s *simulator) sendAnswer(w http.ResponseWriter, r *http.Request, t *trial,
 	if t.settlement != nil {
 		id = fmt.Sprintf("%s_%d", id, t.attempts.Load())
 	}
-	send("message_start", `"message":{"id":"msg_`+id+`","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":10,"output_tokens":0}}`)
+	inputTokens := max(int64(10), t.lastInputTokens.Load())
+	send("message_start", fmt.Sprintf(`"message":{"id":"msg_%s","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":%d,"output_tokens":0}}`, id, inputTokens))
 	send("content_block_start", `"index":0,"content_block":{"type":"text","text":""}`)
 	if s.maybeStreamOOMSpike(w, r, t) {
 		return

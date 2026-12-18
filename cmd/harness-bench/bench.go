@@ -46,16 +46,21 @@ func (s *stack) applySuite(suite *suite) {
 	s.strategy = suite.Strategy
 	s.compaction = suite.Profile == "compaction" || suite.chainProfile()
 	s.sandboxLoss = suite.Profile == "sandbox-loss" || suite.Profile == "sandbox-cancel" || suite.Profile == "sandbox-batch" || s.compaction
+	s.realSandbox = suite.Profile == realSandboxProfile
+	s.providerChaos = suite.Profile == providerChaosProfile
 	s.toolLoss = suite.Profile == "tool-loss"
 	s.webhook = suite.Profile == hookProfile
 	s.ledger = suite.ledgerProfile()
-	s.priced = suite.Profile == pricedProfile
+	s.priced = suite.Profile == pricedProfile || s.providerChaos
 	s.settlement = suite.Profile == settlementProfile || s.ledger
 	s.responseLoss = suite.Profile == "response-loss" || s.webhook || s.settlement
 	s.loadedInfra = suite.Profile == "infra-load"
 	s.netChaos = suite.Profile == netChaosProfile
+	s.chaosLoad = suite.Profile == chaosLoadProfile
 	s.oomMode = suite.Profile == oomProfile
-	if suite.Profile == "infra" || suite.Profile == "infra-load" || suite.Profile == netChaosProfile || redisFault(suite.Strategy) || suite.Strategy == stickyStall || wireExperiment(suite.Strategy) {
+	s.releaseMode = suite.Profile == "release"
+	s.prebuiltDir = suite.PrebuiltDir
+	if suite.Profile == "infra" || suite.Profile == "infra-load" || suite.Profile == netChaosProfile || suite.Profile == chaosLoadProfile || redisFault(suite.Strategy) || suite.Strategy == stickyStall || wireExperiment(suite.Strategy) {
 		s.services = map[string]*partitionLink{}
 	}
 	if suite.Profile == "partition" {
@@ -176,7 +181,7 @@ func (b *bench) bindStreams(ctx context.Context, js jetstream.JetStream) error {
 }
 
 func shouldObserveSuite(suite *suite, s *stack) bool {
-	return suite.stormProfileEnabled() || s.services != nil || suite.Profile == "partition" || suite.Profile == "crash" || suite.Profile == "soak" || suite.Profile == apiFailoverProfile || suite.Profile == oomProfile || suite.Profile == netChaosProfile || slices.ContainsFunc(suite.Tasks, func(p plan) bool { return slices.Contains(v3Cases, p.Fault) })
+	return suite.stormProfileEnabled() || s.services != nil || suite.Profile == "partition" || suite.Profile == "crash" || suite.Profile == "soak" || suite.Profile == "release" || suite.Profile == apiFailoverProfile || suite.Profile == oomProfile || suite.Profile == netChaosProfile || suite.Profile == chaosLoadProfile || suite.Profile == longCompactionProfile || suite.Profile == realSandboxProfile || suite.Profile == providerChaosProfile || slices.ContainsFunc(suite.Tasks, func(p plan) bool { return slices.Contains(v3Cases, p.Fault) })
 }
 
 func (b *bench) ready(ctx context.Context) error {
@@ -274,6 +279,18 @@ func (b *bench) runCases(ctx context.Context, s *suite) error {
 	}
 	if s.Profile == netChaosProfile {
 		return b.runNetChaos(ctx, s)
+	}
+	if s.Profile == longCompactionProfile {
+		return b.runLongCompaction(ctx, s)
+	}
+	if s.Profile == realSandboxProfile {
+		return b.runRealSandbox(ctx, s)
+	}
+	if s.Profile == providerChaosProfile {
+		return b.runProviderChaos(ctx, s)
+	}
+	if s.Profile == chaosLoadProfile {
+		return b.runChaosLoad(ctx, s)
 	}
 	if s.Rate > 0 {
 		err = b.runLoaded(ctx, s)
@@ -432,6 +449,13 @@ func (b *bench) runOne(ctx context.Context, p plan) (r outcome, err error) {
 	return r, err
 }
 
+func (t *trial) extendedVerifyTimeout() bool {
+	if t.CrashLoad || t.Fault == "F10" || strings.HasPrefix(t.Fault, "F12-") || t.Fault == "F13" || slices.Contains(v3Cases, t.Fault) {
+		return true
+	}
+	return slices.Contains([]string{apiFailoverProfile, oomProfile, oomVictimFault, oomSpikeFault, netChaosProfile, netChaosHalfOpenFault, chaosLoadProfile, chaosLoadItemFault, longCompactionProfile, longCompactCompanionFault, longCompactLoadFault, realSandboxProfile, realSandboxLifecycleFault, realSandboxWorkerCrashFault, realSandboxContainerKillFault, providerChaosProfile, providerTransientFault, providerDeferredFault, providerStreamEOFFault, providerAuthFailFault, providerBudgetFault}, t.Fault)
+}
+
 func (b *bench) verify(ctx context.Context, t *trial, session db.Session, ids []string) error {
 	path := "/v1/sessions/" + session.ExternalID
 	last, err := b.database.GetSessionEvent(ctx, b.workspace, session.ExternalID, ids[len(ids)-1])
@@ -440,7 +464,10 @@ func (b *bench) verify(ctx context.Context, t *trial, session db.Session, ids []
 	}
 	ref := db.HarnessTurnRef{UUID: last.UUID, OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, SessionUUID: session.UUID, ThreadUUID: session.UUID}
 	limit := 30 * time.Second
-	if t.CrashLoad || b.toolLoss || t.Fault == "F10" || t.Fault == apiFailoverProfile || t.Fault == oomProfile || t.Fault == oomVictimFault || t.Fault == oomSpikeFault || t.Fault == netChaosProfile || t.Fault == netChaosHalfOpenFault || slices.Contains(v3Cases, t.Fault) {
+	if b.releaseMode {
+		limit = 90 * time.Second
+	}
+	if b.toolLoss || t.extendedVerifyTimeout() {
 		limit = 180 * time.Second
 	}
 	if err := poll(ctx, limit, func() (bool, error) {

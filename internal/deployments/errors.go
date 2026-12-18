@@ -6,6 +6,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 )
 
@@ -79,6 +80,9 @@ func deploymentLoadError(err error, deploymentID string) error {
 	}
 	if errors.Is(err, db.ErrInvalidState) {
 		return apperr.New(apperr.InvalidArgument, "deployment state does not allow this operation", err)
+	}
+	if errors.Is(err, db.ErrHarnessTurnQueueFull) {
+		return apperr.New(apperr.RateLimited, fmt.Sprintf("Session already has %d queued turns", sessioncontract.HarnessMaxQueuedTurnsPerSession), err)
 	}
 	return internalError("Deployment operation failed", fmt.Errorf("load or mutate deployment %q: %w", deploymentID, err))
 }

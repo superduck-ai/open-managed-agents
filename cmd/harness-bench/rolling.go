@@ -37,6 +37,18 @@ func (s *suite) checkLoadRounds(explicit bool) error {
 	return nil
 }
 
+func (s *suite) fixedRateProfile(rate bool) bool {
+	if rate && s.Profile == stormLoadProfile {
+		return true
+	}
+	for _, p := range []string{"infra-load", "crash", apiFailoverProfile, oomProfile, netChaosProfile, chaosLoadProfile, longCompactionProfile} {
+		if s.Profile == p {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *suite) checkRounds(flags *flag.FlagSet, command, scenario string) error {
 	if s.Profile == localityProfile {
 		if command != "run" || scenario != "" || s.RecoveryOnly {
@@ -53,7 +65,7 @@ func (s *suite) checkRounds(flags *flag.FlagSet, command, scenario string) error
 			explicit = true
 		}
 	})
-	if s.Profile == "infra-load" || s.Profile == "crash" || s.Profile == apiFailoverProfile || s.Profile == oomProfile || s.Profile == netChaosProfile || rate && s.Profile == stormLoadProfile {
+	if s.fixedRateProfile(rate) {
 		if command != "run" || scenario != "" || s.Rate < 1 || s.Rate > maxRate || !s.fixedStrategy() || s.RecoveryOnly {
 			return fmt.Errorf("%s requires run, a supported strategy and --rps 1..64 without --case", s.Profile)
 		}

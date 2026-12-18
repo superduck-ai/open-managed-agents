@@ -8,6 +8,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
 )
@@ -122,9 +123,20 @@ func mapResourceBuildError(err error) error {
 	)
 }
 
+func sessionTurnQueueFull(cause error) error {
+	return apperr.New(
+		apperr.RateLimited,
+		fmt.Sprintf("Session already has %d queued turns; wait for pending turns to complete or interrupt the session before sending more messages", sessioncontract.HarnessMaxQueuedTurnsPerSession),
+		cause,
+	)
+}
+
 func mapSessionLoadError(err error, sessionID string) error {
 	if mapped, ok := mapFileResourcePersistenceError(err); ok {
 		return mapped
+	}
+	if errors.Is(err, db.ErrHarnessTurnQueueFull) {
+		return sessionTurnQueueFull(err)
 	}
 	if errors.Is(err, db.ErrNotFound) {
 		return sessionNotFound(sessionID, err)
@@ -153,6 +165,9 @@ func mapSessionLoadError(err error, sessionID string) error {
 func mapSessionCreateError(err error) (error, bool) {
 	if mapped, ok := mapFileResourcePersistenceError(err); ok {
 		return mapped, true
+	}
+	if errors.Is(err, db.ErrHarnessTurnQueueFull) {
+		return sessionTurnQueueFull(err), true
 	}
 	if errors.Is(err, db.ErrConsoleIdentityNotFound) {
 		return apperr.New(apperr.NotFound, "执行身份不存在", err), true

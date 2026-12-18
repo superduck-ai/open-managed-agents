@@ -65,39 +65,50 @@ type suite struct {
 	MCPPreflight           bool
 	Profile                string
 	Seed                   uint64
+	Shards                 int
+	ShardIndex             int
+	PrebuiltDir            string
+	ShardRuns              []shardSummary
 	Tasks                  []plan
 	Results                []outcome
 }
 type outcome struct {
-	Withheld                string            `json:"withheld,omitempty"`
-	Writer                  *commitWriter     `json:"-"`
-	Storm                   *stormProof       `json:"storm,omitempty"`
-	Accepted                *acceptedProof    `json:"accepted,omitempty"`
-	Webhook                 *hookProof        `json:"webhook,omitempty"`
-	Compact                 *compactProof     `json:"compaction,omitempty"`
-	Batch                   *batchProof       `json:"batch,omitempty"`
-	Sandbox                 *sandboxProof     `json:"sandbox,omitempty"`
-	ToolLoss                *toolLossProof    `json:"tool_loss,omitempty"`
-	Loss                    *lossProof        `json:"loss,omitempty"`
-	Outage                  *outageStats      `json:"outage,omitempty"`
-	Infra                   *infraProof       `json:"infra,omitempty"`
-	Partition               *partitionProof   `json:"partition,omitempty"`
-	APIFailover             *apiFailoverProof `json:"api_failover,omitempty"`
-	OOM                     *oomProof         `json:"oom,omitempty"`
-	NetChaos                *netChaosProof    `json:"net_chaos,omitempty"`
-	Publications            publications      `json:"-"`
-	VerifiedAt              time.Time         `json:"-"`
-	Handoffs                int               `json:"-"`
-	SubmittedAt, AcceptedAt time.Time         `json:"-"`
-	Crashes                 []crashStep       `json:"crashes,omitempty"`
-	Replacements            []replacement     `json:"replacements,omitempty"`
-	Phases                  *phases           `json:"phases,omitempty"`
-	CanaryMS                []int64           `json:"canary_ms,omitempty"`
-	Parallel                *parallelProof    `json:"parallel,omitempty"`
-	ID, Fault, Failure      string
-	FirstClaimRedelivered   int
-	Hit                     bool
-	DurationMS, RecoveryMS  int64
+	Withheld                string              `json:"withheld,omitempty"`
+	Writer                  *commitWriter       `json:"-"`
+	Storm                   *stormProof         `json:"storm,omitempty"`
+	Accepted                *acceptedProof      `json:"accepted,omitempty"`
+	Webhook                 *hookProof          `json:"webhook,omitempty"`
+	Compact                 *compactProof       `json:"compaction,omitempty"`
+	Batch                   *batchProof         `json:"batch,omitempty"`
+	Sandbox                 *sandboxProof       `json:"sandbox,omitempty"`
+	ToolLoss                *toolLossProof      `json:"tool_loss,omitempty"`
+	Loss                    *lossProof          `json:"loss,omitempty"`
+	Outage                  *outageStats        `json:"outage,omitempty"`
+	Infra                   *infraProof         `json:"infra,omitempty"`
+	Partition               *partitionProof     `json:"partition,omitempty"`
+	APIFailover             *apiFailoverProof   `json:"api_failover,omitempty"`
+	OOM                     *oomProof           `json:"oom,omitempty"`
+	NetChaos                *netChaosProof      `json:"net_chaos,omitempty"`
+	LongCompaction          *longCompactProof   `json:"long_compaction,omitempty"`
+	RealSandbox             *realSandboxProof   `json:"real_sandbox,omitempty"`
+	ProviderChaos           *providerChaosProof `json:"provider_chaos,omitempty"`
+	ChaosLoad               *chaosLoadProof     `json:"chaos_load,omitempty"`
+	Publications            publications        `json:"-"`
+	VerifiedAt              time.Time           `json:"-"`
+	Handoffs                int                 `json:"-"`
+	SubmittedAt, AcceptedAt time.Time           `json:"-"`
+	Crashes                 []crashStep         `json:"crashes,omitempty"`
+	Replacements            []replacement       `json:"replacements,omitempty"`
+	Phases                  *phases             `json:"phases,omitempty"`
+	CanaryMS                []int64             `json:"canary_ms,omitempty"`
+	Parallel                *parallelProof      `json:"parallel,omitempty"`
+	ID                      string              `json:"ID"`
+	Fault                   string              `json:"Fault"`
+	Failure                 string              `json:"Failure"`
+	FirstClaimRedelivered   int                 `json:"FirstClaimRedelivered"`
+	Hit                     bool                `json:"Hit"`
+	DurationMS              int64               `json:"DurationMS"`
+	RecoveryMS              int64               `json:"RecoveryMS"`
 }
 type ledger struct {
 	dir string
@@ -125,18 +136,58 @@ func (l *ledger) add(name, id string, data any) {
 	l.err = errors.Join(l.err, err)
 }
 
+func (s *suite) checkParseFlags(flags *flag.FlagSet, command, timing, scenario string) error {
+	if s.StormSnapshotInBarrier && s.Profile != stormProfile {
+		return errors.New("--storm-snapshot-in-barrier requires storm")
+	}
+	if s.StormPressure && (s.Profile != stormLoadProfile || s.Rate == 0 || s.Rate > 20) {
+		return errors.New("--storm-pressure requires storm-load and --rps 1..20")
+	}
+	if s.Profile != localityProfile && s.Sessions != 0 {
+		return errors.New("--sessions requires locality")
+	}
+	if err := s.checkRounds(flags, command, scenario); err != nil {
+		return err
+	}
+	if err := s.checkShards(command, scenario); err != nil {
+		return err
+	}
+	if timing != "prod-timing" || flags.NArg() != 0 {
+		return errors.New("unsupported timing or arguments")
+	}
+	if s.Profile != "soak" || command != "run" {
+		invalid := false
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "duration" || f.Name == "interval" {
+				invalid = true
+			}
+		})
+		if invalid {
+			return errors.New("duration and interval require run --profile soak")
+		}
+		s.Duration, s.Interval = 0, 0
+	}
+	if command != "run" && (s.Strategy != "production" || s.RecoveryOnly) {
+		return errors.New("experimental strategies require run --case")
+	}
+	return nil
+}
+
 func parse(args []string) (*suite, error) {
-	s := &suite{Duration: 24 * time.Hour, Interval: 10 * time.Second}
+	s := &suite{Duration: 24 * time.Hour, Interval: 10 * time.Second, Shards: 1, ShardIndex: -1}
 	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	flags.BoolVar(&s.RecoveryOnly, "recovery-only", false, "targeted F12 without independent sessions")
 	flags.StringVar(&s.Strategy, "strategy", "production", "production, combined, quorum, jetstream-full or pg-failover (infra-load), direct (settlement or ledger), global-only, rotate, scale-migration, redis-outage, redis-slow, redis-blackhole, redis-crash, redis-cold-start, sticky-trace, sticky-pg, sticky-ack, sticky-stall, runtime-base, runtime-cpu, runtime-gc, runtime-queue, wire-base, wire-cpu, wire-long, wire-lock or wire-lock-long (locality), quota-loss or quota-pair (storm), coalesce or api-only (rolling load or fixed-rate storm-load), fixed shutdown delay, release-timeout, lease-tail, immediate or confirmed-exit (sticky-recovery, storm, storm-load, rolling)")
-	flags.StringVar(&s.Profile, "profile", "smoke", "smoke, locality, storm, storm-load, accepted, standard, release, v2, v3, rolling, crash, partition, infra, infra-load, api-failover, oom, net-chaos, ledger, ledger-priced, settlement, response-loss, tool-loss, sandbox-loss, sandbox-cancel, sandbox-batch, compaction, compact-chain, compact-commit, sse-recovery, webhook or soak")
+	flags.StringVar(&s.Profile, "profile", "smoke", "smoke, locality, storm, storm-load, accepted, standard, release, v2, v3, rolling, crash, partition, infra, infra-load, api-failover, oom, net-chaos, chaos-load, long-compaction, real-sandbox, provider-chaos, ledger, ledger-priced, settlement, response-loss, tool-loss, sandbox-loss, sandbox-cancel, sandbox-batch, compaction, compact-chain, compact-commit, sse-recovery, webhook or soak")
 	flags.BoolVar(&s.StormSnapshotInBarrier, "storm-snapshot-in-barrier", false, "storm control run: sample PG before releasing new turns instead of after their ACKs")
 	flags.BoolVar(&s.StormPressure, "storm-pressure", false, "ten-minute fixed-rate storm-load with alternating Worker query delay and pool contention")
 	flags.IntVar(&s.Rate, "rps", 0, "turns per second for locality, sessions per second during rolling, crash, infra-load or one 60s storm-load stage")
 	flags.IntVar(&s.Sessions, "sessions", 0, "locality session count (default 9000 divided by rounds)")
 	flags.IntVar(&s.Rounds, "rounds", 10, "turns per session for locality, rotations for rolling or four-case cycles for crash")
 	flags.Uint64Var(&s.Seed, "seed", 42, "plan seed")
+	flags.IntVar(&s.Shards, "shards", 1, "parallel isolated stacks for release")
+	flags.IntVar(&s.ShardIndex, "shard-index", -1, "zero-based shard index")
+	flags.StringVar(&s.PrebuiltDir, "prebuilt-dir", "", "directory containing prebuilt overlay binaries")
 	flags.DurationVar(&s.Duration, "duration", s.Duration, "soak duration (default 24h)")
 	flags.DurationVar(&s.Interval, "interval", s.Interval, "soak start interval (default 10s)")
 	timing := flags.String("timing", "prod-timing", "prod-timing")
@@ -148,35 +199,8 @@ func parse(args []string) (*suite, error) {
 	if err := flags.Parse(rest); err != nil {
 		return nil, err
 	}
-	if s.StormSnapshotInBarrier && s.Profile != stormProfile {
-		return nil, errors.New("--storm-snapshot-in-barrier requires storm")
-	}
-	if s.StormPressure && (s.Profile != stormLoadProfile || s.Rate == 0 || s.Rate > 20) {
-		return nil, errors.New("--storm-pressure requires storm-load and --rps 1..20")
-	}
-	if s.Profile != localityProfile && s.Sessions != 0 {
-		return nil, errors.New("--sessions requires locality")
-	}
-	if err := s.checkRounds(flags, args[0], *scenario); err != nil {
+	if err := s.checkParseFlags(flags, args[0], *timing, *scenario); err != nil {
 		return nil, err
-	}
-	if *timing != "prod-timing" || flags.NArg() != 0 {
-		return nil, errors.New("unsupported timing or arguments")
-	}
-	if s.Profile != "soak" || args[0] != "run" {
-		invalid := false
-		flags.Visit(func(f *flag.Flag) {
-			if f.Name == "duration" || f.Name == "interval" {
-				invalid = true
-			}
-		})
-		if invalid {
-			return nil, errors.New("duration and interval require run --profile soak")
-		}
-		s.Duration, s.Interval = 0, 0
-	}
-	if args[0] != "run" && (s.Strategy != "production" || s.RecoveryOnly) {
-		return nil, errors.New("experimental strategies require run --case")
 	}
 	switch args[0] {
 	case "doctor":
@@ -246,6 +270,14 @@ func (s *suite) fixedCases() []string {
 		return []string{oomProfile}
 	case netChaosProfile:
 		return []string{netChaosProfile}
+	case chaosLoadProfile:
+		return []string{chaosLoadProfile}
+	case longCompactionProfile:
+		return []string{longCompactionProfile}
+	case realSandboxProfile:
+		return []string{realSandboxProfile}
+	case providerChaosProfile:
+		return []string{providerChaosProfile}
 	case "infra":
 		return infraCases
 	case "partition":
@@ -342,6 +374,9 @@ func (s *suite) buildPlan(scenario string) (*suite, error) {
 	if err := s.checkStrategy(); err != nil {
 		return nil, err
 	}
+	if s.Shards > 1 && s.ShardIndex >= 0 {
+		s.Tasks = shardTasks(s.Tasks, s.ShardIndex, s.Shards)
+	}
 	return s, nil
 }
 
@@ -371,7 +406,7 @@ func (s *suite) checkStrategy() error {
 	if err := s.validateTaskStrategies(); err != nil {
 		return err
 	}
-	if (s.Profile == apiFailoverProfile || s.Profile == oomProfile || s.Profile == netChaosProfile) && s.Strategy != "production" {
+	if (s.Profile == apiFailoverProfile || s.Profile == oomProfile || s.Profile == netChaosProfile || s.Profile == chaosLoadProfile || s.Profile == longCompactionProfile || s.Profile == realSandboxProfile || s.Profile == providerChaosProfile) && s.Strategy != "production" {
 		return fmt.Errorf("%s requires production strategy", s.Profile)
 	}
 	if s.fixedStrategy() || s.Strategy == "fixed" {
@@ -466,6 +501,14 @@ func (s *suite) validateProfile() error {
 		return s.checkOOM()
 	case netChaosProfile:
 		return s.checkNetChaos()
+	case chaosLoadProfile:
+		return s.checkChaosLoad()
+	case longCompactionProfile:
+		return s.checkLongCompaction()
+	case realSandboxProfile:
+		return s.checkRealSandbox()
+	case providerChaosProfile:
+		return s.checkProviderChaos()
 	}
 	return nil
 }
@@ -560,7 +603,7 @@ func report(dir string, s *suite, d time.Duration, runErr, cleanup error) error 
 	if s.Profile == "soak" {
 		body += fmt.Sprintf("\nScheduled %s at one session per %s. Completed 24–72h soak: %t.\n", s.Duration, s.Interval, runErr == nil && s.Duration >= 24*time.Hour)
 	}
-	body += s.rollingReport() + s.apiFailoverReport() + s.oomReport() + s.netChaosReport() + s.crashReport() + s.partitionReport() + s.infraReport() + s.outageReport() + s.lossReport() + s.settlementReport() + s.ledgerReport() + s.toolLossReport() + s.sandboxReport() + s.cancelReport() + s.batchReport() + s.compactReport() + s.hookReport() + s.acceptedReport() + s.stormReport()
+	body += s.rollingReport() + s.apiFailoverReport() + s.oomReport() + s.netChaosReport() + s.chaosLoadReport() + s.longCompactionReport() + s.realSandboxReport() + s.providerChaosReport() + s.releaseShardsReport() + s.crashReport() + s.partitionReport() + s.infraReport() + s.outageReport() + s.lossReport() + s.settlementReport() + s.ledgerReport() + s.toolLossReport() + s.sandboxReport() + s.cancelReport() + s.batchReport() + s.compactReport() + s.hookReport() + s.acceptedReport() + s.stormReport()
 	if s.Traffic != nil {
 		body += s.Traffic.markdown()
 		body += s.capacityMarkdown()
@@ -586,7 +629,12 @@ func report(dir string, s *suite, d time.Duration, runErr, cleanup error) error 
 			continue
 		}
 		stats[point] = summarize(values)
-		body += fmt.Sprintf("\n- %s · successful recovery times in ms %v", point, values)
+		if len(values) > 20 {
+			st := stats[point]
+			body += fmt.Sprintf("\n- %s · %d samples · P50=%dms P95=%dms P99=%dms Max=%dms", point, st.Count, st.P50MS, st.P95MS, st.P99MS, st.MaxMS)
+		} else {
+			body += fmt.Sprintf("\n- %s · successful recovery times in ms %v", point, values)
+		}
 	}
 	for _, r := range s.Results {
 		if len(r.CanaryMS) > 0 {
@@ -605,5 +653,5 @@ func report(dir string, s *suite, d time.Duration, runErr, cleanup error) error 
 	}
 	body += "\n"
 	fmt.Print(body)
-	return errors.Join(writeJSON(filepath.Join(dir, "report.json"), map[string]any{"locality": s.Locality, "traffic": s.Traffic, "kv_cache": s.KVCache, "mcp_preflight_passed": s.MCPPreflight, "status": status, "strategy": s.Strategy, "recovery_only": s.RecoveryOnly, "converged_at": s.ConvergedAt, "profile": s.Profile, "duration_target_ms": s.Duration.Milliseconds(), "interval_ms": s.Interval.Milliseconds(), "resource_samples": len(s.Samples), "planned": len(s.Tasks), "passed": passed, "hits": hits, "results": s.Results, "recovery": stats, "cleanup_ok": cleanup == nil, "error": reason, "duration_ms": d.Milliseconds()}), os.WriteFile(filepath.Join(dir, "report.md"), []byte(body), 0600))
+	return errors.Join(writeJSON(filepath.Join(dir, "report.json"), map[string]any{"locality": s.Locality, "traffic": s.Traffic, "kv_cache": s.KVCache, "shards": s.ShardRuns, "mcp_preflight_passed": s.MCPPreflight, "status": status, "strategy": s.Strategy, "recovery_only": s.RecoveryOnly, "converged_at": s.ConvergedAt, "profile": s.Profile, "duration_target_ms": s.Duration.Milliseconds(), "interval_ms": s.Interval.Milliseconds(), "resource_samples": len(s.Samples), "planned": len(s.Tasks), "passed": passed, "hits": hits, "results": s.Results, "recovery": stats, "cleanup_ok": cleanup == nil, "error": reason, "duration_ms": d.Milliseconds()}), os.WriteFile(filepath.Join(dir, "report.md"), []byte(body), 0600))
 }

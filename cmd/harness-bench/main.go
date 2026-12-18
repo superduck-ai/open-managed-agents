@@ -151,6 +151,13 @@ func run(ctx context.Context, args []string) (err error) {
 		err = errors.Join(err, clean)
 		err = errors.Join(err, report(dir, plans, time.Since(started), err, clean))
 	}()
+	if plans.Profile == "release" && plans.Shards > 1 && plans.ShardIndex < 0 {
+		s.shardedParent = true
+		if err = runShardedRelease(ctx, s, plans); err != nil {
+			return err
+		}
+		return plans.validate()
+	}
 	if err = execute(ctx, s, plans); err != nil {
 		return err
 	}

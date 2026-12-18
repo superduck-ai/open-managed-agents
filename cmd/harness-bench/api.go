@@ -19,9 +19,9 @@ import (
 )
 
 type api struct {
-	base, agent, env, workspace string
-	client                      *http.Client
-	database                    *db.DB
+	orgUUID, base, agent, env, workspace string
+	client                               *http.Client
+	database                             *db.DB
 }
 
 type event struct {
@@ -37,7 +37,10 @@ type event struct {
 	Type      string  `json:"type"`
 	Processed *string `json:"processed_at"`
 	Content   []block `json:"content"`
-	Delta     struct {
+	Error     struct {
+		Type string `json:"type"`
+	} `json:"error"`
+	Delta struct {
 		Content block `json:"content"`
 	} `json:"delta"`
 }
@@ -99,7 +102,7 @@ func (a *api) request(ctx context.Context, path, key string, input any) (*http.R
 }
 
 func (a *api) call(ctx context.Context, path, key string, input any) (response, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	var result response
 	r, err := a.request(ctx, path, key, input)
@@ -116,11 +119,16 @@ func (a *api) setup(ctx context.Context, cfg config.Config, endpoint string) err
 	if err != nil {
 		return err
 	}
-	a.client = &http.Client{Jar: jar}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 256
+	tr.MaxIdleConnsPerHost = 128
+	tr.IdleConnTimeout = 90 * time.Second
+	a.client = &http.Client{Jar: jar, Transport: tr}
 	key, err := a.database.GetAPIKey(ctx, auth.HashAPIKey(config.DefaultAPIKey))
 	if err != nil {
 		return err
 	}
+	a.orgUUID = key.OrganizationUUID.String()
 	a.workspace = key.WorkspaceUUID.String()
 	_, err = a.call(ctx, "/api/auth/verify_magic_link", "", map[string]any{"credentials": map[string]string{"method": "code", "code": "123456", "email_address": cfg.Bootstrap.UserEmail}})
 	if err != nil {
@@ -275,22 +283,29 @@ func (a *api) reconnect(ctx context.Context, path, cursor string, ids, texts []s
 }
 
 func (a *api) eventHistory(ctx context.Context, prefix string) ([]event, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	events, _, err := a.eventHistoryWithPages(ctx, prefix)
+	return events, err
+}
+
+func (a *api) eventHistoryWithPages(ctx context.Context, prefix string) ([]event, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	base := prefix + "/events?order=asc&limit=100"
 	seen := map[string]bool{}
 	var events []event
+	pages := 0
 	for path := base; ; {
 		page, err := a.call(ctx, path, "", nil)
 		if err != nil {
-			return nil, err
+			return nil, pages, err
 		}
+		pages++
 		events = append(events, page.Data...)
 		if page.NextPage == "" {
-			return events, nil
+			return events, pages, nil
 		}
 		if seen[page.NextPage] {
-			return nil, errors.New("repeated history cursor")
+			return nil, pages, errors.New("repeated history cursor")
 		}
 		seen[page.NextPage] = true
 		path = base + "&page=" + url.QueryEscape(page.NextPage)

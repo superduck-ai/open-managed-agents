@@ -289,7 +289,11 @@ func (b *bench) startNetChaosLoad(ctx context.Context, state *netChaosLoadState,
 }
 
 func (b *bench) runChaosLoadItem(ctx context.Context, state *netChaosLoadState, sess db.Session, id string) {
-	tr := newTrial(task(id, "baseline", 1))
+	b.runChaosLoadItemWithFault(ctx, state, sess, id, "baseline")
+}
+
+func (b *bench) runChaosLoadItemWithFault(ctx context.Context, state *netChaosLoadState, sess db.Session, id, fault string) {
+	tr := newTrial(task(id, fault, 1))
 	tr.release()
 	b.sim.active.Store(sess.UUID, tr)
 	b.sim.active.Store(id, tr)
@@ -317,7 +321,11 @@ func (b *bench) runChaosLoadItem(ctx context.Context, state *netChaosLoadState, 
 }
 
 func (b *bench) runChaosMultiItem(ctx context.Context, state *netChaosLoadState, sess db.Session, id string) {
-	tr := newTrial(task(id, "baseline", 3))
+	b.runChaosMultiItemWithFault(ctx, state, sess, id, "baseline", 3)
+}
+
+func (b *bench) runChaosMultiItemWithFault(ctx context.Context, state *netChaosLoadState, sess db.Session, id, fault string, totalTurns int) {
+	tr := newTrial(task(id, fault, totalTurns))
 	tr.release()
 	b.sim.active.Store(sess.UUID, tr)
 	b.sim.active.Store(id, tr)
@@ -325,14 +333,14 @@ func (b *bench) runChaosMultiItem(ctx context.Context, state *netChaosLoadState,
 	defer b.sim.active.Delete(id)
 	path := "/v1/sessions/" + sess.ExternalID
 	var ids []string
-	for turn := range 3 {
+	for turn := range totalTurns {
 		rec, err := b.submitRetrying(ctx, path, tr.Inputs[turn], &state.retried)
 		if err != nil {
 			state.recordErr(fmt.Errorf("chaos multi-turn %d: %w", turn+1, err))
 			return
 		}
 		ids = append(ids, rec)
-		step := newTrial(plan{ID: id, Fault: "baseline", Turns: turn + 1, Inputs: tr.Inputs[:turn+1], Expected: tr.Expected[:turn+1]})
+		step := newTrial(plan{ID: id, Fault: fault, Turns: turn + 1, Inputs: tr.Inputs[:turn+1], Expected: tr.Expected[:turn+1]})
 		step.release()
 		if err = b.verifyRetrying(ctx, step, sess, ids); err != nil {
 			state.recordErr(fmt.Errorf("chaos multi-turn verify %d: %w", turn+1, err))

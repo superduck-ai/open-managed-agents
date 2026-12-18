@@ -31,6 +31,7 @@ var (
 	ErrSessionInterruptTargetInvalid  = errors.New("interrupt target is terminated or invalid")
 	ErrSessionInputConflict           = errors.New("session cannot accept input")
 	ErrSubagentCapacityReached        = errors.New("subagent child thread limit reached")
+	ErrHarnessTurnQueueFull           = errors.New("session queued turn limit reached")
 	ErrSessionToolUseNotPending       = fmt.Errorf("%w: tool use is not pending", ErrSessionInputConflict)
 	ErrSessionToolConfirmationInvalid = errors.New("tool confirmation requires a pending ask event")
 	ErrInvalidCursor                  = errors.New("invalid page cursor")

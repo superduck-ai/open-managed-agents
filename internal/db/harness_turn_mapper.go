@@ -43,6 +43,7 @@ type harnessSessionTurnRow struct {
 
 type HarnessTurnMapper interface {
 	Insert(ctx context.Context, params harnessTurnInsertParams) error
+	CountQueuedForSession(ctx context.Context, sessionUUID string, limit int) (int, error)
 	Find(ctx context.Context, ref HarnessTurnRef) (harnessSessionTurnRow, bool, error)
 	FindFirstPending(ctx context.Context, ref HarnessTurnRef) (string, bool, error)
 	FindDispatchable(ctx context.Context, ref HarnessTurnRef) (harnessSessionTurnRow, bool, error)

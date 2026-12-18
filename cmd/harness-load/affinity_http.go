@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"sync"
@@ -89,10 +90,19 @@ type httpAffinityStore struct {
 }
 
 func newHTTPAffinityStore(baseURL string) *httpAffinityStore {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 256
+	tr.MaxIdleConnsPerHost = 256
+	tr.IdleConnTimeout = 90 * time.Second
 	return &httpAffinityStore{
 		baseURL: baseURL,
-		client:  &http.Client{Timeout: 2 * time.Second},
+		client:  &http.Client{Timeout: 2 * time.Second, Transport: tr},
 	}
+}
+
+func discardResponseBody(resp *http.Response) {
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
 }
 
 func (s *httpAffinityStore) Get(ctx context.Context, sessionUUID string) (harnessworker.AffinityEntry, bool, error) {
@@ -104,7 +114,7 @@ func (s *httpAffinityStore) Get(ctx context.Context, sessionUUID string) (harnes
 	if err != nil {
 		return harnessworker.AffinityEntry{}, false, err
 	}
-	defer resp.Body.Close()
+	defer discardResponseBody(resp)
 	if resp.StatusCode == http.StatusNotFound {
 		return harnessworker.AffinityEntry{}, false, nil
 	}
@@ -132,7 +142,7 @@ func (s *httpAffinityStore) Set(ctx context.Context, sessionUUID string, entry h
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer discardResponseBody(resp)
 	if resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("affinity http put status %d", resp.StatusCode)
 	}

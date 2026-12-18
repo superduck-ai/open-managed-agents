@@ -25,6 +25,7 @@ func TestMapSessionLoadError(t *testing.T) {
 		{name: "file path conflict", cause: db.ErrFilestorePathExists, kind: apperr.Conflict, message: "File resource mount_path conflicts with the session filesystem"},
 		{name: "memory store limit", cause: &db.SessionMemoryStoreLimitError{Limit: sessionresource.MaxMemoryStores}, kind: apperr.InvalidArgument, message: "at most 8 memory stores are allowed"},
 		{name: "memory store duplicate", cause: &db.SessionMemoryStoreDuplicateError{}, kind: apperr.InvalidArgument, message: "memory_store_id must be unique"},
+		{name: "turn queue full", cause: db.ErrHarnessTurnQueueFull, kind: apperr.RateLimited, message: "Session already has 8 queued turns; wait for pending turns to complete or interrupt the session before sending more messages"},
 		{name: "unexpected failure", cause: errors.New("database failed"), kind: apperr.Internal, message: "Session operation failed"},
 	}
 	for _, test := range tests {
@@ -89,5 +90,13 @@ func TestMapSessionCreateErrorKeepsIdentityRaceOutOfInternal(t *testing.T) {
 	}
 	if _, ok := mapSessionCreateError(db.ErrPreconditionFailed); ok {
 		t.Fatal("unrelated precondition was mapped as an identity error")
+	}
+	queued, ok := mapSessionCreateError(db.ErrHarnessTurnQueueFull)
+	if !ok {
+		t.Fatal("queued turn limit error was not mapped")
+	}
+	appErr, ok = errors.AsType[*apperr.Error](queued)
+	if !ok || appErr.Kind != apperr.RateLimited {
+		t.Fatalf("queued turn limit error = %v", queued)
 	}
 }

@@ -1,0 +1,236 @@
+name: Cloud Harness reliability
+
+on:
+  pull_request:
+    paths:
+      - 'cmd/harness-bench/**'
+      - 'cmd/harness-load/**'
+      - 'cmd/oma-harness-worker/**'
+      - 'cmd/oma-server/**'
+      - 'cmd/oma-tool-worker/**'
+      - 'internal/cloudharness/**'
+      - 'internal/codesessions/**'
+      - 'internal/harnesssupervisor/**'
+      - 'internal/harnessworker/**'
+      - 'internal/sessions/**'
+      - 'deploy/docker-compose/harness-bench*.yaml'
+      - '.github/workflows/cloud-harness-reliability.yml'
+  schedule:
+    - cron: '0 19 * * *'
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: Gate tier to execute (pr, nightly, or release)
+        type: choice
+        default: pr
+        options:
+          - pr
+          - nightly
+          - release
+      release_shards:
+        description: Number of parallel isolated stacks for release acceptance
+        type: string
+        default: '10'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cloud-harness-reliability-${{ github.ref }}-${{ inputs.tier || github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  schedule-gate:
+    name: Schedule and model regression gate
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || inputs.tier == 'pr' || inputs.tier == 'nightly'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate Go sources
+        run: ./scripts/generate-go.sh
+      - name: Run harness-bench unit tests
+        run: go test -count=1 ./cmd/harness-bench/...
+      - name: Run Quint regressions and JetStream scale tests
+        run: |
+          go test -race -count=1 ./internal/harnessworker ./internal/harnesssupervisor -run '^TestQuintCounterexample'
+          go test -race -count=1 ./internal/harnessworker -run '^(TestJetStreamConsumerMaxAckPendingSupportsOverThousandInFlight|TestLargeScale256WorkerPullFanOutAndScaleChurn)$'
+      - name: Run harness-load quick mixed baseline gate
+        run: go run ./cmd/harness-load -profile quick -mode all -lane mixed -check-baseline
+
+  pr-harness-smoke:
+    name: PR harness smoke and v2
+    if: github.event_name == 'pull_request' || inputs.tier == 'pr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Pull harness-bench images
+        run: |
+          for image in postgres:17 redis:8 nats:2.14.6-alpine pgsty/minio:latest; do
+            docker pull "$image"
+          done
+      - name: Generate and build harness-bench
+        run: |
+          mkdir -p tmp/bin
+          ./scripts/generate-go.sh
+          go build -o tmp/bin/harness-bench ./cmd/harness-bench
+      - name: Run smoke and v2 fault recovery suites
+        run: |
+          set -o pipefail
+          smoke_dir=$(tmp/bin/harness-bench run --profile smoke --seed 42 --timing prod-timing | tee /dev/stderr | head -n 1)
+          jq -e '.status == "passed" and .cleanup_ok == true and .planned == 12 and .passed == 12 and .hits == 1 and ((.kv_cache.breakpoint_limit_violations // 0) == 0)' "$smoke_dir/report.json"
+          v2_dir=$(tmp/bin/harness-bench run --profile v2 --seed 42 --timing prod-timing | tee /dev/stderr | head -n 1)
+          jq -e '.status == "passed" and .cleanup_ok == true and .planned == 12 and .passed == 12 and .hits == 12 and ((.kv_cache.breakpoint_limit_violations // 0) == 0)' "$v2_dir/report.json"
+      - name: Clean up isolated stacks
+        if: always()
+        run: tmp/bin/harness-bench gc
+      - name: Upload PR harness verdicts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr-harness-verdicts
+          path: |
+            tmp/harness-bench/*/report.json
+            tmp/harness-bench/*/report.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  nightly-load-full:
+    name: Nightly harness-load full gate
+    if: github.event_name == 'schedule' || inputs.tier == 'nightly'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate Go sources
+        run: ./scripts/generate-go.sh
+      - name: Run harness-load full mixed baseline gate
+        run: go run ./cmd/harness-load -profile full -mode all -lane mixed -check-baseline
+
+  nightly-chaos-matrix:
+    name: Nightly chaos (${{ matrix.name }})
+    if: github.event_name == 'schedule' || inputs.tier == 'nightly'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: standard
+            args: run --profile standard --seed 42 --timing prod-timing
+          - name: quorum
+            args: run --profile infra-load --strategy quorum --rps 6 --seed 42
+          - name: jetstream-full
+            args: run --profile infra-load --strategy jetstream-full --rps 6 --seed 42
+          - name: pg-failover
+            args: run --profile infra-load --strategy pg-failover --rps 6 --seed 42
+          - name: api-failover
+            args: run --profile api-failover --rps 6 --seed 42
+          - name: oom
+            args: run --profile oom --rps 6 --seed 42
+          - name: net-chaos
+            args: run --profile net-chaos --rps 6 --seed 42
+          - name: long-compaction
+            args: run --profile long-compaction --rps 6 --seed 42
+          - name: provider-chaos
+            args: run --profile provider-chaos --seed 42
+          - name: chaos-load
+            args: run --profile chaos-load --rps 8 --seed 42
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Pull harness-bench images
+        run: |
+          for image in postgres:17 redis:8 nats:2.14.6-alpine pgsty/minio:latest; do
+            docker pull "$image"
+          done
+          if [ "${{ matrix.name }}" = "oom" ]; then
+            docker pull alpine:3.21
+          fi
+      - name: Generate and build harness-bench
+        run: |
+          mkdir -p tmp/bin
+          ./scripts/generate-go.sh
+          go build -o tmp/bin/harness-bench ./cmd/harness-bench
+      - name: Execute scenario
+        run: |
+          set -o pipefail
+          run_dir=$(tmp/bin/harness-bench ${{ matrix.args }} | tee /dev/stderr | head -n 1)
+          jq -e '.status == "passed" and .cleanup_ok == true and ((.kv_cache.breakpoint_limit_violations // 0) == 0)' "$run_dir/report.json"
+      - name: Clean up isolated stacks
+        if: always()
+        run: tmp/bin/harness-bench gc
+      - name: Upload nightly chaos verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-chaos-${{ matrix.name }}
+          path: |
+            tmp/harness-bench/*/report.json
+            tmp/harness-bench/*/report.md
+          retention-days: 14
+          if-no-files-found: warn
+
+  release-acceptance:
+    name: Pre-release 10000-task sharded acceptance
+    if: inputs.tier == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Pull harness-bench images
+        run: |
+          for image in postgres:17 redis:8 nats:2.14.6-alpine pgsty/minio:latest; do
+            docker pull "$image"
+          done
+      - name: Generate and build harness-bench
+        run: |
+          mkdir -p tmp/bin
+          ./scripts/generate-go.sh
+          go build -o tmp/bin/harness-bench ./cmd/harness-bench
+      - name: Calibrate with standard profile
+        run: |
+          set -o pipefail
+          std_dir=$(tmp/bin/harness-bench run --profile standard --seed 42 --timing prod-timing | tee /dev/stderr | head -n 1)
+          jq -e '.status == "passed" and .cleanup_ok == true and .planned == 200 and .passed == 200 and .hits == 16' "$std_dir/report.json"
+      - name: Run sharded release acceptance
+        env:
+          RELEASE_SHARDS: ${{ inputs.release_shards || '10' }}
+        run: |
+          set -o pipefail
+          rel_dir=$(tmp/bin/harness-bench run --profile release --seed 42 --timing prod-timing --shards "$RELEASE_SHARDS" | tee /dev/stderr | head -n 1)
+          jq -e '.status == "passed" and .cleanup_ok == true and .planned == 10000 and .passed == 10000 and .hits == 300 and ((.kv_cache.breakpoint_limit_violations // 0) == 0)' "$rel_dir/report.json"
+      - name: Clean up isolated stacks
+        if: always()
+        run: tmp/bin/harness-bench gc
+      - name: Upload release acceptance verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-acceptance-verdict
+          path: |
+            tmp/harness-bench/*/report.json
+            tmp/harness-bench/*/report.md
+            tmp/harness-bench/*/manifest.json
+          retention-days: 30
+          if-no-files-found: warn

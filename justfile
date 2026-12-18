@@ -185,6 +185,27 @@ schedule-gate: model-regressions
   go test -race -count=1 ./internal/harnessworker -run '^(TestJetStreamConsumerMaxAckPendingSupportsOverThousandInFlight|TestLargeScale256WorkerPullFanOutAndScaleChurn)$'
   go run ./cmd/harness-load -profile quick -mode all -lane mixed -check-baseline
 
+harness-gate-pr: schedule-gate
+  go test -count=1 ./cmd/harness-bench/...
+  go run ./cmd/harness-bench run --profile smoke --seed 42 --timing prod-timing
+
+harness-gate-nightly: generate
+  go run ./cmd/harness-load -profile full -mode all -lane mixed -check-baseline
+  go run ./cmd/harness-bench run --profile standard --seed 42 --timing prod-timing
+  go run ./cmd/harness-bench run --profile infra-load --strategy quorum --rps 6 --seed 42
+  go run ./cmd/harness-bench run --profile infra-load --strategy jetstream-full --rps 6 --seed 42
+  go run ./cmd/harness-bench run --profile infra-load --strategy pg-failover --rps 6 --seed 42
+  go run ./cmd/harness-bench run --profile api-failover --rps 6 --seed 42
+  go run ./cmd/harness-bench run --profile oom --rps 6 --seed 42
+  go run ./cmd/harness-bench run --profile net-chaos --rps 6 --seed 42
+  go run ./cmd/harness-bench run --profile long-compaction --rps 6 --seed 42
+  go run ./cmd/harness-bench run --profile provider-chaos --seed 42
+  go run ./cmd/harness-bench run --profile chaos-load --rps 8 --seed 42
+
+harness-gate-release shards="10": generate
+  go run ./cmd/harness-bench run --profile standard --seed 42 --timing prod-timing
+  go run ./cmd/harness-bench run --profile release --seed 42 --timing prod-timing --shards {{quote(shards)}}
+
 model-check:
   bash scripts/check-harness-model.sh test
 

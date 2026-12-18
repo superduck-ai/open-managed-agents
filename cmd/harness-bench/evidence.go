@@ -14,14 +14,14 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 )
 
-func (b *bench) manifest(ctx context.Context, s *suite) (map[string]any, error) {
+func baseManifest(ctx context.Context, binDir string, s *suite) (map[string]any, error) {
 	evidence := map[string]any{"strategy": s.Strategy, "recovery_only": s.RecoveryOnly, "seed": s.Seed, "profile": s.Profile, "build": "go-overlay", "timing": s.benchTiming()}
 	if s.Rate > 0 {
 		evidence["traffic_rps"] = s.Rate
 		evidence["traffic_model_ms"] = loadModelDelay.Milliseconds()
 	}
 	for _, bin := range []string{"oma-server", "oma-harness-worker", "oma-tool-worker"} {
-		f, err := os.Open(filepath.Join(b.dir, bin))
+		f, err := os.Open(filepath.Join(binDir, bin))
 		if err != nil {
 			return nil, err
 		}
@@ -39,6 +39,14 @@ func (b *bench) manifest(ctx context.Context, s *suite) (map[string]any, error) 
 	}
 	evidence["tracked_diff_sha256"] = fmt.Sprintf("%x", sha256.Sum256(diff))
 	evidence["routing"] = "sticky-global"
+	return evidence, nil
+}
+
+func (b *bench) manifest(ctx context.Context, s *suite) (map[string]any, error) {
+	evidence, err := baseManifest(ctx, b.dir, s)
+	if err != nil {
+		return nil, err
+	}
 	consumer, err := b.stream.Consumer(ctx, harnessworker.TurnsConsumerName)
 	if err != nil {
 		return nil, err

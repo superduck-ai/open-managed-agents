@@ -67,11 +67,22 @@ func enqueueHarnessTurnTx(ctx context.Context, mapper HarnessTurnMapper, session
 	if err != nil {
 		return err
 	}
-	return mapper.Insert(ctx, harnessTurnInsertParams{
+	return insertHarnessTurnCheckedTx(ctx, mapper, harnessTurnInsertParams{
 		Ref:          harnessTurnRef(session, event.UUID),
 		InputMessage: string(raw),
 		CreatedAt:    event.CreatedAt,
 	})
+}
+
+func insertHarnessTurnCheckedTx(ctx context.Context, mapper HarnessTurnMapper, params harnessTurnInsertParams) error {
+	queued, err := mapper.CountQueuedForSession(ctx, params.Ref.SessionUUID, sessioncontract.HarnessMaxQueuedTurnsPerSession)
+	if err != nil {
+		return err
+	}
+	if queued >= sessioncontract.HarnessMaxQueuedTurnsPerSession {
+		return ErrHarnessTurnQueueFull
+	}
+	return mapper.Insert(ctx, params)
 }
 
 func (r harnessTurnQueueRow) turn() (HarnessTurn, error) {

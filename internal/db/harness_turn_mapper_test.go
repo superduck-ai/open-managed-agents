@@ -25,9 +25,14 @@ func TestHarnessTurnMapperBindings(t *testing.T) {
 		{
 			statement: harnessTurnMapperInsertStatement, bound: buildHarnessTurnMapperInsert(dialect, insertParams),
 			wantID: "HarnessTurnMapper.Insert", wantKind: yourbatis.StatementInsert,
-			wantArgumentNames:          []string{"params.Ref.UUID", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.ParentTurnUUID", "params.DelegationToolUUID", "params.InputMessage", "params.CreatedAt"},
+			wantArgumentNames:          []string{"params.Ref.UUID", "params.Ref.OrganizationUUID", "params.Ref.SessionUUID", "params.Ref.ThreadUUID", "params.ParentTurnUUID", "params.DelegationToolUUID", "params.InputMessage", "params.CreatedAt"},
 			wantSensitiveArgumentNames: []string{"params.InputMessage"},
-			wantSQLFragments:           []string{"INSERT INTO harness_turns", "turn_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid", "VALUES ($1, $2, $3, $4, $5, $6, $7)"},
+			wantSQLFragments:           []string{"INSERT INTO harness_turns", "turn_uuid, organization_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid", "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"},
+		},
+		{
+			statement: harnessTurnMapperCountQueuedForSessionStatement, bound: buildHarnessTurnMapperCountQueuedForSession(dialect, "session", 8),
+			wantID: "HarnessTurnMapper.CountQueuedForSession", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"sessionUUID", "limit"},
+			wantSQLFragments: []string{"SELECT count(*)", "FROM harness_turns", "session_uuid = $1", "state = 'queued'", "LIMIT $2"},
 		},
 		{
 			statement: harnessTurnMapperFindStatement, bound: buildHarnessTurnMapperFind(dialect, ref),

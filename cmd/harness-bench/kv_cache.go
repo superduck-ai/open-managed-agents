@@ -97,6 +97,37 @@ func (k *kvCacheTracker) snapshot() *kvCacheSummary {
 	return &out
 }
 
+func mergeKVCache(items []*kvCacheSummary) *kvCacheSummary {
+	var merged kvCacheSummary
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		merged.TotalRequests += item.TotalRequests
+		merged.ColdRequests += item.ColdRequests
+		merged.WarmRequests += item.WarmRequests
+		merged.PrefixHits += item.PrefixHits
+		merged.PrefixMisses += item.PrefixMisses
+		if item.MaxBreakpoints > merged.MaxBreakpoints {
+			merged.MaxBreakpoints = item.MaxBreakpoints
+		}
+		merged.BreakpointLimitViolations += item.BreakpointLimitViolations
+		for reason, count := range item.MissReasons {
+			if merged.MissReasons == nil {
+				merged.MissReasons = make(map[string]int)
+			}
+			merged.MissReasons[reason] += count
+		}
+	}
+	if merged.TotalRequests == 0 {
+		return nil
+	}
+	if merged.WarmRequests > 0 {
+		merged.WarmPrefixHitRate = float64(merged.PrefixHits) / float64(merged.WarmRequests)
+	}
+	return &merged
+}
+
 func (k *kvCacheSummary) markdown() string {
 	if k == nil || k.TotalRequests == 0 {
 		return ""

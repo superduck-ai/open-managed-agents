@@ -2,6 +2,7 @@
 CREATE TABLE harness_inputs (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     input_uuid uuid NOT NULL UNIQUE,
+    organization_uuid uuid NOT NULL,
     session_uuid uuid NOT NULL,
     input_message jsonb NOT NULL CHECK (jsonb_typeof(input_message) = 'object'),
     state text NOT NULL DEFAULT 'queued' CHECK (state IN ('queued', 'claimed', 'cancelled')),
@@ -12,8 +13,8 @@ CREATE TABLE harness_inputs (
 CREATE INDEX harness_inputs_queue_idx ON harness_inputs (session_uuid, id) WHERE state = 'queued';
 CREATE INDEX harness_inputs_unpublished_idx ON harness_inputs (id) WHERE state = 'queued' AND published_at IS NULL;
 
-INSERT INTO harness_inputs (input_uuid, session_uuid, input_message, state, created_at)
-SELECT e.uuid, e.session_uuid,
+INSERT INTO harness_inputs (input_uuid, organization_uuid, session_uuid, input_message, state, created_at)
+SELECT e.uuid, e.organization_uuid, e.session_uuid,
     jsonb_build_object('legacy_event', e.payload, 'payload_blob_uuid', e.payload_blob_uuid),
     CASE WHEN t.execution_input_uuid IS NULL THEN 'queued' ELSE 'claimed' END,
     e.created_at

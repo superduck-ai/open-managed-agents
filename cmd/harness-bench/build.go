@@ -169,7 +169,28 @@ func (s *stack) instrumentTurnDispatch(src string) (string, error) {
 	return src, nil
 }
 
+func installPrebuiltBinaries(srcDir, dstDir string) error {
+	for _, bin := range []string{"oma-server", "oma-harness-worker", "oma-tool-worker"} {
+		src := filepath.Join(srcDir, bin)
+		dst := filepath.Join(dstDir, bin)
+		if err := os.Link(src, dst); err == nil {
+			continue
+		}
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(dst, data, 0700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *stack) build(ctx context.Context) error {
+	if s.prebuiltDir != "" {
+		return installPrebuiltBinaries(s.prebuiltDir, s.dir)
+	}
 	dir := s.dir
 	files := map[string]string{}
 	paths := overlayPaths

@@ -290,9 +290,9 @@ func seedQueuedSweepTurns(t *testing.T, raw *sql.DB, h *Handler, n int) []db.Har
  ), active AS (
  INSERT INTO code_sessions (external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, environment_uuid, environment_external_id, status, metadata, current_worker_epoch)
  SELECT 'cse_'||s.uuid, s.organization_uuid,s.workspace_uuid,s.uuid,s.external_id,s.environment_uuid,s.environment_external_id,'active','{}',1 FROM sessions s JOIN queued q ON q.session_uuid=s.uuid
- RETURNING session_uuid)
- INSERT INTO harness_turns (turn_uuid,session_uuid,thread_uuid,input_message,created_at)
- SELECT gen_random_uuid(),session_uuid,session_uuid,'{"text":"queued"}',now()-interval '1 minute' FROM active`, n)
+ RETURNING organization_uuid, session_uuid)
+ INSERT INTO harness_turns (turn_uuid,organization_uuid,session_uuid,thread_uuid,input_message,created_at)
+ SELECT gen_random_uuid(),organization_uuid,session_uuid,session_uuid,'{"text":"queued"}',now()-interval '1 minute' FROM active`, n)
 	if err != nil {
 		t.Fatal(err)
 	}

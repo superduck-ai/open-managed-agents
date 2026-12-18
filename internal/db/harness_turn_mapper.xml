@@ -23,9 +23,19 @@
           )
     </sql>
     <insert id="Insert" result="exec">
-        INSERT INTO harness_turns (turn_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid, input_message, created_at)
-        VALUES (#{params.Ref.UUID}, #{params.Ref.SessionUUID}, #{params.Ref.ThreadUUID}, #{params.ParentTurnUUID}, #{params.DelegationToolUUID}, #{params.InputMessage,sensitive=true}, #{params.CreatedAt})
+        INSERT INTO harness_turns (turn_uuid, organization_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid, input_message, created_at)
+        VALUES (#{params.Ref.UUID}, #{params.Ref.OrganizationUUID}, #{params.Ref.SessionUUID}, #{params.Ref.ThreadUUID}, #{params.ParentTurnUUID}, #{params.DelegationToolUUID}, #{params.InputMessage,sensitive=true}, #{params.CreatedAt})
     </insert>
+    <select id="CountQueuedForSession" result="one" resultType="int">
+        SELECT count(*)
+        FROM (
+            SELECT 1
+            FROM harness_turns
+            WHERE session_uuid = #{sessionUUID}
+              AND state = 'queued'
+            LIMIT #{limit}
+        ) q
+    </select>
     <select id="Find" result="optional" resultType="harnessSessionTurnRow">
         SELECT <include refid="sessionColumns"/>
         FROM harness_turns

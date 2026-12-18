@@ -58,6 +58,9 @@ type stack struct {
 	withPeer                    bool
 	webhook                     bool
 	sandboxLoss                 bool
+	realSandbox                 bool
+	providerChaos               bool
+	chaosLoad                   bool
 	toolLoss                    bool
 	responseLoss                bool
 	settlement                  bool
@@ -65,6 +68,9 @@ type stack struct {
 	loadedInfra                 bool
 	netChaos                    bool
 	oomMode                     bool
+	releaseMode                 bool
+	shardedParent               bool
+	prebuiltDir                 string
 	oomContainer                string
 	pgPrimary                   string
 	standbyAddr                 string
@@ -202,6 +208,9 @@ func (s *stack) cleanup() error {
 	for _, p := range s.children {
 		err = errors.Join(err, p.stop())
 	}
+	if s.shardedParent {
+		return os.RemoveAll(s.dir)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if s.oomContainer != "" {
@@ -237,13 +246,22 @@ func (s *stack) configure(ctx context.Context) error {
 	if err := s.configureServiceProxies(addr); err != nil {
 		return err
 	}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	bindAddr := "127.0.0.1:0"
+	if s.realSandbox {
+		bindAddr = "0.0.0.0:0"
+	}
+	l, err := net.Listen("tcp", bindAddr)
 	if err != nil {
 		return err
 	}
+	port := strconv.Itoa(l.Addr().(*net.TCPAddr).Port)
 	api := l.Addr().String()
 	l.Close()
-	s.url = "http://" + api
+	if s.realSandbox {
+		s.url = "http://127.0.0.1:" + port
+	} else {
+		s.url = "http://" + api
+	}
 	if err = keys(s.dir); err != nil {
 		return err
 	}
@@ -263,17 +281,32 @@ func (s *stack) configure(ctx context.Context) error {
 	if s.strategy == scaleMigrationStrategy {
 		dbCfg["max_conns"] = 12
 	}
+	codeSessionCfg := map[string]string{
+		"brain_claim_token_file":       s.dir + "/claim",
+		"jwt_signing_private_key_file": s.dir + "/jwt.pem",
+		"upstream_proxy_ca_key_file":   s.dir + "/ca.pem",
+	}
+	if s.realSandbox {
+		codeSessionCfg["sandbox_api_base_url"] = "http://host.docker.internal:" + port
+	}
+	envRunnerCfg := map[string]any{"enabled": true, "cloud_harness": true}
+	if s.realSandbox {
+		envRunnerCfg["agent_mode"] = "brain"
+		if artifact := resolveRealManagerArtifact(); len(artifact) > 0 {
+			envRunnerCfg["manager_artifact"] = artifact
+		}
+	}
 	settings := map[string]any{
 		"pricing": map[string]bool{"read_only": true},
 		"env":     "dev", "server": map[string]string{"addr": api},
-		"environment_runner": map[string]bool{"enabled": true, "cloud_harness": true},
+		"environment_runner": envRunnerCfg,
 		"database":           dbCfg,
 		"redis":              map[string]string{"url": "redis://" + addr["redis"]},
 		"nats":               map[string]any{"url": "nats://" + addr["nats1"] + ",nats://" + addr["nats2"] + ",nats://" + addr["nats3"]},
 		"tunnel":             map[string]string{"public_base_url": s.url},
 		"storage":            map[string]any{"type": "s3", "s3": map[string]any{"endpoint": "http://" + addr["minio"], "bucket": "bench", "region": "us-east-1", "access_key_id": "benchlocal", "secret_access_key": "benchlocalonly", "force_path_style": true}},
 		"vault":              map[string]any{"master_key": map[string]any{"version": 1, "kek": base64.StdEncoding.EncodeToString(key)}},
-		"code_session":       map[string]string{"brain_claim_token_file": s.dir + "/claim", "jwt_signing_private_key_file": s.dir + "/jwt.pem", "upstream_proxy_ca_key_file": s.dir + "/ca.pem"},
+		"code_session":       codeSessionCfg,
 	}
 	if s.priced {
 		if err := s.ledgerPricing(settings); err != nil {
@@ -285,6 +318,8 @@ func (s *stack) configure(ctx context.Context) error {
 	}
 	if s.sandboxLoss {
 		settings["e2b"] = map[string]string{"api_url": s.endpoint, "api_key": "e2b_0000000000000000000000000000000000000000"}
+	} else if s.realSandbox {
+		settings["e2b"] = resolveRealE2BConfig()
 	}
 	path := filepath.Join(s.dir, "config.json")
 	if err = writeJSON(path, settings); err != nil {
@@ -312,7 +347,7 @@ func (s *stack) configureServiceProxies(addr map[string]string) error {
 		names = []string{"postgres"}
 	} else if redisFault(s.strategy) {
 		names = []string{"redis"}
-	} else if s.netChaos {
+	} else if s.netChaos || s.chaosLoad {
 		names = []string{"postgres", "redis", "nats1", "nats2", "nats3"}
 	} else if s.loadedInfra {
 		names = []string{"postgres", "nats1", "nats2", "nats3"}
@@ -325,7 +360,7 @@ func (s *stack) configureServiceProxies(addr map[string]string) error {
 		if err != nil {
 			return err
 		}
-		link.allowChaos = s.netChaos
+		link.allowChaos = s.netChaos || s.chaosLoad
 		if wireExperiment(s.strategy) {
 			link.capture.Store(&pgCapture{})
 		}

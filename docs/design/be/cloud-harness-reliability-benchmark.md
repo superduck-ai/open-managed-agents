@@ -173,6 +173,7 @@ just harness-bench run --case F12-before,F12-after,F13
 just harness-bench run --profile soak --duration 24h --interval 10s --seed 42
 just harness-bench run --profile standard --timing prod-timing
 just harness-bench run --profile release --timing prod-timing
+just harness-bench run --profile release --seed 42 --timing prod-timing --shards 10
 just harness-bench replay <run-id> --case <case-id>
 just harness-bench gc
 ```
@@ -1559,6 +1560,179 @@ flowchart LR
 
 详见 `tmp/harness-bench/v368/report.md`。
 
+### V3.69 网络抖动、丢包、半开连接和间歇性故障
+
+```mermaid
+flowchart LR
+    L["全链路 TCP 代理 (PG + Redis + NATS×3) + 6 RPS + 6×3轮对话"] --> P1["阶段1: 15-85ms随机抖动 + 1.2%主动断连 (~10s)"]
+    P1 --> P2["阶段2: 全链路单向半开静默阻断 (half-open 2.5-4s) + 在途回合"]
+    P2 --> P3["阶段3: 4轮间歇震荡 cut/heal (PG/NATS/Redis)"]
+    P3 --> V["收敛: 270/270 幂等零重 + 6/6 多轮 + 金丝雀 + Queue=0"]
+```
+
+使用 `just harness-bench run --profile net-chaos --rps 6 --seed 42` 执行全链路传输层混沌验证：通过 `partitionLink` 为 PostgreSQL、Redis 与 3 节点 JetStream（`nats1`–`nats3`）全部启用动态混沌代理，在 45s 持续 6 RPS 并发流量（270 会话，含同 `Idempotency-Key` 重试与二次幂等提交）及 6 条 3 轮多轮对话运行期间，按固定随机种子依次注入随机抖动（`15–85 ms`）、1.2% 断连丢包、无 FIN/RST 的单向半开静默阻断（配合在途 `net-chaos-half-open` 回合）以及 4 轮多组件间歇震荡（`cut` 1.5–2.0s 后 `heal`）。
+
+- **验证范围与通过标准**：`JitteredWrites > 0`、`DroppedConns > 0`、`HalfOpenWrites > 0 && HalfOpenCompleted`、`FlapCycles == 4`、`FlapDisconnected > 0 && FlapRefused > 0`、`RetriedRequests > 0`、3 个 Worker PID 全程不变且健康就绪（`WorkersIntact=true`）、故障期与恢复后双金丝雀通过，以及 `270/270` 并发负载与 `6/6` 多轮会话历史校验全部通过。
+- **实测结果（两轮均 `status=passed`、`cleanup_ok=true`）**：
+  - 第 1 轮（`6c7e911dfbe64c31a9adecbe674f40d5`）：`JitteredWrites=6682`、`DroppedConns=78`、`HalfOpenWrites=166`（`Completed=true`）、`Flap(4轮): disconn=205, refused=1773`、`Retried=60`、`LoadVerified=270/270`（`0 missed`）、`MultiTurnVerified=6/6`、`canary_ms=[198, 296]`。
+  - 第 2 轮（`fee7bf8013b443e6b44ecb5f5493b7c5`）：`JitteredWrites=6990`、`DroppedConns=83`、`HalfOpenWrites=175`（`Completed=true`）、`Flap(4轮): disconn=216, refused=1510`、`Retried=68`、`LoadVerified=270/270`（`0 missed`）、`MultiTurnVerified=6/6`、`canary_ms=[1217, 184]`。
+
+详见 `tmp/harness-bench/v369/report.md`。
+
+### V3.71 超长会话、多次压缩和跨 Worker 恢复
+
+```mermaid
+flowchart LR
+    P1["阶段1-3: w1 两次主动压缩 → 冷切换 w2 (+2压缩) → 回到 w1 触发陈旧 L1 compaction_sync (+1压缩)"] --> P4["阶段4: w1 第6次主动压缩提交前 SIGKILL → 存活 Worker 接管提交 + 金丝雀"]
+    P4 --> P5["阶段5: 被动溢出400 → 摘要先提交后 SIGKILL 宿主 → 新 Worker 续跑且 dup=0"]
+    P5 --> P6["阶段6-7: w3 (+2主动压缩) → 重启 w1 陈旧 L2 磁盘同步 → 优雅 SIGTERM 交接 → 第60轮收敛"]
+    P6 --> A["全量核对: PG 全量检查点逆向遍历 + 6页事件分页 + SSE 断线重放 + 双16轮并行压缩会话 + 360并发负载"]
+```
+
+使用 `go run ./cmd/harness-bench run --profile long-compaction --rps 6 --seed 42` 执行超长会话、多次压缩与跨 Worker 恢复验证：在 `96K` 上下文窗口模型配置（`compact/claude-compact-96k`、`context_window=96000`、`max_output_tokens=4096`、`longCompactPadChars=11500`）下，主会话连续执行 60 轮问答并在 6 RPS（60s = 360 条常规背景负载）与 2 条 16 轮多压缩并行伴随会话同时压测期间，串联主动阈值压缩（`TriggerPressure`）、被动溢出压缩（`TriggerContextOverflow`）、冷热跨 Worker 切换与进程崩溃恢复：
+
+- **五重跨 Worker 恢复与缓存一致性**：
+  1. **冷 Worker 切换**：`w1` 完成前 2 次主动压缩及 1 轮预热后切到无缓存的 `w2` 继续执行至第 4 次压缩。
+  2. **陈旧 L1 内存协调**：切回在 `w1` 时触发 `tiered.Cache` `compaction_sync`（`StaleL1SyncDelta >= 1`），拒绝回退旧摘要或旧消息。
+  3. **压缩提交前骤死（`SIGKILL`）**：`w1` 在第 6 次主动压缩摘要响应阻塞时被 `SIGKILL`，存活 Worker 以更高 `epoch` 接管重试并唯一提交（期间完成并发金丝雀），同时确认 `w1` 磁盘 L2 JSONL 文件留存陈旧状态（`StaleL2FileExisted=true`）。
+  4. **溢出压缩提交后骤死（`SIGKILL`）**：紧接下一轮触发 `400 prompt is too long` 被动压缩并在摘要落库（摘要覆盖序号与 SHA-256 已更新）后、主回答发送前 `SIGKILL` 宿主 Worker；存活 Worker 直接基于新检查点续跑完成该轮，且未重发任何摘要请求（`PostCommitDuplicateSummaries == 0`）。
+  5. **重启陈旧 L2 磁盘同步 + 优雅 `SIGTERM` 交接**：切换 `w3` 完成 2 轮主动压缩后切回重启的 `w1`，校验重启后冷 L1 从陈旧 L2 JSONL 触发 `compaction_sync`（`StaleL2SyncDelta >= 1`），随后对 `w1` 发送 `SIGTERM` 完成排空交接并收尾至第 60 轮。
+- **验证范围与通过标准**：`TurnsCompleted == 60`、`Compactions >= 9`（含 `ReactiveCompactions == 1`）、`SummaryRequests == Compactions + 1`（仅提交前崩溃允许重试 1 次）、单次请求 LLM 上下文长度有界（`MaxMessagesToLLM < 40`）且所有消息标记严格从最新 `SummaryUpTo + 1` 连续递增、PG 全量检查点逆向链表与摘要正文逐条一致、Session/Thread 分页历史均跨 `>= 2` 页且一致、自第 30 轮起的 `Last-Event-ID` SSE 断线重放完整覆盖压缩事件与后续回答、2 条伴随会话各自完成 `>= 2` 次压缩、360 条背景负载与双金丝雀全部通过。
+- **实测结果（两轮均 `status=passed`、`cleanup_ok=true`）**：
+  - 第 1 轮（`ee182c04f059457baa84322fe0fa2717`）：`turns=60`、`compactions=16`（主动 `15` + 被动 `1`、`summary_requests=17`、`max_msgs_to_llm=17`、`distinct_workers=3`）、`cold=w2(true)`、`stale_L1_syncs=+1`、`stale_L2_existed=true`、`stale_L2_syncs=+1`、`mid_compact=36672->36674(epoch=26, 30169ms)`、`post_commit=36674->36673(epoch=28, 30808ms, dup=0)`、`graceful=41111->36673(12805ms)`、`session/thread_pages=6/6`、`sse_replay=true`、`companion=[3, 3]`、`LoadVerified=360/360`（`0 missed`）、`canary_ms=[152, 161]`、`KV Cache warm hit 60.0% (69/115), violations=0`。
+  - 第 2 轮（`fb01ecf8f0a8421c88384995a2e228a1`）：`turns=60`、`compactions=16`（主动 `15` + 被动 `1`、`summary_requests=17`、`max_msgs_to_llm=17`、`distinct_workers=3`）、`cold=w2(true)`、`stale_L1_syncs=+1`、`stale_L2_existed=true`、`stale_L2_syncs=+1`、`mid_compact=54659->54661(epoch=26, 30513ms)`、`post_commit=54661->54660(epoch=28, 30843ms, dup=0)`、`graceful=59031->54660(12897ms)`、`session/thread_pages=6/6`、`sse_replay=true`、`companion=[3, 3]`、`LoadVerified=360/360`（`0 missed`）、`canary_ms=[155, 175]`、`KV Cache warm hit 60.0% (69/115), violations=0`。
+
+详见 `tmp/harness-bench/v371/report.md`。
+
+### V3.72 真实 Sandbox 生命周期与工具副作用
+
+```mermaid
+flowchart LR
+    S1["场景1 真实生命周期: Write → Bash(echo>>log) → Turn2 复用 Bash(wc -l) → archive 30s 内删除容器"] --> S2["场景2 Worker SIGKILL: 真实 Bash 执行 sleep 6 后 SIGKILL 宿主 Worker → 新 Worker/Epoch 接管 · 副作用=1 · Attempt=1"]
+    S2 --> S3["场景3 容器被杀: Bash sleep 75 启动后 docker rm -f → 约75s租约过期检出 failed → Turn2 重建新容器并写入新文件"]
+    S3 --> G["全量核对: Orphans=0 · 金丝雀 · NATS 排空 · KV Cache Warm Hit 100%"]
+```
+
+使用 `go run ./cmd/harness-bench run --profile real-sandbox --seed 42` 接入宿主机真实 `e2b-local`（`http://127.0.0.1:43197`）与真实 Docker 容器镜像 `registry.gz.cvte.cn/oma/managed-agent-sandbox:latest`（通过 `oma-tool-worker` 注入 `environment_runner.manager_artifact` 并在 `agent_mode=brain` 下运行 `environment-manager`）验证真实 Sandbox 生命周期与工具副作用幂等：
+
+- **三段真实容器故障与生命周期场景**：
+  1. **完整生命周期与归档回收**：Turn 1 通过真实 `Write` + `Bash` 写入 `/tmp/v372-<id>.txt` 并追加 1 行日志；Turn 2 复用同一 Sandbox (`reused=true`) 累计 4 次工具调用且文件副作用仅 1 次 (`side_effects=1`)；调用 `/v1/sessions/{id}/archive` 后 30s 内真实 E2B Docker 容器完全销毁 (`archive_reclaimed=true`)。
+  2. **Bash 执行期间宿主 Harness Worker 进程 `SIGKILL`**：确认真实容器内已写入 `run` 后 `SIGKILL` 宿主 Harness Worker；存活 Worker 在更高 Epoch（`epoch=3`）约 `8.2~8.3s` 接管续跑，同一 `SandboxToolCall` 仅执行 `Attempt=1`，日志行数保持 `1`（无重复执行副作用）。
+  3. **Bash 执行期间底层容器 `docker rm -f`**：确认容器内长任务（`sleep 75`）已启动后执行 `docker rm -f` 直接销毁容器；系统经 `sandboxToolCallRunLease + Grace` (~60s+) 检测运行租约丢失并置工具调用失败，Turn 2 触发续期 `ErrSandboxNotFound` 并自动重建新容器完成文件写入与归档回收。
+- **配置与清理约束**：`oma-server` 绑定 `0.0.0.0:<port>` 并为容器注入 `code_session.sandbox_api_base_url=http://host.docker.internal:<port>`、E2B `sandbox_timeout=120s`、`environment_runner.agent_mode=brain` 及 `manager_artifact`；运行结束后严格断言 `OrphanContainers == 0` 且宿主机无遗留 `oma-bench-*` 或本次新建的 `e2b-envd-*` 容器。
+- **实测结果（连续两轮均 `status=passed`、`cleanup_ok=true`、`Orphans=0`）**：
+  - 第 1 轮（`f8c3c34d2f2947f297004162c7f48ef9`，`duration_ms=133228`）：`Lifecycle(sbx=sbxd15e771a1d6a69ba642d353d, calls=4, side_effects=1, reused=true, archive_reclaimed=true)`、`WorkerCrash(sbx=sbx6d7fe3600361852decc68993, 8729->8730, epoch=3, 8238ms, attempt=1, side_effects=1)`、`ContainerKill(dead=sbx79cab2b7bf55da8e901a1ca4, new=sbxb42c9b6048ac344c4703a06f, detected=true, 74790ms, reprovision=true, content_ok=true)`、`Canary=204ms`、`KV Cache warm hit 100.0% (10/10), violations=0`。
+  - 第 2 轮（`b47bb67a28f64ba983aec8d507730c0a`，`duration_ms=133574`）：`Lifecycle(sbx=sbx43cf2fad9197a0b79e0fe6ba, calls=4, side_effects=1, reused=true, archive_reclaimed=true)`、`WorkerCrash(sbx=sbxd5867594b84be609f11cde96, 25856->25854, epoch=3, 8329ms, attempt=1, side_effects=1)`、`ContainerKill(dead=sbx7cb295e6328dff9b64fa8aea, new=sbx3640f4d824cdf739a6ec9e82, detected=true, 74746ms, reprovision=true, content_ok=true)`、`Canary=204ms`、`KV Cache warm hit 100.0% (10/10), violations=0`。
+
+详见 `tmp/harness-bench/v372/report.md`。
+
+### V3.73 真实模型供应商异常、重试与计费
+
+```mermaid
+flowchart LR
+    T1["1 瞬态 429(Retry-After=1s)→500→200: 同 Epoch 内联重试 3次 · $0.010500"] --> T2["2 延迟 Retry-After=6s (>5s内联阈值): 提交 DeferredRetry + NackWithDelay · Epoch≥2 · $0.010500"]
+    T2 --> T3["3 Pre-Delta 流断连 (message_start 400 in 后 TCP Reset): 计量结算后跨 Epoch 重试 · 总 1400/500 · $0.011700"]
+    T3 --> T4["4 401 authentication_error: 不重试快速终态 · retries_exhausted · $0.000000"]
+    T4 --> T5["5 软预算 $1.00 触发暂停 → 拦截新 user.message(400) → 提额至 $200.00 续跑 · $150.000000"]
+    T5 --> T6["6 真实供应商注错联调 (Messages 429 / OpenAI 503 代理): 1次注入故障后直连真实上游成功"]
+```
+
+使用 `go run ./cmd/harness-bench run --profile provider-chaos --seed 42` 验证模型供应商异常重试策略、跨 Epoch 延迟恢复、流中断计量、软预算门禁与真实供应商协议兼容计费（通过 `totals.ModelCostUSD` 与 `session_cost_rollups` 对账）：
+
+- **六项故障与计费验证场景**：
+  1. **瞬态 `429 -> 500 -> 200` 内联重试**：第 1 次 `429`（`Retry-After: 1`）、第 2 次 `500` 均未超出 5s 内联重试上限，第 3 次成功响应（`1000/500` tokens），仅产生 `1` 条 `span.model_request_end` 且计费精确为 `$0.010500`（`attempts=3`）。
+  2. **超阈值延迟 `Retry-After=6s` 延迟重投递**：`6s > DefaultLLMRetryInlineMaxDelay(5s)` 触发 `DeferredRetryError`，释放租约并经 JetStream `NackWithDelay` 延迟 `~6.3~6.9s` 后在 `Epoch=2` 重试成功，计费仅按唯一成功调用 `$0.010500` 结算（`attempts=2`）。
+  3. **已计量流中断重投（`message_start` 后、首个文本 delta 前 TCP Reset）**：首轮发出 `message_start`（`input_tokens=400`）即劫持关闭连接；因尚未输出可见文本（`stream.emitted=false`）且已产生计量用量（`RequiresSettlement=true`），系统先结算失败尝试的 `400` 输入 token 后跨 `Epoch=2` 重试成功（`1000/500`），累计 `1400/500` tokens、`$0.011700`（`messages=1`，无半截输出残留）。
+  4. **不可重试 `401 authentication_error` 快速失败**：第 1 次即进入终态（`attempts=1`），生成 `session.error(model_request_failed_error)` 与 `session.status_idle(retries_exhausted)`，零 token / `$0.000000` 扣费。
+  5. **软预算熔断、门禁拦截与调额恢复**：采用高价测试模型（`bench-budget/claude-budget-test`，`$50,000/1M` tokens）配合 `$1.00`（`amount="100"`）预算上限创建会话；Turn 1（`$75.00`）完成后触发 `BudgetReachedAt` 置位，期间新的 `user.message` 被 `budgetGate` 拒绝（`400`）；调用 `POST /v1/sessions/{id}` 上调至 `$200.00` 后 Turn 2 恢复完成，总计 `2000/1000` tokens、`$150.000000`。
+  6. **本地真实供应商代理注错联调（Messages + Chat Completions）**：读取本地 `~/.oma-dev/model-providers.yaml`（脚本严禁在报告或日志打印任何 `api_key`），通过本地反向代理为 `messages` 后端首请求注入 `429 (Retry-After=1)`、为 `chat_completions` 后端首请求注入 `503`，随后透传真实上游 `deepseek/deepseek-flash` 返回非空回复并完成真实 token 与费用入账。
+- **实测结果（连续两轮均 `status=passed`、`cleanup_ok=true`）**：
+  - 第 1 轮（`cc529dbc6d7e40b2a365fe1d5c931be1`，`duration_ms=57673`）：`Transient(attempts=3, 1000/500, $0.010500, ends=1)`、`Deferred(attempts=2, 6897ms, epoch=2, 1000/500, $0.010500)`、`StreamEOF(attempts=2, epoch=2, messages=1, 1400/500, $0.011700)`、`Auth401(attempts=1, model_request_failed_error, retries_exhausted, $0.000000)`、`Budget(paused=true, rejected=true, resumed=true, 2000/1000, $150.000000)`、`RealMessages(deepseek/deepseek-flash, injected=1, upstream_ok=1, 310/3, $0.000482)`、`RealOpenAI(deepseek/deepseek-flash, injected=1, upstream_ok=1, 310/17, $0.000488)`、`Canary=162ms`。
+  - 第 2 轮（`2c28e4adfc5d4a16a21c8cd2c75a1d45`，`duration_ms=57582`）：`Transient(attempts=3, 1000/500, $0.010500, ends=1)`、`Deferred(attempts=2, 6336ms, epoch=2, 1000/500, $0.010500)`、`StreamEOF(attempts=2, epoch=2, messages=1, 1400/500, $0.011700)`、`Auth401(attempts=1, model_request_failed_error, retries_exhausted, $0.000000)`、`Budget(paused=true, rejected=true, resumed=true, 2000/1000, $150.000000)`、`RealMessages(deepseek/deepseek-flash, injected=1, upstream_ok=1, 310/18, $0.000489)`、`RealOpenAI(deepseek/deepseek-flash, injected=1, upstream_ok=1, 182/17, $0.000488)`、`Canary=175ms`。
+
+详见 `tmp/harness-bench/v373/report.md`。
+
+### V3.74 持续并发负载下的随机组合故障
+
+```mermaid
+flowchart LR
+    L["持续并发背景负载: 8 RPS × 60s (480 单轮双提交幂等校验 + 8×4 轮有状态多轮会话)"] --> W1["W1..W3 组合波次: 429/500突发+Redis断流 → SIGKILL+NATS Leader杀 → Redis断流+SIGKILL + 波间金丝雀"]
+    W1 --> W4["W4..W6 组合波次: SIGTERM+PG/NATS抖动丢包 → PG/NATS抖动+SIGTERM → NATS Leader杀+429/500突发"]
+    W4 --> C["恢复收敛: 3 Worker 在线 · NATS 3 副本同步 · 480/480+8/8 全量历史与 SSE 校验 · 后置金丝雀 · 0 积压"]
+```
+
+使用 `go run ./cmd/harness-bench run --profile chaos-load --rps 8 --seed 42` 验证持续并发读写叠加多维随机组合故障的收敛能力与状态一致性：
+
+- **可复现组合故障波次（`--seed 42`，6 波 × 2 并发故障 = 12 次注入）**：
+  - 由 `buildChaosWaves(42)` 在 6 类原语（`worker-sigkill`、`worker-sigterm`、`nats-leader-kill`、`redis-outage`、`pg-net-jitter`、`provider-429-burst`）上构造全排列无自撞两两配对：
+    `W1[provider-429-burst+redis-outage]`、`W2[worker-sigkill+nats-leader-kill]`、`W3[redis-outage+worker-sigkill]`、`W4[worker-sigterm+pg-net-jitter]`、`W5[pg-net-jitter+worker-sigterm]`、`W6[nats-leader-kill+provider-429-burst]`。
+  - 若波次包含 `worker-sigkill` / `worker-sigterm`，被杀 Worker 在该波次同僚基础设施故障重叠窗口完全结束后再重新拉起，确保单节点缺失期间由剩余 Worker 完整承载全部并发读写并验证新进程入群（`membership(3)`）无误。
+- **叠加持续并发负载**：`8 RPS × 60s = 480` 条单轮会话（同 `Idempotency-Key` 双重提交核对唯一回执 + 重试收敛 + SSE 重放），同时并行运行 `8` 条 `4` 轮多轮有状态会话，期间执行波中/波后独立金丝雀。
+- **实测结果（连续两轮均 `status=passed`、`cleanup_ok=true`、`LoadMissed=0`）**：
+  - 第 1 轮（`64d1a95d872a4eeb812aecff91c9b9b2`，`duration_ms=112106`）：`Waves=6/6 (faults=12)`、`Telemetry(provider_429_500=14, proxy_jittered=6474, proxy_dropped=104, proxy_refused=127)`、`Load=480/480 (retried=41, missed=0)`、`Multi=8/8`、`Canary=[175, 211]ms`、`KV Cache warm hit 100.0% (38/38), violations=0`。
+  - 第 2 轮（`2c28548609ce4b049517531c19ac975e`，`duration_ms=108245`）：`Waves=6/6 (faults=12)`、`Telemetry(provider_429_500=15, proxy_jittered=6178, proxy_dropped=101, proxy_refused=127)`、`Load=480/480 (retried=44, missed=0)`、`Multi=8/8`、`Canary=[181, 187]ms`、`KV Cache warm hit 100.0% (39/39), violations=0`。
+
+详见 `tmp/harness-bench/v374/report.md`。
+
+### V3.76 Release 验收：10000 任务、100 并发、300 次有效故障
+
+按照第 5 节预算规则，先运行 `standard` 档位校准真实 `prod-timing` 下各故障窗口的耗时基线，再在单机（15 CPU / ~23.5 GiB Docker Memory）上以 10 个完全隔离的子栈并发分片执行完整 10,000 任务（单栈并发 100、`300` 个独立故障任务 + `9,700` 个基线任务）：
+
+```mermaid
+flowchart LR
+    P["父协调器 (bff8413c...)<br/>单次编译 overlay 二进制 + 生成 10,000 任务计划"] -->|"2s 错峰启动 · 确定性配对分片"| S0["Shard 0..9 (10 个独立 Compose 栈)<br/>每栈: 30 故障(15×1turn + 15×3turn) + 970 基线(100并发)"]
+    S0 -->|"各自独立 3 NATS + 3 Worker + PG + Redis + MinIO"| R["每个分片运行结束后 cleanup()<br/>写入 shard report.json 与 resources.jsonl"]
+    R -->|"按 canonical 顺序对账 10,000 条结果 + mergeKVCache"| A["聚合报告: 10,000/10,000 通过<br/>300/300 确认故障 · cleanup_ok=true · 0 残留容器"]
+```
+
+- **分片与 100 并发工程加固**（`cmd/harness-bench/release_shards.go`、`cmd/harness-bench/api.go`、`cmd/harness-bench/build.go`、`cmd/harness-bench/kv_cache.go`）：
+  - `runShardedRelease` 仅编译一次 `go -overlay` 二进制，通过 `installPrebuiltBinaries`（硬链接或 `0700` 拷贝）分发给各分片，消除 10 倍重复编译竞争。
+  - `shardForIndex` 按成对轮转把 300 个故障与 9,700 个基线任务均匀分发给 `shards` 个隔离栈（每栈 `1,000` 任务、`30` 个独立故障、完整覆盖全部 8 个 V1 故障窗口及 `15` 单轮 + `15` 三轮配比），总和与未分片 `--seed 42` 计划一一双射。
+  - `api.go` 为基准客户端显式配置连接池传输层（`MaxIdleConns=256`、`MaxIdleConnsPerHost=128`）与 `30s` 单次调用超时，防止 100 并发下 macOS 临时端口耗尽。
+- **`standard` 校准基线（`--profile standard --seed 42 --timing prod-timing`）**：
+  - Run ID `0097485e398e4638882bc909e55301fa`：`200/200` 通过、`16` 次确认故障、总耗时 `6m52.569s`（16 个串行故障 + 184 个 20 并发基线 + 启动与排水）；`KV cache` `406 requests (200 cold, 206 warm)`，命中率 `97.1% (200/206)`，`violations=0`。归档于 `tmp/harness-bench/v376/standard_calibration_report.md`。
+- **Release 分片实测（`go run ./cmd/harness-bench run --profile release --seed 42 --timing prod-timing --shards 10`）**：
+  - 父 Run ID：`bff8413c25b74e55a1697383fa2463dc`，总结果：`status=passed`、`10000 of 10000 cases passed`、`300 confirmed faults`、`cleanup_ok=true`、`duration_ms=1078833`（`17m58.834s`），测试结束后 `docker ps -a --filter name=oma-bench` 为空。
+
+| 分片 | Run ID | Passed / Planned | 确认故障 | 剩余配额 | Cleanup | 耗时 (ms) | Worker RSS KiB (Start -> End) | PG Conns (Start -> End) |
+| ---: | --- | ---: | ---: | ---: | --- | ---: | --- | --- |
+| 0 | `3dddabfff3d1430db6093eef0450b8e0` | 1000 / 1000 | 30 | 0 / 0 | true | 1012852 | 170064 -> 378816 | 10 -> 98 |
+| 1 | `c13f6386b0384f779d3649019f49cb7f` | 1000 / 1000 | 30 | 0 / 0 | true | 1021382 | 169936 -> 375840 | 9 -> 97 |
+| 2 | `c71139b10acb47128586bb27563a66c5` | 1000 / 1000 | 30 | 0 / 0 | true | 1069055 | 169824 -> 461600 | 9 -> 145 |
+| 3 | `8eadfe7b8b70469d86a69777379130b3` | 1000 / 1000 | 30 | 0 / 0 | true | 1042016 | 170064 -> 425408 | 10 -> 122 |
+| 4 | `945f75ced1a541a89c91240ad9a59eb6` | 1000 / 1000 | 30 | 0 / 0 | true | 1058204 | 170720 -> 449424 | 10 -> 140 |
+| 5 | `a8530bd650a14e06aea439fd7975b87f` | 1000 / 1000 | 30 | 0 / 0 | true | 889046 | 169680 -> 386992 | 9 -> 96 |
+| 6 | `28169357ab924460a96512f4a7abe67c` | 1000 / 1000 | 30 | 0 / 0 | true | 1032414 | 170464 -> 416960 | 9 -> 115 |
+| 7 | `caebcabba7d044c09aa1dd52a99de63c` | 1000 / 1000 | 30 | 0 / 0 | true | 1061260 | 170352 -> 435568 | 9 -> 127 |
+| 8 | `222a430d4d684b5a8a0aa5f219bafada` | 1000 / 1000 | 30 | 0 / 0 | true | 1028185 | 168800 -> 414400 | 9 -> 114 |
+| 9 | `0b5c85922d0348b7bb8c1e727668615f` | 1000 / 1000 | 30 | 0 / 0 | true | 698403 | 170816 -> 324864 | 9 -> 109 |
+
+- **300 次确认故障按窗口恢复延迟分布（`prod-timing`，ms）**：
+
+| 故障窗口 | 样本数 | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | 说明 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `F01` | 38 | 3253 | 4936 | 7464 | 7464 | Direct 发送阶段 Server 崩溃，Outbox 扫表接管 |
+| `F02` | 38 | 1576 | 3287 | 3627 | 3627 | `published_at` 写前 Server 崩溃，NATS 幂等投递收敛 |
+| `F03` | 38 | 32586 | 32967 | 34211 | 34211 | Worker Claim 后崩溃，等待 `30s` Lease 到期接管 |
+| `F04` | 38 | 32747 | 33433 | 37694 | 37694 | Model 流提交前 Worker 崩溃，`30s` Lease 到期接管 |
+| `F05` | 38 | 31824 | 37447 | 39925 | 39925 | 预览推送后 Worker 崩溃，`30s` Lease 到期重投并重放校验 |
+| `F07` | 38 | 14957 | 15069 | 15227 | 15227 | Model 已提交但 ACK 丢失，`15s AckWait` 重投收敛 |
+| `during-handoff` | 36 | 16303 | 17857 | 21237 | 21237 | Worker `SIGSTOP` 冻结跨越 `AckWait` 后恢复收敛 |
+| `after-lease` | 36 | 32510 | 33145 | 33883 | 33883 | Worker `SIGSTOP` 冻结跨越 `30s` Lease 后由新 Owner 接管 |
+
+- **KV Cache 前缀聚合汇总**：`20,397` 次请求（`10,000` cold、`10,397` warm），warm 命中率 `96.3% (10,014/10,397)`，最大断点 `2/4`，`breakpoint_limit_violations=0`；`383` 次 `history_changed` 均对应多轮会话故障中断后合并重试带来的队列输入聚合，无异常缓存漂移。
+
+详见 `tmp/harness-bench/v376/report.md` 与 `tmp/harness-bench/v376/report.json`。
+
+### V3.77 可靠性报告、上线风险评估与 CI 门禁方案
+
+结合 `V3.63`–`V3.76` 全量实测证据与 `cmd/harness-load` 调度容量基准，形成独立交付文档 [Cloud Harness 可靠性评估报告、上线风险评估与 CI 门禁方案](cloud-harness-reliability-report.md)，并落地仓库可执行的分级门禁配置：
+
+- **综合上线结论（Conditional Go / 有条件灰度上线）**：`INV-01`–`INV-12` 全部核心不变量及 `V3.76`（10,000 任务 / 100 并发 / 300 确认故障）实测通过，零状态/历史分歧。明确标注暂缓前提（`V3.75` Staging ≥24h 长稳观测、`V3.70` 灰度期间租户 Allowlist 与 Stream 字节水位告警、`V3.66` 次版本前补齐混合升级回滚、`V3.25` Webhook 尽力语义）及 `agent_mode=brain` / `manager_artifact >= 0.1.1` 上线配置核对与四条客观回滚红线。
+- **四层 CI 门禁落地**：
+  - [Justfile](../../../Justfile)：新增 `harness-gate-pr`（串联 `schedule-gate` + `cmd/harness-bench` 单测 + `smoke`）、`harness-gate-nightly`（串联 `harness-load full` + `standard` + 全套基础设施/混沌/压缩/供应商异常矩阵）与 `harness-gate-release`（串联 `standard` 校准 + `10` 分片 `release` 验收）。
+  - [cloud-harness-reliability.yml](../../../.github/workflows/cloud-harness-reliability.yml)：固化 PR 快速调度与冒烟（`schedule-gate`、`pr-harness-smoke`）、每日 19:00 UTC 夜间全量混沌矩阵（`nightly-load-full`、`nightly-chaos-matrix`）及发版手动作业（`release-acceptance`），并对 `report.json`（`status == "passed"`、`cleanup_ok == true`、`hits` 与 `breakpoint_limit_violations == 0`）执行硬性断言。
+
 ### 调度压测工具固化与性能回归门禁（`cmd/harness-load` & `just schedule-gate`）
 
 将此前基于 `go test -overlay` 与 Node 脚本的 4 Worker × 64 槽混合时长压测工具正式固化为仓库内独立 Go CLI 工具 `cmd/harness-load` 与 `just` 门禁：
@@ -1590,14 +1764,14 @@ flowchart LR
 - [ ] V3.66 [新旧版本 Worker 混合部署、升级与回滚](#v366-新旧版本-worker-混合部署升级与回滚)（开发阶段跳过：无已上线旧版 Worker）
 - [x] V3.67 [API Server 宕机与多实例切换](#v367-api-server-宕机与多实例切换)
 - [x] V3.68 [Worker OOM 与内存压力](#v368-worker-oom-与内存压力)
-- [ ] V3.69 网络抖动、丢包、半开连接和间歇性故障
+- [x] V3.69 [网络抖动、丢包、半开连接和间歇性故障](#v369-网络抖动丢包半开连接和间歇性故障)
 - [ ] V3.70 多租户隔离与热点会话公平性
-- [ ] V3.71 超长会话、多次压缩和跨 Worker 恢复
-- [ ] V3.72 真实 Sandbox 生命周期与工具副作用
-- [ ] V3.73 真实模型供应商异常、重试与计费
-- [ ] V3.74 持续并发负载下的随机组合故障
+- [x] V3.71 [超长会话、多次压缩和跨 Worker 恢复](#v371-超长会话多次压缩和跨-worker-恢复)
+- [x] V3.72 [真实 Sandbox 生命周期与工具副作用](#v372-真实-sandbox-生命周期与工具副作用)
+- [x] V3.73 [真实模型供应商异常、重试与计费](#v373-真实模型供应商异常重试与计费)
+- [x] V3.74 [持续并发负载下的随机组合故障](#v374-持续并发负载下的随机组合故障)
 - [ ] V3.75 24～72 小时长稳
-- [ ] V3.76 Release 验收，10000 个任务、100 并发、300 次有效故障
-- [ ] V3.77 可靠性报告、上线风险评估与 CI 门禁方案
+- [x] V3.76 [Release 验收，10000 个任务、100 并发、300 次有效故障](#v376-release-验收10000-任务100-并发300-次有效故障)
+- [x] V3.77 [可靠性报告、上线风险评估与 CI 门禁方案](#v377-可靠性报告上线风险评估与-ci-门禁方案)
 
 暂缓 V3.11、V3.54、V3.62 和 WAL 写入锁优化。V3.25 的通知丢失修复保留[独立评审](cloud-harness-webhook-delivery-proposal.md)。

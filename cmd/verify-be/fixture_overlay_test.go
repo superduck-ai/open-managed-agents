@@ -40,9 +40,9 @@ func TestBaselineFixtureOverlayPreservesCurrentSource(t *testing.T) {
 		"buildSessionMapperLockSessionForEvents", "scanSessionMapperLockSessionForEvents",
 	}
 
-	for _, name := range []string{"admin_api_keys_mapper", "code_session_mapper", "session_mapper", "session_thread_mapper", "session_resource_file_mapper", "session_resource_mapper"} {
+	for _, name := range []string{"admin_api_keys_mapper.sqlmap.gen.go", "code_session_mapper.sqlmap.gen.go", "session_mapper.sqlmap.gen.go", "session_thread_mapper.sqlmap.gen.go", "session_resource_file_mapper.sqlmap.gen.go", "session_resource_mapper.sqlmap.gen.go", "managed_agent_runtime.go"} {
 		for _, root := range []string{env.root, filepath.Join(env.directory, "backend-source")} {
-			path := filepath.Join(root, "internal", "db", name+".sqlmap.gen.go")
+			path := filepath.Join(root, "internal", "db", name)
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -51,11 +51,11 @@ func TestBaselineFixtureOverlayPreservesCurrentSource(t *testing.T) {
 				source = "package db\nfunc buildExisting() string { return \"candidate\" }\nfunc candidateBudgetMethod() {}\n"
 			}
 			source += "func buildSessionResourceMapperInsertDirectory() string { return \"directory\" }\n"
-			if name == "admin_api_keys_mapper" {
+			if name == "admin_api_keys_mapper.sqlmap.gen.go" {
 				source += "func buildAdminAPIKeyMapperFindActiveByKeyHash() {}\nfunc scanAdminAPIKeyMapperFindActiveByKeyHash() {}\n"
 			}
 
-			if name == "session_mapper" {
+			if name == "session_mapper.sqlmap.gen.go" {
 				version := "reference"
 				if root == env.root {
 					version = "candidate"
@@ -65,7 +65,15 @@ func TestBaselineFixtureOverlayPreservesCurrentSource(t *testing.T) {
 				}
 			}
 
-			if name == "session_resource_mapper" && root != env.root {
+			if name == "managed_agent_runtime.go" {
+				version := "reference"
+				if root == env.root {
+					version = "candidate"
+				}
+				source += fmt.Sprintf("func (d *DB) TerminateManagedAgentCodeSession() string { return %q }\n", "terminate-"+version)
+			}
+
+			if name == "session_resource_mapper.sqlmap.gen.go" && root != env.root {
 				source = "package db\nfunc buildSessionResourceMapperInsertDirectory() string { return \"reference\" }\n"
 			}
 			if err := os.WriteFile(path, []byte(source), 0o600); err != nil {
@@ -85,7 +93,7 @@ func TestBaselineFixtureOverlayPreservesCurrentSource(t *testing.T) {
 	if err := json.Unmarshal(data, &overlay); err != nil {
 		t.Fatal(err)
 	}
-	if len(overlay.Replace) != 6 {
+	if len(overlay.Replace) != 7 {
 		t.Fatalf("unexpected fixture scope: %v", overlay.Replace)
 	}
 	if _, exists := overlay.Replace[filepath.Join(env.root, "internal", "db", "llm_provider_mapper.sqlmap.gen.go")]; exists {
@@ -111,6 +119,12 @@ func TestBaselineFixtureOverlayPreservesCurrentSource(t *testing.T) {
 				if !strings.Contains(string(merged), function+"-reference") {
 					t.Fatalf("session fixture must use reference %s", function)
 				}
+			}
+		}
+		if filepath.Base(current) == "managed_agent_runtime.go" {
+			want = "terminate-reference"
+			if strings.Contains(string(merged), "terminate-candidate") || !strings.Contains(string(merged), `return "candidate"`) {
+				t.Fatalf("runtime fixture must only replace termination: %s", merged)
 			}
 		}
 

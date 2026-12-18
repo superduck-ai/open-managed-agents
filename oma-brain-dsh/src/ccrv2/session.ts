@@ -36,6 +36,7 @@ declare module "@deepseek-ai/dsh-session/types" {
 }
 
 const PUBLISHED_EVENTS_METADATA = "oma_published_events";
+const INITIAL_INBOUND_GRACE_MS = 15_000;
 
 function publishedEventsOf(value: unknown): Record<string, number> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -80,6 +81,7 @@ export class CcrSession {
   private readonly opened = Promise.withResolvers<void>();
   private ready = false;
   private openedAt = 0;
+  private receivedInbound = false;
   private publishedEvents?: Record<string, number>;
   readonly approvals = new Map<
     string,
@@ -199,6 +201,9 @@ export class CcrSession {
   get initializing(): boolean {
     return !this.ready;
   }
+  get awaitingInboundUntil(): number {
+    return this.ready && !this.receivedInbound ? this.openedAt + INITIAL_INBOUND_GRACE_MS : 0;
+  }
 
   async open(): Promise<void> {
     const startMs = Date.now();
@@ -266,7 +271,7 @@ export class CcrSession {
     if (this.modelOverride) this.agent.model.select(selectedModel(this.runtime.config));
     if (!recorded) {
       appendPluginRecord(this.agent.session, "plugin:oma/subagent-runtime", { version: 1, runtime: "dsh" });
-      await this.checkpoint();
+      if (this.subagents.threads.length > 0) await this.checkpoint();
     }
     setStage("subagents_restore");
     await this.subagents.restore();
@@ -286,12 +291,23 @@ export class CcrSession {
     this.restoredTraceTurns = undefined;
     this.opening = false;
     await this.checkpoint();
-    setStage("report_metadata");
-    await this.backend.reportMetadata(this.id, { task_summary: null, pending_action: null, model: this.config.model });
-    setStage("publish");
-    await this.publish();
-    this.publishedEvents = replayed;
-    await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: replayed });
+    if (this.pendingEvents.length === 0) {
+      this.publishedEvents = replayed;
+      setStage("report_metadata");
+      await this.backend.reportMetadata(this.id, {
+        task_summary: null,
+        pending_action: null,
+        model: this.config.model,
+        [PUBLISHED_EVENTS_METADATA]: replayed,
+      });
+    } else {
+      setStage("report_metadata");
+      await this.backend.reportMetadata(this.id, { task_summary: null, pending_action: null, model: this.config.model });
+      setStage("publish");
+      await this.publish();
+      this.publishedEvents = replayed;
+      await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: replayed });
+    }
     setStage("update_status");
     await this.updateStatus();
   }
@@ -699,10 +715,12 @@ export class CcrSession {
       await this.publish();
       await this.checkpoint();
       await this.backend.acknowledge(this.id, inputId, this.abort.signal);
+      this.receivedInbound = true;
       return;
     }
     if (this.busy || this.abort.signal.aborted)
       throw new Error("Session is busy or stopped");
+    this.receivedInbound = true;
     const traceContext = payload.trace_context;
     traceHooks.inputReceived(this.id, traceContext && typeof traceContext === "object" && !Array.isArray(traceContext) ? traceContext as Payload : undefined);
     let stopProgress = () => {};

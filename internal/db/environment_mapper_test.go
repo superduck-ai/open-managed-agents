@@ -347,7 +347,7 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 				"params.UUID", "params.ExternalID", "params.OrganizationUUID", "params.WorkspaceUUID",
 				"params.EnvironmentUUID", "params.EnvironmentExternalID", "params.WorkUUID", "params.WorkExternalID",
 				"params.Provider", "params.Template", "params.ProviderSandboxID", "params.State", "params.Metadata",
-				"params.LastError", "params.CreatedAt", "params.CreatedAt",
+				"params.LastError", "params.CreatedAt", "params.PoolEntryUUID", "params.CreatedAt", "params.CreatedAt",
 			},
 			wantSensitiveArgumentNames: []string{"params.Metadata", "params.LastError"},
 			wantSQLFragments:           []string{"INSERT INTO environment_sandboxes", "CAST($13 AS jsonb)", "RETURNING"},
@@ -357,9 +357,9 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			bound:     buildEnvironmentSandboxMapperUpdateState(yourbatis.DialectPostgres, stateParams),
 			wantID:    "EnvironmentSandboxMapper.UpdateState", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{
-				"params.WorkspaceUUID", "params.ExternalID", "params.State", "params.ProviderSandboxID", "params.LastError", "params.StoppedAt",
+				"params.State", "params.WorkspaceUUID", "params.ExternalID", "params.StoppedAt", "params.StopReason", "params.ProviderSandboxID", "params.LastError",
 			},
-			wantSensitiveArgumentNames: []string{"params.LastError"}, wantSQLFragments: []string{"UPDATE environment_sandboxes", "workspace_uuid = $1", "target.archived", "session_archived"},
+			wantSensitiveArgumentNames: []string{"params.LastError"}, wantSQLFragments: []string{"UPDATE environment_sandboxes", "workspace_uuid = $2", "resolved.removal_reason", "session_archived", "session_deleted"},
 		}},
 		{"find active", mapperBuilderContract{
 			statement: environmentSandboxMapperFindActiveForWorkStatement,
@@ -368,18 +368,19 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 			wantArgumentNames: []string{"workspaceUUID", "environmentExternalID", "workExternalID"},
 			wantSQLFragments:  []string{"FROM environment_sandboxes", "provider_sandbox_id IS NOT NULL", "LIMIT 1"},
 		}},
-		{"find active for code session worker statuses", mapperBuilderContract{
-			statement: environmentSandboxMapperFindActiveByCodeSessionExternalIDAndWorkerStatusesStatement,
-			bound: buildEnvironmentSandboxMapperFindActiveByCodeSessionExternalIDAndWorkerStatuses(
+		{"find by code session states", mapperBuilderContract{
+			statement: environmentSandboxMapperFindByCodeSessionExternalIDAndStatesStatement,
+			bound: buildEnvironmentSandboxMapperFindByCodeSessionExternalIDAndStates(
 				yourbatis.DialectPostgres,
 				"codesession_test",
+				[]string{"running"},
 				[]string{"idle", "running", "requires_action"},
 			),
-			wantID: "EnvironmentSandboxMapper.FindActiveByCodeSessionExternalIDAndWorkerStatuses", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"codeSessionExternalID", "workerStatus", "workerStatus", "workerStatus"},
+			wantID: "EnvironmentSandboxMapper.FindByCodeSessionExternalIDAndStates", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"sandboxState", "codeSessionExternalID", "workerStatus", "workerStatus", "workerStatus"},
 			wantSQLFragments: []string{
 				"JOIN environment_work", "work.session_uuid = code_session.session_uuid",
-				"JOIN environment_sandboxes", "worker_status IN ( $2 , $3 , $4 )",
+				"JOIN environment_sandboxes", "sandbox.state IN ( $1 )", "worker_status IN ( $3 , $4 , $5 )",
 			},
 		}},
 		{"schedule recovery for code session", mapperBuilderContract{
@@ -398,6 +399,14 @@ func TestEnvironmentSandboxMapperBuilderContracts(t *testing.T) {
 				"WITH recovery_target AS", "FOR UPDATE OF code_session, work, sandbox",
 				"work.session_uuid = code_session.session_uuid", "state = 'failed'", "state = 'queued'",
 			},
+		}},
+		{"clear pool binding", mapperBuilderContract{
+			statement:         environmentSandboxMapperClearPoolBindingStatement,
+			bound:             buildEnvironmentSandboxMapperClearPoolBinding(yourbatis.DialectPostgres, params.OrganizationUUID, params.WorkspaceUUID, params.UUID),
+			wantID:            "EnvironmentSandboxMapper.ClearPoolBinding",
+			wantKind:          yourbatis.StatementUpdate,
+			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "sandboxUUID"},
+			wantSQLFragments:  []string{"SET pool_entry_uuid = NULL, provider_sandbox_id = NULL", "organization_uuid = $1", "workspace_uuid = $2", "uuid = $3", "state = 'creating'"},
 		}},
 	}
 	for _, test := range tests {

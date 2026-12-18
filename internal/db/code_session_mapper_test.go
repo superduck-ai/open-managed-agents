@@ -118,14 +118,14 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			bound:     buildCodeSessionMapperFindCredentialForSandboxIssue(yourbatis.DialectPostgres, "org-uuid", "workspace-uuid", "codeses_test", "sandbox-uuid"),
 			wantID:    "CodeSessionMapper.FindCredentialForSandboxIssue", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"codeSessionExternalID", "organizationUUID", "workspaceUUID", "sandboxUUID"},
-			wantSQLFragments:  []string{"JOIN environment_sandboxes sandbox", "sandbox.provider_sandbox_id IS NOT NULL", "sandbox.state IN ('creating', 'running')", "sandbox.uuid = $4", "work.state = 'active'", "'{config,worker_transport}' = 'claim'"},
+			wantSQLFragments:  []string{"JOIN environment_sandboxes sandbox", "sandbox.state IN ('creating', 'running')", "sandbox.uuid = $4", "work.state = 'active'", "'{config,worker_transport}' = 'claim'"},
 		}},
 		{"active sandbox credential", mapperBuilderContract{
 			statement: codeSessionMapperCountActiveSandboxStatement,
 			bound:     buildCodeSessionMapperCountActiveSandbox(yourbatis.DialectPostgres, "org-uuid", "workspace-uuid", "codeses_test", "sandbox-uuid"),
 			wantID:    "CodeSessionMapper.CountActiveSandbox", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"organizationUUID", "workspaceUUID", "codeSessionExternalID", "sandboxUUID"},
-			wantSQLFragments:  []string{"SELECT COUNT(*)", "sandbox.uuid = $4", "sandbox.provider_sandbox_id IS NOT NULL", "sandbox.state IN ('creating', 'running')", "work.state = 'active'", "'{config,worker_transport}' = 'claim'"},
+			wantSQLFragments:  []string{"SELECT COUNT(*)", "sandbox.uuid = $4", "sandbox.provider_sandbox_id IS NOT NULL", "sandbox.state IN ('creating', 'running', 'paused')", "work.state = 'active'", "'{config,worker_transport}' = 'claim'"},
 		}},
 		{"network policy context", mapperBuilderContract{
 			statement: codeSessionMapperFindNetworkPolicyContextStatement,

@@ -180,6 +180,7 @@ func TestSweepReclaimCandidatesDryRunLogsSingleBoundedSummary(t *testing.T) {
 	targets := lifecycleSweepTargets(2*lifecycleBatchSize+50, 6)
 	targets[3].Reclaiming = true
 	targets[3].WorkspaceUUID = "workspace-reclaiming"
+	targets[lifecycleBatchSize].Orphan = true
 	targets[len(targets)-1].WorkspaceUUID = "workspace-last-page"
 	fixture := newLifecycleSweepFixture(t, dryRunLifecycleConfig(), targets)
 	if err := fixture.sweep(); err != nil {
@@ -188,7 +189,11 @@ func TestSweepReclaimCandidatesDryRunLogsSingleBoundedSummary(t *testing.T) {
 	if fixture.calls != 3 {
 		t.Fatalf("calls = %d", fixture.calls)
 	}
-	if want := [][]sandboxReclaimArgs{{sandboxReclaimArgsForTarget(targets[3])}}; !slices.EqualFunc(fixture.batches, want, slices.Equal) {
+	wantBatches := [][]sandboxReclaimArgs{
+		{sandboxReclaimArgsForTarget(targets[3])},
+		{sandboxReclaimArgsForTarget(targets[lifecycleBatchSize])},
+	}
+	if !slices.EqualFunc(fixture.batches, wantBatches, slices.Equal) {
 		t.Fatalf("batches = %v", fixture.batches)
 	}
 	if len(fixture.logs.records) != 1 {
@@ -201,7 +206,7 @@ func TestSweepReclaimCandidatesDryRunLogsSingleBoundedSummary(t *testing.T) {
 	if len(record.attrs) != 4 {
 		t.Fatalf("attrs = %v", record.attrs)
 	}
-	if got := record.attrs["candidate_count"]; got != int64(len(targets)-1) {
+	if got := record.attrs["candidate_count"]; got != int64(len(targets)-2) {
 		t.Fatalf("candidate_count = %v", got)
 	}
 	if got := record.attrs["workspace_count"]; got != int64(7) {

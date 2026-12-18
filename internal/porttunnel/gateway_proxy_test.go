@@ -29,6 +29,7 @@ import (
 const gatewaySessionUUID = "3d9a7a52-1f0c-4c7e-8a55-0c6f2b9d4e11"
 
 type gatewayStore struct {
+	*db.DB
 	touches atomic.Int64
 }
 

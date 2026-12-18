@@ -136,8 +136,7 @@
             AND work.environment_uuid = cs.environment_uuid AND work.state = 'active' AND work.deleted_at IS NULL
         JOIN environment_sandboxes sandbox ON sandbox.work_uuid = work.uuid
             AND sandbox.organization_uuid = cs.organization_uuid AND sandbox.workspace_uuid = cs.workspace_uuid
-            AND sandbox.environment_uuid = cs.environment_uuid AND sandbox.provider_sandbox_id IS NOT NULL
-            AND sandbox.state IN ('creating', 'running')
+            AND sandbox.environment_uuid = cs.environment_uuid AND sandbox.state IN ('creating', 'running')
         WHERE cs.external_id = #{codeSessionExternalID} AND cs.organization_uuid = #{organizationUUID}
           AND cs.workspace_uuid = #{workspaceUUID} AND cs.status = 'active' AND cs.deleted_at IS NULL
           AND cs.metadata #&gt;&gt; '{config,worker_transport}' = 'claim' AND s.status &lt;&gt; 'terminated'
@@ -483,7 +482,7 @@
             AND sandbox.workspace_uuid = cs.workspace_uuid
             AND sandbox.environment_uuid = cs.environment_uuid
             AND sandbox.provider_sandbox_id IS NOT NULL
-            AND sandbox.state IN ('creating', 'running')
+            AND sandbox.state IN ('creating', 'running', 'paused')
         WHERE cs.organization_uuid = #{organizationUUID}
           AND cs.workspace_uuid = #{workspaceUUID}
           AND cs.external_id = #{codeSessionExternalID}

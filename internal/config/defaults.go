@@ -62,6 +62,7 @@ func defaultConfig() Config {
 		},
 		Pricing:           PricingConfig{SnapshotFile: "./data/model-prices.json", RefreshInterval: 6 * time.Hour, ReloadInterval: 30 * time.Second},
 		TranscriptArchive: TranscriptArchiveConfig{DryRun: true, TerminalSweepEnabled: true, TerminalDwell: 24 * time.Hour, ArchiveMinAge: 168 * time.Hour, SoftDeleteWindow: 336 * time.Hour, TargetSegmentRawBytes: 8388608, DeleteBatchRows: 500, MaxRowsPerJob: 50000},
+		HarnessTranscript: HarnessTranscriptConfig{DryRun: true, TargetSegmentEntries: 1000, TargetSegmentRawBytes: 4194304, IdleSealAfter: 24 * time.Hour, OwnerTTL: 10 * time.Minute, MaxSegmentsPerJob: 20},
 		SandboxLifecycle:  SandboxLifecycleConfig{Enabled: true, DryRun: true, IdleTimeout: 24 * time.Hour},
 		SessionPorts:      defaultSessionPortsConfig(),
 		E2B: E2BConfig{

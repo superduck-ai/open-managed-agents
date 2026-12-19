@@ -99,15 +99,24 @@ func (d *DB) LeaseObjectCleanupJobs(ctx context.Context, workerID string, limit 
 }
 
 func (d *DB) CompleteObjectCleanupJob(ctx context.Context, jobUUID, resourceType string) error {
-	if resourceType != "brain_image_attachment" {
+	switch resourceType {
+	case "brain_image_attachment":
+		return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+			if err := NewBrainImageAttachmentMapper(executor).DeleteCompleted(ctx, jobUUID); err != nil {
+				return err
+			}
+			return NewObjectCleanupJobMapper(executor).CompleteObjectCleanupJob(ctx, jobUUID)
+		})
+	case harnessSegmentResourceType:
+		return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+			if err := NewHarnessTranscriptSegmentMapper(executor).DeleteCompletedSegment(ctx, jobUUID); err != nil {
+				return err
+			}
+			return NewObjectCleanupJobMapper(executor).CompleteObjectCleanupJob(ctx, jobUUID)
+		})
+	default:
 		return NewObjectCleanupJobMapper(d.mapperDB).CompleteObjectCleanupJob(ctx, jobUUID)
 	}
-	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		if err := NewBrainImageAttachmentMapper(executor).DeleteCompleted(ctx, jobUUID); err != nil {
-			return err
-		}
-		return NewObjectCleanupJobMapper(executor).CompleteObjectCleanupJob(ctx, jobUUID)
-	})
 }
 
 func (d *DB) FailObjectCleanupJob(ctx context.Context, jobUUID string, attempts int, reason string, retryDelay time.Duration, maxAttempts int) error {

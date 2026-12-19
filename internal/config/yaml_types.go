@@ -44,6 +44,7 @@ type yamlConfig struct {
 	EnvironmentPackages      EnvironmentPackageConfig   `yaml:"environment_packages"`
 	EnvironmentPrebuilds     EnvironmentPrebuildConfig  `yaml:"environment_prebuilds"`
 	TranscriptArchive        TranscriptArchiveConfig    `yaml:"transcript_archive"`
+	HarnessTranscript        HarnessTranscriptConfig    `yaml:"harness_transcript"`
 	Env                      string                     `yaml:"env"`
 	Server                   ServerConfig               `yaml:"server"`
 	Database                 yamlDatabaseConfig         `yaml:"database"`
@@ -176,6 +177,7 @@ func newYAMLConfig() yamlConfig {
 		EnvironmentPrebuilds:  defaults.EnvironmentPrebuilds,
 		EnvironmentPackages:   defaults.EnvironmentPackages,
 		TranscriptArchive:     defaults.TranscriptArchive,
+		HarnessTranscript:     defaults.HarnessTranscript,
 		SandboxLifecycle:      defaults.SandboxLifecycle,
 		SessionPorts:          defaults.SessionPorts,
 		EnvironmentRunner:     defaults.EnvironmentRunner,
@@ -246,6 +248,7 @@ func (input yamlConfig) resolve() Config {
 		EnvironmentPrebuilds:  input.EnvironmentPrebuilds,
 		EnvironmentPackages:   input.EnvironmentPackages,
 		TranscriptArchive:     input.TranscriptArchive,
+		HarnessTranscript:     input.HarnessTranscript,
 		SandboxLifecycle:      input.SandboxLifecycle,
 		SessionPorts:          input.SessionPorts,
 		EnvironmentRunner:     input.EnvironmentRunner,

@@ -500,5 +500,8 @@ func deleteHarnessConversation(ctx context.Context, executor yourbatis.Executor,
 	if err := NewHarnessStateMapper(executor).DeleteStates(ctx, scope); err != nil {
 		return err
 	}
-	return mapper.DeleteThreads(ctx, scope)
+	if err := mapper.DeleteThreads(ctx, scope); err != nil {
+		return err
+	}
+	return markSessionHarnessSegmentsDeleting(ctx, executor, session.UUID)
 }

@@ -25,6 +25,7 @@ type Config struct {
 	EnvironmentPackages      EnvironmentPackageConfig   `yaml:"environment_packages"`
 	EnvironmentPrebuilds     EnvironmentPrebuildConfig  `yaml:"environment_prebuilds"`
 	TranscriptArchive        TranscriptArchiveConfig    `yaml:"transcript_archive"`
+	HarnessTranscript        HarnessTranscriptConfig    `yaml:"harness_transcript"`
 	Env                      string                     `yaml:"env"`
 	Server                   ServerConfig               `yaml:"server"`
 	Database                 DatabaseConfig             `yaml:"database"`
@@ -386,6 +387,16 @@ type TranscriptArchiveConfig struct {
 	TargetSegmentRawBytes int           `yaml:"target_segment_raw_bytes"`
 	DeleteBatchRows       int           `yaml:"delete_batch_rows"`
 	MaxRowsPerJob         int           `yaml:"max_rows_per_job"`
+}
+
+type HarnessTranscriptConfig struct {
+	Enabled               bool          `yaml:"enabled"`
+	DryRun                bool          `yaml:"dry_run"`
+	TargetSegmentEntries  int           `yaml:"target_segment_entries"`
+	TargetSegmentRawBytes int           `yaml:"target_segment_raw_bytes"`
+	IdleSealAfter         time.Duration `yaml:"idle_seal_after"`
+	OwnerTTL              time.Duration `yaml:"owner_ttl"`
+	MaxSegmentsPerJob     int           `yaml:"max_segments_per_job"`
 }
 
 type BrainImageAttachmentConfig struct {

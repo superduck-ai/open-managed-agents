@@ -24,3 +24,7 @@ var ErrToolCallSandboxPreparing = errors.New("tool call sandbox is still being p
 
 var ErrToolCallSandboxRetired = errors.New("tool call sandbox no longer accepts calls")
 var ErrChannelCredentialUserRequired = errors.New("channel workspace credential requires a runtime user")
+
+var ErrHarnessSegmentConflict = errors.New("harness transcript segment conflicts with persisted state")
+
+var ErrHarnessSegmentOwnership = errors.New("harness transcript segment ownership lost")

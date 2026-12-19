@@ -71,6 +71,13 @@ func (w *Worker) RunOnce(ctx context.Context, workerID string) error {
 	if err := w.database.ScheduleTranscriptArchiveCleanup(ctx, defaultBatchSize); err != nil {
 		return err
 	}
+	requeued, err := w.database.ScheduleHarnessSegmentCleanup(ctx, defaultBatchSize)
+	if err != nil {
+		return err
+	}
+	if requeued > 0 {
+		w.logger.WarnContext(ctx, "harness transcript segment cleanup requeued", "count", requeued)
+	}
 	if err := w.database.ScheduleBrainImageAttachmentCleanup(ctx, defaultBatchSize); err != nil {
 		return err
 	}
@@ -88,7 +95,7 @@ func (w *Worker) RunOnce(ctx context.Context, workerID string) error {
 			continue
 		}
 
-		if err := store.Delete(ctx, job.Key, storage.DeleteOptions{AllVersions: job.ResourceType == "brain_image_attachment" || job.ResourceType == "memory_version" || job.ResourceType == "event_payload" || job.ResourceType == "transcript_archive" || job.ResourceType == "tunnel_payload"}); err != nil {
+		if err := store.Delete(ctx, job.Key, storage.DeleteOptions{AllVersions: job.ResourceType == "brain_image_attachment" || job.ResourceType == "memory_version" || job.ResourceType == "event_payload" || job.ResourceType == "transcript_archive" || job.ResourceType == "harness_transcript_segment" || job.ResourceType == "tunnel_payload"}); err != nil {
 			delay := retryDelay(job.Attempts + 1)
 			if markErr := w.database.FailObjectCleanupJob(ctx, job.UUID, job.Attempts, err.Error(), delay, defaultMaxAttempts); markErr != nil {
 				errs = append(errs, fmt.Errorf("mark cleanup job %s retry: %w", job.ExternalID, markErr))

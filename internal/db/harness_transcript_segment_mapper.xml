@@ -1,0 +1,221 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="HarnessTranscriptSegmentMapper">
+    <sql id="idleSince">
+        COALESCE(h.latest_message_at, (
+            SELECT last_entry.created_at
+            FROM harness_conversation_history last_entry
+            WHERE last_entry.session_uuid = h.session_uuid
+              AND last_entry.thread_uuid = h.thread_uuid
+              AND last_entry.entry_seq = h.tail_seq
+        ))
+    </sql>
+    <sql id="threadColumns">
+        s.organization_uuid, s.workspace_uuid, h.session_uuid, h.thread_uuid,
+        h.tail_seq, h.sealed_through_seq,
+        COALESCE(h.latest_message_at, (
+            SELECT last_entry.created_at
+            FROM harness_conversation_history last_entry
+            WHERE last_entry.session_uuid = h.session_uuid
+              AND last_entry.thread_uuid = h.thread_uuid
+              AND last_entry.entry_seq = h.tail_seq
+        )) AS idle_since
+    </sql>
+    <sql id="segmentColumns">
+        uuid, organization_uuid, workspace_uuid, session_uuid, thread_uuid,
+        from_seq, to_seq, entry_count, codec, bucket, object_key,
+        size_bytes, raw_bytes, sha256, state, owner_token, owner_expires_at
+    </sql>
+
+    <update id="BeginRepeatableReadOnly" result="exec">
+        SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
+    </update>
+
+    <select id="ListSealCandidates" resultType="harnessTranscriptThreadRow">
+        SELECT <include refid="threadColumns"/>
+        FROM harness_thread_hierarchy h
+        JOIN sessions s ON s.uuid = h.session_uuid
+        WHERE h.tail_seq &gt; h.sealed_through_seq
+          AND s.deleted_at IS NULL
+          AND (h.tail_seq - h.sealed_through_seq &gt;= #{minEntries} OR <include refid="idleSince"/> &lt; #{idleBefore})
+          <if test="afterThreadUUID != nil">AND h.thread_uuid &gt; #{afterThreadUUID}</if>
+          <if test="throughThreadUUID != nil">AND h.thread_uuid &lt;= #{throughThreadUUID}</if>
+        ORDER BY h.thread_uuid
+        LIMIT #{limit}
+    </select>
+
+    <select id="FindThread" result="optional" resultType="harnessTranscriptThreadRow">
+        SELECT <include refid="threadColumns"/>
+        FROM harness_thread_hierarchy h
+        JOIN sessions s ON s.uuid = h.session_uuid
+        WHERE h.session_uuid = #{sessionUUID}
+          AND h.thread_uuid = #{threadUUID}
+          AND s.deleted_at IS NULL
+    </select>
+
+    <select id="LockThreadWatermarks" result="optional" resultType="harnessTranscriptWatermarkLockRow">
+        SELECT tail_seq, sealed_through_seq
+        FROM harness_thread_hierarchy
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+        FOR UPDATE
+    </select>
+
+    <select id="IsSessionActive" result="scalar">
+        SELECT EXISTS (
+            SELECT 1 FROM sessions
+            WHERE uuid = #{sessionUUID} AND deleted_at IS NULL
+        ) AS active
+    </select>
+
+    <select id="ListEntrySizes" resultType="harnessTranscriptEntrySizeRow">
+        SELECT entry_seq, octet_length(entry_data) AS data_bytes
+        FROM harness_conversation_history
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND entry_seq &gt; #{afterSeq}
+          AND entry_seq &lt;= #{upToSeq}
+        ORDER BY entry_seq
+        LIMIT #{limit}
+    </select>
+
+    <select id="ListEntriesRange" resultType="harnessTranscriptEntryRow">
+        SELECT entry_seq, entry_id, entry_kind, turn_uuid, created_at, entry_data
+        FROM harness_conversation_history
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND entry_seq &gt; #{afterSeq}
+          AND entry_seq &lt;= #{upToSeq}
+        ORDER BY entry_seq
+        LIMIT #{limit}
+    </select>
+
+    <select id="ListExpiredPendingSegments" resultType="harnessPendingThreadRow">
+        SELECT session_uuid, thread_uuid
+        FROM harness_transcript_segments
+        WHERE state = 'pending'
+          AND owner_expires_at &lt;= now()
+        ORDER BY owner_expires_at, uuid
+        LIMIT #{limit}
+    </select>
+
+    <select id="FindPendingSegment" result="optional" resultType="harnessTranscriptSegmentRow">
+        SELECT <include refid="segmentColumns"/>
+        FROM harness_transcript_segments
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND state = 'pending'
+    </select>
+
+    <select id="ListAttachedSegmentsUpTo" resultType="harnessTranscriptSegmentRow">
+        SELECT <include refid="segmentColumns"/>
+        FROM harness_transcript_segments
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND state = 'attached'
+          AND to_seq &lt;= #{upToSeq}
+        ORDER BY from_seq
+    </select>
+
+    <insert id="InsertPendingSegment" result="exec">
+        INSERT INTO harness_transcript_segments (
+            uuid, organization_uuid, workspace_uuid, session_uuid, thread_uuid,
+            from_seq, to_seq, entry_count, codec, bucket, object_key,
+            size_bytes, raw_bytes, sha256, state, owner_token, owner_expires_at
+        )
+        VALUES (
+            #{seg.UUID}, #{seg.OrganizationUUID}, #{seg.WorkspaceUUID}, #{seg.SessionUUID}, #{seg.ThreadUUID},
+            #{seg.FromSeq}, #{seg.ToSeq}, #{seg.EntryCount}, #{seg.Codec}, #{seg.Bucket}, #{seg.ObjectKey},
+            #{seg.SizeBytes}, #{seg.RawBytes}, #{seg.SHA256,sensitive=true}, 'pending',
+            #{ownerToken,sensitive=true}, now() + make_interval(secs =&gt; #{ttlSeconds})
+        )
+    </insert>
+
+    <update id="AttachPendingSegment" result="returning" resultType="harnessSegmentRangeRow">
+        UPDATE harness_transcript_segments
+        SET state = 'attached',
+            owner_token = NULL,
+            owner_expires_at = NULL,
+            updated_at = now()
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND uuid = #{segmentUUID}
+          AND state = 'pending'
+          AND owner_token = #{ownerToken,sensitive=true}
+          AND from_seq = #{expectedFromSeq}
+        RETURNING from_seq, to_seq
+    </update>
+
+    <update id="AdvanceSealedThroughSeq" result="rows">
+        UPDATE harness_thread_hierarchy
+        SET sealed_through_seq = #{toSeq}
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND sealed_through_seq = #{fromSeq} - 1
+    </update>
+
+    <update id="TakeOverPendingSegment" result="returning" resultType="harnessTranscriptSegmentRow">
+        UPDATE harness_transcript_segments
+        SET owner_token = #{newToken,sensitive=true},
+            owner_expires_at = now() + make_interval(secs =&gt; #{ownerTTLSeconds}),
+            updated_at = now()
+        WHERE uuid = #{segmentUUID}
+          AND state = 'pending'
+          AND owner_expires_at &lt;= now()
+        RETURNING <include refid="segmentColumns"/>
+    </update>
+
+    <update id="AbandonPendingSegment" result="rows">
+        UPDATE harness_transcript_segments
+        SET state = 'deleting',
+            delete_after = now() + make_interval(secs =&gt; #{graceSeconds}),
+            owner_token = NULL,
+            owner_expires_at = NULL,
+            updated_at = now()
+        WHERE uuid = #{segmentUUID}
+          AND state = 'pending'
+          AND owner_token = #{ownerToken,sensitive=true}
+    </update>
+
+    <update id="MarkSessionSegmentsDeleting" result="exec">
+        UPDATE harness_transcript_segments
+        SET state = 'deleting',
+            delete_after = now() + make_interval(secs =&gt; #{graceSeconds}),
+            owner_token = NULL,
+            owner_expires_at = NULL,
+            updated_at = now()
+        WHERE session_uuid = #{sessionUUID}
+          AND state IN ('pending', 'attached')
+    </update>
+
+    <update id="ClaimCleanupSegments" result="returning" resultType="harnessSegmentCleanupRow">
+        WITH candidates AS (
+            SELECT uuid, cleanup_enqueued_at AS previous_enqueued_at
+            FROM harness_transcript_segments
+            WHERE state = 'deleting'
+              AND delete_after &lt;= now()
+              AND (cleanup_enqueued_at IS NULL OR cleanup_enqueued_at &lt; now() - interval '24 hours')
+            ORDER BY delete_after, uuid
+            LIMIT #{limit}
+            FOR UPDATE SKIP LOCKED
+        )
+        UPDATE harness_transcript_segments seg
+        SET cleanup_enqueued_at = now(),
+            updated_at = now()
+        FROM candidates
+        WHERE seg.uuid = candidates.uuid
+        RETURNING seg.uuid, seg.workspace_uuid, seg.bucket, seg.object_key,
+            candidates.previous_enqueued_at IS NOT NULL AS requeued
+    </update>
+
+    <delete id="DeleteCompletedSegment" result="exec">
+        DELETE FROM harness_transcript_segments seg
+        USING jobs job
+        WHERE job.uuid = #{jobUUID}
+          AND job.type = 'object_cleanup'
+          AND job.payload-&gt;&gt;'resource_type' = 'harness_transcript_segment'
+          AND seg.workspace_uuid = job.workspace_uuid
+          AND seg.object_key = job.payload-&gt;&gt;'key'
+          AND seg.uuid = CAST(job.payload-&gt;&gt;'resource_id' AS uuid)
+          AND seg.state = 'deleting'
+    </delete>
+</mapper>

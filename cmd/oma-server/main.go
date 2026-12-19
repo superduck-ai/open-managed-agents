@@ -29,6 +29,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/environments"
 	"github.com/superduck-ai/open-managed-agents/internal/evaluations"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesstranscript"
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/identities"
@@ -248,6 +249,11 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("create transcript archive service: %w", err)
 	}
 	transcripts.Register(workers)
+	harnessTranscripts, err := harnesstranscript.New(database, objectStore, cfg.HarnessTranscript, logger.With("component", "harness-transcript"))
+	if err != nil {
+		return fmt.Errorf("create harness transcript service: %w", err)
+	}
+	harnessTranscripts.Register(workers)
 	evaluationRunner := evaluations.NewTaskRunner(database, logger.With("component", "evaluation_runner")).
 		WithRubricModel(evaluations.NewRubricModel(database, vaultSecrets))
 	evaluationJobs := evaluations.NewJobs(evaluationRunner)
@@ -259,7 +265,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		return fmt.Errorf("create River client: %w", err)
 	}
 	if err := configurePeriodicJobs(ctx, jobClient, []periodicJob{
-		{"sandbox lifecycle", lifecycle}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
+		{"sandbox lifecycle", lifecycle}, {"transcript archive", transcripts}, {"harness transcript", harnessTranscripts}, {"evaluation jobs", evaluationJobs},
 	}); err != nil {
 		return err
 	}
@@ -370,6 +376,7 @@ func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logge
 		deploymentjobs.Queue:               {MaxWorkers: 10},
 		environments.SandboxLifecycleQueue: {MaxWorkers: 4},
 		transcriptretention.Queue:          {MaxWorkers: 2},
+		harnesstranscript.Queue:            {MaxWorkers: 2},
 		evaluations.JobQueue:               {MaxWorkers: 4},
 		identities.CleanupQueue:            {MaxWorkers: 2},
 		sessions.TitleQueue:                {MaxWorkers: 2},

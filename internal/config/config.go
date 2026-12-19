@@ -150,6 +150,9 @@ func validate(cfg Config) error {
 	if err := ValidateTranscriptArchive(cfg.TranscriptArchive); err != nil {
 		return err
 	}
+	if err := ValidateHarnessTranscript(cfg.HarnessTranscript); err != nil {
+		return err
+	}
 	if err := validateTunnelDomainSuffix(cfg.Tunnel.DomainSuffix); err != nil {
 		return err
 	}

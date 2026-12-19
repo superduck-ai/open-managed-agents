@@ -119,7 +119,7 @@ func (s *Service) resolvePaired(ctx context.Context, ingress Ingress, create boo
 		return Decision{Mode: "hold", Notice: "旧配对已失效，本条消息未执行。"}, nil
 	}
 	if create && ingress.ChannelType == "feishu" && (ingress.ChatType == "p2p" || ingress.ChatType == "group") && pairing.Status == "pending" {
-		if err := s.activateSelfPairing(ctx, ingress, pairing, ingress.AgentVersion); err != nil {
+		if err := s.activateSelfPairing(ctx, ingress, pairing, nil); err != nil {
 			if public, ok := errors.AsType[*apperr.Error](err); ok && public.Kind != apperr.Unavailable {
 				return Decision{Mode: "hold", Notice: public.PublicMessage}, nil
 			}
@@ -147,9 +147,11 @@ func (s *Service) resolvePaired(ctx context.Context, ingress Ingress, create boo
 	if err != nil {
 		return Decision{}, err
 	}
-	version := 0
-	if pairing.AgentVersion != nil {
-		version = *pairing.AgentVersion
+	version := versionValue(pairing.AgentVersion)
+	if pairing.AgentVersion == nil && pairing.AgentExternalID == ingress.AgentExternalID {
+		version = versionValue(ingress.AgentVersion)
+	}
+	if version > 0 {
 		if _, versionErr := s.store.GetAgentVersion(ctx, ingress.WorkspaceUUID, pairing.AgentExternalID, version); versionErr != nil {
 			return Decision{Mode: "hold", Notice: "配对的智能体版本不可用，未回退到最新版本，本条消息未执行。"}, nil
 		}

@@ -82,9 +82,9 @@ func instrument(path string, loss, compact bool) (string, error) {
  return err`
 		edits["return nil, w.handoffDelivery(ctx, message, ref, err)"] = `if message==nil{return nil, w.handoffDelivery(ctx, message, ref, err)};if probe.FixedShutdown(){return nil,redeliver(message,err)}
  return nil,handoffModel(probe.HandoffMessage{Msg:message,Lease:db.HarnessTurnLease{Ref:ref}},err)`
-		edits["return nil, w.redeliverDelivery(ctx, message, ref, retryDelay, err)\n\t}\n\tif claim.Superseded"] = `return nil,w.redeliverDelivery(ctx,message,ref,benchDelay,err)
+		edits["return nil, w.redeliverDelivery(ctx, message, ref, retryDelay, err)\n\t}\n\tif len(claim.StatusEvents) > 0"] = `return nil,w.redeliverDelivery(ctx,message,ref,benchDelay,err)
  }
- if claim.Superseded`
+ if len(claim.StatusEvents) > 0`
 		edits["return nil, w.handoffDelivery(ctx, message, lease.Ref, runErr)"] = `probe.Send("released",lease,0)
  if message==nil{return nil, w.handoffDelivery(ctx, message, lease.Ref, runErr)};if probe.FixedShutdown(){return nil,redeliver(message,runErr)}
  return nil, handoffModel(probe.HandoffMessage{Msg:message, Lease:lease},runErr)`
@@ -114,7 +114,7 @@ func instrument(path string, loss, compact bool) (string, error) {
 		edits["committed = true"] = `committed = true
  probe.Send("model-commit",req.claim.Lease,0)`
 	} else if filepath.Base(path) == "compaction_extensions.go" {
-		anchor := "rt.recordSummaryEpoch(event.ThreadID, upToSeq)"
+		anchor := "if w.historyCache != nil {\n\t\tw.historyCache.EvictThread(string(event.ThreadID))\n\t}"
 		edits[anchor] = `probe.Send("F12-after",scope.claim.Lease,0)
  ` + anchor
 	} else if filepath.Base(path) == "mcp_proxy.go" {

@@ -456,7 +456,7 @@ func TestPromptCacheBucketAndCompactionModelSpan(t *testing.T) {
 	postClaim := db.HarnessTurnClaim{
 		TurnNumber: 3,
 		StepNumber: 1,
-		Watermark:  db.HarnessThreadWatermark{LatestSummaryAt: 10},
+		Watermark:  db.HarnessThreadWatermark{CheckpointSeq: 11, CompactedThroughSeq: 10, TailSeq: 11},
 	}
 	checkpointHistory := []cloudharness.Message{
 		cloudharness.UserMessage{

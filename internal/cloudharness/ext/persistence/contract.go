@@ -2,8 +2,6 @@ package persistence
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -14,54 +12,53 @@ import (
 
 type Watermark struct {
 	Exists              bool
-	MessageCount        int64
-	StateVersion        uint64
-	LatestSummaryAt     int64
-	LatestSummaryDigest string
-	LatestMessageID     string
-	HistoryEpoch        uint64
+	TailSeq             int64
+	CheckpointSeq       int64
+	CompactedThroughSeq int64
 }
 
-type SequencedMessage struct {
-	Seq     int64
-	ID      string
-	TimeMs  int64
-	RawData string
-	Message harness.Message
+type SequencedEntry struct {
+	Seq      int64
+	ID       string
+	Kind     harness.EntryKind
+	TurnUUID string
+	TimeMs   int64
+	RawData  string
+	Entry    harness.SequencedEntry
 }
 
 type ThreadEntry struct {
-	SessionUUID   string
-	ThreadUUID    string
-	SummarySeq    int64
-	SummaryText   string
-	SummaryDigest string
-	HistoryEpoch  uint64
-	Messages      []SequencedMessage
-	MaxSeq        int64
+	SessionUUID         string
+	ThreadUUID          string
+	CheckpointSeq       int64
+	CompactedThroughSeq int64
+	Entries             []SequencedEntry
+	TailSeq             int64
 }
 
 type Snapshot struct {
-	SessionUUID string
-	ThreadUUID  string
-	Version     int
-	SummarySeq  int64
-	SizeBytes   int64
-	Path        string
-	ModTime     time.Time
+	SessionUUID         string
+	ThreadUUID          string
+	Version             int
+	CheckpointSeq       int64
+	CompactedThroughSeq int64
+	SizeBytes           int64
+	Path                string
+	ModTime             time.Time
 }
 
 type LoadObservation struct {
-	SessionUUID       string    `json:"session_uuid,omitempty"`
-	ThreadUUID        string    `json:"thread_uuid,omitempty"`
-	Source            string    `json:"source"`
-	SyncMode          string    `json:"sync_mode"`
-	ReusedMsgs        int       `json:"reused_msgs"`
-	RemoteRowsFetched int       `json:"remote_rows_fetched"`
-	SummarySeq        int64     `json:"summary_seq,omitempty"`
-	MaxSeq            int64     `json:"max_seq"`
-	ElapsedUs         int64     `json:"elapsed_us"`
-	ObservedAt        time.Time `json:"observed_at"`
+	SessionUUID         string    `json:"session_uuid,omitempty"`
+	ThreadUUID          string    `json:"thread_uuid,omitempty"`
+	Source              string    `json:"source"`
+	SyncMode            string    `json:"sync_mode"`
+	ReusedMsgs          int       `json:"reused_msgs"`
+	RemoteRowsFetched   int       `json:"remote_rows_fetched"`
+	CheckpointSeq       int64     `json:"checkpoint_seq,omitempty"`
+	CompactedThroughSeq int64     `json:"compacted_through_seq,omitempty"`
+	TailSeq             int64     `json:"tail_seq"`
+	ElapsedUs           int64     `json:"elapsed_us"`
+	ObservedAt          time.Time `json:"observed_at"`
 }
 
 type CacheStats struct {
@@ -83,21 +80,19 @@ type CacheStats struct {
 type MessageCodec interface {
 	EncodeMessage(msg harness.Message) (string, error)
 	DecodeMessage(raw []byte) (harness.Message, error)
-	SummaryDigest(summary string) string
 	SummaryMessage(summary string) harness.UserMessage
 }
 
 type RemoteHistorySource interface {
 	LoadWatermark(ctx context.Context, threadID harness.ThreadID) (Watermark, error)
-	LoadLatestCompactionSummaryUpTo(ctx context.Context, threadID harness.ThreadID, upToOrder *int64) (*harness.CompactionSummary, error)
-	LoadSequencedHistoryRange(ctx context.Context, threadID harness.ThreadID, startFrom, upTo *int64) ([]SequencedMessage, error)
+	LoadSequencedEntriesRange(ctx context.Context, threadID harness.ThreadID, afterSeq, upToSeq *int64) ([]SequencedEntry, error)
 	HasMessageID(ctx context.Context, threadID harness.ThreadID, messageID string) (bool, error)
 }
 
 type LocalLogStore interface {
 	Load(sessionUUID, threadUUID string) (*ThreadEntry, error)
 	Rewrite(entry *ThreadEntry) error
-	Append(entry *ThreadEntry, delta []SequencedMessage) error
+	Append(entry *ThreadEntry, delta []SequencedEntry) error
 	Touch(threadUUID string)
 	Delete(threadUUID string)
 	Usage() (entries int, bytes int64)
@@ -193,33 +188,103 @@ func (JSONMessageCodec) DecodeMessage(raw []byte) (harness.Message, error) {
 	}
 }
 
-func (JSONMessageCodec) SummaryDigest(summary string) string {
-	return SummaryDigest(summary)
-}
-
 func (JSONMessageCodec) SummaryMessage(summary string) harness.UserMessage {
-	return harness.UserMessage{Text: "[Compacted conversation summary]\n" + summary}
+	return harness.SummaryMessage(summary)
 }
 
-func SummaryDigest(summary string) string {
-	sum := sha256.Sum256([]byte(summary))
-	return hex.EncodeToString(sum[:])
-}
-
-func EnsureRawEncoded(codec MessageCodec, msg SequencedMessage) SequencedMessage {
-	if msg.RawData != "" {
-		return msg
-	}
+func EncodeEntryPayload(codec MessageCodec, entry harness.SequencedEntry) (string, error) {
 	if codec == nil {
 		codec = JSONMessageCodec{}
 	}
-	if encoded, err := codec.EncodeMessage(msg.Message); err == nil {
-		msg.RawData = encoded
+	switch entry.Kind {
+	case harness.EntryKindMessage, "":
+		return codec.EncodeMessage(entry.Message)
+	case harness.EntryKindTurnDiscarded:
+		if entry.TurnDiscarded == nil || entry.TurnDiscarded.TurnUUID == "" {
+			return "", fmt.Errorf("%w: missing turn_discarded payload", harness.ErrInvalidEntryPayload)
+		}
+		raw, err := json.Marshal(entry.TurnDiscarded)
+		return string(raw), err
+	case harness.EntryKindCompactionCheckpoint:
+		if entry.Checkpoint == nil || entry.Checkpoint.Summary == "" {
+			return "", fmt.Errorf("%w: missing compaction_checkpoint payload", harness.ErrInvalidEntryPayload)
+		}
+		raw, err := json.Marshal(entry.Checkpoint)
+		return string(raw), err
+	case harness.EntryKindImageOffload:
+		if entry.ImageOffload == nil || len(entry.ImageOffload.Targets) == 0 {
+			return "", fmt.Errorf("%w: missing image_offload payload", harness.ErrInvalidEntryPayload)
+		}
+		raw, err := json.Marshal(entry.ImageOffload)
+		return string(raw), err
+	case harness.EntryKindToolPrune:
+		if entry.ToolPrune == nil || len(entry.ToolPrune.Targets) == 0 {
+			return "", fmt.Errorf("%w: missing tool_prune payload", harness.ErrInvalidEntryPayload)
+		}
+		raw, err := json.Marshal(entry.ToolPrune)
+		return string(raw), err
+	default:
+		return "", fmt.Errorf("%w: unsupported entry kind %q", harness.ErrInvalidEntryPayload, entry.Kind)
 	}
-	return msg
 }
 
-func IsContiguousRange(rows []SequencedMessage, wantFirst, wantLast int64) bool {
+func DecodeEntryPayload(codec MessageCodec, kind harness.EntryKind, raw []byte) (harness.SequencedEntry, error) {
+	if codec == nil {
+		codec = JSONMessageCodec{}
+	}
+	out := harness.SequencedEntry{Kind: kind}
+	switch kind {
+	case harness.EntryKindMessage:
+		msg, err := codec.DecodeMessage(raw)
+		if err != nil {
+			return harness.SequencedEntry{}, err
+		}
+		out.Message = msg
+	case harness.EntryKindTurnDiscarded:
+		var payload harness.TurnDiscardedPayload
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, err
+		}
+		out.TurnDiscarded = &payload
+	case harness.EntryKindCompactionCheckpoint:
+		var payload harness.CompactionCheckpointPayload
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, err
+		}
+		out.Checkpoint = &payload
+	case harness.EntryKindImageOffload:
+		var payload harness.ImageOffloadPayload
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, err
+		}
+		out.ImageOffload = &payload
+	case harness.EntryKindToolPrune:
+		var payload harness.ToolPrunePayload
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, err
+		}
+		out.ToolPrune = &payload
+	default:
+		return harness.SequencedEntry{}, fmt.Errorf("%w: unsupported entry kind %q", harness.ErrInvalidEntryPayload, kind)
+	}
+	return out, nil
+}
+
+func EnsureRawEncoded(codec MessageCodec, item SequencedEntry) SequencedEntry {
+	if item.Kind == "" {
+		item.Kind = harness.EntryKindMessage
+		item.Entry.Kind = harness.EntryKindMessage
+	}
+	if item.RawData != "" {
+		return item
+	}
+	if encoded, err := EncodeEntryPayload(codec, item.Entry); err == nil {
+		item.RawData = encoded
+	}
+	return item
+}
+
+func IsContiguousRange(rows []SequencedEntry, wantFirst, wantLast int64) bool {
 	if wantLast < wantFirst {
 		return len(rows) == 0
 	}

@@ -23,16 +23,17 @@ type HistoryCacheOptions struct {
 }
 
 type HistoryLoadObservation struct {
-	SessionUUID   string    `json:"session_uuid,omitempty"`
-	ThreadUUID    string    `json:"thread_uuid,omitempty"`
-	Source        string    `json:"source"`
-	SyncMode      string    `json:"sync_mode"`
-	ReusedMsgs    int       `json:"reused_msgs"`
-	PGRowsFetched int       `json:"pg_rows_fetched"`
-	SummarySeq    int64     `json:"summary_seq,omitempty"`
-	MaxSeq        int64     `json:"max_seq"`
-	ElapsedUs     int64     `json:"elapsed_us"`
-	ObservedAt    time.Time `json:"observed_at"`
+	SessionUUID         string    `json:"session_uuid,omitempty"`
+	ThreadUUID          string    `json:"thread_uuid,omitempty"`
+	Source              string    `json:"source"`
+	SyncMode            string    `json:"sync_mode"`
+	ReusedMsgs          int       `json:"reused_msgs"`
+	PGRowsFetched       int       `json:"pg_rows_fetched"`
+	CheckpointSeq       int64     `json:"checkpoint_seq,omitempty"`
+	CompactedThroughSeq int64     `json:"compacted_through_seq,omitempty"`
+	TailSeq             int64     `json:"tail_seq"`
+	ElapsedUs           int64     `json:"elapsed_us"`
+	ObservedAt          time.Time `json:"observed_at"`
 }
 
 type HistoryCacheStats struct {
@@ -53,17 +54,21 @@ type HistoryCacheStats struct {
 
 type HistoryStore interface {
 	LoadWatermark(ctx context.Context, threadID cloudharness.ThreadID) (db.HarnessThreadWatermark, error)
-	LoadLatestCompactionSummaryUpTo(ctx context.Context, threadID cloudharness.ThreadID, upToOrder *int64) (*cloudharness.CompactionSummary, error)
-	LoadSequencedHistoryRange(ctx context.Context, threadID cloudharness.ThreadID, startFrom, upTo *int64) ([]db.HarnessSequencedMessage, error)
+	LoadSequencedEntriesRange(ctx context.Context, threadID cloudharness.ThreadID, afterSeq, upToSeq *int64) ([]db.HarnessSequencedEntry, error)
 	HasMessageID(ctx context.Context, threadID cloudharness.ThreadID, messageID string) (bool, error)
 }
 
 type LoadedThreadHistory struct {
-	Messages       []cloudharness.Message
-	MessageSeqs    []int64
-	MessageTimesMs []int64
-	SummaryUpTo    *int64
-	inner          tiered.LoadedHistory
+	Messages            []cloudharness.Message
+	MessageSeqs         []int64
+	MessageTimesMs      []int64
+	SummaryUpTo         *int64
+	CheckpointSeq       int64
+	CompactedThroughSeq int64
+	TailSeq             int64
+	ImageOffloads       []cloudharness.ImageOffloadTarget
+	ToolPrunes          []cloudharness.ToolPruneTarget
+	inner               tiered.LoadedHistory
 }
 
 func (l LoadedThreadHistory) HasMessageID(ctx context.Context, store HistoryStore, threadID cloudharness.ThreadID, id string) (bool, error) {
@@ -82,23 +87,21 @@ func (s pgHistorySource) LoadWatermark(ctx context.Context, threadID cloudharnes
 	return toPersistenceWatermark(wm), nil
 }
 
-func (s pgHistorySource) LoadLatestCompactionSummaryUpTo(ctx context.Context, threadID cloudharness.ThreadID, upToOrder *int64) (*cloudharness.CompactionSummary, error) {
-	return s.store.LoadLatestCompactionSummaryUpTo(ctx, threadID, upToOrder)
-}
-
-func (s pgHistorySource) LoadSequencedHistoryRange(ctx context.Context, threadID cloudharness.ThreadID, startFrom, upTo *int64) ([]persistence.SequencedMessage, error) {
-	rows, err := s.store.LoadSequencedHistoryRange(ctx, threadID, startFrom, upTo)
+func (s pgHistorySource) LoadSequencedEntriesRange(ctx context.Context, threadID cloudharness.ThreadID, afterSeq, upToSeq *int64) ([]persistence.SequencedEntry, error) {
+	rows, err := s.store.LoadSequencedEntriesRange(ctx, threadID, afterSeq, upToSeq)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]persistence.SequencedMessage, len(rows))
+	out := make([]persistence.SequencedEntry, len(rows))
 	for i, row := range rows {
-		out[i] = persistence.SequencedMessage{
-			Seq:     row.Seq,
-			ID:      row.ID,
-			TimeMs:  row.TimeMs,
-			RawData: row.RawData,
-			Message: row.Message,
+		out[i] = persistence.SequencedEntry{
+			Seq:      row.Seq,
+			ID:       row.ID,
+			Kind:     row.Kind,
+			TurnUUID: row.TurnUUID,
+			TimeMs:   row.TimeMs,
+			RawData:  row.RawData,
+			Entry:    row.Entry,
 		}
 	}
 	return out, nil
@@ -116,10 +119,6 @@ func (dbMessageCodec) EncodeMessage(msg cloudharness.Message) (string, error) {
 
 func (dbMessageCodec) DecodeMessage(raw []byte) (cloudharness.Message, error) {
 	return db.DecodeHarnessConversationMessageBytes(raw)
-}
-
-func (dbMessageCodec) SummaryDigest(summary string) string {
-	return db.HarnessSummaryDigest(summary)
 }
 
 func (dbMessageCodec) SummaryMessage(summary string) cloudharness.UserMessage {
@@ -199,11 +198,16 @@ func (c *ConversationCache) Load(
 		return LoadedThreadHistory{}, err
 	}
 	return LoadedThreadHistory{
-		Messages:       loaded.Messages,
-		MessageSeqs:    loaded.MessageSeqs,
-		MessageTimesMs: loaded.MessageTimesMs,
-		SummaryUpTo:    loaded.SummaryUpTo,
-		inner:          loaded,
+		Messages:            loaded.Messages,
+		MessageSeqs:         loaded.MessageSeqs,
+		MessageTimesMs:      loaded.MessageTimesMs,
+		SummaryUpTo:         loaded.SummaryUpTo,
+		CheckpointSeq:       loaded.CheckpointSeq,
+		CompactedThroughSeq: loaded.CompactedThroughSeq,
+		TailSeq:             loaded.TailSeq,
+		ImageOffloads:       loaded.ImageOffloads,
+		ToolPrunes:          loaded.ToolPrunes,
+		inner:               loaded,
 	}, nil
 }
 
@@ -240,11 +244,9 @@ func (c *ConversationCache) AppendCommitted(
 func toPersistenceWatermark(wm db.HarnessThreadWatermark) persistence.Watermark {
 	return persistence.Watermark{
 		Exists:              wm.Exists,
-		HistoryEpoch:        wm.HistoryEpoch,
-		MessageCount:        wm.MessageCount,
-		StateVersion:        wm.StateVersion,
-		LatestSummaryAt:     wm.LatestSummaryAt,
-		LatestSummaryDigest: wm.LatestSummaryDigest,
+		TailSeq:             wm.TailSeq,
+		CheckpointSeq:       wm.CheckpointSeq,
+		CompactedThroughSeq: wm.CompactedThroughSeq,
 	}
 }
 
@@ -265,16 +267,17 @@ func fromPersistenceStats(stats persistence.CacheStats) HistoryCacheStats {
 	}
 	if stats.LastLoad != nil {
 		out.LastLoad = &HistoryLoadObservation{
-			SessionUUID:   stats.LastLoad.SessionUUID,
-			ThreadUUID:    stats.LastLoad.ThreadUUID,
-			Source:        stats.LastLoad.Source,
-			SyncMode:      stats.LastLoad.SyncMode,
-			ReusedMsgs:    stats.LastLoad.ReusedMsgs,
-			PGRowsFetched: stats.LastLoad.RemoteRowsFetched,
-			SummarySeq:    stats.LastLoad.SummarySeq,
-			MaxSeq:        stats.LastLoad.MaxSeq,
-			ElapsedUs:     stats.LastLoad.ElapsedUs,
-			ObservedAt:    stats.LastLoad.ObservedAt,
+			SessionUUID:         stats.LastLoad.SessionUUID,
+			ThreadUUID:          stats.LastLoad.ThreadUUID,
+			Source:              stats.LastLoad.Source,
+			SyncMode:            stats.LastLoad.SyncMode,
+			ReusedMsgs:          stats.LastLoad.ReusedMsgs,
+			PGRowsFetched:       stats.LastLoad.RemoteRowsFetched,
+			CheckpointSeq:       stats.LastLoad.CheckpointSeq,
+			CompactedThroughSeq: stats.LastLoad.CompactedThroughSeq,
+			TailSeq:             stats.LastLoad.TailSeq,
+			ElapsedUs:           stats.LastLoad.ElapsedUs,
+			ObservedAt:          stats.LastLoad.ObservedAt,
 		}
 	}
 	return out

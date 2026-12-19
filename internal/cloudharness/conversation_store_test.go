@@ -51,6 +51,53 @@ func TestMemoryConversationSpawnedThreadIsIsolated(t *testing.T) {
 	}
 }
 
+func TestMemoryHistoryUpToBeforeCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	var store ConversationStore = NewMemoryStore()
+	appendHistory(t, store, "root", "m1", "m2", "m3")
+	if err := store.SaveCompactionSummary(ctx, "root", "summary", 2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.LoadHistoryUpTo(ctx, "root", nil, new(int64(2)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Message{UserMessage{Text: "m1"}, UserMessage{Text: "m2"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LoadHistoryUpTo(2) = %#v, want %#v", got, want)
+	}
+}
+
+func TestMemoryStoreWriteContract(t *testing.T) {
+	ctx := t.Context()
+	var store ConversationStore = NewMemoryStore()
+	if err := store.AppendMessages(ctx, "root", []MessageWithID{{Message: UserMessage{Text: "no id"}}}); !errors.Is(err, ErrInvalidEntryPayload) {
+		t.Fatalf("AppendMessages(empty id) = %v, want ErrInvalidEntryPayload", err)
+	}
+	appendHistory(t, store, "root", "m1", "m1", "m2")
+	history, _, err := store.LoadHistory(ctx, "root")
+	if err != nil || len(history) != 2 {
+		t.Fatalf("history after dedup = (%#v, %v), want 2 messages", history, err)
+	}
+	for _, invalid := range []struct {
+		summary string
+		upTo    int64
+	}{
+		{summary: "", upTo: 1},
+		{summary: "overflow", upTo: 5},
+	} {
+		if err := store.SaveCompactionSummary(ctx, "root", invalid.summary, invalid.upTo); !errors.Is(err, ErrInvalidHistoryOrder) {
+			t.Fatalf("SaveCompactionSummary(%+v) = %v, want ErrInvalidHistoryOrder", invalid, err)
+		}
+	}
+	if err := store.SaveCompactionSummary(ctx, "root", "valid", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCompactionSummary(ctx, "root", "regressed", 1); !errors.Is(err, ErrInvalidHistoryOrder) {
+		t.Fatalf("SaveCompactionSummary(regressed) = %v, want ErrInvalidHistoryOrder", err)
+	}
+}
+
 func appendHistory(t *testing.T, store ConversationStore, threadID ThreadID, texts ...string) {
 	t.Helper()
 	messages := make([]MessageWithID, 0, len(texts))

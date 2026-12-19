@@ -85,15 +85,15 @@ func setupEdits(path string, edits map[string]string) {
 	switch path {
 	case setupHistoryPath:
 		for source, anchor := range map[string]string{
-			`"empty",0`:         "return LoadedHistory{completeFromZero: true}, nil",
-			`"cold",remoteRows`: "return built.cloneSnapshot(c.codec), nil",
-			`outcome.source+"/"+outcome.syncMode,outcome.remoteRows`: "return outcome.entry.cloneSnapshot(c.codec), nil",
+			`"empty",0`:         "if !wm.Exists {\n\t\treturn LoadedHistory{completeFromZero: true}, nil",
+			`"cold",remoteRows`: "if built.TailSeq > 0 || remoteRows > 0 {\n\t\tc.coldLoads.Add(1)",
+			`outcome.source+"/"+outcome.syncMode,outcome.remoteRows`: "c.applyOutcomeCounters(sessionUUID, threadUUID, outcome, started)\n\treturn snapshot, nil",
 		} {
 			edits[anchor] = "pooltrace.SetupHistory(ctx," + source + ");" + anchor
 		}
 	case setupRequestPath:
-		anchor := "startID, err := modelRequestStartID(codeSession.ExternalID, &lease)"
-		edits[anchor] = anchor + `;pooltrace.MarkSetup(ctx,"thread")`
+		anchor := "threadID, child, err := s.resolveClaimedHarnessThread(ctx, claim)\n\tif err != nil {\n\t\treturn nil, err\n\t}"
+		edits[anchor] = anchor + "\n\t" + `pooltrace.MarkSetup(ctx,"thread")`
 		anchor = "err = s.publishModelRequestEvent(ctx, request, modelRequestEvent{ID: request.StartID, Type: " + `"span.model_request_start", PriceSnapshot: request.frozenPrice`
 		edits[anchor] = `pooltrace.MarkSetup(ctx,"pricing_budget");` + anchor
 	case setupTextPath:

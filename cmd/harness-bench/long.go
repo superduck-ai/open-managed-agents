@@ -78,7 +78,7 @@ func (b *bench) longTask(ctx context.Context, t *trial, s db.Session, id string)
 		return zero, err
 	}
 	prior, err := b.readWatermark(ctx, t, first)
-	if err != nil || !prior.Exists || prior.MessageCount == 0 || prior.LatestSummaryAt != 0 {
+	if err != nil || !prior.Exists || prior.TailSeq == 0 || prior.CheckpointSeq != 0 {
 		return zero, errors.Join(err, errors.New("missing clean history"))
 	}
 	next, err := b.submit(ctx, "/v1/sessions/"+s.ExternalID, t.Inputs[1])
@@ -99,7 +99,7 @@ func (b *bench) longTask(ctx context.Context, t *trial, s db.Session, id string)
 			return zero, errors.Join(e, errors.New("wrong checkpoint owner"))
 		}
 	}
-	if err = b.watermark(ctx, t, owner, after, prior.MessageCount); err != nil {
+	if err = b.watermark(ctx, t, owner, after, prior.TailSeq); err != nil {
 		return zero, err
 	}
 	p := b.children[owner.PID]
@@ -131,7 +131,7 @@ func (b *bench) longTask(ctx context.Context, t *trial, s db.Session, id string)
 	if after && t.attempts.Load() != 1 || !after && t.attempts.Load() != 2 {
 		return at, fmt.Errorf("unexpected summary requests: %d", t.attempts.Load())
 	}
-	return at, b.watermark(ctx, t, replacement, true, prior.MessageCount)
+	return at, b.watermark(ctx, t, replacement, true, prior.TailSeq)
 }
 
 func (b *bench) readWatermark(ctx context.Context, t *trial, e probe.Event) (db.HarnessThreadWatermark, error) {
@@ -145,14 +145,22 @@ func (b *bench) watermark(ctx context.Context, t *trial, e probe.Event, saved bo
 	if err != nil {
 		return err
 	}
-	var at int64
-	digest := ""
-	if saved {
-		at = prefix
-		digest = db.HarnessSummaryDigest(compaction.FrameSummary("SUMMARY-" + t.Inputs[0]))
-	}
-	if !wm.Exists || wm.LatestSummaryAt != at || wm.LatestSummaryDigest != digest {
+	if !wm.Exists {
 		return fmt.Errorf("wrong checkpoint %+v", wm)
+	}
+	if !saved {
+		if wm.CheckpointSeq != 0 || wm.CompactedThroughSeq != 0 {
+			return fmt.Errorf("wrong checkpoint %+v", wm)
+		}
+		return nil
+	}
+	if wm.CompactedThroughSeq != prefix || wm.CheckpointSeq <= prefix {
+		return fmt.Errorf("wrong checkpoint %+v", wm)
+	}
+	ref := e.Lease.Ref
+	summary, err := b.database.HarnessConversation(db.HarnessTurnLease{Ref: ref}).LoadLatestCompactionSummaryUpTo(ctx, cloudharness.ThreadID(ref.SessionUUID), nil)
+	if err != nil || summary == nil || summary.Summary != compaction.FrameSummary("SUMMARY-"+t.Inputs[0]) {
+		return errors.Join(err, fmt.Errorf("wrong checkpoint summary %+v", summary))
 	}
 	return nil
 }

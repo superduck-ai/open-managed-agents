@@ -3,6 +3,7 @@ package tiered
 import (
 	"container/list"
 	"context"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -32,13 +33,17 @@ type Options struct {
 }
 
 type LoadedHistory struct {
-	Messages         []harness.Message
-	MessageSeqs      []int64
-	MessageTimesMs   []int64
-	SummaryUpTo      *int64
-	SummarySeq       int64
-	knownIDs         map[string]struct{}
-	completeFromZero bool
+	Messages            []harness.Message
+	MessageSeqs         []int64
+	MessageTimesMs      []int64
+	SummaryUpTo         *int64
+	CheckpointSeq       int64
+	CompactedThroughSeq int64
+	TailSeq             int64
+	ImageOffloads       []harness.ImageOffloadTarget
+	ToolPrunes          []harness.ToolPruneTarget
+	knownIDs            map[string]struct{}
+	completeFromZero    bool
 }
 
 func (l LoadedHistory) HasMessageID(ctx context.Context, source persistence.RemoteHistorySource, threadID harness.ThreadID, id string) (bool, error) {
@@ -56,7 +61,9 @@ func (l LoadedHistory) HasMessageID(ctx context.Context, source persistence.Remo
 
 type cachedEntry struct {
 	persistence.ThreadEntry
-	messageIDs     map[string]struct{}
+	entryIDs       map[string]struct{}
+	surface        *harness.Surface
+	visibleIDs     map[string]struct{}
 	approxBytes    int64
 	accountedBytes int64
 	lruElem        *list.Element
@@ -65,78 +72,104 @@ type cachedEntry struct {
 func newCachedEntryFromThread(src *persistence.ThreadEntry) *cachedEntry {
 	entry := &cachedEntry{
 		ThreadEntry: *src,
-		messageIDs:  make(map[string]struct{}, len(src.Messages)),
+		entryIDs:    make(map[string]struct{}, len(src.Entries)),
 	}
-	entry.Messages = slices.Clone(src.Messages)
-	for i := range entry.Messages {
-		entry.Messages[i].RawData = ""
-		if entry.Messages[i].ID != "" {
-			entry.messageIDs[entry.Messages[i].ID] = struct{}{}
+	entry.Entries = slices.Clone(src.Entries)
+	for i := range entry.Entries {
+		entry.Entries[i].RawData = ""
+		if entry.Entries[i].ID != "" {
+			entry.entryIDs[entry.Entries[i].ID] = struct{}{}
 		}
 	}
 	entry.recomputeBytes()
 	return entry
 }
 
+func (e *cachedEntry) invalidateSurface() {
+	e.surface = nil
+	e.visibleIDs = nil
+}
+
 func (e *cachedEntry) stripRawData() {
-	for i := range e.Messages {
-		e.Messages[i].RawData = ""
+	for i := range e.Entries {
+		e.Entries[i].RawData = ""
 	}
 }
 
 func (e *cachedEntry) recomputeBytes() {
-	total := int64(len(e.SessionUUID)+len(e.ThreadUUID)+len(e.SummaryText)+len(e.SummaryDigest)) + entryBaseOverhead
-	for _, msg := range e.Messages {
-		total += int64(len(msg.ID)) + estimateMessageBytes(msg.Message) + perMessageBaseOverhead
+	total := int64(len(e.SessionUUID)+len(e.ThreadUUID)) + entryBaseOverhead
+	for _, item := range e.Entries {
+		total += int64(len(item.RawData)+len(item.ID)+len(item.TurnUUID)) + perMessageBaseOverhead
+		total += estimateSequencedEntryBytes(item.Entry)
+	}
+	if e.surface != nil {
+		total += int64(len(e.surface.Messages))*64 + int64(len(e.visibleIDs))*48
 	}
 	e.approxBytes = total * heapOverheadMultiplier
 }
 
-func (e *cachedEntry) cloneSnapshot(codec persistence.MessageCodec) LoadedHistory {
-	ids := make(map[string]struct{}, len(e.messageIDs))
-	for id := range e.messageIDs {
-		ids[id] = struct{}{}
+func (e *cachedEntry) rebuildSurface(codec persistence.MessageCodec) error {
+	rawEntries := make([]harness.SequencedEntry, len(e.Entries))
+	for i, item := range e.Entries {
+		rawEntries[i] = item.Entry
 	}
-	if e.SummarySeq > 0 {
-		msgs := make([]harness.Message, 0, 1+len(e.Messages))
-		seqs := make([]int64, 0, 1+len(e.Messages))
-		times := make([]int64, 0, 1+len(e.Messages))
-		msgs = append(msgs, codec.SummaryMessage(e.SummaryText))
-		seqs = append(seqs, e.SummarySeq)
-		times = append(times, 0)
-		for _, item := range e.Messages {
-			msgs = append(msgs, item.Message)
-			seqs = append(seqs, item.Seq)
-			times = append(times, item.TimeMs)
+	var formatSummary func(string) harness.UserMessage
+	if codec != nil {
+		formatSummary = codec.SummaryMessage
+	}
+	surface, err := harness.FoldSurfaceWithSummaryFormatter(rawEntries, formatSummary)
+	if err != nil {
+		return err
+	}
+	ids := make(map[string]struct{}, len(surface.Messages))
+	for _, item := range e.Entries {
+		if item.Kind != harness.EntryKindMessage || item.ID == "" || item.Seq <= surface.CompactedThroughSeq {
+			continue
 		}
-		upTo := e.SummarySeq
-		return LoadedHistory{
-			Messages:         msgs,
-			MessageSeqs:      seqs,
-			MessageTimesMs:   times,
-			SummaryUpTo:      &upTo,
-			SummarySeq:       e.SummarySeq,
-			knownIDs:         ids,
-			completeFromZero: false,
+		if item.TurnUUID != "" {
+			if _, discarded := surface.DiscardedTurns[item.TurnUUID]; discarded {
+				continue
+			}
+		}
+		ids[item.ID] = struct{}{}
+	}
+	e.surface = &surface
+	e.visibleIDs = ids
+	return nil
+}
+
+func (e *cachedEntry) cloneSnapshot(codec persistence.MessageCodec) (LoadedHistory, error) {
+	if e.surface == nil {
+		if err := e.rebuildSurface(codec); err != nil {
+			return LoadedHistory{}, err
 		}
 	}
-	msgs := make([]harness.Message, 0, len(e.Messages))
-	seqs := make([]int64, 0, len(e.Messages))
-	times := make([]int64, 0, len(e.Messages))
-	for _, item := range e.Messages {
-		msgs = append(msgs, item.Message)
-		seqs = append(seqs, item.Seq)
-		times = append(times, item.TimeMs)
+	surface := e.surface
+	var summaryUpTo *int64
+	if surface.CheckpointSeq > 0 {
+		cut := surface.CompactedThroughSeq
+		summaryUpTo = &cut
+	}
+	imageOffloads := make([]harness.ImageOffloadTarget, len(surface.ImageOffloads))
+	for i, item := range surface.ImageOffloads {
+		imageOffloads[i] = harness.ImageOffloadTarget{
+			EntrySeq:     item.EntrySeq,
+			ImageIndexes: slices.Clone(item.ImageIndexes),
+		}
 	}
 	return LoadedHistory{
-		Messages:         msgs,
-		MessageSeqs:      seqs,
-		MessageTimesMs:   times,
-		SummaryUpTo:      nil,
-		SummarySeq:       0,
-		knownIDs:         ids,
-		completeFromZero: true,
-	}
+		Messages:            slices.Clone(surface.Messages),
+		MessageSeqs:         slices.Clone(surface.EntrySeqs),
+		MessageTimesMs:      slices.Clone(surface.EntryTimesMs),
+		SummaryUpTo:         summaryUpTo,
+		CheckpointSeq:       surface.CheckpointSeq,
+		CompactedThroughSeq: surface.CompactedThroughSeq,
+		TailSeq:             e.TailSeq,
+		ImageOffloads:       imageOffloads,
+		ToolPrunes:          slices.Clone(surface.ToolPrunes),
+		knownIDs:            maps.Clone(e.visibleIDs),
+		completeFromZero:    e.CompactedThroughSeq == 0,
+	}, nil
 }
 
 type Cache struct {

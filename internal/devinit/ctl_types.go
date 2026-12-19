@@ -177,9 +177,9 @@ func WriteControlStatus(report ControlStatusReport, out io.Writer) error {
 			wrk.Kind, wrk.Instance, wrk.State, wrk.Ready, wrk.PID, wrk.LauncherPID, wrk.ActiveMCPCalls, dashIfEmpty(wrk.HerdrPane))
 	}
 	if latestLoad != nil {
-		fmt.Fprintf(out, "last_resume: worker=%d source=%s sync=%s reused_msgs=%d pg_rows=%d max_seq=%d elapsed_us=%d thread=%s\n",
+		fmt.Fprintf(out, "last_resume: worker=%d source=%s sync=%s reused_msgs=%d pg_rows=%d tail_seq=%d elapsed_us=%d thread=%s\n",
 			latestWorker, latestLoad.Source, latestLoad.SyncMode, latestLoad.ReusedMsgs,
-			latestLoad.PGRowsFetched, latestLoad.MaxSeq, latestLoad.ElapsedUs, dashIfEmpty(latestLoad.ThreadUUID))
+			latestLoad.PGRowsFetched, latestLoad.TailSeq, latestLoad.ElapsedUs, dashIfEmpty(latestLoad.ThreadUUID))
 	}
 	for _, sbx := range report.Sandboxes {
 		fmt.Fprintf(out, "sandbox %s: state=%s container=%s session=%s work=%s\n",

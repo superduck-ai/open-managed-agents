@@ -27,15 +27,28 @@ func TestVisitProvisionSandboxes(t *testing.T) {
 		ID       string            `json:"sandboxID"`
 		Metadata map[string]string `json:"metadata"`
 	}
+	var states []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
-		if r.Method != "GET" || r.URL.Path != "/v2/sandboxes" || query.Get("metadata") != provisionMarker+"=v1" || !slices.Equal(query["state"], []string{"running", "paused"}) || r.Header.Get("Authorization") != "Bearer test-token" {
+		stateValues := query["state"]
+		if r.Method != "GET" || r.URL.Path != "/v2/sandboxes" || query.Get("metadata") != provisionMarker+"=v1" || len(stateValues) != 1 || r.Header.Get("Authorization") != "Bearer test-token" {
 			t.Errorf("incorrect provider query %s", r.URL)
 		}
-		page := []entry{{"paused", tagged.Metadata}}
-		if query.Get("nextToken") == "" {
-			w.Header().Set("x-next-token", "next")
-			page = []entry{{"untagged", original.Metadata}, {"invalid", map[string]string{provisionMarker: "v1"}}, {"running", tagged.Metadata}}
+		state := query.Get("state")
+		states = append(states, state)
+		var page []entry
+		switch state {
+		case "running":
+			if query.Get("nextToken") == "" {
+				w.Header().Set("x-next-token", "next")
+				page = []entry{{"untagged", original.Metadata}, {"invalid", map[string]string{provisionMarker: "v1"}}, {"running", tagged.Metadata}}
+			} else {
+				page = []entry{{"transitioning", tagged.Metadata}}
+			}
+		case "paused":
+			page = []entry{{"transitioning", tagged.Metadata}, {"paused", tagged.Metadata}}
+		default:
+			t.Errorf("unexpected state %q", state)
 		}
 		if err := json.NewEncoder(w).Encode(page); err != nil {
 			t.Error(err)
@@ -55,8 +68,8 @@ func TestVisitProvisionSandboxes(t *testing.T) {
 		}
 		return nil
 	})
-	if !errors.Is(err, failed) || !slices.Equal(ids, []string{"running", "paused"}) {
-		t.Fatalf("visited %v, err %v", ids, err)
+	if !errors.Is(err, failed) || !slices.Equal(ids, []string{"running", "transitioning", "paused"}) || !slices.Equal(states, []string{"running", "running", "paused"}) {
+		t.Fatalf("visited %v, states %v, err %v", ids, states, err)
 	}
 }
 
@@ -69,7 +82,7 @@ func TestProvisionDiscoveryAfterClientRestart(t *testing.T) {
 		State    string            `json:"state"`
 		Version  string            `json:"envdVersion"`
 	}
-	created := make(chan sandboxPayload, 1)
+	var created atomic.Pointer[sandboxPayload]
 	var deleted atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -83,19 +96,36 @@ func TestProvisionDiscoveryAfterClientRestart(t *testing.T) {
 			}
 			body.ID = "sbx-orphan"
 			body.Version = "0.5.0"
-			created <- body
+			created.Store(&body)
 			if err := json.NewEncoder(w).Encode(body); err != nil {
 				t.Error(err)
 			}
 		case "GET /v2/sandboxes":
-			select {
-			case body := <-created:
+			stateValues := r.URL.Query()["state"]
+			if len(stateValues) != 1 {
+				t.Errorf("expected single state query param, got %v", stateValues)
+				w.WriteHeader(400)
+				return
+			}
+			saved := created.Load()
+			if saved == nil {
+				t.Error("missing create")
+				w.WriteHeader(400)
+				return
+			}
+			switch stateValues[0] {
+			case "running":
+				if err := json.NewEncoder(w).Encode([]sandboxPayload{}); err != nil {
+					t.Error(err)
+				}
+			case "paused":
+				body := *saved
 				body.State = "paused"
 				if err := json.NewEncoder(w).Encode([]sandboxPayload{body}); err != nil {
 					t.Error(err)
 				}
 			default:
-				t.Error("missing create")
+				t.Errorf("unexpected state %q", stateValues[0])
 				w.WriteHeader(400)
 			}
 		case "DELETE /sandboxes/sbx-orphan":

@@ -527,8 +527,8 @@ func (r *longCompactRunner) syncWatermark(ctx context.Context, owner probe.Event
 	if err != nil {
 		return err
 	}
-	if wm.LatestSummaryAt > r.wmSeq {
-		r.wmSeq = wm.LatestSummaryAt
+	if wm.CompactedThroughSeq > r.wmSeq {
+		r.wmSeq = wm.CompactedThroughSeq
 		r.compactions++
 		r.lc.committedRound.Store(int32(r.compactions))
 	}
@@ -657,8 +657,8 @@ func (r *longCompactRunner) runPhase4MidCrash(ctx context.Context) error {
 		}
 	}
 	wm, err := r.bench.readWatermark(ctx, r.mainTrial, owner)
-	if err != nil || wm.LatestSummaryAt != r.wmSeq {
-		return errors.Join(err, fmt.Errorf("summary committed prematurely before crash: got %d want %d", wm.LatestSummaryAt, r.wmSeq))
+	if err != nil || wm.CompactedThroughSeq != r.wmSeq {
+		return errors.Join(err, fmt.Errorf("summary committed prematurely before crash: got %d want %d", wm.CompactedThroughSeq, r.wmSeq))
 	}
 	proc := r.bench.children[owner.PID]
 	if proc == nil {
@@ -710,17 +710,19 @@ func (r *longCompactRunner) runPhase5PostCommitCrash(ctx context.Context) error 
 		return errors.Join(err, errors.New("post-commit reactive pause not hit"))
 	}
 	wm, err := r.bench.readWatermark(ctx, r.mainTrial, owner)
-	if err != nil || wm.LatestSummaryAt <= r.wmSeq {
-		return errors.Join(err, fmt.Errorf("reactive summary did not commit before pause: got %d prior %d", wm.LatestSummaryAt, r.wmSeq))
+	if err != nil || wm.CompactedThroughSeq <= r.wmSeq {
+		return errors.Join(err, fmt.Errorf("reactive summary did not commit before pause: got %d prior %d", wm.CompactedThroughSeq, r.wmSeq))
 	}
 	nextRound := r.compactions + 1
 	r.lc.mu.Lock()
 	wantText := r.lc.summaries[nextRound]
 	r.lc.mu.Unlock()
-	if wantText == "" || wm.LatestSummaryDigest != db.HarnessSummaryDigest(compaction.FrameSummary(wantText)) {
-		return fmt.Errorf("reactive summary digest mismatch: got %q", wm.LatestSummaryDigest)
+	ref := owner.Lease.Ref
+	summary, sumErr := r.bench.database.HarnessConversation(db.HarnessTurnLease{Ref: ref}).LoadLatestCompactionSummaryUpTo(ctx, cloudharness.ThreadID(ref.SessionUUID), nil)
+	if sumErr != nil || summary == nil || wantText == "" || summary.Summary != compaction.FrameSummary(wantText) {
+		return errors.Join(sumErr, fmt.Errorf("reactive summary mismatch: got %+v", summary))
 	}
-	r.wmSeq = wm.LatestSummaryAt
+	r.wmSeq = wm.CompactedThroughSeq
 	r.compactions = nextRound
 	r.proof.ReactiveCompactions++
 	reqsBefore := r.lc.summaryReqs.Load()

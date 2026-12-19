@@ -29,9 +29,7 @@ func (s *memoryStepStateStore) GetStepState(_ context.Context, threadID cloudhar
 	defer s.mu.Unlock()
 	s.reads++
 	item := s.states[threadID]
-	out := db.HarnessStepState{
-		ImageOffloads: append([]db.HarnessImageOffloadTarget(nil), item.ImageOffloads...),
-	}
+	out := db.HarnessStepState{}
 	if item.TokenAnchor != nil {
 		copied := *item.TokenAnchor
 		out.TokenAnchor = &copied
@@ -168,7 +166,7 @@ func TestWorkerTokenAnchorPersistsAcrossFailoverAndTriggersPreStepCompaction(t *
 	stepStateStore.setAnchor("t-anchor", final1.TokenAnchor)
 
 	worker2, _ := newAnchorWorker()
-	worker2.hydrateStepState(t.Context(), stepStateStore, "t-anchor", nil, []int64{1, 2})
+	worker2.hydrateStepState(t.Context(), stepStateStore, "t-anchor")
 	if got := stepStateStore.readCount(); got != 1 {
 		t.Fatalf("hydrateStepState DB reads = %d, want 1 combined read", got)
 	}
@@ -200,7 +198,7 @@ func TestWorkerTokenAnchorPersistsAcrossFailoverAndTriggersPreStepCompaction(t *
 	}
 
 	worker3, _ := newAnchorWorker()
-	worker3.hydrateStepState(t.Context(), stepStateStore, "t-anchor", nil, []int64{1, 2})
+	worker3.hydrateStepState(t.Context(), stepStateStore, "t-anchor")
 	switchedCfg := cfg
 	switchedCfg.id = "different-model"
 	switchedCtx := withStepScope(t.Context(), stepScope{

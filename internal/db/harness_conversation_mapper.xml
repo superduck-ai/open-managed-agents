@@ -2,8 +2,17 @@
 <mapper namespace="HarnessConversationMapper">
     <sql id="thread">session_uuid = #{key.Scope.SessionUUID} AND thread_uuid = #{key.UUID}</sql>
     <sql id="threadColumns">
-        thread_uuid, root_thread_uuid, parent_thread_uuid, spawn_message_seq, spawn_tool_call_id, closed,
-        is_compaction, message_count
+        thread_uuid, root_thread_uuid, parent_thread_uuid, spawn_entry_seq, spawn_tool_call_id, closed,
+        is_compaction, tail_seq, checkpoint_seq, compacted_through_seq, latest_message_at
+    </sql>
+    <sql id="notDiscardedTurn">
+        (h.turn_uuid IS NULL OR NOT EXISTS (
+            SELECT 1 FROM harness_conversation_history d
+            WHERE d.session_uuid = h.session_uuid
+              AND d.thread_uuid = h.thread_uuid
+              AND d.entry_kind = 'turn_discarded'
+              AND d.turn_uuid = h.turn_uuid
+        ))
     </sql>
 
     <insert id="EnsureRoot" result="rows">
@@ -16,26 +25,9 @@
         SELECT <include refid="threadColumns"/> FROM harness_thread_hierarchy WHERE <include refid="thread"/>
     </select>
     <select id="FindWatermark" result="optional" resultType="harnessWatermarkRow">
-        SELECT h.message_count, h.history_epoch,
-               COALESCE(t.version, 0) AS state_version,
-               COALESCE(s.up_to_seq, 0) AS latest_summary_seq,
-               CASE WHEN s.up_to_seq IS NULL THEN '' ELSE encode(sha256(convert_to(s.summary, 'UTF8')), 'hex') END AS latest_summary_digest,
-               m.created_at AS latest_message_at,
-               NOW() AS server_now
-        FROM harness_thread_hierarchy h
-        LEFT JOIN harness_thread_state t
-          ON t.session_uuid = h.session_uuid AND t.thread_uuid = h.thread_uuid
-        LEFT JOIN LATERAL (
-            SELECT s.up_to_seq, s.summary FROM harness_compaction_summaries s
-            WHERE s.session_uuid = h.session_uuid AND s.thread_uuid = h.thread_uuid
-            ORDER BY s.up_to_seq DESC LIMIT 1
-        ) s ON true
-        LEFT JOIN LATERAL (
-            SELECT m.created_at FROM harness_conversation_history m
-            WHERE m.session_uuid = h.session_uuid AND m.thread_uuid = h.thread_uuid
-            ORDER BY m.message_seq DESC LIMIT 1
-        ) m ON true
-        WHERE h.session_uuid = #{key.Scope.SessionUUID} AND h.thread_uuid = #{key.UUID}
+        SELECT tail_seq, checkpoint_seq, compacted_through_seq, latest_message_at, NOW() AS server_now
+        FROM harness_thread_hierarchy
+        WHERE <include refid="thread"/>
     </select>
     <select id="LockThread" resultType="harnessConversationThread">
         SELECT <include refid="threadColumns"/> FROM harness_thread_hierarchy WHERE <include refid="thread"/> FOR UPDATE
@@ -43,9 +35,9 @@
     <insert id="InsertThread" result="exec">
         INSERT INTO harness_thread_hierarchy
             (session_uuid, thread_uuid, root_thread_uuid, parent_thread_uuid,
-             spawn_message_seq, spawn_tool_call_id, fresh_context)
+             spawn_entry_seq, spawn_tool_call_id, fresh_context)
         VALUES (#{key.Scope.SessionUUID}, #{key.UUID}, #{thread.RootThreadUUID},
-                #{thread.ParentThreadUUID}, #{thread.SpawnMessageSeq}, #{thread.SpawnToolCallID}, true)
+                #{thread.ParentThreadUUID}, #{thread.SpawnEntrySeq}, #{thread.SpawnToolCallID}, true)
     </insert>
     <update id="CloseThread" result="exec">
         UPDATE harness_thread_hierarchy SET closed = true WHERE <include refid="thread"/>
@@ -54,70 +46,136 @@
         UPDATE harness_thread_hierarchy SET is_compaction = true WHERE <include refid="thread"/>
     </update>
 
-    <select id="LoadMessages" resultType="string">
-        SELECT message_data FROM harness_conversation_history WHERE <include refid="thread"/>
-        <if test="startFrom != nil">AND message_seq &gt; #{startFrom}</if>
-        <if test="upTo != nil">AND message_seq &lt;= #{upTo}</if>
-        ORDER BY message_seq
+    <select id="LoadEntriesRange" resultType="harnessSequencedEntryRow">
+        SELECT entry_seq, entry_id, entry_kind, turn_uuid, entry_data, created_at
+        FROM harness_conversation_history
+        WHERE <include refid="thread"/>
+        <if test="afterSeq != nil">AND entry_seq &gt; #{afterSeq}</if>
+        <if test="upToSeq != nil">AND entry_seq &lt;= #{upToSeq}</if>
+        ORDER BY entry_seq
     </select>
-    <select id="LoadSequencedMessages" resultType="harnessSequencedMessageRow">
-        SELECT message_seq, message_id, message_data, created_at FROM harness_conversation_history WHERE <include refid="thread"/>
-        <if test="startFrom != nil">AND message_seq &gt; #{startFrom}</if>
-        <if test="upTo != nil">AND message_seq &lt;= #{upTo}</if>
-        ORDER BY message_seq
+    <select id="FindEntryByID" result="optional" resultType="harnessSequencedEntryRow">
+        SELECT entry_seq, entry_id, entry_kind, turn_uuid, entry_data, created_at
+        FROM harness_conversation_history
+        WHERE <include refid="thread"/>
+          AND entry_id = #{entryID}
+        LIMIT 1
     </select>
-    <select id="FindMessageByID" result="optional" resultType="string">
-        SELECT message_data FROM harness_conversation_history WHERE <include refid="thread"/> AND message_id = #{messageID}
-    </select>
-    <select id="HasMessageID" result="scalar">
+    <select id="HasEntryID" result="scalar">
         SELECT EXISTS (
-            SELECT 1 FROM harness_conversation_history WHERE <include refid="thread"/> AND message_id = #{messageID}
+            SELECT 1 FROM harness_conversation_history
+            WHERE <include refid="thread"/>
+              AND entry_id = #{entryID}
+        ) AS present
+    </select>
+    <select id="HasInvalidMessageID" result="scalar">
+        SELECT EXISTS (
+            SELECT 1
+            FROM unnest(CAST(#{entryIDs} AS text[])) AS req(entry_id)
+            LEFT JOIN harness_conversation_history h
+              ON h.session_uuid = #{key.Scope.SessionUUID}
+             AND h.thread_uuid = #{key.UUID}
+             AND h.entry_id = req.entry_id
+            WHERE h.entry_id IS NULL
+               OR h.entry_kind &lt;&gt; 'message'
+               OR (
+                   h.turn_uuid IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM harness_conversation_history d
+                       WHERE d.session_uuid = h.session_uuid
+                         AND d.thread_uuid = h.thread_uuid
+                         AND d.entry_kind = 'turn_discarded'
+                         AND d.turn_uuid = h.turn_uuid
+                   )
+               )
+        ) AS invalid
+    </select>
+    <select id="FindLatestCheckpoint" result="optional" resultType="harnessSequencedEntryRow">
+        SELECT entry_seq, entry_id, entry_kind, turn_uuid, entry_data, created_at
+        FROM harness_conversation_history
+        WHERE <include refid="thread"/>
+          AND entry_kind = 'compaction_checkpoint'
+        ORDER BY entry_seq DESC
+        LIMIT 1
+    </select>
+    <select id="ListCheckpointsDesc" resultType="harnessSequencedEntryRow">
+        SELECT entry_seq, entry_id, entry_kind, turn_uuid, entry_data, created_at
+        FROM harness_conversation_history
+        WHERE <include refid="thread"/>
+          AND entry_kind = 'compaction_checkpoint'
+        ORDER BY entry_seq DESC
+    </select>
+    <select id="FindVisibleMessageByID" result="optional" resultType="string">
+        SELECT h.entry_data
+        FROM harness_conversation_history h
+        WHERE h.session_uuid = #{key.Scope.SessionUUID}
+          AND h.thread_uuid = #{key.UUID}
+          AND h.entry_id = #{entryID}
+          AND h.entry_kind = 'message'
+          AND <include refid="notDiscardedTurn"/>
+    </select>
+    <select id="HasVisibleMessageID" result="scalar">
+        SELECT EXISTS (
+            SELECT 1 FROM harness_conversation_history h
+            WHERE h.session_uuid = #{key.Scope.SessionUUID}
+              AND h.thread_uuid = #{key.UUID}
+              AND h.entry_id = #{entryID}
+              AND h.entry_kind = 'message'
+              AND <include refid="notDiscardedTurn"/>
         ) AS present
     </select>
     <select id="ListTurnMessages" resultType="string">
-        SELECT message_data FROM harness_conversation_history
-        WHERE <include refid="thread"/> AND turn_uuid = #{turnUUID}
-        ORDER BY message_seq
+        SELECT h.entry_data
+        FROM harness_conversation_history h
+        WHERE h.session_uuid = #{key.Scope.SessionUUID}
+          AND h.thread_uuid = #{key.UUID}
+          AND h.turn_uuid = #{turnUUID}
+          AND h.entry_kind = 'message'
+          AND <include refid="notDiscardedTurn"/>
+        ORDER BY h.entry_seq
     </select>
-    <insert id="AppendMessages" result="rows">
+    <insert id="AppendEntries" result="rows">
         INSERT INTO harness_conversation_history
-            (session_uuid, thread_uuid, turn_uuid, message_id, message_data, message_seq)
-        SELECT #{key.Scope.SessionUUID}, #{key.UUID}, #{turnUUID}, incoming.message_id,
-               incoming.message_data, #{baseSeq} + row_number() OVER (ORDER BY incoming.ord)
-        FROM unnest(CAST(#{messageIDs} AS text[]), CAST(#{data,sensitive=true} AS text[]))
-            WITH ORDINALITY AS incoming(message_id, message_data, ord)
+            (session_uuid, thread_uuid, turn_uuid, entry_id, entry_kind, entry_data, entry_seq)
+        SELECT #{key.Scope.SessionUUID}, #{key.UUID}, #{turnUUID}, incoming.entry_id,
+               incoming.entry_kind, incoming.entry_data, #{baseSeq} + row_number() OVER (ORDER BY incoming.ord)
+        FROM unnest(
+                CAST(#{entryIDs} AS text[]),
+                CAST(#{kinds} AS text[]),
+                CAST(#{data,sensitive=true} AS text[])
+            ) WITH ORDINALITY AS incoming(entry_id, entry_kind, entry_data, ord)
         WHERE NOT EXISTS (
             SELECT 1 FROM harness_conversation_history prior
             WHERE prior.session_uuid = #{key.Scope.SessionUUID} AND prior.thread_uuid = #{key.UUID}
-              AND prior.message_id = incoming.message_id
+              AND prior.entry_id = incoming.entry_id
         )
     </insert>
-    <update id="UpdateMessageCount" result="exec">
-        UPDATE harness_thread_hierarchy SET message_count = #{messageCount}
+    <update id="UpdateWatermarks" result="exec">
+        UPDATE harness_thread_hierarchy
+        SET tail_seq = #{params.TailSeq},
+            checkpoint_seq = #{params.CheckpointSeq},
+            compacted_through_seq = #{params.CompactedThroughSeq},
+            latest_message_at = CASE
+                WHEN #{params.SetLatestMessageNow} THEN NOW()
+                ELSE #{params.LatestMessageAt}
+            END
         WHERE <include refid="thread"/>
     </update>
-    <delete id="DiscardTurn" result="rows">
-        DELETE FROM harness_conversation_history WHERE <include refid="thread"/> AND turn_uuid = #{turnUUID}
-    </delete>
-
-    <insert id="SaveSummary" result="exec">
-        INSERT INTO harness_compaction_summaries
-            (session_uuid, thread_uuid, up_to_seq, summary)
-        VALUES (#{key.Scope.SessionUUID}, #{key.UUID}, #{upToSeq}, #{summary,sensitive=true})
-        ON CONFLICT (session_uuid, thread_uuid, up_to_seq)
-        DO UPDATE SET summary = EXCLUDED.summary
-    </insert>
-    <select id="FindSummary" result="optional" resultType="harnessSummaryRow">
-        SELECT summary, up_to_seq FROM harness_compaction_summaries WHERE <include refid="thread"/>
-        <if test="upToSeq != nil">AND up_to_seq &lt;= #{upToSeq}</if>
-        ORDER BY up_to_seq DESC LIMIT 1
+    <select id="FindLatestVisibleMessageAt" result="optional" resultType="harnessMessageTimeRow">
+        SELECT h.created_at
+        FROM harness_conversation_history h
+        WHERE h.session_uuid = #{key.Scope.SessionUUID}
+          AND h.thread_uuid = #{key.UUID}
+          AND h.entry_kind = 'message'
+          AND <include refid="notDiscardedTurn"/>
+        ORDER BY h.entry_seq DESC
+        LIMIT 1
     </select>
-
+    <update id="AllowSessionHistoryDelete" result="exec">
+        SET LOCAL oma.allow_history_session_delete = 'on'
+    </update>
     <delete id="DeleteHistory" result="exec">
         DELETE FROM harness_conversation_history WHERE session_uuid = #{scope.SessionUUID}
-    </delete>
-    <delete id="DeleteSummaries" result="exec">
-        DELETE FROM harness_compaction_summaries WHERE session_uuid = #{scope.SessionUUID}
     </delete>
     <delete id="DeleteThreads" result="exec">
         DELETE FROM harness_thread_hierarchy WHERE session_uuid = #{scope.SessionUUID}

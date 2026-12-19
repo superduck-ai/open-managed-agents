@@ -312,12 +312,11 @@ func readZstdHeaderLine(frame []byte, threadUUID, path string) (diskHeaderLine, 
 
 func writeFullZstdDiskEntry(w io.Writer, codec persistence.MessageCodec, entry *persistence.ThreadEntry) (int64, error) {
 	header := diskHeaderLine{
-		Version:      SchemaVersion,
-		SessionUUID:  entry.SessionUUID,
-		ThreadUUID:   entry.ThreadUUID,
-		HistoryEpoch: entry.HistoryEpoch,
-		SummarySeq:   entry.SummarySeq,
-		Summary:      entry.SummaryText,
+		Version:             SchemaVersion,
+		SessionUUID:         entry.SessionUUID,
+		ThreadUUID:          entry.ThreadUUID,
+		CheckpointSeq:       entry.CheckpointSeq,
+		CompactedThroughSeq: entry.CompactedThroughSeq,
 	}
 	hLine, err := marshalJSONLine(header)
 	if err != nil {
@@ -333,11 +332,11 @@ func writeFullZstdDiskEntry(w io.Writer, codec persistence.MessageCodec, entry *
 	if err != nil {
 		return total, err
 	}
-	if len(entry.Messages) == 0 {
+	if len(entry.Entries) == 0 {
 		return total, nil
 	}
 	var batch bytes.Buffer
-	for _, msg := range entry.Messages {
+	for _, msg := range entry.Entries {
 		rLine, encErr := encodeDiskRecord(codec, msg)
 		if encErr != nil {
 			return total, encErr
@@ -353,7 +352,7 @@ func writeFullZstdDiskEntry(w io.Writer, codec persistence.MessageCodec, entry *
 	return total, err
 }
 
-func readZstdDiskEntry(data []byte, codec persistence.MessageCodec, sessionUUID, threadUUID, path string) (*persistence.ThreadEntry, int, []persistence.SequencedMessage, error) {
+func readZstdDiskEntry(data []byte, codec persistence.MessageCodec, sessionUUID, threadUUID, path string) (*persistence.ThreadEntry, int, []persistence.SequencedEntry, error) {
 	scan, err := ScanZstdFrames(data, 0)
 	if err != nil {
 		return nil, 0, nil, &persistence.CorruptionError{
@@ -382,8 +381,8 @@ func readZstdDiskEntry(data []byte, codec persistence.MessageCodec, sessionUUID,
 			Reason:   "header session/thread identity mismatch",
 		}
 	}
-	entry := newThreadEntryFromHeader(codec, sessionUUID, threadUUID, header)
-	expectedSeq := header.SummarySeq + 1
+	entry := newThreadEntryFromHeader(sessionUUID, threadUUID, header)
+	expectedSeq := header.CompactedThroughSeq + 1
 	committedEnd := headerFrame.End
 	for _, frame := range scan.Frames[1:] {
 		plain, decErr := DecompressZstdFrame(data[frame.Start:frame.End])
@@ -410,10 +409,10 @@ func readZstdDiskEntry(data []byte, codec persistence.MessageCodec, sessionUUID,
 				Reason:   fmt.Sprintf("complete frame at byte %d contains invalid record", frame.Start),
 			}
 		}
-		entry.Messages = append(entry.Messages, msgs...)
+		entry.Entries = append(entry.Entries, msgs...)
 		if len(msgs) > 0 {
-			entry.MaxSeq = msgs[len(msgs)-1].Seq
-			expectedSeq = entry.MaxSeq + 1
+			entry.TailSeq = msgs[len(msgs)-1].Seq
+			expectedSeq = entry.TailSeq + 1
 		}
 		committedEnd = frame.End
 	}
@@ -422,15 +421,15 @@ func readZstdDiskEntry(data []byte, codec persistence.MessageCodec, sessionUUID,
 	}
 	recovered := recoverTornZstdRecords(codec, data[*scan.TornStart:], expectedSeq)
 	if len(recovered) > 0 {
-		entry.Messages = append(entry.Messages, recovered...)
-		entry.MaxSeq = recovered[len(recovered)-1].Seq
+		entry.Entries = append(entry.Entries, recovered...)
+		entry.TailSeq = recovered[len(recovered)-1].Seq
 	}
 	return entry, *scan.TornStart, recovered, nil
 }
 
-func parseCompleteFrameRecords(codec persistence.MessageCodec, plain []byte, expectedSeq int64) ([]persistence.SequencedMessage, bool) {
+func parseCompleteFrameRecords(codec persistence.MessageCodec, plain []byte, expectedSeq int64) ([]persistence.SequencedEntry, bool) {
 	reader := bufio.NewReader(bytes.NewReader(plain))
-	var msgs []persistence.SequencedMessage
+	var msgs []persistence.SequencedEntry
 	for {
 		line, complete, readErr := readBoundedLine(reader)
 		if len(line) == 0 && errors.Is(readErr, io.EOF) {
@@ -451,13 +450,13 @@ func parseCompleteFrameRecords(codec persistence.MessageCodec, plain []byte, exp
 	}
 }
 
-func recoverTornZstdRecords(codec persistence.MessageCodec, torn []byte, expectedSeq int64) []persistence.SequencedMessage {
+func recoverTornZstdRecords(codec persistence.MessageCodec, torn []byte, expectedSeq int64) []persistence.SequencedEntry {
 	plain, _ := DecompressZstdPrefix(torn)
 	if len(plain) == 0 {
 		return nil
 	}
 	reader := bufio.NewReader(bytes.NewReader(plain))
-	var recovered []persistence.SequencedMessage
+	var recovered []persistence.SequencedEntry
 	for {
 		line, complete, readErr := readBoundedLine(reader)
 		if len(line) == 0 && errors.Is(readErr, io.EOF) {

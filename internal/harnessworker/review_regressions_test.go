@@ -140,7 +140,7 @@ func TestReviewSameSeqCompactionSummaryUpdateRefreshesCache(t *testing.T) {
 	store.appendText("m2", cloudharness.AssistantMessage{Text: "a1"})
 	store.appendText("m3", cloudharness.UserMessage{Text: "u2"})
 	store.appendText("m4", cloudharness.AssistantMessage{Text: "a2"})
-	store.summary = &cloudharness.CompactionSummary{UpToOrder: 3, Summary: "old summary"}
+	store.appendCheckpoint(3, "old summary")
 
 	firstLoad, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark())
 	if err != nil {
@@ -150,7 +150,7 @@ func TestReviewSameSeqCompactionSummaryUpdateRefreshesCache(t *testing.T) {
 		t.Fatalf("initial compacted load = %+v", firstLoad.Messages)
 	}
 
-	store.summary = &cloudharness.CompactionSummary{UpToOrder: 3, Summary: "new summary"}
+	store.appendCheckpoint(3, "new summary")
 	secondLoad, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark())
 	if err != nil {
 		t.Fatal(err)

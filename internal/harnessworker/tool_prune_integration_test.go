@@ -18,16 +18,16 @@ import (
 
 type memoryCompactionStateStore struct {
 	mu            sync.Mutex
-	imageOffloads map[cloudharness.ThreadID][]db.HarnessImageOffloadTarget
-	toolPrunes    map[cloudharness.ThreadID][]db.HarnessToolPruneTarget
+	imageOffloads map[cloudharness.ThreadID][]cloudharness.ImageOffloadTarget
+	toolPrunes    map[cloudharness.ThreadID][]cloudharness.ToolPruneTarget
 	tokenAnchors  map[cloudharness.ThreadID]*db.HarnessTokenAnchor
 	recordCalls   int
 }
 
 func newMemoryCompactionStateStore() *memoryCompactionStateStore {
 	return &memoryCompactionStateStore{
-		imageOffloads: make(map[cloudharness.ThreadID][]db.HarnessImageOffloadTarget),
-		toolPrunes:    make(map[cloudharness.ThreadID][]db.HarnessToolPruneTarget),
+		imageOffloads: make(map[cloudharness.ThreadID][]cloudharness.ImageOffloadTarget),
+		toolPrunes:    make(map[cloudharness.ThreadID][]cloudharness.ToolPruneTarget),
 		tokenAnchors:  make(map[cloudharness.ThreadID]*db.HarnessTokenAnchor),
 	}
 }
@@ -35,10 +35,7 @@ func newMemoryCompactionStateStore() *memoryCompactionStateStore {
 func (s *memoryCompactionStateStore) GetStepState(_ context.Context, threadID cloudharness.ThreadID) (db.HarnessStepState, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := db.HarnessStepState{
-		ImageOffloads: slices.Clone(s.imageOffloads[threadID]),
-		ToolPrunes:    slices.Clone(s.toolPrunes[threadID]),
-	}
+	out := db.HarnessStepState{}
 	if anchor := s.tokenAnchors[threadID]; anchor != nil {
 		copied := *anchor
 		out.TokenAnchor = &copied
@@ -46,40 +43,25 @@ func (s *memoryCompactionStateStore) GetStepState(_ context.Context, threadID cl
 	return out, nil
 }
 
-func (s *memoryCompactionStateStore) GetImageOffloads(_ context.Context, threadID cloudharness.ThreadID) ([]db.HarnessImageOffloadTarget, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.Clone(s.imageOffloads[threadID]), nil
-}
-
-func (s *memoryCompactionStateStore) RecordImageOffloads(_ context.Context, threadID cloudharness.ThreadID, targets []db.HarnessImageOffloadTarget) error {
+func (s *memoryCompactionStateStore) RecordImageOffloads(_ context.Context, threadID cloudharness.ThreadID, targets []cloudharness.ImageOffloadTarget) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.imageOffloads[threadID] = append(s.imageOffloads[threadID], targets...)
 	return nil
 }
 
-func (s *memoryCompactionStateStore) PruneImageOffloadsUpTo(_ context.Context, threadID cloudharness.ThreadID, upToSeq int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.imageOffloads[threadID] = slices.DeleteFunc(s.imageOffloads[threadID], func(target db.HarnessImageOffloadTarget) bool {
-		return target.MessageSeq <= upToSeq
-	})
-	return nil
-}
-
-func (s *memoryCompactionStateStore) RecordToolPrunes(_ context.Context, threadID cloudharness.ThreadID, targets []db.HarnessToolPruneTarget) error {
+func (s *memoryCompactionStateStore) RecordToolPrunes(_ context.Context, threadID cloudharness.ThreadID, targets []cloudharness.ToolPruneTarget) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recordCalls++
 	existing := s.toolPrunes[threadID]
-	bySeq := make(map[int64]db.HarnessToolPruneTarget, len(existing)+len(targets))
+	bySeq := make(map[int64]cloudharness.ToolPruneTarget, len(existing)+len(targets))
 	for _, t := range existing {
-		bySeq[t.MessageSeq] = t
+		bySeq[t.EntrySeq] = t
 	}
 	for _, t := range targets {
-		if _, ok := bySeq[t.MessageSeq]; !ok {
-			bySeq[t.MessageSeq] = t
+		if _, ok := bySeq[t.EntrySeq]; !ok {
+			bySeq[t.EntrySeq] = t
 		}
 	}
 	seqs := make([]int64, 0, len(bySeq))
@@ -87,39 +69,7 @@ func (s *memoryCompactionStateStore) RecordToolPrunes(_ context.Context, threadI
 		seqs = append(seqs, seq)
 	}
 	slices.Sort(seqs)
-	merged := make([]db.HarnessToolPruneTarget, 0, len(seqs))
-	for _, seq := range seqs {
-		merged = append(merged, bySeq[seq])
-	}
-	s.toolPrunes[threadID] = merged
-	return nil
-}
-
-func (s *memoryCompactionStateStore) ApplyCompactionProjections(_ context.Context, threadID cloudharness.ThreadID, addedToolPrunes []db.HarnessToolPruneTarget, upToSeq int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.imageOffloads[threadID] = slices.DeleteFunc(s.imageOffloads[threadID], func(target db.HarnessImageOffloadTarget) bool {
-		return target.MessageSeq <= upToSeq
-	})
-	bySeq := make(map[int64]db.HarnessToolPruneTarget, len(s.toolPrunes[threadID])+len(addedToolPrunes))
-	for _, t := range s.toolPrunes[threadID] {
-		if t.MessageSeq > upToSeq {
-			bySeq[t.MessageSeq] = t
-		}
-	}
-	for _, t := range addedToolPrunes {
-		if t.MessageSeq > upToSeq {
-			if _, ok := bySeq[t.MessageSeq]; !ok {
-				bySeq[t.MessageSeq] = t
-			}
-		}
-	}
-	seqs := make([]int64, 0, len(bySeq))
-	for seq := range bySeq {
-		seqs = append(seqs, seq)
-	}
-	slices.Sort(seqs)
-	merged := make([]db.HarnessToolPruneTarget, 0, len(seqs))
+	merged := make([]cloudharness.ToolPruneTarget, 0, len(seqs))
 	for _, seq := range seqs {
 		merged = append(merged, bySeq[seq])
 	}
@@ -138,7 +88,7 @@ func (s *memoryCompactionStateStore) setAnchor(threadID cloudharness.ThreadID, a
 	s.tokenAnchors[threadID] = &copied
 }
 
-func (s *memoryCompactionStateStore) prunesFor(threadID cloudharness.ThreadID) []db.HarnessToolPruneTarget {
+func (s *memoryCompactionStateStore) prunesFor(threadID cloudharness.ThreadID) []cloudharness.ToolPruneTarget {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.toolPrunes[threadID])
@@ -209,7 +159,7 @@ func TestToolPrunePersistsRestoresAcrossWorkerRestartAndPreservesNewLargeToolRes
 	}
 
 	persisted := stateStore.prunesFor(threadID)
-	if len(persisted) != 1 || persisted[0].MessageSeq != 3 || persisted[0].CallID != "call_old" ||
+	if len(persisted) != 1 || persisted[0].EntrySeq != 3 || persisted[0].CallID != "call_old" ||
 		persisted[0].HeadChars != pruner.DefaultHeadChars || persisted[0].TailChars != pruner.DefaultTailChars {
 		t.Fatalf("persisted tool prunes = %+v", persisted)
 	}
@@ -224,17 +174,23 @@ func TestToolPrunePersistsRestoresAcrossWorkerRestartAndPreservesNewLargeToolRes
 	worker2.turnStarter = starter2
 
 	newLargeText := "NEW_HEAD_" + strings.Repeat("B", 12_000) + "_NEW_MIDDLE_MARKER_" + strings.Repeat("C", 4_000) + "_NEW_TAIL"
-	step2History := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "read huge log"},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_old", Name: "Bash", Arguments: `{"command":"cat huge.log"}`}}},
-		cloudharness.ToolResult{CallID: "call_old", Text: oldHugeText},
-		cloudharness.AssistantMessage{Text: "seen"},
-		cloudharness.UserMessage{Text: "what failed?"},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_new", Name: "Bash", Arguments: `{"command":"cat detail.log"}`}}},
-		cloudharness.ToolResult{CallID: "call_new", Text: newLargeText},
+	rawStep2Entries := []cloudharness.SequencedEntry{
+		{Seq: 1, Kind: cloudharness.EntryKindMessage, Message: cloudharness.UserMessage{Text: "read huge log"}},
+		{Seq: 2, Kind: cloudharness.EntryKindMessage, Message: cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_old", Name: "Bash", Arguments: `{"command":"cat huge.log"}`}}}},
+		{Seq: 3, Kind: cloudharness.EntryKindMessage, Message: cloudharness.ToolResult{CallID: "call_old", Text: oldHugeText}},
+		{Seq: 4, Kind: cloudharness.EntryKindToolPrune, ToolPrune: &cloudharness.ToolPrunePayload{Targets: persisted}},
+		{Seq: 5, Kind: cloudharness.EntryKindMessage, Message: cloudharness.AssistantMessage{Text: "seen"}},
+		{Seq: 6, Kind: cloudharness.EntryKindMessage, Message: cloudharness.UserMessage{Text: "what failed?"}},
+		{Seq: 7, Kind: cloudharness.EntryKindMessage, Message: cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_new", Name: "Bash", Arguments: `{"command":"cat detail.log"}`}}}},
+		{Seq: 8, Kind: cloudharness.EntryKindMessage, Message: cloudharness.ToolResult{CallID: "call_new", Text: newLargeText}},
 	}
-	step2Seqs := []int64{1, 2, 3, 4, 5, 6, 7}
-	worker2.hydrateStepState(t.Context(), stateStore, threadID, nil, step2Seqs)
+	foldedStep2, err := cloudharness.FoldSurface(rawStep2Entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step2History := foldedStep2.Messages
+	step2Seqs := foldedStep2.EntrySeqs
+	worker2.hydrateStepState(t.Context(), stateStore, threadID)
 
 	step2Ctx := withStepScope(t.Context(), stepScope{
 		claim:          claim,
@@ -354,83 +310,44 @@ func TestToolPruneAndSummaryCoalesceNotificationAndRetainTailPrunes(t *testing.T
 	if len(compEvents) != 1 || strings.HasPrefix(compEvents[0].compactionID, "prune:") || compEvents[0].preCompactionTokens <= 0 {
 		t.Fatalf("expected single coalesced summary compacted event, got %+v", compEvents)
 	}
-	remainingPrunes := stateStore.prunesFor(threadID)
-	for _, item := range remainingPrunes {
-		if item.MessageSeq <= upToSeq {
-			t.Fatalf("stale prune seq %d <= summary upToSeq %d was not cleaned", item.MessageSeq, upToSeq)
+	retainedPrunes := savedSummaries[0].RetainedToolPrunes
+	for _, item := range retainedPrunes {
+		if item.EntrySeq <= upToSeq {
+			t.Fatalf("stale prune seq %d <= summary upToSeq %d was included", item.EntrySeq, upToSeq)
 		}
 	}
 	if upToSeq < 8 {
-		if len(remainingPrunes) != 1 || remainingPrunes[0].MessageSeq != 8 || remainingPrunes[0].CallID != "call_tail" {
-			t.Fatalf("expected retained tail prune seq=8, got %+v (upToSeq=%d)", remainingPrunes, upToSeq)
+		if len(retainedPrunes) != 1 || retainedPrunes[0].EntrySeq != 8 || retainedPrunes[0].CallID != "call_tail" {
+			t.Fatalf("expected retained tail prune seq=8, got %+v (upToSeq=%d)", retainedPrunes, upToSeq)
 		}
 	}
 }
 
 func TestToolPruneKeepsRootAndChildThreadsIndependent(t *testing.T) {
-	worker := New(nil, nil, nil)
-	pipeline, err := worker.stepPipeline()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stateStore := newMemoryCompactionStateStore()
-	rootID := cloudharness.ThreadID("root-thread")
-	childID := cloudharness.ThreadID("child-thread")
-
-	if err := stateStore.RecordToolPrunes(t.Context(), rootID, []db.HarnessToolPruneTarget{
-		{MessageSeq: 2, CallID: "call_root", HeadChars: 4, TailChars: 3},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := stateStore.RecordToolPrunes(t.Context(), childID, []db.HarnessToolPruneTarget{
-		{MessageSeq: 2, CallID: "call_child", HeadChars: 6, TailChars: 2},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	worker.hydrateCompactionProjections(t.Context(), stateStore, rootID, nil, []int64{1, 2})
-	worker.hydrateCompactionProjections(t.Context(), stateStore, childID, nil, []int64{1, 2})
-
-	rootProjected, err := pipeline.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: rootID, Compaction: true}, []cloudharness.Message{
-		cloudharness.UserMessage{Text: "root"},
-		cloudharness.ToolResult{CallID: "call_root", Text: strings.Repeat("R", 120)},
+	rootFolded, err := cloudharness.FoldSurface([]cloudharness.SequencedEntry{
+		{Seq: 1, Kind: cloudharness.EntryKindMessage, Message: cloudharness.UserMessage{Text: "root"}},
+		{Seq: 2, Kind: cloudharness.EntryKindMessage, Message: cloudharness.ToolResult{CallID: "call_root", Text: strings.Repeat("R", 120)}},
+		{Seq: 3, Kind: cloudharness.EntryKindToolPrune, ToolPrune: &cloudharness.ToolPrunePayload{
+			Targets: []cloudharness.ToolPruneTarget{{EntrySeq: 2, CallID: "call_root", HeadChars: 4, TailChars: 3}},
+		}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	childProjected, err := pipeline.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: childID, Compaction: true}, []cloudharness.Message{
-		cloudharness.UserMessage{Text: "child"},
-		cloudharness.ToolResult{CallID: "call_child", Text: strings.Repeat("C", 120)},
+	childFolded, err := cloudharness.FoldSurface([]cloudharness.SequencedEntry{
+		{Seq: 1, Kind: cloudharness.EntryKindMessage, Message: cloudharness.UserMessage{Text: "child"}},
+		{Seq: 2, Kind: cloudharness.EntryKindMessage, Message: cloudharness.ToolResult{CallID: "call_child", Text: strings.Repeat("C", 120)}},
+		{Seq: 3, Kind: cloudharness.EntryKindToolPrune, ToolPrune: &cloudharness.ToolPrunePayload{
+			Targets: []cloudharness.ToolPruneTarget{{EntrySeq: 2, CallID: "call_child", HeadChars: 6, TailChars: 2}},
+		}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := rootProjected[1].(cloudharness.ToolResult).Text; got != "RRRR"+pruner.Marker+"RRR" {
+	if got := rootFolded.Messages[1].(cloudharness.ToolResult).Text; got != "RRRR"+pruner.Marker+"RRR" {
 		t.Fatalf("root projected = %q", got)
 	}
-	if got := childProjected[1].(cloudharness.ToolResult).Text; got != "CCCCCC"+pruner.Marker+"CC" {
+	if got := childFolded.Messages[1].(cloudharness.ToolResult).Text; got != "CCCCCC"+pruner.Marker+"CC" {
 		t.Fatalf("child projected = %q", got)
-	}
-
-	worker.resetToolPrune(rootID)
-	rootAfterReset, err := pipeline.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: rootID, Compaction: true}, []cloudharness.Message{
-		cloudharness.UserMessage{Text: "root"},
-		cloudharness.ToolResult{CallID: "call_root", Text: strings.Repeat("R", 120)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := rootAfterReset[1].(cloudharness.ToolResult).Text; got != strings.Repeat("R", 120) {
-		t.Fatalf("root should be unpruned after reset, got %q", got)
-	}
-	childStillProjected, err := pipeline.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: childID, Compaction: true}, []cloudharness.Message{
-		cloudharness.UserMessage{Text: "child"},
-		cloudharness.ToolResult{CallID: "call_child", Text: strings.Repeat("C", 120)},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := childStillProjected[1].(cloudharness.ToolResult).Text; got != "CCCCCC"+pruner.Marker+"CC" {
-		t.Fatalf("resetting root must not affect child projection, got %q", got)
 	}
 }

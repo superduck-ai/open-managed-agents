@@ -150,7 +150,7 @@ func (b *bench) compactSession(ctx context.Context, t *trial, s db.Session) (out
 	if err != nil {
 		return r, err
 	}
-	p.Through, p.Digest = wm.LatestSummaryAt, wm.LatestSummaryDigest
+	p.Through = wm.CompactedThroughSeq
 	p.Requests, p.Saves, p.Resumed = t.attempts.Load(), t.compactSaved.Load(), t.resumed.Load()
 	return r, b.auditCompact(ctx, t.plan, p)
 }
@@ -235,6 +235,7 @@ func (b *bench) auditCompact(ctx context.Context, t plan, p *compactProof) error
 	if err != nil || summary == nil || summary.UpToOrder != p.Prefix || summary.Summary != compaction.FrameSummary(t.roundSummary(t.rounds())) {
 		return errors.Join(err, fmt.Errorf("unexpected checkpoint at %d/%d", p.Through, p.Prefix))
 	}
+	p.Digest = summarySHA256(summary.Summary)
 	if err = p.auditPrior(ctx, t, store, id); err != nil {
 		return err
 	}
@@ -288,10 +289,10 @@ func (b *bench) prepareCompact(ctx context.Context, t *trial, c sandboxClient, s
 		}
 	}
 	prior, err := b.readWatermark(ctx, t, last)
-	if err != nil || !prior.Exists || prior.MessageCount < 2*compactPrefix || prior.LatestSummaryAt != 0 {
+	if err != nil || !prior.Exists || prior.TailSeq < 2*compactPrefix || prior.CheckpointSeq != 0 {
 		return empty, errors.Join(err, errors.New("invalid history prefix"))
 	}
-	p.Prefix = prior.MessageCount
+	p.Prefix = prior.TailSeq
 	for j := 1; j < t.rounds(); j++ {
 		p.Prior = append(p.Prior, p.Prefix)
 		for i := boundary(j); i < boundary(j+1); i++ {
@@ -304,11 +305,11 @@ func (b *bench) prepareCompact(ctx context.Context, t *trial, c sandboxClient, s
 			}
 		}
 		wm, e := b.readWatermark(ctx, t, last)
-		if e != nil || wm.LatestSummaryAt != p.Prefix || wm.LatestSummaryDigest != t.digest(j) || wm.MessageCount <= p.Prefix || t.compactSaved.Load() != int32(j) {
+		if e != nil || wm.CompactedThroughSeq != p.Prefix || wm.CheckpointSeq <= p.Prefix || wm.TailSeq <= wm.CheckpointSeq || t.compactSaved.Load() != int32(j) {
 			return empty, errors.Join(e, fmt.Errorf("unexpected round %d watermark %+v", j, wm))
 		}
 		prior = wm
-		p.Prefix = wm.MessageCount
+		p.Prefix = wm.TailSeq
 	}
 	return prior, nil
 }
@@ -340,7 +341,7 @@ func (b *bench) checkCompactBarrier(ctx context.Context, t *trial, owner probe.E
 			return errors.Join(err, errors.New("invalid summary owner"))
 		}
 		wm, err := b.readWatermark(ctx, t, owner)
-		if err != nil || !wm.Exists || wm.LatestSummaryAt != prior.MessageCount || wm.LatestSummaryDigest != t.digest(t.rounds()) {
+		if err != nil || !wm.Exists || wm.CompactedThroughSeq != prior.TailSeq || wm.CheckpointSeq <= prior.CheckpointSeq {
 			return errors.Join(err, errors.New("missing committed checkpoint"))
 		}
 		events, err := b.eventHistory(ctx, path)
@@ -358,7 +359,7 @@ func (b *bench) checkCompactBarrier(ctx context.Context, t *trial, owner probe.E
 		return err
 	}
 	before, err := b.readWatermark(ctx, t, owner)
-	if err != nil || !before.Exists || before.LatestSummaryAt != prior.LatestSummaryAt || before.LatestSummaryDigest != prior.LatestSummaryDigest {
+	if err != nil || !before.Exists || before.CompactedThroughSeq != prior.CompactedThroughSeq || before.CheckpointSeq != prior.CheckpointSeq {
 		return errors.Join(err, errors.New("summary changed before fault"))
 	}
 

@@ -462,8 +462,7 @@ func TestDefaultWorkerImageOffloadEnforcesBudgetRecoversSummaryAndResetsAfterCom
 		t.Fatalf("expected replayed offload flag on message 0: %+v", projected[0])
 	}
 
-	seqAfterCompaction := int64(10)
-	worker.syncImageOffloadEpoch("t-img", &seqAfterCompaction)
+	worker.resetImageOffload("t-img")
 	afterReset, err := pipeline.ProjectHistory(projCtx, cloudharness.HistoryProjectionInput{ThreadID: "t-img", ModelID: cfg.id}, []cloudharness.Message{
 		cloudharness.UserMessage{
 			Blocks: []cloudharness.UserContentBlock{

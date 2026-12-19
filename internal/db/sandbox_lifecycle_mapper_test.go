@@ -34,7 +34,7 @@ func TestSandboxLifecycleMapperRecentPortAccessBlocksIdleCandidates(t *testing.T
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"cutoff", "cutoff", "limit"},
-		wantSQLFragments:  []string{"cs.idle_since <= $1", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $2", "LIMIT $3"},
+		wantSQLFragments:  []string{"sandbox.state IN ('stopping', 'running')", "sandbox.code_session_uuid IS NOT NULL", "code.uuid = sandbox.code_session_uuid", "cs.idle_since <= $1", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $2", "LIMIT $3"},
 	})
 }
 
@@ -55,7 +55,7 @@ func TestSandboxLifecycleMapperDisabledSweepStillRepairsCommittedDeletion(t *tes
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"after", "limit"},
-		wantSQLFragments:  []string{"sandbox.uuid > $1", "sandbox.state = 'stopping'", "LIMIT $2"},
+		wantSQLFragments:  []string{"sandbox.state = 'stopping'", "sandbox.code_session_uuid IS NOT NULL", "sandbox.uuid > $1", "LIMIT $2"},
 	})
 	if containsMapperSQL(bound.SQL, "cs.idle_since") {
 		t.Fatal("disabled sweep still selects new idle candidates")
@@ -68,7 +68,7 @@ func TestSandboxLifecycleMapperIdleSweepUsesWorkTenantScope(t *testing.T) {
 		statement: sandboxLifecycleMapperListCandidatesStatement, bound: bound,
 		wantID: "SandboxLifecycleMapper.ListCandidates", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"after", "cutoff", "cutoff", "limit"},
-		wantSQLFragments:  []string{"sandbox.uuid > $1", "cs.idle_since <= $2", "tc.organization_uuid = sandbox.organization_uuid", "tc.workspace_uuid = sandbox.workspace_uuid", "tc.code_session_uuid = cs.uuid", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "sandbox.work_uuid IS NULL", "LIMIT $4"},
+		wantSQLFragments:  []string{"sandbox.state IN ('stopping', 'running')", "sandbox.code_session_uuid IS NOT NULL", "code.uuid = sandbox.code_session_uuid", "sandbox.uuid > $1", "cs.idle_since <= $2", "tc.organization_uuid = sandbox.organization_uuid", "tc.workspace_uuid = sandbox.workspace_uuid", "tc.code_session_uuid = cs.uuid", "cs.port_last_access_at IS NULL OR cs.port_last_access_at <= $3", "sandbox.work_uuid IS NULL", "LIMIT $4"},
 	})
 }
 

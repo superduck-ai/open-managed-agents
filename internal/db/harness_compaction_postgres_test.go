@@ -437,3 +437,85 @@ func TestHarnessStepSummaryAtomicPostgres(t *testing.T) {
 		t.Fatalf("summary: %+v %v", s, err)
 	}
 }
+
+func TestHarnessStepSummaryIdempotentReplayPostgres(t *testing.T) {
+	ctx, _, store, claim := newHarnessControlTurn(t)
+	lease := claim.Lease
+	thread := harness.ThreadID(lease.Ref.SessionUUID)
+	conv := store.HarnessConversation(lease)
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{
+		{ID: "u1", Message: harness.UserMessage{Text: "question"}},
+		{ID: "a1", Message: harness.AssistantMessage{Text: "answer"}},
+		{ID: "u2", Message: harness.UserMessage{Text: "follow-up"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	prunes := []harness.ToolPruneTarget{{EntrySeq: 3, CallID: "c1", HeadChars: 12, TailChars: 8}}
+	summary := &HarnessStepSummary{
+		ThreadID:           thread,
+		CompactionID:       "cmp_replay_1",
+		Summary:            "checkpoint",
+		UpToSeq:            2,
+		RetainedToolPrunes: prunes,
+	}
+	compactEvent := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  "sevt_step_replay",
+		EventType:   "agent.thread_context_compacted",
+		CreatedAt:   now,
+		ProcessedAt: now,
+		Payload:     json.RawMessage(`{"id":"sevt_step_replay","type":"agent.thread_context_compacted","pre_compaction_tokens":2048}`),
+	}
+	committed, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{compactEvent}, &HarnessModelCompletion{StepSummary: summary})
+	if err != nil || len(committed) != 1 {
+		t.Fatalf("initial RecordHarnessModelEvents = (%d, %v), want (1, nil)", len(committed), err)
+	}
+	stateStore := store.HarnessState(lease)
+	anchor := HarnessTokenAnchor{EnvelopeDigest: "digest-1", HasUsage: true, InputTokens: 512, OutputTokens: 64}
+	if err := stateStore.SetTokenAnchor(ctx, thread, &anchor); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{compactEvent}, &HarnessModelCompletion{StepSummary: summary})
+	if err != nil || len(replayed) != 0 {
+		t.Fatalf("idempotent replay RecordHarnessModelEvents = (%d, %v), want (0, nil)", len(replayed), err)
+	}
+	stepState, err := stateStore.GetStepState(ctx, thread)
+	if err != nil || stepState.TokenAnchor == nil || stepState.TokenAnchor.InputTokens != 512 {
+		t.Fatalf("replay modified TokenAnchor: %+v, %v", stepState.TokenAnchor, err)
+	}
+	mutatedPrune := *summary
+	mutatedPrune.RetainedToolPrunes = []harness.ToolPruneTarget{{EntrySeq: 3, CallID: "c1", HeadChars: 4, TailChars: 4}}
+	if _, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{compactEvent}, &HarnessModelCompletion{StepSummary: &mutatedPrune}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("mutated retainedToolPrunes replay = %v, want ErrInvalidState", err)
+	}
+	orphanEvent := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  "sevt_step_orphan_event",
+		EventType:   "agent.thread_context_compacted",
+		CreatedAt:   now,
+		ProcessedAt: now,
+		Payload:     json.RawMessage(`{"id":"sevt_step_orphan_event","type":"agent.thread_context_compacted"}`),
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{orphanEvent}, &HarnessModelCompletion{StepSummary: summary}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("missing public event with existing checkpoint = %v, want ErrInvalidState", err)
+	}
+	splitEventOnly := SessionEvent{
+		UUID:        uuid.NewString(),
+		ExternalID:  "sevt_split_event_only",
+		EventType:   "agent.thread_context_compacted",
+		CreatedAt:   now,
+		ProcessedAt: now,
+		Payload:     json.RawMessage(`{"id":"sevt_split_event_only","type":"agent.thread_context_compacted"}`),
+	}
+	if _, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{splitEventOnly}, nil); err != nil {
+		t.Fatal(err)
+	}
+	missingCP := HarnessStepSummary{ThreadID: thread, CompactionID: "cmp_missing", Summary: "checkpoint", UpToSeq: 2}
+	if _, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{splitEventOnly}, &HarnessModelCompletion{StepSummary: &missingCP}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("public event without checkpoint = %v, want ErrInvalidState", err)
+	}
+}

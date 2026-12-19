@@ -14,6 +14,7 @@ var (
 	ErrFormatUnsupported = errors.New("persistence: unsupported log format version")
 	ErrCorruption        = errors.New("persistence: stored log is corrupt")
 	ErrEncodingMismatch  = errors.New("persistence: log encoding mismatch")
+	ErrIncompleteHistory = errors.New("persistence: stored history range is incomplete or inconsistent with watermark")
 )
 
 type FormatUnsupportedError struct {

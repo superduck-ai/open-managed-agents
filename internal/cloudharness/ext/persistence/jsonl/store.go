@@ -241,7 +241,7 @@ func (s *Store) loadZstd(sessionUUID, threadUUID, path string) (*persistence.Thr
 	return entry, nil
 }
 
-func (s *Store) repairZstdTail(path string, committedEnd int64, recovered []persistence.SequencedMessage) (int64, error) {
+func (s *Store) repairZstdTail(path string, committedEnd int64, recovered []persistence.SequencedEntry) (int64, error) {
 	if err := os.Truncate(path, committedEnd); err != nil {
 		return 0, err
 	}
@@ -318,13 +318,14 @@ func (s *Store) statPath(path, threadUUID string) (persistence.Snapshot, error) 
 		return persistence.Snapshot{}, err
 	}
 	return persistence.Snapshot{
-		SessionUUID: header.SessionUUID,
-		ThreadUUID:  header.ThreadUUID,
-		Version:     header.Version,
-		SummarySeq:  header.SummarySeq,
-		SizeBytes:   info.Size(),
-		Path:        path,
-		ModTime:     info.ModTime(),
+		SessionUUID:         header.SessionUUID,
+		ThreadUUID:          header.ThreadUUID,
+		Version:             header.Version,
+		CheckpointSeq:       header.CheckpointSeq,
+		CompactedThroughSeq: header.CompactedThroughSeq,
+		SizeBytes:           info.Size(),
+		Path:                path,
+		ModTime:             info.ModTime(),
 	}, nil
 }
 
@@ -421,7 +422,7 @@ func (s *Store) Rewrite(entry *persistence.ThreadEntry) error {
 	return nil
 }
 
-func (s *Store) Append(entry *persistence.ThreadEntry, delta []persistence.SequencedMessage) error {
+func (s *Store) Append(entry *persistence.ThreadEntry, delta []persistence.SequencedEntry) error {
 	if s == nil || entry == nil || len(delta) == 0 {
 		return nil
 	}

@@ -432,7 +432,7 @@ func promptCacheBucket(claim db.HarnessTurnClaim, history []cloudharness.Message
 }
 
 func isFirstTurnAfterCompaction(claim db.HarnessTurnClaim, history []cloudharness.Message) bool {
-	if claim.Watermark.LatestSummaryAt <= 0 || claim.StepNumber > 1 {
+	if claim.Watermark.CheckpointSeq <= 0 || claim.StepNumber > 1 {
 		return false
 	}
 	if len(history) == 0 {

@@ -3,20 +3,20 @@ package harnessworker
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 type ambiguousSummaryStore struct {
 	*recordingTurnStarter
 	saved            *cloudharness.CompactionSummary
+	committedID      string
+	committedPrunes  []cloudharness.ToolPruneTarget
+	useConfirmer     bool
 	saveErr, loadErr error
 	reads, writes    int
 }
@@ -34,78 +34,80 @@ func (s *ambiguousSummaryStore) LoadLatestCompactionSummaryUpTo(context.Context,
 	return s.saved, s.loadErr
 }
 
+type confirmingSummaryStore struct {
+	*ambiguousSummaryStore
+}
+
+func (s *confirmingSummaryStore) ConfirmCompactionCommit(
+	_ context.Context,
+	_ cloudharness.ThreadID,
+	compactionID string,
+	summary string,
+	compactedThroughSeq int64,
+	retainedToolPrunes []cloudharness.ToolPruneTarget,
+) (bool, error) {
+	s.reads++
+	if s.loadErr != nil {
+		return false, s.loadErr
+	}
+	if s.saved == nil || s.committedID != compactionID || s.saved.UpToOrder != compactedThroughSeq || s.saved.Summary != summary {
+		return false, nil
+	}
+	if len(s.committedPrunes) != len(retainedToolPrunes) {
+		return false, nil
+	}
+	for i := range retainedToolPrunes {
+		if s.committedPrunes[i] != retainedToolPrunes[i] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func TestCompactionSaveConfirmation(t *testing.T) {
 	text := compaction.FrameSummary("summary")
 	match := &cloudharness.CompactionSummary{Summary: text, UpToOrder: 8}
+	prunes := []cloudharness.ToolPruneTarget{{EntrySeq: 9, CallID: "c1", HeadChars: 10, TailChars: 5}}
 	for _, tc := range []struct {
-		name          string
-		store         ambiguousSummaryStore
-		reads, epochs int
+		name   string
+		store  ambiguousSummaryStore
+		reads  int
+		wantOK bool
+		pruned compaction.PruneResult
+		seqs   []int64
 	}{
-		{"failed read", ambiguousSummaryStore{saveErr: context.DeadlineExceeded, loadErr: errors.New("unavailable")}, 1, 0},
-		{"not committed", ambiguousSummaryStore{saveErr: context.DeadlineExceeded}, 1, 0},
-		{"different content", ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: &cloudharness.CompactionSummary{Summary: "other", UpToOrder: 8}}, 1, 0},
-		{"different position", ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: &cloudharness.CompactionSummary{Summary: text, UpToOrder: 9}}, 1, 0},
-		{"fenced", ambiguousSummaryStore{saveErr: db.ErrWorkerEpochMismatch, saved: match}, 0, 0},
-		{"lost response", ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match}, 1, 1},
-		{"normal", ambiguousSummaryStore{}, 0, 1},
+		{name: "failed read", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, loadErr: errors.New("unavailable")}, reads: 1, wantOK: false},
+		{name: "not committed", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded}, reads: 1, wantOK: false},
+		{name: "different content", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: &cloudharness.CompactionSummary{Summary: "other", UpToOrder: 8}}, reads: 1, wantOK: false},
+		{name: "different position", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: &cloudharness.CompactionSummary{Summary: text, UpToOrder: 9}}, reads: 1, wantOK: false},
+		{name: "fenced", store: ambiguousSummaryStore{saveErr: db.ErrWorkerEpochMismatch, saved: match}, reads: 0, wantOK: false},
+		{name: "explicit invalid state", store: ambiguousSummaryStore{saveErr: db.ErrInvalidState, saved: match, committedID: "checkpoint", useConfirmer: true}, reads: 0, wantOK: false},
+		{name: "different compaction id", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "other-id", useConfirmer: true}, reads: 1, wantOK: false},
+		{
+			name:   "different retained tool prunes",
+			store:  ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "checkpoint", committedPrunes: prunes, useConfirmer: true},
+			reads:  1,
+			wantOK: false,
+		},
+		{name: "lost response confirmed", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "checkpoint", useConfirmer: true}, reads: 1, wantOK: true},
+		{name: "lost response fallback", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match}, reads: 1, wantOK: true},
+		{name: "normal", store: ambiguousSummaryStore{}, reads: 0, wantOK: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &workerCompactionRuntime{}
 			w := &Worker{turnStarter: &tc.store}
-			w.persistInStepSummary(t.Context(), rt, stepScope{summaryStore: &tc.store, loadedSeqs: []int64{8}}, compactionbasic.CompactionEvent{ThreadID: "thread", Result: &compaction.CompactionResult{Summary: "summary", CompactionID: "checkpoint"}})
-			if tc.store.writes != 1 || tc.store.reads != tc.reads || rt.summaryEpochLen() != tc.epochs {
-				t.Fatalf("writes=%d reads=%d epochs=%d", tc.store.writes, tc.store.reads, rt.summaryEpochLen())
+			var summaryStore compactionSummaryStore = &tc.store
+			if tc.store.useConfirmer {
+				summaryStore = &confirmingSummaryStore{ambiguousSummaryStore: &tc.store}
+			}
+			seqs := tc.seqs
+			if len(seqs) == 0 {
+				seqs = []int64{8}
+			}
+			gotOK := w.persistInStepSummary(t.Context(), rt, stepScope{summaryStore: summaryStore, loadedSeqs: seqs}, compactionbasic.CompactionEvent{ThreadID: "thread", Pruned: tc.pruned, Result: &compaction.CompactionResult{Summary: "summary", CompactionID: "checkpoint"}})
+			if tc.store.writes != 1 || tc.store.reads != tc.reads || gotOK != tc.wantOK {
+				t.Fatalf("writes=%d reads=%d ok=%t, want writes=1 reads=%d ok=%t", tc.store.writes, tc.store.reads, gotOK, tc.reads, tc.wantOK)
 			}
 		})
-	}
-}
-
-func TestWorkerCompactionRuntimeSummaryEpochIsBoundedAndSkipsZeroEntries(t *testing.T) {
-	rt := &workerCompactionRuntime{
-		imageOffload: imageoffload.NewEngine(imageoffload.EngineOptions{}),
-		toolPrune:    pruner.NewProjectionEngine(pruner.ProjectionOptions{}),
-		summaryEpoch: newSummaryEpochCache(),
-	}
-
-	rt.syncSummaryEpoch("t-uncompacted", nil)
-	zero := int64(0)
-	rt.syncSummaryEpoch("t-zero", &zero)
-	if rt.summaryEpochLen() != 0 {
-		t.Fatalf("expected uncompacted threads not to be stored, got len=%d", rt.summaryEpochLen())
-	}
-
-	rt.imageOffload.ReplaceRecorded("t-compacted", []imageoffload.Decision{{
-		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
-	}})
-	rt.toolPrune.Record("t-compacted", []pruner.ProjectionTarget{{MessageIndex: 0, HeadChars: 10, TailChars: 10}})
-
-	epoch1 := int64(5)
-	rt.syncSummaryEpoch("t-compacted", &epoch1)
-	if rt.summaryEpochLen() != 1 {
-		t.Fatalf("expected 1 summary epoch entry, got %d", rt.summaryEpochLen())
-	}
-	if len(rt.imageOffload.Decisions("t-compacted")) != 0 {
-		t.Fatal("expected epoch transition 0->5 to reset imageOffload")
-	}
-
-	rt.imageOffload.ReplaceRecorded("t-compacted", []imageoffload.Decision{{
-		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
-	}})
-	rt.syncSummaryEpoch("t-compacted", &epoch1)
-	if len(rt.imageOffload.Decisions("t-compacted")) != 1 {
-		t.Fatal("expected same summary epoch not to reset imageOffload")
-	}
-
-	rt.syncSummaryEpoch("t-compacted", nil)
-	if rt.summaryEpochLen() != 0 || len(rt.imageOffload.Decisions("t-compacted")) != 0 {
-		t.Fatalf("expected rollback to 0 to remove entry and reset imageOffload, len=%d", rt.summaryEpochLen())
-	}
-
-	for i := range defaultSummaryEpochMaxThreads + 64 {
-		rt.recordSummaryEpoch(cloudharness.ThreadID(fmt.Sprintf("t-%d", i)), int64(i+1))
-	}
-	if rt.summaryEpochLen() != defaultSummaryEpochMaxThreads {
-		t.Fatalf("summaryEpochLen=%d, want cap %d", rt.summaryEpochLen(), defaultSummaryEpochMaxThreads)
 	}
 }

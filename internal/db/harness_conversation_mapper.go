@@ -19,36 +19,46 @@ type harnessThreadKey struct {
 }
 
 type harnessConversationThread struct {
-	ThreadUUID       string  `db:"thread_uuid"`
-	RootThreadUUID   string  `db:"root_thread_uuid"`
-	ParentThreadUUID *string `db:"parent_thread_uuid"`
-	SpawnMessageSeq  *int64  `db:"spawn_message_seq"`
-	SpawnToolCallID  *string `db:"spawn_tool_call_id"`
-	Closed           bool    `db:"closed"`
-	Compaction       bool    `db:"is_compaction"`
-	MessageCount     int64   `db:"message_count"`
-}
-
-type harnessSummaryRow struct {
-	Summary string `db:"summary"`
-	UpToSeq int64  `db:"up_to_seq"`
+	ThreadUUID          string     `db:"thread_uuid"`
+	RootThreadUUID      string     `db:"root_thread_uuid"`
+	ParentThreadUUID    *string    `db:"parent_thread_uuid"`
+	SpawnEntrySeq       *int64     `db:"spawn_entry_seq"`
+	SpawnToolCallID     *string    `db:"spawn_tool_call_id"`
+	Closed              bool       `db:"closed"`
+	Compaction          bool       `db:"is_compaction"`
+	TailSeq             int64      `db:"tail_seq"`
+	CheckpointSeq       int64      `db:"checkpoint_seq"`
+	CompactedThroughSeq int64      `db:"compacted_through_seq"`
+	LatestMessageAt     *time.Time `db:"latest_message_at"`
 }
 
 type harnessWatermarkRow struct {
-	HistoryEpoch        uint64     `db:"history_epoch"`
-	MessageCount        int64      `db:"message_count"`
-	StateVersion        uint64     `db:"state_version"`
-	LatestSummarySeq    int64      `db:"latest_summary_seq"`
-	LatestSummaryDigest string     `db:"latest_summary_digest"`
+	TailSeq             int64      `db:"tail_seq"`
+	CheckpointSeq       int64      `db:"checkpoint_seq"`
+	CompactedThroughSeq int64      `db:"compacted_through_seq"`
 	LatestMessageAt     *time.Time `db:"latest_message_at"`
 	ServerNow           *time.Time `db:"server_now"`
 }
 
-type harnessSequencedMessageRow struct {
-	MessageSeq  int64     `db:"message_seq"`
-	MessageID   string    `db:"message_id"`
-	MessageData string    `db:"message_data"`
-	CreatedAt   time.Time `db:"created_at"`
+type harnessWatermarkUpdateParams struct {
+	TailSeq             int64
+	CheckpointSeq       int64
+	CompactedThroughSeq int64
+	LatestMessageAt     *time.Time
+	SetLatestMessageNow bool
+}
+
+type harnessSequencedEntryRow struct {
+	EntrySeq  int64     `db:"entry_seq"`
+	EntryID   string    `db:"entry_id"`
+	EntryKind string    `db:"entry_kind"`
+	TurnUUID  *string   `db:"turn_uuid"`
+	EntryData string    `db:"entry_data"`
+	CreatedAt time.Time `db:"created_at"`
+}
+
+type harnessMessageTimeRow struct {
+	CreatedAt time.Time `db:"created_at"`
 }
 
 type HarnessConversationMapper interface {
@@ -59,17 +69,19 @@ type HarnessConversationMapper interface {
 	InsertThread(ctx context.Context, key harnessThreadKey, thread harnessConversationThread) error
 	CloseThread(ctx context.Context, key harnessThreadKey) error
 	MarkCompaction(ctx context.Context, key harnessThreadKey) error
-	LoadMessages(ctx context.Context, key harnessThreadKey, startFrom, upTo *int64) ([]string, error)
-	LoadSequencedMessages(ctx context.Context, key harnessThreadKey, startFrom, upTo *int64) ([]harnessSequencedMessageRow, error)
-	FindMessageByID(ctx context.Context, key harnessThreadKey, messageID string) (string, bool, error)
-	HasMessageID(ctx context.Context, key harnessThreadKey, messageID string) (bool, error)
+	LoadEntriesRange(ctx context.Context, key harnessThreadKey, afterSeq, upToSeq *int64) ([]harnessSequencedEntryRow, error)
+	FindEntryByID(ctx context.Context, key harnessThreadKey, entryID string) (harnessSequencedEntryRow, bool, error)
+	HasEntryID(ctx context.Context, key harnessThreadKey, entryID string) (bool, error)
+	HasInvalidMessageID(ctx context.Context, key harnessThreadKey, entryIDs []string) (bool, error)
+	FindLatestCheckpoint(ctx context.Context, key harnessThreadKey) (harnessSequencedEntryRow, bool, error)
+	ListCheckpointsDesc(ctx context.Context, key harnessThreadKey) ([]harnessSequencedEntryRow, error)
+	FindVisibleMessageByID(ctx context.Context, key harnessThreadKey, entryID string) (string, bool, error)
+	HasVisibleMessageID(ctx context.Context, key harnessThreadKey, entryID string) (bool, error)
 	ListTurnMessages(ctx context.Context, key harnessThreadKey, turnUUID string) ([]string, error)
-	AppendMessages(ctx context.Context, key harnessThreadKey, turnUUID *string, messageIDs, data []string, baseSeq int64) (int64, error)
-	UpdateMessageCount(ctx context.Context, key harnessThreadKey, messageCount int64) error
-	DiscardTurn(ctx context.Context, key harnessThreadKey, turnUUID string) (int64, error)
-	SaveSummary(ctx context.Context, key harnessThreadKey, summary string, upToSeq int64) error
-	FindSummary(ctx context.Context, key harnessThreadKey, upToSeq *int64) (harnessSummaryRow, bool, error)
+	AppendEntries(ctx context.Context, key harnessThreadKey, turnUUID *string, entryIDs, kinds, data []string, baseSeq int64) (int64, error)
+	UpdateWatermarks(ctx context.Context, key harnessThreadKey, params harnessWatermarkUpdateParams) error
+	FindLatestVisibleMessageAt(ctx context.Context, key harnessThreadKey) (harnessMessageTimeRow, bool, error)
+	AllowSessionHistoryDelete(ctx context.Context) error
 	DeleteHistory(ctx context.Context, scope harnessConversationScope) error
-	DeleteSummaries(ctx context.Context, scope harnessConversationScope) error
 	DeleteThreads(ctx context.Context, scope harnessConversationScope) error
 }

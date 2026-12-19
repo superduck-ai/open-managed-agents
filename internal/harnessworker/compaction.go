@@ -47,14 +47,13 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
-	stateStore := w.database.HarnessState(claim.Lease)
-	w.hydrateCompactionProjections(ctx, stateStore, threadID, loaded.SummaryUpTo, loaded.MessageSeqs)
+	w.hydrateStepState(ctx, nil, threadID)
 	compactionCtx := withStepScope(withClaimTraceContext(ctx, claim.TraceAnchor), stepScope{
 		session:        session,
 		claim:          claim,
 		model:          modelCfg,
-		offloadStore:   stateStore,
-		toolPruneStore: stateStore,
+		offloadStore:   conversation,
+		toolPruneStore: conversation,
 		loadedSeqs:     loaded.MessageSeqs,
 	})
 	history, err = pipeline.ProjectHistory(compactionCtx, cloudharness.HistoryProjectionInput{

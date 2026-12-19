@@ -7,10 +7,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
-	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
@@ -29,25 +27,29 @@ const (
 	imageOffloadExtensionPriority  = 50
 	toolPruneExtensionPriority     = 55
 	compactionBasicPriority        = 200
-	defaultSummaryEpochMaxThreads  = 4096
 )
 
 type compactionSummaryStore interface {
 	LoadLatestCompactionSummaryUpTo(context.Context, cloudharness.ThreadID, *int64) (*cloudharness.CompactionSummary, error)
 }
 
+type compactionCommitConfirmer interface {
+	ConfirmCompactionCommit(
+		ctx context.Context,
+		threadID cloudharness.ThreadID,
+		compactionID string,
+		summary string,
+		compactedThroughSeq int64,
+		retainedToolPrunes []cloudharness.ToolPruneTarget,
+	) (bool, error)
+}
+
 type imageOffloadStateStore interface {
-	GetImageOffloads(ctx context.Context, threadID cloudharness.ThreadID) ([]db.HarnessImageOffloadTarget, error)
-	RecordImageOffloads(ctx context.Context, threadID cloudharness.ThreadID, targets []db.HarnessImageOffloadTarget) error
-	PruneImageOffloadsUpTo(ctx context.Context, threadID cloudharness.ThreadID, upToSeq int64) error
+	RecordImageOffloads(ctx context.Context, threadID cloudharness.ThreadID, targets []cloudharness.ImageOffloadTarget) error
 }
 
 type toolPruneStateStore interface {
-	RecordToolPrunes(ctx context.Context, threadID cloudharness.ThreadID, targets []db.HarnessToolPruneTarget) error
-}
-
-type compactionProjectionStore interface {
-	ApplyCompactionProjections(ctx context.Context, threadID cloudharness.ThreadID, addedToolPrunes []db.HarnessToolPruneTarget, upToSeq int64) error
+	RecordToolPrunes(ctx context.Context, threadID cloudharness.ThreadID, targets []cloudharness.ToolPruneTarget) error
 }
 
 type stepStateStore interface {
@@ -64,9 +66,6 @@ type workerCompactionRuntime struct {
 	toolPrune    *pruner.ProjectionEngine
 	imageOffload *imageoffload.Engine
 	basic        *compactionbasic.Engine
-
-	mu           sync.Mutex
-	summaryEpoch *lru.Cache[cloudharness.ThreadID, int64]
 }
 
 type compactionTokenMeterAdapter struct {
@@ -161,7 +160,6 @@ func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
 		pruner:       toolPruner,
 		toolPrune:    toolPruneEngine,
 		imageOffload: imgEngine,
-		summaryEpoch: newSummaryEpochCache(),
 	}
 	basicEngine, err := compactionbasic.NewEngine(compactionbasic.Options{
 		Priority:             compactionBasicPriority,
@@ -188,71 +186,6 @@ func (w *Worker) newCompactionRuntime() (*workerCompactionRuntime, error) {
 	return rt, nil
 }
 
-func newSummaryEpochCache() *lru.Cache[cloudharness.ThreadID, int64] {
-	cache, err := lru.New[cloudharness.ThreadID, int64](defaultSummaryEpochMaxThreads)
-	if err != nil {
-		panic(fmt.Sprintf("create summary epoch cache: %v", err))
-	}
-	return cache
-}
-
-func (r *workerCompactionRuntime) ensureSummaryEpochLocked() *lru.Cache[cloudharness.ThreadID, int64] {
-	if r.summaryEpoch == nil {
-		r.summaryEpoch = newSummaryEpochCache()
-	}
-	return r.summaryEpoch
-}
-
-func (r *workerCompactionRuntime) syncSummaryEpoch(threadID cloudharness.ThreadID, summaryUpTo *int64) {
-	if r == nil || threadID == "" {
-		return
-	}
-	var seq int64
-	if summaryUpTo != nil {
-		seq = *summaryUpTo
-	}
-	r.mu.Lock()
-	cache := r.ensureSummaryEpochLocked()
-	prev, _ := cache.Get(threadID)
-	changed := prev != seq
-	if seq <= 0 {
-		cache.Remove(threadID)
-	} else {
-		cache.Add(threadID, seq)
-	}
-	r.mu.Unlock()
-	if changed {
-		r.resetImageOffload(threadID)
-		r.resetToolPrune(threadID)
-	}
-}
-
-func (r *workerCompactionRuntime) recordSummaryEpoch(threadID cloudharness.ThreadID, upToSeq int64) {
-	if r == nil || threadID == "" {
-		return
-	}
-	r.mu.Lock()
-	cache := r.ensureSummaryEpochLocked()
-	if upToSeq <= 0 {
-		cache.Remove(threadID)
-	} else {
-		cache.Add(threadID, upToSeq)
-	}
-	r.mu.Unlock()
-}
-
-func (r *workerCompactionRuntime) summaryEpochLen() int {
-	if r == nil {
-		return 0
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.summaryEpoch == nil {
-		return 0
-	}
-	return r.summaryEpoch.Len()
-}
-
 func (r *workerCompactionRuntime) resetImageOffload(threadID cloudharness.ThreadID) {
 	if r == nil || r.imageOffload == nil || threadID == "" {
 		return
@@ -265,13 +198,6 @@ func (r *workerCompactionRuntime) resetToolPrune(threadID cloudharness.ThreadID)
 		return
 	}
 	r.toolPrune.Reset(threadID)
-}
-
-func (w *Worker) syncImageOffloadEpoch(threadID cloudharness.ThreadID, summaryUpTo *int64) {
-	if w == nil || w.compaction == nil {
-		return
-	}
-	w.compaction.syncSummaryEpoch(threadID, summaryUpTo)
 }
 
 func (w *Worker) resetImageOffload(threadID cloudharness.ThreadID) {
@@ -292,8 +218,6 @@ func (w *Worker) hydrateStepState(
 	ctx context.Context,
 	store stepStateStore,
 	threadID cloudharness.ThreadID,
-	summaryUpTo *int64,
-	loadedSeqs []int64,
 ) {
 	if w == nil || threadID == "" {
 		return
@@ -301,8 +225,12 @@ func (w *Worker) hydrateStepState(
 	if w.compaction == nil {
 		_, _ = w.stepPipeline()
 	}
-	w.syncImageOffloadEpoch(threadID, summaryUpTo)
-	if w.compaction == nil || store == nil {
+	if w.compaction == nil {
+		return
+	}
+	w.compaction.resetImageOffload(threadID)
+	w.compaction.resetToolPrune(threadID)
+	if store == nil {
 		return
 	}
 	state, err := store.GetStepState(ctx, threadID)
@@ -312,120 +240,8 @@ func (w *Worker) hydrateStepState(
 		}
 		return
 	}
-	w.applyHydratedProjections(threadID, loadedSeqs, state.ImageOffloads, state.ToolPrunes)
 	if w.compaction.tokenMeter != nil {
 		w.compaction.tokenMeter.HydrateAnchor(threadID, dbToTokenAnchor(state.TokenAnchor))
-	}
-}
-
-func (w *Worker) hydrateCompactionProjections(
-	ctx context.Context,
-	store stepStateStore,
-	threadID cloudharness.ThreadID,
-	summaryUpTo *int64,
-	loadedSeqs []int64,
-) {
-	if w == nil || threadID == "" {
-		return
-	}
-	if w.compaction == nil {
-		_, _ = w.stepPipeline()
-	}
-	w.syncImageOffloadEpoch(threadID, summaryUpTo)
-	if w.compaction == nil || store == nil || len(loadedSeqs) == 0 {
-		return
-	}
-	state, err := store.GetStepState(ctx, threadID)
-	if err != nil {
-		if w.logger != nil {
-			w.logger.WarnContext(ctx, "load persisted harness compaction projections failed", "thread_id", string(threadID), "error", err)
-		}
-		return
-	}
-	w.applyHydratedProjections(threadID, loadedSeqs, state.ImageOffloads, state.ToolPrunes)
-}
-
-func (w *Worker) hydrateImageOffloads(
-	ctx context.Context,
-	store imageOffloadStateStore,
-	threadID cloudharness.ThreadID,
-	summaryUpTo *int64,
-	loadedSeqs []int64,
-) {
-	if w == nil {
-		return
-	}
-	if w.compaction == nil {
-		_, _ = w.stepPipeline()
-	}
-	w.syncImageOffloadEpoch(threadID, summaryUpTo)
-	if w.compaction == nil || w.compaction.imageOffload == nil || store == nil || len(loadedSeqs) == 0 {
-		return
-	}
-	persisted, err := store.GetImageOffloads(ctx, threadID)
-	if err != nil {
-		if w.logger != nil {
-			w.logger.WarnContext(ctx, "load persisted harness image offloads failed", "thread_id", string(threadID), "error", err)
-		}
-		return
-	}
-	w.applyHydratedProjections(threadID, loadedSeqs, persisted, nil)
-}
-
-func (w *Worker) applyHydratedProjections(
-	threadID cloudharness.ThreadID,
-	loadedSeqs []int64,
-	imageOffloads []db.HarnessImageOffloadTarget,
-	toolPrunes []db.HarnessToolPruneTarget,
-) {
-	if w == nil || w.compaction == nil || len(loadedSeqs) == 0 {
-		return
-	}
-	hasImages := w.compaction.imageOffload != nil && len(imageOffloads) > 0
-	hasPrunes := w.compaction.toolPrune != nil && len(toolPrunes) > 0
-	if !hasImages && !hasPrunes {
-		if w.compaction.toolPrune != nil {
-			w.compaction.toolPrune.Reset(threadID)
-		}
-		return
-	}
-	seqToIdx := make(map[int64]int, len(loadedSeqs))
-	for idx, seq := range loadedSeqs {
-		if seq > 0 {
-			seqToIdx[seq] = idx
-		}
-	}
-	if hasImages {
-		targets := make([]imageoffload.Target, 0, len(imageOffloads))
-		for _, item := range imageOffloads {
-			if idx, ok := seqToIdx[item.MessageSeq]; ok && len(item.ImageIndexes) > 0 {
-				targets = append(targets, imageoffload.Target{
-					MessageIndex: idx,
-					ImageIndexes: item.ImageIndexes,
-				})
-			}
-		}
-		if len(targets) > 0 {
-			w.compaction.imageOffload.ReplaceRecorded(threadID, []imageoffload.Decision{{Targets: targets}})
-		}
-	}
-	if w.compaction.toolPrune != nil {
-		if !hasPrunes {
-			w.compaction.toolPrune.Reset(threadID)
-			return
-		}
-		targets := make([]pruner.ProjectionTarget, 0, len(toolPrunes))
-		for _, item := range toolPrunes {
-			if idx, ok := seqToIdx[item.MessageSeq]; ok && item.HeadChars >= 0 && item.TailChars >= 0 {
-				targets = append(targets, pruner.ProjectionTarget{
-					MessageIndex: idx,
-					CallID:       cloudharness.ToolCallID(item.CallID),
-					HeadChars:    item.HeadChars,
-					TailChars:    item.TailChars,
-				})
-			}
-		}
-		w.compaction.toolPrune.ReplaceRecorded(threadID, targets)
 	}
 }
 
@@ -434,7 +250,7 @@ func (w *Worker) persistImageOffloadDecision(ctx context.Context, threadID cloud
 	if !ok || scope.offloadStore == nil || len(scope.loadedSeqs) == 0 || len(decision.Targets) == 0 {
 		return
 	}
-	dbTargets := make([]db.HarnessImageOffloadTarget, 0, len(decision.Targets))
+	dbTargets := make([]cloudharness.ImageOffloadTarget, 0, len(decision.Targets))
 	for _, target := range decision.Targets {
 		if target.MessageIndex < 0 || target.MessageIndex >= len(scope.loadedSeqs) {
 			continue
@@ -443,8 +259,8 @@ func (w *Worker) persistImageOffloadDecision(ctx context.Context, threadID cloud
 		if seq <= 0 || len(target.ImageIndexes) == 0 {
 			continue
 		}
-		dbTargets = append(dbTargets, db.HarnessImageOffloadTarget{
-			MessageSeq:   seq,
+		dbTargets = append(dbTargets, cloudharness.ImageOffloadTarget{
+			EntrySeq:     seq,
 			ImageIndexes: target.ImageIndexes,
 		})
 	}
@@ -734,15 +550,21 @@ func (w *Worker) persistInStepToolPrunes(
 	w.publishInStepCompactedEvent(ctx, scope.claim, pruneCompactionID(event.ThreadID, dbTargets), event.TokensBefore)
 }
 
-func confirmSummarySave(ctx context.Context, store compactionSummaryStore, threadID cloudharness.ThreadID, framed string, upToSeq int64, saveErr error) bool {
-	if ctx.Err() != nil || errors.Is(saveErr, db.ErrWorkerEpochMismatch) {
+func confirmSummarySave(ctx context.Context, store compactionSummaryStore, threadID cloudharness.ThreadID, summary *db.HarnessStepSummary, saveErr error) bool {
+	if ctx.Err() != nil || errors.Is(saveErr, db.ErrWorkerEpochMismatch) || errors.Is(saveErr, db.ErrInvalidState) {
 		return false
 	}
-	if store == nil {
+	if store == nil || summary == nil {
 		return false
+	}
+	if summary.CompactionID != "" {
+		if confirmer, ok := store.(compactionCommitConfirmer); ok {
+			confirmed, err := confirmer.ConfirmCompactionCommit(ctx, threadID, summary.CompactionID, summary.Summary, summary.UpToSeq, summary.RetainedToolPrunes)
+			return err == nil && confirmed
+		}
 	}
 	latest, err := store.LoadLatestCompactionSummaryUpTo(ctx, threadID, nil)
-	return err == nil && latest != nil && latest.UpToOrder == upToSeq && latest.Summary == framed
+	return err == nil && latest != nil && latest.UpToOrder == summary.UpToSeq && latest.Summary == summary.Summary
 }
 
 func (w *Worker) persistInStepSummary(
@@ -750,73 +572,39 @@ func (w *Worker) persistInStepSummary(
 	rt *workerCompactionRuntime,
 	scope stepScope,
 	event compactionbasic.CompactionEvent,
-) {
+) bool {
 	if w == nil || event.OriginalEnd < 0 || event.OriginalEnd >= len(scope.loadedSeqs) {
-		return
+		return false
 	}
 	publisher, ok := w.turnStarter.(compactionEventPublisher)
 	upToSeq := scope.loadedSeqs[event.OriginalEnd]
 	if !ok || upToSeq <= 0 {
-		return
+		return false
 	}
-	framed := compaction.FrameSummary(event.Result.Summary)
-	summary := &db.HarnessStepSummary{ThreadID: event.ThreadID, Summary: framed, UpToSeq: upToSeq}
-	err := publisher.PublishHarnessCompactedEvent(ctx, scope.claim, event.Result.CompactionID, event.TokensBefore, summary)
-	if err != nil && !confirmSummarySave(ctx, scope.summaryStore, event.ThreadID, framed, upToSeq, err) {
-		if w.logger != nil {
-			w.logger.WarnContext(ctx, "persist harness in-step compaction summary failed", "thread_id", string(event.ThreadID), "up_to_seq", upToSeq, "error", err)
-		}
-		return
-	}
-	rt.recordSummaryEpoch(event.ThreadID, upToSeq)
 	cfg := pruner.DefaultConfig()
 	if rt != nil && rt.pruner != nil {
 		cfg = rt.pruner.Config()
 	}
 	retainedDBTargets, _ := buildToolPruneTargets(cfg, scope.loadedSeqs, event.Pruned, upToSeq)
-	w.applyPostSummaryProjections(ctx, scope, event.ThreadID, retainedDBTargets, upToSeq)
+	framed := compaction.FrameSummary(event.Result.Summary)
+	summary := &db.HarnessStepSummary{
+		ThreadID:           event.ThreadID,
+		CompactionID:       event.Result.CompactionID,
+		Summary:            framed,
+		UpToSeq:            upToSeq,
+		RetainedToolPrunes: retainedDBTargets,
+	}
+	err := publisher.PublishHarnessCompactedEvent(ctx, scope.claim, event.Result.CompactionID, event.TokensBefore, summary)
+	if err != nil && !confirmSummarySave(ctx, scope.summaryStore, event.ThreadID, summary, err) {
+		if w.logger != nil {
+			w.logger.WarnContext(ctx, "persist harness in-step compaction summary failed", "thread_id", string(event.ThreadID), "up_to_seq", upToSeq, "error", err)
+		}
+		return false
+	}
 	if w.historyCache != nil {
 		w.historyCache.EvictThread(string(event.ThreadID))
 	}
-}
-
-func (w *Worker) applyPostSummaryProjections(
-	ctx context.Context,
-	scope stepScope,
-	threadID cloudharness.ThreadID,
-	retainedToolPrunes []db.HarnessToolPruneTarget,
-	upToSeq int64,
-) {
-	if projStore := resolveCompactionProjectionStore(scope); projStore != nil {
-		if err := projStore.ApplyCompactionProjections(ctx, threadID, retainedToolPrunes, upToSeq); err != nil && w != nil && w.logger != nil {
-			w.logger.WarnContext(ctx, "update harness compaction projections after summary failed",
-				"thread_id", string(threadID),
-				"up_to_seq", upToSeq,
-				"error", err,
-			)
-		}
-		return
-	}
-	if scope.offloadStore != nil {
-		if pruneErr := scope.offloadStore.PruneImageOffloadsUpTo(ctx, threadID, upToSeq); pruneErr != nil && w != nil && w.logger != nil {
-			w.logger.WarnContext(ctx, "prune harness image offloads after compaction failed",
-				"thread_id", string(threadID),
-				"up_to_seq", upToSeq,
-				"error", pruneErr,
-			)
-		}
-	}
-	if len(retainedToolPrunes) > 0 {
-		if pruneStore := resolveToolPruneStore(scope); pruneStore != nil {
-			if err := pruneStore.RecordToolPrunes(ctx, threadID, retainedToolPrunes); err != nil && w != nil && w.logger != nil {
-				w.logger.WarnContext(ctx, "persist retained harness tool prunes after compaction failed",
-					"thread_id", string(threadID),
-					"up_to_seq", upToSeq,
-					"error", err,
-				)
-			}
-		}
-	}
+	return true
 }
 
 func resolveToolPruneStore(scope stepScope) toolPruneStateStore {
@@ -829,27 +617,17 @@ func resolveToolPruneStore(scope stepScope) toolPruneStateStore {
 	return nil
 }
 
-func resolveCompactionProjectionStore(scope stepScope) compactionProjectionStore {
-	if store, ok := scope.toolPruneStore.(compactionProjectionStore); ok {
-		return store
-	}
-	if store, ok := scope.offloadStore.(compactionProjectionStore); ok {
-		return store
-	}
-	return nil
-}
-
 func buildToolPruneTargets(
 	cfg pruner.ResolvedConfig,
 	loadedSeqs []int64,
 	res compaction.PruneResult,
 	minSeqExclusive int64,
-) ([]db.HarnessToolPruneTarget, []pruner.ProjectionTarget) {
+) ([]cloudharness.ToolPruneTarget, []pruner.ProjectionTarget) {
 	if len(res.Pruned) == 0 {
 		return nil, nil
 	}
 	memTargets := make([]pruner.ProjectionTarget, 0, len(res.Pruned))
-	var dbTargets []db.HarnessToolPruneTarget
+	var dbTargets []cloudharness.ToolPruneTarget
 	for _, item := range res.Pruned {
 		if item.Index < 0 {
 			continue
@@ -869,24 +647,26 @@ func buildToolPruneTargets(
 		if seq <= 0 || seq <= minSeqExclusive {
 			continue
 		}
-		dbTargets = append(dbTargets, db.HarnessToolPruneTarget{
-			MessageSeq: seq,
-			CallID:     string(item.CallID),
-			HeadChars:  cfg.HeadChars,
-			TailChars:  cfg.TailChars,
+		dbTargets = append(dbTargets, cloudharness.ToolPruneTarget{
+			EntrySeq:      seq,
+			CallID:        string(item.CallID),
+			HeadChars:     cfg.HeadChars,
+			TailChars:     cfg.TailChars,
+			Marker:        pruner.Marker,
+			PrunerVersion: cloudharness.CurrentToolPruneVersion,
 		})
 	}
 	return dbTargets, memTargets
 }
 
-func pruneCompactionID(threadID cloudharness.ThreadID, targets []db.HarnessToolPruneTarget) string {
+func pruneCompactionID(threadID cloudharness.ThreadID, targets []cloudharness.ToolPruneTarget) string {
 	var b strings.Builder
 	b.Grow(len(threadID) + 8 + len(targets)*8)
 	b.WriteString("prune:")
 	b.WriteString(string(threadID))
 	for _, target := range targets {
 		b.WriteByte(':')
-		b.WriteString(strconv.FormatInt(target.MessageSeq, 10))
+		b.WriteString(strconv.FormatInt(target.EntrySeq, 10))
 	}
 	return b.String()
 }

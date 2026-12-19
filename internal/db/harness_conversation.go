@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/google/uuid"
@@ -18,6 +19,12 @@ type HarnessConversationStore struct {
 type harnessStore struct {
 	database *DB
 	lease    HarnessTurnLease
+}
+
+type harnessAppendEntry struct {
+	ID   string
+	Kind harness.EntryKind
+	Data string
 }
 
 var _ harness.ConversationStore = (*HarnessConversationStore)(nil)
@@ -92,24 +99,45 @@ func (s *HarnessConversationStore) ThreadExists(ctx context.Context, threadID ha
 }
 
 func (s *HarnessConversationStore) HasMessageID(ctx context.Context, threadID harness.ThreadID, messageID string) (bool, error) {
-	return s.mapper().HasMessageID(ctx, s.key(threadID), messageID)
+	return s.mapper().HasVisibleMessageID(ctx, s.key(threadID), messageID)
+}
+
+func (s *HarnessConversationStore) HasEntryID(ctx context.Context, threadID harness.ThreadID, entryID string) (bool, error) {
+	return s.mapper().HasEntryID(ctx, s.key(threadID), entryID)
 }
 
 func (s *HarnessConversationStore) LoadHistoryUpTo(ctx context.Context, threadID harness.ThreadID, startFrom, upTo *int64) ([]harness.Message, error) {
 	if (startFrom != nil && *startFrom < 0) || (upTo != nil && *upTo < 0) {
 		return nil, harness.ErrInvalidHistoryOrder
 	}
-	records, err := s.mapper().LoadMessages(ctx, s.key(threadID), startFrom, upTo)
+	entries, err := s.LoadSequencedEntriesRange(ctx, threadID, nil, upTo)
 	if err != nil {
 		return nil, err
 	}
-	messages := make([]harness.Message, 0, len(records))
-	for _, record := range records {
-		message, err := decodeHarnessMessage(record)
-		if err != nil {
-			return nil, err
+	raw := make([]harness.SequencedEntry, len(entries))
+	for i, item := range entries {
+		raw[i] = item.Entry
+	}
+	surface, err := harness.FoldSurfaceWithSummaryFormatter(raw, harnessSummaryMessage)
+	if err != nil {
+		return nil, err
+	}
+	var start int64
+	if startFrom != nil {
+		start = *startFrom
+	}
+	messages := make([]harness.Message, 0, len(surface.Messages))
+	for i, seq := range surface.EntrySeqs {
+		if i == 0 && surface.CheckpointSeq > 0 {
+			continue
 		}
-		messages = append(messages, message)
+		if seq <= start {
+			continue
+		}
+		if upTo != nil && seq > *upTo {
+			continue
+		}
+		messages = append(messages, surface.Messages[i])
 	}
 	return messages, nil
 }
@@ -132,32 +160,197 @@ func (s *HarnessConversationStore) AppendMessages(ctx context.Context, threadID 
 	})
 }
 
-func appendHarnessMessages(ctx context.Context, mapper HarnessConversationMapper, key harnessThreadKey, turnUUID *string, order int64, messages []harness.MessageWithID) (int64, error) {
-	for batch := range slices.Chunk(messages, 64) {
+func appendHarnessMessages(ctx context.Context, mapper HarnessConversationMapper, key harnessThreadKey, turnUUID *string, baseSeq int64, messages []harness.MessageWithID) (int64, error) {
+	entries := make([]harnessAppendEntry, 0, len(messages))
+	uniqueIDs := make([]string, 0, len(messages))
+	seen := make(map[string]bool, len(messages))
+	for _, message := range messages {
+		if message.ID == "" {
+			return baseSeq, errors.New("harness conversation message ID is required")
+		}
+		if seen[message.ID] {
+			continue
+		}
+		seen[message.ID] = true
+		data, err := encodeHarnessMessage(message.Message)
+		if err != nil {
+			return baseSeq, err
+		}
+		entries = append(entries, harnessAppendEntry{
+			ID:   message.ID,
+			Kind: harness.EntryKindMessage,
+			Data: data,
+		})
+		uniqueIDs = append(uniqueIDs, message.ID)
+	}
+	nextSeq, err := appendHarnessEntries(ctx, mapper, key, turnUUID, baseSeq, entries)
+	if err != nil {
+		return baseSeq, err
+	}
+	if nextSeq-baseSeq < int64(len(uniqueIDs)) {
+		if err := validateSkippedMessageIDs(ctx, mapper, key, uniqueIDs); err != nil {
+			return baseSeq, err
+		}
+	}
+	return nextSeq, nil
+}
+
+func validateSkippedMessageIDs(ctx context.Context, mapper HarnessConversationMapper, key harnessThreadKey, uniqueIDs []string) error {
+	if len(uniqueIDs) == 0 {
+		return nil
+	}
+	invalid, err := mapper.HasInvalidMessageID(ctx, key, uniqueIDs)
+	if err != nil {
+		return err
+	}
+	if invalid {
+		return ErrInvalidState
+	}
+	return nil
+}
+
+func appendHarnessEntries(ctx context.Context, mapper HarnessConversationMapper, key harnessThreadKey, turnUUID *string, baseSeq int64, entries []harnessAppendEntry) (int64, error) {
+	for batch := range slices.Chunk(entries, 64) {
 		ids := make([]string, 0, len(batch))
+		kinds := make([]string, 0, len(batch))
 		payloads := make([]string, 0, len(batch))
 		seen := make(map[string]bool, len(batch))
-		for _, message := range batch {
-			data, err := encodeHarnessMessage(message.Message)
-			if err != nil {
-				return order, err
+		for _, entry := range batch {
+			if entry.ID == "" {
+				return baseSeq, errors.New("harness conversation entry ID is required")
 			}
-			if message.ID == "" {
-				return order, errors.New("harness conversation message ID is required")
+			if !harness.ValidEntryKind(entry.Kind) {
+				return baseSeq, fmt.Errorf("%w: invalid kind %q", harness.ErrInvalidEntryPayload, entry.Kind)
 			}
-			if !seen[message.ID] {
-				ids = append(ids, message.ID)
-				payloads = append(payloads, data)
-				seen[message.ID] = true
+			if !seen[entry.ID] {
+				ids = append(ids, entry.ID)
+				kinds = append(kinds, string(entry.Kind))
+				payloads = append(payloads, entry.Data)
+				seen[entry.ID] = true
 			}
 		}
-		written, err := mapper.AppendMessages(ctx, key, turnUUID, ids, payloads, order)
+		written, err := mapper.AppendEntries(ctx, key, turnUUID, ids, kinds, payloads, baseSeq)
 		if err != nil {
-			return order, err
+			return baseSeq, err
 		}
-		order += written
+		baseSeq += written
 	}
-	return order, nil
+	return baseSeq, nil
+}
+
+func (s *HarnessConversationStore) RecordImageOffloads(ctx context.Context, threadID harness.ThreadID, targets []harness.ImageOffloadTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	return s.transaction(ctx, func(executor yourbatis.Executor) error {
+		key := s.key(threadID)
+		mapper := NewHarnessConversationMapper(executor)
+		state, err := lockHarnessThreadState(ctx, executor, key)
+		if err != nil {
+			return err
+		}
+		valid := filterValidImageOffloadTargets(targets, state.CompactedThroughSeq, state.TailSeq)
+		if len(valid) == 0 {
+			return nil
+		}
+		data, err := encodeHarnessEntryPayload(harness.EntryKindImageOffload, harness.SequencedEntry{
+			ImageOffload: &harness.ImageOffloadPayload{Targets: valid},
+		})
+		if err != nil {
+			return err
+		}
+		nextSeq, err := appendHarnessEntries(ctx, mapper, key, s.turnUUID(), state.TailSeq, []harnessAppendEntry{{
+			ID:   "image_offload:" + uuid.NewString(),
+			Kind: harness.EntryKindImageOffload,
+			Data: data,
+		}})
+		if err != nil || nextSeq == state.TailSeq {
+			return err
+		}
+		state.TailSeq = nextSeq
+		return mapper.UpdateWatermarks(ctx, key, harnessWatermarkUpdateParams{
+			TailSeq:             state.TailSeq,
+			CheckpointSeq:       state.CheckpointSeq,
+			CompactedThroughSeq: state.CompactedThroughSeq,
+			LatestMessageAt:     state.LatestMessageAt,
+		})
+	})
+}
+
+func (s *HarnessConversationStore) RecordToolPrunes(ctx context.Context, threadID harness.ThreadID, targets []harness.ToolPruneTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	return s.transaction(ctx, func(executor yourbatis.Executor) error {
+		key := s.key(threadID)
+		mapper := NewHarnessConversationMapper(executor)
+		state, err := lockHarnessThreadState(ctx, executor, key)
+		if err != nil {
+			return err
+		}
+		valid, err := filterValidToolPruneTargets(targets, state.CompactedThroughSeq, state.TailSeq)
+		if err != nil {
+			return err
+		}
+		if len(valid) == 0 {
+			return nil
+		}
+		data, err := encodeHarnessEntryPayload(harness.EntryKindToolPrune, harness.SequencedEntry{
+			ToolPrune: &harness.ToolPrunePayload{Targets: valid},
+		})
+		if err != nil {
+			return err
+		}
+		nextSeq, err := appendHarnessEntries(ctx, mapper, key, s.turnUUID(), state.TailSeq, []harnessAppendEntry{{
+			ID:   "tool_prune:" + uuid.NewString(),
+			Kind: harness.EntryKindToolPrune,
+			Data: data,
+		}})
+		if err != nil || nextSeq == state.TailSeq {
+			return err
+		}
+		state.TailSeq = nextSeq
+		return mapper.UpdateWatermarks(ctx, key, harnessWatermarkUpdateParams{
+			TailSeq:             state.TailSeq,
+			CheckpointSeq:       state.CheckpointSeq,
+			CompactedThroughSeq: state.CompactedThroughSeq,
+			LatestMessageAt:     state.LatestMessageAt,
+		})
+	})
+}
+
+func filterValidImageOffloadTargets(targets []harness.ImageOffloadTarget, cut, tailSeq int64) []harness.ImageOffloadTarget {
+	out := make([]harness.ImageOffloadTarget, 0, len(targets))
+	for _, target := range targets {
+		if target.EntrySeq <= cut || target.EntrySeq > tailSeq || len(target.ImageIndexes) == 0 {
+			continue
+		}
+		out = append(out, harness.ImageOffloadTarget{
+			EntrySeq:     target.EntrySeq,
+			ImageIndexes: slices.Clone(target.ImageIndexes),
+		})
+	}
+	return out
+}
+
+func filterValidToolPruneTargets(targets []harness.ToolPruneTarget, cut, tailSeq int64) ([]harness.ToolPruneTarget, error) {
+	out := make([]harness.ToolPruneTarget, 0, len(targets))
+	for _, target := range targets {
+		if err := harness.ValidateToolPruneTarget(target); err != nil {
+			return nil, ErrInvalidState
+		}
+		if target.EntrySeq <= cut || target.EntrySeq > tailSeq {
+			continue
+		}
+		if target.Marker == "" {
+			target.Marker = harness.DefaultToolPruneMarker
+		}
+		if target.PrunerVersion == 0 {
+			target.PrunerVersion = harness.CurrentToolPruneVersion
+		}
+		out = append(out, target)
+	}
+	return out, nil
 }
 
 func (s *HarnessConversationStore) SpawnThread(ctx context.Context, parentThreadID harness.ThreadID, callID harness.ToolCallID) (harness.ThreadID, error) {
@@ -178,7 +371,7 @@ func insertSpawnedHarnessThread(ctx context.Context, mapper HarnessConversationM
 	}
 	return mapper.InsertThread(ctx, child, harnessConversationThread{
 		RootThreadUUID: parent.RootThreadUUID, ParentThreadUUID: &parent.ThreadUUID,
-		SpawnMessageSeq: new(int64(0)), SpawnToolCallID: new(string(callID)),
+		SpawnEntrySeq: new(int64(0)), SpawnToolCallID: new(string(callID)),
 	})
 }
 
@@ -231,27 +424,59 @@ func (s *HarnessConversationStore) IsCompactionThread(ctx context.Context, threa
 }
 
 func (s *HarnessConversationStore) SaveCompactionSummary(ctx context.Context, threadID harness.ThreadID, summary string, upToOrder int64) error {
-	if upToOrder < 0 {
+	if upToOrder < 0 || summary == "" {
 		return harness.ErrInvalidHistoryOrder
 	}
-	return s.write(ctx, func(mapper HarnessConversationMapper) error {
+	return s.transaction(ctx, func(executor yourbatis.Executor) error {
 		key := s.key(threadID)
-		if _, err := mapper.LockThread(ctx, key); err != nil {
-			return mapNoRows(err)
+		state, err := lockHarnessThreadState(ctx, executor, key)
+		if err != nil {
+			return err
 		}
-		return mapper.SaveSummary(ctx, key, summary, upToOrder)
+		_, err = appendCompactionCheckpointTx(ctx, executor, key, s.turnUUID(), &state, "", summary, upToOrder, nil, false)
+		return err
 	})
+}
+
+func decodeCheckpointSummary(row harnessSequencedEntryRow) (*harness.CompactionSummary, error) {
+	item, err := decodeHarnessEntryRow(row)
+	if err != nil {
+		return nil, err
+	}
+	if item.Checkpoint == nil {
+		return nil, ErrInvalidState
+	}
+	return &harness.CompactionSummary{
+		Summary:   item.Checkpoint.Summary,
+		UpToOrder: item.Checkpoint.CompactedThroughSeq,
+	}, nil
 }
 
 func (s *HarnessConversationStore) LoadLatestCompactionSummaryUpTo(ctx context.Context, threadID harness.ThreadID, upToOrder *int64) (*harness.CompactionSummary, error) {
 	if upToOrder != nil && *upToOrder < 0 {
 		return nil, harness.ErrInvalidHistoryOrder
 	}
-	row, found, err := s.mapper().FindSummary(ctx, s.key(threadID), upToOrder)
-	if err != nil || !found {
+	if upToOrder == nil {
+		row, found, err := s.mapper().FindLatestCheckpoint(ctx, s.key(threadID))
+		if err != nil || !found {
+			return nil, err
+		}
+		return decodeCheckpointSummary(row)
+	}
+	rows, err := s.mapper().ListCheckpointsDesc(ctx, s.key(threadID))
+	if err != nil {
 		return nil, err
 	}
-	return &harness.CompactionSummary{Summary: row.Summary, UpToOrder: row.UpToSeq}, nil
+	for _, row := range rows {
+		summary, err := decodeCheckpointSummary(row)
+		if err != nil {
+			return nil, err
+		}
+		if summary.UpToOrder <= *upToOrder {
+			return summary, nil
+		}
+	}
+	return nil, nil
 }
 
 func deleteHarnessConversation(ctx context.Context, executor yourbatis.Executor, session Session) error {
@@ -266,10 +491,10 @@ func deleteHarnessConversation(ctx context.Context, executor yourbatis.Executor,
 	if err := NewHarnessMCPMapper(executor).DeleteSessionCatalogs(ctx, session.UUID); err != nil {
 		return err
 	}
-	if err := mapper.DeleteHistory(ctx, scope); err != nil {
+	if err := mapper.AllowSessionHistoryDelete(ctx); err != nil {
 		return err
 	}
-	if err := mapper.DeleteSummaries(ctx, scope); err != nil {
+	if err := mapper.DeleteHistory(ctx, scope); err != nil {
 		return err
 	}
 	if err := NewHarnessStateMapper(executor).DeleteStates(ctx, scope); err != nil {

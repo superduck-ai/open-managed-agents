@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"slices"
 )
 
@@ -31,38 +32,56 @@ func (s *MemoryStore) LoadHistoryUpTo(_ context.Context, threadID ThreadID, star
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return historyRange(s.threads[threadID].messages, startFrom, upTo), nil
+	return historyRange(s.threads[threadID].entries, startFrom, upTo)
 }
 
-func historyRange(messages []MessageWithID, startFrom, upTo *int64) []Message {
-	end := int64(len(messages))
+func historyRange(entries []SequencedEntry, startFrom, upTo *int64) ([]Message, error) {
+	prefix := entries
 	if upTo != nil {
-		end = min(end, *upTo)
+		prefix = make([]SequencedEntry, 0, len(entries))
+		for _, entry := range entries {
+			if entry.Seq <= *upTo {
+				prefix = append(prefix, entry)
+			}
+		}
+	}
+	surface, err := FoldSurface(prefix)
+	if err != nil {
+		return nil, err
 	}
 	var start int64
 	if startFrom != nil {
-		start = min(end, *startFrom)
+		start = *startFrom
 	}
-	result := make([]Message, 0, end-start)
-	for _, message := range messages[start:end] {
-		result = append(result, message.Message)
+	result := make([]Message, 0, len(surface.Messages))
+	for i, seq := range surface.EntrySeqs {
+		if i == 0 && surface.CheckpointSeq > 0 {
+			continue
+		}
+		if seq <= start {
+			continue
+		}
+		result = append(result, surface.Messages[i])
 	}
-	return result
+	return result, nil
 }
 
 func (s *MemoryStore) LoadHistory(_ context.Context, threadID ThreadID) ([]Message, *int64, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	thread := s.threads[threadID]
-	if summary := latestCompactionSummary(thread.summaries, nil); summary != nil {
-		history := []Message{summaryMessage(summary.Summary)}
-		return append(history, historyRange(thread.messages, &summary.UpToOrder, nil)...), &summary.UpToOrder, nil
+	surface, err := FoldSurface(s.threads[threadID].entries)
+	if err != nil {
+		return nil, nil, err
 	}
-	return historyRange(thread.messages, nil, nil), nil, nil
+	if surface.CheckpointSeq > 0 {
+		compacted := surface.CompactedThroughSeq
+		return surface.Messages, &compacted, nil
+	}
+	return surface.Messages, nil, nil
 }
 
 func summaryMessage(summary string) UserMessage {
-	return UserMessage{Text: "[Compacted conversation summary]\n" + summary}
+	return SummaryMessage(summary)
 }
 
 func (s *MemoryStore) AppendMessages(_ context.Context, threadID ThreadID, messages []MessageWithID) error {
@@ -72,7 +91,42 @@ func (s *MemoryStore) AppendMessages(_ context.Context, threadID ThreadID, messa
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	thread := s.threads[threadID]
-	thread.messages = append(thread.messages, messages...)
+	discarded := make(map[string]bool)
+	existingByID := make(map[string]SequencedEntry, len(thread.entries))
+	for _, entry := range thread.entries {
+		if entry.ID != "" {
+			existingByID[entry.ID] = entry
+		}
+		if entry.Kind == EntryKindTurnDiscarded && entry.TurnDiscarded != nil && entry.TurnDiscarded.TurnUUID != "" {
+			discarded[entry.TurnDiscarded.TurnUUID] = true
+		}
+	}
+	nextSeq := int64(len(thread.entries))
+	toAppend := make([]SequencedEntry, 0, len(messages))
+	batchIDs := make(map[string]bool, len(messages))
+	for _, msg := range messages {
+		if msg.ID == "" {
+			return fmt.Errorf("%w: message id is required", ErrInvalidEntryPayload)
+		}
+		if existing, ok := existingByID[msg.ID]; ok {
+			if existing.Kind != EntryKindMessage || (existing.TurnUUID != "" && discarded[existing.TurnUUID]) {
+				return fmt.Errorf("%w: message id %q cannot be reused", ErrInvalidEntryPayload, msg.ID)
+			}
+			continue
+		}
+		if batchIDs[msg.ID] {
+			continue
+		}
+		batchIDs[msg.ID] = true
+		nextSeq++
+		toAppend = append(toAppend, SequencedEntry{
+			Seq:     nextSeq,
+			ID:      msg.ID,
+			Kind:    EntryKindMessage,
+			Message: msg.Message,
+		})
+	}
+	thread.entries = append(thread.entries, toAppend...)
 	s.threads[threadID] = thread
 	return nil
 }
@@ -140,13 +194,28 @@ func (s *MemoryStore) IsCompactionThread(_ context.Context, threadID ThreadID) (
 }
 
 func (s *MemoryStore) SaveCompactionSummary(_ context.Context, threadID ThreadID, summary string, upToOrder int64) error {
-	if upToOrder < 0 {
-		return ErrInvalidHistoryOrder
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	thread := s.threads[threadID]
-	thread.summaries = append(thread.summaries, CompactionSummary{Summary: summary, UpToOrder: upToOrder})
+	var tailSeq, prevCut int64
+	if n := len(thread.entries); n > 0 {
+		tailSeq = thread.entries[n-1].Seq
+	}
+	if prev := latestCompactionSummary(thread.entries, nil); prev != nil {
+		prevCut = prev.UpToOrder
+	}
+	if err := ValidateCompactionCheckpoint(summary, upToOrder, prevCut, tailSeq); err != nil {
+		return err
+	}
+	nextSeq := tailSeq + 1
+	thread.entries = append(thread.entries, SequencedEntry{
+		Seq:  nextSeq,
+		Kind: EntryKindCompactionCheckpoint,
+		Checkpoint: &CompactionCheckpointPayload{
+			CompactedThroughSeq: upToOrder,
+			Summary:             summary,
+		},
+	})
 	s.threads[threadID] = thread
 	return nil
 }
@@ -157,13 +226,19 @@ func (s *MemoryStore) LoadLatestCompactionSummaryUpTo(_ context.Context, threadI
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return latestCompactionSummary(s.threads[threadID].summaries, upToOrder), nil
+	return latestCompactionSummary(s.threads[threadID].entries, upToOrder), nil
 }
 
-func latestCompactionSummary(summaries []CompactionSummary, upToOrder *int64) *CompactionSummary {
-	for _, summary := range slices.Backward(summaries) {
-		if upToOrder == nil || summary.UpToOrder <= *upToOrder {
-			return &summary
+func latestCompactionSummary(entries []SequencedEntry, upToOrder *int64) *CompactionSummary {
+	for _, entry := range slices.Backward(entries) {
+		if entry.Kind != EntryKindCompactionCheckpoint || entry.Checkpoint == nil {
+			continue
+		}
+		if upToOrder == nil || entry.Checkpoint.CompactedThroughSeq <= *upToOrder {
+			return &CompactionSummary{
+				Summary:   entry.Checkpoint.Summary,
+				UpToOrder: entry.Checkpoint.CompactedThroughSeq,
+			}
 		}
 	}
 	return nil

@@ -110,9 +110,11 @@ const (
 )
 
 type HarnessStepSummary struct {
-	ThreadID harness.ThreadID
-	Summary  string
-	UpToSeq  int64
+	ThreadID           harness.ThreadID
+	CompactionID       string
+	Summary            string
+	UpToSeq            int64
+	RetainedToolPrunes []harness.ToolPruneTarget
 }
 
 type HarnessModelCompletion struct {
@@ -592,7 +594,7 @@ func recordHarnessEventsTx(ctx context.Context, executor yourbatis.Executor, lea
 		if phase != HarnessModelThinking {
 			return nil, ErrInvalidState
 		}
-		if err := saveHarnessStepSummary(ctx, executor, row.historyKey(lease.Ref), *completion.StepSummary, batch.Events); err != nil {
+		if err := saveHarnessStepSummary(ctx, executor, session, row.historyKey(lease.Ref), *completion.StepSummary, events, batch.Events); err != nil {
 			return nil, err
 		}
 	}

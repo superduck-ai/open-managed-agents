@@ -464,7 +464,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			if shouldPrepareRequestHeader(req.claim.StepNumber, commit.FinalHistory) {
 				if header, changed := cloudharness.PrepareRequestHeader(
 					commit.FinalHistory,
-					req.claim.Watermark.LatestSummaryAt > 0,
+					req.claim.Watermark.CheckpointSeq > 0,
 					req.config.requestModelConfig(),
 					commit.FinalPrompt.System,
 					req.tools,

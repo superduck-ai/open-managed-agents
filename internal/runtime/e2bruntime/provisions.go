@@ -28,12 +28,26 @@ func (p *E2BProvider) VisitProvisionSandboxes(ctx context.Context, visit func(db
 	if p == nil || (p.cfg.APIKey == "" && !p.cfg.Debug) {
 		return nil
 	}
+	seen := make(map[string]struct{})
+	var failures error
+	for _, state := range []e2b.SandboxState{"running", "paused"} {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(failures, err)
+		}
+		if err := p.visitProvisionSandboxesByState(ctx, state, seen, visit); err != nil {
+			failures = errors.Join(failures, err)
+		}
+	}
+	return failures
+}
+
+func (p *E2BProvider) visitProvisionSandboxesByState(ctx context.Context, state e2b.SandboxState, seen map[string]struct{}, visit func(db.HarnessSandboxCreation) error) error {
 	pages := e2b.List(&e2b.SandboxListOpts{
 		Limit: 100,
 		Query: &struct {
 			Metadata map[string]string
 			State    []e2b.SandboxState
-		}{Metadata: map[string]string{provisionMarker: "v1"}, State: []e2b.SandboxState{"running", "paused"}},
+		}{Metadata: map[string]string{provisionMarker: "v1"}, State: []e2b.SandboxState{state}},
 	})
 	var failures error
 	for pages.HasNext {
@@ -47,10 +61,15 @@ func (p *E2BProvider) VisitProvisionSandboxes(ctx context.Context, visit func(db
 				return errors.Join(failures, err)
 			}
 			creation, valid := provisionCreation(item)
-			if valid {
-				if err := visit(creation); err != nil {
-					failures = errors.Join(failures, err)
-				}
+			if !valid {
+				continue
+			}
+			if _, exists := seen[creation.ProviderSandboxID]; exists {
+				continue
+			}
+			seen[creation.ProviderSandboxID] = struct{}{}
+			if err := visit(creation); err != nil {
+				failures = errors.Join(failures, err)
 			}
 		}
 		if pages.HasNext && token == pages.NextToken {

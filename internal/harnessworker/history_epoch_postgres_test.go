@@ -36,7 +36,7 @@ func TestHistoryEpochInterruptPostgres(t *testing.T) {
 	}
 	appendText(old, "discarded")
 	before, err := old.LoadWatermark(r.ctx, thread)
-	if err != nil || before.HistoryEpoch == 0 || before.MessageCount != 1 {
+	if err != nil || !before.Exists || before.TailSeq != 1 {
 		t.Fatalf("initial watermark: %+v %v", before, err)
 	}
 	cache := NewConversationCache(HistoryCacheOptions{DiskDir: t.TempDir()})
@@ -49,8 +49,8 @@ func TestHistoryEpochInterruptPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	wm, err := old.LoadWatermark(r.ctx, thread)
-	if err != nil || wm.MessageCount != 0 || wm.HistoryEpoch != before.HistoryEpoch+1 {
-		t.Fatalf("interrupt did not discard history: %+v %v", wm, err)
+	if err != nil || wm.TailSeq != 2 {
+		t.Fatalf("interrupt did not append turn_discarded: %+v %v", wm, err)
 	}
 	appendText(r.store.HarnessConversation(db.HarnessTurnLease{Ref: r.ref}), "replacement")
 	r.ref.UUID = uuid.NewString()
@@ -62,8 +62,8 @@ func TestHistoryEpochInterruptPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claim.Watermark.HistoryEpoch != wm.HistoryEpoch || claim.Watermark.MessageCount != 1 {
-		t.Fatalf("claim lost history epoch: %+v", claim.Watermark)
+	if claim.Watermark.TailSeq != 3 {
+		t.Fatalf("claim watermark mismatch: %+v", claim.Watermark)
 	}
 	if err := old.AppendMessages(r.ctx, thread, []cloudharness.MessageWithID{{ID: "stale", Message: cloudharness.UserMessage{Text: "late"}}}); !errors.Is(err, db.ErrWorkerEpochMismatch) {
 		t.Fatalf("stale worker append: %v", err)

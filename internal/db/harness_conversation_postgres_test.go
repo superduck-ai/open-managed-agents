@@ -139,7 +139,7 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claim.Session.UUID != first.SessionUUID || claim.TurnNumber != 1 || !claim.Watermark.Exists || claim.Watermark.MessageCount != 0 || claim.Watermark.LatestSummaryAt != 0 || claim.Watermark.LatestMessageAt != nil {
+	if claim.Session.UUID != first.SessionUUID || claim.TurnNumber != 1 || !claim.Watermark.Exists || claim.Watermark.TailSeq != 0 || claim.Watermark.CheckpointSeq != 0 || claim.Watermark.CompactedThroughSeq != 0 || claim.Watermark.LatestMessageAt != nil {
 		t.Fatalf("initial claim session/watermark mismatch: session=%q turn=%d wm=%+v", claim.Session.UUID, claim.TurnNumber, claim.Watermark)
 	}
 
@@ -156,7 +156,7 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 	}
 
 	wmAfter, err := conv.LoadWatermark(ctx, root)
-	if err != nil || !wmAfter.Exists || wmAfter.MessageCount != 3 || wmAfter.LatestSummaryAt != 2 || wmAfter.LatestSummaryDigest != HarnessSummaryDigest("compacted u1..a1") || wmAfter.LatestMessageAt == nil {
+	if err != nil || !wmAfter.Exists || wmAfter.TailSeq != 4 || wmAfter.CheckpointSeq != 4 || wmAfter.CompactedThroughSeq != 2 || wmAfter.LatestMessageAt == nil {
 		t.Fatalf("watermark after append+compact = %+v, %v", wmAfter, err)
 	}
 
@@ -164,8 +164,8 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 		t.Fatal(err)
 	}
 	wmRevised, err := conv.LoadWatermark(ctx, root)
-	if err != nil || wmRevised.LatestSummaryDigest != HarnessSummaryDigest("compacted u1..a1 revised") || wmRevised.LatestSummaryDigest == wmAfter.LatestSummaryDigest {
-		t.Fatalf("watermark digest did not update on same-seq summary overwrite: %+v, %v", wmRevised, err)
+	if err != nil || wmRevised.CheckpointSeq != 5 || wmRevised.CompactedThroughSeq != 2 || wmRevised.TailSeq != 5 {
+		t.Fatalf("watermark checkpoint did not advance on same-cut summary revision: %+v, %v", wmRevised, err)
 	}
 	if err := conv.SaveCompactionSummary(ctx, root, "compacted u1..a1", 2); err != nil {
 		t.Fatal(err)
@@ -173,8 +173,8 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 
 	startFrom := int64(2)
 	upTo := int64(3)
-	delta, err := conv.LoadSequencedHistoryRange(ctx, root, &startFrom, &upTo)
-	if err != nil || len(delta) != 1 || delta[0].Seq != 3 || delta[0].ID != "u2" || !reflect.DeepEqual(delta[0].Message, harness.UserMessage{Text: "turn 2"}) {
+	delta, err := conv.LoadSequencedEntriesRange(ctx, root, &startFrom, &upTo)
+	if err != nil || len(delta) != 1 || delta[0].Seq != 3 || delta[0].ID != "u2" || !reflect.DeepEqual(delta[0].Entry.Message, harness.UserMessage{Text: "turn 2"}) {
 		t.Fatalf("sequenced range delta = %+v, %v", delta, err)
 	}
 
@@ -192,7 +192,7 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reclaim.Session.UUID != first.SessionUUID || reclaim.TurnNumber != 1 || !reclaim.Watermark.Exists || reclaim.Watermark.MessageCount != 3 || reclaim.Watermark.LatestSummaryAt != 2 || reclaim.Watermark.LatestMessageAt == nil || !reclaim.Watermark.LatestMessageAt.Equal(*wmAfter.LatestMessageAt) {
+	if reclaim.Session.UUID != first.SessionUUID || reclaim.TurnNumber != 1 || !reclaim.Watermark.Exists || reclaim.Watermark.TailSeq != 6 || reclaim.Watermark.CheckpointSeq != 6 || reclaim.Watermark.CompactedThroughSeq != 2 || reclaim.Watermark.LatestMessageAt == nil || !reclaim.Watermark.LatestMessageAt.Equal(*wmAfter.LatestMessageAt) {
 		t.Fatalf("reclaim did not carry populated session + watermark: session=%q turn=%d wm=%+v", reclaim.Session.UUID, reclaim.TurnNumber, reclaim.Watermark)
 	}
 
@@ -218,8 +218,6 @@ func TestHarnessExecutionStorageMigrationPostgres(t *testing.T) {
 	execClaimTest(t, ctx, database, `INSERT INTO cloud_harness_tools (external_id, organization_uuid, workspace_uuid, session_uuid, turn_uuid, call_id, tool_name, arguments, assistant_text)
   VALUES ('old_tool', $1, $2, $3, $4, 'old_call', 'Read', '{}', 'reading')`, ref.OrganizationUUID, ref.WorkspaceUUID, ref.SessionUUID, ref.UUID)
 	store := &DB{mapperDB: yourbatis.NewDB(database, yourbatis.DialectPostgres)}
-	thread := harness.ThreadID(sessionUUID)
-	conversation := store.HarnessConversation(HarnessTurnLease{Ref: ref})
 	existing := harness.MessageWithID{ID: "already_saved", Message: harness.UserMessage{Text: "existing history"}}
 	execClaimTest(t, ctx, database, `INSERT INTO harness_thread_hierarchy
 		(organization_uuid, workspace_uuid, session_uuid, thread_uuid, root_thread_uuid, message_count)
@@ -252,9 +250,10 @@ func TestHarnessExecutionStorageMigrationPostgres(t *testing.T) {
 	if _, _, err := store.HarnessTurnTask(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("old execution checkpoint was carried forward: %v", err)
 	}
-	history, err := conversation.LoadHistoryUpTo(ctx, thread, nil, nil)
-	if err != nil || !reflect.DeepEqual(history, []harness.Message{existing.Message}) {
-		t.Fatalf("existing history = %+v, %v", history, err)
+	var seededData string
+	if err := database.QueryRowContext(ctx, `SELECT message_data FROM harness_conversation_history WHERE session_uuid = $1 AND message_id = $2`,
+		ref.SessionUUID, existing.ID).Scan(&seededData); err != nil || seededData != `{"kind":"user","text":"existing history"}` {
+		t.Fatalf("seeded history = %q, %v", seededData, err)
 	}
 }
 
@@ -382,7 +381,7 @@ func TestHarnessConversationThreadAndSummaryMigrationPostgres(t *testing.T) {
 	}
 }
 
-func TestHarnessHistoryEpochRewritePostgres(t *testing.T) {
+func TestHarnessHistoryImmutableGuardPostgres(t *testing.T) {
 	ctx, pg, database := newCodeSessionClaimTestStore(t)
 	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: uuid.NewString()}
 	store := database.HarnessConversation(HarnessTurnLease{Ref: ref})
@@ -393,22 +392,184 @@ func TestHarnessHistoryEpochRewritePostgres(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check := func(epoch uint64, count int64) {
-		t.Helper()
-		wm, err := store.LoadWatermark(ctx, thread)
-		if err != nil || wm.HistoryEpoch != epoch || wm.MessageCount != count {
-			t.Fatalf("watermark %+v, %v", wm, err)
-		}
-	}
 	appendText("old")
 	appendText("tail")
-	check(1, 2)
+	wm, err := store.LoadWatermark(ctx, thread)
+	if err != nil || wm.TailSeq != 2 || wm.CheckpointSeq != 0 || wm.CompactedThroughSeq != 0 {
+		t.Fatalf("watermark %+v, %v", wm, err)
+	}
 	data, err := EncodeHarnessConversationMessage(harness.UserMessage{Text: "replacement"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	execClaimTest(t, ctx, pg, `UPDATE harness_conversation_history SET message_data=$2 WHERE session_uuid=$1 AND message_seq=1`, ref.SessionUUID, data)
-	check(2, 2)
-	appendText("extra")
-	check(2, 3)
+	if _, err := pg.ExecContext(ctx, `UPDATE harness_conversation_history SET entry_data=$2 WHERE session_uuid=$1 AND entry_seq=1`, ref.SessionUUID, data); err == nil {
+		t.Fatal("expected BEFORE UPDATE trigger to reject mutation")
+	}
+	if _, err := pg.ExecContext(ctx, `DELETE FROM harness_conversation_history WHERE session_uuid=$1 AND entry_seq=1`, ref.SessionUUID); err == nil {
+		t.Fatal("expected BEFORE DELETE trigger to reject individual deletion")
+	}
+	session := Session{UUID: ref.SessionUUID, OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID}
+	if err := database.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		return deleteHarnessConversation(ctx, executor, session)
+	}); err != nil {
+		t.Fatalf("session-level deleteHarnessConversation failed: %v", err)
+	}
+}
+
+func TestDiscardedMessageIDReusePostgres(t *testing.T) {
+	ctx, pg, database := newCodeSessionClaimTestStore(t)
+	first := seedHarnessToolInput(t, pg, uuid.NewString(), "sesn_discard_reuse", "sevt_discard_reuse")
+	claim, err := database.ClaimHarnessTurn(ctx, first, HarnessTurnDelivery{}, "w1", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	thread := harness.ThreadID(first.SessionUUID)
+	conv := database.HarnessConversation(claim.Lease)
+	msg := harness.MessageWithID{ID: "reused-id", Message: harness.UserMessage{Text: "discarded input"}}
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{msg}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{msg}); err != nil {
+		t.Fatalf("idempotent active retry failed: %v", err)
+	}
+	if err := database.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		key := harnessThreadKey{Scope: harnessConversationScope{OrganizationUUID: first.OrganizationUUID, WorkspaceUUID: first.WorkspaceUUID, SessionUUID: first.SessionUUID}, UUID: first.SessionUUID}
+		state, err := lockHarnessThreadState(ctx, executor, key)
+		if err != nil {
+			return err
+		}
+		if err := discardUnvalidatedHarnessHistory(ctx, NewHarnessConversationMapper(executor), key, first.UUID, &state); err != nil {
+			return err
+		}
+		return saveHarnessTransition(ctx, executor, key, state)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if visible, err := conv.HasMessageID(ctx, thread, "reused-id"); err != nil || visible {
+		t.Fatalf("HasMessageID(discarded) = (%t, %v), want false", visible, err)
+	}
+	if present, err := conv.HasEntryID(ctx, thread, "reused-id"); err != nil || !present {
+		t.Fatalf("HasEntryID(discarded) = (%t, %v), want true", present, err)
+	}
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{{ID: "reused-id", Message: harness.UserMessage{Text: "reused input"}}}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("AppendMessages(reused discarded id) = %v, want ErrInvalidState", err)
+	}
+}
+
+func TestCompactionPartialReplayCannotCorruptWatermarkPostgres(t *testing.T) {
+	ctx, _, database := newCodeSessionClaimTestStore(t)
+	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: uuid.NewString()}
+	conv := database.HarnessConversation(HarnessTurnLease{Ref: ref})
+	thread := harness.ThreadID(ref.SessionUUID)
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{
+		{ID: "m1", Message: harness.UserMessage{Text: "u1"}},
+		{ID: "m2", Message: harness.AssistantMessage{Text: "a1"}},
+		{ID: "m3", Message: harness.UserMessage{Text: "u2"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := harnessThreadKey{Scope: harnessConversationScope{OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID, SessionUUID: ref.SessionUUID}, UUID: ref.SessionUUID}
+	prunes := []harness.ToolPruneTarget{{EntrySeq: 3, CallID: "call-1", HeadChars: 10, TailChars: 10}}
+	runCommitWithPrunes := func(summary string, targetPrunes []harness.ToolPruneTarget) (int64, error) {
+		var cpSeq int64
+		err := database.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+			state, err := lockHarnessThreadState(ctx, executor, key)
+			if err != nil {
+				return err
+			}
+			seq, err := appendCompactionCheckpointTx(ctx, executor, key, nil, &state, "cmp-1", summary, 2, targetPrunes, false)
+			if err != nil {
+				return err
+			}
+			cpSeq = seq
+			return nil
+		})
+		return cpSeq, err
+	}
+	seq1, err := runCommitWithPrunes("summary v1", prunes)
+	if err != nil || seq1 != 4 {
+		t.Fatalf("first checkpoint seq = (%d, %v), want (4, nil)", seq1, err)
+	}
+	seq2, err := runCommitWithPrunes("summary v1", prunes)
+	if err != nil || seq2 != 4 {
+		t.Fatalf("idempotent replay checkpoint seq = (%d, %v), want (4, nil)", seq2, err)
+	}
+	if _, err := runCommitWithPrunes("summary mutated", prunes); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("conflicting compaction replay = %v, want ErrInvalidState", err)
+	}
+	if _, err := runCommitWithPrunes("summary v1", []harness.ToolPruneTarget{{EntrySeq: 3, CallID: "call-1", HeadChars: 5, TailChars: 5}}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("conflicting tool_prune replay = %v, want ErrInvalidState", err)
+	}
+	if _, err := runCommitWithPrunes("summary v1", nil); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("missing tool_prune replay = %v, want ErrInvalidState", err)
+	}
+	wm, err := conv.LoadWatermark(ctx, thread)
+	if err != nil || wm.CheckpointSeq != 4 || wm.CompactedThroughSeq != 2 || wm.TailSeq != 5 {
+		t.Fatalf("watermark = %+v, %v", wm, err)
+	}
+}
+
+func TestLatestMessageAtMatchesPersistedTimestampPostgres(t *testing.T) {
+	ctx, pg, database := newCodeSessionClaimTestStore(t)
+	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: uuid.NewString()}
+	conv := database.HarnessConversation(HarnessTurnLease{Ref: ref})
+	thread := harness.ThreadID(ref.SessionUUID)
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{{ID: "m1", Message: harness.UserMessage{Text: "hello"}}}); err != nil {
+		t.Fatal(err)
+	}
+	wm, err := conv.LoadWatermark(ctx, thread)
+	if err != nil || wm.LatestMessageAt == nil {
+		t.Fatalf("watermark = %+v, %v", wm, err)
+	}
+	var createdAt time.Time
+	if err := pg.QueryRowContext(ctx, `SELECT created_at FROM harness_conversation_history WHERE session_uuid = $1 AND entry_seq = 1`, ref.SessionUUID).Scan(&createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if !wm.LatestMessageAt.Equal(createdAt) {
+		t.Fatalf("watermark LatestMessageAt = %v, want row created_at = %v", wm.LatestMessageAt, createdAt)
+	}
+	if err := conv.RecordToolPrunes(ctx, thread, []harness.ToolPruneTarget{{EntrySeq: 1, CallID: "c1", HeadChars: 4, TailChars: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	wmAfterPrune, err := conv.LoadWatermark(ctx, thread)
+	if err != nil || wmAfterPrune.LatestMessageAt == nil || !wmAfterPrune.LatestMessageAt.Equal(createdAt) {
+		t.Fatalf("watermark after prune = %+v, want LatestMessageAt=%v, err=%v", wmAfterPrune, createdAt, err)
+	}
+}
+
+func TestHarnessHistoryUpToBeforeCheckpointPostgres(t *testing.T) {
+	ctx, _, database := newCodeSessionClaimTestStore(t)
+	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: uuid.NewString()}
+	conv := database.HarnessConversation(HarnessTurnLease{Ref: ref})
+	thread := harness.ThreadID(ref.SessionUUID)
+	m1 := harness.UserMessage{Text: "one"}
+	m2 := harness.AssistantMessage{Text: "two"}
+	m3 := harness.UserMessage{Text: "three"}
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{
+		{ID: "m1", Message: m1},
+		{ID: "m2", Message: m2},
+		{ID: "m3", Message: m3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.SaveCompactionSummary(ctx, thread, "sum-1-2", 2); err != nil {
+		t.Fatal(err)
+	}
+	one := int64(1)
+	two := int64(2)
+	before, err := conv.LoadHistoryUpTo(ctx, thread, nil, &two)
+	if err != nil || !reflect.DeepEqual(before, []harness.Message{m1, m2}) {
+		t.Fatalf("LoadHistoryUpTo(&2) = %+v, %v", before, err)
+	}
+	current, _, err := conv.LoadHistory(ctx, thread)
+	if err != nil || len(current) != 2 || !reflect.DeepEqual(current[1], m3) {
+		t.Fatalf("LoadHistory = %+v, %v", current, err)
+	}
+	if gotOne, err := conv.LoadLatestCompactionSummaryUpTo(ctx, thread, &one); err != nil || gotOne != nil {
+		t.Fatalf("LoadLatestCompactionSummaryUpTo(&1) = %+v, %v", gotOne, err)
+	}
+	gotTwo, err := conv.LoadLatestCompactionSummaryUpTo(ctx, thread, &two)
+	if err != nil || gotTwo == nil || gotTwo.Summary != "sum-1-2" || gotTwo.UpToOrder != 2 {
+		t.Fatalf("LoadLatestCompactionSummaryUpTo(&2) = %+v, %v", gotTwo, err)
+	}
 }

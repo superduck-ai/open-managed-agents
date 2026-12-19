@@ -18,14 +18,14 @@ func TestHarnessStateMapperBindings(t *testing.T) {
 			statement: harnessStateMapperFindStateStatement, bound: buildHarnessStateMapperFindState(dialect, key),
 			wantID: "HarnessStateMapper.FindState", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: keyNames,
-			wantSQLFragments:  []string{"LEFT JOIN harness_thread_state t", "t.session_uuid = h.session_uuid", "t.thread_uuid = h.thread_uuid", "h.thread_uuid = $2"},
+			wantSQLFragments:  []string{"SELECT h.tail_seq", "LEFT JOIN harness_thread_state t", "t.session_uuid = h.session_uuid", "t.thread_uuid = h.thread_uuid", "h.thread_uuid = $2"},
 		},
 		{
 			statement: harnessStateMapperSaveStateStatement, bound: buildHarnessStateMapperSaveState(dialect, key, state),
 			wantID: "HarnessStateMapper.SaveState", wantKind: yourbatis.StatementInsert,
-			wantArgumentNames:          slices.Concat(keyNames, []string{"state.Version"}, stateNames, []string{"state.ImageOffloads", "state.ToolPrunes", "state.TokenAnchor"}),
+			wantArgumentNames:          slices.Concat(keyNames, []string{"state.Version"}, stateNames, []string{"state.TokenAnchor"}),
 			wantSensitiveArgumentNames: stateNames,
-			wantSQLFragments:           []string{"INSERT INTO harness_thread_state", "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", "metadata, pending_user_choices, image_offloads, tool_prunes, token_anchor", "ON CONFLICT (session_uuid, thread_uuid)"},
+			wantSQLFragments:           []string{"INSERT INTO harness_thread_state", "VALUES ($1, $2, $3, $4, $5, $6)", "metadata, pending_user_choices, token_anchor", "ON CONFLICT (session_uuid, thread_uuid)"},
 		},
 		{
 			statement: harnessStateMapperDeleteStatesStatement, bound: buildHarnessStateMapperDeleteStates(dialect, key.Scope),
@@ -34,10 +34,14 @@ func TestHarnessStateMapperBindings(t *testing.T) {
 			wantSQLFragments:  []string{"DELETE FROM harness_thread_state WHERE session_uuid = $1"},
 		},
 		{
-			statement: harnessConversationMapperUpdateMessageCountStatement, bound: buildHarnessConversationMapperUpdateMessageCount(dialect, key, 7),
-			wantID: "HarnessConversationMapper.UpdateMessageCount", wantKind: yourbatis.StatementUpdate,
-			wantArgumentNames: slices.Concat([]string{"messageCount"}, keyNames),
-			wantSQLFragments:  []string{"UPDATE harness_thread_hierarchy SET message_count = $1", "thread_uuid = $3"},
+			statement: harnessConversationMapperUpdateWatermarksStatement,
+			bound: buildHarnessConversationMapperUpdateWatermarks(dialect, key, harnessWatermarkUpdateParams{
+				TailSeq: 7, CheckpointSeq: 5, CompactedThroughSeq: 4, SetLatestMessageNow: true,
+			}),
+			wantID:            "HarnessConversationMapper.UpdateWatermarks",
+			wantKind:          yourbatis.StatementUpdate,
+			wantArgumentNames: slices.Concat([]string{"params.TailSeq", "params.CheckpointSeq", "params.CompactedThroughSeq", "params.SetLatestMessageNow", "params.LatestMessageAt"}, keyNames),
+			wantSQLFragments:  []string{"UPDATE harness_thread_hierarchy", "SET tail_seq = $1", "checkpoint_seq = $2", "compacted_through_seq = $3", "WHEN $4 THEN NOW()", "ELSE $5"},
 		},
 	} {
 		assertMapperBuilderContract(t, contract)

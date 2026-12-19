@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"unicode/utf8"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -133,72 +132,7 @@ func (p *Pruner) PruneText(text string) (string, bool) {
 }
 
 func PruneTextWithBudget(text string, headChars, tailChars int) (string, bool) {
-	if headChars < 0 || tailChars < 0 || len(text) == 0 {
-		return "", false
-	}
-	headEnd, headCount := headByteOffset(text, headChars)
-	if headCount < headChars {
-		return "", false
-	}
-	tailStart, tailCount := tailByteOffset(text, tailChars)
-	if tailCount < tailChars || headEnd >= tailStart {
-		return "", false
-	}
-	middle := text[headEnd:tailStart]
-	if middle == Marker || !hasMoreRunesThan(middle, utf8.RuneCountInString(Marker)) {
-		return "", false
-	}
-	var b strings.Builder
-	b.Grow(headEnd + len(Marker) + (len(text) - tailStart))
-	b.WriteString(text[:headEnd])
-	b.WriteString(Marker)
-	b.WriteString(text[tailStart:])
-	return b.String(), true
-}
-
-func headByteOffset(text string, maxRunes int) (int, int) {
-	if maxRunes <= 0 {
-		return 0, 0
-	}
-	offset := 0
-	count := 0
-	for offset < len(text) && count < maxRunes {
-		_, size := utf8.DecodeRuneInString(text[offset:])
-		offset += size
-		count++
-	}
-	return offset, count
-}
-
-func tailByteOffset(text string, maxRunes int) (int, int) {
-	if maxRunes <= 0 {
-		return len(text), 0
-	}
-	offset := len(text)
-	count := 0
-	for offset > 0 && count < maxRunes {
-		_, size := utf8.DecodeLastRuneInString(text[:offset])
-		offset -= size
-		count++
-	}
-	return offset, count
-}
-
-func hasMoreRunesThan(text string, limit int) bool {
-	if len(text) <= limit {
-		return false
-	}
-	offset := 0
-	count := 0
-	for offset < len(text) {
-		_, size := utf8.DecodeRuneInString(text[offset:])
-		offset += size
-		count++
-		if count > limit {
-			return true
-		}
-	}
-	return false
+	return harness.PruneTextWithBudget(text, Marker, headChars, tailChars)
 }
 
 func (p *Pruner) PruneBlocks(blocks []harness.UserContentBlock) ([]harness.UserContentBlock, bool) {

@@ -2,8 +2,6 @@ package db
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"strings"
 	"time"
 
@@ -11,40 +9,33 @@ import (
 )
 
 type HarnessThreadWatermark struct {
-	HistoryEpoch        uint64
 	Exists              bool
-	MessageCount        int64
-	StateVersion        uint64
-	LatestSummaryAt     int64
-	LatestSummaryDigest string
+	TailSeq             int64
+	CheckpointSeq       int64
+	CompactedThroughSeq int64
 	LatestMessageAt     *time.Time
 	ServerNow           *time.Time
-}
-
-func HarnessSummaryDigest(summary string) string {
-	sum := sha256.Sum256([]byte(summary))
-	return hex.EncodeToString(sum[:])
 }
 
 func watermarkFromRow(row harnessWatermarkRow) HarnessThreadWatermark {
 	return HarnessThreadWatermark{
 		Exists:              true,
-		HistoryEpoch:        row.HistoryEpoch,
-		MessageCount:        row.MessageCount,
-		StateVersion:        row.StateVersion,
-		LatestSummaryAt:     row.LatestSummarySeq,
-		LatestSummaryDigest: row.LatestSummaryDigest,
+		TailSeq:             row.TailSeq,
+		CheckpointSeq:       row.CheckpointSeq,
+		CompactedThroughSeq: row.CompactedThroughSeq,
 		LatestMessageAt:     row.LatestMessageAt,
 		ServerNow:           row.ServerNow,
 	}
 }
 
-type HarnessSequencedMessage struct {
-	Seq     int64
-	ID      string
-	TimeMs  int64
-	RawData string
-	Message harness.Message
+type HarnessSequencedEntry struct {
+	Seq      int64
+	ID       string
+	Kind     harness.EntryKind
+	TurnUUID string
+	TimeMs   int64
+	RawData  string
+	Entry    harness.SequencedEntry
 }
 
 func HarnessSummaryMessage(summary string) harness.UserMessage {
@@ -59,46 +50,87 @@ func (s *HarnessConversationStore) LoadWatermark(ctx context.Context, threadID h
 	return watermarkFromRow(row), nil
 }
 
-func (s *HarnessConversationStore) LoadSequencedHistoryRange(ctx context.Context, threadID harness.ThreadID, startFrom, upTo *int64) ([]HarnessSequencedMessage, error) {
-	if (startFrom != nil && *startFrom < 0) || (upTo != nil && *upTo < 0) {
+func (s *HarnessConversationStore) LoadSequencedEntriesRange(ctx context.Context, threadID harness.ThreadID, afterSeq, upToSeq *int64) ([]HarnessSequencedEntry, error) {
+	if (afterSeq != nil && *afterSeq < 0) || (upToSeq != nil && *upToSeq < 0) {
 		return nil, harness.ErrInvalidHistoryOrder
 	}
-	rows, err := s.mapper().LoadSequencedMessages(ctx, s.key(threadID), startFrom, upTo)
+	rows, err := s.mapper().LoadEntriesRange(ctx, s.key(threadID), afterSeq, upToSeq)
 	if err != nil {
 		return nil, err
 	}
-	result := make([]HarnessSequencedMessage, 0, len(rows))
+	result := make([]HarnessSequencedEntry, 0, len(rows))
 	for _, row := range rows {
-		msg, err := decodeHarnessMessage(row.MessageData)
+		entry, err := decodeHarnessEntryRow(row)
 		if err != nil {
 			return nil, err
 		}
-		var timeMs int64
-		if !row.CreatedAt.IsZero() {
-			timeMs = row.CreatedAt.UnixMilli()
-		}
-		result = append(result, HarnessSequencedMessage{
-			Seq:     row.MessageSeq,
-			ID:      row.MessageID,
-			TimeMs:  timeMs,
-			RawData: row.MessageData,
-			Message: msg,
+		result = append(result, HarnessSequencedEntry{
+			Seq:      entry.Seq,
+			ID:       entry.ID,
+			Kind:     entry.Kind,
+			TurnUUID: entry.TurnUUID,
+			TimeMs:   entry.TimeMs,
+			RawData:  row.EntryData,
+			Entry:    entry,
 		})
 	}
 	return result, nil
 }
 
 func (s *HarnessConversationStore) LoadHistory(ctx context.Context, threadID harness.ThreadID) ([]harness.Message, *int64, error) {
-	summary, err := s.LoadLatestCompactionSummaryUpTo(ctx, threadID, nil)
+	wm, err := s.LoadWatermark(ctx, threadID)
+	if err != nil || !wm.Exists {
+		return nil, nil, err
+	}
+	var afterSeq *int64
+	if wm.CompactedThroughSeq > 0 {
+		cut := wm.CompactedThroughSeq
+		afterSeq = &cut
+	}
+	var upToSeq *int64
+	if wm.TailSeq > 0 {
+		tail := wm.TailSeq
+		upToSeq = &tail
+	}
+	entries, err := s.LoadSequencedEntriesRange(ctx, threadID, afterSeq, upToSeq)
 	if err != nil {
 		return nil, nil, err
 	}
-	if summary != nil {
-		remaining, err := s.LoadHistoryUpTo(ctx, threadID, &summary.UpToOrder, nil)
-		return append([]harness.Message{harnessSummaryMessage(summary.Summary)}, remaining...), &summary.UpToOrder, err
+	if !isContiguousHarnessEntries(entries, wm.CompactedThroughSeq+1, wm.TailSeq) {
+		return nil, nil, ErrInvalidState
 	}
-	messages, err := s.LoadHistoryUpTo(ctx, threadID, nil, nil)
-	return messages, nil, err
+	rawEntries := make([]harness.SequencedEntry, len(entries))
+	for i, item := range entries {
+		rawEntries[i] = item.Entry
+	}
+	surface, err := harness.FoldSurfaceWithSummaryFormatter(rawEntries, harnessSummaryMessage)
+	if err != nil {
+		return nil, nil, err
+	}
+	if surface.TailSeq != wm.TailSeq || surface.CheckpointSeq != wm.CheckpointSeq || surface.CompactedThroughSeq != wm.CompactedThroughSeq {
+		return nil, nil, ErrInvalidState
+	}
+	if surface.CheckpointSeq > 0 {
+		compacted := surface.CompactedThroughSeq
+		return surface.Messages, &compacted, nil
+	}
+	return surface.Messages, nil, nil
+}
+
+func isContiguousHarnessEntries(entries []HarnessSequencedEntry, startSeq, endSeq int64) bool {
+	if endSeq < startSeq {
+		return len(entries) == 0
+	}
+	wantLen := int(endSeq - startSeq + 1)
+	if len(entries) != wantLen {
+		return false
+	}
+	for i, entry := range entries {
+		if entry.Seq != startSeq+int64(i) {
+			return false
+		}
+	}
+	return true
 }
 
 func harnessSummaryMessage(summary string) harness.UserMessage {

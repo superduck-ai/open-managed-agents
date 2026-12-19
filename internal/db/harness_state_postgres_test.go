@@ -82,13 +82,23 @@ func TestHarnessCompactionCommitClearsTokenAnchorAndPrunesOffloadsAtomicallyPost
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelStart, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.HarnessState(initial.Lease).RecordImageOffloads(ctx, thread, []HarnessImageOffloadTarget{
-		{MessageSeq: 1, ImageIndexes: []int{0}},
+	conv := store.HarnessConversation(initial.Lease)
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{
+		{ID: "pre_msg_1", Message: harness.UserMessage{
+			Text:   "img",
+			Blocks: []harness.UserContentBlock{{Type: "image", FileID: "f1"}},
+		}},
+		{ID: "pre_tool_1", Message: harness.ToolResult{CallID: "call_1", Text: "short"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.HarnessState(initial.Lease).RecordToolPrunes(ctx, thread, []HarnessToolPruneTarget{
-		{MessageSeq: 1, CallID: "call_1", HeadChars: 4096, TailChars: 1024},
+	if err := conv.RecordImageOffloads(ctx, thread, []harness.ImageOffloadTarget{
+		{EntrySeq: 1, ImageIndexes: []int{0}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conv.RecordToolPrunes(ctx, thread, []harness.ToolPruneTarget{
+		{EntrySeq: 2, CallID: "call_1", HeadChars: 4096, TailChars: 1024},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +123,7 @@ func TestHarnessCompactionCommitClearsTokenAnchorAndPrunesOffloadsAtomicallyPost
 		t.Fatal(err)
 	}
 	beforeCompaction, err := store.HarnessState(initial.Lease).GetStepState(ctx, thread)
-	if err != nil || beforeCompaction.TokenAnchor == nil || len(beforeCompaction.ImageOffloads) != 1 || len(beforeCompaction.ToolPrunes) != 1 {
+	if err != nil || beforeCompaction.TokenAnchor == nil {
 		t.Fatalf("before compaction step state = (%+v, %v)", beforeCompaction, err)
 	}
 
@@ -127,8 +137,12 @@ func TestHarnessCompactionCommitClearsTokenAnchorAndPrunesOffloadsAtomicallyPost
 		t.Fatal(err)
 	}
 	afterCompaction, err := store.HarnessState(HarnessTurnLease{Ref: ref}).GetStepState(ctx, thread)
-	if err != nil || afterCompaction.TokenAnchor != nil || len(afterCompaction.ImageOffloads) != 0 || len(afterCompaction.ToolPrunes) != 0 {
-		t.Fatalf("after compaction step state = (%+v, %v), want nil TokenAnchor and empty ImageOffloads/ToolPrunes", afterCompaction, err)
+	if err != nil || afterCompaction.TokenAnchor != nil {
+		t.Fatalf("after compaction step state = (%+v, %v), want nil TokenAnchor", afterCompaction, err)
+	}
+	wm, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadWatermark(ctx, thread)
+	if err != nil || wm.CheckpointSeq == 0 || wm.CompactedThroughSeq == 0 {
+		t.Fatalf("watermark after compaction = (%+v, %v)", wm, err)
 	}
 }
 
@@ -160,28 +174,6 @@ func TestHarnessThreadStateRoundTripPostgres(t *testing.T) {
 	if got, err := reader.GetPendingUserChoices(ctx, thread); err != nil || len(got) != 1 || got[0].ID != choice.ID || !slices.Equal(got[0].Choices, choice.Choices) {
 		t.Fatalf("pending choices = %v, %v", got, err)
 	}
-	if err := stateStore.RecordImageOffloads(ctx, thread, []HarnessImageOffloadTarget{
-		{MessageSeq: 2, ImageIndexes: []int{0}},
-		{MessageSeq: 5, ImageIndexes: []int{1}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := stateStore.RecordImageOffloads(ctx, thread, []HarnessImageOffloadTarget{
-		{MessageSeq: 2, ImageIndexes: []int{0, 2}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	gotOffloads, err := reader.GetImageOffloads(ctx, thread)
-	if err != nil || len(gotOffloads) != 2 || gotOffloads[0].MessageSeq != 2 || !slices.Equal(gotOffloads[0].ImageIndexes, []int{0, 2}) || gotOffloads[1].MessageSeq != 5 || !slices.Equal(gotOffloads[1].ImageIndexes, []int{1}) {
-		t.Fatalf("image offloads = %+v, %v", gotOffloads, err)
-	}
-	if err := stateStore.PruneImageOffloadsUpTo(ctx, thread, 2); err != nil {
-		t.Fatal(err)
-	}
-	prunedOffloads, err := reader.GetImageOffloads(ctx, thread)
-	if err != nil || len(prunedOffloads) != 1 || prunedOffloads[0].MessageSeq != 5 {
-		t.Fatalf("pruned image offloads = %+v, %v", prunedOffloads, err)
-	}
 	wantAnchor := &HarnessTokenAnchor{
 		EnvelopeDigest:      "digest-1",
 		HasUsage:            true,
@@ -199,27 +191,8 @@ func TestHarnessThreadStateRoundTripPostgres(t *testing.T) {
 	if err != nil || gotAnchor == nil || *gotAnchor != *wantAnchor {
 		t.Fatalf("token anchor = %+v, want %+v, err=%v", gotAnchor, wantAnchor, err)
 	}
-	if err := stateStore.RecordToolPrunes(ctx, thread, []HarnessToolPruneTarget{
-		{MessageSeq: 2, CallID: "call_2", HeadChars: 4096, TailChars: 1024},
-		{MessageSeq: 5, CallID: "call_5", HeadChars: 2048, TailChars: 512},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := stateStore.RecordToolPrunes(ctx, thread, []HarnessToolPruneTarget{
-		{MessageSeq: 2, CallID: "call_2", HeadChars: 1024, TailChars: 256},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := stateStore.ApplyCompactionProjections(ctx, thread, []HarnessToolPruneTarget{
-		{MessageSeq: 6, CallID: "call_6", HeadChars: 4096, TailChars: 1024},
-	}, 2); err != nil {
-		t.Fatal(err)
-	}
 	stepState, err := reader.GetStepState(ctx, thread)
-	if err != nil || len(stepState.ImageOffloads) != 1 || stepState.ImageOffloads[0].MessageSeq != 5 ||
-		len(stepState.ToolPrunes) != 2 || stepState.ToolPrunes[0].MessageSeq != 5 || stepState.ToolPrunes[0].HeadChars != 2048 ||
-		stepState.ToolPrunes[1].MessageSeq != 6 || stepState.ToolPrunes[1].CallID != "call_6" ||
-		stepState.TokenAnchor == nil || *stepState.TokenAnchor != *wantAnchor {
+	if err != nil || stepState.TokenAnchor == nil || *stepState.TokenAnchor != *wantAnchor {
 		t.Fatalf("step state = %+v, err=%v", stepState, err)
 	}
 	if err := stateStore.SetTokenAnchor(ctx, thread, nil); err != nil {

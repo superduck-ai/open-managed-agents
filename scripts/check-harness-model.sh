@@ -7,7 +7,7 @@ quint() {
 cd specs/cloud-harness
 routing=(stickyDispatch resumeQuota resumeFairness affinityMigration leaseSweep wakeScan dispatchRecovery workerFairness deliveryRecovery rollingDuration leaseTiming poolRenewal claimLock confirmedExit workerSupervisor idleDispatch historyCache)
 legacy=(shardOutbox shardOwnership)
-models=(harness toolWake outbox sandbox turnQueue queueCancel toolExecution cancellation subagent subagentWake approval approvalExecution budgetHarness budget requestCrash softBudget compactionQueue compaction commitUnknown renewal metering ledger replayWait usageRollup pendingCosts settlementLock tokenQueue recoveryQueue recoveryScan recoveryChurn recoveryBatch recoveryIsolation recoveryWorkers recoveryScheduler "${routing[@]}" "${legacy[@]}")
+models=(harness toolWake outbox sandbox turnQueue queueCancel toolExecution cancellation subagent subagentWake approval approvalExecution budgetHarness budget requestCrash softBudget compactionQueue compaction tieredTranscript commitUnknown renewal metering ledger replayWait usageRollup pendingCosts settlementLock tokenQueue recoveryQueue recoveryScan recoveryChurn recoveryBatch recoveryIsolation recoveryWorkers recoveryScheduler "${routing[@]}" "${legacy[@]}")
 case "${2:-all}" in
   all) ;;
   routing) models=("${routing[@]}") ;;

@@ -22,6 +22,7 @@ const (
 	sandboxSweepID            = "sandbox_lifecycle_sweep"
 	sandboxSweepCron          = "* * * * *"
 	sandboxSweepTimezone      = "UTC"
+	sandboxSweepMaxAttempts   = 1
 	removalReclaimConcurrency = 4
 	removalReclaimTimeout     = 30 * time.Second
 	removalRetryTimeout       = 5 * time.Second
@@ -67,12 +68,13 @@ func (l *SandboxLifecycle) Configure(ctx context.Context, client *river.Client[*
 	if err != nil && !errors.Is(err, river.ErrNotFound) {
 		return err
 	}
-	if err == nil && riverjobs.MatchesActiveCron(existing, sandboxSweepArgs{}.Kind(), SandboxLifecycleQueue, sandboxSweepCron, sandboxSweepTimezone) {
+	if err == nil && existing.MaxAttempts == sandboxSweepMaxAttempts && riverjobs.MatchesActiveCron(existing, sandboxSweepArgs{}.Kind(), SandboxLifecycleQueue, sandboxSweepCron, sandboxSweepTimezone) {
 		return nil
 	}
 	_, err = client.DurablePeriodicJobUpsert(ctx, &river.DurablePeriodicJobUpsertOpts{
 		ID: sandboxSweepID, Kind: sandboxSweepArgs{}.Kind(), Queue: SandboxLifecycleQueue,
-		Schedule: &river.DurablePeriodicJobSchedule{CronExpression: sandboxSweepCron, CronTimezone: sandboxSweepTimezone},
+		MaxAttempts: sandboxSweepMaxAttempts,
+		Schedule:    &river.DurablePeriodicJobSchedule{CronExpression: sandboxSweepCron, CronTimezone: sandboxSweepTimezone},
 	})
 	return err
 }

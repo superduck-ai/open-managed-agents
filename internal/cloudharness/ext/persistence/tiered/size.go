@@ -14,6 +14,30 @@ const (
 	unknownMessageOverhead    int64 = 48
 )
 
+func estimateSequencedEntryBytes(entry harness.SequencedEntry) int64 {
+	switch entry.Kind {
+	case harness.EntryKindMessage, "":
+		return estimateMessageBytes(entry.Message)
+	case harness.EntryKindCompactionCheckpoint:
+		if entry.Checkpoint != nil {
+			return int64(len(entry.Checkpoint.Summary)+len(entry.Checkpoint.CompactionID)) + 64
+		}
+	case harness.EntryKindTurnDiscarded:
+		if entry.TurnDiscarded != nil {
+			return int64(len(entry.TurnDiscarded.TurnUUID)) + 32
+		}
+	case harness.EntryKindImageOffload:
+		if entry.ImageOffload != nil {
+			return int64(len(entry.ImageOffload.Targets)) * 48
+		}
+	case harness.EntryKindToolPrune:
+		if entry.ToolPrune != nil {
+			return int64(len(entry.ToolPrune.Targets)) * 64
+		}
+	}
+	return 0
+}
+
 func estimateMessageBytes(msg harness.Message) int64 {
 	switch value := msg.(type) {
 	case harness.UserMessage:

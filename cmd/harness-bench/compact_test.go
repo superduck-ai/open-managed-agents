@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
-	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func TestCompactProof(t *testing.T) {
@@ -16,7 +15,7 @@ func TestCompactProof(t *testing.T) {
 	now := time.Now()
 	s.ConvergedAt = &now
 	for _, p := range s.Tasks {
-		proof := compactProof{Prefix: 16, Through: 16, Requests: 1, Saves: 1, Resumed: 2, Events: []int{1, 1}, WriteUUID: "write", Digest: db.HarnessSummaryDigest(compaction.FrameSummary(p.checkpoint()))}
+		proof := compactProof{Prefix: 16, Through: 16, Requests: 1, Saves: 1, Resumed: 2, Events: []int{1, 1}, WriteUUID: "write", Digest: summarySHA256(compaction.FrameSummary(p.checkpoint()))}
 		switch p.Fault {
 		case compactReply:
 			proof.ReplyLost = true

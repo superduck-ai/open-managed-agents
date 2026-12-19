@@ -3,6 +3,7 @@ package tiered_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,67 +17,96 @@ import (
 )
 
 type fakeRemoteSource struct {
-	exists      bool
-	messages    []persistence.SequencedMessage
-	summary     *harness.CompactionSummary
-	rangeErr    error
-	rangeCalls  int
-	hasIDCalls  int
-	returnGapOn int
+	exists              bool
+	entries             []persistence.SequencedEntry
+	checkpointSeq       int64
+	compactedThroughSeq int64
+	rangeErr            error
+	rangeCalls          int
+	watermarkCalls      int
+	hasIDCalls          int
+	returnGapOn         int
 }
 
 func (f *fakeRemoteSource) appendMsg(id string, msg harness.Message) {
 	f.exists = true
 	codec := persistence.JSONMessageCodec{}
 	raw, _ := codec.EncodeMessage(msg)
-	seq := int64(len(f.messages) + 1)
-	f.messages = append(f.messages, persistence.SequencedMessage{
+	seq := int64(len(f.entries) + 1)
+	timeMs := 1734000000000 + seq*1000
+	f.entries = append(f.entries, persistence.SequencedEntry{
 		Seq:     seq,
 		ID:      id,
-		TimeMs:  1734000000000 + seq*1000,
+		Kind:    harness.EntryKindMessage,
+		TimeMs:  timeMs,
 		RawData: raw,
-		Message: msg,
+		Entry: harness.SequencedEntry{
+			Seq:     seq,
+			ID:      id,
+			Kind:    harness.EntryKindMessage,
+			TimeMs:  timeMs,
+			Message: msg,
+		},
 	})
 }
 
+func (f *fakeRemoteSource) appendCheckpoint(throughSeq int64, summary string) int64 {
+	f.exists = true
+	seq := int64(len(f.entries) + 1)
+	timeMs := 1734000000000 + seq*1000
+	cp := &harness.CompactionCheckpointPayload{
+		CompactedThroughSeq: throughSeq,
+		Summary:             summary,
+	}
+	entry := harness.SequencedEntry{
+		Seq:        seq,
+		ID:         fmt.Sprintf("cp-%d", seq),
+		Kind:       harness.EntryKindCompactionCheckpoint,
+		TimeMs:     timeMs,
+		Checkpoint: cp,
+	}
+	raw, _ := persistence.EncodeEntryPayload(persistence.JSONMessageCodec{}, entry)
+	f.entries = append(f.entries, persistence.SequencedEntry{
+		Seq:     seq,
+		ID:      entry.ID,
+		Kind:    harness.EntryKindCompactionCheckpoint,
+		TimeMs:  timeMs,
+		RawData: raw,
+		Entry:   entry,
+	})
+	f.checkpointSeq = seq
+	f.compactedThroughSeq = throughSeq
+	return seq
+}
+
 func (f *fakeRemoteSource) watermark() persistence.Watermark {
-	wm := persistence.Watermark{
-		Exists:       f.exists,
-		MessageCount: int64(len(f.messages)),
+	return persistence.Watermark{
+		Exists:              f.exists,
+		TailSeq:             int64(len(f.entries)),
+		CheckpointSeq:       f.checkpointSeq,
+		CompactedThroughSeq: f.compactedThroughSeq,
 	}
-	if f.summary != nil && f.summary.UpToOrder > 0 {
-		wm.LatestSummaryAt = f.summary.UpToOrder
-		wm.LatestSummaryDigest = persistence.SummaryDigest(f.summary.Summary)
-	}
-	return wm
 }
 
 func (f *fakeRemoteSource) LoadWatermark(_ context.Context, _ harness.ThreadID) (persistence.Watermark, error) {
+	f.watermarkCalls++
 	return f.watermark(), nil
 }
 
-func (f *fakeRemoteSource) LoadLatestCompactionSummaryUpTo(_ context.Context, _ harness.ThreadID, _ *int64) (*harness.CompactionSummary, error) {
-	if f.summary == nil {
-		return nil, nil
-	}
-	cp := *f.summary
-	return &cp, nil
-}
-
-func (f *fakeRemoteSource) LoadSequencedHistoryRange(_ context.Context, _ harness.ThreadID, startFrom, upTo *int64) ([]persistence.SequencedMessage, error) {
+func (f *fakeRemoteSource) LoadSequencedEntriesRange(_ context.Context, _ harness.ThreadID, afterSeq, upToSeq *int64) ([]persistence.SequencedEntry, error) {
 	f.rangeCalls++
 	if f.rangeErr != nil {
 		return nil, f.rangeErr
 	}
-	var out []persistence.SequencedMessage
-	for _, msg := range f.messages {
-		if startFrom != nil && msg.Seq <= *startFrom {
+	var out []persistence.SequencedEntry
+	for _, item := range f.entries {
+		if afterSeq != nil && item.Seq <= *afterSeq {
 			continue
 		}
-		if upTo != nil && msg.Seq > *upTo {
+		if upToSeq != nil && item.Seq > *upToSeq {
 			continue
 		}
-		out = append(out, msg)
+		out = append(out, item)
 	}
 	if f.returnGapOn > 0 && f.rangeCalls == f.returnGapOn && len(out) > 0 {
 		out[0].Seq += 10
@@ -86,15 +116,15 @@ func (f *fakeRemoteSource) LoadSequencedHistoryRange(_ context.Context, _ harnes
 
 func (f *fakeRemoteSource) HasMessageID(_ context.Context, _ harness.ThreadID, id string) (bool, error) {
 	f.hasIDCalls++
-	for _, msg := range f.messages {
-		if msg.ID == id {
+	for _, item := range f.entries {
+		if item.Kind == harness.EntryKindMessage && item.ID == id {
 			return true, nil
 		}
 	}
 	return false, nil
 }
 
-func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndRollback(t *testing.T) {
+func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndStaleHint(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	disk, err := jsonl.New(jsonl.Options{Root: root})
@@ -115,7 +145,7 @@ func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndRollback(t *testing.T) 
 	if err := os.MkdirAll(filepath.Dir(futurePath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	futureContent, err := jsonl.CompressZstdFrame([]byte(`{"v":99,"session_uuid":"s1","thread_uuid":"t-future","summary_seq":0}` + "\n"))
+	futureContent, err := jsonl.CompressZstdFrame([]byte(`{"v":99,"session_uuid":"s1","thread_uuid":"t-future","checkpoint_seq":0,"compacted_through_seq":0}` + "\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,14 +174,16 @@ func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndRollback(t *testing.T) 
 		t.Fatalf("gapped delta self-heal = (%+v, %v)", rebuilt, err)
 	}
 
-	gapped.messages = gapped.messages[:1]
-	rolledBack, err := cache.Load(ctx, gapped, "s1", "t-gap", gapped.watermark())
-	if err != nil || len(rolledBack.Messages) != 1 {
-		t.Fatalf("rollback self-heal = (%+v, %v)", rolledBack, err)
+	staleHint := persistence.Watermark{Exists: true, TailSeq: 1}
+	gapped.watermarkCalls = 0
+	gapped.rangeCalls = 0
+	refreshed, err := cache.Load(ctx, gapped, "s1", "t-gap", staleHint)
+	if err != nil || len(refreshed.Messages) != 2 || gapped.watermarkCalls != 1 || gapped.rangeCalls != 0 {
+		t.Fatalf("stale hint re-verify = (len=%d, wmCalls=%d, rangeCalls=%d, err=%v)", len(refreshed.Messages), gapped.watermarkCalls, gapped.rangeCalls, err)
 	}
 }
 
-func TestTieredCacheExactHitDeltaCompactionAndL2Hydration(t *testing.T) {
+func TestTieredCacheExactHitDeltaPartialCompactionAndL2Hydration(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	disk, err := jsonl.New(jsonl.Options{Root: root})
@@ -199,46 +231,114 @@ func TestTieredCacheExactHitDeltaCompactionAndL2Hydration(t *testing.T) {
 		t.Fatalf("L2 hydration after restart = (rangeCalls=%d, len=%d, times=%v, err=%v)", remote.rangeCalls, len(hydrated.Messages), hydrated.MessageTimesMs, err)
 	}
 
-	remote.summary = &harness.CompactionSummary{UpToOrder: 2, Summary: "summary-v1"}
+	cp1 := remote.appendCheckpoint(2, "summary-v1")
 	compacted, err := restarted.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || len(compacted.Messages) != 2 || !reflect.DeepEqual(compacted.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(compacted.MessageTimesMs, []int64{0, 1734000003000}) || !reflect.DeepEqual(compacted.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v1")) {
-		t.Fatalf("compaction sync = (%+v, seqs=%v, times=%v, err=%v)", compacted.Messages, compacted.MessageSeqs, compacted.MessageTimesMs, err)
+	if err != nil || len(compacted.Messages) != 2 || compacted.CheckpointSeq != cp1 || !reflect.DeepEqual(compacted.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(compacted.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v1")) {
+		t.Fatalf("partial compaction sync = (%+v, cp=%d, seqs=%v, err=%v)", compacted.Messages, compacted.CheckpointSeq, compacted.MessageSeqs, err)
 	}
 
-	remote.summary = &harness.CompactionSummary{UpToOrder: 2, Summary: "summary-v2"}
+	cp2 := remote.appendCheckpoint(2, "summary-v2")
 	revised, err := restarted.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || !reflect.DeepEqual(revised.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v2")) {
-		t.Fatalf("same-seq summary digest refresh = (%+v, %v)", revised.Messages, err)
+	if err != nil || len(revised.Messages) != 2 || revised.CheckpointSeq != cp2 || !reflect.DeepEqual(revised.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(revised.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v2")) {
+		t.Fatalf("same-cut summary revision = (%+v, cp=%d, seqs=%v, err=%v)", revised.Messages, revised.CheckpointSeq, revised.MessageSeqs, err)
 	}
 }
 
-func TestRestartAfterHistoryRewrite(t *testing.T) {
-	root := t.TempDir()
-	openCache := func() *tiered.Cache {
-		disk, err := jsonl.New(jsonl.Options{Root: root})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return tiered.New(tiered.Options{Local: disk})
-	}
-	first := openCache()
-	old := &fakeRemoteSource{}
-	old.appendMsg("old", harness.UserMessage{Text: "old"})
-	if _, err := first.Load(t.Context(), old, "s", "s", old.watermark()); err != nil {
-		t.Fatal(err)
-	}
-	if err := first.Close(); err != nil {
-		t.Fatal(err)
-	}
+func TestColdBuildRejectsMissingMiddleEntry(t *testing.T) {
+	ctx := t.Context()
+	cache := tiered.New(tiered.Options{})
+	defer func() { _ = cache.Close() }()
+
 	remote := &fakeRemoteSource{}
-	remote.appendMsg("new", harness.UserMessage{Text: "new"})
+	remote.appendMsg("m1", harness.UserMessage{Text: "u1"})
+	remote.appendMsg("m2", harness.AssistantMessage{Text: "a1"})
+	remote.appendMsg("m3", harness.UserMessage{Text: "u2"})
 	wm := remote.watermark()
-	wm.HistoryEpoch = 1
-	restarted := openCache()
-	defer func() { _ = restarted.Close() }()
-	got, err := restarted.Load(t.Context(), remote, "s", "s", wm)
-	if err != nil || len(got.Messages) != 1 || !reflect.DeepEqual(got.Messages[0], harness.UserMessage{Text: "new"}) || remote.rangeCalls != 1 {
-		t.Fatalf("replaced history %+v, reads %d, err %v", got.Messages, remote.rangeCalls, err)
+	remote.entries = []persistence.SequencedEntry{remote.entries[0], remote.entries[2]}
+
+	if _, err := cache.Load(ctx, remote, "s1", "missing-mid", wm); !errors.Is(err, persistence.ErrIncompleteHistory) {
+		t.Fatalf("err = %v, want ErrIncompleteHistory", err)
+	}
+}
+
+func TestColdBuildRejectsMissingCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	cache := tiered.New(tiered.Options{})
+	defer func() { _ = cache.Close() }()
+
+	remote := &fakeRemoteSource{}
+	remote.appendMsg("m1", harness.UserMessage{Text: "u1"})
+	remote.appendMsg("m2", harness.AssistantMessage{Text: "a1"})
+	remote.appendMsg("m3", harness.UserMessage{Text: "u2"})
+	wm := remote.watermark()
+	wm.CheckpointSeq = 3
+	wm.CompactedThroughSeq = 1
+
+	if _, err := cache.Load(ctx, remote, "s1", "missing-cp", wm); !errors.Is(err, persistence.ErrIncompleteHistory) {
+		t.Fatalf("err = %v, want ErrIncompleteHistory", err)
+	}
+}
+
+func TestExactHitReusesCachedSurface(t *testing.T) {
+	ctx := t.Context()
+	cache := tiered.New(tiered.Options{})
+	defer func() { _ = cache.Close() }()
+
+	remote := &fakeRemoteSource{}
+	for i := range 20 {
+		remote.appendMsg(fmt.Sprintf("m-%d", i), harness.UserMessage{Text: fmt.Sprintf("msg-%d", i)})
+	}
+	wm := remote.watermark()
+	first, err := cache.Load(ctx, remote, "s1", "exact-reuse", wm)
+	if err != nil || len(first.Messages) != 20 {
+		t.Fatalf("initial load = (%d, %v)", len(first.Messages), err)
+	}
+	first.Messages[0] = harness.UserMessage{Text: "caller-mutated"}
+	second, err := cache.Load(ctx, remote, "s1", "exact-reuse", wm)
+	if err != nil || len(second.Messages) != 20 {
+		t.Fatalf("second load = (%d, %v)", len(second.Messages), err)
+	}
+	if !reflect.DeepEqual(second.Messages[0], harness.UserMessage{Text: "msg-0"}) {
+		t.Fatalf("caller mutation leaked into cached surface: %#v", second.Messages[0])
+	}
+	allocs := testing.AllocsPerRun(20, func() {
+		_, loadErr := cache.Load(ctx, remote, "s1", "exact-reuse", wm)
+		if loadErr != nil {
+			t.Fatal(loadErr)
+		}
+	})
+	if allocs > 25 {
+		t.Fatalf("exact hit allocations = %v, want <= 25", allocs)
+	}
+}
+
+func TestExactHitAfterSyncCommittedAccountsRebuiltSurface(t *testing.T) {
+	ctx := t.Context()
+	cache := tiered.New(tiered.Options{})
+	defer func() { _ = cache.Close() }()
+
+	remote := &fakeRemoteSource{}
+	for i := range 10 {
+		remote.appendMsg(fmt.Sprintf("m-%d", i), harness.UserMessage{Text: fmt.Sprintf("msg-%d", i)})
+	}
+	if _, err := cache.Load(ctx, remote, "s1", "sync-reaccount", remote.watermark()); err != nil {
+		t.Fatal(err)
+	}
+	remote.appendMsg("m-10", harness.UserMessage{Text: "msg-10-after-sync-committed-with-extra-text"})
+	cache.SyncCommitted(ctx, remote, "s1", "sync-reaccount", 10)
+	afterSyncBytes := cache.Stats().MemoryBytes
+	if _, err := cache.Load(ctx, remote, "s1", "sync-reaccount", remote.watermark()); err != nil {
+		t.Fatal(err)
+	}
+	afterExactBytes := cache.Stats().MemoryBytes
+	if afterExactBytes <= afterSyncBytes {
+		t.Fatalf("MemoryBytes after rebuilding surface on exact hit = %d, want > afterSyncBytes %d", afterExactBytes, afterSyncBytes)
+	}
+	if _, err := cache.Load(ctx, remote, "s1", "sync-reaccount", remote.watermark()); err != nil {
+		t.Fatal(err)
+	}
+	if secondExactBytes := cache.Stats().MemoryBytes; secondExactBytes != afterExactBytes {
+		t.Fatalf("second exact hit changed MemoryBytes from %d to %d", afterExactBytes, secondExactBytes)
 	}
 }
 
@@ -301,7 +401,7 @@ func TestTieredCacheMemoryMaxEntriesAndL2RewriteWithoutRawData(t *testing.T) {
 		{ID: "m2", Message: harness.AssistantMessage{Text: "appended-after-strip"}},
 	})
 	reloaded, err := disk.Load("s-t2", "t2")
-	if err != nil || len(reloaded.Messages) != 2 {
+	if err != nil || len(reloaded.Entries) != 2 {
 		t.Fatalf("expected AppendCommitted to rewrite full entry without RawData: err=%v entry=%+v", err, reloaded)
 	}
 
@@ -310,7 +410,7 @@ func TestTieredCacheMemoryMaxEntriesAndL2RewriteWithoutRawData(t *testing.T) {
 	disk.Delete("t2")
 	cache.SyncCommitted(ctx, r2, "s-t2", "t2", 2)
 	reloadedAfterSync, err := disk.Load("s-t2", "t2")
-	if err != nil || len(reloadedAfterSync.Messages) != 3 {
+	if err != nil || len(reloadedAfterSync.Entries) != 3 {
 		t.Fatalf("expected SyncCommitted to rewrite full entry without RawData: err=%v entry=%+v", err, reloadedAfterSync)
 	}
 }

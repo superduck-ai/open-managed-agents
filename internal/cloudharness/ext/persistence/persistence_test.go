@@ -23,10 +23,10 @@ func TestPersistenceCodecAndContiguityRejectInvalidInputs(t *testing.T) {
 		t.Fatal("expected malformed JSON to fail")
 	}
 
-	if persistence.IsContiguousRange([]persistence.SequencedMessage{{Seq: 1}, {Seq: 3}}, 1, 3) {
+	if persistence.IsContiguousRange([]persistence.SequencedEntry{{Seq: 1}, {Seq: 3}}, 1, 3) {
 		t.Fatal("gapped range must not be contiguous")
 	}
-	if persistence.IsContiguousRange([]persistence.SequencedMessage{{Seq: 2}}, 1, 1) {
+	if persistence.IsContiguousRange([]persistence.SequencedEntry{{Seq: 2}}, 1, 1) {
 		t.Fatal("wrong starting seq must not be contiguous")
 	}
 
@@ -124,14 +124,11 @@ func TestPersistenceCodecRoundTripsAllMessageTypes(t *testing.T) {
 		t.Fatalf("legacy single call decode = %#v", legacyAssistant)
 	}
 
-	if !persistence.IsContiguousRange([]persistence.SequencedMessage{{Seq: 2}, {Seq: 3}}, 2, 3) {
+	if !persistence.IsContiguousRange([]persistence.SequencedEntry{{Seq: 2}, {Seq: 3}}, 2, 3) {
 		t.Fatal("expected [2,3] to be contiguous")
 	}
 	if !persistence.IsContiguousRange(nil, 5, 4) {
 		t.Fatal("expected empty range for wantLast < wantFirst to be contiguous")
-	}
-	if d := persistence.SummaryDigest("hello"); len(d) != 64 {
-		t.Fatalf("digest len = %d, want 64", len(d))
 	}
 
 	rawHeader, err := codec.EncodeMessage(harness.RequestHeader{

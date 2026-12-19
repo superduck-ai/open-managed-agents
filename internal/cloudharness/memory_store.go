@@ -8,12 +8,11 @@ type MemoryStore struct {
 }
 
 type memoryThread struct {
-	messages   []MessageWithID
+	entries    []SequencedEntry
 	exists     bool
 	parent     *ThreadParentInfo
 	closed     bool
 	compaction bool
-	summaries  []CompactionSummary
 	values     memoryState
 }
 

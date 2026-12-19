@@ -112,60 +112,51 @@ func (m *countingMemoryObjectStore) opens(key string) int {
 
 type memoryOffloadStateStore struct {
 	mu      sync.Mutex
-	offload map[cloudharness.ThreadID][]db.HarnessImageOffloadTarget
+	offload map[cloudharness.ThreadID][]cloudharness.ImageOffloadTarget
 }
 
-func (m *memoryOffloadStateStore) GetImageOffloads(_ context.Context, threadID cloudharness.ThreadID) ([]db.HarnessImageOffloadTarget, error) {
+func (m *memoryOffloadStateStore) GetImageOffloads(_ context.Context, threadID cloudharness.ThreadID) ([]cloudharness.ImageOffloadTarget, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	items := m.offload[threadID]
-	out := make([]db.HarnessImageOffloadTarget, len(items))
+	out := make([]cloudharness.ImageOffloadTarget, len(items))
 	for i, item := range items {
-		out[i] = db.HarnessImageOffloadTarget{
-			MessageSeq:   item.MessageSeq,
+		out[i] = cloudharness.ImageOffloadTarget{
+			EntrySeq:     item.EntrySeq,
 			ImageIndexes: slices.Clone(item.ImageIndexes),
 		}
 	}
 	return out, nil
 }
 
-func (m *memoryOffloadStateStore) RecordImageOffloads(_ context.Context, threadID cloudharness.ThreadID, targets []db.HarnessImageOffloadTarget) error {
+func (m *memoryOffloadStateStore) RecordImageOffloads(_ context.Context, threadID cloudharness.ThreadID, targets []cloudharness.ImageOffloadTarget) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.offload == nil {
-		m.offload = make(map[cloudharness.ThreadID][]db.HarnessImageOffloadTarget)
+		m.offload = make(map[cloudharness.ThreadID][]cloudharness.ImageOffloadTarget)
 	}
 	bySeq := make(map[int64][]int)
 	for _, existing := range m.offload[threadID] {
-		bySeq[existing.MessageSeq] = append(bySeq[existing.MessageSeq], existing.ImageIndexes...)
+		bySeq[existing.EntrySeq] = append(bySeq[existing.EntrySeq], existing.ImageIndexes...)
 	}
 	for _, added := range targets {
-		bySeq[added.MessageSeq] = append(bySeq[added.MessageSeq], added.ImageIndexes...)
+		bySeq[added.EntrySeq] = append(bySeq[added.EntrySeq], added.ImageIndexes...)
 	}
 	seqs := make([]int64, 0, len(bySeq))
 	for seq := range bySeq {
 		seqs = append(seqs, seq)
 	}
 	slices.Sort(seqs)
-	merged := make([]db.HarnessImageOffloadTarget, 0, len(seqs))
+	merged := make([]cloudharness.ImageOffloadTarget, 0, len(seqs))
 	for _, seq := range seqs {
 		idxs := bySeq[seq]
 		slices.Sort(idxs)
-		merged = append(merged, db.HarnessImageOffloadTarget{
-			MessageSeq:   seq,
+		merged = append(merged, cloudharness.ImageOffloadTarget{
+			EntrySeq:     seq,
 			ImageIndexes: slices.Compact(idxs),
 		})
 	}
 	m.offload[threadID] = merged
-	return nil
-}
-
-func (m *memoryOffloadStateStore) PruneImageOffloadsUpTo(_ context.Context, threadID cloudharness.ThreadID, upToSeq int64) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.offload[threadID] = slices.DeleteFunc(m.offload[threadID], func(item db.HarnessImageOffloadTarget) bool {
-		return item.MessageSeq <= upToSeq
-	})
 	return nil
 }
 
@@ -325,38 +316,50 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 	}
 
 	persisted, err := offloadStore.GetImageOffloads(t.Context(), "t-s3")
-	if err != nil || len(persisted) != 2 || persisted[0].MessageSeq != 10 || persisted[1].MessageSeq != 12 {
+	if err != nil || len(persisted) != 2 || persisted[0].EntrySeq != 10 || persisted[1].EntrySeq != 12 {
 		t.Fatalf("persisted offloads = %+v, err=%v, want seqs [10, 12]", persisted, err)
 	}
 
-	worker2, _ := newDirectTestWorker(server.URL)
-	worker2.imageStore = attStore
-	worker2.fileImageCache = attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes)
 	shiftedHistory := append([]cloudharness.Message{cloudharness.UserMessage{Text: "shifted prefix"}}, history...)
 	shiftedSeqs := append([]int64{9}, loadedSeqs...)
-	worker2.hydrateImageOffloads(t.Context(), offloadStore, "t-s3", nil, shiftedSeqs)
-
-	pipeline2, err := worker2.stepPipeline()
+	entries := make([]cloudharness.SequencedEntry, 0, len(shiftedHistory)+1)
+	for i, msg := range shiftedHistory {
+		entries = append(entries, cloudharness.SequencedEntry{
+			Seq:     shiftedSeqs[i],
+			Kind:    cloudharness.EntryKindMessage,
+			Message: msg,
+		})
+	}
+	entries = append(entries, cloudharness.SequencedEntry{
+		Seq:          15,
+		Kind:         cloudharness.EntryKindImageOffload,
+		ImageOffload: &cloudharness.ImageOffloadPayload{Targets: persisted},
+	})
+	folded, err := cloudharness.FoldSurface(entries)
 	if err != nil {
 		t.Fatal(err)
 	}
-	projected, err := pipeline2.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: "t-s3", ModelID: cfg.id}, shiftedHistory)
-	if err != nil {
-		t.Fatal(err)
+	if !folded.Messages[1].(cloudharness.UserMessage).Blocks[1].Offloaded || !folded.Messages[3].(cloudharness.ToolResult).Media[0].Offloaded {
+		t.Fatalf("FoldSurface did not replay seq-keyed offloads onto shifted indexes: %+v / %+v", folded.Messages[1], folded.Messages[3])
 	}
-	if !projected[1].(cloudharness.UserMessage).Blocks[1].Offloaded || !projected[3].(cloudharness.ToolResult).Media[0].Offloaded {
-		t.Fatalf("failover worker2 did not replay seq-keyed offloads onto shifted indexes: %+v / %+v", projected[1], projected[3])
-	}
-	if projected[5].(cloudharness.ToolResult).Media[0].Offloaded {
+	if folded.Messages[5].(cloudharness.ToolResult).Media[0].Offloaded {
 		t.Fatalf("retained image at seq 14 should remain non-offloaded")
 	}
 
-	if err := offloadStore.PruneImageOffloadsUpTo(t.Context(), "t-s3", 10); err != nil {
+	entries = append(entries, cloudharness.SequencedEntry{
+		Seq:  16,
+		Kind: cloudharness.EntryKindCompactionCheckpoint,
+		Checkpoint: &cloudharness.CompactionCheckpointPayload{
+			CompactedThroughSeq: 10,
+			Summary:             "compacted up to 10",
+		},
+	})
+	afterCompaction, err := cloudharness.FoldSurface(entries)
+	if err != nil {
 		t.Fatal(err)
 	}
-	remaining, err := offloadStore.GetImageOffloads(t.Context(), "t-s3")
-	if err != nil || len(remaining) != 1 || remaining[0].MessageSeq != 12 {
-		t.Fatalf("after prune upTo=10, remaining = %+v, want seq 12 only", remaining)
+	if len(afterCompaction.ImageOffloads) != 1 || afterCompaction.ImageOffloads[0].EntrySeq != 12 {
+		t.Fatalf("after compaction upTo=10, remaining offloads = %+v, want seq 12 only", afterCompaction.ImageOffloads)
 	}
 }
 

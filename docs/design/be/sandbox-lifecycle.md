@@ -152,8 +152,8 @@ environments 注册；启动组装一次性注册全部 worker 和队列。Deplo
 
 当前使用 `superduck-ai/river v0.46.0-oma-v0.0.1` fork 的 DurablePeriodicJob：
 
-- 固定 schedule ID / kind 为 `sandbox_lifecycle_sweep`，UTC 五字段 cron `* * * * *`。
-- 配置一致时启动不重新 upsert，保留数据库 next_run_at；River migrator 管理 river_periodic_job。
+- 固定 schedule ID / kind 为 `sandbox_lifecycle_sweep`，UTC 五字段 cron `* * * * *`，`MaxAttempts = 1`（失败不重试积压，等待下一分钟 cron 调度）。
+- 配置（含 `MaxAttempts`）一致时启动不重新 upsert，保留数据库 next_run_at；River migrator 管理 river_periodic_job。
 - 一个 sweep 按 UUID 游标分批读取，每批 100 条，避免 OFFSET 漂移和固定第一页阻塞后续记录。
 - 仅注册 `sandbox_lifecycle_sweep` 和 `sandbox_reclaim`，使用 sandbox_lifecycle 队列，当前并发 4。
 - 任务参数只携带稳定 UUID 和租户 scope，不持久化 token、路径、消息 body 或 Provider 返回内容。
@@ -245,7 +245,7 @@ Tool Worker 先将本次创建的沙箱 UUID 绑定到 Provision，再向 E2B �
 
 租约恢复时，`recoverSingleExpiredSandboxProvision` 在同一 Yourbatis 事务内锁定会话、Code Session 和 Provision，更新重试、失败或取消状态，并把本次绑定且归属匹配的 creating 行退役为 failed。仅当退役成功且已登记 provider ID 时才返回该 ID，提交后由维护循环直接调用 Kill。若 Worker 在发出 Create 前退出，PG 事务已经解除旧行对下一代的阻塞。若 Create 实际已成功但没有保存响应，或维护进程在提交后退出，仍可依靠外部扫描清理。该变化不回填历史上已经失败且没有任何外部实例的残留行。
 
-每分钟的 River sweep 在原有回收任务入队后，另行分页查询 E2B 中带标记的 running 和 paused 实例。每个有效标记需要一次 PG 查询。仅对 creating 或 failed 候选加锁，重新检查会话、工作区、组织、沙箱、Provision 归属及已知的 provider ID。以下情况允许清理。
+每分钟的 River sweep 在原有回收任务入队后，另行按 `running` 和 `paused` 两个单状态请求分页查询 E2B 中带标记的实例（按 `SandboxID` 去重，兼容 `e2b-local` 等不接受重复 `state` 参数的 OpenAPI 非 exploded 校验）。每个有效标记需要一次 PG 查询。仅对 creating 或 failed 候选加锁，重新检查会话、工作区、组织、沙箱、Provision 归属及已知的 provider ID。以下情况允许清理。
 
 - PG 沙箱已失败，之前的删除可能失败或未执行。
 - PG 沙箱仍为 creating，绑定的 Provision 已重新排队、失败或取消。

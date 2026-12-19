@@ -1,6 +1,11 @@
 package db
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+)
 
 func TestHarnessStepSummary(t *testing.T) {
 	key := harnessThreadKey{UUID: "thread"}
@@ -42,5 +47,21 @@ func TestShouldConfirmHarnessModelInput(t *testing.T) {
 	}
 	if shouldConfirmHarnessModelInput(HarnessModelEnd, []SessionEvent{{EventType: "span.model_request_start"}}) {
 		t.Fatal("HarnessModelEnd should not confirm input")
+	}
+}
+
+func TestFilterValidToolPruneTargetsVersionGuard(t *testing.T) {
+	valid, err := filterValidToolPruneTargets([]harness.ToolPruneTarget{
+		{EntrySeq: 3, CallID: "c1", HeadChars: 10, TailChars: 5},
+	}, 1, 5)
+	if err != nil || len(valid) != 1 || valid[0].PrunerVersion != harness.CurrentToolPruneVersion || valid[0].Marker != harness.DefaultToolPruneMarker {
+		t.Fatalf("filterValidToolPruneTargets = (%+v, %v)", valid, err)
+	}
+	for _, version := range []int{-1, harness.CurrentToolPruneVersion + 1} {
+		if _, err := filterValidToolPruneTargets([]harness.ToolPruneTarget{
+			{EntrySeq: 3, CallID: "c1", HeadChars: 10, TailChars: 5, PrunerVersion: version},
+		}, 1, 5); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("PrunerVersion %d err = %v, want ErrInvalidState", version, err)
+		}
 	}
 }

@@ -18,11 +18,27 @@
             SELECT code.uuid, code.external_id, code.status, code.deleted_at,
                 code.worker_status, code.idle_since, code.port_last_access_at
             FROM code_sessions code
-            WHERE code.organization_uuid = sandbox.organization_uuid
-                AND code.workspace_uuid = sandbox.workspace_uuid AND code.environment_uuid = sandbox.environment_uuid
+            WHERE sandbox.code_session_uuid IS NOT NULL
+                AND code.uuid = sandbox.code_session_uuid
+                AND code.organization_uuid = sandbox.organization_uuid
+                AND code.workspace_uuid = sandbox.workspace_uuid
+                AND code.environment_uuid = sandbox.environment_uuid
                 AND code.session_uuid = s.uuid
-                AND (sandbox.code_session_uuid IS NULL OR code.uuid = sandbox.code_session_uuid)
-            ORDER BY code.created_at DESC, code.uuid DESC LIMIT 1
+            UNION ALL
+            SELECT code.uuid, code.external_id, code.status, code.deleted_at,
+                code.worker_status, code.idle_since, code.port_last_access_at
+            FROM (
+                SELECT code.uuid, code.external_id, code.status, code.deleted_at,
+                    code.worker_status, code.idle_since, code.port_last_access_at
+                FROM code_sessions code
+                WHERE sandbox.code_session_uuid IS NULL
+                    AND code.organization_uuid = sandbox.organization_uuid
+                    AND code.workspace_uuid = sandbox.workspace_uuid
+                    AND code.environment_uuid = sandbox.environment_uuid
+                    AND code.session_uuid = s.uuid
+                ORDER BY code.created_at DESC, code.uuid DESC LIMIT 1
+            ) code
+            LIMIT 1
         ) cs ON true
     </sql>
     <sql id="scope">
@@ -32,6 +48,10 @@
     <select id="ListCandidates" resultType="sandboxLifecycleRow">
         SELECT <include refid="targetColumns"/> <include refid="targetTables"/>
         WHERE sandbox.provider_sandbox_id IS NOT NULL
+        <choose>
+            <when test="reclaim">AND sandbox.state IN ('stopping', 'running')</when>
+            <otherwise>AND sandbox.state = 'stopping'</otherwise>
+        </choose>
         <if test="after != ''">AND sandbox.uuid &gt; #{after}</if>
         AND ((sandbox.state = 'stopping' AND sandbox.stop_reason IN ('idle_timeout', 'session_archived', 'session_deleted'))
         <if test="reclaim">

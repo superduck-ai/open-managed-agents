@@ -188,11 +188,11 @@ func (r *compactionQueueReplay) observe() (compactionQueueState, error) {
 	var nextSeq int
 	err = r.database.QueryRowContext(ctx, `SELECT
  (SELECT count(*) FROM session_events WHERE session_uuid=$1 AND event_type='agent.thread_context_compacted'),
- (SELECT count(*) FROM harness_conversation_history WHERE session_uuid=$1 AND message_id LIKE '%:continue'),
+ (SELECT count(*) FROM harness_conversation_history WHERE session_uuid=$1 AND entry_id LIKE '%:continue'),
  (SELECT status FROM sessions WHERE uuid=$1),
- COALESCE((SELECT message_seq FROM harness_conversation_history WHERE session_uuid=$1 AND message_id=$2),0),
- COALESCE(max(up_to_seq),0),COALESCE(max(summary),'')
- FROM harness_compaction_summaries WHERE session_uuid=$1`, ref.SessionUUID, r.refs[1].UUID).Scan(&s.Writes, &s.Resumed, &status, &nextSeq, &s.Cutoff, &summary)
+ COALESCE((SELECT entry_seq FROM harness_conversation_history WHERE session_uuid=$1 AND entry_id=$2),0),
+ COALESCE((SELECT compacted_through_seq FROM harness_thread_hierarchy WHERE session_uuid=$1 LIMIT 1),0),
+ COALESCE((SELECT (entry_data::jsonb)->>'summary' FROM harness_conversation_history WHERE session_uuid=$1 AND entry_kind='compaction_checkpoint' ORDER BY entry_seq DESC LIMIT 1),'')`, ref.SessionUUID, r.refs[1].UUID).Scan(&s.Writes, &s.Resumed, &status, &nextSeq, &s.Cutoff, &summary)
 	if err != nil {
 		return s, err
 	}

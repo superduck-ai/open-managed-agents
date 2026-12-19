@@ -601,9 +601,13 @@ func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, sessio
 				ID:      messageID,
 				Message: harness.NewInterruptedAssistantMessage(interruptedAssistantBlocks(blocks)),
 			})
-			state.MessageCount, err = appendHarnessMessages(ctx, conversation, key, &historyTurnUUID, state.MessageCount, messages)
+			prevTail := state.TailSeq
+			state.TailSeq, err = appendHarnessMessages(ctx, conversation, key, &historyTurnUUID, state.TailSeq, messages)
 			if err != nil {
 				return nil, err
+			}
+			if state.TailSeq > prevTail {
+				state.SetLatestMessageNow = true
 			}
 			state.Version++
 			if err := saveHarnessTransition(ctx, executor, key, state); err != nil {
@@ -622,9 +626,13 @@ func stopHarnessHistory(ctx context.Context, executor yourbatis.Executor, sessio
 			return nil, err
 		}
 		interruptedTools = interrupted
-		state.MessageCount, err = appendHarnessMessages(ctx, conversation, key, &historyTurnUUID, state.MessageCount, results)
+		prevTail := state.TailSeq
+		state.TailSeq, err = appendHarnessMessages(ctx, conversation, key, &historyTurnUUID, state.TailSeq, results)
 		if err != nil {
 			return nil, err
+		}
+		if state.TailSeq > prevTail {
+			state.SetLatestMessageNow = true
 		}
 	}
 	state.Version++

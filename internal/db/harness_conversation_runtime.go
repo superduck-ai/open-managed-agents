@@ -309,10 +309,31 @@ func discardUnvalidatedHarnessHistory(ctx context.Context, mapper HarnessConvers
 	if len(records) == 0 {
 		return nil
 	}
-	removed, err := mapper.DiscardTurn(ctx, key, turnUUID)
+	data, err := encodeHarnessEntryPayload(harness.EntryKindTurnDiscarded, harness.SequencedEntry{
+		TurnDiscarded: &harness.TurnDiscardedPayload{TurnUUID: turnUUID},
+	})
 	if err != nil {
 		return err
 	}
-	state.MessageCount -= removed
+	nextSeq, err := appendHarnessEntries(ctx, mapper, key, &turnUUID, state.TailSeq, []harnessAppendEntry{{
+		ID:   "turn:" + turnUUID + ":discard",
+		Kind: harness.EntryKindTurnDiscarded,
+		Data: data,
+	}})
+	if err != nil || nextSeq == state.TailSeq {
+		return err
+	}
+	state.TailSeq = nextSeq
+	latestRow, found, err := mapper.FindLatestVisibleMessageAt(ctx, key)
+	if err != nil {
+		return err
+	}
+	if found {
+		ts := latestRow.CreatedAt
+		state.LatestMessageAt = &ts
+	} else {
+		state.LatestMessageAt = nil
+	}
+	state.SetLatestMessageNow = false
 	return nil
 }

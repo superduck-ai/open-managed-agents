@@ -107,15 +107,17 @@ func makeTornFrame(t *testing.T, plaintext []byte, accepts func(string) bool) []
 	return nil
 }
 
-func encodeRecordLines(t *testing.T, msgs []persistence.SequencedMessage) []byte {
+func encodeRecordLines(t *testing.T, msgs []persistence.SequencedEntry) []byte {
 	t.Helper()
 	tmpStore := mustStore(t, jsonl.Options{Root: t.TempDir(), Compression: jsonl.CompressionNone})
+	cut := msgs[0].Seq - 1
 	entry := &persistence.ThreadEntry{
-		SessionUUID: "s-helper",
-		ThreadUUID:  "t-helper",
-		SummarySeq:  msgs[0].Seq - 1,
-		Messages:    msgs,
-		MaxSeq:      msgs[len(msgs)-1].Seq,
+		SessionUUID:         "s-helper",
+		ThreadUUID:          "t-helper",
+		CheckpointSeq:       cut,
+		CompactedThroughSeq: cut,
+		Entries:             msgs,
+		TailSeq:             msgs[len(msgs)-1].Seq,
 	}
 	if err := tmpStore.Rewrite(entry); err != nil {
 		t.Fatal(err)
@@ -266,7 +268,7 @@ func TestJSONLStoreZstdDefaultEncodingHeaderBatchAndAppend(t *testing.T) {
 		t.Fatalf("empty entry frames = (%+v, %v), want 1 header frame", emptyScan, err)
 	}
 	loadedEmpty, err := store.Load("s1", "empty-zstd")
-	if err != nil || len(loadedEmpty.Messages) != 0 {
+	if err != nil || len(loadedEmpty.Entries) != 0 {
 		t.Fatalf("loaded empty = (%+v, %v)", loadedEmpty, err)
 	}
 
@@ -290,11 +292,9 @@ func TestJSONLStoreZstdDefaultEncodingHeaderBatchAndAppend(t *testing.T) {
 	}
 
 	codec := persistence.JSONMessageCodec{}
-	msg3 := harness.AssistantMessage{Text: "three"}
-	raw3, _ := codec.EncodeMessage(msg3)
-	delta := []persistence.SequencedMessage{{Seq: 3, ID: "m-three", TimeMs: 1734000003000, RawData: raw3, Message: msg3}}
-	entry.Messages = append(entry.Messages, delta...)
-	entry.MaxSeq = 3
+	delta := []persistence.SequencedEntry{makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.AssistantMessage{Text: "three"})}
+	entry.Entries = append(entry.Entries, delta...)
+	entry.TailSeq = 3
 	if err := store.Append(entry, delta); err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +309,7 @@ func TestJSONLStoreZstdDefaultEncodingHeaderBatchAndAppend(t *testing.T) {
 		t.Fatalf("after append frames = (%+v, %v), want 3 frames", scan, err)
 	}
 	reloaded, err := store.Load("s1", "default-zstd")
-	if err != nil || len(reloaded.Messages) != 3 || reloaded.Messages[2].TimeMs != 1734000003000 {
+	if err != nil || len(reloaded.Entries) != 3 || reloaded.Entries[2].TimeMs != 1734000003000 {
 		t.Fatalf("reloaded = (%+v, %v)", reloaded, err)
 	}
 }
@@ -317,9 +317,7 @@ func TestJSONLStoreZstdDefaultEncodingHeaderBatchAndAppend(t *testing.T) {
 func TestJSONLStoreZstdListsLargeHeaderWithoutDecodingCorruptEventFrame(t *testing.T) {
 	root := t.TempDir()
 	store := mustStore(t, jsonl.Options{Root: root})
-	entry := makeEntry("s1", "large-header", "m1", "m2")
-	entry.SummarySeq = 0
-	entry.SummaryText = strings.Repeat("x", 24000)
+	entry := makeEntry(strings.Repeat("s", 12000), "large-header", "m1", "m2")
 	if err := store.Rewrite(entry); err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +343,7 @@ func TestJSONLStoreZstdListsLargeHeaderWithoutDecodingCorruptEventFrame(t *testi
 	if err != nil || snap.ThreadUUID != "large-header" || snap.Version != jsonl.SchemaVersion {
 		t.Fatalf("Stat = (%+v, %v)", snap, err)
 	}
-	if _, err := store.Load("s1", "large-header"); !errors.Is(err, persistence.ErrCorruption) || !strings.Contains(err.Error(), "failed validation") {
+	if _, err := store.Load(entry.SessionUUID, "large-header"); !errors.Is(err, persistence.ErrCorruption) || !strings.Contains(err.Error(), "failed validation") {
 		t.Fatalf("Load corrupt event frame err = %v", err)
 	}
 }
@@ -365,16 +363,10 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 		}
 
 		codec := persistence.JSONMessageCodec{}
-		m3 := harness.UserMessage{Text: "three"}
-		r3, _ := codec.EncodeMessage(m3)
-		m4 := harness.AssistantMessage{Text: "four"}
-		r4, _ := codec.EncodeMessage(m4)
-		m5 := harness.AssistantMessage{Text: deterministicNoise(300000)}
-		r5, _ := codec.EncodeMessage(m5)
-		extra := []persistence.SequencedMessage{
-			{Seq: 3, ID: "m-three", TimeMs: 1734000003000, RawData: r3, Message: m3},
-			{Seq: 4, ID: "m-four", TimeMs: 1734000004000, RawData: r4, Message: m4},
-			{Seq: 5, ID: "m-five", TimeMs: 1734000005000, RawData: r5, Message: m5},
+		extra := []persistence.SequencedEntry{
+			makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.UserMessage{Text: "three"}),
+			makeSeqEntry(codec, 4, "m-four", 1734000004000, harness.AssistantMessage{Text: "four"}),
+			makeSeqEntry(codec, 5, "m-five", 1734000005000, harness.AssistantMessage{Text: deterministicNoise(300000)}),
 		}
 		plainExtra := encodeRecordLines(t, extra)
 		torn := makeTornFrame(t, plainExtra, func(decoded string) bool {
@@ -388,8 +380,8 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 		_ = f.Close()
 
 		loaded, err := store.Load("s1", "recover-torn")
-		if err != nil || len(loaded.Messages) != 4 || loaded.MaxSeq != 4 {
-			t.Fatalf("loaded = (%+v, %v), want 4 recovered messages", loaded, err)
+		if err != nil || len(loaded.Entries) != 4 || loaded.TailSeq != 4 {
+			t.Fatalf("loaded = (%+v, %v), want 4 recovered entries", loaded, err)
 		}
 		repaired, err := os.ReadFile(path)
 		if err != nil {
@@ -402,16 +394,14 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 			t.Fatalf("repaired scan = (%+v, %v)", scan, err)
 		}
 
-		m5Clean := harness.AssistantMessage{Text: "five-clean"}
-		r5Clean, _ := codec.EncodeMessage(m5Clean)
-		nextDelta := []persistence.SequencedMessage{{Seq: 5, ID: "m-five-clean", TimeMs: 1734000005000, RawData: r5Clean, Message: m5Clean}}
-		loaded.Messages = append(loaded.Messages, nextDelta...)
-		loaded.MaxSeq = 5
+		nextDelta := []persistence.SequencedEntry{makeSeqEntry(codec, 5, "m-five-clean", 1734000005000, harness.AssistantMessage{Text: "five-clean"})}
+		loaded.Entries = append(loaded.Entries, nextDelta...)
+		loaded.TailSeq = 5
 		if err := store.Append(loaded, nextDelta); err != nil {
 			t.Fatal(err)
 		}
 		finalLoaded, err := store.Load("s1", "recover-torn")
-		if err != nil || len(finalLoaded.Messages) != 5 || finalLoaded.MaxSeq != 5 {
+		if err != nil || len(finalLoaded.Entries) != 5 || finalLoaded.TailSeq != 5 {
 			t.Fatalf("finalLoaded = (%+v, %v)", finalLoaded, err)
 		}
 	})
@@ -436,7 +426,7 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 		_ = f.Close()
 
 		loaded, err := store.Load("s1", "partial-magic")
-		if err != nil || len(loaded.Messages) != 2 || loaded.MaxSeq != 2 {
+		if err != nil || len(loaded.Entries) != 2 || loaded.TailSeq != 2 {
 			t.Fatalf("loaded = (%+v, %v)", loaded, err)
 		}
 		repaired, err := os.ReadFile(path)
@@ -458,13 +448,9 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 			t.Fatal(err)
 		}
 		codec := persistence.JSONMessageCodec{}
-		m3 := harness.UserMessage{Text: "three"}
-		r3, _ := codec.EncodeMessage(m3)
-		m4 := harness.AssistantMessage{Text: "four"}
-		r4, _ := codec.EncodeMessage(m4)
-		extra := []persistence.SequencedMessage{
-			{Seq: 3, ID: "m-three", TimeMs: 1734000003000, RawData: r3, Message: m3},
-			{Seq: 4, ID: "m-four", TimeMs: 1734000004000, RawData: r4, Message: m4},
+		extra := []persistence.SequencedEntry{
+			makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.UserMessage{Text: "three"}),
+			makeSeqEntry(codec, 4, "m-four", 1734000004000, harness.AssistantMessage{Text: "four"}),
 		}
 		frame, err := jsonl.CompressZstdFrame(encodeRecordLines(t, extra))
 		if err != nil {
@@ -478,8 +464,8 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 		_ = f.Close()
 
 		loaded, err := store.Load("s1", "partial-checksum")
-		if err != nil || len(loaded.Messages) != 4 || loaded.MaxSeq != 4 {
-			t.Fatalf("loaded = (%+v, %v), want 4 messages", loaded, err)
+		if err != nil || len(loaded.Entries) != 4 || loaded.TailSeq != 4 {
+			t.Fatalf("loaded = (%+v, %v), want 4 entries", loaded, err)
 		}
 		repaired, err := os.ReadFile(path)
 		if err != nil {
@@ -537,11 +523,11 @@ func TestJSONLStoreZstdHeaderValidationAndDiscoveryFiltering(t *testing.T) {
 	emptyFrame, _ := jsonl.CompressZstdFrame(nil)
 	writeRaw("empty-header", emptyFrame)
 	twoLines, _ := jsonl.CompressZstdFrame([]byte(
-		`{"v":3,"session_uuid":"s1","thread_uuid":"two-lines","summary_seq":0}` + "\n" +
-			`{"seq":1,"id":"m1","time":1,"crc":1,"raw":{}}` + "\n",
+		`{"v":4,"session_uuid":"s1","thread_uuid":"two-lines","checkpoint_seq":0,"compacted_through_seq":0}` + "\n" +
+			`{"seq":1,"id":"m1","kind":"message","time":1,"raw":{}}` + "\n",
 	))
 	writeRaw("two-lines", twoLines)
-	corruptHeader, _ := jsonl.CompressZstdFrame([]byte(`{"v":3,"session_uuid":"s1","thread_uuid":"bad-checksum","summary_seq":0}` + "\n"))
+	corruptHeader, _ := jsonl.CompressZstdFrame([]byte(`{"v":4,"session_uuid":"s1","thread_uuid":"bad-checksum","checkpoint_seq":0,"compacted_through_seq":0}` + "\n"))
 	corruptHeader[len(corruptHeader)-1] ^= 0xFF
 	writeRaw("bad-checksum", corruptHeader)
 

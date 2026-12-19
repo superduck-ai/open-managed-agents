@@ -54,3 +54,24 @@ func decodeHarnessMessage(raw string) (harness.Message, error) {
 func decodeHarnessMessageBytes(raw []byte) (harness.Message, error) {
 	return persistence.JSONMessageCodec{}.DecodeMessage(raw)
 }
+
+func encodeHarnessEntryPayload(kind harness.EntryKind, entry harness.SequencedEntry) (string, error) {
+	entry.Kind = kind
+	return persistence.EncodeEntryPayload(persistence.JSONMessageCodec{}, entry)
+}
+
+func decodeHarnessEntryRow(row harnessSequencedEntryRow) (harness.SequencedEntry, error) {
+	entry, err := persistence.DecodeEntryPayload(persistence.JSONMessageCodec{}, harness.EntryKind(row.EntryKind), []byte(row.EntryData))
+	if err != nil {
+		return harness.SequencedEntry{}, err
+	}
+	entry.Seq = row.EntrySeq
+	entry.ID = row.EntryID
+	if row.TurnUUID != nil {
+		entry.TurnUUID = *row.TurnUUID
+	}
+	if !row.CreatedAt.IsZero() {
+		entry.TimeMs = row.CreatedAt.UnixMilli()
+	}
+	return entry, nil
+}

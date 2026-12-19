@@ -28,6 +28,7 @@ func (c *Cache) Load(
 	started := time.Now()
 	threadUUID := string(threadID)
 	wm := hint
+	fromHint := hint.Exists
 	if !wm.Exists {
 		loadedWM, err := source.LoadWatermark(ctx, threadID)
 		if err != nil {
@@ -61,6 +62,21 @@ func (c *Cache) Load(
 		}
 	}
 
+	if entry != nil && fromHint && isCacheAheadOfWatermark(entry, wm) {
+		freshWM, err := source.LoadWatermark(ctx, threadID)
+		if err != nil {
+			return LoadedHistory{}, err
+		}
+		if !freshWM.Exists {
+			c.removeMemoryEntry(threadUUID)
+			if c.local != nil {
+				c.local.Delete(threadUUID)
+			}
+			return LoadedHistory{completeFromZero: true}, nil
+		}
+		wm = freshWM
+	}
+
 	if entry != nil && !isEntryValidAgainstWatermark(entry, wm) {
 		c.removeMemoryEntry(threadUUID)
 		if c.local != nil {
@@ -71,41 +87,84 @@ func (c *Cache) Load(
 	}
 
 	if entry == nil {
-		built, remoteRows, err := c.coldBuild(ctx, source, sessionUUID, threadID, wm)
-		if err != nil {
-			return LoadedHistory{}, err
-		}
-		if c.local != nil && !preserveUnsupportedDisk {
-			_ = c.local.Rewrite(&built.ThreadEntry)
-		}
-		built.stripRawData()
-		c.storeMemory(built, built.approxBytes)
-		if built.MaxSeq > 0 || remoteRows > 0 {
-			c.coldLoads.Add(1)
-			c.recordObservation(sessionUUID, threadUUID, c.remoteLabel, "cold_load", 0, remoteRows, built, started)
-		} else {
-			c.notifyObserver()
-		}
-		return built.cloneSnapshot(c.codec), nil
+		return c.loadCold(ctx, source, sessionUUID, threadID, wm, preserveUnsupportedDisk, started)
 	}
 
 	outcome, err := c.reconcileEntry(ctx, source, entry, sessionUUID, threadID, wm, origin)
 	if err != nil {
 		return LoadedHistory{}, err
 	}
-	if outcome.rebuilt {
+	hadSurface := outcome.entry.surface != nil
+	snapshot, err := outcome.entry.cloneSnapshot(c.codec)
+	if err != nil || !snapshotMatchesWatermark(snapshot, wm) {
+		c.removeMemoryEntry(threadUUID)
 		if c.local != nil {
-			_ = c.local.Rewrite(&outcome.entry.ThreadEntry)
+			c.local.Delete(threadUUID)
 		}
-		outcome.entry.stripRawData()
+		return c.loadCold(ctx, source, sessionUUID, threadID, wm, preserveUnsupportedDisk, started)
 	}
-	c.storeMemory(outcome.entry, outcome.entry.approxBytes)
+	if outcome.rebuilt && c.local != nil && !preserveUnsupportedDisk {
+		_ = c.local.Rewrite(&outcome.entry.ThreadEntry)
+	}
+	if needsMemoryRefresh(outcome, hadSurface) {
+		outcome.entry.stripRawData()
+		outcome.entry.recomputeBytes()
+		c.storeMemory(outcome.entry, outcome.entry.approxBytes)
+	}
 	c.applyOutcomeCounters(sessionUUID, threadUUID, outcome, started)
-	return outcome.entry.cloneSnapshot(c.codec), nil
+	return snapshot, nil
+}
+
+func needsMemoryRefresh(outcome reconcileOutcome, hadSurface bool) bool {
+	return !hadSurface || outcome.source != "l1_memory" || outcome.syncMode != "exact_hit" || outcome.rebuilt
+}
+
+func (c *Cache) loadCold(
+	ctx context.Context,
+	source persistence.RemoteHistorySource,
+	sessionUUID string,
+	threadID harness.ThreadID,
+	wm persistence.Watermark,
+	preserveUnsupportedDisk bool,
+	started time.Time,
+) (LoadedHistory, error) {
+	built, remoteRows, err := c.coldBuild(ctx, source, sessionUUID, threadID, wm)
+	if err != nil {
+		return LoadedHistory{}, err
+	}
+	snapshot, err := built.cloneSnapshot(c.codec)
+	if err != nil {
+		return LoadedHistory{}, err
+	}
+	if !snapshotMatchesWatermark(snapshot, wm) {
+		return LoadedHistory{}, persistence.ErrIncompleteHistory
+	}
+	if c.local != nil && !preserveUnsupportedDisk {
+		_ = c.local.Rewrite(&built.ThreadEntry)
+	}
+	built.stripRawData()
+	built.recomputeBytes()
+	c.storeMemory(built, built.approxBytes)
+	if built.TailSeq > 0 || remoteRows > 0 {
+		c.coldLoads.Add(1)
+		c.recordObservation(sessionUUID, string(threadID), c.remoteLabel, "cold_load", 0, remoteRows, built, started)
+	} else {
+		c.notifyObserver()
+	}
+	return snapshot, nil
+}
+
+func snapshotMatchesWatermark(snapshot LoadedHistory, wm persistence.Watermark) bool {
+	if wm.TailSeq == 0 {
+		return snapshot.TailSeq == 0 && snapshot.CheckpointSeq == 0 && snapshot.CompactedThroughSeq == 0
+	}
+	return snapshot.TailSeq == wm.TailSeq &&
+		snapshot.CheckpointSeq == wm.CheckpointSeq &&
+		snapshot.CompactedThroughSeq == wm.CompactedThroughSeq
 }
 
 func (c *Cache) applyOutcomeCounters(sessionUUID, threadUUID string, outcome reconcileOutcome, started time.Time) {
-	hasHistory := outcome.entry.MaxSeq > 0 || outcome.reused > 0 || outcome.remoteRows > 0
+	hasHistory := outcome.entry.TailSeq > 0 || outcome.reused > 0 || outcome.remoteRows > 0
 	if !hasHistory {
 		c.notifyObserver()
 		return
@@ -134,16 +193,17 @@ func (c *Cache) recordObservation(
 		c.remoteRowsFetched.Add(uint64(remoteRows))
 	}
 	obs := &persistence.LoadObservation{
-		SessionUUID:       sessionUUID,
-		ThreadUUID:        threadUUID,
-		Source:            source,
-		SyncMode:          syncMode,
-		ReusedMsgs:        reused,
-		RemoteRowsFetched: remoteRows,
-		SummarySeq:        entry.SummarySeq,
-		MaxSeq:            entry.MaxSeq,
-		ElapsedUs:         time.Since(started).Microseconds(),
-		ObservedAt:        time.Now().UTC(),
+		SessionUUID:         sessionUUID,
+		ThreadUUID:          threadUUID,
+		Source:              source,
+		SyncMode:            syncMode,
+		ReusedMsgs:          reused,
+		RemoteRowsFetched:   remoteRows,
+		CheckpointSeq:       entry.CheckpointSeq,
+		CompactedThroughSeq: entry.CompactedThroughSeq,
+		TailSeq:             entry.TailSeq,
+		ElapsedUs:           time.Since(started).Microseconds(),
+		ObservedAt:          time.Now().UTC(),
 	}
 	c.mu.Lock()
 	c.lastLoad = obs
@@ -165,7 +225,7 @@ func (c *Cache) SyncCommitted(
 	if base == nil {
 		return
 	}
-	rows, err := source.LoadSequencedHistoryRange(ctx, threadID, &expectedBaseSeq, nil)
+	rows, err := source.LoadSequencedEntriesRange(ctx, threadID, &expectedBaseSeq, nil)
 	if err != nil || len(rows) == 0 {
 		return
 	}
@@ -186,46 +246,56 @@ func (c *Cache) AppendCommitted(
 	stripe := c.stripeFor(threadUUID)
 	stripe.Lock()
 	entry := c.lookupMemory(sessionUUID, threadUUID)
-	if entry == nil || entry.HistoryEpoch != 0 || entry.MaxSeq != expectedBaseSeq {
+	if entry == nil || entry.TailSeq != expectedBaseSeq {
 		stripe.Unlock()
 		return
 	}
-	var delta []persistence.SequencedMessage
+	var delta []persistence.SequencedEntry
 	if c.local != nil {
-		delta = make([]persistence.SequencedMessage, 0, len(committed))
+		delta = make([]persistence.SequencedEntry, 0, len(committed))
 	}
 	added := 0
+	nowMs := time.Now().UnixMilli()
 	for _, item := range committed {
 		if item.ID == "" {
 			continue
 		}
-		if _, exists := entry.messageIDs[item.ID]; exists {
+		if _, exists := entry.entryIDs[item.ID]; exists {
 			continue
 		}
-		nextSeq := entry.MaxSeq + 1
-		seqMsg := persistence.SequencedMessage{
-			Seq:     nextSeq,
-			ID:      item.ID,
-			TimeMs:  time.Now().UnixMilli(),
-			Message: item.Message,
+		nextSeq := entry.TailSeq + 1
+		seqEntry := persistence.SequencedEntry{
+			Seq:    nextSeq,
+			ID:     item.ID,
+			Kind:   harness.EntryKindMessage,
+			TimeMs: nowMs,
+			Entry: harness.SequencedEntry{
+				Seq:     nextSeq,
+				ID:      item.ID,
+				Kind:    harness.EntryKindMessage,
+				TimeMs:  nowMs,
+				Message: item.Message,
+			},
 		}
 		if c.local != nil {
-			delta = append(delta, persistence.EnsureRawEncoded(c.codec, seqMsg))
+			delta = append(delta, persistence.EnsureRawEncoded(c.codec, seqEntry))
 		}
-		entry.Messages = append(entry.Messages, seqMsg)
-		entry.messageIDs[item.ID] = struct{}{}
-		entry.MaxSeq = nextSeq
+		entry.Entries = append(entry.Entries, seqEntry)
+		entry.entryIDs[item.ID] = struct{}{}
+		entry.TailSeq = nextSeq
 		added++
 	}
 	if added == 0 {
 		stripe.Unlock()
 		return
 	}
-	entry.recomputeBytes()
-	c.storeMemory(entry, entry.approxBytes)
 	if c.local != nil {
 		_ = c.local.Append(&entry.ThreadEntry, delta)
 	}
+	entry.invalidateSurface()
+	entry.stripRawData()
+	entry.recomputeBytes()
+	c.storeMemory(entry, entry.approxBytes)
 	stripe.Unlock()
 	c.notifyObserver()
 }
@@ -233,16 +303,16 @@ func (c *Cache) AppendCommitted(
 func (c *Cache) appendSequencedRows(
 	base *cachedEntry,
 	expectedBaseSeq int64,
-	rows []persistence.SequencedMessage,
+	rows []persistence.SequencedEntry,
 ) {
 	stripe := c.stripeFor(base.ThreadUUID)
 	stripe.Lock()
 	entry := c.lookupMemory(base.SessionUUID, base.ThreadUUID)
-	if entry != base || entry.MaxSeq != expectedBaseSeq {
+	if entry != base || entry.TailSeq != expectedBaseSeq {
 		stripe.Unlock()
 		return
 	}
-	nextSeq := entry.MaxSeq + 1
+	nextSeq := entry.TailSeq + 1
 	for _, row := range rows {
 		if row.ID == "" || row.Seq != nextSeq {
 			stripe.Unlock()
@@ -250,58 +320,88 @@ func (c *Cache) appendSequencedRows(
 		}
 		nextSeq++
 	}
-	var delta []persistence.SequencedMessage
+	var delta []persistence.SequencedEntry
 	if c.local != nil {
-		delta = make([]persistence.SequencedMessage, 0, len(rows))
+		delta = make([]persistence.SequencedEntry, 0, len(rows))
 	}
+	hasCompaction := false
 	for _, row := range rows {
+		if row.Kind == harness.EntryKindCompactionCheckpoint {
+			hasCompaction = true
+		}
 		if c.local != nil {
 			delta = append(delta, persistence.EnsureRawEncoded(c.codec, row))
 		}
 		row.RawData = ""
-		entry.Messages = append(entry.Messages, row)
-		entry.messageIDs[row.ID] = struct{}{}
-		entry.MaxSeq = row.Seq
+		entry.Entries = append(entry.Entries, row)
+		entry.entryIDs[row.ID] = struct{}{}
+		entry.TailSeq = row.Seq
+		if row.Kind == harness.EntryKindCompactionCheckpoint && row.Entry.Checkpoint != nil {
+			entry.CheckpointSeq = row.Seq
+			entry.CompactedThroughSeq = row.Entry.Checkpoint.CompactedThroughSeq
+		}
 	}
 	if len(rows) == 0 {
 		stripe.Unlock()
 		return
 	}
+	if hasCompaction {
+		entry.Entries = trimEntriesAfterCut(entry.Entries, entry.CompactedThroughSeq)
+		entry.entryIDs = rebuildEntryIDs(entry.Entries)
+	}
+	if c.local != nil {
+		if hasCompaction {
+			_ = c.local.Rewrite(&entry.ThreadEntry)
+		} else {
+			_ = c.local.Append(&entry.ThreadEntry, delta)
+		}
+	}
+	entry.invalidateSurface()
+	entry.stripRawData()
 	entry.recomputeBytes()
 	c.storeMemory(entry, entry.approxBytes)
-	if c.local != nil {
-		_ = c.local.Append(&entry.ThreadEntry, delta)
-	}
 	stripe.Unlock()
 	c.notifyObserver()
 }
 
-func isEntryValidAgainstWatermark(entry *cachedEntry, wm persistence.Watermark) bool {
-	if entry.MaxSeq < entry.SummarySeq {
-		return false
-	}
-	if wm.MessageCount < entry.MaxSeq || wm.LatestSummaryAt < entry.SummarySeq {
-		return false
-	}
-	if wm.HistoryEpoch != 0 && entry.HistoryEpoch != wm.HistoryEpoch {
-		return false
-	}
-	if wm.LatestMessageID != "" && wm.MessageCount == entry.MaxSeq && len(entry.Messages) > 0 && entry.Messages[len(entry.Messages)-1].ID != wm.LatestMessageID {
-		return false
-	}
-	expectedStart := entry.SummarySeq + 1
-	if len(entry.Messages) > 0 && entry.Messages[0].Seq != expectedStart {
-		return false
-	}
-	return int64(len(entry.Messages)) == entry.MaxSeq-entry.SummarySeq
+func isCacheAheadOfWatermark(entry *cachedEntry, wm persistence.Watermark) bool {
+	return entry.TailSeq > wm.TailSeq ||
+		entry.CheckpointSeq > wm.CheckpointSeq ||
+		entry.CompactedThroughSeq > wm.CompactedThroughSeq
 }
 
-func entryCachedMessageCount(entry *cachedEntry) int {
-	count := len(entry.Messages)
-	if entry.SummarySeq > 0 {
-		count++
+func isEntryValidAgainstWatermark(entry *cachedEntry, wm persistence.Watermark) bool {
+	if entry.CompactedThroughSeq < 0 || entry.CheckpointSeq < entry.CompactedThroughSeq || entry.TailSeq < entry.CheckpointSeq {
+		return false
 	}
-	return count
+	if wm.TailSeq < entry.TailSeq || wm.CheckpointSeq < entry.CheckpointSeq || wm.CompactedThroughSeq < entry.CompactedThroughSeq {
+		return false
+	}
+	expectedStart := entry.CompactedThroughSeq + 1
+	if len(entry.Entries) > 0 && entry.Entries[0].Seq != expectedStart {
+		return false
+	}
+	return int64(len(entry.Entries)) == entry.TailSeq-entry.CompactedThroughSeq
+}
+
+func trimEntriesAfterCut(entries []persistence.SequencedEntry, cut int64) []persistence.SequencedEntry {
+	out := make([]persistence.SequencedEntry, 0, len(entries))
+	for _, item := range entries {
+		if item.Seq > cut {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func rebuildEntryIDs(entries []persistence.SequencedEntry) map[string]struct{} {
+	ids := make(map[string]struct{}, len(entries))
+	for _, item := range entries {
+		if item.ID != "" {
+			ids[item.ID] = struct{}{}
+		}
+	}
+	return ids
 }
 
 func (c *Cache) reconcileEntry(
@@ -313,15 +413,13 @@ func (c *Cache) reconcileEntry(
 	wm persistence.Watermark,
 	origin string,
 ) (reconcileOutcome, error) {
-	summaryChanged := wm.LatestSummaryAt > entry.SummarySeq ||
-		(wm.LatestSummaryAt > 0 && wm.LatestSummaryAt == entry.SummarySeq && wm.LatestSummaryDigest != "" && wm.LatestSummaryDigest != entry.SummaryDigest)
-	if summaryChanged {
+	if wm.CheckpointSeq > entry.CheckpointSeq || wm.CompactedThroughSeq > entry.CompactedThroughSeq {
 		return c.syncCompaction(ctx, source, entry, sessionUUID, threadID, wm, origin)
 	}
 
-	reused := entryCachedMessageCount(entry)
-	if wm.MessageCount == entry.MaxSeq {
-		if entry.MaxSeq > 0 {
+	reused := len(entry.Entries)
+	if wm.TailSeq == entry.TailSeq {
+		if entry.TailSeq > 0 {
 			c.exactHits.Add(1)
 		}
 		if origin != c.localLabel && c.local != nil {
@@ -335,9 +433,9 @@ func (c *Cache) reconcileEntry(
 		}, nil
 	}
 
-	startFrom := entry.MaxSeq
-	upTo := wm.MessageCount
-	delta, err := source.LoadSequencedHistoryRange(ctx, threadID, &startFrom, &upTo)
+	startFrom := entry.TailSeq
+	upTo := wm.TailSeq
+	delta, err := source.LoadSequencedEntriesRange(ctx, threadID, &startFrom, &upTo)
 	if err != nil {
 		return reconcileOutcome{}, err
 	}
@@ -345,16 +443,17 @@ func (c *Cache) reconcileEntry(
 		return c.coldOutcome(ctx, source, sessionUUID, threadID, wm)
 	}
 	if reused == 0 {
-		for _, msg := range delta {
+		for _, item := range delta {
 			if c.local != nil {
-				msg = persistence.EnsureRawEncoded(c.codec, msg)
+				item = persistence.EnsureRawEncoded(c.codec, item)
 			} else {
-				msg.RawData = ""
+				item.RawData = ""
 			}
-			entry.Messages = append(entry.Messages, msg)
-			entry.messageIDs[msg.ID] = struct{}{}
-			entry.MaxSeq = msg.Seq
+			entry.Entries = append(entry.Entries, item)
+			entry.entryIDs[item.ID] = struct{}{}
+			entry.TailSeq = item.Seq
 		}
+		entry.invalidateSurface()
 		entry.recomputeBytes()
 		return reconcileOutcome{
 			entry:      entry,
@@ -365,24 +464,25 @@ func (c *Cache) reconcileEntry(
 			remoteRows: len(delta),
 		}, nil
 	}
-	var diskDelta []persistence.SequencedMessage
+	var diskDelta []persistence.SequencedEntry
 	if c.local != nil {
-		diskDelta = make([]persistence.SequencedMessage, 0, len(delta))
+		diskDelta = make([]persistence.SequencedEntry, 0, len(delta))
 	}
-	for _, msg := range delta {
+	for _, item := range delta {
 		if c.local != nil {
-			diskDelta = append(diskDelta, persistence.EnsureRawEncoded(c.codec, msg))
+			diskDelta = append(diskDelta, persistence.EnsureRawEncoded(c.codec, item))
 		}
-		msg.RawData = ""
-		entry.Messages = append(entry.Messages, msg)
-		entry.messageIDs[msg.ID] = struct{}{}
-		entry.MaxSeq = msg.Seq
+		item.RawData = ""
+		entry.Entries = append(entry.Entries, item)
+		entry.entryIDs[item.ID] = struct{}{}
+		entry.TailSeq = item.Seq
 	}
-	entry.recomputeBytes()
+	entry.invalidateSurface()
 	c.deltaSyncs.Add(1)
 	if c.local != nil {
 		_ = c.local.Append(&entry.ThreadEntry, diskDelta)
 	}
+	entry.recomputeBytes()
 	return reconcileOutcome{
 		entry:      entry,
 		source:     origin,
@@ -401,37 +501,22 @@ func (c *Cache) syncCompaction(
 	wm persistence.Watermark,
 	origin string,
 ) (reconcileOutcome, error) {
-	summary, err := source.LoadLatestCompactionSummaryUpTo(ctx, threadID, nil)
-	if err != nil {
-		return reconcileOutcome{}, err
-	}
-	if summary == nil || summary.UpToOrder <= 0 {
-		return c.coldOutcome(ctx, source, sessionUUID, threadID, wm)
-	}
-
-	var retained []persistence.SequencedMessage
-	newIDs := make(map[string]struct{})
-	for _, msg := range entry.Messages {
-		if msg.Seq > summary.UpToOrder {
-			retained = append(retained, msg)
-			newIDs[msg.ID] = struct{}{}
-		}
-	}
-	retainedMax := summary.UpToOrder
+	retained := trimEntriesAfterCut(entry.Entries, wm.CompactedThroughSeq)
+	retainedMax := wm.CompactedThroughSeq
 	if len(retained) > 0 {
-		if retained[0].Seq != summary.UpToOrder+1 {
+		if retained[0].Seq != wm.CompactedThroughSeq+1 {
 			retained = nil
-			clear(newIDs)
 		} else {
 			retainedMax = retained[len(retained)-1].Seq
 		}
 	}
+	newIDs := rebuildEntryIDs(retained)
 	reusedCount := len(retained)
-	fetchedRows := 1
+	fetchedRows := 0
 
-	if wm.MessageCount > retainedMax {
-		upTo := wm.MessageCount
-		delta, loadErr := source.LoadSequencedHistoryRange(ctx, threadID, &retainedMax, &upTo)
+	if wm.TailSeq > retainedMax {
+		upTo := wm.TailSeq
+		delta, loadErr := source.LoadSequencedEntriesRange(ctx, threadID, &retainedMax, &upTo)
 		if loadErr != nil {
 			return reconcileOutcome{}, loadErr
 		}
@@ -439,23 +524,23 @@ func (c *Cache) syncCompaction(
 			return c.coldOutcome(ctx, source, sessionUUID, threadID, wm)
 		}
 		fetchedRows += len(delta)
-		for _, msg := range delta {
+		for _, item := range delta {
 			if c.local != nil {
-				msg = persistence.EnsureRawEncoded(c.codec, msg)
+				item = persistence.EnsureRawEncoded(c.codec, item)
 			} else {
-				msg.RawData = ""
+				item.RawData = ""
 			}
-			retained = append(retained, msg)
-			newIDs[msg.ID] = struct{}{}
+			retained = append(retained, item)
+			newIDs[item.ID] = struct{}{}
 		}
 	}
 
-	entry.SummarySeq = summary.UpToOrder
-	entry.SummaryText = summary.Summary
-	entry.SummaryDigest = c.codec.SummaryDigest(summary.Summary)
-	entry.Messages = retained
-	entry.messageIDs = newIDs
-	entry.MaxSeq = summary.UpToOrder + int64(len(retained))
+	entry.CheckpointSeq = wm.CheckpointSeq
+	entry.CompactedThroughSeq = wm.CompactedThroughSeq
+	entry.Entries = retained
+	entry.entryIDs = newIDs
+	entry.TailSeq = wm.CompactedThroughSeq + int64(len(retained))
+	entry.invalidateSurface()
 	entry.recomputeBytes()
 	c.compactionSyncs.Add(1)
 	effectiveSource := origin
@@ -502,38 +587,29 @@ func (c *Cache) coldBuild(
 ) (*cachedEntry, int, error) {
 	entry := &cachedEntry{
 		ThreadEntry: persistence.ThreadEntry{
-			SessionUUID:  sessionUUID,
-			ThreadUUID:   string(threadID),
-			HistoryEpoch: wm.HistoryEpoch,
+			SessionUUID:         sessionUUID,
+			ThreadUUID:          string(threadID),
+			CheckpointSeq:       wm.CheckpointSeq,
+			CompactedThroughSeq: wm.CompactedThroughSeq,
+			TailSeq:             wm.CompactedThroughSeq,
 		},
-		messageIDs: make(map[string]struct{}),
+		entryIDs: make(map[string]struct{}),
 	}
 	remoteRows := 0
 
-	if wm.LatestSummaryAt > 0 {
-		summary, err := source.LoadLatestCompactionSummaryUpTo(ctx, threadID, nil)
-		if err != nil {
-			return nil, 0, err
-		}
-		if summary != nil && summary.UpToOrder > 0 {
-			entry.SummarySeq = summary.UpToOrder
-			entry.SummaryText = summary.Summary
-			entry.SummaryDigest = c.codec.SummaryDigest(summary.Summary)
-			entry.MaxSeq = summary.UpToOrder
-			remoteRows++
-		}
-	}
-
-	if wm.MessageCount > entry.SummarySeq {
+	if wm.TailSeq > wm.CompactedThroughSeq {
 		var startPtr *int64
-		if entry.SummarySeq > 0 {
-			start := entry.SummarySeq
+		if wm.CompactedThroughSeq > 0 {
+			start := wm.CompactedThroughSeq
 			startPtr = &start
 		}
-		upTo := wm.MessageCount
-		rows, err := source.LoadSequencedHistoryRange(ctx, threadID, startPtr, &upTo)
+		upTo := wm.TailSeq
+		rows, err := source.LoadSequencedEntriesRange(ctx, threadID, startPtr, &upTo)
 		if err != nil {
 			return nil, 0, err
+		}
+		if !persistence.IsContiguousRange(rows, wm.CompactedThroughSeq+1, wm.TailSeq) {
+			return nil, 0, persistence.ErrIncompleteHistory
 		}
 		remoteRows += len(rows)
 		for _, row := range rows {
@@ -542,9 +618,9 @@ func (c *Cache) coldBuild(
 			} else {
 				row.RawData = ""
 			}
-			entry.Messages = append(entry.Messages, row)
-			entry.messageIDs[row.ID] = struct{}{}
-			entry.MaxSeq = row.Seq
+			entry.Entries = append(entry.Entries, row)
+			entry.entryIDs[row.ID] = struct{}{}
+			entry.TailSeq = row.Seq
 		}
 	}
 

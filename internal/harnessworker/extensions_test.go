@@ -808,7 +808,7 @@ func TestWorkerTimeContextPersistsAcrossResumeRefreshesAfterTenMinutesAndEncodes
 	claim3 := claim
 	claim3.TurnNumber = 7
 	claim3.StepNumber = 1
-	claim3.Watermark = db.HarnessThreadWatermark{Exists: true, MessageCount: 4, LatestMessageAt: &lastMsgAt, ServerNow: &serverNow3}
+	claim3.Watermark = db.HarnessThreadWatermark{Exists: true, TailSeq: 4, LatestMessageAt: &lastMsgAt, ServerNow: &serverNow3}
 	compactedHistory := []cloudharness.Message{
 		db.HarnessSummaryMessage("Earlier turns compacted."),
 		cloudharness.UserMessage{Text: "What time is it now?"},
@@ -836,7 +836,7 @@ func TestWorkerTimeContextPersistsAcrossResumeRefreshesAfterTenMinutesAndEncodes
 	step2PrevAt := step2ServerNow.Add(-9 * time.Second)
 	claim4 := claim3
 	claim4.StepNumber = 2
-	claim4.Watermark = db.HarnessThreadWatermark{Exists: true, MessageCount: 6, LatestMessageAt: &step2PrevAt, ServerNow: &step2ServerNow}
+	claim4.Watermark = db.HarnessThreadWatermark{Exists: true, TailSeq: 6, LatestMessageAt: &step2PrevAt, ServerNow: &step2ServerNow}
 	pre4, err := pSkew.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim4, model: cfg}), cloudharness.PrepareStepInput{
 		ThreadID: "t-clock",
 		Inputs:   []cloudharness.StepInput{{DedupID: "clock_compaction_continue", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: "Continue after compaction."}}}},

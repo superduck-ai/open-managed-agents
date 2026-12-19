@@ -72,7 +72,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		return err
 	}
 	stateStore := w.database.HarnessState(claim.Lease)
-	w.hydrateStepState(ctx, stateStore, threadID, summaryUpTo, loaded.MessageSeqs)
+	w.hydrateStepState(ctx, stateStore, threadID)
 	stepCtx := withStepScope(withClaimTraceContext(ctx, claim.TraceAnchor), stepScope{
 		session:         session,
 		claim:           claim,
@@ -80,8 +80,8 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		model:           model,
 		summaryUpTo:     summaryUpTo,
 		summaryStore:    conversation,
-		offloadStore:    stateStore,
-		toolPruneStore:  stateStore,
+		offloadStore:    conversation,
+		toolPruneStore:  conversation,
 		loadedSeqs:      loaded.MessageSeqs,
 		mcpResolved:     true,
 		mcpInstructions: mcpInstructions,
@@ -103,7 +103,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	}
 	if committed && claim.Watermark.Exists && w.historyCache != nil {
 		stats := w.database.PoolStat()
-		w.historyCache.warmCommitted(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, claim.Watermark.MessageCount, stats.MaxConns()-stats.AcquiredConns()-stats.ConstructingConns())
+		w.historyCache.warmCommitted(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, claim.Watermark.TailSeq, stats.MaxConns()-stats.AcquiredConns()-stats.ConstructingConns())
 	}
 	return nil
 }

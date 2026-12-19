@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -113,36 +114,82 @@ func (w *Worker) loadThreadHistory(
 	if w.historyCache != nil {
 		return w.historyCache.Load(ctx, conversation, claim.Lease.Ref.SessionUUID, threadID, hint)
 	}
-	summary, err := conversation.LoadLatestCompactionSummaryUpTo(ctx, threadID, nil)
+	wm := hint
+	if !wm.Exists {
+		loadedWM, err := conversation.LoadWatermark(ctx, threadID)
+		if err != nil {
+			return LoadedThreadHistory{}, err
+		}
+		wm = loadedWM
+	}
+	if !wm.Exists {
+		return LoadedThreadHistory{}, nil
+	}
+	var afterSeq *int64
+	if wm.CompactedThroughSeq > 0 {
+		cut := wm.CompactedThroughSeq
+		afterSeq = &cut
+	}
+	var upToSeq *int64
+	if wm.TailSeq > 0 {
+		upTo := wm.TailSeq
+		upToSeq = &upTo
+	}
+	rows, err := conversation.LoadSequencedEntriesRange(ctx, threadID, afterSeq, upToSeq)
 	if err != nil {
 		return LoadedThreadHistory{}, err
 	}
-	var startFrom *int64
-	if summary != nil {
-		startFrom = &summary.UpToOrder
+	if wm.TailSeq > wm.CompactedThroughSeq && !isContiguousDBEntries(rows, wm.CompactedThroughSeq+1, wm.TailSeq) {
+		return LoadedThreadHistory{}, persistence.ErrIncompleteHistory
 	}
-	rows, err := conversation.LoadSequencedHistoryRange(ctx, threadID, startFrom, nil)
+	rawEntries := make([]cloudharness.SequencedEntry, len(rows))
+	for i, row := range rows {
+		rawEntries[i] = row.Entry
+	}
+	surface, err := cloudharness.FoldSurfaceWithSummaryFormatter(rawEntries, db.HarnessSummaryMessage)
 	if err != nil {
 		return LoadedThreadHistory{}, err
 	}
-	extra := 0
-	if summary != nil {
-		extra = 1
+	if wm.TailSeq == 0 {
+		if surface.TailSeq != 0 || surface.CheckpointSeq != 0 || surface.CompactedThroughSeq != 0 {
+			return LoadedThreadHistory{}, persistence.ErrIncompleteHistory
+		}
+	} else if surface.TailSeq != wm.TailSeq || surface.CheckpointSeq != wm.CheckpointSeq || surface.CompactedThroughSeq != wm.CompactedThroughSeq {
+		return LoadedThreadHistory{}, persistence.ErrIncompleteHistory
 	}
-	messages := make([]cloudharness.Message, 0, extra+len(rows))
-	seqs := make([]int64, 0, extra+len(rows))
 	var summaryUpTo *int64
-	if summary != nil {
-		upTo := summary.UpToOrder
-		summaryUpTo = &upTo
-		messages = append(messages, db.HarnessSummaryMessage(summary.Summary))
-		seqs = append(seqs, upTo)
+	if surface.CheckpointSeq > 0 {
+		cut := surface.CompactedThroughSeq
+		summaryUpTo = &cut
 	}
+	return LoadedThreadHistory{
+		Messages:            surface.Messages,
+		MessageSeqs:         surface.EntrySeqs,
+		MessageTimesMs:      surface.EntryTimesMs,
+		SummaryUpTo:         summaryUpTo,
+		CheckpointSeq:       surface.CheckpointSeq,
+		CompactedThroughSeq: surface.CompactedThroughSeq,
+		TailSeq:             wm.TailSeq,
+		ImageOffloads:       surface.ImageOffloads,
+		ToolPrunes:          surface.ToolPrunes,
+	}, nil
+}
+
+func isContiguousDBEntries(rows []db.HarnessSequencedEntry, wantFirst, wantLast int64) bool {
+	if wantLast < wantFirst {
+		return len(rows) == 0
+	}
+	if int64(len(rows)) != wantLast-wantFirst+1 {
+		return false
+	}
+	expected := wantFirst
 	for _, row := range rows {
-		messages = append(messages, row.Message)
-		seqs = append(seqs, row.Seq)
+		if row.Seq != expected {
+			return false
+		}
+		expected++
 	}
-	return LoadedThreadHistory{Messages: messages, MessageSeqs: seqs, SummaryUpTo: summaryUpTo}, nil
+	return true
 }
 
 func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) (db.Session, error) {

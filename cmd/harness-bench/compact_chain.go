@@ -1,12 +1,13 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
-	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func boundary(round int) int { return compactPrefix + 2*(round-1) }
@@ -36,8 +37,13 @@ func (p plan) roundSummary(round int) string {
 	return fmt.Sprintf("ROUND-%d-%s-write-confirmed-prev-%s-tail-%s", round, p.Inputs[0], p.digest(round-1), p.Inputs[boundary(round)-1])
 }
 
+func summarySHA256(summary string) string {
+	sum := sha256.Sum256([]byte(summary))
+	return hex.EncodeToString(sum[:])
+}
+
 func (p plan) digest(round int) string {
-	return db.HarnessSummaryDigest(compaction.FrameSummary(p.roundSummary(round)))
+	return summarySHA256(compaction.FrameSummary(p.roundSummary(round)))
 }
 
 func (p plan) validSummaryRequest(text string, round int) bool {

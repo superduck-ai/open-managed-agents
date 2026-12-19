@@ -21,5 +21,14 @@ func ValidateHarnessTranscript(cfg HarnessTranscriptConfig) error {
 	if cfg.MaxSegmentsPerJob < 1 || cfg.MaxSegmentsPerJob > 100 {
 		return fmt.Errorf("harness_transcript requires max_segments_per_job in 1..100")
 	}
+	if cfg.PruneMinAge < 24*time.Hour {
+		return fmt.Errorf("harness_transcript requires prune_min_age >= 24h")
+	}
+	if cfg.PruneBatchRows < 1 || cfg.PruneBatchRows > 500 {
+		return fmt.Errorf("harness_transcript requires prune_batch_rows in 1..500")
+	}
+	if cfg.PruneMaxRowsPerJob < 1 || cfg.PruneMaxRowsPerJob > 50000 {
+		return fmt.Errorf("harness_transcript requires prune_max_rows_per_job in 1..50000")
+	}
 	return nil
 }

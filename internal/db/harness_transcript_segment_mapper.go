@@ -74,6 +74,30 @@ type harnessSegmentCleanupRow struct {
 	Requeued      bool   `db:"requeued"`
 }
 
+type harnessPruneStateRow struct {
+	PrunedThroughSeq    int64 `db:"pruned_through_seq"`
+	SealedThroughSeq    int64 `db:"sealed_through_seq"`
+	CompactedThroughSeq int64 `db:"compacted_through_seq"`
+	TailSeq             int64 `db:"tail_seq"`
+	Idle                bool  `db:"idle"`
+}
+
+type harnessPruneLockRow struct {
+	PrunedThroughSeq    int64 `db:"pruned_through_seq"`
+	SealedThroughSeq    int64 `db:"sealed_through_seq"`
+	CompactedThroughSeq int64 `db:"compacted_through_seq"`
+	TailSeq             int64 `db:"tail_seq"`
+}
+
+type harnessEntryTimeRow struct {
+	Seq       int64     `db:"entry_seq"`
+	CreatedAt time.Time `db:"created_at"`
+}
+
+type harnessIdleRow struct {
+	Idle bool `db:"idle"`
+}
+
 type HarnessTranscriptSegmentMapper interface {
 	BeginRepeatableReadOnly(ctx context.Context) error
 	ListSealCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, minEntries int64, idleBefore time.Time, limit int) ([]harnessTranscriptThreadRow, error)
@@ -85,6 +109,7 @@ type HarnessTranscriptSegmentMapper interface {
 	ListExpiredPendingSegments(ctx context.Context, limit int) ([]harnessPendingThreadRow, error)
 	FindPendingSegment(ctx context.Context, sessionUUID, threadUUID string) (harnessTranscriptSegmentRow, bool, error)
 	ListAttachedSegmentsUpTo(ctx context.Context, sessionUUID, threadUUID string, upToSeq int64) ([]harnessTranscriptSegmentRow, error)
+	ListAttachedSegmentsOverlapping(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) ([]harnessTranscriptSegmentRow, error)
 	InsertPendingSegment(ctx context.Context, seg HarnessTranscriptSegment, ownerToken string, ttlSeconds int64) error
 	AttachPendingSegment(ctx context.Context, sessionUUID, threadUUID, segmentUUID, ownerToken string, expectedFromSeq int64) ([]harnessSegmentRangeRow, error)
 	AdvanceSealedThroughSeq(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) (int64, error)
@@ -93,4 +118,15 @@ type HarnessTranscriptSegmentMapper interface {
 	MarkSessionSegmentsDeleting(ctx context.Context, sessionUUID string, graceSeconds int64) error
 	ClaimCleanupSegments(ctx context.Context, limit int) ([]harnessSegmentCleanupRow, error)
 	DeleteCompletedSegment(ctx context.Context, jobUUID string) error
+	ListPruneCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, limit int) ([]harnessPendingThreadRow, error)
+	FindPruneState(ctx context.Context, sessionUUID, threadUUID string) (harnessPruneStateRow, bool, error)
+	ListEntryTimes(ctx context.Context, sessionUUID, threadUUID string, afterSeq, upToSeq int64, limit int) ([]harnessEntryTimeRow, error)
+	BeginPrune(ctx context.Context) error
+	AllowHistoryPrune(ctx context.Context) error
+	FindLatestVisibleMessageInRange(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) (harnessMessageTimeRow, bool, error)
+	DeletePrunableEntries(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) (int64, error)
+	LockThreadExecutionIdle(ctx context.Context, sessionUUID, threadUUID string) (harnessIdleRow, bool, error)
+	LockPruneWatermarks(ctx context.Context, sessionUUID, threadUUID string) (harnessPruneLockRow, bool, error)
+	CountAttachedCoverage(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) ([]harnessSegmentRangeRow, error)
+	AdvancePrunedThroughSeq(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64, latest *time.Time) (int64, error)
 }

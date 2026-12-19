@@ -19,17 +19,18 @@ type harnessThreadKey struct {
 }
 
 type harnessConversationThread struct {
-	ThreadUUID          string     `db:"thread_uuid"`
-	RootThreadUUID      string     `db:"root_thread_uuid"`
-	ParentThreadUUID    *string    `db:"parent_thread_uuid"`
-	SpawnEntrySeq       *int64     `db:"spawn_entry_seq"`
-	SpawnToolCallID     *string    `db:"spawn_tool_call_id"`
-	Closed              bool       `db:"closed"`
-	Compaction          bool       `db:"is_compaction"`
-	TailSeq             int64      `db:"tail_seq"`
-	CheckpointSeq       int64      `db:"checkpoint_seq"`
-	CompactedThroughSeq int64      `db:"compacted_through_seq"`
-	LatestMessageAt     *time.Time `db:"latest_message_at"`
+	ThreadUUID            string     `db:"thread_uuid"`
+	RootThreadUUID        string     `db:"root_thread_uuid"`
+	ParentThreadUUID      *string    `db:"parent_thread_uuid"`
+	SpawnEntrySeq         *int64     `db:"spawn_entry_seq"`
+	SpawnToolCallID       *string    `db:"spawn_tool_call_id"`
+	Closed                bool       `db:"closed"`
+	Compaction            bool       `db:"is_compaction"`
+	TailSeq               int64      `db:"tail_seq"`
+	CheckpointSeq         int64      `db:"checkpoint_seq"`
+	CompactedThroughSeq   int64      `db:"compacted_through_seq"`
+	LatestMessageAt       *time.Time `db:"latest_message_at"`
+	PrunedLatestMessageAt *time.Time `db:"pruned_latest_message_at"`
 }
 
 type harnessWatermarkRow struct {

@@ -37,15 +37,16 @@ type HarnessStepState struct {
 }
 
 type harnessThreadState struct {
-	TailSeq             int64
-	CheckpointSeq       int64
-	CompactedThroughSeq int64
-	LatestMessageAt     *time.Time
-	SetLatestMessageNow bool
-	Version             uint64
-	Metadata            json.RawMessage
-	Choices             []harness.UserChoice
-	TokenAnchor         *HarnessTokenAnchor
+	TailSeq               int64
+	CheckpointSeq         int64
+	CompactedThroughSeq   int64
+	LatestMessageAt       *time.Time
+	PrunedLatestMessageAt *time.Time
+	SetLatestMessageNow   bool
+	Version               uint64
+	Metadata              json.RawMessage
+	Choices               []harness.UserChoice
+	TokenAnchor           *HarnessTokenAnchor
 }
 
 func appendHarnessTransition(ctx context.Context, executor yourbatis.Executor, key harnessThreadKey, turnUUID *string, state harnessThreadState, messages []harness.MessageWithID) error {
@@ -72,6 +73,7 @@ func lockHarnessThreadState(ctx context.Context, executor yourbatis.Executor, ke
 	state.CheckpointSeq = thread.CheckpointSeq
 	state.CompactedThroughSeq = thread.CompactedThroughSeq
 	state.LatestMessageAt = thread.LatestMessageAt
+	state.PrunedLatestMessageAt = thread.PrunedLatestMessageAt
 	return state, nil
 }
 

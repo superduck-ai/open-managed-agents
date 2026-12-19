@@ -458,6 +458,10 @@ harness_transcript:
   idle_seal_after: 24h
   owner_ttl: 10m
   max_segments_per_job: 20
+  prune_enabled: false
+  prune_min_age: 168h
+  prune_batch_rows: 500
+  prune_max_rows_per_job: 50000
 
 # Omit this block to leave runtime cost unconfigured. The cost page then says it is not configured.
 # usd_per_hour is USD per sandbox hour. Convert yuan and the exchange rate before writing this value.

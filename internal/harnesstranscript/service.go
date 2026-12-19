@@ -2,6 +2,7 @@ package harnesstranscript
 
 import (
 	"log/slog"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -14,6 +15,7 @@ type Service struct {
 	objects  storage.ObjectStore
 	policy   config.HarnessTranscriptConfig
 	logger   *slog.Logger
+	now      func() time.Time
 }
 
 func New(database *db.DB, objects storage.ObjectStore, policy config.HarnessTranscriptConfig, logger *slog.Logger) (*Service, error) {
@@ -25,6 +27,7 @@ func New(database *db.DB, objects storage.ObjectStore, policy config.HarnessTran
 		objects:  objects,
 		policy:   policy,
 		logger:   logging.LoggerOrDefault(logger),
+		now:      time.Now,
 	}, nil
 }
 

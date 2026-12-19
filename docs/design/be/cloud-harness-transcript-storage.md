@@ -1,6 +1,6 @@
 # Cloud Harness Transcript 分级存储方案
 
-状态为第一阶段（只封段、导出、会话删除协调、对象回收）已实施；Prune 尚未实施。仅涉及 `harness_conversation_history`，不改变公开事件、SSE 和[现有私有事件归档](transcript-archive.md)。
+状态为第一阶段、第二阶段（Prune）已实施，Prune 默认关闭（`prune_enabled: false`、`dry_run: true`）。仅涉及 `harness_conversation_history`，不改变公开事件、SSE 和[现有私有事件归档](transcript-archive.md)。
 
 **活跃工作集完整保留在 PostgreSQL。后台可提前封段上传 S3，但只删除已被 Compaction 覆盖且已解除执行依赖的历史行。**
 
@@ -85,6 +85,17 @@ Manifest 记录归属、段 UUID、序号范围、条数、对象路径、`codec
 - 超过编解码上限（64 MiB）的条目返回 `ErrSegmentTooLarge` 并通过 `river.JobCancel` 取消任务、记录错误日志供告警人工处理；sweep 仍会周期性重新选中该线程。
 - 配置项位于 `harness_transcript`（默认 `enabled: false`、`dry_run: true`）：`target_segment_entries`（1000，1..10000）、`target_segment_raw_bytes`（4194304，1..16777216）、`idle_seal_after`（24h，> 0）、`owner_ttl`（10m，≥ 5m）、`max_segments_per_job`（20，1..100）。
 
+## 第二阶段实现（Prune）
+
+- **删除上限**：每次仅删除从 `pruned_through_seq + 1` 开始的连续前缀，且 `upper ≤ min(sealed_through_seq, compacted_through_seq)`，保证 Worker 冷加载 `(compacted, tail]`、最新 Checkpoint 与导出路径不受影响。
+- **空闲判定**：仅当 `harness_thread_state` 不存在、`execution IS NULL` 或 `execution->>'state' IN ('completed', 'failed', 'interrupted')` 时允许清理，其它状态（含未来未知状态）一律保守跳过。
+- **最小年龄与重放论证**：逐行检查 `created_at < now - prune_min_age`（默认 168h，最小 24h），遇首条不满足即截断，用于覆盖迟到的压缩重放与旧 Worker 请求（依赖 60s 租约和 epoch 围栏）。
+- **删除前回读校验**：查询与待删区间重叠且 `state = 'attached'` 的段，确认连续覆盖后逐段读取解码，并与 PG 原文对应子区间做逐字节比较；缺失、损坏或不一致均记录错误日志并拒绝删除。
+- **锁顺序与冲突处理**：删除事务依次执行 `SET LOCAL lock_timeout = '200ms'`、`SET LOCAL oma.allow_history_prune = 'on'`、查本批可见消息时间、**先** `DELETE` 历史行、**再** `FOR UPDATE` 锁 `harness_thread_state` 复核空闲、**最后** `FOR UPDATE` 锁 `harness_thread_hierarchy` 复核水位与 `FOR SHARE` 检查段覆盖，推进 `pruned_through_seq`；与删除会话（先历史行再 state 再 hierarchy）和租约写入（先 state 再 hierarchy 再插新行）不形成锁环。遇 `ErrHarnessPruneBlocked` 或 `55P03`/`40P01`/`40001` 时记录 Warn 日志并正常结束，等待下一轮 sweep 重试。
+- **`latest_message_at` 兜底**：删除前按全表 `notDiscardedTurn` 计算本批最后一条可见消息的 `created_at` 写入 `pruned_latest_message_at`（无则保留原值）；`discardUnvalidatedHarnessHistory` 在 `FindLatestVisibleMessageAt` 未找到可见消息时使用 `pruned_latest_message_at` 而非置空。
+- **触发器守卫**：迁移 `00225` 扩展 `guard_harness_history_immutable()`，仅在 `oma.allow_history_prune = 'on'` 且 `OLD.entry_seq <= sealed_through_seq AND OLD.entry_seq <= compacted_through_seq` 时放行删除，其它情况维持原拒绝语义。
+- **配置项**（无论开关是否开启均校验，受 `dry_run` 约束）：`prune_enabled`（默认 `false`）、`prune_min_age`（默认 `168h`，≥ `24h`）、`prune_batch_rows`（默认 `500`，`1..500`）、`prune_max_rows_per_job`（默认 `50000`，`1..50000`）。
+
 ## 运行保障
 
 - 限制后台并发、单次扫描和解压预算，S3 请求设超时并退避重试。归档积压不触发业务写入或调度限流。
@@ -94,5 +105,5 @@ Manifest 记录归属、段 UUID、序号范围、条数、对象路径、`codec
 
 1. **只封段**。保留全部 PG 行，验证并发追加、上传中断、执行权接管、迟到上传及删除会话与导出并发。
 2. **验证隔离与完整性**。逐条比对导出结果与 PG 原文，覆盖并发清理和跨段读取。模拟归档不可用、缓存清空，验证跨节点恢复、中断、重试和子线程执行。延迟预热遇到已清理区间时须安全放弃，不能写入残缺缓存。
-3. **验证删除安全性**。覆盖多次压缩后旧 Checkpoint 可回收、长 Turn 结束后清理恢复、清理后丢弃新回合仍能恢复消息时间。逐项验证输入、工具结果、系统提示、技能、时间和 MCP 注入 ID 跨压缩重试时的 `HasMessageID`、`AppendEntries` 与 `HasInvalidMessageID` 行为，确保不重复追加。
-4. **灰度清理**。通过上述验证后，按线程逐步清理已压缩历史。出现异常先停清理，按需从已校验的归档段恢复并核对缺失行。
+3. **验证删除安全性**（对应 `prune_enabled: true`、`dry_run: true`）。覆盖多次压缩后旧 Checkpoint 可回收、长 Turn 结束后清理恢复、清理后丢弃新回合仍能恢复消息时间。逐项验证输入、工具结果、系统提示、技能、时间和 MCP 注入 ID 跨压缩重试时的 `HasMessageID`、`AppendEntries` 与 `HasInvalidMessageID` 行为，确保不重复追加。
+4. **灰度清理**（对应 `prune_enabled: true`、`dry_run: false`）。通过上述验证后，按线程逐步清理已压缩历史。出现异常先停清理，按需从已校验的归档段恢复并核对缺失行。

@@ -177,6 +177,9 @@ func testPolicy() config.HarnessTranscriptConfig {
 		IdleSealAfter:         24 * time.Hour,
 		OwnerTTL:              5 * time.Minute,
 		MaxSegmentsPerJob:     20,
+		PruneMinAge:           168 * time.Hour,
+		PruneBatchRows:        500,
+		PruneMaxRowsPerJob:    50000,
 	}
 }
 

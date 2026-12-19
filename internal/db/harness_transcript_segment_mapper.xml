@@ -25,6 +25,18 @@
         from_seq, to_seq, entry_count, codec, bucket, object_key,
         size_bytes, raw_bytes, sha256, state, owner_token, owner_expires_at
     </sql>
+    <sql id="executionIdle">
+        (st.execution IS NULL OR st.execution-&gt;&gt;'state' IN ('completed', 'failed', 'interrupted'))
+    </sql>
+    <sql id="notDiscardedTurn">
+        (h.turn_uuid IS NULL OR NOT EXISTS (
+            SELECT 1 FROM harness_conversation_history d
+            WHERE d.session_uuid = h.session_uuid
+              AND d.thread_uuid = h.thread_uuid
+              AND d.entry_kind = 'turn_discarded'
+              AND d.turn_uuid = h.turn_uuid
+        ))
+    </sql>
 
     <update id="BeginRepeatableReadOnly" result="exec">
         SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
@@ -218,4 +230,119 @@
           AND seg.uuid = CAST(job.payload-&gt;&gt;'resource_id' AS uuid)
           AND seg.state = 'deleting'
     </delete>
+
+    <select id="ListAttachedSegmentsOverlapping" resultType="harnessTranscriptSegmentRow">
+        SELECT <include refid="segmentColumns"/>
+        FROM harness_transcript_segments
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND state = 'attached'
+          AND from_seq &lt;= #{toSeq}
+          AND to_seq &gt;= #{fromSeq}
+        ORDER BY from_seq
+    </select>
+
+    <select id="ListPruneCandidates" resultType="harnessPendingThreadRow">
+        SELECT h.session_uuid, h.thread_uuid
+        FROM harness_thread_hierarchy h
+        JOIN sessions s ON s.uuid = h.session_uuid
+        LEFT JOIN harness_thread_state st
+          ON st.session_uuid = h.session_uuid AND st.thread_uuid = h.thread_uuid
+        WHERE s.deleted_at IS NULL
+          AND h.pruned_through_seq &lt; LEAST(h.sealed_through_seq, h.compacted_through_seq)
+          AND <include refid="executionIdle"/>
+          <if test="afterThreadUUID != nil">AND h.thread_uuid &gt; #{afterThreadUUID}</if>
+          <if test="throughThreadUUID != nil">AND h.thread_uuid &lt;= #{throughThreadUUID}</if>
+        ORDER BY h.thread_uuid
+        LIMIT #{limit}
+    </select>
+
+    <select id="FindPruneState" result="optional" resultType="harnessPruneStateRow">
+        SELECT h.pruned_through_seq, h.sealed_through_seq, h.compacted_through_seq, h.tail_seq,
+               <include refid="executionIdle"/> AS idle
+        FROM harness_thread_hierarchy h
+        JOIN sessions s ON s.uuid = h.session_uuid
+        LEFT JOIN harness_thread_state st
+          ON st.session_uuid = h.session_uuid AND st.thread_uuid = h.thread_uuid
+        WHERE h.session_uuid = #{sessionUUID}
+          AND h.thread_uuid = #{threadUUID}
+          AND s.deleted_at IS NULL
+    </select>
+
+    <select id="ListEntryTimes" resultType="harnessEntryTimeRow">
+        SELECT entry_seq, created_at
+        FROM harness_conversation_history
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND entry_seq &gt; #{afterSeq}
+          AND entry_seq &lt;= #{upToSeq}
+        ORDER BY entry_seq
+        LIMIT #{limit}
+    </select>
+
+    <update id="BeginPrune" result="exec">
+        SET LOCAL lock_timeout = '200ms'
+    </update>
+
+    <update id="AllowHistoryPrune" result="exec">
+        SET LOCAL oma.allow_history_prune = 'on'
+    </update>
+
+    <select id="FindLatestVisibleMessageInRange" result="optional" resultType="harnessMessageTimeRow">
+        SELECT h.created_at
+        FROM harness_conversation_history h
+        WHERE h.session_uuid = #{sessionUUID}
+          AND h.thread_uuid = #{threadUUID}
+          AND h.entry_seq &gt;= #{fromSeq}
+          AND h.entry_seq &lt;= #{toSeq}
+          AND h.entry_kind = 'message'
+          AND <include refid="notDiscardedTurn"/>
+        ORDER BY h.entry_seq DESC
+        LIMIT 1
+    </select>
+
+    <delete id="DeletePrunableEntries" result="rows">
+        DELETE FROM harness_conversation_history
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND entry_seq &gt;= #{fromSeq}
+          AND entry_seq &lt;= #{toSeq}
+    </delete>
+
+    <select id="LockThreadExecutionIdle" result="optional" resultType="harnessIdleRow">
+        SELECT (execution IS NULL OR execution-&gt;&gt;'state' IN ('completed', 'failed', 'interrupted')) AS idle
+        FROM harness_thread_state
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+        FOR UPDATE
+    </select>
+
+    <select id="LockPruneWatermarks" result="optional" resultType="harnessPruneLockRow">
+        SELECT pruned_through_seq, sealed_through_seq, compacted_through_seq, tail_seq
+        FROM harness_thread_hierarchy
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+        FOR UPDATE
+    </select>
+
+    <select id="CountAttachedCoverage" resultType="harnessSegmentRangeRow">
+        SELECT from_seq, to_seq
+        FROM harness_transcript_segments
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND state = 'attached'
+          AND from_seq &lt;= #{toSeq}
+          AND to_seq &gt;= #{fromSeq}
+        ORDER BY from_seq
+        FOR SHARE
+    </select>
+
+    <update id="AdvancePrunedThroughSeq" result="rows">
+        UPDATE harness_thread_hierarchy
+        SET pruned_through_seq = #{toSeq},
+            pruned_latest_message_at = COALESCE(#{latest}, pruned_latest_message_at)
+        WHERE session_uuid = #{sessionUUID}
+          AND thread_uuid = #{threadUUID}
+          AND pruned_through_seq = #{fromSeq} - 1
+    </update>
 </mapper>

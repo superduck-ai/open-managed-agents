@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/riverjobs"
 )
 
@@ -32,7 +33,7 @@ type sealArgs struct {
 
 func (sealArgs) Kind() string { return "harness_transcript_seal" }
 
-func (sealArgs) InsertOpts() river.InsertOpts {
+func uniqueQueueInsertOpts() river.InsertOpts {
 	return river.InsertOpts{
 		Queue: Queue,
 		UniqueOpts: river.UniqueOpts{
@@ -48,9 +49,20 @@ func (sealArgs) InsertOpts() river.InsertOpts {
 	}
 }
 
+func (sealArgs) InsertOpts() river.InsertOpts { return uniqueQueueInsertOpts() }
+
+type pruneArgs struct {
+	SessionUUID string `json:"session_uuid"`
+	ThreadUUID  string `json:"thread_uuid"`
+}
+
+func (pruneArgs) Kind() string                 { return "harness_transcript_prune" }
+func (pruneArgs) InsertOpts() river.InsertOpts { return uniqueQueueInsertOpts() }
+
 func (s *Service) Register(workers *river.Workers) {
 	river.AddWorker(workers, &sweepWorker{service: s})
 	river.AddWorker(workers, &sealWorker{service: s})
+	river.AddWorker(workers, &pruneWorker{service: s})
 }
 
 func (s *Service) Configure(ctx context.Context, client *river.Client[*sql.Tx]) error {
@@ -90,7 +102,58 @@ func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) error {
 			return err
 		}
 	}
+	if !s.policy.PruneEnabled {
+		return nil
+	}
+	pruneTargets, err := s.pruneTargets(ctx, uuid.NewString(), sweepPageSize, sweepMaxPages)
+	if err != nil {
+		return err
+	}
+	for _, target := range pruneTargets {
+		if _, err := client.Insert(ctx, target, nil); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func scanRotating(
+	ctx context.Context,
+	start string,
+	pageSize, maxPages int,
+	fetch func(ctx context.Context, after, through *string, limit int) ([]db.HarnessTranscriptThreadRef, error),
+) ([]db.HarnessTranscriptThreadRef, error) {
+	seen := make(map[db.HarnessTranscriptThreadRef]struct{})
+	var out []db.HarnessTranscriptThreadRef
+	remaining := pageSize * maxPages
+	ranges := [2][2]*string{
+		{&start, nil},
+		{nil, &start},
+	}
+	for _, bounds := range ranges {
+		after, through := bounds[0], bounds[1]
+		for remaining > 0 {
+			limit := min(pageSize, remaining)
+			batch, err := fetch(ctx, after, through, limit)
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range batch {
+				if _, ok := seen[ref]; ok {
+					continue
+				}
+				seen[ref] = struct{}{}
+				out = append(out, ref)
+			}
+			remaining -= len(batch)
+			if len(batch) < limit {
+				break
+			}
+			last := batch[len(batch)-1].ThreadUUID
+			after = &last
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) sweepTargets(ctx context.Context, start string, pageSize, maxPages int) ([]sealArgs, error) {
@@ -111,31 +174,36 @@ func (s *Service) sweepTargets(ctx context.Context, start string, pageSize, maxP
 		add(sealArgs{SessionUUID: ref.SessionUUID, ThreadUUID: ref.ThreadUUID})
 	}
 	idleBefore := time.Now().UTC().Add(-s.policy.IdleSealAfter)
-	remaining := pageSize * maxPages
-	ranges := [2][2]*string{
-		{&start, nil},
-		{nil, &start},
-	}
-	for _, bounds := range ranges {
-		after, through := bounds[0], bounds[1]
-		for remaining > 0 {
-			limit := min(pageSize, remaining)
-			candidates, err := s.database.ListHarnessSealCandidates(ctx, after, through, int64(s.policy.TargetSegmentEntries), idleBefore, limit)
-			if err != nil {
-				return nil, err
-			}
-			for _, thread := range candidates {
-				add(sealArgs{SessionUUID: thread.SessionUUID, ThreadUUID: thread.ThreadUUID})
-			}
-			remaining -= len(candidates)
-			if len(candidates) < limit {
-				break
-			}
-			last := candidates[len(candidates)-1].ThreadUUID
-			after = &last
+	refs, err := scanRotating(ctx, start, pageSize, maxPages, func(ctx context.Context, after, through *string, limit int) ([]db.HarnessTranscriptThreadRef, error) {
+		candidates, err := s.database.ListHarnessSealCandidates(ctx, after, through, int64(s.policy.TargetSegmentEntries), idleBefore, limit)
+		if err != nil {
+			return nil, err
 		}
+		out := make([]db.HarnessTranscriptThreadRef, len(candidates))
+		for i, thread := range candidates {
+			out[i] = db.HarnessTranscriptThreadRef{SessionUUID: thread.SessionUUID, ThreadUUID: thread.ThreadUUID}
+		}
+		return out, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range refs {
+		add(sealArgs{SessionUUID: ref.SessionUUID, ThreadUUID: ref.ThreadUUID})
 	}
 	return targets, nil
+}
+
+func (s *Service) pruneTargets(ctx context.Context, start string, pageSize, maxPages int) ([]pruneArgs, error) {
+	refs, err := scanRotating(ctx, start, pageSize, maxPages, s.database.ListHarnessPruneCandidates)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]pruneArgs, len(refs))
+	for i, ref := range refs {
+		out[i] = pruneArgs{SessionUUID: ref.SessionUUID, ThreadUUID: ref.ThreadUUID}
+	}
+	return out, nil
 }
 
 type sealWorker struct {
@@ -158,3 +226,17 @@ func (w *sealWorker) Work(ctx context.Context, job *river.Job[sealArgs]) error {
 }
 
 func (*sealWorker) Timeout(*river.Job[sealArgs]) time.Duration { return sealJobTimeout }
+
+type pruneWorker struct {
+	river.WorkerDefaults[pruneArgs]
+	service *Service
+}
+
+func (w *pruneWorker) Work(ctx context.Context, job *river.Job[pruneArgs]) error {
+	if !w.service.policy.Enabled || !w.service.policy.PruneEnabled {
+		return nil
+	}
+	return w.service.PruneThread(ctx, job.Args.SessionUUID, job.Args.ThreadUUID)
+}
+
+func (*pruneWorker) Timeout(*river.Job[pruneArgs]) time.Duration { return sealJobTimeout }

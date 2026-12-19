@@ -332,7 +332,7 @@ func discardUnvalidatedHarnessHistory(ctx context.Context, mapper HarnessConvers
 		ts := latestRow.CreatedAt
 		state.LatestMessageAt = &ts
 	} else {
-		state.LatestMessageAt = nil
+		state.LatestMessageAt = state.PrunedLatestMessageAt
 	}
 	state.SetLatestMessageNow = false
 	return nil

@@ -66,6 +66,19 @@ type HarnessTranscriptSnapshot struct {
 	Segments         []HarnessTranscriptSegment
 }
 
+type HarnessPruneState struct {
+	PrunedThroughSeq    int64
+	SealedThroughSeq    int64
+	CompactedThroughSeq int64
+	TailSeq             int64
+	Idle                bool
+}
+
+type HarnessTranscriptEntryTime struct {
+	Seq       int64
+	CreatedAt time.Time
+}
+
 func durationSeconds(d time.Duration) int64 {
 	if d <= 0 {
 		return 0
@@ -320,4 +333,133 @@ func (d *DB) ScheduleHarnessSegmentCleanup(ctx context.Context, limit int) (int,
 		return nil
 	})
 	return requeued, err
+}
+
+func (d *DB) ListHarnessPruneCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, limit int) ([]HarnessTranscriptThreadRef, error) {
+	rows, err := NewHarnessTranscriptSegmentMapper(d.mapperDB).ListPruneCandidates(ctx, afterThreadUUID, throughThreadUUID, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]HarnessTranscriptThreadRef, len(rows))
+	for i, row := range rows {
+		out[i] = HarnessTranscriptThreadRef(row)
+	}
+	return out, nil
+}
+
+func (d *DB) FindHarnessPruneState(ctx context.Context, sessionUUID, threadUUID string) (HarnessPruneState, bool, error) {
+	row, found, err := NewHarnessTranscriptSegmentMapper(d.mapperDB).FindPruneState(ctx, sessionUUID, threadUUID)
+	if err != nil || !found {
+		return HarnessPruneState{}, false, err
+	}
+	return HarnessPruneState(row), true, nil
+}
+
+func (d *DB) ListHarnessEntryTimes(ctx context.Context, sessionUUID, threadUUID string, afterSeq, upToSeq int64, limit int) ([]HarnessTranscriptEntryTime, error) {
+	rows, err := NewHarnessTranscriptSegmentMapper(d.mapperDB).ListEntryTimes(ctx, sessionUUID, threadUUID, afterSeq, upToSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]HarnessTranscriptEntryTime, len(rows))
+	for i, row := range rows {
+		out[i] = HarnessTranscriptEntryTime(row)
+	}
+	return out, nil
+}
+
+func (d *DB) ListAttachedHarnessSegmentsOverlapping(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) ([]HarnessTranscriptSegment, error) {
+	rows, err := NewHarnessTranscriptSegmentMapper(d.mapperDB).ListAttachedSegmentsOverlapping(ctx, sessionUUID, threadUUID, fromSeq, toSeq)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]HarnessTranscriptSegment, len(rows))
+	for i, row := range rows {
+		out[i] = HarnessTranscriptSegment(row)
+	}
+	return out, nil
+}
+
+func coversRange(ranges []harnessSegmentRangeRow, fromSeq, toSeq int64) bool {
+	if len(ranges) == 0 || ranges[0].FromSeq > fromSeq {
+		return false
+	}
+	covered := ranges[0].ToSeq
+	for _, r := range ranges[1:] {
+		if r.FromSeq > covered+1 {
+			return false
+		}
+		if r.ToSeq > covered {
+			covered = r.ToSeq
+		}
+	}
+	return covered >= toSeq
+}
+
+func (d *DB) PruneHarnessEntries(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) error {
+	if fromSeq <= 0 || toSeq < fromSeq {
+		return ErrHarnessPruneBlocked
+	}
+	wantRows := toSeq - fromSeq + 1
+	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewHarnessTranscriptSegmentMapper(executor)
+		if err := mapper.BeginPrune(ctx); err != nil {
+			return err
+		}
+		if err := mapper.AllowHistoryPrune(ctx); err != nil {
+			return err
+		}
+		latestRow, hasLatest, err := mapper.FindLatestVisibleMessageInRange(ctx, sessionUUID, threadUUID, fromSeq, toSeq)
+		if err != nil {
+			return err
+		}
+		var latest *time.Time
+		if hasLatest {
+			ts := latestRow.CreatedAt
+			latest = &ts
+		}
+		deleted, err := mapper.DeletePrunableEntries(ctx, sessionUUID, threadUUID, fromSeq, toSeq)
+		if err != nil {
+			return err
+		}
+		if deleted != wantRows {
+			return ErrHarnessPruneBlocked
+		}
+		idleRow, hasState, err := mapper.LockThreadExecutionIdle(ctx, sessionUUID, threadUUID)
+		if err != nil {
+			return err
+		}
+		if hasState && !idleRow.Idle {
+			return ErrHarnessPruneBlocked
+		}
+		wm, found, err := mapper.LockPruneWatermarks(ctx, sessionUUID, threadUUID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return ErrNotFound
+		}
+		if wm.PrunedThroughSeq != fromSeq-1 || toSeq > min(wm.SealedThroughSeq, wm.CompactedThroughSeq) {
+			return ErrHarnessPruneBlocked
+		}
+		coverage, err := mapper.CountAttachedCoverage(ctx, sessionUUID, threadUUID, fromSeq, toSeq)
+		if err != nil {
+			return err
+		}
+		if !coversRange(coverage, fromSeq, toSeq) {
+			return ErrHarnessPruneBlocked
+		}
+		updated, err := mapper.AdvancePrunedThroughSeq(ctx, sessionUUID, threadUUID, fromSeq, toSeq, latest)
+		if err != nil {
+			return err
+		}
+		if updated != 1 {
+			return ErrHarnessPruneBlocked
+		}
+		return nil
+	})
+}
+
+func IsHarnessPruneContention(err error) bool {
+	pgErr, ok := postgresError(err)
+	return ok && (pgErr.Code == "55P03" || pgErr.Code == "40P01" || pgErr.Code == "40001")
 }

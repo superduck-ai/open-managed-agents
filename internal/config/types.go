@@ -397,6 +397,10 @@ type HarnessTranscriptConfig struct {
 	IdleSealAfter         time.Duration `yaml:"idle_seal_after"`
 	OwnerTTL              time.Duration `yaml:"owner_ttl"`
 	MaxSegmentsPerJob     int           `yaml:"max_segments_per_job"`
+	PruneEnabled          bool          `yaml:"prune_enabled"`
+	PruneMinAge           time.Duration `yaml:"prune_min_age"`
+	PruneBatchRows        int           `yaml:"prune_batch_rows"`
+	PruneMaxRowsPerJob    int           `yaml:"prune_max_rows_per_job"`
 }
 
 type BrainImageAttachmentConfig struct {

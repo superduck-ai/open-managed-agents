@@ -28,3 +28,5 @@ var ErrChannelCredentialUserRequired = errors.New("channel workspace credential 
 var ErrHarnessSegmentConflict = errors.New("harness transcript segment conflicts with persisted state")
 
 var ErrHarnessSegmentOwnership = errors.New("harness transcript segment ownership lost")
+
+var ErrHarnessPruneBlocked = errors.New("harness transcript prune blocked by concurrent state")

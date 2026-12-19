@@ -19,6 +19,11 @@ func TestHarnessTranscriptConfiguration(t *testing.T) {
 		func(c *HarnessTranscriptConfig) { c.OwnerTTL = 4 * time.Minute },
 		func(c *HarnessTranscriptConfig) { c.MaxSegmentsPerJob = 0 },
 		func(c *HarnessTranscriptConfig) { c.MaxSegmentsPerJob = 101 },
+		func(c *HarnessTranscriptConfig) { c.PruneMinAge = 23 * time.Hour },
+		func(c *HarnessTranscriptConfig) { c.PruneBatchRows = 0 },
+		func(c *HarnessTranscriptConfig) { c.PruneBatchRows = 501 },
+		func(c *HarnessTranscriptConfig) { c.PruneMaxRowsPerJob = 0 },
+		func(c *HarnessTranscriptConfig) { c.PruneMaxRowsPerJob = 50001 },
 	} {
 		cfg := original
 		mutate(&cfg)
@@ -26,10 +31,10 @@ func TestHarnessTranscriptConfiguration(t *testing.T) {
 			t.Fatalf("unsafe configuration accepted: %+v", cfg)
 		}
 	}
-	if original.Enabled || !original.DryRun {
+	if original.Enabled || !original.DryRun || original.PruneEnabled {
 		t.Fatalf("unsafe defaults: %+v", original)
 	}
-	if original.TargetSegmentEntries != 1000 || original.TargetSegmentRawBytes != 4194304 || original.IdleSealAfter != 24*time.Hour || original.OwnerTTL != 10*time.Minute || original.MaxSegmentsPerJob != 20 {
+	if original.TargetSegmentEntries != 1000 || original.TargetSegmentRawBytes != 4194304 || original.IdleSealAfter != 24*time.Hour || original.OwnerTTL != 10*time.Minute || original.MaxSegmentsPerJob != 20 || original.PruneMinAge != 168*time.Hour || original.PruneBatchRows != 500 || original.PruneMaxRowsPerJob != 50000 {
 		t.Fatalf("incorrect defaults: %+v", original)
 	}
 	input := newYAMLConfig()

@@ -143,11 +143,18 @@ type sealWorker struct {
 	service *Service
 }
 
+func sealJobError(err error) error {
+	if errors.Is(err, ErrSegmentTooLarge) {
+		return river.JobCancel(err)
+	}
+	return err
+}
+
 func (w *sealWorker) Work(ctx context.Context, job *river.Job[sealArgs]) error {
 	if !w.service.policy.Enabled {
 		return nil
 	}
-	return w.service.SealThread(ctx, job.Args.SessionUUID, job.Args.ThreadUUID)
+	return sealJobError(w.service.SealThread(ctx, job.Args.SessionUUID, job.Args.ThreadUUID))
 }
 
 func (*sealWorker) Timeout(*river.Job[sealArgs]) time.Duration { return sealJobTimeout }

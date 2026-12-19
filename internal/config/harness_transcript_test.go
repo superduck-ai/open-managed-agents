@@ -13,7 +13,7 @@ func TestHarnessTranscriptConfiguration(t *testing.T) {
 		func(c *HarnessTranscriptConfig) { c.TargetSegmentEntries = 0 },
 		func(c *HarnessTranscriptConfig) { c.TargetSegmentEntries = 10001 },
 		func(c *HarnessTranscriptConfig) { c.TargetSegmentRawBytes = 0 },
-		func(c *HarnessTranscriptConfig) { c.TargetSegmentRawBytes = 33554433 },
+		func(c *HarnessTranscriptConfig) { c.TargetSegmentRawBytes = 16777217 },
 		func(c *HarnessTranscriptConfig) { c.IdleSealAfter = 0 },
 		func(c *HarnessTranscriptConfig) { c.IdleSealAfter = -time.Second },
 		func(c *HarnessTranscriptConfig) { c.OwnerTTL = 4 * time.Minute },

@@ -9,8 +9,8 @@ func ValidateHarnessTranscript(cfg HarnessTranscriptConfig) error {
 	if cfg.TargetSegmentEntries < 1 || cfg.TargetSegmentEntries > 10000 {
 		return fmt.Errorf("harness_transcript requires target_segment_entries in 1..10000")
 	}
-	if cfg.TargetSegmentRawBytes < 1 || cfg.TargetSegmentRawBytes > 32*1024*1024 {
-		return fmt.Errorf("harness_transcript requires target_segment_raw_bytes in 1..33554432")
+	if cfg.TargetSegmentRawBytes < 1 || cfg.TargetSegmentRawBytes > 16*1024*1024 {
+		return fmt.Errorf("harness_transcript requires target_segment_raw_bytes in 1..16777216")
 	}
 	if cfg.IdleSealAfter <= 0 {
 		return fmt.Errorf("harness_transcript requires positive idle_seal_after")

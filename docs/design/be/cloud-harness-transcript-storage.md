@@ -80,9 +80,10 @@ Manifest 记录归属、段 UUID、序号范围、条数、对象路径、`codec
 - 导出使用 `REPEATABLE READ READ ONLY` 快照，PG 尾部按约 4 MiB 正文分批读取（单条超大时单独一批）并流式写入临时文件，再顺序流式输出各 S3 段与尾部；输出过程持续检查取消，整体超时 30 分钟、单对象读取超时 2 分钟，均严格小于 1 小时删除宽限期；导出 CLI 为 `cmd/harness-transcript`，接受 `-session`、`-thread`、`-out` 并通过临时文件原子落盘。4 MiB 批预算不约束单条超大记录，导出内存峰值由最大单条决定（实测 35 MiB 单条约 3 倍分配）；导出为运维 CLI，暂不实现单条流式路径。
 - 清理：以 `uuid` 定位和排序；`deleting` 段入队超过 24 小时仍未删除时重新入队并记录 Warn 日志；暂不做无引用对象巡检（以 Manifest 行驱动回收，`delete_after` 覆盖迟到上传）。
 - 已知限制：会话删除后，若旧上传在对象 GC 完成之后才在 S3 落盘，会留下无 Manifest 引用的对象；不在 Attach 失败时直接删对象（新所有者可能已复用），后续以低频无引用对象对账补偿。
-- 迁移 `00223` 回滚要求 `harness_transcript_segments` 表为空且无 `pruned_through_seq > 0` 的线程。
+- 迁移 `00223` 回滚要求 `harness_transcript_segments` 表为空且无 `pruned_through_seq > 0` 的线程；水位 `CHECK` 约束在 `00223` 中以 `NOT VALID` 添加，由 `00224` 单独执行 `VALIDATE CONSTRAINT`，避免长锁阻塞热写。
 - 不为 `tail_seq > sealed_through_seq` 建部分索引：谓词列包含 `tail_seq` 会使每次追加失去 HOT 更新。
-- 配置项位于 `harness_transcript`（默认 `enabled: false`、`dry_run: true`）：`target_segment_entries`（1000，1..10000）、`target_segment_raw_bytes`（4194304，1..33554432）、`idle_seal_after`（24h，> 0）、`owner_ttl`（10m，≥ 5m）、`max_segments_per_job`（20，1..100）。
+- 超过编解码上限（64 MiB）的条目返回 `ErrSegmentTooLarge` 并通过 `river.JobCancel` 取消任务、记录错误日志供告警人工处理；sweep 仍会周期性重新选中该线程。
+- 配置项位于 `harness_transcript`（默认 `enabled: false`、`dry_run: true`）：`target_segment_entries`（1000，1..10000）、`target_segment_raw_bytes`（4194304，1..16777216）、`idle_seal_after`（24h，> 0）、`owner_ttl`（10m，≥ 5m）、`max_segments_per_job`（20，1..100）。
 
 ## 运行保障
 

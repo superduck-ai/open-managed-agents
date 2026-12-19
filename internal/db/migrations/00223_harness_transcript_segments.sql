@@ -8,7 +8,7 @@ ALTER TABLE harness_thread_hierarchy
         AND pruned_through_seq <= sealed_through_seq
         AND sealed_through_seq <= tail_seq
         AND pruned_through_seq <= compacted_through_seq
-    );
+    ) NOT VALID;
 
 CREATE TABLE harness_transcript_segments (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -45,6 +45,10 @@ CREATE UNIQUE INDEX harness_transcript_segments_pending_key
 CREATE UNIQUE INDEX harness_transcript_segments_range_key
     ON harness_transcript_segments (session_uuid, thread_uuid, from_seq)
     WHERE state <> 'deleting';
+
+CREATE INDEX harness_transcript_segments_expired_pending_idx
+    ON harness_transcript_segments (owner_expires_at)
+    WHERE state = 'pending';
 
 CREATE INDEX harness_transcript_segments_cleanup_idx
     ON harness_transcript_segments (delete_after, uuid)

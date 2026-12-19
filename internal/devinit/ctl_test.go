@@ -465,6 +465,37 @@ func TestE2BSandboxMetadataLabelParsesHarnessSandboxUUID(t *testing.T) {
 	}
 }
 
+func TestShouldInitServerCluster(t *testing.T) {
+	root := t.TempDir()
+	genDir := filepath.Join(root, ".run", "generated")
+	if err := os.MkdirAll(genDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := controlEnvironment{
+		root: root,
+		state: State{
+			Runtime: &StackPorts{APIServerPorts: []int{40300, 40301, 40302}},
+		},
+	}
+	if !shouldInitServerCluster(env, 3, ControlOptions{ReuseBuild: false}) {
+		t.Fatal("expected true when ReuseBuild is false")
+	}
+	if !shouldInitServerCluster(controlEnvironment{root: root}, 3, ControlOptions{ReuseBuild: true}) {
+		t.Fatal("expected true when runtime is nil")
+	}
+	if !shouldInitServerCluster(env, 3, ControlOptions{ReuseBuild: true}) {
+		t.Fatal("expected true when config files are missing")
+	}
+	for i := 1; i <= 3; i++ {
+		if err := os.WriteFile(filepath.Join(genDir, fmt.Sprintf("config.server-%d.yaml", i)), []byte("server:\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if shouldInitServerCluster(env, 3, ControlOptions{ReuseBuild: true}) {
+		t.Fatal("expected false when ReuseBuild is true and all server ports/configs exist")
+	}
+}
+
 func awaitClusterReady(t *testing.T, root string) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)

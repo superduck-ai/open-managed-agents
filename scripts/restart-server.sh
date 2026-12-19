@@ -222,6 +222,16 @@ if [[ "$BOUND" -eq 0 ]]; then
 fi
 
 SERVER_BINARY="$REPO_ROOT/tmp/dev-server/exe/open-managed-agents"
+DEV_INIT_BINARY="$REPO_ROOT/tmp/dev-ctl/exe/dev-init"
+
+run_dev_init() {
+  if [[ "$REUSE_BUILD" -eq 1 && -x "$DEV_INIT_BINARY" ]]; then
+    "$DEV_INIT_BINARY" "$@"
+  else
+    go run ./cmd/dev-init "$@"
+  fi
+}
+
 if [[ "$START_LOCKED" -ne 1 ]]; then
   if [[ "$REUSE_BUILD" -ne 1 || ! -x "$SERVER_BINARY" ]]; then
     "$REPO_ROOT/scripts/generate-go.sh" --cached
@@ -233,6 +243,9 @@ if [[ "$START_LOCKED" -ne 1 ]]; then
     trap - EXIT
   fi
   cd "$REPO_ROOT"
+  if [[ "$REUSE_BUILD" -eq 1 && -x "$DEV_INIT_BINARY" ]]; then
+    exec "$DEV_INIT_BINARY" start-locked bash "$SCRIPT_DIR/restart-server.sh" --start-locked ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
+  fi
   exec go run ./cmd/dev-init start-locked bash "$SCRIPT_DIR/restart-server.sh" --start-locked ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}
 fi
 
@@ -259,7 +272,7 @@ prepare_full_cluster() {
     [[ -n "$old_port" ]] && SERVER_PORTS+=("$old_port")
   done < <(probe_free_ports 40300 "$REPLICA_COUNT" "${current_lb_port:-0}")
   csv="$(IFS=,; echo "${SERVER_PORTS[*]}")"
-  (cd "$REPO_ROOT" && go run ./cmd/dev-init set-runtime --api-server-ports "$csv")
+  (cd "$REPO_ROOT" && run_dev_init set-runtime --api-server-ports "$csv")
   lb_port="$(previous_runtime_port api_port)"
   if [[ -z "$lb_port" ]]; then
     lb_port="${SERVER_PORTS[0]}"
@@ -286,7 +299,7 @@ else
       replacement_port="$(probe_free_ports 40300 1 "${current_lb_port:-0}" "${SERVER_PORTS[@]}")"
       SERVER_PORTS[$target_idx]="$replacement_port"
       csv="$(IFS=,; echo "${SERVER_PORTS[*]}")"
-      (cd "$REPO_ROOT" && go run ./cmd/dev-init set-runtime --api-server-ports "$csv")
+      (cd "$REPO_ROOT" && run_dev_init set-runtime --api-server-ports "$csv")
       lb_port="$(previous_runtime_port api_port)"
       [[ -n "$lb_port" ]] && portless alias "$API_ROUTE" "$lb_port"
     fi

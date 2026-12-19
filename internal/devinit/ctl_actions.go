@@ -251,7 +251,7 @@ func startServerReplicas(ctx context.Context, env controlEnvironment, servers []
 		var extraArgs []string
 		if env.bound {
 			extraArgs = append(extraArgs, strconv.Itoa(idx))
-			if fullClusterStopped && pos == 0 {
+			if fullClusterStopped && pos == 0 && shouldInitServerCluster(env, len(servers), opts) {
 				extraArgs = append(extraArgs, "--cluster-init")
 			}
 			if builtOnce {
@@ -286,6 +286,19 @@ func allServersStopped(servers []ServerReplicaStatus) bool {
 		}
 	}
 	return true
+}
+
+func shouldInitServerCluster(env controlEnvironment, replicaCount int, opts ControlOptions) bool {
+	if !opts.ReuseBuild || env.state.Runtime == nil || len(env.state.Runtime.APIServerPorts) < replicaCount {
+		return true
+	}
+	for i := 1; i <= replicaCount; i++ {
+		cfgPath := filepath.Join(env.root, ".run", "generated", fmt.Sprintf("config.server-%d.yaml", i))
+		if _, err := os.Stat(cfgPath); err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func awaitServerReplicaReady(ctx context.Context, env controlEnvironment, instance, previousPID int, timeout time.Duration, logLabel string) (ServerReplicaStatus, error) {

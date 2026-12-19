@@ -333,6 +333,15 @@ func (d *DB) GetSession(ctx context.Context, workspaceUUID string, externalID st
 	return row.session(), true, nil
 }
 
+func (d *DB) GetSessionCore(ctx context.Context, workspaceUUID string, externalID string) (Session, bool, error) {
+	mapper := NewSessionMapper(d.mapperDB)
+	row, found, err := mapper.FindByExternalIDWithoutActivity(ctx, workspaceUUID, externalID)
+	if err != nil || !found {
+		return Session{}, found, err
+	}
+	return row.session(), true, nil
+}
+
 func (d *DB) GetSessionByUUID(ctx context.Context, workspaceUUID string, sessionUUID string) (Session, bool, error) {
 	mapper := NewSessionMapper(d.mapperDB)
 	row, found, err := mapper.FindByUUID(ctx, workspaceUUID, sessionUUID)

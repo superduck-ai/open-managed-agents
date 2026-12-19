@@ -31,7 +31,8 @@ func (h *Handler) CreateEvaluationSession(ctx context.Context, principal auth.Pr
 	if err != nil {
 		return db.Session{}, invalidRequest(err)
 	}
-	return h.createFromBody(request, principal, body)
+	created, _, _, err := h.createFromBody(request, principal, body)
+	return created, err
 }
 
 func (h *Handler) ArchiveEvaluationSession(ctx context.Context, principal auth.Principal, sessionID string) error {

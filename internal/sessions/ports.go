@@ -33,7 +33,7 @@ func (h *Handler) retrievePortRoute(w http.ResponseWriter, r *http.Request) erro
 	if err != nil || !h.ports.PortAllowed(port) {
 		return invalidSessionPort(chi.URLParam(r, "port"))
 	}
-	session, err := h.authorizeSession(r, sessionID, sessionAccessRead)
+	session, err := h.authorizeSession(r, sessionID, sessionAccessReadCore)
 	if err != nil {
 		return err
 	}

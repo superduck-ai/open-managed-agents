@@ -6,6 +6,7 @@
 <mapper namespace="SessionUsageMapper">
     <select id="SumUsageTotals" result="optional" resultType="sessionUsageTotalsRow">
         SELECT
+            COUNT(*) AS model_request_end_count,
             COALESCE(SUM(CASE WHEN e.payload->'billing'->>'list_cost' ~ '^[0-9]+$'
                 THEN CAST(e.payload->'billing'->>'list_cost' AS bigint) END), 0) AS list_cost_cents,
             COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->>'input_tokens' ~ '^[0-9]+$'

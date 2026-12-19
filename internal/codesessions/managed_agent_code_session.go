@@ -258,11 +258,8 @@ func (s *Service) managedAgentRuntimeConfig(ctx context.Context, session db.Sess
 }
 
 func (s *Service) SandboxIngressToken(ctx context.Context, session db.Session, codeSessionID, sandboxUUID string) (string, error) {
-	credentials, err := s.db.GetCodeSessionCredentialContextForIssue(ctx, session.OrganizationUUID, session.WorkspaceUUID, codeSessionID)
+	credentials, err := s.db.GetCodeSessionCredentialContextForSandboxIssue(ctx, session.OrganizationUUID, session.WorkspaceUUID, codeSessionID, sandboxUUID)
 	if err != nil {
-		return "", err
-	}
-	if err := s.db.ValidateCodeSessionSandbox(ctx, session.OrganizationUUID, session.WorkspaceUUID, codeSessionID, sandboxUUID); err != nil {
 		return "", err
 	}
 	return s.credentials.IssueSandbox(sessionCredentialIdentity(credentials, 0), sandboxUUID)

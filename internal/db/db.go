@@ -19,6 +19,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
 	"github.com/superduck-ai/yourbatis"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 )
@@ -154,12 +155,24 @@ func newStandardDB(pool *pgxpool.Pool) *sql.DB {
 	return stdlib.OpenDBFromPool(pool)
 }
 
-func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+const defaultDBPoolMaxConns int32 = 28
+
+func parsePoolConfig(databaseURL string) (*pgxpool.Config, error) {
 	poolCfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, err
 	}
-	poolCfg.MaxConns = 10
+	if !hasPoolMaxConnsParam(databaseURL) {
+		poolCfg.MaxConns = defaultDBPoolMaxConns
+	}
+	return poolCfg, nil
+}
+
+func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
+	poolCfg, err := parsePoolConfig(databaseURL)
+	if err != nil {
+		return nil, err
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return nil, err
@@ -169,6 +182,15 @@ func openPool(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 		return nil, err
 	}
 	return pool, nil
+}
+
+func hasPoolMaxConnsParam(databaseURL string) bool {
+	connCfg, err := pgx.ParseConfig(databaseURL)
+	if err != nil {
+		return false
+	}
+	_, ok := connCfg.Config.RuntimeParams["pool_max_conns"]
+	return ok
 }
 
 func (d *DB) Close() {

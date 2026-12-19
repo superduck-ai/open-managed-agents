@@ -21,14 +21,14 @@ type runtimeBilling struct {
 }
 
 func (s *Service) billingContext(ctx context.Context, record db.CodeSession) (*runtimeBilling, error) {
-	session, found, err := s.db.GetSession(ctx, record.WorkspaceUUID, record.SessionExternalID)
+	session, found, err := s.db.GetSessionCore(ctx, record.WorkspaceUUID, record.SessionExternalID)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
 		return nil, db.ErrNotFound
 	}
-	totals, err := s.db.SumSessionUsageTotals(ctx, record.WorkspaceUUID, record.SessionExternalID)
+	totals, err := s.db.SumSessionUsageTotalsWithoutActivity(ctx, record.WorkspaceUUID, record.SessionExternalID)
 	if err != nil {
 		return nil, err
 	}

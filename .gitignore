@@ -99,3 +99,10 @@ AGENTS.override.md
 
 /.archify/
 artifacts
+
+# TLC / Apalache runtime artifacts
+_apalache-out/
+specs/**/states/
+/states/
+*_TTrace_*.tla
+*_TTrace_*.bin

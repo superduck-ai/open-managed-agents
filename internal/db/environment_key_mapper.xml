@@ -33,13 +33,26 @@
             SET last_used_at = NOW()
             WHERE key_hash = #{keyHash,sensitive=true}
             AND status = 'active'
+            AND EXISTS (
+                SELECT 1
+                FROM environments env
+                JOIN workspaces ws ON ws.uuid = env.workspace_uuid
+                WHERE env.uuid = environment_keys.environment_uuid
+                AND env.workspace_uuid = environment_keys.workspace_uuid
+                AND env.deleted_at IS NULL
+                AND env.archived_at IS NULL
+                AND ws.archived_at IS NULL
+            )
             RETURNING
                 uuid,
                 external_id,
                 organization_uuid,
                 workspace_uuid,
                 environment_uuid,
-                environment_external_id
+                environment_external_id,
+                status,
+                created_at,
+                last_used_at
         )
         SELECT
             updated.uuid,
@@ -48,8 +61,38 @@
             updated.workspace_uuid,
             workspaces.external_id AS workspace_external_id,
             updated.environment_uuid,
-            updated.environment_external_id
+            updated.environment_external_id,
+            updated.status,
+            updated.created_at,
+            updated.last_used_at
         FROM updated
         JOIN workspaces ON workspaces.uuid = updated.workspace_uuid
     </select>
+
+    <select id="ListByEnvironment" resultType="environmentKeyMapperRow">
+        SELECT
+            keys.uuid,
+            keys.external_id,
+            keys.organization_uuid,
+            keys.workspace_uuid,
+            workspaces.external_id AS workspace_external_id,
+            keys.environment_uuid,
+            keys.environment_external_id,
+            keys.status,
+            keys.created_at,
+            keys.last_used_at
+        FROM environment_keys keys
+        JOIN workspaces ON workspaces.uuid = keys.workspace_uuid
+        WHERE keys.workspace_uuid = #{workspaceUUID}
+        AND keys.environment_external_id = #{environmentExternalID}
+        ORDER BY keys.created_at DESC, keys.uuid DESC
+    </select>
+
+    <update id="RevokeByExternalID" result="rows">
+        UPDATE environment_keys
+        SET status = 'revoked'
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND environment_external_id = #{environmentExternalID}
+        AND external_id = #{externalID}
+    </update>
 </mapper>

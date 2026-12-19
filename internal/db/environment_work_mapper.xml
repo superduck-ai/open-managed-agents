@@ -186,6 +186,70 @@
         <include refid="sessionJoin"/>
     </select>
 
+    <select id="ReclaimExpiredForEnvironment" resultType="environmentWorkMapperRow">
+        WITH changed AS (
+            UPDATE environment_work
+            SET state = 'queued',
+                claimed_by_worker_id = #{workerID},
+                claim_expires_at = #{claimExpiresAt},
+                acknowledged_at = NULL,
+                latest_heartbeat_at = NULL,
+                heartbeat_ttl_seconds = NULL,
+                updated_at = NOW()
+            WHERE uuid = (
+                SELECT ew.uuid
+                FROM environment_work ew
+                JOIN environments env
+                  ON env.uuid = ew.environment_uuid
+                 AND env.workspace_uuid = ew.workspace_uuid
+                JOIN sessions s
+                  ON s.uuid = ew.session_uuid
+                 AND s.workspace_uuid = ew.workspace_uuid
+                WHERE ew.workspace_uuid = #{workspaceUUID}
+                AND ew.environment_external_id = #{environmentExternalID}
+                AND ew.deleted_at IS NULL
+                AND env.deleted_at IS NULL
+                AND env.archived_at IS NULL
+                AND env.config -&gt;&gt; 'type' = 'self_hosted'
+                AND s.deleted_at IS NULL
+                AND s.archived_at IS NULL
+                AND s.status &lt;&gt; 'terminated'
+                AND (
+                    (ew.state = 'starting' AND ew.latest_heartbeat_at IS NULL AND ew.acknowledged_at IS NOT NULL AND ew.acknowledged_at &lt;= #{startingReclaimBefore})
+                    OR
+                    (ew.state = 'active' AND ew.latest_heartbeat_at IS NOT NULL AND ew.latest_heartbeat_at + make_interval(secs =&gt; COALESCE(ew.heartbeat_ttl_seconds, 60)) &lt;= NOW())
+                )
+                ORDER BY ew.created_at ASC, ew.uuid ASC
+                LIMIT 1
+                FOR UPDATE OF ew SKIP LOCKED
+            )
+            RETURNING
+            <include refid="storageColumns"/>
+        )
+        SELECT
+        <include refid="columns"/>
+        FROM changed work
+        <include refid="sessionJoin"/>
+    </select>
+
+    <select id="RotateSecret" resultType="environmentWorkMapperRow">
+        WITH changed AS (
+            UPDATE environment_work
+            SET secret = #{secret,sensitive=true},
+                updated_at = NOW()
+            WHERE uuid = #{workUUID}
+            AND workspace_uuid = #{workspaceUUID}
+            AND environment_external_id = #{environmentExternalID}
+            AND deleted_at IS NULL
+            RETURNING
+            <include refid="storageColumns"/>
+        )
+        SELECT
+        <include refid="columns"/>
+        FROM changed work
+        <include refid="sessionJoin"/>
+    </select>
+
     <select id="ClaimNext" resultType="environmentWorkMapperRow">
         WITH changed AS (
             UPDATE environment_work
@@ -342,6 +406,9 @@
         WITH changed AS (
             UPDATE environment_work
             SET state = #{params.State},
+                acknowledged_at = COALESCE(acknowledged_at, NOW()),
+                started_at = COALESCE(started_at, NOW()),
+                claim_expires_at = NULL,
                 latest_heartbeat_at = NOW(),
                 heartbeat_ttl_seconds = #{params.TTLSeconds},
                 updated_at = NOW()
@@ -360,10 +427,13 @@
     <select id="Stop" resultType="environmentWorkMapperRow">
         WITH changed AS (
             UPDATE environment_work
-            SET state = #{params.State},
+            SET state = CASE
+                    WHEN state = 'stopped' THEN 'stopped'
+                    ELSE #{params.State}
+                END,
                 stop_requested_at = COALESCE(stop_requested_at, NOW()),
                 stopped_at = CASE
-                    WHEN #{params.State} = 'stopped' THEN COALESCE(stopped_at, NOW())
+                    WHEN state = 'stopped' OR #{params.State} = 'stopped' THEN COALESCE(stopped_at, NOW())
                     ELSE stopped_at
                 END,
                 updated_at = NOW()

@@ -137,7 +137,7 @@ func (h *Handler) createFromBody(r *http.Request, principal auth.Principal, body
 		return db.Session{}, err
 	}
 	var workSecret *string
-	if selfHostedMemoryCredentialRequired(env, resources) {
+	if selfHostedWorkCredentialRequired(env) {
 		secret, secretErr := auth.NewWorkSecret(auth.WorkTokenScope{WorkspaceUUID: principal.WorkspaceUUID, EnvironmentID: env.ExternalID, WorkID: workID})
 		if secretErr != nil {
 			return db.Session{}, internalError("Could not create work credential", secretErr)

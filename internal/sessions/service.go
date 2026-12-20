@@ -315,7 +315,7 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 func (h *Handler) retrieveRoute(w http.ResponseWriter, r *http.Request) error {
 	sessionID := chi.URLParam(r, "session_id")
 
-	session, err := h.authorizeSession(r, sessionID, sessionAccessRead)
+	session, err := h.authorizeSessionWithActivity(r, sessionID, sessionAccessRead)
 	if err != nil {
 		return err
 	}
@@ -494,7 +494,7 @@ func (h *Handler) applyBudgetUpdate(r *http.Request, next *db.Session, raw json.
 	if err := h.codeSessions.Billing().ValidateSnapshot(r.Context(), next.OrganizationUUID, next.WorkspaceUUID, next.AgentSnapshot); err != nil {
 		return invalidRequest(err)
 	}
-	totals, err := h.db.SumSessionUsageTotals(r.Context(), next.WorkspaceUUID, next.ExternalID)
+	totals, err := h.db.SumSessionCostTotals(r.Context(), next.WorkspaceUUID, next.ExternalID)
 	if err != nil {
 		return internalError("Could not update session", fmt.Errorf("sum session usage: %w", err))
 	}
@@ -1010,7 +1010,7 @@ func (h *Handler) archiveThreadRoute(w http.ResponseWriter, r *http.Request) err
 	sessionID := chi.URLParam(r, "session_id")
 	threadID := chi.URLParam(r, "thread_id")
 
-	session, found, err := h.db.GetSession(r.Context(), principal.WorkspaceUUID, sessionID)
+	session, found, err := h.db.GetSessionCore(r.Context(), principal.WorkspaceUUID, sessionID)
 	if err != nil {
 		return mapSessionLoadError(err, sessionID)
 	}

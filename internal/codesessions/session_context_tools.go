@@ -11,7 +11,7 @@ func (h *Handler) currentSessionToolContext(ctx context.Context, record db.CodeS
 	if record.SessionExternalID == "" {
 		return record, nil
 	}
-	session, found, err := h.db.GetSession(ctx, record.WorkspaceUUID, record.SessionExternalID)
+	session, found, err := h.db.GetSessionCore(ctx, record.WorkspaceUUID, record.SessionExternalID)
 	if err != nil {
 		return db.CodeSession{}, err
 	}

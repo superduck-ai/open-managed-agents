@@ -102,11 +102,14 @@
             SELECT c.agent_id, MAX(c.sequence_num) AS sequence_num
             FROM code_session_internal_events c
             WHERE c.workspace_uuid = #{params.WorkspaceUUID}
-              AND c.code_session_external_id = #{params.CodeSessionExternalID}
-              AND (
-                  (#{params.Subagents} AND c.agent_id IS NOT NULL)
-                  OR (NOT #{params.Subagents} AND c.agent_id IS NULL)
-              )
+              <choose>
+                  <when test="params.CodeSessionUUID != ''">AND c.code_session_uuid = #{params.CodeSessionUUID}</when>
+                  <otherwise>AND c.code_session_external_id = #{params.CodeSessionExternalID}</otherwise>
+              </choose>
+              <choose>
+                  <when test="params.Subagents">AND c.agent_id IS NOT NULL</when>
+                  <otherwise>AND c.agent_id IS NULL</otherwise>
+              </choose>
               AND c.is_compaction
               AND c.deleted_at IS NULL
             GROUP BY c.agent_id
@@ -116,11 +119,14 @@
         FROM code_session_internal_events e
         LEFT JOIN boundaries b ON b.agent_id IS NOT DISTINCT FROM e.agent_id
         WHERE e.workspace_uuid = #{params.WorkspaceUUID}
-          AND e.code_session_external_id = #{params.CodeSessionExternalID}
-          AND (
-              (#{params.Subagents} AND e.agent_id IS NOT NULL)
-              OR (NOT #{params.Subagents} AND e.agent_id IS NULL)
-          )
+          <choose>
+              <when test="params.CodeSessionUUID != ''">AND e.code_session_uuid = #{params.CodeSessionUUID}</when>
+              <otherwise>AND e.code_session_external_id = #{params.CodeSessionExternalID}</otherwise>
+          </choose>
+          <choose>
+              <when test="params.Subagents">AND e.agent_id IS NOT NULL</when>
+              <otherwise>AND e.agent_id IS NULL</otherwise>
+          </choose>
           AND e.deleted_at IS NULL
           AND e.sequence_num &gt; GREATEST(
               CAST(#{params.AfterSequence} AS bigint),

@@ -161,6 +161,7 @@ type AppendCodeSessionInternalEventInput struct {
 
 type ListCodeSessionInternalEventsPageParams struct {
 	WorkspaceUUID         string
+	CodeSessionUUID       string
 	CodeSessionExternalID string
 	Subagents             bool
 	AfterSequence         int64
@@ -890,6 +891,7 @@ func (d *DB) ListCodeSessionInternalEventsPage(ctx context.Context, params ListC
 	mapper := NewCodeSessionInternalEventMapper(d.mapperDB)
 	rows, err := mapper.ListPage(ctx, listCodeSessionInternalEventsParams{
 		WorkspaceUUID:         params.WorkspaceUUID,
+		CodeSessionUUID:       params.CodeSessionUUID,
 		CodeSessionExternalID: params.CodeSessionExternalID,
 		Subagents:             params.Subagents,
 		AfterSequence:         params.AfterSequence,

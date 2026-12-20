@@ -22,7 +22,7 @@ func (h *Handler) WithImageAttachments(store storage.ObjectStore) *Handler {
 			h.errorAdapter.Write(w, r, workerIngressAuthorizationFailure(db.ErrWorkerEpochMismatch))
 			return brainattachments.Scope{}, false
 		}
-		session, found, err := h.db.GetSession(r.Context(), claims.WorkspaceUUID, claims.PublicSessionID)
+		session, found, err := h.db.GetSessionCore(r.Context(), claims.WorkspaceUUID, claims.PublicSessionID)
 		if err != nil {
 			h.errorAdapter.Write(w, r, workerIngressAuthorizationFailure(err))
 			return brainattachments.Scope{}, false

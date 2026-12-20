@@ -644,6 +644,14 @@ module transcriptSegments {
     }
   }
 
+  action uploadOk(w: int): bool = upload(w, false)
+
+  action uploadCorrupt(w: int): bool = upload(w, true)
+
+  action expireCrashed(id: int): bool = expire(id, false)
+
+  action expireSlow(id: int): bool = expire(id, true)
+
   action idleStep = all { done, s' = s }
 
   action step = {
@@ -657,13 +665,13 @@ module transcriptSegments {
       finishTurn,
       discardTurn(true),
       register(w),
-      upload(w, false),
-      upload(w, true),
+      uploadOk(w),
+      uploadCorrupt(w),
       verifyUpload(w),
       attach(w),
       crash(w),
-      expire(id, false),
-      expire(id, true),
+      expireCrashed(id),
+      expireSlow(id),
       takeOver(w, id),
       resume(w),
       pruneBound(true, true, true),

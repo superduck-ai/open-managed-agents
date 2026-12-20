@@ -228,7 +228,7 @@ model-traces-update:
 
 model-traces-pg:
   test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
-  just test-integration -p 1 ./internal/db ./internal/harnessworker -run '^TestHarnessTrace' -v
+  just test-integration -p 1 ./internal/db ./internal/harnessworker ./internal/harnesstranscript -run '^TestHarnessTrace' -v
 
 model-search: generate
   node scripts/harness-search.mjs search
@@ -325,6 +325,10 @@ model-traces-queue-cancel:
 model-traces-main:
   test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
   just test-integration ./internal/db -run '^TestHarness(TraceMain|TerminalErrorRequiresStartPostgres|StepRejectedSettlesWithoutModelStartPostgres|LLMRetryPersistenceAndResetPostgres)$' -v
+
+model-traces-transcript-segments:
+  test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"
+  just test-integration ./internal/harnesstranscript -run '^TestHarnessTraceTranscriptSegments$' -v
 
 model-traces-execution:
   test -n "${TEST_MIGRATION_DATABASE_URL:?isolated PostgreSQL required}"

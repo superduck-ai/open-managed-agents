@@ -97,6 +97,19 @@ func (c Command) valid(model string) bool {
 		case "inspect", "settle", "retry", "replay", "confirm":
 			return c.hasArgument("A", "C")
 		}
+	case "transcriptSegments":
+		switch c.Op {
+		case "init", "startTurn", "appendMessage", "finishTurn", "discardTurn", "pruneBound", "pruneVerify", "pruneCommit", "pruneAbort", "deleteSession", "exportSnapshot", "exportReadTail", "exportFinish":
+			return len(c.Args) == 0
+		case "register", "uploadOk", "uploadCorrupt", "verifyUpload", "attach", "crash", "resume":
+			return c.hasArgument("1", "2")
+		case "compact":
+			return c.hasArgument("1", "2", "3")
+		case "expireCrashed", "expireSlow", "gc":
+			return c.hasArgument("1", "2", "3", "4")
+		case "takeOver":
+			return len(c.Args) == 2 && slices.Contains([]string{"1", "2"}, c.Args[0]) && slices.Contains([]string{"1", "2", "3", "4"}, c.Args[1])
+		}
 	}
 	return false
 }

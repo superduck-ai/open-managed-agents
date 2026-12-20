@@ -16,6 +16,7 @@
 | `just model-traces` | 每模型生成 64 条随机轨迹，保存原始 ITF、模型和标准化 JSON，打印可重放样本命令 |
 | `just model-traces-pg` | 要求设置隔离库 `TEST_MIGRATION_DATABASE_URL`。先运行每个模型的固定回归，再运行可选的 `HARNESS_TRACE_DIR` 绝对路径下对应模型的样本 |
 | `just model-traces-outbox` | 只重放 Outbox，使用隔离 PostgreSQL 和本机临时 JetStream |
+| `just model-traces-transcript-segments` | 在隔离 PostgreSQL 上重放 8 条 Transcript 封段与清理固定轨迹（使用 `harnesstranscript.Service` 与 `fakeSegmentStore`），可用 `HARNESS_TRACE_DIR` 追加随机 MBT 轨迹 |
 | `just model-traces-execution` | 重放工具执行轨迹并运行迟到 OAuth、并发对象结果的 PG 回归 |
 | `just model-traces-main` | 重放主回合，并验证策略拒绝、启动前终态保护和重试状态恢复 |
 | `just model-traces-sticky` | 在隔离 PG 重放 3 条固定轨迹，使用 miniredis、嵌入式 NATS 和可终止的直投接收子进程 |
@@ -35,6 +36,18 @@
 [导出器](../../../scripts/harness-traces.mjs)把每次运行放在 `tmp/harness-traces/` 的独立目录。随机探索固定 seed 42、最多 24 步。每个可重放模型按新增的相邻动作对贪心挑选最多 4 条，平局优先较长者。沙箱在 `remove` 或从 ready 进入下一代前截断，文件名标为 `-prefix`，控制台单列未支持边界。完整轨迹保留在上级运行目录。初次样本中的 64 条沙箱轨迹全都触及 remove，必须保留定向回归覆盖完成和跨代恢复。
 
 P1 只执行真实 Go 与 PostgreSQL 交互。沙箱远端请求、回复、暂停、清理和工具消息 Ack 用进程内记录模拟。每条轨迹重建隔离 fixture，每次动作返回后重新读取数据库。不会启动 E2B、JetStream 或 Worker 进程。崩溃模拟丢弃本地工作状态，租约用 fixture 直接置为过期。领取和绑定之间的进程退出、真实服务重启和重叠事务尚未覆盖。
+
+## Transcript 封段与清理重放
+
+[模型](../../../specs/cloud-harness/transcriptSegments.qnt)为 MBT 导出的动作歧义补充了 `uploadOk`、`uploadCorrupt`、`expireCrashed` 与 `expireSlow` 包装动作，并固定 8 条覆盖全部核心路径的轨迹语料（`happyPath`、`discardFallback`、`corruptRecovery`、`crashTakeover`、`staleAttach`、`atomicExport`、`pruneContention`、`sessionDeleteGc`，共 146 个不同转移）。
+
+[重放器](../../../internal/harnesstranscript/trace_conformance_postgres_test.go)为每条轨迹创建隔离 PostgreSQL schema 与内存对象存储替身 `fakeSegmentStore`，直接调用生产 `SaveCompactionSummary`、`RecordHarnessModelEvents`（触发 `discardUnvalidatedHarnessHistory`）、`RegisterHarnessSegment`、`uploadSegment`、`readAndDecodeSegment`、`abandonSegment`、`attachSegment`、`TakeOverHarnessSegment`、`FindHarnessPruneState`、`verifyPruneSegmentOverlap`、`PruneHarnessEntries`、`DeleteSession` 与 `LoadHarnessTranscriptSnapshot`。每步重新读取数据库和对象替身校验 25 项完整投影状态。
+
+- 不绕过 `harness_conversation_history` 的 `append-only` 触发器：每条追加消息按 PostgreSQL 实际生成的 `created_at` / `latest_message_at` 建立到模型序号的映射，并将 `svc.now` 推进 8 天以通过 `PruneMinAge` 校验。
+- `deleteSession` 在调用真实 `DeleteSession` 前将 `sessions.status` 置为 `terminated`（满足云端 Harness 会话删除前须非 `running` 的前置条件），观测端以 `deleted_at IS NULL` 判断会话存活并同步保留删除后在途 `exportFinish` 的 `lastExport` 结果。
+- `gc` 直接删除对象替身条目与 `harness_transcript_segments` 行，模拟 `cleanup/worker.go` 的清理效果；未启动后台 River/S3 进程，也未覆盖真实时钟与跨节点锁竞争。
+
+已实测通过全部 8 条固定轨迹与 `seed=42` 生成的全部 64 条随机 MBT 轨迹（共 72 条，耗时 68.082s）。
 
 ## P4 模型请求崩溃
 

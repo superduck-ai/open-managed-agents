@@ -108,6 +108,7 @@ Manifest 记录归属、段 UUID、序号范围、条数、对象路径、`codec
 - 单独运行类型检查与 17 个场景测试：
   `cd specs/cloud-harness && npm exec --prefer-offline --yes --package=@informalsystems/quint@0.35.0 -- quint typecheck transcriptSegmentsScenarios.qnt && npm exec --prefer-offline --yes --package=@informalsystems/quint@0.35.0 -- quint test transcriptSegmentsScenarios.qnt --backend=typescript`
 - 单独运行 TLC 穷举检查（`maxSeq = 3`、`maxSegs = 4`、`maxTurns = 2`、2 个 Worker，各项故障/导出/中止预算为 1；实测 7,617,080 不同状态、生成 675,998,753 状态、深度 42、15 核耗时 13min 22s，零错误且 `progress` 成立）：将 `Check.tla` 中 `EXTENDS harness` 替换为 `EXTENDS transcriptSegments` 后执行 `quint compile --target=tlaplus --apalache-version=0.62.4` 与 `tlc2.TLC -workers auto Check.tla`。
+- ITF 轨迹一致性重放：见 [cloud-harness-trace-conformance.md](cloud-harness-trace-conformance.md#transcript-封段与清理重放) 与 [trace_conformance_postgres_test.go](../../../internal/harnesstranscript/trace_conformance_postgres_test.go)。使用 `just model-traces-transcript-segments` 重放 8 条固定轨迹（可通过 `HARNESS_TRACE_DIR` 追加随机 MBT 轨迹；实测 8 条固定 + 64 条随机共 72 条全部通过隔离 PostgreSQL 校验）。
 
 ### 模型动作与实现映射
 

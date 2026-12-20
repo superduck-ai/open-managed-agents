@@ -54,6 +54,8 @@ const actions = {
   toolExecution:
     "accept ack dispatch begin execute receive persist succeedCall failCall crash recover waitOAuth lateResult conflictAudit resumeOAuth requestCancel stopped publish duplicate consume",
   toolWake: "event:id retry:id publish runB resumeModel",
+  transcriptSegments:
+    "startTurn appendMessage compact:cut finishTurn discardTurn register:w uploadOk:w uploadCorrupt:w verifyUpload:w attach:w crash:w expireCrashed:id expireSlow:id takeOver:w:id resume:w pruneBound pruneVerify pruneCommit pruneAbort deleteSession gc:id exportSnapshot exportReadTail exportFinish",
   turnQueue:
     "publish:t:id claim:t waitTool:t wake:t finish:t:id interrupt:t loseHint:t rescan:t",
 };
@@ -323,6 +325,24 @@ const schedules = {
     resend: "event:A event:A retry:A event:A event:C event:C runB event:C",
     publishFirst:
       "event:C event:C event:A event:A publish runB event:C event:A",
+  },
+  transcriptSegments: {
+    happyPath:
+      "startTurn appendMessage finishTurn compact:1 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit startTurn appendMessage appendMessage finishTurn compact:3 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit",
+    discardFallback:
+      "startTurn appendMessage finishTurn compact:1 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit startTurn appendMessage discardTurn compact:2 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit",
+    corruptRecovery:
+      "startTurn appendMessage appendMessage finishTurn compact:2 register:1 uploadCorrupt:1 verifyUpload:1 gc:1 register:2 uploadOk:2 verifyUpload:2 attach:2 pruneBound pruneVerify pruneCommit startTurn appendMessage finishTurn compact:3 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit",
+    crashTakeover:
+      "startTurn appendMessage appendMessage finishTurn compact:2 register:1 uploadOk:1 crash:1 expireCrashed:1 takeOver:2:1 resume:2 attach:2 pruneBound pruneVerify pruneCommit startTurn appendMessage finishTurn compact:3 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit",
+    staleAttach:
+      "startTurn appendMessage appendMessage finishTurn compact:2 register:1 uploadOk:1 verifyUpload:1 expireSlow:1 takeOver:2:1 attach:1 resume:2 attach:2 pruneBound pruneVerify pruneCommit startTurn appendMessage finishTurn compact:3 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit",
+    atomicExport:
+      "startTurn appendMessage appendMessage finishTurn compact:2 exportSnapshot register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit exportReadTail exportFinish startTurn appendMessage finishTurn compact:3 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit",
+    pruneContention:
+      "startTurn appendMessage finishTurn compact:1 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneAbort pruneBound pruneVerify pruneCommit startTurn appendMessage finishTurn compact:2 register:1 uploadOk:1 verifyUpload:1 attach:1 pruneBound pruneVerify pruneCommit",
+    sessionDeleteGc:
+      "startTurn appendMessage finishTurn register:1 uploadOk:1 verifyUpload:1 attach:1 startTurn appendMessage appendMessage register:1 deleteSession uploadOk:1 gc:1 gc:2",
   },
 };
 
@@ -776,6 +796,59 @@ function outboxCoverage(traces) {
   return counts;
 }
 
+function transcriptSegmentsCoverage(traces) {
+  const counts = {
+    discardFallback: 0,
+    corruptUpload: 0,
+    crashTakeover: 0,
+    staleAttach: 0,
+    atomicExport: 0,
+    pruneAbort: 0,
+    sessionDelete: 0,
+    done: 0,
+  };
+  for (const { steps } of traces) {
+    const hits = new Set();
+    for (let i = 1; i < steps.length; i++) {
+      const { op, args } = steps[i];
+      const prev = steps[i - 1].expect;
+      if (op === "discardTurn") hits.add("discardFallback");
+      if (op === "uploadCorrupt") hits.add("corruptUpload");
+      if (op === "expireCrashed") hits.add("crashTakeover");
+      if (op === "attach" && prev.workers[args[0]]?.phase === "verified") {
+        const seg = prev.segs[String(prev.workers[args[0]].seg)];
+        if (seg && seg.token !== prev.workers[args[0]].token)
+          hits.add("staleAttach");
+      }
+      if (op === "exportFinish") hits.add("atomicExport");
+      if (op === "pruneAbort") hits.add("pruneAbort");
+      if (op === "deleteSession") hits.add("sessionDelete");
+    }
+    const last = steps.at(-1).expect;
+    const workersIdle = Object.values(last.workers).every(
+      (w) => w.phase === "idle",
+    );
+    const segStates = Object.values(last.segs).map((seg) => seg.state);
+    const quiet =
+      workersIdle &&
+      last.pruner.phase === "idle" &&
+      last.exporter.phase === "idle" &&
+      !segStates.includes("pending") &&
+      !segStates.includes("abandoned") &&
+      !segStates.includes("gc_pending") &&
+      (!last.deleted || !segStates.includes("attached"));
+    const finished =
+      last.deleted ||
+      (!last.active &&
+        (last.tail === 3 || last.turns === 2) &&
+        last.sealed === last.tail &&
+        last.pruned === Math.min(last.sealed, last.compacted));
+    if (quiet && finished) hits.add("done");
+    for (const key of hits) counts[key]++;
+  }
+  return counts;
+}
+
 function selectSamples(root, model, traces) {
   const out = resolve(root, "pg", model);
   mkdirSync(out, { recursive: true });
@@ -885,7 +958,18 @@ function main(mode) {
         const commands = ["init", ...sequence.split(" ")];
         traces.set(name + "Test", commands);
         const calls = commands.map((token) => {
-          const [op, arg] = token.split(":");
+          const [op, ...args] = token.split(":");
+          const arg = args[0];
+          if (model === "transcriptSegments") {
+            if (op === "discardTurn") return "discardTurn(true)";
+            if (op === "pruneBound") return "pruneBound(true,true,true)";
+            if (op === "pruneVerify") return "pruneVerify(true,true,true,true)";
+            if (op === "pruneCommit") return "pruneCommit(true,true,true)";
+            if (op === "exportSnapshot") return "exportSnapshot(true)";
+            if (op === "gc") return "gc(" + arg + ",true)";
+            if (args.length > 0) return op + "(" + args.join(",") + ")";
+            return op;
+          }
           if (
             model === "harness" &&
             ["crash", "busy", "lostLease"].includes(op)
@@ -971,6 +1055,7 @@ function main(mode) {
       harness: mainCoverage,
       outbox: outboxCoverage,
       toolExecution: executionCoverage,
+      transcriptSegments: transcriptSegmentsCoverage,
     }[model];
     if (measure) {
       const coverage = measure(samples);

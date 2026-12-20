@@ -526,3 +526,66 @@ test("concurrent inline children retain their own task-defined system with ident
   }
  }
 });
+
+test("fresh sessions skip local persistence full scan during open", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  await b.ready;
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  await mountOma(ctx, api);
+  let listCalls = 0;
+  const originalList = ctx.sessionPersistence.list.bind(ctx.sessionPersistence);
+  ctx.sessionPersistence.list = async (...args) => {
+    listCalls++;
+    return originalList(...args);
+  };
+  const session = createOmaSession(ctx, api, b.a);
+  cleanups.push(async () => { await session.close(); await ctx.fiber.dispose(); });
+  await session.open();
+  expect(listCalls).toBe(0);
+});
+
+test("existing sessions scan local persistence at most once across concurrent restores", async () => {
+  const b = new Backend();
+  cleanups.push(async () => b.stop());
+  await b.ready;
+  const ctx = new Context();
+  const api = new OmaApi(b.url);
+  await mountOma(ctx, api);
+  cleanups.push(async () => { await ctx.fiber.dispose(); });
+
+  const parentA = SessionId("sesn_parent_a");
+  const parentB = SessionId("sesn_parent_b");
+  const childA = SessionId("sthr_child_a");
+  const hA = await ctx.sessionPersistence.create({
+    version: SESSION_FORMAT_VERSION, id: parentA, createdAt: 0, isSeeded: false,
+  });
+  await hA.close();
+  const hB = await ctx.sessionPersistence.create({
+    version: SESSION_FORMAT_VERSION, id: parentB, createdAt: 0, isSeeded: false,
+  });
+  await hB.close();
+  const hChild = await ctx.sessionPersistence.create({
+    version: SESSION_FORMAT_VERSION, id: childA, createdAt: 0, isSeeded: false,
+    origin: "subagent", parentSession: parentA, delegationDepth: 1,
+  });
+  await hChild.flush();
+  await hChild.close();
+
+  let listCalls = 0;
+  const originalList = ctx.sessionPersistence.list.bind(ctx.sessionPersistence);
+  ctx.sessionPersistence.list = async (...args) => {
+    listCalls++;
+    return originalList(...args);
+  };
+  const [foundA1, foundB1] = await Promise.all([
+    ctx.ccrReplication.localSubagents(parentA),
+    ctx.ccrReplication.localSubagents(parentB),
+  ]);
+  const foundA2 = await ctx.ccrReplication.localSubagents(parentA);
+  expect(listCalls).toBe(1);
+  expect(foundA1).toEqual([childA]);
+  expect(foundB1).toEqual([]);
+  expect(foundA2).toEqual([childA]);
+});

@@ -189,7 +189,7 @@ RETURNING current_worker_epoch;
 
 长轮询等待不能沿用 `environments.pollWorkRoute` 每 50ms 查一次 DB 的做法：
 
-- 处理器通过 worker event broker 的 `BrainWorkSignal` 订阅 Core NATS `oma.brain.work.available`（内存 broker 在进程内广播），收到通知或每 1 秒兜底时查询一次，直到 `block_ms` 到期；客户端断开时立即结束。
+- 处理器通过 worker event broker 的 `BrainWorkSignal` 订阅 Core NATS `oma.brain.work.available`（内存 broker 在进程内广播），收到通知或每 1 秒兜底时查询一次，直到 `block_ms` 到期；客户端断开时立即结束。单次 `ClaimNextCodeSession` 数据库认领通过进程内信号量（上限 4）抑制唤醒惊群，零等待探测（`block_ms=0`）拿不到槽位直接返回空，长轮询在剩余 `block_ms` 期限内等待，不阻塞耗尽事件发布。
 - 每个等待中的领取循环约产生每秒 1 次查询。DSH 每个进程默认运行 `OMA_BRAIN_CLAIM_CONCURRENCY=4` 个循环，空闲时单进程约 4 QPS，容量按“进程数 × 并发数”估算。通知只用于缩短延迟，丢失不影响正确性。DSH 自身不连接 NATS。若数据库压力成为问题，可改为只保留一个长轮询循环，其余循环在收到唤醒或空槽位时再领取。
 
 ### 释放
@@ -279,8 +279,8 @@ sequenceDiagram
 
 ## DSH 侧变化
 
-- `src/claim.ts` 替代 `src/transport.ts` 的 JetStream 消费：`BrainClaimClient` 调用领取与释放接口，`claimTasks` 运行 `OMA_BRAIN_CLAIM_CONCURRENCY`（默认 4，1–32）个长轮询循环，每个循环在“可用槽位 - 正在领取或准入的数量 > 0”时才发起 `block_ms=25000` 的请求，否则等待槽位释放（会话退役时唤醒，最多 1 秒重查）。
-- `src/capacity.ts` 的 `SessionCapacity` 负责槽位：可用槽位为 `maxSessions` 减去忙碌会话数；准入时先同步预留一个槽位，若“会话数 − 退役中会话数 + 预留数”超过上限，就淘汰最久空闲且不在退役中的会话，直到满足上限；没有可淘汰的会话时释放预留、抛出 `CapacityExhaustedError` 并以 `shutdown` 原因 release。会话写入本地表后释放预留，因此并发准入不会选中同一个空闲会话，也不会超过上限。
+- `src/claim.ts` 替代 `src/transport.ts` 的 JetStream 消费：`BrainClaimClient` 调用领取与释放接口，`claimTasks` 运行 `OMA_BRAIN_CLAIM_CONCURRENCY`（默认 4，1–32）个长轮询循环，每个循环在“可用槽位 - 正在领取或准入的数量 > 0”时才发起 `block_ms=25000` 的请求，否则等待槽位释放（会话退役时唤醒，最多 150 毫秒重查）。
+- `src/capacity.ts` 的 `SessionCapacity` 负责槽位：有效上限为 `min(maxSessions, maxActiveSessions)`（`OMA_BRAIN_MAX_ACTIVE_SESSIONS` 默认等于 `maxSessions`），可用槽位为该上限减去占用会话数（包括忙碌、初始化中以及打开后尚未收到首条入站消息的 15 秒保护窗口内的会话）和当前预留数；准入时先同步预留一个槽位，若占用加预留超过上限直接拒绝，若“会话数 − 退役中会话数 + 预留数”超过同一上限，就淘汰最久空闲且不在保护窗口和退役中的会话，直到满足上限；没有可淘汰的会话时释放预留、抛出 `CapacityExhaustedError` 并以 `shutdown` 原因 release。会话写入本地表后释放预留，因此并发准入不会选中同一个空闲会话，也不会超过活跃上限。
 - 启动时先做 `block_ms=0` 的领取作为探测，成功后才打印 ready：401/403 转为 `ConfigurationError` 并退出，提示核对 `OMA_BRAIN_CLAIM_TOKEN`；其他错误（后端仍在启动、网络抖动）按 1、2、5、10、30 秒退避重试。探测领到的会话交给第一个循环准入。运行期领取失败使用同一退避；运行中遇到 401/403（例如 fleet token 被轮换）时不退出进程，因为已有会话使用各自的 per-session 凭据仍可继续运行，只在每段连续拒绝的开始以 error 级别输出一次与启动相同的提示，并继续退避重试。
 - 准入失败默认以 `admission_failed` release，由服务端 `worker_claim_attempts` 统一裁决何时公开失败。`register` 的确定性 4xx 不单独判为 `permanent`：404/410 表示会话已不存在或不再 active，release 不会命中、会话也不会再被领取，不存在 155 秒重试链；409 表示其他进程已推进 epoch 接管，不是该会话的失败；401/403 通常是部署级凭据或签名配置问题，判为 `permanent` 会让所有受影响会话同时失败，保留重试给运维修复配置的时间。`PermanentAdmissionError`（任务信封、`session_context`、assignment 校验失败）以 `permanent` release；停机期间以 `shutdown`。SIGTERM 时先停止会话，再 release 准入中的领取和忙碌会话，然后等待会话关闭。
 - 同一会话被再次领取时一定是更高 epoch，本地旧会话直接退役。

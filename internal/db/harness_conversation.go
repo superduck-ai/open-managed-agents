@@ -110,6 +110,15 @@ func (s *HarnessConversationStore) LoadHistoryUpTo(ctx context.Context, threadID
 	if (startFrom != nil && *startFrom < 0) || (upTo != nil && *upTo < 0) {
 		return nil, harness.ErrInvalidHistoryOrder
 	}
+	thread, found, err := s.mapper().FindThread(ctx, s.key(threadID))
+	if err != nil {
+		return nil, err
+	}
+	if found && thread.PrunedThroughSeq > 0 {
+		if startFrom == nil || *startFrom < thread.PrunedThroughSeq || (upTo != nil && *upTo <= thread.PrunedThroughSeq) {
+			return nil, harness.ErrHistoryPruned
+		}
+	}
 	entries, err := s.LoadSequencedEntriesRange(ctx, threadID, nil, upTo)
 	if err != nil {
 		return nil, err
@@ -462,6 +471,13 @@ func (s *HarnessConversationStore) LoadLatestCompactionSummaryUpTo(ctx context.C
 			return nil, err
 		}
 		return decodeCheckpointSummary(row)
+	}
+	thread, found, err := s.mapper().FindThread(ctx, s.key(threadID))
+	if err != nil {
+		return nil, err
+	}
+	if found && thread.PrunedThroughSeq > 0 && *upToOrder <= thread.PrunedThroughSeq {
+		return nil, harness.ErrHistoryPruned
 	}
 	rows, err := s.mapper().ListCheckpointsDesc(ctx, s.key(threadID))
 	if err != nil {

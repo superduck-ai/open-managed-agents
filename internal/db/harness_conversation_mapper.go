@@ -29,6 +29,7 @@ type harnessConversationThread struct {
 	TailSeq               int64      `db:"tail_seq"`
 	CheckpointSeq         int64      `db:"checkpoint_seq"`
 	CompactedThroughSeq   int64      `db:"compacted_through_seq"`
+	PrunedThroughSeq      int64      `db:"pruned_through_seq"`
 	LatestMessageAt       *time.Time `db:"latest_message_at"`
 	PrunedLatestMessageAt *time.Time `db:"pruned_latest_message_at"`
 }

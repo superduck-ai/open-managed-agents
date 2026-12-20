@@ -3,7 +3,7 @@
     <sql id="thread">session_uuid = #{key.Scope.SessionUUID} AND thread_uuid = #{key.UUID}</sql>
     <sql id="threadColumns">
         thread_uuid, root_thread_uuid, parent_thread_uuid, spawn_entry_seq, spawn_tool_call_id, closed,
-        is_compaction, tail_seq, checkpoint_seq, compacted_through_seq, latest_message_at, pruned_latest_message_at
+        is_compaction, tail_seq, checkpoint_seq, compacted_through_seq, pruned_through_seq, latest_message_at, pruned_latest_message_at
     </sql>
     <sql id="notDiscardedTurn">
         (h.turn_uuid IS NULL OR NOT EXISTS (

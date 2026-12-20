@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -29,6 +31,23 @@ func seedPruneTestSession(t *testing.T, ctx context.Context, pg *sql.DB, session
 	)
 }
 
+func attachPruneTestSegment(t *testing.T, ctx context.Context, database *DB, sessionUUID, key string, fromSeq, toSeq int64) {
+	t.Helper()
+	tok := uuid.NewString()
+	seg := HarnessTranscriptSegment{
+		UUID: uuid.NewString(), OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace,
+		SessionUUID: sessionUUID, ThreadUUID: sessionUUID, FromSeq: fromSeq, ToSeq: toSeq, EntryCount: int(toSeq - fromSeq + 1),
+		Codec: "jsonl+zstd.v1", Bucket: "b", ObjectKey: key, SizeBytes: 10, RawBytes: 20, SHA256: "sha-" + key,
+		OwnerToken: &tok,
+	}
+	if err := database.RegisterHarnessSegment(ctx, seg, 10*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.AttachHarnessSegment(ctx, sessionUUID, sessionUUID, seg.UUID, tok); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHarnessTranscriptPruneLifecyclePostgres(t *testing.T) {
 	ctx, pg, database := newCodeSessionClaimTestStore(t)
 	sessionUUID := uuid.NewString()
@@ -44,21 +63,25 @@ func TestHarnessTranscriptPruneLifecyclePostgres(t *testing.T) {
 	if err := conv.AppendMessages(ctx, thread, msgs); err != nil {
 		t.Fatal(err)
 	}
-	tok := uuid.NewString()
-	seg := HarnessTranscriptSegment{
-		UUID: uuid.NewString(), OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace,
-		SessionUUID: sessionUUID, ThreadUUID: sessionUUID, FromSeq: 1, ToSeq: 6, EntryCount: 6,
-		Codec: "jsonl+zstd.v1", Bucket: "b", ObjectKey: "k-prune", SizeBytes: 10, RawBytes: 20, SHA256: "s-prune",
-		OwnerToken: &tok,
-	}
-	if err := database.RegisterHarnessSegment(ctx, seg, 10*time.Minute); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.AttachHarnessSegment(ctx, sessionUUID, sessionUUID, seg.UUID, tok); err != nil {
-		t.Fatal(err)
-	}
+	attachPruneTestSegment(t, ctx, database, sessionUUID, "k-prune", 1, 6)
 	if err := conv.SaveCompactionSummary(ctx, thread, "compacted summary", 4); err != nil {
 		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	freshCandidates, err := database.ListHarnessPruneCandidates(ctx, nil, nil, now.Add(-24*time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(freshCandidates, HarnessTranscriptThreadRef{SessionUUID: sessionUUID, ThreadUUID: sessionUUID}) {
+		t.Fatalf("fresh thread must not appear in prune candidates: %+v", freshCandidates)
+	}
+	agedCandidates, err := database.ListHarnessPruneCandidates(ctx, nil, nil, now.Add(time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(agedCandidates, HarnessTranscriptThreadRef{SessionUUID: sessionUUID, ThreadUUID: sessionUUID}) {
+		t.Fatalf("aged thread missing from prune candidates: %+v", agedCandidates)
 	}
 
 	if _, err := pg.ExecContext(ctx, `DELETE FROM harness_conversation_history WHERE session_uuid = $1 AND entry_seq = 1`, sessionUUID); err == nil {
@@ -103,8 +126,23 @@ func TestHarnessTranscriptPruneLifecyclePostgres(t *testing.T) {
 		t.Fatalf("rows 1..4 left = (%d, %v), want 0", leftover, err)
 	}
 	afterMsgs, afterCut, err := conv.LoadHistory(ctx, thread)
-	if err != nil || len(afterMsgs) != len(beforeMsgs) || (beforeCut == nil) != (afterCut == nil) || (beforeCut != nil && *beforeCut != *afterCut) {
-		t.Fatalf("LoadHistory changed after prune: before=(%d,%v) after=(%d,%v) err=%v", len(beforeMsgs), beforeCut, len(afterMsgs), afterCut, err)
+	if err != nil || !reflect.DeepEqual(afterMsgs, beforeMsgs) || (beforeCut == nil) != (afterCut == nil) || (beforeCut != nil && *beforeCut != *afterCut) {
+		t.Fatalf("LoadHistory changed after prune: before=(%#v,%v) after=(%#v,%v) err=%v", beforeMsgs, beforeCut, afterMsgs, afterCut, err)
+	}
+
+	four := int64(4)
+	if _, err := conv.LoadHistoryUpTo(ctx, thread, nil, nil); !errors.Is(err, harness.ErrHistoryPruned) {
+		t.Fatalf("LoadHistoryUpTo(nil, nil) = %v, want ErrHistoryPruned", err)
+	}
+	if _, err := conv.LoadHistoryUpTo(ctx, thread, nil, &four); !errors.Is(err, harness.ErrHistoryPruned) {
+		t.Fatalf("LoadHistoryUpTo(nil, 4) = %v, want ErrHistoryPruned", err)
+	}
+	if _, err := conv.LoadLatestCompactionSummaryUpTo(ctx, thread, &four); !errors.Is(err, harness.ErrHistoryPruned) {
+		t.Fatalf("LoadLatestCompactionSummaryUpTo(4) = %v, want ErrHistoryPruned", err)
+	}
+	latestSummary, err := conv.LoadLatestCompactionSummaryUpTo(ctx, thread, nil)
+	if err != nil || latestSummary == nil || latestSummary.Summary != "compacted summary" {
+		t.Fatalf("LoadLatestCompactionSummaryUpTo(nil) = (%+v, %v), want latest summary", latestSummary, err)
 	}
 
 	discardTurn := uuid.NewString()
@@ -142,42 +180,82 @@ func TestHarnessTranscriptPruneLifecyclePostgres(t *testing.T) {
 		t.Fatalf("discard fallback: %v", err)
 	}
 
-	activeSession := uuid.NewString()
-	seedPruneTestSession(t, ctx, pg, activeSession, "sesn_ht_prune_active")
-	activeRef := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: activeSession}
-	activeConv := database.HarnessConversation(HarnessTurnLease{Ref: activeRef})
-	activeThread := harness.ThreadID(activeSession)
-	if err := activeConv.AppendMessages(ctx, activeThread, msgs); err != nil {
+	for _, execState := range []string{"running", "waiting_tool", "waiting_budget", "waiting_subagent"} {
+		t.Run("blocked_"+execState, func(t *testing.T) {
+			activeSession := uuid.NewString()
+			seedPruneTestSession(t, ctx, pg, activeSession, "sesn_ht_prune_"+execState)
+			activeRef := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: activeSession}
+			activeConv := database.HarnessConversation(HarnessTurnLease{Ref: activeRef})
+			activeThread := harness.ThreadID(activeSession)
+			if err := activeConv.AppendMessages(ctx, activeThread, msgs); err != nil {
+				t.Fatal(err)
+			}
+			execJSON := fmt.Sprintf(`{"state":"%s","worker_epoch":1,"attempts":1,"task_kind":""}`, execState)
+			execClaimTest(t, ctx, pg, `
+				INSERT INTO harness_thread_state (session_uuid, thread_uuid, execution, execution_input_uuid)
+				VALUES ($1, $1, $2::jsonb, $3)
+				ON CONFLICT (session_uuid, thread_uuid)
+				DO UPDATE SET execution = EXCLUDED.execution, execution_input_uuid = EXCLUDED.execution_input_uuid`,
+				activeSession, execJSON, uuid.NewString(),
+			)
+			attachPruneTestSegment(t, ctx, database, activeSession, "k-prune-"+execState, 1, 6)
+			if err := activeConv.SaveCompactionSummary(ctx, activeThread, "active summary", 4); err != nil {
+				t.Fatal(err)
+			}
+			if err := database.PruneHarnessEntries(ctx, activeSession, activeSession, 1, 4); !errors.Is(err, ErrHarnessPruneBlocked) {
+				t.Fatalf("%s execution prune = %v, want ErrHarnessPruneBlocked", execState, err)
+			}
+			var kept int
+			if err := pg.QueryRowContext(ctx, `SELECT count(*) FROM harness_conversation_history WHERE session_uuid = $1 AND entry_seq <= 4`, activeSession).Scan(&kept); err != nil || kept != 4 {
+				t.Fatalf("rolled back %s rows = (%d, %v), want 4", execState, kept, err)
+			}
+		})
+	}
+}
+
+func TestHarnessTranscriptPruneMultiCompactionPostgres(t *testing.T) {
+	ctx, pg, database := newCodeSessionClaimTestStore(t)
+	sessionUUID := uuid.NewString()
+	seedPruneTestSession(t, ctx, pg, sessionUUID, "sesn_ht_prune_multi")
+	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: sessionUUID}
+	conv := database.HarnessConversation(HarnessTurnLease{Ref: ref})
+	thread := harness.ThreadID(sessionUUID)
+
+	appendRange := func(start, end int) {
+		msgs := make([]harness.MessageWithID, 0, end-start+1)
+		for i := start; i <= end; i++ {
+			msgs = append(msgs, harness.MessageWithID{ID: fmt.Sprintf("m%d", i), Message: harness.UserMessage{Text: fmt.Sprintf("msg-%d", i)}})
+		}
+		if err := conv.AppendMessages(ctx, thread, msgs); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendRange(1, 4)
+	if err := conv.SaveCompactionSummary(ctx, thread, "summary-1", 3); err != nil {
 		t.Fatal(err)
 	}
-	execClaimTest(t, ctx, pg, `
-		INSERT INTO harness_thread_state (session_uuid, thread_uuid, execution, execution_input_uuid)
-		VALUES ($1, $1, '{"state":"running","worker_epoch":1,"attempts":1,"task_kind":""}'::jsonb, $2)
-		ON CONFLICT (session_uuid, thread_uuid)
-		DO UPDATE SET execution = EXCLUDED.execution, execution_input_uuid = EXCLUDED.execution_input_uuid`,
-		activeSession, uuid.NewString(),
-	)
-	tok2 := uuid.NewString()
-	seg2 := HarnessTranscriptSegment{
-		UUID: uuid.NewString(), OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace,
-		SessionUUID: activeSession, ThreadUUID: activeSession, FromSeq: 1, ToSeq: 6, EntryCount: 6,
-		Codec: "jsonl+zstd.v1", Bucket: "b", ObjectKey: "k-prune-active", SizeBytes: 10, RawBytes: 20, SHA256: "s-prune-active",
-		OwnerToken: &tok2,
-	}
-	if err := database.RegisterHarnessSegment(ctx, seg2, 10*time.Minute); err != nil {
+	appendRange(5, 7)
+	if err := conv.SaveCompactionSummary(ctx, thread, "summary-2", 6); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.AttachHarnessSegment(ctx, activeSession, activeSession, seg2.UUID, tok2); err != nil {
+	appendRange(8, 9)
+
+	var tailSeq int64
+	if err := pg.QueryRowContext(ctx, `SELECT tail_seq FROM harness_thread_hierarchy WHERE session_uuid = $1 AND thread_uuid = $1`, sessionUUID).Scan(&tailSeq); err != nil {
 		t.Fatal(err)
 	}
-	if err := activeConv.SaveCompactionSummary(ctx, activeThread, "active summary", 4); err != nil {
+	attachPruneTestSegment(t, ctx, database, sessionUUID, "k-prune-multi", 1, tailSeq)
+
+	beforeMsgs, beforeCut, err := conv.LoadHistory(ctx, thread)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PruneHarnessEntries(ctx, activeSession, activeSession, 1, 4); !errors.Is(err, ErrHarnessPruneBlocked) {
-		t.Fatalf("active execution prune = %v, want ErrHarnessPruneBlocked", err)
+	if err := database.PruneHarnessEntries(ctx, sessionUUID, sessionUUID, 1, 6); err != nil {
+		t.Fatalf("prune 1..6: %v", err)
 	}
-	var kept int
-	if err := pg.QueryRowContext(ctx, `SELECT count(*) FROM harness_conversation_history WHERE session_uuid = $1 AND entry_seq <= 4`, activeSession).Scan(&kept); err != nil || kept != 4 {
-		t.Fatalf("rolled back active rows = (%d, %v), want 4", kept, err)
+	afterMsgs, afterCut, err := conv.LoadHistory(ctx, thread)
+	if err != nil || !reflect.DeepEqual(afterMsgs, beforeMsgs) || (beforeCut == nil) != (afterCut == nil) || (beforeCut != nil && *beforeCut != *afterCut) {
+		t.Fatalf("LoadHistory after multi-compaction prune mismatch: before=(%#v,%v) after=(%#v,%v) err=%v", beforeMsgs, beforeCut, afterMsgs, afterCut, err)
 	}
 }

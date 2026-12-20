@@ -7,9 +7,16 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
-const pruneTimeFetchBatch = 1000
+const (
+	pruneTimeFetchBatch    = 1000
+	pruneMaxSegmentsPerJob = 20
+	pruneMaxRawBytesPerJob = 64 << 20
+)
 
 func (s *Service) PruneThread(ctx context.Context, sessionUUID, threadUUID string) error {
+	if !s.policy.Enabled || !s.policy.PruneEnabled {
+		return nil
+	}
 	state, found, err := s.database.FindHarnessPruneState(ctx, sessionUUID, threadUUID)
 	if err != nil || !found || !state.Idle {
 		return err
@@ -23,25 +30,69 @@ func (s *Service) PruneThread(ctx context.Context, sessionUUID, threadUUID strin
 		return err
 	}
 	fromSeq := state.PrunedThroughSeq + 1
-	if err := s.verifyPruneCoverage(ctx, sessionUUID, threadUUID, fromSeq, upper); err != nil {
-		s.logger.ErrorContext(ctx, "harness transcript prune verification failed",
-			"session_uuid", sessionUUID,
-			"thread_uuid", threadUUID,
-			"from_seq", fromSeq,
-			"to_seq", upper,
-			"error", err)
+	segments, err := s.database.ListAttachedHarnessSegmentsOverlapping(ctx, sessionUUID, threadUUID, fromSeq, upper)
+	if err != nil {
 		return err
 	}
-	if s.policy.DryRun {
-		s.logger.InfoContext(ctx, "harness transcript prune dry run",
-			"session_uuid", sessionUUID,
-			"thread_uuid", threadUUID,
-			"from_seq", fromSeq,
-			"to_seq", upper,
-			"rows", upper-fromSeq+1)
-		return nil
+	return s.pruneSegmentWindows(ctx, sessionUUID, threadUUID, segments, fromSeq, upper)
+}
+
+func (s *Service) pruneSegmentWindows(ctx context.Context, sessionUUID, threadUUID string, segments []db.HarnessTranscriptSegment, fromSeq, upper int64) error {
+	expected := fromSeq
+	segmentsDone := 0
+	budgetHit := false
+	var rawBytesDone int64
+	for _, seg := range segments {
+		if expected > upper {
+			break
+		}
+		if segmentsDone >= s.maxPruneSegments || (segmentsDone > 0 && rawBytesDone+seg.RawBytes > s.maxPruneRawBytes) {
+			budgetHit = true
+			break
+		}
+		if seg.FromSeq > expected || seg.ToSeq < expected {
+			s.logPruneVerifyFailure(ctx, sessionUUID, threadUUID, expected, upper, ErrIntegrity)
+			return ErrIntegrity
+		}
+		overlapTo := min(seg.ToSeq, upper)
+		if err := s.verifyPruneSegmentOverlap(ctx, seg, expected, overlapTo); err != nil {
+			s.logPruneVerifyFailure(ctx, sessionUUID, threadUUID, expected, overlapTo, err)
+			return err
+		}
+		if s.policy.DryRun {
+			s.logger.InfoContext(ctx, "harness transcript prune dry run",
+				"session_uuid", sessionUUID,
+				"thread_uuid", threadUUID,
+				"from_seq", expected,
+				"to_seq", overlapTo,
+				"rows", overlapTo-expected+1)
+		} else {
+			stopped, err := s.deletePruneBatches(ctx, sessionUUID, threadUUID, expected, overlapTo)
+			if err != nil {
+				return err
+			}
+			if stopped {
+				return nil
+			}
+		}
+		expected = overlapTo + 1
+		segmentsDone++
+		rawBytesDone += seg.RawBytes
 	}
-	return s.deletePruneBatches(ctx, sessionUUID, threadUUID, fromSeq, upper)
+	if !budgetHit && expected <= upper {
+		s.logPruneVerifyFailure(ctx, sessionUUID, threadUUID, expected, upper, ErrIntegrity)
+		return ErrIntegrity
+	}
+	return nil
+}
+
+func (s *Service) logPruneVerifyFailure(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64, err error) {
+	s.logger.ErrorContext(ctx, "harness transcript prune verification failed",
+		"session_uuid", sessionUUID,
+		"thread_uuid", threadUUID,
+		"from_seq", fromSeq,
+		"to_seq", toSeq,
+		"error", err)
 }
 
 func (s *Service) resolvePruneUpper(ctx context.Context, sessionUUID, threadUUID string, pruned, bound int64) (int64, error) {
@@ -72,40 +123,24 @@ func (s *Service) resolvePruneUpper(ctx context.Context, sessionUUID, threadUUID
 	return upper, nil
 }
 
-func (s *Service) verifyPruneCoverage(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) error {
-	segments, err := s.database.ListAttachedHarnessSegmentsOverlapping(ctx, sessionUUID, threadUUID, fromSeq, toSeq)
+func (s *Service) verifyPruneSegmentOverlap(ctx context.Context, seg db.HarnessTranscriptSegment, overlapFrom, overlapTo int64) error {
+	decoded, err := s.readAndDecodeSegment(ctx, seg)
 	if err != nil {
 		return err
 	}
-	expected := fromSeq
-	for _, seg := range segments {
-		if seg.FromSeq > expected || seg.ToSeq < expected {
-			return ErrIntegrity
-		}
-		decoded, err := s.readAndDecodeSegment(ctx, seg)
-		if err != nil {
-			return err
-		}
-		overlapFrom := max(seg.FromSeq, expected)
-		overlapTo := min(seg.ToSeq, toSeq)
-		source, err := s.loadExactRange(ctx, sessionUUID, threadUUID, overlapFrom, overlapTo)
-		if err != nil {
-			return err
-		}
-		startIdx := int(overlapFrom - seg.FromSeq)
-		endIdx := int(overlapTo-seg.FromSeq) + 1
-		if startIdx < 0 || endIdx > len(decoded) || !Equal(decoded[startIdx:endIdx], source) {
-			return ErrIntegrity
-		}
-		expected = overlapTo + 1
-		if expected > toSeq {
-			return nil
-		}
+	source, err := s.loadExactRange(ctx, seg.SessionUUID, seg.ThreadUUID, overlapFrom, overlapTo)
+	if err != nil {
+		return err
 	}
-	return ErrIntegrity
+	startIdx := int(overlapFrom - seg.FromSeq)
+	endIdx := int(overlapTo-seg.FromSeq) + 1
+	if startIdx < 0 || endIdx > len(decoded) || !Equal(decoded[startIdx:endIdx], source) {
+		return ErrIntegrity
+	}
+	return nil
 }
 
-func (s *Service) deletePruneBatches(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) error {
+func (s *Service) deletePruneBatches(ctx context.Context, sessionUUID, threadUUID string, fromSeq, toSeq int64) (bool, error) {
 	batchSize := int64(s.policy.PruneBatchRows)
 	for cur := fromSeq; cur <= toSeq; cur += batchSize {
 		end := min(cur+batchSize-1, toSeq)
@@ -117,10 +152,10 @@ func (s *Service) deletePruneBatches(ctx context.Context, sessionUUID, threadUUI
 				"from_seq", cur,
 				"to_seq", end,
 				"error", err)
-			return nil
+			return true, nil
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		s.logger.InfoContext(ctx, "harness transcript entries pruned",
 			"session_uuid", sessionUUID,
@@ -129,5 +164,5 @@ func (s *Service) deletePruneBatches(ctx context.Context, sessionUUID, threadUUI
 			"to_seq", end,
 			"pruned_through_seq", end)
 	}
-	return nil
+	return false, nil
 }

@@ -11,11 +11,13 @@ import (
 )
 
 type Service struct {
-	database *db.DB
-	objects  storage.ObjectStore
-	policy   config.HarnessTranscriptConfig
-	logger   *slog.Logger
-	now      func() time.Time
+	database         *db.DB
+	objects          storage.ObjectStore
+	policy           config.HarnessTranscriptConfig
+	logger           *slog.Logger
+	now              func() time.Time
+	maxPruneSegments int
+	maxPruneRawBytes int64
 }
 
 func New(database *db.DB, objects storage.ObjectStore, policy config.HarnessTranscriptConfig, logger *slog.Logger) (*Service, error) {
@@ -23,11 +25,13 @@ func New(database *db.DB, objects storage.ObjectStore, policy config.HarnessTran
 		return nil, err
 	}
 	return &Service{
-		database: database,
-		objects:  objects,
-		policy:   policy,
-		logger:   logging.LoggerOrDefault(logger),
-		now:      time.Now,
+		database:         database,
+		objects:          objects,
+		policy:           policy,
+		logger:           logging.LoggerOrDefault(logger),
+		now:              time.Now,
+		maxPruneSegments: pruneMaxSegmentsPerJob,
+		maxPruneRawBytes: pruneMaxRawBytesPerJob,
 	}, nil
 }
 

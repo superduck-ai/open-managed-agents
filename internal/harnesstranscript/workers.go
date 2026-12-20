@@ -195,7 +195,10 @@ func (s *Service) sweepTargets(ctx context.Context, start string, pageSize, maxP
 }
 
 func (s *Service) pruneTargets(ctx context.Context, start string, pageSize, maxPages int) ([]pruneArgs, error) {
-	refs, err := scanRotating(ctx, start, pageSize, maxPages, s.database.ListHarnessPruneCandidates)
+	olderBefore := s.now().UTC().Add(-s.policy.PruneMinAge)
+	refs, err := scanRotating(ctx, start, pageSize, maxPages, func(ctx context.Context, after, through *string, limit int) ([]db.HarnessTranscriptThreadRef, error) {
+		return s.database.ListHarnessPruneCandidates(ctx, after, through, olderBefore, limit)
+	})
 	if err != nil {
 		return nil, err
 	}

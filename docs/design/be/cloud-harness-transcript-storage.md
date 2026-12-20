@@ -88,9 +88,11 @@ Manifest 记录归属、段 UUID、序号范围、条数、对象路径、`codec
 ## 第二阶段实现（Prune）
 
 - **删除上限**：每次仅删除从 `pruned_through_seq + 1` 开始的连续前缀，且 `upper ≤ min(sealed_through_seq, compacted_through_seq)`，保证 Worker 冷加载 `(compacted, tail]`、最新 Checkpoint 与导出路径不受影响。
+- **开关与候选预过滤**：`PruneThread` 入口显式检查 `Enabled && PruneEnabled`，避免绕过 River Worker 误触发删除；Sweep 候选查询额外校验 `entry_seq = pruned_through_seq + 1` 的 `created_at < now - prune_min_age`，避免 7 天观察期内持续创建空任务。
 - **空闲判定**：仅当 `harness_thread_state` 不存在、`execution IS NULL` 或 `execution->>'state' IN ('completed', 'failed', 'interrupted')` 时允许清理，其它状态（含未来未知状态）一律保守跳过。
 - **最小年龄与重放论证**：逐行检查 `created_at < now - prune_min_age`（默认 168h，最小 24h），遇首条不满足即截断，用于覆盖迟到的压缩重放与旧 Worker 请求（依赖 60s 租约和 epoch 围栏）。
-- **删除前回读校验**：查询与待删区间重叠且 `state = 'attached'` 的段，确认连续覆盖后逐段读取解码，并与 PG 原文对应子区间做逐字节比较；缺失、损坏或不一致均记录错误日志并拒绝删除。
+- **按段窗口校验与推进**：单任务按段逐个执行“回读校验当前段重叠区间 → 立即分批删除并推进 `pruned_through_seq`”，并设每任务最多 20 段、64 MiB 原始字节预算（叠加 `prune_max_rows_per_job`）。即使大线程中途超时，已完成段的水位仍可保留并继续推进；缺失、损坏或不一致均记录错误日志并停止。
+- **已清理范围查询语义**：`LoadHistoryUpTo` 与带显式 `upToOrder` 的 `LoadLatestCompactionSummaryUpTo` 在请求区间落入 `pruned_through_seq` 以内时返回 `ErrHistoryPruned`（不传 `upToOrder` 的最新 Checkpoint 查询与 Worker `LoadHistory` 不受影响）。`HasMessageID` / `HasEntryID` 语义限定为未清理历史及活跃工作集：活跃回合受空闲判定保护，且输入、工具结果、技能目录等消息 ID 均绑定回合/输入/工具唯一标识，终态后不会合法复用旧 ID。
 - **锁顺序与冲突处理**：删除事务依次执行 `SET LOCAL lock_timeout = '200ms'`、`SET LOCAL oma.allow_history_prune = 'on'`、查本批可见消息时间、**先** `DELETE` 历史行、**再** `FOR UPDATE` 锁 `harness_thread_state` 复核空闲、**最后** `FOR UPDATE` 锁 `harness_thread_hierarchy` 复核水位与 `FOR SHARE` 检查段覆盖，推进 `pruned_through_seq`；与删除会话（先历史行再 state 再 hierarchy）和租约写入（先 state 再 hierarchy 再插新行）不形成锁环。遇 `ErrHarnessPruneBlocked` 或 `55P03`/`40P01`/`40001` 时记录 Warn 日志并正常结束，等待下一轮 sweep 重试。
 - **`latest_message_at` 兜底**：删除前按全表 `notDiscardedTurn` 计算本批最后一条可见消息的 `created_at` 写入 `pruned_latest_message_at`（无则保留原值）；`discardUnvalidatedHarnessHistory` 在 `FindLatestVisibleMessageAt` 未找到可见消息时使用 `pruned_latest_message_at` 而非置空。
 - **触发器守卫**：迁移 `00225` 扩展 `guard_harness_history_immutable()`，仅在 `oma.allow_history_prune = 'on'` 且 `OLD.entry_seq <= sealed_through_seq AND OLD.entry_seq <= compacted_through_seq` 时放行删除，其它情况维持原拒绝语义。

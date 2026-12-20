@@ -8,7 +8,10 @@ import (
 	"slices"
 )
 
-var ErrInvalidHistoryOrder = errors.New("history bounds must be nonnegative")
+var (
+	ErrInvalidHistoryOrder = errors.New("history bounds must be nonnegative")
+	ErrHistoryPruned       = errors.New("requested history range has been pruned")
+)
 
 func (s *MemoryStore) EnsureRootThread(_ context.Context, threadID ThreadID) error {
 	s.mu.Lock()

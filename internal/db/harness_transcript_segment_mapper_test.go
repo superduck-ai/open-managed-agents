@@ -129,10 +129,10 @@ func TestHarnessTranscriptSegmentMapperBindings(t *testing.T) {
 		},
 		{
 			statement: harnessTranscriptSegmentMapperListPruneCandidatesStatement,
-			bound:     buildHarnessTranscriptSegmentMapperListPruneCandidates(dialect, nil, nil, 100),
+			bound:     buildHarnessTranscriptSegmentMapperListPruneCandidates(dialect, nil, nil, now, 100),
 			wantID:    "HarnessTranscriptSegmentMapper.ListPruneCandidates", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"limit"},
-			wantSQLFragments:  []string{"h.pruned_through_seq < LEAST(h.sealed_through_seq, h.compacted_through_seq)", "IN ('completed', 'failed', 'interrupted')", "ORDER BY h.thread_uuid"},
+			wantArgumentNames: []string{"olderBefore", "limit"},
+			wantSQLFragments:  []string{"h.pruned_through_seq < LEAST(h.sealed_through_seq, h.compacted_through_seq)", "IN ('completed', 'failed', 'interrupted')", "e.entry_seq = h.pruned_through_seq + 1", "e.created_at <", "ORDER BY h.thread_uuid"},
 		},
 		{
 			statement: harnessTranscriptSegmentMapperFindPruneStateStatement,

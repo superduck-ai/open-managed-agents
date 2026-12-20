@@ -251,6 +251,13 @@
         WHERE s.deleted_at IS NULL
           AND h.pruned_through_seq &lt; LEAST(h.sealed_through_seq, h.compacted_through_seq)
           AND <include refid="executionIdle"/>
+          AND EXISTS (
+              SELECT 1 FROM harness_conversation_history e
+              WHERE e.session_uuid = h.session_uuid
+                AND e.thread_uuid = h.thread_uuid
+                AND e.entry_seq = h.pruned_through_seq + 1
+                AND e.created_at &lt; #{olderBefore}
+          )
           <if test="afterThreadUUID != nil">AND h.thread_uuid &gt; #{afterThreadUUID}</if>
           <if test="throughThreadUUID != nil">AND h.thread_uuid &lt;= #{throughThreadUUID}</if>
         ORDER BY h.thread_uuid

@@ -118,7 +118,7 @@ type HarnessTranscriptSegmentMapper interface {
 	MarkSessionSegmentsDeleting(ctx context.Context, sessionUUID string, graceSeconds int64) error
 	ClaimCleanupSegments(ctx context.Context, limit int) ([]harnessSegmentCleanupRow, error)
 	DeleteCompletedSegment(ctx context.Context, jobUUID string) error
-	ListPruneCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, limit int) ([]harnessPendingThreadRow, error)
+	ListPruneCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, olderBefore time.Time, limit int) ([]harnessPendingThreadRow, error)
 	FindPruneState(ctx context.Context, sessionUUID, threadUUID string) (harnessPruneStateRow, bool, error)
 	ListEntryTimes(ctx context.Context, sessionUUID, threadUUID string, afterSeq, upToSeq int64, limit int) ([]harnessEntryTimeRow, error)
 	BeginPrune(ctx context.Context) error

@@ -335,8 +335,8 @@ func (d *DB) ScheduleHarnessSegmentCleanup(ctx context.Context, limit int) (int,
 	return requeued, err
 }
 
-func (d *DB) ListHarnessPruneCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, limit int) ([]HarnessTranscriptThreadRef, error) {
-	rows, err := NewHarnessTranscriptSegmentMapper(d.mapperDB).ListPruneCandidates(ctx, afterThreadUUID, throughThreadUUID, limit)
+func (d *DB) ListHarnessPruneCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, olderBefore time.Time, limit int) ([]HarnessTranscriptThreadRef, error) {
+	rows, err := NewHarnessTranscriptSegmentMapper(d.mapperDB).ListPruneCandidates(ctx, afterThreadUUID, throughThreadUUID, olderBefore, limit)
 	if err != nil {
 		return nil, err
 	}

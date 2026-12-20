@@ -96,6 +96,41 @@ Manifest 记录归属、段 UUID、序号范围、条数、对象路径、`codec
 - **触发器守卫**：迁移 `00225` 扩展 `guard_harness_history_immutable()`，仅在 `oma.allow_history_prune = 'on'` 且 `OLD.entry_seq <= sealed_through_seq AND OLD.entry_seq <= compacted_through_seq` 时放行删除，其它情况维持原拒绝语义。
 - **配置项**（无论开关是否开启均校验，受 `dry_run` 约束）：`prune_enabled`（默认 `false`）、`prune_min_age`（默认 `168h`，≥ `24h`）、`prune_batch_rows`（默认 `500`，`1..500`）、`prune_max_rows_per_job`（默认 `50000`，`1..50000`）。
 
+## 形式化验证
+
+实际已实施协议使用 Quint 模型 [transcriptSegments.qnt](../../../specs/cloud-harness/transcriptSegments.qnt) 与场景集 [transcriptSegmentsScenarios.qnt](../../../specs/cloud-harness/transcriptSegmentsScenarios.qnt) 校验（与描述早期抽象设计的 [tieredTranscript.qnt](../../../specs/cloud-harness/tieredTranscript.qnt) 独立并存），已接入 [check-harness-model.sh](../../../scripts/check-harness-model.sh) 与 [协议模型清单](cloud-harness-protocol-model.md)。
+
+### 验证命令
+
+- 全部模型：`./scripts/check-harness-model.sh test` 与 `./scripts/check-harness-model.sh verify`
+- 单独运行类型检查与 17 个场景测试：
+  `cd specs/cloud-harness && npm exec --prefer-offline --yes --package=@informalsystems/quint@0.35.0 -- quint typecheck transcriptSegmentsScenarios.qnt && npm exec --prefer-offline --yes --package=@informalsystems/quint@0.35.0 -- quint test transcriptSegmentsScenarios.qnt --backend=typescript`
+- 单独运行 TLC 穷举检查（`maxSeq = 3`、`maxSegs = 4`、`maxTurns = 2`、2 个 Worker，各项故障/导出/中止预算为 1；实测 7,617,080 不同状态、生成 675,998,753 状态、深度 42、15 核耗时 13min 22s，零错误且 `progress` 成立）：将 `Check.tla` 中 `EXTENDS harness` 替换为 `EXTENDS transcriptSegments` 后执行 `quint compile --target=tlaplus --apalache-version=0.62.4` 与 `tlc2.TLC -workers auto Check.tla`。
+
+### 模型动作与实现映射
+
+| 模型动作 | 对应代码 |
+|---|---|
+| `register` / `upload` / `verifyUpload` / `attach` | [seal.go](../../../internal/harnesstranscript/seal.go) `uploadAndAttach`、`attachSegment` 与 [harness_transcript_segments.go](../../../internal/db/harness_transcript_segments.go) |
+| `expire` / `takeOver` / `resume` | [seal.go](../../../internal/harnesstranscript/seal.go) `resumePending` 与 `TakeOverHarnessSegment`、`AbandonHarnessSegment` |
+| `pruneBound` / `pruneVerify` / `pruneCommit` / `pruneAbort` | [prune.go](../../../internal/harnesstranscript/prune.go) 与 `PruneHarnessEntries` |
+| `deleteSession` | [sessions.go](../../../internal/db/sessions.go) 与 `markSessionHarnessSegmentsDeleting` |
+| `gc` | [cleanup/worker.go](../../../internal/cleanup/worker.go) 对象回收路径 |
+| `exportSnapshot` / `exportReadTail` / `exportFinish` | [export.go](../../../internal/harnesstranscript/export.go) `ExportThread` 与 `LoadHarnessTranscriptSnapshot` |
+| `discardTurn(fallback)` | [harness_conversation_runtime.go](../../../internal/db/harness_conversation_runtime.go) `discardUnvalidatedHarnessHistory` |
+
+### 抽象边界与前提假设
+
+- **抽象边界**：单线程模型、无真实时钟、`prune_min_age` 与迟到压缩重放未建模、验证通过后的 S3 静默损坏未建模、故障与导出次数有界；为控制状态空间，段离开 `pending` 时将 `token` 归零，`deleteSession` 归零不再读取的标量/集合字段（保留 `exporter` 与 `pruner` 以覆盖删除后的在途交互）。
+- **前提假设**：`owner_ttl` 大于单次上传超时（避免仍在上传的旧所有者被提前接管）；对象删除宽限期 `delete_after` 大于最长在途上传或导出耗时（避免 GC 提前删除正在读取或写入的对象）。
+
+### 关键结论
+
+- **事务内空闲复核属于纵深防御**：`pruneBound` 已把待删上限固定在 `min(sealed, compacted)`，之后启动的新回合序号位于 `compacted` 之后，因此事务内复核空闲主要防范未来逻辑回归；真正的活跃回合越界需要绕过 `pruneBound` 的空闲检查才会触发（`pruneActiveTurnTest`）。
+- **令牌与状态围栏有效**：过期接管后旧所有者持旧令牌尝试发布会被拒绝，不会推进水位或覆盖新所有者（`staleAttachRejectedTest`）。
+- **`pruned_latest_message_at` 兜底必要**：历史行清理后若新回合被丢弃且 PG 中再无可见消息，缺少兜底会导致 `latest_message_at` 错误归零（`discardWithoutFallbackTest` / `discardWithFallbackTest`）。
+- **导出必须使用单次原子快照**：若段清单与 PG 尾部不在同一 `REPEATABLE READ READ ONLY` 事务固定，并发封段加清理会造成导出区间缺行（`nonAtomicExportTest` / `atomicExportTest`）。
+
 ## 运行保障
 
 - 限制后台并发、单次扫描和解压预算，S3 请求设超时并退避重试。归档积压不触发业务写入或调度限流。

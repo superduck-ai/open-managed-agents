@@ -404,13 +404,14 @@ function connectTargetError(value: WizardValue, msg: ReturnType<typeof useI18n>[
 }
 
 function channelPayload(value: WizardValue, binding: string) {
+  const providers = value.mode === 'pairing' ? (value.personal_oauth_providers ?? []) : [];
   const appId = value.app_id?.trim() ?? '';
   const appSecret = value.app_secret?.trim() ?? '';
   return {
     name: value.name.trim(),
     mode: value.mode,
-    pairing_oauth_provider: value.mode === 'pairing' ? (value.pairing_oauth_provider ?? '') : '',
-    ...(value.mode === 'pairing' && value.pairing_oauth_provider ? { identity_resolution: { mode: 'pairing' } } : {}),
+    personal_oauth_providers: providers,
+    ...(providers.length ? { identity_resolution: { mode: 'pairing' } } : {}),
     agent_version: value.agent_version ?? null,
     memory_store_id: value.memory_store_id ?? null,
     vault_ids: channelVaultIds(value),

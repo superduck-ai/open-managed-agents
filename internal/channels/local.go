@@ -73,28 +73,29 @@ type localService struct {
 }
 
 type channelMutation struct {
-	EmptyMenuDraft     bool            `json:"empty_menu_draft"`
-	PairingProvider    *string         `json:"pairing_oauth_provider"`
-	AgentVersion       json.RawMessage `json:"agent_version"`
-	EnvironmentID      *string         `json:"environment_id"`
-	Name               *string         `json:"name"`
-	Mode               *string         `json:"mode"`
-	AppID              *string         `json:"app_id"`
-	AppSecret          *string         `json:"app_secret"`
-	Enabled            *bool           `json:"enabled"`
-	IncludeThinking    *bool           `json:"include_thinking"`
-	IncludeToolCalls   *bool           `json:"include_tool_calls"`
-	ReplyInThread      *bool           `json:"reply_in_thread"`
-	DirectInThread     *bool           `json:"direct_reply_in_thread"`
-	Status             *string         `json:"status"`
-	AuthorizationID    *string         `json:"authorization_id"`
-	MemoryStoreID      json.RawMessage `json:"memory_store_id"`
-	VaultID            json.RawMessage `json:"vault_id"`
-	VaultIDs           json.RawMessage `json:"vault_ids"`
-	GitRepository      json.RawMessage `json:"git_repository"`
-	Resources          json.RawMessage `json:"resources"`
-	IdentityID         *string         `json:"identity_id"`
-	IdentityResolution json.RawMessage `json:"identity_resolution"`
+	PersonalOAuthProviders []personalOAuthProvider `json:"personal_oauth_providers"`
+	EmptyMenuDraft         bool                    `json:"empty_menu_draft"`
+	PairingProvider        *string                 `json:"pairing_oauth_provider"`
+	AgentVersion           json.RawMessage         `json:"agent_version"`
+	EnvironmentID          *string                 `json:"environment_id"`
+	Name                   *string                 `json:"name"`
+	Mode                   *string                 `json:"mode"`
+	AppID                  *string                 `json:"app_id"`
+	AppSecret              *string                 `json:"app_secret"`
+	Enabled                *bool                   `json:"enabled"`
+	IncludeThinking        *bool                   `json:"include_thinking"`
+	IncludeToolCalls       *bool                   `json:"include_tool_calls"`
+	ReplyInThread          *bool                   `json:"reply_in_thread"`
+	DirectInThread         *bool                   `json:"direct_reply_in_thread"`
+	Status                 *string                 `json:"status"`
+	AuthorizationID        *string                 `json:"authorization_id"`
+	MemoryStoreID          json.RawMessage         `json:"memory_store_id"`
+	VaultID                json.RawMessage         `json:"vault_id"`
+	VaultIDs               json.RawMessage         `json:"vault_ids"`
+	GitRepository          json.RawMessage         `json:"git_repository"`
+	Resources              json.RawMessage         `json:"resources"`
+	IdentityID             *string                 `json:"identity_id"`
+	IdentityResolution     json.RawMessage         `json:"identity_resolution"`
 }
 
 type localHandler struct {

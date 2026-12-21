@@ -78,8 +78,8 @@ func (w *channelWorker) executionDecision(ctx context.Context, msg *channelMessa
 	ingress := channelIngress(w.record, msg, scopeKey)
 	ingress.PersonalVaultID = personalID
 	ingress.PersonalActive = personalActive
-	ingress.PersonalOAuth = personalGroup || msg.ChatType == "p2p" && parseChannelMounts(w.record.Mounts).PairingProvider != ""
 	mounts := parseChannelMounts(w.record.Mounts)
+	ingress.PersonalOAuth = personalGroup || msg.ChatType == "p2p" && mounts.hasPersonalOAuth()
 	ingress.SharedVaultIDs = mounts.VaultIDs
 	if mounts.AgentVersion > 0 {
 		ingress.AgentVersion = new(mounts.AgentVersion)

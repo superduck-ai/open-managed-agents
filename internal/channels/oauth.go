@@ -31,7 +31,7 @@ func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderResolver, 
 		if err != nil {
 			return "", err
 		}
-		if p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
+		if p.ProviderKey != key || p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
 			return "", errors.New("OAuth 客户端不可用")
 		}
 		return p.Name, nil
@@ -50,7 +50,16 @@ func (s *Service) oauthTarget(ctx context.Context, scope OAuthContext, event db.
 	if err := payload.Input.Validate(); err != nil {
 		return OAuthTarget{}, err
 	}
-	if payload.Input.Kind == "mcp_oauth" {
+	if payload.Input.Kind == "env_oauth" {
+		channel := scope.Channel
+		access, err := s.channelOAuthAccess(ctx, channel.OrganizationUUID, channel.WorkspaceUUID, channel.ExternalID, scope.ChatType)
+		if err != nil {
+			return OAuthTarget{}, err
+		}
+		if !slices.Contains(access.Providers, payload.Input.Provider) {
+			return OAuthTarget{}, errOAuthProviderNotAllowed
+		}
+	} else {
 		type configuredServer struct {
 			Name string `json:"name"`
 			URL  string `json:"url"`

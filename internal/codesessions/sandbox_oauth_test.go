@@ -2,7 +2,10 @@ package codesessions
 
 import (
 	"context"
+	"errors"
 	"testing"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
@@ -14,8 +17,13 @@ type sandboxOAuthDirectory struct {
 func (d sandboxOAuthDirectory) ListProviders(context.Context) ([]vaults.EnvOAuthProviderSnapshot, error) {
 	return d.providers, nil
 }
-func (d sandboxOAuthDirectory) ResolveEnvOAuthProvider(context.Context, string) (vaults.EnvOAuthProviderSnapshot, error) {
-	return d.providers[0], nil
+func (d sandboxOAuthDirectory) ResolveEnvOAuthProvider(_ context.Context, key string) (vaults.EnvOAuthProviderSnapshot, error) {
+	for _, p := range d.providers {
+		if p.ProviderKey == key {
+			return p, nil
+		}
+	}
+	return vaults.EnvOAuthProviderSnapshot{}, vaults.ErrEnvOAuthProviderUnavailable
 }
 
 func TestSandboxOAuthMatchesConfiguredClient(t *testing.T) {
@@ -43,10 +51,69 @@ func TestSandboxOAuthMatchesConfiguredClient(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			h := &Handler{envOAuthProviders: sandboxOAuthDirectory{test.providers}}
-			got, err := h.resolveSandboxOAuthProvider(t.Context(), input, nil)
+			got, err := h.resolveSandboxOAuthProvider(t.Context(), input, nil, EnvOAuthAccess{})
 			if (err == nil) != test.valid || test.valid && got.ProviderKey != provider.ProviderKey {
 				t.Fatalf("客户端匹配错误：%v", err)
 			}
 		})
+	}
+}
+
+func TestSandboxOAuthChannelPolicy(t *testing.T) {
+	catalog := vaults.EnvOAuthProviderSnapshot{ProviderKey: "custom:catalog", Enabled: true, Configured: true, DefaultSecretName: "TOKEN", DefaultAllowedHosts: []string{"api.example.com"}}
+	docs := catalog
+	docs.ProviderKey = "custom:docs"
+	docs.DefaultSecretName = "DOCS_TOKEN"
+	other := catalog
+	other.ProviderKey = "custom:other"
+	h := Handler{envOAuthProviders: sandboxOAuthDirectory{[]vaults.EnvOAuthProviderSnapshot{other, catalog, docs}}}
+	access := EnvOAuthAccess{Restricted: true, Providers: []string{catalog.ProviderKey, docs.ProviderKey}}
+	for _, tc := range []struct {
+		name, key, secret string
+		access            EnvOAuthAccess
+		want              string
+	}{
+		{"显式越界", other.ProviderKey, "TOKEN", access, ""},
+		{"隐式越界", "", "TOKEN", EnvOAuthAccess{Restricted: true, Providers: []string{docs.ProviderKey}}, ""},
+		{"空列表", "", "TOKEN", EnvOAuthAccess{Restricted: true}, ""},
+		{"同名变量", "", "TOKEN", access, catalog.ProviderKey},
+		{"首次授权客户端重授", catalog.ProviderKey, "TOKEN", access, catalog.ProviderKey},
+		{"按需客户端", docs.ProviderKey, "DOCS_TOKEN", access, docs.ProviderKey},
+		{"其他会话", other.ProviderKey, "TOKEN", EnvOAuthAccess{}, other.ProviderKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := OAuthRequest{Kind: "env_oauth", Provider: tc.key, SecretName: tc.secret, TargetHost: "api.example.com", Reason: "reauthorization_required"}
+			got, err := h.resolveSandboxOAuthProvider(t.Context(), input, nil, tc.access)
+			if tc.want == "" && !errors.Is(err, errChannelOAuthDenied) || tc.want != "" && (err != nil || got.ProviderKey != tc.want) {
+				t.Fatalf("匹配 %q %v", got.ProviderKey, err)
+			}
+		})
+	}
+}
+
+func TestEmptyChannelCanReuseButCannotReauthorize(t *testing.T) {
+	s := Service{}
+	s.WithToolOAuthAvailability(func(context.Context, db.CodeSession) bool { return true })
+	s.WithEnvOAuthProviderPolicy(func(context.Context, db.CodeSession) (EnvOAuthAccess, error) {
+		return EnvOAuthAccess{Restricted: true, ReuseExisting: true}, nil
+	})
+	input := OAuthRequest{Kind: "env_oauth", Provider: "custom:docs", SecretName: "DOCS_TOKEN", ParentCallID: "call", Reason: "reauthorization_required"}
+	if id, err := s.RequestSandboxOAuth(t.Context(), db.CodeSession{}, input); id != "" || !errors.Is(err, errChannelOAuthDenied) {
+		t.Fatalf("越界请求发卡 %s %v", id, err)
+	}
+	access, err := s.envOAuthAccess(t.Context(), db.CodeSession{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Handler{resolveEnvOAuthCredential: func(context.Context, db.VaultCredential) (vaults.EnvOAuthProviderSnapshot, error) {
+		return vaults.EnvOAuthProviderSnapshot{ProviderKey: "custom:docs", Enabled: true, Configured: true, DefaultSecretName: "DOCS_TOKEN"}, nil
+	}}
+	credential := &db.VaultCredential{AuthType: "env_oauth"}
+	if _, err := h.resolveSandboxOAuthProvider(t.Context(), input, credential, access); !errors.Is(err, errChannelOAuthDenied) {
+		t.Fatalf("重授未被拒绝 %v", err)
+	}
+	input.Reason = "missing"
+	if p, err := h.resolveSandboxOAuthProvider(t.Context(), input, credential, access); err != nil || p.ProviderKey != input.Provider {
+		t.Fatalf("无法复用已挂载凭据 %v", err)
 	}
 }

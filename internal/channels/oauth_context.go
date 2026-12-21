@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -24,28 +25,74 @@ func allowsPersonalOAuth(channel db.ChannelRecord, chatType, chatID, actorID, sc
 	return chatType == "p2p" || groupOAuth(channel, chatType) && chatID != "" && actorID != "" && scopeMatchesChat(scopeKey, chatID) && strings.HasSuffix(scopeKey, actorScopeSuffix(actorID))
 }
 
+type toolOAuthMetadata struct {
+	ChannelID string `json:"channel_id"`
+	ScopeKey  string `json:"scope_id"`
+	ChatType  string `json:"chat_type"`
+	ActorID   string `json:"actor_id"`
+	ChatID    string `json:"chat_id"`
+	VaultID   string `json:"oauth_vault_id"`
+}
+
+func (s *Service) toolOAuthSession(ctx context.Context, code db.CodeSession) (db.Session, toolOAuthMetadata, error) {
+	var metadata toolOAuthMetadata
+	session, found, err := s.store.GetSession(ctx, code.WorkspaceUUID, code.SessionExternalID)
+	if err != nil {
+		return db.Session{}, metadata, err
+	}
+	if !found {
+		return db.Session{}, metadata, db.ErrNotFound
+	}
+	if len(session.Metadata) > 0 {
+		err = json.Unmarshal(session.Metadata, &metadata)
+	}
+	return session, metadata, err
+}
+
+func (s *Service) channelOAuthAccess(ctx context.Context, org, workspace, channelID, chatType string) (codesessions.EnvOAuthAccess, error) {
+	access := codesessions.EnvOAuthAccess{Restricted: true}
+	channel, err := s.local.store.GetChannelRecordByID(ctx, org, workspace, channelID)
+	if errors.Is(err, db.ErrNotFound) {
+		return access, nil
+	}
+	if err != nil {
+		return access, err
+	}
+	if !channel.Enabled || channel.DeletedAt != nil || channel.BindingStatus != "bound" {
+		return access, nil
+	}
+	mounts := parseChannelMounts(channel.Mounts)
+	access.ReuseExisting = chatType == "p2p" && !mounts.hasPersonalOAuth()
+	for _, p := range mounts.PersonalOAuthProviders {
+		access.Providers = append(access.Providers, p.Provider)
+	}
+	return access, nil
+}
+
+func (s *Service) AllowedEnvOAuthProviders(ctx context.Context, code db.CodeSession) (codesessions.EnvOAuthAccess, error) {
+	if code.SessionExternalID == "" {
+		return codesessions.EnvOAuthAccess{}, nil
+	}
+	_, metadata, err := s.toolOAuthSession(ctx, code)
+	if err != nil || metadata.ChannelID == "" {
+		return codesessions.EnvOAuthAccess{}, err
+	}
+	return s.channelOAuthAccess(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID, metadata.ChatType)
+}
+
 func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool {
 	if code.SessionExternalID == "" || s.supervisor.oauthOrigin == "" {
 		return false
 	}
-	session, found, err := s.store.GetSession(ctx, code.WorkspaceUUID, code.SessionExternalID)
+	session, metadata, err := s.toolOAuthSession(ctx, code)
 	if err != nil {
 		s.logger.WarnContext(ctx, "load session for tool OAuth", "code_session_id", code.ExternalID, "error", err)
 		return false
 	}
-	if !found || session.ArchivedAt != nil || session.Status == "terminated" {
+	if session.ArchivedAt != nil || session.Status == "terminated" {
 		return false
 	}
-	var metadata struct {
-		ChannelID string `json:"channel_id"`
-		ScopeKey  string `json:"scope_id"`
-		ChatType  string `json:"chat_type"`
-		ActorID   string `json:"actor_id"`
-		ChatID    string `json:"chat_id"`
-		VaultID   string `json:"oauth_vault_id"`
-	}
-	if json.Unmarshal(session.Metadata, &metadata) != nil ||
-		metadata.ChannelID == "" || metadata.ScopeKey == "" || metadata.VaultID == "" || !slices.Contains(session.VaultIDs, metadata.VaultID) {
+	if metadata.ChannelID == "" || metadata.ScopeKey == "" || metadata.VaultID == "" || !slices.Contains(session.VaultIDs, metadata.VaultID) {
 		return false
 	}
 	channel, err := s.store.GetChannelRecordByID(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID)

@@ -1,6 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
-import { useWorkspace } from '@/shared/workspaces/context';
-import { listEnvOAuthProviders } from '../api';
+import { PersonalOAuthProvidersField } from './PersonalOAuthProvidersField';
 import { ManagedResourceFields } from '../resources/ManagedResourceFields';
 import type { resourceFormValues } from '../resources/git-resource';
 import { useId, type ReactNode } from 'react';
@@ -329,67 +327,6 @@ function QrBindPanel({
   );
 }
 
-function PairingProviderField({
-  workspaceId,
-  value,
-  onChange,
-}: {
-  workspaceId: string;
-  value: string;
-  onChange: (id: string) => void;
-}) {
-  const { orgUuid } = useWorkspace();
-  const { msg } = useI18n();
-  const fieldId = useId();
-  const query = useQuery({
-    queryKey: ['env-oauth-providers', orgUuid, workspaceId],
-    enabled: Boolean(orgUuid),
-    queryFn: () => listEnvOAuthProviders(orgUuid!, workspaceId),
-  });
-  const options = (query.data ?? []).filter((p) => p.enabled && p.configured && p.default_secret_name);
-  return (
-    <div className="space-y-2">
-      <Label htmlFor={fieldId}>{msg('managedAgents.channels.pairingProvider', '个人授权（私聊和群聊共用）')}</Label>
-      <Select
-        value={value || 'none'}
-        onValueChange={(v) => onChange(v === 'none' ? '' : (v ?? ''))}
-        items={[
-          { value: 'none', label: msg('managedAgents.channels.noPairingProvider', '无需授权') },
-          ...options.map((p) => ({ value: p.id, label: p.name })),
-        ]}
-      >
-        <SelectTrigger id={fieldId} className="w-full">
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value="none">{msg('managedAgents.channels.noPairingProvider', '无需授权')}</SelectItem>
-          {options.map((p) => (
-            <SelectItem key={p.id} value={p.id}>
-              {p.name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      {value && (
-        <p className="text-xs text-muted-foreground">
-          {msg(
-            'managedAgents.channels.pairingProviderHint',
-            '群成员首次 @ 机器人时，如需授权，机器人会私发授权卡片。授权后自动回复到原群，群成员可见。',
-          )}
-        </p>
-      )}
-      {query.isError && (
-        <p role="alert">
-          {msg(
-            'managedAgents.credentialVaults.credentialDialog.envOAuthProvidersLoadFailed',
-            '无法加载 OAuth 服务方。',
-          )}
-        </p>
-      )}
-    </div>
-  );
-}
-
 function ReplyMethodSelect({
   labelledBy,
   inThread,
@@ -443,7 +380,13 @@ export function StepStrategy<T extends ChannelInput>({
         <Select
           value={value.mode}
           disabled={modeLocked}
-          onValueChange={(mode) => onChange({ ...value, mode: mode === 'pairing' ? 'pairing' : 'open' })}
+          onValueChange={(mode) =>
+            onChange({
+              ...value,
+              mode: mode === 'pairing' ? 'pairing' : 'open',
+              personal_oauth_providers: mode === 'pairing' ? value.personal_oauth_providers : [],
+            })
+          }
           items={[
             { value: 'open', label: msg('managedAgents.channels.open', '开放模式') },
             { value: 'pairing', label: msg('managedAgents.channels.pairing', '配对模式') },
@@ -459,10 +402,10 @@ export function StepStrategy<T extends ChannelInput>({
         </Select>
       </div>
       {value.mode === 'pairing' && workspaceId && (
-        <PairingProviderField
+        <PersonalOAuthProvidersField
           workspaceId={workspaceId}
-          value={value.pairing_oauth_provider ?? ''}
-          onChange={(id) => onChange({ ...value, pairing_oauth_provider: id })}
+          value={value.personal_oauth_providers ?? []}
+          onChange={(providers) => onChange({ ...value, personal_oauth_providers: providers })}
         />
       )}
       <div className="space-y-2">

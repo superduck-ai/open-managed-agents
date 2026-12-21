@@ -16,7 +16,7 @@ import (
 
 func TestGroupOAuthUsesActorScopeAndPrivateVault(t *testing.T) {
 	w, _ := testWorker(t, &fakeRuntimeStore{}, "")
-	w.record.Mounts = `{"pairing_oauth_provider":"custom:example"}`
+	w.record.Mounts = demandMounts
 	w.record.Mode = "pairing"
 	w.record.ExecutionMode = new("pairing")
 	w.supervisor.ingress = actorIngress{}
@@ -35,6 +35,12 @@ func TestGroupOAuthUsesActorScopeAndPrivateVault(t *testing.T) {
 		other, err := w.messageScopeKey(t.Context(), msg)
 		if err != nil || first == other {
 			t.Fatalf("群成员共用授权会话 %q %q %v", first, other, err)
+		}
+		if denied, err := w.executionDecision(t.Context(), msg, first, true); err != nil || denied.Mode != "hold" || denied.PersonalVaultID != "" {
+			t.Fatalf("其他发送者使用了原会话的凭据 %+v %v", denied, err)
+		}
+		if second, err := w.executionDecision(t.Context(), msg, other, true); err != nil || second.PersonalVaultID != "vault_bob" {
+			t.Fatalf("第二位发送者的个人凭据错误 %+v %v", second, err)
 		}
 		msg.UserID = "alice"
 		msg.MessageID = "next"
@@ -104,7 +110,7 @@ func TestPairingOAuthRejectsOnce(t *testing.T) {
 func TestGroupPairingWaitsForActorOAuth(t *testing.T) {
 	store := &fakeRuntimeStore{}
 	w, _ := testWorker(t, store, "")
-	w.record.Mounts = `{"pairing_oauth_provider":"custom:example"}`
+	w.record.Mounts = mixedMounts
 	w.record.Mode = "pairing"
 	w.record.ExecutionMode = new("pairing")
 	w.supervisor.ingress = autoPairingIngress{}
@@ -114,7 +120,7 @@ func TestGroupPairingWaitsForActorOAuth(t *testing.T) {
 	calls := 0
 	w.supervisor.pairingPrompt = func(_ context.Context, _ *channelWorker, msg *channelMessage) (bool, error) {
 		calls++
-		if msg.UserID != "alice" || msg.ChatID != "group" || msg.Input == nil {
+		if msg.UserID != "alice" || msg.ChatID != "group" || msg.Input == nil || parseChannelMounts(w.record.Mounts).PairingProvider != "custom:example" {
 			t.Fatal("授权前丢失原群消息")
 		}
 		return true, w.sendPairingOAuth(t.Context(), msg, "Example", pairingOAuthReceipt{PairingID: "direct", Provider: "custom:example"}, nil)

@@ -97,6 +97,7 @@ type managedAgentLaunchPreparation struct {
 	WorkDir               string
 	Title                 string
 	RecoveryCodeSessionID string
+	SandboxEnv            map[string]string
 	EnvPlaceholders       map[string]string
 	MemoryMounts          []memoryRuntimeMount
 	RuntimeSkills         []skillsapi.RuntimeSkill
@@ -382,6 +383,7 @@ func (r *Runner) createEnvironmentSandbox(ctx context.Context, run *runnerRun, e
 
 	// Cloud Session 还需创建 Code Session，并在 Sandbox 内启动 Environment Manager。
 	if preparation != nil {
+		preparation.SandboxEnv = resolution.Envs
 		launch, err := r.prepareSandboxRuntimeLaunch(ctx, run, env, *work, *preparation, existingLaunch, record.UUID)
 		if err != nil {
 			r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
@@ -824,7 +826,7 @@ func (r *Runner) prepareSandboxRuntimeLaunch(ctx context.Context, run *runnerRun
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}
-		manager, err := brainSandboxManagerCommand(launch.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, token, preparation.RuntimeSources)
+		manager, err := brainSandboxManagerCommand(launch.CodeSessionID, preparation.WorkDir, r.cfg, preparation.SandboxEnv, preparation.EnvPlaceholders, token, preparation.RuntimeSources)
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}
@@ -863,7 +865,7 @@ func (r *Runner) createManagedAgentRuntimeLaunch(
 		return managedAgentRuntimeLaunch{}, err
 	}
 	if r.cfg.EnvironmentRunner.AgentMode == "brain" {
-		manager, err := brainSandboxManagerCommand(local.CodeSessionID, preparation.WorkDir, r.cfg, preparation.EnvPlaceholders, local.SessionIngressToken, preparation.RuntimeSources)
+		manager, err := brainSandboxManagerCommand(local.CodeSessionID, preparation.WorkDir, r.cfg, preparation.SandboxEnv, preparation.EnvPlaceholders, local.SessionIngressToken, preparation.RuntimeSources)
 		if err != nil {
 			return managedAgentRuntimeLaunch{}, err
 		}

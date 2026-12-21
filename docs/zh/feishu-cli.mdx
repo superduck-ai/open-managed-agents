@@ -38,6 +38,8 @@ description: "在 OMA 会话中使用飞书 CLI，以授权用户的身份访问
 
 点击 **连接** 打开飞书授权页，用计划让智能体代表的飞书账号确认授权。回到 OMA 后确认凭据已出现在列表中。沙盒收到环境变量的占位符，OMA 会在发往允许主机的 HTTPS 请求头中替换为真实令牌。
 
+复用已有飞书应用时，先核对该账号此前授予应用的权限。即使这次只请求 `offline_access`，飞书返回的令牌也可能包含此前授权的业务权限。验收时请核对凭据实际返回的 Scope，并分别验证允许和拒绝的操作。需要限制访问范围时，使用仅开通目标权限的独立应用，或在飞书中调整已有授权后重新连接。
+
 工作区保险库可由有权限的工作区调用者挂载。挂载后，智能体能在已授权的范围内代表该飞书账号操作。需要让飞书私聊用户分别授权时，参阅[渠道的私聊配对授权](/docs/zh/message-channels#私聊自助配对)。
 
 ## 配置运行环境
@@ -47,6 +49,19 @@ description: "在 OMA 会话中使用飞书 CLI，以授权用户的身份访问
 1. 在 **软件包** 中添加 npm 包 `@larksuite/cli`，可填写 `@larksuite/cli@版本号` 固定已验证的版本。参阅[飞书 CLI 官方仓库](https://github.com/larksuite/cli)。
 2. 在 **环境变量** 中设置 `LARKSUITE_CLI_APP_ID`，值为 ENV OAuth 凭据所用飞书应用的 App ID。保持 `LARKSUITE_CLI_BRAND` 未设置，使用 CLI 默认的飞书站点。
 3. 如果环境网络为 **受限**，将 `open.feishu.cn` 加入允许的主机，并允许访问 npm 包源。OMA 部署需要启用 HTTPS 出站代理的凭据替换（CONNECT MITM）。
+
+## 可选的渠道按需授权
+
+要让缺少凭据时的工具调用直接等待飞书授权，请在渠道中添加飞书 ENV OAuth 客户端并选择按需授权。使用与该客户端一致的 `LARKSUITE_CLI_APP_ID`。沙箱须支持 OMA Bash 工具调用标识、Python 3 和 HTTPS 凭据代理。
+
+自定义镜像可以按下面的方式安装。将对应平台的官方 CLI 二进制放在构建目录的 `lark-cli`，将仓库的 `scripts/oma-lark-cli` 一起放进构建上下文。确保命令搜索路径优先找到这个入口。
+
+```dockerfile
+COPY --chmod=755 lark-cli /usr/local/bin/lark-cli.real
+COPY --chmod=755 scripts/oma-lark-cli /usr/local/bin/lark-cli
+```
+
+在新会话中运行 `lark-cli docs +fetch --as user --doc <文档标识>`。首次调用时可以没有令牌环境变量。用户在私聊完成授权后，原命令会继续。凭据过期时 OMA 先尝试刷新，必须重新授权时再发卡。若飞书返回权限不足，请检查用户身份权限和文档共享范围。适配器不会自动重试已经执行的写入。
 
 ## 挂载到会话入口
 
@@ -68,7 +83,6 @@ description: "在 OMA 会话中使用飞书 CLI，以授权用户的身份访问
 set -e
 lark-cli --version
 test -n "${LARKSUITE_CLI_APP_ID:-}"
-test -n "${LARKSUITE_CLI_USER_ACCESS_TOKEN:-}"
 lark-cli api GET /open-apis/authen/v1/user_info --as user --jq '.data.name // .name'
 ```
 

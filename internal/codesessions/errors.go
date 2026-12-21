@@ -12,6 +12,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
+var errChannelOAuthDenied = errors.New("当前渠道未启用该 OAuth 客户端")
+var errChannelOAuthUnavailable = errors.New("渠道 OAuth 配置不可用")
 var errMessageImageRejected = errors.New("message image source rejected")
 var errNativeTrajectoryPayload = errors.New("invalid DSH event envelope")
 

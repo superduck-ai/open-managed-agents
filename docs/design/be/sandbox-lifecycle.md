@@ -237,3 +237,8 @@ replacement 回归明确构造旧行仍为 creating 的场景，不先将其标�
 Manager 首次领取登记 tool_call_ready_at，Runner 据此完成准备。沙箱进入 stopping、stopped 或 failed 时，数据库触发器在同一事务把执行中的工具调用写为 lost。已保存结果的 finalizing 继续执行后处理。状态和租约规则见 [沙箱工具调用领取](sandbox-tool-call-claim.md)。
 
 工具调用提交触发的按需准备由提交入口在进程内按 Code Session 合并，传给 Runner 的父 context 脱离单个 HTTP 请求的取消，但保留 Runner 的 150 秒准备上限、续租失败、owner 失效与 deadline 取消。上文“父上下文取消始终有效”中的父上下文在该入口指这次合并后的准备调用，而非某次提交请求；否则准备耗时超过 DSH 35 秒请求超时时，每次重试都会取消并清理上一次准备，沙箱永远无法就绪。回归 `TestEnsureSessionSandboxSurvivesCallerCancellation` 验证调用方取消后准备继续、重试加入同一次准备。
+
+## E2B Provider 句柄缓存与命令安全重试
+
+- `E2BProvider` 缓存活跃 `*e2b.Sandbox` 句柄（TTL 取 `min(max(timeout-2s, timeout/2, 1s), 28s)`，通过互斥锁内单调递增 `uint64` in-flight token 与指针校验 `refresh` 防止驱逐后迟到 `Connect` 覆盖新连接并在 `evict` 后零内存残留），并通过 `singleflight` 合并并发 `POST /connect`；提供 `Pause` 与 `ResumeSandbox` 原语供后续生命周期与热池能力复用。
+- `RunCommand` 在最外层建立单一总超时预算并覆盖连接等待与执行；对非幂等命令启动（`RunCommand`/`StartBackgroundCommand`），仅对缓存旧句柄在首次 `Start` 尚未返回 PID 前发生的拨号类错误（`unacceptedStartError`）重连重试一次，一旦拿到 PID 后 `SendStdin`/`CloseStdin`/`Wait`/`Kill` 产生的任何错误绝不重放 `Start`。

@@ -28,7 +28,7 @@ func (p *E2BProvider) ServiceEndpoint(ctx context.Context, sandboxID string, por
 	ctx, finish := observeProviderCall(ctx, "service_endpoint", sandboxID)
 	defer func() { finish(err) }()
 	if p.cfg.LocalPortLookup {
-		if _, err := p.connect(ctx, sandboxID); err != nil {
+		if _, _, err := p.connect(ctx, sandboxID); err != nil {
 			return "", classifySandboxError(err)
 		}
 		return p.publishedServiceEndpoint(ctx, sandboxID, port, path)
@@ -36,7 +36,7 @@ func (p *E2BProvider) ServiceEndpoint(ctx context.Context, sandboxID string, por
 	key := sandboxID + ":" + strconv.Itoa(port)
 	host, ok := p.serviceHosts.get(key, time.Now())
 	if !ok {
-		sandbox, err := p.connect(ctx, sandboxID)
+		sandbox, _, err := p.connect(ctx, sandboxID)
 		if err != nil {
 			return "", classifySandboxError(err)
 		}

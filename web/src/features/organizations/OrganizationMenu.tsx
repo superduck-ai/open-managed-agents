@@ -93,7 +93,7 @@ function ConnectedOrganizationMenu({ organizations }: { organizations: Organizat
           );
         })}
       </DropdownMenuRadioGroup>
-      {items.length > preview.length || canSearchAll ? (
+      {items.some((item) => !preview.includes(item)) || canSearchAll ? (
         <DropdownMenuItem closeOnClick={false} disabled={organizations.switching} onClick={() => setSwitcherOpen(true)}>
           <ArrowRightLeft className="size-4" />
           {msg('organizations.switch', 'Switch organization')}

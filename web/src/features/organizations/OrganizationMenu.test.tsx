@@ -618,3 +618,41 @@ test('存在未保存修改时点击组织先关闭切换弹窗再弹出确认�
   fireEvent.click(await screen.findByRole('button', { name: '放弃更改并切换' }));
   await waitFor(() => expect(enterOrganization).toHaveBeenCalledWith('ext-target'));
 });
+
+test('平台非成员组织占首位挤出第 3 个真实成员且无全局搜索权限时，仍展示切换入口且不请求平台目录', async () => {
+  globalThis.fetch = mock(async () => Response.json({ data: [], next_cursor: '' })) as typeof fetch;
+
+  const { switchOrganization, enterOrganization } = mount(
+    [
+      { organization: { uuid: 'member-1', name: '成员组织一' }, role: 'admin' },
+      { organization: { uuid: 'member-2', name: '成员组织二' }, role: 'user' },
+      { organization: { uuid: 'member-3', name: '成员组织三' }, role: 'user' },
+    ],
+    {
+      orgUuid: 'platform-org',
+      platformAccess: { role: null, permissions: [] },
+      organizationAccess: {
+        source: 'platform_admin',
+        organization: { uuid: 'platform-org', name: '平台进入组织' },
+        organization_role: 'admin',
+        workspace_role: 'admin',
+      },
+    },
+  );
+
+  const previewItems = await screen.findAllByRole('menuitemradio');
+  expect(previewItems).toHaveLength(3);
+  expect(previewItems[0]?.textContent).toContain('平台进入组织');
+  expect(previewItems[1]?.textContent).toContain('成员组织一');
+  expect(previewItems[2]?.textContent).toContain('成员组织二');
+  expect(screen.queryByRole('menuitemradio', { name: /成员组织三/ })).toBeNull();
+
+  const trigger = screen.getByRole('menuitem', { name: '切换组织' });
+  fireEvent.click(trigger);
+  const thirdOption = await screen.findByRole('option', { name: /成员组织三/ });
+  fireEvent.click(thirdOption);
+
+  await waitFor(() => expect(switchOrganization).toHaveBeenCalledWith('member-3'));
+  expect(enterOrganization).not.toHaveBeenCalled();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});

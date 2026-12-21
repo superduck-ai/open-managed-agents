@@ -1,0 +1,168 @@
+import { afterEach, expect, mock, test } from 'bun:test';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { I18nProvider } from '@/shared/i18n';
+import { WorkspaceContext, useWorkspace } from '@/shared/workspaces/context';
+import { SessionModelLabel, SessionUsageMeter } from './SessionUsageMeter';
+import {
+  compactTokens,
+  contextReading,
+  lastPrompt,
+  latestSessionUsage,
+  resolveSessionModel,
+  sessionComposerModel,
+  tokenReading,
+  useSessionContext,
+} from './sessionUsage';
+import type { QuickstartSessionEvent } from '../types';
+
+const { cleanup, fireEvent, render, screen } = await import('@testing-library/react');
+const originalFetch = globalThis.fetch;
+const model = 'provider/chat';
+const sample = {
+  type: 'span.model_request_end',
+  model,
+  model_usage: { input_tokens: 73200, cache_read_input_tokens: 37500, output_tokens: 200 },
+};
+const compacted = { type: 'agent.thread_context_compacted', pre_compaction_tokens: 110700 };
+
+afterEach(() => {
+  cleanup();
+  globalThis.fetch = originalFetch;
+});
+
+test('hides missing, invalid, compacted or mismatched prompt samples', () => {
+  expect(lastPrompt([], model)).toBeNull();
+  expect(lastPrompt([{ type: 'session.usage', usage: { input_tokens: 200 } }], model)).toBeNull();
+  expect(lastPrompt([sample, compacted], model)).toBeNull();
+  expect(lastPrompt([sample], 'other')).toBeNull();
+  expect(lastPrompt([sample, { ...sample, model_usage: { output_tokens: 5 } }], model)).toBeNull();
+  expect(lastPrompt([{ ...sample, model_usage: { input_tokens: -1 } }], model)).toBeNull();
+  expect(contextReading(lastPrompt([sample], model), 0)).toBeNull();
+  expect(contextReading(lastPrompt([sample], model))).toBeNull();
+  expect(latestSessionUsage([], {})).toBeUndefined();
+});
+
+test('requires an unambiguous provider model and supports slashes in upstream IDs', () => {
+  const providers = [
+    { slug: 'first', models: [{ id: 'chat' }, { id: 'org/chat' }] },
+    { slug: 'second', models: [{ id: 'chat' }] },
+  ];
+  expect(resolveSessionModel(providers, 'chat')).toBeUndefined();
+  expect(resolveSessionModel(providers, 'unknown')).toBeUndefined();
+  expect(resolveSessionModel(providers, 'second/chat')).toBe(providers[1].models[0]);
+  expect(resolveSessionModel(providers, 'first/org/chat')).toBe(providers[0].models[1]);
+  expect(resolveSessionModel(providers, 'org/chat')).toBe(providers[0].models[1]);
+});
+
+test('uses only the last successful request input and counts cache writes once', () => {
+  const cacheCreation = { ephemeral_5m_input_tokens: 30, ephemeral_1h_input_tokens: 10 };
+  const usage = { input_tokens: 10, cache_read_input_tokens: 50, output_tokens: 200, cache_creation: cacheCreation };
+  const prompt = lastPrompt([sample, { ...sample, model_usage: usage }, { ...sample, is_error: true }], model);
+  expect(prompt).toEqual({ used: 100, cacheRead: 50 });
+  expect(lastPrompt([{ ...sample, model_usage: { ...usage, cache_creation_input_tokens: 40 } }], model)).toEqual(
+    prompt,
+  );
+  expect(contextReading(prompt, 90)).toMatchObject({ percent: 100, free: 0 });
+  expect(contextReading(lastPrompt([sample], model), 512000)).toMatchObject({
+    used: 110700,
+    cacheRead: 37500,
+    otherInput: 73200,
+    free: 401300,
+  });
+  expect(compactTokens(1000000)).toBe('1M');
+  const totals = latestSessionUsage([{ type: 'session.usage', usage }], { input_tokens: 999 });
+  expect(tokenReading(totals!)).toEqual({ total: 300, hit: 50 });
+  expect(tokenReading(latestSessionUsage([], { output_tokens: 5 })!).hit).toBeNull();
+});
+
+test('shows the initial or current model and hides the main reading on child threads', () => {
+  const agent = { model: { id: 'initial' } };
+  expect(sessionComposerModel({}, [])).toBe('');
+  expect(sessionComposerModel(agent, [])).toBe('initial');
+  const current = sessionComposerModel(agent, [
+    sample,
+    { type: 'span.model_request_start', model: 'current' },
+    { type: 'agent.message', model: 'ignored' },
+  ]);
+  const { rerender } = render(
+    <I18nProvider>
+      <SessionModelLabel mainLane model={current} />
+    </I18nProvider>,
+  );
+  expect(screen.getByTitle('current')).toBeTruthy();
+  rerender(
+    <I18nProvider>
+      <SessionModelLabel mainLane={false} model={current} />
+      <SessionUsageMeter mainLane={false} context={contextReading(lastPrompt([sample], model), 512000)} />
+    </I18nProvider>,
+  );
+  expect(screen.queryByTitle('current')).toBeNull();
+  expect(screen.queryByRole('button')).toBeNull();
+});
+
+function Readings({ events }: { events: QuickstartSessionEvent[] }) {
+  const { context } = useSessionContext({ agent: { model } }, events);
+  return <SessionUsageMeter mainLane context={context} />;
+}
+
+function Scope({ events }: { events: QuickstartSessionEvent[] }) {
+  const workspace = useWorkspace();
+  return (
+    <WorkspaceContext.Provider value={{ ...workspace, orgUuid: 'org1', activeWorkspaceId: 'workspace1' }}>
+      <Readings events={events} />
+    </WorkspaceContext.Provider>
+  );
+}
+
+test('reads existing provider settings once and follows main request events without a session usage API', async () => {
+  const calls: string[] = [];
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return Response.json([{ slug: 'provider', models: [{ id: 'chat', context_window: 512000 }] }]);
+  }) as typeof fetch;
+  const client = new QueryClient();
+  const view = (events: QuickstartSessionEvent[]) => (
+    <QueryClientProvider client={client}>
+      <I18nProvider initialLocale="zh-CN">
+        <Scope events={events} />
+      </I18nProvider>
+    </QueryClientProvider>
+  );
+  const { rerender } = render(view([]));
+  expect(screen.queryByRole('button')).toBeNull();
+  expect(calls).toEqual([]);
+  rerender(view([sample]));
+  fireEvent.click(await screen.findByRole('button', { name: '上下文已用 22%' }));
+  expect(await screen.findByText('上下文窗口 · 上次请求')).toBeTruthy();
+  for (const text of ['已用 22%', '110.7K / 512K tokens', '缓存读取', '37.5K', '其他输入', '73.2K', '剩余', '401.3K'])
+    expect(screen.getByText(text)).toBeTruthy();
+  rerender(view([sample, compacted]));
+  expect(screen.queryByRole('button')).toBeNull();
+  rerender(view([sample, compacted, { ...sample, model_usage: { input_tokens: 3100 } }]));
+  expect(await screen.findByRole('button', { name: '上下文已用 <1%' })).toBeTruthy();
+  expect(calls).toEqual(['/api/console/organizations/org1/llm_providers']);
+});
+
+test('uses existing model capabilities when neither capacity is explicitly configured', async () => {
+  const calls: string[] = [];
+  globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+    calls.push(String(input));
+    return Response.json(
+      calls.length === 1
+        ? [{ slug: 'provider', models: [{ id: 'chat' }] }]
+        : { models: [{ id: 'chat', context_window: 1000000 }] },
+    );
+  }) as typeof fetch;
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <I18nProvider initialLocale="en">
+        <Scope events={[sample]} />
+      </I18nProvider>
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByRole('button', { name: 'Context used 11%' })).toBeTruthy();
+  expect(calls).toEqual([
+    '/api/console/organizations/org1/llm_providers',
+    '/api/console/organizations/org1/llm_model_capabilities',
+  ]);
+});

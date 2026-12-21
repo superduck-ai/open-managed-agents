@@ -7,7 +7,7 @@ import {
   sessionAttachmentMessage,
   type SessionAttachment,
 } from './sessionAttachments';
-import { useEffect, useRef, useState } from 'react';
+import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'react';
 import { useI18n } from '../../../shared/i18n';
 import { interruptQuickstartSession, postQuickstartSessionMessage } from '../api';
 import { type QuickstartSessionEvent } from '../types';
@@ -17,6 +17,8 @@ export function SessionMessageComposer({
   acceptingMessages,
   awaitingAction = false,
   disabled,
+  footer,
+  usageMeter,
   live,
   onError,
   onEventsChanged,
@@ -28,6 +30,8 @@ export function SessionMessageComposer({
   acceptingMessages: boolean;
   awaitingAction?: boolean;
   disabled: boolean;
+  footer?: ReactNode;
+  usageMeter?: (anchor: RefObject<HTMLDivElement | null>) => ReactNode;
   live: boolean;
   onError: (error: string | null) => void;
   onEventsChanged: () => void;
@@ -41,6 +45,7 @@ export function SessionMessageComposer({
   const [sending, setSending] = useState(false);
   const [interrupting, setInterrupting] = useState(false);
   const [attachments, setAttachments] = useState<SessionAttachment[]>([]);
+  const inputGroupRef = useRef<HTMLDivElement>(null);
   const uploadInputRef = useRef<HTMLInputElement>(null);
   // In-flight guards are refs: state updates only apply after a re-render, so a
   // second Enter (or Enter + send click) in the same frame would pass a state
@@ -150,6 +155,7 @@ export function SessionMessageComposer({
           </div>
         ) : null}
         <InputGroup
+          ref={inputGroupRef}
           data-disabled={composerDisabled || sending ? 'true' : undefined}
           className="min-h-14 items-end gap-0 overflow-hidden rounded-[22px] border-0 bg-muted/55 p-0 shadow-none transition-[box-shadow,background-color] duration-150 ease-out motion-reduce:transition-none hover:bg-muted/70 dark:bg-session-surface dark:hover:bg-muted/80"
         >
@@ -158,16 +164,7 @@ export function SessionMessageComposer({
             rows={1}
             autoFocus={new URLSearchParams(window.location.search).get('interactive') === 'true'}
             aria-label={msg('managedAgents.sessions.detail.messageLabel', 'Message')}
-            placeholder={
-              disabled
-                ? msg('managedAgents.sessions.detail.messageDisabled', 'This session can no longer receive messages.')
-                : awaitingAction
-                  ? msg(
-                      'managedAgents.sessions.detail.awaitingActionComposerPlaceholder',
-                      'Please respond to the pending tool permission or questionnaire above...',
-                    )
-                  : msg('managedAgents.sessions.detail.messagePlaceholder', 'Send a message to this session...')
-            }
+            placeholder={composerPlaceholder(msg, disabled, awaitingAction)}
             className="subtle-scrollbar-auto field-sizing-content block max-h-40 min-h-[54px] flex-1 resize-none overflow-y-auto border-0 bg-transparent px-4 py-[17px] text-base leading-5 md:text-sm shadow-none outline-none placeholder:text-muted-foreground focus-visible:ring-0"
             disabled={composerDisabled || sending}
             onChange={(event) => setDraft(event.target.value)}
@@ -187,6 +184,7 @@ export function SessionMessageComposer({
           />
           <InputGroupAddon align="inline-end" className="shrink-0 justify-end pb-[11px] pr-2.5 pt-0">
             <div className="flex shrink-0 items-center gap-1.5">
+              {usageMeter?.(inputGroupRef)}
               <InputGroupButton
                 type="button"
                 variant="ghost"
@@ -232,7 +230,20 @@ export function SessionMessageComposer({
             </div>
           </InputGroupAddon>
         </InputGroup>
+        {footer}
       </div>
     </form>
   );
+}
+
+function composerPlaceholder(msg: ReturnType<typeof useI18n>['msg'], disabled: boolean, awaitingAction: boolean) {
+  if (disabled)
+    return msg('managedAgents.sessions.detail.messageDisabled', 'This session can no longer receive messages.');
+  if (awaitingAction) {
+    return msg(
+      'managedAgents.sessions.detail.awaitingActionComposerPlaceholder',
+      'Please respond to the pending tool permission or questionnaire above...',
+    );
+  }
+  return msg('managedAgents.sessions.detail.messagePlaceholder', 'Send a message to this session...');
 }

@@ -78,6 +78,17 @@ describe('SessionInspector', () => {
     expect(screen.getByText('No cost tracked yet.')).toBeTruthy();
   });
 
+  test('shows cumulative tokens and cache hit without any cost points', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
+    renderInspector({
+      session: { ...session(), usage: { input_tokens: 9248, output_tokens: 3628, cache_read_input_tokens: 79360 } },
+    });
+    await act(async () => Promise.resolve());
+    expect(screen.getByText('92,236')).toBeTruthy();
+    expect(screen.getByText('90%')).toBeTruthy();
+    expect(screen.getByText('No cost tracked yet.')).toBeTruthy();
+  });
+
   test('renders cumulative session cost and usage snapshots with event linkage', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
     const onHoverEvent = mock(() => {});

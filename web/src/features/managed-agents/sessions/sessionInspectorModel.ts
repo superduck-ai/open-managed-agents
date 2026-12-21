@@ -410,15 +410,16 @@ function inspectorMoneyInCents(value: unknown) {
   };
 }
 
-function inspectorSessionUsage(usage: Record<string, unknown>): InspectorSessionUsage {
+export function inspectorSessionUsage(usage: Record<string, unknown>): InspectorSessionUsage {
   const cacheCreation = objectRecord(usage.cache_creation);
   const serverToolUse = objectRecord(usage.server_tool_use);
   return {
     activeMilliseconds: optionalNumericValueFromKeys(usage, ['session_active_milliseconds']),
     cacheRead: optionalNumericValueFromKeys(usage, ['cache_read_input_tokens']) ?? 0,
     cacheWrite:
+      optionalNumericValueFromKeys(usage, ['cache_creation_input_tokens']) ??
       (optionalNumericValueFromKeys(cacheCreation, ['ephemeral_5m_input_tokens']) ?? 0) +
-      (optionalNumericValueFromKeys(cacheCreation, ['ephemeral_1h_input_tokens']) ?? 0),
+        (optionalNumericValueFromKeys(cacheCreation, ['ephemeral_1h_input_tokens']) ?? 0),
     input: optionalNumericValueFromKeys(usage, ['input_tokens']) ?? 0,
     output: optionalNumericValueFromKeys(usage, ['output_tokens']) ?? 0,
     webSearches: optionalNumericValueFromKeys(serverToolUse, ['web_search_requests']) ?? 0,
@@ -570,9 +571,12 @@ function inspectorThreadStatus(
 }
 
 export function inspectorAgentModel(agent: SessionThreadAgentSnapshot | null) {
-  if (!agent) return '—';
-  const model = objectRecord(agent.model);
-  return typeof agent.model === 'string' ? agent.model : typeof model.id === 'string' ? model.id : '—';
+  return sessionModelId(agent?.model) || '—';
+}
+
+export function sessionModelId(model: unknown) {
+  const id = typeof model === 'string' ? model : objectRecord(model).id;
+  return typeof id === 'string' ? id.trim() : '';
 }
 
 export function inspectorAgentEffort(agent: SessionThreadAgentSnapshot | null) {

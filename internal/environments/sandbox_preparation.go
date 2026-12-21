@@ -12,16 +12,19 @@ import (
 
 const sandboxPreparationMaxAge = 3 * time.Minute
 
-func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string, createStartedAt time.Time) (context.Context, func(), func() time.Time, error) {
-	if err := r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "creating", &providerID, nil, nil); err != nil {
-		return nil, nil, nil, err
+func (r *Runner) startSandboxPreparation(ctx context.Context, record db.EnvironmentSandbox, work db.EnvironmentWork, providerID string, reusedFromPool bool, createStartedAt time.Time) (context.Context, func(), func() time.Time, error) {
+	alreadyBound := reusedFromPool || (record.PoolEntryUUID != nil && *record.PoolEntryUUID != "")
+	if !alreadyBound {
+		if err := r.db.UpdateEnvironmentSandboxState(ctx, record.WorkspaceUUID, record.ExternalID, "creating", &providerID, nil, nil); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	acquiredAt := time.Now()
 	if createStartedAt.IsZero() {
 		createStartedAt = acquiredAt
 	}
 	leaseAnchor := record.CreatedAt
-	if leaseAnchor.IsZero() {
+	if alreadyBound || leaseAnchor.IsZero() {
 		leaseAnchor = createStartedAt
 	}
 	var lastRenewedNano atomic.Int64

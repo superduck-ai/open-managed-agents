@@ -630,7 +630,13 @@ func (h *Handler) markSandboxStoppingForWork(ctx context.Context, env db.Environ
 		return
 	}
 	providerSandboxID := *sandbox.ProviderSandboxID
-	_, _ = h.db.MarkEnvironmentSandboxStopping(ctx, env.WorkspaceUUID, sandbox.ExternalID, "work_stopped", &providerSandboxID, nil)
+	updated, err := h.db.MarkEnvironmentSandboxStopping(ctx, env.WorkspaceUUID, sandbox.ExternalID, "work_stopped", &providerSandboxID, nil)
+	if err != nil || !updated {
+		return
+	}
+	if sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" {
+		_, _ = h.db.MarkPoolSandboxDrainingForSandbox(ctx, env.OrganizationUUID, env.WorkspaceUUID, providerSandboxID, sandbox.UUID)
+	}
 }
 
 func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, work db.EnvironmentWork) error {
@@ -652,19 +658,26 @@ func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, wo
 	if !updated {
 		return nil
 	}
-	if err := h.killProviderSandbox(ctx, providerSandboxID); err != nil {
+	killed, err := drainAndKillProviderSandbox(ctx, h.db, h.providerSandboxKiller(), sandbox, providerSandboxID)
+	if err != nil {
 		return err
+	}
+	if !killed {
+		return nil
 	}
 	stoppedAt := time.Now().UTC()
 	return h.db.UpdateEnvironmentSandboxState(ctx, env.WorkspaceUUID, sandbox.ExternalID, "stopped", &providerSandboxID, nil, &stoppedAt)
 }
 
-func (h *Handler) killProviderSandbox(ctx context.Context, providerSandboxID string) error {
-	killer := h.sandboxKiller
-	if killer == nil {
-		killer = e2bruntime.NewProvider(h.cfg.E2B)
+func (h *Handler) providerSandboxKiller() SandboxKiller {
+	if h.sandboxKiller != nil {
+		return h.sandboxKiller
 	}
-	return killer.Kill(ctx, providerSandboxID)
+	return e2bruntime.NewProvider(h.cfg.E2B)
+}
+
+func (h *Handler) killProviderSandbox(ctx context.Context, providerSandboxID string) error {
+	return h.providerSandboxKiller().Kill(ctx, providerSandboxID)
 }
 
 func (h *Handler) authorizeWork(r *http.Request) (db.Environment, error) {

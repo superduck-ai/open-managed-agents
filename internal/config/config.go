@@ -143,6 +143,9 @@ func validate(cfg Config) error {
 	if err := validatePositiveValues(cfg); err != nil {
 		return err
 	}
+	if err := validateSandboxLifecycleConfig(cfg.SandboxLifecycle); err != nil {
+		return err
+	}
 	if err := validatePricing(cfg.Pricing); err != nil {
 		return err
 	}
@@ -563,6 +566,7 @@ func validatePositiveValues(cfg Config) error {
 		{name: "batch.expiry_sweep_interval", valid: cfg.Batch.ExpirySweepInterval > 0},
 		{name: "e2b.request_timeout", valid: cfg.E2B.RequestTimeout > 0},
 		{name: "sandbox_lifecycle.idle_timeout", valid: cfg.SandboxLifecycle.IdleTimeout > 0},
+		{name: "sandbox_lifecycle.pool_idle_ttl", valid: cfg.SandboxLifecycle.PoolIdleTTL > 0},
 		{name: "e2b.sandbox_timeout", valid: cfg.E2B.SandboxTimeout > 0},
 		{name: "environment_runner.concurrency", valid: cfg.EnvironmentRunner.Concurrency > 0},
 		{name: "environment_runner.package_provision_timeout", valid: cfg.EnvironmentRunner.PackageProvisionTimeout > 0},
@@ -580,11 +584,30 @@ func validatePositiveValues(cfg Config) error {
 			return fmt.Errorf("%s must be greater than zero", check.name)
 		}
 	}
+	if cfg.SandboxLifecycle.PoolMaxIdlePerEnv < 0 {
+		return errors.New("sandbox_lifecycle.pool_max_idle_per_env must not be negative")
+	}
+	if cfg.SandboxLifecycle.PoolMaxActivePerEnv < 0 {
+		return errors.New("sandbox_lifecycle.pool_max_active_per_env must not be negative")
+	}
+	if cfg.SandboxLifecycle.PoolMaxConcurrentCreates < 0 {
+		return errors.New("sandbox_lifecycle.pool_max_concurrent_creates must not be negative")
+	}
 	if cfg.Tunnel.CommandStream.MaxMsgs != -1 && cfg.Tunnel.CommandStream.MaxMsgs <= 0 {
 		return errors.New("tunnel.command_stream.max_msgs must be -1 or greater than zero")
 	}
 	if _, err := cfg.RuntimeCost.HourlyUSD(); err != nil {
 		return err
+	}
+	return nil
+}
+
+func validateSandboxLifecycleConfig(cfg SandboxLifecycleConfig) error {
+	if !cfg.PoolEnabled {
+		return nil
+	}
+	if !cfg.Enabled || cfg.DryRun || !cfg.IdlePauseEnabled {
+		return errors.New("sandbox_lifecycle.pool_enabled requires sandbox_lifecycle.enabled=true, sandbox_lifecycle.dry_run=false, and sandbox_lifecycle.idle_pause_enabled=true")
 	}
 	return nil
 }

@@ -361,11 +361,16 @@ type SeedAPIKey struct {
 }
 
 type SandboxLifecycleConfig struct {
-	Enabled          bool           `yaml:"enabled"`
-	DryRun           bool           `yaml:"dry_run"`
-	IdleTimeout      time.Duration  `yaml:"idle_timeout"`
-	IdlePauseEnabled bool           `yaml:"idle_pause_enabled"`
-	IdlePauseGrace   *time.Duration `yaml:"idle_pause_grace,omitempty"`
+	Enabled                  bool           `yaml:"enabled"`
+	DryRun                   bool           `yaml:"dry_run"`
+	IdleTimeout              time.Duration  `yaml:"idle_timeout"`
+	IdlePauseEnabled         bool           `yaml:"idle_pause_enabled"`
+	IdlePauseGrace           *time.Duration `yaml:"idle_pause_grace,omitempty"`
+	PoolEnabled              bool           `yaml:"pool_enabled"`
+	PoolMaxIdlePerEnv        int            `yaml:"pool_max_idle_per_env"`
+	PoolMaxActivePerEnv      int            `yaml:"pool_max_active_per_env"`
+	PoolMaxConcurrentCreates int            `yaml:"pool_max_concurrent_creates"`
+	PoolIdleTTL              time.Duration  `yaml:"pool_idle_ttl"`
 }
 
 type TranscriptArchiveConfig struct {

@@ -242,3 +242,9 @@ Manager 首次领取登记 tool_call_ready_at，Runner 据此完成准备。沙�
 
 - `E2BProvider` 缓存活跃 `*e2b.Sandbox` 句柄（TTL 取 `min(max(timeout-2s, timeout/2, 1s), 28s)`，通过互斥锁内单调递增 `uint64` in-flight token 与指针校验 `refresh` 防止驱逐后迟到 `Connect` 覆盖新连接并在 `evict` 后零内存残留），并通过 `singleflight` 合并并发 `POST /connect`；提供 `Pause` 与 `ResumeSandbox` 原语供后续生命周期与热池能力复用。
 - `RunCommand` 在最外层建立单一总超时预算并覆盖连接等待与执行；对非幂等命令启动（`RunCommand`/`StartBackgroundCommand`），仅对缓存旧句柄在首次 `Start` 尚未返回 PID 前发生的拨号类错误（`unacceptedStartError`）重连重试一次，一旦拿到 PID 后 `SendStdin`/`CloseStdin`/`Wait`/`Kill` 产生的任何错误绝不重放 `Start`。
+
+## 冷启并行准备、rclone RC 刷盘与 NATS 推送唤醒
+
+- Brain 模式下提前预构建 `rclone-filestore` 配置、通过 `FindCredentialForSandboxIssue` 预签发 `SandboxIngressToken`（内部签发允许 `creating` 在绑定 `provider_sandbox_id` 前预签发，外部回调鉴权仍要求 `provider_sandbox_id IS NOT NULL`）构建 `managerLaunch` 并预先订阅 NATS `oma.sbx.<sandbox_uuid>.ready` 完成 `Flush`；无额外包安装需求时通过 `run.parallel` 并行执行 `packages`、`manager_install`/`manager_start`（文件 payload 经 `exec 3<` 启动，无 Git 仓库时注入 `SKIP_GIT_CONFIG=true`）与 `filestore`。
+- `startRcloneFilestore` 创建 `0700` 的 `/tmp/rclone-mounts` 目录、设置 `RCLONE_CACHE_DIR='/tmp/rclone-mounts/cache'` 与 `RCLONE_VFS_WRITE_BACK=200ms`，以 `--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth` 启动本地 RC，通过单次 `rcloneWaitAndCleanupCommand` 就地等待并清理配置；启动 `environment-manager` 时导出 `RCLONE_RC_SOCKET=/tmp/rclone-mounts/rc.sock`。
+- `POST /v1/code/sandbox/tool-calls/claims` 改为纯只读 `AuthenticateClaim` 鉴权（零写锁零 WAL），在 `creating` 状态完成 NATS 订阅与 `Flush` 后经 `NotifySandboxToolCallReady` 推送唤醒 Runner 并以 100ms 延迟异步 `TouchSandboxToolCallReady` 兜底（无 NATS 时同步落库），同时跳过首轮注定空的 claim 事务（200ms 兜底防微小窗口竞态）。

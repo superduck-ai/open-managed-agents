@@ -6,7 +6,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,11 +21,14 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/environments"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
+	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
+	"github.com/superduck-ai/open-managed-agents/internal/workerevents"
 )
 
 type fakeE2BControlServer struct {
@@ -72,6 +79,127 @@ func (c *fakeE2BControlServer) killsFor(id string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.killCalls[id]
+}
+
+type poolableMockProvider struct {
+	mu          sync.Mutex
+	app         *testApp
+	nextID      int
+	created     []string
+	paused      []string
+	killed      []string
+	setTimeouts []string
+	sanitized   []string
+	payloads    map[string][]byte
+	failKill    bool
+	failStart   bool
+}
+
+func (p *poolableMockProvider) Resolve(env db.Environment, _ *db.EnvironmentWork) (e2bruntime.Resolution, error) {
+	return e2bruntime.Resolution{
+		Template:            "pool-test-template",
+		AllowInternetAccess: true,
+	}, nil
+}
+
+func (p *poolableMockProvider) Create(_ context.Context, _ db.Environment, _ *db.EnvironmentWork, _ e2bruntime.Resolution) (e2bruntime.Sandbox, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.nextID++
+	id := fmt.Sprintf("sbx_pool_%d", p.nextID)
+	p.created = append(p.created, id)
+	return e2bruntime.Sandbox{ID: id}, nil
+}
+
+func (p *poolableMockProvider) SetTimeout(_ context.Context, sandboxID string, _ time.Duration) error {
+	p.mu.Lock()
+	p.setTimeouts = append(p.setTimeouts, sandboxID)
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *poolableMockProvider) Pause(_ context.Context, sandboxID string) error {
+	p.mu.Lock()
+	p.paused = append(p.paused, sandboxID)
+	p.mu.Unlock()
+	return nil
+}
+
+func (p *poolableMockProvider) Kill(_ context.Context, sandboxID string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.killed = append(p.killed, sandboxID)
+	if p.failKill {
+		return fmt.Errorf("provider kill failed for %s", sandboxID)
+	}
+	return nil
+}
+
+func (p *poolableMockProvider) WriteFile(_ context.Context, sandboxID, path string, data []byte) error {
+	if strings.Contains(path, "oma-em-") && strings.HasSuffix(path, ".json") {
+		p.mu.Lock()
+		if p.payloads == nil {
+			p.payloads = make(map[string][]byte)
+		}
+		p.payloads[sandboxID] = append([]byte(nil), data...)
+		p.mu.Unlock()
+	}
+	return nil
+}
+
+func (p *poolableMockProvider) WriteFileFrom(_ context.Context, _ string, _ string, reader io.Reader) error {
+	_, err := io.ReadAll(reader)
+	return err
+}
+
+func (*poolableMockProvider) FileExists(_ context.Context, _ string, path string) (bool, error) {
+	return strings.Contains(path, "ready"), nil
+}
+
+func (p *poolableMockProvider) RunCommand(_ context.Context, sandboxID string, request e2bruntime.CommandRequest) (e2bruntime.CommandResult, error) {
+	if strings.Contains(request.Command, "fusermount -u") {
+		p.mu.Lock()
+		p.sanitized = append(p.sanitized, sandboxID)
+		p.mu.Unlock()
+	}
+	return e2bruntime.CommandResult{ExitCode: 0}, nil
+}
+
+func (p *poolableMockProvider) StartBackgroundCommand(ctx context.Context, sandboxID, command string, stdin []byte) error {
+	p.mu.Lock()
+	fail := p.failStart
+	if len(stdin) == 0 && strings.Contains(command, "oma-em-") {
+		stdin = p.payloads[sandboxID]
+	}
+	p.mu.Unlock()
+	if fail {
+		return fmt.Errorf("simulated manager start failure on %s", sandboxID)
+	}
+	if len(stdin) == 0 {
+		return nil
+	}
+	var payload struct {
+		Auth []struct {
+			Token string `json:"token"`
+		} `json:"auth"`
+	}
+	if err := json.Unmarshal(stdin, &payload); err != nil || len(payload.Auth) == 0 {
+		return nil
+	}
+	claims, err := p.app.credentials.VerifySandbox(payload.Auth[0].Token)
+	if err != nil {
+		return err
+	}
+	_, err = p.app.db.ClaimSandboxToolCalls(ctx, db.SandboxToolCallScope{
+		OrganizationUUID: claims.OrganizationUUID,
+		WorkspaceUUID:    claims.WorkspaceUUID,
+		CodeSessionID:    claims.SessionID,
+		SandboxUUID:      claims.SandboxUUID,
+	}, 0)
+	if errors.Is(err, db.ErrToolCallSandboxPreparing) {
+		return nil
+	}
+	return err
 }
 
 func TestSandboxOrphanCounterexamples(t *testing.T) {
@@ -413,6 +541,229 @@ func TestSandboxBrainHeartbeatZeroRenewalAndToolDrivenLease(t *testing.T) {
 	}
 }
 
+func TestSandboxPoolMultiTenantIsolationAndFilestoreRevocation(t *testing.T) {
+	ctx := t.Context()
+	app := newPayloadIntegrationApp(t, newFakeStore("pool-isolation"))
+	cfg := app.cfg
+	cfg.EnvironmentRunner.AgentMode = "brain"
+	cfg.CodeSession.SandboxAPIBaseURL = "http://sandbox.example.test"
+	cfg.SandboxLifecycle.IdlePauseEnabled = true
+	cfg.SandboxLifecycle.PoolEnabled = true
+	cfg.SandboxLifecycle.PoolMaxIdlePerEnv = 4
+	cfg.SandboxLifecycle.PoolIdleTTL = 5 * time.Minute
+
+	agent := createAgent(t, app, `{"model":"claude-opus-4-6","name":"pool-agent"}`)
+	envA := createEnvironment(t, app, `{"name":"pool-env-a","config":{"type":"cloud","networking":{"type":"unrestricted"}}}`)
+	envB := createEnvironment(t, app, `{"name":"pool-env-b","config":{"type":"cloud","networking":{"type":"unrestricted"}}}`)
+
+	provider := &poolableMockProvider{app: app}
+	service := codesessions.NewServiceWithCredentials(app.db, app.credentials, slog.New(slog.NewTextHandler(io.Discard, nil))).
+		WithWorkerEventBroker(workerevents.NewMemory())
+	runner, err := environments.NewRunner(environments.RunnerDependencies{
+		DB:                            app.db,
+		Provider:                      provider,
+		Config:                        cfg,
+		CodeSessions:                  service,
+		Skills:                        skillsapi.NewRuntimeResolver(app.db),
+		FilestoreTokens:               app.filestoreCredentials,
+		UpstreamProxyCACertificatePEM: runnerUpstreamProxyCAPEM(t, cfg),
+		Logger:                        slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := app.db.GetAPIKey(ctx, auth.HashAPIKey(defaultTestKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wsExternalID, accountUUID string
+	if err := app.pool.QueryRow(ctx, `SELECT w.external_id, u.uuid FROM workspaces w JOIN users u ON u.organization_uuid = w.organization_uuid WHERE w.uuid = $1 LIMIT 1`, key.WorkspaceUUID.String()).Scan(&wsExternalID, &accountUUID); err != nil {
+		t.Fatalf("workspace lookup: %v", err)
+	}
+
+	const totalSessions = 20
+	createEnvASession := func() db.CodeSession {
+		sess := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(envA.ID)+`}`)
+		sendSessionEvents(t, app, sess.ID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"work"}]}]}`, defaultTestKey)
+		if _, err := runner.RunOnce(ctx, "dispatch"); err != nil {
+			t.Fatal(err)
+		}
+		code, err := app.db.GetCodeSessionBySessionExternalID(ctx, key.WorkspaceUUID.String(), sess.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return code
+	}
+
+	codes := make([]db.CodeSession, totalSessions)
+	codes[0] = createEnvASession()
+
+	firstSandbox, _, err := runner.EnsureSessionSandbox(ctx, codes[0])
+	if err != nil {
+		t.Fatalf("session 0 EnsureSessionSandbox error = %v", err)
+	}
+	var firstFilesystemID string
+	if err := app.pool.QueryRow(ctx, `SELECT external_id FROM filestore_filesystems WHERE session_uuid = $1 AND deleted_at IS NULL LIMIT 1`, codes[0].SessionUUID).Scan(&firstFilesystemID); err != nil {
+		t.Fatalf("load session 0 filestore filesystem: %v", err)
+	}
+	if _, err := app.db.ResolveFilestoreTokenScope(ctx, codes[0].OrganizationUUID, accountUUID, key.WorkspaceUUID.String(), wsExternalID, wsExternalID, firstFilesystemID, firstSandbox.UUID); err != nil {
+		t.Fatalf("expected active sandbox filestore token to resolve: %v", err)
+	}
+	if err := runner.QuiesceSessionSandbox(ctx, codes[0]); err != nil {
+		t.Fatalf("session 0 QuiesceSessionSandbox error = %v", err)
+	}
+	provider.mu.Lock()
+	sanitizedAfterQuiesce := len(provider.sanitized)
+	provider.mu.Unlock()
+	if sanitizedAfterQuiesce != 0 {
+		t.Fatalf("same-session quiesce must pause in-place without sanitizing/returning to pool, got sanitized=%d", sanitizedAfterQuiesce)
+	}
+	resumed, _, err := runner.EnsureSessionSandbox(ctx, codes[0])
+	if err != nil {
+		t.Fatalf("session 0 second round EnsureSessionSandbox error = %v", err)
+	}
+	if resumed.UUID != firstSandbox.UUID || *resumed.ProviderSandboxID != *firstSandbox.ProviderSandboxID {
+		t.Fatalf("same-session second round replaced sandbox: got %s/%s want %s/%s", resumed.UUID, *resumed.ProviderSandboxID, firstSandbox.UUID, *firstSandbox.ProviderSandboxID)
+	}
+	if returned, err := runner.ReleaseSandboxToPool(ctx, firstSandbox); err != nil || returned {
+		t.Fatalf("active-turn ReleaseSandboxToPool returned=%v err=%v, want false/nil", returned, err)
+	}
+	markSessionIdle := func(code db.CodeSession) {
+		t.Helper()
+		if _, err := app.pool.Exec(ctx, `UPDATE sessions SET status = 'idle' WHERE uuid = $1`, code.SessionUUID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := app.pool.Exec(ctx, `UPDATE code_sessions SET worker_status = 'idle' WHERE uuid = $1`, code.UUID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	markSessionIdle(codes[0])
+	if returned, err := runner.ReleaseSandboxToPool(ctx, firstSandbox); err != nil || !returned {
+		t.Fatalf("session 0 ReleaseSandboxToPool returned=%v err=%v", returned, err)
+	}
+
+	for i := 1; i < totalSessions; i++ {
+		codes[i] = createEnvASession()
+	}
+	var lastSandbox db.EnvironmentSandbox
+	for i := 1; i < totalSessions; i++ {
+		sbx, _, err := runner.EnsureSessionSandbox(ctx, codes[i])
+		if err != nil {
+			t.Fatalf("session %d EnsureSessionSandbox error = %v", i, err)
+		}
+		lastSandbox = sbx
+		markSessionIdle(codes[i])
+		if err := runner.QuiesceSessionSandbox(ctx, codes[i]); err != nil {
+			t.Fatalf("session %d QuiesceSessionSandbox error = %v", i, err)
+		}
+	}
+	if returned, err := runner.ReleaseSandboxToPool(ctx, lastSandbox); err != nil || !returned {
+		t.Fatalf("last session ReleaseSandboxToPool returned=%v err=%v", returned, err)
+	}
+
+	provider.mu.Lock()
+	createdCount := len(provider.created)
+	sanitizedCount := len(provider.sanitized)
+	provider.mu.Unlock()
+	if createdCount > 2 {
+		t.Fatalf("created %d underlying sandboxes for %d sessions, want <= 2 (10:1 reuse)", createdCount, totalSessions)
+	}
+	if sanitizedCount != totalSessions {
+		t.Fatalf("sanitized %d times, want %d", sanitizedCount, totalSessions)
+	}
+
+	if _, err := app.db.ResolveFilestoreTokenScope(ctx, codes[0].OrganizationUUID, accountUUID, key.WorkspaceUUID.String(), wsExternalID, wsExternalID, firstFilesystemID, firstSandbox.UUID); err == nil {
+		t.Fatal("returned sandbox UUID must be revoked from Filestore token scope immediately")
+	}
+
+	foreignEnvSession := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(envB.ID)+`}`)
+	sendSessionEvents(t, app, foreignEnvSession.ID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"envB"}]}]}`, defaultTestKey)
+	if _, err := runner.RunOnce(ctx, "dispatch-env-b"); err != nil {
+		t.Fatal(err)
+	}
+	foreignCode, err := app.db.GetCodeSessionBySessionExternalID(ctx, key.WorkspaceUUID.String(), foreignEnvSession.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreignSbx, _, err := runner.EnsureSessionSandbox(ctx, foreignCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *foreignSbx.ProviderSandboxID == *firstSandbox.ProviderSandboxID {
+		t.Fatalf("cross-environment pool contamination: envB reused envA sandbox %s", *foreignSbx.ProviderSandboxID)
+	}
+
+	poolKey := db.SandboxPoolKey{
+		OrganizationUUID:  codes[0].OrganizationUUID,
+		WorkspaceUUID:     codes[0].WorkspaceUUID,
+		EnvironmentUUID:   codes[0].EnvironmentUUID,
+		Template:          "pool-test-template",
+		NetworkPolicyHash: environments.NetworkPolicyHash(e2bruntime.Resolution{Template: "pool-test-template", AllowInternetAccess: true}),
+	}
+	var idlePoolCount int
+	if err := app.pool.QueryRow(ctx, `SELECT count(*) FROM environment_sandbox_pool WHERE organization_uuid = $1 AND workspace_uuid = $2 AND environment_uuid = $3 AND template = $4 AND network_policy_hash = $5 AND state = 'idle_paused'`,
+		poolKey.OrganizationUUID, poolKey.WorkspaceUUID, poolKey.EnvironmentUUID, poolKey.Template, poolKey.NetworkPolicyHash).Scan(&idlePoolCount); err != nil {
+		t.Fatal(err)
+	}
+	if idlePoolCount == 0 {
+		t.Fatal("expected at least one idle_paused pool entry before multi-tenant isolation assertions")
+	}
+	createCreatingSandbox := func(t *testing.T, k db.SandboxPoolKey) string {
+		t.Helper()
+		now := time.Now().UTC()
+		sbx, err := app.db.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
+			UUID:                  uuid.NewString(),
+			ExternalID:            "envsbx_iso_" + uuid.NewString()[:8],
+			OrganizationUUID:      k.OrganizationUUID,
+			WorkspaceUUID:         k.WorkspaceUUID,
+			EnvironmentUUID:       k.EnvironmentUUID,
+			EnvironmentExternalID: envA.ID,
+			Provider:              "e2b",
+			Template:              k.Template,
+			State:                 "creating",
+			Metadata:              []byte(`{}`),
+			CreatedAt:             now,
+			UpdatedAt:             now,
+		})
+		if err != nil {
+			t.Fatalf("create creating sandbox for isolation test: %v", err)
+		}
+		return sbx.UUID
+	}
+	for _, mismatch := range []struct {
+		name string
+		key  db.SandboxPoolKey
+	}{
+		{"different_org", db.SandboxPoolKey{OrganizationUUID: uuid.NewString(), WorkspaceUUID: poolKey.WorkspaceUUID, EnvironmentUUID: poolKey.EnvironmentUUID, Template: poolKey.Template, NetworkPolicyHash: poolKey.NetworkPolicyHash}},
+		{"different_workspace", db.SandboxPoolKey{OrganizationUUID: poolKey.OrganizationUUID, WorkspaceUUID: uuid.NewString(), EnvironmentUUID: poolKey.EnvironmentUUID, Template: poolKey.Template, NetworkPolicyHash: poolKey.NetworkPolicyHash}},
+		{"different_environment", db.SandboxPoolKey{OrganizationUUID: poolKey.OrganizationUUID, WorkspaceUUID: poolKey.WorkspaceUUID, EnvironmentUUID: uuid.NewString(), Template: poolKey.Template, NetworkPolicyHash: poolKey.NetworkPolicyHash}},
+		{"different_template", db.SandboxPoolKey{OrganizationUUID: poolKey.OrganizationUUID, WorkspaceUUID: poolKey.WorkspaceUUID, EnvironmentUUID: poolKey.EnvironmentUUID, Template: "other-template", NetworkPolicyHash: poolKey.NetworkPolicyHash}},
+		{"different_network_policy", db.SandboxPoolKey{OrganizationUUID: poolKey.OrganizationUUID, WorkspaceUUID: poolKey.WorkspaceUUID, EnvironmentUUID: poolKey.EnvironmentUUID, Template: poolKey.Template, NetworkPolicyHash: "different-net-hash"}},
+	} {
+		t.Run(mismatch.name, func(t *testing.T) {
+			candidateUUID := createCreatingSandbox(t, mismatch.key)
+			_, hit, err := app.db.AcquirePooledSandbox(ctx, mismatch.key, candidateUUID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hit {
+				t.Fatalf("multi-tenant isolation violated for %s", mismatch.name)
+			}
+		})
+	}
+	t.Run("exact_5tuple_match_acquires_idle_sandbox", func(t *testing.T) {
+		matchingUUID := createCreatingSandbox(t, poolKey)
+		entry, hit, err := app.db.AcquirePooledSandbox(ctx, poolKey, matchingUUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hit || entry.ProviderSandboxID == "" {
+			t.Fatalf("expected exact 5-tuple match to acquire idle sandbox, got hit=%v entry=%+v", hit, entry)
+		}
+	})
+}
+
 func TestSandboxMillisecondAttributionIdentity(t *testing.T) {
 	ctx := t.Context()
 	app := newPayloadIntegrationApp(t, newFakeStore("attribution-identity"))
@@ -501,6 +852,88 @@ func TestSandboxMillisecondAttributionIdentity(t *testing.T) {
 	diff := wallMS - totalDelta.TotalMS()
 	if diff < -10 || diff > 10 {
 		t.Fatalf("attribution identity drift too large: wall_ms=%d attributed_total_ms=%d diff=%d delta=%+v", wallMS, totalDelta.TotalMS(), diff, totalDelta)
+	}
+}
+
+func TestSandboxPoolReturnAndPauseRejectActiveToolCallRace(t *testing.T) {
+	ctx := t.Context()
+	app := newPayloadIntegrationApp(t, newFakeStore("pool-return-race"))
+	agent := createAgent(t, app, `{"model":"claude-opus-4-6","name":"race-agent"}`)
+	env := createEnvironment(t, app, `{"name":"race-env","config":{"type":"cloud","networking":{"type":"unrestricted"}}}`)
+	sess := createSession(t, app, `{"agent":`+quoteJSON(agent.ID)+`,"environment_id":`+quoteJSON(env.ID)+`}`)
+	codeID := launchLocalCodeSession(t, app, sess.ID)
+	code, err := getCodeSession(app, ctx, codeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workUUID, workExternalID string
+	if err := app.pool.QueryRow(ctx, `SELECT uuid, external_id FROM environment_work WHERE session_uuid = $1 LIMIT 1`, code.SessionUUID).Scan(&workUUID, &workExternalID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.pool.Exec(ctx, `DELETE FROM environment_sandboxes WHERE work_uuid = $1`, workUUID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	pid := "sbx_race_guard"
+	sbx, err := app.db.CreateEnvironmentSandbox(ctx, db.EnvironmentSandbox{
+		UUID: uuid.NewString(), ExternalID: "envsbx_race_" + uuid.NewString()[:8],
+		OrganizationUUID: code.OrganizationUUID, WorkspaceUUID: code.WorkspaceUUID,
+		EnvironmentUUID: code.EnvironmentUUID, EnvironmentExternalID: code.EnvironmentExternalID,
+		WorkUUID: &workUUID, WorkExternalID: &workExternalID,
+		Provider: "e2b", Template: "test",
+		State: "creating", Metadata: []byte(`{}`), CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	poolKey := db.SandboxPoolKey{
+		OrganizationUUID: code.OrganizationUUID, WorkspaceUUID: code.WorkspaceUUID,
+		EnvironmentUUID: code.EnvironmentUUID, Template: "test", NetworkPolicyHash: "net",
+	}
+	if reserved, _, err := app.db.TryReservePoolCreate(ctx, poolKey, sbx.UUID, 1, 1); err != nil || !reserved {
+		t.Fatalf("reserve: %v %v", reserved, err)
+	}
+	if _, err := app.db.RegisterLeasedPoolSandbox(ctx, poolKey, pid, sbx.UUID); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.db.UpdateEnvironmentSandboxState(ctx, sbx.WorkspaceUUID, sbx.ExternalID, "running", &pid, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	toolScope := db.SandboxToolCallScope{
+		OrganizationUUID: code.OrganizationUUID,
+		WorkspaceUUID:    code.WorkspaceUUID,
+		CodeSessionID:    code.ExternalID,
+		ThreadID:         "root",
+		CallID:           "tool_race_1",
+		WorkerEpoch:      code.CurrentWorkerEpoch,
+	}
+	if _, err := app.db.SubmitSandboxToolCall(ctx, db.SandboxToolCallSubmission{
+		Scope:        toolScope,
+		Tool:         "bash",
+		Input:        []byte(`{"command":"sleep 1"}`),
+		Timeout:      30 * time.Second,
+		QueueTimeout: 30 * time.Second,
+	}); err != nil {
+		t.Fatalf("SubmitSandboxToolCall: %v", err)
+	}
+
+	if _, paused, err := app.db.TryPauseSandboxIfIdle(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || paused {
+		t.Fatalf("TryPauseSandboxIfIdle must refuse while active tool call exists: paused=%v err=%v", paused, err)
+	}
+	if _, began, err := app.db.BeginSandboxPoolReturn(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || began {
+		t.Fatalf("BeginSandboxPoolReturn must refuse while active tool call exists: began=%v err=%v", began, err)
+	}
+	if _, _, released, err := app.db.RetractAndReleaseSandboxToPool(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID, 4); err != nil || released {
+		t.Fatalf("RetractAndReleaseSandboxToPool must refuse while active tool call exists: released=%v err=%v", released, err)
+	}
+	if _, err := app.db.CancelSandboxToolCall(ctx, toolScope); err != nil {
+		t.Fatalf("CancelSandboxToolCall: %v", err)
+	}
+	if _, began, err := app.db.BeginSandboxPoolReturn(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID); err != nil || !began {
+		t.Fatalf("BeginSandboxPoolReturn should succeed once tool calls complete: began=%v err=%v", began, err)
+	}
+	if _, _, released, err := app.db.RetractAndReleaseSandboxToPool(ctx, sbx.OrganizationUUID, sbx.WorkspaceUUID, sbx.UUID, 4); err != nil || !released {
+		t.Fatalf("RetractAndReleaseSandboxToPool should succeed from pool_returning: released=%v err=%v", released, err)
 	}
 }
 

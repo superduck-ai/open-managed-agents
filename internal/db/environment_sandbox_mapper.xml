@@ -4,7 +4,7 @@
         uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
         work_uuid, work_external_id, provider, template, provider_sandbox_id, state, stop_reason,
         metadata, last_error, phase_state, phase_started_at, lease_expires_at,
-        created_at, updated_at, stopped_at,
+        pool_entry_uuid, created_at, updated_at, stopped_at,
         COALESCE(pause_pending_until &gt; clock_timestamp(), FALSE) AS pause_pending
     </sql>
 
@@ -12,13 +12,13 @@
         INSERT INTO environment_sandboxes (
             uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
             work_uuid, work_external_id, provider, template, provider_sandbox_id, state, metadata,
-            last_error, phase_state, phase_started_at, created_at, updated_at
+            last_error, phase_state, phase_started_at, pool_entry_uuid, created_at, updated_at
         ) VALUES (
             #{params.UUID}, #{params.ExternalID}, #{params.OrganizationUUID}, #{params.WorkspaceUUID},
             #{params.EnvironmentUUID}, #{params.EnvironmentExternalID}, #{params.WorkUUID}, #{params.WorkExternalID},
             #{params.Provider}, #{params.Template}, #{params.ProviderSandboxID}, #{params.State},
             CAST(#{params.Metadata,sensitive=true} AS jsonb), #{params.LastError,sensitive=true},
-            'preparing', #{params.CreatedAt}, #{params.CreatedAt}, #{params.CreatedAt}
+            'preparing', #{params.CreatedAt}, #{params.PoolEntryUUID}, #{params.CreatedAt}, #{params.CreatedAt}
         )
         RETURNING <include refid="columns"/>
     </insert>
@@ -129,6 +129,15 @@
               AND sbx.state IN <foreach collection="params.AllowedStates" item="state" open="(" separator="," close=")">#{state}</foreach>
               AND sbx.phase_state &lt;&gt; 'terminal'
               AND (sbx.pause_pending_until IS NULL OR sbx.pause_pending_until &lt;= clock_timestamp())
+              <if test="params.RequirePoolEntry">
+              AND EXISTS (
+                  SELECT 1 FROM environment_sandbox_pool pool
+                  WHERE pool.organization_uuid = sbx.organization_uuid AND pool.workspace_uuid = sbx.workspace_uuid
+                    AND pool.uuid = sbx.pool_entry_uuid AND pool.provider_sandbox_id = sbx.provider_sandbox_id
+                    AND pool.state = 'leased' AND pool.leased_sandbox_uuid = sbx.uuid
+                    <if test="params.ExpectedPoolUUID != nil">AND pool.uuid = #{params.ExpectedPoolUUID}</if>
+              )
+              </if>
             FOR UPDATE
         ),
         eligible AS MATERIALIZED (
@@ -193,7 +202,7 @@
     <update id="UpdateState" result="returning" resultType="sandboxStateTransitionRow">
         WITH target AS MATERIALIZED (
             SELECT sandbox.uuid, sandbox.state, sandbox.phase_state, sandbox.phase_started_at, sandbox.lease_expires_at,
-                sandbox.provider_sandbox_id, sandbox.created_at, CAST(#{params.State} AS text) AS requested_state,
+                sandbox.provider_sandbox_id, sandbox.pool_create_hash, sandbox.created_at, CAST(#{params.State} AS text) AS requested_state,
                 CASE
                     WHEN s.deleted_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_deleted'
                     WHEN s.archived_at IS NOT NULL AND env.config-&gt;&gt;'type' = 'cloud' THEN 'session_archived'
@@ -254,7 +263,7 @@
             AND (resolved.state &lt;&gt; 'stopping' OR resolved.requested_state IN ('stopping', 'stopped', 'failed'))
         RETURNING resolved.state AS prev_state, resolved.phase_state AS prev_phase_state,
             CASE WHEN resolved.state = 'creating' AND resolved.next_state IN ('stopped', 'failed', 'stopping')
-                   AND resolved.provider_sandbox_id IS NULL
+                   AND resolved.provider_sandbox_id IS NULL AND resolved.pool_create_hash IS NULL
                    AND resolved.phase_started_at = resolved.created_at
                 THEN resolved.ts ELSE resolved.phase_started_at END AS prev_phase_started_at,
             resolved.lease_expires_at AS prev_lease_expires_at,
@@ -274,6 +283,29 @@
             pause_pending_until = CASE WHEN #{params.State} = 'paused' THEN pause_pending_until ELSE NULL END,
             stopped_at = COALESCE(#{params.StoppedAt}, stopped_at), updated_at = #{params.UpdatedAt}
         WHERE organization_uuid = #{params.OrganizationUUID} AND workspace_uuid = #{params.WorkspaceUUID} AND uuid = #{params.SandboxUUID}
+    </update>
+
+    <update id="StartPreparing" result="rows">
+        UPDATE environment_sandboxes
+        SET pool_create_hash = NULLIF(#{key.NetworkPolicyHash}, ''), phase_started_at = clock_timestamp(), updated_at = NOW()
+        WHERE organization_uuid = #{key.OrganizationUUID} AND workspace_uuid = #{key.WorkspaceUUID} AND uuid = #{sandboxUUID}
+          AND environment_uuid = #{key.EnvironmentUUID} AND template = #{key.Template}
+          AND state = 'creating' AND provider_sandbox_id IS NULL AND pool_create_hash IS NULL
+    </update>
+
+    <update id="BindPoolEntry" result="rows">
+        UPDATE environment_sandboxes
+        SET pool_entry_uuid = #{poolEntryUUID}, provider_sandbox_id = #{providerSandboxID}, pool_create_hash = NULL, updated_at = NOW()
+        WHERE organization_uuid = #{key.OrganizationUUID} AND workspace_uuid = #{key.WorkspaceUUID} AND uuid = #{sandboxUUID}
+          AND environment_uuid = #{key.EnvironmentUUID} AND template = #{key.Template}
+          AND state = 'creating' AND pool_create_hash = #{key.NetworkPolicyHash}
+          AND phase_started_at &gt; statement_timestamp() - INTERVAL '3 minutes'
+    </update>
+
+    <update id="ClearPoolBinding" result="rows">
+        UPDATE environment_sandboxes
+        SET pool_entry_uuid = NULL, provider_sandbox_id = NULL, updated_at = NOW()
+        WHERE organization_uuid = #{organizationUUID} AND workspace_uuid = #{workspaceUUID} AND uuid = #{sandboxUUID} AND state = 'creating'
     </update>
 
     <select id="FindActiveForWork" resultType="environmentSandboxMapperRow">
@@ -320,7 +352,7 @@
              AND sandbox.environment_uuid = code_session.environment_uuid AND sandbox.work_uuid = work.uuid
             <if test="params.ProviderSandboxID != ''">AND sandbox.provider_sandbox_id = #{params.ProviderSandboxID}</if>
              AND (<if test="params.ProviderSandboxID != ''">sandbox.state IN ('running', 'paused') OR</if>
-                 (sandbox.state = 'stopped' AND sandbox.stop_reason IN ('idle_timeout', 'pause_failed')))
+                 (sandbox.state = 'stopped' AND sandbox.stop_reason IN ('idle_timeout', 'pool_returned', 'pool_evicted', 'pause_failed')))
             CROSS JOIN (SELECT clock_timestamp() AS ts) clk
             WHERE code_session.external_id = #{params.CodeSessionExternalID} AND code_session.status = 'active'
               AND code_session.worker_status IN ('idle', 'running', 'requires_action')

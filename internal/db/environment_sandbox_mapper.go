@@ -26,6 +26,7 @@ type environmentSandboxMapperRow struct {
 	PhaseState            string     `db:"phase_state"`
 	PhaseStartedAt        time.Time  `db:"phase_started_at"`
 	LeaseExpiresAt        *time.Time `db:"lease_expires_at"`
+	PoolEntryUUID         *string    `db:"pool_entry_uuid"`
 	CreatedAt             time.Time  `db:"created_at"`
 	UpdatedAt             time.Time  `db:"updated_at"`
 	StoppedAt             *time.Time `db:"stopped_at"`
@@ -48,6 +49,7 @@ type environmentSandboxWriteParams struct {
 	State                 string
 	Metadata              []byte
 	LastError             *string
+	PoolEntryUUID         *string
 	CreatedAt             time.Time
 }
 
@@ -84,11 +86,13 @@ type environmentSandboxRecoveryParams struct {
 }
 
 type environmentSandboxIdleTransitionParams struct {
+	ExpectedPoolUUID   *string
 	CodeSessionUUID    *string
 	OrganizationUUID   string
 	WorkspaceUUID      string
 	SandboxUUID        string
 	AllowedStates      []string
+	RequirePoolEntry   bool
 	RequireSessionIdle bool
 	NextState          string
 	NextPhase          string
@@ -120,6 +124,9 @@ type EnvironmentSandboxMapper interface {
 	LockOwnerSession(ctx context.Context, workspaceUUID, sandboxExternalID string) (string, bool, error)
 	UpdateState(ctx context.Context, params environmentSandboxStateParams) (sandboxStateTransitionRow, error)
 	UpdatePhase(ctx context.Context, params environmentSandboxPhaseParams) (int64, error)
+	StartPreparing(ctx context.Context, key SandboxPoolKey, sandboxUUID string) (int64, error)
+	BindPoolEntry(ctx context.Context, key SandboxPoolKey, sandboxUUID, poolEntryUUID, providerSandboxID string) (int64, error)
+	ClearPoolBinding(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (int64, error)
 	FindActiveForWork(ctx context.Context, workspaceUUID, environmentExternalID, workExternalID string) (environmentSandboxMapperRow, error)
 	FindByCodeSessionExternalIDAndStates(ctx context.Context, codeSessionExternalID string, sandboxStates, workerStatuses []string) (environmentSandboxMapperRow, error)
 	ScheduleRecoveryForCodeSession(ctx context.Context, params environmentSandboxRecoveryParams) ([]sandboxPhaseSnapshotRow, error)

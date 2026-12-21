@@ -620,7 +620,13 @@ func (h *Handler) markSandboxStoppingForWork(ctx context.Context, env db.Environ
 		return
 	}
 	providerSandboxID := *sandbox.ProviderSandboxID
-	_, _ = h.db.MarkEnvironmentSandboxStopping(ctx, env.WorkspaceUUID, sandbox.ExternalID, "work_stopped", &providerSandboxID, nil)
+	updated, err := h.db.MarkEnvironmentSandboxStopping(ctx, env.WorkspaceUUID, sandbox.ExternalID, "work_stopped", &providerSandboxID, nil)
+	if err != nil || !updated {
+		return
+	}
+	if sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" {
+		_, _ = h.db.MarkPoolSandboxDrainingForSandbox(ctx, env.OrganizationUUID, env.WorkspaceUUID, providerSandboxID, sandbox.UUID)
+	}
 }
 
 func (h *Handler) killSandboxForWork(ctx context.Context, env db.Environment, work db.EnvironmentWork) error {

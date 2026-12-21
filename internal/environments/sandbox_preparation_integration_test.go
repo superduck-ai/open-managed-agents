@@ -4,18 +4,21 @@ package environments
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"uuid"
 
+	"database/sql"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -373,7 +376,7 @@ func TestSandboxPreparationInitialCheckRenewsOnlyAfterRenewalWindow(t *testing.T
 			runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
 			record := preparationTestSandbox(t, database, work)
 			record.CreatedAt = time.Now().Add(-tc.age)
-			_, stop, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture")
+			_, stop, err := runner.startSandboxPreparation(t.Context(), record, work, "preparation-fixture", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -440,5 +443,201 @@ func TestFailCreatedSandboxKeepsStoppingWhenKillFailsAndRequeuesRecovery(t *test
 				t.Fatalf("kills = %v, want [prov-recovery-1]", kills)
 			}
 		})
+	}
+}
+
+func TestReleaseSandboxToPoolSkipsExcessIdleEvictionWhenWaitersExist(t *testing.T) {
+	for _, withWaiter := range []bool{true, false} {
+		t.Run(fmt.Sprintf("with_waiter_%t", withWaiter), func(t *testing.T) {
+			database := preparationTestDatabase(t)
+			work := preparationTestWork(t, database)
+			record := createPreparationRecord(t, database, work, nil)
+			poolKey := db.SandboxPoolKey{
+				OrganizationUUID:  work.OrganizationUUID,
+				WorkspaceUUID:     work.WorkspaceUUID,
+				EnvironmentUUID:   work.EnvironmentUUID,
+				Template:          "fixture",
+				NetworkPolicyHash: "net-release-test",
+			}
+			if ok, _, err := database.TryReservePoolCreate(t.Context(), poolKey, record.UUID, 5, 2); err != nil || !ok {
+				t.Fatalf("reserve: %t %v", ok, err)
+			}
+			entry, err := database.RegisterLeasedPoolSandbox(t.Context(), poolKey, "prov-release-1", record.UUID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leaseExp := time.Now().UTC().Add(time.Minute)
+			if err := database.MarkEnvironmentSandboxRunningWithPhase(t.Context(), record.WorkspaceUUID, record.ExternalID, "prov-release-1", db.SandboxPhaseIdleRunning, leaseExp); err != nil {
+				t.Fatal(err)
+			}
+			record, err = database.GetEnvironmentSandboxByUUID(t.Context(), record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			provider := &preparationTestProvider{ttl: time.Minute, expires: leaseExp}
+			cfg := config.Config{}
+			cfg.E2B.SandboxTimeout = time.Minute
+			cfg.SandboxLifecycle.PoolMaxIdlePerEnv = 0
+			runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
+
+			var waiter *poolKeyLimit
+			if withWaiter {
+				var leave func()
+				waiter, leave = runner.pool.join(poolKey)
+				defer leave()
+			}
+
+			released, err := runner.ReleaseSandboxToPool(t.Context(), record)
+			if err != nil || !released {
+				t.Fatalf("ReleaseSandboxToPool() = (%v, %v), want (true, nil)", released, err)
+			}
+			gotEntry, found, err := database.GetSandboxPoolEntryByUUID(t.Context(), entry.OrganizationUUID, entry.WorkspaceUUID, entry.UUID)
+			if err != nil || !found {
+				t.Fatalf("GetSandboxPoolEntryByUUID() = (%v, %v)", found, err)
+			}
+			provider.mu.Lock()
+			kills := slices.Clone(provider.kills)
+			provider.mu.Unlock()
+
+			if withWaiter {
+				select {
+				case <-waiter.wake:
+				default:
+					t.Fatal("expected waiter to wake on release")
+				}
+				if gotEntry.State != "idle_paused" || len(kills) != 0 {
+					t.Fatalf("with waiter: state=%q kills=%v, want idle_paused and no kills", gotEntry.State, kills)
+				}
+			} else {
+				if gotEntry.State != "destroyed" || !slices.Equal(kills, []string{"prov-release-1"}) {
+					t.Fatalf("without waiter: state=%q kills=%v, want destroyed and [prov-release-1]", gotEntry.State, kills)
+				}
+			}
+		})
+	}
+}
+
+func TestStopWorkForceAfterNonForceStillKillsDrainingPoolSandbox(t *testing.T) {
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	env := db.Environment{
+		UUID:             work.EnvironmentUUID,
+		ExternalID:       work.EnvironmentExternalID,
+		OrganizationUUID: work.OrganizationUUID,
+		WorkspaceUUID:    work.WorkspaceUUID,
+		Config:           []byte(`{"type":"cloud"}`),
+	}
+	record := createPreparationRecord(t, database, work, nil)
+	poolKey := db.SandboxPoolKey{
+		OrganizationUUID:  work.OrganizationUUID,
+		WorkspaceUUID:     work.WorkspaceUUID,
+		EnvironmentUUID:   work.EnvironmentUUID,
+		Template:          "fixture",
+		NetworkPolicyHash: "net-stop-test",
+	}
+	if ok, _, err := database.TryReservePoolCreate(t.Context(), poolKey, record.UUID, 5, 2); err != nil || !ok {
+		t.Fatalf("reserve: %t %v", ok, err)
+	}
+	entry, err := database.RegisterLeasedPoolSandbox(t.Context(), poolKey, "prov-stop-1", record.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.MarkEnvironmentSandboxRunningWithPhase(t.Context(), record.WorkspaceUUID, record.ExternalID, "prov-stop-1", db.SandboxPhaseIdleRunning, time.Now().UTC().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	var killCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete && r.URL.Path == "/sandboxes/prov-stop-1" {
+			killCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	cfg := config.Config{}
+	cfg.E2B.APIKey = "e2b_0000000000000000000000000000000000000000"
+	cfg.E2B.APIURL = server.URL
+	cfg.E2B.SandboxURL = server.URL
+	cfg.E2B.RequestTimeout = time.Second
+	handler := NewHandler(cfg, database, logging.LoggerOrDefault(nil))
+
+	handler.markSandboxStoppingForWork(t.Context(), env, work)
+	midEntry, found, err := database.GetSandboxPoolEntryByUUID(t.Context(), entry.OrganizationUUID, entry.WorkspaceUUID, entry.UUID)
+	if err != nil || !found || midEntry.State != "draining" {
+		t.Fatalf("after non-force stop: entry=(%v, %q, %v), want draining", found, midEntry.State, err)
+	}
+
+	if err := handler.killSandboxForWork(t.Context(), env, work); err != nil {
+		t.Fatalf("force killSandboxForWork() error = %v", err)
+	}
+	if got := killCalls.Load(); got != 1 {
+		t.Fatalf("provider kill calls = %d, want 1", got)
+	}
+	finalEntry, found, err := database.GetSandboxPoolEntryByUUID(t.Context(), entry.OrganizationUUID, entry.WorkspaceUUID, entry.UUID)
+	if err != nil || !found || finalEntry.State != "destroyed" {
+		t.Fatalf("after force stop: entry=(%v, %q, %v), want destroyed", found, finalEntry.State, err)
+	}
+	finalSandbox, err := database.GetEnvironmentSandboxByUUID(t.Context(), record.OrganizationUUID, record.WorkspaceUUID, record.UUID)
+	if err != nil || finalSandbox.State != "stopped" {
+		t.Fatalf("after force stop: sandbox=(%q, %v), want stopped", finalSandbox.State, err)
+	}
+
+	reusedRecord := createPreparationRecord(t, database, work, nil)
+	if ok, _, err := database.TryReservePoolCreate(t.Context(), poolKey, reusedRecord.UUID, 5, 2); err != nil || !ok {
+		t.Fatalf("reserve: %t %v", ok, err)
+	}
+	reusedEntry, err := database.RegisterLeasedPoolSandbox(t.Context(), poolKey, "prov-released-2", reusedRecord.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.SQLDB().ExecContext(t.Context(), `UPDATE environment_sandbox_pool SET state='idle_paused', leased_sandbox_uuid=NULL WHERE uuid=$1`, reusedEntry.UUID); err != nil {
+		t.Fatal(err)
+	}
+	reusedRecord.PoolEntryUUID = &reusedEntry.UUID
+	spy := &preparationTestProvider{}
+	killed, err := drainAndKillProviderSandbox(t.Context(), database, spy, reusedRecord, "prov-released-2")
+	if err != nil || killed || len(spy.kills) != 0 {
+		t.Fatalf("idle_paused pool entry must skip kill: killed=%v err=%v kills=%v", killed, err, spy.kills)
+	}
+}
+
+func TestProvisionPoolSandboxKillsProviderOnRegisterFailure(t *testing.T) {
+	database := preparationTestDatabase(t)
+	work := preparationTestWork(t, database)
+	record := createPreparationRecord(t, database, work, nil)
+	provider := &preparationTestProvider{ttl: time.Minute, onCreate: func() {
+		now := time.Now().UTC()
+		if err := database.UpdateEnvironmentSandboxState(t.Context(), record.WorkspaceUUID, record.ExternalID, "stopped", nil, nil, &now); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	cfg := config.Config{}
+	cfg.E2B.SandboxTimeout = time.Minute
+	cfg.SandboxLifecycle.PoolEnabled = true
+	cfg.EnvironmentRunner.AgentMode = "brain"
+	runner := &Runner{db: database, provider: provider, cfg: cfg, logger: logging.LoggerOrDefault(nil)}
+
+	env := db.Environment{UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID, Config: []byte(`{"type":"cloud"}`)}
+	res := e2bruntime.Resolution{Template: "fixture", Timeout: time.Minute, AllowInternetAccess: true}
+	_, err := runner.provisionOrAcquireProviderSandbox(t.Context(), &record, env, &work, res, true)
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("provisionOrAcquireProviderSandbox() error = %v, want sql.ErrNoRows", err)
+	}
+	provider.mu.Lock()
+	kills := slices.Clone(provider.kills)
+	provider.mu.Unlock()
+	if !slices.Equal(kills, []string{"preparation-fixture"}) {
+		t.Fatalf("expected immediate kill of unregistered provider sandbox, kills=%v", kills)
+	}
+	var count int
+	if err := database.SQLDB().QueryRowContext(t.Context(), `SELECT count(*) FROM environment_sandbox_pool`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("pool rows = %d, want 0 after rolled-back register", count)
 	}
 }

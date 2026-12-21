@@ -59,6 +59,9 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 		renewedAt, err := r.renewSessionSandbox(ctx, &sandbox)
 		if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
 			now, message := time.Now().UTC(), "provider sandbox not found"
+			if sandbox.PoolEntryUUID != nil && *sandbox.PoolEntryUUID != "" {
+				_, _ = r.db.MarkPoolSandboxDestroyedForSandbox(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, *sandbox.ProviderSandboxID, sandbox.UUID)
+			}
 			if err := r.db.UpdateEnvironmentSandboxState(ctx, sandbox.WorkspaceUUID, sandbox.ExternalID, "failed", sandbox.ProviderSandboxID, &message, &now); err != nil {
 				return db.EnvironmentSandbox{}, time.Time{}, err
 			}
@@ -100,31 +103,38 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 	return db.EnvironmentSandbox{}, time.Time{}, db.ErrInvalidState
 }
 
-func isRecoverableStopReason(reason *string) bool {
-	return reason != nil && *reason == "pause_failed"
+func isRecoverablePoolStopReason(reason *string) bool {
+	if reason == nil {
+		return false
+	}
+	switch *reason {
+	case "pool_returning", "pool_evicted", "pause_failed", "pool_sanitize_failed":
+		return true
+	}
+	return false
 }
 
 func (r *Runner) waitForProvisionedSandbox(ctx context.Context, work db.EnvironmentWork, created bool) (db.EnvironmentSandbox, time.Time, bool, error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	var stoppingSince time.Time
+	var poolReturningSince time.Time
 	for {
 		sandbox, found, err := r.db.GetPendingEnvironmentSandboxForWork(ctx, work)
 		if err != nil {
 			return db.EnvironmentSandbox{}, time.Time{}, false, err
 		}
 		if !found {
-			if !stoppingSince.IsZero() || !created {
+			if !poolReturningSince.IsZero() || !created {
 				return db.EnvironmentSandbox{}, time.Time{}, true, nil
 			}
 			return db.EnvironmentSandbox{}, time.Time{}, false, db.ErrInvalidState
 		}
 		if sandbox.State == "stopping" {
-			if isRecoverableStopReason(sandbox.StopReason) {
-				if stoppingSince.IsZero() {
-					stoppingSince = time.Now()
+			if isRecoverablePoolStopReason(sandbox.StopReason) {
+				if poolReturningSince.IsZero() {
+					poolReturningSince = time.Now()
 				}
-				if time.Since(stoppingSince) <= max(r.cfg.E2B.RequestTimeout*2, 70*time.Second) {
+				if time.Since(poolReturningSince) <= max(r.cfg.E2B.RequestTimeout*2, 70*time.Second) {
 					select {
 					case <-ctx.Done():
 						return db.EnvironmentSandbox{}, time.Time{}, false, ctx.Err()

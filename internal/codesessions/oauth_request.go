@@ -34,6 +34,7 @@ func (s *Service) envOAuthAccess(ctx context.Context, code db.CodeSession) (EnvO
 	}
 	access, err := s.envOAuthProviderPolicy(ctx, code)
 	if err != nil {
+		s.logger.ErrorContext(ctx, "load channel OAuth policy", "code_session_id", code.ExternalID, "error", err)
 		return EnvOAuthAccess{}, errChannelOAuthUnavailable
 	}
 	return access, nil

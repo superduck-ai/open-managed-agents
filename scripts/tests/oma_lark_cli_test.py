@@ -18,6 +18,12 @@ class LarkCLITest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, ENV, clear=True))
         self.urlopen = self.enterContext(patch("urllib.request.urlopen"))
         self.execute = self.enterContext(patch("os.execv"))
+        self.help = self.enterContext(patch("subprocess.run"))
+        self.help.return_value.stdout = (
+            "      --text string   plain text\n"
+            "      --json          JSON output\n"
+            "  -h, --help          show help\n"
+        )
 
     def invoke(self, *args):
         with patch("sys.argv", [str(SCRIPT), *args]):
@@ -36,6 +42,12 @@ class LarkCLITest(unittest.TestCase):
             self.reply(**{key: value})
             with self.assertRaises(SystemExit):
                 self.invoke(*ARGS)
+        self.execute.assert_not_called()
+
+    def test_flag_like_text_does_not_bypass_identity_check(self):
+        with self.assertRaisesRegex(SystemExit, "Specify --as user"):
+            self.invoke("im", "+messages-send", "--text", "--dry-run")
+        self.urlopen.assert_not_called()
         self.execute.assert_not_called()
 
     def test_no_implicit_bot_or_unbound_request(self):
@@ -66,20 +78,44 @@ class LarkCLITest(unittest.TestCase):
         self.execute.assert_called_once()
         self.assertEqual(self.execute.call_args.args[1][1:], ARGS)
         self.assertEqual(os.environ[TOKEN], "oma_ph_example")
+        self.help.assert_not_called()
 
     def test_local_commands_do_not_use_credentials(self):
-        for args in (["docs", "+fetch", "--help"], ["--version"], ["schema", "wiki.spaces.list"], [*ARGS, "--dry-run"]):
+        cases = (
+            ["docs", "+fetch", "--help"], ["--version"], ["schema", "wiki.spaces.list"], [*ARGS, "--dry-run"],
+            ["im", "+messages-send", "--text", "--help", "--dry-run"],
+            ["docs", "+fetch", "--doc=example", "--json", "--dry-run"],
+        )
+        for args in cases:
             os.environ[TOKEN] = "oma_ph_mounted"
             self.invoke(*args)
             self.assertNotIn(TOKEN, os.environ)
         self.urlopen.assert_not_called()
-        self.assertEqual(self.execute.call_count, 4)
+        self.assertEqual(self.execute.call_count, len(cases))
 
-    def test_option_value_named_help_is_not_a_help_command(self):
+    def test_flag_like_values_are_passed_through_with_authorization(self):
+        for value in ("help", "--help", "-h", "--version", "-v", "--dry-run"):
+            with self.subTest(value=value):
+                self.reply()
+                self.urlopen.reset_mock()
+                self.execute.reset_mock()
+                args = ["im", "+messages-send", "--text", value, "--as=user"]
+                self.invoke(*args)
+                self.urlopen.assert_called_once()
+                self.execute.assert_called_once()
+                self.assertEqual(self.execute.call_args.args[1][1:], args)
+
+    def test_local_flag_after_option_terminator_is_positional(self):
         self.reply()
-        self.invoke("im", "+messages-send", "--as=user", "--text", "help")
+        self.invoke(*ARGS, "--", "--help")
         self.urlopen.assert_called_once()
-        self.execute.assert_called_once()
+
+    def test_help_lookup_excludes_option_values(self):
+        self.reply()
+        self.invoke("im", "+messages-send", "--chat-id", "example", "--as", "user", "--text", "--help")
+        self.help.assert_called_once()
+        self.assertEqual(self.help.call_args.args[0][1:], ["help", "im", "+messages-send"])
+        self.urlopen.assert_called_once()
 
 
 if __name__ == "__main__":

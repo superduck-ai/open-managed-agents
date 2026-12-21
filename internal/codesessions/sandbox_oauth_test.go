@@ -1,12 +1,14 @@
 package codesessions
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-
 	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
@@ -56,6 +58,26 @@ func TestSandboxOAuthMatchesConfiguredClient(t *testing.T) {
 				t.Fatalf("客户端匹配错误：%v", err)
 			}
 		})
+	}
+}
+
+func TestSandboxOAuthPolicyFailureLogsCause(t *testing.T) {
+	var logs bytes.Buffer
+	s := Service{logger: slog.New(slog.NewJSONHandler(&logs, nil))}
+	cause := errors.New("channel lookup failed")
+	s.WithEnvOAuthProviderPolicy(func(context.Context, db.CodeSession) (EnvOAuthAccess, error) {
+		return EnvOAuthAccess{}, cause
+	})
+	_, err := s.envOAuthAccess(t.Context(), db.CodeSession{ExternalID: "cse_test"})
+	if err != errChannelOAuthUnavailable {
+		t.Fatalf("unexpected public error: %v", err)
+	}
+	var record map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &record); err != nil {
+		t.Fatalf("expected one JSON log record: %v", err)
+	}
+	if record["level"] != "ERROR" || record["code_session_id"] != "cse_test" || record["error"] != cause.Error() {
+		t.Fatalf("missing OAuth policy failure details: %v", record)
 	}
 }
 

@@ -3,12 +3,15 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import subprocess
 import sys
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 TOKEN = "LARKSUITE_CLI_USER_ACCESS_TOKEN"
+LOCAL_FLAGS = {"--help", "-h", "--version", "-v", "--dry-run"}
 
 
 def authorize():
@@ -48,11 +51,44 @@ def authorize():
     os.environ[TOKEN] = placeholder
 
 
+def boolean_flags(binary, command):
+    help_text = subprocess.run(
+        [binary, "help", *command], stdin=subprocess.DEVNULL, capture_output=True, text=True
+    ).stdout
+    return set(re.findall(r"^ +(?:-\w, )?(--[\w-]+)  +", help_text, re.MULTILINE))
+
+
+def is_local(binary, args):
+    if not args or args[0] in ("help", "schema") or args[:2] in (["event", "list"], ["event", "schema"]):
+        return True
+    if not LOCAL_FLAGS.intersection(args):
+        return False
+    command = []
+    switches = None
+    options = iter(enumerate(args))
+    for i, arg in options:
+        if arg == "--":
+            break
+        if arg in LOCAL_FLAGS:
+            return True
+        if not arg.startswith("-"):
+            command.append(arg)
+            continue
+        if "=" in arg or i + 1 == len(args):
+            continue
+        if args[i + 1].startswith("-"):
+            if switches is None:
+                switches = boolean_flags(binary, command)
+            if arg in switches:
+                continue
+        next(options)
+    return False
+
+
 def main(args):
     binary = str(Path(__file__).with_name("lark-cli.real"))
     os.environ.pop(TOKEN, None)
-    local = not args or args[0] in ("help", "schema") or args[:2] in (["event", "list"], ["event", "schema"])
-    if not local and not set(args).intersection({"--help", "-h", "--version", "-v", "--dry-run"}):
+    if not is_local(binary, args):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         parser.add_argument("--as", dest="identities", action="append")
         options, _ = parser.parse_known_args(args)

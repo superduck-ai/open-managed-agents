@@ -1,8 +1,12 @@
 package codesessions
 
 import (
+	"context"
 	"sync"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 )
 
 type sandboxRenewals struct {
@@ -36,4 +40,13 @@ func (r *sandboxRenewals) record(sandboxID string, now time.Time, window time.Du
 
 func sandboxRenewalWindow(timeout time.Duration) time.Duration {
 	return timeout / 3
+}
+
+func (r *sandboxRenewals) renew(ctx context.Context, store sandboxruntime.LeaseStore, provider SandboxTimeoutExtender, sandbox db.EnvironmentSandbox, ttl time.Duration, phase string) error {
+	renewedAt, err := sandboxruntime.RenewLease(ctx, store, provider, sandbox, ttl, phase)
+	if err != nil {
+		return err
+	}
+	r.record(*sandbox.ProviderSandboxID, renewedAt, sandboxRenewalWindow(ttl))
+	return nil
 }

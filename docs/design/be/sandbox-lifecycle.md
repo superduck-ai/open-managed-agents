@@ -247,4 +247,18 @@ Manager 首次领取登记 tool_call_ready_at，Runner 据此完成准备。沙�
 
 - Brain 模式下提前预构建 `rclone-filestore` 配置、通过 `FindCredentialForSandboxIssue` 预签发 `SandboxIngressToken`（内部签发允许 `creating` 在绑定 `provider_sandbox_id` 前预签发，外部回调鉴权仍要求 `provider_sandbox_id IS NOT NULL`）构建 `managerLaunch` 并预先订阅 NATS `oma.sbx.<sandbox_uuid>.ready` 完成 `Flush`；无额外包安装需求时通过 `run.parallel` 并行执行 `packages`、`manager_install`/`manager_start`（文件 payload 经 `exec 3<` 启动，无 Git 仓库时注入 `SKIP_GIT_CONFIG=true`）与 `filestore`。
 - `startRcloneFilestore` 创建 `0700` 的 `/tmp/rclone-mounts` 目录、设置 `RCLONE_CACHE_DIR='/tmp/rclone-mounts/cache'` 与 `RCLONE_VFS_WRITE_BACK=200ms`，以 `--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth` 启动本地 RC，通过单次 `rcloneWaitAndCleanupCommand` 就地等待并清理配置；启动 `environment-manager` 时导出 `RCLONE_RC_SOCKET=/tmp/rclone-mounts/rc.sock`。
-- `POST /v1/code/sandbox/tool-calls/claims` 改为纯只读 `AuthenticateClaim` 鉴权（零写锁零 WAL），在 `creating` 状态完成 NATS 订阅与 `Flush` 后经 `NotifySandboxToolCallReady` 推送唤醒 Runner 并以 100ms 延迟异步 `TouchSandboxToolCallReady` 兜底（无 NATS 时同步落库），同时跳过首轮注定空的 claim 事务（200ms 兜底防微小窗口竞态）。
+- `POST /v1/code/sandbox/tool-calls/claims` 改为纯只读 `AuthenticateClaim` 鉴权（零写锁零 WAL，放行 `creating`/`running`/`paused`，遇 `paused` 立即回 `200 {"calls":[]}`），在 `creating` 状态完成 NATS 订阅与 `Flush` 后经 `NotifySandboxToolCallReady` 推送唤醒 Runner 并以 100ms 延迟异步 `TouchSandboxToolCallReady` 兜底（无 NATS 时同步落库），同时跳过首轮注定空的 claim 事务（200ms 兜底防微小窗口竞态）。
+
+## 工具驱动租约、主动 Pause、毫秒归因与端口保护
+
+- `POST /v1/code/sessions/{id}/worker/heartbeat` 对 `worker_transport=claim` 的 Brain 会话跳过 `SetTimeout`，模型思考与生成期间不再续租沙箱。
+- 工具提交前调用 `EnsureSessionSandbox`（在调用方上下文取消后通过 5 秒宽限 + `scheduleSandboxQuiesceIfIdle` 防止孤儿沙箱）；`SubmitSandboxToolCall` 写入或命中幂等非终态调用后统一通过 `ensureSandboxForPendingToolCall` 复核沙箱仍为 `running`，若两阶段间隙被并发暂停则立即补调 `EnsureSessionSandbox`，补唤醒失败返回可重试 503。首次激活发布事件失败仅撤销待激活 `code_sessions`（`RevokePendingManagedAgentCodeSession`），不停止可重排 `environment_work`。
+- `MarkRunningAtomic` 显式按 `sessions -> environment_work -> environment_sandboxes` 锁序 `FOR NO KEY UPDATE` 互斥归档/删除；会话删除/归档先锁 `sessions` → `code_sessions` 再更新 `environment_work`/`environment_sandboxes`，彻底避免 AB-BA 死锁。
+- 迁移 `00183_sandbox_lifecycle_attribution.sql`、`00184_sandbox_lifecycle_backfill_and_validate.sql`、`00185_sandbox_lifecycle_indexes.sql` 与独立幂等迁移 `00186_sandbox_port_protection.sql` 在 `environment_sandboxes` 扩展 `paused` 状态、`phase_state`、`phase_started_at`、`lease_expires_at`、`pause_pending_until` 与 `port_protected_until`，并由 `internal/db/sandbox_attribution.go` 的 `computePhaseDelta` 统一结算上一阶段毫秒增量上报 OTel 计数器 `oma.sandbox.lifetime.ms`。
+- 工具终态与 Brain Worker 上报 `worker_status = 'idle'` 后异步执行 `QuiesceSessionSandbox`：
+  - `TryPauseSandboxIfIdle` 先锁 `code_sessions`（`FOR NO KEY UPDATE`）再在单条原子 SQL 内复核活跃工具数与 `port_protected_until`，将状态改为 `paused` 并设置 `pause_pending_until`，随后广播 `oma.sbx.<sandbox_uuid>.paused` 中断长轮询并在事务外执行 `Provider.Pause`（500ms/1500ms 重试，25 秒超时）。
+  - 暂停失败时区分明确 404（`ErrSandboxNotFound`）与临时故障：临时故障记录告警并清除本次 `pause_pending_until`，保持原会话独占 `paused` 由后续 `RenewLease` 重连探活无损恢复；明确 404 时由 `BeginSandboxDestruction` 行锁校验后原子推进 `stopping / pause_failed` 并调用 `Kill` 完成销毁。
+- Runner、工具入口、会话恢复与 `portgateway` 共用 `sandboxruntime.RenewLease`：暂停期间等待 `pause_pending_until` 结束再重连唤醒。`portgateway` 在放行 HTTP/WebSocket 代理前，若初始状态为 `creating` 先在 `WakeTimeout` 内轮询核对同一 `CodeSessionUUID`/`SandboxUUID`/`ProviderSandboxID` 等待就绪（目标更换返 409、超时返 503），并在无新鲜端口保护或观测到 `paused` 时同步完成 `renewPortServingLease` 使独立列 `port_protected_until` 落库后才放行连接。
+- `SandboxLifecycle` 每分钟 sweep 先执行 `enqueueReclaims`，仅在 `!dry_run && idle_pause_enabled` 时执行 `ReconcileExpiredRunningSandboxes` 将过期且无活跃工具/受保护端口的 `running` 沙箱按 `lease_expires_at` 精确拆分后推进至 `paused`（滚动升级默认关闭绝不写 `paused`）。
+
+回归与不变量测试位于 `tests/sandbox_lifecycle_invariants_test.go`。

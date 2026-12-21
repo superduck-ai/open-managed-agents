@@ -6,6 +6,7 @@
             (s.archived_at IS NOT NULL OR s.deleted_at IS NOT NULL) AS removed,
             COALESCE(CAST(cs.uuid AS text), '') AS code_session_uuid,
             COALESCE(cs.external_id, '') AS code_session_external_id,
+            COALESCE(CAST(sandbox.uuid AS text), '') AS sandbox_uuid,
             COALESCE(sandbox.provider_sandbox_id, '') AS provider_sandbox_id,
             COALESCE(sandbox.state, '') AS sandbox_state
         FROM sessions s
@@ -17,7 +18,7 @@
             ORDER BY code.created_at DESC, code.uuid DESC LIMIT 1
         ) cs ON true
         LEFT JOIN LATERAL (
-            SELECT sb.provider_sandbox_id, sb.state
+            SELECT sb.uuid, sb.provider_sandbox_id, sb.state
             FROM environment_work work
             JOIN environment_sandboxes sb ON sb.work_uuid = work.uuid
                 AND sb.organization_uuid = work.organization_uuid AND sb.workspace_uuid = work.workspace_uuid

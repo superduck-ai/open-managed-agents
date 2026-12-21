@@ -142,7 +142,6 @@
           AND cs.metadata #&gt;&gt; '{config,worker_transport}' = 'claim' AND s.status &lt;&gt; 'terminated'
           AND sandbox.uuid = #{sandboxUUID}
     </select>
-
     <select id="FindNetworkPolicyContext" resultType="codeSessionNetworkPolicyContextRow">
         SELECT
             cs.organization_uuid AS organization_uuid,
@@ -482,7 +481,7 @@
             AND sandbox.workspace_uuid = cs.workspace_uuid
             AND sandbox.environment_uuid = cs.environment_uuid
             AND sandbox.provider_sandbox_id IS NOT NULL
-            AND sandbox.state IN ('creating', 'running')
+            AND sandbox.state IN ('creating', 'running', 'paused')
         WHERE cs.organization_uuid = #{organizationUUID}
           AND cs.workspace_uuid = #{workspaceUUID}
           AND cs.external_id = #{codeSessionExternalID}

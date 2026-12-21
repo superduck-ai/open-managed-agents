@@ -17,14 +17,15 @@ import (
 )
 
 const (
-	SandboxLifecycleQueue     = "sandbox_lifecycle"
-	lifecycleBatchSize        = 100
-	sandboxSweepID            = "sandbox_lifecycle_sweep"
-	sandboxSweepCron          = "* * * * *"
-	sandboxSweepTimezone      = "UTC"
-	removalReclaimConcurrency = 4
-	removalReclaimTimeout     = 30 * time.Second
-	removalRetryTimeout       = 5 * time.Second
+	SandboxLifecycleQueue        = "sandbox_lifecycle"
+	lifecycleBatchSize           = 100
+	sandboxSweepID               = "sandbox_lifecycle_sweep"
+	sandboxSweepCron             = "* * * * *"
+	sandboxSweepTimezone         = "UTC"
+	removalReclaimConcurrency    = 4
+	removalReclaimTimeout        = 30 * time.Second
+	removalRetryTimeout          = 5 * time.Second
+	expiredRunningReconcileGrace = 5 * time.Second
 )
 
 type SandboxLifecycle struct {
@@ -129,7 +130,6 @@ func (l *SandboxLifecycle) allowsNewClaims() bool {
 	return l.cfg.Enabled && !l.cfg.DryRun
 }
 
-// Reclaim only contacts the provider after a durable, conditional claim.
 func (l *SandboxLifecycle) Reclaim(ctx context.Context, target db.SandboxReclaimTarget) error {
 	cutoff := time.Now().UTC().Add(-l.cfg.IdleTimeout)
 	claimed, ok, err := l.database.BeginSandboxReclamation(ctx, target, cutoff, l.allowsNewClaims())
@@ -165,9 +165,26 @@ type sandboxSweepWorker struct {
 	lifecycle *SandboxLifecycle
 }
 
+const reconcileSweepBudget = 30 * time.Second
+
 func (w *sandboxSweepWorker) Work(ctx context.Context, _ *river.Job[sandboxSweepArgs]) error {
 	client := river.ClientFromContext[*sql.Tx](ctx)
-	return w.lifecycle.enqueueReclaims(ctx, client)
+	if err := w.lifecycle.enqueueReclaims(ctx, client); err != nil {
+		return err
+	}
+	w.lifecycle.reconcileExpiredRunningSandboxes(ctx)
+	return nil
+}
+
+func (l *SandboxLifecycle) reconcileExpiredRunningSandboxes(ctx context.Context) {
+	if l.cfg.DryRun || !l.cfg.IdlePauseEnabled {
+		return
+	}
+	sweepCtx, cancel := context.WithTimeout(ctx, reconcileSweepBudget)
+	defer cancel()
+	if _, err := l.database.ReconcileExpiredRunningSandboxes(sweepCtx, time.Now().UTC().Add(-expiredRunningReconcileGrace), lifecycleBatchSize); err != nil {
+		l.logger.WarnContext(sweepCtx, "reconcile expired running sandboxes", "error", err)
+	}
 }
 
 const dryRunCandidateSampleLimit = 10
@@ -214,7 +231,7 @@ func (l *SandboxLifecycle) sweepReclaimCandidates(ctx context.Context, list recl
 		}
 		jobs := make([]river.InsertManyParams, 0, len(targets))
 		for _, target := range targets {
-			if !l.allowsNewClaims() && !target.Reclaiming {
+			if !l.allowsNewClaims() && !target.Reclaiming && !target.Orphan {
 				if l.cfg.Enabled && l.cfg.DryRun {
 					dryRun.add(target)
 				}

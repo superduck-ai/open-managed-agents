@@ -4,6 +4,7 @@ package environments
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
@@ -33,7 +34,7 @@ func TestSandboxPreparationKeepsCreatingLease(t *testing.T) {
 	env := db.Environment{UUID: work.EnvironmentUUID, ExternalID: work.EnvironmentExternalID, Config: []byte(`{}`)}
 	ctx, run := startRunnerRun(t.Context(), work)
 	defer run.end(ctx, nil)
-	if _, err := runner.createEnvironmentSandbox(ctx, run, env, &work, nil); err != nil {
+	if _, _, _, err := runner.createEnvironmentSandboxWithResult(ctx, run, env, &work, nil); err != nil {
 		t.Fatal(err)
 	}
 	provider.mu.Lock()
@@ -51,12 +52,17 @@ type preparationTestProvider struct {
 	expired    bool
 	renewals   int
 	kills      []string
+	killErr    error
+	onCreate   func()
 }
 
 func (p *preparationTestProvider) Resolve(db.Environment, *db.EnvironmentWork) (e2bruntime.Resolution, error) {
 	return e2bruntime.Resolution{Timeout: p.ttl}, nil
 }
 func (p *preparationTestProvider) Create(context.Context, db.Environment, *db.EnvironmentWork, e2bruntime.Resolution) (e2bruntime.Sandbox, error) {
+	if p.onCreate != nil {
+		p.onCreate()
+	}
 	p.expires = time.Now().Add(p.ttl)
 	return e2bruntime.Sandbox{ID: "preparation-fixture"}, nil
 }
@@ -93,14 +99,15 @@ func (p *preparationTestProvider) SetTimeout(_ context.Context, id string, ttl t
 func (p *preparationTestProvider) Pause(context.Context, string) error {
 	return nil
 }
+
 func (p *preparationTestProvider) Kill(_ context.Context, id string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.kills = append(p.kills, id)
-	return nil
+	return p.killErr
 }
 
-func preparationTestDatabase(t *testing.T) *db.DB {
+func preparationTestDatabase(t testing.TB) *db.DB {
 	t.Helper()
 	dsn := os.Getenv("TEST_RUNTIME_DATABASE_URL")
 	if dsn == "" {
@@ -224,7 +231,12 @@ func TestSandboxPreparationCanceledOwnerStillPersistsCleanup(t *testing.T) {
 func preparationTestSandbox(t *testing.T, database *db.DB, work db.EnvironmentWork) db.EnvironmentSandbox {
 	t.Helper()
 	providerID := "preparation-fixture"
-	record, err := database.CreateEnvironmentSandbox(t.Context(), db.EnvironmentSandbox{UUID: uuid.NewV4().String(), ExternalID: "envsbx_" + uuid.NewV4().String(), OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID, EnvironmentUUID: work.EnvironmentUUID, EnvironmentExternalID: work.EnvironmentExternalID, WorkUUID: &work.UUID, WorkExternalID: &work.ExternalID, Provider: "e2b", Template: "fixture", ProviderSandboxID: &providerID, State: "creating", Metadata: []byte(`{}`), CreatedAt: time.Now().UTC()})
+	return createPreparationRecord(t, database, work, &providerID)
+}
+
+func createPreparationRecord(t *testing.T, database *db.DB, work db.EnvironmentWork, providerID *string) db.EnvironmentSandbox {
+	t.Helper()
+	record, err := database.CreateEnvironmentSandbox(t.Context(), db.EnvironmentSandbox{UUID: uuid.NewV4().String(), ExternalID: "envsbx_" + uuid.NewV4().String(), OrganizationUUID: work.OrganizationUUID, WorkspaceUUID: work.WorkspaceUUID, EnvironmentUUID: work.EnvironmentUUID, EnvironmentExternalID: work.EnvironmentExternalID, WorkUUID: &work.UUID, WorkExternalID: &work.ExternalID, Provider: "e2b", Template: "fixture", ProviderSandboxID: providerID, State: "creating", Metadata: []byte(`{}`), CreatedAt: time.Now().UTC()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,10 +341,17 @@ func TestEnsureSessionSandboxDoesNotRenewCreatedSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stored, err := database.GetEnvironmentSandboxByUUID(t.Context(), work.OrganizationUUID, work.WorkspaceUUID, sandbox.UUID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	provider.mu.Lock()
 	defer provider.mu.Unlock()
-	if provider.renewals != 0 || !timeoutAt.Equal(sandbox.CreatedAt) || sandbox.State != "running" {
-		t.Fatalf("created sandbox renewals=%d timeoutAt=%s createdAt=%s state=%s", provider.renewals, timeoutAt, sandbox.CreatedAt, sandbox.State)
+	if provider.renewals != 0 || sandbox.State != "running" || timeoutAt.Before(sandbox.CreatedAt) || sandbox.LeaseExpiresAt == nil || !timeoutAt.Add(provider.ttl).Equal(*sandbox.LeaseExpiresAt) {
+		t.Fatalf("created sandbox renewals=%d timeoutAt=%s createdAt=%s state=%s lease=%v", provider.renewals, timeoutAt, sandbox.CreatedAt, sandbox.State, sandbox.LeaseExpiresAt)
+	}
+	if stored.LeaseExpiresAt == nil || stored.LeaseExpiresAt.Sub(*sandbox.LeaseExpiresAt).Abs() >= time.Microsecond {
+		t.Fatalf("stored lease=%v returned lease=%v", stored.LeaseExpiresAt, sandbox.LeaseExpiresAt)
 	}
 }
 
@@ -363,6 +382,62 @@ func TestSandboxPreparationInitialCheckRenewsOnlyAfterRenewalWindow(t *testing.T
 			defer provider.mu.Unlock()
 			if provider.renewals != tc.renewals {
 				t.Fatalf("initial renewals = %d, want %d", provider.renewals, tc.renewals)
+			}
+		})
+	}
+}
+
+func insertActiveCodeSessionForWork(t *testing.T, database *db.DB, work db.EnvironmentWork) {
+	t.Helper()
+	if _, err := database.SQLDB().ExecContext(t.Context(),
+		`INSERT INTO code_sessions (uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, session_uuid, session_external_id, status, worker_status)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, 'sesn_preparation', 'active', 'running')`,
+		uuid.NewV4().String(), "cse_"+uuid.NewV4().String(), work.OrganizationUUID, work.WorkspaceUUID, work.EnvironmentUUID, work.EnvironmentExternalID, work.SessionUUID,
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFailCreatedSandboxKeepsStoppingWhenKillFailsAndRequeuesRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		killErr        error
+		wantState      string
+		wantStopReason string
+	}{
+		{name: "kill_fails", killErr: errors.New("provider unavailable"), wantState: "stopping", wantStopReason: "creation_failed"},
+		{name: "kill_succeeds", killErr: nil, wantState: "failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := preparationTestDatabase(t)
+			work := preparationTestWork(t, database)
+			insertActiveCodeSessionForWork(t, database, work)
+			record := preparationTestSandbox(t, database, work)
+			provider := &preparationTestProvider{killErr: tc.killErr}
+			runner := &Runner{db: database, provider: provider, logger: logging.LoggerOrDefault(nil)}
+
+			runner.failCreatedSandbox(t.Context(), record, &work, "prov-recovery-1", errors.New("bootstrap failed"))
+
+			var state string
+			var stopReason sql.NullString
+			if err := database.SQLDB().QueryRowContext(t.Context(), `SELECT state, stop_reason FROM environment_sandboxes WHERE uuid=$1`, record.UUID).Scan(&state, &stopReason); err != nil {
+				t.Fatal(err)
+			}
+			if state != tc.wantState {
+				t.Fatalf("sandbox state = %q, want %q", state, tc.wantState)
+			}
+			if tc.wantStopReason != "" && stopReason.String != tc.wantStopReason {
+				t.Fatalf("sandbox stop_reason = %q, want %q", stopReason.String, tc.wantStopReason)
+			}
+			updatedWork, err := database.GetEnvironmentWork(t.Context(), work.WorkspaceUUID, work.EnvironmentExternalID, work.ExternalID)
+			if err != nil || updatedWork.State != "queued" {
+				t.Fatalf("work state = %q err=%v, want queued", updatedWork.State, err)
+			}
+			provider.mu.Lock()
+			kills := slices.Clone(provider.kills)
+			provider.mu.Unlock()
+			if !slices.Equal(kills, []string{"prov-recovery-1"}) {
+				t.Fatalf("kills = %v, want [prov-recovery-1]", kills)
 			}
 		})
 	}

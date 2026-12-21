@@ -62,16 +62,24 @@ func prepareSessionRemovalTx(ctx context.Context, executor yourbatis.Executor, w
 }
 
 func (d *DB) retireSessionWorkersTx(ctx context.Context, executor yourbatis.Executor, removal *SessionRemoval) error {
-	session := removal.Session
-	if err := NewEnvironmentWorkMapper(executor).StopWithoutSandbox(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID); err != nil {
+	if err := d.terminateSessionCodeSessionsTx(ctx, executor, removal); err != nil {
 		return err
 	}
+	return d.stopSessionWorkWithoutSandboxTx(ctx, executor, removal.Session)
+}
+
+func (d *DB) terminateSessionCodeSessionsTx(ctx context.Context, executor yourbatis.Executor, removal *SessionRemoval) error {
+	session := removal.Session
 	ids, err := NewCodeSessionMapper(executor).TerminateBySession(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID)
 	if err != nil {
 		return err
 	}
 	removal.CodeSessionIDs = ids
 	return nil
+}
+
+func (d *DB) stopSessionWorkWithoutSandboxTx(ctx context.Context, executor yourbatis.Executor, session Session) error {
+	return NewEnvironmentWorkMapper(executor).StopWithoutSandbox(ctx, session.OrganizationUUID, session.WorkspaceUUID, session.UUID)
 }
 
 func (d *DB) IsSessionRetired(ctx context.Context, organizationUUID, workspaceUUID, sessionUUID string) (bool, error) {

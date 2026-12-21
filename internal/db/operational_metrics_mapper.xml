@@ -97,7 +97,7 @@
     <select id="CountLiveEnvironmentSandboxesByState" resultType="operationalStateCountRow">
         SELECT state AS state, count(*) AS total
         FROM environment_sandboxes
-        WHERE state IN ('creating', 'running', 'stopping')
+        WHERE state IN ('creating', 'running', 'paused', 'stopping')
         GROUP BY state
     </select>
 </mapper>

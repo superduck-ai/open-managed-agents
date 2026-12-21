@@ -3,7 +3,9 @@ package db
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -540,6 +542,30 @@ func markPreparingToolCallSandbox(ctx context.Context, mapper SandboxToolCallMap
 
 func (d *DB) IsSandboxToolCallReady(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error) {
 	return NewSandboxToolCallMapper(d.mapperDB).IsReady(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+}
+
+type SandboxClaimAuthResult struct {
+	CodeSessionUUID string
+	SandboxState    string
+}
+
+func (d *DB) AuthenticateSandboxClaim(ctx context.Context, scope SandboxToolCallScope) (SandboxClaimAuthResult, error) {
+	row, err := NewSandboxToolCallMapper(d.mapperDB).AuthenticateClaim(ctx, scope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return SandboxClaimAuthResult{}, ErrNotFound
+	}
+	if err != nil {
+		return SandboxClaimAuthResult{}, err
+	}
+	return SandboxClaimAuthResult{
+		CodeSessionUUID: row.CodeSessionUUID,
+		SandboxState:    row.SandboxState,
+	}, nil
+}
+
+func (d *DB) TouchSandboxToolCallReady(ctx context.Context, scope SandboxToolCallScope) error {
+	_, err := NewSandboxToolCallMapper(d.mapperDB).MarkReady(ctx, scope)
+	return err
 }
 
 type SandboxToolCallValidation struct {

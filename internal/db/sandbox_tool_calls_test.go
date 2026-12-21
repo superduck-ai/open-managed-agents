@@ -8,6 +8,27 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
+func TestSandboxToolCallMapperAuthenticateClaimContract(t *testing.T) {
+	scope := SandboxToolCallScope{
+		OrganizationUUID: "org-1",
+		WorkspaceUUID:    "ws-1",
+		CodeSessionID:    "cse-1",
+		SandboxUUID:      "sbx-1",
+	}
+	readOnly := buildSandboxToolCallMapperAuthenticateClaim(yourbatis.DialectPostgres, scope)
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sandboxToolCallMapperAuthenticateClaimStatement,
+		bound:             readOnly,
+		wantID:            "SandboxToolCallMapper.AuthenticateClaim",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.SandboxUUID"},
+		wantSQLFragments:  []string{"cs.uuid AS code_session_uuid", "sandbox.state AS sandbox_state", "sandbox.state IN ('creating', 'running')", "LIMIT 1"},
+	})
+	if containsMapperSQL(readOnly.SQL, "UPDATE ") {
+		t.Fatalf("AuthenticateClaim must remain read-only: %s", readOnly.SQL)
+	}
+}
+
 func TestSandboxToolCallOAuthWaitKeepsLeaseAndCancellation(t *testing.T) {
 	now := time.Now().UTC()
 	lease := now.Add(time.Minute)

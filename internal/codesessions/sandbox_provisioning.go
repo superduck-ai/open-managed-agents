@@ -52,3 +52,22 @@ func (h *Handler) ensureSessionSandbox(ctx context.Context, session db.CodeSessi
 	}
 	return nil
 }
+
+func (h *Handler) notifySandboxToolCallReady(sandboxUUID string) bool {
+	if sandboxUUID == "" || h.service.sandboxProvisioner == nil {
+		return false
+	}
+	notifier, ok := h.service.sandboxProvisioner.(interface{ NotifySandboxToolCallReady(string) bool })
+	return ok && notifier.NotifySandboxToolCallReady(sandboxUUID)
+}
+
+func (h *Handler) scheduleDelayedToolCallReadyTouch(scope db.SandboxToolCallScope) {
+	if h.db == nil || scope.SandboxUUID == "" {
+		return
+	}
+	time.AfterFunc(100*time.Millisecond, func() {
+		touchCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = h.db.TouchSandboxToolCallReady(touchCtx, scope)
+	})
+}

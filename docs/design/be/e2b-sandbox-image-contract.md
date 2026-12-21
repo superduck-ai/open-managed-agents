@@ -127,7 +127,7 @@ flowchart TD
 | `/mnt/memory/MEMORY.md` | Runner | rclone ready 后由 E2B Files API 写入；只在本 Session 有效 |
 | `/etc/apt/oma-upstream-proxy/ca-bundle.crt` | Manager 启动命令 | MITM 开启时每次启动原子覆盖（系统 CA + 代理根，`0644`）；MITM 关闭时删除 |
 | `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca` | Manager 启动命令 | 与 bundle 成对：先写 bundle 后写 conf，先删 conf 后删 bundle |
-| `/tmp/claude-code-sessions/<session>/apt-ca.log` | Manager 启动命令 | 仅在 apt 信任配置失败时写入原因与告警 |
+| `/tmp/claude-code-sessions/<session>/apt-ca.log` 或预启动使用文件传入 payload 时的 `/tmp/oma-em-<session>-apt-ca.log` | Manager 启动命令 | 仅在 apt 信任配置失败时写入原因与告警 |
 
 Runner 每次创建新的 Sandbox，通过 E2B 后台进程 API 启动 rclone，不在 Sandbox 中写 PID 或 exit marker。Runner 只通过 E2B Files API 每 `50ms` 探测 ready marker，最长 `20s`，不探测 rclone PID。`/tmp/rclone-mounts/ready` 必须只表示配置里的全部 mount 均已可用（五个固定盘，加上 Session 快照中的 N 个 `/mnt/memory/{slug}`）；部分就绪不能创建 marker。父目录 `/mnt/memory` 不是第 N+1 条 rclone 挂载。
 

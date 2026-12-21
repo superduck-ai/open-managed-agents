@@ -107,9 +107,6 @@ func readUpstreamCapabilities(raw json.RawMessage, fields config.ModelListFields
 	}
 	model.ContextWindow = upstreamTokenLimit(object, fields.ContextWindow)
 	model.MaxOutputTokens = upstreamTokenLimit(object, fields.MaxOutputTokens)
-	if model.ContextWindow != nil && model.MaxOutputTokens != nil && *model.MaxOutputTokens >= *model.ContextWindow {
-		model.MaxOutputTokens = nil
-	}
 	var modalities []string
 	if err := json.Unmarshal(upstreamField(object, fields.InputModalities), &modalities); err != nil {
 		return

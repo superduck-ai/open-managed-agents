@@ -97,6 +97,7 @@ func FuzzMergeDiscoveredModelsKeepsSavedValues(f *testing.F) {
 func FuzzMappedCapabilitiesAreSafeAndIndependent(f *testing.F) {
 	f.Add(200000, 32768, "text,image,audio,text", false)
 	f.Add(200000, 200000, "audio", false)
+	f.Add(200000, 250000, "text,image", false)
 	f.Add(200000, 32768, "image", true)
 	f.Add(-1, 32768, "", false)
 	fields := config.ModelListFields{ContextWindow: "limits.window", MaxOutputTokens: "limits.output", InputModalities: "inputs"}
@@ -122,7 +123,7 @@ func FuzzMappedCapabilitiesAreSafeAndIndependent(f *testing.F) {
 			t.Fatal(err)
 		}
 		validWindow := window > 0 && window <= 9007199254740991
-		validOutput := !invalidOutput && output > 0 && output <= 9007199254740991 && (!validWindow || output < window)
+		validOutput := !invalidOutput && output > 0 && output <= 9007199254740991
 		if (model.ContextWindow != nil) != validWindow || validWindow && *model.ContextWindow != window ||
 			(model.MaxOutputTokens != nil) != validOutput || validOutput && *model.MaxOutputTokens != output {
 			t.Fatalf("容量值错误：%+v", model)

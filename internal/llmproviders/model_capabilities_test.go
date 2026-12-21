@@ -184,6 +184,8 @@ func runtimeModelsWithCapabilities(t *testing.T, catalog string, models db.LLMMo
 func FuzzNewModelDefaultsPreserveSavedValues(f *testing.F) {
 	f.Add(0, 0, false, false)
 	f.Add(200000, 32768, true, false)
+	f.Add(200000, 200000, false, false)
+	f.Add(200000, 250000, true, false)
 	f.Add(65536, 0, true, true)
 	f.Add(0, 1100000, false, false)
 	path := filepath.Join(f.TempDir(), "capabilities.json")
@@ -198,9 +200,6 @@ func FuzzNewModelDefaultsPreserveSavedValues(f *testing.F) {
 	f.Fuzz(func(t *testing.T, window, output int, image, existing bool) {
 		window = max(0, window%2000000)
 		output = max(0, output%2000000)
-		if window > 0 && output >= window {
-			output = 0
-		}
 		model := db.LLMModel{ID: "kimi-for-coding"}
 		if window > 0 {
 			model.ContextWindow = &window
@@ -222,7 +221,8 @@ func FuzzNewModelDefaultsPreserveSavedValues(f *testing.F) {
 			image && !slices.Equal(filled.InputModalities, model.InputModalities) {
 			t.Fatalf("已保存字段被覆盖：%+v / %+v", model, filled)
 		}
-		if filled.ContextWindow != nil && filled.MaxOutputTokens != nil && *filled.ContextWindow <= *filled.MaxOutputTokens {
+		if (model.ContextWindow == nil || model.MaxOutputTokens == nil) &&
+			filled.ContextWindow != nil && filled.MaxOutputTokens != nil && *filled.ContextWindow <= *filled.MaxOutputTokens {
 			t.Fatalf("补值产生了无效的容量组合：%+v", filled)
 		}
 		if !reflect.DeepEqual(filled, ApplyNewModelDefaults(db.LLMModels{filled}, saved, view)[0]) {

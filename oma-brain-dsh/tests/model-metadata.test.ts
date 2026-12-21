@@ -58,10 +58,10 @@ test("a context-only limit reports the fitted automatic budget without declaring
   expect(options.route({ ...route, purpose: "compaction" }).maxOutputTokensLimit).toBe(32768);
 });
 
-test("automatic generation and model info share a budget that fits the native pressure policy", async () => {
+test.each([199999, 200000, 250000])("automatic generation and model info fit a declared output of %i without changing it", async output => {
   const api = new OmaApi("http://model.test");
   const task = assignment();
-  const declared = { id: "test-model", api_backend: "messages", context_window: 200000, max_output_tokens: 199999 } as const;
+  const declared = { id: "test-model", api_backend: "messages", context_window: 200000, max_output_tokens: output } as const;
   task.launch.models = { "test-model": declared };
   api.assignments.set(task.session_id, task);
   const options = omaModelOptions(api, undefined, () => task.session_id);
@@ -73,8 +73,8 @@ test("automatic generation and model info share a budget that fits the native pr
   expect((await adapter.resolveModel("oma", "test-model")).defaultMaxTokens).toBe(budget);
   expect(options.route(route).maxOutputTokens).toBe(budget);
   expect(configureOmaModel(task, "oma", { ...call, maxTokens: 1234 }).maxTokens).toBe(budget);
-  expect(options.route({ ...route, purpose: "compaction" }).maxOutputTokensLimit).toBe(199999);
-  expect(task.launch.models["test-model"].max_output_tokens).toBe(199999);
+  expect(options.route({ ...route, purpose: "compaction" }).maxOutputTokensLimit).toBe(output);
+  expect(task.launch.models["test-model"].max_output_tokens).toBe(output);
 });
 
 test.each(["compaction", "session-title"] as const)("auxiliary %s requests declare their purpose and preserve business response identity", async purpose => {

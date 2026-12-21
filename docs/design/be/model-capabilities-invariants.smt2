@@ -1,8 +1,7 @@
 (set-logic QF_LIA)
 (define-fun safe ((x Int)) Bool (and (> x 0) (<= x 9007199254740991)))
 (define-fun partial ((w Int) (o Int)) Bool
-  (and (or (= w 0) (safe w)) (or (= o 0) (safe o))
-       (or (= w 0) (= o 0) (< o w))))
+  (and (or (= w 0) (safe w)) (or (= o 0) (safe o))))
 (define-fun pick-window ((w Int) (o Int) (rw Int)) Int
   (ite (and (= w 0) (> rw 0) (or (= o 0) (< o rw))) rw w))
 (define-fun pick-output ((w Int) (o Int) (ro Int)) Int
@@ -20,12 +19,13 @@
 (define-fun w2 () Int (ite existing w1 (pick-window w1 o1 rw)))
 (define-fun o2 () Int (ite existing o1 (pick-output w2 o1 ro)))
 
-(echo "保存和补值：保护已有字段、容量严格有序、重复应用幂等")
+(echo "保存和补值：保护已有字段、仅对补齐的容量组合要求输出小于窗口、重复应用幂等")
 (push)
 (assert (and (partial w o) (partial rw ro)))
 (assert (or (and (or existing (> w 0)) (distinct w w1))
             (and (or existing (> o 0)) (distinct o o1))
             (not (partial w1 o1))
+            (and (or (= w 0) (= o 0)) (> w1 0) (>= o1 w1))
             (distinct w1 w2)
             (distinct o1 o2)))
 (check-sat)

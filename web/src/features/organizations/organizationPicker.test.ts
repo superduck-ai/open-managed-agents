@@ -1,7 +1,11 @@
 import { expect, test } from 'bun:test';
 import {
+  duplicateOrganizationNames,
   filterOrganizations,
+  matchesOrganizationQuery,
   menuOrganizationPreview,
+  mergeOrganizationPickerItems,
+  normalizeOrganizationSearchQuery,
   organizationNameParts,
   organizationPickerRemainder,
   organizationPickerResultLimit,
@@ -9,11 +13,12 @@ import {
 } from './organizationPicker';
 
 const items: OrganizationPickerItem[] = [
-  { uuid: 'current', name: '集团-总部-财务中心-财务部', role: 'admin' },
-  { uuid: 'other', name: '伙伴公司-星河-财务部', role: 'user' },
+  { uuid: 'current', name: '集团-总部-财务中心-财务部', access: 'member', role: 'admin' },
+  { uuid: 'other', name: '伙伴公司-星河-财务部', access: 'member', role: 'user' },
   ...Array.from({ length: 45 }, (_, index) => ({
     uuid: `shift-${index}`,
     name: `集团-制造部-一号工厂-甲班${index}`,
+    access: 'member' as const,
     role: 'admin' as const,
   })),
 ];
@@ -59,6 +64,87 @@ test('账号菜单默认只预览当前组织和另外两个', () => {
   const preview = menuOrganizationPreview(items, 'other');
   expect(preview.map((item) => item.uuid)).toEqual(['other', 'current', 'shift-0']);
   expect(menuOrganizationPreview(items.slice(0, 2), 'current')).toHaveLength(2);
+});
+
+test('当前处于非成员组织时，菜单预览将其放在首位且总数不超过上限', () => {
+  const platformCurrent: OrganizationPickerItem = {
+    uuid: 'ext-org',
+    name: '外部客户组织',
+    access: 'platform_admin',
+  };
+  const preview = menuOrganizationPreview(items, 'ext-org', platformCurrent);
+  expect(preview.map((item) => item.uuid)).toEqual(['ext-org', 'current', 'other']);
+  expect(preview[0]?.access).toBe('platform_admin');
+  expect(preview[1]?.access).toBe('member');
+
+  const alreadyMember = menuOrganizationPreview(items, 'other', {
+    uuid: 'other',
+    name: '伙伴公司-星河-财务部',
+    access: 'platform_admin',
+  });
+  expect(alreadyMember.map((item) => item.uuid)).toEqual(['other', 'current', 'shift-0']);
+  expect(alreadyMember[0]?.access).toBe('member');
+  expect(alreadyMember[0]?.role).toBe('user');
+});
+
+test('搜索词规范化修剪空白并将完整大写 UUID 转为小写', () => {
+  expect(normalizeOrganizationSearchQuery('  550E8400-E29B-41D4-A716-446655440000  ')).toBe(
+    '550e8400-e29b-41d4-a716-446655440000',
+  );
+  expect(normalizeOrganizationSearchQuery('  Acme Corp  ')).toBe('Acme Corp');
+  expect(normalizeOrganizationSearchQuery('   ')).toBe('');
+});
+
+test('本地匹配支持按名称模糊匹配或按 UUID 精确匹配', () => {
+  const item: OrganizationPickerItem = {
+    uuid: '550e8400-e29b-41d4-a716-446655440000',
+    name: 'Acme-研发中心',
+    access: 'member',
+    role: 'admin',
+  };
+  expect(matchesOrganizationQuery(item, '')).toBe(true);
+  expect(matchesOrganizationQuery(item, 'acme')).toBe(true);
+  expect(matchesOrganizationQuery(item, '550e8400-e29b-41d4-a716-446655440000')).toBe(true);
+  expect(matchesOrganizationQuery(item, '550E8400-E29B-41D4-A716-446655440000')).toBe(true);
+  expect(matchesOrganizationQuery(item, '550e8400')).toBe(false);
+});
+
+test('合并结果优先保留匹配本地成员与当前组织，再按 UUID 去重追加远端组织', () => {
+  const localMembers: OrganizationPickerItem[] = [
+    { uuid: 'member-1', name: '星河-财务部', access: 'member', role: 'admin' },
+    { uuid: 'member-2', name: '星河-人事部', access: 'member', role: 'user' },
+  ];
+  const platformCurrent: OrganizationPickerItem = {
+    uuid: 'ext-current',
+    name: '客户-财务部',
+    access: 'platform_admin',
+  };
+  const remoteForty = Array.from({ length: 40 }, (_, index) => ({
+    uuid: `remote-${index}`,
+    name: `外部-财务部${index}`,
+  }));
+  const merged = mergeOrganizationPickerItems(
+    localMembers,
+    [{ uuid: 'member-1', name: '星河-财务部' }, ...remoteForty],
+    platformCurrent,
+    '财务',
+  );
+  expect(merged[0]).toEqual(platformCurrent);
+  expect(merged[1]).toEqual(localMembers[0]);
+  expect(merged.some((item) => item.uuid === 'member-2')).toBe(false);
+  expect(merged.filter((item) => item.uuid === 'member-1')).toHaveLength(1);
+  expect(merged).toHaveLength(42);
+  expect(merged[2]).toEqual({ uuid: 'remote-0', name: '外部-财务部0', access: 'platform_admin' });
+});
+
+test('识别结果列表中的重名组织', () => {
+  const duplicates = duplicateOrganizationNames([
+    { uuid: '1', name: '研发部', access: 'member', role: 'admin' },
+    { uuid: '2', name: '研发部', access: 'platform_admin' },
+    { uuid: '3', name: '产品部', access: 'platform_admin' },
+  ]);
+  expect(duplicates.has('研发部')).toBe(true);
+  expect(duplicates.has('产品部')).toBe(false);
 });
 
 test('没有匹配时不提示剩余数量', () => {

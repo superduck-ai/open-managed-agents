@@ -88,7 +88,7 @@ export function providerFormInput(
     api_backend: form.apiBackend,
     name: form.name.trim() || slug,
     slug,
-    base_url: providerBaseURL(form.baseUrl),
+    base_url: form.baseUrl.trim(),
     models: form.models
       .filter((model) => model.id.trim())
       .map((model) => ({

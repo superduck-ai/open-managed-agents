@@ -9,15 +9,24 @@ import { Checkbox } from '../../shared/ui/checkbox';
 import { Input } from '../../shared/ui/input';
 import { formatTokenHint, recommendedCapabilities, type ModelCapabilityIndex } from './model-capabilities';
 
-export type ProviderModelDraft = {
-  imageInput?: ImageInput;
-  key: string;
-  id: string;
-  name: string;
+type ModelParametersDraft = {
   contextWindow: string;
   maxOutputTokens: string;
   inputModalities?: InputModality[];
 };
+
+export type ProviderModelDraft = ModelParametersDraft & {
+  imageInput?: ImageInput;
+  key: string;
+  id: string;
+  name: string;
+  discoveryEdits?: Partial<ModelParametersDraft>;
+};
+
+export function withoutDiscoveredCapabilities(model: ProviderModelDraft): ProviderModelDraft {
+  if (!model.discoveryEdits) return model;
+  return { ...model, contextWindow: '', maxOutputTokens: '', inputModalities: undefined, ...model.discoveryEdits };
+}
 
 export function newModelDraft(id = ''): ProviderModelDraft {
   return { key: crypto.randomUUID(), id, name: '', contextWindow: '', maxOutputTokens: '' };
@@ -78,7 +87,9 @@ export function ProviderModelsEditor({
                 <div className="grid min-w-0 flex-1 gap-2 sm:grid-cols-2">
                   <Input
                     value={model.id}
-                    onChange={(event) => patch(index, { id: event.target.value })}
+                    onChange={(event) =>
+                      patch(index, { ...withoutDiscoveredCapabilities(model), id: event.target.value })
+                    }
                     placeholder="kimi-k3"
                     autoComplete="off"
                     aria-label={`${msg('llmModels.modelId', 'Model ID')} ${index + 1}`}
@@ -117,7 +128,12 @@ export function ProviderModelsEditor({
                   model={model}
                   index={index}
                   capabilities={capabilities}
-                  onChange={(value) => patch(index, value)}
+                  onChange={(value) =>
+                    patch(index, {
+                      ...value,
+                      discoveryEdits: model.discoveryEdits && { ...model.discoveryEdits, ...value },
+                    })
+                  }
                 />
               </CollapsibleContent>
             </Collapsible>
@@ -147,7 +163,7 @@ function ModelParameters({
   model: ProviderModelDraft;
   index: number;
   capabilities?: ModelCapabilityIndex;
-  onChange: (value: Partial<ProviderModelDraft>) => void;
+  onChange: (value: Partial<ModelParametersDraft>) => void;
 }) {
   const { msg } = useI18n();
   const recommended = recommendedCapabilities(

@@ -28,10 +28,14 @@ function renderPreset() {
         isPending={false}
         onClose={() => {}}
         onSubmit={save}
-        onDiscoverModels={async () => [
-          { id: 'second', context_window: 200000, max_output_tokens: 32768, input_modalities: ['text', 'image'] },
-          { id: 'first' },
-        ]}
+        onDiscoverModels={async (url) =>
+          url === 'https://other.example.com'
+            ? [{ id: 'second', context_window: 96000, max_output_tokens: 4096, input_modalities: ['text'] }]
+            : [
+                { id: 'second', context_window: 200000, max_output_tokens: 32768, input_modalities: ['text', 'image'] },
+                { id: 'first' },
+              ]
+        }
         presetCatalog={catalog}
         onReloadPresets={() => {}}
       />
@@ -45,6 +49,52 @@ async function selectGateway() {
   fireEvent.click(await screen.findByRole('option', { name: 'Gateway' }));
   fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'test-key' } });
 }
+
+for (const change of ['Base URL', 'API key', 'API backend']) {
+  test(`changing ${change} discards discovered limits but keeps edits`, async () => {
+    const { save } = renderPreset();
+    await selectGateway();
+    fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
+    fireEvent.change(screen.getByLabelText('Maximum output tokens 1'), { target: { value: '8192' } });
+    if (change === 'API backend') {
+      fireEvent.click(screen.getByRole('combobox', { name: change }));
+      fireEvent.click(await screen.findByRole('option', { name: 'Anthropic Messages' }));
+    } else {
+      fireEvent.change(screen.getByLabelText(change), {
+        target: { value: change === 'Base URL' ? 'https://other.example.com' : 'another-key' },
+      });
+    }
+    expect(screen.getByLabelText('Context window 1')).toHaveProperty('value', '');
+    fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].models[0]).toEqual({ id: 'second', max_output_tokens: 8192 });
+  });
+}
+
+test('refetches capabilities for the same ID without overwriting manual fields', async () => {
+  const { save } = renderPreset();
+  await selectGateway();
+  fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
+  const discover = async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
+  };
+  await discover();
+  fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
+  fireEvent.change(screen.getByLabelText('Display name 1'), { target: { value: 'Custom name' } });
+  fireEvent.change(screen.getByLabelText('Maximum output tokens 1'), { target: { value: '2048' } });
+  fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://other.example.com' } });
+  await discover();
+  fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+  expect(save.mock.calls[0][0].models).toEqual([
+    { id: 'second', name: 'Custom name', context_window: 96000, max_output_tokens: 2048, input_modalities: ['text'] },
+    { id: 'first' },
+  ]);
+});
 
 test('saves discovered capabilities and preserves the user edit', async () => {
   const calls = renderPreset();

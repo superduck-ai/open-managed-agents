@@ -57,20 +57,15 @@ func (discovery providerModelDiscovery) previewProviderModels(w http.ResponseWri
 		writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeAPIKeyRequired, "api_key is required")
 		return
 	}
-	baseURL, err := llmproviders.ValidateBaseURL(body.BaseURL)
-	if err != nil {
-		code := llmProviderCodeBaseURLInvalid
-		if errors.Is(err, llmproviders.ErrUnsafeBaseURL) {
-			code = llmProviderCodeBaseURLUnsafe
-		}
-		writeLLMProviderError(w, http.StatusBadRequest, code, err.Error())
-		return
-	}
 	models, err := llmproviders.ListUpstreamModels(r.Context(), discovery.client, llmproviders.Upstream{
 		APIBackend: llmProviderBackend(body.APIBackend, llmproviders.Messages),
-		BaseURL:    baseURL,
+		BaseURL:    body.BaseURL,
 		APIKey:     apiKey,
 	}, discovery.settings)
+	if errors.Is(err, llmproviders.ErrInvalidBaseURL) || errors.Is(err, llmproviders.ErrUnsafeBaseURL) {
+		writeLLMProviderBaseURLError(w, err)
+		return
+	}
 	if err != nil {
 		writeLLMProviderError(w, http.StatusBadGateway, llmProviderCodeUpstreamUnavailable, "failed to list models from provider")
 		return

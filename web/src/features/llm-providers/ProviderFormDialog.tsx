@@ -14,7 +14,7 @@ import type {
   LLMProviderPreset,
 } from './api';
 import { modelCapabilityIndex } from './model-capabilities';
-import { ProviderModelsEditor, type ProviderModelDraft } from './ProviderModelsEditor';
+import { ProviderModelsEditor, withoutDiscoveredCapabilities, type ProviderModelDraft } from './ProviderModelsEditor';
 import { ProviderConnectionFields, ProviderAPIKeyField } from './ProviderConnectionFields';
 import { readableError } from './catalog';
 
@@ -104,7 +104,7 @@ export function ProviderFormDialog({
 
   const fetchModels = async () => {
     const version = ++discoveryVersion.current;
-    const baseUrl = providerBaseURL(form.baseUrl);
+    const baseUrl = form.baseUrl.trim();
     const apiKey = form.apiKey.trim();
     setFormError('');
     if (!baseUrl || (!apiKey && !provider)) {
@@ -119,7 +119,7 @@ export function ProviderFormDialog({
     if (
       provider &&
       !apiKey &&
-      (baseUrl !== providerBaseURL(provider.base_url) || form.apiBackend !== provider.api_backend)
+      (providerBaseURL(baseUrl) !== providerBaseURL(provider.base_url) || form.apiBackend !== provider.api_backend)
     ) {
       setFieldErrors({
         apiKey: msg(
@@ -183,9 +183,15 @@ export function ProviderFormDialog({
       }
       return remaining;
     });
-    wasSelecting.current = false;
-    setCandidates(null);
-    setForm(next);
+    const changed =
+      providerBaseURL(form.baseUrl) !== providerBaseURL(next.baseUrl) ||
+      form.apiBackend !== next.apiBackend ||
+      form.apiKey.trim() !== next.apiKey.trim();
+    if (changed) {
+      wasSelecting.current = false;
+      setCandidates(null);
+    }
+    setForm(changed ? { ...next, models: next.models.map(withoutDiscoveredCapabilities) } : next);
   };
   const apiKeyField = (
     <ProviderAPIKeyField form={form} setForm={updateConnectionForm} provider={provider} errors={fieldErrors} />
@@ -315,9 +321,23 @@ export function ProviderFormDialog({
 }
 
 function mergeModels(existing: ProviderModelDraft[], discovered: LLMModel[]) {
-  const models = existing.filter((model) => model.id !== '');
-  const known = new Set(models.map((model) => model.id));
-  return [...models, ...discovered.filter((model) => !known.has(model.id)).map(providerModelDraft)];
+  const pending = new Map(discovered.map((model) => [model.id, model]));
+  const models = existing
+    .filter((model) => model.id !== '')
+    .map((model) => {
+      const selected = pending.get(model.id);
+      pending.delete(model.id);
+      if (!selected || !model.discoveryEdits) return model;
+      return {
+        ...providerModelDraft(selected),
+        key: model.key,
+        name: model.name,
+        discoveryEdits: model.discoveryEdits,
+        ...model.discoveryEdits,
+      };
+    });
+  for (const model of pending.values()) models.push({ ...providerModelDraft(model), discoveryEdits: {} });
+  return models;
 }
 
 function ProviderCreationFields({

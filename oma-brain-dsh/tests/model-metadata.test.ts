@@ -44,6 +44,20 @@ test.each(["messages", "chat_completions"] as const)("injected model metadata an
   expect(bodies.map(body => body[field])).toEqual([32000, 64000, 1234]);
 });
 
+test("a context-only limit reports the fitted automatic budget without declaring an output limit", async () => {
+  const api = new OmaApi("http://model.test");
+  const task = assignment();
+  task.launch.models = { "test-model": { id: "test-model", api_backend: "messages", context_window: 100000 } };
+  api.assignments.set(task.session_id, task);
+  const options = omaModelOptions(api, undefined, () => task.session_id);
+  const call = { provider: "oma", model: "test-model" };
+  const route = { ...call, sessionId: SessionId(task.session_id), messages: [] };
+  expect((await new AiSdkAdapter(options).resolveModel("oma", call.model)).defaultMaxTokens).toBe(21980);
+  expect(configureOmaModel(task, "oma", call).maxTokens).toBe(21980);
+  expect(options.route(route).maxOutputTokens).toBe(21980);
+  expect(options.route({ ...route, purpose: "compaction" }).maxOutputTokensLimit).toBe(32768);
+});
+
 test("automatic generation and model info share a budget that fits the native pressure policy", async () => {
   const api = new OmaApi("http://model.test");
   const task = assignment();

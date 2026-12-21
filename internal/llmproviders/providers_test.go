@@ -75,6 +75,24 @@ func TestProviderHTTPClientDoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
+func TestEndpointPreservesVersionedPrefixAcrossProviderEdits(t *testing.T) {
+	const base = "https://gateway.example.com/tenant/v1/v1"
+	for _, input := range []string{base, base + "/messages", base + "/chat/completions/", base + "/responses"} {
+		saved, err := ValidateBaseURL(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited, err := ValidateBaseURL(saved)
+		if err != nil || edited != saved {
+			t.Fatalf("地址重复保存后发生变化：%q, %v", edited, err)
+		}
+		endpoint, err := Endpoint(edited, "/v1/messages", "")
+		if err != nil || endpoint != base+"/messages" {
+			t.Fatalf("请求丢失网关路径前缀：%q, %v", endpoint, err)
+		}
+	}
+}
+
 func TestEndpointAcceptsCompleteRequestURLs(t *testing.T) {
 	for _, base := range []string{
 		"https://example.com/prefix/v1/messages",

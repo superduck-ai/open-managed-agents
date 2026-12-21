@@ -8,6 +8,28 @@ import (
 	"testing"
 )
 
+func TestOptionalSectionsFailIndependently(t *testing.T) {
+	cfg := Config{OptionalConfigFile: filepath.Join(t.TempDir(), "optional.yaml")}
+	const mapping = `llm_providers:
+  model_list_capabilities:
+    - base_url: https://gateway.example.com
+      fields: {context_window: limit}
+`
+	writeConfigTestContents(t, cfg.OptionalConfigFile, mapping+`    - base_url: https://gateway.example.com/v1
+      fields: {context_window: other}
+`)
+	optional, err := cfg.ReadOptionalConfig()
+	if err == nil || len(optional.LLMProviders.fieldsByBaseURL) != 0 {
+		t.Fatalf("无效映射不能留下部分索引：%+v, %v", optional, err)
+	}
+	writeConfigTestContents(t, cfg.OptionalConfigFile, mapping+"pricing: {response_costs: {example: {}}}\n")
+	optional, err = cfg.ReadOptionalConfig()
+	base, parseErr := ParseLLMProviderBaseURL("https://gateway.example.com")
+	if parseErr != nil || err == nil || len(optional.Pricing.ResponseCosts) != 0 || optional.LLMProviders.FieldsForBaseURL(base).ContextWindow != "limit" {
+		t.Fatalf("计费校验失败时应保留有效映射：%+v, %v", optional, err)
+	}
+}
+
 func TestReadOptionalConfigAtDefaultLocation(t *testing.T) {
 	mainPath := filepath.Join(t.TempDir(), "config.yaml")
 	writeConfigTestYAML(t, mainPath, "")

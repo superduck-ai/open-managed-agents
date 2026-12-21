@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
+	"go.yaml.in/yaml/v3"
 )
 
 type OptionalConfig struct {
@@ -41,25 +43,53 @@ func (c Config) ReadOptionalConfig() (OptionalConfig, error) {
 	if path == "" {
 		return OptionalConfig{}, nil
 	}
-	var cfg OptionalConfig
-	if err := readYAMLConfig(path, &cfg); err != nil {
+	var sections struct {
+		Pricing      yaml.Node `yaml:"pricing"`
+		LLMProviders yaml.Node `yaml:"llm_providers"`
+	}
+	if err := readYAMLConfig(path, &sections); err != nil {
 		if c.OptionalConfigFile == "" && errors.Is(err, os.ErrNotExist) {
 			return OptionalConfig{}, nil
 		}
 		return OptionalConfig{}, err
 	}
-	for slug, rule := range cfg.Pricing.ResponseCosts {
-		if slug == "" || strings.Contains(slug, "/") {
-			return OptionalConfig{}, fmt.Errorf("可选配置 %q：响应费用必须使用供应商 slug", path)
-		}
-		if err := rule.Validate(); err != nil {
-			return OptionalConfig{}, fmt.Errorf("可选配置 %q：响应费用 %s: %w", path, slug, err)
-		}
-	}
-	if err := cfg.LLMProviders.indexModelListFields(); err != nil {
-		return OptionalConfig{}, fmt.Errorf("可选配置 %q：%w", path, err)
+	var cfg OptionalConfig
+	pricingErr := loadOptionalSection(sections.Pricing, &cfg.Pricing, (*OptionalPricingConfig).validate)
+	discoveryErr := loadOptionalSection(sections.LLMProviders, &cfg.LLMProviders, (*OptionalLLMProvidersConfig).indexModelListFields)
+	if err := errors.Join(pricingErr, discoveryErr); err != nil {
+		return cfg, fmt.Errorf("可选配置 %q：%w", path, err)
 	}
 	return cfg, nil
+}
+
+func loadOptionalSection[T any](node yaml.Node, target *T, validate func(*T) error) error {
+	if node.IsZero() {
+		return nil
+	}
+	if err := validateYAMLNode(&node, reflect.TypeFor[T](), nil); err != nil {
+		return err
+	}
+	var section T
+	if err := node.Decode(&section); err != nil {
+		return err
+	}
+	if err := validate(&section); err != nil {
+		return err
+	}
+	*target = section
+	return nil
+}
+
+func (c *OptionalPricingConfig) validate() error {
+	for slug, rule := range c.ResponseCosts {
+		if slug == "" || strings.Contains(slug, "/") {
+			return errors.New("响应费用必须使用供应商 slug")
+		}
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("响应费用 %s: %w", slug, err)
+		}
+	}
+	return nil
 }
 
 func (c *OptionalLLMProvidersConfig) indexModelListFields() error {
@@ -105,6 +135,21 @@ var (
 )
 
 func ParseLLMProviderBaseURL(rawURL string) (*url.URL, error) {
+	parsed, err := ParseLLMProviderURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	for _, suffix := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1"} {
+		if prefix, found := strings.CutSuffix(parsed.Path, suffix); found {
+			parsed.Path = prefix
+			parsed.RawPath = ""
+			break
+		}
+	}
+	return parsed, nil
+}
+
+func ParseLLMProviderURL(rawURL string) (*url.URL, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 		return nil, ErrInvalidLLMBaseURL
@@ -113,12 +158,5 @@ func ParseLLMProviderBaseURL(rawURL string) (*url.URL, error) {
 		return nil, ErrUnsafeLLMBaseURL
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/")
-	for _, suffix := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1"} {
-		if prefix, found := strings.CutSuffix(parsed.Path, suffix); found {
-			parsed.Path = prefix
-			parsed.RawPath = ""
-			break
-		}
-	}
 	return parsed, nil
 }

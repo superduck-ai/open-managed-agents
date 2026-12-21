@@ -136,7 +136,7 @@ func validateYAMLNode(node *yaml.Node, target reflect.Type, prefix []string) err
 }
 
 func validateYAMLNodeWithAliases(node *yaml.Node, target reflect.Type, prefix []string, aliases map[*yaml.Node]struct{}) error {
-	if node == nil {
+	if node == nil || target == reflect.TypeFor[yaml.Node]() {
 		return nil
 	}
 	if node.Tag == "!!null" {

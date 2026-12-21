@@ -16,9 +16,24 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
+func TestPreviewRejectsInvalidProviderURLs(t *testing.T) {
+	discovery := providerModelDiscovery{client: http.DefaultClient}
+	for _, tc := range []struct{ address, code string }{
+		{"invalid", llmProviderCodeBaseURLInvalid},
+		{"https://gateway.example.com/?query=value", llmProviderCodeBaseURLUnsafe},
+	} {
+		body := strings.NewReader(`{"base_url":"` + tc.address + `","api_key":"test"}`)
+		response := httptest.NewRecorder()
+		discovery.previewProviderModels(response, httptest.NewRequest(http.MethodPost, "/", body))
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), tc.code) {
+			t.Fatalf("地址错误响应不符：%d %s", response.Code, response.Body)
+		}
+	}
+}
+
 func TestProviderModelPreviewReadsMappedCapabilitiesAndFillsMissingFields(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/gateway/v1/models" && r.URL.Path != "/other/v1/models" {
+		if r.URL.Path != "/gateway/v1/v1/models" && r.URL.Path != "/other/v1/models" {
 			http.NotFound(w, r)
 			return
 		}
@@ -29,7 +44,7 @@ func TestProviderModelPreviewReadsMappedCapabilitiesAndFillsMissingFields(t *tes
 	optionalPath := filepath.Join(t.TempDir(), "optional.yaml")
 	if err := os.WriteFile(optionalPath, []byte(`llm_providers:
   model_list_capabilities:
-    - base_url: `+upstream.URL+`/gateway/
+    - base_url: `+upstream.URL+`/gateway/v1/v1/
       fields:
         context_window: limits.context
         max_output_tokens: limits.output
@@ -55,24 +70,32 @@ func TestProviderModelPreviewReadsMappedCapabilitiesAndFillsMissingFields(t *tes
 		context    int
 		modalities []string
 	}{
-		{"/gateway/v1", 200000, []string{"text", "image"}},
+		{"/gateway/v1/v1", 200000, []string{"text", "image"}},
+		{"/gateway/v1/v1/messages", 200000, []string{"text", "image"}},
 		{"/other", 256000, []string{"text"}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
-			body := strings.NewReader(`{"base_url":"` + upstream.URL + tc.path + `","api_key":"test","api_backend":"chat_completions"}`)
-			request := httptest.NewRequest(http.MethodPost, "/", body)
-			response := httptest.NewRecorder()
-			discovery.previewProviderModels(response, request)
-			var preview previewLLMProviderModelsResponse
-			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &preview) != nil ||
-				len(preview.Models) != 1 || !slices.Equal(preview.ModelIDs, []string{"business-model"}) {
-				t.Fatalf("模型预览失败：%d %s", response.Code, response.Body)
+			raw := upstream.URL + tc.path
+			_, saved, _, ok := validateLLMProviderInput(httptest.NewRecorder(), llmProviderRequest{BaseURL: raw}, "gateway")
+			if !ok {
+				t.Fatal("模型地址保存失败")
 			}
-			model := preview.Models[0]
-			if model.ContextWindow == nil || *model.ContextWindow != tc.context ||
-				model.MaxOutputTokens == nil || *model.MaxOutputTokens != 32768 ||
-				!slices.Equal(model.InputModalities, tc.modalities) {
-				t.Fatalf("模型能力不符：%s", response.Body)
+			for _, address := range []string{raw, saved} {
+				body := strings.NewReader(`{"base_url":"` + address + `","api_key":"test","api_backend":"chat_completions"}`)
+				request := httptest.NewRequest(http.MethodPost, "/", body)
+				response := httptest.NewRecorder()
+				discovery.previewProviderModels(response, request)
+				var preview previewLLMProviderModelsResponse
+				if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &preview) != nil ||
+					len(preview.Models) != 1 || !slices.Equal(preview.ModelIDs, []string{"business-model"}) {
+					t.Fatalf("模型预览失败：%d %s", response.Code, response.Body)
+				}
+				model := preview.Models[0]
+				if model.ContextWindow == nil || *model.ContextWindow != tc.context ||
+					model.MaxOutputTokens == nil || *model.MaxOutputTokens != 32768 ||
+					!slices.Equal(model.InputModalities, tc.modalities) {
+					t.Fatalf("模型能力不符：%s", response.Body)
+				}
 			}
 		})
 	}

@@ -282,6 +282,14 @@ func decodeLLMProviderRequest(w http.ResponseWriter, r *http.Request) (llmProvid
 	return body, true
 }
 
+func writeLLMProviderBaseURLError(w http.ResponseWriter, err error) {
+	code := llmProviderCodeBaseURLInvalid
+	if errors.Is(err, llmproviders.ErrUnsafeBaseURL) {
+		code = llmProviderCodeBaseURLUnsafe
+	}
+	writeLLMProviderError(w, http.StatusBadRequest, code, err.Error())
+}
+
 func validateLLMProviderInput(w http.ResponseWriter, body llmProviderRequest, slug string) (string, string, db.LLMModels, bool) {
 	if body.APIBackend != nil && !llmproviders.ValidBackend(*body.APIBackend) {
 		writeLLMProviderBackendError(w)
@@ -294,11 +302,7 @@ func validateLLMProviderInput(w http.ResponseWriter, body llmProviderRequest, sl
 	}
 	baseURL, err := llmproviders.ValidateBaseURL(body.BaseURL)
 	if err != nil {
-		code := llmProviderCodeBaseURLInvalid
-		if errors.Is(err, llmproviders.ErrUnsafeBaseURL) {
-			code = llmProviderCodeBaseURLUnsafe
-		}
-		writeLLMProviderError(w, http.StatusBadRequest, code, err.Error())
+		writeLLMProviderBaseURLError(w, err)
 		return "", "", nil, false
 	}
 	models := body.Models

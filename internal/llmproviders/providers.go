@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -184,7 +183,7 @@ func SecretBinding(provider db.LLMProvider) secrets.Binding {
 }
 
 func ValidateBaseURL(rawURL string) (string, error) {
-	parsed, err := config.ParseLLMProviderBaseURL(rawURL)
+	parsed, err := config.ParseLLMProviderURL(rawURL)
 	if err != nil {
 		return "", err
 	}
@@ -192,11 +191,10 @@ func ValidateBaseURL(rawURL string) (string, error) {
 }
 
 func Endpoint(baseURL, path, rawQuery string) (string, error) {
-	validated, err := ValidateBaseURL(baseURL)
+	parsed, err := config.ParseLLMProviderBaseURL(baseURL)
 	if err != nil {
 		return "", err
 	}
-	parsed, _ := url.Parse(validated)
 	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/" + strings.TrimLeft(path, "/")
 	parsed.RawQuery = rawQuery
 	return parsed.String(), nil

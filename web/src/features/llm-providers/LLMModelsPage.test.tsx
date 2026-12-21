@@ -816,7 +816,7 @@ describe('LLM models page', () => {
       fireEvent.change(within(dialog).getByLabelText('Provider ID'), { target: { value: 'chat-gateway' } });
       fireEvent.change(within(dialog).getByLabelText('Display name'), { target: { value: 'Chat Gateway' } });
       fireEvent.change(within(dialog).getByLabelText('Base URL'), {
-        target: { value: `https://chat.example.com/v1/${path}` },
+        target: { value: `https://chat.example.com/tenant/v1/v1/${path}` },
       });
       fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'chat-key' } });
       fireEvent.click(within(dialog).getByRole('button', { name: 'Get available models' }));
@@ -826,13 +826,15 @@ describe('LLM models page', () => {
           'chat-model',
         ),
       );
-      expect(api.requests.find((request) => request.url.endsWith('/preview_models'))?.body?.api_backend).toBe(backend);
+      expect(api.requests.find((request) => request.url.endsWith('/preview_models'))?.body).toMatchObject({
+        api_backend: backend,
+        base_url: `https://chat.example.com/tenant/v1/v1/${path}`,
+      });
       fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
       await screen.findByRole('button', { name: 'Chat Gateway models' });
       expect(
-        api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body
-          ?.api_backend,
-      ).toBe(backend);
+        api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body,
+      ).toMatchObject({ api_backend: backend, base_url: `https://chat.example.com/tenant/v1/v1/${path}` });
       fireEvent.click(screen.getByRole('button', { name: 'Chat Gateway' }));
       fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
       const editDialog = screen.getByRole('dialog', { name: 'Edit provider' });

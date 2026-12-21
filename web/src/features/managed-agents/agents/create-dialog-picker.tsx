@@ -144,18 +144,18 @@ export function CreateDialogPickerList({
   const { msg } = useI18n();
   const [localSearch, setLocalSearch] = useState('');
   const listRef = useRef<HTMLDivElement>(null);
-  const controlled = Boolean(onSearchChange);
-  const query = controlled ? (searchValue ?? '') : localSearch;
+  const external = Boolean(onSearchChange);
+  const query = searchValue ?? localSearch;
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0;
   }, [query]);
   const visibleOptions = useMemo(
-    () => (controlled ? options : filterPickerOptions(options, query)),
-    [controlled, options, query],
+    () => (external ? options : filterPickerOptions(options, query)),
+    [external, options, query],
   );
   const changeSearch = (next: string) => {
     if (onSearchChange) onSearchChange(next);
-    else setLocalSearch(next);
+    else if (searchValue === undefined) setLocalSearch(next);
   };
   const selected = options.find((option) => selectedIds.includes(option.id) && !option.disabled);
   return (

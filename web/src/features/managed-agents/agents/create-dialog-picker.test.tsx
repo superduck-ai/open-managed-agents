@@ -127,6 +127,43 @@ test('matches local options by name and id tokens and ranks prefix matches first
   await waitFor(() => expect(optionLabels()).toEqual(['Operations']));
 });
 
+test('keeps a supplied search value when no change handler is provided', () => {
+  render(
+    <CreateDialogPickerList
+      searchPlaceholder="Search skills..."
+      emptyLabel="No skills found."
+      options={skillOptions}
+      selectedIds={[]}
+      onToggle={() => {}}
+      searchValue="iot"
+    />,
+  );
+
+  expect(screen.getByPlaceholderText('Search skills...')).toHaveProperty('value', 'iot');
+  expect(optionLabels()).toEqual(['iot-troubleshooting']);
+});
+
+test('resets the list scroll position when the query changes', async () => {
+  const iotOptions = Array.from({ length: 12 }, (_, index) => ({
+    id: `iot-skill-${index}`,
+    label: `iot-skill-${index}`,
+  }));
+  render(
+    <CreateDialogPickerList
+      searchPlaceholder="Search skills..."
+      emptyLabel="No skills found."
+      options={iotOptions}
+      selectedIds={[]}
+      onToggle={() => {}}
+    />,
+  );
+  const list = screen.getByRole('listbox');
+  list.scrollTop = 180;
+  fireEvent.change(screen.getByPlaceholderText('Search skills...'), { target: { value: 'iot-skill-1' } });
+  await waitFor(() => expect(optionLabels().length).toBeGreaterThan(0));
+  expect(list.scrollTop).toBe(0);
+});
+
 test('leaves controlled search results to the supplied options', () => {
   render(
     <CreateDialogPickerList

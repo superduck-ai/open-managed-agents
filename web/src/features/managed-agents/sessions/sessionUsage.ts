@@ -92,16 +92,17 @@ export function useSessionContext(
   return { model, context: contextReading(prompt, capacity) };
 }
 
-export function latestSessionUsage(events: QuickstartSessionEvent[], fallback: unknown) {
-  let raw = fallback;
+export function latestSessionUsage(events: QuickstartSessionEvent[], sessionUsage: unknown) {
+  const detail = inspectorSessionUsage(objectRecord(sessionUsage));
+  const detailTotal = tokenReading(detail)?.total ?? 0;
   for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].type === 'session.usage' && events[i].usage) {
-      raw = events[i].usage;
-      break;
-    }
+    if (events[i].type !== 'session.usage' || !events[i].usage) continue;
+    const snapshot = inspectorSessionUsage(objectRecord(events[i].usage));
+    const tokens = tokenReading(snapshot);
+    if (tokens && tokens.total >= detailTotal) return snapshot;
+    break;
   }
-  const usage = inspectorSessionUsage(objectRecord(raw));
-  return tokenReading(usage) ? usage : undefined;
+  return detailTotal ? detail : undefined;
 }
 
 export function tokenReading({ input, output, cacheRead, cacheWrite }: InspectorSessionUsage) {

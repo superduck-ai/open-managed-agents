@@ -42,6 +42,30 @@ test('hides missing, invalid, compacted or mismatched prompt samples', () => {
   expect(latestSessionUsage([], {})).toBeUndefined();
 });
 
+test('keeps the larger cumulative snapshot when detail and idle events arrive out of order', () => {
+  const older = { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 100 };
+  const newer = { input_tokens: 250, output_tokens: 25, cache_read_input_tokens: 100 };
+  for (const [usage, detail] of [
+    [older, newer],
+    [newer, older],
+  ]) {
+    const totals = latestSessionUsage([{ type: 'session.usage', usage }], detail);
+    expect(tokenReading(totals!)).toEqual({ total: 375, hit: 29 });
+  }
+});
+
+test('reserves 100% for a full context window', () => {
+  const meter = (used: number) => (
+    <I18nProvider initialLocale="en">
+      <SessionUsageMeter mainLane context={contextReading({ used, cacheRead: 0 }, 1000)} />
+    </I18nProvider>
+  );
+  const { rerender } = render(meter(996));
+  expect(screen.getByRole('button').getAttribute('aria-label')).toBe('Context used >99%');
+  rerender(meter(1000));
+  expect(screen.getByRole('button').getAttribute('aria-label')).toBe('Context used 100%');
+});
+
 test('requires an unambiguous provider model and supports slashes in upstream IDs', () => {
   const providers = [
     { slug: 'first', models: [{ id: 'chat' }, { id: 'org/chat' }] },
@@ -70,7 +94,7 @@ test('uses only the last successful request input and counts cache writes once',
     free: 401300,
   });
   expect(compactTokens(1000000)).toBe('1M');
-  const totals = latestSessionUsage([{ type: 'session.usage', usage }], { input_tokens: 999 });
+  const totals = latestSessionUsage([{ type: 'session.usage', usage }], { input_tokens: 99 });
   expect(tokenReading(totals!)).toEqual({ total: 300, hit: 50 });
   expect(tokenReading(latestSessionUsage([], { output_tokens: 5 })!).hit).toBeNull();
 });

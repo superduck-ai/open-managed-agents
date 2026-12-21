@@ -27,7 +27,7 @@ export function SessionUsageMeter({
   const { msg } = useI18n();
   if (!mainLane || !context) return null;
   const { percent } = context;
-  const reading = percent > 0 && percent < 1 ? '<1%' : `${Math.round(percent)}%`;
+  const reading = contextPercent(percent);
   const label = msg('managedAgents.sessions.usage.context', 'Context used {percent}', { percent: reading });
   return (
     <Popover>
@@ -52,7 +52,6 @@ export function SessionUsageMeter({
               cy="10"
               r="8"
               className="stroke-current"
-              strokeLinecap="round"
               pathLength="100"
               strokeDasharray={`${percent} 100`}
             />
@@ -82,6 +81,12 @@ export function SessionUsageMeter({
       </PopoverContent>
     </Popover>
   );
+}
+
+function contextPercent(percent: number) {
+  if (percent > 0 && percent < 1) return '<1%';
+  if (percent > 99 && percent < 100) return '>99%';
+  return `${Math.round(percent)}%`;
 }
 
 function ContextBreakdown({ context }: { context: ContextReading }) {

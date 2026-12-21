@@ -293,6 +293,17 @@ func (d *DB) GetCodeSessionCredentialContextForIssue(ctx context.Context, organi
 	return row.context(), nil
 }
 
+func (d *DB) GetCodeSessionCredentialContextForSandboxIssue(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID, sandboxUUID string) (CodeSessionCredentialContext, error) {
+	row, err := NewCodeSessionMapper(d.mapperDB).FindCredentialForSandboxIssue(ctx, organizationUUID, workspaceUUID, codeSessionExternalID, sandboxUUID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CodeSessionCredentialContext{}, ErrNotFound
+	}
+	if err != nil {
+		return CodeSessionCredentialContext{}, err
+	}
+	return row.context(), nil
+}
+
 func (d *DB) ValidateCodeSessionSandbox(ctx context.Context, organizationUUID, workspaceUUID, codeSessionExternalID, sandboxUUID string) error {
 	count, err := NewCodeSessionMapper(d.mapperDB).CountActiveSandbox(ctx, organizationUUID, workspaceUUID, codeSessionExternalID, sandboxUUID)
 	if err != nil {

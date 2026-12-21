@@ -254,36 +254,59 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
-	scope, ok := h.toolCallScope(w, r, true)
-	if !ok {
+	claims, authResult, err := h.service.authenticateSandboxClaim(r.Context(), auth.ExtractAPIKey(r))
+	if err != nil {
+		h.errorAdapter.Write(w, r, toolCallAuthenticationError(err))
 		return
+	}
+	scope := db.SandboxToolCallScope{
+		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
+		CodeSessionID: claims.SessionID, WorkerEpoch: claims.WorkerEpoch, SandboxUUID: claims.SandboxUUID,
 	}
 	maxCalls := 1
 	if value := r.URL.Query().Get("max"); value != "" {
-		var err error
 		maxCalls, err = strconv.Atoi(value)
 		if err != nil || maxCalls < 0 {
 			h.errorAdapter.Write(w, r, toolCallInputError(err))
 			return
 		}
 	}
-	if maxCalls > 7 {
-		maxCalls = 7
-	}
-	session, found, err := h.db.GetScopedCodeSession(r.Context(), scope.OrganizationUUID, scope.WorkspaceUUID, scope.CodeSessionID)
-	if err == nil && !found {
-		err = db.ErrToolCallSandboxRetired
-	}
-	if err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return
-	}
+	maxCalls = min(maxCalls, 7)
 	streamCtx, stopStream := httpapi.StreamContext(r.Context())
 	defer stopStream()
-	next, closeWait := h.toolCallWake(streamCtx, []string{"oma.cs." + session.UUID + ".calls"}, toolCallWait(r, "block_ms"))
+	wait := toolCallWait(r, "block_ms")
+	skipInitialClaim := authResult.SandboxState == "creating" && h.toolCallNotifications != nil && wait > 0
+	var initialCheck time.Duration
+	if skipInitialClaim {
+		initialCheck = 200 * time.Millisecond
+	}
+	var onSubscribed func()
+	if authResult.SandboxState == "creating" {
+		onSubscribed = func() {
+			if h.notifySandboxToolCallReady(scope.SandboxUUID) {
+				h.scheduleDelayedToolCallReadyTouch(scope)
+			} else if h.db != nil {
+				_ = h.db.TouchSandboxToolCallReady(r.Context(), scope)
+			}
+		}
+	}
+	next, closeWait := h.toolCallWakeWithOptions(streamCtx, toolCallWakeOptions{
+		wakeSubjects: []string{"oma.cs." + authResult.CodeSessionUUID + ".calls"},
+		wait:         wait,
+		initialCheck: initialCheck,
+		onSubscribed: onSubscribed,
+	})
 	defer closeWait()
 	expired := false
 	for {
+		if skipInitialClaim {
+			skipInitialClaim = false
+			woke, _ := next()
+			expired = !woke
+			if r.Context().Err() != nil {
+				return
+			}
+		}
 		calls, err := h.db.ClaimSandboxToolCalls(r.Context(), scope, maxCalls)
 		if errors.Is(err, db.ErrToolCallSandboxPreparing) {
 			err = nil
@@ -301,10 +324,11 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 				item.Input = call.Input
 				reply.Calls = append(reply.Calls, item)
 			}
-			writeToolCallJSON(w, 200, reply)
+			writeToolCallJSON(w, http.StatusOK, reply)
 			return
 		}
-		expired = !next()
+		woke, _ := next()
+		expired = !woke
 		if r.Context().Err() != nil {
 			return
 		}

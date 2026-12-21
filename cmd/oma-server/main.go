@@ -201,6 +201,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		CodeSessions:                  runnerCodeSessions,
 		Skills:                        skillsapi.NewRuntimeResolver(database),
 		FilestoreTokens:               filestoreCredentials,
+		Notifications:                 natsConnection,
 		Logger:                        environmentLogger,
 		UpstreamProxyCACertificatePEM: codeRuntime.upstreamProxyCAPEM,
 	})

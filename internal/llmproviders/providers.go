@@ -195,7 +195,7 @@ func Endpoint(baseURL, path, rawQuery string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/" + strings.TrimLeft(path, "/")
+	parsed.Path += "/" + strings.TrimLeft(path, "/")
 	parsed.RawQuery = rawQuery
 	return parsed.String(), nil
 }

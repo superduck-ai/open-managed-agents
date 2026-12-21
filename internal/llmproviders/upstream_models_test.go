@@ -130,13 +130,15 @@ func TestListUpstreamModelsAcceptsBearerAndRejectsErrorEnvelope(t *testing.T) {
 	}
 }
 
-func TestParseUpstreamModelIDsDistinguishesEmptyAndMalformedPages(t *testing.T) {
+func TestParseUpstreamModelsDistinguishesEmptyAndMalformedPages(t *testing.T) {
+	for _, body := range []string{`{"object":"list"}`, `{"data":[{"id":42}]}`, `{"data":[false]}`} {
+		if _, err := parseUpstreamModels([]byte(body), config.ModelListFields{}); !errors.Is(err, ErrUpstreamModels) {
+			t.Fatalf("parseUpstreamModels(%s) error = %v, want ErrUpstreamModels", body, err)
+		}
+	}
 	modelIDs, err := parseUpstreamModels([]byte(`{"data":[]}`), config.ModelListFields{})
 	if err != nil || len(modelIDs) != 0 {
 		t.Fatalf("parseUpstreamModels(empty) = (%#v, %v), want empty success", modelIDs, err)
-	}
-	if _, err := parseUpstreamModels([]byte(`{"object":"list"}`), config.ModelListFields{}); !errors.Is(err, ErrUpstreamModels) {
-		t.Fatalf("parseUpstreamModels(missing data) error = %v, want ErrUpstreamModels", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package llmproviders
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -22,13 +23,14 @@ const (
 var ErrUpstreamModels = errors.New("failed to list models from provider")
 
 type upstreamModelsResponse struct {
-	Data    []json.RawMessage `json:"data"`
-	Success *bool             `json:"success"`
-	Error   json.RawMessage   `json:"error"`
+	Data    []upstreamModel `json:"data"`
+	Success *bool           `json:"success"`
+	Error   json.RawMessage `json:"error"`
 }
 
 type upstreamModel struct {
-	ID string `json:"id"`
+	ID    string                     `json:"id"`
+	Extra map[string]json.RawMessage `json:",embed"`
 }
 
 func ListUpstreamModels(ctx context.Context, client *http.Client, upstream Upstream, settings config.OptionalLLMProvidersConfig) (db.LLMModels, error) {
@@ -40,7 +42,7 @@ func ListUpstreamModels(ctx context.Context, client *http.Client, upstream Upstr
 		return nil, err
 	}
 	fields := settings.FieldsForBaseURL(parsed)
-	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/v1/models"
+	parsed.Path += "/v1/models"
 	if parsed.Host == "api.deepseek.com" && parsed.Path == "/anthropic/v1/models" {
 		parsed.Path = "/models"
 	}
@@ -71,7 +73,7 @@ func ListUpstreamModels(ctx context.Context, client *http.Client, upstream Upstr
 
 func parseUpstreamModels(body []byte, fields config.ModelListFields) (db.LLMModels, error) {
 	var page upstreamModelsResponse
-	if err := json.Unmarshal(body, &page); err != nil {
+	if err := jsonv2.Unmarshal(body, &page, json.DefaultOptionsV1()); err != nil {
 		return nil, fmt.Errorf("%w: invalid JSON", ErrUpstreamModels)
 	}
 	if page.rejected() {
@@ -82,29 +84,21 @@ func parseUpstreamModels(body []byte, fields config.ModelListFields) (db.LLMMode
 	}
 	models := make(db.LLMModels, 0, len(page.Data))
 	seen := make(map[string]bool, len(page.Data))
-	for _, raw := range page.Data {
-		var item upstreamModel
-		if err := json.Unmarshal(raw, &item); err != nil {
-			return nil, fmt.Errorf("%w: invalid model", ErrUpstreamModels)
-		}
+	for _, item := range page.Data {
 		if item.ID == "" || seen[item.ID] {
 			continue
 		}
 		seen[item.ID] = true
 		model := db.LLMModel{ID: item.ID}
 		if fields != (config.ModelListFields{}) {
-			readUpstreamCapabilities(raw, fields, &model)
+			readUpstreamCapabilities(item.Extra, fields, &model)
 		}
 		models = append(models, model)
 	}
 	return models, nil
 }
 
-func readUpstreamCapabilities(raw json.RawMessage, fields config.ModelListFields, model *db.LLMModel) {
-	var object map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &object); err != nil {
-		return
-	}
+func readUpstreamCapabilities(object map[string]json.RawMessage, fields config.ModelListFields, model *db.LLMModel) {
 	model.ContextWindow = upstreamTokenLimit(object, fields.ContextWindow)
 	model.MaxOutputTokens = upstreamTokenLimit(object, fields.MaxOutputTokens)
 	var modalities []string

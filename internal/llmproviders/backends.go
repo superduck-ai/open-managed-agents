@@ -65,7 +65,7 @@ func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]Runtim
 				continue
 			}
 			seen[model.ID] = true
-			runtime := RuntimeModel{LLMModel: withCatalogCapabilities(model, capabilities), APIBackend: provider.APIBackend, Efforts: catalogEfforts(capabilities, model.ID, provider.APIBackend)}
+			runtime := runtimeModel(model, provider.APIBackend, capabilities)
 			qualified := QualifiedModelID(provider.Slug, model.ID)
 			if _, exists := models[qualified]; !exists {
 				models[qualified] = runtime
@@ -85,29 +85,19 @@ func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]Runtim
 	return models, nil
 }
 
-func withCatalogCapabilities(model db.LLMModel, capabilities *modelcaps.Store) db.LLMModel {
+func runtimeModel(model db.LLMModel, backend string, capabilities *modelcaps.Store) RuntimeModel {
+	runtime := RuntimeModel{LLMModel: model, APIBackend: backend}
 	recommended, ok := capabilities.Lookup(model.ID)
 	if !ok {
-		return model
+		return runtime
 	}
 	if model.ContextWindow == nil && model.MaxOutputTokens == nil {
-		model.ContextWindow = recommended.ContextWindow
-		model.MaxOutputTokens = recommended.MaxOutputTokens
+		runtime.ContextWindow = recommended.ContextWindow
+		runtime.MaxOutputTokens = recommended.MaxOutputTokens
 	}
 	if model.InputModalities == nil {
-		model.InputModalities = recommended.InputModalities
+		runtime.InputModalities = recommended.InputModalities
 	}
-	return model
-}
-
-func catalogEfforts(capabilities *modelcaps.Store, modelID, backend string) []string {
-	recommended, ok := capabilities.Lookup(modelID)
-	if !ok {
-		return nil
-	}
-	efforts := recommended.EffortsFor(backend)
-	if len(efforts) == 0 {
-		return nil
-	}
-	return efforts
+	runtime.Efforts = recommended.EffortsFor(backend)
+	return runtime
 }

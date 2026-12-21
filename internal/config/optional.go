@@ -126,7 +126,7 @@ func (c OptionalLLMProvidersConfig) FieldsForBaseURL(base *url.URL) ModelListFie
 }
 
 func modelListBaseURLKey(base *url.URL) string {
-	return base.Scheme + "://" + strings.ToLower(base.Host) + strings.TrimRight(base.Path, "/")
+	return base.Scheme + "://" + strings.ToLower(base.Host) + base.Path
 }
 
 var (
@@ -141,7 +141,7 @@ func ParseLLMProviderBaseURL(rawURL string) (*url.URL, error) {
 	}
 	for _, suffix := range []string{"/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1"} {
 		if prefix, found := strings.CutSuffix(parsed.Path, suffix); found {
-			parsed.Path = prefix
+			parsed.Path = strings.TrimRight(prefix, "/")
 			parsed.RawPath = ""
 			break
 		}

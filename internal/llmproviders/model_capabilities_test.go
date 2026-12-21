@@ -18,14 +18,7 @@ const testCapabilitiesCatalog = `{"version":1,"models":[
 ]}`
 
 func TestApplyNewModelDefaults(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "capabilities.json")
-	if err := os.WriteFile(path, []byte(testCapabilitiesCatalog), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, err := modelcaps.NewStore(path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := newTestCapabilitiesStore(t, testCapabilitiesCatalog)
 	for _, tc := range []struct {
 		name           string
 		model          db.LLMModel
@@ -122,15 +115,8 @@ func TestRuntimeModelsCopyEffortsIndependently(t *testing.T) {
 }
 
 func TestRuntimeModelsSelectEffortsByBackend(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "model-capabilities.json")
 	catalog := `{"version":1,"models":[{"id":"shared","efforts":{"messages":["low"],"chat_completions":["high"]}}]}`
-	if err := os.WriteFile(path, []byte(catalog), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	capabilities, err := modelcaps.NewStore(path, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	capabilities := newTestCapabilitiesStore(t, catalog)
 	models, err := NewCatalog([]db.LLMProvider{
 		{Slug: "kimi", APIBackend: Messages, Models: db.LLMModels{{ID: "shared"}}},
 		{Slug: "deepseek", APIBackend: ChatCompletions, Models: db.LLMModels{{ID: "shared"}}},
@@ -161,7 +147,7 @@ func TestRuntimeModelsFillModalitiesIndependently(t *testing.T) {
 	}
 }
 
-func runtimeModelsWithCapabilities(t *testing.T, catalog string, models db.LLMModels) map[string]RuntimeModel {
+func newTestCapabilitiesStore(t testing.TB, catalog string) *modelcaps.Store {
 	t.Helper()
 	path := ""
 	if catalog != "" {
@@ -174,6 +160,12 @@ func runtimeModelsWithCapabilities(t *testing.T, catalog string, models db.LLMMo
 	if err != nil {
 		t.Fatal(err)
 	}
+	return capabilities
+}
+
+func runtimeModelsWithCapabilities(t *testing.T, catalog string, models db.LLMModels) map[string]RuntimeModel {
+	t.Helper()
+	capabilities := newTestCapabilitiesStore(t, catalog)
 	runtime, err := NewCatalog([]db.LLMProvider{{Slug: "glm", APIBackend: Messages, Models: models}}).RuntimeModels(capabilities)
 	if err != nil {
 		t.Fatal(err)
@@ -188,15 +180,7 @@ func FuzzNewModelDefaultsPreserveSavedValues(f *testing.F) {
 	f.Add(200000, 250000, true, false)
 	f.Add(65536, 0, true, true)
 	f.Add(0, 1100000, false, false)
-	path := filepath.Join(f.TempDir(), "capabilities.json")
-	if err := os.WriteFile(path, []byte(testCapabilitiesCatalog), 0o600); err != nil {
-		f.Fatal(err)
-	}
-	store, err := modelcaps.NewStore(path, nil)
-	if err != nil {
-		f.Fatal(err)
-	}
-	view := store
+	store := newTestCapabilitiesStore(f, testCapabilitiesCatalog)
 	f.Fuzz(func(t *testing.T, window, output int, image, existing bool) {
 		window = max(0, window%2000000)
 		output = max(0, output%2000000)
@@ -214,7 +198,7 @@ func FuzzNewModelDefaultsPreserveSavedValues(f *testing.F) {
 		if existing {
 			saved = db.LLMModels{model}
 		}
-		filled := ApplyNewModelDefaults(db.LLMModels{model}, saved, view)[0]
+		filled := ApplyNewModelDefaults(db.LLMModels{model}, saved, store)[0]
 		if existing && !reflect.DeepEqual(model, filled) ||
 			model.ContextWindow != nil && filled.ContextWindow != model.ContextWindow ||
 			model.MaxOutputTokens != nil && filled.MaxOutputTokens != model.MaxOutputTokens ||
@@ -225,7 +209,7 @@ func FuzzNewModelDefaultsPreserveSavedValues(f *testing.F) {
 			filled.ContextWindow != nil && filled.MaxOutputTokens != nil && *filled.ContextWindow <= *filled.MaxOutputTokens {
 			t.Fatalf("补值产生了无效的容量组合：%+v", filled)
 		}
-		if !reflect.DeepEqual(filled, ApplyNewModelDefaults(db.LLMModels{filled}, saved, view)[0]) {
+		if !reflect.DeepEqual(filled, ApplyNewModelDefaults(db.LLMModels{filled}, saved, store)[0]) {
 			t.Fatal("重复应用推荐值改变结果")
 		}
 	})

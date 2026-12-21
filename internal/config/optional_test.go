@@ -85,7 +85,7 @@ func FuzzModelListRulesMatchCanonicalEndpoint(f *testing.F) {
 		if err := rules.indexModelListFields(); err != nil {
 			t.Fatal(err)
 		}
-		for _, candidate := range []string{base, base + "/v1", "https://GATEWAY.example/tenant-" + segment + suffix} {
+		for _, candidate := range []string{base, base + "/v1", base + "//v1/messages/", "https://GATEWAY.example/tenant-" + segment + suffix} {
 			parsed, err := ParseLLMProviderBaseURL(candidate)
 			if err != nil || rules.FieldsForBaseURL(parsed) != fields {
 				t.Fatalf("同一地址未匹配：%q / %q，%v", base+suffix, candidate, err)

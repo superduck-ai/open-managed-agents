@@ -13,22 +13,22 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
+	"github.com/superduck-ai/open-managed-agents/internal/runtime/sandboxruntime"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
 	"golang.org/x/sync/singleflight"
 )
 
 const (
-	portAccessInterval  = time.Minute
-	backgroundOpTimeout = 10 * time.Second
+	portAccessInterval   = time.Minute
+	backgroundOpTimeout  = 10 * time.Second
+	wakeCoalesceWindow   = time.Second
+	creatingPollInterval = 25 * time.Millisecond
 )
 
 type Store interface {
+	sandboxruntime.LeaseStore
 	FindSessionPortTarget(ctx context.Context, sessionUUID string) (db.SessionPortTarget, error)
 	TouchCodeSessionPortAccess(ctx context.Context, organizationUUID, workspaceUUID, codeSessionUUID string, now time.Time, interval time.Duration) error
-}
-
-type SandboxTimeoutExtender interface {
-	SetTimeout(ctx context.Context, sandboxID string, timeout time.Duration) error
 }
 
 type Deps struct {
@@ -37,7 +37,7 @@ type Deps struct {
 	SandboxTimeout time.Duration
 	Store          Store
 	Router         porttunnel.Router
-	Sandboxes      SandboxTimeoutExtender
+	Sandboxes      sandboxruntime.TimeoutExtender
 	Logger         *slog.Logger
 
 	CallerWriteTimeout            time.Duration
@@ -45,19 +45,21 @@ type Deps struct {
 }
 
 type Gateway struct {
-	settings       *sessionports.Settings
-	cfg            config.SessionPortsConfig
-	sandboxTimeout time.Duration
-	store          Store
-	router         porttunnel.Router
-	sandboxes      SandboxTimeoutExtender
-	logger         *slog.Logger
-	writeTimeout   time.Duration
-	flowTimeout    time.Duration
-	wakes          singleflight.Group
-	renewals       *throttle
-	touches        *throttle
-	upgrader       websocket.Upgrader
+	settings        *sessionports.Settings
+	cfg             config.SessionPortsConfig
+	sandboxTimeout  time.Duration
+	store           Store
+	router          porttunnel.Router
+	sandboxes       sandboxruntime.TimeoutExtender
+	logger          *slog.Logger
+	writeTimeout    time.Duration
+	flowTimeout     time.Duration
+	wakes           singleflight.Group
+	portProtections singleflight.Group
+	recentWakes     *throttle
+	renewals        *throttle
+	touches         *throttle
+	upgrader        websocket.Upgrader
 }
 
 type target struct {
@@ -76,6 +78,7 @@ func New(deps Deps) *Gateway {
 		logger:         logging.LoggerOrDefault(deps.Logger),
 		writeTimeout:   cmp.Or(deps.CallerWriteTimeout, porttunnel.StallTimeout),
 		flowTimeout:    cmp.Or(deps.FlowControlCallerWriteTimeout, porttunnel.FlowControlledWriteTimeout),
+		recentWakes:    newThrottle(wakeCoalesceWindow),
 		renewals:       newThrottle(deps.SandboxTimeout / 3),
 		touches:        newThrottle(portAccessInterval),
 		upgrader: websocket.Upgrader{
@@ -101,12 +104,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.fail(w, r, failure)
 		return
 	}
-	tunnel, failure := g.connect(r.Context(), resolved)
+	tunnel, failure := g.connect(r.Context(), &resolved)
 	if failure != nil {
 		g.fail(w, r, failure)
 		return
 	}
-	g.keepAlive(resolved)
+	if failure := g.ensurePortProtected(r.Context(), &resolved); failure != nil {
+		g.fail(w, r, failure)
+		return
+	}
+	g.keepAlive(&resolved)
 	if websocket.IsWebSocketUpgrade(r) {
 		g.proxyWebSocket(w, r, resolved, tunnel)
 		return
@@ -137,19 +144,22 @@ func (g *Gateway) resolve(ctx context.Context, host string) (target, *gatewayErr
 		return target{}, notFound(nil)
 	}
 	if session.CodeSessionUUID == "" || session.ProviderSandboxID == "" ||
-		(session.SandboxState != sandboxRunning && session.SandboxState != sandboxCreating) {
+		(session.SandboxState != sandboxRunning && session.SandboxState != sandboxPaused && session.SandboxState != sandboxCreating) {
 		return target{}, sandboxUnavailable(nil)
 	}
 	return target{address: address, session: session}, nil
 }
 
-func (g *Gateway) keepAlive(resolved target) {
+func (g *Gateway) keepAlive(resolved *target) {
 	now := time.Now()
 	codeSessionUUID := resolved.session.CodeSessionUUID
 	if g.touches.allow(codeSessionUUID, now) {
 		go g.touchPortAccess(resolved.session, now)
 	}
 	g.renewIfDue(resolved.session, now)
+	if resolved.session.SandboxState == sandboxPaused {
+		resolved.session.SandboxState = sandboxRunning
+	}
 }
 
 func (g *Gateway) touchPortAccess(session db.SessionPortTarget, now time.Time) {
@@ -161,15 +171,137 @@ func (g *Gateway) touchPortAccess(session db.SessionPortTarget, now time.Time) {
 	}
 }
 
+func (g *Gateway) canRenewSandbox(ctx context.Context, session db.SessionPortTarget) (db.SessionPortTarget, bool) {
+	latest, err := g.store.FindSessionPortTarget(ctx, session.SessionUUID)
+	ok := err == nil && !latest.Removed &&
+		latest.CodeSessionUUID == session.CodeSessionUUID &&
+		latest.ProviderSandboxID != "" &&
+		latest.ProviderSandboxID == session.ProviderSandboxID &&
+		latest.SandboxUUID == session.SandboxUUID &&
+		(latest.SandboxState == sandboxRunning || latest.SandboxState == sandboxPaused)
+	return latest, ok
+}
+
+func (g *Gateway) renewPortServingLease(ctx context.Context, session db.SessionPortTarget) error {
+	_, err := sandboxruntime.RenewLease(ctx, g.store, g.sandboxes, db.EnvironmentSandbox{
+		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID, UUID: session.SandboxUUID,
+		State: session.SandboxState, ProviderSandboxID: &session.ProviderSandboxID,
+	}, g.sandboxTimeout, db.SandboxPhasePortServing)
+	return err
+}
+
+func (g *Gateway) waitForCreatingTargetReady(ctx context.Context, resolved *target) *gatewayError {
+	timeout := cmp.Or(g.cfg.WakeTimeout, backgroundOpTimeout)
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for {
+		latest, err := g.store.FindSessionPortTarget(waitCtx, resolved.session.SessionUUID)
+		if errors.Is(err, db.ErrNotFound) {
+			return notFound(err)
+		}
+		if err != nil {
+			if waitCtx.Err() != nil {
+				return waking(waitCtx.Err())
+			}
+			return internalFailure(err)
+		}
+		if latest.Removed {
+			return notFound(nil)
+		}
+		if latest.CodeSessionUUID != resolved.session.CodeSessionUUID ||
+			latest.SandboxUUID != resolved.session.SandboxUUID ||
+			latest.ProviderSandboxID == "" ||
+			latest.ProviderSandboxID != resolved.session.ProviderSandboxID {
+			return sandboxUnavailable(nil)
+		}
+		switch latest.SandboxState {
+		case sandboxRunning, sandboxPaused:
+			resolved.session = latest
+			return nil
+		case sandboxCreating:
+		default:
+			return sandboxUnavailable(nil)
+		}
+		timer := time.NewTimer(creatingPollInterval)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return waking(waitCtx.Err())
+		case <-timer.C:
+		}
+	}
+}
+
+func (g *Gateway) ensurePortProtected(ctx context.Context, resolved *target) *gatewayError {
+	if resolved.session.SandboxState == sandboxCreating {
+		if failure := g.waitForCreatingTargetReady(ctx, resolved); failure != nil {
+			return failure
+		}
+	}
+	state := resolved.session.SandboxState
+	if state != sandboxRunning && state != sandboxPaused {
+		return sandboxUnavailable(nil)
+	}
+	providerSandboxID := resolved.session.ProviderSandboxID
+	if state == sandboxRunning && g.renewals.fresh(providerSandboxID, time.Now()) {
+		return nil
+	}
+	if state == sandboxPaused {
+		g.renewals.forget(providerSandboxID)
+	}
+	err := g.renewPortServingOnce(ctx, resolved.session)
+	if err != nil {
+		if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
+			return sandboxUnavailable(err)
+		}
+		g.logger.WarnContext(ctx, "protect session port sandbox", "session_id", resolved.session.SessionExternalID, "error", err)
+		return waking(err)
+	}
+	if resolved.session.SandboxState == sandboxPaused {
+		resolved.session.SandboxState = sandboxRunning
+	}
+	return nil
+}
+
+func (g *Gateway) renewPortServingOnce(ctx context.Context, session db.SessionPortTarget) error {
+	providerSandboxID := session.ProviderSandboxID
+	ch := g.portProtections.DoChan(providerSandboxID, func() (any, error) {
+		opCtx, cancel := context.WithTimeout(context.Background(), backgroundOpTimeout)
+		defer cancel()
+		latest, ok := g.canRenewSandbox(opCtx, session)
+		if !ok {
+			g.renewals.forget(providerSandboxID)
+			return nil, sandboxruntime.ErrSandboxNotFound
+		}
+		if err := g.renewPortServingLease(opCtx, latest); err != nil {
+			g.renewals.forget(latest.ProviderSandboxID)
+			return nil, err
+		}
+		g.renewals.mark(latest.ProviderSandboxID, time.Now())
+		return nil, nil
+	})
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case res := <-ch:
+		return res.Err
+	}
+}
+
 func (g *Gateway) renewIfDue(session db.SessionPortTarget, now time.Time) {
-	if session.SandboxState != sandboxRunning || !g.renewals.allow(session.ProviderSandboxID, now) {
+	if session.SandboxState != sandboxRunning && session.SandboxState != sandboxPaused {
+		return
+	}
+	if session.SandboxState == sandboxPaused {
+		g.renewals.forget(session.ProviderSandboxID)
+	}
+	if g.renewals.fresh(session.ProviderSandboxID, now) {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), backgroundOpTimeout)
 		defer cancel()
-		if err := g.sandboxes.SetTimeout(ctx, session.ProviderSandboxID, g.sandboxTimeout); err != nil {
-			g.renewals.forget(session.ProviderSandboxID)
+		if err := g.renewPortServingOnce(ctx, session); err != nil && !errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
 			g.logger.WarnContext(ctx, "renew session port sandbox", "session_id", session.SessionExternalID, "error", err)
 		}
 	}()

@@ -195,7 +195,7 @@ func TestFastPathDeliversStartupJSONViaStdinWithoutWritingFile(t *testing.T) {
 		runner.NotifySandboxToolCallReady(record.UUID)
 	}
 
-	managerCmd, err := brainSandboxManagerCommand("cse_fast", "/home/user", cfg, nil, nil, "live-sandbox-ingress-token-secret", nil)
+	managerCmd, err := brainSandboxManagerCommandWithOptions("cse_fast", "/home/user", cfg, nil, nil, "live-sandbox-ingress-token-secret", nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +329,7 @@ func TestBrainPreparationSerialPackagesAndFailedParallelMountCounts(t *testing.T
 			logger:        slog.New(slog.DiscardHandler),
 		}
 		record := db.EnvironmentSandbox{UUID: "sbx-fail-1", WorkspaceUUID: "ws-1", ExternalID: "envsbx_fail_1"}
-		managerCmd, err := brainSandboxManagerCommand("cse_fail", "/home/user", cfg, nil, nil, "token", nil)
+		managerCmd, err := brainSandboxManagerCommandWithOptions("cse_fail", "/home/user", cfg, nil, nil, "token", nil, true)
 		if err != nil {
 			t.Fatal(err)
 		}

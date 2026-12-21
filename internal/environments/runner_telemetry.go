@@ -18,7 +18,6 @@ const (
 	runnerTriggerQueue         = "queue"
 	runnerTriggerStaleRecovery = "stale_recovery"
 	runnerTriggerLazyMCP       = "lazy_mcp"
-	runnerTriggerPrewarm       = "prewarm"
 )
 
 type runnerInstruments struct {
@@ -163,7 +162,7 @@ func (r *runnerRun) markTemplateSource(choice templateChoice) {
 }
 
 func (r *runnerRun) markRecovered(recovered bool) {
-	if r.trigger == runnerTriggerLazyMCP || r.trigger == runnerTriggerPrewarm {
+	if r.trigger == runnerTriggerLazyMCP {
 		recovered = false
 	}
 	r.recovered = recovered
@@ -176,12 +175,10 @@ func (r *runnerRun) end(ctx context.Context, err error) {
 	if err != nil {
 		r.span.SetAttributes(telemetry.AttrStage.String(failedStage))
 	}
-	if r.trigger != runnerTriggerPrewarm {
-		attrs := metric.WithAttributes(telemetry.AttrRunnerTrigger.String(r.trigger), telemetry.AttrOutcome.String(telemetry.Outcome(err)), telemetry.AttrRecovered.Bool(r.recovered))
-		instruments := runnerMetrics.Get()
-		instruments.runs.Add(ctx, 1, attrs)
-		instruments.runDuration.Record(ctx, time.Since(r.startedAt).Seconds(), attrs)
-	}
+	attrs := metric.WithAttributes(telemetry.AttrRunnerTrigger.String(r.trigger), telemetry.AttrOutcome.String(telemetry.Outcome(err)), telemetry.AttrRecovered.Bool(r.recovered))
+	instruments := runnerMetrics.Get()
+	instruments.runs.Add(ctx, 1, attrs)
+	instruments.runDuration.Record(ctx, time.Since(r.startedAt).Seconds(), attrs)
 	r.endRun(err)
 }
 

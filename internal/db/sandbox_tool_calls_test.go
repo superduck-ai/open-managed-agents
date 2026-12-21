@@ -22,7 +22,7 @@ func TestSandboxToolCallMapperAuthenticateClaimContract(t *testing.T) {
 		wantID:            "SandboxToolCallMapper.AuthenticateClaim",
 		wantKind:          yourbatis.StatementSelect,
 		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.SandboxUUID"},
-		wantSQLFragments:  []string{"cs.uuid AS code_session_uuid", "sandbox.state AS sandbox_state", "sandbox.state IN ('creating', 'running')", "LIMIT 1"},
+		wantSQLFragments:  []string{"cs.uuid AS code_session_uuid", "sandbox.state AS sandbox_state", "sandbox.state IN ('creating', 'running', 'paused')", "LIMIT 1"},
 	})
 	if containsMapperSQL(readOnly.SQL, "UPDATE ") {
 		t.Fatalf("AuthenticateClaim must remain read-only: %s", readOnly.SQL)

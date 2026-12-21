@@ -17,47 +17,46 @@ type fixtureOverlay struct {
 	Replace map[string]string `json:"Replace"`
 }
 
+type baselineFixtureSource struct {
+	filename  string
+	functions []string
+}
+
 func (e *environment) baselineFixtureOverlay(selected scenario) (string, error) {
 	if e.backendCommit == "" || (selected.Test != "TestChatPerformance" && selected.Test != "TestFilesPerformance") {
 		return "", nil
 	}
 	overlay := fixtureOverlay{Replace: make(map[string]string)}
-	mappers := []struct {
-		name      string
-		functions []string
-	}{
-		{"admin_api_keys_mapper", []string{"buildAdminAPIKeyMapperFindActiveByKeyHash", "scanAdminAPIKeyMapperFindActiveByKeyHash"}},
+	fixtures := []baselineFixtureSource{
+		{"admin_api_keys_mapper.sqlmap.gen.go", []string{"buildAdminAPIKeyMapperFindActiveByKeyHash", "scanAdminAPIKeyMapperFindActiveByKeyHash"}},
 	}
 	if selected.Test == "TestChatPerformance" {
-		mappers = append(mappers, []struct {
-			name      string
-			functions []string
-		}{
-			{"code_session_mapper", nil},
-			{"session_mapper", []string{
+		fixtures = append(fixtures,
+			baselineFixtureSource{"code_session_mapper.sqlmap.gen.go", nil},
+			baselineFixtureSource{"session_mapper.sqlmap.gen.go", []string{
 				"buildSessionMapperInsert", "scanSessionMapperInsert",
 				"buildSessionMapperLockSessionForEvents", "scanSessionMapperLockSessionForEvents",
 			}},
-			{"session_thread_mapper", nil},
-			{"session_resource_file_mapper", nil},
-			{"session_resource_mapper", []string{"buildSessionResourceMapperInsertDirectory"}},
-		}...)
+			baselineFixtureSource{"session_thread_mapper.sqlmap.gen.go", nil},
+			baselineFixtureSource{"session_resource_file_mapper.sqlmap.gen.go", nil},
+			baselineFixtureSource{"session_resource_mapper.sqlmap.gen.go", []string{"buildSessionResourceMapperInsertDirectory"}},
+			baselineFixtureSource{"managed_agent_runtime.go", []string{"TerminateManagedAgentCodeSession"}},
+		)
 	}
-	for _, mapper := range mappers {
-		name := mapper.name
-		filename := name + ".sqlmap.gen.go"
+	for _, fixture := range fixtures {
+		filename := fixture.filename
 		reference := filepath.Join(e.directory, "backend-source", "internal", "db", filename)
 		info, err := os.Stat(reference)
 		if err != nil {
-			return "", fmt.Errorf("baseline fixture mapper %s: %w", name, err)
+			return "", fmt.Errorf("baseline fixture %s: %w", filename, err)
 		}
 		if !info.Mode().IsRegular() {
-			return "", fmt.Errorf("baseline fixture mapper %s must be a regular file", name)
+			return "", fmt.Errorf("baseline fixture %s must be a regular file", filename)
 		}
 		current := filepath.Join(e.root, "internal", "db", filename)
-		source, err := baselineMapperSource(current, reference, mapper.functions...)
+		source, err := baselineMapperSource(current, reference, fixture.functions...)
 		if err != nil {
-			return "", fmt.Errorf("baseline fixture mapper %s: %w", name, err)
+			return "", fmt.Errorf("baseline fixture %s: %w", filename, err)
 		}
 		merged := filepath.Join(e.directory, "fixture-"+filename+".overlay")
 		if err := os.WriteFile(merged, source, 0o600); err != nil {
@@ -81,10 +80,8 @@ func baselineMapperSource(current, reference string, onlyFunctions ...string) ([
 	}
 	functions := make(map[string]*ast.FuncDecl)
 	for _, declaration := range baseline.Decls {
-		if function, ok := declaration.(*ast.FuncDecl); ok && (strings.HasPrefix(function.Name.Name, "build") || strings.HasPrefix(function.Name.Name, "scan")) {
-			if len(onlyFunctions) == 0 || slices.Contains(onlyFunctions, function.Name.Name) {
-				functions[function.Name.Name] = function
-			}
+		if function, ok := declaration.(*ast.FuncDecl); ok && baselineFunctionSelected(function.Name.Name, onlyFunctions) {
+			functions[function.Name.Name] = function
 		}
 	}
 	for _, name := range onlyFunctions {
@@ -110,4 +107,11 @@ func baselineMapperSource(current, reference string, onlyFunctions ...string) ([
 		return nil, err
 	}
 	return source.Bytes(), nil
+}
+
+func baselineFunctionSelected(name string, onlyFunctions []string) bool {
+	if len(onlyFunctions) > 0 {
+		return slices.Contains(onlyFunctions, name)
+	}
+	return strings.HasPrefix(name, "build") || strings.HasPrefix(name, "scan")
 }

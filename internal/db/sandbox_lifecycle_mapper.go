@@ -15,6 +15,7 @@ type sandboxLifecycleRow struct {
 	CodeSessionUUID       string    `db:"code_session_uuid"`
 	SandboxUUID           string    `db:"sandbox_uuid"`
 	ProviderSandboxID     string    `db:"provider_sandbox_id"`
+	PoolEntryUUID         *string   `db:"pool_entry_uuid"`
 	State                 string    `db:"state"`
 	StopReason            *string   `db:"stop_reason"`
 	PhaseStartedAt        time.Time `db:"phase_started_at"`

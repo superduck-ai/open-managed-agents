@@ -25,6 +25,7 @@ const (
 	removalReclaimConcurrency    = 4
 	removalReclaimTimeout        = 30 * time.Second
 	removalRetryTimeout          = 5 * time.Second
+	orphanedPoolLeaseGrace       = 30 * time.Second
 	expiredRunningReconcileGrace = 5 * time.Second
 )
 
@@ -165,26 +166,79 @@ type sandboxSweepWorker struct {
 	lifecycle *SandboxLifecycle
 }
 
-const reconcileSweepBudget = 30 * time.Second
+const (
+	poolSweepBudget      = 45 * time.Second
+	poolSweepKillTimeout = 10 * time.Second
+)
 
 func (w *sandboxSweepWorker) Work(ctx context.Context, _ *river.Job[sandboxSweepArgs]) error {
 	client := river.ClientFromContext[*sql.Tx](ctx)
 	if err := w.lifecycle.enqueueReclaims(ctx, client); err != nil {
 		return err
 	}
-	w.lifecycle.reconcileExpiredRunningSandboxes(ctx)
+	if err := w.lifecycle.reclaimPooledSandboxes(ctx); err != nil {
+		w.lifecycle.logger.WarnContext(ctx, "reclaim pooled sandboxes", "error", err)
+	}
 	return nil
 }
 
-func (l *SandboxLifecycle) reconcileExpiredRunningSandboxes(ctx context.Context) {
-	if l.cfg.DryRun || !l.cfg.IdlePauseEnabled {
-		return
+func (l *SandboxLifecycle) destroyPooledEntries(ctx context.Context, entries []db.SandboxPoolEntry) {
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return
+		}
+		killCtx, cancel := context.WithTimeout(ctx, poolSweepKillTimeout)
+		killErr := l.provider.Kill(killCtx, entry.ProviderSandboxID)
+		cancel()
+		if killErr != nil {
+			l.logger.WarnContext(ctx, "kill pooled sandbox during sweep", "provider_sandbox_id", entry.ProviderSandboxID, "error", killErr)
+			touchCtx, touchCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if touchErr := l.database.TouchDrainingPoolSandbox(touchCtx, entry.OrganizationUUID, entry.WorkspaceUUID, entry.ProviderSandboxID); touchErr != nil {
+				l.logger.WarnContext(ctx, "backoff draining pooled sandbox", "provider_sandbox_id", entry.ProviderSandboxID, "error", touchErr)
+			}
+			touchCancel()
+			continue
+		}
+		markCtx, markCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if markErr := l.database.MarkPoolSandboxDestroyedByProviderID(markCtx, entry.OrganizationUUID, entry.WorkspaceUUID, entry.ProviderSandboxID); markErr != nil {
+			l.logger.WarnContext(ctx, "mark pooled sandbox destroyed", "provider_sandbox_id", entry.ProviderSandboxID, "error", markErr)
+		}
+		markCancel()
 	}
-	sweepCtx, cancel := context.WithTimeout(ctx, reconcileSweepBudget)
+}
+
+func (l *SandboxLifecycle) reclaimPooledSandboxes(ctx context.Context) error {
+	sweepCtx, cancel := context.WithTimeout(ctx, poolSweepBudget)
 	defer cancel()
-	if _, err := l.database.ReconcileExpiredRunningSandboxes(sweepCtx, time.Now().UTC().Add(-expiredRunningReconcileGrace), lifecycleBatchSize); err != nil {
-		l.logger.WarnContext(sweepCtx, "reconcile expired running sandboxes", "error", err)
+	if !l.cfg.DryRun && (l.cfg.IdlePauseEnabled || l.cfg.PoolEnabled) {
+		if _, err := l.database.ReconcileExpiredRunningSandboxes(sweepCtx, time.Now().UTC().Add(-expiredRunningReconcileGrace), lifecycleBatchSize); err != nil {
+			l.logger.WarnContext(sweepCtx, "reconcile expired running sandboxes", "error", err)
+		}
 	}
+	orphaned, err := l.database.ClaimOrphanedLeasedPooledSandboxes(sweepCtx, time.Now().UTC().Add(-orphanedPoolLeaseGrace), lifecycleBatchSize)
+	if err != nil {
+		return err
+	}
+	l.destroyPooledEntries(sweepCtx, orphaned)
+	if sweepCtx.Err() != nil {
+		return sweepCtx.Err()
+	}
+	if !l.cfg.DryRun && l.cfg.PoolIdleTTL > 0 {
+		expired, err := l.database.ClaimExpiredPooledSandboxes(sweepCtx, time.Now().UTC().Add(-l.cfg.PoolIdleTTL), lifecycleBatchSize)
+		if err != nil {
+			return err
+		}
+		l.destroyPooledEntries(sweepCtx, expired)
+		if sweepCtx.Err() != nil {
+			return sweepCtx.Err()
+		}
+	}
+	draining, err := l.database.ListDrainingPooledSandboxes(sweepCtx, lifecycleBatchSize)
+	if err != nil {
+		return err
+	}
+	l.destroyPooledEntries(sweepCtx, draining)
+	return nil
 }
 
 const dryRunCandidateSampleLimit = 10

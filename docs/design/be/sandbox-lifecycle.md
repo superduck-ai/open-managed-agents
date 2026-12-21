@@ -12,14 +12,24 @@ Cloud Session 归档使用下述归档清理协议。
 数据库事件、transcript 和已经提交的 Filestore 文件继续保留。
 
 ```yaml
+e2b:
+  sandbox_timeout: 30s
+
 sandbox_lifecycle:
   enabled: true
   dry_run: true
   idle_timeout: 24h
+  idle_pause_enabled: false
+  pool_enabled: false
+  pool_max_idle_per_env: 2
+  pool_max_active_per_env: 0
+  pool_max_concurrent_creates: 2
+  pool_idle_ttl: 30m
 ```
 
-默认 dry-run 汇总新发现的空闲候选；已领取的回收任务继续入队并重试删除。设为 `dry_run: false` 后执行真实删除。
-`enabled: false` 停止领取新回收操作；已领取的删除仍会重试完成。
+默认 `dry_run: true`、`idle_pause_enabled: false`、`pool_enabled: false`，上线时需先全量升级 `oma-server`，再升级 `oma-brain-dsh`，最后按环境显式开启真实回收、主动 Pause 与热池。
+启用回收时，`dry_run: true` 只汇总新发现的空闲候选，设为 `false` 才会领取并删除。孤儿沙箱（`creating` 超龄，或父 Session、Work、CodeSession 已删除、归档、终止）和已进入 `stopping` 的目标不受 `dry_run` 或 `enabled: false` 阻塞。
+`e2b.sandbox_timeout` 默认值为 `30s`，`idle_timeout` 默认值为 `24h`；`environment_runner.brain_sandbox_prewarm` 保留为弃用兼容项（配置时打 Warn 日志并忽略）。
 修改 YAML 后重启生效，多实例应使用一致配置。新消息所需的重建沿用 Environment Runner。
 Worker 会把“是否允许新领取”作为显式条件传给事务；关闭或 dry-run 不再通过特殊时间值影响 SQL。
 
@@ -37,9 +47,15 @@ Worker 会把“是否允许新领取”作为显式条件传给事务；关闭�
 
 ```mermaid
 stateDiagram-v2
-    running --> stopping: idle 到期且事务领取成功
-    stopping --> stopping: 删除失败，River 重试
-    stopping --> stopped: DELETE 成功或 404
+    creating --> running: 准备完成并登记租约
+    creating --> stopping: 创建失败 / 超龄(>3m) / 会话移除
+    running --> paused: 工具空闲防抖结束(显式 Pause) 或 租约到期
+    paused --> running: 工具提交 / 端口访问按需唤醒
+    running --> stopped: 可池化会话清洗并归还热池(stop_reason=pool_returned)
+    running --> stopping: idle 到期 / Work 停止 / 会话终止归档删除
+    paused --> stopping: idle 到期 / Work 停止 / 会话终止归档删除
+    stopping --> stopping: Provider Kill 失败，River sweep 重试
+    stopping --> stopped: Provider Kill 成功或 404，结算 stopping_ms
 ```
 
 1. 扫描候选，仅作为提示，不授权删除。
@@ -238,27 +254,99 @@ Manager 首次领取登记 tool_call_ready_at，Runner 据此完成准备。沙�
 
 工具调用提交触发的按需准备由提交入口在进程内按 Code Session 合并，传给 Runner 的父 context 脱离单个 HTTP 请求的取消，但保留 Runner 的 150 秒准备上限、续租失败、owner 失效与 deadline 取消。上文“父上下文取消始终有效”中的父上下文在该入口指这次合并后的准备调用，而非某次提交请求；否则准备耗时超过 DSH 35 秒请求超时时，每次重试都会取消并清理上一次准备，沙箱永远无法就绪。回归 `TestEnsureSessionSandboxSurvivesCallerCancellation` 验证调用方取消后准备继续、重试加入同一次准备。
 
-## E2B Provider 句柄缓存与命令安全重试
+## 工具驱动租约、主动 Pause 与多租户热池复用
 
-- `E2BProvider` 缓存活跃 `*e2b.Sandbox` 句柄（TTL 取 `min(max(timeout-2s, timeout/2, 1s), 28s)`，通过互斥锁内单调递增 `uint64` in-flight token 与指针校验 `refresh` 防止驱逐后迟到 `Connect` 覆盖新连接并在 `evict` 后零内存残留），并通过 `singleflight` 合并并发 `POST /connect`；提供 `Pause` 与 `ResumeSandbox` 原语供后续生命周期与热池能力复用。
-- `RunCommand` 在最外层建立单一总超时预算并覆盖连接等待与执行；对非幂等命令启动（`RunCommand`/`StartBackgroundCommand`），仅对缓存旧句柄在首次 `Start` 尚未返回 PID 前发生的拨号类错误（`unacceptedStartError`）重连重试一次，一旦拿到 PID 后 `SendStdin`/`CloseStdin`/`Wait`/`Kill` 产生的任何错误绝不重放 `Start`。
+Brain 模式移除心跳续租与启动前预热。系统改为按工具调用按需唤醒沙箱，在工具结束后主动 Pause，并通过五元组租户热池在多个 Session 间复用底层沙箱。
 
-## 冷启并行准备、rclone RC 刷盘与 NATS 推送唤醒
-
-- Brain 模式下提前预构建 `rclone-filestore` 配置、通过 `FindCredentialForSandboxIssue` 预签发 `SandboxIngressToken`（内部签发允许 `creating` 在绑定 `provider_sandbox_id` 前预签发，外部回调鉴权仍要求 `provider_sandbox_id IS NOT NULL`）构建 `managerLaunch` 并预先订阅 NATS `oma.sbx.<sandbox_uuid>.ready` 完成 `Flush`；无额外包安装需求时通过 `run.parallel` 并行执行 `packages`、`manager_install`/`manager_start`（文件 payload 经 `exec 3<` 启动，无 Git 仓库时注入 `SKIP_GIT_CONFIG=true`）与 `filestore`。
-- `startRcloneFilestore` 创建 `0700` 的 `/tmp/rclone-mounts` 目录、设置 `RCLONE_CACHE_DIR='/tmp/rclone-mounts/cache'` 与 `RCLONE_VFS_WRITE_BACK=200ms`，以 `--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth` 启动本地 RC，通过单次 `rcloneWaitAndCleanupCommand` 就地等待并清理配置；启动 `environment-manager` 时导出 `RCLONE_RC_SOCKET=/tmp/rclone-mounts/rc.sock`。
-- `POST /v1/code/sandbox/tool-calls/claims` 改为纯只读 `AuthenticateClaim` 鉴权（零写锁零 WAL，放行 `creating`/`running`/`paused`，遇 `paused` 立即回 `200 {"calls":[]}`），在 `creating` 状态完成 NATS 订阅与 `Flush` 后经 `NotifySandboxToolCallReady` 推送唤醒 Runner 并以 100ms 延迟异步 `TouchSandboxToolCallReady` 兜底（无 NATS 时同步落库），同时跳过首轮注定空的 claim 事务（200ms 兜底防微小窗口竞态）。
-
-## 工具驱动租约、主动 Pause、毫秒归因与端口保护
+### 1. 工具驱动租约与主动休眠
 
 - `POST /v1/code/sessions/{id}/worker/heartbeat` 对 `worker_transport=claim` 的 Brain 会话跳过 `SetTimeout`，模型思考与生成期间不再续租沙箱。
-- 工具提交前调用 `EnsureSessionSandbox`（在调用方上下文取消后通过 5 秒宽限 + `scheduleSandboxQuiesceIfIdle` 防止孤儿沙箱）；`SubmitSandboxToolCall` 写入或命中幂等非终态调用后统一通过 `ensureSandboxForPendingToolCall` 复核沙箱仍为 `running`，若两阶段间隙被并发暂停则立即补调 `EnsureSessionSandbox`，补唤醒失败返回可重试 503。首次激活发布事件失败仅撤销待激活 `code_sessions`（`RevokePendingManagedAgentCodeSession`），不停止可重排 `environment_work`。
-- `MarkRunningAtomic` 显式按 `sessions -> environment_work -> environment_sandboxes` 锁序 `FOR NO KEY UPDATE` 互斥归档/删除；会话删除/归档先锁 `sessions` → `code_sessions` 再更新 `environment_work`/`environment_sandboxes`，彻底避免 AB-BA 死锁。
-- 迁移 `00183_sandbox_lifecycle_attribution.sql`、`00184_sandbox_lifecycle_backfill_and_validate.sql`、`00185_sandbox_lifecycle_indexes.sql` 与独立幂等迁移 `00186_sandbox_port_protection.sql` 在 `environment_sandboxes` 扩展 `paused` 状态、`phase_state`、`phase_started_at`、`lease_expires_at`、`pause_pending_until` 与 `port_protected_until`，并由 `internal/db/sandbox_attribution.go` 的 `computePhaseDelta` 统一结算上一阶段毫秒增量上报 OTel 计数器 `oma.sandbox.lifetime.ms`。
-- 工具终态与 Brain Worker 上报 `worker_status = 'idle'` 后异步执行 `QuiesceSessionSandbox`：
-  - `TryPauseSandboxIfIdle` 先锁 `code_sessions`（`FOR NO KEY UPDATE`）再在单条原子 SQL 内复核活跃工具数与 `port_protected_until`，将状态改为 `paused` 并设置 `pause_pending_until`，随后广播 `oma.sbx.<sandbox_uuid>.paused` 中断长轮询并在事务外执行 `Provider.Pause`（500ms/1500ms 重试，25 秒超时）。
-  - 暂停失败时区分明确 404（`ErrSandboxNotFound`）与临时故障：临时故障记录告警并清除本次 `pause_pending_until`，保持原会话独占 `paused` 由后续 `RenewLease` 重连探活无损恢复；明确 404 时由 `BeginSandboxDestruction` 行锁校验后原子推进 `stopping / pause_failed` 并调用 `Kill` 完成销毁。
-- Runner、工具入口、会话恢复与 `portgateway` 共用 `sandboxruntime.RenewLease`：暂停期间等待 `pause_pending_until` 结束再重连唤醒。`portgateway` 在放行 HTTP/WebSocket 代理前，若初始状态为 `creating` 先在 `WakeTimeout` 内轮询核对同一 `CodeSessionUUID`/`SandboxUUID`/`ProviderSandboxID` 等待就绪（目标更换返 409、超时返 503），并在无新鲜端口保护或观测到 `paused` 时同步完成 `renewPortServingLease` 使独立列 `port_protected_until` 落库后才放行连接。
-- `SandboxLifecycle` 每分钟 sweep 先执行 `enqueueReclaims`，仅在 `!dry_run && idle_pause_enabled` 时执行 `ReconcileExpiredRunningSandboxes` 将过期且无活跃工具/受保护端口的 `running` 沙箱按 `lease_expires_at` 精确拆分后推进至 `paused`（滚动升级默认关闭绝不写 `paused`）。
+- 工具提交前调用 `EnsureSessionSandbox`（在调用方上下文取消后通过 5 秒宽限 + `scheduleSandboxQuiesceIfIdle` 防止孤儿沙箱）；`SubmitSandboxToolCall` 写入或命中幂等非终态调用后统一通过 `ensureSandboxForPendingToolCall` 复核沙箱仍为 `running`，若两阶段间隙被并发暂停或归池则立即补调 `EnsureSessionSandbox`，补唤醒失败返回可重试 503（而非吞错返回 202），防止 `pending` 工具滞留。首次激活发布事件失败仅撤销待激活 `code_sessions`（`RevokePendingManagedAgentCodeSession`），不停止可重排的 `environment_work`。`createEnvironmentSandboxWithResult` 在 Brain 模式下先于获取物理容器预构建 `rclone-filestore` 配置、签发 `SandboxIngressToken`（内部签发查询 `FindCredentialForSandboxIssue` 允许 `creating` 阶段在绑定 `provider_sandbox_id` 前预签发 JWT，而外部回调鉴权 `ValidateCodeSessionSandbox` / `AuthenticateSandboxClaim` 仍严格要求 `provider_sandbox_id IS NOT NULL` 且状态为 `creating`/`running`/`paused`）构建 `managerLaunch` 并预先订阅 NATS `oma.sbx.<sandbox_uuid>.ready` 通道完成 `Flush`；池领取路径 `AcquirePooledSandbox` 通过单语句原子 CTE `SandboxPoolMapper.AcquireIdle` 一步完成 `idle_paused` 领取、绑定与 `clock_timestamp()` 重置 `preparing` 计时，随后同步执行 `SetTimeout` 完成探活、唤醒与 handle 缓存预热（`E2BProvider.connects` 通过 `singleflight` 合并并发 `POST /connect`，通过有界 in-flight token 防止迟到 `Connect` 覆盖已驱逐句柄并在 `evict` 时立即释放键位）。
+- 在 `manager_start` 阶段对无 Git 仓库资源的 Brain 会话注入 `SKIP_GIT_CONFIG=true`，使用预构建的 `managerLaunch` 与预订阅 `readySub`，通过 `WriteFile` 写入 `/tmp/oma-em-<code_session_id>.json` 并以 `chmod 0600 && exec 3<payload && rm -f payload && exec environment-manager ... <&3 3<&-` 单次 `StartBackgroundCommand` 启动后等待推送唤醒：`POST /v1/code/sandbox/tool-calls/claims` 统一通过纯只读 `AuthenticateClaim` 鉴权（零写锁零 WAL，放行 `creating`/`running`/`paused`，遇 `paused` 立即回 `200 {"calls":[]}`），在 `creating` 状态下先完成 NATS 订阅与 `Flush` 后再调用 `NotifySandboxToolCallReady` 经 NATS 推送唤醒 Runner 并以 100ms 延迟异步 `TouchSandboxToolCallReady` 兜底（无 NATS 时同步落库），并跳过首轮注定空的 `ClaimSandboxToolCalls` 事务（200ms 兜底防微小窗口竞态）。`run.parallel` 完成后通过单语句原子 CTE `MarkRunningAtomic`（显式按 `sessions -> environment_work -> environment_sandboxes` 锁序 `FOR NO KEY UPDATE` 互斥归档/删除，会话删除/归档同样先锁 `sessions` → `code_sessions` 再更新 `environment_work`/`environment_sandboxes`，彻底避免 AB-BA 死锁）一步从 `preparing` 切入 `tool_executing`，直接返回就绪沙箱与租约起点。
+- Runner 命中可恢复实例时通过 `sandboxruntime.RenewLease` 续租，Handler 侧 `renewStaleSandboxTimeout` 优先检查持久化在 PostgreSQL 中的 `lease_expires_at`（剩余租期大于 `2/3 * sandbox_timeout` 即视为新鲜，`paused` 态必须实际唤醒）再回退本地节流缓存，消除多副本跨 Pod 冗余 `SetTimeout`；`extendSandboxForToolCall` 校验 `SandboxUUID` 并在 `!renewed` 分支强制 `RequireRunningLease`。端口服务续租通过独立列 `port_protected_until`（只增不减，直至终态清空）保护存活端口与 WebSocket，工具续租切写 `phase_state = 'tool_executing'` 绝不清除端口保护。工具终态到达以及 Brain Worker 上报 `worker_status = 'idle'` 后均通过 `scheduleSandboxQuiesceIfIdle` 异步执行 `QuiesceSessionSandbox`，由 `EnvironmentSandboxMapper.TransitionIdleSandboxAtomic` 在单条原子 SQL 内复查 `port_protected_until`、活跃工具数与会话空闲状态。
+- 迁移 `00185_sandbox_lifecycle_indexes.sql` 覆盖沙箱实时状态、活跃工具调用检查与热池调度部分索引，避免大表全表扫描。
+- 工具终态与会话空闲到达后执行 `QuiesceSessionSandbox`，按 `pool_entry_uuid` 查询沙箱五元组并区分**保留现场的原地暂停**与**可丢弃本地目录的破坏性归池/驱逐**：
+  - **高并发/多会话热归池（仅限非活跃回合）**：当本地 `poolLimiter.hasWaiters` 命中本 Pod 等待者，或 `CountPendingCreatingSandboxesForKey` 检测到同组织、工作区、环境、模板存在待创建沙箱或同环境存在超过 1 个活跃会话时，尝试调用 `ReleaseSandboxToPool`：
+    1. 暂停和归池在同一事务中先用 `LockIdleCodeSession` 获取 CodeSession 的 `FOR NO KEY UPDATE` 锁，与提交工具的 `FOR SHARE` 互斥。随后独立执行 `TransitionIdleSandboxAtomic`，通过 READ COMMITTED 的新快照检查等待期间提交的工具调用，锁住沙箱并复查状态、活跃工具与 `port_protected_until`。破坏性归池和满池驱逐额外启用 `RequireSessionIdle`，要求 Session 不在 `running`/`rescheduling` 且活跃 CodeSession `worker_status = 'idle'`（避免在同回合两次工具调用间隙删除 `/workspace` 或 `/tmp/tool-outputs`），活跃回合中自动降级为原地暂停并在 `worker_status = 'idle'` 上报时立即归池并唤醒等待者。归池还要求当前租约仍属于该沙箱，成功后切入 `stopping` 并标记 `pool_returning`。
+    2. 必要时补发 `SetTimeout` 唤醒/续租后运行内嵌清洗脚本 `internal/environments/scripts/pool_sanitize.sh`（`set -eu`，按 `/proc/$pid/exe` 终止 `environment-manager` 与杂散用户进程并无条件复核零杂散进程，再启动 `/run/oma-pool-baseline.sha256` 基线比对（缺失即 fail-closed 销毁），对可写 FUSE 挂载执行 `sync -f` 后同步 `umount`/`fusermount3 -u`/`fusermount -u` 并校验零残留，给 `rclone-filestore` 留出约 10s 优雅退出等待且禁止静默 `SIGKILL` 视为成功，再卸载 `/mnt/memory` 并清理 `/home/user`、`/tmp`、`/var/tmp`、`/dev/shm`、`/workspace`、`/root`、`/mnt/*`、`/run/ccr`；任一步失败即销毁容器）；
+    3. 在单个数据库事务内原子执行 `RetractAndReleaseSandboxToPool`（推进至 `stopped`/`pool_returned` 并将池条目放回 `idle_paused`；当存在等待者时跳过即时超量裁剪，无等待者时按 `pool_max_idle_per_env` 裁剪最旧空闲项）；
+    4. 事务提交后通知本地等待者并广播 `oma.pool.returned`，再销毁超量条目。
+  - **单会话原地暂停**。无归池需求或处于活跃回合时，`TryPauseSandboxIfIdle` 将状态改为 `paused`，记录本次 `phase_started_at`，并设置迁移 `00183` 新增的 `pause_pending_until`。Runner 广播 `oma.sbx.<sandbox_uuid>.paused` 中断长轮询，在事务外执行 Pause，失败后间隔 500ms、1500ms 重试，404 直接进入失败处理。整个操作限时 25 秒，暂停标记 30 秒后自动过期，防止 Runner 退出后一直阻塞唤醒。
+    - 暂停完成时只清除本次暂停的标记。期间禁止归池、淘汰和提交运行租约。Runner、工具入口、会话恢复和端口访问共用 `sandboxruntime.RenewLease`。正常续租在行锁内确认仍为 `running`。若遇并发暂停，则重读状态，暂停期间每 50ms 复查，支持调用方取消。已暂停的 E2B 实例强制重新连接，只有暂停时间匹配才允许从 `paused` 恢复。每次请求最多尝试三次续租。唤醒失败时向调用方返回错误，保持暂停且不缓存新租约。
+    - 暂停失败时，区分明确 404（`ErrSandboxNotFound`）与临时故障（503/超时/网络瞬断）：对临时故障仅记录告警并清除本次 `pause_pending_until`，保持原会话独占 `paused`（绝不归池或销毁），由后续工具或端口访问经 `RenewLease` 重连探活无损恢复；仅当确认为 `ErrSandboxNotFound` 时，`BeginSandboxDestruction` 行锁校验当前沙箱仍处于本次 `paused`（`state='paused'`、`phase_started_at` 及 `pool_entry_uuid` 匹配），失去认领条件（如已被 `RenewLease` 恢复为 `running`、进入新暂停或失去租约）时跳过 Kill，认领成功时在同一事务内写入 `stopping / pause_failed`（同时清除 `pause_pending_until`）并将关联池条目改为 `draining`（即使并发写入了新 `pending` 工具也不放行已失败的暂停容器），提交后调用 Kill，成功后写入 `stopped` 和 `destroyed`，失败交由 River 重试。非池化实例只更新沙箱。暂停淘汰和清洗失败也使用此销毁流程，且淘汰时的 Kill 失败仅记录告警并释放重试，不向上游新请求冒泡。
+  - 若原会话在旧沙箱处于 `pool_returning`、`pool_evicted`、`pause_failed` 或 `pool_sanitize_failed` 结算窗口内收到新一轮工具调用，`ensureSessionSandbox` 在 `waitForProvisionedSandbox` 中等待结算完成（100ms 步长，最长 `max(2*RequestTimeout, 70s)`，覆盖清洗预算）后自动重试分配新沙箱。
+- 无额外包安装需求的 Managed Agent 启动路径使用 `runnerRun.parallel` 并行执行准备阶段：冷启并行执行 `packages`、`manager_install`（完成后并行 `writePoolBaselineCommand` 与 `manager_start`）与 `filestore`；热池复用（`reusedFromPool == true`）跳过 `packages`、`manager_install`、`outputs_alias` 与冗余状态更新，仅并行 `manager_start` 与 `filestore`。`startRcloneFilestore` 创建 `0700` 的 `/tmp/rclone-mounts` 目录、设置 `RCLONE_CACHE_DIR='/tmp/rclone-mounts/cache'` 与 `RCLONE_VFS_WRITE_BACK=200ms`（避免内置 `Write` 工具 `.tmp -> close -> rename` 原子写与 `0s` 抢跑上传竞态）并以 `--rc --rc-addr unix:///tmp/rclone-mounts/rc.sock --rc-no-auth` 启动本地 RC，通过单次 `rcloneWaitAndCleanupCommand`（55ms 初等 + 5ms/10ms 退避）就地删配置后方切入 `running`；Brain 模式下启动 `environment-manager` 时导出 `RCLONE_RC_SOCKET=/tmp/rclone-mounts/rc.sock`，由 `environment-manager` 在可能写入可写 FUSE 挂载目录（`/mnt/session/outputs`、`/mnt/user-data/outputs`、`/mnt/memory`）或黑盒 `bash` 工具结束、上报 `PUT /tool_calls/{id}/result` 之前通过本地 UDS 主动触发非 `.tmp.` 队列项立即上传并等待写回清零（跳过只读与非挂盘写入工具），确保工具终态触发原地 Pause 或热池归还时后端数据 100% 落盘。
+- `E2BProvider` 缓存活跃 `*e2b.Sandbox` 句柄（TTL 取 `min(max(timeout-2s, timeout/2, 1s), 28s)`，通过有界 `inflight` token 集合与指针校验 `refresh` 防止驱逐后迟到 `Connect` 污染且 `evict` 后零内存残留），通过 `singleflight` 合并并发 `POST /connect`。`RunCommand` 在最外层建立单一总超时预算并覆盖连接等待与执行；对非幂等命令启动（`RunCommand`/`StartBackgroundCommand`），仅对缓存旧句柄在首次 `Start` 尚未返回 PID 前发生的拨号类错误（`unacceptedStartError`）重连重试一次，一旦拿到 PID 后 `SendStdin`/`CloseStdin`/`Wait`/`Kill` 产生的任何错误绝不重放 `Start`。
 
-回归与不变量测试位于 `tests/sandbox_lifecycle_invariants_test.go`。
+### 2. 五元组多租户热池与简洁并发调度
+
+迁移 `00187_sandbox_pool.sql`（幂等兼容已部署过渡版本的环境）新增 `environment_sandbox_pool` 表与 `environment_sandboxes.{pool_entry_uuid, pool_create_hash}`，按五元组隔离复用边界：
+
+`(organization_uuid, workspace_uuid, environment_uuid, template, network_policy_hash)`
+
+- `network_policy_hash` 对解析后的 `AllowInternetAccess`、排序去重后的 `AllowOut`/`DenyOut`、排序后的 `config.environment` 环境变量以及自定义包清单（`buildPackageManifest`）计算 SHA-256，确保网络策略、环境变量或依赖包不同的环境不共享实例，且池化容器冷启时不注入单会话 `ANTHROPIC_WORK_ID`。归池清洗先终止 `environment-manager` 与杂散进程并无条件复核零杂散进程，再启动 `/run/oma-pool-baseline.sha256` 基线比对（缺失即 fail-closed 销毁），顺序卸载全部 `fuse.rclone*` 并给 `rclone-filestore` 留出约 10s 优雅退出等待（超时 fail-closed 不静默 `SIGKILL`），最后卸载 `/mnt/memory` 只读 bind mount 并清理 `/mnt/memory`、`/mnt/session`、`/mnt/user-data`、`/mnt/transcripts`、`/run/ccr`、`/root/.claude/skills`、`/workspace` 与 `/root` 残留（`rclone-filestore` 显式使用 `RCLONE_CACHE_DIR=/tmp/rclone-mounts/cache`，复用时重建 `/mnt/session/outputs` 软链）。
+- 每个 Runner 对同一五元组只让一个排队请求查询数据库。优先用 `AcquirePooledSandbox` 和 `FOR UPDATE SKIP LOCKED` 领取空闲实例。领取或预留成功就交给下一位，探活和创建可以并行。归还、完成创建或可淘汰时唤醒本地等待者，并通过 Core NATS 广播 `oma.pool.returned`。消息只携带池键，接收方只唤醒同键的本地等待者，仍由数据库裁定名额和归属。未配置 NATS 或通知丢失时，保留带抖动的 250ms 至 1500ms 退避重试。
+- 迁移 `00183_sandbox_lifecycle_attribution.sql` 增加可空的 `environment_sandboxes.pause_pending_until`，`00187_sandbox_pool.sql` 增加 `pool_entry_uuid` 与 `pool_create_hash`（全部采用 `IF NOT EXISTS` 幂等写法以兼容曾部署过历史过渡版本的环境）。所有副本升级后，冷启按同一五元组共享名额。预留和登记分别使用环境级 PostgreSQL 事务咨询锁，持锁期间不调用 Provider。锁获取后用新语句统计空闲、有效租约（含私有暂停和归池中实例）和未完成预约。总数上限为 `pool_max_active_per_env`，配置 0 时取 `max(pool_max_idle_per_env * 5, 10)`。预约上限为 `pool_max_concurrent_creates`，默认 2。不同模板或网络策略独立计数，排空和待销毁实例不计入调度容量。
+- 预约记录在待创建沙箱上，复用 `00185` 的待创建索引。登记时校验归属、状态、策略和时间，在同一事务内清空预约并绑定池条目。创建失败离开 `creating` 后立即释放名额。异常中断遗留的预约 3 分钟后不再占用容量，登记失败先核对是否已成功绑定再销毁迟到的实例；若即时销毁失败则通过 `RecordOrphanDrainingPoolSandbox`（`ON CONFLICT DO NOTHING`）落盘 `draining` 交由 sweep 兜底清理。
+- 满池且无空闲项时，按暂停时间从早到晚检查私有暂停的租约。仅当原租约仍匹配、仍处于 `paused`、Session 已空闲（不在活跃或等待交互回合）且没有活跃工具或受保护端口（`port_protected_until`）时才允许排空。跳过正在暂停的实例。淘汰时销毁原实例，等待者重新竞争名额。原会话并发续租时若发现租约已进入停止流程，转入重新分配。
+- 本地调度基准使用 `go test -tags=integration ./internal/environments -run '^$' -bench '^BenchmarkSandboxPoolScheduling$' -benchtime=1x -count=3`。指定隔离开发库的 `TEST_RUNTIME_DATABASE_URL`。两个 Runner 共享 PostgreSQL，4 个环境各 5 个名额、并发冷启上限 2，模拟创建和持有各 10ms。调度延迟从请求放行计至标记 running，整批耗时包含归池。基准断言每环境创建数不超过 5，检查并发重复租用、累计租约和最终状态，报告 P50、P95、P99 和创建数，不包含真实模型、E2B、文件挂载或跨进程通知。
+- 高并发数据库查询热路径优化：`00174` 使用 `plpgsql STABLE` 计划缓存与短路优化 `oma_session_activity_metrics`；`00183` 对 `state` 与 `phase_state` 均采用命名 `NOT VALID` 约束与幂等 DDL 降低锁表窗口，`00184` 在无事务模式下仅回填 `state IN ('running', 'stopping')` 活跃行并分别 `VALIDATE CONSTRAINT`；并发索引迁移 `00185` 使用 `-- +goose NO TRANSACTION` 与 `DROP INDEX CONCURRENTLY IF EXISTS` + `CREATE INDEX CONCURRENTLY`（不使用 `IF NOT EXISTS`），先建 `live_state_v2_idx` 再删 `_v1_idx`；非统计读路径使用 `GetSessionCore` 跳过活动投影；`EnvironmentKeyMapper.FindAndTouchByHash` 对 `last_used_at` 做 60s 节流（`UPDATE` 目标行复核时间窗）消除并发排他锁争用；`GET /worker/internal-events` 在游标已追平时零扫描短路；`workerevents.JetStreamBroker` 使用受限并行 2-lane 订阅（`ensureSem = 8`）与 `InactiveThreshold: 5m` 自动回收，默认保持文件存储新建并对明确的 `storage` 冲突严格校验核心消费配置后兼容复用；`GET /worker/events/stream` 在订阅 broker 前先校验数据库 `worker_epoch`；默认 `pgxpool.MaxConns` 保持 10（支持 URL 与 libpq keyword-value DSN 中的 `pool_max_conns` 覆盖按压测与环境调优），并在 `ClaimBrainWorker` 的单次 DB 认领段用信号量（上限 4，遵守 `block_ms` 截止时间）防止长轮询唤醒惊群耗尽连接池。
+- `SandboxLifecycle` 启动配置校验要求：开启 `sandbox_lifecycle.pool_enabled: true` 时必须同时满足 `enabled: true`、`dry_run: false` 与 `idle_pause_enabled: true`，避免半开启状态导致池容量耗尽且无人归池或回收。每分钟 sweep 先执行 `enqueueReclaims`（保障普通回收任务不被外部 Kill 阻塞），再在独立 45 秒总预算与单次 10 秒 Kill 超时内执行 `reclaimPooledSandboxes`：仅在 `!dry_run && (idle_pause_enabled || pool_enabled)` 时执行 `ReconcileExpiredRunningSandboxes`（确保滚动升级混部期间默认不写 `paused`），仅在 `!dry_run && pool_idle_ttl > 0` 时淘汰超时 `idle_paused` 条目，而孤儿 `leased` 与 `draining` 池条目的销毁清理不受 `dry_run` 阻塞；单条 Kill 失败记录告警并通过 `TouchDrainingPoolSandbox` 退避至队尾防止头部中毒。
+
+```mermaid
+sequenceDiagram
+    participant Tool as Tool Call Submit/Result
+    participant Runner as Environment Runner
+    participant Pool as PG Sandbox Pool (5-tuple)
+    participant E2B as E2B Provider (Handle Cache)
+    Tool->>Runner: EnsureSessionSandbox
+    alt 同 Session 原地 paused 命中
+        Runner->>E2B: 等待暂停完成后重新连接
+        Runner->>Pool: 校验本次暂停并提交运行租约
+    else 新 Session 或热池领用
+        Runner->>Pool: poolLimiter -> AcquirePooledSandbox (SKIP LOCKED)
+        alt 热池命中
+            Pool-->>Runner: idle_paused provider_sandbox_id
+            Runner->>E2B: SetTimeout 探活唤醒 + 并行 manager_start & filestore
+        else 有冷启名额
+            Runner->>Pool: TryReservePoolCreate
+            Runner->>E2B: Create
+            Runner->>Pool: RegisterLeasedPoolSandbox
+        else 满池
+            Runner->>Pool: 复查私有暂停租约，符合条件则排空，否则等待
+        end
+    end
+    Tool->>E2B: 执行工具 (按租约新鲜度节流续租)
+    Tool->>Runner: 最后工具终态 -> QuiesceSessionSandbox
+    alt 存在本地/跨 Pod 等待者或同环境多活跃会话
+        Runner->>Pool: BeginSandboxPoolReturn -> 严格清洗 -> RetractAndReleaseSandboxToPool
+        Runner-->>Runner: 本地唤醒并广播 oma.pool.returned
+    else 单会话空闲
+        Runner->>Pool: TryPauseSandboxIfIdle (原子复查活跃工具==0)
+        Runner->>E2B: 广播 paused + 原地 Pause(provider_sandbox_id)
+        alt 暂停成功
+            Runner->>Pool: 清除本次暂停标记
+        else 暂停失败且仍符合销毁条件
+            Runner->>Pool: 原子认领 stopping + draining
+            Runner->>E2B: Kill，失败交由回收任务重试
+        end
+    end
+```
+
+### 3. 逐毫秒存活时间归因（OTel 指标）
+
+`00183_sandbox_lifecycle_attribution.sql`、`00186_sandbox_port_protection.sql`（独立幂等迁移，兼容已应用第一版 `00183`~`00185` 的数据库）与 `00187_sandbox_pool.sql` 在 `environment_sandboxes` 仅扩展运行时必需列：`phase_state`、`phase_started_at`、`lease_expires_at`、`port_protected_until`、`pool_entry_uuid`、`pool_create_hash`、`pause_pending_until`（不在数据库持久化无人读取的累计毫秒列）。
+
+- `preparing` 从热池领取、冷启预约或非池化 Create 前开始计时。准备输入和等待容量的时间不计入实例利用率。创建前排队失败且未获得实例时，结算为零。请求端耗时仍由 `EnsureSessionSandbox` 从入口开始统计。
+- 所有状态迁移原子 SQL（`TransitionSandboxPhase`、`MarkEnvironmentSandboxRunningWithPhase`、`UpdateEnvironmentSandboxState`、`BeginRemovalStop`、`BeginCodeSessionTerminationStop`、`BeginSandboxReclamation`、`CompleteSandboxReclamation`、`BeginSandboxPoolReturn`、`TryPauseSandboxIfIdle`、`RetractAndReleaseSandboxToPool`、`ReconcileExpiredRunningSandboxes` 与 `ScheduleRecoveryForCodeSession`）只返回切换前的阶段快照 `(prev_state, prev_phase_state, prev_phase_started_at, prev_lease_expires_at, db_now)`，由 `internal/db/sandbox_attribution.go` 中唯一的纯函数 `computePhaseDelta` 统一结算上一阶段毫秒增量（对终态 `stopped`/`failed` 返回零增量，单调钳位时钟，并在运行态跨越 `lease_expires_at` 时自动切分运行态与 `paused`）。
+- 组装层通过 `DB.SetSandboxPhaseObserver` 绑定 `environments.RecordSandboxAttributionDelta`，每次事务提交产生的 `SandboxPhaseDelta` 自动上报 OTel 计数器 `oma.sandbox.lifetime.ms`（按 `oma.sandbox.phase` 分维），用于观测系统沙箱有效利用率。
+
+### 4. 孤儿沙箱与过度续租不变量
+
+- `MarkRunningAtomic` 只接受 `creating`。回收认领后，`UpdateState` 禁止从 `stopping` 回到可用态，终态不可重开。已归档或删除的云会话仍能写入 `stopped` 或 `failed` 并保留移除原因。归因结算使用与 `stopped_at` 一致的时间，避免计入写库等待。
+- `handler.go` 的 `killSandboxForWork` 及 `runner.go` 的 `failCreatedSandbox`、`stopCreatedSandbox` 先持久化 `stopping`、`stop_reason` 与池 `draining`，仅在 `Provider.Kill` 成功或返回 404 后写入终态，失败由 River sweep 重试。
+- `SandboxLifecycleMapper.ListCandidates` 扫描所有 `state='stopping'`（排除 3 分钟内正常 `pool_returning`）、超龄 `creating`（超过 3 分钟）以及父 Session、Work、CodeSession 已停、删、终止的 `running` 或 `paused` 孤儿；孤儿与 `stopping` 重试不受 `dry_run` 阻塞，`BeginSandboxReclamation` 锁行后结合实时数据库状态决定按孤儿或空闲路径认领。`TerminateManagedAgentCodeSession` 在同一事务中调用 `BeginCodeSessionTerminationStop`，而首次激活失败仅调用 `RevokePendingManagedAgentCodeSession` 撤销凭据，不停止可重排 Work。
+- `SandboxLifecycle.reclaimPooledSandboxes` 在 `enqueueReclaims` 之后于独立 45 秒总预算与单次 10 秒 Kill 超时内执行：始终清理 `draining` 与 30 秒以上僵尸 `leased` 池条目（不受 `dry_run` 阻塞），在 `!dry_run` 下淘汰超时 `idle_paused` 条目，且仅在 `!dry_run && (idle_pause_enabled || pool_enabled)` 时将租约过期超 5 秒、无活跃工具且无活跃 `port_protected_until` 的 `running` 沙箱按 `lease_expires_at` 精确拆分后推进至 `paused`（`ReconcileExpiredRunningSandboxes`）；同时 `ensureSessionSandbox` 在调用方上下文取消后等待进行中的准备完成并在 5 秒宽限后触发 `scheduleSandboxQuiesceIfIdle`，防止 0 工具调用的沙箱长期滞留。
+- `portgateway` 允许按需唤醒 `paused` 沙箱，且在放行代理或 WebSocket 101 握手前，若初始解析为 `creating`，先在 `WakeTimeout` 内轮询重查并严格核对同一 `CodeSessionUUID`、`SandboxUUID` 与 `ProviderSandboxID` 等待其转为 `running`/`paused`（目标更换或终态返 409、超时返 503，绝不以 `creating` 态裸放行）；当当前尚无新鲜端口保护或观测到 `paused` 时，通过 `ensurePortProtected`（按 `provider_sandbox_id` 用 `singleflight` 合并）同步校验 `FindSessionPortTarget` 并完成 `renewPortServingLease` 使 `port_protected_until` 在数据库可见后才放行连接并把刷新后的运行态交给长连接周期保活（异步 `renewIfDue`），拒绝续租或唤醒已进入 `stopping`、`stopped`、`failed` 或已移除的沙箱，成功后续记 `port_serving` 归因并延长独立的 `port_protected_until`。
+
+回归与隔离不变量测试位于 `tests/sandbox_lifecycle_invariants_test.go`。

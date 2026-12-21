@@ -168,7 +168,7 @@
             AND work.workspace_uuid = sandbox.workspace_uuid
             WHERE sandbox.uuid = #{sandboxUUID}
             AND sandbox.workspace_uuid = w.uuid
-            AND sandbox.state IN ('creating', 'running')
+            AND (sandbox.state IN ('creating', 'running') OR (sandbox.state = 'stopping' AND sandbox.stop_reason = 'pool_returning'))
             AND work.session_uuid = s.uuid
             )
         </if>

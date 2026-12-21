@@ -130,6 +130,7 @@ type EnvironmentSandbox struct {
 	PhaseStartedAt        time.Time
 	PausePending          bool
 	LeaseExpiresAt        *time.Time
+	PoolEntryUUID         *string
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
 	StoppedAt             *time.Time
@@ -519,6 +520,11 @@ func (d *DB) GetPendingEnvironmentSandboxForWork(ctx context.Context, work Envir
 	return row.sandbox(), found, err
 }
 
+func (d *DB) ClearEnvironmentSandboxPoolBinding(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error) {
+	rows, err := NewEnvironmentSandboxMapper(d.mapperDB).ClearPoolBinding(ctx, organizationUUID, workspaceUUID, sandboxUUID)
+	return rows > 0, err
+}
+
 func (d *DB) UpdateEnvironmentSandboxState(ctx context.Context, workspaceUUID string, externalID, state string, providerSandboxID *string, lastError *string, stoppedAt *time.Time) error {
 	_, err := d.updateEnvironmentSandboxStateWithReason(ctx, workspaceUUID, externalID, state, nil, providerSandboxID, lastError, stoppedAt)
 	return err
@@ -699,7 +705,7 @@ func environmentSandboxWriteParamsFrom(sandbox EnvironmentSandbox) environmentSa
 		WorkExternalID: sandbox.WorkExternalID, Provider: sandbox.Provider, Template: sandbox.Template,
 		ProviderSandboxID: sandbox.ProviderSandboxID, State: sandbox.State,
 		Metadata: agentJSONArg(sandbox.Metadata), LastError: sandbox.LastError,
-		CreatedAt: sandbox.CreatedAt,
+		PoolEntryUUID: sandbox.PoolEntryUUID, CreatedAt: sandbox.CreatedAt,
 	}
 }
 
@@ -768,8 +774,8 @@ func (r environmentSandboxMapperRow) sandbox() EnvironmentSandbox {
 		ProviderSandboxID: r.ProviderSandboxID, State: r.State, StopReason: r.StopReason,
 		Metadata: bytes.Clone(r.Metadata), LastError: r.LastError,
 		PhaseState: r.PhaseState, PhaseStartedAt: r.PhaseStartedAt, PausePending: r.PausePending,
-		LeaseExpiresAt: r.LeaseExpiresAt,
-		CreatedAt:      r.CreatedAt, UpdatedAt: r.UpdatedAt, StoppedAt: r.StoppedAt,
+		LeaseExpiresAt: r.LeaseExpiresAt, PoolEntryUUID: r.PoolEntryUUID,
+		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, StoppedAt: r.StoppedAt,
 	}
 }
 

@@ -75,7 +75,7 @@ func (d *DB) BeginSandboxReclamation(ctx context.Context, target SandboxReclaimT
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewSandboxLifecycleMapper(executor)
 		preview, found, err := mapper.FindTarget(ctx, target.scope())
-		if err != nil || !found {
+		if err != nil || !found || isActivePoolReturning(preview, creatingCutoff) {
 			return err
 		}
 		var current sandboxLifecycleRow
@@ -86,11 +86,15 @@ func (d *DB) BeginSandboxReclamation(ctx context.Context, target SandboxReclaimT
 			lockedForIdle = true
 			current, found, err = lockReclaimTargetTx(ctx, executor, target)
 		}
-		if err != nil || !found {
+		if err != nil || !found || isActivePoolReturning(current, creatingCutoff) {
 			return err
 		}
 		if current.State == "stopping" {
-			target, claimed = current.reclaimTarget(), true
+			ok, txDelta, err := claimStoppingSandboxTx(ctx, executor, current)
+			if err != nil || !ok {
+				return err
+			}
+			delta, target, claimed = txDelta, current.reclaimTarget(), true
 			return nil
 		}
 		stopReason := ""
@@ -108,6 +112,13 @@ func (d *DB) BeginSandboxReclamation(ctx context.Context, target SandboxReclaimT
 			}
 			stopReason = "idle_timeout"
 		}
+		ok, err := ensurePoolDrainingForSandboxTx(ctx, executor, current)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errSkipSandboxReclamation
+		}
 		nextPhase := SandboxPhaseStopping
 		if current.State == "paused" {
 			nextPhase = SandboxPhasePaused
@@ -122,52 +133,49 @@ func (d *DB) BeginSandboxReclamation(ctx context.Context, target SandboxReclaimT
 		target.Reclaiming = true
 		return nil
 	})
+	if errors.Is(err, errSkipSandboxReclamation) {
+		return target, false, nil
+	}
 	if err == nil && claimed {
 		d.notifySandboxPhaseDelta(ctx, delta)
 	}
 	return target, claimed, err
 }
 
-func (d *DB) BeginSandboxDestruction(ctx context.Context, sandbox EnvironmentSandbox, reason string) (bool, error) {
-	if sandbox.ProviderSandboxID == nil || *sandbox.ProviderSandboxID == "" || reason != "pause_failed" {
-		return false, ErrInvalidState
+func claimStoppingSandboxTx(ctx context.Context, executor yourbatis.Executor, current sandboxLifecycleRow) (bool, SandboxPhaseDelta, error) {
+	isStalePoolReturning := current.StopReason != nil && *current.StopReason == "pool_returning"
+	ok, err := ensurePoolDrainingForSandboxTx(ctx, executor, current)
+	if err != nil || !ok {
+		return false, SandboxPhaseDelta{}, err
 	}
-	var delta SandboxPhaseDelta
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		mapper := NewEnvironmentSandboxMapper(executor)
-		row, found, err := mapper.LockByUUID(ctx, sandbox.OrganizationUUID, sandbox.WorkspaceUUID, sandbox.UUID)
-		if err != nil {
-			return err
-		}
-		if !found || row.State != "paused" || !row.PhaseStartedAt.Equal(sandbox.PhaseStartedAt) {
-			return errSkipSandboxReclamation
-		}
-		delta, err = settleSandboxPhaseRowTx(ctx, mapper, row, row.DBNow, SandboxPhaseTransition{NextState: "stopping", StopReason: &reason})
-		return err
+	if !isStalePoolReturning {
+		return true, SandboxPhaseDelta{}, nil
+	}
+	reason := "pool_return_timeout"
+	delta, err := transitionSandboxPhaseTx(ctx, executor, SandboxPhaseTransition{
+		OrganizationUUID: current.OrganizationUUID, WorkspaceUUID: current.WorkspaceUUID,
+		SandboxUUID: current.SandboxUUID, NextState: "stopping", NextPhase: SandboxPhaseStopping, StopReason: &reason,
 	})
-	if errors.Is(err, errSkipSandboxReclamation) {
-		return false, nil
-	}
-	if err == nil {
-		d.notifySandboxPhaseDelta(ctx, delta)
-	}
-	return err == nil, err
+	return err == nil, delta, err
 }
 
-func (d *DB) CompleteSandboxDestruction(ctx context.Context, sandbox EnvironmentSandbox) error {
-	var delta SandboxPhaseDelta
-	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
-		var err error
-		delta, err = completeSandboxDestructionTx(ctx, executor, SandboxReclaimTarget{
-			OrganizationUUID: sandbox.OrganizationUUID, WorkspaceUUID: sandbox.WorkspaceUUID,
-			SandboxUUID: sandbox.UUID, ProviderSandboxID: *sandbox.ProviderSandboxID,
-		})
-		return err
-	})
-	if err == nil {
-		d.notifySandboxPhaseDelta(ctx, delta)
+func ensurePoolDrainingForSandboxTx(ctx context.Context, executor yourbatis.Executor, current sandboxLifecycleRow) (bool, error) {
+	if current.PoolEntryUUID == nil || *current.PoolEntryUUID == "" {
+		return true, nil
 	}
-	return err
+	poolMapper := NewSandboxPoolMapper(executor)
+	rows, err := poolMapper.MarkDrainingBySandbox(ctx, current.OrganizationUUID, current.WorkspaceUUID, current.ProviderSandboxID, current.SandboxUUID)
+	if err != nil {
+		return false, err
+	}
+	if rows > 0 {
+		return true, nil
+	}
+	entry, found, err := poolMapper.FindByUUID(ctx, current.OrganizationUUID, current.WorkspaceUUID, *current.PoolEntryUUID)
+	if err != nil || !found {
+		return false, err
+	}
+	return entry.State == "draining" || entry.State == "destroyed", nil
 }
 
 func eligibleOrphanReclaimReason(ctx context.Context, executor yourbatis.Executor, row sandboxLifecycleRow, creatingCutoff time.Time) (string, bool) {
@@ -228,22 +236,28 @@ func (d *DB) CompleteSandboxReclamation(ctx context.Context, target SandboxRecla
 }
 
 func completeSandboxDestructionTx(ctx context.Context, executor yourbatis.Executor, target SandboxReclaimTarget) (SandboxPhaseDelta, error) {
-	return transitionSandboxPhaseTx(ctx, executor, SandboxPhaseTransition{
+	delta, err := transitionSandboxPhaseTx(ctx, executor, SandboxPhaseTransition{
 		OrganizationUUID: target.OrganizationUUID, WorkspaceUUID: target.WorkspaceUUID,
 		SandboxUUID: target.SandboxUUID, NextState: "stopped", NextPhase: SandboxPhaseTerminal,
 	})
+	if err != nil {
+		return SandboxPhaseDelta{}, err
+	}
+	_, err = NewSandboxPoolMapper(executor).MarkDestroyedBySandbox(ctx, target.OrganizationUUID, target.WorkspaceUUID, target.ProviderSandboxID, target.SandboxUUID)
+	return delta, err
 }
 
 func (d *DB) ReconcileExpiredRunningSandboxes(ctx context.Context, cutoff time.Time, limit int) (int, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-	rows, err := NewSandboxLifecycleMapper(d.mapperDB).ReconcileExpiredRunning(ctx, cutoff, limit)
+	rows, err := NewSandboxLifecycleMapper(d.mapperDB).ReconcileExpiredRunning(ctx, cutoff, normalizePoolLimit(limit))
 	if err != nil {
 		return 0, err
 	}
 	d.notifySandboxPhaseDeltas(ctx, sandboxPhaseDeltas(rows))
 	return len(rows), nil
+}
+
+func isActivePoolReturning(row sandboxLifecycleRow, staleCutoff time.Time) bool {
+	return row.State == "stopping" && row.StopReason != nil && *row.StopReason == "pool_returning" && row.PhaseStartedAt.After(staleCutoff)
 }
 
 func (r sandboxLifecycleRow) reclaimTarget() SandboxReclaimTarget {

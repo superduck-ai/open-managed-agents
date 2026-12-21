@@ -1,5 +1,5 @@
 import { Check, ChevronsUpDown, ExternalLink, Loader2, Plus } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../../shared/i18n';
 import { cn } from '../../../shared/lib/utils';
 import { Button } from '../../../shared/ui/button';
@@ -142,15 +142,30 @@ export function CreateDialogPickerList({
   onSearchChange,
 }: CreateDialogPickerListProps) {
   const { msg } = useI18n();
+  const [localSearch, setLocalSearch] = useState('');
+  const listRef = useRef<HTMLDivElement>(null);
+  const controlled = Boolean(onSearchChange);
+  const query = controlled ? (searchValue ?? '') : localSearch;
+  useEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0;
+  }, [query]);
+  const visibleOptions = useMemo(
+    () => (controlled ? options : filterPickerOptions(options, query)),
+    [controlled, options, query],
+  );
+  const changeSearch = (next: string) => {
+    if (onSearchChange) onSearchChange(next);
+    else setLocalSearch(next);
+  };
   const selected = options.find((option) => selectedIds.includes(option.id) && !option.disabled);
   return (
     <Command
       defaultValue={selected ? `${selected.label} ${selected.id}` : undefined}
       label={searchPlaceholder}
-      shouldFilter={!onSearchChange}
+      shouldFilter={false}
     >
-      <CommandInput placeholder={searchPlaceholder} value={searchValue} onValueChange={onSearchChange} />
-      <CommandList className="max-h-72">
+      <CommandInput placeholder={searchPlaceholder} value={query} onValueChange={changeSearch} />
+      <CommandList ref={listRef} className="max-h-72">
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-8 text-sm text-muted-foreground">
             <Loader2 className="size-4 animate-spin" aria-hidden />
@@ -168,7 +183,7 @@ export function CreateDialogPickerList({
         ) : (
           <>
             <CommandEmpty>{emptyLabel}</CommandEmpty>
-            {groupPickerOptions(options).map((group) => (
+            {groupPickerOptions(visibleOptions).map((group) => (
               <CommandGroup key={group.label || 'default'} heading={group.label || undefined}>
                 {group.options.map((option) => {
                   const selected = selectedIds.includes(option.id);
@@ -205,6 +220,28 @@ export function CreateDialogPickerList({
       </CommandList>
     </Command>
   );
+}
+
+function filterPickerOptions(options: CreateDialogPickerOption[], query: string) {
+  const normalizedQuery = query.trim().toLowerCase();
+  const tokens = normalizedQuery.split(/\s+/).filter(Boolean);
+  if (!tokens.length) return options;
+  return options
+    .map((option, index) => ({ option, index, rank: pickerOptionRank(option, normalizedQuery, tokens) }))
+    .filter((entry) => entry.rank < 4)
+    .sort((first, second) => first.rank - second.rank || first.index - second.index)
+    .map((entry) => entry.option);
+}
+
+function pickerOptionRank(option: CreateDialogPickerOption, normalizedQuery: string, tokens: string[]) {
+  const label = option.label.toLowerCase();
+  const id = option.id.toLowerCase();
+  const haystack = `${label} ${id}`;
+  if (!tokens.every((token) => haystack.includes(token))) return 4;
+  if (label === normalizedQuery || id === normalizedQuery) return 0;
+  if (label.startsWith(normalizedQuery) || id.startsWith(normalizedQuery)) return 1;
+  if (label.includes(normalizedQuery) || id.includes(normalizedQuery)) return 2;
+  return 3;
 }
 
 function groupPickerOptions(options: CreateDialogPickerOption[]) {

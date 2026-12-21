@@ -9,6 +9,20 @@ afterEach(cleanup);
 
 const options = [{ id: 'agent-research', label: 'Research assistant' }];
 
+const skillOptions = [
+  { id: 'api-integration', label: 'api-integration' },
+  { id: 'impl-deployment', label: 'impl-deployment' },
+  { id: 'backup-restoration', label: 'backup-restoration' },
+  { id: 'image-generation', label: 'image-generation' },
+  { id: 'verify-verification', label: 'verify-verification' },
+  { id: 'impl-delivery-verification', label: 'impl-delivery-verification' },
+  { id: 'skill_uL5r7EPw12njUEmxa7G2IFsK', label: 'iot-troubleshooting' },
+];
+
+function optionLabels() {
+  return screen.queryAllByRole('option').map((option) => option.textContent);
+}
+
 function ControlledPicker({ closeOnSelect }: { closeOnSelect: boolean }) {
   const [search, setSearch] = useState('');
   return (
@@ -69,6 +83,64 @@ test('shows the supplied no-results state when filtering existing options', asyn
   fireEvent.change(screen.getByPlaceholderText('Search skills...'), { target: { value: 'no-match' } });
   expect(await screen.findByText('No skills found.')).toBeTruthy();
   expect(screen.queryByRole('option', { name: 'Research assistant' })).toBeNull();
+});
+
+test('filters local options by substring without matching unrelated skills', async () => {
+  render(
+    <CreateDialogPickerList
+      searchPlaceholder="Search skills..."
+      emptyLabel="No skills found."
+      options={skillOptions}
+      selectedIds={[]}
+      onToggle={() => {}}
+    />,
+  );
+  const input = screen.getByPlaceholderText('Search skills...');
+  fireEvent.change(input, { target: { value: 'iot-troubleshooting' } });
+  await waitFor(() => expect(optionLabels()).toEqual(['iot-troubleshooting']));
+  fireEvent.change(input, { target: { value: 'iot' } });
+  await waitFor(() => expect(optionLabels()).toEqual(['iot-troubleshooting']));
+});
+
+test('matches local options by name and id tokens and ranks prefix matches first', async () => {
+  const tokenOptions = [
+    { id: 'agent-research', label: 'Research assistant' },
+    { id: 'agent-writer', label: 'Writer' },
+    { id: 'skill_iot_ops', label: 'Operations' },
+    { id: 'agent-market-research', label: 'Market research' },
+  ];
+  render(
+    <CreateDialogPickerList
+      searchPlaceholder="Search agents..."
+      emptyLabel="No agents found."
+      options={tokenOptions}
+      selectedIds={[]}
+      onToggle={() => {}}
+    />,
+  );
+  const input = screen.getByPlaceholderText('Search agents...');
+  fireEvent.change(input, { target: { value: 'research' } });
+  await waitFor(() => expect(optionLabels()).toEqual(['Research assistant', 'Market research']));
+  fireEvent.change(input, { target: { value: 'agent writer' } });
+  await waitFor(() => expect(optionLabels()).toEqual(['Writer']));
+  fireEvent.change(input, { target: { value: 'skill_iot' } });
+  await waitFor(() => expect(optionLabels()).toEqual(['Operations']));
+});
+
+test('leaves controlled search results to the supplied options', () => {
+  render(
+    <CreateDialogPickerList
+      searchPlaceholder="Search skills..."
+      emptyLabel="No skills found."
+      options={skillOptions}
+      selectedIds={[]}
+      onToggle={() => {}}
+      searchValue="iot"
+      onSearchChange={() => {}}
+    />,
+  );
+
+  expect(optionLabels()).toEqual(skillOptions.map((option) => option.label));
 });
 
 test('keeps a multi-select picker open after choosing an option', async () => {

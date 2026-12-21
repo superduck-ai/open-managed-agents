@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query';
-import { Trash2 } from 'lucide-react';
+import { Plus, X } from 'lucide-react';
 import { useId } from 'react';
+import { OAuthProviderAvatar } from '@/shared/icons/oauth-provider-avatar';
 import { useI18n } from '@/shared/i18n';
 import { Button } from '@/shared/ui/button';
 import { Label } from '@/shared/ui/label';
@@ -33,63 +34,66 @@ export function PersonalOAuthProvidersField({
   const hasPairing = value.some((item) => item.trigger === 'pairing');
   return (
     <div className="space-y-2">
-      <Label htmlFor={fieldId}>{msg('managedAgents.channels.pairingProvider', '个人授权（私聊和群聊共用）')}</Label>
-      {value.map((item, index) => {
-        const name = selected[index]?.name ?? item.provider;
-        return (
-          <div key={item.provider} className="flex flex-wrap items-center gap-2">
-            <span className="min-w-0 flex-1 truncate text-sm" title={name}>
-              {name}
-            </span>
-            <TriggerSelect
-              name={name}
-              value={item.trigger}
-              pairingDisabled={hasPairing && item.trigger !== 'pairing'}
-              onChange={(trigger) => onChange(value.map((row) => (row === item ? { ...row, trigger } : row)))}
-            />
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={msg('managedAgents.channels.removeProvider', '移除 {name}', { name })}
-              onClick={() => onChange(value.filter((row) => row !== item))}
-            >
-              <Trash2 />
-            </Button>
-          </div>
-        );
-      })}
-      <Select<string>
-        value={null}
-        disabled={!available.length}
-        onValueChange={(provider) => {
-          if (provider) onChange([...value, { provider, trigger: 'on_demand' }]);
-        }}
-      >
-        <SelectTrigger id={fieldId} className="w-full">
-          <SelectValue placeholder={msg('managedAgents.channels.addProvider', '添加 OAuth 客户端')} />
-        </SelectTrigger>
-        <SelectContent>
-          {available.map((p) => (
-            <SelectItem key={p.id} value={p.id}>
-              {p.name}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-      <p className="text-xs text-muted-foreground">
-        {msg(
-          'managedAgents.channels.personalOAuthHint',
-          '仅用于工具的环境变量授权。MCP 授权由智能体挂载的服务决定。最多一个客户端可在首次对话时授权。移除客户端不会撤销已有凭据。',
-        )}
-      </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <Label htmlFor={fieldId}>{msg('managedAgents.channels.pairingProvider', '个人授权')}</Label>
+        <Select<string>
+          value={null}
+          disabled={!available.length}
+          onValueChange={(provider) => {
+            if (provider) onChange([...value, { provider, trigger: 'on_demand' }]);
+          }}
+        >
+          <SelectTrigger id={fieldId} size="sm" variant="ghost">
+            <Plus aria-hidden />
+            <SelectValue placeholder={msg('managedAgents.channels.addProvider', '添加 OAuth 客户端')} />
+          </SelectTrigger>
+          <SelectContent align="end">
+            {available.map((p) => (
+              <SelectItem key={p.id} value={p.id} label={p.name}>
+                <OAuthProviderAvatar logoUrl={p.logo_url} />
+                <span className="truncate">{p.name}</span>
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
       {value.length > 0 && (
-        <p className="text-xs text-muted-foreground">
-          {msg(
-            'managedAgents.channels.pairingProviderHint',
-            '新增按需客户端不会中断已有个人会话。群聊授权卡仅私发给发送者，授权后回复到原群，群成员可见。',
-          )}
-        </p>
+        <>
+          <ul className="divide-y-[0.5px] divide-border rounded-lg border-[0.5px] border-input">
+            {value.map((item, index) => {
+              const name = selected[index]?.name ?? item.provider;
+              return (
+                <li key={item.provider} className="flex items-center gap-2 py-2 pr-2 pl-3">
+                  <span className="hidden sm:flex">
+                    <OAuthProviderAvatar logoUrl={selected[index]?.logo_url} />
+                  </span>
+                  <span className="min-w-0 flex-1 text-sm wrap-anywhere sm:truncate" title={name}>
+                    {name}
+                  </span>
+                  <TriggerSelect
+                    name={name}
+                    value={item.trigger}
+                    pairingDisabled={hasPairing && item.trigger !== 'pairing'}
+                    onChange={(trigger) => onChange(value.map((row) => (row === item ? { ...row, trigger } : row)))}
+                  />
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="text-muted-foreground hover:text-destructive"
+                    aria-label={msg('managedAgents.channels.removeProvider', '移除 {name}', { name })}
+                    onClick={() => onChange(value.filter((row) => row !== item))}
+                  >
+                    <X aria-hidden />
+                  </Button>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="text-xs text-muted-foreground">
+            {msg('managedAgents.channels.personalOAuthHint', '移除客户端不会撤销已有凭据。')}
+          </p>
+        </>
       )}
       {new Set(names).size < names.length && (
         <p role="alert" className="text-xs text-destructive">
@@ -132,7 +136,11 @@ function TriggerSelect({
         if (next) onChange(next);
       }}
     >
-      <SelectTrigger aria-label={msg('managedAgents.channels.triggerLabel', '{name} 授权时机', { name })}>
+      <SelectTrigger
+        size="sm"
+        className="w-36"
+        aria-label={msg('managedAgents.channels.triggerLabel', '{name} 授权时机', { name })}
+      >
         <SelectValue />
       </SelectTrigger>
       <SelectContent>

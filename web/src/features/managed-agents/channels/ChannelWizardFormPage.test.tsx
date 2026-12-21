@@ -829,7 +829,10 @@ test('切回开放模式清除个人客户端', async () => {
     fireEvent.click(await screen.findByRole('option', { name: option }));
   }
   await choose('开放模式', '配对模式');
+  expect(screen.getByText('个人授权')).toBeTruthy();
+  expect(screen.queryByText('移除客户端不会撤销已有凭据。')).toBeNull();
   await choose('添加 OAuth 客户端', 'Docs');
+  expect(screen.getByText('移除客户端不会撤销已有凭据。')).toBeTruthy();
   await choose('配对模式', '开放模式');
   await choose('开放模式', '配对模式');
   expect(screen.queryByText('Docs')).toBeNull();

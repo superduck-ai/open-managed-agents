@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/mail"
@@ -67,6 +68,12 @@ func Load() (Config, error) {
 	}
 	if err := validate(cfg); err != nil {
 		return Config{}, err
+	}
+	if cfg.EnvironmentRunner.BrainSandboxPrewarm != nil {
+		slog.Warn("config option is deprecated and ignored", "option", "environment_runner.brain_sandbox_prewarm")
+	}
+	if cfg.SandboxLifecycle.IdlePauseGrace != nil {
+		slog.Warn("config option is deprecated and ignored", "option", "sandbox_lifecycle.idle_pause_grace")
 	}
 	return cfg, nil
 }

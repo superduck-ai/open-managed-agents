@@ -226,7 +226,24 @@ func TestSandboxToolCallClaimsDistinguishPreparingAndRetiredSandboxes(t *testing
 		t.Fatalf("running sandbox with inactive work: %v", err)
 	}
 	execClaimTest(t, ctx, database, `UPDATE environment_work SET state='active' WHERE uuid=$1`, work)
+	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='paused' WHERE uuid=$1`, sandbox)
+	pausedAuth, err := store.AuthenticateSandboxClaim(ctx, scope)
+	if err != nil || pausedAuth.CodeSessionUUID == "" || pausedAuth.SandboxState != "paused" {
+		t.Fatalf("AuthenticateSandboxClaim(paused) = (%+v, %v)", pausedAuth, err)
+	}
+	if err := store.ValidateCodeSessionSandbox(ctx, claimTestOrganization, claimTestWorkspace, codeID, sandbox); err != nil {
+		t.Fatalf("ValidateCodeSessionSandbox(paused) = %v, want nil", err)
+	}
+	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxPaused) || !errors.Is(err, ErrToolCallSandboxPreparing) {
+		t.Fatalf("paused sandbox claim: %v", err)
+	}
 	execClaimTest(t, ctx, database, `UPDATE environment_sandboxes SET state='stopping' WHERE uuid=$1`, sandbox)
+	if _, err := store.AuthenticateSandboxClaim(ctx, scope); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AuthenticateSandboxClaim(stopping) = %v, want ErrNotFound", err)
+	}
+	if err := store.ValidateCodeSessionSandbox(ctx, claimTestOrganization, claimTestWorkspace, codeID, sandbox); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ValidateCodeSessionSandbox(stopping) = %v, want ErrNotFound", err)
+	}
 	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); !errors.Is(err, ErrToolCallSandboxRetired) {
 		t.Fatalf("retired claim: %v", err)
 	}

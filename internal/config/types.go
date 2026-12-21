@@ -254,7 +254,7 @@ type E2BConfig struct {
 }
 
 type EnvironmentRunnerConfig struct {
-	BrainSandboxPrewarm     bool                             `yaml:"brain_sandbox_prewarm"`
+	BrainSandboxPrewarm     *bool                            `yaml:"brain_sandbox_prewarm,omitempty"`
 	AgentMode               string                           `yaml:"agent_mode"`
 	SandboxMCPPort          int                              `yaml:"sandbox_mcp_port"`
 	SandboxMCPPath          string                           `yaml:"sandbox_mcp_path"`
@@ -360,11 +360,12 @@ type SeedAPIKey struct {
 	Key        string `yaml:"key"`
 }
 
-// SandboxLifecycleConfig controls long-idle managed sandbox reclamation.
 type SandboxLifecycleConfig struct {
-	Enabled     bool          `yaml:"enabled"`
-	DryRun      bool          `yaml:"dry_run"`
-	IdleTimeout time.Duration `yaml:"idle_timeout"`
+	Enabled          bool           `yaml:"enabled"`
+	DryRun           bool           `yaml:"dry_run"`
+	IdleTimeout      time.Duration  `yaml:"idle_timeout"`
+	IdlePauseEnabled bool           `yaml:"idle_pause_enabled"`
+	IdlePauseGrace   *time.Duration `yaml:"idle_pause_grace,omitempty"`
 }
 
 type TranscriptArchiveConfig struct {

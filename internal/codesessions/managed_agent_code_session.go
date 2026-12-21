@@ -92,10 +92,10 @@ func (s *Service) CreateManagedAgentCodeSession(ctx context.Context, input Manag
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if cleanupErr := s.TerminateManagedAgentCodeSession(cleanupCtx, input.Session, record.ExternalID); cleanupErr != nil {
+		if cleanupErr := s.revokePendingManagedAgentCodeSession(cleanupCtx, input.Session, record.ExternalID); cleanupErr != nil {
 			s.logger.ErrorContext(
 				cleanupCtx,
-				"terminate incomplete managed agent code session",
+				"revoke incomplete managed agent code session",
 				"code_session_id", record.ExternalID,
 				"error", cleanupErr,
 			)
@@ -196,6 +196,27 @@ func (s *Service) convertSessionEventToInbound(
 		"public-session",
 		"session-event:"+firstNonEmpty(event.UUID, event.ExternalID),
 	)
+}
+
+func (s *Service) revokePendingManagedAgentCodeSession(
+	ctx context.Context,
+	session db.Session,
+	codeSessionID string,
+) error {
+	if s == nil {
+		return nil
+	}
+	codeSessionID = strings.TrimSpace(codeSessionID)
+	err := s.db.RevokePendingManagedAgentCodeSession(
+		ctx,
+		session.OrganizationUUID,
+		session.WorkspaceUUID,
+		codeSessionID,
+	)
+	if err != nil && !errors.Is(err, db.ErrNotFound) {
+		return err
+	}
+	return s.workerEvents.PurgeSession(ctx, codeSessionID)
 }
 
 func (s *Service) TerminateManagedAgentCodeSession(

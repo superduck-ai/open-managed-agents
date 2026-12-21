@@ -48,7 +48,7 @@
      JOIN environment_sandboxes sandbox
        ON sandbox.work_uuid = work.uuid AND sandbox.organization_uuid = cs.organization_uuid
       AND sandbox.workspace_uuid = cs.workspace_uuid AND sandbox.environment_uuid = cs.environment_uuid
-      AND sandbox.provider_sandbox_id IS NOT NULL AND sandbox.state IN ('creating', 'running')
+      AND sandbox.provider_sandbox_id IS NOT NULL AND sandbox.state IN ('creating', 'running', 'paused')
      WHERE cs.organization_uuid = #{scope.OrganizationUUID} AND cs.workspace_uuid = #{scope.WorkspaceUUID}
        AND cs.external_id = #{scope.CodeSessionID} AND cs.status = 'active' AND cs.deleted_at IS NULL
        AND cs.metadata #&gt;&gt; '{config,worker_transport}' = 'claim' AND sandbox.uuid = #{scope.SandboxUUID}

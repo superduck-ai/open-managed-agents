@@ -435,7 +435,7 @@ sequenceDiagram
     G-->>C: 响应
 ```
 
-- **唤醒**：注册表中无隧道且沙箱记录为 running 时，调用 `SandboxTimeoutExtender.SetTimeout`（E2B Provider 内部先 `Connect`，暂停的沙箱因此恢复）唤醒并设置超时，然后等待隧道注册，最长 `wake_timeout`（30s）。沙箱为 `creating` 时只等待，不唤醒。隧道注册时持有者发一条 Core NATS 通知 `oma.session_port.online.<code_session_uuid>`，等待中的请求据此放行，不轮询 Redis。同一 Session 的并发请求共用一次唤醒。超时返回 503 并带 `Retry-After`。
+- **唤醒**：注册表中无隧道且沙箱为 running 或 paused 时，调用 `sandboxruntime.RenewLease`。若暂停尚未结束则等待完成，已暂停的 E2B 沙箱通过 `Connect` 唤醒，确认暂停时间仍匹配后写入端口租约，然后等待隧道注册，最长 `wake_timeout`（30s）。沙箱为 `creating` 时只等待，不唤醒。隧道注册时持有者发一条 Core NATS 通知 `oma.session_port.online.<code_session_uuid>`，等待中的请求据此放行，不轮询 Redis。同一 Session 的并发请求共用一次唤醒。超时返回 503 并带 `Retry-After`。
 - **沙箱已回收或 Session 未启动过**：返回 409 `sandbox_unavailable`。网关不重建沙箱，因为重建后进程已不存在，访问没有意义；由开发者向 Session 发新消息触发重建。
 - **续期**：每次请求调用 `SetTimeout` 把沙箱超时延长到 `e2b.sandbox_timeout`（与 worker heartbeat 续期同一配置），每个 provider 沙箱节流为每 `sandbox_timeout / 3` 至多一次；续期在后台执行，失败只记 Warn。长连接（WebSocket、SSE）存续期间按同一节奏续期。
 - **续期没有上限**：只要有请求，沙箱就保持运行；请求停止后按原有策略暂停。

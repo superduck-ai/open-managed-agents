@@ -163,8 +163,8 @@ environment_runner:
     sha256: ""
     version: ""
   claude_path: /opt/claude-code/bin/claude
-  agent_mode: ""
   brain_sandbox_prewarm: false
+  agent_mode: ""
   sandbox_mcp_port: 3001
   sandbox_mcp_path: /mcp
   # Extra hosts rewritten from SSH remotes to HTTPS (in addition to built-in github.com).
@@ -326,11 +326,13 @@ bootstrap:
   user_name: Local Admin
   api_key_external_id: api_key_default
 
-# Long-idle managed sandbox reclamation. Disable dry_run to delete sandbox local state.
+# Managed sandbox reclamation and active idle pause.
 sandbox_lifecycle:
   enabled: true
   dry_run: true
   idle_timeout: 24h
+  idle_pause_enabled: false
+  idle_pause_grace: 0s
 
 # External access to HTTP ports inside cloud Session sandboxes via session port URLs.
 # host_pattern uses the ingress wildcard host syntax: a leading "*" followed by "." or "-"

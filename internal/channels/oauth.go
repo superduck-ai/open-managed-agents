@@ -52,7 +52,7 @@ func (s *Service) oauthTarget(ctx context.Context, scope OAuthContext, event db.
 	}
 	if payload.Input.Kind == "env_oauth" {
 		channel := scope.Channel
-		access, err := s.channelOAuthAccess(ctx, channel.OrganizationUUID, channel.WorkspaceUUID, channel.ExternalID, scope.ChatType)
+		access, err := s.channelOAuthAccess(ctx, channel.OrganizationUUID, channel.WorkspaceUUID, channel.ExternalID)
 		if err != nil {
 			return OAuthTarget{}, err
 		}

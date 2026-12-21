@@ -49,7 +49,7 @@ func (s *Service) toolOAuthSession(ctx context.Context, code db.CodeSession) (db
 	return session, metadata, err
 }
 
-func (s *Service) channelOAuthAccess(ctx context.Context, org, workspace, channelID, chatType string) (codesessions.EnvOAuthAccess, error) {
+func (s *Service) channelOAuthAccess(ctx context.Context, org, workspace, channelID string) (codesessions.EnvOAuthAccess, error) {
 	access := codesessions.EnvOAuthAccess{Restricted: true}
 	channel, err := s.local.store.GetChannelRecordByID(ctx, org, workspace, channelID)
 	if errors.Is(err, db.ErrNotFound) {
@@ -62,7 +62,7 @@ func (s *Service) channelOAuthAccess(ctx context.Context, org, workspace, channe
 		return access, nil
 	}
 	mounts := parseChannelMounts(channel.Mounts)
-	access.ReuseExisting = chatType == "p2p" && !mounts.hasPersonalOAuth()
+	access.ReuseExisting = true
 	for _, p := range mounts.PersonalOAuthProviders {
 		access.Providers = append(access.Providers, p.Provider)
 	}
@@ -77,7 +77,7 @@ func (s *Service) AllowedEnvOAuthProviders(ctx context.Context, code db.CodeSess
 	if err != nil || metadata.ChannelID == "" {
 		return codesessions.EnvOAuthAccess{}, err
 	}
-	return s.channelOAuthAccess(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID, metadata.ChatType)
+	return s.channelOAuthAccess(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID)
 }
 
 func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool {

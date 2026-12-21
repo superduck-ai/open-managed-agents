@@ -54,6 +54,8 @@ description: "在 OMA 会话中使用飞书 CLI，以授权用户的身份访问
 
 要让缺少凭据时的工具调用直接等待飞书授权，请在渠道中添加飞书 ENV OAuth 客户端并选择按需授权。使用与该客户端一致的 `LARKSUITE_CLI_APP_ID`。沙箱须支持 OMA Bash 工具调用标识、Python 3 和 HTTPS 凭据代理。
 
+当多个客户端使用相同的变量名和主机时，在运行环境中设置 `OMA_LARK_OAUTH_PROVIDER`，填写与 `LARKSUITE_CLI_APP_ID` 对应的客户端键，例如 `builtin:feishu` 或 `custom:<provider_id>`。首次授权时若没有指定客户端且匹配到多个候选，调用会失败。
+
 自定义镜像可以按下面的方式安装。将对应平台的官方 CLI 二进制放在构建目录的 `lark-cli`，将仓库的 `scripts/oma-lark-cli` 一起放进构建上下文。确保命令搜索路径优先找到这个入口。
 
 ```dockerfile

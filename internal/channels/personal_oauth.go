@@ -28,6 +28,9 @@ func pairingOAuthKey(providers []personalOAuthProvider) string {
 
 func (s *localService) applyPersonalOAuth(ctx context.Context, record *db.ChannelRecord, mounts *channelMounts, input channelMutation) error {
 	providers := input.PersonalOAuthProviders
+	for i := range providers {
+		providers[i].Provider = strings.TrimSpace(providers[i].Provider)
+	}
 	var legacy string
 	if input.PairingProvider != nil {
 		legacy = strings.TrimSpace(*input.PairingProvider)
@@ -46,8 +49,7 @@ func (s *localService) applyPersonalOAuth(ctx context.Context, record *db.Channe
 	}
 	seen := make(map[string]bool, len(providers))
 	pairing := ""
-	for i, item := range providers {
-		item.Provider = strings.TrimSpace(item.Provider)
+	for _, item := range providers {
 		if item.Provider == "" || seen[item.Provider] {
 			return errPersonalOAuthProvider
 		}
@@ -62,7 +64,6 @@ func (s *localService) applyPersonalOAuth(ctx context.Context, record *db.Channe
 		default:
 			return errPersonalOAuthTrigger
 		}
-		providers[i] = item
 		if !slices.Contains(mounts.PersonalOAuthProviders, item) {
 			if _, err := s.runtime.pairingProvider(ctx, item.Provider); err != nil {
 				return err

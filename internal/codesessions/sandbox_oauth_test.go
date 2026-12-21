@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -95,6 +96,7 @@ func TestSandboxOAuthChannelPolicy(t *testing.T) {
 		access            EnvOAuthAccess
 		want              string
 	}{
+		{"同名变量显式选择", other.ProviderKey, "TOKEN", EnvOAuthAccess{Restricted: true, Providers: []string{catalog.ProviderKey, other.ProviderKey}}, other.ProviderKey},
 		{"显式越界", other.ProviderKey, "TOKEN", access, ""},
 		{"隐式越界", "", "TOKEN", EnvOAuthAccess{Restricted: true, Providers: []string{docs.ProviderKey}}, ""},
 		{"空列表", "", "TOKEN", EnvOAuthAccess{Restricted: true}, ""},
@@ -113,29 +115,47 @@ func TestSandboxOAuthChannelPolicy(t *testing.T) {
 	}
 }
 
-func TestEmptyChannelCanReuseButCannotReauthorize(t *testing.T) {
-	s := Service{}
-	s.WithToolOAuthAvailability(func(context.Context, db.CodeSession) bool { return true })
-	s.WithEnvOAuthProviderPolicy(func(context.Context, db.CodeSession) (EnvOAuthAccess, error) {
-		return EnvOAuthAccess{Restricted: true, ReuseExisting: true}, nil
-	})
-	input := OAuthRequest{Kind: "env_oauth", Provider: "custom:docs", SecretName: "DOCS_TOKEN", ParentCallID: "call", Reason: "reauthorization_required"}
-	if id, err := s.RequestSandboxOAuth(t.Context(), db.CodeSession{}, input); id != "" || !errors.Is(err, errChannelOAuthDenied) {
-		t.Fatalf("越界请求发卡 %s %v", id, err)
-	}
-	access, err := s.envOAuthAccess(t.Context(), db.CodeSession{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := Handler{resolveEnvOAuthCredential: func(context.Context, db.VaultCredential) (vaults.EnvOAuthProviderSnapshot, error) {
-		return vaults.EnvOAuthProviderSnapshot{ProviderKey: "custom:docs", Enabled: true, Configured: true, DefaultSecretName: "DOCS_TOKEN"}, nil
-	}}
-	credential := &db.VaultCredential{AuthType: "env_oauth"}
-	if _, err := h.resolveSandboxOAuthProvider(t.Context(), input, credential, access); !errors.Is(err, errChannelOAuthDenied) {
-		t.Fatalf("重授未被拒绝 %v", err)
-	}
-	input.Reason = "missing"
-	if p, err := h.resolveSandboxOAuthProvider(t.Context(), input, credential, access); err != nil || p.ProviderKey != input.Provider {
-		t.Fatalf("无法复用已挂载凭据 %v", err)
+func TestRemovedProviderCanReuseButCannotReauthorize(t *testing.T) {
+	for _, providers := range [][]string{nil, {"custom:other"}} {
+		t.Run("列表"+strings.Join(providers, ","), func(t *testing.T) {
+			s := Service{}
+			s.WithToolOAuthAvailability(func(context.Context, db.CodeSession) bool { return true })
+			s.WithEnvOAuthProviderPolicy(func(context.Context, db.CodeSession) (EnvOAuthAccess, error) {
+				return EnvOAuthAccess{Restricted: true, ReuseExisting: true, Providers: providers}, nil
+			})
+			input := OAuthRequest{Kind: "env_oauth", Provider: "custom:docs", SecretName: "DOCS_TOKEN", ParentCallID: "call", Reason: "reauthorization_required"}
+			if id, err := s.RequestSandboxOAuth(t.Context(), db.CodeSession{}, input); id != "" || !errors.Is(err, errChannelOAuthDenied) {
+				t.Fatalf("越界请求发卡 %s %v", id, err)
+			}
+			access, err := s.envOAuthAccess(t.Context(), db.CodeSession{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := Handler{resolveEnvOAuthCredential: func(context.Context, db.VaultCredential) (vaults.EnvOAuthProviderSnapshot, error) {
+				return vaults.EnvOAuthProviderSnapshot{ProviderKey: "custom:docs", Enabled: true, Configured: true, DefaultSecretName: "DOCS_TOKEN", DefaultAllowedHosts: []string{"api.example.com"}}, nil
+			}}
+			credential := &db.VaultCredential{AuthType: "env_oauth"}
+			if _, err := h.resolveSandboxOAuthProvider(t.Context(), input, credential, access); !errors.Is(err, errChannelOAuthDenied) {
+				t.Fatalf("重授未被拒绝 %v", err)
+			}
+			input.Reason = "missing"
+			if _, err := h.resolveSandboxOAuthProvider(t.Context(), input, nil, access); !errors.Is(err, errChannelOAuthDenied) {
+				t.Fatalf("未挂载凭据仍能发起授权 %v", err)
+			}
+			if id, err := s.RequestSandboxOAuth(t.Context(), db.CodeSession{}, input); id != "" || !errors.Is(err, errChannelOAuthDenied) {
+				t.Fatalf("缺失凭据越界发卡 %s %v", id, err)
+			}
+			if p, err := h.resolveSandboxOAuthProvider(t.Context(), input, credential, access); err != nil || p.ProviderKey != input.Provider {
+				t.Fatalf("无法复用已挂载凭据 %v", err)
+			}
+			input.Provider = ""
+			if p, err := h.resolveSandboxOAuthProvider(t.Context(), input, credential, access); err != nil || p.ProviderKey != "custom:docs" {
+				t.Fatalf("未指定客户端时无法复用 %v", err)
+			}
+			input.TargetHost = "blocked.example.com"
+			if _, err := h.resolveSandboxOAuthProvider(t.Context(), input, credential, access); !errors.Is(err, errChannelOAuthDenied) {
+				t.Fatalf("越界主机允许复用 %v", err)
+			}
+		})
 	}
 }

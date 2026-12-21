@@ -75,16 +75,33 @@ class LarkCLITest(unittest.TestCase):
         self.assertEqual(data["target_host"], "open.feishu.cn")
         self.assertEqual(data["secret_name"], TOKEN)
         self.assertTrue(data["invocation_id"])
+        self.assertNotIn("provider", data)
         self.execute.assert_called_once()
         self.assertEqual(self.execute.call_args.args[1][1:], ARGS)
         self.assertEqual(os.environ[TOKEN], "oma_ph_example")
         self.help.assert_not_called()
 
+    def test_explicit_provider_is_sent_with_the_request(self):
+        os.environ["OMA_LARK_OAUTH_PROVIDER"] = "custom:example"
+        self.reply()
+        self.invoke(*ARGS)
+        self.assertEqual(json.loads(self.urlopen.call_args.args[0].data)["provider"], "custom:example")
+
+    def test_identity_in_option_value_or_positional_argument_is_ignored(self):
+        for args in (["--text", "--as=user"], ["--", "--as=user"]):
+            with self.assertRaisesRegex(SystemExit, "Specify --as user"):
+                self.invoke("im", "+messages-send", *args)
+        self.urlopen.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_identity_after_boolean_flag(self):
+        self.reply()
+        self.invoke("docs", "+fetch", "--json", "--as=user")
+        self.urlopen.assert_called_once()
+
     def test_local_commands_do_not_use_credentials(self):
         cases = (
-            ["docs", "+fetch", "--help"], ["--version"], ["schema", "wiki.spaces.list"], [*ARGS, "--dry-run"],
-            ["im", "+messages-send", "--text", "--help", "--dry-run"],
-            ["docs", "+fetch", "--doc=example", "--json", "--dry-run"],
+            ["docs", "+fetch", "--help"], ["--version"], ["schema", "wiki.spaces.list"],
         )
         for args in cases:
             os.environ[TOKEN] = "oma_ph_mounted"
@@ -93,8 +110,27 @@ class LarkCLITest(unittest.TestCase):
         self.urlopen.assert_not_called()
         self.assertEqual(self.execute.call_count, len(cases))
 
+    def test_preview_uses_no_credential_or_authorization(self):
+        cases = (
+            [*ARGS, "--dry-run"],
+            ["im", "+messages-send", "--text", "--help", "--dry-run"],
+            ["docs", "+fetch", "--doc=example", "--json", "--dry-run=true"],
+        )
+        for args in cases:
+            os.environ[TOKEN] = "oma_ph_mounted"
+            self.invoke(*args)
+            self.assertEqual(os.environ[TOKEN], "invalid-dry-run-token")
+        self.urlopen.assert_not_called()
+        self.assertEqual(self.execute.call_count, len(cases))
+
+    def test_disabled_preview_requires_authorization(self):
+        self.reply()
+        self.invoke(*ARGS, "--dry-run", "--dry-run=false")
+        self.urlopen.assert_called_once()
+        self.assertEqual(os.environ[TOKEN], "oma_ph_example")
+
     def test_flag_like_values_are_passed_through_with_authorization(self):
-        for value in ("help", "--help", "-h", "--version", "-v", "--dry-run"):
+        for value in ("help", "--help", "-h", "--version", "-v", "--dry-run", "--as=user"):
             with self.subTest(value=value):
                 self.reply()
                 self.urlopen.reset_mock()

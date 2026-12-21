@@ -32,6 +32,7 @@ func TestPersonalOAuthMutation(t *testing.T) {
 		{"旧记录", `{"pairing_oauth_provider":"custom:a"}`, `{}`, "pairing", "pairing", []personalOAuthProvider{{"custom:a", "pairing"}}},
 		{"旧字段更新", mixedMounts, `{"pairing_oauth_provider":"custom:b"}`, "pairing", "pairing", []personalOAuthProvider{{"custom:docs", "on_demand"}, {"custom:b", "pairing"}}},
 		{"旧字段清空", mixedMounts, `{"pairing_oauth_provider":""}`, "pairing", "pairing", []personalOAuthProvider{{"custom:docs", "on_demand"}}},
+		{"去除输入空白", "", `[{"provider":" custom:docs ","trigger":"on_demand"}]`, "pairing", "pairing", []personalOAuthProvider{{"custom:docs", "on_demand"}}},
 		{"仅按需", "", demandMounts, "pairing", "pairing", []personalOAuthProvider{{"custom:docs", "on_demand"}}},
 		{"混合", "", mixedMounts, "pairing", "pairing", []personalOAuthProvider{{"custom:docs", "on_demand"}, {"custom:example", "pairing"}}},
 		{"多按需", "", `[{"provider":"custom:a","trigger":"on_demand"},{"provider":"custom:b","trigger":"on_demand"}]`, "pairing", "pairing", []personalOAuthProvider{{"custom:a", "on_demand"}, {"custom:b", "on_demand"}}},
@@ -82,13 +83,17 @@ func TestRemovedOAuthProviderInvalidatesCard(t *testing.T) {
 	if _, err := s.oauthTarget(t.Context(), scope, event, nil, false); !errors.Is(err, errOAuthProviderNotAllowed) {
 		t.Fatalf("旧卡片未失效 %v", err)
 	}
+	access, err := s.channelOAuthAccess(t.Context(), "", "", "ch")
+	if err != nil || !access.ReuseExisting || !slices.Equal(access.Providers, []string{"custom:example"}) {
+		t.Fatalf("移除客户端影响凭据复用或发卡范围 %v %v", access, err)
+	}
 	store.records[0].Mounts = mixedMounts
-	access, err := s.channelOAuthAccess(t.Context(), "", "", "ch", "p2p")
+	access, err = s.channelOAuthAccess(t.Context(), "", "", "ch")
 	if err != nil || !slices.Equal(access.Providers, []string{"custom:docs", "custom:example"}) {
 		t.Fatalf("未实时读取渠道客户端 %v %v", access, err)
 	}
 	store.records[0].Enabled = false
-	if access, err = s.channelOAuthAccess(t.Context(), "", "", "ch", "p2p"); err != nil || len(access.Providers) != 0 || access.ReuseExisting || !access.Restricted {
+	if access, err = s.channelOAuthAccess(t.Context(), "", "", "ch"); err != nil || len(access.Providers) != 0 || access.ReuseExisting || !access.Restricted {
 		t.Fatalf("停用渠道仍允许授权 %v %v", access, err)
 	}
 }

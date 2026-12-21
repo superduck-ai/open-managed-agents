@@ -1,4 +1,4 @@
-import type { LLMProvider } from './api';
+import type { InputModality, LLMProvider } from './api';
 
 type MessageFormatter = (id: string, defaultMessage: string, values?: Record<string, string>) => string;
 
@@ -74,7 +74,7 @@ const PROVIDER_ERROR_MESSAGES: Record<string, { id: string; defaultMessage: stri
   },
 };
 
-export const ALL_PROVIDERS_ID = 'all';
+export const MAX_PROVIDER_MODELS = 100;
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
@@ -84,6 +84,16 @@ export type CatalogModel = {
   qualifiedId: string;
   providerId: string;
   providerName: string;
+  providerSlug: string;
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  inputModalities?: InputModality[];
+};
+
+export type CatalogGroup = {
+  provider: LLMProvider;
+  models: CatalogModel[];
+  totalCount: number;
 };
 
 export function qualifiedModelId(slug: string, modelId: string): string {
@@ -96,12 +106,16 @@ export function isValidSlug(slug: string): boolean {
 
 export function catalogModels(providers: LLMProvider[]): CatalogModel[] {
   return providers.flatMap((provider) =>
-    provider.models.map(({ id: modelId, name }) => ({
-      ...(name ? { name } : {}),
-      id: modelId,
-      qualifiedId: qualifiedModelId(provider.slug, modelId),
+    provider.models.map((model) => ({
+      ...(model.name ? { name: model.name } : {}),
+      id: model.id,
+      qualifiedId: qualifiedModelId(provider.slug, model.id),
       providerId: provider.id,
       providerName: provider.name,
+      providerSlug: provider.slug,
+      contextWindow: model.context_window,
+      maxOutputTokens: model.max_output_tokens,
+      inputModalities: model.input_modalities,
     })),
   );
 }
@@ -115,68 +129,32 @@ export function filterCatalogModels(models: CatalogModel[], query: string): Cata
     (model) =>
       model.qualifiedId.toLowerCase().includes(needle) ||
       model.providerName.toLowerCase().includes(needle) ||
+      model.providerSlug.toLowerCase().includes(needle) ||
       Boolean(model.name?.toLowerCase().includes(needle)),
   );
 }
 
-export function modelsForProvider(models: CatalogModel[], providerId: string): CatalogModel[] {
-  if (providerId === ALL_PROVIDERS_ID) {
-    return models;
-  }
-  return models.filter((model) => model.providerId === providerId);
-}
-
-export type CatalogGroup = {
-  providerId: string;
-  providerName: string;
-  models: CatalogModel[];
-};
-
-export function groupCatalogModels(
-  models: CatalogModel[],
-  providers: LLMProvider[],
-  includeEmptyProviders: boolean,
-): CatalogGroup[] {
+export function groupCatalogProviders(providers: LLMProvider[], models: CatalogModel[], query: string): CatalogGroup[] {
+  const needle = query.trim().toLowerCase();
   const byProvider = new Map<string, CatalogModel[]>();
   for (const model of models) {
     const rows = byProvider.get(model.providerId);
-    if (rows) {
-      rows.push(model);
-    } else {
-      byProvider.set(model.providerId, [model]);
-    }
+    if (rows) rows.push(model);
+    else byProvider.set(model.providerId, [model]);
   }
-  const groups = providers.flatMap((provider) => {
-    const rows = byProvider.get(provider.id) ?? [];
-    if (!includeEmptyProviders && rows.length === 0) {
+  return providers.flatMap((provider) => {
+    const allRows = byProvider.get(provider.id) ?? [];
+    if (!needle) {
+      return [{ provider, models: allRows, totalCount: allRows.length }];
+    }
+    const providerMatched =
+      provider.name.toLowerCase().includes(needle) || provider.slug.toLowerCase().includes(needle);
+    const matchedRows = providerMatched ? allRows : filterCatalogModels(allRows, needle);
+    if (!providerMatched && matchedRows.length === 0) {
       return [];
     }
-    return [
-      {
-        providerId: provider.id,
-        providerName: provider.name,
-        models: rows,
-      },
-    ];
+    return [{ provider, models: matchedRows, totalCount: allRows.length }];
   });
-  return groups;
-}
-
-export function resolvedProviderSelection(providers: LLMProvider[], providerId: string): string {
-  if (providerId === ALL_PROVIDERS_ID) {
-    return ALL_PROVIDERS_ID;
-  }
-  if (providers.some((provider) => provider.id === providerId)) {
-    return providerId;
-  }
-  return providers.length === 1 ? providers[0].id : ALL_PROVIDERS_ID;
-}
-
-export function addableModelId(query: string, models: CatalogModel[]): string {
-  if (query === '') {
-    return '';
-  }
-  return models.some((model) => model.id === query) ? '' : query;
 }
 
 export function providerHost(baseUrl: string): string {
@@ -185,16 +163,6 @@ export function providerHost(baseUrl: string): string {
   } catch {
     return baseUrl;
   }
-}
-
-export function providerInput(provider: LLMProvider, modelIds: string[]) {
-  return {
-    name: provider.name,
-    slug: provider.slug,
-    api_backend: provider.api_backend,
-    base_url: provider.base_url,
-    models: modelIds.map((id) => provider.models.find((model) => model.id === id) ?? { id }),
-  };
 }
 
 export function readableError(error: unknown, msg: MessageFormatter) {

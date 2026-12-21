@@ -1,372 +1,422 @@
-import { Check, Copy, KeyRound, Pencil, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Check, Copy, MoreHorizontal, RefreshCw, Search, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { copyText } from '@/shared/lib/clipboard';
 import { cn } from '@/shared/lib/utils';
 import { useI18n } from '../../shared/i18n';
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '../../shared/ui/accordion';
+import { Badge } from '../../shared/ui/badge';
 import { Button } from '../../shared/ui/button';
-import { Card } from '../../shared/ui/card';
-import { InputGroup, InputGroupAddon, InputGroupInput } from '../../shared/ui/input-group';
-import type { LLMProvider } from './api';
 import {
-  ALL_PROVIDERS_ID,
-  addableModelId,
-  filterCatalogModels,
-  groupCatalogModels,
-  modelsForProvider,
-  providerHost,
-  type CatalogGroup,
-  type CatalogModel,
-} from './catalog';
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '../../shared/ui/dropdown-menu';
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '../../shared/ui/input-group';
+import type { LLMProvider } from './api';
+import { groupCatalogProviders, providerHost, type CatalogGroup, type CatalogModel } from './catalog';
+import { formatTokenHint } from './model-capabilities';
+
+const DEFAULT_VISIBLE_MODELS = 10;
 
 type ModelCatalogProps = {
   providers: LLMProvider[];
   models: CatalogModel[];
-  selectedProviderId: string;
   query: string;
   isRefreshing: boolean;
-  isAddingModel: boolean;
   onQueryChange: (query: string) => void;
   onRefresh: () => void;
-  onSelectProvider: (providerId: string) => void;
-  onEditProvider: (provider: LLMProvider) => void;
+  onEditProvider: (provider: LLMProvider, initialTab?: 'connection' | 'models') => void;
+  onSyncProvider: (provider: LLMProvider) => void;
   onDeleteProvider: (provider: LLMProvider) => void;
-  onAddModel: (provider: LLMProvider, modelId: string) => void;
 };
 
 export function ModelCatalog({
   providers,
   models,
-  selectedProviderId,
   query,
   isRefreshing,
-  isAddingModel,
   onQueryChange,
   onRefresh,
-  onSelectProvider,
   onEditProvider,
+  onSyncProvider,
   onDeleteProvider,
-  onAddModel,
 }: ModelCatalogProps) {
   const { msg } = useI18n();
   const [openProviders, setOpenProviders] = useState<string[]>([]);
-  const selected = providers.find((provider) => provider.id === selectedProviderId);
-  const visibleModels = modelsForProvider(filterCatalogModels(models, query), selectedProviderId);
-  const canEditSelected = selected?.can_manage === true;
-  const candidateId = addableModelId(query, modelsForProvider(models, selectedProviderId));
-
-  return (
-    <div className="grid grid-cols-[minmax(0,1fr)] items-start gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
-      <ProviderRail
-        providers={providers}
-        models={models}
-        selectedProviderId={selectedProviderId}
-        onSelectProvider={onSelectProvider}
-      />
-      <Card className="min-w-0 gap-0 py-0">
-        <div className="flex items-center gap-2 border-b-[0.5px] border-border p-3">
-          <InputGroup className="flex-1 shadow-none">
-            <InputGroupAddon>
-              <Search aria-hidden />
-            </InputGroupAddon>
-            <InputGroupInput
-              value={query}
-              onChange={(event) => onQueryChange(event.target.value)}
-              placeholder={msg('llmModels.searchPlaceholder', 'Search models')}
-              aria-label={msg('llmModels.searchPlaceholder', 'Search models')}
-            />
-          </InputGroup>
-          <Button
-            type="button"
-            size="icon"
-            variant="outline"
-            aria-label={msg('llmModels.refreshModels', 'Refresh model list')}
-            disabled={isRefreshing}
-            onClick={onRefresh}
-          >
-            <RefreshCw className={cn('size-4', isRefreshing && 'animate-spin')} aria-hidden />
-          </Button>
-        </div>
-
-        <ProviderModelGroups
-          groups={groupCatalogModels(
-            visibleModels,
-            selected ? [selected] : providers,
-            Boolean(selected) || !query.trim(),
-          )}
-          providers={providers}
-          query={query}
-          openProviders={openProviders}
-          onOpenChange={setOpenProviders}
-          editableProviderId={selected?.id}
-          onEditProvider={onEditProvider}
-          onDeleteProvider={onDeleteProvider}
-        />
-
-        {canEditSelected ? (
-          <AddModelHint
-            candidateId={candidateId}
-            query={query}
-            provider={selected}
-            isAdding={isAddingModel}
-            onAdd={() => {
-              if (selected && candidateId) onAddModel(selected, candidateId);
-            }}
-          />
-        ) : null}
-      </Card>
-    </div>
-  );
-}
-
-function ProviderRail({
-  providers,
-  models,
-  selectedProviderId,
-  onSelectProvider,
-}: {
-  providers: LLMProvider[];
-  models: CatalogModel[];
-  selectedProviderId: string;
-  onSelectProvider: (providerId: string) => void;
-}) {
-  const { msg } = useI18n();
-  return (
-    <nav
-      className="subtle-scrollbar flex min-w-0 gap-1 overflow-x-auto p-1 lg:flex-col lg:overflow-visible"
-      data-testid="llm-provider-rail"
-      aria-label={msg('llmModels.allProviders', 'All providers')}
-    >
-      <ProviderRailButton
-        label={msg('llmModels.allProviders', 'All providers')}
-        count={models.length}
-        selected={selectedProviderId === ALL_PROVIDERS_ID}
-        onClick={() => onSelectProvider(ALL_PROVIDERS_ID)}
-      />
-      {providers.map((provider) => (
-        <ProviderRailButton
-          key={provider.id}
-          label={provider.name}
-          detail={providerHost(provider.base_url)}
-          count={provider.models.length}
-          selected={selectedProviderId === provider.id}
-          onClick={() => onSelectProvider(provider.id)}
-        />
-      ))}
-    </nav>
-  );
-}
-
-function ProviderRailButton({
-  label,
-  detail,
-  count,
-  selected,
-  onClick,
-}: {
-  label: string;
-  detail?: string;
-  count: number;
-  selected: boolean;
-  onClick: () => void;
-}) {
-  return (
-    <Button
-      type="button"
-      variant={selected ? 'secondary' : 'ghost'}
-      onClick={onClick}
-      aria-label={label}
-      aria-pressed={selected}
-      className="h-auto min-w-[180px] max-w-60 flex-col items-start gap-0.5 rounded-lg px-3 py-2.5 text-left whitespace-normal lg:w-full lg:min-w-0 lg:max-w-none"
-    >
-      <span className="flex w-full items-center justify-between gap-2">
-        <span className="line-clamp-2 min-w-0 flex-1 text-sm font-medium [overflow-wrap:anywhere]" title={label}>
-          {label}
-        </span>
-        <span className="shrink-0 text-xs font-normal text-muted-foreground tabular-nums">{count}</span>
-      </span>
-      {detail ? (
-        <span className="w-full truncate text-xs font-normal text-muted-foreground" title={detail}>
-          {detail}
-        </span>
-      ) : null}
-    </Button>
-  );
-}
-
-function ProviderIdentity({ provider, modelCount }: { provider: LLMProvider; modelCount: number }) {
-  const { msg } = useI18n();
-  return (
-    <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
-      <div className="min-w-0">
-        <p className="flex flex-wrap items-center gap-2 break-words text-sm font-semibold text-foreground">
-          <span className="line-clamp-2 min-w-0 max-w-full [overflow-wrap:anywhere]" title={provider.name}>
-            {provider.name}
-          </span>
-          <code className="text-xs font-normal text-muted-foreground">{provider.slug}</code>
-        </p>
-        <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs font-normal text-muted-foreground">
-          <span className="min-w-0 max-w-full truncate" title={provider.base_url}>
-            {provider.base_url}
-          </span>
-          <span className="flex shrink-0 items-center gap-1.5">
-            <KeyRound className="size-3.5" aria-hidden />
-            •••• {provider.api_key_last4}
-          </span>
-        </div>
-        <p className="mt-2 text-xs text-muted-foreground">
-          {msg('llmModels.createdBy', 'Created by')}{' '}
-          {provider.created_by
-            ? provider.created_by.name || msg('llmModels.unavailableUser', 'Unavailable user')
-            : msg('llmModels.legacyCreator', 'Legacy / system configuration')}
-        </p>
-      </div>
-      <span className="shrink-0 text-xs font-normal text-muted-foreground tabular-nums">{modelCount}</span>
-    </div>
-  );
-}
-
-function ProviderModelGroups({
-  groups,
-  providers,
-  query,
-  openProviders,
-  editableProviderId,
-  onOpenChange,
-  onEditProvider,
-  onDeleteProvider,
-}: {
-  groups: CatalogGroup[];
-  providers: LLMProvider[];
-  query: string;
-  openProviders: string[];
-  editableProviderId?: string;
-  onOpenChange: (ids: string[]) => void;
-  onEditProvider: (provider: LLMProvider) => void;
-  onDeleteProvider: (provider: LLMProvider) => void;
-}) {
-  const { msg } = useI18n();
-  const groupValues = groups.map((group) => group.providerId);
+  const [expandedLimits, setExpandedLimits] = useState<string[]>([]);
+  const groups = groupCatalogProviders(providers, models, query);
   const searching = Boolean(query.trim());
-  if (groups.length === 0) {
-    return (
-      <p className="px-4 py-5 text-sm text-muted-foreground">
-        {msg('llmModels.noSearchResults', 'No models match this search.')}
-      </p>
+  const visibleIds = groups.map((group) => group.provider.id);
+
+  const toggleShowAll = (providerId: string) => {
+    setExpandedLimits((current) =>
+      current.includes(providerId) ? current.filter((id) => id !== providerId) : [...current, providerId],
     );
-  }
+  };
 
   return (
-    <Accordion
-      multiple
-      value={searching ? groupValues : openProviders}
-      onValueChange={(next) => {
-        if (!searching)
-          onOpenChange([...new Set([...openProviders.filter((id) => !groupValues.includes(id)), ...next])]);
-      }}
-    >
-      {groups.map((group) => {
-        const provider = providers.find((item) => item.id === group.providerId);
-        return provider ? (
-          <ProviderModelGroup
-            key={group.providerId}
-            group={group}
-            provider={provider}
-            query={query}
-            canManage={provider.can_manage && provider.id === editableProviderId}
-            onEdit={() => onEditProvider(provider)}
-            onDelete={() => onDeleteProvider(provider)}
-          />
-        ) : null;
-      })}
-    </Accordion>
+    <div className="space-y-4">
+      <CatalogToolbar query={query} isRefreshing={isRefreshing} onQueryChange={onQueryChange} onRefresh={onRefresh} />
+
+      {groups.length === 0 ? (
+        <div className="rounded-xl border-[0.5px] border-border bg-card px-4 py-8 text-center text-sm text-muted-foreground">
+          {msg('llmModels.noSearchResults', 'No models match this search.')}
+        </div>
+      ) : (
+        <Accordion
+          multiple
+          className="gap-2.5"
+          value={searching ? visibleIds : openProviders}
+          onValueChange={(next) => {
+            if (!searching) {
+              setOpenProviders([...new Set([...openProviders.filter((id) => !visibleIds.includes(id)), ...next])]);
+            }
+          }}
+        >
+          {groups.map((group) => (
+            <ProviderGroupCard
+              key={group.provider.id}
+              group={group}
+              searching={searching}
+              showAll={expandedLimits.includes(group.provider.id)}
+              onToggleShowAll={() => toggleShowAll(group.provider.id)}
+              onEdit={(tab) => onEditProvider(group.provider, tab)}
+              onSync={() => onSyncProvider(group.provider)}
+              onDelete={() => onDeleteProvider(group.provider)}
+            />
+          ))}
+        </Accordion>
+      )}
+    </div>
   );
 }
 
-function ProviderModelGroup({
-  group,
-  provider,
+function CatalogToolbar({
   query,
-  canManage,
+  isRefreshing,
+  onQueryChange,
+  onRefresh,
+}: {
+  query: string;
+  isRefreshing: boolean;
+  onQueryChange: (query: string) => void;
+  onRefresh: () => void;
+}) {
+  const { msg } = useI18n();
+  return (
+    <div className="flex items-center gap-2">
+      <InputGroup className="flex-1 bg-card shadow-none">
+        <InputGroupAddon>
+          <Search aria-hidden />
+        </InputGroupAddon>
+        <InputGroupInput
+          value={query}
+          onChange={(event) => onQueryChange(event.target.value)}
+          placeholder={msg('llmModels.searchPlaceholder', 'Search models')}
+          aria-label={msg('llmModels.searchPlaceholder', 'Search models')}
+        />
+        {query ? (
+          <InputGroupAddon align="inline-end">
+            <InputGroupButton
+              type="button"
+              size="icon-xs"
+              aria-label={msg('llmModels.clearSearch', 'Clear search')}
+              onClick={() => onQueryChange('')}
+            >
+              <X aria-hidden />
+            </InputGroupButton>
+          </InputGroupAddon>
+        ) : null}
+      </InputGroup>
+      <Button
+        type="button"
+        size="icon"
+        variant="outline"
+        aria-label={msg('llmModels.refreshModels', 'Refresh model list')}
+        title={msg('llmModels.refreshModels', 'Refresh model list')}
+        disabled={isRefreshing}
+        onClick={onRefresh}
+      >
+        <RefreshCw className={cn('size-4', isRefreshing && 'animate-spin')} aria-hidden />
+      </Button>
+    </div>
+  );
+}
+
+function ProviderGroupCard({
+  group,
+  searching,
+  showAll,
+  onToggleShowAll,
   onEdit,
+  onSync,
   onDelete,
 }: {
   group: CatalogGroup;
-  provider: LLMProvider;
-  canManage: boolean;
-  query: string;
-  onEdit: () => void;
+  searching: boolean;
+  showAll: boolean;
+  onToggleShowAll: () => void;
+  onEdit: (tab?: 'connection' | 'models') => void;
+  onSync: () => void;
   onDelete: () => void;
 }) {
   const { msg } = useI18n();
+  const { provider, models, totalCount } = group;
   return (
-    <AccordionItem value={group.providerId} data-testid={`llm-provider-group-${group.providerId}`}>
-      <div className="mx-1 flex items-center rounded-lg">
+    <AccordionItem
+      value={provider.id}
+      data-testid={`llm-provider-group-${provider.id}`}
+      className="overflow-hidden rounded-xl border-[0.5px] border-border bg-card transition-colors last:border-b-[0.5px] hover:border-foreground/20"
+    >
+      <div className="flex items-center gap-2 px-4">
         <div className="min-w-0 flex-1">
           <AccordionTrigger
-            aria-label={msg('llmModels.providerGroup', '{provider} models', { provider: group.providerName })}
-            className="min-h-16 min-w-0 gap-3 rounded-lg px-3 py-3 hover:bg-accent hover:no-underline"
+            aria-label={msg('llmModels.providerGroup', '{provider} models', { provider: provider.name })}
+            className="min-h-16 min-w-0 gap-3 py-3.5 hover:no-underline"
           >
-            <ProviderIdentity provider={provider} modelCount={provider.models.length} />
+            <ProviderHeaderSummary
+              provider={provider}
+              matchedCount={models.length}
+              totalCount={totalCount}
+              searching={searching}
+            />
           </AccordionTrigger>
         </div>
-        {canManage ? (
-          <div className="flex shrink-0 items-center gap-1 pr-2">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={msg('common.edit', 'Edit')}
-              onClick={onEdit}
-            >
-              <Pencil aria-hidden />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              aria-label={msg('common.delete', 'Delete')}
-              onClick={onDelete}
-            >
-              <Trash2 aria-hidden />
-            </Button>
-          </div>
-        ) : null}
+        <ProviderRowActions
+          provider={provider}
+          onEdit={() => onEdit('connection')}
+          onSync={onSync}
+          onDelete={onDelete}
+        />
       </div>
-      <AccordionContent className="pb-0">
-        <ModelRows
-          models={group.models}
-          emptyMessage={
-            query.trim()
-              ? msg('llmModels.noSearchResults', 'No models match this search.')
-              : msg('llmModels.emptyModels', 'No models configured for this provider.')
-          }
+      <AccordionContent className="border-t-[0.5px] border-border pb-0">
+        <ProviderModelList
+          models={models}
+          searching={searching}
+          showAll={showAll}
+          canManage={provider.can_manage}
+          onToggleShowAll={onToggleShowAll}
+          onConfigureModels={() => onEdit('models')}
         />
       </AccordionContent>
     </AccordionItem>
   );
 }
 
-function ModelRows({ models, emptyMessage }: { models: CatalogModel[]; emptyMessage: string }) {
-  if (models.length === 0) {
+function ProviderHeaderSummary({
+  provider,
+  matchedCount,
+  totalCount,
+  searching,
+}: {
+  provider: LLMProvider;
+  matchedCount: number;
+  totalCount: number;
+  searching: boolean;
+}) {
+  const { msg } = useI18n();
+  const creator = provider.created_by
+    ? provider.created_by.name || msg('llmModels.unavailableUser', 'Unavailable user')
+    : msg('llmModels.legacyCreator', 'Legacy / system configuration');
+  const host = providerHost(provider.base_url);
+
+  return (
+    <div className="flex min-w-0 flex-1 items-center justify-between gap-3">
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="truncate text-sm font-medium text-foreground" title={provider.name}>
+            {provider.name}
+          </span>
+          {provider.slug !== provider.name ? (
+            <code className="font-mono text-xs font-normal text-muted-foreground">{provider.slug}</code>
+          ) : null}
+          <span
+            aria-hidden
+            className={cn(
+              'size-1.5 shrink-0 rounded-full',
+              totalCount > 0 ? 'bg-[var(--green-9)]' : 'border border-muted-foreground/50',
+            )}
+          />
+        </div>
+        <p className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs font-normal text-muted-foreground">
+          <span className="truncate" title={provider.base_url}>
+            {host}
+          </span>
+          <span aria-hidden className="text-muted-foreground/50">
+            ·
+          </span>
+          <span className="font-mono">•••• {provider.api_key_last4}</span>
+          <span aria-hidden className="text-muted-foreground/50">
+            ·
+          </span>
+          <span className="truncate">{creator}</span>
+        </p>
+      </div>
+      <span
+        className={cn(
+          'shrink-0 text-xs font-normal tabular-nums',
+          searching ? 'text-[var(--green-11)]' : 'text-muted-foreground',
+        )}
+      >
+        {searching
+          ? msg('llmModels.matchCount', '{matched} / {total}', {
+              matched: String(matchedCount),
+              total: String(totalCount),
+            })
+          : msg('llmModels.modelCountLabel', '{count} models', { count: String(totalCount) })}
+      </span>
+    </div>
+  );
+}
+
+function ProviderRowActions({
+  provider,
+  onEdit,
+  onSync,
+  onDelete,
+}: {
+  provider: LLMProvider;
+  onEdit: () => void;
+  onSync: () => void;
+  onDelete: () => void;
+}) {
+  const { msg } = useI18n();
+  if (!provider.can_manage) {
     return (
-      <p className="px-4 py-5 text-sm text-muted-foreground" data-testid="llm-model-empty">
-        {emptyMessage}
-      </p>
+      <Badge
+        variant="secondary"
+        className="shrink-0 font-normal text-muted-foreground"
+        title={msg(
+          'llmModels.manageDenied',
+          'Only the creator or an organization administrator can manage this provider.',
+        )}
+      >
+        {msg('llmModels.readOnly', 'Read-only')}
+      </Badge>
     );
   }
   return (
-    <ul className="divide-y-[0.5px] divide-border">
-      {models.map((model) => (
-        <ModelRow key={`${model.providerId}:${model.id}`} model={model} />
-      ))}
-    </ul>
+    <div className="flex shrink-0 items-center gap-1">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        aria-label={msg('llmModels.editProviderNamed', 'Edit {provider}', { provider: provider.name })}
+        onClick={onEdit}
+      >
+        {msg('common.edit', 'Edit')}
+      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label={msg('llmModels.moreActionsFor', 'More actions for {provider}', { provider: provider.name })}
+            />
+          }
+        >
+          <MoreHorizontal className="size-4" aria-hidden />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="min-w-40">
+          <DropdownMenuItem onClick={onSync}>
+            <RefreshCw className="size-3.5" aria-hidden />
+            {msg('llmModels.syncFromUpstream', 'Sync from upstream')}
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem variant="destructive" onClick={onDelete}>
+            <Trash2 className="size-3.5" aria-hidden />
+            {msg('common.delete', 'Delete')}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
   );
+}
+
+function ProviderModelList({
+  models,
+  searching,
+  showAll,
+  canManage,
+  onToggleShowAll,
+  onConfigureModels,
+}: {
+  models: CatalogModel[];
+  searching: boolean;
+  showAll: boolean;
+  canManage: boolean;
+  onToggleShowAll: () => void;
+  onConfigureModels: () => void;
+}) {
+  const { msg } = useI18n();
+  if (models.length === 0) {
+    return (
+      <div
+        className="flex items-center justify-between gap-3 px-4 py-4 text-sm text-muted-foreground"
+        data-testid="llm-model-empty"
+      >
+        <span>
+          {searching
+            ? msg('llmModels.noSearchResults', 'No models match this search.')
+            : msg('llmModels.emptyModels', 'No models configured for this provider.')}
+        </span>
+        {!searching && canManage ? (
+          <Button type="button" variant="outline" size="sm" onClick={onConfigureModels}>
+            {msg('llmModels.configureModels', 'Configure models')}
+          </Button>
+        ) : null}
+      </div>
+    );
+  }
+
+  const visible = showAll ? models : models.slice(0, DEFAULT_VISIBLE_MODELS);
+  const remaining = models.length - visible.length;
+
+  return (
+    <div>
+      <ul className="divide-y-[0.5px] divide-border/70 py-1">
+        {visible.map((model) => (
+          <ModelRow key={`${model.providerId}:${model.id}`} model={model} />
+        ))}
+      </ul>
+      {models.length > DEFAULT_VISIBLE_MODELS ? (
+        <div className="flex items-center justify-between border-t-[0.5px] border-border px-4 py-2 text-xs text-muted-foreground">
+          <span>
+            {msg('llmModels.showingModels', 'Showing {visible} of {total}', {
+              visible: String(visible.length),
+              total: String(models.length),
+            })}
+          </span>
+          <Button type="button" variant="ghost" size="sm" onClick={onToggleShowAll}>
+            {remaining > 0
+              ? msg('llmModels.showRemainingModels', 'Show {count} more', { count: String(remaining) })
+              : msg('llmModels.showFewerModels', 'Show less')}
+          </Button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function modelSpecSummary(model: CatalogModel, visionLabel: string): string {
+  const parts: string[] = [];
+  if (model.contextWindow) {
+    parts.push(formatTokenHint(model.contextWindow));
+  }
+  if (model.inputModalities?.includes('image')) {
+    parts.push(visionLabel);
+  }
+  return parts.join(' · ');
 }
 
 function ModelRow({ model }: { model: CatalogModel }) {
   const { msg } = useI18n();
   const [copied, setCopied] = useState(false);
+  const spec = modelSpecSummary(model, msg('llmModels.visionBadge', 'Vision'));
   const label = copied ? msg('common.copied', 'Copied') : msg('common.copyId', 'Copy ID');
 
   const copyId = async () => {
@@ -376,69 +426,32 @@ function ModelRow({ model }: { model: CatalogModel }) {
   };
 
   return (
-    <li
-      className="flex min-h-11 items-center justify-between gap-3 px-4 py-2 hover:bg-accent"
-      data-testid="llm-model-row"
-    >
-      <div className="min-w-0 flex-1">
-        {model.name ? <p className="break-words text-sm">{model.name}</p> : null}
-        <p
-          className={
-            model.name
-              ? 'break-all font-mono text-xs text-muted-foreground'
-              : 'break-all font-mono text-sm text-foreground'
-          }
-        >
-          {model.qualifiedId}
-        </p>
-      </div>
-      <Button
+    <li data-testid="llm-model-row">
+      <button
         type="button"
-        variant="ghost"
-        size="icon-sm"
-        className="shrink-0 text-muted-foreground"
-        aria-label={label}
         onClick={() => void copyId()}
+        aria-label={`${label} ${model.qualifiedId}`}
+        className="group flex min-h-10 w-full items-center justify-between gap-3 px-4 py-2 text-left transition-colors hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:outline-none"
       >
-        {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-      </Button>
+        <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+          <span className="break-all font-mono text-sm text-foreground">{model.qualifiedId}</span>
+          {model.name ? <span className="break-words text-xs text-muted-foreground">{model.name}</span> : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-3">
+          {spec ? <span className="text-xs text-muted-foreground tabular-nums">{spec}</span> : null}
+          <span
+            className={cn(
+              'inline-flex items-center gap-1 text-xs transition-opacity',
+              copied
+                ? 'text-[var(--green-11)] opacity-100'
+                : 'text-muted-foreground opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100',
+            )}
+          >
+            {copied ? <Check className="size-3.5" aria-hidden /> : <Copy className="size-3.5" aria-hidden />}
+            <span>{label}</span>
+          </span>
+        </div>
+      </button>
     </li>
-  );
-}
-
-function AddModelHint({
-  candidateId,
-  query,
-  provider,
-  isAdding,
-  onAdd,
-}: {
-  candidateId: string;
-  query: string;
-  provider?: LLMProvider;
-  isAdding: boolean;
-  onAdd: () => void;
-}) {
-  const { msg } = useI18n();
-  if (!provider || !query.trim() || !candidateId) return null;
-  const targetLabel = msg('llmModels.addModelToProvider', 'Add {modelId} to {provider}', {
-    modelId: candidateId,
-    provider: provider.name,
-  });
-  return (
-    <div className="border-t-[0.5px] border-border p-3">
-      <Button
-        type="button"
-        variant="outline"
-        className="h-auto min-h-8 w-full justify-start text-left whitespace-normal"
-        aria-label={targetLabel}
-        title={targetLabel}
-        disabled={isAdding}
-        onClick={onAdd}
-      >
-        <Plus aria-hidden />
-        {msg('llmModels.addModel', 'Add model')}
-      </Button>
-    </div>
   );
 }

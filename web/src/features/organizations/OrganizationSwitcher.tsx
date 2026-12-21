@@ -106,6 +106,7 @@ export function OrganizationSwitcher({
                 )}
           </DialogDescription>
         </DialogHeader>
+        {view.searchError ? <PlatformSearchAlert error={view.searchError} onRetry={platformSearch.retry} /> : null}
         <Command
           defaultValue={currentOrgUuid}
           label={msg('organizations.search', 'Search organizations')}
@@ -119,8 +120,13 @@ export function OrganizationSwitcher({
             value={query}
             onValueChange={setQuery}
           />
-          {view.searchError ? <PlatformSearchAlert error={view.searchError} onRetry={platformSearch.retry} /> : null}
-          <CommandList className="max-h-80 [scrollbar-gutter:stable]">
+          <CommandList
+            className={
+              canSearchAll && view.showLoading
+                ? 'min-h-40 max-h-80 [scrollbar-gutter:stable]'
+                : 'max-h-80 [scrollbar-gutter:stable]'
+            }
+          >
             {view.showLoading ? (
               <p role="status" className="px-4 py-2 text-xs text-muted-foreground">
                 {msg('organizations.searching', 'Searching organizations...')}
@@ -129,19 +135,22 @@ export function OrganizationSwitcher({
             {view.showEmpty ? (
               <CommandEmpty>{msg('organizations.noMatches', 'No matching organizations.')}</CommandEmpty>
             ) : null}
-            {view.matches.map((item) => (
-              <OrganizationSwitcherOption
-                key={item.uuid}
-                item={item}
-                current={item.uuid === currentOrgUuid}
-                showUuid={Boolean(
-                  canSearchAll && (item.access === 'platform_admin' || view.duplicateNames?.has(item.name)),
-                )}
-                switching={switching}
-                onClose={() => onOpenChange(false)}
-                onSelect={onSelect}
-              />
-            ))}
+            {view.matches.map((item) => {
+              const current = item.uuid === currentOrgUuid;
+              return (
+                <OrganizationSwitcherOption
+                  key={item.uuid}
+                  item={item}
+                  current={current}
+                  showUuid={Boolean(
+                    canSearchAll && (item.access === 'platform_admin' || view.duplicateNames?.has(item.name)),
+                  )}
+                  disabled={switching || (!current && view.showLoading)}
+                  onClose={() => onOpenChange(false)}
+                  onSelect={onSelect}
+                />
+              );
+            })}
           </CommandList>
         </Command>
         <OrganizationSwitcherFooter
@@ -160,14 +169,14 @@ function OrganizationSwitcherOption({
   item,
   current,
   showUuid,
-  switching,
+  disabled,
   onClose,
   onSelect,
 }: {
   item: OrganizationPickerItem;
   current: boolean;
   showUuid: boolean;
-  switching: boolean;
+  disabled: boolean;
   onClose: () => void;
   onSelect: (item: OrganizationPickerItem) => void;
 }) {
@@ -176,8 +185,9 @@ function OrganizationSwitcherOption({
   return (
     <CommandItem
       value={item.uuid}
-      disabled={switching}
+      disabled={disabled}
       onSelect={() => {
+        if (disabled) return;
         if (current) {
           onClose();
           return;

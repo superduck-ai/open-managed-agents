@@ -137,6 +137,42 @@ test('合并结果优先保留匹配本地成员与当前组织，再按 UUID �
   expect(merged[2]).toEqual({ uuid: 'remote-0', name: '外部-财务部0', access: 'platform_admin' });
 });
 
+test('远端返回改名或通配符命中的同 UUID 成员时仍保留成员身份与原角色', () => {
+  const localMembers: OrganizationPickerItem[] = [
+    { uuid: 'current', name: '当前旧名组织', access: 'member', role: 'admin' },
+    { uuid: 'member-renamed', name: '成员旧名组织', access: 'member', role: 'user' },
+  ];
+  const mergedByRename = mergeOrganizationPickerItems(
+    localMembers,
+    [
+      { uuid: 'ext-1', name: '外部新名组织' },
+      { uuid: 'member-renamed', name: '成员新名组织' },
+      { uuid: 'current', name: '当前新名组织' },
+    ],
+    localMembers[0],
+    '新名',
+  );
+  expect(mergedByRename).toEqual([
+    { uuid: 'current', name: '当前新名组织', access: 'member', role: 'admin' },
+    { uuid: 'member-renamed', name: '成员新名组织', access: 'member', role: 'user' },
+    { uuid: 'ext-1', name: '外部新名组织', access: 'platform_admin' },
+  ]);
+
+  const mergedByWildcard = mergeOrganizationPickerItems(
+    localMembers,
+    [
+      { uuid: 'ext-2', name: '外部组织' },
+      { uuid: 'member-renamed', name: '' },
+    ],
+    localMembers[0],
+    '%',
+  );
+  expect(mergedByWildcard).toEqual([
+    { uuid: 'member-renamed', name: '成员旧名组织', access: 'member', role: 'user' },
+    { uuid: 'ext-2', name: '外部组织', access: 'platform_admin' },
+  ]);
+});
+
 test('识别结果列表中的重名组织', () => {
   const duplicates = duplicateOrganizationNames([
     { uuid: '1', name: '研发部', access: 'member', role: 'admin' },

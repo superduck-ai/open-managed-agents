@@ -78,23 +78,34 @@ export function mergeOrganizationPickerItems(
   currentOrg: OrganizationPickerItem | undefined,
   normalizedQuery: string,
 ): OrganizationPickerItem[] {
-  const candidates =
-    currentOrg && !localItems.some((item) => item.uuid === currentOrg.uuid) ? [currentOrg, ...localItems] : localItems;
+  const memberByUuid = new Map(localItems.map((item) => [item.uuid, item]));
+  const candidates = currentOrg && !memberByUuid.has(currentOrg.uuid) ? [currentOrg, ...localItems] : localItems;
   const prioritized = candidates
     .filter((item) => matchesOrganizationQuery(item, normalizedQuery))
     .sort((left, right) => compareOrganizations(left, right, currentOrg?.uuid));
   const seen = new Set(prioritized.map((item) => item.uuid));
-  const remoteMatches: OrganizationPickerItem[] = [];
+  const remoteMembers: OrganizationPickerItem[] = [];
+  const remotePlatformMatches: OrganizationPickerItem[] = [];
   for (const remote of remoteItems) {
     if (!remote.uuid || seen.has(remote.uuid)) continue;
     seen.add(remote.uuid);
-    remoteMatches.push({
+    const member = memberByUuid.get(remote.uuid);
+    if (member) {
+      remoteMembers.push({
+        uuid: member.uuid,
+        name: remote.name || member.name,
+        access: 'member',
+        role: member.role,
+      });
+      continue;
+    }
+    remotePlatformMatches.push({
       uuid: remote.uuid,
       name: remote.name || remote.uuid,
       access: 'platform_admin',
     });
   }
-  const combined = [...prioritized, ...remoteMatches];
+  const combined = [...prioritized, ...remoteMembers, ...remotePlatformMatches];
   if (!currentOrg) return combined;
   const currentIndex = combined.findIndex((item) => item.uuid === currentOrg.uuid);
   if (currentIndex <= 0) return combined;

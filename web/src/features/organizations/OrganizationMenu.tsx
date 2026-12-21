@@ -48,7 +48,6 @@ function ConnectedOrganizationMenu({ organizations }: { organizations: Organizat
   const preview = menuOrganizationPreview(items, organizations.orgUuid, currentPlatformOrg);
 
   const performSwitch = async (item: OrganizationPickerItem) => {
-    setSwitcherOpen(false);
     if (item.access === 'member') {
       void organizations.switchOrganization(item.uuid);
       return;
@@ -61,10 +60,12 @@ function ConnectedOrganizationMenu({ organizations }: { organizations: Organizat
     }
   };
 
-  const selectOrganization = (item: OrganizationPickerItem) =>
+  const selectOrganization = (item: OrganizationPickerItem) => {
+    setSwitcherOpen(false);
     confirmation.request(() => {
       void performSwitch(item);
     });
+  };
 
   return (
     <>

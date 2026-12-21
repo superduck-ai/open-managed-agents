@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AuthContext } from '../../shared/auth/context';
 import type { AuthMembership, OrganizationAccess, PlatformAccess } from '../../shared/auth/api';
 import { OrganizationContext } from '../../shared/organizations/context';
+import { useScopeUnsavedChanges } from '../../shared/organizations/unsaved';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from '../../shared/ui/dropdown-menu';
 import { Button } from '../../shared/ui/button';
 import { ThemeProvider } from '../../shared/theme/ThemeProvider';
@@ -35,7 +36,13 @@ type MountOptions = {
   platformAccess?: PlatformAccess;
   organizationAccess?: OrganizationAccess | null;
   enterOrganization?: (orgUuid: string) => Promise<boolean>;
+  dirty?: boolean;
 };
+
+function DirtyScope({ dirty }: { dirty: boolean }) {
+  useScopeUnsavedChanges(dirty);
+  return null;
+}
 
 function mount(
   memberships: AuthMembership[] = [{ organization: { uuid: 'current', name: '当前组织' }, role: 'admin' }],
@@ -57,6 +64,7 @@ function mount(
     <I18nProvider initialLocale={locale}>
       <ThemeProvider>
         <Toaster />
+        {options.dirty ? <DirtyScope dirty /> : null}
         <QueryClientProvider client={queryClient}>
           <AuthContext.Provider
             value={{
@@ -454,4 +462,159 @@ test('enterOrganization 返回 false 或抛错时弹出错误提示', async () =
   fireEvent.click(await screen.findByRole('menuitem', { name: '切换组织' }));
   fireEvent.click(await screen.findByRole('option', { name: /不可用组织/ }));
   expect(await screen.findByText('你无权进入此组织，或超级管理员权限已变更。')).toBeTruthy();
+});
+
+test('503 后聚焦重试按钮按 Enter 不误切高亮组织，点击重试后正常恢复', async () => {
+  let fail = true;
+  let calls = 0;
+  globalThis.fetch = mock(async () => {
+    calls += 1;
+    if (fail) return Response.json({ error: { code: 'unavailable', message: 'down' } }, { status: 503 });
+    return Response.json({ data: [{ uuid: 'remote-ok', name: '恢复后的远端组织' }], next_cursor: '' });
+  }) as typeof fetch;
+
+  const { switchOrganization, enterOrganization } = mount(
+    [
+      { organization: { uuid: 'current', name: '当前组织' }, role: 'admin' },
+      { organization: { uuid: 'local-other', name: '本地备用组织' }, role: 'user' },
+    ],
+    {
+      platformAccess: { role: 'super_admin', permissions: ['platform:access'] },
+    },
+  );
+
+  fireEvent.click(await screen.findByRole('menuitem', { name: '切换组织' }));
+  const retryButton = await screen.findByRole('button', { name: '重试' });
+  const search = screen.getByRole('combobox', { name: '搜索组织' });
+  fireEvent.keyDown(search, { key: 'ArrowDown', code: 'ArrowDown' });
+
+  retryButton.focus();
+  fireEvent.keyDown(retryButton, { key: 'Enter', code: 'Enter' });
+
+  expect(switchOrganization).not.toHaveBeenCalled();
+  expect(enterOrganization).not.toHaveBeenCalled();
+  expect(screen.getByRole('dialog', { name: '切换组织' })).toBeTruthy();
+  expect(calls).toBe(1);
+
+  fail = false;
+  fireEvent.click(retryButton);
+  expect(await screen.findByRole('option', { name: /恢复后的远端组织/ })).toBeTruthy();
+  expect(calls).toBe(2);
+  expect(switchOrganization).not.toHaveBeenCalled();
+});
+
+test('通配符或远端改名命中已有成员 UUID 时走常规切换并保留成员角色', async () => {
+  globalThis.fetch = mock(async (input) => {
+    const parsed = new URL(String(input), 'https://oma.duck.ai');
+    const query = parsed.searchParams.get('query') ?? '';
+    if (query === '%') {
+      return Response.json({
+        data: [
+          { uuid: 'ext-org', name: '外部平台组织' },
+          { uuid: 'member-renamed', name: '已改名的成员组织' },
+        ],
+        next_cursor: '',
+      });
+    }
+    return Response.json({ data: [], next_cursor: '' });
+  }) as typeof fetch;
+
+  const { switchOrganization, enterOrganization } = mount(
+    [
+      { organization: { uuid: 'current', name: '当前组织' }, role: 'admin' },
+      { organization: { uuid: 'member-renamed', name: '旧成员组织名' }, role: 'user' },
+    ],
+    {
+      platformAccess: { role: 'super_admin', permissions: ['platform:access'] },
+    },
+  );
+
+  fireEvent.click(await screen.findByRole('menuitem', { name: '切换组织' }));
+  const search = await screen.findByRole('combobox', { name: '搜索组织' });
+  fireEvent.change(search, { target: { value: '%' } });
+
+  const memberOption = await screen.findByRole('option', { name: /已改名的成员组织/ }, { timeout: 1500 });
+  expect(memberOption.textContent).toContain('用户');
+  expect(memberOption.textContent).not.toContain('平台访问');
+
+  fireEvent.click(memberOption);
+  await waitFor(() => expect(switchOrganization).toHaveBeenCalledWith('member-renamed'));
+  expect(enterOrganization).not.toHaveBeenCalled();
+});
+
+test('加载期本地匹配的非当前成员禁用且按 Enter 或点击不误切，加载完成后恢复可切换', async () => {
+  let resolveSearch: ((response: Response) => void) | undefined;
+  globalThis.fetch = mock(async (input) => {
+    const parsed = new URL(String(input), 'https://oma.duck.ai');
+    const query = parsed.searchParams.get('query') ?? '';
+    if (query === '财务') {
+      return new Promise<Response>((resolve) => {
+        resolveSearch = resolve;
+      });
+    }
+    return Response.json({ data: [], next_cursor: '' });
+  }) as typeof fetch;
+
+  const { switchOrganization, enterOrganization } = mount(
+    [
+      { organization: { uuid: 'current', name: '总部-研发部' }, role: 'admin' },
+      { organization: { uuid: 'member-fin', name: '自有-财务部' }, role: 'user' },
+    ],
+    {
+      platformAccess: { role: 'super_admin', permissions: ['platform:access'] },
+    },
+  );
+
+  fireEvent.click(await screen.findByRole('menuitem', { name: '切换组织' }));
+  const search = await screen.findByRole('combobox', { name: '搜索组织' });
+  await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+
+  fireEvent.change(search, { target: { value: '财务' } });
+  expect(screen.getByRole('status').textContent).toContain('正在搜索组织');
+  const localOption = screen.getByRole('option', { name: /财务部/ });
+  expect(localOption.getAttribute('aria-disabled')).toBe('true');
+
+  fireEvent.keyDown(search, { key: 'Enter', code: 'Enter' });
+  fireEvent.click(localOption);
+  expect(switchOrganization).not.toHaveBeenCalled();
+  expect(enterOrganization).not.toHaveBeenCalled();
+  expect(screen.getByRole('dialog', { name: '切换组织' })).toBeTruthy();
+
+  await waitFor(() => expect(resolveSearch).toBeDefined(), { timeout: 1500 });
+  resolveSearch?.(Response.json({ data: [{ uuid: 'remote-fin', name: '外部-财务部' }], next_cursor: '' }));
+
+  await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+  const readyOption = screen.getByRole('option', { name: /自有/ });
+  expect(readyOption.getAttribute('aria-disabled')).not.toBe('true');
+  fireEvent.click(readyOption);
+  await waitFor(() => expect(switchOrganization).toHaveBeenCalledWith('member-fin'));
+});
+
+test('存在未保存修改时点击组织先关闭切换弹窗再弹出确认框，确认后才切换', async () => {
+  globalThis.fetch = mock(async () =>
+    Response.json({ data: [{ uuid: 'ext-target', name: '目标外部组织' }], next_cursor: '' }),
+  ) as typeof fetch;
+
+  const { enterOrganization } = mount([{ organization: { uuid: 'current', name: '当前组织' }, role: 'admin' }], {
+    platformAccess: { role: 'super_admin', permissions: ['platform:access'] },
+    dirty: true,
+  });
+
+  const trigger = await screen.findByRole('menuitem', { name: '切换组织' });
+  fireEvent.click(trigger);
+  fireEvent.click(await screen.findByRole('option', { name: /目标外部组织/ }));
+
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '切换组织' })).toBeNull());
+  expect(await screen.findByRole('alertdialog')).toBeTruthy();
+  expect(enterOrganization).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole('button', { name: '继续编辑' }));
+  await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+  expect(enterOrganization).not.toHaveBeenCalled();
+
+  fireEvent.click(trigger);
+  fireEvent.click(await screen.findByRole('option', { name: /目标外部组织/ }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: '切换组织' })).toBeNull());
+  fireEvent.click(await screen.findByRole('button', { name: '放弃更改并切换' }));
+  await waitFor(() => expect(enterOrganization).toHaveBeenCalledWith('ext-target'));
 });

@@ -277,3 +277,25 @@ func TestOpenRouterFillsOnlyMissingCapabilities(t *testing.T) {
 		t.Fatal("matched another version")
 	}
 }
+
+func TestDiscoveredDefaultsConsiderSavedAndUpstreamValues(t *testing.T) {
+	view := newTestCapabilitiesStore(t, testCapabilitiesCatalog)
+	saved := db.LLMModels{
+		{ID: "glm-5.3", MaxOutputTokens: new(1000), InputModalities: []string{"text", "image"}},
+		{ID: "kimi-for-coding", ContextWindow: new(500000)},
+	}
+	live := db.LLMModels{
+		{ID: "gateway-glm"},
+		{ID: "glm-5.3", ContextWindow: new(150000)},
+		{ID: "kimi-for-coding", InputModalities: []string{"text"}},
+	}
+	ApplyDiscoveredDefaults(live, saved, 0, view)
+	if live[0].ContextWindow != nil || live[1].MaxOutputTokens != nil || live[1].InputModalities != nil || live[2].ContextWindow != nil {
+		t.Fatalf("filled saved or excluded fields: %+v", live)
+	}
+	merged := MergeModels(saved, live, len(saved))
+	if *merged[0].ContextWindow != 150000 || *merged[0].MaxOutputTokens != 1000 || !slices.Equal(merged[0].InputModalities, saved[0].InputModalities) ||
+		*merged[1].ContextWindow != 500000 || *merged[1].MaxOutputTokens != 32768 || !slices.Equal(merged[1].InputModalities, []string{"text"}) {
+		t.Fatalf("wrong merged capabilities: %+v", merged)
+	}
+}

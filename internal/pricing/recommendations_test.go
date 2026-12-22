@@ -5,13 +5,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	s := testStore(t)
+	var endpointCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			endpointCalls.Add(1)
+		}
 		switch r.URL.Path {
 		case "/models":
 			_, _ = io.WriteString(w, `{"data":[
@@ -43,7 +47,22 @@ func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	}
 	initial := s.current.Load().file.Sources[source.name]
 	before := s.Recommendations()
-	s.refreshRecommendations(t.Context(), server.Client(), source.url, initial)
+	s.refreshRecommendations(t.Context(), server.Client(), source.url)
+	if endpointCalls.Load() != 0 || len(initial.Recommendations) != 0 {
+		t.Fatal("price refresh queried endpoints without demand")
+	}
+	for _, id := range []string{"model-1", "private", "model-2", "vendor/model-2", "vendor/model-1", "model-3"} {
+		s.RequestCapacity(id)
+	}
+	if !slices.Equal(s.demand.pending, []string{"vendor/model-2", "vendor/model-1", "vendor/model-3"}) {
+		t.Fatalf("wrong demand: %v", s.demand.pending)
+	}
+	s.refreshRecommendations(t.Context(), server.Client(), source.url)
+	s.RequestCapacity("model-2")
+	s.refreshRecommendations(t.Context(), server.Client(), source.url)
+	if endpointCalls.Load() != 3 {
+		t.Fatalf("duplicate endpoint requests: %d", endpointCalls.Load())
+	}
 	if old, _ := before.Lookup("model-2"); !old.Text || old.ContextWindow != 0 {
 		t.Fatalf("changed initial snapshot: %+v", old)
 	}
@@ -58,7 +77,7 @@ func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	}
 	for _, store := range []*Store{s, reader} {
 		view := store.Recommendations()
-		if ids := slices.Collect(view.IDs()); !slices.Equal(ids, []string{"vendor/model-1", "vendor/model-2"}) {
+		if ids := slices.Sorted(view.IDs()); !slices.Equal(ids, []string{"vendor/model-1", "vendor/model-2"}) {
 			t.Errorf("IDs = %v", ids)
 		}
 		for _, id := range []string{"model-1", "model-3", "model", "other/model-1"} {
@@ -79,7 +98,19 @@ func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	if err := s.refresh(t.Context(), server.Client(), source); err != nil {
 		t.Fatal(err)
 	}
-	s.refreshRecommendations(t.Context(), server.Client(), server.URL+"/missing", s.current.Load().file.Sources[source.name])
+	reader.RequestCapacity("model-2")
+	if len(reader.demand.pending) != 0 {
+		t.Fatal("read-only instance scheduled endpoint request")
+	}
+	s.refreshRecommendations(t.Context(), server.Client(), source.url)
+	if endpointCalls.Load() != 3 {
+		t.Fatal("price update repeated previous demand")
+	}
+	s.RequestCapacity("model-2")
+	s.refreshRecommendations(t.Context(), server.Client(), server.URL+"/missing")
+	if endpointCalls.Load() != 4 {
+		t.Fatal("new demand did not trigger refresh")
+	}
 	if m, _ := s.Recommendations().Lookup("model-2"); m.ContextWindow != 200000 {
 		t.Fatal("failed endpoint lookup discarded cached pair")
 	}
@@ -88,48 +119,6 @@ func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	}
 	if _, ok := s.Recommendations().Lookup("model-2"); ok {
 		t.Fatal("removed model still matched")
-	}
-}
-
-func TestOpenRouterRecommendationsResumeAfterBatchTimeout(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		start int
-		want  bool
-	}{
-		{"resumes at saved position", 4, true},
-		{"stops at timeout from head", 0, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := testStore(t)
-			s.config.RefreshInterval = 40 * time.Millisecond
-			s.recommendationStart = tc.start
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				switch r.URL.Path {
-				case "/models":
-					_, _ = io.WriteString(w, `{"data":[
-						{"id":"vendor/m0","pricing":{"prompt":"0.000001"}},
-						{"id":"vendor/m1","pricing":{"prompt":"0.000002"}},
-						{"id":"vendor/m2","pricing":{"prompt":"0.000003"}},
-						{"id":"vendor/m3","pricing":{"prompt":"0.000004"}},
-						{"id":"vendor/m4","pricing":{"prompt":"0.000005"}}
-					]}`)
-				case "/models/vendor/m4/endpoints":
-					_, _ = io.WriteString(w, `{"data":{"id":"vendor/m4","endpoints":[{"tag":"vendor","context_length":200000,"max_completion_tokens":8192}]}}`)
-				default:
-					<-r.Context().Done()
-				}
-			}))
-			defer server.Close()
-			source := priceSource{"openrouter", server.URL + "/models", Parse}
-			if err := s.refresh(t.Context(), server.Client(), source); err != nil {
-				t.Fatal(err)
-			}
-			s.refreshRecommendations(t.Context(), server.Client(), source.url, s.current.Load().file.Sources[source.name])
-			if _, ok := s.Recommendations().Lookup("vendor/m4"); ok != tc.want {
-				t.Fatalf("vendor/m4 recommendation found = %v, want %v", ok, tc.want)
-			}
-		})
 	}
 }
 

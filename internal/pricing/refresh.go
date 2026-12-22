@@ -19,6 +19,9 @@ type priceSource struct {
 func (s *Store) Start(ctx context.Context) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
+	if !s.config.ReadOnly {
+		workers.Go(func() { s.runCapacityRefresh(ctx, catalogClient(), endpoint) })
+	}
 	if s.config.ReadOnly {
 		workers.Go(func() { s.watch(ctx) })
 	} else {
@@ -30,12 +33,9 @@ func (s *Store) Start(ctx context.Context) func() {
 }
 
 func (s *Store) refreshLoop(ctx context.Context, source priceSource) {
-	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	cached := s.current.Load().file.Sources[source.name]
-	delay := max(time.Duration(0), time.Until(cached.FetchedAt.Add(s.config.RefreshInterval)))
-	if source.name == "openrouter" && cached.Recommendations == nil {
-		delay = 0
-	}
+	client := catalogClient()
+	fetched := s.current.Load().file.Sources[source.name].FetchedAt
+	delay := max(time.Duration(0), time.Until(fetched.Add(s.config.RefreshInterval)))
 	failures := 0
 	for wait(ctx, delay) {
 		err := s.refresh(ctx, client, source)
@@ -52,10 +52,6 @@ func (s *Store) refreshLoop(ctx context.Context, source priceSource) {
 		catalog := s.current.Load().file.Sources[source.name]
 		s.logger.InfoContext(ctx, "model prices refreshed", "source", source.name, "revision", catalog.Revision, "model_count", len(catalog.Models), "fetched_at", catalog.FetchedAt)
 		delay = time.Duration(float64(s.config.RefreshInterval) * (0.9 + rand.Float64()*0.2))
-		if source.name == "openrouter" {
-			s.refreshRecommendations(ctx, client, source.url, catalog)
-			delay = max(0, time.Until(catalog.FetchedAt.Add(delay)))
-		}
 	}
 }
 
@@ -96,6 +92,10 @@ func wait(ctx context.Context, delay time.Duration) bool {
 func retryDelay(failures int) time.Duration {
 	delays := [...]time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute, time.Hour}
 	return delays[min(max(failures-1, 0), len(delays)-1)]
+}
+
+func catalogClient() *http.Client {
+	return &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func fetchCatalog(ctx context.Context, client *http.Client, url string) ([]byte, error) {

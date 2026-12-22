@@ -70,7 +70,7 @@ func (discovery providerModelDiscovery) previewProviderModels(w http.ResponseWri
 		writeLLMProviderError(w, http.StatusBadGateway, llmProviderCodeUpstreamUnavailable, "failed to list models from provider")
 		return
 	}
-	discovery.writePreview(w, models)
+	discovery.writePreview(w, models, nil)
 }
 
 func (discovery providerModelDiscovery) sync(database *db.DB, secretService *secrets.Service, persist bool) http.HandlerFunc {
@@ -120,7 +120,7 @@ func (discovery providerModelDiscovery) syncProviderFromUpstream(w http.Response
 		return
 	}
 	if !persist {
-		discovery.writePreview(w, liveModels)
+		discovery.writePreview(w, liveModels, provider.Models)
 		return
 	}
 	if !discovery.mergeProviderModels(&provider, liveModels) {
@@ -137,7 +137,7 @@ func (discovery providerModelDiscovery) syncProviderFromUpstream(w http.Response
 }
 
 func (discovery providerModelDiscovery) mergeProviderModels(provider *db.LLMProvider, live db.LLMModels) bool {
-	live = llmproviders.ApplyNewModelDefaults(live, nil, discovery.capabilities)
+	llmproviders.ApplyDiscoveredDefaults(live, provider.Models, maxLLMProviderModels-len(provider.Models), discovery.capabilities)
 	merged := llmproviders.MergeModels(provider.Models, live, maxLLMProviderModels)
 	if slices.EqualFunc(provider.Models, merged, func(a, b db.LLMModel) bool {
 		return a.ID == b.ID && a.ContextWindow == b.ContextWindow && a.MaxOutputTokens == b.MaxOutputTokens &&
@@ -149,7 +149,28 @@ func (discovery providerModelDiscovery) mergeProviderModels(provider *db.LLMProv
 	return true
 }
 
-func (discovery providerModelDiscovery) writePreview(w http.ResponseWriter, models db.LLMModels) {
-	models = llmproviders.ApplyNewModelDefaults(models, nil, discovery.capabilities)
+func (discovery providerModelDiscovery) writePreview(w http.ResponseWriter, models, saved db.LLMModels) {
+	if len(models) > maxLLMProviderModels && len(saved) > 0 {
+		known := make(map[string]bool, len(saved))
+		for _, model := range saved {
+			known[model.ID] = true
+		}
+		matched := make(db.LLMModels, 0, maxLLMProviderModels)
+		others := make(db.LLMModels, 0, maxLLMProviderModels)
+		for _, model := range models {
+			if known[model.ID] {
+				matched = append(matched, model)
+			} else if len(others) < maxLLMProviderModels {
+				others = append(others, model)
+			}
+		}
+		models = append(matched, others...)
+	}
+	models = models[:min(len(models), maxLLMProviderModels)]
+	candidates := len(models)
+	if len(saved) >= maxLLMProviderModels {
+		candidates = 0
+	}
+	llmproviders.ApplyDiscoveredDefaults(models, saved, candidates, discovery.capabilities)
 	writeJSON(w, http.StatusOK, previewLLMProviderModelsResponse{Models: models, ModelIDs: models.IDs()})
 }

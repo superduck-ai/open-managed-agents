@@ -58,6 +58,31 @@ func (s *Store) Lookup(modelID string) (Capabilities, bool) {
 	return s.current.Load().lookup(modelID, s.prices.Recommendations())
 }
 
+type Missing struct {
+	Window bool
+	Output bool
+	Inputs bool
+}
+
+func (m Missing) needsCapacity(manual Capabilities) bool {
+	return m.Window && manual.ContextWindow == nil || m.Output && manual.MaxOutputTokens == nil
+}
+
+func (s *Store) ForModel(id string, missing Missing) Capabilities {
+	if s == nil {
+		return Capabilities{}
+	}
+	current := s.current.Load()
+	manual := current.index[id]
+	if missing.needsCapacity(manual) {
+		s.prices.RequestCapacity(id)
+	} else if !missing.Inputs || manual.InputModalities != nil {
+		return manual.clone()
+	}
+	c, _ := current.lookup(id, s.prices.Recommendations())
+	return c
+}
+
 func (s *snapshot) lookup(id string, fallback pricing.Recommendations) (Capabilities, bool) {
 	configured, ok := s.index[id]
 	c := configured.clone()

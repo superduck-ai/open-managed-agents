@@ -13,6 +13,11 @@ import (
 	"time"
 )
 
+type modelInputs struct {
+	Text  bool `json:"text,omitzero"`
+	Image bool `json:"image,omitzero"`
+}
+
 type ModelRecommendation struct {
 	ContextWindow   int  `json:"context_window,omitzero"`
 	MaxOutputTokens int  `json:"max_output_tokens,omitzero"`
@@ -21,91 +26,140 @@ type ModelRecommendation struct {
 }
 
 type Recommendations struct {
-	models map[string]ModelRecommendation
-	ids    []string
+	source *snapshot
 }
 
 func (s *Store) Recommendations() Recommendations {
 	if s == nil {
 		return Recommendations{}
 	}
-	return s.current.Load().recommendations
+	return Recommendations{source: s.current.Load()}
 }
 
 func (r Recommendations) Lookup(id string) (ModelRecommendation, bool) {
-	m, ok := r.models[id]
-	return m, ok
+	if r.source == nil {
+		return ModelRecommendation{}, false
+	}
+	key := r.source.indexes["openrouter"][id].SourceModel
+	if key == "" {
+		return ModelRecommendation{}, false
+	}
+	catalog := r.source.file.Sources["openrouter"]
+	m := catalog.Recommendations[key]
+	if inputs, ok := catalog.Inputs[key]; ok {
+		m.Text, m.Image = inputs.Text, inputs.Image
+	}
+	return m, m != (ModelRecommendation{})
 }
 
-func (r Recommendations) IDs() iter.Seq[string] { return slices.Values(r.ids) }
-
-func catalogRecommendations(entries []CatalogPrice, previous map[string]ModelRecommendation) map[string]ModelRecommendation {
-	next := make(map[string]ModelRecommendation, len(entries))
-	for _, entry := range entries {
-		m := previous[entry.Model]
-		m.Text, m.Image = entry.inputs.Text, entry.inputs.Image
-		if m != (ModelRecommendation{}) {
-			next[entry.Model] = m
+func (r Recommendations) IDs() iter.Seq[string] {
+	return func(yield func(string) bool) {
+		if r.source == nil {
+			return
+		}
+		for id, price := range r.source.indexes["openrouter"] {
+			if id != price.SourceModel {
+				continue
+			}
+			if _, ok := r.Lookup(id); ok && !yield(id) {
+				return
+			}
 		}
 	}
-	return next
 }
 
-func indexRecommendations(s *snapshot) Recommendations {
-	catalog := s.file.Sources["openrouter"].Recommendations
-	models := make(map[string]ModelRecommendation, len(catalog))
-	ids := make([]string, 0, len(catalog))
-	for id, price := range s.indexes["openrouter"] {
-		m := catalog[price.SourceModel]
-		if !validEndpointCapacity(m.ContextWindow, m.MaxOutputTokens) {
-			m.ContextWindow, m.MaxOutputTokens = 0, 0
-		}
-		if m == (ModelRecommendation{}) {
-			continue
-		}
-		models[id] = m
-		if id == price.SourceModel {
-			ids = append(ids, id)
-		}
-	}
-	slices.Sort(ids)
-	return Recommendations{models: models, ids: ids}
+type capacityDemand struct {
+	mu         sync.Mutex
+	generation time.Time
+	requested  map[string]bool
+	pending    []string
+	wake       chan struct{}
 }
 
-func (s *Store) refreshRecommendations(ctx context.Context, client *http.Client, modelsURL string, catalog sourceSnapshot) {
-	batch, cancel := context.WithTimeout(ctx, min(5*time.Minute, s.config.RefreshInterval))
-	defer cancel()
-	all := slices.Sorted(maps.Keys(catalog.Models))
-	if len(all) == 0 {
+func (s *Store) RequestCapacity(modelID string) {
+	if s == nil || s.config.ReadOnly {
 		return
 	}
-	start := s.recommendationStart % len(all)
-	ids := slices.Concat(all[start:], all[:start])
+	d := &s.demand
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	current := s.current.Load()
+	id := current.indexes["openrouter"][modelID].SourceModel
+	if id == "" {
+		return
+	}
+	generation := current.file.Sources["openrouter"].FetchedAt
+	if generation != d.generation {
+		d.generation = generation
+		d.requested = make(map[string]bool)
+		d.pending = nil
+	}
+	if d.requested[id] {
+		return
+	}
+	d.requested[id] = true
+	d.pending = append(d.pending, id)
+	d.signal()
+}
+
+func (d *capacityDemand) signal() {
+	select {
+	case d.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) runCapacityRefresh(ctx context.Context, client *http.Client, modelsURL string) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.demand.wake:
+			s.refreshRecommendations(ctx, client, modelsURL)
+		}
+	}
+}
+
+func (s *Store) refreshRecommendations(ctx context.Context, client *http.Client, modelsURL string) {
+	d := &s.demand
+	d.mu.Lock()
+	count := min(64, len(d.pending))
+	ids := d.pending[:count]
+	d.pending = d.pending[count:]
+	if len(d.pending) > 0 {
+		d.signal()
+	}
+	catalog := s.current.Load().file.Sources["openrouter"]
+	current := catalog.FetchedAt == d.generation
+	d.mu.Unlock()
+	if len(ids) == 0 || !current {
+		return
+	}
+	batch, cancel := context.WithTimeout(ctx, min(5*time.Minute, s.config.RefreshInterval))
+	defer cancel()
+
 	results := make([]openRouterEndpoint, len(ids))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
-	for range 4 {
+	for range min(4, len(ids)) {
 		workers.Go(func() {
 			for i := range jobs {
 				results[i] = fetchEndpoint(batch, client, modelsURL, ids[i])
 			}
 		})
 	}
-	sent := 0
 	for i := range ids {
 		if batch.Err() != nil {
 			break
 		}
 		jobs <- i
-		sent++
 	}
 	close(jobs)
 	workers.Wait()
-	s.recommendationStart = (start + sent) % len(all)
 	if ctx.Err() != nil {
 		return
 	}
-	next := make(map[string]ModelRecommendation, len(all))
+	next := make(map[string]ModelRecommendation, len(catalog.Recommendations)+len(ids))
 	maps.Copy(next, catalog.Recommendations)
 	selected := 0
 	for i, e := range results {
@@ -117,7 +171,7 @@ func (s *Store) refreshRecommendations(ctx context.Context, client *http.Client,
 		next[ids[i]] = m
 		selected++
 	}
-	s.logger.InfoContext(ctx, "refreshed OpenRouter model recommendations", "selected", selected, "model_count", len(all))
+	s.logger.InfoContext(ctx, "refreshed OpenRouter model recommendations", "selected", selected, "model_count", len(ids))
 	if maps.Equal(catalog.Recommendations, next) {
 		return
 	}

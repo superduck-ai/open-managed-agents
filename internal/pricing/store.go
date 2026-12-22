@@ -18,13 +18,14 @@ import (
 )
 
 type CatalogPrice struct {
-	inputs   ModelRecommendation
+	inputs   modelInputs
 	Model    string             `json:"model"`
 	Price    billing.ModelPrice `json:"price"`
 	Original jsontext.Value     `json:"original"`
 }
 
 type sourceSnapshot struct {
+	Inputs          map[string]modelInputs         `json:"inputs,omitempty"`
 	Recommendations map[string]ModelRecommendation `json:"recommendations,omitempty"`
 	FetchedAt       time.Time                      `json:"fetched_at"`
 	Revision        string                         `json:"revision"`
@@ -37,21 +38,21 @@ type fileSnapshot struct {
 }
 
 type snapshot struct {
-	recommendations Recommendations
-	file            fileSnapshot
-	indexes         map[string]map[string]billing.ModelPrice
+	file    fileSnapshot
+	indexes map[string]map[string]billing.ModelPrice
 }
 
 type Store struct {
-	config              config.PricingConfig
-	logger              *slog.Logger
-	current             atomic.Pointer[snapshot]
-	writeMu             sync.Mutex
-	recommendationStart int
+	demand  capacityDemand
+	config  config.PricingConfig
+	logger  *slog.Logger
+	current atomic.Pointer[snapshot]
+	writeMu sync.Mutex
 }
 
 func NewStore(cfg config.PricingConfig, logger *slog.Logger) *Store {
 	s := &Store{config: cfg, logger: logging.LoggerOrDefault(logger)}
+	s.demand.wake = make(chan struct{}, 1)
 	s.current.Store(&snapshot{file: fileSnapshot{SchemaVersion: 1, Sources: map[string]sourceSnapshot{}}, indexes: map[string]map[string]billing.ModelPrice{}})
 	return s
 }
@@ -94,7 +95,18 @@ func (s *Store) Replace(source string, entries []CatalogPrice) error {
 	defer s.writeMu.Unlock()
 	file := s.current.Load().file
 	if source == "openrouter" {
-		next.Recommendations = catalogRecommendations(entries, file.Sources[source].Recommendations)
+		next.Inputs = make(map[string]modelInputs, len(entries))
+		next.Recommendations = make(map[string]ModelRecommendation)
+		for _, entry := range entries {
+			if entry.inputs != (modelInputs{}) {
+				next.Inputs[entry.Model] = entry.inputs
+			}
+			old := file.Sources[source].Recommendations[entry.Model]
+			if old.ContextWindow > 0 {
+				old.Text, old.Image = false, false
+				next.Recommendations[entry.Model] = old
+			}
+		}
 	}
 	return s.publish(file, source, next)
 }
@@ -138,7 +150,12 @@ func decodeSnapshot(data []byte) (*snapshot, error) {
 		}
 		result.indexes[source] = index
 	}
-	result.recommendations = indexRecommendations(result)
+	for id, m := range file.Sources["openrouter"].Recommendations {
+		if !validEndpointCapacity(m.ContextWindow, m.MaxOutputTokens) {
+			m.ContextWindow, m.MaxOutputTokens = 0, 0
+			file.Sources["openrouter"].Recommendations[id] = m
+		}
+	}
 	return result, nil
 }
 

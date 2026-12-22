@@ -119,22 +119,6 @@ func TestProviderModelPreviewReadsMappedCapabilitiesAndFillsMissingFields(t *tes
 	}
 }
 
-func TestProviderModelPreviewKeepsModelsBeyondLimit(t *testing.T) {
-	models := make(db.LLMModels, 101)
-	for i := range models {
-		models[i] = db.LLMModel{ID: fmt.Sprintf("model-%03d", i+1)}
-	}
-	response := httptest.NewRecorder()
-	providerModelDiscovery{}.writePreview(response, models)
-	var preview previewLLMProviderModelsResponse
-	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &preview) != nil {
-		t.Fatalf("模型预览失败：%d %s", response.Code, response.Body)
-	}
-	if len(preview.Models) != 101 || preview.ModelIDs[100] != "model-101" {
-		t.Fatalf("预览截断了模型：models=%d last=%q", len(preview.Models), preview.ModelIDs[len(preview.ModelIDs)-1])
-	}
-}
-
 func TestProviderModelsValidation(t *testing.T) {
 	for _, models := range []string{`[{"id":"model","image_input":{"max_images":-1}}]`, `[{"id":"model","image_input":{"max_image_bytes":33554433}}]`, `[{"id":"model","image_input":{"max_pixels":1.5}}]`, `[{"id":"model","context_window":0}]`, `[{"id":"model","max_output_tokens":0}]`, `[{"id":"model","context_window":-1}]`, `[{"id":"model","max_output_tokens":1.5}]`, `[{"id":"model","context_window":9007199254740992}]`, `[{"id":"model","input_modalities":[]}]`, `[{"id":"model","input_modalities":["audio"]}]`, `[{"id":"model","input_modalities":["text","text"]}]`, `[{"id":""}]`, `[{"id":"model"},{"id":"model"}]`} {
 		request := httptest.NewRequest(http.MethodPut, "/", strings.NewReader(`{"name":"Provider","base_url":"https://models.example.com","models":`+models+`}`))
@@ -205,5 +189,40 @@ func TestProviderNameRejectsLongValuesAndDefaultsToFinalID(t *testing.T) {
 		if !ok || name != test.want {
 			t.Fatalf("name %q with ID %q=%q (%v)", test.name, test.slug, name, ok)
 		}
+	}
+}
+
+func TestPreviewRecommendsAllSelectableCandidatesAndKeepsSavedTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capabilities.json")
+	if err := os.WriteFile(path, []byte(`{"version":1,"models":[{"id":"second","context_window":200000},{"id":"last","context_window":250000}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := modelcaps.NewStore(path, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery := providerModelDiscovery{capabilities: catalog}
+	saved := make(db.LLMModels, 0, maxLLMProviderModels)
+	for i := range maxLLMProviderModels - 1 {
+		saved = append(saved, db.LLMModel{ID: fmt.Sprintf("saved-%d", i)})
+	}
+	preview := func(models db.LLMModels) db.LLMModels {
+		w := httptest.NewRecorder()
+		discovery.writePreview(w, models, saved)
+		var reply previewLLMProviderModelsResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.Models
+	}
+	candidates := preview(db.LLMModels{{ID: "first"}, {ID: "second"}})
+	if len(candidates) != 2 || candidates[1].ContextWindow == nil {
+		t.Fatal("second candidate was skipped with one free slot")
+	}
+	saved = append(saved, db.LLMModel{ID: "last"})
+	live := append(db.LLMModels{{ID: "second"}}, saved...)
+	matches := preview(live)
+	if len(matches) != maxLLMProviderModels || matches[len(matches)-1].ID != "last" || matches[len(matches)-1].ContextWindow == nil {
+		t.Fatal("saved model beyond preview cutoff was skipped")
 	}
 }

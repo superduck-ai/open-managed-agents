@@ -17,6 +17,7 @@ const outputSchema = z.array(
     z.object({
       type: z.literal('message'),
       status: z.literal('completed').optional(),
+      phase: z.string().optional(),
       content: z.array(
         z.union([
           z.object({ type: z.literal('output_text'), text: z.string() }),
@@ -43,7 +44,11 @@ function responseInput(messages: BuilderMessage[]) {
     for (const block of content) {
       switch (block.type) {
         case 'text':
-          items.push({ role, content: block.text });
+          items.push({
+            role,
+            content: block.text,
+            ...(role === 'assistant' && typeof block.phase === 'string' && block.phase ? { phase: block.phase } : {}),
+          });
           break;
         case 'reasoning':
           items.push(block);
@@ -78,7 +83,7 @@ function completedTurn(output: unknown): BuilderTurn {
     } else {
       for (const part of item.content) {
         if (part.type === 'refusal') throw new Error(part.refusal);
-        if (part.text) content.push({ type: 'text', text: part.text });
+        if (part.text) content.push({ type: 'text', text: part.text, ...(item.phase ? { phase: item.phase } : {}) });
       }
     }
   }

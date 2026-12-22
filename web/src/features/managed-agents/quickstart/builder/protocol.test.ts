@@ -243,6 +243,49 @@ test('Responses rejects truncated, failed, malformed and duplicate calls before 
   }
 });
 
+test('Responses preserves message phase through history replay', async () => {
+  const bodies: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return stream([
+      {
+        type: 'response.completed',
+        response: {
+          status: 'completed',
+          output:
+            bodies.length === 1
+              ? [
+                  {
+                    type: 'message',
+                    phase: 'commentary',
+                    content: [{ type: 'output_text', text: 'Checking sources.' }],
+                  },
+                  {
+                    type: 'message',
+                    phase: 'final_answer',
+                    content: [{ type: 'output_text', text: 'Done.' }],
+                  },
+                ]
+              : [{ type: 'message', content: [{ type: 'output_text', text: 'Next' }] }],
+        },
+      },
+    ]);
+  }) as typeof fetch;
+  const base = input('responses');
+  const first = await streamBuilderTurn(base);
+  expect(first.message.content).toEqual([
+    { type: 'text', text: 'Checking sources.', phase: 'commentary' },
+    { type: 'text', text: 'Done.', phase: 'final_answer' },
+  ]);
+  const second = await streamBuilderTurn({ ...base, messages: [...base.messages, first.message] });
+  expect(bodies[1].input).toEqual([
+    { role: 'user', content: 'Build an extractor' },
+    { role: 'assistant', content: 'Checking sources.', phase: 'commentary' },
+    { role: 'assistant', content: 'Done.', phase: 'final_answer' },
+  ]);
+  expect(second.message.content).toEqual([{ type: 'text', text: 'Next' }]);
+});
+
 test('Responses streams text and uses the completed output once through the scoped proxy', async () => {
   setConsoleRequestContext({ csrfToken: 'csrf_test' });
   const partial: string[] = [];

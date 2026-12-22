@@ -360,6 +360,7 @@ function SessionOverviewPanel({
   const agentReference = objectRecord(session.agent);
   const agentId = typeof agentReference.id === 'string' ? agentReference.id : '';
   const costPoints = useMemo(() => buildInspectorCostPoints(events), [events]);
+  const usage = useMemo(() => latestSessionUsage(events, session.usage), [events, session.usage]);
   const latestCostPoint = costPoints.at(-1);
   const listCost = latestCostPoint
     ? { amount: latestCostPoint.cents / 100, currency: latestCostPoint.currency }
@@ -432,7 +433,7 @@ function SessionOverviewPanel({
       <InspectorFacts rows={rows} />
       <Separator className="mt-5 bg-border/60" />
       <SessionCostSection
-        usage={latestSessionUsage(events, session.usage)}
+        usage={usage}
         firstEventAt={events[0] ? sessionEventProcessedTimestamp(events[0]) || sessionEventTimestamp(events[0]) : 0}
         hoveredEventId={hoveredEventId}
         listCost={listCost}

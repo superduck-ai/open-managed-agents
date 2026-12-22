@@ -72,6 +72,24 @@ describe("original dsh loop over CCRv2", () => {
     }
   });
 
+  test("a failed request after switching models cannot reuse the previous usage", async () => {
+    const b = backend();
+    b.a.launch.models!.other = { ...b.a.launch.models!["test-model"]!, context_window: 128000 };
+    const { session } = await open(b);
+    await session.receive("initial", { content: "hello" });
+    expect(b.workerMetadata.oma_context_usage).toBeDefined();
+    await session.receive("change", {
+      type: "control_request", request_id: "change", request: { subtype: "set_model", model: "other" },
+    });
+    b.onModel = async () => Response.json({ type: "error", error: { type: "invalid_request_error", message: "failed" } }, { status: 400 });
+    await session.receive("failed", { content: "continue" });
+    expect(b.publicLog.get("failed_failed_result")?.is_error).toBe(true);
+    expect(b.workerMetadata.oma_context_usage).toBeUndefined();
+    b.onModel = async () => textEvents("ok");
+    await session.receive("retry", { content: "retry" });
+    expect(b.workerMetadata.oma_context_usage).toMatchObject({ capacity: 128000 });
+  });
+
   test("publishes only the main session's native context counts once usage exists", async () => {
     const b = backend();
     b.modelScript = [textEvents("first")];

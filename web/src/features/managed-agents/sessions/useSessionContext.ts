@@ -14,8 +14,11 @@ export function useSessionContext(
   const model = mainLane ? sessionComposerModel(session?.agent, events ?? []) : '';
   const sessionId = session?.id ?? '';
   const enabled = Boolean(mainLane && orgUuid && activeWorkspaceId && sessionId);
-  const query = useQuery({
-    queryKey: ['console', 'session-context', orgUuid, activeWorkspaceId, sessionId, session?.status],
+  const scope = ['console', 'session-context', orgUuid, activeWorkspaceId, sessionId];
+  const query = useQuery<ContextReading | null>({
+    queryKey: [...scope, session?.status],
+    placeholderData: (previous, query) =>
+      scope.every((key, index) => query?.queryKey[index] === key) ? previous : undefined,
     queryFn: ({ signal }) =>
       consoleApi<ContextReading | null>(
         `/api/console/organizations/${encodeURIComponent(orgUuid)}/workspaces/${encodeURIComponent(activeWorkspaceId)}/sessions/${encodeURIComponent(sessionId)}/context`,

@@ -51,16 +51,34 @@ export type ContextReading = {
 };
 
 export function latestSessionUsage(events: QuickstartSessionEvent[], sessionUsage: unknown) {
-  const detail = parseSessionUsage(sessionUsage);
-  const detailTotal = tokenReading(detail)?.total ?? 0;
-  for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].type !== 'session.usage' || !events[i].usage) continue;
-    const snapshot = parseSessionUsage(events[i].usage);
-    const tokens = tokenReading(snapshot);
-    if (tokens && tokens.total >= detailTotal) return snapshot;
-    break;
+  let lastUsage: unknown;
+  const requests = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  for (const event of events) {
+    if (event.type === 'session.usage' && event.usage) lastUsage = event.usage;
+    if (event.type !== 'span.model_request_end' || !event.model_usage) continue;
+    const request = parseSessionUsage(event.model_usage);
+    requests.input += request.input;
+    requests.output += request.output;
+    requests.cacheRead += request.cacheRead;
+    requests.cacheWrite += request.cacheWrite;
   }
-  return detailTotal ? detail : undefined;
+
+  const detail = parseSessionUsage(sessionUsage);
+  const snapshot = parseSessionUsage(lastUsage);
+  const detailTotal = tokenReading(detail)?.total ?? 0;
+  const eventTotal = tokenReading(snapshot)?.total ?? 0;
+  const useEvent = eventTotal >= detailTotal && eventTotal > 0;
+  const usage = useEvent ? snapshot : detail;
+  const source = objectRecord(useEvent ? lastUsage : sessionUsage);
+  if (
+    source.cache_creation_input_tokens == null &&
+    requests.input === usage.input &&
+    requests.output === usage.output &&
+    requests.cacheRead === usage.cacheRead
+  ) {
+    usage.cacheWrite = Math.max(usage.cacheWrite, requests.cacheWrite);
+  }
+  return tokenReading(usage) ? usage : undefined;
 }
 
 function isTokenCount(value: number) {

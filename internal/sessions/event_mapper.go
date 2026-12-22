@@ -11,7 +11,7 @@ import (
 	"uuid"
 
 	"github.com/superduck-ai/open-managed-agents/internal/agentsnapshot"
-	"github.com/superduck-ai/open-managed-agents/internal/billing"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
@@ -182,32 +182,19 @@ func (h *Handler) sessionEventsFromCodeSessionPayload(ctx context.Context, sessi
 		})
 		if eventType == "span.model_request_end" {
 			var usage struct {
-				ModelUsage billing.Usage `json:"model_usage"`
+				ModelUsage codesessions.ModelRequestUsage `json:"model_usage"`
 			}
 			if err := json.Unmarshal(payloadRaw, &usage); err != nil {
 				return nil, err
 			}
-			events[len(events)-1].UsageIncrement = sessionUsageIncrement(usage.ModelUsage)
+			increment := &db.SessionUsageIncrement{InputTokens: usage.ModelUsage.InputTokens, OutputTokens: usage.ModelUsage.OutputTokens, CacheReadInputTokens: usage.ModelUsage.CacheReadInputTokens}
+			if cache := usage.ModelUsage.CacheCreation; cache != nil {
+				increment.CacheCreation5mInputTokens, increment.CacheCreation1hInputTokens = cache.Ephemeral5mInputTokens, cache.Ephemeral1hInputTokens
+			}
+			events[len(events)-1].UsageIncrement = increment
 		}
 	}
 	return events, nil
-}
-
-func sessionUsageIncrement(usage billing.Usage) *db.SessionUsageIncrement {
-	increment := &db.SessionUsageIncrement{
-		InputTokens:              usage.InputTokens,
-		OutputTokens:             usage.OutputTokens,
-		CacheReadInputTokens:     usage.CacheReadTokens,
-		CacheCreationInputTokens: usage.CacheWriteTokens,
-	}
-	if cache := usage.CacheCreation; cache != nil {
-		increment.CacheCreation5mInputTokens = cache.FiveMinutes
-		increment.CacheCreation1hInputTokens = cache.OneHour
-		if cache.FiveMinutes != nil || cache.OneHour != nil {
-			increment.CacheCreationInputTokens = new(usage.Tokens().CacheCreationInputTokens)
-		}
-	}
-	return increment
 }
 
 func (h *Handler) populateThreadCoordinationAgentNames(ctx context.Context, session db.Session, eventType string, payload map[string]any) error {

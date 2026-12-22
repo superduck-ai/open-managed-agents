@@ -9,12 +9,18 @@
             COUNT(*) AS model_request_end_count,
             COALESCE(SUM(CASE WHEN e.payload->'billing'->>'list_cost' ~ '^[0-9]+$'
                 THEN CAST(e.payload->'billing'->>'list_cost' AS bigint) END), 0) AS list_cost_cents,
-            COALESCE(SUM(CASE WHEN u.data->>'input_tokens' ~ '^[0-9]+$' THEN CAST(u.data->>'input_tokens' AS bigint) END), 0) AS input_tokens,
-            COALESCE(SUM(CASE WHEN u.data->>'output_tokens' ~ '^[0-9]+$' THEN CAST(u.data->>'output_tokens' AS bigint) END), 0) AS output_tokens,
-            COALESCE(SUM(CASE WHEN u.data->>'cache_read_input_tokens' ~ '^[0-9]+$' THEN CAST(u.data->>'cache_read_input_tokens' AS bigint) END), 0) AS cache_read_input_tokens,
-            COALESCE(SUM(COALESCE(writes.total, writes.five_minutes + writes.one_hour)), 0) AS cache_creation_input_tokens,
-            COALESCE(SUM(writes.five_minutes), 0) AS cache_write_5m_tokens,
-            COALESCE(SUM(writes.one_hour), 0) AS cache_write_1h_tokens,
+            COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->>'input_tokens' ~ '^[0-9]+$'
+                THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->>'input_tokens' AS bigint) END), 0) AS input_tokens,
+            COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->>'output_tokens' ~ '^[0-9]+$'
+                THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->>'output_tokens' AS bigint) END), 0) AS output_tokens,
+            COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->>'cache_read_input_tokens' ~ '^[0-9]+$'
+                THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->>'cache_read_input_tokens' AS bigint) END), 0) AS cache_read_input_tokens,
+            COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->>'cache_creation_input_tokens' ~ '^[0-9]+$'
+                THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->>'cache_creation_input_tokens' AS bigint) END), 0) AS cache_creation_input_tokens,
+            COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_5m_input_tokens' ~ '^[0-9]+$'
+                THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_5m_input_tokens' AS bigint) END), 0) AS cache_write_5m_tokens,
+            COALESCE(SUM(CASE WHEN COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_1h_input_tokens' ~ '^[0-9]+$'
+                THEN CAST(COALESCE(e.payload->'model_usage', e.payload->'usage')->'cache_creation'->>'ephemeral_1h_input_tokens' AS bigint) END), 0) AS cache_write_1h_tokens,
             (
                 SELECT COUNT(*)
                 FROM session_events result
@@ -33,16 +39,6 @@
                 AND (#{params.ThreadExternalID} = '' OR result.thread_external_id = #{params.ThreadExternalID})
             ) AS web_search_requests
         FROM session_events e
-        CROSS JOIN LATERAL (SELECT COALESCE(e.payload->'model_usage', e.payload->'usage') AS data) u
-        CROSS JOIN LATERAL (
-            SELECT
-                CASE WHEN u.data->>'cache_creation_input_tokens' ~ '^[0-9]+$'
-                    THEN CAST(u.data->>'cache_creation_input_tokens' AS bigint) END AS total,
-                CASE WHEN u.data->'cache_creation'->>'ephemeral_5m_input_tokens' ~ '^[0-9]+$'
-                    THEN CAST(u.data->'cache_creation'->>'ephemeral_5m_input_tokens' AS bigint) ELSE 0 END AS five_minutes,
-                CASE WHEN u.data->'cache_creation'->>'ephemeral_1h_input_tokens' ~ '^[0-9]+$'
-                    THEN CAST(u.data->'cache_creation'->>'ephemeral_1h_input_tokens' AS bigint) ELSE 0 END AS one_hour
-        ) writes
         WHERE e.workspace_uuid = #{params.WorkspaceUUID}
         AND e.session_external_id = #{params.SessionExternalID}
         AND e.event_type = 'span.model_request_end'

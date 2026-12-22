@@ -17,7 +17,7 @@ const outputSchema = z.array(
     z.object({
       type: z.literal('message'),
       status: z.literal('completed').optional(),
-      phase: z.string().optional(),
+      phase: z.string().nullish(),
       content: z.array(
         z.union([
           z.object({ type: z.literal('output_text'), text: z.string() }),

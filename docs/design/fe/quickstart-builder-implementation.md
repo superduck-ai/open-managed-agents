@@ -91,7 +91,7 @@ Builder 通过组织目录解析实际 Provider，按 `api_backend` 选择 Messa
 
 Responses 使用 `POST /api/organizations/{orgUuid}/proxy/v1/responses`。系统提示写入 `instructions`，对话历史写入 `input`，设置 `stream: true` 和 `store: false`。描述优化只发送文本。构建对话将工具声明转换成扁平的函数定义，设置 `strict: false` 以支持可选参数，并关闭并行调用。
 
-界面根据 `response.output_text.delta` 更新预览。Builder 从 `response.completed` 的完整 `response.output` 读取最终文本和工具参数，按输出顺序生成历史记录。失败、截断、未完成的工具或非法参数均不会触发工具执行。下一轮按 `call_id` 配对 `function_call` 和 `function_call_output`，在工具结果之后附加阶段上下文。上游返回的加密推理项随历史按原顺序回传给 Responses。
+界面根据 `response.output_text.delta` 更新预览。Builder 从 `response.completed` 的完整 `response.output` 读取最终文本和工具参数，按输出顺序生成历史记录。回放助手消息时保留 `commentary`、`final_answer` 等非空 `phase` 值，字段缺失或值为 `null` 时省略该字段。失败、截断、未完成的工具或非法参数均不会触发工具执行。下一轮按 `call_id` 配对 `function_call` 和 `function_call_output`，在工具结果之后附加阶段上下文。上游返回的加密推理项随历史按原顺序回传给 Responses。
 
 Console POST 流请求携带 CSRF，资源请求继续使用现有 SDK client 与服务端工作区权限。界面暂停和确认不替代服务端 RBAC。
 

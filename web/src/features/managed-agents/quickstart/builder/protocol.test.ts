@@ -243,7 +243,7 @@ test('Responses rejects truncated, failed, malformed and duplicate calls before 
   }
 });
 
-test('Responses preserves message phase through history replay', async () => {
+test('Responses preserves message phases and omits null phases during history replay', async () => {
   const bodies: Record<string, unknown>[] = [];
   globalThis.fetch = (async (_url, init) => {
     bodies.push(JSON.parse(String(init?.body)));
@@ -262,6 +262,11 @@ test('Responses preserves message phase through history replay', async () => {
                   },
                   {
                     type: 'message',
+                    phase: null,
+                    content: [{ type: 'output_text', text: 'Sources found.' }],
+                  },
+                  {
+                    type: 'message',
                     phase: 'final_answer',
                     content: [{ type: 'output_text', text: 'Done.' }],
                   },
@@ -275,12 +280,14 @@ test('Responses preserves message phase through history replay', async () => {
   const first = await streamBuilderTurn(base);
   expect(first.message.content).toEqual([
     { type: 'text', text: 'Checking sources.', phase: 'commentary' },
+    { type: 'text', text: 'Sources found.' },
     { type: 'text', text: 'Done.', phase: 'final_answer' },
   ]);
   const second = await streamBuilderTurn({ ...base, messages: [...base.messages, first.message] });
   expect(bodies[1].input).toEqual([
     { role: 'user', content: 'Build an extractor' },
     { role: 'assistant', content: 'Checking sources.', phase: 'commentary' },
+    { role: 'assistant', content: 'Sources found.' },
     { role: 'assistant', content: 'Done.', phase: 'final_answer' },
   ]);
   expect(second.message.content).toEqual([{ type: 'text', text: 'Next' }]);

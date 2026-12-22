@@ -72,7 +72,7 @@ test('Responses improves a draft, executes a tool once and continues with its re
   resetTestDom('/workspaces/default/agent-quickstart');
   const completed = (...output: unknown[]) =>
     `data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output } })}\n\n`;
-  const message = (text: string) => ({ type: 'message', content: [{ type: 'output_text', text }] });
+  const message = (text: string) => ({ type: 'message', phase: null, content: [{ type: 'output_text', text }] });
   const reasoning = { type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque', summary: [] };
   const call = {
     type: 'function_call',

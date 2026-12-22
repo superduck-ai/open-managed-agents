@@ -55,15 +55,27 @@ flowchart LR
 
 ## API backend
 
-Provider 表单使用共享 shadcn Select 选择 `messages` 或 `chat_completions`，暂不开放选择 `responses`。
-底层保留 Responses 适配；已有 Responses 配置编辑时显示并保留当前协议，不作为下拉选项提供。
+新建和编辑 Provider 时，可以在协议下拉框选择 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses。
 未指定协议时默认为 Messages。三个协议分别显示服务端追加的 `/v1/messages`、
 `/v1/chat/completions`、`/v1/responses` 路径。
 Base URL 仍填写 API 根地址，允许路径前缀，不重复填写 `/v1`。
 
 创建、编辑和模型预览请求均携带 `api_backend`；模型同步由后端使用已保存的 backend。
 模型增删等局部操作的完整 Provider 更新也必须保留该字段，避免将 Chat Completions 配置重置为 Messages。
-组件测试覆盖可选 backend、模型发现、创建与编辑保留，并确认 Responses 不可选、已有配置编辑保存仍保留该协议；请求地址归一化继续覆盖 Responses。
+组件测试覆盖三种协议的地址预览、模型发现、新建和编辑保存，以及已有 Responses 配置的保留。
+
+通过组织 Provider API 创建或更新连接时，使用 `"api_backend": "responses"`。本地开发也可以在
+`~/.oma-dev/model-providers.yaml` 的 `providers` 列表中配置，沿用 `config/model-providers.example.yaml` 的结构。初始化前请填入上游地址、API 密钥和模型 ID；密钥也可以改用 `api_key_env` 或 `api_key_file`。
+
+```yaml
+- name: OpenAI Responses
+  slug: openai-responses
+  api_backend: responses
+  base_url: https://gateway.example.com
+  api_key: "your-api-key"
+  model_ids:
+    - your-model-id
+```
 
 ## 组织 LLM 配置
 
@@ -137,4 +149,4 @@ Provider 表单在 Base URL 下用简短的“请求地址：”展示当前 URL
 
 API 地址下仅保留实际请求地址预览，去除协议路径的说明段落；完整地址归一化和 DeepSeek 模型发现行为保持不变。中英文保持相同信息密度。
 
-Responses 可用于 API 调用及 Brain 会话；Agent Builder 当前仅支持 Messages 和 Chat Completions，选择 Responses 时明确报错，不转发为其他协议。
+Responses 可用于 API 调用、Brain 会话以及 Agent Builder 的描述优化和构建对话。Builder 根据组织模型目录中的 `api_backend` 选择对应的组织代理。

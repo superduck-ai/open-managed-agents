@@ -174,7 +174,8 @@ func (w *channelWorker) sessionFor(ctx context.Context, msg *channelMessage, sco
 	if err != nil {
 		return "", err
 	}
-	metadata := channelSessionMetadata(w.record, msg, scopeKey)
+	version := parseChannelMounts(w.record.Mounts).AgentVersion
+	metadata := channelSessionMetadata(w.record, msg, scopeKey, version)
 	metadata["channel_resources"] = resources.Fingerprint
 	metadata["credential_binding_mode"] = "first_vault"
 	if personalID != "" {
@@ -184,7 +185,7 @@ func (w *channelWorker) sessionFor(ctx context.Context, msg *channelMessage, sco
 		metadata["personal_vault_id"] = personalID
 		metadata["oauth_vault_id"] = personalID
 	}
-	created, err := w.supervisor.oma.createSession(ctx, apiKey, w.record.AgentExternalID, parseChannelMounts(w.record.Mounts).AgentVersion, environmentID, channelSessionTitle(msg.Content), metadata, resources.Resources, resources.VaultIDs)
+	created, err := w.supervisor.oma.createSession(ctx, apiKey, w.record.AgentExternalID, version, environmentID, channelSessionTitle(msg.Content), metadata, resources.Resources, resources.VaultIDs)
 	if err != nil {
 		return "", err
 	}
@@ -194,12 +195,12 @@ func (w *channelWorker) sessionFor(ctx context.Context, msg *channelMessage, sco
 	return created, nil
 }
 
-func channelSessionMetadata(record db.ChannelRecord, msg *channelMessage, scopeKey string) map[string]string {
+func channelSessionMetadata(record db.ChannelRecord, msg *channelMessage, scopeKey string, version int) map[string]string {
 	metadata := map[string]string{"source": record.ChannelType, "channel_id": record.ExternalID, "app_id": record.AppID, "scope_id": scopeKey, "chat_type": channelChatType(msg.ChatType), "actor_id": msg.UserID}
 	if isDirectTopicScope(msg.ChatType, scopeKey) || groupOAuth(record, msg.ChatType) {
 		metadata["chat_id"] = msg.ChatID
 	}
-	if version := parseChannelMounts(record.Mounts).AgentVersion; version > 0 {
+	if version > 0 {
 		metadata["agent_version"] = strconv.Itoa(version)
 	}
 	if record.ChannelType == "feishu" {

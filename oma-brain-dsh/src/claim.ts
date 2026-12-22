@@ -24,7 +24,7 @@ export interface ClaimLoopOptions {
   blockMs?: number;
   capacity: () => number;
   slotFreed: (signal: AbortSignal) => Promise<void>;
-  admit: (task: unknown, stage: (stage: TaskAdmissionStage) => void) => Promise<void>;
+  admit: (task: unknown, stage: (stage: TaskAdmissionStage) => void, releaseClaiming: () => void) => Promise<void>;
   ready?: () => void;
 }
 
@@ -100,7 +100,7 @@ export async function releaseClaim(client: ClaimClient, task: ClaimedTask, reaso
 }
 
 async function admitClaim(
-  client: ClaimClient, signal: AbortSignal, value: unknown, admit: ClaimLoopOptions["admit"],
+  client: ClaimClient, signal: AbortSignal, value: unknown, admit: ClaimLoopOptions["admit"], releaseClaiming: () => void,
 ): Promise<void> {
   const startMs = Date.now();
   const task = claimedTask(value);
@@ -112,7 +112,7 @@ async function admitClaim(
   let stage = "validate_assignment";
   workerDiagnostic("info", "oma_task_admission_started", fields, traceParent);
   try {
-    await admit(value, (next) => { stage = next; });
+    await admit(value, (next) => { stage = next; }, releaseClaiming);
     workerDiagnostic("info", "oma_task_admitted", { ...fields, duration_ms: Date.now() - startMs }, traceParent);
   } catch (error) {
     const reason = releaseReason(error, signal);
@@ -163,13 +163,20 @@ export async function claimTasks(client: ClaimClient, signal: AbortSignal, optio
         continue;
       }
       claiming++;
+      let released = false;
+      const releaseClaiming = () => {
+        if (released) return;
+        released = true;
+        claiming--;
+      };
       try {
         const value = pending ?? await client.claim(blockMs, signal);
         pending = undefined;
         failures = 0;
         rejectionReported = false;
-        if (value !== undefined) await admitClaim(client, signal, value, options.admit);
+        if (value !== undefined) await admitClaim(client, signal, value, options.admit, releaseClaiming);
       } catch (error) {
+        releaseClaiming();
         if (signal.aborted) break;
         const rejected = claimRejection(error);
         const failure = failureDiagnostic(error);
@@ -180,7 +187,7 @@ export async function claimTasks(client: ClaimClient, signal: AbortSignal, optio
         }
         await sleep(retryDelaysMs[Math.min(failures++, retryDelaysMs.length - 1)]!, signal);
       } finally {
-        claiming--;
+        releaseClaiming();
       }
     }
   };

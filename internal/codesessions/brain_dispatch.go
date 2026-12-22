@@ -21,6 +21,7 @@ const (
 	brainClaimPollInterval     = time.Second
 	brainClaimMaxBlock         = 30 * time.Second
 	brainClaimExhaustedLimit   = 10
+	brainClaimMaxConcurrentDB  = 4
 	brainWorkerLeaseTTL        = 20 * time.Second
 	brainWorkerLeaseGrace      = 10 * time.Second
 	brainClaimExhaustedMessage = "The agent worker could not start this session after repeated attempts."
@@ -120,7 +121,7 @@ func (s *Service) waitForBrainClaim(ctx context.Context, workerID string, block 
 		signals = subscribed
 	}
 	for {
-		claim, found, err := s.claimNextBrainWorker(ctx, workerID)
+		claim, found, err := s.claimNextBrainWorker(ctx, workerID, deadline, block <= 0)
 		if err != nil || found {
 			return claim, found, err
 		}
@@ -140,20 +141,57 @@ func (s *Service) waitForBrainClaim(ctx context.Context, workerID string, block 
 	}
 }
 
-func (s *Service) claimNextBrainWorker(ctx context.Context, workerID string) (BrainClaim, bool, error) {
+func (s *Service) acquireBrainClaimSlot(ctx context.Context, deadline time.Time, nonBlocking bool) (func(), bool, error) {
+	if s.brainClaimSem == nil {
+		return func() {}, true, nil
+	}
+	if nonBlocking {
+		select {
+		case s.brainClaimSem <- struct{}{}:
+			return func() { <-s.brainClaimSem }, true, nil
+		default:
+			return nil, false, nil
+		}
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return nil, false, nil
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case s.brainClaimSem <- struct{}{}:
+		return func() { <-s.brainClaimSem }, true, nil
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	case <-timer.C:
+		return nil, false, nil
+	}
+}
+
+func (s *Service) claimNextCodeSessionLimited(ctx context.Context, input db.ClaimCodeSessionInput, deadline time.Time, nonBlocking bool) (db.CodeSessionClaim, bool, error) {
+	release, ok, err := s.acquireBrainClaimSlot(ctx, deadline, nonBlocking)
+	if err != nil || !ok {
+		return db.CodeSessionClaim{}, false, err
+	}
+	defer release()
+	return s.db.ClaimNextCodeSession(ctx, input)
+}
+
+func (s *Service) claimNextBrainWorker(ctx context.Context, workerID string, deadline time.Time, nonBlocking bool) (BrainClaim, bool, error) {
 	for range brainClaimExhaustedLimit {
 		modelToken, err := newOAuthCompatibleToken()
 		if err != nil {
 			return BrainClaim{}, false, err
 		}
-		claim, found, err := s.db.ClaimNextCodeSession(ctx, db.ClaimCodeSessionInput{
+		claim, found, err := s.claimNextCodeSessionLimited(ctx, db.ClaimCodeSessionInput{
 			WorkerID:             workerID,
 			OAuthAccessTokenHash: auth.HashAPIKey(modelToken),
 			ClaimTTL:             brainClaimTTL,
 			LeaseGrace:           brainWorkerLeaseGrace,
 			MaxAttempts:          brainClaimMaxAttempts,
 			ExhaustedHold:        brainClaimExhaustedHold,
-		})
+		}, deadline, nonBlocking)
 		if err != nil || !found {
 			return BrainClaim{}, false, err
 		}

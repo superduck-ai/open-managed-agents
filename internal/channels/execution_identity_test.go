@@ -62,6 +62,16 @@ func TestResumeUsesEffectiveTargetAndReadsVaultOnce(t *testing.T) {
 	if ok, err := worker.recoverableSession(t.Context(), session, "chat:user", "", target); err != nil || !ok || lookups != 1 {
 		t.Fatal("当前配对会话不可恢复，或重复读取 Vault")
 	}
+	latest := decision
+	latest.AgentVersion = 0
+	if worker.decisionCompatible(session, latest, "env_current", "chat:user") {
+		t.Fatal("改回跟随最新后仍复用了固定版本会话")
+	}
+	session.Agent.Version = 5
+	if worker.decisionCompatible(session, decision, "env_current", "chat:user") {
+		t.Fatal("仅元数据匹配时复用了错误的智能体版本")
+	}
+	session.Agent.Version = 4
 	worker.record.AppID = "app_rebound"
 	if worker.decisionCompatible(session, decision, "env_current", "chat:user") {
 		t.Fatal("更换飞书应用后普通消息可以复用旧会话")

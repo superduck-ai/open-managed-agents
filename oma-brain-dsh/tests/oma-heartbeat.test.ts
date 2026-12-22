@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { Context } from "@deepseek-ai/cordis";
-import { ConfigurationError, readBrainClaimOptions, readCcrHeartbeatOptions, readShutdownDrainMs } from "../src/config.ts";
+import { ConfigurationError, readBrainClaimOptions, readCcrHeartbeatOptions, readMaxActiveSessions, readShutdownDrainMs } from "../src/config.ts";
 import { mountOma } from "../src/plugin.ts";
 import { OmaApi } from "../src/api.ts";
 import { createOmaSession } from "../src/oma-session.ts";
@@ -54,6 +54,15 @@ test("heartbeat configuration must renew the worker lease before it expires", ()
     OMA_CCR_HEARTBEAT_INTERVAL_MS: "14000", OMA_CCR_HEARTBEAT_TIMEOUT_MS: "5000",
   })).toThrow(ConfigurationError);
   expect(readCcrHeartbeatOptions({ OMA_CCR_HEARTBEAT_INTERVAL_MS: "10000", OMA_CCR_HEARTBEAT_TIMEOUT_MS: "4000" }).intervalMs).toBe(10000);
+});
+
+test("max active sessions configuration bounds active concurrency and rejects invalid values", () => {
+  expect(readMaxActiveSessions(1000, {})).toBe(24);
+  expect(readMaxActiveSessions(8, {})).toBe(8);
+  expect(readMaxActiveSessions(1000, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: " 64 " })).toBe(64);
+  expect(readMaxActiveSessions(32, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: "64" })).toBe(32);
+  for (const value of ["0", "-1", "1.5", " ", "many"])
+    expect(() => readMaxActiveSessions(100, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: value })).toThrow(ConfigurationError);
 });
 
 test("brain claim configuration requires a token and bounds concurrency", () => {

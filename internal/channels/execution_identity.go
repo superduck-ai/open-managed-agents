@@ -145,7 +145,7 @@ func (w *channelWorker) sessionForDecision(ctx context.Context, msg *channelMess
 		return "", err
 	}
 	resources.VaultIDs = append([]string{}, decision.VaultIDs...)
-	metadata := channelSessionMetadata(w.record, msg, scopeKey)
+	metadata := channelSessionMetadata(w.record, msg, scopeKey, decision.AgentVersion)
 	metadata["channel_resources"] = resources.Fingerprint
 	metadata["credential_binding_mode"] = "first_vault"
 	metadata["identity_id"] = decision.IdentityExternalID
@@ -155,9 +155,6 @@ func (w *channelWorker) sessionForDecision(ctx context.Context, msg *channelMess
 	if decision.PersonalVaultID != "" {
 		metadata["personal_vault_id"] = decision.PersonalVaultID
 		metadata["oauth_vault_id"] = decision.PersonalVaultID
-	}
-	if decision.AgentVersion > 0 {
-		metadata["agent_version"] = strconv.Itoa(decision.AgentVersion)
 	}
 	if w.supervisor.createIdentitySession == nil {
 		return "", errors.New("渠道身份会话创建服务未配置")
@@ -212,7 +209,7 @@ func (w *channelWorker) decisionCompatible(session omaSession, decision identiti
 	if decision.PersonalVaultID != "" && session.Metadata["personal_vault_id"] != decision.PersonalVaultID {
 		return false
 	}
-	if decision.AgentVersion > 0 && (session.Agent.Version != decision.AgentVersion || session.Metadata["agent_version"] != strconv.Itoa(decision.AgentVersion)) {
+	if !matchesAgentVersion(session, decision.AgentVersion) {
 		return false
 	}
 	return session.Metadata["credential_binding_mode"] == "first_vault" && slices.Equal(session.VaultIDs, decision.VaultIDs) &&

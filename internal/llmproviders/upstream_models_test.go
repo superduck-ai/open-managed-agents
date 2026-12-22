@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +140,27 @@ func TestParseUpstreamModelsDistinguishesEmptyAndMalformedPages(t *testing.T) {
 	modelIDs, err := parseUpstreamModels([]byte(`{"data":[]}`), config.ModelListFields{})
 	if err != nil || len(modelIDs) != 0 {
 		t.Fatalf("parseUpstreamModels(empty) = (%#v, %v), want empty success", modelIDs, err)
+	}
+}
+
+func TestMergeModelsFillsOnlyMissingFieldsAtLimit(t *testing.T) {
+	saved := db.LLMModels{
+		{ID: "a", Name: "Custom", ContextWindow: new(100000), InputModalities: []string{"text"}},
+		{ID: "b", MaxOutputTokens: new(4096)},
+		{ID: "c"},
+	}
+	live := db.LLMModels{{ID: "extra"}}
+	for _, id := range []string{"b", "a", "c"} {
+		live = append(live, db.LLMModel{ID: id, ContextWindow: new(200000), MaxOutputTokens: new(32768), InputModalities: []string{"text", "image"}})
+	}
+	want := db.LLMModels{
+		{ID: "a", Name: "Custom", ContextWindow: new(100000), MaxOutputTokens: new(32768), InputModalities: []string{"text"}},
+		{ID: "b", ContextWindow: new(200000), MaxOutputTokens: new(4096), InputModalities: []string{"text", "image"}},
+		live[3],
+	}
+	got := MergeModels(saved, live, len(saved))
+	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(MergeModels(got, live, len(saved)), want) {
+		t.Fatalf("合并后模型参数错误：%+v", got)
 	}
 }
 

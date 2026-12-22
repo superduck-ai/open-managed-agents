@@ -2,6 +2,9 @@ package identities
 
 import (
 	"context"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -9,9 +12,80 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
+
+func TestPersonalPairingInheritsCurrentChannelVersion(t *testing.T) {
+	store := &selfPairingStore{
+		acceptanceStore: newAcceptanceStore(),
+		pairings:        map[string]db.ScopePairingRecord{}, links: map[string]string{}, version: new(4),
+	}
+	service := NewService(store, nil)
+	in := Ingress{
+		OrganizationUUID: "org", WorkspaceUUID: "ws", ChannelUUID: "channel", ChannelExternalID: "chn_self",
+		ChannelType: "feishu", AppID: "app", ChatType: "p2p", ActorID: "ou_left", DisplayName: "张三", AgentExternalID: "agent_catalog",
+	}
+	first, err := service.Resolve(t.Context(), in)
+	if err != nil || first.Mode != "execute" || first.AgentVersion != 4 || store.pairings[first.PairingExternalID].AgentVersion != nil {
+		t.Fatalf("自动配对应动态继承渠道版本：%+v %v", first, err)
+	}
+	for _, v := range []*int{new(7), nil} {
+		store.version = v
+		preview, previewErr := service.Preview(t.Context(), in)
+		actual, resolveErr := service.Resolve(t.Context(), in)
+		if previewErr != nil || resolveErr != nil || preview.Mode != "execute" || actual.Mode != "execute" ||
+			preview.AgentVersion != versionValue(v) || actual.AgentVersion != preview.AgentVersion || actual.PairingExternalID != first.PairingExternalID {
+			t.Fatalf("更改版本后预览与执行不符：%+v %+v %v %v", preview, actual, previewErr, resolveErr)
+		}
+	}
+	store.version = new(8)
+	in.AgentExternalID = "agent_other"
+	if d, err := service.Resolve(t.Context(), in); err != nil || d.AgentExternalID != "agent_catalog" || d.AgentVersion != 0 {
+		t.Fatalf("其他智能体的版本不应套用到已有配对：%+v %v", d, err)
+	}
+}
+
+func TestPatchPairingVersion(t *testing.T) {
+	dbStore := newAcceptanceStore()
+	row := dbStore.pairings["ou_alice"]
+	row.AgentVersion, row.ChannelUUID, row.PlatformAccount = new(4), "channel", "app"
+	store := &selfPairingStore{acceptanceStore: dbStore, pairings: map[string]db.ScopePairingRecord{row.ExternalID: row}, version: new(7)}
+	service := NewService(store, nil)
+	router := chi.NewRouter()
+	NewHandler(service, slog.Default()).RegisterConsole(router)
+	in := Ingress{WorkspaceUUID: "ws", ChannelUUID: "channel", AppID: "app", ActorID: row.RemoteID, AgentExternalID: row.AgentExternalID, ChatType: "p2p"}
+	for _, tc := range []struct {
+		body         string
+		status, want int
+		revision     int64
+	}{
+		{`{"revision":1,"agent_id":"agent_catalog"}`, 200, 4, 1},
+		{`{"revision":1,"agent_version":0}`, 400, 4, 1},
+		{`{"revision":1,"agent_version":null}`, 200, 7, 2},
+		{`{"revision":2,"agent_version":null}`, 200, 7, 2},
+		{`{"revision":1,"agent_version":5}`, 409, 7, 2},
+		{`{"revision":2,"agent_version":5}`, 200, 5, 3},
+	} {
+		ctx := auth.WithPrincipal(t.Context(), auth.Principal{OrganizationUUID: "org", WorkspaceUUID: "ws"})
+		req := httptest.NewRequestWithContext(ctx, http.MethodPatch, "/workspaces/ws/channel_pairings/"+row.ExternalID, strings.NewReader(tc.body))
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		d, err := service.Preview(ctx, in)
+		if resp.Code != tc.status || err != nil || d.AgentVersion != tc.want || d.BindingRevision != tc.revision || d.IdentityUUID != *row.IdentityUUID {
+			t.Fatalf("%s: %d %s %+v %v", tc.body, resp.Code, resp.Body, d, err)
+		}
+	}
+}
+
+func (s *selfPairingStore) RebindScopePairing(_ context.Context, p db.RebindScopePairingParams) error {
+	row := s.pairings[p.ExternalID]
+	row.AgentVersion, row.AgentExternalID, row.IdentityUUID = p.AgentVersion, p.AgentExternalID, &p.IdentityUUID
+	row.Revision++
+	s.pairings[p.ExternalID] = row
+	return nil
+}
 
 func TestSelfPairingUsesActorIdentityAndKeepsOriginalTarget(t *testing.T) {
 	store := &selfPairingStore{
@@ -389,6 +463,10 @@ func TestGroupSelfPairing(t *testing.T) {
 	first, err := service.Resolve(t.Context(), in)
 	if err != nil || first.Mode != "execute" || first.AgentVersion != 4 || first.PersonalVaultID != "" || len(first.VaultIDs) != 1 || first.VaultIDs[0] != "vlt_left" {
 		t.Fatalf("群聊未使用渠道版本和共享凭据执行：%+v %v", first, err)
+	}
+	store.version = new(6)
+	if d, err := service.Resolve(t.Context(), in); err != nil || d.AgentVersion != 6 || d.PairingExternalID != first.PairingExternalID {
+		t.Fatalf("已有群配对没有继承新的渠道版本：%+v %v", d, err)
 	}
 	identity := store.identities[first.IdentityUUID]
 	if identity.ExternalSubjectID != in.RemoteID || identity.DisplayName == in.ActorID || len(store.links) != 0 {

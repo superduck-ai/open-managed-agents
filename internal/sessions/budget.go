@@ -191,11 +191,11 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 	if !interesting {
 		return nil
 	}
-	session, found, err := h.db.GetSession(ctx, workspaceUUID, sessionID)
+	session, found, err := h.db.GetSessionCore(ctx, workspaceUUID, sessionID)
 	if err != nil || !found {
 		return err
 	}
-	totals, err := h.db.SumSessionUsageTotals(ctx, workspaceUUID, sessionID)
+	totals, err := h.db.SumSessionCostTotals(ctx, workspaceUUID, sessionID)
 	if err != nil {
 		return fmt.Errorf("sum session usage: %w", err)
 	}

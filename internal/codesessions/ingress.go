@@ -147,8 +147,13 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusBadRequest, "invalid_request_error", err.Error()))
 		return
 	}
+	if record.LastInternalSequenceNum <= cursor {
+		httpapi.WriteJSON(w, http.StatusOK, codeSessionInternalEventsPageResponse{Data: []any{}})
+		return
+	}
 	events, hasMore, err := h.service.eventPayloads.ListCodeSessionInternalEventsPage(r.Context(), db.ListCodeSessionInternalEventsPageParams{
 		WorkspaceUUID:         record.WorkspaceUUID,
+		CodeSessionUUID:       record.UUID,
 		CodeSessionExternalID: codeSessionID,
 		Subagents:             strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("subagents")), "true"),
 		AfterSequence:         cursor,
@@ -163,14 +168,17 @@ func (h *Handler) handleCodeSessionWorkerInternalEvents(w http.ResponseWriter, r
 	for _, event := range events {
 		data = append(data, codeSessionInternalEventResponse(event))
 	}
-	var nextCursor any
+	var nextCursor *string
 	if hasMore && len(events) > 0 {
-		nextCursor = strconv.FormatInt(events[len(events)-1].SequenceNum, 10)
+		v := strconv.FormatInt(events[len(events)-1].SequenceNum, 10)
+		nextCursor = &v
 	}
-	httpapi.WriteJSON(w, http.StatusOK, map[string]any{
-		"data":        data,
-		"next_cursor": nextCursor,
-	})
+	httpapi.WriteJSON(w, http.StatusOK, codeSessionInternalEventsPageResponse{Data: data, NextCursor: nextCursor})
+}
+
+type codeSessionInternalEventsPageResponse struct {
+	Data       []any   `json:"data"`
+	NextCursor *string `json:"next_cursor"`
 }
 
 func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *http.Request) {
@@ -192,6 +200,7 @@ func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *
 	if !ok {
 		return
 	}
+	validatedEpoch := hasEpoch
 	if hasEpoch && !h.validateClaimedWorkerEpoch(w, r, codeSessionID, claims, epoch) {
 		return
 	}
@@ -212,7 +221,19 @@ func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusInternalServerError, "api_error", "Streaming is not supported"))
 		return
 	}
+	if !validatedEpoch && !h.validateWorkerEpochValue(w, r, codeSessionID, epoch) {
+		return
+	}
+	defer h.service.reclaimClosedSubscription(codeSession)
+	subscription, err := h.service.workerEvents.Subscribe(r.Context(), codeSessionID)
+	if err != nil {
+		h.errorAdapter.Write(w, r, workerEventStreamUnavailable(err))
+		return
+	}
 	if err := h.db.MarkCodeSessionWorkerConnectedForEpoch(r.Context(), codeSessionID, epoch); err != nil {
+		if closeErr := subscription.Close(); closeErr != nil {
+			h.logger.WarnContext(r.Context(), "close code session worker event subscription", "code_session_id", codeSessionID, "error", closeErr)
+		}
 		h.writeWorkerEpochDBError(w, r, codeSessionID, err, "Could not connect code session worker stream")
 		return
 	}
@@ -222,13 +243,6 @@ func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *
 		if err := h.db.MarkCodeSessionWorkerDisconnectedForEpoch(ctx, codeSessionID, epoch); err != nil && !errors.Is(err, db.ErrNotFound) && !errors.Is(err, db.ErrWorkerEpochMismatch) {
 			httpapi.LogFailure(h.logger, r.WithContext(requestCtx), "mark code session worker stream disconnected", "code_session_id", codeSessionID, "error", err)
 		}
-	}
-	defer h.service.reclaimClosedSubscription(codeSession)
-	subscription, err := h.service.workerEvents.Subscribe(r.Context(), codeSessionID)
-	if err != nil {
-		disconnect()
-		h.errorAdapter.Write(w, r, workerEventStreamUnavailable(err))
-		return
 	}
 	deliveries := &workerStreamDeliveries{}
 	defer h.service.redeliverAbandonedWorkerEvents(codeSession, epoch, deliveries)
@@ -240,10 +254,6 @@ func (h *Handler) handleCodeSessionWorkerEventsStream(w http.ResponseWriter, r *
 			h.logger.WarnContext(r.Context(), "close code session worker event subscription", "code_session_id", codeSessionID, "error", err)
 		}
 	}()
-	if err := h.db.ValidateCodeSessionWorkerEpoch(r.Context(), codeSessionID, epoch); err != nil {
-		h.writeWorkerEpochDBError(w, r, codeSessionID, err, "Could not connect code session worker stream")
-		return
-	}
 	header := w.Header()
 	header.Set("Content-Type", "text/event-stream")
 	header.Set("Cache-Control", "no-cache")

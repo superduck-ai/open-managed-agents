@@ -16,6 +16,23 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
+func TestProviderSyncDetectsCapabilityChangesWithoutNewIDs(t *testing.T) {
+	discovery := providerModelDiscovery{}
+	provider := db.LLMProvider{Models: db.LLMModels{{ID: "model"}}}
+	for _, incoming := range []db.LLMModel{
+		{ID: "model", ContextWindow: new(200000)},
+		{ID: "model", MaxOutputTokens: new(32768)},
+		{ID: "model", InputModalities: []string{"text"}},
+	} {
+		if !discovery.mergeProviderModels(&provider, db.LLMModels{incoming}) {
+			t.Fatalf("未检测到同名模型的能力更新：%+v", incoming)
+		}
+	}
+	if discovery.mergeProviderModels(&provider, db.LLMModels{{ID: "model", ContextWindow: new(400000), MaxOutputTokens: new(65536), InputModalities: []string{"text", "image"}}}) {
+		t.Fatal("已有值不应触发重复写入")
+	}
+}
+
 func TestPreviewRejectsInvalidProviderURLs(t *testing.T) {
 	discovery := providerModelDiscovery{client: http.DefaultClient}
 	for _, tc := range []struct{ address, code string }{

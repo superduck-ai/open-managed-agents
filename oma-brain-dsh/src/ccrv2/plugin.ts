@@ -34,6 +34,7 @@ export class CcrBridge extends Service {
     "attachments",
     "llm",
     "tokenMeter",
+    "sessionProjections",
     "sessions",
     "sessionPersistence",
     "ccrReplication",

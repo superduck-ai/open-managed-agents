@@ -102,7 +102,14 @@ func TestSessionTableMapperWriteBuilderContracts(t *testing.T) {
 			bound:     buildSessionMapperFindByUUID(yourbatis.DialectPostgres, "workspace-uuid", "session-uuid"),
 			wantID:    "SessionMapper.FindByUUID", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"workspaceUUID", "sessionUUID"},
-			wantSQLFragments:  []string{"FROM sessions", "workspace_uuid = $1", "uuid = $2", "deleted_at IS NULL"},
+			wantSQLFragments:  []string{"CAST(NULL AS jsonb) AS activity", "FROM sessions", "workspace_uuid = $1", "uuid = $2", "deleted_at IS NULL"},
+		},
+		{
+			statement: sessionMapperFindByExternalIDWithoutActivityStatement,
+			bound:     buildSessionMapperFindByExternalIDWithoutActivity(yourbatis.DialectPostgres, "workspace-uuid", "ses_test"),
+			wantID:    "SessionMapper.FindByExternalIDWithoutActivity", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workspaceUUID", "sessionExternalID"},
+			wantSQLFragments:  []string{"CAST(NULL AS jsonb) AS activity", "FROM sessions", "workspace_uuid = $1", "external_id = $2", "deleted_at IS NULL"},
 		},
 		{
 			statement: sessionThreadMapperInsertIfAbsentStatement,

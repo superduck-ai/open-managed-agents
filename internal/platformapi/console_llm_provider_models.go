@@ -123,12 +123,10 @@ func (discovery providerModelDiscovery) syncProviderFromUpstream(w http.Response
 		discovery.writePreview(w, liveModels)
 		return
 	}
-	merged := llmproviders.MergeModels(provider.Models, liveModels, maxLLMProviderModels)
-	if slices.EqualFunc(provider.Models, merged, func(a, b db.LLMModel) bool { return a.ID == b.ID }) {
+	if !discovery.mergeProviderModels(&provider, liveModels) {
 		writeJSON(w, http.StatusOK, formatLLMProvider(provider, actor))
 		return
 	}
-	provider.Models = llmproviders.ApplyNewModelDefaults(merged, provider.Models, discovery.capabilities)
 	provider.UpdatedAt = time.Now().UTC()
 	updated, err := database.UpdateLLMProvider(r.Context(), provider)
 	if err != nil {
@@ -136,6 +134,19 @@ func (discovery providerModelDiscovery) syncProviderFromUpstream(w http.Response
 		return
 	}
 	writeJSON(w, http.StatusOK, formatLLMProvider(updated, actor))
+}
+
+func (discovery providerModelDiscovery) mergeProviderModels(provider *db.LLMProvider, live db.LLMModels) bool {
+	live = llmproviders.ApplyNewModelDefaults(live, nil, discovery.capabilities)
+	merged := llmproviders.MergeModels(provider.Models, live, maxLLMProviderModels)
+	if slices.EqualFunc(provider.Models, merged, func(a, b db.LLMModel) bool {
+		return a.ID == b.ID && a.ContextWindow == b.ContextWindow && a.MaxOutputTokens == b.MaxOutputTokens &&
+			slices.Equal(a.InputModalities, b.InputModalities)
+	}) {
+		return false
+	}
+	provider.Models = merged
+	return true
 }
 
 func (discovery providerModelDiscovery) writePreview(w http.ResponseWriter, models db.LLMModels) {

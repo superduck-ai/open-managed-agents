@@ -59,7 +59,7 @@ test("claimed writes keep waiting beyond three failures, reuse payloads and refr
     expect(requests.map((request) => request.token)).toEqual(Array.from({ length: 6 }, (_, i) => `token-${i}`));
     for (const request of requests) {
       expect(request.body).toEqual(requests[0]!.body);
-      expect(request.timeout).toBe(10_000);
+      expect(request.timeout).toBe(25_000);
     }
   }
 });

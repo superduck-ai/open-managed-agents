@@ -1,9 +1,10 @@
 import { afterEach, expect, mock, test } from 'bun:test';
 import '../../test/setup';
 import { I18nProvider } from '../../shared/i18n';
+import type { DiscoverModels } from './useModelDiscovery';
 import { ProviderFormDialog } from './ProviderFormDialog';
-import type { LLMProviderInput, ProviderPresetCatalog } from './api';
-const { cleanup, fireEvent, render, screen, within, waitFor } = await import('@testing-library/react');
+import type { LLMModel, LLMProviderInput, ProviderPresetCatalog } from './api';
+const { act, cleanup, fireEvent, render, screen, within, waitFor } = await import('@testing-library/react');
 afterEach(cleanup);
 
 const catalog: ProviderPresetCatalog = {
@@ -18,7 +19,16 @@ const catalog: ProviderPresetCatalog = {
   ],
 };
 
-function renderPreset() {
+function renderPreset(discovered?: string[] | Promise<string[]>) {
+  const discover = mock(async ({ baseUrl }: Parameters<DiscoverModels>[0]): Promise<LLMModel[]> => {
+    if (discovered) return (await discovered).map((id) => ({ id }));
+    return baseUrl === 'https://other.example.com'
+      ? [{ id: 'second', context_window: 96000, max_output_tokens: 4096, input_modalities: ['text'] }]
+      : [
+          { id: 'second', context_window: 200000, max_output_tokens: 32768, input_modalities: ['text', 'image'] },
+          { id: 'first' },
+        ];
+  });
   const save = mock(async (_input: LLMProviderInput) => true);
   render(
     <I18nProvider initialLocale="en">
@@ -28,20 +38,13 @@ function renderPreset() {
         isPending={false}
         onClose={() => {}}
         onSubmit={save}
-        onDiscoverModels={async (url) =>
-          url === 'https://other.example.com'
-            ? [{ id: 'second', context_window: 96000, max_output_tokens: 4096, input_modalities: ['text'] }]
-            : [
-                { id: 'second', context_window: 200000, max_output_tokens: 32768, input_modalities: ['text', 'image'] },
-                { id: 'first' },
-              ]
-        }
+        onDiscoverModels={discover}
         presetCatalog={catalog}
         onReloadPresets={() => {}}
       />
     </I18nProvider>,
   );
-  return { save };
+  return { save, discover };
 }
 
 async function selectGateway() {
@@ -49,6 +52,27 @@ async function selectGateway() {
   fireEvent.click(await screen.findByRole('option', { name: 'Gateway' }));
   fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'test-key' } });
 }
+
+test('collapsing custom settings cancels pending discovery and ignores a late response', async () => {
+  const discovery = Promise.withResolvers<string[]>();
+  const { discover } = renderPreset(discovery.promise);
+  await selectGateway();
+  const settings = screen.getByRole('button', { name: 'Custom settings' });
+  const save = screen.getByRole('button', { name: 'Save' });
+  fireEvent.click(settings);
+  fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+  expect(save.matches(':disabled')).toBe(true);
+  expect(settings.matches(':disabled, fieldset:disabled *')).toBe(false);
+  fireEvent.click(settings);
+  expect(settings.getAttribute('aria-expanded')).toBe('false');
+  expect(save.matches(':disabled')).toBe(false);
+  expect(discover.mock.calls[0][0].signal.aborted).toBe(true);
+  await act(async () => discovery.resolve(['late-model']));
+  fireEvent.click(settings);
+  expect(screen.queryByRole('region', { name: 'Select models' })).toBeNull();
+  expect(screen.getByLabelText('API key')).toHaveProperty('value', 'test-key');
+  expect(screen.getByRole('button', { name: 'Get available models' }).matches(':disabled')).toBe(false);
+});
 
 for (const change of ['Base URL', 'API key', 'API backend']) {
   test(`changing ${change} discards discovered limits but keeps edits`, async () => {
@@ -78,16 +102,16 @@ test('refetches capabilities for the same ID without overwriting manual fields',
   const { save } = renderPreset();
   await selectGateway();
   fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
-  const discover = async () => {
+  const discover = async (name: string) => {
     fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
+    fireEvent.click(await screen.findByRole('button', { name }));
   };
-  await discover();
+  await discover('Add selected models');
   fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
   fireEvent.change(screen.getByLabelText('Display name 1'), { target: { value: 'Custom name' } });
   fireEvent.change(screen.getByLabelText('Maximum output tokens 1'), { target: { value: '2048' } });
   fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://other.example.com' } });
-  await discover();
+  await discover('Fill missing parameters');
   fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
   await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
   expect(save.mock.calls[0][0].models).toEqual([
@@ -96,7 +120,7 @@ test('refetches capabilities for the same ID without overwriting manual fields',
   ]);
 });
 
-test('saves discovered capabilities and preserves the user edit', async () => {
+test('loads empty supplier models, selects fetched models, saves only the connection', async () => {
   const calls = renderPreset();
   expect(screen.getByRole('combobox', { name: 'Model supplier' }).textContent).toContain('Select a supplier');
   await selectGateway();
@@ -112,11 +136,9 @@ test('saves discovered capabilities and preserves the user edit', async () => {
   expect(screen.getByLabelText('Base URL').closest('[hidden]')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Save', exact: true })).toBeNull();
   fireEvent.click(within(candidates).getByRole('button', { name: 'Add selected models' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
   expect(screen.getByLabelText('Model ID 1')).toHaveProperty('value', 'second');
   fireEvent.change(screen.getByLabelText('Display name 1'), { target: { value: 'Second model' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
-  expect(screen.getByLabelText('Context window 1')).toHaveProperty('value', '200000');
-  expect(screen.getByLabelText('Maximum output tokens 1')).toHaveProperty('value', '32768');
   fireEvent.change(screen.getByLabelText('Context window 1'), { target: { value: '128K' } });
   expect(screen.queryByRole('button', { name: 'Move model down 1' })).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
@@ -130,6 +152,107 @@ test('saves discovered capabilities and preserves the user edit', async () => {
     max_output_tokens: 32768,
     input_modalities: ['text', 'image'],
   });
+});
+
+test('select visible and clear visible only affect filtered discovery candidates and respect quota', async () => {
+  const calls = renderPreset(['claude-sonnet', 'deepseek-chat', 'gpt-5']);
+  await selectGateway();
+  fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+  const candidates = await screen.findByRole('region', { name: 'Select models' });
+
+  fireEvent.change(within(candidates).getByLabelText('Search models'), { target: { value: 'gpt' } });
+  fireEvent.click(within(candidates).getByRole('button', { name: 'Clear visible' }));
+  fireEvent.change(within(candidates).getByLabelText('Search models'), { target: { value: 'claude' } });
+  fireEvent.click(within(candidates).getByRole('button', { name: 'Clear visible' }));
+  fireEvent.click(within(candidates).getByRole('button', { name: 'Select visible' }));
+  fireEvent.change(within(candidates).getByLabelText('Search models'), { target: { value: '' } });
+  fireEvent.click(within(candidates).getByRole('button', { name: 'Add selected models' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
+  await waitFor(() => expect(calls.save).toHaveBeenCalledTimes(1));
+  expect(calls.save.mock.calls[0][0].models.map((model) => model.id)).toEqual(['claude-sonnet', 'deepseek-chat']);
+});
+
+test('preserves configured blank-ID rows during discovery merge and aligns quota with duplicate rows', async () => {
+  const ninetyNine = Array.from({ length: 98 }, (_, index) => ({ id: `m-${index + 1}` }));
+  const providerWithDup = {
+    id: 'llmp_dup',
+    type: 'llm_provider' as const,
+    created_by: null,
+    can_manage: true,
+    name: 'Dup gateway',
+    slug: 'dup-gw',
+    api_backend: 'messages' as const,
+    base_url: 'https://dup.example.test',
+    has_api_key: true,
+    api_key_last4: '1234',
+    models: [...ninetyNine, { id: 'm-1' }],
+    created_at: '',
+    updated_at: '',
+  };
+  render(
+    <I18nProvider initialLocale="en">
+      <ProviderFormDialog
+        provider={providerWithDup}
+        initialTab="models"
+        error=""
+        isPending={false}
+        onClose={() => {}}
+        onSubmit={async () => true}
+        onDiscoverModels={async () => [{ id: 'gamma' }, { id: 'delta' }]}
+      />
+    </I18nProvider>,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+  const candidates = await screen.findByRole('region', { name: 'Select models' });
+  expect(within(candidates).getByText('1 slots remaining (max 100)')).toBeTruthy();
+  fireEvent.click(within(candidates).getByRole('button', { name: 'Add selected models' }));
+  expect(screen.getByText('gamma')).toBeTruthy();
+  expect(screen.queryByText('delta')).toBeNull();
+});
+
+test('keeps parameterized blank-ID draft row when merging discovered models', async () => {
+  renderPreset(['gamma']);
+  await selectGateway();
+  fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Add model', exact: true }));
+  fireEvent.change(screen.getByLabelText('Model ID 1'), { target: { value: '   ' } });
+  fireEvent.change(screen.getByLabelText('Context window 1'), { target: { value: '1M' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+  const candidates = await screen.findByRole('region', { name: 'Select models' });
+  fireEvent.click(within(candidates).getByRole('button', { name: 'Add selected models' }));
+  expect(screen.getByText('gamma')).toBeTruthy();
+  expect(screen.getByLabelText('Context window 1')).toHaveProperty('value', '1M');
+});
+
+test('shows unsaved indicator for custom API creation and cancels discovery when switching tabs', async () => {
+  renderPreset(['gamma']);
+  fireEvent.click(screen.getByRole('tab', { name: 'Custom model API' }));
+  expect(screen.queryByText('Unsaved')).toBeNull();
+  fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://custom.example.test' } });
+  fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'secret-key' } });
+  expect(screen.getByText('Unsaved')).toBeTruthy();
+
+  fireEvent.click(screen.getByRole('tab', { name: /Models/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+  await screen.findByRole('region', { name: 'Select models' });
+  expect(screen.queryByRole('button', { name: 'Save', exact: true })).toBeNull();
+
+  fireEvent.click(screen.getByRole('tab', { name: 'Connection & key' }));
+  expect(screen.getByRole('button', { name: 'Save', exact: true })).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Select models' })).toBeNull();
+});
+
+test('collapses preset custom settings cleanly while discovery is open and restores footer actions', async () => {
+  renderPreset(['gamma']);
+  await selectGateway();
+  fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+  await screen.findByRole('region', { name: 'Select models' });
+  expect(screen.queryByRole('button', { name: 'Save', exact: true })).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
+  expect(screen.getByRole('button', { name: 'Save', exact: true })).toBeTruthy();
+  expect(screen.queryByRole('region', { name: 'Select models' })).toBeNull();
 });
 
 test('can save an empty configured supplier without fetching any models', async () => {
@@ -163,6 +286,8 @@ test('shows field-specific custom API errors and keeps model display names optio
   for (const label of ['Provider ID', 'Base URL', 'API key']) {
     expect(screen.getByLabelText(label).getAttribute('aria-invalid')).toBe('true');
   }
+  fireEvent.click(screen.getByRole('tab', { name: /Models/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Add model' }));
   expect(screen.getByLabelText('Display name 1').getAttribute('aria-invalid')).not.toBe('true');
   expect(screen.getByText('Display name is optional. Leave it blank to use the model ID.')).toBeTruthy();
   fireEvent.change(screen.getByLabelText('Model ID 1'), { target: { value: 'model-without-name' } });
@@ -226,7 +351,6 @@ test('custom provider name uses Provider ID as placeholder and fallback when lef
   const id = screen.getByLabelText('Provider ID');
   const name = screen.getByLabelText('Display name');
   expect(id.getAttribute('placeholder')).toBe('deepseek');
-  expect(screen.getByLabelText('Model ID 1').getAttribute('placeholder')).toBe('kimi-k3');
   expect(screen.queryByText(/Paste a base URL or a full/)).toBeNull();
   fireEvent.change(id, { target: { value: 'my-provider' } });
   expect(name).toHaveProperty('value', '');
@@ -253,7 +377,6 @@ test('cancels inline selection without changing model drafts or expanded paramet
   fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
   fireEvent.click(screen.getByRole('button', { name: 'Add model', exact: true }));
   fireEvent.change(screen.getByLabelText('Model ID 1'), { target: { value: 'manual-model' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
   fireEvent.change(screen.getByLabelText('Context window 1'), { target: { value: '128K' } });
   fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
   const selection = await screen.findByRole('region', { name: 'Select models' });
@@ -275,6 +398,5 @@ test('discards candidates when connection settings change', async () => {
   fireEvent.change(baseURL, { target: { value: 'https://new.example.test' } });
   expect(document.activeElement).toBe(baseURL);
   expect(screen.queryByRole('region', { name: 'Select models' })).toBeNull();
-  expect(screen.getByLabelText('Model ID 1')).toHaveProperty('value', '');
   expect(screen.getByRole('button', { name: 'Save', exact: true }).disabled).toBe(false);
 });

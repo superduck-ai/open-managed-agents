@@ -7,18 +7,19 @@ import {
   sessionAttachmentMessage,
   type SessionAttachment,
 } from './sessionAttachments';
-import { type ReactNode, type RefObject, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../../../shared/i18n';
 import { interruptQuickstartSession, postQuickstartSessionMessage } from '../api';
 import { type QuickstartSessionEvent } from '../types';
 import { errorMessage } from '../utils';
+import type { ContextReading } from './sessionUsage';
+import { SessionModelLabel, SessionUsageMeter } from './SessionUsageMeter';
 
 export function SessionMessageComposer({
   acceptingMessages,
   awaitingAction = false,
   disabled,
-  footer,
-  usageMeter,
+  usage = { model: '', context: null },
   live,
   onError,
   onEventsChanged,
@@ -30,8 +31,7 @@ export function SessionMessageComposer({
   acceptingMessages: boolean;
   awaitingAction?: boolean;
   disabled: boolean;
-  footer?: ReactNode;
-  usageMeter?: (anchor: RefObject<HTMLDivElement | null>) => ReactNode;
+  usage?: { model: string; context: ContextReading | null };
   live: boolean;
   onError: (error: string | null) => void;
   onEventsChanged: () => void;
@@ -184,7 +184,7 @@ export function SessionMessageComposer({
           />
           <InputGroupAddon align="inline-end" className="shrink-0 justify-end pb-[11px] pr-2.5 pt-0">
             <div className="flex shrink-0 items-center gap-1.5">
-              {usageMeter?.(inputGroupRef)}
+              <SessionUsageMeter anchor={inputGroupRef} context={usage.context} />
               <InputGroupButton
                 type="button"
                 variant="ghost"
@@ -230,7 +230,7 @@ export function SessionMessageComposer({
             </div>
           </InputGroupAddon>
         </InputGroup>
-        {footer}
+        <SessionModelLabel model={usage.model} />
       </div>
     </form>
   );

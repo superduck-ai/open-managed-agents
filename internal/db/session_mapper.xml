@@ -13,7 +13,12 @@
         usage || jsonb_strip_nulls(jsonb_build_object(
             'input_tokens', COALESCE(CAST(usage-&gt;&gt;'input_tokens' AS bigint), 0) + #{usage.InputTokens},
             'output_tokens', COALESCE(CAST(usage-&gt;&gt;'output_tokens' AS bigint), 0) + #{usage.OutputTokens},
-            'cache_read_input_tokens', COALESCE(CAST(usage-&gt;&gt;'cache_read_input_tokens' AS bigint), 0) + #{usage.CacheReadInputTokens}
+            'cache_read_input_tokens', COALESCE(CAST(usage-&gt;&gt;'cache_read_input_tokens' AS bigint), 0) + #{usage.CacheReadInputTokens},
+            'cache_creation_input_tokens', COALESCE(
+                CAST(usage-&gt;&gt;'cache_creation_input_tokens' AS bigint),
+                COALESCE(CAST(usage-&gt;'cache_creation'-&gt;&gt;'ephemeral_5m_input_tokens' AS bigint), 0)
+                + COALESCE(CAST(usage-&gt;'cache_creation'-&gt;&gt;'ephemeral_1h_input_tokens' AS bigint), 0)
+            ) + #{usage.CacheCreationInputTokens}
         ))
         <if test="usage.CacheCreation5mInputTokens != nil || usage.CacheCreation1hInputTokens != nil">
         || jsonb_build_object('cache_creation', COALESCE(usage-&gt;'cache_creation', CAST('{}' AS jsonb)) || jsonb_strip_nulls(jsonb_build_object(

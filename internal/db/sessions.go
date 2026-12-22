@@ -155,6 +155,7 @@ type SessionEvent struct {
 
 // SessionUsageIncrement contains measured counters; nil means unavailable.
 type SessionUsageIncrement struct {
+	CacheCreationInputTokens   *int64
 	CacheCreation5mInputTokens *int64
 	CacheCreation1hInputTokens *int64
 	InputTokens                *int64

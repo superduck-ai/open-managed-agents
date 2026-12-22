@@ -76,7 +76,6 @@ import {
   SESSION_INSPECTOR_TABS,
   type InspectorContextPoint,
   type InspectorCostPoint,
-  type InspectorSessionUsage,
   type InspectorThreadRow,
   type InspectorToolRow,
   type SessionInspectorTab,
@@ -87,7 +86,7 @@ import { SessionGitResources } from './SessionGitResources';
 import { useSessionFileMetadata, type SessionFileSummary } from './sessionFiles';
 import { useSessionFileDownload } from './useSessionFileDownload';
 import { sessionEventProcessedTimestamp, sessionEventTimestamp } from './sessionTraceModel';
-import { latestSessionUsage, tokenReading } from './sessionUsage';
+import { latestSessionUsage, tokenReading, type SessionUsage } from './sessionUsage';
 import { SessionTrajectory } from '../../observability/SessionTrajectory';
 
 const SESSION_INSPECTOR_DETAIL_DEFAULT_HEIGHT = 360;
@@ -456,7 +455,7 @@ function SessionCostSection({
   points,
   selectedEventId,
 }: {
-  usage?: InspectorSessionUsage;
+  usage?: SessionUsage;
   firstEventAt: number;
   hoveredEventId: string | null;
   listCost: { amount: number; currency: string } | null;
@@ -708,7 +707,7 @@ function InspectorStepChart({
   );
 }
 
-function SessionUsageFacts({ usage }: { usage: InspectorSessionUsage }) {
+function SessionUsageFacts({ usage }: { usage: SessionUsage }) {
   const { msg } = useI18n();
   const formatters = useFormatters();
   const rows: Array<[string, ReactNode]> = [

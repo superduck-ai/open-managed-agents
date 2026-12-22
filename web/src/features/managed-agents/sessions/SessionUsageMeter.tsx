@@ -4,9 +4,9 @@ import { InputGroupButton } from '@/shared/ui/input-group';
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/shared/ui/popover';
 import { compactTokens, type ContextReading } from './sessionUsage';
 
-export function SessionModelLabel({ mainLane, model }: { mainLane: boolean; model: string }) {
+export function SessionModelLabel({ model }: { model: string }) {
   const { msg } = useI18n();
-  if (!mainLane || !model) return null;
+  if (!model) return null;
   return (
     <div className="mt-1.5 truncate px-4 text-center text-xs leading-5 text-muted-foreground" title={model}>
       <span className="sr-only">{msg('managedAgents.sessions.trace.model', 'Model')} </span>
@@ -17,15 +17,13 @@ export function SessionModelLabel({ mainLane, model }: { mainLane: boolean; mode
 
 export function SessionUsageMeter({
   anchor,
-  mainLane,
   context,
 }: {
   anchor?: RefObject<HTMLDivElement | null>;
-  mainLane: boolean;
   context: ContextReading | null;
 }) {
   const { msg } = useI18n();
-  if (!mainLane || !context) return null;
+  if (!context) return null;
   const { percent } = context;
   const reading = contextPercent(percent);
   const label = msg('managedAgents.sessions.usage.context', 'Context used {percent}', { percent: reading });

@@ -10,8 +10,12 @@ OMA 的模型来自组织自己的 Provider，没有 Anthropic 发票，也没�
 
 | 笔 | 计量 | 现在 |
 | --- | --- | --- |
-| 模型 | 已观察到的 token：未缓存输入、输出、缓存读取、5 分钟与 1 小时缓存写入 | `span.model_request_end` 首次插入时累加进 `sessions.usage` 和线程 `usage` |
+| 模型 | 已观察到的 token：未缓存输入、输出、缓存读取、缓存写入总量及其时长分项 | `span.model_request_end` 首次插入时累加进 `sessions.usage` 和线程 `usage` |
 | 运行 | 会话状态为 `running` 的时长 | 没有。沙箱 `stopped_at - created_at` 含 `idle` 期间容器还活着的时间，不能用 |
+
+会话和线程的 `usage` 以及空闲时的 `session.usage` 快照用 `cache_creation_input_tokens` 表示累计缓存写入量。每次模型请求优先采用供应商上报的写入总量（含显式零），缺失时才相加 `cache_creation` 中的 5 分钟和 1 小时分项。供应商未说明时长的写入仅计入总量。增量写入和历史详情按同一规则逐次累计，不影响费用计算。
+
+旧快照缺少该字段时，继续累加前先用原有两项之和作为起点。历史事件保持原样，重新读取详情时从模型请求事件汇总，可恢复当时只上报了总量的写入。
 
 运行时长采用 CMA 的口径，记账时点比 Qoder 更早：
 

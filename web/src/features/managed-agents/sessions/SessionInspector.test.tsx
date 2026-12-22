@@ -78,6 +78,21 @@ describe('SessionInspector', () => {
     expect(screen.getByText('No cost tracked yet.')).toBeTruthy();
   });
 
+  test('counts all cache writes when the snapshot lacks a TTL breakdown', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
+    const usage = {
+      input_tokens: 1000,
+      output_tokens: 1000,
+      cache_read_input_tokens: 1000,
+      cache_creation_input_tokens: 1000,
+      cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+    };
+    renderInspector({ session: { ...session(), usage } });
+    await act(async () => Promise.resolve());
+    expect(screen.getByText('Total tokens').parentElement?.textContent).toContain('4,000');
+    expect(screen.getByText('Cache hit').parentElement?.textContent).toContain('33%');
+  });
+
   test('shows cumulative tokens and cache hit without any cost points', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
     renderInspector({

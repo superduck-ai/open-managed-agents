@@ -118,8 +118,7 @@ import {
 import { SessionHeaderSummary } from './SessionHeaderSummary';
 import { latestSessionIdlePresentationState } from './sessionExecutionState';
 import { buildSessionEntriesByLane } from './sessionLaneEntries';
-import { useSessionContext } from './sessionUsage';
-import { SessionUsageMeter, SessionModelLabel } from './SessionUsageMeter';
+import { useSessionContext } from './useSessionContext';
 import { SessionMessageComposer } from './SessionMessageComposer';
 import { SessionStartState } from './SessionStartState';
 import { SessionOutputFiles } from './SessionOutputFiles';
@@ -496,7 +495,8 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
     () => buildSessionEventsByLane(lanes, events, laneIdByThreadId),
     [events, laneIdByThreadId, lanes],
   );
-  const { context, model } = useSessionContext(session, eventsByLaneId.get(SESSION_MAIN_LANE_ID));
+  const mainLane = activeLane === SESSION_MAIN_LANE_ID;
+  const composerUsage = useSessionContext(session, eventsByLaneId.get(SESSION_MAIN_LANE_ID), mainLane);
   const entriesByLaneId = useMemo(
     () => buildSessionEntriesByLane(lanes, events, eventsByLaneId, traceStartMs, msg),
     [events, eventsByLaneId, lanes, msg, traceStartMs],
@@ -881,14 +881,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
               composer={
                 <SessionMessageComposer
                   key={`${activeWorkspaceId}:${session.id}`}
-                  usageMeter={(anchor) => (
-                    <SessionUsageMeter
-                      anchor={anchor}
-                      mainLane={activeLane === SESSION_MAIN_LANE_ID}
-                      context={context}
-                    />
-                  )}
-                  footer={<SessionModelLabel mainLane={activeLane === SESSION_MAIN_LANE_ID} model={model} />}
+                  usage={composerUsage}
                   acceptingMessages={conversationState.acceptingMessages}
                   awaitingAction={requiresActionEventIDs.size > 0}
                   disabled={conversationState.composerDisabled}
@@ -920,7 +913,7 @@ export function SessionDetailPage({ config, sessionId }: { config: ResourceConfi
                   session={session}
                   workspaceId={activeWorkspaceId}
                   refreshKey={refreshKey}
-                  mainLane={activeLane === SESSION_MAIN_LANE_ID}
+                  mainLane={mainLane}
                   filtered={hasFilter}
                 >
                   {children}

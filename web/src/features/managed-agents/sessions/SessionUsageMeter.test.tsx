@@ -11,11 +11,11 @@ import {
   resolveSessionModel,
   sessionComposerModel,
   tokenReading,
-  useSessionContext,
 } from './sessionUsage';
+import { useSessionContext } from './useSessionContext';
 import type { QuickstartSessionEvent } from '../types';
 
-const { cleanup, fireEvent, render, screen } = await import('@testing-library/react');
+const { act, cleanup, fireEvent, render, screen, waitFor } = await import('@testing-library/react');
 const originalFetch = globalThis.fetch;
 const model = 'provider/chat';
 const sample = {
@@ -42,6 +42,15 @@ test('hides missing, invalid, compacted or mismatched prompt samples', () => {
   expect(latestSessionUsage([], {})).toBeUndefined();
 });
 
+test('rejects unsafe totals and reads numeric input strings without treating missing input as zero', () => {
+  expect(latestSessionUsage([], { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1 })).toBeUndefined();
+  expect(lastPrompt([{ ...sample, model_usage: { cache_read_input_tokens: 5 } }], model)).toBeNull();
+  expect(lastPrompt([{ ...sample, model_usage: { input_tokens: '10', cache_read_input_tokens: 5 } }], model)).toEqual({
+    used: 15,
+    cacheRead: 5,
+  });
+});
+
 test('keeps the larger cumulative snapshot when detail and idle events arrive out of order', () => {
   const older = { input_tokens: 100, output_tokens: 10, cache_read_input_tokens: 100 };
   const newer = { input_tokens: 250, output_tokens: 25, cache_read_input_tokens: 100 };
@@ -57,7 +66,7 @@ test('keeps the larger cumulative snapshot when detail and idle events arrive ou
 test('reserves 100% for a full context window', () => {
   const meter = (used: number) => (
     <I18nProvider initialLocale="en">
-      <SessionUsageMeter mainLane context={contextReading({ used, cacheRead: 0 }, 1000)} />
+      <SessionUsageMeter context={contextReading({ used, cacheRead: 0 }, 1000)} />
     </I18nProvider>
   );
   const { rerender } = render(meter(996));
@@ -108,34 +117,76 @@ test('shows the initial or current model and hides the main reading on child thr
     { type: 'span.model_request_start', model: 'current' },
     { type: 'agent.message', model: 'ignored' },
   ]);
-  const { rerender } = render(
-    <I18nProvider>
-      <SessionModelLabel mainLane model={current} />
-    </I18nProvider>,
+  expect(current).toBe('current');
+  const client = new QueryClient();
+  client.setQueryData(
+    ['console', 'llm-providers', 'organization', 'org1'],
+    [{ slug: 'provider', models: [{ id: 'chat', context_window: 512000 }] }],
   );
-  expect(screen.getByTitle('current')).toBeTruthy();
-  rerender(
-    <I18nProvider>
-      <SessionModelLabel mainLane={false} model={current} />
-      <SessionUsageMeter mainLane={false} context={contextReading(lastPrompt([sample], model), 512000)} />
-    </I18nProvider>,
+  const view = (mainLane: boolean) => (
+    <QueryClientProvider client={client}>
+      <I18nProvider>
+        <Scope events={[sample]} mainLane={mainLane} />
+      </I18nProvider>
+    </QueryClientProvider>
   );
-  expect(screen.queryByTitle('current')).toBeNull();
+  const { rerender } = render(view(true));
+  expect(screen.getByTitle(model)).toBeTruthy();
+  expect(screen.getByRole('button')).toBeTruthy();
+  rerender(view(false));
+  expect(screen.queryByTitle(model)).toBeNull();
   expect(screen.queryByRole('button')).toBeNull();
 });
 
-function Readings({ events }: { events: QuickstartSessionEvent[] }) {
-  const { context } = useSessionContext({ agent: { model } }, events);
-  return <SessionUsageMeter mainLane context={context} />;
+type ReadingProps = { events: QuickstartSessionEvent[]; mainLane?: boolean };
+
+function Readings({ events, mainLane = true }: ReadingProps) {
+  const usage = useSessionContext({ agent: { model } }, events, mainLane);
+  return (
+    <>
+      <SessionModelLabel model={usage.model} />
+      <SessionUsageMeter context={usage.context} />
+    </>
+  );
 }
 
-function Scope({ events }: { events: QuickstartSessionEvent[] }) {
+function Scope(props: ReadingProps) {
   const workspace = useWorkspace();
   return (
     <WorkspaceContext.Provider value={{ ...workspace, orgUuid: 'org1', activeWorkspaceId: 'workspace1' }}>
-      <Readings events={events} />
+      <Readings {...props} />
     </WorkspaceContext.Provider>
   );
+}
+
+for (const endpoint of ['llm_providers', 'llm_model_capabilities']) {
+  test(`hides stale capacity when refreshing ${endpoint} fails and restores it on recovery`, async () => {
+    let unavailable = false;
+    globalThis.fetch = mock(async (input: RequestInfo | URL) => {
+      if (unavailable && String(input).endsWith(endpoint)) return new Response(null, { status: 503 });
+      return Response.json(
+        String(input).endsWith('llm_providers')
+          ? [{ slug: 'provider', models: [{ id: 'chat' }] }]
+          : { models: [{ id: 'chat', context_window: 512000 }] },
+      );
+    }) as typeof fetch;
+    const client = new QueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <I18nProvider initialLocale="en">
+          <Scope events={[sample]} />
+        </I18nProvider>
+      </QueryClientProvider>,
+    );
+    const name = 'Context used 22%';
+    expect(await screen.findByRole('button', { name })).toBeTruthy();
+    unavailable = true;
+    await act(() => client.invalidateQueries());
+    await waitFor(() => expect(screen.queryByRole('button')).toBeNull());
+    unavailable = false;
+    await act(() => client.invalidateQueries());
+    expect(await screen.findByRole('button', { name })).toBeTruthy();
+  });
 }
 
 test('reads existing provider settings once and follows main request events without a session usage API', async () => {

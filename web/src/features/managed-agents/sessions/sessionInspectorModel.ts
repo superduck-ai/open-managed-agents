@@ -21,6 +21,7 @@ import {
   normalizedToolPermission,
   sessionToolDisplayText,
 } from './sessionTraceModel';
+import { parseSessionUsage, sessionModelId, type SessionUsage } from './sessionUsage';
 import { SESSION_MAIN_LANE_ID } from './sessionTimeline';
 import {
   buildAgentToolDisplayCards,
@@ -84,22 +85,13 @@ export type InspectorContextPoint = {
   tokens: number;
 };
 
-export type InspectorSessionUsage = {
-  activeMilliseconds?: number;
-  cacheRead: number;
-  cacheWrite: number;
-  input: number;
-  output: number;
-  webSearches: number;
-};
-
 export type InspectorCostPoint = {
   at: number;
   cents: number;
   currency: string;
   eventId: string;
   stepCents: number;
-  usage: InspectorSessionUsage;
+  usage: SessionUsage;
 };
 
 export type InspectorThreadRow = {
@@ -390,7 +382,7 @@ export function buildInspectorCostPoints(events: QuickstartSessionEvent[]) {
       currency: listCost.currency,
       eventId: sessionEventKey(event),
       stepCents: cents - previousCents,
-      usage: inspectorSessionUsage(usageRecord),
+      usage: parseSessionUsage(usageRecord),
     });
   });
   return points;
@@ -407,22 +399,6 @@ function inspectorMoneyInCents(value: unknown) {
   return {
     cents,
     currency: typeof money.currency === 'string' && money.currency ? money.currency : 'USD',
-  };
-}
-
-export function inspectorSessionUsage(usage: Record<string, unknown>): InspectorSessionUsage {
-  const cacheCreation = objectRecord(usage.cache_creation);
-  const serverToolUse = objectRecord(usage.server_tool_use);
-  return {
-    activeMilliseconds: optionalNumericValueFromKeys(usage, ['session_active_milliseconds']),
-    cacheRead: optionalNumericValueFromKeys(usage, ['cache_read_input_tokens']) ?? 0,
-    cacheWrite:
-      optionalNumericValueFromKeys(usage, ['cache_creation_input_tokens']) ??
-      (optionalNumericValueFromKeys(cacheCreation, ['ephemeral_5m_input_tokens']) ?? 0) +
-        (optionalNumericValueFromKeys(cacheCreation, ['ephemeral_1h_input_tokens']) ?? 0),
-    input: optionalNumericValueFromKeys(usage, ['input_tokens']) ?? 0,
-    output: optionalNumericValueFromKeys(usage, ['output_tokens']) ?? 0,
-    webSearches: optionalNumericValueFromKeys(serverToolUse, ['web_search_requests']) ?? 0,
   };
 }
 
@@ -572,11 +548,6 @@ function inspectorThreadStatus(
 
 export function inspectorAgentModel(agent: SessionThreadAgentSnapshot | null) {
   return sessionModelId(agent?.model) || '—';
-}
-
-export function sessionModelId(model: unknown) {
-  const id = typeof model === 'string' ? model : objectRecord(model).id;
-  return typeof id === 'string' ? id.trim() : '';
 }
 
 export function inspectorAgentEffort(agent: SessionThreadAgentSnapshot | null) {

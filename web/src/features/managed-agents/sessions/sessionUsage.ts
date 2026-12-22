@@ -1,12 +1,38 @@
-import { useMemo } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { useWorkspace } from '@/shared/workspaces/context';
-import { listModelCapabilities, listOrganizationLLMProviders, type LLMProvider } from '../../llm-providers/api';
+import type { LLMProvider } from '../../llm-providers/api';
 import { qualifiedModelId } from '../../llm-providers/catalog';
-import { modelCapabilityIndex, recommendedCapabilities } from '../../llm-providers/model-capabilities';
-import type { QuickstartSessionEvent, SessionApiResponse } from '../types';
-import { objectRecord } from '../utils';
-import { sessionModelId, inspectorSessionUsage, type InspectorSessionUsage } from './sessionInspectorModel';
+import type { QuickstartSessionEvent } from '../types';
+import { objectRecord, optionalNumericValueFromKeys } from '../utils';
+
+export type SessionUsage = {
+  activeMilliseconds?: number;
+  cacheRead: number;
+  cacheWrite: number;
+  input: number;
+  output: number;
+  webSearches: number;
+};
+
+export function parseSessionUsage(value: unknown): SessionUsage {
+  const usage = objectRecord(value);
+  const cacheCreation = objectRecord(usage.cache_creation);
+  const serverToolUse = objectRecord(usage.server_tool_use);
+  return {
+    activeMilliseconds: optionalNumericValueFromKeys(usage, ['session_active_milliseconds']),
+    cacheRead: optionalNumericValueFromKeys(usage, ['cache_read_input_tokens']) ?? 0,
+    cacheWrite:
+      optionalNumericValueFromKeys(usage, ['cache_creation_input_tokens']) ??
+      (optionalNumericValueFromKeys(cacheCreation, ['ephemeral_5m_input_tokens']) ?? 0) +
+        (optionalNumericValueFromKeys(cacheCreation, ['ephemeral_1h_input_tokens']) ?? 0),
+    input: optionalNumericValueFromKeys(usage, ['input_tokens']) ?? 0,
+    output: optionalNumericValueFromKeys(usage, ['output_tokens']) ?? 0,
+    webSearches: optionalNumericValueFromKeys(serverToolUse, ['web_search_requests']) ?? 0,
+  };
+}
+
+export function sessionModelId(model: unknown) {
+  const id = typeof model === 'string' ? model : objectRecord(model).id;
+  return typeof id === 'string' ? id.trim() : '';
+}
 
 export function sessionComposerModel(agent: unknown, events: QuickstartSessionEvent[]) {
   for (let i = events.length - 1; i >= 0; i--) {
@@ -36,11 +62,10 @@ export function lastPrompt(events: QuickstartSessionEvent[], model: string) {
     if (event.type !== 'span.model_request_end' || event.is_error === true) continue;
     if (sessionModelId(event.model) !== model) return null;
     const raw = objectRecord(event.model_usage);
-    if (!Number.isSafeInteger(raw.input_tokens)) return null;
-    const { input, cacheRead, cacheWrite } = inspectorSessionUsage(raw);
-    if (![input, cacheRead, cacheWrite].every((value) => Number.isSafeInteger(value) && value >= 0)) return null;
+    if (optionalNumericValueFromKeys(raw, ['input_tokens']) === undefined) return null;
+    const { input, cacheRead, cacheWrite } = parseSessionUsage(raw);
     const used = input + cacheRead + cacheWrite;
-    if (!used || !Number.isSafeInteger(used)) return null;
+    if (!used || ![input, cacheRead, cacheWrite, used].every(isTokenCount)) return null;
     return { used, cacheRead };
   }
   return null;
@@ -61,43 +86,12 @@ export function contextReading(prompt: ReturnType<typeof lastPrompt>, capacity?:
   };
 }
 
-export function useSessionContext(
-  session: Pick<SessionApiResponse, 'agent'> | null,
-  events: QuickstartSessionEvent[] = [],
-) {
-  const { orgUuid } = useWorkspace();
-  const model = sessionComposerModel(session?.agent, events);
-  const prompt = lastPrompt(events, model);
-  const providers = useQuery({
-    queryKey: ['console', 'llm-providers', 'organization', orgUuid],
-    queryFn: () => listOrganizationLLMProviders(orgUuid ?? ''),
-    enabled: Boolean(orgUuid && model && prompt),
-    staleTime: 300000,
-    retry: false,
-  });
-  const selected = useMemo(() => resolveSessionModel(providers.data ?? [], model), [providers.data, model]);
-  const configured = selected?.context_window != null || selected?.max_output_tokens != null;
-  const catalog = useQuery({
-    queryKey: ['console', 'llm-model-capabilities', orgUuid],
-    queryFn: () => listModelCapabilities(orgUuid ?? ''),
-    enabled: Boolean(orgUuid && prompt && selected && !configured),
-    staleTime: 300000,
-    retry: false,
-  });
-  const capabilities = useMemo(() => modelCapabilityIndex(catalog.data?.models), [catalog.data]);
-  const capacity =
-    selected && (configured || catalog.data)
-      ? (selected.context_window ?? recommendedCapabilities(capabilities, selected.id, configured).contextWindow)
-      : undefined;
-  return { model, context: contextReading(prompt, capacity) };
-}
-
 export function latestSessionUsage(events: QuickstartSessionEvent[], sessionUsage: unknown) {
-  const detail = inspectorSessionUsage(objectRecord(sessionUsage));
+  const detail = parseSessionUsage(sessionUsage);
   const detailTotal = tokenReading(detail)?.total ?? 0;
   for (let i = events.length - 1; i >= 0; i--) {
     if (events[i].type !== 'session.usage' || !events[i].usage) continue;
-    const snapshot = inspectorSessionUsage(objectRecord(events[i].usage));
+    const snapshot = parseSessionUsage(events[i].usage);
     const tokens = tokenReading(snapshot);
     if (tokens && tokens.total >= detailTotal) return snapshot;
     break;
@@ -105,11 +99,14 @@ export function latestSessionUsage(events: QuickstartSessionEvent[], sessionUsag
   return detailTotal ? detail : undefined;
 }
 
-export function tokenReading({ input, output, cacheRead, cacheWrite }: InspectorSessionUsage) {
+function isTokenCount(value: number) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+export function tokenReading({ input, output, cacheRead, cacheWrite }: SessionUsage) {
   const prompt = input + cacheRead + cacheWrite;
   const total = prompt + output;
-  if (!total || ![input, output, cacheRead, cacheWrite].every((value) => Number.isSafeInteger(value) && value >= 0))
-    return null;
+  if (!total || ![input, output, cacheRead, cacheWrite, total].every(isTokenCount)) return null;
   return { total, hit: prompt ? Math.round((cacheRead / prompt) * 100) : null };
 }
 

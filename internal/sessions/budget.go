@@ -92,9 +92,10 @@ func sessionUsageJSON(totals db.SessionUsageTotals, budget json.RawMessage) json
 		amount = "0.000000"
 	}
 	payload := map[string]any{
-		"input_tokens":            totals.InputTokens,
-		"output_tokens":           totals.OutputTokens,
-		"cache_read_input_tokens": totals.CacheReadInputTokens,
+		"input_tokens":                totals.InputTokens,
+		"output_tokens":               totals.OutputTokens,
+		"cache_read_input_tokens":     totals.CacheReadInputTokens,
+		"cache_creation_input_tokens": totals.CacheCreationInputTokens,
 		"cache_creation": map[string]any{
 			"ephemeral_5m_input_tokens": totals.CacheWrite5mTokens,
 			"ephemeral_1h_input_tokens": totals.CacheWrite1hTokens,

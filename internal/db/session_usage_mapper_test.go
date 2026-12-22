@@ -14,8 +14,29 @@ func TestSessionUsageMapperBoundScope(t *testing.T) {
 		statement: sessionUsageMapperSumUsageTotalsStatement, bound: bound,
 		wantID: "SessionUsageMapper.SumUsageTotals", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID", "params.ThreadExternalID", "params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID"},
-		wantSQLFragments:  []string{"model_request_end_count", "result.workspace_uuid = $1", "result.session_external_id = $2", "result.thread_external_id = $4", "e.workspace_uuid = $5", "e.session_external_id = $6", "e.thread_external_id = $7", "agent.tool_result", "payload->>'name' = 'web_search'"},
+		wantSQLFragments:  []string{"COALESCE(writes.total, writes.five_minutes + writes.one_hour)", "model_request_end_count", "result.workspace_uuid = $1", "result.session_external_id = $2", "result.thread_external_id = $4", "e.workspace_uuid = $5", "e.session_external_id = $6", "e.thread_external_id = $7", "agent.tool_result", "payload->>'name' = 'web_search'"},
 	})
+}
+
+func TestSessionMapperAddCacheWrites(t *testing.T) {
+	for _, usage := range []SessionUsageIncrement{
+		{CacheCreationInputTokens: new(int64(7))},
+		{CacheCreationInputTokens: new(int64(7)), CacheCreation5mInputTokens: new(int64(3))},
+	} {
+		fields := []string{"usage.InputTokens", "usage.OutputTokens", "usage.CacheReadInputTokens", "usage.CacheCreationInputTokens"}
+		if usage.CacheCreation5mInputTokens != nil {
+			fields = append(fields, "usage.CacheCreation5mInputTokens", "usage.CacheCreation1hInputTokens")
+		}
+		args := append(fields, "workspaceUUID", "threadUUID", "sessionUUID")
+		args = append(args, fields...)
+		assertMapperBuilderContract(t, mapperBuilderContract{
+			statement: sessionMapperAddUsageStatement,
+			bound:     buildSessionMapperAddUsage(yourbatis.DialectPostgres, "workspace", "session", "thread", usage),
+			wantID:    "SessionMapper.AddUsage", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: append(args, "workspaceUUID", "sessionUUID"),
+			wantSQLFragments:  []string{"UPDATE session_threads", "UPDATE sessions", "cache_creation_input_tokens", "ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"},
+		})
+	}
 }
 
 func TestSetUsageListCostKeepsRuntime(t *testing.T) {

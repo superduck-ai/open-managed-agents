@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -72,6 +73,41 @@ func TestFilterEventsAtBudgetCap(t *testing.T) {
 	}
 	if _, err := filterEventsAtBudgetCap([]json.RawMessage{json.RawMessage(`"not-an-object"`)}); err == nil {
 		t.Fatal("non-object event accepted, want error")
+	}
+}
+
+func TestSessionUsageIncrementCacheWrites(t *testing.T) {
+	if sessionUsageIncrement(billing.Usage{}).CacheCreationInputTokens != nil {
+		t.Fatal("missing cache writes became a measured zero")
+	}
+	cache := &billing.CacheUsage{FiveMinutes: new(int64(3)), OneHour: new(int64(2))}
+	for _, tc := range []struct {
+		usage billing.Usage
+		want  int64
+	}{
+		{billing.Usage{CacheWriteTokens: new(int64(0)), CacheCreation: cache}, 0},
+		{billing.Usage{CacheWriteTokens: new(int64(1000))}, 1000},
+		{billing.Usage{CacheWriteTokens: new(int64(7)), CacheCreation: cache}, 7},
+		{billing.Usage{CacheCreation: cache}, 5},
+	} {
+		got := sessionUsageIncrement(tc.usage).CacheCreationInputTokens
+		if got == nil || *got != tc.want {
+			t.Fatalf("cache writes = %v, want %d", got, tc.want)
+		}
+	}
+}
+
+func TestSessionUsageIncludesUnclassifiedCacheWrites(t *testing.T) {
+	usage := sessionUsageJSON(db.SessionUsageTotals{CacheCreationInputTokens: 1000, CacheWrite5mTokens: 200}, nil)
+	var parsed struct {
+		Total int64 `json:"cache_creation_input_tokens"`
+		Cache struct {
+			FiveMinutes int64 `json:"ephemeral_5m_input_tokens"`
+			OneHour     int64 `json:"ephemeral_1h_input_tokens"`
+		} `json:"cache_creation"`
+	}
+	if err := json.Unmarshal(usage, &parsed); err != nil || parsed.Total != 1000 || parsed.Cache.FiveMinutes != 200 || parsed.Cache.OneHour != 0 {
+		t.Fatalf("cache writes = %s, error = %v", usage, err)
 	}
 }
 

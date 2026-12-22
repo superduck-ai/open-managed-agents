@@ -30,6 +30,8 @@ func TestSessionContractUsageIsAtomicAndIdempotent(t *testing.T) {
 		`{"type":"session.status_running","id":"sevt_usage_running"}`,
 		`{"type":"span.model_request_start","id":"sevt_usage_start"}`,
 		`{"type":"span.model_request_end","id":"sevt_usage_end","model_request_start_id":"sevt_usage_start","is_error":false,"model_usage":{"input_tokens":5,"output_tokens":0,"cache_creation_input_tokens":3,"cache_read_input_tokens":2,"cache_creation":{"ephemeral_5m_input_tokens":3}}}`,
+		`{"type":"span.model_request_start","id":"sevt_total_only_start"}`,
+		`{"type":"span.model_request_end","id":"sevt_total_only_end","model_request_start_id":"sevt_total_only_start","is_error":false,"model_usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":1000}}`,
 		`{"type":"session.status_idle","id":"sevt_usage_idle","stop_reason":{"type":"end_turn"}}`,
 	}
 	publish(batch...)
@@ -43,9 +45,10 @@ func TestSessionContractUsageIsAtomicAndIdempotent(t *testing.T) {
 		usages++
 		var event struct {
 			Usage struct {
-				Input  int  `json:"input_tokens"`
-				Output *int `json:"output_tokens"`
-				Cache  struct {
+				Input       int  `json:"input_tokens"`
+				Output      *int `json:"output_tokens"`
+				CacheWrites int  `json:"cache_creation_input_tokens"`
+				Cache       struct {
 					Five int `json:"ephemeral_5m_input_tokens"`
 				} `json:"cache_creation"`
 			} `json:"usage"`
@@ -53,6 +56,9 @@ func TestSessionContractUsageIsAtomicAndIdempotent(t *testing.T) {
 		}
 		if err := json.Unmarshal(raw, &event); err != nil {
 			t.Fatal(err)
+		}
+		if event.Usage.CacheWrites != 1003 {
+			t.Fatalf("cache write total = %d, want 1003", event.Usage.CacheWrites)
 		}
 		if event.Usage.Input != 5 || event.Usage.Output == nil || *event.Usage.Output != 0 || event.Usage.Cache.Five != 3 || string(event.Budget) != "null" {
 			t.Fatalf("incorrect usage snapshot: %s", raw)
@@ -68,18 +74,18 @@ func TestSessionContractUsageIsAtomicAndIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var usage struct {
-		Input int `json:"input_tokens"`
-	}
-	if err := json.Unmarshal(current.Usage, &usage); err != nil || usage.Input != 5 {
-		t.Fatalf("replay counted usage twice: %s, %v", current.Usage, err)
-	}
 	primary, _, err := app.db.GetPrimarySessionThread(t.Context(), worker.WorkspaceUUID, worker.SessionExternalID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(primary.Usage, &usage); err != nil || usage.Input != 5 {
-		t.Fatalf("thread usage: %s, %v", primary.Usage, err)
+	for scope, raw := range map[string]json.RawMessage{"session": current.Usage, "thread": primary.Usage} {
+		var usage struct {
+			Input       int `json:"input_tokens"`
+			CacheWrites int `json:"cache_creation_input_tokens"`
+		}
+		if err := json.Unmarshal(raw, &usage); err != nil || usage.Input != 5 || usage.CacheWrites != 1003 {
+			t.Fatalf("%s usage after replay: %s, %v", scope, raw, err)
+		}
 	}
 	// Waiting child cannot idle a still-running primary thread.
 	publish(`{"type":"session.status_running","id":"sevt_primary_again"}`)

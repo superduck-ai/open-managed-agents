@@ -167,18 +167,18 @@ func TestSessionSkillLimitDeduplicatesAcrossAgents(t *testing.T) {
 	resolver := &RuntimeResolver{db: manySkillsCatalog{}}
 	atLimit := encodeSnapshot(makeRefs(0, 300, "latest"), makeRefs(200, 300, "v1"))
 	if err := resolver.ValidateAgentSnapshot(context.Background(), "workspace", atLimit); err != nil {
-		t.Fatalf("expected %d unique skills to validate, got %v", MaxSessionSkills, err)
+		t.Fatalf("expected 500 unique skills to validate, got %v", err)
 	}
 	resolved, err := resolver.ResolveAgentSnapshot(context.Background(), "workspace", atLimit)
-	if err != nil || len(resolved) != MaxSessionSkills {
-		t.Fatalf("expected %d unique resolved skills, got %d (%v)", MaxSessionSkills, len(resolved), err)
+	if err != nil || len(resolved) != 500 {
+		t.Fatalf("expected 500 unique resolved skills, got %d (%v)", len(resolved), err)
 	}
 
 	overLimit := encodeSnapshot(makeRefs(0, 300, "v1"), makeRefs(299, 202, "v1"))
 	if err := resolver.ValidateAgentSnapshot(context.Background(), "workspace", overLimit); !errors.Is(err, ErrInvalidSkillReference) {
-		t.Fatalf("expected ErrInvalidSkillReference for %d unique skills on validate, got %v", MaxSessionSkills+1, err)
+		t.Fatalf("expected ErrInvalidSkillReference for 501 unique skills on validate, got %v", err)
 	}
 	if _, err := resolver.ResolveAgentSnapshot(context.Background(), "workspace", overLimit); !errors.Is(err, ErrInvalidSkillReference) {
-		t.Fatalf("expected ErrInvalidSkillReference for %d unique skills on resolve, got %v", MaxSessionSkills+1, err)
+		t.Fatalf("expected ErrInvalidSkillReference for 501 unique skills on resolve, got %v", err)
 	}
 }

@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
-
-	skillsapi "github.com/superduck-ai/open-managed-agents/internal/skills"
 )
 
 func TestNormalizeSkillsLimit(t *testing.T) {
@@ -25,11 +23,11 @@ func TestNormalizeSkillsLimit(t *testing.T) {
 		return raw
 	}
 
-	if _, err := normalizeSkills(makeSkills(skillsapi.MaxSessionSkills)); err != nil {
-		t.Fatalf("expected %d skills to be accepted, got error: %v", skillsapi.MaxSessionSkills, err)
+	if _, err := normalizeSkills(makeSkills(500)); err != nil {
+		t.Fatalf("expected 500 skills to be accepted, got error: %v", err)
 	}
-	want := fmt.Sprintf("skills must contain at most %d skills", skillsapi.MaxSessionSkills)
-	if _, err := normalizeSkills(makeSkills(skillsapi.MaxSessionSkills + 1)); err == nil || err.Error() != want {
+	want := "skills must contain at most 500 skills"
+	if _, err := normalizeSkills(makeSkills(501)); err == nil || err.Error() != want {
 		t.Fatalf("expected error %q, got %v", want, err)
 	}
 }

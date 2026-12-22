@@ -2,7 +2,6 @@ import { describe, expect, test } from 'bun:test';
 import { createAgentConfigText, parseCreateAgentConfigText } from '../agentConfig';
 import { type AgentApiResponse, type CreateAgentInput } from '../types';
 import {
-  MAX_AGENT_SKILLS,
   addBuiltInToolset,
   addMcpServer,
   createAgentDraftSchema,
@@ -741,8 +740,6 @@ test('accepts up to 500 skills and rejects 501', () => {
       skill_id: `skill_${index}`,
       version: 'latest',
     }));
-  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(MAX_AGENT_SKILLS) }).success).toBe(true);
-  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(MAX_AGENT_SKILLS + 1) }).success).toBe(
-    false,
-  );
+  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(500) }).success).toBe(true);
+  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(501) }).success).toBe(false);
 });

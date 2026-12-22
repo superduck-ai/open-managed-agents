@@ -4,12 +4,18 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync/atomic"
 	"testing"
 )
 
 func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	s := testStore(t)
+	var endpointCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			endpointCalls.Add(1)
+		}
 		switch r.URL.Path {
 		case "/models":
 			_, _ = io.WriteString(w, `{"data":[
@@ -41,7 +47,22 @@ func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	}
 	initial := s.current.Load().file.Sources[source.name]
 	before := s.Recommendations()
-	s.refreshRecommendations(t.Context(), server.Client(), source.url, initial)
+	s.refreshRecommendations(t.Context(), server.Client(), source.url)
+	if endpointCalls.Load() != 0 || len(initial.Recommendations) != 0 {
+		t.Fatal("price refresh queried endpoints without demand")
+	}
+	for _, id := range []string{"model-1", "private", "model-2", "vendor/model-2", "vendor/model-1", "model-3"} {
+		s.RequestCapacity(id)
+	}
+	if !slices.Equal(s.demand.pending, []string{"vendor/model-2", "vendor/model-1", "vendor/model-3"}) {
+		t.Fatalf("wrong demand: %v", s.demand.pending)
+	}
+	s.refreshRecommendations(t.Context(), server.Client(), source.url)
+	s.RequestCapacity("model-2")
+	s.refreshRecommendations(t.Context(), server.Client(), source.url)
+	if endpointCalls.Load() != 3 {
+		t.Fatalf("duplicate endpoint requests: %d", endpointCalls.Load())
+	}
 	if old, _ := before.Lookup("model-2"); !old.Text || old.ContextWindow != 0 {
 		t.Fatalf("changed initial snapshot: %+v", old)
 	}
@@ -74,7 +95,19 @@ func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	if err := s.refresh(t.Context(), server.Client(), source); err != nil {
 		t.Fatal(err)
 	}
-	s.refreshRecommendations(t.Context(), server.Client(), server.URL+"/missing", s.current.Load().file.Sources[source.name])
+	reader.RequestCapacity("model-2")
+	if len(reader.demand.pending) != 0 {
+		t.Fatal("read-only instance scheduled endpoint request")
+	}
+	s.refreshRecommendations(t.Context(), server.Client(), source.url)
+	if endpointCalls.Load() != 3 {
+		t.Fatal("price update repeated previous demand")
+	}
+	s.RequestCapacity("model-2")
+	s.refreshRecommendations(t.Context(), server.Client(), server.URL+"/missing")
+	if endpointCalls.Load() != 4 {
+		t.Fatal("new demand did not trigger refresh")
+	}
 	if m, _ := s.Recommendations().Lookup("model-2"); m.ContextWindow != 200000 {
 		t.Fatal("failed endpoint lookup discarded cached pair")
 	}

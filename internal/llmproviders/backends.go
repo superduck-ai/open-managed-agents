@@ -87,11 +87,9 @@ func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]Runtim
 
 func runtimeModel(model db.LLMModel, backend string, capabilities *modelcaps.Store) RuntimeModel {
 	runtime := RuntimeModel{LLMModel: model, APIBackend: backend}
-	recommended, ok := capabilities.Lookup(model.ID)
-	if !ok {
-		return runtime
-	}
-	if model.ContextWindow == nil && model.MaxOutputTokens == nil {
+	needsPair := model.ContextWindow == nil && model.MaxOutputTokens == nil
+	recommended := capabilities.ForModel(model.ID, modelcaps.Missing{Window: needsPair, Output: needsPair, Inputs: model.InputModalities == nil})
+	if needsPair {
 		runtime.ContextWindow = recommended.ContextWindow
 		runtime.MaxOutputTokens = recommended.MaxOutputTokens
 	}

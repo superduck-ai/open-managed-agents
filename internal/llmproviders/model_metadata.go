@@ -1,6 +1,7 @@
 package llmproviders
 
 import (
+	"cmp"
 	"slices"
 	"unicode/utf8"
 
@@ -14,28 +15,51 @@ func ApplyNewModelDefaults(models, existing db.LLMModels, view *modelcaps.Store)
 		known[model.ID] = true
 	}
 	for i := range models {
-		model := &models[i]
-		if known[model.ID] {
-			continue
-		}
-		defaults, ok := view.Lookup(model.ID)
-		if !ok {
-			continue
-		}
-		if model.ContextWindow == nil && model.MaxOutputTokens == nil {
-			model.ContextWindow, model.MaxOutputTokens = defaults.ContextWindow, defaults.MaxOutputTokens
-		} else if model.ContextWindow == nil && defaults.ContextWindow != nil &&
-			*model.MaxOutputTokens < *defaults.ContextWindow {
-			model.ContextWindow = defaults.ContextWindow
-		} else if model.MaxOutputTokens == nil && defaults.MaxOutputTokens != nil &&
-			model.ContextWindow != nil && *defaults.MaxOutputTokens < *model.ContextWindow {
-			model.MaxOutputTokens = defaults.MaxOutputTokens
-		}
-		if model.InputModalities == nil {
-			model.InputModalities = defaults.InputModalities
+		if !known[models[i].ID] {
+			fillModelDefaults(&models[i], db.LLMModel{}, view)
 		}
 	}
 	return models
+}
+
+func ApplyDiscoveredDefaults(models, saved db.LLMModels, remaining int, view *modelcaps.Store) {
+	known := make(map[string]db.LLMModel, len(saved))
+	for _, model := range saved {
+		known[model.ID] = model
+	}
+	for i := range models {
+		existing, ok := known[models[i].ID]
+		if !ok {
+			if remaining <= 0 {
+				continue
+			}
+			remaining--
+		}
+		fillModelDefaults(&models[i], existing, view)
+	}
+}
+
+func fillModelDefaults(model *db.LLMModel, saved db.LLMModel, view *modelcaps.Store) {
+	missing := modelcaps.Missing{
+		Window: model.ContextWindow == nil && saved.ContextWindow == nil,
+		Output: model.MaxOutputTokens == nil && saved.MaxOutputTokens == nil,
+		Inputs: model.InputModalities == nil && saved.InputModalities == nil,
+	}
+	if missing == (modelcaps.Missing{}) {
+		return
+	}
+	defaults := view.ForModel(model.ID, missing)
+	window, output := cmp.Or(saved.ContextWindow, model.ContextWindow), cmp.Or(saved.MaxOutputTokens, model.MaxOutputTokens)
+	if missing.Window && missing.Output {
+		model.ContextWindow, model.MaxOutputTokens = defaults.ContextWindow, defaults.MaxOutputTokens
+	} else if missing.Window && defaults.ContextWindow != nil && *output < *defaults.ContextWindow {
+		model.ContextWindow = defaults.ContextWindow
+	} else if missing.Output && defaults.MaxOutputTokens != nil && *defaults.MaxOutputTokens < *window {
+		model.MaxOutputTokens = defaults.MaxOutputTokens
+	}
+	if missing.Inputs {
+		model.InputModalities = defaults.InputModalities
+	}
 }
 
 func ValidateModelMetadata(model db.LLMModel) error {

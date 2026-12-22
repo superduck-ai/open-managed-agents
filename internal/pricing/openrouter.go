@@ -70,9 +70,9 @@ func Parse(body []byte) ([]CatalogPrice, error) {
 		var architecture struct {
 			InputModalities []string `json:"input_modalities"`
 		}
-		var inputs ModelRecommendation
+		var inputs modelInputs
 		if len(model.Architecture) != 0 && json.Unmarshal(model.Architecture, &architecture) == nil {
-			inputs = ModelRecommendation{Text: slices.Contains(architecture.InputModalities, "text"), Image: slices.Contains(architecture.InputModalities, "image")}
+			inputs = modelInputs{Text: slices.Contains(architecture.InputModalities, "text"), Image: slices.Contains(architecture.InputModalities, "image")}
 		}
 		result = append(result, CatalogPrice{Model: model.ID, Price: price, Original: model.Pricing, inputs: inputs})
 	}

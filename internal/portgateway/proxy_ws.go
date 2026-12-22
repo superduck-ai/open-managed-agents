@@ -8,6 +8,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 )
 
 const (
@@ -15,19 +16,25 @@ const (
 	closeWriteTimeout        = time.Second
 )
 
-func (g *Gateway) proxyWebSocket(w http.ResponseWriter, r *http.Request, resolved target, tunnel porttunnel.Tunnel) {
+func (g *Gateway) proxyWebSocket(w http.ResponseWriter, r *http.Request, resolved target, tunnel porttunnel.Tunnel, connectReason string) {
+	proxyCtx, proxySpan := telemetry.Start(r.Context(), "oma.portgateway.proxy", append(targetSpanAttrs(resolved), telemetry.AttrOperation.String("websocket"))...)
+	defer proxySpan.End()
+	r = r.WithContext(proxyCtx)
 	open := porttunnel.WebSocketOpen{
 		Port:      resolved.address.Port,
 		Path:      requestPath(r),
 		Headers:   forwardRequestHeaders(r, g.cfg.StripCookieNames, true),
 		Protocols: websocket.Subprotocols(r),
 	}
-	stream, tunnel, err := retryWhenOwnerGone(r.Context(), g, resolved, tunnel, func(tunnel porttunnel.Tunnel) (porttunnel.WebSocketStream, error) {
-		return tunnel.OpenWebSocket(r.Context(), open)
+	stream, tunnel, err := retryWhenOwnerGone(proxyCtx, g, resolved, tunnel, func(tunnel porttunnel.Tunnel) (porttunnel.WebSocketStream, error) {
+		return tunnel.OpenWebSocket(proxyCtx, open)
 	})
 	if err != nil {
-		if r.Context().Err() == nil {
-			g.fail(w, r, roundTripFailure(err))
+		failure := roundTripFailure(err)
+		recordRequestMetric(proxyCtx, "websocket", failureOutcome(proxyCtx, failure), failure.code)
+		telemetry.SetErrorStatus(proxySpan, err)
+		if proxyCtx.Err() == nil {
+			g.fail(w, r, failure)
 		}
 		return
 	}
@@ -38,9 +45,12 @@ func (g *Gateway) proxyWebSocket(w http.ResponseWriter, r *http.Request, resolve
 	}
 	caller, err := g.upgrader.Upgrade(w, r, responseHeader)
 	if err != nil {
+		recordRequestMetric(proxyCtx, "websocket", telemetry.OutcomeError, "upgrade_failed")
+		telemetry.SetErrorStatus(proxySpan, err)
 		stream.Close(websocket.CloseGoingAway, "caller handshake failed")
 		return
 	}
+	recordRequestMetric(proxyCtx, "websocket", telemetry.OutcomeOK, connectReason)
 	caller.SetReadLimit(maxWebSocketMessageBytes)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

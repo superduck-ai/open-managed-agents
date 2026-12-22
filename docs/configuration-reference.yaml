@@ -418,6 +418,7 @@ environment_prebuilds:
       pipeline_url: "https://openapi-rdc.aliyuncs.com/oapi/v1/flow/organizations/REPLACE_WITH_ORG/pipelines/REPLACE_WITH_PIPELINE"
       token: ""
   template:
+    backend: "" # Optional CubeSandbox template storage backend: xfs, jfs, cubestor, or s3. Empty uses the cluster default.
     disk_size: "20G"
     cpu: 0 # Millicores; 0 uses the cluster default.
     memory: 0 # MiB; 0 uses the cluster default.

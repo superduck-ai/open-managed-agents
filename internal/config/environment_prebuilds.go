@@ -28,6 +28,7 @@ type AliyunFlowConfig struct {
 }
 
 type TemplateBuildConfig struct {
+	Backend      string                `yaml:"backend"`
 	DiskSize     string                `yaml:"disk_size"`
 	CPU          uint32                `yaml:"cpu"`
 	Memory       uint32                `yaml:"memory"`
@@ -63,6 +64,7 @@ func normalizeEnvironmentPrebuildConfig(prebuild *EnvironmentPrebuildConfig) {
 	image.BaseImage = strings.TrimSpace(image.BaseImage)
 	image.Flow.PipelineURL = strings.TrimRight(strings.TrimSpace(image.Flow.PipelineURL), "/")
 	image.Flow.Token = strings.TrimSpace(image.Flow.Token)
+	template.Backend = strings.ToLower(strings.TrimSpace(template.Backend))
 	template.DiskSize = strings.TrimSpace(template.DiskSize)
 	slices.Sort(template.ExposedPorts)
 	template.ExposedPorts = slices.Compact(template.ExposedPorts)
@@ -83,6 +85,9 @@ func validateEnvironmentPrebuildConfig(prebuild EnvironmentPrebuildConfig, e2b E
 	}
 	if prebuild.Template.DiskSize == "" {
 		return errors.New("environment_prebuilds.template.disk_size is required")
+	}
+	if err := validateTemplateBackend(prebuild.Template.Backend); err != nil {
+		return err
 	}
 	if err := validateImageBaseImage(prebuild.Image); err != nil {
 		return err
@@ -110,6 +115,15 @@ func validateEnvironmentPrebuildConfig(prebuild EnvironmentPrebuildConfig, e2b E
 		}
 	}
 	return nil
+}
+
+func validateTemplateBackend(backend string) error {
+	switch backend {
+	case "", "xfs", "jfs", "cubestor", "s3":
+		return nil
+	default:
+		return fmt.Errorf("environment_prebuilds.template.backend must be one of xfs, jfs, cubestor, s3, got %q", backend)
+	}
 }
 
 func validateTemplatePorts(template TemplateBuildConfig) error {

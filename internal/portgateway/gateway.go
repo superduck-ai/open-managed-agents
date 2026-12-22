@@ -14,12 +14,18 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 	"golang.org/x/sync/singleflight"
 )
 
 const (
-	portAccessInterval  = time.Minute
-	backgroundOpTimeout = 10 * time.Second
+	portAccessInterval             = time.Minute
+	backgroundOpTimeout            = 10 * time.Second
+	defaultWakeMaxAttempts         = 3
+	defaultWakeRetryBaseDelay      = 200 * time.Millisecond
+	defaultWakeRetryMaxDelay       = time.Second
+	defaultWakeLeaseTTL            = 30 * time.Second
+	defaultRemoteWakeTakeoverDelay = 3 * time.Second
 )
 
 type Store interface {
@@ -32,32 +38,44 @@ type SandboxTimeoutExtender interface {
 }
 
 type Deps struct {
-	Settings       *sessionports.Settings
-	Config         config.SessionPortsConfig
-	SandboxTimeout time.Duration
-	Store          Store
-	Router         porttunnel.Router
-	Sandboxes      SandboxTimeoutExtender
-	Logger         *slog.Logger
+	Settings        *sessionports.Settings
+	Config          config.SessionPortsConfig
+	SandboxTimeout  time.Duration
+	Store           Store
+	Router          porttunnel.Router
+	Sandboxes       SandboxTimeoutExtender
+	WakeCoordinator WakeCoordinator
+	Logger          *slog.Logger
 
 	CallerWriteTimeout            time.Duration
 	FlowControlCallerWriteTimeout time.Duration
+	WakeMaxAttempts               int
+	WakeRetryBaseDelay            time.Duration
+	WakeRetryMaxDelay             time.Duration
+	WakeLeaseTTL                  time.Duration
+	RemoteWakeTakeoverDelay       time.Duration
 }
 
 type Gateway struct {
-	settings       *sessionports.Settings
-	cfg            config.SessionPortsConfig
-	sandboxTimeout time.Duration
-	store          Store
-	router         porttunnel.Router
-	sandboxes      SandboxTimeoutExtender
-	logger         *slog.Logger
-	writeTimeout   time.Duration
-	flowTimeout    time.Duration
-	wakes          singleflight.Group
-	renewals       *throttle
-	touches        *throttle
-	upgrader       websocket.Upgrader
+	settings                *sessionports.Settings
+	cfg                     config.SessionPortsConfig
+	sandboxTimeout          time.Duration
+	store                   Store
+	router                  porttunnel.Router
+	sandboxes               SandboxTimeoutExtender
+	wakeCoordinator         WakeCoordinator
+	logger                  *slog.Logger
+	writeTimeout            time.Duration
+	flowTimeout             time.Duration
+	wakeMaxAttempts         int
+	wakeRetryBaseDelay      time.Duration
+	wakeRetryMaxDelay       time.Duration
+	wakeLeaseTTL            time.Duration
+	remoteWakeTakeoverDelay time.Duration
+	wakes                   singleflight.Group
+	renewals                *throttle
+	touches                 *throttle
+	upgrader                websocket.Upgrader
 }
 
 type target struct {
@@ -67,17 +85,23 @@ type target struct {
 
 func New(deps Deps) *Gateway {
 	return &Gateway{
-		settings:       deps.Settings,
-		cfg:            deps.Config,
-		sandboxTimeout: deps.SandboxTimeout,
-		store:          deps.Store,
-		router:         deps.Router,
-		sandboxes:      deps.Sandboxes,
-		logger:         logging.LoggerOrDefault(deps.Logger),
-		writeTimeout:   cmp.Or(deps.CallerWriteTimeout, porttunnel.StallTimeout),
-		flowTimeout:    cmp.Or(deps.FlowControlCallerWriteTimeout, porttunnel.FlowControlledWriteTimeout),
-		renewals:       newThrottle(deps.SandboxTimeout / 3),
-		touches:        newThrottle(portAccessInterval),
+		settings:                deps.Settings,
+		cfg:                     deps.Config,
+		sandboxTimeout:          deps.SandboxTimeout,
+		store:                   deps.Store,
+		router:                  deps.Router,
+		sandboxes:               deps.Sandboxes,
+		wakeCoordinator:         deps.WakeCoordinator,
+		logger:                  logging.LoggerOrDefault(deps.Logger),
+		writeTimeout:            cmp.Or(deps.CallerWriteTimeout, porttunnel.StallTimeout),
+		flowTimeout:             cmp.Or(deps.FlowControlCallerWriteTimeout, porttunnel.FlowControlledWriteTimeout),
+		wakeMaxAttempts:         cmp.Or(deps.WakeMaxAttempts, defaultWakeMaxAttempts),
+		wakeRetryBaseDelay:      cmp.Or(deps.WakeRetryBaseDelay, defaultWakeRetryBaseDelay),
+		wakeRetryMaxDelay:       cmp.Or(deps.WakeRetryMaxDelay, defaultWakeRetryMaxDelay),
+		wakeLeaseTTL:            cmp.Or(deps.WakeLeaseTTL, max(deps.Config.WakeTimeout, defaultWakeLeaseTTL)),
+		remoteWakeTakeoverDelay: cmp.Or(deps.RemoteWakeTakeoverDelay, defaultRemoteWakeTakeoverDelay),
+		renewals:                newThrottle(deps.SandboxTimeout / 3),
+		touches:                 newThrottle(portAccessInterval),
 		upgrader: websocket.Upgrader{
 			HandshakeTimeout: 10 * time.Second,
 			CheckOrigin:      func(*http.Request) bool { return true },
@@ -88,6 +112,7 @@ func New(deps Deps) *Gateway {
 func (g *Gateway) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if g.settings.MatchesHost(r.Host) {
+			markSessionPortRoute(r)
 			g.ServeHTTP(w, r)
 			return
 		}
@@ -98,20 +123,41 @@ func (g *Gateway) Middleware(next http.Handler) http.Handler {
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	resolved, failure := g.resolve(r.Context(), r.Host)
 	if failure != nil {
+		recordRequestMetric(r.Context(), "resolve", failureOutcome(r.Context(), failure), failure.code)
 		g.fail(w, r, failure)
 		return
 	}
-	tunnel, failure := g.connect(r.Context(), resolved)
-	if failure != nil {
-		g.fail(w, r, failure)
-		return
-	}
-	g.keepAlive(resolved)
+	annotateRequestSpan(r, resolved)
+	operation := "http"
 	if websocket.IsWebSocketUpgrade(r) {
-		g.proxyWebSocket(w, r, resolved, tunnel)
+		operation = "websocket"
+	}
+	tunnel, woke, failure := g.connect(r.Context(), resolved)
+	if failure != nil {
+		recordRequestMetric(r.Context(), operation, failureOutcome(r.Context(), failure), failure.code)
+		g.fail(w, r, failure)
 		return
 	}
-	g.proxyHTTP(w, r, resolved, tunnel)
+	g.keepAlive(resolved, woke)
+	reason := "hit"
+	if woke {
+		reason = "woke"
+	}
+	if operation == "websocket" {
+		g.proxyWebSocket(w, r, resolved, tunnel, reason)
+		return
+	}
+	g.proxyHTTP(w, r, resolved, tunnel, reason)
+}
+
+func failureOutcome(ctx context.Context, failure *gatewayError) string {
+	if ctx.Err() != nil {
+		return telemetry.Outcome(ctx.Err())
+	}
+	if failure != nil && failure.code == codeWaking {
+		return telemetry.OutcomeTimeout
+	}
+	return telemetry.OutcomeError
 }
 
 func (g *Gateway) fail(w http.ResponseWriter, r *http.Request, failure *gatewayError) {
@@ -143,11 +189,15 @@ func (g *Gateway) resolve(ctx context.Context, host string) (target, *gatewayErr
 	return target{address: address, session: session}, nil
 }
 
-func (g *Gateway) keepAlive(resolved target) {
+func (g *Gateway) keepAlive(resolved target, woke bool) {
 	now := time.Now()
 	codeSessionUUID := resolved.session.CodeSessionUUID
 	if g.touches.allow(codeSessionUUID, now) {
 		go g.touchPortAccess(resolved.session, now)
+	}
+	if woke && resolved.session.SandboxState == sandboxRunning {
+		g.renewals.allow(resolved.session.ProviderSandboxID, now)
+		return
 	}
 	g.renewIfDue(resolved.session, now)
 }

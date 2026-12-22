@@ -43,7 +43,7 @@ func NewRegistry(owner string, owners OwnerStore, notifier OnlineNotifier, logge
 	}
 }
 
-func (r *Registry) register(conn *Conn) {
+func (r *Registry) register(conn *Conn) bool {
 	key := conn.identity.CodeSessionUUID
 	r.mu.Lock()
 	previous := r.conns[key]
@@ -69,9 +69,10 @@ func (r *Registry) register(conn *Conn) {
 			r.logger.WarnContext(ctx, "publish session port tunnel online", "code_session_id", conn.identity.CodeSessionExternalID, "error", err)
 		}
 	}
+	return previous != nil
 }
 
-func (r *Registry) unregister(conn *Conn) {
+func (r *Registry) unregister(conn *Conn) bool {
 	key := conn.identity.CodeSessionUUID
 	r.mu.Lock()
 	current := r.conns[key] == conn
@@ -80,13 +81,14 @@ func (r *Registry) unregister(conn *Conn) {
 	}
 	r.mu.Unlock()
 	if !current || r.owners == nil {
-		return
+		return current
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ownerOperationTimeout)
 	defer cancel()
 	if err := r.owners.Release(ctx, key, r.owner); err != nil {
 		r.logger.WarnContext(ctx, "release session port tunnel owner", "code_session_id", conn.identity.CodeSessionExternalID, "error", err)
 	}
+	return true
 }
 
 func (r *Registry) Run(ctx context.Context) {

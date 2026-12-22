@@ -87,7 +87,11 @@ Agent metadata 的 `quickstart_environment_packages` 保存依赖需求 JSON；�
 
 Builder 只加载当前组织的供应商目录，与 `/v1/models` 的范围一致。先匹配完整供应商/模型引用，再匹配裸模型 ID；裸 ID 必须在整个组织内唯一，歧义时拒绝解析。保留供应商 ID 引用兼容。Chat 无参工具的缺省、空串或纯空白 arguments 解析为空对象；非空非法 JSON 仍拒绝执行。
 
-Builder 模型通过组织目录解析实际 Provider，资源与会话仍按当前工作区鉴权。Messages 使用已有 Console proxy；Chat Completions 使用新增的组织 Console proxy 路径。Chat Completions 流请求显式发送 `stream_options: { include_usage: true }`，请求供应商返回用量；Messages 请求保持原协议。二者均由服务端注入供应商密钥并移除浏览器凭据。未修改 `/v1/chat/completions` 的 Brain 凭据授权边界。
+Builder 通过组织目录解析实际 Provider，按 `api_backend` 选择 Messages、Chat Completions 或 Responses 组织代理。服务端注入供应商密钥并移除浏览器凭据，资源与会话按当前工作区鉴权。Chat Completions 流请求显式发送 `stream_options: { include_usage: true }`，请求供应商返回用量。
+
+Responses 使用 `POST /api/organizations/{orgUuid}/proxy/v1/responses`。系统提示写入 `instructions`，对话历史写入 `input`，设置 `stream: true` 和 `store: false`。描述优化只发送文本。构建对话将工具声明转换成扁平的函数定义，设置 `strict: false` 以支持可选参数，并关闭并行调用。
+
+界面根据 `response.output_text.delta` 更新预览。Builder 从 `response.completed` 的完整 `response.output` 读取最终文本和工具参数，按输出顺序生成历史记录。失败、截断、未完成的工具或非法参数均不会触发工具执行。下一轮按 `call_id` 配对 `function_call` 和 `function_call_output`，在工具结果之后附加阶段上下文。上游返回的加密推理项随历史按原顺序回传给 Responses。
 
 Console POST 流请求携带 CSRF，资源请求继续使用现有 SDK client 与服务端工作区权限。界面暂停和确认不替代服务端 RBAC。
 

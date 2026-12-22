@@ -65,14 +65,14 @@ Base URL 仍填写 API 根地址，允许路径前缀，不重复填写 `/v1`。
 组件测试覆盖三种协议的地址预览、模型发现、新建和编辑保存，以及已有 Responses 配置的保留。
 
 通过组织 Provider API 创建或更新连接时，使用 `"api_backend": "responses"`。本地开发也可以在
-`~/.oma-dev/model-providers.yaml` 的 `providers` 列表中配置，沿用 `config/model-providers.example.yaml` 的结构。
+`~/.oma-dev/model-providers.yaml` 的 `providers` 列表中配置，沿用 `config/model-providers.example.yaml` 的结构。初始化前请填入上游地址、API 密钥和模型 ID。
 
 ```yaml
 - name: OpenAI Responses
   slug: openai-responses
   api_backend: responses
   base_url: https://gateway.example.com
-  api_key: ""
+  api_key: "your-api-key"
   model_ids:
     - your-model-id
 ```
@@ -149,4 +149,4 @@ Provider 表单在 Base URL 下用简短的“请求地址：”展示当前 URL
 
 API 地址下仅保留实际请求地址预览，去除协议路径的说明段落；完整地址归一化和 DeepSeek 模型发现行为保持不变。中英文保持相同信息密度。
 
-Responses 可用于 API 调用及 Brain 会话；Agent Builder 当前仅支持 Messages 和 Chat Completions，选择 Responses 时明确报错，不转发为其他协议。
+Responses 可用于 API 调用、Brain 会话以及 Agent Builder 的描述优化和构建对话。Builder 根据组织模型目录中的 `api_backend` 选择对应的组织代理。

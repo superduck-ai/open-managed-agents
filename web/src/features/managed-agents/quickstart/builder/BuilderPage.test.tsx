@@ -33,7 +33,7 @@ function toolStream(name: string, input: unknown) {
     .map((data) => `data: ${JSON.stringify(data)}\n\n`)
     .join('');
 }
-function setup(turns: string[]) {
+function setup(turns: string[], backend: 'messages' | 'responses' = 'messages') {
   const calls: Record<string, unknown>[] = [];
   const api = mockAgentsApi([], {
     quickstartStream: (body) => {
@@ -42,19 +42,23 @@ function setup(turns: string[]) {
     },
   });
   const baseFetch = globalThis.fetch;
-  globalThis.fetch = (async (input, init) =>
-    String(input).endsWith('/llm_providers') && !String(input).includes('/workspaces/')
-      ? jsonResponse([])
-      : String(input).endsWith('/llm_providers')
-        ? jsonResponse([
-            {
-              id: 'provider',
-              slug: 'provider',
-              api_backend: 'messages',
-              models: [{ id: 'claude-sonnet-4-6' }, { id: 'claude-opus-4-8' }],
-            },
-          ])
-        : baseFetch(input, init)) as typeof fetch;
+  globalThis.fetch = (async (input, init) => {
+    const path = String(input);
+    if (/^\/api\/console\/organizations\/[^/]+\/llm_providers$/.test(path))
+      return jsonResponse([
+        {
+          id: 'provider',
+          slug: 'provider',
+          api_backend: backend,
+          models: [{ id: 'claude-sonnet-4-6' }, { id: 'claude-opus-4-8' }],
+        },
+      ]);
+    if (backend === 'responses' && /^\/api\/organizations\/[^/]+\/proxy\/v1\/responses$/.test(path)) {
+      calls.push(JSON.parse(String(init?.body)));
+      return new Response(turns.shift(), { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
   return { ...api, calls };
 }
 function send(text = 'Extract company, product and quantity from orders. Missing fields should be null.') {
@@ -64,6 +68,70 @@ function send(text = 'Extract company, product and quantity from orders. Missing
 function writes(requests: Array<{ method: string; url: string; body?: unknown }>) {
   return requests.filter((request) => request.method === 'POST' && /\/v1\/agents(?:\/[^?]+)?\?/.test(request.url));
 }
+test('Responses improves a draft, executes a tool once and continues with its result', async () => {
+  resetTestDom('/workspaces/default/agent-quickstart');
+  const completed = (...output: unknown[]) =>
+    `data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output } })}\n\n`;
+  const message = (text: string) => ({ type: 'message', content: [{ type: 'output_text', text }] });
+  const reasoning = { type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque', summary: [] };
+  const call = {
+    type: 'function_call',
+    id: 'fc_1',
+    call_id: 'call_1',
+    name: 'flag_schedule_intent',
+    arguments: '{"wants_schedule":true}',
+  };
+  const api = setup(
+    [
+      completed(message('Summarize orders every Monday.')),
+      [
+        { type: 'response.output_item.added', item: { ...call, arguments: '' }, output_index: 1 },
+        { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"wants_schedule":' },
+        { type: 'response.function_call_arguments.delta', output_index: 1, delta: 'true}' },
+        { type: 'response.output_item.done', item: call, output_index: 1 },
+      ]
+        .map((data) => `data: ${JSON.stringify(data)}\n\n`)
+        .join('') + completed(reasoning, call),
+      completed(message('Which orders should I include?')),
+    ],
+    'responses',
+  );
+  renderManagedAgentsPage('quickstart');
+  const draft = await screen.findByRole<HTMLTextAreaElement>('textbox', { name: 'Builder message' });
+  fireEvent.change(draft, { target: { value: 'Monday orders summary' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Improve description' }));
+  await waitFor(() => expect(draft.value).toBe('Summarize orders every Monday.'));
+  expect(api.calls[0]).toMatchObject({
+    input: [{ role: 'user', content: 'Monday orders summary' }],
+    stream: true,
+    store: false,
+  });
+  expect(api.calls[0]).not.toHaveProperty('tools');
+  expect(api.calls[0]).not.toHaveProperty('tool_choice');
+  fireEvent.click(screen.getByRole('button', { name: 'Send', exact: true }));
+  await screen.findByText('Which orders should I include?');
+  expect(api.calls).toHaveLength(3);
+  expect(api.calls[1].tools).toContainEqual(
+    expect.objectContaining({
+      type: 'function',
+      name: call.name,
+      parameters: expect.any(Object),
+      strict: false,
+    }),
+  );
+  expect(api.calls[2].input).toEqual([
+    { role: 'user', content: 'Summarize orders every Monday.' },
+    reasoning,
+    { type: 'function_call', call_id: call.call_id, name: call.name, arguments: call.arguments },
+    {
+      type: 'function_call_output',
+      call_id: call.call_id,
+      output: expect.stringContaining('Schedule intent recorded'),
+    },
+    { role: 'user', content: expect.stringContaining('Deployment schedule planned: yes') },
+  ]);
+  expect(writes(api.requests)).toHaveLength(0);
+});
 test('free chat answers a waiting question without writing resources', async () => {
   resetTestDom('https://oma.duck.ai/workspaces/default/agent-quickstart');
   const api = setup([

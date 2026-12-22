@@ -18,15 +18,17 @@ import (
 )
 
 type CatalogPrice struct {
+	inputs   ModelRecommendation
 	Model    string             `json:"model"`
 	Price    billing.ModelPrice `json:"price"`
 	Original jsontext.Value     `json:"original"`
 }
 
 type sourceSnapshot struct {
-	FetchedAt time.Time               `json:"fetched_at"`
-	Revision  string                  `json:"revision"`
-	Models    map[string]CatalogPrice `json:"models"`
+	Recommendations map[string]ModelRecommendation `json:"recommendations,omitempty"`
+	FetchedAt       time.Time                      `json:"fetched_at"`
+	Revision        string                         `json:"revision"`
+	Models          map[string]CatalogPrice        `json:"models"`
 }
 
 type fileSnapshot struct {
@@ -35,8 +37,9 @@ type fileSnapshot struct {
 }
 
 type snapshot struct {
-	file    fileSnapshot
-	indexes map[string]map[string]billing.ModelPrice
+	recommendations Recommendations
+	file            fileSnapshot
+	indexes         map[string]map[string]billing.ModelPrice
 }
 
 type Store struct {
@@ -89,9 +92,16 @@ func (s *Store) Replace(source string, entries []CatalogPrice) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	file := s.current.Load().file
+	if source == "openrouter" {
+		next.Recommendations = catalogRecommendations(entries, file.Sources[source].Recommendations)
+	}
+	return s.publish(file, source, next)
+}
+
+func (s *Store) publish(file fileSnapshot, source string, next sourceSnapshot) error {
 	file.Sources = maps.Clone(file.Sources)
 	file.Sources[source] = next
-	data, err = json.Marshal(file, json.Deterministic(true))
+	data, err := json.Marshal(file, json.Deterministic(true))
 	if err != nil {
 		return err
 	}
@@ -127,6 +137,7 @@ func decodeSnapshot(data []byte) (*snapshot, error) {
 		}
 		result.indexes[source] = index
 	}
+	result.recommendations = indexRecommendations(result)
 	return result, nil
 }
 

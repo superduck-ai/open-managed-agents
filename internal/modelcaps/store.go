@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 )
 
 const (
@@ -26,6 +27,7 @@ type snapshot struct {
 }
 
 type Store struct {
+	prices  *pricing.Store
 	path    string
 	logger  *slog.Logger
 	current atomic.Pointer[snapshot]
@@ -45,25 +47,61 @@ func NewStore(path string, logger *slog.Logger) (*Store, error) {
 	return s, nil
 }
 
+func (s *Store) UseOpenRouter(prices *pricing.Store) {
+	s.prices = prices
+}
+
 func (s *Store) Lookup(modelID string) (Capabilities, bool) {
 	if s == nil {
 		return Capabilities{}, false
 	}
-	capabilities, ok := s.current.Load().index[modelID]
-	if !ok {
-		return Capabilities{}, false
+	return s.current.Load().lookup(modelID, s.prices.Recommendations())
+}
+
+func (s *snapshot) lookup(id string, fallback pricing.Recommendations) (Capabilities, bool) {
+	configured, ok := s.index[id]
+	c := configured.clone()
+	m, found := fallback.Lookup(id)
+	if !found {
+		return c, ok
 	}
-	return capabilities.clone(), true
+	if m.ContextWindow > 0 {
+		if c.ContextWindow == nil {
+			c.ContextWindow = new(m.ContextWindow)
+			c.MaxOutputTokens = new(m.MaxOutputTokens)
+		} else if c.MaxOutputTokens == nil && m.MaxOutputTokens < *c.ContextWindow {
+			c.MaxOutputTokens = new(m.MaxOutputTokens)
+		}
+	}
+	if c.InputModalities == nil {
+		if m.Text {
+			c.InputModalities = append(c.InputModalities, "text")
+		}
+		if m.Image {
+			c.InputModalities = append(c.InputModalities, "image")
+		}
+	}
+	return c, true
 }
 
 func (s *Store) Models() []Model {
 	if s == nil {
 		return []Model{}
 	}
-	current := s.current.Load().models
-	models := make([]Model, len(current))
-	for index, model := range current {
-		models[index] = Model{ID: model.ID, Capabilities: model.Capabilities.clone()}
+	current := s.current.Load()
+	fallback := s.prices.Recommendations()
+	models := make([]Model, 0, len(current.models))
+	add := func(id string) {
+		c, _ := current.lookup(id, fallback)
+		models = append(models, Model{ID: id, Capabilities: c})
+	}
+	for _, model := range current.models {
+		add(model.ID)
+	}
+	for _, id := range slices.Sorted(fallback.IDs()) {
+		if _, ok := current.index[id]; !ok {
+			add(id)
+		}
 	}
 	return models
 }

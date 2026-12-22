@@ -1,14 +1,17 @@
 package llmproviders
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
+	"github.com/superduck-ai/open-managed-agents/internal/pricing"
 )
 
 const testCapabilitiesCatalog = `{"version":1,"models":[
@@ -213,4 +216,64 @@ func FuzzNewModelDefaultsPreserveSavedValues(f *testing.F) {
 			t.Fatal("重复应用推荐值改变结果")
 		}
 	})
+}
+
+func TestOpenRouterFillsOnlyMissingCapabilities(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prices.json")
+	prices := pricing.NewStore(config.PricingConfig{SnapshotFile: path}, nil)
+	entries, err := pricing.Parse([]byte(`{"data":[{"id":"vendor/model","pricing":{"prompt":"0.000001"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = prices.Replace("openrouter", entries); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		Sources map[string]map[string]json.RawMessage `json:"sources"`
+		Version int                                   `json:"schema_version"`
+	}
+	if err = json.Unmarshal(body, &file); err != nil {
+		t.Fatal(err)
+	}
+	file.Sources["openrouter"]["recommendations"] = json.RawMessage(`{"vendor/model":{"context_window":200000,"max_output_tokens":200000,"text":true,"image":true}}`)
+	body, err = json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = prices.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	store := newTestCapabilitiesStore(t, `{"version":1,"models":[{"id":"model","context_window":300000,"input_modalities":["text"],"efforts":{"messages":["low"]}}]}`)
+	store.UseOpenRouter(prices)
+	manual, ok := store.Lookup("model")
+	if !ok || *manual.ContextWindow != 300000 || *manual.MaxOutputTokens != 200000 || !slices.Equal(manual.InputModalities, []string{"text"}) || !store.SupportsEffort("model", "messages", "low") {
+		t.Fatalf("manual precedence: %+v", manual)
+	}
+	models := store.Models()
+	if len(models) != 2 || models[0].ID != "model" || models[1].ID != "vendor/model" || !reflect.DeepEqual(models[0].Capabilities, manual) {
+		t.Fatalf("merged catalog: %+v", models)
+	}
+	models[1].InputModalities[0] = "changed"
+	*models[1].ContextWindow = 1
+	empty := db.LLMModel{ID: "vendor/model"}
+	defaults := ApplyNewModelDefaults(db.LLMModels{empty}, nil, store)[0]
+	runtime := runtimeModel(empty, Messages, store)
+	if *defaults.ContextWindow != 200000 || *defaults.MaxOutputTokens != 200000 || !slices.Equal(defaults.InputModalities, []string{"text", "image"}) || !reflect.DeepEqual(runtime.LLMModel, defaults) {
+		t.Fatalf("catalog or runtime lost declared values: %+v %+v", defaults, runtime)
+	}
+	partial := db.LLMModel{ID: "vendor/model", MaxOutputTokens: new(8192), InputModalities: []string{"text"}}
+	filled := ApplyNewModelDefaults(db.LLMModels{partial}, nil, store)[0]
+	if *filled.ContextWindow != 200000 || *filled.MaxOutputTokens != 8192 || !slices.Equal(filled.InputModalities, partial.InputModalities) {
+		t.Fatalf("overwrote provider: %+v", filled)
+	}
+	if _, ok := store.Lookup("model-2026"); ok {
+		t.Fatal("matched another version")
+	}
 }

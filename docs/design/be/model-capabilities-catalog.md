@@ -2,19 +2,19 @@
 
 ## 背景
 
-上游模型列表可能只有 ID，也可能返回上下文窗口、最大输出 token 数和输入类型。如果缺少这些信息，高输出模型可能被截断，视觉模型也可能收不到图片。部署方可配置网关字段映射，并用人工目录补齐缺项。
+上游模型列表可能只有 ID，也可能返回上下文窗口、最大输出 token 数和输入类型。如果缺少这些信息，高输出模型可能被截断，视觉模型也可能收不到图片。部署方可配置网关字段映射。网关缺项时，先查人工目录，再查 OpenRouter 缓存。
 
 ## 数据来源与优先级
 
 | 阶段 | 取值规则 |
 | --- | --- |
-| 预览和新增 | 手填值优先，其次是已映射的网关字段，最后用人工目录补缺。用目录补齐容量时，若两项都有值，最大输出必须小于窗口。 |
+| 预览和新增 | 按手填值、已映射的网关字段、人工目录、OpenRouter 缓存的顺序逐项补缺。同一端点的完整容量对保留原值。跨来源补单项容量时要求输出小于窗口。 |
 | 保存和同步 | 新模型保存可用能力。同步按 ID 追加新模型，并逐项补齐已有模型缺失的窗口、最大输出和输入类型。达到数量上限时仍可补齐，已有值保持不变。 |
 | 运行时 | 优先使用已保存值。两个容量都缺失时才从目录成对读取，输入类型独立补齐。仍缺失时，Brain 默认使用 262144、32768 和文本输入。 |
 
-目录按上游模型 ID 精确匹配，例如 `glm-5.3`。别名和日期后缀需单独列出。`RuntimeModels` 生成的完整引用和对应的唯一裸 ID 共享结果，若两者重名则完整引用优先。目录更新在下次 `session_context` 刷新时生效，不回写已保存值。
+人工目录按上游模型 ID 精确匹配，例如 `glm-5.3`。别名和日期后缀需单独列出。`RuntimeModels` 生成的完整引用和对应的唯一裸 ID 共享结果，若两者重名则完整引用优先。目录更新在下次 `session_context` 刷新时生效，不回写已保存值。
 
-`image_input` 图片预算属于平台保守策略，不进入目录。代码不内置目录数据，未配置 `llm_model_capabilities_file` 时目录为空：已有 Provider 连接的已保存值不变；升级后从内置模板新建的连接不再带能力数值，需挂载能力目录才能延续旧模板的容量与图片支持；部署方自定义模板中的旧能力字段需迁入目录文件。
+`image_input` 图片预算属于平台保守策略，不进入目录。未配置 `llm_model_capabilities_file` 时人工目录为空，仍可使用 OpenRouter 推荐。部署方可把模板中的旧能力字段迁入人工目录，固定推荐值。
 
 ## 从网关模型列表读取能力
 
@@ -34,7 +34,16 @@ llm_providers:
 
 网关声明的最大输出即使达到或超过窗口也原样保存。Brain 按原生压缩策略调整[自动输出预算](brain-runtime.md#默认输出预算)。
 
-## 文件格式与校验
+## OpenRouter 推荐值
+
+复用价格刷新任务及 `model-prices.json`。服务端只用 OpenRouter 自己列出的公开模型 ID 查询端点。网关地址、凭据和私有模型列表不会发给 OpenRouter。按完整 ID 或唯一短名匹配，保留版本后缀，短名冲突时仅支持完整 ID。
+
+- 输入类型随模型列表读取 `architecture.input_modalities`，只保留文本和图片。价格及输入类型先发布。
+- 后台按模型读取 `/models/{author}/{slug}/endpoints`，从同一端点取 `context_length` 和 `max_completion_tokens`。两者均须为正的安全整数。跳过状态为负的端点。优先取 `tag` 首段与作者相同的端点，其次选支持工具调用且近 30 分钟可用率至少为 90% 的端点。同类端点依次优先更大的窗口、更高的可用率和更小的输出上限。
+- 每轮最多 4 个并发请求，限时为 5 分钟与刷新间隔中的较小值。没有取得可用容量时，保留同一完整 ID 上次成功的容量。移出列表的模型随刷新移除。首次刷新完成前，容量可能暂缺，可稍后重新获取或同步。
+- 推荐值写入 `sources.openrouter.recommendations`，不改变计费版本。旧缓存可继续读取，可写实例启动后会补拉缺失的推荐。只读实例跟随原价格文件重载。预览、保存、同步和推理只查内存。思考强度仍只由人工目录提供。
+
+## 人工目录文件格式与校验
 
 目录由部署方上传到挂载目录，仓库中的 `config/model-capabilities.example.json` 是初始模板：
 
@@ -62,7 +71,7 @@ Kubernetes 中目录文件所在目录须整目录挂载 ConfigMap，不能使�
 
 ## 控制台读取
 
-`GET /api/console/organizations/{orgUuid}/llm_model_capabilities` 返回人工目录 `models`。`models` 未配置时为空数组，接口要求组织可见，与供应商模板读取接口一致。用户可在 Provider 编辑弹窗覆盖推荐值。
+`GET /api/console/organizations/{orgUuid}/llm_model_capabilities` 返回人工目录与 OpenRouter 缓存合并后的 `models`。两处均无记录时返回空数组，接口要求组织可见，与供应商模板读取接口一致。用户可在 Provider 编辑弹窗覆盖推荐值。
 
 ## 与供应商模板的关系
 
@@ -71,8 +80,9 @@ Kubernetes 中目录文件所在目录须整目录挂载 ConfigMap，不能使�
 ## 测试
 
 - `internal/modelcaps`：校验失败场景（含能力字段显式 `null` 与缺少 `context_window` 的 `max_output_tokens`）、部分字段条目、模板文件有效性、未配置时为空、启动时文件缺失或非法、热加载更新、失败、热更为 `null` 与删除后保留上一份、查询结果相互独立。
-- `internal/llmproviders`：`RuntimeModels` 对未收录模型不补值、未配置目录时只保留已保存值、已保存值优先、任一容量已保存时另一容量不取目录值、两个容量都为空时成对取目录值，以及输入类型独立补值。
+- `internal/llmproviders`：`RuntimeModels` 对未收录模型不补值、人工目录与缓存均为空时只保留已保存值、已保存值优先、任一容量已保存时另一容量不取目录值、两个容量都为空时成对取目录值，以及输入类型独立补值。
 - `internal/platformapi`：读取接口的组织可见性与目录内容。
+- `internal/pricing`：原厂优先、第三方筛选、版本与别名匹配、失败复用、只读重载以及价格与能力独立发布。
 - `internal/config`：内置模板不含能力字段，自定义模板的旧能力字段被接受、校验并丢弃。
 
 ## 不变量与基准
@@ -82,7 +92,7 @@ Kubernetes 中目录文件所在目录须整目录挂载 ConfigMap，不能使�
 | `FuzzRuntimeModelsAgreeWithLookup` | 索引与逐个查询一致。完整引用优先，裸 ID 必须唯一。 |
 | `FuzzMergeDiscoveredModelsKeepsSavedValues` | 按首次出现顺序合并并限制数量。历史重复 ID 保留末条数据，反复同步结果不变。 |
 | `FuzzModelListRulesMatchCanonicalEndpoint` | 等价地址命中同一规则，协议、主机和路径前缀不同的网关互相隔离。 |
-| `FuzzMappedCapabilitiesAreSafeAndIndependent` | 无效字段不影响其他字段，未映射的网关只返回 ID。 |
+| `FuzzMappedCapabilitiesAreSafeAndIndependent` | 无效字段不影响其他字段，未映射的网关在字段解析阶段只提供 ID，之后仍可查推荐值。 |
 | `FuzzNewModelDefaultsPreserveSavedValues` | 补值保留已有条目和手填值，重复应用结果不变。 |
 
 [Z3 模型](model-capabilities-invariants.smt2) 的三个预期结果依次为 `unsat`、`unsat`、`sat`。前两项验证补值规则与裸 ID 唯一性，最后一项给出压缩空间不足的反例，窗口 200000、输出 199999 时只剩 1 token。

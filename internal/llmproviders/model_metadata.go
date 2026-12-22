@@ -22,11 +22,12 @@ func ApplyNewModelDefaults(models, existing db.LLMModels, view *modelcaps.Store)
 		if !ok {
 			continue
 		}
-		if model.ContextWindow == nil && defaults.ContextWindow != nil &&
-			(model.MaxOutputTokens == nil || *model.MaxOutputTokens < *defaults.ContextWindow) {
+		if model.ContextWindow == nil && model.MaxOutputTokens == nil {
+			model.ContextWindow, model.MaxOutputTokens = defaults.ContextWindow, defaults.MaxOutputTokens
+		} else if model.ContextWindow == nil && defaults.ContextWindow != nil &&
+			*model.MaxOutputTokens < *defaults.ContextWindow {
 			model.ContextWindow = defaults.ContextWindow
-		}
-		if model.MaxOutputTokens == nil && defaults.MaxOutputTokens != nil &&
+		} else if model.MaxOutputTokens == nil && defaults.MaxOutputTokens != nil &&
 			model.ContextWindow != nil && *defaults.MaxOutputTokens < *model.ContextWindow {
 			model.MaxOutputTokens = defaults.MaxOutputTokens
 		}

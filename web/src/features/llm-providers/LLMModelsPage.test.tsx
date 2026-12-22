@@ -846,6 +846,7 @@ describe('LLM models page', () => {
   for (const [backend, label, path] of [
     ['messages', 'Anthropic Messages', 'messages'],
     ['chat_completions', 'OpenAI Chat Completions', 'chat/completions'],
+    ['responses', 'OpenAI Responses', 'responses'],
   ] as const) {
     test(`creates and edits a ${label} provider and discovers using its backend`, async () => {
       resetTestDom('https://oma.duck.ai/settings/llm');
@@ -864,6 +865,7 @@ describe('LLM models page', () => {
       fireEvent.change(within(dialog).getByLabelText('Base URL'), {
         target: { value: `https://chat.example.com/v1/${path}` },
       });
+      expect(within(dialog).getByText(`https://chat.example.com/v1/${path}`)).toBeTruthy();
       fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'chat-key' } });
       fireEvent.click(within(dialog).getByRole('tab', { name: /Models/ }));
       fireEvent.click(within(dialog).getByRole('button', { name: 'Get available models' }));
@@ -886,7 +888,7 @@ describe('LLM models page', () => {
     });
   }
 
-  test('preserves an existing Responses provider without offering Responses as an option', async () => {
+  test('preserves the backend of an existing Responses provider', async () => {
     resetTestDom('https://oma.duck.ai/settings/llm');
     const provider = { ...organizationProvider(), api_backend: 'responses' as const };
     const api = mockProvidersApi([], { organizationProvider: provider });
@@ -895,11 +897,6 @@ describe('LLM models page', () => {
     const dialog = screen.getByRole('dialog');
     const backend = within(dialog).getByRole('combobox', { name: 'API backend' });
     expect(backend.textContent).toContain('OpenAI Responses');
-    fireEvent.click(backend);
-    expect(await screen.findByRole('option', { name: 'Anthropic Messages' })).toBeTruthy();
-    expect(screen.getByRole('option', { name: 'OpenAI Chat Completions' })).toBeTruthy();
-    expect(screen.queryByRole('option', { name: 'OpenAI Responses' })).toBeNull();
-    fireEvent.keyDown(screen.getByPlaceholderText('Search options...'), { key: 'Escape' });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
     await waitFor(() =>
       expect(api.requests.find((request) => request.method === 'PUT')?.body?.api_backend).toBe('responses'),

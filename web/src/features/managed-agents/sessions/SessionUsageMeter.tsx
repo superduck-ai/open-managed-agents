@@ -1,7 +1,8 @@
-import type { RefObject } from 'react';
+import { useMemo, type RefObject } from 'react';
 import { useI18n } from '@/shared/i18n';
 import { InputGroupButton } from '@/shared/ui/input-group';
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/shared/ui/popover';
+import { estimateContextParts, type ContextPartKind } from './sessionContextBreakdown';
 import { compactTokens, type ContextReading } from './sessionUsage';
 
 export function SessionModelLabel({ model }: { model: string }) {
@@ -64,17 +65,12 @@ export function SessionUsageMeter({
         sideOffset={8}
         className="w-72 max-w-[calc(100vw-1.5rem)] gap-2.5 p-3.5 text-xs tabular-nums"
       >
-        <PopoverTitle className="text-xs text-muted-foreground">
-          {msg('managedAgents.sessions.usage.lastPrompt', 'Context window · Last request')}
+        <PopoverTitle className="flex flex-wrap items-baseline justify-between gap-1 text-sm font-medium">
+          <span>{label}</span>
+          <span>
+            {compactTokens(context.used)} / {compactTokens(context.capacity)}
+          </span>
         </PopoverTitle>
-        <div className="flex flex-wrap items-baseline justify-between gap-1">
-          <span className="font-medium">
-            {msg('managedAgents.sessions.usage.used', '{percent} used', { percent: reading })}
-          </span>
-          <span className="text-muted-foreground">
-            {compactTokens(context.used)} / {compactTokens(context.capacity)} tokens
-          </span>
-        </div>
         <ContextBreakdown context={context} />
       </PopoverContent>
     </Popover>
@@ -89,51 +85,48 @@ function contextPercent(percent: number) {
 
 function ContextBreakdown({ context }: { context: ContextReading }) {
   const { msg } = useI18n();
-  const { cacheRead, otherInput, percent, free } = context;
-  const parts = cacheRead
-    ? [
-        {
-          label: msg('managedAgents.sessions.trace.cacheRead', 'Cache read'),
-          value: cacheRead,
-          color: 'bg-foreground/70',
-        },
-        {
-          label: msg('managedAgents.sessions.usage.otherInput', 'Other input'),
-          value: otherInput,
-          color: 'bg-foreground/40',
-        },
-      ]
-    : [
-        {
-          label: msg('managedAgents.observability.inputTokens', 'Input tokens'),
-          value: otherInput,
-          color: 'bg-foreground/70',
-        },
-      ];
-  const rows = [
-    ...parts,
-    { label: msg('managedAgents.sessions.usage.free', 'Free'), value: free, color: 'border border-muted-foreground' },
-  ];
+  const { events, end, agent, used, percent } = context;
+  const parts = useMemo(() => estimateContextParts(events, end, agent, used), [events, end, agent, used]);
+  const labels: Record<ContextPartKind, { label: string; color: string }> = {
+    system: { label: msg('managedAgents.sessions.usage.system', 'System prompt'), color: 'bg-muted-foreground' },
+    tools: { label: msg('managedAgents.sessions.usage.tools', 'Tool definitions'), color: 'bg-chart-4' },
+    messages: { label: msg('managedAgents.sessions.usage.messages', 'Conversation'), color: 'bg-chart-1' },
+    documents: { label: msg('managedAgents.sessions.usage.documents', 'Text documents'), color: 'bg-chart-5' },
+    calls: { label: msg('managedAgents.sessions.usage.calls', 'Tool calls'), color: 'bg-chart-3' },
+    results: { label: msg('managedAgents.sessions.usage.results', 'Tool results'), color: 'bg-chart-2' },
+    mcp: { label: msg('managedAgents.sessions.usage.mcp', 'MCP results'), color: 'bg-chart-2/60' },
+    threads: { label: msg('managedAgents.sessions.usage.threads', 'Subagent replies'), color: 'bg-chart-4/60' },
+    unknown: { label: msg('managedAgents.sessions.usage.unknown', 'Unattributed'), color: 'bg-muted-foreground/45' },
+  };
   return (
     <>
-      <div aria-hidden className="h-1.5 overflow-hidden rounded-full bg-muted">
-        <div className="flex h-full" style={{ width: `${percent}%` }}>
-          {parts.map((part) => (
-            <div key={part.label} className={part.color} style={{ flex: part.value }} />
-          ))}
+      <div aria-hidden className="h-1.5 shrink-0 overflow-hidden rounded-full bg-muted">
+        <div className="flex h-full bg-muted-foreground/10" style={{ width: `${percent}%` }}>
+          {parts.length ? (
+            parts.map(({ kind, tokens }) => <div key={kind} className={labels[kind].color} style={{ flex: tokens }} />)
+          ) : (
+            <div className="w-full bg-muted-foreground" />
+          )}
         </div>
       </div>
-      <dl className="grid gap-1.5">
-        {rows.map((row) => (
-          <div key={row.label} className="flex justify-between gap-2">
-            <dt className="flex items-center gap-2">
-              <span aria-hidden className={`size-2 rounded-full ${row.color}`} />
-              {row.label}
-            </dt>
-            <dd>{compactTokens(row.value)}</dd>
-          </div>
-        ))}
-      </dl>
+      {parts.length > 0 && (
+        <dl className="grid gap-1.5 text-[13px] leading-5">
+          {parts.map(({ kind, tokens }) => (
+            <div key={kind} className="flex justify-between gap-2">
+              <dt className="flex items-center gap-2 text-muted-foreground">
+                <span aria-hidden className={`size-2 rounded-xs ${labels[kind].color}`} />
+                {labels[kind].label}
+              </dt>
+              <dd>~{compactTokens(tokens)}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      <p className="text-xs text-muted-foreground">
+        {parts.length
+          ? msg('managedAgents.sessions.usage.estimate', 'Last request · Estimates use visible content')
+          : msg('managedAgents.sessions.usage.unavailable', 'No breakdown available for the last request')}
+      </p>
     </>
   );
 }

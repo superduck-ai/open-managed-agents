@@ -243,7 +243,7 @@ export function aggregateToolPermissions(
 }
 
 export function configuredAgentToolPermission(
-  agent: AgentApiResponse,
+  agent: Pick<AgentApiResponse, 'tools' | 'mcp_servers'>,
   runtimeToolName: string,
 ): Exclude<ToolPermissionState, 'custom'> | undefined {
   const tools = arrayRecords(agent.tools);

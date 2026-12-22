@@ -49,5 +49,5 @@ export function useSessionContext(
   const models = catalog.isSuccess ? catalog.data.models : undefined;
   const capabilities = useMemo(() => models && modelCapabilityIndex(models), [models]);
   const capacity = resolveContextWindow(selected, capabilities);
-  return { model, context: contextReading(prompt, capacity) };
+  return { model, context: contextReading(prompt, capacity, session?.agent) };
 }

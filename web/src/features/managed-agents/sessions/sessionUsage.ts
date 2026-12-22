@@ -66,23 +66,20 @@ export function lastPrompt(events: QuickstartSessionEvent[], model: string) {
     const { input, cacheRead, cacheWrite } = parseSessionUsage(raw);
     const used = input + cacheRead + cacheWrite;
     if (!used || ![input, cacheRead, cacheWrite, used].every(isTokenCount)) return null;
-    return { used, cacheRead };
+    return { used, end: i, events };
   }
   return null;
 }
 
 export type ContextReading = NonNullable<ReturnType<typeof contextReading>>;
 
-export function contextReading(prompt: ReturnType<typeof lastPrompt>, capacity?: number) {
+export function contextReading(prompt: ReturnType<typeof lastPrompt>, capacity?: number, agent?: unknown) {
   if (!prompt || !capacity || !Number.isSafeInteger(capacity) || capacity < 0) return null;
-  const { used, cacheRead } = prompt;
   return {
-    used,
+    ...prompt,
     capacity,
-    cacheRead,
-    otherInput: used - cacheRead,
-    percent: Math.min(100, (used / capacity) * 100),
-    free: Math.max(0, capacity - used),
+    agent,
+    percent: Math.min(100, (prompt.used / capacity) * 100),
   };
 }
 

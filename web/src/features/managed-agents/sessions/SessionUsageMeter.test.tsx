@@ -21,6 +21,7 @@ const model = 'provider/chat';
 const sample = {
   type: 'span.model_request_end',
   model,
+  model_request_start_id: 'start',
   model_usage: { input_tokens: 73200, cache_read_input_tokens: 37500, output_tokens: 200 },
 };
 const compacted = { type: 'agent.thread_context_compacted', pre_compaction_tokens: 110700 };
@@ -45,9 +46,11 @@ test('hides missing, invalid, compacted or mismatched prompt samples', () => {
 test('rejects unsafe totals and reads numeric input strings without treating missing input as zero', () => {
   expect(latestSessionUsage([], { input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1 })).toBeUndefined();
   expect(lastPrompt([{ ...sample, model_usage: { cache_read_input_tokens: 5 } }], model)).toBeNull();
-  expect(lastPrompt([{ ...sample, model_usage: { input_tokens: '10', cache_read_input_tokens: 5 } }], model)).toEqual({
+  expect(
+    lastPrompt([{ ...sample, model_usage: { input_tokens: '10', cache_read_input_tokens: 5 } }], model),
+  ).toMatchObject({
     used: 15,
-    cacheRead: 5,
+    end: 0,
   });
 });
 
@@ -63,10 +66,22 @@ test('keeps the larger cumulative snapshot when detail and idle events arrive ou
   }
 });
 
+test('shows only the total when the request start is unavailable', async () => {
+  render(
+    <I18nProvider initialLocale="en">
+      <SessionUsageMeter context={contextReading(lastPrompt([sample], model), 512000)} />
+    </I18nProvider>,
+  );
+  fireEvent.click(screen.getByRole('button'));
+  expect(await screen.findByText('No breakdown available for the last request')).toBeTruthy();
+  expect(screen.getByText('110.7K / 512K')).toBeTruthy();
+  expect(screen.getByRole('dialog').querySelector('dl')).toBeNull();
+});
+
 test('reserves 100% for a full context window', () => {
   const meter = (used: number) => (
     <I18nProvider initialLocale="en">
-      <SessionUsageMeter context={contextReading({ used, cacheRead: 0 }, 1000)} />
+      <SessionUsageMeter context={contextReading({ used, end: 0, events: [sample] }, 1000)} />
     </I18nProvider>
   );
   const { rerender } = render(meter(996));
@@ -91,16 +106,14 @@ test('uses only the last successful request input and counts cache writes once',
   const cacheCreation = { ephemeral_5m_input_tokens: 30, ephemeral_1h_input_tokens: 10 };
   const usage = { input_tokens: 10, cache_read_input_tokens: 50, output_tokens: 200, cache_creation: cacheCreation };
   const prompt = lastPrompt([sample, { ...sample, model_usage: usage }, { ...sample, is_error: true }], model);
-  expect(prompt).toEqual({ used: 100, cacheRead: 50 });
-  expect(lastPrompt([{ ...sample, model_usage: { ...usage, cache_creation_input_tokens: 40 } }], model)).toEqual(
-    prompt,
+  expect(prompt).toMatchObject({ used: 100, end: 1 });
+  expect(lastPrompt([{ ...sample, model_usage: { ...usage, cache_creation_input_tokens: 40 } }], model)?.used).toBe(
+    prompt?.used,
   );
-  expect(contextReading(prompt, 90)).toMatchObject({ percent: 100, free: 0 });
+  expect(contextReading(prompt, 90)).toMatchObject({ percent: 100 });
   expect(contextReading(lastPrompt([sample], model), 512000)).toMatchObject({
     used: 110700,
-    cacheRead: 37500,
-    otherInput: 73200,
-    free: 401300,
+    capacity: 512000,
   });
   expect(compactTokens(1000000)).toBe('1M');
   const totals = latestSessionUsage([{ type: 'session.usage', usage }], { input_tokens: 99 });
@@ -141,7 +154,11 @@ test('shows the initial or current model and hides the main reading on child thr
 type ReadingProps = { events: QuickstartSessionEvent[]; mainLane?: boolean };
 
 function Readings({ events, mainLane = true }: ReadingProps) {
-  const usage = useSessionContext({ agent: { model } }, events, mainLane);
+  const usage = useSessionContext(
+    { agent: { model, system: 'role', tools: [{ type: 'agent_toolset_20260401' }] } },
+    events,
+    mainLane,
+  );
   return (
     <>
       <SessionModelLabel model={usage.model} />
@@ -206,11 +223,30 @@ test('reads existing provider settings once and follows main request events with
   const { rerender } = render(view([]));
   expect(screen.queryByRole('button')).toBeNull();
   expect(calls).toEqual([]);
-  rerender(view([sample]));
+  rerender(
+    view([
+      { type: 'user.message', content: 'abcd'.repeat(2000) },
+      { type: 'agent.tool_result', content: 'abcd'.repeat(3000) },
+      { type: 'span.model_request_start', id: 'start', model },
+      sample,
+    ]),
+  );
   fireEvent.click(await screen.findByRole('button', { name: '上下文已用 22%' }));
-  expect(await screen.findByText('上下文窗口 · 上次请求')).toBeTruthy();
-  for (const text of ['已用 22%', '110.7K / 512K tokens', '缓存读取', '37.5K', '其他输入', '73.2K', '剩余', '401.3K'])
+  expect(await screen.findByText('上次请求 · 分项按可见内容估算')).toBeTruthy();
+  for (const text of [
+    '上下文已用 22%',
+    '110.7K / 512K',
+    '系统提示词',
+    '~5',
+    '工具定义',
+    '对话消息',
+    '~2K',
+    '工具返回',
+    '~3K',
+    '未归类',
+  ])
     expect(screen.getByText(text)).toBeTruthy();
+  expect(screen.getByRole('dialog').textContent).not.toMatch(/缓存|其他输入|剩余/);
   rerender(view([sample, compacted]));
   expect(screen.queryByRole('button')).toBeNull();
   rerender(view([sample, compacted, { ...sample, model_usage: { input_tokens: 3100 } }]));

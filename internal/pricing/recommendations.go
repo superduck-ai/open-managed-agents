@@ -22,6 +22,7 @@ type ModelRecommendation struct {
 
 type Recommendations struct {
 	models map[string]ModelRecommendation
+	ids    []string
 }
 
 func (s *Store) Recommendations() Recommendations {
@@ -36,7 +37,7 @@ func (r Recommendations) Lookup(id string) (ModelRecommendation, bool) {
 	return m, ok
 }
 
-func (r Recommendations) IDs() iter.Seq[string] { return maps.Keys(r.models) }
+func (r Recommendations) IDs() iter.Seq[string] { return slices.Values(r.ids) }
 
 func catalogRecommendations(entries []CatalogPrice, previous map[string]ModelRecommendation) map[string]ModelRecommendation {
 	next := make(map[string]ModelRecommendation, len(entries))
@@ -53,22 +54,33 @@ func catalogRecommendations(entries []CatalogPrice, previous map[string]ModelRec
 func indexRecommendations(s *snapshot) Recommendations {
 	catalog := s.file.Sources["openrouter"].Recommendations
 	models := make(map[string]ModelRecommendation, len(catalog))
+	ids := make([]string, 0, len(catalog))
 	for id, price := range s.indexes["openrouter"] {
 		m := catalog[price.SourceModel]
 		if !validEndpointCapacity(m.ContextWindow, m.MaxOutputTokens) {
 			m.ContextWindow, m.MaxOutputTokens = 0, 0
 		}
-		if m != (ModelRecommendation{}) {
-			models[id] = m
+		if m == (ModelRecommendation{}) {
+			continue
+		}
+		models[id] = m
+		if id == price.SourceModel {
+			ids = append(ids, id)
 		}
 	}
-	return Recommendations{models: models}
+	slices.Sort(ids)
+	return Recommendations{models: models, ids: ids}
 }
 
 func (s *Store) refreshRecommendations(ctx context.Context, client *http.Client, modelsURL string, catalog sourceSnapshot) {
 	batch, cancel := context.WithTimeout(ctx, min(5*time.Minute, s.config.RefreshInterval))
 	defer cancel()
-	ids := slices.Sorted(maps.Keys(catalog.Models))
+	all := slices.Sorted(maps.Keys(catalog.Models))
+	if len(all) == 0 {
+		return
+	}
+	start := s.recommendationStart % len(all)
+	ids := slices.Concat(all[start:], all[:start])
 	results := make([]openRouterEndpoint, len(ids))
 	jobs := make(chan int)
 	var workers sync.WaitGroup
@@ -79,18 +91,21 @@ func (s *Store) refreshRecommendations(ctx context.Context, client *http.Client,
 			}
 		})
 	}
+	sent := 0
 	for i := range ids {
 		if batch.Err() != nil {
 			break
 		}
 		jobs <- i
+		sent++
 	}
 	close(jobs)
 	workers.Wait()
+	s.recommendationStart = (start + sent) % len(all)
 	if ctx.Err() != nil {
 		return
 	}
-	next := make(map[string]ModelRecommendation, len(ids))
+	next := make(map[string]ModelRecommendation, len(all))
 	maps.Copy(next, catalog.Recommendations)
 	selected := 0
 	for i, e := range results {
@@ -102,7 +117,7 @@ func (s *Store) refreshRecommendations(ctx context.Context, client *http.Client,
 		next[ids[i]] = m
 		selected++
 	}
-	s.logger.InfoContext(ctx, "refreshed OpenRouter model recommendations", "selected", selected, "model_count", len(ids))
+	s.logger.InfoContext(ctx, "refreshed OpenRouter model recommendations", "selected", selected, "model_count", len(all))
 	if maps.Equal(catalog.Recommendations, next) {
 		return
 	}

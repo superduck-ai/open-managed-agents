@@ -40,7 +40,7 @@ llm_providers:
 
 - 输入类型随模型列表读取 `architecture.input_modalities`，只保留文本和图片。价格及输入类型先发布。
 - 后台按模型读取 `/models/{author}/{slug}/endpoints`，从同一端点取 `context_length` 和 `max_completion_tokens`。两者均须为正的安全整数。跳过状态为负的端点。优先取 `tag` 首段与作者相同的端点，其次选支持工具调用且近 30 分钟可用率至少为 90% 的端点。同类端点依次优先更大的窗口、更高的可用率和更小的输出上限。
-- 每轮最多 4 个并发请求，限时为 5 分钟与刷新间隔中的较小值。没有取得可用容量时，保留同一完整 ID 上次成功的容量。移出列表的模型随刷新移除。首次刷新完成前，容量可能暂缺，可稍后重新获取或同步。
+- 每轮最多 4 个并发请求，限时为 5 分钟与刷新间隔中的较小值；下一轮从上一轮未发出的模型继续。没有取得可用容量时，保留同一完整 ID 上次成功的容量。移出列表的模型随刷新移除。首次刷新完成前，容量可能暂缺，可稍后重新获取或同步。
 - 推荐值写入 `sources.openrouter.recommendations`，不改变计费版本。旧缓存可继续读取，可写实例启动后会补拉缺失的推荐。只读实例跟随原价格文件重载。预览、保存、同步和推理只查内存。思考强度仍只由人工目录提供。
 
 ## 人工目录文件格式与校验
@@ -71,7 +71,7 @@ Kubernetes 中目录文件所在目录须整目录挂载 ConfigMap，不能使�
 
 ## 控制台读取
 
-`GET /api/console/organizations/{orgUuid}/llm_model_capabilities` 返回人工目录与 OpenRouter 缓存合并后的 `models`。两处均无记录时返回空数组，接口要求组织可见，与供应商模板读取接口一致。用户可在 Provider 编辑弹窗覆盖推荐值。
+`GET /api/console/organizations/{orgUuid}/llm_model_capabilities` 返回人工目录与 OpenRouter 缓存合并后的 `models`。OpenRouter 条目只列完整模型 ID，不重复列出唯一短名别名。两处均无记录时返回空数组，接口要求组织可见，与供应商模板读取接口一致。用户可在 Provider 编辑弹窗覆盖推荐值。
 
 ## 与供应商模板的关系
 

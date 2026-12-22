@@ -1,7 +1,6 @@
 package llmproviders
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
@@ -155,8 +154,7 @@ func MergeModels(existing, incoming db.LLMModels, limit int) db.LLMModels {
 	for _, model := range incoming {
 		if position, saved := positions[model.ID]; saved {
 			current := &models[position]
-			current.ContextWindow = cmp.Or(current.ContextWindow, model.ContextWindow)
-			current.MaxOutputTokens = cmp.Or(current.MaxOutputTokens, model.MaxOutputTokens)
+			current.ContextWindow, current.MaxOutputTokens = fillModelCapacity(current.ContextWindow, current.MaxOutputTokens, model.ContextWindow, model.MaxOutputTokens)
 			if current.InputModalities == nil {
 				current.InputModalities = model.InputModalities
 			}

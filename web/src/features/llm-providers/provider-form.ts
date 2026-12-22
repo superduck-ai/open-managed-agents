@@ -48,9 +48,24 @@ export function providerForm(
 function fillMissing(model: ProviderModelDraft, live?: LLMModel): ProviderModelDraft {
   if (!live) return model;
   const { contextWindow, maxOutputTokens, inputModalities } = model;
-  const windowValue = contextWindow.trim() || !live.context_window ? contextWindow : String(live.context_window);
-  const outputValue =
-    maxOutputTokens.trim() || !live.max_output_tokens ? maxOutputTokens : String(live.max_output_tokens);
+  const hasWindow = Boolean(contextWindow.trim());
+  const hasOutput = Boolean(maxOutputTokens.trim());
+  let windowValue = contextWindow;
+  let outputValue = maxOutputTokens;
+  if (!hasWindow && !hasOutput) {
+    windowValue = live.context_window ? String(live.context_window) : contextWindow;
+    outputValue = live.max_output_tokens ? String(live.max_output_tokens) : maxOutputTokens;
+  } else if (!hasWindow) {
+    const output = parseContextWindow(outputValue);
+    if (live.context_window && output !== undefined && output < live.context_window) {
+      windowValue = String(live.context_window);
+    }
+  } else if (!hasOutput) {
+    const window = parseContextWindow(windowValue);
+    if (live.max_output_tokens && window !== undefined && live.max_output_tokens < window) {
+      outputValue = String(live.max_output_tokens);
+    }
+  }
   const modalities = inputModalities ?? live.input_modalities;
   if (windowValue === contextWindow && outputValue === maxOutputTokens && modalities === inputModalities) return model;
   return {

@@ -150,7 +150,6 @@ func (discovery providerModelDiscovery) mergeProviderModels(provider *db.LLMProv
 }
 
 func (discovery providerModelDiscovery) writePreview(w http.ResponseWriter, models db.LLMModels) {
-	models = models[:min(len(models), maxLLMProviderModels)]
 	models = llmproviders.ApplyNewModelDefaults(models, nil, discovery.capabilities)
 	writeJSON(w, http.StatusOK, previewLLMProviderModelsResponse{Models: models, ModelIDs: models.IDs()})
 }

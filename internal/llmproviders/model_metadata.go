@@ -22,20 +22,25 @@ func ApplyNewModelDefaults(models, existing db.LLMModels, view *modelcaps.Store)
 		if !ok {
 			continue
 		}
-		if model.ContextWindow == nil && model.MaxOutputTokens == nil {
-			model.ContextWindow, model.MaxOutputTokens = defaults.ContextWindow, defaults.MaxOutputTokens
-		} else if model.ContextWindow == nil && defaults.ContextWindow != nil &&
-			*model.MaxOutputTokens < *defaults.ContextWindow {
-			model.ContextWindow = defaults.ContextWindow
-		} else if model.MaxOutputTokens == nil && defaults.MaxOutputTokens != nil &&
-			model.ContextWindow != nil && *defaults.MaxOutputTokens < *model.ContextWindow {
-			model.MaxOutputTokens = defaults.MaxOutputTokens
-		}
+		model.ContextWindow, model.MaxOutputTokens = fillModelCapacity(model.ContextWindow, model.MaxOutputTokens, defaults.ContextWindow, defaults.MaxOutputTokens)
 		if model.InputModalities == nil {
 			model.InputModalities = defaults.InputModalities
 		}
 	}
 	return models
+}
+
+func fillModelCapacity(window, output, candidateWindow, candidateOutput *int) (*int, *int) {
+	if window == nil && output == nil {
+		return candidateWindow, candidateOutput
+	}
+	if window == nil && output != nil && candidateWindow != nil && *output < *candidateWindow {
+		window = candidateWindow
+	}
+	if output == nil && window != nil && candidateOutput != nil && *candidateOutput < *window {
+		output = candidateOutput
+	}
+	return window, output
 }
 
 func ValidateModelMetadata(model db.LLMModel) error {

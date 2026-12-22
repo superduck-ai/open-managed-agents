@@ -2,6 +2,7 @@ package platformapi
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -115,6 +116,22 @@ func TestProviderModelPreviewReadsMappedCapabilitiesAndFillsMissingFields(t *tes
 				}
 			}
 		})
+	}
+}
+
+func TestProviderModelPreviewKeepsModelsBeyondLimit(t *testing.T) {
+	models := make(db.LLMModels, 101)
+	for i := range models {
+		models[i] = db.LLMModel{ID: fmt.Sprintf("model-%03d", i+1)}
+	}
+	response := httptest.NewRecorder()
+	providerModelDiscovery{}.writePreview(response, models)
+	var preview previewLLMProviderModelsResponse
+	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &preview) != nil {
+		t.Fatalf("模型预览失败：%d %s", response.Code, response.Body)
+	}
+	if len(preview.Models) != 101 || preview.ModelIDs[100] != "model-101" {
+		t.Fatalf("预览截断了模型：models=%d last=%q", len(preview.Models), preview.ModelIDs[len(preview.ModelIDs)-1])
 	}
 }
 

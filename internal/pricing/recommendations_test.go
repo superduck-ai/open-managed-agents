@@ -4,7 +4,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
+	"time"
 )
 
 func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
@@ -56,6 +58,9 @@ func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	}
 	for _, store := range []*Store{s, reader} {
 		view := store.Recommendations()
+		if ids := slices.Collect(view.IDs()); !slices.Equal(ids, []string{"vendor/model-1", "vendor/model-2"}) {
+			t.Errorf("IDs = %v", ids)
+		}
 		for _, id := range []string{"model-1", "model-3", "model", "other/model-1"} {
 			if _, ok := view.Lookup(id); ok {
 				t.Errorf("unexpected match %s", id)
@@ -83,6 +88,48 @@ func TestOpenRouterRecommendationsSharePriceSnapshot(t *testing.T) {
 	}
 	if _, ok := s.Recommendations().Lookup("model-2"); ok {
 		t.Fatal("removed model still matched")
+	}
+}
+
+func TestOpenRouterRecommendationsResumeAfterBatchTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start int
+		want  bool
+	}{
+		{"resumes at saved position", 4, true},
+		{"stops at timeout from head", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := testStore(t)
+			s.config.RefreshInterval = 40 * time.Millisecond
+			s.recommendationStart = tc.start
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/models":
+					_, _ = io.WriteString(w, `{"data":[
+						{"id":"vendor/m0","pricing":{"prompt":"0.000001"}},
+						{"id":"vendor/m1","pricing":{"prompt":"0.000002"}},
+						{"id":"vendor/m2","pricing":{"prompt":"0.000003"}},
+						{"id":"vendor/m3","pricing":{"prompt":"0.000004"}},
+						{"id":"vendor/m4","pricing":{"prompt":"0.000005"}}
+					]}`)
+				case "/models/vendor/m4/endpoints":
+					_, _ = io.WriteString(w, `{"data":{"id":"vendor/m4","endpoints":[{"tag":"vendor","context_length":200000,"max_completion_tokens":8192}]}}`)
+				default:
+					<-r.Context().Done()
+				}
+			}))
+			defer server.Close()
+			source := priceSource{"openrouter", server.URL + "/models", Parse}
+			if err := s.refresh(t.Context(), server.Client(), source); err != nil {
+				t.Fatal(err)
+			}
+			s.refreshRecommendations(t.Context(), server.Client(), source.url, s.current.Load().file.Sources[source.name])
+			if _, ok := s.Recommendations().Lookup("vendor/m4"); ok != tc.want {
+				t.Fatalf("vendor/m4 recommendation found = %v, want %v", ok, tc.want)
+			}
+		})
 	}
 }
 

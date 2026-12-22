@@ -171,6 +171,30 @@ func TestMergeModelsKeepsExistingOrderAndCaps(t *testing.T) {
 	}
 }
 
+func TestMergeModelsChecksSingleCapacityCompatibility(t *testing.T) {
+	saved := db.LLMModels{
+		{ID: "window-only", ContextWindow: new(100000)},
+		{ID: "output-only", MaxOutputTokens: new(150000)},
+		{ID: "pair"},
+		{ID: "compatible", ContextWindow: new(200000)},
+	}
+	live := db.LLMModels{
+		{ID: "window-only", ContextWindow: new(200000), MaxOutputTokens: new(150000)},
+		{ID: "output-only", ContextWindow: new(100000), MaxOutputTokens: new(150000)},
+		{ID: "pair", ContextWindow: new(100000), MaxOutputTokens: new(150000)},
+		{ID: "compatible", ContextWindow: new(300000), MaxOutputTokens: new(150000)},
+	}
+	want := db.LLMModels{
+		{ID: "window-only", ContextWindow: new(100000)},
+		{ID: "output-only", MaxOutputTokens: new(150000)},
+		{ID: "pair", ContextWindow: new(100000), MaxOutputTokens: new(150000)},
+		{ID: "compatible", ContextWindow: new(200000), MaxOutputTokens: new(150000)},
+	}
+	if got := MergeModels(saved, live, len(saved)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("合并后模型参数错误：%+v", got)
+	}
+}
+
 type modelListTransport func(*http.Request) (*http.Response, error)
 
 func (transport modelListTransport) RoundTrip(request *http.Request) (*http.Response, error) {

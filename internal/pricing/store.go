@@ -43,10 +43,11 @@ type snapshot struct {
 }
 
 type Store struct {
-	config  config.PricingConfig
-	logger  *slog.Logger
-	current atomic.Pointer[snapshot]
-	writeMu sync.Mutex
+	config              config.PricingConfig
+	logger              *slog.Logger
+	current             atomic.Pointer[snapshot]
+	writeMu             sync.Mutex
+	recommendationStart int
 }
 
 func NewStore(cfg config.PricingConfig, logger *slog.Logger) *Store {

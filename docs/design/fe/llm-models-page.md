@@ -65,7 +65,7 @@ Base URL 仍填写 API 根地址，允许路径前缀，不重复填写 `/v1`。
 组件测试覆盖三种协议的地址预览、模型发现、新建和编辑保存，以及已有 Responses 配置的保留。
 
 通过组织 Provider API 创建或更新连接时，使用 `"api_backend": "responses"`。本地开发也可以在
-`~/.oma-dev/model-providers.yaml` 的 `providers` 列表中配置，沿用 `config/model-providers.example.yaml` 的结构。初始化前请填入上游地址、API 密钥和模型 ID。
+`~/.oma-dev/model-providers.yaml` 的 `providers` 列表中配置，沿用 `config/model-providers.example.yaml` 的结构。初始化前请填入上游地址、API 密钥和模型 ID；密钥也可以改用 `api_key_env` 或 `api_key_file`。
 
 ```yaml
 - name: OpenAI Responses

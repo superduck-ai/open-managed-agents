@@ -273,6 +273,10 @@ DSH 的工具执行屏障直接建立在原生日志上：在工具体执行前�
 
 公开消息、工具结果和回合终态直接从原生 Header/Event 重建。恢复只补发发布水位之后的事件，保持同一公开 UUID，重叠部分由服务端幂等去重。水位保存在 worker metadata 的 `oma_published_events`，按主线程和子线程 ID 记录已发布到的原生日志事件数；每轮结束的发布确认后和恢复时的补发确认后各写入一次，写入落后只会多补发。恢复仍扫描完整本地日志重建输入身份、工具名和未完成输入，不依赖水位。metadata 中没有水位的存量会话把领取时已有的日志视为已发布，只补发恢复期间新增的事件和未完成输入的终态；水位存在但缺少某个线程时，该线程从头补发。主线程消息身份使用输入 ID 与原生 turn/step，子线程使用原生 turn/step 和事件 seq，不依赖重启时的主输入。工具结果产生后主动异步发布待发队列，发布仍先等待原生日志远程确认，不等待下一次模型请求或整轮结束，因此模型继续生成时界面也能看到工具完成。每批持久公开输出在发送前等待捕获时已有的流式预览确认，避免工具触发的后台发布越过先前预览；不等待之后产生的预览，也不逐帧串行等待 HTTP。发送失败保留进程内队列并重试，成功后仅消费本批捕获的队列前缀，保留等待期间新产生的事件。工具名按同一线程的原生 assistant/message 和 tool/call 推导。控制响应、进度、压缩提示及未写入原生模型日志的临时通知依赖服务端已接收事件和当前进程重试，不承诺在进程崩溃后重建。
 
+主线程在 checkpoint 时读取 DeepSeek Harness TokenMeter 的 `contextPressure` 和 `contextBreakdown`。预计已用量优先取 `projectedTokens`，缺失时取 `pressureTokens`，容量取 `contextWindow`。系统提示词、工具定义和对话消息使用原生估算值，合计可能与以模型用量为基准的预计已用量不同。这五个数值通过现有 Worker metadata 的 `oma_context_usage` 随追踪信息一起去重上报。缺少读数、请求模型与当前配置不一致或投影异常时清除此键。计量不参与计费、预算或回合完成判断。
+
+Console 通过 `GET /api/console/organizations/{orgUuid}/workspaces/{workspaceId}/sessions/{session_id}/context` 读取快照，复用工作区资源权限与 Session 读取授权。只返回五个数字，旧会话无快照或数据无效时返回 `null`。不回传其他 Worker 元数据，不改变公开 Session 或事件定义。单测对照原生投影，并检查切换模型、投影失败和字段过滤行为。
+
 CCRv2 传输层的旧 subtype envelope、Brain/Grok checkpoint、独立交付快照和批量 dsh_log 仍由协议适配层拒绝，不自动迁移。原生 JSONL 内的 Header 和 Event 则统一交给 dsh 原生格式校验：保留可忽略的未知扩展，拒绝原生不支持的必需事件，不按平台专属类型名称增设判断。Header 的缺省值和规范化直接采用原生 JSONL 回读结果，Brain 不手工补字段。主线程、子线程和已有本地日志遵循同一原生规则。
 
 `tests/model-replication.test.ts` 覆盖主线程及子线程在复制延迟时继续请求模型、工具执行前确认、工具结果确认后在下一模型请求期间发布，以及公开结果确认前禁止 ACK、持久消息不能越过先前未确认的预览。`tests/input-recovery.test.ts` 覆盖原生身份去重、同内容不同输入、重启补发稳定身份、无额外交付记录及原生本地/远程事件一致性。`tests/session-reacquisition.test.ts` 覆盖 A→B→A 接管、远程新增子线程、历史不一致时保留原路径及损坏历史拒绝。`tests/review-reproduction.test.ts` 覆盖预览增量读取、会话 writer 故障隔离和原生持久化屏障。

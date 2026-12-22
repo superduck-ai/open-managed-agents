@@ -1,5 +1,3 @@
-import type { LLMProvider } from '../../llm-providers/api';
-import { qualifiedModelId } from '../../llm-providers/catalog';
 import type { QuickstartSessionEvent } from '../types';
 import { objectRecord, optionalNumericValueFromKeys } from '../utils';
 
@@ -44,44 +42,13 @@ export function sessionComposerModel(agent: unknown, events: QuickstartSessionEv
   return sessionModelId(objectRecord(agent).model);
 }
 
-export function resolveSessionModel(providers: Pick<LLMProvider, 'slug' | 'models'>[], id: string) {
-  const matches = [];
-  for (const provider of providers) {
-    for (const model of provider.models) {
-      if (qualifiedModelId(provider.slug, model.id) === id) return model;
-      if (model.id === id) matches.push(model);
-    }
-  }
-  return matches.length === 1 ? matches[0] : undefined;
-}
-
-export function lastPrompt(events: QuickstartSessionEvent[], model: string) {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const event = events[i];
-    if (event.type === 'agent.thread_context_compacted') return null;
-    if (event.type !== 'span.model_request_end' || event.is_error === true) continue;
-    if (sessionModelId(event.model) !== model) return null;
-    const raw = objectRecord(event.model_usage);
-    if (optionalNumericValueFromKeys(raw, ['input_tokens']) === undefined) return null;
-    const { input, cacheRead, cacheWrite } = parseSessionUsage(raw);
-    const used = input + cacheRead + cacheWrite;
-    if (!used || ![input, cacheRead, cacheWrite, used].every(isTokenCount)) return null;
-    return { used, end: i, events };
-  }
-  return null;
-}
-
-export type ContextReading = NonNullable<ReturnType<typeof contextReading>>;
-
-export function contextReading(prompt: ReturnType<typeof lastPrompt>, capacity?: number, agent?: unknown) {
-  if (!prompt || !capacity || !Number.isSafeInteger(capacity) || capacity < 0) return null;
-  return {
-    ...prompt,
-    capacity,
-    agent,
-    percent: Math.min(100, (prompt.used / capacity) * 100),
-  };
-}
+export type ContextReading = {
+  used: number;
+  capacity: number;
+  system_tokens: number;
+  tools_tokens: number;
+  message_tokens: number;
+};
 
 export function latestSessionUsage(events: QuickstartSessionEvent[], sessionUsage: unknown) {
   const detail = parseSessionUsage(sessionUsage);

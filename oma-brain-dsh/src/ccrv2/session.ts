@@ -72,7 +72,7 @@ export class CcrSession {
   private waitingOnInterruptedChild = false;
   private readonly interruptedApprovals = new Set<string>();
   private restoredTraceTurns: TurnTrace[] | undefined;
-  private reportedTraceTurns: string | undefined;
+  private reportedCheckpoint: string | undefined;
   private recoveryBlocked?: () => void;
   private readonly recoveryInterrupts = new Map<string, AbortController>();
   private recoveryInterruptedAll = false;
@@ -362,16 +362,39 @@ export class CcrSession {
   async checkpoint(): Promise<void> {
     await this.runtime.flushLog();
     await this.ctx.ccrReplication.flush(this.id);
-    this.reportTraceTurns();
+    this.reportCheckpointMetadata();
   }
 
-  private reportTraceTurns(): void {
-    const turns = traceHooks.openTurns(this.id) ?? null;
-    const reported = JSON.stringify(turns);
-    if (reported === this.reportedTraceTurns) return;
-    this.reportedTraceTurns = reported;
-    this.backend.reportMetadata(this.id, { [TRACE_TURNS_METADATA]: turns })
-      .catch(() => { if (this.reportedTraceTurns === reported) this.reportedTraceTurns = undefined; });
+  private contextUsage() {
+    try {
+      const session = this.handle?.agent.session;
+      if (!session || session.requestContext()?.model !== this.config.model) return null;
+      const { contextPressure, contextBreakdown } = this.ctx.sessionProjections
+        .snapshot(session, ["contextPressure", "contextBreakdown"]).values;
+      const used = contextPressure?.projectedTokens ?? contextPressure?.pressureTokens;
+      if (used === undefined || !contextPressure?.contextWindow || !contextBreakdown) return null;
+      return {
+        used,
+        capacity: contextPressure.contextWindow,
+        system_tokens: contextBreakdown.systemTokens,
+        tools_tokens: contextBreakdown.toolsTokens,
+        message_tokens: contextBreakdown.messageTokens,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private reportCheckpointMetadata(): void {
+    const metadata = {
+      [TRACE_TURNS_METADATA]: traceHooks.openTurns(this.id) ?? null,
+      oma_context_usage: this.contextUsage(),
+    };
+    const reported = JSON.stringify(metadata);
+    if (reported === this.reportedCheckpoint) return;
+    this.reportedCheckpoint = reported;
+    this.backend.reportMetadata(this.id, metadata)
+      .catch(() => { if (this.reportedCheckpoint === reported) this.reportedCheckpoint = undefined; });
   }
 
   private async replay(events: readonly SessionEvent[], publishedCount: number, threadId?: string): Promise<Payload[]> {

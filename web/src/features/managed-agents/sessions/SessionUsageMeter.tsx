@@ -1,8 +1,7 @@
-import { useMemo, type RefObject } from 'react';
+import type { RefObject } from 'react';
 import { useI18n } from '@/shared/i18n';
 import { InputGroupButton } from '@/shared/ui/input-group';
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from '@/shared/ui/popover';
-import { estimateContextParts, type ContextPartKind } from './sessionContextBreakdown';
 import { compactTokens, type ContextReading } from './sessionUsage';
 
 export function SessionModelLabel({ model }: { model: string }) {
@@ -25,7 +24,7 @@ export function SessionUsageMeter({
 }) {
   const { msg } = useI18n();
   if (!context) return null;
-  const { percent } = context;
+  const percent = Math.min(100, (context.used / context.capacity) * 100);
   const reading = contextPercent(percent);
   const label = msg('managedAgents.sessions.usage.context', 'Context used {percent}', { percent: reading });
   return (
@@ -68,10 +67,10 @@ export function SessionUsageMeter({
         <PopoverTitle className="flex flex-wrap items-baseline justify-between gap-1 text-sm font-medium">
           <span>{label}</span>
           <span>
-            {compactTokens(context.used)} / {compactTokens(context.capacity)}
+            ~{compactTokens(context.used)} / {compactTokens(context.capacity)}
           </span>
         </PopoverTitle>
-        <ContextBreakdown context={context} />
+        <ContextBreakdown context={context} percent={percent} />
       </PopoverContent>
     </Popover>
   );
@@ -83,50 +82,45 @@ function contextPercent(percent: number) {
   return `${Math.round(percent)}%`;
 }
 
-function ContextBreakdown({ context }: { context: ContextReading }) {
+function ContextBreakdown({ context, percent }: { context: ContextReading; percent: number }) {
   const { msg } = useI18n();
-  const { events, end, agent, used, percent } = context;
-  const parts = useMemo(() => estimateContextParts(events, end, agent, used), [events, end, agent, used]);
-  const labels: Record<ContextPartKind, { label: string; color: string }> = {
-    system: { label: msg('managedAgents.sessions.usage.system', 'System prompt'), color: 'bg-muted-foreground' },
-    tools: { label: msg('managedAgents.sessions.usage.tools', 'Tool definitions'), color: 'bg-chart-4' },
-    messages: { label: msg('managedAgents.sessions.usage.messages', 'Conversation'), color: 'bg-chart-1' },
-    documents: { label: msg('managedAgents.sessions.usage.documents', 'Text documents'), color: 'bg-chart-5' },
-    calls: { label: msg('managedAgents.sessions.usage.calls', 'Tool calls'), color: 'bg-chart-3' },
-    results: { label: msg('managedAgents.sessions.usage.results', 'Tool results'), color: 'bg-chart-2' },
-    mcp: { label: msg('managedAgents.sessions.usage.mcp', 'MCP results'), color: 'bg-chart-2/60' },
-    threads: { label: msg('managedAgents.sessions.usage.threads', 'Subagent replies'), color: 'bg-chart-4/60' },
-    unknown: { label: msg('managedAgents.sessions.usage.unknown', 'Unattributed'), color: 'bg-muted-foreground/45' },
-  };
+  const parts = [
+    {
+      tokens: context.system_tokens,
+      label: msg('managedAgents.sessions.usage.system', 'System prompt'),
+      color: 'bg-muted-foreground',
+    },
+    {
+      tokens: context.tools_tokens,
+      label: msg('managedAgents.sessions.usage.tools', 'Tool definitions'),
+      color: 'bg-chart-4',
+    },
+    {
+      tokens: context.message_tokens,
+      label: msg('managedAgents.sessions.usage.messages', 'Conversation'),
+      color: 'bg-chart-1',
+    },
+  ];
   return (
     <>
       <div aria-hidden className="h-1.5 shrink-0 overflow-hidden rounded-full bg-muted">
         <div className="flex h-full bg-muted-foreground/10" style={{ width: `${percent}%` }}>
-          {parts.length ? (
-            parts.map(({ kind, tokens }) => <div key={kind} className={labels[kind].color} style={{ flex: tokens }} />)
-          ) : (
-            <div className="w-full bg-muted-foreground" />
-          )}
+          {parts.map(({ label, color, tokens }) => (
+            <div key={label} className={color} style={{ flex: tokens }} />
+          ))}
         </div>
       </div>
-      {parts.length > 0 && (
-        <dl className="grid gap-1.5 text-[13px] leading-5">
-          {parts.map(({ kind, tokens }) => (
-            <div key={kind} className="flex justify-between gap-2">
-              <dt className="flex items-center gap-2 text-muted-foreground">
-                <span aria-hidden className={`size-2 rounded-xs ${labels[kind].color}`} />
-                {labels[kind].label}
-              </dt>
-              <dd>~{compactTokens(tokens)}</dd>
-            </div>
-          ))}
-        </dl>
-      )}
-      <p className="text-xs text-muted-foreground">
-        {parts.length
-          ? msg('managedAgents.sessions.usage.estimate', 'Last request · Estimates use visible content')
-          : msg('managedAgents.sessions.usage.unavailable', 'No breakdown available for the last request')}
-      </p>
+      <dl className="grid gap-1.5 text-[13px] leading-5">
+        {parts.map(({ label, color, tokens }) => (
+          <div key={label} className="flex justify-between gap-2">
+            <dt className="flex items-center gap-2 text-muted-foreground">
+              <span aria-hidden className={`size-2 rounded-xs ${color}`} />
+              {label}
+            </dt>
+            <dd>~{compactTokens(tokens)}</dd>
+          </div>
+        ))}
+      </dl>
     </>
   );
 }

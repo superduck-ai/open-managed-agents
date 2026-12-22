@@ -1,4 +1,4 @@
-import type { InputModality, LLMProvider } from './api';
+import type { LLMModel, LLMProvider } from './api';
 
 type MessageFormatter = (id: string, defaultMessage: string, values?: Record<string, string>) => string;
 
@@ -78,22 +78,9 @@ export const MAX_PROVIDER_MODELS = 100;
 
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
-export type CatalogModel = {
-  id: string;
-  name?: string;
-  qualifiedId: string;
-  providerId: string;
-  providerName: string;
-  providerSlug: string;
-  contextWindow?: number;
-  maxOutputTokens?: number;
-  inputModalities?: InputModality[];
-};
-
 export type CatalogGroup = {
   provider: LLMProvider;
-  models: CatalogModel[];
-  totalCount: number;
+  models: LLMModel[];
 };
 
 export function qualifiedModelId(slug: string, modelId: string): string {
@@ -104,56 +91,18 @@ export function isValidSlug(slug: string): boolean {
   return SLUG_PATTERN.test(slug);
 }
 
-export function catalogModels(providers: LLMProvider[]): CatalogModel[] {
-  return providers.flatMap((provider) =>
-    provider.models.map((model) => ({
-      ...(model.name ? { name: model.name } : {}),
-      id: model.id,
-      qualifiedId: qualifiedModelId(provider.slug, model.id),
-      providerId: provider.id,
-      providerName: provider.name,
-      providerSlug: provider.slug,
-      contextWindow: model.context_window,
-      maxOutputTokens: model.max_output_tokens,
-      inputModalities: model.input_modalities,
-    })),
-  );
-}
-
-export function filterCatalogModels(models: CatalogModel[], query: string): CatalogModel[] {
+export function groupCatalogProviders(providers: LLMProvider[], query: string): CatalogGroup[] {
   const needle = query.trim().toLowerCase();
-  if (!needle) {
-    return models;
-  }
-  return models.filter(
-    (model) =>
-      model.qualifiedId.toLowerCase().includes(needle) ||
-      model.providerName.toLowerCase().includes(needle) ||
-      model.providerSlug.toLowerCase().includes(needle) ||
-      Boolean(model.name?.toLowerCase().includes(needle)),
-  );
-}
-
-export function groupCatalogProviders(providers: LLMProvider[], models: CatalogModel[], query: string): CatalogGroup[] {
-  const needle = query.trim().toLowerCase();
-  const byProvider = new Map<string, CatalogModel[]>();
-  for (const model of models) {
-    const rows = byProvider.get(model.providerId);
-    if (rows) rows.push(model);
-    else byProvider.set(model.providerId, [model]);
-  }
   return providers.flatMap((provider) => {
-    const allRows = byProvider.get(provider.id) ?? [];
-    if (!needle) {
-      return [{ provider, models: allRows, totalCount: allRows.length }];
+    const { name, slug, models } = provider;
+    if (!needle || name.toLowerCase().includes(needle) || slug.toLowerCase().includes(needle)) {
+      return [{ provider, models }];
     }
-    const providerMatched =
-      provider.name.toLowerCase().includes(needle) || provider.slug.toLowerCase().includes(needle);
-    const matchedRows = providerMatched ? allRows : filterCatalogModels(allRows, needle);
-    if (!providerMatched && matchedRows.length === 0) {
-      return [];
-    }
-    return [{ provider, models: matchedRows, totalCount: allRows.length }];
+    const matches = models.filter(
+      (model) =>
+        qualifiedModelId(slug, model.id).toLowerCase().includes(needle) || model.name?.toLowerCase().includes(needle),
+    );
+    return matches.length ? [{ provider, models: matches }] : [];
   });
 }
 

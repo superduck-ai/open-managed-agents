@@ -3,17 +3,9 @@ import { useI18n } from '../../shared/i18n';
 import { Button } from '../../shared/ui/button';
 import { FieldError } from '../../shared/ui/field';
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from '../../shared/ui/sheet';
-import { toast } from '../../shared/ui/sonner';
+import { useModelDiscovery, type DiscoverModels } from './useModelDiscovery';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../shared/ui/tabs';
-import type {
-  APIBackend,
-  LLMProvider,
-  LLMProviderInput,
-  LLMProviderPreset,
-  ModelCapability,
-  ProviderPresetCatalog,
-} from './api';
-import { readableError } from './catalog';
+import type { LLMProvider, LLMProviderInput, LLMProviderPreset, ModelCapability, ProviderPresetCatalog } from './api';
 import { modelCapabilityIndex } from './model-capabilities';
 import { ModelDiscoveryDialog } from './ModelDiscoveryDialog';
 import { ProviderAdvancedSettings } from './ProviderAdvancedSettings';
@@ -100,12 +92,7 @@ export function ProviderFormDialog({
   isPending: boolean;
   onClose: () => void;
   onSubmit: (input: LLMProviderInput) => Promise<boolean>;
-  onDiscoverModels: (
-    baseUrl: string,
-    apiKey: string,
-    apiBackend: APIBackend,
-    provider?: LLMProvider,
-  ) => Promise<string[]>;
+  onDiscoverModels: DiscoverModels;
 }) {
   const { msg } = useI18n();
   const [open, setOpen] = useState(true);
@@ -113,43 +100,35 @@ export function ProviderFormDialog({
   const [tab, setTab] = useState<ProviderEditorTab>(initialTab);
   const [presetId, setPresetId] = useState('');
   const [advanced, setAdvanced] = useState(false);
-  const [candidates, setCandidates] = useState<string[] | null>(null);
+  const { discovering, candidates, discover, cancelDiscovery } = useModelDiscovery(onDiscoverModels);
   const [forcedExpand, setForcedExpand] = useState<ForcedModelExpand | null>(null);
-  const discoveryVersion = useRef(0);
   const forceSeq = useRef(0);
-  const wasSelecting = useRef(false);
+  const restoreDiscoveryFocus = useRef(false);
   const drafts = useRef<Record<string, ProviderDraft>>({});
   const presetMode = mode === 'preset' && !provider;
   const capabilities = useMemo(() => modelCapabilityIndex(modelCapabilities), [modelCapabilities]);
 
-  const [form, setForm] = useState<ProviderForm>(() => ({ ...providerForm(provider) }));
-  const [baselineSnapshot, setBaselineSnapshot] = useState(() => formSnapshot(providerForm(provider)));
+  const [form, setForm] = useState(() => providerForm(provider));
+  const [baselineSnapshot, setBaselineSnapshot] = useState(() => formSnapshot(form));
   const isDirty = formSnapshot(form) !== baselineSnapshot;
   const [formError, setFormError] = useState('');
   const [fieldErrors, setFieldErrors] = useState<ProviderFieldErrors>({});
   const [validationAttempt, setValidationAttempt] = useState(0);
-  const [discovering, setDiscovering] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
   const errorRef = useRef<HTMLDivElement>(null);
   const message = formError || error;
 
-  useEffect(
-    () => () => {
-      discoveryVersion.current++;
-    },
-    [],
-  );
+  const closeSelection = () => {
+    restoreDiscoveryFocus.current = true;
+    cancelDiscovery();
+  };
 
   useEffect(() => {
-    if (candidates) {
-      wasSelecting.current = true;
-    } else if (wasSelecting.current) {
-      if (tab === 'models' || presetMode) {
-        formRef.current?.querySelector<HTMLElement>('[data-model-discovery-trigger]')?.focus();
-      }
-      wasSelecting.current = false;
+    if (!candidates && restoreDiscoveryFocus.current) {
+      restoreDiscoveryFocus.current = false;
+      formRef.current?.querySelector<HTMLElement>('[data-model-discovery-trigger]')?.focus();
     }
-  }, [candidates, presetMode, tab]);
+  }, [candidates]);
 
   useEffect(() => {
     if (validationAttempt) formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
@@ -165,13 +144,6 @@ export function ProviderFormDialog({
   );
   const remainingQuota = remainingModelQuota(form.models);
 
-  const cancelDiscovery = () => {
-    discoveryVersion.current++;
-    wasSelecting.current = false;
-    setDiscovering(false);
-    setCandidates(null);
-  };
-
   const handleTabChange = (nextTab: ProviderEditorTab) => {
     if (nextTab !== 'models' && (candidates || discovering)) {
       cancelDiscovery();
@@ -179,8 +151,7 @@ export function ProviderFormDialog({
     setTab(nextTab);
   };
 
-  const fetchModels = async () => {
-    const version = ++discoveryVersion.current;
+  const fetchModels = () => {
     setFormError('');
     const validationErrors = discoveryValidationErrors(form, provider, msg);
     if (validationErrors) {
@@ -190,27 +161,12 @@ export function ProviderFormDialog({
       setValidationAttempt((value) => value + 1);
       return;
     }
-    setDiscovering(true);
-    try {
-      const modelIds = await onDiscoverModels(
-        providerBaseURL(form.baseUrl),
-        form.apiKey.trim(),
-        form.apiBackend,
-        provider ?? undefined,
-      );
-      if (version !== discoveryVersion.current) return;
-      if (modelIds.length === 0) {
-        toast.info(msg('llmModels.discoverEmpty', 'The provider returned no models. You can add model IDs later.'), {
-          id: 'llm-models-discover',
-        });
-        return;
-      }
-      setCandidates(modelIds);
-    } catch (err) {
-      if (version === discoveryVersion.current) toast.error(readableError(err, msg), { id: 'llm-models-discover' });
-    } finally {
-      if (version === discoveryVersion.current) setDiscovering(false);
-    }
+    void discover({
+      baseUrl: providerBaseURL(form.baseUrl),
+      apiKey: form.apiKey.trim(),
+      apiBackend: form.apiBackend,
+      provider,
+    });
   };
 
   const submit = async (event: FormEvent) => {
@@ -298,40 +254,42 @@ export function ProviderFormDialog({
   const handleOpenChange = (nextOpen: boolean, details: { reason?: string; cancel: () => void }) => {
     if (!nextOpen && candidates) {
       details.cancel();
-      setCandidates(null);
+      closeSelection();
       return;
     }
     if (!nextOpen && (details.reason === 'focus-out' || isPending)) {
       details.cancel();
       return;
     }
-    if (!nextOpen) discoveryVersion.current++;
+    if (!nextOpen) cancelDiscovery();
     setOpen(nextOpen);
   };
 
   const modelsEditor = (
-    <ProviderModelsEditor
-      selection={
-        candidates ? (
-          <ModelDiscoveryDialog
-            models={candidates}
-            existingIds={existingModelIds}
-            remainingQuota={remainingQuota}
-            onClose={() => setCandidates(null)}
-            onAccept={(ids) => {
-              setForm((current) => ({ ...current, models: mergeModels(current.models, ids) }));
-              setCandidates(null);
-            }}
-          />
-        ) : null
-      }
-      models={form.models}
-      capabilities={capabilities}
-      discovering={discovering}
-      forcedExpand={forcedExpand}
-      onChange={(models) => setForm((value) => ({ ...value, models }))}
-      onFetch={() => void fetchModels()}
-    />
+    <fieldset disabled={discovering} className="min-w-0">
+      <ProviderModelsEditor
+        selection={
+          candidates ? (
+            <ModelDiscoveryDialog
+              models={candidates}
+              existingIds={existingModelIds}
+              remainingQuota={remainingQuota}
+              onClose={closeSelection}
+              onAccept={(ids) => {
+                setForm((current) => ({ ...current, models: mergeModels(current.models, ids) }));
+                closeSelection();
+              }}
+            />
+          ) : null
+        }
+        models={form.models}
+        capabilities={capabilities}
+        discovering={discovering}
+        forcedExpand={forcedExpand}
+        onChange={(models) => setForm((value) => ({ ...value, models }))}
+        onFetch={fetchModels}
+      />
+    </fieldset>
   );
 
   const formElement = (
@@ -347,7 +305,7 @@ export function ProviderFormDialog({
           </FieldError>
         ) : null}
 
-        <fieldset disabled={isPending || discovering} className="grid min-w-0 gap-5">
+        <fieldset disabled={isPending} className="grid min-w-0 gap-5">
           <ProviderCreationFields
             provider={provider}
             mode={mode}
@@ -386,7 +344,7 @@ export function ProviderFormDialog({
           variant="outline"
           disabled={isPending}
           onClick={() => {
-            discoveryVersion.current++;
+            cancelDiscovery();
             setOpen(false);
           }}
         >
@@ -445,10 +403,14 @@ function ProviderSheetHeader({
   return (
     <SheetHeader className="border-b-[0.5px] border-border px-5 pt-5 pb-3.5">
       <div className="flex flex-wrap items-center gap-2 pr-8">
-        <SheetTitle className="text-base font-semibold">
+        <SheetTitle className="min-w-0 truncate text-base font-semibold" title={provider?.name || provider?.slug}>
           {provider ? provider.name || provider.slug : msg('llmModels.addProvider', 'Add provider')}
         </SheetTitle>
-        {provider ? <code className="font-mono text-xs text-muted-foreground">{provider.slug}</code> : null}
+        {provider ? (
+          <code className="min-w-0 truncate font-mono text-xs text-muted-foreground" title={provider.slug}>
+            {provider.slug}
+          </code>
+        ) : null}
         {isDirty ? (
           <span className="inline-flex items-center gap-1.5 text-xs text-[var(--amber-11)]">
             <span aria-hidden className="size-1.5 rounded-full bg-[var(--amber-9)]" />
@@ -505,7 +467,7 @@ function ProviderFormSections({
     return (
       <>
         {apiKeyField}
-        <ProviderAdvancedSettings enabled open={advanced} onOpenChange={onAdvancedChange}>
+        <ProviderAdvancedSettings open={advanced} onOpenChange={onAdvancedChange}>
           <ProviderConnectionFields form={form} errors={errors} setForm={setForm} provider={provider} />
           {modelsEditor}
         </ProviderAdvancedSettings>

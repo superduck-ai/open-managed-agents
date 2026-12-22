@@ -1,47 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import {
-  catalogModels,
-  filterCatalogModels,
-  groupCatalogProviders,
-  isValidSlug,
-  providerHost,
-  readableError,
-} from './catalog';
+import { qualifiedModelId, groupCatalogProviders, isValidSlug, providerHost, readableError } from './catalog';
 import type { LLMProvider } from './api';
 
 const dashScope = provider('llmprov_dash', 'DashScope', 'dashscope', ['kimi-k2.5', 'glm-4.7']);
 const moonshot = provider('llmprov_moon', 'Moonshot', 'default', ['moonshot-v1']);
-const kimiRow = {
-  id: 'kimi-k2.5',
-  qualifiedId: 'dashscope/kimi-k2.5',
-  providerId: 'llmprov_dash',
-  providerName: 'DashScope',
-  providerSlug: 'dashscope',
-  contextWindow: undefined,
-  maxOutputTokens: undefined,
-  inputModalities: undefined,
-};
-const glmRow = {
-  id: 'glm-4.7',
-  qualifiedId: 'dashscope/glm-4.7',
-  providerId: 'llmprov_dash',
-  providerName: 'DashScope',
-  providerSlug: 'dashscope',
-  contextWindow: undefined,
-  maxOutputTokens: undefined,
-  inputModalities: undefined,
-};
-const moonshotRow = {
-  id: 'moonshot-v1',
-  qualifiedId: 'default/moonshot-v1',
-  providerId: 'llmprov_moon',
-  providerName: 'Moonshot',
-  providerSlug: 'default',
-  contextWindow: undefined,
-  maxOutputTokens: undefined,
-  inputModalities: undefined,
-};
-
 describe('LLM model catalog helpers', () => {
   test('explains server ownership and creator authentication failures', () => {
     expect(readableError({ code: 'llm_provider_management_denied' }, englishMessage)).toBe(
@@ -55,16 +17,20 @@ describe('LLM model catalog helpers', () => {
   test('keeps providers with the same raw model ID separately addressable', () => {
     const organization = provider('llmprov_org', 'Organization', 'organization', ['shared-model', 'org-only']);
     const workspace = provider('llmprov_ws', 'Workspace', 'workspace', ['shared-model']);
-    expect(catalogModels([organization, workspace]).map((row) => row.qualifiedId)).toEqual([
-      'organization/shared-model',
-      'organization/org-only',
-      'workspace/shared-model',
-    ]);
+    expect(
+      groupCatalogProviders([organization, workspace], '').flatMap(({ provider, models }) =>
+        models.map((model) => qualifiedModelId(provider.slug, model.id)),
+      ),
+    ).toEqual(['organization/shared-model', 'organization/org-only', 'workspace/shared-model']);
   });
 
-  test('builds catalog rows from providers', () => {
-    const fromProviders = catalogModels([dashScope, moonshot]);
-    expect(fromProviders).toEqual([kimiRow, glmRow, moonshotRow]);
+  test('keeps model metadata and order when filtering by display name', () => {
+    const models: LLMProvider['models'] = [
+      { id: 'a', name: 'First Vision', context_window: 128000, input_modalities: ['image'] },
+      { id: 'b', name: 'Second vision', max_output_tokens: 8000 },
+    ];
+    const gateway = { ...dashScope, models: [...models, { id: 'other' }] };
+    expect(groupCatalogProviders([gateway], ' VISION ')).toEqual([{ provider: gateway, models }]);
   });
 
   test('validates provider IDs', () => {
@@ -76,30 +42,28 @@ describe('LLM model catalog helpers', () => {
   });
 
   test('filters catalog rows by qualified ID, provider name, or slug', () => {
-    const models = catalogModels([dashScope, moonshot]);
-    expect(filterCatalogModels(models, ' KIMI ').map((model) => model.id)).toEqual(['kimi-k2.5']);
-    expect(filterCatalogModels(models, 'moonshot').map((model) => model.id)).toEqual(['moonshot-v1']);
-    expect(filterCatalogModels(models, 'dashscope/glm').map((model) => model.id)).toEqual(['glm-4.7']);
+    const ids = (query: string) =>
+      groupCatalogProviders([dashScope, moonshot], query).flatMap(({ models }) => models.map((model) => model.id));
+    expect(ids(' KIMI ')).toEqual(['kimi-k2.5']);
+    expect(ids('moonshot')).toEqual(['moonshot-v1']);
+    expect(ids('dashscope/glm')).toEqual(['glm-4.7']);
   });
 
   test('groups catalog rows under providers and keeps empty providers when not searching', () => {
     const empty = provider('llmprov_empty', 'Empty Gateway', 'empty-gw', []);
     const providers = [dashScope, moonshot, empty];
-    const models = catalogModels(providers);
 
-    expect(groupCatalogProviders(providers, models, '')).toEqual([
-      { provider: dashScope, models: [kimiRow, glmRow], totalCount: 2 },
-      { provider: moonshot, models: [moonshotRow], totalCount: 1 },
-      { provider: empty, models: [], totalCount: 0 },
+    expect(groupCatalogProviders(providers, '')).toEqual([
+      { provider: dashScope, models: dashScope.models },
+      { provider: moonshot, models: moonshot.models },
+      { provider: empty, models: [] },
     ]);
 
-    expect(groupCatalogProviders(providers, models, 'dashscope/glm')).toEqual([
-      { provider: dashScope, models: [glmRow], totalCount: 2 },
+    expect(groupCatalogProviders(providers, 'dashscope/glm')).toEqual([
+      { provider: dashScope, models: [dashScope.models[1]] },
     ]);
 
-    expect(groupCatalogProviders(providers, models, 'empty-gw')).toEqual([
-      { provider: empty, models: [], totalCount: 0 },
-    ]);
+    expect(groupCatalogProviders(providers, 'empty-gw')).toEqual([{ provider: empty, models: [] }]);
   });
 
   test('derives hosts and localized error text', () => {

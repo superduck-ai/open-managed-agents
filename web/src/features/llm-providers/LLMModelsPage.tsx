@@ -1,7 +1,7 @@
 import { productIcons } from '@/shared/icons/product-icons';
 import { quickstartModelSetupReturn } from '../../shared/workspaces/model-setup-navigation';
 import { listCreateAgentModels } from '../managed-agents/agents/create-dialog-api';
-import type { APIBackend } from './api';
+import type { DiscoverModels } from './useModelDiscovery';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, Plus } from 'lucide-react';
@@ -29,11 +29,10 @@ import {
   type LLMProvider,
   type LLMProviderInput,
 } from './api';
-import { MAX_PROVIDER_MODELS, catalogModels, readableError, type CatalogModel } from './catalog';
-import { ModelCatalog } from './ModelCatalog';
-import { ProviderDeleteDialog } from './ProviderDeleteDialog';
+import { MAX_PROVIDER_MODELS, readableError } from './catalog';
+import { ModelCatalog, type ModelCatalogProps } from './ModelCatalog';
+import { ProviderActionDialog } from './ProviderActionDialog';
 import { ProviderFormDialog, type ProviderEditorTab } from './ProviderFormDialog';
-import { ProviderSyncDialog } from './ProviderSyncDialog';
 
 export function LLMModelsPage() {
   const { orgUuid } = useWorkspace();
@@ -98,14 +97,14 @@ function OrganizationModelsPage() {
   const providers = organizationQuery.data ?? [];
   const providersError = organizationQuery.error;
   const catalogAccessDenied = isCatalogAccessDenied(providersError);
-  const catalog = catalogModels(providers);
+  const modelCount = providers.reduce((count, provider) => count + provider.models.length, 0);
 
   const invalidateCatalog = async () => {
     await queryClient.invalidateQueries({ queryKey: organizationKey });
   };
 
-  const discoverModels = useCallback(
-    async (baseUrl: string, apiKey: string, apiBackend: APIBackend, provider?: LLMProvider) => {
+  const discoverModels = useCallback<DiscoverModels>(
+    async ({ baseUrl, apiKey, apiBackend, provider, signal }) => {
       if (!orgUuid) {
         throw new Error(msg('llmModels.noOrganization', 'No organization is available.'));
       }
@@ -113,10 +112,15 @@ function OrganizationModelsPage() {
         throw new Error(
           msg('llmModels.manageDenied', 'Only the creator or an organization administrator can manage this provider.'),
         );
-      if (!apiKey && provider)
-        return (await previewSavedProviderModels(orgUuid, provider, csrfToken)).models.map((model) => model.id);
-      const input = { base_url: baseUrl, api_key: apiKey, api_backend: apiBackend };
-      const preview = await previewOrganizationProviderModels(orgUuid, input, csrfToken);
+      const preview =
+        !apiKey && provider
+          ? await previewSavedProviderModels(orgUuid, provider, signal, csrfToken)
+          : await previewOrganizationProviderModels(
+              orgUuid,
+              { base_url: baseUrl, api_key: apiKey, api_backend: apiBackend },
+              signal,
+              csrfToken,
+            );
       return preview.models.map((model) => model.id);
     },
     [csrfToken, msg, orgUuid],
@@ -212,7 +216,7 @@ function OrganizationModelsPage() {
   return (
     <section className="w-full max-w-none" data-testid="llm-models-page">
       <CatalogHeader
-        modelCount={catalog.length}
+        modelCount={modelCount}
         providerCount={providers.length}
         canCreate={canCreate}
         accessDenied={catalogAccessDenied}
@@ -222,12 +226,10 @@ function OrganizationModelsPage() {
       <CatalogBody
         canCreate={canCreate}
         providers={providers}
-        catalog={catalog}
         query={query}
         isLoading={organizationQuery.isLoading}
         providersError={providersError}
         isRefreshing={organizationQuery.isFetching}
-        onRetry={() => void invalidateCatalog()}
         onOpenCreate={openCreate}
         onQueryChange={setQuery}
         onRefresh={() => void invalidateCatalog()}
@@ -257,7 +259,8 @@ function OrganizationModelsPage() {
           onDiscoverModels={discoverModels}
         />
       ) : null}
-      <ProviderSyncDialog
+      <ProviderActionDialog
+        action="sync"
         provider={syncing}
         error={syncMutation.isError ? readableError(syncMutation.error, msg) : ''}
         isPending={syncMutation.isPending}
@@ -267,7 +270,8 @@ function OrganizationModelsPage() {
         }}
         onConfirm={(provider) => syncMutation.mutate(provider)}
       />
-      <ProviderDeleteDialog
+      <ProviderActionDialog
+        action="delete"
         provider={deleting}
         error={deleteMutation.isError ? readableError(deleteMutation.error, msg) : ''}
         isPending={deleteMutation.isPending}
@@ -361,34 +365,15 @@ function CatalogHeader({
 
 function CatalogBody({
   canCreate,
-  providers,
-  catalog,
-  query,
   isLoading,
   providersError,
-  isRefreshing,
-  onRetry,
   onOpenCreate,
-  onQueryChange,
-  onRefresh,
-  onEditProvider,
-  onSyncProvider,
-  onDeleteProvider,
-}: {
+  ...catalog
+}: ModelCatalogProps & {
   canCreate: boolean;
-  providers: LLMProvider[];
-  catalog: CatalogModel[];
-  query: string;
   isLoading: boolean;
   providersError: unknown;
-  isRefreshing: boolean;
-  onRetry: () => void;
   onOpenCreate: () => void;
-  onQueryChange: (query: string) => void;
-  onRefresh: () => void;
-  onEditProvider: (provider: LLMProvider, initialTab?: ProviderEditorTab) => void;
-  onSyncProvider: (provider: LLMProvider) => void;
-  onDeleteProvider: (provider: LLMProvider) => void;
 }) {
   const { msg } = useI18n();
   if (isCatalogAccessDenied(providersError)) {
@@ -408,7 +393,14 @@ function CatalogBody({
         <AlertCircle aria-hidden />
         <AlertDescription>
           <p>{readableError(providersError, msg)}</p>
-          <Button type="button" variant="outline" size="sm" className="mt-2" disabled={isRefreshing} onClick={onRetry}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="mt-2"
+            disabled={catalog.isRefreshing}
+            onClick={catalog.onRefresh}
+          >
             {msg('common.retry', 'Retry')}
           </Button>
         </AlertDescription>
@@ -421,7 +413,7 @@ function CatalogBody({
 
   return (
     <>
-      {providers.length === 0 ? (
+      {catalog.providers.length === 0 ? (
         <Empty className="min-h-[320px] border-0">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -438,17 +430,7 @@ function CatalogBody({
           ) : null}
         </Empty>
       ) : (
-        <ModelCatalog
-          providers={providers}
-          models={catalog}
-          query={query}
-          isRefreshing={isRefreshing}
-          onQueryChange={onQueryChange}
-          onRefresh={onRefresh}
-          onEditProvider={onEditProvider}
-          onSyncProvider={onSyncProvider}
-          onDeleteProvider={onDeleteProvider}
-        />
+        <ModelCatalog {...catalog} />
       )}
     </>
   );

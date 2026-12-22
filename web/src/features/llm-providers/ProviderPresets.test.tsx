@@ -1,9 +1,10 @@
 import { afterEach, expect, mock, test } from 'bun:test';
 import '../../test/setup';
 import { I18nProvider } from '../../shared/i18n';
+import type { DiscoverModels } from './useModelDiscovery';
 import { ProviderFormDialog } from './ProviderFormDialog';
 import type { LLMProviderInput, ProviderPresetCatalog } from './api';
-const { cleanup, fireEvent, render, screen, within, waitFor } = await import('@testing-library/react');
+const { act, cleanup, fireEvent, render, screen, within, waitFor } = await import('@testing-library/react');
 afterEach(cleanup);
 
 const catalog: ProviderPresetCatalog = {
@@ -18,7 +19,8 @@ const catalog: ProviderPresetCatalog = {
   ],
 };
 
-function renderPreset(discovered: string[] = ['second', 'first']) {
+function renderPreset(discovered: string[] | Promise<string[]> = ['second', 'first']) {
+  const discover = mock(async (_request: Parameters<DiscoverModels>[0]) => discovered);
   const save = mock(async (_input: LLMProviderInput) => true);
   render(
     <I18nProvider initialLocale="en">
@@ -28,13 +30,13 @@ function renderPreset(discovered: string[] = ['second', 'first']) {
         isPending={false}
         onClose={() => {}}
         onSubmit={save}
-        onDiscoverModels={async () => discovered}
+        onDiscoverModels={discover}
         presetCatalog={catalog}
         onReloadPresets={() => {}}
       />
     </I18nProvider>,
   );
-  return { save };
+  return { save, discover };
 }
 
 async function selectGateway() {
@@ -42,6 +44,27 @@ async function selectGateway() {
   fireEvent.click(await screen.findByRole('option', { name: 'Gateway' }));
   fireEvent.change(screen.getByLabelText('API key'), { target: { value: 'test-key' } });
 }
+
+test('collapsing custom settings cancels pending discovery and ignores a late response', async () => {
+  const discovery = Promise.withResolvers<string[]>();
+  const { discover } = renderPreset(discovery.promise);
+  await selectGateway();
+  const settings = screen.getByRole('button', { name: 'Custom settings' });
+  const save = screen.getByRole('button', { name: 'Save' });
+  fireEvent.click(settings);
+  fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+  expect(save.matches(':disabled')).toBe(true);
+  expect(settings.matches(':disabled, fieldset:disabled *')).toBe(false);
+  fireEvent.click(settings);
+  expect(settings.getAttribute('aria-expanded')).toBe('false');
+  expect(save.matches(':disabled')).toBe(false);
+  expect(discover.mock.calls[0][0].signal.aborted).toBe(true);
+  await act(async () => discovery.resolve(['late-model']));
+  fireEvent.click(settings);
+  expect(screen.queryByRole('region', { name: 'Select models' })).toBeNull();
+  expect(screen.getByLabelText('API key')).toHaveProperty('value', 'test-key');
+  expect(screen.getByRole('button', { name: 'Get available models' }).matches(':disabled')).toBe(false);
+});
 
 test('loads empty supplier models, selects fetched models, saves only the connection', async () => {
   const calls = renderPreset();

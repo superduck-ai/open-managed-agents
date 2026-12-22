@@ -2,7 +2,7 @@ import { afterEach, expect, mock, test } from 'bun:test';
 import '../../test/setup';
 import { I18nProvider } from '../../shared/i18n';
 import type { LLMProvider } from './api';
-import { ProviderSyncDialog } from './ProviderSyncDialog';
+import { ProviderActionDialog } from './ProviderActionDialog';
 
 const { cleanup, fireEvent, render, screen } = await import('@testing-library/react');
 afterEach(cleanup);
@@ -35,7 +35,14 @@ test('blocks dismiss while syncing, recovers cancel on failure, and resets error
   const onConfirm = mock(() => {});
   const { rerender } = render(
     <I18nProvider initialLocale="en">
-      <ProviderSyncDialog provider={provider} error="" isPending={false} onClose={onClose} onConfirm={onConfirm} />
+      <ProviderActionDialog
+        action="sync"
+        provider={provider}
+        error=""
+        isPending={false}
+        onClose={onClose}
+        onConfirm={onConfirm}
+      />
     </I18nProvider>,
   );
   fireEvent.click(screen.getByRole('button', { name: 'Sync now' }));
@@ -43,7 +50,14 @@ test('blocks dismiss while syncing, recovers cancel on failure, and resets error
 
   rerender(
     <I18nProvider initialLocale="en">
-      <ProviderSyncDialog provider={provider} error="" isPending={true} onClose={onClose} onConfirm={onConfirm} />
+      <ProviderActionDialog
+        action="sync"
+        provider={provider}
+        error=""
+        isPending={true}
+        onClose={onClose}
+        onConfirm={onConfirm}
+      />
     </I18nProvider>,
   );
   expect(screen.getByRole('button', { name: 'Cancel' }).hasAttribute('disabled')).toBe(true);
@@ -52,7 +66,8 @@ test('blocks dismiss while syncing, recovers cancel on failure, and resets error
 
   rerender(
     <I18nProvider initialLocale="en">
-      <ProviderSyncDialog
+      <ProviderActionDialog
+        action="sync"
         provider={provider}
         error="Sync failed"
         isPending={false}
@@ -70,7 +85,14 @@ test('blocks dismiss while syncing, recovers cancel on failure, and resets error
 
   rerender(
     <I18nProvider initialLocale="en">
-      <ProviderSyncDialog provider={otherProvider} error="" isPending={false} onClose={onClose} onConfirm={onConfirm} />
+      <ProviderActionDialog
+        action="sync"
+        provider={otherProvider}
+        error=""
+        isPending={false}
+        onClose={onClose}
+        onConfirm={onConfirm}
+      />
     </I18nProvider>,
   );
   expect(screen.getByText('Sync models for Other gateway?')).toBeTruthy();

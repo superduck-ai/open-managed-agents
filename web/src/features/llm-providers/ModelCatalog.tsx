@@ -14,15 +14,14 @@ import {
   DropdownMenuTrigger,
 } from '../../shared/ui/dropdown-menu';
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '../../shared/ui/input-group';
-import type { LLMProvider } from './api';
-import { groupCatalogProviders, providerHost, type CatalogGroup, type CatalogModel } from './catalog';
+import type { LLMModel, LLMProvider } from './api';
+import { groupCatalogProviders, providerHost, qualifiedModelId, type CatalogGroup } from './catalog';
 import { formatTokenHint } from './model-capabilities';
 
 const DEFAULT_VISIBLE_MODELS = 10;
 
-type ModelCatalogProps = {
+export type ModelCatalogProps = {
   providers: LLMProvider[];
-  models: CatalogModel[];
   query: string;
   isRefreshing: boolean;
   onQueryChange: (query: string) => void;
@@ -34,7 +33,6 @@ type ModelCatalogProps = {
 
 export function ModelCatalog({
   providers,
-  models,
   query,
   isRefreshing,
   onQueryChange,
@@ -46,7 +44,7 @@ export function ModelCatalog({
   const { msg } = useI18n();
   const [openProviders, setOpenProviders] = useState<string[]>([]);
   const [expandedLimits, setExpandedLimits] = useState<string[]>([]);
-  const groups = groupCatalogProviders(providers, models, query);
+  const groups = groupCatalogProviders(providers, query);
   const searching = Boolean(query.trim());
   const visibleIds = groups.map((group) => group.provider.id);
 
@@ -71,7 +69,7 @@ export function ModelCatalog({
           value={searching ? visibleIds : openProviders}
           onValueChange={(next) => {
             if (!searching) {
-              setOpenProviders([...new Set([...openProviders.filter((id) => !visibleIds.includes(id)), ...next])]);
+              setOpenProviders(next);
             }
           }}
         >
@@ -163,7 +161,7 @@ function ProviderGroupCard({
   onDelete: () => void;
 }) {
   const { msg } = useI18n();
-  const { provider, models, totalCount } = group;
+  const { provider, models } = group;
   return (
     <AccordionItem
       value={provider.id}
@@ -179,7 +177,7 @@ function ProviderGroupCard({
             <ProviderHeaderSummary
               provider={provider}
               matchedCount={models.length}
-              totalCount={totalCount}
+              totalCount={provider.models.length}
               searching={searching}
             />
           </AccordionTrigger>
@@ -193,10 +191,9 @@ function ProviderGroupCard({
       </div>
       <AccordionContent className="border-t-[0.5px] border-border pb-0">
         <ProviderModelList
-          models={models}
+          group={group}
           searching={searching}
           showAll={showAll}
-          canManage={provider.can_manage}
           onToggleShowAll={onToggleShowAll}
           onConfigureModels={() => onEdit('models')}
         />
@@ -338,21 +335,20 @@ function ProviderRowActions({
 }
 
 function ProviderModelList({
-  models,
+  group,
   searching,
   showAll,
-  canManage,
   onToggleShowAll,
   onConfigureModels,
 }: {
-  models: CatalogModel[];
+  group: CatalogGroup;
   searching: boolean;
   showAll: boolean;
-  canManage: boolean;
   onToggleShowAll: () => void;
   onConfigureModels: () => void;
 }) {
   const { msg } = useI18n();
+  const { provider, models } = group;
   if (models.length === 0) {
     return (
       <div
@@ -364,7 +360,7 @@ function ProviderModelList({
             ? msg('llmModels.noSearchResults', 'No models match this search.')
             : msg('llmModels.emptyModels', 'No models configured for this provider.')}
         </span>
-        {!searching && canManage ? (
+        {!searching && provider.can_manage ? (
           <Button type="button" variant="outline" size="sm" onClick={onConfigureModels}>
             {msg('llmModels.configureModels', 'Configure models')}
           </Button>
@@ -380,7 +376,7 @@ function ProviderModelList({
     <div>
       <ul className="divide-y-[0.5px] divide-border/70 py-1">
         {visible.map((model) => (
-          <ModelRow key={`${model.providerId}:${model.id}`} model={model} />
+          <ModelRow key={model.id} model={model} qualifiedId={qualifiedModelId(provider.slug, model.id)} />
         ))}
       </ul>
       {models.length > DEFAULT_VISIBLE_MODELS ? (
@@ -402,25 +398,25 @@ function ProviderModelList({
   );
 }
 
-function modelSpecSummary(model: CatalogModel, visionLabel: string): string {
+function modelSpecSummary(model: LLMModel, visionLabel: string): string {
   const parts: string[] = [];
-  if (model.contextWindow) {
-    parts.push(formatTokenHint(model.contextWindow));
+  if (model.context_window) {
+    parts.push(formatTokenHint(model.context_window));
   }
-  if (model.inputModalities?.includes('image')) {
+  if (model.input_modalities?.includes('image')) {
     parts.push(visionLabel);
   }
   return parts.join(' · ');
 }
 
-function ModelRow({ model }: { model: CatalogModel }) {
+function ModelRow({ model, qualifiedId }: { model: LLMModel; qualifiedId: string }) {
   const { msg } = useI18n();
   const [copied, setCopied] = useState(false);
   const spec = modelSpecSummary(model, msg('llmModels.visionBadge', 'Vision'));
   const label = copied ? msg('common.copied', 'Copied') : msg('common.copyId', 'Copy ID');
 
   const copyId = async () => {
-    await copyText(model.qualifiedId);
+    await copyText(qualifiedId);
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1400);
   };
@@ -430,11 +426,11 @@ function ModelRow({ model }: { model: CatalogModel }) {
       <button
         type="button"
         onClick={() => void copyId()}
-        aria-label={`${label} ${model.qualifiedId}`}
+        aria-label={`${label} ${qualifiedId}`}
         className="group flex min-h-10 w-full items-center justify-between gap-3 px-4 py-2 text-left transition-colors hover:bg-accent/60 focus-visible:bg-accent/60 focus-visible:outline-none"
       >
         <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-          <span className="break-all font-mono text-sm text-foreground">{model.qualifiedId}</span>
+          <span className="break-all font-mono text-sm text-foreground">{qualifiedId}</span>
           {model.name ? <span className="break-words text-xs text-muted-foreground">{model.name}</span> : null}
         </div>
         <div className="flex shrink-0 items-center gap-3">

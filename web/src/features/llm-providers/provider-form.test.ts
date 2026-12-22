@@ -1,6 +1,30 @@
 import { expect, test } from 'bun:test';
-import { providerBaseURL, providerRequestURL, providerForm, providerFormInput } from './provider-form';
+import {
+  hasEndpointChanged,
+  providerBaseURL,
+  providerForm,
+  providerFormInput,
+  providerRequestURL,
+} from './provider-form';
 import type { LLMProvider } from './api';
+
+const baseProvider: LLMProvider = {
+  api_backend: 'messages',
+  type: 'llm_provider',
+  created_by: { account_uuid: 'acct_test', name: 'Test creator' },
+  can_manage: true,
+  id: 'provider',
+  name: 'Vision',
+  slug: 'vision',
+  base_url: 'https://models.example.com',
+  has_api_key: true,
+  api_key_last4: 'test',
+  created_at: '',
+  updated_at: '',
+  models: [
+    { id: 'vision-model', input_modalities: ['text', 'image'], image_input: { max_images: 3, max_pixels: 1048576 } },
+  ],
+};
 
 test('normalizes full request URLs and preserves gateway prefixes', () => {
   for (const suffix of ['/v1/responses', '/v1/messages', '/v1/chat/completions/', '/v1', '']) {
@@ -18,43 +42,18 @@ test('normalizes full request URLs and preserves gateway prefixes', () => {
 });
 
 test('editing a provider retains image budgets on its model', () => {
-  const provider: LLMProvider = {
-    api_backend: 'messages',
-    type: 'llm_provider',
-    created_by: { account_uuid: 'acct_test', name: 'Test creator' },
-    can_manage: true,
-    id: 'provider',
-    name: 'Vision',
-    slug: 'vision',
-    base_url: 'https://models.example.com',
-    has_api_key: true,
-    api_key_last4: 'test',
-    created_at: '',
-    updated_at: '',
-    models: [
-      { id: 'vision-model', input_modalities: ['text', 'image'], image_input: { max_images: 3, max_pixels: 1048576 } },
-    ],
-  };
-  const form = providerForm(provider);
+  const form = providerForm(baseProvider);
   form.name = 'Renamed';
-  const result = providerFormInput(form, provider, false, (_key, fallback) => fallback);
+  const result = providerFormInput(form, baseProvider, (_key, fallback) => fallback);
   expect('input' in result && result.input.models[0]?.image_input).toEqual({ max_images: 3, max_pixels: 1048576 });
 });
 
 test('omits unset input types and keeps explicit ones', () => {
   const provider: LLMProvider = {
-    api_backend: 'messages',
-    type: 'llm_provider',
+    ...baseProvider,
     created_by: null,
-    can_manage: true,
-    id: 'provider',
     name: 'Gateway',
     slug: 'gateway',
-    base_url: 'https://models.example.com',
-    has_api_key: true,
-    api_key_last4: 'test',
-    created_at: '',
-    updated_at: '',
     models: [{ id: 'unset-model' }, { id: 'text-model', input_modalities: ['text'] }],
   };
   const form = providerForm(provider);
@@ -64,4 +63,35 @@ test('omits unset input types and keeps explicit ones', () => {
     { id: 'unset-model' },
     { id: 'text-model', input_modalities: ['text'] },
   ]);
+});
+
+test('requires a new API key when editing endpoint URL or API backend', () => {
+  const form = providerForm(baseProvider);
+  expect(hasEndpointChanged(form, baseProvider)).toBe(false);
+
+  form.baseUrl = 'https://other.example.com';
+  expect(hasEndpointChanged(form, baseProvider)).toBe(true);
+  const urlResult = providerFormInput(form, baseProvider, (_key, fallback) => fallback);
+  expect('errors' in urlResult && Boolean(urlResult.errors.apiKey)).toBe(true);
+
+  form.baseUrl = baseProvider.base_url;
+  form.apiBackend = 'chat_completions';
+  expect(hasEndpointChanged(form, baseProvider)).toBe(true);
+  const backendResult = providerFormInput(form, baseProvider, (_key, fallback) => fallback);
+  expect('errors' in backendResult && Boolean(backendResult.errors.apiKey)).toBe(true);
+
+  form.apiKey = 'sk-new-key';
+  const ok = providerFormInput(form, baseProvider, (_key, fallback) => fallback);
+  expect('input' in ok && ok.input.api_key).toBe('sk-new-key');
+});
+
+test('treats image-budget-only rows as configured parameters when ID is cleared', () => {
+  const imageOnlyProvider: LLMProvider = {
+    ...baseProvider,
+    models: [{ id: 'alpha', image_input: { max_images: 3 } }],
+  };
+  const form = providerForm(imageOnlyProvider);
+  form.models[0]!.id = '   ';
+  const result = providerFormInput(form, imageOnlyProvider, (_key, fallback) => fallback);
+  expect('error' in result && result.error).toBe('Model ID is required when model parameters are configured.');
 });

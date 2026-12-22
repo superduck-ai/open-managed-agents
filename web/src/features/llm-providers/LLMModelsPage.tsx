@@ -1,7 +1,7 @@
 import { productIcons } from '@/shared/icons/product-icons';
 import { quickstartModelSetupReturn } from '../../shared/workspaces/model-setup-navigation';
 import { listCreateAgentModels } from '../managed-agents/agents/create-dialog-api';
-import type { APIBackend } from './api';
+import type { DiscoverModels } from './useModelDiscovery';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, Plus } from 'lucide-react';
@@ -29,21 +29,20 @@ import {
   type LLMProvider,
   type LLMProviderInput,
 } from './api';
-import {
-  ALL_PROVIDERS_ID,
-  catalogModels,
-  providerInput,
-  readableError,
-  resolvedProviderSelection,
-  type CatalogModel,
-} from './catalog';
-import { ModelCatalog } from './ModelCatalog';
-import { ProviderDeleteDialog } from './ProviderDeleteDialog';
-import { ProviderFormDialog } from './ProviderFormDialog';
+import { MAX_PROVIDER_MODELS, readableError } from './catalog';
+import { ModelCatalog, type ModelCatalogProps } from './ModelCatalog';
+import { ProviderActionDialog } from './ProviderActionDialog';
+import { ProviderFormDialog, type ProviderEditorTab } from './ProviderFormDialog';
 
 export function LLMModelsPage() {
   const { orgUuid } = useWorkspace();
   return <OrganizationModelsPage key={orgUuid} />;
+}
+
+function upsertProviderCache(current: LLMProvider[] | undefined, saved: LLMProvider): LLMProvider[] | undefined {
+  if (!current) return current;
+  const exists = current.some((item) => item.id === saved.id);
+  return exists ? current.map((item) => (item.id === saved.id ? saved : item)) : [...current, saved];
 }
 
 function OrganizationModelsPage() {
@@ -53,10 +52,18 @@ function OrganizationModelsPage() {
   const { orgUuid, activeWorkspaceId: workspaceId } = useWorkspace();
   const canCreate = Boolean(orgUuid);
   const [editing, setEditing] = useState<LLMProvider | null>(null);
+  const [formInitialTab, setFormInitialTab] = useState<ProviderEditorTab>('connection');
   const [formOpen, setFormOpen] = useState(false);
   const [formError, setFormError] = useState('');
   const refreshAfterSaveRef = useRef(false);
+  const mountedRef = useRef(true);
   const quickstartReturnVersion = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   useEffect(
     () => () => {
       quickstartReturnVersion.current++;
@@ -64,9 +71,8 @@ function OrganizationModelsPage() {
     [workspaceId],
   );
   const [deleting, setDeleting] = useState<LLMProvider | null>(null);
+  const [syncing, setSyncing] = useState<LLMProvider | null>(null);
   const [query, setQuery] = useState('');
-  const [selectedProviderId, setSelectedProviderId] = useState(ALL_PROVIDERS_ID);
-  const [isSyncing, setIsSyncing] = useState(false);
   const organizationKey = useMemo(() => ['console', 'llm-providers', 'organization', orgUuid] as const, [orgUuid]);
 
   const organizationQuery = useQuery({
@@ -91,15 +97,14 @@ function OrganizationModelsPage() {
   const providers = organizationQuery.data ?? [];
   const providersError = organizationQuery.error;
   const catalogAccessDenied = isCatalogAccessDenied(providersError);
-  const activeProviderId = resolvedProviderSelection(providers, selectedProviderId);
-  const catalog = catalogModels(providers);
+  const modelCount = providers.reduce((count, provider) => count + provider.models.length, 0);
 
   const invalidateCatalog = async () => {
     await queryClient.invalidateQueries({ queryKey: organizationKey });
   };
 
-  const discoverModels = useCallback(
-    async (baseUrl: string, apiKey: string, apiBackend: APIBackend, provider?: LLMProvider) => {
+  const discoverModels = useCallback<DiscoverModels>(
+    async ({ baseUrl, apiKey, apiBackend, provider, signal }) => {
       if (!orgUuid) {
         throw new Error(msg('llmModels.noOrganization', 'No organization is available.'));
       }
@@ -107,35 +112,19 @@ function OrganizationModelsPage() {
         throw new Error(
           msg('llmModels.manageDenied', 'Only the creator or an organization administrator can manage this provider.'),
         );
-      if (!apiKey && provider)
-        return (await previewSavedProviderModels(orgUuid, provider, csrfToken)).models.map((model) => model.id);
-      const input = { base_url: baseUrl, api_key: apiKey, api_backend: apiBackend };
-      const preview = await previewOrganizationProviderModels(orgUuid, input, csrfToken);
+      const preview =
+        !apiKey && provider
+          ? await previewSavedProviderModels(orgUuid, provider, signal, csrfToken)
+          : await previewOrganizationProviderModels(
+              orgUuid,
+              { base_url: baseUrl, api_key: apiKey, api_backend: apiBackend },
+              signal,
+              csrfToken,
+            );
       return preview.models.map((model) => model.id);
     },
     [csrfToken, msg, orgUuid],
   );
-
-  const syncLiveModels = async (targets: LLMProvider[]) => {
-    if (!orgUuid) {
-      throw new Error(msg('llmModels.noOrganization', 'No organization is available.'));
-    }
-    if (targets.length === 0) {
-      return;
-    }
-    setIsSyncing(true);
-    try {
-      const results = await Promise.allSettled(
-        targets.map((provider) => syncOrganizationLLMProvider(orgUuid, provider.id, csrfToken)),
-      );
-      const failed = results.find((result) => result.status === 'rejected');
-      if (failed && failed.status === 'rejected') {
-        throw failed.reason;
-      }
-    } finally {
-      setIsSyncing(false);
-    }
-  };
 
   const saveMutation = useMutation({
     mutationFn: async (input: LLMProviderInput) => {
@@ -148,32 +137,41 @@ function OrganizationModelsPage() {
 
   const deleteMutation = useMutation({
     mutationFn: (provider: LLMProvider) => deleteOrganizationLLMProvider(orgUuid ?? '', provider.id, csrfToken),
-    onSuccess: async () => {
-      setDeleting(null);
+    onSuccess: async (_data, provider) => {
+      await queryClient.cancelQueries({ queryKey: organizationKey, exact: true });
+      queryClient.setQueryData<LLMProvider[]>(organizationKey, (current) =>
+        current ? current.filter((item) => item.id !== provider.id) : current,
+      );
+      if (mountedRef.current) setDeleting(null);
       await invalidateCatalog();
     },
   });
 
-  const updateModelsMutation = useMutation({
-    mutationFn: async ({ provider, modelIds }: { provider: LLMProvider; modelIds: string[] }) => {
+  const syncMutation = useMutation({
+    mutationFn: async (provider: LLMProvider) => {
       if (!orgUuid) {
         throw new Error(msg('llmModels.noOrganization', 'No organization is available.'));
       }
-      const input = providerInput(provider, modelIds);
-      return persistOrganizationLLMProvider(orgUuid, provider, input, csrfToken);
+      const beforeIds = new Set(provider.models.map((model) => model.id));
+      const updated = await syncOrganizationLLMProvider(orgUuid, provider.id, csrfToken);
+      const added = updated.models.filter((model) => !beforeIds.has(model.id)).length;
+      return { provider, updated, added, wasFull: beforeIds.size >= MAX_PROVIDER_MODELS };
     },
-    onSuccess: async () => {
-      setQuery('');
+    onSuccess: async ({ provider, updated, added, wasFull }) => {
+      await queryClient.cancelQueries({ queryKey: organizationKey, exact: true });
+      queryClient.setQueryData<LLMProvider[]>(organizationKey, (current) => upsertProviderCache(current, updated));
+      if (mountedRef.current) {
+        setSyncing(null);
+        notifySyncOutcome(provider.id, provider.name, updated.models.length, added, wasFull, msg);
+      }
       await invalidateCatalog();
-    },
-    onError: (error) => {
-      toast.error(readableError(error, msg), { id: 'llm-models-update' });
     },
   });
 
   const closeForm = () => {
     setFormOpen(false);
     setEditing(null);
+    setFormInitialTab('connection');
     setFormError('');
     saveMutation.reset();
     if (refreshAfterSaveRef.current) {
@@ -193,17 +191,20 @@ function OrganizationModelsPage() {
     }
   };
 
-  const openForm = (provider: LLMProvider | null) => {
+  const openForm = (provider: LLMProvider | null, initialTab: ProviderEditorTab = 'connection') => {
     quickstartReturnVersion.current++;
     setEditing(provider);
+    setFormInitialTab(initialTab);
     setFormError('');
     setFormOpen(true);
   };
-  const openCreate = () => openForm(null);
+  const openCreate = () => openForm(null, 'connection');
 
   const submitForm = async (input: LLMProviderInput) => {
     try {
-      await saveMutation.mutateAsync(input);
+      const saved = await saveMutation.mutateAsync(input);
+      await queryClient.cancelQueries({ queryKey: organizationKey, exact: true });
+      queryClient.setQueryData<LLMProvider[]>(organizationKey, (current) => upsertProviderCache(current, saved));
       refreshAfterSaveRef.current = true;
       return true;
     } catch (error) {
@@ -212,28 +213,10 @@ function OrganizationModelsPage() {
     }
   };
 
-  const addModel = (provider: LLMProvider, modelId: string) => {
-    updateModelsMutation.mutate({ provider, modelIds: [...provider.models.map((model) => model.id), modelId] });
-  };
-
-  const refreshCatalog = async () => {
-    const targets = (
-      activeProviderId === ALL_PROVIDERS_ID
-        ? providers
-        : providers.filter((provider) => provider.id === activeProviderId)
-    ).filter((provider) => provider.can_manage);
-    try {
-      await syncLiveModels(targets);
-    } catch (error) {
-      toast.error(readableError(error, msg), { id: 'llm-models-sync' });
-    }
-    await invalidateCatalog();
-  };
-
   return (
     <section className="w-full max-w-none" data-testid="llm-models-page">
       <CatalogHeader
-        modelCount={catalog.length}
+        modelCount={modelCount}
         providerCount={providers.length}
         canCreate={canCreate}
         accessDenied={catalogAccessDenied}
@@ -243,21 +226,22 @@ function OrganizationModelsPage() {
       <CatalogBody
         canCreate={canCreate}
         providers={providers}
-        catalog={catalog}
-        selectedProviderId={activeProviderId}
         query={query}
         isLoading={organizationQuery.isLoading}
         providersError={providersError}
-        isRefreshing={organizationQuery.isFetching || isSyncing}
-        isAddingModel={updateModelsMutation.isPending}
-        onRetry={() => void invalidateCatalog()}
+        isRefreshing={organizationQuery.isFetching}
         onOpenCreate={openCreate}
         onQueryChange={setQuery}
-        onRefresh={() => void refreshCatalog()}
-        onSelectProvider={setSelectedProviderId}
+        onRefresh={() => void invalidateCatalog()}
         onEditProvider={openForm}
-        onDeleteProvider={setDeleting}
-        onAddModel={addModel}
+        onSyncProvider={(provider) => {
+          syncMutation.reset();
+          setSyncing(provider);
+        }}
+        onDeleteProvider={(provider) => {
+          deleteMutation.reset();
+          setDeleting(provider);
+        }}
       />
 
       {formOpen ? (
@@ -267,6 +251,7 @@ function OrganizationModelsPage() {
           presetError={presetsQuery.error ? readableError(presetsQuery.error, msg) : undefined}
           onReloadPresets={() => void presetsQuery.refetch()}
           provider={editing}
+          initialTab={formInitialTab}
           error={formError}
           isPending={saveMutation.isPending}
           onClose={closeForm}
@@ -274,7 +259,19 @@ function OrganizationModelsPage() {
           onDiscoverModels={discoverModels}
         />
       ) : null}
-      <ProviderDeleteDialog
+      <ProviderActionDialog
+        action="sync"
+        provider={syncing}
+        error={syncMutation.isError ? readableError(syncMutation.error, msg) : ''}
+        isPending={syncMutation.isPending}
+        onClose={() => {
+          setSyncing(null);
+          syncMutation.reset();
+        }}
+        onConfirm={(provider) => syncMutation.mutate(provider)}
+      />
+      <ProviderActionDialog
+        action="delete"
         provider={deleting}
         error={deleteMutation.isError ? readableError(deleteMutation.error, msg) : ''}
         isPending={deleteMutation.isPending}
@@ -285,6 +282,50 @@ function OrganizationModelsPage() {
         onConfirm={(provider) => deleteMutation.mutate(provider)}
       />
     </section>
+  );
+}
+
+function notifySyncOutcome(
+  providerId: string,
+  providerName: string,
+  totalModels: number,
+  added: number,
+  wasFull: boolean,
+  msg: ReturnType<typeof useI18n>['msg'],
+) {
+  const id = `llm-models-sync-${providerId}`;
+  if (added === 0 && (wasFull || totalModels >= MAX_PROVIDER_MODELS)) {
+    toast.info(
+      msg('llmModels.syncAlreadyFull', 'Synced {provider}: already at 100-model limit; no models added.', {
+        provider: providerName,
+      }),
+      { id },
+    );
+    return;
+  }
+  if (added === 0) {
+    toast.info(
+      msg('llmModels.syncNoChanges', 'Synced {provider}: no new upstream models.', { provider: providerName }),
+      { id },
+    );
+    return;
+  }
+  if (totalModels >= MAX_PROVIDER_MODELS) {
+    toast.success(
+      msg('llmModels.syncAddedCapped', 'Synced {provider}: added {added} models (reached 100-model limit).', {
+        provider: providerName,
+        added: String(added),
+      }),
+      { id },
+    );
+    return;
+  }
+  toast.success(
+    msg('llmModels.syncAdded', 'Synced {provider}: added {added} models.', {
+      provider: providerName,
+      added: String(added),
+    }),
+    { id },
   );
 }
 
@@ -324,40 +365,15 @@ function CatalogHeader({
 
 function CatalogBody({
   canCreate,
-  providers,
-  catalog,
-  selectedProviderId,
-  query,
   isLoading,
   providersError,
-  isRefreshing,
-  isAddingModel,
-  onRetry,
   onOpenCreate,
-  onQueryChange,
-  onRefresh,
-  onSelectProvider,
-  onEditProvider,
-  onDeleteProvider,
-  onAddModel,
-}: {
+  ...catalog
+}: ModelCatalogProps & {
   canCreate: boolean;
-  providers: LLMProvider[];
-  catalog: CatalogModel[];
-  selectedProviderId: string;
-  query: string;
   isLoading: boolean;
   providersError: unknown;
-  isRefreshing: boolean;
-  isAddingModel: boolean;
-  onRetry: () => void;
   onOpenCreate: () => void;
-  onQueryChange: (query: string) => void;
-  onRefresh: () => void;
-  onSelectProvider: (providerId: string) => void;
-  onEditProvider: (provider: LLMProvider) => void;
-  onDeleteProvider: (provider: LLMProvider) => void;
-  onAddModel: (provider: LLMProvider, modelId: string) => void;
 }) {
   const { msg } = useI18n();
   if (isCatalogAccessDenied(providersError)) {
@@ -377,7 +393,14 @@ function CatalogBody({
         <AlertCircle aria-hidden />
         <AlertDescription>
           <p>{readableError(providersError, msg)}</p>
-          <Button type="button" variant="outline" size="sm" className="mt-2" disabled={isRefreshing} onClick={onRetry}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="mt-2"
+            disabled={catalog.isRefreshing}
+            onClick={catalog.onRefresh}
+          >
             {msg('common.retry', 'Retry')}
           </Button>
         </AlertDescription>
@@ -390,7 +413,7 @@ function CatalogBody({
 
   return (
     <>
-      {providers.length === 0 ? (
+      {catalog.providers.length === 0 ? (
         <Empty className="min-h-[320px] border-0">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -407,20 +430,7 @@ function CatalogBody({
           ) : null}
         </Empty>
       ) : (
-        <ModelCatalog
-          providers={providers}
-          models={catalog}
-          selectedProviderId={selectedProviderId}
-          query={query}
-          isRefreshing={isRefreshing}
-          isAddingModel={isAddingModel}
-          onQueryChange={onQueryChange}
-          onRefresh={onRefresh}
-          onSelectProvider={onSelectProvider}
-          onEditProvider={onEditProvider}
-          onDeleteProvider={onDeleteProvider}
-          onAddModel={onAddModel}
-        />
+        <ModelCatalog {...catalog} />
       )}
     </>
   );
@@ -432,18 +442,11 @@ function isCatalogAccessDenied(error: unknown) {
 
 function CatalogSkeleton() {
   return (
-    <div className="grid gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
-      <div className="space-y-2">
-        <Skeleton className="h-14 w-full rounded-xl" />
-        <Skeleton className="h-14 w-full rounded-xl" />
-      </div>
-      <div className="overflow-hidden rounded-xl ring-[0.5px] ring-border">
-        <div className="border-b-[0.5px] border-border p-3">
-          <Skeleton className="h-8 w-full" />
-        </div>
-        <Skeleton className="h-12 w-full rounded-none" />
-        <Skeleton className="h-12 w-full rounded-none" />
-        <Skeleton className="h-12 w-full rounded-none" />
+    <div className="space-y-4">
+      <Skeleton className="h-9 w-full rounded-lg" />
+      <div className="space-y-2.5">
+        <Skeleton className="h-20 w-full rounded-xl" />
+        <Skeleton className="h-20 w-full rounded-xl" />
       </div>
     </div>
   );

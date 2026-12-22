@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"testing"
 )
@@ -115,5 +116,69 @@ func TestIndependentAgentVersionsReceiveDistinctImmutableDirectories(t *testing.
 	single, err := resolver.ResolveAgentSnapshot(context.Background(), "workspace", duplicate)
 	if err != nil || len(single) != 1 || single[0].Directory != "same" || single[0].ArchiveDirectory != "" {
 		t.Fatal(single, err)
+	}
+}
+
+type manySkillsCatalog struct{}
+
+func (manySkillsCatalog) GetSystemSkillVersion(context.Context, string, string) (db.SystemSkillVersion, error) {
+	return db.SystemSkillVersion{}, db.ErrNotFound
+}
+
+func (manySkillsCatalog) GetLatestSkillVersion(_ context.Context, _, skillID string) (db.SkillVersion, error) {
+	return db.SkillVersion{UUID: skillID + "-uuid", Version: "v1", Directory: skillID}, nil
+}
+
+func (manySkillsCatalog) GetSkillVersion(_ context.Context, _, skillID, version string) (db.SkillVersion, error) {
+	return db.SkillVersion{UUID: skillID + "-uuid", Version: version, Directory: skillID}, nil
+}
+
+func TestSessionSkillLimitDeduplicatesAcrossAgents(t *testing.T) {
+	makeRefs := func(start, count int, version string) []map[string]string {
+		refs := make([]map[string]string, count)
+		for i := range count {
+			refs[i] = map[string]string{
+				"type":     "custom",
+				"skill_id": fmt.Sprintf("skill_%03d", start+i),
+				"version":  version,
+			}
+		}
+		return refs
+	}
+	encodeSnapshot := func(parent, child []map[string]string) json.RawMessage {
+		raw, err := json.Marshal(map[string]any{
+			"skills": parent,
+			"multiagent": map[string]any{
+				"type": "multiagent_20261001",
+				"subagents": map[string]any{
+					"type": "enabled",
+					"predefined_agents": []map[string]any{
+						{"skills": child},
+					},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal snapshot: %v", err)
+		}
+		return raw
+	}
+
+	resolver := &RuntimeResolver{db: manySkillsCatalog{}}
+	atLimit := encodeSnapshot(makeRefs(0, 300, "latest"), makeRefs(200, 300, "v1"))
+	if err := resolver.ValidateAgentSnapshot(context.Background(), "workspace", atLimit); err != nil {
+		t.Fatalf("expected %d unique skills to validate, got %v", MaxSessionSkills, err)
+	}
+	resolved, err := resolver.ResolveAgentSnapshot(context.Background(), "workspace", atLimit)
+	if err != nil || len(resolved) != MaxSessionSkills {
+		t.Fatalf("expected %d unique resolved skills, got %d (%v)", MaxSessionSkills, len(resolved), err)
+	}
+
+	overLimit := encodeSnapshot(makeRefs(0, 300, "v1"), makeRefs(299, 202, "v1"))
+	if err := resolver.ValidateAgentSnapshot(context.Background(), "workspace", overLimit); !errors.Is(err, ErrInvalidSkillReference) {
+		t.Fatalf("expected ErrInvalidSkillReference for %d unique skills on validate, got %v", MaxSessionSkills+1, err)
+	}
+	if _, err := resolver.ResolveAgentSnapshot(context.Background(), "workspace", overLimit); !errors.Is(err, ErrInvalidSkillReference) {
+		t.Fatalf("expected ErrInvalidSkillReference for %d unique skills on resolve, got %v", MaxSessionSkills+1, err)
 	}
 }

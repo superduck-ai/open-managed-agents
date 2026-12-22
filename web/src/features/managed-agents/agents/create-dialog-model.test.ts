@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { createAgentConfigText, parseCreateAgentConfigText } from '../agentConfig';
 import { type AgentApiResponse, type CreateAgentInput } from '../types';
 import {
+  MAX_AGENT_SKILLS,
   addBuiltInToolset,
   addMcpServer,
   createAgentDraftSchema,
@@ -731,4 +732,17 @@ test('only the reserved package metadata value accepts more than 512 UTF-8 bytes
   expect(parse({ [key]: 'a'.repeat(513) })).toBe(true);
   expect(parse({ [key]: 'é'.repeat(1 << 19) })).toBe(true);
   expect(parse({ ordinary: 'a'.repeat(512) })).toBe(true);
+});
+
+test('accepts up to 500 skills and rejects 501', () => {
+  const makeSkills = (count: number) =>
+    Array.from({ length: count }, (_, index) => ({
+      type: 'custom' as const,
+      skill_id: `skill_${index}`,
+      version: 'latest',
+    }));
+  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(MAX_AGENT_SKILLS) }).success).toBe(true);
+  expect(createAgentDraftSchema.safeParse({ ...baseDraft, skills: makeSkills(MAX_AGENT_SKILLS + 1) }).success).toBe(
+    false,
+  );
 });

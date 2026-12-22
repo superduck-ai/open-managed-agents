@@ -11,6 +11,8 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
+const MaxSessionSkills = 500
+
 type runtimeSkillCatalog interface {
 	GetSystemSkillVersion(context.Context, string, string) (db.SystemSkillVersion, error)
 	GetLatestSkillVersion(context.Context, string, string) (db.SkillVersion, error)
@@ -72,35 +74,9 @@ func (r *RuntimeResolver) ResolveAgentSnapshot(ctx context.Context, workspaceUUI
 		return nil, nil
 	}
 
-	resolved := make([]RuntimeSkill, 0, len(refs))
-	seenRefs := map[string]struct{}{}
-	seenResolved := map[string]int{}
-	refIndices := map[string]int{}
-	for _, ref := range refs {
-		ref.Type = strings.TrimSpace(ref.Type)
-		ref.SkillID = strings.TrimSpace(ref.SkillID)
-		ref.Version = firstNonEmpty(ref.Version, "latest")
-		refKey := ref.Type + "\x00" + ref.SkillID + "\x00" + ref.Version
-		if _, ok := seenRefs[refKey]; ok {
-			continue
-		}
-		seenRefs[refKey] = struct{}{}
-
-		skill, err := r.resolveRef(ctx, workspaceUUID, ref)
-		if err != nil {
-			return nil, err
-		}
-		resolvedKey := skill.Source + "\x00" + skill.SkillID + "\x00" + skill.Version
-		if index, ok := seenResolved[resolvedKey]; ok {
-			refIndices[refKey] = index
-			if ref.Version == "latest" {
-				resolved[index].RequestedVersion = "latest"
-			}
-			continue
-		}
-		refIndices[refKey] = len(resolved)
-		seenResolved[resolvedKey] = len(resolved)
-		resolved = append(resolved, skill)
+	resolved, refIndices, err := r.resolveUniqueRefs(ctx, workspaceUUID, refs)
+	if err != nil {
+		return nil, err
 	}
 	if err := validateRuntimeSkillScopes(snapshot, resolved, refIndices); err != nil {
 		return nil, err
@@ -261,13 +237,48 @@ func (r *RuntimeResolver) ValidateAgentSnapshot(ctx context.Context, workspaceUU
 	if err != nil {
 		return err
 	}
-	for _, ref := range refs {
-		ref.Version = firstNonEmpty(ref.Version, "latest")
-		if _, err := r.resolveRef(ctx, workspaceUUID, ref); err != nil {
-			return err
-		}
+	if len(refs) == 0 {
+		return nil
 	}
-	return nil
+	_, _, err = r.resolveUniqueRefs(ctx, workspaceUUID, refs)
+	return err
+}
+
+func (r *RuntimeResolver) resolveUniqueRefs(ctx context.Context, workspaceUUID string, refs []runtimeSkillRef) ([]RuntimeSkill, map[string]int, error) {
+	resolved := make([]RuntimeSkill, 0, min(len(refs), MaxSessionSkills))
+	seenRefs := map[string]struct{}{}
+	seenResolved := map[string]int{}
+	refIndices := map[string]int{}
+	for _, ref := range refs {
+		ref.Type = strings.TrimSpace(ref.Type)
+		ref.SkillID = strings.TrimSpace(ref.SkillID)
+		ref.Version = firstNonEmpty(ref.Version, "latest")
+		refKey := ref.Type + "\x00" + ref.SkillID + "\x00" + ref.Version
+		if _, ok := seenRefs[refKey]; ok {
+			continue
+		}
+		seenRefs[refKey] = struct{}{}
+
+		skill, err := r.resolveRef(ctx, workspaceUUID, ref)
+		if err != nil {
+			return nil, nil, err
+		}
+		resolvedKey := skill.Source + "\x00" + skill.SkillID + "\x00" + skill.Version
+		if index, ok := seenResolved[resolvedKey]; ok {
+			refIndices[refKey] = index
+			if ref.Version == "latest" {
+				resolved[index].RequestedVersion = "latest"
+			}
+			continue
+		}
+		if len(resolved) >= MaxSessionSkills {
+			return nil, nil, fmt.Errorf("%w: session may contain at most %d unique skills", ErrInvalidSkillReference, MaxSessionSkills)
+		}
+		refIndices[refKey] = len(resolved)
+		seenResolved[resolvedKey] = len(resolved)
+		resolved = append(resolved, skill)
+	}
+	return resolved, refIndices, nil
 }
 
 func validateRuntimeSkillScopes(snapshot json.RawMessage, resolved []RuntimeSkill, indices map[string]int) error {

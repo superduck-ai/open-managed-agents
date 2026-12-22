@@ -26,7 +26,13 @@ import { Textarea } from '../../../shared/ui/textarea';
 import { type CreateAgentInput } from '../types';
 import { listMcpTunnels, probeMcpTunnel } from '../../mcp-tunnels/api';
 import { listCreateAgentSkills, loadMcpDirectoryServers } from './create-dialog-api';
-import { type AgentModelOption, selectedSkillReferences, toggleSkill, updateDraftModelID } from './create-dialog-model';
+import {
+  MAX_AGENT_SKILLS,
+  type AgentModelOption,
+  selectedSkillReferences,
+  toggleSkill,
+  updateDraftModelID,
+} from './create-dialog-model';
 import {
   agentEffortLevel,
   agentModelEffort,
@@ -107,7 +113,8 @@ export function AgentConfigRenderedEditor({
     id: skill.id,
     label: skill.displayTitle,
     description: `${skillSourceLabel(skill.source, msg) ?? skill.source}  ${skill.id}`,
-    disabled: selectedSkills.length >= 20 && !selectedSkills.some((reference) => reference.skill_id === skill.id),
+    disabled:
+      selectedSkills.length >= MAX_AGENT_SKILLS && !selectedSkills.some((reference) => reference.skill_id === skill.id),
   }));
   const mcpServers = [
     ...(tunnelsQuery.data ?? []).map((tunnel) => ({

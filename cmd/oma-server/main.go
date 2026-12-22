@@ -106,7 +106,6 @@ func run(bootstrap *slog.Logger) (err error) {
 	if err != nil {
 		return fmt.Errorf("load model capabilities: %w", err)
 	}
-	defer modelCapabilities.Start(ctx)()
 
 	database, err := db.Open(ctx, cfg, logger.With("component", "database"))
 	if err != nil {
@@ -119,6 +118,8 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	prices, stopPrices := startPricing(ctx, cfg, logger)
 	defer stopPrices()
+	modelCapabilities.UseOpenRouter(prices)
+	defer modelCapabilities.Start(ctx)()
 	redisClient, err := redisclient.Open(ctx, cfg.Redis.URL)
 	if err != nil {
 		return fmt.Errorf("open redis client: %w", err)

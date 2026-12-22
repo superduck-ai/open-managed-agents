@@ -1,12 +1,13 @@
 import { expect, test } from 'bun:test';
 import {
   hasEndpointChanged,
+  planModelDiscovery,
   providerBaseURL,
   providerForm,
   providerFormInput,
   providerRequestURL,
 } from './provider-form';
-import type { LLMProvider } from './api';
+import type { LLMModel, LLMProvider } from './api';
 
 const baseProvider: LLMProvider = {
   api_backend: 'messages',
@@ -83,6 +84,28 @@ test('requires a new API key when editing endpoint URL or API backend', () => {
   form.apiKey = 'sk-new-key';
   const ok = providerFormInput(form, baseProvider, (_key, fallback) => fallback);
   expect('input' in ok && ok.input.api_key).toBe('sk-new-key');
+});
+
+test('fills a missing capacity only when the combined pair fits', () => {
+  const provider: LLMProvider = {
+    ...baseProvider,
+    models: [{ id: 'a', context_window: 100000 }, { id: 'b', max_output_tokens: 150000 }, { id: 'c' }],
+  };
+  const form = providerForm(provider);
+  const candidates: LLMModel[] = [
+    { id: 'a', context_window: 200000, max_output_tokens: 150000 },
+    { id: 'b', context_window: 100000, max_output_tokens: 150000 },
+    { id: 'c', context_window: 100000, max_output_tokens: 150000 },
+  ];
+  const plan = planModelDiscovery(form.models, candidates);
+  expect(plan.fillCount).toBe(1);
+  expect(
+    plan.accept([]).map(({ id, contextWindow, maxOutputTokens }) => ({ id, contextWindow, maxOutputTokens })),
+  ).toEqual([
+    { id: 'a', contextWindow: '100000', maxOutputTokens: '' },
+    { id: 'b', contextWindow: '', maxOutputTokens: '150000' },
+    { id: 'c', contextWindow: '100000', maxOutputTokens: '150000' },
+  ]);
 });
 
 test('treats image-budget-only rows as configured parameters when ID is cleared', () => {

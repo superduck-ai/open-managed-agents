@@ -453,11 +453,11 @@ The per-request callback is `refreshSessionContext`, shared by root and child re
 
 Each root session registers a DSH adapter under the internal provider route `oma:<session_id>`. Its model-info callback reads that session's assignment by the exact requested model ID, returning the selected catalog entry's context window, output limit and input modalities. Children use the same session-owned provider route and select their own model entry. This keeps identical model names in different tenants from sharing limits through the process-wide DSH adapter registry. The registration belongs to the root's plugin scope and is released with that scope. The model token, HTTP backend and upstream model string continue to use the existing OMA proxy route.
 
-Ordinary agent request configuration binds the session-owned provider and replaces any logged previous-model output budget with the currently selected model's `max_output_tokens`, or the shared default when omitted. CCR records the root's choice through `agent.model.select({ provider, model })` before step preparation. The native `model/selection` event persists that choice, and opening a restored runtime reapplies worker metadata before another step starts. Children use their own configured model without inheriting the root's selection. Thus set_model, configuration refresh and session restoration do not reuse a previous model's cap. Adapter metadata and the actual Messages/Chat Completions request use the same source. Auxiliary compaction requests bypass this hook and receive their output ceiling from the OMA route before SDK serialization. The generic AI SDK adapter still supports caller-specified request caps, with an optional route ceiling taking precedence when supplied.
+Ordinary agent request configuration binds the session-owned provider and replaces any logged previous-model output budget with the automatic budget fitted to the selected model's context window. CCR records the root's choice through `agent.model.select({ provider, model })` before step preparation. The native `model/selection` event persists that choice, and opening a restored runtime reapplies worker metadata before another step starts. Children use their own configured model without inheriting the root's selection. Thus set_model, configuration refresh and session restoration do not reuse a previous model's cap. Adapter metadata and the actual Messages/Chat Completions request use the same source. Auxiliary compaction requests bypass this hook and receive their output ceiling from the OMA route before SDK serialization. The generic AI SDK adapter still supports caller-specified request caps, with an optional route ceiling taking precedence when supplied.
 
 `SessionRuntime` owns the single final `configureModel` call for each ordinary request. DSH fixes the selected provider and model when step preparation begins. Within `agent/request`, the order is session-context refresh, journal flush, protocol `beforeRequest`, native request-config resolution, then `configureModel` to bind the selected model's budget. This hook does not override the prepared route. CCR owns root selection and restoration; it does not bind the budget again. Children use the same runtime budget-binding path with their own selection. Regression tests count one binding per model request across root calls, children, model switching and restoration, and verify invalid refreshes leave the previous context unchanged without sending a model request.
 
-Model-specific `context_window` and `max_output_tokens` take precedence, whether saved on the provider entry or supplied by the capabilities catalog. When a capacity is still omitted, Brain follows main's shared defaults of 262144 context tokens and 32768 output tokens, without model-limit environment variables. Removing a configured limit replaces any stale ordinary-request budget with the shared default. The adapter metadata, runtime request budget and both API routes read the same unified catalog. Native step preparation captures the next model choice before prompt assembly. Model-switch pressure checks require target-model context capacity and compact history when necessary before the request proceeds; a failed check preserves the previous request header. Bounded overflow recovery remains available for a request rejected by the upstream context limit.
+Model-specific `context_window` and `max_output_tokens` take precedence, whether saved on the provider entry or supplied by the capabilities catalog. When a capacity is still omitted, Brain uses 262144 context tokens and 32768 output tokens as inputs to the native compaction check. Removing a configured limit recomputes the automatic budget for the remaining configuration. The adapter metadata, runtime request budget and both API routes read the same unified catalog. Native step preparation captures the next model choice before prompt assembly. Model-switch pressure checks require target-model context capacity and compact history when necessary before the request proceeds; a failed check preserves the previous request header. Bounded overflow recovery remains available for a request rejected by the upstream context limit.
 
 ```mermaid
 flowchart LR
@@ -541,8 +541,8 @@ OMA 侧只提供配置，由 `plugin.ts` 以 `providers: ["oma"]` 加载插件�
 - `model-provider.ts`：按会话取得 assignment 与实际模型的 backend，每次请求用当前 model token
   创建 provider，Messages 使用 `authToken`（Bearer），Chat 使用 `apiKey`（Bearer）。自定义 fetch
   只允许向对应 Go 代理路径发送 POST，删除 `x-api-key`，为子 Agent 设置
-  `X-Claude-Code-Agent-Id`，禁止重定向，流空闲超时 300 秒。两种协议的普通请求均按调用方显式 `maxTokens`、模型
-  `max_output_tokens`、32768 的顺序选择输出上限。Messages 关闭 SDK 默认的
+  `X-Claude-Code-Agent-Id`，禁止重定向，流空闲超时 300 秒。两种协议的普通请求使用当前模型的[自动输出预算](#默认输出预算)。
+  直接调用适配器且指定 `maxTokens` 时优先使用该值。Messages 关闭 SDK 默认的
   `eager_input_streaming`；Chat 把 `max_tokens` 改名为 `max_completion_tokens`，未配置时也发送默认上限。
 - `chat-reasoning.ts`：Chat 响应进入 AI SDK 前按与 Go 相同的规则规范化 reasoning 字段，
   只保留 `reasoning_content`，弥补 SDK 只识别 `reasoning_content ?? reasoning` 的差异。
@@ -575,9 +575,17 @@ HTTP 与流内错误、取消、工具分片、大参数线性耗时、用量尾
 
 ### 默认输出预算
 
-Messages 和 Chat Completions 的默认输出预算均为 32768 token，与通用 DeepSeek Harness 默认值一致，不按具体模型名称猜测。模型配置的 `max_output_tokens` 覆盖默认值，普通调用方显式 `maxTokens` 优先级最高。`purpose=compaction` 的摘要请求额外受当前模型输出上限约束，实际预算为显式请求值与模型上限的较小值，模型未配置上限时使用 32768。Chat 请求始终携带选定的 `max_completion_tokens` 上限。推理内容与最终正文共享输出预算；预算只声明单次请求上限，不扩大上游能力，也不能将截断结果视为成功。
+Messages 和 Chat Completions 使用同一套自动预算。Brain 取模型的 `max_output_tokens`（缺省 32768）作为候选上限，按当前上下文窗口（缺省 262144）调用原生压缩校验。候选值过大时，选择能通过校验的最大正整数。若连 1 token 都无法通过，则保留候选值并沿用原生告警。模型目录中的声明值保持不变。
 
-升级影响：未配置逐模型上限时，Messages 的默认输出上限由 943718 降为 32768，Chat Completions 由省略上限改为默认发送 32768。需要保留更大输出预算的模型应显式配置 `max_output_tokens`。
+| 上下文窗口 | 声明输出上限 | 普通请求自动预算 | 元数据 `defaultMaxTokens` |
+| --- | --- | --- | --- |
+| 缺省 | 缺省 | 32768 | 省略 |
+| 100000 | 缺省 | 21980 | 21980 |
+| 200000 | 199999 | 121980 | 121980 |
+
+配置了输出上限或自动预算发生下调时，`defaultMaxTokens` 报告有效的自动预算。会话每轮按当前模型重新绑定预算。直接调用适配器时，普通请求显式传入的 `maxTokens` 优先。Chat 通过 `max_completion_tokens` 发送选定的上限，推理和正文共享预算。
+
+`purpose=compaction` 的摘要请求使用独立上限，取请求预算和模型声明上限（缺省 32768）的较小值。上表最后一行中，摘要请求 65536 token 时仍可使用 65536。
 
 ## 懒加载沙箱的 Provider 过期恢复
 

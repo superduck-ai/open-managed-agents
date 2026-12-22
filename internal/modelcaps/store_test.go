@@ -187,3 +187,25 @@ func assertContextWindow(t *testing.T, store *Store, modelID string, want int) {
 		t.Fatalf("%s context window = %#v, %v; want %d", modelID, capabilities.ContextWindow, ok, want)
 	}
 }
+
+func TestCapacityDemandAfterManualDefaults(t *testing.T) {
+	window := Capabilities{ContextWindow: new(200000)}
+	both := Capabilities{ContextWindow: new(200000), MaxOutputTokens: new(32000)}
+	for _, tc := range []struct {
+		missing Missing
+		manual  Capabilities
+		want    bool
+	}{
+		{Missing{}, Capabilities{}, false},
+		{Missing{Inputs: true}, Capabilities{}, false},
+		{Missing{Window: true}, window, false},
+		{Missing{Output: true}, window, true},
+		{Missing{Window: true, Output: true}, window, true},
+		{Missing{Window: true, Output: true, Inputs: true}, both, false},
+		{Missing{Window: true}, Capabilities{}, true},
+	} {
+		if tc.missing.needsCapacity(tc.manual) != tc.want {
+			t.Errorf("missing %+v, manual %+v, want %t", tc.missing, tc.manual, tc.want)
+		}
+	}
+}

@@ -10,17 +10,12 @@ import { modelCapabilityIndex } from './model-capabilities';
 import { ModelDiscoveryDialog } from './ModelDiscoveryDialog';
 import { ProviderAdvancedSettings } from './ProviderAdvancedSettings';
 import { ProviderAPIKeyField, ProviderConnectionFields } from './ProviderConnectionFields';
-import {
-  ProviderModelsEditor,
-  newModelDraft,
-  type ForcedModelExpand,
-  type ProviderModelDraft,
-} from './ProviderModelsEditor';
+import { ProviderModelsEditor, withoutDiscoveredCapabilities, type ForcedModelExpand } from './ProviderModelsEditor';
 import { ProviderPresetPicker } from './ProviderPresetPicker';
 import {
   formSnapshot,
   hasEndpointChanged,
-  isRetainedModelDraft,
+  planModelDiscovery,
   providerBaseURL,
   providerForm,
   providerFormInput,
@@ -64,8 +59,7 @@ function discoveryValidationErrors(
   return null;
 }
 
-function normalizedTargetChanged(previous: ProviderForm, next: ProviderForm, hasExistingProvider: boolean): boolean {
-  if (!hasExistingProvider) return false;
+function normalizedTargetChanged(previous: ProviderForm, next: ProviderForm): boolean {
   return providerBaseURL(previous.baseUrl) !== providerBaseURL(next.baseUrl) || previous.apiBackend !== next.apiBackend;
 }
 
@@ -162,7 +156,7 @@ export function ProviderFormDialog({
       return;
     }
     void discover({
-      baseUrl: providerBaseURL(form.baseUrl),
+      baseUrl: form.baseUrl.trim(),
       apiKey: form.apiKey.trim(),
       apiBackend: form.apiBackend,
       provider,
@@ -203,7 +197,8 @@ export function ProviderFormDialog({
 
   const updateConnectionForm = (update: SetStateAction<ProviderForm>) => {
     const rawNext = typeof update === 'function' ? update(form) : update;
-    const endpointChanged = normalizedTargetChanged(form, rawNext, Boolean(provider));
+    const targetChanged = normalizedTargetChanged(form, rawNext);
+    const endpointChanged = provider && targetChanged;
     const next = endpointChanged ? { ...rawNext, apiKey: '' } : rawNext;
     setFieldErrors((current) => {
       const remaining = { ...current };
@@ -214,7 +209,8 @@ export function ProviderFormDialog({
       return remaining;
     });
     if (candidates || discovering) cancelDiscovery();
-    setForm(next);
+    const changed = targetChanged || next.apiKey.trim() !== form.apiKey.trim();
+    setForm(changed ? { ...next, models: next.models.map(withoutDiscoveredCapabilities) } : next);
   };
 
   const clearApiKeyError = () => {
@@ -265,18 +261,20 @@ export function ProviderFormDialog({
     setOpen(nextOpen);
   };
 
+  const selection = candidates && planModelDiscovery(form.models, candidates);
   const modelsEditor = (
     <fieldset disabled={discovering} className="min-w-0">
       <ProviderModelsEditor
         selection={
-          candidates ? (
+          selection ? (
             <ModelDiscoveryDialog
-              models={candidates}
+              models={selection.ids}
+              fillCount={selection.fillCount}
               existingIds={existingModelIds}
               remainingQuota={remainingQuota}
               onClose={closeSelection}
               onAccept={(ids) => {
-                setForm((current) => ({ ...current, models: mergeModels(current.models, ids) }));
+                setForm((current) => ({ ...current, models: selection.accept(ids) }));
                 closeSelection();
               }}
             />
@@ -485,17 +483,6 @@ function ProviderFormSections({
       </TabsContent>
     </>
   );
-}
-
-function mergeModels(existing: ProviderModelDraft[], discovered: string[]) {
-  const retained = existing.filter(isRetainedModelDraft);
-  const known = new Set(retained.map((model) => model.id.trim()).filter(Boolean));
-  const quota = remainingModelQuota(retained);
-  const additions = discovered
-    .filter((id) => !known.has(id))
-    .slice(0, quota)
-    .map((id) => newModelDraft(id));
-  return [...retained, ...additions];
 }
 
 function ProviderCreationFields({

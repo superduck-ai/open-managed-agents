@@ -16,7 +16,7 @@ import { defaultWorkspace } from '../../shared/workspaces/api';
 import { WorkspaceContext, type WorkspaceContextValue } from '../../shared/workspaces/context';
 import { resetTestDom } from '../../test/setup';
 import { LLMModelsPage } from './LLMModelsPage';
-import type { LLMProvider } from './api';
+import type { LLMModel, LLMProvider } from './api';
 
 const testingLibrary = await import('@testing-library/react');
 const { act, cleanup, fireEvent, render, screen, waitFor, within } = testingLibrary;
@@ -543,6 +543,39 @@ describe('LLM models page', () => {
     expect(api.requests.filter((request) => request.method === 'PUT')).toHaveLength(writes);
   });
 
+  test('fills only missing capabilities when selecting saved models again', async () => {
+    resetTestDom('https://oma.duck.ai/settings/llm');
+    const provider = organizationProvider();
+    provider.models = [
+      { id: 'a', name: 'Custom', context_window: 100000, input_modalities: ['text'] },
+      { id: 'b' },
+      { id: 'c' },
+    ];
+    const previewModels: LLMModel[] = ['a', 'b', 'c'].map((id) => ({
+      id,
+      context_window: 200000,
+      max_output_tokens: 32768,
+      input_modalities: ['text', 'image'],
+    }));
+    const api = mockProvidersApi([], { organizationProvider: provider, previewModels });
+    renderPage('en', 'admin');
+    fireEvent.click(await screen.findByRole('button', { name: /^Edit / }));
+    const editor = within(screen.getByRole('dialog'));
+    fireEvent.click(editor.getByRole('tab', { name: /Models/ }));
+    fireEvent.click(editor.getByRole('button', { name: 'Model parameters 2' }));
+    fireEvent.change(editor.getByLabelText('Maximum output tokens 2'), { target: { value: '4096' } });
+    fireEvent.click(editor.getByRole('button', { name: 'Get available models' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Fill missing parameters' }));
+    expect(editor.getByLabelText('Context window 2')).toHaveProperty('value', '200000');
+    fireEvent.click(editor.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(api.requests.findLast((request) => request.method === 'PUT')?.body?.models).toEqual([
+      { ...provider.models[0], max_output_tokens: 32768 },
+      { ...previewModels[1], max_output_tokens: 4096 },
+      previewModels[2],
+    ]);
+  });
+
   test('fetches available models using saved credentials and requires a new key when endpoint changes', async () => {
     resetTestDom('https://oma.duck.ai/settings/llm');
     const provider = organizationProvider();
@@ -850,7 +883,14 @@ describe('LLM models page', () => {
   ] as const) {
     test(`creates and edits a ${label} provider and discovers using its backend`, async () => {
       resetTestDom('https://oma.duck.ai/settings/llm');
-      const api = mockProvidersApi(['chat-model']);
+      const discovered: LLMModel = {
+        id: 'chat-model',
+        context_window: 200000,
+        max_output_tokens: 32768,
+        input_modalities: ['text', 'image'],
+      };
+      const api = mockProvidersApi(['chat-model'], { previewModels: [discovered] });
+      const baseUrl = `https://chat.example.com/tenant/v1/v1/${path}`;
       renderPage();
       await screen.findByText('No providers yet');
       fireEvent.click(screen.getByRole('button', { name: 'Add provider' }));
@@ -863,7 +903,7 @@ describe('LLM models page', () => {
       fireEvent.change(within(dialog).getByLabelText('Provider ID'), { target: { value: 'chat-gateway' } });
       fireEvent.change(within(dialog).getByLabelText('Display name'), { target: { value: 'Chat Gateway' } });
       fireEvent.change(within(dialog).getByLabelText('Base URL'), {
-        target: { value: `https://chat.example.com/v1/${path}` },
+        target: { value: baseUrl },
       });
       expect(within(dialog).getByText(`https://chat.example.com/v1/${path}`)).toBeTruthy();
       fireEvent.change(within(dialog).getByLabelText('API key'), { target: { value: 'chat-key' } });
@@ -871,17 +911,25 @@ describe('LLM models page', () => {
       fireEvent.click(within(dialog).getByRole('button', { name: 'Get available models' }));
       fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
       expect(await within(dialog).findByText('chat-model')).toBeTruthy();
-      expect(api.requests.find((request) => request.url.endsWith('/preview_models'))?.body?.api_backend).toBe(backend);
+      expect(api.requests.find((request) => request.url.endsWith('/preview_models'))?.body).toMatchObject({
+        api_backend: backend,
+        base_url: baseUrl,
+      });
       fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
       await screen.findByRole('button', { name: 'Chat Gateway models' });
       expect(
-        api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body
-          ?.api_backend,
-      ).toBe(backend);
+        api.requests.find((request) => request.method === 'POST' && request.url.endsWith('/llm_providers'))?.body,
+      ).toMatchObject({ api_backend: backend, base_url: baseUrl, models: [discovered] });
       fireEvent.click(await screen.findByRole('button', { name: /^Edit / }));
       const editDialog = screen.getByRole('dialog');
       expect(within(editDialog).getByRole('combobox', { name: 'API backend' }).textContent).toContain(label);
-      fireEvent.click(within(editDialog).getByRole('button', { name: 'Save' }));
+      const editor = within(editDialog);
+      fireEvent.click(editor.getByRole('tab', { name: /Models/ }));
+      fireEvent.click(editor.getByRole('button', { name: 'Model parameters 1' }));
+      expect(editor.getByLabelText('Context window 1')).toHaveProperty('value', '200000');
+      expect(editor.getByLabelText('Maximum output tokens 1')).toHaveProperty('value', '32768');
+      expect(editor.getByRole('checkbox', { name: 'Image' }).getAttribute('aria-checked')).toBe('true');
+      fireEvent.click(editor.getByRole('button', { name: 'Save' }));
       await waitFor(() =>
         expect(api.requests.find((request) => request.method === 'PUT')?.body?.api_backend).toBe(backend),
       );
@@ -1340,6 +1388,7 @@ function mockProvidersApi(
     initialProviders?: LLMProvider[];
     organizationProvider?: LLMProvider;
     organizationProviders?: LLMProvider[];
+    previewModels?: LLMModel[];
     previewStatus?: number;
     previewCode?: string;
     previewMessage?: string;
@@ -1380,7 +1429,7 @@ function mockProvidersApi(
       if (options.previewStatus && options.previewStatus >= 400) {
         return jsonResponse(providerError(options.previewCode, options.previewMessage), options.previewStatus);
       }
-      return jsonResponse({ models: liveModelIds.map((id) => ({ id })) });
+      return jsonResponse({ models: options.previewModels ?? liveModelIds.map((id) => ({ id })) });
     }
     if (url.includes('/models/sync') && method === 'POST') {
       const providerID = url.match(/\/llm_providers\/([^/?]+)\/models\/sync$/)?.[1];

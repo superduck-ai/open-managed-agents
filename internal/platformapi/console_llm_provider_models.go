@@ -7,8 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
+	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 
 	"github.com/go-chi/chi/v5"
@@ -25,25 +27,22 @@ type previewLLMProviderModelsResponse struct {
 	ModelIDs []string     `json:"model_ids"`
 }
 
-func previewConsoleLLMProviderModels(database *db.DB, client *http.Client) http.HandlerFunc {
+type providerModelDiscovery struct {
+	client       *http.Client
+	capabilities *modelcaps.Store
+	settings     config.OptionalLLMProvidersConfig
+}
+
+func (discovery providerModelDiscovery) preview(database *db.DB) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if _, _, ok := llmProviderScope(w, r, database); !ok {
 			return
 		}
-		previewProviderModels(w, r, client)
+		discovery.previewProviderModels(w, r)
 	}
 }
 
-func previewConsoleOrganizationLLMProviderModels(database *db.DB, client *http.Client) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if _, _, ok := llmProviderScope(w, r, database); !ok {
-			return
-		}
-		previewProviderModels(w, r, client)
-	}
-}
-
-func previewProviderModels(w http.ResponseWriter, r *http.Request, client *http.Client) {
+func (discovery providerModelDiscovery) previewProviderModels(w http.ResponseWriter, r *http.Request) {
 	body, err := readRequiredJSON[previewLLMProviderModelsRequest](r, true)
 	if err != nil {
 		writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeConfigurationInvalid, "request body must match LLM provider configuration")
@@ -58,28 +57,23 @@ func previewProviderModels(w http.ResponseWriter, r *http.Request, client *http.
 		writeLLMProviderError(w, http.StatusBadRequest, llmProviderCodeAPIKeyRequired, "api_key is required")
 		return
 	}
-	baseURL, err := llmproviders.ValidateBaseURL(body.BaseURL)
-	if err != nil {
-		code := llmProviderCodeBaseURLInvalid
-		if errors.Is(err, llmproviders.ErrUnsafeBaseURL) {
-			code = llmProviderCodeBaseURLUnsafe
-		}
-		writeLLMProviderError(w, http.StatusBadRequest, code, err.Error())
+	models, err := llmproviders.ListUpstreamModels(r.Context(), discovery.client, llmproviders.Upstream{
+		APIBackend: llmProviderBackend(body.APIBackend, llmproviders.Messages),
+		BaseURL:    body.BaseURL,
+		APIKey:     apiKey,
+	}, discovery.settings)
+	if errors.Is(err, llmproviders.ErrInvalidBaseURL) || errors.Is(err, llmproviders.ErrUnsafeBaseURL) {
+		writeLLMProviderBaseURLError(w, err)
 		return
 	}
-	modelIDs, err := llmproviders.ListUpstreamModels(r.Context(), client, llmproviders.Upstream{
-		APIBackend: llmProviderBackend(body.APIBackend, llmproviders.Messages),
-		BaseURL:    baseURL,
-		APIKey:     apiKey,
-	})
 	if err != nil {
 		writeLLMProviderError(w, http.StatusBadGateway, llmProviderCodeUpstreamUnavailable, "failed to list models from provider")
 		return
 	}
-	writeJSON(w, http.StatusOK, formatPreviewModels(llmproviders.MergeModelIDs(nil, modelIDs, maxLLMProviderModels)))
+	discovery.writePreview(w, models, nil)
 }
 
-func syncConsoleLLMProviderModels(database *db.DB, secretService *secrets.Service, client *http.Client, persist bool) http.HandlerFunc {
+func (discovery providerModelDiscovery) sync(database *db.DB, secretService *secrets.Service, persist bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		orgUUID, actor, ok := llmProviderScope(w, r, database)
 		if !ok {
@@ -98,11 +92,11 @@ func syncConsoleLLMProviderModels(database *db.DB, secretService *secrets.Servic
 			internalError(w, "failed to load LLM provider")
 			return
 		}
-		syncProviderFromUpstream(w, r, database, secretService, client, provider, actor, persist)
+		discovery.syncProviderFromUpstream(w, r, database, secretService, provider, actor, persist)
 	}
 }
 
-func syncProviderFromUpstream(w http.ResponseWriter, r *http.Request, database *db.DB, secretService *secrets.Service, client *http.Client, provider db.LLMProvider, actor consoleLLMProviderActor, persist bool) {
+func (discovery providerModelDiscovery) syncProviderFromUpstream(w http.ResponseWriter, r *http.Request, database *db.DB, secretService *secrets.Service, provider db.LLMProvider, actor consoleLLMProviderActor, persist bool) {
 	if !authorizeLLMProviderManagement(w, actor, provider) {
 		return
 	}
@@ -116,25 +110,23 @@ func syncProviderFromUpstream(w http.ResponseWriter, r *http.Request, database *
 		return
 	}
 	defer clear(plaintext)
-	liveIDs, err := llmproviders.ListUpstreamModels(r.Context(), client, llmproviders.Upstream{
+	liveModels, err := llmproviders.ListUpstreamModels(r.Context(), discovery.client, llmproviders.Upstream{
 		APIBackend: provider.APIBackend,
 		BaseURL:    provider.BaseURL,
 		APIKey:     string(plaintext),
-	})
+	}, discovery.settings)
 	if err != nil {
 		writeLLMProviderError(w, http.StatusBadGateway, llmProviderCodeUpstreamUnavailable, "failed to list models from provider")
 		return
 	}
 	if !persist {
-		writeJSON(w, http.StatusOK, formatPreviewModels(llmproviders.MergeModelIDs(nil, liveIDs, maxLLMProviderModels)))
+		discovery.writePreview(w, liveModels, provider.Models)
 		return
 	}
-	modelIDs := llmproviders.MergeModelIDs(provider.Models.IDs(), liveIDs, maxLLMProviderModels)
-	if slices.Equal(provider.Models.IDs(), modelIDs) {
+	if !discovery.mergeProviderModels(&provider, liveModels) {
 		writeJSON(w, http.StatusOK, formatLLMProvider(provider, actor))
 		return
 	}
-	provider.Models = provider.Models.WithIDs(modelIDs)
 	provider.UpdatedAt = time.Now().UTC()
 	updated, err := database.UpdateLLMProvider(r.Context(), provider)
 	if err != nil {
@@ -144,6 +136,41 @@ func syncProviderFromUpstream(w http.ResponseWriter, r *http.Request, database *
 	writeJSON(w, http.StatusOK, formatLLMProvider(updated, actor))
 }
 
-func formatPreviewModels(ids []string) previewLLMProviderModelsResponse {
-	return previewLLMProviderModelsResponse{Models: db.LLMModels{}.WithIDs(ids), ModelIDs: ids}
+func (discovery providerModelDiscovery) mergeProviderModels(provider *db.LLMProvider, live db.LLMModels) bool {
+	llmproviders.ApplyDiscoveredDefaults(live, provider.Models, maxLLMProviderModels-len(provider.Models), discovery.capabilities)
+	merged := llmproviders.MergeModels(provider.Models, live, maxLLMProviderModels)
+	if slices.EqualFunc(provider.Models, merged, func(a, b db.LLMModel) bool {
+		return a.ID == b.ID && a.ContextWindow == b.ContextWindow && a.MaxOutputTokens == b.MaxOutputTokens &&
+			slices.Equal(a.InputModalities, b.InputModalities)
+	}) {
+		return false
+	}
+	provider.Models = merged
+	return true
+}
+
+func (discovery providerModelDiscovery) writePreview(w http.ResponseWriter, models, saved db.LLMModels) {
+	if len(models) > maxLLMProviderModels && len(saved) > 0 {
+		known := make(map[string]bool, len(saved))
+		for _, model := range saved {
+			known[model.ID] = true
+		}
+		matched := make(db.LLMModels, 0, maxLLMProviderModels)
+		others := make(db.LLMModels, 0, maxLLMProviderModels)
+		for _, model := range models {
+			if known[model.ID] {
+				matched = append(matched, model)
+			} else if len(others) < maxLLMProviderModels {
+				others = append(others, model)
+			}
+		}
+		models = append(matched, others...)
+	}
+	models = models[:min(len(models), maxLLMProviderModels)]
+	candidates := len(models)
+	if len(saved) >= maxLLMProviderModels {
+		candidates = 0
+	}
+	llmproviders.ApplyDiscoveredDefaults(models, saved, candidates, discovery.capabilities)
+	writeJSON(w, http.StatusOK, previewLLMProviderModelsResponse{Models: models, ModelIDs: models.IDs()})
 }

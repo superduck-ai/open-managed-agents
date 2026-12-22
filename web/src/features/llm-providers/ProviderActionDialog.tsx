@@ -49,7 +49,7 @@ export function ProviderActionDialog({
       )
     : msg(
         'llmModels.syncDescription',
-        'This queries upstream /v1/models and appends new models to this provider while keeping existing models and parameters. At most 100 models are stored per provider.',
+        'This queries upstream /v1/models to add new models and fill missing parameters. Existing values are kept. At most 100 models are stored per provider.',
       );
   const label = deleting
     ? msg('common.delete', 'Delete')

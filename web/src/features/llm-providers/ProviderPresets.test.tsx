@@ -3,7 +3,7 @@ import '../../test/setup';
 import { I18nProvider } from '../../shared/i18n';
 import type { DiscoverModels } from './useModelDiscovery';
 import { ProviderFormDialog } from './ProviderFormDialog';
-import type { LLMProviderInput, ProviderPresetCatalog } from './api';
+import type { LLMModel, LLMProviderInput, ProviderPresetCatalog } from './api';
 const { act, cleanup, fireEvent, render, screen, within, waitFor } = await import('@testing-library/react');
 afterEach(cleanup);
 
@@ -19,8 +19,16 @@ const catalog: ProviderPresetCatalog = {
   ],
 };
 
-function renderPreset(discovered: string[] | Promise<string[]> = ['second', 'first']) {
-  const discover = mock(async (_request: Parameters<DiscoverModels>[0]) => discovered);
+function renderPreset(discovered?: string[] | Promise<string[]>) {
+  const discover = mock(async ({ baseUrl }: Parameters<DiscoverModels>[0]): Promise<LLMModel[]> => {
+    if (discovered) return (await discovered).map((id) => ({ id }));
+    return baseUrl === 'https://other.example.com'
+      ? [{ id: 'second', context_window: 96000, max_output_tokens: 4096, input_modalities: ['text'] }]
+      : [
+          { id: 'second', context_window: 200000, max_output_tokens: 32768, input_modalities: ['text', 'image'] },
+          { id: 'first' },
+        ];
+  });
   const save = mock(async (_input: LLMProviderInput) => true);
   render(
     <I18nProvider initialLocale="en">
@@ -66,6 +74,52 @@ test('collapsing custom settings cancels pending discovery and ignores a late re
   expect(screen.getByRole('button', { name: 'Get available models' }).matches(':disabled')).toBe(false);
 });
 
+for (const change of ['Base URL', 'API key', 'API backend']) {
+  test(`changing ${change} discards discovered limits but keeps edits`, async () => {
+    const { save } = renderPreset();
+    await selectGateway();
+    fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add selected models' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
+    fireEvent.change(screen.getByLabelText('Maximum output tokens 1'), { target: { value: '8192' } });
+    if (change === 'API backend') {
+      fireEvent.click(screen.getByRole('combobox', { name: change }));
+      fireEvent.click(await screen.findByRole('option', { name: 'Anthropic Messages' }));
+    } else {
+      fireEvent.change(screen.getByLabelText(change), {
+        target: { value: change === 'Base URL' ? 'https://other.example.com' : 'another-key' },
+      });
+    }
+    expect(screen.getByLabelText('Context window 1')).toHaveProperty('value', '');
+    fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    expect(save.mock.calls[0][0].models[0]).toEqual({ id: 'second', max_output_tokens: 8192 });
+  });
+}
+
+test('refetches capabilities for the same ID without overwriting manual fields', async () => {
+  const { save } = renderPreset();
+  await selectGateway();
+  fireEvent.click(screen.getByRole('button', { name: 'Custom settings' }));
+  const discover = async (name: string) => {
+    fireEvent.click(screen.getByRole('button', { name: 'Get available models' }));
+    fireEvent.click(await screen.findByRole('button', { name }));
+  };
+  await discover('Add selected models');
+  fireEvent.click(screen.getByRole('button', { name: 'Model parameters 1' }));
+  fireEvent.change(screen.getByLabelText('Display name 1'), { target: { value: 'Custom name' } });
+  fireEvent.change(screen.getByLabelText('Maximum output tokens 1'), { target: { value: '2048' } });
+  fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://other.example.com' } });
+  await discover('Fill missing parameters');
+  fireEvent.click(screen.getByRole('button', { name: 'Save', exact: true }));
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+  expect(save.mock.calls[0][0].models).toEqual([
+    { id: 'second', name: 'Custom name', context_window: 96000, max_output_tokens: 2048, input_modalities: ['text'] },
+    { id: 'first' },
+  ]);
+});
+
 test('loads empty supplier models, selects fetched models, saves only the connection', async () => {
   const calls = renderPreset();
   expect(screen.getByRole('combobox', { name: 'Model supplier' }).textContent).toContain('Select a supplier');
@@ -95,6 +149,8 @@ test('loads empty supplier models, selects fetched models, saves only the connec
     id: 'second',
     name: 'Second model',
     context_window: 128000,
+    max_output_tokens: 32768,
+    input_modalities: ['text', 'image'],
   });
 });
 
@@ -143,7 +199,7 @@ test('preserves configured blank-ID rows during discovery merge and aligns quota
         isPending={false}
         onClose={() => {}}
         onSubmit={async () => true}
-        onDiscoverModels={async () => ['gamma', 'delta']}
+        onDiscoverModels={async () => [{ id: 'gamma' }, { id: 'delta' }]}
       />
     </I18nProvider>,
   );

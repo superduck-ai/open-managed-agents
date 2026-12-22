@@ -8,11 +8,13 @@ import { Input } from '../../shared/ui/input';
 export function ModelDiscoveryDialog({
   models,
   existingIds,
+  fillCount,
   remainingQuota,
   onClose,
   onAccept,
 }: {
   models: string[];
+  fillCount: number;
   existingIds: ReadonlySet<string>;
   remainingQuota: number;
   onClose: () => void;
@@ -120,6 +122,15 @@ export function ModelDiscoveryDialog({
           <p className="px-3 py-4 text-sm text-muted-foreground">{msg('select.empty', 'No matching options.')}</p>
         ) : null}
       </div>
+      {fillCount > 0 && (
+        <p className="text-xs text-muted-foreground">
+          {msg(
+            'llmModels.fillHint',
+            'Fill missing parameters for {count} configured models. Existing values will be kept.',
+            { count: String(fillCount) },
+          )}
+        </p>
+      )}
       <div className="flex flex-wrap items-center justify-end gap-2">
         <Button type="button" variant="outline" size="sm" onClick={onClose}>
           {msg('common.cancel', 'Cancel')}
@@ -127,10 +138,12 @@ export function ModelDiscoveryDialog({
         <Button
           type="button"
           size="sm"
-          disabled={!selected.size}
+          disabled={!selected.size && !fillCount}
           onClick={() => onAccept(models.filter((id) => selected.has(id)))}
         >
-          {msg('llmModels.addSelected', 'Add selected models')}
+          {!selected.size && fillCount
+            ? msg('llmModels.fillMissing', 'Fill missing parameters')
+            : msg('llmModels.addSelected', 'Add selected models')}
         </Button>
       </div>
     </section>

@@ -121,7 +121,7 @@ function OrganizationModelsPage() {
               signal,
               csrfToken,
             );
-      return preview.models.map((model) => model.id);
+      return preview.models;
     },
     [csrfToken, msg, orgUuid],
   );

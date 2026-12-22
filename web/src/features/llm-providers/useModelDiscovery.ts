@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../../shared/i18n';
 import { toast } from '../../shared/ui/sonner';
-import type { APIBackend, LLMProvider } from './api';
+import type { APIBackend, LLMModel, LLMProvider } from './api';
 import { readableError } from './catalog';
 
 type DiscoveryInput = {
@@ -11,9 +11,9 @@ type DiscoveryInput = {
   provider: LLMProvider | null;
 };
 
-export type DiscoverModels = (request: DiscoveryInput & { signal: AbortSignal }) => Promise<string[]>;
+export type DiscoverModels = (request: DiscoveryInput & { signal: AbortSignal }) => Promise<LLMModel[]>;
 
-type Discovery = { status: 'idle' } | { status: 'loading' } | { status: 'selecting'; models: string[] };
+type Discovery = { status: 'idle' } | { status: 'loading' } | { status: 'selecting'; models: LLMModel[] };
 
 export function useModelDiscovery(onDiscoverModels: DiscoverModels) {
   const { msg } = useI18n();

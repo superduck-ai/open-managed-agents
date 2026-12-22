@@ -12,15 +12,24 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from '../../shared/ui/in
 import { MAX_PROVIDER_MODELS } from './catalog';
 import { formatTokenHint, recommendedCapabilities, type ModelCapabilityIndex } from './model-capabilities';
 
-export type ProviderModelDraft = {
-  imageInput?: ImageInput;
-  key: string;
-  id: string;
-  name: string;
+type ModelParametersDraft = {
   contextWindow: string;
   maxOutputTokens: string;
   inputModalities?: InputModality[];
 };
+
+export type ProviderModelDraft = ModelParametersDraft & {
+  imageInput?: ImageInput;
+  key: string;
+  id: string;
+  name: string;
+  discoveryEdits?: Partial<ModelParametersDraft>;
+};
+
+export function withoutDiscoveredCapabilities(model: ProviderModelDraft): ProviderModelDraft {
+  if (!model.discoveryEdits) return model;
+  return { ...model, contextWindow: '', maxOutputTokens: '', inputModalities: undefined, ...model.discoveryEdits };
+}
 
 export type ForcedModelExpand = {
   key: string;
@@ -267,7 +276,7 @@ function EditableModelRow({
               <Input
                 id={`model-id-${index}`}
                 value={model.id}
-                onChange={(event) => onChange({ id: event.target.value })}
+                onChange={(event) => onChange({ ...withoutDiscoveredCapabilities(model), id: event.target.value })}
                 placeholder="kimi-k3"
                 autoComplete="off"
                 aria-label={`${msg('llmModels.modelId', 'Model ID')} ${index + 1}`}
@@ -289,7 +298,17 @@ function EditableModelRow({
               />
             </Field>
           </div>
-          <ModelParameters model={model} index={index} capabilities={capabilities} onChange={onChange} />
+          <ModelParameters
+            model={model}
+            index={index}
+            capabilities={capabilities}
+            onChange={(value) =>
+              onChange({
+                ...value,
+                discoveryEdits: model.discoveryEdits && { ...model.discoveryEdits, ...value },
+              })
+            }
+          />
         </div>
       </CollapsibleContent>
     </Collapsible>
@@ -305,7 +324,7 @@ function ModelParameters({
   model: ProviderModelDraft;
   index: number;
   capabilities?: ModelCapabilityIndex;
-  onChange: (value: Partial<ProviderModelDraft>) => void;
+  onChange: (value: Partial<ModelParametersDraft>) => void;
 }) {
   const { msg } = useI18n();
   const recommended = recommendedCapabilities(

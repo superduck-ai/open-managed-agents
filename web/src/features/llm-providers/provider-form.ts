@@ -1,5 +1,5 @@
 import type { useI18n } from '../../shared/i18n';
-import type { APIBackend, LLMProvider, LLMProviderInput } from './api';
+import type { APIBackend, LLMModel, LLMProvider, LLMProviderInput } from './api';
 import { newModelDraft, parseContextWindow, type ProviderModelDraft } from './ProviderModelsEditor';
 import { MAX_PROVIDER_MODELS, isValidSlug } from './catalog';
 
@@ -45,6 +45,53 @@ export function providerForm(
       };
 }
 
+function fillMissing(model: ProviderModelDraft, live?: LLMModel): ProviderModelDraft {
+  if (!live) return model;
+  const { contextWindow, maxOutputTokens, inputModalities } = model;
+  const hasWindow = Boolean(contextWindow.trim());
+  const hasOutput = Boolean(maxOutputTokens.trim());
+  let windowValue = contextWindow;
+  let outputValue = maxOutputTokens;
+  if (!hasWindow && !hasOutput) {
+    windowValue = live.context_window ? String(live.context_window) : contextWindow;
+    outputValue = live.max_output_tokens ? String(live.max_output_tokens) : maxOutputTokens;
+  } else if (!hasWindow) {
+    const output = parseContextWindow(outputValue);
+    if (live.context_window && output !== undefined && output < live.context_window) {
+      windowValue = String(live.context_window);
+    }
+  } else if (!hasOutput) {
+    const window = parseContextWindow(windowValue);
+    if (live.max_output_tokens && window !== undefined && live.max_output_tokens < window) {
+      outputValue = String(live.max_output_tokens);
+    }
+  }
+  const modalities = inputModalities ?? live.input_modalities;
+  if (windowValue === contextWindow && outputValue === maxOutputTokens && modalities === inputModalities) return model;
+  return {
+    ...model,
+    contextWindow: windowValue,
+    maxOutputTokens: outputValue,
+    inputModalities: modalities,
+    discoveryEdits: model.discoveryEdits ?? { contextWindow, maxOutputTokens, inputModalities },
+  };
+}
+
+export function planModelDiscovery(existing: ProviderModelDraft[], candidates: LLMModel[]) {
+  const byId = new Map(candidates.map((model) => [model.id, model]));
+  const retained = existing.filter(isRetainedModelDraft);
+  const filled = retained.map((model) => fillMissing(model, byId.get(model.id.trim())));
+  const quota = remainingModelQuota(retained);
+  return {
+    ids: [...byId.keys()],
+    fillCount: filled.filter((model, index) => model !== retained[index]).length,
+    accept(ids: string[]) {
+      const additions = ids.slice(0, quota).map((id) => fillMissing(newModelDraft(id), byId.get(id)));
+      return [...filled, ...additions];
+    },
+  };
+}
+
 export function hasEndpointChanged(form: ProviderForm, provider: LLMProvider | null): boolean {
   if (!provider) return false;
   return (
@@ -59,7 +106,7 @@ export function formSnapshot(form: ProviderForm): string {
     slug: form.slug,
     baseUrl: form.baseUrl,
     apiKey: form.apiKey,
-    models: form.models.map(({ key: _key, ...rest }) => rest),
+    models: form.models.map(({ key: _key, discoveryEdits: _edits, ...rest }) => rest),
   });
 }
 
@@ -145,7 +192,7 @@ export function providerFormInput(
     api_backend: form.apiBackend,
     name: form.name.trim() || slug,
     slug,
-    base_url: providerBaseURL(form.baseUrl),
+    base_url: form.baseUrl.trim(),
     models: form.models
       .filter((model) => model.id.trim())
       .map((model) => ({

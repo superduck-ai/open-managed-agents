@@ -78,7 +78,7 @@ func (w *channelWorker) claimAndDispatchInput(ctx context.Context, inputUUID str
 				w.supervisor.logger.WarnContext(ctx, "更新配对授权卡失败", "input_uuid", row.UUID, "error", err)
 			}
 		}
-		if msg.ChatID != "" && msg.PairingID == "" && (msg.ChatType == "p2p" || msg.ChatType == "group") && parseChannelMounts(w.record.Mounts).PairingProvider != "" {
+		if msg.ChatID != "" && (msg.ChatType == "p2p" || msg.ChatType == "group") && parseChannelMounts(w.record.Mounts).PairingProvider != "" {
 			held, err := w.supervisor.pairingPrompt(ctx, w, &msg)
 			if err != nil || held {
 				return err

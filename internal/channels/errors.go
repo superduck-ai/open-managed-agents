@@ -12,10 +12,12 @@ import (
 const channelExecutionFailedMessage = "本轮执行失败，请稍后重试或在 OMA 会话中查看错误。"
 
 var (
+	errOAuthSecretBound                = errors.New("目标变量已有其他服务的连接")
 	errOAuthProviderNotAllowed         = errors.New("当前渠道未启用该 OAuth 客户端")
 	errPersonalOAuthMode               = errors.New("个人授权需要渠道和执行身份均为配对模式")
 	errPersonalOAuthProvider           = errors.New("个人 OAuth 客户端不能为空或重复")
-	errPersonalOAuthTrigger            = errors.New("个人 OAuth 授权时机无效或设置了多个首次授权客户端")
+	errPersonalOAuthTrigger            = errors.New("个人 OAuth 授权时机无效")
+	errPairingOAuthSecretConflict      = errors.New("首次授权客户端需要使用不同的环境变量")
 	errPairingOAuthConflict            = errors.New("首次授权客户端与旧配置字段不一致")
 	errChannelSubscriptionUnavailable  = errors.New("内部会话订阅尚未配置")
 	errChannelDeliveryUnconfirmed      = errors.New("渠道卡片交付未确认")
@@ -137,6 +139,9 @@ func invalidMemoryMount(cause error) error {
 }
 
 func invalidChannelMounts(cause error) error {
+	if errors.Is(cause, errPairingOAuthSecretConflict) {
+		return apperr.New(apperr.InvalidArgument, cause.Error(), cause)
+	}
 	return apperr.New(apperr.InvalidArgument, "渠道挂载配置无效", cause)
 }
 func invalidVaultMount(cause error) error {

@@ -23,7 +23,9 @@ func TestPersonalOAuthMutation(t *testing.T) {
 		{"空标识", "", `[{"trigger":"pairing"}]`, "pairing", "pairing", nil},
 		{"重复", "", `[{"provider":"custom:docs","trigger":"pairing"},{"provider":"custom:docs","trigger":"on_demand"}]`, "pairing", "pairing", nil},
 		{"授权时机", "", `[{"provider":"custom:docs","trigger":"other"}]`, "pairing", "pairing", nil},
-		{"多个首次授权", "", `[{"provider":"custom:a","trigger":"pairing"},{"provider":"custom:b","trigger":"pairing"}]`, "pairing", "pairing", nil},
+		{"首次授权变量冲突", "", `[{"provider":"custom:a","trigger":"pairing"},{"provider":"custom:same","trigger":"pairing"}]`, "pairing", "pairing", nil},
+		{"多个首次授权", "", `[{"provider":"custom:b","trigger":"pairing"},{"provider":"custom:docs","trigger":"on_demand"},{"provider":"custom:a","trigger":"pairing"}]`, "pairing", "pairing", []personalOAuthProvider{{"custom:b", "pairing"}, {"custom:docs", "on_demand"}, {"custom:a", "pairing"}}},
+		{"兼容字段必须匹配首项", "", `{"personal_oauth_providers":[{"provider":"custom:a","trigger":"pairing"},{"provider":"custom:b","trigger":"pairing"}],"pairing_oauth_provider":"custom:b"}`, "pairing", "pairing", nil},
 		{"客户端不可用", "", `[{"provider":"custom:missing","trigger":"on_demand"}]`, "pairing", "pairing", nil},
 		{"开放模式", "", demandMounts, "open", "pairing", nil},
 		{"固定身份", "", demandMounts, "pairing", "fixed", nil},
@@ -47,6 +49,9 @@ func TestPersonalOAuthMutation(t *testing.T) {
 				t.Fatal(err)
 			}
 			supervisor := &runtimeSupervisor{pairingProvider: func(_ context.Context, key string) (string, error) {
+				if key == "custom:same" {
+					return "custom:a", nil
+				}
 				if key == "custom:missing" {
 					return "", vaults.ErrEnvOAuthProviderUnavailable
 				}
@@ -117,6 +122,26 @@ func TestDemandOAuthDoesNotBlockIngress(t *testing.T) {
 		w.record.Mounts = mixedMounts
 		if next, err := w.messageScopeKey(t.Context(), msg); err != nil || key != next {
 			t.Fatalf("会话作用域改变 %q %q %v", key, next, err)
+		}
+	}
+}
+
+func TestPairingCardBoundToCurrentStep(t *testing.T) {
+	mounts := parseChannelMounts(`{"personal_oauth_providers":[{"provider":"custom:a","trigger":"pairing"},{"provider":"custom:docs","trigger":"on_demand"},{"provider":"custom:b","trigger":"pairing"}]}`)
+	for _, tc := range []struct {
+		waiting, requested string
+		allowed            bool
+	}{
+		{"custom:b", "custom:a", false},
+		{"custom:b", "", false},
+		{"custom:docs", "custom:docs", false},
+		{"custom:removed", "custom:removed", false},
+		{"custom:a", "", true},
+		{"custom:b", "custom:b", true},
+	} {
+		receipt := pairingOAuthReceipt{Provider: tc.waiting}
+		if receipt.matches(mounts, tc.requested) != tc.allowed {
+			t.Errorf("等待 %q 时请求 %q，期望允许 %t", tc.waiting, tc.requested, tc.allowed)
 		}
 	}
 }

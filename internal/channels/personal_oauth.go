@@ -47,33 +47,43 @@ func (s *localService) applyPersonalOAuth(ctx context.Context, record *db.Channe
 	if len(providers) > 0 && (record.Mode != "pairing" || record.ExecutionMode == nil || *record.ExecutionMode != "pairing") {
 		return errPersonalOAuthMode
 	}
-	seen := make(map[string]bool, len(providers))
-	pairing := ""
-	for _, item := range providers {
-		if item.Provider == "" || seen[item.Provider] {
-			return errPersonalOAuthProvider
-		}
-		seen[item.Provider] = true
-		switch item.Trigger {
-		case "pairing":
-			if pairing != "" {
-				return errPersonalOAuthTrigger
-			}
-			pairing = item.Provider
-		case "on_demand":
-		default:
-			return errPersonalOAuthTrigger
-		}
-		if !slices.Contains(mounts.PersonalOAuthProviders, item) {
-			if _, err := s.runtime.pairingProvider(ctx, item.Provider); err != nil {
-				return err
-			}
-		}
+	if err := s.validatePersonalOAuth(ctx, providers, mounts.PersonalOAuthProviders); err != nil {
+		return err
 	}
+	pairing := pairingOAuthKey(providers)
 	if input.PairingProvider != nil && legacy != pairing {
 		return errPairingOAuthConflict
 	}
 	mounts.PersonalOAuthProviders = providers
 	mounts.PairingProvider = pairing
+	return nil
+}
+
+func (s *localService) validatePersonalOAuth(ctx context.Context, providers, existing []personalOAuthProvider) error {
+	seen := make(map[string]bool, len(providers))
+	pairingSecrets := make(map[string]bool)
+	changed := !slices.Equal(providers, existing)
+	for _, item := range providers {
+		if item.Provider == "" || seen[item.Provider] {
+			return errPersonalOAuthProvider
+		}
+		seen[item.Provider] = true
+		if item.Trigger != "pairing" && item.Trigger != "on_demand" {
+			return errPersonalOAuthTrigger
+		}
+		if !changed || item.Trigger == "on_demand" && slices.Contains(existing, item) {
+			continue
+		}
+		secret, err := s.runtime.pairingProvider(ctx, item.Provider)
+		if err != nil {
+			return err
+		}
+		if item.Trigger == "pairing" {
+			if pairingSecrets[secret] {
+				return errPairingOAuthSecretConflict
+			}
+			pairingSecrets[secret] = true
+		}
+	}
 	return nil
 }

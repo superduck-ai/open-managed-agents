@@ -34,7 +34,7 @@ func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderResolver, 
 		if p.ProviderKey != key || p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
 			return "", errors.New("OAuth 客户端不可用")
 		}
-		return p.Name, nil
+		return p.DefaultSecretName, nil
 	}
 	return s
 }
@@ -198,7 +198,11 @@ func (s *Service) CompleteOAuthIdentity(ctx context.Context, flow db.EnvOAuthFlo
 		}
 		return s.startMCPOAuth(ctx, target)
 	}
-	selected, err := s.matchingEnvCredential(ctx, flow.WorkspaceUUID, target.Vault.ExternalID, target.Request.SecretName, target.Request.Provider)
+	credentials, err := s.store.ListActiveVaultCredentialsForVaultIDs(ctx, flow.WorkspaceUUID, []string{target.Vault.ExternalID})
+	if err != nil {
+		return "", err
+	}
+	selected, err := matchingEnvCredential(credentials, target.Request.SecretName, target.Request.Provider)
 	if err != nil {
 		return "", err
 	}
@@ -242,33 +246,18 @@ func envOAuthNetworking(provider vaults.EnvOAuthProviderSnapshot) string {
 	return "limited"
 }
 
-func (s *Service) matchingEnvCredential(ctx context.Context, workspaceUUID, vaultID, secretName, providerKey string) (*db.VaultCredential, error) {
-	var cursor *db.VaultCredentialPageCursor
-	for page := 0; page < 20; page++ {
-		credentials, hasMore, err := s.store.ListVaultCredentialsPage(ctx, db.ListVaultCredentialsPageParams{
-			WorkspaceUUID: workspaceUUID, VaultExternalID: vaultID, Limit: 50, Cursor: cursor,
-		})
-		if err != nil {
-			return nil, err
+func matchingEnvCredential(credentials []db.VaultCredential, secretName, providerKey string) (*db.VaultCredential, error) {
+	for i, credential := range credentials {
+		if credential.AuthType != "env_oauth" || credential.CredentialKey != secretName {
+			continue
 		}
-		for i := range credentials {
-			credential := credentials[i]
-			if credential.AuthType != "env_oauth" || credential.CredentialKey != secretName {
-				continue
-			}
-			key, err := vaults.EnvOAuthCredentialProvider(credential.Auth)
-			if err != nil || key != providerKey {
-				return nil, errors.New("目标变量已有其他服务的连接")
-			}
-			return &credentials[i], nil
+		key, err := vaults.EnvOAuthCredentialProvider(credential.Auth)
+		if err != nil || key != providerKey {
+			return nil, errOAuthSecretBound
 		}
-		if !hasMore || len(credentials) == 0 {
-			return nil, nil
-		}
-		last := credentials[len(credentials)-1]
-		cursor = &db.VaultCredentialPageCursor{CreatedAt: last.CreatedAt, UUID: last.UUID}
+		return &credentials[i], nil
 	}
-	return nil, errors.New("个人 OAuth 凭据过多，无法定位目标变量")
+	return nil, nil
 }
 
 func (s *Service) OAuthCompletion(ctx context.Context, workspaceUUID string, continuation *db.OAuthContinuation, credentialID string) (OAuthTarget, json.RawMessage, error) {

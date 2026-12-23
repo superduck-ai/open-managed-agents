@@ -30,7 +30,7 @@ func oauthElements(origin string, value contracts.ActionValue, inputJSON string,
 	target := origin + "/oauth/channels/" + url.PathEscape(value.ChannelID) + "/sessions/" + url.PathEscape(value.SessionID) + "/requests/" + url.PathEscape(value.ToolUseID)
 	pairing := value.Kind == "pairing_oauth"
 	if pairing {
-		target = origin + "/oauth/channels/" + url.PathEscape(value.ChannelID) + "/pairing/" + url.PathEscape(value.SourceID)
+		target = origin + "/oauth/channels/" + url.PathEscape(value.ChannelID) + "/pairing/" + url.PathEscape(value.SourceID) + "?provider=" + url.QueryEscape(input.Provider)
 	}
 	linkOnly := pairing || value.Kind == "group_oauth"
 	value.Kind = "cancel_oauth"

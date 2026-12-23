@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Plus, X } from 'lucide-react';
+import { ArrowUp, Plus, X } from 'lucide-react';
 import { useId } from 'react';
 import { OAuthProviderAvatar } from '@/shared/icons/oauth-provider-avatar';
 import { useI18n } from '@/shared/i18n';
@@ -31,7 +31,8 @@ export function PersonalOAuthProvidersField({
   const available = options.filter((p) => !value.some((item) => item.provider === p.id));
   const selected = value.map((item) => options.find((p) => p.id === item.provider));
   const names = selected.flatMap((p) => (p ? [p.default_secret_name] : []));
-  const hasPairing = value.some((item) => item.trigger === 'pairing');
+  const pairing = value.flatMap((item, index) => (item.trigger === 'pairing' ? [index] : []));
+  const pairingSecrets = new Set(pairing.map((index) => selected[index]?.default_secret_name).filter(Boolean));
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -62,6 +63,7 @@ export function PersonalOAuthProvidersField({
           <ul className="divide-y-[0.5px] divide-border rounded-lg border-[0.5px] border-input">
             {value.map((item, index) => {
               const name = selected[index]?.name ?? item.provider;
+              const previous = pairing[pairing.indexOf(index) - 1];
               return (
                 <li key={item.provider} className="flex items-center gap-2 py-2 pr-2 pl-3">
                   <span className="hidden sm:flex">
@@ -70,10 +72,28 @@ export function PersonalOAuthProvidersField({
                   <span className="min-w-0 flex-1 text-sm wrap-anywhere sm:truncate" title={name}>
                     {name}
                   </span>
+                  {previous !== undefined && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      className="text-muted-foreground"
+                      aria-label={msg('managedAgents.channels.moveProviderUp', '提前授权 {name}', { name })}
+                      onClick={() => {
+                        const next = [...value];
+                        [next[previous], next[index]] = [next[index], next[previous]];
+                        onChange(next);
+                      }}
+                    >
+                      <ArrowUp aria-hidden />
+                    </Button>
+                  )}
                   <TriggerSelect
                     name={name}
                     value={item.trigger}
-                    pairingDisabled={hasPairing && item.trigger !== 'pairing'}
+                    pairingDisabled={
+                      item.trigger !== 'pairing' && pairingSecrets.has(selected[index]?.default_secret_name)
+                    }
                     onChange={(trigger) => onChange(value.map((row) => (row === item ? { ...row, trigger } : row)))}
                   />
                   <Button
@@ -91,13 +111,14 @@ export function PersonalOAuthProvidersField({
             })}
           </ul>
           <p className="text-xs text-muted-foreground">
+            {pairing.length > 1 && msg('managedAgents.channels.pairingOrder', '首次授权按列表顺序进行。')}
             {msg('managedAgents.channels.personalOAuthHint', '移除客户端不会撤销已有凭据。')}
           </p>
         </>
       )}
       {new Set(names).size < names.length && (
         <p role="alert" className="text-xs text-destructive">
-          {msg('managedAgents.channels.providerOverlap', '多个客户端使用相同的环境变量。工具调用时请明确指定客户端。')}
+          {msg('managedAgents.channels.providerOverlap', '使用相同环境变量的客户端只能选一个首次授权。')}
         </p>
       )}
       {query.isError && (

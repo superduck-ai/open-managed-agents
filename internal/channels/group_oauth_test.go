@@ -83,7 +83,7 @@ func TestPairingOAuthRejectsOnce(t *testing.T) {
 	}{
 		{pairingTestProvider{err: vaults.ErrEnvOAuthProviderUnavailable}, "授权"},
 		{pairingTestProvider{}, "授权"},
-		{pairingTestProvider{provider: vaults.EnvOAuthProviderSnapshot{Enabled: true, Configured: true, DefaultSecretName: "TOKEN", NetworkingType: "unrestricted"}}, "已停用"},
+		{pairingTestProvider{provider: vaults.EnvOAuthProviderSnapshot{ProviderKey: "custom:example", Enabled: true, Configured: true, DefaultSecretName: "TOKEN", NetworkingType: "unrestricted"}}, "已停用"},
 	} {
 		store := &fakeRuntimeStore{}
 		w, _ := testWorker(t, store, "")
@@ -165,6 +165,9 @@ func TestPairingOAuthReconnectDuringCardDelivery(t *testing.T) {
 				return resumed
 			}
 			w.supervisor.pairingPrompt = func(ctx context.Context, w *channelWorker, msg *channelMessage) (bool, error) {
+				if msg.PairingProvider != "" {
+					return false, nil
+				}
 				wait = db.ChannelPairingResume{ActorID: msg.UserID, MessageID: msg.MessageID, PairingID: "direct", ScopeKey: msg.Input.ScopeKey}
 				receipt := pairingOAuthReceipt{PairingID: wait.PairingID, Provider: "custom:example", Reconnect: true}
 				adapter.onOpen = func() {

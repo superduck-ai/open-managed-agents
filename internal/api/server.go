@@ -230,6 +230,11 @@ func NewServer(deps ServerDeps) *Server {
 		oauthRefreshLease = lease
 	}
 	envOAuthProviders := platformoauth.NewResolver(deps.DB, deps.VaultSecrets, componentLogger("env_oauth_providers"))
+	vaultInjector := vaultsapi.NewInjector(deps.DB, deps.VaultSecrets, codeSessionLogger).
+		WithPlatformOAuthClients(deps.Config.Vault.PlatformOAuthClients).
+		WithEnvOAuthProviders(envOAuthProviders).
+		WithWebhooks(webhookEnqueuer).
+		WithRefreshLease(oauthRefreshLease)
 	s := &Server{
 		platformAccess:       platformadmin.New(deps.DB, componentLogger("platform_access")),
 		envOAuthProviders:    envOAuthProviders,
@@ -252,7 +257,7 @@ func NewServer(deps ServerDeps) *Server {
 		workspaceChannels: workspaceChannels,
 		channelService:    channelService,
 		batch:             batches.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("batches")),
-		codeSessions:      codesessions.NewHandler(deps.Config, codeSessionService, deps.SandboxTimeoutExtender, codeSessionLogger).WithEnvOAuthProviders(envOAuthProviders).WithVaultSecrets(deps.VaultSecrets, oauthRefreshLease, webhookEnqueuer).WithBrainClaims(deps.BrainClaims).WithWebTools(deps.WebTools).WithTraceExporter(deps.TelemetryExporter).WithImageAttachments(deps.ObjectStore).WithToolCallNotifications(deps.ToolCallNotifications),
+		codeSessions:      codesessions.NewHandler(deps.Config, codeSessionService, deps.SandboxTimeoutExtender, codeSessionLogger).WithEnvOAuthProviders(envOAuthProviders).WithVaultSecrets(deps.VaultSecrets, vaultInjector).WithBrainClaims(deps.BrainClaims).WithWebTools(deps.WebTools).WithTraceExporter(deps.TelemetryExporter).WithImageAttachments(deps.ObjectStore).WithToolCallNotifications(deps.ToolCallNotifications),
 		deployments:       deploymentsapi.NewHandler(deps.DB, deps.Deployments, deps.VaultSecrets, billingCalculator, componentLogger("deployments")),
 		deploymentRuns:    deploymentsapi.NewRunsHandler(deps.DB, componentLogger("deployment_runs")),
 		envs:              environments.NewHandler(deps.Config, deps.DB, componentLogger("environments")).WithWebhooks(webhookEnqueuer).WithPrebuilds(deps.Prebuilds),
@@ -277,7 +282,7 @@ func NewServer(deps ServerDeps) *Server {
 		return s.sessions.CreateChannelSession(ctx, principal, payload, binding)
 	})
 	s.codeSessions.WithOAuthCredentials(s.sessions.WaitForOAuthCredential)
-	channelService.WithOAuthProviders(envOAuthProviders, s.startChannelMCPOAuth)
+	channelService.WithOAuthProviders(envOAuthProviders, vaultInjector.PrepareEnvOAuthCredential, s.startChannelMCPOAuth)
 	codeSessionService.WithToolOAuthAvailability(channelService.AllowsToolOAuth)
 	if deps.SandboxLifecycle != nil {
 		s.sessions.WithSandboxReclaimer(deps.SandboxLifecycle)

@@ -17,14 +17,15 @@ import (
 )
 
 type Service struct {
-	oauthProviders vaults.EnvOAuthProviderResolver
-	startMCPOAuth  func(context.Context, OAuthTarget) (string, error)
-	agent          http.Handler
-	workspace      http.Handler
-	supervisor     *runtimeSupervisor
-	local          *localService
-	store          *db.DB
-	logger         *slog.Logger
+	oauthProviders  vaults.EnvOAuthProviderResolver
+	prepareEnvOAuth func(context.Context, db.VaultCredential) error
+	startMCPOAuth   func(context.Context, OAuthTarget) (string, error)
+	agent           http.Handler
+	workspace       http.Handler
+	supervisor      *runtimeSupervisor
+	local           *localService
+	store           *db.DB
+	logger          *slog.Logger
 }
 
 func NewService(cfg config.Config, store *db.DB, logger *slog.Logger, cipher *secrets.Service, deps Dependencies) *Service {

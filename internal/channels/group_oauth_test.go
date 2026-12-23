@@ -88,6 +88,7 @@ func TestPairingOAuthRejectsOnce(t *testing.T) {
 		adapter := &groupCardAdapter{}
 		w.adapter = adapter
 		s := &Service{supervisor: w.supervisor, oauthProviders: tc.provider}
+		w.supervisor.personalVaultLookup = s.lookupPersonalVault
 		w.supervisor.pairingPrompt = s.promptPairingOAuth
 		msg := &channelMessage{ChatType: "group", ChatID: "group", UserID: "alice", MessageID: "one", Content: "查询"}
 		if err := w.receiveChannelMessage(t.Context(), msg); err != nil {

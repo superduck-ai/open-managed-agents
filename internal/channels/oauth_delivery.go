@@ -34,7 +34,7 @@ func (r *replyRunner) detachOAuthCard(ctx context.Context, view *contracts.Reply
 				action.Value.ChatType = "p2p"
 				action.Value.Kind = "group_oauth"
 			}
-			card := contracts.Reply{Title: "连接 " + name, Status: "等待授权", OAuthOrigin: view.OAuthOrigin, Interactions: []contracts.Interaction{action}, DeliveryKey: id}
+			card := contracts.Reply{Title: oauthCardTitle(name, request.Reason), Status: "等待授权", OAuthOrigin: view.OAuthOrigin, Interactions: []contracts.Interaction{action}, DeliveryKey: id}
 			if view.StopValue != nil && r.msg.ChatType == "p2p" {
 				stop := *view.StopValue
 				stop.SourceID = action.Value.SourceID
@@ -120,6 +120,13 @@ func (r *replyRunner) settleOAuthCards(ctx context.Context, event omaEvent) erro
 		}
 	}
 	return nil
+}
+
+func oauthCardTitle(name, reason string) string {
+	if reason == contracts.OAuthReauthorizationRequired {
+		return name + " 授权已失效"
+	}
+	return "连接 " + name
 }
 
 func oauthServiceName(input codesessions.OAuthRequest) string {

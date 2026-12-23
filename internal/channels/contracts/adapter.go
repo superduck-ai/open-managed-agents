@@ -100,6 +100,9 @@ type ReplyBlock struct {
 	Text string
 	Tool *ReplyTool
 }
+
+const OAuthReauthorizationRequired = "reauthorization_required"
+
 type Interaction struct {
 	Kind      string
 	Value     ActionValue

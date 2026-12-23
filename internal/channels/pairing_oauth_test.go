@@ -39,7 +39,7 @@ func TestPairingCredentialHidesRefreshURL(t *testing.T) {
 	}
 }
 
-func TestPairingOAuthChecksExistingCredential(t *testing.T) {
+func TestPairingOAuthChecksCredential(t *testing.T) {
 	for _, tc := range []struct {
 		name                  string
 		chatType              string
@@ -47,6 +47,7 @@ func TestPairingOAuthChecksExistingCredential(t *testing.T) {
 		updatedDuringDelivery bool
 	}{
 		{"invalid_grant", "p2p", errors.Join(vaults.ErrEnvOAuthReauthorizationRequired, errors.New("refresh rejected")), false},
+		{"missing", "p2p", nil, false},
 		{"temporary_failure", "group", context.DeadlineExceeded, false},
 		{"reauthorized_during_delivery", "group", vaults.ErrEnvOAuthReauthorizationRequired, true},
 		{"usable", "p2p", nil, false},
@@ -65,6 +66,9 @@ func TestPairingOAuthChecksExistingCredential(t *testing.T) {
 				UUID: "cred", ExternalID: "vcrd_example", WorkspaceUUID: w.record.WorkspaceUUID, VaultExternalID: "vault_alice", AuthType: "env_oauth", CredentialKey: "TOKEN",
 				Auth: []byte(`{"type":"env_oauth","provider":"custom:example","placeholder":"placeholder","secret_name":"TOKEN"}`),
 			}}
+			if tc.name == "missing" {
+				store.credentials = nil
+			}
 			adapter := &reconnectAdapter{onOpen: func() {
 				if tc.updatedDuringDelivery {
 					store.credentials[0].SecretVersion++
@@ -87,6 +91,13 @@ func TestPairingOAuthChecksExistingCredential(t *testing.T) {
 			}
 			w.restoreInputs(t.Context())
 			row := store.inputs[store.inputOrder[0]]
+			if tc.name == "missing" {
+				if len(checked) != 0 || adapter.opens != 1 || row.State != "pairing_wait" {
+					t.Fatal("已配对但缺少凭据时应等待首次授权")
+				}
+				assertOAuthCardCopy(t, adapter.card, "连接 Example", "连接 Example，授权后继续当前操作。", "前往授权")
+				return
+			}
 			wantChecks := []int64{0}
 			if tc.updatedDuringDelivery {
 				wantChecks = append(wantChecks, 1)
@@ -98,6 +109,7 @@ func TestPairingOAuthChecksExistingCredential(t *testing.T) {
 				if adapter.opens != 1 || adapter.recipient.UserID != msg.UserID || adapter.recipient.ChatType != "p2p" {
 					t.Fatalf("重新授权卡片未私发给原发送者，发卡 %d 次", adapter.opens)
 				}
+				assertOAuthCardCopy(t, adapter.card, "Example 授权已失效", "你的 Example 授权已过期或失效，请重新授权。授权成功后将自动继续处理刚才的消息，无需重新发送。", "重新授权")
 				if !tc.updatedDuringDelivery {
 					if row.State != "pairing_wait" || len(adapter.queued) != 0 {
 						t.Fatalf("旧凭据导致原消息提前恢复，状态 %s", row.State)
@@ -123,5 +135,14 @@ func TestPairingOAuthChecksExistingCredential(t *testing.T) {
 				t.Fatalf("原消息应只入队一次，实际 %v", adapter.queued)
 			}
 		})
+	}
+}
+
+func assertOAuthCardCopy(t *testing.T, card, title, body, button string) {
+	t.Helper()
+	for _, content := range []string{title, body, button} {
+		if !strings.Contains(card, `"content":"`+content+`"`) {
+			t.Errorf("授权卡片缺少文案 %q，实际为 %s", content, card)
+		}
 	}
 }

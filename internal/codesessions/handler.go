@@ -40,6 +40,7 @@ type Handler struct {
 	mcpProxyTransport         http.RoundTripper
 	wrapMCPVaultTransport     mcpProxyTransportWrapper
 	mitmEgress                *vaults.MITMEgress
+	gitEgress                 *gitEgress
 	envOAuthProviders         vaults.EnvOAuthProviderDirectory
 	tunnelInvoker             TunnelInvoker
 	// 策略加载函数在生产环境读取数据库，测试可替换为 fixture。

@@ -67,6 +67,7 @@ func defaultConfig() Config {
 			Concurrency:             2,
 			PackageProvisionTimeout: 2 * time.Minute,
 			ClaudePath:              "/opt/claude-code/bin/claude",
+			RepositoryMounts:        defaultRepositoryMounts(),
 		},
 		Observability: ObservabilityConfig{
 			ContentCaptureEnabled: true,

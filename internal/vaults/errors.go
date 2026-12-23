@@ -69,6 +69,11 @@ var ErrGitResourceAuthorizationRejected = errors.New("git repository authorizati
 
 var errAmbiguousGitResource = errors.New("multiple credentials for the same Git repository")
 
+var (
+	ErrGitLeaseRevoked             = errors.New("git lease no longer grants access to the repository")
+	errGitResourceStoreUnavailable = errors.New("git repository credentials are not configured")
+)
+
 func gitResourceAuthorizationRejected(cause error) error {
 	return fmt.Errorf("%w: %w", ErrGitResourceAuthorizationRejected, cause)
 }

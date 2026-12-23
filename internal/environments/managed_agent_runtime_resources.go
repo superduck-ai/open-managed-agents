@@ -14,6 +14,7 @@ import (
 type managedAgentRuntimeResources struct {
 	runtimeSkills     []skillsapi.RuntimeSkill
 	workerTransport   string
+	repositories      []runtimeRepository
 	sources           []json.RawMessage
 	workDir           string
 	memoryMounts      []memoryRuntimeMount
@@ -55,29 +56,12 @@ func resolveManagedAgentRuntimeResources(resources []db.SessionResource) (manage
 				workDirResource = resource
 				resolved.workDir = spec.MountPath
 			}
-			// The EM wire contract uses the existing string ref. Preserve the
-			// public branch intent with a fully qualified ref to avoid tag ambiguity.
-			var ref string
-			if spec.Checkout != nil {
-				ref = spec.Checkout.SHA
-				if spec.Checkout.Type == "branch" {
-					ref = "refs/heads/" + spec.Checkout.Name
-				}
-			}
-			repositoryURL, _ := url.Parse(spec.URL)
-			source, err := json.Marshal(gitRepositoryRuntimeSource{
-				Type: "git_repository",
-				GitInfo: gitRepositoryRuntimeInfo{
-					// URL-based resources use a generic Git type; signing requires it,
-					// while EM uses the explicit URL to access the repository.
-					Type: "git",
-					Repo: strings.TrimPrefix(repositoryURL.Path, "/"), URL: spec.URL, Ref: ref,
-				},
-				MountPath: spec.MountPath,
-			})
+			repository := runtimeRepository{ResourceExternalID: resource.ExternalID, Spec: spec}
+			source, err := repository.source(repository.ref())
 			if err != nil {
 				return managedAgentRuntimeResources{}, err
 			}
+			resolved.repositories = append(resolved.repositories, repository)
 			resolved.sources = append(resolved.sources, source)
 		case sessionresource.MemoryStoreType:
 			mount, ok := memoryRuntimeMountFromResource(resource.MemoryStore)
@@ -91,6 +75,40 @@ func resolveManagedAgentRuntimeResources(resources []db.SessionResource) (manage
 		return managedAgentRuntimeResources{}, err
 	}
 	return resolved, nil
+}
+
+type runtimeRepository struct {
+	ResourceExternalID string
+	Spec               sessionresource.GitRepositorySpec
+}
+
+// The EM wire contract uses the existing string ref. Preserve the
+// public branch intent with a fully qualified ref to avoid tag ambiguity.
+func (r runtimeRepository) ref() string {
+	if r.Spec.Checkout == nil {
+		return ""
+	}
+	if r.Spec.Checkout.Type == "branch" {
+		return "refs/heads/" + r.Spec.Checkout.Name
+	}
+	return r.Spec.Checkout.SHA
+}
+
+func (r runtimeRepository) source(ref string) (json.RawMessage, error) {
+	repositoryURL, err := url.Parse(r.Spec.URL)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(gitRepositoryRuntimeSource{
+		Type: "git_repository",
+		GitInfo: gitRepositoryRuntimeInfo{
+			// URL-based resources use a generic Git type; signing requires it,
+			// while EM uses the explicit URL to access the repository.
+			Type: "git",
+			Repo: strings.TrimPrefix(repositoryURL.Path, "/"), URL: r.Spec.URL, Ref: ref,
+		},
+		MountPath: r.Spec.MountPath,
+	})
 }
 
 func repositoryAttachedBefore(candidate, current db.SessionResource) bool {

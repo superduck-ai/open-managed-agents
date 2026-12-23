@@ -61,6 +61,11 @@ func prebuildError(err error) error {
 var (
 	errGitResourcesRequireMITM = errors.New("git resources require code_session.upstream_proxy_mitm_enabled")
 	errMemorySnapshotInvalid   = errors.New("memory mount snapshot is invalid")
+	errRepositoryMountCleanup  = errors.New("repository mount cleanup failed")
+	errRepositoryMountNone     = errors.New("no repository was mounted")
+	errRepositoryMountOwner    = errors.New("sandbox command user is invalid")
+	errRepositoryMountStatus   = errors.New("repository mount status is invalid")
+	errGitLeasesRequired       = errors.New("environment runner git lease issuer is required when repository mounts are enabled")
 )
 
 func invalidRequest(err error) error {

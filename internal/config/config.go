@@ -54,6 +54,7 @@ func Load() (Config, error) {
 
 	normalizeEnvironmentPrebuildConfig(&cfg.EnvironmentPrebuilds)
 	normalizeEnvironmentManagerArtifact(&cfg.EnvironmentRunner.ManagerArtifact)
+	normalizeRepositoryMounts(&cfg.EnvironmentRunner.RepositoryMounts)
 
 	if err := resolveConfigPaths(&cfg, configFileDirectory(configPath)); err != nil {
 		return Config{}, err
@@ -170,6 +171,9 @@ func validate(cfg Config) error {
 		return err
 	}
 	if err := validateEnvironmentManagerArtifact(cfg.EnvironmentRunner.ManagerArtifact); err != nil {
+		return err
+	}
+	if err := validateRepositoryMounts(cfg.EnvironmentRunner.RepositoryMounts, cfg.CodeSession); err != nil {
 		return err
 	}
 	return validateCodeSessionUpstreamProxyMITMConfig(cfg.CodeSession)

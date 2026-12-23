@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="GitLeaseMapper">
+    <select id="FindScope" result="optional" resultType="gitLeaseScopeRow">
+        SELECT
+            e.external_id AS environment_external_id,
+            e.config AS environment_config,
+            s.agent_snapshot AS agent_snapshot
+        FROM environment_sandboxes sandbox
+        JOIN environment_work work ON work.uuid = sandbox.work_uuid
+            AND work.organization_uuid = sandbox.organization_uuid
+            AND work.workspace_uuid = sandbox.workspace_uuid
+        JOIN sessions s ON s.uuid = work.session_uuid
+            AND s.organization_uuid = sandbox.organization_uuid
+            AND s.workspace_uuid = sandbox.workspace_uuid
+            AND s.archived_at IS NULL
+            AND s.deleted_at IS NULL
+            AND s.status &lt;&gt; 'terminated'
+        JOIN environments e ON e.uuid = sandbox.environment_uuid
+            AND e.organization_uuid = sandbox.organization_uuid
+            AND e.workspace_uuid = sandbox.workspace_uuid
+            AND e.deleted_at IS NULL
+        WHERE sandbox.uuid = #{sandboxUUID}
+          AND sandbox.organization_uuid = #{organizationUUID}
+          AND sandbox.workspace_uuid = #{workspaceUUID}
+          AND sandbox.state IN ('creating', 'running')
+          AND s.external_id = #{sessionExternalID}
+    </select>
+</mapper>

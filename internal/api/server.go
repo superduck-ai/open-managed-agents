@@ -30,6 +30,7 @@ import (
 	evaluationsapi "github.com/superduck-ai/open-managed-agents/internal/evaluations"
 	"github.com/superduck-ai/open-managed-agents/internal/files"
 	filestoreapi "github.com/superduck-ai/open-managed-agents/internal/filestore"
+	"github.com/superduck-ai/open-managed-agents/internal/gitlease"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/identities"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
@@ -139,6 +140,7 @@ type ServerDeps struct {
 	SandboxTimeoutExtender codesessions.SandboxTimeoutExtender
 	FilestoreCredentials   *filestoreapi.TokenCredentials
 	FilestoreService       *filestoreapi.Service
+	GitLeases              *gitlease.Credentials
 	VaultSecrets           *secrets.Service
 	Redis                  *redis.Client
 	SessionEventBus        sessionfanout.EventBus
@@ -277,6 +279,9 @@ func NewServer(deps ServerDeps) *Server {
 		return s.sessions.CreateChannelSession(ctx, principal, payload, binding)
 	})
 	s.codeSessions.WithOAuthCredentials(s.sessions.WaitForOAuthCredential)
+	if deps.GitLeases != nil {
+		s.codeSessions.WithGitEgress(deps.GitLeases)
+	}
 	channelService.WithOAuthProviders(envOAuthProviders, s.startChannelMCPOAuth)
 	codeSessionService.WithToolOAuthAvailability(channelService.AllowsToolOAuth)
 	if deps.SandboxLifecycle != nil {
@@ -305,6 +310,9 @@ func NewServer(deps ServerDeps) *Server {
 	}
 	router.Get("/.well-known/oauth-protected-resource/v2/ccr-sessions/{code_session_id}/mcp/*", s.codeSessions.HandleMCPProtectedResource)
 	s.registerVersionedAPIRoutes(router)
+	if deps.GitLeases != nil {
+		router.Route("/internal/v1/git-egress", s.codeSessions.RegisterGitEgressRoutes)
+	}
 	s.registerPlatformConsoleRoutes(router, workbenchLogger, mcpCatalogHandler, mcpServerHandler, evaluationHandler)
 	if deps.ToolCallContext != nil {
 		go s.codeSessions.RunToolCallMaintenance(deps.ToolCallContext)

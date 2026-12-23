@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/gitlease"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 )
@@ -56,19 +57,51 @@ func (e *MITMEgress) authorizeGitResource(ctx context.Context, identity EgressSe
 	if match == nil {
 		return false, nil
 	}
-	token, err := sessionresource.DecryptGitToken(ctx, e.env.secretSvc, secrets.ResourceBinding{
-		OrganizationUUID: identity.OrganizationUUID,
-		WorkspaceUUID:    identity.WorkspaceUUID,
-	}, match.SecretPayload)
-	if err != nil {
-		return false, gitResourceAuthorizationRejected(err)
-	}
-	// Anonymous resources must also discard client-supplied credentials.
-	req.Header.Del("Authorization")
-	if token != "" {
-		setGitSmartHTTPAuthorization(req.Header, token)
+	if err := e.setGitResourceAuthorization(ctx, identity.OrganizationUUID, identity.WorkspaceUUID, match, req.Header); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+func (e *MITMEgress) setGitResourceAuthorization(ctx context.Context, organizationUUID, workspaceUUID string, resource *db.SessionResource, header http.Header) error {
+	token, err := sessionresource.DecryptGitToken(ctx, e.env.secretSvc, secrets.ResourceBinding{
+		OrganizationUUID: organizationUUID,
+		WorkspaceUUID:    workspaceUUID,
+	}, resource.SecretPayload)
+	if err != nil {
+		return gitResourceAuthorizationRejected(err)
+	}
+	// Anonymous resources must also discard client-supplied credentials.
+	header.Del("Authorization")
+	if token != "" {
+		setGitSmartHTTPAuthorization(header, token)
+	}
+	return nil
+}
+
+func (e *MITMEgress) AuthorizeGitLease(ctx context.Context, grant gitlease.Grant, header http.Header) error {
+	if e == nil || e.gitStore == nil {
+		return gitResourceAuthorizationRejected(errGitResourceStoreUnavailable)
+	}
+	resources, err := e.gitStore.ListSessionResources(ctx, grant.WorkspaceUUID, grant.SessionExternalID)
+	if err != nil {
+		return err
+	}
+	for i := range resources {
+		resource := &resources[i]
+		if resource.ExternalID != grant.ResourceExternalID || resource.ResourceType != sessionresource.GitRepositoryType || resource.DeletedAt != nil {
+			continue
+		}
+		spec, err := sessionresource.StoredGitRepositorySpec(resource.GitHubRepository)
+		if err != nil {
+			return gitResourceAuthorizationRejected(err)
+		}
+		if spec.URL != grant.RepositoryURL {
+			break
+		}
+		return e.setGitResourceAuthorization(ctx, grant.OrganizationUUID, grant.WorkspaceUUID, resource, header)
+	}
+	return ErrGitLeaseRevoked
 }
 
 func (e *MITMEgress) loadGitResources(ctx context.Context, identity EgressSession) ([]db.SessionResource, error) {

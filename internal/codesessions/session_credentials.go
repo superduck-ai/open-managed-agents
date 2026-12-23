@@ -5,16 +5,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/x509"
 	"encoding/base64"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/common/signingkey"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -76,7 +74,7 @@ var processSessionCredentials struct {
 func NewSessionCredentials(cfg config.Config) (*SessionCredentials, error) {
 	keyFile := strings.TrimSpace(cfg.CodeSession.JWTSigningPrivateKeyFile)
 	if keyFile != "" {
-		privateKey, err := readSessionCredentialPrivateKey(keyFile)
+		privateKey, err := signingkey.ReadEd25519(keyFile, "code-session")
 		if err != nil {
 			return nil, err
 		}
@@ -106,27 +104,6 @@ func newSessionCredentials(privateKey ed25519.PrivateKey, now func() time.Time) 
 		kid:        "ed25519-" + base64.RawURLEncoding.EncodeToString(fingerprint[:]),
 		now:        now,
 	}
-}
-
-func readSessionCredentialPrivateKey(path string) (ed25519.PrivateKey, error) {
-	// 只接受一个无尾随数据的 PKCS#8 PRIVATE KEY block，避免模糊解析多个密钥。
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read code-session signing key: %w", err)
-	}
-	block, rest := pem.Decode(data)
-	if block == nil || block.Type != "PRIVATE KEY" || len(strings.TrimSpace(string(rest))) != 0 {
-		return nil, errors.New("code-session signing key must contain one PKCS#8 PRIVATE KEY PEM block")
-	}
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse code-session PKCS#8 signing key: %w", err)
-	}
-	privateKey, ok := parsed.(ed25519.PrivateKey)
-	if !ok {
-		return nil, errors.New("code-session signing key must be an Ed25519 private key")
-	}
-	return privateKey, nil
 }
 
 func (c *SessionCredentials) Issue(identity SessionCredentialIdentity) (string, error) {

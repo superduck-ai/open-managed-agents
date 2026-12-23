@@ -173,6 +173,16 @@ environment_runner:
   # Example:
   # git_ssh_to_https_hosts:
   #   - gitlab.xxxx.cn
+  # Mount Session Git repositories from the node's gitcasd instead of cloning them.
+  # Requires code_session.upstream_proxy_mitm_enabled, code_session.jwt_signing_private_key_file,
+  # a gitcasd on every sandbox node that trusts the matching public key, and a sandbox image
+  # whose rclone-filestore supports git mounts. Repositories that cannot be mounted within
+  # wait are cloned as before. See docs/design/be/repository-mounts.md.
+  repository_mounts:
+    enabled: false
+    ctl_address: "vsock:2:7420"
+    bulk_address: "vsock:2:7421"
+    wait: 1m
 
 code_session:
   # Set when a sandbox must call this service through a specific reachable URL.

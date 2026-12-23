@@ -5,18 +5,16 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/common/signingkey"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -149,7 +147,7 @@ var processFilestoreTokenCredentials struct {
 func NewTokenCredentials(cfg config.Config) (*TokenCredentials, error) {
 	keyFile := strings.TrimSpace(cfg.CodeSession.JWTSigningPrivateKeyFile)
 	if keyFile != "" {
-		privateKey, err := readFilestoreTokenPrivateKey(keyFile)
+		privateKey, err := signingkey.ReadEd25519(keyFile, "filestore")
 		if err != nil {
 			return nil, err
 		}
@@ -178,26 +176,6 @@ func newTokenCredentials(privateKey ed25519.PrivateKey) *TokenCredentials {
 		kid:        "ed25519-" + base64.RawURLEncoding.EncodeToString(fingerprint[:]),
 		now:        time.Now,
 	}
-}
-
-func readFilestoreTokenPrivateKey(path string) (ed25519.PrivateKey, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("read filestore signing key: %w", err)
-	}
-	block, rest := pem.Decode(data)
-	if block == nil || block.Type != "PRIVATE KEY" || len(strings.TrimSpace(string(rest))) != 0 {
-		return nil, errors.New("filestore signing key must contain one PKCS#8 PRIVATE KEY PEM block")
-	}
-	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse filestore PKCS#8 signing key: %w", err)
-	}
-	privateKey, ok := parsed.(ed25519.PrivateKey)
-	if !ok {
-		return nil, errors.New("filestore signing key must be an Ed25519 private key")
-	}
-	return privateKey, nil
 }
 
 // Issue 签发第一类读写 token；rclone 将返回值原样放入 Authorization Bearer header。

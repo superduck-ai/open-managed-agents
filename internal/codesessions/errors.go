@@ -285,3 +285,61 @@ func toolOAuthCredentialError(err error) error {
 	}
 	return err
 }
+
+func gitEgressLeaseInvalid(cause error) error {
+	return apperr.New(apperr.Unauthenticated, "Git lease is invalid", cause)
+}
+
+func gitEgressDenied(cause error) error {
+	return apperr.New(apperr.PermissionDenied, "Git repository access is not allowed", cause)
+}
+
+func gitEgressPolicyUnavailable(cause error) error {
+	return apperr.New(apperr.PermissionDenied, "Could not authorize the Git repository host", cause)
+}
+
+func gitEgressRequestInvalid(cause error) error {
+	return apperr.New(apperr.InvalidArgument, "Git request body is invalid", cause)
+}
+
+func gitEgressUnavailable(cause error) error {
+	return apperr.New(apperr.Unavailable, "Git repository is unavailable", cause)
+}
+
+func gitEgressScopeFailure(cause error) error {
+	if errors.Is(cause, db.ErrNotFound) {
+		return gitEgressDenied(cause)
+	}
+	return gitEgressUnavailable(cause)
+}
+
+func gitEgressAuthorizationFailure(cause error) error {
+	if errors.Is(cause, vaults.ErrGitLeaseRevoked) {
+		return gitEgressDenied(cause)
+	}
+	return gitEgressUnavailable(cause)
+}
+
+func gitEgressUpstreamFailure(status int) error {
+	cause := fmt.Errorf("git upstream returned HTTP %d", status)
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return gitEgressDenied(cause)
+	case http.StatusNotFound:
+		return apperr.New(apperr.NotFound, "Git repository not found", cause)
+	case http.StatusTooManyRequests:
+		return apperr.New(apperr.RateLimited, "Git repository host is rate limiting requests", cause)
+	default:
+		return gitEgressUnavailable(cause)
+	}
+}
+
+func gitEgressForwardFailure(cause error) error {
+	if app, ok := errors.AsType[*apperr.Error](cause); ok {
+		return app
+	}
+	if target, ok := errors.AsType[*upstreamProxyTargetError](cause); ok && target.status == http.StatusForbidden {
+		return gitEgressDenied(cause)
+	}
+	return gitEgressUnavailable(cause)
+}

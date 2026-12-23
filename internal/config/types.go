@@ -267,7 +267,15 @@ type EnvironmentRunnerConfig struct {
 	// HTTPS via GIT_CONFIG insteadOf (scp-like git@host: and ssh://git@host/).
 	// github.com is always included by the environment-manager launcher.
 	// After config Load/validate, entries are trimmed and lower-cased in place.
-	GitSSHtoHTTPSHosts []string `yaml:"git_ssh_to_https_hosts"`
+	GitSSHtoHTTPSHosts []string               `yaml:"git_ssh_to_https_hosts"`
+	RepositoryMounts   RepositoryMountsConfig `yaml:"repository_mounts"`
+}
+
+type RepositoryMountsConfig struct {
+	Enabled     bool          `yaml:"enabled"`
+	CtlAddress  string        `yaml:"ctl_address"`
+	BulkAddress string        `yaml:"bulk_address"`
+	Wait        time.Duration `yaml:"wait"`
 }
 
 type EnvironmentManagerArtifactConfig struct {

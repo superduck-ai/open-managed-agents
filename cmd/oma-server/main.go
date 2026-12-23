@@ -28,6 +28,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/environments"
 	"github.com/superduck-ai/open-managed-agents/internal/evaluations"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
+	"github.com/superduck-ai/open-managed-agents/internal/gitlease"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/identities"
 	"github.com/superduck-ai/open-managed-agents/internal/invitations"
@@ -169,6 +170,10 @@ func run(bootstrap *slog.Logger) (err error) {
 	if err != nil {
 		return fmt.Errorf("load filestore credentials: %w", err)
 	}
+	gitLeases, err := loadGitLeases(cfg)
+	if err != nil {
+		return fmt.Errorf("load git lease credentials: %w", err)
+	}
 	vaultSecrets, err := secretservice.New(cfg.Vault.MasterKey)
 	if err != nil {
 		return fmt.Errorf("load vault secrets service: %w", err)
@@ -201,6 +206,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		CodeSessions:                  runnerCodeSessions,
 		Skills:                        skillsapi.NewRuntimeResolver(database),
 		FilestoreTokens:               filestoreCredentials,
+		GitLeases:                     gitLeases,
 		Logger:                        environmentLogger,
 		UpstreamProxyCACertificatePEM: codeRuntime.upstreamProxyCAPEM,
 	})
@@ -290,6 +296,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		SandboxProvisioner:     environmentRunner,
 		FilestoreCredentials:   filestoreCredentials,
 		FilestoreService:       filestoreService,
+		GitLeases:              gitLeases,
 		VaultSecrets:           vaultSecrets,
 		Redis:                  redisClient,
 		SessionEventBus:        sessionEventBus,
@@ -560,4 +567,11 @@ func startSessionPorts(ctx context.Context, cfg config.Config, redisClient *redi
 		ResponseIdleTimeout: cfg.SessionPorts.ResponseIdleTimeout,
 	})
 	return settings, runtime, err
+}
+
+func loadGitLeases(cfg config.Config) (*gitlease.Credentials, error) {
+	if !cfg.EnvironmentRunner.RepositoryMounts.Enabled {
+		return nil, nil
+	}
+	return gitlease.NewCredentials(cfg.CodeSession.JWTSigningPrivateKeyFile)
 }

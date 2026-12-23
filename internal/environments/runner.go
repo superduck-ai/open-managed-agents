@@ -20,6 +20,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
+	"github.com/superduck-ai/open-managed-agents/internal/gitlease"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
@@ -64,6 +65,10 @@ type FilestoreTokenIssuer interface {
 	IssueReadonly(filestore.TokenIdentity) (string, error)
 }
 
+type GitLeaseIssuer interface {
+	Issue(gitlease.Grant) (string, error)
+}
+
 // RunnerDependencies contains the complete set of collaborators required by a
 // Runner. NewRunner validates these once so runtime branches do not silently
 // disable Code Session, skill, or filestore behavior when a dependency is nil.
@@ -74,6 +79,7 @@ type RunnerDependencies struct {
 	CodeSessions                  CodeSessionRuntime
 	Skills                        RuntimeSkillResolver
 	FilestoreTokens               FilestoreTokenIssuer
+	GitLeases                     GitLeaseIssuer
 	Logger                        *slog.Logger
 	UpstreamProxyCACertificatePEM []byte
 }
@@ -85,6 +91,7 @@ type Runner struct {
 	codeSessions       CodeSessionRuntime
 	skills             RuntimeSkillResolver
 	filestoreTokens    FilestoreTokenIssuer
+	gitLeases          GitLeaseIssuer
 	managerArtifacts   *managerArtifactSource
 	logger             *slog.Logger
 	upstreamProxyCAPEM []byte
@@ -93,7 +100,9 @@ type Runner struct {
 type managedAgentLaunchPreparation struct {
 	Session               db.Session
 	SessionConfig         json.RawMessage
+	ManagerConfig         json.RawMessage
 	RuntimeSources        []json.RawMessage
+	Repositories          []runtimeRepository
 	WorkDir               string
 	Title                 string
 	RecoveryCodeSessionID string
@@ -127,6 +136,8 @@ func NewRunner(deps RunnerDependencies) (*Runner, error) {
 		return nil, errors.New("environment runner skill resolver is required")
 	case deps.FilestoreTokens == nil:
 		return nil, errors.New("environment runner filestore token issuer is required")
+	case deps.Config.EnvironmentRunner.RepositoryMounts.Enabled && deps.GitLeases == nil:
+		return nil, errGitLeasesRequired
 	case deps.Config.CodeSession.UpstreamProxyMITMEnabled && len(deps.UpstreamProxyCACertificatePEM) == 0:
 		return nil, errors.New("environment runner upstream proxy CA certificate is required when MITM is enabled")
 	}
@@ -143,6 +154,7 @@ func NewRunner(deps RunnerDependencies) (*Runner, error) {
 		codeSessions:       deps.CodeSessions,
 		skills:             deps.Skills,
 		filestoreTokens:    deps.FilestoreTokens,
+		gitLeases:          deps.GitLeases,
 		managerArtifacts:   newManagerArtifactSource(deps.Config.EnvironmentRunner.ManagerArtifact, nil, logger),
 		logger:             logger,
 		upstreamProxyCAPEM: upstreamProxyCAPEM,
@@ -456,6 +468,11 @@ func (r *Runner) prepareSandboxRuntime(
 	}
 	if !provisionPackages {
 		stages = append(stages, runnerStage{name: "filestore", run: mountFilesystem})
+	}
+	if r.mountsRepositories(preparation) {
+		stages = append(stages, runnerStage{name: "repositories", run: func(ctx context.Context) error {
+			return r.mountSessionRepositories(ctx, runtimeCtx, record, providerSandboxID, preparation)
+		}})
 	}
 	if err := run.parallel(ctx, stages); err != nil {
 		r.failCreatedSandbox(ctx, record, work, providerSandboxID, err)
@@ -777,6 +794,7 @@ func (r *Runner) prepareManagedAgentLaunch(
 		Session:               session,
 		SessionConfig:         sessionConfig,
 		RuntimeSources:        runtimeResources.sources,
+		Repositories:          runtimeResources.repositories,
 		WorkDir:               workDir,
 		Title:                 title,
 		RecoveryCodeSessionID: recoveryCodeSessionID,
@@ -870,7 +888,7 @@ func (r *Runner) createManagedAgentRuntimeLaunch(
 		return managedAgentRuntimeLaunch{CodeSessionID: local.CodeSessionID, PublicSessionID: local.PublicSessionID, SDKURLPath: local.SDKURLPath, Recovered: preparation.RecoveryCodeSessionID != "", Credentials: local, Manager: manager}, nil
 	}
 	runtimeSessionConfig, err := buildManagedAgentRuntimeMCPConfig(
-		preparation.SessionConfig,
+		preparation.managerSessionConfig(),
 		local.CodeSessionID,
 		local.SessionIngressToken,
 		r.cfg,

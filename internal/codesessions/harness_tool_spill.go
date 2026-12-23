@@ -14,6 +14,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/sandboxmount"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 const (
@@ -121,4 +122,45 @@ func HarnessSnapshotCanReadSpill(snapshot json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+func spillHarnessToolOutput(ctx context.Context, toolName, callID, text string, spillStore toolpolicy.SpillStore, sessionExternalID string) (string, bool) {
+	if strings.EqualFold(toolName, "read") {
+		return "", false
+	}
+	if spillStore == nil || sessionExternalID == "" {
+		return "", false
+	}
+	if toolName == "" {
+		toolName = "tool"
+	}
+	ref, err := spillStore.SaveText(ctx, toolpolicy.SaveTextSpill{
+		Owner: toolpolicy.SpillOwner{SessionID: sessionExternalID},
+		Source: toolpolicy.SpillSource{
+			Kind:     "tool",
+			ToolName: toolName,
+			CallID:   callID,
+			Label:    "result",
+		},
+		SuggestedName: toolName + ".txt",
+		Content:       text,
+	})
+	if err != nil {
+		return "", false
+	}
+	return toolpolicy.FormatSpilledText(text, sessioncontract.HarnessToolResultSpillPreviewMaxBytes, ref)
+}
+
+func applyHarnessToolOutputLimit(ctx context.Context, toolName, callID, text string, spillStore toolpolicy.SpillStore, sessionExternalID string) string {
+	if len(text) <= sessioncontract.HarnessToolResultMaxBytes {
+		return text
+	}
+	if spilled, ok := spillHarnessToolOutput(ctx, toolName, callID, text, spillStore, sessionExternalID); ok {
+		return spilled
+	}
+	return toolpolicy.TruncateToolOutput(text, sessioncontract.HarnessToolResultMaxBytes, 0, "\n[Tool result truncated]")
+}
+
+func truncateHarnessMCPOutput(value string) string {
+	return toolpolicy.TruncateToolOutput(value, sessioncontract.HarnessToolResultMaxBytes, 0, "\n[Tool result truncated]")
 }

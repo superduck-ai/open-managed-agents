@@ -69,14 +69,14 @@ func TestRetryExtensionNormalModeBudgetAndReset(t *testing.T) {
 			return harness.ModelAttemptResult{}, llm.NewError(llm.CodeServer, "502", nil)
 		default:
 			return harness.ModelAttemptResult{
-				Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "recovered"}},
+				Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("recovered")},
 			}, nil
 		}
 	})
 	if err != nil {
 		t.Fatalf("ExecuteModel failed: %v", err)
 	}
-	if outcome.Attempts != 3 || outcome.Completed.Message.Text != "recovered" {
+	if outcome.Attempts != 3 || outcome.Completed.Message.TextContent("\n") != "recovered" {
 		t.Fatalf("unexpected outcome: %+v", outcome)
 	}
 	if !slices.Equal(sleepDelays, []time.Duration{250 * time.Millisecond, 200 * time.Millisecond}) {
@@ -237,11 +237,7 @@ func TestRetryExtensionAlwaysModeDelegatesDownstreamFirstAndComposesWithRecovery
 				{Type: "image", MediaType: "image/png", Data: "YWJj"},
 				{Type: "text", Text: strings.Repeat("old context ", 80)},
 			},
-		},
-		harness.AssistantMessage{Text: strings.Repeat("ack ", 80)},
-		harness.UserMessage{Text: strings.Repeat("next ", 80)},
-		harness.AssistantMessage{Text: strings.Repeat("ack2 ", 80)},
-		harness.UserMessage{Text: "latest"},
+		}, harness.TextAssistantMessage(strings.Repeat("ack ", 80)), harness.UserMessage{Text: strings.Repeat("next ", 80)}, harness.TextAssistantMessage(strings.Repeat("ack2 ", 80)), harness.UserMessage{Text: "latest"},
 	}
 
 	attempt := 0
@@ -265,14 +261,14 @@ func TestRetryExtensionAlwaysModeDelegatesDownstreamFirstAndComposesWithRecovery
 				t.Fatal("expected compacted history")
 			}
 			return harness.ModelAttemptResult{
-				Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "all recovered"}},
+				Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("all recovered")},
 			}, nil
 		}
 	})
 	if err != nil {
 		t.Fatalf("composed ExecuteModel failed: %v", err)
 	}
-	if outcome.Attempts != 4 || retryCount != 1 || outcome.Completed.Message.Text != "all recovered" {
+	if outcome.Attempts != 4 || retryCount != 1 || outcome.Completed.Message.TextContent("\n") != "all recovered" {
 		t.Fatalf("composed outcome=%+v retryCount=%d", outcome, retryCount)
 	}
 }

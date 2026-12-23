@@ -31,8 +31,8 @@ func instrument(path string, loss, compact bool) (string, error) {
 	} else if strings.HasSuffix(path, toolWorkerPath) {
 		toolLossEdits(edits)
 	} else if filepath.Base(path) == "cloud_harness_turns.go" {
-		edits = map[string]string{"convMapper := NewHarnessConversationMapper(executor)": `if window,ok:=ctx.(interface{PauseClaim(string)});ok{window.PauseClaim("claim-cancel")}
- convMapper := NewHarnessConversationMapper(executor)`}
+		edits = map[string]string{"watermark, err := claimResultWatermark(ctx, executor, ref, claimed)": `if window,ok:=ctx.(interface{PauseClaim(string)});ok{window.PauseClaim("claim-cancel")}
+ watermark, err := claimResultWatermark(ctx, executor, ref, claimed)`}
 		edits["return claim, claimFailure(ctx, phase, err)"] = `if window,ok:=ctx.(interface{PauseClaim(string)});ok&&err==nil&&claim.Lease.Epoch>0{
  window.PauseClaim("claim-committed")
  err=ctx.Err()
@@ -71,9 +71,9 @@ func instrument(path string, loss, compact bool) (string, error) {
  shutdown := result.shutdownModel(ctx, claim)`
 		edits["task, state, err := w.database.HarnessTurnTask(ctx, lease.Ref)"] = `task, state, err := w.database.HarnessTurnTask(ctx, lease.Ref)
  probe.Trace(message,"task_read",err)`
-		edits["runErr = w.executeWork(withControlWatcher(runCtx, watcher), claim, token, input)"] = `if probe.PauseBeforeWork(runCtx,claim.Lease) {
+		edits["settledState, runErr = w.executeWork(withControlWatcher(runCtx, watcher), claim, token, input)"] = `if probe.PauseBeforeWork(runCtx,claim.Lease) {
  runErr=runCtx.Err()
- }else{runErr=w.executeWork(withControlWatcher(runCtx,watcher),claim,token,input)}`
+ }else{settledState,runErr=w.executeWork(withControlWatcher(runCtx,watcher),claim,token,input)}`
 		edits["return w.database.ReleaseHarnessTurn(ctx, lease)"] = `probe.Trace(message,"release_start",nil)
  releaseCtx:=probe.ReleaseContext(ctx,message,lease)
  err := w.database.ReleaseHarnessTurn(releaseCtx, lease)
@@ -115,7 +115,7 @@ func instrument(path string, loss, compact bool) (string, error) {
  probe.Send("model-commit",req.claim.Lease,0)`
 	} else if filepath.Base(path) == "compaction_extensions.go" {
 		anchor := "if w.historyCache != nil {\n\t\tw.historyCache.EvictThread(string(event.ThreadID))\n\t}"
-		edits[anchor] = `probe.Send("F12-after",scope.claim.Lease,0)
+		edits[anchor] = `probe.Send("F12-after",exec.params.claim.Lease,0)
  ` + anchor
 	} else if filepath.Base(path) == "mcp_proxy.go" {
 		anchor := "transport := h.mcpProxyTransport"

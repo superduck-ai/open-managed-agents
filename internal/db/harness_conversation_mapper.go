@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 )
 
@@ -35,11 +36,12 @@ type harnessConversationThread struct {
 }
 
 type harnessWatermarkRow struct {
-	TailSeq             int64      `db:"tail_seq"`
-	CheckpointSeq       int64      `db:"checkpoint_seq"`
-	CompactedThroughSeq int64      `db:"compacted_through_seq"`
-	LatestMessageAt     *time.Time `db:"latest_message_at"`
-	ServerNow           *time.Time `db:"server_now"`
+	TailSeq             int64           `db:"tail_seq"`
+	CheckpointSeq       int64           `db:"checkpoint_seq"`
+	CompactedThroughSeq int64           `db:"compacted_through_seq"`
+	LatestMessageAt     *time.Time      `db:"latest_message_at"`
+	ServerNow           *time.Time      `db:"server_now"`
+	TokenAnchor         json.RawMessage `db:"token_anchor"`
 }
 
 type harnessWatermarkUpdateParams struct {
@@ -69,8 +71,6 @@ type HarnessConversationMapper interface {
 	FindWatermark(ctx context.Context, key harnessThreadKey) (harnessWatermarkRow, bool, error)
 	LockThread(ctx context.Context, key harnessThreadKey) (harnessConversationThread, error)
 	InsertThread(ctx context.Context, key harnessThreadKey, thread harnessConversationThread) error
-	CloseThread(ctx context.Context, key harnessThreadKey) error
-	MarkCompaction(ctx context.Context, key harnessThreadKey) error
 	LoadEntriesRange(ctx context.Context, key harnessThreadKey, afterSeq, upToSeq *int64) ([]harnessSequencedEntryRow, error)
 	FindEntryByID(ctx context.Context, key harnessThreadKey, entryID string) (harnessSequencedEntryRow, bool, error)
 	HasEntryID(ctx context.Context, key harnessThreadKey, entryID string) (bool, error)
@@ -80,6 +80,8 @@ type HarnessConversationMapper interface {
 	FindVisibleMessageByID(ctx context.Context, key harnessThreadKey, entryID string) (string, bool, error)
 	HasVisibleMessageID(ctx context.Context, key harnessThreadKey, entryID string) (bool, error)
 	ListTurnMessages(ctx context.Context, key harnessThreadKey, turnUUID string) ([]string, error)
+	SaveTransition(ctx context.Context, key harnessThreadKey, watermark harnessWatermarkUpdateParams, state harnessStateRow) error
+	AppendInterruptedTransition(ctx context.Context, key harnessThreadKey, turnUUID *string, entryIDs, kinds, data []string, baseSeq int64, latestMessageAt *time.Time, state harnessStateRow) (int64, error)
 	AppendEntries(ctx context.Context, key harnessThreadKey, turnUUID *string, entryIDs, kinds, data []string, baseSeq int64) (int64, error)
 	UpdateWatermarks(ctx context.Context, key harnessThreadKey, params harnessWatermarkUpdateParams) error
 	FindLatestVisibleMessageAt(ctx context.Context, key harnessThreadKey) (harnessMessageTimeRow, bool, error)

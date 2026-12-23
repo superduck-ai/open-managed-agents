@@ -41,7 +41,10 @@ func TestHarnessSkillInjectedMessagesAndHiddenResultPostgres(t *testing.T) {
 	}
 	skillCall := harness.ToolCall{ID: "toolu_skill", Name: sessioncontract.HarnessSkillTool, Arguments: `{"name":"pdf"}`}
 	completion := &HarnessModelCompletion{
-		Message:          harness.AssistantMessage{Calls: []harness.ToolCall{skillCall}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(skillCall)}),
+
 		Pending:          harness.ToolWork{Calls: []harness.ToolCall{skillCall}},
 		UserText:         "Use pdf skill",
 		InjectedMessages: injected,

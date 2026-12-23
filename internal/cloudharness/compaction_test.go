@@ -1,6 +1,9 @@
 package cloudharness
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestShouldAutoCompactMatchesCrushThresholds(t *testing.T) {
 	cases := []struct {
@@ -46,12 +49,14 @@ func TestStepContextTokensUsesAllCacheBucketsOrFallback(t *testing.T) {
 
 func TestEstimatePromptAndAssistantTokens(t *testing.T) {
 	history := []Message{
-		UserMessage{Text: "hello world"},
-		AssistantMessage{Text: "running", Calls: []ToolCall{{ID: "c1", Name: "Bash", Arguments: `{"command":"pwd"}`}}},
+		UserMessage{Text: "hello world"}, NewAssistantMessage([]AssistantBlock{TextAssistantBlock("running"), ToolCallAssistantBlock(ToolCall{ID: "c1", Name: "Bash",
+			Arguments: `{"command":"pwd"}`,
+		})}),
+
 		ToolResult{CallID: "c1", Text: "/workspace"},
 	}
 	promptTokens := EstimatePromptTokens("system prompt", history, "time reminder")
-	assistantTokens := EstimateAssistantTokens(AssistantMessage{Text: "finished"})
+	assistantTokens := EstimateAssistantTokens(TextAssistantMessage("finished"))
 	if promptTokens <= 0 || assistantTokens <= 0 {
 		t.Fatalf("estimated tokens must be positive: prompt=%d assistant=%d", promptTokens, assistantTokens)
 	}
@@ -61,9 +66,24 @@ func TestEstimatePromptAndAssistantTokens(t *testing.T) {
 }
 
 func TestSummaryMessageUsesUserRole(t *testing.T) {
-	var msg Message = summaryMessage("checkpoint")
+	var msg Message = SummaryMessage("checkpoint")
 	user, ok := msg.(UserMessage)
 	if !ok || user.Text != "[Compacted conversation summary]\ncheckpoint" {
 		t.Fatalf("summary message = %#v, want UserMessage", msg)
+	}
+}
+
+func TestValidateCompactionCheckpoint(t *testing.T) {
+	if err := ValidateCompactionCheckpoint("", 1, 0, 2); !errors.Is(err, ErrInvalidHistoryOrder) {
+		t.Fatalf("empty summary err = %v, want ErrInvalidHistoryOrder", err)
+	}
+	if err := ValidateCompactionCheckpoint("overflow", 5, 0, 2); !errors.Is(err, ErrInvalidHistoryOrder) {
+		t.Fatalf("overflow cut err = %v, want ErrInvalidHistoryOrder", err)
+	}
+	if err := ValidateCompactionCheckpoint("regressed", 1, 2, 3); !errors.Is(err, ErrInvalidHistoryOrder) {
+		t.Fatalf("regressed cut err = %v, want ErrInvalidHistoryOrder", err)
+	}
+	if err := ValidateCompactionCheckpoint("valid", 2, 1, 3); err != nil {
+		t.Fatalf("valid checkpoint err = %v, want nil", err)
 	}
 }

@@ -59,8 +59,7 @@ func testConversationHistory(turns int, body string) []harness.Message {
 	history := make([]harness.Message, 0, turns*2)
 	for turn := 1; turn <= turns; turn++ {
 		history = append(history,
-			harness.UserMessage{Text: fmt.Sprintf("%s user %d", body, turn)},
-			harness.AssistantMessage{Text: fmt.Sprintf("%s assistant %d", body, turn)},
+			harness.UserMessage{Text: fmt.Sprintf("%s user %d", body, turn)}, harness.TextAssistantMessage(fmt.Sprintf("%s assistant %d", body, turn)),
 		)
 	}
 	return history
@@ -71,11 +70,13 @@ func testToolConversationHistory(turns int) []harness.Message {
 	for turn := 1; turn <= turns; turn++ {
 		callID := harness.ToolCallID(fmt.Sprintf("call-%d", turn))
 		history = append(history,
-			harness.UserMessage{Text: strings.Repeat(fmt.Sprintf("request %d ", turn), 300)},
-			harness.AssistantMessage{
-				Text:  strings.Repeat(fmt.Sprintf("calling %d ", turn), 300),
-				Calls: []harness.ToolCall{{ID: callID, Name: "read", Arguments: "{}"}},
-			},
+			harness.UserMessage{Text: strings.Repeat(fmt.Sprintf("request %d ", turn), 300)}, harness.NewAssistantMessage([]harness.
+				AssistantBlock{harness.
+				TextAssistantBlock(strings.Repeat(fmt.Sprintf("calling %d ",
+					turn), 300)), harness.
+				ToolCallAssistantBlock(harness.ToolCall{ID: callID, Name: "read",
+					Arguments: "{}"})}),
+
 			harness.ToolResult{CallID: callID, Text: strings.Repeat(fmt.Sprintf("result %d ", turn), 300)},
 		)
 	}
@@ -571,9 +572,7 @@ func TestBasicPressureRetentionPrunerAndToolPairing(t *testing.T) {
 	}
 
 	runtimeSnapshotHistory := []harness.Message{
-		harness.UserMessage{Text: "older user message"},
-		harness.AssistantMessage{Text: "older assistant reply"},
-		harness.UserMessage{Text: "latest user request"},
+		harness.UserMessage{Text: "older user message"}, harness.TextAssistantMessage("older assistant reply"), harness.UserMessage{Text: "latest user request"},
 		harness.UserMessage{
 			Text: "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n" + strings.Repeat("x", 4000),
 			Source: &harness.UserMessageSource{
@@ -594,8 +593,10 @@ func TestBasicPressureRetentionPrunerAndToolPairing(t *testing.T) {
 		t.Fatalf("SelectCompactableRange compacted latest user request: got [%d..%d], want [0..1]", runtimeRange.Start, runtimeRange.End)
 	}
 
-	indivisible := []harness.Message{
-		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "single", Name: "read", Arguments: "{}"}}},
+	indivisible := []harness.Message{harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ToolCallAssistantBlock(harness.ToolCall{ID: "single", Name: "read", Arguments: "{}"})}),
+
 		harness.ToolResult{CallID: "single", Text: "result"},
 	}
 	if res, _, err := engine.CompactIfNeeded(t.Context(), basic.CompactRequest{
@@ -652,8 +653,12 @@ func TestBasicPressureRetentionPrunerAndToolPairing(t *testing.T) {
 		t.Fatal(err)
 	}
 	oversized := []harness.Message{
-		harness.UserMessage{Text: "older"},
-		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "big", Name: "bash", Arguments: "{}"}}},
+		harness.UserMessage{Text: "older"}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "big", Name: "bash",
+				Arguments: "{}",
+			})}),
+
 		harness.ToolResult{CallID: "big", Text: strings.Repeat("X", 3_000)},
 	}
 	if res, updated, err := prunerEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
@@ -766,7 +771,7 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 		if !strings.Contains(req.History[0].(harness.UserMessage).Text, "RECOVERY CHECKPOINT") {
 			t.Errorf("retried request missing recovery checkpoint: %+v", req.History[0])
 		}
-		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "recovered"}}}, nil
+		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("recovered")}}, nil
 	})
 	if err != nil || outcome.Attempts != 2 || summaryCalls != 1 {
 		t.Fatalf("overflow recovery = (attempts=%d, summaryCalls=%d, err=%v)", outcome.Attempts, summaryCalls, err)
@@ -783,8 +788,12 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 		ModelID:       "mock",
 		ContextWindow: 100_000,
 		History: []harness.Message{
-			harness.UserMessage{Text: strings.Repeat("old ", 200)},
-			harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c1", Name: "bash", Arguments: "{}"}}},
+			harness.UserMessage{Text: strings.Repeat("old ", 200)}, harness.NewAssistantMessage([]harness.
+				AssistantBlock{harness.
+				ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "bash",
+					Arguments: "{}"},
+				)}),
+
 			harness.ToolResult{CallID: "c1", Text: strings.Repeat("Z", 300)},
 		},
 	}, func(_ context.Context, req harness.ModelRequest) (harness.ModelAttemptResult, error) {
@@ -795,7 +804,7 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 		if !strings.Contains(req.History[2].(harness.ToolResult).Text, pruner.Marker) {
 			t.Errorf("expected pruned tool result on retry after summary failure")
 		}
-		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "ok"}}}, nil
+		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("ok")}}, nil
 	})
 	summaryErr = nil
 	if err != nil || pruneFallbackAttempts != 2 {
@@ -842,9 +851,7 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	visualHistory := []harness.Message{
-		harness.UserMessage{Blocks: []harness.UserContentBlock{testImageBlock("v1"), testImageBlock("v2")}},
-		harness.AssistantMessage{Text: "ok"},
-		harness.UserMessage{Text: strings.Repeat("recent tail ", 10)},
+		harness.UserMessage{Blocks: []harness.UserContentBlock{testImageBlock("v1"), testImageBlock("v2")}}, harness.TextAssistantMessage("ok"), harness.UserMessage{Text: strings.Repeat("recent tail ", 10)},
 	}
 	visualRes, _, err := visualEngine.CompactIfNeeded(t.Context(), basic.CompactRequest{
 		ThreadID:      "t-visual",
@@ -885,7 +892,7 @@ func TestBasicAutomaticListenersOverflowRecoveryAndModelSwitch(t *testing.T) {
 	recompact, err := recompactEngine.CompactNow(t.Context(), basic.CompactRequest{
 		ThreadID: "t-recompact",
 		Target:   basic.ModelTarget{Provider: "small", Model: "small"},
-		History:  append(initialHistory, harness.UserMessage{Text: strings.Repeat("more ", 200)}, harness.AssistantMessage{Text: "done"}),
+		History:  append(initialHistory, harness.UserMessage{Text: strings.Repeat("more ", 200)}, harness.TextAssistantMessage("done")),
 	}, "cmd-recompact")
 	if err != nil || recompact == nil || recompact.SourceCommandID != "cmd-recompact" {
 		t.Fatalf("re-compacting checkpoint head = (%+v, %v)", recompact, err)
@@ -963,7 +970,7 @@ func TestOverflowRetriesScopedPerExecutionAndIndependentOfOtherRetries(t *testin
 		case 3:
 			return harness.ModelAttemptResult{}, &basic.ContextWindowExceededError{}
 		default:
-			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "recovered"}}}, nil
+			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("recovered")}}, nil
 		}
 	})
 	if err != nil || outcome.Attempts != 4 || summaryCalls != 2 {
@@ -978,13 +985,13 @@ type fakePromptModel struct {
 
 func (m *fakePromptModel) Complete(_ context.Context, history []harness.Message) (harness.ModelCompleted, error) {
 	m.lastReq = harness.ModelRequest{History: history}
-	return harness.ModelCompleted{Message: harness.AssistantMessage{Text: m.reply}}, nil
+	return harness.ModelCompleted{Message: harness.TextAssistantMessage(m.reply)}, nil
 }
 
 func (m *fakePromptModel) CompletePrompt(_ context.Context, req harness.ModelRequest) (harness.ModelCompleted, error) {
 	m.lastReq = req
 	return harness.ModelCompleted{
-		Message: harness.AssistantMessage{Text: m.reply},
+		Message: harness.TextAssistantMessage(m.reply),
 		Usage:   &harness.Usage{InputTokens: 20, OutputTokens: 5},
 	}, nil
 }
@@ -1132,8 +1139,12 @@ func TestBasicModelSummarizerAutoFalseZeroOverflowAndAdapterDefaultReserve(t *te
 		ModelID:       "mock",
 		ContextWindow: 100_000,
 		History: []harness.Message{
-			harness.UserMessage{Text: strings.Repeat("old ", 200)},
-			harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c1", Name: "bash", Arguments: "{}"}}},
+			harness.UserMessage{Text: strings.Repeat("old ", 200)}, harness.NewAssistantMessage([]harness.
+				AssistantBlock{harness.
+				ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "bash",
+					Arguments: "{}"},
+				)}),
+
 			harness.ToolResult{CallID: "c1", Text: strings.Repeat("Z", 300)},
 		},
 	}, func(context.Context, harness.ModelRequest) (harness.ModelAttemptResult, error) {
@@ -1163,6 +1174,7 @@ func TestBasicPreStepPriorityOnCompactedAndStreamedOverflowGuard(t *testing.T) {
 
 	var events []basic.CompactionEvent
 	var downstreamSeenLen int
+	confirmed := false
 	sum, _ := stubSummarizer("PRE_STEP_HANDOFF", nil)
 	engine, err := basic.NewEngine(basic.Options{
 		Priority:        200,
@@ -1174,8 +1186,9 @@ func TestBasicPreStepPriorityOnCompactedAndStreamedOverflowGuard(t *testing.T) {
 			},
 		},
 		Summarizer: sum,
-		OnCompacted: func(_ context.Context, event basic.CompactionEvent) {
+		OnCompacted: func(_ context.Context, event basic.CompactionEvent) bool {
 			events = append(events, event)
+			return confirmed
 		},
 	})
 	if err != nil {
@@ -1191,13 +1204,19 @@ func TestBasicPreStepPriorityOnCompactedAndStreamedOverflowGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decision, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
+	input := harness.PrepareStepInput{
 		ThreadID:      "t-pre-order",
 		Provider:      "mock",
 		ModelID:       "mock",
 		ContextWindow: 1_000,
 		History:       testConversationHistory(6, ""),
-	})
+	}
+	if _, err := pipeline.PrepareStep(t.Context(), input); err == nil || downstreamSeenLen != 0 || len(events) != 1 {
+		t.Fatalf("unconfirmed summary reached next step: err=%v downstream=%d events=%d", err, downstreamSeenLen, len(events))
+	}
+	events = nil
+	confirmed = true
+	decision, err := pipeline.PrepareStep(t.Context(), input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1368,9 +1387,7 @@ func TestCompactPressureResetsMeterThreadAfterSummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	history := []harness.Message{
-		harness.UserMessage{Text: strings.Repeat("turn1 ", 200)},
-		harness.AssistantMessage{Text: strings.Repeat("reply1 ", 200)},
-		harness.UserMessage{Text: strings.Repeat("turn2 ", 200)},
+		harness.UserMessage{Text: strings.Repeat("turn1 ", 200)}, harness.TextAssistantMessage(strings.Repeat("reply1 ", 200)), harness.UserMessage{Text: strings.Repeat("turn2 ", 200)},
 	}
 	res, updated, err := engine.CompactIfNeeded(t.Context(), basic.CompactRequest{
 		ThreadID:      "t-reset",

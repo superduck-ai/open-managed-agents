@@ -76,11 +76,14 @@ type HarnessModelFinal struct {
 	Compact             bool                     `json:"compact,omitempty"`
 	HitMaxTokens        bool                     `json:"hit_max_tokens,omitempty"`
 	PreCompactionTokens int64                    `json:"pre_compaction_tokens,omitempty"`
+	CompactedThroughSeq int64                    `json:"compacted_through_seq,omitempty"`
 	Summary             string                   `json:"summary,omitempty"`
 	TokenAnchor         *db.HarnessTokenAnchor   `json:"token_anchor,omitempty"`
 	DeferredRetry       *db.HarnessLLMRetryState `json:"deferred_retry,omitempty"`
 	TerminalError       bool                     `json:"terminal_error,omitempty"`
 	PublicErrorType     string                   `json:"public_error_type,omitempty"`
+	UserText            string                   `json:"user_text,omitempty"`
+	UserInputResolved   bool                     `json:"user_input_resolved,omitempty"`
 }
 
 func (s *Service) ApplyHarnessModelFrame(ctx context.Context, request *ModelRequest, frame HarnessModelFrame) error {
@@ -132,10 +135,13 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		harnessHitMaxTokens:        f.HitMaxTokens,
 		harnessPreCompactionTokens: f.PreCompactionTokens,
 		harnessCompactionSummary:   f.Summary,
+		harnessCompactedThroughSeq: f.CompactedThroughSeq,
 		harnessTokenAnchor:         f.TokenAnchor,
 		harnessDeferredRetry:       f.DeferredRetry,
 		harnessTerminalError:       f.TerminalError,
 		harnessPublicErrorType:     f.PublicErrorType,
+		harnessUserText:            f.UserText,
+		harnessUserInputResolved:   f.UserInputResolved,
 	}
 	if f.RequestHeader != nil {
 		result.harnessRequestHeader = &harness.MessageWithID{

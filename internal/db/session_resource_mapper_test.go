@@ -245,6 +245,17 @@ func TestSessionResourceMapperBuilderContracts(t *testing.T) {
 			},
 		},
 		{
+			name: "insert directories batch",
+			contract: mapperBuilderContract{
+				statement:         sessionResourceMapperInsertDirectoriesBatchStatement,
+				bound:             buildSessionResourceMapperInsertDirectoriesBatch(yourbatis.DialectPostgres, []sessionResourceDirectoryInsertParams{directoryParams}),
+				wantID:            "SessionResourceMapper.InsertDirectoriesBatch",
+				wantKind:          yourbatis.StatementInsert,
+				wantArgumentNames: []string{"entry.ResourceUUID", "entry.ResourceExternalID", "entry.OrganizationUUID", "entry.WorkspaceUUID", "entry.SessionUUID", "entry.SessionExternalID", "entry.EntryPath", "entry.ParentPath", "entry.Now", "entry.Now"},
+				wantSQLFragments:  []string{"INSERT INTO session_resources", "VALUES", "'directory'"},
+			},
+		},
+		{
 			name: "update resource file",
 			contract: mapperBuilderContract{
 				statement:         sessionResourceMapperUpdateResourceFileStatement,

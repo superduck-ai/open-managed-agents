@@ -85,13 +85,7 @@ func estimateUserMessageSourceBytes(src *harness.UserMessageSource) int64 {
 }
 
 func estimateAssistantMessageBytes(msg harness.AssistantMessage) int64 {
-	total := int64(len(msg.Text))
-	for _, block := range msg.Reasoning {
-		total += estimateReasoningBlockBytes(block)
-	}
-	for _, call := range msg.Calls {
-		total += toolCallOverhead + int64(len(call.ID)+len(call.Name)+len(call.Arguments))
-	}
+	var total int64
 	for _, block := range msg.Blocks {
 		total += assistantBlockOverhead + int64(len(block.Type)+len(block.Text))
 		if block.Reasoning != nil {

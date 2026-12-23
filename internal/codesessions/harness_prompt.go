@@ -21,6 +21,8 @@ type harnessPlatformPromptData struct {
 	SubagentName      string
 	DelegationEnabled bool
 	SkillsEnabled     bool
+	MemoryEnabled     bool
+	ToolsEnabled      bool
 }
 
 type HarnessSystemPromptLayers struct {
@@ -62,9 +64,11 @@ func HarnessModelPromptConfiguration(claim db.HarnessTurnClaim, rootSnapshot jso
 			return "", HarnessSystemPromptLayers{}, err
 		}
 	}
+	memoryCatalog := strings.TrimSpace(config.MemoryCatalogPrompt)
 	data := harnessPlatformPromptData{
 		DelegationEnabled: config.Subagents != nil,
 		SkillsEnabled:     skillsEnabled,
+		MemoryEnabled:     memoryCatalog != "",
 	}
 	if claim.Subagent != nil {
 		var snapshot runtimeAgentSnapshot
@@ -83,6 +87,11 @@ func HarnessModelPromptConfiguration(claim db.HarnessTurnClaim, rootSnapshot jso
 		data.SubagentName = definition.Name
 		data.SkillsEnabled = childSkills
 	}
+	toolsEnabled, err := harnessPromptToolsEnabled(claim, rootSnapshot, data.DelegationEnabled, data.SkillsEnabled)
+	if err != nil {
+		return "", HarnessSystemPromptLayers{}, err
+	}
+	data.ToolsEnabled = toolsEnabled
 	platform, err := renderHarnessPrompt("harness_system.md.tpl", data)
 	if err != nil {
 		return "", HarnessSystemPromptLayers{}, err
@@ -102,11 +111,38 @@ func HarnessModelPromptConfiguration(claim db.HarnessTurnClaim, rootSnapshot jso
 	if code.WorkDir != "" {
 		sessionText += " " + code.WorkDir
 	}
-	if memoryCatalog := strings.TrimSpace(config.MemoryCatalogPrompt); memoryCatalog != "" {
+	if memoryCatalog != "" {
 		sessionText += "\n\n" + memoryCatalog
 	}
 	layers.Session = sessionText
 	return model, layers, nil
+}
+
+func harnessPromptToolsEnabled(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage, delegationEnabled, skillsEnabled bool) (bool, error) {
+	if skillsEnabled || (claim.Subagent == nil && delegationEnabled) {
+		return true, nil
+	}
+	snapshot := rootSnapshot
+	if claim.Subagent != nil {
+		snapshot = claim.Subagent.AgentSnapshot
+	}
+	if len(snapshot) == 0 {
+		return false, nil
+	}
+	hasMCP, err := AgentSnapshotHasMCPServers(snapshot)
+	if err != nil || hasMCP {
+		return hasMCP, err
+	}
+	if claim.Subagent != nil {
+		sandboxTools, err := harnessSandboxToolsForSnapshot(snapshot, true)
+		if err != nil || len(sandboxTools) > 0 {
+			return len(sandboxTools) > 0, err
+		}
+		webTools, err := harnessWebToolsForSnapshot(snapshot, true)
+		return len(webTools) > 0, err
+	}
+	tools, err := HarnessModelTools(db.Session{AgentSnapshot: snapshot})
+	return len(tools) > 0, err
 }
 
 func HarnessModelConfiguration(claim db.HarnessTurnClaim, rootSnapshot json.RawMessage) (string, string, error) {

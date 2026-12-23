@@ -57,7 +57,7 @@ func (r *subagentWakeReplay) init() {
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, root.Lease, root.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		UserText: "Delegate and read", Message: harness.AssistantMessage{Calls: calls}, Pending: harness.ToolWork{Calls: calls},
+		UserText: "Delegate and read", Message: toolCallAssistantMessage(calls...), Pending: harness.ToolWork{Calls: calls},
 	}); err != nil {
 		t.Fatal(err)
 	}

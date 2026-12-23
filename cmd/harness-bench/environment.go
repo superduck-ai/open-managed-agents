@@ -343,7 +343,8 @@ func (s *stack) configureServiceProxies(addr map[string]string) error {
 		return nil
 	}
 	names := []string{"postgres", "redis"}
-	if s.strategy == stickyStall || wireExperiment(s.strategy) {
+	_, _, isPGRTT := perfPGRTTPolicy(s.strategy)
+	if s.strategy == stickyStall || wireExperiment(s.strategy) || isPGRTT {
 		names = []string{"postgres"}
 	} else if redisFault(s.strategy) {
 		names = []string{"redis"}
@@ -360,7 +361,7 @@ func (s *stack) configureServiceProxies(addr map[string]string) error {
 		if err != nil {
 			return err
 		}
-		link.allowChaos = s.netChaos || s.chaosLoad
+		link.allowChaos = s.netChaos || s.chaosLoad || isPGRTT
 		if wireExperiment(s.strategy) {
 			link.capture.Store(&pgCapture{})
 		}

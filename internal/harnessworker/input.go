@@ -73,7 +73,7 @@ func (s natsInputSender) SendToInputQueueWithRoute(ctx context.Context, message 
 	switch content := message.Content.(type) {
 	case cloudharness.UserMessage:
 		envelope.Kind = userInputKind
-		if len(content.Blocks) > 0 {
+		if ref.ThreadUUID != ref.SessionUUID || len(content.Blocks) > 0 {
 			envelope.Input = &textInput{GroupID: message.GroupID, LoadFromDB: true, Metadata: message.Metadata}
 		} else {
 			envelope.Input = &textInput{GroupID: message.GroupID, Text: content.Text, Metadata: message.Metadata}

@@ -4,12 +4,33 @@
         "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 
 <mapper namespace="SessionUsageMapper">
+    <insert id="InsertZeroRollup" result="exec">
+        INSERT INTO session_cost_rollups (
+            workspace_uuid, session_uuid,
+            model_base, model_delta, tool_base, web_search_requests,
+            list_cost_micro_cents, input_tokens, output_tokens,
+            cache_read_input_tokens, cache_creation_input_tokens,
+            cache_write_5m_tokens, cache_write_1h_tokens, model_request_ms
+        ) VALUES (
+            #{workspaceUUID}, #{sessionUUID},
+            '0', 0, '0', 0,
+            0, 0, 0,
+            0, 0,
+            0, 0, 0
+        )
+        ON CONFLICT (workspace_uuid, session_uuid) DO NOTHING
+    </insert>
     <select id="ReadRollup" result="optional">
         SELECT r.list_cost_micro_cents, r.input_tokens, r.output_tokens, r.cache_read_input_tokens,
             r.cache_creation_input_tokens, r.cache_write_5m_tokens, r.cache_write_1h_tokens,
             r.web_search_requests, r.model_base, CAST(r.model_delta AS text) AS model_delta,
             r.tool_base, r.model_request_ms, s.usage,
-            COALESCE(CAST(oma_session_activity_metrics(s.workspace_uuid,s.uuid,NULL,NOW())->>'active_seconds' AS double precision),0) AS active_seconds
+            CASE
+                WHEN s.activity_dirty THEN
+                    COALESCE(CAST(oma_session_activity_metrics(s.workspace_uuid, s.uuid, NULL, NOW())-&gt;&gt;'active_seconds' AS double precision), 0)
+                ELSE
+                    COALESCE(CAST(oma_session_activity_from_threads(s.workspace_uuid, s.uuid, NOW(), s.status, s.deleted_at)-&gt;&gt;'active_seconds' AS double precision), 0)
+            END AS active_seconds
         FROM sessions s JOIN session_cost_rollups r ON r.workspace_uuid=s.workspace_uuid AND r.session_uuid=s.uuid
         WHERE s.workspace_uuid=#{params.WorkspaceUUID} AND s.external_id=#{params.SessionExternalID}
             AND s.deleted_at IS NULL AND r.model_base IS NOT NULL AND r.tool_base IS NOT NULL
@@ -75,18 +96,54 @@
     </select>
 
     <select id="SumActiveSeconds" result="scalar">
-        SELECT COALESCE((
-            SELECT CAST(oma_session_activity_metrics(
-                s.workspace_uuid, s.uuid, NULLIF(#{params.ThreadExternalID}, ''), NOW()
-            )->>'active_seconds' AS double precision)
-            FROM sessions s
-            WHERE s.workspace_uuid = #{params.WorkspaceUUID}
-            AND s.external_id = #{params.SessionExternalID}
-            AND s.deleted_at IS NULL
-        ), 0)
+        SELECT COALESCE(
+            CASE
+                WHEN #{params.ThreadExternalID} = '' THEN (
+                    SELECT CASE
+                        WHEN s.activity_dirty THEN
+                            CAST(oma_session_activity_metrics(s.workspace_uuid, s.uuid, NULL, NOW())-&gt;&gt;'active_seconds' AS double precision)
+                        ELSE
+                            CAST(oma_session_activity_from_threads(s.workspace_uuid, s.uuid, NOW(), s.status, s.deleted_at)-&gt;&gt;'active_seconds' AS double precision)
+                    END
+                    FROM sessions s
+                    WHERE s.workspace_uuid = #{params.WorkspaceUUID}
+                    AND s.external_id = #{params.SessionExternalID}
+                    AND s.deleted_at IS NULL
+                )
+                ELSE (
+                    SELECT CASE
+                        WHEN t.activity_dirty OR s.activity_dirty THEN
+                            CAST(oma_session_activity_metrics(s.workspace_uuid, s.uuid, #{params.ThreadExternalID}, NOW())-&gt;&gt;'active_seconds' AS double precision)
+                        ELSE
+                            CAST((
+                                t.activity_closed_micros +
+                                CASE
+                                    WHEN t.activity_running_since IS NOT NULL
+                                     AND t.status = 'running'
+                                     AND t.deleted_at IS NULL
+                                     AND s.deleted_at IS NULL
+                                     AND s.status &lt;&gt; 'terminated'
+                                    THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (NOW() - t.activity_running_since)) * 1000000), 0)
+                                    ELSE 0
+                                END
+                            ) AS double precision) / CAST(1000000 AS double precision)
+                    END
+                    FROM session_threads t
+                    JOIN sessions s
+                      ON s.workspace_uuid = t.workspace_uuid
+                     AND s.uuid = t.session_uuid
+                    WHERE t.workspace_uuid = #{params.WorkspaceUUID}
+                    AND t.session_external_id = #{params.SessionExternalID}
+                    AND t.external_id = #{params.ThreadExternalID}
+                    AND t.deleted_at IS NULL
+                    AND s.deleted_at IS NULL
+                )
+            END,
+            0
+        ) AS active_seconds
     </select>
 
-    <select id="SumModelRequestMilliseconds" result="scalar">
+    <sql id="sqlSumModelRequestMilliseconds">
         SELECT COALESCE(SUM(GREATEST(CAST(ROUND(EXTRACT(EPOCH FROM (e.created_at - s.created_at)) * 1000) AS bigint), 0)), 0)
         FROM session_events e
         JOIN session_events s
@@ -101,6 +158,9 @@
         <if test="params.ThreadExternalID != ''">
             AND e.thread_external_id = #{params.ThreadExternalID}
         </if>
+    </sql>
+    <select id="SumModelRequestMilliseconds" result="scalar">
+        <include refid="sqlSumModelRequestMilliseconds"/>
     </select>
 
     <select id="CountWebSearches" resultType="webSearchDayRow">
@@ -130,7 +190,7 @@
         GROUP BY 1, 2, 3, 4, 5
         ORDER BY 1, 2
     </select>
-    <select id="ListSessionToolPrices" resultType="toolPriceCountRow">
+    <sql id="sqlListSessionToolPrices">
         SELECT
             COALESCE(result.payload->'tool_price'->>'cny', '') AS cny,
             COALESCE(result.payload->'tool_price'->>'per', '') AS per,
@@ -151,8 +211,11 @@
         AND COALESCE(result.payload->>'is_error', 'false') &lt;&gt; 'true'
         AND (#{params.ThreadExternalID} = '' OR result.thread_external_id = #{params.ThreadExternalID})
         GROUP BY 1, 2, 3
+    </sql>
+    <select id="ListSessionToolPrices" resultType="toolPriceCountRow">
+        <include refid="sqlListSessionToolPrices"/>
     </select>
-    <select id="ListSessionModelPayloads" resultType="sessionModelPayloadRow">
+    <sql id="sqlListSessionModelPayloads">
         SELECT payload
         FROM session_events e
         WHERE e.workspace_uuid = #{params.WorkspaceUUID}
@@ -162,5 +225,17 @@
         <if test="params.ThreadExternalID != ''">
             AND e.thread_external_id = #{params.ThreadExternalID}
         </if>
+    </sql>
+    <select id="ListSessionModelPayloads" resultType="sessionModelPayloadRow">
+        <include refid="sqlListSessionModelPayloads"/>
+    </select>
+    <select id="ListSettlementCosts" resultType="settlementCostRow">
+        SELECT m.payload, '' AS cny, '' AS per, '' AS exchange, 0 AS searches, 0 AS milliseconds
+        FROM (<include refid="sqlListSessionModelPayloads"/>) m
+        UNION ALL
+        SELECT NULL, p.cny, p.per, p.exchange, p.searches, 0
+        FROM (<include refid="sqlListSessionToolPrices"/>) p
+        UNION ALL
+        SELECT NULL, '', '', '', 0, CAST((<include refid="sqlSumModelRequestMilliseconds"/>) AS bigint)
     </select>
 </mapper>

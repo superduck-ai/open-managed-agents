@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/url"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,7 +31,7 @@ func TestToolCallNotificationFailureLogsStructuredIdentity(t *testing.T) {
 	}
 	connection.Close()
 	var output bytes.Buffer
-	handler := &Handler{toolCallNotifications: connection, logger: slog.New(slog.NewJSONHandler(&output, nil))}
+	handler := &Handler{service: new(Service).WithToolCallNotifications(connection), logger: slog.New(slog.NewJSONHandler(&output, nil))}
 	handler.notifyToolCall(db.SandboxToolCall{UUID: "call-uuid", CodeSessionUUID: "code-uuid", State: "succeeded"})
 	var record struct {
 		Level    string `json:"level"`
@@ -66,8 +67,37 @@ func TestToolCallWakeReceivesPublishImmediatelyAfterSubscribe(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(publisher.Close)
-	handler := &Handler{toolCallNotifications: listener}
+	handler := &Handler{service: new(Service).WithToolCallNotifications(listener)}
+	session := db.CodeSession{UUID: "code", SessionUUID: "session"}
+	for _, subject := range []string{"oma.harness.control.v1.session.all", "oma.harness.control.v1.session.child"} {
+		next, closeWait := handler.toolCallWake(t.Context(), claimSubjects(session, true), time.Second)
+		if err := publisher.Publish(subject, nil); err != nil {
+			t.Fatal(err)
+		}
+		if next() == nil {
+			t.Fatalf("missed %s", subject)
+		}
+		closeWait()
+	}
+	next, closeWait := handler.toolCallWake(t.Context(), claimSubjects(session, true), time.Second)
+	defer closeWait()
+	service := new(Service).WithToolCallNotifications(publisher)
+	watches := []db.SandboxCallAttempt{{UUID: "parent", Attempt: 1}, {UUID: "child", Attempt: 2}}
+	var targets []db.SandboxCancellation
+	for _, watch := range watches {
+		targets = append(targets, db.SandboxCancellation{CodeSessionUUID: session.UUID, SandboxUUID: "box", SandboxCallStop: db.SandboxCallStop{SandboxCallAttempt: watch, Reason: "user"}})
+	}
+	service.PublishSandboxCancellations(t.Context(), append(targets, targets[0]))
+	msg := next()
+	if msg == nil || msg.Subject != "oma.cs.code.cancels" {
+		t.Fatalf("missing cancellation notice")
+	}
+	got := matchingCancellations(msg.Data, "box", watches)
+	if len(got) != 2 || got[0] != targets[0].SandboxCallStop || got[1] != targets[1].SandboxCallStop {
+		t.Fatalf("unexpected stops %+v", got)
+	}
 	for range 50 {
+
 		next, closeWait := handler.toolCallWake(t.Context(), []string{"oma.cs.wake.calls"}, 2*time.Second)
 		if err := publisher.Publish("oma.cs.wake.calls", nil); err != nil {
 			t.Fatal(err)
@@ -77,7 +107,7 @@ func TestToolCallWakeReceivesPublishImmediatelyAfterSubscribe(t *testing.T) {
 		}
 		woke := next()
 		closeWait()
-		if !woke {
+		if woke == nil {
 			t.Fatal("wake published right after subscribing was lost")
 		}
 	}
@@ -107,7 +137,7 @@ func TestToolCallNotificationsTargetOnlyInterestedWaiters(t *testing.T) {
 	if err := connection.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	handler := &Handler{toolCallNotifications: connection, logger: slog.New(slog.DiscardHandler)}
+	handler := &Handler{service: new(Service).WithToolCallNotifications(connection), logger: slog.New(slog.DiscardHandler)}
 	for _, state := range []string{"dispatched", "running", "cancel_requested", "finalizing", "pending", "succeeded"} {
 		handler.notifyToolCall(db.SandboxToolCall{UUID: "call", CodeSessionUUID: "code", State: state})
 	}
@@ -115,7 +145,7 @@ func TestToolCallNotificationsTargetOnlyInterestedWaiters(t *testing.T) {
 		t.Fatal(err)
 	}
 	var subjects []string
-	for len(subjects) < 2 {
+	for len(subjects) < 3 {
 		select {
 		case subject := <-messages:
 			subjects = append(subjects, subject)
@@ -128,7 +158,7 @@ func TestToolCallNotificationsTargetOnlyInterestedWaiters(t *testing.T) {
 		t.Fatalf("unexpected notification %s", subject)
 	case <-time.After(100 * time.Millisecond):
 	}
-	if subjects[0] != "oma.cs.code.calls" || subjects[1] != "oma.tc.call.done" {
+	if subjects[0] != "oma.cs.code.calls" || subjects[1] != "oma.cs.code.calls" || subjects[2] != "oma.tc.call.done" {
 		t.Fatalf("subjects=%v", subjects)
 	}
 }
@@ -344,5 +374,57 @@ func TestRunHarnessTurnMaintenanceSweeperNotBlockedBySlowPublication(t *testing.
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("harness maintenance did not exit after cancellation")
+	}
+}
+
+func TestToolCallClaimCancellations(t *testing.T) {
+	const id = "6b20b480-3dbf-43b3-ae92-879aae72f9a0"
+	for _, bad := range []string{"invalid:1", id, id + ":0", id + ":-1", id + ":2147483648"} {
+		if _, err := toolCallWatches(url.Values{"supports_cancellations": {"true"}, "watch": {bad}}); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+	}
+	query := url.Values{"watch": {id + ":2"}}
+	if watches, err := toolCallWatches(query); err != nil || len(watches) != 0 {
+		t.Fatal("legacy claims opted in")
+	}
+	_, client := newTestRedisClient(t)
+	cache := NewRedisSandboxToolHeartbeatCache(client)
+	h := &Handler{sandboxToolHeartbeats: cache}
+	scope := db.SandboxToolCallScope{OrganizationUUID: "org", WorkspaceUUID: "ws", SandboxUUID: "sandbox"}
+	legacy, err := json.Marshal(h.claimResponse(t.Context(), scope, db.SandboxClaimBatch{}))
+	if err != nil || string(legacy) != `{"calls":[]}` {
+		t.Fatalf("legacy %s %v", legacy, err)
+	}
+	query.Set("supports_cancellations", "true")
+	watches, err := toolCallWatches(query)
+	if err != nil || len(watches) != 1 || watches[0].UUID != id || watches[0].Attempt != 2 {
+		t.Fatalf("watches %v %v", watches, err)
+	}
+	cache.Put(t.Context(), db.SandboxToolCall{UUID: id, Attempt: 2, State: "running", OrganizationUUID: "org", WorkspaceUUID: "ws", SandboxUUID: &scope.SandboxUUID, DeadlineAt: time.Now().Add(time.Minute)})
+	if _, ok := cache.Get(t.Context(), scope, id, 2); !ok {
+		t.Fatal("missing cached heartbeat")
+	}
+	reply := h.claimResponse(t.Context(), scope, db.SandboxClaimBatch{Stops: []db.SandboxCallStop{{SandboxCallAttempt: watches[0], Reason: "user"}}})
+	if len(reply.Cancellations) != 1 || reply.Cancellations[0] != (toolCallCancellation{CallUUID: id, Attempt: 2, Reason: "user"}) {
+		t.Fatalf("reply %+v", reply)
+	}
+	if _, ok := cache.Get(t.Context(), scope, id, 2); ok {
+		t.Fatal("cached running state survived cancellation")
+	}
+}
+
+func TestMatchingCancellations(t *testing.T) {
+	watches := []db.SandboxCallAttempt{{UUID: "call", Attempt: 2}}
+	for _, data := range []string{
+		"{",
+		`{"version":2,"sandbox_uuid":"box","cancellations":[{"call_uuid":"call","attempt":2,"reason":"user"}]}`,
+		`{"version":1,"sandbox_uuid":"other","cancellations":[{"call_uuid":"call","attempt":2,"reason":"user"}]}`,
+		`{"version":1,"sandbox_uuid":"box","cancellations":[{"call_uuid":"call","attempt":1,"reason":"user"}]}`,
+		`{"version":1,"sandbox_uuid":"box","cancellations":[{"call_uuid":"call","attempt":2,"reason":"invalid"}]}`,
+	} {
+		if got := matchingCancellations([]byte(data), "box", watches); len(got) != 0 {
+			t.Fatalf("unexpected stops %+v", got)
+		}
 	}
 }

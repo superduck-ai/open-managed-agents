@@ -200,7 +200,7 @@ func (r *unknownCommitReplay) write(op string) error {
 	ctx := r.t.Context()
 	c := r.current
 	events := []SessionEvent{harnessReplayEvent(r.ref, "agent.message", `{"content":[{"type":"text","text":"done"}]}`)}
-	completion := &HarnessModelCompletion{UserText: "read", Message: harness.AssistantMessage{Text: "done"}}
+	completion := &HarnessModelCompletion{UserText: "read", Message: harness.TextAssistantMessage("done")}
 	if op == "finishRetry" {
 		_, err := r.store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelEnd, events, completion)
 		return err

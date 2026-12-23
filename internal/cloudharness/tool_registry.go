@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"sync"
-	"time"
 )
 
 const ToolOrderRest = "<unlisted-tools>"
@@ -42,21 +41,24 @@ type ToolSchema struct {
 	InputSchema json.RawMessage `json:"input_schema,omitempty"`
 }
 
-type ToolExecuteFunc func(ctx context.Context, exec ToolExecution) (ToolResult, error)
+type ToolExecution struct {
+	ThreadID   ThreadID
+	Call       ToolCall
+	Pool       ToolPool
+	Definition *ToolDefinition
+	Step       *ToolStep
+}
 
-type ToolContentTransformFunc func(exec ToolExecution, result ToolResult) ToolResult
+type ToolExecuteFunc func(ctx context.Context, exec ToolExecution) (ToolResult, error)
 
 type ToolDefinition struct {
 	Name              string
 	Description       string
 	InputSchema       json.RawMessage
 	Pool              ToolPool
-	Timeout           time.Duration
 	Guidance          *ToolGuidance
 	IsConcurrencySafe func(arguments string) bool
 	Execute           ToolExecuteFunc
-	ProjectContent    ToolContentTransformFunc
-	FinalizeContent   ToolContentTransformFunc
 }
 
 func (d ToolDefinition) Schema() ToolSchema {
@@ -243,30 +245,63 @@ func (r *ToolRegistry) resolvedToolOrder() []string {
 	return parent.resolvedToolOrder()
 }
 
-func (r *ToolRegistry) Register(def ToolDefinition) error {
+func normalizeToolDefinition(def ToolDefinition) (ToolDefinition, error) {
 	if def.Name == "" {
-		return fmt.Errorf("%w: tool name is required", ErrInvalidToolRegistration)
+		return ToolDefinition{}, fmt.Errorf("%w: tool name is required", ErrInvalidToolRegistration)
 	}
 	if def.Name == ToolOrderRest {
-		return fmt.Errorf("%w: tool name %q is reserved", ErrInvalidToolRegistration, ToolOrderRest)
+		return ToolDefinition{}, fmt.Errorf("%w: tool name %q is reserved", ErrInvalidToolRegistration, ToolOrderRest)
 	}
 	if len(def.InputSchema) > 0 && !json.Valid(def.InputSchema) {
-		return fmt.Errorf("%w: tool %q has invalid JSON input schema", ErrInvalidToolRegistration, def.Name)
+		return ToolDefinition{}, fmt.Errorf("%w: tool %q has invalid JSON input schema", ErrInvalidToolRegistration, def.Name)
 	}
 	if def.Pool != "" && !validToolPool(def.Pool) {
-		return fmt.Errorf("%w: tool %q has unsupported pool %q", ErrInvalidToolRegistration, def.Name, def.Pool)
+		return ToolDefinition{}, fmt.Errorf("%w: tool %q has unsupported pool %q", ErrInvalidToolRegistration, def.Name, def.Pool)
 	}
 	if def.Pool == "" {
 		def.Pool = ToolPoolBuiltin
 	}
 	def.InputSchema = slices.Clone(def.InputSchema)
+	return def, nil
+}
+
+func MergeToolDefinitions(layers ...[]ToolDefinition) ([]ToolDefinition, error) {
+	var merged []ToolDefinition
+	indexByName := make(map[string]int)
+	for _, layer := range layers {
+		layerSeen := make(map[string]struct{}, len(layer))
+		for _, raw := range layer {
+			def, err := normalizeToolDefinition(raw)
+			if err != nil {
+				return nil, err
+			}
+			if _, dup := layerSeen[def.Name]; dup {
+				return nil, fmt.Errorf("%w: duplicate tool %q", ErrInvalidToolRegistration, def.Name)
+			}
+			layerSeen[def.Name] = struct{}{}
+			if index, exists := indexByName[def.Name]; exists {
+				merged[index] = def
+				continue
+			}
+			indexByName[def.Name] = len(merged)
+			merged = append(merged, def)
+		}
+	}
+	return merged, nil
+}
+
+func (r *ToolRegistry) Register(def ToolDefinition) error {
+	normalized, err := normalizeToolDefinition(def)
+	if err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if index := slices.IndexFunc(r.entries, func(existing ToolDefinition) bool { return existing.Name == def.Name }); index >= 0 {
-		r.entries[index] = def
+	if index := slices.IndexFunc(r.entries, func(existing ToolDefinition) bool { return existing.Name == normalized.Name }); index >= 0 {
+		r.entries[index] = normalized
 		return nil
 	}
-	r.entries = append(r.entries, def)
+	r.entries = append(r.entries, normalized)
 	return nil
 }
 

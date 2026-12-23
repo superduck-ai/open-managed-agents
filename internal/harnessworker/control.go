@@ -13,11 +13,12 @@ import (
 
 	"github.com/nats-io/nats.go"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
 const (
 	controlVersion              = 1
-	controlSubjectPrefix        = "oma.harness.control.v1."
+	controlSubjectPrefix        = sessioncontract.HarnessControlSubjectPrefix
 	controlAllWildcardSubject   = controlSubjectPrefix + ">"
 	controlAllToken             = "all"
 	controlFlushTimeout         = 2 * time.Second

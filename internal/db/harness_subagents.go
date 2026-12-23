@@ -6,7 +6,6 @@ import (
 	"errors"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
@@ -49,6 +48,10 @@ func harnessSubagentThread(ctx context.Context, executor yourbatis.Executor, ref
 
 func (d *DB) StartHarnessSubagent(ctx context.Context, lease HarnessTurnLease, code CodeSession, tool HarnessTool, delegation HarnessDelegation) ([]SessionEvent, error) {
 	lease = lease.normalized()
+	delegation.Prompt = strings.ReplaceAll(delegation.Prompt, "\x00", "")
+	if delegation.Prompt == "" || len(delegation.Prompt) > sessioncontract.HarnessInputMaxBytes {
+		return nil, ErrInvalidState
+	}
 	var events []SessionEvent
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		session, err := lockSessionForEvents(ctx, NewSessionMapper(executor), lease.Ref.WorkspaceUUID, code.SessionExternalID)
@@ -170,9 +173,16 @@ func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, se
 	}); err != nil {
 		return nil, err
 	}
-	toolBatch, err := cloudMapper.ListToolBatch(ctx, lease.Ref, tool.UUID)
+	toolBatch, err := loadHarnessToolBatch(ctx, cloudMapper, lease.Ref, tool.UUID)
 	if err != nil {
 		return nil, err
+	}
+	if tool.CallIndex < 0 || tool.CallIndex >= len(toolBatch) {
+		return nil, ErrInvalidState
+	}
+	stored := toolBatch[tool.CallIndex]
+	if stored.UUID != tool.UUID || stored.CallID != tool.CallID || stored.Name != tool.Name || stored.SubagentThreadUUID == nil || *stored.SubagentThreadUUID != child.UUID {
+		return nil, ErrInvalidState
 	}
 	if err := finishToolBatchTx(ctx, executor, cloudMapper, lease, row, toolBatch, tool.UUID); err != nil {
 		return nil, err
@@ -185,28 +195,53 @@ func startHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, se
 	return batch.Events, err
 }
 
-func (d *DB) HarnessDelegationPrompt(ctx context.Context, lease HarnessTurnLease, sessionID string) (string, error) {
-	lease = lease.normalized()
-	return loadHarnessDelegationPrompt(ctx, d.mapperDB, lease.Ref, sessionID, lease.Ref.UUID)
+func (r harnessTurnRow) validDelegation() bool {
+	return r.isChild() && r.ThreadUUID != "" && r.SessionUUID != "" && r.UUID != "" && r.InputEventUUID == r.UUID && r.ParentTurnUUID != nil && *r.ParentTurnUUID != "" && r.DelegationToolUUID != nil && *r.DelegationToolUUID == r.UUID
 }
 
-func loadHarnessDelegationPrompt(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, sessionID, delegationID string) (string, error) {
-	id := derivedStatusEventID(delegationID, "delegate")
-	row, err := NewSessionEventMapper(executor).FindByExternalID(ctx, ref.WorkspaceUUID, sessionID, id)
+func claimDelegation(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, row harnessTurnRow) (string, string, error) {
+	if !row.isChild() {
+		return "", "", nil
+	}
+	if !row.validDelegation() {
+		return "", "", ErrInvalidState
+	}
+	if row.TaskKind != "" && row.TaskKind != HarnessCompactionContinueTask {
+		return *row.ParentTurnUUID, "", nil
+	}
+	prompt, err := loadHarnessDelegationPrompt(ctx, executor, ref, row)
+	return *row.ParentTurnUUID, prompt, err
+}
+
+func loadHarnessDelegationPrompt(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, turn harnessTurnRow) (string, error) {
+	queued, found, err := NewHarnessTurnMapper(executor).Find(ctx, ref)
 	if err != nil {
-		return "", mapNoRows(err)
-	}
-	if row.OrganizationUUID != ref.OrganizationUUID || row.SessionUUID != ref.SessionUUID || row.EventType != "agent.thread_message_sent" {
-		return "", ErrInvalidState
-	}
-	var message harnessThreadMessage
-	if err := json.Unmarshal(row.Payload, &message); err != nil {
 		return "", err
 	}
-	if len(message.Content) != 1 || message.Content[0].Type != "text" || message.Content[0].Text == "" {
+	if !found {
 		return "", ErrInvalidState
 	}
-	return message.Content[0].Text, nil
+	return delegationPrompt(queued, turn)
+}
+
+func delegationPrompt(queued harnessSessionTurnRow, turn harnessTurnRow) (string, error) {
+	if !turn.validDelegation() {
+		return "", ErrInvalidState
+	}
+	if queued.State != harnessTurnClaimed || queued.SessionUUID != turn.SessionUUID || queued.ThreadUUID != turn.ThreadUUID || queued.TurnUUID != turn.UUID {
+		return "", ErrInvalidState
+	}
+	if queued.DelegationToolUUID == nil || *queued.DelegationToolUUID != turn.UUID || queued.ParentTurnUUID == nil || *queued.ParentTurnUUID != *turn.ParentTurnUUID {
+		return "", ErrInvalidState
+	}
+	var message HarnessTurnMessage
+	if err := json.Unmarshal(queued.InputMessage, &message); err != nil {
+		return "", err
+	}
+	if message.Text == "" || len(message.Blocks) != 0 || message.PayloadBlobUUID != nil {
+		return "", ErrInvalidState
+	}
+	return message.Text, nil
 }
 
 func resolveHarnessDelegationThread(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, lease HarnessTurnLease, tool HarnessTool, delegation HarnessDelegation, at time.Time) (SessionThread, error) {
@@ -265,7 +300,7 @@ func resolveHarnessDelegationThread(ctx context.Context, executor yourbatis.Exec
 
 func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor, session Session, code CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, completion *HarnessModelCompletion, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	child, err := harnessSubagentThread(ctx, executor, lease.Ref, row)
-	if err != nil || child == nil || row.ParentTurnUUID == nil || row.DelegationToolUUID == nil {
+	if err != nil || child == nil || !row.validDelegation() {
 		return nil, errors.Join(err, ErrInvalidState)
 	}
 	primaryRow, err := NewSessionThreadMapper(executor).FindPrimary(ctx, session.WorkspaceUUID, session.ExternalID)
@@ -273,23 +308,25 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 		return nil, err
 	}
 	mapper := NewCloudHarnessMapper(executor)
-	childState, report, reason, failed, hitMaxTokens := "failed", "The subagent exhausted its model retries.", "retries_exhausted", true, false
+	childState := "completed"
+	var report sessioncontract.SubagentReport
+	if phase == HarnessModelRejected || completion == nil {
+		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
+			return nil, err
+		}
+	}
 	switch {
 	case phase == HarnessModelRejected:
-		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
-			return nil, err
+		var reason string
+		if completion != nil {
+			reason = completion.RejectReason
 		}
-		childState, report, reason, failed = "completed", "The subagent step was rejected.", "end_turn", true
-		if completion != nil && completion.RejectReason != "" {
-			report = completion.RejectReason
-		}
+		report = sessioncontract.RejectedSubagent(child.ExternalID, reason)
 	case completion == nil:
-		if err := settleFailedHarnessHistory(ctx, executor, lease.Ref, row); err != nil {
-			return nil, err
-		}
+		childState = "failed"
+		report = sessioncontract.ExhaustedSubagent(child.ExternalID)
 	default:
-		childState, report, reason, failed = "completed", completion.Message.TextContent("\n"), "end_turn", false
-		hitMaxTokens = row.HitMaxTokens || completion.HitMaxTokens
+		report = sessioncontract.CompletedSubagent(child.ExternalID, completion.Message.TextContent("\n"), row.HitMaxTokens || completion.HitMaxTokens)
 	}
 	if err := finishHarnessModelTx(ctx, mapper, lease, phase, childState); err != nil {
 		return nil, err
@@ -298,29 +335,22 @@ func completeHarnessSubagentTx(ctx context.Context, executor yourbatis.Executor,
 		return nil, err
 	}
 	parentRef := harnessTurnRef(session, *row.ParentTurnUUID)
-	return settleParentDelegationTx(ctx, executor, mapper, session, code, primaryRow.thread(), *child, parentRef, *row.DelegationToolUUID, report, reason, failed, hitMaxTokens, true, time.Now().UTC(), usdPerHour)
+	return settleParentDelegationTx(ctx, executor, mapper, session, code, primaryRow.thread(), *child, nil, parentRef, *row.DelegationToolUUID, report, true, time.Now().UTC(), usdPerHour)
 }
 
-func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, code CodeSession, primary, child SessionThread, parentRef HarnessTurnRef, delegationToolUUID, report, reason string, failed, hitMaxTokens, wakeParent bool, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
+func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, mapper CloudHarnessMapper, session Session, code CodeSession, primary, child SessionThread, worker *codeSessionInputStateRow, parentRef HarnessTurnRef, delegationToolUUID string, report sessioncontract.SubagentReport, wakeParent bool, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	parentRow, parentFound, err := mapper.Lock(ctx, parentRef)
 	if err != nil {
 		return nil, err
 	}
-	tool, found, err := mapper.FindTool(ctx, parentRef, delegationToolUUID)
+	tool, found, err := mapper.FinishDelegation(ctx, harnessToolResultParams{
+		Ref: parentRef, ToolUUID: delegationToolUUID, Text: report.ModelResult, Failed: report.Failed,
+	}, child.UUID)
 	if err != nil {
 		return nil, err
 	}
-	if !found {
+	if !found || !matchesParentDelegation(primary, child, tool, delegationToolUUID) {
 		return nil, ErrInvalidState
-	}
-	result := harnessSubagentResultText(child.ExternalID, report, hitMaxTokens)
-	if reason == HarnessInterrupted {
-		result = report
-	}
-	if err := requireHarnessLease(mapper.FinishTool(ctx, harnessToolResultParams{
-		Ref: parentRef, ToolUUID: tool.UUID, Text: result, Failed: failed,
-	})); err != nil {
-		return nil, err
 	}
 	if wakeParent && parentFound {
 		switch parentRow.State {
@@ -328,7 +358,7 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 			if (parentRow.State == "running" || parentRow.State == "pending") && parentRow.TaskKind != HarnessToolTask {
 				break
 			}
-			parentBatch, err := mapper.ListToolBatch(ctx, parentRef, tool.UUID)
+			parentBatch, err := loadHarnessToolBatch(ctx, mapper, parentRef, tool.UUID)
 			if err != nil {
 				return nil, err
 			}
@@ -355,50 +385,26 @@ func settleParentDelegationTx(ctx context.Context, executor yourbatis.Executor, 
 			}
 		}
 	}
-	events, err := harnessSubagentReportEvents(code, primary, child, tool, report, result, reason, at)
+	events, err := harnessSubagentReportEvents(code, primary, child, tool, report, at)
 	if err != nil {
 		return nil, err
+	}
+	if worker != nil {
+		batch, err := insertSessionHistoryWithStateTx(ctx, executor, session, &primary, worker, &child, events, usdPerHour)
+		return batch.Events, err
 	}
 	batch, err := insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)
 	return batch.Events, err
 }
 
-const harnessSubagentMaxTokensNotice = "\n[Subagent reached its max output token limit before finishing; send a follow-up message if needed.]"
-
-func harnessSubagentResultText(threadID, report string, hitMaxTokens bool) string {
-	text := "Subagent " + threadID + ":\n" + strings.ReplaceAll(report, "\x00", "")
-	suffix := ""
-	if hitMaxTokens {
-		suffix = harnessSubagentMaxTokensNotice
+func matchesParentDelegation(primary, child SessionThread, tool harnessToolRow, delegationID string) bool {
+	if primary.UUID == "" || child.UUID == "" || primary.UUID == child.UUID || primary.SessionUUID == "" || primary.SessionUUID != child.SessionUUID || child.ParentThreadUUID == nil || *child.ParentThreadUUID != primary.UUID {
+		return false
 	}
-	if len(text)+len(suffix) <= sessioncontract.HarnessToolResultMaxBytes {
-		return text + suffix
-	}
-	const truncated = "\n[Subagent report truncated]"
-	tail := truncated + suffix
-	end := sessioncontract.HarnessToolResultMaxBytes - len(tail)
-	for end > 0 && !utf8.RuneStart(text[end]) {
-		end--
-	}
-	return text[:end] + tail
+	return delegationID != "" && tool.UUID == delegationID && tool.CallID != "" && tool.SubagentThreadUUID != nil && *tool.SubagentThreadUUID == child.UUID && tool.Result == nil
 }
 
-type harnessThreadMessage struct {
-	ID            string              `json:"id"`
-	Type          string              `json:"type"`
-	ThreadID      string              `json:"session_thread_id"`
-	To            string              `json:"to_session_thread_id,omitempty"`
-	ToAgentName   string              `json:"to_agent_name,omitempty"`
-	From          string              `json:"from_session_thread_id,omitempty"`
-	FromAgentName string              `json:"from_agent_name,omitempty"`
-	OriginalID    string              `json:"original_event_id,omitempty"`
-	Content       []harnessThreadText `json:"content"`
-}
-
-type harnessThreadText struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
-}
+type harnessThreadText = maevents.ThreadText
 
 func harnessThreadMessages(primary, child SessionThread, id, text string, fromChild bool, at time.Time) ([]SessionEvent, error) {
 	primaryName, err := threadAgentName(primary.AgentSnapshot)
@@ -409,16 +415,10 @@ func harnessThreadMessages(primary, child SessionThread, id, text string, fromCh
 	if err != nil {
 		return nil, err
 	}
-	content := []harnessThreadText{{Type: "text", Text: strings.ReplaceAll(text, "\x00", "")}}
-	main := harnessThreadMessage{ID: id, ThreadID: primary.ExternalID, Content: content}
-	mirror := harnessThreadMessage{ID: derivedStatusEventID(id, "child"), ThreadID: child.ExternalID, OriginalID: id, Content: content}
-	if fromChild {
-		main.Type, main.From, main.FromAgentName = "agent.thread_message_received", child.ExternalID, childName
-		mirror.Type, mirror.To, mirror.ToAgentName = "agent.thread_message_sent", primary.ExternalID, primaryName
-	} else {
-		main.Type, main.To, main.ToAgentName = "agent.thread_message_sent", child.ExternalID, childName
-		mirror.Type, mirror.From, mirror.FromAgentName = "agent.thread_message_received", primary.ExternalID, primaryName
+	if id == "" || primary.ExternalID == "" || child.ExternalID == "" || primary.ExternalID == child.ExternalID {
+		return nil, ErrInvalidState
 	}
+	main, mirror := maevents.ThreadMessagePair(maevents.ThreadEndpoint{ID: primary.ExternalID, Name: primaryName}, maevents.ThreadEndpoint{ID: child.ExternalID, Name: childName}, id, derivedStatusEventID(id, "child"), text, fromChild)
 	parentEvent, err := newHarnessSubagentEvent(main.ID, main.Type, &primary.ExternalID, main, at)
 	if err != nil {
 		return nil, err
@@ -458,32 +458,22 @@ func harnessDelegationEvents(primary, child SessionThread, id, prompt string, cr
 	return append(append(events, running), messages...), err
 }
 
-func harnessSubagentReportEvents(code CodeSession, primary, child SessionThread, tool harnessToolRow, report, result, reason string, at time.Time) ([]SessionEvent, error) {
+func harnessSubagentReportEvents(code CodeSession, primary, child SessionThread, tool harnessToolRow, report sessioncontract.SubagentReport, at time.Time) ([]SessionEvent, error) {
 	var events []SessionEvent
-	if reason != HarnessInterrupted {
-		messages, err := harnessThreadMessages(primary, child, derivedStatusEventID(tool.UUID, "report"), report, true, at)
+	if report.StopReason != HarnessInterrupted {
+		messages, err := harnessThreadMessages(primary, child, derivedStatusEventID(tool.UUID, "report"), report.Text, true, at)
 		if err != nil {
 			return nil, err
 		}
 		events = append(events, messages...)
 	}
-	idle, err := harnessSubagentStatus(child, tool.UUID, "session.thread_status_idle", &sessionStopReason{Type: reason}, at)
+	idle, err := harnessSubagentStatus(child, tool.UUID, "session.thread_status_idle", &sessionStopReason{Type: report.StopReason}, at)
 	if err != nil {
 		return nil, err
 	}
-	publicText := result
-	if reason == HarnessInterrupted {
-		publicText = harnessInterruptedToolPublicText
-	}
 	id := derivedStatusEventID(tool.UUID, "tool_result")
-	payload := struct {
-		ID          string              `json:"id"`
-		Type        string              `json:"type"`
-		ToolUseID   string              `json:"tool_use_id"`
-		Content     []harnessThreadText `json:"content"`
-		IsError     bool                `json:"is_error"`
-		ProcessedAt time.Time           `json:"processed_at"`
-	}{id, "agent.tool_result", maevents.ToolUseEventID(code.ExternalID, tool.CallID, ""), []harnessThreadText{{Type: "text", Text: publicText}}, reason != "end_turn", at}
+	payload := maevents.NewToolResultEvent(id, maevents.ToolUseEventID(code.ExternalID, tool.CallID, ""), tool.Name, sessioncontract.HarnessToolResult{Text: report.PublicResult, Failed: report.Failed})
+	payload.ProcessedAt = at
 	event, err := newHarnessSubagentEvent(id, payload.Type, &primary.ExternalID, payload, at)
 	return append(events, idle, event), err
 }

@@ -120,6 +120,9 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 		t.Fatalf("child thread turn rejected: %v", err)
 	}
 	childText, childSubject := takeTestDeliveryFrom(t, queue.turns, subTurnID)
+	if childText.Input == nil || !childText.Input.LoadFromDB || childText.Input.Text != "" {
+		t.Fatal("child delivery must reference the stored delegation")
+	}
 	if childSubject != turnSubject(ref.SessionUUID, subThread) || childText.Turn.ThreadUUID != subThread {
 		t.Fatalf("child turn subject = %q, thread = %q", childSubject, childText.Turn.ThreadUUID)
 	}

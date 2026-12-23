@@ -284,7 +284,7 @@ func (h *Handler) emitCompletedHarnessToolSpan(
 	if err != nil || !found {
 		return
 	}
-	session, _, _ := h.db.GetSessionByUUID(ctx, code.WorkspaceUUID, code.SessionUUID)
+	session, _, _ := h.getSessionByUUIDCached(ctx, code.WorkspaceUUID, code.SessionUUID)
 	var snapshot json.RawMessage
 	if scope.ThreadID != "" && scope.ThreadID != "root" {
 		if child, childErr := h.db.HarnessSubagent(ctx, lease); childErr == nil && child != nil {

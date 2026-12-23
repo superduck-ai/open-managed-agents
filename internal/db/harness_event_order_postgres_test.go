@@ -53,7 +53,7 @@ func TestHarnessModelHistoryPreservesThinkingBeforeFinalEventsPostgres(t *testin
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{thinking}, nil); err != nil {
 		t.Fatal(err)
 	}
-	completion := &HarnessModelCompletion{Message: harness.AssistantMessage{Text: "The answer"}, UserText: "Start"}
+	completion := &HarnessModelCompletion{Message: harness.TextAssistantMessage("The answer"), UserText: "Start"}
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply, end}, completion); err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestHarnessInputConfirmationPrecedesModelStartPostgres(t *testing.T) {
 	answeredAt := startedAt.Add(time.Second)
 	reply := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_harness_order_answer", EventType: "agent.message",
 		CreatedAt: answeredAt, ProcessedAt: answeredAt, Payload: json.RawMessage(`{"content":[{"type":"text","text":"The answer"}]}`)}
-	finished, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{Message: harness.AssistantMessage{Text: "The answer"}, UserText: "Start"})
+	finished, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{Message: harness.TextAssistantMessage("The answer"), UserText: "Start"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func TestHarnessQueuedInputHistoryFollowsProcessingOrderPostgres(t *testing.T) {
 		CreatedAt: base.Add(2 * time.Second), ProcessedAt: base.Add(2 * time.Second), Payload: json.RawMessage(`{"type":"agent.tool_result"}`)}
 	reply := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_history_reply", EventType: "agent.message",
 		CreatedAt: base.Add(3 * time.Second), ProcessedAt: base.Add(3 * time.Second), Payload: json.RawMessage(`{"type":"agent.message"}`)}
-	completion := &HarnessModelCompletion{Message: harness.AssistantMessage{Text: "A"}, UserText: "Start"}
+	completion := &HarnessModelCompletion{Message: harness.TextAssistantMessage("A"), UserText: "Start"}
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{toolResult, reply}, completion); err != nil {
 		t.Fatal(err)
 	}

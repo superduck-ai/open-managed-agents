@@ -24,7 +24,7 @@ func TestSessionActivityMetricsPostgres(t *testing.T) {
 	}
 	ctx, database, _ := newIsolatedMigrationTestDatabase(t, databaseURL)
 	ddl := `CREATE TABLE sessions(uuid uuid PRIMARY KEY,workspace_uuid uuid,status text,updated_at timestamptz,deleted_at timestamptz,external_id text);
- CREATE TABLE session_threads(session_uuid uuid,workspace_uuid uuid,external_id text,status text,updated_at timestamptz,archived_at timestamptz,deleted_at timestamptz);
+ CREATE TABLE session_threads(session_uuid uuid,workspace_uuid uuid,external_id text,status text,updated_at timestamptz,archived_at timestamptz,deleted_at timestamptz,session_external_id text);
  CREATE TABLE session_events(id bigint GENERATED ALWAYS AS IDENTITY,workspace_uuid uuid,session_uuid uuid,thread_external_id text,event_type text,payload jsonb,processed_at timestamptz,deleted_at timestamptz);`
 	if _, err := database.ExecContext(ctx, ddl); err != nil {
 		t.Fatal(err)
@@ -33,6 +33,7 @@ func TestSessionActivityMetricsPostgres(t *testing.T) {
 		"migrations/00088_session_activity_metrics.sql",
 		"migrations/00171_session_usage_drop_active_seconds.sql",
 		"migrations/00221_session_usage_restore_active_seconds.sql",
+		"migrations/00227_session_activity_counters.sql",
 	} {
 		raw, err := os.ReadFile(name)
 		if err != nil {
@@ -50,7 +51,7 @@ func TestSessionActivityMetricsPostgres(t *testing.T) {
 	}
 	add := func(thread string, start, end int) {
 		t.Helper()
-		if _, err := database.ExecContext(ctx, `INSERT INTO session_threads VALUES($1,$2,$3,'idle',$4,NULL,NULL)`, sid, workspace, thread, base.Add(time.Duration(end)*time.Second)); err != nil {
+		if _, err := database.ExecContext(ctx, `INSERT INTO session_threads(session_uuid,workspace_uuid,external_id,status,updated_at,archived_at,deleted_at,session_external_id) VALUES($1,$2,$3,'idle',$4,NULL,NULL,'activity-session')`, sid, workspace, thread, base.Add(time.Duration(end)*time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		for _, event := range []struct {

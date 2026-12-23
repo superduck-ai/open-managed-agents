@@ -10,6 +10,7 @@ var ErrSessionUpdateConflict = errors.New("session changed during update")
 
 var ErrSessionBudgetNotRaised = errors.New("budget.max_list_cost must be greater than the session's consumed list cost")
 
+var ErrHarnessLedgerArm = errors.New("harness model start ledger registration failed")
 var ErrSessionBudgetReached = errors.New("session budget reached")
 
 var ErrChannelCredentialInactive = errors.New("channel workspace credential is inactive")

@@ -22,19 +22,6 @@ import (
 
 const harnessInlineTextDocumentMaxBytes = 256 << 10
 
-func needsDocumentPreparation(blockType, sourceType, data, attachmentFileID, unavailableReason string) bool {
-	if blockType != messagemedia.BlockDocument {
-		return false
-	}
-	if attachmentFileID != "" || unavailableReason != "" {
-		return false
-	}
-	if sourceType == messagemedia.SourceText && data != "" {
-		return false
-	}
-	return true
-}
-
 func (s *Service) attachmentObjectStore() storage.ObjectStore {
 	if s == nil {
 		return nil
@@ -65,7 +52,7 @@ func (s *Service) PrepareHarnessTurnDocuments(
 	out := slices.Clone(blocks)
 	changed := false
 	for i, block := range out {
-		if !needsDocumentPreparation(block.Type, block.SourceType, block.Data, block.AttachmentFileID, block.UnavailableReason) {
+		if !sessioncontract.NeedsDocumentPreparation(block.Type, block.SourceType, block.Data, block.AttachmentFileID, block.UnavailableReason) {
 			continue
 		}
 		if !sessionLoaded {
@@ -75,7 +62,7 @@ func (s *Service) PrepareHarnessTurnDocuments(
 				changed = true
 				continue
 			}
-			loaded, found, err := s.db.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
+			loaded, found, err := s.getSessionByUUIDCached(ctx, ref.WorkspaceUUID, ref.SessionUUID)
 			if err != nil {
 				return nil, false, err
 			}
@@ -108,11 +95,20 @@ func (s *Service) PrepareHarnessUserDocuments(
 		return blocks, nil
 	}
 	hasUnprepared := slices.ContainsFunc(blocks, func(block cloudharness.UserContentBlock) bool {
-		return needsDocumentPreparation(block.Type, block.SourceType, block.Data, block.AttachmentFileID, block.UnavailableReason)
+		return sessioncontract.NeedsDocumentPreparation(block.Type, block.SourceType, block.Data, block.AttachmentFileID, block.UnavailableReason)
 	})
 	if !hasUnprepared {
 		return blocks, nil
 	}
+	contractBlocks := HarnessTurnBlocks(blocks)
+	prepared, changed, err := s.PrepareHarnessTurnDocuments(ctx, ref, eventExternalID, contractBlocks)
+	if err != nil || !changed {
+		return blocks, err
+	}
+	return HarnessUserBlocks(prepared), nil
+}
+
+func HarnessTurnBlocks(blocks []cloudharness.UserContentBlock) []sessioncontract.HarnessUserContentBlock {
 	contractBlocks := make([]sessioncontract.HarnessUserContentBlock, len(blocks))
 	for i, block := range blocks {
 		contractBlocks[i] = sessioncontract.HarnessUserContentBlock{
@@ -134,11 +130,7 @@ func (s *Service) PrepareHarnessUserDocuments(
 			Height:            block.Height,
 		}
 	}
-	prepared, changed, err := s.PrepareHarnessTurnDocuments(ctx, ref, eventExternalID, contractBlocks)
-	if err != nil || !changed {
-		return blocks, err
-	}
-	return HarnessUserBlocks(prepared), nil
+	return contractBlocks
 }
 
 func (s *Service) materializeHarnessDocument(

@@ -55,20 +55,22 @@ func TestHarnessModelSendsTimeReminderAfterToolResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pipeline, err := worker.stepPipeline()
+	step, err := worker.newStepExecution(t.Context(), stepParams{claim: claim, model: config})
 	if err != nil {
 		t.Fatal(err)
 	}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "Run the tests."},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{
-			{ID: "toolu_test_1", Name: "Bash", Arguments: `{"command":"go test ./a"}`},
-			{ID: "toolu_test_2", Name: "Bash", Arguments: `{"command":"go test ./b"}`},
-		}},
+		cloudharness.UserMessage{Text: "Run the tests."}, cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "toolu_test_1",
+			Name: "Bash", Arguments: `{"command":"go test ./a"}`,
+		}), cloudharness.
+			ToolCallAssistantBlock(
+				cloudharness.ToolCall{ID: "toolu_test_2", Name: "Bash", Arguments: `{"command":"go test ./b"}`})}),
+
 		cloudharness.ToolResult{CallID: "toolu_test_1", Text: "passed a"},
 		cloudharness.ToolResult{CallID: "toolu_test_2", Text: "passed b"},
 	}
-	preStep, err := pipeline.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim, model: config}), cloudharness.PrepareStepInput{
+	preStep, err := step.pipeline.PrepareStep(t.Context(), cloudharness.PrepareStepInput{
 		ThreadID: "thread-1",
 		Inputs: []cloudharness.StepInput{{
 			DedupID: "toolu_test_1:result",

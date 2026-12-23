@@ -50,7 +50,7 @@ func (s *suite) fixedRateProfile(rate bool) bool {
 }
 
 func (s *suite) checkRounds(flags *flag.FlagSet, command, scenario string) error {
-	if s.Profile == localityProfile {
+	if s.Profile == localityProfile || s.Profile == perfMatrixProfile {
 		if command != "run" || scenario != "" || s.RecoveryOnly {
 			return errors.New("locality requires run without --case or --recovery-only")
 		}

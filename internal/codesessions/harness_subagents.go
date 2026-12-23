@@ -132,7 +132,7 @@ func (b distributedSubagentBackend) Start(ctx context.Context, req subagent.Star
 	snapshot := req.PresetOpaque
 	if req.Inline {
 		description := cmp.Or(req.Description, "Subagent")
-		session, found, err := b.handler.db.GetSessionByUUID(ctx, b.code.WorkspaceUUID, b.code.SessionUUID)
+		session, found, err := b.handler.getSessionByUUIDCached(ctx, b.code.WorkspaceUUID, b.code.SessionUUID)
 		if err != nil {
 			return subagent.DispatchResult{}, err
 		}

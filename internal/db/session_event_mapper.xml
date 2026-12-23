@@ -101,6 +101,61 @@
         SELECT <include refid="columns"/> FROM inserted
     </select>
 
+    <select id="InsertBatchIfAbsent" result="many" resultType="sessionEventRow">
+        WITH incoming AS (
+            SELECT i.uuid, i.external_id, i.event_type, i.payload, i.tool_use_id,
+                i.processed_at, i.created_at, i.assign_seq, i.ord
+            FROM unnest(
+                CAST(#{params.UUIDs} AS uuid[]),
+                CAST(#{params.ExternalIDs} AS text[]),
+                CAST(#{params.EventTypes} AS text[]),
+                CAST(#{params.Payloads,sensitive=true} AS jsonb[]),
+                CAST(#{params.ToolUseIDs} AS text[]),
+                CAST(#{params.ProcessedAts} AS timestamptz[]),
+                CAST(#{params.CreatedAts} AS timestamptz[]),
+                CAST(#{params.AssignThreadSeqs} AS boolean[])
+            ) WITH ORDINALITY AS i(uuid, external_id, event_type, payload, tool_use_id, processed_at, created_at, assign_seq, ord)
+        ), pending AS (
+            SELECT i.uuid, i.external_id, i.event_type, i.payload, i.tool_use_id,
+                i.processed_at, i.created_at, i.assign_seq, i.ord
+            FROM incoming i
+            WHERE NOT EXISTS (
+                SELECT 1 FROM session_events existing
+                WHERE existing.workspace_uuid = #{params.WorkspaceUUID}
+                  AND existing.external_id = i.external_id
+            )
+        ), delta AS (
+            SELECT COUNT(*) FILTER (WHERE assign_seq) AS bump
+            FROM pending
+        ), bumped AS (
+            UPDATE session_threads
+            SET public_event_seq = public_event_seq + (SELECT bump FROM delta)
+            WHERE workspace_uuid = #{params.WorkspaceUUID}
+              AND session_external_id = #{params.SessionExternalID}
+              AND external_id = #{params.ThreadExternalID}
+              AND deleted_at IS NULL
+              AND (SELECT bump FROM delta) &gt; 0
+            RETURNING public_event_seq - (SELECT bump FROM delta) AS base_seq
+        ), inserted AS (
+            INSERT INTO session_events (<include refid="insertColumns"/>)
+            SELECT p.uuid, p.external_id,
+                #{params.OrganizationUUID}, #{params.WorkspaceUUID},
+                #{params.SessionUUID}, #{params.SessionExternalID},
+                #{params.ThreadUUID}, #{params.ThreadExternalID},
+                p.event_type, p.payload, NULL, p.tool_use_id,
+                p.processed_at, p.created_at,
+                CASE WHEN p.assign_seq
+                    THEN COALESCE((SELECT base_seq FROM bumped), 0) + SUM(CASE WHEN p.assign_seq THEN 1 ELSE 0 END) OVER (ORDER BY p.ord)
+                    ELSE 0
+                END
+            FROM pending p
+            ORDER BY p.ord
+            ON CONFLICT (workspace_uuid, external_id) DO NOTHING
+            RETURNING <include refid="columns"/>
+        )
+        SELECT <include refid="columns"/> FROM inserted ORDER BY id
+    </select>
+
     <select id="FindByExternalID" resultType="sessionEventRow">
         SELECT <include refid="columns"/>
         FROM session_events
@@ -456,6 +511,33 @@
             SET public_event_seq = public_event_seq + 1
             WHERE workspace_uuid = #{workspaceUUID}
               AND session_external_id = #{sessionExternalID}
+              AND external_id = (SELECT thread_external_id FROM target)
+              AND deleted_at IS NULL
+            RETURNING public_event_seq
+        ), updated AS (
+            UPDATE session_events
+            SET processed_at = #{processedAt},
+                thread_seq = COALESCE((SELECT public_event_seq FROM bumped), thread_seq)
+            WHERE id = (SELECT id FROM target)
+            RETURNING <include refid="columns"/>
+        )
+        SELECT <include refid="columns"/> FROM updated
+    </select>
+    <select id="MarkInputProcessedByUUID" result="optional" resultType="sessionEventRow">
+        WITH target AS (
+            SELECT id, session_external_id, thread_external_id
+            FROM session_events
+            WHERE workspace_uuid = #{workspaceUUID}
+              AND session_uuid = #{sessionUUID}
+              AND uuid = #{eventUUID}
+              AND event_type IN ('user.message', 'user.tool_confirmation')
+              AND processed_at IS NULL
+              AND deleted_at IS NULL
+        ), bumped AS (
+            UPDATE session_threads
+            SET public_event_seq = public_event_seq + 1
+            WHERE workspace_uuid = #{workspaceUUID}
+              AND session_external_id = (SELECT session_external_id FROM target)
               AND external_id = (SELECT thread_external_id FROM target)
               AND deleted_at IS NULL
             RETURNING public_event_seq

@@ -12,6 +12,7 @@ import (
 
 type workResult struct {
 	serving, controlled  bool
+	settledState         string
 	runErr, heartbeatErr error
 }
 

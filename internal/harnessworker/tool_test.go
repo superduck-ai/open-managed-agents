@@ -97,7 +97,7 @@ func TestComposeToolStepPreservesOrderAndSkipsMCPFetchWhenUnconfigured(t *testin
 		}`),
 	}
 	mcpFetched := false
-	step, instructions, err := composeToolStep(t.Context(), pipeline, session, db.HarnessTurnClaim{}, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
+	step, instructions, err := composeToolStep(t.Context(), pipeline.Tools(), session, db.HarnessTurnClaim{}, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
 		mcpFetched = true
 		return sessioncontract.HarnessMCPToolsResponse{}, nil
 	})
@@ -125,7 +125,7 @@ func TestComposeToolStepPreservesOrderAndSkipsMCPFetchWhenUnconfigured(t *testin
 			"mcp_servers": [{"name": "docs", "type": "url", "url": "https://example.com/mcp"}]
 		}`),
 	}
-	stepWithMCP, instructionsWithMCP, err := composeToolStep(t.Context(), pipeline, sessionWithMCP, db.HarnessTurnClaim{}, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
+	stepWithMCP, instructionsWithMCP, err := composeToolStep(t.Context(), pipeline.Tools(), sessionWithMCP, db.HarnessTurnClaim{}, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
 		return sessioncontract.HarnessMCPToolsResponse{
 			Tools: []sessioncontract.HarnessMCPToolDefinition{{
 				Name:        "mcp__docs__search",
@@ -151,5 +151,19 @@ func TestComposeToolStepPreservesOrderAndSkipsMCPFetchWhenUnconfigured(t *testin
 	wantWithMCP := []string{"Bash", "Read", "Write", "Edit", "Grep", "Glob", "AskUserQuestion", "web_fetch", "web_search", "mcp__docs__search"}
 	if !slices.Equal(mcpNames, wantWithMCP) {
 		t.Fatalf("tool order with MCP = %v, want %v", mcpNames, wantWithMCP)
+	}
+}
+
+func TestHarnessContinuationRejectsAmbiguousBatch(t *testing.T) {
+	first := db.HarnessTool{UUID: "first", CallID: "a", MessageID: "assistant", Result: new("ok")}
+	for _, second := range []db.HarnessTool{
+		{UUID: "second", CallID: "b", MessageID: "assistant", CallIndex: 0, Result: new("also ok")},
+		{UUID: "second", CallID: "b", MessageID: "assistant", CallIndex: 2, Result: new("gap")},
+		{UUID: "first", CallID: "b", MessageID: "assistant", CallIndex: 1, Result: new("duplicate tool")},
+		{UUID: "second", CallID: "a", MessageID: "assistant", CallIndex: 1, Result: new("duplicate call")},
+	} {
+		if _, err := continuationFromTools(first.UUID, []db.HarnessTool{first, second}); err == nil {
+			t.Errorf("accepted ambiguous sibling: %+v", second)
+		}
 	}
 }

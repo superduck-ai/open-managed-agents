@@ -20,7 +20,6 @@ import (
 	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/imageoffload"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/pruner"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/guard"
 	llmfantasy "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/fantasy"
 	llmretry "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/retry"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/skill/toolskill"
@@ -185,10 +184,21 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pipeline, err := worker.stepPipeline()
+	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-1"}}}
+	inputs := []cloudharness.StepInput{{
+		Message: cloudharness.InputMessage{GroupID: "t1", Content: cloudharness.UserMessage{Text: "Go"}},
+		DedupID: "evt_1",
+	}}
+	step, err := worker.newStepExecution(t.Context(), stepParams{
+		claim:           claim,
+		model:           modelConfig{id: "test", prompt: "Base."},
+		mcpResolved:     true,
+		mcpInstructions: []sessioncontract.HarnessMCPServerInstruction{{ServerName: "docs", Instructions: "Cite sections."}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	pipeline := step.pipeline
 	wantNames := []string{
 		systemprompt.ExtensionName,
 		timecontext.OMAExtensionName,
@@ -204,22 +214,11 @@ func TestWorkerPreStepPipelineRunsBuiltInAndCustomExtensions(t *testing.T) {
 	if !slices.Equal(pipeline.ExtensionNames(), wantNames) {
 		t.Fatalf("extension names = %v, want %v", pipeline.ExtensionNames(), wantNames)
 	}
-	claim := db.HarnessTurnClaim{Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-1"}}}
-	inputs := []cloudharness.StepInput{{
-		Message: cloudharness.InputMessage{GroupID: "t1", Content: cloudharness.UserMessage{Text: "Go"}},
-		DedupID: "evt_1",
-	}}
-	scopeCtx := withStepScope(t.Context(), stepScope{
-		claim:           claim,
-		model:           modelConfig{id: "test", prompt: "Base."},
-		mcpResolved:     true,
-		mcpInstructions: []sessioncontract.HarnessMCPServerInstruction{{ServerName: "docs", Instructions: "Cite sections."}},
-	})
-	prompt, err := pipeline.AssemblePrompt(scopeCtx, cloudharness.PromptAssembleInput{ThreadID: "t1", ModelID: "test"})
+	prompt, err := pipeline.AssemblePrompt(t.Context(), cloudharness.PromptAssembleInput{ThreadID: "t1", ModelID: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	decision, err := pipeline.RunPreStep(scopeCtx, cloudharness.PreStepRequest{
+	decision, err := pipeline.RunPreStep(t.Context(), cloudharness.PreStepRequest{
 		ThreadID: "t1",
 		Inputs:   inputs,
 		History:  []cloudharness.Message{cloudharness.UserMessage{Text: "Go"}},
@@ -303,9 +302,7 @@ func TestWorkerModelErrorMiddlewareRecoversAndRetriesInStep(t *testing.T) {
 	}
 	cfg := modelConfig{id: "test", prompt: "Work.", maxOutputTokens: 1024, contextWindow: 128_000}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "old"},
-		cloudharness.AssistantMessage{Text: "reply"},
-		cloudharness.UserMessage{Text: "latest"},
+		cloudharness.UserMessage{Text: "old"}, cloudharness.TextAssistantMessage("reply"), cloudharness.UserMessage{Text: "latest"},
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: cloudharness.UserMessage{Text: "latest"}}}
 	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, cfg, nil, history, []cloudharness.StepInput{input}, nil)
@@ -393,17 +390,13 @@ func TestWorkerBuildToolStepProjectsToolsAndGuidance(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	pipeline, err := worker.stepPipeline()
-	if err != nil {
-		t.Fatal(err)
-	}
 	session := db.Session{
 		AgentSnapshot: json.RawMessage(`{"tools":[{"type":"agent_toolset_20260401"}]}`),
 	}
 	claim := db.HarnessTurnClaim{
 		CodeSession: db.CodeSession{Metadata: json.RawMessage(`{"config":{}}`)},
 	}
-	step, _, err := worker.buildToolStep(t.Context(), pipeline, session, claim)
+	step, _, err := worker.buildToolStep(t.Context(), session, claim)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,12 +410,7 @@ func TestWorkerBuildToolStepProjectsToolsAndGuidance(t *testing.T) {
 	if err != nil || len(projected) != len(step.Schemas()) {
 		t.Fatalf("ProjectToolStep = (%d tools, %v), want %d", len(projected), err, len(step.Schemas()))
 	}
-	scopeCtx := withStepScope(t.Context(), stepScope{model: modelConfig{id: "test", prompt: "Base."}})
-	assembled, err := pipeline.AssemblePrompt(scopeCtx, cloudharness.PromptAssembleInput{
-		ThreadID: "t1",
-		ModelID:  "test",
-		Tools:    step,
-	})
+	assembled, err := worker.assemblePromptWithTools(t.Context(), "t1", modelConfig{id: "test", prompt: "Base."}, step, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,10 +432,11 @@ func TestWorkerLayeredSystemPromptAndDeterministicToolOrder(t *testing.T) {
 			},
 		},
 	}
-	pipeline, err := worker.stepPipeline()
+	coreTools, err := worker.baseToolRegistry()
 	if err != nil {
 		t.Fatal(err)
 	}
+	_ = coreTools
 
 	session := db.Session{
 		AgentSnapshot: json.RawMessage(`{
@@ -473,7 +462,7 @@ func TestWorkerLayeredSystemPromptAndDeterministicToolOrder(t *testing.T) {
 		},
 	}
 
-	step, _, err := worker.buildToolStep(t.Context(), pipeline, session, claim)
+	step, _, err := worker.buildToolStep(t.Context(), session, claim)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,7 +548,7 @@ func TestWorkerHistoryProjectorComposesBuiltInMediaAndImageOffload(t *testing.T)
 	if _, err := worker.WithExtensions(imageoffload.NewRecentLimitExtension("image-offload", 200, 1, "[omitted]")); err != nil {
 		t.Fatal(err)
 	}
-	pipeline, err := worker.stepPipeline()
+	stepExec, err := worker.newStepExecution(t.Context(), stepParams{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -577,7 +566,7 @@ func TestWorkerHistoryProjectorComposesBuiltInMediaAndImageOffload(t *testing.T)
 			},
 		},
 	}
-	projected, err := pipeline.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: "t1", ModelID: "test"}, history)
+	projected, err := stepExec.pipeline.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: "t1", ModelID: "test"}, history)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -605,17 +594,23 @@ func TestWorkerTurnStoppingRunsOnNaturalStopAndSkipsToolCalls(t *testing.T) {
 	defer server.Close()
 
 	worker, starter := newDirectTestWorker(server.URL)
-	if _, err := worker.WithExtensions(guard.NewTurnStoppingExtension("verify-goal", 100, func(_ context.Context, input cloudharness.TurnStoppingInput) (cloudharness.TurnStoppingDecision, error) {
-		if input.Assistant.TextContent("\n") == "draft" {
-			return cloudharness.TurnStoppingDecision{
-				ContinueMessages: []cloudharness.InjectedMessage{{
-					ID:      "goal:1",
-					Message: cloudharness.UserMessage{Text: "check deliverables"},
-				}},
-			}, nil
-		}
-		return cloudharness.TurnStoppingDecision{}, nil
-	})); err != nil {
+	if _, err := worker.WithExtensions(testWorkerExtension{
+		name: "verify-goal",
+		register: func(b *cloudharness.ExtensionBuilder) error {
+			b.UseTurnStopping("verify-goal", 100, func(_ context.Context, input cloudharness.TurnStoppingInput) (cloudharness.TurnStoppingDecision, error) {
+				if input.Assistant.TextContent("\n") == "draft" {
+					return cloudharness.TurnStoppingDecision{
+						ContinueMessages: []cloudharness.InjectedMessage{{
+							ID:      "goal:1",
+							Message: cloudharness.UserMessage{Text: "check deliverables"},
+						}},
+					}, nil
+				}
+				return cloudharness.TurnStoppingDecision{}, nil
+			})
+			return nil
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	worker.WithTurnContinuationHandler(func(_ context.Context, _ db.HarnessTurnClaim, messages []cloudharness.InjectedMessage) error {
@@ -726,9 +721,7 @@ func TestWorkerBasicCompactionAndPrunerRecoverHTTPContextOverflow(t *testing.T) 
 	}
 	cfg := modelConfig{id: "test", prompt: "Work.", maxOutputTokens: 1024, contextWindow: 128_000}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: strings.Repeat("old context ", 200)},
-		cloudharness.AssistantMessage{Text: strings.Repeat("old answer ", 200)},
-		cloudharness.UserMessage{Text: "latest question"},
+		cloudharness.UserMessage{Text: strings.Repeat("old context ", 200)}, cloudharness.TextAssistantMessage(strings.Repeat("old answer ", 200)), cloudharness.UserMessage{Text: "latest question"},
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: cloudharness.UserMessage{Text: "latest question"}}}
 	msg, committed, err := worker.runModelStreamWithResult(t.Context(), claim, cfg, nil, history, []cloudharness.StepInput{input}, nil)
@@ -761,11 +754,11 @@ func TestWorkerTimeContextPersistsAcrossResumeRefreshesAfterTenMinutesAndEncodes
 	history := []cloudharness.Message{cloudharness.UserMessage{Text: userText}}
 
 	w1 := newWorker()
-	p1, err := w1.stepPipeline()
+	s1, err := w1.newStepExecution(t.Context(), stepParams{claim: claim, model: cfg})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pre1, err := p1.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim, model: cfg}), cloudharness.PrepareStepInput{
+	pre1, err := s1.pipeline.PrepareStep(t.Context(), cloudharness.PrepareStepInput{
 		ThreadID: "t-clock",
 		Inputs:   []cloudharness.StepInput{{DedupID: "clock_first", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: userText}}}},
 		History:  history,
@@ -786,14 +779,14 @@ func TestWorkerTimeContextPersistsAcrossResumeRefreshesAfterTenMinutesAndEncodes
 		t.Fatalf("unexpected reading1 or system: reading=%q system=%q", reading1.Text, pre1.Prompt.System)
 	}
 
-	history = append(history, reading1, cloudharness.AssistantMessage{Text: "first"}, cloudharness.UserMessage{Text: "Continue."})
+	history = append(history, reading1, cloudharness.TextAssistantMessage("first"), cloudharness.UserMessage{Text: "Continue."})
 	now = now.Add(5 * time.Minute)
 	w2 := newWorker()
-	p2, err := w2.stepPipeline()
+	s2, err := w2.newStepExecution(t.Context(), stepParams{claim: claim, model: cfg})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pre2, err := p2.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim, model: cfg}), cloudharness.PrepareStepInput{
+	pre2, err := s2.pipeline.PrepareStep(t.Context(), cloudharness.PrepareStepInput{
 		ThreadID: "t-clock",
 		Inputs:   []cloudharness.StepInput{{DedupID: "clock_resumed", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: "Continue."}}}},
 		History:  history,
@@ -813,7 +806,11 @@ func TestWorkerTimeContextPersistsAcrossResumeRefreshesAfterTenMinutesAndEncodes
 		db.HarnessSummaryMessage("Earlier turns compacted."),
 		cloudharness.UserMessage{Text: "What time is it now?"},
 	}
-	pre3, err := p2.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim3, model: cfg}), cloudharness.PrepareStepInput{
+	s3, err := w2.newStepExecution(t.Context(), stepParams{claim: claim3, model: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre3, err := s3.pipeline.PrepareStep(t.Context(), cloudharness.PrepareStepInput{
 		ThreadID: "t-clock",
 		Inputs:   []cloudharness.StepInput{{DedupID: "clock_refresh", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: "What time is it now?"}}}},
 		History:  compactedHistory,
@@ -828,16 +825,16 @@ func TestWorkerTimeContextPersistsAcrossResumeRefreshesAfterTenMinutesAndEncodes
 	}
 
 	skewedWorker := (&Worker{}).WithClock(func() time.Time { return now.Add(45 * time.Minute) })
-	pSkew, err := skewedWorker.stepPipeline()
-	if err != nil {
-		t.Fatal(err)
-	}
 	step2ServerNow := now.Add(12 * time.Minute)
 	step2PrevAt := step2ServerNow.Add(-9 * time.Second)
 	claim4 := claim3
 	claim4.StepNumber = 2
 	claim4.Watermark = db.HarnessThreadWatermark{Exists: true, TailSeq: 6, LatestMessageAt: &step2PrevAt, ServerNow: &step2ServerNow}
-	pre4, err := pSkew.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim4, model: cfg}), cloudharness.PrepareStepInput{
+	sSkew, err := skewedWorker.newStepExecution(t.Context(), stepParams{claim: claim4, model: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre4, err := sSkew.pipeline.PrepareStep(t.Context(), cloudharness.PrepareStepInput{
 		ThreadID: "t-clock",
 		Inputs:   []cloudharness.StepInput{{DedupID: "clock_compaction_continue", Message: cloudharness.InputMessage{GroupID: "t-clock", Content: cloudharness.UserMessage{Text: "Continue after compaction."}}}},
 		History:  []cloudharness.Message{db.HarnessSummaryMessage("Mid-turn compaction.")},

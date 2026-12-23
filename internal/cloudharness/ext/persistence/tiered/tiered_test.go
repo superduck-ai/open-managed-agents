@@ -168,7 +168,7 @@ func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndStaleHint(t *testing.T)
 	if _, err := cache.Load(ctx, gapped, "s1", "t-gap", gapped.watermark()); err != nil {
 		t.Fatal(err)
 	}
-	gapped.appendMsg("m2", harness.AssistantMessage{Text: "two"})
+	gapped.appendMsg("m2", harness.TextAssistantMessage("two"))
 	rebuilt, err := cache.Load(ctx, gapped, "s1", "t-gap", gapped.watermark())
 	if err != nil || len(rebuilt.Messages) != 2 {
 		t.Fatalf("gapped delta self-heal = (%+v, %v)", rebuilt, err)
@@ -194,7 +194,7 @@ func TestTieredCacheExactHitDeltaPartialCompactionAndL2Hydration(t *testing.T) {
 
 	remote := &fakeRemoteSource{}
 	remote.appendMsg("m1", harness.UserMessage{Text: "u1"})
-	remote.appendMsg("m2", harness.AssistantMessage{Text: "a1"})
+	remote.appendMsg("m2", harness.TextAssistantMessage("a1"))
 
 	first, err := cache.Load(ctx, remote, "s1", "s1", remote.watermark())
 	if err != nil || len(first.Messages) != 2 || !reflect.DeepEqual(first.MessageSeqs, []int64{1, 2}) || !reflect.DeepEqual(first.MessageTimesMs, []int64{1734000001000, 1734000002000}) {
@@ -251,7 +251,7 @@ func TestColdBuildRejectsMissingMiddleEntry(t *testing.T) {
 
 	remote := &fakeRemoteSource{}
 	remote.appendMsg("m1", harness.UserMessage{Text: "u1"})
-	remote.appendMsg("m2", harness.AssistantMessage{Text: "a1"})
+	remote.appendMsg("m2", harness.TextAssistantMessage("a1"))
 	remote.appendMsg("m3", harness.UserMessage{Text: "u2"})
 	wm := remote.watermark()
 	remote.entries = []persistence.SequencedEntry{remote.entries[0], remote.entries[2]}
@@ -268,7 +268,7 @@ func TestColdBuildRejectsMissingCheckpoint(t *testing.T) {
 
 	remote := &fakeRemoteSource{}
 	remote.appendMsg("m1", harness.UserMessage{Text: "u1"})
-	remote.appendMsg("m2", harness.AssistantMessage{Text: "a1"})
+	remote.appendMsg("m2", harness.TextAssistantMessage("a1"))
 	remote.appendMsg("m3", harness.UserMessage{Text: "u2"})
 	wm := remote.watermark()
 	wm.CheckpointSeq = 3
@@ -398,14 +398,14 @@ func TestTieredCacheMemoryMaxEntriesAndL2RewriteWithoutRawData(t *testing.T) {
 
 	disk.Delete("t2")
 	cache.AppendCommitted("s-t2", "t2", 1, []harness.MessageWithID{
-		{ID: "m2", Message: harness.AssistantMessage{Text: "appended-after-strip"}},
+		{ID: "m2", Message: harness.TextAssistantMessage("appended-after-strip")},
 	})
 	reloaded, err := disk.Load("s-t2", "t2")
 	if err != nil || len(reloaded.Entries) != 2 {
 		t.Fatalf("expected AppendCommitted to rewrite full entry without RawData: err=%v entry=%+v", err, reloaded)
 	}
 
-	r2.appendMsg("m2", harness.AssistantMessage{Text: "appended-after-strip"})
+	r2.appendMsg("m2", harness.TextAssistantMessage("appended-after-strip"))
 	r2.appendMsg("m3", harness.UserMessage{Text: "synced-after-strip"})
 	disk.Delete("t2")
 	cache.SyncCommitted(ctx, r2, "s-t2", "t2", 2)

@@ -192,7 +192,7 @@ func newSoftBudgetReplay(t *testing.T, raw string, stream bool) *softBudgetRepla
 	return r
 }
 
-func (r *softBudgetReplay) seed() error {
+func (r *softBudgetReplay) seedSession() error {
 	ref := r.ref
 	_, err := r.pg.Exec(r.ctx, `INSERT INTO sessions(uuid,external_id,organization_uuid,workspace_uuid,created_by_api_key_uuid,environment_uuid,environment_external_id,agent_uuid,agent_external_id,agent_version,agent_snapshot,status,execution_runtime,budget)
  VALUES($1,$2,$3,$4,gen_random_uuid(),gen_random_uuid(),'env_soft',gen_random_uuid(),'agent_soft',1,'{}','running',$5,$6)`, ref.SessionUUID, softSession, ref.OrganizationUUID, ref.WorkspaceUUID, sessioncontract.CloudHarnessRuntime, softLimit)
@@ -209,7 +209,15 @@ func (r *softBudgetReplay) seed() error {
 	if err != nil {
 		return err
 	}
-	_, err = r.store.AppendSessionUserEvents(r.ctx, ref.WorkspaceUUID, softSession, []db.SessionEvent{{UUID: ref.UUID, ExternalID: "sevt_soft", EventType: "user.message", CreatedAt: time.Now().UTC(), Payload: json.RawMessage(`{"content":[{"type":"text","text":"hello"}]}`)}}, nil, nil, nil)
+	return nil
+}
+
+func (r *softBudgetReplay) seed() error {
+	if err := r.seedSession(); err != nil {
+		return err
+	}
+	ref := r.ref
+	_, err := r.store.AppendSessionUserEvents(r.ctx, ref.WorkspaceUUID, softSession, []db.SessionEvent{{UUID: ref.UUID, ExternalID: "sevt_soft", EventType: "user.message", CreatedAt: time.Now().UTC(), Payload: json.RawMessage(`{"content":[{"type":"text","text":"hello"}]}`)}}, nil, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -378,7 +386,7 @@ func (r *softBudgetReplay) apply(c harnesstrace.Command) error {
 	case "park":
 		return r.park(false)
 	case "loseAtPark":
-		if _, err := r.pg.Exec(r.ctx, `UPDATE harness_thread_state SET lease_expires_at=statement_timestamp() WHERE execution_input_uuid=$1`, r.ref.UUID); err != nil {
+		if _, err := r.pg.Exec(r.ctx, `UPDATE harness_thread_leases SET expires_at=statement_timestamp() WHERE turn_uuid=$1`, r.ref.UUID); err != nil {
 			return err
 		}
 		return r.park(true)
@@ -428,8 +436,9 @@ func (r *softBudgetReplay) observe() (softBudgetState, error) {
 	s.Sends = r.sends.Load()
 	var phase string
 	var live bool
-	err := r.pg.QueryRow(r.ctx, `SELECT worker_epoch,execution->>'state',COALESCE(lease_expires_at>clock_timestamp() AND (execution->>'lease_until')::timestamptz>clock_timestamp(),false)
- FROM harness_thread_state WHERE execution_input_uuid=$1`, r.ref.UUID).Scan(&s.Epoch, &phase, &live)
+	err := r.pg.QueryRow(r.ctx, `SELECT hts.worker_epoch,hts.execution_state,COALESCE(l.expires_at>clock_timestamp(),false)
+ FROM harness_thread_state hts LEFT JOIN harness_thread_leases l ON l.session_uuid=hts.session_uuid AND l.thread_uuid=hts.thread_uuid
+ WHERE hts.execution_input_uuid=$1`, r.ref.UUID).Scan(&s.Epoch, &phase, &live)
 	if err != nil {
 		return *s, err
 	}
@@ -525,6 +534,6 @@ func (r *softBudgetReplay) crash() error {
 }
 
 func (r *softBudgetReplay) expireLease() error {
-	_, err := r.pg.Exec(r.ctx, `UPDATE harness_thread_state SET lease_expires_at=statement_timestamp(),execution=execution||jsonb_build_object('lease_until',statement_timestamp()) WHERE execution_input_uuid=$1 AND execution->>'state'='running'`, r.ref.UUID)
+	_, err := r.pg.Exec(r.ctx, `UPDATE harness_thread_leases l SET expires_at=statement_timestamp() FROM harness_thread_state hts WHERE l.session_uuid=hts.session_uuid AND l.thread_uuid=hts.thread_uuid AND l.turn_uuid=$1 AND hts.execution_state='running'`, r.ref.UUID)
 	return err
 }

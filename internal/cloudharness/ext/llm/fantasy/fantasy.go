@@ -369,24 +369,14 @@ func (m *FantasyModel) stampReasoningProvenance(msg *harness.AssistantMessage, h
 	if m.prefixBinding {
 		prefixDigest = llm.ComputePrefixDigest(m.systemPrompt, toolSchemasFromFantasy(m.tools), history)
 	}
-	if len(msg.Blocks) > 0 {
-		for i := range msg.Blocks {
-			if msg.Blocks[i].Type != harness.AssistantBlockTypeReasoning || msg.Blocks[i].Reasoning == nil {
-				continue
-			}
-			msg.Blocks[i].Reasoning.Provider = m.routeProvider
-			msg.Blocks[i].Reasoning.Model = m.routeModel
-			if prefixDigest != "" && (msg.Blocks[i].Reasoning.Signature != "" || msg.Blocks[i].Reasoning.RedactedData != "") {
-				msg.Blocks[i].Reasoning.PrefixDigest = prefixDigest
-			}
+	for i := range msg.Blocks {
+		if msg.Blocks[i].Type != harness.AssistantBlockTypeReasoning || msg.Blocks[i].Reasoning == nil {
+			continue
 		}
-		return
-	}
-	for i := range msg.Reasoning {
-		msg.Reasoning[i].Provider = m.routeProvider
-		msg.Reasoning[i].Model = m.routeModel
-		if prefixDigest != "" && (msg.Reasoning[i].Signature != "" || msg.Reasoning[i].RedactedData != "") {
-			msg.Reasoning[i].PrefixDigest = prefixDigest
+		msg.Blocks[i].Reasoning.Provider = m.routeProvider
+		msg.Blocks[i].Reasoning.Model = m.routeModel
+		if prefixDigest != "" && (msg.Blocks[i].Reasoning.Signature != "" || msg.Blocks[i].Reasoning.RedactedData != "") {
+			msg.Blocks[i].Reasoning.PrefixDigest = prefixDigest
 		}
 	}
 }

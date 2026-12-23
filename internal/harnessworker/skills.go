@@ -76,28 +76,32 @@ func skillCatalogCacheKey(claim db.HarnessTurnClaim, snapshot json.RawMessage) s
 	return string(encoded)
 }
 
-func (w *Worker) newSkillExtension() (cloudharness.Extension, error) {
-	cache := newSkillCatalogCache(defaultSkillCatalogCacheMaxEntries)
+func (w *Worker) newSkillExtension(exec *stepExecution) (cloudharness.Extension, error) {
+	var cache *skillCatalogCache
+	if w != nil {
+		if w.skillCatalog == nil {
+			w.skillCatalog = newSkillCatalogCache(defaultSkillCatalogCacheMaxEntries)
+		}
+		cache = w.skillCatalog
+	} else {
+		cache = newSkillCatalogCache(defaultSkillCatalogCacheMaxEntries)
+	}
 	return toolskill.New(toolskill.Config{
 		PreStepPriority:         skillsPreStepPriority,
 		DisableToolRegistration: true,
 		OnDiscoveryError: func(ctx context.Context, err error) {
 			if w != nil && w.logger != nil {
-				turnID := ""
-				if scope, ok := stepScopeFromContext(ctx); ok {
-					turnID = scope.claim.Lease.Ref.UUID
-				}
-				w.logger.WarnContext(ctx, "harness skill catalog discovery failed", "turn_id", turnID, "error", err)
+				w.logger.WarnContext(ctx, "harness skill catalog discovery failed", "turn_id", exec.params.claim.Lease.Ref.UUID, "error", err)
 			}
 		},
-		ResolveScope: func(ctx context.Context, req cloudharness.PreStepRequest) (toolskill.Scope, error) {
-			scope, ok := stepScopeFromContext(ctx)
-			if !ok || w == nil {
+		ResolveScope: func(_ context.Context, req cloudharness.PreStepRequest) (toolskill.Scope, error) {
+			if w == nil {
 				return toolskill.Scope{Disabled: true}, nil
 			}
-			snapshot := scope.session.AgentSnapshot
-			if scope.claim.Subagent != nil {
-				snapshot = scope.claim.Subagent.AgentSnapshot
+			claim := exec.params.claim
+			snapshot := exec.params.session.AgentSnapshot
+			if claim.Subagent != nil {
+				snapshot = claim.Subagent.AgentSnapshot
 			}
 			hasSkills, err := codesessions.AgentSnapshotHasSkills(snapshot)
 			if err != nil {
@@ -106,8 +110,7 @@ func (w *Worker) newSkillExtension() (cloudharness.Extension, error) {
 			if !hasSkills {
 				return toolskill.Scope{Disabled: true}, nil
 			}
-			cacheKey := skillCatalogCacheKey(scope.claim, snapshot)
-			claim := scope.claim
+			cacheKey := skillCatalogCacheKey(claim, snapshot)
 			allowUser := claim.Subagent == nil && claim.Task.Kind == ""
 			return toolskill.Scope{
 				List: func(callCtx context.Context) (skill.CatalogSnapshot, error) {
@@ -150,7 +153,7 @@ func (w *Worker) newSkillExtension() (cloudharness.Extension, error) {
 					return &def, nil
 				},
 				AllowUserInvocation: &allowUser,
-				HasPriorCompaction:  scope.summaryUpTo != nil,
+				HasPriorCompaction:  exec.historySeqs.hasPriorCompaction(),
 				InjectionBaseID:     skillInjectionBaseID(claim, req.Inputs),
 			}, nil
 		},

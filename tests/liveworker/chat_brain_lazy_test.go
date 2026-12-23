@@ -164,7 +164,7 @@ func startLazyBrainRunner(t *testing.T, e *liveEnv, cfg config.Config) (*chatDoc
 	connection, err := nats.Connect(cfg.NATS.URL)
 	requireOK(t, err)
 	t.Cleanup(connection.Close)
-	handler := codesessions.NewHandler(cfg, service, provider, slog.Default()).WithToolCallNotifications(connection)
+	handler := codesessions.NewHandler(cfg, service.WithToolCallNotifications(connection), provider, slog.Default())
 	router := chi.NewRouter()
 	router.Route("/v2", handler.RegisterV2Routes)
 	proxy := httputil.NewSingleHostReverseProxy(target)

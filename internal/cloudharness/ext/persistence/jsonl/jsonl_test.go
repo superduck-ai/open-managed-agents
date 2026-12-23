@@ -166,7 +166,7 @@ func TestJSONLStorePathSafetyRoundTripStatListAndTornTailSelfHeal(t *testing.T) 
 	}
 
 	codec := persistence.JSONMessageCodec{}
-	delta := []persistence.SequencedEntry{makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.AssistantMessage{Text: "three"})}
+	delta := []persistence.SequencedEntry{makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.TextAssistantMessage("three"))}
 	entry.Entries = append(entry.Entries, delta...)
 	entry.TailSeq = 3
 	if err := store.Append(entry, delta); err != nil {

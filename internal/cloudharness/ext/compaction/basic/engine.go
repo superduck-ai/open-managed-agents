@@ -17,6 +17,8 @@ const (
 	defaultPriority           = 200
 )
 
+var errCheckpointUnconfirmed = errors.New("compaction checkpoint was not confirmed")
+
 type ContextWindowExceededError struct {
 	Message string
 }
@@ -72,7 +74,7 @@ type Options struct {
 	ResolveModelInfo     func(ctx context.Context, target ModelTarget) (ModelContextInfo, error)
 	IsContextOverflow    func(err error, errorType string) bool
 	OnWarn               func(ctx context.Context, targetKey string, msg string, err error)
-	OnCompacted          func(ctx context.Context, event CompactionEvent)
+	OnCompacted          func(ctx context.Context, event CompactionEvent) bool
 	PostModelAutoCompact bool
 }
 
@@ -92,7 +94,7 @@ type Engine struct {
 	resolveModelInfo     func(ctx context.Context, target ModelTarget) (ModelContextInfo, error)
 	isContextOverflow    func(err error, errorType string) bool
 	onWarn               func(ctx context.Context, targetKey string, msg string, err error)
-	onCompacted          func(ctx context.Context, event CompactionEvent)
+	onCompacted          func(ctx context.Context, event CompactionEvent) bool
 	postModelAutoCompact bool
 
 	mu            sync.Mutex
@@ -191,6 +193,9 @@ func (e *Engine) preStepMiddleware(ctx context.Context, req harness.PreStepReque
 			Prompt:                   req.Prompt,
 			History:                  req.History,
 		}, compaction.TriggerPressure)
+		if errors.Is(err, errCheckpointUnconfirmed) {
+			return harness.PreStepDecision{}, err
+		}
 		if updatedHistory != nil {
 			req.History = updatedHistory
 		}
@@ -229,6 +234,9 @@ func (e *Engine) modelErrorMiddleware(ctx context.Context, req harness.ModelErro
 		return next(ctx, req)
 	}
 	if err != nil {
+		if errors.Is(err, errCheckpointUnconfirmed) {
+			return harness.ModelErrorDecision{}, err
+		}
 		if progressed {
 			e.warn(ctx, target.Key(), "context-overflow compaction failed after durable prune; retrying", err)
 			e.incrementOverflowRetries(ctx)
@@ -399,7 +407,7 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest) (*comp
 			pruned = true
 			measurement, err = e.measureHistory(ctx, req, history)
 			if err != nil {
-				e.notifyPressureProgress(ctx, req, nil, pruneRes, -1, tokensBefore)
+				e.notifyCompacted(ctx, CompactionEvent{Trigger: compaction.TriggerPressure, ThreadID: req.ThreadID, Target: req.Target, Pruned: pruneRes, OriginalEnd: -1, TokensBefore: tokensBefore})
 				return nil, history, err
 			}
 		}
@@ -419,11 +427,18 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest) (*comp
 	}
 	var lastResult *compaction.CompactionResult
 	originalEnd := -1
+	finish := func(cause error) (*compaction.CompactionResult, []harness.Message, error) {
+		if lastResult != nil || pruned {
+			if !e.notifyCompacted(ctx, CompactionEvent{Trigger: compaction.TriggerPressure, ThreadID: req.ThreadID, Target: req.Target, Result: lastResult, Pruned: pruneRes, OriginalEnd: originalEnd, TokensBefore: tokensBefore}) {
+				return nil, nil, errCheckpointUnconfirmed
+			}
+		}
+		return lastResult, history, cause
+	}
 	for attempt := 0; attempt <= spec.CompactionRetries; attempt++ {
 		rng, rangeErr := SelectCompactableRange(history, measurement, int64(spec.RetainTokens))
 		if rangeErr != nil {
-			e.notifyPressureProgress(ctx, req, lastResult, pruneRes, originalEnd, tokensBefore)
-			return lastResult, history, rangeErr
+			return finish(rangeErr)
 		}
 		if rng == nil {
 			if lastResult == nil {
@@ -439,18 +454,16 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest) (*comp
 				}
 				return nil, nil, nil
 			}
-			e.notifyPressureProgress(ctx, req, lastResult, pruneRes, originalEnd, tokensBefore)
-			return lastResult, history, fmt.Errorf(
+			return finish(fmt.Errorf(
 				"no safe compaction range can reduce context below threshold (%d estimated tokens >= threshold %d)",
 				measurement.TotalTokens, spec.ThresholdTokens,
-			)
+			))
 		}
 		attemptReq := req
 		attemptReq.History = history
 		res, compactErr := e.CompactRegion(ctx, attemptReq, rng.Start, rng.End)
 		if compactErr != nil {
-			e.notifyPressureProgress(ctx, req, lastResult, pruneRes, originalEnd, tokensBefore)
-			return lastResult, history, compactErr
+			return finish(compactErr)
 		}
 		if originalEnd < 0 {
 			originalEnd = res.End
@@ -462,51 +475,13 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest) (*comp
 		e.resetMeterThread(req.ThreadID)
 		measurement, err = e.measureHistory(ctx, req, history)
 		if err != nil {
-			e.notifyPressureProgress(ctx, req, lastResult, pruneRes, originalEnd, tokensBefore)
-			return lastResult, history, err
+			return finish(err)
 		}
 		if measurement.TotalTokens < int64(spec.ThresholdTokens) {
-			e.notifyCompacted(ctx, CompactionEvent{
-				Trigger:       compaction.TriggerPressure,
-				ThreadID:      req.ThreadID,
-				Target:        req.Target,
-				Result:        lastResult,
-				Pruned:        pruneRes,
-				OriginalStart: 0,
-				OriginalEnd:   originalEnd,
-				TokensBefore:  tokensBefore,
-			})
-			return lastResult, history, nil
+			return finish(nil)
 		}
 	}
-	e.notifyPressureProgress(ctx, req, lastResult, pruneRes, originalEnd, tokensBefore)
-	return lastResult, history, fmt.Errorf(
-		"compaction still above threshold after %d compaction attempts (%d estimated tokens >= threshold %d)",
-		spec.CompactionRetries+1, measurement.TotalTokens, spec.ThresholdTokens,
-	)
-}
-
-func (e *Engine) notifyPressureProgress(
-	ctx context.Context,
-	req CompactRequest,
-	result *compaction.CompactionResult,
-	pruned compaction.PruneResult,
-	originalEnd int,
-	tokensBefore int64,
-) {
-	if result == nil && pruned.CharsRemoved == 0 {
-		return
-	}
-	e.notifyCompacted(ctx, CompactionEvent{
-		Trigger:       compaction.TriggerPressure,
-		ThreadID:      req.ThreadID,
-		Target:        req.Target,
-		Result:        result,
-		Pruned:        pruned,
-		OriginalStart: 0,
-		OriginalEnd:   originalEnd,
-		TokensBefore:  tokensBefore,
-	})
+	return finish(fmt.Errorf("compaction still above threshold after %d compaction attempts (%d estimated tokens >= threshold %d)", spec.CompactionRetries+1, measurement.TotalTokens, spec.ThresholdTokens))
 }
 
 func (e *Engine) compactOverflow(ctx context.Context, req CompactRequest) (*compaction.CompactionResult, []harness.Message, error) {
@@ -590,8 +565,7 @@ func (e *Engine) runOverflowRecovery(ctx context.Context, req CompactRequest) (*
 		}
 		return nil, history, pruned, err
 	}
-	e.resetMeterThread(req.ThreadID)
-	e.notifyCompacted(ctx, CompactionEvent{
+	if !e.notifyCompacted(ctx, CompactionEvent{
 		Trigger:       compaction.TriggerContextOverflow,
 		ThreadID:      req.ThreadID,
 		Target:        req.Target,
@@ -600,7 +574,10 @@ func (e *Engine) runOverflowRecovery(ctx context.Context, req CompactRequest) (*
 		OriginalStart: res.Start,
 		OriginalEnd:   res.End,
 		TokensBefore:  tokensBefore,
-	})
+	}) {
+		return nil, nil, false, errCheckpointUnconfirmed
+	}
+	e.resetMeterThread(req.ThreadID)
 	return res, res.History, true, nil
 }
 
@@ -610,10 +587,8 @@ func (e *Engine) resetMeterThread(threadID harness.ThreadID) {
 	}
 }
 
-func (e *Engine) notifyCompacted(ctx context.Context, event CompactionEvent) {
-	if e.onCompacted != nil {
-		e.onCompacted(ctx, event)
-	}
+func (e *Engine) notifyCompacted(ctx context.Context, event CompactionEvent) bool {
+	return e.onCompacted == nil || e.onCompacted(ctx, event)
 }
 
 func (e *Engine) resolveCapacity(ctx context.Context, req CompactRequest) (int, int, error) {

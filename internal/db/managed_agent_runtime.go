@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/superduck-ai/yourbatis"
 )
@@ -96,6 +97,60 @@ func (d *DB) BindManagedAgentSessionMetadata(
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (d *DB) CreateActiveCodeSessionWithMetadata(
+	ctx context.Context,
+	input CreateCodeSessionInput,
+	session Session,
+	sessionPatch json.RawMessage,
+) (CodeSession, error) {
+	now := input.CreatedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	oauthAccessTokenHash := optionalCodeSessionString(input.OAuthAccessTokenHash)
+	var created CodeSession
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		row, err := NewCodeSessionMapper(executor).Insert(ctx, createCodeSessionParams{
+			ExternalID:            input.ExternalID,
+			OrganizationUUID:      input.OrganizationUUID,
+			WorkspaceUUID:         input.WorkspaceUUID,
+			SessionUUID:           input.SessionUUID,
+			SessionExternalID:     input.SessionExternalID,
+			EnvironmentUUID:       input.EnvironmentUUID,
+			EnvironmentExternalID: input.EnvironmentExternalID,
+			WorkDir:               input.WorkDir,
+			PermissionMode:        input.PermissionMode,
+			Model:                 input.Model,
+			Status:                "active",
+			Metadata:              input.Metadata,
+			OAuthAccessTokenHash:  oauthAccessTokenHash,
+			InitialWorkerEpoch:    input.InitialWorkerEpoch,
+			CreatedAt:             now,
+		})
+		if err != nil {
+			return err
+		}
+		sessionRows, err := NewSessionMapper(executor).MergeMetadata(ctx, sessionMetadataPatchParams{
+			OrganizationUUID:  session.OrganizationUUID,
+			WorkspaceUUID:     session.WorkspaceUUID,
+			SessionExternalID: session.ExternalID,
+			MetadataPatch:     []byte(sessionPatch),
+		})
+		if err != nil {
+			return err
+		}
+		if sessionRows == 0 {
+			return ErrNotFound
+		}
+		created = row.session()
+		return nil
+	})
+	if err != nil {
+		return CodeSession{}, err
+	}
+	return created, nil
 }
 
 // TerminateManagedAgentCodeSession revokes credentials for a launch that did

@@ -2,7 +2,6 @@ package codesessions
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"time"
@@ -25,7 +24,7 @@ type HarnessToolEventDecision struct {
 type HarnessToolEventConsumer func(context.Context, *slog.Logger, func(context.Context, db.HarnessToolEvent) HarnessToolEventDecision)
 
 type harnessToolEventSettler interface {
-	SettleWaitingHarnessTool(context.Context, db.CodeSession, db.HarnessTurnRef, string, sessioncontract.HarnessToolResult, json.RawMessage) (db.HarnessToolEventSettlement, error)
+	SettleWaitingHarnessTool(context.Context, db.CodeSession, db.HarnessTurnRef, HarnessToolOutcome) (db.HarnessToolEventSettlement, error)
 }
 
 func (h *Handler) publishHarnessToolEvent(call db.SandboxToolCall) {
@@ -108,6 +107,9 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 		h.logger.WarnContext(ctx, "load sandbox tool call failed", "call_uuid", event.CallUUID, "error", err)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
+	if !matchesSandboxCompletion(event, inspection.Tool, call) {
+		return HarnessToolEventDecision{}
+	}
 	if !toolCallDone(call.State) {
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventInFlightDelay}
 	}
@@ -115,7 +117,7 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 		h.logger.WarnContext(ctx, "restore sandbox tool call result failed", "call_uuid", event.CallUUID, "error", err)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
-	code, found, err := h.db.GetScopedCodeSessionByUUID(ctx, event.OrganizationUUID, event.WorkspaceUUID, event.CodeSessionUUID)
+	code, found, err := h.getScopedCodeSessionByUUID(ctx, event.OrganizationUUID, event.WorkspaceUUID, event.CodeSessionUUID)
 	if err != nil {
 		h.logger.WarnContext(ctx, "load code session for harness tool event failed", "code_session_uuid", event.CodeSessionUUID, "error", err)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
@@ -124,12 +126,8 @@ func (h *Handler) handleHarnessToolEvent(ctx context.Context, event db.HarnessTo
 		return HarnessToolEventDecision{}
 	}
 	result := harnessSandboxResultWithSpill(ctx, call, h.toolSpillStore(code), code.SessionExternalID)
-	payload, err := marshalHarnessToolResultPayload(code.ExternalID, call.ThreadID, inspection.Tool, result)
-	if err != nil {
-		h.logger.WarnContext(ctx, "marshal harness tool result payload failed", "call_uuid", event.CallUUID, "error", err)
-		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
-	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, inspection.Turn, inspection.Tool.UUID, result, payload)
+	outcome := newHarnessToolOutcome(call.ThreadID, inspection.Tool, result)
+	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, inspection.Turn, outcome)
 	if errors.Is(err, db.ErrNotFound) {
 		return HarnessToolEventDecision{}
 	}

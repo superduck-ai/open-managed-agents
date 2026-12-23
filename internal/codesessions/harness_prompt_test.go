@@ -42,7 +42,7 @@ func TestHarnessModelConfigurationLayers(t *testing.T) {
 			name: "root", root: json.RawMessage(`{"skills":[{"type":"custom","skill_id":"skill_pdf"}]}`),
 			model: "main-model", platform: "# Platform rules",
 			role:      "# Agent instructions\n\n  Root {{agent}} instructions.",
-			omissions: []string{"# Subagent rules", "Subagents are disabled for this session.", "## Skills unavailable"},
+			omissions: []string{"# Subagent rules", "Subagents are disabled for this session.", "## Skills unavailable", "## Tools unavailable"},
 		},
 		{
 			name:  "specialist",
@@ -55,7 +55,7 @@ func TestHarnessModelConfigurationLayers(t *testing.T) {
 			name:  "inline",
 			child: &db.SessionThread{AgentSnapshot: json.RawMessage(`{"name":"inspect","system":"  ","skills":[{"type":"custom","skill_id":"skill_pdf"}]}`)},
 			model: "main-model", platform: "# Subagent rules\n\nYou are subagent inspect.",
-			omissions: []string{"# Agent instructions", "# Specialist instructions", "## Delegating to subagents", "## Skills unavailable"},
+			omissions: []string{"# Agent instructions", "# Specialist instructions", "## Delegating to subagents", "## Skills unavailable", "## Tools unavailable"},
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -76,16 +76,22 @@ func TestHarnessModelConfigurationLayers(t *testing.T) {
 				}
 				remaining = after
 			}
-			for _, omitted := range append(tt.omissions, "Legacy fallback.", "/root/.claude/skills/", "<system-reminder>") {
+			for _, omitted := range append(tt.omissions, "Legacy fallback.", "/root/.claude/skills/", "<system-reminder>", "## Memory stores unavailable") {
 				if strings.Contains(prompt, omitted) {
 					t.Fatalf("unexpected prompt text %q", omitted)
 				}
+			}
+			if !strings.Contains(prompt, "attached memory store instructions") {
+				t.Fatal("memory-enabled prompt lacks attached memory store instructions guidance")
 			}
 			if tt.child == nil && strings.Contains(prompt, "## Delegating to subagents") {
 				t.Fatal("delegation guidance should be supplied by tooldelegation ToolGuidance, not static L0 template")
 			}
 			if tt.name == "specialist" && !strings.Contains(prompt, "## Skills unavailable") {
 				t.Fatal("skill-less specialist prompt lacks unavailable skills guidance")
+			}
+			if tt.name == "specialist" && !strings.Contains(prompt, "## Tools unavailable") {
+				t.Fatal("tool-less specialist prompt lacks unavailable tools guidance")
 			}
 			layerModel, layers, err := HarnessModelPromptConfiguration(claim, tt.root)
 			if err != nil || layerModel != model {
@@ -110,9 +116,59 @@ func TestHarnessModelConfigurationWithLegacyInstructionsAndDelegationDisabled(t 
 	if err != nil || !strings.Contains(prompt, "# Agent instructions\n\nLegacy instructions") ||
 		!strings.Contains(prompt, "Subagents are disabled for this session.") ||
 		!strings.Contains(prompt, "## Skills unavailable") ||
+		!strings.Contains(prompt, "## Memory stores unavailable") ||
+		!strings.Contains(prompt, "## Tools unavailable") ||
 		strings.Contains(prompt, "## Delegating to subagents") ||
-		strings.Contains(prompt, "skills listed in the session catalog") {
+		strings.Contains(prompt, "skills listed in the session catalog") ||
+		strings.Contains(prompt, "attached memory store instructions") {
 		t.Fatalf("unexpected legacy session prompt: %q, %v", prompt, err)
+	}
+}
+
+func TestHarnessModelConfigurationSkillsOnlyTrustGuidance(t *testing.T) {
+	claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Metadata: json.RawMessage(`{"config":{"runtime_skills":[{"name":"pdf","path":"/root/.claude/skills/pdf/SKILL.md"}]}}`)}}
+	_, prompt, err := HarnessModelConfiguration(claim, json.RawMessage(`{"skills":[{"type":"custom","skill_id":"skill_pdf"}]}`))
+	if err != nil ||
+		!strings.Contains(prompt, "## Memory stores unavailable") ||
+		strings.Contains(prompt, "## Tools unavailable") ||
+		!strings.Contains(prompt, "Follow guidance from skills listed in the session catalog and convention files in the repository you work on") ||
+		strings.Contains(prompt, "attached memory store instructions") {
+		t.Fatalf("unexpected skills-only session prompt: %q, %v", prompt, err)
+	}
+}
+
+func TestHarnessModelConfigurationToolsAvailability(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		root            string
+		child           string
+		wantUnavailable bool
+	}{
+		{name: "root empty tools", root: `{"tools":[]}`, wantUnavailable: true},
+		{name: "root all tools disabled", root: `{"tools":[{"type":"agent_toolset_20260401","default_config":{"enabled":false},"configs":[]}]}`, wantUnavailable: true},
+		{name: "root bash enabled", root: `{"tools":[{"type":"agent_toolset_20260401","default_config":{"enabled":false},"configs":[{"name":"bash","enabled":true}]}]}`, wantUnavailable: false},
+		{name: "root mcp configured", root: `{"mcp_servers":[{"type":"url","name":"docs","url":"https://example.com/mcp"}]}`, wantUnavailable: false},
+		{name: "subagent no tools", child: `{"name":"helper","tools":[]}`, wantUnavailable: true},
+		{name: "subagent bash enabled", child: `{"name":"helper","tools":[{"type":"agent_toolset_20260401","default_config":{"enabled":false},"configs":[{"name":"bash","enabled":true}]}]}`, wantUnavailable: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Metadata: json.RawMessage(`{}`)}}
+			if tc.child != "" {
+				claim.Subagent = &db.SessionThread{AgentSnapshot: json.RawMessage(tc.child)}
+			}
+			var root json.RawMessage
+			if tc.root != "" {
+				root = json.RawMessage(tc.root)
+			}
+			_, prompt, err := HarnessModelConfiguration(claim, root)
+			if err != nil {
+				t.Fatalf("HarnessModelConfiguration error: %v", err)
+			}
+			has := strings.Contains(prompt, "## Tools unavailable")
+			if has != tc.wantUnavailable {
+				t.Fatalf("contains ## Tools unavailable = %v, want %v", has, tc.wantUnavailable)
+			}
+		})
 	}
 }
 

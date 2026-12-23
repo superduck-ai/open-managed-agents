@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/yourbatis"
 	"math/big"
 )
@@ -102,12 +103,9 @@ func appendToolBatchResultsTx(ctx context.Context, executor yourbatis.Executor, 
 	if err != nil {
 		return err
 	}
-	results := make([]harness.MessageWithID, 0, len(batch))
-	for _, tool := range batch {
-		if tool.Result == nil {
-			return ErrInvalidState
-		}
-		results = append(results, harnessHistoryToolResult(tool))
+	results, err := harnessHistoryToolResults(batch)
+	if err != nil {
+		return err
 	}
 	return appendHarnessTransition(ctx, executor, key, &turnUUID, state, results)
 }
@@ -151,10 +149,7 @@ func applySyncToolBatchDecisionTx(ctx context.Context, executor yourbatis.Execut
 }
 
 func startHarnessCompactionTx(ctx context.Context, mapper CloudHarnessMapper, params harnessStartCompactionParams) error {
-	if err := requireHarnessLease(mapper.StartCompaction(ctx, params)); err != nil {
-		return err
-	}
-	return mapper.RevokeModelLease(ctx, params.Lease)
+	return requireHarnessLease(mapper.StartCompaction(ctx, params))
 }
 
 func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executor, session Session, codeSession CodeSession, lease HarnessTurnLease, row harnessTurnRow, phase HarnessModelPhase, stored []SessionEvent, completion *HarnessModelCompletion, usdPerHour *big.Rat) ([]SessionEvent, error) {
@@ -193,10 +188,17 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 	if err != nil {
 		return nil, err
 	}
-	if state.TailSeq <= 0 {
+	if state.TailSeq <= 0 || state.TailSeq != completion.CompactedThroughSeq {
 		return nil, ErrInvalidState
 	}
-	if _, err := appendCompactionCheckpointTx(ctx, executor, key, new(row.historyTurnUUID()), &state, *row.TaskUUID, completion.CompactionSummary, state.TailSeq, nil, true); err != nil {
+	var reportText string
+	if decision.Action == harness.TurnActionCompleteSubagent {
+		reportText, err = loadCompactionSubagentReport(ctx, executor, key, row.historyTurnUUID(), state, completion.CompactedThroughSeq, row.HasCompactionReport)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if _, err := appendCompactionCheckpointTx(ctx, executor, key, new(row.historyTurnUUID()), &state, *row.TaskUUID, completion.CompactionSummary, completion.CompactedThroughSeq, nil, true); err != nil {
 		return nil, err
 	}
 	compacted, err := insertHarnessCompactedEventTx(ctx, executor, session, lease.Ref, row, time.Now().UTC(), usdPerHour)
@@ -206,15 +208,13 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 	stored = append(stored, compacted...)
 	switch decision.Action {
 	case harness.TurnActionContinueCompaction:
-		if err := requireHarnessLease(mapper.AdvanceCompactionContinue(ctx, harnessCompactionContinueParams{
+		err := requireHarnessLease(mapper.AdvanceCompactionContinue(ctx, harnessCompactionContinueParams{
 			Lease:    lease,
 			TaskUUID: uuid.NewString(),
-		})); err != nil {
-			return nil, err
-		}
-		return stored, mapper.RevokeModelLease(ctx, lease)
+		}))
+		return stored, err
 	case harness.TurnActionCompleteSubagent:
-		report := &HarnessModelCompletion{Message: harness.AssistantMessage{Text: row.CompactionReport}}
+		report := &HarnessModelCompletion{Message: harness.TextAssistantMessage(reportText)}
 		extra, err := completeHarnessSubagentTx(ctx, executor, session, codeSession, lease, row, HarnessModelEnd, report, usdPerHour)
 		return append(stored, extra...), err
 	default:
@@ -226,21 +226,42 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 	}
 }
 
+func loadCompactionSubagentReport(ctx context.Context, executor yourbatis.Executor, key harnessThreadKey, turnUUID string, state harnessThreadState, throughSeq int64, hasReport bool) (string, error) {
+	if !hasReport {
+		return "", nil
+	}
+	if throughSeq <= state.CompactedThroughSeq {
+		return "", ErrInvalidState
+	}
+	afterSeq := throughSeq - 1
+	rows, err := NewHarnessConversationMapper(executor).LoadEntriesRange(ctx, key, &afterSeq, &throughSeq)
+	if err != nil {
+		return "", err
+	}
+	if len(rows) != 1 {
+		return "", ErrInvalidState
+	}
+	entry, err := decodeHarnessEntryRow(rows[0])
+	if err != nil {
+		return "", err
+	}
+	if entry.Seq != throughSeq || entry.Kind != harness.EntryKindMessage || entry.TurnUUID != turnUUID {
+		return "", ErrInvalidState
+	}
+	assistant, ok := entry.Message.(harness.AssistantMessage)
+	if !ok {
+		return "", ErrInvalidState
+	}
+	return assistant.TextContent("\n"), nil
+}
+
 func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Executor, session Session, ref HarnessTurnRef, row harnessTurnRow, at time.Time, usdPerHour *big.Rat) ([]SessionEvent, error) {
 	threadID, err := harnessCompactedThreadExternalID(ctx, executor, session, ref, row)
 	if err != nil {
 		return nil, err
 	}
-	eventID := derivedStatusEventID(*row.TaskUUID, "agent.thread_context_compacted")
-	payload := struct {
-		ID                  string `json:"id"`
-		Type                string `json:"type"`
-		PreCompactionTokens int64  `json:"pre_compaction_tokens,omitempty"`
-	}{
-		ID:                  eventID,
-		Type:                "agent.thread_context_compacted",
-		PreCompactionTokens: row.PreCompactionTokens,
-	}
+	eventID := derivedStatusEventID(*row.TaskUUID, maevents.ThreadContextCompacted)
+	payload := maevents.NewCompactionNotice(eventID, row.PreCompactionTokens)
 	data, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -248,7 +269,7 @@ func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Execu
 	batch, err := insertSessionHistoryTx(ctx, executor, session, []SessionEvent{{
 		UUID:             uuid.NewString(),
 		ExternalID:       eventID,
-		EventType:        "agent.thread_context_compacted",
+		EventType:        maevents.ThreadContextCompacted,
 		ThreadExternalID: &threadID,
 		Payload:          data,
 		CreatedAt:        at,
@@ -260,8 +281,11 @@ func insertHarnessCompactedEventTx(ctx context.Context, executor yourbatis.Execu
 func harnessCompactedThreadExternalID(ctx context.Context, executor yourbatis.Executor, session Session, ref HarnessTurnRef, row harnessTurnRow) (string, error) {
 	if row.isChild() {
 		child, err := harnessSubagentThread(ctx, executor, ref, row)
-		if err != nil || child == nil {
+		if err != nil {
 			return "", err
+		}
+		if child == nil || child.ExternalID == "" {
+			return "", ErrInvalidState
 		}
 		return child.ExternalID, nil
 	}
@@ -291,7 +315,7 @@ func saveHarnessStepSummary(
 	mapper := NewHarnessConversationMapper(executor)
 	switch len(insertedEvents) {
 	case 1:
-		if insertedEvents[0].EventType != "agent.thread_context_compacted" {
+		if insertedEvents[0].EventType != maevents.ThreadContextCompacted {
 			return ErrInvalidState
 		}
 		if summary.CompactionID != "" {
@@ -329,7 +353,7 @@ func verifyCompactedEventReplayTx(
 		}
 		return err
 	}
-	if existingEvent.EventType != "agent.thread_context_compacted" {
+	if existingEvent.EventType != maevents.ThreadContextCompacted {
 		return ErrInvalidState
 	}
 	if requested.ThreadExternalID != nil && *requested.ThreadExternalID != "" {
@@ -485,7 +509,7 @@ func verifyCompactionReplayTx(
 	compactedThroughSeq int64,
 	retainedToolPrunes []harness.ToolPruneTarget,
 ) (int64, error) {
-	seq, err := matchCompactionCheckpointRow(existing, summary, compactedThroughSeq)
+	seq, err := matchCompactionCheckpointRow(existing, compactionID, summary, compactedThroughSeq)
 	if err != nil {
 		return 0, err
 	}
@@ -510,13 +534,13 @@ func verifyCompactionReplayTx(
 	if err != nil {
 		return 0, err
 	}
-	if item.Kind != harness.EntryKindToolPrune || item.ToolPrune == nil || !slices.Equal(item.ToolPrune.Targets, wantPrunes) {
+	if pruneRow.EntrySeq != seq+1 || item.Kind != harness.EntryKindToolPrune || item.ToolPrune == nil || !slices.Equal(item.ToolPrune.Targets, wantPrunes) {
 		return 0, ErrInvalidState
 	}
 	return seq, nil
 }
 
-func matchCompactionCheckpointRow(row harnessSequencedEntryRow, summary string, compactedThroughSeq int64) (int64, error) {
+func matchCompactionCheckpointRow(row harnessSequencedEntryRow, compactionID, summary string, compactedThroughSeq int64) (int64, error) {
 	item, err := decodeHarnessEntryRow(row)
 	if err != nil {
 		return 0, err
@@ -524,7 +548,7 @@ func matchCompactionCheckpointRow(row harnessSequencedEntryRow, summary string, 
 	if item.Kind != harness.EntryKindCompactionCheckpoint || item.Checkpoint == nil {
 		return 0, ErrInvalidState
 	}
-	if item.Checkpoint.Summary != summary || item.Checkpoint.CompactedThroughSeq != compactedThroughSeq {
+	if item.Checkpoint.CompactionID != compactionID || item.Checkpoint.Summary != summary || item.Checkpoint.CompactedThroughSeq != compactedThroughSeq {
 		return 0, ErrInvalidState
 	}
 	return row.EntrySeq, nil
@@ -539,5 +563,5 @@ func clearCompactionTokenAnchor(ctx context.Context, executor yourbatis.Executor
 }
 
 func (s HarnessStepSummary) validFor(key harnessThreadKey, events []SessionEvent) bool {
-	return key.UUID != "" && string(s.ThreadID) == key.UUID && s.Summary != "" && s.UpToSeq > 0 && len(events) == 1 && events[0].EventType == "agent.thread_context_compacted"
+	return key.UUID != "" && string(s.ThreadID) == key.UUID && s.Summary != "" && s.UpToSeq > 0 && len(events) == 1 && events[0].EventType == maevents.ThreadContextCompacted
 }

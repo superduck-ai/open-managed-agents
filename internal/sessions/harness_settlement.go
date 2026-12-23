@@ -41,6 +41,12 @@ func retryHarnessSettlement(ctx context.Context, attempt func() ([]db.SessionEve
 type harnessModelWrite func(context.Context, db.HarnessModelPhase, []db.SessionEvent, *db.HarnessModelCompletion) ([]db.SessionEvent, error)
 
 func (h *Handler) commitHarnessModel(ctx context.Context, ref db.HarnessTurnRef, phase db.HarnessModelPhase, events []db.SessionEvent, completion *db.HarnessModelCompletion, record harnessModelWrite) ([]db.SessionEvent, bool, error) {
+	if phase == db.HarnessModelStart {
+		stored, err := h.commitAndPublishHarnessEventsAsync(ctx, ref.SessionUUID, func() ([]db.SessionEvent, error) {
+			return record(ctx, phase, events, completion)
+		})
+		return stored, false, err
+	}
 	attempt := func() ([]db.SessionEvent, error, bool) {
 		var writeErr error
 		stored, err := h.commitAndPublishHarnessEvents(ctx, ref.SessionUUID, func() ([]db.SessionEvent, error) {

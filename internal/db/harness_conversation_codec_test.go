@@ -7,6 +7,14 @@ import (
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 )
 
+func toolCallAssistantMessage(calls ...harness.ToolCall) harness.AssistantMessage {
+	blocks := make([]harness.AssistantBlock, 0, len(calls))
+	for _, call := range calls {
+		blocks = append(blocks, harness.ToolCallAssistantBlock(call))
+	}
+	return harness.NewAssistantMessage(blocks)
+}
+
 func TestHarnessConversationCodecRejectsUnknownKind(t *testing.T) {
 	if _, err := decodeHarnessMessage(`{"kind":"unknown"}`); err == nil {
 		t.Fatal("accepted unknown message kind")
@@ -18,7 +26,11 @@ func TestHarnessConversationCodecRoundTripsMultipleCallsAndLegacySingleCall(t *t
 		{ID: "toolu_1", Name: "Read", Arguments: `{"file_path":"/tmp/a"}`},
 		{ID: "toolu_2", Name: "Grep", Arguments: `{"pattern":"foo"}`},
 	}
-	original := harness.AssistantMessage{Text: "Checking.", Calls: calls}
+	original := harness.NewAssistantMessage([]harness.AssistantBlock{
+		harness.TextAssistantBlock("Checking."),
+		harness.ToolCallAssistantBlock(calls[0]),
+		harness.ToolCallAssistantBlock(calls[1]),
+	})
 	encoded, err := encodeHarnessMessage(original)
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +41,12 @@ func TestHarnessConversationCodecRoundTripsMultipleCallsAndLegacySingleCall(t *t
 	}
 	legacy := `{"kind":"assistant","text":"Checking.","call":{"id":"toolu_1","name":"Read","arguments":"{}"}}`
 	gotLegacy, err := decodeHarnessMessage(legacy)
-	wantLegacy := harness.AssistantMessage{Text: "Checking.", Calls: []harness.ToolCall{{ID: "toolu_1", Name: "Read", Arguments: "{}"}}}
+	wantLegacy := harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		TextAssistantBlock("Checking."), harness.ToolCallAssistantBlock(harness.ToolCall{ID: "toolu_1", Name: "Read",
+		Arguments: "{}",
+	})})
+
 	if err != nil || !reflect.DeepEqual(gotLegacy, wantLegacy) {
 		t.Fatalf("legacy decode = %#v, %v, want %#v", gotLegacy, err, wantLegacy)
 	}
@@ -37,23 +54,14 @@ func TestHarnessConversationCodecRoundTripsMultipleCallsAndLegacySingleCall(t *t
 
 func TestHarnessConversationCodecRoundTripsReasoningBlocks(t *testing.T) {
 	encrypted := "enc_payload"
-	original := harness.AssistantMessage{
-		Text: "Done.",
-		Reasoning: []harness.ReasoningBlock{
-			{Text: "plan", Signature: "sig_1"},
-			{RedactedData: "opaque_blob"},
-			{},
-			{
-				Text: "summary",
-				ResponsesData: &harness.ReasoningResponsesData{
-					ItemID:           "rs_1",
-					EncryptedContent: &encrypted,
-					Summary:          []string{"s1"},
-				},
-			},
-		},
-		Calls: []harness.ToolCall{{ID: "toolu_1", Name: "Bash", Arguments: `{"command":"pwd"}`}},
-	}
+	original := harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ReasoningAssistantBlock(harness.ReasoningBlock{Text: "plan",
+			Signature: "sig_1"},
+		), harness.ReasoningAssistantBlock(harness.ReasoningBlock{RedactedData: "opaque_blob"}),
+		harness.
+			ReasoningAssistantBlock(harness.ReasoningBlock{}), harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "summary", ResponsesData: &harness.ReasoningResponsesData{ItemID: "rs_1", EncryptedContent: &encrypted, Summary: []string{"s1"}}}), harness.TextAssistantBlock("Done."), harness.ToolCallAssistantBlock(harness.ToolCall{ID: "toolu_1", Name: "Bash", Arguments: `{"command":"pwd"}`})})
+
 	encoded, err := encodeHarnessMessage(original)
 	if err != nil {
 		t.Fatal(err)

@@ -15,7 +15,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
 )
 
-func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) error {
+func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim, _ string, delivery deliveryEnvelope) error {
 	inputs, err := w.modelInputs(ctx, claim, delivery)
 	if err != nil {
 		return err
@@ -33,11 +33,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	if err != nil {
 		return err
 	}
-	pipeline, err := w.stepPipeline()
-	if err != nil {
-		return err
-	}
-	toolStep, mcpInstructions, err := w.buildToolStep(ctx, pipeline, session, claim)
+	toolStep, mcpInstructions, err := w.buildToolStep(ctx, session, claim)
 	if err != nil {
 		return err
 	}
@@ -49,7 +45,6 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		return err
 	}
 	history := loaded.Messages
-	summaryUpTo := loaded.SummaryUpTo
 	for _, input := range inputs {
 		present, err := loaded.HasMessageID(ctx, conversation, threadID, input.DedupID)
 		if err != nil {
@@ -63,31 +58,31 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 			history = append(history, message)
 		}
 	}
-	catalog, err := llmproviders.LoadCatalog(ctx, w.database, claim.Lease.Ref.OrganizationUUID)
+	catalog, model, err := w.loadModelCatalogAndConfig(ctx, claim, session.AgentSnapshot)
 	if err != nil {
 		return fmt.Errorf("load harness model catalog: %w", err)
 	}
-	model, err := resolveModelConfigWithCapabilities(claim, session.AgentSnapshot, catalog, w.modelCapabilities)
-	if err != nil {
-		return err
-	}
+	ctx = llmproviders.WithCatalog(ctx, claim.Lease.Ref.OrganizationUUID, catalog)
 	stateStore := w.database.HarnessState(claim.Lease)
-	w.hydrateStepState(ctx, stateStore, threadID)
-	stepCtx := withStepScope(withClaimTraceContext(ctx, claim.TraceAnchor), stepScope{
+	step, err := w.newStepExecution(ctx, stepParams{
 		session:         session,
 		claim:           claim,
-		token:           token,
 		model:           model,
-		summaryUpTo:     summaryUpTo,
+		loadedSeqs:      loaded.MessageSeqs,
+		priorCompacted:  loaded.SummaryUpTo != nil,
 		summaryStore:    conversation,
 		offloadStore:    conversation,
 		toolPruneStore:  conversation,
-		loadedSeqs:      loaded.MessageSeqs,
 		mcpResolved:     true,
 		mcpInstructions: mcpInstructions,
+		stepStateStore:  stateStore,
 	})
-	_, committed, err := w.runModelStep(stepCtx, modelStepRequest{
-		pipeline: pipeline,
+	if err != nil {
+		return err
+	}
+	_, committed, err := w.runModelStep(withClaimTraceContext(ctx, claim.TraceAnchor), modelStepRequest{
+		step:     step,
+		session:  session,
 		claim:    claim,
 		config:   model,
 		toolStep: toolStep,
@@ -108,26 +103,38 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 	return nil
 }
 
-func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, delivery deliveryEnvelope) ([]cloudharness.StepInput, error) {
-	threadID := claim.Lease.Ref.EffectiveThreadUUID()
-	if claim.Task.Kind == db.HarnessCompactionContinueTask {
-		var prompt string
-		var err error
-		if claim.Subagent != nil {
-			prompt, err = w.database.HarnessDelegationPrompt(ctx, claim.Lease, claim.CodeSession.SessionExternalID)
-		} else {
-			prompt, err = w.database.HarnessOriginalUserPrompt(ctx, claim.Lease)
+func (w *Worker) promptInputs(ctx context.Context, claim db.HarnessTurnClaim) ([]cloudharness.StepInput, error) {
+	ref := claim.Lease.Ref
+	threadID := ref.EffectiveThreadUUID()
+	prompt := claim.DelegationPrompt
+	if threadID != ref.SessionUUID {
+		if claim.Subagent == nil || claim.Subagent.UUID != threadID || claim.Subagent.SessionUUID != ref.SessionUUID || prompt == "" || claim.ParentTurnUUID == "" || claim.InputEventUUID == "" || claim.InputEventUUID != ref.UUID {
+			return nil, db.ErrInvalidState
 		}
+	} else {
+		if claim.Subagent != nil {
+			return nil, db.ErrInvalidState
+		}
+		original, err := w.database.HarnessOriginalUserPrompt(ctx, claim.Lease)
 		if err != nil {
 			return nil, err
 		}
-		return []cloudharness.StepInput{{
-			Message: cloudharness.InputMessage{
-				GroupID: cloudharness.ThreadID(threadID),
-				Content: cloudharness.UserMessage{Text: cloudharness.CompactionContinuationPrompt(prompt)},
-			},
-			DedupID: claim.Task.UUID + ":continue",
-		}}, nil
+		prompt = original
+	}
+	id, message := claim.InputEventUUID, cloudharness.UserMessage{Text: prompt}
+	if claim.Task.Kind == db.HarnessCompactionContinueTask {
+		if claim.Task.UUID == "" {
+			return nil, db.ErrInvalidState
+		}
+		id, message = cloudharness.CompactionContinuation(claim.Task.UUID, prompt)
+	}
+	return []cloudharness.StepInput{{Message: cloudharness.InputMessage{GroupID: cloudharness.ThreadID(threadID), Content: message}, DedupID: id}}, nil
+}
+
+func (w *Worker) modelInputs(ctx context.Context, claim db.HarnessTurnClaim, delivery deliveryEnvelope) ([]cloudharness.StepInput, error) {
+	threadID := claim.Lease.Ref.EffectiveThreadUUID()
+	if claim.Task.Kind == db.HarnessCompactionContinueTask || (claim.Task.Kind == "" && (claim.Subagent != nil || threadID != claim.Lease.Ref.SessionUUID)) {
+		return w.promptInputs(ctx, claim)
 	}
 	if claim.Task.Kind == db.HarnessTurnContinueTask {
 		if len(claim.ContinueMessages) == 0 {

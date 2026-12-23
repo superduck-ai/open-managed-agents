@@ -40,6 +40,10 @@ func ShouldAutoCompact(contextWindow, usedTokens int64) bool {
 	return contextWindow-usedTokens <= threshold
 }
 
+func CompactionContinuation(taskID, originalPrompt string) (string, UserMessage) {
+	return taskID + ":continue", UserMessage{Text: CompactionContinuationPrompt(originalPrompt)}
+}
+
 func CompactionContinuationPrompt(originalPrompt string) string {
 	return fmt.Sprintf("The previous session was interrupted because it got too long, the initial user request was: `%s`", originalPrompt)
 }

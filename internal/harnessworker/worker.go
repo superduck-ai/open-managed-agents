@@ -22,6 +22,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
 	"github.com/superduck-ai/open-managed-agents/internal/harnesssupervisor"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
@@ -52,10 +53,13 @@ type Worker struct {
 	database               *db.DB
 	objects                storage.ObjectStore
 	eventPayloads          *eventpayload.Store
+	documentService        *codesessions.Service
 	queue                  *Queue
 	affinity               AffinityStore
 	affinityWrites         *affinityWriteCache
 	affinityState          *affinityLifecycle
+	leaseTracker           *harnesslease.Tracker
+	recoveryLeader         tokenRecoveryLeader
 	directModels           *messages.DirectExecutor
 	modelCapabilities      *modelcaps.Store
 	turnStarter            modelTurnStarter
@@ -67,8 +71,10 @@ type Worker struct {
 	imageStore             *attremote.Store
 	workerID               string
 	incarnation            string
-	pipeline               *cloudharness.StepPipeline
-	compaction             *workerCompactionRuntime
+	extraExtensions        []cloudharness.Extension
+	customPipeline         *cloudharness.StepPipeline
+	coreTools              *cloudharness.ToolRegistry
+	skillCatalog           *skillCatalogCache
 	compactionConfig       *compactionbasic.Config
 	llmCaller              llm.Caller
 	llmRetryPolicy         *llm.RetryPolicy
@@ -80,6 +86,7 @@ type Worker struct {
 	spanPrimary            func(context.Context, string, string, string) string
 	statusEventPublisher   func(context.Context, string, string, []db.SessionEvent)
 	threadPrefixes         *threadPrefixCache
+	providerCatalog        *providerCatalogCache
 }
 
 func New(database *db.DB, queue *Queue, logger *slog.Logger) *Worker {
@@ -98,10 +105,11 @@ func New(database *db.DB, queue *Queue, logger *slog.Logger) *Worker {
 		historyCache:       NewConversationCache(HistoryCacheOptions{Logger: logger}),
 		fileImageCache:     attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes),
 		threadPrefixes:     newThreadPrefixCache(defaultThreadPrefixCacheEntries),
+		skillCatalog:       newSkillCatalogCache(defaultSkillCatalogCacheMaxEntries),
+		providerCatalog:    newProviderCatalogCache(defaultProviderCatalogCacheTTL),
 	}
-	if pipeline, rt, err := worker.buildStepPipeline(); err == nil {
-		worker.pipeline = pipeline
-		worker.compaction = rt
+	if pipeline, err := worker.validateExtensionsWith(nil); err == nil && pipeline != nil {
+		worker.coreTools = pipeline.Tools()
 	}
 	return worker
 }
@@ -144,6 +152,21 @@ func (w *Worker) WithIncarnation(incarnation string) *Worker {
 
 func (w *Worker) WithAffinityStore(store AffinityStore) *Worker {
 	w.affinity = store
+	return w
+}
+
+func (w *Worker) WithLeaseTracker(tracker *harnesslease.Tracker) *Worker {
+	w.leaseTracker = tracker
+	return w
+}
+
+type tokenRecoveryLeader interface {
+	TryLead(ctx context.Context, role string) (bool, error)
+	Release(ctx context.Context, role string)
+}
+
+func (w *Worker) WithRecoveryLeader(leader tokenRecoveryLeader) *Worker {
+	w.recoveryLeader = leader
 	return w
 }
 
@@ -237,6 +260,18 @@ func (w *Worker) SetStatusTracker(tracker *StatusTracker) {
 }
 
 func (w *Worker) RunOnce(ctx context.Context, wait, timeout time.Duration) (bool, error) {
+	if w.leaseTracker != nil {
+		runCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.leaseTracker.Run(runCtx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 	message, err := w.queue.fetchOne(ctx, wait)
 	if err != nil || message == nil {
 		return false, err
@@ -308,6 +343,22 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 	}
 	defer watcher.close()
 	tokenHash := auth.HashAPIKey(token)
+	var leaseHandle *harnesslease.Handle
+	if w.leaseTracker != nil {
+		leaseHandle, err = w.leaseTracker.Acquire(ctx, harnesslease.Spec{
+			WorkspaceUUID: ref.WorkspaceUUID,
+			SessionUUID:   ref.SessionUUID,
+			ThreadUUID:    ref.EffectiveThreadUUID(),
+			TurnUUID:      ref.UUID,
+			TokenHash:     tokenHash,
+		})
+		if err != nil {
+			return nil, w.redeliverDelivery(ctx, message, ref, retryDelay, err)
+		}
+		defer leaseHandle.Release()
+	}
+	work.WorkerID = w.workerID
+	work.RedisLease = leaseHandle != nil
 	claim, err := w.database.ClaimHarnessTurn(ctx, ref, work, tokenHash, time.Now().Add(leaseDuration))
 	claim.Lease.DirectDelivery = message == nil
 	if w.registry != nil && message == nil && err == nil && input.resumeKind() == "" && !claim.Superseded && !terminal(claim.State) {
@@ -356,15 +407,23 @@ func (w *Worker) runWork(ctx context.Context, message jetstream.Msg, ref db.Harn
 		rootTurnUUID: claim.RootTurnUUID(),
 		workerEpoch:  claim.Lease.Epoch,
 	}
-	var runErr, heartbeatErr error
+	var (
+		settledState string
+		runErr       error
+		heartbeatErr error
+	)
 	if !watcher.bind(target, cancel) {
 		done := make(chan error, 1)
-		go w.heartbeat(runCtx, cancel, claim.Lease, message, done)
-		runErr = w.executeWork(withControlWatcher(runCtx, watcher), claim, token, input)
+		if leaseHandle != nil {
+			go w.watchRedisLease(runCtx, cancel, claim.Lease.Ref.UUID, leaseHandle.Context(), message, done)
+		} else {
+			go w.heartbeat(runCtx, cancel, claim.Lease, message, done)
+		}
+		settledState, runErr = w.executeWork(withControlWatcher(runCtx, watcher), claim, token, input)
 		cancel()
 		heartbeatErr = <-done
 	}
-	return w.settle(ctx, claim, message, workResult{serving: loop != nil, controlled: watcher.cancelled(), runErr: runErr, heartbeatErr: heartbeatErr})
+	return w.settle(ctx, claim, message, workResult{serving: loop != nil, controlled: watcher.cancelled(), settledState: settledState, runErr: runErr, heartbeatErr: heartbeatErr})
 }
 
 func firstHeartbeatDelay(turnID string) time.Duration {
@@ -403,8 +462,54 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, lease
 	}
 }
 
+func (w *Worker) watchRedisLease(ctx context.Context, cancel context.CancelFunc, turnID string, leaseCtx context.Context, message jetstream.Msg, done chan<- error) {
+	if message == nil {
+		select {
+		case <-ctx.Done():
+			done <- nil
+		case <-leaseCtx.Done():
+			cancel()
+			done <- db.ErrWorkerEpochMismatch
+		}
+		return
+	}
+	ticker := time.NewTicker(firstHeartbeatDelay(turnID))
+	defer ticker.Stop()
+	first := true
+	for {
+		select {
+		case <-ctx.Done():
+			done <- nil
+			return
+		case <-leaseCtx.Done():
+			cancel()
+			done <- db.ErrWorkerEpochMismatch
+			return
+		case <-ticker.C:
+			if first {
+				ticker.Reset(heartbeatPeriod)
+				first = false
+			}
+			if err := message.InProgress(); err != nil {
+				cancel()
+				done <- err
+				return
+			}
+		}
+	}
+}
+
 func (r workResult) canReleaseTurn(err error) bool {
 	return !r.controlled && !errors.Is(err, db.ErrWorkerEpochMismatch)
+}
+
+func (w *Worker) acknowledgeTerminal(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, state string) error {
+	if state == "failed" {
+		w.emitSettledTurnSpan(ctx, claim, "error", agentspans.StatusError, "api_error")
+	} else if state == "completed" && claim.Task.Kind == db.HarnessCompactionTask {
+		w.emitCompletedCompactionTurnSpan(ctx, claim)
+	}
+	return w.acknowledge(ctx, message, claim.Lease.Ref, state)
 }
 
 func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message jetstream.Msg, result workResult) (*db.HarnessTask, error) {
@@ -413,6 +518,9 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
 	lease := claim.Lease
+	if !shutdown && runErr == nil && terminal(result.settledState) {
+		return nil, w.acknowledgeTerminal(ctx, claim, message, result.settledState)
+	}
 	release := func(ctx context.Context) error {
 		return w.database.ReleaseHarnessTurn(ctx, lease)
 	}
@@ -433,12 +541,7 @@ func (w *Worker) settle(ctx context.Context, claim db.HarnessTurnClaim, message 
 		return nil, w.redeliverDelivery(ctx, message, lease.Ref, retryDelay, runErr, err)
 	}
 	if terminal(state) {
-		if state == "failed" {
-			w.emitSettledTurnSpan(ctx, claim, "error", agentspans.StatusError, "api_error")
-		} else if state == "completed" && claim.Task.Kind == db.HarnessCompactionTask {
-			w.emitCompletedCompactionTurnSpan(ctx, claim)
-		}
-		return nil, w.acknowledge(ctx, message, lease.Ref, state)
+		return nil, w.acknowledgeTerminal(ctx, claim, message, state)
 	}
 	if task.UUID != claim.Task.UUID {
 		return &task, nil
@@ -527,18 +630,18 @@ func terminal(state string) bool {
 		state == db.HarnessWaitingTool || state == db.HarnessWaitingSubagent || state == db.HarnessWaitingBudget || state == db.HarnessInterrupted
 }
 
-func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) error {
+func (w *Worker) executeWork(ctx context.Context, claim db.HarnessTurnClaim, token string, delivery deliveryEnvelope) (string, error) {
 	if claim.Task.Kind == db.HarnessCompactionTask {
-		return w.executeCompaction(ctx, claim)
+		return "", w.executeCompaction(ctx, claim)
 	}
 	if claim.Task.Kind == db.HarnessToolTask {
 		tool, err := w.database.ActiveHarnessTool(ctx, claim.Lease.Ref, claim.Task.UUID, claim.Lease.Epoch)
 		if err != nil {
-			return err
+			return "", err
 		}
 		return w.executeTool(ctx, claim, tool)
 	}
-	return w.executeTextTurn(ctx, claim, token, delivery)
+	return "", w.executeTextTurn(ctx, claim, token, delivery)
 }
 
 func (w *Worker) acknowledge(ctx context.Context, message jetstream.Msg, ref db.HarnessTurnRef, state string) error {

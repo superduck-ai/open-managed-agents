@@ -1,6 +1,9 @@
 package compaction
 
-import harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+import (
+	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"strings"
+)
 
 const (
 	SummaryOpenTag     = "<compacted-summary>"
@@ -10,6 +13,14 @@ const (
 
 func FrameSummary(summary string) string {
 	return CheckpointPreamble + "\n\n" + SummaryOpenTag + "\n" + summary + "\n" + SummaryCloseTag
+}
+
+func RestoreSummary(summary string) harness.UserMessage {
+	framed := strings.HasPrefix(summary, CheckpointPreamble+"\n\n"+SummaryOpenTag+"\n") || strings.HasPrefix(summary, SummaryOpenTag)
+	if !framed || !strings.HasSuffix(summary, SummaryCloseTag) {
+		return harness.SummaryMessage(summary)
+	}
+	return harness.UserMessage{Text: summary, Source: &harness.UserMessageSource{Kind: harness.MessageSourceCompactionCheckpoint}}
 }
 
 func CheckpointMessage(summary, compactionID, sourceCommandID string) harness.UserMessage {

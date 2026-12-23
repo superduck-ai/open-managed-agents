@@ -69,6 +69,16 @@ func parseSubagentIdentity(snapshot json.RawMessage) (string, bool) {
 	return parsed.Name, parsed.Type == "inline"
 }
 
+func resolveModelStepSession(req modelStepRequest) db.Session {
+	if req.session.UUID != "" {
+		return req.session
+	}
+	if req.step != nil && req.step.params.session.UUID != "" {
+		return req.step.params.session
+	}
+	return req.claim.Session
+}
+
 func (w *Worker) emitModelAttemptSpan(
 	ctx context.Context,
 	req modelStepRequest,
@@ -82,13 +92,7 @@ func (w *Worker) emitModelAttemptSpan(
 	if w.agentSpans == nil {
 		return
 	}
-	scope, ok := stepScopeFromContext(ctx)
-	var session db.Session
-	if ok {
-		session = scope.session
-	} else {
-		session = req.claim.Session
-	}
+	session := resolveModelStepSession(req)
 	trace := req.claim.TraceAnchor
 	if trace.TraceID == "" {
 		if tc, ok := telemetry.TraceContextFromContext(ctx); ok && tc.TraceID != "" {
@@ -203,10 +207,7 @@ func (w *Worker) emitModelTurnSpan(
 	if trace.TraceID == "" || trace.TurnSpanID == "" {
 		return
 	}
-	session := req.claim.Session
-	if scope, ok := stepScopeFromContext(ctx); ok && scope.session.UUID != "" {
-		session = scope.session
-	}
+	session := resolveModelStepSession(req)
 	if endedAt.IsZero() {
 		endedAt = w.now().UTC()
 	}

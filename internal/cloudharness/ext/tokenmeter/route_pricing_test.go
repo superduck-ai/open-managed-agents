@@ -145,7 +145,7 @@ func TestRoutePricingPostAnchorImageAddsRoutedDelta(t *testing.T) {
 		},
 	})
 	env := mockEnvelope("vision")
-	ans := harness.AssistantMessage{Text: "answer"}
+	ans := harness.TextAssistantMessage("answer")
 	if _, err := meter.RecordAnchor(t.Context(), "t-img-anchor", tokenmeter.RecordAnchorInput{
 		Envelope:  env,
 		Assistant: ans,
@@ -266,7 +266,7 @@ func TestRoutePricingOffloadRepricesWithoutChangingHeuristicOrAnchor(t *testing.
 			testImageBlock("same", false),
 		},
 	}
-	ans := harness.AssistantMessage{Text: "answer"}
+	ans := harness.TextAssistantMessage("answer")
 	if _, err := meter.RecordAnchor(t.Context(), "t-offload", tokenmeter.RecordAnchorInput{
 		Envelope:            env,
 		PreAssistantHistory: []harness.Message{twoEqual},

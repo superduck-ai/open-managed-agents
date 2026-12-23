@@ -64,18 +64,45 @@ func TestSessionUsageActivityUsesScopedThreadStatusUnion(t *testing.T) {
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionUsageMapperSumActiveSecondsStatement, bound: bound,
 		wantID: "SessionUsageMapper.SumActiveSeconds", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames: []string{"params.ThreadExternalID", "params.WorkspaceUUID", "params.SessionExternalID"},
-		wantSQLFragments:  []string{"oma_session_activity_metrics(", "NULLIF($1, '')", "s.workspace_uuid = $2", "s.external_id = $3", "s.deleted_at IS NULL"},
+		wantArgumentNames: []string{
+			"params.ThreadExternalID",
+			"params.WorkspaceUUID",
+			"params.SessionExternalID",
+			"params.ThreadExternalID",
+			"params.WorkspaceUUID",
+			"params.SessionExternalID",
+			"params.ThreadExternalID",
+		},
+		wantSQLFragments: []string{
+			"WHEN $1 = '' THEN",
+			"s.activity_dirty",
+			"oma_session_activity_from_threads(s.workspace_uuid, s.uuid, NOW(), s.status, s.deleted_at)",
+			"t.activity_dirty OR s.activity_dirty",
+			"t.activity_closed_micros",
+			"oma_session_activity_metrics(s.workspace_uuid, s.uuid, NULL, NOW())",
+			"oma_session_activity_metrics(s.workspace_uuid, s.uuid, $4, NOW())",
+			"s.workspace_uuid = $2",
+			"s.external_id = $3",
+			"t.workspace_uuid = $5",
+			"t.session_external_id = $6",
+			"t.external_id = $7",
+		},
 	})
 }
 
 func TestSessionUsageRollupBindings(t *testing.T) {
 	d := yourbatis.DialectPostgres
 	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionUsageMapperInsertZeroRollupStatement, bound: buildSessionUsageMapperInsertZeroRollup(d, "w", "s"),
+		wantID: "SessionUsageMapper.InsertZeroRollup", wantKind: yourbatis.StatementInsert,
+		wantArgumentNames: []string{"workspaceUUID", "sessionUUID"},
+		wantSQLFragments:  []string{"INSERT INTO session_cost_rollups", "ON CONFLICT (workspace_uuid, session_uuid) DO NOTHING"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionUsageMapperReadRollupStatement, bound: buildSessionUsageMapperReadRollup(d, usageTotalsParams("w", "s", "")),
 		wantID: "SessionUsageMapper.ReadRollup", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"params.WorkspaceUUID", "params.SessionExternalID"},
-		wantSQLFragments:  []string{"r.session_uuid=s.uuid", "s.workspace_uuid=$1", "s.external_id=$2", "r.input_tokens IS NOT NULL", "oma_session_activity_metrics"},
+		wantSQLFragments:  []string{"r.session_uuid=s.uuid", "s.workspace_uuid=$1", "s.external_id=$2", "r.input_tokens IS NOT NULL", "s.activity_dirty", "oma_session_activity_from_threads", "oma_session_activity_metrics"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionUsageMapperSaveRollupStatement, bound: buildSessionUsageMapperSaveRollup(d, "w", "s", sessionUsageTotalsRow{}, 9),
@@ -93,4 +120,22 @@ func TestSessionEventMapperFindOpenModelRequestStartsBinding(t *testing.T) {
 		wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "threadExternalID"},
 		wantSQLFragments:  []string{"start_event.workspace_uuid = $1", "start_event.session_uuid = $2", "start_event.thread_external_id = $3", "start_event.event_type = 'span.model_request_start'", "end_event.event_type = 'span.model_request_end'", "ORDER BY start_event.id ASC"},
 	})
+}
+
+func TestSettlementCostBindings(t *testing.T) {
+	for _, thread := range []string{"", "thread"} {
+		params := usageTotalsParams("workspace", "session", thread)
+		names := []string{"params.WorkspaceUUID", "params.SessionExternalID"}
+		if thread != "" {
+			names = append(names, "params.ThreadExternalID")
+		}
+		args := append([]string{}, names...)
+		args = append(args, "params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID", "params.ThreadExternalID")
+		args = append(args, names...)
+		assertMapperBuilderContract(t, mapperBuilderContract{
+			statement: sessionUsageMapperListSettlementCostsStatement, bound: buildSessionUsageMapperListSettlementCosts(yourbatis.DialectPostgres, params),
+			wantID: "SessionUsageMapper.ListSettlementCosts", wantKind: yourbatis.StatementSelect, wantArgumentNames: args,
+			wantSQLFragments: []string{"UNION ALL", "span.model_request_end", "web_search", "model_request_start_id"},
+		})
+	}
 }

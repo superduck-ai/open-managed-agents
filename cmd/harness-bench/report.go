@@ -143,7 +143,7 @@ func (s *suite) checkParseFlags(flags *flag.FlagSet, command, timing, scenario s
 	if s.StormPressure && (s.Profile != stormLoadProfile || s.Rate == 0 || s.Rate > 20) {
 		return errors.New("--storm-pressure requires storm-load and --rps 1..20")
 	}
-	if s.Profile != localityProfile && s.Sessions != 0 {
+	if s.Profile != localityProfile && s.Profile != perfMatrixProfile && s.Sessions != 0 {
 		return errors.New("--sessions requires locality")
 	}
 	if err := s.checkRounds(flags, command, scenario); err != nil {
@@ -217,6 +217,9 @@ func parse(args []string) (*suite, error) {
 	case "run":
 	default:
 		return nil, errors.New("unknown command")
+	}
+	if s.Profile == perfMatrixProfile {
+		return s.perfMatrixPlan()
 	}
 	if s.Profile == localityProfile {
 		return s.localityPlan()

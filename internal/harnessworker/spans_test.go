@@ -262,7 +262,7 @@ func TestEmitModelAttemptSpanContextOnlyOnFirstAttempt(t *testing.T) {
 	facts := codesessions.HarnessModelFacts{StartedAt: now, EndedAt: now.Add(time.Second)}
 
 	w.emitModelAttemptSpan(t.Context(), req, prompt, injected, 1, facts, cloudharness.ModelCompleted{}, errors.New("rate limit"))
-	w.emitModelAttemptSpan(t.Context(), req, prompt, injected, 2, facts, cloudharness.ModelCompleted{Message: cloudharness.AssistantMessage{Text: "ok"}}, nil)
+	w.emitModelAttemptSpan(t.Context(), req, prompt, injected, 2, facts, cloudharness.ModelCompleted{Message: cloudharness.TextAssistantMessage("ok")}, nil)
 
 	sink.Close(t.Context())
 

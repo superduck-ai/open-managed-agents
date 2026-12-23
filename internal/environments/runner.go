@@ -738,6 +738,33 @@ func (r *Runner) prepareManagedAgentLaunch(
 	return r.prepareManagedAgentLaunchForSession(ctx, env, session)
 }
 
+func (r *Runner) prepareNewCloudHarnessLaunch(
+	ctx context.Context,
+	env db.Environment,
+	session db.Session,
+) (*managedAgentLaunchPreparation, error) {
+	if r == nil {
+		return nil, nil
+	}
+	if !cloudEnvironment(env) {
+		return nil, nil
+	}
+	resources, err := r.db.ListSessionResources(ctx, session.WorkspaceUUID, session.ExternalID)
+	if err != nil {
+		return nil, fmt.Errorf("list managed agent Session resources: %w", err)
+	}
+	runtimeSkills, err := r.resolveRuntimeSkills(ctx, session)
+	if err != nil {
+		return nil, fmt.Errorf("resolve managed agent skills: %w", err)
+	}
+	if len(runtimeSkills) > 0 {
+		if err := r.replaceRuntimeSkillArchives(ctx, session, runtimeSkills); err != nil {
+			return nil, err
+		}
+	}
+	return r.buildManagedAgentLaunchPreparation(ctx, env, session, resources, runtimeSkills, "")
+}
+
 func (r *Runner) prepareManagedAgentLaunchForSession(
 	ctx context.Context,
 	env db.Environment,
@@ -770,6 +797,17 @@ func (r *Runner) prepareManagedAgentLaunchForSession(
 			return nil, err
 		}
 	}
+	return r.buildManagedAgentLaunchPreparation(ctx, env, session, resources, runtimeSkills, recoveryCodeSessionID)
+}
+
+func (r *Runner) buildManagedAgentLaunchPreparation(
+	ctx context.Context,
+	env db.Environment,
+	session db.Session,
+	resources []db.SessionResource,
+	runtimeSkills []skillsapi.RuntimeSkill,
+	recoveryCodeSessionID string,
+) (*managedAgentLaunchPreparation, error) {
 	runtimeResources, err := resolveManagedAgentRuntimeResources(resources)
 	if err != nil {
 		if errors.Is(err, errMemorySnapshotInvalid) {

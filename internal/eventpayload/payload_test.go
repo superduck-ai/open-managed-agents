@@ -223,7 +223,7 @@ func TestNULMetadataIsOmittedOnlyFromStorageSummary(t *testing.T) {
 
 func TestLargeSummaryPreservesProviderCost(t *testing.T) {
 	payload := []byte(`{"type":"span.model_request_end","_provider_cost":{"amount":"7.2","currency":"CNY","exchange_rate":"7.2","usd_cents":100},"billing":{"list_cost":"100","currency":"USD"},"padding":"` + strings.Repeat("x", Threshold) + `"}`)
-	if !needsBlobStorage(payload) {
+	if !storage.NeedsBlobStorage(payload) {
 		t.Fatal("未触发外置")
 	}
 	summary, _, err := Summarize(payload, "span.model_request_end")

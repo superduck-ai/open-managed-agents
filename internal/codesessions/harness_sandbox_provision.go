@@ -216,7 +216,7 @@ func (h *Handler) settleFailedWaitingSandboxTool(ctx context.Context, item db.Ha
 	if !ok {
 		return nil
 	}
-	code, found, err := h.db.GetScopedCodeSessionByUUID(ctx, item.OrganizationUUID, item.WorkspaceUUID, item.CodeSessionUUID)
+	code, found, err := h.getScopedCodeSessionByUUID(ctx, item.OrganizationUUID, item.WorkspaceUUID, item.CodeSessionUUID)
 	if err != nil {
 		return err
 	}
@@ -228,11 +228,8 @@ func (h *Handler) settleFailedWaitingSandboxTool(ctx context.Context, item db.Ha
 		Failed: true,
 	}
 	tool := db.HarnessTool{UUID: item.ToolUUID, CallID: item.CallID, Name: item.ToolName}
-	payload, err := marshalHarnessToolResultPayload(code.ExternalID, item.ThreadExternalID, tool, result)
-	if err != nil {
-		return err
-	}
-	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, item.Turn, item.ToolUUID, result, payload)
+	outcome := newHarnessToolOutcome(item.ThreadExternalID, tool, result)
+	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, item.Turn, outcome)
 	if errors.Is(err, db.ErrNotFound) {
 		return nil
 	}

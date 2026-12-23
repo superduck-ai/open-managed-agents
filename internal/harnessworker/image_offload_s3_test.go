@@ -79,7 +79,7 @@ func (m *countingMemoryObjectStore) Upload(_ context.Context, key string, body i
 		m.blobs = make(map[string][]byte)
 	}
 	m.blobs[key] = data
-	return storage.UploadResult{}, nil
+	return storage.UploadResult{Size: int64(len(data))}, nil
 }
 
 func (m *countingMemoryObjectStore) Open(_ context.Context, key string, _ *storage.ByteRange) (storage.Object, error) {
@@ -249,14 +249,16 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 				{Type: "text", Text: "old"},
 				{Type: "image", MediaType: "image/png", AttachmentSHA256: imgOld.Ref.SHA256, SizeBytes: imgOld.Ref.Bytes, Width: imgOld.Ref.Width, Height: imgOld.Ref.Height},
 			},
-		},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_1", Name: "Read", Arguments: `{}`}}},
+		}, cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_1", Name: "Read", Arguments: `{}`})}),
+
 		cloudharness.ToolResult{
 			CallID: "call_1",
 			Text:   "mid",
 			Media:  []cloudharness.ToolMedia{{MediaType: "image/png", AttachmentSHA256: imgMid.Ref.SHA256, SizeBytes: imgMid.Ref.Bytes, Width: imgMid.Ref.Width, Height: imgMid.Ref.Height}},
-		},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_2", Name: "Read", Arguments: `{}`}}},
+		}, cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_2", Name: "Read", Arguments: `{}`})}),
+
 		cloudharness.ToolResult{
 			CallID: "call_2",
 			Text:   "new",
@@ -270,17 +272,21 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 	worker1.imageStore = attStore
 	worker1.fileImageCache = attremote.NewByteCache[cachedImageValue](attachment.DefaultCacheMaxBytes)
 
-	stepCtx := withStepScope(t.Context(), stepScope{
+	step, err := worker1.newStepExecution(t.Context(), stepParams{
 		claim:        claim,
 		model:        cfg,
 		offloadStore: offloadStore,
 		loadedSeqs:   loadedSeqs,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	input := cloudharness.StepInput{
 		DedupID: "evt_new",
 		Message: cloudharness.InputMessage{GroupID: "t-s3", Content: history[4].(cloudharness.ToolResult)},
 	}
-	msg, committed, err := worker1.runModelStep(stepCtx, modelStepRequest{
+	msg, committed, err := worker1.runModelStep(t.Context(), modelStepRequest{
+		step:    step,
 		claim:   claim,
 		config:  cfg,
 		history: history,
@@ -302,7 +308,8 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 		t.Fatalf("retained tool image S3 opens = %d, want 1", got)
 	}
 
-	msg, committed, err = worker1.runModelStep(stepCtx, modelStepRequest{
+	msg, committed, err = worker1.runModelStep(t.Context(), modelStepRequest{
+		step:    step,
 		claim:   claim,
 		config:  cfg,
 		history: history,
@@ -457,8 +464,12 @@ func TestDefaultWorkerQuantumOffloadAndTextOnlyModelAndPixelMetering(t *testing.
 			{Type: "image", MediaType: "image/png", AttachmentSHA256: strings.Repeat("a", 64), SizeBytes: 2048},
 		}},
 	}
-	stepCtx := withStepScope(t.Context(), stepScope{claim: claim, model: textCfg, offloadStore: offloadStore, loadedSeqs: []int64{1}})
-	msg, committed, err := worker.runModelStep(stepCtx, modelStepRequest{
+	step, err := worker.newStepExecution(t.Context(), stepParams{claim: claim, model: textCfg, offloadStore: offloadStore, loadedSeqs: []int64{1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+		step:    step,
 		claim:   claim,
 		config:  textCfg,
 		history: imgHistory,
@@ -476,7 +487,7 @@ func TestDefaultWorkerQuantumOffloadAndTextOnlyModelAndPixelMetering(t *testing.
 	if persisted, _ := offloadStore.GetImageOffloads(t.Context(), "t-txt"); len(persisted) != 0 {
 		t.Fatalf("text-only model should not record permanent image offloads: %+v", persisted)
 	}
-	if decisions := worker.compaction.imageOffload.Decisions("t-txt"); len(decisions) != 0 {
+	if decisions := step.compaction.imageOffload.Decisions("t-txt"); len(decisions) != 0 {
 		t.Fatalf("text-only model should not record in-memory image offloads: %+v", decisions)
 	}
 
@@ -490,21 +501,20 @@ func TestDefaultWorkerQuantumOffloadAndTextOnlyModelAndPixelMetering(t *testing.
 	}); err != nil {
 		t.Fatal(err)
 	}
-	worker.compaction.imageOffload.ReplaceRecorded("t-pre-order", []imageoffload.Decision{{
-		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
-	}})
-	pipeline, err := worker.stepPipeline()
+	preStep, err := worker.newStepExecution(t.Context(), stepParams{claim: claim, model: visionCfg})
 	if err != nil {
 		t.Fatal(err)
 	}
+	preStep.compaction.imageOffload.ReplaceRecorded("t-pre-order", []imageoffload.Decision{{
+		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
+	}})
 	preHistory := []cloudharness.Message{
 		cloudharness.UserMessage{Blocks: []cloudharness.UserContentBlock{
 			{Type: "text", Text: "short"},
 			{Type: "image", MediaType: "image/png", Width: 2000, Height: 2000},
-		}},
-		cloudharness.AssistantMessage{Text: "ok"},
+		}}, cloudharness.TextAssistantMessage("ok"),
 	}
-	preDecision, err := pipeline.PrepareStep(withStepScope(t.Context(), stepScope{claim: claim, model: visionCfg}), cloudharness.PrepareStepInput{
+	preDecision, err := preStep.pipeline.PrepareStep(t.Context(), cloudharness.PrepareStepInput{
 		ThreadID:      "t-pre-order",
 		ModelID:       visionCfg.id,
 		ContextWindow: 1000,

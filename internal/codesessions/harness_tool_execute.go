@@ -28,40 +28,43 @@ func (s *Service) publishDispatchableHarnessToolExecutions(ctx context.Context) 
 		return err
 	}
 	var publishErr error
+	published := make([]db.HarnessToolExecution, 0, len(items))
 	for _, item := range items {
 		if err := s.harnessToolExecutePublisher(ctx, item); err != nil {
 			publishErr = errors.Join(publishErr, err)
-		} else if err := s.db.MarkHarnessToolExecutionPublished(ctx, item.Turn, item.ToolUUID, item.DispatchAttempt); err != nil {
-			publishErr = errors.Join(publishErr, err)
+		} else {
+			published = append(published, item)
 		}
 		if ctx.Err() != nil {
 			break
+		}
+	}
+	if len(published) > 0 {
+		if err := s.db.MarkHarnessToolExecutionsPublishedBatch(ctx, published); err != nil {
+			publishErr = errors.Join(publishErr, err)
 		}
 	}
 	return publishErr
 }
 
 func (h *Handler) replayUnsettledHarnessToolEvents(ctx context.Context) error {
-	if h == nil || h.db == nil || h.service == nil {
+	if h == nil || h.db == nil || h.service == nil || h.service.harnessToolEventPublisher == nil {
 		return nil
 	}
+	events, err := h.db.ListUnsettledHarnessSandboxToolEvents(ctx, 64)
+	if err != nil {
+		return err
+	}
 	var replayErr error
-	if h.service.harnessToolEventPublisher != nil {
-		events, err := h.db.ListUnsettledHarnessSandboxToolEvents(ctx, 64)
-		if err != nil {
+	for _, event := range events {
+		if err := h.service.harnessToolEventPublisher(ctx, event); err != nil {
 			replayErr = errors.Join(replayErr, err)
-		} else {
-			for _, event := range events {
-				if err := h.service.harnessToolEventPublisher(ctx, event); err != nil {
-					replayErr = errors.Join(replayErr, err)
-				}
-				if ctx.Err() != nil {
-					break
-				}
-			}
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
-	return errors.Join(replayErr, h.maintainHarnessMCPToolCalls(ctx))
+	return replayErr
 }
 
 func (h *Handler) RunHarnessToolExecuteConsumer(ctx context.Context) {
@@ -93,17 +96,21 @@ func (h *Handler) handleSandboxToolExecution(ctx context.Context, exec db.Harnes
 		return HarnessToolEventDecision{}
 	}
 	item := inspection.Execution
-	code, found, err := h.db.GetScopedCodeSessionByUUID(ctx, item.Turn.OrganizationUUID, item.Turn.WorkspaceUUID, item.CodeSessionUUID)
-	if err != nil {
-		h.logger.WarnContext(ctx, "load code session for harness tool execute failed",
-			"code_session_uuid", item.CodeSessionUUID,
-			"tool_uuid", item.ToolUUID,
-			"error", err,
-		)
-		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
-	if !found {
-		return HarnessToolEventDecision{}
+	code := inspection.CodeSession
+	if code.UUID == "" {
+		var found bool
+		code, found, err = h.getScopedCodeSessionByUUID(ctx, item.Turn.OrganizationUUID, item.Turn.WorkspaceUUID, item.CodeSessionUUID)
+		if err != nil {
+			h.logger.WarnContext(ctx, "load code session for harness tool execute failed",
+				"code_session_uuid", item.CodeSessionUUID,
+				"tool_uuid", item.ToolUUID,
+				"error", err,
+			)
+			return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
+		}
+		if !found {
+			return HarnessToolEventDecision{}
+		}
 	}
 	name := managedAgentToolName(item.ToolName)
 	policyThread := item.ThreadExternalID
@@ -180,11 +187,8 @@ func (h *Handler) settleDeniedHarnessToolExecution(ctx context.Context, code db.
 		Failed: true,
 	}
 	tool := db.HarnessTool{UUID: item.ToolUUID, CallID: item.CallID, Name: item.ToolName}
-	payload, err := marshalHarnessToolResultPayload(code.ExternalID, item.SandboxThreadID(), tool, result)
-	if err != nil {
-		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
-	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, item.Turn, item.ToolUUID, result, payload)
+	outcome := newHarnessToolOutcome(item.SandboxThreadID(), tool, result)
+	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, item.Turn, outcome)
 	if errors.Is(err, db.ErrNotFound) {
 		return HarnessToolEventDecision{}
 	}

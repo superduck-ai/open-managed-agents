@@ -63,7 +63,15 @@ func (q *tokenQueue) drop(key tokenSessionKey, slot *tokenSlot) {
 }
 
 func (d *DB) tokenTransaction(ctx context.Context, key tokenSessionKey, run func(yourbatis.Executor) error) error {
-	release, err := d.tokenQueue.enter(ctx, key)
+	return d.tokenThreadTransaction(ctx, key, "", run)
+}
+
+func (d *DB) tokenThreadTransaction(ctx context.Context, key tokenSessionKey, threadUUID string, run func(yourbatis.Executor) error) error {
+	qKey := key
+	if threadUUID != "" {
+		qKey.SessionID = key.SessionID + ":" + threadUUID
+	}
+	release, err := d.tokenQueue.enter(ctx, qKey)
 	if err != nil {
 		return err
 	}

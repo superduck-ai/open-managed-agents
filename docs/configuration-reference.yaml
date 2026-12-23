@@ -451,14 +451,12 @@ transcript_archive:
   max_rows_per_job: 50000
 
 harness_transcript:
-  enabled: false
-  dry_run: true
+  enabled: true
   target_segment_entries: 1000
   target_segment_raw_bytes: 4194304
   idle_seal_after: 24h
   owner_ttl: 10m
   max_segments_per_job: 20
-  prune_enabled: false
   prune_min_age: 168h
   prune_batch_rows: 500
   prune_max_rows_per_job: 50000

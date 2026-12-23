@@ -126,11 +126,7 @@ func (JSONMessageCodec) EncodeMessage(msg harness.Message) (string, error) {
 	case harness.UserMessage:
 		data = storedMessageData{Kind: "user", Text: value.Text, Blocks: value.Blocks, Source: value.Source}
 	case harness.AssistantMessage:
-		if len(value.Blocks) > 0 {
-			data = storedMessageData{Kind: "assistant", AssistantBlocks: value.Blocks, Interrupted: value.Interrupted}
-		} else {
-			data = storedMessageData{Kind: "assistant", Text: value.Text, Reasoning: value.Reasoning, Calls: value.Calls, Interrupted: value.Interrupted}
-		}
+		data = storedMessageData{Kind: "assistant", AssistantBlocks: value.Blocks, Interrupted: value.Interrupted}
 	case harness.ToolResult:
 		data = storedMessageData{Kind: "tool_result", CallID: value.CallID, Text: value.Text, Media: value.Media, Failed: value.Failed}
 	case harness.RequestHeader:
@@ -169,7 +165,10 @@ func (JSONMessageCodec) DecodeMessage(raw []byte) (harness.Message, error) {
 		if len(calls) == 0 && data.Call != (harness.ToolCall{}) {
 			calls = []harness.ToolCall{data.Call}
 		}
-		return harness.AssistantMessage{Text: data.Text, Reasoning: data.Reasoning, Calls: calls, Interrupted: data.Interrupted}, nil
+		blocks := legacyAssistantBlocks(data.Reasoning, data.Text, calls)
+		msg := harness.NewAssistantMessage(blocks)
+		msg.Interrupted = data.Interrupted
+		return msg, nil
 	case "tool_result":
 		return harness.ToolResult{CallID: data.CallID, Text: data.Text, Media: data.Media, Failed: data.Failed}, nil
 	case "request_header":
@@ -190,6 +189,27 @@ func (JSONMessageCodec) DecodeMessage(raw []byte) (harness.Message, error) {
 
 func (JSONMessageCodec) SummaryMessage(summary string) harness.UserMessage {
 	return harness.SummaryMessage(summary)
+}
+
+func legacyAssistantBlocks(reasoning []harness.ReasoningBlock, text string, calls []harness.ToolCall) []harness.AssistantBlock {
+	total := len(reasoning) + len(calls)
+	if text != "" {
+		total++
+	}
+	if total == 0 {
+		return nil
+	}
+	blocks := make([]harness.AssistantBlock, 0, total)
+	for _, block := range reasoning {
+		blocks = append(blocks, harness.ReasoningAssistantBlock(block))
+	}
+	if text != "" {
+		blocks = append(blocks, harness.TextAssistantBlock(text))
+	}
+	for _, call := range calls {
+		blocks = append(blocks, harness.ToolCallAssistantBlock(call))
+	}
+	return blocks
 }
 
 func EncodeEntryPayload(codec MessageCodec, entry harness.SequencedEntry) (string, error) {

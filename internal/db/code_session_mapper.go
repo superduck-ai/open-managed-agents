@@ -192,6 +192,8 @@ type resumeCodeSessionWorkerLeaseParams struct {
 type CodeSessionMapper interface {
 	UpdateWorkerToolMetadata(ctx context.Context, workspaceUUID, externalID string, metadata []byte, clearDetails bool) (int64, error)
 	ClearToolPermissionRequest(ctx context.Context, workspaceUUID, codeSessionExternalID, publicEventID string) error
+	LockLatestForClaim(ctx context.Context, workspaceUUID, sessionUUID string) (codeSessionRow, bool, error)
+	FindLatestForClaim(ctx context.Context, workspaceUUID, sessionUUID string) (codeSessionRow, bool, error)
 	LockLatestInputState(ctx context.Context, workspaceUUID, sessionUUID string) (codeSessionInputStateRow, bool, error)
 	TerminateBySession(ctx context.Context, organizationUUID, workspaceUUID, sessionUUID string) ([]string, error)
 	ResetIdleSinceForSession(ctx context.Context, organizationUUID, workspaceUUID, sessionUUID string, newTurn bool) error

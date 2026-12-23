@@ -13,10 +13,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nats-io/nats.go"
 	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/eventpayload"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
@@ -30,7 +32,13 @@ import (
 
 // Service 封装会被 sessions、environment runner 与 code-session HTTP handler 共同复用的业务能力。
 // 它不持有 HTTP 鉴权、代理连接或日志状态，因而可以安全地注入非 HTTP 调用方。
+type HarnessMaintenanceLeader interface {
+	TryLead(ctx context.Context, role string) (bool, error)
+	Release(ctx context.Context, role string)
+}
+
 type Service struct {
+	toolCallNotifications       *nats.Conn
 	skillReader                 SessionSkillReader
 	sandboxProvisioner          SandboxProvisioner
 	eventPayloads               *eventpayload.Store
@@ -73,6 +81,10 @@ type Service struct {
 	harnessProvisionConsumer    HarnessSandboxProvisionConsumer
 	harnessProvisionHandler     func(context.Context, db.HarnessSandboxProvision, func())
 	harnessProvisionRetirer     func(context.Context, string, string, string, string) error
+	harnessLeaseSweeper         *harnesslease.Sweeper
+	harnessMaintenanceLeader    HarnessMaintenanceLeader
+	codeSessionCache            CodeSessionCache
+	sessionMetaCache            SessionMetaCache
 	agentSpans                  *agentspans.Sink
 	harnessWake                 chan struct{}
 	harnessTurnWake             chan struct{}
@@ -83,6 +95,13 @@ type Service struct {
 	harnessPubs                 map[string]*harnessPubGroup
 	modelCapabilities           *modelcaps.Store
 	toolOAuthAvailable          func(context.Context, db.CodeSession) bool
+}
+
+func (s *Service) WithHarnessMaintenanceLeader(leader HarnessMaintenanceLeader) *Service {
+	if s != nil {
+		s.harnessMaintenanceLeader = leader
+	}
+	return s
 }
 
 func (s *Service) PurgeWorkerEvents(ctx context.Context, codeSessionIDs []string) {
@@ -215,6 +234,53 @@ func (s *Service) WithAgentSpans(sink *agentspans.Sink) *Service {
 		s.agentSpans = sink
 	}
 	return s
+}
+
+func (s *Service) WithHarnessLeaseSweeper(sweeper *harnesslease.Sweeper) *Service {
+	if s != nil {
+		s.harnessLeaseSweeper = sweeper
+	}
+	return s
+}
+
+func (s *Service) WithCodeSessionCache(cache CodeSessionCache) *Service {
+	if s != nil {
+		s.codeSessionCache = cache
+	}
+	return s
+}
+
+func (s *Service) WithSessionMetaCache(cache SessionMetaCache) *Service {
+	if s != nil {
+		s.sessionMetaCache = cache
+	}
+	return s
+}
+
+func (s *Service) getScopedCodeSessionByUUID(ctx context.Context, orgUUID, workspaceUUID, codeSessionUUID string) (db.CodeSession, bool, error) {
+	if s != nil && s.codeSessionCache != nil {
+		if cached, ok := s.codeSessionCache.Get(ctx, orgUUID, workspaceUUID, codeSessionUUID); ok {
+			return cached, true, nil
+		}
+	}
+	code, found, err := s.db.GetScopedCodeSessionByUUID(ctx, orgUUID, workspaceUUID, codeSessionUUID)
+	if err == nil && found && s != nil && s.codeSessionCache != nil {
+		s.codeSessionCache.Put(ctx, code)
+	}
+	return code, found, err
+}
+
+func (s *Service) getSessionByUUIDCached(ctx context.Context, workspaceUUID, sessionUUID string) (db.Session, bool, error) {
+	if s != nil && s.sessionMetaCache != nil {
+		if cached, ok := s.sessionMetaCache.Get(ctx, workspaceUUID, sessionUUID); ok {
+			return cached, true, nil
+		}
+	}
+	session, found, err := s.db.GetSessionByUUID(ctx, workspaceUUID, sessionUUID)
+	if err == nil && found && s != nil && s.sessionMetaCache != nil {
+		s.sessionMetaCache.Put(ctx, session)
+	}
+	return session, found, err
 }
 
 func (s *Service) QueuePublicSessionEvents(ctx context.Context, session db.Session, events []db.SessionEvent) error {

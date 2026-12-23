@@ -1,7 +1,6 @@
 package pruner_test
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -82,23 +81,30 @@ func TestProjectionEngineReplaysDeterministicallyAndPreservesUnmatched(t *testin
 	}
 }
 
-func TestProjectionEngineEnforcesMaxThreadsBound(t *testing.T) {
-	engine := pruner.NewProjectionEngine(pruner.ProjectionOptions{MaxThreads: 2})
+func TestProjectionEngineIsolatesActiveThread(t *testing.T) {
+	engine := pruner.NewProjectionEngine(pruner.ProjectionOptions{})
+	original := strings.Repeat("x", 100)
 	history := []harness.Message{
-		harness.ToolResult{CallID: "c", Text: strings.Repeat("x", 100)},
+		harness.ToolResult{CallID: "c", Text: original},
 	}
-	for i := 1; i <= 3; i++ {
-		engine.ReplaceRecorded(harness.ThreadID(fmt.Sprintf("t-%d", i)), []pruner.ProjectionTarget{
-			{MessageIndex: 0, CallID: "c", HeadChars: 4, TailChars: 3},
-		})
+	engine.ReplaceRecorded("t-1", []pruner.ProjectionTarget{
+		{MessageIndex: 0, CallID: "c", HeadChars: 4, TailChars: 3},
+	})
+	inactive := engine.Project("t-other", history)
+	if &inactive[0] != &history[0] {
+		t.Fatal("inactive thread should reuse original history slice without copying")
 	}
-	evicted := engine.Project("t-1", history)
-	if evicted[0].(harness.ToolResult).Text != strings.Repeat("x", 100) {
-		t.Fatal("oldest thread should have been evicted")
+	engine.ReplaceRecorded("t-2", []pruner.ProjectionTarget{
+		{MessageIndex: 0, CallID: "c", HeadChars: 2, TailChars: 2},
+	})
+	replaced := engine.Project("t-1", history)
+	if replaced[0].(harness.ToolResult).Text != original {
+		t.Fatal("switching active thread should replace previous thread state")
 	}
-	kept := engine.Project("t-3", history)
-	if kept[0].(harness.ToolResult).Text != "xxxx"+pruner.Marker+"xxx" {
-		t.Fatalf("newest thread should remain cached: %q", kept[0].(harness.ToolResult).Text)
+	engine.Reset("t-1")
+	kept := engine.Project("t-2", history)
+	if kept[0].(harness.ToolResult).Text != "xx"+pruner.Marker+"xx" {
+		t.Fatalf("resetting non-active thread must not clear t-2: %q", kept[0].(harness.ToolResult).Text)
 	}
 }
 

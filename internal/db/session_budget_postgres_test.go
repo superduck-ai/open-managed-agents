@@ -5,6 +5,7 @@ package db
 import (
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -293,5 +294,132 @@ func TestCloudHarnessClosesOrphanedModelRequestStartPostgres(t *testing.T) {
 	}
 	if records != 2 {
 		t.Fatalf("usage_records=%d, want 2", records)
+	}
+}
+
+func TestSyncSessionUsagePreservesClosedIntervalPostgres(t *testing.T) {
+	store, database := newTranscriptArchiveTestDB(t)
+	scope := transcriptTestScope()
+	sessionUUID := seedTranscriptArchiveSession(t, database, scope)
+	sessionID := "ses_" + sessionUUID
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if _, err := NewSessionThreadMapper(store.mapperDB).Insert(t.Context(), sessionThreadWriteParameters(SessionThread{
+		UUID: uuid.NewV4().String(), ExternalID: "sthr_sync_usage", OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+		AgentSnapshot: json.RawMessage(`{}`), Usage: json.RawMessage(`{}`), Stats: json.RawMessage(`{}`),
+		Status: "running", CreatedAt: now,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	budget := json.RawMessage(`{"type":"limit","max_list_cost":{"amount":"1","currency":"USD"}}`)
+	current, found, err := store.GetSession(t.Context(), scope.WorkspaceUUID, sessionID)
+	if err != nil || !found {
+		t.Fatalf("load session: found=%v err=%v", found, err)
+	}
+	current.Budget = budget
+	updateEvent := SessionEvent{
+		UUID: uuid.NewV4().String(), ExternalID: "sevt_sync_budget", OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+		EventType: "session.updated", Payload: json.RawMessage(`{"type":"session.updated"}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	session, _, err := store.UpdateSession(t.Context(), current, updateEvent, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runningEvent := SessionEvent{
+		UUID: uuid.NewV4().String(), ExternalID: "sevt_sync_running", OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+		EventType: "session.status_running", Payload: json.RawMessage(`{"type":"session.status_running"}`),
+		CreatedAt: now, ProcessedAt: now,
+	}
+	if _, err := store.AppendSessionEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{runningEvent}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(t.Context(), `UPDATE sessions SET usage = jsonb_set(usage, '{runtime_cost_usd}', '"0.001234"', true) WHERE uuid = $1`, sessionUUID); err != nil {
+		t.Fatal(err)
+	}
+
+	pauseAt := now.Add(5 * time.Second)
+	usageEvent := SessionEvent{
+		UUID: uuid.NewV4().String(), ExternalID: "sevt_sync_usage", OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+		EventType: "session.usage", Payload: json.RawMessage(`{"type":"session.usage"}`),
+		CreatedAt: pauseAt, ProcessedAt: pauseAt,
+	}
+	idleEvent := SessionEvent{
+		UUID: uuid.NewV4().String(), ExternalID: "sevt_sync_idle", OrganizationUUID: scope.OrganizationUUID,
+		WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: sessionUUID, SessionExternalID: sessionID,
+		EventType: "session.status_idle", Payload: json.RawMessage(`{"type":"session.status_idle","stop_reason":{"type":"budget_reached"}}`),
+		CreatedAt: pauseAt.Add(time.Microsecond), ProcessedAt: pauseAt.Add(time.Microsecond),
+	}
+	format := func(totals SessionUsageTotals, rawBudget json.RawMessage) json.RawMessage {
+		payload := map[string]any{
+			"input_tokens":   totals.InputTokens,
+			"output_tokens":  totals.OutputTokens,
+			"active_seconds": totals.ActiveSeconds,
+		}
+		if totals.SessionActiveMilliseconds > 0 {
+			payload["session_active_milliseconds"] = totals.SessionActiveMilliseconds
+		}
+		if totals.RuntimeCostUSD != "" {
+			payload["runtime_cost_usd"] = totals.RuntimeCostUSD
+		}
+		if len(rawBudget) > 0 && string(rawBudget) != "null" {
+			payload["budget"] = json.RawMessage(rawBudget)
+		} else {
+			payload["budget"] = nil
+		}
+		encoded, _ := json.Marshal(payload)
+		return encoded
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, err := store.AppendSessionBudgetReachedEvents(t.Context(), scope.WorkspaceUUID, sessionID, []SessionEvent{usageEvent, idleEvent}, SessionBudgetTransition{Budget: session.Budget, ReachedAt: pauseAt})
+		errCh <- err
+	}()
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _, _, err := store.SyncSessionUsage(t.Context(), scope.WorkspaceUUID, sessionID, format)
+			errCh <- err
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	_, syncedTotals, syncedUsage, found, err := store.SyncSessionUsage(t.Context(), scope.WorkspaceUUID, sessionID, format)
+	if err != nil || !found {
+		t.Fatalf("sync after pause: found=%v err=%v", found, err)
+	}
+	if syncedTotals.SessionActiveMilliseconds != 5000 || syncedTotals.RuntimeCostUSD != "0.001234" {
+		t.Fatalf("synced totals lost closed interval: ms=%d runtime=%q", syncedTotals.SessionActiveMilliseconds, syncedTotals.RuntimeCostUSD)
+	}
+	totals, err := store.SumSessionUsageTotals(t.Context(), scope.WorkspaceUUID, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if totals.SessionActiveMilliseconds != 5000 || totals.RuntimeCostUSD != "0.001234" {
+		t.Fatalf("sum totals lost closed interval: ms=%d runtime=%q", totals.SessionActiveMilliseconds, totals.RuntimeCostUSD)
+	}
+	var stored struct {
+		SessionActiveMilliseconds int64  `json:"session_active_milliseconds"`
+		RuntimeCostUSD            string `json:"runtime_cost_usd"`
+	}
+	if err := json.Unmarshal(syncedUsage, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.SessionActiveMilliseconds != 5000 || stored.RuntimeCostUSD != "0.001234" {
+		t.Fatalf("stored usage lost closed interval: %s", string(syncedUsage))
 	}
 }

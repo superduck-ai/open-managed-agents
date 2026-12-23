@@ -19,13 +19,51 @@
               SELECT 1 FROM harness_thread_state st
               WHERE st.session_uuid = t.session_uuid
                 AND st.thread_uuid = t.thread_uuid
-                AND st.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent', 'waiting_budget')
+                AND st.execution_state IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent', 'waiting_budget')
           )
     </sql>
     <insert id="Insert" result="exec">
         INSERT INTO harness_turns (turn_uuid, organization_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid, input_message, created_at)
         VALUES (#{params.Ref.UUID}, #{params.Ref.OrganizationUUID}, #{params.Ref.SessionUUID}, #{params.Ref.ThreadUUID}, #{params.ParentTurnUUID}, #{params.DelegationToolUUID}, #{params.InputMessage,sensitive=true}, #{params.CreatedAt})
     </insert>
+    <select id="InsertChecked" result="optional" resultType="harnessTurnInsertResult">
+        WITH inserted AS (
+            INSERT INTO harness_turns (turn_uuid, organization_uuid, session_uuid, thread_uuid, parent_turn_uuid, delegation_tool_uuid, input_message, created_at)
+            SELECT #{params.Ref.UUID}, #{params.Ref.OrganizationUUID}, #{params.Ref.SessionUUID}, #{params.Ref.ThreadUUID}, #{params.ParentTurnUUID}, #{params.DelegationToolUUID}, #{params.InputMessage,sensitive=true}, #{params.CreatedAt}
+            WHERE (
+                SELECT count(*)
+                FROM (
+                    SELECT 1
+                    FROM harness_turns
+                    WHERE session_uuid = #{params.Ref.SessionUUID}
+                      AND state = 'queued'
+                    LIMIT #{limit}
+                ) q
+            ) &lt; #{limit}
+            RETURNING id, session_uuid, thread_uuid
+        )
+        SELECT (
+            NOT EXISTS (
+                SELECT 1 FROM harness_turns earlier
+                WHERE earlier.session_uuid = i.session_uuid
+                  AND earlier.thread_uuid = i.thread_uuid
+                  AND earlier.state = 'queued'
+                  AND earlier.id &lt; i.id
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM harness_thread_state st
+                WHERE st.session_uuid = i.session_uuid
+                  AND st.thread_uuid = i.thread_uuid
+                  AND st.execution_state IN ('pending', 'running', 'waiting_choice', 'waiting_tool', 'waiting_subagent', 'waiting_budget')
+            )
+        ) AS dispatchable,
+        EXISTS (
+            SELECT 1 FROM harness_thread_state st
+            WHERE st.session_uuid = i.session_uuid
+              AND st.thread_uuid = i.thread_uuid
+        ) AS has_prior_turn
+        FROM inserted i
+    </select>
     <select id="CountQueuedForSession" result="one" resultType="int">
         SELECT count(*)
         FROM (
@@ -95,9 +133,22 @@
         UPDATE harness_turns SET published_at = now()
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID} AND published_at IS NULL
     </update>
-    <update id="UpdateInputMessage" result="exec">
+    <update id="MarkPublishedBatch" result="exec">
+        UPDATE harness_turns t SET published_at = now()
+        FROM unnest(
+            CAST(#{params.SessionUUIDs} AS uuid[]),
+            CAST(#{params.ThreadUUIDs} AS uuid[]),
+            CAST(#{params.TurnUUIDs} AS uuid[])
+        ) AS b(session_uuid, thread_uuid, turn_uuid)
+        WHERE t.session_uuid = b.session_uuid
+          AND t.thread_uuid = b.thread_uuid
+          AND t.turn_uuid = b.turn_uuid
+          AND t.published_at IS NULL
+    </update>
+    <update id="UpdateInputMessage" result="rows">
         UPDATE harness_turns SET input_message = #{inputMessage,sensitive=true}
         WHERE session_uuid = #{ref.SessionUUID} AND thread_uuid = #{ref.ThreadUUID} AND turn_uuid = #{ref.UUID}
+          AND organization_uuid = #{ref.OrganizationUUID} AND state = #{state}
     </update>
     <update id="SetQueuedState" result="rows">
         UPDATE harness_turns SET state = #{state}

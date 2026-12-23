@@ -187,17 +187,9 @@ func (h *Handler) enforceBudgetAfterEvents(ctx context.Context, workspaceUUID, s
 }
 
 func (h *Handler) reconcileSessionBudget(ctx context.Context, workspaceUUID, sessionID string) error {
-	session, found, err := h.db.GetSession(ctx, workspaceUUID, sessionID)
+	session, totals, usage, found, err := h.db.SyncSessionUsage(ctx, workspaceUUID, sessionID, sessionUsageJSON)
 	if err != nil || !found {
 		return err
-	}
-	totals, err := h.db.SumSessionUsageTotals(ctx, workspaceUUID, sessionID)
-	if err != nil {
-		return fmt.Errorf("sum session usage: %w", err)
-	}
-	usage := sessionUsageJSON(totals, session.Budget)
-	if err := h.db.SetSessionUsage(ctx, session.WorkspaceUUID, session.ExternalID, usage); err != nil {
-		return fmt.Errorf("set session usage: %w", err)
 	}
 	budgetAmount, budgeted := sessionBudgetAmount(session)
 	if !budgeted || session.BudgetReachedAt != nil {

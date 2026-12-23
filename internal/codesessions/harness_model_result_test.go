@@ -143,15 +143,16 @@ func TestHarnessCompactionEndModelRequestSuppressesPublicOutput(t *testing.T) {
 		harnessLease:         &db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}, Epoch: 1},
 	}
 	err := service.EndModelRequest(t.Context(), request, ModelRequestResult{
-		EndedAt:                  time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC),
-		harnessNext:              HarnessModelCompacted,
-		harnessCompactionSummary: "## Current State\nDone.",
-		Messages:                 []ModelRequestMessage{{ID: "m1", Type: "agent.message"}},
+		EndedAt:                    time.Date(2026, 11, 30, 1, 0, 0, 0, time.UTC),
+		harnessNext:                HarnessModelCompacted,
+		harnessCompactedThroughSeq: 7,
+		harnessCompactionSummary:   "## Current State\nDone.",
+		Messages:                   []ModelRequestMessage{{ID: "m1", Type: "agent.message"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if captured == nil || captured.CompactionSummary != "## Current State\nDone." {
+	if captured == nil || captured.CompactedThroughSeq != 7 || captured.CompactionSummary != "## Current State\nDone." {
 		t.Fatalf("captured compaction commit = %+v", captured)
 	}
 	if len(capturedEvents) != 1 || !strings.Contains(string(capturedEvents[0]), `"span.model_request_end"`) {
@@ -205,7 +206,7 @@ func TestHarnessModelStreamPersistsReasoningPrivatelyWithoutPublicLeak(t *testin
 	if err := service.EndModelRequest(t.Context(), request, final.requestResult(request)); err != nil {
 		t.Fatal(err)
 	}
-	if captured == nil || !reflect.DeepEqual(captured.Message.Reasoning, wantReasoning) || captured.Message.Text != "final answer" {
+	if captured == nil || !reflect.DeepEqual(captured.Message.ReasoningBlocks(), wantReasoning) || captured.Message.TextContent("\n") != "final answer" {
 		t.Fatalf("captured completion = %#v, want reasoning %#v", captured, wantReasoning)
 	}
 	for _, raw := range capturedEvents {
@@ -229,7 +230,7 @@ func TestHarnessModelStreamPersistsReasoningPrivatelyWithoutPublicLeak(t *testin
 		t.Fatal(err)
 	}
 	assistant, ok := transition.Messages[0].(harness.AssistantMessage)
-	if !ok || !reflect.DeepEqual(assistant.Reasoning, wantReasoning) || len(assistant.Calls) != 1 {
+	if !ok || !reflect.DeepEqual(assistant.ReasoningBlocks(), wantReasoning) || len(assistant.ToolCalls()) != 1 {
 		t.Fatalf("tool transition assistant = %#v, want reasoning %#v", transition.Messages[0], wantReasoning)
 	}
 }
@@ -382,4 +383,30 @@ type capturingHarnessPhaseSink struct {
 func (s *capturingHarnessPhaseSink) PublishHarnessModelEvents(_ context.Context, _ db.CodeSession, _ db.HarnessTurnLease, phase db.HarnessModelPhase, events []json.RawMessage, commit *db.HarnessModelCompletion) error {
 	s.onPublish(phase, events, commit)
 	return nil
+}
+
+func TestHarnessCompactionNoticeIdentity(t *testing.T) {
+	var got []json.RawMessage
+	service := &Service{sink: &capturingHarnessCompactionSink{onPublish: func(events []json.RawMessage, _ *db.HarnessModelCompletion) { got = events }}}
+	claim := db.HarnessTurnClaim{CodeSession: db.CodeSession{Status: "active", ExternalID: "cs", SessionUUID: "root"}, Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{SessionUUID: "root"}}}
+	service.primaryThreadIDs.Store("root", "sthr_primary")
+	summary := &db.HarnessStepSummary{ThreadID: "root", CompactionID: "cmp", Summary: "private", UpToSeq: 3}
+	publish := func(id string) error {
+		return service.PublishHarnessCompactedEvent(t.Context(), claim, id, 42, summary)
+	}
+	if !errors.Is(publish("different"), db.ErrInvalidState) || len(got) != 0 {
+		t.Fatal("accepted mismatched compaction ID")
+	}
+	summary.ThreadID = "child"
+	if !errors.Is(publish("cmp"), db.ErrInvalidState) || len(got) != 0 {
+		t.Fatal("accepted mismatched thread")
+	}
+	summary.ThreadID = "root"
+	if err := publish("cmp"); err != nil || len(got) != 1 {
+		t.Fatalf("events=%s err=%v", got, err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(got[0], &fields); err != nil || len(fields) != 5 || string(fields["type"]) != `"agent.thread_context_compacted"` || string(fields["pre_compaction_tokens"]) != "42" || string(fields["_owner_session_thread_id"]) != `"sthr_primary"` || fields["id"] == nil || fields["processed_at"] == nil || strings.Contains(string(got[0]), "private") {
+		t.Fatalf("notice=%s err=%v", got, err)
+	}
 }

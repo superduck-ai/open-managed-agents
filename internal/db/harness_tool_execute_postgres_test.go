@@ -21,7 +21,10 @@ func TestHarnessToolExecuteOutboxRunningBatchAndReplayPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		UserText: "Run both", Message: harness.AssistantMessage{Calls: []harness.ToolCall{callA, callB}},
+		UserText: "Run both", Message: harness.NewAssistantMessage([]harness.
+				AssistantBlock{harness.
+				ToolCallAssistantBlock(callA), harness.ToolCallAssistantBlock(callB)}),
+
 		Pending: harness.ToolWork{Calls: []harness.ToolCall{callA, callB}},
 	}); err != nil {
 		t.Fatal(err)
@@ -80,7 +83,7 @@ func TestHarnessToolExecuteOutboxRunningBatchAndReplayPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "short-wait-hash", time.Now().Add(time.Minute))
+	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "short-wait-hash", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +172,7 @@ func TestDispatchHarnessSandboxToolCallSurvivesWorkerEpochRotationPostgres(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "tool-wait-hash", time.Now().Add(time.Minute))
+	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "tool-wait-hash", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +217,7 @@ func TestHarnessToolFrontierBarriersPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		UserText: "Run wave", Message: harness.AssistantMessage{Calls: calls},
+		UserText: "Run wave", Message: toolCallAssistantMessage(calls...),
 		Pending: harness.ToolWork{Calls: calls},
 	}); err != nil {
 		t.Fatal(err)
@@ -309,7 +312,7 @@ func NewToolExecutionFixture(t *testing.T, tool string) ToolExecutionFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: ref.UUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "trace", time.Now().Add(time.Minute))
+	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: task.Kind}, "trace", time.Now().Add(time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}

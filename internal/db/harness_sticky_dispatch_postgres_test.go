@@ -142,7 +142,7 @@ func (r *stickyReplay) init() error {
 		return err
 	}
 	r.stateView.Receipts = []int{}
-	_, err = r.database.ExecContext(ctx, `UPDATE harness_thread_state SET fallback_at=now()+interval '1 hour' WHERE execution_input_uuid=$1`, r.ref.UUID)
+	_, err = r.database.ExecContext(ctx, `UPDATE harness_thread_wakes SET fallback_at=now()+interval '1 hour' WHERE turn_uuid=$1`, r.ref.UUID)
 	return err
 }
 
@@ -287,7 +287,7 @@ func (r *stickyReplay) apply(c harnesstrace.Command) error {
 		return r.child.stop(true)
 	case "due":
 		s.Fallback = true
-		_, err := r.database.ExecContext(ctx, `UPDATE harness_thread_state SET fallback_at=now() WHERE execution_input_uuid=$1`, r.ref.UUID)
+		_, err := r.database.ExecContext(ctx, `UPDATE harness_thread_wakes SET fallback_at=now() WHERE turn_uuid=$1`, r.ref.UUID)
 		return err
 	case "markWith":
 		gen := 1
@@ -332,11 +332,14 @@ func (r *stickyReplay) observe() (stickyState, error) {
 	ctx := r.t.Context()
 	var running bool
 	var input string
-	err := r.database.QueryRowContext(ctx, `SELECT worker_epoch,execution->>'state'='running',
- coalesce(lease_expires_at<=now(),false), coalesce(execution->>'wake_pending'='true',false),
- coalesce(execution->>'resume_input_uuid',''),next_dispatch_at IS NULL OR next_dispatch_at<=now(),
+	err := r.database.QueryRowContext(ctx, `SELECT hts.worker_epoch,hts.execution_state='running',
+ coalesce(l.expires_at<=now(),false), w.session_uuid IS NOT NULL,
+ coalesce(hts.resume_input_uuid,''), w.next_dispatch_at IS NULL OR w.next_dispatch_at<=now(),
  (SELECT count(*) FROM session_events WHERE session_uuid=$2 AND event_type='agent.message')
- FROM harness_thread_state WHERE execution_input_uuid=$1`, r.ref.UUID, r.ref.SessionUUID).Scan(&s.Epoch, &running, &s.Expired, &s.Wake, &input, &s.Eligible, &s.Replies)
+ FROM harness_thread_state hts
+ LEFT JOIN harness_thread_leases l ON l.session_uuid=hts.session_uuid AND l.thread_uuid=hts.thread_uuid
+ LEFT JOIN harness_thread_wakes w ON w.session_uuid=hts.session_uuid AND w.thread_uuid=hts.thread_uuid
+ WHERE hts.execution_input_uuid=$1`, r.ref.UUID, r.ref.SessionUUID).Scan(&s.Epoch, &running, &s.Expired, &s.Wake, &input, &s.Eligible, &s.Replies)
 	if err != nil {
 		return s, err
 	}

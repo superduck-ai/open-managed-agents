@@ -5,12 +5,14 @@ const ledgerPath = "internal/messages/direct_ledger.go"
 
 func ledgerEdits(path string, edits map[string]string) {
 	if path == ledgerPath {
-		anchor := "o.request.LedgerAttemptUUID = a.UUID"
-		edits[anchor] = anchor + `
- if a.Price!=nil{probe.Send("ledger-priced",lease,0)}else{probe.Send("ledger-unpriced",lease,0)}`
+		anchor := "return func() {"
+		edits[anchor] = `if armErr==nil {
+ if a.Price!=nil{probe.Send("ledger-priced",t.scope.Lease,0)}else{probe.Send("ledger-unpriced",t.scope.Lease,0)}
+ }
+ ` + anchor
 		observe := "if err := e.ledger.ObserveHarnessLLM(settleCtx, a, evidence); err != nil {"
 		edits[observe] = `if err := e.ledger.ObserveHarnessLLM(settleCtx, a, evidence); err == nil {
- probe.Send("ledger-observed",lease,0)
+ probe.Send("ledger-observed",t.scope.Lease,0)
  } else {`
 		return
 	}

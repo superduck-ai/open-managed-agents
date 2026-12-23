@@ -399,11 +399,6 @@ func (d *DB) UpdateSession(ctx context.Context, next Session, event SessionEvent
 	return updated, stored, err
 }
 
-func (d *DB) SetSessionUsage(ctx context.Context, workspaceUUID, externalID string, usage json.RawMessage) error {
-	_, err := NewSessionMapper(d.mapperDB).SetUsage(ctx, workspaceUUID, externalID, agentJSONArg(usage))
-	return err
-}
-
 func (d *DB) PatchSessionMetadata(ctx context.Context, workspaceUUID string, externalID string, patch json.RawMessage) (Session, error) {
 	mapper := NewSessionMapper(d.mapperDB)
 	row, err := mapper.PatchMetadata(ctx, workspaceUUID, externalID, agentJSONArg(patch))
@@ -896,12 +891,16 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 			if autoCompleteHarnessHandoff {
 				changes.InputHandoffCompleted = true
 			}
-			if changes.HarnessActive && result.CheckHarnessDispatch {
-				scope := harnessTurnRef(session, "")
-				rows, listErr := NewHarnessTurnMapper(executor).ListDispatchableForSession(ctx, scope)
-				changes.DispatchableHarnessTurns, txErr = decodeHarnessSessionTurns(scope, rows, listErr)
-				if txErr != nil {
-					return txErr
+			if changes.HarnessActive {
+				if result.CheckHarnessDispatch {
+					scope := harnessTurnRef(session, "")
+					rows, listErr := NewHarnessTurnMapper(executor).ListDispatchableForSession(ctx, scope)
+					changes.DispatchableHarnessTurns, txErr = decodeHarnessSessionTurns(scope, rows, listErr)
+					if txErr != nil {
+						return txErr
+					}
+				} else if len(result.DispatchableHarnessTurns) > 0 {
+					changes.DispatchableHarnessTurns = result.DispatchableHarnessTurns
 				}
 			}
 		}
@@ -911,8 +910,10 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 				return mapNoRows(txErr)
 			}
 		}
-		if txErr := enqueueFirstSessionTitle(ctx, executor, session, result.Events, enqueueTitle); txErr != nil {
-			return txErr
+		if !result.SkipTitleEnqueue {
+			if txErr := enqueueFirstSessionTitle(ctx, executor, session, result.Events, enqueueTitle); txErr != nil {
+				return txErr
+			}
 		}
 		if request != nil {
 			return saveSessionInputRequest(ctx, executor, session, *request, changes)

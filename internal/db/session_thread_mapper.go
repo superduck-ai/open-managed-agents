@@ -46,6 +46,36 @@ type sessionThreadNameRow struct {
 	Name       string `db:"name"`
 }
 
+type sessionEventStateRow struct {
+	UUID                   string `db:"uuid"`
+	ExternalID             string `db:"external_id"`
+	Status                 string `db:"status"`
+	AgentSnapshot          []byte `db:"agent_snapshot"`
+	WorkerExternalID       string `db:"worker_external_id"`
+	WorkerRecordStatus     string `db:"worker_record_status"`
+	WorkerTurnStarted      bool   `db:"worker_turn_started"`
+	WorkerStatus           string `db:"worker_status"`
+	WorkerExternalMetadata []byte `db:"worker_external_metadata"`
+}
+
+func (r sessionEventStateRow) primary(session Session) SessionThread {
+	return SessionThread{
+		UUID: r.UUID, ExternalID: r.ExternalID, Status: r.Status, AgentSnapshot: r.AgentSnapshot,
+		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID,
+		SessionUUID: session.UUID, SessionExternalID: session.ExternalID,
+	}
+}
+
+func (r sessionEventStateRow) worker() codeSessionInputStateRow {
+	return codeSessionInputStateRow{
+		ExternalID:             r.WorkerExternalID,
+		Status:                 r.WorkerRecordStatus,
+		WorkerTurnStarted:      r.WorkerTurnStarted,
+		WorkerStatus:           r.WorkerStatus,
+		WorkerExternalMetadata: r.WorkerExternalMetadata,
+	}
+}
+
 type sessionThreadWriteParams struct {
 	UUID                   string
 	ExternalID             string
@@ -78,8 +108,10 @@ type SessionThreadMapper interface {
 	Insert(ctx context.Context, params sessionThreadWriteParams) (sessionThreadRow, error)
 	InsertIfAbsent(ctx context.Context, params sessionThreadWriteParams) (sessionThreadRow, bool, error)
 	FindEventPrimary(ctx context.Context, workspaceUUID, sessionUUID string) (sessionEventThreadRow, error)
+	LockEventPrimaryAndInputState(ctx context.Context, workspaceUUID, sessionUUID string) (sessionEventStateRow, error)
 	FindEventThread(ctx context.Context, workspaceUUID, sessionUUID, threadExternalID string) (sessionEventThreadRow, error)
 	HasActiveThread(ctx context.Context, workspaceUUID, sessionUUID string) (bool, error)
+	HasOtherActiveThread(ctx context.Context, workspaceUUID, sessionUUID, excludeThreadUUID string) (bool, error)
 	FindPrimary(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionThreadRow, error)
 	FindPrimaryIdentity(ctx context.Context, workspaceUUID, sessionExternalID string) (primaryThreadIdentity, bool, error)
 	FindByUUID(ctx context.Context, orgUUID, workspaceUUID, sessionUUID, threadUUID string) (sessionThreadRow, error)
@@ -87,6 +119,7 @@ type SessionThreadMapper interface {
 	ListPage(ctx context.Context, params sessionThreadPageMapperParams) ([]sessionThreadRow, error)
 	List(ctx context.Context, workspaceUUID, sessionExternalID string) ([]sessionThreadRow, error)
 	SetStatus(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID, status string) (int64, error)
+	SettleIdleState(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string, usage []byte) error
 	Archive(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (sessionThreadRow, error)
 	SoftDeleteBySession(ctx context.Context, workspaceUUID, sessionExternalID string) (int64, error)
 }

@@ -7,6 +7,26 @@ import (
 
 //go:generate go tool sqlmapgen -dir $PWD -mapper SandboxToolCallMapper -sql ./sandbox_tool_call_mapper.xml -out ./sandbox_tool_call_mapper.sqlmap.gen.go -dialect postgres
 
+type sandboxInterruptCall struct {
+	UUID       string
+	ExternalID string
+}
+
+type sandboxInterruptRow struct {
+	UUID            string  `db:"uuid"`
+	CodeSessionUUID string  `db:"code_session_uuid"`
+	SandboxUUID     *string `db:"sandbox_uuid"`
+	Attempt         int     `db:"attempt"`
+	State           string  `db:"state"`
+	Reason          *string `db:"cancel_reason"`
+}
+
+type sandboxStopRow struct {
+	UUID    string `db:"uuid"`
+	Attempt int    `db:"attempt"`
+	Reason  string `db:"cancel_reason"`
+}
+
 type sandboxToolCallRow struct {
 	UUID               string     `db:"uuid"`
 	OrganizationUUID   string     `db:"organization_uuid"`
@@ -48,8 +68,11 @@ type SandboxToolCallMapper interface {
 	MarkReady(ctx context.Context, scope SandboxToolCallScope) (int64, error)
 	SandboxState(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	IsReady(ctx context.Context, organizationUUID, workspaceUUID, sandboxUUID string) (bool, error)
+	InterruptWorkerCall(ctx context.Context, scope SandboxToolCallScope, sessionUUID string, graceSeconds int64) (sandboxInterruptRow, bool, error)
+	InterruptLinkedCalls(ctx context.Context, ref HarnessTurnRef, calls []sandboxInterruptCall, graceSeconds int64) ([]sandboxInterruptRow, error)
 	LockWorker(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	LockHarnessSession(ctx context.Context, scope SandboxToolCallScope, sessionUUID string) (string, bool, error)
+	InspectActive(ctx context.Context, scope SandboxToolCallScope, callUUID string, attempt int) (sandboxToolCallRow, bool, error)
 	LockSandbox(ctx context.Context, scope SandboxToolCallScope) (string, bool, error)
 	Find(ctx context.Context, scope SandboxToolCallScope) (sandboxToolCallRow, bool, error)
 	FindByUUID(ctx context.Context, organizationUUID, workspaceUUID, callUUID string) (sandboxToolCallRow, bool, error)
@@ -57,6 +80,7 @@ type SandboxToolCallMapper interface {
 	Insert(ctx context.Context, row sandboxToolCallRow) error
 	Update(ctx context.Context, row sandboxToolCallRow) error
 	Now(ctx context.Context) (time.Time, error)
+	Stops(ctx context.Context, scope SandboxToolCallScope, codeSessionUUID string, watches []SandboxCallAttempt) ([]sandboxStopRow, error)
 	Claim(ctx context.Context, scope SandboxToolCallScope, codeSessionUUID string, now time.Time, limit int) ([]sandboxToolCallRow, error)
 	ClaimDue(ctx context.Context, now, leaseCutoff time.Time, limit int) ([]sandboxToolCallRow, error)
 	ClaimDueFinalizations(ctx context.Context, now time.Time, limit int) ([]sandboxToolCallRow, error)

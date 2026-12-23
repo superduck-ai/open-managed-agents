@@ -585,6 +585,18 @@ func appendOutcomeEvaluation(raw json.RawMessage, outcomeID string, maxIteration
 // true for freshness, list routes pass false to avoid a per-row aggregation
 // over session_events (the stored usage projection is kept fresh by budget
 // enforcement after every persisted batch).
+func (h *Handler) responseFromCreatedSession(r *http.Request, session db.Session, noResources bool) (sessionResponse, error) {
+	var resources []db.SessionResource
+	if !noResources {
+		loaded, err := h.db.ListSessionResources(r.Context(), session.WorkspaceUUID, session.ExternalID)
+		if err != nil {
+			return sessionResponse{}, err
+		}
+		resources = loaded
+	}
+	return buildSessionResponse(session, resources, sessionUsageJSON(db.SessionUsageTotals{}, session.Budget)), nil
+}
+
 func (h *Handler) responseFromSession(r *http.Request, session db.Session, refreshUsage bool) (sessionResponse, error) {
 	resources, err := h.db.ListSessionResources(r.Context(), session.WorkspaceUUID, session.ExternalID)
 	if err != nil {
@@ -598,6 +610,10 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 		}
 		usage = sessionUsageJSON(totals, session.Budget)
 	}
+	return buildSessionResponse(session, resources, usage), nil
+}
+
+func buildSessionResponse(session db.Session, resources []db.SessionResource, usage json.RawMessage) sessionResponse {
 	return sessionResponse{
 		ID:                 session.ExternalID,
 		Agent:              httpapi.RawOr(session.AgentSnapshot, `{}`),
@@ -617,7 +633,7 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 		UpdatedAt:          httpapi.FormatTime(session.UpdatedAt),
 		Usage:              usage,
 		VaultIDs:           append([]string{}, session.VaultIDs...),
-	}, nil
+	}
 }
 
 func responseFromThread(thread db.SessionThread) threadResponse {

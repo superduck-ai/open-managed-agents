@@ -126,11 +126,10 @@ func TestToolPrunePersistsRestoresAcrossWorkerRestartAndPreservesNewLargeToolRes
 
 	oldHugeText := "OLD_HEAD_" + strings.Repeat("A", 260_000) + "_OLD_TAIL"
 	step1History := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "read huge log"},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_old", Name: "Bash", Arguments: `{"command":"cat huge.log"}`}}},
-		cloudharness.ToolResult{CallID: "call_old", Text: oldHugeText},
-		cloudharness.AssistantMessage{Text: "seen"},
-		cloudharness.UserMessage{Text: "what failed?"},
+		cloudharness.UserMessage{Text: "read huge log"}, cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_old", Name: "Bash", Arguments: `{"command":"cat huge.log"}`})}),
+
+		cloudharness.ToolResult{CallID: "call_old", Text: oldHugeText}, cloudharness.TextAssistantMessage("seen"), cloudharness.UserMessage{Text: "what failed?"},
 	}
 	step1Seqs := []int64{1, 2, 3, 4, 5}
 
@@ -138,14 +137,18 @@ func TestToolPrunePersistsRestoresAcrossWorkerRestartAndPreservesNewLargeToolRes
 	starter1 := &recordingCompactionStarter{recordingTurnStarter: starter1Base}
 	worker1.turnStarter = starter1
 
-	step1Ctx := withStepScope(t.Context(), stepScope{
+	step1, err := worker1.newStepExecution(t.Context(), stepParams{
 		claim:          claim,
 		model:          cfg,
 		offloadStore:   stateStore,
 		toolPruneStore: stateStore,
 		loadedSeqs:     step1Seqs,
 	})
-	_, committed, err := worker1.runModelStep(step1Ctx, modelStepRequest{
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, committed, err := worker1.runModelStep(t.Context(), modelStepRequest{
+		step:    step1,
 		claim:   claim,
 		config:  cfg,
 		history: step1History,
@@ -167,7 +170,7 @@ func TestToolPrunePersistsRestoresAcrossWorkerRestartAndPreservesNewLargeToolRes
 	if len(compEvents) != 1 || compEvents[0].compactionID != "prune:sess-prune-persist:3" || compEvents[0].preCompactionTokens <= 0 {
 		t.Fatalf("step 1 compacted events = %+v", compEvents)
 	}
-	stateStore.setAnchor(threadID, worker1.currentTokenAnchor(threadID))
+	stateStore.setAnchor(threadID, step1.currentTokenAnchor(threadID))
 
 	worker2, starter2Base := newDirectTestWorker(server.URL)
 	starter2 := &recordingCompactionStarter{recordingTurnStarter: starter2Base}
@@ -176,12 +179,16 @@ func TestToolPrunePersistsRestoresAcrossWorkerRestartAndPreservesNewLargeToolRes
 	newLargeText := "NEW_HEAD_" + strings.Repeat("B", 12_000) + "_NEW_MIDDLE_MARKER_" + strings.Repeat("C", 4_000) + "_NEW_TAIL"
 	rawStep2Entries := []cloudharness.SequencedEntry{
 		{Seq: 1, Kind: cloudharness.EntryKindMessage, Message: cloudharness.UserMessage{Text: "read huge log"}},
-		{Seq: 2, Kind: cloudharness.EntryKindMessage, Message: cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_old", Name: "Bash", Arguments: `{"command":"cat huge.log"}`}}}},
+		{Seq: 2, Kind: cloudharness.EntryKindMessage, Message: cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_old", Name: "Bash", Arguments: `{"command":"cat huge.log"}`})}),
+		},
 		{Seq: 3, Kind: cloudharness.EntryKindMessage, Message: cloudharness.ToolResult{CallID: "call_old", Text: oldHugeText}},
 		{Seq: 4, Kind: cloudharness.EntryKindToolPrune, ToolPrune: &cloudharness.ToolPrunePayload{Targets: persisted}},
-		{Seq: 5, Kind: cloudharness.EntryKindMessage, Message: cloudharness.AssistantMessage{Text: "seen"}},
+		{Seq: 5, Kind: cloudharness.EntryKindMessage, Message: cloudharness.TextAssistantMessage("seen")},
 		{Seq: 6, Kind: cloudharness.EntryKindMessage, Message: cloudharness.UserMessage{Text: "what failed?"}},
-		{Seq: 7, Kind: cloudharness.EntryKindMessage, Message: cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_new", Name: "Bash", Arguments: `{"command":"cat detail.log"}`}}}},
+		{Seq: 7, Kind: cloudharness.EntryKindMessage, Message: cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_new", Name: "Bash", Arguments: `{"command":"cat detail.log"}`})}),
+		},
 		{Seq: 8, Kind: cloudharness.EntryKindMessage, Message: cloudharness.ToolResult{CallID: "call_new", Text: newLargeText}},
 	}
 	foldedStep2, err := cloudharness.FoldSurface(rawStep2Entries)
@@ -190,16 +197,19 @@ func TestToolPrunePersistsRestoresAcrossWorkerRestartAndPreservesNewLargeToolRes
 	}
 	step2History := foldedStep2.Messages
 	step2Seqs := foldedStep2.EntrySeqs
-	worker2.hydrateStepState(t.Context(), stateStore, threadID)
-
-	step2Ctx := withStepScope(t.Context(), stepScope{
+	step2, err := worker2.newStepExecution(t.Context(), stepParams{
 		claim:          claim,
 		model:          cfg,
 		offloadStore:   stateStore,
 		toolPruneStore: stateStore,
 		loadedSeqs:     step2Seqs,
+		stepStateStore: stateStore,
 	})
-	_, committed, err = worker2.runModelStep(step2Ctx, modelStepRequest{
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, committed, err = worker2.runModelStep(t.Context(), modelStepRequest{
+		step:    step2,
 		claim:   claim,
 		config:  cfg,
 		history: step2History,
@@ -268,27 +278,29 @@ func TestToolPruneAndSummaryCoalesceNotificationAndRetainTailPrunes(t *testing.T
 	}
 
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: strings.Repeat("history block one ", 7000)},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_early", Name: "Bash", Arguments: "{}"}}},
-		cloudharness.ToolResult{CallID: "call_early", Text: strings.Repeat("E", 20_000)},
-		cloudharness.AssistantMessage{Text: strings.Repeat("analysis block ", 7000)},
-		cloudharness.UserMessage{Text: strings.Repeat("history block two ", 7000)},
-		cloudharness.AssistantMessage{Text: strings.Repeat("analysis two ", 7000)},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_tail", Name: "Bash", Arguments: "{}"}}},
+		cloudharness.UserMessage{Text: strings.Repeat("history block one ", 7000)}, cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_early", Name: "Bash", Arguments: "{}"})}),
+
+		cloudharness.ToolResult{CallID: "call_early", Text: strings.Repeat("E", 20_000)}, cloudharness.TextAssistantMessage(strings.Repeat("analysis block ", 7000)), cloudharness.UserMessage{Text: strings.Repeat("history block two ", 7000)}, cloudharness.TextAssistantMessage(strings.Repeat("analysis two ", 7000)), cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_tail", Name: "Bash", Arguments: "{}"})}),
+
 		cloudharness.ToolResult{CallID: "call_tail", Text: strings.Repeat("T", 20_000)},
 		cloudharness.UserMessage{Text: "final question"},
 	}
 	loadedSeqs := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}
 
-	stepCtx := withStepScope(t.Context(), stepScope{
-		claim: claim,
-		model: cfg,
-
+	step, err := worker.newStepExecution(t.Context(), stepParams{
+		claim:          claim,
+		model:          cfg,
 		offloadStore:   stateStore,
 		toolPruneStore: stateStore,
 		loadedSeqs:     loadedSeqs,
 	})
-	_, committed, err := worker.runModelStep(stepCtx, modelStepRequest{
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+		step:    step,
 		claim:   claim,
 		config:  cfg,
 		history: history,

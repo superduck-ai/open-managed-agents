@@ -42,32 +42,14 @@ func (s *Service) sealStep(ctx context.Context, sessionUUID, threadUUID string) 
 		return false, err
 	}
 	if hasPending {
-		if s.policy.DryRun {
-			s.logger.InfoContext(ctx, "harness transcript pending segment skipped in dry run",
-				"session_uuid", pending.SessionUUID,
-				"thread_uuid", pending.ThreadUUID,
-				"segment_uuid", pending.UUID,
-				"from_seq", pending.FromSeq,
-				"to_seq", pending.ToSeq)
-			return false, nil
-		}
 		return s.resumePending(ctx, pending)
 	}
 	if thread.TailSeq <= thread.SealedThroughSeq {
 		return false, nil
 	}
-	toSeq, estimatedBytes, ready, err := s.planNextSegment(ctx, thread)
+	toSeq, _, ready, err := s.planNextSegment(ctx, thread)
 	if err != nil || !ready {
 		return false, err
-	}
-	if s.policy.DryRun {
-		s.logger.InfoContext(ctx, "harness transcript segment dry run",
-			"session_uuid", thread.SessionUUID,
-			"thread_uuid", thread.ThreadUUID,
-			"from_seq", thread.SealedThroughSeq+1,
-			"to_seq", toSeq,
-			"estimated_bytes", estimatedBytes)
-		return false, nil
 	}
 	entries, err := s.loadExactRange(ctx, thread.SessionUUID, thread.ThreadUUID, thread.SealedThroughSeq+1, toSeq)
 	if err != nil {

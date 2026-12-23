@@ -158,12 +158,15 @@ func TestToolResultPrunerTransformsContentSafely(t *testing.T) {
 func TestToolResultPrunerPreservesOffloadedImageAndConvergesInOnePass(t *testing.T) {
 	p := smallPruner(t)
 
-	original := []harness.Message{
-		harness.AssistantMessage{Calls: []harness.ToolCall{
-			{ID: "a", Name: "bash", Arguments: "{}"},
-			{ID: "b", Name: "bash", Arguments: "{}"},
-			{ID: "c", Name: "bash", Arguments: "{}"},
-		}},
+	original := []harness.Message{harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ToolCallAssistantBlock(harness.ToolCall{ID: "a", Name: "bash",
+			Arguments: "{}"}),
+		harness.ToolCallAssistantBlock(harness.ToolCall{ID: "b", Name: "bash",
+			Arguments: "{}",
+		}),
+		harness.ToolCallAssistantBlock(harness.ToolCall{ID: "c", Name: "bash", Arguments: "{}"})}),
+
 		harness.ToolResult{
 			CallID: "a",
 			Text:   strings.Repeat("A", 100),

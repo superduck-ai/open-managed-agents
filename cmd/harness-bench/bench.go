@@ -39,7 +39,7 @@ type bench struct {
 
 func (s *stack) applySuite(suite *suite) {
 	s.stormSlots = suite.Profile == stormProfile
-	s.stormLoad = suite.Profile == stormLoadProfile || suite.Profile == localityProfile
+	s.stormLoad = suite.Profile == stormLoadProfile || suite.Profile == localityProfile || suite.Profile == perfMatrixProfile
 	s.stormPressureMode = suite.StormPressure
 	s.accepted = suite.Profile == acceptedProfile
 	s.withPeer = suite.Profile == sseProfile || suite.Profile == apiFailoverProfile
@@ -60,7 +60,7 @@ func (s *stack) applySuite(suite *suite) {
 	s.oomMode = suite.Profile == oomProfile
 	s.releaseMode = suite.Profile == "release"
 	s.prebuiltDir = suite.PrebuiltDir
-	if suite.Profile == "infra" || suite.Profile == "infra-load" || suite.Profile == netChaosProfile || suite.Profile == chaosLoadProfile || redisFault(suite.Strategy) || suite.Strategy == stickyStall || wireExperiment(suite.Strategy) {
+	if suite.Profile == "infra" || suite.Profile == "infra-load" || suite.Profile == netChaosProfile || suite.Profile == chaosLoadProfile || redisFault(suite.Strategy) || suite.Strategy == stickyStall || wireExperiment(suite.Strategy) || (suite.Profile == perfMatrixProfile && (suite.Strategy == perfPGRTT2MS || suite.Strategy == perfPGRTT5MS)) {
 		s.services = map[string]*partitionLink{}
 	}
 	if suite.Profile == "partition" {
@@ -157,7 +157,7 @@ func execute(ctx context.Context, s *stack, suite *suite) error {
 	if suite.Traffic != nil {
 		err = errors.Join(err, suite.Traffic.readScans(dir))
 	}
-	if err == nil && suite.MCPPreflight {
+	if err == nil && suite.MCPPreflight && suite.Profile != perfMatrixProfile {
 		err = auditEffects(dir, suite.Tasks)
 	}
 	sim.log.mu.Lock()
@@ -231,6 +231,9 @@ func (b *bench) record(ctx context.Context, dir string, s *suite) error {
 }
 
 func (b *bench) runCases(ctx context.Context, s *suite) error {
+	if s.Profile == perfMatrixProfile {
+		return b.runPerfMatrix(ctx, s)
+	}
 	if s.Profile == localityProfile {
 		return b.runLocality(ctx, s)
 	}

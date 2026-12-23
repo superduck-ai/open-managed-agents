@@ -1,7 +1,6 @@
 package tokenmeter
 
 import (
-	"container/list"
 	"context"
 	"sync"
 
@@ -10,7 +9,6 @@ import (
 
 const (
 	ExtensionName            = "token-meter"
-	DefaultMaxAnchors        = 4096
 	defaultPostModelPriority = 10
 )
 
@@ -65,26 +63,19 @@ type RecordAnchorInput struct {
 type Options struct {
 	Name              string
 	PostModelPriority int
-	MaxAnchors        int
 	ResolvePricing    RoutePricingResolver
 	OnAnchor          func(ctx context.Context, threadID harness.ThreadID, anchor Anchor)
-}
-
-type anchorEntry struct {
-	threadID harness.ThreadID
-	anchor   Anchor
 }
 
 type Meter struct {
 	name              string
 	postModelPriority int
-	maxAnchors        int
 	resolvePricing    RoutePricingResolver
 	onAnchor          func(ctx context.Context, threadID harness.ThreadID, anchor Anchor)
 
-	mu         sync.Mutex
-	anchors    map[harness.ThreadID]*list.Element
-	anchorList *list.List
+	mu             sync.Mutex
+	anchorThreadID harness.ThreadID
+	anchor         *Anchor
 }
 
 func New(opts Options) *Meter {
@@ -96,18 +87,11 @@ func New(opts Options) *Meter {
 	if priority == 0 {
 		priority = defaultPostModelPriority
 	}
-	maxAnchors := opts.MaxAnchors
-	if maxAnchors <= 0 {
-		maxAnchors = DefaultMaxAnchors
-	}
 	return &Meter{
 		name:              name,
 		postModelPriority: priority,
-		maxAnchors:        maxAnchors,
 		resolvePricing:    opts.ResolvePricing,
 		onAnchor:          opts.OnAnchor,
-		anchors:           make(map[harness.ThreadID]*list.Element),
-		anchorList:        list.New(),
 	}
 }
 
@@ -131,10 +115,10 @@ func (m *Meter) HydrateAnchor(threadID harness.ThreadID, anchor *Anchor) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if anchor == nil || anchor.EnvelopeDigest == "" {
-		m.deleteAnchorLocked(threadID)
+		m.clearAnchorLocked(threadID)
 		return
 	}
-	m.putAnchorLocked(threadID, cloneAnchor(*anchor))
+	m.setAnchorLocked(threadID, cloneAnchor(*anchor))
 }
 
 func (m *Meter) ResetThread(threadID harness.ThreadID) {
@@ -142,7 +126,7 @@ func (m *Meter) ResetThread(threadID harness.ThreadID) {
 		return
 	}
 	m.mu.Lock()
-	m.deleteAnchorLocked(threadID)
+	m.clearAnchorLocked(threadID)
 	m.mu.Unlock()
 }
 
@@ -232,7 +216,7 @@ func (m *Meter) RecordAnchor(ctx context.Context, threadID harness.ThreadID, inp
 	}
 	if m != nil && threadID != "" {
 		m.mu.Lock()
-		m.putAnchorLocked(threadID, cloneAnchor(anchor))
+		m.setAnchorLocked(threadID, cloneAnchor(anchor))
 		m.mu.Unlock()
 		if m.onAnchor != nil {
 			m.onAnchor(ctx, threadID, cloneAnchor(anchor))
@@ -294,43 +278,25 @@ func (m *Meter) resolveAnchor(req MeasureRequest) *Anchor {
 	return &cloned
 }
 
-func (m *Meter) putAnchorLocked(threadID harness.ThreadID, anchor Anchor) {
-	if elem, ok := m.anchors[threadID]; ok {
-		elem.Value.(*anchorEntry).anchor = anchor
-		m.anchorList.MoveToFront(elem)
-		return
-	}
-	elem := m.anchorList.PushFront(&anchorEntry{
-		threadID: threadID,
-		anchor:   anchor,
-	})
-	m.anchors[threadID] = elem
-	for m.anchorList.Len() > m.maxAnchors {
-		oldest := m.anchorList.Back()
-		if oldest == nil {
-			break
-		}
-		m.anchorList.Remove(oldest)
-		delete(m.anchors, oldest.Value.(*anchorEntry).threadID)
-	}
+func (m *Meter) setAnchorLocked(threadID harness.ThreadID, anchor Anchor) {
+	copied := cloneAnchor(anchor)
+	m.anchorThreadID = threadID
+	m.anchor = &copied
 }
 
 func (m *Meter) getAnchorLocked(threadID harness.ThreadID) (Anchor, bool) {
-	elem, ok := m.anchors[threadID]
-	if !ok {
+	if m.anchor == nil || m.anchorThreadID != threadID {
 		return Anchor{}, false
 	}
-	m.anchorList.MoveToFront(elem)
-	return elem.Value.(*anchorEntry).anchor, true
+	return cloneAnchor(*m.anchor), true
 }
 
-func (m *Meter) deleteAnchorLocked(threadID harness.ThreadID) {
-	elem, ok := m.anchors[threadID]
-	if !ok {
+func (m *Meter) clearAnchorLocked(threadID harness.ThreadID) {
+	if m.anchorThreadID != threadID {
 		return
 	}
-	m.anchorList.Remove(elem)
-	delete(m.anchors, threadID)
+	m.anchorThreadID = ""
+	m.anchor = nil
 }
 
 func cloneAnchor(anchor Anchor) Anchor {

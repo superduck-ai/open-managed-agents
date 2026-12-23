@@ -391,13 +391,11 @@ type TranscriptArchiveConfig struct {
 
 type HarnessTranscriptConfig struct {
 	Enabled               bool          `yaml:"enabled"`
-	DryRun                bool          `yaml:"dry_run"`
 	TargetSegmentEntries  int           `yaml:"target_segment_entries"`
 	TargetSegmentRawBytes int           `yaml:"target_segment_raw_bytes"`
 	IdleSealAfter         time.Duration `yaml:"idle_seal_after"`
 	OwnerTTL              time.Duration `yaml:"owner_ttl"`
 	MaxSegmentsPerJob     int           `yaml:"max_segments_per_job"`
-	PruneEnabled          bool          `yaml:"prune_enabled"`
 	PruneMinAge           time.Duration `yaml:"prune_min_age"`
 	PruneBatchRows        int           `yaml:"prune_batch_rows"`
 	PruneMaxRowsPerJob    int           `yaml:"prune_max_rows_per_job"`

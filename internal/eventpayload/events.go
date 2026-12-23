@@ -12,6 +12,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/storage"
 )
 
 func (s *Store) PreparePublic(ctx context.Context, organizationUUID, workspaceUUID string, events []db.SessionEvent) ([]db.SessionEvent, error) {
@@ -87,7 +88,7 @@ func (s *Store) RestorePublic(ctx context.Context, event db.SessionEvent) (db.Se
 
 func (s *Store) RestoreHarnessTurn(ctx context.Context, turn db.HarnessTurn) (db.HarnessTurnMessage, error) {
 	message := turn.Message
-	if message.PayloadBlobUUID == nil && len(message.LegacyEvent) == 0 {
+	if !message.NeedsRestore() {
 		return message, nil
 	}
 	payload, err := s.restore(ctx, turn.Ref.WorkspaceUUID, message.LegacyEvent, message.PayloadBlobUUID)
@@ -279,7 +280,7 @@ func (s *Store) appendPublicForSession(ctx context.Context, session db.Session, 
 func (s *Store) skipPersistedLargeEvents(ctx context.Context, workspaceUUID, sessionID string, events []db.SessionEvent) ([]db.SessionEvent, error) {
 	missing := make([]db.SessionEvent, 0, len(events))
 	for _, event := range events {
-		if !needsBlobStorage(event.Payload) {
+		if !storage.NeedsBlobStorage(event.Payload) {
 			missing = append(missing, event)
 			continue
 		}
@@ -371,7 +372,7 @@ func (s *Store) skipPersistedInternalEvents(ctx context.Context, workspaceUUID s
 				continue
 			}
 			seen[event.IdempotencyKey] = true
-			if needsBlobStorage(event.Payload) {
+			if storage.NeedsBlobStorage(event.Payload) {
 				exists, err := s.database.HasCodeSessionInternalEvent(ctx, workspaceUUID, event.IdempotencyKey)
 				if err != nil {
 					return nil, err

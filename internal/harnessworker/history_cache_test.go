@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence/jsonl"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
@@ -162,7 +163,7 @@ func TestConversationCacheColdExactDeltaAndPartialCompaction(t *testing.T) {
 	sessionUUID := uuid.NewString()
 	threadID := cloudharness.ThreadID(sessionUUID)
 	store.appendText("m1", cloudharness.UserMessage{Text: "hello"})
-	store.appendText("m2", cloudharness.AssistantMessage{Text: "world"})
+	store.appendText("m2", cloudharness.TextAssistantMessage("world"))
 
 	first, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark())
 	if err != nil || len(first.Messages) != 2 || !reflect.DeepEqual(first.MessageSeqs, []int64{1, 2}) {
@@ -233,7 +234,7 @@ func TestConversationCacheHandlesCorruptL2AndSyncCommitted(t *testing.T) {
 	if _, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark()); err != nil {
 		t.Fatal(err)
 	}
-	store.appendText("m2", cloudharness.AssistantMessage{Text: "second"})
+	store.appendText("m2", cloudharness.TextAssistantMessage("second"))
 	cache.SyncCommitted(ctx, store, sessionUUID, threadID, 1)
 
 	store.resetCounters()
@@ -249,5 +250,34 @@ func TestConversationCacheHandlesCorruptL2AndSyncCommitted(t *testing.T) {
 	rebuilt, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark())
 	if err != nil || len(rebuilt.Messages) != 2 {
 		t.Fatalf("corrupt L2 fallback = (len=%d, err=%v)", len(rebuilt.Messages), err)
+	}
+}
+
+func TestConversationCacheCheckpointIdentityAfterRestart(t *testing.T) {
+	store := &fakeHistoryStore{}
+	store.appendText("one", cloudharness.UserMessage{Text: "original"})
+	store.appendText("two", cloudharness.TextAssistantMessage("retained"))
+	want := compaction.CheckpointMessage("private", "cmp", "")
+	store.appendCheckpoint(1, want.Text)
+	cp := &store.entries[2]
+	cp.Entry.Checkpoint.CompactionID = "cmp"
+	data, err := json.Marshal(cp.Entry.Checkpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.RawData = string(data)
+	opts := HistoryCacheOptions{MemoryMaxBytes: 1 << 20, DiskDir: t.TempDir(), DiskMaxBytes: 4 << 20}
+	session := uuid.NewString()
+	thread := cloudharness.ThreadID(session)
+	cache := NewConversationCache(opts)
+	for _, mode := range []string{"cold", "memory", "restart"} {
+		if mode == "restart" {
+			cache = NewConversationCache(opts)
+		}
+		store.resetCounters()
+		got, err := cache.Load(t.Context(), store, session, thread, store.watermark())
+		if err != nil || !reflect.DeepEqual(got.Messages, []cloudharness.Message{want, store.entries[1].Entry.Message}) || !reflect.DeepEqual(got.MessageSeqs, []int64{1, 2}) || got.CheckpointSeq != 3 || got.TailSeq != 3 || got.CompactedThroughSeq != 1 || (mode != "cold" && store.rangeCalls != 0) {
+			t.Fatalf("%s history=%+v loads=%d err=%v", mode, got, store.rangeCalls, err)
+		}
 	}
 }

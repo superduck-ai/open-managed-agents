@@ -45,7 +45,7 @@ func testStaleWrites(store *db.DB, claim db.HarnessTurnClaim) {
 		Send("error-"+action, lease, 0)
 	}
 	result("renew", store.RenewHarnessTurn(ctx, lease, time.Now().Add(30*time.Second)))
-	completion := db.HarnessModelCompletion{Message: cloudharness.AssistantMessage{Text: "stale-writer"}}
+	completion := db.HarnessModelCompletion{Message: cloudharness.TextAssistantMessage("stale-writer")}
 	_, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, db.HarnessModelEnd, nil, &completion)
 	result("commit", err)
 	result("release", store.ReleaseHarnessTurn(ctx, lease))

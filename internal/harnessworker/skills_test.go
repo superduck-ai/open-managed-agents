@@ -66,10 +66,6 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 		},
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
-	pipeline, err := worker.stepPipeline()
-	if err != nil {
-		t.Fatal(err)
-	}
 	claim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-1"}},
 		CodeSession: db.CodeSession{ExternalID: "cse_1"},
@@ -82,18 +78,20 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 		summaryUpTo *int64,
 		inputs []cloudharness.StepInput,
 	) ([]cloudharness.InjectedMessage, error) {
-		scopeCtx := withStepScope(t.Context(), stepScope{
-			session:     session,
-			claim:       c,
-			token:       "tok",
-			model:       modelConfig{id: "test", prompt: "Base."},
-			summaryUpTo: summaryUpTo,
+		step, err := worker.newStepExecution(t.Context(), stepParams{
+			session:        session,
+			claim:          c,
+			model:          modelConfig{id: "test", prompt: "Base."},
+			priorCompacted: summaryUpTo != nil,
 		})
-		prompt, err := pipeline.AssemblePrompt(scopeCtx, cloudharness.PromptAssembleInput{ThreadID: "t", ModelID: "test"})
 		if err != nil {
 			return nil, err
 		}
-		decision, err := pipeline.RunPreStep(scopeCtx, cloudharness.PreStepRequest{
+		prompt, err := step.pipeline.AssemblePrompt(t.Context(), cloudharness.PromptAssembleInput{ThreadID: "t", ModelID: "test"})
+		if err != nil {
+			return nil, err
+		}
+		decision, err := step.pipeline.RunPreStep(t.Context(), cloudharness.PreStepRequest{
 			ThreadID: "t",
 			Inputs:   inputs,
 			History:  history,

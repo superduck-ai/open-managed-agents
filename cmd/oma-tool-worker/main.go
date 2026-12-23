@@ -15,11 +15,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
+	"github.com/redis/go-redis/v9"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/environments"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
 	"github.com/superduck-ai/open-managed-agents/internal/harnessworker"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
@@ -129,18 +131,20 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("bind tool worker queue: %w", err)
 	}
+	var redisClient *redis.Client
 	if cfg.Redis.URL != "" {
-		redisClient, redisErr := redisclient.Open(ctx, cfg.Redis.URL)
+		openedRedis, redisErr := redisclient.Open(ctx, cfg.Redis.URL)
 		if redisErr != nil {
 			logger.WarnContext(ctx, "open redis client for harness affinity failed; continuing without direct dispatch", "error", redisErr)
 		} else {
+			redisClient = openedRedis
 			defer redisClient.Close()
 			queue.WithAffinityStore(harnessworker.NewRedisAffinityStore(redisClient))
 		}
 	}
 	workerID := resolveToolWorkerID(flags.workerID, flags.instance)
 	workerUUID := uuid.NewString()
-	toolHandler, filestoreService, cleanup, err := buildSandboxToolRuntime(ctx, cfg, database, connection, queue, workerUUID, logger)
+	toolHandler, filestoreService, cleanup, err := buildSandboxToolRuntime(ctx, cfg, database, connection, redisClient, queue, workerUUID, logger)
 	if err != nil {
 		return err
 	}
@@ -183,6 +187,7 @@ func buildSandboxToolRuntime(
 	cfg config.Config,
 	database *db.DB,
 	connection *nats.Conn,
+	redisClient *redis.Client,
 	queue *harnessworker.Queue,
 	workerUUID string,
 	logger *slog.Logger,
@@ -270,6 +275,7 @@ func buildSandboxToolRuntime(
 		return llmproviders.LoadCatalog(ctx, database, org)
 	}, prices)
 	codeSessionService := codesessions.NewHarnessService(database, codeSessionLogger).
+		WithToolCallNotifications(connection).
 		WithBilling(calculator).
 		WithWorkerEventState(nil, objectStore).
 		WithSessionAttachments(filestoreService, cfg.Storage.MaxFileBytes).
@@ -289,6 +295,14 @@ func buildSandboxToolRuntime(
 		}).
 		WithHarnessSandboxProvisionHandler(sandboxProvisionWorker.Handle).
 		WithHarnessSandboxProvisionRetirer(environmentRunner.RetireProvisionSandbox)
+	if redisClient != nil {
+		codeSessionService.WithHarnessMaintenanceLeader(harnesslease.NewLeaderElector(redisClient, harnesslease.LeaderOptions{
+			OwnerID: workerUUID,
+			Logger:  logger.With("component", "harness_maintenance_leader"),
+		}))
+		codeSessionService.WithCodeSessionCache(codesessions.NewRedisCodeSessionCache(redisClient))
+		codeSessionService.WithSessionMetaCache(codesessions.NewRedisSessionMetaCache(redisClient))
+	}
 	webhookEnqueuer := webhooks.NewEnqueuer(database, webhookQueue, logger.With("component", "webhooks"))
 	sessions.NewHandler(
 		cfg,
@@ -300,8 +314,10 @@ func buildSandboxToolRuntime(
 		logger.With("component", "sessions"),
 	).WithSessionAttachments(filestoreService)
 	toolHandler := codesessions.NewHandler(cfg, codeSessionService, sandboxProvider, codeSessionLogger).
-		WithImageAttachments(objectStore).
-		WithToolCallNotifications(connection)
+		WithImageAttachments(objectStore)
+	if redisClient != nil {
+		toolHandler.WithSandboxToolHeartbeatCache(codesessions.NewRedisSandboxToolHeartbeatCache(redisClient))
+	}
 	sandboxProvisionWorker.SetHook(toolHandler)
 	return toolHandler, filestoreService, cleanup, nil
 }

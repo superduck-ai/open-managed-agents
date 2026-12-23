@@ -41,7 +41,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	response, err := h.responseFromSession(r, created, true)
+	response, err := h.responseFromCreatedSession(r, created, len(body.Resources) == 0)
 	if err != nil {
 		return internalError("Could not create session", fmt.Errorf("load session %q response: %w", created.ExternalID, err))
 	}

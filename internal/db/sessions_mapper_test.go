@@ -529,3 +529,93 @@ func TestSessionMapperLockForRecovery(t *testing.T) {
 		t.Fatalf("recovery lock SQL = %s", got)
 	}
 }
+
+func TestSessionMapperLockAndListQueriesAvoidActivityScans(t *testing.T) {
+	d := yourbatis.DialectPostgres
+	locks := []struct {
+		name string
+		sql  string
+	}{
+		{"LockByUUID", buildSessionMapperLockByUUID(d, "w", "s").SQL},
+		{"LockForRecovery", buildSessionMapperLockForRecovery(d, "w", "s").SQL},
+		{"LockSessionForEvents", buildSessionMapperLockSessionForEvents(d, "w", "ses").SQL},
+		{"LockForResourceMutation", buildSessionMapperLockForResourceMutation(d, "w", "ses").SQL},
+	}
+	for _, lock := range locks {
+		if !strings.Contains(lock.sql, "CAST(NULL AS jsonb) AS activity") {
+			t.Fatalf("%s missing null activity projection: %s", lock.name, lock.sql)
+		}
+		for _, forbidden := range []string{"oma_session_activity_projection", "oma_session_activity_metrics"} {
+			if strings.Contains(lock.sql, forbidden) {
+				t.Fatalf("%s unexpectedly contains %s: %s", lock.name, forbidden, lock.sql)
+			}
+		}
+	}
+	listSQL := buildSessionMapperListPage(d, sessionPageMapperParams{WorkspaceUUID: "w", FetchLimit: 20}).SQL
+	for _, forbidden := range []string{"range_agg", "session_events", "lead("} {
+		if strings.Contains(listSQL, forbidden) {
+			t.Fatalf("ListPage unexpectedly contains %s: %s", forbidden, listSQL)
+		}
+	}
+	for _, required := range []string{"s.activity_dirty", "oma_session_activity_from_threads"} {
+		if !strings.Contains(listSQL, required) {
+			t.Fatalf("ListPage missing %s: %s", required, listSQL)
+		}
+	}
+}
+
+func TestSessionEventBatchAndIdleSettlementMapperBindings(t *testing.T) {
+	now := time.Date(2026, time.August, 5, 12, 0, 0, 0, time.UTC)
+	batchBound := buildSessionEventMapperInsertBatchIfAbsent(yourbatis.DialectPostgres, sessionEventBatchWriteParams{
+		OrganizationUUID:  "org-uuid",
+		WorkspaceUUID:     "ws-uuid",
+		SessionUUID:       "ses-uuid",
+		SessionExternalID: "ses_1",
+		ThreadUUID:        "thr-uuid",
+		ThreadExternalID:  "sthr_1",
+		UUIDs:             []string{"ev-1", "ev-2"},
+		ExternalIDs:       []string{"sevt_1", "sevt_2"},
+		EventTypes:        []string{"agent.message", "span.model_request_end"},
+		Payloads:          []string{`{"type":"agent.message"}`, `{"type":"span.model_request_end"}`},
+		ToolUseIDs:        []*string{nil, nil},
+		ProcessedAts:      []*time.Time{&now, nil},
+		CreatedAts:        []time.Time{now, now},
+		AssignThreadSeqs:  []bool{true, false},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionEventMapperInsertBatchIfAbsentStatement,
+		bound:     batchBound,
+		wantID:    "SessionEventMapper.InsertBatchIfAbsent",
+		wantKind:  yourbatis.StatementSelect,
+		wantArgumentNames: []string{
+			"params.UUIDs", "params.ExternalIDs", "params.EventTypes", "params.Payloads", "params.ToolUseIDs",
+			"params.ProcessedAts", "params.CreatedAts", "params.AssignThreadSeqs",
+			"params.WorkspaceUUID", "params.WorkspaceUUID", "params.SessionExternalID", "params.ThreadExternalID",
+			"params.OrganizationUUID", "params.WorkspaceUUID", "params.SessionUUID",
+			"params.SessionExternalID", "params.ThreadUUID", "params.ThreadExternalID",
+		},
+		wantSensitiveArgumentNames: []string{"params.Payloads"},
+		wantSQLFragments:           []string{"FROM unnest(", "ON CONFLICT (workspace_uuid, external_id) DO NOTHING"},
+	})
+
+	otherActiveBound := buildSessionThreadMapperHasOtherActiveThread(yourbatis.DialectPostgres, "ws-uuid", "ses-uuid", "thr-uuid")
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:         sessionThreadMapperHasOtherActiveThreadStatement,
+		bound:             otherActiveBound,
+		wantID:            "SessionThreadMapper.HasOtherActiveThread",
+		wantKind:          yourbatis.StatementSelect,
+		wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "excludeThreadUUID"},
+		wantSQLFragments:  []string{"uuid <> $3", "status IN ('running', 'rescheduling')"},
+	})
+
+	settleBound := buildSessionThreadMapperSettleIdleState(yourbatis.DialectPostgres, "ws-uuid", "ses_1", "sthr_1", []byte(`{"input_tokens":1}`))
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement:                  sessionThreadMapperSettleIdleStateStatement,
+		bound:                      settleBound,
+		wantID:                     "SessionThreadMapper.SettleIdleState",
+		wantKind:                   yourbatis.StatementUpdate,
+		wantArgumentNames:          []string{"workspaceUUID", "sessionExternalID", "threadExternalID", "usage", "workspaceUUID", "sessionExternalID"},
+		wantSensitiveArgumentNames: []string{"usage"},
+		wantSQLFragments:           []string{"UPDATE session_threads", "UPDATE sessions"},
+	})
+}

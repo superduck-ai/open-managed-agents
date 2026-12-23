@@ -122,9 +122,6 @@ type AssistantBlock struct {
 }
 
 type AssistantMessage struct {
-	Text        string
-	Reasoning   []ReasoningBlock
-	Calls       []ToolCall
 	Blocks      []AssistantBlock
 	Interrupted bool
 }
@@ -158,6 +155,15 @@ func NewAssistantMessage(blocks []AssistantBlock) AssistantMessage {
 	}
 }
 
+func TextAssistantMessage(text string) AssistantMessage {
+	if text == "" {
+		return AssistantMessage{}
+	}
+	return AssistantMessage{
+		Blocks: []AssistantBlock{TextAssistantBlock(text)},
+	}
+}
+
 func NewInterruptedAssistantMessage(blocks []AssistantBlock) AssistantMessage {
 	return AssistantMessage{
 		Blocks:      cloneAssistantBlocks(blocks),
@@ -166,56 +172,30 @@ func NewInterruptedAssistantMessage(blocks []AssistantBlock) AssistantMessage {
 }
 
 func (m AssistantMessage) ContentBlocks() []AssistantBlock {
-	if len(m.Blocks) > 0 {
-		return cloneAssistantBlocks(m.Blocks)
-	}
-	total := len(m.Reasoning) + len(m.Calls)
-	if m.Text != "" {
-		total++
-	}
-	if total == 0 {
-		return nil
-	}
-	blocks := make([]AssistantBlock, 0, total)
-	for _, block := range m.Reasoning {
-		blocks = append(blocks, ReasoningAssistantBlock(block))
-	}
-	if m.Text != "" {
-		blocks = append(blocks, TextAssistantBlock(m.Text))
-	}
-	for _, call := range m.Calls {
-		blocks = append(blocks, ToolCallAssistantBlock(call))
-	}
-	return blocks
+	return cloneAssistantBlocks(m.Blocks)
 }
 
 func (m AssistantMessage) HasContent() bool {
-	if len(m.Blocks) > 0 {
-		for _, block := range m.Blocks {
-			switch block.Type {
-			case AssistantBlockTypeText:
-				if block.Text != "" {
-					return true
-				}
-			case AssistantBlockTypeReasoning:
-				if block.Reasoning != nil {
-					return true
-				}
-			case AssistantBlockTypeToolCall:
-				if block.Call != nil {
-					return true
-				}
+	for _, block := range m.Blocks {
+		switch block.Type {
+		case AssistantBlockTypeText:
+			if block.Text != "" {
+				return true
+			}
+		case AssistantBlockTypeReasoning:
+			if block.Reasoning != nil {
+				return true
+			}
+		case AssistantBlockTypeToolCall:
+			if block.Call != nil {
+				return true
 			}
 		}
-		return false
 	}
-	return m.Text != "" || len(m.Reasoning) > 0 || len(m.Calls) > 0
+	return false
 }
 
 func (m AssistantMessage) TextContent(separator string) string {
-	if len(m.Blocks) == 0 {
-		return m.Text
-	}
 	var parts []string
 	for _, block := range m.Blocks {
 		if block.Type == AssistantBlockTypeText && block.Text != "" {
@@ -226,9 +206,6 @@ func (m AssistantMessage) TextContent(separator string) string {
 }
 
 func (m AssistantMessage) ReasoningBlocks() []ReasoningBlock {
-	if len(m.Blocks) == 0 {
-		return cloneReasoningBlocks(m.Reasoning)
-	}
 	var out []ReasoningBlock
 	for _, block := range m.Blocks {
 		if block.Type == AssistantBlockTypeReasoning && block.Reasoning != nil {
@@ -239,9 +216,6 @@ func (m AssistantMessage) ReasoningBlocks() []ReasoningBlock {
 }
 
 func (m AssistantMessage) ToolCalls() []ToolCall {
-	if len(m.Blocks) == 0 {
-		return slices.Clone(m.Calls)
-	}
 	var out []ToolCall
 	for _, block := range m.Blocks {
 		if block.Type == AssistantBlockTypeToolCall && block.Call != nil {
@@ -253,11 +227,7 @@ func (m AssistantMessage) ToolCalls() []ToolCall {
 
 func (m AssistantMessage) WithoutToolCalls() AssistantMessage {
 	if len(m.Blocks) == 0 {
-		return AssistantMessage{
-			Text:        m.Text,
-			Reasoning:   cloneReasoningBlocks(m.Reasoning),
-			Interrupted: m.Interrupted,
-		}
+		return AssistantMessage{}
 	}
 	kept := make([]AssistantBlock, 0, len(m.Blocks))
 	for _, block := range m.Blocks {
@@ -295,17 +265,6 @@ func cloneAssistantBlock(block AssistantBlock) AssistantBlock {
 	if block.Call != nil {
 		copied := *block.Call
 		out.Call = &copied
-	}
-	return out
-}
-
-func cloneReasoningBlocks(blocks []ReasoningBlock) []ReasoningBlock {
-	if len(blocks) == 0 {
-		return nil
-	}
-	out := make([]ReasoningBlock, len(blocks))
-	for i, block := range blocks {
-		out[i] = cloneReasoningBlock(block)
 	}
 	return out
 }

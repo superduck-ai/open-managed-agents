@@ -16,6 +16,7 @@ import (
 )
 
 type Lease struct {
+	LedgerArm         *db.HarnessLLMAttempt   `json:"-"`
 	DirectDelivery    bool                    `json:"-"`
 	LedgerReplay      *db.HarnessLedgerReplay `json:"-"`
 	LedgerAttemptUUID string                  `json:"-"`

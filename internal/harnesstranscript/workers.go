@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	Queue               = "harness_transcript"
-	sweepID             = "harness_transcript_sweep"
-	sealJobTimeout      = 10 * time.Minute
-	sweepPageSize       = 100
-	sweepMaxPages       = 50
-	expiredPendingLimit = 500
+	Queue                = "harness_transcript"
+	sweepID              = "harness_transcript_sweep"
+	sealJobTimeout       = 10 * time.Minute
+	sweepPageSize        = 100
+	sweepMaxPages        = 50
+	sweepInsertBatchSize = 200
+	expiredPendingLimit  = 500
 )
 
 type sweepArgs struct{}
@@ -87,6 +88,20 @@ type sweepWorker struct {
 	service *Service
 }
 
+func insertManyBatched[T river.JobArgs](ctx context.Context, client *river.Client[*sql.Tx], targets []T, batchSize int) error {
+	for start := 0; start < len(targets); start += batchSize {
+		end := min(start+batchSize, len(targets))
+		params := make([]river.InsertManyParams, 0, end-start)
+		for _, target := range targets[start:end] {
+			params = append(params, river.InsertManyParams{Args: target})
+		}
+		if _, err := client.InsertMany(ctx, params); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) error {
 	s := w.service
 	if !s.policy.Enabled {
@@ -97,24 +112,14 @@ func (w *sweepWorker) Work(ctx context.Context, _ *river.Job[sweepArgs]) error {
 		return err
 	}
 	client := river.ClientFromContext[*sql.Tx](ctx)
-	for _, target := range targets {
-		if _, err := client.Insert(ctx, target, nil); err != nil {
-			return err
-		}
-	}
-	if !s.policy.PruneEnabled {
-		return nil
+	if err := insertManyBatched(ctx, client, targets, sweepInsertBatchSize); err != nil {
+		return err
 	}
 	pruneTargets, err := s.pruneTargets(ctx, uuid.NewString(), sweepPageSize, sweepMaxPages)
 	if err != nil {
 		return err
 	}
-	for _, target := range pruneTargets {
-		if _, err := client.Insert(ctx, target, nil); err != nil {
-			return err
-		}
-	}
-	return nil
+	return insertManyBatched(ctx, client, pruneTargets, sweepInsertBatchSize)
 }
 
 func scanRotating(
@@ -175,15 +180,7 @@ func (s *Service) sweepTargets(ctx context.Context, start string, pageSize, maxP
 	}
 	idleBefore := time.Now().UTC().Add(-s.policy.IdleSealAfter)
 	refs, err := scanRotating(ctx, start, pageSize, maxPages, func(ctx context.Context, after, through *string, limit int) ([]db.HarnessTranscriptThreadRef, error) {
-		candidates, err := s.database.ListHarnessSealCandidates(ctx, after, through, int64(s.policy.TargetSegmentEntries), idleBefore, limit)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]db.HarnessTranscriptThreadRef, len(candidates))
-		for i, thread := range candidates {
-			out[i] = db.HarnessTranscriptThreadRef{SessionUUID: thread.SessionUUID, ThreadUUID: thread.ThreadUUID}
-		}
-		return out, nil
+		return s.database.ListHarnessSealCandidates(ctx, after, through, int64(s.policy.TargetSegmentEntries), idleBefore, limit)
 	})
 	if err != nil {
 		return nil, err
@@ -236,7 +233,7 @@ type pruneWorker struct {
 }
 
 func (w *pruneWorker) Work(ctx context.Context, job *river.Job[pruneArgs]) error {
-	if !w.service.policy.Enabled || !w.service.policy.PruneEnabled {
+	if !w.service.policy.Enabled {
 		return nil
 	}
 	return w.service.PruneThread(ctx, job.Args.SessionUUID, job.Args.ThreadUUID)

@@ -51,8 +51,12 @@ func TestHarnessMCPCatalogAndWorkerLeaseLifecyclePostgres(t *testing.T) {
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 		UserText: "Use mcp",
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{callA, callB, callC, callD}},
-		Pending:  harness.ToolWork{Calls: []harness.ToolCall{callA, callB, callC, callD}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(callA), harness.ToolCallAssistantBlock(callB), harness.ToolCallAssistantBlock(callC), harness.ToolCallAssistantBlock(callD)},
+		),
+
+		Pending: harness.ToolWork{Calls: []harness.ToolCall{callA, callB, callC, callD}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +92,7 @@ func TestHarnessMCPCatalogAndWorkerLeaseLifecyclePostgres(t *testing.T) {
 		t.Fatalf("duplicate dispatch = (%q, %v), want ignored", dupA, err)
 	}
 
-	execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET lease_expires_at = NOW() - INTERVAL '10 minutes' WHERE session_uuid = $1`, ref.SessionUUID)
+	execClaimTest(t, ctx, database, `UPDATE harness_thread_leases SET expires_at = NOW() - INTERVAL '10 minutes' WHERE session_uuid = $1`, ref.SessionUUID)
 	cred, foundCred, err := store.LookupHarnessMCPCallProxyCredential(ctx, subA.ToolUUID)
 	if err != nil || !foundCred || cred.ServerName != "github" || cred.CodeSessionUUID != initial.CodeSession.UUID {
 		t.Fatalf("call proxy credential should survive expired model lease: (%+v, %t, %v)", cred, foundCred, err)
@@ -192,8 +196,11 @@ func TestHarnessMCPInterruptPostgres(t *testing.T) {
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 		UserText: "Slow mcp",
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{call}},
-		Pending:  harness.ToolWork{Calls: []harness.ToolCall{call}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(call)}),
+
+		Pending: harness.ToolWork{Calls: []harness.ToolCall{call}},
 	}); err != nil {
 		t.Fatal(err)
 	}

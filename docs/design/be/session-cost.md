@@ -41,7 +41,7 @@ sequenceDiagram
 
 累计会话运行时长只放一个键：`sessions.usage.session_active_milliseconds`，单位是毫秒整数。模型请求耗时另记为 `usage.model_request_milliseconds`，是各次模型请求起止时间之差的毫秒合计，重叠请求分别累加，不参与运行时金额。token 累加使用 `usage || jsonb_build_object(...)`，只覆盖 token 键，不会清掉这个键。线程 `usage` 不加它。没有这段时长时不要写 0。
 
-为对齐 CMA 契约，读路径上的 `oma_session_activity_projection`、`GET` 会话/线程响应与 `session.usage` 快照会同时在 `usage` 中输出 `active_seconds`（会话级为所有线程活跃区间并集，线程级为单线程活跃时长）以及存储的 `session_active_milliseconds`（而 `stats.active_seconds` 继续保留各线程活跃时长之和）。
+为对齐 CMA 契约，`GET` 会话/线程响应与 `session.usage` 快照会同时在 `usage` 中输出 `active_seconds`（会话级为所有线程活跃区间并集，线程级为单线程活跃时长）以及存储的 `session_active_milliseconds`（而 `stats.active_seconds` 继续保留各线程活跃时长之和）。迁移 `00227_session_activity_counters.sql` 在 `sessions` 与 `session_threads` 上引入由触发器增量维护的 $O(1)$ 计数列（`activity_active_threads`、`activity_union_since`、`activity_last_at`、`activity_union_closed_micros`、`activity_sum_closed_micros`、`activity_closed_micros`、`activity_running_since`、`activity_last_event_at`、`activity_dirty`）：写路径锁查询（`LockByUUID`、`LockSessionForEvents`、`LockForRecovery`、`LockForResourceMutation`）完全跳过活动投影；读路径（`Find*`、`ListPage`、`ReadRollup`、`SumActiveSeconds`）直接用标量列做 $O(1)$ 计算，仅在乱序事件、事件删除/修改或未发关闭事件直接终止导致 `activity_dirty = TRUE` 时回退到 `oma_session_activity_projection` / `oma_session_activity_metrics`。
 
 当前这段 `running` 的起点是最近一条已写入的 `session.status_running` 的 `processed_at`。会话还不是 `running` 时才会写入这条事件，重复上报不会再插一条，所以不需要额外的列。会话响应和 `session.usage` 事件都原样输出 `sessions.usage`，起点放进这份 JSON 会变成公开字段。
 

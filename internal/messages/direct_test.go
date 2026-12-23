@@ -65,7 +65,7 @@ func TestDirectExecutorObservesMessagesAndChatCompletionsWithoutHTTPGateway(t *t
 	startedModel := ""
 	client, call := executor.NewClient(DirectScope{
 		CodeSessionExternalID: "cse_direct",
-		OnStart: func(_ context.Context, qualified string) (*codesessions.ModelRequest, error) {
+		OnStart: func(_ context.Context, qualified string, _ *db.HarnessLLMAttempt) (*codesessions.ModelRequest, error) {
 			startedModel = qualified
 			return &codesessions.ModelRequest{CodeSessionID: "cse_direct", StartID: "sevt_1"}, nil
 		},
@@ -114,7 +114,7 @@ func TestDirectExecutorObservesMessagesAndChatCompletionsWithoutHTTPGateway(t *t
 	}
 
 	budgetClient, budgetCall := executor.NewClient(DirectScope{
-		OnStart: func(context.Context, string) (*codesessions.ModelRequest, error) {
+		OnStart: func(context.Context, string, *db.HarnessLLMAttempt) (*codesessions.ModelRequest, error) {
 			return nil, db.ErrSessionBudgetReached
 		},
 	})

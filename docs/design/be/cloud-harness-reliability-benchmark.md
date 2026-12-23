@@ -1290,8 +1290,10 @@ V3.47 的候选方案已纳入生产。普通队列发现符合条件的过期�
 | history、catalog、step_state | 加载历史并检查输入去重，读取供应商目录并选型，加载步骤状态 |
 | request_build、upstream、payload | 模型步骤与请求组装，解析模型并定位上游，准备载荷与上游请求 |
 | thread、pricing_budget | 校验领取身份和定位线程，读取计价信息、检查预算并组装启动事件 |
-| event_prepare、start_record、model_start | 将事件转换为会话事件并准备公开载荷，提交启动事件，再执行后续通知与账本登记前的收尾 |
-| ledger_arm、transport | 登记请求尝试，发起 HTTP 请求至模拟供应商记录 provider-in。后者含模拟器的解析和校验 |
+| event_prepare、start_record、model_start | 将事件转换为会话事件并准备公开载荷，提交启动事件和首次账本登记，再执行后续通知 |
+| ledger_arm、transport | 检查本次尝试是否已登记，必要时独立登记。发起 HTTP 请求至模拟供应商记录 provider-in。后者含模拟器的解析和校验 |
+
+ModelEnd 的租约校验和回合读取合并后，事务追踪以 `lease_turn` 记录这一条 SQL。历史报告中的 `lease` 与 `turn` 使用旧口径。正常首次 Arm 的耗时已计入 `start_record`，跨版本比较应同时查看启动与登记阶段。
 
 17 段互斥时间按微秒相加等于 model_setup。db_wait 和 db_hold 是请求发送前已完成的 Work 连接借用累计获取与持有时间，按释放所在阶段归类。获取时间包含调度和建连，不能直接当作空池阻塞时间。两个资源指标与各阶段重叠，不能追加到总耗时。主阶段表按 ACK 最慢 1% 取均值，Model setup 表独立按 model_setup 最慢 1% 取均值。
 

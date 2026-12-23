@@ -22,7 +22,7 @@
 - 执行与连接解耦：DSH 断线或 owner 交接后，用原调用身份重新等待即可取得已落库的结果。
 - 取消显式化：取消有持久请求和沙箱确认，结果为 `cancelled` 或“已先完成”。
 - 沙箱主动通过 HTTP 长轮询领取调用，Go 不再连入沙箱。
-- Core NATS 只用于 DSH Brain / Cloud Harness 短等待唤醒，消息可丢失，正确性以 PostgreSQL 为准；沙箱不接入 NATS。Cloud Harness 会话在 `sandbox_tool_calls` 进入终态后，额外由 OMA API 向 JetStream `OMA_HARNESS_TOOL_EVENTS`（`oma.harness.tool_events.v1.*.*.*.terminal`）发布轻量终态事件用于多实例无轮询结算，详见 [云端 Harness Worker](cloud-harness-worker.md#工具执行)。
+- Core NATS 用于 DSH Brain / Cloud Harness 短等待唤醒和已提交取消的快速投递，消息可丢失，正确性以 PostgreSQL 为准；沙箱不接入 NATS。Cloud Harness 会话在 `sandbox_tool_calls` 进入终态后，额外由 OMA API 向 JetStream `OMA_HARNESS_TOOL_EVENTS`（`oma.harness.tool_events.v1.*.*.*.terminal`）发布轻量终态事件用于多实例无轮询结算，详见 [云端 Harness Worker](cloud-harness-worker.md#工具执行)。
 - 服务端只在能证明调用未执行或已有实际结果时写入确定终态；无法确认副作用时记为 `lost`。
 
 非目标：
@@ -57,6 +57,17 @@ sequenceDiagram
     A->>DB: 代次匹配且仍可执行时 dispatched → running，续约 lease
     A-->>S: 当前状态
     S->>S: 仅 running 时持久化 started 并执行
+    opt 用户中断运行中的工具
+        S->>A: claims（满槽时 max=0，watch 指定调用及代次）
+        A->>DB: 中断事务写 cancel_requested 并提交
+        A->>N: 按 Code Session 和沙箱发布已提交取消
+        N-->>A: 匹配长轮询的沙箱、调用 UUID 与代次
+        opt 未命中或只收到普通唤醒
+            A->>DB: 按沙箱与执行代次读取停止请求
+        end
+        A-->>S: cancellations[]
+        S->>S: 停止匹配的执行，保留部分输出
+    end
     S->>A: PUT .../tool-calls/{call_uuid}/result（header: attempt、状态、SHA-256；body: 工具结果 JSON）
     A->>DB: 代次匹配时写终态，有结果后处理时先进入 finalizing
     A->>N: pub oma.tc.<call_uuid>.done（无数据）
@@ -225,7 +236,8 @@ started 是一次比较并交换：只有 `dispatched`、代次与沙箱都匹�
 
 ### 沙箱侧（`role=sandbox` JWT，绑定 `sandbox_uuid`）
 
-- `POST /v1/code/sandbox/tool-calls/claims?block_ms=25000&max=N`：领取最多 `N` 个调用，`N` 为沙箱空闲执行槽位，响应总字节不超过 8 MiB，超出时少返回调用。无可领取调用时阻塞到超时或收到唤醒。沙箱仍在创建时同样挂起，并在 `tool_call_ready_at` 为空时登记一次就绪；沙箱状态为 stopping、stopped、failed、沙箱记录缺失或 Code Session 不存在时返回 410，Manager 停止领取并进入排空；沙箱仍为 running 但 Work、会话等锁定条件暂时不满足时按创建中处理，挂起等待而不返回 410。停止请求只经 heartbeat 响应下发，不随领取返回。
+- `POST /v1/code/sandbox/tool-calls/claims?block_ms=25000&max=N`：领取最多 `N` 个调用，`N` 为沙箱空闲执行槽位，响应总字节不超过 8 MiB，超出时少返回调用。无可领取调用时阻塞到超时或收到唤醒。沙箱仍在创建时同样挂起，并在 `tool_call_ready_at` 为空时登记一次就绪；沙箱状态为 stopping、stopped、failed、沙箱记录缺失或 Code Session 不存在时返回 410，Manager 停止领取并进入排空；沙箱仍为 running 但 Work、会话等锁定条件暂时不满足时按创建中处理，挂起等待而不返回 410。旧客户端仍只收到 `calls`。
+- 支持取消的 Manager 追加 `supports_cancellations=true`，每个仍需观察的执行传一个 `watch=<call_uuid>:<attempt>`（最多 7 项，代次为正整数）。`max=0` 只监听停止请求。API 在领取事务内按租户、Code Session、当前沙箱和指定代次查询 `cancel_requested`，有匹配时立即返回 `{"calls":[],"cancellations":[{"call_uuid":"…","attempt":1,"reason":"user"}]}`，也可同时返回新任务。返回停止请求时清除该代次的 Redis 心跳缓存。没有停止请求时省略 `cancellations`，新 Manager 兼容旧服务端。
 - `POST /v1/code/sandbox/tool-calls/{call_uuid}/events`：请求带 `attempt`，事件为 `started`、`heartbeat`、`reject`。响应携带停止请求与原因。
 - `PUT /v1/code/sandbox/tool-calls/{call_uuid}/result`：上报结果，可重复调用，格式见 [结果上报](#结果上报)。
 
@@ -250,6 +262,7 @@ Content-Length: 1234
 
 - 控制信息放在 header，body 只承载工具结果，结构沿用现有内置工具结果（`content`、`structuredContent`、`isError`），DSH 的结果投影逻辑保持不变。
 - 服务端读取 body 前先校验代次、状态与 `Content-Length`：代次或状态不符返回 409，超过 8 MiB 返回 413，均不读取正文。
+- 正常在途调用的 `inspect` 通过一次只读查询校验租户、活动沙箱、调用归属和代次，不锁行或刷新 `updated_at`。任一时间边界已到、调用已结束或查询未命中时，回到原有加锁事务判断超时、幂等和错误。预检不保留执行权。正式上报在事务中重新校验，上传期间发生的退役、超时和代次变化仍然生效。
 - 不超过 32 KiB 且不含转义 NUL 的正文读入内存，校验 SHA-256 与 JSON 结构后写入 `result`。其余正文写入对象存储，超过 32 KiB 时边接收边上传并计算 SHA-256，写完后从对象存储流式读取完成结构校验，再在事务中写入对象引用与状态。
 - 重试按 SHA-256 与字节数判断是否为相同结果，不做 JSON 规范化；Manager 重试时发送同一份字节。
 - 事务因代次、状态或结果冲突未采用已上传的对象时，立即删除该对象；删除失败登记清理任务，复用现有对象清理机制。
@@ -311,20 +324,27 @@ Content-Length: 1234
 
 | subject | 发布方 | 订阅方 | 作用 |
 | --- | --- | --- | --- |
-| `oma.cs.<code_session_uuid>.calls` | 调用写入或回到 `pending`：提交、reject、领取租约到期回收 | 持有该会话沙箱领取长轮询的实例 | 唤醒领取 |
+| `oma.cs.<code_session_uuid>.calls` | 调用进入 `pending`、直接取消或维护扫描进入 `cancel_requested` | 持有该会话沙箱领取长轮询的实例 | 唤醒领取 |
+| `oma.cs.<code_session_uuid>.cancels` | Harness 中断事务提交后 | 带 watch 的领取实例 | 命中已验证的沙箱及执行代次时直接返回取消 |
+| `oma.harness.control.v1.<session_uuid>.*` | Harness 中断事务提交后的 control 发布方 | 正在观察执行代次的领取实例 | 按公共会话唤醒，对根和子线程均回查数据库 |
 | `oma.tc.<call_uuid>.done` | 终态写入成功后 | 等待该调用的实例 | 唤醒 Brain 等待 |
 
-领取以 NATS 唤醒为主路径、长轮询超时为兜底：Manager 只要还有空闲槽位就以 25 秒长轮询领取，执行中的调用不会使领取改为短轮询。提交在沙箱 running 之后才写入调用并发布唤醒，因此同一次唤醒也覆盖“沙箱刚就绪”；沙箱退役时触发器回收的调用不发布唤醒，由替换沙箱的 Manager 启动后的首次领取取得。
+领取以 NATS 唤醒为主路径、长轮询超时为兜底：Manager 满槽时仍保持 25 秒长轮询，释放槽位后立即取消只监听的请求并重新领取，执行中的调用不会使领取改为短轮询。提交在沙箱 running 之后才写入调用并发布唤醒，因此同一次唤醒也覆盖“沙箱刚就绪”；沙箱退役时触发器回收的调用不发布唤醒，由替换沙箱的 Manager 启动后的首次领取取得。
 
-等待方先订阅、再以 `FlushWithContext` 确认服务端已处理订阅，之后才查询 PostgreSQL，避免查询与开始等待之间发布的唤醒丢失。Flush 失败不报错，退化为长轮询兜底。消息不带数据，可丢失，醒来后总是重新查询 PostgreSQL。
+等待方先订阅、再以 `FlushWithContext` 确认服务端已处理订阅，之后才查询 PostgreSQL，避免查询与开始等待之间发布的唤醒丢失。Flush 失败不报错，退化为长轮询兜底。普通唤醒仍然回查 PostgreSQL。事务前的控制请求不能直接停止工具。
 
-subject 不包含 worker epoch。领取方是沙箱 Manager，沙箱凭据不携带 epoch，且 Brain owner 交接后排队中的调用仍由同一沙箱领取；把 epoch 编入 subject 会在交接时漏发唤醒，而隔离已经由 PostgreSQL 的 epoch fence 保证。停止请求只经 heartbeat 下发，最长延迟一个心跳周期，不发布 NATS 消息。
+用户中断事务从写入结果收集状态为 `cancel_requested` 的调用。提交成功后，在会话事件分发前按 Code Session 和沙箱分组发送 `{ "version": 1, "sandbox_uuid": "…", "cancellations": [{ "call_uuid": "…", "attempt": 1, "reason": "user" }] }`。回滚和幂等重放不发送。通知仅在可信的 API 实例间传递，普通 Harness control 不能作为已提交凭据。
+
+长轮询必须先通过领取事务校验当前沙箱。等待期间如收到匹配通知，只返回 watch 命中的取消，按原逻辑清除心跳缓存，不再开第二个领取事务，也不直接分配任务。未知版本、未命中、准备中的沙箱均回查。多次唤醒合并时，当前请求要么回查，要么返回匹配取消，Manager 随即重新领取并查询其余代次。通知丢失或混合版本部署时仍有 control、下一次领取与心跳兜底。
+
+subject 不包含 worker epoch。领取方是沙箱 Manager，沙箱凭据不携带 epoch，且 Brain owner 交接后排队中的调用仍由同一沙箱领取；把 epoch 编入 subject 会在交接时漏发唤醒，而隔离已经由 PostgreSQL 的 epoch fence 保证。NATS 丢失时，下一次长轮询和执行中的 heartbeat 均能重新发现停止请求。
 
 ## 沙箱执行端（Rust Manager）
 
 - Brain 模式 Manager 启动后运行一个领取循环，按空闲槽位领取，最多同时执行 4 个调用，复用现有 Bash 进程组 guard 与 grep/glob 取消逻辑。
 - 收到调用后先上报 started。服务端校验状态、代次、deadline 与租约，返回 running 才允许启动。Manager 在启动前原子写入并同步 started 标记，执行结果通过临时文件、同步和 rename 保存到本地 ledger。重复交付重报保存的相同字节。服务端不会再次交付 running 调用，因此 Manager 启动领取循环前先扫描 ledger，按文件名中的调用 UUID 与 attempt 补报已保存但未确认的结果，确认或收到永久拒绝后删除结果文件；关闭打断的补报保留文件留待下次启动。
 - 同一 `call_uuid` 的新 attempt 只会在当前代次 reject 之后出现；若 ledger 中同一 `call_uuid` 已有 started 记录且没有结果，Manager 拒绝再次执行，服务端按失联规则收敛。重复收到同一 `(call_uuid, attempt)` 时只重新上报 ledger 中的状态或结果。
+- Manager 只停止匹配 `(call_uuid, attempt)` 的执行。收到停止请求后从后续 watch 中移除该代次，防止结果上报期间循环唤醒。丢失响应时继续观察相同代次，直到收到停止请求或执行结束。
 - 执行中每 10 秒上报 heartbeat；结果上报失败按退避重试，直到成功或服务端返回已终态。
 - 收到停止请求、本地 deadline 到期或 Manager 退出中止时终止进程组，以 `interrupted` 加对应原因上报，附带中断前已产生并截断的输出。如果命令已在中断前自然结束，上报实际结果。旧版本 ledger 中的 `stopped` 按 `interrupted` + `stop_requested` 补报。
 - 未知工具与输入校验失败直接以 `failed` 上报，不发送 started。

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
 )
 
 type recoverySchedule struct {
@@ -51,9 +52,49 @@ func (w *Worker) recoverTokenUsage(ctx context.Context) {
 	w.runTokenRecovery(ctx, w.database.RecoverHarnessUsage)
 }
 
+func (w *Worker) tryLeadTokenRecovery(ctx context.Context) bool {
+	if w == nil || w.recoveryLeader == nil {
+		return true
+	}
+	ok, err := w.recoveryLeader.TryLead(ctx, harnesslease.RoleTokenRecovery)
+	if err != nil {
+		if ctx.Err() == nil && w.logger != nil {
+			w.logger.WarnContext(ctx, "harness token recovery leader check failed", "error", err)
+		}
+		return true
+	}
+	return ok
+}
+
+func (w *Worker) releaseRecoveryLeader() {
+	if w == nil || w.recoveryLeader == nil {
+		return
+	}
+	w.recoveryLeader.Release(context.Background(), harnesslease.RoleTokenRecovery)
+}
+
+func (w *Worker) waitRecoveryDelay(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (w *Worker) runTokenRecovery(ctx context.Context, sweep func(context.Context, int) (db.RecoveryResult, error)) {
+	defer w.releaseRecoveryLeader()
 	var schedule recoverySchedule
 	for ctx.Err() == nil {
+		if !w.tryLeadTokenRecovery(ctx) {
+			schedule = recoverySchedule{}
+			if !w.waitRecoveryDelay(ctx, 5*time.Second) {
+				return
+			}
+			continue
+		}
 		batch, stop := context.WithTimeout(ctx, 4*time.Second)
 		result, err := sweep(batch, 64)
 		stop()
@@ -64,12 +105,8 @@ func (w *Worker) runTokenRecovery(ctx context.Context, sweep func(context.Contex
 		if delay == 0 {
 			continue
 		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !w.waitRecoveryDelay(ctx, delay) {
 			return
-		case <-timer.C:
 		}
 	}
 }

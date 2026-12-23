@@ -25,9 +25,12 @@
         SELECT <include refid="threadColumns"/> FROM harness_thread_hierarchy WHERE <include refid="thread"/>
     </select>
     <select id="FindWatermark" result="optional" resultType="harnessWatermarkRow">
-        SELECT tail_seq, checkpoint_seq, compacted_through_seq, latest_message_at, NOW() AS server_now
-        FROM harness_thread_hierarchy
-        WHERE <include refid="thread"/>
+        SELECT h.tail_seq, h.checkpoint_seq, h.compacted_through_seq, h.latest_message_at, NOW() AS server_now,
+            COALESCE(t.token_anchor, CAST('{}' AS jsonb)) AS token_anchor
+        FROM harness_thread_hierarchy h
+        LEFT JOIN harness_thread_context t
+          ON t.session_uuid = h.session_uuid AND t.thread_uuid = h.thread_uuid
+        WHERE h.session_uuid = #{key.Scope.SessionUUID} AND h.thread_uuid = #{key.UUID}
     </select>
     <select id="LockThread" resultType="harnessConversationThread">
         SELECT <include refid="threadColumns"/> FROM harness_thread_hierarchy WHERE <include refid="thread"/> FOR UPDATE
@@ -39,12 +42,6 @@
         VALUES (#{key.Scope.SessionUUID}, #{key.UUID}, #{thread.RootThreadUUID},
                 #{thread.ParentThreadUUID}, #{thread.SpawnEntrySeq}, #{thread.SpawnToolCallID}, true)
     </insert>
-    <update id="CloseThread" result="exec">
-        UPDATE harness_thread_hierarchy SET closed = true WHERE <include refid="thread"/>
-    </update>
-    <update id="MarkCompaction" result="exec">
-        UPDATE harness_thread_hierarchy SET is_compaction = true WHERE <include refid="thread"/>
-    </update>
 
     <select id="LoadEntriesRange" resultType="harnessSequencedEntryRow">
         SELECT entry_seq, entry_id, entry_kind, turn_uuid, entry_data, created_at
@@ -134,7 +131,7 @@
           AND <include refid="notDiscardedTurn"/>
         ORDER BY h.entry_seq
     </select>
-    <insert id="AppendEntries" result="rows">
+    <sql id="appendEntries">
         INSERT INTO harness_conversation_history
             (session_uuid, thread_uuid, turn_uuid, entry_id, entry_kind, entry_data, entry_seq)
         SELECT #{key.Scope.SessionUUID}, #{key.UUID}, #{turnUUID}, incoming.entry_id,
@@ -149,7 +146,51 @@
             WHERE prior.session_uuid = #{key.Scope.SessionUUID} AND prior.thread_uuid = #{key.UUID}
               AND prior.entry_id = incoming.entry_id
         )
+    </sql>
+    <insert id="AppendEntries" result="rows">
+        <include refid="appendEntries"/>
     </insert>
+    <sql id="saveContext">
+        INSERT INTO harness_thread_context
+            (session_uuid, thread_uuid, version,
+             metadata, pending_user_choices, token_anchor)
+        VALUES (#{key.Scope.SessionUUID}, #{key.UUID}, #{state.Version},
+                CAST(#{state.Metadata,sensitive=true} AS jsonb), #{state.PendingUserChoices,sensitive=true}, #{state.TokenAnchor})
+        ON CONFLICT (session_uuid, thread_uuid)
+        DO UPDATE SET version = EXCLUDED.version,
+            metadata = EXCLUDED.metadata,
+            pending_user_choices = EXCLUDED.pending_user_choices,
+            token_anchor = EXCLUDED.token_anchor
+    </sql>
+    <insert id="SaveTransition" result="exec">
+        WITH updated_wm AS (
+            UPDATE harness_thread_hierarchy
+            SET tail_seq = #{watermark.TailSeq},
+                checkpoint_seq = #{watermark.CheckpointSeq},
+                compacted_through_seq = #{watermark.CompactedThroughSeq},
+                latest_message_at = CASE
+                    WHEN #{watermark.SetLatestMessageNow} THEN NOW()
+                    ELSE #{watermark.LatestMessageAt}
+                END
+            WHERE session_uuid = #{key.Scope.SessionUUID} AND thread_uuid = #{key.UUID}
+        )
+        <include refid="saveContext"/>
+    </insert>
+    <select id="AppendInterruptedTransition" result="scalar" resultType="int64">
+        WITH appended AS (
+            <include refid="appendEntries"/>
+            RETURNING entry_seq
+        ), updated_wm AS (
+            UPDATE harness_thread_hierarchy
+            SET tail_seq = #{baseSeq} + (SELECT COUNT(*) FROM appended),
+                latest_message_at = CASE WHEN EXISTS (SELECT 1 FROM appended)
+                    THEN NOW() ELSE #{latestMessageAt} END
+            WHERE <include refid="thread"/>
+        ), saved AS (
+            <include refid="saveContext"/>
+        )
+        SELECT COUNT(*) AS written FROM appended
+    </select>
     <update id="UpdateWatermarks" result="exec">
         UPDATE harness_thread_hierarchy
         SET tail_seq = #{params.TailSeq},

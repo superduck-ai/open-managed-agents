@@ -54,8 +54,10 @@ func completeHarnessControlModel(t *testing.T, store *DB, claim HarnessTurnClaim
 	if tool.Name == sessioncontract.HarnessAskUserQuestion {
 		pending = harness.UserChoiceWork{Calls: []harness.ToolCall{call}}
 	}
-	completion := &HarnessModelCompletion{Message: harness.AssistantMessage{Calls: []harness.ToolCall{call}}, Pending: pending}
-	if claim.Task.Kind == "" {
+	completion := &HarnessModelCompletion{Message: harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ToolCallAssistantBlock(call)}), Pending: pending}
+	if claim.Task.Kind == "" && claim.Subagent == nil {
 		completion.UserText = "Start"
 	}
 	recorded, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, events, completion)
@@ -234,7 +236,9 @@ func TestHarnessApprovalWaitAndResumePostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			stored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{use}, &HarnessModelCompletion{
-				UserText: "Start", Message: harness.AssistantMessage{Calls: []harness.ToolCall{call}}, Pending: harness.ApprovalWork{Calls: []harness.ToolCall{call}, ApprovalIDs: []harness.ToolCallID{call.ID}}})
+				UserText: "Start", Message: harness.NewAssistantMessage([]harness.
+						AssistantBlock{harness.
+						ToolCallAssistantBlock(call)}), Pending: harness.ApprovalWork{Calls: []harness.ToolCall{call}, ApprovalIDs: []harness.ToolCallID{call.ID}}})
 			if err != nil || !slices.ContainsFunc(stored, func(e SessionEvent) bool { return e.EventType == "session.status_idle" }) {
 				t.Fatalf("park: %v, %v", stored, err)
 			}
@@ -307,8 +311,12 @@ func TestHarnessMultiToolApprovalsAndChoicesPostgres(t *testing.T) {
 	}
 	stored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, events, &HarnessModelCompletion{
 		UserText: "Start",
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{readCall, bashCall, askCall}},
-		Pending:  harness.UserChoiceWork{Calls: []harness.ToolCall{readCall, bashCall, askCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(readCall), harness.ToolCallAssistantBlock(bashCall), harness.
+			ToolCallAssistantBlock(askCall)}),
+
+		Pending: harness.UserChoiceWork{Calls: []harness.ToolCall{readCall, bashCall, askCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -400,8 +408,11 @@ func TestHarnessMissingApprovalEventRollsBackPostgres(t *testing.T) {
 	}
 	_, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{readEvent}, &HarnessModelCompletion{
 		UserText: "Start",
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{readCall, bashCall}},
-		Pending:  harness.ApprovalWork{Calls: []harness.ToolCall{readCall, bashCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(readCall), harness.ToolCallAssistantBlock(bashCall)}),
+
+		Pending: harness.ApprovalWork{Calls: []harness.ToolCall{readCall, bashCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
 	})
 	if !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("missing approval event error = %v, want ErrInvalidState", err)
@@ -446,8 +457,11 @@ func TestHarnessSubagentApprovalCrossPostAndResumePostgres(t *testing.T) {
 	}
 	emitted, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, []SessionEvent{childToolEvent, crossPostedEvent}, &HarnessModelCompletion{
 		UserText: "Run bash",
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{bashCall}},
-		Pending:  harness.ApprovalWork{Calls: []harness.ToolCall{bashCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(bashCall)}),
+
+		Pending: harness.ApprovalWork{Calls: []harness.ToolCall{bashCall}, ApprovalIDs: []harness.ToolCallID{bashCall.ID}},
 	})
 	if err != nil {
 		t.Fatal(err)

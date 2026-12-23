@@ -49,8 +49,9 @@ const (
 )
 
 type HarnessToolExecutionInspection struct {
-	Status    HarnessToolExecutionStatus
-	Execution HarnessToolExecution
+	Status      HarnessToolExecutionStatus
+	Execution   HarnessToolExecution
+	CodeSession CodeSession
 }
 
 type HarnessToolDispatchResult struct {
@@ -130,6 +131,31 @@ func (d *DB) MarkHarnessToolExecutionPublished(ctx context.Context, ref HarnessT
 	return NewCloudHarnessMapper(d.mapperDB).MarkToolExecutionPublished(ctx, ref.normalized(), toolUUID, dispatchAttempt)
 }
 
+func (d *DB) MarkHarnessToolExecutionsPublishedBatch(ctx context.Context, items []HarnessToolExecution) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if len(items) == 1 {
+		return d.MarkHarnessToolExecutionPublished(ctx, items[0].Turn, items[0].ToolUUID, items[0].DispatchAttempt)
+	}
+	params := harnessToolExecutionBatchParams{
+		SessionUUIDs: make([]string, 0, len(items)),
+		ThreadUUIDs:  make([]string, 0, len(items)),
+		TurnUUIDs:    make([]string, 0, len(items)),
+		ToolUUIDs:    make([]string, 0, len(items)),
+		Attempts:     make([]int32, 0, len(items)),
+	}
+	for _, item := range items {
+		ref := item.Turn.normalized()
+		params.SessionUUIDs = append(params.SessionUUIDs, ref.SessionUUID)
+		params.ThreadUUIDs = append(params.ThreadUUIDs, ref.ThreadUUID)
+		params.TurnUUIDs = append(params.TurnUUIDs, ref.UUID)
+		params.ToolUUIDs = append(params.ToolUUIDs, item.ToolUUID)
+		params.Attempts = append(params.Attempts, int32(item.DispatchAttempt))
+	}
+	return NewCloudHarnessMapper(d.mapperDB).MarkToolExecutionsPublishedBatch(ctx, params)
+}
+
 func harnessToolExecutionTurnActive(state string) bool {
 	return state == "pending" || state == "running" || state == HarnessWaitingTool
 }
@@ -147,9 +173,29 @@ func (d *DB) InspectHarnessToolExecution(ctx context.Context, ref HarnessTurnRef
 		return HarnessToolExecutionInspection{Status: HarnessToolExecutionIgnored}, nil
 	}
 	return HarnessToolExecutionInspection{
-		Status:    HarnessToolExecutionReady,
-		Execution: row.execution(),
+		Status:      HarnessToolExecutionReady,
+		Execution:   row.execution(),
+		CodeSession: row.codeSession(),
 	}, nil
+}
+
+func (r harnessToolExecutionRow) codeSession() CodeSession {
+	return CodeSession{
+		UUID:                  r.CodeSessionUUID,
+		ExternalID:            r.CodeSessionExternalID,
+		OrganizationUUID:      r.OrganizationUUID,
+		WorkspaceUUID:         r.WorkspaceUUID,
+		SessionUUID:           r.SessionUUID,
+		SessionExternalID:     r.SessionExternalID,
+		EnvironmentUUID:       r.CodeSessionEnvironmentUUID,
+		EnvironmentExternalID: r.CodeSessionEnvironmentExternalID,
+		WorkDir:               r.CodeSessionWorkDir,
+		PermissionMode:        r.CodeSessionPermissionMode,
+		Model:                 r.CodeSessionModel,
+		Status:                r.CodeSessionStatus,
+		Metadata:              r.CodeSessionMetadata,
+		CurrentWorkerEpoch:    r.CodeSessionWorkerEpoch,
+	}
 }
 
 func (d *DB) DispatchHarnessSandboxToolCall(ctx context.Context, ref HarnessTurnRef, toolUUID string, dispatchAttempt int, submission SandboxToolCallSubmission) (HarnessToolDispatchResult, error) {
@@ -166,23 +212,19 @@ func (d *DB) DispatchHarnessSandboxToolCall(ctx context.Context, ref HarnessTurn
 			return nil
 		}
 		cloudMapper := NewCloudHarnessMapper(executor)
-		turn, found, err := cloudMapper.Lock(ctx, ref)
+		locked, found, err := cloudMapper.LockTurnForToolDispatch(ctx, ref, toolUUID)
 		if err != nil {
 			return err
 		}
-		if !found || !harnessToolExecutionTurnActive(turn.State) {
+		if !found || !harnessToolExecutionTurnActive(locked.TurnState) {
 			dispatch = HarnessToolDispatchResult{Status: HarnessToolExecutionIgnored}
 			return nil
 		}
-		toolRow, found, err := cloudMapper.FindTool(ctx, ref, toolUUID)
-		if err != nil {
-			return err
-		}
-		if !found || toolRow.Result != nil || toolRow.DispatchState != HarnessToolDispatchQueued || toolRow.DispatchAttempt != dispatchAttempt || toolRow.Pool != sessioncontract.HarnessToolPoolSandbox {
+		if locked.ToolUUID == nil || locked.Result != nil || locked.DispatchState == nil || *locked.DispatchState != HarnessToolDispatchQueued || locked.DispatchAttempt == nil || *locked.DispatchAttempt != dispatchAttempt || locked.Pool == nil || *locked.Pool != sessioncontract.HarnessToolPoolSandbox {
 			dispatch = HarnessToolDispatchResult{Status: HarnessToolExecutionIgnored}
 			return nil
 		}
-		submission.Scope.WorkerEpoch = turn.WorkerEpoch
+		submission.Scope.WorkerEpoch = locked.WorkerEpoch
 		call, err := d.submitSandboxToolCallTx(ctx, executor, sandboxMapper, codeSessionUUID, submission)
 		if err != nil {
 			return err

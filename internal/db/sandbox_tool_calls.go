@@ -135,7 +135,27 @@ func (d *DB) GetSandboxToolCall(ctx context.Context, scope SandboxToolCallScope)
 }
 
 func (d *DB) ClaimSandboxToolCalls(ctx context.Context, scope SandboxToolCallScope, limit int) ([]SandboxToolCall, error) {
-	var calls []SandboxToolCall
+	batch, err := d.PollSandboxToolCalls(ctx, scope, limit, nil)
+	return batch.Calls, err
+}
+
+type SandboxCallAttempt struct {
+	UUID    string
+	Attempt int
+}
+
+type SandboxCallStop struct {
+	SandboxCallAttempt
+	Reason string
+}
+
+type SandboxClaimBatch struct {
+	Calls []SandboxToolCall
+	Stops []SandboxCallStop
+}
+
+func (d *DB) PollSandboxToolCalls(ctx context.Context, scope SandboxToolCallScope, limit int, watches []SandboxCallAttempt) (SandboxClaimBatch, error) {
+	var batch SandboxClaimBatch
 	var unclaimable error
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewSandboxToolCallMapper(executor)
@@ -150,6 +170,18 @@ func (d *DB) ClaimSandboxToolCalls(ctx context.Context, scope SandboxToolCallSco
 				unclaimable = ErrToolCallSandboxPreparing
 			}
 			return err
+		}
+		if len(watches) > 0 {
+			stops, err := mapper.Stops(ctx, scope, sessionUUID, watches)
+			if err != nil {
+				return err
+			}
+			for _, stop := range stops {
+				batch.Stops = append(batch.Stops, SandboxCallStop{SandboxCallAttempt: SandboxCallAttempt{UUID: stop.UUID, Attempt: stop.Attempt}, Reason: stop.Reason})
+			}
+		}
+		if limit == 0 {
+			return nil
 		}
 		now, err := mapper.Now(ctx)
 		if err != nil {
@@ -167,14 +199,14 @@ func (d *DB) ClaimSandboxToolCalls(ctx context.Context, scope SandboxToolCallSco
 			if err := mapper.Update(ctx, row); err != nil {
 				return err
 			}
-			calls = append(calls, row.model())
+			batch.Calls = append(batch.Calls, row.model())
 		}
 		return nil
 	})
 	if err == nil && unclaimable != nil {
-		return nil, unclaimable
+		return SandboxClaimBatch{}, unclaimable
 	}
-	return calls, err
+	return batch, err
 }
 
 func sandboxToolCallTerminal(state string) bool {
@@ -314,6 +346,15 @@ type SandboxToolCallReport struct {
 }
 
 func (d *DB) ReportSandboxToolCall(ctx context.Context, report SandboxToolCallReport) (SandboxToolCall, error) {
+	if report.Event == "inspect" {
+		row, found, err := NewSandboxToolCallMapper(d.mapperDB).InspectActive(ctx, report.Scope, report.CallUUID, report.Attempt)
+		if err != nil {
+			return SandboxToolCall{}, err
+		}
+		if found {
+			return row.model(), nil
+		}
+	}
 	var result SandboxToolCall
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		mapper := NewSandboxToolCallMapper(executor)

@@ -29,18 +29,7 @@ func (w *Worker) loadTurnStepInput(ctx context.Context, claim db.HarnessTurnClai
 		return cloudharness.StepInput{}, errors.New("missing harness turn input")
 	}
 	if !delivery.Input.LoadFromDB {
-		input, err := delivery.stepInput(claim.InputEventUUID)
-		if err != nil {
-			return cloudharness.StepInput{}, err
-		}
-		if user, ok := input.Message.Content.(cloudharness.UserMessage); ok {
-			normalized, err := w.normalizeTurnInputImages(ctx, claim.Lease.Ref, user)
-			if err != nil {
-				return cloudharness.StepInput{}, err
-			}
-			input.Message.Content = normalized
-		}
-		return input, nil
+		return delivery.stepInput(claim.InputEventUUID)
 	}
 	turn, found, err := w.database.FindHarnessTurn(ctx, claim.Lease.Ref)
 	if err != nil {
@@ -53,12 +42,23 @@ func (w *Worker) loadTurnStepInput(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return cloudharness.StepInput{}, err
 	}
+	prepared, changed, err := w.documentService.PrepareHarnessTurnDocuments(ctx, claim.Lease.Ref, restored.EventExternalID, restored.Blocks)
+	if err != nil {
+		return cloudharness.StepInput{}, err
+	}
+	blocks := codesessions.HarnessUserBlocks(prepared)
 	user, err := w.normalizeTurnInputImages(ctx, claim.Lease.Ref, cloudharness.UserMessage{
 		Text:   restored.Text,
-		Blocks: codesessions.HarnessUserBlocks(restored.Blocks),
+		Blocks: blocks,
 	})
 	if err != nil {
 		return cloudharness.StepInput{}, err
+	}
+	if claim.Lease.Ref.EffectiveThreadUUID() == claim.Lease.Ref.SessionUUID && (changed || turn.Message.NeedsRestore() || !slices.Equal(blocks, user.Blocks)) {
+		restored.Blocks = codesessions.HarnessTurnBlocks(user.Blocks)
+		if err := w.database.HarnessConversation(claim.Lease).SavePreparedInput(ctx, restored); err != nil {
+			return cloudharness.StepInput{}, err
+		}
 	}
 	return cloudharness.StepInput{
 		Message: cloudharness.InputMessage{

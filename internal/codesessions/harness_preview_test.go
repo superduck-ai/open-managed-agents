@@ -46,7 +46,13 @@ func TestHarnessPreviewDropsTailAfterPublishFailure(t *testing.T) {
 	service.SetPublicEventSink(sink)
 	request := previewTestRequest()
 	service.PublishHarnessModelText(t.Context(), request, "upstream", 0, "first")
+	if request.HarnessPreviewStopped() {
+		t.Fatal("preview stopped before delivery failed")
+	}
 	service.PublishHarnessModelText(t.Context(), request, "upstream", 0, " missing")
+	if !request.HarnessPreviewStopped() {
+		t.Fatal("worker did not observe failed preview")
+	}
 	service.PublishHarnessModelText(t.Context(), request, "upstream", 0, " tail")
 	result := harnessTextResult(request, ModelRequestResult{ErrorType: "provider_error"})
 	if len(sink.publications) != 2 || len(result.Messages) != 0 || !slices.Equal(result.EventIDs, []string{request.harnessMessageID()}) {

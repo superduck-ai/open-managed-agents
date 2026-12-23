@@ -185,3 +185,71 @@ func TestStepPipelinePostModelAndModelErrorRecovery(t *testing.T) {
 		t.Fatalf("propagate decision = %+v, err=%v", propDecision, err)
 	}
 }
+
+func TestTurnStoppingHooksRunSeriallyAndRejectNil(t *testing.T) {
+	if _, err := NewExtensionBuilder().UseTurnStopping("stop", 10, nil).Build(); !errors.Is(err, ErrInvalidExtension) {
+		t.Fatalf("nil turn-stopping hook err = %v, want ErrInvalidExtension", err)
+	}
+	var hookOrder []string
+	pipeline, err := NewExtensionBuilder().
+		UseTurnStopping("goal-check", 100, func(_ context.Context, input TurnStoppingInput) (TurnStoppingDecision, error) {
+			hookOrder = append(hookOrder, "goal-check")
+			if input.Assistant.TextContent("\n") == "draft" {
+				return TurnStoppingDecision{
+					ContinueMessages: []InjectedMessage{{
+						ID:      "cont-1",
+						Message: UserMessage{Text: "verify"},
+					}},
+				}, nil
+			}
+			return TurnStoppingDecision{}, nil
+		}).
+		UseTurnStopping("deliverable-check", 200, func(context.Context, TurnStoppingInput) (TurnStoppingDecision, error) {
+			hookOrder = append(hookOrder, "deliverable-check")
+			return TurnStoppingDecision{}, nil
+		}).
+		Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var continued []InjectedMessage
+	firstOutcome, err := pipeline.RunModelStep(t.Context(), ModelStepInput{
+		ThreadID: "t1",
+		History:  []Message{UserMessage{Text: "go"}},
+	}, ModelStepHooks{
+		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
+			return ModelAttemptResult{
+				Completed: ModelCompleted{Message: TextAssistantMessage("draft")},
+			}, nil
+		},
+		OnContinue: func(_ context.Context, messages []InjectedMessage) error {
+			continued = slices.Clone(messages)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(hookOrder, []string{"goal-check", "deliverable-check"}) {
+		t.Fatalf("serial hook order = %v", hookOrder)
+	}
+	if len(firstOutcome.ContinueMessages) != 1 || firstOutcome.ContinueMessages[0].ID != "cont-1" || len(continued) != 1 || continued[0].ID != "cont-1" {
+		t.Fatalf("unexpected continuation messages: outcome=%+v callback=%+v", firstOutcome.ContinueMessages, continued)
+	}
+	secondOutcome, err := pipeline.RunModelStep(t.Context(), ModelStepInput{
+		ThreadID: "t1",
+		History:  []Message{UserMessage{Text: "go"}, firstOutcome.Completed.Message, continued[0].Message},
+	}, ModelStepHooks{
+		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
+			return ModelAttemptResult{
+				Completed: ModelCompleted{Message: TextAssistantMessage("final")},
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secondOutcome.ContinueMessages) != 0 {
+		t.Fatalf("expected second turn to stop naturally: %+v", secondOutcome)
+	}
+}

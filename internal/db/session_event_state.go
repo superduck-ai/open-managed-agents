@@ -32,7 +32,7 @@ type sessionStatusPayload struct {
 	StopReason      *sessionStopReason `json:"stop_reason,omitempty"`
 }
 
-func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, source SessionEvent) ([]SessionEvent, error) {
+func (checks *eventThreadChecks) sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, session Session, primary SessionThread, worker *codeSessionInputStateRow, source SessionEvent) ([]SessionEvent, error) {
 	if source.EventType == "session.deleted" {
 		return []SessionEvent{source}, nil
 	}
@@ -46,11 +46,11 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	}
 	thread := primary
 	if isThread && source.StatusThreadID != "" && source.StatusThreadID != primary.ExternalID {
-		row, err := NewSessionThreadMapper(executor).FindEventThread(ctx, session.WorkspaceUUID, session.UUID, source.StatusThreadID)
+		target, err := checks.resolveChildTx(ctx, executor, session, source.StatusThreadID)
 		if err != nil {
-			return nil, mapNoRows(err)
+			return nil, err
 		}
-		thread = row.thread(session)
+		thread = target
 	}
 	if thread.Status == "terminated" && isThread {
 		return nil, nil
@@ -94,7 +94,7 @@ func sessionStatusEventsTx(ctx context.Context, executor yourbatis.Executor, ses
 	if err != nil {
 		return nil, err
 	}
-	sessionStatus, err := sessionStatusAfterSourceTx(ctx, executor, session, thread, source.EventType, status)
+	sessionStatus, err := checks.sessionStatusAfterSourceTx(ctx, executor, session, thread, source.EventType, status)
 	if err != nil {
 		return nil, err
 	}
@@ -317,8 +317,22 @@ func newSessionStatusEvent(source SessionEvent, eventType string, thread Session
 }
 
 type eventThreadChecks struct {
+	child         *SessionThread
 	primaryStatus string
 	usageIdle     *bool
+}
+
+func (checks *eventThreadChecks) resolveChildTx(ctx context.Context, executor yourbatis.Executor, session Session, id string) (SessionThread, error) {
+	if child := checks.child; child != nil && child.ExternalID == id && child.SessionUUID == session.UUID && child.WorkspaceUUID == session.WorkspaceUUID && child.UUID != "" {
+		return *child, nil
+	}
+	row, err := NewSessionThreadMapper(executor).FindEventThread(ctx, session.WorkspaceUUID, session.UUID, id)
+	if err != nil {
+		return SessionThread{}, mapNoRows(err)
+	}
+	child := row.thread(session)
+	checks.child = &child
+	return child, nil
 }
 
 func historyThreadChecks(index int, runtime, primaryStatus string) eventThreadChecks {
@@ -360,7 +374,9 @@ func (checks *eventThreadChecks) shouldWriteSessionStatus(ctx context.Context, e
 			threadID = primary.ExternalID
 		}
 		current = prior.primaryStatus
-		if current == "" || threadID != primary.ExternalID {
+		if threadID != primary.ExternalID && prior.child != nil && prior.child.ExternalID == threadID {
+			current = prior.child.Status
+		} else if current == "" || threadID != primary.ExternalID {
 			row, err := NewSessionThreadMapper(executor).FindEventThread(ctx, session.WorkspaceUUID, session.UUID, threadID)
 			if err != nil {
 				return false, mapNoRows(err)
@@ -507,9 +523,12 @@ func primaryIdleStopReasonTx(ctx context.Context, executor yourbatis.Executor, s
 	return reason, nil
 }
 
-func sessionStatusAfterSourceTx(ctx context.Context, executor yourbatis.Executor, session Session, thread SessionThread, eventType, status string) (string, error) {
+func (checks *eventThreadChecks) sessionStatusAfterSourceTx(ctx context.Context, executor yourbatis.Executor, session Session, thread SessionThread, eventType, status string) (string, error) {
 	if _, isThread := maevents.ThreadStatus(eventType); !isThread {
 		return status, nil
+	}
+	if checks.primaryStatus == "running" && checks.child != nil && checks.child.UUID == thread.UUID {
+		return "running", nil
 	}
 	threads, err := NewSessionThreadMapper(executor).List(ctx, session.WorkspaceUUID, session.ExternalID)
 	if err != nil {

@@ -22,9 +22,8 @@ func deepCloneMessages(history []harness.Message) []harness.Message {
 			cp.Blocks = slices.Clone(m.Blocks)
 			out[i] = cp
 		case harness.AssistantMessage:
-			cp := m
-			cp.Calls = slices.Clone(m.Calls)
-			cp.Reasoning = slices.Clone(m.Reasoning)
+			cp := harness.NewAssistantMessage(m.ContentBlocks())
+			cp.Interrupted = m.Interrupted
 			out[i] = cp
 		case harness.ToolResult:
 			cp := m
@@ -202,12 +201,13 @@ func TestPropPruneHistoryPreservesPairingAndImmutability(t *testing.T) {
 				Text: drawUnicodeText(t, 0, cfg.ThresholdChars+60),
 			})
 			callID := harness.ToolCallID(fmt.Sprintf("call-%d", i))
-			history = append(history, harness.AssistantMessage{
-				Text: drawUnicodeText(t, 0, cfg.ThresholdChars+60),
-				Calls: []harness.ToolCall{
-					{ID: callID, Name: "bash", Arguments: "{}"},
-				},
-			})
+			history = append(history, harness.NewAssistantMessage([]harness.
+				AssistantBlock{harness.
+				TextAssistantBlock(drawUnicodeText(t, 0, cfg.ThresholdChars+
+					60)), harness.ToolCallAssistantBlock(harness.
+				ToolCall{ID: callID,
+				Name: "bash", Arguments: "{}"})}),
+			)
 			history = append(history, harness.ToolResult{
 				CallID: callID,
 				Text:   drawUnicodeText(t, 0, cfg.ThresholdChars+120),

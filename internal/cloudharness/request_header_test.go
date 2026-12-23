@@ -36,8 +36,7 @@ func TestPrepareRequestHeaderLifecycle(t *testing.T) {
 
 	history := []Message{
 		*initial,
-		UserMessage{Text: "hi"},
-		AssistantMessage{Text: "hello"},
+		UserMessage{Text: "hi"}, TextAssistantMessage("hello"),
 	}
 	if dup, ok := PrepareRequestHeader(history, false, cfg, "system v1", tools); ok || dup != nil {
 		t.Fatalf("expected unchanged header to be skipped, got %#v", dup)

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"math/big"
 	"reflect"
 	"slices"
@@ -25,12 +26,33 @@ type HarnessLLMEvidence struct {
 	Interrupted bool
 }
 
+const HarnessTokenWriteTimeout = 250 * time.Millisecond
+
+func armModelStart(ctx context.Context, tx yourbatis.Executor, lease HarnessTurnLease, events []SessionEvent) error {
+	a := *lease.LedgerArm
+	if a.Ref != lease.Ref || a.Epoch != lease.Epoch || !a.Recoverable || !slices.ContainsFunc(events, func(event SessionEvent) bool {
+		return event.EventType == "span.model_request_start" && event.ExternalID == a.StartID
+	}) {
+		return ErrInvalidState
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, HarnessTokenWriteTimeout)
+	defer cancel()
+	if err := armHarnessLLM(writeCtx, tx, a); err != nil {
+		return errors.Join(ErrHarnessLedgerArm, err)
+	}
+	return nil
+}
+
 func (d *DB) ArmHarnessLLM(ctx context.Context, a HarnessLLMAttempt) error {
+	return armHarnessLLM(ctx, d.mapperDB, a)
+}
+
+func armHarnessLLM(ctx context.Context, executor yourbatis.Executor, a HarnessLLMAttempt) error {
 	price, err := json.Marshal(a.Price)
 	if err != nil {
 		return err
 	}
-	n, err := NewHarnessLLMMapper(d.mapperDB).Arm(ctx, a, price)
+	n, err := NewHarnessLLMMapper(executor).Arm(ctx, a, price)
 	if err == nil && n != 1 {
 		return ErrInvalidState
 	}
@@ -82,6 +104,24 @@ func (d *DB) waitForLedgerReplay(ctx context.Context, lease HarnessTurnLease) er
 		}
 	}
 	return ctx.Err()
+}
+
+func bindHarnessLedgerEvents(ctx context.Context, executor yourbatis.Executor, lease HarnessTurnLease, events []SessionEvent) ([]SessionEvent, error) {
+	if lease.LedgerReplay != nil {
+		if err := replayHarnessLedger(ctx, executor, lease, events); err != nil {
+			return nil, err
+		}
+		lease.LedgerAttemptUUID = lease.LedgerReplay.Attempt.UUID
+	}
+	if lease.LedgerAttemptUUID != "" {
+		events = slices.Clone(events)
+		for i := range events {
+			if events[i].EventType == "span.model_request_end" {
+				events[i].ledgerAttemptUUID = lease.LedgerAttemptUUID
+			}
+		}
+	}
+	return events, nil
 }
 
 func replayHarnessLedger(ctx context.Context, tx yourbatis.Executor, lease HarnessTurnLease, events []SessionEvent) error {

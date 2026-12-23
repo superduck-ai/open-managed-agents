@@ -11,6 +11,7 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
@@ -27,13 +28,40 @@ func (r *Runner) InitializeCloudHarnessSession(ctx context.Context, env db.Envir
 	return err
 }
 
+type activeCloudHarnessCreator interface {
+	CreateActiveCloudHarnessCodeSession(
+		context.Context,
+		codesessions.ManagedAgentCreateInput,
+		func(codeSessionID, publicSessionID, sdkURLPath string) (json.RawMessage, error),
+	) (codesessions.ManagedAgentCreateResult, error)
+}
+
 func (r *Runner) initializeCloudHarnessSessionRun(ctx context.Context, run *runnerRun, env db.Environment, session db.Session) error {
-	preparation, err := r.prepareManagedAgentLaunchForSession(ctx, env, session)
+	preparation, err := r.prepareNewCloudHarnessLaunch(ctx, env, session)
 	if err != nil {
 		return err
 	}
-	run.markRecovered(isRecoveryLaunch(preparation))
+	run.markRecovered(false)
 	ctx = run.begin(ctx, "code_session")
+	if creator, ok := r.codeSessions.(activeCloudHarnessCreator); ok && session.Status == "idle" {
+		_, err := creator.CreateActiveCloudHarnessCodeSession(ctx, codesessions.ManagedAgentCreateInput{
+			Session:                    preparation.Session,
+			Environment:                env,
+			Model:                      modelIDFromAgentSnapshot(preparation.Session.AgentSnapshot),
+			Title:                      preparation.Title,
+			WorkDir:                    preparation.WorkDir,
+			PermissionMode:             "bypassPermissions",
+			DangerouslySkipPermissions: true,
+			Config:                     preparation.SessionConfig,
+		}, func(codeSessionID, publicSessionID, sdkURLPath string) (json.RawMessage, error) {
+			return managedAgentRuntimeMetadataPatch(managedAgentRuntimeLaunch{
+				CodeSessionID:   codeSessionID,
+				PublicSessionID: publicSessionID,
+				SDKURLPath:      sdkURLPath,
+			})
+		})
+		return err
+	}
 	launch, err := r.createManagedAgentRuntimeLaunch(ctx, env, db.EnvironmentWork{}, *preparation)
 	if err != nil {
 		return err

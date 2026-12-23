@@ -245,8 +245,12 @@ func TestHarnessMCPProxyServerBindingAndSubagentRootTurnPostgres(t *testing.T) {
 	}
 	if _, err := env.database.RecordHarnessModelEvents(env.ctx, rootClaim.Lease, rootClaim.CodeSession, db.HarnessModelEnd, nil, &db.HarnessModelCompletion{
 		UserText: "run tools",
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{deniedCall, allowedCall}},
-		Pending:  harness.ToolWork{Calls: []harness.ToolCall{deniedCall, allowedCall}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(deniedCall), harness.ToolCallAssistantBlock(allowedCall)},
+		),
+
+		Pending: harness.ToolWork{Calls: []harness.ToolCall{deniedCall, allowedCall}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -323,8 +327,11 @@ func TestHarnessMCPProxyServerBindingAndSubagentRootTurnPostgres(t *testing.T) {
 	}
 	if _, err := env.database.RecordHarnessModelEvents(env.ctx, parentClaim.Lease, parentClaim.CodeSession, db.HarnessModelEnd, nil, &db.HarnessModelCompletion{
 		UserText: "delegate",
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{subCall}},
-		Pending:  harness.ToolWork{Calls: []harness.ToolCall{subCall}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(subCall)}),
+
+		Pending: harness.ToolWork{Calls: []harness.ToolCall{subCall}},
 	}); err != nil {
 		t.Fatal(err)
 	}

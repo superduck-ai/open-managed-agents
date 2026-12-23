@@ -96,9 +96,7 @@ func TestHarnessPromptCachingAndCompactionPrefixReuse(t *testing.T) {
 	}
 	lastUser := cloudharness.UserMessage{Text: "continue"}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "inspect repo"},
-		cloudharness.AssistantMessage{Text: "checking files"},
-		lastUser,
+		cloudharness.UserMessage{Text: "inspect repo"}, cloudharness.TextAssistantMessage("checking files"), lastUser,
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: lastUser}}
 
@@ -106,11 +104,11 @@ func TestHarnessPromptCachingAndCompactionPrefixReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	stepCtx := withStepScope(t.Context(), stepScope{
-		claim: claim,
-		model: cfg,
-	})
-	if _, err := worker.summarizeCompactionRegion(stepCtx, compactionbasic.SummarizationInput{
+	step, err := worker.newStepExecution(t.Context(), stepParams{claim: claim, model: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.summarizeCompactionRegion(t.Context(), step, compactionbasic.SummarizationInput{
 		SystemPrompt: "Compaction summarizer system prompt.",
 		Messages:     history,
 		MaxTokens:    512,
@@ -125,7 +123,7 @@ func TestHarnessPromptCachingAndCompactionPrefixReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	compactionHistory := append(slices.Clone(history), cloudharness.UserMessage{Text: codesessions.HarnessSummaryUserPrompt() + "\n\n" + summaryPrompt})
-	if err := compactionWorker.runCompactionStream(stepCtx, claim, cfg, compactionHistory); err != nil {
+	if err := compactionWorker.runCompactionStream(t.Context(), step, claim, claim.Session, cfg, compactionHistory, 7); err != nil {
 		t.Fatal(err)
 	}
 
@@ -464,7 +462,7 @@ func TestHarnessMCPToolOrderingPrefixStability(t *testing.T) {
 	claim := db.HarnessTurnClaim{
 		CodeSession: db.CodeSession{ExternalID: "cs-mcp"},
 	}
-	pipeline, err := (&Worker{}).stepPipeline()
+	coreTools, err := (&Worker{}).baseToolRegistry()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,13 +476,13 @@ func TestHarnessMCPToolOrderingPrefixStability(t *testing.T) {
 		{Name: "mcp__srv__zeta", Description: "z tool", InputSchema: json.RawMessage(`{"properties":{"a":{"type":"number"},"b":{"type":"string"}},"type":"object"}`)},
 	}
 
-	stepA, _, err := composeToolStep(t.Context(), pipeline, session, claim, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
+	stepA, _, err := composeToolStep(t.Context(), coreTools, session, claim, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
 		return sessioncontract.HarnessMCPToolsResponse{Tools: mcpToolsOrderA}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	stepB, _, err := composeToolStep(t.Context(), pipeline, session, claim, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
+	stepB, _, err := composeToolStep(t.Context(), coreTools, session, claim, func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
 		return sessioncontract.HarnessMCPToolsResponse{Tools: mcpToolsOrderB}, nil
 	})
 	if err != nil {
@@ -568,9 +566,7 @@ func TestHarnessCompactionKVCacheGaps(t *testing.T) {
 	}
 	lastUser := cloudharness.UserMessage{Text: "continue"}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "inspect repo"},
-		cloudharness.AssistantMessage{Text: "checking files"},
-		lastUser,
+		cloudharness.UserMessage{Text: "inspect repo"}, cloudharness.TextAssistantMessage("checking files"), lastUser,
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "sess-gap", Content: lastUser}}
 
@@ -583,8 +579,11 @@ func TestHarnessCompactionKVCacheGaps(t *testing.T) {
 	}
 	historyWithHeader := append(persistedHeader, history...)
 
-	stepCtx := withStepScope(t.Context(), stepScope{claim: claim, model: cfg})
-	if _, err := workerA.summarizeCompactionRegion(stepCtx, compactionbasic.SummarizationInput{
+	step, err := workerA.newStepExecution(t.Context(), stepParams{claim: claim, model: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workerA.summarizeCompactionRegion(t.Context(), step, compactionbasic.SummarizationInput{
 		SystemPrompt: "Compaction summarizer system prompt.",
 		Messages:     historyWithHeader,
 		MaxTokens:    512,
@@ -599,7 +598,7 @@ func TestHarnessCompactionKVCacheGaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	compactionHistory := append(slices.Clone(historyWithHeader), cloudharness.UserMessage{Text: codesessions.HarnessSummaryUserPrompt() + "\n\n" + summaryPrompt})
-	if err := workerB.runCompactionStream(stepCtx, claim, cfg, compactionHistory); err != nil {
+	if err := workerB.runCompactionStream(t.Context(), step, claim, claim.Session, cfg, compactionHistory, 7); err != nil {
 		t.Fatal(err)
 	}
 

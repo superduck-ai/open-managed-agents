@@ -21,12 +21,12 @@ func TestHarnessThreadStateRollbackPostgres(t *testing.T) {
 	ref := claim.Lease.Ref
 	thread := harness.ThreadID(ref.SessionUUID)
 	conversation := store.HarnessConversation(claim.Lease)
-	execClaimTest(t, ctx, database, `ALTER TABLE harness_thread_state ADD CHECK (version = 0)`)
+	execClaimTest(t, ctx, database, `ALTER TABLE harness_thread_context ADD CHECK (version = 0)`)
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	var pgError *pgconn.PgError
-	completion := &HarnessModelCompletion{UserText: "write then fail", Message: harness.AssistantMessage{Text: "not committed"}}
+	completion := &HarnessModelCompletion{UserText: "write then fail", Message: harness.TextAssistantMessage("not committed")}
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, nil, completion); !errors.As(err, &pgError) || pgError.Code != "23514" {
 		t.Fatalf("expected a state constraint failure after appending history: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestHarnessModelEndPersistsTokenAnchorAtomicallyPostgres(t *testing.T) {
 	}
 	completion := &HarnessModelCompletion{
 		UserText:    "hello",
-		Message:     harness.AssistantMessage{Text: "world"},
+		Message:     harness.TextAssistantMessage("world"),
 		TokenAnchor: wantAnchor,
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, completion); err != nil {
@@ -108,7 +108,7 @@ func TestHarnessCompactionCommitClearsTokenAnchorAndPrunesOffloadsAtomicallyPost
 		CreatedAt: now, ProcessedAt: now,
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
-		Message:             harness.AssistantMessage{Text: "Final reply"},
+		Message:             harness.TextAssistantMessage("Final reply"),
 		UserText:            "Original question",
 		Compact:             true,
 		PreCompactionTokens: 165_000,
@@ -132,7 +132,8 @@ func TestHarnessCompactionCommitClearsTokenAnchorAndPrunesOffloadsAtomicallyPost
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, compactionClaim.Lease, compactionClaim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		CompactionSummary: "Compacted checkpoint summary",
+		CompactedThroughSeq: compactionClaim.Watermark.TailSeq,
+		CompactionSummary:   "Compacted checkpoint summary",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -208,10 +209,14 @@ func TestHarnessThreadStateRoundTripPostgres(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var stateRows int
-	err = database.QueryRowContext(ctx, "SELECT count(*) FROM harness_thread_state WHERE session_uuid = $1", ref.SessionUUID).Scan(&stateRows)
-	if err != nil || stateRows != 0 {
-		t.Fatalf("state rows after session removal = %d, %v", stateRows, err)
+	var stateRows, contextRows, leaseRows, wakeRows int
+	err = database.QueryRowContext(ctx, `SELECT
+		(SELECT count(*) FROM harness_thread_state WHERE session_uuid = $1),
+		(SELECT count(*) FROM harness_thread_context WHERE session_uuid = $1),
+		(SELECT count(*) FROM harness_thread_leases WHERE session_uuid = $1),
+		(SELECT count(*) FROM harness_thread_wakes WHERE session_uuid = $1)`, ref.SessionUUID).Scan(&stateRows, &contextRows, &leaseRows, &wakeRows)
+	if err != nil || stateRows != 0 || contextRows != 0 || leaseRows != 0 || wakeRows != 0 {
+		t.Fatalf("rows after session removal: state=%d context=%d lease=%d wake=%d err=%v", stateRows, contextRows, leaseRows, wakeRows, err)
 	}
 }
 

@@ -101,7 +101,7 @@ func TestImageOffloadRejectsInvalidRecentLimitAndMalformedSelections(t *testing.
 		t.Fatalf("repeated offload err = %v, want already offloaded", err)
 	}
 
-	assistantHistory := []harness.Message{harness.AssistantMessage{Text: "hi"}}
+	assistantHistory := []harness.Message{harness.TextAssistantMessage("hi")}
 	if _, err := imageoffload.ApplyTargets(assistantHistory, []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}}); !errors.Is(err, imageoffload.ErrInvalidSelection) || !strings.Contains(err.Error(), "must be user message or tool result") {
 		t.Fatalf("assistant target err = %v, want user/tool target rejection", err)
 	}
@@ -270,7 +270,7 @@ func TestImageOffloadPreservesImmutabilityAndAdvancesAcrossRetries(t *testing.T)
 		if nextErr != nil {
 			return harness.ModelAttemptResult{}, nextErr
 		}
-		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "sent"}}}, nil
+		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("sent")}}, nil
 	})
 	if err != nil || outcome.Attempts != 3 {
 		t.Fatalf("repeat offload outcome = (%+v, %v), want 3 attempts", outcome, err)
@@ -304,12 +304,15 @@ func TestImageOffloadHandlesToolResultsAndSummarySpanRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	history := []harness.Message{
-		harness.AssistantMessage{Calls: []harness.ToolCall{
-			{ID: "empty", Name: "read_image", Arguments: "{}"},
-			{ID: "shot", Name: "read_image", Arguments: "{}"},
-			{ID: "inner", Name: "read_image", Arguments: "{}"},
-		}},
+	history := []harness.Message{harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ToolCallAssistantBlock(harness.ToolCall{ID: "empty", Name: "read_image", Arguments: "{}"}), harness.ToolCallAssistantBlock(harness.
+		ToolCall{ID: "shot",
+		Name: "read_image",
+
+		Arguments: "{}"}), harness.ToolCallAssistantBlock(harness.ToolCall{ID: "inner",
+		Name: "read_image", Arguments: "{}"})}),
+
 		harness.ToolResult{CallID: "empty", Text: "no image"},
 		harness.ToolResult{CallID: "shot", Media: []harness.ToolMedia{{MediaType: "image/png", Data: "first"}}},
 		harness.ToolResult{CallID: "inner", Media: []harness.ToolMedia{{MediaType: "image/png", Data: "second"}}},
@@ -325,7 +328,7 @@ func TestImageOffloadHandlesToolResultsAndSummarySpanRecovery(t *testing.T) {
 			return harness.ModelAttemptResult{}, &imageoffload.RequiredError{OffloadImages: 1}
 		}
 		retryHistory = req.History
-		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "ok"}}}, nil
+		return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("ok")}}, nil
 	})
 	if err != nil || attempts != 2 {
 		t.Fatalf("tool image offload err=%v attempts=%d", err, attempts)
@@ -339,12 +342,7 @@ func TestImageOffloadHandlesToolResultsAndSummarySpanRecovery(t *testing.T) {
 
 	spanEngine := imageoffload.NewEngine(imageoffload.EngineOptions{})
 	spanHistory := []harness.Message{
-		harness.UserMessage{Blocks: []harness.UserContentBlock{{Type: "text", Text: strings.Repeat("before ", 60)}, testImageBlock("outside-before")}},
-		harness.AssistantMessage{Text: "before"},
-		harness.UserMessage{Blocks: []harness.UserContentBlock{{Type: "text", Text: strings.Repeat("selected ", 120)}, testImageBlock("first"), testImageBlock("second")}},
-		harness.AssistantMessage{Text: "selected"},
-		harness.UserMessage{Blocks: []harness.UserContentBlock{{Type: "text", Text: strings.Repeat("after ", 60)}, testImageBlock("outside-after")}},
-		harness.AssistantMessage{Text: "after"},
+		harness.UserMessage{Blocks: []harness.UserContentBlock{{Type: "text", Text: strings.Repeat("before ", 60)}, testImageBlock("outside-before")}}, harness.TextAssistantMessage("before"), harness.UserMessage{Blocks: []harness.UserContentBlock{{Type: "text", Text: strings.Repeat("selected ", 120)}, testImageBlock("first"), testImageBlock("second")}}, harness.TextAssistantMessage("selected"), harness.UserMessage{Blocks: []harness.UserContentBlock{{Type: "text", Text: strings.Repeat("after ", 60)}, testImageBlock("outside-after")}}, harness.TextAssistantMessage("after"),
 	}
 	var summaryOffloaded [][]string
 	compactEngine, err := basic.NewEngine(basic.Options{
@@ -403,8 +401,7 @@ func TestImageOffloadHandlesToolResultsAndSummarySpanRecovery(t *testing.T) {
 		ThreadID: "t-recover",
 		Target:   basic.ModelTarget{Provider: "mock", Model: "mock"},
 		History: []harness.Message{
-			harness.UserMessage{Blocks: []harness.UserContentBlock{{Type: "text", Text: strings.Repeat("details ", 400)}, testImageBlock("first"), testImageBlock("second")}},
-			harness.AssistantMessage{Text: "answer"},
+			harness.UserMessage{Blocks: []harness.UserContentBlock{{Type: "text", Text: strings.Repeat("details ", 400)}, testImageBlock("first"), testImageBlock("second")}}, harness.TextAssistantMessage("answer"),
 		},
 	}, "")
 	if err != nil || res == nil || summaryCalls != 2 {
@@ -498,10 +495,8 @@ func (e testPreStepExtension) Register(b *harness.ExtensionBuilder) error {
 	return nil
 }
 
-func TestImageOffloadEngineBoundsDecisionsWithLRU(t *testing.T) {
-	engine := imageoffload.NewEngine(imageoffload.EngineOptions{
-		MaxThreads: 2,
-	})
+func TestImageOffloadEngineIsolatesActiveThreadDecisions(t *testing.T) {
+	engine := imageoffload.NewEngine(imageoffload.EngineOptions{})
 	pipeline, err := harness.NewExtensionBuilder().Use(engine).Build()
 	if err != nil {
 		t.Fatal(err)
@@ -518,26 +513,33 @@ func TestImageOffloadEngineBoundsDecisionsWithLRU(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if !markedImageFlags(engine.ApplyRecorded("t1", history))[0] {
+		t.Fatal("expected t1 recorded decision to apply")
+	}
+	if got := engine.Decisions("t2"); got != nil {
+		t.Fatalf("expected inactive thread t2 decisions to be nil, got %+v", got)
+	}
+	if markedImageFlags(engine.ApplyRecorded("t2", history))[0] {
+		t.Fatal("expected inactive thread t2 history to remain unmarked")
+	}
+
 	engine.ReplaceRecorded("t2", []imageoffload.Decision{{
 		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
 	}})
 
-	projected := engine.ApplyRecorded("t1", history)
-	if !markedImageFlags(projected)[0] {
-		t.Fatal("expected t1 recorded decision to apply before eviction")
+	if got := engine.Decisions("t1"); got != nil {
+		t.Fatalf("expected previous thread t1 decisions to be replaced, got %+v", got)
+	}
+	if got := engine.Decisions("t2"); len(got) != 1 {
+		t.Fatalf("expected active thread t2 decisions to remain, got %+v", got)
 	}
 
-	engine.ReplaceRecorded("t3", []imageoffload.Decision{{
-		Targets: []imageoffload.Target{{MessageIndex: 0, ImageIndexes: []int{0}}},
-	}})
-
+	engine.Reset("t1")
+	if got := engine.Decisions("t2"); len(got) != 1 {
+		t.Fatalf("resetting non-active thread t1 must not clear t2, got %+v", got)
+	}
+	engine.Reset("t2")
 	if got := engine.Decisions("t2"); got != nil {
-		t.Fatalf("expected least-recently-used t2 to be evicted, got %+v", got)
-	}
-	if got := engine.Decisions("t1"); len(got) != 1 {
-		t.Fatalf("expected promoted t1 to remain cached, got %+v", got)
-	}
-	if got := engine.Decisions("t3"); len(got) != 1 {
-		t.Fatalf("expected newly inserted t3 to remain cached, got %+v", got)
+		t.Fatalf("expected Reset(t2) to clear decisions, got %+v", got)
 	}
 }

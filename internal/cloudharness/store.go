@@ -2,7 +2,12 @@ package cloudharness
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
+)
+
+var (
+	ErrInvalidHistoryOrder = errors.New("history bounds must be nonnegative")
+	ErrHistoryPruned       = errors.New("requested history range has been pruned")
 )
 
 type ThreadID string
@@ -47,30 +52,4 @@ type UserChoice struct {
 
 type InputSender interface {
 	SendToInputQueue(ctx context.Context, message InputMessage, dedupID string) error
-}
-
-type ConversationStore interface {
-	EnsureRootThread(ctx context.Context, threadID ThreadID) error
-	ThreadExists(ctx context.Context, threadID ThreadID) (bool, error)
-	LoadHistoryUpTo(ctx context.Context, threadID ThreadID, startFrom, upTo *int64) ([]Message, error)
-	LoadHistory(ctx context.Context, threadID ThreadID) (history []Message, compactedUpTo *int64, err error)
-	AppendMessages(ctx context.Context, threadID ThreadID, messages []MessageWithID) error
-	SpawnThread(ctx context.Context, parentThreadID ThreadID, spawnToolCallID ToolCallID) (ThreadID, error)
-	IsThreadClosed(ctx context.Context, threadID ThreadID) (bool, error)
-	CloseThread(ctx context.Context, threadID ThreadID) error
-	GetThreadParentInfo(ctx context.Context, threadID ThreadID) (*ThreadParentInfo, error)
-	GetAncestorChain(ctx context.Context, threadID ThreadID) ([]Ancestor, error)
-	MarkThreadAsCompaction(ctx context.Context, threadID ThreadID) error
-	IsCompactionThread(ctx context.Context, threadID ThreadID) (bool, error)
-	SaveCompactionSummary(ctx context.Context, threadID ThreadID, summary string, upToOrder int64) error
-	LoadLatestCompactionSummaryUpTo(ctx context.Context, threadID ThreadID, upToOrder *int64) (*CompactionSummary, error)
-}
-
-type StateStore interface {
-	GetMetadata(ctx context.Context, rootThreadID ThreadID) (json.RawMessage, error)
-	SetMetadata(ctx context.Context, rootThreadID ThreadID, metadata json.RawMessage) error
-	AddPendingUserChoice(ctx context.Context, threadID ThreadID, choice UserChoice) error
-	RemovePendingUserChoice(ctx context.Context, threadID ThreadID, choiceID ChoiceID) error
-	GetPendingUserChoices(ctx context.Context, threadID ThreadID) ([]UserChoice, error)
-	IsThreadStopped(ctx context.Context, threadID ThreadID) (bool, error)
 }

@@ -35,7 +35,7 @@
     finished_at
  </sql>
  <sql id="scope">organization_uuid = #{scope.OrganizationUUID} AND workspace_uuid = #{scope.WorkspaceUUID}</sql>
- <select id="LockWorker" result="optional" resultType="string">
+ <sql id="workerSession">
  SELECT cs.uuid AS uuid FROM code_sessions cs
  JOIN sessions s ON s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid AND s.workspace_uuid = cs.workspace_uuid
  WHERE cs.organization_uuid = #{scope.OrganizationUUID} AND cs.workspace_uuid = #{scope.WorkspaceUUID}
@@ -51,7 +51,55 @@
      ))
  )
  AND cs.status = 'active' AND cs.deleted_at IS NULL AND s.deleted_at IS NULL AND s.status &lt;&gt; 'terminated'
+ </sql>
+ <select id="LockWorker" result="optional" resultType="string">
+ <include refid="workerSession"/>
  FOR SHARE OF cs
+ </select>
+ <sql id="interruptAssignments">
+ state = CASE WHEN c.state = 'running' THEN 'cancel_requested'
+              WHEN c.state IN ('pending','dispatched') THEN 'cancelled' ELSE c.state END,
+ cancel_requested_at = CASE WHEN c.state IN ('pending','dispatched','running') THEN NOW() ELSE c.cancel_requested_at END,
+ cancel_reason = CASE WHEN c.state IN ('pending','dispatched','running') THEN 'user' ELSE c.cancel_reason END,
+ stop_grace_until = CASE WHEN c.state = 'running' THEN NOW() + #{graceSeconds} * INTERVAL '1 second' ELSE c.stop_grace_until END,
+ lease_expires_at = CASE WHEN c.state IN ('pending','dispatched') THEN NULL ELSE c.lease_expires_at END,
+ finished_at = CASE WHEN c.state IN ('pending','dispatched') THEN NOW() ELSE c.finished_at END,
+ updated_at = NOW()
+ </sql>
+ <select id="InterruptWorkerCall" result="optional" resultType="sandboxInterruptRow">
+ WITH worker AS (
+   <include refid="workerSession"/>
+   AND s.uuid = #{sessionUUID} FOR SHARE OF cs
+ ), stopped AS (
+   INSERT INTO sandbox_tool_calls AS c
+     (organization_uuid,workspace_uuid,code_session_uuid,external_id,thread_id,worker_epoch,
+      tool_name,input,state,deadline_at,cancel_requested_at,finished_at,finalize_timeout_ms)
+   SELECT #{scope.OrganizationUUID},#{scope.WorkspaceUUID},worker.uuid,#{scope.CallID},#{scope.ThreadID},#{scope.WorkerEpoch},
+          '','{}','cancelled',NOW(),NOW(),NOW(),0
+   FROM worker WHERE true
+   ON CONFLICT (code_session_uuid,thread_id,external_id) DO UPDATE SET
+   <include refid="interruptAssignments"/>
+   WHERE c.organization_uuid = EXCLUDED.organization_uuid AND c.workspace_uuid = EXCLUDED.workspace_uuid
+   RETURNING c.uuid, c.code_session_uuid, c.sandbox_uuid, c.attempt, c.state, c.cancel_reason
+ )
+ SELECT uuid, code_session_uuid, sandbox_uuid, attempt, state, cancel_reason FROM stopped
+ </select>
+ <select id="InterruptLinkedCalls" resultType="sandboxInterruptRow">
+ WITH locked AS (
+   SELECT uuid, code_session_uuid, sandbox_uuid, attempt FROM sandbox_tool_calls
+   WHERE organization_uuid = #{ref.OrganizationUUID} AND workspace_uuid = #{ref.WorkspaceUUID}
+   AND <foreach collection="calls" item="call" open="(" separator=" OR " close=")">
+   (uuid = #{call.UUID} AND external_id = #{call.ExternalID})
+   </foreach>
+   ORDER BY uuid FOR UPDATE
+ ), stopped AS (
+   UPDATE sandbox_tool_calls AS c SET <include refid="interruptAssignments"/>
+   FROM locked WHERE c.uuid = locked.uuid AND c.state IN ('pending','dispatched','running')
+   RETURNING c.uuid, c.state, c.cancel_reason
+ )
+ SELECT locked.uuid, locked.code_session_uuid, locked.sandbox_uuid, locked.attempt,
+        COALESCE(stopped.state, '') AS state, stopped.cancel_reason
+ FROM locked LEFT JOIN stopped ON stopped.uuid = locked.uuid
  </select>
  <select id="LockHarnessSession" result="optional" resultType="string">
  SELECT cs.uuid AS uuid FROM code_sessions cs
@@ -63,7 +111,7 @@
  AND cs.status = 'active' AND cs.deleted_at IS NULL AND s.deleted_at IS NULL AND s.archived_at IS NULL AND s.status &lt;&gt; 'terminated'
  FOR SHARE OF cs
  </select>
- <select id="LockSandbox" result="optional" resultType="string">
+ <sql id="activeSandboxSession">
  SELECT cs.uuid AS uuid FROM code_sessions cs
  JOIN sessions s ON s.uuid = cs.session_uuid AND s.organization_uuid = cs.organization_uuid AND s.workspace_uuid = cs.workspace_uuid
  JOIN environment_sandboxes sandbox ON sandbox.organization_uuid = cs.organization_uuid AND sandbox.workspace_uuid = cs.workspace_uuid AND sandbox.environment_uuid = cs.environment_uuid
@@ -73,7 +121,18 @@
  AND cs.status = 'active' AND cs.deleted_at IS NULL AND s.deleted_at IS NULL AND s.status &lt;&gt; 'terminated'
  AND sandbox.state = 'running' AND sandbox.provider_sandbox_id IS NOT NULL
  AND ((sandbox.work_uuid IS NULL AND sandbox.code_session_uuid = cs.uuid AND s.execution_runtime = 'cloud_harness') OR (sandbox.work_uuid IS NOT NULL AND work.uuid IS NOT NULL))
+ </sql>
+ <select id="LockSandbox" result="optional" resultType="string">
+ <include refid="activeSandboxSession"/>
  FOR SHARE OF sandbox
+ </select>
+ <select id="InspectActive" result="optional" resultType="sandboxToolCallRow">
+ SELECT <include refid="columns"/> FROM sandbox_tool_calls
+ WHERE <include refid="scope"/> AND uuid = #{callUUID}
+ AND sandbox_uuid = #{scope.SandboxUUID} AND attempt = #{attempt}
+ AND code_session_uuid = (<include refid="activeSandboxSession"/>)
+ AND state IN ('dispatched', 'running', 'cancel_requested')
+ AND LEAST(deadline_at, lease_expires_at, stop_grace_until) &gt; NOW()
  </select>
  <select id="Find" result="optional" resultType="sandboxToolCallRow">
  SELECT <include refid="columns"/> FROM sandbox_tool_calls
@@ -182,6 +241,14 @@
     finished_at = #{row.FinishedAt}
  WHERE uuid = #{row.UUID} AND organization_uuid = #{row.OrganizationUUID} AND workspace_uuid = #{row.WorkspaceUUID}
  </update>
+ <select id="Stops" resultType="sandboxStopRow">
+ SELECT uuid, attempt, cancel_reason FROM sandbox_tool_calls
+ WHERE <include refid="scope"/> AND code_session_uuid = #{codeSessionUUID}
+ AND sandbox_uuid = #{scope.SandboxUUID} AND state = 'cancel_requested'
+ AND <foreach collection="watches" item="watch" open="(" separator=" OR " close=")">
+ (uuid = #{watch.UUID} AND attempt = #{watch.Attempt})
+ </foreach>
+ </select>
  <select id="Claim" resultType="sandboxToolCallRow">
  SELECT <include refid="columns"/> FROM sandbox_tool_calls WHERE <include refid="scope"/> AND code_session_uuid = #{codeSessionUUID} AND state = 'pending' AND deadline_at &gt; #{now} ORDER BY id LIMIT #{limit} FOR UPDATE SKIP LOCKED
  </select>

@@ -35,6 +35,17 @@ func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Requ
 		session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime &&
 		changes.HarnessEvaluated
 	if !changes.Replayed {
+		for _, signal := range changes.HarnessControlSignals {
+			h.codeSessions.PublishSandboxCancellations(r.Context(), signal.SandboxCancellations)
+		}
+		earlyDispatch := harnessFastDispatch && len(changes.RetiredCodeSessionIDs) == 0 && len(changes.HarnessControlSignals) == 0
+		if earlyDispatch {
+			if err := h.codeSessions.DispatchHarnessInputChanges(r.Context(), session, changes); err != nil {
+				h.logger.ErrorContext(r.Context(), "dispatch harness session events", "session_id", session.ExternalID, "error", err)
+				recordSessionHandoffFailure(r.Context(), err)
+				return queueCodeSessionEventsError(err)
+			}
+		}
 		h.codeSessions.PurgeWorkerEvents(r.Context(), changes.RetiredCodeSessionIDs)
 		recordAcceptedSessionEvents(r.Context(), changes.Events)
 		h.publishSessionEvents(r.Context(), changes.Events)
@@ -42,7 +53,7 @@ func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Requ
 			for _, signal := range changes.HarnessControlSignals {
 				h.codeSessions.PublishHarnessControl(r.Context(), signal)
 			}
-			if harnessFastDispatch {
+			if harnessFastDispatch && !earlyDispatch {
 				if err := h.codeSessions.DispatchHarnessInputChanges(r.Context(), session, changes); err != nil {
 					h.logger.ErrorContext(r.Context(), "dispatch harness session events", "session_id", session.ExternalID, "error", err)
 					recordSessionHandoffFailure(r.Context(), err)
@@ -109,6 +120,9 @@ func (h *Handler) captureHarnessInterruptPreviews(ctx context.Context, session d
 			if thread.ParentThreadUUID != nil {
 				threadUUID = thread.UUID
 			}
+		}
+		if state, found, err := h.db.HarnessCurrentTurnState(ctx, session.UUID, threadUUID); err == nil && (!found || state != "running") {
+			continue
 		}
 		events[i].HarnessInterruptedText = h.codeSessions.CaptureHarnessInterruptPreview(ctx, session, threadUUID)
 	}

@@ -30,7 +30,7 @@ func TestHarnessTranscriptSegmentMapperBindings(t *testing.T) {
 			bound:     buildHarnessTranscriptSegmentMapperListSealCandidates(dialect, &afterUUID, &throughUUID, 1000, now, 100),
 			wantID:    "HarnessTranscriptSegmentMapper.ListSealCandidates", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"minEntries", "idleBefore", "afterThreadUUID", "throughThreadUUID", "limit"},
-			wantSQLFragments:  []string{"JOIN sessions s ON s.uuid = h.session_uuid", "h.tail_seq > h.sealed_through_seq", "s.deleted_at IS NULL", "COALESCE(h.latest_message_at", "last_entry.entry_seq = h.tail_seq", "h.thread_uuid >", "h.thread_uuid <=", "ORDER BY h.thread_uuid"},
+			wantSQLFragments:  []string{"SELECT h.session_uuid, h.thread_uuid", "JOIN sessions s ON s.uuid = h.session_uuid", "(h.tail_seq > h.sealed_through_seq) IS TRUE", "s.deleted_at IS NULL", "COALESCE(h.latest_message_at", "last_entry.entry_seq = h.tail_seq", "h.thread_uuid >", "h.thread_uuid <=", "ORDER BY h.thread_uuid"},
 		},
 		{
 			statement: harnessTranscriptSegmentMapperListEntrySizesStatement,
@@ -132,7 +132,7 @@ func TestHarnessTranscriptSegmentMapperBindings(t *testing.T) {
 			bound:     buildHarnessTranscriptSegmentMapperListPruneCandidates(dialect, nil, nil, now, 100),
 			wantID:    "HarnessTranscriptSegmentMapper.ListPruneCandidates", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"olderBefore", "limit"},
-			wantSQLFragments:  []string{"h.pruned_through_seq < LEAST(h.sealed_through_seq, h.compacted_through_seq)", "IN ('completed', 'failed', 'interrupted')", "e.entry_seq = h.pruned_through_seq + 1", "e.created_at <", "ORDER BY h.thread_uuid"},
+			wantSQLFragments:  []string{"(h.pruned_through_seq < LEAST(h.sealed_through_seq, h.compacted_through_seq)) IS TRUE", "IN ('completed', 'failed', 'interrupted')", "e.entry_seq = h.pruned_through_seq + 1", "e.created_at <", "ORDER BY h.thread_uuid"},
 		},
 		{
 			statement: harnessTranscriptSegmentMapperFindPruneStateStatement,

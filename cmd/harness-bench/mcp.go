@@ -41,7 +41,7 @@ func isTool(f string) bool {
 	return false
 }
 func needsTools(s *suite) bool {
-	return s.Profile == "doctor" || slices.ContainsFunc(s.Tasks, func(p plan) bool { return isTool(p.Fault) })
+	return s.Profile == "doctor" || (s.Profile == perfMatrixProfile && s.Strategy == perfToolBatch) || slices.ContainsFunc(s.Tasks, func(p plan) bool { return isTool(p.Fault) })
 }
 
 type operation struct {
@@ -152,6 +152,20 @@ func (s *simulator) mcp(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *simulator) apply(ctx context.Context, t *trial, op operation) bool {
+	if t.Fault == perfToolBatchFault {
+		st := t.extra.(*perfToolState)
+		if st.toolDelayMS > 0 {
+			timer := time.NewTimer(time.Duration(st.toolDelayMS) * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return false
+			}
+		}
+		st.toolCallsDone.Add(1)
+		return true
+	}
 	if !t.allowed.Load() {
 		s.log.fail(fmt.Errorf("%s: unauthorized MCP execution", t.ID))
 	}

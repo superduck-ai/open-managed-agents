@@ -240,7 +240,7 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 		return nil, ErrSessionToolUseNotPending
 	}
 	ref = row.reference(ref)
-	batch, err := mapper.ListToolBatch(ctx, ref, *row.ToolUUID)
+	batch, err := loadHarnessToolBatch(ctx, mapper, ref, *row.ToolUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +293,7 @@ func acceptHarnessChoiceTx(ctx context.Context, executor yourbatis.Executor, ses
 		running.EventType = "session.status_running"
 		running.ExternalID = derivedStatusEventID(event.ExternalID, running.EventType)
 	}
-	status, err := sessionStatusEventsTx(ctx, executor, session, primary, worker, running)
+	status, err := new(eventThreadChecks).sessionStatusEventsTx(ctx, executor, session, primary, worker, running)
 	return append(choiceEvents, status...), err
 }
 

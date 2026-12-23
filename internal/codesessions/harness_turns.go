@@ -11,6 +11,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
@@ -515,7 +516,54 @@ func (h *Handler) RunHarnessToolWorkerMaintenance(ctx context.Context) {
 	h.runHarnessToolWorkerMaintenance(ctx, time.Second)
 }
 
+func (h *Handler) tryLeadHarnessMaintenance(ctx context.Context, role string) bool {
+	if h == nil || h.service == nil || h.service.harnessMaintenanceLeader == nil {
+		return true
+	}
+	ok, err := h.service.harnessMaintenanceLeader.TryLead(ctx, role)
+	if err != nil {
+		if ctx.Err() == nil && h.logger != nil {
+			h.logger.WarnContext(ctx, "harness maintenance leader check failed", "role", role, "error", err)
+		}
+		return true
+	}
+	return ok
+}
+
+func (h *Handler) releaseHarnessMaintenanceLeader(role string) {
+	if h == nil || h.service == nil || h.service.harnessMaintenanceLeader == nil {
+		return
+	}
+	h.service.harnessMaintenanceLeader.Release(context.Background(), role)
+}
+
+func (h *Handler) runToolWorkerMaintenanceTick(ctx context.Context) {
+	if !h.tryLeadHarnessMaintenance(ctx, harnesslease.RoleToolMaintenance) {
+		return
+	}
+	if err := errors.Join(h.maintainHarnessMCPToolCalls(ctx), h.maintainHarnessSandboxProvisions(ctx)); err != nil && h.logger != nil {
+		h.logger.WarnContext(ctx, "harness tool worker maintenance failed", "error", err)
+	}
+}
+
+func (h *Handler) runTurnMaintenanceTick(ctx context.Context, publishReady, publishDispatchable func(context.Context) error) {
+	var errs []error
+	if h.tryLeadHarnessMaintenance(ctx, harnesslease.RoleResumeOutbox) {
+		errs = append(errs, publishReady(ctx))
+	}
+	if h.tryLeadHarnessMaintenance(ctx, harnesslease.RoleTurnOutbox) {
+		errs = append(errs, publishDispatchable(ctx), h.replayUnsettledHarnessToolEvents(ctx))
+	}
+	if h.service != nil && h.service.harnessToolExecutePublisher != nil && h.tryLeadHarnessMaintenance(ctx, harnesslease.RoleToolExecuteOutbox) {
+		errs = append(errs, h.publishDispatchableHarnessToolExecutions(ctx))
+	}
+	if err := errors.Join(errs...); err != nil && h.logger != nil {
+		h.logger.WarnContext(ctx, "harness turn publication failed", "error", err)
+	}
+}
+
 func (h *Handler) runHarnessToolWorkerMaintenance(ctx context.Context, interval time.Duration) {
+	defer h.releaseHarnessMaintenanceLeader(harnesslease.RoleToolMaintenance)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	resumeWake := h.service.harnessWake
@@ -533,14 +581,7 @@ func (h *Handler) runHarnessToolWorkerMaintenance(ctx context.Context, interval 
 				h.logger.WarnContext(ctx, "harness tool execute publication failed", "error", err)
 			}
 		case <-ticker.C:
-			if err := errors.Join(
-				h.publishDispatchableHarnessToolExecutions(ctx),
-				h.maintainHarnessMCPToolCalls(ctx),
-				h.maintainHarnessSandboxProvisions(ctx),
-				h.publishReadyHarnessResumesWithRoute(ctx, false),
-			); err != nil {
-				h.logger.WarnContext(ctx, "harness tool worker maintenance failed", "error", err)
-			}
+			h.runToolWorkerMaintenanceTick(ctx)
 		}
 	}
 }
@@ -556,11 +597,22 @@ func (h *Handler) runHarnessTurnMaintenanceLoop(
 	publishReady func(context.Context) error,
 	publishDispatchable func(context.Context) error,
 ) {
+	defer func() {
+		h.releaseHarnessMaintenanceLeader(harnesslease.RoleTurnOutbox)
+		h.releaseHarnessMaintenanceLeader(harnesslease.RoleResumeOutbox)
+		h.releaseHarnessMaintenanceLeader(harnesslease.RoleToolExecuteOutbox)
+	}()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	sweeperWake := make(chan struct{}, 1)
 	var sweeperWG sync.WaitGroup
 	sweeperWG.Go(func() {
+		if h.service != nil && h.service.harnessLeaseSweeper != nil {
+			h.runRedisHarnessExpiredTurnSweeper(ctx, interval, h.service.harnessLeaseSweeper, func() {
+				signalWake(sweeperWake)
+			})
+			return
+		}
 		h.runHarnessExpiredTurnSweeper(ctx, interval, recoverExpired, func() {
 			signalWake(sweeperWake)
 		})
@@ -593,19 +645,7 @@ func (h *Handler) runHarnessTurnMaintenanceLoop(
 				h.logger.WarnContext(ctx, "harness tool execute publication failed", "error", err)
 			}
 		case <-ticker.C:
-			var provisionErr error
-			if h.service != nil && h.service.harnessProvisionHandler != nil {
-				provisionErr = h.maintainHarnessSandboxProvisions(ctx)
-			}
-			if err := errors.Join(
-				publishReady(ctx),
-				publishDispatchable(ctx),
-				h.publishDispatchableHarnessToolExecutions(ctx),
-				h.replayUnsettledHarnessToolEvents(ctx),
-				provisionErr,
-			); err != nil && h.logger != nil {
-				h.logger.WarnContext(ctx, "harness turn publication failed", "error", err)
-			}
+			h.runTurnMaintenanceTick(ctx, publishReady, publishDispatchable)
 		}
 	}
 }
@@ -734,21 +774,38 @@ func (s *Service) scanReadyHarnessResumes(ctx context.Context, mu *sync.Mutex, s
 
 func (s *Service) publishWakeBatch(ctx context.Context, inputs []db.HarnessWake, allowDirect bool) (int, error) {
 	var publishErr error
-	published := 0
+	var deferred, published []db.HarnessWake
 	for _, input := range inputs {
 		if ctx.Err() != nil {
 			break
 		}
-		if err := s.publishHarnessWake(ctx, input, allowDirect); err != nil {
+		directAccepted, err := s.sendHarnessWakeMessage(ctx, input, allowDirect)
+		if err != nil {
 			publishErr = errors.Join(publishErr, err)
+			continue
+		}
+		if directAccepted {
+			deferred = append(deferred, input)
 		} else {
-			published++
+			published = append(published, input)
 		}
 	}
-	return published, publishErr
+	if s.db != nil {
+		if len(deferred) > 0 {
+			if err := s.db.DeferHarnessInputsFallbackBatch(ctx, deferred); err != nil {
+				publishErr = errors.Join(publishErr, err)
+			}
+		}
+		if len(published) > 0 {
+			if err := s.db.MarkHarnessInputsPublishedBatch(ctx, published); err != nil {
+				publishErr = errors.Join(publishErr, err)
+			}
+		}
+	}
+	return len(deferred) + len(published), publishErr
 }
 
-func (s *Service) publishHarnessWake(ctx context.Context, input db.HarnessWake, allowDirect bool) error {
+func (s *Service) sendHarnessWakeMessage(ctx context.Context, input db.HarnessWake, allowDirect bool) (bool, error) {
 	var content cloudharness.Input
 	switch input.Kind {
 	case db.HarnessChoiceResponse:
@@ -762,12 +819,16 @@ func (s *Service) publishHarnessWake(ctx context.Context, input db.HarnessWake, 
 	case db.HarnessTurnRecovery:
 		content = cloudharness.TurnRecovery{}
 	default:
-		return db.ErrInvalidState
+		return false, db.ErrInvalidState
 	}
 	ref := input.Turn
 	session := db.Session{UUID: ref.SessionUUID, WorkspaceUUID: ref.WorkspaceUUID, OrganizationUUID: ref.OrganizationUUID}
 	message := cloudharness.InputMessage{GroupID: cloudharness.ThreadID(ref.EffectiveThreadUUID()), Content: content}
-	directAccepted, err := sendHarnessInput(ctx, s.harnessInputs(session), message, input.InputUUID, allowDirect)
+	return sendHarnessInput(ctx, s.harnessInputs(session), message, input.InputUUID, allowDirect)
+}
+
+func (s *Service) publishHarnessWake(ctx context.Context, input db.HarnessWake, allowDirect bool) error {
+	directAccepted, err := s.sendHarnessWakeMessage(ctx, input, allowDirect)
 	if err != nil {
 		return err
 	}
@@ -909,11 +970,18 @@ func (s *Service) publishDispatchableHarnessTurnsWithRoute(ctx context.Context, 
 		return err
 	}
 	var publishErr error
+	toMark := make([]db.HarnessTurnRef, 0, len(turns))
 	for _, turn := range turns {
-		publishErr = errors.Join(publishErr, s.publishHarnessTurnWithRoute(ctx, turn, allowDirect, s.db.MarkHarnessTurnPublished))
+		publishErr = errors.Join(publishErr, s.publishHarnessTurnWithRoute(ctx, turn, allowDirect, func(_ context.Context, ref db.HarnessTurnRef) error {
+			toMark = append(toMark, ref)
+			return nil
+		}))
 		if ctx.Err() != nil {
 			break
 		}
+	}
+	if len(toMark) > 0 {
+		publishErr = errors.Join(publishErr, s.db.MarkHarnessTurnsPublishedBatch(ctx, toMark))
 	}
 	return publishErr
 }
@@ -934,16 +1002,17 @@ func (s *Service) publishHarnessTurnWithRoute(ctx context.Context, turn db.Harne
 			return err
 		}
 	}
-	if preparedBlocks, changed, err := s.PrepareHarnessTurnDocuments(ctx, turn.Ref, message.EventExternalID, message.Blocks); err != nil {
+	preparedBlocks, changed, err := s.PrepareHarnessTurnDocuments(ctx, turn.Ref, message.EventExternalID, message.Blocks)
+	if err != nil {
 		return err
-	} else if changed {
+	}
+	if changed {
 		message.Blocks = preparedBlocks
-		message.PayloadBlobUUID = nil
-		message.LegacyEvent = nil
-		if s.db != nil {
-			if err := s.db.UpdateHarnessTurnInputMessage(ctx, turn.Ref, message); err != nil {
-				return err
-			}
+	}
+	restoredText := turn.Message.NeedsRestore() && !message.NeedsRestore() && len(message.Blocks) == 0 && message.Text != ""
+	if s.db != nil && (changed || restoredText) {
+		if err := s.db.UpdateHarnessTurnInputMessage(ctx, turn.Ref, message); err != nil {
+			return err
 		}
 	}
 	ref := turn.Ref

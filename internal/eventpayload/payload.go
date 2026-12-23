@@ -136,27 +136,8 @@ func metadataString(raw json.RawMessage) *string {
 	return value
 }
 
-func needsBlobStorage(payload []byte) bool {
-	if ExceedsThreshold(len(payload)) {
-		return true
-	}
-	if !bytes.Contains(payload, []byte(`\u0000`)) {
-		return false
-	}
-	decoder := json.NewDecoder(bytes.NewReader(payload))
-	for {
-		token, err := decoder.Token()
-		if err != nil {
-			return false
-		}
-		if value, ok := token.(string); ok && strings.IndexByte(value, 0) >= 0 {
-			return true
-		}
-	}
-}
-
 func (s *Store) prepare(ctx context.Context, organizationUUID, workspaceUUID string, payload []byte, summary Summary) ([]byte, *string, error) {
-	if !needsBlobStorage(payload) {
+	if !storage.NeedsBlobStorage(payload) {
 		return payload, nil, nil
 	}
 	if len(payload) > MaxBytes {

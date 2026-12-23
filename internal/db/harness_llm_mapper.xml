@@ -77,10 +77,14 @@
   <sql id="recoverable">
     a.settlement_due IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM harness_thread_state h
+      JOIN harness_thread_leases l
+        ON l.session_uuid=h.session_uuid AND l.thread_uuid=h.thread_uuid
+       AND l.turn_uuid=h.execution_input_uuid AND l.worker_epoch=h.worker_epoch
       WHERE h.session_uuid=a.session_uuid AND h.thread_uuid=a.thread_uuid
         AND h.execution_input_uuid=a.turn_uuid AND h.worker_epoch=a.worker_epoch
-        AND h.execution->>'state'='running' AND h.lease_expires_at &gt; statement_timestamp()
-        AND CAST(h.execution->>'lease_until' AS timestamptz) &gt; statement_timestamp()
+        AND h.execution_state='running'
+        AND ((l.token_hash IS NOT NULL AND l.expires_at IS NULL)
+          OR l.expires_at &gt; statement_timestamp())
     )
   </sql>
   <sql id="recoveryCandidate">
@@ -128,14 +132,18 @@
       AND a.settlement_due IS NOT NULL
       AND NOT EXISTS (
         WITH locked AS MATERIALIZED (
-          SELECT h.execution,h.lease_expires_at FROM harness_thread_state h
+          SELECT h.execution_state,l.token_hash AS lease_token_hash,l.expires_at AS lease_expires_at
+          FROM harness_thread_state h
+          JOIN harness_thread_leases l
+            ON l.session_uuid=h.session_uuid AND l.thread_uuid=h.thread_uuid
+           AND l.turn_uuid=h.execution_input_uuid AND l.worker_epoch=h.worker_epoch
           WHERE h.session_uuid=a.session_uuid AND h.thread_uuid=a.thread_uuid
             AND h.execution_input_uuid=a.turn_uuid AND h.worker_epoch=a.worker_epoch
-          FOR UPDATE OF h
+          FOR UPDATE OF h, l
         )
-        SELECT 1 FROM locked WHERE execution->>'state'='running'
-          AND lease_expires_at &gt; clock_timestamp()
-          AND CAST(execution->>'lease_until' AS timestamptz) &gt; clock_timestamp()
+        SELECT 1 FROM locked WHERE execution_state='running'
+          AND ((lease_token_hash IS NOT NULL AND lease_expires_at IS NULL)
+            OR lease_expires_at &gt; clock_timestamp())
       )
     ORDER BY a.settlement_due,a.uuid LIMIT #{limit} FOR UPDATE OF a
     <if test="skipBusy">SKIP LOCKED</if>

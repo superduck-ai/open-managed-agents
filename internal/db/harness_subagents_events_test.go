@@ -122,21 +122,21 @@ func TestHarnessChoiceEventCopies(t *testing.T) {
 }
 
 func TestHarnessSubagentResultTextMaxTokensNotice(t *testing.T) {
-	plain := harnessSubagentResultText("sthr_child", "partial report", false)
-	if plain != "Subagent sthr_child:\npartial report" {
-		t.Fatalf("plain = %q", plain)
+	plain := sessioncontract.CompletedSubagent("sthr_child", "partial report", false)
+	if plain.ModelResult != "Subagent sthr_child:\npartial report" {
+		t.Fatalf("plain = %q", plain.ModelResult)
 	}
 
-	flagged := harnessSubagentResultText("sthr_child", "partial report", true)
-	if !strings.HasPrefix(flagged, "Subagent sthr_child:\npartial report") || !strings.HasSuffix(flagged, harnessSubagentMaxTokensNotice) {
-		t.Fatalf("flagged = %q", flagged)
+	flagged := sessioncontract.CompletedSubagent("sthr_child", "partial report", true)
+	if !strings.HasPrefix(flagged.ModelResult, "Subagent sthr_child:\npartial report") || !strings.HasSuffix(flagged.ModelResult, sessioncontract.SubagentMaxTokensNotice) {
+		t.Fatalf("flagged = %q", flagged.ModelResult)
 	}
 
-	oversized := harnessSubagentResultText("sthr_child", strings.Repeat("a", sessioncontract.HarnessToolResultMaxBytes+256), true)
+	oversized := sessioncontract.CompletedSubagent("sthr_child", strings.Repeat("a", sessioncontract.HarnessToolResultMaxBytes+256), true).ModelResult
 	if len(oversized) > sessioncontract.HarnessToolResultMaxBytes {
 		t.Fatalf("oversized len = %d, want <= %d", len(oversized), sessioncontract.HarnessToolResultMaxBytes)
 	}
-	if !strings.Contains(oversized, "\n[Subagent report truncated]") || !strings.HasSuffix(oversized, harnessSubagentMaxTokensNotice) {
+	if !strings.Contains(oversized, "\n[Subagent report truncated]") || !strings.HasSuffix(oversized, sessioncontract.SubagentMaxTokensNotice) {
 		t.Fatalf("oversized tail missing markers: %q", oversized[len(oversized)-160:])
 	}
 
@@ -153,9 +153,7 @@ func TestHarnessSubagentResultTextMaxTokensNotice(t *testing.T) {
 		primary,
 		child,
 		harnessToolRow{UUID: "tool-1", CallID: "call_1"},
-		"partial report",
 		flagged,
-		"end_turn",
 		time.Now().UTC(),
 	)
 	if err != nil {

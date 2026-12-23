@@ -25,6 +25,7 @@ type SessionResourceMapper interface {
 	SoftDeleteSessionResource(ctx context.Context, workspaceUUID, sessionExternalID, resourceExternalID string) (int64, error)
 
 	InsertDirectory(ctx context.Context, params sessionResourceDirectoryInsertParams) (int64, error)
+	InsertDirectoriesBatch(ctx context.Context, entries []sessionResourceDirectoryInsertParams) error
 	UpdateResourceFile(ctx context.Context, params sessionResourceFileWriteParams) error
 	InsertOwnedFileAndResource(ctx context.Context, params sessionResourceFileWriteParams) (int64, error)
 	RetireResource(ctx context.Context, params sessionResourceRetireParams) error
@@ -128,6 +129,7 @@ type sessionResourceDirectoryInsertParams struct {
 	OrganizationUUID   string
 	WorkspaceUUID      string
 	SessionUUID        string
+	SessionExternalID  string
 	EntryPath          string
 	ParentPath         string
 	Now                time.Time

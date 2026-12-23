@@ -105,13 +105,14 @@ func TestHarnessTurnQueueDispatchGateAndTerminalCleanupPostgres(t *testing.T) {
 		CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"content":[{"type":"text","text":"done"}]}`),
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
-		UserText: "read", Message: harness.AssistantMessage{Text: "done"},
+		UserText: "read", Message: harness.TextAssistantMessage("done"),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var revoked bool
-	if err := database.QueryRowContext(ctx, `SELECT lease_token_hash IS NULL AND lease_expires_at IS NULL
- FROM harness_thread_state WHERE session_uuid=$1 AND thread_uuid=$2`, first.SessionUUID, first.ThreadUUID).Scan(&revoked); err != nil || !revoked {
+	if err := database.QueryRowContext(ctx, `SELECT NOT EXISTS (
+		SELECT 1 FROM harness_thread_leases WHERE session_uuid=$1 AND thread_uuid=$2
+	)`, first.SessionUUID, first.ThreadUUID).Scan(&revoked); err != nil || !revoked {
 		t.Fatalf("model lease revoked = %t, %v", revoked, err)
 	}
 	if _, found, err := store.FindHarnessTurn(ctx, first); err != nil || found {

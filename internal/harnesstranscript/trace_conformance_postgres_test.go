@@ -183,8 +183,6 @@ func (r *transcriptSegmentsReplay) applyInit() error {
 	r.objects = &fakeSegmentStore{bucket: "oma-test", blobs: make(map[string][]byte)}
 	r.baseTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	policy := testPolicy()
-	policy.PruneEnabled = true
-	policy.DryRun = false
 	policy.TargetSegmentEntries = 1000
 	policy.OwnerTTL = 10 * time.Minute
 	policy.PruneMinAge = 24 * time.Hour
@@ -349,11 +347,18 @@ func (r *transcriptSegmentsReplay) opFinishTurn() error {
 		return err
 	}
 	if _, err := r.pool.Exec(r.ctx, `
-		UPDATE harness_thread_state
-		SET execution = jsonb_set(execution, '{state}', '"completed"'),
-		    lease_token_hash = NULL,
-		    lease_expires_at = NULL,
-		    version = version + 1
+		WITH updated AS (
+			UPDATE harness_thread_state
+			SET execution_state = 'completed'
+			WHERE session_uuid = $1 AND thread_uuid = $1
+			RETURNING session_uuid, thread_uuid
+		), deleted_lease AS (
+			DELETE FROM harness_thread_leases l
+			USING updated u
+			WHERE l.session_uuid = u.session_uuid AND l.thread_uuid = u.thread_uuid
+		)
+		UPDATE harness_thread_context
+		SET version = version + 1
 		WHERE session_uuid = $1 AND thread_uuid = $1`,
 		r.sessionUUID,
 	); err != nil {
@@ -911,7 +916,7 @@ func (r *transcriptSegmentsReplay) fillLiveState(proj *tsStateProjection) error 
 	}
 	var execState *string
 	err = r.pool.QueryRow(r.ctx, `
-		SELECT execution->>'state'
+		SELECT execution_state
 		FROM harness_thread_state
 		WHERE session_uuid = $1 AND thread_uuid = $1`, r.sessionUUID).Scan(&execState)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {

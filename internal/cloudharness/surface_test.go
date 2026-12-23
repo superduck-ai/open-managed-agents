@@ -12,9 +12,9 @@ import (
 func TestFoldSurfacePartialCompactionPreservesRetainedTail(t *testing.T) {
 	entries := []SequencedEntry{
 		{Seq: 1, Kind: EntryKindMessage, Message: UserMessage{Text: "m1"}},
-		{Seq: 2, Kind: EntryKindMessage, Message: AssistantMessage{Text: "m2"}},
+		{Seq: 2, Kind: EntryKindMessage, Message: TextAssistantMessage("m2")},
 		{Seq: 3, Kind: EntryKindMessage, Message: UserMessage{Text: "m3"}},
-		{Seq: 4, Kind: EntryKindMessage, Message: AssistantMessage{Text: "m4"}},
+		{Seq: 4, Kind: EntryKindMessage, Message: TextAssistantMessage("m4")},
 		{Seq: 5, Kind: EntryKindCompactionCheckpoint, Checkpoint: &CompactionCheckpointPayload{
 			CompactedThroughSeq: 2,
 			Summary:             "summary 1..2",
@@ -28,9 +28,7 @@ func TestFoldSurfacePartialCompactionPreservesRetainedTail(t *testing.T) {
 	}
 	wantMessages := []Message{
 		SummaryMessage("summary 1..2"),
-		UserMessage{Text: "m3"},
-		AssistantMessage{Text: "m4"},
-		UserMessage{Text: "m6"},
+		UserMessage{Text: "m3"}, TextAssistantMessage("m4"), UserMessage{Text: "m6"},
 	}
 	wantSeqs := []int64{2, 3, 4, 6}
 	if !reflect.DeepEqual(got.Messages, wantMessages) {
@@ -47,9 +45,9 @@ func TestFoldSurfacePartialCompactionPreservesRetainedTail(t *testing.T) {
 func TestRecompactSummaryOnlyPreservesRetainedTail(t *testing.T) {
 	entries := []SequencedEntry{
 		{Seq: 1, Kind: EntryKindMessage, Message: UserMessage{Text: "m1"}},
-		{Seq: 2, Kind: EntryKindMessage, Message: AssistantMessage{Text: "m2"}},
+		{Seq: 2, Kind: EntryKindMessage, Message: TextAssistantMessage("m2")},
 		{Seq: 3, Kind: EntryKindMessage, Message: UserMessage{Text: "m3"}},
-		{Seq: 4, Kind: EntryKindMessage, Message: AssistantMessage{Text: "m4"}},
+		{Seq: 4, Kind: EntryKindMessage, Message: TextAssistantMessage("m4")},
 		{Seq: 5, Kind: EntryKindCompactionCheckpoint, Checkpoint: &CompactionCheckpointPayload{
 			CompactedThroughSeq: 2,
 			Summary:             "summary-v1",
@@ -81,9 +79,7 @@ func TestRecompactSummaryOnlyPreservesRetainedTail(t *testing.T) {
 	}
 	wantMessages := []Message{
 		SummaryMessage("summary-v2"),
-		UserMessage{Text: "m3"},
-		AssistantMessage{Text: "m4"},
-		UserMessage{Text: "m6"},
+		UserMessage{Text: "m3"}, TextAssistantMessage("m4"), UserMessage{Text: "m6"},
 	}
 	if !reflect.DeepEqual(second.Messages, wantMessages) {
 		t.Fatalf("messages after summary-only recompaction = %#v, want %#v", second.Messages, wantMessages)

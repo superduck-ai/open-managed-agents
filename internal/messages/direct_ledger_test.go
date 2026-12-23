@@ -128,7 +128,9 @@ func TestLedgerReplayOnClose(t *testing.T) {
 	client := shadowTestClient(server.URL, ledger)
 	transport := client.Transport.(*directRoundTripper)
 	request := &codesessions.ModelRequest{StartID: "same-start"}
-	transport.scope.OnStart = func(context.Context, string) (*codesessions.ModelRequest, error) { return request, nil }
+	transport.scope.OnStart = func(context.Context, string, *db.HarnessLLMAttempt) (*codesessions.ModelRequest, error) {
+		return request, nil
+	}
 	for i := range 2 {
 		sendShadowRequest(t, client)
 		replay := request.LedgerReplay
@@ -145,5 +147,26 @@ func TestLedgerReplayOnClose(t *testing.T) {
 	sendShadowRequest(t, client)
 	if request.LedgerReplay != nil || request.LedgerAttemptUUID != ledger.attempts[2].UUID {
 		t.Fatal("stale evidence on retry")
+	}
+}
+
+func TestLedgerFirstArmIsNotReusedOnRetry(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, shadowResponse) }))
+	defer server.Close()
+	ledger := &testTokenLedger{}
+	client := shadowTestClient(server.URL, ledger)
+	request := &codesessions.ModelRequest{StartID: "start"}
+	var first string
+	client.Transport.(*directRoundTripper).scope.OnStart = func(_ context.Context, _ string, a *db.HarnessLLMAttempt) (*codesessions.ModelRequest, error) {
+		if first == "" {
+			first = a.UUID
+			request.LedgerAttemptUUID = first
+		}
+		return request, nil
+	}
+	sendShadowRequest(t, client)
+	sendShadowRequest(t, client)
+	if len(ledger.attempts) != 1 || ledger.attempts[0].UUID == first || ledger.attempts[0].UUID != request.LedgerAttemptUUID || len(ledger.evidence) != 2 {
+		t.Fatalf("registrations=%d observations=%d", len(ledger.attempts), len(ledger.evidence))
 	}
 }

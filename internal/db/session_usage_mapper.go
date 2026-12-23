@@ -50,6 +50,15 @@ type toolPriceCountRow struct {
 	Searches int64  `db:"searches"`
 }
 
+type settlementCostRow struct {
+	Payload      []byte `db:"payload"`
+	CNY          string `db:"cny"`
+	Per          string `db:"per"`
+	Exchange     string `db:"exchange"`
+	Searches     int64  `db:"searches"`
+	Milliseconds int64  `db:"milliseconds"`
+}
+
 type sessionModelPayloadRow struct {
 	Payload []byte `db:"payload"`
 }
@@ -61,10 +70,12 @@ type sessionUsageTotalsParams struct {
 }
 
 type SessionUsageMapper interface {
+	InsertZeroRollup(ctx context.Context, workspaceUUID, sessionUUID string) error
 	ReadRollup(ctx context.Context, params sessionUsageTotalsParams) (sessionUsageRollupRow, bool, error)
 	SaveRollup(ctx context.Context, workspaceUUID, sessionUUID string, row sessionUsageTotalsRow, milliseconds int64) error
 	SumUsageTotals(ctx context.Context, params sessionUsageTotalsParams) (sessionUsageTotalsRow, bool, error)
 	SumActiveSeconds(ctx context.Context, params sessionUsageTotalsParams) (float64, error)
+	ListSettlementCosts(ctx context.Context, params sessionUsageTotalsParams) ([]settlementCostRow, error)
 	SumModelRequestMilliseconds(ctx context.Context, params sessionUsageTotalsParams) (int64, error)
 	CountWebSearches(ctx context.Context, query UsageQuery) ([]webSearchDayRow, error)
 	ListSessionToolPrices(ctx context.Context, params sessionUsageTotalsParams) ([]toolPriceCountRow, error)

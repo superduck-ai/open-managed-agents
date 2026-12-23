@@ -1,6 +1,7 @@
 package codesessions
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/toolpolicy"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
-	maevents "github.com/superduck-ai/open-managed-agents/internal/managedagentsevents"
+	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
@@ -80,10 +81,13 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 		h.logger.WarnContext(ctx, "load mcp tool call failed", "tool_uuid", event.ToolUUID, "error", err)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 	}
+	if !matchesMCPCompletion(event, inspection, call) {
+		return HarnessToolEventDecision{}
+	}
 	if !db.HarnessMCPCallDone(call.State) {
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventInFlightDelay}
 	}
-	code, found, err := h.db.GetScopedCodeSessionByUUID(ctx, event.OrganizationUUID, event.WorkspaceUUID, event.CodeSessionUUID)
+	code, found, err := h.getScopedCodeSessionByUUID(ctx, event.OrganizationUUID, event.WorkspaceUUID, event.CodeSessionUUID)
 	if err != nil {
 		h.logger.WarnContext(ctx, "load code session for mcp tool event failed", "code_session_uuid", event.CodeSessionUUID, "error", err)
 		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
@@ -93,19 +97,18 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 	}
 	threadExternalID := "root"
 	if event.ThreadUUID != event.SessionUUID {
-		if thread, err := h.db.GetSessionThreadByUUID(ctx, event.OrganizationUUID, event.WorkspaceUUID, event.SessionUUID, event.ThreadUUID); err == nil {
-			threadExternalID = thread.ExternalID
+		thread, err := h.db.GetSessionThreadByUUID(ctx, event.OrganizationUUID, event.WorkspaceUUID, event.SessionUUID, event.ThreadUUID)
+		if err != nil || thread.ExternalID == "" {
+			return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
 		}
+		threadExternalID = thread.ExternalID
 	}
 	result := FormatHarnessMCPResult(call.State, nil, "")
 	if call.ResultText != "" || len(call.ResultMedia) > 0 || call.State == db.HarnessMCPCallStateSucceeded || call.State == db.HarnessMCPCallStateFailed {
 		result = sessioncontract.HarnessToolResult{Text: call.ResultText, Media: call.ResultMedia, Failed: call.ResultFailed}
 	}
-	payload, err := marshalHarnessToolResultPayload(code.ExternalID, threadExternalID, inspection.Tool, result)
-	if err != nil {
-		return HarnessToolEventDecision{Retry: true, Delay: harnessToolEventRetryDelay}
-	}
-	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, inspection.Turn, inspection.Tool.UUID, result, payload)
+	outcome := newHarnessToolOutcome(threadExternalID, inspection.Tool, result)
+	settlement, err := sink.SettleWaitingHarnessTool(ctx, code, inspection.Turn, outcome)
 	if errors.Is(err, db.ErrNotFound) {
 		return HarnessToolEventDecision{}
 	}
@@ -138,11 +141,94 @@ func (h *Handler) handleHarnessMCPToolEvent(ctx context.Context, sink harnessToo
 }
 
 func FormatHarnessMCPResult(state string, rawJSON json.RawMessage, errMsg string) sessioncontract.HarnessToolResult {
-	return runMCPResultPipeline(state, rawJSON, errMsg)
+	return FormatHarnessMCPResultWithSpill(context.Background(), state, rawJSON, errMsg, "", "", nil, "")
 }
 
 func FormatHarnessMCPResultWithSpill(ctx context.Context, state string, rawJSON json.RawMessage, errMsg, toolName, callID string, spillStore toolpolicy.SpillStore, sessionExternalID string) sessioncontract.HarnessToolResult {
-	return runMCPResultPipelineWithSpill(ctx, state, rawJSON, errMsg, toolName, callID, spillStore, sessionExternalID)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, shouldTruncate := normalizeMCPToolResult(state, rawJSON, errMsg)
+	if shouldTruncate {
+		result.Text = applyHarnessToolOutputLimit(ctx, toolName, callID, result.Text, spillStore, sessionExternalID)
+	}
+	return result
+}
+
+func normalizeMCPToolResult(state string, rawJSON json.RawMessage, errMsg string) (sessioncontract.HarnessToolResult, bool) {
+	switch state {
+	case db.HarnessMCPCallStateExpired:
+		return sessioncontract.HarnessToolResult{Text: "Tool call expired before completion. Remote tool outcome is unknown; verify external state before repeating operations with side effects.", Failed: true}, false
+	case db.HarnessMCPCallStateCancelled:
+		return sessioncontract.HarnessToolResult{Text: "Tool call interrupted.", Failed: true}, false
+	case db.HarnessMCPCallStateLost:
+		return sessioncontract.HarnessToolResult{Text: "Remote tool outcome is unknown. Verify external state before repeating operations with side effects.", Failed: true}, false
+	case db.HarnessMCPCallStateAuthFailed:
+		return sessioncontract.HarnessToolResult{Text: "MCP server authentication failed during tool execution.", Failed: true}, false
+	case db.HarnessMCPCallStateConnectionFailed:
+		if msg := strings.ReplaceAll(errMsg, "\x00", ""); msg != "" {
+			return sessioncontract.HarnessToolResult{Text: "MCP tool call failed: " + msg, Failed: true}, false
+		}
+		return sessioncontract.HarnessToolResult{Text: "MCP server connection failed during tool execution.", Failed: true}, false
+	}
+	if len(rawJSON) == 0 {
+		if state != db.HarnessMCPCallStateSucceeded {
+			return sessioncontract.HarnessToolResult{Text: cmp.Or(strings.ReplaceAll(errMsg, "\x00", ""), "The MCP tool failed."), Failed: true}, false
+		}
+		return sessioncontract.HarnessToolResult{Text: "(no output)"}, false
+	}
+	var output struct {
+		Content           []harnessRawContentBlock `json:"content"`
+		StructuredContent json.RawMessage          `json:"structuredContent"`
+		IsError           bool                     `json:"isError"`
+	}
+	if err := json.Unmarshal(rawJSON, &output); err != nil {
+		return sessioncontract.HarnessToolResult{Text: "The MCP tool result could not be read. Verify external state before repeating operations with side effects.", Failed: true}, false
+	}
+	var text strings.Builder
+	var media []sessioncontract.HarnessToolMedia
+	hasText := false
+	for _, block := range output.Content {
+		switch block.Type {
+		case "audio", "resource", "resource_link":
+			return sessioncontract.HarnessToolResult{Text: "MCP tool returned unsupported non-text content. The remote call completed and was not retried.", Failed: true}, false
+		case messagemedia.BlockImage:
+			image, ok := extractHarnessImageBlock(block)
+			if !ok {
+				return sessioncontract.HarnessToolResult{Text: "MCP tool returned an invalid or unsupported image. The remote call completed and was not retried.", Failed: true}, false
+			}
+			media = append(media, sessioncontract.HarnessToolMedia{
+				MediaType: image.MediaType,
+				Data:      image.Data,
+				SizeBytes: image.SizeBytes,
+				Width:     image.Width,
+				Height:    image.Height,
+			})
+		case "text":
+			if block.Text == nil {
+				continue
+			}
+			if hasText && text.Len() > 0 {
+				text.WriteByte('\n')
+			}
+			hasText = true
+			text.WriteString(*block.Text)
+		}
+	}
+	value := text.String()
+	if !hasText && len(media) == 0 && len(output.StructuredContent) > 0 && string(output.StructuredContent) != "null" {
+		value = string(output.StructuredContent)
+	}
+	value = strings.ReplaceAll(value, "\x00", "")
+	failed := state != db.HarnessMCPCallStateSucceeded || output.IsError
+	if value == "" && !hasText && len(media) == 0 {
+		if failed {
+			value = cmp.Or(strings.ReplaceAll(errMsg, "\x00", ""), "The MCP tool failed.")
+		} else {
+			value = "(no output)"
+		}
+	}
+	return sessioncontract.HarnessToolResult{Text: value, Media: media, Failed: failed}, true
 }
 
 func (h *Handler) maintainHarnessMCPToolCalls(ctx context.Context) error {
@@ -183,23 +269,4 @@ func (h *Handler) maintainHarnessMCPToolCalls(ctx context.Context) error {
 		}
 	}
 	return errs
-}
-
-func marshalHarnessMCPToolResultPayload(codeSessionID, threadID string, tool db.HarnessTool, result sessioncontract.HarnessToolResult) (json.RawMessage, error) {
-	return json.Marshal(struct {
-		ID            string                `json:"id"`
-		Type          string                `json:"type"`
-		MCPToolUseID  string                `json:"mcp_tool_use_id"`
-		Content       []ModelRequestContent `json:"content"`
-		IsError       bool                  `json:"is_error"`
-		ProcessedAt   time.Time             `json:"processed_at,omitzero"`
-		OwnerThreadID string                `json:"_owner_session_thread_id,omitempty"`
-	}{
-		ID:            stablePublicEventID(codeSessionID, tool.UUID+":result"),
-		Type:          "agent.mcp_tool_result",
-		MCPToolUseID:  maevents.ToolUseEventID(codeSessionID, tool.CallID, threadID),
-		OwnerThreadID: threadID,
-		Content:       harnessToolResultContent(result),
-		IsError:       result.Failed,
-	})
 }

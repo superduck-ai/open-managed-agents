@@ -37,7 +37,6 @@ func TestPruneThreadPostgres(t *testing.T) {
 	ctx, database, pool, _ := openIsolatedServiceDB(t)
 	objects := &fakeSegmentStore{bucket: "oma-test"}
 	policy := testPolicy()
-	policy.PruneEnabled = true
 	policy.TargetSegmentEntries = 3
 	policy.PruneBatchRows = 2
 
@@ -72,8 +71,7 @@ func TestPruneThreadPostgres(t *testing.T) {
 	svc.now = func() time.Time { return future }
 
 	disabledPolicy := policy
-	disabledPolicy.PruneEnabled = false
-	disabledPolicy.DryRun = false
+	disabledPolicy.Enabled = false
 	disabledSvc, err := New(database, objects, disabledPolicy, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
@@ -84,20 +82,6 @@ func TestPruneThreadPostgres(t *testing.T) {
 	}
 	if pruned := readPrunedThrough(t, ctx, database, sessionUUID, threadUUID); pruned != 0 {
 		t.Fatalf("disabled prune must be a no-op: seq=%d", pruned)
-	}
-
-	dryPolicy := policy
-	dryPolicy.DryRun = true
-	drySvc, err := New(database, objects, dryPolicy, slog.New(slog.DiscardHandler))
-	if err != nil {
-		t.Fatal(err)
-	}
-	drySvc.now = func() time.Time { return future }
-	if err := drySvc.PruneThread(ctx, sessionUUID, threadUUID); err != nil {
-		t.Fatal(err)
-	}
-	if pruned := readPrunedThrough(t, ctx, database, sessionUUID, threadUUID); pruned != 0 {
-		t.Fatalf("dry run must not prune: seq=%d", pruned)
 	}
 
 	var firstKey string
@@ -130,7 +114,6 @@ func TestPruneThreadWindowedBudgetAndResumePostgres(t *testing.T) {
 	ctx, database, pool, _ := openIsolatedServiceDB(t)
 	objects := &fakeSegmentStore{bucket: "oma-test"}
 	policy := testPolicy()
-	policy.PruneEnabled = true
 	policy.TargetSegmentEntries = 3
 	policy.PruneBatchRows = 2
 
@@ -179,7 +162,6 @@ func TestPruneThreadConcurrentExportAndDeletePostgres(t *testing.T) {
 	ctx, database, pool, _ := openIsolatedServiceDB(t)
 	objects := &fakeSegmentStore{bucket: "oma-test"}
 	policy := testPolicy()
-	policy.PruneEnabled = true
 	policy.TargetSegmentEntries = 3
 	policy.PruneBatchRows = 2
 

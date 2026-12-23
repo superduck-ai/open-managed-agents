@@ -127,6 +127,7 @@ func TestWorkerTokenAnchorPersistsAcrossFailoverAndTriggersPreStepCompaction(t *
 	retainTokens := 500
 	newAnchorWorker := func() (Worker, *recordingTurnStarter) {
 		w, starter := newDirectTestWorker(server.URL)
+		w.turnStarter = &recordingCompactionStarter{recordingTurnStarter: starter}
 		if _, err := w.WithCompactionConfig(compactionbasic.Config{
 			PolicyConfig: compactionbasic.PolicyConfig{
 				HeadroomTokens: &headroom,
@@ -143,11 +144,15 @@ func TestWorkerTokenAnchorPersistsAcrossFailoverAndTriggersPreStepCompaction(t *
 	step1History := []cloudharness.Message{
 		cloudharness.UserMessage{Text: strings.Repeat("short cjk context ", 350)},
 	}
-	step1Ctx := withStepScope(t.Context(), stepScope{
+	step1, err := worker1.newStepExecution(t.Context(), stepParams{
 		claim: claim,
 		model: cfg,
 	})
-	if _, committed, err := worker1.runModelStep(step1Ctx, modelStepRequest{
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, committed, err := worker1.runModelStep(t.Context(), modelStepRequest{
+		step:    step1,
 		claim:   claim,
 		config:  cfg,
 		history: step1History,
@@ -166,20 +171,23 @@ func TestWorkerTokenAnchorPersistsAcrossFailoverAndTriggersPreStepCompaction(t *
 	stepStateStore.setAnchor("t-anchor", final1.TokenAnchor)
 
 	worker2, _ := newAnchorWorker()
-	worker2.hydrateStepState(t.Context(), stepStateStore, "t-anchor")
+	step2History := []cloudharness.Message{
+		step1History[0], cloudharness.TextAssistantMessage("step one answer"), cloudharness.UserMessage{Text: strings.Repeat("delta ", 2000)},
+	}
+	step2, err := worker2.newStepExecution(t.Context(), stepParams{
+		loadedSeqs:     []int64{1, 2},
+		claim:          claim,
+		model:          cfg,
+		stepStateStore: stepStateStore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := stepStateStore.readCount(); got != 1 {
 		t.Fatalf("hydrateStepState DB reads = %d, want 1 combined read", got)
 	}
-	step2History := []cloudharness.Message{
-		step1History[0],
-		cloudharness.AssistantMessage{Text: "step one answer"},
-		cloudharness.UserMessage{Text: strings.Repeat("delta ", 2000)},
-	}
-	step2Ctx := withStepScope(t.Context(), stepScope{
-		claim: claim,
-		model: cfg,
-	})
-	if _, committed, err := worker2.runModelStep(step2Ctx, modelStepRequest{
+	if _, committed, err := worker2.runModelStep(t.Context(), modelStepRequest{
+		step:    step2,
 		claim:   claim,
 		config:  cfg,
 		history: step2History,
@@ -198,14 +206,18 @@ func TestWorkerTokenAnchorPersistsAcrossFailoverAndTriggersPreStepCompaction(t *
 	}
 
 	worker3, _ := newAnchorWorker()
-	worker3.hydrateStepState(t.Context(), stepStateStore, "t-anchor")
 	switchedCfg := cfg
 	switchedCfg.id = "different-model"
-	switchedCtx := withStepScope(t.Context(), stepScope{
-		claim: claim,
-		model: switchedCfg,
+	switchedStep, err := worker3.newStepExecution(t.Context(), stepParams{
+		claim:          claim,
+		model:          switchedCfg,
+		stepStateStore: stepStateStore,
 	})
-	if _, committed, err := worker3.runModelStep(switchedCtx, modelStepRequest{
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, committed, err := worker3.runModelStep(t.Context(), modelStepRequest{
+		step:    switchedStep,
 		claim:   claim,
 		config:  switchedCfg,
 		history: step2History,
@@ -277,7 +289,8 @@ func TestWorkerTokenMeterCountsToolsSchemaAndDynamicModelImagePricing(t *testing
 	maxTok := 1024
 	retainTokens := 50
 	newConfiguredWorker := func() Worker {
-		w, _ := newDirectTestWorker(server.URL)
+		w, starter := newDirectTestWorker(server.URL)
+		w.turnStarter = &recordingCompactionStarter{recordingTurnStarter: starter}
 		if _, err := w.WithCompactionConfig(compactionbasic.Config{
 			PolicyConfig: compactionbasic.PolicyConfig{
 				HeadroomTokens: &headroom,
@@ -298,9 +311,7 @@ func TestWorkerTokenMeterCountsToolsSchemaAndDynamicModelImagePricing(t *testing
 				{Type: "image", MediaType: "image/png", Data: pngB64, Width: 1000, Height: 1000},
 				{Type: "image", MediaType: "image/png", Data: pngB64, Width: 1000, Height: 1000},
 			},
-		},
-		cloudharness.AssistantMessage{Text: strings.Repeat("described ", 40)},
-		cloudharness.UserMessage{Text: "tail question"},
+		}, cloudharness.TextAssistantMessage(strings.Repeat("described ", 40)), cloudharness.UserMessage{Text: "tail question"},
 	}
 
 	textWorker := newConfiguredWorker()
@@ -344,7 +355,12 @@ func TestWorkerTokenMeterCountsToolsSchemaAndDynamicModelImagePricing(t *testing
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-vision", SessionUUID: "t-vision"}},
 		CodeSession: db.CodeSession{ExternalID: "cs_vision", Model: "anthropic/high-vision"},
 	}
+	visionStep, err := visionWorker.newStepExecution(t.Context(), stepParams{claim: visionClaim, model: visionCfg, loadedSeqs: []int64{1, 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, committed, err := visionWorker.runModelStep(t.Context(), modelStepRequest{
+		step:    visionStep,
 		claim:   visionClaim,
 		config:  visionCfg,
 		history: imageHistory,
@@ -370,15 +386,18 @@ func TestWorkerTokenMeterCountsToolsSchemaAndDynamicModelImagePricing(t *testing
 	}
 	toolStep := registry.Snapshot()
 	smallHistory := []cloudharness.Message{
-		cloudharness.UserMessage{Text: strings.Repeat("old user detail ", 150)},
-		cloudharness.AssistantMessage{Text: strings.Repeat("old assistant detail ", 150)},
-		cloudharness.UserMessage{Text: "next"},
+		cloudharness.UserMessage{Text: strings.Repeat("old user detail ", 150)}, cloudharness.TextAssistantMessage(strings.Repeat("old assistant detail ", 150)), cloudharness.UserMessage{Text: "next"},
 	}
 	toolsClaim := db.HarnessTurnClaim{
 		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-tools", SessionUUID: "t-tools"}},
 		CodeSession: db.CodeSession{ExternalID: "cs_tools", Model: "anthropic/text-only"},
 	}
+	toolsStep, err := toolsWorker.newStepExecution(t.Context(), stepParams{claim: toolsClaim, model: textCfg, loadedSeqs: []int64{1, 2}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, committed, err := toolsWorker.runModelStep(t.Context(), modelStepRequest{
+		step:     toolsStep,
 		claim:    toolsClaim,
 		config:   textCfg,
 		toolStep: toolStep,
@@ -399,5 +418,40 @@ func TestWorkerTokenMeterCountsToolsSchemaAndDynamicModelImagePricing(t *testing
 	}
 	if got := estimateImageTokens(1000, 1000, 8_000); got != 8_000 {
 		t.Fatalf("known-dimension 1MP image tokens with rate 8000 = %d, want 8000", got)
+	}
+}
+
+func TestHydrateTokenAnchorReusesClaimWatermark(t *testing.T) {
+	stepStateStore := &memoryStepStateStore{}
+	anchor := &db.HarnessTokenAnchor{
+		EnvelopeDigest:      "digest-1",
+		HasUsage:            true,
+		InputTokens:         12_345,
+		OutputTokens:        678,
+		AnchorSurfaceTokens: 1_000,
+	}
+	claim := db.HarnessTurnClaim{
+		Lease: db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-wm", SessionUUID: "t-wm"}},
+		Watermark: db.HarnessThreadWatermark{
+			Exists:      true,
+			TailSeq:     4,
+			TokenAnchor: anchor,
+		},
+	}
+	w := New(nil, nil, nil)
+	step, err := w.newStepExecution(t.Context(), stepParams{
+		claim:          claim,
+		model:          modelConfig{id: "anthropic/test", contextWindow: 64_000, maxOutputTokens: 4_096},
+		stepStateStore: stepStateStore,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stepStateStore.readCount(); got != 0 {
+		t.Fatalf("stepStateStore reads = %d, want 0 when claim watermark is present", got)
+	}
+	gotAnchor := step.currentTokenAnchor("t-wm")
+	if gotAnchor == nil || gotAnchor.EnvelopeDigest != anchor.EnvelopeDigest || gotAnchor.InputTokens != anchor.InputTokens || gotAnchor.OutputTokens != anchor.OutputTokens {
+		t.Fatalf("hydrated anchor = %+v, want %+v", gotAnchor, anchor)
 	}
 }

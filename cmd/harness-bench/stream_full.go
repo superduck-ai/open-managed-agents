@@ -201,7 +201,7 @@ func (b *bench) exhaustStreams(ctx context.Context, t *trial, owner probe.Event)
 	if f.PGUnpublishedTurns, err = b.pg(ctx, "SELECT count(*) FROM harness_turns WHERE published_at IS NULL"); err != nil {
 		backlogErr = errors.Join(backlogErr, err)
 	}
-	if f.PGPendingWakes, err = b.pg(ctx, "SELECT count(*) FROM harness_thread_state WHERE execution->>'wake_pending' = 'true'"); err != nil {
+	if f.PGPendingWakes, err = b.pg(ctx, "SELECT count(*) FROM harness_thread_wakes"); err != nil {
 		backlogErr = errors.Join(backlogErr, err)
 	}
 	if f.ServerRejected, err = countFileOccurrences(filepath.Join(b.dir, "server.log"), "maximum bytes exceeded"); err != nil {

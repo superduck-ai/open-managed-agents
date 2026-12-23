@@ -106,7 +106,7 @@ func (e *txEvidence) measure(holds []pooltrace.Hold, lo, hi int64, want int) err
 			}
 		}
 	}
-	for _, name := range []string{"session", "lease", "turn", "events", "history", "finish", "settle", "idle"} {
+	for _, name := range []string{"session", "lease_turn", "events", "history", "finish", "settle", "idle"} {
 		if stages[name] == nil || len(stages[name].values) != want {
 			return fmt.Errorf("incomplete finish stage %s", name)
 		}

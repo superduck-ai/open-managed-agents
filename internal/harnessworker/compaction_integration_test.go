@@ -102,11 +102,10 @@ func TestDefaultWorkerPreStepPrunerAvoidsSummarization(t *testing.T) {
 		contextWindow:   128_000,
 	}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "read huge log"},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_1", Name: "Bash", Arguments: `{"command":"cat huge.log"}`}}},
-		cloudharness.ToolResult{CallID: "call_1", Text: strings.Repeat("A", 260_000)},
-		cloudharness.AssistantMessage{Text: "seen"},
-		cloudharness.UserMessage{Text: "what failed?"},
+		cloudharness.UserMessage{Text: "read huge log"}, cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_1", Name: "Bash", Arguments: `{"command":"cat huge.log"}`})}),
+
+		cloudharness.ToolResult{CallID: "call_1", Text: strings.Repeat("A", 260_000)}, cloudharness.TextAssistantMessage("seen"), cloudharness.UserMessage{Text: "what failed?"},
 	}
 	input := cloudharness.StepInput{
 		DedupID: "evt_prune",
@@ -197,11 +196,7 @@ func TestDefaultWorkerPreStepPressureCompactionCapsBudgetPersistsAndReinjectsTim
 				Form:        "snapshot",
 				SampledAtMs: recentTime.UnixMilli(),
 			},
-		},
-		cloudharness.AssistantMessage{Text: strings.Repeat("old analysis ", 6000)},
-		cloudharness.UserMessage{Text: strings.Repeat("more context ", 6000)},
-		cloudharness.AssistantMessage{Text: strings.Repeat("more reply ", 6000)},
-		cloudharness.UserMessage{Text: "final user question"},
+		}, cloudharness.TextAssistantMessage(strings.Repeat("old analysis ", 6000)), cloudharness.UserMessage{Text: strings.Repeat("more context ", 6000)}, cloudharness.TextAssistantMessage(strings.Repeat("more reply ", 6000)), cloudharness.UserMessage{Text: "final user question"},
 	}
 	loadedSeqs := []int64{1, 2, 3, 4, 5}
 	input := cloudharness.StepInput{
@@ -209,13 +204,16 @@ func TestDefaultWorkerPreStepPressureCompactionCapsBudgetPersistsAndReinjectsTim
 		Message: cloudharness.InputMessage{GroupID: "t-pre", Content: cloudharness.UserMessage{Text: "final user question"}},
 	}
 
-	stepCtx := withStepScope(t.Context(), stepScope{
-		claim: claim,
-		model: cfg,
-
+	step, err := baseWorker.newStepExecution(t.Context(), stepParams{
+		claim:      claim,
+		model:      cfg,
 		loadedSeqs: loadedSeqs,
 	})
-	msg, committed, err := baseWorker.runModelStep(stepCtx, modelStepRequest{
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, committed, err := baseWorker.runModelStep(t.Context(), modelStepRequest{
+		step:    step,
 		claim:   claim,
 		config:  cfg,
 		history: history,
@@ -308,21 +306,22 @@ func TestDefaultWorkerRecoversHTTPContextOverflowAcrossProviders(t *testing.T) {
 			}
 			cfg := modelConfig{id: "test", prompt: "Work.", maxOutputTokens: 4096, contextWindow: 128_000}
 			history := []cloudharness.Message{
-				cloudharness.UserMessage{Text: strings.Repeat("old context ", 200)},
-				cloudharness.AssistantMessage{Text: strings.Repeat("old answer ", 200)},
-				cloudharness.UserMessage{Text: "latest question"},
+				cloudharness.UserMessage{Text: strings.Repeat("old context ", 200)}, cloudharness.TextAssistantMessage(strings.Repeat("old answer ", 200)), cloudharness.UserMessage{Text: "latest question"},
 			}
 			input := cloudharness.StepInput{
 				DedupID: "evt_ovf",
 				Message: cloudharness.InputMessage{GroupID: "t-ovf", Content: cloudharness.UserMessage{Text: "latest question"}},
 			}
-			stepCtx := withStepScope(t.Context(), stepScope{
-				claim: claim,
-				model: cfg,
-
+			step, err := worker.newStepExecution(t.Context(), stepParams{
+				claim:      claim,
+				model:      cfg,
 				loadedSeqs: []int64{1, 2},
 			})
-			msg, committed, err := worker.runModelStep(stepCtx, modelStepRequest{
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+				step:    step,
 				claim:   claim,
 				config:  cfg,
 				history: history,
@@ -414,8 +413,9 @@ func TestDefaultWorkerImageOffloadEnforcesBudgetRecoversSummaryAndResetsAfterCom
 				{Type: "text", Text: "first image"},
 				{Type: "image", MediaType: "image/png", Data: pngB64, FileID: "file_old"},
 			},
-		},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{{ID: "call_read", Name: "Read", Arguments: `{}`}}},
+		}, cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_read", Name: "Read", Arguments: `{}`})}),
+
 		cloudharness.ToolResult{
 			CallID: "call_read",
 			Text:   "read screenshot",
@@ -426,7 +426,12 @@ func TestDefaultWorkerImageOffloadEnforcesBudgetRecoversSummaryAndResetsAfterCom
 		DedupID: "evt_img",
 		Message: cloudharness.InputMessage{GroupID: "t-img", Content: history[2].(cloudharness.ToolResult)},
 	}
+	step, err := worker.newStepExecution(t.Context(), stepParams{claim: claim, model: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
 	msg, committed, err := worker.runModelStep(t.Context(), modelStepRequest{
+		step:    step,
 		claim:   claim,
 		config:  cfg,
 		history: history,
@@ -449,12 +454,7 @@ func TestDefaultWorkerImageOffloadEnforcesBudgetRecoversSummaryAndResetsAfterCom
 			},
 		},
 	}
-	pipeline, err := worker.stepPipeline()
-	if err != nil {
-		t.Fatal(err)
-	}
-	projCtx := withStepScope(t.Context(), stepScope{claim: claim, model: cfg})
-	projected, err := pipeline.ProjectHistory(projCtx, cloudharness.HistoryProjectionInput{ThreadID: "t-img", ModelID: cfg.id}, unresolvedHistory)
+	projected, err := step.pipeline.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: "t-img", ModelID: cfg.id}, unresolvedHistory)
 	if err != nil {
 		t.Fatalf("offloaded file image should skip object store fetch: %v", err)
 	}
@@ -462,8 +462,8 @@ func TestDefaultWorkerImageOffloadEnforcesBudgetRecoversSummaryAndResetsAfterCom
 		t.Fatalf("expected replayed offload flag on message 0: %+v", projected[0])
 	}
 
-	worker.resetImageOffload("t-img")
-	afterReset, err := pipeline.ProjectHistory(projCtx, cloudharness.HistoryProjectionInput{ThreadID: "t-img", ModelID: cfg.id}, []cloudharness.Message{
+	step.resetImageOffload("t-img")
+	afterReset, err := step.pipeline.ProjectHistory(t.Context(), cloudharness.HistoryProjectionInput{ThreadID: "t-img", ModelID: cfg.id}, []cloudharness.Message{
 		cloudharness.UserMessage{
 			Blocks: []cloudharness.UserContentBlock{
 				{Type: "image", MediaType: "image/png", Data: pngB64},
@@ -529,12 +529,13 @@ func TestDefaultWorkerImageOffloadEnforcesBudgetRecoversSummaryAndResetsAfterCom
 				{Type: "image", MediaType: "image/png", Data: pngB64},
 				{Type: "image", MediaType: "image/png", Data: pngB64},
 			},
-		},
-		cloudharness.AssistantMessage{Text: strings.Repeat("ans ", 300)},
-		cloudharness.UserMessage{Text: "tail"},
+		}, cloudharness.TextAssistantMessage(strings.Repeat("ans ", 300)), cloudharness.UserMessage{Text: "tail"},
 	}
-	summaryCtx := withStepScope(t.Context(), stepScope{claim: claim, model: cfg})
-	res, err := worker.compaction.basic.CompactRegion(summaryCtx, compactionbasic.CompactRequest{
+	summaryStep, err := worker.newStepExecution(t.Context(), stepParams{claim: claim, model: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := summaryStep.compaction.basic.CompactRegion(t.Context(), compactionbasic.CompactRequest{
 		ThreadID:      "t-img-sum",
 		Target:        compactionbasic.ModelTarget{Provider: "anthropic", Model: "claude-vision"},
 		ContextWindow: 128_000,
@@ -613,8 +614,11 @@ func TestSummarizeCompactionRegionOpensAndFinishesInStepModelSpan(t *testing.T) 
 		maxOutputTokens: 8192,
 		contextWindow:   128_000,
 	}
-	stepCtx := withStepScope(t.Context(), stepScope{claim: claim, model: cfg})
-	res, err := worker.summarizeCompactionRegion(stepCtx, compactionbasic.SummarizationInput{
+	step, err := worker.newStepExecution(t.Context(), stepParams{claim: claim, model: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := worker.summarizeCompactionRegion(t.Context(), step, compactionbasic.SummarizationInput{
 		SystemPrompt: "Summarize.",
 		Messages:     []cloudharness.Message{cloudharness.UserMessage{Text: "hello"}},
 		MaxTokens:    512,

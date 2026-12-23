@@ -2,13 +2,17 @@ package harnessworker
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
 )
 
 func TestRecoverySchedule(t *testing.T) {
@@ -59,4 +63,76 @@ func TestRecoveryIdle(t *testing.T) {
 			t.Fatalf("idle scans=%d", calls.Load())
 		}
 	})
+}
+
+func TestRecoveryLeaderHandoverAndFallback(t *testing.T) {
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+
+	logger := slog.New(slog.DiscardHandler)
+	workerA := &Worker{
+		logger: logger,
+		recoveryLeader: harnesslease.NewLeaderElector(client, harnesslease.LeaderOptions{
+			OwnerID: "a",
+			TTL:     harnesslease.DefaultTokenRecoveryLeaderTTL,
+		}),
+	}
+	workerB := &Worker{
+		logger: logger,
+		recoveryLeader: harnesslease.NewLeaderElector(client, harnesslease.LeaderOptions{
+			OwnerID: "b",
+			TTL:     harnesslease.DefaultTokenRecoveryLeaderTTL,
+		}),
+	}
+
+	ctxA, cancelA := context.WithCancel(t.Context())
+	defer cancelA()
+	ctxB, cancelB := context.WithCancel(t.Context())
+	defer cancelB()
+
+	var callsA, callsB atomic.Int64
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		workerA.runTokenRecovery(ctxA, func(context.Context, int) (db.RecoveryResult, error) {
+			callsA.Add(1)
+			return db.RecoveryResult{}, nil
+		})
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if callsA.Load() != 1 {
+		t.Fatalf("expected worker A to lead and sweep once, got %d", callsA.Load())
+	}
+
+	if workerB.tryLeadTokenRecovery(ctxB) {
+		t.Fatal("expected worker B not to lead while worker A holds token_recovery")
+	}
+
+	cancelA()
+	<-doneA
+
+	if !workerB.tryLeadTokenRecovery(ctxB) {
+		t.Fatal("expected worker B to acquire token_recovery after worker A exits")
+	}
+	doneB := make(chan struct{})
+	go func() {
+		defer close(doneB)
+		workerB.runTokenRecovery(ctxB, func(context.Context, int) (db.RecoveryResult, error) {
+			callsB.Add(1)
+			return db.RecoveryResult{}, nil
+		})
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if callsB.Load() != 1 {
+		t.Fatalf("expected worker B to sweep after handover, got %d", callsB.Load())
+	}
+	cancelB()
+	<-doneB
+
+	mr.Close()
+	if !workerB.tryLeadTokenRecovery(t.Context()) {
+		t.Fatal("expected worker B to fall back to local sweeping when redis closes")
+	}
 }

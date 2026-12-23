@@ -96,6 +96,9 @@ func (w *Worker) Serve(ctx context.Context, wait, timeout time.Duration) {
 	if w.database != nil {
 		recovery.Go(func() { w.recoverTokenUsage(ctx) })
 	}
+	if w.leaseTracker != nil {
+		recovery.Go(func() { w.leaseTracker.Run(ctx) })
+	}
 	if w.incarnation == "" {
 		w.incarnation = uuid.NewString()
 	}

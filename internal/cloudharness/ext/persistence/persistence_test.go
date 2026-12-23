@@ -48,12 +48,14 @@ func TestPersistenceCodecRoundTripsAllMessageTypes(t *testing.T) {
 			Text:   "hello",
 			Blocks: []harness.UserContentBlock{{Type: "image", MediaType: "image/png", Data: "abc", Offloaded: true}},
 			Source: &harness.UserMessageSource{Kind: harness.MessageSourceCompactionCheckpoint, CompactionID: "cmp_1"},
-		},
-		harness.AssistantMessage{
-			Text:      "thinking",
-			Reasoning: []harness.ReasoningBlock{{Text: "r1", Signature: "sig"}},
-			Calls:     []harness.ToolCall{{ID: "c1", Name: "Bash", Arguments: `{"cmd":"ls"}`}},
-		},
+		}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ReasoningAssistantBlock(harness.ReasoningBlock{Text: "r1",
+				Signature: "sig"}), harness.
+			TextAssistantBlock("thinking"), harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "c1",
+				Name: "Bash", Arguments: `{"cmd":"ls"}`})}),
+
 		harness.NewAssistantMessage([]harness.AssistantBlock{
 			harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "Thinking A", Signature: "sig_a"}),
 			harness.TextAssistantBlock("Text A"),
@@ -64,12 +66,9 @@ func TestPersistenceCodecRoundTripsAllMessageTypes(t *testing.T) {
 		harness.NewInterruptedAssistantMessage([]harness.AssistantBlock{
 			harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "Partial thought"}),
 			harness.TextAssistantBlock("Partial reply"),
-		}),
-		harness.AssistantMessage{
-			Text:        "legacy interrupted",
-			Reasoning:   []harness.ReasoningBlock{{Text: "r2"}},
-			Interrupted: true,
-		},
+		}), harness.NewInterruptedAssistantMessage([]harness.AssistantBlock{harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "r2"}), harness.
+			TextAssistantBlock("legacy interrupted")}),
+
 		harness.ToolResult{
 			CallID: "c1",
 			Text:   "output",
@@ -120,8 +119,27 @@ func TestPersistenceCodecRoundTripsAllMessageTypes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := legacyAssistant.(harness.AssistantMessage).Calls; len(got) != 1 || got[0].ID != "c0" {
+	if got := legacyAssistant.(harness.AssistantMessage).ToolCalls(); len(got) != 1 || got[0].ID != "c0" {
 		t.Fatalf("legacy single call decode = %#v", legacyAssistant)
+	}
+	legacyScattered, err := codec.DecodeMessage([]byte(`{"kind":"assistant","text":"hi","reasoning":[{"text":"r1","signature":"sig"}],"calls":[{"id":"c1","name":"Bash","arguments":"{}"}],"interrupted":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantScattered := harness.NewInterruptedAssistantMessage([]harness.AssistantBlock{
+		harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "r1", Signature: "sig"}),
+		harness.TextAssistantBlock("hi"),
+		harness.ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "Bash", Arguments: "{}"}),
+	})
+	if !reflect.DeepEqual(legacyScattered, wantScattered) {
+		t.Fatalf("legacy scattered decode = %#v, want %#v", legacyScattered, wantScattered)
+	}
+	reencodedAssistant, err := codec.EncodeMessage(wantScattered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(reencodedAssistant, `"assistant_blocks":[`) || strings.Contains(reencodedAssistant, `"calls":[`) {
+		t.Fatalf("assistant encode must use assistant_blocks only: %s", reencodedAssistant)
 	}
 
 	if !persistence.IsContiguousRange([]persistence.SequencedEntry{{Seq: 2}, {Seq: 3}}, 2, 3) {

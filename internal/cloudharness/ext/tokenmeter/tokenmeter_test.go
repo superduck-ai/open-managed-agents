@@ -40,15 +40,13 @@ func assertSurfaceTotal(t *testing.T, m tokenmeter.Measurement) {
 
 func TestTokenMeterPricingBuiltInAndUnknownShapes(t *testing.T) {
 	meter := tokenmeter.New(tokenmeter.Options{})
-	assistant := harness.AssistantMessage{
-		Text: "abcd",
-		Reasoning: []harness.ReasoningBlock{
-			{Text: "ab"},
-		},
-		Calls: []harness.ToolCall{
-			{ID: "c", Name: "read", Arguments: `{"x":1}`},
-		},
-	}
+	assistant := harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ReasoningAssistantBlock(harness.ReasoningBlock{Text: "ab"}),
+		harness.TextAssistantBlock("abcd"), harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "c", Name: "read",
+				Arguments: `{"x":1}`})})
+
 	if got := meter.EstimateMessage(assistant); got <= 20 {
 		t.Fatalf("EstimateMessage(assistant) = %d, want > 20", got)
 	}
@@ -252,8 +250,8 @@ func TestTokenMeterUsageAnchorAndSignedDurableRewriteDelta(t *testing.T) {
 	}
 	env := mockEnvelope("deepseek-v4-flash")
 	pre := []harness.Message{harness.UserMessage{Text: "before"}}
-	providerAns := harness.AssistantMessage{Text: "short"}
-	durableAns := harness.AssistantMessage{Text: "a much longer rewritten durable assistant answer"}
+	providerAns := harness.TextAssistantMessage("short")
+	durableAns := harness.TextAssistantMessage("a much longer rewritten durable assistant answer")
 	if _, err := meter.RecordAnchor(t.Context(), "t-usage", tokenmeter.RecordAnchorInput{
 		Envelope:            env,
 		PreAssistantHistory: pre,
@@ -295,7 +293,7 @@ func TestTokenMeterFallsBackToEstimatedAnchorWhenProviderUsageUndercutsScale(t *
 	meter := tokenmeter.New(tokenmeter.Options{})
 	env := mockEnvelope("deepseek-v4-flash")
 	prompt := harness.AssembledPrompt{System: "system context"}
-	hugeAssistant := harness.AssistantMessage{Text: strings.Repeat("abcd", 512)}
+	hugeAssistant := harness.TextAssistantMessage(strings.Repeat("abcd", 512))
 	if _, err := meter.RecordAnchor(t.Context(), "t-low", tokenmeter.RecordAnchorInput{
 		Envelope:  env,
 		Prompt:    prompt,
@@ -347,7 +345,7 @@ func TestTokenMeterFallsBackToEstimatedAnchorWhenProviderUsageUndercutsScale(t *
 func TestTokenMeterEstimatedAnchorWhenUsageAbsent(t *testing.T) {
 	meter := tokenmeter.New(tokenmeter.Options{})
 	env := mockEnvelope("deepseek-v4-flash")
-	ans := harness.AssistantMessage{Text: "rewritten"}
+	ans := harness.TextAssistantMessage("rewritten")
 	if _, err := meter.RecordAnchor(t.Context(), "t-no-usage", tokenmeter.RecordAnchorInput{
 		Envelope:  env,
 		Assistant: ans,
@@ -383,7 +381,7 @@ func TestTokenMeterKeepsOnlyLatestAnchorAcrossModelSwitches(t *testing.T) {
 	meter := tokenmeter.New(tokenmeter.Options{})
 	alpha := mockEnvelope("alpha", readToolSchema())
 	beta := mockEnvelope("beta")
-	alphaAns := harness.AssistantMessage{Text: "alpha"}
+	alphaAns := harness.TextAssistantMessage("alpha")
 	if _, err := meter.RecordAnchor(t.Context(), "t-switch", tokenmeter.RecordAnchorInput{
 		Envelope:  alpha,
 		Assistant: alphaAns,
@@ -400,7 +398,7 @@ func TestTokenMeterKeepsOnlyLatestAnchorAcrossModelSwitches(t *testing.T) {
 		t.Fatalf("alpha measurement = (%+v, %v)", mAlpha, err)
 	}
 
-	betaAns := harness.AssistantMessage{Text: "beta response"}
+	betaAns := harness.TextAssistantMessage("beta response")
 	if _, err := meter.RecordAnchor(t.Context(), "t-switch", tokenmeter.RecordAnchorInput{
 		Envelope:            beta,
 		PreAssistantHistory: []harness.Message{alphaAns},
@@ -435,7 +433,7 @@ func TestTokenMeterInvalidatesUsageOnCanonicalEnvelopeChange(t *testing.T) {
 		Model:           "deepseek-v4-flash",
 		MaxOutputTokens: 4096,
 	}
-	ans := harness.AssistantMessage{Text: "ok"}
+	ans := harness.TextAssistantMessage("ok")
 	if _, err := meter.RecordAnchor(t.Context(), "t-env", tokenmeter.RecordAnchorInput{
 		Envelope:  base,
 		Assistant: ans,
@@ -492,7 +490,7 @@ func TestTokenMeterInvalidatesUsageOnCanonicalEnvelopeChange(t *testing.T) {
 func TestTokenMeterSignedDeltasAcrossAppendReplaceAndEmptyAssistant(t *testing.T) {
 	meter := tokenmeter.New(tokenmeter.Options{})
 	env := mockEnvelope("deepseek-v4-flash")
-	longAns := harness.AssistantMessage{Text: strings.Repeat("long provider answer ", 100)}
+	longAns := harness.TextAssistantMessage(strings.Repeat("long provider answer ", 100))
 	if _, err := meter.RecordAnchor(t.Context(), "t-delta", tokenmeter.RecordAnchorInput{
 		Envelope:  env,
 		Assistant: longAns,
@@ -553,7 +551,7 @@ func TestTokenMeterExtensionPostModelAndCrossWorkerHydration(t *testing.T) {
 	tools := []harness.ToolSchema{readToolSchema()}
 	prompt := harness.AssembledPrompt{System: "Work."}
 	history := []harness.Message{harness.UserMessage{Text: "hello"}}
-	assistant := harness.AssistantMessage{Text: "world"}
+	assistant := harness.TextAssistantMessage("world")
 	_, err = pipeline.RunPostModel(t.Context(), harness.PostModelRequest{
 		ThreadID:                 "t-ext",
 		Provider:                 "anthropic",
@@ -609,30 +607,35 @@ func TestTokenMeterExtensionPostModelAndCrossWorkerHydration(t *testing.T) {
 	}
 }
 
-func TestTokenMeterBoundedAnchorCacheEvictsLeastRecentlyUsed(t *testing.T) {
-	meter := tokenmeter.New(tokenmeter.Options{MaxAnchors: 2})
+func TestTokenMeterSingleStepAnchorIsolation(t *testing.T) {
+	meter := tokenmeter.New(tokenmeter.Options{})
 	env := mockEnvelope("m1")
-	ans := harness.AssistantMessage{Text: "ok"}
+	ans := harness.TextAssistantMessage("ok")
 	if _, err := meter.RecordAnchor(t.Context(), "t1", tokenmeter.RecordAnchorInput{Envelope: env, Assistant: ans}); err != nil {
 		t.Fatal(err)
+	}
+	if _, ok := meter.Anchor("t1"); !ok {
+		t.Fatal("expected active thread t1 anchor to be present")
+	}
+	if _, ok := meter.Anchor("t2"); ok {
+		t.Fatal("expected inactive thread t2 anchor to be absent")
 	}
 	if _, err := meter.RecordAnchor(t.Context(), "t2", tokenmeter.RecordAnchorInput{Envelope: env, Assistant: ans}); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := meter.Anchor("t1"); !ok {
-		t.Fatal("expected t1 to be present and promoted to MRU")
+	if _, ok := meter.Anchor("t2"); !ok {
+		t.Fatal("expected newly active thread t2 anchor to be present")
 	}
-	if _, err := meter.RecordAnchor(t.Context(), "t3", tokenmeter.RecordAnchorInput{Envelope: env, Assistant: ans}); err != nil {
-		t.Fatal(err)
+	if _, ok := meter.Anchor("t1"); ok {
+		t.Fatal("expected previous thread t1 anchor to be replaced")
 	}
+	meter.ResetThread("t1")
+	if _, ok := meter.Anchor("t2"); !ok {
+		t.Fatal("resetting non-active thread t1 must not clear t2")
+	}
+	meter.ResetThread("t2")
 	if _, ok := meter.Anchor("t2"); ok {
-		t.Fatal("expected least recently used thread t2 to be evicted")
-	}
-	if _, ok := meter.Anchor("t1"); !ok {
-		t.Fatal("expected promoted thread t1 to remain")
-	}
-	if _, ok := meter.Anchor("t3"); !ok {
-		t.Fatal("expected newest thread t3 to remain")
+		t.Fatal("expected ResetThread(t2) to clear active anchor")
 	}
 }
 
@@ -663,7 +666,7 @@ func TestTokenMeterPostModelPricingErrorClearsStaleAnchorAndPropagates(t *testin
 		Provider:  "mock",
 		ModelID:   "vision",
 		History:   []harness.Message{harness.UserMessage{Text: "first"}},
-		Assistant: harness.AssistantMessage{Text: "ok"},
+		Assistant: harness.TextAssistantMessage("ok"),
 		Usage:     &harness.Usage{InputTokens: 5000, OutputTokens: 100},
 	})
 	if err != nil {
@@ -683,7 +686,7 @@ func TestTokenMeterPostModelPricingErrorClearsStaleAnchorAndPropagates(t *testin
 				Blocks: []harness.UserContentBlock{{Type: "image", MediaType: "image/png", FileID: "f1"}},
 			},
 		},
-		Assistant: harness.AssistantMessage{Text: "ok2"},
+		Assistant: harness.TextAssistantMessage("ok2"),
 		Usage:     &harness.Usage{InputTokens: 9000, OutputTokens: 100},
 	})
 	if !errors.Is(err, tokenmeter.ErrImagePricingMismatch) {

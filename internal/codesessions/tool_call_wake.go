@@ -10,19 +10,14 @@ import (
 
 const toolCallWakeFlushTimeout = 2 * time.Second
 
-func (h *Handler) WithToolCallNotifications(connection *nats.Conn) *Handler {
-	h.toolCallNotifications = connection
-	return h
-}
-
-func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time.Duration) (func() bool, func()) {
-	wake := make(chan struct{}, 1)
+func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time.Duration) (func() *nats.Msg, func()) {
+	wake := make(chan *nats.Msg, 1)
 	var subscriptions []*nats.Subscription
-	if h.toolCallNotifications != nil {
+	if h.service.toolCallNotifications != nil {
 		for _, subject := range subjects {
-			subscription, _ := h.toolCallNotifications.Subscribe(subject, func(*nats.Msg) {
+			subscription, _ := h.service.toolCallNotifications.Subscribe(subject, func(msg *nats.Msg) {
 				select {
-				case wake <- struct{}{}:
+				case wake <- msg:
 				default:
 				}
 			})
@@ -32,19 +27,19 @@ func (h *Handler) toolCallWake(ctx context.Context, subjects []string, wait time
 		}
 		if len(subscriptions) > 0 {
 			flushCtx, cancel := context.WithTimeout(ctx, toolCallWakeFlushTimeout)
-			_ = h.toolCallNotifications.FlushWithContext(flushCtx)
+			_ = h.service.toolCallNotifications.FlushWithContext(flushCtx)
 			cancel()
 		}
 	}
 	timer := time.NewTimer(wait)
-	next := func() bool {
+	next := func() *nats.Msg {
 		select {
 		case <-ctx.Done():
-			return false
+			return nil
 		case <-timer.C:
-			return false
-		case <-wake:
-			return true
+			return nil
+		case msg := <-wake:
+			return msg
 		}
 	}
 	closeWait := func() {
@@ -60,17 +55,17 @@ func (h *Handler) notifyToolCall(call db.SandboxToolCall) {
 	if toolCallDone(call.State) {
 		h.publishHarnessToolEvent(call)
 	}
-	if h.toolCallNotifications == nil {
+	if h.service.toolCallNotifications == nil {
 		return
 	}
 	subject := "oma.tc." + call.UUID + ".done"
 	switch {
-	case call.State == "pending":
+	case call.State == "pending" || call.State == "cancel_requested":
 		subject = "oma.cs." + call.CodeSessionUUID + ".calls"
 	case !toolCallDone(call.State):
 		return
 	}
-	if err := h.toolCallNotifications.Publish(subject, nil); err != nil {
+	if err := h.service.toolCallNotifications.Publish(subject, nil); err != nil {
 		h.logger.Warn("tool call notification failed", "call_uuid", call.UUID, "error", err)
 	}
 }

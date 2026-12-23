@@ -190,13 +190,12 @@ func TestHarnessTranscriptPruneLifecyclePostgres(t *testing.T) {
 			if err := activeConv.AppendMessages(ctx, activeThread, msgs); err != nil {
 				t.Fatal(err)
 			}
-			execJSON := fmt.Sprintf(`{"state":"%s","worker_epoch":1,"attempts":1,"task_kind":""}`, execState)
 			execClaimTest(t, ctx, pg, `
-				INSERT INTO harness_thread_state (session_uuid, thread_uuid, execution, execution_input_uuid)
-				VALUES ($1, $1, $2::jsonb, $3)
+				INSERT INTO harness_thread_state (session_uuid, thread_uuid, execution_state, worker_epoch, attempts, task_kind, execution_input_uuid)
+				VALUES ($1, $1, $2, 1, 1, '', $3)
 				ON CONFLICT (session_uuid, thread_uuid)
-				DO UPDATE SET execution = EXCLUDED.execution, execution_input_uuid = EXCLUDED.execution_input_uuid`,
-				activeSession, execJSON, uuid.NewString(),
+				DO UPDATE SET execution_state = EXCLUDED.execution_state, worker_epoch = EXCLUDED.worker_epoch, attempts = EXCLUDED.attempts, task_kind = EXCLUDED.task_kind, execution_input_uuid = EXCLUDED.execution_input_uuid`,
+				activeSession, execState, uuid.NewString(),
 			)
 			attachPruneTestSegment(t, ctx, database, activeSession, "k-prune-"+execState, 1, 6)
 			if err := activeConv.SaveCompactionSummary(ctx, activeThread, "active summary", 4); err != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/filestore"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/messages"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
@@ -123,17 +124,28 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 	billingCalculator := deps.Billing
 	filestoreService := filestore.NewService(deps.Config, w.database, w.database, w.objects)
 	codeSessionService := codesessions.NewHarnessService(w.database, logger.With("component", "codesessions")).
+		WithToolCallNotifications(deps.NATSConn).
 		WithBilling(billingCalculator).
 		WithModelCapabilities(deps.ModelCapabilities).
 		WithWorkerEventState(nil, w.objects).
 		WithSessionAttachments(filestoreService, deps.Config.Storage.MaxFileBytes).
 		WithSessionSkills(filestoreService)
 	if deps.Redis != nil {
+		codeSessionService.
+			WithCodeSessionCache(codesessions.NewRedisCodeSessionCache(deps.Redis)).
+			WithSessionMetaCache(codesessions.NewRedisSessionMetaCache(deps.Redis))
 		store := NewRedisAffinityStore(deps.Redis)
 		w.WithAffinityStore(store)
 		if w.queue != nil {
 			w.queue.WithAffinityStore(store)
 		}
+		w.WithLeaseTracker(harnesslease.NewTracker(deps.Redis, harnesslease.TrackerOptions{
+			Logger: logger.With("component", "harness_lease_tracker"),
+		}))
+		w.WithRecoveryLeader(harnesslease.NewLeaderElector(deps.Redis, harnesslease.LeaderOptions{
+			TTL:    harnesslease.DefaultTokenRecoveryLeaderTTL,
+			Logger: logger.With("component", "harness_recovery_leader"),
+		}))
 	}
 	if w.queue != nil {
 		codeSessionService.
@@ -178,8 +190,10 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 		WithTraceExporter(deps.TraceExporter).
 		WithAgentSpans(w.agentSpans).
 		WithImageAttachments(w.objects).
-		WithWebTools(deps.WebTools).
-		WithToolCallNotifications(deps.NATSConn)
+		WithWebTools(deps.WebTools)
+	if deps.Redis != nil {
+		codeSessionHandler.WithSandboxToolHeartbeatCache(codesessions.NewRedisSandboxToolHeartbeatCache(deps.Redis))
+	}
 	if deps.TunnelBroker != nil {
 		codeSessionHandler.WithTunnelInvoker(tunnels.NewIngressHandler(deps.Config.Tunnel, w.database, deps.TunnelBroker, logger.With("component", "tunnel_ingress")))
 	}
@@ -188,6 +202,7 @@ func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 		WithMetering(billingCalculator).
 		WithFileStore(w.objects)
 	w.directModels.WithTokenLedger(w.database)
+	w.documentService = codeSessionService
 	w.turnStarter = codeSessionTurnStarter{service: codeSessionService}
 	w.spanPrimary = codeSessionService.HarnessPrimaryThreadID
 	w.directRuntime = codeSessionHandler
@@ -206,7 +221,7 @@ func (w *Worker) beginDirectCall(claim db.HarnessTurnClaim, config modelConfig, 
 	if w.directModels == nil || w.turnStarter == nil {
 		return nil, errors.New("harness direct model runtime is not configured")
 	}
-	return w.newDirectModelRun(claim, config, func(ctx context.Context, qualifiedModelID string) (modelTurnSession, error) {
+	return w.newDirectModelRun(claim, config, func(ctx context.Context, claim db.HarnessTurnClaim, qualifiedModelID string) (modelTurnSession, error) {
 		return w.turnStarter.StartModelTurn(ctx, claim, qualifiedModelID, compaction)
 	}), nil
 }
@@ -219,12 +234,12 @@ func (w *Worker) beginInStepCompactionCall(claim db.HarnessTurnClaim, config mod
 	if !ok {
 		return nil, nil
 	}
-	return w.newDirectModelRun(claim, config, func(ctx context.Context, qualifiedModelID string) (modelTurnSession, error) {
+	return w.newDirectModelRun(claim, config, func(ctx context.Context, claim db.HarnessTurnClaim, qualifiedModelID string) (modelTurnSession, error) {
 		return starter.StartInStepCompaction(ctx, claim, qualifiedModelID)
 	}), nil
 }
 
-func (w *Worker) newDirectModelRun(claim db.HarnessTurnClaim, config modelConfig, start func(context.Context, string) (modelTurnSession, error)) *directModelRun {
+func (w *Worker) newDirectModelRun(claim db.HarnessTurnClaim, config modelConfig, start func(context.Context, db.HarnessTurnClaim, string) (modelTurnSession, error)) *directModelRun {
 	run := &directModelRun{}
 	scope := messages.DirectScope{
 		Lease:                   claim.Lease,
@@ -234,7 +249,7 @@ func (w *Worker) newDirectModelRun(claim db.HarnessTurnClaim, config modelConfig
 		PublicSessionExternalID: claim.CodeSession.SessionExternalID,
 		CodeSessionExternalID:   claim.CodeSession.ExternalID,
 		SelectedModel:           config.selected,
-		OnStart: func(ctx context.Context, qualifiedModelID string) (*codesessions.ModelRequest, error) {
+		OnStart: func(ctx context.Context, qualifiedModelID string, attempt *db.HarnessLLMAttempt) (*codesessions.ModelRequest, error) {
 			if run.admissionErr != nil {
 				return nil, run.admissionErr
 			}
@@ -245,7 +260,9 @@ func (w *Worker) newDirectModelRun(claim db.HarnessTurnClaim, config modelConfig
 				}
 				return run.session.Request(), nil
 			}
-			started, err := start(ctx, qualifiedModelID)
+			first := claim
+			first.Lease.LedgerArm = attempt
+			started, err := start(ctx, first, qualifiedModelID)
 			if err != nil {
 				run.admissionErr = err
 				return nil, err

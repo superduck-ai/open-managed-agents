@@ -42,11 +42,17 @@ stateDiagram-v2
 
 新版本 Cloud Harness Worker 的[直连观察器](../../../internal/messages/direct_ledger.go)默认登记每次 HTTP 尝试。一次直连客户端分配一个 operation_uuid，短重试可以共用 StartID，但每次发送都有独立尝试 UUID。压缩摘要没有常规模型开始事件时，单独加载价格，恢复事件使用尝试 UUID 派生的稳定 ID。旧配置 environment_runner.harness_llm_shadow 保留解析兼容，值不再控制新 Worker。部署时先应用[迁移 00214](../../../internal/db/migrations/00214_harness_token_recovery.sql)，再更新 Worker。旧记录和旧二进制写入的记录默认 recoverable=false，不追溯收费。
 
-每次尝试在发送前登记一次，在关闭响应体或传输失败后写一次累计快照，两次操作各有 250 ms 超时，不逐帧写入。登记或观察写入失败会记录警告。登记未确认或观察出错（排除 ErrInvalidState）时，响应关闭路径在当前请求中暂存尝试、冻结价格与用量证据。每次 HTTP 尝试重置这些字段，短重试即使共用开始事件也不会继承前一次的补记。暂存数据不参与 JSON 序列化。
+直连传输在进入准入流程前生成本次尝试 UUID。正常首次发送由 ModelStart 在会话锁内完成预算恢复与检查、校验租约、写入开始事件和登记尝试。登记使用相同的 StartID、epoch、模型与冻结价格，和开始事件一起提交。已定价的常规模型只在锁内做预算准入。未知价格的模型和步内压缩保留前置检查。HTTP 发送前只跳过已确认登记的同一 UUID，短重试、步内压缩和没有启动事件的调用仍独立登记。
+
+仅当登记语句明确失败、事务回滚且调用未取消时，重新执行不含登记的启动事务，再按原有独立登记流程处理。提交结果不明、预算拒绝、失租等错误不会触发此降级。登记和观察的单次写入各有 250 ms 上限。故障降级可能多一次启动事务和一次独立登记。启动提交后、HTTP 发出前崩溃可能留下无证据的 started，不能据此收费。
+
+响应关闭或传输失败时独立执行 Observe，保存累计证据。即使 ModelEnd 回滚或旧 Worker 已失租，恢复器仍能使用该证据。登记未确认或观察出错（排除 ErrInvalidState）时，响应关闭路径在当前请求中暂存尝试、冻结价格与用量证据。每次 HTTP 尝试重置这些字段，短重试即使共用开始事件也不会继承前一次的补记。暂存数据不参与 JSON 序列化。
 
 带有补记证据的[模型结束事务](../../../internal/db/cloud_harness_turns.go)通过租约校验后，核对回合范围和 epoch。登记结果未知时用原 UUID 幂等登记，再锁定尝试并按既有规则验证累计用量。已经结清且证据相同则跳过更新。补记、结束事件、用量记录和事件绑定同事务提交，补记失败会使本次结束事务回滚。锁等待可能延长故障期间的事务。正常登记与观察均成功时无需增加数据库调用。
 
 补记依赖当前请求仍有证据且进入常规模型结束路径，不回填历史记录。进程在用量写入数据库之前丢失时，无法恢复仅存在于内存中的计数。未发送、无证据和定价未知都不能推导出估计费用。
+
+使用隔离的 PostgreSQL 串行运行 `just test-integration -p 1 ./internal/harnessworker ./internal/db ./internal/messages -run '^Test(Harness(StartArmPostgres|StartCommitFailurePostgres|TraceRequestCrash|TraceSoftBudget|TraceCommitUnknown|TraceRenewal|TraceMain)|DirectLedgerCrashPostgres)$'`。首次登记测试比较开始事件和尝试的行版本事务 ID，并分别注入登记语句失败和提交失败，验证补记、回滚及发送次数。
 
 ### 证据状态
 

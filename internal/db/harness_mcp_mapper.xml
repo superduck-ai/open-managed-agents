@@ -19,7 +19,7 @@
             WHERE hts.session_uuid = harness_tool_calls.session_uuid
               AND hts.thread_uuid = harness_tool_calls.thread_uuid
               AND hts.execution_input_uuid = harness_tool_calls.execution_turn_uuid
-              AND hts.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_tool')
+              AND hts.execution_state IN ('pending', 'running', 'waiting_tool')
         )
         AND EXISTS (
             SELECT 1 FROM code_sessions cs
@@ -143,7 +143,7 @@
         JOIN sessions s ON s.uuid = tc.session_uuid
         <include refid="activeCodeSessionLateral"/>
         WHERE tc.pool = 'mcp' AND tc.dispatch_state = 'dispatched' AND tc.result_text IS NULL
-          AND hts.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_tool', 'waiting_subagent')
+          AND hts.execution_state IN ('pending', 'running', 'waiting_tool', 'waiting_subagent')
           AND tc.mcp_state IN ('succeeded', 'failed', 'auth_failed', 'connection_failed', 'cancelled', 'expired', 'lost')
           AND tc.mcp_finished_at &lt;= NOW() - INTERVAL '2 seconds'
         ORDER BY tc.id LIMIT #{limit}

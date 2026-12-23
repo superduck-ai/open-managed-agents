@@ -15,8 +15,7 @@ import (
 	"github.com/superduck-ai/yourbatis"
 )
 
-const expireHarnessLeasesSQL = `UPDATE harness_thread_state SET lease_expires_at=statement_timestamp(),
- execution=execution||jsonb_build_object('lease_until',statement_timestamp()) WHERE execution_input_uuid=$1`
+const expireHarnessLeasesSQL = `UPDATE harness_thread_leases SET expires_at=statement_timestamp() WHERE turn_uuid=$1`
 
 func expireWhileBlocked(ctx context.Context, database *sql.DB, lease HarnessTurnLease, action func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -28,6 +27,9 @@ func expireWhileBlocked(ctx context.Context, database *sql.DB, lease HarnessTurn
 	defer tx.Rollback()
 	var pid int
 	if err = tx.QueryRowContext(ctx, `SELECT pg_backend_pid() FROM harness_thread_state WHERE execution_input_uuid=$1 FOR UPDATE`, lease.Ref.UUID).Scan(&pid); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `SELECT 1 FROM harness_thread_leases WHERE turn_uuid=$1 FOR UPDATE`, lease.Ref.UUID); err != nil {
 		return err
 	}
 	done := make(chan error, 1)
@@ -103,7 +105,7 @@ func TestHarnessFinishAfterLockPostgres(t *testing.T) {
 
 func finishRenewalModel(ctx context.Context, store *DB, c HarnessTurnClaim) error {
 	event := harnessReplayEvent(c.Lease.Ref, "agent.message", `{"content":[{"type":"text","text":"done"}]}`)
-	_, err := store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelEnd, []SessionEvent{event}, &HarnessModelCompletion{UserText: "read", Message: harness.AssistantMessage{Text: "done"}})
+	_, err := store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelEnd, []SessionEvent{event}, &HarnessModelCompletion{UserText: "read", Message: harness.TextAssistantMessage("done")})
 	return err
 }
 
@@ -253,14 +255,10 @@ func (r *renewalReplay) observe() (renewalState, error) {
 	s := renewalState{Lease: "none", Result: r.result, OldDone: r.oldDone, Stale: r.stale, Probed: r.probed}
 	ctx := r.t.Context()
 	ref := r.old.Lease.Ref
-	var model, turn sql.NullTime
-	err := r.database.QueryRowContext(ctx, `SELECT execution->>'state',worker_epoch,lease_expires_at,
- CAST(execution->>'lease_until' AS timestamptz) FROM harness_thread_state WHERE execution_input_uuid=$1`, ref.UUID).Scan(&s.Phase, &s.Epoch, &model, &turn)
+	var model sql.NullTime
+	err := r.database.QueryRowContext(ctx, `SELECT hts.execution_state,hts.worker_epoch,l.expires_at FROM harness_thread_state hts LEFT JOIN harness_thread_leases l ON l.session_uuid=hts.session_uuid AND l.thread_uuid=hts.thread_uuid WHERE hts.execution_input_uuid=$1`, ref.UUID).Scan(&s.Phase, &s.Epoch, &model)
 	if err != nil {
 		return s, err
-	}
-	if model.Valid != turn.Valid || !model.Time.Equal(turn.Time) {
-		return s, errors.New("model and turn deadlines diverged")
 	}
 	row, found, err := NewCloudHarnessMapper(r.store.mapperDB).LockCurrentTurn(ctx, ref)
 	if err != nil {
@@ -373,9 +371,7 @@ func TestHarnessQueueLeaseBoundariesPostgres(t *testing.T) {
 	input := HarnessTurnDelivery{FromTurnsQueue: true, InputUUID: ref.UUID}
 	for _, query := range []string{
 		"",
-		"UPDATE harness_thread_state SET lease_expires_at=now() WHERE execution_input_uuid=$1",
-		"UPDATE harness_thread_state SET lease_expires_at=now()+interval '1 minute',execution=execution||jsonb_build_object('lease_until',now()) WHERE execution_input_uuid=$1",
-		"UPDATE harness_thread_state SET lease_expires_at=NULL WHERE execution_input_uuid=$1",
+		"UPDATE harness_thread_leases SET expires_at=NULL WHERE turn_uuid=$1",
 	} {
 		if query != "" {
 			execClaimTest(t, ctx, database, query, ref.UUID)
@@ -390,6 +386,11 @@ func TestHarnessQueueLeaseBoundariesPostgres(t *testing.T) {
 	direct, err := store.ClaimHarnessTurn(ctx, ref, input, "direct", time.Now().Add(time.Minute))
 	if err != nil || direct.RecoveryScheduled || direct.Lease.Epoch != c.Lease.Epoch+1 {
 		t.Fatalf("non-queue takeover: epoch=%d err=%v", direct.Lease.Epoch, err)
+	}
+	execClaimTest(t, ctx, database, expireHarnessLeasesSQL, ref.UUID)
+	input.FromTurnsQueue = true
+	if got, err := store.ClaimHarnessTurn(ctx, ref, input, "duplicate-expired", time.Now().Add(time.Minute)); err != nil || !got.RecoveryScheduled {
+		t.Fatalf("expected queued recovery on expired lease: got=%+v err=%v", got, err)
 	}
 }
 

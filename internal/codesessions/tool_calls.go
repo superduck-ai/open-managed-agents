@@ -261,7 +261,7 @@ func (h *Handler) waitForToolCall(w http.ResponseWriter, r *http.Request, scope 
 			h.finishToolCall(w, r, call, err)
 			return
 		}
-		if !next() {
+		if next() == nil {
 			if r.Context().Err() != nil {
 				return
 			}
@@ -279,14 +279,81 @@ func (h *Handler) handleToolCallCancel(w http.ResponseWriter, r *http.Request) {
 	}
 	call, err := h.db.CancelSandboxToolCall(r.Context(), scope)
 	if err == nil {
+		if h.sandboxToolHeartbeats != nil {
+			h.sandboxToolHeartbeats.Invalidate(r.Context(), call.OrganizationUUID, call.WorkspaceUUID, call.UUID, call.Attempt)
+		}
 		h.notifyToolCall(call)
 	}
 	h.finishToolCall(w, r, call, err)
 }
 
+type toolCallCancellation struct {
+	CallUUID string `json:"call_uuid"`
+	Attempt  int    `json:"attempt"`
+	Reason   string `json:"reason"`
+}
+
+type toolCallClaimsResponse struct {
+	Calls         []toolCallResponse     `json:"calls"`
+	Cancellations []toolCallCancellation `json:"cancellations,omitempty"`
+}
+
+func toolCallWatches(query url.Values) ([]db.SandboxCallAttempt, error) {
+	if query.Get("supports_cancellations") != "true" {
+		return nil, nil
+	}
+	values := query["watch"]
+	if len(values) > 7 {
+		return nil, toolCallInputError(nil)
+	}
+	watches := make([]db.SandboxCallAttempt, 0, len(values))
+	for _, value := range values {
+		id, raw, _ := strings.Cut(value, ":")
+		parsed, err := uuid.Parse(id)
+		if err != nil {
+			return nil, toolCallInputError(err)
+		}
+		attempt, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || attempt < 1 {
+			return nil, toolCallInputError(err)
+		}
+		watches = append(watches, db.SandboxCallAttempt{UUID: parsed.String(), Attempt: int(attempt)})
+	}
+	return watches, nil
+}
+
+func (h *Handler) claimResponse(ctx context.Context, scope db.SandboxToolCallScope, batch db.SandboxClaimBatch) toolCallClaimsResponse {
+	reply := toolCallClaimsResponse{Calls: make([]toolCallResponse, 0, len(batch.Calls))}
+	for _, call := range batch.Calls {
+		item := toolCallReply(call)
+		item.Input = call.Input
+		reply.Calls = append(reply.Calls, item)
+	}
+	for _, stop := range batch.Stops {
+		if h.sandboxToolHeartbeats != nil {
+			h.sandboxToolHeartbeats.Invalidate(ctx, scope.OrganizationUUID, scope.WorkspaceUUID, stop.UUID, stop.Attempt)
+		}
+		reply.Cancellations = append(reply.Cancellations, toolCallCancellation{CallUUID: stop.UUID, Attempt: stop.Attempt, Reason: stop.Reason})
+	}
+	return reply
+}
+
+func claimSubjects(session db.CodeSession, watching bool) []string {
+	subjects := []string{"oma.cs." + session.UUID + ".calls"}
+	if watching && session.SessionUUID != "" {
+		subjects = append(subjects, cancellationSubject(session.UUID), sessioncontract.HarnessControlSubjectPrefix+session.SessionUUID+".*")
+	}
+	return subjects
+}
+
 func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	scope, ok := h.toolCallScope(w, r, true)
 	if !ok {
+		return
+	}
+	watches, err := toolCallWatches(r.URL.Query())
+	if err != nil {
+		h.errorAdapter.Write(w, r, err)
 		return
 	}
 	maxCalls := 1
@@ -311,35 +378,34 @@ func (h *Handler) handleToolCallClaims(w http.ResponseWriter, r *http.Request) {
 	}
 	streamCtx, stopStream := httpapi.StreamContext(r.Context())
 	defer stopStream()
-	next, closeWait := h.toolCallWake(streamCtx, []string{"oma.cs." + session.UUID + ".calls"}, toolCallWait(r, "block_ms"))
+	subjects := claimSubjects(session, len(watches) > 0)
+	next, closeWait := h.toolCallWake(streamCtx, subjects, toolCallWait(r, "block_ms"))
 	defer closeWait()
+	var batch db.SandboxClaimBatch
 	expired := false
 	for {
-		calls, err := h.db.ClaimSandboxToolCalls(r.Context(), scope, maxCalls)
-		if errors.Is(err, db.ErrToolCallSandboxPreparing) {
-			err = nil
-		}
-		if err != nil {
+		batch, err = h.db.PollSandboxToolCalls(r.Context(), scope, maxCalls, watches)
+		preparing := errors.Is(err, db.ErrToolCallSandboxPreparing)
+		if err != nil && !preparing {
 			h.errorAdapter.Write(w, r, toolCallOperationError(err))
 			return
 		}
-		if len(calls) > 0 || expired {
-			reply := struct {
-				Calls []toolCallResponse `json:"calls"`
-			}{Calls: []toolCallResponse{}}
-			for _, call := range calls {
-				item := toolCallReply(call)
-				item.Input = call.Input
-				reply.Calls = append(reply.Calls, item)
-			}
-			writeToolCallJSON(w, 200, reply)
-			return
+		if len(batch.Calls) > 0 || len(batch.Stops) > 0 || expired {
+			break
 		}
-		expired = !next()
+		msg := next()
 		if r.Context().Err() != nil {
 			return
 		}
+		expired = msg == nil
+		if !expired && !preparing && msg.Subject == cancellationSubject(session.UUID) {
+			batch.Stops = matchingCancellations(msg.Data, scope.SandboxUUID, watches)
+			if len(batch.Stops) > 0 {
+				break
+			}
+		}
 	}
+	writeToolCallJSON(w, 200, h.claimResponse(r.Context(), scope, batch))
 }
 
 func (h *Handler) handleToolCallEvent(w http.ResponseWriter, r *http.Request) {
@@ -355,8 +421,22 @@ func (h *Handler) handleToolCallEvent(w http.ResponseWriter, r *http.Request) {
 		h.errorAdapter.Write(w, r, toolCallInputError(nil))
 		return
 	}
-	call, err := h.db.ReportSandboxToolCall(r.Context(), db.SandboxToolCallReport{Scope: scope, CallUUID: chi.URLParam(r, "call_uuid"), Attempt: event.Attempt, Event: event.Event})
+	callUUID := chi.URLParam(r, "call_uuid")
+	if event.Event == "heartbeat" && h.sandboxToolHeartbeats != nil {
+		if cached, ok := h.sandboxToolHeartbeats.Get(r.Context(), scope, callUUID, event.Attempt); ok {
+			h.finishToolCall(w, r, cached, nil)
+			return
+		}
+	}
+	call, err := h.db.ReportSandboxToolCall(r.Context(), db.SandboxToolCallReport{Scope: scope, CallUUID: callUUID, Attempt: event.Attempt, Event: event.Event})
 	if err == nil {
+		if h.sandboxToolHeartbeats != nil {
+			if (event.Event == "started" || event.Event == "heartbeat") && call.State == "running" {
+				h.sandboxToolHeartbeats.Put(r.Context(), call)
+			} else {
+				h.sandboxToolHeartbeats.Invalidate(r.Context(), scope.OrganizationUUID, scope.WorkspaceUUID, callUUID, event.Attempt)
+			}
+		}
 		if shouldRenewToolCallSandbox(event.Event, call.State) {
 			h.renewToolCallSandboxTimeout(r.Context(), scope, call.UUID)
 		}

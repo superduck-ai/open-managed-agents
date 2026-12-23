@@ -105,6 +105,15 @@ func (s *Service) CreateManagedAgentCodeSession(ctx context.Context, input Manag
 	if err := s.ActivateManagedAgentCodeSession(ctx, record); err != nil {
 		return ManagedAgentCreateResult{}, err
 	}
+	if input.Session.ExecutionRuntime == sessioncontract.CloudHarnessRuntime {
+		needsCleanup = false
+		return ManagedAgentCreateResult{
+			CodeSessionID:   record.ExternalID,
+			PublicSessionID: input.Session.ExternalID,
+			SDKURLPath:      "/v1/code/sessions/" + record.ExternalID,
+			WorkerEpoch:     record.CurrentWorkerEpoch,
+		}, nil
+	}
 	result, err := s.managedAgentCreateResult(
 		ctx,
 		input.Session,
@@ -117,6 +126,61 @@ func (s *Service) CreateManagedAgentCodeSession(ctx context.Context, input Manag
 	}
 	needsCleanup = false
 	return result, nil
+}
+
+func (s *Service) CreateActiveCloudHarnessCodeSession(
+	ctx context.Context,
+	input ManagedAgentCreateInput,
+	buildSessionPatch func(codeSessionID, publicSessionID, sdkURLPath string) (json.RawMessage, error),
+) (ManagedAgentCreateResult, error) {
+	codeSessionID, err := ids.New("cse_")
+	if err != nil {
+		return ManagedAgentCreateResult{}, err
+	}
+	oauthAccessToken, err := NewModelAccessToken()
+	if err != nil {
+		return ManagedAgentCreateResult{}, err
+	}
+	input.Config, err = s.managedAgentRuntimeConfig(ctx, input.Session, input.Config)
+	if err != nil {
+		return ManagedAgentCreateResult{}, err
+	}
+	now := time.Now().UTC()
+	metadata, err := managedAgentCodeSessionMetadata(input)
+	if err != nil {
+		return ManagedAgentCreateResult{}, err
+	}
+	sdkURLPath := "/v1/code/sessions/" + codeSessionID
+	sessionPatch, err := buildSessionPatch(codeSessionID, input.Session.ExternalID, sdkURLPath)
+	if err != nil {
+		return ManagedAgentCreateResult{}, err
+	}
+	record, err := s.db.CreateActiveCodeSessionWithMetadata(ctx, db.CreateCodeSessionInput{
+		ExternalID:            codeSessionID,
+		OrganizationUUID:      input.Session.OrganizationUUID,
+		WorkspaceUUID:         input.Session.WorkspaceUUID,
+		SessionUUID:           input.Session.UUID,
+		SessionExternalID:     input.Session.ExternalID,
+		EnvironmentUUID:       input.Environment.UUID,
+		EnvironmentExternalID: input.Environment.ExternalID,
+		WorkDir:               strings.TrimSpace(input.WorkDir),
+		PermissionMode:        strings.TrimSpace(input.PermissionMode),
+		Model:                 strings.TrimSpace(input.Model),
+		Status:                "active",
+		Metadata:              metadata,
+		OAuthAccessTokenHash:  auth.HashAPIKey(oauthAccessToken),
+		InitialWorkerEpoch:    1,
+		CreatedAt:             now,
+	}, input.Session, sessionPatch)
+	if err != nil {
+		return ManagedAgentCreateResult{}, err
+	}
+	return ManagedAgentCreateResult{
+		CodeSessionID:   record.ExternalID,
+		PublicSessionID: input.Session.ExternalID,
+		SDKURLPath:      sdkURLPath,
+		WorkerEpoch:     record.CurrentWorkerEpoch,
+	}, nil
 }
 
 // RecoverManagedAgentCodeSession rotates both sandbox credentials while

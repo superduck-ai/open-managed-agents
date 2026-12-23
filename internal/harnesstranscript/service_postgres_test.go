@@ -19,6 +19,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/riverqueue/river/rivermigrate"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -171,7 +174,6 @@ func seedSessionEntries(t *testing.T, ctx context.Context, database *db.DB, pool
 func testPolicy() config.HarnessTranscriptConfig {
 	return config.HarnessTranscriptConfig{
 		Enabled:               true,
-		DryRun:                false,
 		TargetSegmentEntries:  3,
 		TargetSegmentRawBytes: 4194304,
 		IdleSealAfter:         24 * time.Hour,
@@ -186,20 +188,7 @@ func testPolicy() config.HarnessTranscriptConfig {
 func TestSealExportAndRecoveryPostgres(t *testing.T) {
 	ctx, database, pool, _ := openIsolatedServiceDB(t)
 	objects := &fakeSegmentStore{bucket: "oma-test"}
-
-	dryPolicy := testPolicy()
-	dryPolicy.DryRun = true
-	drySvc, err := New(database, objects, dryPolicy, slog.New(slog.DiscardHandler))
-	if err != nil {
-		t.Fatal(err)
-	}
 	sessionUUID, threadUUID := seedSessionEntries(t, ctx, database, pool, 7)
-	if err := drySvc.SealThread(ctx, sessionUUID, threadUUID); err != nil {
-		t.Fatal(err)
-	}
-	if objects.uploads != 0 {
-		t.Fatalf("dry run uploaded %d objects", objects.uploads)
-	}
 
 	svc, err := New(database, objects, testPolicy(), slog.New(slog.DiscardHandler))
 	if err != nil {
@@ -273,17 +262,6 @@ func TestSealExportAndRecoveryPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	uploadsBefore := objects.uploads
-	if err := drySvc.SealThread(ctx, s2, t2); err != nil {
-		t.Fatalf("dry run with expired pending: %v", err)
-	}
-	afterDryPending, hasPending, err := database.FindPendingHarnessSegment(ctx, s2, t2)
-	if err != nil || !hasPending || afterDryPending.OwnerToken == nil || pending.OwnerToken == nil || *afterDryPending.OwnerToken != *pending.OwnerToken || afterDryPending.State != "pending" {
-		t.Fatalf("dry run mutated pending segment: before=%+v after=%+v has=%t err=%v", pending, afterDryPending, hasPending, err)
-	}
-	t2Row, _, err := database.FindHarnessTranscriptThread(ctx, s2, t2)
-	if err != nil || t2Row.SealedThroughSeq != 0 || objects.uploads != uploadsBefore {
-		t.Fatalf("dry run changed watermark or uploaded: thread=%+v uploads=%d->%d err=%v", t2Row, uploadsBefore, objects.uploads, err)
-	}
 	if err := svc.SealThread(ctx, s2, t2); err != nil {
 		t.Fatalf("resume valid object: %v", err)
 	}
@@ -582,5 +560,43 @@ func TestNullLatestMessageThreadIdleSealsByLastEntryPostgres(t *testing.T) {
 	th, found, err := database.FindHarnessTranscriptThread(ctx, sNull, tNull)
 	if err != nil || !found || th.SealedThroughSeq != 2 {
 		t.Fatalf("thread = (%+v, %t, %v), want sealed=2", th, found, err)
+	}
+}
+
+func TestInsertManyBatchedPostgres(t *testing.T) {
+	ctx, database, pool, schema := openIsolatedServiceDB(t)
+	migrator, err := rivermigrate.New(riverdatabasesql.New(database.SQLDB()), &rivermigrate.Config{
+		Schema: schema,
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
+		t.Fatal(err)
+	}
+	client, err := river.NewClient(riverdatabasesql.New(database.SQLDB()), &river.Config{
+		Schema: schema,
+		Logger: slog.New(slog.DiscardHandler),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const uniqueCount = 250
+	targets := make([]sealArgs, 0, uniqueCount+10)
+	for range uniqueCount {
+		id := uuid.NewString()
+		targets = append(targets, sealArgs{SessionUUID: id, ThreadUUID: id})
+	}
+	targets = append(targets, targets[:10]...)
+	if err := insertManyBatched(ctx, client, targets, sweepInsertBatchSize); err != nil {
+		t.Fatalf("insertManyBatched: %v", err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE kind = 'harness_transcript_seal' AND queue = $1`, Queue).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != uniqueCount {
+		t.Fatalf("inserted river jobs = %d, want %d", count, uniqueCount)
 	}
 }

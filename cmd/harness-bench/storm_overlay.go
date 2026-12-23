@@ -20,15 +20,15 @@ func stormStages(path, src string) (string, error) {
 		for stage, anchor := range map[string]string{
 			"confirm":       "confirmHarnessModelInputTx(ctx, executor, session, row, events)",
 			"budget":        "recoverAndCheckBudget(ctx, executor, session)",
-			"start":         "mapper.StartModel(ctx, lease)",
-			"ledger_replay": "replayHarnessLedger(ctx, executor, lease, events)",
+			"ledger_arm":    "armModelStart(ctx, executor, lease, batch.Events)",
+			"ledger_replay": "bindHarnessLedgerEvents(ctx, executor, lease, events)",
 			"session":       "lockHarnessModelSession(ctx, executor, lease, codeSession, phase == HarnessModelStart || phase == HarnessModelDeferRetry)",
-			"turn":          "row, found, err := mapper.Lock(ctx, ref)",
+			"lease_turn":    "row, err := lock(ctx, lease)",
 			"lease":         "mapper.LockModelLease(ctx, lease)",
-			"events":        "batch, err := insertSessionHistoryTx(ctx, executor, session, events, usdPerHour)",
-			"history":       "recordHarnessModelHistory(ctx, executor, session.ExternalID, lease.Ref, row, *completion)",
+			"events":        "batch, err = insertSessionHistoryWithStateTx(ctx, executor, session, &primary, &worker, nil, events, usdPerHour)",
+			"history":       "recordHarnessModelHistory(ctx, executor, lease.Ref, row, *completion)",
 			"finish":        "finishHarnessModelTx(ctx, mapper, lease, phase, string(decision.NextPhase))",
-			"settle":        "settled, err := settleHarnessTurnWithErrorTx(ctx, executor, session, row.InputEventUUID, decision.StopReason, errorType, time.Time{}, usdPerHour)",
+			"settle":        "settled, err := settleFinishedHarnessTurnTx(ctx, executor, session, primary, worker, hasEventState, settleRow, decision.StopReason, errorType, time.Time{}, usdPerHour)",
 			"idle":          "batch, err := insertSessionHistoryTx(ctx, executor, session, []SessionEvent{{",
 		} {
 			edits[anchor] = strings.Replace(anchor, "(ctx,", `(pooltrace.Stage(ctx,"`+stage+`"),`, 1)
@@ -94,17 +94,17 @@ func setupEdits(path string, edits map[string]string) {
 	case setupRequestPath:
 		anchor := "threadID, child, err := s.resolveClaimedHarnessThread(ctx, claim)\n\tif err != nil {\n\t\treturn nil, err\n\t}"
 		edits[anchor] = anchor + "\n\t" + `pooltrace.MarkSetup(ctx,"thread")`
-		anchor = "err = s.publishModelRequestEvent(ctx, request, modelRequestEvent{ID: request.StartID, Type: " + `"span.model_request_start", PriceSnapshot: request.frozenPrice`
+		anchor = "event := modelRequestEvent{ID: request.StartID, Type: " + `"span.model_request_start", PriceSnapshot: request.frozenPrice`
 		edits[anchor] = `pooltrace.MarkSetup(ctx,"pricing_budget");` + anchor
 	case setupTextPath:
 		for name, anchor := range map[string]string{
 			"dispatch":   "inputs, err := w.modelInputs(ctx, claim, delivery)",
 			"inputs":     "session, err := w.resolveClaimSession(ctx, claim)",
-			"session":    "pipeline, err := w.stepPipeline()",
+			"session":    "toolStep, mcpInstructions, err := w.buildToolStep(ctx, session, claim)",
 			"tools":      "loaded, err := w.loadThreadHistory(ctx, conversation, claim, threadID)",
-			"history":    "catalog, err := llmproviders.LoadCatalog(ctx, w.database, claim.Lease.Ref.OrganizationUUID)",
+			"history":    "catalog, model, err := w.loadModelCatalogAndConfig(ctx, claim, session.AgentSnapshot)",
 			"catalog":    "stateStore := w.database.HarnessState(claim.Lease)",
-			"step_state": "_, committed, err := w.runModelStep(stepCtx, modelStepRequest{",
+			"step_state": "_, committed, err := w.runModelStep(withClaimTraceContext(ctx, claim.TraceAnchor), modelStepRequest{",
 		} {
 			edits[anchor] = `pooltrace.MarkSetup(ctx,"` + name + `");` + anchor
 		}
@@ -112,8 +112,8 @@ func setupEdits(path string, edits map[string]string) {
 		for name, anchor := range map[string]string{
 			"request_build": "backend, path := directBackendAndPath(req.URL.Path)",
 			"upstream":      "principal := t.scope.principal()",
-			"payload":       "modelReq, err := t.beginTurn(ctx, upstream.QualifiedModelID)",
-			"model_start":   "settle := t.armTokenAttempt(ctx, observation, model)",
+			"payload":       "modelReq, err := t.beginTurn(ctx, upstream.QualifiedModelID, attempt)",
+			"model_start":   "settle := t.armTokenAttempt(ctx, observation, attempt)",
 			"ledger_arm":    "response, err := t.executor.client.Do(upstreamReq)",
 		} {
 			edits[anchor] = `pooltrace.MarkSetup(req.Context(),"` + name + `");` + anchor

@@ -51,9 +51,7 @@ func TestClientCompletePromptCaching(t *testing.T) {
 			MaxOutputTokens: &maxTok,
 			Prompt:          harness.AssembledPrompt{System: "You are a helpful coding assistant."},
 			History: []harness.Message{
-				harness.UserMessage{Text: "first turn"},
-				harness.AssistantMessage{Text: "first reply"},
-				harness.UserMessage{Text: "second turn"},
+				harness.UserMessage{Text: "first turn"}, harness.TextAssistantMessage("first reply"), harness.UserMessage{Text: "second turn"},
 			},
 			Tools: []harness.ToolSchema{
 				{Name: "Bash", Description: "run command", InputSchema: json.RawMessage(`{"type":"object"}`)},
@@ -148,8 +146,11 @@ func TestClientCompletePromptCaching(t *testing.T) {
 			{Name: "Bash", Description: "run command", InputSchema: json.RawMessage(`{"type":"object"}`)},
 		}
 		history := []harness.Message{
-			harness.UserMessage{Text: "check status"},
-			harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "call_1", Name: "Bash", Arguments: `{"cmd":"git status"}`}}},
+			harness.UserMessage{Text: "check status"}, harness.NewAssistantMessage([]harness.
+				AssistantBlock{harness.
+				ToolCallAssistantBlock(harness.ToolCall{ID: "call_1", Name: "Bash", Arguments: `{"cmd":"git status"}`}),
+			}),
+
 			harness.ToolResult{CallID: "call_1", Text: "clean"},
 		}
 		_, err := caller.Complete(t.Context(), llm.CallRequest{

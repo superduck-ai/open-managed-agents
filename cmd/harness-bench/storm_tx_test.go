@@ -32,7 +32,7 @@ func TestFinishTransactions(t *testing.T) {
 		t.Fatal("missing transactions")
 	}
 	extra := []pooltrace.Call{}
-	for _, name := range []string{"session", "lease", "turn", "history", "finish", "settle", "idle"} {
+	for _, name := range []string{"session", "lease_turn", "history", "finish", "settle", "idle"} {
 		extra = append(extra, pooltrace.Call{Stage: name, Method: "Mapper.Other", OffsetNS: 8})
 	}
 	tx.Calls = append(append(tx.Calls[:3:3], extra...), tx.Calls[3])
@@ -51,7 +51,7 @@ func TestFinishTransactions(t *testing.T) {
 
 func TestFinishWindowIncludesLateReleases(t *testing.T) {
 	var calls []pooltrace.Call
-	for _, name := range []string{"begin", "session", "lease", "turn", "events", "history", "finish", "settle", "idle", "commit"} {
+	for _, name := range []string{"begin", "session", "lease_turn", "events", "history", "finish", "settle", "idle", "commit"} {
 		calls = append(calls, pooltrace.Call{Stage: name, Method: "test"})
 	}
 	holds := make([]pooltrace.Hold, 102)

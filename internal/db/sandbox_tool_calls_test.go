@@ -237,6 +237,13 @@ func TestSandboxToolCallClaimSQLAndBindings(t *testing.T) {
 	scope := SandboxToolCallScope{OrganizationUUID: "org", WorkspaceUUID: "workspace", CodeSessionID: "cs_1"}
 	now := time.Date(2026, time.November, 13, 0, 0, 0, 0, time.UTC)
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperLockHarnessSessionStatement, bound: buildSandboxToolCallMapperLockHarnessSession(yourbatis.DialectPostgres, scope, "session-uuid"), wantID: "SandboxToolCallMapper.LockHarnessSession", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "sessionUUID"}, wantSQLFragments: []string{"cs.organization_uuid = $1", "cs.workspace_uuid = $2", "cs.external_id = $3", "s.uuid = $4", "s.execution_runtime = 'cloud_harness'", "s.archived_at IS NULL", "FOR SHARE OF cs"}})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sandboxToolCallMapperStopsStatement,
+		bound:     buildSandboxToolCallMapperStops(yourbatis.DialectPostgres, scope, "session", []SandboxCallAttempt{{UUID: "a", Attempt: 1}, {UUID: "b", Attempt: 2}}),
+		wantID:    "SandboxToolCallMapper.Stops", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "codeSessionUUID", "scope.SandboxUUID", "watch.UUID", "watch.Attempt", "watch.UUID", "watch.Attempt"},
+		wantSQLFragments:  []string{"organization_uuid = $1", "workspace_uuid = $2", "code_session_uuid = $3", "sandbox_uuid = $4", "state = 'cancel_requested'", "uuid = $5 AND attempt = $6", "OR", "uuid = $7 AND attempt = $8"},
+	})
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperClaimStatement, bound: buildSandboxToolCallMapperClaim(yourbatis.DialectPostgres, scope, "session", now, 3), wantID: "SandboxToolCallMapper.Claim", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "codeSessionUUID", "now", "limit"}, wantSQLFragments: []string{"organization_uuid = $1", "workspace_uuid = $2", "state = 'pending'", "deadline_at > $4", "ORDER BY id", "FOR UPDATE SKIP LOCKED"}})
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperClaimDueStatement, bound: buildSandboxToolCallMapperClaimDue(yourbatis.DialectPostgres, now, now.Add(-30*time.Second), 64), wantID: "SandboxToolCallMapper.ClaimDue", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"now", "now", "now", "leaseCutoff", "leaseCutoff", "now", "limit"}, wantSQLFragments: []string{"state IN ('pending','dispatched','running','cancel_requested')", "state = 'cancel_requested' AND (lease_expires_at <= $5 OR stop_grace_until <= $6)", "ORDER BY LEAST(", "FOR UPDATE SKIP LOCKED"}})
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperClaimDueFinalizationsStatement, bound: buildSandboxToolCallMapperClaimDueFinalizations(yourbatis.DialectPostgres, now, 64), wantID: "SandboxToolCallMapper.ClaimDueFinalizations", wantKind: yourbatis.StatementSelect, wantArgumentNames: []string{"now", "limit"}, wantSQLFragments: []string{"state = 'finalizing' AND finalize_until <= $1", "FOR UPDATE SKIP LOCKED"}})
@@ -256,4 +263,32 @@ func TestSandboxToolCallPayloadBindingsAreSensitive(t *testing.T) {
 	bound := buildSandboxToolCallMapperInsert(yourbatis.DialectPostgres, row)
 	assertMapperBuilderContract(t, mapperBuilderContract{statement: sandboxToolCallMapperInsertStatement, bound: bound, wantID: "SandboxToolCallMapper.Insert", wantKind: yourbatis.StatementInsert,
 		wantArgumentNames: []string{"row.UUID", "row.OrganizationUUID", "row.WorkspaceUUID", "row.CodeSessionUUID", "row.ExternalID", "row.ThreadID", "row.WorkerEpoch", "row.SandboxUUID", "row.Attempt", "row.ToolName", "row.Input", "row.State", "row.DeadlineAt", "row.OAuthWaitStartedAt", "row.TimeoutMS", "row.LeaseExpiresAt", "row.CancelRequestedAt", "row.CancelReason", "row.StopGraceUntil", "row.Result", "row.ResultObjectKey", "row.ResultBytes", "row.ResultSHA256", "row.Finalizer", "row.FinalizerState", "row.FinalizeTimeoutMS", "row.FinalizeUntil", "row.ErrorCode", "row.LateResult", "row.CreatedAt", "row.UpdatedAt", "row.FinishedAt"}, wantSensitiveArgumentNames: []string{"row.Input", "row.Result", "row.FinalizerState", "row.LateResult"}, wantSQLFragments: []string{"INSERT INTO sandbox_tool_calls", "ON CONFLICT (code_session_uuid, thread_id, external_id) DO NOTHING"}})
+}
+
+func TestSandboxToolCallInspectActiveBindings(t *testing.T) {
+	scope := SandboxToolCallScope{OrganizationUUID: "org", WorkspaceUUID: "workspace", CodeSessionID: "code", SandboxUUID: "sandbox"}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sandboxToolCallMapperInspectActiveStatement,
+		bound:     buildSandboxToolCallMapperInspectActive(yourbatis.DialectPostgres, scope, "call", 1),
+		wantID:    "SandboxToolCallMapper.InspectActive", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "callUUID", "scope.SandboxUUID", "attempt", "scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.SandboxUUID"},
+		wantSQLFragments:  []string{"organization_uuid = $1 AND workspace_uuid = $2 AND uuid = $3", "sandbox_uuid = $4 AND attempt = $5", "cs.external_id = $8 AND sandbox.uuid = $9", "sandbox.state = 'running'", "LEAST(deadline_at, lease_expires_at, stop_grace_until) > NOW()"},
+		wantSQLAbsent:     []string{"FOR UPDATE", "FOR SHARE"},
+	})
+}
+
+func TestSandboxInterruptBindings(t *testing.T) {
+	scope := SandboxToolCallScope{OrganizationUUID: "org", WorkspaceUUID: "workspace", CodeSessionID: "code", ThreadID: "root", CallID: "tool", WorkerEpoch: 7}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sandboxToolCallMapperInterruptWorkerCallStatement, bound: buildSandboxToolCallMapperInterruptWorkerCall(yourbatis.DialectPostgres, scope, "session", 30),
+		wantID: "SandboxToolCallMapper.InterruptWorkerCall", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CodeSessionID", "scope.WorkerEpoch", "scope.WorkerEpoch", "scope.ThreadID", "scope.ThreadID", "sessionUUID", "scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.CallID", "scope.ThreadID", "scope.WorkerEpoch", "graceSeconds"},
+		wantSQLFragments:  []string{"hts.worker_epoch = $5", "s.uuid = $8", "FOR SHARE OF cs", "ON CONFLICT (code_session_uuid,thread_id,external_id) DO UPDATE", "cancel_requested", "RETURNING c.uuid, c.code_session_uuid, c.sandbox_uuid, c.attempt, c.state, c.cancel_reason"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sandboxToolCallMapperInterruptLinkedCallsStatement, bound: buildSandboxToolCallMapperInterruptLinkedCalls(yourbatis.DialectPostgres, HarnessTurnRef{OrganizationUUID: "org", WorkspaceUUID: "workspace"}, []sandboxInterruptCall{{UUID: "a", ExternalID: "x"}, {UUID: "b", ExternalID: "y"}}, 30),
+		wantID: "SandboxToolCallMapper.InterruptLinkedCalls", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"ref.OrganizationUUID", "ref.WorkspaceUUID", "call.UUID", "call.ExternalID", "call.UUID", "call.ExternalID", "graceSeconds"},
+		wantSQLFragments:  []string{"uuid = $3 AND external_id = $4", "uuid = $5 AND external_id = $6", "ORDER BY uuid FOR UPDATE", "RETURNING c.uuid, c.state, c.cancel_reason", "FROM locked LEFT JOIN stopped ON stopped.uuid = locked.uuid"},
+	})
 }

@@ -61,18 +61,14 @@ func harnessToolAsks(request *ModelRequest, tool ModelRequestToolUse, permission
 	if request.harnessLease == nil {
 		return false
 	}
-	var pool harness.ToolPool
 	switch {
-	case isSandboxToolName(managedAgentToolName(tool.Name)):
-		pool = harness.ToolPoolSandbox
-	case isWebToolName(managedAgentToolName(tool.Name)):
-		pool = harness.ToolPoolHost
-	case sessioncontract.IsMCPToolName(tool.Name):
-		pool = harness.ToolPoolMCP
+	case isSandboxToolName(managedAgentToolName(tool.Name)),
+		isWebToolName(managedAgentToolName(tool.Name)),
+		sessioncontract.IsMCPToolName(tool.Name):
 	default:
 		return false
 	}
-	return evaluateHarnessToolBeforeDispatch(context.Background(), tool.Name, pool, permission).Kind == harness.PreToolAsk
+	return permission == resolvedToolPermissionAsk
 }
 
 func modelToolUsePayload(request *ModelRequest, tool ModelRequestToolUse, identity toolIdentity, permission resolvedToolPermission, external bool, at time.Time) (json.RawMessage, error) {

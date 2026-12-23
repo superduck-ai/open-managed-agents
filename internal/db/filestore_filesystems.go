@@ -266,6 +266,34 @@ func ensureFilestoreFixedRootsTx(
 	return nil
 }
 
+func insertFilestoreFixedRootsTx(
+	ctx context.Context,
+	tx yourbatis.Executor,
+	session Session,
+	now time.Time,
+) error {
+	now = filestoreNow(now)
+	entries := make([]sessionResourceDirectoryInsertParams, 0, len(filestoreFixedRootPaths))
+	for _, rootPath := range filestoreFixedRootPaths {
+		resourceUUID, resourceExternalID, err := newSessionResourceIdentity()
+		if err != nil {
+			return err
+		}
+		entries = append(entries, sessionResourceDirectoryInsertParams{
+			ResourceUUID:       resourceUUID,
+			ResourceExternalID: resourceExternalID,
+			OrganizationUUID:   session.OrganizationUUID,
+			WorkspaceUUID:      session.WorkspaceUUID,
+			SessionUUID:        session.UUID,
+			SessionExternalID:  session.ExternalID,
+			EntryPath:          rootPath,
+			ParentPath:         filestoreParentPath(rootPath),
+			Now:                now,
+		})
+	}
+	return mapSessionNamespaceInsertError(NewSessionResourceMapper(tx).InsertDirectoriesBatch(ctx, entries))
+}
+
 // GetFilestoreFilesystem 在工作区边界内按外部 ID 或 UUID 查找文件系统。
 func (d *DB) GetFilestoreFilesystem(ctx context.Context, workspaceUUID string, externalID string) (FilestoreFilesystem, error) {
 	mapper := NewFilestoreFilesystemMapper(d.mapperDB)

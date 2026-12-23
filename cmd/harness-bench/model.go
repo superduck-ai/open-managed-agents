@@ -228,6 +228,9 @@ func (s *simulator) dispatchSpecialModel(w http.ResponseWriter, r *http.Request,
 		return false
 	}
 	switch {
+	case strings.HasPrefix(t.Fault, "perf-"):
+		s.perfMatrixModel(w, r, t, reqMessages)
+		return true
 	case t.Fault == chaosLoadItemFault:
 		return s.maybeInjectChaosBurst(w, t)
 	case t.providerChaosCase():

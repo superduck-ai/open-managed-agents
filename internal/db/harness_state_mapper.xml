@@ -3,19 +3,32 @@
     <select id="FindState" result="optional" resultType="harnessStateRow">
         SELECT h.tail_seq, COALESCE(t.version, 0) AS version,
             t.metadata,
-            COALESCE(t.pending_user_choices, '[]') AS pending_user_choices,
-            COALESCE(t.token_anchor, '{}') AS token_anchor
+            COALESCE(t.pending_user_choices, CAST('[]' AS jsonb)) AS pending_user_choices,
+            COALESCE(t.token_anchor, CAST('{}' AS jsonb)) AS token_anchor
         FROM harness_thread_hierarchy h
-        LEFT JOIN harness_thread_state t
+        LEFT JOIN harness_thread_context t
           ON t.session_uuid = h.session_uuid AND t.thread_uuid = h.thread_uuid
         WHERE h.session_uuid = #{key.Scope.SessionUUID} AND h.thread_uuid = #{key.UUID}
     </select>
+    <select id="LockState" result="one" resultType="harnessLockedStateRow">
+        SELECT h.tail_seq, h.checkpoint_seq, h.compacted_through_seq,
+            h.latest_message_at, h.pruned_latest_message_at,
+            COALESCE(t.version, 0) AS version,
+            t.metadata,
+            COALESCE(t.pending_user_choices, CAST('[]' AS jsonb)) AS pending_user_choices,
+            COALESCE(t.token_anchor, CAST('{}' AS jsonb)) AS token_anchor
+        FROM harness_thread_hierarchy h
+        LEFT JOIN harness_thread_context t
+          ON t.session_uuid = h.session_uuid AND t.thread_uuid = h.thread_uuid
+        WHERE h.session_uuid = #{key.Scope.SessionUUID} AND h.thread_uuid = #{key.UUID}
+        FOR UPDATE OF h
+    </select>
     <insert id="SaveState" result="exec">
-        INSERT INTO harness_thread_state
+        INSERT INTO harness_thread_context
             (session_uuid, thread_uuid, version,
              metadata, pending_user_choices, token_anchor)
         VALUES (#{key.Scope.SessionUUID}, #{key.UUID}, #{state.Version},
-                #{state.Metadata,sensitive=true}, #{state.PendingUserChoices,sensitive=true}, #{state.TokenAnchor})
+                CAST(#{state.Metadata,sensitive=true} AS jsonb), #{state.PendingUserChoices,sensitive=true}, #{state.TokenAnchor})
         ON CONFLICT (session_uuid, thread_uuid)
         DO UPDATE SET version = EXCLUDED.version,
             metadata = EXCLUDED.metadata,
@@ -23,6 +36,13 @@
             token_anchor = EXCLUDED.token_anchor
     </insert>
     <delete id="DeleteStates" result="exec">
+        WITH deleted_wakes AS (
+            DELETE FROM harness_thread_wakes WHERE session_uuid = #{scope.SessionUUID}
+        ), deleted_leases AS (
+            DELETE FROM harness_thread_leases WHERE session_uuid = #{scope.SessionUUID}
+        ), deleted_context AS (
+            DELETE FROM harness_thread_context WHERE session_uuid = #{scope.SessionUUID}
+        )
         DELETE FROM harness_thread_state WHERE session_uuid = #{scope.SessionUUID}
     </delete>
 </mapper>

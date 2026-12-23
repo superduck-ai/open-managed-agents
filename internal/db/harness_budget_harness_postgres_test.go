@@ -176,7 +176,7 @@ func (r *budgetHarnessReplay) apply(c harnesstrace.Command) error {
 		}
 		r.claim = claim
 	case "commit":
-		_, err := r.store.RecordHarnessModelEvents(ctx, r.claim.Lease, r.claim.CodeSession, HarnessModelEnd, []SessionEvent{r.event("agent.message", `{"content":[{"type":"text","text":"done"}]}`)}, &HarnessModelCompletion{UserText: "read", Message: harness.AssistantMessage{Text: "done"}})
+		_, err := r.store.RecordHarnessModelEvents(ctx, r.claim.Lease, r.claim.CodeSession, HarnessModelEnd, []SessionEvent{r.event("agent.message", `{"content":[{"type":"text","text":"done"}]}`)}, &HarnessModelCompletion{UserText: "read", Message: harness.TextAssistantMessage("done")})
 		return err
 	default:
 		return errors.New("unknown budget operation")

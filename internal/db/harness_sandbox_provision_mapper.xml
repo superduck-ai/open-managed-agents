@@ -414,7 +414,7 @@
           AND s.deleted_at IS NULL
           AND s.archived_at IS NULL
           AND s.status &lt;&gt; 'terminated'
-          AND hts.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_tool')
+          AND hts.execution_state IN ('pending', 'running', 'waiting_tool')
         ORDER BY tc.id
         LIMIT #{limit}
     </select>
@@ -429,7 +429,7 @@
           AND s.deleted_at IS NULL
           AND s.archived_at IS NULL
           AND s.status &lt;&gt; 'terminated'
-          AND hts.execution-&gt;&gt;'state' IN ('pending', 'running', 'waiting_tool')
+          AND hts.execution_state IN ('pending', 'running', 'waiting_tool')
         ORDER BY tc.id
         LIMIT #{limit}
     </select>

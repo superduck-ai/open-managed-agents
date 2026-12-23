@@ -8,7 +8,6 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence"
-	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/tools"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
@@ -16,13 +15,8 @@ import (
 
 const toolBatchWaitDuration = time.Second
 
-type toolBatchResult struct {
-	ToolUUID string
-	Result   cloudharness.ToolResult
-}
-
 type toolBatchContinuation struct {
-	Results   []toolBatchResult
+	Results   []cloudharness.SettledToolResult
 	ToolCount int
 }
 
@@ -55,30 +49,9 @@ func continuationFromTools(toolUUID string, tools []db.HarnessTool) (toolBatchCo
 			batch = append(batch, tool)
 		}
 	}
-	slices.SortFunc(batch, func(a, b db.HarnessTool) int { return a.CallIndex - b.CallIndex })
-	results := make([]toolBatchResult, 0, len(batch))
-	for _, tool := range batch {
-		if tool.Result == nil {
-			return toolBatchContinuation{}, errors.New("harness tool result is missing")
-		}
-		var media []cloudharness.ToolMedia
-		if len(tool.Media) > 0 {
-			media = make([]cloudharness.ToolMedia, len(tool.Media))
-			for i, item := range tool.Media {
-				media[i] = cloudharness.ToolMedia{
-					MediaType:        item.MediaType,
-					Data:             item.Data,
-					AttachmentSHA256: item.AttachmentSHA256,
-					SizeBytes:        item.SizeBytes,
-					Width:            item.Width,
-					Height:           item.Height,
-				}
-			}
-		}
-		results = append(results, toolBatchResult{
-			ToolUUID: tool.UUID,
-			Result:   cloudharness.ToolResult{CallID: cloudharness.ToolCallID(tool.CallID), Text: *tool.Result, Media: media, Failed: tool.Failed},
-		})
+	results, err := db.HarnessBatchResults(batch, toolUUID)
+	if err != nil {
+		return toolBatchContinuation{}, err
 	}
 	return toolBatchContinuation{Results: results, ToolCount: len(tools)}, nil
 }
@@ -88,7 +61,7 @@ func (c toolBatchContinuation) stepInputs(threadID string) []cloudharness.StepIn
 	for _, item := range c.Results {
 		inputs = append(inputs, cloudharness.StepInput{
 			Message: cloudharness.InputMessage{GroupID: cloudharness.ThreadID(threadID), Content: item.Result},
-			DedupID: item.ToolUUID + ":result",
+			DedupID: item.ID,
 		})
 	}
 	return inputs
@@ -125,37 +98,12 @@ func (w *Worker) loadThreadHistory(
 	if !wm.Exists {
 		return LoadedThreadHistory{}, nil
 	}
-	var afterSeq *int64
-	if wm.CompactedThroughSeq > 0 {
-		cut := wm.CompactedThroughSeq
-		afterSeq = &cut
-	}
-	var upToSeq *int64
-	if wm.TailSeq > 0 {
-		upTo := wm.TailSeq
-		upToSeq = &upTo
-	}
-	rows, err := conversation.LoadSequencedEntriesRange(ctx, threadID, afterSeq, upToSeq)
-	if err != nil {
-		return LoadedThreadHistory{}, err
-	}
-	if wm.TailSeq > wm.CompactedThroughSeq && !isContiguousDBEntries(rows, wm.CompactedThroughSeq+1, wm.TailSeq) {
+	surface, err := conversation.LoadHistorySurface(ctx, threadID, wm)
+	if errors.Is(err, db.ErrInvalidState) {
 		return LoadedThreadHistory{}, persistence.ErrIncompleteHistory
 	}
-	rawEntries := make([]cloudharness.SequencedEntry, len(rows))
-	for i, row := range rows {
-		rawEntries[i] = row.Entry
-	}
-	surface, err := cloudharness.FoldSurfaceWithSummaryFormatter(rawEntries, db.HarnessSummaryMessage)
 	if err != nil {
 		return LoadedThreadHistory{}, err
-	}
-	if wm.TailSeq == 0 {
-		if surface.TailSeq != 0 || surface.CheckpointSeq != 0 || surface.CompactedThroughSeq != 0 {
-			return LoadedThreadHistory{}, persistence.ErrIncompleteHistory
-		}
-	} else if surface.TailSeq != wm.TailSeq || surface.CheckpointSeq != wm.CheckpointSeq || surface.CompactedThroughSeq != wm.CompactedThroughSeq {
-		return LoadedThreadHistory{}, persistence.ErrIncompleteHistory
 	}
 	var summaryUpTo *int64
 	if surface.CheckpointSeq > 0 {
@@ -175,23 +123,6 @@ func (w *Worker) loadThreadHistory(
 	}, nil
 }
 
-func isContiguousDBEntries(rows []db.HarnessSequencedEntry, wantFirst, wantLast int64) bool {
-	if wantLast < wantFirst {
-		return len(rows) == 0
-	}
-	if int64(len(rows)) != wantLast-wantFirst+1 {
-		return false
-	}
-	expected := wantFirst
-	for _, row := range rows {
-		if row.Seq != expected {
-			return false
-		}
-		expected++
-	}
-	return true
-}
-
 func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) (db.Session, error) {
 	session, found, err := w.database.GetSessionByUUID(ctx, ref.WorkspaceUUID, ref.SessionUUID)
 	if err != nil {
@@ -203,35 +134,34 @@ func (w *Worker) loadHarnessSession(ctx context.Context, ref db.HarnessTurnRef) 
 	return session, nil
 }
 
-func (w *Worker) buildToolStep(ctx context.Context, pipeline *cloudharness.StepPipeline, session db.Session, claim db.HarnessTurnClaim) (*cloudharness.ToolStep, []sessioncontract.HarnessMCPServerInstruction, error) {
-	return composeToolStep(ctx, pipeline, session, claim, func(fetchCtx context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
+func (w *Worker) buildToolStep(ctx context.Context, session db.Session, claim db.HarnessTurnClaim) (*cloudharness.ToolStep, []sessioncontract.HarnessMCPServerInstruction, error) {
+	coreTools, err := w.baseToolRegistry()
+	if err != nil {
+		return nil, nil, err
+	}
+	return composeToolStep(ctx, coreTools, session, claim, func(fetchCtx context.Context) (sessioncontract.HarnessMCPToolsResponse, error) {
 		return w.fetchMCPTools(fetchCtx, claim)
 	})
 }
 
 func composeToolStep(
 	ctx context.Context,
-	pipeline *cloudharness.StepPipeline,
+	coreTools *cloudharness.ToolRegistry,
 	session db.Session,
 	claim db.HarnessTurnClaim,
 	fetchMCP func(context.Context) (sessioncontract.HarnessMCPToolsResponse, error),
 ) (*cloudharness.ToolStep, []sessioncontract.HarnessMCPServerInstruction, error) {
-	base := tools.NewRegistry()
-	if pipeline != nil {
-		coreTools := pipeline.Tools()
-		if err := base.SetToolOrder(coreTools.ToolOrder()); err != nil {
-			return nil, nil, err
-		}
-		if err := base.Include(tools.CoreRegistrySource(coreTools)); err != nil {
-			return nil, nil, err
-		}
+	var coreDefs []cloudharness.ToolDefinition
+	var order []string
+	if coreTools != nil {
+		coreDefs = coreTools.Definitions()
+		order = coreTools.ToolOrder()
 	}
-	stepReg := base.Derive()
-	if err := stepReg.Include(tools.FuncSource(func(context.Context) ([]cloudharness.ToolDefinition, error) {
-		return codesessions.HarnessExecutionToolDefinitions(session, claim)
-	})); err != nil {
+	execDefs, err := codesessions.HarnessExecutionToolDefinitions(session, claim)
+	if err != nil {
 		return nil, nil, err
 	}
+	stepDefs := slices.Clone(execDefs)
 	snapshot := session.AgentSnapshot
 	if claim.Subagent != nil {
 		snapshot = claim.Subagent.AgentSnapshot
@@ -242,27 +172,25 @@ func composeToolStep(
 	}
 	var mcpInstructions []sessioncontract.HarnessMCPServerInstruction
 	if hasMCP && fetchMCP != nil {
-		if err := stepReg.Include(tools.FuncSource(func(fetchCtx context.Context) ([]cloudharness.ToolDefinition, error) {
-			mcpCatalog, fetchErr := fetchMCP(fetchCtx)
-			if fetchErr != nil {
-				return nil, fetchErr
-			}
-			mcpInstructions = mcpCatalog.ServerInstructions
-			defs := make([]cloudharness.ToolDefinition, 0, len(mcpCatalog.Tools))
-			for _, tool := range mcpCatalog.Tools {
-				defs = append(defs, cloudharness.ToolDefinition{
-					Name:        tool.Name,
-					Description: tool.Description,
-					InputSchema: tool.InputSchema,
-					Pool:        cloudharness.ToolPoolMCP,
-				})
-			}
-			return defs, nil
-		})); err != nil {
-			return nil, nil, err
+		mcpCatalog, fetchErr := fetchMCP(ctx)
+		if fetchErr != nil {
+			return nil, nil, fetchErr
+		}
+		mcpInstructions = mcpCatalog.ServerInstructions
+		for _, tool := range mcpCatalog.Tools {
+			stepDefs = append(stepDefs, cloudharness.ToolDefinition{
+				Name:        tool.Name,
+				Description: tool.Description,
+				InputSchema: tool.InputSchema,
+				Pool:        cloudharness.ToolPoolMCP,
+			})
 		}
 	}
-	step, err := stepReg.Snapshot(ctx)
+	merged, err := cloudharness.MergeToolDefinitions(coreDefs, stepDefs)
+	if err != nil {
+		return nil, nil, err
+	}
+	step, err := cloudharness.NewToolStep(merged, order)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -276,34 +204,34 @@ func (w *Worker) fetchMCPTools(ctx context.Context, claim db.HarnessTurnClaim) (
 	return w.directRuntime.ResolveHarnessMCPTools(ctx, claim)
 }
 
-func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool) error {
+func (w *Worker) executeTool(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool) (string, error) {
 	if w.directRuntime == nil {
-		return errors.New("harness direct runtime is not configured")
+		return "", errors.New("harness direct runtime is not configured")
 	}
 	if tool.IsAsyncExecute() {
 		return w.waitForToolBatch(ctx, claim, tool)
 	}
 	err := w.directRuntime.CompleteHarnessTool(ctx, claim)
 	if errors.Is(err, db.ErrWorkerEpochMismatch) || errors.Is(err, db.ErrNotFound) {
-		return nil
+		return "", nil
 	}
-	return err
+	return "", err
 }
 
-func (w *Worker) waitForToolBatch(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool) error {
+func (w *Worker) waitForToolBatch(ctx context.Context, claim db.HarnessTurnClaim, tool db.HarnessTool) (string, error) {
 	ready, err := w.directRuntime.WaitHarnessToolBatch(ctx, claim.Lease, claim.Task.UUID, tool.MessageID, toolBatchWaitDuration)
 	if err != nil {
 		if errors.Is(err, db.ErrWorkerEpochMismatch) || errors.Is(err, db.ErrNotFound) {
-			return nil
+			return "", nil
 		}
-		return err
+		return "", err
 	}
 	if ready {
-		return nil
+		return "", nil
 	}
-	err = w.database.ParkHarnessTool(ctx, claim.Lease, claim.Task.ToolUUID)
+	state, err := w.database.ParkHarnessToolResult(ctx, claim.Lease, claim.Task.ToolUUID)
 	if errors.Is(err, db.ErrWorkerEpochMismatch) {
-		return nil
+		return "", nil
 	}
-	return err
+	return state, err
 }

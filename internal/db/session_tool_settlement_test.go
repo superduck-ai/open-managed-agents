@@ -60,7 +60,7 @@ func TestToolResultSettlementPrecedesLaterIdleInSameLockedBatch(t *testing.T) {
 			}
 			payload, _ := json.Marshal(map[string]any{key: tc.reference, "is_error": true})
 			event := SessionEvent{EventType: tc.eventType, ThreadExternalID: &tc.thread, Payload: payload}
-			batch, err := sessionEventBatchTx(t.Context(), executor, Session{WorkspaceUUID: "workspace"}, SessionThread{ExternalID: "primary"}, &worker, event)
+			batch, err := new(eventThreadChecks).sessionEventBatchTx(t.Context(), executor, Session{WorkspaceUUID: "workspace"}, SessionThread{ExternalID: "primary"}, &worker, event)
 			if tc.failure {
 				if err == nil || string(worker.WorkerExternalMetadata) != string(raw) {
 					t.Fatal("failed settlement changed state")

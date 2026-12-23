@@ -143,6 +143,22 @@ func (r *mainReplay) deliver(op string, w int) error {
 		}
 	}
 	claim, err := r.store.ClaimHarnessTurn(r.t.Context(), r.ref, db.HarnessTurnDelivery{InputUUID: r.ref.UUID}, "trace", time.Now().Add(time.Minute))
+	if op == "claim" && r.state.Deferred > 0 && r.state.Outcome == "pending" {
+		if !errors.Is(err, db.ErrInvalidState) {
+			return fmt.Errorf("expected stale original delivery to be rejected, got %v", err)
+		}
+		task, state, taskErr := r.store.HarnessTurnTask(r.t.Context(), r.ref)
+		if taskErr != nil || state != "pending" || task.InputUUID == "" || task.InputUUID == r.ref.UUID {
+			return fmt.Errorf("missing deferred retry wake: state=%s err=%v", state, taskErr)
+		}
+		input := r.ref
+		input.UUID = task.InputUUID
+		resume, found, resumeErr := r.store.HarnessResumeWork(r.t.Context(), input, db.HarnessTurnRecovery)
+		if resumeErr != nil || !found || resume.Ref != r.ref {
+			return fmt.Errorf("resolve deferred retry: found=%t err=%v", found, resumeErr)
+		}
+		claim, err = r.store.ClaimHarnessTurn(r.t.Context(), r.ref, db.HarnessTurnDelivery{InputUUID: resume.InputUUID, TaskUUID: resume.UUID, Kind: resume.Kind}, "trace", time.Now().Add(time.Minute))
+	}
 	switch op {
 	case "busy":
 		var conflict *db.HarnessClaimConflict
@@ -205,7 +221,7 @@ func (r *mainReplay) apply(c harnesstrace.Command) error {
 				s.Budget--
 			}
 		}
-		_, err := r.database.ExecContext(r.t.Context(), `UPDATE harness_thread_state SET lease_expires_at=now()-interval '1 minute',execution=execution||jsonb_build_object('lease_until',now()-interval '1 minute') WHERE execution_input_uuid=$1`, r.ref.UUID)
+		_, err := r.database.ExecContext(r.t.Context(), `UPDATE harness_thread_leases SET expires_at=now()-interval '1 minute' WHERE turn_uuid=$1`, r.ref.UUID)
 		return err
 	case "wake", "redeliver":
 		if c.Op == "redeliver" && s.Live {
@@ -290,7 +306,7 @@ func (r *mainReplay) finish(op string, a *mainAttempt) error {
 		phase = db.HarnessModelEnd
 		now := time.Now().UTC()
 		events = []db.SessionEvent{{UUID: uuid.NewString(), ExternalID: "sevt_" + uuid.NewString(), EventType: "agent.message", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(traceResult)}}
-		completion = &db.HarnessModelCompletion{UserText: "read", Message: cloudharness.AssistantMessage{Text: "executed"}}
+		completion = &db.HarnessModelCompletion{UserText: "read", Message: cloudharness.TextAssistantMessage("executed")}
 	}
 	_, err := r.store.RecordHarnessModelEvents(r.t.Context(), c.Lease, c.CodeSession, phase, events, completion)
 	return err
@@ -317,7 +333,7 @@ func (r *mainReplay) observe() (mainObservation, error) {
 	if (s.Msg == "acked" && info.State.Msgs != 0) || (s.Msg != "acked" && info.State.Msgs != 1) {
 		return *s, fmt.Errorf("stream messages %d", info.State.Msgs)
 	}
-	err = r.database.QueryRowContext(ctx, `SELECT worker_epoch,coalesce(lease_expires_at>now(),false),execution->>'state',coalesce((execution->'llm_retry'->>'retry')::int,0) FROM harness_thread_state WHERE execution_input_uuid=$1`, r.ref.UUID).Scan(&s.Epoch, &s.Live, &s.Outcome, &s.Retry)
+	err = r.database.QueryRowContext(ctx, `SELECT hts.worker_epoch,coalesce(l.expires_at>now(),false),hts.execution_state,coalesce((hts.llm_retry->>'retry')::int,0) FROM harness_thread_state hts LEFT JOIN harness_thread_leases l ON l.session_uuid=hts.session_uuid AND l.thread_uuid=hts.thread_uuid WHERE hts.execution_input_uuid=$1`, r.ref.UUID).Scan(&s.Epoch, &s.Live, &s.Outcome, &s.Retry)
 	if errors.Is(err, sql.ErrNoRows) && s.Claims == 0 {
 		err = nil
 	}

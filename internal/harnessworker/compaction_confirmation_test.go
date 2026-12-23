@@ -13,10 +13,10 @@ import (
 
 type ambiguousSummaryStore struct {
 	*recordingTurnStarter
-	saved            *cloudharness.CompactionSummary
-	committedID      string
-	committedPrunes  []cloudharness.ToolPruneTarget
-	useConfirmer     bool
+	saved           *cloudharness.CompactionSummary
+	committedID     string
+	committedPrunes []cloudharness.ToolPruneTarget
+
 	saveErr, loadErr error
 	reads, writes    int
 }
@@ -29,16 +29,7 @@ func (s *ambiguousSummaryStore) PublishHarnessCompactedEvent(_ context.Context, 
 	return s.saveErr
 }
 
-func (s *ambiguousSummaryStore) LoadLatestCompactionSummaryUpTo(context.Context, cloudharness.ThreadID, *int64) (*cloudharness.CompactionSummary, error) {
-	s.reads++
-	return s.saved, s.loadErr
-}
-
-type confirmingSummaryStore struct {
-	*ambiguousSummaryStore
-}
-
-func (s *confirmingSummaryStore) ConfirmCompactionCommit(
+func (s *ambiguousSummaryStore) ConfirmCompactionCommit(
 	_ context.Context,
 	_ cloudharness.ThreadID,
 	compactionID string,
@@ -81,33 +72,61 @@ func TestCompactionSaveConfirmation(t *testing.T) {
 		{name: "different content", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: &cloudharness.CompactionSummary{Summary: "other", UpToOrder: 8}}, reads: 1, wantOK: false},
 		{name: "different position", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: &cloudharness.CompactionSummary{Summary: text, UpToOrder: 9}}, reads: 1, wantOK: false},
 		{name: "fenced", store: ambiguousSummaryStore{saveErr: db.ErrWorkerEpochMismatch, saved: match}, reads: 0, wantOK: false},
-		{name: "explicit invalid state", store: ambiguousSummaryStore{saveErr: db.ErrInvalidState, saved: match, committedID: "checkpoint", useConfirmer: true}, reads: 0, wantOK: false},
-		{name: "different compaction id", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "other-id", useConfirmer: true}, reads: 1, wantOK: false},
+		{name: "explicit invalid state", store: ambiguousSummaryStore{saveErr: db.ErrInvalidState, saved: match, committedID: "checkpoint"}, reads: 0, wantOK: false},
+		{name: "different compaction id", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "other-id"}, reads: 1, wantOK: false},
 		{
 			name:   "different retained tool prunes",
-			store:  ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "checkpoint", committedPrunes: prunes, useConfirmer: true},
+			store:  ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "checkpoint", committedPrunes: prunes},
 			reads:  1,
 			wantOK: false,
 		},
-		{name: "lost response confirmed", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "checkpoint", useConfirmer: true}, reads: 1, wantOK: true},
-		{name: "lost response fallback", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match}, reads: 1, wantOK: true},
+		{name: "lost response confirmed", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match, committedID: "checkpoint"}, reads: 1, wantOK: true},
+		{name: "same content without matching identity", store: ambiguousSummaryStore{saveErr: context.DeadlineExceeded, saved: match}, reads: 1, wantOK: false},
 		{name: "normal", store: ambiguousSummaryStore{}, reads: 0, wantOK: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			rt := &workerCompactionRuntime{}
 			w := &Worker{turnStarter: &tc.store}
-			var summaryStore compactionSummaryStore = &tc.store
-			if tc.store.useConfirmer {
-				summaryStore = &confirmingSummaryStore{ambiguousSummaryStore: &tc.store}
-			}
 			seqs := tc.seqs
 			if len(seqs) == 0 {
 				seqs = []int64{8}
 			}
-			gotOK := w.persistInStepSummary(t.Context(), rt, stepScope{summaryStore: summaryStore, loadedSeqs: seqs}, compactionbasic.CompactionEvent{ThreadID: "thread", Pruned: tc.pruned, Result: &compaction.CompactionResult{Summary: "summary", CompactionID: "checkpoint"}})
+			exec := &stepExecution{
+				worker:      w,
+				params:      stepParams{summaryStore: &tc.store, loadedSeqs: seqs},
+				historySeqs: newStepHistorySeqs(seqs, false),
+				compaction:  &workerCompactionRuntime{},
+			}
+			gotOK := w.persistInStepSummary(t.Context(), exec, compactionbasic.CompactionEvent{ThreadID: "thread", Pruned: tc.pruned, Result: &compaction.CompactionResult{Summary: "summary", CompactionID: "checkpoint"}})
 			if tc.store.writes != 1 || tc.store.reads != tc.reads || gotOK != tc.wantOK {
 				t.Fatalf("writes=%d reads=%d ok=%t, want writes=1 reads=%d ok=%t", tc.store.writes, tc.store.reads, gotOK, tc.reads, tc.wantOK)
 			}
 		})
+	}
+}
+
+func TestConsecutiveCompactionBoundaries(t *testing.T) {
+	starter := &recordingCompactionStarter{}
+	w := &Worker{turnStarter: starter}
+	exec := &stepExecution{
+		worker:      w,
+		params:      stepParams{loadedSeqs: []int64{1, 3, 6, 8, 13}},
+		historySeqs: newStepHistorySeqs([]int64{1, 3, 6, 8, 13}, false),
+		compaction:  &workerCompactionRuntime{},
+	}
+	event := compactionbasic.CompactionEvent{ThreadID: "thread", OriginalEnd: 5, Result: &compaction.CompactionResult{CompactionID: "first", Summary: "one"}}
+	if w.handleInStepCompacted(t.Context(), exec, event) || len(starter.summaries) != 0 {
+		t.Fatal("accepted an uncommitted input")
+	}
+	event.OriginalEnd = 2
+	if !w.handleInStepCompacted(t.Context(), exec, event) {
+		t.Fatal("first checkpoint rejected")
+	}
+	event.Result = &compaction.CompactionResult{CompactionID: "second", Summary: "two"}
+	event.OriginalEnd = 1
+	if !w.handleInStepCompacted(t.Context(), exec, event) {
+		t.Fatal("second checkpoint rejected")
+	}
+	if len(starter.summaries) != 2 || starter.summaries[0].UpToSeq != 6 || starter.summaries[1].UpToSeq != 8 || len(exec.historySeqs.seqs) != 2 || exec.historySeqs.seqs[0] != 8 || exec.historySeqs.seqs[1] != 13 {
+		t.Fatalf("summaries=%+v seqs=%v", starter.summaries, exec.historySeqs.seqs)
 	}
 }

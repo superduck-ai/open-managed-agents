@@ -31,6 +31,7 @@ import (
 	evaluationsapi "github.com/superduck-ai/open-managed-agents/internal/evaluations"
 	"github.com/superduck-ai/open-managed-agents/internal/files"
 	filestoreapi "github.com/superduck-ai/open-managed-agents/internal/filestore"
+	"github.com/superduck-ai/open-managed-agents/internal/harnesslease"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/identities"
 	"github.com/superduck-ai/open-managed-agents/internal/ids"
@@ -192,6 +193,7 @@ func NewServer(deps ServerDeps) *Server {
 	optionalConfig := loadOptionalConfig(deps.Config, rootLogger)
 	billingCalculator.ResponseCosts = optionalConfig.Pricing.ResponseCosts
 	codeSessionService := codesessions.NewServiceWithCredentials(deps.DB, deps.CodeSessionCredentials, codeSessionLogger).
+		WithToolCallNotifications(deps.ToolCallNotifications).
 		WithSandboxProvisioner(deps.SandboxProvisioner).
 		WithModelCapabilities(deps.ModelCapabilities).
 		WithWorkerEventBroker(deps.WorkerEventBroker).
@@ -246,6 +248,14 @@ func NewServer(deps ServerDeps) *Server {
 		}
 		oauthRefreshLease = lease
 		keyLastUsed = auth.NewRedisKeyLastUsedStore(deps.Redis)
+		codeSessionService.WithHarnessLeaseSweeper(harnesslease.NewSweeper(deps.Redis, harnesslease.SweeperOptions{
+			Logger: componentLogger("harness_lease_sweeper"),
+		}))
+		codeSessionService.WithHarnessMaintenanceLeader(harnesslease.NewLeaderElector(deps.Redis, harnesslease.LeaderOptions{
+			Logger: componentLogger("harness_maintenance_leader"),
+		}))
+		codeSessionService.WithCodeSessionCache(codesessions.NewRedisCodeSessionCache(deps.Redis))
+		codeSessionService.WithSessionMetaCache(codesessions.NewRedisSessionMetaCache(deps.Redis))
 	}
 	envOAuthProviders := platformoauth.NewResolver(deps.DB, deps.VaultSecrets, componentLogger("env_oauth_providers"))
 	s := &Server{
@@ -271,7 +281,7 @@ func NewServer(deps ServerDeps) *Server {
 		workspaceChannels: workspaceChannels,
 		channelService:    channelService,
 		batch:             batches.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("batches")),
-		codeSessions:      codesessions.NewHandler(deps.Config, codeSessionService, deps.SandboxTimeoutExtender, codeSessionLogger).WithEnvOAuthProviders(envOAuthProviders).WithVaultSecrets(deps.VaultSecrets, oauthRefreshLease, webhookEnqueuer).WithBrainClaims(deps.BrainClaims).WithWebTools(deps.WebTools).WithTraceExporter(deps.TelemetryExporter).WithAgentSpans(deps.AgentSpans).WithImageAttachments(deps.ObjectStore).WithToolCallNotifications(deps.ToolCallNotifications),
+		codeSessions:      codesessions.NewHandler(deps.Config, codeSessionService, deps.SandboxTimeoutExtender, codeSessionLogger).WithEnvOAuthProviders(envOAuthProviders).WithVaultSecrets(deps.VaultSecrets, oauthRefreshLease, webhookEnqueuer).WithBrainClaims(deps.BrainClaims).WithWebTools(deps.WebTools).WithTraceExporter(deps.TelemetryExporter).WithAgentSpans(deps.AgentSpans).WithImageAttachments(deps.ObjectStore),
 		deployments:       deploymentsapi.NewHandler(deps.DB, deps.Deployments, deps.VaultSecrets, billingCalculator, componentLogger("deployments")),
 		deploymentRuns:    deploymentsapi.NewRunsHandler(deps.DB, componentLogger("deployment_runs")),
 		envs:              environments.NewHandler(deps.Config, deps.DB, componentLogger("environments")).WithWebhooks(webhookEnqueuer).WithPrebuilds(deps.Prebuilds),
@@ -296,6 +306,9 @@ func NewServer(deps ServerDeps) *Server {
 		return s.sessions.CreateChannelSession(ctx, principal, payload, binding)
 	})
 	s.codeSessions.WithOAuthCredentials(s.sessions.WaitForOAuthCredential)
+	if deps.Redis != nil {
+		s.codeSessions.WithSandboxToolHeartbeatCache(codesessions.NewRedisSandboxToolHeartbeatCache(deps.Redis))
+	}
 	channelService.WithOAuthProviders(envOAuthProviders, s.startChannelMCPOAuth)
 	codeSessionService.WithToolOAuthAvailability(channelService.AllowsToolOAuth)
 	if deps.SandboxLifecycle != nil {

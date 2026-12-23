@@ -2,6 +2,7 @@ package harnessworker
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,9 +10,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	compactionbasic "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction/basic"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
+	llmretry "github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm/retry"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/llmproviders"
@@ -195,11 +201,9 @@ func TestRunCompactionStreamMarksCompactionAndSuppressesPreviews(t *testing.T) {
 	}
 	cfg := modelConfig{id: "test", prompt: "Preserve values verbatim when summarizing.", maxOutputTokens: 4096, contextWindow: 128_000}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "initial task"},
-		cloudharness.AssistantMessage{Text: "working on it"},
-		cloudharness.UserMessage{Text: codesessions.HarnessSummaryUserPrompt() + "\n\n" + summaryPrompt},
+		cloudharness.UserMessage{Text: "initial task"}, cloudharness.TextAssistantMessage("working on it"), cloudharness.UserMessage{Text: codesessions.HarnessSummaryUserPrompt() + "\n\n" + summaryPrompt},
 	}
-	if err := worker.runCompactionStream(t.Context(), claim, cfg, history); err != nil {
+	if err := worker.runCompactionStream(t.Context(), nil, claim, claim.Session, cfg, history, 7); err != nil {
 		t.Fatal(err)
 	}
 	if leakedPurpose != "" {
@@ -223,7 +227,253 @@ func TestRunCompactionStreamMarksCompactionAndSuppressesPreviews(t *testing.T) {
 		t.Fatalf("compaction emitted preview frames: %v", types)
 	}
 	final := received[1].Result
-	if final == nil || final.Next != codesessions.HarnessModelCompacted || final.Summary != "## Current State\nCompacted summary" || len(final.Blocks) != 0 {
+	if final == nil || final.Next != codesessions.HarnessModelCompacted || final.CompactedThroughSeq != 7 || final.Summary != "## Current State\nCompacted summary" || len(final.Blocks) != 0 {
 		t.Fatalf("unexpected compaction finish frame: %+v", final)
 	}
+}
+
+func writeCompactionSummarySSE(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = fmt.Fprintf(w, "event: message_start\ndata: %s\n\n", `{"type":"message_start","message":{"id":"msg_cmp","type":"message","role":"assistant","content":[],"model":"test","usage":{"input_tokens":100,"output_tokens":0}}}`)
+	_, _ = fmt.Fprintf(w, "event: content_block_start\ndata: %s\n\n", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+	encodedText, _ := json.Marshal(text)
+	_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":%s}}\n\n", encodedText)
+	_, _ = fmt.Fprintf(w, "event: content_block_stop\ndata: %s\n\n", `{"type":"content_block_stop","index":0}`)
+	_, _ = fmt.Fprintf(w, "event: message_delta\ndata: %s\n\n", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`)
+	_, _ = fmt.Fprintf(w, "event: message_stop\ndata: %s\n\n", `{"type":"message_stop"}`)
+}
+
+func newCompactionRetryTestPolicy(initialDelay, maxDelay time.Duration, maxRetries int) llm.RetryPolicy {
+	return llm.RetryPolicy{
+		Mode:           llm.RetryModeNormal,
+		MaxRetries:     maxRetries,
+		RetryableCodes: llm.DefaultRetryableCodes(),
+		InitialDelay:   initialDelay,
+		MaxDelay:       maxDelay,
+		JitterRatio:    0,
+	}
+}
+
+func TestRunCompactionStreamRetriesTransientErrorInline(t *testing.T) {
+	var attempts atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+		if attempts.Add(1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"overloaded_error","message":"temporarily unavailable"}}`)
+			return
+		}
+		writeCompactionSummarySSE(w, "## Current State\nRecovered summary")
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	worker, starter := newDirectTestWorker(server.URL)
+	var checkCalls atomic.Int32
+	starter.checkRetry = func() error {
+		checkCalls.Add(1)
+		return nil
+	}
+	if _, err := worker.WithLLMRetryPolicy(newCompactionRetryTestPolicy(time.Millisecond, 10*time.Millisecond, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.WithLLMRetryInlineMaxDelay(50 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-retry"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
+	}
+	cfg := modelConfig{id: "test", prompt: "Summarize.", maxOutputTokens: 1024, contextWindow: 128_000}
+	history := []cloudharness.Message{cloudharness.UserMessage{Text: "initial"}}
+	if err := worker.runCompactionStream(t.Context(), nil, claim, claim.Session, cfg, history, 7); err != nil {
+		t.Fatalf("runCompactionStream failed: %v", err)
+	}
+	if attempts.Load() != 2 || checkCalls.Load() != 1 {
+		t.Fatalf("attempts=%d checkCalls=%d, want 2/1", attempts.Load(), checkCalls.Load())
+	}
+	frames := starter.latestFrames()
+	if len(frames) == 0 || frames[len(frames)-1].Result == nil {
+		t.Fatalf("missing finish frame: %+v", frames)
+	}
+	final := frames[len(frames)-1].Result
+	if final.Next != codesessions.HarnessModelCompacted || final.CompactedThroughSeq != 7 || final.Summary != "## Current State\nRecovered summary" {
+		t.Fatalf("unexpected finish frame: %+v", final)
+	}
+}
+
+func TestRunCompactionStreamDoesNotRetryInlineWhenUsageObserved(t *testing.T) {
+	var attempts atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprintf(w, "event: message_start\ndata: %s\n\n", `{"type":"message_start","message":{"id":"msg_u","type":"message","role":"assistant","content":[],"model":"test","usage":{"input_tokens":500,"output_tokens":0}}}`)
+		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", `{"type":"error","error":{"type":"overloaded_error","message":"overloaded mid stream"}}`)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	worker, starter := newDirectTestWorker(server.URL)
+	if _, err := worker.WithLLMRetryPolicy(newCompactionRetryTestPolicy(time.Millisecond, 10*time.Millisecond, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := worker.WithLLMRetryInlineMaxDelay(50 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	claim := db.HarnessTurnClaim{
+		Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-usage"}},
+		CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
+	}
+	cfg := modelConfig{id: "test", prompt: "Summarize.", maxOutputTokens: 1024, contextWindow: 128_000}
+	err := worker.runCompactionStream(t.Context(), nil, claim, claim.Session, cfg, []cloudharness.Message{cloudharness.UserMessage{Text: "initial"}}, 7)
+	var deferred *llmretry.DeferredRetryError
+	if !errors.As(err, &deferred) {
+		t.Fatalf("err = %v, want DeferredRetryError", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts.Load())
+	}
+	frames := starter.latestFrames()
+	if len(frames) == 0 || frames[len(frames)-1].Type != codesessions.HarnessModelFinish {
+		t.Fatalf("expected attempt to be settled with finish frame, got %+v", frames)
+	}
+}
+
+func TestRunCompactionStreamAbortsInlineRetryWhenCheckRetryFails(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "budget reached", err: db.ErrSessionBudgetReached},
+		{name: "epoch mismatch", err: db.ErrWorkerEpochMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			mux := http.NewServeMux()
+			mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+				attempts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"overloaded_error","message":"temporarily unavailable"}}`)
+			})
+			server := httptest.NewServer(mux)
+			defer server.Close()
+
+			worker, starter := newDirectTestWorker(server.URL)
+			starter.checkRetry = func() error { return tc.err }
+			if _, err := worker.WithLLMRetryPolicy(newCompactionRetryTestPolicy(time.Millisecond, 10*time.Millisecond, 2)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := worker.WithLLMRetryInlineMaxDelay(50 * time.Millisecond); err != nil {
+				t.Fatal(err)
+			}
+			claim := db.HarnessTurnClaim{
+				Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-check"}},
+				CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
+			}
+			cfg := modelConfig{id: "test", prompt: "Summarize.", maxOutputTokens: 1024, contextWindow: 128_000}
+			err := worker.runCompactionStream(t.Context(), nil, claim, claim.Session, cfg, []cloudharness.Message{cloudharness.UserMessage{Text: "initial"}}, 7)
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v, want %v", err, tc.err)
+			}
+			if attempts.Load() != 1 {
+				t.Fatalf("attempts = %d, want 1", attempts.Load())
+			}
+		})
+	}
+}
+
+func TestSummarizeCompactionRegionRetriesInlineAndUnwrapsDeferredRetry(t *testing.T) {
+	t.Run("inline retry succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+			if attempts.Add(1) == 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"overloaded_error","message":"temporarily unavailable"}}`)
+				return
+			}
+			writeCompactionSummarySSE(w, "## Current State\nInline recovered")
+		})
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		worker, _ := newDirectTestWorker(server.URL)
+		if _, err := worker.WithLLMRetryPolicy(newCompactionRetryTestPolicy(time.Millisecond, 10*time.Millisecond, 2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := worker.WithLLMRetryInlineMaxDelay(50 * time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		claim := db.HarnessTurnClaim{
+			Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-inline"}},
+			CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
+		}
+		step := &stepExecution{
+			worker: &worker,
+			params: stepParams{
+				claim:   claim,
+				session: claim.Session,
+				model:   modelConfig{id: "test", prompt: "Summarize.", maxOutputTokens: 1024, contextWindow: 128_000},
+			},
+		}
+		res, err := worker.summarizeCompactionRegion(t.Context(), step, compactionbasic.SummarizationInput{
+			Messages: []cloudharness.Message{cloudharness.UserMessage{Text: "hello"}},
+		})
+		if err != nil {
+			t.Fatalf("summarizeCompactionRegion failed: %v", err)
+		}
+		if attempts.Load() != 2 || res.Summary != "## Current State\nInline recovered" {
+			t.Fatalf("attempts=%d summary=%q", attempts.Load(), res.Summary)
+		}
+	})
+
+	t.Run("deferred retry is unwrapped", func(t *testing.T) {
+		var attempts atomic.Int32
+		mux := http.NewServeMux()
+		mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprint(w, `{"type":"error","error":{"type":"overloaded_error","message":"temporarily unavailable"}}`)
+		})
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		worker, _ := newDirectTestWorker(server.URL)
+		if _, err := worker.WithLLMRetryPolicy(newCompactionRetryTestPolicy(50*time.Millisecond, 100*time.Millisecond, 2)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := worker.WithLLMRetryInlineMaxDelay(time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		claim := db.HarnessTurnClaim{
+			Lease:       db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn-defer"}},
+			CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
+		}
+		step := &stepExecution{
+			worker: &worker,
+			params: stepParams{
+				claim:   claim,
+				session: claim.Session,
+				model:   modelConfig{id: "test", prompt: "Summarize.", maxOutputTokens: 1024, contextWindow: 128_000},
+			},
+		}
+		_, err := worker.summarizeCompactionRegion(t.Context(), step, compactionbasic.SummarizationInput{
+			Messages: []cloudharness.Message{cloudharness.UserMessage{Text: "hello"}},
+		})
+		if err == nil {
+			t.Fatal("expected error when retry delay exceeds inline limit")
+		}
+		var deferred *llmretry.DeferredRetryError
+		if errors.As(err, &deferred) {
+			t.Fatalf("expected DeferredRetryError to be unwrapped for in-step compaction, got %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
+		}
+	})
 }

@@ -63,18 +63,66 @@ func (d *DB) SumSessionUsageTotals(ctx context.Context, workspaceUUID, sessionEx
 	return totals, err
 }
 
-func refreshSessionUsage(ctx context.Context, tx yourbatis.Executor, params sessionUsageTotalsParams, session Session) (SessionUsageTotals, error) {
-	model, tool, err := lockedSessionCosts(ctx, tx, session)
+func (d *DB) SyncSessionUsage(ctx context.Context, workspaceUUID, sessionExternalID string, format func(SessionUsageTotals, json.RawMessage) json.RawMessage) (Session, SessionUsageTotals, json.RawMessage, bool, error) {
+	var session Session
+	var totals SessionUsageTotals
+	var usage json.RawMessage
+	var found bool
+	err := d.mapperDB.Transaction(ctx, func(tx yourbatis.Executor) error {
+		locked, err := lockSessionForEvents(ctx, NewSessionMapper(tx), workspaceUUID, sessionExternalID)
+		if errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		totals, usage, err = syncSessionUsageTx(ctx, tx, &locked, format)
+		if err != nil {
+			return err
+		}
+		session = locked
+		return nil
+	})
+	return session, totals, usage, found, err
+}
+
+func syncSessionUsageTx(ctx context.Context, tx yourbatis.Executor, locked *Session, format func(SessionUsageTotals, json.RawMessage) json.RawMessage) (SessionUsageTotals, json.RawMessage, error) {
+	totals, err := refreshSessionUsage(ctx, tx, usageTotalsParams(locked.WorkspaceUUID, locked.ExternalID, ""), *locked)
 	if err != nil {
-		return SessionUsageTotals{}, err
+		return SessionUsageTotals{}, nil, err
 	}
+	usage := format(totals, locked.Budget)
+	if _, err = NewSessionMapper(tx).SetUsage(ctx, locked.WorkspaceUUID, locked.ExternalID, agentJSONArg(usage)); err != nil {
+		return SessionUsageTotals{}, nil, err
+	}
+	locked.Usage = usage
+	return totals, usage, nil
+}
+
+func refreshSessionUsage(ctx context.Context, tx yourbatis.Executor, params sessionUsageTotalsParams, session Session) (SessionUsageTotals, error) {
 	m := NewSessionUsageMapper(tx)
 	cached, found, err := m.ReadRollup(ctx, params)
 	if err != nil {
 		return SessionUsageTotals{}, err
 	}
 	if found {
-		return cached.totals()
+		if totals, parseErr := cached.totals(); parseErr == nil {
+			return totals, nil
+		}
+	}
+	model, tool, err := lockedSessionCosts(ctx, tx, session)
+	if err != nil {
+		return SessionUsageTotals{}, err
+	}
+	if found {
+		cached, found, err = m.ReadRollup(ctx, params)
+		if err != nil {
+			return SessionUsageTotals{}, err
+		}
+		if found {
+			return cached.totals()
+		}
 	}
 	row, _, err := m.SumUsageTotals(ctx, params)
 	if err != nil {
@@ -208,15 +256,54 @@ func sessionUsageParts(payloads []sessionModelPayloadRow, prices []toolPriceCoun
 	return model, tool
 }
 
+func settlementCosts(rows []settlementCostRow) (*big.Rat, *big.Rat, int64, int64) {
+	var payloads []sessionModelPayloadRow
+	var prices []toolPriceCountRow
+	var searches, ms int64
+	for _, row := range rows {
+		if row.Payload != nil {
+			payloads = append(payloads, sessionModelPayloadRow{Payload: row.Payload})
+		}
+		if row.Searches > 0 {
+			prices = append(prices, toolPriceCountRow{CNY: row.CNY, Per: row.Per, Exchange: row.Exchange, Searches: row.Searches})
+			searches += row.Searches
+		}
+		ms += row.Milliseconds
+	}
+	model, tool := sessionUsageParts(payloads, prices)
+	return model, tool, searches, ms
+}
+
 func usageListCostWithRuntime(ctx context.Context, executor yourbatis.Executor, session Session) (json.RawMessage, error) {
-	totals, err := sessionCostsTx(ctx, executor, session)
+	costs, err := NewHarnessLLMMapper(executor).LockCosts(ctx, session.WorkspaceUUID, session.UUID)
 	if err != nil {
 		return nil, err
 	}
-	ms, err := NewSessionUsageMapper(executor).SumModelRequestMilliseconds(ctx, usageTotalsParams(session.WorkspaceUUID, session.ExternalID, ""))
-	if err != nil {
-		return nil, err
+	mapper := NewSessionUsageMapper(executor)
+	params := usageTotalsParams(session.WorkspaceUUID, session.ExternalID, "")
+	var ms int64
+	var model, tool *big.Rat
+	if costs.Model == "" && costs.Tool == "" {
+		rows, err := mapper.ListSettlementCosts(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		var searches int64
+		model, tool, searches, ms = settlementCosts(rows)
+		if err := NewHarnessLLMMapper(executor).SaveCosts(ctx, session.WorkspaceUUID, session.UUID, model.RatString(), tool.RatString(), searches); err != nil {
+			return nil, err
+		}
+	} else {
+		model, tool, err = costs.resolveCosts(ctx, executor, session)
+		if err != nil {
+			return nil, err
+		}
+		ms, err = mapper.SumModelRequestMilliseconds(ctx, params)
+		if err != nil {
+			return nil, err
+		}
 	}
+	totals := sessionCostTotals(session, model, tool)
 	return setUsageCosts(session.Usage, totals.ListCostUSD, totals.ModelCostUSD, totals.ToolCostUSD, ms, session.Budget)
 }
 

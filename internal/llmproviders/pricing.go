@@ -17,11 +17,43 @@ const NarrowsSlug = "narrows"
 
 type CatalogLoader func(context.Context, string, string) (Catalog, error)
 
+type catalogContextKey struct{}
+
+type scopedCatalog struct {
+	organizationUUID string
+	catalog          Catalog
+}
+
+func WithCatalog(ctx context.Context, organizationUUID string, catalog Catalog) context.Context {
+	if organizationUUID == "" || len(catalog.providers) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, catalogContextKey{}, scopedCatalog{
+		organizationUUID: organizationUUID,
+		catalog:          catalog,
+	})
+}
+
+func catalogFromContext(ctx context.Context, organizationUUID string) (Catalog, bool) {
+	if ctx == nil || organizationUUID == "" {
+		return Catalog{}, false
+	}
+	scoped, ok := ctx.Value(catalogContextKey{}).(scopedCatalog)
+	if !ok || scoped.organizationUUID != organizationUUID {
+		return Catalog{}, false
+	}
+	return scoped.catalog, true
+}
+
 func BillingCalculator(load CatalogLoader, prices *pricing.Store) *billing.Calculator {
 	return billing.NewScopedCalculator(func(ctx context.Context, org, workspace string, requested []string) (map[string]billing.ModelPrice, error) {
-		catalog, err := load(ctx, org, workspace)
-		if err != nil && !errors.Is(err, ErrNotConfigured) {
-			return nil, err
+		catalog, ok := catalogFromContext(ctx, org)
+		if !ok {
+			var err error
+			catalog, err = load(ctx, org, workspace)
+			if err != nil && !errors.Is(err, ErrNotConfigured) {
+				return nil, err
+			}
 		}
 		return providerPrices(catalog, prices, requested), nil
 	})

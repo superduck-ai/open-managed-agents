@@ -163,9 +163,7 @@ func TestOMATimeContextWrapsSnapshotPreservesUserLabelsAndRefreshesAfterInterval
 
 	history := []harness.Message{
 		harness.UserMessage{Text: userInput},
-		reading1.Message,
-		harness.AssistantMessage{Text: "first"},
-		harness.UserMessage{Text: "Continue."},
+		reading1.Message, harness.TextAssistantMessage("first"), harness.UserMessage{Text: "Continue."},
 	}
 	now = now.Add(-200 * time.Millisecond)
 	resumedPipeline := buildPipeline()
@@ -201,7 +199,7 @@ func TestOMATimeContextWrapsSnapshotPreservesUserLabelsAndRefreshesAfterInterval
 	}
 
 	now = now.Add(6 * time.Minute)
-	history = append(history, harness.AssistantMessage{Text: "resumed"}, harness.UserMessage{Text: "What time is it?"})
+	history = append(history, harness.TextAssistantMessage("resumed"), harness.UserMessage{Text: "What time is it?"})
 	dec3, err := resumedPipeline.RunPreStep(t.Context(), harness.PreStepRequest{
 		ThreadID: "t1",
 		Inputs: []harness.StepInput{{
@@ -278,8 +276,12 @@ func TestTimeContextZeroRefreshToolStepAndSeparateWrapperComposition(t *testing.
 				Form:        timecontext.SnapshotForm,
 				SampledAtMs: prevSampled,
 			},
-		},
-		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c1", Name: "Bash", Arguments: "{}"}}},
+		}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "Bash",
+				Arguments: "{}"},
+			)}),
+
 		harness.ToolResult{CallID: "c1", Text: "ok"},
 	}
 	dec, err := pipeline.RunPreStep(t.Context(), harness.PreStepRequest{
@@ -312,10 +314,12 @@ func TestTimeContextZeroRefreshToolStepAndSeparateWrapperComposition(t *testing.
 				Form:        timecontext.SnapshotForm,
 				SampledAtMs: now.Add(-12 * time.Minute).UnixMilli(),
 			},
-		},
-		harness.AssistantMessage{Text: "turn 1 done"},
-		harness.UserMessage{Text: "turn 2 tool"},
-		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c2", Name: "Bash", Arguments: "{}"}}},
+		}, harness.TextAssistantMessage("turn 1 done"), harness.UserMessage{Text: "turn 2 tool"}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "c2", Name: "Bash",
+				Arguments: "{}"},
+			)}),
+
 		harness.ToolResult{CallID: "c2", Text: "ok"},
 	}
 	decCrossTurn, err := pipeline.RunPreStep(t.Context(), harness.PreStepRequest{
@@ -446,9 +450,7 @@ func TestTimeContextReinjectsOnRetryAfterOverflowCompaction(t *testing.T) {
 				Form:        timecontext.SnapshotForm,
 				SampledAtMs: now.Add(-1 * time.Minute).UnixMilli(),
 			},
-		},
-		harness.AssistantMessage{Text: "ack"},
-		harness.UserMessage{Text: "turn 2"},
+		}, harness.TextAssistantMessage("ack"), harness.UserMessage{Text: "turn 2"},
 	}
 
 	var attempts []harness.ModelRequest
@@ -467,7 +469,7 @@ func TestTimeContextReinjectsOnRetryAfterOverflowCompaction(t *testing.T) {
 			if len(attempts) == 1 {
 				return harness.ModelAttemptResult{}, context.DeadlineExceeded
 			}
-			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "ok"}}}, nil
+			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("ok")}}, nil
 		},
 		Commit: func(_ context.Context, commit harness.ModelStepCommit) error {
 			committed = commit

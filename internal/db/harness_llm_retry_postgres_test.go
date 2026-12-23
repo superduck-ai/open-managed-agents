@@ -54,11 +54,11 @@ func TestHarnessLLMRetryPersistenceAndResetPostgres(t *testing.T) {
 		if err != nil || state != "pending" {
 			t.Fatalf("turn state after defer %d = %q, %v; want pending", retry, state, err)
 		}
-		reclaimed, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
-			TaskUUID: claim.Task.UUID,
-			ToolUUID: claim.Task.ToolUUID,
-			Kind:     claim.Task.Kind,
-		}, "worker-"+uuid.NewString(), until)
+		delivery, err := recoveryTestDelivery(ctx, store, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reclaimed, err := store.ClaimHarnessTurn(ctx, ref, delivery, "worker-"+uuid.NewString(), until)
 		if err != nil {
 			t.Fatalf("reclaim after defer %d: %v", retry, err)
 		}
@@ -74,40 +74,37 @@ func TestHarnessLLMRetryPersistenceAndResetPostgres(t *testing.T) {
 	spec := HarnessTool{CallID: "toolu_step1", Name: "Read", Arguments: json.RawMessage(`{"file_path":"/tmp/a"}`)}
 	call := spec.conversationCall()
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{call}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(call)}),
+
 		Pending:  harness.ToolWork{Calls: []harness.ToolCall{call}},
 		UserText: "hello",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	toolInfo, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "stale-hash", until)
-	if err != nil || !toolInfo.Superseded || toolInfo.Task.Kind != HarnessToolTask {
-		t.Fatalf("expected pending tool task, got %+v, %v", toolInfo, err)
+	claimNext := func(kind string) HarnessTurnClaim {
+		t.Helper()
+		delivery, err := recoveryTestDelivery(ctx, store, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: delivery.InputUUID}, "stale", until)
+		if err != nil || !stale.Superseded || stale.Task.Kind != kind || stale.Task.UUID != delivery.TaskUUID {
+			t.Fatalf("expected superseding %s task, got %q, %v", kind, stale.Task.Kind, err)
+		}
+		next, err := store.ClaimHarnessTurn(ctx, ref, delivery, "worker-"+uuid.NewString(), until)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return next
 	}
-	toolClaim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
-		TaskUUID: toolInfo.Task.UUID,
-		ToolUUID: toolInfo.Task.ToolUUID,
-		Kind:     HarnessToolTask,
-	}, "tool-hash", until)
-	if err != nil {
+	toolClaim := claimNext(HarnessToolTask)
+	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, toolClaim.Lease, toolClaim.Task.UUID, sessioncontract.HarnessToolResult{Text: "ok"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.FinishHarnessTool(ctx, harnessControlSessionID, toolClaim.Lease, toolInfo.Task.ToolUUID, sessioncontract.HarnessToolResult{Text: "ok"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	nextModelInfo, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "stale-tool", until)
-	if err != nil || !nextModelInfo.Superseded || nextModelInfo.Task.Kind != HarnessModelTask {
-		t.Fatalf("expected next model task, got %+v, %v", nextModelInfo, err)
-	}
-	nextModel, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{
-		TaskUUID: nextModelInfo.Task.UUID,
-		ToolUUID: nextModelInfo.Task.ToolUUID,
-		Kind:     HarnessModelTask,
-	}, "next-model-hash", until)
-	if err != nil {
-		t.Fatal(err)
-	}
+	nextModel := claimNext(HarnessModelTask)
 	if nextModel.LLMRetry != nil {
 		t.Fatalf("expected llm_retry cleared on step advance, got %+v", nextModel.LLMRetry)
 	}

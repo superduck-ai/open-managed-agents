@@ -26,8 +26,8 @@ func TestCollectFantasyStreamRejectsTruncatedToolTurn(t *testing.T) {
 		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonLength},
 	}}
 	message, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Add two numbers."}})
-	if err == nil || err.Error() != `unexpected model stream finish reason "length"` || len(message.Message.Calls) != 0 {
-		t.Fatalf("got calls %#v and error %v for truncated turn", message.Message.Calls, err)
+	if err == nil || err.Error() != `unexpected model stream finish reason "length"` || len(message.Message.ToolCalls()) != 0 {
+		t.Fatalf("got calls %#v and error %v for truncated turn", message.Message.ToolCalls(), err)
 	}
 }
 
@@ -38,8 +38,8 @@ func TestFantasyStreamRejectsDuplicateToolCallIDs(t *testing.T) {
 		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonToolCalls},
 	}}
 	result, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Call add."}})
-	if err == nil || err.Error() != "duplicate tool call ID in model stream" || len(result.Message.Calls) != 0 {
-		t.Fatalf("duplicate tool calls = %+v, %v", result.Message.Calls, err)
+	if err == nil || err.Error() != "duplicate tool call ID in model stream" || len(result.Message.ToolCalls()) != 0 {
+		t.Fatalf("duplicate tool calls = %+v, %v", result.Message.ToolCalls(), err)
 	}
 }
 
@@ -52,8 +52,8 @@ func TestFantasyStreamRejectsUnconfirmedToolInMultiCallTurn(t *testing.T) {
 		{Type: fantasysdk.StreamPartTypeFinish, FinishReason: fantasysdk.FinishReasonToolCalls},
 	}}
 	result, err := NewModel(model, nil).Complete(t.Context(), []harness.Message{harness.UserMessage{Text: "Call add."}})
-	if err == nil || err.Error() != "incomplete tool call in model stream" || len(result.Message.Calls) != 0 {
-		t.Fatalf("unconfirmed multi-tool calls = %+v, %v", result.Message.Calls, err)
+	if err == nil || err.Error() != "incomplete tool call in model stream" || len(result.Message.ToolCalls()) != 0 {
+		t.Fatalf("unconfirmed multi-tool calls = %+v, %v", result.Message.ToolCalls(), err)
 	}
 }
 
@@ -120,7 +120,11 @@ func TestFantasyPromptSerializesMultipleToolCallsAndResults(t *testing.T) {
 	}
 	history := []harness.Message{
 		harness.UserMessage{Text: "Read both."},
-		harness.AssistantMessage{Text: "Sure.", Calls: calls},
+		harness.NewAssistantMessage([]harness.AssistantBlock{
+			harness.TextAssistantBlock("Sure."),
+			harness.ToolCallAssistantBlock(calls[0]),
+			harness.ToolCallAssistantBlock(calls[1]),
+		}),
 		harness.ToolResult{CallID: "one", Text: "alpha"},
 		harness.ToolResult{CallID: "two", Text: "beta"},
 	}
@@ -369,10 +373,10 @@ func TestFantasyModelMapsMultimodalUserAndToolMedia(t *testing.T) {
 				{Type: "image", MediaType: "image/png", Data: tinyPNG},
 				{Type: "text", Text: "Read this"},
 			},
-		},
-		harness.AssistantMessage{
-			Calls: []harness.ToolCall{{ID: "call_1", Name: "Read", Arguments: `{"file_path":"/tmp/a.png"}`}},
-		},
+		}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "call_1", Name: "Read", Arguments: `{"file_path":"/tmp/a.png"}`})}),
+
 		harness.ToolResult{
 			CallID: "call_1",
 			Text:   "badge",
@@ -445,8 +449,12 @@ func TestFantasyModelProjectsOffloadedImagesAsPlaceholders(t *testing.T) {
 				{Type: "image", MediaType: "image/png", Data: "not-decoded-when-offloaded", Offloaded: true},
 				{Type: "text", Text: "describe"},
 			},
-		},
-		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c1", Name: "shot", Arguments: "{}"}}},
+		}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "shot",
+				Arguments: "{}"},
+			)}),
+
 		harness.ToolResult{
 			CallID: "c1",
 			Text:   "captured",
@@ -561,7 +569,7 @@ func TestFantasyStreamEmptyRefusalAndInvalidToolArguments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("empty stop error = %v, want nil", err)
 	}
-	if emptyCompleted.FinishReason != harness.FinishReasonStop || emptyCompleted.Message.Text != "" || len(emptyCompleted.Message.Reasoning) != 0 || len(emptyCompleted.Message.Calls) != 0 {
+	if emptyCompleted.FinishReason != harness.FinishReasonStop || emptyCompleted.Message.HasContent() {
 		t.Fatalf("empty stop completed = %+v, want empty stop completion", emptyCompleted)
 	}
 	if emptyCompleted.Usage == nil || emptyCompleted.Usage.InputTokens != 10 {
@@ -583,8 +591,12 @@ func TestFantasyStreamEmptyRefusalAndInvalidToolArguments(t *testing.T) {
 
 	prompt, err := NewModel(emptyModel, nil).WithRoute("openai", "gpt-5").buildPrompt([]harness.Message{
 		harness.UserMessage{Text: "turn 1"},
-		harness.AssistantMessage{},
-		harness.AssistantMessage{Reasoning: []harness.ReasoningBlock{{Text: "claude thought", Provider: "anthropic", Model: "claude-sonnet"}}},
+		harness.AssistantMessage{}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ReasoningAssistantBlock(harness.ReasoningBlock{Text: "claude thought",
+				Provider: "anthropic", Model: "claude-sonnet",
+			})}),
+
 		harness.UserMessage{Text: "turn 2"},
 	})
 	if err != nil {

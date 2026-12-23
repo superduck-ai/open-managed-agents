@@ -69,7 +69,7 @@ func (r *approvalExecutionReplay) park(c HarnessTurnClaim, suffix string) string
 	if _, err := r.store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelStart, nil, nil); err != nil {
 		r.t.Fatal(err)
 	}
-	_, err := r.store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelEnd, []SessionEvent{use}, &HarnessModelCompletion{UserText: "read", Message: harness.AssistantMessage{Calls: calls}, Pending: harness.ApprovalWork{Calls: calls, ApprovalIDs: []harness.ToolCallID{calls[1].ID}}})
+	_, err := r.store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelEnd, []SessionEvent{use}, &HarnessModelCompletion{UserText: "read", Message: toolCallAssistantMessage(calls...), Pending: harness.ApprovalWork{Calls: calls, ApprovalIDs: []harness.ToolCallID{calls[1].ID}}})
 	if err != nil {
 		r.t.Fatal(err)
 	}

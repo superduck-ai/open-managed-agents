@@ -21,10 +21,10 @@ import (
 )
 
 type workerModelBlock struct {
-	index     int
-	thinking  bool
-	previewed bool
-	text      strings.Builder
+	index        int
+	thinking     bool
+	text         strings.Builder
+	previewBytes int
 }
 
 type workerBlockKey struct {
@@ -33,14 +33,14 @@ type workerBlockKey struct {
 }
 
 type workerModelStream struct {
-	mu         sync.Mutex
-	emit       func(codesessions.HarnessModelFrame) error
-	blocks     map[int]*workerModelBlock
-	keys       map[workerBlockKey]*workerModelBlock
-	blockOrder []int
-	textOrder  []int
-	emitted    bool
-	stopped    bool
+	mu             sync.Mutex
+	emit           func(codesessions.HarnessModelFrame) error
+	previewStopped func() bool
+	blocks         map[int]*workerModelBlock
+	keys           map[workerBlockKey]*workerModelBlock
+	blockOrder     []int
+	emitted        bool
+	stopped        bool
 }
 
 func (s *workerModelStream) resolveBlockLocked(id string, thinking bool) (*workerModelBlock, error) {
@@ -68,7 +68,9 @@ func (s *workerModelStream) resolveBlockLocked(id string, thinking bool) (*worke
 	block := &workerModelBlock{index: index, thinking: thinking}
 	s.blocks[index] = block
 	s.keys[key] = block
-	s.blockOrder = append(s.blockOrder, index)
+	if thinking {
+		s.blockOrder = append(s.blockOrder, index)
+	}
 	return block, nil
 }
 
@@ -86,26 +88,28 @@ func (s *workerModelStream) observe(kind, id, delta string) error {
 	frame := codesessions.HarnessModelFrame{Type: kind, Index: block.index}
 	switch kind {
 	case codesessions.HarnessTextDelta:
-		if delta != "" && !block.previewed {
-			block.previewed = true
-			s.textOrder = append(s.textOrder, block.index)
+		frame.Text = delta
+	case codesessions.HarnessThinkingStart, codesessions.HarnessThinkingEnd:
+		if delta != "" && block.text.Len() == 0 {
+			block.text.WriteString(delta)
+		}
+	}
+	if s.emit != nil {
+		s.emitted = true
+		if err := s.emit(frame); err != nil {
+			return err
+		}
+	}
+	if !thinking && delta != "" {
+		if block.text.Len() == 0 {
+			s.blockOrder = append(s.blockOrder, block.index)
 		}
 		block.text.WriteString(delta)
-		frame.Text = delta
-	case codesessions.HarnessThinkingStart:
-		if delta != "" && block.text.Len() == 0 {
-			block.text.WriteString(delta)
-		}
-	case codesessions.HarnessThinkingEnd:
-		if delta != "" && block.text.Len() == 0 {
-			block.text.WriteString(delta)
+		if s.previewStopped == nil || !s.previewStopped() {
+			block.previewBytes = block.text.Len()
 		}
 	}
-	if s.emit == nil {
-		return nil
-	}
-	s.emitted = true
-	return s.emit(frame)
+	return nil
 }
 
 func (s *workerModelStream) observeReasoningDelta(id, delta string) error {
@@ -136,6 +140,9 @@ func (s *workerModelStream) interruptedPreview() interruptedCapture {
 	var visibleTexts []string
 	for _, block := range ordered {
 		text := block.text.String()
+		if !block.thinking {
+			text = text[:block.previewBytes]
+		}
 		if strings.TrimSpace(text) == "" {
 			continue
 		}
@@ -168,48 +175,18 @@ func (s *workerModelStream) orderedBlocksLocked() []*workerModelBlock {
 		return nil
 	}
 	ordered := make([]*workerModelBlock, 0, len(s.blocks))
-	seen := make(map[int]struct{}, len(s.blockOrder))
 	for _, idx := range s.blockOrder {
-		if block := s.blocks[idx]; block != nil {
-			ordered = append(ordered, block)
-			seen[idx] = struct{}{}
-		}
-	}
-	var remaining []int
-	for idx := range s.blocks {
-		if _, ok := seen[idx]; !ok {
-			remaining = append(remaining, idx)
-		}
-	}
-	slices.Sort(remaining)
-	for _, idx := range remaining {
 		ordered = append(ordered, s.blocks[idx])
 	}
 	return ordered
 }
 
 func (s *workerModelStream) orderedTextsLocked() []string {
-	if len(s.blocks) == 0 {
-		return nil
-	}
 	var texts []string
-	seen := make(map[int]struct{}, len(s.textOrder))
-	for _, idx := range s.textOrder {
-		block := s.blocks[idx]
-		if block != nil && !block.thinking && block.text.Len() > 0 {
+	for _, block := range s.orderedBlocksLocked() {
+		if !block.thinking && block.text.Len() > 0 {
 			texts = append(texts, block.text.String())
-			seen[idx] = struct{}{}
 		}
-	}
-	var remaining []int
-	for idx, block := range s.blocks {
-		if _, ok := seen[idx]; !ok && block != nil && !block.thinking && block.text.Len() > 0 {
-			remaining = append(remaining, idx)
-		}
-	}
-	slices.Sort(remaining)
-	for _, idx := range remaining {
-		texts = append(texts, s.blocks[idx].text.String())
 	}
 	return texts
 }
@@ -220,21 +197,15 @@ func (s *workerModelStream) assistantMessage(base cloudharness.AssistantMessage)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := cloudharness.AssistantMessage{
-		Reasoning: slices.Clone(base.Reasoning),
-		Calls:     slices.Clone(base.Calls),
-	}
 	texts := s.orderedTextsLocked()
 	if len(texts) == 0 {
-		out.Text = base.Text
-		return out
+		return cloudharness.AssistantMessage{}
 	}
-	separator := "\n"
-	if len(out.Calls) > 0 {
-		separator = ""
+	blocks := make([]cloudharness.AssistantBlock, 0, len(texts))
+	for _, text := range texts {
+		blocks = append(blocks, cloudharness.TextAssistantBlock(text))
 	}
-	out.Text = strings.Join(texts, separator)
-	return out
+	return cloudharness.NewAssistantMessage(blocks)
 }
 
 func (s *workerModelStream) prepareFinal(final codesessions.HarnessModelFinal) codesessions.HarnessModelFinal {
@@ -273,7 +244,6 @@ func (s *workerModelStream) buildCommitFinal(
 	if len(transition.Messages) > 0 {
 		if assistant, ok := transition.Messages[0].(cloudharness.AssistantMessage); ok {
 			final.AssistantBlocks = assistant.ContentBlocks()
-			final.Reasoning = assistant.ReasoningBlocks()
 		}
 	}
 	switch work := transition.Pending.(type) {
@@ -290,7 +260,8 @@ func (s *workerModelStream) buildCommitFinal(
 }
 
 type modelStepRequest struct {
-	pipeline     *cloudharness.StepPipeline
+	step         *stepExecution
+	session      db.Session
 	claim        db.HarnessTurnClaim
 	config       modelConfig
 	prompt       cloudharness.AssembledPrompt
@@ -326,11 +297,21 @@ func (w *Worker) runModelStreamWithResult(
 	injected []codesessions.HarnessInjectedMessage,
 ) (cloudharness.AssistantMessage, bool, error) {
 	threadID := cloudharness.ThreadID(claim.Lease.Ref.EffectiveThreadUUID())
-	prompt, err := w.assemblePrompt(ctx, threadID, config, false)
+	step, err := w.newStepExecution(ctx, stepParams{
+		session: claim.Session,
+		claim:   claim,
+		model:   config,
+	})
+	if err != nil {
+		return cloudharness.AssistantMessage{}, false, err
+	}
+	prompt, err := step.assemblePrompt(ctx, threadID, false)
 	if err != nil {
 		return cloudharness.AssistantMessage{}, false, err
 	}
 	return w.runModelStep(ctx, modelStepRequest{
+		step:        step,
+		session:     claim.Session,
 		claim:       claim,
 		config:      config,
 		prompt:      prompt,
@@ -342,21 +323,34 @@ func (w *Worker) runModelStreamWithResult(
 	})
 }
 
-func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudharness.AssistantMessage, bool, error) {
-	pipeline := req.pipeline
-	if pipeline == nil {
-		var err error
-		pipeline, err = w.stepPipeline()
-		if err != nil {
-			return cloudharness.AssistantMessage{}, false, err
+func (w *Worker) ensureModelStepExecution(ctx context.Context, req modelStepRequest) (modelStepRequest, error) {
+	if req.step == nil {
+		session := req.session
+		if session.UUID == "" {
+			session = req.claim.Session
 		}
-	}
-	if _, ok := stepScopeFromContext(ctx); !ok {
-		ctx = withStepScope(ctx, stepScope{
-			claim: req.claim,
-			model: req.config,
+		step, err := w.newStepExecution(ctx, stepParams{
+			session: session,
+			claim:   req.claim,
+			model:   req.config,
 		})
+		if err != nil {
+			return req, err
+		}
+		req.step = step
 	}
+	if req.session.UUID == "" {
+		req.session = req.step.params.session
+	}
+	return req, nil
+}
+
+func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudharness.AssistantMessage, bool, error) {
+	req, err := w.ensureModelStepExecution(ctx, req)
+	if err != nil {
+		return cloudharness.AssistantMessage{}, false, err
+	}
+	step := req.step
 	watcher := controlWatcherFromContext(ctx)
 	var direct *directModelRun
 	defer func() {
@@ -373,7 +367,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 	attemptIndex := 0
 	stepInjected := toCloudInjectedMessages(req.injected)
 
-	outcome, stepErr := pipeline.RunModelStep(ctx, cloudharness.ModelStepInput{
+	outcome, stepErr := step.pipeline.RunModelStep(ctx, cloudharness.ModelStepInput{
 		ThreadID:                 threadID,
 		Provider:                 req.config.providerSlug(),
 		ModelID:                  req.config.id,
@@ -407,6 +401,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			attempted = true
 			attemptIndex++
 			stream = &workerModelStream{
+				previewStopped: func() bool { return direct.session.Request().HarnessPreviewStopped() },
 				emit: func(frame codesessions.HarnessModelFrame) error {
 					return direct.applyFrame(attemptCtx, frame)
 				},
@@ -460,7 +455,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 					)
 				}
 			}
-			final.TokenAnchor = w.currentTokenAnchor(threadID)
+			final.TokenAnchor = step.currentTokenAnchor(threadID)
 			if shouldPrepareRequestHeader(req.claim.StepNumber, commit.FinalHistory) {
 				if header, changed := cloudharness.PrepareRequestHeader(
 					commit.FinalHistory,
@@ -475,6 +470,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 					}
 				}
 			}
+			applyResolvedUserInput(req, &final)
 			if err := direct.finish(commitCtx, final); err != nil {
 				return err
 			}
@@ -515,6 +511,20 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 		return cloudharness.AssistantMessage{}, false, fmt.Errorf("harness model stream: %w", err)
 	}
 	return outcome.Completed.Message, committed, nil
+}
+
+func applyResolvedUserInput(req modelStepRequest, final *codesessions.HarnessModelFinal) {
+	if req.claim.Task.Kind != "" {
+		final.UserInputResolved = true
+		return
+	}
+	if req.claim.Lease.Ref.EffectiveThreadUUID() != req.claim.Lease.Ref.SessionUUID || len(req.inputs) != 1 {
+		return
+	}
+	if userMsg, ok := req.inputs[0].Message.Content.(cloudharness.UserMessage); ok && len(userMsg.Blocks) == 0 {
+		final.UserText = userMsg.Text
+		final.UserInputResolved = true
+	}
 }
 
 func (r *directModelRun) finishFailedAttempt(ctx context.Context, claim db.HarnessTurnClaim, facts codesessions.HarnessModelFacts, stepErr error) error {
@@ -652,7 +662,7 @@ func (w *Worker) executeModelAttempt(
 }
 
 func requiresAttemptSettlement(facts codesessions.HarnessModelFacts) bool {
-	return usageFromModelFacts(facts.Usage) != nil || facts.Usage.CacheCreation != nil
+	return usageFromModelFacts(facts.Usage) != nil || facts.Usage.CacheCreation != nil || facts.ProviderCost != nil
 }
 
 func effectiveUsage(facts codesessions.ModelRequestUsage, stream *cloudharness.Usage) *cloudharness.Usage {

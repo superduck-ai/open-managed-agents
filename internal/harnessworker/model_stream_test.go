@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -239,8 +240,9 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 	call := cloudharness.ToolCall{ID: "toolu_list", Name: "Bash", Arguments: `{"command":"ls /"}`}
 	result := cloudharness.ToolResult{CallID: call.ID, Text: "bin\netc\nusr"}
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{Text: "List the root directory."},
-		cloudharness.AssistantMessage{Calls: []cloudharness.ToolCall{call}},
+		cloudharness.UserMessage{Text: "List the root directory."}, cloudharness.NewAssistantMessage([]cloudharness.
+			AssistantBlock{cloudharness.ToolCallAssistantBlock(call)}),
+
 		result,
 	}
 	input := cloudharness.StepInput{Message: cloudharness.InputMessage{GroupID: "thread", Content: result}}
@@ -264,11 +266,16 @@ func TestHarnessWorkerProducesModelStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantAssistantBlocks := []cloudharness.AssistantBlock{
+		cloudharness.ReasoningAssistantBlock(cloudharness.ReasoningBlock{Text: "private", Provider: "default", Model: "default/test"}),
+		cloudharness.TextAssistantBlock("answer"),
+	}
 	if final == nil || final.Next != codesessions.HarnessModelDone || final.Facts.EndedAt.IsZero() ||
 		final.Facts.Usage.InputTokens == nil || *final.Facts.Usage.InputTokens != 3 ||
 		final.Facts.Usage.OutputTokens == nil || *final.Facts.Usage.OutputTokens != 5 ||
 		!slices.Equal(final.Blocks, []codesessions.HarnessModelBlock{{Index: 0, Thinking: true}, {Index: 1, Text: "answer"}}) ||
-		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "private", Provider: "default", Model: "default/test"}}) ||
+		!reflect.DeepEqual(final.AssistantBlocks, wantAssistantBlocks) ||
+		len(final.Reasoning) != 0 ||
 		strings.Contains(string(previewEncoded), "private") ||
 		strings.Contains(string(blocksEncoded), "private") {
 		t.Fatalf("unexpected final stream result: %+v", final)
@@ -399,8 +406,13 @@ func TestHarnessWorkerStreamsChatCompletionsReasoningTextAndTools(t *testing.T) 
 		{Index: 0, Thinking: true},
 		{Index: 1, Text: "hello world"},
 	}
+	wantAssistantBlocks := []cloudharness.AssistantBlock{
+		cloudharness.ReasoningAssistantBlock(cloudharness.ReasoningBlock{Text: "secret-thought", Provider: "openai", Model: "openai/deepseek-flash"}),
+		cloudharness.TextAssistantBlock("hello world"),
+	}
 	if final == nil || final.Next != codesessions.HarnessModelDone || !slices.Equal(final.Blocks, wantBlocks) ||
-		!slices.Equal(final.Reasoning, []cloudharness.ReasoningBlock{{Text: "secret-thought", Provider: "openai", Model: "openai/deepseek-flash"}}) ||
+		!reflect.DeepEqual(final.AssistantBlocks, wantAssistantBlocks) ||
+		len(final.Reasoning) != 0 ||
 		final.Facts.Usage.InputTokens == nil || *final.Facts.Usage.InputTokens != 18 ||
 		final.Facts.Usage.OutputTokens == nil || *final.Facts.Usage.OutputTokens != 7 {
 		t.Fatalf("chat final = %+v, want blocks %+v", final, wantBlocks)

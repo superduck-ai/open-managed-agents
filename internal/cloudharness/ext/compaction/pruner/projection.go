@@ -1,7 +1,6 @@
 package pruner
 
 import (
-	"container/list"
 	"context"
 	"slices"
 	"sync"
@@ -13,7 +12,6 @@ const (
 	ProjectionExtensionName          = "compaction-tool-result-pruner-projection"
 	defaultProjectionPriority        = 55
 	defaultProjectionPreStepPriority = 6
-	defaultMaxProjectionThreads      = 4096
 )
 
 type ProjectionTarget struct {
@@ -27,23 +25,16 @@ type ProjectionOptions struct {
 	Name            string
 	Priority        int
 	PreStepPriority int
-	MaxThreads      int
-}
-
-type projectionThreadEntry struct {
-	threadID harness.ThreadID
-	targets  map[int]ProjectionTarget
 }
 
 type ProjectionEngine struct {
 	name            string
 	priority        int
 	preStepPriority int
-	maxThreads      int
 
-	mu      sync.RWMutex
-	entries map[harness.ThreadID]*list.Element
-	order   *list.List
+	mu       sync.RWMutex
+	threadID harness.ThreadID
+	targets  map[int]ProjectionTarget
 }
 
 func NewProjectionEngine(opts ProjectionOptions) *ProjectionEngine {
@@ -59,17 +50,10 @@ func NewProjectionEngine(opts ProjectionOptions) *ProjectionEngine {
 	if preStepPriority == 0 {
 		preStepPriority = defaultProjectionPreStepPriority
 	}
-	maxThreads := opts.MaxThreads
-	if maxThreads <= 0 {
-		maxThreads = defaultMaxProjectionThreads
-	}
 	return &ProjectionEngine{
 		name:            name,
 		priority:        priority,
 		preStepPriority: preStepPriority,
-		maxThreads:      maxThreads,
-		entries:         make(map[harness.ThreadID]*list.Element),
-		order:           list.New(),
 	}
 }
 
@@ -90,7 +74,7 @@ func (e *ProjectionEngine) ReplaceRecorded(threadID harness.ThreadID, targets []
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if len(targets) == 0 {
-		e.deleteLocked(threadID)
+		e.clearLocked(threadID)
 		return
 	}
 	byIndex := make(map[int]ProjectionTarget, len(targets))
@@ -103,10 +87,11 @@ func (e *ProjectionEngine) ReplaceRecorded(threadID harness.ThreadID, targets []
 		}
 	}
 	if len(byIndex) == 0 {
-		e.deleteLocked(threadID)
+		e.clearLocked(threadID)
 		return
 	}
-	e.putLocked(threadID, byIndex)
+	e.threadID = threadID
+	e.targets = byIndex
 }
 
 func (e *ProjectionEngine) Record(threadID harness.ThreadID, targets []ProjectionTarget) {
@@ -116,10 +101,9 @@ func (e *ProjectionEngine) Record(threadID harness.ThreadID, targets []Projectio
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	var byIndex map[int]ProjectionTarget
-	if elem, ok := e.entries[threadID]; ok {
-		existing := elem.Value.(*projectionThreadEntry).targets
-		byIndex = make(map[int]ProjectionTarget, len(existing)+len(targets))
-		for k, v := range existing {
+	if e.threadID == threadID && len(e.targets) > 0 {
+		byIndex = make(map[int]ProjectionTarget, len(e.targets)+len(targets))
+		for k, v := range e.targets {
 			byIndex[k] = v
 		}
 	} else {
@@ -136,7 +120,8 @@ func (e *ProjectionEngine) Record(threadID harness.ThreadID, targets []Projectio
 	if len(byIndex) == 0 {
 		return
 	}
-	e.putLocked(threadID, byIndex)
+	e.threadID = threadID
+	e.targets = byIndex
 }
 
 func (e *ProjectionEngine) Reset(threadID harness.ThreadID) {
@@ -144,7 +129,7 @@ func (e *ProjectionEngine) Reset(threadID harness.ThreadID) {
 		return
 	}
 	e.mu.Lock()
-	e.deleteLocked(threadID)
+	e.clearLocked(threadID)
 	e.mu.Unlock()
 }
 
@@ -153,18 +138,12 @@ func (e *ProjectionEngine) Project(threadID harness.ThreadID, history []harness.
 		return history
 	}
 	e.mu.RLock()
-	elem, ok := e.entries[threadID]
-	if !ok {
-		e.mu.RUnlock()
-		return history
-	}
-	targets := elem.Value.(*projectionThreadEntry).targets
-	if len(targets) == 0 {
+	if e.threadID != threadID || len(e.targets) == 0 {
 		e.mu.RUnlock()
 		return history
 	}
 	var projected []harness.Message
-	for idx, target := range targets {
+	for idx, target := range e.targets {
 		if idx < 0 || idx >= len(history) {
 			continue
 		}
@@ -200,31 +179,10 @@ func (e *ProjectionEngine) preStepMiddleware(ctx context.Context, req harness.Pr
 	return next(ctx, req)
 }
 
-func (e *ProjectionEngine) putLocked(threadID harness.ThreadID, targets map[int]ProjectionTarget) {
-	if elem, ok := e.entries[threadID]; ok {
-		elem.Value.(*projectionThreadEntry).targets = targets
-		e.order.MoveToFront(elem)
+func (e *ProjectionEngine) clearLocked(threadID harness.ThreadID) {
+	if e.threadID != threadID {
 		return
 	}
-	elem := e.order.PushFront(&projectionThreadEntry{
-		threadID: threadID,
-		targets:  targets,
-	})
-	e.entries[threadID] = elem
-	for e.order.Len() > e.maxThreads {
-		back := e.order.Back()
-		if back == nil {
-			break
-		}
-		entry := back.Value.(*projectionThreadEntry)
-		delete(e.entries, entry.threadID)
-		e.order.Remove(back)
-	}
-}
-
-func (e *ProjectionEngine) deleteLocked(threadID harness.ThreadID) {
-	if elem, ok := e.entries[threadID]; ok {
-		delete(e.entries, threadID)
-		e.order.Remove(elem)
-	}
+	e.threadID = ""
+	e.targets = nil
 }

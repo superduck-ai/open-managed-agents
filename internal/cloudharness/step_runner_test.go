@@ -38,7 +38,7 @@ func TestStepRunnerRejectsPreStepAndPropagatesHookErrors(t *testing.T) {
 	}, ModelStepHooks{
 		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
 			called = true
-			return ModelAttemptResult{Completed: ModelCompleted{Message: AssistantMessage{Text: "unexpected"}}}, nil
+			return ModelAttemptResult{Completed: ModelCompleted{Message: TextAssistantMessage("unexpected")}}, nil
 		},
 	})
 	if !errors.Is(err, ErrStepRejected) || called {
@@ -122,7 +122,7 @@ func TestStepPipelineRunsFullLifecycleWithoutHostDependencies(t *testing.T) {
 			}
 			return ModelAttemptResult{
 				Completed: ModelCompleted{
-					Message:       AssistantMessage{Text: "done"},
+					Message:       TextAssistantMessage("done"),
 					Usage:         &Usage{InputTokens: 82_000, OutputTokens: 2_000},
 					ContextWindow: 100_000,
 				},
@@ -181,10 +181,9 @@ func TestStepRunnerPropagatesMaxTokensFinishReasonWithoutToolDispatch(t *testing
 		Attempt: func(context.Context, ModelRequest) (ModelAttemptResult, error) {
 			return ModelAttemptResult{
 				Completed: ModelCompleted{
-					Message: AssistantMessage{
-						Text:  "truncated answer",
-						Calls: []ToolCall{{ID: "call-1", Name: "read", Arguments: "{}"}},
-					},
+					Message: NewAssistantMessage([]AssistantBlock{TextAssistantBlock("truncated answer"), ToolCallAssistantBlock(ToolCall{ID: "call-1",
+						Name: "read", Arguments: "{}"})}),
+
 					FinishReason: FinishReasonMaxTokens,
 				},
 			}, nil
@@ -200,14 +199,14 @@ func TestStepRunnerPropagatesMaxTokensFinishReasonWithoutToolDispatch(t *testing
 	if outcome.Completed.FinishReason != FinishReasonMaxTokens || outcome.Transition.Pending != nil {
 		t.Fatalf("outcome = %+v, want FinishReasonMaxTokens with nil pending", outcome)
 	}
-	if seenStopping.FinishReason != FinishReasonMaxTokens || len(seenStopping.Assistant.Calls) != 0 || seenStopping.Assistant.Text != "truncated answer" {
+	if seenStopping.FinishReason != FinishReasonMaxTokens || len(seenStopping.Assistant.ToolCalls()) != 0 || seenStopping.Assistant.TextContent("\n") != "truncated answer" {
 		t.Fatalf("turn stopping input = %+v, want max_tokens with stripped calls", seenStopping)
 	}
 	if len(committed.Transition.Messages) != 1 {
 		t.Fatalf("committed messages len = %d, want 1", len(committed.Transition.Messages))
 	}
 	assistant, ok := committed.Transition.Messages[0].(AssistantMessage)
-	if !ok || assistant.Text != "truncated answer" || len(assistant.Calls) != 0 {
+	if !ok || assistant.TextContent("\n") != "truncated answer" || len(assistant.ToolCalls()) != 0 {
 		t.Fatalf("committed assistant = %#v, want text-only truncated answer", committed.Transition.Messages[0])
 	}
 }
@@ -283,7 +282,7 @@ func TestStepPipelineRefreshesContextAndReprojectsHistoryOnRetry(t *testing.T) {
 			if len(attempts) == 1 {
 				return ModelAttemptResult{}, errors.New("context overflow")
 			}
-			return ModelAttemptResult{Completed: ModelCompleted{Message: AssistantMessage{Text: "ok"}}}, nil
+			return ModelAttemptResult{Completed: ModelCompleted{Message: TextAssistantMessage("ok")}}, nil
 		},
 		Commit: func(_ context.Context, commit ModelStepCommit) error {
 			committed = commit

@@ -202,7 +202,7 @@ func (r *requestCrashReplay) observeCrash() (requestCrashState, error) {
 	s.Sends = r.sends.Load()
 	var phase string
 	var attempts, totalEnds, records, distinctEnds, shadowCost int64
-	err := r.pg.QueryRow(r.ctx, `SELECT worker_epoch,execution->>'state' FROM harness_thread_state WHERE execution_input_uuid=$1`, r.ref.UUID).Scan(&s.Epoch, &phase)
+	err := r.pg.QueryRow(r.ctx, `SELECT worker_epoch,execution_state FROM harness_thread_state WHERE execution_input_uuid=$1`, r.ref.UUID).Scan(&s.Epoch, &phase)
 	if err != nil {
 		return *s, err
 	}
@@ -299,7 +299,7 @@ func TestHarnessTokenRecoveryPostgres(t *testing.T) {
 		}
 		defer tx.Rollback(r.ctx)
 		var pid int
-		err = tx.QueryRow(r.ctx, `UPDATE harness_thread_state SET lease_expires_at=now()+interval '1 minute', execution=execution||jsonb_build_object('lease_until',now()+interval '1 minute') WHERE execution_input_uuid=$1 RETURNING pg_backend_pid()`, r.ref.UUID).Scan(&pid)
+		err = tx.QueryRow(r.ctx, `UPDATE harness_thread_leases SET expires_at=now()+interval '1 minute' WHERE turn_uuid=$1 RETURNING pg_backend_pid()`, r.ref.UUID).Scan(&pid)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -624,4 +624,80 @@ func (r *softBudgetReplay) runContention(t *testing.T, container string, workers
 	}
 	slices.Sort(samples)
 	t.Logf("workers=%d hot=%d scans_s=%.2f busy_s=%.2f cpu_pct=%.2f p95_us=%d p99_us=%d drain_ms=%d", workers, hot, float64(calls)/elapsed, float64(misses)/elapsed, float64(used)/elapsed/10000, samples[474].Microseconds(), samples[494].Microseconds(), drain.Milliseconds())
+}
+
+func TestHarnessStartArmPostgres(t *testing.T) {
+	raw := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if raw == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	for _, fault := range []bool{true, false} {
+		t.Run(fmt.Sprintf("armFailure=%t", fault), func(t *testing.T) {
+			r := &requestCrashReplay{softBudgetReplay: newSoftBudgetReplay(t, raw, true)}
+			if err := r.seed(); err != nil {
+				t.Fatal(err)
+			}
+			if fault {
+				if _, err := r.pg.Exec(r.ctx, "ALTER TABLE harness_llm_attempts ADD CONSTRAINT reject_arm CHECK (false)"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := r.send(r.active); err != nil {
+				t.Fatal(err)
+			}
+			if fault {
+				if _, err := r.pg.Exec(r.ctx, "ALTER TABLE harness_llm_attempts DROP CONSTRAINT reject_arm"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var starts, attempts, atomic int
+			err := r.pg.QueryRow(r.ctx, `SELECT count(*), count(a.uuid), count(*) FILTER (WHERE a.xmin = e.xmin)
+ FROM session_events e LEFT JOIN harness_llm_attempts a ON a.session_uuid=e.session_uuid AND a.start_event_id=e.external_id
+ WHERE e.session_uuid=$1 AND e.event_type='span.model_request_start'`, r.ref.SessionUUID).Scan(&starts, &attempts, &atomic)
+			want := 1
+			if fault {
+				want = 0
+			}
+			if err != nil || starts != 1 || attempts != want || atomic != want || r.sends.Load() != 1 {
+				t.Fatalf("starts=%d attempts=%d atomic=%d sends=%d err=%v", starts, attempts, atomic, r.sends.Load(), err)
+			}
+			if err := r.receive(r.active, 3); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.active.finish(r.ctx, r.final); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.pg.QueryRow(r.ctx, "SELECT count(*) FROM harness_llm_attempts WHERE session_uuid=$1 AND settlement_event_id IS NOT NULL", r.ref.SessionUUID).Scan(&attempts); err != nil || attempts != 1 {
+				t.Fatalf("settled attempts=%d err=%v", attempts, err)
+			}
+		})
+	}
+}
+
+func TestHarnessStartCommitFailurePostgres(t *testing.T) {
+	raw := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if raw == "" {
+		t.Skip("isolated PostgreSQL required")
+	}
+	r := newSoftBudgetReplay(t, raw, true)
+	if err := r.seed(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.pg.Exec(r.ctx, `CREATE FUNCTION fail_start_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN RAISE EXCEPTION 'start commit failure'; END; $$;
+ CREATE CONSTRAINT TRIGGER fail_start AFTER INSERT ON harness_llm_attempts
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_start_commit()`); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.send(r.active); err == nil || r.sends.Load() != 0 {
+		t.Fatalf("failed commit must prevent send: sends=%d err=%v", r.sends.Load(), err)
+	}
+	var clean bool
+	err := r.pg.QueryRow(r.ctx, `SELECT model_started_at IS NULL
+ AND NOT EXISTS (SELECT 1 FROM session_events WHERE session_uuid=$1 AND event_type='span.model_request_start')
+ AND NOT EXISTS (SELECT 1 FROM harness_llm_attempts WHERE session_uuid=$1)
+ FROM harness_thread_state WHERE session_uuid=$1`, r.ref.SessionUUID).Scan(&clean)
+	if err != nil || !clean {
+		t.Fatalf("start transaction did not roll back: clean=%t err=%v", clean, err)
+	}
 }

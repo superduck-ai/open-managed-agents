@@ -31,18 +31,18 @@ func TestHarnessTranscriptConfiguration(t *testing.T) {
 			t.Fatalf("unsafe configuration accepted: %+v", cfg)
 		}
 	}
-	if original.Enabled || !original.DryRun || original.PruneEnabled {
-		t.Fatalf("unsafe defaults: %+v", original)
+	if !original.Enabled {
+		t.Fatalf("incorrect defaults: %+v", original)
 	}
 	if original.TargetSegmentEntries != 1000 || original.TargetSegmentRawBytes != 4194304 || original.IdleSealAfter != 24*time.Hour || original.OwnerTTL != 10*time.Minute || original.MaxSegmentsPerJob != 20 || original.PruneMinAge != 168*time.Hour || original.PruneBatchRows != 500 || original.PruneMaxRowsPerJob != 50000 {
 		t.Fatalf("incorrect defaults: %+v", original)
 	}
 	input := newYAMLConfig()
-	if err := yaml.Unmarshal([]byte("harness_transcript:\n  enabled: true\n  target_segment_entries: 500\n  owner_ttl: 15m\n"), &input); err != nil {
+	if err := yaml.Unmarshal([]byte("harness_transcript:\n  enabled: false\n  target_segment_entries: 500\n  owner_ttl: 15m\n"), &input); err != nil {
 		t.Fatal(err)
 	}
 	cfg := input.resolve().HarnessTranscript
-	if !cfg.Enabled || !cfg.DryRun || cfg.TargetSegmentEntries != 500 || cfg.OwnerTTL != 15*time.Minute {
+	if cfg.Enabled || cfg.TargetSegmentEntries != 500 || cfg.OwnerTTL != 15*time.Minute {
 		t.Fatalf("configuration mapping: %+v", cfg)
 	}
 	if err := ValidateHarnessTranscript(cfg); err != nil {

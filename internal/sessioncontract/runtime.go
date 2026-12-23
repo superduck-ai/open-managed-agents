@@ -10,6 +10,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/messagemedia"
 )
 
+const HarnessControlSubjectPrefix = "oma.harness.control.v1."
 const CloudHarnessRuntime = "cloud_harness"
 const BrainRuntime = "oma_brain_dsh"
 const HarnessInputMaxBytes = 512 << 10
@@ -67,6 +68,19 @@ type HarnessToolResult struct {
 	Text   string             `json:"text"`
 	Media  []HarnessToolMedia `json:"media,omitempty"`
 	Failed bool               `json:"failed"`
+}
+
+func NeedsDocumentPreparation(blockType, sourceType, data, attachmentFileID, unavailableReason string) bool {
+	if blockType != messagemedia.BlockDocument {
+		return false
+	}
+	if attachmentFileID != "" || unavailableReason != "" {
+		return false
+	}
+	if sourceType == messagemedia.SourceText && data != "" {
+		return false
+	}
+	return true
 }
 
 type HarnessUserContentBlock struct {

@@ -14,7 +14,7 @@ const (
 )
 
 func (s *Service) PruneThread(ctx context.Context, sessionUUID, threadUUID string) error {
-	if !s.policy.Enabled || !s.policy.PruneEnabled {
+	if !s.policy.Enabled {
 		return nil
 	}
 	state, found, err := s.database.FindHarnessPruneState(ctx, sessionUUID, threadUUID)
@@ -59,21 +59,12 @@ func (s *Service) pruneSegmentWindows(ctx context.Context, sessionUUID, threadUU
 			s.logPruneVerifyFailure(ctx, sessionUUID, threadUUID, expected, overlapTo, err)
 			return err
 		}
-		if s.policy.DryRun {
-			s.logger.InfoContext(ctx, "harness transcript prune dry run",
-				"session_uuid", sessionUUID,
-				"thread_uuid", threadUUID,
-				"from_seq", expected,
-				"to_seq", overlapTo,
-				"rows", overlapTo-expected+1)
-		} else {
-			stopped, err := s.deletePruneBatches(ctx, sessionUUID, threadUUID, expected, overlapTo)
-			if err != nil {
-				return err
-			}
-			if stopped {
-				return nil
-			}
+		stopped, err := s.deletePruneBatches(ctx, sessionUUID, threadUUID, expected, overlapTo)
+		if err != nil {
+			return err
+		}
+		if stopped {
+			return nil
 		}
 		expected = overlapTo + 1
 		segmentsDone++

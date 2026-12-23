@@ -60,6 +60,13 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 		name     string
 		contract mapperBuilderContract
 	}{
+		{"lock latest for claim", mapperBuilderContract{
+			statement: codeSessionMapperLockLatestForClaimStatement,
+			bound:     buildCodeSessionMapperLockLatestForClaim(yourbatis.DialectPostgres, "workspace-uuid", "session-uuid"),
+			wantID:    "CodeSessionMapper.LockLatestForClaim", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workspaceUUID", "sessionUUID"},
+			wantSQLFragments:  []string{"session_external_id", "workspace_uuid = $1 AND session_uuid = $2", "deleted_at IS NULL", "ORDER BY created_at DESC, uuid DESC", "LIMIT 1 FOR UPDATE"},
+		}},
 		{"lock latest input state", mapperBuilderContract{
 			statement: codeSessionMapperLockLatestInputStateStatement,
 			bound:     buildCodeSessionMapperLockLatestInputState(yourbatis.DialectPostgres, "workspace-uuid", "session-uuid"),
@@ -99,7 +106,7 @@ func TestCodeSessionMapperBuilderContracts(t *testing.T) {
 			wantID: "CodeSessionMapper.FindCredentialByHarnessLeaseTokenHash", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames:          []string{"tokenHash"},
 			wantSensitiveArgumentNames: []string{"tokenHash"},
-			wantSQLFragments:           []string{"FROM harness_thread_state hts", "hts.lease_token_hash = $1", "hts.lease_expires_at > NOW()", "hts.thread_uuid AS harness_thread_uuid"},
+			wantSQLFragments:           []string{"FROM harness_thread_leases l", "JOIN harness_thread_state hts", "l.token_hash = $1", "l.expires_at > NOW()", "hts.thread_uuid AS harness_thread_uuid"},
 		}},
 		{"find active for environment work", mapperBuilderContract{
 			statement: codeSessionMapperFindActiveForEnvironmentWorkStatement,

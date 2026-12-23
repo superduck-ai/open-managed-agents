@@ -29,7 +29,7 @@ func parkedMixedTools(t *testing.T) (*DB, HarnessTurnRef, []HarnessTool) {
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		UserText: "mixed", Message: harness.AssistantMessage{Calls: calls}, Pending: harness.ToolWork{Calls: calls},
+		UserText: "mixed", Message: toolCallAssistantMessage(calls...), Pending: harness.ToolWork{Calls: calls},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,10 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 			t.Fatal(err)
 		}
 		if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-			UserText: "Start", Message: harness.AssistantMessage{Calls: []harness.ToolCall{firstCall, secondCall}},
+			UserText: "Start", Message: harness.NewAssistantMessage([]harness.
+					AssistantBlock{harness.
+					ToolCallAssistantBlock(firstCall), harness.ToolCallAssistantBlock(secondCall)}),
+
 			Pending: harness.ToolWork{Calls: []harness.ToolCall{firstCall, secondCall}},
 		}); err != nil {
 			t.Fatal(err)
@@ -274,9 +277,20 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		if err := store.ParkHarnessTool(ctx, claim.Lease, task.ToolUUID); err != nil {
 			t.Fatal(err)
 		}
-		firstSettlement, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, tools[1].UUID, sessioncontract.HarnessToolResult{Text: "2"}, nil)
+		firstSettlement, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, tools[1].UUID, sessioncontract.HarnessToolResult{Text: "2", Failed: true}, nil)
 		if err != nil || firstSettlement.Status != HarnessToolEventSettled || firstSettlement.Wake != nil {
 			t.Fatalf("first out-of-order settlement = (%+v, %v), want settled without wake", firstSettlement, err)
+		}
+		replay, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, tools[1].UUID, sessioncontract.HarnessToolResult{Text: "replacement"}, nil)
+		if err != nil || replay.Status != HarnessToolEventIgnored || replay.Wake != nil || len(replay.Events) != 0 {
+			t.Fatalf("duplicate sibling = %+v, %v", replay, err)
+		}
+		partial, _, err := store.LoadHarnessToolContinuation(ctx, ref, tools[1].UUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := HarnessBatchResults(partial, tools[1].UUID); !errors.Is(err, ErrInvalidState) {
+			t.Fatalf("partial batch visible to model: %v", err)
 		}
 		if _, state, err := store.HarnessTurnTask(ctx, ref); err != nil || state != HarnessWaitingTool {
 			t.Fatalf("state after partial batch = (%q, %v), want waiting_tool", state, err)
@@ -284,6 +298,14 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		secondSettlement, err := store.SettleWaitingHarnessTool(ctx, harnessControlSessionID, ref, tools[0].UUID, sessioncontract.HarnessToolResult{Text: "1"}, nil)
 		if err != nil || secondSettlement.Status != HarnessToolEventSettled || secondSettlement.Wake == nil {
 			t.Fatalf("final batch settlement = (%+v, %v), want settled with wake", secondSettlement, err)
+		}
+		completed, _, err := store.LoadHarnessToolContinuation(ctx, ref, tools[0].UUID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := HarnessBatchResults(completed, tools[0].UUID)
+		if err != nil || len(results) != 2 || results[0].Result.CallID != firstCall.ID || results[0].Result.Text != "1" || results[0].Result.Failed || results[1].Result.CallID != secondCall.ID || results[1].Result.Text != "2" || !results[1].Result.Failed {
+			t.Fatalf("ordered batch after redelivery: %+v, %v", results, err)
 		}
 		nextTask, state, err := store.HarnessTurnTask(ctx, ref)
 		if err != nil || state != "pending" || nextTask.Kind != HarnessModelTask {
@@ -300,7 +322,10 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 			t.Fatal(err)
 		}
 		if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-			UserText: "Start", Message: harness.AssistantMessage{Calls: []harness.ToolCall{delegateCall, bashCall}},
+			UserText: "Start", Message: harness.NewAssistantMessage([]harness.
+					AssistantBlock{harness.
+					ToolCallAssistantBlock(delegateCall), harness.ToolCallAssistantBlock(bashCall)}),
+
 			Pending: harness.ToolWork{Calls: []harness.ToolCall{delegateCall, bashCall}},
 		}); err != nil {
 			t.Fatal(err)
@@ -358,7 +383,7 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 		if err != nil {
 			t.Fatal(err)
 		}
-		execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET execution = execution || '{"compact_after_tools":true,"pre_compaction_tokens":95000}'::jsonb WHERE session_uuid = $1 AND thread_uuid = $2`, ref.SessionUUID, ref.ThreadUUID)
+		execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET compaction_state = COALESCE(compaction_state, '{}'::jsonb) || '{"compact_after_tools":true,"pre_compaction_tokens":95000}'::jsonb WHERE session_uuid = $1 AND thread_uuid = $2`, ref.SessionUUID, ref.ThreadUUID)
 		if err := store.ParkHarnessTool(ctx, claim.Lease, task.ToolUUID); err != nil {
 			t.Fatal(err)
 		}

@@ -292,7 +292,7 @@ func TestJSONLStoreZstdDefaultEncodingHeaderBatchAndAppend(t *testing.T) {
 	}
 
 	codec := persistence.JSONMessageCodec{}
-	delta := []persistence.SequencedEntry{makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.AssistantMessage{Text: "three"})}
+	delta := []persistence.SequencedEntry{makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.TextAssistantMessage("three"))}
 	entry.Entries = append(entry.Entries, delta...)
 	entry.TailSeq = 3
 	if err := store.Append(entry, delta); err != nil {
@@ -365,8 +365,8 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 		codec := persistence.JSONMessageCodec{}
 		extra := []persistence.SequencedEntry{
 			makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.UserMessage{Text: "three"}),
-			makeSeqEntry(codec, 4, "m-four", 1734000004000, harness.AssistantMessage{Text: "four"}),
-			makeSeqEntry(codec, 5, "m-five", 1734000005000, harness.AssistantMessage{Text: deterministicNoise(300000)}),
+			makeSeqEntry(codec, 4, "m-four", 1734000004000, harness.TextAssistantMessage("four")),
+			makeSeqEntry(codec, 5, "m-five", 1734000005000, harness.TextAssistantMessage(deterministicNoise(300000))),
 		}
 		plainExtra := encodeRecordLines(t, extra)
 		torn := makeTornFrame(t, plainExtra, func(decoded string) bool {
@@ -394,7 +394,7 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 			t.Fatalf("repaired scan = (%+v, %v)", scan, err)
 		}
 
-		nextDelta := []persistence.SequencedEntry{makeSeqEntry(codec, 5, "m-five-clean", 1734000005000, harness.AssistantMessage{Text: "five-clean"})}
+		nextDelta := []persistence.SequencedEntry{makeSeqEntry(codec, 5, "m-five-clean", 1734000005000, harness.TextAssistantMessage("five-clean"))}
 		loaded.Entries = append(loaded.Entries, nextDelta...)
 		loaded.TailSeq = 5
 		if err := store.Append(loaded, nextDelta); err != nil {
@@ -450,7 +450,7 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 		codec := persistence.JSONMessageCodec{}
 		extra := []persistence.SequencedEntry{
 			makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.UserMessage{Text: "three"}),
-			makeSeqEntry(codec, 4, "m-four", 1734000004000, harness.AssistantMessage{Text: "four"}),
+			makeSeqEntry(codec, 4, "m-four", 1734000004000, harness.TextAssistantMessage("four")),
 		}
 		frame, err := jsonl.CompressZstdFrame(encodeRecordLines(t, extra))
 		if err != nil {

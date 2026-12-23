@@ -184,6 +184,53 @@ func TestToolRegistryOrdersToolsByConfiguredOrderThenPoolAndName(t *testing.T) {
 	}
 }
 
+func TestMergeToolDefinitionsLayersOrderingAndValidation(t *testing.T) {
+	if _, err := MergeToolDefinitions([]ToolDefinition{{}}); !errors.Is(err, ErrInvalidToolRegistration) {
+		t.Fatalf("empty name err = %v, want ErrInvalidToolRegistration", err)
+	}
+	if _, err := MergeToolDefinitions([]ToolDefinition{{Name: ToolOrderRest}}); !errors.Is(err, ErrInvalidToolRegistration) {
+		t.Fatalf("reserved rest name err = %v, want ErrInvalidToolRegistration", err)
+	}
+	if _, err := MergeToolDefinitions([]ToolDefinition{{Name: "bad", InputSchema: json.RawMessage(`{bad`)}}); !errors.Is(err, ErrInvalidToolRegistration) {
+		t.Fatalf("invalid schema err = %v, want ErrInvalidToolRegistration", err)
+	}
+	if _, err := MergeToolDefinitions([]ToolDefinition{{Name: "bad-pool", Pool: ToolPool("unknown")}}); !errors.Is(err, ErrInvalidToolRegistration) {
+		t.Fatalf("invalid pool err = %v, want ErrInvalidToolRegistration", err)
+	}
+	if _, err := MergeToolDefinitions([]ToolDefinition{{Name: "Read", Pool: ToolPoolSandbox}, {Name: "Read", Pool: ToolPoolSandbox}}); !errors.Is(err, ErrInvalidToolRegistration) {
+		t.Fatalf("same-layer duplicate err = %v, want ErrInvalidToolRegistration", err)
+	}
+
+	merged, err := MergeToolDefinitions(
+		[]ToolDefinition{
+			{Name: "Bash", Description: "base bash", Pool: ToolPoolSandbox},
+			{Name: "AskUserQuestion", Description: "ask"},
+		},
+		[]ToolDefinition{
+			{Name: "Bash", Description: "override bash", Pool: ToolPoolSandbox},
+			{Name: "mcp__docs__search", Description: "search", Pool: ToolPoolMCP},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err := NewToolStep(merged, []string{"Bash", ToolOrderRest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := schemaNames(step), []string{"Bash", "AskUserQuestion", "mcp__docs__search"}; !slices.Equal(got, want) {
+		t.Fatalf("merged order = %v, want %v", got, want)
+	}
+	bash, ok := step.Lookup("Bash")
+	if !ok || bash.Description != "override bash" {
+		t.Fatalf("Bash = (%+v, %t), want later layer shadow", bash, ok)
+	}
+	ask, ok := step.Lookup("AskUserQuestion")
+	if !ok || ask.Pool != ToolPoolBuiltin {
+		t.Fatalf("AskUserQuestion = (%+v, %t), want default builtin pool", ask, ok)
+	}
+}
+
 func schemaNames(step *ToolStep) []string {
 	schemas := step.Schemas()
 	names := make([]string, 0, len(schemas))

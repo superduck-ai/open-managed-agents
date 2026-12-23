@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
+	"github.com/superduck-ai/open-managed-agents/internal/storage"
+	"github.com/superduck-ai/yourbatis"
 )
 
 const (
@@ -22,6 +24,22 @@ type HarnessTurnMessage struct {
 	LegacyEvent     json.RawMessage                           `json:"legacy_event,omitempty"`
 	TraceParent     string                                    `json:"trace_parent,omitempty"`
 	TraceState      string                                    `json:"trace_state,omitempty"`
+}
+
+func (m HarnessTurnMessage) NeedsRestore() bool {
+	return m.PayloadBlobUUID != nil || len(m.LegacyEvent) != 0
+}
+
+func (m HarnessTurnMessage) prepared() bool {
+	if m.NeedsRestore() || (m.Text == "" && len(m.Blocks) == 0) {
+		return false
+	}
+	for _, b := range m.Blocks {
+		if sessioncontract.NeedsDocumentPreparation(b.Type, b.SourceType, b.Data, b.AttachmentFileID, b.UnavailableReason) {
+			return false
+		}
+	}
+	return true
 }
 
 type HarnessTurn struct {
@@ -46,8 +64,13 @@ func harnessTurnRef(session Session, turnUUID string) HarnessTurnRef {
 }
 
 func enqueueHarnessTurnTx(ctx context.Context, mapper HarnessTurnMapper, session Session, event SessionEvent) error {
+	_, _, _, err := enqueueHarnessTurnResultTx(ctx, mapper, session, event)
+	return err
+}
+
+func enqueueHarnessTurnResultTx(ctx context.Context, mapper HarnessTurnMapper, session Session, event SessionEvent) (HarnessTurn, bool, bool, error) {
 	if session.ExecutionRuntime != sessioncontract.CloudHarnessRuntime || event.EventType != "user.message" {
-		return nil
+		return HarnessTurn{}, false, false, nil
 	}
 	message := HarnessTurnMessage{EventExternalID: event.ExternalID, PayloadBlobUUID: event.PayloadBlobUUID}
 	if event.TraceParent != nil {
@@ -59,30 +82,41 @@ func enqueueHarnessTurnTx(ctx context.Context, mapper HarnessTurnMapper, session
 	if event.PayloadBlobUUID == nil {
 		input, err := sessioncontract.ParseHarnessUserInput(event.Payload)
 		if err != nil {
-			return err
+			return HarnessTurn{}, false, false, err
 		}
 		message.Text, message.Blocks, message.Metadata = input.Text, input.Blocks, input.Metadata
 	}
 	raw, err := json.Marshal(message)
 	if err != nil {
-		return err
+		return HarnessTurn{}, false, false, err
 	}
-	return insertHarnessTurnCheckedTx(ctx, mapper, harnessTurnInsertParams{
-		Ref:          harnessTurnRef(session, event.UUID),
+	ref := harnessTurnRef(session, event.UUID)
+	res, err := insertHarnessTurnCheckedResultTx(ctx, mapper, harnessTurnInsertParams{
+		Ref:          ref,
 		InputMessage: string(raw),
 		CreatedAt:    event.CreatedAt,
 	})
+	if err != nil {
+		return HarnessTurn{}, false, false, err
+	}
+	turn := HarnessTurn{Ref: ref, Message: message, State: harnessTurnQueued}
+	return turn, res.Dispatchable, res.HasPriorTurn, nil
 }
 
 func insertHarnessTurnCheckedTx(ctx context.Context, mapper HarnessTurnMapper, params harnessTurnInsertParams) error {
-	queued, err := mapper.CountQueuedForSession(ctx, params.Ref.SessionUUID, sessioncontract.HarnessMaxQueuedTurnsPerSession)
+	_, err := insertHarnessTurnCheckedResultTx(ctx, mapper, params)
+	return err
+}
+
+func insertHarnessTurnCheckedResultTx(ctx context.Context, mapper HarnessTurnMapper, params harnessTurnInsertParams) (harnessTurnInsertResult, error) {
+	res, inserted, err := mapper.InsertChecked(ctx, params, sessioncontract.HarnessMaxQueuedTurnsPerSession)
 	if err != nil {
-		return err
+		return harnessTurnInsertResult{}, err
 	}
-	if queued >= sessioncontract.HarnessMaxQueuedTurnsPerSession {
-		return ErrHarnessTurnQueueFull
+	if !inserted {
+		return harnessTurnInsertResult{}, ErrHarnessTurnQueueFull
 	}
-	return mapper.Insert(ctx, params)
+	return res, nil
 }
 
 func (r harnessTurnQueueRow) turn() (HarnessTurn, error) {
@@ -191,10 +225,56 @@ func (d *DB) MarkHarnessTurnPublished(ctx context.Context, ref HarnessTurnRef) e
 	return NewHarnessTurnMapper(d.mapperDB).MarkPublished(ctx, ref.normalized())
 }
 
-func (d *DB) UpdateHarnessTurnInputMessage(ctx context.Context, ref HarnessTurnRef, message HarnessTurnMessage) error {
-	raw, err := json.Marshal(message)
+func (d *DB) MarkHarnessTurnsPublishedBatch(ctx context.Context, refs []HarnessTurnRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	if len(refs) == 1 {
+		return d.MarkHarnessTurnPublished(ctx, refs[0])
+	}
+	params := harnessTurnBatchParams{
+		SessionUUIDs: make([]string, 0, len(refs)),
+		ThreadUUIDs:  make([]string, 0, len(refs)),
+		TurnUUIDs:    make([]string, 0, len(refs)),
+	}
+	for _, ref := range refs {
+		ref = ref.normalized()
+		params.SessionUUIDs = append(params.SessionUUIDs, ref.SessionUUID)
+		params.ThreadUUIDs = append(params.ThreadUUIDs, ref.ThreadUUID)
+		params.TurnUUIDs = append(params.TurnUUIDs, ref.UUID)
+	}
+	return NewHarnessTurnMapper(d.mapperDB).MarkPublishedBatch(ctx, params)
+}
+
+func (m HarnessTurnMessage) inlineJSON() ([]byte, error) {
+	raw, err := json.Marshal(m)
 	if err != nil {
+		return nil, err
+	}
+	if storage.NeedsBlobStorage(raw) {
+		return nil, nil
+	}
+	return raw, nil
+}
+
+func (d *DB) UpdateHarnessTurnInputMessage(ctx context.Context, ref HarnessTurnRef, message HarnessTurnMessage) error {
+	raw, err := message.inlineJSON()
+	if err != nil || raw == nil {
 		return err
 	}
-	return NewHarnessTurnMapper(d.mapperDB).UpdateInputMessage(ctx, ref.normalized(), string(raw))
+	_, err = NewHarnessTurnMapper(d.mapperDB).UpdateInputMessage(ctx, ref.normalized(), string(raw), harnessTurnQueued)
+	return err
+}
+
+func (s *HarnessConversationStore) SavePreparedInput(ctx context.Context, message HarnessTurnMessage) error {
+	if s.lease.Epoch == 0 || s.lease.Ref.ThreadUUID != s.lease.Ref.SessionUUID || !message.prepared() {
+		return ErrInvalidState
+	}
+	raw, err := message.inlineJSON()
+	if err != nil || raw == nil {
+		return err
+	}
+	return s.transaction(ctx, func(executor yourbatis.Executor) error {
+		return requireHarnessLease(NewHarnessTurnMapper(executor).UpdateInputMessage(ctx, s.lease.Ref, string(raw), harnessTurnClaimed))
+	})
 }

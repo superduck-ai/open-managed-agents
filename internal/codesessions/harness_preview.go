@@ -45,12 +45,16 @@ type modelPreviewContentDelta struct {
 	Content ModelRequestContent `json:"content"`
 }
 
+func (r *ModelRequest) HarnessPreviewStopped() bool {
+	return r != nil && (r.harnessPreview.stopped || r.SuppressPublicOutput)
+}
+
 func (r *ModelRequest) harnessMessageID() string {
-	return stablePublicEventID(r.CodeSessionID, r.StartID+":message")
+	return maevents.HarnessMessageID(r.CodeSessionID, r.StartID)
 }
 
 func (r *ModelRequest) harnessThinkingID(blockID string) string {
-	return stablePublicEventID(r.CodeSessionID, r.StartID+":thinking:"+blockID)
+	return maevents.HarnessThinkingID(r.CodeSessionID, r.StartID, blockID)
 }
 
 func (s *Service) PublishHarnessModelText(ctx context.Context, request *ModelRequest, messageID string, index int, text string) {
@@ -163,7 +167,6 @@ func (s *Service) publishHarnessPreview(ctx context.Context, request *ModelReque
 
 func harnessTextResult(request *ModelRequest, result ModelRequestResult) ModelRequestResult {
 	preview := &request.harnessPreview
-	preview.finished = true
 	content, thinking := harnessModelContent(request, result.Messages)
 	hasTools := len(result.ToolUseIDs) > 0 || len(result.ToolUses) > 0
 	if result.ErrorType == "" && ((hasTools && !validHarnessTools(result)) || (!hasTools && len(content) == 0)) {
@@ -171,9 +174,7 @@ func harnessTextResult(request *ModelRequest, result ModelRequestResult) ModelRe
 	}
 	result.Messages = nil
 	if result.ErrorType != "" {
-		result.ToolUses, result.ToolUseIDs = nil, nil
-		result.EventIDs = slices.Clone(preview.eventIDs)
-		return result
+		return failedHarnessResult(preview, result)
 	}
 	result.Messages = thinking
 	if len(content) > 0 {
@@ -201,10 +202,11 @@ func harnessModelContent(request *ModelRequest, messages []ModelRequestMessage) 
 				if block.Type != "text" || block.Text == nil || *block.Text == "" {
 					continue
 				}
+				text := ModelRequestContent{Type: "text", Text: new(*block.Text)}
 				if previewed && content[index].Text == nil {
-					content[index] = block
+					content[index] = text
 				} else {
-					remaining = append(remaining, block)
+					remaining = append(remaining, text)
 				}
 			}
 		}

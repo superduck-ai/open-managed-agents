@@ -33,3 +33,19 @@ func TestHistoryThreadChecks(t *testing.T) {
 		}
 	}
 }
+
+func TestHistoryChildChecksAreLocalToOneEvent(t *testing.T) {
+	session := Session{UUID: "session", WorkspaceUUID: "workspace", ExecutionRuntime: sessioncontract.CloudHarnessRuntime, Status: "running"}
+	primary := SessionThread{UUID: "root", ExternalID: "primary", Status: "running"}
+	child := SessionThread{UUID: "child", ExternalID: "other", Status: "running", SessionUUID: session.UUID, WorkspaceUUID: session.WorkspaceUUID}
+	checks := historyThreadChecks(0, session.ExecutionRuntime, primary.Status)
+	checks.child = &child
+	status, err := checks.sessionStatusAfterSourceTx(t.Context(), nil, session, child, "session.thread_status_idle", "idle")
+	if err != nil || status != "running" {
+		t.Fatalf("session status=%s err=%v", status, err)
+	}
+	write, err := checks.shouldWriteSessionStatus(t.Context(), nil, session, primary, SessionEvent{EventType: "session.thread_status_running", StatusThreadID: child.ExternalID})
+	if err != nil || write || checks.child != nil {
+		t.Fatalf("duplicate child running write=%t err=%v", write, err)
+	}
+}

@@ -50,10 +50,10 @@ func (r *compactionQueueReplay) prepare(more bool) error {
 	now := time.Now().UTC()
 	reply := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_compact_reply", EventType: "agent.message", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"content":[{"type":"text","text":"answer"}]}`)}
 	events := []SessionEvent{reply}
-	completion := HarnessModelCompletion{Message: harness.AssistantMessage{Text: "answer"}, UserText: "read", Compact: true, PreCompactionTokens: 160000}
+	completion := HarnessModelCompletion{Message: harness.TextAssistantMessage("answer"), UserText: "read", Compact: true, PreCompactionTokens: 160000}
 	if more {
 		calls := []harness.ToolCall{{ID: "toolu_read", Name: "Read", Arguments: `{"file_path":"/tmp/x"}`}}
-		completion.Message = harness.AssistantMessage{Calls: calls}
+		completion.Message = toolCallAssistantMessage(calls...)
 		completion.Pending = harness.ToolWork{Calls: calls}
 		events = nil
 	}
@@ -83,7 +83,7 @@ func (r *compactionQueueReplay) startTask(kind string) error {
 }
 
 func (r *compactionQueueReplay) save(c HarnessTurnClaim, summary string) error {
-	_, err := r.store.RecordHarnessModelEvents(r.t.Context(), c.Lease, c.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{CompactionSummary: summary})
+	_, err := r.store.RecordHarnessModelEvents(r.t.Context(), c.Lease, c.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{CompactionSummary: summary, CompactedThroughSeq: c.Watermark.TailSeq})
 	return err
 }
 
@@ -109,7 +109,7 @@ func (r *compactionQueueReplay) apply(cmd harnesstrace.Command) error {
 		return r.startTask(HarnessCompactionTask)
 	case "expire":
 		r.old = c
-		_, err := r.database.ExecContext(ctx, `UPDATE harness_thread_state SET lease_expires_at=now()-interval '1 minute', execution=execution||jsonb_build_object('lease_until',now()-interval '1 minute') WHERE execution_input_uuid=$1`, r.refs[0].UUID)
+		_, err := r.database.ExecContext(ctx, `UPDATE harness_thread_leases SET expires_at=now()-interval '1 minute' WHERE turn_uuid=$1`, r.refs[0].UUID)
 		return err
 	case "late":
 		if err := r.save(r.old, "stale"); !errors.Is(err, ErrWorkerEpochMismatch) {

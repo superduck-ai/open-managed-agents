@@ -5,6 +5,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -280,5 +281,38 @@ func TestHarnessTranscriptDiscardedThreadIsCandidatePostgres(t *testing.T) {
 	thA, found, err := database.FindHarnessTranscriptThread(ctx, sessionA, sessionA)
 	if err != nil || !found || thA.IdleSince == nil {
 		t.Fatalf("FindHarnessTranscriptThread(A) = (%+v, %t, %v), want non-nil IdleSince", thA, found, err)
+	}
+}
+
+func TestHarnessTranscriptSweepUsesPartialIndexesPostgres(t *testing.T) {
+	ctx, pg, _ := newCodeSessionClaimTestStore(t)
+	now := time.Now().UTC()
+	sealBound := buildHarnessTranscriptSegmentMapperListSealCandidates(yourbatis.DialectPostgres, nil, nil, 1000, now, 100)
+	pruneBound := buildHarnessTranscriptSegmentMapperListPruneCandidates(yourbatis.DialectPostgres, nil, nil, now, 100)
+	for _, tc := range []struct {
+		name      string
+		bound     yourbatis.BoundSQL
+		wantIndex string
+	}{
+		{name: "seal", bound: sealBound, wantIndex: "harness_thread_hierarchy_unsealed_idx"},
+		{name: "prune", bound: pruneBound, wantIndex: "harness_thread_hierarchy_unpruned_idx"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := pg.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback() }()
+			if _, err := tx.ExecContext(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+				t.Fatal(err)
+			}
+			var plan string
+			if err := tx.QueryRowContext(ctx, "EXPLAIN (FORMAT JSON) "+tc.bound.SQL, tc.bound.Values()...).Scan(&plan); err != nil {
+				t.Fatalf("explain %s: %v", tc.name, err)
+			}
+			if !strings.Contains(plan, tc.wantIndex) {
+				t.Fatalf("%s plan missing %s:\n%s", tc.name, tc.wantIndex, plan)
+			}
+		})
 	}
 }

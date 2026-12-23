@@ -235,12 +235,15 @@ func TestComputePrefixDigestStabilityAndSensitivity(t *testing.T) {
 		InputSchema: json.RawMessage(`{"type":"object"}`),
 	}}
 	prefix := []harness.Message{
-		harness.UserMessage{Text: "hello"},
-		harness.AssistantMessage{
-			Text:      "thinking",
-			Reasoning: []harness.ReasoningBlock{{Text: "plan", Signature: "sig_1", Provider: "anthropic", Model: "claude", PrefixDigest: "old"}},
-			Calls:     []harness.ToolCall{{ID: "c1", Name: "Bash", Arguments: "{}"}},
-		},
+		harness.UserMessage{Text: "hello"}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ReasoningAssistantBlock(harness.ReasoningBlock{Text: "plan",
+				Signature: "sig_1",
+				Provider:  "anthropic",
+				Model:     "claude", PrefixDigest: "old"}), harness.
+			TextAssistantBlock("thinking"), harness.ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "Bash",
+			Arguments: "{}"})}),
+
 		harness.ToolResult{CallID: "c1", Text: "ok"},
 	}
 	d1 := llm.ComputePrefixDigest("sys", tools, prefix)
@@ -249,11 +252,15 @@ func TestComputePrefixDigestStabilityAndSensitivity(t *testing.T) {
 	}
 
 	reorderedPrefix := slices.Clone(prefix)
-	reorderedPrefix[1] = harness.AssistantMessage{
-		Text:      "thinking",
-		Reasoning: []harness.ReasoningBlock{{Text: "plan", Signature: "sig_changed", Provider: "other", Model: "m2", PrefixDigest: "new"}},
-		Calls:     []harness.ToolCall{{ID: "c1", Name: "Bash", Arguments: "{}"}},
-	}
+	reorderedPrefix[1] = harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ReasoningAssistantBlock(harness.ReasoningBlock{Text: "plan",
+			Signature: "sig_changed",
+			Provider:  "other",
+			Model:     "m2", PrefixDigest: "new"}), harness.
+		TextAssistantBlock("thinking"), harness.ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "Bash",
+		Arguments: "{}"})})
+
 	if d2 := llm.ComputePrefixDigest("sys", tools, reorderedPrefix); d2 != d1 {
 		t.Fatalf("expected signature/provenance metadata not to alter prefix digest: %s vs %s", d1, d2)
 	}

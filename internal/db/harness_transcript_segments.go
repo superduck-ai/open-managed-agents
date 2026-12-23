@@ -90,14 +90,14 @@ func durationSeconds(d time.Duration) int64 {
 	return secs
 }
 
-func (d *DB) ListHarnessSealCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, minEntries int64, idleBefore time.Time, limit int) ([]HarnessTranscriptThread, error) {
+func (d *DB) ListHarnessSealCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, minEntries int64, idleBefore time.Time, limit int) ([]HarnessTranscriptThreadRef, error) {
 	rows, err := NewHarnessTranscriptSegmentMapper(d.mapperDB).ListSealCandidates(ctx, afterThreadUUID, throughThreadUUID, minEntries, idleBefore, limit)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]HarnessTranscriptThread, len(rows))
+	out := make([]HarnessTranscriptThreadRef, len(rows))
 	for i, row := range rows {
-		out[i] = HarnessTranscriptThread(row)
+		out[i] = HarnessTranscriptThreadRef(row)
 	}
 	return out, nil
 }

@@ -282,7 +282,7 @@ func TestSystemPromptRevertedSnapshotWithoutDedupIDIsNotSwallowedAndRetryIsIdemp
 			},
 			Attempt: func(_ context.Context, req harness.ModelRequest) (harness.ModelAttemptResult, error) {
 				seenHistory = slices.Clone(req.History)
-				return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "ok"}}}, nil
+				return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("ok")}}, nil
 			},
 		})
 		if runErr != nil {
@@ -456,9 +456,7 @@ func TestPersistRuntimeContextReinjectsAfterOverflowCompactionRetry(t *testing.T
 				Form:     SnapshotForm,
 				Sections: []harness.ContextSection{{Name: "cwd", Text: "cwd=/workspace/v1"}},
 			},
-		},
-		harness.AssistantMessage{Text: "ack"},
-		harness.UserMessage{Text: "turn 2"},
+		}, harness.TextAssistantMessage("ack"), harness.UserMessage{Text: "turn 2"},
 	}
 
 	var attempts []harness.ModelRequest
@@ -473,7 +471,7 @@ func TestPersistRuntimeContextReinjectsAfterOverflowCompactionRetry(t *testing.T
 			if len(attempts) == 1 {
 				return harness.ModelAttemptResult{}, errors.New("prompt is too long")
 			}
-			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.AssistantMessage{Text: "done"}}}, nil
+			return harness.ModelAttemptResult{Completed: harness.ModelCompleted{Message: harness.TextAssistantMessage("done")}}, nil
 		},
 		Commit: func(_ context.Context, commit harness.ModelStepCommit) error {
 			committed = commit

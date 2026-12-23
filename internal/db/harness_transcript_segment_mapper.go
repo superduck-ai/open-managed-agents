@@ -100,7 +100,7 @@ type harnessIdleRow struct {
 
 type HarnessTranscriptSegmentMapper interface {
 	BeginRepeatableReadOnly(ctx context.Context) error
-	ListSealCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, minEntries int64, idleBefore time.Time, limit int) ([]harnessTranscriptThreadRow, error)
+	ListSealCandidates(ctx context.Context, afterThreadUUID, throughThreadUUID *string, minEntries int64, idleBefore time.Time, limit int) ([]harnessPendingThreadRow, error)
 	FindThread(ctx context.Context, sessionUUID, threadUUID string) (harnessTranscriptThreadRow, bool, error)
 	LockThreadWatermarks(ctx context.Context, sessionUUID, threadUUID string) (harnessTranscriptWatermarkLockRow, bool, error)
 	IsSessionActive(ctx context.Context, sessionUUID string) (bool, error)

@@ -23,7 +23,7 @@ flowchart TB
 
 DSH 只注册一个 `complete: true` 的 section，各层在 `oma-brain-dsh/src/prompt/assemble.ts` 中按上表顺序用空行拼接。`dsh-system-prompt` 会把所有 section 拼成单一字符串，模型请求也以单个 `system` 字符串发送，因此缓存只能依赖前缀匹配：会话级数据必须位于 L3 之后，不能插入平台规则中间。
 
-Cloud Harness 的 Worker 经 `codesessions.HarnessModelPromptConfiguration` 将 L0（Go `text/template`，模板编译进二进制，进程启动时解析，文案在 `internal/codesessions/templates/harness_system.md.tpl` 维护）、L1（Code Session 的 `append_system_prompt`）、L3（主线程使用 `system_prompt`，缺失时使用 `custom_system_prompt`；子线程使用固定的子 Agent 快照，inline 子线程可省略 specialist 指令，均不做变量插值）与 L4（工作目录与 Memory 目录）拆分为 4 个独立层，通过 `internal/cloudharness/ext/systemprompt` 按中心化稀疏顺序（`oma:platform` -> `oma:environment` -> 工具指导 `tool:subagent` -> `oma:instructions` -> `oma:session`）在 `PromptAssembler` 中以空行拼接。其中根线程启用委派时的 `## Delegating to subagents` 段落已从 L0 模板迁出至 `internal/cloudharness/ext/subagent/tooldelegation` 的 `ToolDefinition.Guidance`（`OrderToolGuidance = 3000`），仅当 `subagent` 工具在当前 `ToolStep` 可见时自动并入，子线程或禁用委派时自动消失；禁用委派时的 `## Subagents disabled` 仍保留在 L0。Fantasy 将渲染结果作为一个 system 文本块发送。
+Cloud Harness 的 Worker 经 `codesessions.HarnessModelPromptConfiguration` 将 L0（Go `text/template`，模板编译进二进制，进程启动时解析，文案在 `internal/codesessions/templates/harness_system.md.tpl` 维护）、L1（Code Session 的 `append_system_prompt`）、L3（主线程使用 `system_prompt`，缺失时使用 `custom_system_prompt`；子线程使用固定的子 Agent 快照，inline 子线程可省略 specialist 指令，均不做变量插值）与 L4（工作目录与 Memory 目录）拆分为 4 个独立层，通过 `internal/cloudharness/ext/systemprompt` 按中心化稀疏顺序（`oma:platform` -> `oma:environment` -> 工具指导 `tool:subagent` -> `oma:instructions` -> `oma:session`）在 `PromptAssembler` 中以空行拼接。其中根线程启用委派时的 `## Delegating to subagents` 段落已从 L0 模板迁出至 `internal/cloudharness/ext/subagent/tooldelegation` 的 `ToolDefinition.Guidance`（`OrderToolGuidance = 3000`），仅当 `subagent` 工具在当前 `ToolStep` 可见时自动并入，子线程或禁用委派时自动消失；禁用委派时的 `## Subagents disabled` 仍保留在 L0。同时，L0 对 `attached memory store instructions` 按 `memory_catalog_prompt` 是否非空做条件裁剪：未挂载 memory store 时省略该引用并输出 `## Memory stores unavailable`（与 `## Skills unavailable` 保持一致），避免无记忆会话诱导模型搜索文件系统中的 memory 文件；当当前线程没有任何可用工具（无内置沙箱/Web/提问工具、无 Skills、无 MCP Server，且根线程未开启委派）时，额外输出 `## Tools unavailable`，明确告知模型直接基于对话内容作答，避免尝试调用工具或吐出工具调用标记。Fantasy 将渲染结果作为一个 system 文本块发送。
 
 ## Skill 目录与加载
 
@@ -127,7 +127,7 @@ DSH 设置 `OMA_DEBUG_SYSTEM_PROMPT=1` 时，在发送模型请求前以 `oma_sy
 
 ## 测试
 
-- `internal/codesessions/harness_prompt_test.go` 覆盖 Harness 主子线程的层顺序、委派规则、旧字段回退和空指令省略。
+- `internal/codesessions/harness_prompt_test.go` 覆盖 Harness 主子线程的层顺序、委派规则、`Skills` / `Memory` / `Tools` 可用性条件裁剪（含仅启用 Skills、未挂载 Memory、空工具/全禁用工具/启用 Bash/配置 MCP 时的文案）、旧字段回退和空指令省略。
 - `internal/harnessworker/text_test.go` 通过本地 HTTP 网关核对发送的 system 文本和时间提醒，验证续跑的工具结果排列在提醒之前。
 - `oma-brain-dsh/tests/prompt.test.ts`：层顺序、无子 Agent 时不出现委派说明、会话数据变化不影响 L3 之前的前缀、子 Agent 提示词不含委派工具。
 - `oma-brain-dsh/tests/worker-registration.test.ts`：`append_system_prompt` 与 `memory_catalog_prompt` 分别映射到 assignment。

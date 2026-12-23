@@ -28,7 +28,10 @@ func insertSessionTx(
 	if err != nil {
 		return Session{}, SessionThread{}, nil, EnvironmentWork{}, err
 	}
-	if err = ensureFilestoreFixedRootsTx(ctx, executor, filesystem, session.CreatedAt); err != nil {
+	if err = insertFilestoreFixedRootsTx(ctx, executor, session, session.CreatedAt); err != nil {
+		return Session{}, SessionThread{}, nil, EnvironmentWork{}, err
+	}
+	if err = NewSessionUsageMapper(executor).InsertZeroRollup(ctx, session.WorkspaceUUID, session.UUID); err != nil {
 		return Session{}, SessionThread{}, nil, EnvironmentWork{}, err
 	}
 

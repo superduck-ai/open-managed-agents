@@ -395,3 +395,134 @@ func TestSandboxToolCallMaintenanceSplitsWorkAcrossInstances(t *testing.T) {
 		t.Fatalf("unexpired=%d finalize lease extended=%d", pending, extended)
 	}
 }
+
+func TestSandboxToolCallReclaimAfterInspectPostgres(t *testing.T) {
+	ctx := t.Context()
+	_, store, scope, call := pendingSandboxCall(t)
+	claim := func() int {
+		t.Helper()
+		calls, err := store.ClaimSandboxToolCalls(ctx, scope, 1)
+		if err != nil || len(calls) != 1 {
+			t.Fatalf("claim: %v", err)
+		}
+		return calls[0].Attempt
+	}
+	report := SandboxToolCallReport{Scope: scope, CallUUID: call.UUID, Attempt: claim(), Event: "inspect"}
+	if _, err := store.ReportSandboxToolCall(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	report.Event = "reject"
+	if _, err := store.ReportSandboxToolCall(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	if claim() == report.Attempt {
+		t.Fatal("attempt unchanged after reclaim")
+	}
+	report.Event = "succeeded"
+	if _, err := store.ReportSandboxToolCall(ctx, report); !errors.Is(err, ErrToolCallConflict) {
+		t.Fatalf("stale result after successful inspection: %v", err)
+	}
+}
+
+func TestSandboxToolCallInspectPostgres(t *testing.T) {
+	ctx := t.Context()
+	database, store, scope, call := pendingSandboxCall(t)
+	calls, err := store.ClaimSandboxToolCalls(ctx, scope, 1)
+	if err != nil || len(calls) != 1 {
+		t.Fatalf("claim: %v", err)
+	}
+	report := SandboxToolCallReport{Scope: scope, CallUUID: call.UUID, Attempt: calls[0].Attempt + 1, Event: "inspect"}
+	if _, err := store.ReportSandboxToolCall(ctx, report); !errors.Is(err, ErrToolCallConflict) {
+		t.Fatalf("stale attempt: %v", err)
+	}
+	report.Attempt--
+	version := func() string {
+		t.Helper()
+		var xmin string
+		if err := database.QueryRowContext(ctx, "SELECT xmin::text FROM sandbox_tool_calls WHERE uuid=$1", call.UUID).Scan(&xmin); err != nil {
+			t.Fatal(err)
+		}
+		return xmin
+	}
+	before := version()
+	got, err := store.ReportSandboxToolCall(ctx, report)
+	if err != nil || got.State != "dispatched" || version() != before {
+		t.Fatalf("inspection must preserve dispatched row: state=%s err=%v", got.State, err)
+	}
+	execClaimTest(t, ctx, database, "UPDATE sandbox_tool_calls SET deadline_at=NOW()-INTERVAL '1 second' WHERE uuid=$1", call.UUID)
+	got, err = store.ReportSandboxToolCall(ctx, report)
+	if err != nil || got.State != "expired" {
+		t.Fatalf("expired inspection: state=%s err=%v", got.State, err)
+	}
+	got, err = store.GetSandboxToolCall(ctx, scope)
+	if err != nil || got.State != "expired" {
+		t.Fatalf("expiry was not persisted: state=%s err=%v", got.State, err)
+	}
+}
+
+func TestSandboxToolCallCancellationPollPostgres(t *testing.T) {
+	ctx := t.Context()
+	_, store, scope, call := pendingSandboxCall(t)
+	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReportSandboxToolCall(ctx, SandboxToolCallReport{Scope: scope, CallUUID: call.UUID, Attempt: 1, Event: "started"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CancelSandboxToolCall(ctx, scope); err != nil {
+		t.Fatal(err)
+	}
+	next := scope
+	next.CallID = "next"
+	if _, err := store.SubmitSandboxToolCall(ctx, SandboxToolCallSubmission{Scope: next, Tool: "bash", Input: []byte(`{}`), QueueTimeout: time.Minute}); err != nil {
+		t.Fatal(err)
+	}
+	watch := SandboxCallAttempt{UUID: call.UUID, Attempt: 1}
+	stale := SandboxCallAttempt{UUID: call.UUID, Attempt: 2}
+	for _, watches := range [][]SandboxCallAttempt{nil, {stale}} {
+		if batch, err := store.PollSandboxToolCalls(ctx, scope, 0, watches); err != nil || len(batch.Stops) != 0 || len(batch.Calls) != 0 {
+			t.Fatalf("unexpected poll %+v %v", batch, err)
+		}
+	}
+	for _, limit := range []int{0, 1} {
+		batch, err := store.PollSandboxToolCalls(ctx, scope, limit, []SandboxCallAttempt{stale, watch})
+		if err != nil || len(batch.Calls) != limit || len(batch.Stops) != 1 || batch.Stops[0] != (SandboxCallStop{SandboxCallAttempt: watch, Reason: "user"}) {
+			t.Fatalf("poll %+v %v", batch, err)
+		}
+	}
+}
+
+func TestSandboxInterruptRunningPostgres(t *testing.T) {
+	ctx := t.Context()
+	_, store, scope, call := pendingSandboxCall(t)
+	code, found, err := store.GetScopedCodeSession(ctx, scope.OrganizationUUID, scope.WorkspaceUUID, scope.CodeSessionID)
+	if err != nil || !found {
+		t.Fatalf("code session found=%t err=%v", found, err)
+	}
+	if _, err := store.ClaimSandboxToolCalls(ctx, scope, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReportSandboxToolCall(ctx, SandboxToolCallReport{Scope: scope, CallUUID: call.UUID, Attempt: 1, Event: "started"}); err != nil {
+		t.Fatal(err)
+	}
+	mapper := NewSandboxToolCallMapper(store.mapperDB)
+	ref := HarnessTurnRef{OrganizationUUID: scope.OrganizationUUID, WorkspaceUUID: scope.WorkspaceUUID, SessionUUID: code.SessionUUID}
+	var interrupt harnessInterrupt
+	batch := []harnessToolRow{{UUID: scope.CallID, SandboxCallUUID: &call.UUID}}
+	if err := interrupt.stopHarnessSandboxBatch(ctx, mapper, ref, batch, sandboxInterruptCall{}); err != nil {
+		t.Fatal(err)
+	}
+	want := SandboxCancellation{CodeSessionUUID: code.UUID, SandboxUUID: scope.SandboxUUID, SandboxCallStop: SandboxCallStop{SandboxCallAttempt: SandboxCallAttempt{UUID: call.UUID, Attempt: 1}, Reason: "user"}}
+	if len(interrupt.cancellations) != 1 || interrupt.cancellations[0] != want {
+		t.Fatalf("linked cancellations %+v", interrupt.cancellations)
+	}
+	row, found, err := mapper.InterruptWorkerCall(ctx, scope, code.SessionUUID, 30)
+	if err != nil || !found {
+		t.Fatalf("worker interrupt found=%t err=%v", found, err)
+	}
+	var worker harnessInterrupt
+	worker.recordCancellation(row)
+	if len(worker.cancellations) != 1 || worker.cancellations[0] != want {
+		t.Fatalf("worker cancellations %+v", worker.cancellations)
+	}
+}

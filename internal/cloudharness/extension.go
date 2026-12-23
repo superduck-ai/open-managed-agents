@@ -205,11 +205,6 @@ type ExtensionBuilder struct {
 	postModels        []middlewareEntry[PostModelMiddleware]
 	modelErrors       []middlewareEntry[ModelErrorMiddleware]
 	turnStopping      []middlewareEntry[TurnStoppingHook]
-	toolPre           []middlewareEntry[PreToolMiddleware]
-	toolGuards        []namedToolGuard
-	toolAround        []middlewareEntry[ToolExecuteMiddleware]
-	toolPost          []middlewareEntry[PostToolMiddleware]
-	toolObservers     []namedToolObserver
 	errs              []error
 }
 
@@ -330,56 +325,10 @@ func (b *ExtensionBuilder) Tool(def ToolDefinition) *ExtensionBuilder {
 	return b
 }
 
-func (b *ExtensionBuilder) UseToolPre(name string, priority int, mw PreToolMiddleware) *ExtensionBuilder {
-	if name == "" || mw == nil {
-		b.errs = append(b.errs, fmt.Errorf("%w: tool pre-execute middleware %q requires a name and handler", ErrInvalidExtension, name))
-		return b
-	}
-	b.toolPre = append(b.toolPre, middlewareEntry[PreToolMiddleware]{name: name, priority: priority, seq: len(b.toolPre), fn: mw})
-	return b
-}
-
-func (b *ExtensionBuilder) UseToolGuard(name string, guard ToolGuard) *ExtensionBuilder {
-	if name == "" || guard == nil {
-		b.errs = append(b.errs, fmt.Errorf("%w: tool guard %q requires a name and handler", ErrInvalidExtension, name))
-		return b
-	}
-	b.toolGuards = append(b.toolGuards, namedToolGuard{name: name, guard: guard})
-	return b
-}
-
-func (b *ExtensionBuilder) UseToolExecute(name string, priority int, mw ToolExecuteMiddleware) *ExtensionBuilder {
-	if name == "" || mw == nil {
-		b.errs = append(b.errs, fmt.Errorf("%w: tool execute middleware %q requires a name and handler", ErrInvalidExtension, name))
-		return b
-	}
-	b.toolAround = append(b.toolAround, middlewareEntry[ToolExecuteMiddleware]{name: name, priority: priority, seq: len(b.toolAround), fn: mw})
-	return b
-}
-
-func (b *ExtensionBuilder) UseToolPost(name string, priority int, mw PostToolMiddleware) *ExtensionBuilder {
-	if name == "" || mw == nil {
-		b.errs = append(b.errs, fmt.Errorf("%w: tool post-execute middleware %q requires a name and handler", ErrInvalidExtension, name))
-		return b
-	}
-	b.toolPost = append(b.toolPost, middlewareEntry[PostToolMiddleware]{name: name, priority: priority, seq: len(b.toolPost), fn: mw})
-	return b
-}
-
-func (b *ExtensionBuilder) OnToolResult(name string, observer ToolResultObserver) *ExtensionBuilder {
-	if name == "" || observer == nil {
-		b.errs = append(b.errs, fmt.Errorf("%w: tool result observer %q requires a name and handler", ErrInvalidExtension, name))
-		return b
-	}
-	b.toolObservers = append(b.toolObservers, namedToolObserver{name: name, observer: observer})
-	return b
-}
-
 type StepPipeline struct {
 	extensions        []string
 	prompt            *PromptAssembler
 	tools             *ToolRegistry
-	toolPipeline      *ToolPipeline
 	preSteps          []middlewareEntry[PreStepMiddleware]
 	retryContexts     []middlewareEntry[RetryContextMiddleware]
 	historyProjectors []middlewareEntry[HistoryProjector]
@@ -393,16 +342,9 @@ func (b *ExtensionBuilder) Build() (*StepPipeline, error) {
 		return nil, errors.Join(b.errs...)
 	}
 	return &StepPipeline{
-		extensions: slices.Clone(b.extensions),
-		prompt:     b.prompt.Clone(),
-		tools:      b.tools.Derive(),
-		toolPipeline: &ToolPipeline{
-			pre:       sortMiddlewareEntries(b.toolPre),
-			guards:    slices.Clone(b.toolGuards),
-			around:    sortMiddlewareEntries(b.toolAround),
-			post:      sortMiddlewareEntries(b.toolPost),
-			observers: slices.Clone(b.toolObservers),
-		},
+		extensions:        slices.Clone(b.extensions),
+		prompt:            b.prompt.Clone(),
+		tools:             b.tools.Derive(),
 		preSteps:          sortMiddlewareEntries(b.preSteps),
 		retryContexts:     sortMiddlewareEntries(b.retryContexts),
 		historyProjectors: sortMiddlewareEntries(b.historyProjectors),
@@ -417,13 +359,6 @@ func (p *StepPipeline) Tools() *ToolRegistry {
 		return NewToolRegistry()
 	}
 	return p.tools.Derive()
-}
-
-func (p *StepPipeline) ToolPipeline() *ToolPipeline {
-	if p == nil || p.toolPipeline == nil {
-		return &ToolPipeline{}
-	}
-	return p.toolPipeline
 }
 
 func (p *StepPipeline) ExtensionNames() []string {

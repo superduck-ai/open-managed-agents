@@ -26,7 +26,7 @@
         size_bytes, raw_bytes, sha256, state, owner_token, owner_expires_at
     </sql>
     <sql id="executionIdle">
-        (st.execution IS NULL OR st.execution-&gt;&gt;'state' IN ('completed', 'failed', 'interrupted'))
+        (st.execution_state IS NULL OR st.execution_state IN ('completed', 'failed', 'interrupted'))
     </sql>
     <sql id="notDiscardedTurn">
         (h.turn_uuid IS NULL OR NOT EXISTS (
@@ -42,11 +42,11 @@
         SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY
     </update>
 
-    <select id="ListSealCandidates" resultType="harnessTranscriptThreadRow">
-        SELECT <include refid="threadColumns"/>
+    <select id="ListSealCandidates" resultType="harnessPendingThreadRow">
+        SELECT h.session_uuid, h.thread_uuid
         FROM harness_thread_hierarchy h
         JOIN sessions s ON s.uuid = h.session_uuid
-        WHERE h.tail_seq &gt; h.sealed_through_seq
+        WHERE (h.tail_seq &gt; h.sealed_through_seq) IS TRUE
           AND s.deleted_at IS NULL
           AND (h.tail_seq - h.sealed_through_seq &gt;= #{minEntries} OR <include refid="idleSince"/> &lt; #{idleBefore})
           <if test="afterThreadUUID != nil">AND h.thread_uuid &gt; #{afterThreadUUID}</if>
@@ -249,7 +249,7 @@
         LEFT JOIN harness_thread_state st
           ON st.session_uuid = h.session_uuid AND st.thread_uuid = h.thread_uuid
         WHERE s.deleted_at IS NULL
-          AND h.pruned_through_seq &lt; LEAST(h.sealed_through_seq, h.compacted_through_seq)
+          AND (h.pruned_through_seq &lt; LEAST(h.sealed_through_seq, h.compacted_through_seq)) IS TRUE
           AND <include refid="executionIdle"/>
           AND EXISTS (
               SELECT 1 FROM harness_conversation_history e
@@ -317,7 +317,7 @@
     </delete>
 
     <select id="LockThreadExecutionIdle" result="optional" resultType="harnessIdleRow">
-        SELECT (execution IS NULL OR execution-&gt;&gt;'state' IN ('completed', 'failed', 'interrupted')) AS idle
+        SELECT (execution_state IS NULL OR execution_state IN ('completed', 'failed', 'interrupted')) AS idle
         FROM harness_thread_state
         WHERE session_uuid = #{sessionUUID}
           AND thread_uuid = #{threadUUID}

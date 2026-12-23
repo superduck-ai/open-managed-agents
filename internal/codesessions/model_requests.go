@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
@@ -84,10 +83,13 @@ type ModelRequestResult struct {
 	harnessHitMaxTokens        bool
 	harnessPreCompactionTokens int64
 	harnessCompactionSummary   string
+	harnessCompactedThroughSeq int64
 	harnessTokenAnchor         *db.HarnessTokenAnchor
 	harnessDeferredRetry       *db.HarnessLLMRetryState
 	harnessTerminalError       bool
 	harnessPublicErrorType     string
+	harnessUserText            string
+	harnessUserInputResolved   bool
 }
 
 type ModelRequestToolUse struct {
@@ -188,8 +190,10 @@ func (s *Service) beginHarnessModelTurn(ctx context.Context, claim db.HarnessTur
 	if err != nil {
 		return nil, err
 	}
-	if err := s.validateModelRequestBudget(ctx, codeSession, calculator, model); err != nil {
-		return nil, err
+	if inStepCompaction || !calculator.HasModel(model) {
+		if err := s.validateHarnessModelRequestBudget(ctx, claim, codeSession, calculator, model, inStepCompaction); err != nil {
+			return nil, err
+		}
 	}
 	request := &ModelRequest{
 		calculator:              calculator,
@@ -209,11 +213,32 @@ func (s *Service) beginHarnessModelTurn(ctx context.Context, claim db.HarnessTur
 		request.toolThreadID = threadID
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	err = s.publishModelRequestEvent(ctx, request, modelRequestEvent{ID: request.StartID, Type: "span.model_request_start", PriceSnapshot: request.frozenPrice, CreatedAt: now, ProcessedAt: now}, nil, nil)
-	if err != nil {
+	event := modelRequestEvent{ID: request.StartID, Type: "span.model_request_start", PriceSnapshot: request.frozenPrice, CreatedAt: now, ProcessedAt: now}
+	if err := s.publishHarnessStart(ctx, request, event); err != nil {
 		return nil, err
 	}
 	return request, nil
+}
+
+func (s *Service) publishHarnessStart(ctx context.Context, request *ModelRequest, event modelRequestEvent) error {
+	lease := request.harnessLease
+	arm := lease.LedgerArm
+	lease.LedgerArm = nil
+	if arm == nil || request.harnessInStepCompaction {
+		return s.publishModelRequestEvent(ctx, request, event, nil, nil)
+	}
+	attempt := *arm
+	attempt.StartID, attempt.Price = request.StartID, request.frozenPrice
+	lease.LedgerArm = &attempt
+	err := s.publishModelRequestEvent(ctx, request, event, nil, nil)
+	lease.LedgerArm = nil
+	if errors.Is(err, db.ErrHarnessLedgerArm) && ctx.Err() == nil {
+		return s.publishModelRequestEvent(ctx, request, event, nil, nil)
+	}
+	if err == nil {
+		request.LedgerAttemptUUID = attempt.UUID
+	}
+	return err
 }
 
 func (s *Service) PublishHarnessCompactedEvent(ctx context.Context, claim db.HarnessTurnClaim, compactionID string, preCompactionTokens int64, summary *db.HarnessStepSummary) error {
@@ -231,24 +256,22 @@ func (s *Service) PublishHarnessCompactedEvent(ctx context.Context, claim db.Har
 	if !ok {
 		return db.ErrInvalidState
 	}
+	if compactionID == "" || (summary != nil && (summary.CompactionID != compactionID || string(summary.ThreadID) != lease.Ref.EffectiveThreadUUID() || summary.UpToSeq <= 0 || summary.Summary == "")) {
+		return db.ErrInvalidState
+	}
 	threadID, _, err := s.resolveClaimedHarnessThread(ctx, claim)
 	if err != nil {
 		return err
 	}
-	eventID := maevents.StableAssistantEventID(codeSession.ExternalID, compactionID, 0, "agent.thread_context_compacted")
-	now := time.Now().UTC().Truncate(time.Microsecond)
+	eventID := maevents.StableAssistantEventID(codeSession.ExternalID, compactionID, 0, maevents.ThreadContextCompacted)
 	payload, err := jsonv2.Marshal(struct {
-		ID                  string    `json:"id"`
-		Type                string    `json:"type"`
-		OwnerThreadID       string    `json:"_owner_session_thread_id"`
-		PreCompactionTokens int64     `json:"pre_compaction_tokens,omitempty"`
-		ProcessedAt         time.Time `json:"processed_at"`
+		maevents.CompactionNotice
+		OwnerThreadID string    `json:"_owner_session_thread_id"`
+		ProcessedAt   time.Time `json:"processed_at"`
 	}{
-		ID:                  eventID,
-		Type:                "agent.thread_context_compacted",
-		OwnerThreadID:       threadID,
-		PreCompactionTokens: preCompactionTokens,
-		ProcessedAt:         now,
+		CompactionNotice: maevents.NewCompactionNotice(eventID, preCompactionTokens),
+		OwnerThreadID:    threadID,
+		ProcessedAt:      time.Now().UTC().Truncate(time.Microsecond),
 	})
 	if err != nil {
 		return err
@@ -396,15 +419,16 @@ func (s *Service) RejectHarnessStep(ctx context.Context, claim db.HarnessTurnCla
 }
 
 func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, result ModelRequestResult) error {
+	var rejection error
 	var completion *harness.Transition
 	var commit *db.HarnessModelCompletion
 	if request.harnessLease != nil && !request.harnessInStepCompaction {
 		if request.harnessCompaction {
 			if result.ErrorType == "" {
-				if result.harnessNext != HarnessModelCompacted || result.harnessCompactionSummary == "" {
-					return fmt.Errorf("%w: compaction action requires a summary", ErrProtocol)
+				if result.harnessNext != HarnessModelCompacted || result.harnessCompactionSummary == "" || result.harnessCompactedThroughSeq <= 0 {
+					return fmt.Errorf("%w: compaction requires a summary and history boundary", ErrProtocol)
 				}
-				commit = &db.HarnessModelCompletion{CompactionSummary: result.harnessCompactionSummary}
+				commit = &db.HarnessModelCompletion{CompactionSummary: result.harnessCompactionSummary, CompactedThroughSeq: result.harnessCompactedThroughSeq}
 			}
 		} else {
 			if err := validateHarnessRequestHeader(result.harnessRequestHeader); err != nil {
@@ -419,14 +443,12 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 			if err := s.validateHarnessModelTools(ctx, request, &result); err != nil {
 				return err
 			}
-			result = harnessTextResult(request, result)
-			if result.ErrorType == "" {
-				transition, err := harnessModelTransition(request, result)
-				if err != nil {
-					return err
-				}
-				completion = &transition
+			request.harnessPreview.finished = true
+			step, err := deriveHarnessStep(request, result)
+			if err != nil {
+				return err
 			}
+			result, completion, rejection = step.result, step.transition, step.rejection
 		}
 	}
 	if request.SuppressPublicOutput {
@@ -458,6 +480,8 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 		commit = &db.HarnessModelCompletion{
 			Message:             assistant,
 			Pending:             completion.Pending,
+			UserText:            result.harnessUserText,
+			UserInputResolved:   result.harnessUserInputResolved,
 			RequestHeader:       result.harnessRequestHeader,
 			InjectedMessages:    result.harnessInjectedMessages,
 			ContinueMessages:    result.harnessContinueMessages,
@@ -491,7 +515,10 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 		}
 	}
 	payloads = append(payloads, tools...)
-	return s.publishModelRequestEvent(ctx, request, event, payloads, commit)
+	if err := s.publishModelRequestEvent(ctx, request, event, payloads, commit); err != nil {
+		return err
+	}
+	return rejection
 }
 
 func (s *Service) validateHarnessModelTools(ctx context.Context, request *ModelRequest, result *ModelRequestResult) error {
@@ -848,27 +875,31 @@ func harnessAssistantMessage(result ModelRequestResult) harness.AssistantMessage
 	if len(result.harnessAssistantBlocks) > 0 {
 		return harness.NewAssistantMessage(result.harnessAssistantBlocks)
 	}
-	completion := harness.AssistantMessage{Reasoning: slices.Clone(result.harnessReasoning)}
 	separator := "\n"
 	if len(result.ToolUses) > 0 {
-		completion.Calls = make([]harness.ToolCall, 0, len(result.ToolUses))
-		for _, call := range result.ToolUses {
-			completion.Calls = append(completion.Calls, harness.ToolCall{
-				ID: harness.ToolCallID(call.ID), Name: call.Name, Arguments: string(call.Input),
-			})
-		}
 		separator = ""
 	}
-	var text []string
-	for _, message := range result.Messages {
-		for _, block := range message.Content {
-			if block.Text != nil {
-				text = append(text, *block.Text)
-			}
-		}
+	text := harnessReplyText(result.Messages, separator)
+	total := len(result.harnessReasoning) + len(result.ToolUses)
+	if text != "" {
+		total++
 	}
-	completion.Text = strings.Join(text, separator)
-	return completion
+	if total == 0 {
+		return harness.AssistantMessage{}
+	}
+	blocks := make([]harness.AssistantBlock, 0, total)
+	for _, block := range result.harnessReasoning {
+		blocks = append(blocks, harness.ReasoningAssistantBlock(block))
+	}
+	if text != "" {
+		blocks = append(blocks, harness.TextAssistantBlock(text))
+	}
+	for _, call := range result.ToolUses {
+		blocks = append(blocks, harness.ToolCallAssistantBlock(harness.ToolCall{
+			ID: harness.ToolCallID(call.ID), Name: call.Name, Arguments: string(call.Input),
+		}))
+	}
+	return harness.NewAssistantMessage(blocks)
 }
 
 func HarnessModelWork(subagent bool) harness.ModelWork {
@@ -911,6 +942,16 @@ func harnessModelTransition(request *ModelRequest, result ModelRequestResult) (h
 	return harness.Transition{}, fmt.Errorf("%w: model action does not match the completion", ErrProtocol)
 }
 
+func (s *Service) validateHarnessModelRequestBudget(ctx context.Context, claim db.HarnessTurnClaim, code db.CodeSession, calculator *billing.Calculator, model string, inStepCompaction bool) error {
+	if !inStepCompaction &&
+		claim.Session.UUID != "" &&
+		claim.Session.UUID == code.SessionUUID &&
+		claim.Session.WorkspaceUUID == code.WorkspaceUUID {
+		return checkSessionModelBudget(claim.Session, calculator, model)
+	}
+	return s.validateModelRequestBudget(ctx, code, calculator, model)
+}
+
 func (s *Service) validateModelRequestBudget(ctx context.Context, code db.CodeSession, calculator *billing.Calculator, model string) error {
 	session, found, err := s.db.GetSession(ctx, code.WorkspaceUUID, code.SessionExternalID)
 	if err != nil {
@@ -919,6 +960,10 @@ func (s *Service) validateModelRequestBudget(ctx context.Context, code db.CodeSe
 	if !found {
 		return db.ErrNotFound
 	}
+	return checkSessionModelBudget(session, calculator, model)
+}
+
+func checkSessionModelBudget(session db.Session, calculator *billing.Calculator, model string) error {
 	if session.BudgetReachedAt != nil {
 		return db.ErrSessionBudgetReached
 	}

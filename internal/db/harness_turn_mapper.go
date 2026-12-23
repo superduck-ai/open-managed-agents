@@ -41,8 +41,20 @@ type harnessSessionTurnRow struct {
 	PublishedAt        *time.Time `db:"published_at"`
 }
 
+type harnessTurnBatchParams struct {
+	SessionUUIDs []string
+	ThreadUUIDs  []string
+	TurnUUIDs    []string
+}
+
+type harnessTurnInsertResult struct {
+	Dispatchable bool `db:"dispatchable"`
+	HasPriorTurn bool `db:"has_prior_turn"`
+}
+
 type HarnessTurnMapper interface {
 	Insert(ctx context.Context, params harnessTurnInsertParams) error
+	InsertChecked(ctx context.Context, params harnessTurnInsertParams, limit int) (harnessTurnInsertResult, bool, error)
 	CountQueuedForSession(ctx context.Context, sessionUUID string, limit int) (int, error)
 	Find(ctx context.Context, ref HarnessTurnRef) (harnessSessionTurnRow, bool, error)
 	FindFirstPending(ctx context.Context, ref HarnessTurnRef) (string, bool, error)
@@ -51,7 +63,8 @@ type HarnessTurnMapper interface {
 	ListDispatchableForSession(ctx context.Context, ref HarnessTurnRef) ([]harnessSessionTurnRow, error)
 	ListQueuedChildren(ctx context.Context, sessionUUID string) ([]harnessSessionTurnRow, error)
 	MarkPublished(ctx context.Context, ref HarnessTurnRef) error
-	UpdateInputMessage(ctx context.Context, ref HarnessTurnRef, inputMessage string) error
+	MarkPublishedBatch(ctx context.Context, params harnessTurnBatchParams) error
+	UpdateInputMessage(ctx context.Context, ref HarnessTurnRef, inputMessage, state string) (int64, error)
 	SetQueuedState(ctx context.Context, ref HarnessTurnRef, state string) (int64, error)
 	Delete(ctx context.Context, ref HarnessTurnRef) error
 	DeleteQueued(ctx context.Context, ref HarnessTurnRef) (int64, error)

@@ -10,10 +10,12 @@ import (
 
 func closedToolStepHistory() []harness.Message {
 	return []harness.Message{
-		harness.UserMessage{Text: "go"},
-		harness.AssistantMessage{
-			Calls: []harness.ToolCall{{ID: "c1", Name: "bash", Arguments: "{}"}},
-		},
+		harness.UserMessage{Text: "go"}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "bash",
+				Arguments: "{}"},
+			)}),
+
 		harness.ToolResult{CallID: "c1", Text: "done"},
 	}
 }
@@ -69,22 +71,24 @@ func TestToolPairingClassifiesClosedOpenAndMultiCallSteps(t *testing.T) {
 		}
 	}
 
-	open := []harness.Message{
-		harness.AssistantMessage{
-			Calls: []harness.ToolCall{{ID: "open", Name: "bash", Arguments: "{}"}},
-		},
+	open := []harness.Message{harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ToolCallAssistantBlock(harness.ToolCall{ID: "open", Name: "bash",
+			Arguments: "{}",
+		})}),
 	}
 	if balanced, err := compaction.ToolPairingBalancedAfter(open, 0); err != nil || balanced {
 		t.Fatalf("open single call after = (%t, %v), want (false, nil)", balanced, err)
 	}
 
-	multi := []harness.Message{
-		harness.AssistantMessage{
-			Calls: []harness.ToolCall{
-				{ID: "c1", Name: "one", Arguments: "{}"},
-				{ID: "c2", Name: "two", Arguments: "{}"},
-			},
-		},
+	multi := []harness.Message{harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "one",
+			Arguments: "{}"}),
+		harness.ToolCallAssistantBlock(harness.ToolCall{ID: "c2", Name: "two",
+			Arguments: "{}",
+		})}),
+
 		harness.ToolResult{CallID: "c1"},
 		harness.ToolResult{CallID: "c2"},
 	}
@@ -95,8 +99,12 @@ func TestToolPairingClassifiesClosedOpenAndMultiCallSteps(t *testing.T) {
 		t.Fatalf("multi-call after second result = (%t, %v), want (true, nil)", balanced, err)
 	}
 
-	midStep := []harness.Message{
-		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c1", Name: "bash", Arguments: "{}"}}},
+	midStep := []harness.Message{harness.NewAssistantMessage([]harness.
+		AssistantBlock{harness.
+		ToolCallAssistantBlock(harness.ToolCall{ID: "c1", Name: "bash",
+			Arguments: "{}"},
+		)}),
+
 		harness.UserMessage{Text: "background update"},
 		harness.ToolResult{CallID: "c1"},
 	}
@@ -130,8 +138,12 @@ func TestToolPairingCacheRefreshesOnAppendReplaceAndShrink(t *testing.T) {
 	}
 
 	history = append(history,
-		harness.UserMessage{Text: "tail"},
-		harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "c2", Name: "two", Arguments: "{}"}}},
+		harness.UserMessage{Text: "tail"}, harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "c2", Name: "two",
+				Arguments: "{}"}),
+		}),
+
 		harness.ToolResult{CallID: "c2"},
 	)
 	if balanced, err := cache.BalancedAfter(0, history, 5); err != nil || !balanced {

@@ -2,7 +2,6 @@ package codesessions
 
 import (
 	"context"
-	"github.com/nats-io/nats.go"
 	"github.com/superduck-ai/open-managed-agents/internal/agentspans"
 	"github.com/superduck-ai/open-managed-agents/internal/brainattachments"
 	"log/slog"
@@ -28,7 +27,6 @@ type Handler struct {
 	oauthCredentials          OAuthCredentialWaiter
 	prepareEnvOAuth           func(context.Context, db.VaultCredential) error
 	resolveEnvOAuthCredential func(context.Context, db.VaultCredential) (vaults.EnvOAuthProviderSnapshot, error)
-	toolCallNotifications     *nats.Conn
 	cfg                       config.Config
 	db                        *db.DB
 	service                   *Service
@@ -57,6 +55,7 @@ type Handler struct {
 	webTools                  *webtools.Client
 	imageAttachments          *brainattachments.Handler
 	mcpDiscoverySlots         chan struct{}
+	sandboxToolHeartbeats     SandboxToolHeartbeatCache
 }
 
 // TunnelInvoker is implemented by the Tunnel DataPlane. Named Runtime Gateway
@@ -174,6 +173,27 @@ func (h *Handler) WithAgentSpans(sink *agentspans.Sink) *Handler {
 		h.agentSpans = sink
 	}
 	return h
+}
+
+func (h *Handler) WithSandboxToolHeartbeatCache(cache SandboxToolHeartbeatCache) *Handler {
+	if h != nil {
+		h.sandboxToolHeartbeats = cache
+	}
+	return h
+}
+
+func (h *Handler) getScopedCodeSessionByUUID(ctx context.Context, orgUUID, workspaceUUID, codeSessionUUID string) (db.CodeSession, bool, error) {
+	if h != nil && h.service != nil {
+		return h.service.getScopedCodeSessionByUUID(ctx, orgUUID, workspaceUUID, codeSessionUUID)
+	}
+	return h.db.GetScopedCodeSessionByUUID(ctx, orgUUID, workspaceUUID, codeSessionUUID)
+}
+
+func (h *Handler) getSessionByUUIDCached(ctx context.Context, workspaceUUID, sessionUUID string) (db.Session, bool, error) {
+	if h != nil && h.service != nil {
+		return h.service.getSessionByUUIDCached(ctx, workspaceUUID, sessionUUID)
+	}
+	return h.db.GetSessionByUUID(ctx, workspaceUUID, sessionUUID)
 }
 
 func (h *Handler) agentSpanSink() *agentspans.Sink {

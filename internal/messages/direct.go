@@ -35,7 +35,7 @@ type DirectScope struct {
 	PublicSessionExternalID string
 	CodeSessionExternalID   string
 	SelectedModel           *llmproviders.CatalogModel
-	OnStart                 func(ctx context.Context, qualifiedModelID string) (*codesessions.ModelRequest, error)
+	OnStart                 func(ctx context.Context, qualifiedModelID string, attempt *db.HarnessLLMAttempt) (*codesessions.ModelRequest, error)
 }
 
 type DirectExecutor struct {
@@ -179,7 +179,8 @@ func (t *directRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		telemetryCall.end()
 		return nil, err
 	}
-	modelReq, err := t.beginTurn(ctx, upstream.QualifiedModelID)
+	attempt := t.newTokenAttempt(upstream.QualifiedModelID)
+	modelReq, err := t.beginTurn(ctx, upstream.QualifiedModelID, attempt)
 	if err != nil {
 		if errors.Is(err, db.ErrSessionBudgetReached) {
 			telemetryCall.failBeforeProxy("budget_reached")
@@ -189,7 +190,7 @@ func (t *directRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 		telemetryCall.end()
 		return nil, err
 	}
-	return t.sendUpstream(ctx, upstreamReq, backend, upstream.QualifiedModelID, modelReq, telemetryCall)
+	return t.sendUpstream(ctx, upstreamReq, backend, attempt, modelReq, telemetryCall)
 }
 
 func directBackendAndPath(requestPath string) (string, string) {
@@ -272,11 +273,11 @@ func buildDirectUpstreamRequest(ctx context.Context, headers http.Header, backen
 	return upstreamReq, nil
 }
 
-func (t *directRoundTripper) beginTurn(ctx context.Context, qualifiedModelID string) (*codesessions.ModelRequest, error) {
+func (t *directRoundTripper) beginTurn(ctx context.Context, qualifiedModelID string, attempt *db.HarnessLLMAttempt) (*codesessions.ModelRequest, error) {
 	var modelReq *codesessions.ModelRequest
 	if t.scope.OnStart != nil {
 		var err error
-		modelReq, err = t.scope.OnStart(ctx, qualifiedModelID)
+		modelReq, err = t.scope.OnStart(ctx, qualifiedModelID, attempt)
 		if err != nil {
 			return nil, err
 		}
@@ -292,7 +293,7 @@ func (t *directRoundTripper) beginTurn(ctx context.Context, qualifiedModelID str
 	return modelReq, nil
 }
 
-func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http.Request, backend, model string, modelReq *codesessions.ModelRequest, telemetryCall *modelCall) (*http.Response, error) {
+func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http.Request, backend string, attempt *db.HarnessLLMAttempt, modelReq *codesessions.ModelRequest, telemetryCall *modelCall) (*http.Response, error) {
 	observation := &responseObservation{
 		startedAt: time.Now().UTC().Truncate(time.Microsecond),
 		request:   modelReq,
@@ -305,7 +306,7 @@ func (t *directRoundTripper) sendUpstream(ctx context.Context, upstreamReq *http
 	t.state.observation = observation
 	t.state.mu.Unlock()
 
-	settle := t.armTokenAttempt(ctx, observation, model)
+	settle := t.armTokenAttempt(ctx, observation, attempt)
 	endCall := sync.OnceFunc(func() {
 		telemetryCall.end()
 		if settle != nil {

@@ -8,7 +8,7 @@ import (
 
 func TestModelTransitionRejectsDuplicateToolCalls(t *testing.T) {
 	call := ToolCall{ID: "dup", Name: "read", Arguments: "{}"}
-	if _, err := ComputeModelTransition(ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{call, call}}}); !errors.Is(err, ErrUnexpectedInput) {
+	if _, err := ComputeModelTransition(ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(call), ToolCallAssistantBlock(call)})}); !errors.Is(err, ErrUnexpectedInput) {
 		t.Fatalf("duplicate calls error = %v, want ErrUnexpectedInput", err)
 	}
 }
@@ -16,7 +16,8 @@ func TestModelTransitionRejectsDuplicateToolCalls(t *testing.T) {
 func TestModelTransitionCanBeReplayed(t *testing.T) {
 	work := ModelWork{}
 	call := ToolCall{ID: "current", Name: "add", Arguments: "{}"}
-	message := AssistantMessage{Calls: []ToolCall{call}}
+	message := NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(call)})
+
 	first, err := ComputeModelTransition(work, ModelCompleted{Message: message})
 	if err != nil {
 		t.Fatal(err)
@@ -42,16 +43,16 @@ func TestModelTransitionAfterCompletion(t *testing.T) {
 		wantMessages []Message
 		pending      Work
 	}{
-		{"text completes the turn", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: AssistantMessage{Text: "done"}, FinishReason: FinishReasonStop}, []Message{AssistantMessage{Text: "done"}}, nil},
+		{"text completes the turn", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: TextAssistantMessage("done"), FinishReason: FinishReasonStop}, []Message{TextAssistantMessage("done")}, nil},
 		{"empty stop completes without appending assistant message", ModelWork{AutoExecuteTools: true}, ModelCompleted{FinishReason: FinishReasonStop}, nil, nil},
-		{"reasoning only stop completes with reasoning message", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: AssistantMessage{Reasoning: []ReasoningBlock{{Text: "quiet thought"}}}, FinishReason: FinishReasonStop}, []Message{AssistantMessage{Reasoning: []ReasoningBlock{{Text: "quiet thought"}}}}, nil},
-		{"tool runs automatically", ModelWork{AutoExecuteTools: true, UserChoiceTool: choice.Name}, ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{tool}}, FinishReason: FinishReasonToolCalls}, []Message{AssistantMessage{Calls: []ToolCall{tool}}}, ToolWork{Calls: []ToolCall{tool}}},
-		{"multiple tools run automatically", ModelWork{AutoExecuteTools: true, UserChoiceTool: choice.Name}, ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{tool, second}}, FinishReason: FinishReasonToolCalls}, []Message{AssistantMessage{Calls: []ToolCall{tool, second}}}, ToolWork{Calls: []ToolCall{tool, second}}},
-		{"choice waits for an answer", ModelWork{AutoExecuteTools: true, UserChoiceTool: choice.Name}, ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{choice}}, FinishReason: FinishReasonToolCalls}, []Message{AssistantMessage{Calls: []ToolCall{choice}}}, UserChoiceWork{Calls: []ToolCall{choice}}},
-		{"mixed choice and tool waits for an answer", ModelWork{AutoExecuteTools: true, UserChoiceTool: choice.Name}, ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{tool, choice}}, FinishReason: FinishReasonToolCalls}, []Message{AssistantMessage{Calls: []ToolCall{tool, choice}}}, UserChoiceWork{Calls: []ToolCall{tool, choice}}},
-		{"choice routing must be enabled", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: AssistantMessage{Calls: []ToolCall{choice}}, FinishReason: FinishReasonToolCalls}, []Message{AssistantMessage{Calls: []ToolCall{choice}}}, ToolWork{Calls: []ToolCall{choice}}},
-		{"max tokens completes without dispatching calls", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: AssistantMessage{Text: "partial", Reasoning: []ReasoningBlock{{Text: "thought"}}, Calls: []ToolCall{tool}}, FinishReason: FinishReasonMaxTokens}, []Message{AssistantMessage{Text: "partial", Reasoning: []ReasoningBlock{{Text: "thought"}}}}, nil},
-		{"max tokens thinking only completes without text", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: AssistantMessage{Reasoning: []ReasoningBlock{{Text: "deep thought"}}}, FinishReason: FinishReasonMaxTokens}, []Message{AssistantMessage{Reasoning: []ReasoningBlock{{Text: "deep thought"}}}}, nil},
+		{"reasoning only stop completes with reasoning message", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ReasoningAssistantBlock(ReasoningBlock{Text: "quiet thought"})}), FinishReason: FinishReasonStop}, []Message{NewAssistantMessage([]AssistantBlock{ReasoningAssistantBlock(ReasoningBlock{Text: "quiet thought"})})}, nil},
+		{"tool runs automatically", ModelWork{AutoExecuteTools: true, UserChoiceTool: choice.Name}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(tool)}), FinishReason: FinishReasonToolCalls}, []Message{NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(tool)})}, ToolWork{Calls: []ToolCall{tool}}},
+		{"multiple tools run automatically", ModelWork{AutoExecuteTools: true, UserChoiceTool: choice.Name}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(tool), ToolCallAssistantBlock(second)}), FinishReason: FinishReasonToolCalls}, []Message{NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(tool), ToolCallAssistantBlock(second)})}, ToolWork{Calls: []ToolCall{tool, second}}},
+		{"choice waits for an answer", ModelWork{AutoExecuteTools: true, UserChoiceTool: choice.Name}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(choice)}), FinishReason: FinishReasonToolCalls}, []Message{NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(choice)})}, UserChoiceWork{Calls: []ToolCall{choice}}},
+		{"mixed choice and tool waits for an answer", ModelWork{AutoExecuteTools: true, UserChoiceTool: choice.Name}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(tool), ToolCallAssistantBlock(choice)}), FinishReason: FinishReasonToolCalls}, []Message{NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(tool), ToolCallAssistantBlock(choice)})}, UserChoiceWork{Calls: []ToolCall{tool, choice}}},
+		{"choice routing must be enabled", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(choice)}), FinishReason: FinishReasonToolCalls}, []Message{NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(choice)})}, ToolWork{Calls: []ToolCall{choice}}},
+		{"max tokens completes without dispatching calls", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ReasoningAssistantBlock(ReasoningBlock{Text: "thought"}), TextAssistantBlock("partial"), ToolCallAssistantBlock(tool)}), FinishReason: FinishReasonMaxTokens}, []Message{NewAssistantMessage([]AssistantBlock{ReasoningAssistantBlock(ReasoningBlock{Text: "thought"}), TextAssistantBlock("partial")})}, nil},
+		{"max tokens thinking only completes without text", ModelWork{AutoExecuteTools: true}, ModelCompleted{Message: NewAssistantMessage([]AssistantBlock{ReasoningAssistantBlock(ReasoningBlock{Text: "deep thought"})}), FinishReason: FinishReasonMaxTokens}, []Message{NewAssistantMessage([]AssistantBlock{ReasoningAssistantBlock(ReasoningBlock{Text: "deep thought"})})}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := ComputeModelTransition(tt.work, tt.completed)
@@ -66,7 +67,8 @@ func TestModelTransitionAfterCompletion(t *testing.T) {
 func TestModelTransitionMaxTokensToolOnlyDropsCallsWithoutEmptyMessage(t *testing.T) {
 	tool := ToolCall{ID: "call", Name: "read", Arguments: "{}"}
 	got, err := ComputeModelTransition(ModelWork{AutoExecuteTools: true}, ModelCompleted{
-		Message:      AssistantMessage{Calls: []ToolCall{tool}},
+		Message: NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(tool)}),
+
 		FinishReason: FinishReasonMaxTokens,
 	})
 	if err != nil || got.Pending != nil || len(got.Messages) != 0 {

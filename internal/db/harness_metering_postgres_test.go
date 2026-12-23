@@ -143,7 +143,7 @@ func (r *meteringReplay) apply(cmd harnesstrace.Command) error {
 		return r.start(r.next)
 	case "finish":
 		event := r.event("span.model_request_end", meteringPayload(-1, false))
-		_, err := r.store.RecordHarnessModelEvents(ctx, r.next.Lease, r.next.CodeSession, HarnessModelEnd, []SessionEvent{event}, &HarnessModelCompletion{UserText: "read", Message: harness.AssistantMessage{Text: "done"}})
+		_, err := r.store.RecordHarnessModelEvents(ctx, r.next.Lease, r.next.CodeSession, HarnessModelEnd, []SessionEvent{event}, &HarnessModelCompletion{UserText: "read", Message: harness.TextAssistantMessage("done")})
 		return err
 	default:
 		return fmt.Errorf("unknown metering op %s", cmd.Op)

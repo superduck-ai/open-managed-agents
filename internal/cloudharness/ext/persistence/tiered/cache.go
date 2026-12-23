@@ -117,7 +117,11 @@ func (e *cachedEntry) rebuildSurface(codec persistence.MessageCodec) error {
 	if codec != nil {
 		formatSummary = codec.SummaryMessage
 	}
-	surface, err := harness.FoldSurfaceWithSummaryFormatter(rawEntries, formatSummary)
+	wm := harness.HistoryWatermark{Exists: true, TailSeq: e.TailSeq, CheckpointSeq: e.CheckpointSeq, CompactedThroughSeq: e.CompactedThroughSeq}
+	surface, err := wm.RestoreSurface(rawEntries, formatSummary)
+	if err == harness.ErrInvalidHistoryOrder {
+		return persistence.ErrIncompleteHistory
+	}
 	if err != nil {
 		return err
 	}

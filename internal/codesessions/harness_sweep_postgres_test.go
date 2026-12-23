@@ -90,9 +90,14 @@ func seedSweep(t *testing.T, raw *sql.DB, n int) {
 	_, err := raw.ExecContext(t.Context(), `WITH seeded AS (
  INSERT INTO sessions (external_id,organization_uuid,workspace_uuid,created_by_api_key_uuid,environment_uuid,environment_external_id,agent_uuid,agent_external_id,agent_version,agent_snapshot,status,execution_runtime)
  SELECT 'sesn_sweep_'||gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),'env_sweep',gen_random_uuid(),'agent_sweep',1,'{}','running','cloud_harness' FROM generate_series(1,$1::int) i
- RETURNING uuid)
- INSERT INTO harness_thread_state (session_uuid,thread_uuid,execution_input_uuid,worker_epoch,lease_expires_at,execution)
- SELECT uuid,uuid,gen_random_uuid(),1,now()-interval '1 minute','{"state":"running","worker_epoch":1,"attempts":1,"task_kind":""}' FROM seeded`, n)
+ RETURNING uuid
+ ), states AS (
+ INSERT INTO harness_thread_state (session_uuid,thread_uuid,execution_input_uuid,worker_epoch,execution_state,attempts,task_kind)
+ SELECT uuid,uuid,gen_random_uuid(),1,'running',1,'' FROM seeded
+ RETURNING session_uuid,thread_uuid,execution_input_uuid,worker_epoch
+ )
+ INSERT INTO harness_thread_leases (session_uuid,thread_uuid,turn_uuid,worker_epoch,expires_at)
+ SELECT session_uuid,thread_uuid,execution_input_uuid,worker_epoch,now()-interval '1 minute' FROM states`, n)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +197,7 @@ func TestHarnessSweepConcurrentPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `SELECT session_uuid FROM harness_thread_state ORDER BY id LIMIT 1 FOR UPDATE`); err != nil {
+	if _, err = tx.ExecContext(ctx, `SELECT session_uuid FROM harness_thread_state ORDER BY session_uuid LIMIT 1 FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -284,8 +289,14 @@ func (s *acceptedSweepSender) SendToInputQueueWithRoute(ctx context.Context, mes
 func seedQueuedSweepTurns(t *testing.T, raw *sql.DB, h *Handler, n int) []db.HarnessTurn {
 	t.Helper()
 	ctx := t.Context()
-	_, err := raw.ExecContext(ctx, `WITH queued AS (
- DELETE FROM harness_thread_state WHERE session_uuid IN (SELECT session_uuid FROM harness_thread_state ORDER BY id LIMIT $1)
+	_, err := raw.ExecContext(ctx, `WITH targets AS (
+ SELECT session_uuid FROM harness_thread_state ORDER BY session_uuid LIMIT $1
+ ), deleted_leases AS (
+ DELETE FROM harness_thread_leases WHERE session_uuid IN (SELECT session_uuid FROM targets)
+ ), deleted_wakes AS (
+ DELETE FROM harness_thread_wakes WHERE session_uuid IN (SELECT session_uuid FROM targets)
+ ), queued AS (
+ DELETE FROM harness_thread_state WHERE session_uuid IN (SELECT session_uuid FROM targets)
  RETURNING session_uuid
  ), active AS (
  INSERT INTO code_sessions (external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, environment_uuid, environment_external_id, status, metadata, current_worker_epoch)
@@ -352,7 +363,7 @@ BEGIN
  RETURN NEW;
 END $$;
 CREATE TRIGGER interrupt_sweep BEFORE UPDATE ON harness_thread_state
-FOR EACH ROW WHEN (NEW.execution->>'state' = 'pending') EXECUTE FUNCTION interrupt_sweep()`)
+FOR EACH ROW WHEN (NEW.execution_state = 'pending') EXECUTE FUNCTION interrupt_sweep()`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,9 +372,11 @@ FOR EACH ROW WHEN (NEW.execution->>'state' = 'pending') EXECUTE FUNCTION interru
 	}
 	assertSweepWakes(t, h, 64)
 	var untouched int
-	err = raw.QueryRowContext(ctx, `SELECT count(*) FROM harness_thread_state
- WHERE execution->>'state'='running' AND lease_expires_at IS NOT NULL
- AND NOT (execution ?| ARRAY['resume_input_uuid','resume_input_kind','wake_pending'])`).Scan(&untouched)
+	err = raw.QueryRowContext(ctx, `SELECT count(*) FROM harness_thread_state hts
+ JOIN harness_thread_leases l ON l.session_uuid = hts.session_uuid AND l.thread_uuid = hts.thread_uuid
+ WHERE hts.execution_state = 'running' AND l.expires_at IS NOT NULL
+ AND hts.resume_input_uuid IS NULL AND hts.resume_input_kind = ''
+ AND NOT EXISTS (SELECT 1 FROM harness_thread_wakes w WHERE w.session_uuid = hts.session_uuid AND w.thread_uuid = hts.thread_uuid)`).Scan(&untouched)
 	if err != nil || untouched != 64 {
 		t.Fatalf("intact running turns=%d err=%v", untouched, err)
 	}
@@ -421,10 +434,11 @@ func TestHarnessSweepBatchSizesPostgres(t *testing.T) {
 			}
 			finishSweep(t, h, sender, size)
 			var matched int
-			err := raw.QueryRowContext(ctx, `SELECT count(DISTINCT execution->>'resume_input_uuid')
- FROM harness_thread_state JOIN original_turns USING(session_uuid,thread_uuid,execution_input_uuid,worker_epoch)
- WHERE execution->>'state'='pending' AND execution->>'resume_input_kind'='turn_recovery'
- AND NOT (execution ? 'wake_pending') AND lease_expires_at IS NULL AND lease_token_hash IS NULL`).Scan(&matched)
+			err := raw.QueryRowContext(ctx, `SELECT count(DISTINCT hts.resume_input_uuid)
+ FROM harness_thread_state hts JOIN original_turns USING(session_uuid,thread_uuid,execution_input_uuid,worker_epoch)
+ WHERE hts.execution_state = 'pending' AND hts.resume_input_kind = 'turn_recovery'
+ AND NOT EXISTS (SELECT 1 FROM harness_thread_wakes w WHERE w.session_uuid = hts.session_uuid AND w.thread_uuid = hts.thread_uuid)
+ AND NOT EXISTS (SELECT 1 FROM harness_thread_leases l WHERE l.session_uuid = hts.session_uuid AND l.thread_uuid = hts.thread_uuid)`).Scan(&matched)
 			if err != nil || matched != size {
 				t.Fatalf("preserved turns with distinct wakes=%d want=%d err=%v", matched, size, err)
 			}
@@ -684,7 +698,7 @@ func TestHarnessSweepAcceptedResumeGraceAndChoiceHygienePostgres(t *testing.T) {
 	if err != nil || len(dueNow) != 0 {
 		t.Fatalf("expected 2s fallback grace after Direct Accepted, got ready=%+v err=%v", dueNow, err)
 	}
-	if _, err = raw.ExecContext(ctx, `UPDATE harness_thread_state SET fallback_at = now() - interval '10 milliseconds' WHERE session_uuid = $1`, directWake.Turn.SessionUUID); err != nil {
+	if _, err = raw.ExecContext(ctx, `UPDATE harness_thread_wakes SET fallback_at = now() - interval '10 milliseconds' WHERE session_uuid = $1`, directWake.Turn.SessionUUID); err != nil {
 		t.Fatal(err)
 	}
 	if err := h.publishReadyHarnessResumes(ctx); err != nil {
@@ -696,7 +710,14 @@ func TestHarnessSweepAcceptedResumeGraceAndChoiceHygienePostgres(t *testing.T) {
 
 	choiceTurn := wakes[1].Turn
 	choiceID := uuid.NewString()
-	if _, err = raw.ExecContext(ctx, `UPDATE harness_thread_state SET fallback_at = NULL, execution = jsonb_build_object('state','pending','worker_epoch',1,'attempts',1,'task_kind','tool','task_uuid',$2::text,'tool_uuid',$2::text,'resume_input_uuid',$2::text,'resume_input_kind','choice_response','wake_pending',true) WHERE session_uuid = $1`, choiceTurn.SessionUUID, choiceID); err != nil {
+	if _, err = raw.ExecContext(ctx, `WITH updated AS (
+		UPDATE harness_thread_state SET execution_state = 'pending', worker_epoch = 1, attempts = 1, task_kind = 'tool', task_uuid = $2::text, tool_uuid = $2::text, resume_input_uuid = $2::text, resume_input_kind = 'choice_response' WHERE session_uuid = $1
+		RETURNING session_uuid, thread_uuid, execution_input_uuid, resume_input_uuid, resume_input_kind
+	)
+	INSERT INTO harness_thread_wakes (session_uuid, thread_uuid, turn_uuid, input_uuid, input_kind, next_dispatch_at, fallback_at)
+	SELECT session_uuid, thread_uuid, execution_input_uuid, resume_input_uuid, resume_input_kind, NULL, NULL FROM updated
+	ON CONFLICT (session_uuid, thread_uuid) DO UPDATE SET
+		id = DEFAULT, turn_uuid = EXCLUDED.turn_uuid, input_uuid = EXCLUDED.input_uuid, input_kind = EXCLUDED.input_kind, next_dispatch_at = NULL, fallback_at = NULL`, choiceTurn.SessionUUID, choiceID); err != nil {
 		t.Fatal(err)
 	}
 	session := db.Session{UUID: choiceTurn.SessionUUID, OrganizationUUID: choiceTurn.OrganizationUUID, WorkspaceUUID: choiceTurn.WorkspaceUUID}

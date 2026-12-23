@@ -81,11 +81,11 @@ func TestHarnessTurnMapperBindings(t *testing.T) {
 			wantSQLFragments: []string{"UPDATE harness_turns SET published_at = now()", "thread_uuid = $2", "turn_uuid = $3", "published_at IS NULL"},
 		},
 		{
-			statement: harnessTurnMapperUpdateInputMessageStatement, bound: buildHarnessTurnMapperUpdateInputMessage(dialect, ref, `{"text":"updated"}`),
+			statement: harnessTurnMapperUpdateInputMessageStatement, bound: buildHarnessTurnMapperUpdateInputMessage(dialect, ref, `{"text":"updated"}`, harnessTurnClaimed),
 			wantID: "HarnessTurnMapper.UpdateInputMessage", wantKind: yourbatis.StatementUpdate,
-			wantArgumentNames:          []string{"inputMessage", "ref.SessionUUID", "ref.ThreadUUID", "ref.UUID"},
+			wantArgumentNames:          []string{"inputMessage", "ref.SessionUUID", "ref.ThreadUUID", "ref.UUID", "ref.OrganizationUUID", "state"},
 			wantSensitiveArgumentNames: []string{"inputMessage"},
-			wantSQLFragments:           []string{"UPDATE harness_turns SET input_message = $1", "session_uuid = $2", "thread_uuid = $3", "turn_uuid = $4"},
+			wantSQLFragments:           []string{"UPDATE harness_turns SET input_message = $1", "session_uuid = $2", "thread_uuid = $3", "turn_uuid = $4", "organization_uuid = $5", "state = $6"},
 		},
 		{
 			statement: harnessTurnMapperSetQueuedStateStatement, bound: buildHarnessTurnMapperSetQueuedState(dialect, ref, harnessTurnClaimed),
@@ -115,5 +115,17 @@ func TestHarnessTurnMapperBindings(t *testing.T) {
 		},
 	} {
 		t.Run(contract.wantID, func(t *testing.T) { assertMapperBuilderContract(t, contract) })
+	}
+}
+
+func TestHarnessTurnInputPrepared(t *testing.T) {
+	blob := "blob"
+	for _, m := range []HarnessTurnMessage{{}, {Text: "partial", PayloadBlobUUID: &blob}, {LegacyEvent: []byte("{}")}} {
+		if m.prepared() {
+			t.Fatal("unresolved turn accepted")
+		}
+	}
+	if !(HarnessTurnMessage{Text: "restored"}).prepared() {
+		t.Fatal("restored turn rejected")
 	}
 }

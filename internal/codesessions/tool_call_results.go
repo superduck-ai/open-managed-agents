@@ -53,6 +53,9 @@ func (h *Handler) handleToolCallResult(w http.ResponseWriter, r *http.Request) {
 		h.discardToolCallObject(r.Context(), report.ResultObjectKey)
 	}
 	if err == nil {
+		if h.sandboxToolHeartbeats != nil {
+			h.sandboxToolHeartbeats.Invalidate(r.Context(), scope.OrganizationUUID, scope.WorkspaceUUID, report.CallUUID, attempt)
+		}
 		h.notifyToolCall(call)
 	}
 	h.finishToolCall(w, r, call, err)

@@ -63,7 +63,7 @@ func TestHarnessConversationStorePostgres(t *testing.T) {
 	store := database.HarnessConversation(lease)
 	root := harness.ThreadID(ref.SessionUUID)
 	first := harness.UserMessage{Text: "first\x00message"}
-	second := harness.AssistantMessage{Text: "second"}
+	second := harness.TextAssistantMessage("second")
 	messages := []harness.MessageWithID{{ID: "first", Message: first}, {ID: "second", Message: second}}
 	if err := store.AppendMessages(ctx, root, messages); err != nil {
 		t.Fatal(err)
@@ -146,7 +146,7 @@ func TestHarnessWatermarkIncrementalRangeAndClaimMetadataPostgres(t *testing.T) 
 	conv = store.HarnessConversation(claim.Lease)
 	if err := conv.AppendMessages(ctx, root, []harness.MessageWithID{
 		{ID: "u1", Message: harness.UserMessage{Text: "turn 1"}},
-		{ID: "a1", Message: harness.AssistantMessage{Text: "reply 1"}},
+		{ID: "a1", Message: harness.TextAssistantMessage("reply 1")},
 		{ID: "u2", Message: harness.UserMessage{Text: "turn 2"}},
 	}); err != nil {
 		t.Fatal(err)
@@ -306,7 +306,7 @@ func TestHarnessConversationHistoryColumnsMigrationPostgres(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	expected := []harness.Message{harness.UserMessage{Text: "first"}, harness.AssistantMessage{Text: "second"}}
+	expected := []harness.Message{harness.UserMessage{Text: "first"}, harness.TextAssistantMessage("second")}
 	if !reflect.DeepEqual(history, expected) {
 		t.Fatalf("history after migration = %+v, want %+v", history, expected)
 	}
@@ -463,7 +463,7 @@ func TestCompactionPartialReplayCannotCorruptWatermarkPostgres(t *testing.T) {
 	thread := harness.ThreadID(ref.SessionUUID)
 	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{
 		{ID: "m1", Message: harness.UserMessage{Text: "u1"}},
-		{ID: "m2", Message: harness.AssistantMessage{Text: "a1"}},
+		{ID: "m2", Message: harness.TextAssistantMessage("a1")},
 		{ID: "m3", Message: harness.UserMessage{Text: "u2"}},
 	}); err != nil {
 		t.Fatal(err)
@@ -543,7 +543,7 @@ func TestHarnessHistoryUpToBeforeCheckpointPostgres(t *testing.T) {
 	conv := database.HarnessConversation(HarnessTurnLease{Ref: ref})
 	thread := harness.ThreadID(ref.SessionUUID)
 	m1 := harness.UserMessage{Text: "one"}
-	m2 := harness.AssistantMessage{Text: "two"}
+	m2 := harness.TextAssistantMessage("two")
 	m3 := harness.UserMessage{Text: "three"}
 	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{
 		{ID: "m1", Message: m1},
@@ -571,5 +571,54 @@ func TestHarnessHistoryUpToBeforeCheckpointPostgres(t *testing.T) {
 	gotTwo, err := conv.LoadLatestCompactionSummaryUpTo(ctx, thread, &two)
 	if err != nil || gotTwo == nil || gotTwo.Summary != "sum-1-2" || gotTwo.UpToOrder != 2 {
 		t.Fatalf("LoadLatestCompactionSummaryUpTo(&2) = %+v, %v", gotTwo, err)
+	}
+}
+
+func TestHarnessInterruptedTransitionReplayPostgres(t *testing.T) {
+	ctx, _, database := newCodeSessionClaimTestStore(t)
+	ref := HarnessTurnRef{OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: uuid.NewString(), UUID: uuid.NewString()}
+	store := database.HarnessConversation(HarnessTurnLease{Ref: ref})
+	root := harness.ThreadID(ref.SessionUUID)
+	key := store.key(root)
+	first := harness.MessageWithID{ID: "first", Message: harness.UserMessage{Text: "first"}}
+	second := harness.MessageWithID{ID: "second", Message: harness.UserMessage{Text: "second"}}
+	if err := store.AppendMessages(ctx, root, []harness.MessageWithID{first}); err != nil {
+		t.Fatal(err)
+	}
+	save := func(rollback bool) error {
+		return database.mapperDB.Transaction(ctx, func(tx yourbatis.Executor) error {
+			state, err := lockHarnessThreadState(ctx, tx, key)
+			if err != nil {
+				return err
+			}
+			state.Version++
+			if err := saveInterruptedMessages(ctx, tx, key, ref.UUID, state, []harness.MessageWithID{first, second, second}); err != nil {
+				return err
+			}
+			if rollback {
+				return ErrInvalidState
+			}
+			return nil
+		})
+	}
+	if err := save(true); !errors.Is(err, ErrInvalidState) {
+		t.Fatal(err)
+	}
+	if found, err := store.HasMessageID(ctx, root, second.ID); err != nil || found {
+		t.Fatalf("rollback found=%v err=%v", found, err)
+	}
+	var last time.Time
+	for i := 0; i < 2; i++ {
+		if err := save(false); err != nil {
+			t.Fatal(err)
+		}
+		state, err := lockHarnessThreadState(ctx, database.mapperDB, key)
+		if err != nil || state.TailSeq != 2 || state.Version != uint64(i+2) || state.LatestMessageAt == nil {
+			t.Fatalf("tail=%d version=%d err=%v", state.TailSeq, state.Version, err)
+		}
+		if i > 0 && !last.Equal(*state.LatestMessageAt) {
+			t.Fatal("replay advanced latest message time")
+		}
+		last = *state.LatestMessageAt
 	}
 }

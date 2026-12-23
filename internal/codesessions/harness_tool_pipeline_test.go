@@ -10,28 +10,31 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 )
 
-func TestHarnessToolPipelineRejectsDeniedAndEnforcesGuards(t *testing.T) {
-	denied := evaluateHarnessToolBeforeDispatch(t.Context(), "Bash", harness.ToolPoolSandbox, resolvedToolPermissionDeny)
-	if denied.Kind != harness.PreToolDeny {
-		t.Fatalf("deny decision = %+v, want PreToolDeny", denied)
+func TestHarnessToolPolicyChecks(t *testing.T) {
+	lease := &db.HarnessTurnLease{}
+	askReq := &ModelRequest{harnessLease: lease}
+	bashTool := ModelRequestToolUse{Name: "Bash"}
+	if !harnessToolAsks(askReq, bashTool, resolvedToolPermissionAsk) {
+		t.Fatal("expected ask permission on sandbox tool to require confirmation")
 	}
-	if checkHarnessToolExecutionGuard(t.Context(), "bash", harness.ToolPoolSandbox, resolvedToolPermissionAsk, "", true) {
-		t.Fatal("guard allowed unapproved ask tool")
+	if harnessToolAsks(askReq, bashTool, resolvedToolPermissionAllow) {
+		t.Fatal("expected allow permission on sandbox tool not to require confirmation")
 	}
-	if checkHarnessToolExecutionGuard(t.Context(), "bash", harness.ToolPoolSandbox, resolvedToolPermissionAllow, "", false) {
-		t.Fatal("guard allowed disabled tool")
+	if harnessToolAsks(askReq, bashTool, resolvedToolPermissionDeny) {
+		t.Fatal("expected deny permission on sandbox tool not to require confirmation")
+	}
+	if harnessPermissionAllowsExecution(resolvedToolPermissionAsk, "") {
+		t.Fatal("allowed unapproved ask tool")
+	}
+	if !harnessPermissionAllowsExecution(resolvedToolPermissionAsk, "allow") {
+		t.Fatal("rejected explicitly approved ask tool")
+	}
+	if harnessPermissionAllowsExecution(resolvedToolPermissionDeny, "allow") {
+		t.Fatal("allowed denied tool")
 	}
 }
 
-func TestHarnessToolPipelineEvaluatesAskAndNormalizesResults(t *testing.T) {
-	ask := evaluateHarnessToolBeforeDispatch(t.Context(), "Bash", harness.ToolPoolSandbox, resolvedToolPermissionAsk)
-	if ask.Kind != harness.PreToolAsk {
-		t.Fatalf("ask decision = %+v, want PreToolAsk", ask)
-	}
-	if !checkHarnessToolExecutionGuard(t.Context(), "bash", harness.ToolPoolSandbox, resolvedToolPermissionAsk, "allow", true) {
-		t.Fatal("guard rejected explicitly approved ask tool")
-	}
-
+func TestHarnessToolResultNormalizationAndPools(t *testing.T) {
 	bashCall := db.SandboxToolCall{
 		UUID:     "call_bash",
 		ToolName: "bash",
@@ -56,14 +59,6 @@ func TestHarnessToolPipelineEvaluatesAskAndNormalizesResults(t *testing.T) {
 	mcpResult := FormatHarnessMCPResult(db.HarnessMCPCallStateSucceeded, rawMCP, "")
 	if mcpResult.Failed || len(mcpResult.Text) > sessioncontract.HarnessToolResultMaxBytes || !strings.HasSuffix(mcpResult.Text, "\n[Tool result truncated]") {
 		t.Fatalf("mcp truncated result len=%d failed=%t", len(mcpResult.Text), mcpResult.Failed)
-	}
-
-	controlOut := harnessToolExecutorInstance().Settle(t.Context(), harness.ToolExecution{
-		Call: harness.ToolCall{ID: "ctrl-1", Name: "skill"},
-		Pool: harness.ToolPoolControl,
-	}, harness.ToolResult{Text: huge})
-	if controlOut.Result.Text != huge {
-		t.Fatalf("control pool output was unexpectedly truncated: got len=%d want len=%d", len(controlOut.Result.Text), len(huge))
 	}
 
 	if got := harnessCompletionPool(sessioncontract.HarnessSkillTool); got != harness.ToolPoolControl {

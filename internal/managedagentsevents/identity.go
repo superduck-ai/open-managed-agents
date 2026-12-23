@@ -30,6 +30,14 @@ func ClaudeTaskThreadID(codeSessionID, key string) string {
 	return "sthr_" + hex.EncodeToString(sum[:16])
 }
 
+func HarnessMessageID(codeSessionID, startID string) string {
+	return StablePublicEventID(codeSessionID, startID+":message")
+}
+
+func HarnessThinkingID(codeSessionID, startID, blockID string) string {
+	return StablePublicEventID(codeSessionID, startID+":thinking:"+blockID)
+}
+
 func HarnessModelRequestID(codeSessionID, turnUUID string, epoch int64) string {
 	return StablePublicEventID(codeSessionID, "harness:"+turnUUID+":"+strconv.FormatInt(epoch, 10))
 }

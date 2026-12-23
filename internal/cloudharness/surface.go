@@ -107,6 +107,25 @@ func SummaryMessage(summary string) UserMessage {
 	return UserMessage{Text: "[Compacted conversation summary]\n" + summary}
 }
 
+func (wm HistoryWatermark) RestoreSurface(entries []SequencedEntry, format func(string) UserMessage) (Surface, error) {
+	if wm.CompactedThroughSeq < 0 || wm.TailSeq < wm.CompactedThroughSeq || int64(len(entries)) != wm.TailSeq-wm.CompactedThroughSeq {
+		return Surface{}, ErrInvalidHistoryOrder
+	}
+	for i, entry := range entries {
+		if entry.Seq != wm.CompactedThroughSeq+int64(i)+1 {
+			return Surface{}, ErrInvalidHistoryOrder
+		}
+	}
+	surface, err := FoldSurfaceWithSummaryFormatter(entries, format)
+	if err != nil {
+		return Surface{}, err
+	}
+	if surface.TailSeq != wm.TailSeq || surface.CheckpointSeq != wm.CheckpointSeq || surface.CompactedThroughSeq != wm.CompactedThroughSeq {
+		return Surface{}, ErrInvalidHistoryOrder
+	}
+	return surface, nil
+}
+
 func FoldSurface(entries []SequencedEntry) (Surface, error) {
 	return FoldSurfaceWithSummaryFormatter(entries, SummaryMessage)
 }
@@ -169,7 +188,13 @@ func FoldSurfaceWithSummaryFormatter(entries []SequencedEntry, formatSummary fun
 	out.EntryTimesMs = make([]int64, 0, capacity)
 
 	if activeCheckpoint != nil {
-		out.Messages = append(out.Messages, formatSummary(activeCheckpoint.Checkpoint.Summary))
+		summary := formatSummary(activeCheckpoint.Checkpoint.Summary)
+		if summary.Source != nil && summary.Source.Kind == MessageSourceCompactionCheckpoint {
+			source := *summary.Source
+			source.CompactionID = activeCheckpoint.Checkpoint.CompactionID
+			summary.Source = &source
+		}
+		out.Messages = append(out.Messages, summary)
 		out.EntrySeqs = append(out.EntrySeqs, cut)
 		out.EntryTimesMs = append(out.EntryTimesMs, activeCheckpoint.TimeMs)
 	}

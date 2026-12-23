@@ -73,7 +73,7 @@ func TestHarnessClaimConflictPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	execClaimTest(t, ctx, database, `UPDATE harness_thread_state SET lease_expires_at=NOW()+interval '15 seconds', execution=execution || jsonb_build_object('lease_until',NOW()+interval '60 seconds') WHERE session_uuid=$1 AND thread_uuid=$2`, ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
+	execClaimTest(t, ctx, database, `UPDATE harness_thread_leases SET expires_at=NOW()+interval '30 seconds' WHERE session_uuid=$1 AND thread_uuid=$2`, ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
 	check := func(reason string) {
 		t.Helper()
 		_, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "other", until)
@@ -83,9 +83,11 @@ func TestHarnessClaimConflictPostgres(t *testing.T) {
 		}
 	}
 	check("model_lease_held")
-	execClaimTest(t, ctx, database, "UPDATE harness_thread_state SET lease_expires_at = NULL WHERE session_uuid = $1 AND thread_uuid = $2", ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
-	check("turn_lease_held")
-	execClaimTest(t, ctx, database, "UPDATE harness_thread_state SET execution = execution || jsonb_build_object('state','pending') WHERE session_uuid = $1 AND thread_uuid = $2", ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
+	execClaimTest(t, ctx, database, "UPDATE harness_thread_leases SET expires_at = NULL WHERE session_uuid = $1 AND thread_uuid = $2", ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
+	if _, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "other", until); !errors.Is(err, ErrWorkerEpochMismatch) {
+		t.Fatalf("expected conflict on redis-style held lease: %v", err)
+	}
+	execClaimTest(t, ctx, database, "UPDATE harness_thread_state SET execution_state = 'pending' WHERE session_uuid = $1 AND thread_uuid = $2", ref.SessionUUID, owner.Lease.Ref.ThreadUUID)
 	row, found, err := NewCloudHarnessMapper(store.mapperDB).LockCurrentTurn(ctx, owner.Lease.Ref)
 	if err != nil || !found || row.TurnLeaseMS != 0 || row.ModelLeaseMS != 0 {
 		t.Fatalf("unexpected pending lease %+v %v", row, err)
@@ -169,7 +171,7 @@ func TestHarnessInterruptSubagentResumesParentPostgres(t *testing.T) {
 	if err := store.RenewHarnessTurn(ctx, child.Lease, time.Now().Add(time.Minute)); !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("old child worker could renew after stop: %v", err)
 	}
-	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{Message: harness.AssistantMessage{Text: "late"}}); !errors.Is(err, ErrWorkerEpochMismatch) {
+	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{Message: harness.TextAssistantMessage("late")}); !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("old child worker could commit after stop: %v", err)
 	}
 	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessInterrupted {
@@ -210,7 +212,12 @@ func TestHarnessInterruptRequiresActionSubagentDoesNotResumeParentPostgres(t *te
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, []SessionEvent{asked}, &HarnessModelCompletion{
-		Message: harness.AssistantMessage{Calls: []harness.ToolCall{{ID: "child-ask-read", Name: "Read", Arguments: `{"file_path":"/tmp/ask.txt"}`}}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(harness.ToolCall{ID: "child-ask-read",
+				Name: "Read", Arguments: `{"file_path":"/tmp/ask.txt"}`,
+			})}),
+
 		Pending: harness.ApprovalWork{Calls: []harness.ToolCall{{ID: "child-ask-read", Name: "Read", Arguments: `{"file_path":"/tmp/ask.txt"}`}}},
 	}); err != nil {
 		t.Fatal(err)
@@ -324,8 +331,11 @@ func TestHarnessInterruptMidMultiToolBatchPostgres(t *testing.T) {
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 		UserText: "Read both",
-		Message:  harness.AssistantMessage{Calls: []harness.ToolCall{firstCall, secondCall}},
-		Pending:  harness.ToolWork{Calls: []harness.ToolCall{firstCall, secondCall}},
+		Message: harness.NewAssistantMessage([]harness.
+			AssistantBlock{harness.
+			ToolCallAssistantBlock(firstCall), harness.ToolCallAssistantBlock(secondCall)}),
+
+		Pending: harness.ToolWork{Calls: []harness.ToolCall{firstCall, secondCall}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -373,8 +383,13 @@ func TestHarnessInterruptToolRecoveryStatesPostgres(t *testing.T) {
 		}
 		if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 			UserText: "Run three tools",
-			Message:  harness.AssistantMessage{Calls: []harness.ToolCall{doneCall, dispatchedCall, queuedCall}},
-			Pending:  harness.ToolWork{Calls: []harness.ToolCall{doneCall, dispatchedCall, queuedCall}},
+			Message: harness.NewAssistantMessage([]harness.
+				AssistantBlock{harness.
+				ToolCallAssistantBlock(doneCall), harness.ToolCallAssistantBlock(dispatchedCall),
+				harness.ToolCallAssistantBlock(queuedCall)},
+			),
+
+			Pending: harness.ToolWork{Calls: []harness.ToolCall{doneCall, dispatchedCall, queuedCall}},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -633,7 +648,7 @@ func TestHarnessInterruptActiveWithQueuedTurnLifecyclePostgres(t *testing.T) {
 	}
 	finished, err := store.RecordHarnessModelEvents(ctx, secondClaim.Lease, secondClaim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
 		UserText: "queued",
-		Message:  harness.AssistantMessage{Text: "queued turn ok"},
+		Message:  harness.TextAssistantMessage("queued turn ok"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -925,8 +940,8 @@ func TestHarnessAbandonUnstartedPostgres(t *testing.T) {
 	}
 	abandon(first, "first", false)
 	abandon(second, "first", false)
-	if rows, err := NewCloudHarnessMapper(store.mapperDB).StartModel(ctx, second); err != nil || rows != 1 {
-		t.Fatalf("start=%d err=%v", rows, err)
+	if row, err := NewCloudHarnessMapper(store.mapperDB).StartModel(ctx, second); err != nil || row.WorkerEpoch != second.Epoch {
+		t.Fatalf("start epoch=%d err=%v", row.WorkerEpoch, err)
 	}
 	abandon(second, "second", false)
 	if err := store.RenewHarnessTurn(ctx, second, time.Now().Add(time.Minute)); err != nil {
@@ -999,5 +1014,165 @@ func TestHarnessClaimSingleCheckoutPostgres(t *testing.T) {
 	}
 	if count := database.Stats().MaxIdleClosed - before; count != 1 {
 		t.Fatalf("claim released %d connections, want 1", count)
+	}
+}
+
+func TestHarnessPreparedTurnInputPostgres(t *testing.T) {
+	ctx, _, store, ref := newHarnessControlInput(t)
+	blob := uuid.NewString()
+	if err := store.UpdateHarnessTurnInputMessage(ctx, ref, HarnessTurnMessage{PayloadBlobUUID: &blob}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{}, "initial-hash", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := harnessTurnRow{InputEventUUID: claim.InputEventUUID}
+	inputs, err := loadInterruptedTurnInputsTx(ctx, store.mapperDB, ref.normalized(), row)
+	if err != nil || len(inputs) != 0 {
+		t.Fatalf("unresolved input: %v %v", inputs, err)
+	}
+	prepared := HarnessTurnMessage{Text: "prepared", Blocks: []sessioncontract.HarnessUserContentBlock{{Type: "image", AttachmentSHA256: "attachment"}}}
+	stale := claim.Lease
+	stale.Epoch++
+	if err := store.HarnessConversation(stale).SavePreparedInput(ctx, prepared); !errors.Is(err, ErrWorkerEpochMismatch) {
+		t.Fatalf("stale lease: %v", err)
+	}
+	if err := store.HarnessConversation(claim.Lease).SavePreparedInput(ctx, prepared); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpdateHarnessTurnInputMessage(ctx, ref, HarnessTurnMessage{Text: "late"}); err != nil {
+		t.Fatal(err)
+	}
+	inputs, err = loadInterruptedTurnInputsTx(ctx, store.mapperDB, ref.normalized(), row)
+	if err != nil || len(inputs) != 1 || inputs[0].ID != claim.InputEventUUID {
+		t.Fatalf("prepared input: %v %v", inputs, err)
+	}
+	user, ok := inputs[0].Message.(harness.UserMessage)
+	if !ok || user.Text != "prepared" || len(user.Blocks) != 1 || user.Blocks[0].AttachmentSHA256 != "attachment" {
+		t.Fatalf("wrong input: %+v", user)
+	}
+}
+
+func TestHarnessInterruptPrefixPostgres(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		start, stale, keep bool
+	}{
+		{"missing start", false, false, false},
+		{"stale epoch", true, true, false},
+		{"open request", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _, store, turn := newHarnessControlTurn(t)
+			ref := turn.Lease.Ref
+			codeID := turn.CodeSession.ExternalID
+			startID := maevents.HarnessModelRequestID(codeID, ref.UUID, turn.Lease.Epoch)
+			if tc.start {
+				now := time.Now().UTC()
+				start := SessionEvent{UUID: uuid.NewString(), ExternalID: startID, EventType: "span.model_request_start", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"model":"model"}`)}
+				if _, err := store.RecordHarnessModelEvents(ctx, turn.Lease, turn.CodeSession, HarnessModelStart, []SessionEvent{start}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			event := newHarnessInterruptTestEvent(nil)
+			event.HarnessInterruptedText = &HarnessInterruptedPreview{
+				TurnUUID: ref.UUID, ThreadUUID: ref.EffectiveThreadUUID(), WorkerEpoch: turn.Lease.Epoch,
+				Blocks: []HarnessInterruptedBlock{{Index: 4, Type: "reasoning", Text: "private"}, {Index: 2, Type: "text", Text: "partial "}, {Index: 1, Type: "text", Text: "answer"}},
+			}
+			if tc.stale {
+				event.HarnessInterruptedText.WorkerEpoch++
+			}
+			changes, err := store.AppendSessionUserEvents(ctx, ref.WorkspaceUUID, harnessControlSessionID, []SessionEvent{event}, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			history, _, err := store.HarnessConversation(HarnessTurnLease{Ref: ref}).LoadHistory(ctx, harness.ThreadID(ref.SessionUUID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var public, model []string
+			for _, e := range changes.Events {
+				if strings.Contains(string(e.Payload), "private") {
+					t.Fatal("private reasoning reached public history")
+				}
+				if e.EventType == "agent.message" {
+					if e.ExternalID != maevents.HarnessMessageID(codeID, startID) {
+						t.Fatal("unexpected preview identity")
+					}
+					var msg struct {
+						Content []harnessThreadText `json:"content"`
+					}
+					if err := json.Unmarshal(e.Payload, &msg); err != nil {
+						t.Fatal(err)
+					}
+					for _, b := range msg.Content {
+						public = append(public, b.Text)
+					}
+				}
+			}
+			for _, m := range history {
+				if a, ok := m.(harness.AssistantMessage); ok {
+					if !a.Interrupted {
+						t.Fatal("assistant missing interrupt marker")
+					}
+					model = append(model, a.TextContent("\n"))
+				}
+			}
+			if tc.keep {
+				if !slices.Equal(public, []string{"partial ", "answer"}) || !slices.Equal(model, []string{"partial \nanswer"}) {
+					t.Fatalf("public=%q model=%q", public, model)
+				}
+			} else if len(public)+len(model) != 0 {
+				t.Fatalf("unexpected prefix: public=%q model=%q", public, model)
+			}
+		})
+	}
+}
+
+func TestHarnessInterruptSandboxBindingsPostgres(t *testing.T) {
+	ctx, _, store, parent := newHarnessControlTurn(t)
+	ref := parent.Lease.Ref
+	mapper := NewSandboxToolCallMapper(store.mapperDB)
+	scope := SandboxToolCallScope{OrganizationUUID: ref.OrganizationUUID, WorkspaceUUID: ref.WorkspaceUUID, CodeSessionID: parent.CodeSession.ExternalID, ThreadID: "root", CallID: uuid.NewString(), WorkerEpoch: parent.Lease.Epoch}
+	stale := scope
+	stale.WorkerEpoch++
+	if _, found, err := mapper.InterruptWorkerCall(ctx, stale, ref.SessionUUID, 30); err != nil || found {
+		t.Fatalf("stale lease found=%t err=%v", found, err)
+	}
+	if _, found, err := mapper.InterruptWorkerCall(ctx, scope, uuid.NewString(), 30); err != nil || found {
+		t.Fatalf("wrong session found=%t err=%v", found, err)
+	}
+	stopped, found, err := mapper.InterruptWorkerCall(ctx, scope, ref.SessionUUID, 30)
+	if err != nil || !found {
+		t.Fatalf("tombstone found=%t err=%v", found, err)
+	}
+	id := stopped.UUID
+	var interrupt harnessInterrupt
+	interrupt.recordCancellation(stopped)
+	row, found, err := mapper.Find(ctx, scope)
+	if err != nil || !found || row.UUID != id || row.State != "cancelled" || row.FinishedAt == nil || row.CancelRequestedAt == nil || row.CancelReason != nil {
+		t.Fatalf("invalid tombstone found=%t err=%v", found, err)
+	}
+	batch := []harnessToolRow{{UUID: uuid.NewString(), SandboxCallUUID: &id}}
+	if err := interrupt.stopHarnessSandboxBatch(ctx, mapper, ref, batch, sandboxInterruptCall{}); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("wrong tool err=%v", err)
+	}
+	batch[0].UUID = scope.CallID
+	scope.CallID = uuid.NewString()
+	pending, err := store.SubmitSandboxToolCall(ctx, SandboxToolCallSubmission{Scope: scope, Tool: "read", Input: json.RawMessage(`{}`), QueueTimeout: time.Minute, Timeout: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch = append(batch, harnessToolRow{UUID: scope.CallID, SandboxCallUUID: &pending.UUID})
+	if err := interrupt.stopHarnessSandboxBatch(ctx, mapper, ref, batch, sandboxInterruptCall{}); err != nil {
+		t.Fatal(err)
+	}
+	row, found, err = mapper.Find(ctx, scope)
+	if len(interrupt.cancellations) != 0 {
+		t.Fatalf("unexpected cancellations %+v", interrupt.cancellations)
+	}
+	if err != nil || !found || row.State != "cancelled" || row.CancelReason == nil || *row.CancelReason != "user" {
+		t.Fatalf("linked call state=%s err=%v", row.State, err)
 	}
 }

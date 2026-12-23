@@ -67,7 +67,7 @@ func harnessPendingCalls(completion HarnessModelCompletion) ([]harness.ToolCall,
 	}
 }
 
-func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor, sessionID string, scope HarnessTurnRef, turn harnessTurnRow, completion HarnessModelCompletion) ([]HarnessTool, error) {
+func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor, scope HarnessTurnRef, turn harnessTurnRow, completion HarnessModelCompletion) ([]HarnessTool, error) {
 	calls, approvalIDs, err := harnessPendingCalls(completion)
 	if err != nil {
 		return nil, err
@@ -89,7 +89,7 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 	if err != nil {
 		return nil, err
 	}
-	inputs, err := harnessCompletionInputs(ctx, executor, sessionID, ref, turn, completion.UserText, completion.UserBlocks)
+	inputs, err := harnessCompletionInputs(ctx, executor, ref, turn, completion.UserText, completion.UserBlocks)
 	if err != nil {
 		return nil, err
 	}
@@ -140,16 +140,20 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 			ConcurrencySafe:  concurrencySafe[index],
 			DispatchState:    dispatchStates[index],
 		}
+		tools = append(tools, tool)
+	}
+	if len(tools) == 1 {
+		tool := tools[0]
 		if err := requireHarnessLease(mapper.InsertTool(ctx, harnessToolInsertParams{
 			Key:               key,
 			ExecutionTurnUUID: turn.UUID,
 			TurnUUID:          historyTurnUUID,
 			MessageID:         messageID,
-			CallIndex:         index,
+			CallIndex:         0,
 			ToolUUID:          tool.UUID,
 			CallID:            tool.CallID,
 			Name:              tool.Name,
-			Arguments:         call.Arguments,
+			Arguments:         calls[0].Arguments,
 			ApprovalRequired:  tool.ApprovalRequired,
 			Pool:              tool.Pool,
 			ConcurrencySafe:   tool.ConcurrencySafe,
@@ -157,52 +161,82 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 		})); err != nil {
 			return nil, err
 		}
-		tools = append(tools, tool)
+	} else {
+		batchParams := harnessToolBatchInsertParams{
+			Key:               key,
+			ExecutionTurnUUID: turn.UUID,
+			TurnUUID:          historyTurnUUID,
+			MessageID:         messageID,
+			ToolUUIDs:         make([]string, len(tools)),
+			CallIndices:       make([]int32, len(tools)),
+			CallIDs:           make([]string, len(tools)),
+			Names:             make([]string, len(tools)),
+			Arguments:         make([]string, len(tools)),
+			ApprovalRequired:  make([]bool, len(tools)),
+			Pools:             make([]string, len(tools)),
+			ConcurrencySafe:   make([]bool, len(tools)),
+			DispatchStates:    make([]string, len(tools)),
+		}
+		for i, tool := range tools {
+			batchParams.ToolUUIDs[i] = tool.UUID
+			batchParams.CallIndices[i] = int32(tool.CallIndex)
+			batchParams.CallIDs[i] = tool.CallID
+			batchParams.Names[i] = tool.Name
+			batchParams.Arguments[i] = calls[i].Arguments
+			batchParams.ApprovalRequired[i] = tool.ApprovalRequired
+			batchParams.Pools[i] = tool.Pool
+			batchParams.ConcurrencySafe[i] = tool.ConcurrencySafe
+			batchParams.DispatchStates[i] = tool.DispatchState
+		}
+		inserted, err := mapper.InsertToolsBatch(ctx, batchParams)
+		if err != nil {
+			return nil, err
+		}
+		if inserted != int64(len(tools)) {
+			return nil, ErrWorkerEpochMismatch
+		}
 	}
 	return tools, nil
 }
 
-func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, sessionID string, ref HarnessTurnRef, turn harnessTurnRow, userText string, userBlocks []harness.UserContentBlock) ([]harness.MessageWithID, error) {
+func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, ref HarnessTurnRef, turn harnessTurnRow, userText string, userBlocks []harness.UserContentBlock) ([]harness.MessageWithID, error) {
 	switch turn.TaskKind {
 	case "":
+		if turn.isChild() {
+			prompt, err := loadHarnessDelegationPrompt(ctx, executor, ref, turn)
+			if err != nil {
+				return nil, err
+			}
+			if (userText != "" && userText != prompt) || len(userBlocks) > 0 {
+				return nil, ErrInvalidState
+			}
+			userText = prompt
+		}
 		if userText != "" || len(userBlocks) > 0 {
 			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: userText, Blocks: userBlocks}}}, nil
-		}
-		if turn.isChild() && turn.DelegationToolUUID != nil {
-			prompt, err := loadHarnessDelegationPrompt(ctx, executor, ref, sessionID, *turn.DelegationToolUUID)
-			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: prompt}}}, err
 		}
 	case HarnessModelTask:
 		batch, err := harnessHistoryToolBatch(ctx, NewCloudHarnessMapper(executor), ref, turn)
 		if err != nil {
 			return nil, err
 		}
-		results := make([]harness.MessageWithID, 0, len(batch))
-		for _, tool := range batch {
-			if tool.Result == nil {
-				return nil, ErrInvalidState
-			}
-			results = append(results, harnessHistoryToolResult(tool))
-		}
-		return results, nil
+		return harnessHistoryToolResults(batch)
 	case HarnessCompactionContinueTask:
 		if turn.TaskUUID == nil {
 			return nil, ErrInvalidState
 		}
 		var prompt string
 		var err error
-		if turn.isChild() && turn.DelegationToolUUID != nil {
-			prompt, err = loadHarnessDelegationPrompt(ctx, executor, ref, sessionID, *turn.DelegationToolUUID)
+		if turn.isChild() {
+			prompt, err = loadHarnessDelegationPrompt(ctx, executor, ref, turn)
 		} else {
 			prompt, err = loadHarnessOriginalUserPrompt(ctx, executor, ref, turn.InputEventUUID)
 		}
 		if err != nil {
 			return nil, err
 		}
-		return []harness.MessageWithID{{
-			ID:      *turn.TaskUUID + ":continue",
-			Message: harness.UserMessage{Text: harness.CompactionContinuationPrompt(prompt)},
-		}}, nil
+		id, message := harness.CompactionContinuation(*turn.TaskUUID, prompt)
+		return []harness.MessageWithID{{ID: id, Message: message}}, nil
 	case HarnessTurnContinueTask:
 		if turn.TaskUUID == nil {
 			return nil, ErrInvalidState
@@ -234,31 +268,7 @@ func harnessHistoryToolBatch(ctx context.Context, mapper CloudHarnessMapper, ref
 	if turn.ToolUUID == nil {
 		return nil, ErrInvalidState
 	}
-	batch, err := mapper.ListToolBatch(ctx, ref, *turn.ToolUUID)
-	if err == nil && len(batch) == 0 {
-		err = ErrInvalidState
-	}
-	return batch, err
-}
-
-func harnessHistoryToolResult(tool harnessToolRow) harness.MessageWithID {
-	rawMedia := decodeHarnessToolMedia(tool.ResultMedia)
-	var media []harness.ToolMedia
-	if len(rawMedia) > 0 {
-		media = make([]harness.ToolMedia, len(rawMedia))
-		for i, item := range rawMedia {
-			media[i] = harness.ToolMedia{
-				MediaType:        item.MediaType,
-				Data:             item.Data,
-				AttachmentSHA256: item.AttachmentSHA256,
-				SizeBytes:        item.SizeBytes,
-				Width:            item.Width,
-				Height:           item.Height,
-			}
-		}
-	}
-	return harness.MessageWithID{ID: tool.UUID + ":result",
-		Message: harness.ToolResult{CallID: harness.ToolCallID(tool.CallID), Text: *tool.Result, Media: media, Failed: tool.Failed}}
+	return loadHarnessToolBatch(ctx, mapper, ref, *turn.ToolUUID)
 }
 
 func settleFailedHarnessHistory(ctx context.Context, executor yourbatis.Executor, scope HarnessTurnRef, turn harnessTurnRow) error {
@@ -276,12 +286,9 @@ func settleFailedHarnessHistory(ctx context.Context, executor yourbatis.Executor
 		if err != nil {
 			return err
 		}
-		results := make([]harness.MessageWithID, 0, len(batch))
-		for _, tool := range batch {
-			if tool.Result == nil {
-				return ErrInvalidState
-			}
-			results = append(results, harnessHistoryToolResult(tool))
+		results, err := harnessHistoryToolResults(batch)
+		if err != nil {
+			return err
 		}
 		return appendHarnessTransition(ctx, executor, key, new(turn.historyTurnUUID()), state, results)
 	}

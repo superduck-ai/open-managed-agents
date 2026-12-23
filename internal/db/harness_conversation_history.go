@@ -2,10 +2,11 @@ package db
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"time"
 
 	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
 )
 
 type HarnessThreadWatermark struct {
@@ -15,9 +16,14 @@ type HarnessThreadWatermark struct {
 	CompactedThroughSeq int64
 	LatestMessageAt     *time.Time
 	ServerNow           *time.Time
+	TokenAnchor         *HarnessTokenAnchor
 }
 
-func watermarkFromRow(row harnessWatermarkRow) HarnessThreadWatermark {
+func watermarkFromRow(row harnessWatermarkRow) (HarnessThreadWatermark, error) {
+	anchor, err := decodeHarnessTokenAnchor(row.TokenAnchor)
+	if err != nil {
+		return HarnessThreadWatermark{}, err
+	}
 	return HarnessThreadWatermark{
 		Exists:              true,
 		TailSeq:             row.TailSeq,
@@ -25,7 +31,8 @@ func watermarkFromRow(row harnessWatermarkRow) HarnessThreadWatermark {
 		CompactedThroughSeq: row.CompactedThroughSeq,
 		LatestMessageAt:     row.LatestMessageAt,
 		ServerNow:           row.ServerNow,
-	}
+		TokenAnchor:         anchor,
+	}, nil
 }
 
 type HarnessSequencedEntry struct {
@@ -39,7 +46,7 @@ type HarnessSequencedEntry struct {
 }
 
 func HarnessSummaryMessage(summary string) harness.UserMessage {
-	return harnessSummaryMessage(summary)
+	return compaction.RestoreSummary(summary)
 }
 
 func (s *HarnessConversationStore) LoadWatermark(ctx context.Context, threadID harness.ThreadID) (HarnessThreadWatermark, error) {
@@ -47,7 +54,7 @@ func (s *HarnessConversationStore) LoadWatermark(ctx context.Context, threadID h
 	if err != nil || !found {
 		return HarnessThreadWatermark{}, err
 	}
-	return watermarkFromRow(row), nil
+	return watermarkFromRow(row)
 }
 
 func (s *HarnessConversationStore) LoadSequencedEntriesRange(ctx context.Context, threadID harness.ThreadID, afterSeq, upToSeq *int64) ([]HarnessSequencedEntry, error) {
@@ -82,65 +89,29 @@ func (s *HarnessConversationStore) LoadHistory(ctx context.Context, threadID har
 	if err != nil || !wm.Exists {
 		return nil, nil, err
 	}
-	var afterSeq *int64
-	if wm.CompactedThroughSeq > 0 {
-		cut := wm.CompactedThroughSeq
-		afterSeq = &cut
-	}
-	var upToSeq *int64
-	if wm.TailSeq > 0 {
-		tail := wm.TailSeq
-		upToSeq = &tail
-	}
-	entries, err := s.LoadSequencedEntriesRange(ctx, threadID, afterSeq, upToSeq)
+	surface, err := s.LoadHistorySurface(ctx, threadID, wm)
 	if err != nil {
 		return nil, nil, err
-	}
-	if !isContiguousHarnessEntries(entries, wm.CompactedThroughSeq+1, wm.TailSeq) {
-		return nil, nil, ErrInvalidState
-	}
-	rawEntries := make([]harness.SequencedEntry, len(entries))
-	for i, item := range entries {
-		rawEntries[i] = item.Entry
-	}
-	surface, err := harness.FoldSurfaceWithSummaryFormatter(rawEntries, harnessSummaryMessage)
-	if err != nil {
-		return nil, nil, err
-	}
-	if surface.TailSeq != wm.TailSeq || surface.CheckpointSeq != wm.CheckpointSeq || surface.CompactedThroughSeq != wm.CompactedThroughSeq {
-		return nil, nil, ErrInvalidState
 	}
 	if surface.CheckpointSeq > 0 {
-		compacted := surface.CompactedThroughSeq
-		return surface.Messages, &compacted, nil
+		return surface.Messages, &surface.CompactedThroughSeq, nil
 	}
 	return surface.Messages, nil, nil
 }
 
-func isContiguousHarnessEntries(entries []HarnessSequencedEntry, startSeq, endSeq int64) bool {
-	if endSeq < startSeq {
-		return len(entries) == 0
+func (s *HarnessConversationStore) LoadHistorySurface(ctx context.Context, threadID harness.ThreadID, wm HarnessThreadWatermark) (harness.Surface, error) {
+	entries, err := s.LoadSequencedEntriesRange(ctx, threadID, &wm.CompactedThroughSeq, &wm.TailSeq)
+	if err != nil {
+		return harness.Surface{}, err
 	}
-	wantLen := int(endSeq - startSeq + 1)
-	if len(entries) != wantLen {
-		return false
+	raw := make([]harness.SequencedEntry, len(entries))
+	for i, item := range entries {
+		raw[i] = item.Entry
 	}
-	for i, entry := range entries {
-		if entry.Seq != startSeq+int64(i) {
-			return false
-		}
+	mark := harness.HistoryWatermark{Exists: wm.Exists, TailSeq: wm.TailSeq, CheckpointSeq: wm.CheckpointSeq, CompactedThroughSeq: wm.CompactedThroughSeq}
+	surface, err := mark.RestoreSurface(raw, HarnessSummaryMessage)
+	if errors.Is(err, harness.ErrInvalidHistoryOrder) {
+		return harness.Surface{}, ErrInvalidState
 	}
-	return true
-}
-
-func harnessSummaryMessage(summary string) harness.UserMessage {
-	if strings.Contains(summary, "<compacted-summary>") {
-		return harness.UserMessage{
-			Text: summary,
-			Source: &harness.UserMessageSource{
-				Kind: harness.MessageSourceCompactionCheckpoint,
-			},
-		}
-	}
-	return harness.UserMessage{Text: "[Compacted conversation summary]\n" + summary}
+	return surface, err
 }

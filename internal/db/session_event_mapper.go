@@ -45,6 +45,23 @@ type sessionEventWriteParams struct {
 	AssignThreadSeq   bool
 }
 
+type sessionEventBatchWriteParams struct {
+	OrganizationUUID  string
+	WorkspaceUUID     string
+	SessionUUID       string
+	SessionExternalID string
+	ThreadUUID        string
+	ThreadExternalID  string
+	UUIDs             []string
+	ExternalIDs       []string
+	EventTypes        []string
+	Payloads          []string
+	ToolUseIDs        []*string
+	ProcessedAts      []*time.Time
+	CreatedAts        []time.Time
+	AssignThreadSeqs  []bool
+}
+
 type sessionEventCursorRow struct {
 	ID          int64      `db:"id"`
 	ProcessedAt *time.Time `db:"processed_at"`
@@ -123,6 +140,7 @@ type SessionEventMapper interface {
 	FindByUUID(ctx context.Context, workspaceUUID, sessionUUID, eventUUID string) (sessionEventRow, error)
 	HasAcceptedToolControl(ctx context.Context, workspaceUUID, sessionExternalID, publicID, historyID string) (bool, error)
 	MarkInputProcessed(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string, processedAt time.Time) (sessionEventRow, bool, error)
+	MarkInputProcessedByUUID(ctx context.Context, workspaceUUID, sessionUUID, eventUUID string, processedAt time.Time) (sessionEventRow, bool, error)
 	HasInputBlockingIdle(ctx context.Context, workspaceUUID, sessionExternalID, threadID string, at time.Time) (bool, error)
 	FindCursor(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string) (sessionEventCursorRow, bool, error)
 	FindLatestProcessedAt(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionEventTimeRow, bool, error)
@@ -131,6 +149,7 @@ type SessionEventMapper interface {
 	FindLatestSessionRunning(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionEventRow, bool, error)
 	Insert(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, error)
 	InsertIfAbsent(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, bool, error)
+	InsertBatchIfAbsent(ctx context.Context, params sessionEventBatchWriteParams) ([]sessionEventRow, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string) (sessionEventRow, error)
 	FindOpenModelRequestStarts(ctx context.Context, workspaceUUID, sessionUUID, threadExternalID string) ([]sessionEventRow, error)
 	FindAssistantEchoKeys(ctx context.Context, workspaceUUID, sessionExternalID, requestID, source string) ([]string, error)

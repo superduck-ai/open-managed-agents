@@ -190,3 +190,48 @@ func TestOrganizationGatewayHostnameCase(t *testing.T) {
 		t.Fatal("误匹配相似域名")
 	}
 }
+
+func TestBillingCalculatorReusesContextCatalog(t *testing.T) {
+	store := pricing.NewStore(config.PricingConfig{SnapshotFile: filepath.Join(t.TempDir(), "prices.json")}, nil)
+	open, err := pricing.Parse([]byte(`{"data":[{"id":"demo-model","pricing":{"prompt":"0.000002","completion":"0.000004"}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Replace("openrouter", open); err != nil {
+		t.Fatal(err)
+	}
+	catalog := NewCatalog([]db.LLMProvider{{UUID: "prov-1", Slug: "acme", Models: db.LLMModels{{ID: "demo-model"}}}})
+	loads := 0
+	calculator := BillingCalculator(func(_ context.Context, org, _ string) (Catalog, error) {
+		loads++
+		if org == "org-other" {
+			return NewCatalog([]db.LLMProvider{{UUID: "prov-2", Slug: "other", Models: db.LLMModels{{ID: "demo-model"}}}}), nil
+		}
+		return catalog, nil
+	}, store)
+
+	ctx := WithCatalog(t.Context(), "org-1", catalog)
+	scoped, err := calculator.Scope(ctx, "org-1", "ws-1", "acme/demo-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loads != 0 {
+		t.Fatalf("loads = %d, want 0 when context catalog matches organization", loads)
+	}
+	price := scoped.PriceSnapshot("acme/demo-model")
+	if price == nil || price.ProviderUUID != "prov-1" {
+		t.Fatalf("price = %+v, want provider prov-1", price)
+	}
+
+	otherScoped, err := calculator.Scope(ctx, "org-other", "ws-2", "other/demo-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loads != 1 {
+		t.Fatalf("loads = %d, want 1 when organization differs from context catalog", loads)
+	}
+	otherPrice := otherScoped.PriceSnapshot("other/demo-model")
+	if otherPrice == nil || otherPrice.ProviderUUID != "prov-2" {
+		t.Fatalf("other price = %+v, want provider prov-2", otherPrice)
+	}
+}

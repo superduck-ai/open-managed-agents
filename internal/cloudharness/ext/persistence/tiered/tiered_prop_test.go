@@ -50,7 +50,7 @@ func (r *propRemoteSource) appendMessage(id harness.ThreadID, msgID, text, turnU
 	if seq%2 == 1 {
 		msg = harness.UserMessage{Text: text}
 	} else {
-		msg = harness.AssistantMessage{Text: text}
+		msg = harness.TextAssistantMessage(text)
 	}
 	raw, _ := r.codec.EncodeMessage(msg)
 	timeMs := 1734000000000 + seq*1000

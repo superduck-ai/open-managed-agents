@@ -3,9 +3,11 @@
 package tests
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,8 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessions"
+	"github.com/superduck-ai/open-managed-agents/internal/workerevents"
 )
 
 const brainClaimTestToken = "brain-claim-test-token-0123456789abcdef"
@@ -399,5 +404,159 @@ func TestBrainClaimIdleReleaseAllowsImmediateReclaim(t *testing.T) {
 	next, found := claimBrainWorker(t, app, "worker-b", 0)
 	if !found || next.WorkerEpoch != claim.WorkerEpoch+1 {
 		t.Fatalf("claim after idle release = %+v found=%t", next, found)
+	}
+}
+
+func TestBrainClaimEmptyWorkerStopsAfterRepeatedIdle(t *testing.T) {
+	app := newBrainClaimApp(t)
+	code, public := prepareBrainClaimSession(t, app)
+	setBrainClaimSessionStatus(t, app, code, "running")
+	for attempt := 1; attempt <= 5; attempt++ {
+		claim, found := claimBrainWorker(t, app, "empty", 0)
+		if !found || registerBrainWorker(t, app, claim) != http.StatusOK {
+			t.Fatalf("attempt %d did not register", attempt)
+		}
+		body := `{"worker_epoch":` + strconv.FormatInt(claim.WorkerEpoch, 10) + `,"worker_status":"idle"}`
+		resp := doCodeSessionWorkerRequestWithToken(t, app, http.MethodPut, code.ExternalID, "", body, claim.IngressToken)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || releaseBrainClaim(t, app, claim, "empty", "idle") != http.StatusOK {
+			t.Fatalf("attempt %d failed to report or release idle, status %d", attempt, resp.StatusCode)
+		}
+		if _, found := claimBrainWorker(t, app, "other", 0); found {
+			t.Fatalf("empty session immediately reclaimed after attempt %d", attempt)
+		}
+		expireBrainClaim(t, app, code)
+	}
+	if _, found := claimBrainWorker(t, app, "other", 0); found {
+		t.Fatal("empty session still claimable after five attempts")
+	}
+	assertBrainClaimFailurePublished(t, app, code, public)
+}
+
+func TestBrainClaimFreshInputWakesPollers(t *testing.T) {
+	app := newBrainClaimApp(t)
+	code, public := prepareBrainClaimSession(t, app)
+	signals, err := app.workerEvents.SubscribeBrainWork(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sendSessionEvents(t, app, public.ExternalID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"say hi"}]}]}`, defaultTestKey)
+	select {
+	case <-signals:
+	default:
+		t.Fatal("committed input did not wake Brain")
+	}
+	claim, found := claimBrainWorker(t, app, "available", 0)
+	if !found || claim.SessionID != code.ExternalID {
+		t.Fatal("no claim after fresh input")
+	}
+}
+
+type cancelAfterCommit struct {
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterCommit) ObserveSessionEvents(context.Context, []db.SessionEvent) {
+	c.cancel()
+}
+
+func TestBrainClaimCanceledInputCompletesHandoff(t *testing.T) {
+	app := newBrainClaimApp(t)
+	code, public := prepareBrainClaimSession(t, app)
+	handler := sessions.NewHandler(app.cfg, app.db, newCodeSessionService(app, nil, nil), nil, nil, app.vaultSecrets, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	handler.WithSessionEventObserver(cancelAfterCommit{cancel})
+	ctx = auth.WithPrincipal(ctx, auth.Principal{
+		CredentialType: auth.CredentialTypeAPIKey, WorkspaceUUID: code.WorkspaceUUID, OrganizationUUID: code.OrganizationUUID,
+	})
+	body := `{"events":[{"type":"user.message","content":[{"type":"text","text":"say hi"}]}]}`
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/"+public.ExternalID+"/events", strings.NewReader(body))
+	req.Header.Set("Idempotency-Key", "canceled-input")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if ctx.Err() == nil || response.Code != http.StatusOK {
+		t.Fatalf("context error=%v handoff status=%d", ctx.Err(), response.Code)
+	}
+	var completed bool
+	err := app.pool.QueryRow(t.Context(), `SELECT handoff_completed FROM session_input_requests
+		WHERE workspace_uuid = $1 AND session_uuid = $2 AND request_key = $3`, code.WorkspaceUUID, public.UUID, "canceled-input").Scan(&completed)
+	if err != nil || !completed {
+		t.Fatalf("handoff completion=%t err=%v", completed, err)
+	}
+	var delivered int
+	for _, event := range app.workerEvents.Pending(code.ExternalID) {
+		if event.EventType == "user" {
+			delivered++
+		}
+	}
+	if delivered != 1 {
+		t.Fatalf("got %d user messages after cancellation", delivered)
+	}
+}
+
+func TestBrainClaimInputSurvivesLostPubAck(t *testing.T) {
+	app := newBrainClaimApp(t)
+	code, public := prepareBrainClaimSession(t, app)
+	broker := &failingPubAckBroker{MemoryBroker: workerevents.NewMemory(), failNext: true}
+	service := newCodeSessionService(app, broker, nil)
+	event := db.SessionEvent{
+		EventType: "user.message", ExternalID: "sevt_input", CreatedAt: time.Now().UTC(),
+		Payload: json.RawMessage(`{"type":"user.message","id":"sevt_input","content":[{"type":"text","text":"say hi"}]}`),
+	}
+	if err := service.QueuePublicSessionEvents(t.Context(), public, []db.SessionEvent{event}); err != nil {
+		t.Fatalf("handoff failed after lost PubAck: %v", err)
+	}
+	if pending := broker.Pending(code.ExternalID); len(pending) != 1 || pending[0].PayloadEventID != event.ExternalID {
+		t.Fatalf("expected one copy of the input, got %d", len(pending))
+	}
+}
+
+func TestBrainClaimFailedInputDoesNotBlockNextTurn(t *testing.T) {
+	app := newBrainClaimApp(t)
+	code, public := prepareBrainClaimSession(t, app)
+	const body = `{"events":[{"type":"user.message","content":[{"type":"text","text":"say hi"}]}]}`
+	sendSessionEvents(t, app, public.ExternalID, body, defaultTestKey)
+	claim, found := claimBrainWorker(t, app, "failed", 0)
+	if !found || releaseBrainClaim(t, app, claim, "failed", "permanent") != http.StatusOK {
+		t.Fatal("could not exhaust first input")
+	}
+	assertBrainClaimFailurePublished(t, app, code, public)
+	accepted := sendSessionEvents(t, app, public.ExternalID, body, defaultTestKey)
+	next, found := claimBrainWorker(t, app, "next", 0)
+	if !found || registerBrainWorker(t, app, next) != http.StatusOK {
+		t.Fatal("could not start next turn")
+	}
+	epoch := strconv.FormatInt(next.WorkerEpoch, 10)
+	postCodeSessionWorkerEvents(t, app, code.ExternalID, internalPayloadRequest(epoch, `{"type":"result","uuid":"early-result","is_error":false}`))
+	if stored, _, err := app.db.GetSession(t.Context(), code.WorkspaceUUID, public.ExternalID); err != nil || stored.Status != "running" {
+		t.Fatalf("unprocessed new input did not block idle: status=%q err=%v", stored.Status, err)
+	}
+	inputID := sessionEventStringField(t, accepted.Data[0], "id")
+	if _, err := app.db.ProcessSessionInputsForWorker(t.Context(), code, next.WorkerEpoch, []string{inputID}); err != nil {
+		t.Fatal(err)
+	}
+	postCodeSessionWorkerEvents(t, app, code.ExternalID, internalPayloadRequest(epoch, `{"type":"result","uuid":"next-result","is_error":false}`))
+	stored, _, err := app.db.GetSession(t.Context(), code.WorkspaceUUID, public.ExternalID)
+	if err != nil || stored.Status != "idle" {
+		t.Fatalf("failed input held the next completed turn in %q, err=%v", stored.Status, err)
+	}
+}
+
+func TestBrainClaimChildFailureCannotSettlePrimaryInput(t *testing.T) {
+	app := newBrainClaimApp(t)
+	code, public := prepareBrainClaimSession(t, app)
+	sendSessionEvents(t, app, public.ExternalID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"still pending"}]}]}`, defaultTestKey)
+	claim, found := claimBrainWorker(t, app, "worker", 0)
+	if !found || registerBrainWorker(t, app, claim) != http.StatusOK {
+		t.Fatal("could not register worker")
+	}
+	epoch := strconv.FormatInt(claim.WorkerEpoch, 10)
+	postCodeSessionWorkerEvents(t, app, code.ExternalID, internalPayloadRequest(epoch,
+		`{"type":"session.thread_status_running","uuid":"child-start","session_thread_id":"sthr_child"}`,
+		`{"type":"session.thread_status_idle","uuid":"child-failed","session_thread_id":"sthr_child","stop_reason":{"type":"retries_exhausted"}}`))
+	postCodeSessionWorkerEvents(t, app, code.ExternalID, internalPayloadRequest(epoch, `{"type":"result","uuid":"primary-result","is_error":false}`))
+	if status := retrieveSession(t, app, public.ExternalID, defaultTestKey).Status; status != "running" {
+		t.Fatalf("child failure bypassed pending primary input: %s", status)
 	}
 }

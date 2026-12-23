@@ -57,9 +57,10 @@ test("heartbeat configuration must renew the worker lease before it expires", ()
 });
 
 test("max active sessions configuration bounds active concurrency and rejects invalid values", () => {
-  expect(readMaxActiveSessions(1000, {})).toBe(24);
+  expect(readMaxActiveSessions(1000, {})).toBe(1000);
   expect(readMaxActiveSessions(8, {})).toBe(8);
   expect(readMaxActiveSessions(1000, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: " 64 " })).toBe(64);
+  expect(readMaxActiveSessions(1000, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: "24" })).toBe(24);
   expect(readMaxActiveSessions(32, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: "64" })).toBe(32);
   for (const value of ["0", "-1", "1.5", " ", "many"])
     expect(() => readMaxActiveSessions(100, { OMA_BRAIN_MAX_ACTIVE_SESSIONS: value })).toThrow(ConfigurationError);

@@ -42,20 +42,6 @@ func (i orderedPairingIngress) ConfirmSelfPairing(ctx context.Context, in identi
 	})
 }
 
-type orderedPairingDirectory struct{}
-
-func (orderedPairingDirectory) ResolveEnvOAuthProvider(_ context.Context, key string) (vaults.EnvOAuthProviderSnapshot, error) {
-	name := strings.TrimPrefix(key, "custom:")
-	return testPairingProvider(key, name), nil
-}
-
-func testPairingProvider(key, name string) vaults.EnvOAuthProviderSnapshot {
-	return vaults.EnvOAuthProviderSnapshot{
-		ProviderKey: key, Name: name, Version: 1, DefaultSecretName: strings.ToUpper(name) + "_TOKEN", NetworkingType: "unrestricted", Enabled: true, Configured: true,
-		AuthorizeEndpoint: "https://example.com/authorize", TokenEndpoint: "https://example.com/token", ClientID: name, TokenEndpointAuthMethod: "client_secret_post", TokenEndpointEncoding: "json",
-	}
-}
-
 type orderedPairingAdapter struct {
 	groupCardAdapter
 	inputID string
@@ -153,7 +139,11 @@ func orderedPairingWorker(t *testing.T) (*Service, *channelWorker, *orderedPairi
 	w.supervisor.oauthOrigin = "https://console.example.com"
 	w.supervisor.cipher = testCipher(t)
 	s := &Service{store: store, supervisor: w.supervisor}
-	s.WithOAuthProviders(orderedPairingDirectory{}, nil)
+	s.WithOAuthProviders(personalOAuthDirectory{
+		testPairingProvider("custom:docs", "docs"),
+		testPairingProvider("custom:existing", "existing"),
+		testPairingProvider("custom:calendar", "calendar"),
+	}, nil)
 	return s, w, adapter
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
@@ -14,6 +15,29 @@ import (
 
 const demandMounts = `{"personal_oauth_providers":[{"provider":"custom:docs","trigger":"on_demand"}]}`
 const mixedMounts = `{"personal_oauth_providers":[{"provider":"custom:docs","trigger":"on_demand"},{"provider":"custom:example","trigger":"pairing"}]}`
+const unavailableMounts = `{"personal_oauth_providers":[{"provider":"custom:missing","trigger":"pairing"},{"provider":"custom:docs","trigger":"on_demand"}]}`
+
+type personalOAuthDirectory []vaults.EnvOAuthProviderSnapshot
+
+func (d personalOAuthDirectory) ResolveEnvOAuthProvider(_ context.Context, key string) (vaults.EnvOAuthProviderSnapshot, error) {
+	for _, p := range d {
+		if p.ProviderKey == key {
+			return p, nil
+		}
+	}
+	return vaults.EnvOAuthProviderSnapshot{}, vaults.ErrEnvOAuthProviderUnavailable
+}
+
+func (d personalOAuthDirectory) ListProviders(context.Context) ([]vaults.EnvOAuthProviderSnapshot, error) {
+	return d, nil
+}
+
+func testPairingProvider(key, name string) vaults.EnvOAuthProviderSnapshot {
+	return vaults.EnvOAuthProviderSnapshot{
+		ProviderKey: key, Name: name, Version: 1, DefaultSecretName: strings.ToUpper(name) + "_TOKEN", NetworkingType: "unrestricted", Enabled: true, Configured: true,
+		AuthorizeEndpoint: "https://example.com/authorize", TokenEndpoint: "https://example.com/token", ClientID: name, TokenEndpointAuthMethod: "client_secret_post", TokenEndpointEncoding: "json",
+	}
+}
 
 func TestPersonalOAuthMutation(t *testing.T) {
 	for _, tc := range []struct {
@@ -24,6 +48,8 @@ func TestPersonalOAuthMutation(t *testing.T) {
 		{"重复", "", `[{"provider":"custom:docs","trigger":"pairing"},{"provider":"custom:docs","trigger":"on_demand"}]`, "pairing", "pairing", nil},
 		{"授权时机", "", `[{"provider":"custom:docs","trigger":"other"}]`, "pairing", "pairing", nil},
 		{"首次授权变量冲突", "", `[{"provider":"custom:a","trigger":"pairing"},{"provider":"custom:same","trigger":"pairing"}]`, "pairing", "pairing", nil},
+		{"新增项与保留项变量冲突", `{"pairing_oauth_provider":"custom:a"}`, `[{"provider":"custom:same","trigger":"pairing"},{"provider":"custom:a","trigger":"pairing"}]`, "pairing", "pairing", nil},
+		{"修改不可用客户端的时机", unavailableMounts, `[{"provider":"custom:missing","trigger":"on_demand"}]`, "pairing", "pairing", nil},
 		{"多个首次授权", "", `[{"provider":"custom:b","trigger":"pairing"},{"provider":"custom:docs","trigger":"on_demand"},{"provider":"custom:a","trigger":"pairing"}]`, "pairing", "pairing", []personalOAuthProvider{{"custom:b", "pairing"}, {"custom:docs", "on_demand"}, {"custom:a", "pairing"}}},
 		{"兼容字段必须匹配首项", "", `{"personal_oauth_providers":[{"provider":"custom:a","trigger":"pairing"},{"provider":"custom:b","trigger":"pairing"}],"pairing_oauth_provider":"custom:b"}`, "pairing", "pairing", nil},
 		{"客户端不可用", "", `[{"provider":"custom:missing","trigger":"on_demand"}]`, "pairing", "pairing", nil},
@@ -31,6 +57,10 @@ func TestPersonalOAuthMutation(t *testing.T) {
 		{"固定身份", "", demandMounts, "pairing", "fixed", nil},
 		{"冲突", "", `{"personal_oauth_providers":[],"pairing_oauth_provider":"custom:docs"}`, "pairing", "pairing", nil},
 		{"清空", mixedMounts, `[]`, "pairing", "pairing", []personalOAuthProvider{}},
+		{"同时清空兼容字段与列表", mixedMounts, `{"personal_oauth_providers":[],"pairing_oauth_provider":""}`, "pairing", "pairing", []personalOAuthProvider{}},
+		{"省略两字段保留列表", mixedMounts, `{}`, "pairing", "pairing", []personalOAuthProvider{{"custom:docs", "on_demand"}, {"custom:example", "pairing"}}},
+		{"保留不可用首次项删除按需项", unavailableMounts, `[{"provider":"custom:missing","trigger":"pairing"}]`, "pairing", "pairing", []personalOAuthProvider{{"custom:missing", "pairing"}}},
+		{"保留不可用首次项新增按需项", unavailableMounts, `[{"provider":"custom:b","trigger":"on_demand"},{"provider":"custom:missing","trigger":"pairing"}]`, "pairing", "pairing", []personalOAuthProvider{{"custom:b", "on_demand"}, {"custom:missing", "pairing"}}},
 		{"旧记录", `{"pairing_oauth_provider":"custom:a"}`, `{}`, "pairing", "pairing", []personalOAuthProvider{{"custom:a", "pairing"}}},
 		{"旧字段更新", mixedMounts, `{"pairing_oauth_provider":"custom:b"}`, "pairing", "pairing", []personalOAuthProvider{{"custom:docs", "on_demand"}, {"custom:b", "pairing"}}},
 		{"旧字段清空", mixedMounts, `{"pairing_oauth_provider":""}`, "pairing", "pairing", []personalOAuthProvider{{"custom:docs", "on_demand"}}},
@@ -48,14 +78,12 @@ func TestPersonalOAuthMutation(t *testing.T) {
 			if err := json.Unmarshal([]byte(body), &input); err != nil {
 				t.Fatal(err)
 			}
-			supervisor := &runtimeSupervisor{pairingProvider: func(_ context.Context, key string) (string, error) {
-				if key == "custom:same" {
-					return "custom:a", nil
-				}
-				if key == "custom:missing" {
-					return "", vaults.ErrEnvOAuthProviderUnavailable
-				}
-				return key, nil
+			supervisor := &runtimeSupervisor{oauthDirectory: personalOAuthDirectory{
+				testPairingProvider("custom:a", "a"),
+				testPairingProvider("custom:same", "a"),
+				testPairingProvider("custom:b", "b"),
+				testPairingProvider("custom:docs", "docs"),
+				testPairingProvider("custom:example", "example"),
 			}}
 			s := testLocalService(&fakeLocalStore{}, nil, supervisor, nil)
 			record := db.ChannelRecord{Mode: tc.mode, ExecutionMode: &tc.execution, Mounts: tc.previous}
@@ -73,6 +101,39 @@ func TestPersonalOAuthMutation(t *testing.T) {
 			got := view["personal_oauth_providers"].([]personalOAuthProvider)
 			if got == nil || !slices.Equal(got, tc.want) || view["pairing_oauth_provider"] != pairingOAuthKey(tc.want) {
 				t.Fatalf("回显错误 %v", view)
+			}
+		})
+	}
+}
+
+func TestRetainedDisabledPairingProvider(t *testing.T) {
+	disabled := testPairingProvider("custom:disabled", "shared")
+	disabled.Enabled = false
+	s := &localService{runtime: &runtimeSupervisor{oauthDirectory: personalOAuthDirectory{
+		disabled,
+		testPairingProvider("custom:conflict", "shared"),
+		testPairingProvider("custom:other", "other"),
+	}}}
+	first := personalOAuthProvider{"custom:disabled", "pairing"}
+	demand := personalOAuthProvider{"custom:conflict", "on_demand"}
+	conflict := personalOAuthProvider{"custom:conflict", "pairing"}
+	other := personalOAuthProvider{"custom:other", "pairing"}
+	existing := []personalOAuthProvider{first, demand}
+	for _, tc := range []struct {
+		name  string
+		items []personalOAuthProvider
+		want  error
+	}{
+		{"按需改为首次时与停用项冲突", []personalOAuthProvider{first, conflict}, errPairingOAuthSecretConflict},
+		{"停用项不可修改时机", []personalOAuthProvider{{first.Provider, "on_demand"}}, vaults.ErrEnvOAuthProviderUnavailable},
+		{"删除按需项", []personalOAuthProvider{first}, nil},
+		{"调整顺序", []personalOAuthProvider{demand, first}, nil},
+		{"新增不同变量的首次项", []personalOAuthProvider{other, first}, nil},
+		{"替换掉停用项可复用变量名", []personalOAuthProvider{conflict}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := s.validatePersonalOAuth(t.Context(), tc.items, existing); !errors.Is(err, tc.want) {
+				t.Fatalf("得到 %v，期望 %v", err, tc.want)
 			}
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
 type personalOAuthProvider struct {
@@ -61,8 +62,12 @@ func (s *localService) applyPersonalOAuth(ctx context.Context, record *db.Channe
 
 func (s *localService) validatePersonalOAuth(ctx context.Context, providers, existing []personalOAuthProvider) error {
 	seen := make(map[string]bool, len(providers))
-	pairingSecrets := make(map[string]bool)
-	changed := !slices.Equal(providers, existing)
+	previous := make(map[string]string, len(existing))
+	for _, item := range existing {
+		previous[item.Provider] = item.Trigger
+	}
+	retained := make(map[string]bool)
+	addedSecrets := make(map[string]bool)
 	for _, item := range providers {
 		if item.Provider == "" || seen[item.Provider] {
 			return errPersonalOAuthProvider
@@ -71,18 +76,36 @@ func (s *localService) validatePersonalOAuth(ctx context.Context, providers, exi
 		if item.Trigger != "pairing" && item.Trigger != "on_demand" {
 			return errPersonalOAuthTrigger
 		}
-		if !changed || item.Trigger == "on_demand" && slices.Contains(existing, item) {
+		if previous[item.Provider] == item.Trigger {
+			if item.Trigger == "pairing" {
+				retained[item.Provider] = true
+			}
 			continue
 		}
-		secret, err := s.runtime.pairingProvider(ctx, item.Provider)
+		p, err := s.runtime.oauthDirectory.ResolveEnvOAuthProvider(ctx, item.Provider)
 		if err != nil {
 			return err
 		}
+		if p.ProviderKey != item.Provider || p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
+			return vaults.ErrEnvOAuthProviderUnavailable
+		}
 		if item.Trigger == "pairing" {
-			if pairingSecrets[secret] {
+			if addedSecrets[p.DefaultSecretName] {
 				return errPairingOAuthSecretConflict
 			}
-			pairingSecrets[secret] = true
+			addedSecrets[p.DefaultSecretName] = true
+		}
+	}
+	if len(addedSecrets) == 0 || len(retained) == 0 {
+		return nil
+	}
+	directory, err := s.runtime.oauthDirectory.ListProviders(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range directory {
+		if retained[p.ProviderKey] && addedSecrets[p.DefaultSecretName] {
+			return errPairingOAuthSecretConflict
 		}
 	}
 	return nil

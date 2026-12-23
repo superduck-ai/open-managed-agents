@@ -23,19 +23,10 @@ type OAuthTarget struct {
 	Continuation *db.OAuthContinuation
 }
 
-func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderResolver, startMCP func(context.Context, OAuthTarget) (string, error)) *Service {
+func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderDirectory, startMCP func(context.Context, OAuthTarget) (string, error)) *Service {
 	s.oauthProviders, s.startMCPOAuth = providers, startMCP
 	s.supervisor.pairingPrompt = s.promptPairingOAuth
-	s.supervisor.pairingProvider = func(ctx context.Context, key string) (string, error) {
-		p, err := providers.ResolveEnvOAuthProvider(ctx, key)
-		if err != nil {
-			return "", err
-		}
-		if p.ProviderKey != key || p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
-			return "", errors.New("OAuth 客户端不可用")
-		}
-		return p.DefaultSecretName, nil
-	}
+	s.supervisor.oauthDirectory = providers
 	return s
 }
 

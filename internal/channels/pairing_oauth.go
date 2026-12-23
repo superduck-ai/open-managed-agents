@@ -199,7 +199,7 @@ func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessag
 		return err
 	}
 	closeErr := stream.Close(ctx)
-	if ready != nil && receipt.Reconnect {
+	if ready != nil {
 		connected, err := ready()
 		if err != nil {
 			return errors.Join(closeErr, err)

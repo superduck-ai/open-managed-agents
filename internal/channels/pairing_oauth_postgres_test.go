@@ -45,6 +45,7 @@ func (i orderedPairingIngress) ConfirmSelfPairing(ctx context.Context, in identi
 
 type orderedPairingAdapter struct {
 	groupCardAdapter
+	onOpen  func()
 	inputID string
 	keys    []string
 	queued  []channelMessage
@@ -59,6 +60,9 @@ func (*orderedPairingAdapter) OAuthUserID(_ context.Context, token string) (stri
 }
 
 func (a *orderedPairingAdapter) OpenReply(ctx context.Context, msg *channelMessage, initial ...contracts.Reply) (channelReplyStream, error) {
+	if a.onOpen != nil {
+		a.onOpen()
+	}
 	a.inputID = initial[0].Interactions[0].Value.SourceID
 	a.keys = append(a.keys, initial[0].DeliveryKey)
 	return a.groupCardAdapter.OpenReply(ctx, msg, initial...)
@@ -359,5 +363,28 @@ func TestNextTurnOAuthPostgres(t *testing.T) {
 	exec(`INSERT INTO session_events(external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,event_type,payload) VALUES ('evt_stop',$1,$2,$3,'sesn_next','user.interrupt','{}')`, org, ws, sid)
 	if _, err = w.inputSession(ctx, &msg, scopeKey); !errors.Is(err, errChannelExecutionHeld) {
 		t.Fatalf("stopped: %v", err)
+	}
+}
+
+func TestPendingPairingOAuthPostgres(t *testing.T) {
+	ctx := t.Context()
+	s, w, a, _ := orderedPairingWorker(t)
+	savePairingCredential(t, s, w.record, "existing", "")
+	a.onOpen = func() {
+		a.onOpen = nil
+		savePairingCredential(t, s, w.record, "docs", "")
+	}
+	msg := &channelMessage{MessageID: "concurrent", ChatID: "room", ChatType: "p2p", UserID: "alice", Content: "原消息"}
+	if err := w.receiveChannelMessage(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	w.restoreInputs(ctx)
+	w.restoreInputs(ctx)
+	if a.opens != 2 || len(a.queued) != 0 || !strings.Contains(a.card, "provider=custom%3Acalendar") {
+		t.Fatalf("首次授权在发卡时完成，未进入下一项授权: opens=%d queued=%d", a.opens, len(a.queued))
+	}
+	row, err := s.store.PairingOAuthInput(ctx, w.inputScope(), a.inputID)
+	if err != nil || row.State != "pairing_wait" || !strings.Contains(row.Payload, "custom:calendar") {
+		t.Fatalf("下一项授权未正确等待: %s %v", row.State, err)
 	}
 }

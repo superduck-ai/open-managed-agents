@@ -17,6 +17,9 @@ func (w *channelWorker) handleMessage(ctx context.Context, msg *channelMessage, 
 	}
 	if msg.ThreadID != "" && isDirectTopicScope(msg.ChatType, scopeKey) {
 		msg.ThreadReplyTo = msg.MessageID
+		if msg.OAuthTurn != nil {
+			msg.ThreadReplyTo = msg.OAuthTurn.ReplyTo
+		}
 	}
 	text := msg.Content
 	if text == "" && len(msg.Resources) == 0 && msg.QuoteID == "" && (msg.Input == nil || msg.Input.State != "accepted") {

@@ -1,11 +1,29 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mapper namespace="ChannelInputMapper">
-  <sql id="columns">i.uuid, i.message_id, i.scope_key, i.payload::text AS payload, i.state,
-    i.session_external_id, COALESCE(i.prepared_content::text, '') AS prepared_content,
+  <sql id="columns">i.uuid, i.message_id, i.scope_key, CAST(i.payload AS text) AS payload, i.state,
+    i.session_external_id, COALESCE(CAST(i.prepared_content AS text), '') AS prepared_content,
     i.input_event_id, i.lease_owner, i.lease_until</sql>
   <sql id="scope">i.organization_uuid=#{scope.OrganizationUUID} AND i.workspace_uuid=#{scope.WorkspaceUUID}
     AND i.channel_uuid=#{scope.ChannelUUID} AND i.channel_type=#{scope.ChannelType} AND i.account_id=#{scope.AccountID}</sql>
   <sql id="owned"><include refid="scope"/> AND i.uuid=#{inputUUID} AND i.lease_owner=#{owner} AND i.lease_until&gt;now()</sql>
+  <select id="OAuthOrigin" result="optional">
+    SELECT <include refid="columns"/> FROM channel_inputs i
+    WHERE <include refid="scope"/> AND i.scope_key=#{scopeKey} AND i.session_external_id=#{sessionID}
+      AND i.state IN ('accepted','handed_off') AND i.input_event_id&lt;&gt;''
+      AND i.input_event_id=(
+        SELECT e.external_id FROM session_events e
+        WHERE e.organization_uuid=#{scope.OrganizationUUID} AND e.workspace_uuid=#{scope.WorkspaceUUID}
+          AND e.session_external_id=#{sessionID} AND e.deleted_at IS NULL
+          AND e.event_type IN ('user.message','user.interrupt','session.status_terminated')
+        ORDER BY e.id DESC LIMIT 1
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM channel_inputs n WHERE n.organization_uuid=#{scope.OrganizationUUID}
+          AND n.workspace_uuid=#{scope.WorkspaceUUID} AND n.channel_uuid=#{scope.ChannelUUID}
+          AND n.channel_type=#{scope.ChannelType} AND n.account_id=#{scope.AccountID}
+          AND n.scope_key=#{scopeKey} AND n.id&gt;i.id AND n.parent_uuid IS NULL AND n.payload->'oauth_turn' IS NULL
+      )
+  </select>
   <select id="Insert" result="optional">
     WITH changed AS (
       INSERT INTO channel_inputs(organization_uuid,workspace_uuid,channel_uuid,channel_type,account_id,message_id,scope_key,payload)

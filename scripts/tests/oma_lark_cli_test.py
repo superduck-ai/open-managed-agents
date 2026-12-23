@@ -37,6 +37,15 @@ class LarkCLITest(unittest.TestCase):
                 self.invoke(*ARGS)
         self.execute.assert_not_called()
 
+    def test_pending_ends_turn_without_starting_cli(self):
+        os.environ[TOKEN] = "oma_ph_mounted"
+        self.urlopen.return_value = io.BytesIO(b'{"authorization_pending":true}')
+        with self.assertRaisesRegex(SystemExit, "尚未执行"):
+            self.invoke(*ARGS)
+        self.assertEqual(self.urlopen.call_args.args[0].headers["X-oma-oauth-mode"], "next-turn")
+        self.assertNotIn(TOKEN, os.environ)
+        self.execute.assert_not_called()
+
     def test_wrong_binding_or_token_rejected(self):
         for key, value in (("authorized", False), ("secret_name", "OTHER"), ("placeholder", "invalid")):
             self.reply(**{key: value})

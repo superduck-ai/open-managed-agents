@@ -284,6 +284,7 @@ func NewServer(deps ServerDeps) *Server {
 		return s.sessions.CreateChannelSession(ctx, principal, payload, binding)
 	})
 	s.codeSessions.WithOAuthCredentials(s.sessions.WaitForOAuthCredential)
+	s.sessions.WithOAuthTurn(channelService.QueueOAuthTurn)
 	channelService.WithOAuthProviders(envOAuthProviders, vaultInjector.PrepareEnvOAuthCredential, s.startChannelMCPOAuth)
 	codeSessionService.WithToolOAuthAvailability(channelService.AllowsToolOAuth)
 	codeSessionService.WithEnvOAuthProviderPolicy(channelService.AllowedEnvOAuthProviders)

@@ -45,7 +45,7 @@ func (h *Handler) handleSandboxOAuth(w http.ResponseWriter, r *http.Request) {
 		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
 		CodeSessionID: claims.SessionID, SandboxUUID: claims.SandboxUUID, ThreadID: "root", CallID: input.ParentCallID,
 	})
-	if err != nil || parent.SandboxUUID == nil || *parent.SandboxUUID != claims.SandboxUUID || parent.State != "running" || parent.ToolName != "bash" || parent.UUID != r.Header.Get("X-OMA-Tool-Call") || input.InvocationID == "" {
+	if err != nil || parent.SandboxUUID == nil || *parent.SandboxUUID != claims.SandboxUUID || parent.State != "running" || parent.CancelRequestedAt != nil || parent.ToolName != "bash" || parent.UUID != r.Header.Get("X-OMA-Tool-Call") || input.InvocationID == "" {
 		httpapi.WriteError(w, r, httpapi.NewError(http.StatusForbidden, "permission_error", "OAuth request requires its running Bash call"))
 		return
 	}
@@ -79,21 +79,8 @@ func (h *Handler) handleSandboxOAuth(w http.ResponseWriter, r *http.Request) {
 		input.Provider = provider.ProviderKey
 		input.ProviderName = provider.Name
 	}
-	report := db.SandboxToolCallReport{Scope: db.SandboxToolCallScope{
-		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
-		CodeSessionID: claims.SessionID, SandboxUUID: claims.SandboxUUID,
-	}, CallUUID: parent.UUID, Attempt: parent.Attempt, Event: "oauth_wait"}
-	if _, err := h.db.ReportSandboxToolCall(r.Context(), report); err != nil {
-		h.errorAdapter.Write(w, r, toolCallOperationError(err))
-		return
-	}
-	result, err := h.oauthCredentials(r.Context(), code, *input, h.prepareEnvOAuth)
-	resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-	defer cancel()
-	report.Event = "oauth_resume"
-	if _, resumeErr := h.db.ReportSandboxToolCall(resumeCtx, report); err == nil {
-		err = resumeErr
-	}
+	input.NextTurn = r.Header.Get("X-OMA-OAuth-Mode") == "next-turn"
+	result, err := h.requestSandboxCredential(r.Context(), claims, code, *input, parent)
 	if err != nil {
 		if errors.Is(err, errInteractiveToolOAuthUnavailable) {
 			httpapi.WriteError(w, r, toolOAuthAuthenticationFailed())
@@ -110,6 +97,27 @@ func (h *Handler) handleSandboxOAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpapi.WriteJSON(w, http.StatusOK, result)
+}
+
+func (h *Handler) requestSandboxCredential(ctx context.Context, claims SessionCredentialClaims, code db.CodeSession, input OAuthRequest, parent db.SandboxToolCall) (json.RawMessage, error) {
+	if input.NextTurn {
+		return h.oauthCredentials(ctx, code, input, h.prepareEnvOAuth)
+	}
+	report := db.SandboxToolCallReport{Scope: db.SandboxToolCallScope{
+		OrganizationUUID: claims.OrganizationUUID, WorkspaceUUID: claims.WorkspaceUUID,
+		CodeSessionID: claims.SessionID, SandboxUUID: claims.SandboxUUID,
+	}, CallUUID: parent.UUID, Attempt: parent.Attempt, Event: "oauth_wait"}
+	if _, err := h.db.ReportSandboxToolCall(ctx, report); err != nil {
+		return nil, toolCallOperationError(err)
+	}
+	result, err := h.oauthCredentials(ctx, code, input, h.prepareEnvOAuth)
+	resumeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	report.Event = "oauth_resume"
+	if _, resumeErr := h.db.ReportSandboxToolCall(resumeCtx, report); err == nil && resumeErr != nil {
+		return nil, toolCallOperationError(resumeErr)
+	}
+	return result, err
 }
 
 func (h *Handler) sandboxOAuthCredential(ctx context.Context, claims SessionCredentialClaims, input OAuthRequest, access EnvOAuthAccess) (*db.VaultCredential, error) {

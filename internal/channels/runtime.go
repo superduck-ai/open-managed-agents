@@ -67,6 +67,7 @@ type runtimeSupervisor struct {
 	personalVaultLookup   func(context.Context, db.ChannelRecord, string) (string, bool, error)
 	agentEnvironment      func(context.Context, string, string, string) (string, error)
 	oauthDirectory        vaults.EnvOAuthProviderDirectory
+	oauthTurns            *Service
 	pairingPrompt         func(context.Context, *channelWorker, *channelMessage) (bool, error)
 	oauthOrigin           string
 	fileMaxBytes          int64

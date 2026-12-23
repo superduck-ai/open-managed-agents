@@ -53,6 +53,7 @@ func (s *Service) allowsToolOAuth(ctx context.Context, code db.CodeSession) bool
 }
 
 type OAuthRequest struct {
+	NextTurn       bool   `json:"-"`
 	ResumeThreadID string `json:"-"`
 	ResumeEventID  string `json:"-"`
 	Kind           string `json:"kind"`

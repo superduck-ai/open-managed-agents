@@ -35,7 +35,7 @@ def authorize():
     request = Request(
         "http://oma.internal/oauth",
         data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "X-OMA-Tool-Call": tool},
+        headers={"Content-Type": "application/json", "X-OMA-Tool-Call": tool, "X-OMA-OAuth-Mode": "next-turn"},
     )
     try:
         with urlopen(request) as response:
@@ -45,6 +45,8 @@ def authorize():
         sys.exit(f"OMA authorization failed (HTTP {exc.code}).")
     except (OSError, ValueError):
         sys.exit("OMA authorization unavailable.")
+    if isinstance(result, dict) and result.get("authorization_pending") is True:
+        sys.exit("飞书授权已请求，本次飞书命令尚未执行。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。")
     if not isinstance(result, dict) or result.get("authorized") is not True or result.get("secret_name") != TOKEN:
         sys.exit("Unexpected OMA authorization response.")
     placeholder = result.get("placeholder")

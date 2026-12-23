@@ -244,8 +244,13 @@ func (s *Service) pairingOAuthTarget(ctx context.Context, c *db.OAuthContinuatio
 	if err != nil {
 		return target, w, row, err
 	}
-	if !current.Enabled || current.EntryClosed || current.AppID != w.record.AppID || current.ExecutionMode == nil || *current.ExecutionMode != "pairing" || current.Mode != "pairing" {
+	if !activePairingChannel(current) || current.AppID != w.record.AppID {
 		return target, w, row, db.ErrInvalidState
+	}
+	if msg.OAuthTurn != nil {
+		msg.Input = &row
+		t, err := s.oauthTurnTarget(ctx, current, &msg, c)
+		return t, w, row, err
 	}
 	if !receipt.matches(parseChannelMounts(current.Mounts), c.PairingProvider) {
 		return target, w, row, db.ErrInvalidState
@@ -327,6 +332,10 @@ func (s *Service) CompletePairingOAuth(ctx context.Context, workspace string, c 
 	}
 	if row.State != "pairing_wait" {
 		return nil
+	}
+	if t.Request.NextTurn {
+		_, err := w.resumePairingInput(ctx, db.ChannelPairingResume{MessageID: row.MessageID, ScopeKey: row.ScopeKey, ActorID: t.Scope.ActorID, PairingID: receipt.PairingID})
+		return err
 	}
 	msg := &channelMessage{UserID: t.Scope.ActorID, ChatID: t.Scope.ChatID, ChatType: "p2p"}
 	if t.Scope.ChatType == "group" {

@@ -113,6 +113,15 @@ func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool
 }
 
 func (s *Service) OAuthContext(ctx context.Context, channelID, sessionID string) (OAuthContext, error) {
+	scope, err := s.boundOAuthContext(ctx, channelID, sessionID)
+	if err != nil {
+		return OAuthContext{}, err
+	}
+	scope.APIKey, err = s.supervisor.apiKey(ctx, scope.Channel)
+	return scope, err
+}
+
+func (s *Service) boundOAuthContext(ctx context.Context, channelID, sessionID string) (OAuthContext, error) {
 	s.supervisor.mu.Lock()
 	worker := s.supervisor.workers[channelID]
 	s.supervisor.mu.Unlock()
@@ -145,9 +154,5 @@ func (s *Service) OAuthContext(ctx context.Context, channelID, sessionID string)
 	if err != nil || !allowed {
 		return OAuthContext{}, errors.Join(db.ErrNotFound, err)
 	}
-	key, err := s.supervisor.apiKey(ctx, worker.record)
-	if err != nil {
-		return OAuthContext{}, err
-	}
-	return OAuthContext{Channel: worker.record, Session: session, ActorID: metadata["actor_id"], ChatID: chatID, ChatType: metadata["chat_type"], APIKey: key, adapter: worker.adapter}, nil
+	return OAuthContext{Channel: worker.record, Session: session, ActorID: metadata["actor_id"], ChatID: chatID, ChatType: metadata["chat_type"], adapter: worker.adapter}, nil
 }

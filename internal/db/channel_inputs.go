@@ -55,6 +55,14 @@ type ChannelInputAdvance struct {
 	InputEventID      string
 }
 
+func (d *DB) ChannelOAuthOrigin(ctx context.Context, scope ChannelInputScope, scopeKey, sessionID string) (ChannelInput, error) {
+	row, found, err := NewChannelInputMapper(d.mapperDB).OAuthOrigin(ctx, scope, scopeKey, sessionID)
+	if err == nil && !found {
+		return row, ErrNotFound
+	}
+	return row, err
+}
+
 func (d *DB) ReceiveChannelInput(ctx context.Context, scope ChannelInputScope, input ChannelInput) (ChannelInput, bool, error) {
 	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input)
 }

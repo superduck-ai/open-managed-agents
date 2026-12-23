@@ -68,6 +68,10 @@ func (h *Handler) ResolveOAuthResult(ctx context.Context, sessionID, requestID s
 	return h.db.CompleteSessionInputRequestHandoff(ctx, session, *idempotency)
 }
 
+func (h *Handler) WithOAuthTurn(queue func(context.Context, db.CodeSession, codesessions.OAuthRequest) error) {
+	h.queueOAuthTurn = queue
+}
+
 func (h *Handler) WaitForOAuthCredential(ctx context.Context, code db.CodeSession, input codesessions.OAuthRequest, prepare func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
 	if input.Kind != "env_oauth" && input.ResumeEventID == "" {
 		return nil, errors.New("CLI 入口只支持 ENV OAuth")
@@ -78,6 +82,15 @@ func (h *Handler) WaitForOAuthCredential(ctx context.Context, code db.CodeSessio
 		} else if err != nil || result != nil {
 			return result, err
 		}
+	}
+	if input.NextTurn {
+		if h.queueOAuthTurn == nil || input.Kind != "env_oauth" {
+			return nil, oauthAuthorizationIncomplete()
+		}
+		if err := h.queueOAuthTurn(ctx, code, input); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`{"authorization_pending":true}`), nil
 	}
 	return h.waitForOAuthResult(ctx, code, input, prepare)
 }

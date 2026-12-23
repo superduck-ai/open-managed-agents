@@ -26,6 +26,7 @@ type OAuthTarget struct {
 func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderDirectory, prepare func(context.Context, db.VaultCredential) error, startMCP func(context.Context, OAuthTarget) (string, error)) *Service {
 	s.oauthProviders, s.prepareEnvOAuth, s.startMCPOAuth = providers, prepare, startMCP
 	s.supervisor.pairingPrompt = s.promptPairingOAuth
+	s.supervisor.oauthTurns = s
 	s.supervisor.oauthDirectory = providers
 	return s
 }

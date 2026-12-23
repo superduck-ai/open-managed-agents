@@ -14,7 +14,15 @@ type Attachment struct {
 	FileName string `json:"file_name"`
 }
 
+type OAuthTurn struct {
+	SessionID string `json:"session_id"`
+	OriginID  string `json:"origin_id"`
+	ReplyTo   string `json:"reply_to"`
+	Reason    string `json:"reason"`
+}
+
 type Message struct {
+	OAuthTurn       *OAuthTurn       `json:"oauth_turn,omitempty"`
 	MessageID       string           `json:"message_id"`
 	MessageIDs      []string         `json:"message_ids"`
 	ChatID          string           `json:"chat_id"`

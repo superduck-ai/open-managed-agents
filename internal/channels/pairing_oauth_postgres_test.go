@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/identities"
@@ -106,7 +107,7 @@ func pairingDatabase(t *testing.T) (*db.DB, *pgx.Conn) {
 	return store, conn
 }
 
-func orderedPairingWorker(t *testing.T) (*Service, *channelWorker, *orderedPairingAdapter) {
+func orderedPairingWorker(t *testing.T) (*Service, *channelWorker, *orderedPairingAdapter, *pgx.Conn) {
 	t.Helper()
 	store, conn := pairingDatabase(t)
 	ctx := t.Context()
@@ -144,7 +145,7 @@ func orderedPairingWorker(t *testing.T) (*Service, *channelWorker, *orderedPairi
 		testPairingProvider("custom:existing", "existing"),
 		testPairingProvider("custom:calendar", "calendar"),
 	}, func(context.Context, db.VaultCredential) error { return nil }, nil)
-	return s, w, adapter
+	return s, w, adapter, conn
 }
 
 func savePairingCredential(t *testing.T, s *Service, ch db.ChannelRecord, name, flowID string) string {
@@ -156,6 +157,9 @@ func savePairingCredential(t *testing.T, s *Service, ch db.ChannelRecord, name, 
 	}
 	now := time.Now().UTC()
 	key := strings.ToUpper(name) + "_TOKEN"
+	if name == "later" {
+		key = "LARKSUITE_CLI_USER_ACCESS_TOKEN"
+	}
 	cred := db.VaultCredential{
 		UUID: uuid.NewV4().String(), ExternalID: "vcrd_" + name, OrganizationUUID: ch.OrganizationUUID, WorkspaceUUID: ch.WorkspaceUUID,
 		VaultExternalID: vaultID, DisplayName: name, AuthType: "env_oauth", CredentialKey: key, Metadata: json.RawMessage(`{}`), CreatedAt: now, UpdatedAt: now,
@@ -197,7 +201,7 @@ func TestOrderedPairingOAuthPostgres(t *testing.T) {
 	for _, kind := range []string{"p2p", "group"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()
-			s, w, a := orderedPairingWorker(t)
+			s, w, a, _ := orderedPairingWorker(t)
 			ch := w.record
 			savePairingCredential(t, s, ch, "existing", "")
 			msg := &channelMessage{MessageID: "first", ChatID: "room", ChatType: kind, UserID: "alice", RootID: "topic", Content: "原消息"}
@@ -258,5 +262,102 @@ func TestOrderedPairingOAuthPostgres(t *testing.T) {
 				t.Fatalf("未按顺序授权或原消息重复投递 %v %+v", a.keys, a.queued)
 			}
 		})
+	}
+}
+
+func TestNextTurnOAuthPostgres(t *testing.T) {
+	ctx := t.Context()
+	s, w, a, conn := orderedPairingWorker(t)
+	ch := w.record
+	provider := testPairingProvider("custom:later", "later")
+	provider.DefaultSecretName = "LARKSUITE_CLI_USER_ACCESS_TOKEN"
+	s.WithOAuthProviders(personalOAuthDirectory{provider}, s.prepareEnvOAuth, nil)
+	vault, err := s.ensurePersonalVault(ctx, ch, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	org, ws := ch.OrganizationUUID, ch.WorkspaceUUID
+	const scopeKey = "chat:room"
+	const sessionID = "sesn_next"
+	sid := uuid.NewV4().String()
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := conn.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`INSERT INTO sessions (uuid,external_id,agent_uuid,organization_uuid,workspace_uuid,environment_uuid,agent_version,agent_snapshot,environment_external_id,agent_external_id,metadata,vault_ids) VALUES ($1,'sesn_next',gen_random_uuid(),$2,$3,gen_random_uuid(),1,'{}','env_test','agent_test',jsonb_build_object('app_id','app_test','channel_id','chnl_multi','actor_id','alice','chat_type','p2p','scope_id','chat:room','oauth_vault_id',$4::text),jsonb_build_array($4::text))`, sid, org, ws, vault)
+	exec(`INSERT INTO session_events(external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,event_type,payload) VALUES ('evt_msg',$1,$2,$3,'sesn_next','user.message','{}')`, org, ws, sid)
+	exec(`INSERT INTO channel_inputs(organization_uuid,workspace_uuid,channel_uuid,channel_type,account_id,message_id,scope_key,payload,state,session_external_id,input_event_id) VALUES ($1,$2,$3,'feishu','app_test','first','chat:room','{"chat_type":"p2p","user_id":"alice","message_id":"first","chat_id":"room"}','handed_off','sesn_next','evt_msg')`, org, ws, ch.UUID)
+	if err = s.store.SetChannelSessionBinding(ctx, ch.ExternalID, scopeKey, sessionID, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	code := db.CodeSession{WorkspaceUUID: ws, OrganizationUUID: org, SessionExternalID: sessionID}
+	req := codesessions.OAuthRequest{Provider: "custom:removed", TargetHost: "open.feishu.cn", SecretName: provider.DefaultSecretName, Reason: "missing", Kind: "env_oauth", NextTurn: true}
+	if err = s.QueueOAuthTurn(ctx, code, req); !errors.Is(err, errOAuthProviderNotAllowed) {
+		t.Fatalf("unlisted: %v", err)
+	}
+	req.Provider = provider.ProviderKey
+	for range 2 {
+		if err = s.QueueOAuthTurn(ctx, code, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.restoreInputs(ctx)
+	if a.opens != 1 || a.recipient.UserID != "alice" || len(a.queued) != 0 {
+		t.Fatalf("unexpected delivery: %d", a.opens)
+	}
+	link, err := s.BeginPairingOAuth(ctx, ch.ExternalID, a.inputID, req.Provider, "browser")
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := claimPairingFlow(t, s.store, link)
+	if _, err = s.CompleteOAuthIdentity(ctx, identity, "bob"); err == nil {
+		t.Fatal("cross-user grant")
+	}
+	link, err = s.CompleteOAuthIdentity(ctx, identity, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	flow := claimPairingFlow(t, s.store, link)
+	credID := savePairingCredential(t, s, ch, "later", flow.ExternalID)
+	w.ctx, w.cancel = context.WithCancel(ctx)
+	defer w.cancel()
+	w.enqueueScope(scopeKey)
+	for range 2 {
+		if err = s.CompletePairingOAuth(ctx, ws, flow.Continuation, credID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	row, err := s.store.PairingOAuthInput(ctx, w.inputScope(), a.inputID)
+	if err != nil || row.State != "prepared" || !strings.Contains(row.Payload, continueCLIMessage) {
+		t.Fatalf("resume: %s %v", row.State, err)
+	}
+	w.mu.Lock()
+	count := len(w.scopes[scopeKey].queue)
+	w.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("duplicate callback enqueued %d turns", count)
+	}
+	var msg channelMessage
+	if err = json.Unmarshal([]byte(row.Payload), &msg); err != nil {
+		t.Fatal(err)
+	}
+	msg.Input = &row
+	if id, err := w.inputSession(ctx, &msg, scopeKey); err != nil || id != sessionID {
+		t.Fatalf("unexpected resume session: %s %v", id, err)
+	}
+	if err = s.store.SetChannelSessionBinding(ctx, ch.ExternalID, scopeKey, "sesn_other", "", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.inputSession(ctx, &msg, scopeKey); !errors.Is(err, errChannelExecutionHeld) {
+		t.Fatalf("stale session: %v", err)
+	}
+	if err = s.store.SetChannelSessionBinding(ctx, ch.ExternalID, scopeKey, sessionID, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO session_events(external_id,organization_uuid,workspace_uuid,session_uuid,session_external_id,event_type,payload) VALUES ('evt_stop',$1,$2,$3,'sesn_next','user.interrupt','{}')`, org, ws, sid)
+	if _, err = w.inputSession(ctx, &msg, scopeKey); !errors.Is(err, errChannelExecutionHeld) {
+		t.Fatalf("stopped: %v", err)
 	}
 }

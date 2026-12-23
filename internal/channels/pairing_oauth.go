@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
@@ -54,7 +55,7 @@ func (s *Service) promptPairingOAuth(ctx context.Context, w *channelWorker, msg 
 	if msg.PairingID != "" && msg.PairingID != pair.ExternalID {
 		return true, w.rejectPairingOAuth(ctx, msg, "原配对已失效，请重新发送消息。")
 	}
-	next, err := s.nextPairingOAuth(ctx, w.record, msg.UserID, "")
+	next, cred, err := s.nextPairingOAuth(ctx, w.record, msg.UserID, "")
 	if errors.Is(err, vaults.ErrEnvOAuthProviderUnavailable) || errors.Is(err, errOAuthSecretBound) {
 		return true, w.rejectPairingOAuth(ctx, msg, "个人授权暂不可用，请联系管理员检查渠道授权配置后重发。")
 	}
@@ -62,6 +63,10 @@ func (s *Service) promptPairingOAuth(ctx context.Context, w *channelWorker, msg 
 		return true, w.rejectPairingOAuth(ctx, msg, "个人执行身份已停用，请联系管理员。")
 	}
 	if err != nil {
+		if cred != nil {
+			w.supervisor.logger.WarnContext(ctx, "prepare channel OAuth credential", "channel_id", w.record.ExternalID, "credential_id", cred.ExternalID, "error", err)
+			return true, w.rejectPairingOAuth(ctx, msg, "暂时无法检查个人授权，请稍后重发消息。")
+		}
 		return true, err
 	}
 	if next == nil {
@@ -70,14 +75,57 @@ func (s *Service) promptPairingOAuth(ctx context.Context, w *channelWorker, msg 
 		}
 		return false, err
 	}
+	lookup := func() (*db.VaultCredential, error) {
+		vaultID, active, err := s.pairingVaultLookup(ctx, w.record, msg.UserID)
+		if err != nil || !active {
+			return nil, err
+		}
+		credentials, err := s.supervisor.store.ListActiveVaultCredentialsForVaultIDs(ctx, w.record.WorkspaceUUID, []string{vaultID})
+		if err != nil {
+			return nil, err
+		}
+		return matchingEnvCredential(credentials, next.DefaultSecretName, next.ProviderKey)
+	}
+	ready := func() (bool, error) {
+		latest, err := lookup()
+		if err != nil || latest == nil {
+			return false, err
+		}
+		if cred != nil && latest.UUID == cred.UUID && latest.SecretVersion == cred.SecretVersion {
+			return false, nil
+		}
+		return s.pairingCredentialReady(ctx, latest)
+	}
 	receipt := pairingOAuthReceipt{PairingID: pair.ExternalID, Provider: next.ProviderKey, Reconnect: pair.Status == "active"}
-	return true, w.sendPairingOAuth(ctx, msg, next.Name, receipt, func() (bool, error) {
-		pending, err := s.nextPairingOAuth(ctx, w.record, msg.UserID, "")
-		return pending == nil || pending.ProviderKey != receipt.Provider, err
-	})
+	reason := "missing"
+	if cred != nil {
+		reason = contracts.OAuthReauthorizationRequired
+	}
+	return true, w.sendPairingOAuth(ctx, msg, next.Name, reason, receipt, ready)
 }
 
-func (s *Service) nextPairingOAuth(ctx context.Context, record db.ChannelRecord, actor, vaultID string) (*vaults.EnvOAuthProviderSnapshot, error) {
+func (s *Service) pairingVaultLookup(ctx context.Context, record db.ChannelRecord, actor string) (string, bool, error) {
+	if s.supervisor != nil && s.supervisor.personalVaultLookup != nil {
+		return s.supervisor.personalVaultLookup(ctx, record, actor)
+	}
+	return s.lookupPersonalVault(ctx, record, actor)
+}
+
+func (s *Service) pairingCredentialReady(ctx context.Context, cred *db.VaultCredential) (bool, error) {
+	if cred == nil {
+		return false, nil
+	}
+	err := s.prepareEnvOAuth(ctx, *cred)
+	if errors.Is(err, vaults.ErrEnvOAuthReauthorizationRequired) {
+		return false, nil
+	}
+	if request, ok := errors.AsType[*url.Error](err); ok {
+		return false, request.Err
+	}
+	return err == nil, err
+}
+
+func (s *Service) nextPairingOAuth(ctx context.Context, record db.ChannelRecord, actor, vaultID string) (*vaults.EnvOAuthProviderSnapshot, *db.VaultCredential, error) {
 	var credentials []db.VaultCredential
 	for _, item := range parseChannelMounts(record.Mounts).PersonalOAuthProviders {
 		if item.Trigger != "pairing" {
@@ -85,36 +133,43 @@ func (s *Service) nextPairingOAuth(ctx context.Context, record db.ChannelRecord,
 		}
 		p, err := s.oauthProviders.ResolveEnvOAuthProvider(ctx, item.Provider)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if p.ProviderKey != item.Provider || p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
-			return nil, vaults.ErrEnvOAuthProviderUnavailable
+			return nil, nil, vaults.ErrEnvOAuthProviderUnavailable
 		}
 		if vaultID == "" {
-			id, active, err := s.lookupPersonalVault(ctx, record, actor)
+			id, active, err := s.pairingVaultLookup(ctx, record, actor)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if !active {
-				return &p, nil
+				return &p, nil, nil
 			}
 			vaultID = id
 		}
 		if credentials == nil {
-			credentials, err = s.store.ListActiveVaultCredentialsForVaultIDs(ctx, record.WorkspaceUUID, []string{vaultID})
+			credentials, err = s.supervisor.store.ListActiveVaultCredentialsForVaultIDs(ctx, record.WorkspaceUUID, []string{vaultID})
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		cred, err := matchingEnvCredential(credentials, p.DefaultSecretName, item.Provider)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if cred == nil {
-			return &p, nil
+			return &p, nil, nil
+		}
+		ready, err := s.pairingCredentialReady(ctx, cred)
+		if err != nil {
+			return nil, cred, err
+		}
+		if !ready {
+			return &p, cred, nil
 		}
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 func (w *channelWorker) rejectPairingOAuth(ctx context.Context, msg *channelMessage, notice string) error {
@@ -124,14 +179,14 @@ func (w *channelWorker) rejectPairingOAuth(ctx context.Context, msg *channelMess
 	return w.completeInput(ctx, msg)
 }
 
-func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessage, name string, receipt pairingOAuthReceipt, ready func() (bool, error)) error {
-	data, err := json.Marshal(map[string]string{"provider_name": name, "provider": receipt.Provider})
+func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessage, name, reason string, receipt pairingOAuthReceipt, ready func() (bool, error)) error {
+	data, err := json.Marshal(map[string]string{"provider_name": name, "provider": receipt.Provider, "reason": reason})
 	if err != nil {
 		return err
 	}
 	action := contracts.Interaction{Kind: "oauth", Name: "RequestOAuth", Input: string(data), Value: channelActionValue{Kind: "pairing_oauth", ChatType: "p2p", ChannelID: w.record.ExternalID, SourceID: msg.Input.UUID}}
 	key := sha256.Sum256([]byte(msg.Input.UUID + ":" + receipt.Provider))
-	stream, err := w.adapter.OpenReply(ctx, privateOAuthRecipient(msg), contracts.Reply{DeliveryKey: fmt.Sprintf("%x", key[:16]), Title: "连接 " + name, Status: "等待授权", OAuthOrigin: w.supervisor.oauthOrigin, Interactions: []contracts.Interaction{action}})
+	stream, err := w.adapter.OpenReply(ctx, privateOAuthRecipient(msg), contracts.Reply{DeliveryKey: fmt.Sprintf("%x", key[:16]), Title: oauthCardTitle(name, reason), Status: "等待授权", OAuthOrigin: w.supervisor.oauthOrigin, Interactions: []contracts.Interaction{action}})
 	if err != nil {
 		return err
 	}
@@ -144,7 +199,7 @@ func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessag
 		return err
 	}
 	closeErr := stream.Close(ctx)
-	if ready != nil {
+	if ready != nil && receipt.Reconnect {
 		connected, err := ready()
 		if err != nil {
 			return errors.Join(closeErr, err)
@@ -282,7 +337,7 @@ func (s *Service) CompletePairingOAuth(ctx context.Context, workspace string, c 
 	}
 	ingress := channelIngress(t.Scope.Channel, msg, row.ScopeKey)
 	resume := db.ChannelOAuthResume{Scope: w.inputScope(), ActorID: msg.UserID, ChatID: msg.ChatID, Provider: t.Request.Provider}
-	next, err := s.nextPairingOAuth(ctx, t.Scope.Channel, msg.UserID, t.Vault.ExternalID)
+	next, _, err := s.nextPairingOAuth(ctx, t.Scope.Channel, msg.UserID, t.Vault.ExternalID)
 	if err != nil {
 		return err
 	}

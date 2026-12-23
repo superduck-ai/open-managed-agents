@@ -35,7 +35,7 @@ flowchart LR
 - Rendered 不主动提供 self，但能够展示、保留和移除合法 Raw 中的 `{type:"self"}`。候选自身带 Multiagent 时显示不可用于此处的警告，由后端执行最终校验。
 - 关闭后重新开启恢复刚才的设置；Raw、模板整体替换不会恢复之前的临时缓冲。关闭临时定义且已保存列表为空时显示提示，Draft schema 拒绝提交，直至添加 Agent 或恢复临时定义；Raw 可以显示这份待修复草稿。
 - Agent 选择器开启 Subagents 后加载当前工作区前 100 个候选；输入后以 300ms 防抖按名称调用服务端搜索，符合完整 Agent ID 规则时直接精确读取，不受首屏候选数量限制。候选查询沿用全局关闭焦点自动刷新的配置，不因窗口重新获得焦点而刷新。
-- Skills 最多 20 个；新增选择写入 `{type, skill_id, version:"latest"}`，切换其他 Skill 时保留既有条目原始的可选 `version` 字段。
+- Skills 最多 500 个；新增选择写入 `{type, skill_id, version:"latest"}`，切换其他 Skill 时保留既有条目原始的可选 `version` 字段。
 - 新建 Skill 使用新标签页；原创建页保留 Draft，并在重新获得焦点时刷新候选项。
 
 ### MCP 与 Tools

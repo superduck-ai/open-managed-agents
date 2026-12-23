@@ -10,9 +10,11 @@ import (
 
 func oauthElements(origin string, value contracts.ActionValue, inputJSON string, stop map[string]any) []map[string]any {
 	var input struct {
+		Reason        string `json:"reason"`
 		Provider      string `json:"provider"`
 		ProviderName  string `json:"provider_name"`
 		MCPServerName string `json:"mcp_server_name"`
+		TargetHost    string `json:"target_host"`
 	}
 	var fallback string
 	if err := json.Unmarshal([]byte(inputJSON), &input); err != nil || origin == "" {
@@ -34,8 +36,14 @@ func oauthElements(origin string, value contracts.ActionValue, inputJSON string,
 	}
 	linkOnly := pairing || value.Kind == "group_oauth"
 	value.Kind = "cancel_oauth"
+	name := cmp.Or(input.ProviderName, input.MCPServerName, input.Provider, input.TargetHost)
+	body, label := "连接 "+name+"，授权后继续当前操作。", "前往授权"
+	if input.Reason == contracts.OAuthReauthorizationRequired {
+		body = "你的 " + name + " 授权已过期或失效，请重新授权。授权成功后将自动继续处理刚才的消息，无需重新发送。"
+		label = "重新授权"
+	}
 	buttons := []map[string]any{
-		{"tag": "button", "type": "primary", "text": map[string]any{"tag": "plain_text", "content": "前往授权"}, "behaviors": []any{map[string]any{"type": "open_url", "default_url": target}}},
+		{"tag": "button", "type": "primary", "text": map[string]any{"tag": "plain_text", "content": label}, "behaviors": []any{map[string]any{"type": "open_url", "default_url": target}}},
 		{"tag": "button", "text": map[string]any{"tag": "plain_text", "content": "取消"}, "value": value},
 	}
 	if linkOnly {
@@ -49,7 +57,7 @@ func oauthElements(origin string, value contracts.ActionValue, inputJSON string,
 		columns = append(columns, map[string]any{"tag": "column", "width": "auto", "elements": []map[string]any{action}})
 	}
 	return []map[string]any{
-		{"tag": "markdown", "content": "连接 " + cmp.Or(input.ProviderName, input.MCPServerName, input.Provider) + "，授权后继续当前操作。"},
+		{"tag": "markdown", "content": body},
 		{"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "8px", "columns": columns},
 	}
 }

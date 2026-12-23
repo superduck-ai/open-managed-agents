@@ -6,13 +6,17 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/superduck-ai/open-managed-agents/internal/config"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func TestListUpstreamModelsRejectsMissingClientAndNonSuccess(t *testing.T) {
-	if _, err := ListUpstreamModels(context.Background(), nil, Upstream{BaseURL: "https://example.com"}); !errors.Is(err, ErrUpstreamModels) {
+	if _, err := ListUpstreamModels(context.Background(), nil, Upstream{BaseURL: "https://example.com"}, config.OptionalLLMProvidersConfig{}); !errors.Is(err, ErrUpstreamModels) {
 		t.Fatalf("ListUpstreamModels() error = %v, want ErrUpstreamModels", err)
 	}
 
@@ -20,7 +24,7 @@ func TestListUpstreamModelsRejectsMissingClientAndNonSuccess(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	t.Cleanup(server.Close)
-	_, err := ListUpstreamModels(context.Background(), server.Client(), Upstream{BaseURL: server.URL, APIKey: "secret"})
+	_, err := ListUpstreamModels(context.Background(), server.Client(), Upstream{BaseURL: server.URL, APIKey: "secret"}, config.OptionalLLMProvidersConfig{})
 	if !errors.Is(err, ErrUpstreamModels) {
 		t.Fatalf("ListUpstreamModels() error = %v, want ErrUpstreamModels", err)
 	}
@@ -41,14 +45,14 @@ func TestListUpstreamModelsReadsAnthropicModelIDs(t *testing.T) {
 	modelIDs, err := ListUpstreamModels(context.Background(), NewHTTPClient(time.Second), Upstream{
 		BaseURL: server.URL + "/anthropic",
 		APIKey:  "live-secret",
-	})
+	}, config.OptionalLLMProvidersConfig{})
 	if err != nil {
 		t.Fatalf("ListUpstreamModels() error = %v", err)
 	}
 	if gotPath != "/anthropic/v1/models" || gotKey != "live-secret" || gotBearer != "Bearer live-secret" || gotVersion != anthropicVersion {
 		t.Fatalf("upstream request path=%q key=%q bearer=%q version=%q", gotPath, gotKey, gotBearer, gotVersion)
 	}
-	if len(modelIDs) != 2 || modelIDs[0] != "glm-4.7" || modelIDs[1] != "kimi-k2.5" {
+	if len(modelIDs) != 2 || modelIDs[0].ID != "glm-4.7" || modelIDs[1].ID != "kimi-k2.5" {
 		t.Fatalf("model IDs = %#v", modelIDs)
 	}
 }
@@ -111,36 +115,83 @@ func TestListUpstreamModelsAcceptsBearerAndRejectsErrorEnvelope(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	if _, err := parseUpstreamModelIDs([]byte(`{"code":1001,"msg":"missing Authorization","success":false}`)); !errors.Is(err, ErrUpstreamModels) {
-		t.Fatalf("parseUpstreamModelIDs(error envelope) error = %v, want ErrUpstreamModels", err)
+	if _, err := parseUpstreamModels([]byte(`{"code":1001,"msg":"missing Authorization","success":false}`), config.ModelListFields{}); !errors.Is(err, ErrUpstreamModels) {
+		t.Fatalf("parseUpstreamModels(error envelope) error = %v, want ErrUpstreamModels", err)
 	}
 
 	modelIDs, err := ListUpstreamModels(context.Background(), NewHTTPClient(time.Second), Upstream{
 		BaseURL: server.URL + "/api/anthropic",
 		APIKey:  "live-secret",
-	})
+	}, config.OptionalLLMProvidersConfig{})
 	if err != nil {
 		t.Fatalf("ListUpstreamModels() error = %v", err)
 	}
-	if len(modelIDs) != 2 || modelIDs[0] != "glm-4.7" || modelIDs[1] != "glm-5.3" {
+	if len(modelIDs) != 2 || modelIDs[0].ID != "glm-4.7" || modelIDs[1].ID != "glm-5.3" {
 		t.Fatalf("model IDs = %#v", modelIDs)
 	}
 }
 
-func TestParseUpstreamModelIDsDistinguishesEmptyAndMalformedPages(t *testing.T) {
-	modelIDs, err := parseUpstreamModelIDs([]byte(`{"data":[]}`))
-	if err != nil || len(modelIDs) != 0 {
-		t.Fatalf("parseUpstreamModelIDs(empty) = (%#v, %v), want empty success", modelIDs, err)
+func TestParseUpstreamModelsDistinguishesEmptyAndMalformedPages(t *testing.T) {
+	for _, body := range []string{`{"object":"list"}`, `{"data":[{"id":42}]}`, `{"data":[false]}`} {
+		if _, err := parseUpstreamModels([]byte(body), config.ModelListFields{}); !errors.Is(err, ErrUpstreamModels) {
+			t.Fatalf("parseUpstreamModels(%s) error = %v, want ErrUpstreamModels", body, err)
+		}
 	}
-	if _, err := parseUpstreamModelIDs([]byte(`{"object":"list"}`)); !errors.Is(err, ErrUpstreamModels) {
-		t.Fatalf("parseUpstreamModelIDs(missing data) error = %v, want ErrUpstreamModels", err)
+	modelIDs, err := parseUpstreamModels([]byte(`{"data":[]}`), config.ModelListFields{})
+	if err != nil || len(modelIDs) != 0 {
+		t.Fatalf("parseUpstreamModels(empty) = (%#v, %v), want empty success", modelIDs, err)
 	}
 }
 
-func TestMergeModelIDsKeepsExistingOrderAndCaps(t *testing.T) {
-	merged := MergeModelIDs([]string{"kimi-k2.5", ""}, []string{"glm-4.7", "kimi-k2.5", "qwen-max"}, 2)
-	if len(merged) != 2 || merged[0] != "kimi-k2.5" || merged[1] != "glm-4.7" {
-		t.Fatalf("MergeModelIDs() = %#v", merged)
+func TestMergeModelsFillsOnlyMissingFieldsAtLimit(t *testing.T) {
+	saved := db.LLMModels{
+		{ID: "a", Name: "Custom", ContextWindow: new(100000), InputModalities: []string{"text"}},
+		{ID: "b", MaxOutputTokens: new(4096)},
+		{ID: "c"},
+	}
+	live := db.LLMModels{{ID: "extra"}}
+	for _, id := range []string{"b", "a", "c"} {
+		live = append(live, db.LLMModel{ID: id, ContextWindow: new(200000), MaxOutputTokens: new(32768), InputModalities: []string{"text", "image"}})
+	}
+	want := db.LLMModels{
+		{ID: "a", Name: "Custom", ContextWindow: new(100000), MaxOutputTokens: new(32768), InputModalities: []string{"text"}},
+		{ID: "b", ContextWindow: new(200000), MaxOutputTokens: new(4096), InputModalities: []string{"text", "image"}},
+		live[3],
+	}
+	got := MergeModels(saved, live, len(saved))
+	if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(MergeModels(got, live, len(saved)), want) {
+		t.Fatalf("合并后模型参数错误：%+v", got)
+	}
+}
+
+func TestMergeModelsKeepsExistingOrderAndCaps(t *testing.T) {
+	merged := MergeModels(db.LLMModels{{ID: "kimi-k2.5"}, {}}, db.LLMModels{{ID: "glm-4.7"}, {ID: "kimi-k2.5"}, {ID: "qwen-max"}}, 2)
+	if len(merged) != 2 || merged[0].ID != "kimi-k2.5" || merged[1].ID != "glm-4.7" {
+		t.Fatalf("MergeModels() = %#v", merged)
+	}
+}
+
+func TestMergeModelsChecksSingleCapacityCompatibility(t *testing.T) {
+	saved := db.LLMModels{
+		{ID: "window-only", ContextWindow: new(100000)},
+		{ID: "output-only", MaxOutputTokens: new(150000)},
+		{ID: "pair"},
+		{ID: "compatible", ContextWindow: new(200000)},
+	}
+	live := db.LLMModels{
+		{ID: "window-only", ContextWindow: new(200000), MaxOutputTokens: new(150000)},
+		{ID: "output-only", ContextWindow: new(100000), MaxOutputTokens: new(150000)},
+		{ID: "pair", ContextWindow: new(100000), MaxOutputTokens: new(150000)},
+		{ID: "compatible", ContextWindow: new(300000), MaxOutputTokens: new(150000)},
+	}
+	want := db.LLMModels{
+		{ID: "window-only", ContextWindow: new(100000)},
+		{ID: "output-only", MaxOutputTokens: new(150000)},
+		{ID: "pair", ContextWindow: new(100000), MaxOutputTokens: new(150000)},
+		{ID: "compatible", ContextWindow: new(200000), MaxOutputTokens: new(150000)},
+	}
+	if got := MergeModels(saved, live, len(saved)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("合并后模型参数错误：%+v", got)
 	}
 }
 
@@ -161,8 +212,8 @@ func TestDeepSeekAnthropicModelsUseDocumentedListEndpoint(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"deepseek-v4-pro"}]}`)), Header: make(http.Header)}, nil
 	})}
 	for _, base := range []string{"https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1/messages"} {
-		ids, err := ListUpstreamModels(t.Context(), client, Upstream{BaseURL: base, APIKey: "test-key"})
-		if err != nil || len(ids) != 1 || ids[0] != "deepseek-v4-pro" {
+		ids, err := ListUpstreamModels(t.Context(), client, Upstream{BaseURL: base, APIKey: "test-key"}, config.OptionalLLMProvidersConfig{})
+		if err != nil || len(ids) != 1 || ids[0].ID != "deepseek-v4-pro" {
 			t.Fatalf("ListUpstreamModels() = %v, %v", ids, err)
 		}
 	}

@@ -82,6 +82,9 @@ func TestSessionUsageJSON(t *testing.T) {
 	if err := json.Unmarshal(usage, &parsed); err != nil {
 		t.Fatalf("usage json invalid: %v", err)
 	}
+	if _, ok := parsed["cache_creation_input_tokens"]; ok {
+		t.Fatal("cache_creation_input_tokens belongs to model requests, not session usage")
+	}
 	listCost, ok := parsed["list_cost"].(map[string]any)
 	if !ok || listCost["amount"] != "25.000000" || listCost["currency"] != "USD" {
 		t.Fatalf("list_cost = %v, want amount 25.000000 USD", parsed["list_cost"])

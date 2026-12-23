@@ -2,7 +2,6 @@ package llmproviders
 
 import (
 	"net/http"
-	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/modelcaps"
@@ -47,60 +46,56 @@ type RuntimeModel struct {
 }
 
 func (c Catalog) RuntimeModels(capabilities *modelcaps.Store) (map[string]RuntimeModel, error) {
+	count := 0
 	for _, provider := range c.providers {
 		if !ValidBackend(provider.APIBackend) {
 			return nil, ErrBackendMismatch
 		}
+		count += len(provider.Models)
 	}
-	ids := c.ModelIDs()
-	for _, id := range slices.Clone(ids) {
-		if selected, err := c.Lookup(id); err == nil {
-			ids = append(ids, selected.UpstreamModelID)
-		}
-	}
-	models := make(map[string]RuntimeModel)
-	resolved := make(map[[2]string]RuntimeModel)
-	for _, id := range ids {
-		selected, err := c.Lookup(id)
-		if err != nil {
+	models := make(map[string]RuntimeModel, 2*count)
+	aliases := make(map[string]string, count)
+	for _, provider := range c.providers {
+		if len(provider.Models) == 0 {
 			continue
 		}
-		key := [2]string{selected.Provider.Slug, selected.UpstreamModelID}
-		runtime, ok := resolved[key]
-		if !ok {
-			index := slices.IndexFunc(selected.Provider.Models, func(model db.LLMModel) bool { return model.ID == selected.UpstreamModelID })
-			model := withCatalogCapabilities(selected.Provider.Models[index], capabilities)
-			runtime = RuntimeModel{LLMModel: model, APIBackend: selected.Provider.APIBackend, Efforts: catalogEfforts(capabilities, selected.UpstreamModelID, selected.Provider.APIBackend)}
-			resolved[key] = runtime
+		seen := make(map[string]bool, len(provider.Models))
+		for _, model := range provider.Models {
+			if model.ID == "" || seen[model.ID] {
+				continue
+			}
+			seen[model.ID] = true
+			runtime := runtimeModel(model, provider.APIBackend, capabilities)
+			qualified := QualifiedModelID(provider.Slug, model.ID)
+			if _, exists := models[qualified]; !exists {
+				models[qualified] = runtime
+			}
+			if _, exists := aliases[model.ID]; exists {
+				aliases[model.ID] = ""
+			} else {
+				aliases[model.ID] = qualified
+			}
 		}
-		models[id] = runtime
+	}
+	for id, ref := range aliases {
+		if _, qualified := models[id]; !qualified && ref != "" {
+			models[id] = models[ref]
+		}
 	}
 	return models, nil
 }
 
-func withCatalogCapabilities(model db.LLMModel, capabilities *modelcaps.Store) db.LLMModel {
-	recommended, ok := capabilities.Lookup(model.ID)
-	if !ok {
-		return model
-	}
-	if model.ContextWindow == nil && model.MaxOutputTokens == nil {
-		model.ContextWindow = recommended.ContextWindow
-		model.MaxOutputTokens = recommended.MaxOutputTokens
+func runtimeModel(model db.LLMModel, backend string, capabilities *modelcaps.Store) RuntimeModel {
+	runtime := RuntimeModel{LLMModel: model, APIBackend: backend}
+	needsPair := model.ContextWindow == nil && model.MaxOutputTokens == nil
+	recommended := capabilities.ForModel(model.ID, modelcaps.Missing{Window: needsPair, Output: needsPair, Inputs: model.InputModalities == nil})
+	if needsPair {
+		runtime.ContextWindow = recommended.ContextWindow
+		runtime.MaxOutputTokens = recommended.MaxOutputTokens
 	}
 	if model.InputModalities == nil {
-		model.InputModalities = recommended.InputModalities
+		runtime.InputModalities = recommended.InputModalities
 	}
-	return model
-}
-
-func catalogEfforts(capabilities *modelcaps.Store, modelID, backend string) []string {
-	recommended, ok := capabilities.Lookup(modelID)
-	if !ok {
-		return nil
-	}
-	efforts := recommended.EffortsFor(backend)
-	if len(efforts) == 0 {
-		return nil
-	}
-	return efforts
+	runtime.Efforts = recommended.EffortsFor(backend)
+	return runtime
 }

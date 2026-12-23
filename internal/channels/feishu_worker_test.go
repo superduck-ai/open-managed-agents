@@ -24,6 +24,7 @@ import (
 )
 
 type fakeRuntimeStore struct {
+	credentials       []db.VaultCredential
 	identityBinding   db.SessionIdentityRecord
 	identityLookupErr error
 	boundPairing      string

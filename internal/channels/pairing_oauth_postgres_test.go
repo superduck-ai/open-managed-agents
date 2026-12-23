@@ -143,7 +143,7 @@ func orderedPairingWorker(t *testing.T) (*Service, *channelWorker, *orderedPairi
 		testPairingProvider("custom:docs", "docs"),
 		testPairingProvider("custom:existing", "existing"),
 		testPairingProvider("custom:calendar", "calendar"),
-	}, nil)
+	}, func(context.Context, db.VaultCredential) error { return nil }, nil)
 	return s, w, adapter
 }
 

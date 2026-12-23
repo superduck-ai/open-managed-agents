@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/llm"
@@ -68,6 +69,7 @@ func (w *Worker) executeTextTurn(ctx context.Context, claim db.HarnessTurnClaim,
 		session:         session,
 		claim:           claim,
 		model:           model,
+		loadedIDs:       loaded.MessageIDs,
 		loadedSeqs:      loaded.MessageSeqs,
 		priorCompacted:  loaded.SummaryUpTo != nil,
 		summaryStore:    conversation,
@@ -121,7 +123,10 @@ func (w *Worker) promptInputs(ctx context.Context, claim db.HarnessTurnClaim) ([
 		}
 		prompt = original
 	}
-	id, message := claim.InputEventUUID, cloudharness.UserMessage{Text: prompt}
+	id, message := claim.InputEventUUID, cloudharness.NewUserMessage(prompt, nil)
+	if claim.Subagent != nil {
+		message = cloudharness.DelegationMessage(ref.SessionUUID, prompt)
+	}
 	if claim.Task.Kind == db.HarnessCompactionContinueTask {
 		if claim.Task.UUID == "" {
 			return nil, db.ErrInvalidState
@@ -287,6 +292,7 @@ func (w *Worker) buildCallRequest(
 		ModelID:           config.id,
 		Effort:            config.effort,
 		Purpose:           purpose,
+		DisableReasoning:  purpose == "compaction" && !slices.Contains(w.inheritSummaryEffort, config.id),
 		Prompt:            prompt,
 		Tools:             tools,
 		MaxOutputTokens:   &maxTokens,

@@ -41,7 +41,10 @@ func ShouldAutoCompact(contextWindow, usedTokens int64) bool {
 }
 
 func CompactionContinuation(taskID, originalPrompt string) (string, UserMessage) {
-	return taskID + ":continue", UserMessage{Text: CompactionContinuationPrompt(originalPrompt)}
+	return taskID + ":continue", UserMessage{
+		Text:   CompactionContinuationPrompt(originalPrompt),
+		Source: &UserMessageSource{Kind: MessageSourceCompactionContinuation},
+	}
 }
 
 func CompactionContinuationPrompt(originalPrompt string) string {

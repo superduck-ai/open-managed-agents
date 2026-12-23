@@ -46,6 +46,7 @@ type CallRequest struct {
 	Callbacks         StreamCallbacks
 	AllowMaxTokens    bool
 	DisableToolCalls  bool
+	DisableReasoning  bool
 	PrefixBinding     *bool
 	StreamIdleTimeout time.Duration
 }

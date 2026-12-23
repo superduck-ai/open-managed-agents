@@ -17,12 +17,27 @@ type Input interface {
 }
 
 const (
-	MessageSourceSkillCatalog         = "skill-catalog"
-	MessageSourceSkillInvocation      = "skill-invocation"
-	MessageSourceMCPInstructions      = "mcp-instructions"
-	MessageSourceCompactionCheckpoint = "compaction-checkpoint"
-	MessageSourceTimeContext          = "time-context"
-	MessageSourceRuntimeContext       = "runtime-context"
+	MessageSourceModel                  = "model"
+	MessageSourceTool                   = "tool"
+	MessageSourceAgentMessage           = "agent-message"
+	MessageSourceUser                   = "user"
+	MessageSourceSkillCatalog           = "skill-catalog"
+	MessageSourceSkillInvocation        = "skill-invocation"
+	MessageSourceMCPInstructions        = "mcp-instructions"
+	MessageSourceCompactionCheckpoint   = "compact-checkpoint"
+	MessageSourceCompactionContinuation = "compaction-continuation"
+	MessageSourceCompactionInstruction  = "compaction-instruction"
+	MessageSourceTimeContext            = "time-context"
+	MessageSourceRuntimeContext         = "runtime-context"
+)
+
+const (
+	ContextFormInstructions = "instructions"
+	ContextFormCatalog      = "catalog"
+	ContextFormSnapshot     = "snapshot"
+	ContextFormNotice       = "notice"
+	ContextFormRelay        = "relay"
+	ContextFormRecall       = "recall"
 )
 
 type ContextSection struct {
@@ -41,6 +56,7 @@ type MCPInstructionEntry struct {
 }
 
 type UserMessageSource struct {
+	SenderSessionID string                `json:"sender_session_id,omitempty"`
 	Kind            string                `json:"kind"`
 	Name            string                `json:"name,omitempty"`
 	Form            string                `json:"form,omitempty"`
@@ -78,6 +94,45 @@ type UserMessage struct {
 	Text   string
 	Blocks []UserContentBlock
 	Source *UserMessageSource
+}
+
+func HumanUserMessageSource() *UserMessageSource {
+	return &UserMessageSource{Kind: MessageSourceUser}
+}
+
+func NewUserMessage(text string, blocks []UserContentBlock) UserMessage {
+	return UserMessage{
+		Text:   text,
+		Blocks: blocks,
+		Source: HumanUserMessageSource(),
+	}
+}
+
+func DelegationMessage(senderSessionID, prompt string) UserMessage {
+	return UserMessage{Text: prompt, Source: &UserMessageSource{Kind: MessageSourceAgentMessage, Form: ContextFormRelay, SenderSessionID: senderSessionID}}
+}
+
+func (m UserMessage) IsTurnPrompt() bool {
+	return m.IsHuman() || m.SourceKind() == MessageSourceAgentMessage
+}
+
+func (m UserMessage) SourceKind() string {
+	if m.Source == nil {
+		return ""
+	}
+	return m.Source.Kind
+}
+
+func (m UserMessage) IsHuman() bool {
+	return m.Source != nil && m.Source.Kind == MessageSourceUser
+}
+
+func (m UserMessage) IsInjectedContext() bool {
+	return m.Source != nil && m.Source.Kind != "" && m.Source.Kind != MessageSourceUser
+}
+
+func (m UserMessage) IsCompactionCheckpoint() bool {
+	return m.Source != nil && m.Source.Kind == MessageSourceCompactionCheckpoint
 }
 
 type ChoiceResponse struct{}
@@ -121,7 +176,31 @@ type AssistantBlock struct {
 	Call      *ToolCall       `json:"call,omitempty"`
 }
 
+type ModelMessageSource struct {
+	Kind     string `json:"kind"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+}
+
+func ModelSource(qualifiedModel string) *ModelMessageSource {
+	provider, model, ok := strings.Cut(qualifiedModel, "/")
+	if !ok || provider == "" || model == "" {
+		return nil
+	}
+	return &ModelMessageSource{Kind: MessageSourceModel, Provider: provider, Model: qualifiedModel}
+}
+
+type ToolMessageSource struct {
+	Kind   string     `json:"kind"`
+	CallID ToolCallID `json:"call_id"`
+}
+
+func (m ToolResult) Source() ToolMessageSource {
+	return ToolMessageSource{Kind: MessageSourceTool, CallID: m.CallID}
+}
+
 type AssistantMessage struct {
+	Source      *ModelMessageSource
 	Blocks      []AssistantBlock
 	Interrupted bool
 }
@@ -239,7 +318,8 @@ func (m AssistantMessage) WithoutToolCalls() AssistantMessage {
 	if len(kept) == 0 {
 		return AssistantMessage{}
 	}
-	return AssistantMessage{Blocks: kept, Interrupted: m.Interrupted}
+	m.Blocks = kept
+	return m
 }
 
 func cloneAssistantBlocks(blocks []AssistantBlock) []AssistantBlock {
@@ -336,11 +416,12 @@ type RequestModelConfig struct {
 }
 
 type RequestHeader struct {
-	Reason RequestHeaderReason `json:"reason"`
-	Digest string              `json:"digest"`
-	Config RequestModelConfig  `json:"config"`
-	System string              `json:"system,omitempty"`
-	Tools  []ToolSchema        `json:"tools,omitempty"`
+	SystemHead int64               `json:"-"`
+	Reason     RequestHeaderReason `json:"reason"`
+	Digest     string              `json:"digest"`
+	Config     RequestModelConfig  `json:"config"`
+	System     string              `json:"system,omitempty"`
+	Tools      []ToolSchema        `json:"tools,omitempty"`
 }
 
 type requestHeaderDigestEnvelope struct {
@@ -369,7 +450,7 @@ func LatestRequestHeader(history []Message) (*RequestHeader, bool) {
 			copied := msg
 			return &copied, true
 		case UserMessage:
-			if msg.Source != nil && msg.Source.Kind == MessageSourceCompactionCheckpoint {
+			if msg.IsCompactionCheckpoint() {
 				return nil, false
 			}
 		}
@@ -383,10 +464,7 @@ func historyHasCompactionBoundary(history []Message) bool {
 		if !ok {
 			continue
 		}
-		if user.Source != nil && user.Source.Kind == MessageSourceCompactionCheckpoint {
-			return true
-		}
-		if strings.HasPrefix(user.Text, "[Compacted conversation summary]\n") {
+		if user.IsCompactionCheckpoint() {
 			return true
 		}
 	}

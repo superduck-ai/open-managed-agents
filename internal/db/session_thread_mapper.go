@@ -7,33 +7,52 @@ import (
 
 //go:generate go tool sqlmapgen -dir $PWD -mapper SessionThreadMapper -sql ./session_thread_mapper.xml -out ./session_thread_mapper.sqlmap.gen.go -dialect postgres
 
+type threadStatusActivityParams struct {
+	WorkspaceUUID     string
+	SessionExternalID string
+	ThreadExternalID  string
+	Status            string
+	Activity          ThreadActivityState
+}
+
 type sessionThreadRow struct {
-	Activity               sessionActivityProjection `db:"activity"`
-	UUID                   string                    `db:"uuid"`
-	ExternalID             string                    `db:"external_id"`
-	OrganizationUUID       string                    `db:"organization_uuid"`
-	WorkspaceUUID          string                    `db:"workspace_uuid"`
-	SessionUUID            string                    `db:"session_uuid"`
-	SessionExternalID      string                    `db:"session_external_id"`
-	ParentThreadUUID       *string                   `db:"parent_thread_uuid"`
-	ParentThreadExternalID *string                   `db:"parent_thread_external_id"`
-	AgentSnapshot          []byte                    `db:"agent_snapshot"`
-	Status                 string                    `db:"status"`
-	StatsInitialized       bool                      `db:"stats_initialized"`
-	UsageInitialized       bool                      `db:"usage_initialized"`
-	Usage                  []byte                    `db:"usage"`
-	Stats                  []byte                    `db:"stats"`
-	CreatedAt              time.Time                 `db:"created_at"`
-	UpdatedAt              time.Time                 `db:"updated_at"`
-	ArchivedAt             *time.Time                `db:"archived_at"`
-	DeletedAt              *time.Time                `db:"deleted_at"`
+	ActivityRunningSince   *time.Time `db:"activity_running_since"`
+	ActivityClosedMicros   int64      `db:"activity_closed_micros"`
+	ActivityAsOf           *time.Time `db:"activity_as_of"`
+	UUID                   string     `db:"uuid"`
+	ExternalID             string     `db:"external_id"`
+	OrganizationUUID       string     `db:"organization_uuid"`
+	WorkspaceUUID          string     `db:"workspace_uuid"`
+	SessionUUID            string     `db:"session_uuid"`
+	SessionExternalID      string     `db:"session_external_id"`
+	ParentThreadUUID       *string    `db:"parent_thread_uuid"`
+	ParentThreadExternalID *string    `db:"parent_thread_external_id"`
+	AgentSnapshot          []byte     `db:"agent_snapshot"`
+	Status                 string     `db:"status"`
+	StatsInitialized       bool       `db:"stats_initialized"`
+	UsageInitialized       bool       `db:"usage_initialized"`
+	Usage                  []byte     `db:"usage"`
+	Stats                  []byte     `db:"stats"`
+	CreatedAt              time.Time  `db:"created_at"`
+	UpdatedAt              time.Time  `db:"updated_at"`
+	ArchivedAt             *time.Time `db:"archived_at"`
+	DeletedAt              *time.Time `db:"deleted_at"`
 }
 
 type sessionEventThreadRow struct {
-	UUID          string `db:"uuid"`
-	ExternalID    string `db:"external_id"`
-	Status        string `db:"status"`
-	AgentSnapshot []byte `db:"agent_snapshot"`
+	UUID                 string     `db:"uuid"`
+	ExternalID           string     `db:"external_id"`
+	Status               string     `db:"status"`
+	AgentSnapshot        []byte     `db:"agent_snapshot"`
+	ActivityRunningSince *time.Time `db:"activity_running_since"`
+	ActivityClosedMicros int64      `db:"activity_closed_micros"`
+}
+
+func (r sessionEventThreadRow) activityState() ThreadActivityState {
+	return ThreadActivityState{
+		RunningSince: cloneTimePtr(r.ActivityRunningSince),
+		ClosedMicros: r.ActivityClosedMicros,
+	}
 }
 
 type primaryThreadIdentity struct {
@@ -47,15 +66,17 @@ type sessionThreadNameRow struct {
 }
 
 type sessionEventStateRow struct {
-	UUID                   string `db:"uuid"`
-	ExternalID             string `db:"external_id"`
-	Status                 string `db:"status"`
-	AgentSnapshot          []byte `db:"agent_snapshot"`
-	WorkerExternalID       string `db:"worker_external_id"`
-	WorkerRecordStatus     string `db:"worker_record_status"`
-	WorkerTurnStarted      bool   `db:"worker_turn_started"`
-	WorkerStatus           string `db:"worker_status"`
-	WorkerExternalMetadata []byte `db:"worker_external_metadata"`
+	UUID                   string     `db:"uuid"`
+	ExternalID             string     `db:"external_id"`
+	Status                 string     `db:"status"`
+	AgentSnapshot          []byte     `db:"agent_snapshot"`
+	ActivityRunningSince   *time.Time `db:"activity_running_since"`
+	ActivityClosedMicros   int64      `db:"activity_closed_micros"`
+	WorkerExternalID       string     `db:"worker_external_id"`
+	WorkerRecordStatus     string     `db:"worker_record_status"`
+	WorkerTurnStarted      bool       `db:"worker_turn_started"`
+	WorkerStatus           string     `db:"worker_status"`
+	WorkerExternalMetadata []byte     `db:"worker_external_metadata"`
 }
 
 func (r sessionEventStateRow) primary(session Session) SessionThread {
@@ -63,6 +84,10 @@ func (r sessionEventStateRow) primary(session Session) SessionThread {
 		UUID: r.UUID, ExternalID: r.ExternalID, Status: r.Status, AgentSnapshot: r.AgentSnapshot,
 		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID,
 		SessionUUID: session.UUID, SessionExternalID: session.ExternalID,
+		Activity: ThreadActivityState{
+			RunningSince: cloneTimePtr(r.ActivityRunningSince),
+			ClosedMicros: r.ActivityClosedMicros,
+		},
 	}
 }
 
@@ -119,7 +144,9 @@ type SessionThreadMapper interface {
 	ListPage(ctx context.Context, params sessionThreadPageMapperParams) ([]sessionThreadRow, error)
 	List(ctx context.Context, workspaceUUID, sessionExternalID string) ([]sessionThreadRow, error)
 	SetStatus(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID, status string) (int64, error)
-	SettleIdleState(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string, usage []byte) error
+	SetStatusAndActivity(ctx context.Context, params threadStatusActivityParams) (int64, error)
+	CloseRunningBySession(ctx context.Context, workspaceUUID, sessionUUID string, closedAt time.Time) error
+	SettleIdleState(ctx context.Context, params sessionIdleSettleParams) error
 	Archive(ctx context.Context, workspaceUUID, sessionExternalID, threadExternalID string) (sessionThreadRow, error)
 	SoftDeleteBySession(ctx context.Context, workspaceUUID, sessionExternalID string) (int64, error)
 }

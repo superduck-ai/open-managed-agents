@@ -11,15 +11,15 @@ import (
 
 func TestFoldSurfacePartialCompactionPreservesRetainedTail(t *testing.T) {
 	entries := []SequencedEntry{
-		{Seq: 1, Kind: EntryKindMessage, Message: UserMessage{Text: "m1"}},
+		{Seq: 1, Kind: EntryKindMessage, Message: NewUserMessage("m1", nil)},
 		{Seq: 2, Kind: EntryKindMessage, Message: TextAssistantMessage("m2")},
-		{Seq: 3, Kind: EntryKindMessage, Message: UserMessage{Text: "m3"}},
+		{Seq: 3, Kind: EntryKindMessage, Message: NewUserMessage("m3", nil)},
 		{Seq: 4, Kind: EntryKindMessage, Message: TextAssistantMessage("m4")},
 		{Seq: 5, Kind: EntryKindCompactionCheckpoint, Checkpoint: &CompactionCheckpointPayload{
 			CompactedThroughSeq: 2,
 			Summary:             "summary 1..2",
 		}},
-		{Seq: 6, Kind: EntryKindMessage, Message: UserMessage{Text: "m6"}},
+		{Seq: 6, Kind: EntryKindMessage, Message: NewUserMessage("m6", nil)},
 	}
 
 	got, err := FoldSurface(entries)
@@ -28,7 +28,7 @@ func TestFoldSurfacePartialCompactionPreservesRetainedTail(t *testing.T) {
 	}
 	wantMessages := []Message{
 		SummaryMessage("summary 1..2"),
-		UserMessage{Text: "m3"}, TextAssistantMessage("m4"), UserMessage{Text: "m6"},
+		NewUserMessage("m3", nil), TextAssistantMessage("m4"), NewUserMessage("m6", nil),
 	}
 	wantSeqs := []int64{2, 3, 4, 6}
 	if !reflect.DeepEqual(got.Messages, wantMessages) {
@@ -44,15 +44,15 @@ func TestFoldSurfacePartialCompactionPreservesRetainedTail(t *testing.T) {
 
 func TestRecompactSummaryOnlyPreservesRetainedTail(t *testing.T) {
 	entries := []SequencedEntry{
-		{Seq: 1, Kind: EntryKindMessage, Message: UserMessage{Text: "m1"}},
+		{Seq: 1, Kind: EntryKindMessage, Message: NewUserMessage("m1", nil)},
 		{Seq: 2, Kind: EntryKindMessage, Message: TextAssistantMessage("m2")},
-		{Seq: 3, Kind: EntryKindMessage, Message: UserMessage{Text: "m3"}},
+		{Seq: 3, Kind: EntryKindMessage, Message: NewUserMessage("m3", nil)},
 		{Seq: 4, Kind: EntryKindMessage, Message: TextAssistantMessage("m4")},
 		{Seq: 5, Kind: EntryKindCompactionCheckpoint, Checkpoint: &CompactionCheckpointPayload{
 			CompactedThroughSeq: 2,
 			Summary:             "summary-v1",
 		}},
-		{Seq: 6, Kind: EntryKindMessage, Message: UserMessage{Text: "m6"}},
+		{Seq: 6, Kind: EntryKindMessage, Message: NewUserMessage("m6", nil)},
 	}
 
 	first, err := FoldSurface(entries)
@@ -79,7 +79,7 @@ func TestRecompactSummaryOnlyPreservesRetainedTail(t *testing.T) {
 	}
 	wantMessages := []Message{
 		SummaryMessage("summary-v2"),
-		UserMessage{Text: "m3"}, TextAssistantMessage("m4"), UserMessage{Text: "m6"},
+		NewUserMessage("m3", nil), TextAssistantMessage("m4"), NewUserMessage("m6", nil),
 	}
 	if !reflect.DeepEqual(second.Messages, wantMessages) {
 		t.Fatalf("messages after summary-only recompaction = %#v, want %#v", second.Messages, wantMessages)
@@ -89,33 +89,35 @@ func TestRecompactSummaryOnlyPreservesRetainedTail(t *testing.T) {
 	}
 }
 
+func testPrunePair(seq, target int64, id string, result ToolResult, head, tail int) (SequencedEntry, SequencedEntry) {
+	a, b, err := ToolPrunePair(ToolPruneTarget{EntrySeq: target, MessageID: id, CallID: string(result.CallID), HeadChars: head, TailChars: tail, Marker: DefaultToolPruneMarker, PrunerVersion: CurrentToolPruneVersion}, result, 50)
+	if err != nil {
+		panic(err)
+	}
+	a.Seq, b.Seq = seq, seq+1
+	return a, b
+}
+
 func TestFoldSurfaceOverlaysAndTurnDiscarded(t *testing.T) {
 	longText := strings.Repeat("a", 200)
 	entries := []SequencedEntry{
-		{Seq: 1, Kind: EntryKindMessage, TurnUUID: "t1", Message: UserMessage{
-			Blocks: []UserContentBlock{
-				{Type: "image", FileID: "img0"},
-				{Type: "image", FileID: "img1"},
-			},
-		}},
-		{Seq: 2, Kind: EntryKindMessage, TurnUUID: "t1", Message: ToolResult{CallID: "c1", Text: longText}},
-		{Seq: 3, Kind: EntryKindMessage, TurnUUID: "t2", Message: UserMessage{Text: "aborted"}},
+		{Seq: 1, ID: "m1", Kind: EntryKindMessage, TurnUUID: "t1", Message: NewUserMessage("", []UserContentBlock{
+			{Type: "image", FileID: "img0"},
+			{Type: "image", FileID: "img1"},
+		})},
+		{Seq: 2, ID: "m2", Kind: EntryKindMessage, TurnUUID: "t1", Message: ToolResult{CallID: "c1", Text: longText}},
+		{Seq: 3, ID: "m3", Kind: EntryKindMessage, TurnUUID: "t2", Message: NewUserMessage("aborted", nil)},
 		{Seq: 4, Kind: EntryKindTurnDiscarded, TurnDiscarded: &TurnDiscardedPayload{TurnUUID: "t2"}},
 		{Seq: 5, Kind: EntryKindImageOffload, ImageOffload: &ImageOffloadPayload{Targets: []ImageOffloadTarget{
-			{EntrySeq: 1, ImageIndexes: []int{0}},
-			{EntrySeq: 3, ImageIndexes: []int{0}},
+			{EntrySeq: 1, MessageID: "m1", ImageIndexes: []int{0}},
+			{EntrySeq: 3, MessageID: "m3", ImageIndexes: []int{0}},
 		}}},
 		{Seq: 6, Kind: EntryKindImageOffload, ImageOffload: &ImageOffloadPayload{Targets: []ImageOffloadTarget{
-			{EntrySeq: 1, ImageIndexes: []int{0, 1}},
-		}}},
-		{Seq: 7, Kind: EntryKindToolPrune, ToolPrune: &ToolPrunePayload{Targets: []ToolPruneTarget{
-			{EntrySeq: 2, CallID: "c1", HeadChars: 20, TailChars: 10},
-		}}},
-		{Seq: 8, Kind: EntryKindToolPrune, ToolPrune: &ToolPrunePayload{Targets: []ToolPruneTarget{
-			{EntrySeq: 2, CallID: "c1", HeadChars: 12, TailChars: 8},
+			{EntrySeq: 1, MessageID: "m1", ImageIndexes: []int{0, 1}},
 		}}},
 	}
-
+	a, b := testPrunePair(7, 2, "m2", entries[1].Message.(ToolResult), 20, 10)
+	entries = append(entries, a, b)
 	got, err := FoldSurface(entries)
 	if err != nil {
 		t.Fatalf("FoldSurface: %v", err)
@@ -135,8 +137,8 @@ func TestFoldSurfaceOverlaysAndTurnDiscarded(t *testing.T) {
 	if len(got.ImageOffloads) != 1 || !reflect.DeepEqual(got.ImageOffloads[0].ImageIndexes, []int{0, 1}) {
 		t.Fatalf("active image offloads = %#v", got.ImageOffloads)
 	}
-	if len(got.ToolPrunes) != 1 || got.ToolPrunes[0].HeadChars != 20 || got.ToolPrunes[0].TailChars != 10 {
-		t.Fatalf("active tool prunes = %#v", got.ToolPrunes)
+	if _, err := FoldSurface(append(entries, SequencedEntry{Kind: EntryKindToolPrune, Seq: 9, ToolPrune: a.ToolPrune})); err == nil {
+		t.Fatal("orphan price accepted")
 	}
 }
 
@@ -149,16 +151,16 @@ func TestFoldSurfaceRejectsInvalidEntries(t *testing.T) {
 		{
 			name: "non-monotonic seq",
 			entries: []SequencedEntry{
-				{Seq: 2, Kind: EntryKindMessage, Message: UserMessage{Text: "a"}},
-				{Seq: 2, Kind: EntryKindMessage, Message: UserMessage{Text: "b"}},
+				{Seq: 2, Kind: EntryKindMessage, Message: NewUserMessage("a", nil)},
+				{Seq: 2, Kind: EntryKindMessage, Message: NewUserMessage("b", nil)},
 			},
 			wantErr: ErrInvalidEntryOrder,
 		},
 		{
 			name: "checkpoint regresses compacted_through_seq",
 			entries: []SequencedEntry{
-				{Seq: 1, Kind: EntryKindMessage, Message: UserMessage{Text: "a"}},
-				{Seq: 2, Kind: EntryKindMessage, Message: UserMessage{Text: "b"}},
+				{Seq: 1, Kind: EntryKindMessage, Message: NewUserMessage("a", nil)},
+				{Seq: 2, Kind: EntryKindMessage, Message: NewUserMessage("b", nil)},
 				{Seq: 3, Kind: EntryKindCompactionCheckpoint, Checkpoint: &CompactionCheckpointPayload{CompactedThroughSeq: 2, Summary: "s1"}},
 				{Seq: 4, Kind: EntryKindCompactionCheckpoint, Checkpoint: &CompactionCheckpointPayload{CompactedThroughSeq: 1, Summary: "s2"}},
 			},
@@ -167,22 +169,22 @@ func TestFoldSurfaceRejectsInvalidEntries(t *testing.T) {
 		{
 			name: "forward image offload reference",
 			entries: []SequencedEntry{
-				{Seq: 1, Kind: EntryKindImageOffload, ImageOffload: &ImageOffloadPayload{Targets: []ImageOffloadTarget{{EntrySeq: 2, ImageIndexes: []int{0}}}}},
+				{Seq: 1, Kind: EntryKindImageOffload, ImageOffload: &ImageOffloadPayload{Targets: []ImageOffloadTarget{{EntrySeq: 2, MessageID: "m2", ImageIndexes: []int{0}}}}},
 			},
 			wantErr: ErrInvalidEntryPayload,
 		},
 		{
 			name: "forward tool prune reference",
 			entries: []SequencedEntry{
-				{Seq: 1, Kind: EntryKindToolPrune, ToolPrune: &ToolPrunePayload{Targets: []ToolPruneTarget{{EntrySeq: 1, HeadChars: 4, TailChars: 4}}}},
+				{Seq: 1, Kind: EntryKindToolPrune, ToolPrune: &ShadowPrice{Range: ShadowRange{1, 1}, Seqs: []int64{1}, Tokens: 1}},
 			},
 			wantErr: ErrInvalidEntryPayload,
 		},
 		{
-			name: "unsupported tool prune version",
+			name: "orphan price",
 			entries: []SequencedEntry{
 				{Seq: 1, Kind: EntryKindMessage, Message: ToolResult{CallID: "c1", Text: "ok"}},
-				{Seq: 2, Kind: EntryKindToolPrune, ToolPrune: &ToolPrunePayload{Targets: []ToolPruneTarget{{EntrySeq: 1, CallID: "c1", HeadChars: 4, TailChars: 4, PrunerVersion: 2}}}},
+				{Seq: 2, Kind: EntryKindToolPrune, ToolPrune: &ShadowPrice{Range: ShadowRange{1, 1}, Seqs: []int64{1}, Tokens: 1}},
 			},
 			wantErr: ErrInvalidEntryPayload,
 		},
@@ -218,6 +220,9 @@ func TestFoldSurfaceAlgebraicEquivalenceProperty(t *testing.T) {
 		assertSurfacesEqual(t, trial, "full vs afterCut", full, fromCut)
 
 		split := 1 + rng.IntN(len(entries))
+		if entries[split-1].Kind == EntryKindToolPrune {
+			split++
+		}
 		prefix, err := FoldSurface(entries[:split])
 		if err != nil {
 			t.Fatalf("trial %d prefix fold failed: %v", trial, err)
@@ -259,13 +264,10 @@ func generateRandomTranscript(rng *rand.Rand, n int) []SequencedEntry {
 				Kind:     EntryKindMessage,
 				TurnUUID: turnID,
 				TimeMs:   seq * 1000,
-				Message: UserMessage{
-					Text: fmt.Sprintf("user-%d", seq),
-					Blocks: []UserContentBlock{
-						{Type: "image", FileID: fmt.Sprintf("img-%d-0", seq)},
-						{Type: "image", FileID: fmt.Sprintf("img-%d-1", seq)},
-					},
-				},
+				Message: NewUserMessage(fmt.Sprintf("user-%d", seq), []UserContentBlock{
+					{Type: "image", FileID: fmt.Sprintf("img-%d-0", seq)},
+					{Type: "image", FileID: fmt.Sprintf("img-%d-1", seq)},
+				}),
 			})
 			msgSeqs = append(msgSeqs, seq)
 			imgSeqs = append(imgSeqs, seq)
@@ -289,21 +291,15 @@ func generateRandomTranscript(rng *rand.Rand, n int) []SequencedEntry {
 				ID:           fmt.Sprintf("e-%d", seq),
 				Kind:         EntryKindImageOffload,
 				TimeMs:       seq * 1000,
-				ImageOffload: &ImageOffloadPayload{Targets: []ImageOffloadTarget{{EntrySeq: target, ImageIndexes: []int{rng.IntN(2)}}}},
+				ImageOffload: &ImageOffloadPayload{Targets: []ImageOffloadTarget{{EntrySeq: target, MessageID: fmt.Sprintf("e-%d", target), ImageIndexes: []int{rng.IntN(2)}}}},
 			})
 		case roll < 86 && len(toolSeqs) > 0:
-			target := toolSeqs[rng.IntN(len(toolSeqs))]
-			entries = append(entries, SequencedEntry{
-				Seq:    seq,
-				ID:     fmt.Sprintf("e-%d", seq),
-				Kind:   EntryKindToolPrune,
-				TimeMs: seq * 1000,
-				ToolPrune: &ToolPrunePayload{Targets: []ToolPruneTarget{{
-					EntrySeq:  target,
-					HeadChars: 10 + rng.IntN(20),
-					TailChars: 5 + rng.IntN(15),
-				}}},
-			})
+			idx := rng.IntN(len(toolSeqs))
+			target := toolSeqs[idx]
+			toolSeqs = append(toolSeqs[:idx], toolSeqs[idx+1:]...)
+			a, b := testPrunePair(seq, target, fmt.Sprintf("e-%d", target), entries[target-1].Message.(ToolResult), 10+rng.IntN(20), 5+rng.IntN(15))
+			entries = append(entries, a, b)
+			seq++
 		case roll < 93 && len(openTurns) > 0:
 			turnID := openTurns[rng.IntN(len(openTurns))]
 			entries = append(entries, SequencedEntry{
@@ -317,6 +313,9 @@ func generateRandomTranscript(rng *rand.Rand, n int) []SequencedEntry {
 			newCut := cut
 			if seq > 1 && seq-1 > cut {
 				newCut = cut + int64(rng.IntN(int(seq-cut)))
+			}
+			if newCut > 0 && entries[newCut-1].Kind == EntryKindToolPrune {
+				newCut--
 			}
 			cut = newCut
 			entries = append(entries, SequencedEntry{
@@ -351,7 +350,37 @@ func assertSurfacesEqual(t *testing.T, trial int, label string, a, b Surface) {
 	if !reflect.DeepEqual(a.ImageOffloads, b.ImageOffloads) {
 		t.Fatalf("trial %d (%s): image offloads mismatch %#v vs %#v", trial, label, a.ImageOffloads, b.ImageOffloads)
 	}
-	if !reflect.DeepEqual(a.ToolPrunes, b.ToolPrunes) {
-		t.Fatalf("trial %d (%s): tool prunes mismatch %#v vs %#v", trial, label, a.ToolPrunes, b.ToolPrunes)
+
+}
+
+func TestFoldSurfaceRetainsIdentityAcrossControls(t *testing.T) {
+	entries := []SequencedEntry{
+		{Seq: 1, ID: "old", Kind: EntryKindMessage, Message: NewUserMessage("old", nil)},
+		{Seq: 2, ID: "a", Kind: EntryKindMessage, Message: NewAssistantMessage([]AssistantBlock{ToolCallAssistantBlock(ToolCall{ID: "call", Name: "read", Arguments: "{}"})})},
+		{Seq: 3, ID: "result", Kind: EntryKindMessage, Message: ToolResult{CallID: "call", Text: strings.Repeat("x", 100), Media: []ToolMedia{{MediaType: "image/png"}}}},
+		{Seq: 4, ID: CheckpointMessageID("c"), Kind: EntryKindCompactionCheckpoint, Checkpoint: &CompactionCheckpointPayload{CompactionID: "c", Summary: "history", CompactedThroughSeq: 1}},
+		{}, {},
+		{Seq: 7, ID: "offload", Kind: EntryKindImageOffload, ImageOffload: &ImageOffloadPayload{Targets: []ImageOffloadTarget{{EntrySeq: 3, MessageID: "wrong", ImageIndexes: []int{0}}}}},
+		{Seq: 8, ID: "aborted", Kind: EntryKindMessage, TurnUUID: "t", Message: NewUserMessage("stop", nil)},
+		{Seq: 9, ID: "discard", Kind: EntryKindTurnDiscarded, TurnDiscarded: &TurnDiscardedPayload{TurnUUID: "t"}},
+	}
+	entries[4], entries[5] = testPrunePair(5, 3, "result", entries[2].Message.(ToolResult), 2, 2)
+	entries[5].ToolReplacement.Result.CallID = "wrong"
+	if _, err := FoldSurface(entries); !errors.Is(err, ErrInvalidEntryPayload) {
+		t.Fatalf("wrong call: %v", err)
+	}
+	entries[5].ToolReplacement.Result.CallID = "call"
+	if _, err := FoldSurface(entries); !errors.Is(err, ErrInvalidEntryPayload) {
+		t.Fatalf("wrong image owner: %v", err)
+	}
+	entries[6].ImageOffload.Targets[0].MessageID = "result"
+	got, err := FoldSurface(entries)
+	if err != nil || !reflect.DeepEqual(got.MessageIDs, []string{"compaction:c:checkpoint", "a", "result"}) {
+		t.Fatalf("ids = %v error = %v", got.MessageIDs, err)
+	}
+	source := got.Messages[0].(UserMessage).Source
+	result := got.Messages[2].(ToolResult)
+	if source.Kind != "compact-checkpoint" || source.CompactionID != "c" || !result.Media[0].Offloaded || !strings.Contains(result.Text, DefaultToolPruneMarker) || result.Source().CallID != "call" {
+		t.Fatalf("restored = %+v", got)
 	}
 }

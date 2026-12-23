@@ -162,7 +162,11 @@ func TestRunModelStreamFlagsAutoCompactionFromUsageAndFallback(t *testing.T) {
 
 func TestRunCompactionStreamMarksCompactionAndSuppressesPreviews(t *testing.T) {
 	var leakedPurpose string
+	stop := "max_tokens"
 	var capturedReq struct {
+		Thinking struct {
+			Type string `json:"type"`
+		} `json:"thinking"`
 		System []struct {
 			Text string `json:"text"`
 		} `json:"system"`
@@ -185,7 +189,7 @@ func TestRunCompactionStreamMarksCompactionAndSuppressesPreviews(t *testing.T) {
 		_, _ = fmt.Fprintf(w, "event: content_block_start\ndata: %s\n\n", `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
 		_, _ = fmt.Fprintf(w, "event: content_block_delta\ndata: %s\n\n", `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"## Current State\nCompacted summary"}}`)
 		_, _ = fmt.Fprintf(w, "event: content_block_stop\ndata: %s\n\n", `{"type":"content_block_stop","index":0}`)
-		_, _ = fmt.Fprintf(w, "event: message_delta\ndata: %s\n\n", `{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":200}}`)
+		_, _ = fmt.Fprintf(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":%q},\"usage\":{\"output_tokens\":200}}\n\n", stop)
 		_, _ = fmt.Fprintf(w, "event: message_stop\ndata: %s\n\n", `{"type":"message_stop"}`)
 	})
 	server := httptest.NewServer(mux)
@@ -203,6 +207,17 @@ func TestRunCompactionStreamMarksCompactionAndSuppressesPreviews(t *testing.T) {
 	history := []cloudharness.Message{
 		cloudharness.UserMessage{Text: "initial task"}, cloudharness.TextAssistantMessage("working on it"), cloudharness.UserMessage{Text: codesessions.HarnessSummaryUserPrompt() + "\n\n" + summaryPrompt},
 	}
+	if err := worker.runCompactionStream(t.Context(), nil, claim, claim.Session, cfg, history, 7); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("expected truncation failure, got %v", err)
+	}
+	if frames := starter.latestFrames(); len(frames) != 2 || frames[1].Result.Summary != "" || frames[1].Result.Facts.ErrorType != "compaction_truncated" {
+		t.Fatalf("truncated frames: %+v", frames)
+	}
+	if capturedReq.Thinking.Type != "disabled" {
+		t.Fatalf("thinking = %q", capturedReq.Thinking.Type)
+	}
+	stop = "end_turn"
+	capturedReq.Messages = nil
 	if err := worker.runCompactionStream(t.Context(), nil, claim, claim.Session, cfg, history, 7); err != nil {
 		t.Fatal(err)
 	}

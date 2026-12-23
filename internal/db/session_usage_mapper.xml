@@ -25,12 +25,18 @@
             r.cache_creation_input_tokens, r.cache_write_5m_tokens, r.cache_write_1h_tokens,
             r.web_search_requests, r.model_base, CAST(r.model_delta AS text) AS model_delta,
             r.tool_base, r.model_request_ms, s.usage,
-            CASE
-                WHEN s.activity_dirty THEN
-                    COALESCE(CAST(oma_session_activity_metrics(s.workspace_uuid, s.uuid, NULL, NOW())-&gt;&gt;'active_seconds' AS double precision), 0)
-                ELSE
-                    COALESCE(CAST(oma_session_activity_from_threads(s.workspace_uuid, s.uuid, NOW(), s.status, s.deleted_at)-&gt;&gt;'active_seconds' AS double precision), 0)
-            END AS active_seconds
+            CAST((
+                s.activity_union_micros +
+                CASE
+                    WHEN s.activity_active_threads &gt; 0
+                     AND s.activity_last_at IS NOT NULL
+                     AND s.deleted_at IS NULL
+                     AND s.status &lt;&gt; 'terminated'
+                     AND NOW() &gt; s.activity_last_at
+                    THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (NOW() - s.activity_last_at)) * 1000000), 0)
+                    ELSE 0
+                END
+            ) AS double precision) / CAST(1000000 AS double precision) AS active_seconds
         FROM sessions s JOIN session_cost_rollups r ON r.workspace_uuid=s.workspace_uuid AND r.session_uuid=s.uuid
         WHERE s.workspace_uuid=#{params.WorkspaceUUID} AND s.external_id=#{params.SessionExternalID}
             AND s.deleted_at IS NULL AND r.model_base IS NOT NULL AND r.tool_base IS NOT NULL
@@ -99,35 +105,37 @@
         SELECT COALESCE(
             CASE
                 WHEN #{params.ThreadExternalID} = '' THEN (
-                    SELECT CASE
-                        WHEN s.activity_dirty THEN
-                            CAST(oma_session_activity_metrics(s.workspace_uuid, s.uuid, NULL, NOW())-&gt;&gt;'active_seconds' AS double precision)
-                        ELSE
-                            CAST(oma_session_activity_from_threads(s.workspace_uuid, s.uuid, NOW(), s.status, s.deleted_at)-&gt;&gt;'active_seconds' AS double precision)
-                    END
+                    SELECT CAST((
+                        s.activity_union_micros +
+                        CASE
+                            WHEN s.activity_active_threads &gt; 0
+                             AND s.activity_last_at IS NOT NULL
+                             AND s.deleted_at IS NULL
+                             AND s.status &lt;&gt; 'terminated'
+                             AND NOW() &gt; s.activity_last_at
+                            THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (NOW() - s.activity_last_at)) * 1000000), 0)
+                            ELSE 0
+                        END
+                    ) AS double precision) / CAST(1000000 AS double precision)
                     FROM sessions s
                     WHERE s.workspace_uuid = #{params.WorkspaceUUID}
                     AND s.external_id = #{params.SessionExternalID}
                     AND s.deleted_at IS NULL
                 )
                 ELSE (
-                    SELECT CASE
-                        WHEN t.activity_dirty OR s.activity_dirty THEN
-                            CAST(oma_session_activity_metrics(s.workspace_uuid, s.uuid, #{params.ThreadExternalID}, NOW())-&gt;&gt;'active_seconds' AS double precision)
-                        ELSE
-                            CAST((
-                                t.activity_closed_micros +
-                                CASE
-                                    WHEN t.activity_running_since IS NOT NULL
-                                     AND t.status = 'running'
-                                     AND t.deleted_at IS NULL
-                                     AND s.deleted_at IS NULL
-                                     AND s.status &lt;&gt; 'terminated'
-                                    THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (NOW() - t.activity_running_since)) * 1000000), 0)
-                                    ELSE 0
-                                END
-                            ) AS double precision) / CAST(1000000 AS double precision)
-                    END
+                    SELECT CAST((
+                        t.activity_closed_micros +
+                        CASE
+                            WHEN t.activity_running_since IS NOT NULL
+                             AND t.status = 'running'
+                             AND t.deleted_at IS NULL
+                             AND s.deleted_at IS NULL
+                             AND s.status &lt;&gt; 'terminated'
+                             AND NOW() &gt; t.activity_running_since
+                            THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (NOW() - t.activity_running_since)) * 1000000), 0)
+                            ELSE 0
+                        END
+                    ) AS double precision) / CAST(1000000 AS double precision)
                     FROM session_threads t
                     JOIN sessions s
                       ON s.workspace_uuid = t.workspace_uuid

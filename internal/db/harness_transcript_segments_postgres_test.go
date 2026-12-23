@@ -32,7 +32,7 @@ func TestHarnessTranscriptSegmentsLifecyclePostgres(t *testing.T) {
 	thread := harness.ThreadID(sessionUUID)
 	var msgs []harness.MessageWithID
 	for i := range 5 {
-		msgs = append(msgs, harness.MessageWithID{ID: fmt.Sprintf("m%d", i+1), Message: harness.UserMessage{Text: fmt.Sprintf("msg-%d", i+1)}})
+		msgs = append(msgs, harness.MessageWithID{ID: fmt.Sprintf("m%d", i+1), Message: harness.NewUserMessage(fmt.Sprintf("msg-%d", i+1), nil)})
 	}
 	if err := conv.AppendMessages(ctx, thread, msgs); err != nil {
 		t.Fatal(err)
@@ -228,7 +228,7 @@ func TestHarnessTranscriptDiscardedThreadIsCandidatePostgres(t *testing.T) {
 			return err
 		}
 		return appendHarnessTransition(ctx, executor, keyA, &turn, state, []harness.MessageWithID{
-			{ID: "u1", Message: harness.UserMessage{Text: "hi"}},
+			{ID: "u1", Message: harness.NewUserMessage("hi", nil)},
 		})
 	}); err != nil {
 		t.Fatal(err)
@@ -258,7 +258,7 @@ func TestHarnessTranscriptDiscardedThreadIsCandidatePostgres(t *testing.T) {
 		OrganizationUUID: claimTestOrganization, WorkspaceUUID: claimTestWorkspace, SessionUUID: sessionB,
 	}})
 	if err := convB.AppendMessages(ctx, harness.ThreadID(sessionB), []harness.MessageWithID{
-		{ID: "b1", Message: harness.UserMessage{Text: "control"}},
+		{ID: "b1", Message: harness.NewUserMessage("control", nil)},
 	}); err != nil {
 		t.Fatal(err)
 	}

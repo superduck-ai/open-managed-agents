@@ -236,7 +236,7 @@ func (e deliveryEnvelope) stepInput(dedupID string) (cloudharness.StepInput, err
 	return cloudharness.StepInput{
 		Message: cloudharness.InputMessage{
 			GroupID:  e.Input.GroupID,
-			Content:  cloudharness.UserMessage{Text: e.Input.Text},
+			Content:  cloudharness.NewUserMessage(e.Input.Text, nil),
 			Metadata: e.Input.Metadata,
 		},
 		DedupID: dedupID,

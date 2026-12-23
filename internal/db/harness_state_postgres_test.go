@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ func TestHarnessThreadStateRollbackPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	var pgError *pgconn.PgError
-	completion := &HarnessModelCompletion{UserText: "write then fail", Message: harness.TextAssistantMessage("not committed")}
+	completion := &HarnessModelCompletion{UserText: "write then fail", Message: historyAssistant("not committed")}
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, nil, completion); !errors.As(err, &pgError) || pgError.Code != "23514" {
 		t.Fatalf("expected a state constraint failure after appending history: %v", err)
 	}
@@ -62,7 +63,7 @@ func TestHarnessModelEndPersistsTokenAnchorAtomicallyPostgres(t *testing.T) {
 	}
 	completion := &HarnessModelCompletion{
 		UserText:    "hello",
-		Message:     harness.TextAssistantMessage("world"),
+		Message:     historyAssistant("world"),
 		TokenAnchor: wantAnchor,
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, completion); err != nil {
@@ -85,20 +86,20 @@ func TestHarnessCompactionCommitClearsTokenAnchorAndPrunesOffloadsAtomicallyPost
 	conv := store.HarnessConversation(initial.Lease)
 	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{
 		{ID: "pre_msg_1", Message: harness.UserMessage{
-			Text:   "img",
+			Source: harness.HumanUserMessageSource(), Text: "img",
 			Blocks: []harness.UserContentBlock{{Type: "image", FileID: "f1"}},
 		}},
-		{ID: "pre_tool_1", Message: harness.ToolResult{CallID: "call_1", Text: "short"}},
+		{ID: "pre_tool_1", Message: harness.ToolResult{CallID: "call_1", Text: strings.Repeat("tool output", 900)}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := conv.RecordImageOffloads(ctx, thread, []harness.ImageOffloadTarget{
-		{EntrySeq: 1, ImageIndexes: []int{0}},
+		{EntrySeq: 1, MessageID: "pre_msg_1", ImageIndexes: []int{0}},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := conv.RecordToolPrunes(ctx, thread, []harness.ToolPruneTarget{
-		{EntrySeq: 2, CallID: "call_1", HeadChars: 4096, TailChars: 1024},
+		{EntrySeq: 2, MessageID: "pre_tool_1", Marker: harness.DefaultToolPruneMarker, PrunerVersion: harness.CurrentToolPruneVersion, CallID: "call_1", HeadChars: 4096, TailChars: 1024},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,7 @@ func TestHarnessCompactionCommitClearsTokenAnchorAndPrunesOffloadsAtomicallyPost
 		CreatedAt: now, ProcessedAt: now,
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
-		Message:             harness.TextAssistantMessage("Final reply"),
+		Message:             historyAssistant("Final reply"),
 		UserText:            "Original question",
 		Compact:             true,
 		PreCompactionTokens: 165_000,

@@ -364,7 +364,7 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 
 		codec := persistence.JSONMessageCodec{}
 		extra := []persistence.SequencedEntry{
-			makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.UserMessage{Text: "three"}),
+			makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.NewUserMessage("three", nil)),
 			makeSeqEntry(codec, 4, "m-four", 1734000004000, harness.TextAssistantMessage("four")),
 			makeSeqEntry(codec, 5, "m-five", 1734000005000, harness.TextAssistantMessage(deterministicNoise(300000))),
 		}
@@ -449,7 +449,7 @@ func TestJSONLStoreZstdTornTailRecoveryAndRepair(t *testing.T) {
 		}
 		codec := persistence.JSONMessageCodec{}
 		extra := []persistence.SequencedEntry{
-			makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.UserMessage{Text: "three"}),
+			makeSeqEntry(codec, 3, "m-three", 1734000003000, harness.NewUserMessage("three", nil)),
 			makeSeqEntry(codec, 4, "m-four", 1734000004000, harness.TextAssistantMessage("four")),
 		}
 		frame, err := jsonl.CompressZstdFrame(encodeRecordLines(t, extra))
@@ -523,11 +523,11 @@ func TestJSONLStoreZstdHeaderValidationAndDiscoveryFiltering(t *testing.T) {
 	emptyFrame, _ := jsonl.CompressZstdFrame(nil)
 	writeRaw("empty-header", emptyFrame)
 	twoLines, _ := jsonl.CompressZstdFrame([]byte(
-		`{"v":4,"session_uuid":"s1","thread_uuid":"two-lines","checkpoint_seq":0,"compacted_through_seq":0}` + "\n" +
+		`{"v":6,"session_uuid":"s1","thread_uuid":"two-lines","checkpoint_seq":0,"compacted_through_seq":0}` + "\n" +
 			`{"seq":1,"id":"m1","kind":"message","time":1,"raw":{}}` + "\n",
 	))
 	writeRaw("two-lines", twoLines)
-	corruptHeader, _ := jsonl.CompressZstdFrame([]byte(`{"v":4,"session_uuid":"s1","thread_uuid":"bad-checksum","checkpoint_seq":0,"compacted_through_seq":0}` + "\n"))
+	corruptHeader, _ := jsonl.CompressZstdFrame([]byte(`{"v":6,"session_uuid":"s1","thread_uuid":"bad-checksum","checkpoint_seq":0,"compacted_through_seq":0}` + "\n"))
 	corruptHeader[len(corruptHeader)-1] ^= 0xFF
 	writeRaw("bad-checksum", corruptHeader)
 

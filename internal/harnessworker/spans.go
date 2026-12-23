@@ -443,10 +443,7 @@ func isFirstTurnAfterCompaction(claim db.HarnessTurnClaim, history []cloudharnes
 	if !ok {
 		return false
 	}
-	if first.Source != nil && first.Source.Kind == cloudharness.MessageSourceCompactionCheckpoint {
-		return true
-	}
-	return strings.HasPrefix(first.Text, "[Compacted conversation summary]\n")
+	return first.IsCompactionCheckpoint()
 }
 
 func turnSpanStart(trace db.HarnessTraceAnchor, segmentKind string, fallback time.Time) time.Time {
@@ -539,10 +536,10 @@ func marshalSpanContextMessages(injected []cloudharness.InjectedMessage, runtime
 	}
 	var items []spanContextMessage
 	for _, item := range injected {
-		src := item.Message.Source
-		if src == nil || src.Kind == "" || src.Kind == "user" {
+		if !item.Message.IsInjectedContext() {
 			continue
 		}
+		src := item.Message.Source
 		text := extractUserMessageText(item.Message)
 		if text == "" {
 			continue
@@ -607,7 +604,7 @@ func turnInputText(inputs []cloudharness.StepInput, history []cloudharness.Messa
 	}
 	for i := len(history) - 1; i >= 0; i-- {
 		msg, ok := history[i].(cloudharness.UserMessage)
-		if !ok || (msg.Source != nil && msg.Source.Kind != "" && msg.Source.Kind != "user") {
+		if !ok || !msg.IsTurnPrompt() {
 			continue
 		}
 		if text := extractUserMessageText(msg); text != "" {

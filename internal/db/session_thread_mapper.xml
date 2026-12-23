@@ -6,39 +6,9 @@
         agent_snapshot, status,
         usage,
         stats,
-        CASE
-            WHEN activity_dirty THEN
-                oma_session_activity_projection(workspace_uuid, session_uuid, external_id, NOW(), usage, stats)
-            ELSE
-                jsonb_build_object(
-                    'usage', COALESCE(usage, CAST('{}' AS jsonb)) || jsonb_build_object(
-                        'active_seconds',
-                        CAST((
-                            activity_closed_micros +
-                            CASE
-                                WHEN activity_running_since IS NOT NULL
-                                 AND status = 'running'
-                                 AND deleted_at IS NULL
-                                THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (NOW() - activity_running_since)) * 1000000), 0)
-                                ELSE 0
-                            END
-                        ) AS double precision) / CAST(1000000 AS double precision)
-                    ),
-                    'stats', COALESCE(stats, CAST('{}' AS jsonb)) || jsonb_build_object(
-                        'active_seconds',
-                        CAST((
-                            activity_closed_micros +
-                            CASE
-                                WHEN activity_running_since IS NOT NULL
-                                 AND status = 'running'
-                                 AND deleted_at IS NULL
-                                THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (NOW() - activity_running_since)) * 1000000), 0)
-                                ELSE 0
-                            END
-                        ) AS double precision) / CAST(1000000 AS double precision)
-                    )
-                )
-        END AS activity,
+        activity_running_since,
+        activity_closed_micros,
+        NOW() AS activity_as_of,
         stats_initialized, usage_initialized, created_at, updated_at, archived_at, deleted_at
     </sql>
 
@@ -106,14 +76,14 @@
     </sql>
 
     <select id="FindEventPrimary" resultType="sessionEventThreadRow">
-        SELECT uuid, external_id, status, agent_snapshot FROM session_threads
+        SELECT uuid, external_id, status, agent_snapshot, activity_running_since, activity_closed_micros FROM session_threads
         WHERE <include refid="eventScope"/> AND parent_thread_uuid IS NULL
         ORDER BY created_at ASC, uuid ASC LIMIT 1
     </select>
 
     <select id="LockEventPrimaryAndInputState" resultType="sessionEventStateRow">
         WITH primary_thread AS (
-            SELECT uuid, external_id, status, agent_snapshot
+            SELECT uuid, external_id, status, agent_snapshot, activity_running_since, activity_closed_micros
             FROM session_threads
             WHERE <include refid="eventScope"/> AND parent_thread_uuid IS NULL
             ORDER BY created_at ASC, uuid ASC LIMIT 1
@@ -127,6 +97,7 @@
             FOR UPDATE
         )
         SELECT p.uuid, p.external_id, p.status, p.agent_snapshot,
+            p.activity_running_since, p.activity_closed_micros,
             COALESCE(w.external_id, '') AS worker_external_id,
             COALESCE(w.status, '') AS worker_record_status,
             COALESCE(w.worker_turn_started, false) AS worker_turn_started,
@@ -137,7 +108,7 @@
     </select>
 
     <select id="FindEventThread" resultType="sessionEventThreadRow">
-        SELECT uuid, external_id, status, agent_snapshot FROM session_threads
+        SELECT uuid, external_id, status, agent_snapshot, activity_running_since, activity_closed_micros FROM session_threads
         WHERE <include refid="eventScope"/> AND external_id = #{threadExternalID}
     </select>
 
@@ -227,21 +198,59 @@
         AND deleted_at IS NULL
     </update>
 
+    <update id="SetStatusAndActivity" result="rows">
+        UPDATE session_threads
+        SET status = #{params.Status},
+            activity_running_since = #{params.Activity.RunningSince},
+            activity_closed_micros = #{params.Activity.ClosedMicros},
+            stats_initialized = TRUE,
+            usage_initialized = usage_initialized OR #{params.Status} = 'idle',
+            updated_at = NOW()
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+        AND session_external_id = #{params.SessionExternalID}
+        AND external_id = #{params.ThreadExternalID}
+        AND deleted_at IS NULL
+    </update>
+
+    <update id="CloseRunningBySession" result="exec">
+        UPDATE session_threads
+        SET activity_closed_micros = activity_closed_micros + CASE
+                WHEN activity_running_since IS NOT NULL AND #{closedAt} &gt; activity_running_since
+                THEN GREATEST(ROUND(EXTRACT(EPOCH FROM (#{closedAt} - activity_running_since)) * 1000000)::bigint, 0)
+                ELSE 0
+            END,
+            activity_running_since = NULL,
+            updated_at = NOW()
+        WHERE workspace_uuid = #{workspaceUUID}
+          AND session_uuid = #{sessionUUID}
+          AND activity_running_since IS NOT NULL
+    </update>
+
     <update id="SettleIdleState" result="exec">
         WITH updated_thread AS (
             UPDATE session_threads
-            SET status = 'idle', stats_initialized = TRUE, usage_initialized = TRUE, updated_at = NOW()
-            WHERE workspace_uuid = #{workspaceUUID}
-              AND session_external_id = #{sessionExternalID}
-              AND external_id = #{threadExternalID}
+            SET status = 'idle',
+                activity_running_since = #{params.ThreadActivity.RunningSince},
+                activity_closed_micros = #{params.ThreadActivity.ClosedMicros},
+                stats_initialized = TRUE,
+                usage_initialized = TRUE,
+                updated_at = NOW()
+            WHERE workspace_uuid = #{params.WorkspaceUUID}
+              AND session_external_id = #{params.SessionExternalID}
+              AND external_id = #{params.ThreadExternalID}
               AND deleted_at IS NULL
         )
         UPDATE sessions
         SET status = 'idle',
-            usage = CAST(#{usage,sensitive=true} AS jsonb),
+            usage = CAST(#{params.Usage,sensitive=true} AS jsonb),
+            activity_active_threads = #{params.SessionActivity.ActiveThreads},
+            activity_union_micros = #{params.SessionActivity.UnionMicros},
+            activity_sum_micros = #{params.SessionActivity.SumMicros},
+            activity_last_at = #{params.SessionActivity.LastAt},
+            runtime_running_since = #{params.RuntimeRunningSince},
             updated_at = NOW()
-        WHERE workspace_uuid = #{workspaceUUID}
-          AND external_id = #{sessionExternalID}
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+          AND external_id = #{params.SessionExternalID}
           AND deleted_at IS NULL
     </update>
 

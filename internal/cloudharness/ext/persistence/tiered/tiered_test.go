@@ -28,6 +28,12 @@ type fakeRemoteSource struct {
 	returnGapOn         int
 }
 
+func testAssistant(text string) harness.AssistantMessage {
+	a := harness.TextAssistantMessage(text)
+	a.Source = harness.ModelSource("test/model")
+	return a
+}
+
 func (f *fakeRemoteSource) appendMsg(id string, msg harness.Message) {
 	f.exists = true
 	codec := persistence.JSONMessageCodec{}
@@ -53,27 +59,16 @@ func (f *fakeRemoteSource) appendMsg(id string, msg harness.Message) {
 func (f *fakeRemoteSource) appendCheckpoint(throughSeq int64, summary string) int64 {
 	f.exists = true
 	seq := int64(len(f.entries) + 1)
-	timeMs := 1734000000000 + seq*1000
-	cp := &harness.CompactionCheckpointPayload{
-		CompactedThroughSeq: throughSeq,
-		Summary:             summary,
+	seq += 2
+	event := harness.SummaryEvent{CompactionID: fmt.Sprintf("cmp-%d", seq), SummaryModel: harness.SummaryModel{Provider: "test", Model: "test/model"}, Summary: []harness.SummaryBlock{{Type: "text", Text: summary}}, ShadowPrice: harness.ShadowPrice{Range: harness.ShadowRange{Start: throughSeq, End: throughSeq}, Seqs: []int64{throughSeq}, Tokens: 10}}
+	for _, entry := range harness.NewCompactionGroup(seq-2, throughSeq, nil, event, summary, nil) {
+		entry.TimeMs = 1734000000000 + entry.Seq*1000
+		raw, err := persistence.EncodeEntryPayload(nil, entry)
+		if err != nil {
+			panic(err)
+		}
+		f.entries = append(f.entries, persistence.SequencedEntry{Seq: entry.Seq, ID: entry.ID, Kind: entry.Kind, TimeMs: entry.TimeMs, RawData: raw, Entry: entry})
 	}
-	entry := harness.SequencedEntry{
-		Seq:        seq,
-		ID:         fmt.Sprintf("cp-%d", seq),
-		Kind:       harness.EntryKindCompactionCheckpoint,
-		TimeMs:     timeMs,
-		Checkpoint: cp,
-	}
-	raw, _ := persistence.EncodeEntryPayload(persistence.JSONMessageCodec{}, entry)
-	f.entries = append(f.entries, persistence.SequencedEntry{
-		Seq:     seq,
-		ID:      entry.ID,
-		Kind:    harness.EntryKindCompactionCheckpoint,
-		TimeMs:  timeMs,
-		RawData: raw,
-		Entry:   entry,
-	})
 	f.checkpointSeq = seq
 	f.compactedThroughSeq = throughSeq
 	return seq
@@ -136,7 +131,7 @@ func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndStaleHint(t *testing.T)
 
 	remoteErr := errors.New("pg down")
 	failing := &fakeRemoteSource{rangeErr: remoteErr}
-	failing.appendMsg("m1", harness.UserMessage{Text: "hi"})
+	failing.appendMsg("m1", harness.NewUserMessage("hi", nil))
 	if _, err := cache.Load(ctx, failing, "s1", "t-err", failing.watermark()); !errors.Is(err, remoteErr) {
 		t.Fatalf("remote error = %v, want %v", err, remoteErr)
 	}
@@ -153,7 +148,7 @@ func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndStaleHint(t *testing.T)
 		t.Fatal(err)
 	}
 	remote := &fakeRemoteSource{}
-	remote.appendMsg("m1", harness.UserMessage{Text: "from remote"})
+	remote.appendMsg("m1", harness.NewUserMessage("from remote", nil))
 	loaded, err := cache.Load(ctx, remote, "s1", "t-future", remote.watermark())
 	if err != nil || len(loaded.Messages) != 1 {
 		t.Fatalf("fallback on future disk version = (%+v, %v)", loaded, err)
@@ -164,11 +159,11 @@ func TestTieredCacheHandlesRemoteErrorsUnsupportedDiskAndStaleHint(t *testing.T)
 	}
 
 	gapped := &fakeRemoteSource{returnGapOn: 2}
-	gapped.appendMsg("m1", harness.UserMessage{Text: "one"})
+	gapped.appendMsg("m1", harness.NewUserMessage("one", nil))
 	if _, err := cache.Load(ctx, gapped, "s1", "t-gap", gapped.watermark()); err != nil {
 		t.Fatal(err)
 	}
-	gapped.appendMsg("m2", harness.TextAssistantMessage("two"))
+	gapped.appendMsg("m2", testAssistant("two"))
 	rebuilt, err := cache.Load(ctx, gapped, "s1", "t-gap", gapped.watermark())
 	if err != nil || len(rebuilt.Messages) != 2 {
 		t.Fatalf("gapped delta self-heal = (%+v, %v)", rebuilt, err)
@@ -193,8 +188,8 @@ func TestTieredCacheExactHitDeltaPartialCompactionAndL2Hydration(t *testing.T) {
 	cache := tiered.New(tiered.Options{Local: disk})
 
 	remote := &fakeRemoteSource{}
-	remote.appendMsg("m1", harness.UserMessage{Text: "u1"})
-	remote.appendMsg("m2", harness.TextAssistantMessage("a1"))
+	remote.appendMsg("m1", harness.NewUserMessage("u1", nil))
+	remote.appendMsg("m2", testAssistant("a1"))
 
 	first, err := cache.Load(ctx, remote, "s1", "s1", remote.watermark())
 	if err != nil || len(first.Messages) != 2 || !reflect.DeepEqual(first.MessageSeqs, []int64{1, 2}) || !reflect.DeepEqual(first.MessageTimesMs, []int64{1734000001000, 1734000002000}) {
@@ -211,7 +206,7 @@ func TestTieredCacheExactHitDeltaPartialCompactionAndL2Hydration(t *testing.T) {
 		t.Fatalf("in-memory HasMessageID = (%t, %v, remoteCalls=%d)", present, err, remote.hasIDCalls)
 	}
 
-	remote.appendMsg("m3", harness.UserMessage{Text: "u2"})
+	remote.appendMsg("m3", harness.NewUserMessage("u2", nil))
 	delta, err := cache.Load(ctx, remote, "s1", "s1", remote.watermark())
 	if err != nil || remote.rangeCalls != 1 || len(delta.Messages) != 3 || !reflect.DeepEqual(delta.MessageSeqs, []int64{1, 2, 3}) {
 		t.Fatalf("delta sync = (rangeCalls=%d, len=%d, seqs=%v, err=%v)", remote.rangeCalls, len(delta.Messages), delta.MessageSeqs, err)
@@ -227,19 +222,19 @@ func TestTieredCacheExactHitDeltaPartialCompactionAndL2Hydration(t *testing.T) {
 	remote.rangeCalls = 0
 
 	hydrated, err := restarted.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || remote.rangeCalls != 0 || len(hydrated.Messages) != 3 || !reflect.DeepEqual(hydrated.MessageTimesMs, []int64{1734000001000, 1734000002000, 1734000003000}) {
+	if err != nil || remote.rangeCalls != 0 || !reflect.DeepEqual(hydrated.MessageIDs, []string{"m1", "m2", "m3"}) || len(hydrated.Messages) != 3 || !reflect.DeepEqual(hydrated.MessageTimesMs, []int64{1734000001000, 1734000002000, 1734000003000}) {
 		t.Fatalf("L2 hydration after restart = (rangeCalls=%d, len=%d, times=%v, err=%v)", remote.rangeCalls, len(hydrated.Messages), hydrated.MessageTimesMs, err)
 	}
 
 	cp1 := remote.appendCheckpoint(2, "summary-v1")
 	compacted, err := restarted.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || len(compacted.Messages) != 2 || compacted.CheckpointSeq != cp1 || !reflect.DeepEqual(compacted.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(compacted.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v1")) {
+	if err != nil || len(compacted.Messages) != 2 || compacted.CheckpointSeq != cp1 || !reflect.DeepEqual(compacted.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(compacted.Messages[0], expectedSummary("summary-v1", cp1)) {
 		t.Fatalf("partial compaction sync = (%+v, cp=%d, seqs=%v, err=%v)", compacted.Messages, compacted.CheckpointSeq, compacted.MessageSeqs, err)
 	}
 
 	cp2 := remote.appendCheckpoint(2, "summary-v2")
 	revised, err := restarted.Load(ctx, remote, "s1", "s1", remote.watermark())
-	if err != nil || len(revised.Messages) != 2 || revised.CheckpointSeq != cp2 || !reflect.DeepEqual(revised.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(revised.Messages[0], (persistence.JSONMessageCodec{}).SummaryMessage("summary-v2")) {
+	if err != nil || !reflect.DeepEqual(revised.MessageIDs, []string{harness.CheckpointMessageID(fmt.Sprintf("cmp-%d", cp2)), "m3"}) || len(revised.Messages) != 2 || revised.CheckpointSeq != cp2 || !reflect.DeepEqual(revised.MessageSeqs, []int64{2, 3}) || !reflect.DeepEqual(revised.Messages[0], expectedSummary("summary-v2", cp2)) {
 		t.Fatalf("same-cut summary revision = (%+v, cp=%d, seqs=%v, err=%v)", revised.Messages, revised.CheckpointSeq, revised.MessageSeqs, err)
 	}
 }
@@ -250,9 +245,9 @@ func TestColdBuildRejectsMissingMiddleEntry(t *testing.T) {
 	defer func() { _ = cache.Close() }()
 
 	remote := &fakeRemoteSource{}
-	remote.appendMsg("m1", harness.UserMessage{Text: "u1"})
-	remote.appendMsg("m2", harness.TextAssistantMessage("a1"))
-	remote.appendMsg("m3", harness.UserMessage{Text: "u2"})
+	remote.appendMsg("m1", harness.NewUserMessage("u1", nil))
+	remote.appendMsg("m2", testAssistant("a1"))
+	remote.appendMsg("m3", harness.NewUserMessage("u2", nil))
 	wm := remote.watermark()
 	remote.entries = []persistence.SequencedEntry{remote.entries[0], remote.entries[2]}
 
@@ -267,9 +262,9 @@ func TestColdBuildRejectsMissingCheckpoint(t *testing.T) {
 	defer func() { _ = cache.Close() }()
 
 	remote := &fakeRemoteSource{}
-	remote.appendMsg("m1", harness.UserMessage{Text: "u1"})
-	remote.appendMsg("m2", harness.TextAssistantMessage("a1"))
-	remote.appendMsg("m3", harness.UserMessage{Text: "u2"})
+	remote.appendMsg("m1", harness.NewUserMessage("u1", nil))
+	remote.appendMsg("m2", testAssistant("a1"))
+	remote.appendMsg("m3", harness.NewUserMessage("u2", nil))
 	wm := remote.watermark()
 	wm.CheckpointSeq = 3
 	wm.CompactedThroughSeq = 1
@@ -286,19 +281,19 @@ func TestExactHitReusesCachedSurface(t *testing.T) {
 
 	remote := &fakeRemoteSource{}
 	for i := range 20 {
-		remote.appendMsg(fmt.Sprintf("m-%d", i), harness.UserMessage{Text: fmt.Sprintf("msg-%d", i)})
+		remote.appendMsg(fmt.Sprintf("m-%d", i), harness.NewUserMessage(fmt.Sprintf("msg-%d", i), nil))
 	}
 	wm := remote.watermark()
 	first, err := cache.Load(ctx, remote, "s1", "exact-reuse", wm)
 	if err != nil || len(first.Messages) != 20 {
 		t.Fatalf("initial load = (%d, %v)", len(first.Messages), err)
 	}
-	first.Messages[0] = harness.UserMessage{Text: "caller-mutated"}
+	first.Messages[0] = harness.NewUserMessage("caller-mutated", nil)
 	second, err := cache.Load(ctx, remote, "s1", "exact-reuse", wm)
 	if err != nil || len(second.Messages) != 20 {
 		t.Fatalf("second load = (%d, %v)", len(second.Messages), err)
 	}
-	if !reflect.DeepEqual(second.Messages[0], harness.UserMessage{Text: "msg-0"}) {
+	if !reflect.DeepEqual(second.Messages[0], harness.NewUserMessage("msg-0", nil)) {
 		t.Fatalf("caller mutation leaked into cached surface: %#v", second.Messages[0])
 	}
 	allocs := testing.AllocsPerRun(20, func() {
@@ -319,12 +314,12 @@ func TestExactHitAfterSyncCommittedAccountsRebuiltSurface(t *testing.T) {
 
 	remote := &fakeRemoteSource{}
 	for i := range 10 {
-		remote.appendMsg(fmt.Sprintf("m-%d", i), harness.UserMessage{Text: fmt.Sprintf("msg-%d", i)})
+		remote.appendMsg(fmt.Sprintf("m-%d", i), harness.NewUserMessage(fmt.Sprintf("msg-%d", i), nil))
 	}
 	if _, err := cache.Load(ctx, remote, "s1", "sync-reaccount", remote.watermark()); err != nil {
 		t.Fatal(err)
 	}
-	remote.appendMsg("m-10", harness.UserMessage{Text: "msg-10-after-sync-committed-with-extra-text"})
+	remote.appendMsg("m-10", harness.NewUserMessage("msg-10-after-sync-committed-with-extra-text", nil))
 	cache.SyncCommitted(ctx, remote, "s1", "sync-reaccount", 10)
 	afterSyncBytes := cache.Stats().MemoryBytes
 	if _, err := cache.Load(ctx, remote, "s1", "sync-reaccount", remote.watermark()); err != nil {
@@ -358,7 +353,7 @@ func TestTieredCacheMemoryMaxEntriesAndL2RewriteWithoutRawData(t *testing.T) {
 
 	loadThread := func(tid string, text string) *fakeRemoteSource {
 		remote := &fakeRemoteSource{}
-		remote.appendMsg("m1", harness.UserMessage{Text: text})
+		remote.appendMsg("m1", harness.NewUserMessage(text, nil))
 		if _, err := cache.Load(ctx, remote, "s-"+tid, harness.ThreadID(tid), remote.watermark()); err != nil {
 			t.Fatal(err)
 		}
@@ -398,15 +393,15 @@ func TestTieredCacheMemoryMaxEntriesAndL2RewriteWithoutRawData(t *testing.T) {
 
 	disk.Delete("t2")
 	cache.AppendCommitted("s-t2", "t2", 1, []harness.MessageWithID{
-		{ID: "m2", Message: harness.TextAssistantMessage("appended-after-strip")},
+		{ID: "m2", Message: testAssistant("appended-after-strip")},
 	})
 	reloaded, err := disk.Load("s-t2", "t2")
 	if err != nil || len(reloaded.Entries) != 2 {
 		t.Fatalf("expected AppendCommitted to rewrite full entry without RawData: err=%v entry=%+v", err, reloaded)
 	}
 
-	r2.appendMsg("m2", harness.TextAssistantMessage("appended-after-strip"))
-	r2.appendMsg("m3", harness.UserMessage{Text: "synced-after-strip"})
+	r2.appendMsg("m2", testAssistant("appended-after-strip"))
+	r2.appendMsg("m3", harness.NewUserMessage("synced-after-strip", nil))
 	disk.Delete("t2")
 	cache.SyncCommitted(ctx, r2, "s-t2", "t2", 2)
 	reloadedAfterSync, err := disk.Load("s-t2", "t2")
@@ -421,7 +416,7 @@ func TestTieredCacheAccountsDecodedMessageSizeAcrossTypes(t *testing.T) {
 	largeCache := tiered.New(tiered.Options{MemoryMaxBytes: 8 << 20})
 
 	smallRemote := &fakeRemoteSource{}
-	smallRemote.appendMsg("m1", harness.UserMessage{Text: "hi"})
+	smallRemote.appendMsg("m1", harness.NewUserMessage("hi", nil))
 	if _, err := smallCache.Load(ctx, smallRemote, "s1", "t1", smallRemote.watermark()); err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +434,7 @@ func TestTieredCacheAccountsDecodedMessageSizeAcrossTypes(t *testing.T) {
 			Sections: []harness.ContextSection{{Name: "cwd", Text: strings.Repeat("c", 512)}},
 		},
 	})
-	largeRemote.appendMsg("m2", harness.AssistantMessage{
+	largeRemote.appendMsg("m2", harness.AssistantMessage{Source: harness.ModelSource("test/model"),
 		Blocks: []harness.AssistantBlock{
 			harness.ReasoningAssistantBlock(harness.ReasoningBlock{
 				Text:      strings.Repeat("r", 2048),
@@ -485,4 +480,10 @@ func TestTieredCacheAccountsDecodedMessageSizeAcrossTypes(t *testing.T) {
 	if smallBytes <= 0 || largeBytes < 50000 || largeBytes <= smallBytes*20 {
 		t.Fatalf("unexpected accounted memory bytes: small=%d large=%d", smallBytes, largeBytes)
 	}
+}
+
+func expectedSummary(text string, seq int64) harness.UserMessage {
+	m := harness.SummaryMessage(text)
+	m.Source.CompactionID = fmt.Sprintf("cmp-%d", seq)
+	return m
 }

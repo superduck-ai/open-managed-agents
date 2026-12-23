@@ -171,81 +171,89 @@ type harnessFastClaimParams struct {
 }
 
 type harnessFastClaimRow struct {
-	WorkerEpoch                 int64                     `db:"worker_epoch"`
-	TurnNumber                  int                       `db:"turn_number"`
-	StepNumber                  int                       `db:"step_number"`
-	HasWatermark                bool                      `db:"has_watermark"`
-	TailSeq                     int64                     `db:"tail_seq"`
-	CheckpointSeq               int64                     `db:"checkpoint_seq"`
-	CompactedThroughSeq         int64                     `db:"compacted_through_seq"`
-	LatestMessageAt             *time.Time                `db:"latest_message_at"`
-	ServerNow                   *time.Time                `db:"server_now"`
-	TokenAnchor                 json.RawMessage           `db:"token_anchor"`
-	SessionActivity             sessionActivityProjection `db:"s_activity"`
-	SessionUUID                 string                    `db:"s_uuid"`
-	SessionExternalID           string                    `db:"s_external_id"`
-	SessionOrganizationUUID     string                    `db:"s_organization_uuid"`
-	SessionWorkspaceUUID        string                    `db:"s_workspace_uuid"`
-	SessionCreatedByAPIKeyUUID  *string                   `db:"s_created_by_api_key_uuid"`
-	SessionEnvironmentUUID      string                    `db:"s_environment_uuid"`
-	SessionEnvironmentExtID     string                    `db:"s_environment_external_id"`
-	SessionAgentUUID            string                    `db:"s_agent_uuid"`
-	SessionAgentExtID           string                    `db:"s_agent_external_id"`
-	SessionAgentVersion         int                       `db:"s_agent_version"`
-	SessionAgentSnapshot        []byte                    `db:"s_agent_snapshot"`
-	SessionDeploymentUUID       *string                   `db:"s_deployment_uuid"`
-	SessionDeploymentID         *string                   `db:"s_deployment_external_id"`
-	SessionTitle                *string                   `db:"s_title"`
-	SessionMetadata             []byte                    `db:"s_metadata"`
-	SessionRuntimeUserUUID      *string                   `db:"s_runtime_user_uuid"`
-	SessionExecutionRuntime     string                    `db:"s_execution_runtime"`
-	SessionVaultIDs             sessionVaultIDs           `db:"s_vault_ids"`
-	SessionStatus               string                    `db:"s_status"`
-	SessionBudget               []byte                    `db:"s_budget"`
-	SessionBudgetReachedAt      *time.Time                `db:"s_budget_reached_at"`
-	SessionBudgetRemovedAt      *time.Time                `db:"s_budget_removed_at"`
-	SessionUsage                []byte                    `db:"s_usage"`
-	SessionStats                []byte                    `db:"s_stats"`
-	SessionOutcomeEvaluations   []byte                    `db:"s_outcome_evaluations"`
-	SessionCreatedAt            time.Time                 `db:"s_created_at"`
-	SessionUpdatedAt            time.Time                 `db:"s_updated_at"`
-	SessionArchivedAt           *time.Time                `db:"s_archived_at"`
-	SessionDeletedAt            *time.Time                `db:"s_deleted_at"`
-	CodeUUID                    string                    `db:"cs_uuid"`
-	CodeExternalID              string                    `db:"cs_external_id"`
-	CodeOrganizationUUID        string                    `db:"cs_organization_uuid"`
-	CodeWorkspaceUUID           string                    `db:"cs_workspace_uuid"`
-	CodeSessionUUID             string                    `db:"cs_session_uuid"`
-	CodeSessionExternalID       string                    `db:"cs_session_external_id"`
-	CodeEnvironmentUUID         string                    `db:"cs_environment_uuid"`
-	CodeEnvironmentExtID        string                    `db:"cs_environment_external_id"`
-	CodeWorkDir                 string                    `db:"cs_work_dir"`
-	CodePermissionMode          string                    `db:"cs_permission_mode"`
-	CodeModel                   string                    `db:"cs_model"`
-	CodeStatus                  string                    `db:"cs_status"`
-	CodeMetadata                []byte                    `db:"cs_metadata"`
-	CodeConnectionStatus        string                    `db:"cs_connection_status"`
-	CodeLastInternalSeq         int64                     `db:"cs_last_internal_sequence_num"`
-	CodeLastWorkerConnectedAt   *time.Time                `db:"cs_last_worker_connected_at"`
-	CodeLastWorkerActivityAt    *time.Time                `db:"cs_last_worker_activity_at"`
-	CodeCurrentWorkerEpoch      int64                     `db:"cs_current_worker_epoch"`
-	CodeWorkerLeaseExpiresAt    *time.Time                `db:"cs_worker_lease_expires_at"`
-	CodeWorkerRegisteredAt      *time.Time                `db:"cs_worker_registered_at"`
-	CodeWorkerLastHeartbeatAt   *time.Time                `db:"cs_worker_last_heartbeat_at"`
-	CodeWorkerTokenSessionID    *string                   `db:"cs_worker_token_session_id"`
-	CodeWorkerBinding           []byte                    `db:"cs_worker_binding"`
-	CodeWorkerStatus            string                    `db:"cs_worker_status"`
-	CodeWorkerTurnStarted       bool                      `db:"cs_worker_turn_started"`
-	CodeWorkerExternalMetadata  []byte                    `db:"cs_worker_external_metadata"`
-	CodeWorkerRequiresActionDet []byte                    `db:"cs_worker_requires_action_details"`
-	CodeCreatedAt               time.Time                 `db:"cs_created_at"`
-	CodeUpdatedAt               time.Time                 `db:"cs_updated_at"`
-	CodeDeletedAt               *time.Time                `db:"cs_deleted_at"`
+	WorkerEpoch                  int64           `db:"worker_epoch"`
+	TurnNumber                   int             `db:"turn_number"`
+	StepNumber                   int             `db:"step_number"`
+	HasWatermark                 bool            `db:"has_watermark"`
+	TailSeq                      int64           `db:"tail_seq"`
+	CheckpointSeq                int64           `db:"checkpoint_seq"`
+	CompactedThroughSeq          int64           `db:"compacted_through_seq"`
+	LatestMessageAt              *time.Time      `db:"latest_message_at"`
+	ServerNow                    *time.Time      `db:"server_now"`
+	TokenAnchor                  json.RawMessage `db:"token_anchor"`
+	SessionActivityActiveThreads int             `db:"s_activity_active_threads"`
+	SessionActivityUnionMicros   int64           `db:"s_activity_union_micros"`
+	SessionActivitySumMicros     int64           `db:"s_activity_sum_micros"`
+	SessionActivityLastAt        *time.Time      `db:"s_activity_last_at"`
+	SessionRuntimeRunningSince   *time.Time      `db:"s_runtime_running_since"`
+	SessionUUID                  string          `db:"s_uuid"`
+	SessionExternalID            string          `db:"s_external_id"`
+	SessionOrganizationUUID      string          `db:"s_organization_uuid"`
+	SessionWorkspaceUUID         string          `db:"s_workspace_uuid"`
+	SessionCreatedByAPIKeyUUID   *string         `db:"s_created_by_api_key_uuid"`
+	SessionEnvironmentUUID       string          `db:"s_environment_uuid"`
+	SessionEnvironmentExtID      string          `db:"s_environment_external_id"`
+	SessionAgentUUID             string          `db:"s_agent_uuid"`
+	SessionAgentExtID            string          `db:"s_agent_external_id"`
+	SessionAgentVersion          int             `db:"s_agent_version"`
+	SessionAgentSnapshot         []byte          `db:"s_agent_snapshot"`
+	SessionDeploymentUUID        *string         `db:"s_deployment_uuid"`
+	SessionDeploymentID          *string         `db:"s_deployment_external_id"`
+	SessionTitle                 *string         `db:"s_title"`
+	SessionMetadata              []byte          `db:"s_metadata"`
+	SessionRuntimeUserUUID       *string         `db:"s_runtime_user_uuid"`
+	SessionExecutionRuntime      string          `db:"s_execution_runtime"`
+	SessionVaultIDs              sessionVaultIDs `db:"s_vault_ids"`
+	SessionStatus                string          `db:"s_status"`
+	SessionBudget                []byte          `db:"s_budget"`
+	SessionBudgetReachedAt       *time.Time      `db:"s_budget_reached_at"`
+	SessionBudgetRemovedAt       *time.Time      `db:"s_budget_removed_at"`
+	SessionUsage                 []byte          `db:"s_usage"`
+	SessionStats                 []byte          `db:"s_stats"`
+	SessionOutcomeEvaluations    []byte          `db:"s_outcome_evaluations"`
+	SessionCreatedAt             time.Time       `db:"s_created_at"`
+	SessionUpdatedAt             time.Time       `db:"s_updated_at"`
+	SessionArchivedAt            *time.Time      `db:"s_archived_at"`
+	SessionDeletedAt             *time.Time      `db:"s_deleted_at"`
+	CodeUUID                     string          `db:"cs_uuid"`
+	CodeExternalID               string          `db:"cs_external_id"`
+	CodeOrganizationUUID         string          `db:"cs_organization_uuid"`
+	CodeWorkspaceUUID            string          `db:"cs_workspace_uuid"`
+	CodeSessionUUID              string          `db:"cs_session_uuid"`
+	CodeSessionExternalID        string          `db:"cs_session_external_id"`
+	CodeEnvironmentUUID          string          `db:"cs_environment_uuid"`
+	CodeEnvironmentExtID         string          `db:"cs_environment_external_id"`
+	CodeWorkDir                  string          `db:"cs_work_dir"`
+	CodePermissionMode           string          `db:"cs_permission_mode"`
+	CodeModel                    string          `db:"cs_model"`
+	CodeStatus                   string          `db:"cs_status"`
+	CodeMetadata                 []byte          `db:"cs_metadata"`
+	CodeConnectionStatus         string          `db:"cs_connection_status"`
+	CodeLastInternalSeq          int64           `db:"cs_last_internal_sequence_num"`
+	CodeLastWorkerConnectedAt    *time.Time      `db:"cs_last_worker_connected_at"`
+	CodeLastWorkerActivityAt     *time.Time      `db:"cs_last_worker_activity_at"`
+	CodeCurrentWorkerEpoch       int64           `db:"cs_current_worker_epoch"`
+	CodeWorkerLeaseExpiresAt     *time.Time      `db:"cs_worker_lease_expires_at"`
+	CodeWorkerRegisteredAt       *time.Time      `db:"cs_worker_registered_at"`
+	CodeWorkerLastHeartbeatAt    *time.Time      `db:"cs_worker_last_heartbeat_at"`
+	CodeWorkerTokenSessionID     *string         `db:"cs_worker_token_session_id"`
+	CodeWorkerBinding            []byte          `db:"cs_worker_binding"`
+	CodeWorkerStatus             string          `db:"cs_worker_status"`
+	CodeWorkerTurnStarted        bool            `db:"cs_worker_turn_started"`
+	CodeWorkerExternalMetadata   []byte          `db:"cs_worker_external_metadata"`
+	CodeWorkerRequiresActionDet  []byte          `db:"cs_worker_requires_action_details"`
+	CodeCreatedAt                time.Time       `db:"cs_created_at"`
+	CodeUpdatedAt                time.Time       `db:"cs_updated_at"`
+	CodeDeletedAt                *time.Time      `db:"cs_deleted_at"`
 }
 
 func (r harnessFastClaimRow) toSessionRow() sessionRow {
 	return sessionRow{
-		Activity:              r.SessionActivity,
+		ActivityActiveThreads: r.SessionActivityActiveThreads,
+		ActivityUnionMicros:   r.SessionActivityUnionMicros,
+		ActivitySumMicros:     r.SessionActivitySumMicros,
+		ActivityLastAt:        r.SessionActivityLastAt,
+		RuntimeRunningSince:   r.SessionRuntimeRunningSince,
 		UUID:                  r.SessionUUID,
 		ExternalID:            r.SessionExternalID,
 		OrganizationUUID:      r.SessionOrganizationUUID,

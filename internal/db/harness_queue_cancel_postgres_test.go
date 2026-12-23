@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/testutil/harnesstrace"
 )
 
@@ -82,7 +81,7 @@ func (r *queueCancelReplay) finish(index int) error {
 	c := r.claims[index]
 	now := time.Now().UTC()
 	reply := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_reply_" + r.refs[index].UUID, EventType: "agent.message", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"content":[{"type":"text","text":"done"}]}`)}
-	_, err := r.store.RecordHarnessModelEvents(r.t.Context(), c.Lease, c.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{UserText: "read", Message: harness.TextAssistantMessage("done")})
+	_, err := r.store.RecordHarnessModelEvents(r.t.Context(), c.Lease, c.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{UserText: "read", Message: historyAssistant("done")})
 	return err
 }
 

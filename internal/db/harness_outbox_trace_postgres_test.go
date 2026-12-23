@@ -88,7 +88,7 @@ func TestOutboxPublisherProcess(t *testing.T) {
 	sender := queue.InputSender(db.Session{UUID: ref.SessionUUID, WorkspaceUUID: ref.WorkspaceUUID, OrganizationUUID: ref.OrganizationUUID})
 	var content cloudharness.Input = cloudharness.ToolResultReady{}
 	if request.UserInput {
-		content = cloudharness.UserMessage{Text: "read"}
+		content = cloudharness.NewUserMessage("read", nil)
 	}
 	result := make(chan error, 1)
 	go func() {

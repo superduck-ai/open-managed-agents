@@ -112,6 +112,7 @@ func (w *Worker) loadThreadHistory(
 	}
 	return LoadedThreadHistory{
 		Messages:            surface.Messages,
+		MessageIDs:          surface.MessageIDs,
 		MessageSeqs:         surface.EntrySeqs,
 		MessageTimesMs:      surface.EntryTimesMs,
 		SummaryUpTo:         summaryUpTo,
@@ -119,7 +120,6 @@ func (w *Worker) loadThreadHistory(
 		CompactedThroughSeq: surface.CompactedThroughSeq,
 		TailSeq:             wm.TailSeq,
 		ImageOffloads:       surface.ImageOffloads,
-		ToolPrunes:          surface.ToolPrunes,
 	}, nil
 }
 

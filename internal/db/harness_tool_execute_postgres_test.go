@@ -21,7 +21,7 @@ func TestHarnessToolExecuteOutboxRunningBatchAndReplayPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		UserText: "Run both", Message: harness.NewAssistantMessage([]harness.
+		UserText: "Run both", Message: historyBlocks([]harness.
 				AssistantBlock{harness.
 				ToolCallAssistantBlock(callA), harness.ToolCallAssistantBlock(callB)}),
 

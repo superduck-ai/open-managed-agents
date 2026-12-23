@@ -187,7 +187,7 @@ func TestPhase1BaselineSubagentSessionLockContentionPostgres(t *testing.T) {
 				ProcessedAt:      time.Now().UTC(),
 			}
 			if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{toolUseEvent}, &HarnessModelCompletion{
-				Message: harness.NewAssistantMessage([]harness.
+				Message: historyBlocks([]harness.
 					AssistantBlock{harness.
 					ToolCallAssistantBlock(toolCall)}),
 

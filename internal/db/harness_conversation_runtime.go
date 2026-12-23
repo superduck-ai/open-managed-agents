@@ -96,12 +96,17 @@ func recordHarnessModelHistory(ctx context.Context, executor yourbatis.Executor,
 	messageID := fmt.Sprintf("transition:%s:%d:0", key.UUID, state.Version+1)
 	messages := make([]harness.MessageWithID, 0, len(inputs)+len(completion.InjectedMessages)+2)
 	if completion.RequestHeader != nil {
-		messages = append(messages, *completion.RequestHeader)
+		messages, err = headerEvents(ctx, NewHarnessConversationMapper(executor), key, turn, state.TailSeq+1, *completion.RequestHeader)
+		if err != nil {
+			return nil, err
+		}
 	}
 	messages = append(messages, inputs...)
 	messages = append(messages, completion.InjectedMessages...)
 	if completion.Message.HasContent() {
-		messages = append(messages, harness.MessageWithID{ID: messageID, Message: completion.Message})
+		facts := completion.Facts
+		facts.Turn, facts.Step = turn.TurnNumber, turn.StepNumber
+		messages = append(messages, harness.MessageWithID{ID: messageID, Message: completion.Message, Facts: facts})
 	}
 	if completion.TokenAnchor != nil && completion.TokenAnchor.EnvelopeDigest != "" {
 		copied := *completion.TokenAnchor
@@ -210,17 +215,17 @@ func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, r
 			if (userText != "" && userText != prompt) || len(userBlocks) > 0 {
 				return nil, ErrInvalidState
 			}
-			userText = prompt
+			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.DelegationMessage(turn.SessionUUID, prompt)}}, nil
 		}
 		if userText != "" || len(userBlocks) > 0 {
-			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.UserMessage{Text: userText, Blocks: userBlocks}}}, nil
+			return []harness.MessageWithID{{ID: turn.InputEventUUID, Message: harness.NewUserMessage(userText, userBlocks)}}, nil
 		}
 	case HarnessModelTask:
 		batch, err := harnessHistoryToolBatch(ctx, NewCloudHarnessMapper(executor), ref, turn)
 		if err != nil {
 			return nil, err
 		}
-		return harnessHistoryToolResults(batch)
+		return positionedToolResults(ctx, NewHarnessConversationMapper(executor), turn.historyKey(ref), batch)
 	case HarnessCompactionContinueTask:
 		if turn.TaskUUID == nil {
 			return nil, ErrInvalidState
@@ -247,7 +252,7 @@ func harnessCompletionInputs(ctx context.Context, executor yourbatis.Executor, r
 		}
 		results := make([]harness.MessageWithID, 0, len(continued))
 		for index, item := range continued {
-			if item.Text == "" {
+			if item.Text == "" || item.Source == nil || item.Source.Kind == "" || item.Source.Kind == "plugin" {
 				return nil, ErrInvalidState
 			}
 			id := item.ID
@@ -286,7 +291,7 @@ func settleFailedHarnessHistory(ctx context.Context, executor yourbatis.Executor
 		if err != nil {
 			return err
 		}
-		results, err := harnessHistoryToolResults(batch)
+		results, err := positionedToolResults(ctx, NewHarnessConversationMapper(executor), key, batch)
 		if err != nil {
 			return err
 		}

@@ -231,7 +231,7 @@ func (m *FantasyModel) Complete(ctx context.Context, history []harness.Message) 
 	if err != nil {
 		return harness.ModelCompleted{}, err
 	}
-	m.stampReasoningProvenance(&completed.Message, history)
+	m.stampMessageProvenance(&completed.Message, history)
 	return completed, nil
 }
 
@@ -321,6 +321,7 @@ func (m *FantasyModel) filterReplayAssistant(
 		filtered = append(filtered, block)
 	}
 	out := harness.NewAssistantMessage(filtered)
+	out.Source = assistant.Source
 	out.Interrupted = assistant.Interrupted
 	return out
 }
@@ -358,12 +359,15 @@ func (m *FantasyModel) allowReplayReasoning(
 	return true
 }
 
-func (m *FantasyModel) stampReasoningProvenance(msg *harness.AssistantMessage, history []harness.Message) {
+func (m *FantasyModel) stampMessageProvenance(msg *harness.AssistantMessage, history []harness.Message) {
 	if msg == nil {
 		return
 	}
 	if m.routeProvider == "" && m.routeModel == "" {
 		return
+	}
+	if m.routeProvider != "" && m.routeModel != "" {
+		msg.Source = &harness.ModelMessageSource{Kind: harness.MessageSourceModel, Provider: m.routeProvider, Model: m.routeModel}
 	}
 	var prefixDigest string
 	if m.prefixBinding {

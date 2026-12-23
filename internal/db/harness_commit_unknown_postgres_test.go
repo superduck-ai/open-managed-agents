@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/testutil/harnesstrace"
 	"github.com/superduck-ai/yourbatis"
 )
@@ -200,7 +199,7 @@ func (r *unknownCommitReplay) write(op string) error {
 	ctx := r.t.Context()
 	c := r.current
 	events := []SessionEvent{harnessReplayEvent(r.ref, "agent.message", `{"content":[{"type":"text","text":"done"}]}`)}
-	completion := &HarnessModelCompletion{UserText: "read", Message: harness.TextAssistantMessage("done")}
+	completion := &HarnessModelCompletion{UserText: "read", Message: historyAssistant("done")}
 	if op == "finishRetry" {
 		_, err := r.store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelEnd, events, completion)
 		return err

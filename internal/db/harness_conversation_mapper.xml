@@ -74,7 +74,7 @@
              AND h.thread_uuid = #{key.UUID}
              AND h.entry_id = req.entry_id
             WHERE h.entry_id IS NULL
-               OR h.entry_kind &lt;&gt; 'message'
+               OR NOT (h.entry_kind IN ('assistant/message','request/header','extension','user/message','tool/result') AND NOT h.is_replacement)
                OR (
                    h.turn_uuid IS NOT NULL
                    AND EXISTS (
@@ -87,11 +87,17 @@
                )
         ) AS invalid
     </select>
+    <select id="FindRequestHeader" result="optional" resultType="string">
+        SELECT h.entry_data FROM harness_conversation_history h
+        WHERE h.session_uuid = #{key.Scope.SessionUUID} AND h.thread_uuid = #{key.UUID}
+          AND h.entry_kind = 'request/header' AND <include refid="notDiscardedTurn"/>
+        ORDER BY h.entry_seq DESC LIMIT 1
+    </select>
     <select id="FindLatestCheckpoint" result="optional" resultType="harnessSequencedEntryRow">
         SELECT entry_seq, entry_id, entry_kind, turn_uuid, entry_data, created_at
         FROM harness_conversation_history
         WHERE <include refid="thread"/>
-          AND entry_kind = 'compaction_checkpoint'
+          AND entry_kind = 'user/message' AND is_replacement
         ORDER BY entry_seq DESC
         LIMIT 1
     </select>
@@ -99,7 +105,7 @@
         SELECT entry_seq, entry_id, entry_kind, turn_uuid, entry_data, created_at
         FROM harness_conversation_history
         WHERE <include refid="thread"/>
-          AND entry_kind = 'compaction_checkpoint'
+          AND entry_kind = 'user/message' AND is_replacement
         ORDER BY entry_seq DESC
     </select>
     <select id="FindVisibleMessageByID" result="optional" resultType="string">
@@ -108,7 +114,7 @@
         WHERE h.session_uuid = #{key.Scope.SessionUUID}
           AND h.thread_uuid = #{key.UUID}
           AND h.entry_id = #{entryID}
-          AND h.entry_kind = 'message'
+          AND (h.entry_kind IN ('assistant/message','request/header','extension','user/message','tool/result') AND NOT h.is_replacement)
           AND <include refid="notDiscardedTurn"/>
     </select>
     <select id="HasVisibleMessageID" result="scalar">
@@ -117,7 +123,7 @@
             WHERE h.session_uuid = #{key.Scope.SessionUUID}
               AND h.thread_uuid = #{key.UUID}
               AND h.entry_id = #{entryID}
-              AND h.entry_kind = 'message'
+              AND (h.entry_kind IN ('assistant/message','request/header','extension','user/message','tool/result') AND NOT h.is_replacement)
               AND <include refid="notDiscardedTurn"/>
         ) AS present
     </select>
@@ -127,15 +133,16 @@
         WHERE h.session_uuid = #{key.Scope.SessionUUID}
           AND h.thread_uuid = #{key.UUID}
           AND h.turn_uuid = #{turnUUID}
-          AND h.entry_kind = 'message'
+          AND (h.entry_kind IN ('assistant/message','request/header','extension','user/message','tool/result') AND NOT h.is_replacement)
           AND <include refid="notDiscardedTurn"/>
         ORDER BY h.entry_seq
     </select>
     <sql id="appendEntries">
         INSERT INTO harness_conversation_history
-            (session_uuid, thread_uuid, turn_uuid, entry_id, entry_kind, entry_data, entry_seq)
+            (session_uuid, thread_uuid, turn_uuid, entry_id, entry_kind, entry_data, entry_seq, is_replacement)
         SELECT #{key.Scope.SessionUUID}, #{key.UUID}, #{turnUUID}, incoming.entry_id,
-               incoming.entry_kind, incoming.entry_data, #{baseSeq} + row_number() OVER (ORDER BY incoming.ord)
+               incoming.entry_kind, incoming.entry_data, #{baseSeq} + row_number() OVER (ORDER BY incoming.ord),
+               #{controls} AND incoming.entry_kind IN ('user/message','tool/result')
         FROM unnest(
                 CAST(#{entryIDs} AS text[]),
                 CAST(#{kinds} AS text[]),
@@ -207,7 +214,7 @@
         FROM harness_conversation_history h
         WHERE h.session_uuid = #{key.Scope.SessionUUID}
           AND h.thread_uuid = #{key.UUID}
-          AND h.entry_kind = 'message'
+          AND (h.entry_kind IN ('assistant/message','request/header','extension','user/message','tool/result') AND NOT h.is_replacement)
           AND <include refid="notDiscardedTurn"/>
         ORDER BY h.entry_seq DESC
         LIMIT 1

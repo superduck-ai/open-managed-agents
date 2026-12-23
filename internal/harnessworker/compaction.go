@@ -37,6 +37,7 @@ type compactionModelCall struct {
 
 type compactionModelResult struct {
 	summary string
+	output  []cloudharness.AssistantBlock
 	facts   codesessions.HarnessModelFacts
 	usage   *cloudharness.Usage
 }
@@ -59,7 +60,10 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 	if err != nil {
 		return err
 	}
-	history = append(history, cloudharness.UserMessage{Text: codesessions.HarnessSummaryUserPrompt() + "\n\n" + summaryPrompt})
+	history = append(history, cloudharness.UserMessage{
+		Text:   codesessions.HarnessSummaryUserPrompt() + "\n\n" + summaryPrompt,
+		Source: &cloudharness.UserMessageSource{Kind: cloudharness.MessageSourceCompactionInstruction},
+	})
 	session, err := w.resolveClaimSession(ctx, claim)
 	if err != nil {
 		return err
@@ -73,6 +77,7 @@ func (w *Worker) executeCompaction(ctx context.Context, claim db.HarnessTurnClai
 		session:        session,
 		claim:          claim,
 		model:          modelCfg,
+		loadedIDs:      loaded.MessageIDs,
 		loadedSeqs:     loaded.MessageSeqs,
 		offloadStore:   conversation,
 		toolPruneStore: conversation,
@@ -255,6 +260,13 @@ func validateCompactionModelOutcome(
 	if hasFacts {
 		completed.Usage = effectiveUsage(facts.Usage, completed.Usage)
 	}
+	if completed.FinishReason == cloudharness.FinishReasonMaxTokens {
+		var finishErr error
+		if spec.finishOnError != nil {
+			finishErr = spec.finishOnError(ctx, facts, "compaction_truncated")
+		}
+		return compactionModelResult{}, errors.Join(compactionbasic.ErrTruncatedSummary, finishErr)
+	}
 	if toolCalls := completed.Message.ToolCalls(); len(toolCalls) > 0 {
 		var finishErr error
 		if spec.finishOnError != nil {
@@ -275,6 +287,7 @@ func validateCompactionModelOutcome(
 	}
 	return compactionModelResult{
 		summary: summaryText,
+		output:  completed.Message.ContentBlocks(),
 		facts:   facts,
 		usage:   completed.Usage,
 	}, nil
@@ -335,6 +348,7 @@ func (w *Worker) runCompactionStream(ctx context.Context, step *stepExecution, c
 		Facts:               res.facts,
 		Next:                codesessions.HarnessModelCompacted,
 		Summary:             res.summary,
+		SummaryModel:        cloudharness.NewSummaryModel(config.providerSlug(), config.id, config.maxOutputTokens, res.usage, res.output),
 		CompactedThroughSeq: throughSeq,
 	}); err != nil {
 		return fmt.Errorf("harness compaction stream: %w", err)

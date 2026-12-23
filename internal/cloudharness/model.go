@@ -15,6 +15,7 @@ const (
 )
 
 type ModelCompleted struct {
+	Stream        []StreamRecord
 	Message       AssistantMessage
 	FinishReason  FinishReason
 	Usage         *Usage

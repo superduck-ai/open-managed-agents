@@ -114,6 +114,7 @@ const (
 )
 
 type HarnessStepSummary struct {
+	Facts              HarnessSummaryFacts
 	ThreadID           harness.ThreadID
 	CompactionID       string
 	Summary            string
@@ -122,6 +123,8 @@ type HarnessStepSummary struct {
 }
 
 type HarnessModelCompletion struct {
+	Facts               harness.EventFacts
+	SummaryModel        harness.SummaryModel
 	StepSummary         *HarnessStepSummary
 	Message             harness.AssistantMessage
 	Pending             harness.Work

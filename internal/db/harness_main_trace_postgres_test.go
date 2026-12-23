@@ -83,7 +83,7 @@ func (r *mainReplay) init() error {
 func (r *mainReplay) sendInput(b traceBroker) error {
 	ref := r.ref
 	sender := b.queue.InputSender(db.Session{UUID: ref.SessionUUID, WorkspaceUUID: ref.WorkspaceUUID, OrganizationUUID: ref.OrganizationUUID})
-	return sender.SendToInputQueue(r.t.Context(), cloudharness.InputMessage{GroupID: cloudharness.ThreadID(ref.EffectiveThreadUUID()), Content: cloudharness.UserMessage{Text: "read"}}, ref.UUID)
+	return sender.SendToInputQueue(r.t.Context(), cloudharness.InputMessage{GroupID: cloudharness.ThreadID(ref.EffectiveThreadUUID()), Content: cloudharness.NewUserMessage("read", nil)}, ref.UUID)
 }
 
 func (r *mainReplay) initBroker() (traceBroker, error) {
@@ -307,6 +307,7 @@ func (r *mainReplay) finish(op string, a *mainAttempt) error {
 		now := time.Now().UTC()
 		events = []db.SessionEvent{{UUID: uuid.NewString(), ExternalID: "sevt_" + uuid.NewString(), EventType: "agent.message", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(traceResult)}}
 		completion = &db.HarnessModelCompletion{UserText: "read", Message: cloudharness.TextAssistantMessage("executed")}
+		completion.Message.Source = cloudharness.ModelSource("test/model")
 	}
 	_, err := r.store.RecordHarnessModelEvents(r.t.Context(), c.Lease, c.CodeSession, phase, events, completion)
 	return err

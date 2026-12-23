@@ -16,7 +16,7 @@ func FrameSummary(summary string) string {
 }
 
 func RestoreSummary(summary string) harness.UserMessage {
-	framed := strings.HasPrefix(summary, CheckpointPreamble+"\n\n"+SummaryOpenTag+"\n") || strings.HasPrefix(summary, SummaryOpenTag)
+	framed := strings.HasPrefix(summary, CheckpointPreamble+"\n\n"+SummaryOpenTag+"\n")
 	if !framed || !strings.HasSuffix(summary, SummaryCloseTag) {
 		return harness.SummaryMessage(summary)
 	}

@@ -93,7 +93,7 @@ func TestCompactionSaveConfirmation(t *testing.T) {
 			exec := &stepExecution{
 				worker:      w,
 				params:      stepParams{summaryStore: &tc.store, loadedSeqs: seqs},
-				historySeqs: newStepHistorySeqs(seqs, false),
+				historySeqs: newStepHistorySeqs(seqs, nil, false),
 				compaction:  &workerCompactionRuntime{},
 			}
 			gotOK := w.persistInStepSummary(t.Context(), exec, compactionbasic.CompactionEvent{ThreadID: "thread", Pruned: tc.pruned, Result: &compaction.CompactionResult{Summary: "summary", CompactionID: "checkpoint"}})
@@ -110,7 +110,7 @@ func TestConsecutiveCompactionBoundaries(t *testing.T) {
 	exec := &stepExecution{
 		worker:      w,
 		params:      stepParams{loadedSeqs: []int64{1, 3, 6, 8, 13}},
-		historySeqs: newStepHistorySeqs([]int64{1, 3, 6, 8, 13}, false),
+		historySeqs: newStepHistorySeqs([]int64{1, 3, 6, 8, 13}, []string{"a", "b", "c", "d", "result"}, false),
 		compaction:  &workerCompactionRuntime{},
 	}
 	event := compactionbasic.CompactionEvent{ThreadID: "thread", OriginalEnd: 5, Result: &compaction.CompactionResult{CompactionID: "first", Summary: "one"}}
@@ -123,10 +123,18 @@ func TestConsecutiveCompactionBoundaries(t *testing.T) {
 	}
 	event.Result = &compaction.CompactionResult{CompactionID: "second", Summary: "two"}
 	event.OriginalEnd = 1
+	event.Pruned = compaction.PruneResult{Pruned: []compaction.PrunedToolResult{{Index: 2, CallID: "read"}}}
 	if !w.handleInStepCompacted(t.Context(), exec, event) {
 		t.Fatal("second checkpoint rejected")
+	}
+	if exec.historySeqs.messageID(0) != "compaction:second:checkpoint" || exec.historySeqs.messageID(1) != "result" {
+		t.Fatalf("ids=%v", exec.historySeqs.ids)
 	}
 	if len(starter.summaries) != 2 || starter.summaries[0].UpToSeq != 6 || starter.summaries[1].UpToSeq != 8 || len(exec.historySeqs.seqs) != 2 || exec.historySeqs.seqs[0] != 8 || exec.historySeqs.seqs[1] != 13 {
 		t.Fatalf("summaries=%+v seqs=%v", starter.summaries, exec.historySeqs.seqs)
 	}
+	if targets := starter.summaries[1].RetainedToolPrunes; len(targets) != 1 || targets[0].MessageID != "result" || targets[0].EntrySeq != 13 || targets[0].CallID != "read" {
+		t.Fatalf("prune targets=%+v", targets)
+	}
+
 }

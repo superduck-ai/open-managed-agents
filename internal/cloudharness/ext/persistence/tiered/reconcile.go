@@ -274,7 +274,7 @@ func (c *Cache) AppendCommitted(
 				ID:      item.ID,
 				Kind:    harness.EntryKindMessage,
 				TimeMs:  nowMs,
-				Message: item.Message,
+				Message: item.Message, Facts: item.Facts,
 			},
 		}
 		if c.local != nil {

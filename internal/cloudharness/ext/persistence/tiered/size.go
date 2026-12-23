@@ -17,10 +17,20 @@ const (
 func estimateSequencedEntryBytes(entry harness.SequencedEntry) int64 {
 	switch entry.Kind {
 	case harness.EntryKindMessage, "":
-		return estimateMessageBytes(entry.Message)
+		size := estimateMessageBytes(entry.Message) + int64(len(entry.Facts.Meta))
+		for _, r := range entry.Facts.Stream {
+			size += int64(144 + len(r.DT)*8 + len(r.Name) + len(r.ID))
+			for _, v := range r.Texts {
+				size += int64(16 + len(v))
+			}
+			for _, v := range r.Args {
+				size += int64(16 + len(v))
+			}
+		}
+		return size
 	case harness.EntryKindCompactionCheckpoint:
 		if entry.Checkpoint != nil {
-			return int64(len(entry.Checkpoint.Summary)+len(entry.Checkpoint.CompactionID)) + 64
+			return int64(len(entry.Checkpoint.Summary)+len(entry.Checkpoint.CompactionID)+len(entry.Checkpoint.SourceEventSeqs)*8) + 64
 		}
 	case harness.EntryKindTurnDiscarded:
 		if entry.TurnDiscarded != nil {
@@ -30,9 +40,21 @@ func estimateSequencedEntryBytes(entry harness.SequencedEntry) int64 {
 		if entry.ImageOffload != nil {
 			return int64(len(entry.ImageOffload.Targets)) * 48
 		}
+	case harness.EntryKindToolReplacement:
+		if entry.ToolReplacement != nil {
+			return estimateMessageBytes(entry.ToolReplacement.Result) + 96
+		}
+	case harness.EntryKindCompactionSummary:
+		if e := entry.SummaryEvent; e != nil && len(e.Summary) > 0 {
+			total := int64(len(e.Summary[0].Text)+len(e.Seqs)*8) + 160
+			for _, block := range e.RawOutput {
+				total += int64(len(block.Text) + len(block.Type) + 32)
+			}
+			return total
+		}
 	case harness.EntryKindToolPrune:
 		if entry.ToolPrune != nil {
-			return int64(len(entry.ToolPrune.Targets)) * 64
+			return int64(len(entry.ToolPrune.Seqs)) * 64
 		}
 	}
 	return 0
@@ -40,6 +62,15 @@ func estimateSequencedEntryBytes(entry harness.SequencedEntry) int64 {
 
 func estimateMessageBytes(msg harness.Message) int64 {
 	switch value := msg.(type) {
+	case harness.PromptChange:
+		size := int64(96)
+		for _, b := range value.Content {
+			size += int64(48 + len(b.ToolName))
+			if b.Text != nil {
+				size += int64(len(*b.Text))
+			}
+		}
+		return size
 	case harness.UserMessage:
 		return estimateUserMessageBytes(value)
 	case harness.AssistantMessage:
@@ -71,7 +102,7 @@ func estimateUserMessageBytes(msg harness.UserMessage) int64 {
 
 func estimateUserMessageSourceBytes(src *harness.UserMessageSource) int64 {
 	total := userMessageSourceOverhead +
-		int64(len(src.Kind)+len(src.Name)+len(src.Form)+len(src.CompactionID)+len(src.SourceCommandID))
+		int64(len(src.SenderSessionID)+len(src.Kind)+len(src.Name)+len(src.Form)+len(src.CompactionID)+len(src.SourceCommandID))
 	for _, entry := range src.Entries {
 		total += 32 + int64(len(entry.Name)+len(entry.Description))
 	}
@@ -86,6 +117,9 @@ func estimateUserMessageSourceBytes(src *harness.UserMessageSource) int64 {
 
 func estimateAssistantMessageBytes(msg harness.AssistantMessage) int64 {
 	var total int64
+	if s := msg.Source; s != nil {
+		total += 48 + int64(len(s.Kind)+len(s.Model)+len(s.Provider))
+	}
 	for _, block := range msg.Blocks {
 		total += assistantBlockOverhead + int64(len(block.Type)+len(block.Text))
 		if block.Reasoning != nil {

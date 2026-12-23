@@ -1019,7 +1019,7 @@ func (s *Service) publishHarnessTurnWithRoute(ctx context.Context, turn db.Harne
 	session := db.Session{UUID: ref.SessionUUID, WorkspaceUUID: ref.WorkspaceUUID, OrganizationUUID: ref.OrganizationUUID}
 	inputMessage := cloudharness.InputMessage{
 		GroupID:  cloudharness.ThreadID(ref.EffectiveThreadUUID()),
-		Content:  cloudharness.UserMessage{Text: message.Text, Blocks: HarnessUserBlocks(message.Blocks)},
+		Content:  cloudharness.NewUserMessage(message.Text, HarnessUserBlocks(message.Blocks)),
 		Metadata: message.Metadata,
 	}
 	directAccepted, err := sendHarnessInput(ctx, s.harnessInputs(session), inputMessage, ref.UUID, allowDirect)

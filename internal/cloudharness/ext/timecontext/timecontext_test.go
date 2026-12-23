@@ -154,8 +154,11 @@ func TestOMATimeContextWrapsSnapshotPreservesUserLabelsAndRefreshesAfterInterval
 		strings.Count(reading1.Message.Text, "<system-reminder>") != 1 {
 		t.Fatalf("unexpected wrapped time-context text: %q", reading1.Message.Text)
 	}
-	if len(reading1.Message.Source.Sections) != 1 || reading1.Message.Source.Sections[0].Text != reading1.Message.Text {
-		t.Fatalf("sections out of sync with text: %+v", reading1.Message.Source.Sections)
+	if len(reading1.Message.Source.Sections) != 1 ||
+		reading1.Message.Source.Sections[0].Name != timecontext.ExtensionName ||
+		strings.Contains(reading1.Message.Source.Sections[0].Text, "<system-reminder>") ||
+		timecontext.WrapReminder(reading1.Message.Source.Sections[0].Text) != reading1.Message.Text {
+		t.Fatalf("unexpected time-context sections: %+v", reading1.Message.Source.Sections)
 	}
 	if dec1.History[0].(harness.UserMessage).Text != userInput {
 		t.Fatal("user-authored message was modified")

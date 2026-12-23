@@ -110,12 +110,10 @@ func TestCatalogRenderingDigestAndGestures(t *testing.T) {
 		},
 		{
 			Message: harness.InputMessage{
-				Content: harness.UserMessage{
-					Blocks: []harness.UserContentBlock{
-						{Type: "image", MediaType: "image/png"},
-						{Type: "text", Text: "Use /pdf and /alpha"},
-					},
-				},
+				Content: harness.NewUserMessage("", []harness.UserContentBlock{
+					{Type: "image", MediaType: "image/png"},
+					{Type: "text", Text: "Use /pdf and /alpha"},
+				}),
 			},
 		},
 	})
@@ -267,9 +265,7 @@ func TestStepPipelineCatalogAndInvocationLifecycle(t *testing.T) {
 		DedupID: "evt_1",
 		Message: harness.InputMessage{
 			GroupID: "t1",
-			Content: harness.UserMessage{
-				Blocks: []harness.UserContentBlock{{Type: "text", Text: "Run /manual and /model-only and /unknown"}},
-			},
+			Content: harness.NewUserMessage("", []harness.UserContentBlock{{Type: "text", Text: "Run /manual and /model-only and /unknown"}}),
 		},
 	}}
 
@@ -320,7 +316,7 @@ func TestStepPipelineCatalogAndInvocationLifecycle(t *testing.T) {
 
 	dedupDec, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
 		ThreadID: "t1",
-		Inputs:   []harness.StepInput{{DedupID: "evt_2", Message: harness.InputMessage{Content: harness.UserMessage{Text: "Continue"}}}},
+		Inputs:   []harness.StepInput{{DedupID: "evt_2", Message: harness.InputMessage{Content: harness.NewUserMessage("Continue", nil)}}},
 		History:  []harness.Message{catMsg},
 	})
 	if err != nil || len(dedupDec.InjectedMessages) != 0 {
@@ -329,7 +325,7 @@ func TestStepPipelineCatalogAndInvocationLifecycle(t *testing.T) {
 
 	compactDec, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
 		ThreadID: "t1",
-		Inputs:   []harness.StepInput{{DedupID: "evt_3", Message: harness.InputMessage{Content: harness.UserMessage{Text: "After compaction"}}}},
+		Inputs:   []harness.StepInput{{DedupID: "evt_3", Message: harness.InputMessage{Content: harness.NewUserMessage("After compaction", nil)}}},
 		History: []harness.Message{
 			harness.UserMessage{Text: "summary", Source: &harness.UserMessageSource{Kind: harness.MessageSourceCompactionCheckpoint}},
 		},
@@ -341,7 +337,7 @@ func TestStepPipelineCatalogAndInvocationLifecycle(t *testing.T) {
 	store.skills = nil
 	deletedDec, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
 		ThreadID: "t1",
-		Inputs:   []harness.StepInput{{DedupID: "evt_4", Message: harness.InputMessage{Content: harness.UserMessage{Text: "All deleted"}}}},
+		Inputs:   []harness.StepInput{{DedupID: "evt_4", Message: harness.InputMessage{Content: harness.NewUserMessage("All deleted", nil)}}},
 		History:  []harness.Message{catMsg},
 	})
 	if err != nil || len(deletedDec.InjectedMessages) != 1 || !deletedDec.InjectedMessages[0].Message.Source.Update || len(deletedDec.InjectedMessages[0].Message.Source.Entries) != 0 {
@@ -350,7 +346,7 @@ func TestStepPipelineCatalogAndInvocationLifecycle(t *testing.T) {
 
 	emptyFresh, err := pipeline.PrepareStep(t.Context(), harness.PrepareStepInput{
 		ThreadID: "t1",
-		Inputs:   []harness.StepInput{{DedupID: "evt_5", Message: harness.InputMessage{Content: harness.UserMessage{Text: "Empty"}}}},
+		Inputs:   []harness.StepInput{{DedupID: "evt_5", Message: harness.InputMessage{Content: harness.NewUserMessage("Empty", nil)}}},
 	})
 	if err != nil || len(emptyFresh.InjectedMessages) != 0 {
 		t.Fatalf("expected no catalog when fresh session has no skills, got %+v, %v", emptyFresh.InjectedMessages, err)

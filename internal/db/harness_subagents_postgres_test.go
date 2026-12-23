@@ -193,7 +193,7 @@ func verifyHarnessFollowupFailure(t *testing.T, ctx context.Context, store *DB, 
 		t.Fatalf("missing parent error result: %+v, %v", row, err)
 	}
 	history, err := store.HarnessConversation(next.Lease).LoadHistoryUpTo(ctx, thread, nil, nil)
-	if err != nil || len(history) != 4 || !reflect.DeepEqual(history[len(history)-1], harness.TextAssistantMessage("Found a README.")) {
+	if err != nil || len(history) != 4 || !reflect.DeepEqual(history[len(history)-1], historyAssistant("Found a README.")) {
 		t.Fatalf("failed follow-up changed the existing child history: %+v, %v", history, err)
 	}
 }
@@ -210,7 +210,7 @@ func TestHarnessParallelSubagentsFanInAndIndependentLeasesPostgres(t *testing.T)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 		UserText: "Run two subagents",
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(callA), harness.ToolCallAssistantBlock(callB)}),
 
@@ -385,7 +385,7 @@ func finishHarnessSubagentModel(t *testing.T, store *DB, claim HarnessTurnClaim,
 		UUID: uuid.NewString(), ExternalID: "sevt_" + uuid.NewString(), EventType: "agent.message",
 		CreatedAt: now, ProcessedAt: now, Payload: payload, ThreadExternalID: &claim.Subagent.ExternalID,
 	}}
-	stored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, events, &HarnessModelCompletion{Message: harness.TextAssistantMessage(text)})
+	stored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, events, &HarnessModelCompletion{Message: historyAssistant(text)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -443,7 +443,7 @@ func TestHarnessSubagentAdvancesToNextToolInBatchPostgres(t *testing.T) {
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 		UserText: "Delegate and read",
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(delegateCall), harness.ToolCallAssistantBlock(readCall)}),
 
@@ -493,7 +493,7 @@ func TestHarnessSubagentInterruptByToolPostgres(t *testing.T) {
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 		UserText: "Delegate then interrupt",
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(delegateCall), harness.ToolCallAssistantBlock(interruptCall)}),
 

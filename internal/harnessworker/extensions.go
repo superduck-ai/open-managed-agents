@@ -33,15 +33,24 @@ const (
 type TurnContinuationHandler func(ctx context.Context, claim db.HarnessTurnClaim, messages []cloudharness.InjectedMessage) error
 
 type stepHistorySeqs struct {
+	ids            []string
 	seqs           []int64
 	priorCompacted bool
 }
 
-func newStepHistorySeqs(seqs []int64, priorCompacted bool) stepHistorySeqs {
+func newStepHistorySeqs(seqs []int64, ids []string, priorCompacted bool) stepHistorySeqs {
 	return stepHistorySeqs{
+		ids:            slices.Clone(ids),
 		seqs:           seqs,
 		priorCompacted: priorCompacted,
 	}
+}
+
+func (h *stepHistorySeqs) messageID(index int) string {
+	if index < 0 || index >= len(h.ids) {
+		return ""
+	}
+	return h.ids[index]
 }
 
 func (h *stepHistorySeqs) seqAt(index int) (int64, bool) {
@@ -59,9 +68,15 @@ func (h *stepHistorySeqs) hasPriorCompaction() bool {
 	return h != nil && h.priorCompacted
 }
 
-func (h *stepHistorySeqs) advanceCompaction(endIndex int) bool {
+func (h *stepHistorySeqs) advanceCompaction(endIndex int, compactionID string) bool {
 	if h == nil || endIndex < 0 || endIndex >= len(h.seqs) {
 		return false
+	}
+	if endIndex < len(h.ids) {
+		h.ids = h.ids[endIndex:]
+		h.ids[0] = cloudharness.CheckpointMessageID(compactionID)
+	} else {
+		h.ids = nil
 	}
 	h.seqs = h.seqs[endIndex:]
 	h.priorCompacted = true
@@ -72,6 +87,7 @@ type stepParams struct {
 	session         db.Session
 	claim           db.HarnessTurnClaim
 	model           modelConfig
+	loadedIDs       []string
 	loadedSeqs      []int64
 	priorCompacted  bool
 	summaryStore    compactionCommitConfirmer
@@ -303,7 +319,7 @@ func (w *Worker) newStepExecution(ctx context.Context, params stepParams) (*step
 	exec := &stepExecution{
 		worker:      w,
 		params:      params,
-		historySeqs: newStepHistorySeqs(params.loadedSeqs, params.priorCompacted),
+		historySeqs: newStepHistorySeqs(params.loadedSeqs, params.loadedIDs, params.priorCompacted),
 	}
 	rt, err := w.newCompactionRuntime(exec)
 	if err != nil {

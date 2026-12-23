@@ -25,7 +25,14 @@ func mustStore(t *testing.T, opts jsonl.Options) *jsonl.Store {
 }
 
 func makeSeqEntry(codec persistence.MessageCodec, seq int64, id string, timeMs int64, msg harness.Message) persistence.SequencedEntry {
-	raw, _ := codec.EncodeMessage(msg)
+	if a, ok := msg.(harness.AssistantMessage); ok {
+		a.Source = harness.ModelSource("test/model")
+		msg = a
+	}
+	raw, err := codec.EncodeMessage(msg)
+	if err != nil {
+		panic(err)
+	}
 	return persistence.SequencedEntry{
 		Seq:     seq,
 		ID:      id,
@@ -46,7 +53,7 @@ func makeEntry(sessionUUID, threadUUID string, texts ...string) *persistence.Thr
 	codec := persistence.JSONMessageCodec{}
 	entries := make([]persistence.SequencedEntry, 0, len(texts))
 	for i, text := range texts {
-		entries = append(entries, makeSeqEntry(codec, int64(i+1), "m-"+text, 1734000000000+int64(i+1)*1000, harness.UserMessage{Text: text}))
+		entries = append(entries, makeSeqEntry(codec, int64(i+1), "m-"+text, 1734000000000+int64(i+1)*1000, harness.NewUserMessage(text, nil)))
 	}
 	return &persistence.ThreadEntry{
 		SessionUUID: sessionUUID,

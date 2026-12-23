@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"strings"
@@ -15,7 +16,7 @@ import (
 )
 
 const (
-	SchemaVersion   = 4
+	SchemaVersion   = 7
 	DefaultMaxBytes = 2 << 30
 	DefaultMaxAge   = 72 * time.Hour
 	MaxLineBytes    = 16 << 20
@@ -199,26 +200,26 @@ func readBoundedLine(reader *bufio.Reader) ([]byte, bool, error) {
 
 func parseDiskRecord(codec persistence.MessageCodec, line []byte, expectedSeq int64) (persistence.SequencedEntry, bool) {
 	var rec diskRecordLine
-	if json.Unmarshal(line, &rec) != nil {
+	if jsonv2.Unmarshal(line, &rec, jsonv2.RejectUnknownMembers(true)) != nil {
 		return persistence.SequencedEntry{}, false
 	}
 	kind := harness.EntryKind(rec.Kind)
 	rawBytes := bytes.TrimSpace(rec.Raw)
-	if rec.Seq != expectedSeq || rec.ID == "" || rec.Time < 0 || len(rawBytes) == 0 || !harness.ValidEntryKind(kind) {
+	if rec.Seq != expectedSeq || rec.ID == "" || rec.Time < 0 || len(rawBytes) == 0 {
 		return persistence.SequencedEntry{}, false
 	}
-	decoded, err := persistence.DecodeEntryPayload(codec, kind, rawBytes)
+	decoded, err := persistence.DecodeRecord(codec, kind, rawBytes)
 	if err != nil {
 		return persistence.SequencedEntry{}, false
 	}
-	decoded.Seq = rec.Seq
 	decoded.ID = rec.ID
+	decoded.Seq = rec.Seq
 	decoded.TurnUUID = rec.TurnUUID
 	decoded.TimeMs = rec.Time
 	return persistence.SequencedEntry{
 		Seq:      rec.Seq,
 		ID:       rec.ID,
-		Kind:     kind,
+		Kind:     decoded.Kind,
 		TurnUUID: rec.TurnUUID,
 		TimeMs:   rec.Time,
 		Entry:    decoded,
@@ -240,8 +241,8 @@ func singleLineRawJSON(raw string) ([]byte, error) {
 
 func encodeDiskRecord(codec persistence.MessageCodec, item persistence.SequencedEntry) ([]byte, error) {
 	kind := item.Kind
-	if kind == "" {
-		kind = harness.EntryKindMessage
+	if !harness.ValidEntryKind(kind) || item.ID == "" {
+		return nil, harness.ErrInvalidEntryPayload
 	}
 	raw := item.RawData
 	if raw == "" {
@@ -258,7 +259,7 @@ func encodeDiskRecord(codec persistence.MessageCodec, item persistence.Sequenced
 	rec := diskRecordLine{
 		Seq:      item.Seq,
 		ID:       item.ID,
-		Kind:     string(kind),
+		Kind:     string(persistence.StorageKind(item.Entry)),
 		TurnUUID: item.TurnUUID,
 		Time:     max(int64(0), item.TimeMs),
 		Raw:      json.RawMessage(rawBytes),

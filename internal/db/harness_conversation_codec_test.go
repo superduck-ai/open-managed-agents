@@ -12,7 +12,7 @@ func toolCallAssistantMessage(calls ...harness.ToolCall) harness.AssistantMessag
 	for _, call := range calls {
 		blocks = append(blocks, harness.ToolCallAssistantBlock(call))
 	}
-	return harness.NewAssistantMessage(blocks)
+	return historyBlocks(blocks)
 }
 
 func TestHarnessConversationCodecRejectsUnknownKind(t *testing.T) {
@@ -31,6 +31,7 @@ func TestHarnessConversationCodecRoundTripsMultipleCallsAndLegacySingleCall(t *t
 		harness.ToolCallAssistantBlock(calls[0]),
 		harness.ToolCallAssistantBlock(calls[1]),
 	})
+	original.Source = harness.ModelSource("test/model")
 	encoded, err := encodeHarnessMessage(original)
 	if err != nil {
 		t.Fatal(err)
@@ -40,15 +41,8 @@ func TestHarnessConversationCodecRoundTripsMultipleCallsAndLegacySingleCall(t *t
 		t.Fatalf("round-trip = %#v, %v, want %#v", decoded, err, original)
 	}
 	legacy := `{"kind":"assistant","text":"Checking.","call":{"id":"toolu_1","name":"Read","arguments":"{}"}}`
-	gotLegacy, err := decodeHarnessMessage(legacy)
-	wantLegacy := harness.NewAssistantMessage([]harness.
-		AssistantBlock{harness.
-		TextAssistantBlock("Checking."), harness.ToolCallAssistantBlock(harness.ToolCall{ID: "toolu_1", Name: "Read",
-		Arguments: "{}",
-	})})
-
-	if err != nil || !reflect.DeepEqual(gotLegacy, wantLegacy) {
-		t.Fatalf("legacy decode = %#v, %v, want %#v", gotLegacy, err, wantLegacy)
+	if _, err := decodeHarnessMessage(legacy); err == nil {
+		t.Fatal("expected legacy assistant format to be rejected")
 	}
 }
 
@@ -62,6 +56,7 @@ func TestHarnessConversationCodecRoundTripsReasoningBlocks(t *testing.T) {
 		harness.
 			ReasoningAssistantBlock(harness.ReasoningBlock{}), harness.ReasoningAssistantBlock(harness.ReasoningBlock{Text: "summary", ResponsesData: &harness.ReasoningResponsesData{ItemID: "rs_1", EncryptedContent: &encrypted, Summary: []string{"s1"}}}), harness.TextAssistantBlock("Done."), harness.ToolCallAssistantBlock(harness.ToolCall{ID: "toolu_1", Name: "Bash", Arguments: `{"command":"pwd"}`})})
 
+	original.Source = harness.ModelSource("test/model")
 	encoded, err := encodeHarnessMessage(original)
 	if err != nil {
 		t.Fatal(err)
@@ -80,6 +75,7 @@ func TestHarnessConversationCodecRoundTripsOrderedAssistantBlocks(t *testing.T) 
 		harness.TextAssistantBlock("Text B"),
 		harness.ToolCallAssistantBlock(harness.ToolCall{ID: "toolu_1", Name: "Read", Arguments: `{"path":"a"}`}),
 	})
+	original.Source = harness.ModelSource("test/model")
 	encoded, err := encodeHarnessMessage(original)
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +92,7 @@ func TestHarnessConversationCodecRoundTripsInterruptedAssistantBlocks(t *testing
 		harness.TextAssistantBlock("Partial text A"),
 		harness.TextAssistantBlock("Partial text B"),
 	})
+	original.Source = harness.ModelSource("test/model")
 	encoded, err := encodeHarnessMessage(original)
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +105,7 @@ func TestHarnessConversationCodecRoundTripsInterruptedAssistantBlocks(t *testing
 
 func TestHarnessConversationCodecRoundTripsUserMessageSource(t *testing.T) {
 	cases := []harness.UserMessage{
-		{Text: "plain input"},
+		harness.NewUserMessage("plain input", nil),
 		{
 			Text: "<system-reminder>\n<available_skills>\n- `pdf`: Read PDF\n</available_skills>\n</system-reminder>",
 			Source: &harness.UserMessageSource{
@@ -149,5 +146,41 @@ func TestHarnessConversationCodecRoundTripsUserMessageSource(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(decoded, original) {
 			t.Fatalf("round-trip = %#v, %v, want %#v", decoded, err, original)
 		}
+	}
+}
+
+func TestHarnessRecordUsesOnlyEntryID(t *testing.T) {
+	row := harnessSequencedEntryRow{EntryID: "input", EntrySeq: 1, EntryKind: "message", EntryData: `{"id":"input","kind":"user","source":{"kind":"user"}}`}
+	if _, err := decodeHarnessEntryRow(row); err == nil {
+		t.Fatal("accepted redundant id")
+	}
+	batch, err := encodeHarnessMessages([]harness.MessageWithID{{ID: "input", Message: harness.NewUserMessage("hi", nil)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row.EntryKind = batch.kinds[0]
+	row.EntryData = batch.data[0]
+	got, err := decodeHarnessEntryRow(row)
+	if err != nil || got.ID != "input" || got.Seq != 1 {
+		t.Fatalf("row = %+v, err = %v", got, err)
+	}
+}
+
+func historyBlocks(blocks []harness.AssistantBlock) harness.AssistantMessage {
+	msg := harness.NewAssistantMessage(blocks)
+	msg.Source = harness.ModelSource("test/model")
+	return msg
+}
+
+func TestSummaryPriceRetainsInteriorChanges(t *testing.T) {
+	header := harness.RequestHeader{Reason: harness.RequestHeaderReasonInitial, System: "base"}
+	next := harness.RequestHeader{Reason: harness.RequestHeaderReasonChange, System: "updated", Tools: []harness.ToolSchema{{Name: "Read"}}}
+	changes := harness.PromptChanges(&header, next, 4)
+	input := harness.NewUserMessage("input", nil)
+	entries := []harness.SequencedEntry{{Seq: 1, Message: header}, {Seq: 2, Message: harness.PromptChanges(nil, header, 1)[0]}, {Seq: 3, Message: input}, {Seq: 4, Message: next}, {Seq: 5, Message: changes[0]}, {Seq: 6, Message: changes[1]}, {Seq: 7, Message: input}}
+	surface := harness.Surface{Messages: []harness.Message{header, input, next, input}, EntrySeqs: []int64{1, 3, 4, 7}}
+	price, err := priceSurface(entries, surface, 7, nil)
+	if err != nil || !reflect.DeepEqual(price.Seqs, []int64{3, 5, 6, 7}) {
+		t.Fatal(price, err)
 	}
 }

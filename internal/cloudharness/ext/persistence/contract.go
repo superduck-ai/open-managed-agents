@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"slices"
 	"time"
@@ -101,146 +102,204 @@ type LocalLogStore interface {
 	Close() error
 }
 
-type storedMessageData struct {
-	Kind            string                     `json:"kind"`
-	Ignorable       bool                       `json:"ignorable,omitempty"`
-	Text            string                     `json:"text,omitempty"`
-	Blocks          []harness.UserContentBlock `json:"blocks,omitempty"`
-	AssistantBlocks []harness.AssistantBlock   `json:"assistant_blocks,omitempty"`
-	Reasoning       []harness.ReasoningBlock   `json:"reasoning,omitempty"`
-	Interrupted     bool                       `json:"interrupted,omitempty"`
-	Source          *harness.UserMessageSource `json:"source,omitempty"`
-	Call            harness.ToolCall           `json:"call,omitzero"`
-	Calls           []harness.ToolCall         `json:"calls,omitempty"`
-	CallID          harness.ToolCallID         `json:"call_id,omitempty"`
-	Media           []harness.ToolMedia        `json:"media,omitempty"`
-	Failed          bool                       `json:"failed,omitempty"`
-	RequestHeader   *harness.RequestHeader     `json:"request_header,omitempty"`
+type storedMessageEnvelope struct {
+	Header  json.RawMessage `json:"header"`
+	Role    string          `json:"role"`
+	Message struct {
+		Role string `json:"role"`
+	} `json:"message"`
+	ReservedID json.RawMessage `json:"id"`
+	Kind       string          `json:"kind"`
+	Ignorable  bool            `json:"ignorable,omitempty"`
+}
+
+type checkpointSource struct {
+	Kind         string `json:"kind"`
+	CompactionID string `json:"compactionId"`
+}
+type storedCheckpoint struct {
+	harness.Replacement
+	Role    string                 `json:"role"`
+	Source  checkpointSource       `json:"source"`
+	Content []harness.SummaryBlock `json:"content"`
+	Cut     int64                  `json:"compacted_through_seq"`
+}
+type storedUnknownMessageData struct {
+	Kind      string `json:"kind"`
+	Ignorable bool   `json:"ignorable"`
 }
 
 type JSONMessageCodec struct{}
 
+func validateStoredMessage(msg harness.Message) error {
+	if a, ok := msg.(harness.AssistantMessage); ok && (a.Source == nil || len(a.Blocks) == 0) {
+		return fmt.Errorf("%w: assistant requires source and ordered blocks", harness.ErrInvalidMessage)
+	}
+	return harness.ValidateMessage(msg)
+}
+
 func (JSONMessageCodec) EncodeMessage(msg harness.Message) (string, error) {
-	var data storedMessageData
+	return EncodeModelMessage(msg, harness.EventFacts{})
+}
+func EncodeModelMessage(msg harness.Message, f harness.EventFacts) (string, error) {
+	if err := validateStoredMessage(msg); err != nil {
+		return "", err
+	}
+	if f.Turn < 0 || f.Step < 0 || !validStream(f.Stream) {
+		return "", harness.ErrInvalidMessage
+	}
+	var payload any
 	switch value := msg.(type) {
 	case harness.UserMessage:
-		data = storedMessageData{Kind: "user", Text: value.Text, Blocks: value.Blocks, Source: value.Source}
+		payload = storeUser(value)
 	case harness.AssistantMessage:
-		data = storedMessageData{Kind: "assistant", AssistantBlocks: value.Blocks, Interrupted: value.Interrupted}
+		payload = storeAssistant(value, f)
+	case harness.PromptChange:
+		p, err := storePrompt(value, f)
+		if err != nil {
+			return "", err
+		}
+		payload = p
 	case harness.ToolResult:
-		data = storedMessageData{Kind: "tool_result", CallID: value.CallID, Text: value.Text, Media: value.Media, Failed: value.Failed}
+		t, err := storeTool(value, f)
+		if err != nil {
+			return "", err
+		}
+		payload = appendedTool{"append", t}
 	case harness.RequestHeader:
-		copied := value
-		data = storedMessageData{Kind: "request_header", Ignorable: true, RequestHeader: &copied}
+		payload = storeHeader(value)
 	case harness.UnknownMessage:
+		switch value.Kind {
+		case "user", "assistant", "tool_result", "request_header":
+			return "", fmt.Errorf("%w: known message kind cannot use unknown payload", harness.ErrInvalidMessage)
+		}
 		if len(value.Raw) > 0 {
+			if err := validateRawUnknownMessage(value); err != nil {
+				return "", err
+			}
 			return string(value.Raw), nil
 		}
-		if value.Kind == "" {
-			return "", fmt.Errorf("stored harness unknown message missing kind and raw payload")
-		}
-		data = storedMessageData{Kind: value.Kind, Ignorable: true}
+		payload = storedUnknownMessageData{Kind: value.Kind, Ignorable: true}
 	default:
 		return "", fmt.Errorf("unsupported harness conversation message %T", msg)
 	}
-	raw, err := json.Marshal(data)
+	raw, err := json.Marshal(payload)
 	return string(raw), err
 }
 
 func (JSONMessageCodec) DecodeMessage(raw []byte) (harness.Message, error) {
-	var data storedMessageData
-	if err := json.Unmarshal(raw, &data); err != nil {
+	return decodeMessage(raw, &harness.EventFacts{})
+}
+func decodeMessage(raw []byte, f *harness.EventFacts) (harness.Message, error) {
+	var env storedMessageEnvelope
+	if err := decodeEnvelopeJSON(raw, &env); err != nil {
 		return nil, err
 	}
-	switch data.Kind {
-	case "user":
-		return harness.UserMessage{Text: data.Text, Blocks: data.Blocks, Source: data.Source}, nil
-	case "assistant":
-		if len(data.AssistantBlocks) > 0 {
-			msg := harness.NewAssistantMessage(data.AssistantBlocks)
-			msg.Interrupted = data.Interrupted
-			return msg, nil
+	var msg harness.Message
+	var err error
+	switch {
+	case env.Role == "user":
+		msg, err = readUser(raw)
+	case env.Message.Role == "assistant":
+		msg, err = readAssistant(raw, f)
+	case env.Message.Role == "tool":
+		var t appendedTool
+		if err = decodeStrictJSON(raw, &t); err != nil {
+			return nil, err
 		}
-		calls := data.Calls
-		if len(calls) == 0 && data.Call != (harness.ToolCall{}) {
-			calls = []harness.ToolCall{data.Call}
+		if t.SurfaceOp != "append" {
+			return nil, harness.ErrInvalidMessage
 		}
-		blocks := legacyAssistantBlocks(data.Reasoning, data.Text, calls)
-		msg := harness.NewAssistantMessage(blocks)
-		msg.Interrupted = data.Interrupted
-		return msg, nil
-	case "tool_result":
-		return harness.ToolResult{CallID: data.CallID, Text: data.Text, Media: data.Media, Failed: data.Failed}, nil
-	case "request_header":
-		if data.RequestHeader == nil {
-			return nil, fmt.Errorf("stored harness request_header message missing payload")
+		var result *harness.ToolResult
+		result, err = t.result(f)
+		if err == nil {
+			msg = *result
 		}
-		return *data.RequestHeader, nil
+	case env.Message.Role == "system" || env.Message.Role == "developer":
+		msg, err = readPrompt(raw, f)
+	case len(env.Header) > 0:
+		msg, err = readHeader(raw)
 	default:
-		if data.Ignorable && data.Kind != "" {
+		if env.Ignorable && env.Kind != "" && env.Kind != "user" && env.Kind != "assistant" && env.Kind != "tool_result" && env.Kind != "request_header" {
 			return harness.UnknownMessage{
-				Kind: data.Kind,
+				Kind: env.Kind,
 				Raw:  slices.Clone(raw),
 			}, nil
 		}
-		return nil, fmt.Errorf("unsupported stored harness message kind %q", data.Kind)
+		return nil, fmt.Errorf("%w: unsupported stored harness message kind %q", harness.ErrInvalidMessage, env.Kind)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if err := validateStoredMessage(msg); err != nil {
+		return nil, err
+	}
+	return msg, nil
 }
 
 func (JSONMessageCodec) SummaryMessage(summary string) harness.UserMessage {
 	return harness.SummaryMessage(summary)
 }
 
-func legacyAssistantBlocks(reasoning []harness.ReasoningBlock, text string, calls []harness.ToolCall) []harness.AssistantBlock {
-	total := len(reasoning) + len(calls)
-	if text != "" {
-		total++
+func validateRawUnknownMessage(value harness.UnknownMessage) error {
+	raw := value.Raw
+	var env storedMessageEnvelope
+	if err := decodeEnvelopeJSON(raw, &env); err != nil {
+		return fmt.Errorf("%w: invalid unknown message json: %v", harness.ErrInvalidMessage, err)
 	}
-	if total == 0 {
-		return nil
+	if !env.Ignorable || env.Kind == "" || env.Kind != value.Kind {
+		return fmt.Errorf("%w: unknown message raw payload must carry kind and ignorable=true", harness.ErrInvalidMessage)
 	}
-	blocks := make([]harness.AssistantBlock, 0, total)
-	for _, block := range reasoning {
-		blocks = append(blocks, harness.ReasoningAssistantBlock(block))
+	return nil
+}
+
+func decodeEnvelopeJSON(raw []byte, dst *storedMessageEnvelope) error {
+	if err := jsonv2.Unmarshal(raw, dst); err != nil {
+		return err
 	}
-	if text != "" {
-		blocks = append(blocks, harness.TextAssistantBlock(text))
+	if len(dst.ReservedID) != 0 {
+		return fmt.Errorf("%w: id belongs to the entry envelope", harness.ErrInvalidMessage)
 	}
-	for _, call := range calls {
-		blocks = append(blocks, harness.ToolCallAssistantBlock(call))
-	}
-	return blocks
+	return nil
+}
+
+func decodeStrictJSON(raw []byte, dst any) error {
+	return jsonv2.Unmarshal(raw, dst, jsonv2.RejectUnknownMembers(true))
 }
 
 func EncodeEntryPayload(codec MessageCodec, entry harness.SequencedEntry) (string, error) {
 	if codec == nil {
 		codec = JSONMessageCodec{}
 	}
+	if err := harness.ValidateEntryPayload(entry); err != nil {
+		return "", err
+	}
 	switch entry.Kind {
-	case harness.EntryKindMessage, "":
+	case harness.EntryKindMessage:
+		if entry.Facts.Turn != 0 || entry.Facts.Step != 0 || entry.Facts.Stream != nil || entry.Facts.Usage != nil || entry.Facts.Error != nil || entry.Facts.Meta != nil {
+			return EncodeModelMessage(entry.Message, entry.Facts)
+		}
 		return codec.EncodeMessage(entry.Message)
 	case harness.EntryKindTurnDiscarded:
-		if entry.TurnDiscarded == nil || entry.TurnDiscarded.TurnUUID == "" {
-			return "", fmt.Errorf("%w: missing turn_discarded payload", harness.ErrInvalidEntryPayload)
-		}
 		raw, err := json.Marshal(entry.TurnDiscarded)
 		return string(raw), err
 	case harness.EntryKindCompactionCheckpoint:
-		if entry.Checkpoint == nil || entry.Checkpoint.Summary == "" {
-			return "", fmt.Errorf("%w: missing compaction_checkpoint payload", harness.ErrInvalidEntryPayload)
-		}
-		raw, err := json.Marshal(entry.Checkpoint)
+		cp := entry.Checkpoint
+		stored := storedCheckpoint{Replacement: cp.Replacement, Role: "user", Source: checkpointSource{harness.MessageSourceCompactionCheckpoint, cp.CompactionID}, Content: []harness.SummaryBlock{{Type: "text", Text: cp.Summary}}, Cut: cp.CompactedThroughSeq}
+		raw, err := json.Marshal(stored)
 		return string(raw), err
 	case harness.EntryKindImageOffload:
-		if entry.ImageOffload == nil || len(entry.ImageOffload.Targets) == 0 {
-			return "", fmt.Errorf("%w: missing image_offload payload", harness.ErrInvalidEntryPayload)
-		}
 		raw, err := json.Marshal(entry.ImageOffload)
 		return string(raw), err
+	case harness.EntryKindCompactionStart, harness.EntryKindCompactionEnd:
+		raw, err := json.Marshal(entry.Boundary)
+		return string(raw), err
+	case harness.EntryKindCompactionSummary:
+		raw, err := json.Marshal(entry.SummaryEvent)
+		return string(raw), err
+	case harness.EntryKindToolReplacement:
+		return encodeToolReplacement(entry.ToolReplacement)
 	case harness.EntryKindToolPrune:
-		if entry.ToolPrune == nil || len(entry.ToolPrune.Targets) == 0 {
-			return "", fmt.Errorf("%w: missing tool_prune payload", harness.ErrInvalidEntryPayload)
-		}
 		raw, err := json.Marshal(entry.ToolPrune)
 		return string(raw), err
 	default:
@@ -262,39 +321,57 @@ func DecodeEntryPayload(codec MessageCodec, kind harness.EntryKind, raw []byte) 
 		out.Message = msg
 	case harness.EntryKindTurnDiscarded:
 		var payload harness.TurnDiscardedPayload
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			return harness.SequencedEntry{}, err
+		if err := decodeStrictJSON(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, fmt.Errorf("%w: %v", harness.ErrInvalidEntryPayload, err)
 		}
 		out.TurnDiscarded = &payload
 	case harness.EntryKindCompactionCheckpoint:
-		var payload harness.CompactionCheckpointPayload
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			return harness.SequencedEntry{}, err
+		var payload storedCheckpoint
+		if err := decodeStrictJSON(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, fmt.Errorf("%w: %v", harness.ErrInvalidEntryPayload, err)
 		}
-		out.Checkpoint = &payload
+		if payload.Source.Kind != harness.MessageSourceCompactionCheckpoint || payload.Role != "user" || len(payload.Content) != 1 || payload.Content[0].Type != "text" {
+			return out, harness.ErrInvalidEntryPayload
+		}
+		out.Checkpoint = &harness.CompactionCheckpointPayload{Replacement: payload.Replacement, CompactedThroughSeq: payload.Cut, CompactionID: payload.Source.CompactionID, Summary: payload.Content[0].Text}
+	case harness.EntryKindCompactionStart, harness.EntryKindCompactionEnd:
+		out.Boundary = new(harness.CompactionBoundary)
+		if err := decodeStrictJSON(raw, out.Boundary); err != nil {
+			return out, fmt.Errorf("%w: %v", harness.ErrInvalidEntryPayload, err)
+		}
+	case harness.EntryKindCompactionSummary:
+		out.SummaryEvent = &harness.SummaryEvent{ShadowPrice: harness.ShadowPrice{Tokens: -1}}
+		if err := decodeStrictJSON(raw, out.SummaryEvent); err != nil {
+			return out, fmt.Errorf("%w: %v", harness.ErrInvalidEntryPayload, err)
+		}
+	case harness.EntryKindToolReplacement:
+		r, err := decodeToolReplacement(raw)
+		if err != nil {
+			return out, err
+		}
+		out.ToolReplacement = r
 	case harness.EntryKindImageOffload:
 		var payload harness.ImageOffloadPayload
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			return harness.SequencedEntry{}, err
+		if err := decodeStrictJSON(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, fmt.Errorf("%w: %v", harness.ErrInvalidEntryPayload, err)
 		}
 		out.ImageOffload = &payload
 	case harness.EntryKindToolPrune:
-		var payload harness.ToolPrunePayload
-		if err := json.Unmarshal(raw, &payload); err != nil {
-			return harness.SequencedEntry{}, err
+		payload := harness.ShadowPrice{Tokens: -1}
+		if err := decodeStrictJSON(raw, &payload); err != nil {
+			return harness.SequencedEntry{}, fmt.Errorf("%w: %v", harness.ErrInvalidEntryPayload, err)
 		}
 		out.ToolPrune = &payload
 	default:
 		return harness.SequencedEntry{}, fmt.Errorf("%w: unsupported entry kind %q", harness.ErrInvalidEntryPayload, kind)
 	}
+	if err := harness.ValidateEntryPayload(out); err != nil {
+		return harness.SequencedEntry{}, err
+	}
 	return out, nil
 }
 
 func EnsureRawEncoded(codec MessageCodec, item SequencedEntry) SequencedEntry {
-	if item.Kind == "" {
-		item.Kind = harness.EntryKindMessage
-		item.Entry.Kind = harness.EntryKindMessage
-	}
 	if item.RawData != "" {
 		return item
 	}

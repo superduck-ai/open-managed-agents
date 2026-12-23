@@ -302,7 +302,7 @@
           AND h.thread_uuid = #{threadUUID}
           AND h.entry_seq &gt;= #{fromSeq}
           AND h.entry_seq &lt;= #{toSeq}
-          AND h.entry_kind = 'message'
+          AND (h.entry_kind IN ('assistant/message','request/header','extension','user/message','tool/result') AND NOT h.is_replacement)
           AND <include refid="notDiscardedTurn"/>
         ORDER BY h.entry_seq DESC
         LIMIT 1

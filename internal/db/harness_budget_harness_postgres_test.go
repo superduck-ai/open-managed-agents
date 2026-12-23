@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/testutil/harnesstrace"
 )
 
@@ -176,7 +175,7 @@ func (r *budgetHarnessReplay) apply(c harnesstrace.Command) error {
 		}
 		r.claim = claim
 	case "commit":
-		_, err := r.store.RecordHarnessModelEvents(ctx, r.claim.Lease, r.claim.CodeSession, HarnessModelEnd, []SessionEvent{r.event("agent.message", `{"content":[{"type":"text","text":"done"}]}`)}, &HarnessModelCompletion{UserText: "read", Message: harness.TextAssistantMessage("done")})
+		_, err := r.store.RecordHarnessModelEvents(ctx, r.claim.Lease, r.claim.CodeSession, HarnessModelEnd, []SessionEvent{r.event("agent.message", `{"content":[{"type":"text","text":"done"}]}`)}, &HarnessModelCompletion{UserText: "read", Message: historyAssistant("done")})
 		return err
 	default:
 		return errors.New("unknown budget operation")

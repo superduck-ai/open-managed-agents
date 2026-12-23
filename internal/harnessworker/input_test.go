@@ -51,7 +51,7 @@ func TestHarnessQueueDecodesScopedTextInput(t *testing.T) {
 			}
 			step, err := envelope.stepInput(ref.UUID)
 			if err != nil || step.DedupID != ref.UUID || step.Message.GroupID != input.GroupID ||
-				!reflect.DeepEqual(step.Message.Content, cloudharness.UserMessage{Text: test.want}) {
+				!reflect.DeepEqual(step.Message.Content, cloudharness.NewUserMessage(test.want, nil)) {
 				t.Fatalf("unexpected input: %+v, %v", step, err)
 			}
 		})
@@ -95,7 +95,7 @@ func TestHarnessJetStreamSplitsTurnsAndResumesByThreadSubject(t *testing.T) {
 	sender := queue.InputSender(session)
 
 	input := cloudharness.InputMessage{
-		GroupID: thread, Content: cloudharness.UserMessage{Text: "read a file"},
+		GroupID: thread, Content: cloudharness.NewUserMessage("read a file", nil),
 		Metadata: json.RawMessage(`{"event":9007199254740993}`),
 	}
 	if err := sender.SendToInputQueue(ctx, input, ref.UUID); err != nil {

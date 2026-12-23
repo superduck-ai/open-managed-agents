@@ -49,7 +49,7 @@ func TestHarnessCompactionAfterFinalTextPostgres(t *testing.T) {
 		CreatedAt: now, ProcessedAt: now,
 	}
 	events, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
-		Message:             harness.TextAssistantMessage("Final reply"),
+		Message:             historyAssistant("Final reply"),
 		UserText:            "Original question",
 		Compact:             true,
 		PreCompactionTokens: 165_000,
@@ -125,7 +125,7 @@ func TestHarnessCompactionAfterToolBatchAndContinuePostgres(t *testing.T) {
 	}
 	call := harness.ToolCall{ID: "toolu_1", Name: "Bash", Arguments: `{"command":"echo hi"}`}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(call)}),
 
@@ -174,7 +174,7 @@ func TestHarnessCompactionAfterToolBatchAndContinuePostgres(t *testing.T) {
 		CreatedAt: now, ProcessedAt: now,
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, continueClaim.Lease, continueClaim.CodeSession, HarnessModelEnd, []SessionEvent{finalMsg}, &HarnessModelCompletion{
-		Message: harness.TextAssistantMessage("Output was hi."),
+		Message: historyAssistant("Output was hi."),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +212,7 @@ func TestHarnessSubagentCompactionPreservesReportPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		Message:             harness.TextAssistantMessage("Exact child findings."),
+		Message:             historyAssistant("Exact child findings."),
 		Compact:             true,
 		PreCompactionTokens: 110_000,
 	}); err != nil {
@@ -377,7 +377,7 @@ func TestHarnessSubagentCompactionReportEdgeCasesPostgres(t *testing.T) {
 		ctx, database, store, ref, tool, child := startSubagentForCompactionTest(t)
 		largeText := strings.Repeat("A", 80<<10) + "TAIL_MARKER"
 		if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-			Message:             harness.TextAssistantMessage(largeText),
+			Message:             historyAssistant(largeText),
 			Compact:             true,
 			PreCompactionTokens: 110_000,
 		}); err != nil {
@@ -433,7 +433,7 @@ func TestHarnessCompactionRetriesExhaustedFailsTurnPostgres(t *testing.T) {
 		CreatedAt: now, ProcessedAt: now,
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
-		Message: harness.TextAssistantMessage("Reply"), UserText: "Hi", Compact: true, PreCompactionTokens: 160_000,
+		Message: historyAssistant("Reply"), UserText: "Hi", Compact: true, PreCompactionTokens: 160_000,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +474,7 @@ func TestHarnessCompactionInterruptDoesNotPersistSummaryPostgres(t *testing.T) {
 		CreatedAt: now, ProcessedAt: now,
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
-		Message: harness.TextAssistantMessage("Reply"), UserText: "Hi", Compact: true, PreCompactionTokens: 160_000,
+		Message: historyAssistant("Reply"), UserText: "Hi", Compact: true, PreCompactionTokens: 160_000,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -511,11 +511,11 @@ func TestHarnessTurnStoppingContinuationPostgres(t *testing.T) {
 		CreatedAt: now, ProcessedAt: now,
 	}
 	firstEvents, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, []SessionEvent{draft}, &HarnessModelCompletion{
-		Message:  harness.TextAssistantMessage("draft"),
+		Message:  historyAssistant("draft"),
 		UserText: "Build report",
 		ContinueMessages: []harness.MessageWithID{{
 			ID:      "goal:1",
-			Message: harness.UserMessage{Text: "check deliverables"},
+			Message: harness.NewUserMessage("check deliverables", nil),
 		}},
 		HitMaxTokens: true,
 	})
@@ -545,7 +545,7 @@ func TestHarnessTurnStoppingContinuationPostgres(t *testing.T) {
 		CreatedAt: now.Add(time.Second), ProcessedAt: now.Add(time.Second),
 	}
 	finalEvents, err := store.RecordHarnessModelEvents(ctx, contClaim.Lease, contClaim.CodeSession, HarnessModelEnd, []SessionEvent{finalMsg}, &HarnessModelCompletion{
-		Message: harness.TextAssistantMessage("final report"),
+		Message: historyAssistant("final report"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -575,7 +575,7 @@ func TestHarnessStepSummaryAtomicPostgres(t *testing.T) {
 	lease := claim.Lease
 	thread := harness.ThreadID(lease.Ref.SessionUUID)
 	conv := store.HarnessConversation(lease)
-	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{{ID: "u1", Message: harness.UserMessage{Text: "question"}}, {ID: "a1", Message: harness.TextAssistantMessage("answer")}}); err != nil {
+	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{{ID: "u1", Message: harness.NewUserMessage("question", nil)}, {ID: "a1", Message: historyAssistant("answer")}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelStart, nil, nil); err != nil {
@@ -623,9 +623,9 @@ func TestHarnessStepSummaryIdempotentReplayPostgres(t *testing.T) {
 	thread := harness.ThreadID(lease.Ref.SessionUUID)
 	conv := store.HarnessConversation(lease)
 	if err := conv.AppendMessages(ctx, thread, []harness.MessageWithID{
-		{ID: "u1", Message: harness.UserMessage{Text: "question"}},
-		{ID: "a1", Message: harness.TextAssistantMessage("answer")},
-		{ID: "u2", Message: harness.UserMessage{Text: "follow-up"}},
+		{ID: "u1", Message: harness.NewUserMessage("question", nil)},
+		{ID: "a1", Message: historyAssistant("answer")},
+		{ID: "result", Message: harness.ToolResult{CallID: "c1", Text: strings.Repeat("follow-up", 20)}},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -633,7 +633,7 @@ func TestHarnessStepSummaryIdempotentReplayPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	prunes := []harness.ToolPruneTarget{{EntrySeq: 3, CallID: "c1", HeadChars: 12, TailChars: 8}}
+	prunes := []harness.ToolPruneTarget{{EntrySeq: 3, MessageID: "result", Marker: harness.DefaultToolPruneMarker, PrunerVersion: harness.CurrentToolPruneVersion, CallID: "c1", HeadChars: 12, TailChars: 8}}
 	summary := &HarnessStepSummary{
 		ThreadID:           thread,
 		CompactionID:       "cmp_replay_1",
@@ -667,7 +667,7 @@ func TestHarnessStepSummaryIdempotentReplayPostgres(t *testing.T) {
 		t.Fatalf("replay modified TokenAnchor: %+v, %v", stepState.TokenAnchor, err)
 	}
 	mutatedPrune := *summary
-	mutatedPrune.RetainedToolPrunes = []harness.ToolPruneTarget{{EntrySeq: 3, CallID: "c1", HeadChars: 4, TailChars: 4}}
+	mutatedPrune.RetainedToolPrunes = []harness.ToolPruneTarget{{EntrySeq: 3, MessageID: "result", Marker: harness.DefaultToolPruneMarker, PrunerVersion: harness.CurrentToolPruneVersion, CallID: "c1", HeadChars: 4, TailChars: 4}}
 	if _, err := store.RecordHarnessModelEvents(ctx, lease, claim.CodeSession, HarnessModelThinking, []SessionEvent{compactEvent}, &HarnessModelCompletion{StepSummary: &mutatedPrune}); !errors.Is(err, ErrInvalidState) {
 		t.Fatalf("mutated retainedToolPrunes replay = %v, want ErrInvalidState", err)
 	}

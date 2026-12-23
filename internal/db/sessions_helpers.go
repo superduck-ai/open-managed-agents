@@ -287,7 +287,23 @@ func sessionEventsFromRows(rows []sessionEventRow) []SessionEvent {
 	return events
 }
 
+func (r sessionRow) activityState() SessionActivityState {
+	return SessionActivityState{
+		ActiveThreads: r.ActivityActiveThreads,
+		UnionMicros:   r.ActivityUnionMicros,
+		SumMicros:     r.ActivitySumMicros,
+		LastAt:        cloneTimePtr(r.ActivityLastAt),
+	}
+}
+
 func (r sessionRow) session() Session {
+	activity := r.activityState()
+	usage := bytes.Clone(r.Usage)
+	stats := bytes.Clone(r.Stats)
+	if r.ActivityAsOf != nil {
+		usage = overlayActiveSecondsJSON(r.Usage, activity.UnionSeconds(*r.ActivityAsOf))
+		stats = overlayActiveSecondsJSON(r.Stats, activity.SumSeconds(*r.ActivityAsOf))
+	}
 	return Session{
 		UUID: r.UUID, ExternalID: r.ExternalID, OrganizationUUID: r.OrganizationUUID,
 		WorkspaceUUID: r.WorkspaceUUID, CreatedByAPIKeyUUID: stringFromNullable(r.CreatedByAPIKeyUUID),
@@ -299,19 +315,36 @@ func (r sessionRow) session() Session {
 		DeploymentID: r.DeploymentID, Title: r.Title, Metadata: bytes.Clone(r.Metadata),
 		VaultIDs: append([]string{}, r.VaultIDs...), Status: r.Status,
 		Budget: bytes.Clone(r.Budget), BudgetReachedAt: r.BudgetReachedAt, BudgetRemovedAt: r.BudgetRemovedAt,
-		Usage: r.Activity.usage(r.Usage), Stats: r.Activity.stats(r.Stats),
+		Usage: usage, Stats: stats,
+		Activity: activity, RuntimeRunningSince: cloneTimePtr(r.RuntimeRunningSince),
 		OutcomeEvaluations: bytes.Clone(r.OutcomeEvaluations), CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt,
 		ArchivedAt: r.ArchivedAt, DeletedAt: r.DeletedAt,
 	}
 }
 
+func (r sessionThreadRow) activityState() ThreadActivityState {
+	return ThreadActivityState{
+		RunningSince: cloneTimePtr(r.ActivityRunningSince),
+		ClosedMicros: r.ActivityClosedMicros,
+	}
+}
+
 func (r sessionThreadRow) thread() SessionThread {
+	activity := r.activityState()
+	usage := bytes.Clone(r.Usage)
+	stats := bytes.Clone(r.Stats)
+	if r.ActivityAsOf != nil {
+		secs := activity.ActiveSeconds(*r.ActivityAsOf, r.Status, r.DeletedAt != nil)
+		usage = overlayActiveSecondsJSON(r.Usage, secs)
+		stats = overlayActiveSecondsJSON(r.Stats, secs)
+	}
 	return SessionThread{
 		UUID: r.UUID, ExternalID: r.ExternalID, OrganizationUUID: r.OrganizationUUID,
 		WorkspaceUUID: r.WorkspaceUUID, SessionUUID: r.SessionUUID, SessionExternalID: r.SessionExternalID,
 		ParentThreadUUID: r.ParentThreadUUID, ParentThreadExternalID: r.ParentThreadExternalID,
 		StatsInitialized: r.StatsInitialized, UsageInitialized: r.UsageInitialized,
-		AgentSnapshot: bytes.Clone(r.AgentSnapshot), Status: r.Status, Usage: r.Activity.usage(r.Usage), Stats: r.Activity.stats(r.Stats),
+		AgentSnapshot: bytes.Clone(r.AgentSnapshot), Status: r.Status, Usage: usage, Stats: stats,
+		Activity:  activity,
 		CreatedAt: r.CreatedAt, UpdatedAt: r.UpdatedAt, ArchivedAt: r.ArchivedAt, DeletedAt: r.DeletedAt,
 	}
 }

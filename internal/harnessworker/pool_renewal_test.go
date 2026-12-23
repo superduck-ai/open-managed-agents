@@ -24,7 +24,7 @@ func TestDeferredHistoryWarmup(t *testing.T) {
 			if _, err := cache.Load(t.Context(), store, session, thread, store.watermark()); err != nil {
 				t.Fatal(err)
 			}
-			store.appendText("first", cloudharness.UserMessage{Text: "first"})
+			store.appendText("first", cloudharness.NewUserMessage("first", nil))
 			store.resetCounters()
 			cache.warmCommitted(t.Context(), store, session, thread, 0, tc.free)
 			if (store.rangeCalls != 0) != tc.warm {

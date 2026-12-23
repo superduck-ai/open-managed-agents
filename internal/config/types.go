@@ -256,6 +256,7 @@ type E2BConfig struct {
 }
 
 type EnvironmentRunnerConfig struct {
+	CompactionInheritReasoning    []string                         `yaml:"compaction_inherit_reasoning"`
 	HarnessLLMShadow              bool                             `yaml:"harness_llm_shadow"`
 	BrainSandboxPrewarm           bool                             `yaml:"brain_sandbox_prewarm"`
 	AgentMode                     string                           `yaml:"agent_mode"`

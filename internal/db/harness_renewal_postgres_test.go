@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/testutil/harnesstrace"
 	"github.com/superduck-ai/yourbatis"
 )
@@ -105,7 +104,7 @@ func TestHarnessFinishAfterLockPostgres(t *testing.T) {
 
 func finishRenewalModel(ctx context.Context, store *DB, c HarnessTurnClaim) error {
 	event := harnessReplayEvent(c.Lease.Ref, "agent.message", `{"content":[{"type":"text","text":"done"}]}`)
-	_, err := store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelEnd, []SessionEvent{event}, &HarnessModelCompletion{UserText: "read", Message: harness.TextAssistantMessage("done")})
+	_, err := store.RecordHarnessModelEvents(ctx, c.Lease, c.CodeSession, HarnessModelEnd, []SessionEvent{event}, &HarnessModelCompletion{UserText: "read", Message: historyAssistant("done")})
 	return err
 }
 

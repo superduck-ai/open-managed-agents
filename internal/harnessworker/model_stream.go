@@ -89,6 +89,7 @@ func (s *workerModelStream) observe(kind, id, delta string) error {
 	switch kind {
 	case codesessions.HarnessTextDelta:
 		frame.Text = delta
+
 	case codesessions.HarnessThinkingStart, codesessions.HarnessThinkingEnd:
 		if delta != "" && block.text.Len() == 0 {
 			block.text.WriteString(delta)
@@ -123,6 +124,7 @@ func (s *workerModelStream) observeReasoningDelta(id, delta string) error {
 		return err
 	}
 	if delta != "" {
+
 		block.text.WriteString(delta)
 	}
 	return nil
@@ -193,7 +195,8 @@ func (s *workerModelStream) orderedTextsLocked() []string {
 
 func (s *workerModelStream) assistantMessage(base cloudharness.AssistantMessage) cloudharness.AssistantMessage {
 	if len(base.Blocks) > 0 {
-		return cloudharness.NewAssistantMessage(base.Blocks)
+		base.Blocks = base.ContentBlocks()
+		return base
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -205,13 +208,15 @@ func (s *workerModelStream) assistantMessage(base cloudharness.AssistantMessage)
 	for _, text := range texts {
 		blocks = append(blocks, cloudharness.TextAssistantBlock(text))
 	}
-	return cloudharness.NewAssistantMessage(blocks)
+	base.Blocks = blocks
+	return base
 }
 
 func (s *workerModelStream) prepareFinal(final codesessions.HarnessModelFinal) codesessions.HarnessModelFinal {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if final.Facts.ErrorType == "" && final.Next != codesessions.HarnessModelCompacted {
+
 		for _, block := range s.blocks {
 			text := ""
 			if !block.thinking {
@@ -442,6 +447,7 @@ func (w *Worker) runModelStep(ctx context.Context, req modelStepRequest) (cloudh
 			if buildErr != nil {
 				return buildErr
 			}
+			final.Stream = commit.Completed.Stream
 			final.HitMaxTokens = commit.Completed.FinishReason == cloudharness.FinishReasonMaxTokens
 			if len(commit.ContinueMessages) > 0 {
 				if req.claim.CanContinueTurn() {

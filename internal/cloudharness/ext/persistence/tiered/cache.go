@@ -34,6 +34,7 @@ type Options struct {
 
 type LoadedHistory struct {
 	Messages            []harness.Message
+	MessageIDs          []string
 	MessageSeqs         []int64
 	MessageTimesMs      []int64
 	SummaryUpTo         *int64
@@ -41,7 +42,6 @@ type LoadedHistory struct {
 	CompactedThroughSeq int64
 	TailSeq             int64
 	ImageOffloads       []harness.ImageOffloadTarget
-	ToolPrunes          []harness.ToolPruneTarget
 	knownIDs            map[string]struct{}
 	completeFromZero    bool
 }
@@ -135,7 +135,9 @@ func (e *cachedEntry) rebuildSurface(codec persistence.MessageCodec) error {
 				continue
 			}
 		}
-		ids[item.ID] = struct{}{}
+		if _, prompt := item.Entry.Message.(harness.PromptChange); !prompt {
+			ids[item.ID] = struct{}{}
+		}
 	}
 	e.surface = &surface
 	e.visibleIDs = ids
@@ -157,12 +159,14 @@ func (e *cachedEntry) cloneSnapshot(codec persistence.MessageCodec) (LoadedHisto
 	imageOffloads := make([]harness.ImageOffloadTarget, len(surface.ImageOffloads))
 	for i, item := range surface.ImageOffloads {
 		imageOffloads[i] = harness.ImageOffloadTarget{
+			MessageID:    item.MessageID,
 			EntrySeq:     item.EntrySeq,
 			ImageIndexes: slices.Clone(item.ImageIndexes),
 		}
 	}
 	return LoadedHistory{
 		Messages:            slices.Clone(surface.Messages),
+		MessageIDs:          slices.Clone(surface.MessageIDs),
 		MessageSeqs:         slices.Clone(surface.EntrySeqs),
 		MessageTimesMs:      slices.Clone(surface.EntryTimesMs),
 		SummaryUpTo:         summaryUpTo,
@@ -170,7 +174,6 @@ func (e *cachedEntry) cloneSnapshot(codec persistence.MessageCodec) (LoadedHisto
 		CompactedThroughSeq: surface.CompactedThroughSeq,
 		TailSeq:             e.TailSeq,
 		ImageOffloads:       imageOffloads,
-		ToolPrunes:          slices.Clone(surface.ToolPrunes),
 		knownIDs:            maps.Clone(e.visibleIDs),
 		completeFromZero:    e.CompactedThroughSeq == 0,
 	}, nil

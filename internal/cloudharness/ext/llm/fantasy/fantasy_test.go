@@ -282,6 +282,12 @@ func TestFantasyStreamPreservesReasoningAndReplaysMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(first.Stream) != 6 || first.Stream[3].Type != "reasoning-chunks" || first.Stream[3].Index != 3 || !slices.Equal(first.Stream[3].Texts, []string{""}) || len(first.Stream[3].DT) != 0 {
+		t.Fatal("missing empty reasoning block in replay stream")
+	}
+	if !slices.Equal(first.Stream[0].Texts, []string{"", "step ", "one"}) || len(first.Stream[0].DT) != 2 {
+		t.Fatal("reasoning stream lost delta boundaries")
+	}
 	wantReasoning := []harness.ReasoningBlock{
 		{Text: "step one", Signature: "sig_part"},
 		{RedactedData: "opaque_1"},
@@ -712,6 +718,9 @@ func TestFantasyModelReplayIsolationAndAnthropicPrefixDigest(t *testing.T) {
 	first, err := configured.Complete(t.Context(), firstHistory)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if source := first.Message.Source; source == nil || source.Kind != "model" || source.Provider != "anthropic" || source.Model != "claude-sonnet-4-6" {
+		t.Fatalf("source = %+v", source)
 	}
 	gotReasoning := first.Message.ReasoningBlocks()
 	if len(gotReasoning) != 1 || gotReasoning[0].Provider != "anthropic" ||

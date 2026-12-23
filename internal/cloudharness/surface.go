@@ -1,6 +1,7 @@
 package cloudharness
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -13,9 +14,9 @@ type EntryKind string
 const (
 	EntryKindMessage              EntryKind = "message"
 	EntryKindTurnDiscarded        EntryKind = "turn_discarded"
-	EntryKindCompactionCheckpoint EntryKind = "compaction_checkpoint"
+	EntryKindCompactionCheckpoint EntryKind = "user/message"
 	EntryKindImageOffload         EntryKind = "image_offload"
-	EntryKindToolPrune            EntryKind = "tool_prune"
+	EntryKindToolPrune            EntryKind = "compaction/prune"
 
 	DefaultToolPruneMarker  = "\n\n[... tool result middle pruned ...]\n\n"
 	CurrentToolPruneVersion = 1
@@ -28,7 +29,7 @@ var (
 
 func ValidEntryKind(kind EntryKind) bool {
 	switch kind {
-	case EntryKindMessage,
+	case EntryKindCompactionStart, EntryKindCompactionSummary, EntryKindCompactionEnd, EntryKindToolReplacement, EntryKindMessage,
 		EntryKindTurnDiscarded,
 		EntryKindCompactionCheckpoint,
 		EntryKindImageOffload,
@@ -43,15 +44,21 @@ type TurnDiscardedPayload struct {
 	TurnUUID string `json:"turn_uuid"`
 }
 
+func CheckpointMessageID(compactionID string) string {
+	return "compaction:" + compactionID + ":checkpoint"
+}
+
 type CompactionCheckpointPayload struct {
+	Replacement
 	CompactedThroughSeq int64  `json:"compacted_through_seq"`
 	Summary             string `json:"summary"`
-	CompactionID        string `json:"compaction_id,omitempty"`
+	CompactionID        string `json:"compaction_id"`
 }
 
 type ImageOffloadTarget struct {
-	EntrySeq     int64 `json:"entry_seq"`
-	ImageIndexes []int `json:"image_indexes"`
+	MessageID    string `json:"message_id"`
+	EntrySeq     int64  `json:"entry_seq"`
+	ImageIndexes []int  `json:"image_indexes"`
 }
 
 type ImageOffloadPayload struct {
@@ -59,29 +66,30 @@ type ImageOffloadPayload struct {
 }
 
 type ToolPruneTarget struct {
+	MessageID     string `json:"message_id"`
 	EntrySeq      int64  `json:"entry_seq"`
-	CallID        string `json:"call_id,omitempty"`
+	CallID        string `json:"call_id"`
 	HeadChars     int    `json:"head_chars"`
 	TailChars     int    `json:"tail_chars"`
-	Marker        string `json:"marker,omitempty"`
-	PrunerVersion int    `json:"pruner_version,omitempty"`
-}
-
-type ToolPrunePayload struct {
-	Targets []ToolPruneTarget `json:"targets"`
+	Marker        string `json:"marker"`
+	PrunerVersion int    `json:"pruner_version"`
 }
 
 type SequencedEntry struct {
-	Seq           int64
-	ID            string
-	Kind          EntryKind
-	TurnUUID      string
-	TimeMs        int64
-	Message       Message
-	TurnDiscarded *TurnDiscardedPayload
-	Checkpoint    *CompactionCheckpointPayload
-	ImageOffload  *ImageOffloadPayload
-	ToolPrune     *ToolPrunePayload
+	Facts           EventFacts
+	Seq             int64
+	ID              string
+	Kind            EntryKind
+	TurnUUID        string
+	TimeMs          int64
+	Message         Message
+	TurnDiscarded   *TurnDiscardedPayload
+	Checkpoint      *CompactionCheckpointPayload
+	ImageOffload    *ImageOffloadPayload
+	ToolPrune       *ShadowPrice
+	Boundary        *CompactionBoundary
+	SummaryEvent    *SummaryEvent
+	ToolReplacement *ToolReplacement
 }
 
 type HistoryWatermark struct {
@@ -93,18 +101,22 @@ type HistoryWatermark struct {
 
 type Surface struct {
 	Messages            []Message
+	MessageIDs          []string
 	EntrySeqs           []int64
 	EntryTimesMs        []int64
 	CheckpointSeq       int64
 	CompactedThroughSeq int64
 	TailSeq             int64
 	ImageOffloads       []ImageOffloadTarget
-	ToolPrunes          []ToolPruneTarget
-	DiscardedTurns      map[string]struct{}
+
+	DiscardedTurns map[string]struct{}
 }
 
 func SummaryMessage(summary string) UserMessage {
-	return UserMessage{Text: "[Compacted conversation summary]\n" + summary}
+	return UserMessage{
+		Text:   "[Compacted conversation summary]\n" + summary,
+		Source: &UserMessageSource{Kind: MessageSourceCompactionCheckpoint},
+	}
 }
 
 func (wm HistoryWatermark) RestoreSurface(entries []SequencedEntry, format func(string) UserMessage) (Surface, error) {
@@ -115,6 +127,9 @@ func (wm HistoryWatermark) RestoreSurface(entries []SequencedEntry, format func(
 		if entry.Seq != wm.CompactedThroughSeq+int64(i)+1 {
 			return Surface{}, ErrInvalidHistoryOrder
 		}
+	}
+	if err := validateHistoryGroups(entries); err != nil {
+		return Surface{}, err
 	}
 	surface, err := FoldSurfaceWithSummaryFormatter(entries, format)
 	if err != nil {
@@ -184,6 +199,7 @@ func FoldSurfaceWithSummaryFormatter(entries []SequencedEntry, formatSummary fun
 		capacity++
 	}
 	out.Messages = make([]Message, 0, capacity)
+	out.MessageIDs = make([]string, 0, capacity)
 	out.EntrySeqs = make([]int64, 0, capacity)
 	out.EntryTimesMs = make([]int64, 0, capacity)
 
@@ -194,12 +210,13 @@ func FoldSurfaceWithSummaryFormatter(entries []SequencedEntry, formatSummary fun
 			source.CompactionID = activeCheckpoint.Checkpoint.CompactionID
 			summary.Source = &source
 		}
+		out.MessageIDs = append(out.MessageIDs, activeCheckpoint.ID)
 		out.Messages = append(out.Messages, summary)
 		out.EntrySeqs = append(out.EntrySeqs, cut)
 		out.EntryTimesMs = append(out.EntryTimesMs, activeCheckpoint.TimeMs)
 	}
 
-	survivingSeqs := make(map[int64]struct{}, len(entries))
+	survivingSeqs := make(map[int64]string, len(entries))
 	for i := range entries {
 		entry := &entries[i]
 		if entry.Seq <= cut || entry.Kind != EntryKindMessage {
@@ -210,18 +227,26 @@ func FoldSurfaceWithSummaryFormatter(entries []SequencedEntry, formatSummary fun
 				continue
 			}
 		}
-		if entry.Message == nil {
-			return Surface{}, fmt.Errorf("%w: nil message at seq %d", ErrInvalidEntryPayload, entry.Seq)
+		if err := ValidateMessage(entry.Message); err != nil {
+			return Surface{}, fmt.Errorf("%w: %w at seq %d", ErrInvalidEntryPayload, err, entry.Seq)
 		}
-		survivingSeqs[entry.Seq] = struct{}{}
-		projected := projectMessageWithOverlays(entry.Message, toolPruneMap[entry.Seq], imageOffloadMap[entry.Seq])
+		if _, ok := entry.Message.(PromptChange); ok {
+			continue
+		}
+		survivingSeqs[entry.Seq] = entry.ID
+		projected := entry.Message
+		if result, ok := toolPruneMap[entry.Seq]; ok {
+			projected = result
+		}
+		projected = ApplyImageOffloadToMessage(projected, imageOffloadMap[entry.Seq])
+		out.MessageIDs = append(out.MessageIDs, entry.ID)
 		out.Messages = append(out.Messages, projected)
 		out.EntrySeqs = append(out.EntrySeqs, entry.Seq)
 		out.EntryTimesMs = append(out.EntryTimesMs, entry.TimeMs)
 	}
 
 	out.ImageOffloads = sortedActiveImageOffloads(imageOffloadMap, survivingSeqs)
-	out.ToolPrunes = sortedActiveToolPrunes(toolPruneMap, survivingSeqs)
+
 	return out, nil
 }
 
@@ -236,7 +261,10 @@ func ValidateToolPruneTarget(target ToolPruneTarget) error {
 	if target.HeadChars < 0 || target.TailChars < 0 {
 		return fmt.Errorf("%w: tool_prune negative budget", ErrInvalidEntryPayload)
 	}
-	if target.PrunerVersion < 0 || target.PrunerVersion > CurrentToolPruneVersion {
+	if target.MessageID == "" || target.CallID == "" || target.Marker == "" {
+		return fmt.Errorf("%w: tool_prune requires message_id, call_id and marker", ErrInvalidEntryPayload)
+	}
+	if target.PrunerVersion != CurrentToolPruneVersion {
 		return fmt.Errorf("%w: unsupported tool_prune version %d", ErrInvalidEntryPayload, target.PrunerVersion)
 	}
 	return nil
@@ -245,10 +273,10 @@ func ValidateToolPruneTarget(target ToolPruneTarget) error {
 func collectActiveControls(
 	entries []SequencedEntry,
 	cut int64,
-) (map[string]struct{}, map[int64][]int, map[int64]ToolPruneTarget, error) {
+) (map[string]struct{}, map[int64][]int, map[int64]ToolResult, error) {
 	discardedTurns := make(map[string]struct{})
 	imageOffloads := make(map[int64][]int)
-	toolPrunes := make(map[int64]ToolPruneTarget)
+	toolPrunes := make(map[int64]ToolResult)
 
 	for i := range entries {
 		entry := &entries[i]
@@ -272,27 +300,30 @@ func collectActiveControls(
 				if target.EntrySeq <= cut || len(target.ImageIndexes) == 0 {
 					continue
 				}
+				if _, err := validateOverlayReference(entries, target.EntrySeq, target.MessageID); err != nil {
+					return nil, nil, nil, err
+				}
 				imageOffloads[target.EntrySeq] = mergeImageIndexes(imageOffloads[target.EntrySeq], target.ImageIndexes)
 			}
 		case EntryKindToolPrune:
-			if entry.ToolPrune == nil {
-				return nil, nil, nil, fmt.Errorf("%w: nil tool_prune at seq %d", ErrInvalidEntryPayload, entry.Seq)
+			if i+1 >= len(entries) || entries[i+1].Kind != EntryKindToolReplacement || entries[i+1].Seq != entry.Seq+1 {
+				return nil, nil, nil, ErrInvalidEntryPayload
 			}
-			for _, target := range entry.ToolPrune.Targets {
-				if target.EntrySeq <= 0 || target.EntrySeq >= entry.Seq {
-					return nil, nil, nil, fmt.Errorf("%w: tool_prune target seq %d invalid for entry %d", ErrInvalidEntryPayload, target.EntrySeq, entry.Seq)
-				}
-				if err := ValidateToolPruneTarget(target); err != nil {
-					return nil, nil, nil, fmt.Errorf("%w at seq %d", err, entry.Seq)
-				}
-				if target.EntrySeq <= cut {
-					continue
-				}
-				toolPrunes[target.EntrySeq] = mergeToolPruneTarget(toolPrunes[target.EntrySeq], target)
+		case EntryKindToolReplacement:
+			if err := collectReplacement(entries, i, cut, toolPrunes); err != nil {
+				return nil, nil, nil, err
 			}
 		}
 	}
 	return discardedTurns, imageOffloads, toolPrunes, nil
+}
+
+func validateOverlayReference(entries []SequencedEntry, seq int64, id string) (*SequencedEntry, error) {
+	i, ok := slices.BinarySearchFunc(entries, seq, func(e SequencedEntry, n int64) int { return cmp.Compare(e.Seq, n) })
+	if !ok || entries[i].Kind != EntryKindMessage || id == "" || entries[i].ID != id {
+		return nil, fmt.Errorf("%w: overlay message mismatch at seq %d", ErrInvalidEntryPayload, seq)
+	}
+	return &entries[i], nil
 }
 
 func mergeImageIndexes(existing, incoming []int) []int {
@@ -305,54 +336,6 @@ func mergeImageIndexes(existing, incoming []int) []int {
 	}
 	slices.Sort(merged)
 	return slices.Compact(merged)
-}
-
-func mergeToolPruneTarget(existing, incoming ToolPruneTarget) ToolPruneTarget {
-	if existing.EntrySeq == 0 {
-		return incoming
-	}
-	merged := existing
-	if merged.CallID == "" {
-		merged.CallID = incoming.CallID
-	}
-	if merged.Marker == "" {
-		merged.Marker = incoming.Marker
-	}
-	if merged.PrunerVersion == 0 {
-		merged.PrunerVersion = incoming.PrunerVersion
-	}
-	return merged
-}
-
-func projectMessageWithOverlays(msg Message, prune ToolPruneTarget, imageIndexes []int) Message {
-	projected := msg
-	if prune.EntrySeq > 0 {
-		projected = ApplyToolPruneToMessage(projected, prune)
-	}
-	if len(imageIndexes) > 0 {
-		projected = ApplyImageOffloadToMessage(projected, imageIndexes)
-	}
-	return projected
-}
-
-func ApplyToolPruneToMessage(msg Message, target ToolPruneTarget) Message {
-	result, ok := msg.(ToolResult)
-	if !ok {
-		return msg
-	}
-	if target.CallID != "" && string(result.CallID) != target.CallID {
-		return msg
-	}
-	marker := target.Marker
-	if marker == "" {
-		marker = DefaultToolPruneMarker
-	}
-	pruned, changed := PruneTextWithBudget(result.Text, marker, target.HeadChars, target.TailChars)
-	if !changed {
-		return msg
-	}
-	result.Text = pruned
-	return result
 }
 
 func ApplyImageOffloadToMessage(msg Message, indexes []int) Message {
@@ -412,7 +395,7 @@ func ApplyImageOffloadToMessage(msg Message, indexes []int) Message {
 	}
 }
 
-func sortedActiveImageOffloads(bySeq map[int64][]int, surviving map[int64]struct{}) []ImageOffloadTarget {
+func sortedActiveImageOffloads(bySeq map[int64][]int, surviving map[int64]string) []ImageOffloadTarget {
 	if len(bySeq) == 0 {
 		return nil
 	}
@@ -432,30 +415,10 @@ func sortedActiveImageOffloads(bySeq map[int64][]int, surviving map[int64]struct
 	out := make([]ImageOffloadTarget, 0, len(seqs))
 	for _, seq := range seqs {
 		out = append(out, ImageOffloadTarget{
+			MessageID:    surviving[seq],
 			EntrySeq:     seq,
 			ImageIndexes: slices.Clone(bySeq[seq]),
 		})
-	}
-	return out
-}
-
-func sortedActiveToolPrunes(bySeq map[int64]ToolPruneTarget, surviving map[int64]struct{}) []ToolPruneTarget {
-	if len(bySeq) == 0 {
-		return nil
-	}
-	seqs := make([]int64, 0, len(bySeq))
-	for seq := range bySeq {
-		if _, ok := surviving[seq]; ok {
-			seqs = append(seqs, seq)
-		}
-	}
-	if len(seqs) == 0 {
-		return nil
-	}
-	slices.Sort(seqs)
-	out := make([]ToolPruneTarget, 0, len(seqs))
-	for _, seq := range seqs {
-		out = append(out, bySeq[seq])
 	}
 	return out
 }

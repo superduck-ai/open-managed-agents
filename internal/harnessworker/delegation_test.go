@@ -45,5 +45,13 @@ func TestDelegationInputsFromClaim(t *testing.T) {
 		if err != nil || len(inputs) != 1 || inputs[0].DedupID != tc.id || inputs[0].Message.GroupID != "child" || inputs[0].Message.Content.(cloudharness.UserMessage).Text != tc.text {
 			t.Fatalf("inputs=%+v err=%v", inputs, err)
 		}
+		msg := inputs[0].Message.Content.(cloudharness.UserMessage)
+		if tc.task.Kind == "" && (msg.IsHuman() || !msg.IsTurnPrompt() || msg.Source.Kind != "agent-message" || msg.Source.Form != "relay" || msg.Source.SenderSessionID != "session") {
+			t.Fatalf("delegation source=%+v", msg.Source)
+		}
+		if tc.task.Kind == db.HarnessCompactionContinueTask && msg.SourceKind() != cloudharness.MessageSourceCompactionContinuation {
+			t.Fatalf("continuation source=%+v", msg.Source)
+		}
+
 	}
 }

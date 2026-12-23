@@ -569,7 +569,7 @@ func (tx *harnessInterrupt) stopHarnessHistory(ctx context.Context, executor you
 		}
 		if len(inputs) > 0 {
 			messageID := fmt.Sprintf("transition:%s:%d:0", key.UUID, state.Version+1)
-			messages := append(inputs, harness.MessageWithID{ID: messageID, Message: prefix.Message})
+			messages := append(inputs, harness.MessageWithID{ID: messageID, Message: prefix.Message, Facts: harness.EventFacts{Turn: row.TurnNumber, Step: row.StepNumber}})
 			if err := appendHarnessTransition(ctx, executor, key, &historyTurnUUID, state, messages); err != nil {
 				return stoppedHarnessHistory{}, err
 			}
@@ -612,7 +612,7 @@ func saveInterruptedMessages(ctx context.Context, executor yourbatis.Executor, k
 	if err != nil {
 		return err
 	}
-	written, err := mapper.AppendInterruptedTransition(ctx, key, &turnUUID, batch.ids, batch.kinds, batch.data, state.TailSeq, state.LatestMessageAt, row)
+	written, err := mapper.AppendInterruptedTransition(ctx, key, &turnUUID, batch.ids, batch.kinds, batch.data, state.TailSeq, false, state.LatestMessageAt, row)
 	if err != nil || written == int64(len(batch.ids)) {
 		return err
 	}
@@ -741,7 +741,7 @@ func (tx *harnessInterrupt) stopHarnessPendingTools(ctx context.Context, executo
 			interrupted = append(interrupted, tool)
 		}
 	}
-	results, err := harnessHistoryToolResults(batch)
+	results, err := positionedToolResults(ctx, NewHarnessConversationMapper(executor), row.historyKey(ref), batch)
 	return results, interrupted, err
 }
 
@@ -865,6 +865,7 @@ func (tx *harnessInterrupt) settleInterruptedModelTx(ctx context.Context, execut
 	var prefix harness.InterruptedPrefix
 	if request.startID != "" {
 		prefix = matchedInterruptedPrefix(preview, row)
+		prefix.Message.Source = harness.ModelSource(request.model)
 	}
 	history, err := tx.stopHarnessHistory(ctx, executor, ref, row, prefix, current)
 	if err != nil || request.startID == "" {

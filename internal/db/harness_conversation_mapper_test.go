@@ -44,21 +44,21 @@ func TestHarnessConversationHistoryBindings(t *testing.T) {
 
 func TestHarnessConversationAppendBindings(t *testing.T) {
 	key := harnessThreadKey{Scope: harnessConversationScope{OrganizationUUID: "org", WorkspaceUUID: "workspace", SessionUUID: "session"}, UUID: "thread"}
-	bound := buildHarnessConversationMapperAppendEntries(yourbatis.DialectPostgres, key, nil, []string{"entry1"}, []string{"message"}, []string{`{"kind":"user","text":"example"}`}, 2)
+	bound := buildHarnessConversationMapperAppendEntries(yourbatis.DialectPostgres, key, nil, []string{"entry1"}, []string{"user/message"}, []string{`{"role":"user"}`}, 2, false)
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessConversationMapperAppendEntriesStatement, bound: bound,
 		wantID: "HarnessConversationMapper.AppendEntries", wantKind: yourbatis.StatementInsert,
-		wantArgumentNames:          []string{"key.Scope.SessionUUID", "key.UUID", "turnUUID", "baseSeq", "entryIDs", "kinds", "data", "key.Scope.SessionUUID", "key.UUID"},
+		wantArgumentNames:          []string{"key.Scope.SessionUUID", "key.UUID", "turnUUID", "baseSeq", "controls", "entryIDs", "kinds", "data", "key.Scope.SessionUUID", "key.UUID"},
 		wantSensitiveArgumentNames: []string{"data"},
 		wantSQLFragments: []string{
 			"INSERT INTO harness_conversation_history",
-			"(session_uuid, thread_uuid, turn_uuid, entry_id, entry_kind, entry_data, entry_seq)",
+			"(session_uuid, thread_uuid, turn_uuid, entry_id, entry_kind, entry_data, entry_seq, is_replacement)",
 			"$4 + row_number() OVER (ORDER BY incoming.ord)",
-			"CAST($5 AS text[])",
+			"$5 AND incoming.entry_kind IN", "CAST($8 AS text[])",
 			"CAST($6 AS text[])",
 			"CAST($7 AS text[])",
 			"WHERE NOT EXISTS",
-			"prior.session_uuid = $8 AND prior.thread_uuid = $9",
+			"prior.session_uuid = $9 AND prior.thread_uuid = $10",
 			"prior.entry_id = incoming.entry_id",
 		},
 	})
@@ -101,14 +101,14 @@ func TestHarnessRecordedMessageBindings(t *testing.T) {
 		bound:     buildHarnessConversationMapperHasVisibleMessageID(yourbatis.DialectPostgres, key, "message"),
 		wantID:    "HarnessConversationMapper.HasVisibleMessageID", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID", "entryID"},
-		wantSQLFragments:  []string{"FROM harness_conversation_history h", "h.thread_uuid = $2", "h.entry_id = $3", "h.entry_kind = 'message'", "d.entry_kind = 'turn_discarded'"},
+		wantSQLFragments:  []string{"FROM harness_conversation_history h", "h.thread_uuid = $2", "h.entry_id = $3", "h.entry_kind IN ('assistant/message'", "d.entry_kind = 'turn_discarded'"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessConversationMapperFindVisibleMessageByIDStatement,
 		bound:     buildHarnessConversationMapperFindVisibleMessageByID(yourbatis.DialectPostgres, key, "message"),
 		wantID:    "HarnessConversationMapper.FindVisibleMessageByID", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID", "entryID"},
-		wantSQLFragments:  []string{"FROM harness_conversation_history h", "h.thread_uuid = $2", "h.entry_id = $3", "h.entry_kind = 'message'", "d.entry_kind = 'turn_discarded'"},
+		wantSQLFragments:  []string{"FROM harness_conversation_history h", "h.thread_uuid = $2", "h.entry_id = $3", "h.entry_kind IN ('assistant/message'", "d.entry_kind = 'turn_discarded'"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessConversationMapperFindEntryByIDStatement,
@@ -129,21 +129,28 @@ func TestHarnessRecordedMessageBindings(t *testing.T) {
 		bound:     buildHarnessConversationMapperHasInvalidMessageID(yourbatis.DialectPostgres, key, []string{"m1", "m2"}),
 		wantID:    "HarnessConversationMapper.HasInvalidMessageID", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"entryIDs", "key.Scope.SessionUUID", "key.UUID"},
-		wantSQLFragments:  []string{"unnest(CAST($1 AS text[]))", "h.thread_uuid = $3", "h.entry_kind <> 'message'", "d.entry_kind = 'turn_discarded'"},
+		wantSQLFragments:  []string{"unnest(CAST($1 AS text[]))", "h.thread_uuid = $3", "NOT (h.entry_kind IN", "d.entry_kind = 'turn_discarded'"},
+	})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: harnessConversationMapperFindRequestHeaderStatement,
+		bound:     buildHarnessConversationMapperFindRequestHeader(yourbatis.DialectPostgres, key),
+		wantID:    "HarnessConversationMapper.FindRequestHeader", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID"},
+		wantSQLFragments:  []string{"h.entry_kind = 'request/header'", "turn_discarded", "ORDER BY h.entry_seq DESC LIMIT 1"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessConversationMapperFindLatestCheckpointStatement,
 		bound:     buildHarnessConversationMapperFindLatestCheckpoint(yourbatis.DialectPostgres, key),
 		wantID:    "HarnessConversationMapper.FindLatestCheckpoint", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID"},
-		wantSQLFragments:  []string{"entry_kind = 'compaction_checkpoint'", "ORDER BY entry_seq DESC", "LIMIT 1"},
+		wantSQLFragments:  []string{"entry_kind = 'user/message' AND is_replacement", "ORDER BY entry_seq DESC", "LIMIT 1"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: harnessConversationMapperListCheckpointsDescStatement,
 		bound:     buildHarnessConversationMapperListCheckpointsDesc(yourbatis.DialectPostgres, key),
 		wantID:    "HarnessConversationMapper.ListCheckpointsDesc", wantKind: yourbatis.StatementSelect,
 		wantArgumentNames: []string{"key.Scope.SessionUUID", "key.UUID"},
-		wantSQLFragments:  []string{"entry_kind = 'compaction_checkpoint'", "ORDER BY entry_seq DESC"},
+		wantSQLFragments:  []string{"entry_kind = 'user/message' AND is_replacement", "ORDER BY entry_seq DESC"},
 	})
 }
 
@@ -159,10 +166,10 @@ func TestHarnessTransitionBindings(t *testing.T) {
 		wantSQLFragments:           []string{"UPDATE harness_thread_hierarchy", "INSERT INTO harness_thread_context", "ON CONFLICT (session_uuid, thread_uuid)"},
 	})
 	assertMapperBuilderContract(t, mapperBuilderContract{
-		statement: harnessConversationMapperAppendInterruptedTransitionStatement, bound: buildHarnessConversationMapperAppendInterruptedTransition(yourbatis.DialectPostgres, key, new("turn"), []string{"id"}, []string{"message"}, []string{"payload"}, 1, nil, state),
+		statement: harnessConversationMapperAppendInterruptedTransitionStatement, bound: buildHarnessConversationMapperAppendInterruptedTransition(yourbatis.DialectPostgres, key, new("turn"), []string{"id"}, []string{"user/message"}, []string{"payload"}, 1, false, nil, state),
 		wantID: "HarnessConversationMapper.AppendInterruptedTransition", wantKind: yourbatis.StatementSelect,
-		wantArgumentNames:          slices.Concat([]string{"key.Scope.SessionUUID", "key.UUID", "turnUUID", "baseSeq", "entryIDs", "kinds", "data", "key.Scope.SessionUUID", "key.UUID", "baseSeq", "latestMessageAt", "key.Scope.SessionUUID", "key.UUID"}, contextArgs),
+		wantArgumentNames:          slices.Concat([]string{"key.Scope.SessionUUID", "key.UUID", "turnUUID", "baseSeq", "controls", "entryIDs", "kinds", "data", "key.Scope.SessionUUID", "key.UUID", "baseSeq", "latestMessageAt", "key.Scope.SessionUUID", "key.UUID"}, contextArgs),
 		wantSensitiveArgumentNames: []string{"data", "state.Metadata", "state.PendingUserChoices"},
-		wantSQLFragments:           []string{"INSERT INTO harness_conversation_history", "WHERE NOT EXISTS", "UPDATE harness_thread_hierarchy", "tail_seq = $10 + (SELECT COUNT(*) FROM appended)", "INSERT INTO harness_thread_context", "SELECT COUNT(*) AS written FROM appended"},
+		wantSQLFragments:           []string{"INSERT INTO harness_conversation_history", "WHERE NOT EXISTS", "UPDATE harness_thread_hierarchy", "tail_seq = $11 + (SELECT COUNT(*) FROM appended)", "INSERT INTO harness_thread_context", "SELECT COUNT(*) AS written FROM appended"},
 	})
 }

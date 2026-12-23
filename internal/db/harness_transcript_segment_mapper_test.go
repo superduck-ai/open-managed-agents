@@ -167,7 +167,7 @@ func TestHarnessTranscriptSegmentMapperBindings(t *testing.T) {
 			bound:     buildHarnessTranscriptSegmentMapperFindLatestVisibleMessageInRange(dialect, "sess", "thread", 1, 10),
 			wantID:    "HarnessTranscriptSegmentMapper.FindLatestVisibleMessageInRange", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"sessionUUID", "threadUUID", "fromSeq", "toSeq"},
-			wantSQLFragments:  []string{"h.entry_kind = 'message'", "turn_discarded", "ORDER BY h.entry_seq DESC", "LIMIT 1"},
+			wantSQLFragments:  []string{"h.entry_kind IN ('assistant/message'", "turn_discarded", "ORDER BY h.entry_seq DESC", "LIMIT 1"},
 		},
 		{
 			statement: harnessTranscriptSegmentMapperDeletePrunableEntriesStatement,

@@ -76,6 +76,8 @@ type Worker struct {
 	coreTools              *cloudharness.ToolRegistry
 	skillCatalog           *skillCatalogCache
 	compactionConfig       *compactionbasic.Config
+	inheritSummaryEffort   []string
+	pressureFailures       *pressureFailureCache
 	llmCaller              llm.Caller
 	llmRetryPolicy         *llm.RetryPolicy
 	llmRetryInlineMaxDelay *time.Duration
@@ -92,6 +94,7 @@ type Worker struct {
 func New(database *db.DB, queue *Queue, logger *slog.Logger) *Worker {
 	resumesSlots, continuationsSlots, resumeArbiter := newResumesQuota(DefaultMaxConcurrentDeliveries)
 	worker := &Worker{
+		pressureFailures:   newPressureFailureCache(),
 		deliverySlots:      make(chan struct{}, DefaultMaxConcurrentDeliveries),
 		resumesSlots:       resumesSlots,
 		continuationsSlots: continuationsSlots,

@@ -75,14 +75,15 @@ type HarnessConversationMapper interface {
 	FindEntryByID(ctx context.Context, key harnessThreadKey, entryID string) (harnessSequencedEntryRow, bool, error)
 	HasEntryID(ctx context.Context, key harnessThreadKey, entryID string) (bool, error)
 	HasInvalidMessageID(ctx context.Context, key harnessThreadKey, entryIDs []string) (bool, error)
+	FindRequestHeader(ctx context.Context, key harnessThreadKey) (string, bool, error)
 	FindLatestCheckpoint(ctx context.Context, key harnessThreadKey) (harnessSequencedEntryRow, bool, error)
 	ListCheckpointsDesc(ctx context.Context, key harnessThreadKey) ([]harnessSequencedEntryRow, error)
 	FindVisibleMessageByID(ctx context.Context, key harnessThreadKey, entryID string) (string, bool, error)
 	HasVisibleMessageID(ctx context.Context, key harnessThreadKey, entryID string) (bool, error)
 	ListTurnMessages(ctx context.Context, key harnessThreadKey, turnUUID string) ([]string, error)
 	SaveTransition(ctx context.Context, key harnessThreadKey, watermark harnessWatermarkUpdateParams, state harnessStateRow) error
-	AppendInterruptedTransition(ctx context.Context, key harnessThreadKey, turnUUID *string, entryIDs, kinds, data []string, baseSeq int64, latestMessageAt *time.Time, state harnessStateRow) (int64, error)
-	AppendEntries(ctx context.Context, key harnessThreadKey, turnUUID *string, entryIDs, kinds, data []string, baseSeq int64) (int64, error)
+	AppendInterruptedTransition(ctx context.Context, key harnessThreadKey, turnUUID *string, entryIDs, kinds, data []string, baseSeq int64, controls bool, latestMessageAt *time.Time, state harnessStateRow) (int64, error)
+	AppendEntries(ctx context.Context, key harnessThreadKey, turnUUID *string, entryIDs, kinds, data []string, baseSeq int64, controls bool) (int64, error)
 	UpdateWatermarks(ctx context.Context, key harnessThreadKey, params harnessWatermarkUpdateParams) error
 	FindLatestVisibleMessageAt(ctx context.Context, key harnessThreadKey) (harnessMessageTimeRow, bool, error)
 	AllowSessionHistoryDelete(ctx context.Context) error

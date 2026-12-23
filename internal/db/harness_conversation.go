@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence"
 	"slices"
 
 	"github.com/google/uuid"
@@ -130,12 +131,12 @@ func encodeHarnessMessages(messages []harness.MessageWithID) (harnessMessageBatc
 			continue
 		}
 		seen[message.ID] = true
-		data, err := encodeHarnessMessage(message.Message)
+		data, err := persistence.EncodeModelMessage(message.Message, message.Facts)
 		if err != nil {
 			return harnessMessageBatch{}, err
 		}
 		batch.ids = append(batch.ids, message.ID)
-		batch.kinds = append(batch.kinds, string(harness.EntryKindMessage))
+		batch.kinds = append(batch.kinds, string(persistence.MessageKind(message.Message)))
 		batch.data = append(batch.data, data)
 	}
 	return batch, nil
@@ -149,7 +150,7 @@ func appendHarnessMessages(ctx context.Context, mapper HarnessConversationMapper
 	nextSeq := baseSeq
 	for start := 0; start < len(batch.ids); start += harnessEntryBatchSize {
 		end := min(start+harnessEntryBatchSize, len(batch.ids))
-		written, err := mapper.AppendEntries(ctx, key, turnUUID, batch.ids[start:end], batch.kinds[start:end], batch.data[start:end], nextSeq)
+		written, err := mapper.AppendEntries(ctx, key, turnUUID, batch.ids[start:end], batch.kinds[start:end], batch.data[start:end], nextSeq, false)
 		if err != nil {
 			return baseSeq, err
 		}
@@ -187,7 +188,7 @@ func appendHarnessEntries(ctx context.Context, mapper HarnessConversationMapper,
 			if entry.ID == "" {
 				return baseSeq, errors.New("harness conversation entry ID is required")
 			}
-			if !harness.ValidEntryKind(entry.Kind) {
+			if !harness.ValidEntryKind(entry.Kind) || entry.Kind == harness.EntryKindMessage {
 				return baseSeq, fmt.Errorf("%w: invalid kind %q", harness.ErrInvalidEntryPayload, entry.Kind)
 			}
 			if !seen[entry.ID] {
@@ -197,7 +198,7 @@ func appendHarnessEntries(ctx context.Context, mapper HarnessConversationMapper,
 				seen[entry.ID] = true
 			}
 		}
-		written, err := mapper.AppendEntries(ctx, key, turnUUID, ids, kinds, payloads, baseSeq)
+		written, err := mapper.AppendEntries(ctx, key, turnUUID, ids, kinds, payloads, baseSeq, true)
 		if err != nil {
 			return baseSeq, err
 		}
@@ -263,17 +264,15 @@ func (s *HarnessConversationStore) RecordToolPrunes(ctx context.Context, threadI
 		if len(valid) == 0 {
 			return nil
 		}
-		data, err := encodeHarnessEntryPayload(harness.EntryKindToolPrune, harness.SequencedEntry{
-			ToolPrune: &harness.ToolPrunePayload{Targets: valid},
-		})
+		events, err := toolPruneEntries(ctx, mapper, key, valid)
 		if err != nil {
 			return err
 		}
-		nextSeq, err := appendHarnessEntries(ctx, mapper, key, s.turnUUID(), state.TailSeq, []harnessAppendEntry{{
-			ID:   "tool_prune:" + uuid.NewString(),
-			Kind: harness.EntryKindToolPrune,
-			Data: data,
-		}})
+		events, err = pendingPrunes(ctx, mapper, key, events)
+		if err != nil || len(events) == 0 {
+			return err
+		}
+		nextSeq, err := appendHistoryEvents(ctx, mapper, key, s.turnUUID(), state.TailSeq, events)
 		if err != nil || nextSeq == state.TailSeq {
 			return err
 		}
@@ -294,6 +293,7 @@ func filterValidImageOffloadTargets(targets []harness.ImageOffloadTarget, cut, t
 			continue
 		}
 		out = append(out, harness.ImageOffloadTarget{
+			MessageID:    target.MessageID,
 			EntrySeq:     target.EntrySeq,
 			ImageIndexes: slices.Clone(target.ImageIndexes),
 		})
@@ -309,12 +309,6 @@ func filterValidToolPruneTargets(targets []harness.ToolPruneTarget, cut, tailSeq
 		}
 		if target.EntrySeq <= cut || target.EntrySeq > tailSeq {
 			continue
-		}
-		if target.Marker == "" {
-			target.Marker = harness.DefaultToolPruneMarker
-		}
-		if target.PrunerVersion == 0 {
-			target.PrunerVersion = harness.CurrentToolPruneVersion
 		}
 		out = append(out, target)
 	}
@@ -342,7 +336,7 @@ func (s *HarnessConversationStore) SaveCompactionSummary(ctx context.Context, th
 		if err != nil {
 			return err
 		}
-		_, err = appendCompactionCheckpointTx(ctx, executor, key, s.turnUUID(), &state, "", summary, upToOrder, nil, false)
+		_, err = appendCompactionCheckpointTx(ctx, executor, key, s.turnUUID(), &state, "", summary, upToOrder, nil, HarnessSummaryFacts{}, false)
 		return err
 	})
 }

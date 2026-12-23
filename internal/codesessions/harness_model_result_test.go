@@ -190,7 +190,7 @@ func TestHarnessModelStreamPersistsReasoningPrivatelyWithoutPublicLeak(t *testin
 		StartID:       "sevt_start",
 		CodeSessionID: "cse_test",
 		ThreadID:      "sthr_primary",
-		Model:         "claude-sonnet-4-6",
+		Model:         "default/anthropic/claude-sonnet-4-6",
 		harnessLease:  &db.HarnessTurnLease{Ref: db.HarnessTurnRef{UUID: "turn"}, Epoch: 1},
 	}
 	wantReasoning := []harness.ReasoningBlock{
@@ -208,6 +208,9 @@ func TestHarnessModelStreamPersistsReasoningPrivatelyWithoutPublicLeak(t *testin
 	}
 	if captured == nil || !reflect.DeepEqual(captured.Message.ReasoningBlocks(), wantReasoning) || captured.Message.TextContent("\n") != "final answer" {
 		t.Fatalf("captured completion = %#v, want reasoning %#v", captured, wantReasoning)
+	}
+	if src := captured.Message.Source; src == nil || src.Kind != "model" || src.Provider != "default" || src.Model != request.Model {
+		t.Fatalf("model source = %+v", src)
 	}
 	for _, raw := range capturedEvents {
 		text := string(raw)

@@ -239,15 +239,6 @@
         ORDER BY id DESC LIMIT 1
     </select>
 
-    <select id="FindLatestSessionRunning" result="optional" resultType="sessionEventRow">
-        SELECT <include refid="columns"/>
-        FROM session_events
-        WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
-          AND event_type = 'session.status_running'
-          AND deleted_at IS NULL
-        ORDER BY id DESC LIMIT 1
-    </select>
-
     <select id="FindLatestStatus" result="optional" resultType="sessionEventRow">
         SELECT <include refid="columns"/>
         FROM session_events

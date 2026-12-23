@@ -122,6 +122,7 @@ func (m *memoryOffloadStateStore) GetImageOffloads(_ context.Context, threadID c
 	out := make([]cloudharness.ImageOffloadTarget, len(items))
 	for i, item := range items {
 		out[i] = cloudharness.ImageOffloadTarget{
+			MessageID:    item.MessageID,
 			EntrySeq:     item.EntrySeq,
 			ImageIndexes: slices.Clone(item.ImageIndexes),
 		}
@@ -135,11 +136,14 @@ func (m *memoryOffloadStateStore) RecordImageOffloads(_ context.Context, threadI
 	if m.offload == nil {
 		m.offload = make(map[cloudharness.ThreadID][]cloudharness.ImageOffloadTarget)
 	}
+	ids := make(map[int64]string)
 	bySeq := make(map[int64][]int)
 	for _, existing := range m.offload[threadID] {
+		ids[existing.EntrySeq] = existing.MessageID
 		bySeq[existing.EntrySeq] = append(bySeq[existing.EntrySeq], existing.ImageIndexes...)
 	}
 	for _, added := range targets {
+		ids[added.EntrySeq] = added.MessageID
 		bySeq[added.EntrySeq] = append(bySeq[added.EntrySeq], added.ImageIndexes...)
 	}
 	seqs := make([]int64, 0, len(bySeq))
@@ -152,6 +156,7 @@ func (m *memoryOffloadStateStore) RecordImageOffloads(_ context.Context, threadI
 		idxs := bySeq[seq]
 		slices.Sort(idxs)
 		merged = append(merged, cloudharness.ImageOffloadTarget{
+			MessageID:    ids[seq],
 			EntrySeq:     seq,
 			ImageIndexes: slices.Compact(idxs),
 		})
@@ -244,12 +249,10 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 	}
 
 	history := []cloudharness.Message{
-		cloudharness.UserMessage{
-			Blocks: []cloudharness.UserContentBlock{
-				{Type: "text", Text: "old"},
-				{Type: "image", MediaType: "image/png", AttachmentSHA256: imgOld.Ref.SHA256, SizeBytes: imgOld.Ref.Bytes, Width: imgOld.Ref.Width, Height: imgOld.Ref.Height},
-			},
-		}, cloudharness.NewAssistantMessage([]cloudharness.
+		cloudharness.NewUserMessage("", []cloudharness.UserContentBlock{
+			{Type: "text", Text: "old"},
+			{Type: "image", MediaType: "image/png", AttachmentSHA256: imgOld.Ref.SHA256, SizeBytes: imgOld.Ref.Bytes, Width: imgOld.Ref.Width, Height: imgOld.Ref.Height},
+		}), cloudharness.NewAssistantMessage([]cloudharness.
 			AssistantBlock{cloudharness.ToolCallAssistantBlock(cloudharness.ToolCall{ID: "call_1", Name: "Read", Arguments: `{}`})}),
 
 		cloudharness.ToolResult{
@@ -265,6 +268,7 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 			Media:  []cloudharness.ToolMedia{{MediaType: "image/png", AttachmentSHA256: imgNew.Ref.SHA256, SizeBytes: imgNew.Ref.Bytes, Width: imgNew.Ref.Width, Height: imgNew.Ref.Height}},
 		},
 	}
+	loadedIDs := []string{"user", "assistant1", "tool1", "assistant2", "tool2"}
 	loadedSeqs := []int64{10, 11, 12, 13, 14}
 	offloadStore := &memoryOffloadStateStore{}
 
@@ -276,6 +280,7 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 		claim:        claim,
 		model:        cfg,
 		offloadStore: offloadStore,
+		loadedIDs:    loadedIDs,
 		loadedSeqs:   loadedSeqs,
 	})
 	if err != nil {
@@ -323,15 +328,17 @@ func TestDefaultWorkerLazyS3HydrationCacheQuantumAndSeqPersistence(t *testing.T)
 	}
 
 	persisted, err := offloadStore.GetImageOffloads(t.Context(), "t-s3")
-	if err != nil || len(persisted) != 2 || persisted[0].EntrySeq != 10 || persisted[1].EntrySeq != 12 {
+	if err != nil || len(persisted) != 2 || persisted[0].EntrySeq != 10 || persisted[1].EntrySeq != 12 || persisted[0].MessageID != "user" || persisted[1].MessageID != "tool1" {
 		t.Fatalf("persisted offloads = %+v, err=%v, want seqs [10, 12]", persisted, err)
 	}
 
-	shiftedHistory := append([]cloudharness.Message{cloudharness.UserMessage{Text: "shifted prefix"}}, history...)
+	shiftedHistory := append([]cloudharness.Message{cloudharness.NewUserMessage("shifted prefix", nil)}, history...)
+	shiftedIDs := append([]string{"prefix"}, loadedIDs...)
 	shiftedSeqs := append([]int64{9}, loadedSeqs...)
 	entries := make([]cloudharness.SequencedEntry, 0, len(shiftedHistory)+1)
 	for i, msg := range shiftedHistory {
 		entries = append(entries, cloudharness.SequencedEntry{
+			ID:      shiftedIDs[i],
 			Seq:     shiftedSeqs[i],
 			Kind:    cloudharness.EntryKindMessage,
 			Message: msg,

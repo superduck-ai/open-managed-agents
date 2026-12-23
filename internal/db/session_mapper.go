@@ -53,37 +53,60 @@ func (ids sessionVaultIDs) Value() (driver.Value, error) {
 	return json.Marshal([]string(ids))
 }
 
+type sessionStatusActivityParams struct {
+	WorkspaceUUID       string
+	SessionExternalID   string
+	Status              string
+	Activity            SessionActivityState
+	RuntimeRunningSince *time.Time
+}
+
+type sessionIdleSettleParams struct {
+	WorkspaceUUID       string
+	SessionExternalID   string
+	ThreadExternalID    string
+	Usage               []byte
+	SessionActivity     SessionActivityState
+	ThreadActivity      ThreadActivityState
+	RuntimeRunningSince *time.Time
+}
+
 type sessionRow struct {
-	Activity              sessionActivityProjection `db:"activity"`
-	UUID                  string                    `db:"uuid"`
-	ExternalID            string                    `db:"external_id"`
-	OrganizationUUID      string                    `db:"organization_uuid"`
-	WorkspaceUUID         string                    `db:"workspace_uuid"`
-	CreatedByAPIKeyUUID   *string                   `db:"created_by_api_key_uuid"`
-	EnvironmentUUID       string                    `db:"environment_uuid"`
-	EnvironmentExternalID string                    `db:"environment_external_id"`
-	AgentUUID             string                    `db:"agent_uuid"`
-	AgentExternalID       string                    `db:"agent_external_id"`
-	AgentVersion          int                       `db:"agent_version"`
-	AgentSnapshot         []byte                    `db:"agent_snapshot"`
-	DeploymentUUID        *string                   `db:"deployment_uuid"`
-	DeploymentID          *string                   `db:"deployment_external_id"`
-	Title                 *string                   `db:"title"`
-	Metadata              []byte                    `db:"metadata"`
-	RuntimeUserUUID       *string                   `db:"runtime_user_uuid"`
-	ExecutionRuntime      string                    `db:"execution_runtime"`
-	VaultIDs              sessionVaultIDs           `db:"vault_ids"`
-	Status                string                    `db:"status"`
-	Budget                []byte                    `db:"budget"`
-	BudgetReachedAt       *time.Time                `db:"budget_reached_at"`
-	BudgetRemovedAt       *time.Time                `db:"budget_removed_at"`
-	Usage                 []byte                    `db:"usage"`
-	Stats                 []byte                    `db:"stats"`
-	OutcomeEvaluations    []byte                    `db:"outcome_evaluations"`
-	CreatedAt             time.Time                 `db:"created_at"`
-	UpdatedAt             time.Time                 `db:"updated_at"`
-	ArchivedAt            *time.Time                `db:"archived_at"`
-	DeletedAt             *time.Time                `db:"deleted_at"`
+	ActivityActiveThreads int             `db:"activity_active_threads"`
+	ActivityUnionMicros   int64           `db:"activity_union_micros"`
+	ActivitySumMicros     int64           `db:"activity_sum_micros"`
+	ActivityLastAt        *time.Time      `db:"activity_last_at"`
+	RuntimeRunningSince   *time.Time      `db:"runtime_running_since"`
+	ActivityAsOf          *time.Time      `db:"activity_as_of"`
+	UUID                  string          `db:"uuid"`
+	ExternalID            string          `db:"external_id"`
+	OrganizationUUID      string          `db:"organization_uuid"`
+	WorkspaceUUID         string          `db:"workspace_uuid"`
+	CreatedByAPIKeyUUID   *string         `db:"created_by_api_key_uuid"`
+	EnvironmentUUID       string          `db:"environment_uuid"`
+	EnvironmentExternalID string          `db:"environment_external_id"`
+	AgentUUID             string          `db:"agent_uuid"`
+	AgentExternalID       string          `db:"agent_external_id"`
+	AgentVersion          int             `db:"agent_version"`
+	AgentSnapshot         []byte          `db:"agent_snapshot"`
+	DeploymentUUID        *string         `db:"deployment_uuid"`
+	DeploymentID          *string         `db:"deployment_external_id"`
+	Title                 *string         `db:"title"`
+	Metadata              []byte          `db:"metadata"`
+	RuntimeUserUUID       *string         `db:"runtime_user_uuid"`
+	ExecutionRuntime      string          `db:"execution_runtime"`
+	VaultIDs              sessionVaultIDs `db:"vault_ids"`
+	Status                string          `db:"status"`
+	Budget                []byte          `db:"budget"`
+	BudgetReachedAt       *time.Time      `db:"budget_reached_at"`
+	BudgetRemovedAt       *time.Time      `db:"budget_removed_at"`
+	Usage                 []byte          `db:"usage"`
+	Stats                 []byte          `db:"stats"`
+	OutcomeEvaluations    []byte          `db:"outcome_evaluations"`
+	CreatedAt             time.Time       `db:"created_at"`
+	UpdatedAt             time.Time       `db:"updated_at"`
+	ArchivedAt            *time.Time      `db:"archived_at"`
+	DeletedAt             *time.Time      `db:"deleted_at"`
 }
 
 type sessionWriteParams struct {
@@ -174,9 +197,12 @@ type SessionMapper interface {
 	SetOutcomeEvaluations(ctx context.Context, workspaceUUID, sessionExternalID string, evaluations []byte) (sessionRow, error)
 	SetUsage(ctx context.Context, workspaceUUID, sessionExternalID string, usage []byte) (int64, error)
 	ReplaceUsage(ctx context.Context, workspaceUUID, sessionExternalID string, usage []byte) (sessionUsageRow, error)
+	ReplaceUsageAndRuntime(ctx context.Context, workspaceUUID, sessionExternalID string, usage []byte, runtimeRunningSince *time.Time) (sessionUsageRow, error)
 	SetBudgetReached(ctx context.Context, workspaceUUID, sessionExternalID string, reachedAt time.Time) (int64, error)
 	SetStatus(ctx context.Context, workspaceUUID, sessionExternalID, status string) (int64, error)
-	AddActiveMilliseconds(ctx context.Context, workspaceUUID, sessionExternalID string, durationMillis int64) (sessionUsageRow, error)
+	SetActivity(ctx context.Context, workspaceUUID, sessionExternalID string, activity SessionActivityState) (int64, error)
+	SetStatusAndActivity(ctx context.Context, params sessionStatusActivityParams) (int64, error)
+	SetRuntimeState(ctx context.Context, workspaceUUID, sessionExternalID string, usage []byte, runtimeRunningSince *time.Time) (sessionUsageRow, error)
 	Archive(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionRow, error)
 	SoftDelete(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionRow, error)
 	ListPage(ctx context.Context, params sessionPageMapperParams) ([]sessionRow, error)

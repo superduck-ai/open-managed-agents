@@ -202,7 +202,7 @@ func ExtractUserMessageGestures(inputs []harness.StepInput) []string {
 		if !ok {
 			continue
 		}
-		if user.Source != nil && user.Source.Kind != "" && user.Source.Kind != "user" {
+		if !user.IsTurnPrompt() {
 			continue
 		}
 		if user.Text != "" {

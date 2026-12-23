@@ -169,6 +169,7 @@ func readModelStream(
 	idleTimeout time.Duration,
 ) (harness.ModelCompleted, error) {
 	var assembler assistantBlockAssembler
+	var streamLog deltaLog
 	var finish *fantasysdk.StreamPart
 	for part := range stream {
 		if watchdog != nil {
@@ -180,6 +181,7 @@ func readModelStream(
 			}
 			return harness.ModelCompleted{}, err
 		}
+		streamLog.observe(part, &assembler)
 	}
 	if watchdog != nil && watchdog.timedOut.Load() && parentCtx.Err() == nil {
 		return harness.ModelCompleted{}, idleTimeoutError(idleTimeout)
@@ -195,6 +197,7 @@ func readModelStream(
 	}
 	finishReason := mapFinishReason(finish.FinishReason)
 	return harness.ModelCompleted{
+		Stream:       streamLog.records,
 		Message:      harness.NewAssistantMessage(assembler.blocks(finishReason)),
 		FinishReason: finishReason,
 		Usage:        fantasyUsage(finish.Usage),
@@ -295,5 +298,64 @@ func mapFinishReason(reason fantasysdk.FinishReason) harness.FinishReason {
 		return harness.FinishReasonMaxTokens
 	default:
 		return ""
+	}
+}
+
+type deltaLog struct {
+	records []harness.StreamRecord
+	lastMS  int64
+}
+
+func (l *deltaLog) observe(part fantasysdk.StreamPart, a *assistantBlockAssembler) {
+	var c harness.StreamRecord
+	delta := part.Delta
+	switch part.Type {
+	case fantasysdk.StreamPartTypeTextDelta:
+		c.Type = "text-chunks"
+	case fantasysdk.StreamPartTypeReasoningStart, fantasysdk.StreamPartTypeReasoningDelta:
+		c.Type = "reasoning-chunks"
+	case fantasysdk.StreamPartTypeToolInputDelta, fantasysdk.StreamPartTypeToolCall:
+		c.Type = "tool-call-chunks"
+		c.ID = harness.ToolCallID(part.ID)
+		block := a.tools.byID[c.ID]
+		c.Name = block.call.Name
+		if part.Type == fantasysdk.StreamPartTypeToolCall {
+			if block.arguments.Len() != 0 {
+				return
+			}
+			delta = block.call.Arguments
+		}
+	default:
+		return
+	}
+	if delta == "" && part.Type != fantasysdk.StreamPartTypeReasoningStart {
+		return
+	}
+	for i := len(a.entries) - 1; i >= 0; i-- {
+		b := a.entries[i]
+		if (c.Type == "text-chunks" && b.text != nil && b.text.id == part.ID) || (c.Type == "reasoning-chunks" && b.reasoning != nil && b.reasoning == a.reasoning.active[part.ID]) || (c.Type == "tool-call-chunks" && b.tool != nil && b.tool.call.ID == c.ID) {
+			c.Index = i
+			l.appendDelta(c, delta, time.Now().UnixMilli())
+			return
+		}
+	}
+}
+
+func (l *deltaLog) appendDelta(c harness.StreamRecord, delta string, now int64) {
+	gap := now - l.lastMS
+	l.lastMS = now
+	n := len(l.records)
+	if n == 0 || l.records[n-1].Type != c.Type || l.records[n-1].Index != c.Index || l.records[n-1].ID != c.ID {
+		c.Time = now
+		c.DT = []int64{}
+		l.records = append(l.records, c)
+	} else {
+		l.records[n-1].DT = append(l.records[n-1].DT, gap)
+	}
+	last := &l.records[len(l.records)-1]
+	if c.ID != "" {
+		last.Args = append(last.Args, delta)
+	} else {
+		last.Texts = append(last.Texts, delta)
 	}
 }

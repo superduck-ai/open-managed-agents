@@ -35,14 +35,6 @@ func EncodeHarnessConversationMessage(message harness.Message) (string, error) {
 	return encodeHarnessMessage(message)
 }
 
-func DecodeHarnessConversationMessage(raw string) (harness.Message, error) {
-	return decodeHarnessMessageBytes([]byte(raw))
-}
-
-func DecodeHarnessConversationMessageBytes(raw []byte) (harness.Message, error) {
-	return decodeHarnessMessageBytes(raw)
-}
-
 func encodeHarnessMessage(message harness.Message) (string, error) {
 	return persistence.JSONMessageCodec{}.EncodeMessage(message)
 }
@@ -61,12 +53,15 @@ func encodeHarnessEntryPayload(kind harness.EntryKind, entry harness.SequencedEn
 }
 
 func decodeHarnessEntryRow(row harnessSequencedEntryRow) (harness.SequencedEntry, error) {
-	entry, err := persistence.DecodeEntryPayload(persistence.JSONMessageCodec{}, harness.EntryKind(row.EntryKind), []byte(row.EntryData))
+	if row.EntryID == "" {
+		return harness.SequencedEntry{}, harness.ErrInvalidEntryPayload
+	}
+	entry, err := persistence.DecodeRecord(persistence.JSONMessageCodec{}, harness.EntryKind(row.EntryKind), []byte(row.EntryData))
 	if err != nil {
 		return harness.SequencedEntry{}, err
 	}
-	entry.Seq = row.EntrySeq
 	entry.ID = row.EntryID
+	entry.Seq = row.EntrySeq
 	if row.TurnUUID != nil {
 		entry.TurnUUID = *row.TurnUUID
 	}

@@ -52,14 +52,14 @@ func TestShouldConfirmHarnessModelInput(t *testing.T) {
 
 func TestFilterValidToolPruneTargetsVersionGuard(t *testing.T) {
 	valid, err := filterValidToolPruneTargets([]harness.ToolPruneTarget{
-		{EntrySeq: 3, CallID: "c1", HeadChars: 10, TailChars: 5},
+		{EntrySeq: 3, MessageID: "result", Marker: harness.DefaultToolPruneMarker, CallID: "c1", HeadChars: 10, TailChars: 5, PrunerVersion: harness.CurrentToolPruneVersion},
 	}, 1, 5)
 	if err != nil || len(valid) != 1 || valid[0].PrunerVersion != harness.CurrentToolPruneVersion || valid[0].Marker != harness.DefaultToolPruneMarker {
 		t.Fatalf("filterValidToolPruneTargets = (%+v, %v)", valid, err)
 	}
-	for _, version := range []int{-1, harness.CurrentToolPruneVersion + 1} {
+	for _, version := range []int{-1, 0, harness.CurrentToolPruneVersion + 1} {
 		if _, err := filterValidToolPruneTargets([]harness.ToolPruneTarget{
-			{EntrySeq: 3, CallID: "c1", HeadChars: 10, TailChars: 5, PrunerVersion: version},
+			{EntrySeq: 3, MessageID: "result", Marker: harness.DefaultToolPruneMarker, CallID: "c1", HeadChars: 10, TailChars: 5, PrunerVersion: version},
 		}, 1, 5); !errors.Is(err, ErrInvalidState) {
 			t.Fatalf("PrunerVersion %d err = %v, want ErrInvalidState", version, err)
 		}

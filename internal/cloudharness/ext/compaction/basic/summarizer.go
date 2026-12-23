@@ -20,6 +20,7 @@ const CompactionInstruction = "You are performing a CONTEXT CHECKPOINT COMPACTIO
 	"- If the conversation contains an earlier " + compaction.SummaryOpenTag + " block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.\n"
 
 var (
+	ErrTruncatedSummary   = errors.New("summarization truncated at the token limit")
 	ErrEmptySummary       = errors.New("summarization produced no text summary content")
 	ErrSummaryNotSmaller  = errors.New("summary is not smaller than the shadowed content")
 	ErrNoSummaryModel     = errors.New("no provider/model available for summarization")
@@ -36,6 +37,7 @@ type SummarizationInput struct {
 }
 
 type SummaryResult struct {
+	RawOutput []harness.AssistantBlock
 	Summary   string
 	Provider  string
 	Model     string
@@ -63,7 +65,10 @@ func ValidateSummaryText(summary string) error {
 func BuildSummarizationMessages(messages []harness.Message) []harness.Message {
 	out := make([]harness.Message, 0, len(messages)+1)
 	out = append(out, messages...)
-	out = append(out, harness.UserMessage{Text: CompactionInstruction})
+	out = append(out, harness.UserMessage{
+		Text:   CompactionInstruction,
+		Source: &harness.UserMessageSource{Kind: harness.MessageSourceCompactionInstruction},
+	})
 	return out
 }
 
@@ -86,12 +91,16 @@ func NewModelSummarizer(model harness.Model) Summarizer {
 		if err != nil {
 			return SummaryResult{}, err
 		}
+		if completed.FinishReason == harness.FinishReasonMaxTokens {
+			return SummaryResult{}, ErrTruncatedSummary
+		}
 		summaryText := completed.Message.TextContent("\n")
 		if err := ValidateSummaryText(summaryText); err != nil {
 			return SummaryResult{}, err
 		}
 		return SummaryResult{
 			Summary:   summaryText,
+			RawOutput: completed.Message.ContentBlocks(),
 			Provider:  input.Provider,
 			Model:     input.Model,
 			MaxTokens: input.MaxTokens,

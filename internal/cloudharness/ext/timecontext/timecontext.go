@@ -101,12 +101,7 @@ func FormatOMAMessage(message harness.UserMessage) harness.UserMessage {
 	}
 	copiedSource := *source
 	if len(source.Sections) > 0 {
-		sections := slices.Clone(source.Sections)
-		for i, section := range sections {
-			section.Text = WrapReminder(section.Text)
-			sections[i] = section
-		}
-		copiedSource.Sections = sections
+		copiedSource.Sections = slices.Clone(source.Sections)
 	}
 	out.Source = &copiedSource
 	return out

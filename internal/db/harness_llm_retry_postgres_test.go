@@ -74,7 +74,7 @@ func TestHarnessLLMRetryPersistenceAndResetPostgres(t *testing.T) {
 	spec := HarnessTool{CallID: "toolu_step1", Name: "Read", Arguments: json.RawMessage(`{"file_path":"/tmp/a"}`)}
 	call := spec.conversationCall()
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(call)}),
 

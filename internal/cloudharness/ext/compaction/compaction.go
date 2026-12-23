@@ -89,6 +89,7 @@ type HistoryPruner interface {
 type SummaryErrorRecoverer func(ctx context.Context, threadID harness.ThreadID, history []harness.Message, start, end int, err error) ([]harness.Message, bool)
 
 type CompactionResult struct {
+	RawOutput       []harness.AssistantBlock
 	CompactionID    string
 	SourceCommandID string
 	Start           int

@@ -43,6 +43,8 @@ type Session struct {
 	BudgetRemovedAt       *time.Time
 	Usage                 json.RawMessage
 	Stats                 json.RawMessage
+	Activity              SessionActivityState
+	RuntimeRunningSince   *time.Time
 	OutcomeEvaluations    json.RawMessage
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
@@ -65,6 +67,7 @@ type SessionThread struct {
 	UsageInitialized       bool
 	Usage                  json.RawMessage
 	Stats                  json.RawMessage
+	Activity               ThreadActivityState
 	CreatedAt              time.Time
 	UpdatedAt              time.Time
 	ArchivedAt             *time.Time
@@ -419,11 +422,34 @@ func (d *DB) SetSessionStatus(ctx context.Context, workspaceUUID string, externa
 		if err != nil {
 			return err
 		}
-		if _, err := mapper.SetStatus(ctx, workspaceUUID, externalID, status); err != nil {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		nextActivity := session.Activity
+		nextRuntime := cloneTimePtr(session.RuntimeRunningSince)
+		if status == "running" && session.Status != "running" && nextRuntime == nil {
+			nextRuntime = copyTimePtr(now)
+		} else if status != "running" {
+			nextRuntime = nil
+		}
+		if status == "terminated" && session.Status != "terminated" {
+			nextActivity, _ = nextActivity.CloseAll(now)
+			if err := NewSessionThreadMapper(executor).CloseRunningBySession(ctx, workspaceUUID, session.UUID, now); err != nil {
+				return err
+			}
+		}
+		params := sessionStatusActivityParams{
+			WorkspaceUUID:       workspaceUUID,
+			SessionExternalID:   externalID,
+			Status:              status,
+			Activity:            nextActivity,
+			RuntimeRunningSince: nextRuntime,
+		}
+		if _, err := mapper.SetStatusAndActivity(ctx, params); err != nil {
 			return err
 		}
 		removal.Session = session
 		removal.Session.Status = status
+		removal.Session.Activity = nextActivity
+		removal.Session.RuntimeRunningSince = nextRuntime
 		if status == "terminated" && session.Status != "terminated" {
 			return d.retireSessionWorkersTx(ctx, executor, &removal)
 		}
@@ -436,15 +462,37 @@ func (d *DB) SetSessionStatus(ctx context.Context, workspaceUUID string, externa
 }
 
 func (d *DB) SetSessionThreadStatus(ctx context.Context, workspaceUUID string, sessionExternalID, threadExternalID, status string) error {
-	mapper := NewSessionThreadMapper(d.mapperDB)
-	rowsAffected, err := mapper.SetStatus(ctx, workspaceUUID, sessionExternalID, threadExternalID, status)
-	if err != nil {
-		return err
-	}
-	if rowsAffected == 0 {
-		return ErrNotFound
-	}
-	return nil
+	return d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		sessionMapper := NewSessionMapper(executor)
+		session, err := lockSessionForEvents(ctx, sessionMapper, workspaceUUID, sessionExternalID)
+		if err != nil {
+			return err
+		}
+		threadMapper := NewSessionThreadMapper(executor)
+		thread, err := threadMapper.FindEventThread(ctx, workspaceUUID, session.UUID, threadExternalID)
+		if err != nil {
+			return mapNoRows(err)
+		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		nextSessionActivity, nextThreadActivity, _ := session.Activity.ApplyThreadTransition(thread.activityState(), thread.Status, status, now)
+		rowsAffected, err := threadMapper.SetStatusAndActivity(ctx, threadStatusActivityParams{
+			WorkspaceUUID:     workspaceUUID,
+			SessionExternalID: sessionExternalID,
+			ThreadExternalID:  threadExternalID,
+			Status:            status,
+			Activity:          nextThreadActivity,
+		})
+		if err != nil {
+			return err
+		}
+		if rowsAffected == 0 {
+			return ErrNotFound
+		}
+		if _, err := sessionMapper.SetActivity(ctx, workspaceUUID, sessionExternalID, nextSessionActivity); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (d *DB) CreateSessionThreadIfAbsent(ctx context.Context, thread SessionThread) (SessionThread, error) {

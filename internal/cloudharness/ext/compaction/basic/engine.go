@@ -62,7 +62,10 @@ type CompactionEvent struct {
 	TokensBefore  int64
 }
 
+type PressureCooldown func(context.Context, CompactRequest) (blocked bool, onFailure func())
+
 type Options struct {
+	PressureCooldown     PressureCooldown
 	Name                 string
 	Priority             int
 	PreStepPriority      int
@@ -83,6 +86,7 @@ type overflowRetryStateKey struct {
 }
 
 type Engine struct {
+	pressureCooldown     PressureCooldown
 	name                 string
 	priority             int
 	preStepPriority      int
@@ -128,6 +132,7 @@ func NewEngine(opts Options) (*Engine, error) {
 		isOverflow = DefaultIsContextOverflow
 	}
 	return &Engine{
+		pressureCooldown:     opts.PressureCooldown,
 		name:                 name,
 		priority:             priority,
 		preStepPriority:      preStepPriority,
@@ -461,8 +466,15 @@ func (e *Engine) compactPressure(ctx context.Context, req CompactRequest) (*comp
 		}
 		attemptReq := req
 		attemptReq.History = history
+		blocked, remember := e.checkPressureCooldown(ctx, attemptReq, rng)
+		if blocked {
+			return finish(nil)
+		}
 		res, compactErr := e.CompactRegion(ctx, attemptReq, rng.Start, rng.End)
 		if compactErr != nil {
+			if remember != nil && ctx.Err() == nil && !errors.Is(compactErr, ErrCompactionInactive) {
+				remember()
+			}
 			return finish(compactErr)
 		}
 		if originalEnd < 0 {
@@ -684,4 +696,12 @@ func (e *Engine) measureHistory(ctx context.Context, req CompactRequest, history
 		})
 	}
 	return e.meter.MeasureHistory(req.Prompt, history), nil
+}
+
+func (e *Engine) checkPressureCooldown(ctx context.Context, req CompactRequest, rng *CompactableRange) (bool, func()) {
+	if e.pressureCooldown == nil {
+		return false, nil
+	}
+	req.History = req.History[rng.Start : rng.End+1]
+	return e.pressureCooldown(ctx, req)
 }

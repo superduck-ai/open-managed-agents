@@ -121,6 +121,11 @@ func (s *codeSessionTurnSession) Abort(ctx context.Context, facts codesessions.H
 func (w *Worker) ConfigureDirectRuntime(deps DirectRuntimeDeps) *Worker {
 	logger := logging.LoggerOrDefault(w.logger)
 	w.modelCapabilities = deps.ModelCapabilities
+	w.inheritSummaryEffort = deps.Config.EnvironmentRunner.CompactionInheritReasoning
+	if w.pressureFailures == nil {
+		w.pressureFailures = newPressureFailureCache()
+	}
+	w.pressureFailures.shared = deps.Redis
 	billingCalculator := deps.Billing
 	filestoreService := filestore.NewService(deps.Config, w.database, w.database, w.objects)
 	codeSessionService := codesessions.NewHarnessService(w.database, logger.With("component", "codesessions")).

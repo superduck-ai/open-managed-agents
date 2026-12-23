@@ -925,7 +925,7 @@ func (r *transcriptSegmentsReplay) fillLiveState(proj *tsStateProjection) error 
 	active := execState != nil && !slices.Contains([]string{"completed", "failed", "interrupted"}, *execState)
 	rows, err := r.pool.Query(r.ctx, `
 		SELECT entry_seq FROM harness_conversation_history
-		WHERE session_uuid = $1 AND thread_uuid = $1 AND entry_kind = 'message'
+		WHERE session_uuid = $1 AND thread_uuid = $1 AND entry_kind IN ('user/message','assistant/message','tool/result','request/header','extension') AND NOT is_replacement
 		ORDER BY entry_seq`, r.sessionUUID)
 	if err != nil {
 		return err

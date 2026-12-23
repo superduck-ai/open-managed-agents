@@ -64,6 +64,7 @@ type ModelRequestCacheUsage struct {
 }
 
 type ModelRequestResult struct {
+	harnessStream              []harness.StreamRecord
 	ProviderCost               *billing.ProviderCost
 	Messages                   []ModelRequestMessage
 	ToolUseIDs                 []string
@@ -83,6 +84,7 @@ type ModelRequestResult struct {
 	harnessHitMaxTokens        bool
 	harnessPreCompactionTokens int64
 	harnessCompactionSummary   string
+	harnessSummaryModel        harness.SummaryModel
 	harnessCompactedThroughSeq int64
 	harnessTokenAnchor         *db.HarnessTokenAnchor
 	harnessDeferredRetry       *db.HarnessLLMRetryState
@@ -428,7 +430,7 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 				if result.harnessNext != HarnessModelCompacted || result.harnessCompactionSummary == "" || result.harnessCompactedThroughSeq <= 0 {
 					return fmt.Errorf("%w: compaction requires a summary and history boundary", ErrProtocol)
 				}
-				commit = &db.HarnessModelCompletion{CompactionSummary: result.harnessCompactionSummary, CompactedThroughSeq: result.harnessCompactedThroughSeq}
+				commit = &db.HarnessModelCompletion{SummaryModel: result.harnessSummaryModel, CompactionSummary: result.harnessCompactionSummary, CompactedThroughSeq: result.harnessCompactedThroughSeq}
 			}
 		} else {
 			if err := validateHarnessRequestHeader(result.harnessRequestHeader); err != nil {
@@ -476,9 +478,11 @@ func (s *Service) EndModelRequest(ctx context.Context, request *ModelRequest, re
 				return db.ErrInvalidState
 			}
 			assistant = parsed
+			assistant.Source = harness.ModelSource(request.Model)
 		}
 		commit = &db.HarnessModelCompletion{
 			Message:             assistant,
+			Facts:               harness.EventFacts{Stream: result.harnessStream, Usage: result.Usage.eventUsage()},
 			Pending:             completion.Pending,
 			UserText:            result.harnessUserText,
 			UserInputResolved:   result.harnessUserInputResolved,
@@ -646,6 +650,9 @@ func validateHarnessContinueMessages(messages []harness.MessageWithID) error {
 		user, ok := entry.Message.(harness.UserMessage)
 		if !ok || user.Text == "" {
 			return fmt.Errorf("%w: turn continuation message requires non-empty user text", ErrProtocol)
+		}
+		if err := harness.ValidateMessage(user); err != nil {
+			return fmt.Errorf("%w: turn continuation message requires valid source: %v", ErrProtocol, err)
 		}
 	}
 	return nil
@@ -971,4 +978,19 @@ func checkSessionModelBudget(session db.Session, calculator *billing.Calculator,
 		return ErrModelPriceUnavailable
 	}
 	return nil
+}
+
+func (u ModelRequestUsage) eventUsage() *harness.SummaryUsage {
+	if u.InputTokens == nil && u.OutputTokens == nil && u.CacheCreationInputTokens == nil && u.CacheReadInputTokens == nil {
+		return nil
+	}
+	token := func(p *int64) int64 {
+		if p == nil {
+			return 0
+		}
+		return *p
+	}
+	usage := harness.SummaryUsage{Input: token(u.InputTokens), Output: token(u.OutputTokens), CacheRead: token(u.CacheReadInputTokens), CacheWrite: token(u.CacheCreationInputTokens)}
+	usage.Total = usage.Input + usage.Output + usage.CacheRead + usage.CacheWrite
+	return &usage
 }

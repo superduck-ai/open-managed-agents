@@ -64,6 +64,8 @@ type HarnessRequestHeader struct {
 }
 
 type HarnessModelFinal struct {
+	Stream              []harness.StreamRecord   `json:"stream,omitempty"`
+	SummaryModel        harness.SummaryModel     `json:"summary_model,omitzero"`
 	Facts               HarnessModelFacts        `json:"facts"`
 	Blocks              []HarnessModelBlock      `json:"blocks,omitempty"`
 	AssistantBlocks     []harness.AssistantBlock `json:"assistant_blocks,omitempty"`
@@ -129,12 +131,14 @@ func (f HarnessModelFinal) requestResult(request *ModelRequest) ModelRequestResu
 		EndedAt: f.Facts.EndedAt, Usage: f.Facts.Usage, ProviderCost: f.Facts.ProviderCost,
 		UpstreamRequestID: f.Facts.UpstreamRequestID, ErrorType: f.Facts.ErrorType,
 		harnessNext:                f.Next,
+		harnessStream:              f.Stream,
 		harnessAssistantBlocks:     f.AssistantBlocks,
 		harnessReasoning:           f.Reasoning,
 		harnessCompact:             f.Compact,
 		harnessHitMaxTokens:        f.HitMaxTokens,
 		harnessPreCompactionTokens: f.PreCompactionTokens,
 		harnessCompactionSummary:   f.Summary,
+		harnessSummaryModel:        f.SummaryModel,
 		harnessCompactedThroughSeq: f.CompactedThroughSeq,
 		harnessTokenAnchor:         f.TokenAnchor,
 		harnessDeferredRetry:       f.DeferredRetry,

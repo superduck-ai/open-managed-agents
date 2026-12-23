@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	harness "github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/sessioncontract"
 	"github.com/superduck-ai/yourbatis"
 )
@@ -105,7 +104,7 @@ func TestHarnessTurnQueueDispatchGateAndTerminalCleanupPostgres(t *testing.T) {
 		CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"content":[{"type":"text","text":"done"}]}`),
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
-		UserText: "read", Message: harness.TextAssistantMessage("done"),
+		UserText: "read", Message: historyAssistant("done"),
 	}); err != nil {
 		t.Fatal(err)
 	}

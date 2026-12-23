@@ -58,7 +58,7 @@ func TestHarnessTranscriptPruneLifecyclePostgres(t *testing.T) {
 
 	msgs := make([]harness.MessageWithID, 6)
 	for i := range 6 {
-		msgs[i] = harness.MessageWithID{ID: fmt.Sprintf("p%d", i+1), Message: harness.UserMessage{Text: fmt.Sprintf("prune-%d", i+1)}}
+		msgs[i] = harness.MessageWithID{ID: fmt.Sprintf("p%d", i+1), Message: harness.NewUserMessage(fmt.Sprintf("prune-%d", i+1), nil)}
 	}
 	if err := conv.AppendMessages(ctx, thread, msgs); err != nil {
 		t.Fatal(err)
@@ -153,13 +153,7 @@ func TestHarnessTranscriptPruneLifecyclePostgres(t *testing.T) {
 			return err
 		}
 		mapper := NewHarnessConversationMapper(tx)
-		data, err := encodeHarnessMessage(harness.UserMessage{Text: "ephemeral"})
-		if err != nil {
-			return err
-		}
-		nextSeq, err := appendHarnessEntries(ctx, mapper, key, &discardTurn, state.TailSeq, []harnessAppendEntry{{
-			ID: "ephemeral-1", Kind: harness.EntryKindMessage, Data: data,
-		}})
+		nextSeq, err := appendHarnessMessages(ctx, mapper, key, &discardTurn, state.TailSeq, []harness.MessageWithID{{ID: "ephemeral-1", Message: harness.NewUserMessage("ephemeral", nil)}})
 		if err != nil {
 			return err
 		}
@@ -223,7 +217,7 @@ func TestHarnessTranscriptPruneMultiCompactionPostgres(t *testing.T) {
 	appendRange := func(start, end int) {
 		msgs := make([]harness.MessageWithID, 0, end-start+1)
 		for i := start; i <= end; i++ {
-			msgs = append(msgs, harness.MessageWithID{ID: fmt.Sprintf("m%d", i), Message: harness.UserMessage{Text: fmt.Sprintf("msg-%d", i)}})
+			msgs = append(msgs, harness.MessageWithID{ID: fmt.Sprintf("m%d", i), Message: harness.NewUserMessage(fmt.Sprintf("msg-%d", i), nil)})
 		}
 		if err := conv.AppendMessages(ctx, thread, msgs); err != nil {
 			t.Fatal(err)
@@ -235,7 +229,10 @@ func TestHarnessTranscriptPruneMultiCompactionPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	appendRange(5, 7)
-	if err := conv.SaveCompactionSummary(ctx, thread, "summary-2", 6); err != nil {
+	if err := conv.SaveCompactionSummary(ctx, thread, "split group", 6); !errors.Is(err, ErrInvalidState) {
+		t.Fatalf("cut inside summary group: %v", err)
+	}
+	if err := conv.SaveCompactionSummary(ctx, thread, "summary-2", 9); err != nil {
 		t.Fatal(err)
 	}
 	appendRange(8, 9)
@@ -250,8 +247,8 @@ func TestHarnessTranscriptPruneMultiCompactionPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PruneHarnessEntries(ctx, sessionUUID, sessionUUID, 1, 6); err != nil {
-		t.Fatalf("prune 1..6: %v", err)
+	if err := database.PruneHarnessEntries(ctx, sessionUUID, sessionUUID, 1, 9); err != nil {
+		t.Fatalf("prune 1..9: %v", err)
 	}
 	afterMsgs, afterCut, err := conv.LoadHistory(ctx, thread)
 	if err != nil || !reflect.DeepEqual(afterMsgs, beforeMsgs) || (beforeCut == nil) != (afterCut == nil) || (beforeCut != nil && *beforeCut != *afterCut) {

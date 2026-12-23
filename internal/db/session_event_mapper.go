@@ -146,7 +146,6 @@ type SessionEventMapper interface {
 	FindLatestProcessedAt(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionEventTimeRow, bool, error)
 	FindLatestTurnStart(ctx context.Context, workspaceUUID, sessionExternalID, threadID string) (sessionEventRow, bool, error)
 	FindLatestStatus(ctx context.Context, workspaceUUID, sessionExternalID, threadID string) (sessionEventRow, bool, error)
-	FindLatestSessionRunning(ctx context.Context, workspaceUUID, sessionExternalID string) (sessionEventRow, bool, error)
 	Insert(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, error)
 	InsertIfAbsent(ctx context.Context, params sessionEventWriteParams) (sessionEventRow, bool, error)
 	InsertBatchIfAbsent(ctx context.Context, params sessionEventBatchWriteParams) ([]sessionEventRow, error)

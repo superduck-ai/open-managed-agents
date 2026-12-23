@@ -39,10 +39,10 @@ func TestTieredJSONLCrashAndRestartProperty(t *testing.T) {
 			switch action {
 			case 0, 1:
 				msgSeq++
-				remote.appendMsg(fmt.Sprintf("m-%d", msgSeq), harness.UserMessage{Text: fmt.Sprintf("u-%d", msgSeq)})
+				remote.appendMsg(fmt.Sprintf("m-%d", msgSeq), harness.NewUserMessage(fmt.Sprintf("u-%d", msgSeq), nil))
 			case 2:
 				if len(remote.entries) > 0 {
-					through := int64(rapid.IntRange(int(remote.compactedThroughSeq), len(remote.entries)).Draw(rt, fmt.Sprintf("cut-%d", step)))
+					through := tiered.DrawCompactionCut(rt, step, remote.entries, remote.compactedThroughSeq)
 					remote.appendCheckpoint(through, fmt.Sprintf("summary-%d-%d", step, through))
 				}
 			case 3:

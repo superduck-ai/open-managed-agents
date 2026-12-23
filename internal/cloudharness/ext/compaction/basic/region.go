@@ -214,6 +214,7 @@ func compactHistoryRegion(ctx context.Context, params regionCompactParams) (*com
 		ShadowedCount:   params.end - params.start + 1,
 		ShadowedTokens:  shadowedHeuristicTokens,
 		Summary:         summaryRes.Summary,
+		RawOutput:       summaryRes.RawOutput,
 		Provider:        provider,
 		Model:           model,
 		MaxTokens:       maxTokens,

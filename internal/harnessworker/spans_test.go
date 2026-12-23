@@ -171,7 +171,7 @@ func TestMarshalSpanContextMessages(t *testing.T) {
 			"text":          "Time sampled: 2026-12-10T15:00:00+08:00",
 		},
 		{
-			"kind":          "compaction-checkpoint",
+			"kind":          "compact-checkpoint",
 			"compaction_id": "cmp_1",
 			"text":          "Compacted history",
 		},

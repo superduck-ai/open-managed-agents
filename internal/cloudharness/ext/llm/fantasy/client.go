@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"maps"
 	"net/http"
@@ -62,8 +63,17 @@ func (c *Client) Complete(ctx context.Context, req llm.CallRequest) (harness.Mod
 
 	httpClient, closeResponses := scopeResponses(req.HTTPClient)
 	defer closeResponses()
+	if req.DisableReasoning {
+		switch req.APIBackend {
+		case llm.APIBackendChatCompletions, llm.APIBackendResponses:
+			req.Effort = "none"
+		default:
+			req.Effort = ""
+			httpClient.Transport = &reasoningTransport{base: httpClient.Transport, disableThinking: true}
+		}
+	}
 	if req.APIBackend == llm.APIBackendResponses && req.Effort != "" {
-		httpClient = wrapResponsesEffortClient(httpClient, req.Effort)
+		httpClient.Transport = &reasoningTransport{base: httpClient.Transport, effort: req.Effort}
 	}
 	provider, err := buildFantasyProvider(req.APIBackend, req.BaseURL, req.APIKey, headers, httpClient)
 	if err != nil {
@@ -261,29 +271,14 @@ func firstHistoryCacheScope(history []harness.Message) string {
 	return ""
 }
 
-type responsesEffortTransport struct {
-	base   http.RoundTripper
-	effort string
+type reasoningTransport struct {
+	base            http.RoundTripper
+	effort          string
+	disableThinking bool
 }
 
-func wrapResponsesEffortClient(base *http.Client, effort string) *http.Client {
-	if effort == "" {
-		return base
-	}
-	var cloned http.Client
-	if base != nil {
-		cloned = *base
-	}
-	rt := cloned.Transport
-	if rt == nil {
-		rt = http.DefaultTransport
-	}
-	cloned.Transport = &responsesEffortTransport{base: rt, effort: effort}
-	return &cloned
-}
-
-func (t *responsesEffortTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Body == nil || t.effort == "" {
+func (t *reasoningTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body == nil {
 		return t.base.RoundTrip(req)
 	}
 	raw, err := io.ReadAll(req.Body)
@@ -291,10 +286,27 @@ func (t *responsesEffortTransport) RoundTrip(req *http.Request) (*http.Response,
 	if err != nil {
 		return nil, err
 	}
-	patched := injectResponsesReasoningEffort(raw, t.effort)
+	var patched []byte
+	if !t.disableThinking {
+		patched = injectResponsesReasoningEffort(raw, t.effort)
+	} else {
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return nil, err
+		}
+		if body == nil {
+			return nil, errors.New("missing messages payload")
+		}
+		body["thinking"] = json.RawMessage(`{"type":"disabled"}`)
+		patched, err = json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+	}
 	cloned := req.Clone(req.Context())
 	cloned.Body = io.NopCloser(bytes.NewReader(patched))
 	cloned.ContentLength = int64(len(patched))
+	cloned.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(patched)), nil }
 	return t.base.RoundTrip(cloned)
 }
 

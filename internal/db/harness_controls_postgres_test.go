@@ -54,7 +54,7 @@ func completeHarnessControlModel(t *testing.T, store *DB, claim HarnessTurnClaim
 	if tool.Name == sessioncontract.HarnessAskUserQuestion {
 		pending = harness.UserChoiceWork{Calls: []harness.ToolCall{call}}
 	}
-	completion := &HarnessModelCompletion{Message: harness.NewAssistantMessage([]harness.
+	completion := &HarnessModelCompletion{Message: historyBlocks([]harness.
 		AssistantBlock{harness.
 		ToolCallAssistantBlock(call)}), Pending: pending}
 	if claim.Task.Kind == "" && claim.Subagent == nil {
@@ -236,7 +236,7 @@ func TestHarnessApprovalWaitAndResumePostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			stored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{use}, &HarnessModelCompletion{
-				UserText: "Start", Message: harness.NewAssistantMessage([]harness.
+				UserText: "Start", Message: historyBlocks([]harness.
 						AssistantBlock{harness.
 						ToolCallAssistantBlock(call)}), Pending: harness.ApprovalWork{Calls: []harness.ToolCall{call}, ApprovalIDs: []harness.ToolCallID{call.ID}}})
 			if err != nil || !slices.ContainsFunc(stored, func(e SessionEvent) bool { return e.EventType == "session.status_idle" }) {
@@ -311,7 +311,7 @@ func TestHarnessMultiToolApprovalsAndChoicesPostgres(t *testing.T) {
 	}
 	stored, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, events, &HarnessModelCompletion{
 		UserText: "Start",
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(readCall), harness.ToolCallAssistantBlock(bashCall), harness.
 			ToolCallAssistantBlock(askCall)}),
@@ -408,7 +408,7 @@ func TestHarnessMissingApprovalEventRollsBackPostgres(t *testing.T) {
 	}
 	_, err := store.RecordHarnessModelEvents(ctx, claim.Lease, claim.CodeSession, HarnessModelEnd, []SessionEvent{readEvent}, &HarnessModelCompletion{
 		UserText: "Start",
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(readCall), harness.ToolCallAssistantBlock(bashCall)}),
 
@@ -457,7 +457,7 @@ func TestHarnessSubagentApprovalCrossPostAndResumePostgres(t *testing.T) {
 	}
 	emitted, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, []SessionEvent{childToolEvent, crossPostedEvent}, &HarnessModelCompletion{
 		UserText: "Run bash",
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(bashCall)}),
 

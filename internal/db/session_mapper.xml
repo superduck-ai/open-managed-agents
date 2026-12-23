@@ -31,7 +31,7 @@
         )
         UPDATE sessions SET usage = <include refid="usageIncrement"/>
         WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{sessionUUID}
-        RETURNING COALESCE(usage, CAST('{}' AS jsonb)) - 'active_seconds' AS usage
+        RETURNING COALESCE(usage, CAST('{}' AS jsonb)) AS usage
     </update>
     <sql id="rawColumns">
         uuid,
@@ -58,7 +58,12 @@
         budget_removed_at,
         usage,
         stats,
-        CAST(NULL AS jsonb) AS activity,
+        activity_active_threads,
+        activity_union_micros,
+        activity_sum_micros,
+        activity_last_at,
+        runtime_running_since,
+        CAST(NULL AS timestamptz) AS activity_as_of,
         outcome_evaluations,
         created_at,
         updated_at,
@@ -90,18 +95,12 @@
         budget_removed_at,
         usage,
         stats,
-        CASE
-            WHEN activity_dirty THEN
-                oma_session_activity_projection(workspace_uuid, uuid, NULL, NOW(), usage, stats)
-            ELSE
-                (
-                    SELECT jsonb_build_object(
-                        'usage', COALESCE(usage, CAST('{}' AS jsonb)) || jsonb_build_object('active_seconds', CAST(m-&gt;&gt;'active_seconds' AS double precision)),
-                        'stats', COALESCE(stats, CAST('{}' AS jsonb)) || jsonb_build_object('active_seconds', CAST(m-&gt;&gt;'stats_active_seconds' AS double precision))
-                    )
-                    FROM oma_session_activity_from_threads(workspace_uuid, uuid, NOW(), status, deleted_at) AS m
-                )
-        END AS activity,
+        activity_active_threads,
+        activity_union_micros,
+        activity_sum_micros,
+        activity_last_at,
+        runtime_running_since,
+        NOW() AS activity_as_of,
         outcome_evaluations,
         created_at,
         updated_at,
@@ -275,24 +274,55 @@
         AND deleted_at IS NULL
     </update>
 
-    <update id="AddActiveMilliseconds" result="returning" resultType="sessionUsageRow">
+    <update id="SetActivity" result="rows">
         UPDATE sessions
-        SET usage = jsonb_set(
-                usage,
-                '{session_active_milliseconds}',
-                to_jsonb(COALESCE(CAST(usage-&gt;&gt;'session_active_milliseconds' AS bigint), 0) + #{durationMillis}),
-                true
-            )
+        SET activity_active_threads = #{activity.ActiveThreads},
+            activity_union_micros = #{activity.UnionMicros},
+            activity_sum_micros = #{activity.SumMicros},
+            activity_last_at = #{activity.LastAt},
+            updated_at = NOW()
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
         AND deleted_at IS NULL
-        AND status = 'running'
+    </update>
+
+    <update id="SetStatusAndActivity" result="rows">
+        UPDATE sessions
+        SET status = #{params.Status},
+            activity_active_threads = #{params.Activity.ActiveThreads},
+            activity_union_micros = #{params.Activity.UnionMicros},
+            activity_sum_micros = #{params.Activity.SumMicros},
+            activity_last_at = #{params.Activity.LastAt},
+            runtime_running_since = #{params.RuntimeRunningSince},
+            updated_at = NOW()
+        WHERE workspace_uuid = #{params.WorkspaceUUID}
+        AND external_id = #{params.SessionExternalID}
+        AND deleted_at IS NULL
+    </update>
+
+    <update id="SetRuntimeState" result="returning" resultType="sessionUsageRow">
+        UPDATE sessions
+        SET usage = CAST(#{usage,sensitive=true} AS jsonb),
+            runtime_running_since = #{runtimeRunningSince}
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND external_id = #{sessionExternalID}
+        AND deleted_at IS NULL
         RETURNING usage
     </update>
 
     <update id="ReplaceUsage" result="returning" resultType="sessionUsageRow">
         UPDATE sessions
         SET usage = CAST(#{usage,sensitive=true} AS jsonb)
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND external_id = #{sessionExternalID}
+        AND deleted_at IS NULL
+        RETURNING usage
+    </update>
+
+    <update id="ReplaceUsageAndRuntime" result="returning" resultType="sessionUsageRow">
+        UPDATE sessions
+        SET usage = CAST(#{usage,sensitive=true} AS jsonb),
+            runtime_running_since = #{runtimeRunningSince}
         WHERE workspace_uuid = #{workspaceUUID}
         AND external_id = #{sessionExternalID}
         AND deleted_at IS NULL
@@ -346,18 +376,12 @@
             s.budget_removed_at,
             s.usage,
             s.stats,
-            CASE
-                WHEN s.activity_dirty THEN
-                    oma_session_activity_projection(s.workspace_uuid, s.uuid, NULL, NOW(), s.usage, s.stats)
-                ELSE
-                    (
-                        SELECT jsonb_build_object(
-                            'usage', COALESCE(s.usage, CAST('{}' AS jsonb)) || jsonb_build_object('active_seconds', CAST(m-&gt;&gt;'active_seconds' AS double precision)),
-                            'stats', COALESCE(s.stats, CAST('{}' AS jsonb)) || jsonb_build_object('active_seconds', CAST(m-&gt;&gt;'stats_active_seconds' AS double precision))
-                        )
-                        FROM oma_session_activity_from_threads(s.workspace_uuid, s.uuid, NOW(), s.status, s.deleted_at) AS m
-                    )
-            END AS activity,
+            s.activity_active_threads,
+            s.activity_union_micros,
+            s.activity_sum_micros,
+            s.activity_last_at,
+            s.runtime_running_since,
+            NOW() AS activity_as_of,
             s.outcome_evaluations,
             s.created_at,
             s.updated_at,

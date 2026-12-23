@@ -48,9 +48,11 @@ func (r *propRemoteSource) appendMessage(id harness.ThreadID, msgID, text, turnU
 	seq := int64(len(th.entries) + 1)
 	var msg harness.Message
 	if seq%2 == 1 {
-		msg = harness.UserMessage{Text: text}
+		msg = harness.NewUserMessage(text, nil)
 	} else {
-		msg = harness.TextAssistantMessage(text)
+		a := harness.TextAssistantMessage(text)
+		a.Source = harness.ModelSource("test/model")
+		msg = a
 	}
 	raw, _ := r.codec.EncodeMessage(msg)
 	timeMs := 1734000000000 + seq*1000
@@ -76,26 +78,16 @@ func (r *propRemoteSource) appendCheckpoint(id harness.ThreadID, throughSeq int6
 	th := r.thread(id)
 	th.exists = true
 	seq := int64(len(th.entries) + 1)
-	timeMs := 1734000000000 + seq*1000
-	entry := harness.SequencedEntry{
-		Seq:    seq,
-		ID:     fmt.Sprintf("cp-%d", seq),
-		Kind:   harness.EntryKindCompactionCheckpoint,
-		TimeMs: timeMs,
-		Checkpoint: &harness.CompactionCheckpointPayload{
-			CompactedThroughSeq: throughSeq,
-			Summary:             summary,
-		},
+	seq += 2
+	event := harness.SummaryEvent{CompactionID: fmt.Sprintf("cmp-%d", seq), SummaryModel: harness.SummaryModel{Provider: "test", Model: "test/model"}, Summary: []harness.SummaryBlock{{Type: "text", Text: summary}}, ShadowPrice: harness.ShadowPrice{Range: harness.ShadowRange{Start: throughSeq, End: throughSeq}, Seqs: []int64{throughSeq}, Tokens: 10}}
+	for _, entry := range harness.NewCompactionGroup(seq-2, throughSeq, nil, event, summary, nil) {
+		entry.TimeMs = 1734000000000 + entry.Seq*1000
+		raw, err := persistence.EncodeEntryPayload(nil, entry)
+		if err != nil {
+			panic(err)
+		}
+		th.entries = append(th.entries, persistence.SequencedEntry{Seq: entry.Seq, ID: entry.ID, Kind: entry.Kind, TimeMs: entry.TimeMs, RawData: raw, Entry: entry})
 	}
-	raw, _ := persistence.EncodeEntryPayload(r.codec, entry)
-	th.entries = append(th.entries, persistence.SequencedEntry{
-		Seq:     seq,
-		ID:      entry.ID,
-		Kind:    harness.EntryKindCompactionCheckpoint,
-		TimeMs:  timeMs,
-		RawData: raw,
-		Entry:   entry,
-	})
 	th.checkpointSeq = seq
 	th.compactedThroughSeq = throughSeq
 }
@@ -250,9 +242,7 @@ func TestTieredCacheImmutableReconciliationProperty(t *testing.T) {
 			case 2:
 				th := remote.thread(threadID)
 				if len(th.entries) > 0 {
-					low := int(th.compactedThroughSeq)
-					high := len(th.entries)
-					through := int64(rapid.IntRange(low, high).Draw(rt, fmt.Sprintf("cut-%d", step)))
+					through := DrawCompactionCut(rt, step, th.entries, th.compactedThroughSeq)
 					remote.appendCheckpoint(threadID, through, fmt.Sprintf("sum-%d-%d", step, through))
 				}
 			case 3:
@@ -294,4 +284,17 @@ func TestTieredCacheImmutableReconciliationProperty(t *testing.T) {
 			rt.Fatalf("final mismatch:\ngot  msgs=%#v seqs=%v\nwant msgs=%#v seqs=%v", finalLoaded.Messages, finalLoaded.MessageSeqs, want.Messages, want.EntrySeqs)
 		}
 	})
+}
+
+func DrawCompactionCut(rt *rapid.T, step int, entries []persistence.SequencedEntry, cut int64) int64 {
+	var choices []int64
+	if cut > 0 {
+		choices = append(choices, cut)
+	}
+	for _, e := range entries {
+		if e.Seq > cut && (e.Kind == harness.EntryKindMessage || e.Kind == harness.EntryKindTurnDiscarded || e.Kind == harness.EntryKindCompactionEnd) {
+			choices = append(choices, e.Seq)
+		}
+	}
+	return rapid.SampledFrom(choices).Draw(rt, fmt.Sprintf("cut-%d", step))
 }

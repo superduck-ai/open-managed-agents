@@ -60,6 +60,7 @@ type HistoryStore interface {
 
 type LoadedThreadHistory struct {
 	Messages            []cloudharness.Message
+	MessageIDs          []string
 	MessageSeqs         []int64
 	MessageTimesMs      []int64
 	SummaryUpTo         *int64
@@ -67,7 +68,6 @@ type LoadedThreadHistory struct {
 	CompactedThroughSeq int64
 	TailSeq             int64
 	ImageOffloads       []cloudharness.ImageOffloadTarget
-	ToolPrunes          []cloudharness.ToolPruneTarget
 	inner               tiered.LoadedHistory
 }
 
@@ -111,15 +111,7 @@ func (s pgHistorySource) HasMessageID(ctx context.Context, threadID cloudharness
 	return s.store.HasMessageID(ctx, threadID, messageID)
 }
 
-type dbMessageCodec struct{}
-
-func (dbMessageCodec) EncodeMessage(msg cloudharness.Message) (string, error) {
-	return db.EncodeHarnessConversationMessage(msg)
-}
-
-func (dbMessageCodec) DecodeMessage(raw []byte) (cloudharness.Message, error) {
-	return db.DecodeHarnessConversationMessageBytes(raw)
-}
+type dbMessageCodec struct{ persistence.JSONMessageCodec }
 
 func (dbMessageCodec) SummaryMessage(summary string) cloudharness.UserMessage {
 	return db.HarnessSummaryMessage(summary)
@@ -199,6 +191,7 @@ func (c *ConversationCache) Load(
 	}
 	return LoadedThreadHistory{
 		Messages:            loaded.Messages,
+		MessageIDs:          loaded.MessageIDs,
 		MessageSeqs:         loaded.MessageSeqs,
 		MessageTimesMs:      loaded.MessageTimesMs,
 		SummaryUpTo:         loaded.SummaryUpTo,
@@ -206,7 +199,6 @@ func (c *ConversationCache) Load(
 		CompactedThroughSeq: loaded.CompactedThroughSeq,
 		TailSeq:             loaded.TailSeq,
 		ImageOffloads:       loaded.ImageOffloads,
-		ToolPrunes:          loaded.ToolPrunes,
 		inner:               loaded,
 	}, nil
 }

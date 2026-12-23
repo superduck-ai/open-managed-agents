@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
@@ -103,7 +102,7 @@ func appendToolBatchResultsTx(ctx context.Context, executor yourbatis.Executor, 
 	if err != nil {
 		return err
 	}
-	results, err := harnessHistoryToolResults(batch)
+	results, err := positionedToolResults(ctx, NewHarnessConversationMapper(executor), key, batch)
 	if err != nil {
 		return err
 	}
@@ -198,7 +197,7 @@ func completeHarnessCompactionTx(ctx context.Context, executor yourbatis.Executo
 			return nil, err
 		}
 	}
-	if _, err := appendCompactionCheckpointTx(ctx, executor, key, new(row.historyTurnUUID()), &state, *row.TaskUUID, completion.CompactionSummary, completion.CompactedThroughSeq, nil, true); err != nil {
+	if _, err := appendCompactionCheckpointTx(ctx, executor, key, new(row.historyTurnUUID()), &state, *row.TaskUUID, completion.CompactionSummary, completion.CompactedThroughSeq, nil, HarnessSummaryFacts{Model: completion.SummaryModel, Turn: new(int64(row.TurnNumber))}, true); err != nil {
 		return nil, err
 	}
 	compacted, err := insertHarnessCompactedEventTx(ctx, executor, session, lease.Ref, row, time.Now().UTC(), usdPerHour)
@@ -319,13 +318,13 @@ func saveHarnessStepSummary(
 			return ErrInvalidState
 		}
 		if summary.CompactionID != "" {
-			if _, found, err := mapper.FindEntryByID(ctx, key, "compaction:"+summary.CompactionID+":checkpoint"); err != nil {
+			if _, found, err := mapper.FindEntryByID(ctx, key, harness.CheckpointMessageID(summary.CompactionID)); err != nil {
 				return err
 			} else if found {
 				return ErrInvalidState
 			}
 		}
-		_, err = appendCompactionCheckpointTx(ctx, executor, key, nil, &state, summary.CompactionID, summary.Summary, summary.UpToSeq, summary.RetainedToolPrunes, true)
+		_, err = appendCompactionCheckpointTx(ctx, executor, key, nil, &state, summary.CompactionID, summary.Summary, summary.UpToSeq, summary.RetainedToolPrunes, summary.Facts, true)
 		return err
 	case 0:
 		return verifyCompactedEventReplayTx(ctx, executor, mapper, session, key, summary, requestedEvents[0])
@@ -366,7 +365,7 @@ func verifyCompactedEventReplayTx(
 			return ErrInvalidState
 		}
 	}
-	existingCP, found, err := mapper.FindEntryByID(ctx, key, "compaction:"+summary.CompactionID+":checkpoint")
+	existingCP, found, err := mapper.FindEntryByID(ctx, key, harness.CheckpointMessageID(summary.CompactionID))
 	if err != nil {
 		return err
 	}
@@ -387,17 +386,19 @@ func appendCompactionCheckpointTx(
 	summary string,
 	compactedThroughSeq int64,
 	retainedToolPrunes []harness.ToolPruneTarget,
-	clearTokenAnchor bool,
+	facts HarnessSummaryFacts, clearTokenAnchor bool,
 ) (int64, error) {
 	if err := harness.ValidateCompactionCheckpoint(summary, compactedThroughSeq, state.CompactedThroughSeq, state.TailSeq); err != nil {
 		return 0, ErrInvalidState
 	}
 	mapper := NewHarnessConversationMapper(executor)
-	checkpointID := "compaction:" + uuid.NewString() + ":checkpoint"
-	pruneID := "compaction:" + uuid.NewString() + ":tool_prune"
-	if compactionID != "" {
-		checkpointID = "compaction:" + compactionID + ":checkpoint"
-		pruneID = "compaction:" + compactionID + ":tool_prune"
+	replayable := compactionID != ""
+	if !replayable {
+		compactionID = uuid.NewString()
+	}
+	checkpointID := harness.CheckpointMessageID(compactionID)
+
+	if replayable {
 		existing, found, err := mapper.FindEntryByID(ctx, key, checkpointID)
 		if err != nil {
 			return 0, err
@@ -406,55 +407,17 @@ func appendCompactionCheckpointTx(
 			return verifyCompactionReplayTx(ctx, mapper, key, existing, compactionID, summary, compactedThroughSeq, retainedToolPrunes)
 		}
 	}
-	cpData, err := encodeHarnessEntryPayload(harness.EntryKindCompactionCheckpoint, harness.SequencedEntry{
-		Checkpoint: &harness.CompactionCheckpointPayload{
-			CompactedThroughSeq: compactedThroughSeq,
-			Summary:             summary,
-			CompactionID:        compactionID,
-		},
-	})
+	events, err := compactionEntries(ctx, mapper, key, state, compactionID, summary, compactedThroughSeq, retainedToolPrunes, facts)
 	if err != nil {
 		return 0, err
 	}
-	prevTail := state.TailSeq
-	afterCP, err := appendHarnessEntries(ctx, mapper, key, turnUUID, prevTail, []harnessAppendEntry{{
-		ID:   checkpointID,
-		Kind: harness.EntryKindCompactionCheckpoint,
-		Data: cpData,
-	}})
+	tail, err := appendHistoryEvents(ctx, mapper, key, turnUUID, state.TailSeq, events)
 	if err != nil {
 		return 0, err
 	}
-	if afterCP != prevTail+1 {
-		return 0, ErrInvalidState
-	}
-	state.CheckpointSeq = afterCP
+	state.CheckpointSeq = tail - 1
 	state.CompactedThroughSeq = compactedThroughSeq
-	state.TailSeq = afterCP
-	validPrunes, err := filterValidToolPruneTargets(retainedToolPrunes, compactedThroughSeq, prevTail)
-	if err != nil {
-		return 0, err
-	}
-	if len(validPrunes) > 0 {
-		pruneData, err := encodeHarnessEntryPayload(harness.EntryKindToolPrune, harness.SequencedEntry{
-			ToolPrune: &harness.ToolPrunePayload{Targets: validPrunes},
-		})
-		if err != nil {
-			return 0, err
-		}
-		afterPrune, err := appendHarnessEntries(ctx, mapper, key, turnUUID, state.TailSeq, []harnessAppendEntry{{
-			ID:   pruneID,
-			Kind: harness.EntryKindToolPrune,
-			Data: pruneData,
-		}})
-		if err != nil {
-			return 0, err
-		}
-		if afterPrune != state.TailSeq+1 {
-			return 0, ErrInvalidState
-		}
-		state.TailSeq = afterPrune
-	}
+	state.TailSeq = tail
 	if err := mapper.UpdateWatermarks(ctx, key, harnessWatermarkUpdateParams{
 		TailSeq:             state.TailSeq,
 		CheckpointSeq:       state.CheckpointSeq,
@@ -483,7 +446,7 @@ func (s *HarnessConversationStore) ConfirmCompactionCommit(
 	}
 	key := s.key(threadID)
 	mapper := s.mapper()
-	existing, found, err := mapper.FindEntryByID(ctx, key, "compaction:"+compactionID+":checkpoint")
+	existing, found, err := mapper.FindEntryByID(ctx, key, harness.CheckpointMessageID(compactionID))
 	if err != nil {
 		return false, err
 	}
@@ -513,31 +476,11 @@ func verifyCompactionReplayTx(
 	if err != nil {
 		return 0, err
 	}
-	wantPrunes, err := filterValidToolPruneTargets(retainedToolPrunes, compactedThroughSeq, existing.EntrySeq-1)
+	cp, err := decodeHarnessEntryRow(existing)
 	if err != nil {
 		return 0, err
 	}
-	pruneRow, hasPrune, err := mapper.FindEntryByID(ctx, key, "compaction:"+compactionID+":tool_prune")
-	if err != nil {
-		return 0, err
-	}
-	if len(wantPrunes) == 0 {
-		if hasPrune {
-			return 0, ErrInvalidState
-		}
-		return seq, nil
-	}
-	if !hasPrune {
-		return 0, ErrInvalidState
-	}
-	item, err := decodeHarnessEntryRow(pruneRow)
-	if err != nil {
-		return 0, err
-	}
-	if pruneRow.EntrySeq != seq+1 || item.Kind != harness.EntryKindToolPrune || item.ToolPrune == nil || !slices.Equal(item.ToolPrune.Targets, wantPrunes) {
-		return 0, ErrInvalidState
-	}
-	return seq, nil
+	return seq, verifyPrunePairs(ctx, mapper, key, cp, retainedToolPrunes)
 }
 
 func matchCompactionCheckpointRow(row harnessSequencedEntryRow, compactionID, summary string, compactedThroughSeq int64) (int64, error) {

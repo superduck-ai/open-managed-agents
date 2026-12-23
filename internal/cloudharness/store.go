@@ -15,6 +15,7 @@ type ToolCallID string
 type ChoiceID string
 
 type MessageWithID struct {
+	Facts   EventFacts
 	Message Message
 	ID      string
 }

@@ -54,7 +54,7 @@ func TestReviewMultiBlockAssistantMessageMatchesServerCommittedHistory(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	userMsg := cloudharness.UserMessage{Text: "Write two blocks"}
+	userMsg := cloudharness.NewUserMessage("Write two blocks", nil)
 	input := cloudharness.StepInput{DedupID: "u1", Message: cloudharness.InputMessage{GroupID: "thread-1", Content: userMsg}}
 	gotAssistant, committed, err := worker.runModelStreamWithResult(t.Context(), claim, cfg, nil, []cloudharness.Message{userMsg}, []cloudharness.StepInput{input}, nil)
 	var serverFinal *codesessions.HarnessModelFinal
@@ -68,6 +68,7 @@ func TestReviewMultiBlockAssistantMessageMatchesServerCommittedHistory(t *testin
 	}
 
 	serverStored := cloudharness.NewAssistantMessage(serverFinal.AssistantBlocks)
+	serverStored.Source = cloudharness.ModelSource("default/test")
 	if !reflect.DeepEqual(gotAssistant, serverStored) {
 		t.Fatalf("worker cached assistant message = %#v, want server-committed %#v", gotAssistant, serverStored)
 	}
@@ -105,7 +106,7 @@ func TestReviewConcurrentAppendCommittedNoDataRace(t *testing.T) {
 		sid := uuid.NewString()
 		sessions[i] = sid
 		store := &fakeHistoryStore{}
-		store.appendText("m1", cloudharness.UserMessage{Text: "seed-" + sid})
+		store.appendText("m1", cloudharness.NewUserMessage("seed-"+sid, nil))
 		if _, err := cache.Load(ctx, store, sid, cloudharness.ThreadID(sid), store.watermark()); err != nil {
 			t.Fatal(err)
 		}
@@ -119,7 +120,7 @@ func TestReviewConcurrentAppendCommittedNoDataRace(t *testing.T) {
 				cache.AppendCommitted(sid, sid, seq, []cloudharness.MessageWithID{
 					{
 						ID:      fmt.Sprintf("m-%d", seq+1),
-						Message: cloudharness.TextAssistantMessage(strings.Repeat("x", 64)),
+						Message: cachedAssistant(strings.Repeat("x", 64)),
 					},
 				})
 				_ = cache.Stats()
@@ -136,9 +137,9 @@ func TestReviewSameSeqCompactionSummaryUpdateRefreshesCache(t *testing.T) {
 	threadID := cloudharness.ThreadID(sessionUUID)
 
 	store := &fakeHistoryStore{}
-	store.appendText("m1", cloudharness.UserMessage{Text: "u1"})
+	store.appendText("m1", cloudharness.NewUserMessage("u1", nil))
 	store.appendText("m2", cloudharness.TextAssistantMessage("a1"))
-	store.appendText("m3", cloudharness.UserMessage{Text: "u2"})
+	store.appendText("m3", cloudharness.NewUserMessage("u2", nil))
 	store.appendText("m4", cloudharness.TextAssistantMessage("a2"))
 	store.appendCheckpoint(3, "old summary")
 
@@ -146,7 +147,9 @@ func TestReviewSameSeqCompactionSummaryUpdateRefreshesCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(firstLoad.Messages) != 2 || !reflect.DeepEqual(firstLoad.Messages[0], db.HarnessSummaryMessage("old summary")) {
+	firstSummary := db.HarnessSummaryMessage("old summary")
+	firstSummary.Source.CompactionID = "cmp-7"
+	if len(firstLoad.Messages) != 2 || !reflect.DeepEqual(firstLoad.Messages[0], firstSummary) {
 		t.Fatalf("initial compacted load = %+v", firstLoad.Messages)
 	}
 
@@ -155,7 +158,9 @@ func TestReviewSameSeqCompactionSummaryUpdateRefreshesCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(secondLoad.Messages) != 2 || !reflect.DeepEqual(secondLoad.Messages[0], db.HarnessSummaryMessage("new summary")) {
+	secondSummary := db.HarnessSummaryMessage("new summary")
+	secondSummary.Source.CompactionID = "cmp-11"
+	if len(secondLoad.Messages) != 2 || !reflect.DeepEqual(secondLoad.Messages[0], secondSummary) {
 		t.Fatalf("updated summary at same up_to_seq returned stale summary: %+v", secondLoad.Messages)
 	}
 }
@@ -174,7 +179,7 @@ func TestReviewSingleOversizedThreadRespectsDiskBudget(t *testing.T) {
 
 	store := &fakeHistoryStore{}
 	for i := 1; i <= 8; i++ {
-		store.appendText(fmt.Sprintf("m%d", i), cloudharness.UserMessage{Text: strings.Repeat("payload-", 64)})
+		store.appendText(fmt.Sprintf("m%d", i), cloudharness.NewUserMessage(strings.Repeat("payload-", 64), nil))
 	}
 	if _, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark()); err != nil {
 		t.Fatal(err)
@@ -200,7 +205,7 @@ func TestReviewSingleOversizedThreadRespectsDiskBudget(t *testing.T) {
 	growSession := uuid.NewString()
 	growThread := cloudharness.ThreadID(growSession)
 	growStore := &fakeHistoryStore{}
-	growStore.appendText("g1", cloudharness.UserMessage{Text: "small"})
+	growStore.appendText("g1", cloudharness.NewUserMessage("small", nil))
 	if _, err := cache.Load(ctx, growStore, growSession, growThread, growStore.watermark()); err != nil {
 		t.Fatal(err)
 	}
@@ -208,9 +213,15 @@ func TestReviewSingleOversizedThreadRespectsDiskBudget(t *testing.T) {
 		t.Fatalf("expected small thread to be stored on disk, got entries=%d", cache.Stats().DiskEntries)
 	}
 	cache.AppendCommitted(growSession, string(growThread), 1, []cloudharness.MessageWithID{
-		{ID: "g2", Message: cloudharness.TextAssistantMessage(strings.Repeat("oversize-", 200))},
+		{ID: "g2", Message: cachedAssistant(strings.Repeat("oversize-", 200))},
 	})
 	if cache.Stats().DiskBytes > budget || cache.Stats().DiskEntries != 0 {
 		t.Fatalf("oversized append should remove existing disk copy: entries=%d bytes=%d", cache.Stats().DiskEntries, cache.Stats().DiskBytes)
 	}
+}
+
+func cachedAssistant(text string) cloudharness.AssistantMessage {
+	msg := cloudharness.TextAssistantMessage(text)
+	msg.Source = cloudharness.ModelSource("default/test")
+	return msg
 }

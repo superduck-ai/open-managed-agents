@@ -117,7 +117,7 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 
 	session := db.Session{AgentSnapshot: json.RawMessage(`{"skills":[{"type":"custom","skill_id":"skill_pdf"}]}`)}
 	userInput := []cloudharness.StepInput{{
-		Message: cloudharness.InputMessage{GroupID: "t", Content: cloudharness.UserMessage{Text: "Run /manual and /model-only and /unknown"}},
+		Message: cloudharness.InputMessage{GroupID: "t", Content: cloudharness.NewUserMessage("Run /manual and /model-only and /unknown", nil)},
 		DedupID: "evt_1",
 	}}
 
@@ -155,12 +155,10 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 	multimodalInput := []cloudharness.StepInput{{
 		Message: cloudharness.InputMessage{
 			GroupID: "t",
-			Content: cloudharness.UserMessage{
-				Blocks: []cloudharness.UserContentBlock{
-					{Type: "image", MediaType: "image/png"},
-					{Type: "text", Text: "Please run /manual"},
-				},
-			},
+			Content: cloudharness.NewUserMessage("", []cloudharness.UserContentBlock{
+				{Type: "image", MediaType: "image/png"},
+				{Type: "text", Text: "Please run /manual"},
+			}),
 		},
 		DedupID: "evt_mm",
 	}}
@@ -174,7 +172,7 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 	}
 
 	secondTurnInput := []cloudharness.StepInput{{
-		Message: cloudharness.InputMessage{GroupID: "t", Content: cloudharness.UserMessage{Text: "Continue without gestures"}},
+		Message: cloudharness.InputMessage{GroupID: "t", Content: cloudharness.NewUserMessage("Continue without gestures", nil)},
 		DedupID: "evt_2",
 	}}
 	beforeDedupReqs := skillRequests.Load()
@@ -186,7 +184,7 @@ func TestPrepareSkillInjectionsLifecycleAndPolicies(t *testing.T) {
 	summaryUpTo := int64(10)
 	beforeCompactReqs := skillRequests.Load()
 	afterCompaction, err := runSkillPreStep(session, claim, []cloudharness.Message{
-		cloudharness.UserMessage{Text: "[Compacted conversation summary]\nsummary"},
+		cloudharness.SummaryMessage("summary"),
 	}, &summaryUpTo, secondTurnInput)
 	if err != nil || len(afterCompaction) != 1 || !afterCompaction[0].Message.Source.Update || skillRequests.Load() != beforeCompactReqs {
 		t.Fatalf("expected replacement catalog from cache after compaction, got %+v, %v, reqDelta=%d", afterCompaction, err, skillRequests.Load()-beforeCompactReqs)
@@ -247,7 +245,7 @@ func TestRunModelStreamForwardsInjectedSkillMessages(t *testing.T) {
 		CodeSession: db.CodeSession{ExternalID: "test", Model: "test"},
 	}
 	cfg := modelConfig{id: "test", prompt: "Work.", maxOutputTokens: 1024, contextWindow: 100_000}
-	user := cloudharness.UserMessage{Text: "Load pdf."}
+	user := cloudharness.NewUserMessage("Load pdf.", nil)
 	injected := []codesessions.HarnessInjectedMessage{{
 		ID:   "evt_1:skill-catalog:abcd",
 		Text: "<system-reminder>\n<available_skills>\n- `pdf`: Read PDF\n</available_skills>\n</system-reminder>",

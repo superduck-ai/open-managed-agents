@@ -13,6 +13,25 @@
 
 允许两份历史保存相同文本，用已有输入、消息或工具调用身份关联。每份历史保存其消费方所需的内容，读取时不依赖另一份正文。大附件沿用已有对象引用和权限检查。压缩只改变模型工作集，公开历史保持原样。
 
+## 消息身份和来源
+
+CloudHarness 对照 DeepSeek Harness v4 的 `MessageRoleMap`、`MessageSourceMap` 和会话事件目录。数据库按事件类型保存消息，JSONL 缓存沿用同一消息编解码器。表中的 `entry_id` 在同一线程内标识一条持久化记录，`entry_seq` 负责排序和范围读取。数据库仅以 `entry_id` 保存当前记录的身份，磁盘缓存仅以外层 `id` 保存同一值。解码时从外层组装 `SequencedEntry.ID`。载荷顶层禁止 `id`，即使与外层一致也拒绝。工具调用块的 `call.id` 和操作目标的 `message_id` 属于关联字段。未知且显式可忽略的扩展消息保留原始载荷，同样不得携带顶层 ID。
+
+| DSH 消息或操作 | CloudHarness 身份与来源 |
+|---|---|
+| `system/message`、`developer/message`、`request/header` | 首次请求写入 `system-prompt`，内容变化时追加新消息。压缩后能定位首个系统节点时，以 `reset=true` 单点替换该节点。已有工具集合发生增删时写入 `tool-registry`，先列 `tool-addition` 再列 `tool-removal`，有新增时 `headerSeq` 指向同一批次中在前的请求头。请求头的 `header.tools` 保存 `name`、`description` 和 `parameters`，CloudHarness 在其外保留 `systemText`、`systemHeadSeq` 和 `digest` 供恢复。Worker 仍从请求头恢复完整系统提示和工具，避免重复注入。 |
+| `user/message` | 真人输入使用输入事件 UUID 和 `source.kind=user`。子代理委派使用委派工具 UUID 和 `agent-message` 来源，`form=relay`，`senderSessionId` 指向发出委派的主会话 UUID。时间、运行时、技能、MCP、压缩指令与续跑消息保留生产者分配的身份和来源。图片、文档属于所属消息的内容块。 |
+| `assistant/message`、`tool/call` | 普通回复和中断前缀从该次模型请求的完整模型名取得 `source.kind=model`、`provider` 和 `model`。模型名保留供应商前缀。工具表的 `message_id` 指向发起调用的助手消息，`call_index` 保留批内次序，`call.id` 保留模型给出的调用 ID。 |
+| `tool/result` | 结果有独立的 `<tool UUID>:result` 消息 ID。成功、失败和媒体结果均从 `toolCallId` 派生 `source.kind=tool` 和 `source.callId`，解码校验两处调用 ID 一致。公开工具事件 ID 沿用 Events API 合同。 |
+| `compaction/start`、`compaction/summary`、`user/message`、`compaction/end` | 压缩成功后在同一事务追加整组事件。摘要计量记录与替换消息相邻，后者使用 `source.kind=compact-checkpoint`、`source.compactionId` 和外层 ID `compaction:<compaction_id>:checkpoint`。 |
+| `compaction/prune`、`tool/result` | 每个目标写一对相邻事件。后者保留原工具结果的 `turn`、`step`、原始消息引用、调用 ID、失败状态、附件，以及生产者提供的可选 `error` 与 `meta`。按原位置回放，保留原消息身份。 |
+| `image/offload` | 按原始 `entry_seq`、`message_id` 和消息内图片索引定位。图片加载只补齐模型请求中的媒体数据，保留原消息 ID、来源、附件引用和历史正文。 |
+| CloudHarness 的 `turn_discarded` | 按 Turn UUID 排除该轮消息及其可见身份，控制记录不产生模型消息。 |
+
+恢复后的 `MessageIDs`、消息、逻辑序号和时间按相同下标排列，经过内存命中、磁盘恢复和部分压缩仍保留对应关系。持久化只接受当前格式，拒绝缺少消息来源、旧的 `compaction-checkpoint` 名称、缺少压缩身份、缺少目标身份、仅保存裁剪参数的记录。模型回复须携带有序块和完整模型来源，工具结果的来源必须与调用身份一致。读取时不推断缺失字段。L2 JSONL 使用 v7，旧缓存失效后从数据库重建。数据库旧记录不迁移，也不自动删除。
+
+[编解码测试](../../../internal/cloudharness/ext/persistence/persistence_test.go)覆盖旧格式拒绝、来源冲突和中断前缀。[PostgreSQL 测试](../../../internal/db/harness_conversation_postgres_test.go)中的 `TestHarnessTranscriptEntryIdentityPostgres` 检查消息、裁剪、图片卸载和检查点的实际载荷以及折叠后的身份。[工作集测试](../../../internal/cloudharness/surface_test.go)覆盖摘要、工具裁剪、图片卸载和丢弃轮次的组合。[Worker 图片测试](../../../internal/harnessworker/image_offload_s3_test.go)使用内存对象存储检查引用、延迟加载与缓存命中。
+
 ## 写入边界
 
 基线的 [recordHarnessEventsTx](../../../internal/db/cloud_harness_turns.go) 已经能原子提交两份历史。第一阶段解决的是上游可以分别传入公开文本和模型正文，导致同一回复出现两种内容的问题。
@@ -32,7 +51,7 @@
 
 ### 普通助手文本
 
-在 `internal/codesessions` 内用[纯函数](../../../internal/codesessions/harness_assistant.go)从一次步骤结果派生公开内容和模型消息。预览位置决定公开分块顺序，公开文本只取 text 字段，thinking 只公开事件身份和类型。模型侧 `AssistantMessage` 与持久化统一采用有序 `assistant_blocks` 表示，Worker 仅上报有序 `AssistantBlocks`，旧的分散字段（`text`、`reasoning`、`calls` 及单数 `call`）仅在解码与旧提交边界做只读兼容并归一化为有序块。带结构化模型块时核对有序正文，兼容 Worker 将多块用换行合并的表示。主线程和子线程的普通回复正文冲突时，先按 `invalid_response` 提交请求结束事件，保留已有预览引用，再向 Worker 返回 `ErrProtocol`，避免其按成功路径继续。冲突正文不进入最终回复或模型历史。提交失败时优先返回实际写入错误。隐藏输出仍可提交模型消息。
+在 `internal/codesessions` 内用[纯函数](../../../internal/codesessions/harness_assistant.go)从一次步骤结果派生公开内容和模型消息。预览位置决定公开分块顺序，公开文本只取 text 字段，thinking 只公开事件身份和类型。Worker 上报有序 `AssistantBlocks` 和实际捕获的增量。持久化按 `entry_kind` 选择严格 DTO，并由 `cloudharness.ValidateMessage` / `cloudharness.ValidateEntryPayload` 统一在编解码边界校验块类型匹配与必填字段（所有 `UserMessage` 必须显式携带非空且非 `plugin` 的生产者 `source.kind`，真人输入使用 `source.kind = "user"`，系统合成消息如摘要、压缩续跑与上下文注入均使用各自生产者来源，非空 `source.form` 须属于受控 `ContextForm` 集合；未知非关键消息仍通过 `ignorable: true` 保留）。带结构化模型块时核对有序正文，兼容 Worker 将多块用换行合并的表示。主线程和子线程的普通回复正文冲突时，先按 `invalid_response` 提交请求结束事件，保留已有预览引用，再向 Worker 返回 `ErrProtocol`，避免其按成功路径继续。冲突正文不进入最终回复或模型历史。提交失败时优先返回实际写入错误。隐藏输出仍可提交模型消息。
 
 服务层准备附件、对象和协议载荷。纯映射不访问 DB、时钟或随机数。持久化层在锁内校验租约和状态、分配线程版本和 entry_seq，沿用原有事务及锁顺序。已提交事件在提交后通知，实时预览沿用现有协议。
 
@@ -88,6 +107,15 @@ sequenceDiagram
 
 ### 上下文压缩与模型历史恢复
 
+迁移 `00231` 与 `00232` 更新 PostgreSQL 事件类型约束与检查点索引。用户和工具的普通消息与替换事件共用类型。针对这两类事件，写入事务同时设置 `is_replacement`，检查点查询仅匹配替换型 `user/message`。SQL 不解析正文，以允许文本含 JSON 转义的空字符。事件名写入 `entry_kind`，新事件按 DeepSeek 的字段名编码，`surfaceOp` 和 `sourceEventSeqs` 放在 `entry_data`。外层 `entry_id` 仍为唯一记录身份。`message_id` 引用被替换的工具结果，`compacted_through_seq` 保留 CloudHarness 的逻辑覆盖边界。
+
+- 追加消息使用 `surfaceOp="append"`。`user/message` 的 `role`、`source`、`content` 直接位于载荷顶层，其余四类事件使用 `turn`、`step` 和 `message`。图片通过 `attachment.attachmentId` 指向私有附件。文档、文件来源等额外输入信息按需保留在 `input`，独立文本按需保留在 `inputText`。
+- 助手正文按原顺序保存 `reasoning`、`text` 和 `tool-call`。工具参数为字符串，私有回放信息进入 `source.replayState`。模型适配器按内容块收集文本、推理和工具参数增量，`stream` 保留起始毫秒和相邻增量间隔。无可用增量时写空数组。已报告的计量进入 `usage`，中断前缀带 `interrupted=true`。
+- 摘要覆盖水位与计量范围分开计算。按恢复后的工作集遍历，排除请求头、未知占位和受保护的首个系统节点，计入覆盖区间内的系统与工具变化消息。已有检查点和裁剪结果使用替换后的事件序号。没有有效目标时拒绝写入。
+- 单独裁剪按目标依次写入 `compaction/prune → tool/result`。计量事件保存 `shadowedRange`、按工作集顺序排列的 `shadowedSeqs` 和启发式估算 `shadowedTokenCount`。替换事件通过 `surfaceOp.op=replace` 和 `sourceEventSeqs` 指向同一目标，回放直接使用持久化的内容。预算和标记仅在写入时生效。
+- 摘要事务依次写入 `compaction/start → 保留区的裁剪事件对（可选） → compaction/summary → user/message → compaction/end`。开始和结束表示已提交的压缩边界。失败事务整组回滚。摘要记录包含原始摘要块、计量字段、模型路由、生成上限和可用的用量及模型输出。直接提供摘要的非模型写入使用 `local/provided-summary`。只有私有历史保留模型输出。
+- 检查点的 `sourceEventSeqs` 依次包含开始事件、摘要事件和被替换的工作集事件。后续压缩引用上一检查点或工具替换事件的物理序号。工作集的逻辑序号仍取原位置。`checkpoint_seq` 指向替换消息，`tail_seq` 继续推进到结束事件。恢复时拒绝残缺事件组、来源冲突与错误的替换范围。
+
 [独立压缩任务](../../../internal/harnessworker/compaction.go)处理整个已读工作集。[步内压缩](../../../internal/harnessworker/compaction_extensions.go)只覆盖一个前缀，保留后面的消息。两条路径都使用[同一份通知字段](../../../internal/managedagentsevents/compaction.go)，只公开事件 ID、类型和可选的压缩前 token 数。线程路由与处理时间按既有事件通道传递。摘要、裁剪目标和内部序号只进入模型侧。
 
 ```mermaid
@@ -105,9 +133,9 @@ flowchart TD
 ```
 
 - **独立任务**。内部完成帧的 `compacted_through_seq` 取自模型实际读取的 `TailSeq`。缺少边界、空白摘要或意外工具调用都不能完成压缩。[提交事务](../../../internal/db/harness_compaction.go)检查租约、任务与线程尾序号。读取后若有新增记录，整笔提交失败，避免将未读内容纳入摘要。该字段由同进程 Worker 和服务共同传递，无需迁移历史行。
-- **步内前缀**。只接受从索引零开始、终点落在已持久化消息上的摘要。保留区工具剪枝随检查点提交。响应丢失时按线程和压缩 ID 核对检查点正文、覆盖序号及紧邻的剪枝记录。失租或明确状态冲突时直接失败。无法确认时，[压缩引擎](../../../internal/cloudharness/ext/compaction/basic/engine.go)阻止步前继续或溢出重试。确认后才移动序号映射。例如原序号为 `[1,3,6,8,13]`，覆盖到 6 后变为 `[6,8,13]`，其中 6 代表摘要。同一步再次覆盖到索引 1 时，覆盖边界为 8。
+- **步内前缀**。只接受从索引零开始、终点落在已持久化消息上的摘要。保留区工具剪枝随检查点提交。响应丢失时按线程和压缩 ID 核对检查点正文、覆盖序号、事件组和裁剪后的实际结果。失租或明确状态冲突时直接失败。无法确认时，[压缩引擎](../../../internal/cloudharness/ext/compaction/basic/engine.go)阻止步前继续或溢出重试。确认后才移动序号映射。例如原序号为 `[1,3,6,8,13]`，覆盖到 6 后变为 `[6,8,13]`，其中 6 代表摘要。同一步再次覆盖到索引 1 时，覆盖边界为 8。
 - **恢复**。[数据库直读](../../../internal/db/harness_conversation_history.go)和[分层缓存](../../../internal/cloudharness/ext/persistence/tiered/cache.go)共用 [RestoreSurface](../../../internal/cloudharness/surface.go)。当前工作集必须完整覆盖 `(compacted_through_seq, tail_seq]`，折叠后的检查点位置、覆盖边界和尾序号必须与水位一致。缓存不一致时回源，权威记录仍不一致则返回错误。历史区间查询仍允许读取指定前缀。恢复按最新检查点生成一条摘要，再应用丢弃回合、图片卸载和工具剪枝规则。检查点自身的位置可以晚于保留消息。
-- **格式兼容**。[摘要恢复](../../../internal/cloudharness/ext/compaction/checkpoint.go)保留完整封装文本及已保存的压缩 ID，兼容直接以摘要标签包裹的旧记录。普通摘要沿用原有英文前缀，正文中提到开始标签不会改变消息来源。未存储的来源字段不做推断。
+- **摘要格式**。[摘要恢复](../../../internal/cloudharness/ext/compaction/checkpoint.go)保留完整封装文本及已保存的压缩 ID，不再为仅带摘要标签的旧文本提供特殊还原路径。普通摘要沿用原有英文前缀，正文中提到开始标签不会改变消息来源。未存储的来源字段不做推断。
 
 ### 多线程投递与子代理结果回传
 
@@ -195,7 +223,7 @@ sequenceDiagram
 ## 第四阶段验收
 
 - [压缩引擎测试](../../../internal/cloudharness/ext/compaction/basic/basic_test.go)验证未确认的摘要不能交给后续步骤。[Worker 测试](../../../internal/harnessworker/compaction_confirmation_test.go)覆盖失租、确认失败、响应丢失、剪枝冲突及连续压缩。[事件测试](../../../internal/codesessions/harness_model_result_test.go)核对线程和压缩 ID，检查公开字段不含摘要。
-- [恢复测试](../../../internal/db/harness_restore_test.go)覆盖错误水位、检查点身份及旧格式。[缓存测试](../../../internal/harnessworker/history_cache_test.go)比较冷加载、内存命中、重启后磁盘加载的消息和序号。
+- [恢复测试](../../../internal/db/harness_restore_test.go)覆盖错误水位和检查点身份。[缓存测试](../../../internal/harnessworker/history_cache_test.go)比较冷加载、内存命中、重启后磁盘加载的消息和序号。
 - 隔离 PostgreSQL 验收使用 `just test-integration ./internal/db -run '^TestHarness(CompactionAfterFinalText|CompactionAfterToolBatchAndContinue|SubagentCompactionPreservesReport|StepSummaryAtomic|StepSummaryIdempotentReplay|CompactionQueueConcurrent)Postgres$' -v`。检查过期边界回滚、工具续跑、子线程报告、重投及并发。归档对象恢复与跨实例交付另验。
 
 ## 第五阶段验收

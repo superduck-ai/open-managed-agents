@@ -50,7 +50,7 @@ func (r *compactionQueueReplay) prepare(more bool) error {
 	now := time.Now().UTC()
 	reply := SessionEvent{UUID: uuid.NewString(), ExternalID: "sevt_compact_reply", EventType: "agent.message", CreatedAt: now, ProcessedAt: now, Payload: json.RawMessage(`{"content":[{"type":"text","text":"answer"}]}`)}
 	events := []SessionEvent{reply}
-	completion := HarnessModelCompletion{Message: harness.TextAssistantMessage("answer"), UserText: "read", Compact: true, PreCompactionTokens: 160000}
+	completion := HarnessModelCompletion{Message: historyAssistant("answer"), UserText: "read", Compact: true, PreCompactionTokens: 160000}
 	if more {
 		calls := []harness.ToolCall{{ID: "toolu_read", Name: "Read", Arguments: `{"file_path":"/tmp/x"}`}}
 		completion.Message = toolCallAssistantMessage(calls...)
@@ -73,7 +73,7 @@ func (r *compactionQueueReplay) startTask(kind string) error {
 	if err != nil || task.Kind != kind {
 		return fmt.Errorf("task kind=%q: %v", task.Kind, err)
 	}
-	c, err := r.store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{TaskUUID: task.UUID, Kind: kind}, uuid.NewString(), time.Now().Add(time.Minute))
+	c, err := r.store.ClaimHarnessTurn(ctx, ref, HarnessTurnDelivery{InputUUID: task.InputUUID, TaskUUID: task.UUID, ToolUUID: task.ToolUUID, Kind: kind}, uuid.NewString(), time.Now().Add(time.Minute))
 	if err != nil {
 		return err
 	}
@@ -192,7 +192,7 @@ func (r *compactionQueueReplay) observe() (compactionQueueState, error) {
  (SELECT status FROM sessions WHERE uuid=$1),
  COALESCE((SELECT entry_seq FROM harness_conversation_history WHERE session_uuid=$1 AND entry_id=$2),0),
  COALESCE((SELECT compacted_through_seq FROM harness_thread_hierarchy WHERE session_uuid=$1 LIMIT 1),0),
- COALESCE((SELECT (entry_data::jsonb)->>'summary' FROM harness_conversation_history WHERE session_uuid=$1 AND entry_kind='compaction_checkpoint' ORDER BY entry_seq DESC LIMIT 1),'')`, ref.SessionUUID, r.refs[1].UUID).Scan(&s.Writes, &s.Resumed, &status, &nextSeq, &s.Cutoff, &summary)
+ COALESCE((SELECT entry_data::jsonb#>>'{content,0,text}' FROM harness_conversation_history WHERE session_uuid=$1 AND entry_kind='user/message' AND entry_data::jsonb#>>'{source,kind}'='compact-checkpoint' ORDER BY entry_seq DESC LIMIT 1),'')`, ref.SessionUUID, r.refs[1].UUID).Scan(&s.Writes, &s.Resumed, &status, &nextSeq, &s.Cutoff, &summary)
 	if err != nil {
 		return s, err
 	}

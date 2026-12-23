@@ -47,10 +47,7 @@ func (w *Worker) loadTurnStepInput(ctx context.Context, claim db.HarnessTurnClai
 		return cloudharness.StepInput{}, err
 	}
 	blocks := codesessions.HarnessUserBlocks(prepared)
-	user, err := w.normalizeTurnInputImages(ctx, claim.Lease.Ref, cloudharness.UserMessage{
-		Text:   restored.Text,
-		Blocks: blocks,
-	})
+	user, err := w.normalizeTurnInputImages(ctx, claim.Lease.Ref, cloudharness.NewUserMessage(restored.Text, blocks))
 	if err != nil {
 		return cloudharness.StepInput{}, err
 	}

@@ -2,7 +2,6 @@ package harnessworker
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"reflect"
@@ -12,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/compaction"
+	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence"
 	"github.com/superduck-ai/open-managed-agents/internal/cloudharness/ext/persistence/jsonl"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
@@ -55,6 +55,10 @@ func (f *fakeHistoryStore) resetCounters() {
 func (f *fakeHistoryStore) appendText(id string, msg cloudharness.Message) {
 	f.exists = true
 	seq := int64(len(f.entries) + 1)
+	if a, ok := msg.(cloudharness.AssistantMessage); ok && a.Source == nil {
+		a.Source = cloudharness.ModelSource("test/model")
+		msg = a
+	}
 	raw, err := db.EncodeHarnessConversationMessage(msg)
 	if err != nil {
 		panic(err)
@@ -79,30 +83,16 @@ func (f *fakeHistoryStore) appendText(id string, msg cloudharness.Message) {
 func (f *fakeHistoryStore) appendCheckpoint(throughSeq int64, summary string) int64 {
 	f.exists = true
 	seq := int64(len(f.entries) + 1)
-	timeMs := 1734000000000 + seq*1000
-	cp := &cloudharness.CompactionCheckpointPayload{
-		CompactedThroughSeq: throughSeq,
-		Summary:             summary,
+	seq += 2
+	event := cloudharness.SummaryEvent{CompactionID: fmt.Sprintf("cmp-%d", seq), SummaryModel: cloudharness.SummaryModel{Provider: "test", Model: "test/model"}, Summary: []cloudharness.SummaryBlock{{Type: "text", Text: summary}}, ShadowPrice: cloudharness.ShadowPrice{Range: cloudharness.ShadowRange{Start: throughSeq, End: throughSeq}, Seqs: []int64{throughSeq}, Tokens: 10}}
+	for _, entry := range cloudharness.NewCompactionGroup(seq-2, throughSeq, nil, event, summary, nil) {
+		entry.TimeMs = 1734000000000 + entry.Seq*1000
+		raw, err := persistence.EncodeEntryPayload(nil, entry)
+		if err != nil {
+			panic(err)
+		}
+		f.entries = append(f.entries, db.HarnessSequencedEntry{Seq: entry.Seq, ID: entry.ID, Kind: entry.Kind, TimeMs: entry.TimeMs, RawData: raw, Entry: entry})
 	}
-	raw, err := json.Marshal(cp)
-	if err != nil {
-		panic(err)
-	}
-	id := fmt.Sprintf("cp-%d", seq)
-	f.entries = append(f.entries, db.HarnessSequencedEntry{
-		Seq:     seq,
-		ID:      id,
-		Kind:    cloudharness.EntryKindCompactionCheckpoint,
-		TimeMs:  timeMs,
-		RawData: string(raw),
-		Entry: cloudharness.SequencedEntry{
-			Seq:        seq,
-			ID:         id,
-			Kind:       cloudharness.EntryKindCompactionCheckpoint,
-			TimeMs:     timeMs,
-			Checkpoint: cp,
-		},
-	})
 	f.checkpointSeq = seq
 	f.compactedThroughSeq = throughSeq
 	return seq
@@ -162,7 +152,7 @@ func TestConversationCacheColdExactDeltaAndPartialCompaction(t *testing.T) {
 	store := &fakeHistoryStore{}
 	sessionUUID := uuid.NewString()
 	threadID := cloudharness.ThreadID(sessionUUID)
-	store.appendText("m1", cloudharness.UserMessage{Text: "hello"})
+	store.appendText("m1", cloudharness.NewUserMessage("hello", nil))
 	store.appendText("m2", cloudharness.TextAssistantMessage("world"))
 
 	first, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark())
@@ -180,13 +170,13 @@ func TestConversationCacheColdExactDeltaAndPartialCompaction(t *testing.T) {
 		t.Fatalf("HasMessageID hit = (%t, %v, calls=%d)", found, err, store.hasMessageCalls)
 	}
 
-	store.appendText("m3", cloudharness.UserMessage{Text: "follow-up"})
+	store.appendText("m3", cloudharness.NewUserMessage("follow-up", nil))
 	delta, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark())
 	if err != nil || store.rangeCalls != 1 || len(delta.Messages) != 3 || !reflect.DeepEqual(delta.MessageSeqs, []int64{1, 2, 3}) {
 		t.Fatalf("delta sync = (rangeCalls=%d, seqs=%v, err=%v)", store.rangeCalls, delta.MessageSeqs, err)
 	}
 
-	cp1 := store.appendCheckpoint(2, "<compacted-summary>summary v1</compacted-summary>")
+	cp1 := store.appendCheckpoint(2, compaction.FrameSummary("summary v1"))
 	compacted, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark())
 	if err != nil || len(compacted.Messages) != 2 || compacted.CheckpointSeq != cp1 || !reflect.DeepEqual(compacted.MessageSeqs, []int64{2, 3}) {
 		t.Fatalf("partial compaction = (cp=%d, seqs=%v, err=%v)", compacted.CheckpointSeq, compacted.MessageSeqs, err)
@@ -195,7 +185,7 @@ func TestConversationCacheColdExactDeltaAndPartialCompaction(t *testing.T) {
 		t.Fatalf("SummaryUpTo = %v, want 2", compacted.SummaryUpTo)
 	}
 
-	cp2 := store.appendCheckpoint(2, "<compacted-summary>summary v2</compacted-summary>")
+	cp2 := store.appendCheckpoint(2, compaction.FrameSummary("summary v2"))
 	revised, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark())
 	if err != nil || len(revised.Messages) != 2 || revised.CheckpointSeq != cp2 || !reflect.DeepEqual(revised.MessageSeqs, []int64{2, 3}) {
 		t.Fatalf("revised summary = (cp=%d, seqs=%v, err=%v)", revised.CheckpointSeq, revised.MessageSeqs, err)
@@ -229,7 +219,7 @@ func TestConversationCacheHandlesCorruptL2AndSyncCommitted(t *testing.T) {
 	store := &fakeHistoryStore{}
 	sessionUUID := uuid.NewString()
 	threadID := cloudharness.ThreadID(sessionUUID)
-	store.appendText("m1", cloudharness.UserMessage{Text: "first"})
+	store.appendText("m1", cloudharness.NewUserMessage("first", nil))
 
 	if _, err := cache.Load(ctx, store, sessionUUID, threadID, store.watermark()); err != nil {
 		t.Fatal(err)
@@ -255,17 +245,10 @@ func TestConversationCacheHandlesCorruptL2AndSyncCommitted(t *testing.T) {
 
 func TestConversationCacheCheckpointIdentityAfterRestart(t *testing.T) {
 	store := &fakeHistoryStore{}
-	store.appendText("one", cloudharness.UserMessage{Text: "original"})
+	store.appendText("one", cloudharness.NewUserMessage("original", nil))
 	store.appendText("two", cloudharness.TextAssistantMessage("retained"))
-	want := compaction.CheckpointMessage("private", "cmp", "")
+	want := compaction.CheckpointMessage("private", "cmp-5", "")
 	store.appendCheckpoint(1, want.Text)
-	cp := &store.entries[2]
-	cp.Entry.Checkpoint.CompactionID = "cmp"
-	data, err := json.Marshal(cp.Entry.Checkpoint)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cp.RawData = string(data)
 	opts := HistoryCacheOptions{MemoryMaxBytes: 1 << 20, DiskDir: t.TempDir(), DiskMaxBytes: 4 << 20}
 	session := uuid.NewString()
 	thread := cloudharness.ThreadID(session)
@@ -276,7 +259,7 @@ func TestConversationCacheCheckpointIdentityAfterRestart(t *testing.T) {
 		}
 		store.resetCounters()
 		got, err := cache.Load(t.Context(), store, session, thread, store.watermark())
-		if err != nil || !reflect.DeepEqual(got.Messages, []cloudharness.Message{want, store.entries[1].Entry.Message}) || !reflect.DeepEqual(got.MessageSeqs, []int64{1, 2}) || got.CheckpointSeq != 3 || got.TailSeq != 3 || got.CompactedThroughSeq != 1 || (mode != "cold" && store.rangeCalls != 0) {
+		if err != nil || !reflect.DeepEqual(got.Messages, []cloudharness.Message{want, store.entries[1].Entry.Message}) || !reflect.DeepEqual(got.MessageSeqs, []int64{1, 2}) || got.CheckpointSeq != 5 || got.TailSeq != 6 || got.CompactedThroughSeq != 1 || (mode != "cold" && store.rangeCalls != 0) {
 			t.Fatalf("%s history=%+v loads=%d err=%v", mode, got, store.rangeCalls, err)
 		}
 	}

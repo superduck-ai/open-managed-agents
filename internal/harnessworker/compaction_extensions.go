@@ -153,7 +153,12 @@ func (w *Worker) newCompactionRuntime(exec *stepExecution) (*workerCompactionRun
 		toolPrune:    toolPruneEngine,
 		imageOffload: imgEngine,
 	}
+	var cooldown compactionbasic.PressureCooldown
+	if w != nil && w.pressureFailures != nil {
+		cooldown = w.pressureFailures.check
+	}
 	basicEngine, err := compactionbasic.NewEngine(compactionbasic.Options{
+		PressureCooldown: cooldown,
 		Priority:         compactionBasicPriority,
 		PreStepPriority:  compactionBasicPreStepPriority,
 		Config:           cfg,
@@ -244,6 +249,7 @@ func (w *Worker) persistImageOffloadDecision(ctx context.Context, exec *stepExec
 			continue
 		}
 		dbTargets = append(dbTargets, cloudharness.ImageOffloadTarget{
+			MessageID:    exec.historySeqs.messageID(target.MessageIndex),
 			EntrySeq:     seq,
 			ImageIndexes: target.ImageIndexes,
 		})
@@ -388,6 +394,7 @@ func (w *Worker) summarizeCompactionRegion(ctx context.Context, exec *stepExecut
 	}
 	return compactionbasic.SummaryResult{
 		Summary:   res.summary,
+		RawOutput: res.output,
 		Provider:  input.Provider,
 		Model:     input.Model,
 		MaxTokens: int(summaryCfg.maxOutputTokens),
@@ -463,7 +470,7 @@ func (w *Worker) handleInStepCompacted(ctx context.Context, exec *stepExecution,
 	if exec == nil || !w.persistInStepSummary(ctx, exec, event) {
 		return false
 	}
-	exec.historySeqs.advanceCompaction(event.OriginalEnd)
+	exec.historySeqs.advanceCompaction(event.OriginalEnd, event.Result.CompactionID)
 	exec.resetImageOffload(event.ThreadID)
 	exec.resetToolPrune(event.ThreadID)
 	if exec.compaction != nil && exec.compaction.tokenMeter != nil {
@@ -484,7 +491,7 @@ func (w *Worker) persistInStepToolPrunes(
 	if exec.compaction != nil && exec.compaction.pruner != nil {
 		cfg = exec.compaction.pruner.Config()
 	}
-	dbTargets, memTargets := buildToolPruneTargets(cfg, exec.historySeqs.seqs, event.Pruned, 0)
+	dbTargets, memTargets := buildToolPruneTargets(cfg, exec.historySeqs, event.Pruned, 0)
 	if exec.compaction != nil && exec.compaction.toolPrune != nil && len(memTargets) > 0 {
 		exec.compaction.toolPrune.Record(event.ThreadID, memTargets)
 	}
@@ -538,9 +545,10 @@ func (w *Worker) persistInStepSummary(
 	if exec.compaction != nil && exec.compaction.pruner != nil {
 		cfg = exec.compaction.pruner.Config()
 	}
-	retainedDBTargets, _ := buildToolPruneTargets(cfg, exec.historySeqs.seqs, event.Pruned, upToSeq)
+	retainedDBTargets, _ := buildToolPruneTargets(cfg, exec.historySeqs, event.Pruned, upToSeq)
 	framed := compaction.FrameSummary(event.Result.Summary)
 	summary := &db.HarnessStepSummary{
+		Facts:              db.HarnessSummaryFacts{Text: event.Result.Summary, Turn: new(int64(exec.params.claim.TurnNumber)), Model: cloudharness.NewSummaryModel(event.Result.Provider, event.Result.Model, int64(event.Result.MaxTokens), event.Result.Usage, event.Result.RawOutput)},
 		ThreadID:           event.ThreadID,
 		CompactionID:       event.Result.CompactionID,
 		Summary:            framed,
@@ -572,7 +580,7 @@ func resolveToolPruneStore(params stepParams) toolPruneStateStore {
 
 func buildToolPruneTargets(
 	cfg pruner.ResolvedConfig,
-	loadedSeqs []int64,
+	history stepHistorySeqs,
 	res compaction.PruneResult,
 	minSeqExclusive int64,
 ) ([]cloudharness.ToolPruneTarget, []pruner.ProjectionTarget) {
@@ -593,14 +601,12 @@ func buildToolPruneTargets(
 				TailChars:    cfg.TailChars,
 			})
 		}
-		if item.Index >= len(loadedSeqs) {
-			continue
-		}
-		seq := loadedSeqs[item.Index]
-		if seq <= 0 || seq <= minSeqExclusive {
+		seq, ok := history.seqAt(item.Index)
+		if !ok || seq <= minSeqExclusive {
 			continue
 		}
 		dbTargets = append(dbTargets, cloudharness.ToolPruneTarget{
+			MessageID:     history.messageID(item.Index),
 			EntrySeq:      seq,
 			CallID:        string(item.CallID),
 			HeadChars:     cfg.HeadChars,

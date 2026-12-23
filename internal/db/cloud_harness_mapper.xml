@@ -720,7 +720,7 @@
                 metadata - '_oma_runtime_user_uuid' AS metadata,
                 metadata-&gt;&gt;'_oma_runtime_user_uuid' AS runtime_user_uuid,
                 execution_runtime, vault_ids, status, budget, budget_reached_at, budget_removed_at,
-                usage, stats, CAST(NULL AS jsonb) AS activity, outcome_evaluations,
+                usage, stats, activity_active_threads, activity_union_micros, activity_sum_micros, activity_last_at, runtime_running_since, outcome_evaluations,
                 created_at, updated_at, archived_at, deleted_at
             FROM sessions
             WHERE workspace_uuid = #{params.Ref.WorkspaceUUID}
@@ -872,7 +872,11 @@
             h.latest_message_at,
             NOW() AS server_now,
             COALESCE(t.token_anchor, CAST('{}' AS jsonb)) AS token_anchor,
-            s.activity AS s_activity,
+            s.activity_active_threads AS s_activity_active_threads,
+            s.activity_union_micros AS s_activity_union_micros,
+            s.activity_sum_micros AS s_activity_sum_micros,
+            s.activity_last_at AS s_activity_last_at,
+            s.runtime_running_since AS s_runtime_running_since,
             s.uuid AS s_uuid,
             s.external_id AS s_external_id,
             s.organization_uuid AS s_organization_uuid,

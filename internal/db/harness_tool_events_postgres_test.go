@@ -251,7 +251,7 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 			t.Fatal(err)
 		}
 		if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-			UserText: "Start", Message: harness.NewAssistantMessage([]harness.
+			UserText: "Start", Message: historyBlocks([]harness.
 					AssistantBlock{harness.
 					ToolCallAssistantBlock(firstCall), harness.ToolCallAssistantBlock(secondCall)}),
 
@@ -322,7 +322,7 @@ func TestSettleWaitingHarnessToolMultiToolAndSubagentAndCompactionPostgres(t *te
 			t.Fatal(err)
 		}
 		if _, err := store.RecordHarnessModelEvents(ctx, initial.Lease, initial.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
-			UserText: "Start", Message: harness.NewAssistantMessage([]harness.
+			UserText: "Start", Message: historyBlocks([]harness.
 					AssistantBlock{harness.
 					ToolCallAssistantBlock(delegateCall), harness.ToolCallAssistantBlock(bashCall)}),
 

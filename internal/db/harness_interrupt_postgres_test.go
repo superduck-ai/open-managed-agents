@@ -171,7 +171,7 @@ func TestHarnessInterruptSubagentResumesParentPostgres(t *testing.T) {
 	if err := store.RenewHarnessTurn(ctx, child.Lease, time.Now().Add(time.Minute)); !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("old child worker could renew after stop: %v", err)
 	}
-	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{Message: harness.TextAssistantMessage("late")}); !errors.Is(err, ErrWorkerEpochMismatch) {
+	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{Message: historyAssistant("late")}); !errors.Is(err, ErrWorkerEpochMismatch) {
 		t.Fatalf("old child worker could commit after stop: %v", err)
 	}
 	if state, err := store.HarnessTurnState(ctx, child.Lease.Ref); err != nil || state != HarnessInterrupted {
@@ -212,7 +212,7 @@ func TestHarnessInterruptRequiresActionSubagentDoesNotResumeParentPostgres(t *te
 		t.Fatal(err)
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, child.Lease, child.CodeSession, HarnessModelEnd, []SessionEvent{asked}, &HarnessModelCompletion{
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(harness.ToolCall{ID: "child-ask-read",
 				Name: "Read", Arguments: `{"file_path":"/tmp/ask.txt"}`,
@@ -331,7 +331,7 @@ func TestHarnessInterruptMidMultiToolBatchPostgres(t *testing.T) {
 	}
 	if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 		UserText: "Read both",
-		Message: harness.NewAssistantMessage([]harness.
+		Message: historyBlocks([]harness.
 			AssistantBlock{harness.
 			ToolCallAssistantBlock(firstCall), harness.ToolCallAssistantBlock(secondCall)}),
 
@@ -383,7 +383,7 @@ func TestHarnessInterruptToolRecoveryStatesPostgres(t *testing.T) {
 		}
 		if _, err := store.RecordHarnessModelEvents(ctx, parent.Lease, parent.CodeSession, HarnessModelEnd, nil, &HarnessModelCompletion{
 			UserText: "Run three tools",
-			Message: harness.NewAssistantMessage([]harness.
+			Message: historyBlocks([]harness.
 				AssistantBlock{harness.
 				ToolCallAssistantBlock(doneCall), harness.ToolCallAssistantBlock(dispatchedCall),
 				harness.ToolCallAssistantBlock(queuedCall)},
@@ -648,7 +648,7 @@ func TestHarnessInterruptActiveWithQueuedTurnLifecyclePostgres(t *testing.T) {
 	}
 	finished, err := store.RecordHarnessModelEvents(ctx, secondClaim.Lease, secondClaim.CodeSession, HarnessModelEnd, []SessionEvent{reply}, &HarnessModelCompletion{
 		UserText: "queued",
-		Message:  harness.TextAssistantMessage("queued turn ok"),
+		Message:  historyAssistant("queued turn ok"),
 	})
 	if err != nil {
 		t.Fatal(err)

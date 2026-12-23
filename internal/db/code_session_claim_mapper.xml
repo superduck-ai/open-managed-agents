@@ -4,6 +4,19 @@
         "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
 
 <mapper namespace="CodeSessionClaimMapper">
+    <sql id="retryBackoff">
+        LEAST(5 * POWER(2, GREATEST(worker_claim_attempts - 1, 0)), 300) * INTERVAL '1 second'
+    </sql>
+
+    <sql id="releasedIdleClaim">
+        worker_claim_requested_at IS NULL
+        AND worker_claimed_by IS NOT NULL
+        AND worker_lease_expires_at IS NULL
+        AND worker_registered_at IS NOT NULL
+        AND worker_status = 'idle'
+        AND NOT worker_turn_started
+    </sql>
+
     <select id="LockNextClaimable" result="optional" resultType="codeSessionClaimCandidateRow">
         SELECT cs.uuid, cs.external_id, cs.organization_uuid, cs.workspace_uuid, cs.session_external_id,
                cs.current_worker_epoch, cs.worker_claim_attempts, cs.worker_claim_requested_at,
@@ -22,7 +35,8 @@
           AND (cs.worker_lease_expires_at IS NULL
                OR cs.worker_lease_expires_at + #{leaseGraceMicros} * INTERVAL '1 microsecond' &lt; NOW())
           AND (cs.worker_claim_requested_at IS NOT NULL OR s.status IN ('running', 'rescheduling'))
-        ORDER BY COALESCE(cs.worker_claim_requested_at, cs.worker_lease_expires_at, cs.updated_at) ASC, cs.uuid ASC
+        ORDER BY (cs.worker_claim_requested_at IS NULL) ASC,
+                 COALESCE(cs.worker_claim_requested_at, cs.worker_lease_expires_at, cs.updated_at) ASC, cs.uuid ASC
         LIMIT 1
         FOR UPDATE OF cs SKIP LOCKED
     </select>
@@ -32,6 +46,7 @@
         SET current_worker_epoch = current_worker_epoch + 1,
             oauth_access_token_hash = #{params.OAuthAccessTokenHash,sensitive=true},
             worker_lease_expires_at = NULL,
+            worker_registered_at = NULL,
             connection_status = 'disconnected',
             idle_since = NULL,
             worker_claimed_by = #{params.WorkerID},
@@ -46,7 +61,7 @@
         UPDATE code_sessions
         SET current_worker_epoch = current_worker_epoch + CASE WHEN worker_claimed_by IS NULL THEN 0 ELSE 1 END,
             worker_claimed_by = NULL,
-            worker_claim_requested_at = NULL,
+            worker_claim_requested_at = CASE WHEN worker_claimed_by IS NULL THEN worker_claim_requested_at END,
             worker_lease_expires_at = NULL,
             connection_status = 'disconnected',
             worker_claim_expires_at = #{holdUntil},
@@ -62,7 +77,7 @@
             updated_at = NOW()
         WHERE uuid = #{uuid}
           AND current_worker_epoch = #{epoch}
-          AND worker_claim_requested_at IS NULL
+          AND worker_claimed_by IS NULL
     </update>
 
     <update id="FailPermanently" result="returning" resultType="failedCodeSessionClaimRow">
@@ -90,7 +105,7 @@
             <choose>
                 <when test="params.Kind == 'retry'">
                     worker_claim_requested_at = COALESCE(worker_claim_requested_at, NOW()),
-                    worker_claim_expires_at = NOW() + LEAST(5 * POWER(2, GREATEST(worker_claim_attempts - 1, 0)), 300) * INTERVAL '1 second',
+                    worker_claim_expires_at = NOW() + <include refid="retryBackoff"/>,
                 </when>
                 <when test="params.Kind == 'handoff'">
                     worker_claim_requested_at = COALESCE(worker_claim_requested_at, NOW()),
@@ -98,7 +113,25 @@
                     worker_claim_attempts = GREATEST(worker_claim_attempts - 1, 0),
                 </when>
                 <otherwise>
-                    worker_claim_expires_at = NOW(),
+                    worker_claim_expires_at = CASE
+                        WHEN worker_claim_requested_at IS NULL
+                          AND worker_status = 'idle'
+                          AND NOT worker_turn_started
+                          AND EXISTS (
+                              SELECT 1 FROM sessions s
+                              WHERE s.uuid = code_sessions.session_uuid
+                                AND s.organization_uuid = code_sessions.organization_uuid
+                                AND s.workspace_uuid = code_sessions.workspace_uuid
+                                AND s.status IN ('running', 'rescheduling')
+                                AND s.deleted_at IS NULL
+                          )
+                        THEN NOW() + <include refid="retryBackoff"/>
+                        ELSE NOW()
+                    END,
+                    worker_claim_attempts = CASE
+                        WHEN worker_claim_requested_at IS NOT NULL AND worker_registered_at IS NOT NULL THEN 0
+                        ELSE worker_claim_attempts
+                    END,
                 </otherwise>
             </choose>
             updated_at = NOW()
@@ -120,6 +153,8 @@
         UPDATE code_sessions
         SET worker_claim_trace_parent = CASE WHEN worker_claim_requested_at IS NULL THEN #{traceParent} ELSE worker_claim_trace_parent END,
             worker_claim_requested_at = COALESCE(worker_claim_requested_at, NOW()),
+            worker_claim_expires_at = CASE WHEN <include refid="releasedIdleClaim"/> THEN NULL ELSE worker_claim_expires_at END,
+            worker_claim_attempts = CASE WHEN <include refid="releasedIdleClaim"/> THEN 0 ELSE worker_claim_attempts END,
             updated_at = NOW()
         WHERE organization_uuid = #{organizationUUID}
           AND workspace_uuid = #{workspaceUUID}

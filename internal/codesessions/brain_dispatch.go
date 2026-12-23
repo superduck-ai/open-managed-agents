@@ -95,6 +95,8 @@ func (s *Service) DispatchWorker(ctx context.Context, session db.Session, codeSe
 
 func (s *Service) notifyBrainWork(ctx context.Context, codeSessionID string) {
 	if signal := s.brainWorkSignal(); signal != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), brainClaimPollInterval)
+		defer cancel()
 		if err := signal.NotifyBrainWork(ctx); err != nil {
 			s.logger.WarnContext(ctx, "notify brain workers", "code_session_id", codeSessionID, "error", err)
 		}
@@ -226,6 +228,8 @@ func (s *Service) claimNextBrainWorker(ctx context.Context, workerID string, dea
 }
 
 func (s *Service) failExhaustedBrainClaim(ctx context.Context, claim db.CodeSessionClaim) {
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), claim.ClaimExpiresAt)
+	defer cancel()
 	now := formatTime(time.Now().UTC())
 	seed := "brain-claim-exhausted:" + strconv.FormatInt(claim.WorkerEpoch, 10)
 	payloads := make([]json.RawMessage, 0, 2)

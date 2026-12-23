@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
@@ -30,20 +31,22 @@ func sessionInputRequest(key string, events []byte) (*db.SessionInputRequest, er
 }
 
 func (h *Handler) deliverSessionInputChanges(w http.ResponseWriter, r *http.Request, session db.Session, changes db.SessionEventChanges, request *db.SessionInputRequest) error {
+	ctx, cancel := sessionInputHandoffContext(r.Context())
+	defer cancel()
 	if !changes.Replayed {
-		h.codeSessions.PurgeWorkerEvents(r.Context(), changes.RetiredCodeSessionIDs)
-		recordAcceptedSessionEvents(r.Context(), changes.Events)
-		h.publishSessionEvents(r.Context(), changes.Events)
-		h.enqueueWebhooksForSessionEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, changes.Events)
+		h.codeSessions.PurgeWorkerEvents(ctx, changes.RetiredCodeSessionIDs)
+		recordAcceptedSessionEvents(ctx, changes.Events)
+		h.publishSessionEvents(ctx, changes.Events)
+		h.enqueueWebhooksForSessionEvents(ctx, session.WorkspaceUUID, session.ExternalID, changes.Events)
 	}
 	if !changes.InputHandoffCompleted {
-		if err := queueSessionInputChanges(r.Context(), session, changes, h.codeSessions.QueuePublicSessionEvents); err != nil {
-			h.logger.ErrorContext(r.Context(), "queue session events for code session", "session_id", session.ExternalID, "error", err)
-			recordSessionHandoffFailure(r.Context(), err)
+		if err := queueSessionInputChanges(ctx, session, changes, h.codeSessions.QueuePublicSessionEvents); err != nil {
+			h.logger.ErrorContext(ctx, "queue session events for code session", "session_id", session.ExternalID, "error", err)
+			recordSessionHandoffFailure(ctx, err)
 			return queueCodeSessionEventsError(err)
 		}
 		if request != nil {
-			if err := h.db.CompleteSessionInputRequestHandoff(r.Context(), session, *request); err != nil {
+			if err := h.db.CompleteSessionInputRequestHandoff(ctx, session, *request); err != nil {
 				return mapSessionLoadError(err, session.ExternalID)
 			}
 		}
@@ -73,4 +76,8 @@ func queueSessionInputChanges(ctx context.Context, session db.Session, changes d
 		}
 	}
 	return nil
+}
+
+func sessionInputHandoffContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 }

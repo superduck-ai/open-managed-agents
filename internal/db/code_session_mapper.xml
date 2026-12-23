@@ -375,7 +375,14 @@
             connection_status = 'connected',
             last_worker_connected_at = #{params.Now},
             last_worker_activity_at = #{params.Now},
-            worker_claim_attempts = 0,
+            worker_claim_attempts = CASE
+                WHEN worker_turn_started OR #{params.TurnStarted} OR #{params.WorkerStatus} = 'requires_action' THEN 0
+                ELSE worker_claim_attempts
+            END,
+            worker_claim_requested_at = CASE
+                WHEN #{params.TurnStarted} OR #{params.WorkerStatus} = 'requires_action' THEN NULL
+                ELSE worker_claim_requested_at
+            END,
             updated_at = #{params.Now}
         WHERE uuid = #{params.UUID}
         RETURNING

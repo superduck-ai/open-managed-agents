@@ -7471,7 +7471,7 @@
           "id": "Panel_brain_3",
           "type": "metric",
           "title": "舰队利用率",
-          "description": "活跃会话 / 各节点 OMA_BRAIN_MAX_SESSIONS 之和；持续接近 100% 时新会话会排队",
+          "description": "活跃会话 / 各节点有效容量之和，容量取 max_sessions 与 max_active_sessions 的较小值；持续接近 100% 时新会话会排队",
           "config": {
             "show_legends": true,
             "legends_position": "bottom",

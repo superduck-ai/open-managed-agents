@@ -29,7 +29,7 @@ export async function startWorkers(
   ctx: Context, api: OmaApi, client: CcrClient, claims: ClaimClient, options: WorkerOptions,
 ): Promise<void> {
   const { maxSessions } = options;
-  const maxActiveSessions = options.maxActiveSessions ?? maxSessions;
+  const maxActiveSessions = Math.min(maxSessions, options.maxActiveSessions ?? maxSessions);
   const abort = new AbortController();
   const sessions = new Map<string, CcrSession>();
   const running = new Set<Promise<void>>();
@@ -139,7 +139,7 @@ export async function startWorkers(
   };
   ctx.on("oma/shutdown-drain", () => draining ??= drainSessions());
   ctx.effect(() => async () => {
-    if (capacityReported) brainMetrics().sessionsCapacity.add(-maxSessions);
+    if (capacityReported) brainMetrics().sessionsCapacity.add(-maxActiveSessions);
     abort.abort();
     clearInterval(timer);
     const current = [...sessions.values()];
@@ -160,7 +160,7 @@ export async function startWorkers(
   await ready.promise;
   console.info("oma-brain-dsh ready");
   brainMetrics().sessionsActive.add(0);
-  brainMetrics().sessionsCapacity.add(maxSessions);
+  brainMetrics().sessionsCapacity.add(maxActiveSessions);
   capacityReported = true;
   workerDiagnostic("info", "oma_brain_ready", {
     max_sessions: maxSessions,

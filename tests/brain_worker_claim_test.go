@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/config"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessions"
@@ -558,5 +559,31 @@ func TestBrainClaimChildFailureCannotSettlePrimaryInput(t *testing.T) {
 	postCodeSessionWorkerEvents(t, app, code.ExternalID, internalPayloadRequest(epoch, `{"type":"result","uuid":"primary-result","is_error":false}`))
 	if status := retrieveSession(t, app, public.ExternalID, defaultTestKey).Status; status != "running" {
 		t.Fatalf("child failure bypassed pending primary input: %s", status)
+	}
+}
+
+func TestBrainClaimCanceledReleaseFinishesExhaustion(t *testing.T) {
+	app := newBrainClaimApp(t)
+	code, public := prepareBrainClaimSession(t, app)
+	setBrainClaimSessionStatus(t, app, code, "running")
+	first, found := claimBrainWorker(t, app, "failed", 0)
+	if !found {
+		t.Fatal("missing initial claim")
+	}
+	service := newCodeSessionService(app, nil, nil)
+	handler := sessions.NewHandler(app.cfg, app.db, service, nil, nil, app.vaultSecrets, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	handler.WithSessionEventObserver(cancelAfterCommit{cancel})
+	if err := service.ReleaseBrainClaim(ctx, code.ExternalID, "failed", first.WorkerEpoch, codesessions.BrainClaimPermanent); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("release was not canceled")
+	}
+	assertBrainClaimFailurePublished(t, app, code, public)
+	sendSessionEvents(t, app, public.ExternalID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"try again"}]}]}`, defaultTestKey)
+	if _, found := claimBrainWorker(t, app, "next", 0); !found {
+		t.Fatal("canceled release left a hold blocking the next turn")
 	}
 }

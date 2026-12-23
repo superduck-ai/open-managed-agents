@@ -316,10 +316,20 @@
         ORDER BY e.session_uuid, e.processed_at ASC, e.id ASC
     </select>
     <select id="HasInputBlockingIdle" result="scalar" resultType="bool">
-        SELECT EXISTS (SELECT 1 FROM session_events
-        WHERE workspace_uuid = #{workspaceUUID} AND session_external_id = #{sessionExternalID}
-        AND thread_external_id = #{threadID} AND event_type = 'user.message'
-        AND processed_at IS NULL AND deleted_at IS NULL)
+        SELECT EXISTS (SELECT 1 FROM session_events pending
+        WHERE pending.workspace_uuid = #{workspaceUUID} AND pending.session_external_id = #{sessionExternalID}
+        AND pending.thread_external_id = #{threadID} AND pending.event_type = 'user.message'
+        AND pending.processed_at IS NULL AND pending.deleted_at IS NULL
+        AND NOT EXISTS (
+            SELECT 1 FROM session_events failed
+            WHERE failed.workspace_uuid = pending.workspace_uuid
+              AND failed.session_uuid = pending.session_uuid
+              AND failed.thread_uuid = pending.thread_uuid
+              AND failed.event_type = 'session.thread_status_idle'
+              AND failed.payload-&gt;&gt;'session_thread_id' = pending.thread_external_id
+              AND failed.payload-&gt;'stop_reason'-&gt;&gt;'type' = 'retries_exhausted'
+              AND failed.deleted_at IS NULL AND failed.id &gt; pending.id
+        ))
         AND NOT EXISTS (
             SELECT 1 FROM session_events interrupted
             WHERE interrupted.workspace_uuid = #{workspaceUUID}

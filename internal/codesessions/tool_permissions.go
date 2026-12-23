@@ -530,7 +530,7 @@ func (s *Service) queueControlResponseForCustomToolResult(ctx context.Context, c
 		}
 	}
 	if sandboxOAuthRequest(request) {
-		return true, s.publishToolHandoff(ctx, codeSession, request.PublicEventID, true, func(db.CodeSession) error { return nil })
+		return true, s.publishInboundHandoff(ctx, codeSession, request.PublicEventID, true, func(db.CodeSession) error { return nil })
 	}
 	if payload.IsError && len(payload.Content) == 0 {
 		payload.Content = []selfHostedToolContent{{Type: "text", Text: "User declined to answer."}}

@@ -25,6 +25,7 @@ func TestChannelInputMapperScopesAndPayloadBindings(t *testing.T) {
 		buildChannelInputMapperResumeAfterPairing(yourbatis.DialectPostgres, scope, ChannelPairingResume{MessageID: "msg", ActorID: "actor", PairingID: "pair", ScopeKey: "key"}),
 		buildChannelInputMapperResumeOAuthWaiters(yourbatis.DialectPostgres, scope, ChannelPairingResume{ActorID: "actor", PairingID: "pair"}, "chat", "client"),
 		buildChannelInputMapperHoldOAuth(yourbatis.DialectPostgres, scope, "input", "owner", `{"pairing_id":"pair"}`),
+		buildChannelInputMapperHasOAuthTurn(yourbatis.DialectPostgres, scope, "chat", "oauth:msg"),
 	}
 	for _, query := range queries {
 		for _, name := range []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.ChannelUUID", "scope.ChannelType", "scope.AccountID"} {
@@ -59,6 +60,9 @@ func TestChannelInputMapperScopesAndPayloadBindings(t *testing.T) {
 	}
 	for _, part := range []string{"FOR UPDATE", "p.remote_id=i.payload->>'user_id'", "oauth_reconnect", "THEN 'received' ELSE 'pairing_wait' END"} {
 		assertMapperSQLContains(t, queries[13], part)
+	}
+	for _, part := range []string{"i.scope_key=$6", "i.message_id=$7", "c.enabled", "c.binding_status='bound'", "i.payload->'oauth_turn' IS NOT NULL"} {
+		assertMapperSQLContains(t, queries[14], part)
 	}
 	if strings.Contains(queries[2].SQL, "command_sending") {
 		t.Fatal("命令交接未知时不能自动再次执行")

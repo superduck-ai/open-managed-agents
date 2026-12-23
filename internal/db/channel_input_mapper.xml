@@ -24,6 +24,15 @@
           AND n.scope_key=#{scopeKey} AND n.id&gt;i.id AND n.parent_uuid IS NULL AND n.payload->'oauth_turn' IS NULL
       )
   </select>
+  <select id="HasOAuthTurn" result="scalar">
+    SELECT EXISTS (
+      SELECT 1 FROM channel_inputs i JOIN channels c ON c.uuid=i.channel_uuid
+      WHERE <include refid="scope"/> AND i.scope_key=#{scopeKey} AND i.message_id=#{messageID}
+        AND i.payload->'oauth_turn' IS NOT NULL AND i.state IN ('received','buffering','pairing_wait','prepared')
+        AND c.enabled AND c.binding_status='bound' AND c.deleted_at IS NULL
+        AND c.app_id=i.account_id AND c.channel_type=i.channel_type
+    )
+  </select>
   <select id="Insert" result="optional">
     WITH changed AS (
       INSERT INTO channel_inputs(organization_uuid,workspace_uuid,channel_uuid,channel_type,account_id,message_id,scope_key,payload)

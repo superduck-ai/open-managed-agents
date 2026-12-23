@@ -63,6 +63,18 @@ func (d *DB) ChannelOAuthOrigin(ctx context.Context, scope ChannelInputScope, sc
 	return row, err
 }
 
+func (d *DB) EnqueueChannelOAuthTurn(ctx context.Context, scope ChannelInputScope, input ChannelInput) error {
+	_, fresh, err := d.ReceiveChannelInput(ctx, scope, input)
+	if err != nil || fresh {
+		return err
+	}
+	queued, err := NewChannelInputMapper(d.mapperDB).HasOAuthTurn(ctx, scope, input.ScopeKey, input.MessageID)
+	if err == nil && !queued {
+		return ErrInvalidState
+	}
+	return err
+}
+
 func (d *DB) ReceiveChannelInput(ctx context.Context, scope ChannelInputScope, input ChannelInput) (ChannelInput, bool, error) {
 	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input)
 }

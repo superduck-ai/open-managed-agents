@@ -302,6 +302,11 @@ func TestNextTurnOAuthPostgres(t *testing.T) {
 		t.Fatalf("unlisted: %v", err)
 	}
 	req.Provider = provider.ProviderKey
+	exec(`UPDATE channels SET enabled=false WHERE uuid=$1`, ch.UUID)
+	if err := s.store.EnqueueChannelOAuthTurn(ctx, w.inputScope(), db.ChannelInput{MessageID: "oauth:disabled", ScopeKey: scopeKey, Payload: `{"oauth_turn":{}}`}); !errors.Is(err, db.ErrInvalidState) {
+		t.Fatalf("disabled channel reported a pending turn: %v", err)
+	}
+	exec(`UPDATE channels SET enabled=true WHERE uuid=$1`, ch.UUID)
 	for range 2 {
 		if err = s.QueueOAuthTurn(ctx, code, req); err != nil {
 			t.Fatal(err)

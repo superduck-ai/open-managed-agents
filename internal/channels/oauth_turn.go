@@ -43,8 +43,7 @@ func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, reque
 	if err != nil {
 		return err
 	}
-	_, _, err = s.store.ReceiveChannelInput(ctx, scope, db.ChannelInput{MessageID: msg.MessageID, ScopeKey: origin.ScopeKey, Payload: string(data)})
-	return err
+	return s.store.EnqueueChannelOAuthTurn(ctx, scope, db.ChannelInput{MessageID: msg.MessageID, ScopeKey: origin.ScopeKey, Payload: string(data)})
 }
 
 func activePairingChannel(record db.ChannelRecord) bool {

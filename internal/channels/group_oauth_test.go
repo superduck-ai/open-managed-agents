@@ -88,6 +88,7 @@ func TestPairingOAuthRejectsOnce(t *testing.T) {
 		adapter := &groupCardAdapter{}
 		w.adapter = adapter
 		s := &Service{supervisor: w.supervisor, oauthProviders: tc.provider}
+		w.supervisor.personalVaultLookup = s.lookupPersonalVault
 		w.supervisor.pairingPrompt = s.promptPairingOAuth
 		msg := &channelMessage{ChatType: "group", ChatID: "group", UserID: "alice", MessageID: "one", Content: "查询"}
 		if err := w.receiveChannelMessage(t.Context(), msg); err != nil {
@@ -117,7 +118,7 @@ func TestGroupPairingWaitsForActorOAuth(t *testing.T) {
 		if msg.UserID != "alice" || msg.ChatID != "group" || msg.Input == nil {
 			t.Fatal("授权前丢失原群消息")
 		}
-		return true, w.sendPairingOAuth(t.Context(), msg, "Example", pairingOAuthReceipt{PairingID: "direct", Provider: "custom:example"}, nil)
+		return true, w.sendPairingOAuth(t.Context(), msg, "Example", "missing", pairingOAuthReceipt{PairingID: "direct", Provider: "custom:example"}, nil)
 	}
 	msg := &channelMessage{ChatType: "group", ChatID: "group", UserID: "alice", MessageID: "one", RootID: "topic", Content: "查询"}
 	w.record.ReplyInThread = true
@@ -166,7 +167,7 @@ func TestPairingOAuthReconnectDuringCardDelivery(t *testing.T) {
 						t.Fatal("发卡期间不应认领尚未登记的消息")
 					}
 				}
-				return true, w.sendPairingOAuth(ctx, msg, "Example", receipt, func() (bool, error) {
+				return true, w.sendPairingOAuth(ctx, msg, "Example", "missing", receipt, func() (bool, error) {
 					if timing == "after_hold" && !resume() {
 						t.Fatal("授权回调未能抢先恢复已登记的消息")
 					}
@@ -277,13 +278,14 @@ func TestGroupToolOAuthContinuesInOriginalThread(t *testing.T) {
 	}
 	runner := newReplyRunner(w, task, msg)
 	runner.stream = &durableReplyStream{worker: w, task: task, stream: adapter}
-	view := contracts.Reply{OAuthOrigin: "https://console.example.com", StopValue: &channelActionValue{ChatType: "group"}, Interactions: []contracts.Interaction{{Kind: "oauth", Input: `{"kind":"mcp_oauth","mcp_server_name":"catalog","mcp_server_url":"https://example.com/mcp","parent_call_id":"call","reason":"missing"}`, Value: channelActionValue{ChannelID: "channel", SessionID: task.sessionID, ChatType: "group", ToolUseID: "request"}}}}
+	view := contracts.Reply{OAuthOrigin: "https://console.example.com", StopValue: &channelActionValue{ChatType: "group"}, Interactions: []contracts.Interaction{{Kind: "oauth", Input: `{"kind":"mcp_oauth","mcp_server_name":"catalog","mcp_server_url":"https://example.com/mcp","parent_call_id":"call","reason":"reauthorization_required"}`, Value: channelActionValue{ChannelID: "channel", SessionID: task.sessionID, ChatType: "group", ToolUseID: "request"}}}}
 	if err := runner.detachOAuthCard(t.Context(), &view); err != nil {
 		t.Fatal(err)
 	}
 	if adapter.recipient.UserID != msg.UserID || adapter.recipient.ChatType != "p2p" || adapter.recipient.ChatID != "" || !strings.Contains(adapter.card, "/requests/request") || strings.Contains(adapter.card, "cancel_oauth") || view.StopValue == nil || len(view.Interactions) != 0 || strings.Contains(feishu.Render(view), "open_url") {
 		t.Fatalf("工具授权泄露到群或未私发 %+v %+v", adapter, view)
 	}
+	assertOAuthCardCopy(t, adapter.card, "catalog 授权已失效", "你的 catalog 授权已过期或失效，请重新授权。授权成功后将自动继续处理刚才的消息，无需重新发送。", "重新授权")
 	if err := runner.continueAfterOAuth(t.Context(), "request"); err != nil || adapter.recipient.ChatID != msg.ChatID || adapter.recipient.RootID != msg.RootID || adapter.opens != 2 {
 		t.Fatalf("续答未回到原群话题 %+v %v", adapter.recipient, err)
 	}

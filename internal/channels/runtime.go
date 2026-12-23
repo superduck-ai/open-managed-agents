@@ -23,6 +23,7 @@ const (
 )
 
 type runtimeStore interface {
+	ListVaultCredentialsPage(context.Context, db.ListVaultCredentialsPageParams) ([]db.VaultCredential, bool, error)
 	HoldPairingOAuth(context.Context, db.ChannelInputScope, string, string, string) error
 	ReceiveChannelInput(context.Context, db.ChannelInputScope, db.ChannelInput) (db.ChannelInput, bool, error)
 	FindChannelDirectChat(context.Context, db.ChannelInputScope, string, string) (string, error)

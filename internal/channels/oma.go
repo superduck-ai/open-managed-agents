@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionresource"
 )
 
@@ -157,15 +158,26 @@ func (c *omaClient) sendContent(ctx context.Context, apiKey, sessionID string, c
 		Data []omaEvent `json:"data"`
 	}
 	requestKey := ""
+	var headers map[string]string
 	if metadata != nil {
 		requestKey = metadata.requestKey()
+		if metadata.oauthTurn != nil {
+			encoded, err := json.Marshal(metadata.oauthTurn)
+			if err != nil {
+				return nil, err
+			}
+			headers = map[string]string{db.ChannelOAuthTurnHeader: string(encoded)}
+		}
 	}
-	requestErr := c.requestWithIdempotency(ctx, apiKey, http.MethodPost, "/v1/sessions/"+url.PathEscape(sessionID)+"/events", body, &response, requestKey)
+	requestErr := c.requestWithIdempotency(ctx, apiKey, http.MethodPost, "/v1/sessions/"+url.PathEscape(sessionID)+"/events", body, &response, requestKey, headers)
 	ids := make([]string, 0, len(response.Data))
 	for _, event := range response.Data {
 		if event.ID != "" {
 			ids = append(ids, event.ID)
 		}
+	}
+	if errors.Is(requestErr, errChannelOAuthTurnStale) {
+		return nil, requestErr
 	}
 	if requestErr == nil && len(ids) > 0 || metadata == nil {
 		return ids, requestErr
@@ -195,7 +207,7 @@ func (c *omaClient) interrupt(ctx context.Context, apiKey, sessionID string) err
 
 func (c *omaClient) sendEvent(ctx context.Context, apiKey, sessionID string, event map[string]any, requestKey string) error {
 	body := map[string]any{"events": []map[string]any{event}}
-	return c.requestWithIdempotency(ctx, apiKey, http.MethodPost, "/v1/sessions/"+url.PathEscape(sessionID)+"/events", body, nil, requestKey)
+	return c.requestWithIdempotency(ctx, apiKey, http.MethodPost, "/v1/sessions/"+url.PathEscape(sessionID)+"/events", body, nil, requestKey, nil)
 }
 
 func (c *omaClient) listEvents(ctx context.Context, apiKey, sessionID string) ([]omaEvent, error) {
@@ -244,10 +256,10 @@ func visitOMAEventPages[T any](ctx context.Context, c *omaClient, apiKey, sessio
 }
 
 func (c *omaClient) request(ctx context.Context, apiKey, method, path string, body any, out any) error {
-	return c.requestWithIdempotency(ctx, apiKey, method, path, body, out, "")
+	return c.requestWithIdempotency(ctx, apiKey, method, path, body, out, "", nil)
 }
 
-func (c *omaClient) requestWithIdempotency(ctx context.Context, apiKey, method, path string, body any, out any, requestKey string) error {
+func (c *omaClient) requestWithIdempotency(ctx context.Context, apiKey, method, path string, body any, out any, requestKey string, headers map[string]string) error {
 	if c.baseURL == "" {
 		return errors.New("未配置 OMA 渠道内部地址")
 	}
@@ -274,6 +286,9 @@ func (c *omaClient) requestWithIdempotency(ctx context.Context, apiKey, method, 
 	request.Header.Set("anthropic-beta", omaManagedAgentsBeta)
 	if requestKey != "" {
 		request.Header.Set("Idempotency-Key", requestKey)
+	}
+	for key, value := range headers {
+		request.Header.Set(key, value)
 	}
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")

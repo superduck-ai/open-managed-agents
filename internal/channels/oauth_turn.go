@@ -39,6 +39,20 @@ func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, reque
 	if err != nil {
 		return err
 	}
+	if request.Reason == contracts.OAuthReauthorizationRequired && meta.VaultID != "" {
+		credentials, err := s.store.ListActiveVaultCredentialsForVaultIDs(ctx, code.WorkspaceUUID, []string{meta.VaultID})
+		if err != nil {
+			return err
+		}
+		credential, err := matchingEnvCredential(credentials, request.SecretName, request.Provider)
+		if err != nil {
+			return err
+		}
+		if credential != nil {
+			msg.OAuthTurn.CredentialID = credential.ExternalID
+			msg.OAuthTurn.CredentialVersion = credential.SecretVersion
+		}
+	}
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return err
@@ -145,6 +159,9 @@ func (s *Service) processOAuthTurn(ctx context.Context, w *channelWorker, msg *c
 		if err != nil {
 			return false, err
 		}
+		if oauthTurnNeedsNewCredential(msg.OAuthTurn, credential) {
+			return false, nil
+		}
 		return s.pairingCredentialReady(ctx, credential)
 	}
 	connected, err := ready()
@@ -162,4 +179,11 @@ func (s *Service) processOAuthTurn(ctx context.Context, w *channelWorker, msg *c
 		}
 	}
 	return w.prepareInputMessage(ctx, msg, msg.Input.ScopeKey)
+}
+
+func oauthTurnNeedsNewCredential(turn *contracts.OAuthTurn, credential *db.VaultCredential) bool {
+	if turn == nil || turn.Reason != contracts.OAuthReauthorizationRequired || turn.CredentialID == "" || credential == nil {
+		return false
+	}
+	return credential.ExternalID == turn.CredentialID && credential.SecretVersion <= turn.CredentialVersion
 }

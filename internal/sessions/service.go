@@ -722,6 +722,10 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 	if err := json.Unmarshal(body.Events, &inputs); err != nil || len(inputs) == 0 {
 		return invalidRequest(errors.New("events must be a non-empty array"))
 	}
+	oauthTurn, err := parseChannelOAuthTurnGuard(r.Header.Get(db.ChannelOAuthTurnHeader), inputs)
+	if err != nil {
+		return invalidRequest(err)
+	}
 
 	session, err := h.authorizeSession(r, sessionID, sessionAccessEventsSend)
 	if err != nil {
@@ -787,9 +791,12 @@ func (h *Handler) sendEventsRoute(w http.ResponseWriter, r *http.Request) error 
 	if outcomesChanged {
 		outcomeEvaluations = normalizedSession.OutcomeEvaluations
 	}
-	changes, err := h.eventPayloads.AppendSessionUserEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, events, outcomeEvaluations, request, h.enqueueTitle)
+	changes, err := h.eventPayloads.AppendSessionUserEvents(r.Context(), session.WorkspaceUUID, session.ExternalID, events, outcomeEvaluations, request, oauthTurn, h.enqueueTitle)
 	if err != nil {
 		recordSessionEventsRejected(r.Context(), sessionEventRejectionReason(err))
+		if errors.Is(err, db.ErrChannelOAuthTurnStale) {
+			return channelOAuthTurnStale(err)
+		}
 		if errors.Is(err, db.ErrInvalidState) {
 			return invalidRequest(errors.New("archived sessions do not accept new events"))
 		}

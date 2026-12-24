@@ -15,10 +15,12 @@ type Attachment struct {
 }
 
 type OAuthTurn struct {
-	SessionID string `json:"session_id"`
-	OriginID  string `json:"origin_id"`
-	ReplyTo   string `json:"reply_to"`
-	Reason    string `json:"reason"`
+	SessionID         string `json:"session_id"`
+	OriginID          string `json:"origin_id"`
+	ReplyTo           string `json:"reply_to"`
+	Reason            string `json:"reason"`
+	CredentialID      string `json:"credential_id,omitempty"`
+	CredentialVersion int64  `json:"credential_version,omitempty"`
 }
 
 type Message struct {

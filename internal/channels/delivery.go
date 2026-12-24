@@ -57,9 +57,33 @@ func (w *channelWorker) renewReplyDelivery(ctx context.Context, task *channelRep
 	return err
 }
 
+func messageThreadReplyTo(msg *channelMessage) string {
+	if msg.OAuthTurn != nil {
+		return msg.OAuthTurn.ReplyTo
+	}
+	return msg.MessageID
+}
+
+func replyDeliveryTarget(task *channelReplyTask, msg *channelMessage) string {
+	if msg.ThreadReplyTo != "" {
+		return msg.ThreadReplyTo
+	}
+	if isDirectTopicScope(msg.ChatType, task.scopeKey) {
+		return messageThreadReplyTo(msg)
+	}
+	if msg.OAuthTurn != nil {
+		return msg.OAuthTurn.ReplyTo
+	}
+	return ""
+}
+
 func (w *channelWorker) openReply(ctx context.Context, task *channelReplyTask, msg *channelMessage) (channelReplyStream, error) {
 	if isDirectTopicScope(msg.ChatType, task.scopeKey) {
-		msg.ThreadReplyTo = msg.MessageID
+		if msg.OAuthTurn != nil {
+			msg.ThreadReplyTo = msg.OAuthTurn.ReplyTo
+		} else if msg.ThreadReplyTo == "" {
+			msg.ThreadReplyTo = msg.MessageID
+		}
 	}
 	if task.inputEventID == "" {
 		return w.adapter.OpenReply(ctx, msg)
@@ -108,7 +132,7 @@ func (w *channelWorker) prepareReplyDelivery(ctx context.Context, task *channelR
 	return w.supervisor.store.PrepareChannelReplyDelivery(ctx, w.deliveryScope(), db.ChannelReplyDelivery{
 		ArtifactDelivery:  string(artifacts),
 		ChannelExternalID: w.record.ExternalID, ChannelType: w.record.ChannelType, AccountID: w.record.AppID, InputEventID: task.inputEventID, SessionExternalID: task.sessionID, ScopeKey: task.scopeKey,
-		MessageID: msg.MessageID, ChatID: msg.ChatID, ChatType: msg.ChatType, ActorID: msg.UserID, RootID: msg.RootID, ThreadID: msg.ThreadID,
+		MessageID: msg.MessageID, ChatID: msg.ChatID, ChatType: msg.ChatType, ActorID: msg.UserID, RootID: msg.RootID, ThreadID: msg.ThreadID, ReplyTo: replyDeliveryTarget(task, msg),
 		IncludeThinking: w.record.IncludeThinking, IncludeToolCalls: w.record.IncludeToolCalls,
 	})
 }
@@ -145,7 +169,7 @@ func (w *channelWorker) resumeReplyDelivery(row db.ChannelReplyDelivery) {
 	task.listener = false
 	task.inputEventID = row.InputEventID
 	task.delivery = &row
-	msg := &channelMessage{MessageID: row.MessageID, ChatID: row.ChatID, ChatType: row.ChatType, UserID: row.ActorID, RootID: row.RootID, ThreadID: row.ThreadID}
+	msg := &channelMessage{MessageID: row.MessageID, ChatID: row.ChatID, ChatType: row.ChatType, UserID: row.ActorID, RootID: row.RootID, ThreadID: row.ThreadID, ThreadReplyTo: row.ReplyTo}
 	go func() {
 		defer w.finishReply(task)
 		key, err := w.supervisor.apiKey(task.ctx, w.record)

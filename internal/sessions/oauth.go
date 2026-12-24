@@ -213,3 +213,23 @@ func (h *Handler) oauthEnvironmentResult(ctx context.Context, code db.CodeSessio
 	}
 	return nil, nil
 }
+
+func parseChannelOAuthTurnGuard(raw string, inputs []json.RawMessage) (*db.ChannelOAuthTurnGuard, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) > 4096 || len(inputs) != 1 {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	var guard db.ChannelOAuthTurnGuard
+	if err := json.Unmarshal([]byte(raw), &guard); err != nil {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(inputs[0], &event) != nil || event.Type != "user.message" {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	return &guard, nil
+}

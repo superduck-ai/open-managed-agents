@@ -16,10 +16,7 @@ func (w *channelWorker) handleMessage(ctx context.Context, msg *channelMessage, 
 		return nil
 	}
 	if msg.ThreadID != "" && isDirectTopicScope(msg.ChatType, scopeKey) {
-		msg.ThreadReplyTo = msg.MessageID
-		if msg.OAuthTurn != nil {
-			msg.ThreadReplyTo = msg.OAuthTurn.ReplyTo
-		}
+		msg.ThreadReplyTo = messageThreadReplyTo(msg)
 	}
 	text := msg.Content
 	if text == "" && len(msg.Resources) == 0 && msg.QuoteID == "" && (msg.Input == nil || msg.Input.State != "accepted") {
@@ -232,9 +229,21 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	var metadata *channelInputMetadata
 	if msg.MessageID != "" {
 		metadata = new(channelInputMetadata{ChannelID: w.record.ExternalID, Type: w.record.ChannelType, AccountID: w.record.AppID, MessageID: msg.MessageID, MessageIDs: msg.MessageIDs, ChatID: msg.ChatID, ActorID: msg.UserID})
+		if msg.OAuthTurn != nil && msg.Input != nil {
+			metadata.oauthTurn = &db.ChannelOAuthTurnGuard{
+				ChannelExternalID: w.record.ExternalID, ChannelUUID: w.record.UUID, ChannelType: w.record.ChannelType, AccountID: w.record.AppID,
+				ScopeKey: msg.Input.ScopeKey, Provider: msg.PairingProvider, OriginID: msg.OAuthTurn.OriginID, OriginMessageID: msg.OAuthTurn.ReplyTo, SessionID: msg.OAuthTurn.SessionID,
+			}
+		}
 	}
 	ids, err := w.supervisor.oma.sendContent(task.ctx, apiKey, task.sessionID, content, metadata)
 	if err != nil {
+		if errors.Is(err, errChannelOAuthTurnStale) {
+			if completeErr := w.completeInput(task.ctx, msg); completeErr != nil {
+				w.supervisor.logger.WarnContext(task.ctx, "complete stale OAuth turn", "channel_id", w.record.ExternalID, "error", completeErr)
+			}
+			return
+		}
 		w.supervisor.logger.WarnContext(task.ctx, "send channel message", "channel_id", w.record.ExternalID, "error", err)
 		if errors.Is(err, errChannelInputUnconfirmed) {
 			_ = w.replyText(task.ctx, msg, "消息提交结果尚未确认，已保留原会话，不会自动重发；请在 OMA 会话中核对。")

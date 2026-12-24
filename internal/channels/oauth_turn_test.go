@@ -1,10 +1,12 @@
 package channels
 
 import (
-	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
-	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"strings"
 	"testing"
+
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
+	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func TestOAuthTurnPreservesOrigin(t *testing.T) {
@@ -29,5 +31,24 @@ func TestOAuthTurnPreservesOrigin(t *testing.T) {
 	retry, err := newOAuthTurn(src, meta, req)
 	if err != nil || retry.MessageID != msg.MessageID {
 		t.Fatal("same turn should not enqueue a second card")
+	}
+}
+
+func TestOAuthTurnRequiresNewCredentialAfterReauthorization(t *testing.T) {
+	turn := &contracts.OAuthTurn{Reason: contracts.OAuthReauthorizationRequired, CredentialID: "vault_cred_1", CredentialVersion: 2}
+	if !oauthTurnNeedsNewCredential(turn, &db.VaultCredential{ExternalID: "vault_cred_1", SecretVersion: 2}) {
+		t.Fatal("旧凭据仍满足重授权续办")
+	}
+	if oauthTurnNeedsNewCredential(turn, &db.VaultCredential{ExternalID: "vault_cred_1", SecretVersion: 3}) {
+		t.Fatal("新版本凭据仍被拦截")
+	}
+	if oauthTurnNeedsNewCredential(turn, &db.VaultCredential{ExternalID: "vault_cred_2", SecretVersion: 1}) {
+		t.Fatal("新建凭据仍被拦截")
+	}
+	if oauthTurnNeedsNewCredential(turn, nil) {
+		t.Fatal("缺少凭据不能视为已完成授权")
+	}
+	if oauthTurnNeedsNewCredential(&contracts.OAuthTurn{Reason: "missing", CredentialID: "vault_cred_1", CredentialVersion: 2}, &db.VaultCredential{ExternalID: "vault_cred_1", SecretVersion: 2}) {
+		t.Fatal("首次授权不应套用旧凭据版本判断")
 	}
 }

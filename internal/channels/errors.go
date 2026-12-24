@@ -3,6 +3,7 @@ package channels
 import (
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/superduck-ai/open-managed-agents/internal/apperr"
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
@@ -27,10 +28,14 @@ var (
 	errOMAPaginationCycle              = errors.New("OMA 分页游标重复")
 	errChannelInputUnconfirmed         = errors.New("渠道输入提交结果未确认")
 	errOMARequestRejected              = errors.New("OMA 明确拒绝请求")
+	errChannelOAuthTurnStale           = errors.New("渠道 OAuth 续办来源已失效")
 	errChannelMediaUploadRejected      = contracts.ErrMediaUploadRejected
 )
 
 func omaResponseError(status int) error {
+	if status == http.StatusPreconditionFailed {
+		return fmt.Errorf("OMA 请求返回 HTTP %d: %w", status, errChannelOAuthTurnStale)
+	}
 	if status >= 400 && status < 500 && status != 408 {
 		return fmt.Errorf("OMA 请求返回 HTTP %d: %w", status, errOMARequestRejected)
 	}

@@ -94,6 +94,9 @@ func (w *Adapter) OpenReply(ctx context.Context, msg *contracts.Message, initial
 
 func (w *Adapter) threadReplyTarget(msg *contracts.Message) string {
 	if msg.ChatType == "group" && w.Config.ReplyInThread {
+		if msg.ThreadReplyTo != "" {
+			return msg.ThreadReplyTo
+		}
 		if msg.OAuthTurn != nil {
 			return msg.OAuthTurn.ReplyTo
 		}

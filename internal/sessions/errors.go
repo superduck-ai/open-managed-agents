@@ -37,6 +37,10 @@ func invalidRequest(err error) error {
 	return apperr.New(apperr.InvalidArgument, err.Error(), err)
 }
 
+func channelOAuthTurnStale(err error) error {
+	return apperr.New(apperr.PreconditionFailed, "channel OAuth turn is no longer current", err)
+}
+
 func internalError(message string, cause error) error {
 	return apperr.New(apperr.Internal, message, cause)
 }

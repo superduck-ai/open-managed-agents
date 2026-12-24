@@ -13,21 +13,38 @@ import (
 )
 
 type ReplyStream struct {
-	Client    *lark.Client
-	messageID string
+	Client       *lark.Client
+	messageID    string
+	rejectedCard string
 }
 
 func (s *ReplyStream) Update(ctx context.Context, reply contracts.Reply) error {
-	request := larkim.NewPatchMessageReqBuilder().MessageId(s.messageID).Body(larkim.NewPatchMessageReqBodyBuilder().Content(Render(reply)).Build()).Build()
-	response, err := s.Client.Im.V1.Message.Patch(ctx, request)
+	content, custom := RenderWithMeta(reply)
+	fallback := custom && content == s.rejectedCard
+	if fallback {
+		content = RenderFallback(reply)
+	} else {
+		s.rejectedCard = ""
+	}
+	response, err := s.patch(ctx, content)
 	if err != nil {
 		return err
 	}
 	if !response.Success() {
+		if custom && !fallback && (response.Code == 230099 || response.Code == 230025) {
+			s.rejectedCard = content
+		}
 		return fmt.Errorf("飞书更新卡片失败: %d %s", response.Code, response.Msg)
 	}
+	s.rejectedCard = ""
 	return nil
 }
+
+func (s *ReplyStream) patch(ctx context.Context, content string) (*larkim.PatchMessageResp, error) {
+	request := larkim.NewPatchMessageReqBuilder().MessageId(s.messageID).Body(larkim.NewPatchMessageReqBodyBuilder().Content(content).Build()).Build()
+	return s.Client.Im.V1.Message.Patch(ctx, request)
+}
+
 func (s *ReplyStream) Receipt() string { return s.messageID }
 func (w *Adapter) ResumeReply(receipt string) contracts.ReplyStream {
 	return &ReplyStream{Client: w.Client, messageID: receipt}
@@ -49,8 +66,12 @@ func (w *Adapter) OpenReply(ctx context.Context, msg *contracts.Message, initial
 		}
 		messageID = id
 	} else if deliveryKey != "" {
-		body := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(msg.ChatID).MsgType("interactive").Content(card).Uuid(deliveryKey).Build()
-		sent, err := w.Client.Im.V1.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().ReceiveIdType("chat_id").Body(body).Build())
+		idType, recipient := "chat_id", msg.ChatID
+		if msg.ChatType == "p2p" && msg.ChatID == "" {
+			idType, recipient = "open_id", msg.UserID
+		}
+		body := larkim.NewCreateMessageReqBodyBuilder().ReceiveId(recipient).MsgType("interactive").Content(card).Uuid(deliveryKey).Build()
+		sent, err := w.Client.Im.V1.Message.Create(ctx, larkim.NewCreateMessageReqBuilder().ReceiveIdType(idType).Body(body).Build())
 		if err != nil {
 			return nil, err
 		}

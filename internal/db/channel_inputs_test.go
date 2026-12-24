@@ -48,20 +48,28 @@ func TestChannelInputMapperScopesAndPayloadBindings(t *testing.T) {
 	assertMapperSQLContains(t, queries[0], "ON CONFLICT(channel_uuid,channel_type,account_id,message_id) DO NOTHING")
 	assertMapperSQLContains(t, queries[3], "ORDER BY i.created_at,i.uuid FOR UPDATE")
 	assertMapperSQLContains(t, queries[7], "payload=payload-'content'-'resources'")
+	assertMapperSQLContains(t, queries[7], "i.lease_until>now() AND i.state IN ('buffering','prepared','accepted','command_sending')")
 	for _, query := range queries[10:12] {
 		for _, part := range []string{"i.state='pairing_wait'", "i.message_id=$9", "i.scope_key=$8", "i.payload->>'user_id'=$6", "i.payload->>'pairing_id'=$7"} {
 			assertMapperSQLContains(t, query, part)
 		}
 	}
-	for _, part := range []string{"i.state='pairing_wait'", "i.payload->>'user_id'=$6", "i.payload->>'pairing_id'=$7", "i.payload->>'chat_id'=$8", "i.payload->>'oauth_provider'=$9"} {
+	for _, part := range []string{"i.state='pairing_wait'", "i.payload->>'user_id'=$6", "i.payload->>'pairing_id'=$7", "(i.payload->>'chat_id'=$8 OR i.payload->>'chat_type'='group')", "i.payload->>'oauth_provider'=$9"} {
 		assertMapperSQLContains(t, queries[12], part)
 	}
-	for _, part := range []string{"FOR UPDATE", "p.remote_id=i.payload->>'user_id'", "THEN 'received' ELSE 'pairing_wait' END"} {
+	for _, part := range []string{"FOR UPDATE", "p.remote_id=i.payload->>'user_id'", "oauth_reconnect", "THEN 'received' ELSE 'pairing_wait' END"} {
 		assertMapperSQLContains(t, queries[13], part)
 	}
 	if strings.Contains(queries[2].SQL, "command_sending") {
 		t.Fatal("命令交接未知时不能自动再次执行")
 	}
+}
+
+func TestChannelActorUnionIDBindings(t *testing.T) {
+	q := buildChannelInputMapperListActorUnionIDs(yourbatis.DialectPostgres, ChannelInputScope{}, []string{"ou_1", "ou_2"})
+	assertMapperArgumentNames(t, q, []string{"scope.OrganizationUUID", "scope.WorkspaceUUID", "scope.ChannelUUID", "scope.ChannelType", "scope.AccountID", "actor", "actor"})
+	assertMapperSQLContains(t, q, "i.payload->>'user_id' IN ( $6 , $7 )")
+	assertMapperSQLContains(t, q, "i.payload->>'union_id'<>''")
 }
 
 func TestChannelInputMapperFindsDirectChatsForOneActor(t *testing.T) {

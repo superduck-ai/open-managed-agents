@@ -235,7 +235,7 @@ func codeSessionSandboxAPIBaseURL(cfg config.Config) string {
 	return strings.TrimRight(strings.TrimSpace(cfg.CodeSession.SandboxAPIBaseURL), "/")
 }
 
-func environmentManagerShellCommand(codeSessionID string, cfg config.Config) string {
+func environmentManagerShellCommand(codeSessionID string, cfg config.Config, upstreamProxyCAPEM []byte) string {
 	safeSessionID := strings.NewReplacer("/", "_", "\\", "_", " ", "_").Replace(codeSessionID)
 	baseDir := path.Join("/tmp/claude-code-sessions", safeSessionID)
 	logPath := path.Join(baseDir, "environment-manager.log")
@@ -273,6 +273,7 @@ func environmentManagerShellCommand(codeSessionID string, cfg config.Config) str
 		"export GIT_EDITOR=true",
 		"export GIT_SSL_CAINFO=/root/.ccr/ca-bundle.crt",
 		"export GIT_TERMINAL_PROMPT=0",
+		aptCATrustCommand(upstreamProxyCAPEM, productionAptCATrustPaths(baseDir)),
 		// E2B 负责把该命令作为后台进程启动；payload 通过进程 stdin 发送，不进入命令行或沙箱文件系统。
 		"exec "+shellQuote(environmentManagerPath)+
 			" task-run"+

@@ -395,6 +395,12 @@ environment_packages:
   composer:
     repository_url: ""
     # Example: "https://packages.example.internal/composer/"
+  apt:
+    mirror_url: ""
+    # Example: "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/"
+    # Replaces the URIs of Ubuntu official sources in the sandbox as-is; must end with "/".
+    # Use the repository that matches the sandbox architecture: /ubuntu/ for amd64, /ubuntu-ports/ for arm64.
+    # Upgrade every OMA instance before adding this field; older binaries reject it at startup.
 
 # Copy this section into the active OMA configuration. Disabled by default.
 # Template creation uses the existing e2b.api_url and e2b.api_key.

@@ -38,6 +38,8 @@ type localStore interface {
 	ListWorkspaceChannelRecords(context.Context, string, string) ([]db.ChannelRecord, error)
 	UpdateChannelRecord(context.Context, db.ChannelRecordUpdate) (db.ChannelRecord, error)
 	SoftDeleteChannelRecord(context.Context, string, string) error
+	ListChannelActorUnionIDs(context.Context, db.ChannelInputScope, []string) ([]db.ChannelActorUnionID, error)
+	ListChannelSessionActors(context.Context, db.ChannelRecord, []string) ([]db.ChannelSessionActor, error)
 	ListChannelPairingRecords(context.Context, string) ([]db.ChannelPairingRecord, error)
 	UpdateChannelPairingStatus(context.Context, string, string, string) error
 	GetChannelAgentEnvironment(context.Context, string, string, string) (string, error)
@@ -53,6 +55,7 @@ type localStore interface {
 }
 
 type localService struct {
+	feishuNames       func(context.Context, []string) map[string]string
 	store             localStore
 	cipher            *secrets.Service
 	runtime           *runtimeSupervisor
@@ -101,13 +104,14 @@ type localHandler struct {
 
 func newLocalService(store localStore, cipher *secrets.Service, runtime *runtimeSupervisor, logger *slog.Logger, deps Dependencies) *localService {
 	return &localService{
-		store:     store,
-		cipher:    cipher,
-		runtime:   runtime,
-		logger:    logging.LoggerOrDefault(logger),
-		client:    &http.Client{Timeout: 10 * time.Second},
-		tokenURL:  deps.TokenURL,
-		registrar: deps.Registrar, validAppID: deps.ValidAppID, checkCredentials: deps.CheckCredentials, ensureDefaultMenu: deps.EnsureDefaultMenu,
+		feishuNames: deps.FeishuNames,
+		store:       store,
+		cipher:      cipher,
+		runtime:     runtime,
+		logger:      logging.LoggerOrDefault(logger),
+		client:      &http.Client{Timeout: 10 * time.Second},
+		tokenURL:    deps.TokenURL,
+		registrar:   deps.Registrar, validAppID: deps.ValidAppID, checkCredentials: deps.CheckCredentials, ensureDefaultMenu: deps.EnsureDefaultMenu,
 		runs:       make(map[string]*registrationRun),
 		instanceID: uuid.NewString(),
 	}

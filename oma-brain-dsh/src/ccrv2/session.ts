@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { Context } from "@deepseek-ai/cordis";
 import type { AssistantStreamFrame } from "@deepseek-ai/dsh-agent";
 import { SessionId, appendPluginRecord, pluginRecordOf, type SessionEvent } from "@deepseek-ai/dsh-session";
-import { createUserMessage, ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
+import { lastAssistantStreamChunk, createUserMessage, ACCOUNT_QUOTA_EXCEEDED_CODE, QUOTA_EXCEEDED_CODE } from "@deepseek-ai/dsh-llm";
 import { ToolNotForwardedError } from "../runtime/contracts.ts";
 import { selectedModel } from "../model-configs.ts";
 import { SessionRuntime } from "../runtime/session.ts";
@@ -36,6 +36,7 @@ declare module "@deepseek-ai/dsh-session/types" {
 }
 
 const PUBLISHED_EVENTS_METADATA = "oma_published_events";
+const INITIAL_INBOUND_GRACE_MS = 15_000;
 
 function publishedEventsOf(value: unknown): Record<string, number> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -71,7 +72,9 @@ export class CcrSession {
   private waitingOnInterruptedChild = false;
   private readonly interruptedApprovals = new Set<string>();
   private restoredTraceTurns: TurnTrace[] | undefined;
-  private reportedTraceTurns: string | undefined;
+  private reportedCheckpoint: string | undefined;
+  private requestModel?: string;
+  private hasModelUsage = false;
   private recoveryBlocked?: () => void;
   private readonly recoveryInterrupts = new Map<string, AbortController>();
   private recoveryInterruptedAll = false;
@@ -80,6 +83,7 @@ export class CcrSession {
   private readonly opened = Promise.withResolvers<void>();
   private ready = false;
   private openedAt = 0;
+  private receivedInbound = false;
   private publishedEvents?: Record<string, number>;
   readonly approvals = new Map<
     string,
@@ -199,6 +203,9 @@ export class CcrSession {
   get initializing(): boolean {
     return !this.ready;
   }
+  get awaitingInboundUntil(): number {
+    return this.ready && !this.receivedInbound ? this.openedAt + INITIAL_INBOUND_GRACE_MS : 0;
+  }
 
   async open(): Promise<void> {
     const startMs = Date.now();
@@ -266,7 +273,7 @@ export class CcrSession {
     if (this.modelOverride) this.agent.model.select(selectedModel(this.runtime.config));
     if (!recorded) {
       appendPluginRecord(this.agent.session, "plugin:oma/subagent-runtime", { version: 1, runtime: "dsh" });
-      await this.checkpoint();
+      if (this.subagents.threads.length > 0) await this.checkpoint();
     }
     setStage("subagents_restore");
     await this.subagents.restore();
@@ -286,12 +293,23 @@ export class CcrSession {
     this.restoredTraceTurns = undefined;
     this.opening = false;
     await this.checkpoint();
-    setStage("report_metadata");
-    await this.backend.reportMetadata(this.id, { task_summary: null, pending_action: null, model: this.config.model });
-    setStage("publish");
-    await this.publish();
-    this.publishedEvents = replayed;
-    await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: replayed });
+    if (this.pendingEvents.length === 0) {
+      this.publishedEvents = replayed;
+      setStage("report_metadata");
+      await this.backend.reportMetadata(this.id, {
+        task_summary: null,
+        pending_action: null,
+        model: this.config.model,
+        [PUBLISHED_EVENTS_METADATA]: replayed,
+      });
+    } else {
+      setStage("report_metadata");
+      await this.backend.reportMetadata(this.id, { task_summary: null, pending_action: null, model: this.config.model });
+      setStage("publish");
+      await this.publish();
+      this.publishedEvents = replayed;
+      await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: replayed });
+    }
     setStage("update_status");
     await this.updateStatus();
   }
@@ -346,16 +364,49 @@ export class CcrSession {
   async checkpoint(): Promise<void> {
     await this.runtime.flushLog();
     await this.ctx.ccrReplication.flush(this.id);
-    this.reportTraceTurns();
+    this.reportCheckpointMetadata();
   }
 
-  private reportTraceTurns(): void {
-    const turns = traceHooks.openTurns(this.id) ?? null;
-    const reported = JSON.stringify(turns);
-    if (reported === this.reportedTraceTurns) return;
-    this.reportedTraceTurns = reported;
-    this.backend.reportMetadata(this.id, { [TRACE_TURNS_METADATA]: turns })
-      .catch(() => { if (this.reportedTraceTurns === reported) this.reportedTraceTurns = undefined; });
+  private recordContextUsage(event: SessionEvent): void {
+    if (event.type === "request/context" && event.data.model !== this.requestModel) {
+      this.requestModel = event.data.model;
+      this.hasModelUsage = false;
+    }
+    if (event.type === "assistant/message" && (event.data.usage || lastAssistantStreamChunk(event.data.stream, "usage"))) {
+      this.hasModelUsage = true;
+    }
+  }
+
+  private contextUsage() {
+    try {
+      const session = this.handle?.agent.session;
+      if (!session || !this.hasModelUsage || this.requestModel !== this.config.model) return null;
+      const { contextPressure, contextBreakdown } = this.ctx.sessionProjections
+        .snapshot(session, ["contextPressure", "contextBreakdown"]).values;
+      const used = contextPressure?.projectedTokens ?? contextPressure?.pressureTokens;
+      if (used === undefined || !contextPressure?.contextWindow || !contextBreakdown) return null;
+      return {
+        used,
+        capacity: contextPressure.contextWindow,
+        system_tokens: contextBreakdown.systemTokens,
+        tools_tokens: contextBreakdown.toolsTokens,
+        message_tokens: contextBreakdown.messageTokens,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private reportCheckpointMetadata(): void {
+    const metadata = {
+      [TRACE_TURNS_METADATA]: traceHooks.openTurns(this.id) ?? null,
+      oma_context_usage: this.contextUsage(),
+    };
+    const reported = JSON.stringify(metadata);
+    if (reported === this.reportedCheckpoint) return;
+    this.reportedCheckpoint = reported;
+    this.backend.reportMetadata(this.id, metadata)
+      .catch(() => { if (this.reportedCheckpoint === reported) this.reportedCheckpoint = undefined; });
   }
 
   private async replay(events: readonly SessionEvent[], publishedCount: number, threadId?: string): Promise<Payload[]> {
@@ -368,6 +419,7 @@ export class CcrSession {
     for (const [index, event] of events.entries()) {
       const unpublished = index >= publishedCount;
       if (nativeRoot) {
+        this.recordContextUsage(event);
         const completion = inputCompletionOf(event);
         if (completion) {
           unfinished.delete(completion.inputId);
@@ -427,6 +479,7 @@ export class CcrSession {
 
   record(event: SessionEvent, threadId?: string) {
     if (this.opening || pluginRecordOf(event)) return;
+    if (!threadId) this.recordContextUsage(event);
     if (!threadId && event.type === "user/message" && event.data.source.kind === "user" && event.data.id === this.inputId)
       this.receivedInputIds.add(event.data.id);
     if (event.type === "tool/result" && event.surfaceOp !== "append") return;
@@ -699,10 +752,12 @@ export class CcrSession {
       await this.publish();
       await this.checkpoint();
       await this.backend.acknowledge(this.id, inputId, this.abort.signal);
+      this.receivedInbound = true;
       return;
     }
     if (this.busy || this.abort.signal.aborted)
       throw new Error("Session is busy or stopped");
+    this.receivedInbound = true;
     const traceContext = payload.trace_context;
     traceHooks.inputReceived(this.id, traceContext && typeof traceContext === "object" && !Array.isArray(traceContext) ? traceContext as Payload : undefined);
     let stopProgress = () => {};
@@ -753,7 +808,10 @@ export class CcrSession {
           const published = this.publishedCounts();
           await this.publish();
           this.publishedEvents = published;
-          await this.backend.reportMetadata(this.id, { [PUBLISHED_EVENTS_METADATA]: published });
+          await this.backend.reportMetadata(this.id, {
+            [PUBLISHED_EVENTS_METADATA]: published,
+            oma_context_usage: this.contextUsage(),
+          });
           await this.updateStatus();
           stopProgress();
           await this.checkpoint();

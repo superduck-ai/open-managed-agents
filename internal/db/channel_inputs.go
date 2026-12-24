@@ -59,6 +59,18 @@ func (d *DB) ReceiveChannelInput(ctx context.Context, scope ChannelInputScope, i
 	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input)
 }
 
+type ChannelActorUnionID struct {
+	ActorID string `db:"actor_id"`
+	UnionID string `db:"union_id"`
+}
+
+func (d *DB) ListChannelActorUnionIDs(ctx context.Context, scope ChannelInputScope, actorIDs []string) ([]ChannelActorUnionID, error) {
+	if len(actorIDs) == 0 {
+		return nil, nil
+	}
+	return NewChannelInputMapper(d.mapperDB).ListActorUnionIDs(ctx, scope, actorIDs)
+}
+
 func (d *DB) FindChannelDirectChat(ctx context.Context, scope ChannelInputScope, channelID, actorID string) (string, error) {
 	return NewChannelInputMapper(d.mapperDB).FindDirectChat(ctx, scope, channelID, actorID)
 }

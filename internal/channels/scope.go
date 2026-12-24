@@ -9,6 +9,14 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
+func groupOAuth(record db.ChannelRecord, chatType string) bool {
+	return chatType == "group" && record.ChannelType == "feishu" && parseChannelMounts(record.Mounts).PairingProvider != ""
+}
+
+func actorScopeSuffix(actorID string) string {
+	return ":actor:" + actorID
+}
+
 func (w *channelWorker) messageScopeKey(ctx context.Context, msg *channelMessage) (string, error) {
 	if msg.ChatType == "p2p" {
 		if !w.record.DirectInThread {
@@ -24,6 +32,13 @@ func (w *channelWorker) messageScopeKey(ctx context.Context, msg *channelMessage
 			return "chat:" + msg.ChatID, nil
 		}
 		return "thread:" + msg.ChatID + ":" + msg.MessageID, nil
+	}
+	if groupOAuth(w.record, msg.ChatType) {
+		key := "chat:" + msg.ChatID
+		if w.record.ReplyInThread {
+			key = channelScopeKey(msg)
+		}
+		return key + actorScopeSuffix(msg.UserID), nil
 	}
 	if msg.ChatType == "group" && !w.record.ReplyInThread {
 		return "chat:" + msg.ChatID, nil
@@ -55,7 +70,7 @@ func isDirectTopicScope(chatType, scopeKey string) bool {
 }
 
 func (w *channelWorker) legacyGroupScope(msg *channelMessage) string {
-	if msg.ChatType != "group" || !w.record.ReplyInThread {
+	if msg.ChatType != "group" || !w.record.ReplyInThread || groupOAuth(w.record, msg.ChatType) {
 		return ""
 	}
 	if threadID := msg.ThreadID; threadID != "" {

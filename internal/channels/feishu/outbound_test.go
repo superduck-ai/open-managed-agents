@@ -43,3 +43,28 @@ func TestReplyMessageRequestsThreadReply(t *testing.T) {
 		t.Fatalf("话题卡片必须使用话题回复并透传去重键，实际 %v", replyBody)
 	}
 }
+
+func TestOAuthCardByOpenIDWithoutDirectChat(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal") {
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"token","expire":7200}`))
+			return
+		}
+		var body struct {
+			Recipient string `json:"receive_id"`
+			UUID      string `json:"uuid"`
+			Type      string `json:"msg_type"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.URL.Path != "/open-apis/im/v1/messages" || r.URL.Query().Get("receive_id_type") != "open_id" || body.Recipient != "ou_actor" || body.UUID != "input" || body.Type != "interactive" {
+			t.Errorf("授权卡私发请求错误 %+v %v", body, err)
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"message_id":"om_private"}}`))
+	}))
+	defer server.Close()
+	a := &Adapter{Client: lark.NewClient("cli_private", "secret", lark.WithOpenBaseUrl(server.URL)), Config: Config{ReplyInThread: true}}
+	stream, err := a.OpenReply(t.Context(), &contracts.Message{ChatType: "p2p", UserID: "ou_actor"}, contracts.Reply{DeliveryKey: "input"})
+	if err != nil || stream.Receipt() != "om_private" {
+		t.Fatalf("私聊卡片发送失败 %v", err)
+	}
+}

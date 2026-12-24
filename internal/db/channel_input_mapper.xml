@@ -17,6 +17,15 @@
       RETURNING uuid,message_id,scope_key,payload,state,session_external_id,prepared_content,input_event_id,lease_owner,lease_until
     ) SELECT <include refid="columns"/> FROM changed i
   </select>
+  <select id="ListActorUnionIDs">
+    SELECT actor_id, union_id FROM (
+      SELECT DISTINCT ON (i.payload->>'user_id') i.payload->>'user_id' AS actor_id, i.payload->>'union_id' AS union_id
+      FROM channel_inputs i WHERE <include refid="scope"/>
+        AND i.payload->>'user_id' IN <foreach collection="actorIDs" item="actor" open="(" separator="," close=")">#{actor}</foreach>
+        AND i.payload->>'union_id'&lt;&gt;''
+      ORDER BY i.payload->>'user_id', i.created_at DESC, i.uuid DESC
+    ) AS latest
+  </select>
   <select id="FindDirectChat" result="scalar">
     SELECT COALESCE(
       (SELECT i.payload->>'chat_id' FROM channel_inputs i WHERE <include refid="scope"/>
@@ -52,7 +61,8 @@
       FOR UPDATE
     )
     UPDATE channel_inputs i SET
-      state=CASE WHEN EXISTS (SELECT 1 FROM pairing p WHERE p.status='active' AND p.remote_id=i.payload->>'user_id')
+      state=CASE WHEN EXISTS (SELECT 1 FROM pairing p WHERE p.status='active' AND p.remote_id=i.payload->>'user_id'
+          AND NOT (CAST(#{patch} AS jsonb) @> '{"oauth_reconnect":true}'::jsonb))
         THEN 'received' ELSE 'pairing_wait' END,
       lease_owner='',lease_until=now(),payload=payload || CAST(#{patch} AS jsonb),updated_at=now()
     WHERE <include refid="owned"/> AND i.state='buffering'
@@ -78,7 +88,8 @@
   <select id="ResumeOAuthWaiters">
     WITH resumed AS (
       UPDATE channel_inputs i SET state='received',lease_until=now(),updated_at=now()
-      WHERE <include refid="pairingWait"/> AND i.payload->>'chat_id'=#{chatID} AND i.payload->>'oauth_provider'=#{provider}
+      WHERE <include refid="pairingWait"/> AND (i.payload->>'chat_id'=#{chatID} OR i.payload->>'chat_type'='group')
+        AND i.payload->>'oauth_provider'=#{provider}
       RETURNING i.*
     ) SELECT <include refid="columns"/> FROM resumed i ORDER BY i.created_at,i.uuid
   </select>
@@ -117,7 +128,7 @@
     WITH completed AS (
       UPDATE channel_inputs i SET state='handed_off',payload=payload-'content'-'resources',prepared_content=NULL,
         lease_owner='',lease_until=now(),updated_at=now()
-      WHERE <include refid="owned"/> AND i.state IN ('prepared','accepted','command_sending') RETURNING uuid
+      WHERE <include refid="owned"/> AND i.state IN ('buffering','prepared','accepted','command_sending') RETURNING uuid
     ), sources AS (
       UPDATE channel_inputs i SET state='handed_off',payload=payload-'content'-'resources',prepared_content=NULL,updated_at=now()
       WHERE <include refid="scope"/> AND i.parent_uuid IN (SELECT uuid FROM completed)

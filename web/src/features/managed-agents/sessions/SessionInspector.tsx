@@ -78,7 +78,6 @@ import {
   SESSION_INSPECTOR_TABS,
   type InspectorContextPoint,
   type InspectorCostPoint,
-  type InspectorSessionUsage,
   type InspectorThreadRow,
   type InspectorToolRow,
   type SessionInspectorTab,
@@ -91,6 +90,7 @@ import { sessionSandboxCost } from './sessionSandboxCost';
 import { useSessionFileMetadata, type SessionFileSummary } from './sessionFiles';
 import { useSessionFileDownload } from './useSessionFileDownload';
 import { sessionEventProcessedTimestamp, sessionEventTimestamp } from './sessionTraceModel';
+import { latestSessionUsage, tokenReading, type SessionUsage } from './sessionUsage';
 import { SessionTrajectory } from '../../observability/SessionTrajectory';
 
 const SESSION_INSPECTOR_DETAIL_DEFAULT_HEIGHT = 360;
@@ -364,6 +364,7 @@ function SessionOverviewPanel({
   const agentReference = objectRecord(session.agent);
   const agentId = typeof agentReference.id === 'string' ? agentReference.id : '';
   const costPoints = useMemo(() => buildInspectorCostPoints(events), [events]);
+  const usage = useMemo(() => latestSessionUsage(events, session.usage), [events, session.usage]);
   const latestCostPoint = costPoints.at(-1);
   const listCost = latestCostPoint
     ? { amount: latestCostPoint.cents / 100, currency: latestCostPoint.currency }
@@ -436,6 +437,7 @@ function SessionOverviewPanel({
       <InspectorFacts rows={rows} />
       <Separator className="mt-5 bg-border/60" />
       <SessionCostSection
+        usage={usage}
         firstEventAt={events[0] ? sessionEventProcessedTimestamp(events[0]) || sessionEventTimestamp(events[0]) : 0}
         hoveredEventId={hoveredEventId}
         listCost={listCost}
@@ -451,6 +453,7 @@ function SessionOverviewPanel({
 }
 
 function SessionCostSection({
+  usage,
   firstEventAt,
   hoveredEventId,
   listCost,
@@ -460,6 +463,7 @@ function SessionCostSection({
   selectedEventId,
   unpriced,
 }: {
+  usage?: SessionUsage;
   firstEventAt: number;
   hoveredEventId: string | null;
   listCost: { amount: number; currency: string } | null;
@@ -471,7 +475,10 @@ function SessionCostSection({
 }) {
   const { msg } = useI18n();
   const formatters = useFormatters();
-  const latestUsage = points.at(-1)?.usage;
+  const lastPoint = points.at(-1)?.usage;
+  const latestUsage = usage
+    ? { ...usage, activeMilliseconds: usage.activeMilliseconds ?? lastPoint?.activeMilliseconds }
+    : lastPoint;
   return (
     <section aria-label={msg('managedAgents.sessions.inspector.cost', 'Cost')} className="flex flex-col gap-3 pt-4">
       <div className="flex items-center justify-between gap-4 font-medium">
@@ -709,7 +716,7 @@ function InspectorStepChart({
   );
 }
 
-function SessionUsageFacts({ usage }: { usage: InspectorSessionUsage }) {
+function SessionUsageFacts({ usage }: { usage: SessionUsage }) {
   const { msg } = useI18n();
   const formatters = useFormatters();
   const rows: Array<[string, ReactNode]> = [
@@ -718,6 +725,11 @@ function SessionUsageFacts({ usage }: { usage: InspectorSessionUsage }) {
     [msg('managedAgents.sessions.trace.cacheRead', 'Cache read'), formatters.number(usage.cacheRead)],
     [msg('managedAgents.sessions.inspector.cacheWrite', 'Cache write'), formatters.number(usage.cacheWrite)],
   ];
+  const tokens = tokenReading(usage);
+  if (tokens) {
+    rows.unshift([msg('observability.panel.tokens', 'Total tokens'), formatters.number(tokens.total)]);
+    if (tokens.hit !== null) rows.push([msg('managedAgents.sessions.usage.cacheHit', 'Cache hit'), `${tokens.hit}%`]);
+  }
   if (usage.webSearches > 0) {
     rows.push([
       msg('managedAgents.sessions.inspector.webSearches', 'Web searches'),

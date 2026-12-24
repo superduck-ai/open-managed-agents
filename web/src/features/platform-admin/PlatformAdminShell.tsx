@@ -1,5 +1,6 @@
 import { useI18n } from '../../shared/i18n';
-import type { CSSProperties } from 'react';
+import { resetConsoleScroll } from '../../shared/navigation/console-scroll';
+import { useEffect, type CSSProperties } from 'react';
 import { ConsoleTopbar } from '../console-topbar/ConsoleTopbar';
 import { useResponsiveSidebar } from '../../shared/hooks/use-responsive-sidebar';
 import '../../shared/ui/console-navigation.css';
@@ -26,6 +27,9 @@ export function PlatformAdminShell({ email }: { email: string }) {
   const expanded = useResponsiveSidebar();
   const location = useLocation();
   const navigate = useNavigate();
+  useEffect(() => {
+    resetConsoleScroll();
+  }, [location.href]);
   return (
     <SidebarProvider
       open={expanded}
@@ -58,7 +62,10 @@ function AdminSidebar({ email }: { email: string }) {
     ? msg('platformAdmin.backToOrganizations', 'Back to organizations')
     : msg('platformAdmin.organizations', 'Organizations');
   const view = organizationSection(search.view);
-  const closeMenu = () => setOpenMobile(false);
+  const closeMenu = () => {
+    resetConsoleScroll();
+    setOpenMobile(false);
+  };
   return (
     <Sidebar collapsible="icon">
       <AdminSidebarHeader />

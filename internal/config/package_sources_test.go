@@ -64,6 +64,14 @@ func TestDeploymentPackageSourcesRejectInvalidManagersAndURLs(t *testing.T) {
 		`composer: {packagist_url: "https://packages.example.internal/composer/"}`,
 		`composer: {repository_url: "https://packages.example.internal/%24TOKEN/"}`,
 		`composer: {repository_url: "https://packages.example.internal/composer/#x"}`,
+		`apt: {ports_mirror_url: "https://mirrors.example.internal/ubuntu-ports/"}`,
+		`apt: {mirror_url: "http://mirrors.example.internal/ubuntu/"}`,
+		`apt: {mirror_url: "https://user:secret@mirrors.example.internal/ubuntu/"}`,
+		`apt: {mirror_url: "https://mirrors.example.internal:8443/ubuntu/"}`,
+		`apt: {mirror_url: "https://mirrors.example.internal/ubuntu/?token=x"}`,
+		`apt: {mirror_url: "https://mirrors.example.internal/%24TOKEN/"}`,
+		`apt: {mirror_url: "https://mirrors.example.internal/ubuntu"}`,
+		`apt: {mirror_url: "https://mirrors.example.internal/ubuntu%2F"}`,
 	} {
 		if _, err := loadConfigTestYAML(t, "environment_packages:\n  "+input+"\n"); err == nil {
 			t.Fatalf("accepted invalid package sources: %s", input)
@@ -105,11 +113,13 @@ func TestDeploymentPackageSourcesShareRegistryHostCatalog(t *testing.T) {
     mirror_url: "https://maven.example.internal/maven-public/"
   composer:
     repository_url: "https://packages.example.internal/composer/"
+  apt:
+    mirror_url: "https://mirrors.example.internal/ubuntu/"
 `)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"cargo.example.internal", "go.example.internal", "maven.example.internal", "packages.example.internal", "pypi.example.internal"}
+	want := []string{"cargo.example.internal", "go.example.internal", "maven.example.internal", "mirrors.example.internal", "packages.example.internal", "pypi.example.internal"}
 	if got := cfg.EnvironmentPackages.RegistryHosts(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("registry hosts = %v, want %v", got, want)
 	}
@@ -134,5 +144,21 @@ func TestDeploymentPackageSourcesAcceptMavenAndComposerOnly(t *testing.T) {
 	}
 	if !(EnvironmentPackageConfig{}).Empty() {
 		t.Fatal("empty package sources reported as configured")
+	}
+}
+
+func TestDeploymentPackageSourcesAcceptAPTMirrorOnly(t *testing.T) {
+	prepareLoadTest(t)
+	cfg, err := loadConfigTestYAML(t, `environment_packages:
+  apt:
+    mirror_url: "https://mirrors.tuna.tsinghua.edu.cn:443/ubuntu/"
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packages := cfg.EnvironmentPackages
+	if packages.Empty() || packages.APT.MirrorURL != "https://mirrors.tuna.tsinghua.edu.cn:443/ubuntu/" ||
+		!reflect.DeepEqual(packages.RegistryHosts(), []string{"mirrors.tuna.tsinghua.edu.cn"}) {
+		t.Fatalf("environment packages = %+v", packages)
 	}
 }

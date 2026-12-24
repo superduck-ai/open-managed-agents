@@ -179,6 +179,7 @@ type packageSourceVariable struct {
 }
 
 func packageSourcePersistScript(sources config.EnvironmentPackageConfig) string {
+	sources.APT = config.APTRegistryConfig{}
 	if sources.Empty() {
 		return ""
 	}
@@ -263,22 +264,34 @@ func writeVariablePersist(script *strings.Builder, variables []packageSourceVari
 }
 
 func (r *Runner) persistPackageSources(ctx context.Context, sandboxID string) {
-	script := packageSourcePersistScript(r.cfg.EnvironmentPackages)
-	if script == "" {
-		return
-	}
-	result, err := r.provider.RunCommand(ctx, sandboxID, e2bruntime.CommandRequest{
-		Command: "sh -c " + shellQuote(script),
-		Timeout: packageSourcePersistTimeout,
-	})
-	if err == nil && result.ExitCode != 0 {
-		if stderr := truncateSandboxCommandOutput(result.Stderr); stderr != "" {
-			err = fmt.Errorf("exit code %d: %s", result.ExitCode, stderr)
-		} else {
-			err = fmt.Errorf("exit code %d", result.ExitCode)
+	if mirror := r.cfg.EnvironmentPackages.APT.MirrorURL; mirror != "" {
+		if stderr := r.runPackageSourceCommand(ctx, sandboxID, "persist apt mirror failed", aptMirrorCommand(mirror, aptSourcesDir)); stderr != "" {
+			r.logger.WarnContext(ctx, "persist apt mirror reported warnings", "sandbox_id", sandboxID, "stderr", stderr)
 		}
 	}
-	if err != nil {
-		r.logger.WarnContext(ctx, "persist package sources failed", "sandbox_id", sandboxID, "error", err)
+	if script := packageSourcePersistScript(r.cfg.EnvironmentPackages); script != "" {
+		r.runPackageSourceCommand(ctx, sandboxID, "persist package sources failed", "sh -c "+shellQuote(script))
 	}
+}
+
+func (r *Runner) runPackageSourceCommand(ctx context.Context, sandboxID, failure, command string) string {
+	result, err := r.provider.RunCommand(ctx, sandboxID, e2bruntime.CommandRequest{
+		Command: command,
+		Timeout: packageSourcePersistTimeout,
+	})
+	if err != nil {
+		r.logger.WarnContext(ctx, failure, "sandbox_id", sandboxID, "error", err)
+		return ""
+	}
+	stderr := truncateSandboxCommandOutput(result.Stderr)
+	if result.ExitCode == 0 {
+		return stderr
+	}
+	if stderr != "" {
+		err = fmt.Errorf("exit code %d: %s", result.ExitCode, stderr)
+	} else {
+		err = fmt.Errorf("exit code %d", result.ExitCode)
+	}
+	r.logger.WarnContext(ctx, failure, "sandbox_id", sandboxID, "error", err)
+	return ""
 }

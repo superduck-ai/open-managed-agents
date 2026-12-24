@@ -1,6 +1,7 @@
 import { nativeOutcomes, completedInputs } from "./session-log.ts";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Context } from "@deepseek-ai/cordis";
+import SessionProjectionRegistry from "@deepseek-ai/dsh-session-projection";
 import { SessionId } from "@deepseek-ai/dsh-session";
 import { OmaApi } from "../src/api.ts";
 import { mountOma } from "../src/plugin.ts";
@@ -54,6 +55,64 @@ function toolsWithText(text: string, ...calls: string[]): Payload[] {
 }
 
 describe("original dsh loop over CCRv2", () => {
+  test("a failed context projection does not block the reply", async () => {
+    const b = backend();
+    b.modelScript = [textEvents("done")];
+    const { session } = await open(b);
+    const snapshot = spyOn(SessionProjectionRegistry.prototype, "snapshot").mockImplementation(() => {
+      throw new Error("unavailable");
+    });
+    try {
+      await session.receive("without_meter", { content: "hello" });
+      expect(snapshot).toHaveBeenCalled();
+      expect(b.publicLog.get("without_meter_result")?.is_error).toBe(false);
+      expect(b.workerMetadata.oma_context_usage).toBeUndefined();
+    } finally {
+      snapshot.mockRestore();
+    }
+  });
+
+  test("a failed request after switching models cannot reuse the previous usage", async () => {
+    const b = backend();
+    b.a.launch.models!.other = { ...b.a.launch.models!["test-model"]!, context_window: 128000 };
+    const { session } = await open(b);
+    await session.receive("initial", { content: "hello" });
+    expect(b.workerMetadata.oma_context_usage).toBeDefined();
+    await session.receive("change", {
+      type: "control_request", request_id: "change", request: { subtype: "set_model", model: "other" },
+    });
+    b.onModel = async () => Response.json({ type: "error", error: { type: "invalid_request_error", message: "failed" } }, { status: 400 });
+    await session.receive("failed", { content: "continue" });
+    expect(b.publicLog.get("failed_failed_result")?.is_error).toBe(true);
+    expect(b.workerMetadata.oma_context_usage).toBeUndefined();
+    b.onModel = async () => textEvents("ok");
+    await session.receive("retry", { content: "retry" });
+    expect(b.workerMetadata.oma_context_usage).toMatchObject({ capacity: 128000 });
+  });
+
+  test("publishes only the main session's native context counts once usage exists", async () => {
+    const b = backend();
+    b.modelScript = [textEvents("first")];
+    const { ctx, session } = await open(b);
+    expect(b.workerMetadata.oma_context_usage).toBeUndefined();
+    await session.receive("native_context", { content: "hello" });
+    const root = session.handle!.agent.session;
+    const { contextPressure, contextBreakdown } = ctx.sessionProjections
+      .snapshot(root, ["contextPressure", "contextBreakdown"]).values;
+    expect(contextPressure?.projectedTokens).toBeGreaterThan(0);
+    expect(b.workerMetadata.oma_context_usage).toEqual({
+      used: contextPressure!.projectedTokens,
+      capacity: contextPressure!.contextWindow,
+      system_tokens: contextBreakdown!.systemTokens,
+      tools_tokens: contextBreakdown!.toolsTokens,
+      message_tokens: contextBreakdown!.messageTokens,
+    });
+    await session.receive("change_model", {
+      type: "control_request", request_id: "change", request: { subtype: "set_model", model: "other" },
+    });
+    await eventually(() => b.workerMetadata.oma_context_usage === undefined);
+  });
+
   test("configured context windows reach the native request context and refresh on the next turn", async () => {
     const b = backend();
     b.a.launch.models!["test-model"]!.context_window = 1000000;

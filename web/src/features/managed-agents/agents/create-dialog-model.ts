@@ -205,6 +205,8 @@ const metadataSchema = z.record(z.string().min(1), z.string()).superRefine((meta
   }
 });
 
+export const MAX_AGENT_SKILLS = 500;
+
 export const createAgentDraftSchema = z
   .object({
     name: z.string().trim().min(1, 'Name is required.'),
@@ -213,7 +215,7 @@ export const createAgentDraftSchema = z
     system: z.string().nullable().optional(),
     mcp_servers: z.array(mcpServerSchema).max(20),
     tools: z.array(toolSchema),
-    skills: z.array(skillSchema).max(20),
+    skills: z.array(skillSchema).max(MAX_AGENT_SKILLS),
     metadata: metadataSchema.optional(),
     multiagent: multiagentSchema.nullable().optional(),
   })

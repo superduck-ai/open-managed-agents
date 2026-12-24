@@ -83,7 +83,7 @@ func (h *Handler) WaitForOAuthCredential(ctx context.Context, code db.CodeSessio
 }
 
 func (h *Handler) waitForOAuthResult(ctx context.Context, code db.CodeSession, input codesessions.OAuthRequest, prepare func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
-	session, found, err := h.db.GetSession(ctx, code.WorkspaceUUID, code.SessionExternalID)
+	session, found, err := h.db.GetSessionCore(ctx, code.WorkspaceUUID, code.SessionExternalID)
 	if err != nil {
 		return nil, err
 	}

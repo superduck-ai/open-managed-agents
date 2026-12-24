@@ -174,7 +174,8 @@ func (w *channelWorker) sessionFor(ctx context.Context, msg *channelMessage, sco
 	if err != nil {
 		return "", err
 	}
-	metadata := channelSessionMetadata(w.record, msg, scopeKey)
+	version := parseChannelMounts(w.record.Mounts).AgentVersion
+	metadata := channelSessionMetadata(w.record, msg, scopeKey, version)
 	metadata["channel_resources"] = resources.Fingerprint
 	metadata["credential_binding_mode"] = "first_vault"
 	if personalID != "" {
@@ -184,7 +185,7 @@ func (w *channelWorker) sessionFor(ctx context.Context, msg *channelMessage, sco
 		metadata["personal_vault_id"] = personalID
 		metadata["oauth_vault_id"] = personalID
 	}
-	created, err := w.supervisor.oma.createSession(ctx, apiKey, w.record.AgentExternalID, parseChannelMounts(w.record.Mounts).AgentVersion, environmentID, channelSessionTitle(msg.Content), metadata, resources.Resources, resources.VaultIDs)
+	created, err := w.supervisor.oma.createSession(ctx, apiKey, w.record.AgentExternalID, version, environmentID, channelSessionTitle(msg.Content), metadata, resources.Resources, resources.VaultIDs)
 	if err != nil {
 		return "", err
 	}
@@ -194,12 +195,12 @@ func (w *channelWorker) sessionFor(ctx context.Context, msg *channelMessage, sco
 	return created, nil
 }
 
-func channelSessionMetadata(record db.ChannelRecord, msg *channelMessage, scopeKey string) map[string]string {
+func channelSessionMetadata(record db.ChannelRecord, msg *channelMessage, scopeKey string, version int) map[string]string {
 	metadata := map[string]string{"source": record.ChannelType, "channel_id": record.ExternalID, "app_id": record.AppID, "scope_id": scopeKey, "chat_type": channelChatType(msg.ChatType), "actor_id": msg.UserID}
-	if isDirectTopicScope(msg.ChatType, scopeKey) {
+	if isDirectTopicScope(msg.ChatType, scopeKey) || groupOAuth(record, msg.ChatType) {
 		metadata["chat_id"] = msg.ChatID
 	}
-	if version := parseChannelMounts(record.Mounts).AgentVersion; version > 0 {
+	if version > 0 {
 		metadata["agent_version"] = strconv.Itoa(version)
 	}
 	if record.ChannelType == "feishu" {
@@ -265,6 +266,12 @@ func (w *channelWorker) admission(ctx context.Context, msg *channelMessage) (pai
 	}
 	kind, target := channelPairTarget(msg.ChatType, msg.ChatID, msg.UserID)
 	decision, err := w.pairingFor(ctx, kind, target)
+	if err == nil && decision != pairingRejected && groupOAuth(w.record, msg.ChatType) {
+		actor, actorErr := w.pairingFor(ctx, "user", msg.UserID)
+		if actorErr != nil || actor == pairingRejected {
+			return actor, actorErr
+		}
+	}
 	if err != nil || msg.ChatType != "p2p" || decision == pairingRejected || w.supervisor.ingress == nil {
 		return decision, err
 	}
@@ -275,10 +282,28 @@ func (w *channelWorker) admission(ctx context.Context, msg *channelMessage) (pai
 	return decision, err
 }
 
+func (w *channelWorker) autoPairGroup(msg *channelMessage) bool {
+	return w.record.ChannelType == "feishu" && msg.ChatType == "group" &&
+		w.supervisor.ingress != nil && !w.record.EntryClosed &&
+		(w.record.ExecutionMode == nil || *w.record.ExecutionMode == "pairing")
+}
+
 func (w *channelWorker) authorize(ctx context.Context, msg *channelMessage) (bool, error) {
 	decision, err := w.admission(ctx, msg)
 	if err != nil {
 		return false, err
+	}
+	if (decision == pairingMissing || decision == pairingAwaiting) && w.autoPairGroup(msg) {
+		if err := w.recordPairing(ctx, msg, decision, "approved"); err != nil {
+			return false, err
+		}
+		decision, err = w.pairingFor(ctx, "chat", msg.ChatID)
+		if err != nil {
+			return false, err
+		}
+		if decision == pairingMissing {
+			return false, w.replyText(ctx, msg, "渠道配对数量已达上限，请联系管理员。")
+		}
 	}
 	switch decision {
 	case pairingApproved:
@@ -288,8 +313,7 @@ func (w *channelWorker) authorize(ctx context.Context, msg *channelMessage) (boo
 	case pairingRejected:
 		return false, w.replyText(ctx, msg, "当前聊天未获授权，请联系管理员重新批准配对。")
 	}
-	kind, target := channelPairTarget(msg.ChatType, msg.ChatID, msg.UserID)
-	if err := w.recordPairing(ctx, kind, target, msg.UserID); err != nil {
+	if err := w.recordPairing(ctx, msg, decision, "pending"); err != nil {
 		return false, err
 	}
 	return false, w.replyText(ctx, msg, "已提交配对申请，请等待管理员在 OMA 渠道页面批准。")
@@ -300,20 +324,24 @@ func (w *channelWorker) cardAuthorized(ctx context.Context, value channelActionV
 	return decision == pairingApproved, err
 }
 
-func (w *channelWorker) recordPairing(ctx context.Context, kind, target, displayName string) error {
-	count, err := w.supervisor.store.CountChannelPairingRecords(ctx, w.record.ExternalID)
-	if err != nil || count >= channelPairingLimit {
-		return err
+func (w *channelWorker) recordPairing(ctx context.Context, msg *channelMessage, decision pairingDecision, status string) error {
+	if decision == pairingMissing {
+		count, err := w.supervisor.store.CountChannelPairingRecords(ctx, w.record.ExternalID)
+		if err != nil || count >= channelPairingLimit {
+			return err
+		}
 	}
 	externalID, err := ids.New("chpr_")
 	if err != nil {
 		return err
 	}
+	kind, target := channelPairTarget(msg.ChatType, msg.ChatID, msg.UserID)
 	return w.supervisor.store.InsertChannelPairingRecord(ctx, w.record.ExternalID, db.ChannelPairingInput{
 		ExternalID:  externalID,
 		Kind:        kind,
 		Target:      target,
-		DisplayName: displayName,
+		DisplayName: target,
+		Status:      status,
 	})
 }
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -213,7 +214,7 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	task.artifactBaseline = baseline
 	content, mounted, err := w.inputContent(task.ctx, apiKey, task.sessionID, msg)
 	if err != nil {
-		_ = w.replyText(task.ctx, msg, "附件准备失败，本轮尚未提交："+err.Error())
+		w.handleAttachmentFailure(task.ctx, msg, err)
 		return
 	}
 	task.inbound = mounted
@@ -256,6 +257,20 @@ func (w *channelWorker) deliver(task *channelReplyTask, msg *channelMessage, api
 	}
 	if task.normalEnd && w.sessionBound(task.ctx, task) {
 		w.sendArtifacts(task.ctx, task, msg, apiKey)
+	}
+}
+
+func (w *channelWorker) handleAttachmentFailure(ctx context.Context, msg *channelMessage, err error) {
+	reason := err.Error()
+	if rejection, ok := errors.AsType[contracts.AttachmentRejection](err); ok {
+		if completeErr := w.completeInput(ctx, msg); completeErr != nil {
+			w.supervisor.logger.WarnContext(ctx, "complete rejected attachment input", "channel_id", w.record.ExternalID, "error", completeErr)
+			return
+		}
+		reason = rejection.Error()
+	}
+	if replyErr := w.replyText(ctx, msg, "附件准备失败，本轮尚未提交："+reason); replyErr != nil {
+		w.supervisor.logger.WarnContext(ctx, "notify channel attachment failure", "channel_id", w.record.ExternalID, "error", replyErr)
 	}
 }
 

@@ -3,7 +3,7 @@ import '../../test/setup';
 import { useState } from 'react';
 import { I18nProvider } from '../../shared/i18n';
 import type { LLMProvider } from './api';
-import { ProviderDeleteDialog } from './ProviderDeleteDialog';
+import { ProviderActionDialog } from './ProviderActionDialog';
 const { cleanup, fireEvent, render, screen, waitFor, within } = await import('@testing-library/react');
 afterEach(cleanup);
 const provider: LLMProvider = {
@@ -44,7 +44,8 @@ function Sample() {
       >
         Open provider
       </button>
-      <ProviderDeleteDialog
+      <ProviderActionDialog
+        action="delete"
         provider={selected}
         error={error}
         isPending={pending}
@@ -81,7 +82,14 @@ test('blocks dismiss while deleting and preserves the error until cancellation f
 test('keeps organization warning and error when the owner clears selection during exit', async () => {
   const view = (value: LLMProvider | null, error: string) => (
     <I18nProvider initialLocale="en">
-      <ProviderDeleteDialog provider={value} error={error} isPending={false} onClose={() => {}} onConfirm={() => {}} />
+      <ProviderActionDialog
+        action="delete"
+        provider={value}
+        error={error}
+        isPending={false}
+        onClose={() => {}}
+        onConfirm={() => {}}
+      />
     </I18nProvider>
   );
   const rendered = render(view(provider, 'Delete failed'));

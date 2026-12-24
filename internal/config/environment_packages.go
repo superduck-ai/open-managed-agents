@@ -21,6 +21,7 @@ type EnvironmentPackageConfig struct {
 	Gem      GemRegistryConfig      `yaml:"gem" json:"gem"`
 	Maven    MavenRegistryConfig    `yaml:"maven" json:"maven,omitzero"`
 	Composer ComposerRegistryConfig `yaml:"composer" json:"composer,omitzero"`
+	APT      APTRegistryConfig      `yaml:"apt" json:"apt,omitzero"`
 }
 
 type NPMRegistryConfig struct {
@@ -52,6 +53,10 @@ type ComposerRegistryConfig struct {
 	RepositoryURL string `yaml:"repository_url" json:"repository_url,omitempty"`
 }
 
+type APTRegistryConfig struct {
+	MirrorURL string `yaml:"mirror_url" json:"mirror_url,omitempty"`
+}
+
 var npmScopePattern = regexp.MustCompile(`^@[a-z0-9][a-z0-9._-]*$`)
 var cargoRegistryPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
@@ -68,6 +73,9 @@ func validateEnvironmentPackageConfig(packages EnvironmentPackageConfig) error {
 		if !cargoRegistryPattern.MatchString(name) {
 			return errors.New("environment_packages.cargo.registries keys must start with a lowercase letter and contain only lowercase letters, digits, hyphens or underscores")
 		}
+	}
+	if packages.APT.MirrorURL != "" && !strings.HasSuffix(packages.APT.MirrorURL, "/") {
+		return errors.New("environment_packages.apt.mirror_url must end with /")
 	}
 	for _, registry := range packages.registryURLs() {
 		if err := validatePackageRegistry(registry); err != nil {
@@ -95,7 +103,7 @@ func validatePackageRegistry(registry string) error {
 
 func (c EnvironmentPackageConfig) registryURLs() []string {
 	var registries []string
-	for _, registry := range []string{c.NPM.Registry, c.PIP.IndexURL, c.Go.Proxy, c.Maven.MirrorURL, c.Composer.RepositoryURL} {
+	for _, registry := range []string{c.NPM.Registry, c.PIP.IndexURL, c.Go.Proxy, c.Maven.MirrorURL, c.Composer.RepositoryURL, c.APT.MirrorURL} {
 		if registry != "" {
 			registries = append(registries, registry)
 		}

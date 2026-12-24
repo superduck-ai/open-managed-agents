@@ -388,3 +388,23 @@ test('super admin topbar searches organization names and IDs through the platfor
   fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' });
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
 });
+
+test('切换后台页面时重置内容滚动位置', async () => {
+  globalThis.fetch = mock(async (url: RequestInfo | URL) => {
+    if (String(url).endsWith('/bootstrap'))
+      return Response.json({
+        account: { uuid: 'operator', email: 'operator@example.com', name: '' },
+        platform_access: { role: 'super_admin', permissions: ['platform:access'] },
+        csrf_token: 'verified-csrf',
+      });
+    return Response.json({ data: [], next_cursor: '' });
+  }) as typeof fetch;
+  mount();
+  await screen.findByRole('link', { name: '超级管理员' });
+  const scroller = document.querySelector<HTMLElement>('[data-slot="sidebar-inset"]');
+  expect(scroller).toBeTruthy();
+  scroller!.scrollTop = 240;
+  fireEvent.click(screen.getByRole('link', { name: '超级管理员' }));
+  expect(await screen.findByRole('heading', { name: '超级管理员' })).toBeTruthy();
+  expect(scroller!.scrollTop).toBe(0);
+});

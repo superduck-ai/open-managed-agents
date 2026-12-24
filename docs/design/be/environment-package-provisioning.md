@@ -18,7 +18,7 @@ Sandbox 镜像或自定义 E2B template 必须提供 `/usr/local/bin/environment
 
 ## 部署配置的软件源与内网例外
 
-`config.yaml` 的 `environment_packages` 由部署管理员管理，不属于 Environment API 的可写字段。增量覆盖 npm、pip、go、cargo、gem、maven、composer 声明过的源（uv、bun、bundler、Gradle 跟随已有字段，见下文）；未声明的管理器与字段继续使用镜像已有配置。空配置不改变安装行为，也不产生 CONNECT 私网例外。Environment API 的包列表只接收 package spec，拒绝 registry 字段、未知管理器和命令行选项。
+`config.yaml` 的 `environment_packages` 由部署管理员管理，不属于 Environment API 的可写字段。增量覆盖 npm、pip、go、cargo、gem、maven、composer、apt 声明过的源（uv、bun、bundler、Gradle 跟随已有字段，见下文）；未声明的管理器与字段继续使用镜像已有配置。空配置不改变安装行为，也不产生 CONNECT 私网例外。Environment API 的包列表只接收 package spec，拒绝 registry 字段、未知管理器和命令行选项。
 
 ```yaml
 environment_packages:
@@ -44,9 +44,13 @@ environment_packages:
   composer:
     # 替换 packagist.org。
     repository_url: "https://packages.example.internal/composer/"
+  apt:
+    # 原样替换 Ubuntu 官方源的 URIs，必须以 / 结尾，须与沙箱架构匹配：
+    # amd64 用 .../ubuntu/，arm64 用 .../ubuntu-ports/。
+    mirror_url: "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/"
 ```
 
-所有 URL 仅允许 HTTPS 443，禁止 userinfo、query、fragment、`$`、反斜杠、空白与控制字符，包括路径中的编码形式。npm scope、Cargo registry 名与 hostname 在启动时校验。未知字段或未实现的管理器（包括 `apt`）使启动失败；APT 软件包列表仍可用，但动态 APT 源由基础镜像或预构建节点管理。原 `environment_packages.network.private_endpoints` 已移除，旧配置会明确报错，不提供 CIDR 配置项。
+所有 URL 仅允许 HTTPS 443，禁止 userinfo、query、fragment、`$`、反斜杠、空白与控制字符，包括路径中的编码形式。npm scope、Cargo registry 名与 hostname 在启动时校验。未知字段或未实现的管理器使启动失败。`apt.mirror_url` 还要求原始字符串以字面 `/` 结尾（`%2F` 结尾被拒绝），避免 apt 拼出 `.../ubuntudists/...`。原 `environment_packages.network.private_endpoints` 已移除，旧配置会明确报错，不提供 CIDR 配置项。
 
 Go `proxy` 只接受单个 URL，拒绝未编码的 `,`、`|` 代理列表分隔符，不支持 `direct`、`off` 或额外源回退；URL 路径中的 `%2C`、`%7C` 保持原样。
 
@@ -80,14 +84,36 @@ Maven、Gradle 与 Composer 没有 Environment API 的安装列表，只参与�
 | Maven | `maven.mirror_url` | `MAVEN_ARGS` 中 `-s`/`--settings` 指定的文件，否则 `$HOME/.m2/settings.xml` | 用 python3 `xml.etree` 删除 `mirrorOf` 恰为 `*` 的 mirror 与 OMA 自己的 `oma-package-sources`，把 OMA mirror 插到 `<mirrors>` 第一位；保留命名空间前缀、注释、`<servers>` 等其他配置 |
 | Gradle | `maven.mirror_url` | `${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/oma-package-sources.gradle` | 整文件覆盖；在 `pluginManagement`、`dependencyResolutionManagement`、各项目 `buildscript` 与 `repositories` 中用 `addFirst` 把该仓库排在镜像 `init.gradle` 的 aliyun 仓库与项目自身仓库之前 |
 | Composer | `composer.repository_url` | `${COMPOSER_HOME:-$HOME/.config/composer}/config.json` | 用 python3 `json` 设置 `repositories["packagist.org"]`，保留其他字段；`repositories` 为数组时提示并跳过 |
+| APT | `apt.mirror_url` | `/etc/apt/sources.list`、`/etc/apt/sources.list.d/*.list` 与 `*.sources` 中的 Ubuntu 官方源 | 独立命令，用 awk 原样替换 URIs 并写入 `# oma-apt-mirror` 所有权标记，见下文“APT 源” |
 
 Gradle 与 Maven 共用同一个 Maven 仓库 URL，不单设配置项。环境变量类覆盖（`GOPROXY`、`UV_DEFAULT_INDEX`、`BUN_CONFIG_REGISTRY`）写入同一个标记块：`zz-` 前缀的 profile 排在镜像 `oma-sandbox.sh` 之后；`/etc/environment` 的块追加在镜像原有行之后。root 运行时新建的文件与各级目录（如 `.gradle/init.d`、`.gemrc`）统一改为最近已存在祖先目录的属主，已有文件原地改写以保留属主。
 
 写入脚本以标记块或整文件覆盖实现幂等，重复执行只替换 OMA 写入的部分。预构建在软件包安装之后、`init_script` 之前执行该脚本，因此初始化脚本同样使用这些源；配置了软件源时，`init_script` 层在脚本前加一行 `[ ! -f /etc/profile.d/zz-oma-package-sources.sh ] || . /etc/profile.d/zz-oma-package-sources.sh`，使非 login 的 `bash -eo pipefail -c` 也读到 `GOPROXY`、`UV_DEFAULT_INDEX`、`BUN_CONFIG_REGISTRY` 的覆盖值，其余执行方式不变。每次创建 Sandbox 时，Runner 都按当前部署配置在安装软件包前执行一次，包括使用已完成预构建模板的 Sandbox；失败只记录告警，不阻止 Session 启动，此时沿用镜像或模板中的旧值。写入脚本按 `set -eu` 执行，中途失败时前面的管理器可能已经写入，后面的没有写入。运行期以平台配置为准：模板内构建时写入的源只服务于构建与 `init_script`，修改 `environment_packages` 后新建的 Sandbox 立即使用新源，无需重新预构建；平台源只覆盖 OMA 写入的这些文件中的同名项，会话里设置的环境变量（如 `NPM_CONFIG_REGISTRY`、`PIP_INDEX_URL`）、项目级 `.npmrc` 以及指向其他文件的 `GEMRC` 仍优先于平台源。对仍在配置中的管理器，运行期配置文件与按当前配置计算的 `RegistryHosts()` 出站授权保持一致。该写入不会清除旧值：从 `environment_packages` 删除某个管理器的源或清空全部源后，新建的 Sandbox 仍保留模板或镜像中以前写入的值，此时运行期配置可能与 `RegistryHosts()` 不一致。已成功的模板不提供强制重建，需修改该环境的软件包触发新构建，或新建环境；基础镜像自带的源不会因重新构建而清除。恢复已暂停的 Sandbox 时也不会重新写入，沿用暂停前的值。缺少 `python3`（pip、Maven、Composer）或 `ruby`（gem、bundler）时跳过对应管理器并输出提示。部署 YAML 不包含认证；认证由镜像原配置或流水线私密配置提供。整份 `environment_packages` 计入预构建 provider key，源变更会改变标识；已完成模板仍按既有合同复用。
 
+### APT 源
+
+`apt.mirror_url` 原样替换 Sandbox 内 Ubuntu 官方源的 URIs，不按架构推导：Ubuntu 把 amd64/i386 放在 archive（`/ubuntu/`），arm64 等放在 ports（`/ubuntu-ports/`），部署按单一架构运行，由部署方填写与沙箱架构匹配的仓库（UAT/生产 amd64 填 `/ubuntu/`，本地 arm64 填 `/ubuntu-ports/`）。填错时 `apt-get update` 直接报 404，不会被静默跳过。预构建固定 `linux/amd64`，因此启用 Flow 预构建的部署应填 `/ubuntu/`。
+
+改写范围为 `/etc/apt/sources.list`、`/etc/apt/sources.list.d/*.list`（单行格式）与 `/etc/apt/sources.list.d/*.sources`（deb822）。条目或 stanza 视为 Ubuntu 官方源，当且仅当：未声明 `Trusted: yes` / `[trusted=yes]`；Components 非空且全部属于 `main restricted universe multiverse`；并且满足其一：
+
+- Signed-By 恰为 `/usr/share/keyrings/ubuntu-archive-keyring.gpg`；
+- 未声明 Signed-By，且每个 URI（去掉 `http(s)://` 与末尾 `/`）精确属于 `archive.ubuntu.com/ubuntu`、`<cc>.archive.ubuntu.com/ubuntu`、`security.ubuntu.com/ubuntu`、`ports.ubuntu.com/ubuntu-ports`、`old-releases.ubuntu.com/ubuntu`，或沙箱镜像默认的 `mirrors.aliyun.com/ubuntu`、`mirrors.tuna.tsinghua.edu.cn/ubuntu-ports`。
+
+其他 Signed-By（未知 keyring、指纹、内联密钥）、PPA、Docker 等第三方源不改。deb822 字段名大小写不敏感，续行拼接后再判定；匹配的 stanza 只把 `URIs`（含续行）替换为单行 `URIs: <mirror_url>`，`Signed-By` 等其他字段、注释与顺序保持不变，因此签名仍由 `ubuntu-archive-keyring` 校验。单行条目只替换 URI 字段，保留 `[options]`、suite 与 components。
+
+首次改写的 stanza 首行、单行条目的上一行写入独立注释 `# oma-apt-mirror` 作为所有权标记。之后带标记的条目直接按当前 `mirror_url` 改写，不再推断身份，因此镜像 A（含非标准路径）可切换为镜像 B，模板内已写 A 的 Sandbox 在运行期配置为 B 时也会切换。标记逐条关联，同一文件中的第三方源不受影响。
+
+脚本只用 POSIX sh、awk、`mktemp`、`cp`、`cmp`、`mv`；`mirror_url` 作为位置参数与环境变量传入 awk，不拼进 shell 或 awk 源码。每个文件先 `cp -p` 到同目录临时文件以保留权限与属主，awk 输出覆写临时文件，文件中没有需要改写的条目，或改写后内容不变时，删除临时文件、不动原文件（重复执行零变更；仅含第三方源的文件即使缺少末尾换行也不会被重写），否则 `mv -f` 原子替换；符号链接跳过并提示。
+
+运行期改写是 `packages` 阶段里独立的一次 `RunCommand`，先于其他管理器的持久化脚本执行；脚本按 `sources.list`、`*.list`、`*.sources` 的顺序逐文件原子替换，遇到首个错误即以非零退出，平台记录 Warn `persist apt mirror failed`（含截断 stderr），不阻止 Session 启动，也不影响随后的其他管理器写入；此时已改写的文件保留新源，其余文件沿用镜像或模板中的源。命令成功但有 stderr（如跳过符号链接）时，平台记录 Warn `persist apt mirror reported warnings`（含截断 stderr）。`packages` 阶段整体完成后才执行 `provision-packages` 与 Manager 启动，所以新建 Session、Brain 模式按需创建与 `resume-cached` replacement Sandbox 中的现场 APT 安装都使用新源。恢复已暂停的 Sandbox 不重写；从配置中删除 `apt` 后，新 Sandbox 保留模板中已写入的值。
+
+与 apt 代理 CA 信任的关系：CA 信任只写 `/etc/apt/apt.conf.d/zz-oma-upstream-proxy-ca` 与 `/etc/apt/oma-upstream-proxy/`，与源文件不重叠。CA 信任在 Manager 启动命令中执行，晚于 `provision-packages`；Sandbox 创建只注入 `ANTHROPIC_ENVIRONMENT_ID`/`ANTHROPIC_WORK_ID`，基线镜像也不设置 `HTTPS_PROXY`，因此默认镜像下 `provision-packages` 的 apt 不经过 MITM 代理，不需要该 CA。若自定义模板预先设置了 HTTPS 代理，启动期 APT 安装会遇到这一时序差，需由模板自行信任代理 CA。
+
+发布顺序：配置加载器严格校验未知字段，旧二进制读到 `environment_packages.apt` 会拒绝启动。须先把所有实例升级到支持该字段的版本，再在共享配置中加入 `apt`。未配置 `apt` 时 `EnvironmentPackageConfig` 的 JSON（`apt,omitzero`）与旧版逐字节一致，纯二进制升级不改变预构建 provider key；加入 `apt` 后 provider key 变化，与其他管理器相同。
+
 仍不支持、需由基础镜像或预构建节点管理的源：
 
-- APT 源；Environment API 的 apt 列表仍走镜像配置。
+- 非 Ubuntu 官方的 APT 源（PPA、Docker 等第三方仓库）；`apt.mirror_url` 只替换 Ubuntu 官方源，见上文“APT 源”。
 - Gradle wrapper 发行包下载（项目 `gradle-wrapper.properties` 的 `distributionUrl`，镜像已预装 Gradle）。
 - Maven 已有的非 `*` mirror（如 `external:*`、`*,!repo`）保持不动；OMA mirror 位于第一位，Maven 按声明顺序匹配通配 mirror，`*` 先命中。
 - Gradle 项目使用 `RepositoriesMode.FAIL_ON_PROJECT_REPOS` 时，项目级仓库注入会失败；镜像自带 `init.gradle` 已有相同限制。
@@ -98,7 +124,7 @@ Gradle 与 Maven 共用同一个 Maven 仓库 URL，不单设配置项。环境�
 ```mermaid
 flowchart TD
     Config["管理员 config.yaml"] --> Install["预构建 argv / ENV / 临时配置"]
-    Config --> Catalog["七类源配置的 RegistryHosts"]
+    Config --> Catalog["八类源配置的 RegistryHosts"]
     Catalog --> Environment["Environment 域名授权"]
     Environment --> DNS["一次 DNS 解析"]
     DNS --> Address{"公网地址或配置 host + 443 + 合规私网 IP"}
@@ -106,7 +132,7 @@ flowchart TD
     Address -->|拒绝| Forbidden["403"]
 ```
 
-YAML 不能创建私有网络路由、DNS 或 VPN。预构建发生在 Aliyun Flow，流水线构建节点需要独立配置网络访问；`environment_prebuilds.template.network` 影响模板创建，不能配置 Flow 构建容器。启动安装发生在 Sandbox relay 启动之前，也依赖 Sandbox 提供方的网络与 DNS；OMA CONNECT 例外不替代提供方的网络限制。只允许构建期访问内网时，应在构建节点配置访问并使用已完成模板，运行 Environment 保持有限网络且关闭内网域名授权。
+YAML 不能创建私有网络路由、DNS 或 VPN。预构建发生在 Aliyun Flow，流水线构建节点需要独立配置网络访问（包括 `apt.mirror_url` 的 host：`RegistryHosts()` 只作用于 Sandbox，不为 Flow 构建节点放行）；`environment_prebuilds.template.network` 影响模板创建，不能配置 Flow 构建容器。启动安装发生在 Sandbox relay 启动之前，也依赖 Sandbox 提供方的网络与 DNS；OMA CONNECT 例外不替代提供方的网络限制。只允许构建期访问内网时，应在构建节点配置访问并使用已完成模板，运行 Environment 保持有限网络且关闭内网域名授权。
 
 该配置不会自动放行 tarball、重定向或依赖引用的其他域名。公开额外目标需配置 Environment `allowed_hosts`；私网目标还必须作为软件源 URL host 出现在源配置中。配置变更需重启服务；已运行的 Sandbox 网络列表需重新创建后更新。
 
@@ -116,7 +142,7 @@ YAML 不能创建私有网络路由、DNS 或 VPN。预构建发生在 Aliyun Fl
 
 Environment 的 `build_job_id` 直接引用 River 的 bigint 主键 `river_job.id`，不新增构建表。任务类型与队列均为 `environment_prebuild`。River args 保存 workspace、environment、服务商配置标识和 Dockerfile；output 保存远端任务引用及检查点。Dockerfile 在入队时固定基础镜像和软件包输入。
 
-APT 列表非空时，索引更新与软件包安装在同一条 `RUN` 中执行。启用镜像构建缓存后，输入不变时可复用该层，APT 包列表变化时同时重新更新索引和安装；列表为空时跳过 APT。包名通过独立的位置参数传给固定脚本，不拼接为 shell 代码。
+配置了 `apt.mirror_url` 时，Dockerfile 在 `FROM`/`USER`/`WORKDIR` 之后、所有安装之前追加一条改写 APT 源的 `RUN`（无论 APT 列表是否为空），因此 Flow 构建中的 `apt-get update`/`install`、持久化步骤与 `init_script` 都使用该镜像；该 `RUN` 文本随配置变化，其后的缓存层随之失效。改写失败只在构建日志输出 `warning: apt mirror was not applied`，按镜像默认源继续构建。APT 列表非空时，索引更新与软件包安装在同一条 `RUN` 中执行。启用镜像构建缓存后，输入不变时可复用该层，APT 包列表变化时同时重新更新索引和安装；列表为空时跳过 APT。包名通过独立的位置参数传给固定脚本，不拼接为 shell 代码。
 
 环境行锁协调修改、重试、取消及检查点，所有远端请求在事务之外执行。查询校验任务类型、workspace 和 environment；检查点及绑定 SQL 校验当前 job ID，防止旧任务覆盖新配置或已删除的环境。取消请求在检查点写入时合并，避免并发 worker 丢失取消意图。
 

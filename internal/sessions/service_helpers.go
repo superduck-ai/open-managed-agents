@@ -548,7 +548,7 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 	}
 	usage := httpapi.RawOr(session.Usage, `{}`)
 	if refreshUsage {
-		totals, err := h.db.SumSessionUsageTotals(r.Context(), session.WorkspaceUUID, session.ExternalID)
+		totals, err := h.db.SumSessionCostTotals(r.Context(), session.WorkspaceUUID, session.ExternalID)
 		if err != nil {
 			return sessionResponse{}, fmt.Errorf("sum session usage: %w", err)
 		}

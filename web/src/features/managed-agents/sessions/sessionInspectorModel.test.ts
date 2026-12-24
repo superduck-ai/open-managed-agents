@@ -363,6 +363,7 @@ describe('session inspector cost', () => {
         currency: 'USD',
         eventId: 'usage_first',
         stepCents: 125,
+        unpriced: false,
         usage: {
           activeMilliseconds: 2500,
           cacheRead: 30,
@@ -379,6 +380,7 @@ describe('session inspector cost', () => {
         currency: 'USD',
         eventId: 'usage_stale',
         stepCents: 0,
+        unpriced: false,
         usage: {
           activeMilliseconds: undefined,
           cacheRead: 0,

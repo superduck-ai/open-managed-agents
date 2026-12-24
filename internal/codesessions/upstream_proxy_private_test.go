@@ -58,6 +58,7 @@ func TestAllDeploymentRegistriesRequireEnvironmentAuthorization(t *testing.T) {
 		{Gem: config.GemRegistryConfig{Sources: []string{"https://10.20.30.40/gems/"}}},
 		{Maven: config.MavenRegistryConfig{MirrorURL: "https://10.20.30.40/maven/"}},
 		{Composer: config.ComposerRegistryConfig{RepositoryURL: "https://10.20.30.40/composer/"}},
+		{APT: config.APTRegistryConfig{MirrorURL: "https://10.20.30.40/ubuntu/"}},
 	} {
 		for _, enabled := range []bool{false, true} {
 			raw := []byte(`{"type":"cloud","networking":{"type":"limited","allow_package_managers":false}}`)

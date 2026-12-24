@@ -23,8 +23,8 @@ type OAuthTarget struct {
 	Continuation *db.OAuthContinuation
 }
 
-func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderResolver, startMCP func(context.Context, OAuthTarget) (string, error)) *Service {
-	s.oauthProviders, s.startMCPOAuth = providers, startMCP
+func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderResolver, prepare func(context.Context, db.VaultCredential) error, startMCP func(context.Context, OAuthTarget) (string, error)) *Service {
+	s.oauthProviders, s.prepareEnvOAuth, s.startMCPOAuth = providers, prepare, startMCP
 	s.supervisor.pairingPrompt = s.promptPairingOAuth
 	s.supervisor.pairingProvider = func(ctx context.Context, key string) (string, error) {
 		p, err := providers.ResolveEnvOAuthProvider(ctx, key)
@@ -236,7 +236,7 @@ func envOAuthNetworking(provider vaults.EnvOAuthProviderSnapshot) string {
 func (s *Service) matchingEnvCredential(ctx context.Context, workspaceUUID, vaultID, secretName, providerKey string) (*db.VaultCredential, error) {
 	var cursor *db.VaultCredentialPageCursor
 	for page := 0; page < 20; page++ {
-		credentials, hasMore, err := s.store.ListVaultCredentialsPage(ctx, db.ListVaultCredentialsPageParams{
+		credentials, hasMore, err := s.supervisor.store.ListVaultCredentialsPage(ctx, db.ListVaultCredentialsPageParams{
 			WorkspaceUUID: workspaceUUID, VaultExternalID: vaultID, Limit: 50, Cursor: cursor,
 		})
 		if err != nil {

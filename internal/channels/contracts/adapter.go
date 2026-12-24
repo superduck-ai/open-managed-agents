@@ -20,6 +20,7 @@ type Message struct {
 	ChatID          string           `json:"chat_id"`
 	ChatType        string           `json:"chat_type"`
 	UserID          string           `json:"user_id"`
+	UnionID         string           `json:"union_id,omitempty"`
 	Content         string           `json:"content"`
 	RawContentType  string           `json:"raw_content_type"`
 	CardContent     string           `json:"card_content,omitempty"`
@@ -99,6 +100,9 @@ type ReplyBlock struct {
 	Text string
 	Tool *ReplyTool
 }
+
+const OAuthReauthorizationRequired = "reauthorization_required"
+
 type Interaction struct {
 	Kind      string
 	Value     ActionValue

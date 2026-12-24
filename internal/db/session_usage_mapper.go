@@ -7,6 +7,7 @@ import (
 //go:generate go tool sqlmapgen -dir $PWD -mapper SessionUsageMapper -sql ./session_usage_mapper.xml -out ./session_usage_mapper.sqlmap.gen.go -dialect postgres
 
 type sessionUsageTotalsRow struct {
+	ModelRequestEndCount     int64 `db:"model_request_end_count"`
 	ListCostCents            int64 `db:"list_cost_cents"`
 	InputTokens              int64 `db:"input_tokens"`
 	OutputTokens             int64 `db:"output_tokens"`

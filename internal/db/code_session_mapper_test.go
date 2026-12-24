@@ -245,18 +245,32 @@ func TestCodeSessionEventMapperBuilderContracts(t *testing.T) {
 }
 
 func TestCodeSessionInternalEventMapperBuildsScopePages(t *testing.T) {
-	for _, subagents := range []bool{false, true} {
-		bound := buildCodeSessionInternalEventMapperListPage(yourbatis.DialectPostgres, listCodeSessionInternalEventsParams{
-			WorkspaceUUID: "workspace-uuid", CodeSessionExternalID: "codeses_test",
-			Subagents: subagents, AfterSequence: 10, Limit: 501,
+	for _, tc := range []struct {
+		name            string
+		codeSessionUUID string
+		subagents       bool
+		wantIDArg       string
+		wantIDSQL       string
+		wantAgentSQL    string
+	}{
+		{"external_root", "", false, "params.CodeSessionExternalID", "e.code_session_external_id = $4", "e.agent_id IS NULL"},
+		{"external_subagents", "", true, "params.CodeSessionExternalID", "e.code_session_external_id = $4", "e.agent_id IS NOT NULL"},
+		{"uuid_root", "cs-uuid", false, "params.CodeSessionUUID", "e.code_session_uuid = $4", "e.agent_id IS NULL"},
+		{"uuid_subagents", "cs-uuid", true, "params.CodeSessionUUID", "e.code_session_uuid = $4", "e.agent_id IS NOT NULL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bound := buildCodeSessionInternalEventMapperListPage(yourbatis.DialectPostgres, listCodeSessionInternalEventsParams{
+				WorkspaceUUID: "workspace-uuid", CodeSessionUUID: tc.codeSessionUUID, CodeSessionExternalID: "codeses_test",
+				Subagents: tc.subagents, AfterSequence: 10, Limit: 501,
+			})
+			assertMapperArgumentNames(t, bound, []string{
+				"params.WorkspaceUUID", tc.wantIDArg, "params.WorkspaceUUID", tc.wantIDArg, "params.AfterSequence", "params.Limit",
+			})
+			assertMapperSQLContains(t, bound, tc.wantIDSQL)
+			assertMapperSQLContains(t, bound, tc.wantAgentSQL)
+			assertMapperSQLContains(t, bound, "b.agent_id IS NOT DISTINCT FROM e.agent_id")
+			assertMapperSQLContains(t, bound, "GREATEST( CAST($5 AS bigint), COALESCE(b.sequence_num - 1, 0) )")
 		})
-		assertMapperArgumentNames(t, bound, []string{
-			"params.WorkspaceUUID", "params.CodeSessionExternalID", "params.Subagents", "params.Subagents",
-			"params.WorkspaceUUID", "params.CodeSessionExternalID", "params.Subagents", "params.Subagents",
-			"params.AfterSequence", "params.Limit",
-		})
-		assertMapperSQLContains(t, bound, "b.agent_id IS NOT DISTINCT FROM e.agent_id")
-		assertMapperSQLContains(t, bound, "GREATEST( CAST($9 AS bigint), COALESCE(b.sequence_num - 1, 0) )")
 	}
 }
 

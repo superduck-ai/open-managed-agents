@@ -21,13 +21,26 @@ func (h *Handler) authorizeSession(r *http.Request, sessionID string, access ses
 	return h.authorizeSessionContext(r.Context(), sessionID, access)
 }
 
+func (h *Handler) authorizeSessionWithActivity(r *http.Request, sessionID string, access sessionAccess) (db.Session, error) {
+	return h.authorizeSessionLoad(r.Context(), sessionID, access, h.db.GetSession)
+}
+
 func (h *Handler) authorizeSessionContext(ctx context.Context, sessionID string, access sessionAccess) (db.Session, error) {
+	return h.authorizeSessionLoad(ctx, sessionID, access, h.db.GetSessionCore)
+}
+
+func (h *Handler) authorizeSessionLoad(
+	ctx context.Context,
+	sessionID string,
+	access sessionAccess,
+	load func(context.Context, string, string) (db.Session, bool, error),
+) (db.Session, error) {
 	principal, ok := auth.PrincipalFromContext(ctx)
 	if !ok {
 		return db.Session{}, sessionAuthenticationRequired()
 	}
 
-	session, found, err := h.db.GetSession(ctx, principal.WorkspaceUUID, sessionID)
+	session, found, err := load(ctx, principal.WorkspaceUUID, sessionID)
 	if err != nil {
 		return db.Session{}, mapSessionLoadError(err, sessionID)
 	}

@@ -57,6 +57,42 @@ function mount() {
   );
 }
 
+test('姓名查询失败时仍可查看会话并复制来源用户 ID', async () => {
+  globalThis.fetch = (async (input) => {
+    if (String(input).includes('/session_actor_names')) return new Response(null, { status: 403 });
+    return Response.json({
+      data: [session({ id: 's1', metadata: { channel_id: 'ch-1', source: 'feishu', actor_id: 'ou_1' } })],
+    });
+  }) as typeof fetch;
+  mount();
+  expect(await screen.findByText('ou_1')).toBeTruthy();
+  expect(screen.getByRole('button', { name: '复制外部用户 ID' })).toBeTruthy();
+});
+
+test('群聊和单聊按当前页会话批量查询姓名，同名用户保留各自的 ID', async () => {
+  const requests: unknown[] = [];
+  globalThis.fetch = (async (input, init) => {
+    if (String(input).includes('/session_actor_names')) {
+      requests.push(JSON.parse(String(init?.body)));
+      return Response.json({ ou_a: '张三', ou_b: '张三' });
+    }
+    const metadata = { channel_id: 'ch-1', source: 'feishu' };
+    return Response.json({
+      data: [
+        session({ id: 's1', metadata: { ...metadata, chat_type: 'group', actor_id: 'ou_a' } }),
+        session({ id: 's2', metadata: { ...metadata, chat_type: 'p2p', open_id: 'ou_b' } }),
+        session({ id: 's3', metadata: { ...metadata, scope_id: 'chat:oc_c' } }),
+      ],
+    });
+  }) as typeof fetch;
+  mount();
+  expect(await screen.findAllByText('张三')).toHaveLength(2);
+  expect(screen.getByText('ou_a')).toBeTruthy();
+  expect(screen.getByText('ou_b')).toBeTruthy();
+  expect(screen.getByText('chat:oc_c')).toBeTruthy();
+  expect(requests).toEqual([{ session_ids: ['s1', 's2'] }]);
+});
+
 test('会话管理展示桥接会话统计、来源和详情链接', async () => {
   globalThis.fetch = (async () =>
     Response.json({

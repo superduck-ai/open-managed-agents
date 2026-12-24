@@ -51,6 +51,14 @@ func TestNewRunnerRejectsMissingDependencies(t *testing.T) {
 			clear:  func(deps *RunnerDependencies) { deps.FilestoreTokens = nil },
 			wanted: "filestore token issuer is required",
 		},
+		{
+			name: "upstream proxy CA with MITM",
+			clear: func(deps *RunnerDependencies) {
+				deps.Config.CodeSession.UpstreamProxyMITMEnabled = true
+				deps.UpstreamProxyCACertificatePEM = nil
+			},
+			wanted: "upstream proxy CA certificate is required when MITM is enabled",
+		},
 	}
 
 	for _, test := range tests {
@@ -83,5 +91,33 @@ func TestNewRunnerAcceptsCompleteDependencies(t *testing.T) {
 	}
 	if runner == nil {
 		t.Fatal("NewRunner() returned nil runner")
+	}
+}
+
+func TestNewRunnerKeepsUpstreamProxyCAOnlyWithMITM(t *testing.T) {
+	database := new(db.DB)
+	pem := []byte("TEST-CA-MARKER")
+	for _, mitm := range []bool{false, true} {
+		cfg := config.Config{}
+		cfg.CodeSession.UpstreamProxyMITMEnabled = mitm
+		runner, err := NewRunner(RunnerDependencies{
+			DB:                            database,
+			Provider:                      e2bruntime.NewProvider(config.E2BConfig{}),
+			Config:                        cfg,
+			CodeSessions:                  codesessions.NewServiceWithCredentials(database, new(codesessions.SessionCredentials), nil),
+			Skills:                        skillsapi.NewRuntimeResolver(database),
+			FilestoreTokens:               new(filestore.TokenCredentials),
+			UpstreamProxyCACertificatePEM: pem,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner(mitm=%v) error = %v", mitm, err)
+		}
+		if got := string(runner.upstreamProxyCAPEM); (mitm && got != "TEST-CA-MARKER") || (!mitm && got != "") {
+			t.Fatalf("NewRunner(mitm=%v) CA = %q", mitm, got)
+		}
+		command := environmentManagerShellCommand("cse_runner", runner.cfg, runner.upstreamProxyCAPEM)
+		if strings.Contains(command, "TEST-CA-MARKER") != mitm {
+			t.Fatalf("NewRunner(mitm=%v) command CA presence mismatch:\n%s", mitm, command)
+		}
 	}
 }

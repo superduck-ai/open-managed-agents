@@ -155,9 +155,10 @@
     </select>
 
     <insert id="InsertPairing" result="exec">
-        INSERT INTO channel_access_pairings (external_id, channel_external_id, kind, target, display_name)
-        VALUES (#{params.ExternalID}, #{params.ChannelExternalID}, #{params.Kind}, #{params.Target}, #{params.DisplayName})
-        ON CONFLICT (channel_external_id, kind, target) DO NOTHING
+        INSERT INTO channel_access_pairings (external_id, channel_external_id, kind, target, display_name, status)
+        VALUES (#{params.ExternalID}, #{params.ChannelExternalID}, #{params.Kind}, #{params.Target}, #{params.DisplayName}, #{params.Status})
+        ON CONFLICT (channel_external_id, kind, target) DO UPDATE SET status = excluded.status, updated_at = now()
+        WHERE channel_access_pairings.status = 'pending' AND excluded.status = 'approved'
     </insert>
 
     <update id="UpdatePairingStatus" result="exec">
@@ -165,6 +166,37 @@
         WHERE channel_external_id = #{channelExternalID}
         AND external_id = #{pairingExternalID}
     </update>
+
+    <select id="ListSessionActors" resultType="ChannelSessionActor">
+        WITH actors AS (
+            SELECT DISTINCT COALESCE(NULLIF(s.metadata->>'open_id', ''), NULLIF(s.metadata->>'actor_id', ''), s.metadata->>'sender_id') AS actor_id
+            FROM sessions s
+            WHERE s.organization_uuid = #{channel.OrganizationUUID} AND s.workspace_uuid = #{channel.WorkspaceUUID}
+            AND s.deleted_at IS NULL AND s.metadata->>'app_id' = #{channel.AppID}
+            AND s.external_id IN <foreach collection="sessionIDs" item="sid" open="(" separator="," close=")">#{sid}</foreach>
+            AND (EXISTS (
+                SELECT 1 FROM session_identity_bindings b
+                WHERE b.workspace_uuid = s.workspace_uuid AND b.session_uuid = s.uuid
+                AND b.channel_external_id = #{channel.ExternalID}
+            ) OR EXISTS (
+                SELECT 1 FROM channel_sessions cs WHERE cs.channel_external_id = #{channel.ExternalID}
+                AND cs.session_external_id = s.external_id
+            ) OR EXISTS (
+                SELECT 1 FROM channel_inputs ci
+                WHERE ci.organization_uuid = s.organization_uuid AND ci.workspace_uuid = s.workspace_uuid
+                AND ci.channel_uuid = #{channel.UUID} AND ci.channel_type = #{channel.ChannelType}
+                AND ci.account_id = s.metadata->>'app_id' AND ci.session_external_id = s.external_id
+                AND s.metadata->>'channel_id' = #{channel.ExternalID}
+            ))
+        )
+        SELECT a.actor_id, COALESCE(NULLIF(i.display_name, a.actor_id), '') AS display_name
+        FROM actors a
+        LEFT JOIN identity_actor_links l ON l.organization_uuid = #{channel.OrganizationUUID}
+            AND l.workspace_uuid = #{channel.WorkspaceUUID} AND l.channel_type = #{channel.ChannelType}
+            AND l.app_id = #{channel.AppID} AND l.actor_id = a.actor_id AND l.personal
+        LEFT JOIN identities i ON i.workspace_uuid = l.workspace_uuid AND i.uuid = l.identity_uuid AND i.deleted_at IS NULL
+        WHERE a.actor_id &lt;&gt; ''
+    </select>
 
     <select id="FindChannelSession" result="scalar">
         SELECT session_external_id FROM channel_sessions

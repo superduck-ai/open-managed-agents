@@ -443,6 +443,9 @@ func packageDockerfile(base string, packages *environmentPackages, sources confi
 		output.Write(encoded)
 		output.WriteByte('\n')
 	}
+	if sources.APT.MirrorURL != "" {
+		run(aptMirrorBuildCommand(sources.APT.MirrorURL))
+	}
 	batch := func(prefix, specs []string) {
 		if len(specs) > 0 {
 			run(append(prefix, specs...))

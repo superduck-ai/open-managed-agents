@@ -643,6 +643,40 @@ describe('ConsoleShell', () => {
     });
     expect(getWorkspaceMenuButton(/bar/i)).toBeTruthy();
   });
+
+  test('resets the console scroll area when navigating to another page', async () => {
+    resetTestDom('https://oma.duck.ai/dashboard');
+
+    function Harness() {
+      const [path, setPath] = useState('/dashboard');
+      return (
+        <>
+          <button type="button" onClick={() => setPath('/agents')}>
+            Open agents
+          </button>
+          <ConsoleShell
+            currentPath={path}
+            account={testAccount()}
+            onLogout={() => undefined}
+            onNavigate={async (next) => setPath(next)}
+          >
+            <div>Route content</div>
+          </ConsoleShell>
+        </>
+      );
+    }
+
+    renderWithWorkspaces(<Harness />);
+    const scroller = document.querySelector<HTMLElement>('[data-slot="sidebar-inset"]');
+    expect(scroller).toBeTruthy();
+    scroller!.scrollTop = 320;
+    fireEvent.click(screen.getByRole('button', { name: 'Open agents' }));
+    await waitFor(() => expect(scroller!.scrollTop).toBe(0));
+
+    scroller!.scrollTop = 180;
+    fireEvent.click(screen.getByRole('link', { name: 'Sessions', exact: true }));
+    await waitFor(() => expect(scroller!.scrollTop).toBe(0));
+  });
 });
 
 function getWorkspaceMenuButton(name: RegExp | string) {

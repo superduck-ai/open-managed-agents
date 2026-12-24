@@ -24,6 +24,7 @@ import (
 )
 
 type fakeRuntimeStore struct {
+	credentials       []db.VaultCredential
 	identityBinding   db.SessionIdentityRecord
 	identityLookupErr error
 	boundPairing      string
@@ -114,7 +115,16 @@ func (f *fakeRuntimeStore) CountChannelPairingRecords(context.Context, string) (
 	return 0, nil
 }
 
-func (f *fakeRuntimeStore) InsertChannelPairingRecord(context.Context, string, db.ChannelPairingInput) error {
+func (f *fakeRuntimeStore) InsertChannelPairingRecord(_ context.Context, channel string, p db.ChannelPairingInput) error {
+	for i, row := range f.pairings {
+		if row.Kind == p.Kind && row.Target == p.Target {
+			if row.Status == "pending" {
+				f.pairings[i].Status = p.Status
+			}
+			return nil
+		}
+	}
+	f.pairings = append(f.pairings, db.ChannelPairingRecord{ExternalID: p.ExternalID, ChannelExternalID: channel, Kind: p.Kind, Target: p.Target, Status: p.Status})
 	return nil
 }
 

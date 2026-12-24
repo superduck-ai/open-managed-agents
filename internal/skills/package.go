@@ -233,6 +233,9 @@ func skillPackageFromFiles(files []normalizedSkillFile, maxBytes int64, allowRoo
 	if len(skillMD) == 0 {
 		return skillPackage{}, packageError{Status: http.StatusBadRequest, Message: "Skill package must contain SKILL.md at the top level"}
 	}
+	if int64(zipBuf.Len()) > maxBytes {
+		return skillPackage{}, packageError{Status: http.StatusRequestEntityTooLarge, Message: "Skill package exceeds maximum size"}
+	}
 
 	sum := sha256.Sum256(zipBuf.Bytes())
 	meta := parseSkillMetadata(skillMD, directory)

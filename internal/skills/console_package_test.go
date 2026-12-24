@@ -159,3 +159,30 @@ func TestLoadPackageAllowsStoredArchiveBetween8And30MiB(t *testing.T) {
 		t.Fatalf("loaded size = %d, want %d", len(loaded.Zip), len(data))
 	}
 }
+
+func TestSkillPackageFromFilesRejectsOversizedArchive(t *testing.T) {
+	skillMD := []byte("---\nname: demo\ndescription: Test\n---\n# Demo\n")
+	raw := append([]byte(nil), skillMD...)
+	state := sha256.Sum256([]byte("skill-archive-overhead"))
+	for len(raw) < 200 {
+		state = sha256.Sum256(state[:])
+		remaining := 200 - len(raw)
+		if remaining > len(state) {
+			remaining = len(state)
+		}
+		raw = append(raw, state[:remaining]...)
+	}
+	files := []normalizedSkillFile{{Name: "demo/SKILL.md", Data: raw}}
+	_, err := skillPackageFromFiles(files, int64(len(raw)), false)
+	rejected, ok := errors.AsType[packageError](err)
+	if !ok || rejected.Status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("skillPackageFromFiles() error = %v, want 413 packageError", err)
+	}
+	pkg, err := skillPackageFromFiles(files, 1024, false)
+	if err != nil {
+		t.Fatalf("skillPackageFromFiles() with sufficient budget error = %v", err)
+	}
+	if int64(len(pkg.Zip)) <= int64(len(raw)) || int64(len(pkg.Zip)) > 1024 {
+		t.Fatalf("unexpected archive size = %d (raw=%d)", len(pkg.Zip), len(raw))
+	}
+}

@@ -131,6 +131,10 @@ func ExchangeOAuthTokenEndpoint(ctx context.Context, client *http.Client, in OAu
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
+			return OAuthTokenEndpointResult{}, urlErr.Err
+		}
 		return OAuthTokenEndpointResult{}, err
 	}
 	defer resp.Body.Close()

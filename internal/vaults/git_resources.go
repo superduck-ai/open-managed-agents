@@ -119,6 +119,15 @@ func (e *MITMEgress) resolvePersonalOAuthGitToken(ctx context.Context, identity 
 		candidate = &envOAuthCredential{row: cred, value: value}
 	}
 	if candidate == nil {
+		if scope.PinBindings {
+			latestScope, recheckErr := e.env.store.GetCodeSessionCredentialScope(ctx, identity.CodeSessionExternalID, identity.OrganizationUUID, identity.WorkspaceUUID)
+			if recheckErr != nil {
+				return "", false, recheckErr
+			}
+			if latestScope.OAuthVaultID != scope.OAuthVaultID || !slices.Contains(latestScope.VaultIDs, scope.OAuthVaultID) {
+				return "", false, db.ErrInvalidState
+			}
+		}
 		return "", false, nil
 	}
 	resolved, allowed, err := resolveEnvOAuthGitToken(ctx, e.env.oauthTokens, *candidate, host, port)

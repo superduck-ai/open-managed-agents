@@ -47,6 +47,21 @@ func (f *fakeGitResourceStore) ListSessionResources(context.Context, string, str
 type scopedGitCredentialStore struct {
 	fakeCredentialStore
 	requestedVaultIDs [][]string
+	scopeErrs         []error
+}
+
+func (s *scopedGitCredentialStore) GetCodeSessionCredentialScope(ctx context.Context, codeSessionExternalID, organizationUUID, workspaceUUID string) (db.CredentialScope, error) {
+	s.vaultIDCalls++
+	if len(s.scopeErrs) > 0 {
+		err := s.scopeErrs[0]
+		s.scopeErrs = s.scopeErrs[1:]
+		if err != nil {
+			return db.CredentialScope{}, err
+		}
+	}
+	scope := s.scope
+	scope.VaultIDs = append([]string(nil), s.vaultIDs...)
+	return scope, nil
 }
 
 func (s *scopedGitCredentialStore) ListActiveVaultCredentialsForVaultIDs(ctx context.Context, workspaceUUID string, vaultIDs []string) ([]db.VaultCredential, error) {
@@ -464,6 +479,29 @@ func TestAuthorizeGitResourceEmptyStaticSafetyBoundaries(t *testing.T) {
 		}
 		if got := req.Header.Get("Authorization"); got != "" {
 			t.Fatalf("Authorization = %q, want anonymous", got)
+		}
+		if credStore.vaultIDCalls != 2 {
+			t.Fatalf("vaultIDCalls = %d, want 2 for pinned zero-match revalidation", credStore.vaultIDCalls)
+		}
+	})
+
+	t.Run("pinned vault archived before credential lookup fails closed", func(t *testing.T) {
+		credStore := &scopedGitCredentialStore{
+			fakeCredentialStore: fakeCredentialStore{
+				scope:       db.CredentialScope{OAuthVaultID: "vlt_personal", PinBindings: true},
+				vaultIDs:    []string{"vlt_personal"},
+				credentials: nil,
+			},
+			scopeErrs: []error{nil, db.ErrInvalidState},
+		}
+		resource := testGitResource(t, svc, "https://gitlab.gz.cvte.cn/sspc/pbs/ds/chatdata-scope.git", "")
+		egress := newTestGitResourceEgress(t, svc, credStore, newEnvOAuthTokenResolver(credStore, svc, nil, nil), []db.SessionResource{resource})
+
+		req := newHTTPRequest(t, http.MethodGet, "https://gitlab.gz.cvte.cn/sspc/pbs/ds/chatdata-scope.git/info/refs?service=git-upload-pack", nil)
+		req.Header.Set("Authorization", "Bearer sandbox")
+		_, err := egress.Prepare(context.Background(), testEgressSession(), "gitlab.gz.cvte.cn:443", req, http.DefaultTransport)
+		if !errors.Is(err, ErrGitResourceAuthorizationRejected) || !errors.Is(err, db.ErrInvalidState) {
+			t.Fatalf("err = %v, want ErrGitResourceAuthorizationRejected wrapping ErrInvalidState", err)
 		}
 	})
 }

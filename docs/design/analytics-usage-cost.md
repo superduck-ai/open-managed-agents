@@ -138,7 +138,15 @@ flowchart LR
 
 ### 沙箱成本分项
 
-成本页另有"沙箱成本"卡片与每日趋势，数据来自 `/api/organizations/{orgUuid}/sandbox_cost`（e2b-router 费用 API 的本地镜像，见 [沙箱成本](be/sandbox-cost.md)）。它按 e2b-router 返回的原币种展示，不计入总费用卡片，也不与会话运行总成本相加：运行成本是 OMA 按会话 `running` 时长计算的美元标价，沙箱成本是基础设施按沙箱存活时间计的实际成本。权限与时间范围同 `/runtime_cost`；未启用时卡片显示"未配置"。
+启用后，成本页另外显示沙箱成本的合计与每日趋势，按原币种展示，不计入总费用，也不受模型和 API key 筛选影响。见[沙箱成本](be/sandbox-cost.md)。
+
+### 成本报表鉴权
+
+`/runtime_cost` 与 `/sandbox_cost` 共用同一套工作区解析，与 `/usage_cost` 一致：
+
+- 不带 `workspace_id`：只允许组织管理员，查询全组织。
+- 带 `workspace_id`：先列出组织工作区（含归档），再按调用者权限过滤（组织管理员可见全部，含归档；普通成员只见默认工作区与有显式角色的工作区）。`workspace_id` 可为工作区 UUID、external ID 或 `default`（匹配 `is_default`）。匹配不到可访问的工作区返回 403 `workspace not allowed`，不调用报表查询。
+- 解析得到的工作区 UUID 传给 DB，SQL 按 `workspace_uuid` 过滤，不再按 `workspaces.external_id` 匹配；因此 `default` 能查到默认工作区，受限成员也无法用同组织其他工作区的 ID 读取数据。
 
 ## 迁移与实施顺序
 

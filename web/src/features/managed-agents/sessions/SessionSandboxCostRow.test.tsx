@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import type { ReactElement } from 'react';
 import { I18nProvider } from '@/shared/i18n';
 import { SessionSandboxCostRow } from './SessionSandboxCostRow';
 
@@ -6,26 +7,22 @@ const { cleanup, render, screen } = await import('@testing-library/react');
 
 afterEach(() => cleanup());
 
-test('usage 没有 sandbox_cost 时不渲染', () => {
-  render(
-    <I18nProvider initialLocale="en">
-      <SessionSandboxCostRow usage={{ list_cost: { amount: '1.000000', currency: 'USD' } }} />
-    </I18nProvider>,
-  );
-  expect(screen.queryByText('Sandbox cost')).toBeNull();
+function show(element: ReactElement) {
+  render(<I18nProvider initialLocale="zh-CN">{element}</I18nProvider>);
+}
+
+test('没有费用时不显示', () => {
+  show(<SessionSandboxCostRow cost={null} />);
+  expect(screen.queryByText('沙箱成本')).toBeNull();
 });
 
-test('按返回币种单独展示沙箱成本并标注预估', () => {
-  render(
-    <I18nProvider initialLocale="zh-CN">
-      <SessionSandboxCostRow
-        usage={{
-          sandbox_cost: { amount: '1.250000', currency: 'CNY', provisional: true, as_of: '2026-12-09T08:00:00Z' },
-        }}
-      />
-    </I18nProvider>,
-  );
+test('暂估金额带约等号', () => {
+  show(<SessionSandboxCostRow cost={{ amount: 0.42, currency: 'CNY', provisional: true }} />);
   expect(screen.getByText('沙箱成本')).toBeTruthy();
-  expect(screen.getByText('预估')).toBeTruthy();
-  expect(screen.getByText('¥1.250000')).toBeTruthy();
+  expect(screen.getByText('≈CNY 0.420000').getAttribute('title')).toBe('预估');
+});
+
+test('定稿金额不带标记', () => {
+  show(<SessionSandboxCostRow cost={{ amount: 1.5, currency: 'CNY', provisional: false }} />);
+  expect(screen.getByText('CNY 1.500000').getAttribute('title')).toBeNull();
 });

@@ -45,7 +45,6 @@ type Handler struct {
 	enqueueTitle      db.SessionTitleEnqueuer
 	ports             *sessionports.Settings
 	modelCapabilities *modelcaps.Store
-	sandboxCosts      SandboxCostReader
 }
 
 type SessionEventObserver interface {

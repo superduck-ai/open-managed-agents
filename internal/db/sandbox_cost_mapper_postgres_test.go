@@ -44,154 +44,95 @@ func newSandboxCostPostgresDB(t *testing.T) (context.Context, *DB) {
 	return ctx, database
 }
 
-func TestSandboxCostWindowPostgreSQL(t *testing.T) {
+func TestSandboxCostSnapshotPostgreSQL(t *testing.T) {
 	ctx, database := newSandboxCostPostgresDB(t)
-	enabledSince := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
-	t.Run("同步状态缺失时拒绝写入", func(t *testing.T) {
-		if _, err := database.ReplaceSandboxCostWindow(ctx, SandboxCostWindow{StartDate: enabledSince, EndDate: enabledSince.AddDate(0, 0, 1)}); err == nil {
-			t.Fatal("wrote window without sync state")
-		}
-	})
-	if _, err := database.EnsureSandboxCostSyncState(ctx, enabledSince); err != nil {
-		t.Fatal(err)
-	}
-	again, err := database.EnsureSandboxCostSyncState(ctx, enabledSince.AddDate(0, 0, 3))
-	if err != nil || !again.EnabledSince.Equal(enabledSince) {
-		t.Fatalf("enabled since moved: %+v %v", again, err)
-	}
 	syncedAt := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
-	result, err := database.ReplaceSandboxCostWindow(ctx, SandboxCostWindow{
-		StartDate: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
-		EndDate:   time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
-		SyncedAt:  syncedAt,
-		AsOf:      syncedAt,
-		Days: []SandboxCostDay{
-			{SessionUUID: sandboxCostSessionA, UsageDate: "2026-12-02", Currency: "CNY", Amount: "9.000000"},
-			{SessionUUID: sandboxCostSessionA, UsageDate: "2026-12-03", Currency: "CNY", Amount: "1.250000"},
-			{SessionUUID: sandboxCostSessionB, UsageDate: "2026-12-04", Currency: "CNY", Amount: "2.000000", Provisional: true},
-			{SessionUUID: sandboxCostUnknown, UsageDate: "2026-12-04", Currency: "CNY", Amount: "5.000000"},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.StartDate.Equal(time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)) || result.Inserted != 2 || result.Dropped != 1 {
-		t.Fatalf("result = %+v", result)
-	}
-	query := SandboxCostQuery{OrganizationUUID: sandboxCostOrgUUID, GroupBy: SandboxCostGroupSession, StartingAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), EndingBefore: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)}
-	report, err := database.SandboxCostReport(ctx, query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(report.Totals) != 1 || report.Totals[0].Amount != "3.250000" || report.SyncedAt == nil || !report.SyncedAt.Equal(syncedAt) {
-		t.Fatalf("report = %+v", report)
-	}
-	if len(report.Groups) != 2 || report.Groups[0].Label != "sesn_cost_b" || report.Groups[1].Label != "Alpha" || !report.Daily[1].Provisional {
-		t.Fatalf("groups = %+v daily = %+v", report.Groups, report.Daily)
-	}
-
-	t.Run("窗口内远端不再返回的会话日被删除，窗口外冻结", func(t *testing.T) {
-		_, err := database.ReplaceSandboxCostWindow(ctx, SandboxCostWindow{
-			StartDate: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
-			EndDate:   time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC),
-			SyncedAt:  syncedAt.AddDate(0, 0, 2),
-			AsOf:      syncedAt.AddDate(0, 0, 2),
-			Days:      []SandboxCostDay{{SessionUUID: sandboxCostSessionA, UsageDate: "2026-12-11", Currency: "CNY", Amount: "0.500000"}},
-		})
+	apply := func(t *testing.T, snapshot SandboxCostSnapshot) SandboxCostChanges {
+		t.Helper()
+		changes, err := database.ApplySandboxCostSnapshot(ctx, snapshot)
 		if err != nil {
 			t.Fatal(err)
 		}
-		query.GroupBy = SandboxCostGroupWorkspace
-		query.EndingBefore = time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
-		report, err := database.SandboxCostReport(ctx, query)
-		if err != nil {
-			t.Fatal(err)
+		return changes
+	}
+	costs := func(t *testing.T) map[string][]SandboxCost {
+		t.Helper()
+		got := map[string][]SandboxCost{}
+		for _, session := range []string{sandboxCostSessionA, sandboxCostSessionB} {
+			sessionCosts, err := database.SessionSandboxCosts(ctx, sandboxCostOrgUUID, sandboxCostWorkspaceUUID, session)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got[session] = sessionCosts
 		}
-		if len(report.Daily) != 2 || report.Daily[0].Date != "2026-12-03" || report.Daily[0].Amount != "1.250000" || report.Daily[1].Date != "2026-12-11" {
-			t.Fatalf("daily = %+v", report.Daily)
+		return got
+	}
+	full := SandboxCostSnapshot{Start: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), AsOf: syncedAt, FullSyncAt: &syncedAt, Days: []SandboxCostDay{
+		{SessionUUID: sandboxCostSessionA, UsageDate: "2026-12-03", Currency: "CNY", Amount: "1.250000"},
+		{SessionUUID: sandboxCostSessionA, UsageDate: "2026-12-08", Currency: "CNY", Amount: "1.000000"},
+		{SessionUUID: sandboxCostSessionA, UsageDate: "2026-12-08", Currency: "CNY", Amount: "0.500000", Provisional: true},
+		{SessionUUID: sandboxCostSessionB, UsageDate: "2026-12-08", Currency: "CNY", Amount: "2.000000"},
+		{SessionUUID: sandboxCostSessionB, UsageDate: "2026-12-08", Currency: "USD", Amount: "0.300000"},
+		{SessionUUID: sandboxCostUnknown, UsageDate: "2026-12-08", Currency: "CNY", Amount: "5.000000"},
+	}}
+	if changes := apply(t, full); changes.Upserted != 4 || changes.Deleted != 0 || changes.Stale {
+		t.Fatalf("changes = %+v", changes)
+	}
+	t.Run("按会话和币种求和，未知会话丢弃", func(t *testing.T) {
+		got := costs(t)
+		a, b := got[sandboxCostSessionA], got[sandboxCostSessionB]
+		if len(a) != 1 || a[0].Amount != "2.750000" || !a[0].Provisional || !a[0].AsOf.Equal(syncedAt) {
+			t.Fatalf("session a = %+v", a)
 		}
-		if report.Groups[0].ID != "wrkspc_cost" || report.Groups[0].Label != "Cost WS" {
-			t.Fatalf("groups = %+v", report.Groups)
-		}
-		query.WorkspaceExternalID = "wrkspc_other"
-		scoped, err := database.SandboxCostReport(ctx, query)
-		if err != nil || len(scoped.Daily) != 0 {
-			t.Fatalf("other workspace = %+v %v", scoped, err)
+		if len(b) != 2 || b[0].Currency != "CNY" || b[1].Currency != "USD" || b[0].Provisional {
+			t.Fatalf("session b = %+v", b)
 		}
 	})
-}
-
-func TestSessionSandboxCostsPostgreSQL(t *testing.T) {
-	ctx, database := newSandboxCostPostgresDB(t)
-	enabledSince := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
-	execMapperFixtureSQL(t, ctx, database.mapperDB, `INSERT INTO environment_work (
-		uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, session_uuid
-	) VALUES ('74000000-0000-4000-8000-000000000021', 'work_cost', $1, $2, gen_random_uuid(), 'env_cost', $3)`,
-		sandboxCostOrgUUID, sandboxCostWorkspaceUUID, sandboxCostSessionA)
-	execMapperFixtureSQL(t, ctx, database.mapperDB, `INSERT INTO environment_work (
-		uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id, session_uuid
-	) VALUES ('74000000-0000-4000-8000-000000000022', 'work_cost_b', $1, $2, gen_random_uuid(), 'env_cost', $3)`,
-		sandboxCostOrgUUID, sandboxCostWorkspaceUUID, sandboxCostSessionB)
-	for _, sandbox := range []struct {
-		uuid, providerID, workUUID, workID string
-		createdAt                          time.Time
-	}{
-		{"74000000-0000-4000-8000-000000000031", "sbx_old", "74000000-0000-4000-8000-000000000021", "work_cost", enabledSince.Add(-time.Hour)},
-		{"74000000-0000-4000-8000-000000000032", "sbx_new", "74000000-0000-4000-8000-000000000021", "work_cost", enabledSince.Add(time.Hour)},
-		{"74000000-0000-4000-8000-000000000033", "sbx_b", "74000000-0000-4000-8000-000000000022", "work_cost_b", enabledSince.Add(time.Hour)},
-	} {
-		execMapperFixtureSQL(t, ctx, database.mapperDB, `INSERT INTO environment_sandboxes (
-			uuid, external_id, organization_uuid, workspace_uuid, environment_uuid, environment_external_id,
-			work_uuid, work_external_id, provider, template, provider_sandbox_id, state, created_at, updated_at
-		) VALUES ($1, $2, $3, $4, gen_random_uuid(), 'env_cost', $5, $6, 'e2b', 'tpl', $7, 'running', $8, $8)`,
-			sandbox.uuid, "sbxrec_"+sandbox.providerID, sandboxCostOrgUUID, sandboxCostWorkspaceUUID, sandbox.workUUID, sandbox.workID, sandbox.providerID, sandbox.createdAt)
-	}
-	query := SessionSandboxCostQuery{OrganizationUUID: sandboxCostOrgUUID, WorkspaceUUID: sandboxCostWorkspaceUUID, SessionUUIDs: []string{sandboxCostSessionA}, CreatedSince: enabledSince}
 	t.Run("其他工作区看不到", func(t *testing.T) {
-		other := query
-		other.WorkspaceUUID = "74000000-0000-4000-8000-000000000003"
-		costs, err := database.ListSessionSandboxCosts(ctx, other)
-		if err != nil || len(costs) != 0 {
-			t.Fatalf("costs = %+v %v", costs, err)
+		got, err := database.SessionSandboxCosts(ctx, sandboxCostOrgUUID, sandboxCostUnknown, sandboxCostSessionA)
+		if err != nil || len(got) != 0 {
+			t.Fatalf("costs = %+v %v", got, err)
 		}
 	})
-	t.Run("一次查询多个会话", func(t *testing.T) {
-		both := query
-		both.SessionUUIDs = []string{sandboxCostSessionA, sandboxCostSessionB}
-		costs, err := database.ListSessionSandboxCosts(ctx, both)
-		if err != nil || len(costs) != 2 || costs[0].SessionUUID != sandboxCostSessionA || costs[1].SessionUUID != sandboxCostSessionB || costs[1].ProviderSandboxID != "sbx_b" {
-			t.Fatalf("costs = %+v %v", costs, err)
+	t.Run("内容不变时不产生写入", func(t *testing.T) {
+		if changes := apply(t, full); changes != (SandboxCostChanges{}) {
+			t.Fatalf("changes = %+v", changes)
 		}
 	})
-	costs, err := database.ListSessionSandboxCosts(ctx, query)
-	if err != nil || len(costs) != 1 || costs[0].ProviderSandboxID != "sbx_new" || costs[0].Observed {
-		t.Fatalf("costs = %+v %v", costs, err)
-	}
-	firstAt := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
-	stableAfter := firstAt.AddDate(0, 0, 8)
-	record := SandboxCostObservation{WorkspaceUUID: sandboxCostWorkspaceUUID, SandboxUUID: costs[0].SandboxUUID, Amount: "1.234500", Currency: "CNY", AsOf: firstAt, StableAfter: stableAfter}
-	if err := database.RecordSandboxCostObservation(ctx, record); err != nil {
-		t.Fatal(err)
-	}
-	corrected := record
-	corrected.Amount = "1.500000"
-	corrected.AsOf = firstAt.AddDate(0, 0, 3)
-	corrected.StableAfter = corrected.AsOf.AddDate(0, 0, 8)
-	if err := database.RecordSandboxCostObservation(ctx, corrected); err != nil {
-		t.Fatal(err)
-	}
-	costs, err = database.ListSessionSandboxCosts(ctx, query)
-	if err != nil || !costs[0].Observed || costs[0].Amount != "1.500000" || !costs[0].AsOf.Equal(corrected.AsOf) || !costs[0].StableAfter.Equal(stableAfter) {
-		t.Fatalf("corrected costs = %+v %v", costs, err)
-	}
-	late := corrected
-	late.Amount = "9.000000"
-	late.AsOf = stableAfter.Add(time.Hour)
-	if err := database.RecordSandboxCostObservation(ctx, late); err != nil {
-		t.Fatal(err)
-	}
-	costs, err = database.ListSessionSandboxCosts(ctx, query)
-	if err != nil || costs[0].Amount != "1.500000" || costs[0].Currency != "CNY" {
-		t.Fatalf("frozen costs = %+v %v", costs, err)
-	}
+	t.Run("旧快照被忽略", func(t *testing.T) {
+		if changes := apply(t, SandboxCostSnapshot{Start: full.Start, AsOf: syncedAt.Add(-time.Minute)}); !changes.Stale {
+			t.Fatalf("changes = %+v", changes)
+		}
+		if got := costs(t); got[sandboxCostSessionA][0].Amount != "2.750000" {
+			t.Fatalf("costs = %+v", got)
+		}
+	})
+	t.Run("短窗口只改窗口内的日期并保留全量同步时间", func(t *testing.T) {
+		changes := apply(t, SandboxCostSnapshot{Start: time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC), AsOf: syncedAt.Add(time.Minute), Days: []SandboxCostDay{
+			{SessionUUID: sandboxCostSessionA, UsageDate: "2026-12-08", Currency: "CNY", Amount: "1.600000"},
+		}})
+		if changes.Upserted != 1 || changes.Deleted != 2 {
+			t.Fatalf("changes = %+v", changes)
+		}
+		got := costs(t)
+		if got[sandboxCostSessionA][0].Amount != "2.850000" || got[sandboxCostSessionA][0].Provisional || len(got[sandboxCostSessionB]) != 0 {
+			t.Fatalf("costs = %+v", got)
+		}
+		state, err := database.SandboxCostSyncState(ctx)
+		if err != nil || !state.LastFullSyncAt.Equal(syncedAt) || !state.LastAsOf.Equal(syncedAt.Add(time.Minute)) {
+			t.Fatalf("state = %+v %v", state, err)
+		}
+	})
+	t.Run("报表按天和币种合计并限定工作区", func(t *testing.T) {
+		query := SandboxCostQuery{OrganizationUUID: sandboxCostOrgUUID, StartingAt: full.Start, EndingBefore: full.Start.AddDate(0, 0, 9)}
+		report, err := database.SandboxCostReport(ctx, query)
+		if err != nil || len(report.Totals) != 1 || report.Totals[0].Amount != "2.850000" || len(report.Daily) != 2 ||
+			report.Daily[0].Date != "2026-12-03" || report.Daily[1].Amount != "1.600000" {
+			t.Fatalf("report = %+v %v", report, err)
+		}
+		query.WorkspaceUUID = sandboxCostUnknown
+		if other, err := database.SandboxCostReport(ctx, query); err != nil || len(other.Totals) != 0 || len(other.Daily) != 0 {
+			t.Fatalf("other workspace = %+v %v", other, err)
+		}
+	})
 }

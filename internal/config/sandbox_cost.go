@@ -3,31 +3,23 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"time"
 )
 
-const (
-	SandboxCostSourceNone      = "none"
-	SandboxCostSourceE2BRouter = "e2b_router"
-)
-
 type SandboxCostConfig struct {
-	Source             string                     `yaml:"source"`
-	E2BRouter          SandboxCostE2BRouterConfig `yaml:"e2b_router"`
-	SyncInterval       time.Duration              `yaml:"sync_interval"`
-	RequestTimeout     time.Duration              `yaml:"request_timeout"`
-	SyncRequestTimeout time.Duration              `yaml:"sync_request_timeout"`
-	CacheTTL           time.Duration              `yaml:"cache_ttl"`
-}
-
-type SandboxCostE2BRouterConfig struct {
-	APIURL   string `yaml:"api_url"`
-	APIKey   string `yaml:"api_key"`
-	LateDays int    `yaml:"late_days"`
+	APIURL       string        `yaml:"api_url"`
+	APIKey       string        `yaml:"api_key"`
+	LateDays     int           `yaml:"late_days"`
+	SyncInterval time.Duration `yaml:"sync_interval"`
 }
 
 func (cfg SandboxCostConfig) Enabled() bool {
-	return cfg.Source == SandboxCostSourceE2BRouter
+	return cfg.APIURL != ""
+}
+
+func (cfg SandboxCostConfig) CorrectionWindow() time.Duration {
+	return time.Duration(cfg.LateDays+1) * 24 * time.Hour
 }
 
 func (cfg SandboxCostConfig) SyncCron() string {
@@ -35,26 +27,29 @@ func (cfg SandboxCostConfig) SyncCron() string {
 }
 
 func ValidateSandboxCost(cfg SandboxCostConfig) error {
-	switch cfg.Source {
-	case "", SandboxCostSourceNone:
+	if !cfg.Enabled() {
 		return nil
-	case SandboxCostSourceE2BRouter:
-	default:
-		return fmt.Errorf("sandbox_cost.source %q is not supported; use %q or %q", cfg.Source, SandboxCostSourceE2BRouter, SandboxCostSourceNone)
 	}
-	router := cfg.E2BRouter
-	if router.APIURL == "" || router.APIKey == "" {
-		return errors.New("sandbox_cost.source e2b_router requires sandbox_cost.e2b_router.api_url and api_key")
+	if cfg.APIKey == "" {
+		return errors.New("sandbox_cost.api_key is required when sandbox_cost.api_url is set")
 	}
-	if router.LateDays < 0 {
-		return errors.New("sandbox_cost.e2b_router.late_days must not be negative")
+	if !validSandboxCostURL(cfg.APIURL) {
+		return errors.New("sandbox_cost.api_url must be an absolute http or https URL without credentials, query or fragment")
 	}
-	if cfg.RequestTimeout <= 0 || cfg.SyncRequestTimeout <= 0 || cfg.CacheTTL <= 0 {
-		return errors.New("sandbox_cost requires positive request_timeout, sync_request_timeout and cache_ttl")
+	if cfg.LateDays < 0 {
+		return errors.New("sandbox_cost.late_days must not be negative")
 	}
 	minutes := int(cfg.SyncInterval / time.Minute)
-	if cfg.SyncInterval%time.Minute != 0 || minutes < 1 || minutes > 60 || 60%minutes != 0 {
-		return errors.New("sandbox_cost.sync_interval must be whole minutes that divide 60")
+	if cfg.SyncInterval%time.Minute != 0 || minutes < 1 || minutes > 30 || 60%minutes != 0 {
+		return errors.New("sandbox_cost.sync_interval must be whole minutes from 1 to 30 that divide 60")
 	}
 	return nil
+}
+
+func validSandboxCostURL(value string) bool {
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	return parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == ""
 }

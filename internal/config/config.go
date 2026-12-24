@@ -43,9 +43,8 @@ func Load() (Config, error) {
 	cfg.E2B.SandboxURL = strings.TrimSpace(cfg.E2B.SandboxURL)
 	cfg.E2B.Template = strings.TrimSpace(cfg.E2B.Template)
 	cfg.RuntimeCost.USDPerHour = strings.TrimSpace(cfg.RuntimeCost.USDPerHour)
-	cfg.SandboxCost.Source = strings.TrimSpace(cfg.SandboxCost.Source)
-	cfg.SandboxCost.E2BRouter.APIURL = strings.TrimSpace(cfg.SandboxCost.E2BRouter.APIURL)
-	cfg.SandboxCost.E2BRouter.APIKey = strings.TrimSpace(cfg.SandboxCost.E2BRouter.APIKey)
+	cfg.SandboxCost.APIURL = strings.TrimSpace(cfg.SandboxCost.APIURL)
+	cfg.SandboxCost.APIKey = strings.TrimSpace(cfg.SandboxCost.APIKey)
 
 	cfg.Telemetry.OTLP.BaseURL = strings.TrimSpace(cfg.Telemetry.OTLP.BaseURL)
 	cfg.Telemetry.OTLP.Organization = strings.TrimSpace(cfg.Telemetry.OTLP.Organization)

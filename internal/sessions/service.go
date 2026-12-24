@@ -303,7 +303,6 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) error {
 		}
 		data = append(data, response)
 	}
-	h.addPageSandboxCosts(r.Context(), records, data)
 	var nextPage *string
 	if hasMore && len(records) > 0 {
 		value := encodeSessionCursor(records[len(records)-1])

@@ -6,27 +6,18 @@ import (
 	"time"
 )
 
-var errMixedCurrencies = errors.New("session sandboxes use more than one currency")
+var (
+	errTooManyPages = errors.New("e2b-router billing returned too many pages")
+	errMissingAsOf  = errors.New("e2b-router billing response has no as_of")
+)
 
-var errSessionCostUnavailable = errors.New("session sandbox cost unavailable")
-
-type RateLimitedError struct {
+type RouterError struct {
+	Status     int
+	Reason     string
+	RequestID  string
 	RetryAfter time.Duration
-	Cause      error
 }
 
-func (e *RateLimitedError) Error() string {
-	return fmt.Sprintf("sandbox cost source rate limited: %v", e.Cause)
-}
-
-func (e *RateLimitedError) Unwrap() error {
-	return e.Cause
-}
-
-func retryAfter(err error) (time.Duration, bool) {
-	var limited *RateLimitedError
-	if !errors.As(err, &limited) {
-		return 0, false
-	}
-	return limited.RetryAfter, true
+func (e *RouterError) Error() string {
+	return fmt.Sprintf("e2b-router billing failed: status %d reason %q request %q", e.Status, e.Reason, e.RequestID)
 }

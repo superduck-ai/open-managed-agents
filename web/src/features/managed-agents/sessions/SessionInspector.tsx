@@ -50,7 +50,6 @@ import {
   handleInternalLinkClick,
   managedEntityDetailHref,
   objectRecord,
-  sessionModelUnpriced,
 } from '../utils';
 import { UnpricedCost } from '../components/UnpricedCost';
 import {
@@ -62,6 +61,7 @@ import {
 } from './sessionDetailModel';
 import {
   buildInspectorCostPoints,
+  inspectorCostUnpriced,
   buildInspectorEventRows,
   buildInspectorEventListItems,
   buildInspectorThreadRows,
@@ -87,6 +87,7 @@ import { EventDetailPanel } from './SessionTracePanel';
 import { areSessionFileResourcesValid, SessionFileResourcesField } from './SessionFileResourcesField';
 import { SessionGitResources } from './SessionGitResources';
 import { SessionSandboxCostRow } from './SessionSandboxCostRow';
+import { sessionSandboxCost } from './sessionSandboxCost';
 import { useSessionFileMetadata, type SessionFileSummary } from './sessionFiles';
 import { useSessionFileDownload } from './useSessionFileDownload';
 import { sessionEventProcessedTimestamp, sessionEventTimestamp } from './sessionTraceModel';
@@ -438,13 +439,13 @@ function SessionOverviewPanel({
         firstEventAt={events[0] ? sessionEventProcessedTimestamp(events[0]) || sessionEventTimestamp(events[0]) : 0}
         hoveredEventId={hoveredEventId}
         listCost={listCost}
-        unpriced={sessionModelUnpriced(session.usage) && !listCost?.amount}
+        unpriced={inspectorCostUnpriced(costPoints, session.usage, listCost)}
         points={costPoints}
         selectedEventId={selectedCostEventId}
         onHoverEvent={onHoverEvent}
         onSelectEntry={onSelectEntry}
       />
-      <SessionSandboxCostRow usage={session.usage} />
+      <SessionSandboxCostRow cost={sessionSandboxCost(session.usage)} />
     </div>
   );
 }

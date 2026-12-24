@@ -1,26 +1,22 @@
-import { useFormatters, useI18n } from '../../../shared/i18n';
-import { Badge } from '../../../shared/ui/badge';
-import { sessionSandboxCost } from './sessionSandboxCost';
+import { useI18n } from '../../../shared/i18n';
+import { formatCurrencyCodeAmount } from '../../../shared/lib/currency-code-amount';
+import type { SessionSandboxCost } from './sessionSandboxCost';
 
-export function SessionSandboxCostRow({ usage }: { usage: unknown }) {
-  const { msg } = useI18n();
-  const formatters = useFormatters();
-  const cost = sessionSandboxCost(usage);
+export function SessionSandboxCostRow({ cost }: { cost: SessionSandboxCost | null }) {
+  const { msg, locale } = useI18n();
   if (!cost) {
     return null;
   }
+  const amount = formatCurrencyCodeAmount(cost.amount, cost.currency, locale);
+  const estimated = cost.provisional
+    ? msg('managedAgents.sessions.inspector.sandboxCostEstimated', 'Estimated')
+    : undefined;
   return (
-    <section
-      aria-label={msg('managedAgents.sessions.inspector.sandboxCost', 'Sandbox cost')}
-      className="flex items-center justify-between gap-4 pt-4 font-medium"
-    >
+    <div className="flex items-center justify-between gap-4 pt-4 font-medium">
       <span>{msg('managedAgents.sessions.inspector.sandboxCost', 'Sandbox cost')}</span>
-      <span className="flex items-center gap-2">
-        {cost.provisional ? (
-          <Badge variant="outline">{msg('managedAgents.sessions.inspector.sandboxCostEstimated', 'Estimated')}</Badge>
-        ) : null}
-        <span className="font-mono tabular-nums">{formatters.currency(cost.amount, cost.currency)}</span>
+      <span className="font-mono tabular-nums" title={estimated}>
+        {estimated ? `≈${amount}` : amount}
       </span>
-    </section>
+    </div>
   );
 }

@@ -14,3 +14,14 @@ test('未定价模型显示破折号并说明原因', () => {
   );
   expect(screen.getByLabelText('模型缺少定价').textContent).toBe('—');
 });
+
+test('未定价提示可通过键盘聚焦', () => {
+  render(
+    <I18nProvider initialLocale="en">
+      <UnpricedCost />
+    </I18nProvider>,
+  );
+  const trigger = screen.getByLabelText('Model has no list price');
+  trigger.focus();
+  expect(document.activeElement).toBe(trigger);
+});

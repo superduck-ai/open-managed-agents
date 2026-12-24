@@ -1,47 +1,46 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <mapper namespace="SandboxCostMapper">
-    <insert id="EnsureSyncState" result="exec">
-        INSERT INTO sandbox_cost_sync_state (name, enabled_since)
-        VALUES (#{name}, #{enabledSince})
-        ON CONFLICT (name) DO NOTHING
-    </insert>
-
     <select id="FindSyncState" resultType="sandboxCostSyncStateRow">
-        SELECT enabled_since, last_synced_at, last_as_of
+        SELECT last_as_of, last_full_sync_at
         FROM sandbox_cost_sync_state
-        WHERE name = #{name}
+        WHERE name = 'daily'
     </select>
 
     <select id="LockSyncState" resultType="sandboxCostSyncStateRow">
-        SELECT enabled_since, last_synced_at, last_as_of
+        SELECT last_as_of, last_full_sync_at
         FROM sandbox_cost_sync_state
-        WHERE name = #{name}
+        WHERE name = 'daily'
         FOR UPDATE
     </select>
 
     <update id="UpdateSyncState" result="exec">
         UPDATE sandbox_cost_sync_state
-        SET last_synced_at = #{params.LastSyncedAt},
-            last_as_of = #{params.LastAsOf}
-        WHERE name = #{params.Name}
+        SET last_as_of = #{asOf},
+            last_full_sync_at = COALESCE(#{fullSyncAt}, last_full_sync_at)
+        WHERE name = 'daily'
     </update>
 
-    <delete id="DeleteDailyWindow" result="rows">
-        DELETE FROM sandbox_cost_daily
-        WHERE usage_date &gt;= CAST(#{startDate} AS date)
-        AND usage_date &lt; CAST(#{endDate} AS date)
+    <delete id="DeleteMissingDays" result="rows">
+        DELETE FROM sandbox_cost_daily d
+        WHERE d.usage_date &gt;= CAST(#{startDate} AS date)
+        AND NOT EXISTS (
+            SELECT 1
+            FROM jsonb_to_recordset(CAST(#{days} AS jsonb)) AS v (session_uuid uuid, usage_date date, currency text)
+            WHERE v.session_uuid = d.session_uuid
+            AND v.usage_date = d.usage_date
+            AND v.currency = d.currency
+        )
     </delete>
 
-    <insert id="InsertDailyRows" result="rows">
-        INSERT INTO sandbox_cost_daily (
+    <insert id="UpsertDays" result="rows">
+        INSERT INTO sandbox_cost_daily AS d (
             organization_uuid,
             workspace_uuid,
             session_uuid,
             usage_date,
             currency,
             amount,
-            provisional,
-            synced_at
+            provisional
         )
         SELECT
             s.organization_uuid,
@@ -49,88 +48,46 @@
             s.uuid,
             v.usage_date,
             v.currency,
-            v.amount,
-            v.provisional,
-            #{params.SyncedAt}
-        FROM (
-            VALUES
-            <foreach collection="params.Rows" item="row" separator=",">
-                (CAST(#{row.SessionUUID} AS uuid), CAST(#{row.UsageDate} AS date), CAST(#{row.Currency} AS text), CAST(#{row.Amount} AS numeric), CAST(#{row.Provisional} AS boolean))
-            </foreach>
-        ) AS v (session_uuid, usage_date, currency, amount, provisional)
+            sum(v.amount),
+            bool_or(v.provisional)
+        FROM jsonb_to_recordset(CAST(#{days} AS jsonb)) AS v (session_uuid uuid, usage_date date, currency text, amount numeric, provisional boolean)
         JOIN sessions s ON s.uuid = v.session_uuid
+        GROUP BY s.organization_uuid, s.workspace_uuid, s.uuid, v.usage_date, v.currency
+        ON CONFLICT (session_uuid, usage_date, currency) DO UPDATE
+        SET amount = excluded.amount,
+            provisional = excluded.provisional
+        WHERE (d.amount, d.provisional) IS DISTINCT FROM (excluded.amount, excluded.provisional)
     </insert>
 
-    <select id="ListSessionSandboxes" resultType="sessionSandboxCostRow">
+    <select id="SumSession" resultType="sessionSandboxCostRow">
         SELECT
-            w.session_uuid,
-            sb.uuid,
-            sb.provider_sandbox_id,
-            CAST(sb.cost_amount AS text) AS cost_amount,
-            sb.cost_currency,
-            sb.cost_as_of,
-            sb.cost_stable_after
-        FROM environment_sandboxes sb
-        JOIN environment_work w
-            ON w.uuid = sb.work_uuid
-            AND w.workspace_uuid = sb.workspace_uuid
-        WHERE sb.organization_uuid = #{params.OrganizationUUID}
-        AND sb.workspace_uuid = #{params.WorkspaceUUID}
-        AND w.session_uuid IN <foreach collection="params.SessionUUIDs" item="sessionUUID" open="(" separator="," close=")">#{sessionUUID}</foreach>
-        AND sb.provider_sandbox_id IS NOT NULL
-        AND sb.created_at &gt;= #{params.CreatedSince}
-        ORDER BY w.session_uuid, sb.created_at, sb.uuid
+            d.currency,
+            CAST(sum(d.amount) AS text) AS amount,
+            bool_or(d.provisional) AS provisional,
+            max(state.last_as_of) AS as_of
+        FROM sandbox_cost_daily d
+        JOIN sandbox_cost_sync_state state ON state.name = 'daily'
+        WHERE d.organization_uuid = #{organizationUUID}
+        AND d.workspace_uuid = #{workspaceUUID}
+        AND d.session_uuid = #{sessionUUID}
+        GROUP BY d.currency
+        ORDER BY d.currency
     </select>
 
-    <update id="RecordCostObservation" result="rows">
-        UPDATE environment_sandboxes
-        SET cost_amount = #{params.Amount},
-            cost_currency = #{params.Currency},
-            cost_as_of = #{params.AsOf},
-            cost_stable_after = COALESCE(cost_stable_after, #{params.StableAfter})
-        WHERE workspace_uuid = #{params.WorkspaceUUID}
-        AND uuid = #{params.SandboxUUID}
-        AND (cost_stable_after IS NULL OR cost_stable_after &gt; #{params.AsOf})
-    </update>
-
-    <select id="ListDailyByWorkspace" resultType="sandboxCostReportRow">
+    <select id="SumByDay" resultType="sandboxCostReportRow">
         SELECT
             to_char(d.usage_date, 'YYYY-MM-DD') AS usage_date,
             d.currency,
-            w.external_id AS group_id,
-            w.name AS group_label,
             CAST(sum(d.amount) AS text) AS amount,
             bool_or(d.provisional) AS provisional
         FROM sandbox_cost_daily d
-        JOIN workspaces w ON w.uuid = d.workspace_uuid
         WHERE d.organization_uuid = #{params.OrganizationUUID}
         AND d.usage_date &gt;= CAST(#{params.StartDate} AS date)
         AND d.usage_date &lt; CAST(#{params.EndDate} AS date)
-        <if test="params.WorkspaceExternalID != ''">
-            AND w.external_id = #{params.WorkspaceExternalID}
+        <if test="params.WorkspaceUUID != ''">
+            AND d.workspace_uuid = #{params.WorkspaceUUID}
         </if>
-        GROUP BY d.usage_date, d.currency, w.external_id, w.name
-        ORDER BY d.usage_date, d.currency, w.external_id
-    </select>
-
-    <select id="ListDailyBySession" resultType="sandboxCostReportRow">
-        SELECT
-            to_char(d.usage_date, 'YYYY-MM-DD') AS usage_date,
-            d.currency,
-            COALESCE(s.external_id, CAST(d.session_uuid AS text)) AS group_id,
-            COALESCE(NULLIF(s.title, ''), s.external_id, CAST(d.session_uuid AS text)) AS group_label,
-            CAST(sum(d.amount) AS text) AS amount,
-            bool_or(d.provisional) AS provisional
-        FROM sandbox_cost_daily d
-        JOIN workspaces w ON w.uuid = d.workspace_uuid
-        LEFT JOIN sessions s ON s.uuid = d.session_uuid AND s.workspace_uuid = d.workspace_uuid
-        WHERE d.organization_uuid = #{params.OrganizationUUID}
-        AND d.usage_date &gt;= CAST(#{params.StartDate} AS date)
-        AND d.usage_date &lt; CAST(#{params.EndDate} AS date)
-        <if test="params.WorkspaceExternalID != ''">
-            AND w.external_id = #{params.WorkspaceExternalID}
-        </if>
-        GROUP BY d.usage_date, d.currency, d.session_uuid, s.external_id, s.title
-        ORDER BY d.usage_date, d.currency, d.session_uuid
+        GROUP BY GROUPING SETS ((d.usage_date, d.currency), (d.currency))
+        ORDER BY d.usage_date, d.currency
     </select>
 </mapper>

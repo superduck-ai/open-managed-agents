@@ -64,9 +64,10 @@ sequenceDiagram
 
 会话 `usage` 实际上总是带 `list_cost`：没有任何单价时它是 `{"amount": "0.000000", "currency": "USD"}`，会话列表和检查器因此显示 `$0.000000`。为了不改变已有字段的形状，也不影响预算回退逻辑（`list_cost` 为空时预算改按美分估算），保留这个行为，另加扩展字段：
 
-- `usage.unpriced_model_requests`：本会话（或线程）中带 token 用量、但既没有可用的 USD `billing` 也没有 `_model_price` 快照的 `span.model_request_end` 个数。为 0 时不输出。
+- `usage.unpriced_model_requests`：本会话（或线程）中带非零 token 用量、但既没有可用的 USD `billing` 也没有 `_model_price` 快照的 `span.model_request_end` 个数。为 0 时不输出。`model_usage` 为空对象或所有 token 计数都为 0 的请求（例如传输失败）不产生费用，也不计入。
 - 单会话读取实时计算；`session.usage` 事件写入的存储投影同步写入或清除这个键，所以列表也能看到。接入前已写入的投影要等该会话下一次 `session.usage` 才带上。
-- 前端在 `unpriced_model_requests > 0` 且 `list_cost` 为 0 或缺失时，列表"费用"列和检查器成本行显示"—"，悬停说明"模型缺少定价"。只要有任何已计价金额（包括工具费用），仍显示金额。
+- 前端在 `unpriced_model_requests > 0` 且 `list_cost` 为 0 或缺失时，列表"费用"列和检查器成本行显示"—"，悬停说明"模型缺少定价"（触发元素可键盘聚焦）。只要有任何已计价金额（包括工具费用），仍显示金额。检查器同时读取最新一条 `session.usage` 事件里的计数，会话打开期间首次出现未定价请求时也会切换为"—"，不只依赖打开时加载的 `session.usage`。
+- 会话列表"费用"表头提示按 `list_cost` 实际口径说明：模型、工具调用，以及配置了运行时单价时的运行时费用。
 
 `list_cost`、`model_cost_usd`、预算和成本页的计算都不变。
 - 不在这一版拒绝超预算的用户消息。OMA 的 `session.usage` 现在固定带 `budget: null`。
@@ -76,7 +77,7 @@ sequenceDiagram
 
 ## 沙箱成本不是运行费用
 
-沙箱成本（`usage.sandbox_cost`）由 e2b-router 按沙箱生命周期计量定价，原币种展示，不计入 `list_cost`、预算和成本页总费用，也不与这里的运行费用相加。运行费用只计会话 `running` 时长并按 `runtime_cost.usd_per_hour` 折成美元；沙箱成本还包括会话 `idle` 时容器仍存活的时间。两者并列展示，互不替代。会话列表的"沙箱成本"列与"费用"列相邻，"费用"不含沙箱成本。沙箱成本上线后，运维可去掉 `runtime_cost.usd_per_hour`（留空），避免同一批容器在总费用里被估算一次又单独展示一次；配置校验要求它为正数，填 `0` 会导致启动失败。设计见 [沙箱成本](sandbox-cost.md)。
+`usage.sandbox_cost` 是基础设施实际支出，只展示，不计入 `list_cost`、预算和总费用。区别与配置建议见[沙箱成本](sandbox-cost.md)。
 
 ## 验收
 

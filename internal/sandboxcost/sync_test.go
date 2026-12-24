@@ -12,125 +12,86 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
-type fakeSyncStore struct {
-	enabledSince time.Time
-	windows      []db.SandboxCostWindow
-	writeErr     error
+type fakeStore struct {
+	state     db.SandboxCostSyncState
+	snapshots []db.SandboxCostSnapshot
+	err       error
 }
 
-func (f *fakeSyncStore) EnsureSandboxCostSyncState(context.Context, time.Time) (db.SandboxCostSyncState, error) {
-	return db.SandboxCostSyncState{EnabledSince: f.enabledSince}, nil
+func (f *fakeStore) SandboxCostSyncState(context.Context) (db.SandboxCostSyncState, error) {
+	return f.state, nil
 }
 
-func (f *fakeSyncStore) ReplaceSandboxCostWindow(_ context.Context, window db.SandboxCostWindow) (db.SandboxCostWindowResult, error) {
-	f.windows = append(f.windows, window)
-	return db.SandboxCostWindowResult{StartDate: window.StartDate, Inserted: int64(len(window.Days))}, f.writeErr
+func (f *fakeStore) ApplySandboxCostSnapshot(_ context.Context, snapshot db.SandboxCostSnapshot) (db.SandboxCostChanges, error) {
+	f.snapshots = append(f.snapshots, snapshot)
+	return db.SandboxCostChanges{}, f.err
 }
 
-type fakeDailySource struct {
-	costs   DailyCosts
-	err     error
-	windows []TimeWindow
+type fakeSource struct {
+	costs  DailyCosts
+	err    error
+	starts []time.Time
 }
 
-func (f *fakeDailySource) CorrectionWindow() time.Duration {
-	return testCorrection
-}
-
-func (f *fakeDailySource) DailyCosts(_ context.Context, window TimeWindow) (DailyCosts, error) {
-	f.windows = append(f.windows, window)
+func (f *fakeSource) DailyCosts(_ context.Context, start, _ time.Time) (DailyCosts, error) {
+	f.starts = append(f.starts, start)
 	return f.costs, f.err
 }
 
-func dayCost(session string, day int, amount string, provisional bool) SessionDayCost {
-	return SessionDayCost{SessionUUID: session, Day: time.Date(2026, 12, day, 0, 0, 0, 0, time.UTC), Amount: amount, Currency: "CNY", Provisional: provisional}
-}
-
-func newTestSyncer(store *fakeSyncStore, source *fakeDailySource) *Syncer {
-	syncer := NewSyncer(store, source, config.SandboxCostConfig{Source: config.SandboxCostSourceE2BRouter, SyncInterval: 15 * time.Minute}, nil)
+func newTestSyncer(store *fakeStore, source *fakeSource) *Syncer {
+	syncer := NewSyncer(store, source, config.SandboxCostConfig{APIURL: "https://router.example.test", APIKey: "key", LateDays: 7, SyncInterval: time.Minute}, nil)
 	syncer.now = func() time.Time { return testNow }
 	return syncer
 }
 
 func TestSyncFailures(t *testing.T) {
-	t.Run("限流转为 snooze", func(t *testing.T) {
-		source := &fakeDailySource{err: &RateLimitedError{RetryAfter: 3 * time.Second, Cause: errors.New("429")}}
-		store := &fakeSyncStore{enabledSince: testNow.AddDate(0, 0, -30)}
-		err := (&syncWorker{syncer: newTestSyncer(store, source)}).Work(context.Background(), &river.Job[syncArgs]{})
-		var snooze *river.JobSnoozeError
-		if !errors.As(err, &snooze) || snooze.Duration != 3*time.Second || len(store.windows) != 0 {
-			t.Fatalf("error = %v", err)
+	t.Run("数据源失败时不写库", func(t *testing.T) {
+		store := &fakeStore{}
+		if err := newTestSyncer(store, &fakeSource{err: errors.New("503")}).Sync(context.Background()); err == nil || len(store.snapshots) != 0 {
+			t.Fatalf("error = %v snapshots = %d", err, len(store.snapshots))
 		}
 	})
-	t.Run("其他失败返回错误由 River 重试且不写库", func(t *testing.T) {
-		source := &fakeDailySource{err: errors.New("503")}
-		store := &fakeSyncStore{enabledSince: testNow.AddDate(0, 0, -30)}
-		err := (&syncWorker{syncer: newTestSyncer(store, source)}).Work(context.Background(), &river.Job[syncArgs]{})
-		var snooze *river.JobSnoozeError
-		if err == nil || errors.As(err, &snooze) || len(store.windows) != 0 {
-			t.Fatalf("error = %v windows=%d", err, len(store.windows))
+	t.Run("写库失败时返回错误", func(t *testing.T) {
+		if err := newTestSyncer(&fakeStore{err: errors.New("db")}, &fakeSource{}).Sync(context.Background()); err == nil {
+			t.Fatal("write failure ignored")
 		}
 	})
-	t.Run("非法金额不写库", func(t *testing.T) {
-		source := &fakeDailySource{costs: DailyCosts{Days: []SessionDayCost{dayCost("s", 8, "abc", false)}}}
-		store := &fakeSyncStore{enabledSince: testNow.AddDate(0, 0, -30)}
-		if err := newTestSyncer(store, source).Sync(context.Background()); err == nil || len(store.windows) != 0 {
-			t.Fatalf("error = %v", err)
-		}
-	})
-	t.Run("关闭时不调用远端", func(t *testing.T) {
-		source := &fakeDailySource{err: errors.New("must not be called")}
-		syncer := newTestSyncer(&fakeSyncStore{}, source)
-		syncer.cfg.Source = ""
-		if err := (&syncWorker{syncer: syncer}).Work(context.Background(), &river.Job[syncArgs]{}); err != nil || len(source.windows) != 0 {
-			t.Fatalf("disabled worker ran: %v", err)
+	t.Run("关闭时不调用数据源", func(t *testing.T) {
+		source := &fakeSource{}
+		syncer := newTestSyncer(&fakeStore{}, source)
+		syncer.cfg.APIURL = ""
+		if err := (&syncWorker{syncer: syncer}).Work(context.Background(), &river.Job[syncArgs]{}); err != nil || len(source.starts) != 0 {
+			t.Fatalf("error = %v calls = %d", err, len(source.starts))
 		}
 	})
 }
 
-func TestSyncReplacesWindow(t *testing.T) {
-	sessionA := "11111111-1111-4111-8111-111111111111"
-	sessionB := "22222222-2222-4222-8222-222222222222"
-	source := &fakeDailySource{costs: DailyCosts{Days: []SessionDayCost{
-		dayCost(sessionA, 8, "1.000000", false),
-		dayCost(sessionA, 8, "0.500000", true),
-		dayCost(sessionB, 9, "2.000000", true),
-	}, AsOf: testNow}}
-	store := &fakeSyncStore{enabledSince: testNow.AddDate(0, 0, -30)}
-	if err := newTestSyncer(store, source).Sync(context.Background()); err != nil {
-		t.Fatal(err)
+func TestSyncWindows(t *testing.T) {
+	ago := func(age time.Duration) *time.Time { return new(testNow.Add(-age)) }
+	date := func(year int, month time.Month, dayOfMonth int) time.Time {
+		return time.Date(year, month, dayOfMonth, 0, 0, 0, 0, time.UTC)
 	}
-	wantStart := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	if len(source.windows) != 1 || !source.windows[0].Start.Equal(wantStart) || !source.windows[0].End.Equal(testNow) {
-		t.Fatalf("windows = %+v", source.windows)
-	}
-	window := store.windows[0]
-	if !window.StartDate.Equal(wantStart) || !window.EndDate.Equal(time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)) || !window.AsOf.Equal(testNow) {
-		t.Fatalf("window = %+v", window)
-	}
-	want := []db.SandboxCostDay{
-		{SessionUUID: sessionA, UsageDate: "2026-12-08", Currency: "CNY", Amount: "1.500000", Provisional: true},
-		{SessionUUID: sessionB, UsageDate: "2026-12-09", Currency: "CNY", Amount: "2.000000", Provisional: true},
-	}
-	if len(window.Days) != len(want) || window.Days[0] != want[0] || window.Days[1] != want[1] {
-		t.Fatalf("days = %+v", window.Days)
-	}
-}
-
-func TestSyncWindowStart(t *testing.T) {
 	cases := map[string]struct {
-		correction   time.Duration
-		enabledSince time.Time
-		want         time.Time
+		lastFull *time.Time
+		start    time.Time
+		full     bool
 	}{
-		"首次运行从启用日开始":   {correction: testCorrection, enabledSince: testNow.Add(-2 * time.Hour), want: time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)},
-		"启用较久后只回读修正窗口": {correction: testCorrection, enabledSince: testNow.AddDate(0, -1, 0), want: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)},
-		"修正窗口由数据源决定":   {correction: 3 * 24 * time.Hour, enabledSince: testNow.AddDate(0, -1, 0), want: time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)},
+		"首次运行读取整个修正窗口":    {start: date(2026, 12, 1), full: true},
+		"一小时内只刷新昨天和今天":    {lastFull: ago(59 * time.Minute), start: date(2026, 12, 8)},
+		"满一小时重读修正窗口":      {lastFull: ago(time.Hour), start: date(2026, 12, 1), full: true},
+		"停机后从上次全量同步往前补":   {lastFull: ago(20 * day), start: date(2026, 11, 11), full: true},
+		"补数不超过数据源允许的最大跨度": {lastFull: ago(500 * day), start: date(2025, 12, 9), full: true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			if got := syncWindowStart(testNow, tc.correction, tc.enabledSince); !got.Equal(tc.want) {
-				t.Fatalf("start = %v", got)
+			store := &fakeStore{state: db.SandboxCostSyncState{LastFullSyncAt: tc.lastFull}}
+			source := &fakeSource{costs: DailyCosts{AsOf: testNow, Days: []db.SandboxCostDay{{SessionUUID: testSession}}}}
+			if err := newTestSyncer(store, source).Sync(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			got := store.snapshots[0]
+			if !source.starts[0].Equal(tc.start) || !got.Start.Equal(tc.start) || (got.FullSyncAt != nil) != tc.full || !got.AsOf.Equal(testNow) || len(got.Days) != 1 {
+				t.Fatalf("start = %v snapshot = %+v", source.starts[0], got)
 			}
 		})
 	}

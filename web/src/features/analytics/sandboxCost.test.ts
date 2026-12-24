@@ -1,49 +1,39 @@
-import { describe, expect, test } from 'bun:test';
-import { isSandboxCostReport, sandboxCostChart, sandboxCostProvisional, sandboxCostTotalLabel } from './sandboxCost';
+import { expect, test } from 'bun:test';
+import { sandboxCostChart, sandboxCostTotalLabel } from './sandboxCost';
 
-const labels = { loading: 'Loading', unconfigured: 'Not configured', empty: '—' };
+test('totals keep currencies apart and mark estimates', () => {
+  expect(sandboxCostTotalLabel([], 'en')).toBe('');
+  expect(
+    sandboxCostTotalLabel(
+      [
+        { currency: 'CNY', amount: '12.300000', provisional: true },
+        { currency: 'USD', amount: '0.001200', provisional: false },
+      ],
+      'en',
+    ),
+  ).toBe('≈CNY 12.300000 · USD 0.001200');
+});
 
-describe('sandbox cost', () => {
-  test('rejects payloads that are not sandbox cost reports', () => {
-    expect(isSandboxCostReport(undefined)).toBe(false);
-    expect(isSandboxCostReport({ total: '1', daily: [] })).toBe(false);
-  });
-
-  test('labels loading, unconfigured and empty reports', () => {
-    expect(sandboxCostTotalLabel(undefined, 'en', labels)).toBe('Loading');
-    const empty = { configured: true, synced_at: null, totals: [], daily: [], groups: [] };
-    expect(sandboxCostTotalLabel({ ...empty, configured: false }, 'en', labels)).toBe('Not configured');
-    expect(sandboxCostTotalLabel(empty, 'en', labels)).toBe('—');
-    expect(sandboxCostProvisional(empty)).toBe(false);
-  });
-
-  test('formats each currency separately and charts one series per currency', () => {
-    const report = {
-      configured: true,
-      synced_at: null,
-      totals: [
-        { currency: 'CNY', amount: '12.300000' },
-        { currency: 'USD', amount: '0.001200' },
+test('chart covers every day with one series per currency', () => {
+  expect(
+    sandboxCostChart(
+      [
+        { date: '2026-12-08', currency: 'CNY', amount: '2.000000', provisional: false },
+        { date: '2026-12-08', currency: 'USD', amount: '0.001200', provisional: true },
+        { date: '2026-12-10', currency: 'CNY', amount: '10.300000', provisional: false },
       ],
-      daily: [
-        { date: '2026-12-08', currency: 'CNY', amount: '2.000000', provisional: false, groups: [] },
-        { date: '2026-12-08', currency: 'USD', amount: '0.001200', provisional: true, groups: [] },
-        { date: '2026-12-09', currency: 'CNY', amount: '10.300000', provisional: false, groups: [] },
-      ],
-      groups: [],
-    };
-    expect(isSandboxCostReport(report)).toBe(true);
-    expect(sandboxCostTotalLabel(report, 'en', labels)).toBe('¥12.30 · $0.0012');
-    expect(sandboxCostProvisional(report)).toBe(true);
-    expect(sandboxCostChart(report.daily)).toEqual({
-      rows: [
-        { date: '12-08', CNY: 2, USD: 0.0012 },
-        { date: '12-09', CNY: 10.3 },
-      ],
-      series: [
-        { key: 'CNY', label: 'CNY' },
-        { key: 'USD', label: 'USD' },
-      ],
-    });
+      '2026-12-08',
+      '2026-12-11',
+    ),
+  ).toEqual({
+    rows: [
+      { date: '12-08', CNY: 2, USD: 0.0012 },
+      { date: '12-09', CNY: 0, USD: 0 },
+      { date: '12-10', CNY: 10.3, USD: 0 },
+    ],
+    series: [
+      { key: 'CNY', label: 'CNY' },
+      { key: 'USD', label: 'USD' },
+    ],
   });
 });

@@ -87,10 +87,6 @@ func costOrZero(amount string) string {
 }
 
 func sessionUsageJSON(totals db.SessionUsageTotals, budget json.RawMessage) json.RawMessage {
-	return marshalSessionUsage(sessionUsagePayload(totals, budget))
-}
-
-func sessionUsagePayload(totals db.SessionUsageTotals, budget json.RawMessage) map[string]any {
 	amount := totals.ListCostUSD
 	if amount == "" {
 		amount = "0.000000"
@@ -126,10 +122,6 @@ func sessionUsagePayload(totals db.SessionUsageTotals, budget json.RawMessage) m
 	} else {
 		payload["budget"] = nil
 	}
-	return payload
-}
-
-func marshalSessionUsage(payload map[string]any) json.RawMessage {
 	raw, err := httpapi.MarshalRaw(payload)
 	if err != nil {
 		return json.RawMessage(`{}`)

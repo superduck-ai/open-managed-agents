@@ -6,7 +6,13 @@ import {
   type SessionThreadAgentSnapshot,
   type ToolCallEntry,
 } from '../types';
-import { objectRecord, optionalNumericValueFromKeys, sessionListCost, stringValueFromKeys } from '../utils';
+import {
+  objectRecord,
+  optionalNumericValueFromKeys,
+  sessionListCost,
+  sessionModelUnpriced,
+  stringValueFromKeys,
+} from '../utils';
 import { extractSessionEventUsage, sessionEventEntrySourceIds, sessionEventThreadId } from './sessionDetailModel';
 import {
   buildSessionEventEntries,
@@ -90,6 +96,7 @@ export type InspectorSessionUsage = {
   cacheWrite: number;
   input: number;
   output: number;
+  unpricedRequests: number;
   webSearches: number;
 };
 
@@ -398,6 +405,15 @@ export function buildInspectorCostPoints(events: QuickstartSessionEvent[]) {
 
 export const inspectorSessionListCost = sessionListCost;
 
+export function inspectorCostUnpriced(
+  points: InspectorCostPoint[],
+  sessionUsage: unknown,
+  listCost: { amount: number } | null,
+) {
+  if (listCost?.amount) return false;
+  return (points.at(-1)?.usage.unpricedRequests ?? 0) > 0 || sessionModelUnpriced(sessionUsage);
+}
+
 function inspectorMoneyInCents(value: unknown) {
   const money = objectRecord(value);
   const amount = optionalNumericValueFromKeys(money, ['amount']);
@@ -421,6 +437,7 @@ function inspectorSessionUsage(usage: Record<string, unknown>): InspectorSession
       (optionalNumericValueFromKeys(cacheCreation, ['ephemeral_1h_input_tokens']) ?? 0),
     input: optionalNumericValueFromKeys(usage, ['input_tokens']) ?? 0,
     output: optionalNumericValueFromKeys(usage, ['output_tokens']) ?? 0,
+    unpricedRequests: optionalNumericValueFromKeys(usage, ['unpriced_model_requests']) ?? 0,
     webSearches: optionalNumericValueFromKeys(serverToolUse, ['web_search_requests']) ?? 0,
   };
 }

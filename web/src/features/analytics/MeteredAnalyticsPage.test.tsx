@@ -127,7 +127,7 @@ test('非零费用随模型筛选重新查询且保留 URL', async () => {
   expect(screen.getAllByText('$0.000000')).toHaveLength(1);
   expect(screen.queryByText('—')).toBeNull();
   expect(screen.queryByText('Model and search subtotal')).toBeNull();
-  expect(screen.getAllByRole('article')).toHaveLength(5);
+  expect(screen.getAllByRole('article')).toHaveLength(4);
   fireEvent.click(screen.getByRole('combobox', { name: 'Model: All' }));
   const option = screen.getByRole('option', { name: 'other-model' });
   fireEvent.pointerDown(option);
@@ -341,15 +341,17 @@ test('沙箱成本请求失败时不显示沙箱卡片', async () => {
   await waitFor(() => expect(screen.queryByText('Sandbox cost')).toBeNull());
 });
 
-test('沙箱成本未启用时显示未配置', async () => {
+test('沙箱成本未启用时不显示', async () => {
   resetTestDom('https://oma.duck.ai/cost?month=2026-10');
-  globalThis.fetch = sandboxFetch(() =>
-    Response.json({ configured: false, synced_at: null, totals: [], daily: [], groups: [] }),
-  );
+  let requested = false;
+  globalThis.fetch = sandboxFetch(() => {
+    requested = true;
+    return Response.json({ configured: false, totals: [], daily: [] });
+  });
   mount(true);
-  await screen.findByText('Sandbox cost');
-  await waitFor(() => expect(screen.getAllByText('Not configured').length).toBeGreaterThan(1));
-  expect(screen.queryByText('Daily sandbox cost')).toBeNull();
+  await screen.findByText('$1.250000');
+  await waitFor(() => expect(requested).toBe(true));
+  expect(screen.queryByText('Sandbox cost')).toBeNull();
 });
 
 test('沙箱成本按原币种展示且不计入总费用', async () => {
@@ -359,23 +361,12 @@ test('沙箱成本按原币种展示且不计入总费用', async () => {
     sandboxRequests.push(url);
     return Response.json({
       configured: true,
-      synced_at: '2026-10-14T00:00:00Z',
-      totals: [{ currency: 'CNY', amount: '3.500000' }],
-      daily: [
-        {
-          date: '2026-10-01',
-          currency: 'CNY',
-          amount: '3.500000',
-          provisional: true,
-          groups: [{ id: 'default', label: 'Default', currency: 'CNY', amount: '3.500000' }],
-        },
-      ],
-      groups: [{ id: 'default', label: 'Default', currency: 'CNY', amount: '3.500000' }],
+      totals: [{ currency: 'CNY', amount: '3.500000', provisional: true }],
+      daily: [{ date: '2026-10-01', currency: 'CNY', amount: '3.500000', provisional: true }],
     });
   });
   mount(true);
-  await screen.findByText('¥3.50');
-  expect(screen.getByText('Estimated')).toBeTruthy();
+  await screen.findByText('≈CNY 3.500000');
   expect(screen.getByText('Daily sandbox cost')).toBeTruthy();
   expect(screen.getByText('$1.270000')).toBeTruthy();
   expect(sandboxRequests[0]?.searchParams.get('starting_on')).toBe('2026-10-01');

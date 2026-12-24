@@ -308,6 +308,16 @@ func TestSessionRunningIntervalSQL(t *testing.T) {
 		},
 		wantSQLFragments: []string{"event_type = 'session.usage'", "session_active_milliseconds", "DISTINCT ON (baseline.session_uuid)"},
 	})
+	scopedUsage := buildSessionEventMapperListRuntimeUsagePoints(yourbatis.DialectPostgres, runtimeUsageQuery{OrganizationUUID: "org", WorkspaceUUID: "ws-uuid"})
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: sessionEventMapperListRuntimeUsagePointsStatement, bound: scopedUsage,
+		wantID: "SessionEventMapper.ListRuntimeUsagePoints", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{
+			"params.OrganizationUUID", "params.EndingBefore", "params.WorkspaceUUID", "params.StartingAt", "params.OrganizationUUID", "params.StartingAt", "params.WorkspaceUUID",
+		},
+		wantSQLFragments: []string{"AND e.workspace_uuid = $3", "AND baseline.workspace_uuid = $7"},
+		wantSQLAbsent:    []string{"external_id = $", "baseline_workspace"},
+	})
 	adminUsage := buildSessionEventMapperListAdminUsagePoints(yourbatis.DialectPostgres, adminUsageQuery{OrganizationUUID: "org"})
 	assertMapperBuilderContract(t, mapperBuilderContract{
 		statement: sessionEventMapperListAdminUsagePointsStatement, bound: adminUsage,

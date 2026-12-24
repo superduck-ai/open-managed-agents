@@ -28,7 +28,7 @@ func TestModelRequestDollarsMarksUnpriced(t *testing.T) {
 			t.Fatalf("%s priced=%v dollars=%s", payload, priced, got)
 		}
 	}
-	for _, payload := range []string{`{"is_error":true}`, `{"model":"zero","model_usage":{"input_tokens":1},"billing":{"list_cost":"0.000000","currency":"USD"}}`} {
+	for _, payload := range []string{`{"is_error":true}`, `{"model":"failed","model_usage":{}}`, `{"model":"failed","model_usage":{"input_tokens":0,"output_tokens":0}}`, `{"model":"zero","model_usage":{"input_tokens":1},"billing":{"list_cost":"0.000000","currency":"USD"}}`} {
 		if _, priced := modelRequestDollars([]byte(payload)); !priced {
 			t.Fatalf("%s counted as unpriced", payload)
 		}
@@ -36,6 +36,7 @@ func TestModelRequestDollarsMarksUnpriced(t *testing.T) {
 	model, _, unpriced := sessionUsageParts([]sessionModelPayloadRow{
 		{Payload: []byte(`{"model_usage":{"input_tokens":1}}`)},
 		{Payload: []byte(`{"model_usage":{"input_tokens":1},"billing":{"list_cost":"0.500000","currency":"USD"}}`)},
+		{Payload: []byte(`{"model":"failed","model_usage":{}}`)},
 	}, nil)
 	if unpriced != 1 || billing.FormatDollars(model) != "0.500000" {
 		t.Fatalf("unpriced = %d model = %s", unpriced, billing.FormatDollars(model))

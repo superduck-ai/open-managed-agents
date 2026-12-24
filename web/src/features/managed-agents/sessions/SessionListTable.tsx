@@ -43,7 +43,6 @@ import {
   navigateToInternalHref,
   objectRecord,
 } from '../utils';
-import { SessionSandboxCostCell } from './SessionSandboxCostCell';
 import { SessionStatusPill } from './sessionTimeline';
 
 export type SessionListActions = {
@@ -268,7 +267,7 @@ export function SessionListTable({
                     className="size-4"
                     aria-label={msg(
                       'managedAgents.sessions.costHint',
-                      'Cost covers model and tool usage at public list prices before negotiated discounts; sandbox cost has its own column.',
+                      'Cost covers model, tool and priced runtime usage at public list rates, before any negotiated discounts.',
                     )}
                   />
                 }
@@ -278,19 +277,13 @@ export function SessionListTable({
               <TooltipContent>
                 {msg(
                   'managedAgents.sessions.costHint',
-                  'Cost covers model and tool usage at public list prices before negotiated discounts; sandbox cost has its own column.',
+                  'Cost covers model, tool and priced runtime usage at public list rates, before any negotiated discounts.',
                 )}
               </TooltipContent>
             </Tooltip>
           </span>
         ),
         cell: ({ row }) => <SessionMetricCell session={row.original} field="Cost" />,
-      },
-      {
-        id: 'sandboxCost',
-        size: 128,
-        header: msg('managedAgents.sessions.inspector.sandboxCost', 'Sandbox cost'),
-        cell: ({ row }) => <SessionSandboxCostCell usage={row.original.usage} />,
       },
       {
         id: 'tokens',
@@ -389,7 +382,6 @@ const sessionColumnWidthClasses: Record<string, string> = {
   status: dataTableMetaColumnClassName,
   agent: cn(dataTableMetaColumnClassName, 'max-w-[220px]'),
   cost: cn(dataTableNumericColumnClassName, 'pl-4'),
-  sandboxCost: cn(dataTableNumericColumnClassName, 'pl-4'),
   tokens: cn(dataTableNumericColumnClassName, 'pl-4'),
   created: cn(dataTableTimeColumnClassName, 'pl-6'),
   actions: dataTableActionsColumnClassName,

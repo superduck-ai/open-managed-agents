@@ -108,6 +108,22 @@ class LarkCLITest(unittest.TestCase):
         self.invoke("docs", "+fetch", "--json", "--as=user")
         self.urlopen.assert_called_once()
 
+    def test_unknown_skills_subcommand_is_not_local(self):
+        with self.assertRaisesRegex(SystemExit, "Specify --as user"):
+            self.invoke("skills", "publish")
+        self.urlopen.assert_not_called()
+        self.execute.assert_not_called()
+
+    def test_embedded_skills_run_without_credentials(self):
+        os.environ.clear()
+        for args in (["skills", "list"], ["skills", "read", "lark-doc/references/lark-doc-xml.md"]):
+            with self.subTest(args=args):
+                os.environ[TOKEN] = "oma_ph_mounted"
+                self.invoke(*args)
+                self.assertNotIn(TOKEN, os.environ)
+                self.assertEqual(self.execute.call_args.args[1][1:], args)
+        self.urlopen.assert_not_called()
+
     def test_local_commands_do_not_use_credentials(self):
         cases = (
             ["docs", "+fetch", "--help"], ["--version"], ["schema", "wiki.spaces.list"],

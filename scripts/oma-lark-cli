@@ -65,6 +65,8 @@ def boolean_flags(binary, command):
 def command_mode(binary, args):
     if not args or args[0] in ("help", "schema") or args[:2] in (["event", "list"], ["event", "schema"]):
         return "local"
+    if args[:2] in (["skills", "list"], ["skills", "read"]):
+        return "local"
     preview = False
     identities = []
     command = []

@@ -60,7 +60,7 @@
 
 配置 `OMA_LARK_OAUTH_PROVIDER` 时，适配器将其作为 `provider` 传给授权接口，值应为与 `LARKSUITE_CLI_APP_ID` 对应的 provider key。未配置且没有已绑定的凭据时，服务端要求变量名和目标主机唯一匹配一个可用客户端。
 
-使用 `--as user` 的业务调用在启动官方程序前向 `oma.internal/oauth` 请求一次 `LARKSUITE_CLI_USER_ACCESS_TOKEN`，目标为 `open.feishu.cn`。每次请求携带当前 Bash 的调用标识和本次调用独立的 invocation ID。服务端复用有效凭据，必要时刷新或发卡。适配器仅给子进程传入匹配的占位符。授权被拒绝或取消时直接退出，不回退到原有环境变量。官方进程运行后由它返回业务结果，适配器不重放写操作。帮助、版本、schema 和预览不发起授权。预览时，适配器用固定无效值满足官方 CLI 的本地配置检查，不传递已挂载的凭据。
+使用 `--as user` 的业务调用在启动官方程序前向 `oma.internal/oauth` 请求一次 `LARKSUITE_CLI_USER_ACCESS_TOKEN`，目标为 `open.feishu.cn`。每次请求携带当前 Bash 的调用标识和本次调用独立的 invocation ID。服务端复用有效凭据，必要时刷新或发卡。适配器仅给子进程传入匹配的占位符。授权被拒绝或取消时直接退出，不回退到原有环境变量。官方进程运行后由它返回业务结果，适配器不重放写操作。帮助、版本、schema 和预览不发起授权。读取 CLI 内置技能的 `skills list` 和 `skills read` 不接受 `--as user`，适配器直接执行并移除已挂载的用户令牌。预览时，适配器用固定无效值满足官方 CLI 的本地配置检查，不传递已挂载的凭据。
 
 渠道列表约束 OMA 授权请求。应独立核对用户授予的 scope、资源访问权和已经挂载的 Vault。群聊授权只对发送者生效，工具回传的内容仍可能在群内展示。
 

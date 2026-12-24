@@ -25,7 +25,6 @@ const (
 type wakeOutcome struct {
 	err           error
 	notFound      bool
-	terminal      bool
 	skippedRemote bool
 	attempts      int
 	startedAt     time.Time
@@ -60,28 +59,22 @@ func (g *Gateway) connectAfterWake(ctx context.Context, resolved target) (porttu
 			g.finishConnectFailure(connectCtx, connectSpan, resolved, connectStart, outcome, wakeOutcomeNotFound, outcome.err)
 			return nil, true, sandboxUnavailable(outcome.err)
 		}
-		if outcome.err != nil && outcome.terminal {
-			if tunnel, err := g.router.Lookup(connectCtx, resolved.session.CodeSessionUUID); err == nil {
-				cancelWait()
-				g.finishConnectSuccess(connectCtx, connectSpan, connectStart, outcome)
-				return tunnel, true, nil
-			}
-			cancelWait()
-			g.finishConnectFailure(connectCtx, connectSpan, resolved, connectStart, outcome, telemetry.OutcomeError, outcome.err)
-			return nil, true, waking(outcome.err)
-		}
 		onlineErr = <-online
 	}
 	if onlineErr != nil {
-		g.finishConnectFailure(connectCtx, connectSpan, resolved, connectStart, outcome, telemetry.Outcome(onlineErr), onlineErr)
-		return nil, true, waking(onlineErr)
+		cause := cmp.Or(outcome.err, onlineErr)
+		g.finishConnectFailure(connectCtx, connectSpan, resolved, connectStart, outcome, telemetry.Outcome(cause), cause)
+		return nil, true, waking(cause)
 	}
 	tunnel, err := g.router.Lookup(connectCtx, resolved.session.CodeSessionUUID)
 	if err != nil {
 		g.finishConnectFailure(connectCtx, connectSpan, resolved, connectStart, outcome, telemetry.OutcomeError, err)
 		return nil, true, waking(err)
 	}
-	g.finishConnectSuccess(connectCtx, connectSpan, connectStart, outcome)
+	if outcome.err == nil && resolved.session.SandboxState == sandboxRunning {
+		g.renewals.allow(resolved.session.ProviderSandboxID, time.Now())
+	}
+	g.finishConnectSuccess(connectCtx, connectSpan, resolved, connectStart, outcome)
 	return tunnel, true, nil
 }
 
@@ -134,9 +127,11 @@ func (g *Gateway) raceWakeAndOnline(connectCtx, waitCtx context.Context, resolve
 	}
 }
 
-func (g *Gateway) finishConnectSuccess(ctx context.Context, span interface{ SetAttributes(...attribute.KeyValue) }, connectStart time.Time, outcome wakeOutcome) {
+func (g *Gateway) finishConnectSuccess(ctx context.Context, span interface{ SetAttributes(...attribute.KeyValue) }, resolved target, connectStart time.Time, outcome wakeOutcome) {
 	now := time.Now()
-	recordWakeMetric(ctx, now.Sub(connectStart), telemetry.OutcomeOK)
+	if resolved.session.SandboxState == sandboxRunning {
+		recordWakeMetric(ctx, now.Sub(connectStart), telemetry.OutcomeOK)
+	}
 	if !outcome.finishedAt.IsZero() && now.After(outcome.finishedAt) {
 		recordWakeStageMetric(ctx, "tunnel_reconnect", now.Sub(outcome.finishedAt), telemetry.OutcomeOK)
 	}
@@ -148,7 +143,9 @@ func (g *Gateway) finishConnectFailure(ctx context.Context, span interface {
 }, resolved target, connectStart time.Time, outcome wakeOutcome, status string, err error) {
 	now := time.Now()
 	total := now.Sub(connectStart)
-	recordWakeMetric(ctx, total, status)
+	if resolved.session.SandboxState == sandboxRunning {
+		recordWakeMetric(ctx, total, status)
+	}
 	if !outcome.finishedAt.IsZero() && now.After(outcome.finishedAt) {
 		recordWakeStageMetric(ctx, "tunnel_reconnect", now.Sub(outcome.finishedAt), status)
 	}
@@ -207,28 +204,34 @@ func (g *Gateway) runWakeLoop(triggerCtx context.Context, resolved target) wakeO
 	defer wakeSpan.End()
 
 	startedAt := time.Now()
-	holder, acquired := g.acquireWakeLease(wakeCtx, providerSandboxID, min(wakeTimeout, g.wakeLeaseTTL))
+	holder, acquired := g.acquireWakeLease(wakeCtx, providerSandboxID)
 	if !acquired {
 		recordWakeAttemptMetric(wakeCtx, "skipped_remote")
 		wakeSpan.SetAttributes(telemetry.AttrOutcome.String("skipped_remote"))
 		return wakeOutcome{skippedRemote: true, startedAt: startedAt, finishedAt: time.Now()}
 	}
+	stopRenewal := g.keepWakeLease(wakeCtx, providerSandboxID, holder)
+	var lastErr error
 	releaseLease := true
 	defer func() {
+		stopRenewal()
+		if lastErr != nil {
+			g.renewals.forget(providerSandboxID)
+		}
 		if releaseLease && holder != "" {
 			g.releaseWakeLease(providerSandboxID, holder)
 		}
 	}()
 
-	var lastErr error
-	for attempt := 1; attempt <= g.wakeMaxAttempts; attempt++ {
+	for attempt := 1; ; attempt++ {
 		if _, err := g.router.Lookup(wakeCtx, resolved.session.CodeSessionUUID); err == nil {
 			releaseLease = false
 			wakeSpan.SetAttributes(telemetry.AttrOutcome.String(telemetry.OutcomeOK))
-			return wakeOutcome{attempts: attempt - 1, startedAt: startedAt, finishedAt: time.Now()}
+			return wakeOutcome{err: lastErr, attempts: attempt - 1, startedAt: startedAt, finishedAt: time.Now()}
 		}
 		attemptStart := time.Now()
 		err := g.sandboxes.SetTimeout(wakeCtx, providerSandboxID, g.sandboxTimeout)
+		lastErr = err
 		attemptDur := time.Since(attemptStart)
 		attemptOutcome := wakeAttemptOutcome(err)
 		recordWakeAttemptMetric(wakeCtx, attemptOutcome)
@@ -239,7 +242,6 @@ func (g *Gateway) runWakeLoop(triggerCtx context.Context, resolved target) wakeO
 			wakeSpan.SetAttributes(telemetry.AttrOutcome.String(telemetry.OutcomeOK))
 			return wakeOutcome{attempts: attempt, startedAt: startedAt, finishedAt: time.Now()}
 		}
-		lastErr = err
 		if errors.Is(err, sandboxruntime.ErrSandboxNotFound) {
 			wakeSpan.SetAttributes(telemetry.AttrOutcome.String(wakeOutcomeNotFound))
 			telemetry.SetErrorStatus(wakeSpan, err)
@@ -253,34 +255,27 @@ func (g *Gateway) runWakeLoop(triggerCtx context.Context, resolved target) wakeO
 			"duration_ms", attemptDur.Milliseconds(),
 			"error", err,
 		)
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || attempt == g.wakeMaxAttempts {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || attempt >= g.wakeMaxAttempts {
 			wakeSpan.SetAttributes(telemetry.AttrOutcome.String(attemptOutcome))
 			telemetry.SetErrorStatus(wakeSpan, err)
-			return wakeOutcome{
-				err:        err,
-				terminal:   !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled),
-				attempts:   attempt,
-				startedAt:  startedAt,
-				finishedAt: time.Now(),
-			}
+			return wakeOutcome{err: err, attempts: attempt, startedAt: startedAt, finishedAt: time.Now()}
 		}
 		if !g.waitWakeRetryDelay(wakeCtx, attempt) {
 			wakeSpan.SetAttributes(telemetry.AttrOutcome.String(telemetry.Outcome(wakeCtx.Err())))
 			telemetry.SetErrorStatus(wakeSpan, wakeCtx.Err())
-			return wakeOutcome{err: lastErr, attempts: attempt, startedAt: startedAt, finishedAt: time.Now()}
+			return wakeOutcome{err: err, attempts: attempt, startedAt: startedAt, finishedAt: time.Now()}
 		}
 	}
-	return wakeOutcome{err: lastErr, terminal: true, attempts: g.wakeMaxAttempts, startedAt: startedAt, finishedAt: time.Now()}
 }
 
-func (g *Gateway) acquireWakeLease(ctx context.Context, sandboxID string, ttl time.Duration) (string, bool) {
+func (g *Gateway) acquireWakeLease(ctx context.Context, sandboxID string) (string, bool) {
 	if g.wakeCoordinator == nil {
 		return "", true
 	}
 	holder := uuid.NewString()
 	opCtx, cancel := context.WithTimeout(ctx, wakeCoordOpTimeout)
 	defer cancel()
-	acquired, err := g.wakeCoordinator.TryAcquire(opCtx, sandboxID, holder, ttl)
+	acquired, err := g.wakeCoordinator.TryAcquire(opCtx, sandboxID, holder, g.wakeLeaseTTL)
 	if err != nil {
 		g.logger.WarnContext(ctx, "acquire session port wake lease", "sandbox_id", sandboxID, "error", err)
 		return "", true
@@ -289,6 +284,50 @@ func (g *Gateway) acquireWakeLease(ctx context.Context, sandboxID string, ttl ti
 		return "", false
 	}
 	return holder, true
+}
+
+func (g *Gateway) keepWakeLease(ctx context.Context, sandboxID, holder string) func() {
+	if holder == "" {
+		return func() {}
+	}
+	renewCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(g.wakeLeaseTTL / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewCtx.Done():
+				return
+			case <-ticker.C:
+				if !g.renewWakeLease(renewCtx, sandboxID, holder) {
+					return
+				}
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (g *Gateway) renewWakeLease(ctx context.Context, sandboxID, holder string) bool {
+	opCtx, cancel := context.WithTimeout(ctx, wakeCoordOpTimeout)
+	defer cancel()
+	held, err := g.wakeCoordinator.Renew(opCtx, sandboxID, holder, g.wakeLeaseTTL)
+	if ctx.Err() != nil {
+		return false
+	}
+	if err != nil {
+		g.logger.WarnContext(ctx, "renew session port wake lease", "sandbox_id", sandboxID, "error", err)
+		return true
+	}
+	if !held {
+		g.logger.WarnContext(ctx, "session port wake lease lost", "sandbox_id", sandboxID)
+	}
+	return held
 }
 
 func (g *Gateway) releaseWakeLease(sandboxID, holder string) {

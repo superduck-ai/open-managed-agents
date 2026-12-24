@@ -78,29 +78,122 @@ func newWakeTestGateway(t *testing.T, ports config.SessionPortsConfig, sandboxes
 	return gateway, host
 }
 
-func TestGatewayWakeFailsFastAfterExhaustedTransientErrors(t *testing.T) {
-	ports := config.SessionPortsConfig{
-		HostPattern: "*.preview.example.com", URLScheme: "https", WakeTimeout: 5 * time.Second,
-		ResponseIdleTimeout: time.Minute, MaxRequestBodyBytes: 64,
-	}
-	router := &fakeRouter{}
-	sandboxes := &scriptedSandboxes{fn: func(_ context.Context, _ int64) error {
-		return errors.New("500: envd init timeout")
-	}}
-	gateway, host := newWakeTestGateway(t, ports, sandboxes, router, nil, nil)
+func serveWakeRequest(gateway *Gateway, host string) *httptest.ResponseRecorder {
 	request := httptest.NewRequest(http.MethodGet, "http://"+host+"/", nil)
 	request.Host = host
-	startedAt := time.Now()
 	recorder := httptest.NewRecorder()
 	gateway.ServeHTTP(recorder, request)
-	elapsed := time.Since(startedAt)
+	return recorder
+}
+
+func bringTunnelOnline(router *fakeRouter, body string) {
+	router.mu.Lock()
+	router.tunnel = &fakeTunnel{newBody: func() porttunnel.ResponseBody { return &fakeBody{chunks: [][]byte{[]byte(body)}} }}
+	router.mu.Unlock()
+	close(router.online)
+}
+
+func wakeTestPorts(wakeTimeout time.Duration) config.SessionPortsConfig {
+	return config.SessionPortsConfig{
+		HostPattern: "*.preview.example.com", URLScheme: "https", WakeTimeout: wakeTimeout,
+		ResponseIdleTimeout: time.Minute, MaxRequestBodyBytes: 64,
+	}
+}
+
+func TestGatewayWakeReportsBackendErrorAfterWakeTimeout(t *testing.T) {
+	backendErr := errors.New("500: envd init timeout")
+	sandboxes := &scriptedSandboxes{fn: func(context.Context, int64) error { return backendErr }}
+	gateway, host := newWakeTestGateway(t, wakeTestPorts(300*time.Millisecond), sandboxes, &fakeRouter{}, nil, nil)
+	recorder := serveWakeRequest(gateway, host)
 
 	assertGatewayError(t, recorder, http.StatusServiceUnavailable, codeWaking)
 	if sandboxes.calls.Load() != 3 {
 		t.Fatalf("wake attempts = %d, want 3", sandboxes.calls.Load())
 	}
-	if elapsed > time.Second {
-		t.Fatalf("elapsed = %s, want fast failure well under WakeTimeout", elapsed)
+	if got := failureOutcome(t.Context(), waking(backendErr)); got != telemetry.OutcomeError {
+		t.Fatalf("backend failure outcome = %q, want error", got)
+	}
+	if got := failureOutcome(t.Context(), waking(context.DeadlineExceeded)); got != telemetry.OutcomeTimeout {
+		t.Fatalf("deadline outcome = %q, want timeout", got)
+	}
+}
+
+func TestGatewayWakeWaitsForConcurrentResumeAfterAttemptsExhausted(t *testing.T) {
+	router := &fakeRouter{online: make(chan struct{})}
+	sandboxes := &scriptedSandboxes{fn: func(_ context.Context, attempt int64) error {
+		if attempt == 3 {
+			time.AfterFunc(100*time.Millisecond, func() { bringTunnelOnline(router, "resumed") })
+		}
+		return errors.New("503: sandbox is still paused; retry connect after 2 seconds")
+	}}
+	gateway, host := newWakeTestGateway(t, wakeTestPorts(5*time.Second), sandboxes, router, nil, nil)
+	recorder := serveWakeRequest(gateway, host)
+
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "resumed" {
+		t.Fatalf("status=%d body=%q, want 200 resumed", recorder.Code, recorder.Body.String())
+	}
+	deadline := time.Now().Add(time.Second)
+	for sandboxes.calls.Load() < 4 {
+		if time.Now().After(deadline) {
+			t.Fatal("failed wake must leave the sandbox due for renewal")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestGatewayWakeTakesOverLeaseOfDeadHolder(t *testing.T) {
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	coordinator := NewRedisWakeCoordinator(client)
+	router := &fakeRouter{online: make(chan struct{})}
+	sandboxes := &scriptedSandboxes{fn: func(context.Context, int64) error {
+		bringTunnelOnline(router, "taken-over")
+		return nil
+	}}
+	gateway, host := newWakeTestGateway(t, wakeTestPorts(5*time.Second), sandboxes, router, coordinator, nil)
+	if acquired, err := coordinator.TryAcquire(t.Context(), "sbx_wake", "dead", gateway.wakeLeaseTTL); err != nil || !acquired {
+		t.Fatalf("seed lease: acquired=%v err=%v", acquired, err)
+	}
+	time.AfterFunc(60*time.Millisecond, func() { mini.FastForward(gateway.wakeLeaseTTL) })
+	recorder := serveWakeRequest(gateway, host)
+
+	if recorder.Code != http.StatusOK || recorder.Body.String() != "taken-over" {
+		t.Fatalf("status=%d body=%q, want 200 taken-over", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestGatewayWakeRenewsLeaseWhileResumeIsRunning(t *testing.T) {
+	mini := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mini.Addr()})
+	t.Cleanup(func() { _ = client.Close() })
+	coordinator := NewRedisWakeCoordinator(client)
+	router := &fakeRouter{online: make(chan struct{})}
+	key := wakeLeaseKey("sbx_wake")
+	var lost atomic.Bool
+	sandboxes := &scriptedSandboxes{fn: func(context.Context, int64) error {
+		for range 4 {
+			mini.FastForward(200 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
+			if !mini.Exists(key) {
+				lost.Store(true)
+			}
+		}
+		bringTunnelOnline(router, "ok")
+		return nil
+	}}
+	gateway, host := newWakeTestGateway(t, wakeTestPorts(5*time.Second), sandboxes, router, coordinator, nil)
+	gateway.wakeLeaseTTL = 300 * time.Millisecond
+	recorder := serveWakeRequest(gateway, host)
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	if lost.Load() {
+		t.Fatal("lease expired while the holder was still resuming the sandbox")
+	}
+	if held, err := coordinator.Renew(t.Context(), "sbx_wake", "someone-else", time.Second); err != nil || held {
+		t.Fatalf("foreign renew: held=%v err=%v, want false", held, err)
 	}
 }
 
@@ -482,17 +575,13 @@ func TestGatewayTelemetryRecordsRouteSpansMetricsAndWakeFailureLog(t *testing.T)
 	})
 }
 
-func TestGatewayDefaultWakeLeaseTTLCoversWakeTimeout(t *testing.T) {
-	gDefault := New(Deps{Config: config.SessionPortsConfig{WakeTimeout: 30 * time.Second}})
-	if gDefault.wakeLeaseTTL < 30*time.Second {
-		t.Fatalf("wakeLeaseTTL = %s, want >= 30s", gDefault.wakeLeaseTTL)
+func TestGatewayDefaultWakeLeaseLeavesRoomForTakeover(t *testing.T) {
+	gateway := New(Deps{Config: config.SessionPortsConfig{WakeTimeout: 30 * time.Second}})
+	if budget := gateway.wakeLeaseTTL + gateway.remoteWakeTakeoverDelay; budget > gateway.cfg.WakeTimeout/2 {
+		t.Fatalf("worst-case takeover = %s, want at most half of wake timeout", budget)
 	}
-	gLong := New(Deps{Config: config.SessionPortsConfig{WakeTimeout: 45 * time.Second}})
-	if gLong.wakeLeaseTTL != 45*time.Second {
-		t.Fatalf("wakeLeaseTTL = %s, want 45s", gLong.wakeLeaseTTL)
-	}
-	gCustom := New(Deps{Config: config.SessionPortsConfig{WakeTimeout: 30 * time.Second}, WakeLeaseTTL: 5 * time.Second})
-	if gCustom.wakeLeaseTTL != 5*time.Second {
-		t.Fatalf("wakeLeaseTTL = %s, want explicit override 5s", gCustom.wakeLeaseTTL)
+	custom := New(Deps{Config: config.SessionPortsConfig{WakeTimeout: 30 * time.Second}, WakeLeaseTTL: 2 * time.Second})
+	if custom.wakeLeaseTTL != 2*time.Second {
+		t.Fatalf("wakeLeaseTTL = %s, want explicit override 2s", custom.wakeLeaseTTL)
 	}
 }

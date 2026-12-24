@@ -21,10 +21,10 @@ import (
 const (
 	portAccessInterval             = time.Minute
 	backgroundOpTimeout            = 10 * time.Second
-	defaultWakeMaxAttempts         = 3
+	defaultWakeMaxAttempts         = 5
 	defaultWakeRetryBaseDelay      = 200 * time.Millisecond
-	defaultWakeRetryMaxDelay       = time.Second
-	defaultWakeLeaseTTL            = 30 * time.Second
+	defaultWakeRetryMaxDelay       = 2 * time.Second
+	defaultWakeLeaseTTL            = 5 * time.Second
 	defaultRemoteWakeTakeoverDelay = 3 * time.Second
 )
 
@@ -98,7 +98,7 @@ func New(deps Deps) *Gateway {
 		wakeMaxAttempts:         cmp.Or(deps.WakeMaxAttempts, defaultWakeMaxAttempts),
 		wakeRetryBaseDelay:      cmp.Or(deps.WakeRetryBaseDelay, defaultWakeRetryBaseDelay),
 		wakeRetryMaxDelay:       cmp.Or(deps.WakeRetryMaxDelay, defaultWakeRetryMaxDelay),
-		wakeLeaseTTL:            cmp.Or(deps.WakeLeaseTTL, max(deps.Config.WakeTimeout, defaultWakeLeaseTTL)),
+		wakeLeaseTTL:            cmp.Or(deps.WakeLeaseTTL, defaultWakeLeaseTTL),
 		remoteWakeTakeoverDelay: cmp.Or(deps.RemoteWakeTakeoverDelay, defaultRemoteWakeTakeoverDelay),
 		renewals:                newThrottle(deps.SandboxTimeout / 3),
 		touches:                 newThrottle(portAccessInterval),
@@ -138,7 +138,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.fail(w, r, failure)
 		return
 	}
-	g.keepAlive(resolved, woke)
+	g.keepAlive(resolved)
 	reason := "hit"
 	if woke {
 		reason = "woke"
@@ -155,7 +155,7 @@ func failureOutcome(ctx context.Context, failure *gatewayError) string {
 		return telemetry.Outcome(ctx.Err())
 	}
 	if failure != nil && failure.code == codeWaking {
-		return telemetry.OutcomeTimeout
+		return telemetry.Outcome(failure.cause)
 	}
 	return telemetry.OutcomeError
 }
@@ -189,15 +189,11 @@ func (g *Gateway) resolve(ctx context.Context, host string) (target, *gatewayErr
 	return target{address: address, session: session}, nil
 }
 
-func (g *Gateway) keepAlive(resolved target, woke bool) {
+func (g *Gateway) keepAlive(resolved target) {
 	now := time.Now()
 	codeSessionUUID := resolved.session.CodeSessionUUID
 	if g.touches.allow(codeSessionUUID, now) {
 		go g.touchPortAccess(resolved.session, now)
-	}
-	if woke && resolved.session.SandboxState == sandboxRunning {
-		g.renewals.allow(resolved.session.ProviderSandboxID, now)
-		return
 	}
 	g.renewIfDue(resolved.session, now)
 }

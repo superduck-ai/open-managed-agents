@@ -161,6 +161,14 @@ func (w *channelWorker) restoreReplies(ctx context.Context) {
 	}
 }
 
+func (w *channelWorker) restoredReplyMessage(row db.ChannelReplyDelivery) *channelMessage {
+	msg := &channelMessage{MessageID: row.MessageID, ChatID: row.ChatID, ChatType: row.ChatType, UserID: row.ActorID, RootID: row.RootID, ThreadID: row.ThreadID}
+	if isDirectTopicScope(row.ChatType, row.ScopeKey) || (row.ChatType == "group" && w.record.ReplyInThread) {
+		msg.ThreadReplyTo = row.ReplyTo
+	}
+	return msg
+}
+
 func (w *channelWorker) resumeReplyDelivery(row db.ChannelReplyDelivery) {
 	task := w.startListener(row.ScopeKey, row.SessionExternalID)
 	if task == nil {
@@ -169,7 +177,7 @@ func (w *channelWorker) resumeReplyDelivery(row db.ChannelReplyDelivery) {
 	task.listener = false
 	task.inputEventID = row.InputEventID
 	task.delivery = &row
-	msg := &channelMessage{MessageID: row.MessageID, ChatID: row.ChatID, ChatType: row.ChatType, UserID: row.ActorID, RootID: row.RootID, ThreadID: row.ThreadID, ThreadReplyTo: row.ReplyTo}
+	msg := w.restoredReplyMessage(row)
 	go func() {
 		defer w.finishReply(task)
 		key, err := w.supervisor.apiKey(task.ctx, w.record)

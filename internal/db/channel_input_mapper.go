@@ -7,7 +7,8 @@ import "context"
 type ChannelInputMapper interface {
 	OAuthOrigin(ctx context.Context, scope ChannelInputScope, scopeKey, sessionID string) (ChannelInput, bool, error)
 	HasOAuthTurn(ctx context.Context, scope ChannelInputScope, scopeKey, messageID string) (bool, error)
-	Insert(ctx context.Context, scope ChannelInputScope, input ChannelInput) (ChannelInput, bool, error)
+	LockScope(ctx context.Context, lockKey string) (bool, error)
+	Insert(ctx context.Context, scope ChannelInputScope, input ChannelInput, lockKey string) (ChannelInput, bool, error)
 	ListActorUnionIDs(ctx context.Context, scope ChannelInputScope, actorIDs []string) ([]ChannelActorUnionID, error)
 	FindDirectChat(ctx context.Context, scope ChannelInputScope, channelID, actorID string) (string, error)
 	Claim(ctx context.Context, scope ChannelInputScope, inputUUID, owner string) (ChannelInput, bool, error)

@@ -75,8 +75,12 @@ func (d *DB) EnqueueChannelOAuthTurn(ctx context.Context, scope ChannelInputScop
 	return err
 }
 
+func (scope ChannelInputScope) lockKey(scopeKey string) string {
+	return "channel-input/" + scope.OrganizationUUID + "/" + scope.WorkspaceUUID + "/" + scope.ChannelUUID + "/" + scopeKey
+}
+
 func (d *DB) ReceiveChannelInput(ctx context.Context, scope ChannelInputScope, input ChannelInput) (ChannelInput, bool, error) {
-	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input)
+	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input, scope.lockKey(input.ScopeKey))
 }
 
 type ChannelActorUnionID struct {

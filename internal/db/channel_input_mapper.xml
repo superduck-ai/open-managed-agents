@@ -33,11 +33,17 @@
         AND c.app_id=i.account_id AND c.channel_type=i.channel_type
     )
   </select>
+  <sql id="scopeLock">
+    SELECT true AS locked FROM pg_advisory_xact_lock(hashtextextended(#{lockKey}, 0))
+  </sql>
+  <select id="LockScope" result="scalar">
+    <include refid="scopeLock"/>
+  </select>
   <select id="Insert" result="optional">
-    WITH changed AS (
+    WITH input_lock AS MATERIALIZED (<include refid="scopeLock"/>), changed AS (
       INSERT INTO channel_inputs(organization_uuid,workspace_uuid,channel_uuid,channel_type,account_id,message_id,scope_key,payload)
       SELECT #{scope.OrganizationUUID},#{scope.WorkspaceUUID},c.uuid,#{scope.ChannelType},#{scope.AccountID},#{input.MessageID},#{input.ScopeKey},#{input.Payload,sensitive=true}::jsonb
-      FROM channels c WHERE c.organization_uuid=#{scope.OrganizationUUID} AND c.workspace_uuid=#{scope.WorkspaceUUID}
+      FROM channels c CROSS JOIN input_lock WHERE c.organization_uuid=#{scope.OrganizationUUID} AND c.workspace_uuid=#{scope.WorkspaceUUID}
         AND c.uuid=#{scope.ChannelUUID} AND c.channel_type=#{scope.ChannelType} AND c.app_id=#{scope.AccountID}
         AND c.enabled AND c.binding_status='bound' AND c.deleted_at IS NULL
       ON CONFLICT(channel_uuid,channel_type,account_id,message_id) DO NOTHING

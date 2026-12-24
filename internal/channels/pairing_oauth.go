@@ -179,14 +179,22 @@ func (w *channelWorker) rejectPairingOAuth(ctx context.Context, msg *channelMess
 	return w.completeInput(ctx, msg)
 }
 
+func pairingOAuthDeliveryKey(msg *channelMessage, provider string) string {
+	identity := msg.Input.UUID + ":" + provider
+	if msg.PairingCard != "" {
+		identity += "\x00" + msg.PairingCard
+	}
+	key := sha256.Sum256([]byte(identity))
+	return fmt.Sprintf("%x", key[:16])
+}
+
 func (w *channelWorker) sendPairingOAuth(ctx context.Context, msg *channelMessage, name, reason string, receipt pairingOAuthReceipt, ready func() (bool, error)) error {
 	data, err := json.Marshal(map[string]string{"provider_name": name, "provider": receipt.Provider, "reason": reason})
 	if err != nil {
 		return err
 	}
 	action := contracts.Interaction{Kind: "oauth", Name: "RequestOAuth", Input: string(data), Value: channelActionValue{Kind: "pairing_oauth", ChatType: "p2p", ChannelID: w.record.ExternalID, SourceID: msg.Input.UUID}}
-	key := sha256.Sum256([]byte(msg.Input.UUID + ":" + receipt.Provider))
-	stream, err := w.adapter.OpenReply(ctx, privateOAuthRecipient(msg), contracts.Reply{DeliveryKey: fmt.Sprintf("%x", key[:16]), Title: oauthCardTitle(name, reason), Status: "等待授权", OAuthOrigin: w.supervisor.oauthOrigin, Interactions: []contracts.Interaction{action}})
+	stream, err := w.adapter.OpenReply(ctx, privateOAuthRecipient(msg), contracts.Reply{DeliveryKey: pairingOAuthDeliveryKey(msg, receipt.Provider), Title: oauthCardTitle(name, reason), Status: "等待授权", OAuthOrigin: w.supervisor.oauthOrigin, Interactions: []contracts.Interaction{action}})
 	if err != nil {
 		return err
 	}

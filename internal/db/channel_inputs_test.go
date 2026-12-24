@@ -11,7 +11,7 @@ func TestChannelInputMapperScopesAndPayloadBindings(t *testing.T) {
 	scope := ChannelInputScope{OrganizationUUID: "org", WorkspaceUUID: "workspace", ChannelUUID: "channel", ChannelType: "other", AccountID: "account"}
 	batch := ChannelInputBatch{MessageIDs: []string{"a", "b"}, ScopeKey: "chat", Payload: `{"content":"原消息"}`}
 	queries := []yourbatis.BoundSQL{
-		buildChannelInputMapperInsert(yourbatis.DialectPostgres, scope, ChannelInput{MessageID: "a", ScopeKey: "chat", Payload: batch.Payload}),
+		buildChannelInputMapperInsert(yourbatis.DialectPostgres, scope, ChannelInput{MessageID: "a", ScopeKey: "chat", Payload: batch.Payload}, scope.lockKey("chat")),
 		buildChannelInputMapperClaim(yourbatis.DialectPostgres, scope, "input", "owner"),
 		buildChannelInputMapperListRecoverable(yourbatis.DialectPostgres, scope),
 		buildChannelInputMapperLockSources(yourbatis.DialectPostgres, scope, "owner", batch),
@@ -46,6 +46,8 @@ func TestChannelInputMapperScopesAndPayloadBindings(t *testing.T) {
 			}
 		}
 	}
+	assertMapperSQLContains(t, queries[0], "CROSS JOIN input_lock")
+	assertMapperSQLContains(t, queries[0], "pg_advisory_xact_lock(hashtextextended($1, 0))")
 	assertMapperSQLContains(t, queries[0], "ON CONFLICT(channel_uuid,channel_type,account_id,message_id) DO NOTHING")
 	assertMapperSQLContains(t, queries[3], "ORDER BY i.created_at,i.uuid FOR UPDATE")
 	assertMapperSQLContains(t, queries[7], "payload=payload-'content'-'resources'")

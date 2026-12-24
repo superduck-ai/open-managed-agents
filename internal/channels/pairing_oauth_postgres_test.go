@@ -202,18 +202,25 @@ func claimPairingFlow(t *testing.T, store *db.DB, link string) db.EnvOAuthFlow {
 }
 
 func TestOrderedPairingOAuthPostgres(t *testing.T) {
-	for _, kind := range []string{"p2p", "group"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		steps      []string
+	}{
+		{"等待第二项时首项凭据被删除", "p2p", []string{"docs", "calendar", "docs"}},
+		{"p2p", "p2p", []string{"docs", "calendar"}},
+		{"group", "group", []string{"docs", "calendar"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			s, w, a, _ := orderedPairingWorker(t)
 			ch := w.record
 			savePairingCredential(t, s, ch, "existing", "")
-			msg := &channelMessage{MessageID: "first", ChatID: "room", ChatType: kind, UserID: "alice", RootID: "topic", Content: "原消息"}
+			msg := &channelMessage{MessageID: "first", ChatID: "room", ChatType: tc.kind, UserID: "alice", RootID: "topic", Content: "原消息"}
 			if err := w.receiveChannelMessage(ctx, msg); err != nil {
 				t.Fatal(err)
 			}
 			var c *db.OAuthContinuation
-			for index, name := range []string{"docs", "calendar"} {
+			for index, name := range tc.steps {
 				w.restoreInputs(ctx)
 				if len(a.queued) != 0 || a.opens != index+1 || a.recipient.UserID != "alice" || a.recipient.ChatType != "p2p" || !strings.Contains(a.card, "provider=custom%3A"+name) {
 					t.Fatalf("第 %d 步发卡或消息状态错误 %d %d %s", index+1, a.opens, len(a.queued), a.card)
@@ -225,6 +232,15 @@ func TestOrderedPairingOAuthPostgres(t *testing.T) {
 				if index > 0 {
 					if _, err := s.OAuthContinuationTarget(ctx, ch.WorkspaceUUID, c); !errors.Is(err, db.ErrInvalidState) {
 						t.Fatalf("旧卡仍有效 %v", err)
+					}
+				}
+				if index == 1 && len(tc.steps) == 3 {
+					vaultID, err := s.ensurePersonalVault(ctx, ch, "alice")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err = s.store.DeleteVaultCredential(ctx, ch.WorkspaceUUID, vaultID, "vcrd_docs"); err != nil {
+						t.Fatal(err)
 					}
 				}
 				key := "custom:" + name
@@ -251,7 +267,7 @@ func TestOrderedPairingOAuthPostgres(t *testing.T) {
 				}
 			}
 			w.restoreInputs(ctx)
-			if err := s.CompletePairingOAuth(ctx, ch.WorkspaceUUID, c, "vcrd_calendar"); err != nil {
+			if err := s.CompletePairingOAuth(ctx, ch.WorkspaceUUID, c, "vcrd_"+tc.steps[len(tc.steps)-1]); err != nil {
 				t.Fatal(err)
 			}
 			if err := w.receiveChannelMessage(ctx, msg); err != nil {
@@ -262,7 +278,14 @@ func TestOrderedPairingOAuthPostgres(t *testing.T) {
 			if err != nil || pair.Status != "active" {
 				t.Fatalf("授权完成后配对未激活 %v", err)
 			}
-			if len(a.keys) != 2 || a.keys[0] == a.keys[1] || len(a.queued) != 1 || a.queued[0].Content != msg.Content || a.queued[0].RootID != msg.RootID || a.queued[0].MessageID != msg.MessageID || a.queued[0].ChatID != msg.ChatID {
+			seen := make(map[string]bool)
+			for _, key := range a.keys {
+				if seen[key] || key == "" {
+					t.Fatalf("投递键为空或重复: %v", a.keys)
+				}
+				seen[key] = true
+			}
+			if len(a.keys) != len(tc.steps) || len(a.queued) != 1 || a.queued[0].Content != msg.Content || a.queued[0].RootID != msg.RootID || a.queued[0].MessageID != msg.MessageID || a.queued[0].ChatID != msg.ChatID {
 				t.Fatalf("未按顺序授权或原消息重复投递 %v %+v", a.keys, a.queued)
 			}
 		})

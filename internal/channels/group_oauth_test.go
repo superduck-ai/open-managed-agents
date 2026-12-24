@@ -306,3 +306,21 @@ func TestGroupToolOAuthContinuesInOriginalThread(t *testing.T) {
 		t.Fatalf("续答未回到原群话题 %+v %v", adapter.recipient, err)
 	}
 }
+
+func TestPairingOAuthDeliveryKeyOnReauthorization(t *testing.T) {
+	msg := &channelMessage{Input: &db.ChannelInput{UUID: "input"}}
+	seen := make(map[string]bool)
+	for index, step := range []struct{ provider, previousCard string }{
+		{"custom:docs", ""}, {"custom:calendar", "card1"}, {"custom:docs", "card2"}, {"custom:calendar", "card3"},
+	} {
+		msg.PairingCard = step.previousCard
+		key := pairingOAuthDeliveryKey(msg, step.provider)
+		if seen[key] || key == "" {
+			t.Fatalf("第 %d 步未获得独立投递键: %q", index+1, key)
+		}
+		seen[key] = true
+		if pairingOAuthDeliveryKey(msg, step.provider) != key {
+			t.Fatal("同一步重试时投递键变化")
+		}
+	}
+}

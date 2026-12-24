@@ -240,3 +240,26 @@ func TestReplyDeliveryTargetUsesRestoredAndOAuthTargets(t *testing.T) {
 		t.Fatalf("群聊 OAuth 续办未保存原消息目标: %q", got)
 	}
 }
+
+func TestRestoredOAuthReplyRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, chatType, scope string
+		threaded              bool
+		want                  string
+	}{
+		{"普通私聊", "p2p", "chat:room", true, ""},
+		{"普通群聊", "group", "chat:room:actor:alice", false, ""},
+		{"群聊话题", "group", "chat:room:actor:alice", true, "om_origin"},
+		{"私聊话题", "p2p", "thread:room:root", false, "om_origin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := testWorker(t, &fakeRuntimeStore{}, "")
+			w.record.ReplyInThread = tc.threaded
+			row := db.ChannelReplyDelivery{ChatType: tc.chatType, ScopeKey: tc.scope, MessageID: "oauth:source", ReplyTo: "om_origin"}
+			msg := w.restoredReplyMessage(row)
+			if msg.ThreadReplyTo != tc.want || msg.MessageID != row.MessageID {
+				t.Fatalf("恢复后的消息和话题目标错误: %q %q", msg.MessageID, msg.ThreadReplyTo)
+			}
+		})
+	}
+}

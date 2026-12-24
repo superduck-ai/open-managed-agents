@@ -49,6 +49,14 @@ func validateChannelOAuthTurnTx(ctx context.Context, executor yourbatis.Executor
 	if guard.SessionID != session.ExternalID || guard.ChannelExternalID == "" || guard.ChannelUUID == "" || guard.ScopeKey == "" || guard.Provider == "" {
 		return ErrChannelOAuthTurnStale
 	}
+	scope := ChannelInputScope{
+		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID,
+		ChannelUUID: guard.ChannelUUID, ChannelType: guard.ChannelType, AccountID: guard.AccountID,
+	}
+	inputs := NewChannelInputMapper(executor)
+	if _, err := inputs.LockScope(ctx, scope.lockKey(guard.ScopeKey)); err != nil {
+		return err
+	}
 	mapper := NewChannelRecordMapper(executor)
 	channel, err := mapper.FindChannelByID(ctx, session.OrganizationUUID, session.WorkspaceUUID, guard.ChannelExternalID)
 	if err != nil {
@@ -72,10 +80,7 @@ func validateChannelOAuthTurnTx(ctx context.Context, executor yourbatis.Executor
 	if bound != session.ExternalID {
 		return ErrChannelOAuthTurnStale
 	}
-	origin, found, err := NewChannelInputMapper(executor).OAuthOrigin(ctx, ChannelInputScope{
-		OrganizationUUID: session.OrganizationUUID, WorkspaceUUID: session.WorkspaceUUID,
-		ChannelUUID: guard.ChannelUUID, ChannelType: guard.ChannelType, AccountID: guard.AccountID,
-	}, guard.ScopeKey, session.ExternalID)
+	origin, found, err := inputs.OAuthOrigin(ctx, scope, guard.ScopeKey, session.ExternalID)
 	if err != nil {
 		return err
 	}

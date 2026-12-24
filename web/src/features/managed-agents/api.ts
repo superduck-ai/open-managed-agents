@@ -343,6 +343,7 @@ export function listManagedEntities(
     if (filters?.status === 'all') {
       params.include_archived = true;
     } else if (filters?.status) {
+      delete params.include_archived;
       params.status = filters.status;
     }
   }

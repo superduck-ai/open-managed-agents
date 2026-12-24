@@ -137,9 +137,9 @@ MCP 授权恢复在开始等待和返回成功前分别检查渠道会话是否�
 
 ### Git Smart HTTP 与个人 OAuth
 
-- 未匹配已挂载 Git 仓库资源的 Smart HTTP 请求（`git-upload-pack` / `git-receive-pack`）同时支持 `environment_variable` 与 `networking.type="limited"` 的 `env_oauth` 凭据（不匹配 `unrestricted` `env_oauth`，避免无关令牌外泄或过期阻断公开仓），要求 `injection_location.header=true` 且网络策略覆盖目标 `host:port`，命中 `env_oauth` 时自动调用令牌刷新租约续期并在刷新后二次校验活跃状态（未归档/未删除/类型未变）、域名与注入位置，输出 `Basic oauth2:<access_token>`；若刷新永久失效，返回可识别的重新授权提示。
+- 未匹配已挂载 Git 仓库资源的 Smart HTTP 请求（`git-upload-pack` / `git-receive-pack`）同时支持 `environment_variable` 与 `networking.type="limited"` 的 `env_oauth` 凭据（不匹配 `unrestricted` `env_oauth`，避免无关令牌外泄或过期阻断公开仓），要求 `injection_location.header=true` 且网络策略覆盖目标 `host:port`，命中 `env_oauth` 时自动调用令牌刷新租约续期，并在刷新后基于重载的最新行二次校验活跃状态（未归档/未删除/类型未变）、域名与注入位置（未触发刷新的路径沿用选择时快照，与既有 `env_oauth` 替换一致），输出 `Basic oauth2:<access_token>`；若刷新永久失效，返回可识别的重新授权提示。
 - 已挂载且配置了静态 `authorization_token` 的 Git 仓库保持短路逻辑：剥离客户端 `Authorization`，写入静态 Token，绝不回退或穿透到 Vault。
-- 已挂载但未配置静态 Token 的 Git 仓库同样先剥离客户端 `Authorization`，仅在会话已绑定个人 Vault（`metadata.oauth_vault_id` 且位于 `vault_ids` 内）时，按 `networking.type="limited"` 且 `allowed_hosts` 显式覆盖目标 `host:port` 的条件查找唯一活跃 `env_oauth` 凭据并自动续期注入；不读取共享 Vault、`environment_variable` 或 `unrestricted` 凭据。0 条匹配保持匿名放行；多条匹配、刷新永久失效或挂载 Vault 归档/删除（沿用 `GetCodeSessionCredentialScope` 活跃检查，避免静默降级）均 fail-closed 返回可识别错误。
+- 已挂载但未配置静态 Token 的 Git 仓库同样先剥离客户端 `Authorization`，仅在会话已绑定个人 Vault（`metadata.oauth_vault_id` 且位于 `vault_ids` 内）时，按 `networking.type="limited"` 且 `allowed_hosts` 显式覆盖目标 `host:port` 的条件查找唯一活跃 `env_oauth` 凭据并自动续期注入；不读取共享 Vault、`environment_variable` 或 `unrestricted` 凭据。0 条匹配保持匿名放行；多条匹配、刷新永久失效，或 `credential_binding_mode=first_vault` 的 pinned 会话（渠道会话默认设置）在挂载 Vault 归档/删除时均 fail-closed 返回可识别错误；未开启 `first_vault` 时，`ListActiveVaultCredentialsForVaultIDs` 会跳过归档/删除的 Vault，按无匹配保持匿名。
 - 同域名下的公开仓库在个人 Vault 存在匹配 `limited` `env_oauth` 凭据时也会携带该个人令牌；需要强制匿名访问时应确保个人 Vault 中无覆盖该域名的 `limited` `env_oauth` 凭据。
 
 渠道创建会话时，将已确定的凭据使用方式放入原生调用上下文：`credential_binding_mode=first_vault` 表示同一变量或 MCP 连接固定采用挂载顺序中的第一份凭据，`oauth_vault_id` 指定按需授权的保存目标。它们不是新的渠道配置项或 Vault 类型。原生凭据模块不读取渠道 ID、应用 ID 或 open_id；它只使用挂载范围、顺序及授权目标。普通会话未指定该使用方式时保留原有行为。

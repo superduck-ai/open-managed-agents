@@ -69,6 +69,25 @@ var ErrGitResourceAuthorizationRejected = errors.New("git repository authorizati
 
 var errAmbiguousGitResource = errors.New("multiple credentials for the same Git repository")
 
+var ErrGitResourcePersonalOAuthAmbiguous = errors.New("multiple personal OAuth credentials match this Git host")
+
+const (
+	GitResourceAuthorizationUnavailablePublicMessage = "Git repository credentials are unavailable"
+	GitResourceOAuthReauthorizationPublicMessage     = "Git repository OAuth credential requires reauthorization"
+	GitResourceOAuthAmbiguousPublicMessage           = "Multiple personal OAuth credentials match this Git host"
+	EnvOAuthReauthorizationPublicMessage             = "Environment variable OAuth credentials require reauthorization"
+)
+
+func GitResourceAuthorizationPublicMessage(err error) string {
+	if errors.Is(err, ErrEnvOAuthReauthorizationRequired) {
+		return GitResourceOAuthReauthorizationPublicMessage
+	}
+	if errors.Is(err, ErrGitResourcePersonalOAuthAmbiguous) {
+		return GitResourceOAuthAmbiguousPublicMessage
+	}
+	return GitResourceAuthorizationUnavailablePublicMessage
+}
+
 func gitResourceAuthorizationRejected(cause error) error {
 	return fmt.Errorf("%w: %w", ErrGitResourceAuthorizationRejected, cause)
 }
@@ -85,6 +104,9 @@ const SubstitutionBodyTooLargePublicMessage = "Request body exceeds 32 MiB; envi
 func SubstitutionPublicMessage(err error) string {
 	if errors.Is(err, errSnapshotRequestBodyTooLarge) {
 		return SubstitutionBodyTooLargePublicMessage
+	}
+	if errors.Is(err, ErrEnvOAuthReauthorizationRequired) {
+		return EnvOAuthReauthorizationPublicMessage
 	}
 	return SubstitutionUnavailablePublicMessage
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
@@ -17,7 +18,6 @@ type gitResourceStore interface {
 	ListSessionResources(context.Context, string, string) ([]db.SessionResource, error)
 }
 
-// authorizeGitResource returns true for matched anonymous repositories too, preventing Vault fallback.
 func (e *MITMEgress) authorizeGitResource(ctx context.Context, identity EgressSession, host, port string, req *http.Request) (bool, error) {
 	repoPath := gitSmartHTTPRepositoryPath(req)
 	if e.gitStore == nil || repoPath == "" {
@@ -63,12 +63,74 @@ func (e *MITMEgress) authorizeGitResource(ctx context.Context, identity EgressSe
 	if err != nil {
 		return false, gitResourceAuthorizationRejected(err)
 	}
-	// Anonymous resources must also discard client-supplied credentials.
 	req.Header.Del("Authorization")
 	if token != "" {
 		setGitSmartHTTPAuthorization(req.Header, token)
+		return true, nil
+	}
+	oauthToken, found, err := e.resolvePersonalOAuthGitToken(ctx, identity, host, port)
+	if err != nil {
+		return true, gitResourceAuthorizationRejected(err)
+	}
+	if found {
+		setGitSmartHTTPAuthorization(req.Header, oauthToken)
 	}
 	return true, nil
+}
+
+func (e *MITMEgress) resolvePersonalOAuthGitToken(ctx context.Context, identity EgressSession, host, port string) (string, bool, error) {
+	if e.env == nil || e.env.store == nil {
+		return "", false, nil
+	}
+	scope, err := e.env.store.GetCodeSessionCredentialScope(ctx, identity.CodeSessionExternalID, identity.OrganizationUUID, identity.WorkspaceUUID)
+	if err != nil {
+		return "", false, err
+	}
+	if scope.OAuthVaultID == "" || !slices.Contains(scope.VaultIDs, scope.OAuthVaultID) {
+		return "", false, nil
+	}
+	credentials, err := e.env.store.ListActiveVaultCredentialsForVaultIDs(ctx, identity.WorkspaceUUID, []string{scope.OAuthVaultID})
+	if err != nil {
+		return "", false, err
+	}
+	var candidate *envOAuthCredential
+	for i := range credentials {
+		cred := credentials[i]
+		if cred.VaultExternalID != scope.OAuthVaultID || credentialAuthType(cred.AuthType) != credentialAuthTypeEnvOAuth {
+			continue
+		}
+		value, err := decodeEnvOAuthCredentialAuth(cred.Auth)
+		if err != nil {
+			return "", false, err
+		}
+		if PlatformReservedSecretName(value.SecretName) || !value.InjectionLocation.Header || value.Networking.Type != "limited" {
+			continue
+		}
+		covers, err := credentialNetworkingCoversHost(value.Networking, host, port)
+		if err != nil {
+			return "", false, err
+		}
+		if !covers {
+			continue
+		}
+		if candidate != nil {
+			return "", false, ErrGitResourcePersonalOAuthAmbiguous
+		}
+		candidate = &envOAuthCredential{row: cred, value: value}
+	}
+	if candidate == nil {
+		return "", false, nil
+	}
+	resolved, allowed, err := resolveEnvOAuthGitToken(ctx, e.env.oauthTokens, *candidate, host, port)
+	if err != nil {
+		e.env.logger.WarnContext(ctx, "resolve personal oauth git credential failed",
+			"credential_id", candidate.row.ExternalID,
+			"host", host,
+			"error", err,
+		)
+		return "", false, err
+	}
+	return resolved, allowed, nil
 }
 
 func (e *MITMEgress) loadGitResources(ctx context.Context, identity EgressSession) ([]db.SessionResource, error) {

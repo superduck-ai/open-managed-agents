@@ -587,3 +587,85 @@ func TestBrainClaimCanceledReleaseFinishesExhaustion(t *testing.T) {
 		t.Fatal("canceled release left a hold blocking the next turn")
 	}
 }
+
+func holdBrainClaimBeforePublication(t *testing.T, app *testApp, code db.CodeSession, permanent bool) {
+	t.Helper()
+	for attempt := 0; attempt < 5; attempt++ {
+		claim, found := claimBrainWorker(t, app, "old", 0)
+		if !found {
+			t.Fatal("missing old claim")
+		}
+		if permanent {
+			_, err := app.db.FailCodeSessionClaimPermanently(t.Context(), db.FailCodeSessionClaimInput{
+				CodeSessionExternalID: code.ExternalID, WorkerID: "old", WorkerEpoch: claim.WorkerEpoch,
+				MaxAttempts: 5, Hold: time.Minute,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if releaseBrainClaim(t, app, claim, "old", "admission_failed") != http.StatusOK {
+			t.Fatal("could not release failed claim")
+		}
+		expireBrainClaim(t, app, code)
+	}
+	hold, found, err := app.db.ClaimNextCodeSession(t.Context(), db.ClaimCodeSessionInput{
+		WorkerID: "old", MaxAttempts: 5, ExhaustedHold: time.Minute,
+	})
+	if err != nil || !found || !hold.Exhausted {
+		t.Fatalf("missing exhausted hold: found=%t err=%v", found, err)
+	}
+}
+
+func TestBrainClaimDelayedFailurePreservesFreshInput(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		permanent, earlyResult bool
+	}{
+		{name: "crash after registration"},
+		{name: "result before processing", earlyResult: true},
+		{name: "permanent failure", permanent: true, earlyResult: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := newBrainClaimApp(t)
+			code, public := prepareBrainClaimSession(t, app)
+			sendSessionEvents(t, app, public.ExternalID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"old"}]}]}`, defaultTestKey)
+			holdBrainClaimBeforePublication(t, app, code, tc.permanent)
+			fresh := sendSessionEvents(t, app, public.ExternalID, `{"events":[{"type":"user.message","content":[{"type":"text","text":"fresh"}]}]}`, defaultTestKey)
+			inputID := sessionEventStringField(t, fresh.Data[0], "id")
+			expireBrainClaim(t, app, code)
+			first, found := claimBrainWorker(t, app, "first", 0)
+			if !found || registerBrainWorker(t, app, first) != http.StatusOK {
+				t.Fatal("new input not scheduled after delayed failure")
+			}
+			if got := retrieveSession(t, app, public.ExternalID, defaultTestKey).Status; got != "running" {
+				t.Errorf("delayed failure changed new input status to %s", got)
+			}
+			if tc.earlyResult {
+				epoch := strconv.FormatInt(first.WorkerEpoch, 10)
+				putCodeSessionWorkerState(t, app, code.ExternalID, `{"worker_epoch":`+epoch+`,"worker_status":"running"}`)
+				postCodeSessionWorkerEvents(t, app, code.ExternalID, internalPayloadRequest(epoch, `{"type":"result","uuid":"early-result","is_error":false}`))
+				if got := retrieveSession(t, app, public.ExternalID, defaultTestKey).Status; got != "running" {
+					t.Errorf("early result closed pending input: %s", got)
+				}
+			}
+			if _, err := app.pool.Exec(t.Context(), `UPDATE code_sessions SET worker_lease_expires_at = now() - interval '11 seconds' WHERE uuid = $1`, code.UUID); err != nil {
+				t.Fatal(err)
+			}
+			next, found := claimBrainWorker(t, app, "replacement", 0)
+			if !found || next.WorkerEpoch <= first.WorkerEpoch || registerBrainWorker(t, app, next) != http.StatusOK {
+				t.Fatal("pending input stranded after lease expiry")
+			}
+			processed, err := app.db.ProcessSessionInputsForWorker(t.Context(), code, next.WorkerEpoch, []string{inputID})
+			if err != nil || len(processed) != 1 {
+				t.Fatalf("fresh input was not pending: %v", err)
+			}
+			epoch := strconv.FormatInt(next.WorkerEpoch, 10)
+			postCodeSessionWorkerEvents(t, app, code.ExternalID, internalPayloadRequest(epoch, `{"type":"result","uuid":"completed","is_error":false}`))
+			if got := retrieveSession(t, app, public.ExternalID, defaultTestKey).Status; got != "idle" {
+				t.Fatalf("exhausted input blocked completion: %s", got)
+			}
+		})
+	}
+}

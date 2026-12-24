@@ -81,6 +81,8 @@ sequenceDiagram
 | `worker_claim_attempts` | `integer not null default 0` | 连续没有执行进展的领取次数 |
 | `worker_claim_trace_parent` | `text null` | 首次请求执行端时 Runner 的 W3C `traceparent`（migration `00111_code_session_worker_claim_trace.sql`）；仅随带 requested 标记的领取下发，用于把 DSH 回调 link 到派发 span |
 
+部署新服务前先应用迁移 `00175_session_input_claim_exhaustion.sql`。`session_events.claim_exhausted` 默认为 false，存量消息保持原有处理状态。该标记只用于判断待处理输入是否阻止会话结束，不能代替 Worker 写入的 `processed_at`。
+
 部分索引：
 
 ```sql
@@ -186,7 +188,9 @@ RETURNING current_worker_epoch;
 
 - 提交后由 `codesessions.Service.ClaimBrainWorker` 读取签发上下文并签发带 epoch 的 ingress JWT。model token 在事务前生成，事务内只写 hash。
 - `worker_claim_attempts` 已达上限（5）时，事务改为 `HoldExhausted`：推进 epoch 并清空 `worker_claimed_by`，清空 requested 标记和已过期的租约（worker 注册后、事件流连接前崩溃时会残留非空的过期租约），把领取期限设为 1 分钟后，不返回凭据。推进 epoch 使仍卡在注册或打开会话中的旧领取者无法在失败公开后完成 register 或心跳，避免已宣告失败的会话被旧凭据重新挂上租约。`worker_claimed_by` 为空表示已经推进过，发布失败后再次进入 hold 时 epoch 不变，失败事件 ID 保持稳定。事务提交后服务发布 `session.error`（`retry_status: exhausted`）与 `session.status_idle(retries_exhausted)`，事件 ID 由 Code Session ID 和 hold 推进后的 epoch 稳定派生，重试发布不会重复；发布成功后 `ResetExhausted` 校验 epoch 与保持期一致且领取者为空，再把 attempts 归零并清空期限，未更新任何行时返回错误并记录告警。发布失败时 1 分钟后再次进入同一路径。无新请求时，公共会话变为 idle 后停止重领。一次长轮询最多连续处理 10 个耗尽的行，然后继续寻找可领取的行。
-- 进入耗尽保持期时，服务端清除旧请求。失败事件发布和重置使用独立于领取或释放请求的上下文，在本次保持期结束时超时。保持期内到达的新输入保留请求标记和 trace，不能提前抢占。失败发布重试保留该标记，成功重置后即使公共状态已变为 idle，下一次领取仍能处理新输入。
+- 进入耗尽保持期时，服务端清除旧请求。失败事件发布和重置使用独立于领取或释放请求的上下文，在本次保持期结束时超时。保持期内到达的新输入保留请求标记和 trace，不能提前抢占。重试失败发布时保留该标记。
+- 首次进入保持期或发生永久准入失败时，服务端在推进 epoch 的同一事务中，将主线程当时未处理的用户消息标记为 `claim_exhausted`。输入写入和耗尽处理共用 Code Session 行锁。同一 epoch 重试发布时不扩大标记范围。
+- 如果保持期内有新消息落库，旧的 `session.error` 仍会写入，旧的 `session.status_idle(retries_exhausted)` 不再生效。即使注册清除了 requested 标记，Worker 在消费前崩溃，租约和宽限期结束后仍可按 running 状态接管。新消息处理前普通 result 不能关闭该轮，处理后旧消息不阻止会话回到 idle。
 - 领取事务提交后若签发凭据时发现会话已不存在（例如刚被删除），本次视为未领到并继续扫描下一行，不返回 500。
 - 领取期限为 30 秒，只需覆盖“领取 → 注册”的两次 HTTP 往返。注册后由租约保护归属。
 
@@ -328,6 +332,7 @@ handler 只调用这些函数；DB 层返回 `ErrPreconditionFailed`、`ErrNotFo
 
 - `internal/db/code_session_claim_mapper_test.go`：领取、释放、请求、耗尽保持、重置与永久失败语句的 SQL 片段与参数绑定，token hash 标记为 sensitive；心跳行锁查询带出 `worker_transport`；请求只在首次写入 trace，领取只对 requested 行返回 trace。
 - `internal/db/code_session_claims_postgres_test.go`（`TEST_MIGRATION_DATABASE_URL`）：非 claim transport、idle 会话、跨组织请求和未持有领取的 release 被拒绝；8 个并发领取只成功 1 个；领取期限、release 退避与立即释放；旧 epoch 注册被拒；注册清除请求、初始 idle 不重置 attempts；宽限期内不可领取且旧心跳仍成功，超过宽限期后接管并拒绝旧心跳；耗尽后的 hold、以 epoch 守卫的 reset 与新输入后恢复领取；注册后、连接前崩溃残留的过期租约在耗尽时被清空，reset 后可再次领取；`FailPermanently` 只允许当前领取者调用，并使会话在 reset 前保持耗尽；耗尽与永久失败都推进 epoch，旧 epoch 的注册被拒，发布失败后再次 hold 时 epoch 不变，以被围栏的旧 epoch reset 失败；`idle` release 只允许当前领取者调用，清空租约后 idle 会话不可领取、新输入后立即可领取；首个请求的 trace 不被重复请求覆盖并随领取返回，租约接管领取不返回 trace。
+- `TestBrainClaimDelayedFailurePreservesFreshInput` 覆盖发布延迟时的注册后崩溃、消费前收到 result 和永久准入失败，并验证接管后可正常结束。
 - 回归用例用 5 个无进展会话竞争 2 个槽，验证退避和耗尽。另测新输入优先、释放前后到达、耗尽发布重试期间到达、失去 PubAck、提交后取消请求，以及子线程失败不能解除主线程尚未处理的输入保护。
 - `internal/workerevents/brain_test.go`：取消订阅后不再收到通知；Core NATS 与内存 broker 都能唤醒订阅者，且不再创建 `OMA_BRAIN_TASKS`。
 - `internal/codesessions/brain_dispatch_test.go`：fleet token 文件长度与读取校验、Bearer 比较、`block_ms` 边界、transport 判定与租约参数。

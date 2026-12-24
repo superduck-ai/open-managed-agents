@@ -315,11 +315,38 @@
         )
         ORDER BY e.session_uuid, e.processed_at ASC, e.id ASC
     </select>
+    <update id="MarkClaimExhaustedInputs" result="exec">
+        UPDATE session_events pending SET claim_exhausted = TRUE
+        FROM code_sessions cs
+        WHERE cs.uuid = #{codeSessionUUID}
+          AND pending.organization_uuid = cs.organization_uuid AND pending.workspace_uuid = cs.workspace_uuid
+          AND pending.session_uuid = cs.session_uuid AND pending.session_external_id = cs.session_external_id
+          AND pending.thread_uuid = (
+              SELECT uuid FROM session_threads
+              WHERE workspace_uuid = cs.workspace_uuid AND session_uuid = cs.session_uuid
+                AND parent_thread_uuid IS NULL AND deleted_at IS NULL
+              ORDER BY created_at ASC, uuid ASC LIMIT 1
+          )
+          AND pending.event_type = 'user.message' AND pending.processed_at IS NULL
+          AND pending.deleted_at IS NULL AND NOT pending.claim_exhausted
+    </update>
+    <select id="HasInputAfterClaimExhaustion" result="scalar" resultType="bool">
+        SELECT EXISTS (
+            SELECT 1 FROM session_events pending
+            JOIN code_sessions cs ON cs.workspace_uuid = pending.workspace_uuid AND cs.session_uuid = pending.session_uuid
+            WHERE pending.workspace_uuid = #{workspaceUUID} AND pending.session_uuid = #{sessionUUID}
+              AND pending.thread_uuid = #{threadUUID} AND pending.event_type = 'user.message'
+              AND pending.processed_at IS NULL AND pending.deleted_at IS NULL AND NOT pending.claim_exhausted
+              AND cs.external_id = #{codeSessionID} AND cs.status = 'active' AND cs.deleted_at IS NULL
+              AND cs.worker_claimed_by IS NULL AND cs.worker_claim_expires_at IS NOT NULL
+              AND cs.worker_claim_attempts > 0
+        ) AS has_new_input
+    </select>
     <select id="HasInputBlockingIdle" result="scalar" resultType="bool">
         SELECT EXISTS (SELECT 1 FROM session_events pending
         WHERE pending.workspace_uuid = #{workspaceUUID} AND pending.session_external_id = #{sessionExternalID}
         AND pending.thread_external_id = #{threadID} AND pending.event_type = 'user.message'
-        AND pending.processed_at IS NULL AND pending.deleted_at IS NULL
+        AND pending.processed_at IS NULL AND pending.deleted_at IS NULL AND NOT pending.claim_exhausted
         AND NOT EXISTS (
             SELECT 1 FROM session_events failed
             WHERE failed.workspace_uuid = pending.workspace_uuid

@@ -18,7 +18,10 @@ import (
 	"strings"
 )
 
-const MaxSkillPackageBytes int64 = 8 * 1024 * 1024
+const (
+	MaxSkillPackageBytes    int64 = 30 * 1024 * 1024
+	legacySkillPackageBytes int64 = 8 * 1024 * 1024
+)
 
 type packageError struct {
 	Status  int
@@ -40,8 +43,8 @@ type skillPackage struct {
 
 func readSkillPackage(w http.ResponseWriter, r *http.Request, maxBytes int64) (skillPackage, error) {
 	allowRoot := !hasSkillsBeta(r) || isConsoleSkillRequest(r)
-	if allowRoot && !isConsoleSkillRequest(r) {
-		maxBytes = 30 * 1024 * 1024
+	if !allowRoot && maxBytes > legacySkillPackageBytes {
+		maxBytes = legacySkillPackageBytes
 	}
 	pkg, err := readSkillPackageOptions(w, r, maxBytes, allowRoot)
 	if err != nil || !isConsoleSkillRequest(r) {

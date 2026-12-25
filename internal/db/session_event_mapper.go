@@ -108,6 +108,8 @@ type SessionEventMapper interface {
 	FindByUUID(ctx context.Context, workspaceUUID, sessionUUID, eventUUID string) (sessionEventRow, error)
 	HasAcceptedToolControl(ctx context.Context, workspaceUUID, sessionExternalID, publicID, historyID string) (bool, error)
 	MarkInputProcessed(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string, processedAt time.Time) (sessionEventRow, bool, error)
+	MarkClaimExhaustedInputs(ctx context.Context, codeSessionUUID string) error
+	HasInputAfterClaimExhaustion(ctx context.Context, workspaceUUID, sessionUUID, threadUUID, codeSessionID string) (bool, error)
 	HasInputBlockingIdle(ctx context.Context, workspaceUUID, sessionExternalID, threadID string, at time.Time) (bool, error)
 	CursorExists(ctx context.Context, workspaceUUID, sessionExternalID, eventExternalID string) (bool, error)
 	FindLatestTurnStart(ctx context.Context, workspaceUUID, sessionExternalID, threadID string) (sessionEventRow, bool, error)

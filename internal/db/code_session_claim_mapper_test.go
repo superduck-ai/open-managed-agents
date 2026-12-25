@@ -22,6 +22,7 @@ func TestCodeSessionClaimMapperBuilderContracts(t *testing.T) {
 				"worker_transport}' = 'claim'", "worker_lease_expires_at + $1 * INTERVAL '1 microsecond'",
 				"s.status IN ('running', 'rescheduling')", "s.organization_uuid = cs.organization_uuid", "AND s.uuid IS NOT NULL",
 				"FOR UPDATE OF cs SKIP LOCKED",
+				"ORDER BY (cs.worker_claim_requested_at IS NULL) ASC",
 				"CASE WHEN cs.worker_claim_requested_at IS NOT NULL THEN cs.worker_claim_trace_parent END AS worker_claim_trace_parent",
 			},
 		}},
@@ -33,7 +34,7 @@ func TestCodeSessionClaimMapperBuilderContracts(t *testing.T) {
 			wantID: "CodeSessionClaimMapper.Claim", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames:          []string{"params.OAuthAccessTokenHash", "params.WorkerID", "params.ClaimExpiresAt", "params.UUID"},
 			wantSensitiveArgumentNames: []string{"params.OAuthAccessTokenHash"},
-			wantSQLFragments:           []string{"current_worker_epoch = current_worker_epoch + 1", "worker_lease_expires_at = NULL", "RETURNING current_worker_epoch"},
+			wantSQLFragments:           []string{"current_worker_epoch = current_worker_epoch + 1", "worker_lease_expires_at = NULL", "worker_registered_at = NULL", "RETURNING current_worker_epoch"},
 		}},
 		{"release after failure", mapperBuilderContract{
 			statement: codeSessionClaimMapperReleaseStatement,
@@ -60,7 +61,13 @@ func TestCodeSessionClaimMapperBuilderContracts(t *testing.T) {
 			}),
 			wantID: "CodeSessionClaimMapper.Release", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"params.ExternalID", "params.Epoch", "params.WorkerID"},
-			wantSQLFragments:  []string{"worker_lease_expires_at = NULL", "worker_claim_expires_at = NOW()"},
+			wantSQLFragments: []string{
+				"worker_lease_expires_at = NULL", "worker_claim_expires_at = CASE",
+				"worker_claim_requested_at IS NULL AND worker_status = 'idle' AND NOT worker_turn_started",
+				"s.organization_uuid = code_sessions.organization_uuid", "s.workspace_uuid = code_sessions.workspace_uuid",
+				"s.status IN ('running', 'rescheduling')", "LEAST(5 * POWER(2, GREATEST(worker_claim_attempts - 1, 0)), 300)",
+				"WHEN worker_claim_requested_at IS NOT NULL AND worker_registered_at IS NOT NULL THEN 0",
+			},
 		}},
 		{"heartbeat lease lock reads transport", mapperBuilderContract{
 			statement: codeSessionMapperLockWorkerLeaseByExternalIDStatement,
@@ -74,14 +81,14 @@ func TestCodeSessionClaimMapperBuilderContracts(t *testing.T) {
 			bound:     buildCodeSessionClaimMapperResetExhausted(yourbatis.DialectPostgres, "code-session-uuid", 4),
 			wantID:    "CodeSessionClaimMapper.ResetExhausted", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"uuid", "epoch"},
-			wantSQLFragments:  []string{"worker_claim_attempts = 0", "current_worker_epoch = $2"},
+			wantSQLFragments:  []string{"worker_claim_attempts = 0", "current_worker_epoch = $2", "worker_claimed_by IS NULL"},
 		}},
 		{"hold exhausted", mapperBuilderContract{
 			statement: codeSessionClaimMapperHoldExhaustedStatement,
 			bound:     buildCodeSessionClaimMapperHoldExhausted(yourbatis.DialectPostgres, "code-session-uuid", expiresAt),
 			wantID:    "CodeSessionClaimMapper.HoldExhausted", wantKind: yourbatis.StatementUpdate,
 			wantArgumentNames: []string{"holdUntil", "uuid"},
-			wantSQLFragments:  []string{"current_worker_epoch = current_worker_epoch + CASE WHEN worker_claimed_by IS NULL THEN 0 ELSE 1 END", "worker_claimed_by = NULL", "RETURNING current_worker_epoch"},
+			wantSQLFragments:  []string{"current_worker_epoch = current_worker_epoch + CASE WHEN worker_claimed_by IS NULL THEN 0 ELSE 1 END", "worker_claimed_by = NULL", "CASE WHEN worker_claimed_by IS NULL THEN worker_claim_requested_at END", "RETURNING current_worker_epoch"},
 		}},
 		{"fail permanently", mapperBuilderContract{
 			statement: codeSessionClaimMapperFailPermanentlyStatement,
@@ -100,6 +107,9 @@ func TestCodeSessionClaimMapperBuilderContracts(t *testing.T) {
 			wantSQLFragments: []string{
 				"worker_claim_trace_parent = CASE WHEN worker_claim_requested_at IS NULL THEN $1 ELSE worker_claim_trace_parent END",
 				"COALESCE(worker_claim_requested_at, NOW())", "status = 'active'",
+				"worker_claim_requested_at IS NULL AND worker_claimed_by IS NOT NULL AND worker_lease_expires_at IS NULL",
+				"worker_registered_at IS NOT NULL AND worker_status = 'idle' AND NOT worker_turn_started",
+				"THEN NULL ELSE worker_claim_expires_at END", "THEN 0 ELSE worker_claim_attempts END",
 			},
 		}},
 	}

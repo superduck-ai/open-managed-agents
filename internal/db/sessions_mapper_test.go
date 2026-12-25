@@ -384,11 +384,25 @@ func TestSessionEventQueueMapperContracts(t *testing.T) {
 	now := time.Now().UTC()
 	for _, contract := range []mapperBuilderContract{
 		{
+			statement: sessionEventMapperMarkClaimExhaustedInputsStatement,
+			bound:     buildSessionEventMapperMarkClaimExhaustedInputs(yourbatis.DialectPostgres, "code-uuid"),
+			wantID:    "SessionEventMapper.MarkClaimExhaustedInputs", wantKind: yourbatis.StatementUpdate,
+			wantArgumentNames: []string{"codeSessionUUID"},
+			wantSQLFragments:  []string{"SET claim_exhausted = TRUE", "cs.uuid = $1", "pending.workspace_uuid = cs.workspace_uuid", "pending.session_uuid = cs.session_uuid", "parent_thread_uuid IS NULL", "pending.event_type = 'user.message'", "pending.processed_at IS NULL", "NOT pending.claim_exhausted"},
+		},
+		{
+			statement: sessionEventMapperHasInputAfterClaimExhaustionStatement,
+			bound:     buildSessionEventMapperHasInputAfterClaimExhaustion(yourbatis.DialectPostgres, "workspace", "session", "thread", "code"),
+			wantID:    "SessionEventMapper.HasInputAfterClaimExhaustion", wantKind: yourbatis.StatementSelect,
+			wantArgumentNames: []string{"workspaceUUID", "sessionUUID", "threadUUID", "codeSessionID"},
+			wantSQLFragments:  []string{"pending.workspace_uuid = $1", "pending.session_uuid = $2", "pending.thread_uuid = $3", "NOT pending.claim_exhausted", "cs.external_id = $4", "cs.worker_claimed_by IS NULL", "cs.worker_claim_expires_at IS NOT NULL", "cs.worker_claim_attempts > 0"},
+		},
+		{
 			statement: sessionEventMapperHasInputBlockingIdleStatement,
 			bound:     buildSessionEventMapperHasInputBlockingIdle(yourbatis.DialectPostgres, "workspace", "session", "thread", now),
 			wantID:    "SessionEventMapper.HasInputBlockingIdle", wantKind: yourbatis.StatementSelect,
 			wantArgumentNames: []string{"workspaceUUID", "sessionExternalID", "threadID", "workspaceUUID", "sessionExternalID", "threadID", "at", "workspaceUUID", "sessionExternalID", "threadID"},
-			wantSQLFragments:  []string{"workspace_uuid = $1", "session_external_id = $2", "thread_external_id = $3", "processed_at IS NULL", "deleted_at IS NULL", "interrupted.event_type = 'user.interrupt'", "interrupted.processed_at <= $7", "started.payload->>'session_thread_id' = $10", "ORDER BY started.id DESC LIMIT 1", "AS blocks_idle"},
+			wantSQLFragments:  []string{"workspace_uuid = $1", "session_external_id = $2", "thread_external_id = $3", "processed_at IS NULL", "deleted_at IS NULL", "NOT pending.claim_exhausted", "failed.thread_uuid = pending.thread_uuid", "failed.payload->>'session_thread_id' = pending.thread_external_id", "failed.id > pending.id", "failed.payload->'stop_reason'->>'type' = 'retries_exhausted'", "interrupted.event_type = 'user.interrupt'", "interrupted.processed_at <= $7", "started.payload->>'session_thread_id' = $10", "ORDER BY started.id DESC LIMIT 1", "AS blocks_idle"},
 		},
 		{
 			statement: sessionEventMapperMarkInputProcessedStatement,

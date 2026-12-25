@@ -310,8 +310,11 @@ func (s *Service) QueueRawPublicSessionEvents(ctx context.Context, codeSession d
 			return err
 		}
 		batch.events = append(batch.events, prepared)
+		if !batch.brainUserInput && prepared.envelope.EventType == "user" && usesBrainClaimTransport(codeSession) {
+			batch.brainUserInput = true
+		}
 	}
-	return s.db.WithLockedActiveCodeSession(ctx, codeSession.ExternalID, "", nil, func(db.CodeSession) error {
+	return s.publishInboundHandoff(ctx, codeSession, "", batch.brainUserInput, func(db.CodeSession) error {
 		return batch.publish(ctx)
 	})
 }

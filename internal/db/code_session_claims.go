@@ -55,7 +55,10 @@ func (d *DB) ClaimNextCodeSession(ctx context.Context, input ClaimCodeSessionInp
 			claim.Exhausted = true
 			claim.ClaimExpiresAt = now.Add(input.ExhaustedHold)
 			claim.WorkerEpoch, err = mapper.HoldExhausted(ctx, row.UUID, claim.ClaimExpiresAt)
-			return err
+			if err != nil || claim.WorkerEpoch == row.CurrentWorkerEpoch {
+				return err
+			}
+			return NewSessionEventMapper(executor).MarkClaimExhaustedInputs(ctx, row.UUID)
 		}
 		claim.ClaimExpiresAt = now.Add(input.ClaimTTL)
 		claim.WorkerEpoch, err = mapper.Claim(ctx, claimCodeSessionParams{
@@ -93,12 +96,20 @@ type FailCodeSessionClaimInput struct {
 
 func (d *DB) FailCodeSessionClaimPermanently(ctx context.Context, input FailCodeSessionClaimInput) (CodeSessionClaim, error) {
 	holdUntil := time.Now().UTC().Add(input.Hold)
-	row, err := NewCodeSessionClaimMapper(d.mapperDB).FailPermanently(ctx, failCodeSessionClaimParams{
-		ExternalID:  input.CodeSessionExternalID,
-		WorkerID:    input.WorkerID,
-		Epoch:       input.WorkerEpoch,
-		MaxAttempts: input.MaxAttempts,
-		HoldUntil:   holdUntil,
+	var row failedCodeSessionClaimRow
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		var err error
+		row, err = NewCodeSessionClaimMapper(executor).FailPermanently(ctx, failCodeSessionClaimParams{
+			ExternalID:  input.CodeSessionExternalID,
+			WorkerID:    input.WorkerID,
+			Epoch:       input.WorkerEpoch,
+			MaxAttempts: input.MaxAttempts,
+			HoldUntil:   holdUntil,
+		})
+		if err != nil {
+			return err
+		}
+		return NewSessionEventMapper(executor).MarkClaimExhaustedInputs(ctx, row.UUID)
 	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return CodeSessionClaim{}, ErrPreconditionFailed

@@ -150,6 +150,10 @@ func TestPrebuildProviderConfiguration(t *testing.T) {
 		{"sandbox token", func(c *config.Config) { c.E2B.APIKey = "rotated" }, true},
 		{"snapshotted base image", func(c *config.Config) { c.EnvironmentPrebuilds.Image.BaseImage = "registry/base@sha256:new" }, true},
 		{"timeout", func(c *config.Config) { c.EnvironmentPrebuilds.Timeout = 2 * time.Hour }, true},
+		{"template gc", func(c *config.Config) {
+			c.EnvironmentPrebuilds.TemplateGC = config.TemplateGCConfig{Enabled: true, RetentionPeriod: 3 * time.Hour, RetryBaseBackoff: time.Minute,
+				RetryMaxBackoff: 2 * time.Hour, BatchSize: 7, AdoptLegacyTemplates: true, AdoptedAPIURLs: []string{"https://old.example"}}
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base

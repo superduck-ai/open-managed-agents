@@ -2,9 +2,11 @@ package config
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestImageBuildConfigRepository(t *testing.T) {
@@ -108,5 +110,96 @@ func TestLoadEnvironmentPrebuildTemplatePorts(t *testing.T) {
 				t.Fatalf("ports = %v probe %d, want %v probe %d", template.ExposedPorts, template.ProbePort, tc.wantPorts, tc.wantProbe)
 			}
 		})
+	}
+}
+
+func TestLoadTemplateGCConfig(t *testing.T) {
+	prepareLoadTest(t)
+	t.Run("omitted block keeps safe defaults", func(t *testing.T) {
+		cfg, err := loadConfigTestYAML(t, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := TemplateGCConfig{DryRun: true, RetentionPeriod: time.Hour, RetryBaseBackoff: 2 * time.Minute, RetryMaxBackoff: time.Hour, BatchSize: 20}
+		if got := cfg.EnvironmentPrebuilds.TemplateGC; got.Enabled || !reflect.DeepEqual(got, want) {
+			t.Fatalf("defaults = %+v, want %+v", got, want)
+		}
+	})
+	for _, tc := range []struct {
+		name, yaml, wantErr string
+	}{
+		{"retention zero", "retention_period: 0s", "retention_period must be at least 10m0s"},
+		{"retention negative", "retention_period: -1s", "retention_period must be at least 10m0s"},
+		{"retention below minimum", "retention_period: 9m59s", "retention_period must be at least 10m0s"},
+		{"base backoff", "retry_base_backoff: 0s", "retry_base_backoff must be positive"},
+		{"max backoff", "retry_base_backoff: 10m\n    retry_max_backoff: 5m", "retry_max_backoff must not be less than retry_base_backoff"},
+		{"batch zero", "batch_size: 0", "batch_size must be between 1 and 500"},
+		{"batch large", "batch_size: 501", "batch_size must be between 1 and 500"},
+		{"adopted http", "adopted_api_urls: [\"http://old.example\"]", "adopted_api_urls must be an HTTPS URL"},
+		{"adopted empty", "adopted_api_urls: [\"\"]", "adopted_api_urls must be an HTTPS URL"},
+		{"adopted credentials", "adopted_api_urls: [\"https://user:pass@old.example\"]", "adopted_api_urls must be an HTTPS URL"},
+		{"adopted query", "adopted_api_urls: [\"https://old.example?x=1\"]", "adopted_api_urls must be an HTTPS URL"},
+		{"enabled without key", "enabled: true", "e2b.api_key is required when environment_prebuilds.template_gc is enabled"},
+		{"unknown field", "retention: 1h", "field retention not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := loadConfigTestYAML(t, "environment_prebuilds:\n  template_gc:\n    "+tc.yaml+"\n")
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load() error = %v, want %q", err, tc.wantErr)
+			}
+		})
+	}
+	t.Run("enabled requires https e2b endpoint", func(t *testing.T) {
+		_, err := loadConfigTestYAML(t, "e2b:\n  api_key: key\n  api_url: http://127.0.0.1:3000\nenvironment_prebuilds:\n  template_gc:\n    enabled: true\n")
+		if err == nil || !strings.Contains(err.Error(), "e2b.api_url must be an HTTPS URL") {
+			t.Fatalf("Load() error = %v", err)
+		}
+	})
+	t.Run("drain only mode with normalized adopted endpoints", func(t *testing.T) {
+		cfg, err := loadConfigTestYAML(t, `
+e2b:
+  api_key: key
+  api_url: https://cube.example
+environment_prebuilds:
+  enabled: false
+  template_gc:
+    enabled: true
+    dry_run: false
+    retention_period: 10m
+    batch_size: 500
+    adopt_legacy_templates: true
+    adopted_api_urls: [" https://OLD.example:443/ ", "https://old.example", "https://other.example/v1/"]
+`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gc := cfg.EnvironmentPrebuilds.TemplateGC
+		if !gc.Enabled || gc.DryRun || gc.RetentionPeriod != 10*time.Minute || !gc.AdoptLegacyTemplates ||
+			!slices.Equal(gc.AdoptedAPIURLs, []string{"https://old.example", "https://other.example/v1"}) {
+			t.Fatalf("template_gc = %+v", gc)
+		}
+	})
+}
+
+func TestNormalizeEndpointURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://API.Cube.Example:443/":  "https://api.cube.example",
+		"HTTPS://api.cube.example":       "https://api.cube.example",
+		"http://127.0.0.1:80":            "http://127.0.0.1",
+		"https://api.cube.example:8443/": "https://api.cube.example:8443",
+		"https://api.cube.example/v1//":  "https://api.cube.example/v1",
+		" https://api.cube.example ":     "https://api.cube.example",
+		"https://[::1]:443/":             "https://[::1]",
+		"https://[2001:DB8::1]:8443/":    "https://[2001:db8::1]:8443",
+		"http://[fe80::1]:80":            "http://[fe80::1]",
+		"":                               "",
+		"not a url":                      "not a url",
+	} {
+		if got := NormalizeEndpointURL(raw); got != want {
+			t.Fatalf("NormalizeEndpointURL(%q) = %q, want %q", raw, got, want)
+		}
+		if want != "" && want != "not a url" && validateHTTPSEndpoint("e2b.api_url", strings.Replace(want, "http://", "https://", 1)) != nil {
+			t.Fatalf("normalized %q is not a valid endpoint", want)
+		}
 	}
 }

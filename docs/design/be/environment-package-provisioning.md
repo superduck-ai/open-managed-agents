@@ -144,9 +144,9 @@ Environment 的 `build_job_id` 直接引用 River 的 bigint 主键 `river_job.i
 
 配置了 `apt.mirror_url` 时，Dockerfile 在 `FROM`/`USER`/`WORKDIR` 之后、所有安装之前追加一条改写 APT 源的 `RUN`（无论 APT 列表是否为空），因此 Flow 构建中的 `apt-get update`/`install`、持久化步骤与 `init_script` 都使用该镜像；该 `RUN` 文本随配置变化，其后的缓存层随之失效。改写失败只在构建日志输出 `warning: apt mirror was not applied`，按镜像默认源继续构建。APT 列表非空时，索引更新与软件包安装在同一条 `RUN` 中执行。启用镜像构建缓存后，输入不变时可复用该层，APT 包列表变化时同时重新更新索引和安装；列表为空时跳过 APT。包名通过独立的位置参数传给固定脚本，不拼接为 shell 代码。
 
-环境行锁协调修改、重试、取消及检查点，所有远端请求在事务之外执行。查询校验任务类型、workspace 和 environment；检查点及绑定 SQL 校验当前 job ID，防止旧任务覆盖新配置或已删除的环境。取消请求在检查点写入时合并，避免并发 worker 丢失取消意图。
+环境行锁协调修改、重试、取消及检查点，所有远端请求在事务之外执行。查询校验任务类型、workspace 和 environment；检查点及绑定 SQL 校验当前 job ID，防止旧任务覆盖新配置、已删除或已归档的环境。检查点使用包含软删除行的行锁读取环境，`superseded` 判定（环境不存在、已删除、已归档、`build_job_id` 为空或不等于当前 job）与 `ResolvePrebuild` 的 SQL 条件保持一致；归档时仍在执行的构建因此按被取代处理并取消，状态接口返回 `cancelled`，模板交给下文的模板回收。取消请求在检查点写入时合并，避免并发 worker 丢失取消意图。
 
-软件包更新或清空后，旧任务下次执行时取消；已提交的 Flow 构建会先请求远端取消，失败则保留构建引用并每 5 秒重试，接受取消后结束旧 River job。提交过程中发生更新也会先保存返回的构建引用，再执行取消。已经结束的构建不重复取消；当前 CubeSandbox 模板构建不支持取消，旧结果不会绑定到环境。
+软件包更新或清空后，旧任务下次执行时取消；已提交的 Flow 构建会先请求远端取消，失败则保留构建引用并每 5 秒重试，接受取消后结束旧 River job。提交过程中发生更新也会先保存返回的构建引用，再执行取消。模板提交返回后，`persistSubmittedCheckpoint` 在 worker 上下文有效时按 5 秒间隔重试检查点写入；若上下文在写入或等待期间被取消（例如滚动发布的 `SIGTERM`），改用脱离取消的 5 秒宽限上下文，以 250ms 间隔重试，使中断的写入或短暂的数据库错误仍能在关闭窗口内把模板引用与账本行落库。远端状态为 `cancelled` 时合并为取消请求，账本行记为 `build_cancelled`。已经结束的构建不重复取消；当前 CubeSandbox 模板构建不支持取消，旧结果不会绑定到环境。
 
 提交远端任务前先持久化提交标记。响应丢失时停止自动提交，避免重复创建；远端成功返回任务引用后，当前 worker 持有该引用并持续重试检查点写入，成功落库后才延后任务继续轮询。worker 在引用落库前退出时保留 `submitting` 标记，结果仍按不确定处理。查询进度失败时继续轮询。其他检查点写入失败时持续延后 River 任务，即使观察时间已经超限，也要等检查点可写后先保存不确定结果，再结束观察。超时、停用或服务商配置变化会停止观察，远端任务可能仍在执行；状态显示为 `unknown` 时提示显式重试可能重复运行远端任务。显式重试创建新 River job 和镜像 tag，使用当前配置，从镜像阶段完整重跑。
 
@@ -237,6 +237,87 @@ stateDiagram-v2
     Current --> Default: 清空构建规格或关闭预构建后修改
     Previous --> Default: 清空构建规格或关闭预构建后修改
 ```
+
+### 预构建模板回收（Template GC）
+
+每个 CubeSandbox 模板会在每台计算节点上缓存 4–8 GiB 的 rootfs。OMA 通过 `environment_prebuild_templates` 账本记录自己创建的每个预构建模板，并在模板不再被引用后经 E2B 兼容接口 `DELETE {e2b.api_url}/templates/{templateID}?sync=true` 回收。OMA 从不列举集群模板，也不直接操作 CubeMaster 或节点文件；无法从本地账本恢复的残留由运维脚本 `cubesandbox-ops/scripts/template-cleanup.py` 负责。
+
+账本由迁移 `00187_environment_prebuild_templates.sql` 创建：`id` 只作内部主键，`uuid` 是稳定标识，租户与环境通过 `organization_uuid`、`workspace_uuid`、`environment_uuid` 引用，`build_job_id` 对应 River job，`template_id` 唯一。`api_url` 保存创建时规范化后的 `e2b.api_url`（`config.NormalizeEndpointURL`：小写 scheme/host、去掉默认端口时保留 IPv6 字面量的方括号、去掉末尾 `/`；模板构建请求与删除请求使用同一个规范化地址），迁移回填的历史行与滚动窗口内采纳的行为空字符串。`unreferenced_at` 记录模板失去引用的事实时间，保留期在扫描与认领时按当前配置计算；`next_attempt_at` 依状态分别表示重试退避、归档解绑围栏或 `deleting` 租约。迁移不创建外键，并对已有 `resolved_build_job_id` 非空的环境按模板去重回填（活动环境优先，归档或删除环境的模板直接进入 `pending_delete`）。
+
+```mermaid
+stateDiagram-v2
+    [*] --> building: POST /templates 返回 templateID（检查点同事务登记）
+    [*] --> active: 迁移回填或扫描采纳（活动环境）
+    [*] --> pending_delete: 回填/采纳（归档或删除环境）或提交时已被取代
+    building --> active: ResolvePrebuild 绑定（同事务释放旧模板）
+    building --> pending_delete: 构建失败/取消/不确定/被取代/环境归档或删除/孤儿扫描
+    active --> pending_delete: 重建取代/规格解除/归档/删除/活动孤儿扫描
+    pending_delete --> active: 认领时发现活动环境仍引用
+    pending_delete --> pending_delete: 归档解绑围栏或存活 Sandbox 延期（+5m）
+    pending_delete --> deleting: 认领（attempt_count+1，租约 5m）
+    pending_delete --> failed: 受保护或非 tpl- 模板
+    deleting --> deleted: 2xx（deleted）或 404（absent）
+    deleting --> pending_delete: 409/408/429/5xx/超时/401/403/3xx（退避）
+    deleting --> failed: 400/405/501
+    deleted --> [*]
+    failed --> [*]
+```
+
+写入路径与账本转移在同一事务内完成，全局锁序为 `environments` → `river_job` → `environment_prebuild_templates`：
+
+| 路径 | 事务位置 | 账本动作 |
+| --- | --- | --- |
+| 重建取代（路径 1） | `persistCheckpoint` 绑定时 | 新模板 `active`；本环境其他 `active`/`building` 行转 `superseded`；旧 `resolved_template`（`resolved_build_job_id` 非空且不同于新模板）缺行时补登 `api_url=''` 的 `pending_delete` |
+| 规格清空或关闭预构建后修改（路径 2） | `updateEnvironment`（`UpdateEnvironmentTx` 之后） | 旧任务的 `building` 行转 `build_superseded`；旧 `resolved_template` 不再保留时转 `spec_unbound`，缺行同样补登 |
+| 归档（路径 3） | `ArchiveEnvironment` 事务 | 本环境 `active`/`building` 行转 `environment_archived`；环境行本身不在此时修改 |
+| 删除（路径 4） | `DeleteEnvironment` 事务 | 本环境 `active`/`building` 行转 `environment_deleted` |
+| 模板阶段被取代或取消（路径 5） | 检查点、`updateEnvironment`、`StartOrRetryPrebuild` | 提交返回后即登记 `building`；被取代、取消时转 `pending_delete`；远端仍在构建时 DELETE 返回 409，按退避重试 |
+| 失败或不确定（路径 6） | 检查点 | `GetStatus` 失败（`build_failed`）、观察停止（`build_uncertain`）、取消（`build_cancelled`） |
+
+`MarkPendingDeleteForEnvironment` 的范围固定：给出 `buildJobID` 时只转移该 job 的 `building` 行；否则转移本环境除保留模板外的 `active`/`building` 行。所有 `ON CONFLICT (template_id)` 只在已有行处于 `building`/`active` 时更新，不覆盖 `deleting` 的租约与 `attempt_count`、不重置已有的 `unreferenced_at`、不复活 `deleted`/`failed`，并保留非空的 `api_url`。检查点在环境不存在时只记录 Error 并跳过账本写入，避免把数据问题变成无限延后的检查点。
+
+River 周期任务 `environment_template_gc_sweep`（队列 `environment_template_gc`，`*/5 * * * *`，持久化调度）在 `enabled: true` 时执行：
+
+1. 收敛扫描（`dry_run: false` 时写入，`dry_run: true` 只计数）：重新执行回填语句采纳旧版本实例或人工 SQL 写入的未登记模板；把不再被任何活动未归档环境引用的 `active` 行转为 `unbound_orphaned`；把所属环境已不再指向该 job 的 `building` 行转为 `build_orphaned`；超过 `max(environment_prebuilds.timeout, 1h)+15m` 的 `building` 行经 River API 确认 job 已结束且未绑定时同样转为孤儿。多行转移使用 `ORDER BY uuid LIMIT n FOR UPDATE SKIP LOCKED`。
+2. 按 `COALESCE(next_attempt_at, unreferenced_at)` 取最多 `batch_size` 条到期行（`api_url` 属于当前端点、`adopted_api_urls`，以及在 `adopt_legacy_templates` 时的空字符串），一次 `InsertMany` 入队 `environment_template_delete`。
+3. 可回收端点集合内存在失去引用超过 7 天的 `pending_delete` 行时记录 Warn `environment template gc aged backlog`（`aged_count`、`oldest_unreferenced_at`）。统计只覆盖本实例会删除的行：未开启 `adopt_legacy_templates` 时的回填行（`api_url=''`）与未加入 `adopted_api_urls` 的旧端点行不计入，避免按设计跳过的行每 5 分钟触发误报。可回收端点集合由规范化后的非空 `e2b.api_url`、规范化去重后的 `adopted_api_urls` 以及显式开启时的空字符串组成；集合为空（例如 `e2b.api_url` 为空）时扫描、统计与删除都不执行 SQL，删除任务直接跳过。
+
+`dry_run: true` 按 UUID 分页扫描全部到期行，不修改数据库、不入队，仅在有候选时输出一条 Info `environment template gc candidates`（`candidate_count`、`legacy_candidate_count`、`untracked_env_count`、`orphaned_active_count`、`orphaned_building_count`、`skipped_legacy_count`、`skipped_other_endpoint_count`、`workspace_count`、`sample_template_ids`、`retention_period`）。`enabled: false` 时扫描与删除任务都直接返回。
+
+删除任务的 `BeginTemplateReclamation` 在一个事务内完成认领：先无锁读取账本行，再在账本行所属 workspace 内按 `uuid` 顺序锁定所有者环境以及所有 `resolved_template` 等于该模板的环境，最后锁定账本行，并在锁下复核：
+
+- 到期且可回收：`pending_delete` 需 `unreferenced_at <= now - retention_period` 且退避已过，`deleting` 需租约已过期；`api_url` 必须属于可回收端点集合。未到期（包括重复任务遇到未过期租约）直接跳过。
+- 受保护模板转 `failed`：只接受 `tpl-` 前缀且仅含字母、数字和 `-` 的 ID，并排除 `managed-agent-sandbox` 与 `e2b.template`。
+- 任何活动未归档环境仍引用时恢复 `active`。跨 workspace 的引用只做无范围的只读检查，命中时恢复 `active` 并记录 Error，不修改其他租户的环境。
+- 本 workspace 的归档（未删除）环境仍引用时，同事务清空其 `resolved_template`、`resolved_build_job_id`、`resolved_packages` 与 `build_job_id`（不修改 `updated_at`），并把 `next_attempt_at` 设为 5 分钟后。之后归档环境的 `GET /prebuild` 返回 `idle`、`can_start=false`，再唤醒的会话回到默认模板与启动期安装。5 分钟围栏覆盖 Runner 读取环境到写入 `creating` Sandbox 行之间的窗口。
+- 本地存活 Sandbox 防护：存在 `creating` 且 10 分钟内创建的 `environment_sandboxes` 行，或 `creating`/`running`/`stopping` 且关联未停止 `environment_work` 的行时延期 5 分钟。CubeSandbox v0.8.0 的 `isTemplateInUse` 会忽略 cubelet 列表失败、只检查健康节点、无健康节点时返回未使用，因此上游 409 只作为第二道防线。
+- 通过全部检查后转 `deleting`（`attempt_count+1`，租约 5 分钟，并记录执行删除的 `api_url`），提交后才在事务外发送 DELETE（客户端超时 90s，不跟随重定向）。
+
+结果按 `state = 'deleting' AND attempt_count = N` 条件写回，租约过期后被新 worker 接管的旧 worker 不会覆盖新结果：
+
+| 响应 | 结果 | 账本 | 日志 |
+| --- | --- | --- | --- |
+| 2xx | `deleted` | `deleted`，`deleted_at` | Info `environment template reclaimed` |
+| 404 | `absent` | `deleted`，`last_http_status=404` | Warn `environment template absent on provider`（经 SCP 时可能是归属不匹配，需排查） |
+| 409 | `deferred_conflict` | `pending_delete`，`min(base·2^(n-1), max)` 退避，不丢弃 | Info；失去引用超过 7 天为 Warn |
+| 408/429/5xx/传输失败/超时 | `deferred_transient` | 同上 | Warn；第 5 次起为 Error |
+| 401/403/3xx | `deferred_auth` | `pending_delete`，固定 `retry_max_backoff` | Error |
+| 400/405/501 | `failed` | `failed`，停止重试 | Error |
+
+日志只包含固定的错误文案和 `organization_id`、`workspace_id`、`environment_id`、`template_id`、`template_row_id`、`attempt_count`、`http_status` 等属性，不记录响应体或凭据。
+
+配置位于 `environment_prebuilds.template_gc`（见配置参考），独立于 `environment_prebuilds.enabled` 校验，便于关闭新构建后继续回收：`retention_period` 至少 `10m`，`retry_base_backoff` 为正，`retry_max_backoff` 不小于前者，`batch_size` 在 1–500，`adopted_api_urls` 必须是 HTTPS 且无凭据、query 与 fragment；启用时要求 `e2b.api_key` 与 HTTPS `e2b.api_url`。这些字段不进入 `prebuildProviderKey`，调整回收配置不会让进行中的构建失效。
+
+上线顺序：
+
+1. 确认 FAT/UAT/PRO `oma-config` 中 `e2b.api_url` 指向的端点（只读取该行）。若 e2b-router 同时登记 OMA 模板而 OMA 直连 CubeAPI，删除会在 e2b-router 留下 `ready` 脏记录，应先切到 e2b-router 或保持关闭；经 e2b-router 时需核实租户 `DELETE /templates/:id` 的 409、账本与配额语义，以及历史模板是否已归属 OMA 租户。
+2. 执行迁移并滚动升级全部实例，不加 `template_gc`：新实例开始登记模板，不发送 DELETE。滚动窗口内旧实例绑定、归档或删除造成的偏差在开启回收后由收敛扫描修复；旧实例创建后又在窗口内放弃的模板不会进入账本，由运维脚本兜底。
+3. 全部实例升级后开启 `enabled: true, dry_run: true`，观察候选日志，确认样本不含 `e2b.template` 与活动环境模板；确认本库属于当前端点后再设置 `adopt_legacy_templates: true`。
+4. 设置 `dry_run: false` 并先用较小的 `batch_size`，观察 reclaimed、absent 与 deferred 日志和节点磁盘；`sandbox_lifecycle` 处于生效状态时空闲 Sandbox 会及时停止，不再触发本地防护。
+5. 切换 `e2b.api_url` 时，先在原端点清空待回收模板；只有确认新端点已把旧模板归属到 OMA 租户后，才把旧地址加入 `adopted_api_urls`。
+6. 紧急停止：设置 `enabled: false` 或 `dry_run: true` 并重启，`pending_delete` 与 `deleting` 行原样保留。
+
+验证：`internal/config` 覆盖默认值、校验与 URL 规范化；`internal/db` 的 Mapper 单测覆盖全部语句与动态分支，`//go:build integration` 的 PostgreSQL 测试覆盖迁移 Up/Down 与回填去重、冲突保护、归档解绑与 `updated_at`、跨 workspace 引用、存活 Sandbox 防护、租约与尝试围栏、收敛扫描、索引可用性与并发锁序；`internal/environments` 单测覆盖 TLS 假服务上的 DELETE 合同、状态分类、退避、`tpl-` 白名单、日志字段与检查点转移；`tests/environment_template_gc_test.go` 通过真实 API、PostgreSQL、River 与 HTTPS 假 CubeSandbox 覆盖六条泄漏路径、各类响应、本地防护、dry-run、关闭、端点隔离与采纳、崩溃恢复和滚动窗口收敛。
 
 ### 配置与服务商合同
 

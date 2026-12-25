@@ -1,0 +1,279 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="EnvironmentPrebuildTemplateMapper">
+    <sql id="columns">
+        t.uuid, t.organization_uuid, t.workspace_uuid, t.environment_uuid, t.build_job_id, t.api_url,
+        t.template_id, t.state, t.unreferenced_reason, t.unreferenced_at, t.next_attempt_at,
+        t.attempt_count, t.created_at
+    </sql>
+    <sql id="insertColumns">
+        organization_uuid, workspace_uuid, environment_uuid, build_job_id, api_url, template_id,
+        remote_job_id, state, unreferenced_reason, unreferenced_at, created_at, updated_at
+    </sql>
+    <sql id="liveReferenceAbsent">
+        NOT EXISTS (
+            SELECT 1 FROM environments e
+            WHERE e.resolved_template = c.template_id AND e.resolved_template &lt;&gt; ''
+            AND e.deleted_at IS NULL AND e.archived_at IS NULL
+        )
+    </sql>
+    <sql id="buildingOwnerAbsent">
+        NOT EXISTS (
+            SELECT 1 FROM environments e
+            WHERE e.workspace_uuid = c.workspace_uuid AND e.uuid = c.environment_uuid
+            AND e.build_job_id = c.build_job_id AND e.deleted_at IS NULL AND e.archived_at IS NULL
+        )
+    </sql>
+    <sql id="untrackedEnvironments">
+        FROM environments e
+        WHERE e.resolved_build_job_id IS NOT NULL
+        AND e.resolved_template &lt;&gt; ''
+        AND e.resolved_template &lt;&gt; 'managed-agent-sandbox'
+    </sql>
+    <sql id="due">
+        ((t.state = 'pending_delete' AND t.unreferenced_at &lt;= #{params.Cutoff}
+            AND (t.next_attempt_at IS NULL OR t.next_attempt_at &lt;= #{params.Now}))
+        OR (t.state = 'deleting' AND t.next_attempt_at &lt;= #{params.Now}))
+    </sql>
+    <sql id="eligibleAPIURL">
+        t.api_url IN <foreach collection="params.EligibleAPIURLs" item="apiURL" open="(" separator="," close=")">#{apiURL}</foreach>
+    </sql>
+
+    <insert id="UpsertBuilding" result="exec">
+        INSERT INTO environment_prebuild_templates (<include refid="insertColumns"/>)
+        VALUES (
+            #{params.OrganizationUUID}, #{params.WorkspaceUUID}, #{params.EnvironmentUUID}, #{params.BuildJobID},
+            #{params.APIURL}, #{params.TemplateID}, #{params.RemoteJobID}, 'building', '', NULL,
+            #{params.Now}, #{params.Now}
+        )
+        ON CONFLICT (template_id) DO UPDATE
+        SET remote_job_id = EXCLUDED.remote_job_id, updated_at = EXCLUDED.updated_at
+        WHERE environment_prebuild_templates.state = 'building'
+        AND EXCLUDED.remote_job_id &lt;&gt; ''
+        AND environment_prebuild_templates.remote_job_id &lt;&gt; EXCLUDED.remote_job_id
+    </insert>
+
+    <insert id="UpsertActive" result="exec">
+        INSERT INTO environment_prebuild_templates (<include refid="insertColumns"/>)
+        VALUES (
+            #{params.OrganizationUUID}, #{params.WorkspaceUUID}, #{params.EnvironmentUUID}, #{params.BuildJobID},
+            #{params.APIURL}, #{params.TemplateID}, #{params.RemoteJobID}, 'active', '', NULL,
+            #{params.Now}, #{params.Now}
+        )
+        ON CONFLICT (template_id) DO UPDATE
+        SET state = 'active',
+            build_job_id = COALESCE(EXCLUDED.build_job_id, environment_prebuild_templates.build_job_id),
+            api_url = COALESCE(NULLIF(environment_prebuild_templates.api_url, ''), EXCLUDED.api_url),
+            remote_job_id = COALESCE(NULLIF(EXCLUDED.remote_job_id, ''), environment_prebuild_templates.remote_job_id),
+            unreferenced_reason = '', unreferenced_at = NULL, next_attempt_at = NULL,
+            updated_at = EXCLUDED.updated_at
+        WHERE environment_prebuild_templates.state IN ('building', 'active')
+    </insert>
+
+    <insert id="UpsertPendingDelete" result="exec">
+        INSERT INTO environment_prebuild_templates (<include refid="insertColumns"/>)
+        VALUES (
+            #{params.OrganizationUUID}, #{params.WorkspaceUUID}, #{params.EnvironmentUUID}, #{params.BuildJobID},
+            #{params.APIURL}, #{params.TemplateID}, #{params.RemoteJobID}, 'pending_delete', #{params.Reason},
+            #{params.Now}, #{params.Now}, #{params.Now}
+        )
+        ON CONFLICT (template_id) DO UPDATE
+        SET state = 'pending_delete',
+            unreferenced_reason = EXCLUDED.unreferenced_reason,
+            unreferenced_at = COALESCE(environment_prebuild_templates.unreferenced_at, EXCLUDED.unreferenced_at),
+            api_url = COALESCE(NULLIF(environment_prebuild_templates.api_url, ''), EXCLUDED.api_url),
+            remote_job_id = COALESCE(NULLIF(EXCLUDED.remote_job_id, ''), environment_prebuild_templates.remote_job_id),
+            next_attempt_at = NULL,
+            updated_at = EXCLUDED.updated_at
+        WHERE environment_prebuild_templates.state IN ('building', 'active')
+    </insert>
+
+    <update id="MarkPendingDeleteForEnvironment" result="rows">
+        UPDATE environment_prebuild_templates t
+        SET state = 'pending_delete', unreferenced_reason = #{params.Reason},
+            unreferenced_at = COALESCE(t.unreferenced_at, #{params.Now}), next_attempt_at = NULL,
+            updated_at = #{params.Now}
+        WHERE t.state IN ('building', 'active') AND t.uuid IN (
+            SELECT c.uuid FROM environment_prebuild_templates c
+            WHERE c.workspace_uuid = #{params.WorkspaceUUID} AND c.environment_uuid = #{params.EnvironmentUUID}
+            <choose>
+                <when test="params.BuildJobID != nil">
+                    AND c.state = 'building' AND c.build_job_id = #{params.BuildJobID}
+                </when>
+                <otherwise>
+                    AND c.state IN ('building', 'active') AND c.template_id &lt;&gt; #{params.ExcludeTemplateID}
+                </otherwise>
+            </choose>
+            ORDER BY c.uuid
+            FOR UPDATE
+        )
+    </update>
+
+    <insert id="AdoptUntracked" result="rows">
+        INSERT INTO environment_prebuild_templates (<include refid="insertColumns"/>)
+        SELECT DISTINCT ON (e.resolved_template)
+            e.organization_uuid, e.workspace_uuid, e.uuid, e.resolved_build_job_id, '', e.resolved_template, '',
+            CASE WHEN e.deleted_at IS NULL AND e.archived_at IS NULL THEN 'active' ELSE 'pending_delete' END,
+            CASE
+                WHEN e.deleted_at IS NOT NULL THEN 'environment_deleted'
+                WHEN e.archived_at IS NOT NULL THEN 'environment_archived'
+                ELSE ''
+            END,
+            CASE
+                WHEN e.deleted_at IS NOT NULL THEN e.deleted_at
+                WHEN e.archived_at IS NOT NULL THEN e.archived_at
+                ELSE NULL
+            END,
+            #{now}, #{now}
+        <include refid="untrackedEnvironments"/>
+        AND NOT EXISTS (SELECT 1 FROM environment_prebuild_templates t WHERE t.template_id = e.resolved_template)
+        ORDER BY e.resolved_template, (e.deleted_at IS NULL AND e.archived_at IS NULL) DESC, e.updated_at DESC, e.uuid DESC
+        ON CONFLICT (template_id) DO NOTHING
+    </insert>
+
+    <update id="ReconcileOrphanedActive" result="rows">
+        UPDATE environment_prebuild_templates t
+        SET state = 'pending_delete', unreferenced_reason = 'unbound_orphaned', unreferenced_at = #{now},
+            next_attempt_at = NULL, updated_at = #{now}
+        WHERE t.state = 'active' AND t.uuid IN (
+            SELECT c.uuid FROM environment_prebuild_templates c
+            WHERE c.state = 'active' AND <include refid="liveReferenceAbsent"/>
+            ORDER BY c.uuid
+            LIMIT #{limit}
+            FOR UPDATE SKIP LOCKED
+        )
+    </update>
+
+    <update id="ReconcileOrphanedBuilding" result="rows">
+        UPDATE environment_prebuild_templates t
+        SET state = 'pending_delete', unreferenced_reason = 'build_orphaned', unreferenced_at = #{now},
+            next_attempt_at = NULL, updated_at = #{now}
+        WHERE t.state = 'building' AND t.uuid IN (
+            SELECT c.uuid FROM environment_prebuild_templates c
+            WHERE c.state = 'building' AND <include refid="buildingOwnerAbsent"/>
+            ORDER BY c.uuid
+            LIMIT #{limit}
+            FOR UPDATE SKIP LOCKED
+        )
+    </update>
+
+    <select id="ListStaleBuilding" resultType="environmentPrebuildTemplateRow">
+        SELECT <include refid="columns"/>
+        FROM environment_prebuild_templates t
+        WHERE t.state = 'building' AND t.created_at &lt;= #{createdBefore} AND t.build_job_id IS NOT NULL
+        AND EXISTS (
+            SELECT 1 FROM environments e
+            WHERE e.workspace_uuid = t.workspace_uuid AND e.uuid = t.environment_uuid
+            AND e.build_job_id = t.build_job_id AND e.resolved_template IS DISTINCT FROM t.template_id
+        )
+        ORDER BY t.created_at, t.uuid
+        LIMIT #{limit}
+    </select>
+
+    <update id="MarkBuildingOrphaned" result="rows">
+        UPDATE environment_prebuild_templates
+        SET state = 'pending_delete', unreferenced_reason = 'build_orphaned', unreferenced_at = #{now},
+            next_attempt_at = NULL, updated_at = #{now}
+        WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{templateUUID} AND state = 'building'
+    </update>
+
+    <select id="ListDue" resultType="environmentPrebuildTemplateRow">
+        SELECT <include refid="columns"/>
+        FROM environment_prebuild_templates t
+        WHERE <include refid="due"/>
+        <choose>
+            <when test="params.DryRun">
+                <if test='params.After != ""'>AND t.uuid &gt; #{params.After}</if>
+                ORDER BY t.uuid
+            </when>
+            <otherwise>
+                AND <include refid="eligibleAPIURL"/>
+                ORDER BY COALESCE(t.next_attempt_at, t.unreferenced_at), t.uuid
+            </otherwise>
+        </choose>
+        LIMIT #{params.Limit}
+    </select>
+
+    <select id="CountBacklog" resultType="environmentPrebuildTemplateBacklogRow">
+        SELECT
+            (SELECT COUNT(DISTINCT e.resolved_template) <include refid="untrackedEnvironments"/>
+                AND NOT EXISTS (SELECT 1 FROM environment_prebuild_templates t WHERE t.template_id = e.resolved_template)) AS untracked_count,
+            (SELECT COUNT(*) FROM environment_prebuild_templates c
+                WHERE c.state = 'active' AND <include refid="liveReferenceAbsent"/>) AS orphaned_active_count,
+            (SELECT COUNT(*) FROM environment_prebuild_templates c
+                WHERE c.state = 'building' AND <include refid="buildingOwnerAbsent"/>) AS orphaned_building_count
+    </select>
+
+    <select id="CountAgedPending" resultType="environmentPrebuildTemplateAgedRow">
+        SELECT COUNT(*) AS aged_count, MIN(t.unreferenced_at) AS oldest_aged_at
+        FROM environment_prebuild_templates t
+        WHERE t.state = 'pending_delete' AND t.unreferenced_at &lt; #{agedBefore}
+        AND t.api_url IN <foreach collection="eligibleAPIURLs" item="apiURL" open="(" separator="," close=")">#{apiURL}</foreach>
+    </select>
+
+    <select id="FindByUUID" result="optional" resultType="environmentPrebuildTemplateRow">
+        SELECT <include refid="columns"/>
+        FROM environment_prebuild_templates t
+        WHERE t.workspace_uuid = #{workspaceUUID} AND t.uuid = #{templateUUID}
+    </select>
+
+    <select id="LockByUUID" result="optional" resultType="environmentPrebuildTemplateRow">
+        SELECT <include refid="columns"/>
+        FROM environment_prebuild_templates t
+        WHERE t.workspace_uuid = #{workspaceUUID} AND t.uuid = #{templateUUID}
+        FOR UPDATE
+    </select>
+
+    <select id="ExistsBlockingSandbox" result="scalar">
+        SELECT EXISTS (
+            SELECT 1 FROM environment_sandboxes s
+            WHERE s.template = #{templateID}
+            AND s.state IN ('creating', 'running', 'stopping')
+            AND ((s.state = 'creating' AND s.created_at &gt; #{creatingAfter})
+                OR EXISTS (
+                    SELECT 1 FROM environment_work w
+                    WHERE w.workspace_uuid = s.workspace_uuid AND w.uuid = s.work_uuid
+                    AND w.deleted_at IS NULL AND w.state &lt;&gt; 'stopped'
+                ))
+        ) AS blocking
+    </select>
+
+    <update id="RestoreActive" result="rows">
+        UPDATE environment_prebuild_templates
+        SET state = 'active', unreferenced_reason = '', unreferenced_at = NULL, next_attempt_at = NULL,
+            updated_at = #{now}
+        WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{templateUUID}
+        AND state IN ('pending_delete', 'deleting')
+    </update>
+
+    <update id="DeferPending" result="rows">
+        UPDATE environment_prebuild_templates
+        SET state = 'pending_delete', next_attempt_at = #{nextAttemptAt}, updated_at = #{now}
+        WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{templateUUID}
+        AND state IN ('pending_delete', 'deleting')
+    </update>
+
+    <update id="MarkFailed" result="rows">
+        UPDATE environment_prebuild_templates
+        SET state = 'failed', next_attempt_at = NULL, last_error = #{lastError}, updated_at = #{now}
+        WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{templateUUID}
+        AND state IN ('pending_delete', 'deleting')
+    </update>
+
+    <update id="ClaimDeleting" result="rows">
+        UPDATE environment_prebuild_templates t
+        SET state = 'deleting', attempt_count = t.attempt_count + 1, next_attempt_at = #{params.LeaseUntil},
+            last_attempt_at = #{params.Now}, api_url = #{params.APIURL}, updated_at = #{params.Now}
+        WHERE t.workspace_uuid = #{params.WorkspaceUUID} AND t.uuid = #{params.TemplateUUID}
+        AND <include refid="eligibleAPIURL"/>
+        AND <include refid="due"/>
+    </update>
+
+    <update id="FinishDeleting" result="rows">
+        UPDATE environment_prebuild_templates
+        SET state = #{params.State}, next_attempt_at = #{params.NextAttemptAt},
+            deleted_at = COALESCE(#{params.DeletedAt}, deleted_at),
+            last_http_status = #{params.HTTPStatus}, last_error = #{params.LastError}, updated_at = #{params.Now}
+        WHERE workspace_uuid = #{params.WorkspaceUUID} AND uuid = #{params.TemplateUUID}
+        AND state = 'deleting' AND attempt_count = #{params.AttemptCount}
+    </update>
+</mapper>

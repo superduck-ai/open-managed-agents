@@ -60,6 +60,10 @@ type environmentPageMapperParams struct {
 
 type EnvironmentMapper interface {
 	LockByUUID(ctx context.Context, workspaceUUID, environmentUUID string) (environmentMapperRow, bool, error)
+	LockByUUIDIncludingDeleted(ctx context.Context, workspaceUUID, environmentUUID string) (environmentMapperRow, bool, error)
+	LockByUUIDOrResolvedTemplate(ctx context.Context, workspaceUUID, environmentUUID, templateID string) ([]environmentMapperRow, error)
+	ClearArchivedTemplateRef(ctx context.Context, workspaceUUID, templateID string) (int64, error)
+	ExistsActiveByResolvedTemplate(ctx context.Context, templateID string) (bool, error)
 	ResolvePrebuild(ctx context.Context, workspaceUUID, environmentUUID string, jobID int64, template string, packages []byte) (int64, error)
 	Insert(ctx context.Context, params environmentWriteParams) (environmentMapperRow, error)
 	FindByExternalID(ctx context.Context, workspaceUUID, externalID string) (environmentMapperRow, error)

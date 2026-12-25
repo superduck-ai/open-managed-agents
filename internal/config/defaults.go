@@ -16,6 +16,13 @@ func defaultConfig() Config {
 				ExposedPorts: []int{3001, 49983},
 				ProbePort:    49983,
 			},
+			TemplateGC: TemplateGCConfig{
+				DryRun:           true,
+				RetentionPeriod:  time.Hour,
+				RetryBaseBackoff: 2 * time.Minute,
+				RetryMaxBackoff:  time.Hour,
+				BatchSize:        20,
+			},
 		},
 		NATS: NATSConfig{
 			WebhookStream:         WebhookStreamConfig{MaxBytes: 256 << 20, MaxAge: 24 * time.Hour, Replicas: 3},

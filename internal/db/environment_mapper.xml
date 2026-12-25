@@ -175,6 +175,34 @@
         SET resolved_template = #{template}, resolved_build_job_id = #{jobID},
             resolved_packages = CAST(#{packages} AS jsonb), updated_at = NOW()
         WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{environmentUUID}
-        AND build_job_id = #{jobID} AND deleted_at IS NULL
+        AND build_job_id = #{jobID} AND deleted_at IS NULL AND archived_at IS NULL
     </update>
+    <select id="LockByUUIDIncludingDeleted" result="optional" resultType="environmentMapperRow">
+        SELECT <include refid="columns"/>
+        FROM environments
+        WHERE workspace_uuid = #{workspaceUUID} AND uuid = #{environmentUUID}
+        FOR UPDATE
+    </select>
+    <select id="LockByUUIDOrResolvedTemplate" resultType="environmentMapperRow">
+        SELECT <include refid="columns"/>
+        FROM environments
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND (uuid = #{environmentUUID} OR (resolved_template = #{templateID} AND resolved_template &lt;&gt; ''))
+        ORDER BY uuid
+        FOR UPDATE
+    </select>
+    <update id="ClearArchivedTemplateRef" result="rows">
+        UPDATE environments
+        SET resolved_template = '', resolved_build_job_id = NULL, resolved_packages = NULL, build_job_id = NULL
+        WHERE workspace_uuid = #{workspaceUUID}
+        AND resolved_template = #{templateID} AND resolved_template &lt;&gt; ''
+        AND archived_at IS NOT NULL AND deleted_at IS NULL
+    </update>
+    <select id="ExistsActiveByResolvedTemplate" result="scalar">
+        SELECT EXISTS (
+            SELECT 1 FROM environments
+            WHERE resolved_template = #{templateID} AND resolved_template &lt;&gt; ''
+            AND deleted_at IS NULL AND archived_at IS NULL
+        ) AS referenced
+    </select>
 </mapper>

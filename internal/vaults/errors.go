@@ -103,6 +103,30 @@ func injectionRejected(cause error) error {
 	return fmt.Errorf("%w: %w", ErrInjectionRejected, cause)
 }
 
+type EnvOAuthAuthorizationRequiredError struct {
+	ProviderKey       string
+	SecretName        string
+	VaultID           string
+	CredentialID      string
+	CredentialVersion int64
+	Reason            string
+	Cause             error
+}
+
+func (e *EnvOAuthAuthorizationRequiredError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("%s: %s", ErrSubstitutionRejected, e.Cause)
+	}
+	return ErrSubstitutionRejected.Error()
+}
+
+func (e *EnvOAuthAuthorizationRequiredError) Unwrap() []error {
+	if e.Cause != nil {
+		return []error{ErrSubstitutionRejected, ErrEnvOAuthReauthorizationRequired, e.Cause}
+	}
+	return []error{ErrSubstitutionRejected, ErrEnvOAuthReauthorizationRequired}
+}
+
 func substitutionRejected(cause error) error {
 	if cause == nil {
 		return ErrSubstitutionRejected

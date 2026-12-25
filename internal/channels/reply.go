@@ -143,6 +143,7 @@ func (r *replyRunner) receiveSubscription(ctx context.Context, sub SessionEventS
 			}
 		}
 		if value.ID == r.task.inputEventID {
+			r.reply.startedAt = event.ProcessedAt
 			started = true
 			continue
 		}
@@ -199,6 +200,7 @@ func (r *replyRunner) consumeEvent(ctx context.Context, event omaEvent) (bool, e
 		if own && (len(event.ProcessedAt) == 0 || string(event.ProcessedAt) == "null") {
 			return false, nil
 		}
+		r.reply.endedAt = event.processedTime()
 		r.task.terminal = true
 		if err := r.settleOAuthCards(ctx, event); err != nil {
 			return false, err
@@ -228,6 +230,7 @@ func (r *replyRunner) consumeEvent(ctx context.Context, event omaEvent) (bool, e
 	}
 	r.seen[event.ID] = struct{}{}
 	if terminalEvent(event) {
+		r.reply.endedAt = event.processedTime()
 		r.task.terminal = true
 	}
 	if err := r.write(ctx, event); err != nil {
@@ -307,6 +310,7 @@ func (r *replyRunner) consumeHistory(ctx context.Context, events []omaEvent) (bo
 	for _, event := range events {
 		if !started {
 			if event.ID == r.task.inputEventID && string(event.ProcessedAt) != "null" {
+				r.reply.startedAt = event.processedTime()
 				started = true
 			}
 			continue
@@ -317,4 +321,12 @@ func (r *replyRunner) consumeHistory(ctx context.Context, events []omaEvent) (bo
 		}
 	}
 	return false, nil
+}
+
+func (event omaEvent) processedTime() time.Time {
+	var at time.Time
+	if err := json.Unmarshal(event.ProcessedAt, &at); err != nil {
+		return time.Time{}
+	}
+	return at
 }

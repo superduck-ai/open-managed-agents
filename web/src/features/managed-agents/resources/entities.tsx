@@ -197,7 +197,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   const [deploymentAgentOptions, setDeploymentAgentOptions] = useState<EntityOption[]>([]);
   const [createdFilter, setCreatedFilter] = useState<AgentDetailCreatedFilter>('all_time');
   const [deploymentAgentFilter, setDeploymentAgentFilter] = useState('');
-  const [deploymentStatusFilter, setDeploymentStatusFilter] = useState<DeploymentStatusFilter>('all');
+  const [deploymentStatusFilter, setDeploymentStatusFilter] = useState<DeploymentStatusFilter>('active');
   const [genericStatusFilter, setGenericStatusFilter] = useState<AgentStatusFilter>(
     defaultGenericStatusFilter(config.section),
   );
@@ -357,7 +357,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
   const deploymentStatusValueLabel = managedFilterValueLabel(
     deploymentStatusFilterOptions,
     deploymentStatusFilter,
-    msg('common.all', 'All'),
+    msg('common.active', 'Active'),
   );
   const genericStatusValueLabel = managedFilterValueLabel(
     genericStatusFilterOptions,
@@ -385,7 +385,7 @@ export function ManagedEntitiesPage({ config }: { config: ResourceConfig & { sec
     setPreviewSession(null);
     setDeploymentAgentOptions([]);
     setDeploymentAgentFilter('');
-    setDeploymentStatusFilter('all');
+    setDeploymentStatusFilter('active');
     setGenericStatusFilter(defaultGenericStatusFilter(config.section));
     setOpenFilterMenu(null);
     setSessionAgentFilter('');

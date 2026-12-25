@@ -5,9 +5,77 @@ import (
 	"encoding/json/v2"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/sessions"
 )
+
+func TestConversationCardDurationUnits(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		elapsed time.Duration
+		want    string
+	}{
+		{999 * time.Millisecond, "0s"},
+		{59*time.Second + 999*time.Millisecond, "59s"},
+		{time.Minute, "1m"},
+		{68 * time.Second, "1m 8s"},
+		{time.Hour - time.Millisecond, "59m 59s"},
+		{time.Hour, "1h"},
+		{time.Hour + 5*time.Second, "1h 5s"},
+		{time.Hour + time.Minute, "1h 1m"},
+		{3665 * time.Second, "1h 1m 5s"},
+	} {
+		reply := channelReply{startedAt: start, endedAt: start.Add(tc.elapsed), status: "已完成", ended: true}
+		if got := reply.view().Title; got != "已完成 · "+tc.want {
+			t.Errorf("耗时 %s 的卡片标题为 %q，期望已完成 · %s", tc.elapsed, got, tc.want)
+		}
+	}
+}
+
+func TestConversationCardTerminalDuration(t *testing.T) {
+	worker, _ := testWorker(t, &fakeRuntimeStore{}, "http://unused")
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	task := &channelReplyTask{inputEventID: "input", sessionID: "session"}
+	runner := newReplyRunner(worker, task, &channelMessage{})
+	updates := make(chan capturedTestUpdate, 1)
+	runner.stream = capturedTestReply{updates}
+	sub := &testEventSubscription{failure: context.Canceled, events: []sessions.StreamEvent{
+		{ExternalID: "input", EventType: "user.message", Payload: []byte(`{}`), ProcessedAt: start},
+		{ExternalID: "end", EventType: "session.status_idle", Payload: []byte(`{"stop_reason":{"type":"end_turn"}}`), ProcessedAt: start.Add(12900 * time.Millisecond)},
+	}}
+	done, _, _, err := runner.receiveSubscription(t.Context(), sub, "input", true)
+	if err != nil || !done || runner.reply.status != "已完成" {
+		t.Fatalf("订阅未正常结束: %v %v", done, err)
+	}
+	if len(updates) != 1 {
+		t.Fatal("未收到终态卡片")
+	}
+	if got := (<-updates).card; !strings.Contains(got, "已完成 · 12s") {
+		t.Fatalf("卡片未使用事件时间差: %s", got)
+	}
+}
+
+func TestConversationCardHistoryDuration(t *testing.T) {
+	worker, _ := testWorker(t, &fakeRuntimeStore{}, "http://unused")
+	for _, tc := range []struct{ end, title string }{
+		{`"2026-01-01T00:00:12Z"`, "已停止 · 12s"},
+		{`"2026-01-01T00:01:08.205881Z"`, "已停止 · 1m 8s"},
+		{`null`, ""},
+		{`"2025-12-31T23:59:59Z"`, ""},
+	} {
+		runner := newReplyRunner(worker, &channelReplyTask{inputEventID: "input"}, &channelMessage{})
+		runner.stream = capturedTestReply{make(chan capturedTestUpdate, 1)}
+		done, err := runner.consumeHistory(t.Context(), []omaEvent{
+			{ID: "input", Type: "user.message", ProcessedAt: []byte(`"2026-01-01T00:00:00Z"`)},
+			{ID: "end", Type: "session.status_idle", StopReason: []byte(`{"type":"interrupted"}`), ProcessedAt: []byte(tc.end)},
+		})
+		if err != nil || !done || runner.reply.view().Title != tc.title || runner.reply.status != "已停止" {
+			t.Fatalf("历史回放终态错误: %q %v", runner.reply.view().Title, err)
+		}
+	}
+}
 
 func TestConversationCardKeepsMigratedStructure(t *testing.T) {
 	reply := channelReply{thinking: true}

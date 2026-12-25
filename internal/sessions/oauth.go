@@ -68,6 +68,10 @@ func (h *Handler) ResolveOAuthResult(ctx context.Context, sessionID, requestID s
 	return h.db.CompleteSessionInputRequestHandoff(ctx, session, *idempotency)
 }
 
+func (h *Handler) WithOAuthTurn(queue func(context.Context, db.CodeSession, codesessions.OAuthRequest) error) {
+	h.queueOAuthTurn = queue
+}
+
 func (h *Handler) WaitForOAuthCredential(ctx context.Context, code db.CodeSession, input codesessions.OAuthRequest, prepare func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
 	if input.Kind != "env_oauth" && input.ResumeEventID == "" {
 		return nil, errors.New("CLI 入口只支持 ENV OAuth")
@@ -78,6 +82,15 @@ func (h *Handler) WaitForOAuthCredential(ctx context.Context, code db.CodeSessio
 		} else if err != nil || result != nil {
 			return result, err
 		}
+	}
+	if input.NextTurn {
+		if h.queueOAuthTurn == nil || input.Kind != "env_oauth" {
+			return nil, oauthAuthorizationIncomplete()
+		}
+		if err := h.queueOAuthTurn(ctx, code, input); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`{"authorization_pending":true}`), nil
 	}
 	return h.waitForOAuthResult(ctx, code, input, prepare)
 }
@@ -199,4 +212,24 @@ func (h *Handler) oauthEnvironmentResult(ctx context.Context, code db.CodeSessio
 		}{true, authorizationCompleted, input.SecretName, placeholder})
 	}
 	return nil, nil
+}
+
+func parseChannelOAuthTurnGuard(raw string, inputs []json.RawMessage) (*db.ChannelOAuthTurnGuard, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) > 4096 || len(inputs) != 1 {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	var guard db.ChannelOAuthTurnGuard
+	if err := json.Unmarshal([]byte(raw), &guard); err != nil {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(inputs[0], &event) != nil || event.Type != "user.message" {
+		return nil, errors.New("invalid channel OAuth turn")
+	}
+	return &guard, nil
 }

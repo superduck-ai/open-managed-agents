@@ -284,7 +284,7 @@ go test ./internal/environments -run TestRegistryProvisioningInstallsFromLocalRe
 
 CubeSandbox HTTP 测试验证模板请求与状态映射，`BuildHTTP` 测试验证服务商状态码被区分为明确拒绝或结果不可知。真实部署还需验证镜像推送、拉取、模板转换及 Session 回连；镜像与模板构建本身无需 Sandbox 回连 OMA，启动 Session 后的注册、心跳、消息与模型代理需要此连通性。
 
-环境变量通过 E2B 创建参数 `envVars` 传入，提供方必须让后续命令进程继承这些变量。验收应在实际 Sandbox command API 和 MCP Bash 中读取非敏感测试变量，并核对平台同名值优先；配置读回、容器配置或直接 `docker exec` 不能替代这条运行链路。本地兼容网关和测试镜像也必须满足该合同；不满足时记录为该运行组合的能力缺口，不据此保证真实云部署已经通过。`init_script` 与 `resources` 的成功路径需要真实镜像构建及模板服务，未配置时的 API 拒绝只验证失败语义。
+环境变量通过 E2B 创建参数 `envVars` 传入，提供方必须让后续命令进程继承这些变量。Brain 模式还将同一份解析后的变量传给 Environment Manager 的 `startup_context.environment_variables`，确保 Bash 工具能读取环境配置。发生重名时，管理器保留变量优先，其次是 Vault 占位符、平台注入变量和用户配置。验收应在实际 Sandbox command API 和 MCP Bash 中读取非敏感测试变量，并核对平台同名值优先；配置读回、容器配置或直接 `docker exec` 不能替代这条运行链路。本地兼容网关和测试镜像也必须满足该合同；不满足时记录为该运行组合的能力缺口，不据此保证真实云部署已经通过。`init_script` 与 `resources` 的成功路径需要真实镜像构建及模板服务，未配置时的 API 拒绝只验证失败语义。
 
 ### 环境列表筛选与归档详情
 

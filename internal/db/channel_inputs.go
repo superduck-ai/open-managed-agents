@@ -55,8 +55,32 @@ type ChannelInputAdvance struct {
 	InputEventID      string
 }
 
+func (d *DB) ChannelOAuthOrigin(ctx context.Context, scope ChannelInputScope, scopeKey, sessionID string) (ChannelInput, error) {
+	row, found, err := NewChannelInputMapper(d.mapperDB).OAuthOrigin(ctx, scope, scopeKey, sessionID)
+	if err == nil && !found {
+		return row, ErrNotFound
+	}
+	return row, err
+}
+
+func (d *DB) EnqueueChannelOAuthTurn(ctx context.Context, scope ChannelInputScope, input ChannelInput) error {
+	_, fresh, err := d.ReceiveChannelInput(ctx, scope, input)
+	if err != nil || fresh {
+		return err
+	}
+	queued, err := NewChannelInputMapper(d.mapperDB).HasOAuthTurn(ctx, scope, input.ScopeKey, input.MessageID)
+	if err == nil && !queued {
+		return ErrInvalidState
+	}
+	return err
+}
+
+func (scope ChannelInputScope) lockKey(scopeKey string) string {
+	return "channel-input/" + scope.OrganizationUUID + "/" + scope.WorkspaceUUID + "/" + scope.ChannelUUID + "/" + scopeKey
+}
+
 func (d *DB) ReceiveChannelInput(ctx context.Context, scope ChannelInputScope, input ChannelInput) (ChannelInput, bool, error) {
-	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input)
+	return NewChannelInputMapper(d.mapperDB).Insert(ctx, scope, input, scope.lockKey(input.ScopeKey))
 }
 
 type ChannelActorUnionID struct {

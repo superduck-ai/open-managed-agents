@@ -5,7 +5,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func TestChannelInputRecoversAcceptedEventWithoutResubmission(t *testing.T) {
@@ -156,4 +159,29 @@ func metadataJSON(t *testing.T, value channelInputMetadata) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+func TestChannelOAuthTurnSendsGuardAndStopsOnStale(t *testing.T) {
+	guard := &db.ChannelOAuthTurnGuard{ChannelExternalID: "channel", ChannelUUID: "uuid", ChannelType: "feishu", AccountID: "account", ScopeKey: "chat:chat", Provider: "builtin:feishu", OriginID: "origin", OriginMessageID: "message", SessionID: "session"}
+	expected := channelInputMetadata{ChannelID: "channel", Type: "feishu", AccountID: "account", MessageID: "oauth:source", ChatID: "chat", ActorID: "actor", oauthTurn: guard}
+	gets := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			gets++
+			_, _ = w.Write([]byte(`{"data":[]}`))
+			return
+		}
+		var sent db.ChannelOAuthTurnGuard
+		if err := json.UnmarshalRead(strings.NewReader(r.Header.Get(db.ChannelOAuthTurnHeader)), &sent); err != nil || sent != *guard {
+			t.Errorf("OAuth 续办守卫头错误: %+v %v", sent, err)
+		}
+		w.WriteHeader(http.StatusPreconditionFailed)
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"stale"}}`))
+	}))
+	defer server.Close()
+	ids, err := newOMAClient(server.URL).sendContent(t.Context(), "key", "session", []map[string]any{{"type": "text", "text": "继续"}}, &expected)
+	if !errors.Is(err, errChannelOAuthTurnStale) || len(ids) != 0 || gets != 0 {
+		t.Fatalf("来源失效必须停止提交且不扫描历史: ids=%v err=%v gets=%d", ids, err, gets)
+	}
 }

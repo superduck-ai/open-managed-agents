@@ -779,15 +779,15 @@ func (d *DB) AppendSessionEvents(
 	events []SessionEvent,
 	outcomeEvaluations json.RawMessage,
 ) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionExternalID, events, outcomeEvaluations, nil, nil, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionExternalID, events, outcomeEvaluations, nil, nil, nil, nil)
 }
 
 func (d *DB) AppendSessionInputRequest(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, outcomeEvaluations json.RawMessage, request SessionInputRequest) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomeEvaluations, nil, &request, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomeEvaluations, nil, &request, nil, nil)
 }
 
-func (d *DB) AppendSessionUserEvents(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, outcomes json.RawMessage, request *SessionInputRequest, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomes, nil, request, enqueueTitle)
+func (d *DB) AppendSessionUserEvents(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, outcomes json.RawMessage, request *SessionInputRequest, oauthTurn *ChannelOAuthTurnGuard, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, outcomes, nil, request, oauthTurn, enqueueTitle)
 }
 
 type SessionBudgetTransition struct {
@@ -796,10 +796,10 @@ type SessionBudgetTransition struct {
 }
 
 func (d *DB) AppendSessionBudgetReachedEvents(ctx context.Context, workspaceUUID, sessionID string, events []SessionEvent, transition SessionBudgetTransition) (SessionEventChanges, error) {
-	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, nil, &transition, nil, nil)
+	return d.appendSessionEvents(ctx, workspaceUUID, sessionID, events, nil, &transition, nil, nil, nil)
 }
 
-func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, outcomeEvaluations json.RawMessage, transition *SessionBudgetTransition, request *SessionInputRequest, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
+func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExternalID string, events []SessionEvent, outcomeEvaluations json.RawMessage, transition *SessionBudgetTransition, request *SessionInputRequest, oauthTurn *ChannelOAuthTurnGuard, enqueueTitle SessionTitleEnqueuer) (SessionEventChanges, error) {
 	var changes SessionEventChanges
 	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
 		sessionMapper := NewSessionMapper(executor)
@@ -816,6 +816,11 @@ func (d *DB) appendSessionEvents(ctx context.Context, workspaceUUID, sessionExte
 		}
 		if session.ArchivedAt != nil {
 			return ErrInvalidState
+		}
+		if oauthTurn != nil {
+			if txErr := validateChannelOAuthTurnTx(ctx, executor, session, *oauthTurn); txErr != nil {
+				return txErr
+			}
 		}
 		if transition != nil {
 			if len(session.Budget) == 0 || session.BudgetReachedAt != nil || !bytes.Equal(session.Budget, transition.Budget) {

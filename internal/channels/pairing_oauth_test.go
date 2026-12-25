@@ -23,6 +23,16 @@ func (f *fakeRuntimeStore) ListVaultCredentialsPage(_ context.Context, params db
 	return matches, false, nil
 }
 
+func (f *fakeRuntimeStore) ListActiveVaultCredentialsForVaultIDs(_ context.Context, workspaceUUID string, vaultIDs []string) ([]db.VaultCredential, error) {
+	var matches []db.VaultCredential
+	for _, cred := range f.credentials {
+		if cred.WorkspaceUUID == workspaceUUID && slices.Contains(vaultIDs, cred.VaultExternalID) && cred.ArchivedAt == nil {
+			matches = append(matches, cred)
+		}
+	}
+	return matches, nil
+}
+
 type activePairingIngress struct{ autoPairingIngress }
 
 func (activePairingIngress) PrepareSelfPairing(context.Context, identities.Ingress) (db.ScopePairingRecord, error) {
@@ -77,7 +87,7 @@ func TestPairingOAuthChecksCredential(t *testing.T) {
 			w.adapter = adapter
 			var checked []int64
 			s := &Service{supervisor: w.supervisor}
-			providers := pairingTestProvider{provider: vaults.EnvOAuthProviderSnapshot{Enabled: true, Configured: true, Name: "Example", DefaultSecretName: "TOKEN", NetworkingType: "unrestricted"}}
+			providers := pairingTestProvider{provider: vaults.EnvOAuthProviderSnapshot{ProviderKey: "custom:example", Enabled: true, Configured: true, Name: "Example", DefaultSecretName: "TOKEN", NetworkingType: "unrestricted"}}
 			s.WithOAuthProviders(providers, func(_ context.Context, cred db.VaultCredential) error {
 				checked = append(checked, cred.SecretVersion)
 				if cred.SecretVersion == 0 {
@@ -100,7 +110,7 @@ func TestPairingOAuthChecksCredential(t *testing.T) {
 			}
 			wantChecks := []int64{0}
 			if tc.updatedDuringDelivery {
-				wantChecks = append(wantChecks, 1)
+				wantChecks = append(wantChecks, 1, 1)
 			}
 			if !slices.Equal(checked, wantChecks) {
 				t.Fatalf("检查的凭据版本 %v，期望 %v", checked, wantChecks)

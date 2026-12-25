@@ -73,12 +73,15 @@ func (w *channelWorker) claimAndDispatchInput(ctx context.Context, inputUUID str
 	}
 	msg.Input = &row
 	if row.State == "buffering" {
+		if msg.OAuthTurn != nil {
+			return w.supervisor.oauthTurns.processOAuthTurn(ctx, w, &msg)
+		}
 		if msg.PairingCard != "" {
 			if err := w.adapter.ResumeReply(msg.PairingCard).Update(ctx, contracts.Reply{Status: "已连接", Blocks: []contracts.ReplyBlock{{Text: "已连接"}}, Ended: true}); err != nil {
 				w.supervisor.logger.WarnContext(ctx, "更新配对授权卡失败", "input_uuid", row.UUID, "error", err)
 			}
 		}
-		if msg.ChatID != "" && msg.PairingID == "" && (msg.ChatType == "p2p" || msg.ChatType == "group") && parseChannelMounts(w.record.Mounts).PairingProvider != "" {
+		if msg.ChatID != "" && (msg.ChatType == "p2p" || msg.ChatType == "group") && parseChannelMounts(w.record.Mounts).PairingProvider != "" {
 			held, err := w.supervisor.pairingPrompt(ctx, w, &msg)
 			if err != nil || held {
 				return err

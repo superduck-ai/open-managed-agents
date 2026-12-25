@@ -802,3 +802,125 @@ test('已绑定渠道在第一步直接保存并保留原应用凭据', async ()
   expect(posts[0].body).toMatchObject({ name: saved.name, environment_id: 'env-test' });
   expect(posts[0].body.app_secret).toBeUndefined();
 });
+
+function providerClient() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(
+    ['env-oauth-providers', undefined, 'workspace-test'],
+    ['Catalog', 'Docs', 'Files'].map((name) => ({
+      id: 'custom:' + name.toLowerCase(),
+      name,
+      enabled: true,
+      configured: true,
+      default_secret_name: name === 'Files' ? 'FILES_TOKEN' : 'EXAMPLE_TOKEN',
+    })),
+  );
+  return client;
+}
+
+test('切回开放模式清除个人客户端', async () => {
+  resetTestDom('/');
+  globalThis.fetch = (async (input) => Response.json(targets(String(input)))) as typeof fetch;
+  mount(null, { ...initialValue, app_id: 'cli_test', app_secret: 'example' }, providerClient());
+  fireEvent.click(screen.getByRole('radio', { name: '手动输入' }));
+  fireEvent.click(screen.getByRole('button', { name: '下一步' }));
+  async function choose(label: string, option: string) {
+    fireEvent.click(screen.getByText(label, { selector: '[data-slot=select-value]' }));
+    fireEvent.click(await screen.findByRole('option', { name: option }));
+  }
+  await choose('开放模式', '配对模式');
+  expect(screen.getByText('个人授权')).toBeTruthy();
+  expect(screen.queryByText('移除客户端不会撤销已有凭据。')).toBeNull();
+  await choose('添加 OAuth 客户端', 'Docs');
+  expect(screen.getByText('移除客户端不会撤销已有凭据。')).toBeTruthy();
+  await choose('配对模式', '开放模式');
+  await choose('开放模式', '配对模式');
+  expect(screen.queryByText('Docs')).toBeNull();
+});
+
+test('回显旧客户端，限制同名变量首次授权并提交按需客户端', async () => {
+  resetTestDom('/');
+  const { buildInitialWizardValue } = await import('./ChannelWizardPage');
+  const saved: Channel = {
+    ...channel,
+    mode: 'pairing',
+    binding_status: 'bound',
+    app_id: 'cli_test',
+    pairing_oauth_provider: 'custom:catalog',
+  };
+  let body: Record<string, unknown> = {};
+  globalThis.fetch = (async (input, init) => {
+    if (init?.method === 'POST') {
+      body = JSON.parse(String(init.body));
+      return Response.json({ ...saved, ...body });
+    }
+    return Response.json(targets(String(input)));
+  }) as typeof fetch;
+  const navigated = mount(saved, buildInitialWizardValue(saved, 'agent-test', 'env-test'), providerClient());
+  fireEvent.click(screen.getByRole('button', { name: '下一步' }));
+  expect(screen.getByRole('combobox', { name: 'Catalog 授权时机' }).textContent).toContain('首次对话时授权');
+  fireEvent.click(screen.getByText('添加 OAuth 客户端'));
+  expect(screen.queryByRole('option', { name: 'Catalog' })).toBeNull();
+  fireEvent.click(await screen.findByRole('option', { name: 'Docs' }));
+  expect(screen.getByRole('alert').textContent).toContain('相同环境变量');
+  fireEvent.click(screen.getByRole('combobox', { name: 'Docs 授权时机' }));
+  const first = await screen.findByRole('option', { name: '首次对话时授权' });
+  expect(first.getAttribute('aria-disabled')).toBe('true');
+  fireEvent.click(screen.getByRole('option', { name: '按需授权' }));
+  fireEvent.click(screen.getByRole('button', { name: '移除 Catalog' }));
+  fireEvent.click(screen.getByRole('combobox', { name: 'Docs 授权时机' }));
+  fireEvent.click(await screen.findByRole('option', { name: '首次对话时授权' }));
+  fireEvent.click(screen.getByRole('combobox', { name: 'Docs 授权时机' }));
+  fireEvent.click(await screen.findByRole('option', { name: '按需授权' }));
+  fireEvent.click(screen.getByText('添加 OAuth 客户端'));
+  fireEvent.click(await screen.findByRole('option', { name: 'Files' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  await waitFor(() => expect(navigated).toHaveBeenCalled());
+  expect(body.personal_oauth_providers).toEqual([
+    { provider: 'custom:docs', trigger: 'on_demand' },
+    { provider: 'custom:files', trigger: 'on_demand' },
+  ]);
+  expect(body.identity_resolution).toEqual({ mode: 'pairing' });
+  expect(body.pairing_oauth_provider).toBeUndefined();
+});
+
+test('多个首次授权按列表顺序保存、回显和调整，按需项不参与排序', async () => {
+  resetTestDom('/');
+  const { buildInitialWizardValue } = await import('./ChannelWizardPage');
+  const saved: Channel = {
+    ...channel,
+    mode: 'pairing',
+    binding_status: 'bound',
+    app_id: 'cli_test',
+    personal_oauth_providers: [
+      { provider: 'custom:catalog', trigger: 'pairing' },
+      { provider: 'custom:docs', trigger: 'on_demand' },
+      { provider: 'custom:files', trigger: 'on_demand' },
+    ],
+  };
+  let body: Record<string, unknown> = {};
+  globalThis.fetch = (async (input, init) => {
+    if (init?.method === 'POST') {
+      body = JSON.parse(String(init.body));
+      return Response.json({ ...saved, ...body });
+    }
+    return Response.json(targets(String(input)));
+  }) as typeof fetch;
+  const navigated = mount(saved, buildInitialWizardValue(saved, 'agent-test', 'env-test'), providerClient());
+  fireEvent.click(screen.getByRole('button', { name: '下一步' }));
+  fireEvent.click(screen.getByRole('combobox', { name: 'Files 授权时机' }));
+  fireEvent.click(await screen.findByRole('option', { name: '首次对话时授权' }));
+  expect(screen.getByText(/首次授权按列表顺序进行/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '提前授权 Files' }));
+  fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  await waitFor(() => expect(navigated).toHaveBeenCalled());
+  expect(body.personal_oauth_providers).toEqual([
+    { provider: 'custom:files', trigger: 'pairing' },
+    { provider: 'custom:docs', trigger: 'on_demand' },
+    { provider: 'custom:catalog', trigger: 'pairing' },
+  ]);
+  expect(body.pairing_oauth_provider).toBeUndefined();
+  expect(buildInitialWizardValue({ ...saved, ...body }, 'agent-test', 'env-test').personal_oauth_providers).toEqual(
+    body.personal_oauth_providers,
+  );
+});

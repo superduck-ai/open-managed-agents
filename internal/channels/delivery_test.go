@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
@@ -213,5 +214,52 @@ func TestRecoveryStartsAtLeaseExpiryWithoutReconcileDelay(t *testing.T) {
 			t.Fatal("租约已到期仍等待30秒全局扫描")
 		case <-ticker.C:
 		}
+	}
+}
+
+func TestDirectTopicOAuthReplyPreservesOriginTarget(t *testing.T) {
+	store := &fakeRuntimeStore{}
+	worker, _ := testWorker(t, store, "http://unused")
+	worker.adapter = &independentAdapter{}
+	msg := &channelMessage{MessageID: "oauth:source", ChatID: "oc_1", ChatType: "p2p", UserID: "actor", OAuthTurn: &contracts.OAuthTurn{ReplyTo: "om_origin"}}
+	task := &channelReplyTask{scopeKey: "thread:oc_1:root", sessionID: "sesn_1"}
+	if _, err := worker.openReply(t.Context(), task, msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.ThreadReplyTo != "om_origin" || replyDeliveryTarget(task, msg) != "om_origin" {
+		t.Fatalf("话题回复目标被合成消息覆盖: %q %q", msg.ThreadReplyTo, replyDeliveryTarget(task, msg))
+	}
+}
+
+func TestReplyDeliveryTargetUsesRestoredAndOAuthTargets(t *testing.T) {
+	task := &channelReplyTask{scopeKey: "thread:oc_1:root"}
+	if got := replyDeliveryTarget(task, &channelMessage{MessageID: "oauth:source", ChatType: "p2p", ThreadReplyTo: "om_origin"}); got != "om_origin" {
+		t.Fatalf("恢复交付未沿用原目标: %q", got)
+	}
+	if got := replyDeliveryTarget(&channelReplyTask{scopeKey: "chat:room:actor:alice"}, &channelMessage{MessageID: "oauth:source", ChatType: "group", OAuthTurn: &contracts.OAuthTurn{ReplyTo: "om_origin"}}); got != "om_origin" {
+		t.Fatalf("群聊 OAuth 续办未保存原消息目标: %q", got)
+	}
+}
+
+func TestRestoredOAuthReplyRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, chatType, scope string
+		threaded              bool
+		want                  string
+	}{
+		{"普通私聊", "p2p", "chat:room", true, ""},
+		{"普通群聊", "group", "chat:room:actor:alice", false, ""},
+		{"群聊话题", "group", "chat:room:actor:alice", true, "om_origin"},
+		{"私聊话题", "p2p", "thread:room:root", false, "om_origin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, _ := testWorker(t, &fakeRuntimeStore{}, "")
+			w.record.ReplyInThread = tc.threaded
+			row := db.ChannelReplyDelivery{ChatType: tc.chatType, ScopeKey: tc.scope, MessageID: "oauth:source", ReplyTo: "om_origin"}
+			msg := w.restoredReplyMessage(row)
+			if msg.ThreadReplyTo != tc.want || msg.MessageID != row.MessageID {
+				t.Fatalf("恢复后的消息和话题目标错误: %q %q", msg.MessageID, msg.ThreadReplyTo)
+			}
+		})
 	}
 }

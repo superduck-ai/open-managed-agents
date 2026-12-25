@@ -19,6 +19,15 @@ type channelPreparedInput struct {
 }
 
 func (w *channelWorker) inputSession(ctx context.Context, msg *channelMessage, scopeKey string) (string, error) {
+	if msg.OAuthTurn != nil && msg.Input.State != "accepted" {
+		if err := w.supervisor.oauthTurns.checkOAuthTurn(ctx, w.record, msg); err != nil {
+			if errors.Is(err, db.ErrNotFound) || errors.Is(err, db.ErrInvalidState) {
+				return "", errChannelExecutionHeld
+			}
+			return "", errors.Join(errChannelSessionUnconfirmed, err)
+		}
+		return msg.OAuthTurn.SessionID, nil
+	}
 	if msg.Input == nil || msg.Input.SessionExternalID == "" {
 		return w.sessionFor(ctx, msg, scopeKey)
 	}

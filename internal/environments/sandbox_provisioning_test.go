@@ -12,7 +12,9 @@ import (
 func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	cfg := config.Config{CodeSession: config.CodeSessionConfig{SandboxAPIBaseURL: "http://sandbox.example"}}
 	cfg.EnvironmentRunner.AgentMode = "brain"
-	launch, err := brainSandboxManagerCommand("cse_test", "/workspace/project", cfg, nil, "ingress-test", nil)
+	launch, err := brainSandboxManagerCommand("cse_test", "/workspace/project", cfg, map[string]string{
+		"APP_ID": "app", "TOKEN": "configured", "CLAUDE_CODE_REMOTE": "false",
+	}, map[string]string{"TOKEN": "oma_ph_test"}, "ingress-test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +41,10 @@ func TestBrainSandboxManagerStartsEmbeddedMCP(t *testing.T) {
 	if err := json.Unmarshal(launch.Payload, &payload); err != nil {
 		t.Fatal(err)
 	}
+	variables := payload.StartupContext.EnvironmentVariables
+	if variables["APP_ID"] != "app" || variables["TOKEN"] != "oma_ph_test" {
+		t.Fatal("Brain sandbox lost environment settings or Vault precedence")
+	}
 	if !payload.StartupContext.UseCodeSessions || payload.StartupContext.SessionID != "cse_test" || payload.StartupContext.EnvironmentVariables["CCR_UPSTREAM_PROXY_ENABLED"] != "1" || payload.StartupContext.EnvironmentVariables["CLAUDE_CODE_REMOTE"] != "true" || len(payload.Auth) != 1 || payload.Auth[0].Token != "ingress-test" {
 		t.Fatal("relay startup configuration missing")
 	}
@@ -53,7 +59,7 @@ func TestBrainSandboxManagerReceivesRepositorySources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launch, err := brainSandboxManagerCommand("cse_owned", resolved.workDir, config.Config{}, nil, "ingress-test", resolved.sources)
+	launch, err := brainSandboxManagerCommand("cse_owned", resolved.workDir, config.Config{}, nil, nil, "ingress-test", resolved.sources)
 	if err != nil {
 		t.Fatal(err)
 	}

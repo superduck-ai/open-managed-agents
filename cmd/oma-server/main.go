@@ -263,6 +263,9 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	defer stopReporter()
 
+	environmentTerminals := environments.NewTerminals(environmentRunner, sandboxProvider, cfg, logger.With("component", "environment_terminal"))
+	defer environmentTerminals.Shutdown()
+
 	apiServer := api.NewServer(api.ServerDeps{
 		ToolCallNotifications:  natsConnection,
 		ToolCallContext:        ctx,
@@ -274,6 +277,7 @@ func run(bootstrap *slog.Logger) (err error) {
 		SessionPortRouter:      sessionPorts.Router,
 		InvitationJobs:         jobClient,
 		Prebuilds:              prebuilds,
+		Terminals:              environmentTerminals,
 		SandboxLifecycle:       lifecycle,
 		Config:                 cfg,
 		DB:                     database,

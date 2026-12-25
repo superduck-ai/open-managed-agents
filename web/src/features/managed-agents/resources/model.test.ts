@@ -54,6 +54,7 @@ function editValues(overrides: Partial<EnvironmentEditValues>): EnvironmentEditV
     initScript: '',
     environmentRows: [],
     resources: { cpu: '', memory: '', disk: '' },
+    runtimes: {},
     ...overrides,
   };
 }

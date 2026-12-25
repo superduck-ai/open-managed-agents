@@ -53,6 +53,9 @@ func Load() (Config, error) {
 	cfg.Telemetry.OTLP.LogsStream = strings.TrimSpace(cfg.Telemetry.OTLP.LogsStream)
 
 	normalizeEnvironmentPrebuildConfig(&cfg.EnvironmentPrebuilds)
+	if len(cfg.EnvironmentPackages.Mise.URLReplacements) == 0 {
+		cfg.EnvironmentPackages.Mise.URLReplacements = nil
+	}
 	normalizeEnvironmentManagerArtifact(&cfg.EnvironmentRunner.ManagerArtifact)
 
 	if err := resolveConfigPaths(&cfg, configFileDirectory(configPath)); err != nil {
@@ -556,6 +559,10 @@ func validatePositiveValues(cfg Config) error {
 		{name: "batch.expiry_sweep_interval", valid: cfg.Batch.ExpirySweepInterval > 0},
 		{name: "e2b.request_timeout", valid: cfg.E2B.RequestTimeout > 0},
 		{name: "sandbox_lifecycle.idle_timeout", valid: cfg.SandboxLifecycle.IdleTimeout > 0},
+		{name: "environment_terminal.idle_timeout", valid: cfg.EnvironmentTerminal.IdleTimeout > 0},
+		{name: "environment_terminal.detach_timeout", valid: cfg.EnvironmentTerminal.DetachTimeout >= 0},
+		{name: "environment_terminal.max_duration", valid: cfg.EnvironmentTerminal.MaxDuration > 0},
+		{name: "environment_terminal.max_per_user", valid: cfg.EnvironmentTerminal.MaxPerUser > 0},
 		{name: "e2b.sandbox_timeout", valid: cfg.E2B.SandboxTimeout > 0},
 		{name: "environment_runner.concurrency", valid: cfg.EnvironmentRunner.Concurrency > 0},
 		{name: "environment_runner.package_provision_timeout", valid: cfg.EnvironmentRunner.PackageProvisionTimeout > 0},

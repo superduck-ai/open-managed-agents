@@ -124,6 +124,7 @@ type ServerDeps struct {
 	ModelCapabilities      *modelcaps.Store
 	SandboxProvisioner     codesessions.SandboxProvisioner
 	Prebuilds              *environments.Prebuilds
+	Terminals              *environments.Terminals
 	SandboxLifecycle       *environments.SandboxLifecycle
 	Config                 config.Config
 	DB                     *db.DB
@@ -262,7 +263,7 @@ func NewServer(deps ServerDeps) *Server {
 		codeSessions:      codesessions.NewHandler(deps.Config, codeSessionService, deps.SandboxTimeoutExtender, codeSessionLogger).WithEnvOAuthProviders(envOAuthProviders).WithVaultSecrets(deps.VaultSecrets, vaultInjector).WithBrainClaims(deps.BrainClaims).WithWebTools(deps.WebTools).WithTraceExporter(deps.TelemetryExporter).WithImageAttachments(deps.ObjectStore).WithToolCallNotifications(deps.ToolCallNotifications),
 		deployments:       deploymentsapi.NewHandler(deps.DB, deps.Deployments, deps.VaultSecrets, billingCalculator, componentLogger("deployments")),
 		deploymentRuns:    deploymentsapi.NewRunsHandler(deps.DB, componentLogger("deployment_runs")),
-		envs:              environments.NewHandler(deps.Config, deps.DB, componentLogger("environments")).WithWebhooks(webhookEnqueuer).WithPrebuilds(deps.Prebuilds),
+		envs:              environments.NewHandler(deps.Config, deps.DB, componentLogger("environments")).WithWebhooks(webhookEnqueuer).WithPrebuilds(deps.Prebuilds).WithTerminals(deps.Terminals),
 		files:             files.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("files")),
 		filestore:         filestoreHandler,
 		memory:            memoryapi.NewHandler(deps.Config, deps.DB, deps.ObjectStore, componentLogger("memory")).WithWebhooks(webhookEnqueuer),
@@ -468,6 +469,7 @@ func (s *Server) registerPlatformConsoleRoutes(
 			}
 			r.With(s.consoleWorkspaceScope).Mount("/workspaces/{workspaceId}/skills", s.skills.ConsoleRoutes())
 			r.With(s.consoleWorkspaceScope).Get("/workspaces/{workspaceId}/sessions/{session_id}/context", s.sessions.ConsoleContext())
+			r.With(s.consoleWorkspaceScope).Mount("/workspaces/{workspaceId}/environments", s.envs.ConsoleRoutes())
 			if s.consoleTunnels != nil {
 				r.Mount("/workspaces/{workspaceId}/mcp_tunnels", s.consoleTunnels)
 			}
@@ -698,7 +700,15 @@ func (s *Server) authenticatePlatformSession(r *http.Request) (auth.Principal, *
 	if err != nil {
 		return auth.Principal{}, err
 	}
-	return s.resolvePlatformSessionPrincipal(r, session, strings.TrimSpace(r.Header.Get("X-Organization-UUID")))
+	return s.resolvePlatformSessionPrincipal(r, session, s.platformOrganizationSelector(r))
+}
+
+func (s *Server) platformOrganizationSelector(r *http.Request) string {
+	header := strings.TrimSpace(r.Header.Get("X-Organization-UUID"))
+	if header == "" && environments.IsTerminalHandshake(r, s.cfg.Auth.ConsoleURL) {
+		return strings.TrimSpace(r.URL.Query().Get("organization_uuid"))
+	}
+	return header
 }
 
 func (s *Server) resolvePlatformWorkspaceScope(r *http.Request, principal auth.Principal) (auth.Principal, *httpapi.Error) {

@@ -31,6 +31,17 @@ func TestTemplateConfigRejectsInvalidFields(t *testing.T) {
 		{"resources zero memory", `{"resources":{"memory":0}}`, "config.resources must be an object"},
 		{"resources zero disk", `{"resources":{"disk":0}}`, "config.resources must be an object"},
 		{"resources mixed zero", `{"resources":{"cpu":0,"memory":1024}}`, "config.resources must be an object"},
+		{"runtimes type", `{"runtimes":["java"]}`, "config.runtimes must be an object"},
+		{"runtimes language", `{"runtimes":{"cobol":"85"}}`, "config.runtimes.cobol is not a supported language"},
+		{"runtimes version", `{"runtimes":{"java":"latest"}}`, "config.runtimes.java must be one of 8, 11, 17, 21"},
+		{"runtimes default version", `{"runtimes":{"java":"25"}}`, "config.runtimes.java must be one of"},
+		{"runtimes java custom rejected", `{"runtimes":{"java":"17.0.8"}}`, "config.runtimes.java must be one of 8, 11, 17, 21"},
+		{"runtimes custom shell metachar", `{"runtimes":{"node":"20;rm -rf /"}}`, "numeric version"},
+		{"runtimes custom non-numeric", `{"runtimes":{"python":"latest"}}`, "numeric version"},
+		{"runtimes custom four segments", `{"runtimes":{"go":"1.23.4.5"}}`, "numeric version"},
+		{"runtimes custom empty", `{"runtimes":{"pnpm":""}}`, "numeric version"},
+		{"runtimes custom too long", `{"runtimes":{"node":"1234567890.1234567890.12345"}}`, "numeric version"},
+		{"runtimes on self hosted", `{"type":"self_hosted","runtimes":{"java":"17"}}`, "only supported for cloud environments"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := normalizeConfigForCreate(json.RawMessage(tc.config))
@@ -110,6 +121,8 @@ func TestTemplateSpecPolicy(t *testing.T) {
 	}{
 		{"script requires prebuild", `{"type":"cloud","init_script":"make"}`, config.EnvironmentPrebuildConfig{}, "require environment prebuilds"},
 		{"resources require prebuild", `{"type":"cloud","resources":{"cpu":1000}}`, config.EnvironmentPrebuildConfig{}, "require environment prebuilds"},
+		{"runtimes require prebuild", `{"type":"cloud","runtimes":{"java":"17"}}`, config.EnvironmentPrebuildConfig{}, "require environment prebuilds"},
+		{"runtimes with prebuild", `{"type":"cloud","runtimes":{"java":"17"}}`, enabled, ""},
 		{"disabled dimension", `{"type":"cloud","resources":{"disk":40}}`, enabled, "disk cannot be customized"},
 		{"over limit", `{"type":"cloud","resources":{"memory":16384}}`, enabled, "memory must not exceed 8192"},
 		{"within limits", `{"type":"cloud","init_script":"make","resources":{"cpu":4000,"memory":2048}}`, enabled, ""},
@@ -147,6 +160,7 @@ func TestTemplateBuildSpecEquality(t *testing.T) {
 		{"script changed", `{"type":"cloud","packages":{"npm":["a"]},"init_script":"make all","resources":{"cpu":1000}}`, false},
 		{"resources changed", `{"type":"cloud","packages":{"npm":["a"]},"init_script":"make","resources":{"cpu":2000}}`, false},
 		{"packages changed", `{"type":"cloud","packages":{"npm":["b"]},"init_script":"make","resources":{"cpu":1000}}`, false},
+		{"runtimes added", `{"type":"cloud","packages":{"npm":["a"]},"init_script":"make","resources":{"cpu":1000},"runtimes":{"java":"17"}}`, false},
 		{"environment ignored", `{"type":"cloud","packages":{"npm":["a"]},"init_script":"make","resources":{"cpu":1000},"environment":{"A":"b"}}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -165,7 +179,7 @@ func TestTemplateDockerfileAppendsInitScriptAfterPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := templateDockerfile("registry.example.com/base:1", spec, config.EnvironmentPackageConfig{})
+	file := templateDockerfile("registry.example.com/base:1", "nonce", spec, config.EnvironmentPackageConfig{})
 	npm := strings.Index(file, `RUN ["npm","install","--global","--","@example/demo-cli"]`)
 	encoded, _ := json.Marshal([]string{"bash", "-eo", "pipefail", "-c", `echo "$HOME" && make`})
 	script := strings.Index(file, "RUN "+string(encoded))
@@ -173,7 +187,7 @@ func TestTemplateDockerfileAppendsInitScriptAfterPackages(t *testing.T) {
 		t.Fatalf("unexpected Dockerfile:\n%s", file)
 	}
 	scriptOnly, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","init_script":"make"}`))
-	if err != nil || !scriptOnly.needsImage() || !strings.HasSuffix(templateDockerfile("registry.example.com/base:1", scriptOnly, config.EnvironmentPackageConfig{}), `RUN ["bash","-eo","pipefail","-c","make"]`+"\n") {
+	if err != nil || !scriptOnly.needsImage() || !strings.HasSuffix(templateDockerfile("registry.example.com/base:1", "nonce", scriptOnly, config.EnvironmentPackageConfig{}), `RUN ["bash","-eo","pipefail","-c","make"]`+"\n") {
 		t.Fatalf("script-only spec = %+v, %v", scriptOnly, err)
 	}
 }
@@ -253,6 +267,182 @@ func TestPlatformResponseIncludesTemplateFields(t *testing.T) {
 	}
 	if err := json.Unmarshal(platformEnvironmentConfigForResponse(json.RawMessage(`{"type":"cloud"}`)), &response); err != nil || response["resources"] != nil {
 		t.Fatalf("empty resources = %#v, %v", response["resources"], err)
+	}
+}
+
+func TestTemplateRuntimesUpdateReplacesAndClears(t *testing.T) {
+	current := json.RawMessage(`{"type":"cloud","runtimes":{"java":"17"},"environment":{"MODE":"keep"}}`)
+	for _, tc := range []struct{ update, want string }{
+		{`{"environment":{"MODE":"keep"}}`, `{"java":"17"}`},
+		{`{"runtimes":{"java":"21"}}`, `{"java":"21"}`},
+		{`{"runtimes":{}}`, ``},
+		{`{"runtimes":null}`, ``},
+	} {
+		updated, err := normalizeConfigForUpdate(current, json.RawMessage(tc.update))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(updated, &fields); err != nil || string(fields["runtimes"]) != tc.want {
+			t.Fatalf("update %s stored runtimes %s", tc.update, fields["runtimes"])
+		}
+	}
+	if _, err := normalizeConfigForUpdate(current, json.RawMessage(`{"type":"self_hosted","runtimes":null}`)); err != nil {
+		t.Fatalf("clearing runtimes while switching to self hosted = %v", err)
+	}
+}
+
+func TestPlatformResponseOmitsUnsetRuntimes(t *testing.T) {
+	var response map[string]any
+	if err := json.Unmarshal(platformEnvironmentConfigForResponse(json.RawMessage(`{"type":"cloud"}`)), &response); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := response["runtimes"]; ok {
+		t.Fatalf("unset runtimes must not appear: %v", response)
+	}
+	raw := platformEnvironmentConfigForResponse(json.RawMessage(`{"type":"cloud","runtimes":{"java":"11"}}`))
+	if err := json.Unmarshal(raw, &response); err != nil || response["runtimes"].(map[string]any)["java"] != "11" {
+		t.Fatalf("response = %s", raw)
+	}
+}
+
+func TestTemplateDockerfileInstallsRuntimesBeforePackages(t *testing.T) {
+	spec, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"java":"17"},"packages":{"npm":["a"]},"init_script":"mvn -v"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := config.EnvironmentPackageConfig{Mise: config.MiseMirrorConfig{URLReplacements: map[string]string{"https://mise-java.jdx.dev/": "https://mirror.example.com/mise-java/"}}}
+	file := templateDockerfile("registry.example.com/base:1", "nonce", spec, sources)
+	install := strings.Index(file, `RUN ["env","MISE_YES=1","MISE_URL_REPLACEMENTS={\"https://mise-java.jdx.dev/\":\"https://mirror.example.com/mise-java/\"}","sh","-c",`)
+	environment := strings.Index(file, "ENV JAVA_HOME=/opt/oma-runtimes/java PATH=/opt/oma-runtimes/java/bin:$PATH\n")
+	npm := strings.Index(file, `RUN ["npm"`)
+	script := strings.Index(file, `RUN ["bash"`)
+	if install < 0 || environment < install || npm < environment || script < npm {
+		t.Fatalf("unexpected Dockerfile:\n%s", file)
+	}
+	if !strings.Contains(file, `"oma-runtimes","java=java@temurin-17"]`) || !strings.Contains(file, `export JAVA_HOME=/opt/oma-runtimes/java\nexport PATH=\"/opt/oma-runtimes/java/bin:$PATH\"\n`) {
+		t.Fatalf("runtime install or profile missing:\n%s", file)
+	}
+	if !strings.Contains(runtimeInstallScript, runtimeMissingMise) {
+		t.Fatal("missing mise must fail with an explicit upgrade message")
+	}
+	plain := templateDockerfile("registry.example.com/base:1", "nonce", spec, config.EnvironmentPackageConfig{})
+	if strings.Contains(plain, "MISE_URL_REPLACEMENTS") {
+		t.Fatal("replacements must only be injected when configured")
+	}
+	runtimeOnly, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"java":"8"}}`))
+	if err != nil || runtimeOnly == nil || !runtimeOnly.needsImage() || !runtimeOnly.requiresTemplate() {
+		t.Fatalf("runtime-only spec = %+v, %v", runtimeOnly, err)
+	}
+	multi, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"python":"3.11","maven":"3.8","node":"20","pnpm":"9"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	multiFile := templateDockerfile("registry.example.com/base:1", "", multi, config.EnvironmentPackageConfig{})
+	for _, want := range []string{
+		`"maven=maven@3.8"`,
+		`"node=node@20"`,
+		`"pnpm=pnpm@9"`,
+		`"python=python@3.11"`,
+		"MAVEN_HOME=/opt/oma-runtimes/maven",
+		"VIRTUAL_ENV=/opt/oma-runtimes/python-venv",
+		"/opt/oma-runtimes/python-venv/bin:/opt/oma-runtimes/python/bin",
+	} {
+		if !strings.Contains(multiFile, want) {
+			t.Fatalf("multi-runtime Dockerfile missing %q:\n%s", want, multiFile)
+		}
+	}
+	if _, err := normalizeConfigForCreate(json.RawMessage(`{"runtimes":{"gcc":"14"}}`)); err == nil || !strings.Contains(err.Error(), "not a supported language") {
+		t.Fatalf("read-only runtime gcc should be rejected, got %v", err)
+	}
+}
+
+func TestTemplateRuntimesReuseDeploymentPackageSources(t *testing.T) {
+	sources := config.EnvironmentPackageConfig{
+		APT:   config.APTRegistryConfig{MirrorURL: "https://artifactory.example.internal/ubuntu/"},
+		NPM:   config.NPMRegistryConfig{Registry: "https://artifactory.example.internal/npm/"},
+		Maven: config.MavenRegistryConfig{MirrorURL: "https://artifactory.example.internal/maven/"},
+	}
+	spec, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"java":"8","maven":"3.8","node":"22","pnpm":"9"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := templateDockerfile("registry.example.com/base:1", "", spec, sources)
+	aptMirror := strings.Index(file, aptMirrorScriptName)
+	aptJava := strings.Index(file, `"oma-java","8"`)
+	mavenMirror := strings.Index(file, `"oma-maven","3.8.9","https://artifactory.example.internal/maven/"`)
+	npmPnpm := strings.Index(file, `"oma-pnpm","9","--registry=https://artifactory.example.internal/npm/"`)
+	miseNode := strings.Index(file, `"oma-runtimes","node=node@22"`)
+	if aptMirror < 0 || aptJava < aptMirror || mavenMirror < aptJava || npmPnpm < mavenMirror || miseNode < npmPnpm {
+		t.Fatalf("unexpected source-reusing Dockerfile:\n%s", file)
+	}
+	if strings.Contains(file, "java@temurin-8") || strings.Contains(file, "maven@3.8") || strings.Contains(file, "pnpm@9\"\\]") {
+		t.Fatalf("java, maven, and pnpm must reuse apt/maven/npm mirrors instead of mise:\n%s", file)
+	}
+	javaOnly, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"java":"8"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	javaLive := runtimeLiveCommand(javaOnly.Runtimes, sources)
+	if strings.Contains(javaLive, "mise install") || !strings.Contains(javaLive, "openjdk-${1}-jdk-headless") {
+		t.Fatalf("java live command with apt mirror = %s", javaLive)
+	}
+}
+
+func TestTemplateRuntimesCustomVersions(t *testing.T) {
+	created, err := normalizeConfigForCreate(json.RawMessage(`{"runtimes":{"node":"20.18.1","python":"3.11.9","maven":"3.8.6","pnpm":"9.15.0"}}`))
+	if err != nil {
+		t.Fatalf("custom runtimes rejected: %v", err)
+	}
+	spec, err := decodeEnvironmentBuildSpec(created)
+	if err != nil || spec == nil {
+		t.Fatalf("decode custom runtimes = %+v, %v", spec, err)
+	}
+	sources := config.EnvironmentPackageConfig{
+		NPM:   config.NPMRegistryConfig{Registry: "https://artifactory.example.internal/npm/"},
+		Maven: config.MavenRegistryConfig{MirrorURL: "https://artifactory.example.internal/maven/"},
+	}
+	file := templateDockerfile("registry.example.com/base:1", "", spec, sources)
+	for _, want := range []string{
+		`"oma-maven","3.8.6","https://artifactory.example.internal/maven/"`,
+		`"oma-pnpm","9.15.0","--registry=https://artifactory.example.internal/npm/"`,
+		`"node=node@20.18.1"`,
+		`"python=python@3.11.9"`,
+	} {
+		if !strings.Contains(file, want) {
+			t.Fatalf("custom runtime Dockerfile missing %q:\n%s", want, file)
+		}
+	}
+	minorMaven, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"maven":"3.9"}}`))
+	if err != nil {
+		t.Fatalf("custom minor maven rejected: %v", err)
+	}
+	minorFile := templateDockerfile("registry.example.com/base:1", "", minorMaven, sources)
+	if !strings.Contains(minorFile, `"maven=maven@3.9"`) {
+		t.Fatalf("unmapped 2-part maven version should fall back to mise:\n%s", minorFile)
+	}
+}
+
+func TestConsoleResourcesForConfig(t *testing.T) {
+	cfg := config.EnvironmentPrebuildConfig{
+		Enabled: true,
+		Template: config.TemplateBuildConfig{
+			CPU:          2000,
+			Memory:       2048,
+			DiskSize:     "10G",
+			MaxResources: config.TemplateResourceLimit{CPU: 6000, Memory: 8192, Disk: 20},
+		},
+	}
+	got := consoleResourcesForConfig(cfg)
+	want := consoleResourceOptions{
+		Defaults: consoleResourceSpec{CPU: 2000, Memory: 2048, Disk: 10},
+		Limits:   consoleResourceSpec{CPU: 6000, Memory: 8192, Disk: 20},
+	}
+	if got != want {
+		t.Fatalf("consoleResourcesForConfig = %+v, want %+v", got, want)
+	}
+	if parseDiskSizeGiB("40Gi") != 40 || parseDiskSizeGiB("invalid") != 0 {
+		t.Fatalf("parseDiskSizeGiB mismatch")
 	}
 }
 

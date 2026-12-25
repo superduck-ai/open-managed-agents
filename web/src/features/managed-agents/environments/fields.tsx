@@ -20,22 +20,17 @@ export type EnvironmentFieldsProps = {
 
 export function EnvironmentSection({
   title,
-  status,
   description,
   children,
 }: {
   title: string;
-  status?: ReactNode;
   description?: string;
   children: ReactNode;
 }) {
   return (
     <section className="grid gap-5 border-b-[0.5px] border-border py-7 first:pt-0 last:border-0 sm:grid-cols-[220px_minmax(0,1fr)] sm:gap-8">
       <div>
-        <div className="mb-2 flex flex-wrap items-center gap-x-2 gap-y-1">
-          <h2 className="text-sm font-semibold">{title}</h2>
-          {status}
-        </div>
+        <h2 className="mb-2 text-sm font-semibold">{title}</h2>
         {description ? <p className="text-sm leading-5 text-muted-foreground">{description}</p> : null}
       </div>
       <div className="min-w-0">{children}</div>

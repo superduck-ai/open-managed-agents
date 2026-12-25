@@ -163,7 +163,7 @@ func TestPrebuildProviderConfiguration(t *testing.T) {
 
 func TestPrebuildRecipePreservesLiteralSpecs(t *testing.T) {
 	p := &environmentPackages{APT: []string{"vim=1.2", "$(touch /tmp/injected)\nCOPY secret /"}, Cargo: []string{"ripgrep"}, Gem: []string{"rake"}, Go: []string{"a@v1", "b@v2"}, NPM: []string{"$(touch /tmp/injected)\nCOPY secret /"}, PIP: []string{"demo >= 1"}}
-	file := packageDockerfile("registry/base@sha256:pinned", p, config.EnvironmentPackageConfig{})
+	file := testPackageDockerfile("registry/base@sha256:pinned", p, config.EnvironmentPackageConfig{})
 	var actual [][]string
 	for _, line := range strings.Split(file, "\n") {
 		if strings.HasPrefix(line, "RUN ") {
@@ -298,6 +298,7 @@ func TestPrebuildReconcileTemplateTransition(t *testing.T) {
 		{"init script change rebuilds", `{"init_script":"make all"}`, false, false, true, "tpl-old", &active},
 		{"init script removal rebuilds while packages remain", `{"init_script":null}`, false, false, true, "tpl-old", &active},
 		{"resources change rebuilds", `{"resources":{"cpu":2000}}`, false, false, true, "tpl-old", &active},
+		{"runtime change rebuilds and keeps the previous template", `{"runtimes":{"java":"17"}}`, false, false, true, "tpl-old", &active},
 		{"clearing the build spec returns to default", `{"packages":null,"init_script":null,"resources":null}`, false, false, false, "base", nil},
 		{"archived environment returns to default", `{"init_script":"make all"}`, true, false, false, "base", nil},
 		{"disabled prebuilds return to default", `{"packages":{"type":"packages","pip":["c"]}}`, false, true, false, "base", nil},
@@ -371,26 +372,49 @@ func TestPrebuildResponseReadiness(t *testing.T) {
 		JobRow: &rivertype.JobRow{ID: jobID, State: rivertype.JobStateCompleted},
 		Args:   prebuildJobArgs{ProviderKey: "provider"},
 	}, output: prebuildJobOutput{ImageRef: "image", TemplateID: "tpl-new"}}
+	runningResolvedTask := prebuildTask{job: &river.Job[prebuildJobArgs]{
+		JobRow: &rivertype.JobRow{ID: jobID, State: rivertype.JobStateRunning},
+		Args:   prebuildJobArgs{ProviderKey: "provider"},
+	}, output: prebuildJobOutput{ImageRef: "image", TemplateID: "tpl-new"}}
 	service := &Prebuilds{cfg: config.EnvironmentPrebuildConfig{Enabled: true}, providerKey: "provider", images: &aliyunFlowImageBuilder{}, templates: &cubeSandboxTemplateBuilder{}}
 	transition := db.Environment{BuildJobID: &jobID, ResolvedBuildJobID: &active, ResolvedTemplate: "tpl-old"}
 	for _, tc := range []struct {
-		name      string
-		env       db.Environment
-		task      prebuildTask
-		wantState string
-		wantStart bool
+		name        string
+		env         db.Environment
+		task        prebuildTask
+		wantState   string
+		wantStart   bool
+		wantRebuild bool
 	}{
-		{"failed rebuild can be retried", transition, failedTask, "failed", true},
-		{"completed build is ready", db.Environment{BuildJobID: &jobID, ResolvedBuildJobID: &jobID, ResolvedTemplate: "tpl-new"}, resolvedTask, "ready", false},
-		{"template written back by an older instance is ready", db.Environment{BuildJobID: &jobID, ResolvedTemplate: "tpl-new"}, resolvedTask, "ready", false},
-		{"job result read after a stale environment is not ready", transition, resolvedTask, "running", false},
+		{"job result read after a stale environment is not ready", transition, resolvedTask, "running", false, false},
+		{"template written back before River completes the job can be rebuilt", db.Environment{BuildJobID: &jobID, ResolvedBuildJobID: &jobID, ResolvedTemplate: "tpl-new"}, runningResolvedTask, "ready", false, true},
+		{"failed rebuild can be retried", transition, failedTask, "failed", true, true},
+		{"completed build is ready", db.Environment{BuildJobID: &jobID, ResolvedBuildJobID: &jobID, ResolvedTemplate: "tpl-new"}, resolvedTask, "ready", false, true},
+		{"template written back by an older instance is ready", db.Environment{BuildJobID: &jobID, ResolvedTemplate: "tpl-new"}, resolvedTask, "ready", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			response := service.currentPrebuildResponse(tc.env, tc.task)
-			if response.State != tc.wantState || response.CanStart != tc.wantStart {
+			if response.State != tc.wantState || response.CanStart != tc.wantStart || response.CanRebuild != tc.wantRebuild {
 				t.Fatalf("response = %+v", response)
 			}
 		})
+	}
+}
+
+func TestPrebuildDockerfileNonceOnlyForExplicitRebuilds(t *testing.T) {
+	spec := &environmentBuildSpec{Packages: &environmentPackages{NPM: []string{"@example/cli@latest"}}}
+	edited := templateDockerfile("registry/base:1", "", spec, config.EnvironmentPackageConfig{})
+	if strings.Contains(edited, "OMA_PREBUILD_NONCE") || edited != templateDockerfile("registry/base:1", "", spec, config.EnvironmentPackageConfig{}) {
+		t.Fatalf("configuration edits must keep cacheable layers:\n%s", edited)
+	}
+	first := templateDockerfile("registry/base:1", newPrebuildNonce(), spec, config.EnvironmentPackageConfig{})
+	second := templateDockerfile("registry/base:1", newPrebuildNonce(), spec, config.EnvironmentPackageConfig{})
+	if first == second {
+		t.Fatal("two rebuilds must not share cached layers")
+	}
+	lines := strings.Split(first, "\n")
+	if !strings.HasPrefix(lines[1], "ARG OMA_PREBUILD_NONCE=") || len(strings.TrimPrefix(lines[1], "ARG OMA_PREBUILD_NONCE=")) != 24 {
+		t.Fatalf("nonce must follow FROM before any RUN: %q", lines[1])
 	}
 }
 
@@ -798,5 +822,69 @@ func TestPrebuildPackagesSnapshot(t *testing.T) {
 	legacy, err := decodePrebuildTask(&rivertype.JobRow{EncodedArgs: []byte(`{"environment_uuid":"env","dockerfile":"FROM base"}`), Metadata: []byte(`{}`)})
 	if err != nil || legacy.job.Args.Packages != nil {
 		t.Fatalf("legacy args packages = %+v, %v", legacy.job.Args.Packages, err)
+	}
+}
+
+func testPackageDockerfile(base string, packages *environmentPackages, sources config.EnvironmentPackageConfig) string {
+	return dockerfileHeader(base, "nonce") + aptMirrorInstruction(sources) + packageInstructions(packages, sources)
+}
+
+func TestPrebuildProviderKeyIgnoresEmptyMiseReplacements(t *testing.T) {
+	base := config.Config{EnvironmentPackages: config.EnvironmentPackageConfig{NPM: config.NPMRegistryConfig{Registry: "https://registry.example.com/"}}}
+	empty := base
+	empty.EnvironmentPackages.Mise.URLReplacements = map[string]string{}
+	if prebuildProviderKey(base) != prebuildProviderKey(empty) {
+		t.Fatal("an empty mise replacement map must not move existing jobs")
+	}
+	mirrored := base
+	mirrored.EnvironmentPackages.Mise.URLReplacements = map[string]string{"https://mise-java.jdx.dev/": "https://mirror.example.com/"}
+	if prebuildProviderKey(base) == prebuildProviderKey(mirrored) {
+		t.Fatal("mise replacements must identify the provider")
+	}
+}
+
+func TestPrebuildResponseReportsActiveTemplateSource(t *testing.T) {
+	svc := NewPrebuilds(nil, config.Config{EnvironmentPrebuilds: config.EnvironmentPrebuildConfig{Enabled: true}}, nil)
+	buildID := int64(20)
+	prevID := int64(10)
+	failedJob := prebuildTask{job: &river.Job[prebuildJobArgs]{JobRow: &rivertype.JobRow{ID: buildID, State: rivertype.JobStateDiscarded}}}
+	envWithPrev := db.Environment{BuildJobID: &buildID, ResolvedBuildJobID: &prevID, ResolvedTemplate: "tpl-prev"}
+	if got := svc.currentPrebuildResponse(envWithPrev, failedJob).ActiveTemplateSource; got != "previous" {
+		t.Fatalf("active template source with previous build = %q, want previous", got)
+	}
+	envWithCurrent := db.Environment{BuildJobID: &buildID, ResolvedBuildJobID: &buildID, ResolvedTemplate: "tpl-curr"}
+	if got := svc.currentPrebuildResponse(envWithCurrent, failedJob).ActiveTemplateSource; got != "current" {
+		t.Fatalf("active template source with current build = %q, want current", got)
+	}
+	envDefault := db.Environment{BuildJobID: &buildID}
+	if got := svc.currentPrebuildResponse(envDefault, failedJob).ActiveTemplateSource; got != "default" {
+		t.Fatalf("active template source without template = %q, want default", got)
+	}
+}
+
+func TestReconcilePrebuildModeFalsePreservesPreviousTemplateWithoutEnqueue(t *testing.T) {
+	svc := NewPrebuilds(nil, config.Config{EnvironmentPrebuilds: config.EnvironmentPrebuildConfig{Enabled: true}}, nil)
+	prevID := int64(10)
+	current := db.Environment{
+		Config:             json.RawMessage(`{"type":"cloud","runtimes":{"java":"17"}}`),
+		BuildJobID:         &prevID,
+		ResolvedBuildJobID: &prevID,
+		ResolvedTemplate:   "tpl-prev",
+		ResolvedPackages:   json.RawMessage(`{"type":"packages","apt":[],"cargo":[],"gem":[],"go":[],"npm":[],"pip":[]}`),
+	}
+	next := db.Environment{
+		Config: json.RawMessage(`{"type":"cloud","runtimes":{"java":"21"}}`),
+	}
+	if err := svc.reconcilePrebuildMode(context.Background(), nil, &current, &next, false); err != nil {
+		t.Fatalf("autoBuild=false should not enqueue or fail: %v", err)
+	}
+	if next.BuildJobID != nil {
+		t.Fatalf("autoBuild=false must leave BuildJobID nil, got %v", *next.BuildJobID)
+	}
+	if next.ResolvedTemplate != "tpl-prev" || next.ResolvedBuildJobID == nil || *next.ResolvedBuildJobID != prevID {
+		t.Fatalf("autoBuild=false must preserve previous template resolution: %+v", next)
+	}
+	if got := environmentTemplateSource(next); got != templateSourcePrevious {
+		t.Fatalf("template source = %q, want previous", got)
 	}
 }

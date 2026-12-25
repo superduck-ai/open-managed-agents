@@ -18,6 +18,10 @@ func TestLoadEnvironmentPackagesRejectsInvalidConfiguration(t *testing.T) {
 		{"newline", `npm: {registry: "https://registry.example.com/\nregistry=secret"}`},
 		{"invalid scope", `npm: {scoped_registries: {"--secret": "https://registry.example.com/"}}`},
 		{"empty scoped registry", `npm: {scoped_registries: {"@example": ""}}`},
+		{"mise replacement source", `mise: {url_replacements: {"github.com/": "https://mirror.example.com/"}}`},
+		{"mise replacement regex", `mise: {url_replacements: {"regex:^https://(": "https://mirror.example.com/"}}`},
+		{"mise replacement target", `mise: {url_replacements: {"https://github.com/": "http://mirror.example.com/"}}`},
+		{"mise replacement credentials", `mise: {url_replacements: {"https://github.com/": "https://user:secret@mirror.example.com/"}}`},
 		{"duplicate normalized scopes", `npm: {scoped_registries: {" @example ": "https://a.example.com/", "@example": "https://b.example.com/"}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -59,5 +63,31 @@ environment_packages:
 	}
 	if !defaults.EnvironmentPackages.Empty() {
 		t.Fatal("default configuration must not grant private access or change registries")
+	}
+}
+
+func TestLoadEnvironmentPackagesAcceptsMiseReplacements(t *testing.T) {
+	prepareLoadTest(t)
+	replacements := map[string]string{
+		"https://mise-java.jdx.dev/":                "https://mirror.example.com/mise-java/",
+		`regex:^https://github\.com/adoptium/(.+)$`: "https://mirror.example.com/adoptium/$1",
+	}
+	cfg, err := loadConfigTestYAML(t, "environment_packages:\n  mise:\n    url_replacements:\n      \"https://mise-java.jdx.dev/\": \"https://mirror.example.com/mise-java/\"\n      'regex:^https://github\\.com/adoptium/(.+)$': \"https://mirror.example.com/adoptium/$1\"\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg.EnvironmentPackages.Mise.URLReplacements, replacements) {
+		t.Fatalf("replacements = %#v", cfg.EnvironmentPackages.Mise.URLReplacements)
+	}
+}
+
+func TestLoadEnvironmentPackagesTreatsEmptyMiseReplacementsAsUnset(t *testing.T) {
+	prepareLoadTest(t)
+	cfg, err := loadConfigTestYAML(t, "environment_packages:\n  npm: {registry: \"https://registry.example.com/\"}\n  mise:\n    url_replacements: {}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.EnvironmentPackages.Mise.URLReplacements != nil {
+		t.Fatalf("replacements = %#v", cfg.EnvironmentPackages.Mise.URLReplacements)
 	}
 }

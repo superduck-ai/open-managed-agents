@@ -17,6 +17,11 @@ export default defineConfig({
   server: {
     allowedHosts: ['oma.duck.ai', '.localhost'],
     proxy: {
+      '^/api/console/organizations/[^/]+/workspaces/[^/]+/environments/[^/]+/terminal': {
+        target: backendTarget,
+        ws: true,
+        changeOrigin: false,
+      },
       '/api': {
         target: backendTarget,
         changeOrigin: true,

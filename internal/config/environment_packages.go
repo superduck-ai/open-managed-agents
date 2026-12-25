@@ -22,6 +22,11 @@ type EnvironmentPackageConfig struct {
 	Maven    MavenRegistryConfig    `yaml:"maven" json:"maven,omitzero"`
 	Composer ComposerRegistryConfig `yaml:"composer" json:"composer,omitzero"`
 	APT      APTRegistryConfig      `yaml:"apt" json:"apt,omitzero"`
+	Mise     MiseMirrorConfig       `yaml:"mise" json:"mise,omitzero"`
+}
+
+type MiseMirrorConfig struct {
+	URLReplacements map[string]string `yaml:"url_replacements" json:"url_replacements,omitempty"`
 }
 
 type NPMRegistryConfig struct {
@@ -80,6 +85,26 @@ func validateEnvironmentPackageConfig(packages EnvironmentPackageConfig) error {
 	for _, registry := range packages.registryURLs() {
 		if err := validatePackageRegistry(registry); err != nil {
 			return fmt.Errorf("environment_packages: %w", err)
+		}
+	}
+	return validateMiseURLReplacements(packages.Mise.URLReplacements)
+}
+
+var miseCaptureReference = regexp.MustCompile(`\$(\d+|\{\d+\})`)
+
+func validateMiseURLReplacements(replacements map[string]string) error {
+	for _, source := range slices.Sorted(maps.Keys(replacements)) {
+		target := replacements[source]
+		if pattern, ok := strings.CutPrefix(source, "regex:"); ok {
+			if _, err := regexp.Compile(pattern); err != nil {
+				return fmt.Errorf("environment_packages.mise.url_replacements key %q must be a valid regular expression", source)
+			}
+			target = miseCaptureReference.ReplaceAllString(target, "x")
+		} else if u, err := url.Parse(source); err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return fmt.Errorf("environment_packages.mise.url_replacements key %q must be an HTTP(S) URL prefix or start with regex:", source)
+		}
+		if err := validatePackageRegistry(target); err != nil {
+			return fmt.Errorf("environment_packages.mise.url_replacements[%q]: %w", source, err)
 		}
 	}
 	return nil

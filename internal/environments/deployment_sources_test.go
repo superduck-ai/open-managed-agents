@@ -144,7 +144,7 @@ func TestDeploymentSourcesCleanUpAfterSignal(t *testing.T) {
 func TestDeploymentSourcesPrebuildRecipe(t *testing.T) {
 	sources := deploymentSourceFixture()
 	packages := &environmentPackages{NPM: []string{"@example/cli"}, PIP: []string{"demo >= 1"}, Go: []string{"example.internal/demo@v1"}, Cargo: []string{"crate@1"}, Gem: []string{"gem-name"}}
-	file := packageDockerfile("registry.example.internal/base:stable", packages, sources)
+	file := testPackageDockerfile("registry.example.internal/base:stable", packages, sources)
 	var commands [][]string
 	for _, line := range strings.Split(file, "\n") {
 		if encoded, ok := strings.CutPrefix(line, "RUN "); ok {
@@ -178,7 +178,7 @@ func TestDeploymentGemPrebuildUsesDeclaredSources(t *testing.T) {
 		t.Skip("native RubyGems source verification requires Ruby")
 	}
 	for _, sources := range []config.EnvironmentPackageConfig{{}, {Gem: deploymentSourceFixture().Gem}} {
-		file := packageDockerfile("registry.example.internal/base:stable", &environmentPackages{Gem: []string{"gem-name"}}, sources)
+		file := testPackageDockerfile("registry.example.internal/base:stable", &environmentPackages{Gem: []string{"gem-name"}}, sources)
 		_, encoded, ok := strings.Cut(file, "\nRUN ")
 		if !ok {
 			t.Fatal("missing gem installation command")

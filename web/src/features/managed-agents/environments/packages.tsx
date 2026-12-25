@@ -1,6 +1,6 @@
 import { documentationHref } from '../../../shared/documentation';
 import { ArrowUpRight, Plus, X } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useState } from 'react';
 import { useI18n } from '../../../shared/i18n';
 import { Button } from '../../../shared/ui/button';
 import { FieldError } from '../../../shared/ui/field';
@@ -10,13 +10,7 @@ import { EnvironmentSection, type EnvironmentFieldsProps } from './fields';
 import { addPackage, packageManagers } from './model';
 import { PackageIcon } from './package-icon';
 
-export function EnvironmentPackages({
-  values,
-  onChange,
-  errors,
-  readOnly,
-  status,
-}: EnvironmentFieldsProps & { status?: ReactNode }) {
+export function EnvironmentPackages({ values, onChange, errors, readOnly }: EnvironmentFieldsProps) {
   const { locale, msg } = useI18n();
   const [expanded, setExpanded] = useState<string[]>([]);
   const active = packageManagers.filter(
@@ -25,7 +19,6 @@ export function EnvironmentPackages({
   return (
     <EnvironmentSection
       title={msg('managedAgents.environments.packages.title', 'Packages')}
-      status={status}
       description={msg('environmentPage.packagesDescription', 'Installed into the container before sessions start.')}
     >
       <div className="space-y-4">

@@ -11,6 +11,7 @@
 - `/opt/rclone/rclone-filestore` 存在、是 Linux 可执行文件，并支持 `multimount --config <path>`。
 - Sandbox 具有 rclone-filestore 创建五个固定 FUSE mount、以及最多 8 个 `/mnt/memory/{slug}` 附加 mount 所需的设备、capability 和 mount namespace 权限。
 - `/usr/local/bin/environment-manager` 与 `/opt/claude-code/bin/claude` 必须可执行；Manager 入口固定为前者，Claude 路径仍可通过 `environment_runner.claude_path` 配置。配置 `environment_runner.manager_artifact` 后，可以下发制品，或在声明目标版本时复用版本足够新的 Manager，见下文“Environment Manager 独立升级”。
+- 使用 `config.runtimes` 的预构建要求基础镜像在 PATH 中提供 `mise`，并通过 `ENV` 与登录 profile 设置 `MISE_DATA_DIR=/opt/mise`；镜像本身不预装任何 mise 工具。缺少 mise 时预构建以明确错误失败，会话不受影响。详见 `environment-package-provisioning.md` 的「语言版本」。
 - 配置 Manager 制品时，镜像必须提供 `sh`、`sha256sum`、`cut`、`chmod`、`mv`、`ln`、`mktemp`、`rm`、`rmdir`，并允许 Runner 写入和执行 `/opt/env-runner/`，以及修改 `/usr/local/bin/` 目录。
 - `rclone-filestore multimount` 可以创建 `/mnt/user-data/outputs`、`/mnt/session/uploads`、`/mnt/transcripts`、`/mnt/user-data/tool_results` 和 `/root/.claude/skills` 的挂载点，并能在配置包含 memory store 时创建 `/mnt/memory/{slug}`；同时必须能写入 `/tmp`，且允许 Runner 在本地盘创建 `/mnt/memory`。
 - Runner 必须能创建 `/mnt/session`，并将 `/mnt/session/outputs` 软链到 `/mnt/user-data/outputs`。标准输出路径若已存在，只接受目标一致的软链或空目录；其他内容停止启动并保留数据。

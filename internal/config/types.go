@@ -35,6 +35,7 @@ type Config struct {
 	Storage                  StorageConfig              `yaml:"storage"`
 	Batch                    BatchConfig                `yaml:"batch"`
 	SandboxLifecycle         SandboxLifecycleConfig     `yaml:"sandbox_lifecycle"`
+	EnvironmentTerminal      EnvironmentTerminalConfig  `yaml:"environment_terminal"`
 	SessionPorts             SessionPortsConfig         `yaml:"session_ports"`
 	E2B                      E2BConfig                  `yaml:"e2b"`
 	EnvironmentRunner        EnvironmentRunnerConfig    `yaml:"environment_runner"`
@@ -365,6 +366,14 @@ type SandboxLifecycleConfig struct {
 	Enabled     bool          `yaml:"enabled"`
 	DryRun      bool          `yaml:"dry_run"`
 	IdleTimeout time.Duration `yaml:"idle_timeout"`
+}
+
+type EnvironmentTerminalConfig struct {
+	Enabled       bool          `yaml:"enabled"`
+	IdleTimeout   time.Duration `yaml:"idle_timeout"`
+	DetachTimeout time.Duration `yaml:"detach_timeout"`
+	MaxDuration   time.Duration `yaml:"max_duration"`
+	MaxPerUser    int           `yaml:"max_per_user"`
 }
 
 type TranscriptArchiveConfig struct {

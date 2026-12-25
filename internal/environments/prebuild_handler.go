@@ -15,10 +15,18 @@ import (
 
 func (h *Handler) WithPrebuilds(prebuilds *Prebuilds) *Handler { h.prebuilds = prebuilds; return h }
 
+func autoPrebuildRequested(r *http.Request) bool {
+	return r.Header.Get("X-OMA-Auto-Prebuild") != "false"
+}
+
 func (h *Handler) createEnvironment(ctx context.Context, next db.Environment) (db.Environment, error) {
+	return h.createEnvironmentWithBuild(ctx, next, true)
+}
+
+func (h *Handler) createEnvironmentWithBuild(ctx context.Context, next db.Environment, autoBuild bool) (db.Environment, error) {
 	var result db.Environment
 	err := h.db.EnvironmentTransaction(ctx, func(tx *yourbatis.Tx) error {
-		if err := h.prebuilds.reconcilePrebuild(ctx, tx, nil, &next); err != nil {
+		if err := h.prebuilds.reconcilePrebuildMode(ctx, tx, nil, &next, autoBuild); err != nil {
 			return err
 		}
 		var err error
@@ -28,7 +36,7 @@ func (h *Handler) createEnvironment(ctx context.Context, next db.Environment) (d
 	return result, err
 }
 
-func (h *Handler) updateEnvironment(ctx context.Context, workspace, id string, body environmentMutationRequest) (db.Environment, bool, error) {
+func (h *Handler) updateEnvironment(ctx context.Context, workspace, id string, body environmentMutationRequest, autoBuild bool) (db.Environment, bool, error) {
 	var result db.Environment
 	var changed bool
 	err := h.db.EnvironmentTransaction(ctx, func(tx *yourbatis.Tx) error {
@@ -41,7 +49,7 @@ func (h *Handler) updateEnvironment(ctx context.Context, workspace, id string, b
 			return err
 		}
 		if len(body.Config) > 0 {
-			if err := h.prebuilds.reconcilePrebuild(ctx, tx, &current, &next); err != nil {
+			if err := h.prebuilds.reconcilePrebuildMode(ctx, tx, &current, &next, autoBuild); err != nil {
 				return err
 			}
 		}
@@ -93,17 +101,19 @@ func (h *Handler) applyEnvironmentMutation(current db.Environment, body environm
 }
 
 type prebuildResponse struct {
-	CreatedAt       *time.Time `json:"created_at"`
-	FinishedAt      *time.Time `json:"finished_at"`
-	JobID           string     `json:"job_id"`
-	Stage           string     `json:"stage"`
-	State           string     `json:"state"`
-	Message         string     `json:"message"`
-	CanStart        bool       `json:"can_start"`
-	CanCancel       bool       `json:"can_cancel"`
-	HasImageLogs    bool       `json:"image_logs"`
-	HasTemplateLogs bool       `json:"template_logs"`
-	ImageSkipped    bool       `json:"image_skipped"`
+	CreatedAt            *time.Time `json:"created_at"`
+	FinishedAt           *time.Time `json:"finished_at"`
+	JobID                string     `json:"job_id"`
+	Stage                string     `json:"stage"`
+	State                string     `json:"state"`
+	Message              string     `json:"message"`
+	ActiveTemplateSource string     `json:"active_template_source,omitempty"`
+	CanStart             bool       `json:"can_start"`
+	CanRebuild           bool       `json:"can_rebuild"`
+	CanCancel            bool       `json:"can_cancel"`
+	HasImageLogs         bool       `json:"image_logs"`
+	HasTemplateLogs      bool       `json:"template_logs"`
+	ImageSkipped         bool       `json:"image_skipped"`
 }
 
 func (h *Handler) requestPrebuildEnvironment(r *http.Request) (db.Environment, error) {
@@ -135,7 +145,12 @@ func (h *Handler) requestPrebuild(r *http.Request) (db.Environment, prebuildTask
 }
 
 func (svc *Prebuilds) currentPrebuildResponse(env db.Environment, task prebuildTask) *prebuildResponse {
-	result := &prebuildResponse{Stage: task.stage(), State: task.state(), Message: task.output.Message}
+	result := &prebuildResponse{
+		Stage:                task.stage(),
+		State:                task.state(),
+		Message:              task.output.Message,
+		ActiveTemplateSource: string(environmentTemplateSource(env)),
+	}
 	mutable := svc != nil && svc.cfg.Enabled && env.ArchivedAt == nil
 	providerMatches := svc != nil && task.job != nil && task.job.Args.ProviderKey == svc.providerKey
 	if task.job == nil {
@@ -155,8 +170,11 @@ func (svc *Prebuilds) currentPrebuildResponse(env db.Environment, task prebuildT
 	result.CanCancel = mutable && providerMatches && task.active() && !task.output.Submitting && !task.output.CancelRequested && (task.ref() == "" || svc.capabilities(task.stage()).Cancel)
 	applyEnvironmentReadiness(result, env, task)
 	result.CanStart = mutable && !task.active() && result.State != "ready" && task.output.TemplateID == ""
+	result.CanRebuild = mutable && (!task.active() || task.resolvedFor(env)) && rebuildableStates[result.State]
 	return result
 }
+
+var rebuildableStates = map[string]bool{"ready": true, "failed": true, "cancelled": true, "unknown": true}
 
 func applyEnvironmentReadiness(result *prebuildResponse, env db.Environment, task prebuildTask) {
 	switch {
@@ -180,7 +198,11 @@ func (h *Handler) getPrebuild(w http.ResponseWriter, r *http.Request) error {
 			return prebuildError(err)
 		}
 		if spec != nil {
-			result = &prebuildResponse{State: "idle", CanStart: h.prebuilds != nil && h.prebuilds.cfg.Enabled && env.ArchivedAt == nil}
+			result = &prebuildResponse{
+				State:                "idle",
+				ActiveTemplateSource: string(environmentTemplateSource(env)),
+				CanStart:             h.prebuilds != nil && h.prebuilds.cfg.Enabled && env.ArchivedAt == nil,
+			}
 		}
 	} else {
 		result = h.prebuilds.currentPrebuildResponse(env, task)
@@ -218,6 +240,18 @@ func (h *Handler) startPrebuild(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	if err := h.prebuilds.StartOrRetryPrebuild(r.Context(), env); err != nil {
+		return prebuildError(err)
+	}
+	w.WriteHeader(http.StatusAccepted)
+	return nil
+}
+
+func (h *Handler) rebuildPrebuild(w http.ResponseWriter, r *http.Request) error {
+	env, err := h.requestPrebuildEnvironment(r)
+	if err != nil {
+		return err
+	}
+	if err := h.prebuilds.RebuildPrebuild(r.Context(), env); err != nil {
 		return prebuildError(err)
 	}
 	w.WriteHeader(http.StatusAccepted)

@@ -219,6 +219,8 @@ func TestRequestTelemetryPolicyFollowsServerRoutes(t *testing.T) {
 		{http.MethodGet, "/v1/sessions/sesn_a/threads/sthr_a/stream", unobservedRequest},
 		{http.MethodGet, "/web-api/sessions/sesn_a/stream", unobservedRequest},
 		{http.MethodGet, "/v1/code/upstreamproxy/ws", unobservedRequest},
+		{http.MethodGet, "/api/console/organizations/org_a/workspaces/wrkspc_a/environments/env_a/terminal", unobservedRequest},
+		{http.MethodGet, "/api/console/organizations/org_a/workspaces/wrkspc_a/environments/options", tracedRequest},
 		{http.MethodGet, "/v1/code/sessions/cse_a/worker/events/stream", unobservedRequest},
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/otlp/v1/logs", unobservedRequest},
 		{http.MethodPost, "/v1/code/sessions/cse_a/worker/otlp/v1/traces", unobservedRequest},

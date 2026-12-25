@@ -387,6 +387,25 @@ Supported package managers:
 | `npm`   | Node.js (npm)             | `"express@4.18.0"`                          |
 | `pip`   | Python (pip)              | `"pandas==2.2.0"`                           |
 
+### Runtimes and build tools
+
+`runtimes` is an OMA extension field that overrides language or build tool versions from the base image defaults. Preset versions and numeric custom versions (such as `20.18.1`, `3.11.9`, or `3.8.6`) are supported:
+
+- Languages: `java` (presets `8`, `11`, `17`, `21`), `python`, `node`, `go`, `rust`, and `bun`; `ruby`, `php`, and `gcc` stay fixed at the base image versions.
+- Build tools: `maven`, `gradle`, and `pnpm`.
+
+```json
+{
+  "type": "cloud",
+  "runtimes": {"java": "17", "maven": "3.8", "node": "20.18.1"}
+}
+```
+
+- Selected versions are installed into the template during the environment prebuild. Login shells and ordinary processes use the selected binaries along with `JAVA_HOME`, `GOROOT`, `MAVEN_HOME`, `GRADLE_HOME`, and `VIRTUAL_ENV`. Sessions never install runtimes at startup. When deployment `environment_packages` configures APT, Maven, or npm mirrors, Java, Maven, and pnpm reuse those mirrors automatically.
+- Changing versions triggers a rebuild (sending `X-OMA-Auto-Prebuild: false` saves without automatically enqueueing a build). Until a build finishes, new sessions keep using the last successfully built template; if they fall back to the default template, the image default versions apply.
+- A nonempty `runtimes` requires environment prebuilds, and `self_hosted` environments do not support it; both return 400. On update the object is replaced as a whole, and `null` or `{}` clears it.
+- When specifying a major or minor version, the patch version is resolved at build time. To pick up a newer patch, click "Rebuild".
+
 ### Init script, resources, and environment variables
 
 The init script field on the Create Environment page (shown in Chinese; the command is a placeholder):
@@ -408,7 +427,18 @@ Cloud environment `config` also supports:
 - `resources` sets template CPU (millicores), memory (MiB), and writable disk (GiB). Each value must be a positive integer; availability and limits depend on deployment configuration.
 - `environment` contains string variables injected at sandbox creation, limited to 64 entries and 64 KiB total for names and values. Names must match `[A-Za-z_][A-Za-z0-9_]*`; values cannot contain NUL. Platform variables take precedence on name collisions. Values appear in API responses; do not store secrets here.
 
-A nonempty `init_script` or `resources` requires environment prebuilds to be enabled, otherwise creation or update returns 400. Changing packages, script, or resources triggers a rebuild; changing only environment variables, networking, name, or description does not. Clearing all three returns the environment to the default template. During a rebuild, and after a failed or canceled one, new sessions keep using the last successfully built template, including its previous script results and resource sizes, as long as its packages match the current list. When the packages differ, or before the first successful build, sandboxes start from the default template, install packages at startup, and `init_script` and `resources` do not apply. When prebuilds are disabled, changing packages returns the environment to the default template. On update, each field replaces the previous value; omission preserves it, while `null`, an empty string (script), or an empty object (resources or variables) clears it.
+A nonempty `init_script`, `resources`, or `runtimes` requires environment prebuilds to be enabled, otherwise creation or update returns 400. Changing packages, script, resources, or language versions triggers a rebuild; changing only environment variables, networking, name, or description does not. Clearing all four returns the environment to the default template. During a rebuild, and after a failed or canceled one, new sessions keep using the last successfully built template, including its previous script results and resource sizes, as long as its packages match the current list. When the packages differ, or before the first successful build, sandboxes start from the default template, install packages at startup, and `init_script` and `resources` do not apply. When prebuilds are disabled, changing packages returns the environment to the default template. On update, each field replaces the previous value; omission preserves it, while `null`, an empty string (script), or an empty object (resources or variables) clears it.
+
+Preparation status appears next to the environment title and next to the packages heading. When a build fails or its outcome is unconfirmed, the dialog shows the reason directly. After a build has finished, failed, or been canceled, "Rebuild" builds again from the current configuration without reusing image layer cache (ordinary configuration edits reuse unchanged layers), which refreshes unpinned packages such as `@latest`; new sessions keep using the current template until the new one is ready. The matching endpoint is `POST /v1/environments/{id}/prebuild/rebuild`.
+
+### Web terminal
+
+When the deployment enables `environment_terminal`, a terminal control appears in the header of a cloud environment's page with two modes:
+
+- **Try & debug (`live`)**: starts a temporary sandbox from the base template and streams package source configuration, runtime switching, package installation, and `init_script` from your current form draft (or saved config) inside a docked resizable right-side panel. Even if a setup step fails, the sandbox stays open in `bash -l` for interactive debugging.
+- **Open built template (`template`)**: prepares a sandbox the same way a session does from the active built template (or default template) to verify the published environment.
+
+Before the shell prompt opens, a compact environment summary prints active and default runtime versions, package counts, and environment variable names (never values). Hiding the panel or disconnecting keeps the sandbox alive for up to `detach_timeout` (default 5 minutes) for seamless reattach; explicit stop, `exit`, idle timeout, maximum duration, or server shutdown destroys it immediately. Changes made in the terminal are not saved to the environment.
 
 ### Networking
 

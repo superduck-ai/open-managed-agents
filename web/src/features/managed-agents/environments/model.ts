@@ -29,6 +29,7 @@ export function environmentFormValues(entity?: EnvironmentApiResponse): Environm
       initScript: '',
       environmentRows: [],
       resources: { cpu: '', memory: '', disk: '' },
+      runtimes: {},
     };
   const values = environmentEditValues(entity);
   return {

@@ -54,6 +54,7 @@ type yamlConfig struct {
 	Storage                  StorageConfig              `yaml:"storage"`
 	Batch                    BatchConfig                `yaml:"batch"`
 	SandboxLifecycle         SandboxLifecycleConfig     `yaml:"sandbox_lifecycle"`
+	EnvironmentTerminal      EnvironmentTerminalConfig  `yaml:"environment_terminal"`
 	SessionPorts             SessionPortsConfig         `yaml:"session_ports"`
 	E2B                      E2BConfig                  `yaml:"e2b"`
 	EnvironmentRunner        EnvironmentRunnerConfig    `yaml:"environment_runner"`
@@ -176,6 +177,7 @@ func newYAMLConfig() yamlConfig {
 		EnvironmentPackages:   defaults.EnvironmentPackages,
 		TranscriptArchive:     defaults.TranscriptArchive,
 		SandboxLifecycle:      defaults.SandboxLifecycle,
+		EnvironmentTerminal:   defaults.EnvironmentTerminal,
 		SessionPorts:          defaults.SessionPorts,
 		EnvironmentRunner:     defaults.EnvironmentRunner,
 		Pricing:               defaults.Pricing,
@@ -246,6 +248,7 @@ func (input yamlConfig) resolve() Config {
 		EnvironmentPackages:   input.EnvironmentPackages,
 		TranscriptArchive:     input.TranscriptArchive,
 		SandboxLifecycle:      input.SandboxLifecycle,
+		EnvironmentTerminal:   input.EnvironmentTerminal,
 		SessionPorts:          input.SessionPorts,
 		EnvironmentRunner:     input.EnvironmentRunner,
 		Pricing:               input.Pricing,

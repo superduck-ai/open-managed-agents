@@ -2,6 +2,7 @@ package environments
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -119,6 +120,10 @@ func (task prebuildTask) state() string {
 	}
 	return "queued"
 }
+func (task prebuildTask) resolvedFor(env db.Environment) bool {
+	return task.output.TemplateID != "" && environmentTemplateSource(env) == templateSourceCurrent
+}
+
 func (task prebuildTask) active() bool {
 	return task.job != nil && task.job.State != rivertype.JobStateCompleted && task.job.State != rivertype.JobStateCancelled && task.job.State != rivertype.JobStateDiscarded
 }
@@ -179,7 +184,7 @@ func decodePrebuildTask(row *rivertype.JobRow) (prebuildTask, error) {
 
 // The environment update and job insertion commit together. Each job owns
 // an immutable Dockerfile and a unique image tag, even for identical packages.
-func (svc *Prebuilds) enqueue(ctx context.Context, tx *yourbatis.Tx, env *db.Environment, spec *environmentBuildSpec) error {
+func (svc *Prebuilds) enqueue(ctx context.Context, tx *yourbatis.Tx, env *db.Environment, spec *environmentBuildSpec, nonce string) error {
 	if svc.client == nil {
 		return errPrebuildUnavailable
 	}
@@ -192,7 +197,7 @@ func (svc *Prebuilds) enqueue(ctx context.Context, tx *yourbatis.Tx, env *db.Env
 		Packages:        resolvedPackagesArg(spec.Packages),
 	}
 	if spec.needsImage() {
-		args.Dockerfile = templateDockerfile(svc.cfg.Image.BaseImage, spec, svc.packages)
+		args.Dockerfile = templateDockerfile(svc.cfg.Image.BaseImage, nonce, spec, svc.packages)
 	} else {
 		args.BaseImage = svc.cfg.Image.BaseImage
 	}
@@ -208,6 +213,10 @@ func (svc *Prebuilds) enqueue(ctx context.Context, tx *yourbatis.Tx, env *db.Env
 }
 
 func (svc *Prebuilds) reconcilePrebuild(ctx context.Context, tx *yourbatis.Tx, current *db.Environment, next *db.Environment) error {
+	return svc.reconcilePrebuildMode(ctx, tx, current, next, true)
+}
+
+func (svc *Prebuilds) reconcilePrebuildMode(ctx context.Context, tx *yourbatis.Tx, current *db.Environment, next *db.Environment, autoBuild bool) error {
 	spec, err := decodeEnvironmentBuildSpec(next.Config)
 	if err != nil {
 		return err
@@ -230,10 +239,10 @@ func (svc *Prebuilds) reconcilePrebuild(ctx context.Context, tx *yourbatis.Tx, c
 	if active.ResolvedBuildJobID != nil && spec != nil && next.ArchivedAt == nil && enabled {
 		copyResolution(next, active)
 	}
-	if spec == nil || next.ArchivedAt != nil || !enabled {
+	if spec == nil || next.ArchivedAt != nil || !enabled || !autoBuild {
 		return nil
 	}
-	return svc.enqueue(ctx, tx, next, spec)
+	return svc.enqueue(ctx, tx, next, spec, "")
 }
 
 // During a rolling deployment an older instance binds a finished build by writing only
@@ -317,15 +326,26 @@ func (svc *Prebuilds) persistCheckpoint(ctx context.Context, task *prebuildTask)
 }
 
 func (svc *Prebuilds) StartOrRetryPrebuild(ctx context.Context, env db.Environment) error {
+	return svc.startPrebuild(ctx, env, false)
+}
+
+func (svc *Prebuilds) RebuildPrebuild(ctx context.Context, env db.Environment) error {
+	return svc.startPrebuild(ctx, env, true)
+}
+
+func (svc *Prebuilds) startPrebuild(ctx context.Context, env db.Environment, rebuild bool) error {
 	return svc.withLockedEnvironment(ctx, env, func(tx *yourbatis.Tx, current db.Environment) error {
-		if environmentTemplateSource(current) == templateSourceCurrent {
+		if !rebuild && environmentTemplateSource(current) == templateSourceCurrent {
 			return nil
 		}
 		task, err := svc.loadCurrentPrebuild(ctx, tx, current)
 		if err != nil {
 			return err
 		}
-		if task.active() {
+		if task.active() && !task.resolvedFor(current) {
+			if rebuild {
+				return errPrebuildConflict
+			}
 			return nil
 		}
 		spec, err := decodeEnvironmentBuildSpec(current.Config)
@@ -335,7 +355,12 @@ func (svc *Prebuilds) StartOrRetryPrebuild(ctx context.Context, env db.Environme
 		if spec == nil {
 			return errPrebuildConflict
 		}
-		if err := svc.enqueue(ctx, tx, &current, spec); err != nil {
+		current = withLegacyResolution(current)
+		nonce := ""
+		if rebuild {
+			nonce = newPrebuildNonce()
+		}
+		if err := svc.enqueue(ctx, tx, &current, spec, nonce); err != nil {
 			return err
 		}
 		current.UpdatedAt = time.Now().UTC()
@@ -400,12 +425,12 @@ func (svc *Prebuilds) readLogs(ctx context.Context, task prebuildTask, stage, cu
 	return svc.templates.ReadLogs(ctx, task.output.TemplateJobRef, cursor)
 }
 
-func templateDockerfile(base string, spec *environmentBuildSpec, sources config.EnvironmentPackageConfig) string {
+func templateDockerfile(base, nonce string, spec *environmentBuildSpec, sources config.EnvironmentPackageConfig) string {
 	packages := spec.Packages
 	if packages == nil {
 		packages = emptyPackages()
 	}
-	dockerfile := packageDockerfile(base, packages, sources)
+	dockerfile := dockerfileHeader(base, nonce) + aptMirrorInstruction(sources) + runtimeDockerfile(spec.Runtimes, sources) + packageInstructions(packages, sources)
 	initScript := spec.InitScript
 	if persist := packageSourcePersistScript(sources); persist != "" {
 		encoded, _ := json.Marshal([]string{"sh", "-c", persist})
@@ -434,17 +459,28 @@ func (svc *Prebuilds) templateInput(resources templateResources) templateBuildIn
 	return input
 }
 
-func packageDockerfile(base string, packages *environmentPackages, sources config.EnvironmentPackageConfig) string {
+func dockerfileHeader(base, nonce string) string {
+	header := fmt.Sprintf("FROM --platform=linux/amd64 %s\n", base)
+	if nonce != "" {
+		header += "ARG OMA_PREBUILD_NONCE=" + nonce + "\n"
+	}
+	return header + "USER root\nWORKDIR /home/user\n"
+}
+
+func aptMirrorInstruction(sources config.EnvironmentPackageConfig) string {
+	if sources.APT.MirrorURL == "" {
+		return ""
+	}
+	return dockerfileRun(aptMirrorBuildCommand(sources.APT.MirrorURL))
+}
+
+func packageInstructions(packages *environmentPackages, sources config.EnvironmentPackageConfig) string {
 	var output strings.Builder
-	fmt.Fprintf(&output, "FROM --platform=linux/amd64 %s\nUSER root\nWORKDIR /home/user\n", base)
 	run := func(command []string) {
 		encoded, _ := json.Marshal(command)
 		output.WriteString("RUN ")
 		output.Write(encoded)
 		output.WriteByte('\n')
-	}
-	if sources.APT.MirrorURL != "" {
-		run(aptMirrorBuildCommand(sources.APT.MirrorURL))
 	}
 	batch := func(prefix, specs []string) {
 		if len(specs) > 0 {
@@ -473,6 +509,12 @@ func packageDockerfile(base string, packages *environmentPackages, sources confi
 	batch(append(npmCommand, "--"), packages.NPM)
 	batch(packageInstallEnvironment("PIP_INDEX_URL", sources.PIP.IndexURL, []string{"pip", "install"}), packages.PIP)
 	return output.String()
+}
+
+func newPrebuildNonce() string {
+	var nonce [12]byte
+	_, _ = rand.Read(nonce[:])
+	return hex.EncodeToString(nonce[:])
 }
 
 func packageInstallEnvironment(key, value string, command []string) []string {

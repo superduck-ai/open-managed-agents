@@ -1,10 +1,29 @@
 import { useState } from 'react';
-import { LoaderCircle } from 'lucide-react';
+import { ChevronRight, LoaderCircle } from 'lucide-react';
 import { useI18n } from '../../../shared/i18n';
 import { Button } from '../../../shared/ui/button';
 import { DialogContent, DialogHeader, DialogTitle, DialogDescription } from '../../../shared/ui/dialog';
-import { prebuildIsActive, prebuildStepState, type PrebuildStage, type EnvironmentPrebuild } from './prebuild';
-import { PrebuildIcon, PrebuildLabel, PrebuildTime, PrebuildDuration, PrebuildStateText } from './prebuild-display';
+import {
+  defaultPrebuildStage,
+  isGenericPrebuildFailure,
+  prebuildAction,
+  prebuildFailure,
+  prebuildIsActive,
+  prebuildStepState,
+  type EnvironmentPrebuild,
+  type PrebuildAction as PrebuildActionKind,
+  type PrebuildStage,
+} from './prebuild';
+import {
+  PrebuildDuration,
+  PrebuildIcon,
+  PrebuildLabel,
+  PrebuildStateText,
+  PrebuildTemplateNotice,
+  PrebuildTime,
+  prebuildActionLabel,
+  prebuildStageLabel,
+} from './prebuild-display';
 import { EnvironmentPrebuildLogs } from './prebuild-logs';
 
 type PrebuildActions = {
@@ -12,7 +31,7 @@ type PrebuildActions = {
   readOnly?: boolean;
   busy: boolean;
   error: boolean;
-  onAction: (action: 'start' | 'cancel') => void;
+  onAction: (action: PrebuildActionKind) => void;
 };
 
 export function EnvironmentPrebuildDialog({
@@ -26,16 +45,17 @@ export function EnvironmentPrebuildDialog({
   const { msg } = useI18n();
   const { prebuild } = actions;
   return (
-    <DialogContent className="environment-prebuild-panel flex h-[min(620px,85dvh)] flex-col gap-0 overflow-hidden p-0 text-foreground sm:max-w-4xl">
+    <DialogContent className="environment-prebuild-panel flex h-[min(640px,85dvh)] flex-col gap-0 overflow-hidden p-0 text-foreground sm:max-w-4xl">
       <DialogHeader className="shrink-0 px-5 pt-5 pb-3 pr-12">
-        <DialogTitle>{msg('environmentPrebuild.title', 'Package preparation')}</DialogTitle>
+        <DialogTitle>{msg('environmentPrebuild.title', 'Environment build')}</DialogTitle>
         <DialogDescription className="sr-only">
-          {msg('environmentPrebuild.dialogDescription', 'Preparation status and logs for the saved packages.')}
+          {msg('environmentPrebuild.dialogDescription', 'Build status and logs for the saved environment.')}
         </DialogDescription>
       </DialogHeader>
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t-[0.5px] border-border px-5 py-3">
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
           <PrebuildLabel state={prebuild.state} />
+          <PrebuildTemplateNotice prebuild={prebuild} />
           <span className="text-muted-foreground">
             <PrebuildTime prebuild={prebuild} />
           </span>
@@ -60,21 +80,18 @@ export function EnvironmentPrebuildDialog({
 
 function PrebuildAction({ prebuild, readOnly, busy, onAction }: PrebuildActions) {
   const { msg } = useI18n();
-  if (readOnly || (!prebuild.canStart && !prebuild.canCancel)) return null;
+  const action = prebuildAction(prebuild);
+  if (readOnly || !action) return null;
   return (
     <Button
       type="button"
-      variant="outline"
+      variant={action === 'cancel' ? 'destructive' : 'outline'}
       size="sm"
       disabled={busy}
-      onClick={() => onAction(prebuild.canCancel ? 'cancel' : 'start')}
+      onClick={() => onAction(action)}
     >
       {busy ? <LoaderCircle aria-hidden className="animate-spin motion-reduce:animate-none" /> : null}
-      {prebuild.canCancel
-        ? msg('common.cancel', 'Cancel')
-        : prebuild.state === 'idle'
-          ? msg('environmentPrebuild.start', 'Prepare now')
-          : msg('common.retry', 'Retry')}
+      {prebuildActionLabel(prebuild, action, msg)}
     </Button>
   );
 }
@@ -107,40 +124,50 @@ function PrebuildRun({
   workspaceId: string;
 }) {
   const { msg } = useI18n();
-  const [selectedStage, setStage] = useState<PrebuildStage | null>(null);
-  const stage = selectedStage ?? (prebuild.stage || 'image');
+  const [selection, setSelection] = useState<{ stage: PrebuildStage; state: string } | null>(null);
+  const stage = selection && selection.state === prebuild.state ? selection.stage : defaultPrebuildStage(prebuild);
+  const setStage = (value: PrebuildStage) => setSelection({ stage: value, state: prebuild.state });
   const hasLogs = stage === 'image' ? prebuild.hasImageLogs : prebuild.hasTemplateLogs;
-  const failure =
-    stage === prebuild.stage && (prebuild.state === 'failed' || prebuild.state === 'unknown') && prebuild.message;
-  const stageLabel = (value: PrebuildStage) =>
-    value === 'image'
-      ? msg('environmentPrebuild.image', 'Build image')
-      : msg('environmentPrebuild.template', 'Build template');
+  const failure = stage === (prebuild.stage || 'image') ? prebuildFailure(prebuild) : '';
   return (
-    <div className="flex min-h-0 flex-1 flex-col border-t-[0.5px] border-border sm:flex-row">
+    <div className="flex min-h-0 flex-1 flex-col border-t-[0.5px] border-border">
       <div
         aria-label={msg('environmentPrebuild.stages', 'Build stages')}
-        className="flex shrink-0 gap-1 border-b-[0.5px] border-border p-2 sm:w-44 sm:flex-col sm:border-r-[0.5px] sm:border-b-0"
+        className="flex shrink-0 flex-wrap items-center gap-1.5 border-b-[0.5px] border-border bg-muted/20 px-4 py-2"
       >
-        {(['image', 'template'] as const).map((value) => (
-          <Button
-            key={value}
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-pressed={stage === value}
-            className={`min-w-0 flex-1 justify-start sm:flex-none ${stage === value ? 'bg-muted' : 'text-muted-foreground'}`}
-            onClick={() => setStage(value)}
-          >
-            <PrebuildIcon state={prebuildStepState(prebuild, value)} />
-            {stageLabel(value)}
-            <span className="sr-only">
-              <PrebuildStateText state={prebuildStepState(prebuild, value)} />
-            </span>
-          </Button>
+        {(['image', 'template'] as const).map((value, index) => (
+          <div key={value} className="flex items-center gap-1.5">
+            {index > 0 ? <ChevronRight className="size-3.5 text-muted-foreground" aria-hidden /> : null}
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              aria-pressed={stage === value}
+              className={
+                stage === value
+                  ? 'bg-background text-foreground shadow-[var(--shadow-raised)]'
+                  : 'text-muted-foreground'
+              }
+              onClick={() => setStage(value)}
+            >
+              <PrebuildIcon state={prebuildStepState(prebuild, value)} />
+              {prebuildStageLabel(value, msg)}
+              <span className="sr-only">
+                <PrebuildStateText state={prebuildStepState(prebuild, value)} />
+              </span>
+            </Button>
+          </div>
         ))}
       </div>
-      <section aria-label={stageLabel(stage)} className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <section aria-label={prebuildStageLabel(stage, msg)} className="flex min-h-0 min-w-0 flex-1 flex-col">
+        {failure && hasLogs && !isGenericPrebuildFailure(failure) ? (
+          <p
+            role="alert"
+            className="max-h-32 shrink-0 overflow-auto whitespace-pre-wrap break-words border-b-[0.5px] border-border bg-[var(--red-a2)] px-4 py-2.5 font-mono text-xs text-destructive"
+          >
+            {failure}
+          </p>
+        ) : null}
         {hasLogs && prebuild.jobId ? (
           <EnvironmentPrebuildLogs
             key={stage}
@@ -150,7 +177,7 @@ function PrebuildRun({
             stage={stage}
           />
         ) : failure ? (
-          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words bg-muted/30 p-4 font-mono text-xs leading-relaxed">
+          <pre className="min-h-0 flex-1 overflow-auto whitespace-pre-wrap break-words bg-muted/30 p-4 font-mono text-xs leading-relaxed text-destructive">
             {failure}
           </pre>
         ) : (

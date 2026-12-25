@@ -247,3 +247,35 @@ OMA 根据实际调用提供的凭据变量及目标域名解析可用客户端�
 群聊中的工具授权卡同样私发给原消息发送者，停止对话操作保留在群内，授权成功后先在原群或原话题开始续答，再尝试更新一次私聊授权卡。私卡更新失败只记录告警，群聊继续接收后续结果。飞书私聊使用连接配置中的服务名称。原回复停在请求授权处，蓝色连接卡单独发在其下。回调确认个人 Vault 中的凭据后，连接卡原地变绿，后续结果写入下方的新回复。渠道保留原交付回执，授权结果通过原生会话输入交还工具。
 
 等待期间 Brain 重启，接手的 Worker 从原会话事件补读与调用 ID、目标连接匹配的授权结果。Bash 按原沙箱调用 ID 取回执行结果，未提交的调用以未启动收尾。MCP 首次连接恢复只做工具发现。已注册 MCP 工具需要重新授权时，只有只读调用或明确尚未转发的调用才能继续。恢复时核对工具定义与获准参数，使用原生检查点记录授权后派发的位置。结果未知时保留不确定状态，交由用户核对。
+
+### 出口 MITM 代理按需拦截（免 CLI 安装适配器）
+
+渠道配置个人 OAuth 客户端（`personal_oauth_providers` / `pairing_oauth_provider`）后，不再要求用户在 Environment `init_script` 中手动安装 CLI 包装脚本。在保持不修改 Environment Manager 与基础镜像的前提下，通过出口 MITM 代理统一完成首次缺失与事中失效的按需授权拦截，并严格隔离非渠道会话：
+
+```mermaid
+sequenceDiagram
+    participant R as OMA Runner
+    participant S as 沙箱 CLI
+    participant M as 出口 MITM 代理
+    participant C as 渠道 QueueOAuthTurn
+
+    R->>S: 渠道配对会话启动：预注入未授权占位符 (oma_ph_od_...)
+    S->>M: HTTPS 请求目标域名 (Header 含 oma_ph_od_...)
+    M->>M: 命中 allowed_hosts + 占位符，实时查个人 Vault
+    alt Vault 已存在有效凭证
+        M->>M: 替换为真实 token 并放行（免重启沙箱）
+    else 缺失或刷新永久失败，且当前轮次为渠道入站驱动
+        M->>C: 触发 QueueOAuthTurn (NextTurn=true) 幂等发卡
+        M-->>S: 阻断出站并返回 401 提示结束本轮
+    else 非渠道会话 / Web 跨端续聊
+        M-->>S: 保持原有 502 fail-closed，不发卡
+    end
+```
+
+- **启动期预注入**：仅当会话为配对模式渠道会话（挂载个人 `oauth_vault_id` 且渠道配置了个人 OAuth 客户端）且 MITM 开启时，`Runner` 通过确定性派生函数 `PendingEnvOAuthPlaceholder(session.UUID, provider_key, secret_name)` 为个人 Vault 尚无同名凭证、非平台保留名、且无变量名歧义的 Provider 注入 `oma_ph_od_...` 占位符。Web 与 API 发起的新建会话完全跳过，不注入任何未授权占位符。
+- **MITM 拦截与免重启映射**：
+  - 未携带 `oma_ph_od_` 的普通请求零额外开销；
+  - 携带 `oma_ph_od_` 时，MITM 代理校验目标 `host:port` 命中该 Provider 的允许域名后，先实时查询当前 Session 绑定的个人 Vault：若用户已完成授权且凭证可用，直接通过 `MITMEgress.ResolveEnvOAuthToken` 替换为真实 token 放行，无需重启沙箱或刷新沙箱环境变量；
+  - 若凭证仍缺失，或已有凭证在出站替换阶段因刷新永久失败返回 `EnvOAuthAuthorizationRequiredError`（且不属于非 OAuth Vault 的受管共享凭证），在满足 `AllowsToolOAuth` 与 `ChannelOAuthOrigin`（最新 `user.message` 必须来自渠道入站而非 Web 跨端续聊）的条件下，调用 `QueueOAuthTurn` 排队发卡并在授权完成后自动发起下一轮续跑，同时阻断本次出站请求；
+  - `QueueOAuthTurn` 校验已泛化为按目标 Provider 的 `DefaultSecretName` 与 `DefaultAllowedHosts` 核验，同时覆盖飞书与自定义 OAuth 客户端；
+  - 不满足渠道资格或跨端 Web 续聊时，一律保持原有 `ErrSubstitutionRejected` 502 fail-closed 行为，不触发授权卡片。

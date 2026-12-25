@@ -1,0 +1,88 @@
+package codesessions
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net/http"
+	"testing"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
+)
+
+func TestHandleMITMPendingOAuthSkipsOrdinaryRequests(t *testing.T) {
+	handler := &Handler{logger: slog.Default()}
+	req, _ := http.NewRequest(http.MethodGet, "https://open.feishu.cn/open-apis/authen/v1/user_info", nil)
+	req.Header.Set("Authorization", "Bearer oma_ph_regular123")
+
+	outcome := handler.handleMITMPendingOAuth(t.Context(), upstreamProxyIdentity{}, "open.feishu.cn:443", "open.feishu.cn", req)
+	if outcome.action != mitmPendingNone {
+		t.Fatalf("action = %v, want mitmPendingNone", outcome.action)
+	}
+}
+
+func TestQueueMITMOAuthTurnRespectsChannelAvailability(t *testing.T) {
+	var captured OAuthRequest
+	service := &Service{}
+	service.WithToolOAuthAvailability(func(context.Context, db.CodeSession) bool { return false })
+	handler := &Handler{
+		service:         service,
+		logger:          slog.Default(),
+		prepareEnvOAuth: func(context.Context, db.VaultCredential) error { return nil },
+		oauthCredentials: func(_ context.Context, _ db.CodeSession, input OAuthRequest, _ func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
+			captured = input
+			return json.RawMessage(`{"authorization_pending":true}`), nil
+		},
+	}
+
+	if msg, ok := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_web"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing"); ok || msg != "" {
+		t.Fatalf("web session unexpectedly queued OAuth turn: ok=%v msg=%q", ok, msg)
+	}
+
+	service.WithToolOAuthAvailability(func(context.Context, db.CodeSession) bool { return true })
+	msg, ok := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_channel"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing")
+	if !ok || msg == "" {
+		t.Fatalf("expected channel session to queue OAuth turn, got ok=%v msg=%q", ok, msg)
+	}
+	if !captured.NextTurn || captured.Provider != "builtin:feishu" || captured.TargetHost != "open.feishu.cn" || captured.Reason != "missing" {
+		t.Fatalf("unexpected captured OAuthRequest: %+v", captured)
+	}
+
+	handler.oauthCredentials = func(context.Context, db.CodeSession, OAuthRequest, func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
+		return nil, errors.New("not a channel turn")
+	}
+	if msg, ok := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_channel"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing"); ok || msg != "" {
+		t.Fatalf("failed queue should return false, got ok=%v msg=%q", ok, msg)
+	}
+}
+
+func TestFindBoundEnvOAuthCredential(t *testing.T) {
+	scope := db.CredentialScope{
+		VaultIDs:     []string{"vlt_personal", "vlt_shared"},
+		PinBindings:  true,
+		OAuthVaultID: "vlt_personal",
+	}
+	feishu := db.VaultCredential{
+		ExternalID:      "vcrd_feishu",
+		VaultExternalID: "vlt_personal",
+		CredentialKey:   "LARKSUITE_CLI_USER_ACCESS_TOKEN",
+		AuthType:        "env_oauth",
+		Auth:            json.RawMessage(`{"type":"env_oauth","provider":"builtin:feishu","secret_name":"LARKSUITE_CLI_USER_ACCESS_TOKEN","placeholder":"oma_ph_123","networking":{"type":"limited","allowed_hosts":["open.feishu.cn"]},"injection_location":{"header":true,"body":false}}`),
+	}
+	got, blocked := findBoundEnvOAuthCredential(scope, []db.VaultCredential{feishu}, "builtin:feishu", "LARKSUITE_CLI_USER_ACCESS_TOKEN")
+	if blocked || got == nil || got.ExternalID != "vcrd_feishu" {
+		t.Fatalf("got = %+v, blocked = %v", got, blocked)
+	}
+
+	staticEnv := db.VaultCredential{
+		ExternalID:      "vcrd_env",
+		VaultExternalID: "vlt_personal",
+		CredentialKey:   "LARKSUITE_CLI_USER_ACCESS_TOKEN",
+		AuthType:        "environment_variable",
+		Auth:            json.RawMessage(`{"type":"environment_variable","secret_name":"LARKSUITE_CLI_USER_ACCESS_TOKEN"}`),
+	}
+	if got, blocked := findBoundEnvOAuthCredential(scope, []db.VaultCredential{staticEnv}, "builtin:feishu", "LARKSUITE_CLI_USER_ACCESS_TOKEN"); !blocked || got != nil {
+		t.Fatalf("expected pinned environment_variable conflict to block: got=%+v blocked=%v", got, blocked)
+	}
+}

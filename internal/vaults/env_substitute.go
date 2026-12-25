@@ -227,6 +227,15 @@ func (s *EgressSubstitutor) planEnvOAuthSubstitutions(
 				"credential_id", item.row.ExternalID,
 				"error", err,
 			)
+			if errors.Is(err, ErrEnvOAuthReauthorizationRequired) {
+				return nil, &EnvOAuthAuthorizationRequiredError{
+					ProviderKey: item.value.Provider,
+					SecretName:  item.value.SecretName,
+					VaultID:     item.row.VaultExternalID,
+					Reason:      "reauthorization_required",
+					Cause:       err,
+				}
+			}
 			return nil, substitutionRejected(err)
 		}
 		latest, err := decodeEnvOAuthCredentialAuth(item.row.Auth)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
 type OAuthContext struct {
@@ -78,6 +79,52 @@ func (s *Service) AllowedEnvOAuthProviders(ctx context.Context, code db.CodeSess
 		return codesessions.EnvOAuthAccess{}, err
 	}
 	return s.channelOAuthAccess(ctx, code.OrganizationUUID, code.WorkspaceUUID, metadata.ChannelID)
+}
+
+func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Session) ([]vaults.PendingEnvOAuthCandidate, error) {
+	if s.oauthProviders == nil || session.ArchivedAt != nil || session.Status == "terminated" || len(session.Metadata) == 0 {
+		return nil, nil
+	}
+	var metadata toolOAuthMetadata
+	if err := json.Unmarshal(session.Metadata, &metadata); err != nil {
+		return nil, nil
+	}
+	if metadata.ChannelID == "" || metadata.ScopeKey == "" || metadata.VaultID == "" || !slices.Contains(session.VaultIDs, metadata.VaultID) {
+		return nil, nil
+	}
+	channel, err := s.store.GetChannelRecordByID(ctx, session.OrganizationUUID, session.WorkspaceUUID, metadata.ChannelID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if !activePairingChannel(channel) || channel.DeletedAt != nil || channel.BindingStatus != "bound" ||
+		!allowsPersonalOAuth(channel, metadata.ChatType, metadata.ChatID, metadata.ActorID, metadata.ScopeKey) {
+		return nil, nil
+	}
+	mounts := parseChannelMounts(channel.Mounts)
+	if len(mounts.PersonalOAuthProviders) == 0 {
+		return nil, nil
+	}
+	candidates := make([]vaults.PendingEnvOAuthCandidate, 0, len(mounts.PersonalOAuthProviders))
+	for _, item := range mounts.PersonalOAuthProviders {
+		provider, err := s.oauthProviders.ResolveEnvOAuthProvider(ctx, item.Provider)
+		if err != nil {
+			continue
+		}
+		if !provider.Enabled || !provider.Configured || provider.DefaultSecretName == "" {
+			continue
+		}
+		candidates = append(candidates, vaults.PendingEnvOAuthCandidate{
+			ProviderKey:    provider.ProviderKey,
+			ProviderName:   provider.Name,
+			SecretName:     provider.DefaultSecretName,
+			NetworkingType: provider.NetworkingType,
+			AllowedHosts:   provider.DefaultAllowedHosts,
+		})
+	}
+	return candidates, nil
 }
 
 func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool {

@@ -78,6 +78,8 @@ type RunnerDependencies struct {
 	UpstreamProxyCACertificatePEM []byte
 }
 
+type PendingEnvOAuthResolver func(context.Context, db.Session) ([]vaults.PendingEnvOAuthCandidate, error)
+
 type Runner struct {
 	db                 *db.DB
 	provider           e2bruntime.Provider
@@ -88,6 +90,22 @@ type Runner struct {
 	managerArtifacts   *managerArtifactSource
 	logger             *slog.Logger
 	upstreamProxyCAPEM []byte
+	pendingEnvOAuthMu  sync.RWMutex
+	pendingEnvOAuth    PendingEnvOAuthResolver
+}
+
+func (r *Runner) WithPendingEnvOAuth(resolver PendingEnvOAuthResolver) *Runner {
+	r.pendingEnvOAuthMu.Lock()
+	r.pendingEnvOAuth = resolver
+	r.pendingEnvOAuthMu.Unlock()
+	return r
+}
+
+func (r *Runner) pendingEnvOAuthResolver() PendingEnvOAuthResolver {
+	r.pendingEnvOAuthMu.RLock()
+	resolver := r.pendingEnvOAuth
+	r.pendingEnvOAuthMu.RUnlock()
+	return resolver
 }
 
 type managedAgentLaunchPreparation struct {
@@ -806,6 +824,19 @@ func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session d
 	placeholders, err := vaults.PrepareEnvCredentialMount(r.cfg.CodeSession.UpstreamProxyMITMEnabled, credentials)
 	if err != nil {
 		return nil, err
+	}
+	if r.cfg.CodeSession.UpstreamProxyMITMEnabled {
+		if resolver := r.pendingEnvOAuthResolver(); resolver != nil {
+			candidates, err := resolver(ctx, session)
+			if err != nil {
+				r.logger.WarnContext(ctx, "resolve pending env oauth placeholders failed",
+					"session_id", session.ExternalID,
+					"error", err,
+				)
+			} else {
+				placeholders = vaults.MergePendingEnvOAuthPlaceholders(placeholders, session.UUID, candidates)
+			}
+		}
 	}
 	return placeholders, nil
 }

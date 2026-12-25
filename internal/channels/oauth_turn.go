@@ -11,12 +11,13 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 	"github.com/superduck-ai/open-managed-agents/internal/codesessions"
 	"github.com/superduck-ai/open-managed-agents/internal/db"
+	"github.com/superduck-ai/open-managed-agents/internal/networkpolicy"
 )
 
 const continueCLIMessage = "飞书个人授权已完成。请根据上一轮用户的原始要求，继续执行因等待授权而尚未执行的飞书 CLI 操作。不要重放整段脚本，不要重复已执行或结果不明的操作。"
 
 func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, request codesessions.OAuthRequest) error {
-	if request.SecretName != "LARKSUITE_CLI_USER_ACCESS_TOKEN" || request.TargetHost != "open.feishu.cn" || !s.AllowsToolOAuth(ctx, code) {
+	if !s.AllowsToolOAuth(ctx, code) {
 		return errOAuthProviderNotAllowed
 	}
 	_, meta, err := s.toolOAuthSession(ctx, code)
@@ -29,6 +30,9 @@ func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, reque
 	}
 	if !allowTurnProvider(record, request.Provider) {
 		return errOAuthProviderNotAllowed
+	}
+	if err := s.validateTurnProviderRequest(ctx, request); err != nil {
+		return err
 	}
 	scope := channelInputScope(record)
 	origin, err := s.store.ChannelOAuthOrigin(ctx, scope, meta.ScopeKey, code.SessionExternalID)
@@ -58,6 +62,26 @@ func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, reque
 		return err
 	}
 	return s.store.EnqueueChannelOAuthTurn(ctx, scope, db.ChannelInput{MessageID: msg.MessageID, ScopeKey: origin.ScopeKey, Payload: string(data)})
+}
+
+func (s *Service) validateTurnProviderRequest(ctx context.Context, request codesessions.OAuthRequest) error {
+	if s.oauthProviders == nil {
+		if request.SecretName == "LARKSUITE_CLI_USER_ACCESS_TOKEN" && request.TargetHost == "open.feishu.cn" {
+			return nil
+		}
+		return errOAuthProviderNotAllowed
+	}
+	provider, err := s.oauthProviders.ResolveEnvOAuthProvider(ctx, request.Provider)
+	if err != nil || !provider.Enabled || !provider.Configured || provider.DefaultSecretName == "" || provider.DefaultSecretName != request.SecretName {
+		return errOAuthProviderNotAllowed
+	}
+	if provider.NetworkingType != "unrestricted" {
+		allowed, err := networkpolicy.AllowsHost(provider.DefaultAllowedHosts, request.TargetHost, "443")
+		if err != nil || !allowed {
+			return errOAuthProviderNotAllowed
+		}
+	}
+	return nil
 }
 
 func activePairingChannel(record db.ChannelRecord) bool {

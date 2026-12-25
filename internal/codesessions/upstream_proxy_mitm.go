@@ -204,6 +204,17 @@ func (h *Handler) serveUpstreamProxyMITMHTTP(connection net.Conn, transport http
 				baseTransport,
 			)
 			if err != nil {
+				if reauthErr, ok := errors.AsType[*vaults.EnvOAuthAuthorizationRequiredError](err); ok {
+					if message, queued := h.handleMITMReauthRequired(request.Context(), identity, targetHost, reauthErr); queued {
+						h.logger.InfoContext(request.Context(), "upstream proxy MITM queued OAuth reauthorization turn",
+							"code_session_id", identity.codeSessionExternalID,
+							"host", targetHost,
+							"provider", reauthErr.ProviderKey,
+						)
+						http.Error(w, message, http.StatusUnauthorized)
+						return
+					}
+				}
 				h.logger.WarnContext(request.Context(), "upstream proxy MITM egress rejected",
 					"code_session_id", identity.codeSessionExternalID,
 					"host", targetHost,
@@ -218,6 +229,23 @@ func (h *Handler) serveUpstreamProxyMITMHTTP(connection net.Conn, transport http
 				return
 			}
 			tripper = prepared
+		}
+		pending := h.handleMITMPendingOAuth(request.Context(), identity, target, targetHost, request)
+		if pending.action == mitmPendingQueued {
+			h.logger.InfoContext(request.Context(), "upstream proxy MITM queued OAuth turn",
+				"code_session_id", identity.codeSessionExternalID,
+				"host", targetHost,
+			)
+			http.Error(w, pending.message, http.StatusUnauthorized)
+			return
+		}
+		if pending.action == mitmPendingRejected {
+			h.logger.WarnContext(request.Context(), "upstream proxy MITM pending OAuth placeholder rejected",
+				"code_session_id", identity.codeSessionExternalID,
+				"host", targetHost,
+			)
+			http.Error(w, vaults.SubstitutionUnavailablePublicMessage, http.StatusBadGateway)
+			return
 		}
 		proxy.Transport = tripper
 		logURL := *targetURL

@@ -104,11 +104,13 @@ func injectionRejected(cause error) error {
 }
 
 type EnvOAuthAuthorizationRequiredError struct {
-	ProviderKey string
-	SecretName  string
-	VaultID     string
-	Reason      string
-	Cause       error
+	ProviderKey       string
+	SecretName        string
+	VaultID           string
+	CredentialID      string
+	CredentialVersion int64
+	Reason            string
+	Cause             error
 }
 
 func (e *EnvOAuthAuthorizationRequiredError) Error() string {

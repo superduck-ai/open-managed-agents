@@ -59,7 +59,7 @@ func (h *Handler) handleMITMReauthRequired(
 		return "", false
 	}
 	providerName := h.mitmOAuthProviderName(ctx, reauthErr.ProviderKey)
-	status, msg := h.queueMITMOAuthTurn(ctx, code, reauthErr.ProviderKey, providerName, reauthErr.SecretName, targetHost, "reauthorization_required")
+	status, msg := h.queueMITMOAuthTurn(ctx, code, reauthErr.ProviderKey, providerName, reauthErr.SecretName, targetHost, "reauthorization_required", reauthErr.CredentialID, reauthErr.CredentialVersion)
 	return msg, status == mitmQueuePending
 }
 
@@ -174,7 +174,7 @@ func (h *Handler) resolveSinglePendingMatch(
 	if credential != nil {
 		return h.resolveBoundPendingCredential(ctx, code, scope, credential, targetHost, targetPort, candidate, true)
 	}
-	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "missing")
+	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "missing", "", 0)
 	if status == mitmQueuePending {
 		return "", mitmPendingOutcome{action: mitmPendingQueued, message: msg}
 	}
@@ -234,7 +234,7 @@ func (h *Handler) resolveBoundPendingCredential(
 	if scope.PinBindings && credential.VaultExternalID != scope.OAuthVaultID {
 		return "", mitmPendingOutcome{action: mitmPendingRejected}
 	}
-	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "reauthorization_required")
+	status, msg := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "reauthorization_required", credential.ExternalID, credential.SecretVersion)
 	if status == mitmQueuePending {
 		return "", mitmPendingOutcome{action: mitmPendingQueued, message: msg}
 	}
@@ -275,19 +275,23 @@ func (h *Handler) queueMITMOAuthTurn(
 	secretName string,
 	targetHost string,
 	reason string,
+	failedCredentialID string,
+	failedCredentialVersion int64,
 ) (mitmQueueStatus, string) {
 	if h.oauthCredentials == nil || h.prepareEnvOAuth == nil || !h.service.allowsToolOAuth(ctx, code) {
 		return mitmQueueFailed, ""
 	}
 	input := OAuthRequest{
-		Kind:         "env_oauth",
-		Provider:     providerKey,
-		ProviderName: providerName,
-		SecretName:   secretName,
-		TargetHost:   targetHost,
-		ParentCallID: "mitm-egress",
-		Reason:       reason,
-		NextTurn:     true,
+		Kind:                    "env_oauth",
+		Provider:                providerKey,
+		ProviderName:            providerName,
+		SecretName:              secretName,
+		TargetHost:              targetHost,
+		ParentCallID:            "mitm-egress",
+		Reason:                  reason,
+		NextTurn:                true,
+		FailedCredentialID:      failedCredentialID,
+		FailedCredentialVersion: failedCredentialVersion,
 	}
 	raw, err := h.oauthCredentials(ctx, code, input, h.prepareEnvOAuth)
 	if err != nil {
@@ -328,7 +332,7 @@ func (h *Handler) mitmOAuthProviderName(ctx context.Context, providerKey string)
 
 func mitmOAuthPendingMessage(providerName string) string {
 	if providerName == "" {
-		return "OAuth 授权已请求，本次命令尚未执行。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。"
+		return "OAuth 授权已请求，本次请求已被拦截，未发送至目标服务。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。"
 	}
-	return fmt.Sprintf("%s授权已请求，本次命令尚未执行。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。", providerName)
+	return fmt.Sprintf("%s授权已请求，本次请求已被拦截，未发送至目标服务。请结束本轮，不要重试。授权成功后 OMA 会自动发起下一轮。", providerName)
 }

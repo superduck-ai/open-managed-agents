@@ -44,18 +44,23 @@ func (s *Service) QueueOAuthTurn(ctx context.Context, code db.CodeSession, reque
 	if err != nil {
 		return err
 	}
-	if request.Reason == contracts.OAuthReauthorizationRequired && meta.VaultID != "" {
-		credentials, err := s.store.ListActiveVaultCredentialsForVaultIDs(ctx, code.WorkspaceUUID, []string{meta.VaultID})
-		if err != nil {
-			return err
-		}
-		credential, err := matchingEnvCredential(credentials, request.SecretName, request.Provider)
-		if err != nil {
-			return err
-		}
-		if credential != nil {
-			msg.OAuthTurn.CredentialID = credential.ExternalID
-			msg.OAuthTurn.CredentialVersion = credential.SecretVersion
+	if request.Reason == contracts.OAuthReauthorizationRequired {
+		if request.FailedCredentialID != "" {
+			msg.OAuthTurn.CredentialID = request.FailedCredentialID
+			msg.OAuthTurn.CredentialVersion = request.FailedCredentialVersion
+		} else if meta.VaultID != "" {
+			credentials, err := s.store.ListActiveVaultCredentialsForVaultIDs(ctx, code.WorkspaceUUID, []string{meta.VaultID})
+			if err != nil {
+				return err
+			}
+			credential, err := matchingEnvCredential(credentials, request.SecretName, request.Provider)
+			if err != nil {
+				return err
+			}
+			if credential != nil {
+				msg.OAuthTurn.CredentialID = credential.ExternalID
+				msg.OAuthTurn.CredentialVersion = credential.SecretVersion
+			}
 		}
 	}
 	data, err := json.Marshal(msg)

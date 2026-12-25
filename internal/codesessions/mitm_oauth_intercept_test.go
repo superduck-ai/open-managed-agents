@@ -37,30 +37,30 @@ func TestQueueMITMOAuthTurnRespectsChannelAvailability(t *testing.T) {
 		},
 	}
 
-	if status, msg := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_web"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing"); status != mitmQueueFailed || msg != "" {
+	if status, msg := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_web"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing", "", 0); status != mitmQueueFailed || msg != "" {
 		t.Fatalf("web session unexpectedly queued OAuth turn: status=%v msg=%q", status, msg)
 	}
 
 	service.WithToolOAuthAvailability(func(context.Context, db.CodeSession) bool { return true })
-	status, msg := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_channel"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing")
+	status, msg := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_channel"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "reauthorization_required", "vcrd_old", 3)
 	if status != mitmQueuePending || msg == "" {
 		t.Fatalf("expected channel session to queue OAuth turn, got status=%v msg=%q", status, msg)
 	}
-	if !captured.NextTurn || captured.Provider != "builtin:feishu" || captured.TargetHost != "open.feishu.cn" || captured.Reason != "missing" {
+	if !captured.NextTurn || captured.Provider != "builtin:feishu" || captured.TargetHost != "open.feishu.cn" || captured.Reason != "reauthorization_required" || captured.FailedCredentialID != "vcrd_old" || captured.FailedCredentialVersion != 3 {
 		t.Fatalf("unexpected captured OAuthRequest: %+v", captured)
 	}
 
 	handler.oauthCredentials = func(context.Context, db.CodeSession, OAuthRequest, func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
 		return json.RawMessage(`{"authorized":true,"secret_name":"LARKSUITE_CLI_USER_ACCESS_TOKEN","placeholder":"oma_ph_ready"}`), nil
 	}
-	if status, msg := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_channel"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing"); status != mitmQueueAuthorized || msg != "" {
+	if status, msg := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_channel"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing", "", 0); status != mitmQueueAuthorized || msg != "" {
 		t.Fatalf("expected authorized response to return mitmQueueAuthorized, got status=%v msg=%q", status, msg)
 	}
 
 	handler.oauthCredentials = func(context.Context, db.CodeSession, OAuthRequest, func(context.Context, db.VaultCredential) error) (json.RawMessage, error) {
 		return nil, errors.New("not a channel turn")
 	}
-	if status, msg := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_channel"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing"); status != mitmQueueFailed || msg != "" {
+	if status, msg := handler.queueMITMOAuthTurn(t.Context(), db.CodeSession{ExternalID: "cs_channel"}, "builtin:feishu", "飞书", "LARKSUITE_CLI_USER_ACCESS_TOKEN", "open.feishu.cn", "missing", "", 0); status != mitmQueueFailed || msg != "" {
 		t.Fatalf("failed queue should return mitmQueueFailed, got status=%v msg=%q", status, msg)
 	}
 }

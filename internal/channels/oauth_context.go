@@ -103,15 +103,9 @@ func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Sess
 		!allowsPersonalOAuth(channel, metadata.ChatType, metadata.ChatID, metadata.ActorID, metadata.ScopeKey) {
 		return nil, nil
 	}
-	boundSession, err := s.store.GetChannelSessionBinding(ctx, channel.ExternalID, metadata.ScopeKey)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			return nil, nil
-		}
+	matched, err := s.sessionMatchesChannelBinding(ctx, session, channel.ExternalID, metadata.ScopeKey)
+	if err != nil || !matched {
 		return nil, err
-	}
-	if boundSession != session.ExternalID {
-		return nil, nil
 	}
 	mounts := parseChannelMounts(channel.Mounts)
 	if len(mounts.PersonalOAuthProviders) == 0 {
@@ -135,6 +129,24 @@ func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Sess
 		})
 	}
 	return candidates, nil
+}
+
+func (s *Service) sessionMatchesChannelBinding(ctx context.Context, session db.Session, channelExternalID, scopeKey string) (bool, error) {
+	boundSession, err := s.store.GetChannelSessionBinding(ctx, channelExternalID, scopeKey)
+	if err == nil {
+		return boundSession == session.ExternalID, nil
+	}
+	if !errors.Is(err, db.ErrNotFound) {
+		return false, err
+	}
+	identity, err := s.store.FindSessionIdentity(ctx, session.WorkspaceUUID, session.ExternalID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return identity.ChannelExternalID == channelExternalID && identity.ScopeKey == scopeKey, nil
 }
 
 func (s *Service) AllowsToolOAuth(ctx context.Context, code db.CodeSession) bool {

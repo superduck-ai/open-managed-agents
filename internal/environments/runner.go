@@ -784,7 +784,7 @@ func (r *Runner) prepareManagedAgentLaunch(
 	if err != nil {
 		return nil, err
 	}
-	envPlaceholders, err := r.prepareEnvCredentialPlaceholders(ctx, session)
+	envPlaceholders, err := r.prepareEnvCredentialPlaceholders(ctx, session, env.Config)
 	if err != nil {
 		return nil, err
 	}
@@ -806,7 +806,7 @@ func (r *Runner) prepareManagedAgentLaunch(
 	}, nil
 }
 
-func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session db.Session) (map[string]string, error) {
+func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session db.Session, envConfig json.RawMessage) (map[string]string, error) {
 	if len(session.VaultIDs) == 0 {
 		return nil, nil
 	}
@@ -834,11 +834,29 @@ func (r *Runner) prepareEnvCredentialPlaceholders(ctx context.Context, session d
 					"error", err,
 				)
 			} else {
+				configuredVars, cfgErr := environmentVariablesFromConfig(envConfig)
+				if cfgErr == nil {
+					candidates = filterPendingEnvOAuthByConfiguredEnv(candidates, configuredVars)
+				}
 				placeholders = vaults.MergePendingEnvOAuthPlaceholders(placeholders, session.UUID, candidates)
 			}
 		}
 	}
 	return placeholders, nil
+}
+
+func filterPendingEnvOAuthByConfiguredEnv(candidates []vaults.PendingEnvOAuthCandidate, configured map[string]string) []vaults.PendingEnvOAuthCandidate {
+	if len(candidates) == 0 || len(configured) == 0 {
+		return candidates
+	}
+	filtered := make([]vaults.PendingEnvOAuthCandidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		if value, exists := configured[candidate.SecretName]; exists && value != "" {
+			continue
+		}
+		filtered = append(filtered, candidate)
+	}
+	return filtered
 }
 
 func (r *Runner) prepareSandboxRuntimeLaunch(ctx context.Context, run *runnerRun, env db.Environment, work db.EnvironmentWork, preparation managedAgentLaunchPreparation, existing *managedAgentRuntimeLaunch, sandboxUUID string) (managedAgentRuntimeLaunch, error) {

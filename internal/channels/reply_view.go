@@ -3,7 +3,7 @@ package channels
 import "github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
 
 func (r *channelReply) view() contracts.Reply {
-	view := contracts.Reply{OAuthOrigin: r.oauthOrigin, Interrupted: r.interrupted, Thinking: r.thinking, Ended: r.ended, Status: r.status, Text: r.text.String(), StopValue: r.stopValue, Blocks: make([]contracts.ReplyBlock, 0, len(r.blocks))}
+	view := contracts.Reply{Title: r.title, OAuthOrigin: r.oauthOrigin, Interrupted: r.interrupted, Thinking: r.thinking, Ended: r.ended, Status: r.status, Text: r.text.String(), StopValue: r.stopValue, Blocks: make([]contracts.ReplyBlock, 0, len(r.blocks))}
 	for _, block := range r.blocks {
 		item := contracts.ReplyBlock{Text: block.text}
 		if block.preview != nil {

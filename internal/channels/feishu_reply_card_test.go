@@ -5,9 +5,29 @@ import (
 	"encoding/json/v2"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
+
+func TestConversationCardTerminalDuration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, status := range []string{"已完成", "已停止", "出错", "已结束", "已暂停"} {
+			reply := channelReply{startedAt: time.Now(), status: "正在输出"}
+			time.Sleep(12 * time.Second)
+			if strings.Contains(reply.render(), " · ") {
+				t.Fatal("运行中的卡片不应显示耗时")
+			}
+			reply.status = status
+			reply.finish("")
+			time.Sleep(time.Second)
+			if got := reply.render(); !strings.Contains(got, status+" · 12s") || reply.view().Status != status {
+				t.Fatalf("终态标题应保留结束时的耗时和原始状态: %s", got)
+			}
+		}
+	})
+}
 
 func TestConversationCardKeepsMigratedStructure(t *testing.T) {
 	reply := channelReply{thinking: true}

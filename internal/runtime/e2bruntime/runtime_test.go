@@ -42,10 +42,10 @@ func TestConnectionOptsFromConfigMapsAllFields(t *testing.T) {
 	}
 }
 
-func TestSandboxTimeoutDefaultsToThirtySeconds(t *testing.T) {
+func TestSandboxTimeoutDefaultsToTwentySeconds(t *testing.T) {
 	provider := NewProvider(config.E2BConfig{})
-	if got := provider.sandboxTimeout(); got != 30*time.Second {
-		t.Fatalf("sandboxTimeout() = %s, want 30s", got)
+	if got := provider.sandboxTimeout(); got != 20*time.Second {
+		t.Fatalf("sandboxTimeout() = %s, want 20s", got)
 	}
 }
 
@@ -377,5 +377,18 @@ func TestResolveLimitedNetworkIncludesMCPHostsWhenAllowed(t *testing.T) {
 	want := []string{"api.example.com", "mcp.notion.com", "api.githubcopilot.com"}
 	if !reflect.DeepEqual(resolution.Network.AllowOut, want) {
 		t.Fatalf("AllowOut = %#v, want %#v", resolution.Network.AllowOut, want)
+	}
+}
+
+func TestNeedsParentMkdirSkipsStandardSystemDirectories(t *testing.T) {
+	for _, skip := range []string{"", ".", "/", "/tmp", "/var/tmp", "/run"} {
+		if needsParentMkdir(skip) {
+			t.Fatalf("needsParentMkdir(%q) = true, want false", skip)
+		}
+	}
+	for _, need := range []string{"/root/.claude", "/opt/env-runner", "/tmp/nested"} {
+		if !needsParentMkdir(need) {
+			t.Fatalf("needsParentMkdir(%q) = false, want true", need)
+		}
 	}
 }

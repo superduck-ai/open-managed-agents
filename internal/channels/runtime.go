@@ -11,6 +11,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
 	"github.com/superduck-ai/open-managed-agents/internal/platform"
 	"github.com/superduck-ai/open-managed-agents/internal/secrets"
+	"github.com/superduck-ai/open-managed-agents/internal/vaults"
 )
 
 const (
@@ -24,6 +25,7 @@ const (
 
 type runtimeStore interface {
 	ListVaultCredentialsPage(context.Context, db.ListVaultCredentialsPageParams) ([]db.VaultCredential, bool, error)
+	ListActiveVaultCredentialsForVaultIDs(context.Context, string, []string) ([]db.VaultCredential, error)
 	HoldPairingOAuth(context.Context, db.ChannelInputScope, string, string, string) error
 	ReceiveChannelInput(context.Context, db.ChannelInputScope, db.ChannelInput) (db.ChannelInput, bool, error)
 	FindChannelDirectChat(context.Context, db.ChannelInputScope, string, string) (string, error)
@@ -64,7 +66,8 @@ type runtimeSupervisor struct {
 	personalVault         func(context.Context, db.ChannelRecord, string) (string, error)
 	personalVaultLookup   func(context.Context, db.ChannelRecord, string) (string, bool, error)
 	agentEnvironment      func(context.Context, string, string, string) (string, error)
-	pairingProvider       func(context.Context, string) (string, error)
+	oauthDirectory        vaults.EnvOAuthProviderDirectory
+	oauthTurns            *Service
 	pairingPrompt         func(context.Context, *channelWorker, *channelMessage) (bool, error)
 	oauthOrigin           string
 	fileMaxBytes          int64

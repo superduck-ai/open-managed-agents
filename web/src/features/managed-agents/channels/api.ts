@@ -6,8 +6,15 @@ import { anthropicBetaApi } from '../../../shared/api/anthropic';
 export type ChannelResource =
   { type: 'file'; file_id: string; mount_path?: string } | (ChannelGitRepository & { type: 'github_repository' });
 
+export type ChannelPersonalOAuthTrigger = 'pairing' | 'on_demand';
+export interface ChannelPersonalOAuthProvider {
+  provider: string;
+  trigger: ChannelPersonalOAuthTrigger;
+}
+
 export interface Channel {
   menu_setup_message?: string;
+  personal_oauth_providers?: ChannelPersonalOAuthProvider[];
   pairing_oauth_provider?: string;
   resources?: ChannelResource[];
   agent_version?: number | null;
@@ -36,6 +43,7 @@ export interface Channel {
 }
 export interface ChannelInput {
   empty_menu_draft?: boolean;
+  personal_oauth_providers?: ChannelPersonalOAuthProvider[];
   pairing_oauth_provider?: string;
   resources?: ChannelResource[];
   agent_version?: number | null;

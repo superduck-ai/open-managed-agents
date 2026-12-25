@@ -23,19 +23,11 @@ type OAuthTarget struct {
 	Continuation *db.OAuthContinuation
 }
 
-func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderResolver, prepare func(context.Context, db.VaultCredential) error, startMCP func(context.Context, OAuthTarget) (string, error)) *Service {
+func (s *Service) WithOAuthProviders(providers vaults.EnvOAuthProviderDirectory, prepare func(context.Context, db.VaultCredential) error, startMCP func(context.Context, OAuthTarget) (string, error)) *Service {
 	s.oauthProviders, s.prepareEnvOAuth, s.startMCPOAuth = providers, prepare, startMCP
 	s.supervisor.pairingPrompt = s.promptPairingOAuth
-	s.supervisor.pairingProvider = func(ctx context.Context, key string) (string, error) {
-		p, err := providers.ResolveEnvOAuthProvider(ctx, key)
-		if err != nil {
-			return "", err
-		}
-		if p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) {
-			return "", errors.New("OAuth 客户端不可用")
-		}
-		return p.Name, nil
-	}
+	s.supervisor.oauthTurns = s
+	s.supervisor.oauthDirectory = providers
 	return s
 }
 
@@ -50,7 +42,16 @@ func (s *Service) oauthTarget(ctx context.Context, scope OAuthContext, event db.
 	if err := payload.Input.Validate(); err != nil {
 		return OAuthTarget{}, err
 	}
-	if payload.Input.Kind == "mcp_oauth" {
+	if payload.Input.Kind == "env_oauth" {
+		channel := scope.Channel
+		access, err := s.channelOAuthAccess(ctx, channel.OrganizationUUID, channel.WorkspaceUUID, channel.ExternalID)
+		if err != nil {
+			return OAuthTarget{}, err
+		}
+		if !slices.Contains(access.Providers, payload.Input.Provider) {
+			return OAuthTarget{}, errOAuthProviderNotAllowed
+		}
+	} else {
 		type configuredServer struct {
 			Name string `json:"name"`
 			URL  string `json:"url"`
@@ -189,7 +190,11 @@ func (s *Service) CompleteOAuthIdentity(ctx context.Context, flow db.EnvOAuthFlo
 		}
 		return s.startMCPOAuth(ctx, target)
 	}
-	selected, err := s.matchingEnvCredential(ctx, flow.WorkspaceUUID, target.Vault.ExternalID, target.Request.SecretName, target.Request.Provider)
+	credentials, err := s.store.ListActiveVaultCredentialsForVaultIDs(ctx, flow.WorkspaceUUID, []string{target.Vault.ExternalID})
+	if err != nil {
+		return "", err
+	}
+	selected, err := matchingEnvCredential(credentials, target.Request.SecretName, target.Request.Provider)
 	if err != nil {
 		return "", err
 	}
@@ -233,33 +238,18 @@ func envOAuthNetworking(provider vaults.EnvOAuthProviderSnapshot) string {
 	return "limited"
 }
 
-func (s *Service) matchingEnvCredential(ctx context.Context, workspaceUUID, vaultID, secretName, providerKey string) (*db.VaultCredential, error) {
-	var cursor *db.VaultCredentialPageCursor
-	for page := 0; page < 20; page++ {
-		credentials, hasMore, err := s.supervisor.store.ListVaultCredentialsPage(ctx, db.ListVaultCredentialsPageParams{
-			WorkspaceUUID: workspaceUUID, VaultExternalID: vaultID, Limit: 50, Cursor: cursor,
-		})
-		if err != nil {
-			return nil, err
+func matchingEnvCredential(credentials []db.VaultCredential, secretName, providerKey string) (*db.VaultCredential, error) {
+	for i, credential := range credentials {
+		if credential.AuthType != "env_oauth" || credential.CredentialKey != secretName {
+			continue
 		}
-		for i := range credentials {
-			credential := credentials[i]
-			if credential.AuthType != "env_oauth" || credential.CredentialKey != secretName {
-				continue
-			}
-			key, err := vaults.EnvOAuthCredentialProvider(credential.Auth)
-			if err != nil || key != providerKey {
-				return nil, errors.New("目标变量已有其他服务的连接")
-			}
-			return &credentials[i], nil
+		key, err := vaults.EnvOAuthCredentialProvider(credential.Auth)
+		if err != nil || key != providerKey {
+			return nil, errOAuthSecretBound
 		}
-		if !hasMore || len(credentials) == 0 {
-			return nil, nil
-		}
-		last := credentials[len(credentials)-1]
-		cursor = &db.VaultCredentialPageCursor{CreatedAt: last.CreatedAt, UUID: last.UUID}
+		return &credentials[i], nil
 	}
-	return nil, errors.New("个人 OAuth 凭据过多，无法定位目标变量")
+	return nil, nil
 }
 
 func (s *Service) OAuthCompletion(ctx context.Context, workspaceUUID string, continuation *db.OAuthContinuation, credentialID string) (OAuthTarget, json.RawMessage, error) {

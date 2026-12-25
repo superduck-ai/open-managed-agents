@@ -68,3 +68,16 @@ func TestOAuthCardByOpenIDWithoutDirectChat(t *testing.T) {
 		t.Fatalf("私聊卡片发送失败 %v", err)
 	}
 }
+
+func TestThreadReplyTargetUsesRestoredTarget(t *testing.T) {
+	adapter := &Adapter{Config: Config{ReplyInThread: true}}
+	if got := adapter.threadReplyTarget(&contracts.Message{ChatType: "group", MessageID: "oauth:source", ThreadReplyTo: "om_origin"}); got != "om_origin" {
+		t.Fatalf("恢复消息未沿用原回复目标: %q", got)
+	}
+	if got := adapter.threadReplyTarget(&contracts.Message{ChatType: "group", MessageID: "oauth:source", OAuthTurn: &contracts.OAuthTurn{ReplyTo: "om_origin"}}); got != "om_origin" {
+		t.Fatalf("OAuth 续办未使用原回复目标: %q", got)
+	}
+	if got := adapter.threadReplyTarget(&contracts.Message{ChatType: "group", MessageID: "om_direct"}); got != "om_direct" {
+		t.Fatalf("普通群消息回退目标错误: %q", got)
+	}
+}

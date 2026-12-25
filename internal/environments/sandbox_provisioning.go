@@ -93,7 +93,7 @@ func (r *Runner) ensureSessionSandbox(ctx context.Context, code db.CodeSession, 
 	if err != nil {
 		return db.EnvironmentSandbox{}, time.Time{}, err
 	}
-	manager, err := brainSandboxManagerCommand(code.ExternalID, code.WorkDir, r.cfg, nil, "", resolved.sources)
+	manager, err := brainSandboxManagerCommand(code.ExternalID, code.WorkDir, r.cfg, nil, nil, "", resolved.sources)
 	if err != nil {
 		return db.EnvironmentSandbox{}, time.Time{}, err
 	}
@@ -165,17 +165,14 @@ type brainSandboxManagerPayload struct {
 	} `json:"environment"`
 }
 
-func brainSandboxManagerCommand(codeSessionID, workDir string, cfg config.Config, placeholders map[string]string, ingressToken string, sources []json.RawMessage) (environmentManagerCommand, error) {
+func brainSandboxManagerCommand(codeSessionID, workDir string, cfg config.Config, configured, placeholders map[string]string, ingressToken string, sources []json.RawMessage) (environmentManagerCommand, error) {
 	request := brainSandboxManagerPayload{}
 	request.StartupContext.Sources = sources
 	if request.StartupContext.Sources == nil {
 		request.StartupContext.Sources = []json.RawMessage{}
 	}
 	request.StartupContext.APIBaseURL = codeSessionSandboxAPIBaseURL(cfg)
-	request.StartupContext.EnvironmentVariables = make(map[string]string, len(placeholders)+2)
-	for key, value := range placeholders {
-		request.StartupContext.EnvironmentVariables[key] = value
-	}
+	request.StartupContext.EnvironmentVariables = sandboxEnvironmentVariables(configured, placeholders)
 	request.StartupContext.EnvironmentVariables["CLAUDE_CODE_REMOTE"] = "true"
 	request.StartupContext.EnvironmentVariables["CCR_UPSTREAM_PROXY_ENABLED"] = "1"
 	request.StartupContext.UseCodeSessions = true

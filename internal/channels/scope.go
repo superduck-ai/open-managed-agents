@@ -10,7 +10,7 @@ import (
 )
 
 func groupOAuth(record db.ChannelRecord, chatType string) bool {
-	return chatType == "group" && record.ChannelType == "feishu" && parseChannelMounts(record.Mounts).PairingProvider != ""
+	return chatType == "group" && record.ChannelType == "feishu" && parseChannelMounts(record.Mounts).hasPersonalOAuth()
 }
 
 func actorScopeSuffix(actorID string) string {

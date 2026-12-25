@@ -48,6 +48,7 @@ type Service struct {
 	attachmentMaxBytes     int64
 	sessionPorts           *sessionports.Settings
 	brainClaimSem          chan struct{}
+	envOAuthProviderPolicy EnvOAuthProviderPolicy
 	toolOAuthAvailable     func(context.Context, db.CodeSession) bool
 }
 

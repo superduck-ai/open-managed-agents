@@ -16,7 +16,7 @@ import (
 
 func TestGroupOAuthUsesActorScopeAndPrivateVault(t *testing.T) {
 	w, _ := testWorker(t, &fakeRuntimeStore{}, "")
-	w.record.Mounts = `{"pairing_oauth_provider":"custom:example"}`
+	w.record.Mounts = demandMounts
 	w.record.Mode = "pairing"
 	w.record.ExecutionMode = new("pairing")
 	w.supervisor.ingress = actorIngress{}
@@ -35,6 +35,12 @@ func TestGroupOAuthUsesActorScopeAndPrivateVault(t *testing.T) {
 		other, err := w.messageScopeKey(t.Context(), msg)
 		if err != nil || first == other {
 			t.Fatalf("群成员共用授权会话 %q %q %v", first, other, err)
+		}
+		if denied, err := w.executionDecision(t.Context(), msg, first, true); err != nil || denied.Mode != "hold" || denied.PersonalVaultID != "" {
+			t.Fatalf("其他发送者使用了原会话的凭据 %+v %v", denied, err)
+		}
+		if second, err := w.executionDecision(t.Context(), msg, other, true); err != nil || second.PersonalVaultID != "vault_bob" {
+			t.Fatalf("第二位发送者的个人凭据错误 %+v %v", second, err)
 		}
 		msg.UserID = "alice"
 		msg.MessageID = "next"
@@ -64,6 +70,13 @@ func (p pairingTestProvider) ResolveEnvOAuthProvider(context.Context, string) (v
 	return p.provider, p.err
 }
 
+func (p pairingTestProvider) ListProviders(context.Context) ([]vaults.EnvOAuthProviderSnapshot, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	return []vaults.EnvOAuthProviderSnapshot{p.provider}, nil
+}
+
 type disabledActorIngress struct{ autoPairingIngress }
 
 func (disabledActorIngress) PersonalActorIdentity(context.Context, identities.Ingress, bool) (db.IdentityRecord, error) {
@@ -77,7 +90,7 @@ func TestPairingOAuthRejectsOnce(t *testing.T) {
 	}{
 		{pairingTestProvider{err: vaults.ErrEnvOAuthProviderUnavailable}, "授权"},
 		{pairingTestProvider{}, "授权"},
-		{pairingTestProvider{provider: vaults.EnvOAuthProviderSnapshot{Enabled: true, Configured: true, DefaultSecretName: "TOKEN", NetworkingType: "unrestricted"}}, "已停用"},
+		{pairingTestProvider{provider: vaults.EnvOAuthProviderSnapshot{ProviderKey: "custom:example", Enabled: true, Configured: true, DefaultSecretName: "TOKEN", NetworkingType: "unrestricted"}}, "已停用"},
 	} {
 		store := &fakeRuntimeStore{}
 		w, _ := testWorker(t, store, "")
@@ -105,7 +118,7 @@ func TestPairingOAuthRejectsOnce(t *testing.T) {
 func TestGroupPairingWaitsForActorOAuth(t *testing.T) {
 	store := &fakeRuntimeStore{}
 	w, _ := testWorker(t, store, "")
-	w.record.Mounts = `{"pairing_oauth_provider":"custom:example"}`
+	w.record.Mounts = mixedMounts
 	w.record.Mode = "pairing"
 	w.record.ExecutionMode = new("pairing")
 	w.supervisor.ingress = autoPairingIngress{}
@@ -115,7 +128,7 @@ func TestGroupPairingWaitsForActorOAuth(t *testing.T) {
 	calls := 0
 	w.supervisor.pairingPrompt = func(_ context.Context, _ *channelWorker, msg *channelMessage) (bool, error) {
 		calls++
-		if msg.UserID != "alice" || msg.ChatID != "group" || msg.Input == nil {
+		if msg.UserID != "alice" || msg.ChatID != "group" || msg.Input == nil || parseChannelMounts(w.record.Mounts).PairingProvider != "custom:example" {
 			t.Fatal("授权前丢失原群消息")
 		}
 		return true, w.sendPairingOAuth(t.Context(), msg, "Example", "missing", pairingOAuthReceipt{PairingID: "direct", Provider: "custom:example"}, nil)
@@ -160,6 +173,9 @@ func TestPairingOAuthReconnectDuringCardDelivery(t *testing.T) {
 				return resumed
 			}
 			w.supervisor.pairingPrompt = func(ctx context.Context, w *channelWorker, msg *channelMessage) (bool, error) {
+				if msg.PairingProvider != "" {
+					return false, nil
+				}
 				wait = db.ChannelPairingResume{ActorID: msg.UserID, MessageID: msg.MessageID, PairingID: "direct", ScopeKey: msg.Input.ScopeKey}
 				receipt := pairingOAuthReceipt{PairingID: wait.PairingID, Provider: "custom:example", Reconnect: true}
 				adapter.onOpen = func() {
@@ -288,5 +304,23 @@ func TestGroupToolOAuthContinuesInOriginalThread(t *testing.T) {
 	assertOAuthCardCopy(t, adapter.card, "catalog 授权已失效", "你的 catalog 授权已过期或失效，请重新授权。授权成功后将自动继续处理刚才的消息，无需重新发送。", "重新授权")
 	if err := runner.continueAfterOAuth(t.Context(), "request"); err != nil || adapter.recipient.ChatID != msg.ChatID || adapter.recipient.RootID != msg.RootID || adapter.opens != 2 {
 		t.Fatalf("续答未回到原群话题 %+v %v", adapter.recipient, err)
+	}
+}
+
+func TestPairingOAuthDeliveryKeyOnReauthorization(t *testing.T) {
+	msg := &channelMessage{Input: &db.ChannelInput{UUID: "input"}}
+	seen := make(map[string]bool)
+	for index, step := range []struct{ provider, previousCard string }{
+		{"custom:docs", ""}, {"custom:calendar", "card1"}, {"custom:docs", "card2"}, {"custom:calendar", "card3"},
+	} {
+		msg.PairingCard = step.previousCard
+		key := pairingOAuthDeliveryKey(msg, step.provider)
+		if seen[key] || key == "" {
+			t.Fatalf("第 %d 步未获得独立投递键: %q", index+1, key)
+		}
+		seen[key] = true
+		if pairingOAuthDeliveryKey(msg, step.provider) != key {
+			t.Fatal("同一步重试时投递键变化")
+		}
 	}
 }

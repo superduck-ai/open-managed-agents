@@ -190,3 +190,28 @@ test('批量部分失败后只重试失败包', async () => {
   await waitFor(() => expect(onClose).toHaveBeenCalled());
   expect(writes).toBe(3);
 });
+
+test('允许 9 MiB 技能包进入检查并拦截超过 30 MiB 的包', async () => {
+  const inspectCalls: string[] = [];
+  globalThis.fetch = mock(async (url: RequestInfo | URL) => {
+    inspectCalls.push(String(url));
+    return Response.json({ name: 'demo', existing: null });
+  }) as typeof fetch;
+  const makeSizedFile = (name: string, size: number) => {
+    const file = new File(['zip'], name);
+    Object.defineProperty(file, 'size', { value: size });
+    return file;
+  };
+  renderImport();
+  fireEvent.change(screen.getByLabelText('选择技能包'), {
+    target: { files: [makeSizedFile('nine.zip', 9 * 1024 * 1024)] },
+  });
+  await screen.findByText('检查通过');
+  expect(inspectCalls).toHaveLength(1);
+  fireEvent.click(screen.getByRole('button', { name: '移除 nine.zip' }));
+  fireEvent.change(screen.getByLabelText('选择技能包'), {
+    target: { files: [makeSizedFile('huge.zip', 30 * 1024 * 1024 + 1)] },
+  });
+  expect(await screen.findByText('技能包超过最大大小限制。')).toBeTruthy();
+  expect(inspectCalls).toHaveLength(1);
+});

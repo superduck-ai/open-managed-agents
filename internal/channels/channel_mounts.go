@@ -21,22 +21,28 @@ type channelGitMount struct {
 }
 
 type channelMounts struct {
-	PairingProvider           string                 `json:"pairing_oauth_provider,omitempty"`
-	LegacyResourceFingerprint string                 `json:"legacy_resource_fingerprint,omitempty"`
-	Resources                 []channelResourceMount `json:"resources,omitempty"`
-	AgentVersion              int                    `json:"agent_version,omitzero"`
-	MemoryStoreID             string                 `json:"memory_store_id,omitempty"`
-	VaultID                   string                 `json:"vault_id,omitempty"`
-	VaultIDs                  []string               `json:"vault_ids,omitempty"`
-	GitRepository             *channelGitMount       `json:"git_repository,omitempty"`
+	PersonalOAuthProviders    []personalOAuthProvider `json:"personal_oauth_providers,omitempty"`
+	PairingProvider           string                  `json:"pairing_oauth_provider,omitempty"`
+	LegacyResourceFingerprint string                  `json:"legacy_resource_fingerprint,omitempty"`
+	Resources                 []channelResourceMount  `json:"resources,omitempty"`
+	AgentVersion              int                     `json:"agent_version,omitzero"`
+	MemoryStoreID             string                  `json:"memory_store_id,omitempty"`
+	VaultID                   string                  `json:"vault_id,omitempty"`
+	VaultIDs                  []string                `json:"vault_ids,omitempty"`
+	GitRepository             *channelGitMount        `json:"git_repository,omitempty"`
 }
 
 func parseChannelMounts(raw string) channelMounts {
-	mounts := channelMounts{VaultIDs: []string{}}
+	mounts := channelMounts{VaultIDs: []string{}, PersonalOAuthProviders: []personalOAuthProvider{}}
 	if strings.TrimSpace(raw) == "" {
 		return mounts
 	}
 	_ = json.Unmarshal([]byte(raw), &mounts)
+	if len(mounts.PersonalOAuthProviders) == 0 && mounts.PairingProvider != "" {
+		mounts.PersonalOAuthProviders = []personalOAuthProvider{{Provider: mounts.PairingProvider, Trigger: "pairing"}}
+	} else {
+		mounts.PairingProvider = pairingOAuthKey(mounts.PersonalOAuthProviders)
+	}
 	if len(mounts.VaultIDs) == 0 && mounts.VaultID != "" {
 		mounts.VaultIDs = []string{mounts.VaultID}
 	}
@@ -66,19 +72,8 @@ func gitMountWithoutToken(mount *channelGitMount) *channelGitMount {
 
 func (s *localService) applyChannelMounts(ctx context.Context, principal auth.Principal, record *db.ChannelRecord, input channelMutation) error {
 	mounts := parseChannelMounts(record.Mounts)
-	changedProvider := input.PairingProvider != nil && *input.PairingProvider != mounts.PairingProvider
-	if changedProvider {
-		mounts.PairingProvider = *input.PairingProvider
-	}
-	if mounts.PairingProvider != "" {
-		if record.Mode != "pairing" || record.ExecutionMode == nil || *record.ExecutionMode != "pairing" {
-			return invalidChannelMounts(errors.New("个人授权需要渠道和执行身份均为配对模式"))
-		}
-	}
-	if changedProvider && mounts.PairingProvider != "" {
-		if _, err := s.runtime.pairingProvider(ctx, mounts.PairingProvider); err != nil {
-			return invalidChannelMounts(err)
-		}
+	if err := s.applyPersonalOAuth(ctx, record, &mounts, input); err != nil {
+		return invalidChannelMounts(err)
 	}
 	version, err := s.channelAgentVersion(ctx, principal, record.AgentExternalID, mounts.AgentVersion, input.AgentVersion)
 	if err != nil {
@@ -116,7 +111,8 @@ func (s *localService) applyChannelMounts(ctx context.Context, principal auth.Pr
 func channelMountView(record db.ChannelRecord) map[string]any {
 	mounts := parseChannelMounts(record.Mounts)
 	view := map[string]any{
-		"agent_version": nil, "pairing_oauth_provider": mounts.PairingProvider,
+		"personal_oauth_providers": mounts.PersonalOAuthProviders,
+		"agent_version":            nil, "pairing_oauth_provider": mounts.PairingProvider,
 		"memory_store_id": nil,
 		"vault_id":        nil,
 		"vault_ids":       mounts.VaultIDs,

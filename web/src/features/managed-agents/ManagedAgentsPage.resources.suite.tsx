@@ -3196,7 +3196,7 @@ export function registerManagedAgentsResourceTests() {
       expect(latestRequest).toBeTruthy();
       const params = new URL(latestRequest!.url, 'https://oma.duck.ai').searchParams;
       expect(params.get('status')).toBe('paused');
-      expect(params.get('include_archived')).toBe('false');
+      expect(params.get('include_archived')).toBeNull();
     });
     expect(await screen.findByText('Paused deployment')).toBeTruthy();
     expect(screen.queryByText('Deployment one')).toBeNull();

@@ -25,6 +25,7 @@ const maxSessionBodySize = 4 << 20
 const maxSessionCreateBodySize = sessioncontract.MaxCreateBodyBytes
 
 type Handler struct {
+	queueOAuthTurn    func(context.Context, db.CodeSession, codesessions.OAuthRequest) error
 	attachments       codesessions.SessionAttachmentStore
 	secretService     *secrets.Service
 	eventPayloads     *eventpayload.Store

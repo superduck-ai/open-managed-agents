@@ -18,10 +18,12 @@ func TestLoadEnvironmentPackagesRejectsInvalidConfiguration(t *testing.T) {
 		{"newline", `npm: {registry: "https://registry.example.com/\nregistry=secret"}`},
 		{"invalid scope", `npm: {scoped_registries: {"--secret": "https://registry.example.com/"}}`},
 		{"empty scoped registry", `npm: {scoped_registries: {"@example": ""}}`},
-		{"mise replacement source", `mise: {url_replacements: {"github.com/": "https://mirror.example.com/"}}`},
-		{"mise replacement regex", `mise: {url_replacements: {"regex:^https://(": "https://mirror.example.com/"}}`},
-		{"mise replacement target", `mise: {url_replacements: {"https://github.com/": "http://mirror.example.com/"}}`},
-		{"mise replacement credentials", `mise: {url_replacements: {"https://github.com/": "https://user:secret@mirror.example.com/"}}`},
+		{"http node mirror", `npm: {node_mirror_url: "http://mirror.example.com/node/"}`},
+		{"node mirror credentials", `npm: {node_mirror_url: "https://user:secret@mirror.example.com/node/"}`},
+		{"http python mirror", `pip: {python_mirror_url: "http://mirror.example.com/python/"}`},
+		{"go download mirror query", `go: {download_mirror_url: "https://mirror.example.com/go/?token=secret"}`},
+		{"rust mirror wrong port", `cargo: {rust_mirror_url: "https://mirror.example.com:8443/rustup/"}`},
+		{"gradle mirror fragment", `maven: {gradle_mirror_url: "https://mirror.example.com/gradle/#secret"}`},
 		{"duplicate normalized scopes", `npm: {scoped_registries: {" @example ": "https://a.example.com/", "@example": "https://b.example.com/"}}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -66,28 +68,34 @@ environment_packages:
 	}
 }
 
-func TestLoadEnvironmentPackagesAcceptsMiseReplacements(t *testing.T) {
+func TestLoadEnvironmentPackagesAcceptsRuntimeMirrors(t *testing.T) {
 	prepareLoadTest(t)
-	replacements := map[string]string{
-		"https://mise-java.jdx.dev/":                "https://mirror.example.com/mise-java/",
-		`regex:^https://github\.com/adoptium/(.+)$`: "https://mirror.example.com/adoptium/$1",
-	}
-	cfg, err := loadConfigTestYAML(t, "environment_packages:\n  mise:\n    url_replacements:\n      \"https://mise-java.jdx.dev/\": \"https://mirror.example.com/mise-java/\"\n      'regex:^https://github\\.com/adoptium/(.+)$': \"https://mirror.example.com/adoptium/$1\"\n")
+	cfg, err := loadConfigTestYAML(t, `
+environment_packages:
+  npm:
+    node_mirror_url: "https://node.example.internal/node/"
+    bun_mirror_url: "https://bun.example.internal/bun/"
+  pip:
+    python_mirror_url: "https://py.example.internal/python/"
+  go:
+    download_mirror_url: "https://go.example.internal/go/"
+  cargo:
+    rust_mirror_url: "https://rust.example.internal/rustup/"
+  maven:
+    gradle_mirror_url: "https://gradle.example.internal/gradle/"
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(cfg.EnvironmentPackages.Mise.URLReplacements, replacements) {
-		t.Fatalf("replacements = %#v", cfg.EnvironmentPackages.Mise.URLReplacements)
+	wantHosts := []string{
+		"bun.example.internal",
+		"go.example.internal",
+		"gradle.example.internal",
+		"node.example.internal",
+		"py.example.internal",
+		"rust.example.internal",
 	}
-}
-
-func TestLoadEnvironmentPackagesTreatsEmptyMiseReplacementsAsUnset(t *testing.T) {
-	prepareLoadTest(t)
-	cfg, err := loadConfigTestYAML(t, "environment_packages:\n  npm: {registry: \"https://registry.example.com/\"}\n  mise:\n    url_replacements: {}\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.EnvironmentPackages.Mise.URLReplacements != nil {
-		t.Fatalf("replacements = %#v", cfg.EnvironmentPackages.Mise.URLReplacements)
+	if hosts := cfg.EnvironmentPackages.RegistryHosts(); !reflect.DeepEqual(hosts, wantHosts) {
+		t.Fatalf("registry hosts = %v, want %v", hosts, wantHosts)
 	}
 }

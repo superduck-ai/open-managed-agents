@@ -307,28 +307,45 @@ func TestPlatformResponseOmitsUnsetRuntimes(t *testing.T) {
 }
 
 func TestTemplateDockerfileInstallsRuntimesBeforePackages(t *testing.T) {
-	spec, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"java":"17"},"packages":{"npm":["a"]},"init_script":"mvn -v"}`))
+	spec, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"java":"17","node":"22","python":"3.11","go":"1.24","rust":"1.85","bun":"1.2","gradle":"8"},"packages":{"npm":["a"]},"init_script":"mvn -v"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sources := config.EnvironmentPackageConfig{Mise: config.MiseMirrorConfig{URLReplacements: map[string]string{"https://mise-java.jdx.dev/": "https://mirror.example.com/mise-java/"}}}
+	sources := config.EnvironmentPackageConfig{
+		NPM:   config.NPMRegistryConfig{NodeMirrorURL: "https://mirror.example.com/node", BunMirrorURL: "https://mirror.example.com/bun/"},
+		PIP:   config.PIPRegistryConfig{PythonMirrorURL: "https://mirror.example.com/python/"},
+		Go:    config.GoRegistryConfig{DownloadMirrorURL: "https://mirror.example.com/go/"},
+		Cargo: config.CargoRegistryConfig{RustMirrorURL: "https://mirror.example.com/rustup/"},
+		Maven: config.MavenRegistryConfig{GradleMirrorURL: "https://mirror.example.com/gradle/"},
+	}
 	file := templateDockerfile("registry.example.com/base:1", "nonce", spec, sources)
-	install := strings.Index(file, `RUN ["env","MISE_YES=1","MISE_URL_REPLACEMENTS={\"https://mise-java.jdx.dev/\":\"https://mirror.example.com/mise-java/\"}","sh","-c",`)
-	environment := strings.Index(file, "ENV JAVA_HOME=/opt/oma-runtimes/java PATH=/opt/oma-runtimes/java/bin:$PATH\n")
+	install := strings.Index(file, `RUN ["env","MISE_YES=1","MISE_PYTHON_GITHUB_ATTESTATIONS=false","MISE_GO_DOWNLOAD_MIRROR=https://mirror.example.com/go","RUSTUP_DIST_SERVER=https://mirror.example.com/rustup","RUSTUP_UPDATE_ROOT=https://mirror.example.com/rustup/rustup","MISE_URL_REPLACEMENTS=`)
+	environment := strings.Index(file, "ENV GOROOT=/opt/oma-runtimes/go GRADLE_HOME=/opt/oma-runtimes/gradle JAVA_HOME=/opt/oma-runtimes/java VIRTUAL_ENV=/opt/oma-runtimes/python-venv PATH=")
 	npm := strings.Index(file, `RUN ["npm"`)
 	script := strings.Index(file, `RUN ["bash"`)
 	if install < 0 || environment < install || npm < environment || script < npm {
 		t.Fatalf("unexpected Dockerfile:\n%s", file)
 	}
-	if !strings.Contains(file, `"oma-runtimes","java=java@temurin-17"]`) || !strings.Contains(file, `export JAVA_HOME=/opt/oma-runtimes/java\nexport PATH=\"/opt/oma-runtimes/java/bin:$PATH\"\n`) {
-		t.Fatalf("runtime install or profile missing:\n%s", file)
+	for _, want := range []string{
+		`\"https://nodejs.org/dist/\":\"https://mirror.example.com/node/\"`,
+		`\"https://github.com/oven-sh/bun/releases/download/\":\"https://mirror.example.com/bun/\"`,
+		`\"https://github.com/astral-sh/python-build-standalone/releases/download/\":\"https://mirror.example.com/python/\"`,
+		`\"https://dl.google.com/go/\":\"https://mirror.example.com/go/\"`,
+		`\"https://static.rust-lang.org/\":\"https://mirror.example.com/rustup/\"`,
+		`\"https://services.gradle.org/distributions/\":\"https://mirror.example.com/gradle/\"`,
+		`"java=java@temurin-17"`,
+		`export JAVA_HOME=/opt/oma-runtimes/java\n`,
+	} {
+		if !strings.Contains(file, want) {
+			t.Fatalf("Dockerfile missing %q:\n%s", want, file)
+		}
 	}
 	if !strings.Contains(runtimeInstallScript, runtimeMissingMise) {
 		t.Fatal("missing mise must fail with an explicit upgrade message")
 	}
 	plain := templateDockerfile("registry.example.com/base:1", "nonce", spec, config.EnvironmentPackageConfig{})
-	if strings.Contains(plain, "MISE_URL_REPLACEMENTS") {
-		t.Fatal("replacements must only be injected when configured")
+	if strings.Contains(plain, "MISE_URL_REPLACEMENTS") || strings.Contains(plain, "RUSTUP_DIST_SERVER") {
+		t.Fatal("runtime mirrors must only be injected when configured")
 	}
 	runtimeOnly, err := decodeEnvironmentBuildSpec(json.RawMessage(`{"type":"cloud","runtimes":{"java":"8"}}`))
 	if err != nil || runtimeOnly == nil || !runtimeOnly.needsImage() || !runtimeOnly.requiresTemplate() {

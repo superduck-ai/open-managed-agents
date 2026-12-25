@@ -547,9 +547,7 @@ func prebuildProviderKey(cfg config.Config) string {
 	settings := cfg.EnvironmentPrebuilds
 	var packageSources *config.EnvironmentPackageConfig
 	if !cfg.EnvironmentPackages.Empty() {
-		sources := cfg.EnvironmentPackages
-		sources.Mise = config.MiseMirrorConfig{}
-		packageSources = &sources
+		packageSources = &cfg.EnvironmentPackages
 	}
 	// Credentials may rotate; endpoints and pipeline identities may not silently move jobs.
 	// omitempty keeps absent and empty network lists equivalent, as in provider requests.
@@ -566,7 +564,6 @@ func prebuildProviderKey(cfg config.Config) string {
 		AllowInternet      bool                             `json:"allow_internet"`
 		InjectEgressCA     bool                             `json:"inject_egress_ca"`
 		PackageSources     *config.EnvironmentPackageConfig `json:"package_sources,omitempty"`
-		MiseReplacements   map[string]string                `json:"mise_url_replacements,omitempty"`
 		ExposedPorts       []int                            `json:"exposed_ports"`
 		ProbePort          int                              `json:"probe_port"`
 	}{
@@ -576,7 +573,7 @@ func prebuildProviderKey(cfg config.Config) string {
 		DNSServers: settings.Template.Network.DNSServers, AllowOutboundCIDRs: settings.Template.Network.AllowOutboundCIDRs,
 		DenyOutboundCIDRs: settings.Template.Network.DenyOutboundCIDRs,
 		AllowInternet:     settings.Template.Network.AllowInternet, InjectEgressCA: settings.Template.Network.InjectEgressCA,
-		PackageSources: packageSources, MiseReplacements: cfg.EnvironmentPackages.Mise.URLReplacements, ExposedPorts: settings.Template.ExposedPorts, ProbePort: settings.Template.ProbePort,
+		PackageSources: packageSources, ExposedPorts: settings.Template.ExposedPorts, ProbePort: settings.Template.ProbePort,
 	})
 
 	sum := sha256.Sum256(data)

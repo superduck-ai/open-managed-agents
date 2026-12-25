@@ -295,38 +295,60 @@ type runtimeBuildPlan struct {
 	pathPrefix    string
 }
 
-func hasURLReplacement(replacements map[string]string, needle string) bool {
-	for pattern := range replacements {
-		if strings.Contains(pattern, needle) {
-			return true
-		}
-	}
-	return false
-}
-
 var mavenMirrorVersions = map[string]string{
 	"3.6": "3.6.3",
 	"3.8": "3.8.9",
 }
 
-func effectiveMiseURLReplacements(sources config.EnvironmentPackageConfig) string {
-	if len(sources.Mise.URLReplacements) == 0 {
-		return ""
+func ensureTrailingSlash(raw string) string {
+	return strings.TrimRight(raw, "/") + "/"
+}
+
+func runtimeMiseEnv(sources config.EnvironmentPackageConfig) []string {
+	env := []string{"MISE_YES=1"}
+	replacements := map[string]string{}
+	if sources.NPM.NodeMirrorURL != "" {
+		replacements["https://nodejs.org/dist/"] = ensureTrailingSlash(sources.NPM.NodeMirrorURL)
 	}
-	encoded, _ := json.Marshal(sources.Mise.URLReplacements)
-	return string(encoded)
+	if sources.NPM.BunMirrorURL != "" {
+		replacements["https://github.com/oven-sh/bun/releases/download/"] = ensureTrailingSlash(sources.NPM.BunMirrorURL)
+	}
+	if sources.PIP.PythonMirrorURL != "" {
+		replacements["https://github.com/astral-sh/python-build-standalone/releases/download/"] = ensureTrailingSlash(sources.PIP.PythonMirrorURL)
+		env = append(env, "MISE_PYTHON_GITHUB_ATTESTATIONS=false")
+	}
+	if sources.Go.DownloadMirrorURL != "" {
+		base := strings.TrimRight(sources.Go.DownloadMirrorURL, "/")
+		env = append(env, "MISE_GO_DOWNLOAD_MIRROR="+base)
+		replacements["https://dl.google.com/go/"] = base + "/"
+	}
+	if sources.Cargo.RustMirrorURL != "" {
+		base := strings.TrimRight(sources.Cargo.RustMirrorURL, "/")
+		env = append(env, "RUSTUP_DIST_SERVER="+base, "RUSTUP_UPDATE_ROOT="+base+"/rustup")
+		replacements["https://static.rust-lang.org/"] = base + "/"
+	}
+	if sources.Maven.GradleMirrorURL != "" {
+		mirror := ensureTrailingSlash(sources.Maven.GradleMirrorURL)
+		replacements["https://services.gradle.org/distributions/"] = mirror
+		replacements[`regex:^https://github\.com/gradle/gradle-distributions/releases/download/[^/]+/`] = mirror
+	}
+	if len(replacements) > 0 {
+		encoded, _ := json.Marshal(replacements)
+		env = append(env, "MISE_URL_REPLACEMENTS="+string(encoded))
+	}
+	return env
 }
 
 func useAPTJava(sources config.EnvironmentPackageConfig) bool {
-	return sources.APT.MirrorURL != "" && !hasURLReplacement(sources.Mise.URLReplacements, "adoptium")
+	return sources.APT.MirrorURL != ""
 }
 
 func useNPMPnpm(sources config.EnvironmentPackageConfig) bool {
-	return sources.NPM.Registry != "" && !hasURLReplacement(sources.Mise.URLReplacements, "pnpm")
+	return sources.NPM.Registry != ""
 }
 
 func useMavenMirror(sources config.EnvironmentPackageConfig, version string) (string, bool) {
-	if sources.Maven.MirrorURL == "" || hasURLReplacement(sources.Mise.URLReplacements, "maven") {
+	if sources.Maven.MirrorURL == "" {
 		return "", false
 	}
 	if full, ok := mavenMirrorVersions[version]; ok {
@@ -377,10 +399,7 @@ func buildRuntimePlan(runtimes map[string]string, sources config.EnvironmentPack
 		path = append(path, home+"/bin")
 	}
 	if len(miseTools) > 0 {
-		install := []string{"env", "MISE_YES=1"}
-		if replacements := effectiveMiseURLReplacements(sources); replacements != "" {
-			install = append(install, "MISE_URL_REPLACEMENTS="+replacements)
-		}
+		install := append([]string{"env"}, runtimeMiseEnv(sources)...)
 		install = append(install, "sh", "-c", runtimeInstallScript, "oma-runtimes")
 		install = append(install, miseTools...)
 		commands = append(commands, install)

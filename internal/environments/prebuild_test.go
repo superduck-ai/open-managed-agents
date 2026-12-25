@@ -829,17 +829,12 @@ func testPackageDockerfile(base string, packages *environmentPackages, sources c
 	return dockerfileHeader(base, "nonce") + aptMirrorInstruction(sources) + packageInstructions(packages, sources)
 }
 
-func TestPrebuildProviderKeyIgnoresEmptyMiseReplacements(t *testing.T) {
+func TestPrebuildProviderKeyTracksRuntimeMirrors(t *testing.T) {
 	base := config.Config{EnvironmentPackages: config.EnvironmentPackageConfig{NPM: config.NPMRegistryConfig{Registry: "https://registry.example.com/"}}}
-	empty := base
-	empty.EnvironmentPackages.Mise.URLReplacements = map[string]string{}
-	if prebuildProviderKey(base) != prebuildProviderKey(empty) {
-		t.Fatal("an empty mise replacement map must not move existing jobs")
-	}
 	mirrored := base
-	mirrored.EnvironmentPackages.Mise.URLReplacements = map[string]string{"https://mise-java.jdx.dev/": "https://mirror.example.com/"}
+	mirrored.EnvironmentPackages.NPM.NodeMirrorURL = "https://mirror.example.com/node/"
 	if prebuildProviderKey(base) == prebuildProviderKey(mirrored) {
-		t.Fatal("mise replacements must identify the provider")
+		t.Fatal("runtime mirror URLs must identify the provider")
 	}
 }
 

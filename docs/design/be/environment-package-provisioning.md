@@ -248,10 +248,14 @@ ENV JAVA_HOME=/opt/oma-runtimes/java PATH=/opt/oma-runtimes/java/bin:$PATH
 - 安装脚本先检查 `command -v mise`，基础镜像缺少 mise 时输出 `base image is missing mise; upgrade managed-agent-sandbox` 并失败；构建失败不影响会话继续使用旧模板。
 - `mise install` 装入基础镜像设置的 `MISE_DATA_DIR=/opt/mise`，再把 `mise where` 的结果链接到稳定路径 `/opt/oma-runtimes/<语言>`，最后 `mise cache clear` 并对数据目录 `chmod -R a+rX`，`user`、`claude` 均可读。
 - `/etc/profile.d/zz-oma-runtimes.sh` 排在镜像的 `oma-sandbox.sh`（无条件导出 `JAVA_HOME=/opt/java/current`）与 `zz-oma-package-sources.sh` 之后，登录 shell（E2B 命令均为 `bash -l -c`）最终使用所选版本，PATH 中所选 `bin` 位于最前。`ENV` 覆盖后续 `packages`、`init_script` 的非登录 `RUN` 与不经登录 shell 的进程。镜像 profile 无需修改。
-- 下载地址可由部署配置 `environment_packages.mise.url_replacements` 改写，以 `MISE_URL_REPLACEMENTS`（mise 识别的 JSON 对象，键为 URL 前缀或 `regex:` 正则，值可引用 `$1`）只注入安装 `RUN`，不写入镜像或会话。该配置计入服务商配置标识。同时自动复用既有 `environment_packages` 源配置（除非 `mise.url_replacements` 显式覆盖对应项）：
-  - 配置了 `apt.mirror_url` 时（且未显式覆盖 `adoptium`），Java 直接通过 APT 安装 `openjdk-<版本>-jdk-headless` 并软链至 `/opt/oma-runtimes/java`（预构建中 APT 源改写 `RUN` 排在运行时安装之前，实时试运行中 `persistPackageSources` 亦先于运行时安装）；
-  - 配置了 `maven.mirror_url` 时（且未显式覆盖 `maven`），Maven 直接从 `<maven.mirror_url>/org/apache/maven/apache-maven/<版本>/apache-maven-<版本>-bin.tar.gz` 下载并校验 `.sha1` 后解压至 `/opt/oma-runtimes/maven`（无需 Apache 归档的 `.sha512`）；
-  - 配置了 `npm.registry` 时（且未显式覆盖 `pnpm`），`pnpm` 直接通过 `npm install --prefix /opt/oma-runtimes/pnpm` 走该 npm 源安装。
+- 运行时安装包镜像统一收口在既有 `environment_packages` 各生态块下，不对外暴露底层 `mise` 细节，所有 URL 复用同一 HTTPS 443 校验、`RegistryHosts()` 放行与预构建 provider key：
+  - **直接复用已有包源**：配置了 `apt.mirror_url` 时，Java 直接通过 APT 安装 `openjdk-<版本>-jdk-headless` 并软链至 `/opt/oma-runtimes/java`（预构建中 APT 源改写 `RUN` 排在运行时安装之前，实时试运行中 `persistPackageSources` 亦先于运行时安装）；配置了 `maven.mirror_url` 时，Maven 直接从 `<maven.mirror_url>/org/apache/maven/apache-maven/<版本>/apache-maven-<版本>-bin.tar.gz` 下载并校验 `.sha1`；配置了 `npm.registry` 时，`pnpm` 直接通过 `npm install --prefix /opt/oma-runtimes/pnpm` 走该 npm 源安装。
+  - **按生态补充二进制镜像字段**（仅注入运行时安装步骤的环境变量，不写入镜像或会话）：
+    - `npm.node_mirror_url`（Node.js：`https://nodejs.org/dist/`）与 `npm.bun_mirror_url`（Bun）
+    - `pip.python_mirror_url`（Python `python-build-standalone`，同时关闭 GitHub attestation 校验）
+    - `go.download_mirror_url`（Go：`MISE_GO_DOWNLOAD_MIRROR` 与 `https://dl.google.com/go/`）
+    - `cargo.rust_mirror_url`（Rust：`RUSTUP_DIST_SERVER`、`RUSTUP_UPDATE_ROOT` 与 `https://static.rust-lang.org/`）
+    - `maven.gradle_mirror_url`（Gradle 发行包：`services.gradle.org/distributions/` 与 `gradle/gradle-distributions` 发布归档）
 
 已在本地 arm64 镜像实测（mise `2026.12.5`，JDK 17 公网安装约 36 秒）：`bash -l` 与非登录 shell、登录 shell 的子进程、`sudo -u user|claude bash -l`、`init_script` 中的 `java`、`mvn -v`、`gradle --version` 均为 17；未设置时仍为镜像默认 25。`ENV PATH=...:$PATH` 在 Cube 模板启动后是否保留留待真实验证。
 

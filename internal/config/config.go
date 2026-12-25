@@ -53,9 +53,6 @@ func Load() (Config, error) {
 	cfg.Telemetry.OTLP.LogsStream = strings.TrimSpace(cfg.Telemetry.OTLP.LogsStream)
 
 	normalizeEnvironmentPrebuildConfig(&cfg.EnvironmentPrebuilds)
-	if len(cfg.EnvironmentPackages.Mise.URLReplacements) == 0 {
-		cfg.EnvironmentPackages.Mise.URLReplacements = nil
-	}
 	normalizeEnvironmentManagerArtifact(&cfg.EnvironmentRunner.ManagerArtifact)
 
 	if err := resolveConfigPaths(&cfg, configFileDirectory(configPath)); err != nil {

@@ -1,7 +1,6 @@
 package channels
 
 import (
-	"fmt"
 	"strings"
 	"time"
 
@@ -25,7 +24,7 @@ type channelReplyBlock struct {
 
 type channelReply struct {
 	startedAt    time.Time
-	title        string
+	endedAt      time.Time
 	oauthOrigin  string
 	interrupted  bool
 	thinking     bool
@@ -137,9 +136,6 @@ func (r *channelReply) finish(text string) (string, bool) {
 		return "", false
 	}
 	r.ended = true
-	if !r.startedAt.IsZero() {
-		r.title = fmt.Sprintf("%s · %ds", r.status, time.Since(r.startedAt)/time.Second)
-	}
 	r.thinking = false
 	if text != "" {
 		r.blocks = append(r.blocks, channelReplyBlock{text: text})

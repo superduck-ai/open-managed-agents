@@ -110,15 +110,16 @@ func TestSessionInputClaimExhaustionMigration(t *testing.T) {
 		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
 	}
 	ctx, database, provider := newIsolatedMigrationTestDatabase(t, url)
-	if _, err := provider.UpTo(ctx, 174); err != nil {
+	if _, err := provider.UpTo(ctx, 186); err != nil {
 		t.Fatal(err)
 	}
+	assertMigrationColumnExists(t, ctx, database, "session_events", "claim_exhausted", false)
 	if _, err := database.ExecContext(ctx, `INSERT INTO session_events
 		(external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, thread_uuid, thread_external_id, event_type, payload, processed_at)
 		VALUES ('sevt_pending', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'session_test', gen_random_uuid(), 'primary', 'user.message', '{}', NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := provider.UpTo(ctx, 175); err != nil {
+	if _, err := provider.UpTo(ctx, 187); err != nil {
 		t.Fatal(err)
 	}
 	var pending bool
@@ -129,4 +130,32 @@ func TestSessionInputClaimExhaustionMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertMigrationColumnExists(t, ctx, database, "session_events", "claim_exhausted", false)
+	assertMigrationColumnExists(t, ctx, database, "channel_reply_deliveries", "reply_to", true)
+}
+
+func TestSessionInputClaimExhaustionMigrationFrom175(t *testing.T) {
+	url := os.Getenv("TEST_MIGRATION_DATABASE_URL")
+	if url == "" {
+		t.Skip("TEST_MIGRATION_DATABASE_URL is not set")
+	}
+	ctx, database, provider := newIsolatedMigrationTestDatabase(t, url)
+	if _, err := provider.UpTo(ctx, 174); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `
+		ALTER TABLE session_events ADD COLUMN claim_exhausted boolean NOT NULL DEFAULT false;
+		INSERT INTO goose_db_version (version_id, is_applied) VALUES (175, true);
+		INSERT INTO session_events
+			(external_id, organization_uuid, workspace_uuid, session_uuid, session_external_id, thread_uuid, thread_external_id, event_type, payload, processed_at, claim_exhausted)
+			VALUES ('sevt_exhausted', gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'session_test', gen_random_uuid(), 'primary', 'user.message', '{}', NULL, true)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := provider.UpTo(ctx, 187); err != nil {
+		t.Fatal(err)
+	}
+	assertMigrationColumnExists(t, ctx, database, "channel_reply_deliveries", "reply_to", true)
+	var exhausted bool
+	if err := database.QueryRowContext(ctx, `SELECT processed_at IS NULL AND claim_exhausted FROM session_events WHERE external_id = 'sevt_exhausted'`).Scan(&exhausted); err != nil || !exhausted {
+		t.Fatalf("existing exhaustion marker lost: %v", err)
+	}
 }

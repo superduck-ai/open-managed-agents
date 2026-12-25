@@ -81,7 +81,7 @@ sequenceDiagram
 | `worker_claim_attempts` | `integer not null default 0` | 连续没有执行进展的领取次数 |
 | `worker_claim_trace_parent` | `text null` | 首次请求执行端时 Runner 的 W3C `traceparent`（migration `00111_code_session_worker_claim_trace.sql`）；仅随带 requested 标记的领取下发，用于把 DSH 回调 link 到派发 span |
 
-部署新服务前先应用迁移 `00175_session_input_claim_exhaustion.sql`。`session_events.claim_exhausted` 默认为 false，存量消息保持原有处理状态。该标记只用于判断待处理输入是否阻止会话结束，不能代替 Worker 写入的 `processed_at`。
+部署新服务前按顺序应用迁移 `00187_session_input_claim_exhaustion.sql`。从主分支的 `00186` 升级时，新增的 `session_events.claim_exhausted` 默认为 false。已执行本 PR 早期版本 `00175` 的数据库会保留已有列和标记值。该标记只用于判断待处理输入是否阻止会话结束，不能代替 Worker 写入的 `processed_at`。
 
 部分索引：
 

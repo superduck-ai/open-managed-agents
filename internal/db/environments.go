@@ -152,13 +152,23 @@ func (d *DB) GetEnvironment(ctx context.Context, workspaceUUID string, externalI
 }
 
 func (d *DB) ArchiveEnvironment(ctx context.Context, workspaceUUID string, externalID string) (Environment, bool, error) {
-	mapper := NewEnvironmentMapper(d.mapperDB)
-	row, err := mapper.ArchiveByExternalID(ctx, workspaceUUID, externalID)
-	if !errors.Is(err, sql.ErrNoRows) {
-		return row.environment(), err == nil, err
-	}
-	current, loadErr := d.GetEnvironment(ctx, workspaceUUID, externalID)
-	return current, false, loadErr
+	var current Environment
+	var changed bool
+	err := d.mapperDB.Transaction(ctx, func(executor yourbatis.Executor) error {
+		mapper := NewEnvironmentMapper(executor)
+		row, err := mapper.ArchiveByExternalID(ctx, workspaceUUID, externalID)
+		if errors.Is(err, sql.ErrNoRows) {
+			row, err = mapper.FindByExternalID(ctx, workspaceUUID, externalID)
+			current = row.environment()
+			return mapNoRows(err)
+		}
+		if err != nil {
+			return err
+		}
+		current, changed = row.environment(), true
+		return markEnvironmentPrebuildTemplates(ctx, executor, workspaceUUID, row.UUID, "", nil, "environment_archived", time.Now().UTC())
+	})
+	return current, changed && err == nil, err
 }
 
 func (d *DB) DeleteEnvironment(ctx context.Context, workspaceUUID string, externalID string) error {
@@ -183,7 +193,7 @@ func (d *DB) DeleteEnvironment(ctx context.Context, workspaceUUID string, extern
 		if rowsAffected == 0 {
 			return ErrNotFound
 		}
-		return nil
+		return markEnvironmentPrebuildTemplates(ctx, executor, workspaceUUID, environmentUUID, "", nil, "environment_deleted", time.Now().UTC())
 	})
 }
 

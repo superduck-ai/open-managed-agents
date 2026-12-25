@@ -74,6 +74,25 @@ func normalizeEnvironmentPrebuildConfig(prebuild *EnvironmentPrebuildConfig) {
 	}
 }
 
+func NormalizeEndpointURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	if port := u.Port(); (u.Scheme == "https" && port == "443") || (u.Scheme == "http" && port == "80") {
+		u.Host = u.Hostname()
+		if strings.Contains(u.Host, ":") {
+			u.Host = "[" + u.Host + "]"
+		}
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawPath = ""
+	return u.String()
+}
+
 func validateEnvironmentPrebuildConfig(prebuild EnvironmentPrebuildConfig, e2b E2BConfig) error {
 	if !prebuild.Enabled {
 		return nil
@@ -100,14 +119,16 @@ func validateEnvironmentPrebuildConfig(prebuild EnvironmentPrebuildConfig, e2b E
 	if e2b.APIKey == "" {
 		return errors.New("e2b.api_key is required when environment_prebuilds is enabled")
 	}
-	for _, endpoint := range []struct{ field, value string }{
-		{"environment_prebuilds.image.flow.pipeline_url", prebuild.Image.Flow.PipelineURL},
-		{"e2b.api_url", e2b.APIURL},
-	} {
-		u, err := url.Parse(endpoint.value)
-		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" {
-			return fmt.Errorf("%s must be an HTTPS URL without credentials, query or fragment", endpoint.field)
-		}
+	if err := validateHTTPSEndpoint("environment_prebuilds.image.flow.pipeline_url", prebuild.Image.Flow.PipelineURL); err != nil {
+		return err
+	}
+	return validateHTTPSEndpoint("e2b.api_url", e2b.APIURL)
+}
+
+func validateHTTPSEndpoint(field, value string) error {
+	u, err := url.Parse(value)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" {
+		return fmt.Errorf("%s must be an HTTPS URL without credentials, query or fragment", field)
 	}
 	return nil
 }

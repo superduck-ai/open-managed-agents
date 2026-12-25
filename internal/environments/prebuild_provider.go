@@ -77,10 +77,15 @@ type imageBuilder interface {
 
 type templateBuilder interface {
 	Capabilities() buildCapabilities
+	TemplateID(buildJobRef) (string, string)
 	Start(context.Context, templateBuildInput) (buildJobRef, error)
 	GetStatus(context.Context, buildJobRef) (templateBuildStatus, error)
 	ReadLogs(context.Context, buildJobRef, string) (buildLogChunk, error)
 	Cancel(context.Context, buildJobRef) error
+}
+
+type templateDeleter interface {
+	Delete(ctx context.Context, templateID string) (int, error)
 }
 
 type buildHTTP struct {

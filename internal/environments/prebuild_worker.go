@@ -53,7 +53,7 @@ func (worker *prebuildWorker) Work(ctx context.Context, job *river.Job[prebuildJ
 	if err != nil {
 		return river.JobSnooze(prebuildPollInterval)
 	}
-	task.output.Message = status.Message
+	applyRemoteStatus(&task, status)
 	if err := svc.saveCheckpoint(ctx, &task); err != nil {
 		return err
 	}
@@ -122,8 +122,8 @@ func (svc *Prebuilds) submit(ctx context.Context, task *prebuildTask) error {
 	task.output.Submitting = false
 	// Keep the returned remote reference in this worker until it is durable.
 	// Snoozing after a failed write would reload only the older Submitting flag.
-	superseded, err := retryCheckpointWrite(ctx, prebuildPollInterval, func() (bool, error) {
-		return svc.persistCheckpoint(ctx, task)
+	superseded, err := persistSubmittedCheckpoint(ctx, func(writeCtx context.Context) (bool, error) {
+		return svc.persistCheckpoint(writeCtx, task)
 	})
 	if err != nil {
 		return river.JobSnooze(0)
@@ -192,6 +192,29 @@ func (svc *Prebuilds) logSubmitFailure(ctx context.Context, task *prebuildTask, 
 		return
 	}
 	svc.logger.ErrorContext(ctx, "environment prebuild submission outcome unknown", attrs...)
+}
+
+const (
+	checkpointShutdownGrace      = 5 * time.Second
+	checkpointGraceRetryInterval = 250 * time.Millisecond
+)
+
+func applyRemoteStatus(task *prebuildTask, status buildJobStatus) {
+	task.output.Message = status.Message
+	task.failed = status.State == "failed"
+	task.output.CancelRequested = task.output.CancelRequested || status.State == "cancelled"
+}
+
+func persistSubmittedCheckpoint(ctx context.Context, write func(context.Context) (bool, error)) (bool, error) {
+	if ctx.Err() == nil {
+		superseded, err := retryCheckpointWrite(ctx, prebuildPollInterval, func() (bool, error) { return write(ctx) })
+		if err == nil || ctx.Err() == nil {
+			return superseded, err
+		}
+	}
+	graceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), checkpointShutdownGrace)
+	defer cancel()
+	return retryCheckpointWrite(graceCtx, checkpointGraceRetryInterval, func() (bool, error) { return write(graceCtx) })
 }
 
 func retryCheckpointWrite(ctx context.Context, delay time.Duration, write func() (bool, error)) (bool, error) {

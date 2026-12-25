@@ -442,22 +442,6 @@ environment_prebuilds:
       cpu: 0 # Millicores, e.g. 8000.
       memory: 0 # MiB, e.g. 16384.
       disk: 0 # GiB, e.g. 100.
-  # Reclaims prebuilt CubeSandbox templates that no environment references any more.
-  # Upgrade every OMA instance before adding this block; older binaries reject unknown fields.
-  template_gc:
-    enabled: false
-    dry_run: true
-    # Minimum 10m. Unreferenced templates wait at least this long before DELETE.
-    retention_period: 1h
-    retry_base_backoff: 2m
-    retry_max_backoff: 1h
-    batch_size: 20 # 1..500 templates enqueued per sweep.
-    # Delete migration-backfilled rows whose original e2b.api_url is unknown.
-    # Enable only after confirming this database belongs to the current e2b.api_url.
-    adopt_legacy_templates: false
-    # Former e2b.api_url endpoints whose templates are owned by the current endpoint
-    # (add only after verifying tenant ownership on the current endpoint).
-    adopted_api_urls: []
 
 # Private transcript archives reuse storage.s3.bucket. No fixed object TTL on this prefix.
 transcript_archive:

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,19 +22,37 @@ const (
 	templateGCSweepID             = "environment_template_gc_sweep"
 	templateGCSweepCron           = "*/5 * * * *"
 	templateGCSweepTimezone       = "UTC"
-	templateGCPageSize            = 100
+	templateGCRetentionPeriod     = time.Hour
+	templateGCRetryBaseBackoff    = 2 * time.Minute
+	templateGCRetryMaxBackoff     = time.Hour
+	templateGCBatchSize           = 20
 	templateDeleteLeaseDuration   = 5 * time.Minute
 	templateUnbindFenceDuration   = 5 * time.Minute
-	templateCreatingSandboxWindow = config.MinTemplateGCRetentionPeriod
+	templateCreatingSandboxWindow = 10 * time.Minute
 	templateAgedBacklogAge        = 7 * 24 * time.Hour
 	templateStaleBuildingGrace    = 15 * time.Minute
 	templateDeleteErrorAttempts   = 5
 )
 
+type templateGCOptions struct {
+	retentionPeriod  time.Duration
+	retryBaseBackoff time.Duration
+	retryMaxBackoff  time.Duration
+	batchSize        int
+}
+
+func defaultTemplateGCOptions() templateGCOptions {
+	return templateGCOptions{
+		retentionPeriod: templateGCRetentionPeriod, retryBaseBackoff: templateGCRetryBaseBackoff,
+		retryMaxBackoff: templateGCRetryMaxBackoff, batchSize: templateGCBatchSize,
+	}
+}
+
 type TemplateGC struct {
 	database        *db.DB
 	deleter         templateDeleter
-	cfg             config.TemplateGCConfig
+	enabled         bool
+	options         templateGCOptions
 	prebuildTimeout time.Duration
 	apiURL          string
 	eligible        []string
@@ -46,30 +63,24 @@ type TemplateGC struct {
 
 func NewTemplateGC(database *db.DB, cfg config.Config, logger *slog.Logger) *TemplateGC {
 	apiURL := config.NormalizeEndpointURL(cfg.E2B.APIURL)
-	return newTemplateGC(database, cfg, apiURL, newCubeSandboxTemplateDeleter(apiURL, cfg.E2B.APIKey, nil), logger)
+	deleter := newCubeSandboxTemplateDeleter(apiURL, cfg.E2B.APIKey, nil)
+	return newTemplateGC(database, cfg, apiURL, deleter, defaultTemplateGCOptions(), logger)
 }
 
-func newTemplateGC(database *db.DB, cfg config.Config, apiURL string, deleter templateDeleter, logger *slog.Logger) *TemplateGC {
-	settings := cfg.EnvironmentPrebuilds.TemplateGC
+func newTemplateGC(database *db.DB, cfg config.Config, apiURL string, deleter templateDeleter, options templateGCOptions, logger *slog.Logger) *TemplateGC {
 	return &TemplateGC{
-		database: database, deleter: deleter, cfg: settings, prebuildTimeout: cfg.EnvironmentPrebuilds.Timeout,
-		apiURL: apiURL, eligible: eligibleTemplateAPIURLs(apiURL, settings), defaultTemplate: cfg.E2B.Template,
-		logger: logging.LoggerOrDefault(logger), now: func() time.Time { return time.Now().UTC() },
+		database: database, deleter: deleter, enabled: cfg.EnvironmentPrebuilds.Enabled, options: options,
+		prebuildTimeout: cfg.EnvironmentPrebuilds.Timeout, apiURL: apiURL, eligible: eligibleTemplateAPIURLs(apiURL),
+		defaultTemplate: cfg.E2B.Template, logger: logging.LoggerOrDefault(logger),
+		now: func() time.Time { return time.Now().UTC() },
 	}
 }
 
-func eligibleTemplateAPIURLs(apiURL string, settings config.TemplateGCConfig) []string {
-	var eligible []string
-	for _, candidate := range append([]string{apiURL}, settings.AdoptedAPIURLs...) {
-		candidate = config.NormalizeEndpointURL(candidate)
-		if candidate != "" && !slices.Contains(eligible, candidate) {
-			eligible = append(eligible, candidate)
-		}
+func eligibleTemplateAPIURLs(apiURL string) []string {
+	if apiURL == "" {
+		return nil
 	}
-	if settings.AdoptLegacyTemplates {
-		eligible = append(eligible, "")
-	}
-	return eligible
+	return []string{apiURL, ""}
 }
 
 type templateGCSweepArgs struct{}
@@ -132,26 +143,19 @@ func (w *templateDeleteWorker) Work(ctx context.Context, job *river.Job[template
 type prebuildJobLookup func(ctx context.Context, id int64) (*rivertype.JobRow, error)
 
 func (gc *TemplateGC) active() bool {
-	return gc.cfg.Enabled && !gc.cfg.DryRun && gc.apiURL != ""
+	return gc.enabled && len(gc.eligible) > 0
 }
 
 func (gc *TemplateGC) sweep(ctx context.Context, lookup prebuildJobLookup, insert reclaimJobInserter) error {
-	if !gc.cfg.Enabled {
-		return nil
-	}
-	if gc.apiURL == "" {
-		gc.logger.WarnContext(ctx, "environment template gc skipped", "reason", "e2b_api_url_empty")
+	if !gc.active() {
 		return nil
 	}
 	now := gc.now()
-	if gc.cfg.DryRun {
-		return gc.logDryRunCandidates(ctx, now)
-	}
 	if err := gc.reconcile(ctx, lookup, now); err != nil {
 		return err
 	}
 	due, err := gc.database.ListDuePrebuildTemplates(ctx, db.PrebuildTemplateDueQuery{
-		EligibleAPIURLs: gc.eligible, Cutoff: now.Add(-gc.cfg.RetentionPeriod), Now: now, Limit: gc.cfg.BatchSize,
+		EligibleAPIURLs: gc.eligible, Cutoff: now.Add(-gc.options.retentionPeriod), Now: now, Limit: gc.options.batchSize,
 	})
 	if err != nil {
 		return err
@@ -171,7 +175,7 @@ func (gc *TemplateGC) sweep(ctx context.Context, lookup prebuildJobLookup, inser
 }
 
 func (gc *TemplateGC) reconcile(ctx context.Context, lookup prebuildJobLookup, now time.Time) error {
-	result, err := gc.database.ReconcilePrebuildTemplates(ctx, gc.cfg.BatchSize, now)
+	result, err := gc.database.ReconcilePrebuildTemplates(ctx, gc.options.batchSize, now)
 	if err != nil {
 		return err
 	}
@@ -188,7 +192,7 @@ func (gc *TemplateGC) reconcile(ctx context.Context, lookup prebuildJobLookup, n
 
 func (gc *TemplateGC) reconcileStaleBuilding(ctx context.Context, lookup prebuildJobLookup, now time.Time) (int64, error) {
 	cutoff := now.Add(-max(gc.prebuildTimeout, time.Hour) - templateStaleBuildingGrace)
-	candidates, err := gc.database.ListStaleBuildingPrebuildTemplates(ctx, cutoff, gc.cfg.BatchSize)
+	candidates, err := gc.database.ListStaleBuildingPrebuildTemplates(ctx, cutoff, gc.options.batchSize)
 	if err != nil {
 		return 0, err
 	}
@@ -226,64 +230,6 @@ func finalizedJobState(state rivertype.JobState) bool {
 	return state == rivertype.JobStateCompleted || state == rivertype.JobStateCancelled || state == rivertype.JobStateDiscarded
 }
 
-type templateDryRunSummary struct {
-	candidates, legacy, skippedLegacy, skippedOtherEndpoint int
-	workspaces                                              map[string]struct{}
-	samples                                                 []string
-}
-
-func (s *templateDryRunSummary) add(template db.PrebuildTemplate, eligible []string) {
-	switch {
-	case template.APIURL == "" && !slices.Contains(eligible, ""):
-		s.skippedLegacy++
-		return
-	case !slices.Contains(eligible, template.APIURL):
-		s.skippedOtherEndpoint++
-		return
-	case template.APIURL == "":
-		s.legacy++
-	}
-	s.candidates++
-	s.workspaces[template.WorkspaceUUID] = struct{}{}
-	if len(s.samples) < dryRunCandidateSampleLimit {
-		s.samples = append(s.samples, template.TemplateID)
-	}
-}
-
-func (gc *TemplateGC) logDryRunCandidates(ctx context.Context, now time.Time) error {
-	summary := templateDryRunSummary{workspaces: make(map[string]struct{})}
-	after := ""
-	for {
-		page, err := gc.database.ListDuePrebuildTemplates(ctx, db.PrebuildTemplateDueQuery{
-			DryRun: true, Cutoff: now.Add(-gc.cfg.RetentionPeriod), Now: now, After: after, Limit: templateGCPageSize,
-		})
-		if err != nil {
-			return err
-		}
-		for _, template := range page {
-			summary.add(template, gc.eligible)
-		}
-		if len(page) < templateGCPageSize {
-			break
-		}
-		after = page[len(page)-1].UUID
-	}
-	backlog, err := gc.database.CountPrebuildTemplateBacklog(ctx)
-	if err != nil {
-		return err
-	}
-	if summary.candidates+summary.skippedLegacy+summary.skippedOtherEndpoint == 0 && backlog.Untracked+backlog.OrphanedActive+backlog.OrphanedBuilding == 0 {
-		return nil
-	}
-	gc.logger.InfoContext(ctx, "environment template gc candidates", "candidate_count", summary.candidates,
-		"legacy_candidate_count", summary.legacy, "untracked_env_count", backlog.Untracked,
-		"orphaned_active_count", backlog.OrphanedActive, "orphaned_building_count", backlog.OrphanedBuilding,
-		"skipped_legacy_count", summary.skippedLegacy, "skipped_other_endpoint_count", summary.skippedOtherEndpoint,
-		"workspace_count", len(summary.workspaces), "sample_template_ids", summary.samples,
-		"retention_period", gc.cfg.RetentionPeriod)
-	return nil
-}
-
 func (gc *TemplateGC) logAgedBacklog(ctx context.Context, now time.Time) error {
 	backlog, err := gc.database.CountAgedPendingPrebuildTemplates(ctx, gc.eligible, now.Add(-templateAgedBacklogAge))
 	if err != nil || backlog.Count == 0 {
@@ -304,7 +250,7 @@ func (gc *TemplateGC) Reclaim(ctx context.Context, workspaceUUID, templateRowUUI
 	now := gc.now()
 	claim, err := gc.database.BeginTemplateReclamation(ctx, db.TemplateReclamationRequest{
 		WorkspaceUUID: workspaceUUID, TemplateUUID: templateRowUUID, EligibleAPIURLs: gc.eligible, APIURL: gc.apiURL,
-		Cutoff: now.Add(-gc.cfg.RetentionPeriod), Now: now, LeaseUntil: now.Add(templateDeleteLeaseDuration),
+		Cutoff: now.Add(-gc.options.retentionPeriod), Now: now, LeaseUntil: now.Add(templateDeleteLeaseDuration),
 		FenceUntil: now.Add(templateUnbindFenceDuration), CreatingAfter: now.Add(-templateCreatingSandboxWindow),
 		Deletable: gc.deletable,
 	})
@@ -418,9 +364,9 @@ func (gc *TemplateGC) finish(ctx context.Context, claimed db.PrebuildTemplate, r
 	case templateDeleteFailed:
 		update.State = db.PrebuildTemplateFailed
 	default:
-		delay := templateRetryBackoff(gc.cfg.RetryBaseBackoff, gc.cfg.RetryMaxBackoff, claimed.AttemptCount)
+		delay := templateRetryBackoff(gc.options.retryBaseBackoff, gc.options.retryMaxBackoff, claimed.AttemptCount)
 		if result.outcome == templateDeferredAuth {
-			delay = gc.cfg.RetryMaxBackoff
+			delay = gc.options.retryMaxBackoff
 		}
 		next := now.Add(delay)
 		update.State, update.NextAttemptAt = db.PrebuildTemplatePendingDelete, &next

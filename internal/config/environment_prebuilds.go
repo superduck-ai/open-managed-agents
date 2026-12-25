@@ -11,24 +11,10 @@ import (
 
 // EnvironmentPrebuildConfig applies to newly configured environments and explicit retries.
 type EnvironmentPrebuildConfig struct {
-	Enabled    bool                `yaml:"enabled"`
-	Timeout    time.Duration       `yaml:"timeout"`
-	Image      ImageBuildConfig    `yaml:"image"`
-	Template   TemplateBuildConfig `yaml:"template"`
-	TemplateGC TemplateGCConfig    `yaml:"template_gc"`
-}
-
-const MinTemplateGCRetentionPeriod = 10 * time.Minute
-
-type TemplateGCConfig struct {
-	Enabled              bool          `yaml:"enabled"`
-	DryRun               bool          `yaml:"dry_run"`
-	RetentionPeriod      time.Duration `yaml:"retention_period"`
-	RetryBaseBackoff     time.Duration `yaml:"retry_base_backoff"`
-	RetryMaxBackoff      time.Duration `yaml:"retry_max_backoff"`
-	BatchSize            int           `yaml:"batch_size"`
-	AdoptLegacyTemplates bool          `yaml:"adopt_legacy_templates"`
-	AdoptedAPIURLs       []string      `yaml:"adopted_api_urls"`
+	Enabled  bool                `yaml:"enabled"`
+	Timeout  time.Duration       `yaml:"timeout"`
+	Image    ImageBuildConfig    `yaml:"image"`
+	Template TemplateBuildConfig `yaml:"template"`
 }
 
 type ImageBuildConfig struct {
@@ -86,21 +72,6 @@ func normalizeEnvironmentPrebuildConfig(prebuild *EnvironmentPrebuildConfig) {
 			values[i] = strings.TrimSpace(values[i])
 		}
 	}
-	prebuild.TemplateGC.AdoptedAPIURLs = normalizeEndpointURLs(prebuild.TemplateGC.AdoptedAPIURLs)
-}
-
-func normalizeEndpointURLs(values []string) []string {
-	if len(values) == 0 {
-		return values
-	}
-	normalized := make([]string, 0, len(values))
-	for _, value := range values {
-		value = NormalizeEndpointURL(value)
-		if !slices.Contains(normalized, value) {
-			normalized = append(normalized, value)
-		}
-	}
-	return normalized
 }
 
 func NormalizeEndpointURL(raw string) string {
@@ -123,9 +94,6 @@ func NormalizeEndpointURL(raw string) string {
 }
 
 func validateEnvironmentPrebuildConfig(prebuild EnvironmentPrebuildConfig, e2b E2BConfig) error {
-	if err := validateTemplateGCConfig(prebuild.TemplateGC, e2b); err != nil {
-		return err
-	}
 	if !prebuild.Enabled {
 		return nil
 	}
@@ -163,31 +131,6 @@ func validateHTTPSEndpoint(field, value string) error {
 		return fmt.Errorf("%s must be an HTTPS URL without credentials, query or fragment", field)
 	}
 	return nil
-}
-
-func validateTemplateGCConfig(gc TemplateGCConfig, e2b E2BConfig) error {
-	switch {
-	case gc.RetentionPeriod < MinTemplateGCRetentionPeriod:
-		return fmt.Errorf("environment_prebuilds.template_gc.retention_period must be at least %s", MinTemplateGCRetentionPeriod)
-	case gc.RetryBaseBackoff <= 0:
-		return errors.New("environment_prebuilds.template_gc.retry_base_backoff must be positive")
-	case gc.RetryMaxBackoff < gc.RetryBaseBackoff:
-		return errors.New("environment_prebuilds.template_gc.retry_max_backoff must not be less than retry_base_backoff")
-	case gc.BatchSize < 1 || gc.BatchSize > 500:
-		return errors.New("environment_prebuilds.template_gc.batch_size must be between 1 and 500")
-	}
-	for _, endpoint := range gc.AdoptedAPIURLs {
-		if err := validateHTTPSEndpoint("environment_prebuilds.template_gc.adopted_api_urls", endpoint); err != nil {
-			return err
-		}
-	}
-	if !gc.Enabled {
-		return nil
-	}
-	if e2b.APIKey == "" {
-		return errors.New("e2b.api_key is required when environment_prebuilds.template_gc is enabled")
-	}
-	return validateHTTPSEndpoint("e2b.api_url", e2b.APIURL)
 }
 
 func validateTemplatePorts(template TemplateBuildConfig) error {

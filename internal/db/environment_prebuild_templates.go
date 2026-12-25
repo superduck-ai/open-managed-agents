@@ -43,12 +43,6 @@ type PrebuildTemplate struct {
 	CreatedAt          time.Time
 }
 
-type PrebuildTemplateBacklog struct {
-	Untracked        int64
-	OrphanedActive   int64
-	OrphanedBuilding int64
-}
-
 type PrebuildTemplateAgedBacklog struct {
 	Count        int64
 	OldestAgedAt *time.Time
@@ -62,10 +56,8 @@ type PrebuildTemplateReconciliation struct {
 
 type PrebuildTemplateDueQuery struct {
 	EligibleAPIURLs []string
-	DryRun          bool
 	Cutoff          time.Time
 	Now             time.Time
-	After           string
 	Limit           int
 }
 
@@ -171,13 +163,6 @@ func (d *DB) ReconcilePrebuildTemplates(ctx context.Context, limit int, now time
 	return result, err
 }
 
-func (d *DB) CountPrebuildTemplateBacklog(ctx context.Context) (PrebuildTemplateBacklog, error) {
-	row, err := NewEnvironmentPrebuildTemplateMapper(d.mapperDB).CountBacklog(ctx)
-	return PrebuildTemplateBacklog{
-		Untracked: row.UntrackedCount, OrphanedActive: row.OrphanedActiveCount, OrphanedBuilding: row.OrphanedBuildingCount,
-	}, err
-}
-
 func (d *DB) CountAgedPendingPrebuildTemplates(ctx context.Context, eligibleAPIURLs []string, agedBefore time.Time) (PrebuildTemplateAgedBacklog, error) {
 	if len(eligibleAPIURLs) == 0 {
 		return PrebuildTemplateAgedBacklog{}, nil
@@ -197,12 +182,11 @@ func (d *DB) MarkStaleBuildingPrebuildTemplateOrphaned(ctx context.Context, temp
 }
 
 func (d *DB) ListDuePrebuildTemplates(ctx context.Context, query PrebuildTemplateDueQuery) ([]PrebuildTemplate, error) {
-	if !query.DryRun && len(query.EligibleAPIURLs) == 0 {
+	if len(query.EligibleAPIURLs) == 0 {
 		return nil, nil
 	}
 	rows, err := NewEnvironmentPrebuildTemplateMapper(d.mapperDB).ListDue(ctx, environmentPrebuildTemplateDueParams{
-		EligibleAPIURLs: query.EligibleAPIURLs, DryRun: query.DryRun, Cutoff: query.Cutoff, Now: query.Now,
-		After: query.After, Limit: query.Limit,
+		EligibleAPIURLs: query.EligibleAPIURLs, Cutoff: query.Cutoff, Now: query.Now, Limit: query.Limit,
 	})
 	return prebuildTemplates(rows), err
 }

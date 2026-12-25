@@ -121,14 +121,6 @@ func TestEnvironmentPrebuildTemplateMapperSweepContracts(t *testing.T) {
 			wantArgumentNames: []string{"now", "now", "workspaceUUID", "templateUUID"},
 			wantSQLFragments:  []string{"workspace_uuid = $3", "uuid = $4", "state = 'building'"},
 		}},
-		{"backlog", mapperBuilderContract{
-			statement: environmentPrebuildTemplateMapperCountBacklogStatement,
-			bound:     buildEnvironmentPrebuildTemplateMapperCountBacklog(yourbatis.DialectPostgres),
-			wantID:    "EnvironmentPrebuildTemplateMapper.CountBacklog", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{},
-			wantSQLFragments:  []string{"AS untracked_count", "AS orphaned_active_count", "AS orphaned_building_count"},
-			wantSQLAbsent:     []string{"aged_count"},
-		}},
 		{"aged pending scoped to eligible endpoints", mapperBuilderContract{
 			statement: environmentPrebuildTemplateMapperCountAgedPendingStatement,
 			bound:     buildEnvironmentPrebuildTemplateMapperCountAgedPending(yourbatis.DialectPostgres, []string{"https://cube.example", ""}, now),
@@ -142,38 +134,18 @@ func TestEnvironmentPrebuildTemplateMapperSweepContracts(t *testing.T) {
 	}
 }
 
-func TestEnvironmentPrebuildTemplateMapperListDueBranches(t *testing.T) {
+func TestEnvironmentPrebuildTemplateMapperListDueFiltersEligibleEndpoints(t *testing.T) {
 	now := time.Now()
-	t.Run("active batch filters eligible endpoints", func(t *testing.T) {
-		assertMapperBuilderContract(t, mapperBuilderContract{
-			statement: environmentPrebuildTemplateMapperListDueStatement,
-			bound: buildEnvironmentPrebuildTemplateMapperListDue(yourbatis.DialectPostgres, environmentPrebuildTemplateDueParams{
-				EligibleAPIURLs: []string{"https://cube.example", ""}, Cutoff: now, Now: now, Limit: 20,
-			}),
-			wantID: "EnvironmentPrebuildTemplateMapper.ListDue", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"params.Cutoff", "params.Now", "params.Now", "apiURL", "apiURL", "params.Limit"},
-			wantSQLFragments: []string{"t.state = 'pending_delete' AND t.unreferenced_at <= $1", "t.state = 'deleting' AND t.next_attempt_at <= $3",
-				"t.api_url IN ( $4 , $5 )", "ORDER BY COALESCE(t.next_attempt_at, t.unreferenced_at), t.uuid", "LIMIT $6"},
-			wantSQLAbsent: []string{"t.uuid >"},
-		})
-	})
-	t.Run("dry run pages by uuid without endpoint filter", func(t *testing.T) {
-		assertMapperBuilderContract(t, mapperBuilderContract{
-			statement: environmentPrebuildTemplateMapperListDueStatement,
-			bound: buildEnvironmentPrebuildTemplateMapperListDue(yourbatis.DialectPostgres, environmentPrebuildTemplateDueParams{
-				DryRun: true, Cutoff: now, Now: now, After: "cursor", Limit: 100,
-			}),
-			wantID: "EnvironmentPrebuildTemplateMapper.ListDue", wantKind: yourbatis.StatementSelect,
-			wantArgumentNames: []string{"params.Cutoff", "params.Now", "params.Now", "params.After", "params.Limit"},
-			wantSQLFragments:  []string{"t.uuid > $4", "ORDER BY t.uuid", "LIMIT $5"},
-			wantSQLAbsent:     []string{"t.api_url IN"},
-		})
-	})
-	t.Run("dry run first page", func(t *testing.T) {
-		bound := buildEnvironmentPrebuildTemplateMapperListDue(yourbatis.DialectPostgres, environmentPrebuildTemplateDueParams{DryRun: true, Cutoff: now, Now: now, Limit: 100})
-		if containsMapperSQL(bound.SQL, "t.uuid >") || len(bound.Args) != 4 {
-			t.Fatalf("first dry-run page = %s %+v", bound.SQL, bound.Args)
-		}
+	assertMapperBuilderContract(t, mapperBuilderContract{
+		statement: environmentPrebuildTemplateMapperListDueStatement,
+		bound: buildEnvironmentPrebuildTemplateMapperListDue(yourbatis.DialectPostgres, environmentPrebuildTemplateDueParams{
+			EligibleAPIURLs: []string{"https://cube.example", ""}, Cutoff: now, Now: now, Limit: 20,
+		}),
+		wantID: "EnvironmentPrebuildTemplateMapper.ListDue", wantKind: yourbatis.StatementSelect,
+		wantArgumentNames: []string{"params.Cutoff", "params.Now", "params.Now", "apiURL", "apiURL", "params.Limit"},
+		wantSQLFragments: []string{"t.state = 'pending_delete' AND t.unreferenced_at <= $1", "t.state = 'deleting' AND t.next_attempt_at <= $3",
+			"t.api_url IN ( $4 , $5 )", "ORDER BY COALESCE(t.next_attempt_at, t.unreferenced_at), t.uuid", "LIMIT $6"},
+		wantSQLAbsent: []string{"t.uuid >"},
 	})
 }
 

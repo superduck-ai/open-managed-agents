@@ -23,12 +23,6 @@ type environmentPrebuildTemplateRow struct {
 	CreatedAt          time.Time  `db:"created_at"`
 }
 
-type environmentPrebuildTemplateBacklogRow struct {
-	UntrackedCount        int64 `db:"untracked_count"`
-	OrphanedActiveCount   int64 `db:"orphaned_active_count"`
-	OrphanedBuildingCount int64 `db:"orphaned_building_count"`
-}
-
 type environmentPrebuildTemplateAgedRow struct {
 	AgedCount    int64      `db:"aged_count"`
 	OldestAgedAt *time.Time `db:"oldest_aged_at"`
@@ -57,10 +51,8 @@ type environmentPrebuildTemplateMarkParams struct {
 
 type environmentPrebuildTemplateDueParams struct {
 	EligibleAPIURLs []string
-	DryRun          bool
 	Cutoff          time.Time
 	Now             time.Time
-	After           string
 	Limit           int
 }
 
@@ -97,7 +89,6 @@ type EnvironmentPrebuildTemplateMapper interface {
 	ListStaleBuilding(ctx context.Context, createdBefore time.Time, limit int) ([]environmentPrebuildTemplateRow, error)
 	MarkBuildingOrphaned(ctx context.Context, workspaceUUID, templateUUID string, now time.Time) (int64, error)
 	ListDue(ctx context.Context, params environmentPrebuildTemplateDueParams) ([]environmentPrebuildTemplateRow, error)
-	CountBacklog(ctx context.Context) (environmentPrebuildTemplateBacklogRow, error)
 	CountAgedPending(ctx context.Context, eligibleAPIURLs []string, agedBefore time.Time) (environmentPrebuildTemplateAgedRow, error)
 	FindByUUID(ctx context.Context, workspaceUUID, templateUUID string) (environmentPrebuildTemplateRow, bool, error)
 	LockByUUID(ctx context.Context, workspaceUUID, templateUUID string) (environmentPrebuildTemplateRow, bool, error)

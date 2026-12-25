@@ -180,27 +180,9 @@
         SELECT <include refid="columns"/>
         FROM environment_prebuild_templates t
         WHERE <include refid="due"/>
-        <choose>
-            <when test="params.DryRun">
-                <if test='params.After != ""'>AND t.uuid &gt; #{params.After}</if>
-                ORDER BY t.uuid
-            </when>
-            <otherwise>
-                AND <include refid="eligibleAPIURL"/>
-                ORDER BY COALESCE(t.next_attempt_at, t.unreferenced_at), t.uuid
-            </otherwise>
-        </choose>
+        AND <include refid="eligibleAPIURL"/>
+        ORDER BY COALESCE(t.next_attempt_at, t.unreferenced_at), t.uuid
         LIMIT #{params.Limit}
-    </select>
-
-    <select id="CountBacklog" resultType="environmentPrebuildTemplateBacklogRow">
-        SELECT
-            (SELECT COUNT(DISTINCT e.resolved_template) <include refid="untrackedEnvironments"/>
-                AND NOT EXISTS (SELECT 1 FROM environment_prebuild_templates t WHERE t.template_id = e.resolved_template)) AS untracked_count,
-            (SELECT COUNT(*) FROM environment_prebuild_templates c
-                WHERE c.state = 'active' AND <include refid="liveReferenceAbsent"/>) AS orphaned_active_count,
-            (SELECT COUNT(*) FROM environment_prebuild_templates c
-                WHERE c.state = 'building' AND <include refid="buildingOwnerAbsent"/>) AS orphaned_building_count
     </select>
 
     <select id="CountAgedPending" resultType="environmentPrebuildTemplateAgedRow">

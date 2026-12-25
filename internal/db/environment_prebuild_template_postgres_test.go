@@ -543,10 +543,6 @@ func TestEnvironmentPrebuildTemplateSweepReconciliationPostgres(t *testing.T) {
 		}
 		return nil
 	})
-	backlog, err := s.store.CountPrebuildTemplateBacklog(s.ctx)
-	if err != nil || backlog.Untracked != 2 || backlog.OrphanedActive != 1 || backlog.OrphanedBuilding != 1 {
-		t.Fatalf("backlog = %+v %v", backlog, err)
-	}
 	result, err := s.store.ReconcilePrebuildTemplates(s.ctx, 20, now)
 	if err != nil || result.Adopted != 2 || result.OrphanedActive != 1 || result.OrphanedBuilding != 1 {
 		t.Fatalf("reconcile = %+v %v", result, err)
@@ -595,13 +591,9 @@ func TestEnvironmentPrebuildTemplateSweepReconciliationPostgres(t *testing.T) {
 	if err != nil || len(due) != 1 || due[0].TemplateID != "tpl-old" {
 		t.Fatalf("due = %+v %v", due, err)
 	}
-	all, err := s.store.ListDuePrebuildTemplates(s.ctx, PrebuildTemplateDueQuery{DryRun: true, Cutoff: now.Add(time.Hour), Now: now, Limit: 2})
-	if err != nil || len(all) != 2 {
-		t.Fatalf("dry-run page = %+v %v", all, err)
-	}
-	rest, err := s.store.ListDuePrebuildTemplates(s.ctx, PrebuildTemplateDueQuery{DryRun: true, Cutoff: now.Add(time.Hour), Now: now, After: all[1].UUID, Limit: 10})
-	if err != nil || len(rest) == 0 || rest[0].UUID <= all[1].UUID {
-		t.Fatalf("dry-run next page = %+v %v", rest, err)
+	withLegacy, err := s.store.ListDuePrebuildTemplates(s.ctx, PrebuildTemplateDueQuery{EligibleAPIURLs: []string{gcCurrentAPIURL, ""}, Cutoff: now.Add(-time.Hour), Now: now, Limit: 20})
+	if err != nil || len(withLegacy) != 3 || withLegacy[0].TemplateID != "tpl-aged-legacy" || withLegacy[1].TemplateID != "tpl-old" || withLegacy[2].TemplateID != "tpl-archived-untracked" {
+		t.Fatalf("due with legacy rows = %+v %v", withLegacy, err)
 	}
 }
 

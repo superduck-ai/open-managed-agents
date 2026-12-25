@@ -248,16 +248,21 @@ func newTemplateGCFixture(t *testing.T) *templateGCFixture {
 	}))
 	t.Cleanup(server.Close)
 	app.baseURL, app.client = server.URL, server.Client()
+	t.Cleanup(func() {
+		if f.stop != nil {
+			f.stop()
+		}
+	})
 	return f
 }
 
-func (f *templateGCFixture) start(t *testing.T, settings config.TemplateGCConfig) {
+func (f *templateGCFixture) start(t *testing.T, prebuildsEnabled bool) {
 	t.Helper()
 	if f.stop != nil {
 		f.stop()
 	}
 	cfg := f.cfg
-	cfg.EnvironmentPrebuilds.TemplateGC = settings
+	cfg.EnvironmentPrebuilds.Enabled = prebuildsEnabled
 	f.gc = environments.NewTemplateGC(f.app.db, cfg, slog.New(gcLogHandler{f.logs}))
 	workers := river.NewWorkers()
 	f.prebuilds.Register(workers)
@@ -290,11 +295,6 @@ func (f *templateGCFixture) start(t *testing.T, settings config.TemplateGCConfig
 		cancel()
 		f.stop = nil
 	}
-	t.Cleanup(func() {
-		if f.stop != nil {
-			f.stop()
-		}
-	})
 	assertRiverListenerConnected(t, f.app)
 }
 
@@ -341,10 +341,6 @@ func (f *templateGCFixture) probeJob(t *testing.T, state string) int64 {
 	}
 	t.Cleanup(func() { _, _ = f.app.pool.Exec(context.Background(), `DELETE FROM river_job WHERE id = $1`, id) })
 	return id
-}
-
-func activeGC() config.TemplateGCConfig {
-	return config.TemplateGCConfig{Enabled: true, RetentionPeriod: time.Second, RetryBaseBackoff: time.Second, RetryMaxBackoff: time.Minute, BatchSize: 50}
 }
 
 func (f *templateGCFixture) sweep(t *testing.T) {
@@ -481,7 +477,7 @@ func (f *templateGCFixture) exec(t *testing.T, query string, args ...any) {
 func (f *templateGCFixture) makeDue(t *testing.T, templateIDs ...string) {
 	t.Helper()
 	for _, templateID := range templateIDs {
-		f.exec(t, `UPDATE environment_prebuild_templates SET unreferenced_at = NOW() - interval '1 hour', next_attempt_at = CASE WHEN next_attempt_at IS NULL THEN NULL ELSE NOW() - interval '1 second' END WHERE template_id = $1`, templateID)
+		f.exec(t, `UPDATE environment_prebuild_templates SET unreferenced_at = NOW() - interval '2 hours', next_attempt_at = CASE WHEN next_attempt_at IS NULL THEN NULL ELSE NOW() - interval '1 second' END WHERE template_id = $1`, templateID)
 	}
 }
 
@@ -526,57 +522,45 @@ func (f *templateGCFixture) buildReady(t *testing.T, cpu int) (environmentAPIRes
 	return env, template
 }
 
+func (f *templateGCFixture) ledgerSnapshot(t *testing.T) string {
+	t.Helper()
+	var snapshot string
+	if err := f.app.pool.QueryRow(context.Background(), `SELECT string_agg(template_id || state || api_url || COALESCE(next_attempt_at::text,'') || attempt_count, ',' ORDER BY template_id) FROM environment_prebuild_templates`).Scan(&snapshot); err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
 func (f *templateGCFixture) pendingRow(t *testing.T, templateID, apiURL string) {
 	t.Helper()
 	f.exec(t, `INSERT INTO environment_prebuild_templates (organization_uuid, workspace_uuid, environment_uuid, api_url, template_id, state, unreferenced_reason, unreferenced_at)
-		SELECT organization_uuid, workspace_uuid, uuid, $2, $1, 'pending_delete', 'superseded', NOW() - interval '1 hour' FROM environments ORDER BY created_at LIMIT 1`, templateID, apiURL)
+		SELECT organization_uuid, workspace_uuid, uuid, $2, $1, 'pending_delete', 'superseded', NOW() - interval '2 hours' FROM environments ORDER BY created_at LIMIT 1`, templateID, apiURL)
 }
 
 func TestEnvironmentTemplateGCBlackBox(t *testing.T) {
 	f := newTemplateGCFixture(t)
 
-	t.Run("disabled gc records ownership but never deletes", func(t *testing.T) {
-		f.start(t, config.TemplateGCConfig{RetentionPeriod: time.Second, RetryBaseBackoff: time.Second, RetryMaxBackoff: time.Second, BatchSize: 20, DryRun: true})
+	t.Run("disabled prebuilds record ownership but never reclaim", func(t *testing.T) {
+		f.start(t, false)
 		env, first := f.buildReady(t, 1100)
 		updateEnvironment(t, f.app, env.ID, `{"config":{"resources":{"cpu":1101}}}`, http.StatusOK)
 		second := f.templateFor(t, env.ID, first)
 		f.waitResolved(t, env.ID, second)
 		f.waitLedger(t, first, "pending_delete", "superseded")
+		legacy := "tpl-disabled-legacy-" + f.cube.run
+		f.pendingRow(t, legacy, "")
 		f.makeDue(t, first)
+		before := f.ledgerSnapshot(t)
 		f.sweep(t)
-		if f.cube.totalDeletes() != 0 || f.mustLedger(t, first).state != "pending_delete" {
-			t.Fatalf("disabled gc deleted: %d %+v", f.cube.totalDeletes(), f.mustLedger(t, first))
+		if after := f.ledgerSnapshot(t); f.cube.totalDeletes() != 0 || before != after {
+			t.Fatalf("disabled gc mutated: deletes=%d before=%s after=%s", f.cube.totalDeletes(), before, after)
 		}
-		if _, ok := f.logs.find("environment template gc candidates", ""); ok {
-			t.Fatal("disabled gc emitted a dry-run summary")
+		if f.logs.count("environment template gc reconciled")+f.logs.count("environment template gc aged backlog") != 0 {
+			t.Fatalf("disabled gc ran a sweep:\n%s", f.logs.all())
 		}
 	})
 
-	t.Run("dry run logs candidates without mutations", func(t *testing.T) {
-		f.start(t, config.TemplateGCConfig{Enabled: true, DryRun: true, RetentionPeriod: time.Second, RetryBaseBackoff: time.Second, RetryMaxBackoff: time.Second, BatchSize: 20})
-		env, template := f.buildReady(t, 1200)
-		archiveEnvironment(t, f.app, env.ID)
-		f.waitLedger(t, template, "pending_delete", "environment_archived")
-		f.makeDue(t, template)
-		var before string
-		if err := f.app.pool.QueryRow(context.Background(), `SELECT string_agg(template_id || state || COALESCE(next_attempt_at::text,'') || attempt_count, ',' ORDER BY template_id) FROM environment_prebuild_templates`).Scan(&before); err != nil {
-			t.Fatal(err)
-		}
-		f.sweep(t)
-		var after string
-		if err := f.app.pool.QueryRow(context.Background(), `SELECT string_agg(template_id || state || COALESCE(next_attempt_at::text,'') || attempt_count, ',' ORDER BY template_id) FROM environment_prebuild_templates`).Scan(&after); err != nil {
-			t.Fatal(err)
-		}
-		record, ok := f.logs.find("environment template gc candidates", "")
-		if !ok || record.level != slog.LevelInfo || record.attrs["candidate_count"] == "0" || !strings.Contains(record.attrs["sample_template_ids"], template) {
-			t.Fatalf("dry-run summary = %+v %v\n%s", record, ok, f.logs.all())
-		}
-		if f.cube.totalDeletes() != 0 || before != after || f.resolvedTemplate(t, env.ID) != template {
-			t.Fatalf("dry run mutated: deletes=%d before=%s after=%s resolved=%s", f.cube.totalDeletes(), before, after, f.resolvedTemplate(t, env.ID))
-		}
-	})
-
-	f.start(t, activeGC())
+	f.start(t, true)
 
 	t.Run("path 1 superseded template is deleted after rebuild binds", func(t *testing.T) {
 		env, first := f.buildReady(t, 1300)
@@ -739,7 +723,7 @@ func TestEnvironmentTemplateGCBlackBox(t *testing.T) {
 			}
 		}
 		auth := f.mustLedger(t, "tpl-outcome-401")
-		if !auth.nextAttemptAt.Valid || time.Until(auth.nextAttemptAt.Time) < 30*time.Second {
+		if !auth.nextAttemptAt.Valid || time.Until(auth.nextAttemptAt.Time) < 30*time.Minute {
 			t.Fatalf("auth failure did not use slow backoff: %+v", auth)
 		}
 		if record, _ := f.logs.find("environment template reclamation deferred", "tpl-outcome-409"); record.attrs["outcome"] != "deferred_conflict" {
@@ -825,8 +809,8 @@ func TestEnvironmentTemplateGCBlackBox(t *testing.T) {
 		}
 		f.makeDue(t, f.oldReplica())
 		f.sweep(t)
-		if f.cube.deleteCount(f.oldReplica()) != 0 {
-			t.Fatal("legacy row deleted without adopt_legacy_templates")
+		if row := f.waitLedger(t, f.oldReplica(), "deleted", ""); row.apiURL != f.cube.server.URL || f.cube.deleteCount(f.oldReplica()) != 1 {
+			t.Fatalf("legacy row reclamation = %+v calls=%d", row, f.cube.deleteCount(f.oldReplica()))
 		}
 
 		rebuild, first := f.buildReady(t, 1950)
@@ -841,14 +825,23 @@ func TestEnvironmentTemplateGCBlackBox(t *testing.T) {
 
 	t.Run("aged backlog warns only for eligible endpoints", func(t *testing.T) {
 		legacy, other, eligible := "tpl-aged-legacy-"+f.cube.run, "tpl-aged-other-"+f.cube.run, "tpl-aged-eligible-"+f.cube.run
-		f.pendingRow(t, legacy, "")
 		f.pendingRow(t, other, "https://other.example")
-		f.exec(t, `UPDATE environment_prebuild_templates SET unreferenced_at = NOW() - interval '8 days' WHERE template_id IN ($1, $2)`, legacy, other)
+		f.exec(t, `UPDATE environment_prebuild_templates SET unreferenced_at = NOW() - interval '8 days' WHERE template_id = $1`, other)
 		before := f.logs.count("environment template gc aged backlog")
 		f.sweep(t)
 		if after := f.logs.count("environment template gc aged backlog"); after != before {
-			t.Fatalf("ineligible aged rows warned: %d -> %d\n%s", before, after, f.logs.all())
+			t.Fatalf("other endpoint aged row warned: %d -> %d\n%s", before, after, f.logs.all())
 		}
+		f.pendingRow(t, legacy, "")
+		f.exec(t, `UPDATE environment_prebuild_templates SET unreferenced_at = NOW() - interval '8 days' WHERE template_id = $1`, legacy)
+		f.sweep(t)
+		if row := f.waitLedger(t, legacy, "deleted", ""); row.apiURL != f.cube.server.URL {
+			t.Fatalf("aged legacy row = %+v", row)
+		}
+		if row := f.mustLedger(t, other); row.state != "pending_delete" || row.apiURL != "https://other.example" || f.cube.deleteCount(other) != 0 {
+			t.Fatalf("other endpoint aged row = %+v calls=%d", row, f.cube.deleteCount(other))
+		}
+		before = f.logs.count("environment template gc aged backlog")
 		f.pendingRow(t, eligible, f.cube.server.URL)
 		f.cube.script(eligible, 409, 409, 409, 409)
 		f.exec(t, `UPDATE environment_prebuild_templates SET unreferenced_at = NOW() - interval '8 days' WHERE template_id = $1`, eligible)
@@ -955,6 +948,12 @@ func TestEnvironmentTemplateGCBlackBox(t *testing.T) {
 			t.Fatalf("drain-only resolved template = %q", resolved)
 		}
 		f.makeDue(t, template)
+		f.start(t, false)
+		f.sweep(t)
+		if row := f.mustLedger(t, template); row.state != "pending_delete" || f.cube.deleteCount(template) != 0 {
+			t.Fatalf("disabled gc reclaimed drained template: %+v calls=%d", row, f.cube.deleteCount(template))
+		}
+		f.start(t, true)
 		f.sweep(t)
 		f.waitLedger(t, template, "deleted", "")
 	})
@@ -969,23 +968,17 @@ func TestEnvironmentTemplateGCBlackBox(t *testing.T) {
 		}
 	})
 
-	t.Run("endpoint isolation and adoption", func(t *testing.T) {
+	t.Run("endpoint isolation adopts only legacy rows", func(t *testing.T) {
 		f.pendingRow(t, "tpl-other-endpoint", "https://other.example")
 		f.pendingRow(t, "tpl-legacy-row", "")
 		f.sweep(t)
-		if f.cube.deleteCount("tpl-other-endpoint") != 0 || f.cube.deleteCount("tpl-legacy-row") != 0 {
-			t.Fatal("ineligible endpoint rows were deleted")
+		if row := f.waitLedger(t, "tpl-legacy-row", "deleted", ""); row.apiURL != f.cube.server.URL || f.cube.deleteCount("tpl-legacy-row") != 1 {
+			t.Fatalf("legacy row = %+v calls=%d", row, f.cube.deleteCount("tpl-legacy-row"))
 		}
-		settings := activeGC()
-		settings.AdoptLegacyTemplates = true
-		settings.AdoptedAPIURLs = []string{"https://other.example"}
-		f.start(t, settings)
-		f.makeDue(t, "tpl-other-endpoint", "tpl-legacy-row", f.oldReplica())
+		f.makeDue(t, "tpl-other-endpoint")
 		f.sweep(t)
-		for _, id := range []string{"tpl-other-endpoint", "tpl-legacy-row", f.oldReplica()} {
-			if row := f.waitLedger(t, id, "deleted", ""); row.apiURL != f.cube.server.URL {
-				t.Fatalf("adopted %s api_url = %q", id, row.apiURL)
-			}
+		if row := f.mustLedger(t, "tpl-other-endpoint"); row.state != "pending_delete" || row.apiURL != "https://other.example" || f.cube.deleteCount("tpl-other-endpoint") != 0 {
+			t.Fatalf("other endpoint row = %+v calls=%d", row, f.cube.deleteCount("tpl-other-endpoint"))
 		}
 		for _, header := range f.cube.authority {
 			if header != "Bearer "+gcCubeKey {

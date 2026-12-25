@@ -1,12 +1,12 @@
 package environments
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -156,41 +156,43 @@ func TestTemplateRetryBackoff(t *testing.T) {
 	}
 }
 
-func TestNewTemplateGCEligibleEndpoints(t *testing.T) {
+func TestNewTemplateGCFollowsEnvironmentPrebuilds(t *testing.T) {
 	cfg := config.Config{E2B: config.E2BConfig{APIURL: "https://CUBE.example:443/", Template: "tpl-base"}}
-	cfg.EnvironmentPrebuilds.TemplateGC = config.TemplateGCConfig{AdoptedAPIURLs: []string{"https://cube.example", "https://old.example"}}
 	gc := NewTemplateGC(nil, cfg, nil)
-	if gc.apiURL != "https://cube.example" || strings.Join(gc.eligible, ",") != "https://cube.example,https://old.example" {
-		t.Fatalf("eligible = %q %v", gc.apiURL, gc.eligible)
+	if gc.apiURL != "https://cube.example" || strings.Join(gc.eligible, "|") != "https://cube.example|" || gc.active() {
+		t.Fatalf("disabled gc = %q %q active=%v", gc.apiURL, gc.eligible, gc.active())
 	}
-	cfg.EnvironmentPrebuilds.TemplateGC.AdoptLegacyTemplates = true
-	if gc := NewTemplateGC(nil, cfg, nil); len(gc.eligible) != 3 || gc.eligible[2] != "" {
-		t.Fatalf("legacy eligible = %v", gc.eligible)
+	cfg.EnvironmentPrebuilds.Enabled = true
+	gc = NewTemplateGC(nil, cfg, nil)
+	if !gc.active() || gc.options != defaultTemplateGCOptions() {
+		t.Fatalf("enabled gc active=%v options=%+v", gc.active(), gc.options)
+	}
+	if gc.options.retentionPeriod != time.Hour || gc.options.retryBaseBackoff != 2*time.Minute || gc.options.retryMaxBackoff != time.Hour || gc.options.batchSize != 20 {
+		t.Fatalf("default options = %+v", gc.options)
 	}
 	if !gc.deletable("tpl-abc") || gc.deletable("tpl-base") {
 		t.Fatal("configured base template must be protected")
 	}
 }
 
-func TestTemplateGCDisabledAndDryRunNeverReclaim(t *testing.T) {
-	for _, settings := range []config.TemplateGCConfig{{Enabled: false}, {Enabled: true, DryRun: true}} {
-		gc := newTemplateGC(nil, config.Config{EnvironmentPrebuilds: config.EnvironmentPrebuildConfig{TemplateGC: settings}}, "https://cube.example", failingDeleter{t}, nil)
-		if err := gc.Reclaim(context.Background(), "workspace", "row"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	gc := newTemplateGC(nil, config.Config{}, "", failingDeleter{t}, nil)
-	if err := gc.sweep(context.Background(), nil, nil); err != nil {
+func TestTemplateGCDisabledNeverTouchesDatabaseOrProvider(t *testing.T) {
+	gc := newTemplateGC(nil, config.Config{}, "https://cube.example", failingDeleter{t}, defaultTemplateGCOptions(), nil)
+	if err := gc.Reclaim(context.Background(), "workspace", "row"); err != nil {
 		t.Fatal(err)
 	}
-	var logs bytes.Buffer
-	enabled := config.Config{EnvironmentPrebuilds: config.EnvironmentPrebuildConfig{TemplateGC: config.TemplateGCConfig{Enabled: true}}}
-	gc = newTemplateGC(nil, enabled, "", failingDeleter{t}, slog.New(slog.NewJSONHandler(&logs, nil)))
+	if err := gc.sweep(context.Background(), nil, func(context.Context, []river.InsertManyParams) error {
+		t.Fatal("disabled gc must not enqueue")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	enabled := config.Config{EnvironmentPrebuilds: config.EnvironmentPrebuildConfig{Enabled: true}}
+	gc = newTemplateGC(nil, enabled, "", failingDeleter{t}, defaultTemplateGCOptions(), nil)
 	if err := gc.sweep(context.Background(), nil, func(context.Context, []river.InsertManyParams) error {
 		t.Fatal("empty e2b.api_url must not enqueue")
 		return nil
-	}); err != nil || !strings.Contains(logs.String(), `"reason":"e2b_api_url_empty"`) {
-		t.Fatalf("empty api url sweep = %v %s", err, logs.String())
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -296,26 +298,6 @@ func TestTemplateGCSkippedLogs(t *testing.T) {
 		if record := (*records)[0]; record.level != level || record.attrs["reason"] != string(outcome) || record.attrs["template_id"] != "tpl-a" {
 			t.Fatalf("%s record = %+v", outcome, record)
 		}
-	}
-}
-
-func TestTemplateDryRunSummary(t *testing.T) {
-	summary := templateDryRunSummary{workspaces: map[string]struct{}{}}
-	eligible := []string{"https://cube.example"}
-	for _, template := range []db.PrebuildTemplate{
-		{TemplateID: "tpl-a", WorkspaceUUID: "w1", APIURL: "https://cube.example"},
-		{TemplateID: "tpl-b", WorkspaceUUID: "w1", APIURL: ""},
-		{TemplateID: "tpl-c", WorkspaceUUID: "w2", APIURL: "https://other.example"},
-	} {
-		summary.add(template, eligible)
-	}
-	if summary.candidates != 1 || summary.skippedLegacy != 1 || summary.skippedOtherEndpoint != 1 || summary.legacy != 0 || len(summary.workspaces) != 1 {
-		t.Fatalf("summary = %+v", summary)
-	}
-	summary = templateDryRunSummary{workspaces: map[string]struct{}{}}
-	summary.add(db.PrebuildTemplate{TemplateID: "tpl-b", WorkspaceUUID: "w1"}, append(eligible, ""))
-	if summary.candidates != 1 || summary.legacy != 1 || summary.samples[0] != "tpl-b" {
-		t.Fatalf("legacy summary = %+v", summary)
 	}
 }
 
@@ -451,32 +433,25 @@ func TestPersistSubmittedCheckpointSurvivesShutdown(t *testing.T) {
 }
 
 func TestEligibleTemplateAPIURLs(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		apiURL string
-		gc     config.TemplateGCConfig
-		want   []string
-	}{
-		{"empty endpoint adds nothing", "", config.TemplateGCConfig{}, nil},
-		{"empty endpoint keeps legacy opt in explicit", "", config.TemplateGCConfig{AdoptLegacyTemplates: true}, []string{""}},
-		{"adopted endpoints are normalized and deduplicated", "https://cube.example",
-			config.TemplateGCConfig{AdoptedAPIURLs: []string{" https://CUBE.example:443/ ", "", "https://OLD.example/", "https://old.example"}},
-			[]string{"https://cube.example", "https://old.example"}},
-		{"legacy appended once", "https://cube.example", config.TemplateGCConfig{AdoptLegacyTemplates: true, AdoptedAPIURLs: []string{""}},
-			[]string{"https://cube.example", ""}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := eligibleTemplateAPIURLs(tc.apiURL, tc.gc); strings.Join(got, "|") != strings.Join(tc.want, "|") || len(got) != len(tc.want) {
-				t.Fatalf("eligible = %q, want %q", got, tc.want)
-			}
-		})
+	if got := eligibleTemplateAPIURLs(""); got != nil {
+		t.Fatalf("empty endpoint eligible = %q", got)
+	}
+	cfg := config.Config{E2B: config.E2BConfig{APIURL: "https://CUBE.example:443/"}}
+	got := NewTemplateGC(nil, cfg, nil).eligible
+	if len(got) != 2 || got[0] != "https://cube.example" || got[1] != "" {
+		t.Fatalf("eligible = %q", got)
+	}
+	for _, other := range []string{"https://other.example", "https://cube.example:8443", "https://cube.example/v1"} {
+		if slices.Contains(got, other) {
+			t.Fatalf("other endpoint %q must stay ineligible", other)
+		}
 	}
 }
 
 func TestTemplateGCEmptyEndpointNeverReclaims(t *testing.T) {
-	cfg := config.Config{EnvironmentPrebuilds: config.EnvironmentPrebuildConfig{TemplateGC: config.TemplateGCConfig{Enabled: true}}}
+	cfg := config.Config{EnvironmentPrebuilds: config.EnvironmentPrebuildConfig{Enabled: true}}
 	gc := NewTemplateGC(nil, cfg, nil)
-	if gc.apiURL != "" || len(gc.eligible) != 0 || gc.active() {
+	if gc.apiURL != "" || gc.eligible != nil || gc.active() {
 		t.Fatalf("empty endpoint gc = %q %q active=%v", gc.apiURL, gc.eligible, gc.active())
 	}
 	gc.deleter = failingDeleter{t}

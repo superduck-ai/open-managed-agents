@@ -213,6 +213,8 @@ func (h *Handler) serveUpstreamProxyMITMHTTP(connection net.Conn, transport http
 				message := http.StatusText(status)
 				if errors.Is(err, vaults.ErrSubstitutionRejected) {
 					message = vaults.SubstitutionPublicMessage(err)
+				} else if errors.Is(err, vaults.ErrGitResourceAuthorizationRejected) {
+					message = vaults.GitResourceAuthorizationPublicMessage(err)
 				}
 				http.Error(w, message, status)
 				return

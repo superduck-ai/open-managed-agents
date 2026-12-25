@@ -2,9 +2,11 @@ package vaults
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -132,5 +134,29 @@ func TestExchangeOAuthTokenEndpointRejectsUnknownEncoding(t *testing.T) {
 	})
 	if err == nil || err.Error() != `unsupported token endpoint encoding "msgpack"` {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+type failingRoundTripper struct{ err error }
+
+func (f failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+func TestExchangeOAuthTokenEndpointStripsURLFromTransportError(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("dial timeout")
+	client := &http.Client{Transport: failingRoundTripper{err: cause}}
+	_, err := ExchangeOAuthTokenEndpoint(t.Context(), client, OAuthTokenEndpointExchange{
+		TokenEndpoint:           "https://auth.example.com/token?api_secret=super-secret-value",
+		ClientID:                "client",
+		TokenEndpointAuthMethod: "none",
+		Form:                    url.Values{"grant_type": {"refresh_token"}},
+	})
+	if !errors.Is(err, cause) {
+		t.Fatalf("err = %v, want cause %v", err, cause)
+	}
+	if strings.Contains(err.Error(), "super-secret-value") || strings.Contains(err.Error(), "api_secret") {
+		t.Fatalf("transport error leaked query string: %v", err)
 	}
 }

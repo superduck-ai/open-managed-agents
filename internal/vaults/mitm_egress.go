@@ -131,7 +131,7 @@ func (e *MITMEgress) rewriteOutbound(
 	if err := e.env.applyEnvSubstitutions(ctx, req, host, port, credentials, opened); err != nil {
 		return err
 	}
-	return authorizeGitSmartHTTP(ctx, e.env, req, host, port, credentials, opened)
+	return authorizeGitSmartHTTP(ctx, e.env, e.env.oauthTokens, req, host, port, credentials, opened)
 }
 
 func splitConnectAuthority(authority string) (host, port string) {

@@ -83,11 +83,11 @@ func (h *Handler) handleMITMPendingOAuth(
 	if err != nil || port == "" {
 		port = "443"
 	}
-	candidate, placeholder, matched := vaults.MatchPendingEnvOAuthCandidate(request, session.UUID, targetHost, port, candidates)
-	if !matched {
+	matches := vaults.MatchPendingEnvOAuthCandidates(request, session.UUID, targetHost, port, candidates)
+	if len(matches) == 0 {
 		return mitmPendingOutcome{action: mitmPendingRejected}
 	}
-	return h.resolveOrQueuePendingOAuth(ctx, code, targetHost, request, candidate, placeholder)
+	return h.resolveOrQueuePendingMatches(ctx, code, targetHost, port, request, matches)
 }
 
 func (h *Handler) mitmPendingCandidates(ctx context.Context, code db.CodeSession) ([]vaults.PendingEnvOAuthCandidate, error) {
@@ -115,13 +115,13 @@ func (h *Handler) mitmPendingCandidates(ctx context.Context, code db.CodeSession
 	return candidates, nil
 }
 
-func (h *Handler) resolveOrQueuePendingOAuth(
+func (h *Handler) resolveOrQueuePendingMatches(
 	ctx context.Context,
 	code db.CodeSession,
 	targetHost string,
+	targetPort string,
 	request *http.Request,
-	candidate vaults.PendingEnvOAuthCandidate,
-	placeholder string,
+	matches []vaults.MatchedPendingEnvOAuth,
 ) mitmPendingOutcome {
 	scope, err := h.db.GetCodeSessionCredentialScope(ctx, code.ExternalID, code.OrganizationUUID, code.WorkspaceUUID)
 	if err != nil {
@@ -131,31 +131,77 @@ func (h *Handler) resolveOrQueuePendingOAuth(
 	if err != nil {
 		return mitmPendingOutcome{action: mitmPendingRejected}
 	}
+	replacements := make([]vaults.HeaderPlaceholderReplacement, 0, len(matches))
+	for _, match := range matches {
+		token, outcome := h.resolveSinglePendingMatch(ctx, code, scope, credentials, targetHost, targetPort, match.Candidate)
+		if outcome.action != mitmPendingResolved {
+			return outcome
+		}
+		replacements = append(replacements, vaults.HeaderPlaceholderReplacement{
+			Placeholder: match.Placeholder,
+			SecretValue: token,
+		})
+	}
+	vaults.ReplaceRequestHeaderPlaceholders(request, replacements)
+	if vaults.RequestContainsPendingEnvOAuthPlaceholder(request) {
+		return mitmPendingOutcome{action: mitmPendingRejected}
+	}
+	return mitmPendingOutcome{action: mitmPendingResolved}
+}
+
+func (h *Handler) resolveSinglePendingMatch(
+	ctx context.Context,
+	code db.CodeSession,
+	scope db.CredentialScope,
+	credentials []db.VaultCredential,
+	targetHost string,
+	targetPort string,
+	candidate vaults.PendingEnvOAuthCandidate,
+) (string, mitmPendingOutcome) {
 	credential, blocked := findBoundEnvOAuthCredential(scope, credentials, candidate.ProviderKey, candidate.SecretName)
 	if blocked {
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return "", mitmPendingOutcome{action: mitmPendingRejected}
 	}
 	if credential != nil {
-		token, err := h.mitmEgress.ResolveEnvOAuthToken(ctx, credential)
-		if err == nil {
-			vaults.ReplaceRequestHeaderPlaceholder(request, placeholder, token)
-			return mitmPendingOutcome{action: mitmPendingResolved}
-		}
-		if !errors.Is(err, vaults.ErrEnvOAuthReauthorizationRequired) {
-			return mitmPendingOutcome{action: mitmPendingRejected}
-		}
-		if scope.PinBindings && credential.VaultExternalID != scope.OAuthVaultID {
-			return mitmPendingOutcome{action: mitmPendingRejected}
-		}
-		if msg, ok := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "reauthorization_required"); ok {
-			return mitmPendingOutcome{action: mitmPendingQueued, message: msg}
-		}
-		return mitmPendingOutcome{action: mitmPendingRejected}
+		return h.resolveBoundPendingCredential(ctx, code, scope, credential, targetHost, targetPort, candidate)
 	}
 	if msg, ok := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "missing"); ok {
-		return mitmPendingOutcome{action: mitmPendingQueued, message: msg}
+		return "", mitmPendingOutcome{action: mitmPendingQueued, message: msg}
 	}
-	return mitmPendingOutcome{action: mitmPendingRejected}
+	return "", mitmPendingOutcome{action: mitmPendingRejected}
+}
+
+func (h *Handler) resolveBoundPendingCredential(
+	ctx context.Context,
+	code db.CodeSession,
+	scope db.CredentialScope,
+	credential *db.VaultCredential,
+	targetHost string,
+	targetPort string,
+	candidate vaults.PendingEnvOAuthCandidate,
+) (string, mitmPendingOutcome) {
+	covers, err := vaults.EnvOAuthCredentialCoversHost(*credential, targetHost, targetPort)
+	if err != nil || !covers {
+		return "", mitmPendingOutcome{action: mitmPendingRejected}
+	}
+	token, err := h.mitmEgress.ResolveEnvOAuthToken(ctx, credential)
+	if err == nil {
+		covers, err = vaults.EnvOAuthCredentialCoversHost(*credential, targetHost, targetPort)
+		if err != nil || !covers {
+			return "", mitmPendingOutcome{action: mitmPendingRejected}
+		}
+		return token, mitmPendingOutcome{action: mitmPendingResolved}
+	}
+	if !errors.Is(err, vaults.ErrEnvOAuthReauthorizationRequired) {
+		return "", mitmPendingOutcome{action: mitmPendingRejected}
+	}
+	if scope.PinBindings && credential.VaultExternalID != scope.OAuthVaultID {
+		return "", mitmPendingOutcome{action: mitmPendingRejected}
+	}
+	if msg, ok := h.queueMITMOAuthTurn(ctx, code, candidate.ProviderKey, candidate.ProviderName, candidate.SecretName, targetHost, "reauthorization_required"); ok {
+		return "", mitmPendingOutcome{action: mitmPendingQueued, message: msg}
+	}
+	return "", mitmPendingOutcome{action: mitmPendingRejected}
 }
 
 func findBoundEnvOAuthCredential(scope db.CredentialScope, credentials []db.VaultCredential, providerKey, secretName string) (*db.VaultCredential, bool) {

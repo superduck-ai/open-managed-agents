@@ -1,9 +1,12 @@
 package vaults
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"testing"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 func TestPendingEnvOAuthPlaceholderDeterministicAndScoped(t *testing.T) {
@@ -48,31 +51,66 @@ func TestMergePendingEnvOAuthPlaceholders(t *testing.T) {
 	}
 }
 
-func TestMatchPendingEnvOAuthCandidateAndReplace(t *testing.T) {
-	placeholder := PendingEnvOAuthPlaceholder("sess-1", "builtin:feishu", "LARKSUITE_CLI_USER_ACCESS_TOKEN")
-	candidates := []PendingEnvOAuthCandidate{{
-		ProviderKey:    "builtin:feishu",
-		ProviderName:   "飞书",
-		SecretName:     "LARKSUITE_CLI_USER_ACCESS_TOKEN",
-		NetworkingType: "limited",
-		AllowedHosts:   []string{"open.feishu.cn"},
-	}}
+func TestMatchPendingEnvOAuthCandidatesAndReplaceMultiple(t *testing.T) {
+	firstPlaceholder := PendingEnvOAuthPlaceholder("sess-1", "builtin:feishu", "LARKSUITE_CLI_USER_ACCESS_TOKEN")
+	secondPlaceholder := PendingEnvOAuthPlaceholder("sess-1", "custom:feishu-extra", "FEISHU_EXTRA_TOKEN")
+	candidates := []PendingEnvOAuthCandidate{
+		{
+			ProviderKey:    "builtin:feishu",
+			ProviderName:   "飞书",
+			SecretName:     "LARKSUITE_CLI_USER_ACCESS_TOKEN",
+			NetworkingType: "limited",
+			AllowedHosts:   []string{"open.feishu.cn"},
+		},
+		{
+			ProviderKey:    "custom:feishu-extra",
+			ProviderName:   "飞书扩展",
+			SecretName:     "FEISHU_EXTRA_TOKEN",
+			NetworkingType: "limited",
+			AllowedHosts:   []string{"open.feishu.cn"},
+		},
+	}
 
 	req, _ := http.NewRequest(http.MethodGet, "https://open.feishu.cn/open-apis/authen/v1/user_info", nil)
-	req.Header.Set("Authorization", "Bearer "+placeholder)
+	req.Header.Set("Authorization", "Bearer "+firstPlaceholder)
+	req.Header.Set("X-Extra-Token", secondPlaceholder)
 	if !RequestContainsPendingEnvOAuthPlaceholder(req) {
 		t.Fatal("expected request to contain pending placeholder")
 	}
-	if _, _, matched := MatchPendingEnvOAuthCandidate(req, "sess-1", "evil.example.com", "443", candidates); matched {
-		t.Fatal("unexpected match for disallowed host")
+	if matches := MatchPendingEnvOAuthCandidates(req, "sess-1", "evil.example.com", "443", candidates); len(matches) != 0 {
+		t.Fatalf("unexpected matches for disallowed host: %+v", matches)
 	}
-	candidate, matchedPlaceholder, matched := MatchPendingEnvOAuthCandidate(req, "sess-1", "open.feishu.cn", "443", candidates)
-	if !matched || candidate.ProviderKey != "builtin:feishu" || matchedPlaceholder != placeholder {
-		t.Fatalf("MatchPendingEnvOAuthCandidate = (%+v, %q, %v)", candidate, matchedPlaceholder, matched)
+	matches := MatchPendingEnvOAuthCandidates(req, "sess-1", "open.feishu.cn", "443", candidates)
+	if len(matches) != 2 || matches[0].Candidate.ProviderKey != "builtin:feishu" || matches[1].Candidate.ProviderKey != "custom:feishu-extra" {
+		t.Fatalf("MatchPendingEnvOAuthCandidates = %+v", matches)
 	}
-	ReplaceRequestHeaderPlaceholder(req, matchedPlaceholder, "u-real-token")
+	ReplaceRequestHeaderPlaceholders(req, []HeaderPlaceholderReplacement{
+		{Placeholder: matches[0].Placeholder, SecretValue: "u-real-token"},
+		{Placeholder: matches[1].Placeholder, SecretValue: "u-extra-token"},
+	})
 	if got := req.Header.Get("Authorization"); got != "Bearer u-real-token" {
 		t.Fatalf("Authorization = %q, want Bearer u-real-token", got)
+	}
+	if got := req.Header.Get("X-Extra-Token"); got != "u-extra-token" {
+		t.Fatalf("X-Extra-Token = %q, want u-extra-token", got)
+	}
+	if RequestContainsPendingEnvOAuthPlaceholder(req) {
+		t.Fatal("expected no pending placeholders remaining after replacement")
+	}
+}
+
+func TestEnvOAuthCredentialCoversHost(t *testing.T) {
+	credential := db.VaultCredential{
+		AuthType: "env_oauth",
+		Auth:     json.RawMessage(`{"type":"env_oauth","provider":"builtin:feishu","secret_name":"LARKSUITE_CLI_USER_ACCESS_TOKEN","placeholder":"oma_ph_123","networking":{"type":"limited","allowed_hosts":["open.feishu.cn"]},"injection_location":{"header":true,"body":false}}`),
+	}
+	covers, err := EnvOAuthCredentialCoversHost(credential, "open.feishu.cn", "443")
+	if err != nil || !covers {
+		t.Fatalf("expected allowed host to match: covers=%v err=%v", covers, err)
+	}
+	covers, err = EnvOAuthCredentialCoversHost(credential, "accounts.feishu.cn", "443")
+	if err != nil || covers {
+		t.Fatalf("expected narrower credential networking to reject host: covers=%v err=%v", covers, err)
 	}
 }
 

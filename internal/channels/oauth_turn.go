@@ -92,6 +92,13 @@ func allowTurnProvider(record db.ChannelRecord, provider string) bool {
 	return activePairingChannel(record) && slices.ContainsFunc(parseChannelMounts(record.Mounts).PersonalOAuthProviders, func(p personalOAuthProvider) bool { return p.Provider == provider })
 }
 
+func oauthTurnContinueMessage(providerName string) string {
+	if providerName == "" || providerName == "飞书" {
+		return continueCLIMessage
+	}
+	return fmt.Sprintf("%s个人授权已完成。请根据上一轮用户的原始要求，继续执行因等待授权而尚未执行的 CLI 操作。不要重放整段脚本，不要重复已执行或结果不明的操作。", providerName)
+}
+
 func newOAuthTurn(origin db.ChannelInput, meta toolOAuthMetadata, request codesessions.OAuthRequest) (channelMessage, error) {
 	var source channelMessage
 	if err := json.Unmarshal([]byte(origin.Payload), &source); err != nil {
@@ -103,7 +110,7 @@ func newOAuthTurn(origin db.ChannelInput, meta toolOAuthMetadata, request codese
 	id := fmt.Sprintf("oauth:%x", sha256.Sum256([]byte(origin.UUID+"\x00"+request.Provider)))
 	return channelMessage{
 		MessageID: id, MessageIDs: []string{id}, ChatID: source.ChatID, ChatType: source.ChatType, UserID: source.UserID,
-		RootID: source.RootID, ThreadID: source.ThreadID, Content: continueCLIMessage, PairingID: id, PairingProvider: request.Provider,
+		RootID: source.RootID, ThreadID: source.ThreadID, Content: oauthTurnContinueMessage(request.ProviderName), PairingID: id, PairingProvider: request.Provider,
 		OAuthTurn: &contracts.OAuthTurn{SessionID: origin.SessionExternalID, OriginID: origin.UUID, ReplyTo: origin.MessageID, Reason: request.Reason},
 	}, nil
 }
@@ -160,7 +167,7 @@ func (s *Service) oauthTurnTarget(ctx context.Context, record db.ChannelRecord, 
 	if err != nil {
 		return OAuthTarget{}, err
 	}
-	if !envOAuthProviderReady(p, "LARKSUITE_CLI_USER_ACCESS_TOKEN") || p.ProviderKey != msg.PairingProvider {
+	if p.DefaultSecretName == "" || !envOAuthProviderReady(p, p.DefaultSecretName) || p.ProviderKey != msg.PairingProvider {
 		return OAuthTarget{}, errOAuthProviderNotAllowed
 	}
 	return OAuthTarget{Scope: scope, Vault: vault, Continuation: c, Request: codesessions.OAuthRequest{NextTurn: true, Kind: "env_oauth", Provider: p.ProviderKey, ProviderName: p.Name, SecretName: p.DefaultSecretName}}, nil

@@ -124,3 +124,24 @@ func TestValidateTurnProviderRequest(t *testing.T) {
 		t.Fatal("expected mismatched secret name to fail")
 	}
 }
+
+func TestOAuthTurnCustomProviderReadyAndMessage(t *testing.T) {
+	provider := vaults.EnvOAuthProviderSnapshot{
+		ProviderKey:         "custom:gitlab",
+		Name:                "GitLab",
+		Enabled:             true,
+		Configured:          true,
+		DefaultSecretName:   "GITLAB_TOKEN",
+		NetworkingType:      "limited",
+		DefaultAllowedHosts: []string{"gitlab.example.com"},
+	}
+	if !envOAuthProviderReady(provider, provider.DefaultSecretName) {
+		t.Fatal("expected custom provider with custom DefaultSecretName to be ready")
+	}
+	if msg := oauthTurnContinueMessage("GitLab"); !strings.Contains(msg, "GitLab个人授权已完成") {
+		t.Fatalf("unexpected custom provider continue message: %q", msg)
+	}
+	if msg := oauthTurnContinueMessage("飞书"); msg != continueCLIMessage {
+		t.Fatalf("unexpected Feishu continue message: %q", msg)
+	}
+}

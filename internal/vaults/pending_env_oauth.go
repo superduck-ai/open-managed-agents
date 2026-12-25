@@ -5,6 +5,8 @@ import (
 	"encoding/hex"
 	"net/http"
 	"strings"
+
+	"github.com/superduck-ai/open-managed-agents/internal/db"
 )
 
 const PendingEnvOAuthPlaceholderPrefix = "oma_ph_od_"
@@ -15,6 +17,16 @@ type PendingEnvOAuthCandidate struct {
 	SecretName     string
 	NetworkingType string
 	AllowedHosts   []string
+}
+
+type MatchedPendingEnvOAuth struct {
+	Candidate   PendingEnvOAuthCandidate
+	Placeholder string
+}
+
+type HeaderPlaceholderReplacement struct {
+	Placeholder string
+	SecretValue string
 }
 
 func PendingEnvOAuthPlaceholder(sessionUUID, providerKey, secretName string) string {
@@ -70,11 +82,12 @@ func MergePendingEnvOAuthPlaceholders(placeholders map[string]string, sessionUUI
 	return placeholders
 }
 
-func MatchPendingEnvOAuthCandidate(req *http.Request, sessionUUID, host, port string, candidates []PendingEnvOAuthCandidate) (PendingEnvOAuthCandidate, string, bool) {
+func MatchPendingEnvOAuthCandidates(req *http.Request, sessionUUID, host, port string, candidates []PendingEnvOAuthCandidate) []MatchedPendingEnvOAuth {
 	if req == nil || sessionUUID == "" || len(candidates) == 0 {
-		return PendingEnvOAuthCandidate{}, "", false
+		return nil
 	}
 	location := credentialInjectionLocation{Header: true, Body: false}
+	var matched []MatchedPendingEnvOAuth
 	for _, candidate := range candidates {
 		if candidate.ProviderKey == "" || candidate.SecretName == "" {
 			continue
@@ -95,19 +108,37 @@ func MatchPendingEnvOAuthCandidate(req *http.Request, sessionUUID, host, port st
 		if err != nil || !covers {
 			continue
 		}
-		return candidate, placeholder, true
+		matched = append(matched, MatchedPendingEnvOAuth{
+			Candidate:   candidate,
+			Placeholder: placeholder,
+		})
 	}
-	return PendingEnvOAuthCandidate{}, "", false
+	return matched
 }
 
-func ReplaceRequestHeaderPlaceholder(req *http.Request, placeholder, secretValue string) {
-	if req == nil || placeholder == "" {
+func EnvOAuthCredentialCoversHost(credential db.VaultCredential, host, port string) (bool, error) {
+	auth, err := decodeEnvOAuthCredentialAuth(credential.Auth)
+	if err != nil {
+		return false, err
+	}
+	return credentialNetworkingCoversHost(auth.Networking, host, port)
+}
+
+func ReplaceRequestHeaderPlaceholders(req *http.Request, replacements []HeaderPlaceholderReplacement) {
+	if req == nil || len(replacements) == 0 {
 		return
 	}
-	applyEgressSubstitutions(req, nil, []egressSubstitution{{
-		placeholder: placeholder,
-		secretValue: secretValue,
-		header:      true,
-		body:        false,
-	}})
+	substitutions := make([]egressSubstitution, 0, len(replacements))
+	for _, item := range replacements {
+		if item.Placeholder == "" {
+			continue
+		}
+		substitutions = append(substitutions, egressSubstitution{
+			placeholder: item.Placeholder,
+			secretValue: item.SecretValue,
+			header:      true,
+			body:        false,
+		})
+	}
+	applyEgressSubstitutions(req, nil, substitutions)
 }

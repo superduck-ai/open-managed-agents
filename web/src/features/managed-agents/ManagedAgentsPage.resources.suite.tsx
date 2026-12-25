@@ -3176,17 +3176,17 @@ export function registerManagedAgentsResourceTests() {
     render(<ManagedAgentsPage section="deployments" />);
 
     expect(await screen.findByText('Deployment one')).toBeTruthy();
-    expect(await screen.findByText('Paused deployment')).toBeTruthy();
-    expect(await screen.findByText('Archived deployment')).toBeTruthy();
+    expect(screen.queryByText('Paused deployment')).toBeNull();
+    expect(screen.queryByText('Archived deployment')).toBeNull();
     expect(
       api.requests.some(
         (request) =>
-          request.url === `/v1/deployments?beta=true&limit=${managedEntityListLimit}&include_archived=true` &&
+          request.url === `/v1/deployments?beta=true&limit=${managedEntityListLimit}&status=active` &&
           request.method === 'GET',
       ),
     ).toBe(true);
 
-    fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+    fireEvent.click(screen.getByRole('combobox', { name: 'Status Active' }));
     fireEvent.click(screen.getByRole('option', { name: 'Paused' }));
 
     await waitFor(() => {
@@ -3214,6 +3214,8 @@ export function registerManagedAgentsResourceTests() {
       expect(params.get('status')).toBeNull();
       expect(params.get('include_archived')).toBe('true');
     });
+    expect(await screen.findByText('Archived deployment')).toBeTruthy();
+    expect(screen.getByText('Paused deployment')).toBeTruthy();
 
     fireEvent.click(screen.getByRole('combobox', { name: 'Agent All' }));
     fireEvent.click(screen.getByRole('option', { name: 'Server agent' }));
@@ -3290,7 +3292,7 @@ export function registerManagedAgentsResourceTests() {
 
     expect(await screen.findByText('Deployment one')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
+    fireEvent.click(screen.getByRole('combobox', { name: 'Status Active' }));
     const filterMenu = screen.getByRole('option', { name: 'All' }).closest('[data-slot="select-content"]');
     expect(filterMenu?.className).toContain('bg-popover');
     expect(filterMenu?.className.includes('bg-secondary')).toBe(false);
@@ -3489,10 +3491,6 @@ export function registerManagedAgentsResourceTests() {
     }));
     render(<ManagedAgentsPage section="deployments" />);
 
-    expect(await screen.findByText('Deployment one')).toBeTruthy();
-    expect(screen.queryByText('Deployment overflow')).toBeNull();
-    fireEvent.click(screen.getByRole('combobox', { name: 'Status All' }));
-    fireEvent.click(screen.getByRole('option', { name: 'Active' }));
     expect(await screen.findByText('Deployment one')).toBeTruthy();
     expect(screen.queryByText('Deployment overflow')).toBeNull();
     await confirmFirstRowAction('Archive deployment', 'Archive');

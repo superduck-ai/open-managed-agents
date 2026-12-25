@@ -10,9 +10,12 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"go.opentelemetry.io/otel/trace"
+
 	"github.com/superduck-ai/open-managed-agents/internal/auth"
 	"github.com/superduck-ai/open-managed-agents/internal/httpapi"
 	"github.com/superduck-ai/open-managed-agents/internal/logging"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 )
 
 const (
@@ -65,6 +68,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.writeAuthFailure(w, r, err)
 		return
 	}
+	trace.SpanFromContext(r.Context()).SetAttributes(
+		telemetry.AttrOrganizationUUID.String(identity.OrganizationUUID),
+		telemetry.AttrWorkspaceUUID.String(identity.WorkspaceUUID),
+		telemetry.AttrCodeSessionID.String(identity.CodeSessionExternalID),
+	)
 	flowControl := requestsFlowControl(r.Header)
 	var responseHeader http.Header
 	if flowControl {
@@ -79,11 +87,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	conn.readIdleTimeout = h.readIdleTimeout
 	conn.stallLimit = h.stallLimit
 	conn.flowControl = flowControl
-	h.registry.register(conn)
-	defer h.registry.unregister(conn)
+	replaced := h.registry.register(conn)
+	recordTunnelConnected(r.Context(), replaced)
+	var runErr error
+	defer func() {
+		removed := h.registry.unregister(conn)
+		recordTunnelDisconnected(r.Context(), closeReason(conn.Err(), runErr), removed)
+	}()
 	go h.revalidate(conn, token)
 	h.logger.InfoContext(r.Context(), "session port tunnel connected", "code_session_id", codeSessionID, "flow_control", flowControl)
-	runErr := conn.run()
+	runErr = conn.run()
 	h.logger.InfoContext(r.Context(), "session port tunnel disconnected", "code_session_id", codeSessionID, "reason", closeReason(conn.Err(), runErr))
 }
 

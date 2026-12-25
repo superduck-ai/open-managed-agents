@@ -20,14 +20,19 @@ func (s *Server) configureSessionPorts(deps ServerDeps, codeSessionService *code
 		MaxConcurrentRequests: ports.MaxConcurrentRequests,
 		MaxWebSockets:         ports.MaxWebSockets,
 	}, tunnelLogger)
+	var wakeCoordinator portgateway.WakeCoordinator
+	if deps.Redis != nil {
+		wakeCoordinator = portgateway.NewRedisWakeCoordinator(deps.Redis)
+	}
 	return portgateway.New(portgateway.Deps{
-		Settings:       deps.SessionPorts,
-		Config:         ports,
-		SandboxTimeout: deps.Config.E2B.SandboxTimeout,
-		Store:          deps.DB,
-		Router:         sessionPortRouter(deps),
-		Sandboxes:      deps.SandboxTimeoutExtender,
-		Logger:         gatewayLogger,
+		Settings:        deps.SessionPorts,
+		Config:          ports,
+		SandboxTimeout:  deps.Config.E2B.SandboxTimeout,
+		Store:           deps.DB,
+		Router:          sessionPortRouter(deps),
+		Sandboxes:       deps.SandboxTimeoutExtender,
+		WakeCoordinator: wakeCoordinator,
+		Logger:          gatewayLogger,
 	})
 }
 

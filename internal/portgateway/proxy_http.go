@@ -8,11 +8,17 @@ import (
 	"time"
 
 	"github.com/superduck-ai/open-managed-agents/internal/porttunnel"
+	"github.com/superduck-ai/open-managed-agents/internal/telemetry"
 )
 
-func (g *Gateway) proxyHTTP(w http.ResponseWriter, r *http.Request, resolved target, tunnel porttunnel.Tunnel) {
+func (g *Gateway) proxyHTTP(w http.ResponseWriter, r *http.Request, resolved target, tunnel porttunnel.Tunnel, connectReason string) {
+	proxyCtx, proxySpan := telemetry.Start(r.Context(), "oma.portgateway.proxy", append(targetSpanAttrs(resolved), telemetry.AttrOperation.String("http"))...)
+	defer proxySpan.End()
+	r = r.WithContext(proxyCtx)
 	body, failure := g.readRequestBody(w, r)
 	if failure != nil {
+		recordRequestMetric(proxyCtx, "http", failureOutcome(proxyCtx, failure), failure.code)
+		telemetry.SetErrorStatus(proxySpan, failure)
 		g.fail(w, r, failure)
 		return
 	}
@@ -24,12 +30,15 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, r *http.Request, resolved tar
 		Headers: forwardRequestHeaders(r, g.cfg.StripCookieNames, false),
 		Body:    body,
 	}
-	response, tunnel, err := retryWhenOwnerGone(r.Context(), g, resolved, tunnel, func(tunnel porttunnel.Tunnel) (*porttunnel.HTTPResponse, error) {
-		return tunnel.RoundTrip(r.Context(), request)
+	response, tunnel, err := retryWhenOwnerGone(proxyCtx, g, resolved, tunnel, func(tunnel porttunnel.Tunnel) (*porttunnel.HTTPResponse, error) {
+		return tunnel.RoundTrip(proxyCtx, request)
 	})
 	if err != nil {
-		if r.Context().Err() == nil {
-			g.fail(w, r, roundTripFailure(err))
+		failure := roundTripFailure(err)
+		recordRequestMetric(proxyCtx, "http", failureOutcome(proxyCtx, failure), failure.code)
+		telemetry.SetErrorStatus(proxySpan, err)
+		if proxyCtx.Err() == nil {
+			g.fail(w, r, failure)
 		}
 		return
 	}
@@ -39,10 +48,13 @@ func (g *Gateway) proxyHTTP(w http.ResponseWriter, r *http.Request, resolved tar
 	_ = extendWriteDeadline(controller, writeTimeout)
 	w.WriteHeader(response.StatusCode)
 	_ = controller.Flush()
-	if err := g.streamBody(r.Context(), w, controller, resolved, response.Body, writeTimeout); err != nil {
-		g.logger.InfoContext(r.Context(), "session port response aborted", "session_id", resolved.session.SessionExternalID, "port", resolved.address.Port, "error", err)
+	if err := g.streamBody(proxyCtx, w, controller, resolved, response.Body, writeTimeout); err != nil {
+		recordRequestMetric(proxyCtx, "http", telemetry.Outcome(err), "stream_aborted")
+		telemetry.SetErrorStatus(proxySpan, err)
+		g.logger.InfoContext(proxyCtx, "session port response aborted", "session_id", resolved.session.SessionExternalID, "port", resolved.address.Port, "error", err)
 		panic(http.ErrAbortHandler)
 	}
+	recordRequestMetric(proxyCtx, "http", telemetry.OutcomeOK, connectReason)
 }
 
 func (g *Gateway) readRequestBody(w http.ResponseWriter, r *http.Request) ([]byte, *gatewayError) {

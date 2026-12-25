@@ -435,7 +435,13 @@ sequenceDiagram
     G-->>C: 响应
 ```
 
-- **唤醒**：注册表中无隧道且沙箱记录为 running 时，调用 `SandboxTimeoutExtender.SetTimeout`（E2B Provider 内部先 `Connect`，暂停的沙箱因此恢复）唤醒并设置超时，然后等待隧道注册，最长 `wake_timeout`（30s）。沙箱为 `creating` 时只等待，不唤醒。隧道注册时持有者发一条 Core NATS 通知 `oma.session_port.online.<code_session_uuid>`，等待中的请求据此放行，不轮询 Redis。同一 Session 的并发请求共用一次唤醒。超时返回 503 并带 `Retry-After`。
+- **唤醒**：注册表中无隧道且沙箱记录为 running 时，并发启动 `WaitOnline` 与唤醒任务；唤醒调用 `SandboxTimeoutExtender.SetTimeout`（E2B Provider 内部先 `Connect`，暂停的沙箱因此恢复）并设置超时，最长等待 `wake_timeout`（30s）。沙箱为 `creating` 时只等待，不唤醒。隧道注册时持有者发一条 Core NATS 通知 `oma.session_port.online.<code_session_uuid>`，等待中的请求据此放行，不轮询 Redis；只要隧道先上线立即放行，不等待 `SetTimeout` 尾延迟。
+  - **跨副本去重**：同一实例内用 `singleflight` 合并并发唤醒；多副本部署时通过 Redis 租约 `oma:session_port:wake:<sandbox_id>`（`SET NX PX`，TTL 5s，唤醒期间持有者每 TTL/3 续租一次）避免多个实例同时对同一沙箱发起 `SetTimeout`。未能拿到租约的实例直接等待上线通知；每等待 3s 仍未上线则重新抢租约。持有者进程退出后租约最多 5s 过期，其他实例约 8s 内即可接管。唤醒失败时主动比较删除租约；成功时停止续租并保留租约到自然过期，减少重连窗口内的重复唤醒。
+  - **快速重试**：对非 `ErrSandboxNotFound`、非超时的瞬时后端错误（如 Cubelet 冷快照恢复 `envd /init` 500），在 `wake_timeout` 内以指数退避（200ms 起、上限 2s、最多 5 次，累计退避约 3s，覆盖 CubeAPI 在并发生命周期操作时要求的 2s 重试间隔）快速重试；重试前若隧道已上线则提前结束。重试用尽后不立即失败，而是继续等待隧道上线直到 `wake_timeout`，因为沙箱可能正由消息投递等不经过本租约的路径恢复；`ErrSandboxNotFound` 仍立即返回 409。超时返回 503 `waking`（带 `Retry-After`），唤醒曾报错时日志与指标记录该错误，而不是记为超时。
+- **可观测性**：
+  - 经端口网关截获的请求将 chi 路由名标记为 `/session-port`（不再落入 `GET unmatched`），并在根 span 与 HTTP 响应日志上关联 `oma.organization.uuid`、`oma.workspace.uuid`、`oma.session.id`、`oma.code_session.id`、`oma.provider_sandbox.id`、`oma.port`。
+  - 拆分阶段 span：`oma.portgateway.connect`、`oma.portgateway.wait_online`、`oma.portgateway.proxy` 与通过 trace link 关联的共享唤醒根 span `oma.portgateway.wake`（包裹 `oma.e2b.set_timeout`）。
+  - 指标：`oma.session_port.requests`、`oma.session_port.wake.duration`、`oma.session_port.wake.stage.duration`（`oma.stage` 区分 `resume` / `wait_online` / `tunnel_reconnect`）、`oma.session_port.wake.attempts`、`oma.session_port.tunnels.active`、`oma.session_port.tunnel.events`；`wake.duration` 只统计 running 沙箱的唤醒，不含 `creating` 沙箱的等待；503 唤醒失败记录结构化 `session port wake failed` Warn 日志。
 - **沙箱已回收或 Session 未启动过**：返回 409 `sandbox_unavailable`。网关不重建沙箱，因为重建后进程已不存在，访问没有意义；由开发者向 Session 发新消息触发重建。
 - **续期**：每次请求调用 `SetTimeout` 把沙箱超时延长到 `e2b.sandbox_timeout`（与 worker heartbeat 续期同一配置），每个 provider 沙箱节流为每 `sandbox_timeout / 3` 至多一次；续期在后台执行，失败只记 Warn。长连接（WebSocket、SSE）存续期间按同一节奏续期。
 - **续期没有上限**：只要有请求，沙箱就保持运行；请求停止后按原有策略暂停。

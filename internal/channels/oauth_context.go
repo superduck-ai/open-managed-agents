@@ -103,6 +103,16 @@ func (s *Service) PendingEnvOAuthCandidates(ctx context.Context, session db.Sess
 		!allowsPersonalOAuth(channel, metadata.ChatType, metadata.ChatID, metadata.ActorID, metadata.ScopeKey) {
 		return nil, nil
 	}
+	boundSession, err := s.store.GetChannelSessionBinding(ctx, channel.ExternalID, metadata.ScopeKey)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if boundSession != session.ExternalID {
+		return nil, nil
+	}
 	mounts := parseChannelMounts(channel.Mounts)
 	if len(mounts.PersonalOAuthProviders) == 0 {
 		return nil, nil

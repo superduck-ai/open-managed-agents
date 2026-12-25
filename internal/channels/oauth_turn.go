@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 
 	"github.com/superduck-ai/open-managed-agents/internal/channels/contracts"
@@ -76,7 +77,14 @@ func (s *Service) validateTurnProviderRequest(ctx context.Context, request codes
 		return errOAuthProviderNotAllowed
 	}
 	if provider.NetworkingType != "unrestricted" {
-		allowed, err := networkpolicy.AllowsHost(provider.DefaultAllowedHosts, request.TargetHost, "443")
+		host, port, err := net.SplitHostPort(request.TargetHost)
+		if err != nil {
+			host = request.TargetHost
+			port = "443"
+		} else if port == "" {
+			port = "443"
+		}
+		allowed, err := networkpolicy.AllowsHost(provider.DefaultAllowedHosts, host, port)
 		if err != nil || !allowed {
 			return errOAuthProviderNotAllowed
 		}

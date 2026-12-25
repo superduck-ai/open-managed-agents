@@ -278,4 +278,4 @@ sequenceDiagram
   - 携带 `oma_ph_od_` 时，MITM 代理校验目标 `host:port` 命中该 Provider 的允许域名后，先实时查询当前 Session 绑定的个人 Vault：若用户已完成授权且凭证可用，直接通过 `MITMEgress.ResolveEnvOAuthToken` 替换为真实 token 放行，无需重启沙箱或刷新沙箱环境变量；
   - 若凭证仍缺失，或已有凭证在出站替换阶段因刷新永久失败返回 `EnvOAuthAuthorizationRequiredError`（且不属于非 OAuth Vault 的受管共享凭证），在满足 `AllowsToolOAuth` 与 `ChannelOAuthOrigin`（最新 `user.message` 必须来自渠道入站而非 Web 跨端续聊）的条件下，调用 `QueueOAuthTurn` 排队发卡并在授权完成后自动发起下一轮续跑，同时阻断本次出站请求；
   - `QueueOAuthTurn` 校验已泛化为按目标 Provider 的 `DefaultSecretName` 与 `DefaultAllowedHosts` 核验，同时覆盖飞书与自定义 OAuth 客户端；
-  - 不满足渠道资格或跨端 Web 续聊时，一律保持原有 `ErrSubstitutionRejected` 502 fail-closed 行为，不触发授权卡片。
+  - 不满足渠道资格或跨端 Web 续聊时，不会触发授权卡片：已有有效凭据仍按凭据自身网络规则替换放行，缺少凭据或需要重新授权时保持原有 `ErrSubstitutionRejected` 502 fail-closed 行为。

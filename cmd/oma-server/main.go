@@ -208,8 +208,6 @@ func run(bootstrap *slog.Logger) (err error) {
 	if err != nil {
 		return fmt.Errorf("create environment runner: %w", err)
 	}
-	stopRunner := environmentRunner.Start(ctx)
-	defer stopRunner()
 	webhookQueue, err := webhooks.NewQueue(ctx, natsConnection, cfg.NATS.WebhookStream, cfg.Webhook)
 	if err != nil {
 		return fmt.Errorf("open webhook queue: %w", err)
@@ -300,6 +298,8 @@ func run(bootstrap *slog.Logger) (err error) {
 		WorkerEventAcks:        workerEventAcks,
 	})
 	apiServer.RegisterSessionTitleWorker(workers, jobClient)
+	stopRunner := environmentRunner.Start(ctx)
+	defer stopRunner()
 	if err := jobClient.Start(ctx); err != nil {
 		return fmt.Errorf("start River workers: %w", err)
 	}

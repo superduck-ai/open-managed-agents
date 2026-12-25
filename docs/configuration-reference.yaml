@@ -462,6 +462,15 @@ transcript_archive:
 runtime_cost:
   usd_per_hour: "0.01652866"
 
+# Sandbox infrastructure cost mirrored from the e2b-router billing API, in the router's own currency.
+# Display only: never added to list_cost, budgets or runtime_cost. Leave api_url empty to disable.
+# runtime_cost prices the same containers; leave its usd_per_hour unset if they should not be charged as runtime.
+sandbox_cost:
+  api_url: "" # e2b-router base URL, e.g. https://router.example.com
+  api_key: "" # 敏感值：e2b-router tenant API key (X-API-Key)
+  late_days: 7 # match e2b-router usage.late_days; late_days + 1 days are re-read every hour
+  sync_interval: 1m # today and yesterday are refreshed at this interval; 1 to 30 whole minutes that divide 60
+
 telemetry:
   enabled: false
   service_name: oma-server

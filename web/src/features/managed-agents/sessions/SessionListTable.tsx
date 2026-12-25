@@ -267,7 +267,7 @@ export function SessionListTable({
                     className="size-4"
                     aria-label={msg(
                       'managedAgents.sessions.costHint',
-                      'Cost is priced at public list rates, before any negotiated discounts.',
+                      'Cost covers model, tool and priced runtime usage at public list rates, before any negotiated discounts.',
                     )}
                   />
                 }
@@ -277,7 +277,7 @@ export function SessionListTable({
               <TooltipContent>
                 {msg(
                   'managedAgents.sessions.costHint',
-                  'Cost is priced at public list rates, before any negotiated discounts.',
+                  'Cost covers model, tool and priced runtime usage at public list rates, before any negotiated discounts.',
                 )}
               </TooltipContent>
             </Tooltip>

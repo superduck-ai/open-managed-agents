@@ -208,6 +208,16 @@ export function sessionListCost(value: unknown) {
   return amount === undefined ? null : { amount, currency: 'USD' };
 }
 
+export function sessionModelUnpriced(value: unknown) {
+  const usage = toRecord(value) ?? {};
+  const unpriced = usage.unpriced_model_requests;
+  if (typeof unpriced !== 'number' || unpriced <= 0) {
+    return false;
+  }
+  const cost = sessionListCost(usage);
+  return !cost || cost.amount === 0;
+}
+
 export function numericValueFromKeys(record: Record<string, unknown>, keys: string[]) {
   return optionalNumericValueFromKeys(record, keys) ?? 0;
 }

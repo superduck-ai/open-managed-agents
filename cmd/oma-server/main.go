@@ -43,6 +43,7 @@ import (
 	"github.com/superduck-ai/open-managed-agents/internal/redisclient"
 	"github.com/superduck-ai/open-managed-agents/internal/riverjobs"
 	"github.com/superduck-ai/open-managed-agents/internal/runtime/e2bruntime"
+	"github.com/superduck-ai/open-managed-agents/internal/sandboxcost"
 	"github.com/superduck-ai/open-managed-agents/internal/secretservice"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionfanout"
 	"github.com/superduck-ai/open-managed-agents/internal/sessionports"
@@ -245,6 +246,11 @@ func run(bootstrap *slog.Logger) (err error) {
 	evaluationJobs := evaluations.NewJobs(evaluationRunner)
 	evaluationJobs.Register(workers)
 	identities.RegisterWorkers(workers, database, logger.With("component", "identities"))
+	sandboxCosts, err := newSandboxCostSyncer(cfg.SandboxCost, database, logger.With("component", "sandbox_cost"))
+	if err != nil {
+		return err
+	}
+	sandboxCosts.Register(workers)
 
 	jobClient, err := riverjobs.NewClient(database, logger.With("component", "river_jobs"), workers, queues)
 	if err != nil {
@@ -252,6 +258,7 @@ func run(bootstrap *slog.Logger) (err error) {
 	}
 	if err := configurePeriodicJobs(ctx, jobClient, []periodicJob{
 		{"sandbox lifecycle", lifecycle}, {"transcript archive", transcripts}, {"evaluation jobs", evaluationJobs},
+		{"sandbox cost", sandboxCosts},
 	}); err != nil {
 		return err
 	}
@@ -336,6 +343,14 @@ type periodicJob struct {
 	configurer periodicJobConfigurer
 }
 
+func newSandboxCostSyncer(cfg config.SandboxCostConfig, database *db.DB, logger *slog.Logger) (*sandboxcost.Syncer, error) {
+	source, err := sandboxcost.NewRouterSource(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return sandboxcost.NewSyncer(database, source, cfg, logger), nil
+}
+
 func configurePeriodicJobs(ctx context.Context, client *river.Client[*sql.Tx], jobs []periodicJob) error {
 	for _, job := range jobs {
 		if err := job.configurer.Configure(ctx, client); err != nil {
@@ -351,6 +366,7 @@ func jobQueues(workers *river.Workers, database *db.DB, cfg config.Config, logge
 		deploymentjobs.Queue:               {MaxWorkers: 10},
 		environments.SandboxLifecycleQueue: {MaxWorkers: 4},
 		transcriptretention.Queue:          {MaxWorkers: 2},
+		sandboxcost.Queue:                  {MaxWorkers: 1},
 		evaluations.JobQueue:               {MaxWorkers: 4},
 		identities.CleanupQueue:            {MaxWorkers: 2},
 		sessions.TitleQueue:                {MaxWorkers: 2},

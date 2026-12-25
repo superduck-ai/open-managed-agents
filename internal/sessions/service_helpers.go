@@ -552,7 +552,7 @@ func (h *Handler) responseFromSession(r *http.Request, session db.Session, refre
 		if err != nil {
 			return sessionResponse{}, fmt.Errorf("sum session usage: %w", err)
 		}
-		usage = sessionUsageJSON(totals, session.Budget)
+		usage = h.usageWithSandboxCost(r.Context(), session, sessionUsageJSON(totals, session.Budget))
 	}
 	return sessionResponse{
 		ID:                 session.ExternalID,

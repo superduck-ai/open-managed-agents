@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mapper namespace="SandboxCostMapper">
+    <select id="FindSyncState" resultType="sandboxCostSyncStateRow">
+        SELECT last_as_of, last_full_sync_at
+        FROM sandbox_cost_sync_state
+        WHERE name = 'daily'
+    </select>
+
+    <select id="LockSyncState" resultType="sandboxCostSyncStateRow">
+        SELECT last_as_of, last_full_sync_at
+        FROM sandbox_cost_sync_state
+        WHERE name = 'daily'
+        FOR UPDATE
+    </select>
+
+    <update id="UpdateSyncState" result="exec">
+        UPDATE sandbox_cost_sync_state
+        SET last_as_of = #{asOf},
+            last_full_sync_at = COALESCE(#{fullSyncAt}, last_full_sync_at)
+        WHERE name = 'daily'
+    </update>
+
+    <delete id="DeleteMissingDays" result="rows">
+        DELETE FROM sandbox_cost_daily d
+        WHERE d.usage_date &gt;= CAST(#{startDate} AS date)
+        AND NOT EXISTS (
+            SELECT 1
+            FROM jsonb_to_recordset(CAST(#{days} AS jsonb)) AS v (session_uuid uuid, usage_date date, currency text)
+            WHERE v.session_uuid = d.session_uuid
+            AND v.usage_date = d.usage_date
+            AND v.currency = d.currency
+        )
+    </delete>
+
+    <insert id="UpsertDays" result="rows">
+        INSERT INTO sandbox_cost_daily AS d (
+            organization_uuid,
+            workspace_uuid,
+            session_uuid,
+            usage_date,
+            currency,
+            amount,
+            provisional
+        )
+        SELECT
+            s.organization_uuid,
+            s.workspace_uuid,
+            s.uuid,
+            v.usage_date,
+            v.currency,
+            sum(v.amount),
+            bool_or(v.provisional)
+        FROM jsonb_to_recordset(CAST(#{days} AS jsonb)) AS v (session_uuid uuid, usage_date date, currency text, amount numeric, provisional boolean)
+        JOIN sessions s ON s.uuid = v.session_uuid
+        GROUP BY s.organization_uuid, s.workspace_uuid, s.uuid, v.usage_date, v.currency
+        ON CONFLICT (session_uuid, usage_date, currency) DO UPDATE
+        SET amount = excluded.amount,
+            provisional = excluded.provisional
+        WHERE (d.amount, d.provisional) IS DISTINCT FROM (excluded.amount, excluded.provisional)
+    </insert>
+
+    <select id="SumSession" resultType="sessionSandboxCostRow">
+        SELECT
+            d.currency,
+            CAST(sum(d.amount) AS text) AS amount,
+            bool_or(d.provisional) AS provisional,
+            max(state.last_as_of) AS as_of
+        FROM sandbox_cost_daily d
+        JOIN sandbox_cost_sync_state state ON state.name = 'daily'
+        WHERE d.organization_uuid = #{organizationUUID}
+        AND d.workspace_uuid = #{workspaceUUID}
+        AND d.session_uuid = #{sessionUUID}
+        GROUP BY d.currency
+        ORDER BY d.currency
+    </select>
+
+    <select id="SumByDay" resultType="sandboxCostReportRow">
+        SELECT
+            to_char(d.usage_date, 'YYYY-MM-DD') AS usage_date,
+            d.currency,
+            CAST(sum(d.amount) AS text) AS amount,
+            bool_or(d.provisional) AS provisional
+        FROM sandbox_cost_daily d
+        WHERE d.organization_uuid = #{params.OrganizationUUID}
+        AND d.usage_date &gt;= CAST(#{params.StartDate} AS date)
+        AND d.usage_date &lt; CAST(#{params.EndDate} AS date)
+        <if test="params.WorkspaceUUID != ''">
+            AND d.workspace_uuid = #{params.WorkspaceUUID}
+        </if>
+        GROUP BY GROUPING SETS ((d.usage_date, d.currency), (d.currency))
+        ORDER BY d.usage_date, d.currency
+    </select>
+</mapper>

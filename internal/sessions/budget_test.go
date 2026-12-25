@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/superduck-ai/open-managed-agents/internal/db"
@@ -134,5 +135,19 @@ func TestSessionCostReachedUsesSixDecimalDollars(t *testing.T) {
 	}
 	if sessionCostReached(db.SessionUsageTotals{}, 1) {
 		t.Fatal("empty spend reached a budget")
+	}
+}
+
+func TestSessionUsageJSONUnpricedModelRequests(t *testing.T) {
+	if raw := string(sessionUsageJSON(db.SessionUsageTotals{ListCostUSD: "0.100000"}, nil)); strings.Contains(raw, "unpriced_model_requests") {
+		t.Fatalf("priced usage = %s", raw)
+	}
+	var usage struct {
+		ListCost map[string]string `json:"list_cost"`
+		Unpriced int64             `json:"unpriced_model_requests"`
+	}
+	raw := sessionUsageJSON(db.SessionUsageTotals{UnpricedModelRequests: 2}, nil)
+	if err := json.Unmarshal(raw, &usage); err != nil || usage.Unpriced != 2 || usage.ListCost["amount"] != "0.000000" {
+		t.Fatalf("usage = %s", raw)
 	}
 }

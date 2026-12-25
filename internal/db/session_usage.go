@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"math/big"
+	"strconv"
 
 	"github.com/superduck-ai/open-managed-agents/internal/billing"
 	"github.com/superduck-ai/yourbatis"
@@ -25,6 +26,7 @@ type SessionUsageTotals struct {
 	ModelRequestMilliseconds  int64
 	SessionActiveMilliseconds int64
 	RuntimeCostUSD            string
+	UnpricedModelRequests     int64
 }
 
 type WebSearchDay struct {
@@ -107,7 +109,8 @@ func sumUsageTotals(ctx context.Context, executor yourbatis.Executor, params ses
 		ActiveSeconds:            activeSeconds,
 		ModelRequestMilliseconds: modelRequestMilliseconds,
 	}
-	model, tool := sessionUsageParts(payloads, prices)
+	model, tool, unpriced := sessionUsageParts(payloads, prices)
+	totals.UnpricedModelRequests = unpriced
 	totals.ModelCostUSD = billing.FormatDollars(model)
 	totals.ToolCostUSD = billing.FormatDollars(tool)
 	dollars := new(big.Rat).Add(model, tool)
@@ -128,16 +131,21 @@ func sumUsageTotals(ctx context.Context, executor yourbatis.Executor, params ses
 	return totals, nil
 }
 
-func sessionUsageParts(payloads []sessionModelPayloadRow, prices []toolPriceCountRow) (*big.Rat, *big.Rat) {
+func sessionUsageParts(payloads []sessionModelPayloadRow, prices []toolPriceCountRow) (*big.Rat, *big.Rat, int64) {
 	model := new(big.Rat)
 	tool := new(big.Rat)
+	var unpriced int64
 	for _, row := range payloads {
-		model.Add(model, modelRequestDollars(row.Payload))
+		dollars, priced := modelRequestDollars(row.Payload)
+		model.Add(model, dollars)
+		if !priced {
+			unpriced++
+		}
 	}
 	for _, row := range prices {
 		tool.Add(tool, billing.ResolveSearchPrice(row.CNY, row.Per, row.Exchange).Dollars(row.Searches))
 	}
-	return model, tool
+	return model, tool, unpriced
 }
 
 func usageListCostWithRuntime(ctx context.Context, executor yourbatis.Executor, workspaceUUID, sessionExternalID string, usage json.RawMessage) (json.RawMessage, error) {
@@ -151,37 +159,53 @@ func usageListCostWithRuntime(ctx context.Context, executor yourbatis.Executor, 
 	if err != nil {
 		return nil, err
 	}
-	model, tool := sessionUsageParts(payloads, prices)
+	model, tool, unpriced := sessionUsageParts(payloads, prices)
 	dollars := new(big.Rat).Add(model, tool)
 	_, runtime := usageDurations(usage)
 	if amount, ok := new(big.Rat).SetString(runtime); ok && amount.Sign() > 0 {
 		dollars.Add(dollars, amount)
 	}
-	return setUsageCosts(usage, billing.FormatDollars(dollars), billing.FormatDollars(model), billing.FormatDollars(tool))
+	return setUsageCosts(usage, usageCosts{
+		listCost:              billing.FormatDollars(dollars),
+		modelCost:             billing.FormatDollars(model),
+		toolCost:              billing.FormatDollars(tool),
+		unpricedModelRequests: unpriced,
+	})
 }
 
-func setUsageCosts(usage json.RawMessage, listCost, modelCost, toolCost string) (json.RawMessage, error) {
+type usageCosts struct {
+	listCost              string
+	modelCost             string
+	toolCost              string
+	unpricedModelRequests int64
+}
+
+func setUsageCosts(usage json.RawMessage, costs usageCosts) (json.RawMessage, error) {
 	payload := map[string]json.RawMessage{}
 	if len(usage) > 0 {
 		if err := json.Unmarshal(usage, &payload); err != nil {
 			return nil, err
 		}
 	}
-	raw, err := json.Marshal(map[string]string{"amount": listCost, "currency": "USD"})
+	raw, err := json.Marshal(map[string]string{"amount": costs.listCost, "currency": "USD"})
 	if err != nil {
 		return nil, err
 	}
-	modelRaw, err := json.Marshal(modelCost)
+	modelRaw, err := json.Marshal(costs.modelCost)
 	if err != nil {
 		return nil, err
 	}
-	toolRaw, err := json.Marshal(toolCost)
+	toolRaw, err := json.Marshal(costs.toolCost)
 	if err != nil {
 		return nil, err
 	}
 	payload["list_cost"] = raw
 	payload["model_cost_usd"] = modelRaw
 	payload["tool_cost_usd"] = toolRaw
+	delete(payload, "unpriced_model_requests")
+	if costs.unpricedModelRequests > 0 {
+		payload["unpriced_model_requests"] = json.RawMessage(strconv.FormatInt(costs.unpricedModelRequests, 10))
+	}
 	return json.Marshal(payload)
 }
 

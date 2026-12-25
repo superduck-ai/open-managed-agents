@@ -47,6 +47,7 @@ type Config struct {
 	Bootstrap                BootstrapConfig            `yaml:"bootstrap"`
 	Pricing                  PricingConfig              `yaml:"pricing"`
 	RuntimeCost              RuntimeCostConfig          `yaml:"runtime_cost"`
+	SandboxCost              SandboxCostConfig          `yaml:"sandbox_cost"`
 
 	defaultOptionalConfigFile string `yaml:"-"`
 }

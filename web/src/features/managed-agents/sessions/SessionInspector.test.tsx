@@ -78,6 +78,41 @@ describe('SessionInspector', () => {
     expect(screen.getByText('No cost tracked yet.')).toBeTruthy();
   });
 
+  test('shows a dash instead of a zero cost when the model has no list price', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
+
+    renderInspector({
+      session: {
+        ...session(),
+        usage: { list_cost: { amount: '0.000000', currency: 'USD' }, unpriced_model_requests: 2 },
+      },
+    });
+    await act(async () => Promise.resolve());
+
+    expect(screen.getByText('Cost').parentElement?.textContent).toBe('Cost—');
+    expect(screen.getByLabelText('Model has no list price')).toBeTruthy();
+  });
+
+  test('shows a dash when a live usage event first reports an unpriced model request', async () => {
+    resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
+
+    renderInspector({
+      session: { ...session(), usage: { list_cost: { amount: '0.000000', currency: 'USD' } } },
+      events: [
+        {
+          id: 'usage_unpriced',
+          type: 'session.usage',
+          processed_at: '2026-08-27T08:00:01.000Z',
+          usage: { input_tokens: 10, list_cost: { amount: '0.000000', currency: 'USD' }, unpriced_model_requests: 1 },
+        },
+      ],
+    });
+    await act(async () => Promise.resolve());
+
+    expect(screen.getByText('Cost').parentElement?.textContent).toBe('Cost—');
+    expect(screen.getByLabelText('Model has no list price')).toBeTruthy();
+  });
+
   test('counts all cache writes when the snapshot lacks a TTL breakdown', async () => {
     resetTestDom('https://oma.duck.ai/workspaces/default/sessions/sesn_test');
     const usage = {
